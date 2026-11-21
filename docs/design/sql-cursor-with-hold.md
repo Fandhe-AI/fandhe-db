@@ -39,6 +39,8 @@
 | 読み取り源 | `SessionTransaction::read_source` の三分岐（`BEGIN` 時点のスナップショット／共有 write txn／確定状態）。write txn から読んだ場合、行集合は自トランザクションの未 commit の変更を含む |
 | Tx 外の文 | トランザクション文脈を持たない入口では、`DECLARE` は `25P01`、`FETCH`／`MOVE`／`CLOSE` は `34000` に固定している（`core.rs` の `ParsedSql::Cursor` の分岐） |
 | relation の同一性 | `catalog::privilege::RelationIdentity`／`relation_identity_closure_in_txn`（Issue #1967）。ビュー・matview の定義のバイト列を入れ子まで辿り、表は種別だけ、不在は `Missing` で表す。portal の Bind 時に取り、Execute で照合して食い違えば `0A000` |
+| relation の識別 | 表・ビュー・matview はキー（裸の名前、または SCHEMA 配下の内部キー `#<schema_id>.<name>`）だけで引き、作成ごとの識別子（内部 ID）を持たない。権限の判定（`privilege_gate::read`）・ACL・所有者もキーで引く。内部 ID の採番カウンタは SCHEMA・SEQUENCE・ポリシー・関数・ロール・トリガにだけある（`SCHEMA_ID_COUNTER_TABLE`・`POLICY_ID_COUNTER_TABLE` など） |
+| 一時表とカーソル | 一時表を含む `DECLARE` は一時表の振り分けの対象外で `0A000`（[temp-table.md](temp-table.md)・[sql-cursor.md](sql-cursor.md)） |
 | 表の世代 | `catalog::TABLE_GENERATION_TABLE`（`bump_table_generation_in_txn`）。表の DDL と行の書き込みの commit ごとに、全テナント共通で進む。ビューは世代を持たず、置換・削除で進まない（`create_or_replace_view_checked`・`drop_view_in_txn`） |
 | `CLOSE ALL` | 拒否（`validate_close_tokens`）。`ALL` はカーソル名としても拒否済み（`validate_cursor_name`） |
 | `DISCARD` | 文として未対応（どの文種別にも当たらず拒否される） |
@@ -122,7 +124,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | 暗黙 Tx の失敗（`abort_if_implicit`） | その場で破棄 | 残る（取得結果を返せなかったものは D6 で閉じる） |
 | `CLOSE <name>` | 閉じる | 閉じる（その場で held 登録簿から外す。後の `ROLLBACK` で戻らない） |
 | `CLOSE ALL` | 閉じる | 閉じる（D3。#3340 で `WITH HOLD` と同時に入れる） |
-| `DISCARD ALL`（Tx の外だけ） | — | 閉じる（Q5・#3545。実装されるまでは `CLOSE ALL` で代える） |
+| `DISCARD ALL`（Tx の外だけ） | — | 閉じる（Q5・#3545。実装されるまでは、カーソルに限って `CLOSE ALL` で閉じられる。カーソル以外の状態は消えない） |
 | 接続の終了（切断・`READ_TIMEOUT`・サーバーの終了） | `SessionTransaction` の drop で消える（D5） | 同左 |
 
 ### D3. 文の振り分け（どの登録簿を引くか）
@@ -133,16 +135,24 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - `Failed` の中では、持ち越したカーソルへの文も既存の parse 前判定で `25P02` にする（PG17 と同じ）
 - `CLOSE ALL` を受理し、Tx 登録簿と held 登録簿の全カーソルを閉じる。D4 のロールの束縛に関わらず全て閉じ、タグは
   `CLOSE CURSOR` で件数を返さない。`ALL` はカーソル名として既に拒否済み（`validate_cursor_name`）なので曖昧さは生じない。
-  **#3340 の受け入れ条件に含め、`WITH HOLD` の受理と同時に出す**。`DISCARD ALL` が無い間、接続を使い回すプーラーが
-  前の利用者のカーソルを消す手段は `CLOSE ALL` だけになるため
-- **プーラーの利用条件**: `Failed` の中の `CLOSE ALL` は `25P02` で拒否され、`ROLLBACK` の後も前の Tx から持ち越したカーソルは
-  残る。このため接続を次の利用者へ渡す前に、(1) Tx の中なら `ROLLBACK` を先に完了し、(2) `CLOSE ALL` の成功（`CLOSE CURSOR`）を
-  確認する。どちらかが失敗した接続は再利用せずに破棄する。清掃に失敗した接続が同じロールの次の利用者へ渡ると、D4 のロールの
-  照合を通って前の利用者の行が返るため、この手順を運用の前提として利用者向けの文書に書く（#3340）
+  **#3340 の受け入れ条件に含め、`WITH HOLD` の受理と同時に出す**。`DISCARD ALL` が無い間、持ち越したカーソルを 1 文で
+  消す手段は `CLOSE ALL` だけになるため。`CLOSE ALL` が消すのはカーソルだけで、セッションの初期化の代わりにはならない
+- **プーラーの利用条件**: `CLOSE ALL` はプーラーのリセット文（セッションの初期化）の代わりとして案内しない。`ROLLBACK` と
+  `CLOSE ALL` が成功しても、確定したロールの設定・セッション変数・準備済み文・一時表などは残り、次の利用者が前の利用者の状態を
+  引き継ぎうる（「代替案」で `DISCARD ALL` の部分実装を退けた理由と同じ）。利用者向けの文書（#3340）には次の条件を書く
+  - `CLOSE ALL` は、プーラーが既に行っているセッションの初期化に**足す**手順とする。接続を次の利用者へ渡す前に、(1) Tx の中なら
+    `ROLLBACK` を先に完了し（`Failed` の中の `CLOSE ALL` は `25P02` で拒否され、`ROLLBACK` の後も前の Tx から持ち越した
+    カーソルは残るため）、(2) 既存の初期化の手順を行い、(3) `CLOSE ALL` の成功（`CLOSE CURSOR`）を確かめる
+  - どれかが失敗した接続、または前の利用者が使った状態のうち初期化を保証できないもの（本 DB に初期化の手段が無い状態、
+    初期化の成否を確かめられない状態）が残りうる接続は、再利用せずに破棄する。`DISCARD ALL`（#3545）が入るまでは、利用者を
+    切り替えるときに接続を破棄する運用を安全側の既定とする
+  - 清掃が不完全な接続が同じロールの次の利用者へ渡ると、D4 のロールの照合を通って前の利用者の行が返る。この条件は運用の前提で
+    あり、DB 側では保証しない
 - `WITHOUT HOLD`（指定なしを含む）の Tx 外の `DECLARE` は、従来どおり `25P01`
 - `WITH HOLD` の Tx 外の `DECLARE` は受理する（Q1 で決定。PG17 の文書は `WITH HOLD` なしを Tx ブロックの外で
   エラーにすると明記しており、`WITH HOLD` は受理されると読めるが、直接の明記は無いため要実測）。1 文だけの
-  暗黙の読み取りとして確定状態（`TxnReadSource::Committed` に相当）を読み、その場で held 登録簿へ入れる。
+  暗黙の読み取りとして確定状態（`TxnReadSource::Committed` に相当）を 1 つの読み取りスナップショットで読み（D4「宣言時の
+  スナップショット」）、その場で held 登録簿へ入れる。
   課金（D5）・RLS と読み手の束縛（D4）・権限検査（SQL-40）は Tx 内と同じ判定点を通す
 - 文数・持続時間の上限（`check_and_register_statement`）は、Tx の中で発行した文だけに掛かる（Tx 外の `FETCH` は数えない）
 
@@ -168,7 +178,9 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 まだ成り立つかを検査する。ロールの照合（下の節）を通った後に行う。
 
 - **権限の再検査**: 宣言時に SQL-40 の検査（`sql::privilege_gate` の `read` による参照先の収集と `check`）へ渡した要求
-  （relation の内部 ID・要求した列・必要な権限）をカーソルに記録しておき、同じ判定をもう一度行う。判定は宣言時と同じ関数を
+  （relation のキー〔裸の名前、または SCHEMA 配下の内部キー `#<schema_id>.<name>`〕・要求した列・必要な権限）をカーソルに
+  記録しておき、同じ判定をもう一度行う。relation は作成ごとの内部 ID を持たず、権限の判定もキーで引く（「現状」の表）。
+  同じキーでの作り直しの検知は、下の「定義の再検査」の作成ごとの識別子が受け持つ。判定は宣言時と同じ関数を
   通すので、ロールのメンバーシップによる継承、スキーマの `USAGE`、列単位の付与、所有者の変更も宣言時と同じ規則で反映される。
   権限について relation ごとの変更回数のような別の仕組みは作らない（権限に効く依存を漏れなく数え上げる必要が無くなる）
 - **切替先ロールの再検査**: `current_role_id` が `session_role_id` と異なる（`SET ROLE` 中の）場合は、`session_role_id` が
@@ -180,23 +192,44 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   直して比べる。1 つでも違えば前提の崩れとしてカーソルを閉じる。`CREATE OR REPLACE VIEW` でビューの絞り込みを強めても、
   ビューの `SELECT` 権限と基底表のポリシーが同じなら、権限と可視性の再検査は通る。照合しないと、置換前の定義でだけ見えて
   いた行を返し続ける
-  - 材料は既存のものを使い、第 2 の判定系を作らない。(1) `catalog::privilege::relation_identity_closure_in_txn`
+  - 材料は既存のものを使い、第 2 の判定系を作らない（作成ごとの識別子だけは新設する。次の項）。(1) `catalog::privilege::relation_identity_closure_in_txn`
     （Issue #1967 の portal の失効判定。ビュー・matview の定義のバイト列を入れ子まで辿り、不在を `RelationIdentity::Missing`
     で表す。`ReadSource` を取るので宣言と同じ読み取り源で取れる）。(2) 到達した表（`RelationIdentity::Table`）ごとの
     `CATALOG_TABLE` の格納バイト列（`replace_fingerprint` が表について使う材料と同じ）。(1) は表を種別でしか持たないため、
     基底表の `ALTER TABLE` は (2) で検知する。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の DDL の経路だけで、
     行の書き込みの経路（`tenant.rs`）は触れない（#3340 で、行の書き込みで指紋が変わらないことをテストで固定する）
+  - **作成ごとの識別子（新設を #3340 の要件にする）**: (1)・(2) は定義のバイト列を比べるため、参照先を `DROP` してから同じキー・
+    同じ定義で作り直すと、消失も入れ替わりも検知できない。新しい relation に同じ読み取り権限とポリシーが付いていれば、権限と
+    可視性の再検査も通り、消えた relation から取った行を返し続ける。relation には作成ごとに変わる識別子がコードに無い（「現状」の
+    表）ため、#3340 で次の形で新設し、指紋に含める
+    - 表・ビュー・matview の作成（`CREATE`・`CREATE TABLE AS`・`CREATE MATERIALIZED VIEW`・SCHEMA の要素としての作成を含む）の
+      write txn の中で、既存の内部 ID の採番（`SCHEMA_ID_COUNTER_TABLE`・`POLICY_ID_COUNTER_TABLE` と同じ形の、1 行だけの単調
+      カウンタ。再利用しない）から値を払い出し、relation のキーに対応づけて保存する。`DROP` で消し、同じキーで作り直せば必ず
+      新しい値になる。`CREATE OR REPLACE VIEW` の置換は値を変えない（定義のバイト列の変化で検知する）。名前の変更・`SET SCHEMA`
+      はキーが変わるため、記録したキーが解決できなくなって閉じる
+    - 行の書き込み・`ALTER TABLE` では値を変えない（`table_generation` と違い、DML で進まない）
+    - 導入前から在る relation は値を持たない。値なしは「識別子 0」として扱い、作り直した relation は 1 以上の値を持つため、
+      導入前の relation の作り直しも検知できる。値の読み取りに失敗した場合は「変化なし」に倒さず、前提の崩れとして閉じる
   - 起点の名前は、`prepared_relation_identity_in_txn` と同じく `search_path::resolved_relation_ref_names` と解析が解決した
     名前の和にする。#1967 の portal の検査は権限を強制しないセッションで省くが、こちらは行集合の前提なので常に行う
-  - 記録は、ビューの展開（`validate_declare_inner`）と同じ読み取り源（`BEGIN` 時点のスナップショット／共有 write txn）から
-    取る（`merge_exec` が束縛と同じスナップショットから `view_write_fingerprint_in_read_txn` を取るのと同じ形）。確定状態を
-    読む経路（`TxnReadSource::Committed`・Tx の外の `DECLARE`）は、検証より前に取る。展開の後に取ると、その間に確定した
-    置換を見逃すため
+  - **宣言時のスナップショット**: relation の解決、ビューの展開（`validate_declare_inner`）、権限と可視性の判定、定義の指紋の
+    取得、行の生成は、**すべて 1 つの読み取り源**で行う（`merge_exec` が束縛と同じスナップショットから
+    `view_write_fingerprint_in_read_txn` を取るのと同じ形）。`BEGIN` 時点のスナップショット・共有 write txn の経路は既にそうなる。
+    確定状態を読む経路（`TxnReadSource::Committed`・Tx の外の `DECLARE`）は、現行は検証を `Storage` の照会（照会ごとの読み取り）
+    で行い、行の生成で別に `begin_read_txn` を開く。#3340 では `DECLARE` の入口で読み取り Tx を 1 つ開き、検証
+    （`ViewWriteSnapshot::over`）・判定・指紋・生成のすべてへ渡す。指紋を検証の前後どちらで取っても、別々の読み取りでは、
+    取得の後に置換され別の定義で行が作られ、その後に定義が元へ戻ると照合が通る競合が残るため
+
   - `table_generation`（`bump_table_generation_in_txn`）は使わない。ビューの定義の変更では進まないため P0 の置換を見逃し、
     行の書き込みでは全テナント共通に進むため、自分の `DELETE` や他テナントの書き込みでもカーソルが閉じ、他テナントの
     書き込みの有無を観測できてしまう
-  - 指紋の保持量は既存の上限（`MAX_IDENTITY_RELATIONS`・`MAX_IDENTITY_BYTES`）で抑え、超過は既存と同じ `54000` で
-    `DECLARE` を失敗させる。保持量はカーソルの概算バイト数に加え、D5 の合算上限で数える
+  - 指紋の保持量は既存の上限（`MAX_IDENTITY_RELATIONS`・`MAX_IDENTITY_BYTES`）で抑え、超過は既存の `identity_lookup_error` と
+    同じ `54000` で `DECLARE` を失敗させる（D8）。保持量は D5 の課金に含める
+  - **一時表**: 一時表を含む `DECLARE` は現行どおり `0A000` で拒否し（「現状」の表）、`WITH HOLD` でも受理しない。一時表の定義は
+    `SessionState` の一時カタログにあり、`ROLLBACK` で巻き戻るため、確定済みカタログの照合（上の材料）では変化を検知できない。
+    一時表を受理する場合は、一時カタログの側の識別子を照合に足すことを前提とする（#3340 の範囲外。受理しないことを試験で
+    固定する）。照合は記録したキーで行い、持ち越した後に同名の一時表を作っても照合先は永続の relation のまま変わらない
+    （行は宣言時に永続の relation から確定済みで、一時表の行は混ざらない）
 - **可視性の再検査**: 宣言時に内側 SELECT へ適用した行セキュリティの前提の指紋を記録し、同じ指紋を計算し直して比べる。
   指紋は参照した relation ごとに、利用者ポリシーを適用するかの判定（`sql::policy_applicability` の結果）とその入力
   （行セキュリティの `ENABLE`／`FORCE`、宣言したロールが所有者か、`BYPASSRLS` を持つか、`row_security` の値）、適用した
@@ -263,6 +296,11 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - **上限は Tx 登録簿と held 登録簿の合算**で、既存の 16 本・16 MiB をそのまま使う（新しい定数を作らない。
   合算にしないと、持ち越すたびに上限が実質 2 倍・3 倍になる）。`ensure_capacity_for_declare`（本数）と
   `remaining_bytes`（生成予算）は両方の登録簿の合計で判定する
+- **課金に含めるもの**: カーソル 1 本の課金は、行集合の概算（`estimate_result_bytes`）に、D4 の再検査のための記録
+  （定義の指紋〔relation のキー・作成ごとの識別子・定義のバイト列〕、権限の要求、可視性の指紋）の保持バイト数を足したものにする。
+  指紋 1 本の大きさは `MAX_IDENTITY_BYTES`（定義のバイト列の合計 256 KiB）と `MAX_IDENTITY_RELATIONS`（1024 relation）で
+  抑え、超過は `DECLARE` の `54000`。記録は行集合の生成より前に取るため、`remaining_bytes` から差し引いてから生成予算に渡す
+  （記録だけで残容量を超えれば、行を生成せずに `54000`）
 - **超過は `DECLARE` の時点の `54000`** とし、判定点と文言は既存と同じにする。行は `DECLARE` の時点で確定し課金済みなので、
   COMMIT 時に新しく課金するものは無い。このため **上限超過で COMMIT が失敗することも、COMMIT でカーソルが黙って閉じることも無い**
 - 明示 Tx の中の `DECLARE` の `54000` は、既存の文の失敗と同じく Tx を `Failed`（巻き戻せる savepoint があれば
@@ -318,8 +356,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
       `retain_named_for_generation`（無名 portal と、Bind 時の世代が違う portal を落とす）
     - メッセージごとの先頭の `purge_expired_portals`（`discard_retained_outside_generation`。Tx の終了後の失効）
     - Close(Portal) の `PortalStore::remove` と、Close(Statement) の `remove_all_for_statement`
-    - 新しい Bind による同名 portal の置換（`PortalStore::insert`）と、簡易クエリの前の無名 portal の破棄
-      （`discard_unnamed_for_simple_query` の `remove_anonymous`）
+    - 新しい Bind による無名 portal の置換（`PortalStore::insert`。名前付き portal の同名の Bind は `DuplicateName` で拒否され、
+      置き換わらない）と、簡易クエリの前の無名 portal の破棄（`discard_unnamed_for_simple_query` の `remove_anonymous`）
 
     前の Tx から持ち越した個体は、後の Tx が `Failed` になっても `ROLLBACK` しても残る（D2）。閉鎖を省くと、`ROLLBACK` の後の
     `FETCH` が未受信の行を飛ばす（または未送信行の印が残って取得を拒否され続ける）。このため閉鎖は Tx の状態に関わらず効かせる
@@ -358,7 +396,18 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   束縛した個体を閉じる（D6）
 - **応答の失敗**: D6 の「応答を届けられない場合」の各経路で、wire 層は束縛した `cursor_id` のカーソルを閉じるよう engine へ求める
   （名前ではなく id で閉じ、同名の別個体を閉じない）。簡易クエリ・拡張クエリの両方の経路が対象
-- **Describe**: `describe_parsed_in_txn` の `FETCH` の結果列は、Tx 登録簿の次に held 登録簿を引く。`Idle` でも返す（D4 の照合を通す）
+- **Describe(Statement)**: `describe_parsed_in_txn` の `FETCH` の結果列は、Tx 登録簿の次に held 登録簿を引く。`Idle` でも返す
+  （D4 の照合を通す）
+- **Describe(Portal)**: 現行の `handle_describe_body` は、Portal を指定されるとエンジンへ問い合わせずに Bind 時の
+  `portal.columns` を返す。このままでは `SET ROLE`・`REVOKE`・ビューの置換の後も列情報が返り、失効したカーソルも閉じない。
+  #3340 では次のようにする
+  - `FETCH` の portal は、Bind で列を作る時点で引いたカーソルの個体（`cursor_id`）と世代を記録する（現行は Execute の成功時にだけ
+    `CursorBinding` を作り、Bind 時は `cursor_binding: None`）
+  - Describe(Portal) は列情報を返す前に engine へ照会し、記録した個体が在ること（`CLOSE`・同名の再宣言の後は `34000`）、D4 の
+    ロールの照合（`34000`。閉じない）と権限・定義・可視性の再検査（`42501`／`55000`。閉じる）を、`FETCH` と同じ判定順で行う。
+    通ったときだけ `portal.columns` を返す
+  - Describe は行を送らず位置も動かさないため、保持行は捨てない（ロールの不一致で閉じない点は `FETCH`／`MOVE` と同じ。
+    中断 portal の再開の拒否とは違う）。Tx 登録簿の `WITHOUT HOLD` の個体は従来どおり再検査の対象外
 - **状態バイト**: 持ち越したカーソルがあっても、Tx の外の `ReadyForQuery` は `I`（PG17 と同じ）
 
 ### D8. エラー契約（追加・変更分）
@@ -373,6 +422,9 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | 権限の再検査（切替先ロールを含む）が通らない | `42501` | 固定文言。カーソルを閉じる（D4） |
 | 未送信行の残る `WITH HOLD` の個体への別の `FETCH`／`MOVE` | `55000` | 後退走査の拒否・前提の崩れとは別の固定文言。カーソルは残す（D6） |
 | 参照先が解決できない・参照先の定義（基底表・ビュー・matview）が宣言時から変わった・可視性の前提が崩れた | `55000` | 後退走査の拒否とは別の固定文言（3 つは同じ文言）。カーソルを閉じる（D4。定義の変化は PG17 との差） |
+| 定義の指紋の上限（`MAX_IDENTITY_RELATIONS`・`MAX_IDENTITY_BYTES`）の超過 | `54000` | `DECLARE` の時点。既存の `identity_lookup_error` と同じ。カーソルは作らない（D4・D5） |
+| Describe(Portal) で記録した個体が無い・ロールが不一致 | `34000` | `FETCH` と同じ固定文言。閉じない（D7） |
+| 一時表を含む `DECLARE ... WITH HOLD` | `0A000` | 現行の一時表を含む `DECLARE` の拒否のまま（D4） |
 | `Failed` の中の持ち越しカーソルへの文 | `25P02` | 既存の parse 前判定 |
 | `WITHOUT HOLD` の Tx 外の `DECLARE` | `25P01` | 変更なし |
 | `WITH HOLD` の Tx 外の `DECLARE` | 成功（Q1） | 1 文だけの暗黙の読み取りで確定する（D3） |
@@ -396,6 +448,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | 権限・ポリシーの変更があっても返し続ける（PG17 どおり） | 寿命に上限の無い持ち越しカーソルでは、`REVOKE` の後も同じロールで行を読み続けられる（D4） |
 | 権限の検知に relation ごとの変更回数（世代）を新設し、進んでいたら閉じる | 権限に効く依存（ロールのメンバーシップ・スキーマの `USAGE`・列単位の付与）を漏れなく数え上げる必要があり、漏れが fail-open になる。テナントごとの ACL を 1 つの回数で数えると他テナントの DDL で閉じ、その有無も漏れる。宣言時と同じ判定関数で再検査する（D4） |
 | 定義の検知に既存の `table_generation` を使う | ビューの定義の変更では進まず、P0 の置換（`CREATE OR REPLACE VIEW`）を見逃す。行の書き込みでも全テナント共通に進むため、自分の `DELETE` や他テナントの書き込みでも閉じ、他テナントの書き込みの有無を観測できる。#1967 の relation の同一性と表の定義のバイト列を使う（D4） |
+| 作り直しの検知に `table_generation` を流用する（`DROP`→再作成で必ず進む性質を使う） | 行の書き込みでも進むため、上と同じく DML で閉じる。ビューは世代を持たないので、ビューの作り直しも検知できない。作成ごとの識別子を新設する（D4） |
+| 指紋を確定状態の経路で検証の前（または後）に別の読み取りで取る | 取得と行の生成の間の置換、その後の定義の戻しで照合が通る競合が残る。1 つのスナップショットで全段を行う（D4） |
 | 定義の変化を検知せず、PG17 どおり宣言時の行を返し続ける | ビューで公開範囲を狭めても、置換前の定義でだけ見えていた行を同じ接続から読み続けられる（P0）。寿命に上限の無い持ち越しカーソルでは許さない |
 | 定義の変化を `0A000` で拒否する（#1967 の portal の失効と同じ） | portal は Bind し直せば回復するが、カーソルは閉じて再 `DECLARE` が要る。参照先の消失を既に `55000` としており、同じ照合で検出する置換だけ別の SQLSTATE にすると契約が割れる |
 | 権限の検査だけ行い、利用者ポリシーの変更は見ない | ポリシーの変更は行を絞り直さないと反映できない。可視性の指紋で検知して閉じる |
@@ -408,8 +462,11 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   移動・Tx 外の取得口・`CLOSE ALL`）、`core.rs`（Tx 外の `FETCH`／`MOVE`／`CLOSE` の分岐、`WITH HOLD` の `0A000` の撤去、
   ロールの照合、権限・定義・可視性の再検査、Describe）、`sql::privilege_gate`（記録した要求での再検査の入口）、
   `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。表の定義のバイト列を加える入口）、
+  `catalog`（relation の作成ごとの識別子の採番・保存・削除。表・ビュー・matview の作成と `DROP` の各経路）、
+  `EngineCore::execute_cursor_in_active_txn`（確定状態の経路を 1 つの読み取り Tx にまとめる）、
   `simple_query`・`extended_query`（応答を届けられない場合の持ち越しカーソルの閉鎖）
-- wire-server: `extended_query::CursorBinding` の世代の持ち方と照合、応答失敗時のカーソルの閉鎖
+- wire-server: `extended_query::CursorBinding` の世代の持ち方と照合、Bind 時の個体の記録と Describe(Portal) の照会
+  （`handle_describe_body`）、応答失敗時のカーソルの閉鎖
 - 既存の契約: `WITHOUT HOLD` の寿命、上限の値、`34000`・`22000`・`25P01`・`25P02` の判定点は変えない。
   [sql-cursor.md](sql-cursor.md) の「カーソルの寿命はトランザクションの寿命以下」は `WITHOUT HOLD` に限った記述になり、
   `CLOSE ALL` の拒否の記述は受理へ変わる（実装の段で同ファイルを更新する）
@@ -426,7 +483,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - 範囲: `WITH HOLD` の受理、D1 の 2 層の登録簿・接続単位の id、D2 の commit 成功時の移動、D3 の振り分けと **`CLOSE ALL`
   （`WITH HOLD` と同時に出す）**、D4 のロールの記録と照合（Q3 の案 A）と権限・定義・可視性の再検査・失敗時の閉鎖、D5 の合算上限、
   D6 の応答を届けられない場合の閉鎖（保持行を手放す全経路の不変条件）と未送信行の残る個体への操作の拒否、D7 の portal 束縛と
-  Describe、Tx 外の `DECLARE ... WITH HOLD`（Q1）
+  Describe(Statement／Portal)、Tx 外の `DECLARE ... WITH HOLD`（Q1）、D4 の relation の作成ごとの識別子の新設と宣言時の単一
+  スナップショット、利用者向けの文書のプーラーの利用条件（D3）
 - 提供開始の条件: D4 の再検査（定義の照合を含む）と閉鎖、D6 の閉鎖が入るまで `WITH HOLD` を受理しない（ロールの照合だけで
   先に出さない）
 - 受け入れ条件に足すもの: `CLOSE ALL` が持ち越したカーソルを含めて全て閉じること。保持中の常駐量と応答の生成時のピークの実測値と、概算との係数の記録（D5）
@@ -458,6 +516,14 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     場合も、持ち越した後の最初の操作で閉じる。`BEGIN` 時点のスナップショットを読む明示 Tx の中の照合でも同じ
   - 参照先の表への行の `INSERT`・`UPDATE`・`DELETE`（自テナント・他テナント）だけでは閉じない（`table_generation` を
     使わないことの固定）
+  - 参照先の表・ビュー・matview を `DROP` し、同じキー・同じ定義・同じ権限とポリシーで作り直した後の `FETCH`／`MOVE`／Describe が
+    `55000` で閉じる。作成ごとの識別子の導入前から在る relation の作り直しでも同じ。`CREATE OR REPLACE VIEW` の置換で識別子が
+    変わらず、`ALTER TABLE`・行の書き込みで識別子が変わらない
+  - 確定状態を読む `DECLARE`（Tx の外・`TxnReadSource::Committed`）の解決・展開・判定・指紋・生成が 1 つの読み取り Tx を使う
+    （宣言の途中に別セッションのビューの置換を差し込む試験フックで、置換前の定義の行と置換前の指紋の組、または置換後どうしの
+    組にしかならない）
+  - 定義の指紋の上限の超過が `DECLARE` の `54000` になり、カーソルを作らない。指紋の保持量が D5 の合算に含まれる
+  - 一時表を含む `DECLARE ... WITH HOLD` が `0A000`。持ち越した後に同名の一時表を作っても、持ち越したカーソルの行と照合は変わらない
   - 他テナントの `GRANT`／`REVOKE`・ポリシーの変更では閉じない
   - 後退走査の拒否の `55000` ではカーソルが残る
   - 暗黙 Tx の最後の文の `FETCH` の後に commit が失敗した場合と、commit 後に成功の応答がエラーへ差し替わった場合、その個体が閉じ、
@@ -466,6 +532,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   - psql と同じ形（末尾 `;` 付きの単独送信）で `BEGIN` → `DECLARE ... WITH HOLD` → `COMMIT` → `FETCH` が通る。`CLOSE ALL` も同じ形で通る
   - 拡張クエリの `max_rows` で中断した `FETCH` portal の再開を、`Idle` で `CLOSE`・同名の再宣言・`SET ROLE` を挟んだ場合は `34000` で拒否する
   - Describe（Statement／Portal）が `Idle` の `FETCH` で列を返す。状態バイトは `I`
+  - `FETCH` の portal を Bind した後、Describe(Portal) の前に `SET ROLE`（`34000`。閉じない）、別セッションの `REVOKE`（`42501`。
+    閉じる）、ビューの置換（`55000`。閉じる）、`CLOSE` と同名の再宣言（`34000`）を挟むと、`portal.columns` を返さずにエラーになる
   - `Idle` で持ち越しカーソルの `FETCH` の応答生成が失敗した場合（中断 portal のバイト上限の超過など）、そのカーソルが閉じ、
     次の `FETCH` が受け取っていない行を飛ばして再開しない
   - `Failed`（`FailedRecoverable`）の中の `COMMIT` の後、`ROLLBACK TO` で復帰して commit に成功した場合に、savepoint より前に
@@ -480,11 +548,12 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     未受信の行を飛ばした結果を返さない（D6「簡易クエリと無名 portal の順序」）
   - 宣言した Tx の中で `WITH HOLD` の個体の中断 portal を Close してから `COMMIT` すると、その個体は持ち越されず以後 `34000`
   - 中断した `FETCH` portal を、`SET ROLE` を挟んだ再開・`Failed` の Tx での Execute（`25P02`）・`Idle`／`Failed` の Sync・
-    明示 Tx 中の Sync（無名 portal）・portal の Close・Close(Statement)・同名 portal の置換・簡易クエリの前の破棄で捨てると、
+    明示 Tx 中の Sync（無名 portal）・portal の Close・Close(Statement)・無名 portal の置換・簡易クエリの前の破棄で捨てると、
     束縛した個体が閉じ、同名で再宣言した別の個体は閉じない
   - 前の Tx から持ち越した個体の中断 portal を残したまま後の Tx を `Failed` にし、その portal への Execute・Sync・`ROLLBACK` の
     後に `FETCH` すると `34000` になる（未受信の行を飛ばして再開しない）
-  - プーラーの手順（`ROLLBACK` → `CLOSE ALL` の成功の確認）の後、同じロールで接続し直した利用者から前のカーソルが見えない
+  - プーラーの手順（`ROLLBACK` → 既存の初期化 → `CLOSE ALL` の成功の確認）の後、同じロールで接続し直した利用者から前のカーソルが
+    見えない。利用者向けの文書が `CLOSE ALL` をリセット文の代わりとして案内せず、初期化を保証できない接続の破棄を条件に書いている
 
 ### #3341: 解放と越境試験
 
@@ -544,9 +613,10 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   一致しなければ不在と同じ `34000` で拒否する（D4）。名前の衝突・上限から隠れたカーソルの存在を推せる余地は残る（D4「残る観測」）
 - **Q4（`CLOSE ALL`）**: 受理し、#3340 に含めて `WITH HOLD` と同時に出す（D3）
 - **Q5（`DISCARD ALL`）**: セッションの全状態の初期化を伴う別 Issue（#3545）で扱い、それまでは現行どおり拒否する。#3341 の解放の契機からは
-  外す（部分実装は却下。「代替案」節）。**`DISCARD ALL` が入るまでは、プーラーを使う構成では `CLOSE ALL` による明示的な消去が必要**
-  （プーラーのリセット文に `CLOSE ALL` を設定する運用になる。`ROLLBACK` を先に完了し、`CLOSE ALL` の成功を確かめてから再利用し、
-  失敗した接続は破棄する。D3「プーラーの利用条件」）
+  外す（部分実装は却下。「代替案」節）。**`DISCARD ALL` が入るまでは、プーラーを使う構成では持ち越したカーソルを `CLOSE ALL` で
+  明示的に消す必要がある**。ただし `CLOSE ALL` はプーラーのリセット文（セッションの初期化）の代わりにはならず、既存の初期化に
+  足す手順とする。`ROLLBACK` を先に完了し、既存の初期化と `CLOSE ALL` の成功を確かめてから再利用し、どれかが失敗した接続と、
+  初期化を保証できない状態が残りうる接続は破棄する（D3「プーラーの利用条件」）
 - **Q6（上限の値）**: 16 本・16 MiB を据え置く。[sql-cursor.md](sql-cursor.md) の対象外の「上限の既定値の確定」と、Q2 の係数の
   実測と合わせて見直す
 
@@ -564,7 +634,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 | ---- | ---- |
 | 判断 | Q1〜Q6 はすべて提案どおり（Q3 は案 A）。PR レビューで加わった D4 の再検査・D6 の拒否・参照先の定義の照合も採用。D1〜D8 は上の決定を前提とする |
 | security-auditor の監査 | P1 3 件（プーラーでの持ち越しカーソルの消去手段・ロールを落とした後の読み取り・COMMIT 成功後の応答失敗）と P2 の指摘を本 ADR に反映済み |
-| PR レビューでの追加 | PR #3544 のレビュー指摘で、D4「権限と可視性の再検査」（参照先の権限・ポリシーの変更で持ち越しカーソルを閉じる）、D3「プーラーの利用条件」、D6 の「応答を届けられない場合は閉じる」規則と未送信行の残る個体への操作の拒否、D2 の表の細分化を加えた。その後の巡で、D4 の定義の再検査（ビューの置換で持ち越した行を読み続けられる P0 への対応）、D6 の保持行を手放す全経路の不変条件と簡易クエリの順序を加えた。D4 の再検査・D6 の拒否・定義の照合は、オーナーが採用を決定した |
+| PR レビューでの追加 | PR #3544 のレビュー指摘で、D4「権限と可視性の再検査」（参照先の権限・ポリシーの変更で持ち越しカーソルを閉じる）、D3「プーラーの利用条件」、D6 の「応答を届けられない場合は閉じる」規則と未送信行の残る個体への操作の拒否、D2 の表の細分化を加えた。その後の巡で、D4 の定義の再検査（ビューの置換で持ち越した行を読み続けられる P0 への対応）、D6 の保持行を手放す全経路の不変条件と簡易クエリの順序を加えた。続く巡で、relation の作成ごとの識別子の新設、宣言時の単一スナップショット、Describe(Portal) の照会、プーラーの利用条件の書き直し（`CLOSE ALL` を初期化の代わりにしない）、一時表の扱い、指紋の課金を加えた。D4 の再検査・D6 の拒否・定義の照合は、オーナーが採用を決定した |
 | 判断日 | 2026-11-21（Q1〜Q6、PR レビューで加わった規則） |
 | 承認 | 本 ADR を含む PR のマージをもって Accepted とする |
 
