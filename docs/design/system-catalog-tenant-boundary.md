@@ -1,8 +1,8 @@
 # ADR: システムカタログのテナント境界での見え方と提供範囲（Issue #3342）
 
 - ステータス: 承認待ち（判断事項 O1〜O10 はオーナーが 2026-11-21 に決定済み。§7）。security-auditor の監査指摘は反映済み。
-  本書を追加する PR のマージをもって承認（Accepted）とする。承認の対象は §4 冒頭の「確定範囲」だけで、それ以外の記述は
-  検討材料とし、§9 の未決として #3562 で比較・決定する（オーナー判断、2026-11-21、#3342 のコメント）。
+  本書を追加する PR のマージをもって承認（Accepted）とする。本書で確定するのは §4 の確定範囲だけで、確定範囲の外の事項は
+  本書に載せず、§9 の未決として #3562 で比較・決定する（オーナー判断、2026-11-21、#3342 のコメント）。
   実装 Issue（§5）の起票と、起票済みのツリー #3343 との対応付けはオーナーの判断を待つ（§9 の U8）
 - 対応 Issue: #3342（親 #3306）
 - 関連ポインタ: `docs/spec/04-behavior/data-model.md`（TABLE-51・TABLE-27・TABLE-44）・
@@ -23,12 +23,15 @@
 最初の reflection で失敗する。一方でカタログは全テナント共有の平らなキーで保持しており、PostgreSQL の
 カタログをそのまま写すと、テナント間で表の存在・OID・件数が漏れる。
 
-本書は次の 4 点を扱う。確定するのは §4 冒頭の確定範囲だけで、残りは §9 の未決として受け皿の Issue（#3562）で決める。
+本書は次の 4 点を決め、実装 Issue の範囲を確定する入力にする（§4）。
 
-1. 提供する `information_schema`・`pg_catalog` の表・ビューと列の部分集合（道具の問い合わせの棚卸しから、必須度順に段階を分ける）
-2. OID の割り当て方式（他テナントの存在・件数を漏らさず、テナント間で値が重なっても観測できない方式）
-3. `regclass` などの OID の別名の型の扱い
-4. 読み取り専用の強制、テナントの文脈に限った行の出し方（fail-closed）、ロール権限による絞り込み、件数・サイズ系の扱い
+1. カタログの可視性（テナントの文脈に限った行の出し方。fail-closed）
+2. 既定の拒否（読み取り専用の強制と、永続的な定義・書き込みを含む文からの参照の拒否）
+3. 提供する `information_schema`・`pg_catalog` の表・ビューと列の部分集合（道具の問い合わせの棚卸しから、必須度順に 4 段に分ける）と、受け入れ条件の骨格
+4. OID の 4 つの範囲の割り当て
+
+OID の払い出し方式・OID の別名の型・未修飾の名前の解決・ロール権限による絞り込みなどは本書では決めず、§9 の未決として
+受け皿の Issue（#3562）で決める。
 
 本書の決定は、公開 Issue の記述・PostgreSQL 17 の公開挙動（出典を付ける）・公開コードの現状だけで構成する。
 spec との対応は ID のポインタに留める。
@@ -69,7 +72,7 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 - SCHEMA・ロール・UDF・トリガ・ポリシー・SEQUENCE の内部 ID は、いずれも**全テナント共有の単調カウンタ**から払い出す。
 - 表・ビュー・索引は名前がキーで、改名しても変わらない内部 ID を持たない（改名は redb の `rename_table` で付け替える。
   [alter-table-rename-table.md](alter-table-rename-table.md)）。
-- 列挙のコスト（D5 の前提）。
+- 列挙のコスト（D1 の導出の前提）。
   - `public` の relation は裸の名前の範囲、SCHEMA 配下は自テナントの各 `#<id>.` 接頭辞の範囲、UDF・ロール・ACL は `tenant_id`
     先頭の範囲で引ける。走査量は自テナントから見える件数で決まる
   - トリガ・ポリシーはキーの先頭が表なので、可視な表ごとに `(table_key, tenant_id)` の接頭辞で走査する。列挙のコストは
@@ -168,8 +171,8 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | -- | ---- | -------- | ---- |
 | P1 | `pg_catalog.` で修飾した関数名・型名（`pg_catalog.format_type(...)`・`::pg_catalog.regclass`） | psql・SQLAlchemy | 型名は `0A000`、関数名は解決されない |
 | P2 | `OPERATOR(pg_catalog.~)` 構文・`COLLATE pg_catalog.default` | psql | `OPERATOR(` 構文は無い |
-| P3 | `oid`・`name`・`"char"`・OID 別名の型（D7）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い |
-| P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に O5 の規則（`database` パラメータを識別子の規則で検証し、不正なら固定の値に倒す）で一度だけ確定してセッションに持ち、両方がそれを読む。確定の処理は P4 で作り、段 4 はそれを再利用する |
+| P3 | `oid`・`name`・`"char"`・OID 別名の型（D3 の各段）、段 2 の `pg_node_tree`、段 3 以降の `int2vector`・`oidvector`、段 4 の `aclitem`、それらの text／binary 入出力 | 全般 | 型として無い |
+| P4 | `version()`・`current_database()`・`current_setting(...)`・`set_config(...)` | SQLAlchemy・Prisma・Npgsql・Django・pgjdbc | 無い（`set_config('fandhe_db.tenant', ...)` は `42601` で固定）。`current_database()` と `pg_database.datname`（段 4）は同じ値を返す。値は接続時に一度だけ確定してセッションに持ち、両方がそれを読む（値の決め方は #3562 の U7）。確定の処理は P4 で作り、段 4 はそれを再利用する。`current_setting` の契約は §5 の P 群の行 |
 | P5 | `SHOW` の一般の GUC（`standard_conforming_strings`・`transaction_read_only`・`default_transaction_read_only`）・`SET SESSION <GUC>`（`intervalstyle`・`client_min_messages`・`extra_float_digits`・`application_name`） | SQLAlchemy・Rails・libpq・pgjdbc・Npgsql | `SHOW` は `timezone`・`search_path` ほか限られた形だけ |
 | P6 | `current_schemas(...)`・`current_schema()` を FROM のある文の中で使う（`nspname = ANY(current_schemas(false))`） | pgjdbc・Rails | FROM の無い SELECT だけ（schema ADR §11） |
 | P7 | `pg_advisory_lock`（ロックの名前空間は認証済みテナントとキーの組。同じテナントの別セッション間では競合し、別テナント間では同じキーでも競合しない） | Prisma | 無い |
@@ -177,7 +180,7 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 | P9 | `generate_series`（FROM 句の集合返却関数）・`array_upper` | pgjdbc（`TypeInfoCache`） | `generate_series` は既存の実装の範囲を確かめる。`array_upper` は無い |
 | P10 | `unnest`（`WITH ORDINALITY` を含む）・`generate_subscripts`・`row_number() OVER`（棚卸しの各行が使う呼び出し形） | SQLAlchemy（reflection）・Django（introspection）・pgjdbc（メタデータ API） | engine に実装があるが、棚卸しの呼び出し形（カタログの配列列を引数にする等）で通るかは確かめていない。I5 の前に実 SQL で確かめ、不足分を足す |
 
-## 4. 決定と検討材料
+## 4. 決定
 
 確定範囲（オーナー判断、2026-11-21。#3342 のコメント）: 本書で確定するのは次だけとする。
 
@@ -186,15 +189,14 @@ Issue #3342 本文の file:line は main 3ef68d68 時点のため、ここで再
 - D3: 4 段の段階分けと各段の提供範囲（組み込み SCHEMA で修飾した未提供の参照は `0A000`）。受け入れ条件の骨格は §5
 - D4 の「要件」と「範囲の分割」: OID の 4 つの範囲の割り当て
 
-D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と D5〜D10 は、I1〜I6 で比較・決定するための検討材料で、決定ではない。
-未決の事項は §9 に挙げ、#3562 で扱う。既定は拒否で始める（O1・D2）。
+確定範囲の外の事項は §9 に挙げ、#3562 で扱う。決まるまでは既定の拒否（O1・D2）のままにする。
 
 ### D1. 見える行の規則（fail-closed）
 
 - 可視集合（どのオブジェクトの行を返すか）は TABLE-51 (1) に従う。本書はその実装上の追加判断だけを決める。
 - 組み込みの固定行（D4 の組み込み範囲。`pg_catalog`・`information_schema`・`public`・組み込み型・アクセス方式など）を加える。
   固定行はテナントに依存しない。
-- 導出は、自テナントのスコープを先頭にした範囲走査と、可視な relation ごとの点引き・接頭辞走査だけで行う（§2.1・D5）。
+- 導出は、自テナントのスコープを先頭にした範囲走査と、可視な relation ごとの点引き・接頭辞走査だけで行う（§2.1）。
   他テナントの行を読んでから捨てる実装をしない。全行走査で列挙する既存の関数（所有者表の `list_owners_for_tenant_in_txn` 等）は
   カタログの経路で使わない。走査量・応答時間を他テナントのオブジェクト数に依存させないため。
 - 定義・式・本文を返すすべての経路（以下「定義を返す経路」）には、OID の列と同じ可視性の検査を適用する。対象は種類で決め、
@@ -213,7 +215,7 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
   仮想所有者）。
 - 並び順: `ORDER BY` の無い問い合わせの行順は、可視の内容だけから決まる順（SCHEMA 名・オブジェクト名・列番号などの辞書順）とし、
   OID の大小に依らせない。共有の `public` の OID の払い出し方（D4・O1）によっては、OID の大小が他テナントの DDL の前後関係を
-  映しうるため（P1-1 の監査指摘）。PostgreSQL も `ORDER BY` の無い行順を保証しないので、互換性は損なわない。
+  映しうるため（security-auditor の監査指摘）。PostgreSQL も `ORDER BY` の無い行順を保証しないので、互換性は損なわない。
 - 本書はテナントをまたいで共有する名前空間を新しく作らない。組み込みの固定行（共有定義の仮想所有者を含む）の名前は全テナントで
   同じ予約名とし、その名前のロール等の作成は、他テナントの状態に依らない固定の応答で拒否する（O6）。
 - エラー: カタログの照会では他テナントの名前・内部キーを解決しないので、エラー文に出る名前は利用者が書いたものだけになる。
@@ -239,7 +241,7 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
   - UDF・トリガ関数・`DO` ブロックの本文のうち、定義として保存されるもの
   - 上の列挙に無い永続定義も既定で拒否する（default-deny。新しい永続定義の種類を足すときは、カタログを参照できないことを
     その Issue で確認し、許可する場合は本書を改める）
-  - カタログの表だけでなく、セッションの可視集合を読む関数・キャストも同じ扱いにする。OID 別名の型（D7）の入力・出力
+  - カタログの表だけでなく、セッションの可視集合を読む関数・キャストも同じ扱いにする。OID 別名の型の入力・出力
     （`'t'::regclass`・`oid::regclass::text` 等）、`to_regclass` などの `to_reg*`、`pg_get_*`、`has_*_privilege`、`*_is_visible`、
     `format_type`、`obj_description`・`col_description`、`pg_get_userbyid` など、D3 で提供する関数のうち可視集合・ACL を読むもの。
     判定は束縛段で、関数・キャストの解決時に行う。この扱いは下の 1 回限りの禁止された文の読み側にも適用する
@@ -252,9 +254,13 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
   - 書き込みの文の中のすべての式と副問い合わせ（`INSERT ... VALUES` の値、`UPDATE ... SET` の式、`ON CONFLICT` の式、
     `RETURNING`）。カタログの表への参照も、可視集合を読む関数・キャストも含む
 - ここでの「通常の SELECT」は、文の全体（すべての CTE・副問い合わせ・入れ子を含む）に書き込みを 1 つも含まないものに限る。
-  文のどこかに書き込み（書き込みを含む CTE〔`WITH x AS (INSERT ... RETURNING ...)` 等〕を含む）があれば、その文は上の禁止の
+  書き込みには、書き込みの文と書き込みを含む CTE（`WITH x AS (INSERT ... RETURNING ...)` 等）に加え、SELECT の形でも状態を
+  変える関数の呼び出し（`nextval`・`setval`・`set_config`・アドバイザリロックの取得・解放、書き込みを行いうる UDF 等）を含める。
+  副作用の無いことが分かっている関数（組み込みの読み取り専用の関数と、D3 で提供するカタログの関数）以外の呼び出しは、
+  副作用があるものとして扱う（fail-closed）。文のどこかに書き込みがあれば、その文は上の禁止の
   対象で、兄弟の CTE・副問い合わせ・外側の SELECT を含めて文の全体のどこからも、カタログの表と可視集合を読む関数・キャストを
-  参照できない（`0A000`）。各部分の文の種別ごとに判定して、読むだけの CTE を許すことはしない
+  参照できない（`0A000`）。各部分の文の種別ごとに判定して、読むだけの CTE を許すことはしない。判定は束縛段で行い、
+  拒否する文は状態を一切変えない（`setval` 等の更新の前に `0A000` になる）
 - 判定は外側の文やプロトコルではなく、実行の対象になる文の全体で行う。`EXPLAIN` は対象の文が通常の SELECT の場合だけ許し、
   `EXPLAIN ANALYZE` で DML を実行する場合や `EXPLAIN` で書き込みの文を説明する場合も、対象の文に上の規則を適用する。拡張
   クエリ（Parse）・`PREPARE` で準備する文も、準備の時点で同じ規則で判定する
@@ -273,35 +279,36 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
     `SELECT *` の形を PostgreSQL に近づけるため
 - `xid`・`aclitem`・`pg_lsn` など未提供の型の列（`relfrozenxid`・`relminmxid`・`datfrozenxid` 等）は持たない（参照は `42703`）。
   PostgreSQL との既知の差として記録する。ACL の列（`relacl`・`nspacl`）は `aclitem[]` を提供する段（段 4）までは持たない。
-- 漏えい経路になる列は D8 のとおり固定値にする。
+- 件数・ページ数など、`public` の物理表を通じて他テナントの行を映す列は、他テナントに依らない固定値にする（値は #3562 の U7）。
+  統計・サイズ・他セッションの状態を映す表・関数は提供しない（下の「提供しないもの」）。
 
 #### 段 1: 接続・型照会（Npgsql の型ロード、pgjdbc・Rails・psycopg・pgx の型照会）
 
 | 表・関数 | 実値列（主なもの） | 備考 |
 | -------- | ------------------ | ---- |
 | `pg_namespace` | `oid`・`nspname`・`nspowner` | 組み込み（`pg_catalog`・`information_schema`・`public`）＋自テナントの SCHEMA＋（一時表があれば）一時スキーマ |
-| `pg_type` | `oid`・`typname`・`typnamespace`・`typowner`・`typlen`・`typbyval`・`typtype`・`typcategory`・`typispreferred`・`typisdefined`・`typdelim`・`typrelid`・`typelem`・`typarray`・`typinput`・`typoutput`・`typreceive`・`typsend`・`typbasetype`・`typtypmod`・`typnotnull`・`typcollation`・`typndims` | 組み込み型（WIRE-13 の公告にある型と、その配列型）＋見える ENUM 型とその配列型＋見える relation の行型（`typtype='c'`。Prisma が `reltype > 0` で絞るため。一時表の行型は出さない。D4 の一時表の項） |
+| `pg_type` | `oid`・`typname`・`typnamespace`・`typowner`・`typlen`・`typbyval`・`typtype`・`typcategory`・`typispreferred`・`typisdefined`・`typdelim`・`typrelid`・`typelem`・`typarray`・`typinput`・`typoutput`・`typreceive`・`typsend`・`typbasetype`・`typtypmod`・`typnotnull`・`typcollation`・`typndims` | 組み込み型（WIRE-13 の公告にある型と、その配列型）＋見える ENUM 型とその配列型＋見える relation の行型（`typtype='c'`。Prisma が `reltype > 0` で絞るため。一時表の行型は出さない。一時表の OID はセッション限定で、セッションをまたいで型情報をキャッシュするクライアントが取り違えるため） |
 | `pg_class`（型ロードに要る範囲） | `oid`・`relname`・`relnamespace`・`reltype`・`relkind` | 行型の `typrelid` の結合先として。全列は段 2 |
 | `pg_attribute`（複合型の列） | `attrelid`・`attname`・`atttypid`・`attnum`・`attisdropped` | 全列は段 2 |
 | `pg_enum` | `oid`・`enumtypid`・`enumsortorder`・`enumlabel` | 見える ENUM 型だけ |
 | `pg_range` | `rngtypid`・`rngsubtype`・`rngmultitypid` ほか | 範囲型が無いため常に 0 行 |
 | `pg_proc`（組み込みの入出力関数） | `oid`・`proname`・`pronamespace` | `pg_type.typinput` 等が指す組み込み関数の固定行（Npgsql は `typreceive` を `pg_proc` へ結合する） |
 | 関数 | `to_regtype`・`format_type`（型名の表示に限る） | |
-| OID 別名の型 | `oid`・`regtype`・`regproc`（出力と、組み込みの固定行の関数名の入力。pgjdbc の `'pg_catalog.array_in'::regproc` 用）・`regnamespace` | D7 |
+| OID 別名の型 | `oid`・`regtype`・`regproc`（出力と、組み込みの固定行の関数名の入力。pgjdbc の `'pg_catalog.array_in'::regproc` 用）・`regnamespace` | 入出力・名前解決の規則は #3562 の U6 |
 
 #### 段 2: 存在確認・列定義（マイグレーションとアプリの通常動作）
 
 | 表・関数 | 実値列（主なもの） | 備考 |
 | -------- | ------------------ | ---- |
-| `pg_class` | `oid`・`relname`・`relnamespace`・`reltype`・`reloftype`・`relowner`・`relam`・`relpersistence`・`relkind`・`relnatts`・`relchecks`・`relhasindex`・`relhastriggers`・`relrowsecurity`・`relforcerowsecurity`・`relispopulated`・`relispartition`・`relhassubclass`・`reloptions`・`relpartbound`。固定: `relpages`・`reltuples`・`relallvisible`（D8） | 表（`r`）・ビュー（`v`）・matview（`m`）・索引（`i`）・SEQUENCE（`S`）。組み込みカタログ自身の行（`pg_catalog` 配下）も固定行で持つ |
-| `pg_attribute` | `attrelid`・`attname`・`atttypid`・`attlen`・`attnum`・`atttypmod`・`attndims`・`attnotnull`・`atthasdef`・`attidentity`・`attgenerated`・`attisdropped`・`attcollation`・`attislocal` | `attnum > 0` の列だけ（システム列は持たない）。`atttypid` は D6 |
+| `pg_class` | `oid`・`relname`・`relnamespace`・`reltype`・`reloftype`・`relowner`・`relam`・`relpersistence`・`relkind`・`relnatts`・`relchecks`・`relhasindex`・`relhastriggers`・`relrowsecurity`・`relforcerowsecurity`・`relispopulated`・`relispartition`・`relhassubclass`・`reloptions`・`relpartbound`。固定: `relpages`・`reltuples`・`relallvisible`（列の扱いの原則） | 表（`r`）・ビュー（`v`）・matview（`m`）・索引（`i`）・SEQUENCE（`S`）。組み込みカタログ自身の行（`pg_catalog` 配下）も固定行で持つ |
+| `pg_attribute` | `attrelid`・`attname`・`atttypid`・`attlen`・`attnum`・`atttypmod`・`attndims`・`attnotnull`・`atthasdef`・`attidentity`・`attgenerated`・`attisdropped`・`attcollation`・`attislocal` | `attnum > 0` の列だけ（システム列は持たない）。`atttypid` は RowDescription で公告する型 OID と一致させる（WIRE-13 のポインタ。細部は #3562 の U7） |
 | `pg_attrdef` | `oid`・`adrelid`・`adnum`・`adbin` | `adbin` は `pg_node_tree` 型（P3。段 2 で提供）。契約: 値は本サーバー独自の表現で、PostgreSQL の内部表現（`nodeToString` の形）とは一致しない。使える操作は `pg_get_expr(adbin, adrelid)`（既定値の式を正規化した SQL テキストで返す）と `text` へのキャスト（独自の表現のまま）だけで、binary 形式は `0A000`。`pg_index.indexprs`・`indpred`（段 3）も同じ契約 |
 | `pg_constraint` | `oid`・`conname`・`connamespace`・`contype`・`condeferrable`・`condeferred`・`convalidated`・`conrelid`・`contypid`・`conindid`・`confrelid`・`confupdtype`・`confdeltype`・`confmatchtype`・`conkey`・`confkey` | PK・UNIQUE・FK・CHECK |
 | `pg_depend` | `classid`・`objid`・`objsubid`・`refclassid`・`refobjid`・`refobjsubid`・`deptype` | `OWNED BY` の SEQUENCE → 列（`a`）と、制約 → 索引（`i`）だけ |
 | `pg_collation` | `oid`・`collname`・`collnamespace`・`collprovider` ほか | 組み込みの固定行（`default`・`C`・`POSIX` と提供済みの照合） |
 | `pg_description` | 全列 | `COMMENT` が無いため常に 0 行 |
 | 関数 | `pg_table_is_visible`・`pg_type_is_visible`・`format_type`・`pg_get_expr`・`pg_get_serial_sequence`・`obj_description`・`col_description`・`current_schemas`（FROM のある文）・`to_regclass` | 前提 P1〜P6 |
-| OID 別名の型 | `regclass`（入出力・キャスト） | D7 |
+| OID 別名の型 | `regclass`（入出力・キャスト） | 規則は #3562 の U6 |
 
 #### 段 3: reflection・introspection・メタデータ API
 
@@ -318,14 +325,14 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
 | `pg_tablespace` | `oid`・`spcname`・`spcowner` | `pg_default` の固定行（SQLAlchemy の reflection の表オプションと psql の `\d`・`\l+` が引く） |
 | `information_schema.schemata`・`tables`・`columns`・`views`・`sequences` | PostgreSQL 17 の列のうち棚卸しで参照されるもの（`columns` は `data_type`・`udt_schema`・`udt_name`・`is_nullable`・`column_default`・`character_maximum_length`・`numeric_precision`・`numeric_precision_radix`・`numeric_scale`・`datetime_precision`・`is_identity`・`is_generated` ほか） | `schemata`・`tables`・`views` は棚卸しの外だが利用が多いため含める。行の絞り込みは D9 |
 | 関数 | `pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_viewdef`・`pg_get_functiondef`・`pg_get_userbyid`・`has_table_privilege`・`has_schema_privilege`・`information_schema._pg_expandarray`（`current_database()` は P4 で提供する） | |
-| OID 別名の型 | `regrole`・`regprocedure` | D7 |
-| wire | RowDescription の table OID と attnum を D4 の OID と列番号で埋める。例外: 一時表の列は table OID・attnum とも 0 のままにする（一時表の OID はセッション限定で、別セッションでは別の一時表を指しうるため。D4 の一時表の項） | pgjdbc `ResultSetMetaData` 用。現状の 0 は「不明」として扱われる |
+| OID 別名の型 | `regrole`・`regprocedure` | 規則は #3562 の U6 |
+| wire | RowDescription の table OID と attnum を D4 の OID と列番号で埋める。例外: 一時表の列は table OID・attnum とも 0 のままにする（一時表の OID はセッション限定で、別セッションでは別の一時表を指しうるため） | pgjdbc `ResultSetMetaData` 用。現状の 0 は「不明」として扱われる |
 
 #### 段 4: psql のメタコマンド
 
 | 表・関数 | 備考 |
 | -------- | ---- |
-| `pg_database`（`oid`・`datname`・`datdba`・`encoding`・`datcollate`・`datctype`・`datlocprovider`・`datallowconn`） | 1 行だけ（D4。名前は O5） |
+| `pg_database`（`oid`・`datname`・`datdba`・`encoding`・`datcollate`・`datctype`・`datlocprovider`・`datallowconn`） | 1 行だけ（`datname` の値は #3562 の U7） |
 | `pg_trigger`（`oid`・`tgrelid`・`tgname`・`tgfoid`・`tgtype`・`tgenabled`・`tgisinternal`）・`pg_policy`（`oid`・`polname`・`polrelid`・`polcmd`・`polpermissive`・`polroles`・`polqual`・`polwithcheck`） | 自テナントの分だけ。`polqual`・`polwithcheck` は D1 の定義を返す経路に当たる |
 | `pg_rewrite`（ビューの `_RETURN`） | 見えるビューだけ |
 | `pg_statistic_ext`・`pg_publication`・`pg_publication_rel`・`pg_publication_namespace` | 常に 0 行 |
@@ -334,10 +341,10 @@ D4 の「範囲の分割」より後（案 B・P1・採らない代替案）と 
 
 #### 提供しないもの
 
-D8 の漏えい評価で出さないと決めたもの（`pg_stat_*`・`pg_statio_*`・`pg_stat_activity`・`pg_locks`・`pg_prepared_xacts`・
+他テナントの行・他セッションの状態を映すため出さないもの（`pg_stat_*`・`pg_statio_*`・`pg_stat_activity`・`pg_locks`・`pg_prepared_xacts`・
 サイズ系関数・`pg_authid`・`pg_shadow`・`pg_statistic`・`pg_settings`）と、上の表に無いカタログの表・ビュー・関数は、組み込み
 SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同じ）とする。未修飾の名前でどこまでをカタログとして扱うか
-（暗黙の `pg_catalog` の探索で打ち切る名前と、利用者の表へのフォールスルー）は D10 の検討材料で、§9 の U5 で決める。
+（暗黙の `pg_catalog` の探索で打ち切る名前と、利用者の表へのフォールスルー）は #3562 の U5 で決める。
 未提供の名前を `42P01` にしない理由: 実在する PostgreSQL のカタログについて「無い」と答えると
 道具が誤った分岐をとるため、「未対応」と区別して返す。
 
@@ -359,316 +366,93 @@ SCHEMA で修飾して参照したとき `0A000`（固定文言。現状と同�
 | 範囲 | 用途 | 払い出し |
 | ---- | ---- | -------- |
 | 1〜16383 | 組み込み（`pg_catalog`=11・`public`=2200・組み込み型・組み込みカタログの relation・入出力関数・アクセス方式・照合・言語・共有定義の仮想所有者） | PostgreSQL 17 の固定値に合わせる（`pg_catalog`=11・`public`=2200 は [pg_namespace.dat](https://raw.githubusercontent.com/postgres/postgres/29275b1d177096597675b5c6e7e7c9db2df8f4df/src/include/catalog/pg_namespace.dat)。`information_schema` は PostgreSQL では initdb ごとに変わるため、16384 未満の未使用値を 1 つ固定で選ぶ） |
-| 16384〜2^30−1 | 共有の `public` のオブジェクトとその従属物（下の P1 案 b・c・d を採る場合だけ使う。案 a を採る場合は使わず、`public` のオブジェクトもテナントの範囲で払い出す） | 未決（§9 の U1） |
-| 2^30〜2^31−2^24−1 | テナントのオブジェクト（SCHEMA・その配下・UDF・ロール・トリガ・ポリシー）とその従属物。案 a では、そのテナントから見た `public` のオブジェクトも含む | テナントのスコープごとに独立に払い出す（方式は §9 の U4） |
+| 16384〜2^30−1 | 共有の `public` のオブジェクトとその従属物に予約する（使うかどうかは払い出し方式による。使わない方式では、`public` のオブジェクトもテナントの範囲で払い出す） | #3562 の U1 で決める |
+| 2^30〜2^31−2^24−1 | テナントのオブジェクト（SCHEMA・その配下・UDF・ロール・トリガ・ポリシー）とその従属物。共有の範囲を使わない方式では、そのテナントから見た `public` のオブジェクトも含む | テナントのスコープごとに独立に払い出す（方式は #3562 の U4） |
 | 2^31−2^24〜2^31−1 | 当該セッションの一時表とその従属物 | セッションごとに独立に払い出す（永続化しない） |
 
 - 2^31 以上を使わない。OID を符号付き 32 bit で扱うクライアントで負の値にならないようにする。
 - 範囲から公開範囲かテナント範囲かが分かるが、これは `relnamespace` から既に分かる情報で、他テナントの情報を含まない。
 - 範囲を使い切ったら、その範囲を進める DDL を固定文言の `54000` で拒否する。判定はそのスコープ（自テナント・自セッション）の状態
-  だけで決まる。共有の範囲の枯渇の扱いは §9 の U1 で決める。
-
-#### 検討材料: スコープ別の単調カウンタと OID 台帳（案 B。§9 の U3・U4）
-
-以下、D4 の残りは決定ではなく、I1 で比較・決定するための検討材料である（§4 冒頭）。
-
-テナントの SCHEMA 配下・UDF・ロール・トリガ・ポリシーと一時表をこの方式で払い出す案。共有の `public` のオブジェクトの払い出しは、
-次節の P1 の比較（オーナー決定 O1: 案 a と案 d を I1 で比較）で決める。
-
-- 新しい redb 表を 2 つ置く（遅延作成）。
-  - 正引き: キー `(スコープ, 種別, オブジェクトの鍵)` → OID
-  - 逆引き: キー `(スコープ, OID)` → `(種別, オブジェクトの鍵)`
-  - スコープは「テナント（`tenant_id`）」（案 b〜d では加えて「共有」）。**キーの先頭に置き**、他テナントの行を構造上引かない
-    （SCHEMA・ロールと同じ流儀。所有者表のようにテナントを末尾に置く形〔§2.1〕にはしない）
-  - カウンタはスコープごとに 1 行。再利用しない
-- オブジェクトの鍵
-  - 上位のオブジェクト（relation・ENUM 型・SCHEMA・UDF・ロール・トリガ・ポリシー）は内部キー（`public` は裸の名前、SCHEMA 配下は
-    `#<schema_id>.<name>`、UDF は `(function_key, arg_signature)` 等）
-  - 従属物（制約・既定値・行型・配列型・`_RETURN` 規則）は `(親の OID, 従属の種別, 名前または列番号)`。親の OID は改名で
-    変わらないため、改名で書き換えるのは上位のオブジェクトの正引き 1 行だけで済む
-- 追随は DDL と同じ write txn で行う。作成で正引き・逆引きを書き、削除で両方を消す。改名・`SET SCHEMA` では、正引きの鍵の
-  付け替えと、逆引きの値（オブジェクトの鍵）の書き換えを**同じ write txn で両方**行う。逆引きに旧い鍵を残さない。改名の後に
-  旧い名前で作り直したオブジェクトは新しい OID を得て、元の OID は改名先を指し続ける。
-- 値の払い出しは PostgreSQL の OID カウンタと同じく**非トランザクション**とし、未 commit の DDL で払い出した値も再利用しない。
-  - SQL-80 のポインタのとおり、DDL を行ったセッション自身はトランザクションの中で未 commit の OID を読める。ROLLBACK・
-    savepoint への巻き戻しでカウンタを戻すと、同じ値が別のオブジェクトに付き、その値を読んだクライアントのキャッシュ（R4）が
-    取り違える。
-  - 規則: 払い出してよいのは、永続化済みの「先取りの上限」より下の値だけとする（PostgreSQL が OID の先取りを WAL に書いてから
-    払い出すのと同じ考え方）。プロセス内にスコープごとの「次の値」を持ち、払い出しのたびに進め、巻き戻しでは戻さない。
-  - 先取りの更新: 次の値が永続の上限に達したら、上限を「次の値 + max(B, その払い出しで要る数)」まで進め、その更新を
-    **利用者の txn と独立に**永続化してから払い出しを続ける（B は 1 回の先取りの幅。I1 で決める）。独立の永続化なので、
-    利用者の txn の巻き戻しでは上限は戻らない。利用者の txn が redb の write txn を持っている間でも書けるよう、媒体（別の
-    ファイルへの fsync 付きの追記など）と、バックアップ・PITR・レプリケーションでの扱いは I1 で決める。
-  - 帰結: 再起動の直後・新しいテナントの最初の DDL・巻き戻しの繰り返しの後・1 つの txn で多数の OID を要するマイグレーション
-    でも、払い出しは上限で止まらない（`54000` は範囲を使い切った場合だけ）。再起動時は永続の上限から数え始める（先取りした
-    未使用の値は欠番になる）。上限より下の値は常に永続化済みなので、公開済みの値は巻き戻しと再起動を経ても再び払い出されない。
-    先取りの更新はそのスコープの払い出しのときだけ起き、欠番は自テナントの操作か再起動だけで決まり、他テナントの情報を
-    含まない（R1 は満たす）。先取りはスコープごとに独立で、他テナントの操作では進まない。
-- 一時表はセッションの一時カタログに OID を持たせ、台帳を使わない。一時表の OID はセッションの中でだけ意味を持ち、
-  別セッションでは同じ値が別の一時表を指しうる。セッションをまたいで再利用される型情報（Npgsql はデータソース単位で
-  `pg_type` をキャッシュする）が一時表の行型を取り違えないよう、一時表には行型を作らない（`pg_class.reltype = 0`、`pg_type` に
-  一時表の行型の行を出さない）。一時表の relation の OID は、一時表の列の RowDescription の table OID を段 3 以降も 0 のままにする（D3 段 3）ため結果の列からは得られず、カタログの照会で
-  得るしかない。棚卸し（§3）の範囲で relation の OID を接続をまたいで保持するクライアントは見つけていない（〔要約経由〕）。I1 で、一時表を作った 2 つのセッションで `pg_type` の行と型ロードの結果が
-  食い違わないことを確かめる。
-- 既存 DB の移行: 台帳の無いオブジェクトには、プライマリの起動時に 1 つの write txn で OID を付与する（スコープごとに
-  `(種別, 鍵)` の昇順。テナントごとに独立に数えるため、あるテナントの付与順は他テナントのオブジェクトに依存しない）。冪等に作り、
-  付与済みなら何もしない。
-- レプリカ・読み取り専用の文は付与しない（R6）。台帳に OID が無いオブジェクトは D1 のとおり返さない。
-- バックアップ・PITR・レプリケーションと savepoint の巻き戻しは、`storage/table_image.rs` の `SHAPES`（engine が使う
-  `(K, V)` の型の組の一覧）に載った形の表だけを扱い、未知の形の表は fail-closed で拒否する。台帳の表は既存の形を再利用するか、
-  新しい形を `SHAPES` に登録する必要がある。どちらにするかと、各経路で OID が保たれることは実装 Issue I1 の受け入れ条件にする。
-  論理ダンプ（[logical-dump.md](logical-dump.md)）からの復元は DDL を再実行するため OID が振り直される（`pg_dump` と同じ）。
-
-#### P1. 共有の `public` のオブジェクトの OID（監査指摘 P1-1。検討材料。§9 の U1〜U3）
-
-共有のカウンタ 1 本で `public` のオブジェクトに払い出すと、OID の欠番と進み幅から、他テナントが行った `public` の DDL の有無・
-回数と、従属物（制約・既定値・行型など）の数が観測できる（`public` へ DDL できるテナントは、自分の DDL の前後の OID を比べて
-間を数えられる）。`public` のオブジェクトは存在中は全テナントに見えるが、「作って消した」履歴と従属物の数はテナントの操作の
-痕跡であり、既定で塞ぐ。**オーナー決定（2026-11-21・O1）: 既定で塞ぎ、案 a と案 d を I1 で比較して決める。**
-案 c は `public` の DDL をサーバー管理経路に限る場合だけ選びうる。
-
-案の採用条件の候補（PR レビューで加えた。比較の基準として確定するかは §9 の U1。案 d の時間差は U2、復旧・昇格は U3）:
-
-- K1: 他テナントの `public` の DDL の有無・回数・従属物の数が、OID の欠番・進み幅・順序に現れない（P1-1）
-- K2: R4（改名で変わらない。削除・巻き戻しの後に再利用しない）
-- K3: R6（読み取りで書かない）
-- K4: 可用性。同じスナップショットで名前を解決できる `public` のオブジェクトは、既存の接続・読み取り専用の接続・レプリカでも
-  カタログに出る（段 2 の存在確認が偽陰性にならない）
-- K5: 作成の成否（`54000` 等）と所要時間が、他テナントの過去の DDL の履歴に依存しない（無視できる確率を除く）
-
-| 案 | 内容 | 評価 |
-| -- | ---- | ---- |
-| a. テナントのカウンタで払い出す | `public` のオブジェクトにも、各テナントのカウンタから OID を払い出す。台帳の鍵は名前ではなく、`public` のオブジェクトに作成時に付ける**名前と独立な識別子**（改名で保つ。同名の作り直しでは新しい値）とし、`(テナント, 種別, 識別子)` で持つ。払い出すのは**そのテナントの書き込みの時点**（プライマリでの接続確立時と、そのテナントの write txn の中）で、その時点に存在し、まだ OID の無いオブジェクトだけに付ける | K2・K3 は満たす（識別子を鍵にすれば、他テナントが改名しても割り当ては引き継がれる）。**K1・K5 を満たさない**: 自テナントの書き込みの時点に存在した他テナントの `public` のオブジェクトの分も自テナントのカウンタを進め、後に削除されても消費が残るため、自テナント固有の OID と枯渇の時点に他テナントの DDL が現れる（`public` 用のカウンタを分ければ固有の OID からは切り離せるが、`public` 用のカウンタの欠番と枯渇には残る）。**K4 も満たさない**: 他テナントが `public` に作った表は、自テナントの次の書き込みまでカタログに出ず、書き込まない接続・レプリカでは出ないままになる。読み取りで書かずにこれを解消する手段は見つかっていない。書き込み量は「増えた `public` のオブジェクト数 × 払い出すテナント数」。削除時に全テナントの行を消すと所要時間が他テナントの払い出し数を映すため、各テナントの次の払い出しで片付ける |
-| a'. 案 a を `public` の DDL の時点で全テナントへ払い出す | `public` の DDL の write txn で全テナントのカウンタを進める | **K1 を満たさない**（作って消したオブジェクトも各テナントのカウンタを進める）。DDL の所要時間がテナント数を映す。採らない |
-| a''. 案 a を初めて見えた時点（カタログの照会時）に払い出す | | **K3 を満たさない**（代替案 F と同じ）。採らない |
-| b. `public` の relation だけ HMAC 写像 | `OID = 共有の範囲の先頭 + HMAC(サーバー鍵, public の鍵) mod 範囲の幅`。カウンタを持たない | **K2 を満たさない**（鍵が名前なので改名で変わり、同名の作り直しで同じ値が戻る。代替案 C と同じ）。2^30 の範囲では約 1 万件で 5% 程度の衝突があり、振り直しの順序次第で既存の OID がずれうる |
-| d. 作成時に乱数で引く | `public` のオブジェクトの作成の write txn で、共有の範囲から暗号論的乱数で OID を引く。共有の台帳に持ち、改名で鍵を付け替える。削除した値と巻き戻しで捨てた値は墓標として残し、衝突判定に含める | K1・K3・K4 は満たしうる（値は作成時に決まり、既存の接続・レプリカにも同じスナップショットで見える。I1 で確かめる）。K2 と K5 は次の両立条件を満たす場合だけで、K5 の時間差は未解決（§9 の U2） |
-| c. 共有のカウンタのまま許容する | 現行の案 B のまま | **K1 を満たさない**。許容できるのは `public` の DDL がテナントの外のサーバー管理経路だけに限られる場合（role ADR D6 の方向）で、そのとき観測できるのは管理経路の DDL の回数と従属物の数が上限。現状は `--ddl-allowed-users` のテナントが `public` に DDL できるため、この条件は満たさない |
-
-- 案 d の両立条件の候補（K2・K5。I1 で検証して明記する。§9 の U2・U3）。
-  - 墓標: 削除した値は共有の台帳に墓標として残す。引いた値は、返す前に上の先取りと同じく利用者の txn と独立に「引いた値」と
-    して永続化し、commit されなかった値は巻き戻しの時点と再起動時に墓標にする。これで巻き戻しと再起動を経ても再利用しない
-    （確率の残余を残さない）
-  - 上限は全テナント共通にしない（全体の上限を置くと、他テナントの過去の作成・削除で自テナントの作成が `54000` に変わり、
-    K5 に反する。PR レビューの P0 指摘）。代わりに、テナントが共有の範囲から引いた値の総数に上限 M を置き、超えたら固定文言の
-    `54000` にする。総数には従属物（制約・既定値・行型など）の値と、削除・巻き戻しで墓標になった値を含む。到達は自テナントの
-    履歴だけで決まるが、減らないため、そのテナントの寿命の全体で足りる大きさに M を決める
-  - 累積の総枠 T: 墓標はテナントの廃止・枠の変更の後も残るので、衝突確率の前提は現在のテナント数ではなく、これまでに与えた
-    枠の累積の総和で置く。配備時に T を固定し、テナントの追加と枠の増加は管理経路で行い、与えた枠の累積の総和（廃止した
-    テナントの枠と増加前の枠を含み、減らさない）が T を超える追加・増加は管理経路で拒否する。共有の範囲の生存と墓標の総数は
-    常に T 以下になる。管理経路の拒否はテナントの操作の応答には現れない
-  - 1 回の作成で引く候補の数 k を固定し、k 個すべてを照合して未使用の最初を採る（引き直しの有無による所要時間の差を除く。
-    共有の台帳の生存行・墓標の蓄積量による所要時間の差〔索引の深さ・読むページ・照合の後の書き込み〕はこれでは除けず、
-    衝突の失敗率 ε もこの差を制限しない。§9 の U2）。
-    候補は共有の範囲の N = 2^30 − 16384 個の値から、暗号論的乱数で独立かつ一様に引く（剰余の偏りを避けるため棄却法を使う）。
-    埋まっている値は常に T 個以下なので、1 個の候補が衝突する確率は T ÷ N 以下、k 個すべてが衝突する確率は (T ÷ N)^k 以下に
-    なる（埋まるほど失敗しやすくなるが、この上界は満杯に近い状態でも成り立つ）。1 つの DDL が払い出す OID の数を m とすると、
-    その DDL が衝突で失敗する確率は和の上界で m × (T ÷ N)^k 以下になる。1 つの DDL で払い出せる数の上限 m_max と、DDL ごとに
-    許容する失敗確率 ε を I1 で定め、m_max × (T ÷ N)^k ≤ ε となるよう T と k を決め、根拠を I1 に記録する。衝突で k 個とも
-    使えなかった DDL は固定文言の `54000` で失敗し、確率は ε 以下に抑える。
-    累積の総枠 T をテナントの追加・廃止・枠の変更を通じて保てる構成（管理経路の拒否を運用として受け入れられる構成）でだけ
-    案 d を採り、保てない構成では採らない
-  - 共有の範囲の値は乱数なので、値の大小・間隔から履歴は読めない（D1 の並び順は OID に依らない）
-- 案 a でも、カウンタの値は削除や巻き戻しで再利用しない（上の非トランザクションの払い出しと同じ規則）。
-- 決定は I1 で行う（O1。案 a と案 d を比較する。§9 の U1）。上の評価は暫定で、案 a は K1・K4・K5 を満たさないと見ているが、
-  案 d も K5 の時間差（U2）と復旧・昇格の後の再利用（U3）が未解決で、現状の構成で K1〜K5 をすべて満たす案はまだ無い。I1 では、
-  3 テナントでの欠番・進み幅・順序の非観測性、可用性（K4）、書き込み量、接続確立の遅延、レプリカでの見え方を比べ、結果と
-  選んだ案を本書に追記してオーナーの承認を得る。
-- 採れる案が無い構成の扱い（案。§9 の U1 で決める）: 案 d の累積の総枠 T を保てず、案 c の条件（`public` の DDL を
-  サーバー管理経路に限る）も満たさない
-  構成では、カタログ（段 1 以降）を有効にしない。組み込み SCHEMA の relation は現状どおり `0A000` のままにし（fail-closed）、
-  起動時に構成から判定して警告を出す。カタログを使うには、構成を案 d または案 c の条件を満たすよう改める。判定と警告は
-  I1 の受け入れ条件にする。
-
-#### 検討材料: 比較で退けた代替案（§9 の U4）
-
-| 案 | 内容 | 採らない理由 |
-| -- | ---- | ------------ |
-| A. 内部 ID をそのまま出す | SCHEMA・UDF・ロール等の内部 ID を OID にする | 内部 ID は全テナント共有のカウンタで、値と空きから他テナントの作成回数が分かる（R1 違反）。schema ADR D2 も内部 ID を応答に出さないと決めている |
-| A'. PostgreSQL と同じ全体で 1 本のカウンタ | 全オブジェクトを 1 本の新しいカウンタで数える | 他テナントの DDL で空きができる（R1 違反） |
-| C. テナント鍵つきの写像（全オブジェクト） | `OID = 範囲の先頭 + HMAC(サーバー鍵, スコープ ‖ 種別 ‖ 鍵) mod 範囲の幅`。台帳を持たない | 表・ビュー・索引には改名で変わらない内部 ID が無く、鍵が名前になるため、改名で OID が変わり、同名で作り直すと同じ OID が戻る（R4 違反。キャッシュした型情報を取り違える）。2^30 の範囲では可視集合の中の衝突が無視できず（約 1 万件で 5% 程度）、衝突の解決順を可視集合だけで決めると、後から作ったオブジェクトが既存の OID をずらしうる。サーバー鍵の保管・レプリカとの共有・復元時の扱いも要る。`public` に限った形は P1 の案 b として比較する |
-| D. 問い合わせ時の順位 | 可視集合を並べた順位を OID にする | 作成・削除のたびに他のオブジェクトの OID が変わる（R4 違反） |
-| E. セッション単位の仮想 OID | 接続ごとに初めて見た順で払い出す | 同じテナントの別接続で OID が食い違う。Npgsql はデータソース（接続プール）単位で型情報を共有するため壊れる（R4 違反） |
-| F. 照会時に台帳へ遅延で書く | カタログを読んだ時点で未割り当てのオブジェクトに払い出す | 読み取りの文が書き込みになり、読み取り専用トランザクション・レプリカで動かず、単一ライタの待ちを読み取りに持ち込む（R6 違反） |
-
-### D5. 列挙と逆引きのコスト（検討材料。§9 の U7）
-
-- 正引き・逆引きともにスコープ先頭のキーで、自テナント（と共有・自セッション）の範囲だけを引く。
-- 逆引きで他テナントの OID の値を与えられても、自テナントのスコープにその値が無ければ「無い」になる。他テナントの台帳は読まない。
-- カタログの照会は、可視集合の件数に比例するコストに収める。可視集合の上限は既存の上限（`MAX_LIST_TABLES` 等）から決まる。
-- トリガ・ポリシーは可視な表ごとの `(table_key, 自テナント)` の接頭辞走査で引く。`pg_trigger`・`pg_policy` の列挙コストは可視な表の
-  数に比例する（他テナントのトリガ・ポリシーの件数には依らない）。
-- 所有者は可視な relation・SCHEMA・関数ごとの点引き（`(種別, 対象, 自テナント)`）で引く。所有者表はテナントがキーの末尾にあり、
-  テナント単位の列挙は全行走査になるため（§2.1）、カタログの経路では列挙しない。
-
-### D6. 型 OID と WIRE-13 の整合（検討材料。§9 の U7）
-
-- 組み込み型の OID・`typname`・`typlen` の情報源は 1 つにする。engine 側（カタログを導く側）に組み込み型の表を置き、
-  wire-server の `WireType` との一致を単体テストで固定する（crate の境界を越えて wire-server から engine へ依存する向きは
-  既存どおり）。どちらを正にするかの機械的な形（`WireType` を engine の表から生成するか、往復テストで照合するか）は実装 Issue I3 で決める。
-- `pg_attribute.atttypid`・`format_type`・`information_schema.columns.data_type` は、RowDescription で公告する型 OID と一致させる。
-  現状の公告では ENUM 列・VECTOR 系列は `text`（25）なので、カタログでも `text` を返す（O2）。
-- ENUM 型そのものは `pg_type`（`typtype='e'`）・`pg_enum` に出す（Npgsql・SQLAlchemy・Prisma が ENUM の語彙を読むため）。
-  列の型と型の一覧が食い違う点は O2 で判断を仰ぐ。
-- `id` 疑似列は `numeric`（1700）として出す（WIRE-13 と同じ）。
-
-### D7. OID の別名の型（検討材料。§9 の U6）
-
-PostgreSQL 17 の挙動（[datatype-oid](https://www.postgresql.org/docs/17/datatype-oid.html)・
-[regproc.c](https://raw.githubusercontent.com/postgres/postgres/1218ca9956ee60afc6975f14c1a4c953bd6bbaa7/src/backend/utils/adt/regproc.c)）に合わせ、
-名前の解決だけをテナントの可視集合に閉じる。
-
-| 型 | 段 | 入力（名前 → OID） | 出力（OID → 名前） |
-| -- | -- | ------------------ | ------------------ |
-| `oid` | 1 | 10 進の数 | 10 進の数 |
-| `regtype` | 1 | 型名（別名 `integer` 等と `[]` を含む。ENUM は可視集合で解決） | `format_type` と同じ表示 |
-| `regproc` | 1（出力と組み込みの入力）・3（UDF の入力） | 関数名。段 1 は組み込みの固定行（`array_in` 等の入出力関数）だけ、段 3 で可視の UDF を加える | 関数名 |
-| `regnamespace` | 1 | SCHEMA 名（D1 の可視集合） | SCHEMA 名 |
-| `regclass` | 2 | relation 名（解決順は D10 のとおり FROM 句と同じ。修飾名も可） | relation 名。`search_path` で見えないときは SCHEMA で修飾 |
-| `regrole`・`regprocedure` | 3 | ロール名（自テナント）・関数名と引数型 | 同左 |
-| `regoper`・`regoperator`・`regcollation`・`regconfig`・`regdictionary` | 提供しない | `0A000` | — |
-
-- `regclass` の名前の解決は、FROM 句の relation と同じ解決器（schema ADR D4・D5）を使う。第 2 の解決器を作らない。優先順は
-  D10 に一本化し（一時表 → 暗黙の `pg_catalog` → `search_path`）、入力と出力（修飾の要否の判定）も同じ解決結果に従う。
-- `regclass` 以外の型（`regtype`・`regproc`・`regprocedure`・`regnamespace`・`regrole`）は、解決する対象の種類ごとに規則が
-  違う（`regprocedure` は引数型でオーバーロードを区別し、`regrole` は SCHEMA の探索順を使わない等）。種別ごとの名前解決・
-  曖昧性・不在応答は §9 の U6 で決める。どの型でも、解決の対象を自テナントの可視集合（D1）に限り、他テナントの名前を
-  不在と同じ応答にすることは共通とする。
-- 不在と他テナント: 名前が可視集合に無ければ、PostgreSQL と同じく `42P01`（`relation "<入力>" does not exist`。`regtype` は
-  `42704` とみているが実機確認は I3）。修飾子が他テナントの SCHEMA でも存在しない SCHEMA でも同じ応答にする（PostgreSQL の `regclassin` は
-  `RangeVarGetRelid` を `missing_ok=true` で呼び、見つからなければ `42P01` を返す。修飾子の SCHEMA が無い場合も同じ経路になる
-  と読めるが、実機での確認は実装 Issue I4 で行う）。エラー文に出るのは利用者が書いた入力だけ。
-- `to_regclass`・`to_regtype` 等は、不在と他テナントのどちらでも NULL。
-- 数の入力（`'16390'::regclass`）は、PostgreSQL と同じく存在を確かめずに受け付ける（実機確認は I4）。
-- 出力: 0 は `-`、可視集合に無い OID は 10 進の数（PostgreSQL と同じ）。他テナントのオブジェクトの OID と同じ値を渡されても、
-  自テナントの可視集合で解釈するだけなので、他テナントの名前は出ない。
-- 見えない OID を裸の数で出すことの帰結（いずれも仕様として固定する）。
-  - OID は呼び出し元の可視集合の中でだけ解釈するので、他テナントのオブジェクトの OID と同じ値が、範囲の重なる自テナントの
-    別のオブジェクトに当たることがある。これは仕様で、他テナントの情報は出ない（R2）
-  - 台帳の欠損などで自テナントのオブジェクトの OID が逆引きできない場合も裸の数になる。名前を推測して出さないので、fail-closed の
-    期待どおりの挙動である
-  - 上の 2 点はテストで固定し、PostgreSQL 17 の出力（`-`・裸の数）との一致は I4 の実機確認を必須にする
-- `pg_get_userbyid`・`has_table_privilege(oid, ...)` 等の OID を受け取る関数も同じ規則で、可視集合に無い OID には PostgreSQL が
-  存在しない OID に返す値（`unknown (OID=<n>)`・NULL。実機確認は I4・I5）を返す。
-- キャスト: `oid` と各別名の型の間、`int4`・`int8` から `oid`、別名の型から `text` を提供する。別名の型と `oid` の比較
-  （`c.oid = 'x'::regclass`）を許す。binary 形式（WIRE-14 のポインタ）の対応は段 1 の Issue で決める（Npgsql が binary を
-  要求するかは未確認）。
-
-### D8. 件数・サイズ・統計の扱い（漏えい経路の評価。検討材料。§9 の U7）
-
-| 対象 | 漏えい経路 | 決定 |
-| ---- | ---------- | ---- |
-| `pg_class.reltuples`・`relpages`・`relallvisible` | `public` の表は全テナントの行を同じ物理表に持つため、件数・ページ数が他テナントの行数を含む | 固定値（`reltuples = -1`〔一度も VACUUM・ANALYZE されていない「件数不明」の値。[catalog-pg-class](https://www.postgresql.org/docs/17/catalog-pg-class.html)〕・`relpages = 0`・`relallvisible = 0`） |
-| `pg_stat_*`・`pg_statio_*`（`n_live_tup`・`seq_scan` 等） | 同上。加えて他テナントの読み書きの頻度 | 提供しない（`0A000`） |
-| `pg_stat_activity`・`pg_locks`・`pg_prepared_xacts` | 他セッション・他テナントの接続と文 | 提供しない |
-| `pg_table_size`・`pg_relation_size`・`pg_total_relation_size`・`pg_database_size` | 物理サイズが他テナントの行を含む | 提供しない（psql の `\dt+`・`\l+` は動かない。O4） |
-| `xid` 系の列・`txid_current()`・システム列 `xmin` 等 | 全体のトランザクションの進み方から他テナントの書き込み量が分かる | 持たない |
-| SEQUENCE の採番状態 | テナント別に持つが、`pg_sequence` は定義だけを出す | `pg_sequence` に状態を出さない。状態は既存の `currval` 等の関数だけ |
-| `pg_settings`・GUC | サーバー設定はテナント固有の情報ではないが、運用上の上限等を出す | `pg_settings` は提供しない。`SHOW`・`current_setting` で読める GUC を前提 P4・P5 で個別に選ぶ |
-| 応答時間 | 列挙が他テナントの件数に比例すると時間差が出る | D1・D5 のとおり自テナントの範囲だけを走査する |
-
-### D9. ロール権限による絞り込み（検討材料。§9 の U7）
-
-- 順序は「テナントの可視集合（D1）→ ロール権限」とし、他テナントのオブジェクトに権限判定を走らせない（role ADR D10 と同じ）。
-- `pg_catalog` の表・ビュー: PostgreSQL 17 と同じく、ロール権限では絞らない。PostgreSQL ではカタログは一般の利用者が読め、
-  権限の無いオブジェクトの行も見える。本サーバーでは、それを自テナントの可視集合の中に限る。
-- `information_schema`: PostgreSQL 17 と同じく、権限で絞る。例えば `tables` は「所有者であるか、何らかの権限を持つ表・ビューだけ」
-  （[infoschema-tables](https://www.postgresql.org/docs/17/infoschema-tables.html)）。判定は role ADR D8 の共通ゲートの関数を使い、
-  ACL は自テナントの分だけを見る。
-- `has_table_privilege`・`has_schema_privilege` 等は、可視集合で名前を解決してから同じゲートで判定する。他テナントの名前は不在と同じ応答。
-
-### D10. 名前解決の変更点（検討材料。§9 の U5）
-
-- 暗黙の `pg_catalog` を relation の解決にも入れる。PostgreSQL と同じく、`search_path` に `pg_catalog` が明示されていなければ
-  一時表の次・`search_path` の要素より前に `pg_catalog` を引く。
-- 互換性: 現状は組み込み SCHEMA を飛ばすため、`public` に `pg_class` 等と同名の利用者の表があれば未修飾名で引ける。変更後は
-  カタログが先に当たる（PostgreSQL と同じ）。O10 の決定のとおり、既存 DB にカタログと同名の利用者の表があるかを
-  起動時に検出して警告し、破壊的変更として CHANGELOG に記す。どちらも実装 Issue I2 の成果物に含める。
-- `information_schema` は `search_path` に明示したときだけ引く（PostgreSQL と同じ）。
-- `current_schema()`・`current_schemas()`・`SHOW search_path` の値は現状のまま（schema ADR §11）。`pg_namespace` に出す SCHEMA の
-  集合と `current_schemas` の要素の実在判定は同じ可視集合から導く。
-- 一時スキーマの表示名は `pg_temp`（schema ADR §11 と同じ。PostgreSQL の `pg_temp_N` ではない）。`pg_my_temp_schema()` はその OID。
-- [schema-tenant-namespace.md](schema-tenant-namespace.md) の D9（システムカタログは対象外で `0A000`）と D4 の手順 3 は、
-  本書の承認時に本書で置き換える。D9 の本文は本書の承認後に別コミットで「本書へのポインタ」に改める（本コミットでは変えない）。
-  spec 側の追記（TASK-350 の成果物のうち spec に属するもの）は spec リポで扱う。
+  だけで決まる。共有の範囲の枯渇の扱いは #3562 の U1 で決める。
+- 共有の `public` のオブジェクトの OID は、共有のカウンタ 1 本で払い出すと他テナントの `public` の DDL の有無・回数・従属物の
+  数が欠番と進み幅から観測できるため、既定で塞ぐ（O1）。払い出し方式の比較と採否は #3562 の U1〜U3 で決める。
 
 ## 5. 実装 Issue の分け方と受け入れ条件の骨格（案。起票はオーナー承認の後）
 
 | Issue | 内容 | 前提 | テスト観点 |
 | ----- | ---- | ---- | ---------- |
-| I1 OID 台帳 | D4 の台帳・範囲・カウンタ、全 DDL 経路（作成・削除・改名・`SET SCHEMA`・`CASCADE`・ロールバック）への結線、起動時の付与、一時表のセッション内 OID | なし | (a) テナント B の作成・削除・ロールバックの前後で、テナント A の次の OID と既存の OID が変わらない (b) A と B の最初のオブジェクトが同じ OID 値になる (c) 再起動・改名で OID が変わらず、削除後に再利用しない (d) レプリカ・読み取り専用トランザクションで台帳へ書かない (e) バックアップ・PITR・レプリケーション後に OID が一致 (f) 起動時の付与が冪等で、付与順が他テナントに依存しない (g) 範囲の枯渇が `54000` で、他テナントの状態に依存しない (h) 台帳のキーはスコープ（テナント）を先頭にし、テナント単位の列挙が範囲走査で済む。所有者はカタログの経路で可視な relation ごとの点引きに限り、所有者表 `object_owners`（テナントが末尾）をテナント先頭へ組み替えるかを比較して決める (i) D4 の P1 の案 a・d・c を比較し（案 d の新しい `public` の OID は、§5 の共通の検証のとおりラベルへの置き換えと分布の検定で比べる）、`public` の DDL の作成・削除・従属物の増減が他テナントの OID の欠番・進み幅・順序に現れないことを 3 テナントで確かめ、選んだ案を本書に追記する (j) 改名・`SET SCHEMA` の後、`regclass` の出力が新しい名前になり、旧い名前で作り直したオブジェクトは新しい OID を得て、元の OID は改名先を指す (k) トランザクションの中で読んだ未 commit の OID が、ROLLBACK・savepoint への巻き戻しの後に別のオブジェクトへ払い出されない (l) 案 d を採る場合、削除済みの値と巻き戻しで捨てた値を再利用せず、引き直しの有無で応答・所要時間が変わらず、`54000` の判定が自テナントの履歴だけで決まる (m) 1 つの txn で先取りの上限を越えて払い出した後の巻き戻しと再起動を経ても、公開済みの値が再び払い出されない。再起動の直後の DDL・新しいテナントの最初の DDL・先取りの幅を越える数の OID を要する 1 つの txn が `54000` にならない (n) 一時表を作った 2 つのセッションで `pg_type` と型ロードの結果が食い違わない (o) 採れる案が無い構成でカタログが有効にならず、組み込み SCHEMA の relation が `0A000` のままで、起動時に警告が出る |
-| P1〜P10 カタログ外の前提 | §3.4 の表（修飾した関数名・型名、`OPERATOR(...)`・`COLLATE pg_catalog.default`、`oid`・`name`・`"char"` 型、`version()`・`current_database()`・`current_setting`・`set_config`、一般の `SHOW`／`SET SESSION`、FROM のある文での `current_schemas`、`pg_advisory_lock`、`pg_is_in_recovery()`、`generate_series`・`array_upper`、`unnest`・`generate_subscripts`・`row_number() OVER`） | なし | 各関数・構文の PostgreSQL 17 との突き合わせ。テナント依存の値を返さないこと（`version()`・`current_setting` はテナントに依らない固定値）。P5・P8: `transaction_read_only` は現在のトランザクションが書き込みを拒否する状態か（レプリカでの接続、読み取り専用のトランザクション）を返し、`default_transaction_read_only` はセッションの既定（レプリカでは on）を返し、`pg_is_in_recovery()` はレプリカで true・プライマリで false を返す。固定値にしない。libpq の `target_session_attrs=read-write`・`primary` がプライマリを選び、`read-only`・`standby` がレプリカを選ぶことを両側で確かめる。P7: (a) 同じテナントの 2 セッションが同じキーを取り合うと後者が待つ (b) 別テナントの 2 セッションは同じキーでも待たない (c) 他テナントがロックを保持しているかどうかで、自テナントの取得の成否・待ち時間・`pg_try_advisory_lock` の結果が変わらない (d) ロックの寿命: セッション単位のロックは `pg_advisory_unlock`・`pg_advisory_unlock_all`、セッションの終了、異常切断のいずれでも解放され、保持者が切断した後に同じテナントの待機セッションが取得できる。トランザクション単位のロックを提供する場合は txn の終わりで解放される (e) 待機中のセッションが切断した場合、待ちは取り消され、ロックを取得しないまま残らない（後続の待機セッションの取得を妨げない） |
-| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の `42501`・`0A000`、D10 の暗黙の `pg_catalog`、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する）、D10 の起動時の検出・警告と CHANGELOG への記載 | I1 | (a) カタログを対象にする書き込み・DDL（D2 の 1 つ目の項）がすべて `42501` で副作用ゼロ。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 未提供の表が `0A000` のまま (f) カタログと同名の利用者の表がある DB を開くと警告が出る |
-| I3 段 1 | D3 段 1 の表・関数・型、D6 の組み込み型の情報源の一本化 | I2・P1〜P4（Npgsql は `version()` を送る）・P6・P9（pgjdbc の `TypeInfoCache` が `current_schemas` を FROM のある文で使い、`generate_series`・`array_upper` を使う） | (a) 3 テナントで互いの ENUM 型が `pg_type`・`pg_enum` に出ない (b) B の ENUM の作成・削除で A の行・件数・OID・並びが変わらない（A の出力をバイト単位で比較） (c) `pg_type` の組み込み行と `WireType` の一致 (d) 層 B: Npgsql の接続、pgjdbc の未知 OID 照会、psycopg の `TypeInfo.fetch`、Rails の型の遅延読み込み |
-| I4 段 2 | D3 段 2 と `regclass` | I3・P4〜P7 | (a) B の SCHEMA・表の名前で `'b.t'::regclass`・`'t'::regclass`・`to_regclass` が不在と同じ応答・同じ文言 (b) B のオブジェクトの OID 値 v を A の `regclass` 出力に渡すと、v が A の可視集合に無ければ数のまま、A の可視集合に同じ値のオブジェクトがあれば A のオブジェクトの名前になる（B の名前は出ない。R2・D7）。両方の場合をテストで固定する (c) `adbin` の `text` へのキャストと `pg_get_expr` の出力に内部の鍵・テナント ID・見えない参照先の名前が出ず、見えない参照を含む定義は NULL になる（D1） (c') `public` の表の `reltuples` 等が固定値で、B の行数に依存しない (d) `relowner`・`relhastriggers` が自テナントの分だけで決まる (e) 明示トランザクションの中の DDL が commit 前に他セッションへ出ない (f) 一時表が同じテナントの別セッションに出ない (g) 層 B: Rails のスキーマ読み込みと、索引のメタデータを要しない `db:migrate`（表の作成・列の追加など。`dump_schema_after_migration = false` で実行し、索引の存在確認など Rails が `pg_index`・`pg_am`・`pg_get_indexdef` を引く操作を含まない）、Django の `migrate`、Alembic の `upgrade`、Prisma の `migrate deploy` (h) SQLAlchemy の dialect 初期化（`pg_catalog.version()`〔P1・P4〕・`current_schema()`・`SHOW standard_conforming_strings`〔P5〕）を通って Alembic が接続できる |
-| I5 段 3 | D3 段 3、`information_schema`、RowDescription の table OID・attnum | I4・P10 | (a) `information_schema` の行がロール権限で PostgreSQL 17 と同じく絞られ、他テナントの ACL を見ない (b) `pg_roles` にログイン識別子・他テナントのロールが出ない (b') `pg_views.definition`・`pg_index.indexprs`・`indpred`・`pg_proc.prosrc`（列の直接の読み出しと `text` へのキャスト）と `pg_get_viewdef`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_functiondef` の出力が D1 の定義を返す経路の契約に従う（内部の鍵・テナント ID・見えない参照先の名前が出ず、該当する定義は NULL） (c) B のロールの OID 値を A の `pg_get_userbyid` に渡すと、A に無ければ `unknown (OID=<n>)`、A に同じ値のロールがあれば A のロール名（D7） (d) 層 B: Rails の索引のメタデータを引くマイグレーション（索引の存在確認や列で指定する `remove_index` など。該当する操作は原文で確かめる）と `db:schema:dump`、SQLAlchemy の reflection、Alembic の autogenerate、Prisma の `db pull`、Django の `inspectdb`、pgjdbc の `getTables`・`getColumns`・`getPrimaryKeys` |
+| I1 OID 台帳 | D4 の範囲と要件 R1〜R6 を満たす払い出し（方式は #3562 の U1〜U4 で決める）、全 DDL 経路（作成・削除・改名・`SET SCHEMA`・`CASCADE`・ロールバック）への結線、既存のオブジェクトへの付与、一時表のセッション内 OID | なし | (a) テナント B の作成・削除・ロールバックの前後で、テナント A の次の OID と既存の OID が変わらない（R1） (b) A と B のオブジェクトの OID が同じ値でも、どちらからも他方のオブジェクトが観測できない（R2） (c) 再起動・改名で OID が変わらず、削除・巻き戻しの後に再利用しない。トランザクションの中で読んだ未 commit の OID も含む（R4。復旧・昇格の後の条件は #3562 の U3） (d) レプリカ・読み取り専用トランザクションで書かない（R6） (e) バックアップ・PITR・レプリケーション後に OID が一致 (f) 既存のオブジェクトへの付与が冪等で、付与順が他テナントに依存しない (g) 範囲の枯渇が `54000` で、他テナントの状態に依存しない (h) 逆引きのコストが自テナントの可視集合だけで決まる（R5） (i) `public` の DDL の作成・削除・従属物の増減が、他テナントの OID の欠番・進み幅・順序に現れないことを 3 テナントで確かめる（O1。方式と検証の方法は #3562 の U1） (j) 一時表を作った 2 つのセッションで `pg_type` と型ロードの結果が食い違わない |
+| P1〜P10 カタログ外の前提 | §3.4 の表（修飾した関数名・型名、`OPERATOR(...)`・`COLLATE pg_catalog.default`、`oid`・`name`・`"char"` 型、`version()`・`current_database()`・`current_setting`・`set_config`、一般の `SHOW`／`SET SESSION`、FROM のある文での `current_schemas`、`pg_advisory_lock`、`pg_is_in_recovery()`、`generate_series`・`array_upper`、`unnest`・`generate_subscripts`・`row_number() OVER`） | なし | 各関数・構文の PostgreSQL 17 との突き合わせ。テナント依存の値を返さないこと。`version()` はテナントに依らない固定値。`current_setting(k)`・`SHOW k` は、すべての k で同じ値を返す（同じ状態を読む）。公開する GUC を 2 つに分け、一覧を P4・P5 の Issue で決める。サーバーで固定のキー（`server_version`・`server_version_num` 等）は固定値を返し、セッションの状態のキー（`transaction_read_only`・`default_transaction_read_only`・`TimeZone`・`search_path`、`set_config`・`SET SESSION` で変えられるキー）は自セッションの現在値を返す。一覧に無いキーは固定文言で拒否する。P5・P8: `transaction_read_only` は現在のトランザクションが書き込みを拒否する状態か（レプリカでの接続、読み取り専用のトランザクション）を返し、`default_transaction_read_only` はセッションの既定（レプリカでは on）を返し、`pg_is_in_recovery()` はレプリカで true・プライマリで false を返す。固定値にしない。libpq の `target_session_attrs=read-write`・`primary` がプライマリを選び、`read-only`・`standby` がレプリカを選ぶことを両側で確かめる。P7: (a) 同じテナントの 2 セッションが同じキーを取り合うと後者が待つ (b) 別テナントの 2 セッションは同じキーでも待たない (c) 他テナントがロックを保持しているかどうかで、自テナントの取得の成否・待ち時間・`pg_try_advisory_lock` の結果が変わらない (d) ロックの寿命: セッション単位のロックは `pg_advisory_unlock`・`pg_advisory_unlock_all`、セッションの終了、異常切断のいずれでも解放され、保持者が切断した後に同じテナントの待機セッションが取得できる。トランザクション単位のロックを提供する場合は txn の終わりで解放される (e) 待機中のセッションが切断した場合、待ちは取り消され、ロックを取得しないまま残らない（後続の待機セッションの取得を妨げない） |
+| I2 仮想カタログの基盤 | 組み込み SCHEMA の relation を読み取り専用の仮想表として解決する層、D2 の `42501`・`0A000`、未修飾の名前の解決（#3562 の U5 の決定に従う）、結果の上限、キャッシュの規則（可視行はキャッシュせず実行のたびに導く。束縛の結果を再利用するなら、再利用の条件にテナント・`search_path`・実効ロール・ACL の世代・カタログ世代・セッションの一時カタログの状態を含めるか、可視性に依存する部分を実行時に再評価する） | I1 | (a) カタログを対象にする書き込み・DDL（D2 の 1 つ目の項）がすべて `42501` で副作用ゼロ。カタログを読み元にする禁止された文（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO` の元、`UPDATE`・`DELETE`・`MERGE` の読み側。可視集合を読む関数・キャストを含む）は `0A000` で副作用ゼロ。両者を別のテストで固定する。`INSERT ... VALUES`・`UPDATE ... SET` の式にカタログの関数・キャストを置いた場合、`EXPLAIN ANALYZE` で DML を実行する場合、拡張クエリで DML を準備する場合も `0A000` になる。書き込みを含む CTE と、カタログを読む兄弟の CTE・副問い合わせ・外側の SELECT を組み合わせた文も `0A000` になる。カタログの参照と `nextval`・`setval`・`set_config`・書き込みを行いうる UDF の呼び出しを同じ文に置いた場合も、更新の前に `0A000` になり、SEQUENCE の状態・GUC が変わらない (b) 永続定義からの参照（可視集合を読む関数・キャストを含む）が `0A000` (c) NoSQL が `0A000` (d) 準備済み文の再利用がテナント・ロール・セッションをまたがない（同じテナントで `SET ROLE` の前後、`GRANT`／`REVOKE` の前後、一時表の作成・削除の前後、別セッションで結果が正しく変わる） (e) 組み込み SCHEMA で修飾した未提供の表が `0A000` のまま |
+| I3 段 1 | D3 段 1 の表・関数・型、組み込み型の行と RowDescription の型 OID の一致（方式は #3562 の U7） | I2・P1〜P4（Npgsql は `version()` を送る）・P6・P9（pgjdbc の `TypeInfoCache` が `current_schemas` を FROM のある文で使い、`generate_series`・`array_upper` を使う） | (a) 3 テナントで互いの ENUM 型が `pg_type`・`pg_enum` に出ない (b) B の ENUM の作成・削除で A の行・件数・OID・並びが変わらない（A の出力をバイト単位で比較） (c) `pg_type` の組み込み行と `WireType` の一致 (d) 層 B: Npgsql の接続、pgjdbc の未知 OID 照会、psycopg の `TypeInfo.fetch`、Rails の型の遅延読み込み |
+| I4 段 2 | D3 段 2 と `regclass` | I3・P4〜P7 | (a) B の SCHEMA・表の名前で `'b.t'::regclass`・`'t'::regclass`・`to_regclass` が不在と同じ応答・同じ文言 (b) B のオブジェクトの OID 値 v を A の `regclass` 出力に渡すと、v が A の可視集合に無ければ数のまま、A の可視集合に同じ値のオブジェクトがあれば A のオブジェクトの名前になる（B の名前は出ない。R2）。両方の場合をテストで固定する (c) `adbin` の `text` へのキャストと `pg_get_expr` の出力に内部の鍵・テナント ID・見えない参照先の名前が出ず、見えない参照を含む定義は NULL になる（D1） (c') `public` の表の `reltuples` 等が固定値で、B の行数に依存しない (d) `relowner`・`relhastriggers` が自テナントの分だけで決まる (e) 明示トランザクションの中の DDL が commit 前に他セッションへ出ない (f) 一時表が同じテナントの別セッションに出ない (g) 層 B: Rails のスキーマ読み込みと、索引のメタデータを要しない `db:migrate`（表の作成・列の追加など。`dump_schema_after_migration = false` で実行し、索引の存在確認など Rails が `pg_index`・`pg_am`・`pg_get_indexdef` を引く操作を含まない）、Django の `migrate`、Alembic の `upgrade`、Prisma の `migrate deploy` (h) SQLAlchemy の dialect 初期化（`pg_catalog.version()`〔P1・P4〕・`current_schema()`・`SHOW standard_conforming_strings`〔P5〕）を通って Alembic が接続できる |
+| I5 段 3 | D3 段 3、`information_schema`、RowDescription の table OID・attnum | I4・P10 | (a) `information_schema` の行がロール権限で PostgreSQL 17 と同じく絞られ、他テナントの ACL を見ない (b) `pg_roles` にログイン識別子・他テナントのロールが出ない (b') `pg_views.definition`・`pg_index.indexprs`・`indpred`・`pg_proc.prosrc`（列の直接の読み出しと `text` へのキャスト）と `pg_get_viewdef`・`pg_get_constraintdef`・`pg_get_indexdef`・`pg_get_functiondef` の出力が D1 の定義を返す経路の契約に従う（内部の鍵・テナント ID・見えない参照先の名前が出ず、該当する定義は NULL） (c) B のロールの OID 値を A の `pg_get_userbyid` に渡すと、A に無ければ `unknown (OID=<n>)`、A に同じ値のロールがあれば A のロール名（R2） (d) 層 B: Rails の索引のメタデータを引くマイグレーション（索引の存在確認や列で指定する `remove_index` など。該当する操作は原文で確かめる）と `db:schema:dump`、SQLAlchemy の reflection、Alembic の autogenerate、Prisma の `db pull`、Django の `inspectdb`、pgjdbc の `getTables`・`getColumns`・`getPrimaryKeys` |
 | I6 段 4 | D3 段 4、`aclitem` | I5 | (a) 公告する `server_version`（O3）のもとで psql 17 の `\d <名前>` が表の種別ごと（表・ビュー・matview・索引・SEQUENCE）に発行する SQL を原文で確かめ、使う関数・表がすべて提供範囲にあることを確認する。範囲外のものが見つかったら本書の段 4 に足してから実装する (b) 層 B: psql 17 の `\d`・`\d <表>`（上の種別ごと）・`\dt`・`\dn`・`\df`・`\du`・`\l` の出力を PostgreSQL 17 と突き合わせる (c) `pg_policy.polqual`・`polwithcheck`（列の直接の読み出しと `text` へのキャスト）と `pg_get_triggerdef`・`pg_get_ruledef` の出力が D1 の定義を返す経路の契約に従う |
 
-- 確定するのは段の分け方と受け入れ条件の骨格である。§9 の未決に依存する項目（I1 の (i)・(l)・(m)・(o) など、D4 の検討材料を
-  前提にする項目）は、未決の決定に合わせて改める。起票済みのツリー #3343 との対応付けは §9 の U8。
+- 確定するのは段の分け方と受け入れ条件の骨格である。#3562 の未決の決定（払い出し方式など）に合わせて、各 Issue の受け入れ条件を
+  具体化する。起票済みのツリー #3343 との対応付けは §9 の U8。
 - 各段の Issue は、棚卸しの該当行の SQL を原文で確かめ直すことを受け入れ条件に含める（§3.1）。
 - 共通の検証: 3 テナント A・B・C で、オラクル比較を 2 つに分けて固定する。
   - テナント固有の操作: B と C が自テナントのオブジェクト（SCHEMA 配下・UDF・ロール・トリガ・ポリシー・一時表）の作成・削除・
     改名・ロールバックを繰り返す場合と何もしない場合とで、A が引くすべての提供カタログの出力（行・件数・OID・並び・エラーの
     SQLSTATE と文言）が一致する
-  - 共有の `public` の DDL: `public` の定義は全テナントに見えるため（D1・K4）、比較は同じ `public` の定義の集合が見える
+  - 共有の `public` の DDL: `public` の定義は全テナントに見えるため（D1）、比較は同じ `public` の定義の集合が見える
     スナップショット同士で行う。B と C が `public` のオブジェクトを作って消す・ロールバックする履歴を挟んだ場合と挟まない場合
-    とで、終わりの `public` の定義の集合が同じなら A の出力が一致する（D4 の P1 の K1）。案 d では新しく作った `public` の
-    オブジェクトの OID が乱数で決まり、履歴が違えば値も違いうるため、比較は次のとおり分ける。既存の OID とテナント固有の OID は
-    完全に一致させる。新しい `public` の OID は、比較の前に作成の内容（種別・名前・親）で決まるラベルに置き換えて一致を見る。
-    値そのものは、多数回の試行で範囲の中の分布が一様であること、履歴の有無で分布と払い出しの失敗率が変わらないこと、失敗率が
-    D4 の ε 以下であることを統計的に確かめる
+    とで、終わりの `public` の定義の集合が同じなら A の出力が一致する（O1）。払い出し方式によって新しい `public` の OID が
+    履歴に依存しうる場合の比較の方法（値の置き換え・分布と失敗率の検定の定義）は #3562 の U1 で決める
 
 ## 6. OWASP Top 10 の観点
 
 | 観点 | 本書での対応 |
 | ---- | ------------ |
-| アクセス制御の不備 | 可視集合を名前解決と同じ規則で導き、テナント先頭のキーの範囲だけを引く（D1・D5）。ロール権限は可視集合の後段（D9） |
+| アクセス制御の不備 | 可視集合を名前解決と同じ規則で導き、テナント先頭のキーの範囲だけを引く（D1）。ロール権限による絞り込みは可視集合の後段に置く（細部は #3562 の U7） |
 | インジェクション | カタログの行は内部の値から組み立て、SQL 文字列を連結して別の問い合わせを作らない。`pg_get_*def` の出力は既存の正規化済み定義から作り、D1 の定義を返す経路の契約に従う |
 | 不安全な設計 | OID 等が欠けて行を組み立てられないときは返さない。永続定義からの参照は拒否（D2）。読み取りで書き込まない（D4 R6） |
-| 情報漏えい | 件数・サイズ・統計・xid を出さない（D8）。内部 ID を OID にしない（D4 案 A を不採用） |
+| 情報漏えい | 他テナントの行を映す件数は固定値、統計・サイズ系は提供しない（D3）。OID の値・空きは他テナントの操作で変えない（D4 の R1） |
 | DoS | 結果の行数は既存の上限、走査は可視集合の大きさ、台帳はスコープごとの上限に収まる |
-| 脆弱な依存 | 依存を追加しない（案 C を採る場合も既存の `crypto::hmac_sha256` で足りる） |
+| 脆弱な依存 | 依存を追加しない |
 
 ## 7. 決定（オーナー、2026-11-21）
 
-本書の初版で未決事項として挙げた O1〜O10 は、オーナーが 2026-11-21 に次のとおり決定した（いずれも本書の提案どおり）。
+本書の初版で未決事項として挙げた O1〜O10 は、オーナーが 2026-11-21 に決定した（いずれも本書の提案どおり）。その後の範囲の
+絞り込み（#3342 のコメント）で、確定範囲の外の O2・O5・O10 は本書では確定せず #3562 で決める（決定の内容は #3562 に移した）。
 
 | ID | 事項 | 決定 |
 | -- | ---- | ---- |
-| O1 | 共有の `public` のオブジェクトの OID の払い出し方（D4 の P1。共有カウンタのままでは、他テナントの `public` の DDL の有無・回数・従属物の数が欠番と進み幅から観測できる） | 既定で塞ぐ。案 a（テナントのカウンタで、テナントの書き込みの時点に払い出す）と案 d（作成時の乱数）を I1 で比較して決める。案 c（許容）は `public` の DDL をサーバー管理経路に限る場合だけ。注記: 決定の後の PR レビューで、比較の基準の候補 K1〜K5 を D4 の P1 に検討材料として加えた。比較と採否は §9 の U1〜U3（#3562）で扱う |
-| O2 | ENUM・VECTOR 系の列の型を、現状の公告（`text`）に合わせるか、WIRE-13 を変えるか | 段 1〜3 は公告に合わせて `text`。ENUM 型の OID の公告は、カタログの提供後に別 Issue（BREAKING）で検討する |
+| O1 | 共有の `public` のオブジェクトの OID の払い出し方（D4。共有カウンタのままでは、他テナントの `public` の DDL の有無・回数・従属物の数が欠番と進み幅から観測できる） | 既定で塞ぐ。払い出し方式（案 a: テナントのカウンタで払い出す、案 d: 作成時に乱数で引く）を I1 で比較して決める。案 c（共有のカウンタのまま許容）は `public` の DDL をサーバー管理経路に限る場合だけ。比較と採否は #3562 の U1〜U3 |
+| O2 | ENUM・VECTOR 系の列の型を、現状の公告（`text`）に合わせるか、WIRE-13 を変えるか | 本書では確定しない。#3562 の U7 で決める |
 | O3 | `server_version=14.0` の公告を維持するか、17 系へ上げるか | 本書の範囲では維持し、層 B は公告する版数で確かめる。17 系への変更は全クライアントに影響するため別 Issue |
 | O4 | サイズ系関数を提供しない（psql の `\dt+`・`\l+` が動かない）ままでよいか | 当面は提供しない。テナントの行だけを数える測り方を設計できたら再検討する |
-| O5 | `pg_database` の 1 行の `datname` | 接続時の `database` パラメータ（テナントに依らない値に限る）。識別子の規則（TABLE-6 のポインタ。長さ上限・文字種）で検証し、不正なら固定の値に倒すことを実装 Issue の受け入れ条件にする |
+| O5 | `pg_database` の 1 行の `datname` | 本書では確定しない。#3562 の U7 で決める |
 | O6 | 共有の定義の仮想所有者（自テナントの所有者行が無い `public` のオブジェクトの `relowner`）の OID と名前 | 組み込みの範囲の固定 OID と固定の予約名の NOLOGIN ロールを全テナントで同じに出す。その名前での作成は他テナントの状態に依らない固定の応答で拒否する |
-| O7 | 実装 Issue の分け方と、P 群（カタログ外の前提）を本ツリーに含めるか | §5 の表（I1〜I6・P1〜P8。決定の後の PR レビューで P9・P10 を加えた）のとおり。P 群は段 1 の前に置く。起票の時期はオーナーが判断する |
+| O7 | 実装 Issue の分け方と、P 群（カタログ外の前提）を本ツリーに含めるか | §5 の表（I1〜I6・P1〜P8。決定の後の PR レビューで P9・P10 を加えた）のとおり。P 群は段 1 の前に置く。起票の時期はオーナーが判断する（起票済みのツリー #3343 との対応付けは #3562 の U8） |
 | O8 | 書き込みの文の元としてカタログを使うこと（CTAS・`INSERT ... SELECT`・`COPY (SELECT ...) TO`、`UPDATE`・`DELETE`・`MERGE` の読み側）を許すか | 初期はすべて `0A000`（D2）。需要が出たら、書き込み先が自テナントの行に限られ、カタログの内容で書き込みの成否が他テナントに依らないことを確かめてから文ごとに解禁する |
 | O9 | 層 B の対象に Npgsql・pgjdbc・Rails・Django・Prisma・SQLAlchemy を加えるか | 段ごとに必要なものだけ opt-in で加える。既存の 3 クライアントの基盤（[three-client-e2e-harness.md](three-client-e2e-harness.md)）を広げる |
-| O10 | 既存 DB にカタログと同名の利用者の表がある場合の扱い（D10） | 起動時に検出して警告し、破壊的変更として CHANGELOG に記す |
+| O10 | 既存 DB にカタログと同名の利用者の表がある場合の扱い | 本書では確定しない。#3562 の U5 で決める |
 
 ## 8. 対象外
 
 - コードの変更（本 Issue は設計記録のみ）
 - spec の TABLE-51 への追記（spec リポで扱う）
-- `pg_stat_*` 等の統計・サイズ系（D8）、`COMMENT ON`、継承・パーティション・拡張・publication の実体
+- `pg_stat_*` 等の統計・サイズ系（D3）、`COMMENT ON`、継承・パーティション・拡張・publication の実体
 - NoSQL（HTTP）表層へのカタログの追加
 - §9 の未決事項（#3562 で扱う）
 
 ## 9. 未決（I1 で比較・決定する）
 
 本書では決めず、受け皿の #3562 で比較・決定する（オーナー判断、2026-11-21、#3342 のコメント）。決めたら本書に決定を追記するか、
-実装 Issue の受け入れ条件に移す。決まるまでは既定の拒否（O1・D2）のままにする。
+実装 Issue の受け入れ条件に移す。決まるまでは既定の拒否（O1・D2）のままにする。比較・決定の検討材料（本書の以前の版の
+D4 の払い出し方式の案・退けた代替案、D5〜D10、O2・O5・O10 の内容）は [#3562 のコメント](https://github.com/Fandhe-AI/fandhe-db/issues/3562#issuecomment-7068360472) にある。
 
-| ID | 未決事項 | 検討材料 |
-| -- | -------- | -------- |
-| U1 | 共有の `public` のオブジェクトの OID の払い出し方。案 a と案 d の比較と採否、比較の基準（K1〜K5）の確定、共有の範囲の枯渇の扱い、採れる案が無い構成の扱い（O1） | D4 の P1 |
-| U2 | 案 d の、共有の台帳の履歴（生存行・墓標の蓄積量）による応答時間の差。同じ可視状態で履歴だけが違う場合も含めて時間差を制限する条件を採用条件に入れ、満たせない構成では案 d を採らない | D4 の P1 の両立条件 |
-| U3 | 復旧・昇格の後に払い出し済みの OID を再利用しない条件。先取りの上限と案 d の引いた値の記録の、バックアップ・PITR・レプリカ昇格での引き継ぎ。保証できないときに払い出しを止めるか、既存のキャッシュと区別できる境界を設けるか（R4） | D4 の案 B・P1 |
-| U4 | テナント・セッションの範囲の払い出し方式（台帳・鍵・先取りの媒体と幅・既存 DB の移行・`SHAPES` への登録）と、退けた代替案の確定 | D4 の案 B・退けた代替案 |
-| U5 | 未修飾の名前の解決。暗黙の `pg_catalog` の探索で打ち切る名前、それ以外の名前の `search_path` の後続（利用者の表）へのフォールスルー、未提供のカタログの未修飾参照の応答。組み込み SCHEMA で修飾した未提供の参照が `0A000` になることは確定（D3） | D10 |
-| U6 | `regclass` 以外の OID 別名の型の、種別ごとの名前解決・オーバーロードの曖昧性・不在応答。自テナントの可視集合に閉じることは確定（D1） | D7 |
-| U7 | 列挙・逆引きのコスト、型 OID と WIRE-13 の整合、件数・統計の固定値、ロール権限による絞り込みの細部 | D5・D6・D8・D9 |
-| U8 | 実装 Issue I1〜I6 と、起票済みのツリー #3343（子 #3344〜#3348）の対応付け（分け方が違う） | §5 |
-| U9 | カタログ外の前提 P1〜P10 の Issue 化と、段との前後関係（O7） | §3.4・§5 |
-| U10 | [schema-tenant-namespace.md](schema-tenant-namespace.md) の D9 を本書へのポインタに改める（本書の承認後）。spec 側の追記は spec リポで扱う | D10 |
+| ID | 未決事項 |
+| -- | -------- |
+| U1 | 共有の `public` のオブジェクトの OID の払い出し方。案 a と案 d の比較と採否、比較の基準の確定、共有の範囲の枯渇の扱い、採れる案が無い構成の扱い、比較の検証の方法（O1） |
+| U2 | 案 d の、共有の台帳の履歴（生存行・墓標の蓄積量）による応答時間の差。時間差を制限する条件を採用条件に入れるか、満たせない構成で案 d をどう扱うかを #3562 で決める |
+| U3 | 復旧・昇格の後に払い出し済みの OID を再利用しない条件（R4）。払い出しの記録の、バックアップ・PITR・レプリカ昇格での引き継ぎと、保証できないときの扱い |
+| U4 | テナント・セッションの範囲の払い出し方式（台帳・鍵・先取り・既存 DB の移行・バックアップ等の経路での扱い） |
+| U5 | 未修飾の名前の解決（暗黙の `pg_catalog` の探索で打ち切る名前、利用者の表へのフォールスルー、未提供のカタログの未修飾参照の応答、カタログと同名の利用者の表がある既存 DB の扱い）。組み込み SCHEMA で修飾した未提供の参照が `0A000` になることは確定（D3） |
+| U6 | OID 別名の型の入出力・キャストと、種別ごとの名前解決・曖昧性・不在応答。自テナントの可視集合に閉じ、他テナントの名前を不在と同じ応答にすることは確定（D1） |
+| U7 | 列挙・逆引きのコスト、型 OID と WIRE-13 の整合と ENUM・VECTOR 系の列の型、件数の固定値、ロール権限による絞り込み、`pg_database.datname` と `current_database()` の値 |
+| U8 | 実装 Issue I1〜I6（§5）と、起票済みのツリー #3343（子 #3344〜#3348）の対応付け（分け方が違う） |
+| U9 | カタログ外の前提 P1〜P10（§3.4）の Issue 化と、段との前後関係（O7） |
+| U10 | [schema-tenant-namespace.md](schema-tenant-namespace.md) の D9 と D4 の手順 3 を本書へのポインタに改める（本書の承認後）。spec 側の追記は spec リポで扱う |
