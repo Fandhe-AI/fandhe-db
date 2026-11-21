@@ -495,6 +495,39 @@ fn explicit_txn_prepared_usage_revoked_after_begin_is_judged_at_begin() {
     assert_eq!(err.wire_code(), "42501");
 }
 
+/// 最新のカタログで表の権限を見る静的な `EXPLAIN` は、writer 取得前の明示トランザクションでも USAGE を同じ最新の
+/// スナップショットで判定する（`acl_snapshot_for`。Issue #3561）。`BEGIN` の後の `REVOKE USAGE` は反映されて `42501`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
+#[test]
+fn explicit_txn_prepared_explain_checks_usage_at_latest_like_select() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_explain");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, "EXPLAIN SELECT id, name FROM s.t", &[])
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    // 陰性対照: 取り消し前は通る。
+    core.describe_prepared_in_txn(&a, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()));
+    core.bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    let err = core
+        .describe_prepared_in_txn(&a, &txn, &prepared)
+        .expect_err("revoked");
+    assert_eq!(err.wire_code(), "42501");
+    let err = core
+        .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .expect_err("revoked");
+    assert_eq!(err.wire_code(), "42501");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
 /// writer 取得前の明示トランザクションでは、SCHEMA の生存確認も列の導出と同じ `BEGIN` 時点のスナップショットで
 /// 行う（Issue #3561）。`BEGIN` の後に別の接続が `DROP SCHEMA ... CASCADE` を確定しても、Describe(S) は `BEGIN`
 /// 時点の列メタデータを返し（`42P01` にしない）、Bind も同じ読み取り元で通って Execute は `BEGIN` 時点の行を返す。
