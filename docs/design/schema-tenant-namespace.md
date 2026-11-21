@@ -697,4 +697,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `other_tenant_schema_is_indistinguishable_from_missing` | 他テナントの SCHEMA が不在と同じ `3F000`・同じ文言 |
 | 同 `prepared_describe_requires_usage_for_bound_role` | engine の Describe(S) の `42501`（Bind と同じ文言） |
 | 同 `explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot` | 明示トランザクションの Describe(S)・Bind が `BEGIN` 時点の USAGE と SELECT で判定し、同時に有効だった時点が無ければ `42501` |
+| 同 `explicit_txn_prepared_explain_checks_usage_at_latest_like_select` | 静的な `EXPLAIN` は明示トランザクションでも USAGE を表の権限と同じ最新の状態で判定し、`BEGIN` 後の取り消しで `42501` |
+| 同 `explicit_txn_prepared_usage_revoked_after_begin_is_judged_at_begin`（拒否ではない側の固定） | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind に反映されず、トランザクションの外では `42501` |
+| 同 `explicit_txn_prepared_sees_schema_alive_at_begin_after_concurrent_drop`（拒否ではない側の固定） | `BEGIN` 後の `DROP SCHEMA` でも Describe(S) が `BEGIN` 時点の列を返し、Bind・Execute が通る。トランザクションの外では `42P01` |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
