@@ -394,6 +394,173 @@ fn prepared_recheck_covers_every_referenced_schema() {
     assert_eq!(err.wire_code(), "42P01");
 }
 
+/// Bind・Describe(S) に渡す値（`$1` を持つ文だけ値を 1 つ渡す）。
+fn bind_values(sql: &str) -> Vec<Option<Vec<u8>>> {
+    if sql.contains("$1") {
+        vec![Some(b"1".to_vec())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// writer 取得前の明示トランザクションでは、Describe(S)・Bind の USAGE と表の SELECT を、列の導出と同じ
+/// `BEGIN` 時点のスナップショットで判定する（Issue #3561）。`BEGIN` の後に別の接続が SELECT を取り消してから
+/// USAGE を付与して確定しても、両方の権限を持つ時点が無いため `42501` で拒否し、列メタデータも行も返さない
+/// （USAGE を最新・SELECT を `BEGIN` 時点で見ると、どちらも通ってしまう）。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
+#[test]
+fn explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_split");
+    assert!(a.bind_resolution_tenant("t1"));
+    let sqls = [
+        "SELECT id, name FROM s.t",
+        "SELECT id, name FROM s.t WHERE id = $1",
+    ];
+    // Parse は表の SELECT を最新のカタログで見るため、取り消しより前に行う（Parse は USAGE を見ない）。
+    let prepared: Vec<_> = sqls
+        .iter()
+        .map(|sql| {
+            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        })
+        .collect();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE SELECT ON s.t FROM alice");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .expect_err("describe must not return columns");
+        assert_eq!(err.wire_code(), "42501", "{sql}: describe");
+        let err = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .expect_err("bind must not produce a portal");
+        assert_eq!(err.wire_code(), "42501", "{sql}: bind");
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // 陰性対照: `BEGIN` 時点で USAGE と SELECT の両方があれば、同じ文は列を返し Bind も通る。
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.t TO alice");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+            .expect("columns");
+        assert_eq!(columns.len(), 2, "{sql}");
+        core.bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// writer 取得前の明示トランザクションでは USAGE も `BEGIN` 時点で判定するため、`BEGIN` の後に確定した
+/// `REVOKE USAGE` は Describe(S)・Bind に反映されない（列と行の読み取り元に揃える。Issue #3561。PostgreSQL 17 は
+/// 最新のカタログで判定する差。設計記録 `docs/design/schema-tenant-namespace.md`）。トランザクションの外では反映される。
+#[test]
+fn explicit_txn_prepared_usage_revoked_after_begin_is_judged_at_begin() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_revoke");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let sql = "SELECT id, name FROM s.t";
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+        .expect("parse");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    let columns = core
+        .describe_prepared_in_txn(&a, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()))
+        .expect("columns");
+    assert_eq!(columns.len(), 2);
+    core.bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // トランザクションの外（`Idle`）では最新の状態で判定し、取り消しを反映する。
+    let err = core
+        .describe_prepared_in_txn(&a, &txn, &prepared)
+        .expect_err("revoked");
+    assert_eq!(err.wire_code(), "42501");
+    let err = core
+        .bind_prepared_in_txn(&a, &txn, &prepared, &[])
+        .expect_err("revoked");
+    assert_eq!(err.wire_code(), "42501");
+}
+
+/// writer 取得前の明示トランザクションでは、SCHEMA の生存確認も列の導出と同じ `BEGIN` 時点のスナップショットで
+/// 行う（Issue #3561）。`BEGIN` の後に別の接続が `DROP SCHEMA ... CASCADE` を確定しても、Describe(S) は `BEGIN`
+/// 時点の列メタデータを返し（`42P01` にしない）、Bind も同じ読み取り元で通って Execute は `BEGIN` 時点の行を返す。
+/// トランザクションの外（自動コミット）では従来どおり `42P01`。
+#[test]
+fn explicit_txn_prepared_sees_schema_alive_at_begin_after_concurrent_drop() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_drop");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "INSERT INTO s.t (id, name) VALUES (1, 'a')",
+    );
+    assert!(a.bind_resolution_tenant("t1"));
+    let sqls = [
+        "SELECT id, name FROM s.t",
+        "SELECT id, name FROM s.t WHERE id = $1",
+    ];
+    let prepared: Vec<_> = sqls
+        .iter()
+        .map(|sql| {
+            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        })
+        .collect();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "DROP SCHEMA s CASCADE");
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .unwrap_or_else(|e| panic!("{sql}: describe {} {e}", e.wire_code()))
+            .expect("columns");
+        let names: Vec<&str> = columns
+            .iter()
+            .map(crate::sql::view_buffered::column_name)
+            .collect();
+        assert_eq!(names, ["id", "name"], "{sql}");
+        let bound = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .unwrap_or_else(|e| panic!("{sql}: bind {} {e}", e.wire_code()));
+        let out = core
+            .execute_parsed_in_txn(&ctx("t1"), &mut a, &mut txn, &bound)
+            .unwrap_or_else(|e| panic!("{sql}: execute {} {e}", e.wire_code()));
+        let crate::sql::SqlOutcome::Query(rows) = out else {
+            panic!("{sql}: expected rows, got {out:?}");
+        };
+        assert_eq!(rows.rows.len(), 1, "{sql}");
+    }
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    // トランザクションの外では最新の状態で判定する（SCHEMA が無いので不在の `42P01`）。
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let err = core
+            .describe_prepared_in_session(&a, p)
+            .expect_err("dropped schema");
+        assert_eq!(err.wire_code(), "42P01", "{sql}: describe");
+        let err = core
+            .bind_prepared_in_session(&a, p, &bind_values(sql))
+            .expect_err("dropped schema");
+        assert_eq!(err.wire_code(), "42P01", "{sql}: bind");
+    }
+}
+
 #[test]
 fn search_path_creation_target_requires_usage() {
     let (core, _g, _o, mut a) = fixture("sacl_ct");

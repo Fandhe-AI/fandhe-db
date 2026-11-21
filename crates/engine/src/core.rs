@@ -9944,20 +9944,27 @@ impl EngineCore {
         // `bind_aggregate_with_dummy_flags`／`bind_projection_for_describe`／
         // `bind_scan_with_dummy_flags` の
         // いずれが呼ばれても同じ配列を共有する）。
-        let refreshed = self.refresh_prepared_snap(session, prepared, None)?;
+        //
+        // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出は、ここで 1 回だけ開く最新の
+        // 確定済みスナップショットを共有する（判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった
+        // 時点が無くても列メタデータを返しうる）。
+        let latest = self.begin_read_txn()?;
+        let snap = Some(&latest);
+        let refreshed = self.refresh_prepared_snap(session, prepared, snap)?;
         let prepared = refreshed.as_ref().unwrap_or(prepared);
         Self::check_prepared_for_session(session, prepared)?;
         // Issue #3532: Parse は USAGE を見ないため、Bind と同じ USAGE の再検査を Describe でも行い、
         // USAGE の無い束縛ロールに SCHEMA 配下の列の名前・型を返さない（Bind と同じ `42501`。fail-closed）。
-        self.recheck_prepared_schema_usage(session, prepared)?;
+        self.recheck_prepared_schema_usage_snap(session, prepared, snap)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-        self.require_prepared_read_privileges(session, prepared, &prepared.dummy_parsed, None)?;
-        self.describe_parsed_in_session_impl(
+        self.require_prepared_read_privileges_acl(session, prepared, &prepared.dummy_parsed, snap)?;
+        self.describe_parsed_in_session_snap(
             session,
             &prepared.dummy_parsed,
             &prepared.literal_skip,
             &prepared.where_equality_dummy_flags,
             &self.result_limits,
+            snap,
         )
     }
 
@@ -12564,14 +12571,35 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         let result = (|| {
-            let snap = Self::describe_snapshot(txn)?;
+            // Issue #3561: 判定と列の導出の読み取り元を 1 つにする。writer 取得前は `BEGIN` 時点の
+            // スナップショット（Issue #2403。Bind・Execute と同じ）、それ以外（`Idle`・writer 取得後）は
+            // ここで 1 回だけ開く最新の確定済みスナップショットを、再解決・SCHEMA の生存確認・USAGE・表の権限・
+            // 列の導出に共有する。最新のカタログで権限を見る文（静的な `EXPLAIN`・`USING PLAN`。
+            // `acl_snapshot_for`）は、`BEGIN` の後でも USAGE と表の権限を同じ最新のスナップショットで判定する。
+            let begin_snap = Self::describe_snapshot(txn)?;
+            let latest_own;
+            let latest = if begin_snap.is_none()
+                || Self::acl_snapshot_for(&prepared.dummy_parsed, begin_snap).is_none()
+            {
+                latest_own = self.begin_read_txn()?;
+                Some(&latest_own)
+            } else {
+                None
+            };
+            let snap = begin_snap.or(latest);
             let refreshed = self.refresh_prepared_snap(session, prepared, snap)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             Self::check_prepared_for_session(session, prepared)?;
+            let acl_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, begin_snap).or(latest);
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
-            self.recheck_prepared_schema_usage(session, prepared)?;
+            self.recheck_prepared_schema_usage_snap(session, prepared, acl_snap)?;
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            self.require_prepared_read_privileges(session, prepared, &prepared.dummy_parsed, snap)?;
+            self.require_prepared_read_privileges_acl(
+                session,
+                prepared,
+                &prepared.dummy_parsed,
+                acl_snap,
+            )?;
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
                 return self.describe_parsed_in_txn_unscrubbed(
@@ -12582,7 +12610,8 @@ impl EngineCore {
             }
             // writer 取得前の読み取り文は、Parse 時（最新カタログ）に展開済みの `dummy_parsed` を使わず、
             // Bind と同じく `BEGIN` 時点のカタログで再検証・ビュー展開した文から列を導く（Issue #2403）。
-            let reparsed = match snap {
+            // 再検証は `BEGIN` 時点のスナップショットを読む間だけ（最新を読む経路は Parse 時の解決結果のまま）。
+            let reparsed = match begin_snap {
                 Some(snap) => self.reparse_dummy_with_snapshot(session, prepared, snap)?,
                 None => None,
             };
