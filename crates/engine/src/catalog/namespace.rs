@@ -1002,7 +1002,9 @@ pub(crate) fn alive_schema_ids_in_txn<R: ReadSource>(
     wanted: &[u64],
 ) -> Result<std::collections::BTreeSet<u64>> {
     let mut found = std::collections::BTreeSet::new();
-    if wanted.is_empty() {
+    // 照合は集合で行い、走査の比較回数を SCHEMA 件数 × 参照先件数にしない。
+    let want: std::collections::BTreeSet<u64> = wanted.iter().copied().collect();
+    if want.is_empty() {
         return Ok(found);
     }
     let table = match src.open_table(SCHEMAS_TABLE) {
@@ -1017,9 +1019,9 @@ pub(crate) fn alive_schema_ids_in_txn<R: ReadSource>(
             break;
         }
         let id = decode_schema_def(v.value())?;
-        if wanted.contains(&id) {
+        if want.contains(&id) {
             found.insert(id);
-            if found.len() >= wanted.len() {
+            if found.len() >= want.len() {
                 break;
             }
         }
