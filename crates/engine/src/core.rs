@@ -6343,6 +6343,21 @@ impl EngineCore {
         })
     }
 
+    /// [`Self::check_schema_usage_for`] の、呼び出し側が持つ読み取りスナップショットで判定する版
+    /// （`recheck_prepared_schema_usage` が生存確認と同一スナップショットで USAGE を見るために使う）。
+    pub(crate) fn check_schema_usage_for_in_txn(
+        &self,
+        txn: &redb::ReadTransaction,
+        tenant_id: &str,
+        session: &crate::sql::mode::SessionState,
+        schema_id: u64,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+            crate::catalog::privilege::schema_privileges_in_txn(txn, tenant_id, schema_id, &[role])
+                .map_err(crate::catalog::table_lookup_error)
+        })
+    }
+
     /// `search_path` の要素の可視性 probe（`current_schema()`・`current_schemas()`）。自テナントに在り、かつ
     /// USAGE を持つ SCHEMA だけが「在る」。USAGE の無い SCHEMA は値の列挙では黙って飛ばす（設計記録 K4）。
     /// 作成先の判定（`creation_target`）は飛ばさず `42501` にする。他テナントの SCHEMA は不在と同じ。
@@ -7025,7 +7040,10 @@ impl EngineCore {
         prepared: &std::sync::Arc<PreparedSql>,
     ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let result = (|| {
-            let snap = Self::describe_snapshot(txn)?;
+            // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
+            // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
+            let snap =
+                Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
             self.refresh_prepared_snap(session, prepared, snap)
         })();
         match result {
@@ -9929,17 +9947,28 @@ impl EngineCore {
         // `bind_aggregate_with_dummy_flags`／`bind_projection_for_describe`／
         // `bind_scan_with_dummy_flags` の
         // いずれが呼ばれても同じ配列を共有する）。
-        let refreshed = self.refresh_prepared_snap(session, prepared, None)?;
+        //
+        // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出は、ここで 1 回だけ開く最新の
+        // 確定済みスナップショットを共有する（判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった
+        // 時点が無くても列メタデータを返しうる）。
+        let latest = self.begin_read_txn()?;
+        let snap = Some(&latest);
+        let refreshed = self.refresh_prepared_snap(session, prepared, snap)?;
         let prepared = refreshed.as_ref().unwrap_or(prepared);
         Self::check_prepared_for_session(session, prepared)?;
+        // Issue #3532: Parse は USAGE を見ないため、Bind と同じ USAGE の再検査を Describe でも行い、
+        // USAGE の無い束縛ロールに SCHEMA 配下の列の名前・型を返さない（Bind と同じ `42501`。fail-closed）。
+        self.recheck_prepared_schema_usage_snap(session, prepared, snap, None)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-        self.require_prepared_read_privileges(session, prepared, &prepared.dummy_parsed, None)?;
-        self.describe_parsed_in_session_impl(
+        self.require_prepared_read_privileges_acl(session, prepared, &prepared.dummy_parsed, snap)?;
+        self.describe_parsed_in_session_src(
             session,
             &prepared.dummy_parsed,
             &prepared.literal_skip,
             &prepared.where_equality_dummy_flags,
             &self.result_limits,
+            snap,
+            snap,
         )
     }
 
@@ -12546,12 +12575,48 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         let result = (|| {
-            let snap = Self::describe_snapshot(txn)?;
-            let refreshed = self.refresh_prepared_snap(session, prepared, snap)?;
+            // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出の読み取り元を 1 つにする。
+            // writer 取得前は `BEGIN` 時点のスナップショット（Issue #2403。Bind・Execute と同じ）。それ以外
+            // （`Idle`・writer 取得後）と、最新のカタログで権限を見て実行する文（静的な `EXPLAIN`・`USING PLAN`。
+            // `acl_snapshot_for`）は、ここで 1 回だけ開く最新の確定済みスナップショットを共有する。
+            let begin_snap = Self::describe_snapshot(txn)?;
+            let reads_begin = Self::acl_snapshot_for(&prepared.dummy_parsed, begin_snap).is_some();
+            let latest_own;
+            let src = if reads_begin {
+                begin_snap
+            } else {
+                latest_own = self.begin_read_txn()?;
+                Some(&latest_own)
+            };
+            let refreshed = self.refresh_prepared_snap(session, prepared, src)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             Self::check_prepared_for_session(session, prepared)?;
+            // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、
+            // 両方の時点で満たすときだけ通す（Issue #3561。列は `BEGIN` 時点から導く）。
+            let extra_own;
+            let extra = if reads_begin && session.object_privileges_enforced() {
+                extra_own = self.begin_read_txn()?;
+                Some(&extra_own)
+            } else {
+                None
+            };
+            // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
+            self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
-            self.require_prepared_read_privileges(session, prepared, &prepared.dummy_parsed, snap)?;
+            self.require_prepared_read_privileges_acl(
+                session,
+                prepared,
+                &prepared.dummy_parsed,
+                src,
+            )?;
+            if let Some(latest) = extra {
+                self.require_prepared_read_privileges_acl(
+                    session,
+                    prepared,
+                    &prepared.dummy_parsed,
+                    Some(latest),
+                )?;
+            }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
                 return self.describe_parsed_in_txn_unscrubbed(
@@ -12562,18 +12627,21 @@ impl EngineCore {
             }
             // writer 取得前の読み取り文は、Parse 時（最新カタログ）に展開済みの `dummy_parsed` を使わず、
             // Bind と同じく `BEGIN` 時点のカタログで再検証・ビュー展開した文から列を導く（Issue #2403）。
-            let reparsed = match snap {
-                Some(snap) => self.reparse_dummy_with_snapshot(session, prepared, snap)?,
-                None => None,
+            // 再検証は `BEGIN` 時点のスナップショットを読む間だけ（最新を読む経路は Parse 時の解決結果のまま）。
+            let reparsed = match (reads_begin, begin_snap) {
+                (true, Some(snap)) => self.reparse_dummy_with_snapshot(session, prepared, snap)?,
+                _ => None,
             };
             let parsed = reparsed.as_ref().unwrap_or(&prepared.dummy_parsed);
-            self.describe_parsed_in_session_snap(
+            self.describe_parsed_in_session_src(
                 session,
                 parsed,
                 &prepared.literal_skip,
                 &prepared.where_equality_dummy_flags,
                 &self.result_limits,
-                snap,
+                src,
+                // 最新のカタログで列を導く文（`USING PLAN`）は、権限判定に使った同じ最新のスナップショットで導く。
+                if reads_begin { None } else { src },
             )
         })();
         result.map_err(|e| match session.resolution_tenant() {
@@ -13021,6 +13089,33 @@ impl EngineCore {
         snap: Option<&redb::ReadTransaction>,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        self.describe_parsed_in_session_src(
+            session,
+            parsed,
+            skip_vector_literal_validation,
+            dummy_equality_flags,
+            limits,
+            snap,
+            None,
+        )
+    }
+
+    /// [`Self::describe_parsed_in_session_snap`] の本体。`latest_snap` は、`BEGIN` 時点ではなく最新のカタログで
+    /// 列を導く文（`USING PLAN` の SELECT。実行が自前で確定スナップショットを開く）に使う、呼び出し側が開いた最新の
+    /// 確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
+    /// 同じトランザクションを渡して列の導出を同じ時点にそろえる（Issue #3561）。
+    #[allow(clippy::too_many_arguments)]
+    fn describe_parsed_in_session_src(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        parsed: &ParsedSql,
+        skip_vector_literal_validation: &crate::sql::parser::LiteralSkip,
+        dummy_equality_flags: &[bool],
+        limits: &crate::result_limits::ResultLimits,
+        snap: Option<&redb::ReadTransaction>,
+        latest_snap: Option<&redb::ReadTransaction>,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
         use crate::sql::allowlist::{DeleteStatement, Statement, ValidatedUpdateForm};
 
         // SQL-37（Issue #1586）: Describe も読み取り文の束縛を通る（値は型決定にしか使わない）。
@@ -13039,35 +13134,38 @@ impl EngineCore {
         match parsed {
             // SQL-38・Issue #1957: 行ロック句の有無で結果列は変わらない。句を除いた文と同じ
             // RowDescription を返す（副作用なし。実行は暫定ゲートで拒否）。
-            ParsedSql::LockingSelect(locking) => self.describe_parsed_in_session_snap(
+            ParsedSql::LockingSelect(locking) => self.describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement(locking.statement().clone()),
                 skip_vector_literal_validation,
                 dummy_equality_flags,
                 limits,
                 snap,
+                latest_snap,
             ),
             // TABLE-44・Issue #1684: 一時表の文は一時コアが結果列を導出する。
             ParsedSql::SessionRouted(routed) if routed.is_persistent() => {
                 routed.require_current(session)?;
-                self.describe_parsed_in_session_snap(
+                self.describe_parsed_in_session_src(
                     session,
                     routed.inner(),
                     skip_vector_literal_validation,
                     dummy_equality_flags,
                     limits,
                     snap,
+                    latest_snap,
                 )
             }
             // Issue #2059: 中身の列を導出し、`QUERY PLAN` 列の型だけ `json` にする（実行しない）。
             ParsedSql::ExplainJson(inner) => Ok(self
-                .describe_parsed_in_session_snap(
+                .describe_parsed_in_session_src(
                     session,
                     inner,
                     skip_vector_literal_validation,
                     dummy_equality_flags,
                     limits,
                     snap,
+                    latest_snap,
                 )?
                 .map(crate::sql::explain_json::columns_to_json)),
             ParsedSql::SessionRouted(routed) => self.describe_temp_routed(
@@ -13656,9 +13754,10 @@ impl EngineCore {
             }
             ParsedSql::Statement(Statement::Select(validated)) => {
                 // `USING PLAN` の実行は自前で確定スナップショットを開く既存経路のため、Describe も
-                // 最新側に揃える（読み取り源を `BEGIN` 時点へ切り替えない）。
+                // 最新側に揃える（読み取り源を `BEGIN` 時点へ切り替えない）。呼び出し側が権限判定に使った
+                // 最新のスナップショットを渡していれば、それで列を導く（Issue #3561）。
                 let snap = if validated.using_plan().is_some() {
-                    None
+                    latest_snap
                 } else {
                     snap
                 };

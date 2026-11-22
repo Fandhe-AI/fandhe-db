@@ -652,3 +652,61 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - PostgreSQL 17 との差は本節では未確認とする（比較して一致を根拠にしていない）。注記の根拠は fail-closed の安全弁であることに限る
 - 免除する文の正確な一覧はコード（`is_search_path_exempt`）を参照する
 - `0A000` の文言は固定で、他テナントの SCHEMA 名・内部キーを含まない。`42P01` の文言は利用者が書いた名前だけを含み、他テナントの名前・内部キーは含まない
+
+## 拒否の根拠（Issue #3532）: USAGE の無い束縛ロールに対する SCHEMA の実在 `42501`／不在 `3F000`
+
+決定: (a)。同一テナント内では、USAGE を持たない束縛ロールが修飾名 `s.t` を参照したときの SQLSTATE が SCHEMA の存否で変わる（実在は `42501`、不在は `3F000`）。この応答差は意図的な挙動として維持する。判断の記録は Issue #3532 のコメント。注記書式は [rejection-pin-annotation.md](rejection-pin-annotation.md)。
+
+- **理由 1（存否で応答が変わること自体は PostgreSQL 17 と同じ）**: 公式 `postgres:17` コンテナで実測した。USAGE の無いロールが実在する SCHEMA の表を `SELECT` すると `42501`（"permission denied for schema"）、不在の SCHEMA の修飾名は `42P01`（"relation ... does not exist"）になり、PostgreSQL 17 でも SCHEMA の存否は SQLSTATE の差で伝わる。`GRANT ... ON SCHEMA` の不在は PostgreSQL 17 も `3F000`
+- **PostgreSQL 17 との差（既存の意図的な差）**: 参照位置の不在の SCHEMA は、本実装では `42P01` ではなく `3F000` になる。これは D4 の解決手順（SCHEMA が無ければ `3F000`）で決めた既存の差で、本 Issue で生じたものではなく、変えない。また PostgreSQL 17 は USAGE の不足を Parse（`PREPARE` を含む）で拒否するが、本実装の拡張クエリは表の SELECT 権限があれば Parse を通し、Describe(S)・Bind で拒否する（下の表。行・列メタはどの段でも返らない）
+- **理由 2（露出はテナント内に限る）**: 存否が伝わるのは同じテナントの SCHEMA だけ。他テナントの SCHEMA は、解決器が `(自テナント, SCHEMA 名)` だけを引くため不在と同じ `3F000` になり、応答本体まで区別できない（D4・K3。テナント外の存在の秘匿は SQL-40・RLS-12 のポインタに従う）
+- **適用範囲**: 検査の対象は束縛ロールを持ち、所有者相当でない主体だけ（[role-privilege-model.md](role-privilege-model.md) §13 K1）。未束縛・所有者相当のセッションは従来どおり USAGE を検査しない
+- **Describe の穴を塞いだ（本 Issue のコード変更）**: 拡張クエリの Parse は USAGE を見ない。そのため以前は、表の SELECT 権限があり USAGE の無いロールが、文の Describe（'D' 'S'）で列の名前・型（RowDescription）を受け取れた。Describe でも Bind と同じ USAGE の再検査（`recheck_prepared_schema_usage`）を行い、Bind と同じ `42501`・同じ文言で拒否する。engine の `describe_prepared_in_session`・`describe_prepared_in_txn` が内部で呼び、wire-server の Describe(S) は解決結果を使い回す分岐（カーソル文の DECLARE など）でも呼ぶ
+- **Parse は変えない**: Parse に USAGE 検査を足すことはしない。拡張クエリでは、表の SELECT 権限があるロールは Parse が通り、Bind・Describe で `42501` になる
+
+段ごとに返る応答（wire 越しの実測。`DROP SCHEMA` の行だけは engine の単体で確認した。束縛ロールは USAGE を持たない（`DROP SCHEMA` の行だけは USAGE あり）。「SELECT あり」は表単位の SELECT 権限を付与済み）:
+
+| 参照の形 | 簡易クエリ | Parse | Describe(S) | Bind | Describe(P)・Execute | 行・列メタ |
+| -------- | ---------- | ----- | ----------- | ---- | -------------------- | ---------- |
+| 実在する SCHEMA の表（SELECT あり） | `42501` | 成功 | `42501` | `42501` | 到達しない（Bind で止まる） | 返らない |
+| 実在する SCHEMA の表（SELECT なし） | `42501` | `42501` | 到達しない | 到達しない | 到達しない | 返らない |
+| 不在の SCHEMA | `3F000` | `3F000` | 到達しない | 到達しない | 到達しない | 返らない |
+| 他テナントの SCHEMA | `3F000`（不在と同じ本体） | `3F000`（不在と同じ本体） | 到達しない | 到達しない | 到達しない | 返らない |
+| Parse の後に `DROP SCHEMA` された表（USAGE あり。明示トランザクションの中でも同じ） | — | 成功 | `42P01` | `42P01` | 到達しない | 返らない |
+
+- `$n` を持つ文も同じ（Parse 成功、Describe(S)・Bind で `42501`）。`GRANT USAGE ON SCHEMA` の後は、同じ手順で列メタと行が返る
+- 文言: USAGE の拒否は簡易クエリ・Bind・Describe(S) で同じ固定文言。SELECT 権限も無い表では、簡易クエリは USAGE の拒否の文言、拡張クエリの Parse は表単位の権限の拒否の文言になる（SQLSTATE はどちらも `42501`）。どの文言も表名・SCHEMA 名・内部キー（`#`）・テナント ID を含まない。`3F000` の文言は利用者が書いた SCHEMA 名だけを含む
+- `DROP SCHEMA` の行は engine の単体（Bind の再検査は `prepared_recheck_reports_dropped_schema_as_undefined_table`、明示トランザクションの中と外の Describe(S)・Bind は `explicit_txn_prepared_rejects_schema_dropped_after_begin`）で確認した結果。権限拒否（`42501`）に化けさせず不在として扱う
+
+判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、SCHEMA の生存と USAGE（`BEGIN` 時点 → 最新）の後に、表の権限（`BEGIN` 時点 → 最新）。
+
+- **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショットと、1 回だけ開いた最新の確定済みスナップショットの両方で判定し、両方で満たすときだけ通す（fail-closed）。最新の状態で SCHEMA が消えていれば `42P01`、USAGE・表の権限が欠ければ `42501`。列と行は `BEGIN` 時点から導く（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。
+- **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・生存・USAGE・表の権限を判定する（wire-server が先に呼ぶ `refresh_prepared_in_txn` も同じ）。`USING PLAN` の Describe(S) は列も同じスナップショットで導く
+- **それ以外**（自動コミット、writer 取得後、`Idle`）: 1 回だけ開いた最新の確定済みスナップショットを、生存・USAGE・表の権限に共有する。Describe(S) は列の導出も同じスナップショットで行う
+- **理由**: 判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった時点が一度も無くても列メタデータや行を返しうる（例: `BEGIN` 時点では SELECT だけがあり、その後に別の接続が SELECT を取り消してから USAGE を付与した場合）。最新の状態だけを見る判定に変えると、列・行の読み取り元（`BEGIN` 時点）と判定の時点が離れる。そのため `BEGIN` 時点の判定を残したまま、最新の状態での判定を追加の拒否条件として重ねる。最新の状態で消えた SCHEMA を追加の判定から外すと、取り消しの後に SCHEMA を削除された場合に取り消しを見落とすため、外さずに `42P01` にする
+- **Execute**: portal の実行直前の再検査（`recheck_prepared_read_privileges_in_txn`）も同じ規則で生存・USAGE を判定し直す。取り消しより前に Bind した portal も、取り消しの後の Execute は `42501` で行を返さない
+- **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新の状態で行う。`BEGIN` の後の `DROP SCHEMA` が `42P01`、`REVOKE USAGE` が `42501` になる点は PostgreSQL 17 と同じ。表の権限も最新の状態で判定に加わり、`BEGIN` 時点の判定（Issue #1967・#2403 の契約）は残したまま、追加の拒否条件として重ねる。この規則は拡張クエリの準備済み文に適用し、簡易クエリの明示トランザクションの判定は変えていない
+- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 書き込み文の `RETURNING` の列は最新の表定義から導く（書き込みは writer の取得後に最新の定義で行うため。判定の時点との差。#3563 で扱う）。(3) `USING PLAN` は、wire-server が先に呼ぶ再解決と Describe(S) の判定・列の導出が、それぞれ別に開く最新のスナップショットを読む（#3563）。(4) Bind・Describe(S)・Execute は、両時点の生存・USAGE を判定してから表の権限を判定するため、時点ごとに生存 → USAGE → 表の権限の順で判定した場合と、返す SQLSTATE が異なる形がある（#3563）
+- `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
+
+固定するテスト:
+
+| テスト | 固定する形 |
+| ------ | ---------- |
+| `crates/engine/src/core/schema_acl_tests.rs` の `qualified_reference_requires_usage_for_bound_role` | 簡易クエリの `42501`（付与・取り消し・CREATE だけの付与） |
+| 同 `usage_denial_survives_residual_column_qualifier` | 列修飾が残る文でも `42501` |
+| 同 `schema_grant_error_contracts` | GRANT の `0A000`・`0LP01`・`3F000`・`42501` |
+| 同 `other_tenant_schema_is_indistinguishable_from_missing` | 他テナントの SCHEMA が不在と同じ `3F000`・同じ文言 |
+| 同 `prepared_describe_requires_usage_for_bound_role` | engine の Describe(S) の `42501`（Bind と同じ文言） |
+| 同 `explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot` | 明示トランザクションの Describe(S)・Bind が `BEGIN` 時点の USAGE と SELECT で判定し、同時に有効だった時点が無ければ `42501` |
+| 同 `explicit_txn_prepared_explain_checks_usage_at_latest_like_select` | 静的な `EXPLAIN` は明示トランザクションでも USAGE を表の権限と同じ最新の状態で判定し、`BEGIN` 後の取り消しで `42501` |
+| 同 `explicit_txn_prepared_reflects_usage_revoked_after_begin` | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind・使い回し分岐の再検査でも `42501`、トランザクションの外でも `42501` |
+| 同 `explicit_txn_prepared_using_plan_describes_on_latest_catalog` | `USING PLAN` の Describe(S) は明示トランザクションでも最新のカタログで判定し列を導く（通常の SELECT は `BEGIN` 時点の列） |
+| 同 `explicit_txn_prepared_rejects_schema_dropped_after_begin` | `BEGIN` 後の `DROP SCHEMA ... CASCADE` で Describe(S)・Bind・使い回し分岐の再検査が `42P01`。トランザクションの外でも `42P01` |
+| 同 `explicit_txn_prepared_rejects_rebind_after_revoke_then_drop` | `BEGIN` 後に USAGE を取り消し（`42501`）、続けて SCHEMA を削除しても、再 Bind・Describe(S) は `42P01` |
+| 同 `explicit_txn_prepared_rejects_select_revoked_after_begin` | `BEGIN` 後に表の SELECT を取り消すと Describe(S)・Bind が `42501` |
+| 同 `portal_execute_rechecks_usage_revoked_after_bind` | 取り消しより前に Bind した portal の Execute 直前の再検査が `42501`（自動コミット・明示トランザクション） |
+| 同 `explicit_txn_refresh_resolves_using_plan_on_latest_catalog`（拒否ではない側の固定） | `refresh_prepared_in_txn` が `USING PLAN` を最新のカタログで解決し直し、`0A000` にしない |
+| 同 `explicit_txn_returning_columns_use_latest_table_definition`（拒否ではない側の固定） | 書き込み文の `RETURNING` の列は、明示トランザクションでも最新の表定義から導かれる（#3563 で扱う差） |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
+| `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |

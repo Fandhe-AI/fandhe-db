@@ -1874,6 +1874,13 @@ fn handle_describe_body(
                             .describe_prepared_in_txn(session, txn, prepared)
                             .map_err(HandlerError::Sql)?
                     } else {
+                        // Issue #3532: 解決結果を使い回す分岐（束縛ロールではカーソル文が通る）でも、Bind と
+                        // 同じく SCHEMA 修飾の USAGE を Describe 時点の ACL で検査する（Parse は USAGE を見ない）。
+                        // 上の 2 分岐は `describe_prepared_in_txn` が内部で検査する。拒否は Bind と同じ `42501`。
+                        // 読み取り元は `describe_prepared_in_txn` と同じ（writer 取得前は `BEGIN` 時点。Issue #3561）。
+                        engine
+                            .recheck_prepared_schema_usage_in_txn(session, txn, prepared)
+                            .map_err(HandlerError::Sql)?;
                         engine
                             .describe_parsed_in_txn(session, txn, parsed)
                             .map_err(HandlerError::Sql)?
@@ -2132,8 +2139,9 @@ fn handle_bind_body(
                 // 解決結果を使い回す分岐でも、SCHEMA 修飾の USAGE は Bind 時点の ACL で再検査する
                 // （Parse は主体を持たない入口で解決するため、ここを通らないと Parse 後の `REVOKE` や
                 // 権限の無い束縛ロールが `$n` 無しの文で USAGE 検査を迂回できる。Issue #2234、K12）。
+                // 読み取り元は engine の Bind と同じ選び方（Issue #3561）。
                 engine
-                    .recheck_prepared_schema_usage(session, prepared)
+                    .recheck_prepared_schema_usage_in_txn(session, txn, prepared)
                     .map_err(HandlerError::Sql)?;
                 (**parsed).clone()
             };
