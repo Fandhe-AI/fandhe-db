@@ -7040,7 +7040,10 @@ impl EngineCore {
         prepared: &std::sync::Arc<PreparedSql>,
     ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let result = (|| {
-            let snap = Self::describe_snapshot(txn)?;
+            // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
+            // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
+            let snap =
+                Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
             self.refresh_prepared_snap(session, prepared, snap)
         })();
         match result {
@@ -9955,7 +9958,7 @@ impl EngineCore {
         Self::check_prepared_for_session(session, prepared)?;
         // Issue #3532: Parse は USAGE を見ないため、Bind と同じ USAGE の再検査を Describe でも行い、
         // USAGE の無い束縛ロールに SCHEMA 配下の列の名前・型を返さない（Bind と同じ `42501`。fail-closed）。
-        self.recheck_prepared_schema_usage_snap(session, prepared, snap, false)?;
+        self.recheck_prepared_schema_usage_snap(session, prepared, snap, None)?;
         // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
         self.require_prepared_read_privileges_acl(session, prepared, &prepared.dummy_parsed, snap)?;
         self.describe_parsed_in_session_src(
@@ -12588,9 +12591,17 @@ impl EngineCore {
             let refreshed = self.refresh_prepared_snap(session, prepared, src)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             Self::check_prepared_for_session(session, prepared)?;
+            // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、
+            // 両方の時点で満たすときだけ通す（Issue #3561。列は `BEGIN` 時点から導く）。
+            let extra_own;
+            let extra = if reads_begin && session.object_privileges_enforced() {
+                extra_own = self.begin_read_txn()?;
+                Some(&extra_own)
+            } else {
+                None
+            };
             // Issue #3532: Bind と同じ USAGE の再検査（`describe_prepared_in_session` と同じ理由）。
-            // `BEGIN` 時点で判定するときは、最新の確定済み状態での取り消しも拒否する（Issue #3561）。
-            self.recheck_prepared_schema_usage_snap(session, prepared, src, reads_begin)?;
+            self.recheck_prepared_schema_usage_snap(session, prepared, src, extra)?;
             // SQL-40・Issue #1967: 権限の無い主体に列の型情報を返さない（fail-closed）。
             self.require_prepared_read_privileges_acl(
                 session,
@@ -12598,6 +12609,14 @@ impl EngineCore {
                 &prepared.dummy_parsed,
                 src,
             )?;
+            if let Some(latest) = extra {
+                self.require_prepared_read_privileges_acl(
+                    session,
+                    prepared,
+                    &prepared.dummy_parsed,
+                    Some(latest),
+                )?;
+            }
             // カーソル文は txn の開いているカーソルから列を引く（従来の経路）。
             if matches!(prepared.dummy_parsed, ParsedSql::Cursor(_)) {
                 return self.describe_parsed_in_txn_unscrubbed(
@@ -13156,8 +13175,10 @@ impl EngineCore {
                 dummy_equality_flags,
                 limits,
             ),
+            // Issue #3561: `RETURNING` の列は Describe(S) の権限判定と同じ読み取り元（`snap`）の表定義から導く
+            // （`INSERT`・`UPDATE`・`DELETE` の各形で共通。`None` は最新の確定済みスナップショット）。
             ParsedSql::Insert(stmt) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
+                let schema = self.describe_table_schema(snap, &stmt.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     stmt.returning.as_ref(),
                     &schema,
@@ -13181,7 +13202,7 @@ impl EngineCore {
                     self.bind_insert_select(session, stmt, skip_vector_literal_validation, limits)?;
                 match bound.returning {
                     Some(projection) => {
-                        let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
+                        let schema = self.describe_table_schema(snap, &stmt.table_name)?;
                         Ok(Some(crate::sql::returning::column_meta(
                             &projection,
                             &schema,
@@ -13379,7 +13400,7 @@ impl EngineCore {
             // Issue #1691: 結果列（1 列・bigint）だけを返し、`setval` の書き込みは実行しない。
             ParsedSql::SequenceFunction(stmt) => Ok(Some(crate::sql::sequence_fn::columns(stmt))),
             ParsedSql::Delete(DeleteStatement::SingleRow(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
+                let schema = self.describe_table_schema(snap, &v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13396,7 +13417,7 @@ impl EngineCore {
             // で `RETURNING` を実行結線済みのため、`INSERT`・単一行 `DELETE` と
             // 同じ規則で結果列を返す（`RETURNING` なしは `None`）。
             ParsedSql::Delete(DeleteStatement::Predicate(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
+                let schema = self.describe_table_schema(snap, v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
@@ -13410,7 +13431,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Single(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
+                let schema = self.describe_table_schema(snap, &v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13424,7 +13445,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Predicate(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
+                let schema = self.describe_table_schema(snap, v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
