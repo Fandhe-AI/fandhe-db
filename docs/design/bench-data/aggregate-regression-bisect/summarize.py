@@ -12,10 +12,15 @@
   recovery firstbad=<dir..> lastgood=<dir..> before=<dir..> after=<dir..>
                                           退行幅に対する是正の回収率
   perrow  <label>=<dir>[,<dir>...] ...    agg 系の 1 セルあたり ns（meta.rows と集計数から導出）
+  runs    <label>=<dir>[,<dir>...] ...    各グループの run ごとの p50_us（min-of-N・median の算出元）
 
-オプション（group・compare の前に置く）:
+オプション（サブコマンドの前に置く）:
   --extra-phases=<phase>[,<phase>...]     既定の phase の後ろに表へ足す phase（Issue #3226・#3301 の
                                           hybrid_rrf・scan_where_nosort_k500 等）。省略時の出力は従来と同じ
+  --ref-phases=<phase>[,<phase>...]|none  compare の実測帯を求める参照区間を比較ごとに指定する。none は
+                                          参照区間なし（対象の変更が影響しないと根拠を示せる phase が無い
+                                          比較）で、固定帯のクラスと自区間の幅だけを示し判定は「保留」にする。
+                                          省略時は従来どおり REF_PHASES を使う（出力も従来と同じ）
 
 統計量は p50_us（1 計測 = 50 反復の中央値）の run 間集計。`幅` は (max-min)/min。
 """
@@ -34,6 +39,8 @@ REF_PHASES = ["vector_knn", "vector_knn_where", "where_compound_count", "group_b
 PHASES = AGG_PHASES + REF_PHASES
 # --extra-phases で足す phase。判定クラスのノイズ帯は REF_PHASES の幅のまま（追加 phase は帯の算出に使わない）。
 EXTRA_PHASES: list[str] = []
+# --ref-phases で指定した参照区間。None は従来どおり REF_PHASES、空リストは参照区間なし（判定は保留）。
+REF_OVERRIDE: list[str] | None = None
 
 # 判定クラスの固定帯（benchmark-judgement-policy §4 の固定 ±5%）。
 FIXED_BAND = 0.05
@@ -102,9 +109,66 @@ def judge(ratio: float, noise_band: float) -> str:
     return "帯内"
 
 
+def fixed_class(ratio: float) -> str:
+    """固定 ±5% だけで見たクラス（実測帯を求められない比較で、判定を保留したうえで併記する）。"""
+    if ratio > 1 + FIXED_BAND:
+        return "悪化"
+    if ratio < 1 - FIXED_BAND:
+        return "改善"
+    return "帯内"
+
+
+def cmd_compare_held(before_label, after_label, b, a, refs):
+    """--ref-phases を指定した compare。refs が空なら実測帯は求めず、判定を保留にする。"""
+    print(f"比較: {before_label}（n={len(b)}）対 {after_label}（n={len(a)}）\n")
+    if refs:
+        ref_spread = max(max(stats(b, ph)["spread"], stats(a, ph)["spread"]) for ph in refs)
+        print(f"参照区間: {', '.join(refs)}。実測 run-to-run 幅（最大）: {pct(ref_spread)}、固定帯: {pct(FIXED_BAND)}\n")
+    else:
+        ref_spread = None
+        print(
+            "参照区間: なし（対象の変更が影響しないと根拠を示せる phase が無い）。"
+            f"実測帯に基づく判定は保留し、固定帯 ±{pct(FIXED_BAND)} のクラスと自区間の幅だけを示す\n"
+        )
+    print(
+        f"| 区間 | {before_label} min | {before_label} median | {after_label} min | "
+        f"{after_label} median | ratio (min-of-N) | ratio (median) | 自区間の幅（両 arm の最大） "
+        "| 固定帯のクラス | 実測帯 | 判定 |"
+    )
+    print("| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |")
+    for ph in PHASES + EXTRA_PHASES:
+        sb, sa = stats(b, ph), stats(a, ph)
+        r_min = sa["min"] / sb["min"]
+        r_med = sa["median"] / sb["median"]
+        band = "—" if ref_spread is None else pct(ref_spread)
+        verdict = "保留" if ref_spread is None else judge(r_min, ref_spread)
+        print(
+            f"| {ph} | {f2(sb['min'])} | {f2(sb['median'])} | {f2(sa['min'])} | {f2(sa['median'])} "
+            f"| {r_min:.4f} | {r_med:.4f} | {pct(max(sb['spread'], sa['spread']))} | {fixed_class(r_min)} "
+            f"| {band} | {verdict} |"
+        )
+    print()
+
+
+def cmd_runs(specs):
+    """各グループの run ごとの p50_us を並べる（min-of-N・median の算出元を文書から辿れるようにする）。"""
+    for spec in specs:
+        label, paths = parse_group(spec)
+        print(f"### {label} の各 run（n={len(paths)}）\n")
+        names = [os.path.basename(os.path.normpath(p)) for p in paths]
+        print("| phase | " + " | ".join(names) + " |")
+        print("| ----- | " + " | ".join("----" for _ in names) + " |")
+        for ph in PHASES + EXTRA_PHASES:
+            print(f"| {ph} | " + " | ".join(f2(p50(p, ph)) for p in paths) + " |")
+        print()
+
+
 def cmd_compare(before_label, after_label, specs):
     groups = dict(parse_group(s) for s in specs)
     b, a = groups[before_label], groups[after_label]
+    if REF_OVERRIDE is not None:
+        cmd_compare_held(before_label, after_label, b, a, REF_OVERRIDE)
+        return
     # 参照区間の実測 run-to-run 幅（両 arm の最大）を、その phase 群共通のノイズ帯とする。
     ref_spread = max(max(stats(b, ph)["spread"], stats(a, ph)["spread"]) for ph in REF_PHASES)
     print(f"比較: {before_label}（n={len(b)}）対 {after_label}（n={len(a)}）\n")
@@ -189,6 +253,15 @@ def cmd_bisect(base):
 
 
 def main(argv):
+    global REF_OVERRIDE
+    refs = [a for a in argv[1:] if a.startswith("--ref-phases=")]
+    argv = [argv[0]] + [a for a in argv[1:] if not a.startswith("--ref-phases=")]
+    for o in refs:
+        val = o.split("=", 1)[1]
+        names = [] if val == "none" else [x for x in val.split(",") if x]
+        if val != "none" and not names:
+            raise SystemExit(f"invalid option: {o}")
+        REF_OVERRIDE = names
     opts = [a for a in argv[1:] if a.startswith("--extra-phases=")]
     argv = [argv[0]] + [a for a in argv[1:] if not a.startswith("--extra-phases=")]
     for o in opts:
@@ -203,6 +276,8 @@ def main(argv):
         cmd_group(argv[2:])
     elif cmd == "compare":
         cmd_compare(argv[2], argv[3], argv[4:])
+    elif cmd == "runs":
+        cmd_runs(argv[2:])
     elif cmd == "recovery":
         cmd_recovery(argv[2:])
     elif cmd == "perrow":
