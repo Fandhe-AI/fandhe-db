@@ -317,10 +317,11 @@ bisect 本体は `git rev-list --bisect <bad> ^<good>` で中点を選び、`run
 - 固定した検査: `fold_visible_ids`＋`absorb_id_stats` と逐次 `observe_id` の差分テスト（空・1 行・u64 上限付近・チャンク境界の前後・項目順の文言。`aggregate.rs` の単体テスト）と、`sql3214_id_fold.rs`（初回と命中の一致・`WHERE`／`FILTER` とのオラクル・id 0・テナント境界・書き込み後の無効化・`22003`・対象外の形・命中時の中断）
 - 計測（参考・本変更後のみ）: `make bench-aggregate-loop` 相当（rounds=5・25,000 行・x86_64 共有機・loadavg 8 前後）で `agg_multi` の min-of-N 0.022 ms（0.175 ns/セル）。crossdb 側のハーネス・A/B（受け入れ条件の 637 us 比較）は未検証
 
-## 退行前値への回復の確認（Issue #3226）
+## 退行前の基準コミットとの同一ホスト比較（Issue #3226。規約上の判定は保留）
 
 - 計測: Mac mini（Apple M4・16 GB・macOS 27.0.1・rustc 1.100.0）。各 sha を同じプロファイル（release）で 1 回ずつビルドしてバイナリを退避し、1e652179 対 7617fafaa を 5 ペア、ペア内の順序を巡ごとに反転して回した（2026-11-22・各 run の前後の 1 分平均 1.58〜1.97）。統計量は同一ホストの min-of-N（N=5）の p50 で、median を併記する。Issue 本文の基準値（別ホストで測った値）とは比べない
 - 出典: [bench-data/mac-mini-ab-3226/](bench-data/mac-mini-ab-3226/NOTES.md) の `summarize-output.md`（セッション agg）
+- 比べたのは 1e652179（退行コミット 0dfa1a9a の直前）と 7617fafaa の 2 コミットだけ。本文書の bisect の last good（c94dc5d）は今回の同一ホスト計測に含めていない
 - 結果（単位 µs。括弧内は median）
 
 | phase | 1e652179（集計の基準） | 7617fafaa（是正後） | 比（min-of-N） | 比（median） | 自区間の幅 | 固定帯 ±5% | 実測帯 | 判定 |

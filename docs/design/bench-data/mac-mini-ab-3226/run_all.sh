@@ -9,7 +9,7 @@
 #   - <out_dir> は新規に作る（既にあれば停止する。新旧の run と loadavg.log が混ざらないようにするため）
 #   - 環境変数: CROSSDB_PYTHON（psycopg 入りの python。未設定なら PATH の python3）・BENCH_PORT（既定 15491）・
 #     BENCH_ROUNDS（ペア数。既定 5。規約 §3 の下限 5 未満は拒否）・BENCH_SETTLE_LOAD（開始前に 1 分平均が
-#     この値未満になるまで待つ。既定 2.0）
+#     この値未満になるまで待つ。既定 2.0。20 分待っても下がらなければ計測せずに終了する）
 #   - 出力: <out_dir>/<cand7>-run<N>/ と <out_dir>/<base7>-p<cand7>-run<N>/（各 self_exact.json・stdout.log）。
 #     baseline の run は対にした候補の名前で分け、比較ごとに同数の run だけで集計できるようにする。
 #     <out_dir>/loadavg.log（各 run の前後の uptime と vm.loadavg）・<out_dir>/order.log（実行順）
@@ -62,12 +62,19 @@ run_one() {
   rm -rf "${tmp}"
 }
 
-# ビルド直後の負荷が残っていると計測が汚れるため、1 分平均が SETTLE 未満になるまで待つ（最大 20 分）
+# ビルド直後の負荷が残っていると計測が汚れるため、1 分平均が SETTLE 未満になるまで待つ（最大 20 分）。
+# 下がらないまま計測した結果を通常のセッションと同じ形で残さないよう、時間切れなら計測せずに終了する
+settled=0
 for _ in $(seq 1 40); do
   l1="$(sysctl -n vm.loadavg | awk '{print $2}')"
-  awk -v a="${l1}" -v b="${SETTLE}" 'BEGIN { exit !(a < b) }' && break
+  if awk -v a="${l1}" -v b="${SETTLE}" 'BEGIN { exit !(a < b) }'; then settled=1; break; fi
   sleep 30
 done
+if [[ "${settled}" -ne 1 ]]; then
+  stamp "session ${SESSION} aborted: 1-min loadavg ${l1} did not drop below ${SETTLE}"
+  echo "loadavg did not settle below ${SETTLE} (last 1-min: ${l1}); not measuring" >&2
+  exit 6
+fi
 stamp "session ${SESSION} start"
 
 for n in $(seq 1 "${ROUNDS}"); do

@@ -23,6 +23,7 @@
 ## 環境
 
 - 機種: Mac mini（Apple M4・10 コア〔4 P + 6 E〕・16 GB）
+- 命令セット（`sysctl hw.optional`）: NEON・FEAT_DotProd・FEAT_FP16・FEAT_BF16・FEAT_I8MM・FEAT_SME あり
 - OS: macOS 27.0.1（26A434・arm64）
 - rustc 1.100.0（0ef1bc386 2026-11-09）・cargo 1.100.0（3acc79c0c 2026-11-05）
 - Python 3.14.8・psycopg 3.3.5（ハーネスは各 sha 自身の `scripts/crossdb_bench/run.py`・`self_db.py`）
@@ -39,8 +40,8 @@
 
 ## 手順
 
-1. `build_stash.sh <stash> 7617fafaa 1e652179 8429dc11 3ef68d68 66838ad60`: 各 sha を `git archive` で展開し、同じプロファイル（`cargo build --release`）で `wire-server` と `seed_docs` をビルドして退避した。fixture もここで作った
-2. `run_all.sh agg|hybrid|scan <stash> <out>` を順に実行した。各セッションは、1 分平均の loadavg が 2.0 未満に下がるのを待ってから始めた。計測中はビルドを走らせていない
+1. `bash docs/design/bench-data/mac-mini-ab-3226/build_stash.sh <stash> 7617fafaa 1e652179 8429dc11 3ef68d68 66838ad60`（リポジトリのルートから。以下同じ）: 各 sha を `git archive` で展開し、同じプロファイル（`cargo build --release`）で `wire-server` と `seed_docs` をビルドして退避した。fixture もここで作った
+2. `bash docs/design/bench-data/mac-mini-ab-3226/run_all.sh agg|hybrid|scan <stash> <out>` を順に実行した。各セッションは、1 分平均の loadavg が 2.0 未満に下がるのを待ってから始めた（3 セッションとも開始時 1.66〜1.81。下がらなければ計測せずに終了する）。計測中はビルドを走らせていない
 3. 1 run は、退避した `wire-server`・fixture・その sha 自身の `run.py` で `--db self --config exact` を 1 回流す（約 10 秒）。ハーネスは fixture を作業コピーへ写してから書き込む（`self_db.py` の copyfile）ため、原本は各 run で同じ
 4. 順番（`order.log`）:
    - agg・hybrid（2 arm）: ペア内の順序を巡ごとに反転した（B C → C B → B C → …。B は 7617fafaa）
