@@ -931,15 +931,13 @@ enum PortalState {
 
 /// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、
 /// Bind で列を求めた時点で記録したトランザクション世代・カーソル個体識別子
-/// （Issue #3575。最初の Execute と中断保持分の再開の 2 か所で照合する。
-/// Describe(Portal) の照合は #3340 が同じ記録を使う予定）（PR #1049 レビュー指摘対応: cursor Bugbot P1「終了した
-/// カーソルの FETCH portal から行を送出できる」）。この portal の中断保持分
-/// （[`PortalState::Suspended`]）を再送出する前に
-/// [`engine::sql::transaction::SessionTransaction::active_generation`]／
-/// `cursor_id` と突き合わせ、`CLOSE`／`COMMIT`／`ROLLBACK`（→ 世代不一致）や
-/// 同名での再 `DECLARE`（→ 識別子不一致）を挟んでいないかを検証する。`Fetch`
-/// 以外の文（通常の検索 `SELECT`・集計・広域取得等）から作られた portal は
-/// 常に `None`（この検証の対象外。既存の挙動を変えない）。
+/// （Issue #3575。PR #1049 レビュー指摘: cursor Bugbot P1「終了したカーソルの FETCH portal から
+/// 行を送出できる」の是正を含む）。最初の Execute と中断保持分（[`PortalState::Suspended`]）の
+/// 再送出の前に
+/// [`engine::sql::transaction::SessionTransaction::active_generation`]／`cursor_id` と
+/// 突き合わせ、`CLOSE`／`COMMIT`／`ROLLBACK`（→ 世代不一致）や同名での再 `DECLARE`
+/// （→ 識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
+/// 常に `None`（この検証の対象外）。
 #[derive(Debug, Clone)]
 struct CursorBinding {
     /// 束縛先のカーソル名（`FETCH ... FROM <name>`）。再送出前の検証で
@@ -2496,7 +2494,7 @@ fn execute_portal<'e, S: WireStream>(
                 PortalBody::Empty => {
                     return Err(internal_error(
                         "portal state machine invariant violated: Empty body reached execution",
-                    ));
+                    ))
                 }
             };
             (
@@ -2949,7 +2947,7 @@ fn execute_portal<'e, S: WireStream>(
             PortalState::Ready | PortalState::Done { .. } => {
                 return Err(internal_error(
                     "portal state machine invariant violated: expected Suspended state",
-                ));
+                ))
             }
         };
 
