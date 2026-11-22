@@ -38,7 +38,7 @@
 | 行集合の確定 | `DECLARE` の時点で内側 SELECT を 1 回だけ実行し、参照セッション自身の `PolicyContext` で RLS を暗黙適用した行を確定する（`EngineCore::execute_cursor_in_active_txn`）。`FETCH`／`MOVE` は読み取り源に触れない |
 | 読み取り源 | `SessionTransaction::read_source` の三分岐（`BEGIN` 時点のスナップショット／共有 write txn／確定状態）。write txn から読んだ場合、行集合は自トランザクションの未 commit の変更を含む |
 | Tx 外の文 | トランザクション文脈を持たない入口では、`DECLARE` は `25P01`、`FETCH`／`MOVE`／`CLOSE` は `34000` に固定している（`core.rs` の `ParsedSql::Cursor` の分岐） |
-| relation の同一性 | `catalog::privilege::RelationIdentity`／`relation_identity_closure_in_txn`（Issue #1967）。ビュー・matview の定義のバイト列を入れ子まで辿り、表は種別だけ、不在は `Missing` で表す。portal の Bind 時に取り、Execute で照合して食い違えば `0A000` |
+| relation の同一性 | `catalog::privilege::RelationIdentity`／`relation_identity_closure_in_txn`（Issue #1967）。ビュー・matview の定義のバイト列を入れ子まで辿り、表は種別だけ、不在は `Missing` で表す。portal の Bind 時に取り、Execute で照合して食い違えば `0A000`。`IdentityScope`（Issue #3574）で範囲を分け、portal は従来どおりビューだけを辿り、`HeldCursor` は matview の `base_relations` を辿って表を格納バイト列で表す |
 | relation の識別 | 表・ビュー・matview はキー（裸の名前、または SCHEMA 配下の内部キー `#<schema_id>.<name>`）だけで引き、作成ごとの識別子（内部 ID）を持たない。権限の判定（`privilege_gate::read`）・ACL・所有者もキーで引く。内部 ID の採番カウンタは SCHEMA・SEQUENCE・ポリシー・関数・ロール・トリガにだけある（`SCHEMA_ID_COUNTER_TABLE`・`POLICY_ID_COUNTER_TABLE` など） |
 | 一時表とカーソル | 一時表を含む `DECLARE` は一時表の振り分けの対象外で `0A000`（[temp-table.md](temp-table.md)・[sql-cursor.md](sql-cursor.md)） |
 | 表の世代 | `catalog::TABLE_GENERATION_TABLE`（`bump_table_generation_in_txn`）。表の DDL と行の書き込みの commit ごとに、全テナント共通で進む。ビューは世代を持たず、置換・削除で進まない（`create_or_replace_view_checked`・`drop_view_in_txn`） |
@@ -192,12 +192,16 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   直して比べる。1 つでも違えば前提の崩れとしてカーソルを閉じる。`CREATE OR REPLACE VIEW` でビューの絞り込みを強めても、
   ビューの `SELECT` 権限と基底表のポリシーが同じなら、権限と可視性の再検査は通る。照合しないと、置換前の定義でだけ見えて
   いた行を返し続ける
-  - 材料は既存のものを使い、第 2 の判定系を作らない（作成ごとの識別子だけは新設する。次の項）。(1) `catalog::privilege::relation_identity_closure_in_txn`
-    （Issue #1967 の portal の失効判定。ビュー・matview の定義のバイト列を入れ子まで辿り、不在を `RelationIdentity::Missing`
-    で表す。`ReadSource` を取るので宣言と同じ読み取り源で取れる）。(2) 到達した表（`RelationIdentity::Table`）ごとの
-    `CATALOG_TABLE` の格納バイト列（`replace_fingerprint` が表について使う材料と同じ）。(1) は表を種別でしか持たないため、
-    基底表の `ALTER TABLE` は (2) で検知する。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の DDL の経路だけで、
-    行の書き込みの経路（`tenant.rs`）は触れない（#3340 で、行の書き込みで指紋が変わらないことをテストで固定する）
+  - 材料は既存のものを使い、第 2 の判定系を作らない（作成ごとの識別子だけは新設する。次の項）。閉包の本体は 1 つで、辿る範囲だけを
+    `catalog::privilege::IdentityScope` で切り替える（Issue #3574）。カーソルは `IdentityScope::HeldCursor` の入口
+    `held_cursor_definition_identity_in_txn` で取る（`ReadSource` を取るので宣言と同じ読み取り源で取れる）。ビューは
+    `base_relation` と保存本文の参照名を辿り、matview は `MaterializedViewDef::base_relations` を再帰的に辿る（入れ子の
+    matview・ビューを経て基底表まで届く）。到達した表は `RelationIdentity::TableSchema`、すなわち `CATALOG_TABLE` の格納バイト列
+    （`replace_fingerprint` が表について使う材料と同じ）で表すので、基底表の `ALTER TABLE` も 1 つの関数で検知する。不在は
+    `RelationIdentity::Missing`。件数（`MAX_IDENTITY_RELATIONS`）・バイト（`MAX_IDENTITY_BYTES`）の上限と重複の打ち切りは
+    portal と共通で、超過は `54000`、matview 定義の破損は fail-closed。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
+    DDL の経路だけで、行の書き込みの経路（`tenant.rs`）は触れない（行の書き込みで指紋が変わらないことは #3574 の `EngineCore`
+    経由のテストで固定した。持ち越したカーソルでの E2E の固定は #3340）
   - **作成ごとの識別子（新設を #3340 の要件にする）**: (1)・(2) は定義のバイト列を比べるため、参照先を `DROP` してから同じキー・
     同じ定義で作り直すと、消失も入れ替わりも検知できない。新しい relation に同じ読み取り権限とポリシーが付いていれば、権限と
     可視性の再検査も通り、消えた relation から取った行を返し続ける。relation には作成ごとに変わる識別子がコードに無い（「現状」の
@@ -461,7 +465,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - engine: `CursorRegistry`（`hold`・宣言時のロール・id の払い出し元）、`SessionTransaction`（held 登録簿・id カウンタ・commit 成功時の
   移動・Tx 外の取得口・`CLOSE ALL`）、`core.rs`（Tx 外の `FETCH`／`MOVE`／`CLOSE` の分岐、`WITH HOLD` の `0A000` の撤去、
   ロールの照合、権限・定義・可視性の再検査、Describe）、`sql::privilege_gate`（記録した要求での再検査の入口）、
-  `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。表の定義のバイト列を加える入口）、
+  `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。`IdentityScope::HeldCursor` の入口 `held_cursor_definition_identity_in_txn`）、
   `catalog`（relation の作成ごとの識別子の採番・保存・削除。表・ビュー・matview の作成と `DROP` の各経路）、
   `EngineCore::execute_cursor_in_active_txn`（確定状態の経路を 1 つの読み取り Tx にまとめる）、
   `simple_query`・`extended_query`（応答を届けられない場合の持ち越しカーソルの閉鎖）
@@ -636,6 +640,7 @@ PR #3544 のレビューで加わった規則も、オーナーが同日に決�
 | security-auditor の監査 | P1 3 件（プーラーでの持ち越しカーソルの消去手段・ロールを落とした後の読み取り・COMMIT 成功後の応答失敗）と P2 の指摘を本 ADR に反映済み |
 | PR レビューでの追加 | PR #3544 のレビュー指摘で、D4「権限と可視性の再検査」（参照先の権限・ポリシーの変更で持ち越しカーソルを閉じる）、D3「プーラーの利用条件」、D6 の「応答を届けられない場合は閉じる」規則と未送信行の残る個体への操作の拒否、D2 の表の細分化を加えた。その後の巡で、D4 の定義の再検査（ビューの置換で持ち越した行を読み続けられる P0 への対応）、D6 の保持行を手放す全経路の不変条件と簡易クエリの順序を加えた。続く巡で、relation の作成ごとの識別子の新設、宣言時の単一スナップショット、Describe(Portal) の照会、プーラーの利用条件の書き直し（`CLOSE ALL` を初期化の代わりにしない）、一時表の扱い、指紋の課金を加えた。D4 の再検査・D6 の拒否・定義の照合は、オーナーが採用を決定した |
 | 判断日 | 2026-11-21（Q1〜Q6、PR レビューで加わった規則） |
+| 閉包の範囲（Issue #3574） | 共有の関数を広げず `IdentityScope` 引数で範囲を分けた。portal は matview の保存済みの行を読み Bind 時に基底表の本文を展開しないため、基底表まで辿っても誤失効と Bind 時の新たな `54000` が増えるだけで得るものが無い。#1967 の挙動は変えない（既存の失効テストが通ることで確認） |
 | 承認 | 本 ADR を含む PR のマージをもって Accepted とする |
 
 ## 対象外
