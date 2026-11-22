@@ -705,7 +705,7 @@ pub(crate) fn relation_shape_in_txn<R: ReadSource>(src: &R, key: &str) -> Result
             pseudo_column: false,
             view_like: true,
         }),
-        RelationIdentity::Table => {
+        RelationIdentity::Table | RelationIdentity::TableSchema(_) => {
             let schema = super::get_table_schema_in_txn(src, key)?;
             let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
             let pseudo_column = schema.has_pseudo_id();
@@ -832,6 +832,9 @@ pub(crate) enum RelationIdentity {
     View(Vec<u8>),
     /// matview（定義のバイト列）。
     MaterializedView(Vec<u8>),
+    /// 実表の定義（`CATALOG_TABLE` の格納バイト列。Issue #3574）。[`IdentityScope::HeldCursor`] でだけ作る。
+    /// 列の追加・削除・改名など定義の変更で変わり、行の書き込みでは変わらない。
+    TableSchema(Vec<u8>),
 }
 
 impl RelationIdentity {
@@ -839,7 +842,7 @@ impl RelationIdentity {
     pub(crate) fn retained_bytes(&self) -> usize {
         match self {
             Self::Missing | Self::Table => 0,
-            Self::View(b) | Self::MaterializedView(b) => b.len(),
+            Self::View(b) | Self::MaterializedView(b) | Self::TableSchema(b) => b.len(),
         }
     }
 }
@@ -848,6 +851,27 @@ impl RelationIdentity {
 pub(crate) fn relation_identity_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
+) -> Result<RelationIdentity> {
+    relation_identity_scoped_in_txn(src, key, IdentityScope::Portal)
+}
+
+/// 同一性の閉包の辿り方（Issue #3574）。閉包の本体は 1 つに保ち、範囲だけを呼び出し元ごとに切り替える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityScope {
+    /// portal の失効判定（Issue #1967。engine の Bind・Execute が呼ぶ）。ビューだけを辿り、表は種別で表す。
+    /// matview は保存済みの行を読むため、Bind 時に基底表の本文を展開せず、その下は辿らない。
+    Portal,
+    /// `WITH HOLD` カーソルの定義の再検査の材料（Issue #3574。#3340 が使う）。ビューに加えて matview の
+    /// `base_relations` を再帰的に辿り、表は `CATALOG_TABLE` の格納バイト列（[`RelationIdentity::TableSchema`]）で表す。
+    HeldCursor,
+}
+
+/// [`relation_identity_in_txn`] のスコープ付き本体。引く順序（VIEWS → MATERIALIZED_VIEWS → CATALOG）は
+/// スコープによらず同じ。
+fn relation_identity_scoped_in_txn<R: ReadSource>(
+    src: &R,
+    key: &str,
+    scope: IdentityScope,
 ) -> Result<RelationIdentity> {
     if validate_relation_key(key).is_err() {
         return Ok(RelationIdentity::Missing);
@@ -872,8 +896,11 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
     }
     match src.open_table(super::CATALOG_TABLE) {
         Ok(t) => {
-            if t.get(key)?.is_some() {
-                return Ok(RelationIdentity::Table);
+            if let Some(v) = t.get(key)? {
+                return Ok(match scope {
+                    IdentityScope::Portal => RelationIdentity::Table,
+                    IdentityScope::HeldCursor => RelationIdentity::TableSchema(v.value().to_vec()),
+                });
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -892,10 +919,32 @@ pub(crate) const MAX_IDENTITY_BYTES: usize = 256 * 1024;
 /// `roots` と、そこから到達するビューの定義（入れ子の展開先。`base_relation` と本文が参照する名前）を
 /// 推移的に辿り、全 relation の [`RelationIdentity`] を同じスナップショットで返す。外側のビューの定義が
 /// 不変でも、展開先の入れ子のビューが置換されれば検知できる（Bind 時に展開済みの本文が古くなる）。
-/// 上限超過は `Err`（fail-closed）。
+/// 上限超過は `Err`（fail-closed）。portal 用（[`IdentityScope::Portal`]）。
 pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
     src: &R,
     roots: &[String],
+) -> Result<Vec<(String, RelationIdentity)>> {
+    relation_identity_closure_scoped_in_txn(src, roots, IdentityScope::Portal)
+}
+
+/// `WITH HOLD` カーソルの定義の指紋の材料（Issue #3574。ADR `docs/design/sql-cursor-with-hold.md` D4。WIRE-27）。
+/// [`IdentityScope::HeldCursor`] で閉包を取り、matview は `base_relations` を再帰的に辿って基底表まで届かせる。
+/// 件数・バイトの上限と重複の打ち切りは portal と共通で、超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
+/// matview の定義の破損は `Err(CorruptSchema)`（fail-closed）。`ReadSource` を受けるのは、宣言時の
+/// 1 つのスナップショットで取るため。
+#[cfg_attr(not(test), allow(dead_code))] // #3340 の定義の再検査が使う。それまではテストだけが呼ぶ
+pub(crate) fn held_cursor_definition_identity_in_txn<R: ReadSource>(
+    src: &R,
+    roots: &[String],
+) -> Result<Vec<(String, RelationIdentity)>> {
+    relation_identity_closure_scoped_in_txn(src, roots, IdentityScope::HeldCursor)
+}
+
+/// 閉包の本体（スコープ共通。上限と重複の打ち切りはスコープによらず同じ箇所で効かせる）。
+fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
+    src: &R,
+    roots: &[String],
+    scope: IdentityScope,
 ) -> Result<Vec<(String, RelationIdentity)>> {
     let mut out: Vec<(String, RelationIdentity)> = Vec::new();
     let mut total_bytes = 0usize;
@@ -911,7 +960,7 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
                 "too many relations referenced".to_string(),
             ));
         }
-        let identity = relation_identity_in_txn(src, &name)?;
+        let identity = relation_identity_scoped_in_txn(src, &name, scope)?;
         // 定義のバイト列は生成中に合計を数え、上限を超えたら保持せず拒否する（fail-closed）。
         total_bytes = total_bytes.saturating_add(identity.retained_bytes());
         if total_bytes > MAX_IDENTITY_BYTES {
@@ -929,6 +978,13 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
             queue.extend(crate::sql::search_path::resolved_relation_ref_names(
                 &tokens,
             ));
+        }
+        if scope == IdentityScope::HeldCursor {
+            if let RelationIdentity::MaterializedView(bytes) = &identity {
+                // 破損は辿りきれない依存先を見逃さないよう、そのまま `CorruptSchema` で拒否する（fail-closed）。
+                let def = super::materialized::decode_materialized_view_def(&name, bytes)?;
+                queue.extend(def.base_relations);
+            }
         }
         out.push((name, identity));
     }

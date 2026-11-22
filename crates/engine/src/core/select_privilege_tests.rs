@@ -968,3 +968,49 @@ fn latest_catalog_statements_check_acl_on_the_latest_catalog_in_a_transaction() 
     );
     assert_eq!(code(explain), "42501");
 }
+/// SQL の DDL で作った入れ子の matview について、`WITH HOLD` カーソル用の定義の指紋（Issue #3574）を取る。
+fn held_identity(f: &Fx, root: &str) -> Vec<(String, crate::catalog::privilege::RelationIdentity)> {
+    use redb::ReadableDatabase;
+    let rt = f.core.storage_for_test().db().begin_read().expect("read");
+    crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &[root.to_string()])
+        .expect("held identity")
+}
+
+/// SQL 経路の DDL で作った入れ子の matview でも、定義の指紋は基底表まで届く。基底表の `ALTER TABLE` で変わり、
+/// 行の書き込みでは変わらない。portal の失効判定（#1967）は基底表の変更で失効せず、挙動は変わらない。
+#[test]
+fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
+    let f = fx("selpriv-held-identity");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_in AS SELECT n FROM v_in");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_out AS SELECT n FROM mv_in");
+    f.admin_run("GRANT SELECT ON mv_out TO alice");
+    let s = bound(f.alice, A, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, "SELECT n FROM mv_out", &[])
+        .expect("parse");
+    let txn = f.core.new_session_transaction();
+    let portal_identity = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+        .expect("identity");
+
+    let before = held_identity(&f, "mv_out");
+    for n in ["mv_out", "mv_in", "v_in", "ca"] {
+        assert!(
+            before.iter().any(|(k, _)| k == n),
+            "{n} missing: {before:?}"
+        );
+    }
+    f.admin_run("INSERT INTO ca (embedding, n) VALUES ('[1,2]', 1)");
+    f.admin_run("UPDATE ca SET n = 2");
+    f.admin_run("DELETE FROM ca");
+    assert_eq!(before, held_identity(&f, "mv_out"));
+
+    f.admin_run("ALTER TABLE ca ADD COLUMN extra TEXT");
+    assert_ne!(before, held_identity(&f, "mv_out"));
+    f.core
+        .check_prepared_relation_identity(&s, &txn, &prepared, &portal_identity)
+        .expect("base table change must not invalidate the portal");
+}

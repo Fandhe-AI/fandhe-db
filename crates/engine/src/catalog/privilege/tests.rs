@@ -856,3 +856,149 @@ fn relation_grants_collect_column_rows_for_the_role_and_public_only() {
     assert!(shape.pseudo_id && !shape.view_like);
     assert!(relation_shape_in_txn(&rt, "missing").is_err());
 }
+// ---- Issue #3574: WITH HOLD カーソルの定義の指紋が matview の基底表まで届く ----
+
+/// 名前と依存先だけを指定して matview を作る（`MaterializedViewDef` の他の欄は固定）。
+fn mk_matview(s: &Storage, name: &str, bases: &[&str]) {
+    s.create_materialized_view(&MaterializedViewDef {
+        name: name.to_string(),
+        base_relations: bases.iter().map(|b| b.to_string()).collect(),
+        body_sql: "SELECT a FROM t1".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("a", ColumnType::Text, true)],
+        populated: false,
+    })
+    .expect("matview");
+}
+
+fn held(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>> {
+    use redb::ReadableDatabase;
+    let rt = s.db().begin_read().expect("read");
+    let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+    held_cursor_definition_identity_in_txn(&rt, &roots)
+}
+
+fn portal(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>> {
+    use redb::ReadableDatabase;
+    let rt = s.db().begin_read().expect("read");
+    let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+    relation_identity_closure_in_txn(&rt, &roots)
+}
+
+/// t1 -> v1 -> mv_inner -> mv_outer（+ t2）の入れ子を作る。
+fn nested_matview_fixture(label: &str) -> (CleanupGuard, Storage) {
+    let (g, s) = open(label);
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    s.create_view("v1", "t1", "SELECT a FROM t1").expect("view");
+    mk_matview(&s, "mv_inner", &["v1"]);
+    mk_matview(&s, "mv_outer", &["mv_inner", "t2"]);
+    (g, s)
+}
+
+/// HeldCursor の閉包は入れ子の matview の下の基底表まで届き、表は格納バイト列で表す。portal の閉包は
+/// matview で止まり表は種別のまま（スコープを分けたことの固定。#1967 の挙動は変えない）。
+#[test]
+fn held_cursor_closure_reaches_base_tables_through_nested_matviews() {
+    let (_g, s) = nested_matview_fixture("priv-held-reach");
+    let ids = held(&s, &["mv_outer"]).expect("held");
+    for n in ["mv_outer", "mv_inner", "v1", "t1", "t2"] {
+        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
+    }
+    for n in ["t1", "t2"] {
+        let (_, id) = ids.iter().find(|(k, _)| k == n).expect("table");
+        assert!(matches!(id, RelationIdentity::TableSchema(b) if !b.is_empty()));
+    }
+    let ids = portal(&s, &["mv_outer"]).expect("portal");
+    assert_eq!(ids.len(), 1, "portal stops at the matview: {ids:?}");
+}
+
+/// 基底表・入れ子のビューの定義が変われば、matview の定義が不変でも HeldCursor の閉包が変わる。
+/// portal の閉包は基底表の変更を見ない（誤失効を増やさない）。
+#[test]
+fn held_cursor_closure_changes_when_a_base_definition_changes() {
+    let (_g, s) = nested_matview_fixture("priv-held-alter");
+    let portal_before = portal(&s, &["mv_outer"]).expect("p");
+    let before = held(&s, &["mv_outer"]).expect("before");
+    s.alter_table_add_column("t1", ColumnDef::new("c", ColumnType::Text, true))
+        .expect("alter t1");
+    let after_t1 = held(&s, &["mv_outer"]).expect("after t1");
+    assert_ne!(before, after_t1);
+    s.alter_table_add_column("t2", ColumnDef::new("c", ColumnType::Text, true))
+        .expect("alter t2");
+    let after_t2 = held(&s, &["mv_outer"]).expect("after t2");
+    assert_ne!(after_t1, after_t2);
+    put_view(&s, "v1", "t1", "SELECT b FROM t1");
+    let after_v1 = held(&s, &["mv_outer"]).expect("after v1");
+    assert_ne!(after_t2, after_v1);
+    assert_eq!(portal_before, portal(&s, &["mv_outer"]).expect("p"));
+}
+
+/// 定義のバイト列の合計上限は matview の下の基底へ辿った分にも効く（portal は matview で止まるので通る）。
+#[test]
+fn held_cursor_closure_enforces_byte_budget_through_matview_bases() {
+    let (_g, s) = open("priv-held-budget");
+    mk_table(&s, "t1");
+    let pad = "x".repeat(40 * 1024);
+    let mut names = Vec::new();
+    for i in 0..8 {
+        let name = format!("v{i}");
+        put_view(
+            &s,
+            &name,
+            "t1",
+            &format!("SELECT a FROM t1 WHERE a = '{pad}'"),
+        );
+        names.push(name);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    mk_matview(&s, "mv_big", &refs);
+    assert!(matches!(
+        held(&s, &["mv_big"]),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+    assert!(portal(&s, &["mv_big"]).is_ok());
+}
+
+/// 件数の上限（1024）も matview の下の基底へ辿った分に効く。
+#[test]
+fn held_cursor_closure_enforces_relation_count_through_matview_bases() {
+    let (_g, s) = open("priv-held-count");
+    mk_table(&s, "t1");
+    // 17 本の matview がそれぞれ 64 本の異なるビューを参照する（合計 1105 relation > 1024）。
+    let mut mids = Vec::new();
+    for m in 0..17 {
+        let mut views = Vec::new();
+        for i in 0..64 {
+            let name = format!("v{m}_{i}");
+            put_view(&s, &name, "t1", "SELECT a FROM t1");
+            views.push(name);
+        }
+        let refs: Vec<&str> = views.iter().map(String::as_str).collect();
+        let mid = format!("mv{m}");
+        mk_matview(&s, &mid, &refs);
+        mids.push(mid);
+    }
+    let refs: Vec<&str> = mids.iter().map(String::as_str).collect();
+    assert!(matches!(
+        held(&s, &refs),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+}
+
+/// matview の定義が破損していれば HeldCursor の閉包は `Err`（fail-closed）。portal は保持するだけで通る。
+#[test]
+fn held_cursor_closure_fails_closed_on_corrupt_matview_definition() {
+    let (_g, s) = open("priv-held-corrupt");
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        m.insert("mv_bad", [0xffu8, 0, 0].as_slice())?;
+        Ok(())
+    })
+    .expect("put corrupt");
+    assert!(matches!(
+        held(&s, &["mv_bad"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_bad"]).is_ok());
+}
