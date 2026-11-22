@@ -562,7 +562,7 @@ SQL-40 (1)(2)(3)(6)・RLS-12 ポインタ。読み取り系の文が参照する
 | K9 | `ALL SEQUENCES／FUNCTIONS／ROUTINES／PROCEDURES IN SCHEMA` は `0A000` のまま（単一の `ON SEQUENCE`・`ON FUNCTION` は #2235 で対応済み。`ALL ... IN SCHEMA` は後続。§15 S11） | SEQUENCE・FUNCTION 単位の ACL 適用は #2235 の中核 |
 | K10 | `DROP SCHEMA` の同じ txn で ACL 行を掃除（commit 呼び出しは増やさない） | `DROP ROLE` の依存検査・件数上限の消費を防ぐ |
 | K11 | ビュー本文（保存済みの解決済みキー）経由の参照は USAGE を再検査しない | PostgreSQL はビューの所有者の権限で参照する。所有者の機構（#2236）まで対象外 |
-| K12 | 準備済み文は Bind でトークン列の `#<id>.` キーから SCHEMA ID を集めて USAGE を再検査（Describe(S) も同じ。判定の時点は表の権限と同じで、writer 取得前の明示 Tx は `BEGIN` 時点。Issue #3532・#3561） | Parse 後の `REVOKE` を Execute に反映する |
+| K12 | 準備済み文は Bind でトークン列の `#<id>.` キーから SCHEMA ID を集めて USAGE を再検査（Describe(S) も同じ。writer 取得前の明示 Tx は `BEGIN` 時点で判定し、最新の確定済み状態での取り消しも `42501`。Issue #3532・#3561） | Parse 後の `REVOKE` を Execute に反映する |
 | K13 | 明示トランザクション内は現在ロールのゲート（`42501`）の後で `0A000`（J9 と同じ） | ACL の書き込みは独立した write txn で ROLLBACK で取り消せない（改訂: Issue #3316 で、明示 Tx 内は共有 write txn へ積む形に変更した（`explicit-transaction.md`「#3316 の実装記録」）。） |
 
 ### 既知の差・対象外

@@ -680,11 +680,13 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 
 判定の時点（Issue #3561）: Bind と Describe(S) は、SCHEMA の生存確認・USAGE・表の権限・列（行）の導出を 1 つの読み取り元で判定する。
 
-- **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショット。Bind・Describe(S) が列の導出と再検証に使い、Execute が行を読むのと同じ読み取り元（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。表の権限と同じく、最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN` の SELECT）だけは、USAGE も表の権限と同じ最新のスナップショットで判定する
+- **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショット。Bind・Describe(S) が列の導出と再検証に使い、Execute が行を読むのと同じ読み取り元（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。そのうえで、最新の確定済み状態でも USAGE を確かめ、`BEGIN` の後に取り消されていれば `42501` にする（`BEGIN` 時点と最新の両方で USAGE がある場合だけ通す。fail-closed）
+- **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・USAGE・表の権限を判定する。`USING PLAN` の Describe(S) は列も同じスナップショットで導く
 - **それ以外**（自動コミット、writer 取得後、`Idle`）: 1 回だけ開いた最新の確定済みスナップショットを、生存確認・USAGE・表の権限に共有する。Describe(S) は列の導出も同じスナップショットで行う
-- **理由**: 判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった時点が一度も無くても列メタデータや行を返しうる（例: `BEGIN` 時点では SELECT だけがあり、その後に別の接続が SELECT を取り消してから USAGE を付与した場合）。生存確認も同じ時点で見るため、`BEGIN` 時点に SCHEMA と表が在れば、後で別の接続が `DROP SCHEMA` しても Describe(S) は `BEGIN` 時点の列を返し、Bind も通る（Execute は `BEGIN` 時点の行を返す。結果列の導出と一致する）
-- **PostgreSQL 17 との差（優先関係）**: PostgreSQL 17 はカタログの検査を最新のカタログで行う。本実装は writer 取得前の明示トランザクションでは `BEGIN` 時点で判定するため、`BEGIN` の後に確定した `REVOKE USAGE` は、そのトランザクションの Bind・Describe(S) に反映されない。最新の取り消しの反映より、列・行の読み取り元と判定の時点を一致させることを優先した（表の権限が既に `BEGIN` 時点で判定されていることに揃える）。トランザクションの外の `REVOKE USAGE` は、次の Bind・Describe(S) に反映される
-- **残る差**: 自動コミットの Bind は、生存確認・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。Execute は表の権限を実行時に再検査するが、USAGE は再検査しない（Bind 時点では USAGE と表の権限の両方を同時に持っていた）
+- **理由**: 判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった時点が一度も無くても列メタデータや行を返しうる（例: `BEGIN` 時点では SELECT だけがあり、その後に別の接続が SELECT を取り消してから USAGE を付与した場合）。`BEGIN` 時点の判定に、最新の状態での USAGE の取り消しを追加の拒否条件として重ねるので、取り消しも反映する
+- **生存確認は `BEGIN` 時点に従う**: `BEGIN` 時点に SCHEMA と表が在れば、後で別の接続が `DROP SCHEMA` しても Describe(S) は `BEGIN` 時点の列を返し、Bind も通る（Execute は `BEGIN` 時点の行を返す。結果列の導出と一致する）。最新の状態で消えた SCHEMA は ACL 行も無いため、最新の状態での USAGE の追加の判定から外す（取り消しではなく削除として扱う）
+- **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新のカタログで行う。`BEGIN` の後の `REVOKE USAGE` が Bind・Describe(S) に反映される点は同じになった。表単位の権限（SELECT 等）は従来どおり `BEGIN` 時点で判定する（Issue #1967・#2403 の既存の契約で、本節では変えない）
+- **残る差**: (1) 自動コミットの Bind は、生存確認・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) Execute は表の権限を実行時に再検査するが、USAGE は再検査しない。そのため、取り消しより前に Bind した portal は、取り消しの後の Execute でも行を返す（自動コミット・明示トランザクションの両方。engine の単体で確認した）。(3) `USING PLAN` の Bind は、再解決を `BEGIN` 時点のスナップショットで行う（束縛時の検証自体は最新のカタログで行う）
 - `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
 
 固定するテスト:
@@ -698,6 +700,7 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `prepared_describe_requires_usage_for_bound_role` | engine の Describe(S) の `42501`（Bind と同じ文言） |
 | 同 `explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot` | 明示トランザクションの Describe(S)・Bind が `BEGIN` 時点の USAGE と SELECT で判定し、同時に有効だった時点が無ければ `42501` |
 | 同 `explicit_txn_prepared_explain_checks_usage_at_latest_like_select` | 静的な `EXPLAIN` は明示トランザクションでも USAGE を表の権限と同じ最新の状態で判定し、`BEGIN` 後の取り消しで `42501` |
-| 同 `explicit_txn_prepared_usage_revoked_after_begin_is_judged_at_begin`（拒否ではない側の固定） | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind に反映されず、トランザクションの外では `42501` |
+| 同 `explicit_txn_prepared_reflects_usage_revoked_after_begin` | `BEGIN` 後の `REVOKE USAGE` は明示トランザクションの Describe(S)・Bind・使い回し分岐の再検査でも `42501`、トランザクションの外でも `42501` |
+| 同 `explicit_txn_prepared_using_plan_describes_on_latest_catalog` | `USING PLAN` の Describe(S) は明示トランザクションでも最新のカタログで判定し列を導く（通常の SELECT は `BEGIN` 時点の列） |
 | 同 `explicit_txn_prepared_sees_schema_alive_at_begin_after_concurrent_drop`（拒否ではない側の固定） | `BEGIN` 後の `DROP SCHEMA` でも Describe(S) が `BEGIN` 時点の列を返し、Bind・Execute が通る。トランザクションの外では `42P01` |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
