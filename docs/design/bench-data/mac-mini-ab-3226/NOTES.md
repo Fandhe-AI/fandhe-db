@@ -49,6 +49,12 @@
 5. 集計: `bash mac-mini-ab-3226/make_summary.sh`。7617fafaa の run は、比較ごとに対にした 5 run（`7617faf-p<sha7>-run*`）だけを使い、比較間で合算しない（N をそろえるため）
 6. 判定: 同一ホストの min-of-N（N=5）の p50 の比を主統計量とし、median の比を併記した。Issue 本文の絶対値（別ホストで測った値）とは比べない
 
+計測の後（2026-11-22・PR #3542 のレビュー対応）に、スクリプトを次のとおり厳しくした。計測に使ったのは変更前のスクリプトで、上の手順はその時点の記述のまま残す。
+
+- `build_stash.sh`: 両方の `cargo build` に `--locked` を付けた。今回の退避物は `--locked` なしでビルドしたが、`manifest.tsv` の `cargo_lock_sha256` は 5 sha とも各コミットの `Cargo.lock`（`git show <sha>:Cargo.lock`）の sha256 と一致し、ロックの更新は起きていない
+- `build_stash.sh`・`run_all.sh`: 出力先（退避先）の最終ディレクトリを `mkdir`（`-p` なし）で排他的に作り、既にあれば停止する。`build_stash.sh` は sha ごとのディレクトリも同様にする
+- `run_all.sh`: `BENCH_SETTLE_LOAD` と `sysctl -n vm.loadavg`（`{ 1.23 1.45 1.67 }` の形）の値が数値でなければ計測を中止する
+
 ## 参照区間とノイズ帯（規約 §4）
 
 - 規約の判定は、固定 ±5% と実測帯（対象の変更が影響しない参照区間の run 間の幅）の両方を超えた場合に限る
