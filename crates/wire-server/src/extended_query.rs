@@ -2390,15 +2390,6 @@ fn portal_is_exempt_while_failed(state: &ExtendedQueryState, portal_name: &str) 
     }
 }
 
-/// Execute 本体（`crate::simple_query::execute_with_emergency_registration` と
-/// `map_outcome`/`TagShape` を再利用し、簡易クエリの `run_statement` と同じ
-/// 緊急応答登録位置・タグ組み立て規則を共有する。WIRE-11: 第 2 の実行器を
-/// 作らない）。`txn` は [`handle_execute`] が受け取った接続単位の
-/// `SessionTransaction` をそのまま引き継ぎ、`engine::execute_parsed_in_txn`
-/// （SQL-31・TASK-221）へ渡す。
-///
-/// `txn` 追加で `clippy::too_many_arguments`（閾値 7）を超える
-/// （`sql/exec.rs`・`tenant.rs` 等、既存の同種箇所と同じ対応）。
 /// `parsed` がカーソル `FETCH` なら、`txn` の現時点で名前が指すカーソルの個体と Tx の世代を
 /// [`CursorBinding`] として返す（Issue #3575）。Bind から呼ばれ、`describe_parsed_in_txn` が
 /// 列を求めた時点と同じ個体を記録する。`FETCH` 以外、またはカーソルが引けないときは `None`。
@@ -2420,6 +2411,15 @@ fn fetch_cursor_binding(
     }
 }
 
+/// Execute 本体（`crate::simple_query::execute_with_emergency_registration` と
+/// `map_outcome`/`TagShape` を再利用し、簡易クエリの `run_statement` と同じ
+/// 緊急応答登録位置・タグ組み立て規則を共有する。WIRE-11: 第 2 の実行器を
+/// 作らない）。`txn` は [`handle_execute`] が受け取った接続単位の
+/// `SessionTransaction` をそのまま引き継ぎ、`engine::execute_parsed_in_txn`
+/// （SQL-31・TASK-221）へ渡す。
+///
+/// `txn` 追加で `clippy::too_many_arguments`（閾値 7）を超える
+/// （`sql/exec.rs`・`tenant.rs` 等、既存の同種箇所と同じ対応）。
 #[allow(clippy::too_many_arguments)]
 fn execute_portal<'e, S: WireStream>(
     stream: &mut S,
@@ -2496,7 +2496,7 @@ fn execute_portal<'e, S: WireStream>(
                 PortalBody::Empty => {
                     return Err(internal_error(
                         "portal state machine invariant violated: Empty body reached execution",
-                    ))
+                    ));
                 }
             };
             (
@@ -2949,7 +2949,7 @@ fn execute_portal<'e, S: WireStream>(
             PortalState::Ready | PortalState::Done { .. } => {
                 return Err(internal_error(
                     "portal state machine invariant violated: expected Suspended state",
-                ))
+                ));
             }
         };
 
