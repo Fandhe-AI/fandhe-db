@@ -832,10 +832,12 @@ fn explicit_txn_refresh_resolves_using_plan_on_latest_catalog() {
         .expect("rollback");
 }
 
-/// `RETURNING` の列は Describe(S) の権限判定と同じ読み取り元の表定義から導く（Issue #3561）。writer 取得前の
-/// 明示トランザクションでは `BEGIN` 時点の定義で、`BEGIN` の後に別の接続が表を別の列の型で作り直しても変わらない。
+/// 書き込み文の `RETURNING` の列は、writer 取得前の明示トランザクションでも最新の確定済みの表定義から導く
+/// （書き込みは writer 取得後の最新の定義で行うため、実行時の結果列と揃える）。権限判定の時点（`BEGIN` 時点と
+/// 最新）との差は設計記録 `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」の残る差で、
+/// #3563 で扱う。`BEGIN` の後に別の接続が表を別の列の型で作り直すと、Describe(S) は新しい定義の型を返す。
 #[test]
-fn explicit_txn_returning_columns_use_describe_read_source() {
+fn explicit_txn_returning_columns_use_latest_table_definition() {
     let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_returning");
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     ok(
@@ -870,7 +872,7 @@ fn explicit_txn_returning_columns_use_describe_read_source() {
         .expect("columns");
     let shown = format!("{columns:?}");
     assert!(
-        shown.contains("BigInt") && !shown.contains("Text"),
+        shown.contains("Text") && !shown.contains("BigInt"),
         "{shown}"
     );
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")

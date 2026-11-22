@@ -13175,10 +13175,8 @@ impl EngineCore {
                 dummy_equality_flags,
                 limits,
             ),
-            // Issue #3561: `RETURNING` の列は Describe(S) の権限判定と同じ読み取り元（`snap`）の表定義から導く
-            // （`INSERT`・`UPDATE`・`DELETE` の各形で共通。`None` は最新の確定済みスナップショット）。
             ParsedSql::Insert(stmt) => {
-                let schema = self.describe_table_schema(snap, &stmt.table_name)?;
+                let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     stmt.returning.as_ref(),
                     &schema,
@@ -13202,7 +13200,7 @@ impl EngineCore {
                     self.bind_insert_select(session, stmt, skip_vector_literal_validation, limits)?;
                 match bound.returning {
                     Some(projection) => {
-                        let schema = self.describe_table_schema(snap, &stmt.table_name)?;
+                        let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
                         Ok(Some(crate::sql::returning::column_meta(
                             &projection,
                             &schema,
@@ -13400,7 +13398,7 @@ impl EngineCore {
             // Issue #1691: 結果列（1 列・bigint）だけを返し、`setval` の書き込みは実行しない。
             ParsedSql::SequenceFunction(stmt) => Ok(Some(crate::sql::sequence_fn::columns(stmt))),
             ParsedSql::Delete(DeleteStatement::SingleRow(v)) => {
-                let schema = self.describe_table_schema(snap, &v.table_name)?;
+                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13417,7 +13415,7 @@ impl EngineCore {
             // で `RETURNING` を実行結線済みのため、`INSERT`・単一行 `DELETE` と
             // 同じ規則で結果列を返す（`RETURNING` なしは `None`）。
             ParsedSql::Delete(DeleteStatement::Predicate(v)) => {
-                let schema = self.describe_table_schema(snap, v.table_name())?;
+                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
@@ -13431,7 +13429,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Single(v)) => {
-                let schema = self.describe_table_schema(snap, &v.table_name)?;
+                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13445,7 +13443,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Predicate(v)) => {
-                let schema = self.describe_table_schema(snap, v.table_name())?;
+                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,

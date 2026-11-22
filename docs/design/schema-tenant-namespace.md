@@ -678,15 +678,15 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 - 文言: USAGE の拒否は簡易クエリ・Bind・Describe(S) で同じ固定文言。SELECT 権限も無い表では、簡易クエリは USAGE の拒否の文言、拡張クエリの Parse は表単位の権限の拒否の文言になる（SQLSTATE はどちらも `42501`）。どの文言も表名・SCHEMA 名・内部キー（`#`）・テナント ID を含まない。`3F000` の文言は利用者が書いた SCHEMA 名だけを含む
 - `DROP SCHEMA` の行は engine の単体（Bind の再検査は `prepared_recheck_reports_dropped_schema_as_undefined_table`、明示トランザクションの中と外の Describe(S)・Bind は `explicit_txn_prepared_rejects_schema_dropped_after_begin`）で確認した結果。権限拒否（`42501`）に化けさせず不在として扱う
 
-判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、各時点で生存 → USAGE → 表の権限。
+判定の時点（Issue #3561）: 準備済み文の Bind・Describe(S)・Execute（portal の実行直前の再検査）は、SCHEMA の生存・USAGE・表の権限（SELECT 等）を次の読み取り元で判定する。判定順は、SCHEMA の生存と USAGE（`BEGIN` 時点 → 最新）の後に、表の権限（`BEGIN` 時点 → 最新）。
 
-- **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショットと、1 回だけ開いた最新の確定済みスナップショットの両方で判定し、両方で満たすときだけ通す（fail-closed）。最新の状態で SCHEMA が消えていれば `42P01`、USAGE・表の権限が欠ければ `42501`。列と行は `BEGIN` 時点から導く（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。`RETURNING` の列も Describe(S) の判定と同じ読み取り元の表定義から導く
+- **writer 取得前の明示トランザクション**: `BEGIN` 時点のスナップショットと、1 回だけ開いた最新の確定済みスナップショットの両方で判定し、両方で満たすときだけ通す（fail-closed）。最新の状態で SCHEMA が消えていれば `42P01`、USAGE・表の権限が欠ければ `42501`。列と行は `BEGIN` 時点から導く（[explicit-transaction.md](explicit-transaction.md) と Issue #2403 の読み取り元の契約）。
 - **最新のカタログで判定する文**（静的な `EXPLAIN`・`USING PLAN` の SELECT）: 明示トランザクションの中でも、1 回だけ開いた最新の確定済みスナップショットで、再解決・生存・USAGE・表の権限を判定する（wire-server が先に呼ぶ `refresh_prepared_in_txn` も同じ）。`USING PLAN` の Describe(S) は列も同じスナップショットで導く
 - **それ以外**（自動コミット、writer 取得後、`Idle`）: 1 回だけ開いた最新の確定済みスナップショットを、生存・USAGE・表の権限に共有する。Describe(S) は列の導出も同じスナップショットで行う
 - **理由**: 判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった時点が一度も無くても列メタデータや行を返しうる（例: `BEGIN` 時点では SELECT だけがあり、その後に別の接続が SELECT を取り消してから USAGE を付与した場合）。最新の状態だけを見る判定に変えると、列・行の読み取り元（`BEGIN` 時点）と判定の時点が離れる。そのため `BEGIN` 時点の判定を残したまま、最新の状態での判定を追加の拒否条件として重ねる。最新の状態で消えた SCHEMA を追加の判定から外すと、取り消しの後に SCHEMA を削除された場合に取り消しを見落とすため、外さずに `42P01` にする
 - **Execute**: portal の実行直前の再検査（`recheck_prepared_read_privileges_in_txn`）も同じ規則で生存・USAGE を判定し直す。取り消しより前に Bind した portal も、取り消しの後の Execute は `42501` で行を返さない
 - **PostgreSQL 17 との対応**: PostgreSQL 17 はカタログの検査を最新の状態で行う。`BEGIN` の後の `DROP SCHEMA` が `42P01`、`REVOKE USAGE` が `42501` になる点は PostgreSQL 17 と同じ。表の権限も最新の状態で判定に加わり、`BEGIN` 時点の判定（Issue #1967・#2403 の契約）は残したまま、追加の拒否条件として重ねる。この規則は拡張クエリの準備済み文に適用し、簡易クエリの明示トランザクションの判定は変えていない
-- **残る差**: 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。writer 取得前の明示トランザクションの書き込み文は、`RETURNING` の列を `BEGIN` 時点の表定義から導くが、実行は writer の取得後に最新の状態で行う
+- **残る差**: (1) 自動コミットの Bind は、生存・USAGE・表の権限を同じスナップショットで判定するが、束縛時の再検証と portal の列の導出、Execute の行の読み取りは、それぞれ別に開く最新のスナップショットを読む。(2) 書き込み文の `RETURNING` の列は最新の表定義から導く（書き込みは writer の取得後に最新の定義で行うため。判定の時点との差。#3563 で扱う）。(3) `USING PLAN` は、wire-server が先に呼ぶ再解決と Describe(S) の判定・列の導出が、それぞれ別に開く最新のスナップショットを読む（#3563）。(4) Bind・Describe(S)・Execute は、両時点の生存・USAGE を判定してから表の権限を判定するため、時点ごとに生存 → USAGE → 表の権限の順で判定した場合と、返す SQLSTATE が異なる形がある（#3563）
 - `GRANT ... ON SCHEMA` も同じ考え方: 不在（と他テナント）の SCHEMA は `3F000`、権限の無い付与者は `42501`。組み込み SCHEMA（`public`・`pg_catalog` など）への付与は状態に依存しない構文段の `0A000`（[role-privilege-model.md](role-privilege-model.md) §13 K2）
 
 固定するテスト:
@@ -707,6 +707,6 @@ MATERIALIZED VIEW を SCHEMA 配下に置けるようにした（ポインタ: T
 | 同 `explicit_txn_prepared_rejects_select_revoked_after_begin` | `BEGIN` 後に表の SELECT を取り消すと Describe(S)・Bind が `42501` |
 | 同 `portal_execute_rechecks_usage_revoked_after_bind` | 取り消しより前に Bind した portal の Execute 直前の再検査が `42501`（自動コミット・明示トランザクション） |
 | 同 `explicit_txn_refresh_resolves_using_plan_on_latest_catalog`（拒否ではない側の固定） | `refresh_prepared_in_txn` が `USING PLAN` を最新のカタログで解決し直し、`0A000` にしない |
-| 同 `explicit_txn_returning_columns_use_describe_read_source`（拒否ではない側の固定） | `RETURNING` の列が Describe(S) の判定と同じ読み取り元（`BEGIN` 時点）の表定義から導かれる |
+| 同 `explicit_txn_returning_columns_use_latest_table_definition`（拒否ではない側の固定） | 書き込み文の `RETURNING` の列は、明示トランザクションでも最新の表定義から導かれる（#3563 で扱う差） |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` の `wire_portal_bound_before_revoke_usage_is_rejected_at_execute` | 取り消しより前に Bind した portal の Execute が wire 越しに `42501` で、行を返さない |
 | `crates/wire-server/tests/wire_sql/wire_schema_usage_extended.rs` | 上の表の段ごとの応答（wire 越し）と、他テナントの SCHEMA の応答が不在の双子とバイト一致すること |
