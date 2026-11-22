@@ -440,3 +440,80 @@ fn wire_revoke_usage_after_parse_is_reflected_by_describe_and_bind() {
         assert_eq!(described, bound, "{name}: describe and bind wording");
     }
 }
+
+/// 名前付き portal へ Bind して Sync する（明示トランザクションの中では Sync の後も portal が残る）。
+fn bind_named_portal(stream: &mut TcpStream, portal: &str, statement: &str) -> Vec<Reply> {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i16.to_be_bytes()); // param format code count
+    body.extend_from_slice(&0i16.to_be_bytes()); // param count
+    body.extend_from_slice(&0i16.to_be_bytes()); // result format code count
+    send_length_prefixed_message(stream, b'B', &body);
+    send_length_prefixed_message(stream, b'S', &[]);
+    read_until_ready(stream)
+}
+
+fn execute_portal(stream: &mut TcpStream, portal: &str) -> Vec<Reply> {
+    send_length_prefixed_message(stream, b'E', &execute_body(portal, 0));
+    send_length_prefixed_message(stream, b'S', &[]);
+    read_until_ready(stream)
+}
+
+/// 取り消しより前に Bind した portal も、Execute の直前に SCHEMA の USAGE を判定し直し、取り消しの後は `42501` で
+/// 行（DataRow）を返さない（Issue #3561。明示トランザクションの中で Sync を跨いで残る portal）。陰性対照として、
+/// 取り消しの前に Bind・Execute した portal は行を返す。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
+#[test]
+fn wire_portal_bound_before_revoke_usage_is_rejected_at_execute() {
+    let (addr, _guard, core) = serve("wire-schema-usage-portal", false);
+    let mut owner = bound_session(OWNER, true);
+    setup(
+        &core,
+        OBSERVER_TENANT,
+        &mut owner,
+        "GRANT USAGE ON SCHEMA s TO alice",
+    );
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "pw-alice");
+    assert_eq!(kinds(&simple(&mut a, "BEGIN")), b"CZ".to_vec(), "begin");
+    assert_eq!(
+        kinds(&parse_named(&mut a, "stmt", "SELECT id, name FROM s.t")),
+        b"1Z".to_vec(),
+        "parse"
+    );
+    assert_eq!(
+        kinds(&bind_named_portal(&mut a, "p_ok", "stmt")),
+        b"2Z".to_vec(),
+        "bind control"
+    );
+    assert_eq!(
+        kinds(&execute_portal(&mut a, "p_ok")),
+        b"DCZ".to_vec(),
+        "execute control"
+    );
+    assert_eq!(
+        kinds(&bind_named_portal(&mut a, "p_revoked", "stmt")),
+        b"2Z".to_vec(),
+        "bind before revoke"
+    );
+    setup(
+        &core,
+        OBSERVER_TENANT,
+        &mut owner,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    expect_error_at(
+        "execute after revoke",
+        &execute_portal(&mut a, "p_revoked"),
+        b"EZ",
+        "42501",
+    );
+    assert_eq!(
+        kinds(&simple(&mut a, "ROLLBACK")),
+        b"CZ".to_vec(),
+        "rollback"
+    );
+}
