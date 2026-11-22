@@ -38,7 +38,7 @@ section() {
   echo
   python3 -I "${S}" "${X}" "${R}" compare "${label}" 7617fafaa \
     "${label}=${M}/${ses}/${c7}-run*" "7617fafaa=${M}/${ses}/7617faf-p${c7}-run*"
-  python3 -I "${S}" "${X}" runs \
+  python3 -I "${S}" "${X}" "${R}" runs \
     "${label}=${M}/${ses}/${c7}-run*" "7617fafaa=${M}/${ses}/7617faf-p${c7}-run*"
 }
 

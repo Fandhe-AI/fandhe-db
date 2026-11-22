@@ -20,6 +20,8 @@
   --ref-phases=<phase>[,<phase>...]|none  compare の実測帯を求める参照区間を比較ごとに指定する。none は
                                           参照区間なし（対象の変更が影響しないと根拠を示せる phase が無い
                                           比較）で、固定帯のクラスと自区間の幅だけを示し判定は「保留」にする。
+                                          既定・--extra-phases の外の phase を指定した場合も、compare と runs の
+                                          表にその phase の行を足す（実測帯の算出元を表から辿れるようにする）。
                                           省略時は従来どおり REF_PHASES を使う（出力も従来と同じ）
 
 統計量は p50_us（1 計測 = 50 反復の中央値）の run 間集計。`幅` は (max-min)/min。
@@ -110,12 +112,37 @@ def judge(ratio: float, noise_band: float) -> str:
 
 
 def fixed_class(ratio: float) -> str:
-    """固定 ±5% だけで見たクラス（実測帯を求められない比較で、判定を保留したうえで併記する）。"""
-    if ratio > 1 + FIXED_BAND:
-        return "悪化"
-    if ratio < 1 - FIXED_BAND:
+    """固定 ±5% だけで見たクラス（判定を保留した比較でも併記する）。
+
+    境界は benchmark-judgement-policy §4 が固定帯の定義に使う
+    `crates/engine/benches/harness/dot_kernel.rs::classify_change` と同じ（比がちょうど 0.95 なら改善、
+    1.05 なら悪化）。実測帯を超えたかどうかは held_verdict で別に評価する。
+    """
+    if ratio <= 1 - FIXED_BAND:
         return "改善"
+    if ratio >= 1 + FIXED_BAND:
+        return "悪化"
     return "帯内"
+
+
+def held_verdict(ratio: float, ref_spread: float) -> str:
+    """--ref-phases で参照区間を指定した compare の判定（§4 の 2 種のノイズ帯を別々に評価する）。
+
+    固定帯は fixed_class（classify_change と同じ境界）、実測帯は |ratio - 1| > reference_band（全幅を
+    片側許容幅とする厳密不等号）。両方を超えた場合だけ固定帯のクラスを返し、それ以外は帯内とする。
+    """
+    cls = fixed_class(ratio)
+    if cls != "帯内" and abs(ratio - 1) > ref_spread:
+        return cls
+    return "帯内"
+
+
+def table_phases() -> list[str]:
+    """表に出す phase。--ref-phases で既定・--extra-phases の外の phase を指定したら末尾へ足す。"""
+    phases = PHASES + EXTRA_PHASES
+    if REF_OVERRIDE:
+        phases = phases + [ph for ph in dict.fromkeys(REF_OVERRIDE) if ph not in phases]
+    return phases
 
 
 def cmd_compare_held(before_label, after_label, b, a, refs):
@@ -136,12 +163,12 @@ def cmd_compare_held(before_label, after_label, b, a, refs):
         "| 固定帯のクラス | 実測帯 | 判定 |"
     )
     print("| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |")
-    for ph in PHASES + EXTRA_PHASES:
+    for ph in table_phases():
         sb, sa = stats(b, ph), stats(a, ph)
         r_min = sa["min"] / sb["min"]
         r_med = sa["median"] / sb["median"]
         band = "—" if ref_spread is None else pct(ref_spread)
-        verdict = "保留" if ref_spread is None else judge(r_min, ref_spread)
+        verdict = "保留" if ref_spread is None else held_verdict(r_min, ref_spread)
         print(
             f"| {ph} | {f2(sb['min'])} | {f2(sb['median'])} | {f2(sa['min'])} | {f2(sa['median'])} "
             f"| {r_min:.4f} | {r_med:.4f} | {pct(max(sb['spread'], sa['spread']))} | {fixed_class(r_min)} "
@@ -158,7 +185,7 @@ def cmd_runs(specs):
         names = [os.path.basename(os.path.normpath(p)) for p in paths]
         print("| phase | " + " | ".join(names) + " |")
         print("| ----- | " + " | ".join("----" for _ in names) + " |")
-        for ph in PHASES + EXTRA_PHASES:
+        for ph in table_phases():
             print(f"| {ph} | " + " | ".join(f2(p50(p, ph)) for p in paths) + " |")
         print()
 
