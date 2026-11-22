@@ -12,6 +12,17 @@
   recovery firstbad=<dir..> lastgood=<dir..> before=<dir..> after=<dir..>
                                           退行幅に対する是正の回収率
   perrow  <label>=<dir>[,<dir>...] ...    agg 系の 1 セルあたり ns（meta.rows と集計数から導出）
+  runs    <label>=<dir>[,<dir>...] ...    各グループの run ごとの p50_us（min-of-N・median の算出元）
+
+オプション（サブコマンドの前に置く）:
+  --extra-phases=<phase>[,<phase>...]     既定の phase の後ろに表へ足す phase（Issue #3226・#3301 の
+                                          hybrid_rrf・scan_where_nosort_k500 等）。省略時の出力は従来と同じ
+  --ref-phases=<phase>[,<phase>...]|none  compare の実測帯を求める参照区間を比較ごとに指定する。none は
+                                          参照区間なし（対象の変更が影響しないと根拠を示せる phase が無い
+                                          比較）で、固定帯のクラスと自区間の幅だけを示し判定は「保留」にする。
+                                          既定・--extra-phases の外の phase を指定した場合も、compare と runs の
+                                          表にその phase の行を足す（実測帯の算出元を表から辿れるようにする）。
+                                          省略時は従来どおり REF_PHASES を使う（出力も従来と同じ）
 
 統計量は p50_us（1 計測 = 50 反復の中央値）の run 間集計。`幅` は (max-min)/min。
 """
@@ -28,6 +39,10 @@ import sys
 AGG_PHASES = ["agg_multi", "agg_count", "rls_isolation"]
 REF_PHASES = ["vector_knn", "vector_knn_where", "where_compound_count", "group_by_having"]
 PHASES = AGG_PHASES + REF_PHASES
+# --extra-phases で足す phase。判定クラスのノイズ帯は REF_PHASES の幅のまま（追加 phase は帯の算出に使わない）。
+EXTRA_PHASES: list[str] = []
+# --ref-phases で指定した参照区間。None は従来どおり REF_PHASES、空リストは参照区間なし（判定は保留）。
+REF_OVERRIDE: list[str] | None = None
 
 # 判定クラスの固定帯（benchmark-judgement-policy §4 の固定 ±5%）。
 FIXED_BAND = 0.05
@@ -80,7 +95,7 @@ def cmd_group(specs):
         print(f"### {label}（n={len(paths)}）\n")
         print("| phase | n | min-of-N (us) | median (us) | max (us) | 幅 (max-min)/min |")
         print("| ----- | -- | ------------- | ----------- | -------- | ---------------- |")
-        for ph in PHASES:
+        for ph in PHASES + EXTRA_PHASES:
             s = stats(paths, ph)
             print(f"| {ph} | {s['n']} | {f2(s['min'])} | {f2(s['median'])} | {f2(s['max'])} | {pct(s['spread'])} |")
         print()
@@ -96,9 +111,91 @@ def judge(ratio: float, noise_band: float) -> str:
     return "帯内"
 
 
+def fixed_class(ratio: float) -> str:
+    """固定 ±5% だけで見たクラス（判定を保留した比較でも併記する）。
+
+    境界は benchmark-judgement-policy §4 が固定帯の定義に使う
+    `crates/engine/benches/harness/dot_kernel.rs::classify_change` と同じ（比がちょうど 0.95 なら改善、
+    1.05 なら悪化）。実測帯を超えたかどうかは held_verdict で別に評価する。
+    """
+    if ratio <= 1 - FIXED_BAND:
+        return "改善"
+    if ratio >= 1 + FIXED_BAND:
+        return "悪化"
+    return "帯内"
+
+
+def held_verdict(ratio: float, ref_spread: float) -> str:
+    """--ref-phases で参照区間を指定した compare の判定（§4 の 2 種のノイズ帯を別々に評価する）。
+
+    固定帯は fixed_class（classify_change と同じ境界）、実測帯は |ratio - 1| > reference_band（全幅を
+    片側許容幅とする厳密不等号）。両方を超えた場合だけ固定帯のクラスを返し、それ以外は帯内とする。
+    """
+    cls = fixed_class(ratio)
+    if cls != "帯内" and abs(ratio - 1) > ref_spread:
+        return cls
+    return "帯内"
+
+
+def table_phases() -> list[str]:
+    """表に出す phase。--ref-phases で既定・--extra-phases の外の phase を指定したら末尾へ足す。"""
+    phases = PHASES + EXTRA_PHASES
+    if REF_OVERRIDE:
+        phases = phases + [ph for ph in dict.fromkeys(REF_OVERRIDE) if ph not in phases]
+    return phases
+
+
+def cmd_compare_held(before_label, after_label, b, a, refs):
+    """--ref-phases を指定した compare。refs が空なら実測帯は求めず、判定を保留にする。"""
+    print(f"比較: {before_label}（n={len(b)}）対 {after_label}（n={len(a)}）\n")
+    if refs:
+        ref_spread = max(max(stats(b, ph)["spread"], stats(a, ph)["spread"]) for ph in refs)
+        print(f"参照区間: {', '.join(refs)}。実測 run-to-run 幅（最大）: {pct(ref_spread)}、固定帯: {pct(FIXED_BAND)}\n")
+    else:
+        ref_spread = None
+        print(
+            "参照区間: なし（対象の変更が影響しないと根拠を示せる phase が無い）。"
+            f"実測帯に基づく判定は保留し、固定帯 ±{pct(FIXED_BAND)} のクラスと自区間の幅だけを示す\n"
+        )
+    print(
+        f"| 区間 | {before_label} min | {before_label} median | {after_label} min | "
+        f"{after_label} median | ratio (min-of-N) | ratio (median) | 自区間の幅（両 arm の最大） "
+        "| 固定帯のクラス | 実測帯 | 判定 |"
+    )
+    print("| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |")
+    for ph in table_phases():
+        sb, sa = stats(b, ph), stats(a, ph)
+        r_min = sa["min"] / sb["min"]
+        r_med = sa["median"] / sb["median"]
+        band = "—" if ref_spread is None else pct(ref_spread)
+        verdict = "保留" if ref_spread is None else held_verdict(r_min, ref_spread)
+        print(
+            f"| {ph} | {f2(sb['min'])} | {f2(sb['median'])} | {f2(sa['min'])} | {f2(sa['median'])} "
+            f"| {r_min:.4f} | {r_med:.4f} | {pct(max(sb['spread'], sa['spread']))} | {fixed_class(r_min)} "
+            f"| {band} | {verdict} |"
+        )
+    print()
+
+
+def cmd_runs(specs):
+    """各グループの run ごとの p50_us を並べる（min-of-N・median の算出元を文書から辿れるようにする）。"""
+    for spec in specs:
+        label, paths = parse_group(spec)
+        print(f"### {label} の各 run（n={len(paths)}）\n")
+        names = [os.path.basename(os.path.normpath(p)) for p in paths]
+        print("| phase | " + " | ".join(names) + " |")
+        print("| ----- | " + " | ".join("----" for _ in names) + " |")
+        for ph in table_phases():
+            print(f"| {ph} | " + " | ".join(f2(p50(p, ph)) for p in paths) + " |")
+        print()
+
+
 def cmd_compare(before_label, after_label, specs):
     groups = dict(parse_group(s) for s in specs)
     b, a = groups[before_label], groups[after_label]
+    if REF_OVERRIDE is not None:
+        cmd_compare_held(before_label, after_label, b, a, REF_OVERRIDE)
+        return
     # 参照区間の実測 run-to-run 幅（両 arm の最大）を、その phase 群共通のノイズ帯とする。
     ref_spread = max(max(stats(b, ph)["spread"], stats(a, ph)["spread"]) for ph in REF_PHASES)
     print(f"比較: {before_label}（n={len(b)}）対 {after_label}（n={len(a)}）\n")
@@ -108,7 +205,7 @@ def cmd_compare(before_label, after_label, specs):
         f"{after_label} median | ratio (min-of-N) | ratio (median) | 自区間の幅（両 arm の最大） | 判定クラス |"
     )
     print("| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |")
-    for ph in PHASES:
+    for ph in PHASES + EXTRA_PHASES:
         sb, sa = stats(b, ph), stats(a, ph)
         r_min = sa["min"] / sb["min"]
         r_med = sa["median"] / sb["median"]
@@ -183,6 +280,22 @@ def cmd_bisect(base):
 
 
 def main(argv):
+    global REF_OVERRIDE
+    refs = [a for a in argv[1:] if a.startswith("--ref-phases=")]
+    argv = [argv[0]] + [a for a in argv[1:] if not a.startswith("--ref-phases=")]
+    for o in refs:
+        val = o.split("=", 1)[1]
+        names = [] if val == "none" else [x for x in val.split(",") if x]
+        if val != "none" and not names:
+            raise SystemExit(f"invalid option: {o}")
+        REF_OVERRIDE = names
+    opts = [a for a in argv[1:] if a.startswith("--extra-phases=")]
+    argv = [argv[0]] + [a for a in argv[1:] if not a.startswith("--extra-phases=")]
+    for o in opts:
+        names = [x for x in o.split("=", 1)[1].split(",") if x]
+        if not names:
+            raise SystemExit(f"invalid option: {o}")
+        EXTRA_PHASES.extend(n for n in names if n not in PHASES and n not in EXTRA_PHASES)
     if len(argv) < 2:
         raise SystemExit(__doc__)
     cmd = argv[1]
@@ -190,6 +303,8 @@ def main(argv):
         cmd_group(argv[2:])
     elif cmd == "compare":
         cmd_compare(argv[2], argv[3], argv[4:])
+    elif cmd == "runs":
+        cmd_runs(argv[2:])
     elif cmd == "recovery":
         cmd_recovery(argv[2:])
     elif cmd == "perrow":
