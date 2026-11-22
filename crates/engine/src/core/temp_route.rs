@@ -1177,12 +1177,13 @@ impl EngineCore {
         session: &SessionState,
         prepared: &super::PreparedSql,
     ) -> Result<(), SqlSurfaceError> {
-        self.recheck_prepared_schema_usage_snap(session, prepared, None)
+        self.recheck_prepared_schema_usage_snap(session, prepared, None, false)
     }
 
     /// [`Self::recheck_prepared_schema_usage`] の明示トランザクション対応版（Issue #3561）。表の権限検査と同じ
     /// 読み取り元で判定する: writer 取得前は `BEGIN` 時点のスナップショット（Issue #2403 の読み取り元の契約。
     /// 最新のカタログで判定する静的な `EXPLAIN`・`USING PLAN` は除く）、それ以外は最新の確定済みスナップショット。
+    /// `BEGIN` 時点で判定したときは、最新の確定済み状態でも USAGE が取り消されていないことを確かめる。
     /// wire-server の Bind・Describe(S) が、解決結果を使い回す分岐（`PreparedStatement::Parsed`）で呼ぶ
     /// （Parse は USAGE を見ないため、拡張クエリではここが USAGE の検査点）。
     pub fn recheck_prepared_schema_usage_in_txn(
@@ -1192,7 +1193,8 @@ impl EngineCore {
         prepared: &super::PreparedSql,
     ) -> Result<(), SqlSurfaceError> {
         let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
-        self.recheck_prepared_schema_usage_snap(session, prepared, snap)
+        // `acl_snapshot_for` が `Some` を返すのは `BEGIN` 時点のスナップショットを読むときだけ。
+        self.recheck_prepared_schema_usage_snap(session, prepared, snap, snap.is_some())
     }
 
     /// USAGE 再検査の本体。生存確認と全参照先の USAGE 判定を、`snap`（`None` なら参照先がある場合だけ
@@ -1201,11 +1203,18 @@ impl EngineCore {
     /// 時点が分かれると、USAGE と SELECT が同時に有効だった時点が無くても列や行を返しうる）。
     /// Parse 後に SCHEMA が削除されていれば、権限拒否（`42501`）ではなく不在（`42P01`）として扱う
     /// （同じ読み取り元で見るため、並行 DROP SCHEMA で 42P01 が 42501 に化けない。Issue #3532）。
+    ///
+    /// `also_latest` は `snap` が writer 取得前の明示トランザクションの `BEGIN` 時点のスナップショットのとき
+    /// `true` にする。そのときは `snap` での判定に加えて、最新の確定済み状態でも USAGE を確かめ、`BEGIN` の
+    /// 後に取り消されていれば `42501` にする（どちらの時点でも USAGE がある場合だけ通す。fail-closed。Issue #3561）。
+    /// 最新の状態で消えている SCHEMA は ACL 行も無いため、この追加の判定から外し、生存は `snap` の判定に従う
+    /// （`BEGIN` 時点の列と行を返す結果列の導出と一致させる）。
     pub(crate) fn recheck_prepared_schema_usage_snap(
         &self,
         session: &SessionState,
         prepared: &super::PreparedSql,
         snap: Option<&redb::ReadTransaction>,
+        also_latest: bool,
     ) -> Result<(), SqlSurfaceError> {
         if crate::sql::schema_privilege::acl_checked_principal(session).is_none() {
             return Ok(());
@@ -1254,6 +1263,17 @@ impl EngineCore {
                 return Err(SqlSurfaceError::undefined_table(rel));
             }
             self.check_schema_usage_for_in_txn(snap, tenant, session, schema_id)?;
+        }
+        if also_latest {
+            let latest = self.begin_read_txn()?;
+            let alive_latest =
+                crate::catalog::namespace::alive_schema_ids_in_txn(&latest, tenant, &ids)
+                    .map_err(crate::catalog::table_lookup_error)?;
+            for schema_id in ids {
+                if alive_latest.contains(&schema_id) {
+                    self.check_schema_usage_for_in_txn(&latest, tenant, session, schema_id)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1309,6 +1329,9 @@ impl EngineCore {
                 } else {
                     None
                 };
+                // `BEGIN` 時点のスナップショットか（呼び出し元が渡した読み取り元。`COPY` 用に自前で開いた
+                // 最新のスナップショットとは区別する。Issue #3561 の最新状態での USAGE の追加判定に使う）。
+                let reads_begin = read_snap.is_some();
                 let read_snap = read_snap.or(own_snap.as_ref());
                 // Issue #3197: Parse 後に変わった path・カタログで解決し直す（解決が変わっていれば再 Parse した
                 // 文を使う。以降の検査・束縛は解決後の文に対して行う）。
@@ -1342,10 +1365,13 @@ impl EngineCore {
                 };
                 // SCHEMA 修飾の USAGE を Bind 時点の ACL で再検査する（Parse は主体を持たない入口で
                 // 解決するため、Parse 後の `REVOKE` を Execute へ反映する。Issue #2234、設計記録 K12）。
+                // `BEGIN` 時点で判定する文は、最新の確定済み状態での取り消しも拒否する（Issue #3561）。
+                let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
                 self.recheck_prepared_schema_usage_snap(
                     session,
                     prepared,
-                    Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap).or(latest),
+                    usage_snap.or(latest),
+                    reads_begin && usage_snap.is_some(),
                 )?;
                 let parsed = self.bind_prepared_snap(prepared, values, read_snap)?;
                 // SQL-40・Issue #1967: Parse と Execute の間の `REVOKE` を反映するため、束縛済みの

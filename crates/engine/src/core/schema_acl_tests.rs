@@ -459,40 +459,70 @@ fn explicit_txn_prepared_checks_usage_and_select_at_begin_snapshot() {
         .expect("rollback");
 }
 
-/// writer 取得前の明示トランザクションでは USAGE も `BEGIN` 時点で判定するため、`BEGIN` の後に確定した
-/// `REVOKE USAGE` は Describe(S)・Bind に反映されない（列と行の読み取り元に揃える。Issue #3561。PostgreSQL 17 は
-/// 最新のカタログで判定する差。設計記録 `docs/design/schema-tenant-namespace.md`）。トランザクションの外では反映される。
+/// writer 取得前の明示トランザクションでも、`BEGIN` の後に確定した `REVOKE USAGE` は Describe(S)・Bind に反映して
+/// `42501` にする（`BEGIN` 時点と最新の確定済み状態の両方で USAGE がある場合だけ通す。Issue #3561。設計記録
+/// `docs/design/schema-tenant-namespace.md` の「判定の時点（Issue #3561）」）。wire-server の使い回し分岐の入口
+/// （`recheck_prepared_schema_usage_in_txn`）も同じ。トランザクションの外でも同じく `42501`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
 #[test]
-fn explicit_txn_prepared_usage_revoked_after_begin_is_judged_at_begin() {
+fn explicit_txn_prepared_reflects_usage_revoked_after_begin() {
     let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_revoke");
     ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
     assert!(a.bind_resolution_tenant("t1"));
-    let sql = "SELECT id, name FROM s.t";
-    let prepared = core
-        .parse_sql_prepared_with_declared_in_session(&a, sql, &[])
-        .expect("parse");
+    let sqls = [
+        "SELECT id, name FROM s.t",
+        "SELECT id, name FROM s.t WHERE id = $1",
+    ];
+    let prepared: Vec<_> = sqls
+        .iter()
+        .map(|sql| {
+            core.parse_sql_prepared_with_declared_in_session(&a, sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()))
+        })
+        .collect();
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
         .expect("begin");
+    // 陰性対照: 取り消し前は同じトランザクションの中で列を返し、Bind も通る。
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let columns = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .unwrap_or_else(|e| panic!("{sql}: describe {} {e}", e.wire_code()))
+            .expect("columns");
+        assert_eq!(columns.len(), 2, "{sql}");
+        core.bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .unwrap_or_else(|e| panic!("{sql}: bind {} {e}", e.wire_code()));
+    }
     ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
-    let columns = core
-        .describe_prepared_in_txn(&a, &txn, &prepared)
-        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()))
-        .expect("columns");
-    assert_eq!(columns.len(), 2);
-    core.bind_prepared_in_txn(&a, &txn, &prepared, &[])
-        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let described = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .expect_err("describe after revoke");
+        assert_eq!(described.wire_code(), "42501", "{sql}: describe");
+        let bound = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .expect_err("bind after revoke");
+        assert_eq!(bound.wire_code(), "42501", "{sql}: bind");
+        assert_eq!(described.to_string(), bound.to_string(), "{sql}: wording");
+        let reused = core
+            .recheck_prepared_schema_usage_in_txn(&a, &txn, p)
+            .expect_err("wire reuse branch after revoke");
+        assert_eq!(reused.wire_code(), "42501", "{sql}: reuse branch");
+    }
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
         .expect("rollback");
-    // トランザクションの外（`Idle`）では最新の状態で判定し、取り消しを反映する。
-    let err = core
-        .describe_prepared_in_txn(&a, &txn, &prepared)
-        .expect_err("revoked");
-    assert_eq!(err.wire_code(), "42501");
-    let err = core
-        .bind_prepared_in_txn(&a, &txn, &prepared, &[])
-        .expect_err("revoked");
-    assert_eq!(err.wire_code(), "42501");
+    // トランザクションの外（`Idle`）でも取り消しを反映する。
+    for (sql, p) in sqls.iter().zip(&prepared) {
+        let err = core
+            .describe_prepared_in_txn(&a, &txn, p)
+            .expect_err("revoked");
+        assert_eq!(err.wire_code(), "42501", "{sql}: describe");
+        let err = core
+            .bind_prepared_in_txn(&a, &txn, p, &bind_values(sql))
+            .expect_err("revoked");
+        assert_eq!(err.wire_code(), "42501", "{sql}: bind");
+    }
 }
 
 /// 最新のカタログで表の権限を見る静的な `EXPLAIN` は、writer 取得前の明示トランザクションでも USAGE を同じ最新の
@@ -523,6 +553,70 @@ fn explicit_txn_prepared_explain_checks_usage_at_latest_like_select() {
     let err = core
         .bind_prepared_in_txn(&a, &txn, &prepared, &[])
         .expect_err("revoked");
+    assert_eq!(err.wire_code(), "42501");
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// `USING PLAN` の SELECT は実行が最新の確定済みカタログを読むため、writer 取得前の明示トランザクションでも
+/// Describe(S) の再解決・USAGE・表の権限・列の導出を同じ最新のスナップショットで行う（Issue #3561）。`BEGIN` の後に
+/// 表が別の列の型で作り直されると、`USING PLAN` は新しい定義の列を返し、通常の SELECT は `BEGIN` 時点の列を返す。
+/// 作り直した表に SELECT が無ければ `42501`、`BEGIN` の後に USAGE を取り消せば `42501`。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
+#[test]
+fn explicit_txn_prepared_using_plan_describes_on_latest_catalog() {
+    let (core, _g, mut o, mut a) = fixture("sacl_prep_txn_plan");
+    ok(&core, "t1", &mut o, "GRANT USAGE ON SCHEMA s TO alice");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE s.v (embedding VECTOR(2), n BIGINT)",
+    );
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.v TO alice");
+    assert!(a.bind_resolution_tenant("t1"));
+    let plan = core
+        .parse_sql_prepared_with_declared_in_session(
+            &a,
+            "SELECT n FROM s.v USING PLAN('q') LIMIT 5",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse plan {} {e}", e.wire_code()));
+    let plain = core
+        .parse_sql_prepared_with_declared_in_session(&a, "SELECT n FROM s.v LIMIT 5", &[])
+        .unwrap_or_else(|e| panic!("parse plain {} {e}", e.wire_code()));
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "BEGIN")
+        .expect("begin");
+    ok(&core, "t1", &mut o, "DROP TABLE s.v");
+    ok(
+        &core,
+        "t1",
+        &mut o,
+        "CREATE TABLE s.v (embedding VECTOR(2), n TEXT)",
+    );
+    // 作り直した表には SELECT が無い（最新の ACL で判定する）。
+    let err = core
+        .describe_prepared_in_txn(&a, &txn, &plan)
+        .expect_err("no select on the recreated table");
+    assert_eq!(err.wire_code(), "42501");
+    ok(&core, "t1", &mut o, "GRANT SELECT ON s.v TO alice");
+    let ty = |columns: Vec<crate::sql::exec::ColumnMeta>| format!("{columns:?}");
+    let latest = ty(core
+        .describe_prepared_in_txn(&a, &txn, &plan)
+        .unwrap_or_else(|e| panic!("describe plan {} {e}", e.wire_code()))
+        .expect("columns"));
+    assert!(latest.contains("Text"), "{latest}");
+    let at_begin = ty(core
+        .describe_prepared_in_txn(&a, &txn, &plain)
+        .unwrap_or_else(|e| panic!("describe plain {} {e}", e.wire_code()))
+        .expect("columns"));
+    assert!(at_begin.contains("BigInt"), "{at_begin}");
+    ok(&core, "t1", &mut o, "REVOKE USAGE ON SCHEMA s FROM alice");
+    let err = core
+        .describe_prepared_in_txn(&a, &txn, &plan)
+        .expect_err("usage revoked");
     assert_eq!(err.wire_code(), "42501");
     core.execute_sql_in_txn(&ctx("t1"), &mut a, &mut txn, "ROLLBACK")
         .expect("rollback");
