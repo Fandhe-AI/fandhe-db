@@ -262,8 +262,9 @@ WIRE-11・Issue #1174。Sync 越し保持分もカーソル・世代の照合は
 トランザクションの終了を一切確認せずにそのまま送出できてしまっていた
 （codex-review P1「終了したカーソルの FETCH portal から行を送出できる」）。
 
-是正として、`FETCH` の実行が成功した時点（`wire-server::extended_query::
-execute_portal`）で以下の 2 つを portal へ束縛し、再開前に突き合わせる:
+是正として、Bind で列を求めた時点（`wire-server::extended_query::
+handle_bind`。Issue #3575 で実行成功時点から移した）で以下の 2 つを portal へ束縛し、
+最初の Execute と中断保持分の再開の前に突き合わせる:
 
 - **トランザクション世代**（`engine::sql::transaction::SessionTransaction::
   active_generation`）: `BEGIN` が成功するたびに 1 つ進む単調増加カウンタ。
@@ -272,6 +273,10 @@ execute_portal`）で以下の 2 つを portal へ束縛し、再開前に突き
 - **カーソル個体識別子**（`engine::sql::cursor::CursorRegistry::cursor_id`／
   `SessionTransaction::cursor_id`）: `DECLARE` のたびに払い出す単調増加値。
   `CLOSE` 後に同じ名前で再 `DECLARE` した別インスタンスと区別する。
+
+最初の Execute（`Ready`）では、エンジンで `FETCH` を実行して位置を動かす前に照合する
+（Bind の後の `CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の張り直しで、別の個体の行を返さない。
+不一致は `34000`、portal は `Failed`、Tx は中断、位置は動かさない）。
 
 再開時にどちらか一方でも不一致なら、蓄積済みフレームを送出せず portal を
 `Failed` へ倒し `34000`（invalid cursor name）を返す。`FETCH` 以外の文
