@@ -876,6 +876,66 @@ fn truncate_in_same_txn_as_create_table_keeps_table_and_clears_rows() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
 }
 
+/// Issue #3546（PR 指摘）: `search_path` が `public, s` で確定済みの `s.t` があるとき、同じ Tx で作った
+/// `public.t` への未修飾 `UPDATE`・`DELETE`・`TRUNCATE` は `public.t` に作用し、`s.t` を変更しない。
+#[test]
+fn unqualified_dml_after_ddl_targets_the_earlier_path_table_not_a_later_schema_one() {
+    let (core, _guard) = new_core("sql80-dml-path-order");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO s.t (id, body) VALUES (1, 'keep') USING OPERATION_ID 'op-s-1'",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for dml in [
+        "TRUNCATE t",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET body = 'changed' WHERE id = 1",
+    ] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, CREATE_T);
+        tx_ok(&core, &mut session, &mut txn, &insert(1, "mine"));
+        // 失敗しても成功しても、s.t は変更されない（成功なら public.t に作用）。
+        let _ = tx(&core, &mut session, &mut txn, dml);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows_in(&core, &session, "SELECT id FROM s.t WHERE body = 'keep'"),
+            Ok(1),
+            "{dml}"
+        );
+    }
+    // COMMIT まで通しても s.t の行は残り、public.t だけが空になる。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    tx_ok(&core, &mut session, &mut txn, &insert(1, "mine"));
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows_in(&core, &session, "SELECT id FROM s.t"), Ok(1));
+    assert_eq!(
+        read_rows_in(&core, &session, "SELECT id FROM public.t"),
+        Ok(0)
+    );
+}
+
+fn read_rows_in(
+    core: &EngineCore,
+    session: &SessionState,
+    sql: &str,
+) -> Result<usize, &'static str> {
+    let mut s = session.clone();
+    match core.execute_sql_in_session(&ctx("alice"), &mut s, sql) {
+        Ok(SqlOutcome::Query(result)) => Ok(result.rows.len()),
+        Ok(other) => panic!("expected Query, got {other:?}"),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
 #[test]
 fn dml_after_ddl_never_crosses_tenants() {
     let (core, _guard) = new_core("sql80-dml-tenants");

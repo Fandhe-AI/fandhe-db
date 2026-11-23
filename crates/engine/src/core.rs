@@ -6794,6 +6794,18 @@ impl EngineCore {
             })
         };
         let exists = |key: &str, kind: NameKind| {
+            // Issue #3546: DDL を積んだ Tx の文の区間では、同じ Tx で作った表を重ね見（`sql::txn_overlay`）から
+            // 存在ありとする。見落とすと後順位の `public` の表を、先順位 SCHEMA の同名表へ誤って解決し、
+            // 別の表を変更しうる。DROP 済み（`Some(None)`）は確定済みカタログの判定へ任せる（DROP 後の
+            // DML は許可リストが拒否する）。
+            if matches!(kind, NameKind::Relation)
+                && matches!(
+                    crate::sql::txn_overlay::overlay_schema(&self.storage, key),
+                    Some(Some(_))
+                )
+            {
+                return Ok(true);
+            }
             let probe = |src: &redb::ReadTransaction| match kind {
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),

@@ -400,15 +400,10 @@ fn names_resolved_to_schema_tables_after_table_ddl_are_not_applied_to_the_wrong_
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "CREATE TABLE t (a TEXT)");
         let status = f.tx("t1", &mut alice, &mut txn, sql);
-        // 拒否は固定の `0A000`（SCHEMA 配下の内部キーに解決された対象）。受理するなら public の `t` へ当たること。
+        // 同じ Tx で作った public の `t` は重ね見で存在ありとして解決されるため（Issue #3546）、`s.t` ではなく
+        // public の `t` へ当たる。拒否される場合は固定の `0A000`。いずれでも `s.t` へは効かないこと。
         let code = status.map(|_| "ok").unwrap_or_else(|e| e.wire_code());
-        // 名前を `search_path` で解決する文（GRANT・OWNER TO）は SCHEMA 配下の `s.t` へ当たりうるため必ず拒否する。
-        // ポリシー・行セキュリティは未修飾の名前を public の表として扱うため、受理されても public の `t` へ当たる。
-        if sql.starts_with("GRANT") || sql.contains("OWNER TO") {
-            assert_eq!(code, "0A000", "{sql}");
-        } else {
-            assert!(code == "ok" || code == "0A000", "{sql}: {code}");
-        }
+        assert!(code == "ok" || code == "0A000", "{sql}: {code}");
         // 失敗した Tx は ROLLBACK だけが通る。
         f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
         // `s.t` には何も効いていない。
