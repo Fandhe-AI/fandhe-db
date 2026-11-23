@@ -646,6 +646,10 @@ fn tokenize_impl(
     }
 
     let mut tokens = Vec::new();
+    // 文頭語が二重引用符付きの `"FETCH"`／`"MOVE"` か。その場合は後続の識別子もすべて `QuotedNull` にして
+    // 引用情報を保つ（文頭語の引用は `Ident` に潰れるため。`parse_motion_tokens` が区切り語の省略を
+    // 引用を含まない形に限る判定に使う。Issue #3556）。
+    let mut quoted_motion_head = false;
     let mut chars = input.char_indices().peekable();
 
     while let Some(&(offset, c)) = chars.peek() {
@@ -853,6 +857,12 @@ fn tokenize_impl(
                     message: "unsupported quoted identifier".to_string(),
                     byte_offset: offset,
                 });
+            }
+            if mark_quoted_null
+                && tokens.is_empty()
+                && (content.eq_ignore_ascii_case("FETCH") || content.eq_ignore_ascii_case("MOVE"))
+            {
+                quoted_motion_head = true;
             }
             if content.eq_ignore_ascii_case("true") || content.eq_ignore_ascii_case("false") {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
@@ -1179,6 +1189,7 @@ fn tokenize_impl(
             }
             match keyword_from_str(&word) {
                 Some(kw) => tokens.push(Token::Keyword(kw)),
+                None if quoted_motion_head => tokens.push(Token::QuotedNull(word)),
                 None => tokens.push(Token::Ident(word)),
             }
             advance_to(&mut chars, next_offset);

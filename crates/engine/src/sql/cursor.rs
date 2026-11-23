@@ -444,7 +444,9 @@ fn parse_motion_tokens(
     // 残りが 1 トークンだけの形は名前だけ（PG17 の `fetch_args: cursor_name`）で NEXT として読む。
     // 単独の向き語（`FETCH next` 等）もカーソル名になる。数値・`FROM`・`IN`・`ALL`・記号は
     // 名前にならず 42601（fail-closed）。
-    if let [only] = rest {
+    // カーソル名になり得る識別子だけを対象にする。数値などは従来どおり向きの解析（件数上限の
+    // `22000`・区切り語の欠落の `42601`）へ進める。
+    if let [only @ Token::Ident(_)] = rest {
         let name = parse_motion_cursor_name(only, kind, false)?;
         let n = crate::sql::parser::validate_search_limit_with(1, result_limits)
             .map(FetchCount::Rows)?;
@@ -2602,91 +2604,218 @@ mod tests {
 }
 
 /// `FETCH`／`MOVE` の構文解析を、区切り語が必須だった従来（main）の結果と突き合わせる表駆動テスト
-/// （Issue #3556）。向き語・引用の有無・区切り・名前の掛け合わせを機械的に作り、期待値は
-/// `testdata/fetch_move_main_parity.tsv`（列: 文・main の結果・本実装の結果）に固定する。
-/// 区切り語の省略を受理する以外は main と変えない、という契約を表で守る。
+/// （Issue #3556）。文頭語の引用・大小、文の形（名前の省略・トークン 1 個・余分な末尾）、件数の値
+/// （0・上限・上限超過・境界超え・小数・`$1`）、向き語・`ALL`・`IN` の引用、区切り、名前、末尾の `;`・
+/// コメント・空白の掛け合わせを機械的に作り、期待値は `testdata/fetch_move_main_parity.tsv`
+/// （列: 文・main の結果・本実装の結果）に固定する。区切り語の省略を受理する以外は main と変えない
+/// 契約と、省略形の結果が「同じ文に `FROM` を補った形の main の結果」と一致することを守る。
 #[cfg(test)]
 mod motion_parity {
     use super::*;
 
     /// 向き語の並び。各要素は（語, 引用付きにできるか）。
-    fn directions() -> Vec<Vec<(&'static str, bool)>> {
+    fn base_directions() -> Vec<Vec<(String, bool)>> {
+        let w = |s: &str, q: bool| (s.to_string(), q);
         vec![
             vec![],
-            vec![("NEXT", true)],
-            vec![("PRIOR", true)],
-            vec![("FIRST", true)],
-            vec![("LAST", true)],
-            vec![("ABSOLUTE", true), ("3", false)],
-            vec![("ABSOLUTE", true), ("-2", false)],
-            vec![("RELATIVE", true), ("2", false)],
-            vec![("RELATIVE", true), ("0", false)],
-            vec![("3", false)],
-            vec![("0", false)],
-            vec![("10001", false)],
-            vec![("ALL", true)],
-            vec![("FORWARD", true)],
-            vec![("FORWARD", true), ("2", false)],
-            vec![("FORWARD", true), ("-2", false)],
-            vec![("FORWARD", true), ("10001", false)],
-            vec![("FORWARD", true), ("ALL", true)],
-            vec![("BACKWARD", true)],
-            vec![("BACKWARD", true), ("2", false)],
-            vec![("BACKWARD", true), ("10001", false)],
-            vec![("BACKWARD", true), ("ALL", true)],
-            vec![("NEXT", true), ("NEXT", true)],
-            vec![("PRIOR", true), ("1", false)],
+            vec![w("NEXT", true)],
+            vec![w("PRIOR", true)],
+            vec![w("FIRST", true)],
+            vec![w("LAST", true)],
+            vec![w("ALL", true)],
+            vec![w("FORWARD", true)],
+            vec![w("FORWARD", true), w("ALL", true)],
+            vec![w("BACKWARD", true)],
+            vec![w("BACKWARD", true), w("ALL", true)],
+            vec![w("NEXT", true), w("NEXT", true)],
+            vec![w("PRIOR", true), w("1", false)],
         ]
+    }
+
+    /// 件数を伴う向き（0・1・-1・+1・上限ちょうど・上限+1・u32/i64 の境界超え・小数・桁あふれ）。
+    fn count_directions() -> Vec<Vec<(String, bool)>> {
+        let w = |s: &str, q: bool| (s.to_string(), q);
+        let mut out: Vec<Vec<(String, bool)>> = Vec::new();
+        let counts = [
+            "0",
+            "1",
+            "-1",
+            "+1",
+            "3",
+            "10000",
+            "10001",
+            "4294967296",
+            "9223372036854775807",
+            "9223372036854775808",
+            "99999999999999999999",
+            "1.5",
+        ];
+        for n in counts {
+            out.push(vec![w(n, false)]);
+            for kw in ["FORWARD", "BACKWARD", "ABSOLUTE", "RELATIVE"] {
+                out.push(vec![w(kw, true), w(n, false)]);
+            }
+        }
+        out
     }
 
     /// 区切り（語, 引用付きにできるか）。空は省略。
     const DELIMS: [(&str, bool); 3] = [("", false), ("FROM", false), ("IN", true)];
-    /// 名前（語, 引用付きにできるか）。`"c"` は字句解析が `Ident` にする通常の引用識別子。
-    const NAMES: [(&str, bool); 6] = [
+    /// 名前（語, 引用付きにできるか）。`"c"` は通常の引用識別子（`FETCH`／`MOVE` 文では字句解析が印を付ける）。
+    const NAMES: [(&str, bool); 5] = [
         ("c", false),
         ("\"c\"", false),
         ("in", true),
         ("next", true),
         ("all", true),
-        ("forward", true),
     ];
+    /// 文頭語（引用の有無・大小）。
+    const HEADS: [&str; 4] = ["FETCH", "fetch", "\"FETCH\"", "\"fetch\""];
 
     fn quote(w: &str) -> String {
         format!("\"{w}\"")
     }
 
-    /// 引用の有無の全組み合わせを展開して文を作る。
+    /// 並び（語, 引用付きにできるか）の引用の有無の全組み合わせを文字列の並びへ展開する。
+    fn expand(slots: &[(String, bool)]) -> Vec<Vec<String>> {
+        let n = slots.len();
+        let mut out = Vec::new();
+        for mask in 0..(1u32 << n) {
+            let mut parts = Vec::new();
+            let mut ok = true;
+            for (i, (w, q)) in slots.iter().enumerate() {
+                let quoted = mask & (1 << i) != 0;
+                if quoted && !*q {
+                    ok = false;
+                    break;
+                }
+                parts.push(if quoted { quote(w) } else { w.clone() });
+            }
+            if ok {
+                out.push(parts);
+            }
+        }
+        out
+    }
+
+    /// 入力の掛け合わせ。FETCH／MOVE の別は先頭語を差し替えて作る。
     fn cases() -> Vec<String> {
         let mut out = Vec::new();
-        for head in ["FETCH", "MOVE"] {
-            for dir in directions() {
+        let heads_of = |base: &str| -> Vec<String> {
+            HEADS
+                .iter()
+                .map(|h| {
+                    h.replace("FETCH", base)
+                        .replace("fetch", &base.to_lowercase())
+                })
+                .collect()
+        };
+        // A: 文頭語が通常の形での 向き語 × 区切り × 名前（引用の全組み合わせ）。
+        for base in ["FETCH", "MOVE"] {
+            for dir in base_directions() {
                 for (delim, dq) in DELIMS {
                     for (name, nq) in NAMES {
-                        let mut slots: Vec<(String, bool)> = Vec::new();
-                        for (w, q) in &dir {
-                            slots.push((w.to_string(), *q));
-                        }
+                        let mut slots = dir.clone();
                         if !delim.is_empty() {
                             slots.push((delim.to_string(), dq));
                         }
                         slots.push((name.to_string(), nq));
-                        let n = slots.len();
-                        for mask in 0..(1u32 << n) {
-                            let mut parts = vec![head.to_string()];
-                            let mut ok = true;
-                            for (i, (w, q)) in slots.iter().enumerate() {
-                                let quoted = mask & (1 << i) != 0;
-                                if quoted && !*q {
-                                    ok = false;
-                                    break;
-                                }
-                                parts.push(if quoted { quote(w) } else { w.clone() });
-                            }
-                            if ok {
-                                out.push(parts.join(" "));
-                            }
+                        for parts in expand(&slots) {
+                            out.push(format!("{base} {}", parts.join(" ")));
                         }
                     }
+                }
+            }
+        }
+        // D: 件数を伴う向き × 区切り（名前は通常名のみ）。
+        for base in ["FETCH", "MOVE"] {
+            for dir in count_directions() {
+                for (delim, dq) in DELIMS {
+                    let mut slots = dir.clone();
+                    if !delim.is_empty() {
+                        slots.push((delim.to_string(), dq));
+                    }
+                    slots.push(("c".to_string(), false));
+                    for parts in expand(&slots) {
+                        out.push(format!("{base} {}", parts.join(" ")));
+                    }
+                }
+            }
+        }
+        // B: 文頭語の引用・大小 × 文の形（名前の省略・トークン 1 個・余分な末尾）。
+        let shapes = [
+            "",
+            "c",
+            "5",
+            "0",
+            "10001",
+            "-1",
+            "NEXT",
+            "in",
+            "FROM",
+            "NEXT c",
+            "NEXT FROM c",
+            "FROM c",
+            "IN c",
+            "5 c",
+            "5 FROM c",
+            "10001 c",
+            "10001 FROM c",
+            "NEXT FROM",
+            "NEXT c d",
+            "c d",
+            "FROM c d",
+            "\"c\"",
+            "FROM \"c\"",
+            "\"next\" c",
+            "NEXT \"in\" c",
+            "$1",
+            "NEXT $1",
+            "NEXT FROM $1",
+            "$1 c",
+            "ALL",
+            "ALL c",
+            "FORWARD",
+            "FORWARD c",
+            "FORWARD FROM c",
+        ];
+        for base in ["FETCH", "MOVE"] {
+            for head in heads_of(base) {
+                for shape in shapes {
+                    out.push(format!("{head} {shape}").trim_end().to_string());
+                }
+            }
+        }
+        // C: 末尾の `;`・コメント・空白の挿入。
+        let bases = [
+            "NEXT FROM c",
+            "NEXT c",
+            "c",
+            "5 c",
+            "10001",
+            "10001 c",
+            "NEXT",
+            "FROM c",
+            "\"next\" FROM c",
+            "NEXT \"c\"",
+        ];
+        for base in ["FETCH", "MOVE"] {
+            for b in bases {
+                for stmt in [
+                    format!("{base} {b};"),
+                    format!("{base} {b} ;"),
+                    format!("{base} {b};;"),
+                    format!("{base} {b}; x"),
+                    format!("{base} /* k */ {b}"),
+                    format!("{base} {b} /* k */"),
+                    format!("{base} -- k\n{b}"),
+                    format!("{base}\t{b}"),
+                    format!("{base}\n{b}"),
+                    format!("{base}  {b}  "),
+                    format!("  {base} {b}"),
+                    format!("/* k */ {base} {b}"),
+                ] {
+                    out.push(stmt);
                 }
             }
         }
@@ -2697,14 +2826,24 @@ mod motion_parity {
 
     fn outcome(sql: &str) -> String {
         let limits = crate::result_limits::ResultLimits::default();
-        let tokens = match crate::sql::lexer::tokenize_marked(sql) {
+        let lexed = if sql.contains('$') {
+            crate::sql::lexer::tokenize_with_params(sql)
+        } else {
+            crate::sql::lexer::tokenize_marked(sql)
+        };
+        let tokens = match lexed {
             Ok(t) => t,
             Err(_) => return "LEXERR".to_string(),
         };
-        let r = if sql.starts_with("FETCH") {
-            validate_fetch_tokens(&tokens, &limits)
-        } else {
-            validate_move_tokens(&tokens, &limits)
+        // 本番の parse_tokens と同じく、先頭語が FETCH／MOVE（大小無視）の文だけを渡す。
+        let r = match tokens.first() {
+            Some(Token::Ident(h)) if h.eq_ignore_ascii_case("FETCH") => {
+                validate_fetch_tokens(&tokens, &limits)
+            }
+            Some(Token::Ident(h)) if h.eq_ignore_ascii_case("MOVE") => {
+                validate_move_tokens(&tokens, &limits)
+            }
+            _ => return "NOTMOTION".to_string(),
         };
         match r {
             Ok(CursorStatement::Fetch { name, direction })
@@ -2720,22 +2859,27 @@ mod motion_parity {
         let cases = cases();
         let rows: Vec<Vec<&str>> = golden.lines().map(|l| l.split('\t').collect()).collect();
         assert_eq!(rows.len(), cases.len(), "表の行数");
+        let main_of: std::collections::HashMap<&str, &str> =
+            rows.iter().map(|r| (r[0], r[1])).collect();
         let mut mismatches = Vec::new();
         for (case, row) in cases.iter().zip(&rows) {
-            let [sql, main, now] = row[..] else {
+            let [key, main, now] = row[..] else {
                 panic!("不正な行: {row:?}");
             };
-            assert_eq!(sql, case, "表の並び");
-            let got = outcome(sql);
+            let sql = key.replace("\\n", "\n").replace("\\t", "\t");
+            assert_eq!(&sql, case, "表の並び");
+            let got = outcome(&sql);
             if got != now {
                 mismatches.push(format!("{sql}: got {got} want {now}"));
             }
             if main != now {
-                // main との差は、引用を含まず区切り語を省いた形の受理だけ。
-                let tokens = crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
+                // main との差は、引用を一切含まず（文頭語も引用なし）区切り語を省いただけの形の受理。
+                let tokens = crate::sql::lexer::tokenize_marked(&sql)
+                    .or_else(|_| crate::sql::lexer::tokenize_with_params(&sql))
+                    .expect("tokenize");
                 let has_delimiter = tokens.iter().skip(1).any(|t| {
                     matches!(t, Token::Keyword(Keyword::From))
-                        || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
+                        || matches!(t, Token::Ident(w) | Token::QuotedNull(w) if w.eq_ignore_ascii_case("IN"))
                 });
                 assert!(
                     !sql.contains('"') && !has_delimiter,
@@ -2743,6 +2887,26 @@ mod motion_parity {
                 );
                 assert_eq!(main, "ERR 42601", "{sql}");
                 assert!(now.starts_with("OK "), "{sql}");
+            }
+            // 省略形の結果 = 同じ文に FROM を補った形の main の結果（件数上限の 22000 も同じ）。
+            let plain =
+                !sql.contains(['"', ';', '/', '-', '\n', '\t', '$']) && !sql.starts_with(' ');
+            if plain && (now.starts_with("OK ") || now == "ERR 22000") {
+                if let Some((prefix, last)) = sql.rsplit_once(' ') {
+                    let with_from = format!("{prefix} FROM {last}");
+                    let toks: Vec<&str> = sql.split(' ').collect();
+                    let omitted = !toks
+                        .iter()
+                        .skip(1)
+                        .any(|t| t.eq_ignore_ascii_case("FROM") || t.eq_ignore_ascii_case("IN"));
+                    if omitted && toks.len() >= 2 {
+                        if let Some(m) = main_of.get(with_from.as_str()) {
+                            if now.starts_with("OK ") || *m == "ERR 22000" {
+                                assert_eq!(*m, now, "FROM を補った形の main と一致: {sql}");
+                            }
+                        }
+                    }
+                }
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));

@@ -413,8 +413,8 @@ fn ambiguous_fetch_forms_match_pg17_measurements() {
     check_forms(AMBIGUOUS_FORMS_PG17);
 }
 
-/// 二重引用符付きの向き語・`ALL`・`IN`・カーソル名を含む形は、区切り語が必須だった従来（main）の
-/// 結果のまま（Issue #3556）。区切り語を省いた形は拒否（`42601`）、区切り語を伴う形は受理する。
+/// 二重引用符付きの文頭語・向き語・`ALL`・`IN`・カーソル名を含む形と、件数だけで上限を超える形
+/// （`22000`）は、区切り語が必須だった従来（main）の結果のまま（Issue #3556）。区切り語を省いた形は拒否（`42601`）、区切り語を伴う形は受理する。
 /// 全組み合わせの照合は `sql::cursor` の単体テスト（`testdata/fetch_move_main_parity.tsv`）が持ち、
 /// ここでは単純問い合わせの経路（字句解析から実行まで）で代表を固定する。
 const QUOTED_FORMS_UNCHANGED: &[(&str, &str)] = &[
@@ -423,6 +423,11 @@ const QUOTED_FORMS_UNCHANGED: &[(&str, &str)] = &[
     ("FETCH NEXT \"in\"", "err:42601"),
     ("FETCH NEXT \"c\"", "err:42601"),
     ("FETCH \"next\"", "err:42601"),
+    ("\"FETCH\" c", "err:42601"),
+    ("\"MOVE\" NEXT c", "err:42601"),
+    ("FETCH 10001", "err:22000"),
+    ("MOVE 10001", "err:22000"),
+    ("FETCH 10001 c", "err:22000"),
     ("FETCH \"next\" FROM c", "rows:1"),
     ("FETCH NEXT \"in\" c", "rows:1"),
     ("FETCH NEXT FROM \"c\"", "rows:1"),
