@@ -1946,6 +1946,14 @@ BM25・RRF 融合などコサイン以外の段が支配的なため、下げ幅
 A/B（p50 低下）は本 Issue の作業環境では計測していない（**未検証**）。変更前後の比較は
 `aggregate-regression-bisect/run_bisect_step.sh` の手順で専有環境での実測が必要。
 
+## Issue #3219: score_text_query_within の BTreeMap 累積の解消
+
+- グループが 1 つのときは累積を挟まない（`0.0 + s == s` でビット一致）
+- 複数グループは `doc_idx` 昇順 run の 2 ポインタマージ（`merge_add_sorted`）で、加算順は入力順のまま。除外ビットセットは除外があるときだけ確保する
+- 等価性の検証: 単体テスト `sparse_text_eval_accumulation_matches_per_group_oracle` が BM25 値のビットを旧 BTreeMap 累積のオラクルと比べる。SQL 経由では `tests/sql_t40_up/sql3219_text_eval_multi_group_paths.rs`（Issue #3587）が、多グループの検索語の結果を旧方式を再現したオラクルと比べる。SQL で観測できるのは疎側の順位・同点群・RRF score のビットであり、BM25 値のビットそのものではない
+
+Issue #3219 単独の A/B（hybrid_rrf・bulk_hybrid_k200 の p50）は**未検証**。下記 #3226 の Mac mini の比較には #3373 が含まれるが、累積の変更だけの寄与は分離できていない。
+
 ## Issue #3222: score_pass の len_norm キャッシュの配列化
 
 - `k1_len_norm_cache: HashMap<u32, f64>` を文書長クラス添字の `Vec<f64>`（番兵 NaN のビット比較で未計算を判定）へ置換。式・演算順は不変でスコアはビット一致

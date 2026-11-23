@@ -508,10 +508,11 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
-// 制約の追加・削除・改名・型変更・SERIAL/IDENTITY 列の Tx 内対応は #3313 の範囲外（受け皿は #3533）。
+// 制約の追加・削除・改名・型変更の Tx 内対応は #3313 の範囲外（受け皿は #3552）。SERIAL/IDENTITY 列を持つ
+// `CREATE TABLE` は #3553 で受理に変わった（`sql80_txn_serial_columns.rs`）。
 #[test]
-// tracked: #3533
-fn unsupported_alter_actions_and_serial_columns_are_rejected_with_0a000() {
+// tracked: #3552
+fn unsupported_alter_actions_are_rejected_with_0a000() {
     let (core, _guard) = new_core("sql80-unsupported-forms");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -519,7 +520,6 @@ fn unsupported_alter_actions_and_serial_columns_are_rejected_with_0a000() {
     for sql in [
         "ALTER TABLE t RENAME TO t2",
         "ALTER TABLE t ADD CONSTRAINT t_body_u UNIQUE (body)",
-        "CREATE TABLE s (id BIGINT PRIMARY KEY, n SERIAL)",
     ] {
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
@@ -530,7 +530,6 @@ fn unsupported_alter_actions_and_serial_columns_are_rejected_with_0a000() {
         );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
-    assert_eq!(read_rows(&core, "alice", "SELECT id FROM s"), Err("42P01"));
 }
 
 #[test]
@@ -1160,9 +1159,10 @@ fn noop_alter_table_does_not_mark_the_transaction_as_having_ddl() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
-/// `ADD COLUMN` の SERIAL・IDENTITY は暗黙 SEQUENCE を作る型で、`CREATE TABLE` と同じく Tx 内でも
-/// `0A000`（DDL の印を立てる前に拒否され、後続の文は通る）。
+/// `ADD COLUMN` の SERIAL・IDENTITY は構文段で autocommit と共通に `0A000`（既存行への採番補完が要る）。
+/// Tx 内でも同じで、DDL の印を立てる前に拒否され、後続の文は通る（受け皿は #3533）。
 #[test]
+// tracked: #3533
 fn add_column_serial_and_identity_are_rejected_without_marking_ddl() {
     let (core, _guard) = new_core("sql80-add-serial");
     let mut session = ddl_session();

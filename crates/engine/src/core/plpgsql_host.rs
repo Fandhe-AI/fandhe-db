@@ -462,7 +462,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                 self.session,
                 self.ctx.tenant_id(),
                 Some(&resolver),
-                read_snap,
+                read_snap.map(crate::core::PathSnap::Read),
             )?
         };
         let writes = self.gate_parsed(&parsed)?;

@@ -168,6 +168,54 @@ fn implicit_transaction_message_rolls_back_the_table_when_a_later_statement_fail
     expect_error(&mut stream, "SELECT id FROM a LIMIT 1;", "42P01", b'I');
 }
 
+/// `SELECT id FROM <table>` の先頭行の `id` 文字列（行が 1 件の表だけに使う）。
+fn single_id(stream: &mut std::net::TcpStream, table: &str) -> String {
+    send_simple_query(stream, &format!("SELECT id FROM {table} LIMIT 10"));
+    let _ = read_row_description(stream);
+    let row = read_data_row(stream);
+    assert_eq!(read_command_complete(stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(stream), b'I');
+    row.into_iter().next().flatten().expect("id cell")
+}
+
+#[test]
+fn implicit_transaction_message_with_serial_table_commits_and_numbers_rows() {
+    // Issue #3553: 暗黙 Tx の同一メッセージ内で SERIAL 列の表を作り、id 省略の INSERT が採番され、確定する。
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE a (id BIGSERIAL PRIMARY KEY, body TEXT); \
+         INSERT INTO a (body) VALUES ('x') USING OPERATION_ID 'imp-s1'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(single_id(&mut stream, "a"), "1");
+    // 暗黙 SEQUENCE も表と一緒に確定している（表が所有しているため単独の DROP は依存で `2BP01`）。
+    expect_error(&mut stream, "DROP SEQUENCE a_id_seq;", "2BP01", b'I');
+}
+
+#[test]
+fn implicit_transaction_message_rolls_back_serial_table_and_sequence_when_a_later_statement_fails()
+{
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE a (id BIGSERIAL PRIMARY KEY, body TEXT); \
+         INSERT INTO a (body) VALUES ('x') USING OPERATION_ID 'imp-s2'; \
+         INSERT INTO no_such_table (id) VALUES (1) USING OPERATION_ID 'imp-s3'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    // 表も暗黙 SEQUENCE も残らない。
+    expect_error(&mut stream, "SELECT id FROM a LIMIT 1;", "42P01", b'I');
+    expect_error(&mut stream, "DROP SEQUENCE a_id_seq;", "42P01", b'I');
+}
+
 #[test]
 // tracked: #3533
 fn statements_not_yet_wired_after_ddl_fail_the_transaction_with_0a000() {
