@@ -141,11 +141,14 @@ fn code(r: Result<(), HeldCursorInvalidated>) -> &'static str {
     match r {
         Ok(()) => "ok",
         Err(e) => {
-            assert!(e.closes_cursor());
+            let closes = e.closes_cursor();
             let err = e.into_error();
+            // `34000`（ロールの不一致）だけがカーソルを残し、他はすべて閉じる。
+            assert_eq!(closes, err.wire_code() != "34000");
             match err.wire_code() {
                 "42501" => "42501",
                 "55000" => "55000",
+                "34000" => "34000",
                 other => panic!("unexpected code {other}"),
             }
         }
@@ -632,6 +635,9 @@ fn invalidated_errors_are_fixed_and_close_the_cursor() {
     ] {
         assert!(v.closes_cursor());
     }
+    assert!(!HeldCursorInvalidated::RoleMismatch.closes_cursor());
+    let e = HeldCursorInvalidated::RoleMismatch.into_error();
+    assert_eq!(e.wire_code(), "34000");
     let e = HeldCursorInvalidated::PremiseChanged.into_error();
     assert_eq!(e.wire_code(), "55000");
     assert_eq!(e.client_message(), "cursor is no longer valid");
@@ -1182,4 +1188,103 @@ fn schema_usage_is_required_for_roots_only() {
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
         "ok"
     );
+}
+
+/// 宣言時と異なるロールの操作は、定義・権限の状態によらず `34000`（カーソルを残す）。権限が失われた状態でも `42501`・`55000` に
+/// ならない（他のロールのカーソルの状態を応答差で漏らさない）。
+#[test]
+fn role_mismatch_is_34000_and_keeps_cursor() {
+    let f = fixture("role-mismatch");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let mut other = SessionState::default();
+    other.bind_role_ids(99, 99);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &other)),
+        "34000"
+    );
+    grant(&f.storage, TENANT, "v", 0);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &other)),
+        "34000"
+    );
+    // 宣言したロール自身は権限の取り消しで閉じる。
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "42501"
+    );
+}
+
+/// 宣言時の読み取り源に無かった名前候補は、起点だけでなく保持する要求からも除く。後から同名の表が作られ、権限が無くても閉じない。
+#[test]
+fn absent_candidate_is_dropped_from_wants() {
+    let f = fixture("absent-want");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let wants = [
+        Want::all("v", PRIV_SELECT),
+        Want::all("late_table", PRIV_SELECT),
+    ]
+    .concat();
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        wants,
+        Vec::new(),
+        vec!["v".to_string()],
+    )
+    .expect("capture");
+    assert!(premise.wants.iter().all(|w| w.relation != "late_table"));
+    f.storage
+        .create_table(&TableSchema::new(
+            "late_table",
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create unrelated table with the same name");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    // 実在する要求（`v`）は引き続き再検査され、取り消しで `42501` になる。
+    grant(&f.storage, TENANT, "v", 0);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "42501"
+    );
+}
+
+/// 件数の上限は重複を除いた名前の数に適用する。重複を含んで入力が上限を超えても、異なる名前が少なければ通り、
+/// 入力の長さが上限の 2 倍を超えるものは即拒否する（`54000`）。
+#[test]
+fn name_limit_applies_to_distinct_names() {
+    use crate::catalog::privilege::MAX_IDENTITY_RELATIONS;
+    let f = fixture("distinct-limit");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let dup = |n: usize| vec!["v".to_string(); n];
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        Want::all("v", PRIV_SELECT),
+        Vec::new(),
+        dup(MAX_IDENTITY_RELATIONS + 100),
+    )
+    .expect("duplicates are not counted twice");
+    assert_eq!(premise.roots, vec!["v".to_string()]);
+    let err = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        Want::all("v", PRIV_SELECT),
+        Vec::new(),
+        dup(MAX_IDENTITY_RELATIONS * 2 + 1),
+    )
+    .expect_err("oversized input is rejected");
+    assert_eq!(err.wire_code(), "54000");
 }

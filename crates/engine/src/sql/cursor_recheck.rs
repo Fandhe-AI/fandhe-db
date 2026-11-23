@@ -14,8 +14,9 @@
 //! 読み取り源を渡すだけで、第 2 の判定系は作らない。
 //!
 //! 契約:
-//! - 失敗は [`HeldCursorInvalidated`] で、どの variant も「カーソルを閉じる・行を返さない」を意味する（固定文言の
-//!   `42501` か `55000`）。閉じない失敗（名前・ロールの照合の `34000`、後退走査の拒否）とは型で分ける
+//! - 失敗は [`HeldCursorInvalidated`] で、行は返さない。閉じる失敗（`42501`・`55000`）と、カーソルを残す
+//!   ロールの不一致（`RoleMismatch`、`34000`）を型で分け、結線側は追加の状態なしに `closes_cursor()` と `into_error()` で
+//!   ADR D4 の結果へ写せる。名前の照合の `34000`・後退走査の拒否は呼び出し元の前段で、この型に含めない
 //! - 照合できなかった（読み取り Tx の開設・カタログの読み取りの失敗、上限超過）場合は「変化なし」に倒さず `55000` で閉じる
 //!   （fail-closed）。内部の原因はエラーへ載せない（relation 名・ロール ID・テナントを含めない）
 //! - カタログ由来の入力（ACL・メンバーシップ・行セキュリティの状態・ポリシー・定義）は必ず引数の読み取り源から読む。
@@ -50,14 +51,18 @@ use crate::sql::privilege_gate::{read, Principal};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
 
-/// 再検査の失敗。**どの variant もそのカーソルを閉じ、行を返さない**（ADR D4「結果」）。`34000` のように
-/// カーソルを残す失敗はこの型に含めない（型で分けて、閉じ忘れを構造上作らない）。
+/// 再検査の結果のうち `Ok` 以外。結線側が追加の状態を持たずに ADR D4 の結果へ写せるよう、カーソルを閉じるもの
+/// （[`Self::PrivilegeLost`] `42501`・[`Self::PremiseChanged`] `55000`）と、残すもの（[`Self::RoleMismatch`] `34000`）を
+/// 型で分ける。閉じるか否かは [`Self::closes_cursor`] が返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldCursorInvalidated {
-    /// 権限・切替先ロールの資格が失われた（固定文言の `42501`）。
+    /// 権限・切替先ロールの資格が失われた（固定文言の `42501`。カーソルを閉じる）。
     PrivilegeLost,
-    /// 参照先の消失・定義の変化・可視性の変化、または照合できなかった（固定文言の `55000`）。
+    /// 参照先の消失・定義の変化・可視性の変化、または照合できなかった（固定文言の `55000`。カーソルを閉じる）。
     PremiseChanged,
+    /// 操作したセッションのロールが宣言時のロールと異なる（`34000`。不在と同じ扱いで、**カーソルを残す**。存在情報を
+    /// 漏らさないため、他のロールのカーソルを閉じも `42501`・`55000` にもしない。行は返さない）。
+    RoleMismatch,
 }
 
 impl HeldCursorInvalidated {
@@ -66,12 +71,13 @@ impl HeldCursorInvalidated {
         match self {
             Self::PrivilegeLost => SqlSurfaceError::RelationPermissionDenied,
             Self::PremiseChanged => SqlSurfaceError::CursorNoLongerValid,
+            Self::RoleMismatch => SqlSurfaceError::invalid_cursor_name(),
         }
     }
 
-    /// 失敗したカーソルを閉じるか。常に真（呼び出し元が分岐を持たないための固定）。
+    /// 失敗したカーソルを閉じるか。ロールの不一致（`34000`）だけは残し、他は閉じる。
     pub(crate) const fn closes_cursor(self) -> bool {
-        true
+        !matches!(self, Self::RoleMismatch)
     }
 }
 
@@ -220,7 +226,7 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
     }
     for e in &p.fingerprint {
         total = total
-            .saturating_add(string_bytes(&e.name))
+            .saturating_add(e.name.capacity())
             .saturating_add(std::mem::size_of::<RelationFingerprintEntry>())
             .saturating_add(match &e.identity {
                 RelationIdentity::View(b) | RelationIdentity::MaterializedView(b) => b.capacity(),
@@ -279,6 +285,10 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
 }
 
 /// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
+fn too_many_relations() -> SqlSurfaceError {
+    SqlSurfaceError::payload_too_large("referenced relation definitions exceed the limit")
+}
+
 fn lookup_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::ViewLimitExceeded(_) => {
@@ -417,7 +427,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
     session: &SessionState,
-    mut roots: Vec<String>,
+    roots: Vec<String>,
     wants: Vec<Want>,
     tokens: Vec<Token>,
     parsed_relations: Vec<String>,
@@ -432,34 +442,53 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // する（ADR D4）。権限の再判定が見る relation の定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。
     // トークン走査由来の名前候補は構文語・別名の誤分類がありうるので、権限ゲート（`evaluate_in_txn`）と同じく、解析が実在を
     // 確認しておらずカタログにも無い候補は起点に加えない（加えると `Missing` で宣言が失敗する）。件数は閉包の上限で縛る。
-    // 重複排除の走査（O(n²)）の前に、件数を閉包と同じ上限で縛る（untrusted 入力）。
-    if roots.len().saturating_add(parsed_relations.len()) > MAX_IDENTITY_RELATIONS {
-        return Err(SqlSurfaceError::payload_too_large(
-            "referenced relation definitions exceed the limit",
-        ));
+    // 粗い検査: 重複を含む入力の長さが上限の 2 倍を超えるものは即拒否する（untrusted 入力。正確な上限は重複を除いた
+    // 名前の数に適用する）。
+    if roots.len().saturating_add(parsed_relations.len()) > MAX_IDENTITY_RELATIONS.saturating_mul(2)
+    {
+        return Err(too_many_relations());
     }
-    for name in parsed_relations.iter().map(String::as_str) {
-        if !roots.iter().any(|r| r == name) {
-            roots.push(name.to_string());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut origin_roots: Vec<String> = Vec::new();
+    for name in roots.into_iter().chain(parsed_relations.iter().cloned()) {
+        if seen.insert(name.clone()) {
+            origin_roots.push(name);
         }
     }
-    for want in &wants {
+    let mut roots = origin_roots;
+    if roots.len() > MAX_IDENTITY_RELATIONS {
+        return Err(too_many_relations());
+    }
+    // 権限の要求の名前は、同じ読み取り源で実在を確認できたものだけを起点に加え、要求にも残す。解析が確認しておらずカタログに
+    // も無い候補（トークン走査由来の構文語・別名の誤分類）は、起点から外すだけでなく要求からも除く（ACL の再検査と定義の
+    // 照合の対象を揃える。後から同名の無関係な表が作られても、その表の権限で閉じない）。
+    let mut absent: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept_wants: Vec<Want> = Vec::with_capacity(wants.len());
+    for want in wants {
         let name = want.relation.as_str();
-        // 実在は、後段の定義の指紋と同じ根拠（同一性が `Missing` でない）で判定する。
-        if !roots.iter().any(|r| r == name)
-            && !matches!(
-                relation_identity_in_txn(src, name).map_err(lookup_error)?,
-                RelationIdentity::Missing
-            )
-        {
-            if roots.len() >= MAX_IDENTITY_RELATIONS {
-                return Err(SqlSurfaceError::payload_too_large(
-                    "referenced relation definitions exceed the limit",
-                ));
-            }
-            roots.push(name.to_string());
+        if seen.contains(name) {
+            kept_wants.push(want);
+            continue;
         }
+        if absent.contains(name) {
+            continue;
+        }
+        // 実在は、後段の定義の指紋と同じ根拠（同一性が `Missing` でない）で判定する。
+        if matches!(
+            relation_identity_in_txn(src, name).map_err(lookup_error)?,
+            RelationIdentity::Missing
+        ) {
+            absent.insert(name.to_string());
+            continue;
+        }
+        if roots.len() >= MAX_IDENTITY_RELATIONS {
+            return Err(too_many_relations());
+        }
+        seen.insert(name.to_string());
+        roots.push(name.to_string());
+        kept_wants.push(want);
     }
+    let wants = kept_wants;
     let fingerprint = relation_definition_fingerprint_in_txn(src, &roots).map_err(lookup_error)?;
     if fingerprint
         .iter()
@@ -495,12 +524,13 @@ fn recheck_definitions_in_txn<R: ReadSource>(
     premise: &HeldCursorPremise,
     session: &SessionState,
 ) -> Result<(Vec<RelationFingerprintEntry>, usize), HeldCursorInvalidated> {
-    use HeldCursorInvalidated::PremiseChanged;
-    // ロールの照合（`34000`。閉じない）は呼び出し元の前段。ここへ来て食い違うのは契約違反なので、行を返さず閉じる。
+    use HeldCursorInvalidated::{PremiseChanged, RoleMismatch};
+    // 宣言時と異なるロール（ADR D4）は、不在と同じ `34000` でカーソルを残す。定義・権限の判定より先に返し、他のロールの
+    // カーソルの定義や権限の状態を応答差で漏らさない。
     if session.session_role_id() != premise.session_role_id
         || session.current_role_id() != premise.current_role_id
     {
-        return Err(PremiseChanged);
+        return Err(RoleMismatch);
     }
     // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
     // 比較できなければ（上限超過・読み取り失敗）`55000`。版を含むので、同じ定義で作り直した relation も食い違う。
