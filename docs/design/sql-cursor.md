@@ -272,7 +272,9 @@ handle_bind`。Issue #3575 で実行成功時点から移した）で以下の 2
   新しい世代になる——同一名で再 `BEGIN` しても不一致になる。
 - **カーソル個体識別子**（`engine::sql::cursor::CursorRegistry::cursor_id`／
   `SessionTransaction::cursor_id`）: `DECLARE` のたびに払い出す単調増加値。
-  `CLOSE` 後に同じ名前で再 `DECLARE` した別インスタンスと区別する。
+  `CLOSE` 後に同じ名前で再 `DECLARE` した別インスタンスと区別する。`CLOSE` は
+  トランザクション世代を変えないため、`CLOSE` の検出（閉じた直後は個体を取得できず、
+  再 `DECLARE` では別の識別子になる）はこの個体照合が担い、`COMMIT`／`ROLLBACK` は世代照合が担う。
 
 最初の Execute（`Ready`）では、エンジンで `FETCH` を実行して位置を動かす前に照合する
 （Bind の後の `CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の張り直しで、別の個体の行を返さない。

@@ -55,9 +55,9 @@
 //!
 //! カーソル `FETCH`（WIRE-15・TASK-218）から作った portal は、Sync 境界とは
 //! 別に、Bind で記録した [`CursorBinding`]（トランザクション世代・
-//! カーソル個体識別子）を最初の Execute（Issue #3575）と中断保持分の再開前に突き合わせる——`CLOSE`／
-//! `COMMIT`／`ROLLBACK`（→ 世代不一致）・同名での再 `DECLARE`（→ 識別子
-//! 不一致）を、名前付き portal が Sync を跨がず生き残っている間に挟んでも
+//! カーソル個体識別子）を最初の Execute（Issue #3575）と中断保持分の再開前に突き合わせる——`COMMIT`／`ROLLBACK`
+//! （→ 世代不一致）、`CLOSE`・同名での再 `DECLARE`（`CLOSE` は世代を変えないため、
+//! いずれもカーソル個体識別子の不一致）を、名前付き portal が Sync を跨がず生き残っている間に挟んでも
 //! 蓄積済みフレームを送出しない（PR #1049 レビュー指摘対応。詳細は
 //! `docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節
 //! 参照）。`Fetch` 以外の文から作った portal は対象外。
@@ -935,8 +935,8 @@ enum PortalState {
 /// 行を送出できる」の是正を含む）。最初の Execute と中断保持分（[`PortalState::Suspended`]）の
 /// 再送出の前に
 /// [`engine::sql::transaction::SessionTransaction::active_generation`]／`cursor_id` と
-/// 突き合わせ、`CLOSE`／`COMMIT`／`ROLLBACK`（→ 世代不一致）や同名での再 `DECLARE`
-/// （→ 識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
+/// 突き合わせ、`COMMIT`／`ROLLBACK`（→ 世代不一致）や、`CLOSE`・同名での再 `DECLARE`
+/// （`CLOSE` は世代を変えないため、いずれも識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
 /// 常に `None`（この検証の対象外）。
 #[derive(Debug, Clone)]
 struct CursorBinding {
