@@ -540,7 +540,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(Token::Ident(rel)) = work.get(p.index) else {
                 continue;
             };
-            let Ok(schema) = self.core.storage.get_table_schema(rel) else {
+            let Ok(schema) = self.relation_schema(rel) else {
                 continue;
             };
             let clash = names.iter().any(|n| {
@@ -846,10 +846,21 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let Some(Token::Ident(key)) = toks.get(3) else {
             return Err(not_found());
         };
-        self.core
-            .storage
-            .get_table_schema(key)
-            .map_err(|_| not_found())
+        self.relation_schema(key).map_err(|_| not_found())
+    }
+
+    /// 解決済みの表キーのスキーマを引く。トリガ発火文脈は外側の write txn から読み、同じ Tx で先に
+    /// 行った DDL（`ADD COLUMN` 等）を取り込む（本体の SELECT・INSERT と同じ定義を見る。Issue #3546）。
+    /// それ以外は確定済みカタログから読む。
+    fn relation_schema(&self, key: &str) -> Result<TableSchema, SqlSurfaceError> {
+        match &self.txn {
+            HostTxn::Trigger(b) => b.handle.table_schema(key),
+            HostTxn::Session(_) => self
+                .core
+                .storage
+                .get_table_schema(key)
+                .map_err(|_| SqlSurfaceError::undefined_table("relation")),
+        }
     }
 }
 /// 語（`IS`・`NOT` 等）の一致（大文字小文字を区別しない）。

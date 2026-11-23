@@ -447,6 +447,82 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// 発火文脈（トリガ本体）の型宣言・衝突検査が同じ Tx の DDL を読むことの共通準備（Issue #3546）。
+/// SCHEMA 配下の表 `s.tt (n)`・本体が読む public 表 `audit (n)` に各 1 行置き（本体は SCHEMA 修飾を持てない）、AFTER INSERT トリガ `trg` を `body` で作る。
+fn setup_trigger_on_tt(core: &EngineCore, body: &str) {
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s".to_string(),
+        "CREATE TABLE s.tt (n INTEGER)".to_string(),
+        "INSERT INTO s.tt (n) VALUES (1) USING OPERATION_ID 'seed-tt'".to_string(),
+        "CREATE TABLE audit (n INTEGER)".to_string(),
+        "INSERT INTO audit (n) VALUES (1) USING OPERATION_ID 'seed-audit'".to_string(),
+        format!("CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$"),
+        "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()".to_string(),
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, &sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
+
+#[test]
+fn trigger_rowtype_sees_column_added_in_same_txn() {
+    // Issue #3546: 同じ Tx で ADD COLUMN した直後に発火するトリガの `%ROWTYPE` 宣言は、SELECT * と同じ
+    // 共有 write txn の定義（新しい列を含む）で解決される（確定済みカタログの旧定義だと列数不一致で失敗する）。
+    let (core, _guard) = new_core("sql80-trg-rowtype");
+    setup_trigger_on_tt(
+        &core,
+        "DECLARE r audit%ROWTYPE; BEGIN SELECT * INTO r FROM audit WHERE n >= 0; RETURN NULL; END",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN m INTEGER",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO s.tt (n) VALUES (2) USING OPERATION_ID 'trg-rowtype-2'",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(2));
+}
+
+#[test]
+fn trigger_variable_conflict_with_column_added_in_same_txn_is_42702() {
+    // Issue #3546: 同じ Tx で追加された列と同名のトリガ変数は、確定前でも 42702 で拒否される
+    // （確定済みカタログだけを見ると検査を素通りして変数値へ置換して実行してしまう）。
+    let (core, _guard) = new_core("sql80-trg-conflict");
+    setup_trigger_on_tt(
+        &core,
+        "DECLARE m INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM audit WHERE n >= m; RETURN NULL; END",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN m INTEGER",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO s.tt (n) VALUES (2) USING OPERATION_ID 'trg-conflict-2'"
+        ),
+        "42702"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
