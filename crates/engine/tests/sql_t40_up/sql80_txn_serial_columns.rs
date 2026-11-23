@@ -9,6 +9,7 @@
 //! 自体が消えるため作り直すと START から始まる（PostgreSQL と同じ）。`sql80_txn_table_ddl.rs` と同じ流儀。
 
 use engine::core::EngineCore;
+use engine::interrupt::install_fire_after_checks;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -530,4 +531,195 @@ fn numbering_continues_after_reopen() {
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     auto_ok(&core, "alice", &ins_s("c"));
     assert_eq!(ids_of(&core, "alice", "s"), vec![1, 2, 3]);
+}
+
+/// 作成後に置いた savepoint へ戻すと、永続の採番状態行は savepoint 時点（払い出し前）へ戻るが、メモリ上の
+/// カーソルは戻らない。同じ接続中は進んだカーソルから続き、再オープン後は永続の状態行から始まる。
+#[test]
+fn rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_the_cursor() {
+    let path = unique_db_path("sql3553-state-row");
+    let _guard = CleanupGuard(path.clone());
+    {
+        let storage = Storage::open(&path).expect("open");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, CREATE_S);
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+        tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        assert!(ids_of(&core, "alice", "s").is_empty());
+    }
+    // 再オープン後（メモリ上のカーソルなし）は、永続の状態行が戻っているため払い出し済みの 1 から始まる。
+    let storage = Storage::open(&path).expect("reopen");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    auto_ok(&core, "alice", &ins_s("c"));
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+}
+
+/// 暗黙 SEQUENCE の作成途中の失敗の網羅（Issue #3553）。失敗の種類（期限切れ・制約違反・存在しない参照）×
+/// savepoint（なし・作成前・作成後）× 終わり方（COMMIT・ROLLBACK・`ROLLBACK TO`）の全組み合わせで、次を固定する。
+///
+/// - 失敗した文の後の Tx は `Failed`。`COMMIT` は `25P02` で何も確定しない（`ROLLBACK` だけが受理される）
+/// - 有効な savepoint（作成前・作成後とも）があれば `ROLLBACK TO` で復帰でき、途中まで積んだ暗黙 SEQUENCE は
+///   表と一緒に戻る。復帰後の `COMMIT` で残るのは savepoint より前の書き込み（作成後の場合の先行表）だけ
+/// - savepoint が無ければ `ROLLBACK TO` は拒否され、Tx は `ROLLBACK` で終える（何も残らない）
+/// - どの組み合わせでも、表と暗黙 SEQUENCE は一緒に存在するか一緒に無く、孤児 SEQUENCE は残らない
+///
+/// 期限切れは確認点の通過回数で発火位置を 0 から順に動かし、書き込み前・途中・完了後のどこで当たっても
+/// 同じ不変条件が成り立つことを確かめる（`install_fire_after_checks`。完了後に当たらない場合は成功として扱う）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Failure {
+    Deadline(u32),
+    Constraint,
+    MissingRef,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sp {
+    None,
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Commit,
+    Rollback,
+    RollbackTo,
+}
+
+fn seq_present(core: &EngineCore, name: &str) -> bool {
+    match auto_code(core, "alice", &format!("DROP SEQUENCE {name}")) {
+        "2BP01" => true,
+        "42P01" => false,
+        other => panic!("{name}: unexpected code {other}"),
+    }
+}
+
+fn table_present(core: &EngineCore, name: &str) -> bool {
+    match auto(core, "alice", &format!("SELECT id FROM {name} LIMIT 1")) {
+        Ok(_) => true,
+        Err(e) => {
+            assert_eq!(e.wire_code(), "42P01", "{name}");
+            false
+        }
+    }
+}
+
+fn run_midway_case(failure: Failure, sp: Sp, end: End) {
+    let label = format!("sql3553-matrix-{failure:?}-{sp:?}-{end:?}");
+    let (core, _g) = new_core(&label.replace(['(', ')'], ""));
+    auto_ok(&core, "alice", "CREATE TABLE p (id TEXT PRIMARY KEY)");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if sp == Sp::After {
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE w (id BIGSERIAL PRIMARY KEY)",
+        );
+    }
+    if sp != Sp::None {
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    }
+    let (create_v, probe) = match failure {
+        Failure::Deadline(n) => (
+            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, a SERIAL)",
+            Some(n),
+        ),
+        Failure::Constraint => (
+            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES p)",
+            None,
+        ),
+        Failure::MissingRef => (
+            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)",
+            None,
+        ),
+    };
+    let first = {
+        let _p = probe.map(install_fire_after_checks);
+        tx(&core, &mut session, &mut txn, create_v)
+    };
+    let failed = first.is_err();
+    match (&failure, &first) {
+        (Failure::Deadline(_), Err(e)) => assert_eq!(e.wire_code(), "57014", "{label}"),
+        (Failure::Deadline(_), Ok(_)) => {}
+        (Failure::Constraint, Err(e)) => assert_eq!(e.wire_code(), "42830", "{label}"),
+        (Failure::MissingRef, Err(e)) => assert_eq!(e.wire_code(), "42P01", "{label}"),
+        (_, Ok(_)) => panic!("{label}: the statement must fail"),
+    }
+    assert_eq!(
+        txn.status(),
+        if failed {
+            TransactionStatus::Failed
+        } else {
+            TransactionStatus::InTransaction
+        },
+        "{label}"
+    );
+
+    // 終わり方。`committed_v`: v が確定する、`keeps_w`: 先行表 w が確定する。
+    let (committed_v, keeps_w) = match end {
+        End::Commit if failed => {
+            assert_eq!(
+                tx_code(&core, &mut session, &mut txn, "COMMIT"),
+                "25P02",
+                "{label}"
+            );
+            assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            (false, false)
+        }
+        End::Commit => {
+            tx_ok(&core, &mut session, &mut txn, "COMMIT");
+            (true, sp == Sp::After)
+        }
+        End::Rollback => {
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            (false, false)
+        }
+        End::RollbackTo if sp == Sp::None => {
+            // savepoint が無い。拒否され、Tx は失敗のまま `ROLLBACK` で終える。
+            assert!(
+                tx(&core, &mut session, &mut txn, "ROLLBACK TO sp").is_err(),
+                "{label}"
+            );
+            assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            (false, false)
+        }
+        End::RollbackTo => {
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+            assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
+            tx_ok(&core, &mut session, &mut txn, "COMMIT");
+            (false, sp == Sp::After)
+        }
+    };
+    assert_eq!(txn.status(), TransactionStatus::Idle, "{label}");
+    assert_eq!(table_present(&core, "v"), committed_v, "{label}: v");
+    assert_eq!(
+        seq_present(&core, "v_id_seq"),
+        committed_v,
+        "{label}: v seq"
+    );
+    assert_eq!(table_present(&core, "w"), keeps_w, "{label}: w");
+    assert_eq!(seq_present(&core, "w_id_seq"), keeps_w, "{label}: w seq");
+}
+
+#[test]
+fn midway_create_failure_matrix_is_consistent_for_every_combination() {
+    let mut failures = vec![Failure::Constraint, Failure::MissingRef];
+    failures.extend((0..=12).map(Failure::Deadline));
+    for failure in failures {
+        for sp in [Sp::None, Sp::Before, Sp::After] {
+            for end in [End::Commit, End::Rollback, End::RollbackTo] {
+                run_midway_case(failure, sp, end);
+            }
+        }
+    }
 }

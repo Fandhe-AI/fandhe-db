@@ -1290,6 +1290,10 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     let mut created: Vec<String> = Vec::with_capacity(serials.len());
     let mut created_ids: Vec<u64> = Vec::with_capacity(serials.len());
     for implicit in serials {
+        // 共有 writer を保持したまま列ごとに作るため、Tx の持続時間上限・`statement_timeout` の確認点を置く
+        // （`execute_table_ddl_in_txn` が設定した期限を `CatalogError::Interrupted` で打ち切る。呼び出し元の
+        // `map_create_table_catalog_error` が `57014` 系へ写す。Tx 側は commit 前なので副作用は残らない）。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let column = &implicit.column;
         let seq_name =
             choose_implicit_sequence_name_in_txn(write_txn, &schema.name, column, &created)?;
@@ -1384,6 +1388,8 @@ pub(crate) fn choose_implicit_sequence_name_in_txn(
         RelationKey::InSchema { schema_id, name } => (RelationKey::schema_prefix(schema_id), name),
     };
     for pass in 0..=MAX_SEQUENCES {
+        // 衝突候補を最大 `MAX_SEQUENCES` 件まで照会するため、間引き付きの中断確認を置く（スコープが無ければ no-op）。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let label = if pass == 0 {
             "seq".to_string()
         } else {
@@ -2009,6 +2015,53 @@ mod tests {
             Ok(t) => t.get((tenant, id)).expect("get").is_some(),
             Err(_) => false,
         }
+    }
+
+    /// 暗黙 SEQUENCE の作成が中断確認点を通る（Issue #3553）。確認回数を数えるプローブで列ごとに確認が入ることを確かめ、
+    /// 期限に当たった場合は `Interrupted` で打ち切られる（呼び出し側が write txn を破棄するため何も残らない）。
+    #[test]
+    fn implicit_sequence_creation_passes_interrupt_checkpoints() {
+        let (storage, _g) = tmp_storage("implicit-seq-interrupt");
+        let schema = crate::catalog::TableSchema::new(
+            "t",
+            vec![
+                crate::catalog::ColumnDef::new("a", crate::catalog::ColumnType::Integer, false),
+                crate::catalog::ColumnDef::new("b", crate::catalog::ColumnType::Integer, false),
+            ],
+        );
+        let serials: Vec<ImplicitSequence> = ["a", "b"]
+            .iter()
+            .map(|c| ImplicitSequence {
+                column: (*c).to_string(),
+                params: params(),
+                identity: None,
+            })
+            .collect();
+        {
+            let _p = crate::interrupt::install_fire_after_checks(u32::MAX);
+            let txn = storage.begin_write_txn().expect("txn");
+            create_table_with_implicit_sequences_in_txn(
+                storage.sequence_allocator(),
+                &txn,
+                &schema,
+                &serials,
+            )
+            .expect("create");
+            assert!(
+                crate::interrupt::checks_seen() >= 2,
+                "each column must pass a checkpoint"
+            );
+        }
+        let _p = crate::interrupt::install_fire_after_checks(0);
+        let txn = storage.begin_write_txn().expect("txn");
+        let err = create_table_with_implicit_sequences_in_txn(
+            storage.sequence_allocator(),
+            &txn,
+            &schema,
+            &serials,
+        )
+        .expect_err("deadline fires at the first checkpoint");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
     }
 
     #[test]

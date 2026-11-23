@@ -393,6 +393,10 @@ pub(crate) fn execute_create_table_in_txn(
     {
         return Ok(CreateTableOutcome {});
     }
+    // 事前検査は `core::txn_ddl`（writer 取得後・DDL の印の前）でも実行済みで、ここで同じ検査を繰り返す。
+    // 戻り値（表スキーマ・暗黙 SEQUENCE の宣言）を呼び出し元から受け渡す最適化は、呼び出し契約（共有 write txn 内本体と
+    // 事前検査の分離）を変えるリファクタのため今回の PR では見送っている（レビューで 2 回指摘され、2 回とも見送り）。
+    // 検査は純粋関数で結果は同一のため、二重実行は挙動・安全性に影響しない。
     let (schema, serials) = precheck_create_table_in_txn(storage, validated, limits)?;
     let created = if serials.is_empty() {
         Storage::create_table_in_shared_txn(write_txn, &schema)
@@ -400,7 +404,9 @@ pub(crate) fn execute_create_table_in_txn(
         // `Storage::create_table_in_shared_txn` と同じく commit 記録と表世代の bump を本体の直後に行う
         // （commit は Tx 側が 1 回だけ行う）。本体の `Err` では呼び出し側が Tx を `Failed` にし、
         // 以降の `COMMIT` は確定せず `ROLLBACK` になる（途中まで積んだ暗黙 SEQUENCE を確定させない）。復帰できるのは、
-        // 作成前に置いた有効な savepoint へ `ROLLBACK TO` した場合だけで、その書き込みごと巻き戻る。
+        // 復帰可能なエラー（`42P01` など）で、かつ作成前に置いた有効な savepoint がある場合だけで、`ROLLBACK TO` が
+        // その書き込みごと巻き戻す。ストレージエラー等の `XX000`（`SessionTransaction::fail_for`）は共有 write txn を
+        // 破棄して復帰不可にするため、savepoint があっても `ROLLBACK` しか受け付けない。
         crate::catalog::sequence::create_table_with_implicit_sequences_in_txn(
             storage.sequence_allocator(),
             write_txn,

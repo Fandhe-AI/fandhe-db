@@ -1343,9 +1343,10 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   を共有 write txn で呼ぶ。暗黙 SEQUENCE の定義・所有者・既定値・既定権限 ACL は表と同じ txn に積まれ、COMMIT で一括確定し、
   ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
   作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE の
-  定義も維持され、永続の状態行だけが savepoint 時点へ戻る（メモリ上のカーソルは戻らず、払い出した値も戻らない）。
+  定義も維持され、永続の状態行だけが savepoint 時点へ戻る（メモリ上のカーソルは戻らず、払い出した値も戻らない。`sql80_txn_serial_columns.rs` で確認）。
   本体が途中で失敗した場合（暗黙 SEQUENCE を積んだ後の外部キー参照先の不在など）は Tx が `Failed` になり `COMMIT` は確定しない。
-  作成前に置いた有効な savepoint があれば `ROLLBACK TO` で途中までの書き込みごと戻して続けられる
+  作成前に置いた有効な savepoint があり、エラーが復帰可能（`42P01` など）なら `ROLLBACK TO` で途中までの書き込みごと戻して
+  続けられる。ストレージエラー等の `XX000` は共有 write txn を破棄して復帰不可にする（`ROLLBACK` のみ）
   `commit_log::note_ddl` と表世代の bump は本体の直後に行い、commit は Tx 側が 1 回だけ行う
 - 再利用 ID: 暗黙 SEQUENCE の内部 ID の払い出しは `create_sequence_in_txn_evicting` を通り、その ID のメモリ上のカーソルを
   全テナント分捨てて世代を進める（#3315）。ROLLBACK・`ROLLBACK TO`・接続断・期限切れ・commit 失敗の後に内部 ID のカウンタが
@@ -1354,6 +1355,9 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   同じ名前で作り直すと START から始まる。
   巻き戻した作成は名前を占有し続けず、再作成では通常の命名規則が働く（`choose_implicit_sequence_name_in_txn` が残存する
   同名の関係を検査するため、先に `s_id_seq` があれば衝突番号が付く）
+- 中断: 暗黙 SEQUENCE の作成は列ごと・名前候補ごとに中断確認点（`interrupt::check_reason`）を持ち、Tx の持続時間上限・
+  `statement_timeout` に当たると `CatalogError::Interrupted` で文を打ち切る（`57014`。Tx の上限なら `54000`）。writer を保持したまま
+  長く作り続けない
 - `IF NOT EXISTS` で既存名のときは何も作らず、DDL の印も立てない
 - 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
   受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表（#3533）
