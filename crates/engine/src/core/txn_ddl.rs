@@ -375,7 +375,7 @@ impl EngineCore {
                         ));
                     }
                     crate::sql::ddl::precheck_create_table_in_txn(
-                        &self.storage,
+                        write_txn,
                         stmt,
                         &self.schema_limits,
                     )?;
@@ -387,7 +387,6 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, &stmt.table_name);
                 let outcome = crate::sql::ddl::execute_create_table_in_txn(
-                    &self.storage,
                     write_txn,
                     stmt,
                     &self.schema_limits,

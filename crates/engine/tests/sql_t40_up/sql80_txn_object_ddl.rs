@@ -804,3 +804,288 @@ fn create_type_validation_failure_does_not_hold_the_writer() {
     auto_ok(&core, "alice", "CREATE SEQUENCE after_bad");
     rollback(&core, &mut session, &mut txn);
 }
+// ---------------------------------------------------------------------------
+// 同じ Tx で作った ENUM 型を CREATE TABLE の列型に使う（Issue #3547・SQL-80）
+// ---------------------------------------------------------------------------
+
+const MOOD_TABLE: &str = "CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood DEFAULT 'ok', ms mood[4])";
+
+/// `tm` の全行を id 昇順の Debug 文字列で返す（ENUM・ENUM 配列の値の読み戻し確認用）。
+fn tm_rows(core: &EngineCore) -> Vec<String> {
+    let r = core
+        .execute_sql(&ctx("alice"), "SELECT id, m, ms FROM tm LIMIT 1000")
+        .expect("select tm");
+    let mut rows: Vec<(u64, String)> = r
+        .rows
+        .iter()
+        .map(|row| {
+            let id = match row.cells[0] {
+                Cell::SignedInteger(v) => v as u64,
+                Cell::Integer(v) => v,
+                ref o => panic!("id cell {o:?}"),
+            };
+            (id, format!("{:?} {:?}", row.cells[1], row.cells[2]))
+        })
+        .collect();
+    rows.sort();
+    rows.into_iter().map(|(_, s)| s).collect()
+}
+
+#[test]
+fn enum_type_created_in_the_same_txn_is_usable_in_create_table() {
+    let (core, _g) = new_core("sql3547-use");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id, m, ms) VALUES (1, 'happy', '{sad,ok}') USING OPERATION_ID 'op-3547-1'",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id) VALUES (2) USING OPERATION_ID 'op-3547-2'",
+    );
+    commit(&core, &mut session, &mut txn);
+
+    let rows = tm_rows(&core);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0].contains("happy") && rows[0].contains("sad"),
+        "{rows:?}"
+    );
+    assert!(rows[1].contains("ok"), "DEFAULT 'ok' が入る: {rows:?}");
+    // 列型が確定済みの ENUM 型であること（語彙外ラベルは 22P02）。
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO tm (id, m) VALUES (3, 'nope') USING OPERATION_ID 'op-3547-3'"
+        ),
+        "22P02"
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO tm (id, ms) VALUES (4, '{nope}') USING OPERATION_ID 'op-3547-4'"
+        ),
+        "22P02"
+    );
+    // 依存列が確定したので DROP TYPE は拒否される。
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "2BP01");
+}
+
+#[test]
+fn enum_array_without_length_in_the_same_txn_is_usable() {
+    let (core, _g) = new_core("sql3547-array");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, ms mood[])",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO tm (id, ms) VALUES (1, '{happy}') USING OPERATION_ID 'op-3547-a1'",
+    );
+}
+
+#[test]
+fn rollback_leaves_neither_the_enum_type_nor_the_table() {
+    let (core, _g) = new_core("sql3547-rollback");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id) VALUES (1) USING OPERATION_ID 'op-3547-r1'",
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT id FROM tm LIMIT 1"),
+        "42P01"
+    );
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "42704");
+    // 残骸が無いので同名の型を作り直せる。
+    auto_ok(&core, "alice", "CREATE TYPE mood AS ENUM ('x')");
+}
+
+#[test]
+fn enum_type_dropped_in_the_same_txn_cannot_be_used_by_create_table() {
+    let (core, _g) = new_core("sql3547-dropped");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE m3 AS ENUM ('a')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE m3");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE t3 (id BIGINT PRIMARY KEY, m m3)"
+        ),
+        "42704"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+#[test]
+fn drop_type_after_a_dependent_create_table_in_the_same_txn_is_rejected() {
+    let (core, _g) = new_core("sql3547-dep");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TYPE mood"),
+        "2BP01"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+#[test]
+fn uncommitted_enum_type_is_invisible_to_other_sessions_create_table() {
+    let (core, _g) = new_core("sql3547-other");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    // 別セッション（別テナント）は確定済みカタログで解決するため、確定前の型は見えない。
+    assert_eq!(
+        auto_code(
+            &core,
+            "bob",
+            "CREATE TABLE tb (id BIGINT PRIMARY KEY, m mood)"
+        ),
+        "42704"
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(
+        auto_code(
+            &core,
+            "bob",
+            "CREATE TABLE tb (id BIGINT PRIMARY KEY, m mood)"
+        ),
+        "42704"
+    );
+}
+
+#[test]
+fn savepoint_rollback_then_enum_array_table_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-savepoint");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE gone (id BIGINT PRIMARY KEY, m mood)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, ms mood[4])",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO tm (id, ms) VALUES (1, '{a}') USING OPERATION_ID 'op-3547-s1'",
+    );
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT id FROM gone LIMIT 1"),
+        "42P01"
+    );
+}
+
+/// SCHEMA 配下の型・表の形は #3547 で変えない（受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
+    let (core, _g) = new_core("sql3547-schema");
+    auto_ok(&core, "alice", "CREATE SCHEMA s");
+    auto_ok(&core, "alice", "CREATE TYPE s.mood AS ENUM ('a')");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE tp (id BIGINT PRIMARY KEY, m s.mood)"
+        ),
+        "42501"
+    );
+    rollback(&core, &mut session, &mut txn);
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE s.ts (id BIGINT PRIMARY KEY)"
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}

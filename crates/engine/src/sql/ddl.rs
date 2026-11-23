@@ -123,6 +123,34 @@ pub(crate) fn build_table_schema(
     validated: &ValidatedCreateTable,
     limits: &SchemaLimits,
 ) -> Result<TableSchema, SqlSurfaceError> {
+    build_table_schema_with(storage.map(EnumTypeSource::Committed), validated, limits)
+}
+
+/// ENUM 型の解決元（Issue #3547・SQL-80）。autocommit・CTAS・要素つき `CREATE SCHEMA` は
+/// 確定済みカタログ（`Committed`）、共有 write txn（明示・暗黙 Tx）の `CREATE TABLE` は同じ Tx で
+/// 作った型・`DROP` した型を見誤らないよう write txn（`WriteTxn`）から引く。
+#[derive(Clone, Copy)]
+pub(crate) enum EnumTypeSource<'a> {
+    Committed(&'a Storage),
+    WriteTxn(&'a redb::WriteTransaction),
+}
+
+impl EnumTypeSource<'_> {
+    /// 型名で ENUM 定義を引く。どちらの解決元でも先にキー検証を行い、エラー型を揃える。
+    fn get(&self, name: &str) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, CatalogError> {
+        match self {
+            Self::Committed(storage) => storage.get_enum_type(name),
+            Self::WriteTxn(write_txn) => Storage::get_enum_type_in_shared_txn(write_txn, name),
+        }
+    }
+}
+
+/// [`build_table_schema`] の本体。`storage` が `None` なら一時表（永続カタログを参照しない）。
+pub(crate) fn build_table_schema_with(
+    storage: Option<EnumTypeSource<'_>>,
+    validated: &ValidatedCreateTable,
+    limits: &SchemaLimits,
+) -> Result<TableSchema, SqlSurfaceError> {
     // 起動時設定 `--max-table-columns`（Issue #1548）。構文段の上限（ハード上限）は
     // 変えず、定義が増えるここでだけ設定値と比較する（decode 経路には入れない）。
     // カタログを参照しない判定のため存在オラクルにならず、storage 呼び出しより前に
@@ -136,9 +164,9 @@ pub(crate) fn build_table_schema(
     // DDL 権限ゲート（`core.rs` の `require_ddl_permission`）の後のここでのみ行い、
     // 未登録は `ADD COLUMN` と同じ `42704`（Issue #2306）。解決から `create_table` までの間に
     // `DROP TYPE` が割り込んだ場合も `create_table` 側の `TypeNotFound` を `42704` へ写す。
-    if let Some(storage) = storage {
+    if let Some(source) = storage {
         for alias in &validated.alias_type_names {
-            reject_alias_enum_collision(storage, alias)?;
+            reject_alias_enum_collision_with(source, alias)?;
         }
     }
     let mut columns = validated.columns.clone();
@@ -157,14 +185,14 @@ pub(crate) fn build_table_schema(
             }
         }
         if let ColumnType::Enum(def) = &column.ty {
-            column.ty = ColumnType::Enum(resolve_enum_type(
+            column.ty = ColumnType::Enum(resolve_enum_type_with(
                 require_enum_storage(storage)?,
                 def.name(),
             )?);
         } else if let ColumnType::Array(array_ty) = &column.ty {
             // `<enum>[]` 列（Issue #1357）も同様に登録済みの語彙へ差し替える。
             if let Some(def) = array_ty.enum_def() {
-                let resolved = resolve_enum_type(require_enum_storage(storage)?, def.name())?;
+                let resolved = resolve_enum_type_with(require_enum_storage(storage)?, def.name())?;
                 let array = crate::catalog::ArrayType::new_enum(resolved, array_ty.max_len())
                     .and_then(|a| a.with_ndims(array_ty.ndims()))
                     .map_err(|e| {
@@ -288,7 +316,9 @@ pub(crate) fn build_table_schema(
 
 /// ENUM 解決に使う永続ストレージ。一時表の定義（`storage` なし）に ENUM が残っていた場合は
 /// `0A000`（一時表は永続カタログの型依存を追跡できないため。fail-closed）。
-fn require_enum_storage(storage: Option<&Storage>) -> Result<&Storage, SqlSurfaceError> {
+fn require_enum_storage(
+    storage: Option<EnumTypeSource<'_>>,
+) -> Result<EnumTypeSource<'_>, SqlSurfaceError> {
     storage.ok_or_else(|| {
         SqlSurfaceError::feature_not_supported("ENUM columns are not supported in temporary tables")
     })
@@ -359,12 +389,14 @@ pub(crate) fn execute_create_table(
 /// 呼び出し元は DDL を積んだ印（`mark_ddl_started`）を立てる前に呼び、拒否された Tx を `ROLLBACK TO` で
 /// 戻せるままにする（Issue #3313）。検査を通った表スキーマを返す。
 pub(crate) fn precheck_create_table_in_txn(
-    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
     limits: &SchemaLimits,
 ) -> Result<TableSchema, SqlSurfaceError> {
     crate::sql::schema_dependency::check_create_table(validated)?;
-    let schema = build_table_schema(Some(storage), validated, limits)?;
+    // ENUM 型は共有 write txn から解決する（同じ Tx で作った型を使える。Issue #3547）。
+    let schema =
+        build_table_schema_with(Some(EnumTypeSource::WriteTxn(write_txn)), validated, limits)?;
     if !implicit_sequences_in_column_order(&schema, validated)?.is_empty() {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "SERIAL and IDENTITY columns are not supported in CREATE TABLE inside a transaction block",
@@ -379,7 +411,6 @@ pub(crate) fn precheck_create_table_in_txn(
 /// 採番状態（メモリ上のカーソル）が ROLLBACK で戻らず、再利用される内部 ID と食い違いうるため `0A000`
 /// （何も作らない。fail-closed）。
 pub(crate) fn execute_create_table_in_txn(
-    storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
     limits: &SchemaLimits,
@@ -393,7 +424,7 @@ pub(crate) fn execute_create_table_in_txn(
     {
         return Ok(CreateTableOutcome {});
     }
-    let schema = precheck_create_table_in_txn(storage, validated, limits)?;
+    let schema = precheck_create_table_in_txn(write_txn, validated, limits)?;
     match Storage::create_table_in_shared_txn(write_txn, &schema) {
         Err(CatalogError::TableAlreadyExists(_)) if validated.if_not_exists => {
             Ok(CreateTableOutcome {})
@@ -2718,7 +2749,15 @@ pub(crate) fn reject_alias_enum_collision(
     storage: &Storage,
     alias: &str,
 ) -> Result<(), SqlSurfaceError> {
-    match storage.get_enum_type(alias) {
+    reject_alias_enum_collision_with(EnumTypeSource::Committed(storage), alias)
+}
+
+/// [`reject_alias_enum_collision`] の解決元指定版（Tx 内 `CREATE TABLE` は write txn を渡す）。
+fn reject_alias_enum_collision_with(
+    source: EnumTypeSource<'_>,
+    alias: &str,
+) -> Result<(), SqlSurfaceError> {
+    match source.get(alias) {
         Ok(_) => Err(SqlSurfaceError::UnsupportedSyntax {
             detail: format!("type name {alias} collides with an existing enum type"),
         }),
@@ -2731,7 +2770,15 @@ fn resolve_enum_type(
     storage: &Storage,
     name: &str,
 ) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, SqlSurfaceError> {
-    storage.get_enum_type(name).map_err(|e| match e {
+    resolve_enum_type_with(EnumTypeSource::Committed(storage), name)
+}
+
+/// [`resolve_enum_type`] の解決元指定版。
+fn resolve_enum_type_with(
+    source: EnumTypeSource<'_>,
+    name: &str,
+) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, SqlSurfaceError> {
+    source.get(name).map_err(|e| match e {
         CatalogError::TypeNotFound(_) => SqlSurfaceError::UndefinedType {
             name: name.to_string(),
         },

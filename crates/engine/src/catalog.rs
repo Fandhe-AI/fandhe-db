@@ -16983,6 +16983,17 @@ impl Storage {
         Ok(Arc::new(decode_enum_type_def(name, guard.value())?))
     }
 
+    /// 共有 write txn（明示・暗黙 Tx）から ENUM 型を引く（Issue #3547・SQL-80）。Tx 内 `CREATE TABLE` の
+    /// 列型解決が、同じ Tx で作った型・`DROP` した型を確定済みカタログ越しに見誤らないために使う。
+    /// 検証順・エラー型は [`Self::get_enum_type`] と同じ（キー検証 → 引き）。
+    pub(crate) fn get_enum_type_in_shared_txn(
+        write_txn: &redb::WriteTransaction,
+        name: &str,
+    ) -> Result<Arc<EnumTypeDef>> {
+        validate_relation_key(name)?;
+        get_enum_type_in_write_txn(write_txn, name)
+    }
+
     /// `ALTER TYPE <name> ADD VALUE '<label>'` 相当（TABLE-14・TASK-198）。既存
     /// ラベルの末尾へ 1 個だけ追記する。並べ替え・`BEFORE`/`AFTER` 指定・
     /// 削除・改名はいずれも提供しない（Issue #890 D4。既存行はラベル文字列を
