@@ -732,7 +732,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   [RESTRICT|CASCADE]`（永続表のみ）・`ALTER TABLE` の `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・
   `SET/DROP DEFAULT` とそれらの複数アクション・`CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX`
 - DDL 後の文（暫定の許可リスト。受け皿は #3533。#3311 の残り）: 受理するのは DDL・Tx 制御・`SET`/`SHOW`・`INSERT`
-  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`UPDATE`・`DELETE`・`TRUNCATE`（#3546。単一行・述語形・`RETURNING`）・
+  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`UPDATE`・`DELETE`（#3546。単一行・述語形・`RETURNING`）・`TRUNCATE`（#3546）・
   `SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
   （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。表・索引を DROP した後は DDL 以外を `0A000` にする（受け皿は #3549）。
   それ以外（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新〔受け皿は #3533〕、

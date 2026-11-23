@@ -851,6 +851,32 @@ fn update_delete_truncate_after_create_table_and_index() {
 }
 
 #[test]
+fn truncate_in_same_txn_as_create_table_keeps_table_and_clears_rows() {
+    let (core, _guard) = new_core("sql80-truncate-same-txn");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    // 同一 Tx で作った（未確定の）表へ行を入れてから TRUNCATE する。
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    // 表は残り、行だけが消える。
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        0
+    );
+    tx_ok(&core, &mut session, &mut txn, &insert(10, "after"));
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+}
+
+#[test]
 fn dml_after_ddl_never_crosses_tenants() {
     let (core, _guard) = new_core("sql80-dml-tenants");
     seed_three_tenants(&core);
