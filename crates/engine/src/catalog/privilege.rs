@@ -1028,9 +1028,8 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         "materialized view base relations mismatch".to_string(),
                     ));
                 }
-                let body_refs = crate::sql::search_path::resolved_relation_ref_names(&tokens);
-                queue.extend(body_refs);
-                queue.extend(def.base_relations);
+                // 集合一致を確認済みの本文由来の依存先を一度だけ積む（一覧との二重投入を避ける）。
+                queue.extend(body_relations);
             }
         }
         out.push((name, identity));

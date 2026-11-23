@@ -20830,7 +20830,7 @@ pub(crate) fn validate_create_view_tokens(
     // 末尾の `WITH [CASCADED | LOCAL] CHECK OPTION`（Issue #1673）を本文から剥がす。
     let (body_tokens, check_option) = split_view_check_option(rest_tokens);
     let (relations, body_sql, buffered) =
-        validate_view_body_for_storage(body_tokens, &column_aliases, true)?;
+        validate_view_body_for_storage(body_tokens, &column_aliases, true, true)?;
     // 評価後射影形（LIMIT・集計・JOIN 等）の本文は自動更新できないため、CHECK OPTION は宣言できない
     // （構文段の拒否の後に判定する。カタログは照会しない）。
     if buffered && check_option != crate::catalog::ViewCheckOption::None {
@@ -20897,12 +20897,14 @@ type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
-/// 描画した本文 SQL)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
+/// 描画した本文 SQL)`。`render` 偽（保存済み本文の読み出し検査）では構造検証と依存先抽出だけを行い、
+/// 本文 SQL の描画・往復検証・サイズ検査は省いて空文字を返す。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
 /// カタログを照会しない [`StructuralOnlyLookup`] で行う。
 fn validate_view_body_for_storage(
     body_tokens: &[Token],
     column_aliases: &[String],
     allow_lateral: bool,
+    render: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
     let (relations, body_sql, buffered) = match classify_view_body_opts(
         body_tokens,
@@ -20920,10 +20922,18 @@ fn validate_view_body_for_storage(
                     ));
                 }
             }
-            let sql = render_stored_simple_view_body(&body)?;
+            // 保存用 SQL の描画（往復検証を含む）は書き込み経路（`render` 真）でのみ行う。
+            let sql = if render {
+                render_stored_simple_view_body(&body)?
+            } else {
+                String::new()
+            };
             (vec![body.table_name], sql, false)
         }
         ViewBodyKind::Buffered { relations, .. } | ViewBodyKind::LateralDeferred { relations } => {
+            if !render {
+                return Ok((relations, String::new(), true));
+            }
             // 検証済みトークン列そのものを正規化描画して永続化する
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
             let stripped = strip_trailing_semicolons(body_tokens);
@@ -21030,7 +21040,8 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 pub(crate) fn stored_matview_body_relations(
     tokens: &[Token],
 ) -> Result<Vec<String>, SqlSurfaceError> {
-    let (mut relations, _sql, _buffered) = validate_view_body_for_storage(tokens, &[], false)?;
+    let (mut relations, _sql, _buffered) =
+        validate_view_body_for_storage(tokens, &[], false, false)?;
     relations.sort();
     relations.dedup();
     Ok(relations)
@@ -21046,7 +21057,7 @@ pub(crate) fn validate_create_materialized_view_tokens(
     let (name, if_not_exists, column_aliases, rest) = p.parse_create_materialized_view()?;
     let (body_tokens, with_data) = split_matview_data_clause(rest);
     let (mut base_relations, body_sql, _buffered) =
-        validate_view_body_for_storage(body_tokens, &column_aliases, false)?;
+        validate_view_body_for_storage(body_tokens, &column_aliases, false, true)?;
     base_relations.sort();
     base_relations.dedup();
     Ok(ValidatedCreateMaterializedView {
