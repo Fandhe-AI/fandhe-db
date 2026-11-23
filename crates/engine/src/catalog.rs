@@ -17043,10 +17043,11 @@ impl Storage {
         if !exists {
             return Err(CatalogError::TypeNotFound(name.to_string()));
         }
-        // 許可（clippy::disallowed_methods）: 存在確認済みのため表は作られず、戻り値は読み取り専用の
-        // ハンドルとしてここで閉じる（読み取り用の open は変更ログの捕捉対象外）。
-        #[allow(clippy::disallowed_methods)]
-        let table = redb::WriteTransaction::open_table(write_txn, ENUM_TYPES_TABLE)?;
+        // 存在確認済みのため表は作られない。読み取り専用ハンドル（変更系を公開しない）で開く。
+        let table = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            ENUM_TYPES_TABLE,
+        )?;
         let guard = table
             .get(name)?
             .ok_or_else(|| CatalogError::TypeNotFound(name.to_string()))?;

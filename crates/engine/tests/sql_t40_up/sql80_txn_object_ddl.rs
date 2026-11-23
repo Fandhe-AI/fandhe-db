@@ -1387,3 +1387,40 @@ fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_t
         "INSERT INTO t3547d (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-d1'",
     );
 }
+
+/// Issue #3547（codex P1）: 同じ未修飾の型名は `CREATE TABLE` の列型と `DROP TYPE` で同じ型に解決される。
+/// 確定済みの `s.mood` と `search_path = public, s` があり、同じ Tx で作った `public.mood` を列型に使った後の
+/// `DROP TYPE mood` は、`s.mood`（SCHEMA 配下の型 DDL の `0A000`）ではなく `public.mood` に解決され、
+/// 依存列があるため `2BP01` になる。
+#[test]
+fn drop_type_resolves_the_same_type_as_create_table_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-drop-type-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE public.t3547g (id BIGINT PRIMARY KEY, m mood)",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TYPE mood"),
+        "2BP01"
+    );
+    rollback(&core, &mut session, &mut txn);
+}

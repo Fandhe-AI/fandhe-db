@@ -7152,6 +7152,14 @@ impl EngineCore {
         }
     }
 
+    /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型と `DROP TYPE`。`CREATE TABLE AS` は除く）。
+    /// 同じ未修飾名を文ごとに別の型へ解決しないよう、両者は同じ読み取り元にそろえる（Issue #3547）。
+    fn uses_writer_type_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
+        (crate::sql::allowlist::is_create_table_statement(tokens)
+            && !crate::sql::allowlist::is_create_table_as_statement(tokens))
+            || crate::sql::allowlist::is_drop_type_statement(tokens)
+    }
+
     /// 明示 Tx の共有 write txn が未修飾名の解決の読み取り源になるか（`CREATE TABLE` で、Tx が DDL・書き込みで
     /// writer の内容を確定済みカタログと食い違わせているときだけ `Writer`。Issue #3547）。
     fn writer_path_src<'t>(
@@ -7159,9 +7167,8 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !crate::sql::allowlist::is_create_table_statement(&prepared.tokens)
             // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
-            || crate::sql::allowlist::is_create_table_as_statement(&prepared.tokens)
+            || !Self::uses_writer_type_resolution(&prepared.tokens)
             // SCHEMA DDL 後は確定済みカタログで解決し、既存の実行ゲート（`0A000`）に到達させる（Issue #3547）。
             || txn.ddl_schema_changed()
         {
@@ -11331,9 +11338,8 @@ impl EngineCore {
                             }
                             // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
                             crate::sql::transaction::TxnReadSource::Writer(w)
-                                if crate::sql::allowlist::is_create_table_statement(&tokens)
+                                if Self::uses_writer_type_resolution(&tokens)
                                     // `CREATE TABLE AS` の内側 SELECT は確定済みカタログで解決する（`writer_path_src` と同条件）。
-                                    && !crate::sql::allowlist::is_create_table_as_statement(&tokens)
                                     // SCHEMA DDL 後は共有 write txn に旧名が無く解決が回帰するため、確定済みカタログで解決して
                                     // 既存の実行ゲート（`0A000`）に到達させる（`writer_path_src` と同条件）。
                                     && !txn.ddl_schema_changed() =>
