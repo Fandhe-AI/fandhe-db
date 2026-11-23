@@ -19,7 +19,7 @@
 //! 既存データの不変: 2 表は最初の DDL まで作らない（遅延作成）。表・行が無ければ 0 と読む。読み取りの
 //! 失敗は `Err` で返し、呼び出し側は「変化なし」に倒さず前提の崩れとして閉じる（fail-closed）。
 
-use redb::{ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition, TableHandle};
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use crate::storage::read_source::ReadSource;
@@ -61,19 +61,22 @@ pub(crate) fn stamp_relation_revision_in_txn(
     Ok(revision)
 }
 
-/// `key` の版の行を消す（`DROP`・改名の旧キー。表が無ければ何もしない）。
+/// `key` の版の行を消す（`DROP`・改名の旧キー。表が無ければ作らず何もしない）。
 pub(crate) fn remove_relation_revision_in_txn(
     write_txn: &redb::WriteTransaction,
     key: &str,
 ) -> Result<()> {
-    match write_txn.open_table_logged(RELATION_REVISION_TABLE) {
-        Ok(mut table) => {
-            table.remove(key)?;
-            Ok(())
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(()),
-        Err(e) => Err(e.into()),
+    // 表が無い（導入前の DB の最初の DROP 等）ときに `open_table_logged` が空の表を作って永続化しないよう、
+    // 存在を確認してから記録付きハンドルを開く。
+    let exists = write_txn
+        .list_tables()?
+        .any(|h| h.name() == RELATION_REVISION_TABLE.name());
+    if !exists {
+        return Ok(());
     }
+    let mut table = write_txn.open_table_logged(RELATION_REVISION_TABLE)?;
+    table.remove(key)?;
+    Ok(())
 }
 
 /// `key` の版を読む。表・行が無ければ 0（導入前の relation）。読み取りの失敗は `Err`。

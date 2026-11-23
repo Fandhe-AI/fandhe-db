@@ -296,3 +296,29 @@ fn fingerprint_detects_aba() {
     s.alter_table_drop_not_null("t", "a").expect("drop");
     assert_ne!(f1, fp(&s));
 }
+
+/// 版の表が無い DB（導入前）での `remove_relation_revision_in_txn` は空の表を作って永続化しない（Issue #3581）。
+#[test]
+fn remove_does_not_create_revision_table() {
+    let (_g, s) = open("relrev-remove-noop");
+    let w = s.db().begin_write().expect("write");
+    remove_relation_revision_in_txn(&w, "nope").expect("remove");
+    w.commit().expect("commit");
+    let rt = s.db().begin_read().expect("read");
+    assert!(matches!(
+        redb::ReadTransaction::open_table(&rt, RELATION_REVISION_TABLE),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+}
+
+/// 指紋は実表の定義バイト列を含む（Issue #3581 D4）。
+#[test]
+fn fingerprint_includes_table_definition() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    let (_g, s) = open("relrev-fp-tabledef");
+    s.create_table(&t_schema("t")).expect("table");
+    let rt = s.db().begin_read().expect("read");
+    let fp = relation_definition_fingerprint_in_txn(&rt, &["t".to_string()]).expect("fp");
+    assert_eq!(fp.len(), 1);
+    assert_eq!(fp[0].table_definition, table_bytes(&s, "t"));
+}

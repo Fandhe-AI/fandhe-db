@@ -935,33 +935,84 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
     Ok(out)
 }
 
+/// 持ち越しカーソルの定義の再検査が比べる指紋の 1 relation ぶん。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct RelationFingerprintEntry {
+    /// relation のキー。
+    pub(crate) name: String,
+    /// 同一性。matview の定義は `populated` を落とした形に正規化する（`REFRESH ... WITH NO DATA` は
+    /// 行の内容の変化であり定義の変化ではないため、指紋を変えない）。
+    pub(crate) identity: RelationIdentity,
+    /// 実表の定義（`CATALOG_TABLE` の格納バイト列）。実表以外は空。同じ版のままの定義差も検知する。
+    pub(crate) table_definition: Vec<u8>,
+    /// 定義の版（導入前は 0）。
+    pub(crate) revision: u64,
+}
+
+/// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
+/// 読めない定義は破損として `Err`（fail-closed）。
+fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut def = super::materialized::decode_materialized_view_def(name, bytes)?;
+    def.populated = false;
+    super::materialized::encode_materialized_view_def(&def)
+}
+
+/// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。
+fn table_definition_bytes_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<Option<Vec<u8>>> {
+    match src.open_table(super::CATALOG_TABLE) {
+        Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// 持ち越しカーソルの定義の再検査（#3340。設計記録 `docs/design/sql-cursor-with-hold.md` の D4・Issue #3581）が
 /// 宣言時と照合時に取り比べる指紋。[`relation_identity_closure_in_txn`] の同一性に、relation ごとの
-/// 「定義の版」（[`super::relation_revision`]）を添える。版は定義を書き換える DDL でだけ進むので、定義を
-/// 置き換えて元へ戻した（同一性のバイト列が宣言時と一致する）場合も食い違う。導入前の relation は版 0。
-/// 版 1 つぶんの保持量（[`super::relation_revision::RELATION_REVISION_RETAINED_BYTES`]）も
-/// [`MAX_IDENTITY_BYTES`] の課金に含め、超過・版の読み取りの失敗は `Err`（fail-closed）で返す。
-/// 結線先の `WITH HOLD` の held 登録簿は #3340 で実装する（本関数はその前提の部品）。
+/// 「定義の版」（[`super::relation_revision`]）と実表の定義バイト列を添える。版は定義を書き換える DDL で
+/// だけ進むので、定義を置き換えて元へ戻した場合も食い違う。導入前の relation は版 0。matview の `populated`
+/// は落として比べる（既存 portal の同一性判定 [`relation_identity_in_txn`] は変えない）。
+/// 版・実表定義・matview 定義のバイト数も [`MAX_IDENTITY_BYTES`] の課金に含め、超過・読み取りの失敗は
+/// `Err`（fail-closed）で返す。結線先の `WITH HOLD` の held 登録簿は #3340 で実装する（本関数はその前提の部品）。
 #[allow(dead_code)]
 pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
     src: &R,
     roots: &[String],
-) -> Result<Vec<(String, RelationIdentity, u64)>> {
+) -> Result<Vec<RelationFingerprintEntry>> {
     let identities = relation_identity_closure_in_txn(src, roots)?;
-    let mut total_bytes = identities.iter().fold(0usize, |acc, (_, id)| {
-        acc.saturating_add(id.retained_bytes())
-    });
+    let mut total_bytes = 0usize;
     let mut out = Vec::with_capacity(identities.len());
     for (name, identity) in identities {
-        total_bytes =
-            total_bytes.saturating_add(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
+        let identity = match identity {
+            RelationIdentity::MaterializedView(b) => {
+                RelationIdentity::MaterializedView(normalize_materialized_definition(&name, &b)?)
+            }
+            other => other,
+        };
+        let table_definition = match identity {
+            RelationIdentity::Table => {
+                table_definition_bytes_in_txn(src, &name)?.ok_or_else(|| {
+                    CatalogError::CorruptSchema("table vanished within snapshot".to_string())
+                })?
+            }
+            _ => Vec::new(),
+        };
+        total_bytes = total_bytes
+            .saturating_add(identity.retained_bytes())
+            .saturating_add(table_definition.len())
+            .saturating_add(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
         if total_bytes > MAX_IDENTITY_BYTES {
             return Err(CatalogError::ViewLimitExceeded(
                 "referenced relation definitions are too large".to_string(),
             ));
         }
         let revision = super::relation_revision::relation_revision_in_txn(src, &name)?;
-        out.push((name, identity, revision));
+        out.push(RelationFingerprintEntry {
+            name,
+            identity,
+            table_definition,
+            revision,
+        });
     }
     Ok(out)
 }

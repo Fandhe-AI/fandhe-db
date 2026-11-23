@@ -417,7 +417,7 @@ fn validate_def_shape(def: &MaterializedViewDef) -> Result<()> {
 }
 
 /// [`MaterializedViewDef`] の blob 化。名前はキーが持つため含めない。
-fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<Vec<u8>> {
+pub(crate) fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<Vec<u8>> {
     validate_def_shape(def)?;
     let schema_blob = encode_schema(&TableSchema::new(def.name.clone(), def.columns.clone()))?;
     if schema_blob.len() > MAX_SCHEMA_BLOB_BYTES {
