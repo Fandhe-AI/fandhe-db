@@ -2,8 +2,9 @@
 //! Issue #3553。設計記録: `docs/design/explicit-transaction.md`・`docs/design/sequence-namespace-and-ledger.md`）の
 //! 結合テスト。
 //!
-//! 暗黙 SEQUENCE は表と同じ共有 write txn に積まれ、COMMIT で一括確定し、ROLLBACK・`ROLLBACK TO` では
-//! 表も SEQUENCE も残らない。払い出し済みの内部 ID のメモリ上のカーソルは払い出し時に捨てられる（#3315）ため、
+//! 暗黙 SEQUENCE は表と同じ共有 write txn に積まれ、COMMIT で一括確定し、ROLLBACK では表も SEQUENCE も残らない。
+//! `ROLLBACK TO` で消えるのは表の作成前の savepoint へ戻した場合だけで、作成後の savepoint へ戻した場合は
+//! 表も暗黙 SEQUENCE も維持される。払い出し済みの内部 ID のメモリ上のカーソルは払い出し時に捨てられる（#3315）ため、
 //! 再利用された ID が古いカーソルを引き継がない。COMMIT 前に払い出した値は ROLLBACK で戻らないが、SEQUENCE
 //! 自体が消えるため作り直すと START から始まる（PostgreSQL と同じ）。`sql80_txn_table_ddl.rs` と同じ流儀。
 
@@ -256,6 +257,74 @@ fn rollback_to_savepoint_discards_the_implicit_sequence() {
     tx_ok(&core, &mut session, &mut txn, &ins_s("c"));
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "42P01"
+    );
+}
+
+#[test]
+fn rollback_to_savepoint_taken_after_create_keeps_table_and_sequence() {
+    let (core, _g) = new_core("sql3553-savepoint-after");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    // 表も暗黙 SEQUENCE も維持され、採番状態は戻らない（非トランザクショナル）。
+    tx_ok(&core, &mut session, &mut txn, &ins_s("b"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![2]);
+    // 暗黙 SEQUENCE は表が所有して残っている（単独の DROP は依存で `2BP01`）。
+    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE s_id_seq"), "2BP01");
+}
+
+#[test]
+fn recreate_after_rollback_still_avoids_names_taken_by_other_relations() {
+    let (core, _g) = new_core("sql3553-recreate-collision");
+    auto_ok(&core, "alice", "CREATE SEQUENCE s_id_seq");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // 巻き戻した作成は名前を占有しない。再作成では通常の命名規則が働き、先にある `s_id_seq` を避ける。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "2BP01",
+        "the implicit sequence is named with a collision number and owned by the table"
+    );
+    auto_ok(&core, "alice", "DROP SEQUENCE s_id_seq");
+}
+
+#[test]
+fn failure_after_implicit_sequence_is_written_leaves_nothing() {
+    let (core, _g) = new_core("sql3553-midway-failure");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    // 暗黙 SEQUENCE を積んだ後、表の作成（外部キーの参照先の解決）で失敗する。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE s (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)"
+        ),
+        "42P01"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(auto_code(&core, "alice", "SELECT id FROM s"), "42P01");
+    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE s_id_seq"), "42P01");
+    // 孤児 SEQUENCE が名前を占有していない。
+    auto_ok(&core, "alice", CREATE_S);
     assert_eq!(
         auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
         "42P01"

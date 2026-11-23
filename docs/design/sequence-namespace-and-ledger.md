@@ -477,7 +477,7 @@ INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[mi
 
 - 暗黙 SEQUENCE は表と同じ共有 write txn に積む（`create_table_with_implicit_sequences_in_txn`）。メモリ上の採番値は D4 のとおり
   非トランザクション性のままで、採番のたびに状態行を同じ txn へ書く。状態行・定義・既定値は COMMIT で表と一緒に確定し、
-  ROLLBACK・`ROLLBACK TO` では内部 ID のカウンタごと戻る
+  ROLLBACK では内部 ID のカウンタごと戻る（`ROLLBACK TO` は表の作成前の savepoint へ戻した場合だけ。作成後の savepoint では表も維持される）
 - ROLLBACK 後に残るメモリ上のカーソルは、次の払い出しで捨てられる孤児だけ（`create_sequence_in_txn_evicting`。#3315）。再利用 ID が古い
   カーソル・セッションの `currval`・`lastval` を引き継がない
 - COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。SEQUENCE ごと消えるため、作り直すと START から始まる

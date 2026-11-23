@@ -1341,17 +1341,21 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   Tx は失敗状態になっても savepoint まで `ROLLBACK TO` で戻せる（PostgreSQL と同じく Tx 自体は中断される）
 - 本体: `execute_create_table_in_txn` が、宣言があれば `catalog::sequence::create_table_with_implicit_sequences_in_txn`
   を共有 write txn で呼ぶ。暗黙 SEQUENCE の定義・所有者・既定値・既定権限 ACL は表と同じ txn に積まれ、COMMIT で一括確定し、
-  ROLLBACK・`ROLLBACK TO` では何も残らない。`commit_log::note_ddl` と表世代の bump は本体の直後に行い、commit は Tx 側が 1 回だけ行う
+  ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
+  作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE も維持される。
+  `commit_log::note_ddl` と表世代の bump は本体の直後に行い、commit は Tx 側が 1 回だけ行う
 - 再利用 ID: 暗黙 SEQUENCE の内部 ID の払い出しは `create_sequence_in_txn_evicting` を通り、その ID のメモリ上のカーソルを
   全テナント分捨てて世代を進める（#3315）。ROLLBACK・`ROLLBACK TO`・接続断・期限切れ・commit 失敗の後に内部 ID のカウンタが
   戻って ID が再利用されても、古いカーソルとセッションの `currval`・`lastval` を引き継がない
 - COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。ただし SEQUENCE の定義ごと消えるため、
-  同じ名前で作り直すと START から始まり、名前も `<table>_<col>_seq`（衝突番号なし）になる
+  同じ名前で作り直すと START から始まる。
+  巻き戻した作成は名前を占有し続けず、再作成では通常の命名規則が働く（`choose_implicit_sequence_name_in_txn` が残存する
+  同名の関係を検査するため、先に `s_id_seq` があれば衝突番号が付く）
 - `IF NOT EXISTS` で既存名のときは何も作らず、DDL の印も立てない
 - 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
   受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表（#3533）
-- テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
-  再オープン後の継続）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
+- テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`〔作成前後の savepoint〕・暗黙 SEQUENCE 作成後の表の作成失敗・再作成時の命名・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
+  再オープン後の継続）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
 - PostgreSQL 17 との照合: 主要シナリオ（COMMIT 後の採番、ROLLBACK 後の `42P01`、作り直し後の採番、`ROLLBACK TO`、`IF NOT EXISTS`、
   IDENTITY ALWAYS の明示値 `428C9`、不正オプション `22023`）を実機で確認し、SQLSTATE と値が一致した
 
