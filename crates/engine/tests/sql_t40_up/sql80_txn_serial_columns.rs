@@ -307,36 +307,37 @@ fn recreate_after_rollback_still_avoids_names_taken_by_other_relations() {
 fn failure_after_implicit_sequence_is_written_leaves_nothing() {
     let (core, _g) = new_core("sql3553-midway-failure");
     let mut session = ddl_session();
+    // 暗黙 SEQUENCE を積んだ後、表の作成（外部キーの参照先の解決）で失敗する文。
+    let bad = |t: &str| {
+        format!("CREATE TABLE {t} (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)")
+    };
+
+    // 事前の savepoint へ `ROLLBACK TO` すると、途中まで積んだ暗黙 SEQUENCE ごと戻り、Tx を続けられる。
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
-    // 暗黙 SEQUENCE を積んだ後、表の作成（外部キーの参照先の解決）で失敗する。
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE TABLE s (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)"
-        ),
-        "42P01"
-    );
+    assert_eq!(tx_code(&core, &mut session, &mut txn, &bad("s")), "42P01");
     assert_eq!(txn.status(), TransactionStatus::Failed);
-    // 暗黙 SEQUENCE を積んだ後の失敗は復帰不能: 事前の savepoint へ `ROLLBACK TO` しても戻れない
-    // （書き込み前の拒否は戻れる。`precheck_failure_allows_rollback_to_savepoint`）。
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "ROLLBACK TO sp"),
-        "25P02"
-    );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    assert_eq!(auto_code(&core, "alice", "SELECT id FROM s"), "42P01");
-    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE s_id_seq"), "42P01");
-    // 孤児 SEQUENCE が名前を占有していない。
-    auto_ok(&core, "alice", CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    // 孤児 SEQUENCE が名前を占有していないため、同じ名前で作り直せる（衝突番号が付かない）。
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
     assert_eq!(
         auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
         "42P01"
     );
+
+    // 全体 `ROLLBACK` では表も暗黙 SEQUENCE も残らない。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(tx_code(&core, &mut session, &mut txn, &bad("u")), "42P01");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(auto_code(&core, "alice", "SELECT id FROM u"), "42P01");
+    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE u_id_seq"), "42P01");
 }
 
 #[test]
