@@ -309,6 +309,7 @@ fn failure_after_implicit_sequence_is_written_leaves_nothing() {
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
     // 暗黙 SEQUENCE を積んだ後、表の作成（外部キーの参照先の解決）で失敗する。
     assert_eq!(
         tx_code(
@@ -318,6 +319,13 @@ fn failure_after_implicit_sequence_is_written_leaves_nothing() {
             "CREATE TABLE s (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)"
         ),
         "42P01"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    // 暗黙 SEQUENCE を積んだ後の失敗は復帰不能: 事前の savepoint へ `ROLLBACK TO` しても戻れない
+    // （書き込み前の拒否は戻れる。`precheck_failure_allows_rollback_to_savepoint`）。
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "ROLLBACK TO sp"),
+        "25P02"
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
@@ -409,7 +417,7 @@ fn if_not_exists_on_existing_table_is_a_noop() {
 }
 
 #[test]
-fn precheck_failure_does_not_fail_the_transaction() {
+fn precheck_failure_allows_rollback_to_savepoint() {
     let (core, _g) = new_core("sql3553-precheck");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
