@@ -52,6 +52,24 @@ fn table_names(s: &Storage) -> Vec<String> {
         .collect()
 }
 
+/// 依存先数 0 の格納値は、書き込み側（`validate_def_shape`）が作らない形の破損として読み出しでも拒否する
+/// （Issue #3574。`WITH HOLD` の定義の指紋が基底表を辿れなくなるのを防ぐ。fail-closed）。
+#[test]
+fn decode_rejects_zero_base_relations() {
+    let d = def("mv");
+    let bytes = encode_materialized_view_def(&d).expect("encode");
+    // 先頭: version(1) + populated(1) + 本文(4 + len) の後が依存先数(4) と依存先 1 件(4 + len)。
+    let count_at = 2 + 4 + d.body_sql.len();
+    let base_end = count_at + 4 + 4 + "base".len();
+    let mut zero = bytes[..count_at].to_vec();
+    zero.extend_from_slice(&0u32.to_le_bytes());
+    zero.extend_from_slice(&bytes[base_end..]);
+    assert!(matches!(
+        decode_materialized_view_def("mv", &zero),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+}
+
 #[test]
 fn def_codec_roundtrips_and_rejects_corruption() {
     let mut d = def("mv");

@@ -1003,10 +1003,15 @@ fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
             "{n} missing: {before:?}"
         );
     }
-    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
-    f.admin_run("UPDATE ca SET n = 2");
-    f.admin_run("DELETE FROM ca");
-    assert_eq!(before, held_identity(&f, "mv_out"));
+    // 行の書き込みは文ごとに、宣言時相当の指紋と一致し続けることを確かめる（空表へ戻った後だけで比べない）。
+    for sql in [
+        "INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)",
+        "UPDATE ca SET n = 2",
+        "DELETE FROM ca",
+    ] {
+        f.admin_run(sql);
+        assert_eq!(before, held_identity(&f, "mv_out"), "changed after: {sql}");
+    }
 
     f.admin_run("ALTER TABLE ca ADD COLUMN extra TEXT");
     assert_ne!(before, held_identity(&f, "mv_out"));

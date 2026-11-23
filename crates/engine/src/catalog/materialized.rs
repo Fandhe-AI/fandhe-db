@@ -457,6 +457,10 @@ pub(crate) fn decode_materialized_view_def(
     };
     let body_sql = r.string(MAX_VIEW_BODY_BYTES)?;
     let base_count = r.count(MAX_MATVIEW_BASE_RELATIONS)?;
+    // 書き込み側（validate_def_shape）は依存先が空の定義を拒否する。読み出しも揃え、依存先 0 は破損として拒否する（fail-closed）。
+    if base_count == 0 {
+        return Err(corrupt("materialized view has no base relations"));
+    }
     let mut base_relations = Vec::new();
     base_relations
         .try_reserve_exact(base_count)

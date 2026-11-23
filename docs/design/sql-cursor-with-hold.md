@@ -38,7 +38,7 @@
 | 行集合の確定 | `DECLARE` の時点で内側 SELECT を 1 回だけ実行し、参照セッション自身の `PolicyContext` で RLS を暗黙適用した行を確定する（`EngineCore::execute_cursor_in_active_txn`）。`FETCH`／`MOVE` は読み取り源に触れない |
 | 読み取り源 | `SessionTransaction::read_source` の三分岐（`BEGIN` 時点のスナップショット／共有 write txn／確定状態）。write txn から読んだ場合、行集合は自トランザクションの未 commit の変更を含む |
 | Tx 外の文 | トランザクション文脈を持たない入口では、`DECLARE` は `25P01`、`FETCH`／`MOVE`／`CLOSE` は `34000` に固定している（`core.rs` の `ParsedSql::Cursor` の分岐） |
-| relation の同一性 | `catalog::privilege::RelationIdentity`／`relation_identity_closure_in_txn`（Issue #1967）。ビュー・matview の定義のバイト列を入れ子まで辿り、表は種別だけ、不在は `Missing` で表す。portal の Bind 時に取り、Execute で照合して食い違えば `0A000`。`IdentityScope`（Issue #3574）で範囲を分け、portal は従来どおりビューだけを辿り、`HeldCursor` は matview の `base_relations` を辿って表を格納バイト列で表す |
+| relation の同一性 | `catalog::privilege::RelationIdentity`／`relation_identity_closure_in_txn`（Issue #1967）。ビュー・matview の定義のバイト列を保持し、再帰的に辿るのはビューの入れ子（`base_relation` と本文の参照名）だけで、matview は保持するが基底表までは辿らない。表は種別だけ、不在は `Missing` で表す。portal の Bind 時に取り、Execute で照合して食い違えば `0A000`。`IdentityScope`（Issue #3574）で範囲を分け、portal は従来どおりビューだけを再帰的に辿り（matview は定義を保持するが、その下は辿らない）、`HeldCursor` はビューに加えて matview の `base_relations` も再帰的に辿り、到達した表を格納バイト列で表す |
 | relation の識別 | 表・ビュー・matview はキー（裸の名前、または SCHEMA 配下の内部キー `#<schema_id>.<name>`）だけで引き、作成ごとの識別子（内部 ID）を持たない。権限の判定（`privilege_gate::read`）・ACL・所有者もキーで引く。内部 ID の採番カウンタは SCHEMA・SEQUENCE・ポリシー・関数・ロール・トリガにだけある（`SCHEMA_ID_COUNTER_TABLE`・`POLICY_ID_COUNTER_TABLE` など） |
 | 一時表とカーソル | 一時表を含む `DECLARE` は一時表の振り分けの対象外で `0A000`（[temp-table.md](temp-table.md)・[sql-cursor.md](sql-cursor.md)） |
 | 表の世代 | `catalog::TABLE_GENERATION_TABLE`（`bump_table_generation_in_txn`）。表の DDL と行の書き込みの commit ごとに、全テナント共通で進む。ビューは世代を持たず、置換・削除で進まない（`create_or_replace_view_checked`・`drop_view_in_txn`） |
@@ -202,7 +202,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     portal と共通で、超過は `54000`、matview 定義の破損は fail-closed。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
     DDL の経路だけで、行の書き込みの経路（`tenant.rs`）は触れない（行の書き込みで指紋が変わらないことは #3574 の `EngineCore`
     経由のテストで固定した。持ち越したカーソルでの E2E の固定は #3340）
-  - **作成ごとの識別子（新設を #3340 の要件にする）**: (1)・(2) は定義のバイト列を比べるため、参照先を `DROP` してから同じキー・
+  - **作成ごとの識別子（新設を #3340 の要件にする）**: 閉包が保持する定義のバイト列（ビュー・matview の定義、表の格納バイト列）は内容を比べるため、参照先を `DROP` してから同じキー・
     同じ定義で作り直すと、消失も入れ替わりも検知できない。新しい relation に同じ読み取り権限とポリシーが付いていれば、権限と
     可視性の再検査も通り、消えた relation から取った行を返し続ける。relation には作成ごとに変わる識別子がコードに無い（「現状」の
     表）ため、#3340 で次の形で新設し、指紋に含める

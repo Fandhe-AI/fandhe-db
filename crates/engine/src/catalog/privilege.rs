@@ -852,7 +852,18 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
 ) -> Result<RelationIdentity> {
-    relation_identity_scoped_in_txn(src, key, IdentityScope::Portal)
+    relation_identity_scoped_in_txn(src, key, IdentityScope::Portal, MAX_IDENTITY_BYTES)
+}
+
+/// 借用した格納値を、残りのバイト予算以内のときだけ複製する（予算超過は複製前に `ViewLimitExceeded`。
+/// 最大 2 MiB 級の値を上限判定の前に確保しない。fail-closed）。
+fn copy_within_budget(bytes: &[u8], budget: usize) -> Result<Vec<u8>> {
+    if bytes.len() > budget {
+        return Err(CatalogError::ViewLimitExceeded(
+            "referenced relation definitions are too large".to_string(),
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 /// 同一性の閉包の辿り方（Issue #3574）。閉包の本体は 1 つに保ち、範囲だけを呼び出し元ごとに切り替える。
@@ -872,6 +883,7 @@ fn relation_identity_scoped_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
     scope: IdentityScope,
+    budget: usize,
 ) -> Result<RelationIdentity> {
     if validate_relation_key(key).is_err() {
         return Ok(RelationIdentity::Missing);
@@ -879,7 +891,10 @@ fn relation_identity_scoped_in_txn<R: ReadSource>(
     match src.open_table(super::VIEWS_TABLE) {
         Ok(t) => {
             if let Some(v) = t.get(key)? {
-                return Ok(RelationIdentity::View(v.value().to_vec()));
+                return Ok(RelationIdentity::View(copy_within_budget(
+                    v.value(),
+                    budget,
+                )?));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -888,7 +903,10 @@ fn relation_identity_scoped_in_txn<R: ReadSource>(
     match src.open_table(super::materialized::MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => {
             if let Some(v) = t.get(key)? {
-                return Ok(RelationIdentity::MaterializedView(v.value().to_vec()));
+                return Ok(RelationIdentity::MaterializedView(copy_within_budget(
+                    v.value(),
+                    budget,
+                )?));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -899,7 +917,9 @@ fn relation_identity_scoped_in_txn<R: ReadSource>(
             if let Some(v) = t.get(key)? {
                 return Ok(match scope {
                     IdentityScope::Portal => RelationIdentity::Table,
-                    IdentityScope::HeldCursor => RelationIdentity::TableSchema(v.value().to_vec()),
+                    IdentityScope::HeldCursor => {
+                        RelationIdentity::TableSchema(copy_within_budget(v.value(), budget)?)
+                    }
                 });
             }
         }
@@ -960,7 +980,12 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                 "too many relations referenced".to_string(),
             ));
         }
-        let identity = relation_identity_scoped_in_txn(src, &name, scope)?;
+        let identity = relation_identity_scoped_in_txn(
+            src,
+            &name,
+            scope,
+            MAX_IDENTITY_BYTES.saturating_sub(total_bytes),
+        )?;
         // 定義のバイト列は生成中に合計を数え、上限を超えたら保持せず拒否する（fail-closed）。
         total_bytes = total_bytes.saturating_add(identity.retained_bytes());
         if total_bytes > MAX_IDENTITY_BYTES {
