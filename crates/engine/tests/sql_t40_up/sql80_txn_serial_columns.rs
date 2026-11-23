@@ -1,0 +1,455 @@
+//! 明示トランザクション内の `CREATE TABLE` の SERIAL 系・IDENTITY 列（SQL-80・TABLE-24 のポインタ、
+//! Issue #3553。設計記録: `docs/design/explicit-transaction.md`・`docs/design/sequence-namespace-and-ledger.md`）の
+//! 結合テスト。
+//!
+//! 暗黙 SEQUENCE は表と同じ共有 write txn に積まれ、COMMIT で一括確定し、ROLLBACK・`ROLLBACK TO` では
+//! 表も SEQUENCE も残らない。払い出し済みの内部 ID のメモリ上のカーソルは払い出し時に捨てられる（#3315）ため、
+//! 再利用された ID が古いカーソルを引き継がない。COMMIT 前に払い出した値は ROLLBACK で戻らないが、SEQUENCE
+//! 自体が消えるため作り直すと START から始まる（PostgreSQL と同じ）。`sql80_txn_table_ddl.rs` と同じ流儀。
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::exec::Cell;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_write_lock_wait(std::time::Duration::from_millis(150)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), session, txn, sql)
+}
+
+fn tx_ok<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> SqlOutcome {
+    tx(core, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn tx_code<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> &'static str {
+    tx(core, session, txn, sql).expect_err(sql).wire_code()
+}
+
+fn begin<'a>(core: &'a EngineCore, session: &mut SessionState, txn: &mut SessionTransaction<'a>) {
+    assert_eq!(tx_ok(core, session, txn, "BEGIN"), SqlOutcome::Begin);
+}
+
+fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql)
+}
+
+fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
+    auto(core, tenant, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
+    auto(core, tenant, sql).expect_err(sql).wire_code()
+}
+
+const CREATE_S: &str = "CREATE TABLE s (id BIGSERIAL PRIMARY KEY, body TEXT)";
+
+fn ins_s(body: &str) -> String {
+    format!("INSERT INTO s (body) VALUES ('{body}')")
+}
+
+fn int_cell(cell: Option<&Cell>) -> i64 {
+    match cell {
+        Some(Cell::SignedInteger(v)) => *v,
+        Some(Cell::Integer(v)) => i64::try_from(*v).expect("fits"),
+        other => panic!("integer cell expected, got {other:?}"),
+    }
+}
+
+/// `SELECT id FROM <table>` の `id` 列を昇順で返す。
+fn ids_of(core: &EngineCore, tenant: &str, table: &str) -> Vec<i64> {
+    let r = core
+        .execute_sql(&ctx(tenant), &format!("SELECT id FROM {table} LIMIT 1000"))
+        .unwrap_or_else(|e| panic!("select {table}: {e:?}"));
+    let mut v: Vec<i64> = r
+        .rows
+        .iter()
+        .map(|row| int_cell(row.cells.first()))
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// `SELECT id, n FROM <table>` の `n` を id 昇順で返す。
+fn column_n(core: &EngineCore, tenant: &str, table: &str) -> Vec<i64> {
+    let r = core
+        .execute_sql(
+            &ctx(tenant),
+            &format!("SELECT id, n FROM {table} LIMIT 1000"),
+        )
+        .unwrap_or_else(|e| panic!("select {table}: {e:?}"));
+    let mut rows: Vec<(i64, i64)> = r
+        .rows
+        .iter()
+        .map(|row| (int_cell(row.cells.first()), int_cell(row.cells.get(1))))
+        .collect();
+    rows.sort_unstable();
+    rows.into_iter().map(|(_, n)| n).collect()
+}
+
+#[test]
+fn serial_table_created_in_tx_keeps_numbering_after_commit() {
+    let (core, _g) = new_core("sql3553-commit");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, &ins_s("b"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1, 2]);
+    // 別セッションの autocommit が続きから採番する。
+    auto_ok(&core, "alice", &ins_s("c"));
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1, 2, 3]);
+    // 暗黙 SEQUENCE は表に依存している。
+    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE s_id_seq"), "2BP01");
+}
+
+#[test]
+fn serial_and_identity_column_kinds_are_accepted() {
+    let (core, _g) = new_core("sql3553-kinds");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    for sql in [
+        "CREATE TABLE k1 (id BIGINT PRIMARY KEY, n SMALLSERIAL)",
+        "CREATE TABLE k2 (id BIGINT PRIMARY KEY, n SERIAL)",
+        "CREATE TABLE k3 (id BIGINT PRIMARY KEY, n INTEGER GENERATED ALWAYS AS IDENTITY)",
+        "CREATE TABLE k4 (id BIGINT PRIMARY KEY, n BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 100 INCREMENT BY 10))",
+    ] {
+        tx_ok(&core, &mut session, &mut txn, sql);
+    }
+    for (i, t) in ["k1", "k2", "k3", "k4"].iter().enumerate() {
+        for id in 1..=2 {
+            tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("INSERT INTO {t} (id) VALUES ({id}) USING OPERATION_ID 'op-{i}-{id}'"),
+            );
+        }
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(column_n(&core, "alice", "k1"), vec![1, 2]);
+    assert_eq!(column_n(&core, "alice", "k2"), vec![1, 2]);
+    assert_eq!(column_n(&core, "alice", "k3"), vec![1, 2]);
+    assert_eq!(column_n(&core, "alice", "k4"), vec![100, 110]);
+}
+
+#[test]
+fn identity_always_rejects_explicit_values_like_autocommit() {
+    let (core, _g) = new_core("sql3553-always");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, n INTEGER GENERATED ALWAYS AS IDENTITY)",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO g (id, n) VALUES (1, 5) USING OPERATION_ID 'op-g'"
+        ),
+        "428C9"
+    );
+}
+
+#[test]
+fn rollback_leaves_neither_table_nor_sequence_and_recreate_restarts() {
+    let (core, _g) = new_core("sql3553-rollback");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, &ins_s("b"));
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT id FROM s"),
+        "42P01",
+        "table must not remain"
+    );
+    assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE s_id_seq"), "42P01");
+
+    // autocommit で作り直す。名前は `s_id_seq`（衝突番号付きではない）で START から始まる。
+    auto_ok(&core, "alice", CREATE_S);
+    auto_ok(&core, "alice", &ins_s("x"));
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "42P01"
+    );
+    auto_ok(&core, "alice", "DROP TABLE s");
+
+    // Tx 内で作り直しても同じ。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("y"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "42P01"
+    );
+}
+
+#[test]
+fn rollback_to_savepoint_discards_the_implicit_sequence() {
+    let (core, _g) = new_core("sql3553-savepoint");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, &ins_s("b"));
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("c"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "42P01"
+    );
+}
+
+#[test]
+fn reused_internal_id_does_not_inherit_cursor_or_session_state() {
+    let (core, _g) = new_core("sql3553-id-reuse");
+    let mut session = ddl_session();
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, n BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 100))",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO a (id) VALUES (1) USING OPERATION_ID 'op-a1'",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+
+    // 再利用された内部 ID の SEQUENCE は START から始まる。
+    auto_ok(&core, "alice", "CREATE SEQUENCE b START 7");
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t (id, n) VALUES (1, nextval('b')) USING OPERATION_ID 'op-b1'",
+    );
+    assert_eq!(column_n(&core, "alice", "t"), vec![7]);
+
+    // 別セッション: 暗黙 SEQUENCE を作って ROLLBACK した後、再利用 ID の `currval`/`lastval` は未採番。
+    let mut s2 = ddl_session();
+    let mut t2 = core.new_session_transaction();
+    begin(&core, &mut s2, &mut t2);
+    tx_ok(&core, &mut s2, &mut t2, CREATE_S);
+    tx_ok(&core, &mut s2, &mut t2, &ins_s("a"));
+    tx_ok(&core, &mut s2, &mut t2, "ROLLBACK");
+    core.execute_sql_in_session(&ctx("alice"), &mut s2, "CREATE SEQUENCE c START 9")
+        .expect("create c");
+    let currval = core
+        .execute_sql_in_session(
+            &ctx("alice"),
+            &mut s2,
+            "INSERT INTO t (id, n) VALUES (2, currval('c')) USING OPERATION_ID 'op-cv'",
+        )
+        .expect_err("currval before nextval");
+    assert_eq!(currval.wire_code(), "55000");
+    let lastval = core
+        .execute_sql_in_session(&ctx("alice"), &mut s2, "SELECT lastval()")
+        .expect_err("lastval before nextval");
+    assert_eq!(lastval.wire_code(), "55000");
+}
+
+#[test]
+fn if_not_exists_on_existing_table_is_a_noop() {
+    let (core, _g) = new_core("sql3553-if-not-exists");
+    let mut session = ddl_session();
+    auto_ok(&core, "alice", CREATE_S);
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE IF NOT EXISTS s (id BIGSERIAL PRIMARY KEY, body TEXT)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        auto_code(&core, "alice", "DROP SEQUENCE s_id_seq1"),
+        "42P01"
+    );
+}
+
+#[test]
+fn precheck_failure_does_not_fail_the_transaction() {
+    let (core, _g) = new_core("sql3553-precheck");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE bad (id BIGINT PRIMARY KEY, n INTEGER GENERATED ALWAYS AS IDENTITY (INCREMENT BY 0))"
+        ),
+        "22023"
+    );
+    // 何も書かない拒否のため、DDL を積む前の savepoint へ戻れる（失敗状態から復帰できる）。
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
+}
+
+#[test]
+fn three_tenants_do_not_affect_each_other() {
+    let (core, _g) = new_core("sql3553-tenants");
+    // carol は事前に autocommit で SERIAL 表を作り 2 件採番しておく。
+    auto_ok(
+        &core,
+        "carol",
+        "CREATE TABLE cs (id BIGSERIAL PRIMARY KEY, body TEXT)",
+    );
+    for b in ["c1", "c2"] {
+        auto_ok(
+            &core,
+            "carol",
+            &format!("INSERT INTO cs (body) VALUES ('{b}')"),
+        );
+    }
+
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    tx_ok(&core, &mut session, &mut txn, &ins_s("a1"));
+    // alice の未確定の表は他テナントから見えず、書き込みは writer 待機（55P03）。
+    assert_eq!(auto_code(&core, "bob", "SELECT id FROM s"), "42P01");
+    assert_eq!(auto_code(&core, "carol", "SELECT id FROM s"), "42P01");
+    assert_eq!(
+        auto_code(&core, "bob", "CREATE SEQUENCE b START 7"),
+        "55P03"
+    );
+    assert_eq!(
+        auto_code(&core, "carol", "INSERT INTO cs (body) VALUES ('c3')"),
+        "55P03"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+
+    // ROLLBACK 後、bob の新規 SEQUENCE（再利用 ID）は START から始まり、carol の採番は続く。
+    auto_ok(
+        &core,
+        "bob",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    auto_ok(&core, "bob", "CREATE SEQUENCE b START 7");
+    auto_ok(
+        &core,
+        "bob",
+        "INSERT INTO t (id, n) VALUES (1, nextval('b')) USING OPERATION_ID 'op-b'",
+    );
+    assert_eq!(column_n(&core, "bob", "t"), vec![7]);
+    auto_ok(&core, "carol", "INSERT INTO cs (body) VALUES ('c3')");
+    assert_eq!(ids_of(&core, "carol", "cs"), vec![1, 2, 3]);
+    assert_eq!(auto_code(&core, "alice", "SELECT id FROM s"), "42P01");
+
+    // COMMIT 版: alice が作って COMMIT した表へ bob・carol も INSERT する。採番はテナント別で、
+    // 互いの進みに影響されない。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_S);
+    for b in ["a1", "a2", "a3"] {
+        tx_ok(&core, &mut session, &mut txn, &ins_s(b));
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, "bob", &ins_s("b1"));
+    auto_ok(&core, "carol", &ins_s("c4"));
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1, 2, 3]);
+    assert_eq!(ids_of(&core, "bob", "s"), vec![1]);
+    assert_eq!(ids_of(&core, "carol", "s"), vec![1]);
+}
+
+#[test]
+fn numbering_continues_after_reopen() {
+    let path = unique_db_path("sql3553-reopen");
+    let _guard = CleanupGuard(path.clone());
+    {
+        let storage = Storage::open(&path).expect("open");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, CREATE_S);
+        tx_ok(&core, &mut session, &mut txn, &ins_s("a"));
+        tx_ok(&core, &mut session, &mut txn, &ins_s("b"));
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    }
+    let storage = Storage::open(&path).expect("reopen");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    auto_ok(&core, "alice", &ins_s("c"));
+    assert_eq!(ids_of(&core, "alice", "s"), vec![1, 2, 3]);
+}

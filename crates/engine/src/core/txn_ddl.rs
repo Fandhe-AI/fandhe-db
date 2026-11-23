@@ -363,7 +363,7 @@ impl EngineCore {
                     && crate::catalog::relation_name_exists_in_txn(write_txn, &stmt.table_name)
                         .map_err(|_| internal())?;
                 if !existing_noop {
-                    // 何も書かない拒否（`42P16`・SERIAL/IDENTITY の `0A000` 等）は、DDL を積んだ印を立てる前に
+                    // 何も書かない拒否（`42P16`・IDENTITY オプションの `22023` 等）は、DDL を積んだ印を立てる前に
                     // 返す（`ROLLBACK TO` で戻せるままにする）。
                     if stmt
                         .foreign_keys
