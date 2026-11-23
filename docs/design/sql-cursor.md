@@ -262,8 +262,9 @@ WIRE-11・Issue #1174。Sync 越し保持分もカーソル・世代の照合は
 トランザクションの終了を一切確認せずにそのまま送出できてしまっていた
 （codex-review P1「終了したカーソルの FETCH portal から行を送出できる」）。
 
-是正として、`FETCH` の実行が成功した時点（`wire-server::extended_query::
-execute_portal`）で以下の 2 つを portal へ束縛し、再開前に突き合わせる:
+是正として、Bind で列を求めた時点（`wire-server::extended_query::
+handle_bind`。Issue #3575 で実行成功時点から移した）で以下の 2 つを portal へ束縛し、
+最初の Execute と中断保持分の再開の前に突き合わせる:
 
 - **トランザクション世代**（`engine::sql::transaction::SessionTransaction::
   active_generation`）: `BEGIN` が成功するたびに 1 つ進む単調増加カウンタ。
@@ -271,14 +272,20 @@ execute_portal`）で以下の 2 つを portal へ束縛し、再開前に突き
   新しい世代になる——同一名で再 `BEGIN` しても不一致になる。
 - **カーソル個体識別子**（`engine::sql::cursor::CursorRegistry::cursor_id`／
   `SessionTransaction::cursor_id`）: `DECLARE` のたびに払い出す単調増加値。
-  `CLOSE` 後に同じ名前で再 `DECLARE` した別インスタンスと区別する。
+  `CLOSE` 後に同じ名前で再 `DECLARE` した別インスタンスと区別する。`CLOSE` は
+  トランザクション世代を変えないため、`CLOSE` の検出（閉じた直後は個体を取得できず、
+  再 `DECLARE` では別の識別子になる）はこの個体照合が担い、`COMMIT`／`ROLLBACK` は世代照合が担う。
+
+最初の Execute（`Ready`）では、エンジンで `FETCH` を実行して位置を動かす前に照合する
+（Bind の後の `CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の張り直しで、別の個体の行を返さない。
+不一致は `34000`、portal は `Failed`、Tx は中断、位置は動かさない）。
 
 再開時にどちらか一方でも不一致なら、蓄積済みフレームを送出せず portal を
 `Failed` へ倒し `34000`（invalid cursor name）を返す。`FETCH` 以外の文
 （通常の検索 `SELECT`・集計・広域取得等）から作った portal は束縛が常に
 `None` のためこの検証の対象外で、既存の挙動は変えない。
 
-検証対象は保持行を送出し得る `Suspended` のみとする。全行を送出済みの
+再開時の分岐（蓄積済みフレームの再送出）で検証対象になるのは、保持行を送出し得る `Suspended` のみとする（初回 Execute の `Ready` は上記のとおり別途照合する）。全行を送出済みの
 `Done` portal の再 Execute は、`FETCH` 以外の portal と同じく保持済みの
 完了タグ（`CommandComplete`）を再送するだけで行を一切送出しないため、
 `CLOSE`／`COMMIT`／`ROLLBACK` を挟んでいても `34000` にはしない
