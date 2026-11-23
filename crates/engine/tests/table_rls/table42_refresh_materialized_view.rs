@@ -9,7 +9,7 @@
 //! 2. 失敗（実行者の文脈の行数超過・書き込みロック待ち超過・列形状のずれ）では旧実体が残る
 //! 3. 他の文脈の失敗は実行者へ返さず、その文脈は `55000`（fail-closed）になる
 //! 4. `WITH NO DATA` は未実体化（`55000`）にし、以後の REFRESH で再実体化できる
-//! 5. 権限ゲートが先（`42501`）、明示トランザクション内は `0A000`、種別違いは `42809`
+//! 5. 権限ゲートが先（`42501`）、明示トランザクション内でも受理（SQL-80・Issue #3555）、種別違いは `42809`
 //! 6. `CONCURRENTLY` は TABLE-42 (4) の前提検査（未実体化 `0A000`／適格な UNIQUE 索引なし `55000`）を
 //!    通れば非 CONCURRENTLY と同結果（Issue #1666）、構文違反は `42601`、再オープン後も新実体
 
@@ -386,7 +386,7 @@ fn with_no_data_makes_reads_55000_and_refresh_repopulates() {
 }
 
 #[test]
-fn gate_order_and_transaction_rejection() {
+fn gate_order_and_transaction_acceptance() {
     let (core, _g) = open_core("t42r-gate");
     create_ok(
         &core,
@@ -405,15 +405,16 @@ fn gate_order_and_transaction_rejection() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let e = core
-        .execute_sql_in_txn(
-            &caller,
-            &mut session,
-            &mut txn,
-            "REFRESH MATERIALIZED VIEW mv",
-        )
-        .expect_err("refresh in txn");
-    assert_eq!(e.wire_code(), "0A000");
+    // SQL-80・Issue #3555: 明示トランザクション内でも受理される（詳細は `sql80_txn_matview_ddl.rs`）。
+    core.execute_sql_in_txn(
+        &caller,
+        &mut session,
+        &mut txn,
+        "REFRESH MATERIALIZED VIEW mv",
+    )
+    .expect("refresh in txn is accepted");
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
+        .expect("commit");
 }
 
 #[test]

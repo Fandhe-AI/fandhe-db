@@ -656,7 +656,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
 | VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW`・DDL 後の列別名／`WITH CHECK OPTION` つきは `0A000`（#3311 の残り。受け皿は #3533） |
-| VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `0A000` を維持（#3311 の残り。受け皿は #3533） | #3533 | 複数の文脈での本文評価と REFRESH の commit 箇所 3 つの監査を別に要する |
+| VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | 受理（Issue #3555。「#3555 の実装記録」）。DDL を積んだ後の CREATE・REFRESH・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。commit 箇所の監査は記録に残す |
 | SEQUENCE | `CREATE`／`ALTER`（`RESTART` なし）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は `0A000`（#3311 の残り。受け皿は #3533） |
 | SCHEMA | 要素なしの `CREATE`／`DROP`（`CASCADE` なし）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`ALTER TABLE ... SET SCHEMA` は `0A000`（#3311 の残り。受け皿は #3533） |
 | 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま） |
@@ -842,7 +842,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `DROP TYPE` した型を使う列は write txn の再検証で拒否される
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
-- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: マテビューの作成・`REFRESH`・削除と索引、SCHEMA 配下の VIEW・SEQUENCE・型
+- 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の VIEW・SEQUENCE・型（マテビューの DDL は Issue #3555 で受理。残る形は「#3555 の実装記録」）
   （内部キー `#<id>.…`）、要素つき `CREATE SCHEMA`、`DROP SCHEMA ... CASCADE`、`ALTER TABLE ... SET SCHEMA`、
   `CREATE OR REPLACE VIEW`、`ALTER SEQUENCE ... RESTART`、SERIAL・IDENTITY 列。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
   対応しない
@@ -901,13 +901,32 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `ROLLBACK TO`・判定順・`DO`・トリガと関数）、`sql_t40_up/sql66_udf_*`（Tx 内の関数 DDL）、`rls13_*`・`sql39_*`・`sql40_*`・
   `table45_trigger_ddl`（旧 `0A000` の固定を新しい挙動へ更新）、wire は `wire_proto/sql80_txn_table_ddl.rs`（psql 形・接続断）。
 
+### #3555 の実装記録（Tx 内のマテリアライズドビューの DDL。SQL-80・SQL-31・SQL-23・TABLE-42・TASK-349 ポインタ。親 #3533）
+
+依存・unsafe・CI 構成の変更なし。
+
+- 方式: autocommit の本体を「共有 write txn に積む本体」と「自動コミットの包み」に分けた。第 2 の実装は作らない。
+  - CREATE: `create_materialized_view_body`（`core/matview_exec.rs`）。包み `execute_create_materialized_view` が専用の write txn を開き commit を 1 回行う。
+  - REFRESH: `refresh_materialized_view_body`。`WITH NO DATA` と `WITH DATA` の 2 か所の commit を包みの 1 か所へまとめた。`ViewNotFound` の後の種別判定は write txn 上の `relation_name_exists_in_txn` で行う。
+  - DROP: `drop_materialized_views_in_txn`（`catalog/materialized.rs`）と `execute_drop_materialized_view_in_txn`（`sql/ddl.rs`）。包み `Storage::drop_materialized_views` は全件 skip のとき commit しない。
+  - Tx の入口: `core/txn_matview_ddl.rs`。`execute_table_ddl_in_txn_inner` から委ねるため、Tx の持続時間の期限（`54000`）と writer の取得（`55P03`・`40001`）を表・索引の DDL と共有する。
+- 判定順: READ ONLY（`25006`）→ DDL 権限（`42501`）→ 作成先の検査と本文の依存検査（CREATE）→ 未対応の形の `0A000`（writer を取る前）→ writer の取得 → 作成先の再判定と write txn 上の名前の存在確認 → DDL の印 → 本体。REFRESH は旧実体を先に消すため、印を本体より前に立てる。失敗した Tx は前の savepoint への `ROLLBACK TO` 以外では戻れない。
+- 本文の束縛（出力列・評価計画・照合順序）は確定済みカタログを読む。このため CREATE・REFRESH は、同じ Tx で DDL を積んだ前では受理し、積んだ後は `0A000` にする（`txn_ddl.rs` の許可リストの既定の腕と、入口の防御的な再判定）。受理した形の評価は write txn を読み取り源にするため、同じ Tx で書いた行が REFRESH に反映される。本文の束縛を write txn から行う形（`ViewWriteSnapshot`）は #3533 の残りとする。
+- `DROP MATERIALIZED VIEW` は本体が write txn だけを読むため、表・索引・VIEW・SEQUENCE・型・権限などの DDL の後も受理する（SCHEMA の DDL の後は `0A000`）。マテビューの CREATE・REFRESH・DROP は `mark_ddl_started`（関係の集合を変えうる DDL）で印を立て、DROP が実際に削除したときは `removed` も立てる（`DROP VIEW` と同じ）。
+- 期限・切断（fail-closed への変更）: 本体の文脈ごとの評価ループの周回の先頭と終わりに `interrupt::check` を置き、作成・更新者以外の文脈の評価失敗を握りつぶす腕から `QueryCanceled`（期限・切断）を外した。握りつぶすと、期限が切れた後に成功を返して持続時間の上限を超えうる。autocommit も同じ本体のため、`statement_timeout` で他文脈の評価が止まったときは成功ではなく `57014`（Tx では `54000`）を返す。他テナントの件数・内容の情報は出ない。
+- テナント境界（P0）: 評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for`。成功応答の行数は実行者自身の文脈だけ。他文脈の評価失敗は実行者へ返さない（`other_tenant_failure_is_not_reported_to_the_executor`）。保護対象 DDL（権限・ポリシー・ロール・トリガ）の後の CREATE・REFRESH は、本文の評価が確定済みの権限・ポリシーを読むため `0A000`。
+- commit 箇所の監査: matview の経路の `commit_boundary::commit` は、分割後は包みの 3 か所（CREATE・REFRESH・DROP）に残る。`Storage::create_materialized_view`・`replace_materialized_view_entities`・`clear_materialized_view_entities` の 3 か所（`catalog/materialized.rs`）は、本番の経路からは呼ばれずテスト（`materialized/tests.rs`）だけが使う。commit 後フックに積むものは無い（採番器・関数の世代・セッションキャッシュを変えない）。
+- 未対応の形（fail-closed の `0A000`。受け皿は #3533）: SCHEMA 配下のマテビューの CREATE・REFRESH・DROP、同じ Tx で DDL を積んだ後の CREATE・REFRESH（同じ Tx で 2 つ目の CREATE、CREATE の後の REFRESH、`CREATE INDEX` の後の `REFRESH CONCURRENTLY` を含む）、保護対象 DDL の後の CREATE・REFRESH、DDL 後のマテビューの読み取り（PostgreSQL は受理する）。PL/pgSQL・`DO` の中のマテビュー DDL は設計 D6 のとおり対応しない。
+- PostgreSQL 17 との対照（`postgres:17` の `psql` で 2026-11-23 に実測）: 明示 Tx の `CREATE`（`WITH DATA`）の `SELECT n`、`WITH NO DATA` の `CREATE MATERIALIZED VIEW`、`REFRESH MATERIALIZED VIEW`（`CONCURRENTLY` を含む）、`DROP MATERIALIZED VIEW`、`CREATE INDEX` のコマンドタグ、COMMIT 後の件数、ROLLBACK 後に旧実体へ戻ること、未実体化への `CONCURRENTLY`（`0A000`）、索引なしの `CONCURRENTLY`（`55000`）、不在の `DROP`・`REFRESH`（`42P01`）が本実装と一致する。PostgreSQL 17 は DDL の後の CREATE・REFRESH・読み取りも受理するが、本実装は上の `0A000` になる（既知の差）。
+- テスト: `table_rls/sql80_txn_matview_ddl.rs`（COMMIT・ROLLBACK・同じ Tx の DML の後の REFRESH・3 テナントの越境・`CONCURRENTLY` の前提・`ROLLBACK TO`・判定順・READ ONLY・未対応の形）、`wire_proto/sql80_txn_matview_ddl.rs`（コマンドタグ・暗黙 Tx の原子性）。拒否を固定していた既存テスト 7 本は、受理の固定へ書き換えるか、例を `CREATE TABLE ... AS`（Tx 内で未対応。受け皿 #3533）へ差し替えた。
+
 ### 子 Issue への割り当て（申し送り）
 
 | 子 | 内容 |
 | --- | --- |
 | #3313 | 表・索引・制約・CTAS・一時表、変更ログのオラクル試験 |
 | #3314 | 上限の期限検査（実装済み）、`25001` の判定順（実装済み）。V1・V5・V7 の結線と権限の再判定は、追跡の結果を下の記録に残し、残りは #3533（#3311 の残り） |
-| #3315 | VIEW・SEQUENCE・SCHEMA・型（実装済み。「#3315 の実装記録」）。マテビューは #3533（#3311 の残り） |
+| #3315 | VIEW・SEQUENCE・SCHEMA・型（実装済み。「#3315 の実装記録」）。マテビューは #3555（実装済み。「#3555 の実装記録」） |
 | #3316 | 関数・トリガ・ポリシー・権限・ロール（実装済み。「#3316 の実装記録」。積んだ後の後続文の結線は #3533（#3311 の残り）） |
 | #3317 | `ROLLBACK TO`・接続断・commit 後フックの巻き戻し（実装済み。「#3317 の実装記録」） |
 | #3318 | Tx の途中・COMMIT の途中の SIGKILL で部分 commit が 0 件であること（`crash-test-cross-table` の道具 #2417・#2418 を拡張） |

@@ -4,6 +4,8 @@
 //! 「明示トランザクション内の DDL の方式」）。
 //!
 //! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL（Issue #3315）は同じ入口を通り、本体は `core/txn_ddl_objects.rs` が担う。
+//! マテリアライズドビューの DDL（Issue #3555）も同じ入口を通り、本体は `core/txn_matview_ddl.rs` が担う
+//! （DDL を積んだ後の `CREATE`・`REFRESH` は許可リストの既定の腕で拒否する。`DROP` は受理する）。
 //!
 //! 責務境界: `core.rs` の `execute_in_active_txn_inner`（明示 Tx と複数文メッセージの暗黙 Tx が共有する入口）が
 //! DDL の腕から [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。実行本体は autocommit と同じ `sql::ddl` の
@@ -160,6 +162,7 @@ pub(super) fn check_post_ddl_statement(
             }
             ParsedSql::CreateView(_)
             | ParsedSql::DropView(_)
+            | ParsedSql::DropMaterializedView(_)
             | ParsedSql::CreateSequence(_)
             | ParsedSql::DropSequence(_)
             | ParsedSql::AlterSequence(_)
@@ -185,6 +188,7 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::CreateSchema(_) | ParsedSql::DropSchema(_) | ParsedSql::AlterSchema(_) => true,
         ParsedSql::CreateView(_)
         | ParsedSql::DropView(_)
+        | ParsedSql::DropMaterializedView(_)
         | ParsedSql::CreateSequence(_)
         | ParsedSql::DropSequence(_)
         | ParsedSql::AlterSequence(_)
@@ -285,6 +289,7 @@ pub(super) fn check_extended_execute_after_ddl(
         // Issue #3315: VIEW・SEQUENCE・ENUM 型の DDL（SCHEMA の DDL を積んだ後は拒否）。
         ParsedSql::CreateView(_)
         | ParsedSql::DropView(_)
+        | ParsedSql::DropMaterializedView(_)
         | ParsedSql::CreateSequence(_)
         | ParsedSql::DropSequence(_)
         | ParsedSql::AlterSequence(_)
@@ -528,6 +533,12 @@ impl EngineCore {
             | ParsedSql::CreateType(_)
             | ParsedSql::DropType(_) => {
                 self.execute_object_ddl_in_txn_inner(ctx, session, txn, parsed)
+            }
+            // マテリアライズドビューの DDL は `txn_matview_ddl.rs`（Issue #3555）。
+            ParsedSql::CreateMaterializedView(_)
+            | ParsedSql::RefreshMaterializedView(_)
+            | ParsedSql::DropMaterializedView(_) => {
+                self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

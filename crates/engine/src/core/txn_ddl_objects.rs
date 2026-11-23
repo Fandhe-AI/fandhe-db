@@ -16,7 +16,7 @@
 //! 削除・改名、要素つき `CREATE SCHEMA`、`DROP SCHEMA ... CASCADE`、`CREATE OR REPLACE VIEW`、
 //! `ALTER SEQUENCE ... RESTART`、DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW`
 //! （確定済みカタログで行う事前検査が write txn の内容と食い違いうるため）。
-//! マテリアライズドビューは `core.rs` の入口が既定の腕（`0A000`）のまま拒否する。
+//! マテリアライズドビューの DDL は `txn_matview_ddl.rs`（Issue #3555）が担う。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。カタログの
 //! 変更だけを Tx に積み、内部 ID の再利用による古いカーソルの引き継ぎは、払い出し時にその ID のカーソルを

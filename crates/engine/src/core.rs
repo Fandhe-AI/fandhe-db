@@ -78,6 +78,7 @@ mod schema_elements;
 // 明示・暗黙トランザクション内の表・索引の DDL（SQL-80・Issue #3313）。
 mod txn_ddl;
 mod txn_ddl_objects;
+mod txn_matview_ddl;
 mod txn_security_ddl;
 
 // INSERT ... SELECT の実行本体（SQL-51・Issue #1733）。
@@ -11993,7 +11994,10 @@ impl EngineCore {
             | ParsedSql::CreateIndex(_)
             | ParsedSql::DropIndex(_)
             // SQL-80・Issue #3315: VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL も同じ入口（`core/txn_ddl_objects.rs`）。
-            // マテリアライズドビューは未結線のため下の既定の腕（`0A000`）に残す。
+            // SQL-80・Issue #3555: マテリアライズドビューの DDL も同じ入口（`core/txn_matview_ddl.rs`）。
+            | ParsedSql::CreateMaterializedView(_)
+            | ParsedSql::RefreshMaterializedView(_)
+            | ParsedSql::DropMaterializedView(_)
             | ParsedSql::CreateView(_)
             | ParsedSql::DropView(_)
             | ParsedSql::CreateSequence(_)

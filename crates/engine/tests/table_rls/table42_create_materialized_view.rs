@@ -10,7 +10,8 @@
 //! 2. 他テナントの Private 行は実体に混ざらず、タグ用の行数にも他文脈の件数が現れない
 //! 3. 実体化対象外の文脈・`WITH NO DATA` は `55000`、注入集合が未設定なら作成者の文脈だけ
 //! 4. `IF NOT EXISTS`・名前衝突（`42P07`）、文脈ごとの行数上限（`54000`、失敗時は何も作らない）
-//! 5. DDL 権限ゲートが先（`42501`）、明示トランザクション内 DDL は `0A000`
+//! 5. DDL 権限ゲートが先（`42501`）、明示トランザクション内でも作成できる（SQL-80・Issue #3555。
+//!    詳細は `sql80_txn_matview_ddl.rs`）
 //! 6. 書き込み系は `42809`、列型の確定（型なし・ENUM・別名超過・重複・ICU 照合）の拒否
 //! 7. 再オープン後も実体が残る、matview の上の matview、列 DDL の暫定ガード
 
@@ -469,7 +470,7 @@ fn row_limit_at_the_hard_cap_still_creates() {
 }
 
 #[test]
-fn ddl_permission_gate_comes_first_and_transactions_are_rejected() {
+fn ddl_permission_gate_comes_first_and_transactions_accept_create() {
     let (core, _g) = open_core("t42-gate");
     for sql in [
         "CREATE MATERIALIZED VIEW mv_g AS SELECT body FROM docs",
@@ -485,15 +486,26 @@ fn ddl_permission_gate_comes_first_and_transactions_are_rejected() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let e = core
-        .execute_sql_in_txn(
-            &caller,
-            &mut session,
-            &mut txn,
-            "CREATE MATERIALIZED VIEW mv_g AS SELECT body FROM docs",
+    core.execute_sql_in_txn(
+        &caller,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_g AS SELECT body FROM docs",
+    )
+    .expect("create inside a transaction is accepted");
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
+        .expect("commit");
+    let mut reader = SessionState::default();
+    assert!(
+        ddl(
+            &core,
+            "alice",
+            &mut reader,
+            "SELECT body FROM mv_g LIMIT 10"
         )
-        .expect_err("ddl in txn");
-    assert_eq!(e.wire_code(), "0A000");
+        .is_ok(),
+        "the materialized view created inside the transaction is visible after COMMIT"
+    );
 }
 
 #[test]

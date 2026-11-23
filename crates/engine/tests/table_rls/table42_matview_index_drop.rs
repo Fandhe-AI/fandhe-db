@@ -381,7 +381,7 @@ fn drop_contract_errors_multi_and_if_exists() {
 }
 
 #[test]
-fn drop_permission_gate_comes_first_and_transactions_are_rejected() {
+fn drop_permission_gate_comes_first_and_transactions_accept_drop() {
     let (core, _p, _g) = open_core("t42d-gate");
     ok(&core, MV_BODY);
     for sql in [
@@ -401,15 +401,17 @@ fn drop_permission_gate_comes_first_and_transactions_are_rejected() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let e = core
-        .execute_sql_in_txn(
-            &caller,
-            &mut session,
-            &mut txn,
-            "DROP MATERIALIZED VIEW mv_b",
-        )
-        .expect_err("ddl in txn");
-    assert_eq!(e.wire_code(), "0A000");
+    // SQL-80・Issue #3555: 明示トランザクション内でも受理される（詳細は `sql80_txn_matview_ddl.rs`）。
+    core.execute_sql_in_txn(
+        &caller,
+        &mut session,
+        &mut txn,
+        "DROP MATERIALIZED VIEW mv_b",
+    )
+    .expect("drop in txn is accepted");
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
+        .expect("commit");
+    assert!(gone(&core, "mv_b"));
 }
 
 // --- 依存（RESTRICT／CASCADE）---------------------------------------------------------

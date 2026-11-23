@@ -205,8 +205,8 @@ fn upsert_returning_in_implicit_transaction_is_accepted_and_committed() {
     assert_eq!(visible_ids(&mut alice), vec!["1", "2", "3", "61", "62"]);
 }
 
-/// 暗黙トランザクション内で対応できない文（`CREATE MATERIALIZED VIEW`。表・索引の DDL は SQL-80・
-/// Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315 で対応済み。`UPDATE ... RETURNING` は
+/// 暗黙トランザクション内で対応できない文（`CREATE TABLE ... AS`。表・索引の DDL は SQL-80・
+/// Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315、マテリアライズドビューの DDL は Issue #3555 で対応済み。`UPDATE ... RETURNING` は
 /// Issue #1272 で対応済み）は `0A000`。先行する書き込みは残らず、接続は `'I'`。
 #[test]
 // tracked: #3533
@@ -217,7 +217,7 @@ fn unsupported_statement_in_implicit_transaction_rolls_back_with_0a000() {
     send_simple_query(
         &mut alice,
         &format!(
-            "{}; CREATE MATERIALIZED VIEW mv_pinned AS SELECT id FROM docs",
+            "{}; CREATE TABLE ctas_pinned AS SELECT id FROM docs",
             insert_sql(61, "imp-1")
         ),
     );

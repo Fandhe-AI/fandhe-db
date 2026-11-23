@@ -131,7 +131,9 @@ impl EngineCore {
         }
     }
 
-    /// `CREATE MATERIALIZED VIEW` の実行本体（DDL 権限ゲートは呼び出し元が通過済み）。
+    /// `CREATE MATERIALIZED VIEW` の自動コミット側の包み（DDL 権限ゲートは呼び出し元が通過済み）。
+    /// 書き込みゲートを取った専用の write txn で [`Self::create_materialized_view_body`] を実行し、
+    /// commit を 1 回だけ行う。本体は明示・暗黙 Tx（`core/txn_matview_ddl.rs`）と共有する（第 2 の実装を作らない）。
     pub(super) fn execute_create_materialized_view(
         &self,
         creator: &PolicyContext,
@@ -165,7 +167,36 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
+        let outcome = self.create_materialized_view_body(&write_txn, creator, session, stmt)?;
+        if outcome.skipped {
+            // 何も書いていない（`IF NOT EXISTS` の競合）。commit せず破棄する。
+            return Ok(outcome);
+        }
+        // 表単位の世代の bump は `create_materialized_view_in_txn` が同じ txn 内で
+        // `bump_table_generation_in_txn` により済ませている（commit は唯一のこの 1 回）。
+        crate::recovery::commit_boundary::commit(write_txn)
+            .map_err(crate::catalog::convert_storage_error)
+            .map_err(map_create_matview_error)?;
+        Ok(outcome)
+    }
 
+    /// `CREATE MATERIALIZED VIEW` の本体。渡された write txn（自動コミットでは専用、明示・暗黙 Tx では
+    /// Tx の共有 txn）へ列の確定・定義・全文脈の実体を書く。**commit はしない**（呼び出し元が 1 回だけ行う）。
+    /// 失敗時は呼び出し元が txn を破棄する（自動コミット）か Tx を復帰不可にする（Tx）ため、部分書き込みが
+    /// 確定する経路は無い。本文の束縛は確定済みカタログを引くため、呼び出し元は write txn の起点と確定済み
+    /// カタログが一致する状態（writer 保持中・同じ Tx で関係の DDL を積む前）でだけ呼ぶこと（SQL-80）。
+    pub(super) fn create_materialized_view_body(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        creator: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedCreateMaterializedView,
+    ) -> Result<CreateMaterializedViewOutcome, SqlSurfaceError> {
+        let skipped = CreateMaterializedViewOutcome {
+            skipped: true,
+            populated: false,
+            own_rows: None,
+        };
         let columns = {
             let view_columns =
                 self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?;
@@ -185,13 +216,13 @@ impl EngineCore {
         // `WITH NO DATA` でも同じ本文が後で `REFRESH` されるため、定義時に弾いておく。
         let plan = self.matview_eval_plan(stmt.body_sql())?;
         let cap = plan.cap;
-        self.check_matview_body_collations(&*write_txn, &plan.stmt)?;
+        self.check_matview_body_collations(write_txn, &plan.stmt)?;
 
         // 定義の登録。`WITH DATA` では文脈ごとに評価した直後に同じ write txn へ保存し行値を解放する
-        // （全文脈の行をメモリへ蓄積するとピークが文脈数に比例するため）。途中失敗は txn 破棄で
-        // 原子性を保つ。
+        // （全文脈の行をメモリへ蓄積するとピークが文脈数に比例するため）。途中失敗は呼び出し元が
+        // txn を破棄して原子性を保つ。
         let mut own_rows: Option<u64> = None;
-        match begin_streamed_create_in_txn(&write_txn, &def) {
+        match begin_streamed_create_in_txn(write_txn, &def) {
             Ok(()) => {}
             Err(CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => return Ok(skipped),
             Err(e) => return Err(map_create_matview_error(e)),
@@ -201,16 +232,15 @@ impl EngineCore {
             let creator_key = ContextKey::from_context(creator);
             let mut seen: Vec<ContextKey> = Vec::new();
             for ctx in contexts {
+                // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く）。
+                crate::interrupt::check()?;
                 let is_creator = ContextKey::from_context(&ctx) == creator_key;
-                let rows = match self.eval_matview_body_for(
-                    &*write_txn,
-                    &ctx,
-                    session,
-                    &plan,
-                    &columns,
-                    cap,
-                ) {
+                let rows = match self
+                    .eval_matview_body_for(write_txn, &ctx, session, &plan, &columns, cap)
+                {
                     Ok(rows) => rows,
+                    // 期限切れ・切断は文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる）。
+                    Err(e @ SqlSurfaceError::QueryCanceled { .. }) => return Err(e),
                     // 作成者以外の文脈の評価失敗（行数超過・実行時エラー等）は他テナントのデータに
                     // 依存するため作成者へ返さない（成否の差で不可視な一致件数を探れてしまう。
                     // テナント境界・fail-closed）。その文脈の実体メタは保存せず、読み取りは
@@ -225,20 +255,16 @@ impl EngineCore {
                 // 評価失敗と同様に作成者へ返さない。write_context_entity_in_txn は失敗時に行・メタを
                 // 残さないため、その文脈は未実体化（読み取りは 55000）になる。
                 // ストレージエラー等（部分書き込みが残りうる失敗）は隠さず txn ごと破棄して返す。
-                match write_context_entity_in_txn(&write_txn, &def, &ctx, &rows, &mut seen, cap) {
+                match write_context_entity_in_txn(write_txn, &def, &ctx, &rows, &mut seen, cap) {
                     Ok(()) => {}
                     Err(ref e) if !is_creator && is_context_local_failure(e) => continue,
                     Err(e) => return Err(map_create_matview_error(e)),
                 }
                 drop(rows);
             }
+            crate::interrupt::check()?;
         }
-        finish_streamed_create_in_txn(&write_txn, &def.name).map_err(map_create_matview_error)?;
-        // 表単位の世代の bump は `create_materialized_view_in_txn` が同じ txn 内で
-        // `bump_table_generation_in_txn` により済ませている（commit は唯一のこの 1 回）。
-        crate::recovery::commit_boundary::commit(write_txn)
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_create_matview_error)?;
+        finish_streamed_create_in_txn(write_txn, &def.name).map_err(map_create_matview_error)?;
         Ok(CreateMaterializedViewOutcome {
             skipped: false,
             populated: stmt.with_data(),
@@ -274,11 +300,39 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
-        let def = match begin_streamed_refresh_in_txn(&write_txn, stmt.name()) {
+        let outcome = self.refresh_materialized_view_body(&write_txn, refresher, session, stmt)?;
+        // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
+        // bump_table_generation_in_txn により済ませている（commit は唯一のこの 1 回）。
+        #[cfg(feature = "test-sync-points")]
+        if outcome.populated {
+            self.storage
+                .sync_point(crate::test_sync::SyncPoint::RefreshMaterializedViewBeforeCommit);
+        }
+        crate::recovery::commit_boundary::commit(write_txn)
+            .map_err(crate::catalog::convert_storage_error)
+            .map_err(map_refresh_matview_error)?;
+        Ok(outcome)
+    }
+
+    /// `REFRESH MATERIALIZED VIEW` の本体（自動コミットの包み [`Self::execute_refresh_materialized_view`]
+    /// と、明示・暗黙 Tx の `core/txn_matview_ddl.rs` が共有する）。渡された write txn へ旧実体の消去と
+    /// 新実体の書き込みを行い、**commit はしない**。失敗時は呼び出し元が txn を破棄する（自動コミット）か
+    /// Tx を復帰不可にする（Tx。`ROLLBACK TO` 以外では戻れない）ため、消した旧実体が確定する経路は無い。
+    /// 種別違いの判定（`ViewNotFound` の後）は write txn 上で行う。
+    /// `WITH DATA` の本文の束縛は確定済みカタログを引くため、呼び出し元は write txn の起点と確定済み
+    /// カタログが一致する状態でだけ呼ぶこと（SQL-80）。
+    pub(super) fn refresh_materialized_view_body(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        refresher: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedRefreshMaterializedView,
+    ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
+        let def = match begin_streamed_refresh_in_txn(write_txn, stmt.name()) {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(name)) => {
                 // 表・ビュー・索引と名前空間を共有する。存在すれば種別違い（42809）。
-                return match self.storage.relation_name_exists(&name) {
+                return match crate::catalog::relation_name_exists_in_txn(write_txn, &name) {
                     Ok(true) => Err(SqlSurfaceError::WrongObjectType { name }),
                     Ok(false) => Err(SqlSurfaceError::UndefinedTable { name }),
                     Err(e) => Err(map_refresh_matview_error(e)),
@@ -289,7 +343,7 @@ impl EngineCore {
 
         // CONCURRENTLY の前提検査（TABLE-42 (4)・Issue #1666）。判定はカタログ構造だけで決まり
         // テナントのデータに依存しないため、成否から他テナントの情報は漏れない。ここでの Err は
-        // txn ごと破棄され、begin_streamed_refresh_in_txn が消した旧実体・定義はそのまま残る。
+        // 呼び出し元が txn ごと破棄し、begin_streamed_refresh_in_txn が消した旧実体・定義はそのまま残る。
         // 未実体化（0A000）を索引の有無（55000）より先に判定する（PostgreSQL と同順）。
         if stmt.concurrently() {
             if !def.populated {
@@ -298,7 +352,7 @@ impl EngineCore {
                 ));
             }
             if !crate::catalog::materialized::has_concurrent_refresh_unique_index_in_txn(
-                &write_txn, &def.name,
+                write_txn, &def.name,
             )
             .map_err(map_refresh_matview_error)?
             {
@@ -307,12 +361,7 @@ impl EngineCore {
         }
 
         if !stmt.with_data() {
-            finish_streamed_refresh_in_txn(&write_txn, &def, false)
-                .map_err(map_refresh_matview_error)?;
-            // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
-            // bump_table_generation_in_txn により済ませている（commit は唯一のこの 1 回）。
-            crate::recovery::commit_boundary::commit(write_txn)
-                .map_err(crate::catalog::convert_storage_error)
+            finish_streamed_refresh_in_txn(write_txn, &def, false)
                 .map_err(map_refresh_matview_error)?;
             return Ok(RefreshMaterializedViewOutcome { populated: false });
         }
@@ -333,15 +382,17 @@ impl EngineCore {
 
         let plan = self.matview_eval_plan(&def.body_sql)?;
         let cap = plan.cap;
-        self.check_matview_body_collations(&*write_txn, &plan.stmt)?;
+        self.check_matview_body_collations(write_txn, &plan.stmt)?;
 
         let contexts = self.materialization_contexts_for(refresher, &def.name)?;
         let refresher_key = ContextKey::from_context(refresher);
         let mut seen: Vec<ContextKey> = Vec::new();
         for ctx in contexts {
+            // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く）。
+            crate::interrupt::check()?;
             let is_refresher = ContextKey::from_context(&ctx) == refresher_key;
             let rows = match self.eval_matview_body_for(
-                &*write_txn,
+                write_txn,
                 &ctx,
                 session,
                 &plan,
@@ -349,29 +400,23 @@ impl EngineCore {
                 cap,
             ) {
                 Ok(rows) => rows,
+                // 期限切れ・切断は文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる）。
+                Err(e @ SqlSurfaceError::QueryCanceled { .. }) => return Err(e),
                 Err(_) if !is_refresher => continue,
                 Err(e) => return Err(e),
             };
             // 他文脈の符号化・書き込み失敗も評価失敗と同様に実行者へ返さない（失敗時は行・メタを
             // 残さず、その文脈は未実体化＝読み取りは 55000）。
             // ストレージエラー等（部分書き込みが残りうる失敗）は隠さず txn ごと破棄して返す。
-            match write_context_entity_in_txn(&write_txn, &def, &ctx, &rows, &mut seen, cap) {
+            match write_context_entity_in_txn(write_txn, &def, &ctx, &rows, &mut seen, cap) {
                 Ok(()) => {}
                 Err(ref e) if !is_refresher && is_context_local_failure(e) => continue,
                 Err(e) => return Err(map_refresh_matview_error(e)),
             }
             drop(rows);
         }
-        finish_streamed_refresh_in_txn(&write_txn, &def, true)
-            .map_err(map_refresh_matview_error)?;
-        // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
-        // bump_table_generation_in_txn により済ませている（commit は唯一のこの 1 回）。
-        #[cfg(feature = "test-sync-points")]
-        self.storage
-            .sync_point(crate::test_sync::SyncPoint::RefreshMaterializedViewBeforeCommit);
-        crate::recovery::commit_boundary::commit(write_txn)
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_refresh_matview_error)?;
+        crate::interrupt::check()?;
+        finish_streamed_refresh_in_txn(write_txn, &def, true).map_err(map_refresh_matview_error)?;
         Ok(RefreshMaterializedViewOutcome { populated: true })
     }
 

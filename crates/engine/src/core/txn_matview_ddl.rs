@@ -1,0 +1,146 @@
+//! 明示・暗黙トランザクション内のマテリアライズドビューの DDL（`CREATE`・`REFRESH`・`DROP MATERIALIZED VIEW`）の
+//! 実行入口（SQL-80・SQL-31・SQL-23・TABLE-42・TASK-349 のポインタ、Issue #3555。親: #3533。
+//! 設計記録: `docs/design/explicit-transaction.md`「明示トランザクションの DDL の方式」）。
+//!
+//! 責務境界: `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner`（Tx の持続時間の期限を張った区間）が
+//! 本モジュールへ委ねる。実行本体は autocommit と同じ `matview_exec.rs` の `create_materialized_view_body`・
+//! `refresh_materialized_view_body` と `catalog::materialized::drop_materialized_views_in_txn` で、
+//! 共有 write txn を受け取り commit しない（第 2 の実装を作らない）。commit は Tx の COMMIT が 1 回だけ行う。
+//! マテビューは redb の外の状態を持たないため、commit 後フックに積むものは無い。
+//!
+//! 判定順（`txn_ddl.rs` と同じ。権限の無い主体へ対象の有無を返さない）: READ ONLY（`25006`。呼び出し元の
+//! `read_only_permits`）→ DDL 権限（`42501`）→ 作成先の検査（CREATE）→ 未対応の形の拒否（`0A000`。
+//! writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ 作成先の再判定・名前の存在確認
+//! （write txn 上）→ DDL の印 → 本体。本体が失敗した Tx は復帰不可になり（前の savepoint への `ROLLBACK TO`
+//! を除く）、REFRESH が先に消した旧実体や部分的な実体を COMMIT する経路は無い。
+//!
+//! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` を使い、
+//! 成功応答の行数は実行者自身の文脈だけ、他文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
+//!
+//! 未対応の形（fail-closed の `0A000`。受け皿は #3533）:
+//! - SCHEMA 配下のマテビュー（内部キー `#<id>.<name>`）の CREATE・REFRESH・DROP
+//! - 本文の束縛が確定済みカタログを読むため、同じ Tx で DDL を積んだ後の CREATE・REFRESH
+//!   （`txn_ddl.rs` の許可リストの既定の腕と、本モジュールの防御的な再判定）
+//! - PL/pgSQL・`DO` の中（`plpgsql_host::classify` が DML と SELECT 系以外を拒否する。設計 D6）
+
+use super::{EngineCore, ParsedSql};
+use crate::policy::PolicyContext;
+use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::mode::SessionState;
+use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
+use crate::sql::transaction::SessionTransaction;
+use crate::sql::SqlOutcome;
+
+fn internal() -> SqlSurfaceError {
+    SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    }
+}
+
+/// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か。
+fn is_schema_key(name: &str) -> bool {
+    name.starts_with('#')
+}
+
+fn schema_scoped_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::transaction_feature_not_supported(
+        "DDL on relations inside a schema is not supported inside a transaction block yet",
+    )
+}
+
+/// 本文の束縛が確定済みカタログを読む CREATE・REFRESH を、DDL を積んだ後に実行しようとしたときの拒否。
+/// 文言は文の種類だけで、対象の名前・存在を含めない。
+fn after_ddl_unsupported() -> SqlSurfaceError {
+    SqlSurfaceError::transaction_feature_not_supported(
+        "this statement is not supported after DDL inside a transaction block yet",
+    )
+}
+
+impl EngineCore {
+    /// マテビューの DDL を Tx の共有 write txn へ積む。`execute_table_ddl_in_txn_inner` から呼ばれる。
+    /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。
+    pub(super) fn execute_matview_ddl_in_txn_inner<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        parsed: &ParsedSql,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
+        match parsed {
+            ParsedSql::CreateMaterializedView(stmt) => {
+                require_ddl(session, DdlStatementKind::CreateMaterializedView)?;
+                self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                crate::sql::schema_dependency::check_view_body(stmt.name(), stmt.body_sql())?;
+                if is_schema_key(stmt.name()) {
+                    return Err(schema_scoped_unsupported());
+                }
+                if txn.has_ddl() {
+                    return Err(after_ddl_unsupported());
+                }
+                txn.ensure_writer(ctx)?;
+                self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // 名前の存在確認は write txn 上で確定する（確定済みカタログは同じ Tx の変更を見ない）。
+                let exists = crate::catalog::relation_name_exists_in_txn(write_txn, stmt.name())
+                    .map_err(crate::sql::ddl::map_create_matview_error)?;
+                if exists {
+                    // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。
+                    return if stmt.if_not_exists() {
+                        Ok(SqlOutcome::CreateMaterializedView(
+                            crate::sql::ddl::CreateMaterializedViewOutcome {
+                                skipped: true,
+                                populated: false,
+                                own_rows: None,
+                            },
+                        ))
+                    } else {
+                        Err(SqlSurfaceError::DuplicateTable {
+                            name: stmt.name().to_string(),
+                        })
+                    };
+                }
+                txn.mark_ddl_started();
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
+                let outcome = self.create_materialized_view_body(write_txn, ctx, session, stmt)?;
+                txn.mark_ddl_done(false, Vec::new());
+                Ok(SqlOutcome::CreateMaterializedView(outcome))
+            }
+            ParsedSql::RefreshMaterializedView(stmt) => {
+                require_ddl(session, DdlStatementKind::RefreshMaterializedView)?;
+                if is_schema_key(stmt.name()) {
+                    return Err(schema_scoped_unsupported());
+                }
+                if txn.has_ddl() {
+                    return Err(after_ddl_unsupported());
+                }
+                txn.ensure_writer(ctx)?;
+                // 本体は先に旧実体を消すため、印は本体より前に立てる（失敗した Tx は COMMIT できない）。
+                txn.mark_ddl_started();
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                let outcome = self.refresh_materialized_view_body(write_txn, ctx, session, stmt)?;
+                txn.mark_ddl_done(false, Vec::new());
+                Ok(SqlOutcome::RefreshMaterializedView(outcome))
+            }
+            ParsedSql::DropMaterializedView(stmt) => {
+                require_ddl(session, DdlStatementKind::DropMaterializedView)?;
+                if stmt.names().iter().any(|n| is_schema_key(n)) {
+                    return Err(schema_scoped_unsupported());
+                }
+                txn.ensure_writer(ctx)?;
+                let snap = txn.mark_ddl_started();
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                let outcome =
+                    crate::sql::ddl::execute_drop_materialized_view_in_txn(write_txn, stmt)?;
+                if outcome.skipped {
+                    // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
+                    txn.restore_ddl_started(snap);
+                }
+                txn.mark_ddl_done(!outcome.skipped, Vec::new());
+                Ok(SqlOutcome::DropMaterializedView(outcome))
+            }
+            // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
+            _ => Err(internal()),
+        }
+    }
+}

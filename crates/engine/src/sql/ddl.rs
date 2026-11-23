@@ -3517,6 +3517,25 @@ pub(crate) fn execute_drop_materialized_view(
     })
 }
 
+/// [`execute_drop_materialized_view`] の本体を、明示・暗黙 Tx の共有 write txn へ積む版（SQL-80・TABLE-42 (5)）。
+/// begin・commit はしない（Tx の COMMIT が 1 回だけ行う）。エラーの写像は自動コミット側と共有する。
+pub(crate) fn execute_drop_materialized_view_in_txn(
+    write_txn: &redb::WriteTransaction,
+    validated: &ValidatedDropMaterializedView,
+) -> Result<DropMaterializedViewOutcome, SqlSurfaceError> {
+    let report = crate::catalog::materialized::drop_materialized_views_in_txn(
+        write_txn,
+        validated.names(),
+        validated.if_exists(),
+        validated.behavior(),
+    )
+    .map_err(map_drop_matview_error)?;
+    Ok(DropMaterializedViewOutcome {
+        skipped: report.dropped == 0,
+        cascaded: report.cascaded,
+    })
+}
+
 /// `Storage::drop_materialized_views` の [`CatalogError`] を SQL 表層の契約へ写像する
 /// （対象不存在 `42P01`、表・ビュー・索引名を指定 `42809`、依存が残存 `2BP01`、書き込みゲート
 /// 待機の超過 `55P03`）。文言に他テナントの情報・内部詳細を含めない。
