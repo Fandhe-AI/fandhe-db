@@ -28,7 +28,7 @@
 // 結線は #3340（`WITH HOLD` の受理と同時に FETCH／MOVE／Describe へ繋ぐ）。それまでは単体テストだけが呼ぶ。
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::catalog::policy::encode_policy_def;
+use crate::catalog::policy::{encode_policy_def, PolicyCommand};
 use crate::catalog::privilege::{
     relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
     RelationIdentity, MAX_IDENTITY_BYTES,
@@ -74,11 +74,12 @@ impl HeldCursorInvalidated {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VisibilityPrint {
     relation: String,
-    enabled: bool,
-    forced: bool,
+    /// 判定入力の `actor.row_security`（宣言時と再検査時の値を比較に含める。行セキュリティが無効な表でも切替を見逃さない）。
+    row_security: bool,
     /// `policy_applicability::decide` の結果（0: Skip、1: Apply、2: RejectRowSecurityOff）。
     decision: u8,
-    /// ポリシー定義の符号化（名前の昇順）。
+    /// `SELECT` の可視性に効くポリシー定義の符号化（読み取り側の `compose_layer` が SELECT で拾う `SELECT`／`ALL` のみ。
+    /// 判定が `Apply` の表だけ記録し、`Skip`・拒否の表と書き込み専用ポリシーは記録しない）。
     policies: Vec<Vec<u8>>,
 }
 
@@ -94,8 +95,8 @@ pub(crate) struct HeldCursorPremise {
     identities: Vec<(String, RelationIdentity)>,
     /// 到達した実表の定義（`CATALOG_TABLE` の格納バイト列）。列の型変更など、存在だけの `identities` では
     /// 見えない定義の変化を検知する。保持量は `identities` と合わせて [`MAX_IDENTITY_BYTES`] で打ち切る。
-    table_defs: Vec<(String, Vec<u8>)>,
-    /// 到達した relation が属する SCHEMA（`#<id>.` キーのもの。宣言時に USAGE を確認した対象）。操作ごとに USAGE を
+    table_defs: TableDefs,
+    /// 利用者が書いた名前（起点）が属する SCHEMA（`#<id>.` キーのもの。宣言時に USAGE を確認した対象。展開先は含めない）。操作ごとに USAGE を
     /// 引き直す。
     schema_ids: Vec<u64>,
     /// 権限ゲートへ渡した要求。`evaluate_in_txn` へそのまま渡す。
@@ -104,6 +105,9 @@ pub(crate) struct HeldCursorPremise {
     parsed_relations: Vec<String>,
     visibility: Vec<VisibilityPrint>,
 }
+
+/// 実表の定義（名前と `CATALOG_TABLE` の格納バイト列）の並び。
+type TableDefs = Vec<(String, Vec<u8>)>;
 
 /// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
 fn lookup_error(e: CatalogError) -> SqlSurfaceError {
@@ -115,12 +119,14 @@ fn lookup_error(e: CatalogError) -> SqlSurfaceError {
     }
 }
 
-/// 到達した全 relation の SCHEMA ID（`#<id>.` キー。裸の名前は SCHEMA を持たない）。重複は除く。
-fn schema_ids_of(identities: &[(String, RelationIdentity)]) -> Vec<u64> {
+/// 利用者が書いた名前（起点 `roots`）が属する SCHEMA ID（`#<id>.` キー。裸の名前は SCHEMA を持たない）。重複は除く。
+/// 宣言時の名前解決で USAGE を確認した対象だけで、ビューの展開先の SCHEMA は含めない（展開先の USAGE は呼び出し時に
+/// 要求されない。定義の照合 `identities` は引き続き展開先まで含める）。
+fn schema_ids_of(roots: &[String]) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
-    for (name, _) in identities {
+    for name in roots {
         if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
-            crate::catalog::namespace::RelationKey::parse(name)
+            crate::catalog::namespace::RelationKey::parse(name.as_str())
         {
             if !out.contains(&schema_id) {
                 out.push(schema_id);
@@ -130,12 +136,13 @@ fn schema_ids_of(identities: &[(String, RelationIdentity)]) -> Vec<u64> {
     out
 }
 
-/// 到達した実表の定義の格納バイト列を `src` で集める。`identities` が数えた保持量との合計が
-/// [`MAX_IDENTITY_BYTES`] を超えたら `Err`（untrusted 入力で無制限に保持しない）。
+/// 到達した実表の定義の格納バイト列を `src` で集め、`identities` 分を含む保持量の合計も返す。合計が
+/// [`MAX_IDENTITY_BYTES`] を超えたら `Err`（untrusted 入力で無制限に保持しない）。返した合計は可視性の指紋の
+/// 予算の起点になり、指紋全体で 1 つの上限（ADR D5）に収める。
 fn table_defs_in_txn<R: ReadSource>(
     src: &R,
     identities: &[(String, RelationIdentity)],
-) -> Result<Vec<(String, Vec<u8>)>, SqlSurfaceError> {
+) -> Result<(TableDefs, usize), SqlSurfaceError> {
     let mut total = identities
         .iter()
         .fold(0usize, |a, (_, id)| a.saturating_add(id.retained_bytes()));
@@ -155,7 +162,7 @@ fn table_defs_in_txn<R: ReadSource>(
         }
         out.push((name.clone(), bytes));
     }
-    Ok(out)
+    Ok((out, total))
 }
 
 /// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
@@ -165,9 +172,10 @@ fn visibility_in_txn<R: ReadSource>(
     tenant: &str,
     actor: &PolicyActor,
     identities: &[(String, RelationIdentity)],
+    used_bytes: usize,
 ) -> Result<Vec<VisibilityPrint>, SqlSurfaceError> {
     let mut out = Vec::new();
-    let mut total_bytes = 0usize;
+    let mut total_bytes = used_bytes;
     for (name, identity) in identities {
         // ポリシーが付くのは表だけ。ビュー・matview は基底表の指紋が覆う。
         if !matches!(identity, RelationIdentity::Table) {
@@ -179,10 +187,19 @@ fn visibility_in_txn<R: ReadSource>(
             PolicyDecision::Apply => 1,
             PolicyDecision::RejectRowSecurityOff => 2,
         };
-        let defs = crate::catalog::policy::list_policies_in_source(src, tenant, name)
-            .map_err(lookup_error)?;
-        let mut policies = Vec::with_capacity(defs.len());
+        let mut policies = Vec::new();
+        // 利用者ポリシーを適用しない表（Skip・拒否）は読み取りの可視性に定義が効かないので記録しない。
+        let defs = if decision == 1 {
+            crate::catalog::policy::list_policies_in_source(src, tenant, name)
+                .map_err(lookup_error)?
+        } else {
+            Vec::new()
+        };
         for def in &defs {
+            // 読み取り側 `compose_layer` の SELECT と同じ適用条件（書き込み専用ポリシーは除く）。
+            if def.command != PolicyCommand::Select && def.command != PolicyCommand::All {
+                continue;
+            }
             let bytes = encode_policy_def(def).map_err(lookup_error)?;
             total_bytes = total_bytes.saturating_add(bytes.len());
             if total_bytes > MAX_IDENTITY_BYTES {
@@ -194,8 +211,7 @@ fn visibility_in_txn<R: ReadSource>(
         }
         out.push(VisibilityPrint {
             relation: name.clone(),
-            enabled: state.enabled,
-            forced: state.forced,
+            row_security: actor.row_security,
             decision,
             policies,
         });
@@ -224,10 +240,10 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     {
         return Err(SqlSurfaceError::CursorNoLongerValid);
     }
-    let table_defs = table_defs_in_txn(src, &identities)?;
-    let schema_ids = schema_ids_of(&identities);
+    let (table_defs, used_bytes) = table_defs_in_txn(src, &identities)?;
+    let schema_ids = schema_ids_of(&roots);
     let actor = PolicyActor::from_session(session);
-    let visibility = visibility_in_txn(src, tenant, &actor, &identities)?;
+    let visibility = visibility_in_txn(src, tenant, &actor, &identities, used_bytes)?;
     Ok(HeldCursorPremise {
         tenant: tenant.to_string(),
         session_role_id: session.session_role_id(),
@@ -267,10 +283,10 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
         return Err(PremiseChanged);
     }
     // 実表の定義（列の型変更など）。比較できなければ（上限超過・読み取り失敗）`55000`。
-    match table_defs_in_txn(src, &now) {
-        Ok(defs) if defs == premise.table_defs => {}
+    let used_bytes = match table_defs_in_txn(src, &now) {
+        Ok((defs, used)) if defs == premise.table_defs => used,
         _ => return Err(PremiseChanged),
-    }
+    };
     // 2. `SET ROLE` 中なら、セッションのロールから現在ロールへ引き続き切り替えられるか（`SET ROLE` の認可と同じ判定）。
     if premise.current_role_id != premise.session_role_id {
         let (Some(from), Some(to)) = (premise.session_role_id, premise.current_role_id) else {
@@ -319,8 +335,8 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
     })?;
     // 4. 可視性の指紋。
     let actor = PolicyActor::from_session(session);
-    let visibility =
-        visibility_in_txn(src, &premise.tenant, &actor, &now).map_err(|_| PremiseChanged)?;
+    let visibility = visibility_in_txn(src, &premise.tenant, &actor, &now, used_bytes)
+        .map_err(|_| PremiseChanged)?;
     if visibility != premise.visibility {
         return Err(PremiseChanged);
     }

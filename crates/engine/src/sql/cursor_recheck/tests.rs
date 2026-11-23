@@ -138,7 +138,7 @@ fn outcomes_are_fixed_per_committed_state_and_snapshot_is_stable() {
 
     // S2: 定義を狭める置換と GRANT を 1 つの commit で確定。
     let txn = f.storage.begin_write_txn().expect("begin write");
-    put_view(&txn, "SELECT * FROM t WHERE embedding IS NOT NULL");
+    put_view(&txn, "SELECT * FROM t WHERE 1 = 0");
     upsert_acl_in_txn(
         &txn,
         TENANT,
@@ -194,7 +194,7 @@ fn caller_txn_uncommitted_view_must_also_pass() {
         code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
         "ok"
     );
-    put_view(&w, "SELECT * FROM t WHERE embedding IS NOT NULL");
+    put_view(&w, "SELECT * FROM t WHERE 1 = 0");
     assert_eq!(
         code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
         "55000"
@@ -353,6 +353,21 @@ fn visibility_change_is_premise_changed() {
         .expect("enable rls");
     assert_eq!(
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 行セキュリティが無効な表でも、宣言時と再検査時の `row_security` の差は指紋の不一致になる（fail-closed）。
+#[test]
+fn row_security_toggle_is_premise_changed() {
+    let f = fixture("rs-toggle");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let mut off = session();
+    off.set_row_security(false);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &off)),
         "55000"
     );
 }
