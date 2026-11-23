@@ -6797,14 +6797,23 @@ impl EngineCore {
             // Issue #3546: DDL を積んだ Tx の文の区間では、同じ Tx で作った表・ビュー・SEQUENCE を重ね見
             // （`sql::txn_overlay`）から存在ありとする。見落とすと先順位の `public` の関係（例:
             // `search_path = public, s`）を飛ばし、後順位の確定済み SCHEMA の同名表へ誤って解決し、別の表を
-            // 変更しうる。先順位がビューなら、そのビューへ解決されて DML は従来どおり拒否される。DROP 済みの表は
-            // 確定済みカタログの判定へ任せる（DROP 後の DML は許可リストが拒否する）。
-            if matches!(kind, NameKind::Relation)
-                && crate::sql::txn_overlay::overlay_relation_exists(&self.storage, key)
-            {
+            // 変更しうる。先順位がビューなら、そのビューへ解決されて DML は従来どおり拒否される。逆に、同じ Tx で
+            // 削除したビュー・SEQUENCE（`DROP COLUMN` の所有 SEQUENCE を含む）は確定済みカタログに残るため、
+            // 走査済みの重ね見に無い関係は確定済みカタログの表だけを引く。
+            use crate::sql::txn_overlay::{overlay_relation, OverlayRelation};
+            let overlay = if matches!(kind, NameKind::Relation) {
+                overlay_relation(&self.storage, key)
+            } else {
+                OverlayRelation::Unknown
+            };
+            if matches!(overlay, OverlayRelation::Present) {
                 return Ok(true);
             }
+            let tables_only = matches!(overlay, OverlayRelation::AbsentFromWriteTxn);
             let probe = |src: &redb::ReadTransaction| match kind {
+                NameKind::Relation if tables_only => {
+                    crate::catalog::table_exists_in_source(src, key)
+                }
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),
                 NameKind::Sequence => crate::catalog::sequence::sequence_exists_in(src, key),
@@ -11177,14 +11186,17 @@ impl EngineCore {
         }
         // SQL-80・Issue #3313: DDL を積んだ Tx では、確定済みカタログを読む解析（INSERT の存在確認）が
         // 同じ Tx で作った表を見落とさないよう、write txn 上のスキーマを文の区間だけ重ねて見る。
-        let _overlay_scope =
-            match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(&self.storage, txn) {
-                Ok(scope) => scope,
-                Err(e) => {
-                    txn.fail();
-                    return Err(e);
-                }
-            };
+        let _overlay_scope = match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
+            &self.storage,
+            txn,
+            session,
+        ) {
+            Ok(scope) => scope,
+            Err(e) => {
+                txn.fail();
+                return Err(e);
+            }
+        };
         // 構文・許可リスト検証のエラーも、明示トランザクション中なら種類を問わず
         // `Failed` へ遷移させる（PostgreSQL と同じ。`Active` のまま残すと後続の
         // `COMMIT` が先行する書き込みを永続化してしまう。PR #1041 レビュー指摘）。

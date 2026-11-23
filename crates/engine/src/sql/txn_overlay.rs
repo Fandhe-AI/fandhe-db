@@ -15,6 +15,7 @@
 
 use crate::catalog::TableSchema;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::mode::SessionState;
 use crate::sql::transaction::SessionTransaction;
 use crate::storage::Storage;
 use std::cell::RefCell;
@@ -27,6 +28,19 @@ struct Overlay {
     /// write txn 上のビュー・matview・SEQUENCE のキー（Issue #3546。未修飾名の解決が、同じ Tx で作った
     /// 先順位の非表の関係を飛ばして後順位の同名表へ落ちないよう、存在判定だけに使う）。
     non_table_relations: HashSet<String>,
+    /// `non_table_relations` を write txn から読んだか（未読なら存在判定は確定済みカタログへ任せる）。
+    relations_scanned: bool,
+}
+
+/// [`overlay_relation`] の判定結果。
+pub(crate) enum OverlayRelation {
+    /// 重ね見が無い・別の `Storage`・関係の走査を省いた文: 確定済みカタログで判定する。
+    Unknown,
+    /// 同じ Tx で作った（または write txn に在る）関係。
+    Present,
+    /// 走査済みで、表の重ね見にも write txn のビュー・matview・SEQUENCE にも無い。確定済みカタログに
+    /// 残るビュー・SEQUENCE は同じ Tx で削除済みなので、呼び出し元は確定済みカタログの**表だけ**を引く。
+    AbsentFromWriteTxn,
 }
 
 thread_local! {
@@ -49,6 +63,7 @@ impl TxnCatalogOverlayScope {
     pub(crate) fn enter(
         storage: &Storage,
         txn: &SessionTransaction<'_>,
+        session: &SessionState,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -66,13 +81,21 @@ impl TxnCatalogOverlayScope {
             };
             schemas.insert(name, entry);
         }
-        let non_table_relations =
-            crate::catalog::non_table_relation_keys_in(write_txn).map_err(|_| internal())?;
+        // 非表の関係の走査は、未修飾名の `search_path` 解決（`core.rs::with_search_path_lookup`）が走りうる
+        // セッションだけで行う。既定の path では存在判定が呼ばれず、カタログ規模の走査を省ける。
+        let relations_scanned =
+            session.search_path_may_hold_tenant_schema() || session.search_path_hides_public();
+        let non_table_relations = if relations_scanned {
+            crate::catalog::non_table_relation_keys_in(write_txn).map_err(|_| internal())?
+        } else {
+            HashSet::new()
+        };
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
                 schemas,
                 non_table_relations,
+                relations_scanned,
             })
         });
         Ok(Some(Self { prev }))
@@ -100,21 +123,24 @@ pub(crate) fn overlay_schema(storage: &Storage, name: &str) -> Option<Option<Tab
     })
 }
 
-/// 重ね見が、`name` を同じ Tx で作った（または write txn に存在する）関係として知っているか
-/// （表はスキーマあり、ビュー・matview・SEQUENCE はキーの有無。DROP 済みの表は `false`）。
-/// `search_path` の未修飾名の解決が、確定済みカタログだけでは先順位の関係を見落とすのを防ぐ
-/// （Issue #3546。`core.rs::with_search_path_lookup` の存在判定が使う）。
-pub(crate) fn overlay_relation_exists(storage: &Storage, name: &str) -> bool {
+/// 未修飾名の解決が引く関係 `name` を、重ね見がどう見ているか（表はスキーマあり、ビュー・matview・SEQUENCE は
+/// write txn のキーの有無。Issue #3546。`core.rs::with_search_path_lookup` の存在判定が使う）。
+pub(crate) fn overlay_relation(storage: &Storage, name: &str) -> OverlayRelation {
     OVERLAY.with(|cell| {
         let guard = cell.borrow();
         let Some(overlay) = guard.as_ref() else {
-            return false;
+            return OverlayRelation::Unknown;
         };
-        if overlay.storage_addr != addr_of(storage) {
-            return false;
+        if overlay.storage_addr != addr_of(storage) || !overlay.relations_scanned {
+            return OverlayRelation::Unknown;
         }
-        matches!(overlay.schemas.get(name), Some(Some(_)))
+        if matches!(overlay.schemas.get(name), Some(Some(_)))
             || overlay.non_table_relations.contains(name)
+        {
+            OverlayRelation::Present
+        } else {
+            OverlayRelation::AbsentFromWriteTxn
+        }
     })
 }
 

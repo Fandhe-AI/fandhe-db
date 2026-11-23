@@ -868,11 +868,13 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
             return Ok(());
         }
-        let resolution =
-            self.core
-                .with_search_path_lookup(self.ctx.tenant_id(), session, None, |lookup| {
-                    crate::sql::search_path::resolve_path_refs(session, tokens, &[], lookup)
-                })?;
+        let read_snap = self.begin_snapshot()?;
+        let resolution = self.core.with_search_path_lookup(
+            self.ctx.tenant_id(),
+            session,
+            read_snap,
+            |lookup| crate::sql::search_path::resolve_path_refs(session, tokens, &[], lookup),
+        )?;
         crate::sql::search_path::apply_rewrites(tokens, resolution.rewrites);
         Ok(())
     }
@@ -883,11 +885,31 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     fn relation_schema(&self, key: &str) -> Result<TableSchema, SqlSurfaceError> {
         match &self.txn {
             HostTxn::Trigger(b) => b.handle.table_schema(key),
-            HostTxn::Session(_) => self
-                .core
-                .storage
-                .get_table_schema(key)
-                .map_err(|_| SqlSurfaceError::undefined_table("relation")),
+            HostTxn::Session(_) => {
+                let not_found = |_| SqlSurfaceError::undefined_table("relation");
+                match self.begin_snapshot()? {
+                    Some(snap) => {
+                        crate::catalog::get_table_schema_in_txn(snap, key).map_err(not_found)
+                    }
+                    None => self.core.storage.get_table_schema(key).map_err(not_found),
+                }
+            }
+        }
+    }
+
+    /// セッション文脈で、明示 Tx の writer 取得前なら `BEGIN` 時点のスナップショットを返す。埋め込み SQL の
+    /// 解析（`run_tokens`）と同じ読み取り元にそろえ、事前検査・型宣言の表解決が実行先の表とずれないようにする。
+    /// それ以外（トリガ発火文脈・Tx 外・writer 取得後）は `None`。
+    fn begin_snapshot(&self) -> Result<Option<&redb::ReadTransaction>, SqlSurfaceError> {
+        let HostTxn::Session(txn) = &self.txn else {
+            return Ok(None);
+        };
+        if txn.status() != TransactionStatus::InTransaction {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            TxnReadSource::BeginSnapshot(snap) => Ok(Some(snap)),
+            _ => Ok(None),
         }
     }
 }

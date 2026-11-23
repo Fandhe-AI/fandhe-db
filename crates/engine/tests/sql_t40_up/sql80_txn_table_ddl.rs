@@ -1027,10 +1027,7 @@ fn update_delete_returning_after_ddl_on_a_legacy_id_table() {
         "UPDATE lt SET body = 'u2' WHERE id = 2 RETURNING id, body, extra",
     ));
     assert_eq!(r.rows.len(), 1);
-    assert_eq!(
-        r.rows[0].cells[0],
-        engine::sql::exec::Cell::SignedInteger(2)
-    );
+    assert_eq!(r.rows[0].cells[0], engine::sql::exec::Cell::Integer(2));
     assert_eq!(
         r.rows[0].cells[1],
         engine::sql::exec::Cell::Text("u2".into())

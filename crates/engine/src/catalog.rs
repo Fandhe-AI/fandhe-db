@@ -18950,6 +18950,19 @@ pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSou
     Ok(keys)
 }
 
+/// `key` が表として登録済みかを読み取り源で判定する（ビュー・matview・SEQUENCE は見ない。Issue #3546。
+/// 同じ Tx のビュー・SEQUENCE の削除を write txn の走査結果で判定する経路が、確定済みカタログの表だけを引くために使う）。
+pub(crate) fn table_exists_in_source<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    key: &str,
+) -> Result<bool> {
+    match src.open_table(CATALOG_TABLE) {
+        Ok(t) => Ok(t.get(key)?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// `key` が表・ビュー・matview のいずれかとして登録済みかを読み取り源で判定する。
 fn relation_exists_in_source<R: crate::storage::read_source::ReadSource>(
     src: &R,
