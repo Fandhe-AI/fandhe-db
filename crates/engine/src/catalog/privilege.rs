@@ -467,6 +467,7 @@ fn collect_matching<R: ReadSource>(
     limit: usize,
     after: Option<&AclKey>,
     pred: &dyn Fn(u8, &str, &str) -> bool,
+    interruptible: bool,
 ) -> Result<MatchBatch> {
     let table = match src.open_table(ACL_TABLE) {
         Ok(t) => t,
@@ -483,6 +484,11 @@ fn collect_matching<R: ReadSource>(
     };
     let mut cursor = None;
     for entry in iter {
+        // Issue #3552: 無関係な行も含めて全テナントの ACL を読み進めるため、`interruptible` のときは
+        // 文の期限・切断検出を確認する（commit 前の `Err`。呼び出し元は txn を破棄する）。
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         let (k, v) = entry?;
         let (t, kind, key, col, grantee, grantor) = k.value();
         if pred(kind, key, col) {
@@ -509,15 +515,20 @@ fn collect_matching<R: ReadSource>(
 fn remove_matching(
     write_txn: &redb::WriteTransaction,
     pred: &dyn Fn(u8, &str, &str) -> bool,
+    interruptible: bool,
 ) -> Result<()> {
     let mut cursor: Option<AclKey> = None;
     loop {
-        let (batch, next) = collect_matching(write_txn, SWEEP_BATCH, cursor.as_ref(), pred)?;
+        let (batch, next) =
+            collect_matching(write_txn, SWEEP_BATCH, cursor.as_ref(), pred, interruptible)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(ACL_TABLE)?;
         for ((t, kind, key, col, grantee, grantor), _) in &batch {
+            if interruptible {
+                crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            }
             table.remove((
                 t.as_str(),
                 *kind,
@@ -538,15 +549,20 @@ fn move_matching(
     write_txn: &redb::WriteTransaction,
     pred: &dyn Fn(u8, &str, &str) -> bool,
     rewrite: &dyn Fn(&AclKey) -> AclKey,
+    interruptible: bool,
 ) -> Result<()> {
     let mut cursor: Option<AclKey> = None;
     loop {
-        let (batch, next) = collect_matching(write_txn, SWEEP_BATCH, cursor.as_ref(), pred)?;
+        let (batch, next) =
+            collect_matching(write_txn, SWEEP_BATCH, cursor.as_ref(), pred, interruptible)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(ACL_TABLE)?;
         for (old, blob) in &batch {
+            if interruptible {
+                crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            }
             let new = rewrite(old);
             table.remove((
                 old.0.as_str(),
@@ -586,9 +602,21 @@ pub(crate) fn remove_relation_acl_in_txn(
     write_txn: &redb::WriteTransaction,
     relation_key: &str,
 ) -> Result<()> {
-    remove_matching(write_txn, &|kind, key, _| {
-        is_relation_row(kind) && key == relation_key
-    })
+    remove_relation_acl_with(write_txn, relation_key, false)
+}
+
+/// [`remove_relation_acl_in_txn`] の本体。`interruptible` が真なら走査・適用で中断を確認する
+/// （改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
+fn remove_relation_acl_with(
+    write_txn: &redb::WriteTransaction,
+    relation_key: &str,
+    interruptible: bool,
+) -> Result<()> {
+    remove_matching(
+        write_txn,
+        &|kind, key, _| is_relation_row(kind) && key == relation_key,
+        interruptible,
+    )
 }
 
 /// relation の改名に追随して全テナント分の表・列の付与を新しいキーへ移す。改名先に残っていた孤児の行は先に
@@ -601,7 +629,8 @@ pub(crate) fn rename_relation_acl_in_txn(
     if old_key == new_key {
         return Ok(());
     }
-    remove_relation_acl_in_txn(write_txn, new_key)?;
+    // 改名は走査・移送とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    remove_relation_acl_with(write_txn, new_key, true)?;
     move_matching(
         write_txn,
         &|kind, key, _| is_relation_row(kind) && key == old_key,
@@ -615,6 +644,7 @@ pub(crate) fn rename_relation_acl_in_txn(
                 old.5,
             )
         },
+        true,
     )
 }
 
@@ -624,9 +654,21 @@ pub(crate) fn remove_column_acl_in_txn(
     relation_key: &str,
     column: &str,
 ) -> Result<()> {
-    remove_matching(write_txn, &|kind, key, col| {
-        kind == KIND_COLUMN && key == relation_key && col == column
-    })
+    remove_column_acl_with(write_txn, relation_key, column, false)
+}
+
+/// [`remove_column_acl_in_txn`] の本体（`interruptible` の意味は [`remove_relation_acl_with`] と同じ）。
+fn remove_column_acl_with(
+    write_txn: &redb::WriteTransaction,
+    relation_key: &str,
+    column: &str,
+    interruptible: bool,
+) -> Result<()> {
+    remove_matching(
+        write_txn,
+        &|kind, key, col| kind == KIND_COLUMN && key == relation_key && col == column,
+        interruptible,
+    )
 }
 
 /// 列の改名に追随して全テナント分の付与を新しい列名へ移す。改名先の列名に残っていた孤児の行は先に消す。
@@ -639,7 +681,8 @@ pub(crate) fn rename_column_acl_in_txn(
     if old_column == new_column {
         return Ok(());
     }
-    remove_column_acl_in_txn(write_txn, relation_key, new_column)?;
+    // 改名は走査・移送とも文の期限・切断検出を確認する（Issue #3552）。
+    remove_column_acl_with(write_txn, relation_key, new_column, true)?;
     move_matching(
         write_txn,
         &|kind, key, col| kind == KIND_COLUMN && key == relation_key && col == old_column,
@@ -653,6 +696,7 @@ pub(crate) fn rename_column_acl_in_txn(
                 old.5,
             )
         },
+        true,
     )
 }
 

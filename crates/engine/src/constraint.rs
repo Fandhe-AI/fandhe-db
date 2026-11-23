@@ -2941,6 +2941,7 @@ impl<'a> FkKeyRecoder<'a> {
 /// （`(tenant_id, 0)..=(tenant_id, u64::MAX)`。TABLE-12）に閉じ、他テナントの
 /// 行には一切触れない——他テナントだけが持つ値は「不在」と同じ結果になり、
 /// 応答・処理経路のいずれにも他テナントの行の有無が現れない（RLS-9）。
+#[allow(clippy::too_many_arguments)]
 fn verify_required_parent_keys(
     write_txn: &redb::WriteTransaction,
     parent_table: &str,
