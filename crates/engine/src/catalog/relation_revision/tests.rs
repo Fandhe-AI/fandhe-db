@@ -322,3 +322,82 @@ fn fingerprint_includes_table_definition() {
     assert_eq!(fp.len(), 1);
     assert_eq!(fp[0].table_definition, table_bytes(&s, "t"));
 }
+
+/// matview の `REFRESH`（`populated` の書き戻し）と `WITH NO DATA` への戻しの前後で、版も指紋全体も変わらない
+/// （行の状態の変化は定義の変化ではない。#3340 の結線後に誤失効しない。Issue #3581）。
+#[test]
+fn matview_refresh_keeps_fingerprint_and_revision() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    let (_g, s) = open("relrev-matview-refresh");
+    s.create_table(&t_schema("base")).expect("base");
+    let def = crate::catalog::materialized::MaterializedViewDef {
+        name: "mv".to_string(),
+        base_relations: vec!["base".to_string()],
+        body_sql: "SELECT a FROM base".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("a", ColumnType::Text, true)],
+        populated: false,
+    };
+    s.create_materialized_view(&def).expect("mv");
+    let fp = |s: &Storage| {
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["mv".to_string()]).expect("fp")
+    };
+    let f0 = fp(&s);
+    let r0 = rev(&s, "mv");
+    // populated: false -> true
+    s.replace_materialized_view_entities("mv", &[], 10)
+        .expect("refresh");
+    assert_eq!(rev(&s, "mv"), r0);
+    assert_eq!(fp(&s), f0);
+    // populated: true -> false
+    s.clear_materialized_view_entities("mv").expect("clear");
+    assert_eq!(rev(&s, "mv"), r0);
+    assert_eq!(fp(&s), f0);
+}
+
+/// 実表定義の複製は残り予算を超える場合に拒否され、予算内なら格納バイト列と一致する（Issue #3581）。
+#[test]
+fn table_definition_copy_is_bounded_by_remaining_budget() {
+    use crate::catalog::privilege::table_definition_bytes_in_txn;
+    let (_g, s) = open("relrev-tabledef-limit");
+    s.create_table(&t_schema("t")).expect("table");
+    let bytes = table_bytes(&s, "t");
+    let rt = s.db().begin_read().expect("read");
+    assert!(table_definition_bytes_in_txn(&rt, "t", bytes.len() - 1).is_err());
+    assert_eq!(
+        table_definition_bytes_in_txn(&rt, "t", bytes.len()).expect("ok"),
+        Some(bytes)
+    );
+    assert_eq!(
+        table_definition_bytes_in_txn(&rt, "absent", 0).expect("none"),
+        None
+    );
+}
+
+/// 複数表の `DROP TABLE` は全対象の版を 1 回の一括削除で消す。版の表が無い DB では空の表を作らない（Issue #3581）。
+#[test]
+fn multi_table_drop_removes_all_revisions() {
+    let (_g, s) = open("relrev-multi-drop");
+    s.create_table(&t_schema("t1")).expect("t1");
+    s.create_table(&t_schema("t2")).expect("t2");
+    assert!(rev(&s, "t1") >= 1 && rev(&s, "t2") >= 1);
+    s.drop_tables(
+        &["t1".to_string(), "t2".to_string()],
+        false,
+        DropBehavior::Restrict,
+    )
+    .expect("drop");
+    assert_eq!(rev(&s, "t1"), 0);
+    assert_eq!(rev(&s, "t2"), 0);
+
+    let (_g2, s2) = open("relrev-multi-remove-noop");
+    let w = s2.db().begin_write().expect("write");
+    remove_relation_revisions_in_txn(&w, ["x", "y"]).expect("remove");
+    w.commit().expect("commit");
+    let rt = s2.db().begin_read().expect("read");
+    assert!(matches!(
+        redb::ReadTransaction::open_table(&rt, RELATION_REVISION_TABLE),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+}

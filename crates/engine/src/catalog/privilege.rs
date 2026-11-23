@@ -959,12 +959,31 @@ fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>
 }
 
 /// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。
-fn table_definition_bytes_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<Option<Vec<u8>>> {
-    match src.open_table(super::CATALOG_TABLE) {
-        Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+/// 値が `limit` バイトを超えるときは、redb の値を借用している間に長さを検査して `Err` を返し、複製しない
+/// （カタログ値は最大 2 MiB。残り予算を超える定義を照合のたびに確保しないため）。
+pub(super) fn table_definition_bytes_in_txn<R: ReadSource>(
+    src: &R,
+    key: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let table = match src.open_table(super::CATALOG_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = match table.get(key)? {
+        Some(v) => {
+            let bytes = v.value();
+            if bytes.len() > limit {
+                return Err(CatalogError::ViewLimitExceeded(
+                    "referenced relation definitions are too large".to_string(),
+                ));
+            }
+            Some(bytes.to_vec())
+        }
+        None => None,
+    };
+    Ok(found)
 }
 
 /// 持ち越しカーソルの定義の再検査（#3340。設計記録 `docs/design/sql-cursor-with-hold.md` の D4・Issue #3581）が
@@ -991,7 +1010,12 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
         };
         let table_definition = match identity {
             RelationIdentity::Table => {
-                table_definition_bytes_in_txn(src, &name)?.ok_or_else(|| {
+                // 残り予算（同一性・版の課金を引いた後）を超える定義は、複製する前に拒否する。
+                let remaining = MAX_IDENTITY_BYTES
+                    .saturating_sub(total_bytes)
+                    .saturating_sub(identity.retained_bytes())
+                    .saturating_sub(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
+                table_definition_bytes_in_txn(src, &name, remaining)?.ok_or_else(|| {
                     CatalogError::CorruptSchema("table vanished within snapshot".to_string())
                 })?
             }

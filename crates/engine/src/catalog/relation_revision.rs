@@ -66,8 +66,21 @@ pub(crate) fn remove_relation_revision_in_txn(
     write_txn: &redb::WriteTransaction,
     key: &str,
 ) -> Result<()> {
+    remove_relation_revisions_in_txn(write_txn, [key])
+}
+
+/// `keys` の版の行をまとめて消す（複数表の `DROP TABLE` 用）。版の表の存在確認は 1 回だけ行い、
+/// 存在すれば同じハンドルで全キーを消す。表が無ければ（導入前の DB）作らず何もしない。
+pub(crate) fn remove_relation_revisions_in_txn<'a>(
+    write_txn: &redb::WriteTransaction,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut keys = keys.into_iter().peekable();
+    if keys.peek().is_none() {
+        return Ok(());
+    }
     // 表が無い（導入前の DB の最初の DROP 等）ときに `open_table_logged` が空の表を作って永続化しないよう、
-    // 存在を確認してから記録付きハンドルを開く。
+    // 存在を確認してから記録付きハンドルを開く。物理表の一覧走査を対象数だけ繰り返さないよう 1 回に束ねる。
     let exists = write_txn
         .list_tables()?
         .any(|h| h.name() == RELATION_REVISION_TABLE.name());
@@ -75,7 +88,9 @@ pub(crate) fn remove_relation_revision_in_txn(
         return Ok(());
     }
     let mut table = write_txn.open_table_logged(RELATION_REVISION_TABLE)?;
-    table.remove(key)?;
+    for key in keys {
+        table.remove(key)?;
+    }
     Ok(())
 }
 

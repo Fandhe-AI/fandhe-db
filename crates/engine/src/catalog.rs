@@ -14068,7 +14068,6 @@ impl Storage {
                 if table.remove(name)?.is_none() {
                     return Err(CatalogError::TableNotFound(name.to_string()));
                 }
-                relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
             }
             // `CATALOG_TABLE` のハンドルは上のブロックを抜けた時点で解放済み
             // （`TableAlreadyOpen` 回避）。
@@ -14098,6 +14097,8 @@ impl Storage {
             crate::storage::commit_log::note_ddl(write_txn, name);
             bump_table_generation_in_txn(write_txn, name)?;
         }
+        // 定義の版（Issue #3581）は版の表の存在確認を 1 回に束ねて全対象ぶんを消す。
+        relation_revision::remove_relation_revisions_in_txn(write_txn, existing.iter().copied())?;
         // 索引宣言（TASK-206・INDEX-7、Issue #908）は 1 回にまとめる（カタログ世代の bump も 1 回）。
         retain_index_defs_in_txn(write_txn, |def| !existing.contains(&def.table.as_str()))?;
         // 削除した表が所有する SEQUENCE（SERIAL 等）を同じ txn で道連れにする（TABLE-24・
