@@ -493,6 +493,17 @@ fn affected(o: SqlOutcome) -> u64 {
     }
 }
 
+/// `RETURNING` 付き DML の結果（投影列・返却行）を取り出す。
+fn returning_of(o: SqlOutcome) -> engine::sql::exec::QueryResult {
+    match o {
+        SqlOutcome::Returning(r) => {
+            assert_eq!(r.result.rows.len() as u64, r.rows_affected);
+            r.result
+        }
+        other => panic!("expected a RETURNING outcome, got {other:?}"),
+    }
+}
+
 fn seed_three_tenants(core: &EngineCore) {
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -651,15 +662,22 @@ fn update_delete_truncate_after_create_table_and_index() {
         )),
         1
     );
-    // RETURNING 付き。
+    // RETURNING 付き（UPDATE 後の値が返る）。
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE t SET body = 'u3' WHERE id = 3 RETURNING id, body",
+    ));
+    assert_eq!(r.columns.len(), 2);
+    assert_eq!(r.rows.len(), 1);
     assert_eq!(
-        affected(tx_ok(
-            &core,
-            &mut session,
-            &mut txn,
-            "UPDATE t SET body = 'u3' WHERE id = 3 RETURNING id"
-        )),
-        1
+        r.rows[0].cells[0],
+        engine::sql::exec::Cell::SignedInteger(3)
+    );
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("u3".into())
     );
     // 一意索引の違反（23505）は Tx を Failed にする。
     assert_eq!(
@@ -697,14 +715,22 @@ fn update_delete_truncate_after_create_table_and_index() {
         )),
         1
     );
+    // RETURNING 付き（DELETE 前の値が返る）。
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DELETE FROM t WHERE body = 'b2' RETURNING id, body",
+    ));
+    assert_eq!(r.columns.len(), 2);
+    assert_eq!(r.rows.len(), 1);
     assert_eq!(
-        affected(tx_ok(
-            &core,
-            &mut session,
-            &mut txn,
-            "DELETE FROM t WHERE body = 'b2' RETURNING id"
-        )),
-        1
+        r.rows[0].cells[0],
+        engine::sql::exec::Cell::SignedInteger(2)
+    );
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("b2".into())
     );
     assert_eq!(
         tx_rows(
@@ -764,32 +790,53 @@ fn dml_after_ddl_never_crosses_tenants() {
         "ALTER TABLE t ADD COLUMN c TEXT",
     )
     .expect("alter");
-    assert_eq!(
-        affected(
-            txt(
-                &core,
-                t,
-                &mut session,
-                &mut txn,
-                "UPDATE t SET c = 'a' WHERE id > 0 RETURNING id"
-            )
-            .expect("upd")
-        ),
-        2
+    // 同一 Tx で追加した列 c を RETURNING で束縛でき、alice の行だけが返る。
+    let r = returning_of(
+        txt(
+            &core,
+            t,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'a' WHERE id > 0 RETURNING id, c",
+        )
+        .expect("upd"),
     );
+    assert_eq!(r.columns.len(), 2);
+    let mut ids: Vec<engine::sql::exec::Cell> = r.rows.iter().map(|x| x.cells[0].clone()).collect();
+    ids.sort_by_key(|c| format!("{c:?}"));
     assert_eq!(
-        affected(
-            txt(
-                &core,
-                t,
-                &mut session,
-                &mut txn,
-                "DELETE FROM t WHERE id > 0 RETURNING id"
-            )
-            .expect("del")
-        ),
-        2
+        ids,
+        vec![
+            engine::sql::exec::Cell::SignedInteger(10),
+            engine::sql::exec::Cell::SignedInteger(11)
+        ]
     );
+    for row in &r.rows {
+        assert_eq!(row.cells[1], engine::sql::exec::Cell::Text("a".into()));
+    }
+    // DELETE の RETURNING は削除前（UPDATE 後）の値を返す。
+    let r = returning_of(
+        txt(
+            &core,
+            t,
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE id > 0 RETURNING id, c",
+        )
+        .expect("del"),
+    );
+    let mut ids: Vec<engine::sql::exec::Cell> = r.rows.iter().map(|x| x.cells[0].clone()).collect();
+    ids.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(
+        ids,
+        vec![
+            engine::sql::exec::Cell::SignedInteger(10),
+            engine::sql::exec::Cell::SignedInteger(11)
+        ]
+    );
+    for row in &r.rows {
+        assert_eq!(row.cells[1], engine::sql::exec::Cell::Text("a".into()));
+    }
     // bob の行（id 20）は件数にも結果にも現れない。
     assert_eq!(
         affected(
@@ -824,14 +871,20 @@ fn dml_after_ddl_never_crosses_tenants() {
         "ALTER TABLE t ADD COLUMN c TEXT",
     )
     .expect("alter");
+    // alice の行を 1 件だけ消して 1 件残し、TRUNCATE が実際に残りを消すことを確かめる。
     txt(
         &core,
         t,
         &mut session,
         &mut txn,
-        "DELETE FROM t WHERE id > 0",
+        "DELETE FROM t WHERE id = 10",
     )
     .expect("del");
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        1,
+        "one alice row remains before TRUNCATE"
+    );
     txt(&core, t, &mut session, &mut txn, "TRUNCATE t").expect("truncate");
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
@@ -873,9 +926,36 @@ fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
         assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
         assert!(read_rows(&core, tenant, "SELECT c FROM t").is_err());
     }
+    // 世代を再利用させる: 取り消した列 c とは別の列 d を確定し、値も変える。
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "ALTER TABLE t ADD COLUMN d INTEGER",
+    )
+    .expect("alter d");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "UPDATE t SET d = 5 WHERE id = 10",
+    )
+    .expect("update d");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
+        assert!(
+            read_rows(&core, tenant, "SELECT c FROM t").is_err(),
+            "{tenant}: rolled back column must not appear"
+        );
+        let expect = usize::from(tenant == "alice");
+        assert_eq!(
+            read_rows(&core, tenant, "SELECT id FROM t WHERE d = 5"),
+            Ok(expect),
+            "{tenant}: committed column d and value visible only to the owner"
+        );
+    }
 }
 
 #[test]
+// tracked: #3533
 fn dml_forms_still_rejected_after_ddl() {
     // 独自の read txn を開く形・DROP の後は固定文言の 0A000 のまま（fail-closed）。
     let (core, _guard) = new_core("sql80-dml-still-rejected");
