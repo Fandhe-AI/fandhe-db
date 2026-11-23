@@ -2827,9 +2827,9 @@ mod motion_parity {
     fn outcome(sql: &str) -> String {
         let limits = crate::result_limits::ResultLimits::default();
         let lexed = if sql.contains('$') {
-            crate::sql::lexer::tokenize_with_params(sql)
+            crate::sql::lexer::tokenize_with_params_motion(sql)
         } else {
-            crate::sql::lexer::tokenize_marked(sql)
+            crate::sql::lexer::tokenize_marked_motion(sql)
         };
         let tokens = match lexed {
             Ok(t) => t,
@@ -2850,6 +2850,50 @@ mod motion_parity {
             | Ok(CursorStatement::Move { name, direction }) => format!("OK {name} {direction:?}"),
             Ok(other) => format!("OTHER {other:?}"),
             Err(e) => format!("ERR {}", e.wire_code()),
+        }
+    }
+
+    /// 公開の字句解析（`tokenize_marked`・`tokenize_with_params`）の返り値は main と同じで、`FETCH`／`MOVE` の
+    /// 引用印は内部専用の `*_motion` 変種だけが付ける。内部の印（`QuotedNull`）を `Ident` へ戻すと、公開の
+    /// 返り値（main が `QuotedNull` にする `NULL`・`ARRAY`・`DEFAULT`・`CASE`・SQL 値関数予約語を除く）と
+    /// 全入力で一致する。
+    #[test]
+    fn public_lexer_output_is_unchanged_by_motion_marks() {
+        let main_marked = |w: &str| {
+            ["NULL", "ARRAY", "DEFAULT", "CASE"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+                || crate::sql::lexer::is_value_function_keyword(w)
+        };
+        for sql in cases() {
+            let (public, internal) = if sql.contains('$') {
+                (
+                    crate::sql::lexer::tokenize_with_params(&sql),
+                    crate::sql::lexer::tokenize_with_params_motion(&sql),
+                )
+            } else {
+                (
+                    crate::sql::lexer::tokenize_marked(&sql),
+                    crate::sql::lexer::tokenize_marked_motion(&sql),
+                )
+            };
+            let (Ok(public), Ok(internal)) = (public, internal) else {
+                continue;
+            };
+            let restored: Vec<Token> = internal
+                .into_iter()
+                .map(|t| match t {
+                    Token::QuotedNull(w) if !main_marked(&w) => Token::Ident(w),
+                    other => other,
+                })
+                .collect();
+            assert_eq!(public, restored, "{sql}");
+            // 公開の返り値には、引用付きの向き語・名前の印が現れない。
+            for t in &public {
+                if let Token::QuotedNull(w) = t {
+                    assert!(main_marked(w), "{sql}: {w}");
+                }
+            }
         }
     }
 
@@ -2874,8 +2918,8 @@ mod motion_parity {
             }
             if main != now {
                 // main との差は、引用を一切含まず（文頭語も引用なし）区切り語を省いただけの形の受理。
-                let tokens = crate::sql::lexer::tokenize_marked(&sql)
-                    .or_else(|_| crate::sql::lexer::tokenize_with_params(&sql))
+                let tokens = crate::sql::lexer::tokenize_marked_motion(&sql)
+                    .or_else(|_| crate::sql::lexer::tokenize_with_params_motion(&sql))
                     .expect("tokenize");
                 let has_delimiter = tokens.iter().skip(1).any(|t| {
                     matches!(t, Token::Keyword(Keyword::From))
