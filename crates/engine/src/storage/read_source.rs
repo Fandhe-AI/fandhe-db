@@ -171,6 +171,21 @@ impl ReadSource for redb::WriteTransaction {
     }
 }
 
+/// 存在確認済みの内部表を、共有 write txn から読み取り専用ハンドルで開く（Issue #3547）。
+/// [`ReadSource::open_table`] の `list_tables` 走査を呼び出し側が文内で 1 回に抑えたいときの入口で、
+/// 戻り値は [`WriteTxnReadTable`] のため変更系メソッドへ到達できない。表が無いときに作成してしまう
+/// 副作用があるため、**呼び出し側が存在を確認済みであること**を前提とする。
+pub(crate) fn open_existing_table_read_only<'s, K: Key + 'static, V: Value + 'static>(
+    write_txn: &'s redb::WriteTransaction,
+    def: TableDefinition<'_, K, V>,
+) -> Result<WriteTxnReadTable<'s, K, V>, TableError> {
+    // 許可（clippy::disallowed_methods）: 存在確認済みのため表は作られず、戻り値は変更系を公開しない
+    // [`WriteTxnReadTable`] に包む（`ReadSource::open_table` と同じ理由）。
+    #[allow(clippy::disallowed_methods)]
+    let table = redb::WriteTransaction::open_table(write_txn, def);
+    table.map(WriteTxnReadTable)
+}
+
 /// キャッシュ経路のように確定済みスナップショットを必須とする箇所向けの取得口。
 /// 書き込みトランザクション由来（[`ReadSource::snapshot`] が `None`）では、呼び出し元が
 /// キャッシュ群をすべて `None` に落とすため本関数は呼ばれない。万一呼ばれた場合は

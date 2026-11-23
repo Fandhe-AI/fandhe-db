@@ -362,6 +362,7 @@ impl EngineCore {
                 let existing_noop = stmt.if_not_exists
                     && crate::catalog::relation_name_exists_in_txn(write_txn, &stmt.table_name)
                         .map_err(|_| internal())?;
+                let mut prechecked = None;
                 if !existing_noop {
                     // 何も書かない拒否（`42P16`・SERIAL/IDENTITY の `0A000` 等）は、DDL を積んだ印を立てる前に
                     // 返す（`ROLLBACK TO` で戻せるままにする）。
@@ -374,11 +375,11 @@ impl EngineCore {
                             stmt.table_name.clone(),
                         ));
                     }
-                    crate::sql::ddl::precheck_create_table_in_txn(
-                        &self.storage,
+                    prechecked = Some(crate::sql::ddl::precheck_create_table_in_txn(
+                        write_txn,
                         stmt,
                         &self.schema_limits,
-                    )?;
+                    )?);
                 }
                 // 既存名への `IF NOT EXISTS` は何も変えない成功のため、DDL を積んだ印を立てない。
                 if !existing_noop {
@@ -387,9 +388,9 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, &stmt.table_name);
                 let outcome = crate::sql::ddl::execute_create_table_in_txn(
-                    &self.storage,
                     write_txn,
                     stmt,
+                    prechecked,
                     &self.schema_limits,
                 )?;
                 txn.mark_ddl_done(false, Vec::new());

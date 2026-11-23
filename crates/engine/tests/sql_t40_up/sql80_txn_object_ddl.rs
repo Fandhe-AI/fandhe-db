@@ -10,6 +10,7 @@
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::row_codec::ArrayValue;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::exec::Cell;
 use engine::sql::mode::SessionState;
@@ -802,5 +803,624 @@ fn create_type_validation_failure_does_not_hold_the_writer() {
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     auto_ok(&core, "alice", "CREATE SEQUENCE after_bad");
+    rollback(&core, &mut session, &mut txn);
+}
+// ---------------------------------------------------------------------------
+// 同じ Tx で作った ENUM 型を CREATE TABLE の列型に使う（Issue #3547・SQL-80）
+// ---------------------------------------------------------------------------
+
+const MOOD_TABLE: &str = "CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood DEFAULT 'ok', ms mood[4])";
+
+/// `tm` の `id` 行の (m, ms) セルを返す（ENUM・ENUM 配列の読み戻し確認用）。
+fn tm_row(core: &EngineCore, id: u64) -> (Cell, Cell) {
+    let r = core
+        .execute_sql(
+            &ctx("alice"),
+            &format!("SELECT m, ms FROM tm WHERE id = {id} LIMIT 10"),
+        )
+        .expect("select tm");
+    assert_eq!(r.rows.len(), 1, "id={id} は 1 行: {:?}", r.rows);
+    (r.rows[0].cells[0].clone(), r.rows[0].cells[1].clone())
+}
+
+fn enum_array(labels: &[&str]) -> Cell {
+    Cell::Array(ArrayValue::Enum(
+        labels.iter().map(|l| Some((*l).to_string())).collect(),
+    ))
+}
+
+#[test]
+fn enum_type_created_in_the_same_txn_is_usable_in_create_table() {
+    let (core, _g) = new_core("sql3547-use");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id, m, ms) VALUES (1, 'happy', '{sad,ok}') USING OPERATION_ID 'op-3547-1'",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id) VALUES (2) USING OPERATION_ID 'op-3547-2'",
+    );
+    commit(&core, &mut session, &mut txn);
+
+    // 行 1: スカラー値・配列の全要素と順序。行 2: 列省略時の DEFAULT と NULL 配列。
+    assert_eq!(
+        tm_row(&core, 1),
+        (Cell::Text("happy".to_string()), enum_array(&["sad", "ok"]))
+    );
+    assert_eq!(tm_row(&core, 2), (Cell::Text("ok".to_string()), Cell::Null));
+    // 列型が確定済みの ENUM 型であること（語彙外ラベルは 22P02）。
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO tm (id, m) VALUES (3, 'nope') USING OPERATION_ID 'op-3547-3'"
+        ),
+        "22P02"
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO tm (id, ms) VALUES (4, '{nope}') USING OPERATION_ID 'op-3547-4'"
+        ),
+        "22P02"
+    );
+    // 依存列が確定したので DROP TYPE は拒否される。
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "2BP01");
+}
+
+#[test]
+fn enum_array_without_length_in_the_same_txn_is_usable() {
+    let (core, _g) = new_core("sql3547-array");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, ms mood[])",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO tm (id, ms) VALUES (1, '{happy}') USING OPERATION_ID 'op-3547-a1'",
+    );
+}
+
+#[test]
+fn rollback_leaves_neither_the_enum_type_nor_the_table() {
+    let (core, _g) = new_core("sql3547-rollback");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO tm (id) VALUES (1) USING OPERATION_ID 'op-3547-r1'",
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT id FROM tm LIMIT 1"),
+        "42P01"
+    );
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "42704");
+    // 残骸が無いので同名の型を作り直せる。
+    auto_ok(&core, "alice", "CREATE TYPE mood AS ENUM ('x')");
+}
+
+#[test]
+fn enum_type_dropped_in_the_same_txn_cannot_be_used_by_create_table() {
+    let (core, _g) = new_core("sql3547-dropped");
+    // 型は事前に確定させる（確定済みカタログへ戻る退行を検出するため）。
+    auto_ok(&core, "alice", "CREATE TYPE m3 AS ENUM ('a')");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE m3");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after_drop");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE t3 (id BIGINT PRIMARY KEY, m m3)"
+        ),
+        "42704"
+    );
+    // 失敗後も削除後のセーブポイントへ戻って処理を再開できる。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_drop");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE t4 (id BIGINT PRIMARY KEY)",
+    );
+    rollback(&core, &mut session, &mut txn);
+    // ROLLBACK で DROP も取り消され、確定済みの型が残る。
+    auto_ok(&core, "alice", "DROP TYPE m3");
+}
+
+#[test]
+fn drop_type_after_a_dependent_create_table_in_the_same_txn_is_rejected() {
+    let (core, _g) = new_core("sql3547-dep");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(&core, &mut session, &mut txn, MOOD_TABLE);
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TYPE mood"),
+        "2BP01"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+#[test]
+fn uncommitted_enum_type_is_invisible_to_other_sessions_create_table() {
+    let (core, _g) = new_core("sql3547-other");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    // 別セッション（別テナント）は確定済みカタログで解決するため、確定前の型は見えない。
+    assert_eq!(
+        auto_code(
+            &core,
+            "bob",
+            "CREATE TABLE tb (id BIGINT PRIMARY KEY, m mood)"
+        ),
+        "42704"
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(
+        auto_code(
+            &core,
+            "bob",
+            "CREATE TABLE tb (id BIGINT PRIMARY KEY, m mood)"
+        ),
+        "42704"
+    );
+}
+
+#[test]
+fn savepoint_rollback_then_enum_array_table_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-savepoint");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE gone (id BIGINT PRIMARY KEY, m mood)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, ms mood[4])",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO tm (id, ms) VALUES (1, '{a}') USING OPERATION_ID 'op-3547-s1'",
+    );
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT id FROM gone LIMIT 1"),
+        "42P01"
+    );
+}
+
+/// SCHEMA 配下の型・表の形は #3547 で変えない（受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
+    let (core, _g) = new_core("sql3547-schema");
+    auto_ok(&core, "alice", "CREATE SCHEMA s");
+    auto_ok(&core, "alice", "CREATE TYPE s.mood AS ENUM ('a')");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE tp (id BIGINT PRIMARY KEY, m s.mood)"
+        ),
+        "42501"
+    );
+    rollback(&core, &mut session, &mut txn);
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE s.ts (id BIGINT PRIMARY KEY)"
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+/// Issue #3547（codex P1）: `search_path = public, s` で `s.mood` が確定済みでも、同じ Tx で作った
+/// `public.mood` を列型に使える。型の存在確認を確定済みカタログで引くと未確定の `public.mood` を見落とし、
+/// `s.mood` へ書き換わってスキーマ境界をまたぐ依存（`42501`）になる。
+#[test]
+fn unqualified_type_resolves_to_the_enum_created_in_the_same_txn_before_a_later_schema() {
+    let (core, _g) = new_core("sql3547-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE public.t3547 (id BIGINT PRIMARY KEY, m mood)",
+    );
+    commit(&core, &mut session, &mut txn);
+    // 列型は public.mood（語彙 'b'）。s.mood（語彙 'a'）ではない。
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547 (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-p1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t3547 (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3547-p2'"
+        ),
+        "22P02"
+    );
+}
+
+/// Issue #3547（codex P1）: 拡張クエリでも同じ。Parse は確定済みカタログで `mood` を `s.mood` に解決するが、
+/// 同じ Tx で `public.mood` を作ったあとの Bind 前の再解決（`refresh_prepared_in_txn`）が共有 write txn を
+/// 参照し、列型を `public.mood` にする（簡易クエリと同じ結果）。
+#[test]
+fn extended_query_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() {
+    let (core, _g) = new_core("sql3547-ext-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = std::sync::Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547x (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code())),
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("refresh {} {e}", e.wire_code()));
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547x (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-x1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t3547x (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3547-x2'"
+        ),
+        "22P02"
+    );
+}
+/// Issue #3547（codex P1）: 公開 `bind_prepared_in_txn`（再解決を内部で行う入口）も、同じ Tx で作った
+/// `public.mood` を列型に解決する（`refresh_prepared_in_txn` と同じ読み取り源の選択）。
+#[test]
+fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-bind-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547b (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let parsed = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547b (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-b1'",
+    );
+}
+
+/// Issue #3547（Bugbot・codex P2）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済み
+/// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
+/// Parse・Bind ともに成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（共有 write txn で
+/// 解決すると path 上の `s` が見つからず `42P01` になる）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn bind_prepared_in_txn_keeps_ctas_on_the_committed_catalog() {
+    let (core, _g) = new_core("sql3547-ctas-bind");
+    let mut session = ddl_session();
+    assert!(session.bind_resolution_tenant("alice"));
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.src (id BIGINT PRIMARY KEY)",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.dst3547 AS SELECT id FROM src",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {}: {e}", e.wire_code()));
+    let parsed = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {}: {e}", e.wire_code()));
+    let err = core
+        .execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .expect_err("execute after schema DDL");
+    assert_eq!(err.wire_code(), "0A000");
+}
+
+/// Issue #3547（codex P1）: 簡易クエリの `CREATE TABLE AS` も共有 write txn を名前解決に使わず、確定済み
+/// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
+/// 内側の SELECT の `src` は確定済みカタログで解決され、SCHEMA DDL 後の実行ゲート（`0A000`）に到達する
+/// （共有 write txn で解決すると path 上の `s` が見つからず `42P01` になる）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn simple_query_ctas_after_schema_rename_resolves_on_the_committed_catalog() {
+    let (core, _g) = new_core("sql3547-ctas-simple");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.src (id BIGINT PRIMARY KEY)",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE public.dst3547 AS SELECT id FROM src",
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+/// Issue #3547（codex P1）: 確定済みの `s.mood` と `search_path = s` があり、Tx 内で `s` を改名した後の
+/// `CREATE TABLE`（未修飾の ENUM 型）は、共有 write txn ではなく確定済みカタログで型を解決する。
+/// 解決は成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（`42704` に回帰しない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn create_table_enum_after_schema_rename_reaches_the_schema_ddl_gate() {
+    let (core, _g) = new_core("sql3547-enum-rename");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a', 'b')",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE public.t3547r (id BIGINT PRIMARY KEY, m mood)",
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+/// Issue #3547（codex P2）: Describe（`describe_prepared_in_txn`）に、Bind 前の再解決を経ていない元の準備済み文を
+/// 渡しても、Describe 自身が同じ Tx で作った `public.mood` を共有 write txn から解決して成功し（結果列なし）、
+/// 続く Bind・Execute も `public.mood` で通る。なお CREATE TABLE は結果列を持たず、`s.mood` と `public.mood` の
+/// どちらを選んでも Describe の戻り値は同じになる。選択そのものは `writer_path_src` を共有する Bind 側の
+/// テスト（`bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn`）が固定する。
+#[test]
+fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_txn_type() {
+    let (core, _g) = new_core("sql3547-describe-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547d (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let columns = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()));
+    assert!(columns.is_none_or(|c| c.is_empty()));
+    let parsed = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547d (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-d1'",
+    );
+}
+
+/// Issue #3547（codex P1）: 同じ未修飾の型名は `CREATE TABLE` の列型と `DROP TYPE` で同じ型に解決される。
+/// 確定済みの `s.mood` と `search_path = public, s` があり、同じ Tx で作った `public.mood` を列型に使った後の
+/// `DROP TYPE mood` は、`s.mood`（SCHEMA 配下の型 DDL の `0A000`）ではなく `public.mood` に解決され、
+/// 依存列があるため `2BP01` になる。
+#[test]
+fn drop_type_resolves_the_same_type_as_create_table_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-drop-type-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE public.t3547g (id BIGINT PRIMARY KEY, m mood)",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TYPE mood"),
+        "2BP01"
+    );
     rollback(&core, &mut session, &mut txn);
 }

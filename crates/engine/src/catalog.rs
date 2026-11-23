@@ -17015,6 +17015,45 @@ impl Storage {
         Ok(Arc::new(decode_enum_type_def(name, guard.value())?))
     }
 
+    /// 共有 write txn（明示・暗黙 Tx）から ENUM 型を引く（Issue #3547・SQL-80）。Tx 内 `CREATE TABLE` の
+    /// 列型解決が、同じ Tx で作った型・`DROP` した型を確定済みカタログ越しに見誤らないために使う。
+    /// 検証順・エラー型は [`Self::get_enum_type`] と同じ（キー検証 → 引き）。
+    ///
+    /// 内部表の存在確認（`list_tables` の走査）は呼び出し側の 1 文ごとの共有キャッシュ `table_exists`
+    /// （未確認は `None`）で 1 回に抑える。副作用なしの参照のため、`open_table_logged` は使わない
+    /// （内部表が未作成だと空表を作り、ENUM 未使用 DB の Tx 内 `CREATE TABLE` でも COMMIT で永続化されるため）。
+    pub(crate) fn get_enum_type_in_shared_txn(
+        write_txn: &redb::WriteTransaction,
+        table_exists: &std::cell::Cell<Option<bool>>,
+        name: &str,
+    ) -> Result<Arc<EnumTypeDef>> {
+        use redb::TableHandle;
+        validate_relation_key(name)?;
+        let exists = match table_exists.get() {
+            Some(v) => v,
+            None => {
+                let v = write_txn
+                    .list_tables()
+                    .map_err(redb::TableError::Storage)?
+                    .any(|handle| handle.name() == ENUM_TYPES_TABLE.name());
+                table_exists.set(Some(v));
+                v
+            }
+        };
+        if !exists {
+            return Err(CatalogError::TypeNotFound(name.to_string()));
+        }
+        // 存在確認済みのため表は作られない。読み取り専用ハンドル（変更系を公開しない）で開く。
+        let table = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            ENUM_TYPES_TABLE,
+        )?;
+        let guard = table
+            .get(name)?
+            .ok_or_else(|| CatalogError::TypeNotFound(name.to_string()))?;
+        Ok(Arc::new(decode_enum_type_def(name, guard.value())?))
+    }
+
     /// `ALTER TYPE <name> ADD VALUE '<label>'` 相当（TABLE-14・TASK-198）。既存
     /// ラベルの末尾へ 1 個だけ追記する。並べ替え・`BEFORE`/`AFTER` 指定・
     /// 削除・改名はいずれも提供しない（Issue #890 D4。既存行はラベル文字列を
@@ -29721,5 +29760,41 @@ mod tests {
             );
             assert_eq!(is_text_framed_array_elem(elem), expected, "{elem:?}");
         }
+    }
+
+    /// Issue #3547（SQL-80）: 型名エイリアス（`int4` 等）と同名の ENUM が旧版由来でカタログに残る場合、
+    /// 共有 write txn の `CREATE TABLE` は型が残る間 `42601` で拒否し、同じ Tx で `DROP TYPE` した後は
+    /// 組み込み型として表を作れる（確定済みカタログではなく write txn の状態で判定する）。
+    #[test]
+    fn alias_named_legacy_enum_blocks_create_table_in_shared_txn_until_dropped() {
+        let path = unique_db_path("catalog-3547-alias-enum");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        // 現行の `CREATE TYPE` は予約名を拒否するため、旧版が作った型を内部表へ直接書いて再現する。
+        let write_txn = storage.begin_write_txn().expect("begin write txn");
+        {
+            let mut table = write_txn
+                .open_table(ENUM_TYPES_TABLE)
+                .expect("open enum types");
+            table
+                .insert("int4", [1u8, 1, 0, 1, b'a'].as_slice())
+                .expect("insert legacy enum");
+        }
+        // テスト専用のセットアップ書き込みのため `commit_boundary` を経由しない（上のテストと同じ流儀）。
+        write_txn.commit_raw_for_test().expect("commit legacy enum");
+
+        let tokens = crate::sql::lexer::tokenize("CREATE TABLE t (id BIGINT PRIMARY KEY, a int4)")
+            .expect("tokenize");
+        let validated =
+            crate::sql::allowlist::validate_create_table_tokens(&tokens).expect("validate");
+        let limits = crate::schema_limits::SchemaLimits::default();
+
+        let write_txn = storage.begin_write_txn().expect("begin write txn");
+        let err = crate::sql::ddl::precheck_create_table_in_txn(&write_txn, &validated, &limits)
+            .expect_err("alias-named enum must block the table");
+        assert_eq!(err.wire_code(), "42601");
+        Storage::drop_enum_type_in_txn(&write_txn, "int4").expect("drop in the same txn");
+        crate::sql::ddl::precheck_create_table_in_txn(&write_txn, &validated, &limits)
+            .expect("after the drop the built-in type is usable");
     }
 }
