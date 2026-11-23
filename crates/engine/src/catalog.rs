@@ -5394,7 +5394,7 @@ fn get_enum_type_in_read_txn(
 
 /// [`ENUM_TYPES_TABLE`] を write トランザクションから引く（同上。DDL 系 API・
 /// [`require_table_schema_write`]・[`Storage::alter_table_add_column`] から使う）。
-fn get_enum_type_in_write_txn(
+pub(crate) fn get_enum_type_in_write_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<Arc<EnumTypeDef>> {
@@ -14797,6 +14797,19 @@ impl Storage {
         old_name: &str,
         new_name: &str,
     ) -> std::result::Result<(), AlterCheckError> {
+        Self::prevalidate_rename_column(table_name, old_name, new_name)?;
+        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(())
+    }
+
+    /// [`Self::alter_table_rename_column`] の txn 開始前検査（識別子・予約列。カタログ・行に依存しない
+    /// 判定のみ。Tx 側の入口も同じ検査を通す。SQL-80・Issue #3552）。
+    fn prevalidate_rename_column(table_name: &str, old_name: &str, new_name: &str) -> Result<()> {
         validate_relation_key(table_name)?;
         validate_identifier(old_name)?;
         validate_identifier(new_name)?;
@@ -14808,29 +14821,42 @@ impl Storage {
                 || name.eq_ignore_ascii_case("tenant_id")
                 || name.eq_ignore_ascii_case("visibility")
             {
-                return Err(CatalogError::ProtectedColumn(name.to_string()).into());
+                return Err(CatalogError::ProtectedColumn(name.to_string()));
             }
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Ok(())
+    }
+
+    /// [`Self::alter_table_rename_column`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    /// 親側 FK を持つ他テーブルの `note_ddl`・世代 bump は本体の中で行い、対象表自身の分は呼び出し側が行う。
+    pub(crate) fn alter_table_rename_column_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> std::result::Result<(), AlterCheckError> {
+        Self::prevalidate_rename_column(table_name, old_name, new_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。表が無ければ空で、従来どおり `TableNotFound` へ進む）。
-        if !materialized::materialized_views_referencing_in_txn(&write_txn, table_name)?.is_empty()
-        {
+        if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column of a table used by a materialized view is not supported"
                     .to_string(),
             }));
         }
         // 標準形の関数本体が参照する表の列の改名は拒否する（`2BP01`。Issue #2219）。
-        reject_relation_with_function_dependents_in_txn(&write_txn, table_name)?;
+        reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
         // `UPDATE OF` が参照する列の改名は追随が入るまで拒否する（TABLE-45・Issue #1722 の暫定ガード）。
-        if trigger::triggers_referencing_column_in_txn(&*write_txn, table_name, old_name)? {
+        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, old_name)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column used by a trigger is not supported".to_string(),
             }));
         }
         // ポリシーの式が参照する列の改名は追随が入るまで拒否する（RLS-13・Issue #2274 の暫定ガード）。
-        if policy::policies_referencing_column_in_txn(&*write_txn, table_name, old_name)? {
+        if policy::policies_referencing_column_in_txn(write_txn, table_name, old_name)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column used by a policy is not supported".to_string(),
             }));
@@ -14846,7 +14872,7 @@ impl Storage {
                     .ok_or_else(|| CatalogError::TableNotFound(table_name.to_string()))?;
                 guard.value().to_vec()
             };
-            let mut resolve = |name: &str| get_enum_type_in_write_txn(&write_txn, name);
+            let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             decode_schema_with_resolver(table_name, &existing, &mut resolve)?
         };
         if !schema.columns.iter().any(|c| c.name == old_name) {
@@ -14858,7 +14884,7 @@ impl Storage {
         // ビュー定義の追随（TABLE-38、Issue #1621）。拒否・計画失敗時は何も書かない。
         // CATALOG_TABLE のハンドルは解放済み。`schema` は改名前のもの。
         rewrite_views_for_renamed_column_in_txn(
-            &write_txn, &schema, table_name, old_name, new_name,
+            write_txn, &schema, table_name, old_name, new_name,
         )?;
         let old_schema = schema.clone();
         schema.rename_column_references(old_name, new_name);
@@ -14921,7 +14947,7 @@ impl Storage {
         // 親側 FK: `table` を参照する他テーブル（自己参照は自表の書き換えで済む）の
         // `parent_columns` を追随させる。CATALOG_TABLE のハンドルを解放した状態で呼ぶ
         // （`referencing_foreign_keys_in_txn` の契約）。
-        let referencing = referencing_foreign_keys_in_txn(&write_txn, table_name)?;
+        let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
         let mut seen_children: std::collections::BTreeSet<String> = Default::default();
         for (child, _) in referencing {
             if child.name == table_name || !seen_children.insert(child.name.clone()) {
@@ -14939,12 +14965,12 @@ impl Storage {
                     .map_err(CatalogError::from)?;
             }
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-            crate::storage::commit_log::note_ddl(&write_txn, &child.name);
-            bump_table_generation_in_txn(&write_txn, &child.name)?;
+            crate::storage::commit_log::note_ddl(write_txn, &child.name);
+            bump_table_generation_in_txn(write_txn, &child.name)?;
         }
         // 式索引の式テキストも改名後のスキーマで再束縛して追随させる（INDEX-10、Issue #1651）。
         let unique_expression_touched =
-            rename_index_def_columns_in_txn(&write_txn, table_name, old_name, new_name, &schema)?;
+            rename_index_def_columns_in_txn(write_txn, table_name, old_name, new_name, &schema)?;
         // 列名を含む派生索引（永続一意索引・キー索引）を同一 txn で失効させる。stale な
         // 索引を後の同名列で「構築済み」と誤認する fail-open を防ぐ（Issue #1402 と同じ）。
         if unique_expression_touched
@@ -14961,8 +14987,8 @@ impl Storage {
                 .delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))
                 .map_err(CatalogError::from)?;
         }
-        crate::key_index::drop_indexes_containing_column_in_txn(&write_txn, table_name, old_name)?;
-        crate::key_index::drop_indexes_containing_column_in_txn(&write_txn, table_name, new_name)?;
+        crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, old_name)?;
+        crate::key_index::drop_indexes_containing_column_in_txn(write_txn, table_name, new_name)?;
         // `validate_schema`（`encode_schema` 内で呼ばれる）が名前の重複等の不変条件を
         // 再検証する。
         let encoded = encode_schema(&schema)?;
@@ -14975,9 +15001,9 @@ impl Storage {
                 .map_err(CatalogError::from)?;
         }
         // 列の権限（ACL。全テナント分）も新しい列名へ移す（SQL-40・Issue #1961）。
-        privilege::rename_column_acl_in_txn(&write_txn, table_name, old_name, new_name)?;
+        privilege::rename_column_acl_in_txn(write_txn, table_name, old_name, new_name)?;
         // 列が所有する SEQUENCE の所有者（列名）を追従させる（TABLE-24・Issue #1694）。
-        sequence::rewrite_sequence_owners_in_txn(&write_txn, |owner| {
+        sequence::rewrite_sequence_owners_in_txn(write_txn, |owner| {
             (owner.table == table_name && owner.column == old_name).then(|| {
                 sequence::SequenceOwner {
                     table: owner.table.clone(),
@@ -14985,10 +15011,6 @@ impl Storage {
                 }
             })
         })?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
 
@@ -15029,6 +15051,20 @@ impl Storage {
         rename_table_key_in_txn(&write_txn, table_name, new_table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
+    }
+
+    /// [`Self::alter_table_rename`] の共有 write txn 版（明示・暗黙 Tx の `ALTER TABLE ... RENAME TO`。
+    /// SQL-80・Issue #3552）。`rename_table_key_in_txn` が旧名・新名・子表の `note_ddl`・世代 bump まで
+    /// 自分で行うため、呼び出し側は追加の `note_ddl`・bump をしない（旧名の二重 bump を避ける）。
+    /// `Err` の場合は呼び出し側が txn を破棄する。
+    pub(crate) fn alter_table_rename_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        new_table_name: &str,
+    ) -> std::result::Result<(), AlterCheckError> {
+        validate_relation_key(table_name)?;
+        validate_relation_key(new_table_name)?;
+        rename_table_key_in_txn(write_txn, table_name, new_table_name)
     }
 
     /// 表をテナントの SCHEMA 間で移す（`ALTER TABLE <s1.t> SET SCHEMA <s2>`。TABLE-27 (7) のポインタ、
@@ -15280,9 +15316,33 @@ impl Storage {
             validate_identifier(n)?;
         }
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let confirmed_name = Self::alter_table_add_named_unique_constraint_in_txn(
+            &write_txn, table_name, name, columns,
+        )?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(confirmed_name)
+    }
+
+    /// [`Self::alter_table_add_named_unique_constraint`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_table_add_named_unique_constraint_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        name: Option<&str>,
+        columns: &[&str],
+    ) -> Result<String> {
+        validate_relation_key(table_name)?;
+        if let Some(n) = name {
+            validate_identifier(n)?;
+        }
         let confirmed_name;
         {
-            let schema = require_table_schema_write_any_identity(&write_txn, table_name)?;
+            let schema = require_table_schema_write_any_identity(write_txn, table_name)?;
             let new_columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
 
             // 明示名の衝突は既定名導出より前に判定する（同名の UNIQUE・CHECK・
@@ -15304,7 +15364,7 @@ impl Storage {
                 }
                 // 一意索引（式索引を含む）との名前衝突（Issue #1651）。索引カタログ側の
                 // 同名と制約が併存すると DROP CONSTRAINT で外せなくなるため双方向で拒否する。
-                if unique_index_def_for_table_in_txn(&write_txn, table_name, n)? {
+                if unique_index_def_for_table_in_txn(write_txn, table_name, n)? {
                     return Err(CatalogError::ConstraintAlreadyExists(n.to_string()));
                 }
             }
@@ -15321,7 +15381,7 @@ impl Storage {
             let mut constraints = schema.unique_constraints.clone();
             constraints.push(new_constraint);
             // 既定名は一意索引名（式索引を含む）とも衝突させない（Issue #1651）。
-            let index_names = unique_index_names_for_table_in_txn(&write_txn, table_name)?;
+            let index_names = unique_index_names_for_table_in_txn(write_txn, table_name)?;
             let updated = assign_unique_constraint_names_avoiding(
                 schema.clone().with_unique_constraints(constraints),
                 &index_names,
@@ -15364,10 +15424,6 @@ impl Storage {
         // `row_table` の借用は上のブロックを抜けた時点で解放済みのため、
         // 別テーブルである索引テーブルの削除はここで安全に行える）。
         write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
     }
 
@@ -15419,13 +15475,36 @@ impl Storage {
         if let Some(n) = name {
             validate_identifier(n)?;
         }
+        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let confirmed_name =
+            Self::alter_table_add_named_primary_key_in_txn(&write_txn, table_name, name, columns)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(confirmed_name)
+    }
+
+    /// [`Self::alter_table_add_named_primary_key`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_table_add_named_primary_key_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        name: Option<&str>,
+        columns: &[&str],
+    ) -> Result<String> {
+        validate_relation_key(table_name)?;
+        if let Some(n) = name {
+            validate_identifier(n)?;
+        }
         let pk_columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
         let confirmed_name = name
             .map(str::to_string)
             .unwrap_or_else(|| primary_key_constraint_name(table_name));
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         {
-            let schema = require_table_schema_write_any_identity(&write_txn, table_name)?;
+            let schema = require_table_schema_write_any_identity(write_txn, table_name)?;
             if schema.primary_key().is_some() {
                 return Err(CatalogError::MultiplePrimaryKeys(table_name.to_string()));
             }
@@ -15439,7 +15518,7 @@ impl Storage {
                     .iter()
                     .any(|f| f.name() == confirmed_name);
             if name_collides
-                || unique_index_def_for_table_in_txn(&write_txn, table_name, &confirmed_name)?
+                || unique_index_def_for_table_in_txn(write_txn, table_name, &confirmed_name)?
             {
                 return Err(CatalogError::ConstraintAlreadyExists(confirmed_name));
             }
@@ -15484,10 +15563,6 @@ impl Storage {
             catalog_table.insert(table_name, encoded.as_slice())?;
         }
         write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
     }
 
@@ -15952,9 +16027,33 @@ impl Storage {
             validate_identifier(n)?;
         }
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let confirmed_name =
+            Self::alter_table_add_check_constraint_in_txn(&write_txn, table_name, parsed)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name).map_err(AlterCheckError::Catalog)?;
+        crate::recovery::commit_boundary::commit(write_txn)
+            .map_err(convert_storage_error)
+            .map_err(AlterCheckError::Catalog)?;
+        Ok(confirmed_name)
+    }
+
+    /// [`Self::alter_table_add_check_constraint`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_table_add_check_constraint_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        parsed: &crate::sql::allowlist::ParsedCheck,
+    ) -> std::result::Result<String, AlterCheckError> {
+        validate_relation_key(table_name)?;
+        if let Some(n) = &parsed.name {
+            validate_identifier(n)?;
+        }
         let confirmed_name;
         {
-            let schema = require_table_schema_write_any_identity(&write_txn, table_name)?;
+            let schema = require_table_schema_write_any_identity(write_txn, table_name)?;
 
             // 明示名の衝突は意味論検証・件数上限より前に判定する（UNIQUE の
             // `alter_table_add_named_unique_constraint` と同じ順序）。
@@ -15979,7 +16078,7 @@ impl Storage {
                     ));
                 }
                 // 一意索引（式索引を含む）との名前衝突（Issue #1651）。
-                if unique_index_def_for_table_in_txn(&write_txn, table_name, n)? {
+                if unique_index_def_for_table_in_txn(write_txn, table_name, n)? {
                     return Err(AlterCheckError::Catalog(
                         CatalogError::ConstraintAlreadyExists(n.clone()),
                     ));
@@ -16010,7 +16109,7 @@ impl Storage {
                     // `assign_foreign_key_constraint_names`〕と対称）。
                     used.extend(schema.foreign_keys.iter().map(|f| f.name().to_string()));
                     // 一意索引名（式索引を含む）とも衝突させない（Issue #1651）。
-                    used.extend(unique_index_names_for_table_in_txn(&write_txn, table_name)?);
+                    used.extend(unique_index_names_for_table_in_txn(write_txn, table_name)?);
                     crate::sql::check_constraint::default_alter_table_check_name(table_name, &used)
                 }
             };
@@ -16061,12 +16160,6 @@ impl Storage {
                 .insert(table_name, encoded.as_slice())
                 .map_err(CatalogError::from)?;
         }
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name).map_err(AlterCheckError::Catalog)?;
-        crate::recovery::commit_boundary::commit(write_txn)
-            .map_err(convert_storage_error)
-            .map_err(AlterCheckError::Catalog)?;
         Ok(confirmed_name)
     }
 
@@ -16111,10 +16204,33 @@ impl Storage {
             validate_identifier(n)?;
         }
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        let confirmed_name =
+            Self::alter_table_add_foreign_key_in_txn(&write_txn, table_name, name, foreign_key)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(confirmed_name)
+    }
+
+    /// [`Self::alter_table_add_foreign_key`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_table_add_foreign_key_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        name: Option<&str>,
+        foreign_key: ForeignKeyDef,
+    ) -> Result<String> {
+        validate_relation_key(table_name)?;
+        if let Some(n) = name {
+            validate_identifier(n)?;
+        }
         let confirmed_name;
         let parent_table_name;
         {
-            let schema = require_table_schema_write_any_identity(&write_txn, table_name)?;
+            let schema = require_table_schema_write_any_identity(write_txn, table_name)?;
 
             if let Some(n) = name {
                 let collides = schema.unique_constraints.iter().any(|u| u.name() == n)
@@ -16129,7 +16245,7 @@ impl Storage {
                 }
                 // 一意索引（式索引を含む）との名前衝突（Issue #1651）。索引カタログ側の
                 // 同名と制約が併存すると DROP CONSTRAINT で外せなくなるため双方向で拒否する。
-                if unique_index_def_for_table_in_txn(&write_txn, table_name, n)? {
+                if unique_index_def_for_table_in_txn(write_txn, table_name, n)? {
                     return Err(CatalogError::ConstraintAlreadyExists(n.to_string()));
                 }
             }
@@ -16163,14 +16279,14 @@ impl Storage {
                     Err(redb::TableError::TableDoesNotExist(_)) => {}
                     Err(e) => return Err(CatalogError::from(e)),
                 }
-                if index_name_exists_in_txn(&write_txn, parent_table_name.as_str())?
-                    || materialized_view_exists_in_txn(&write_txn, parent_table_name.as_str())?
-                    || sequence::sequence_exists_in_txn(&write_txn, parent_table_name.as_str())?
+                if index_name_exists_in_txn(write_txn, parent_table_name.as_str())?
+                    || materialized_view_exists_in_txn(write_txn, parent_table_name.as_str())?
+                    || sequence::sequence_exists_in_txn(write_txn, parent_table_name.as_str())?
                 {
                     return Err(CatalogError::WrongObjectKind(parent_table_name.clone()));
                 }
                 owned_parent =
-                    require_table_schema_write_any_identity(&write_txn, &parent_table_name)?;
+                    require_table_schema_write_any_identity(write_txn, &parent_table_name)?;
                 &owned_parent
             };
             let resolved = resolve_foreign_key_target(&schema, &fk_declared, parent)?;
@@ -16178,7 +16294,7 @@ impl Storage {
             let mut fks = schema.foreign_keys.clone();
             fks.push(resolved);
             // 既定名は一意索引名（式索引を含む）とも衝突させない（Issue #1651）。
-            let index_names = unique_index_names_for_table_in_txn(&write_txn, table_name)?;
+            let index_names = unique_index_names_for_table_in_txn(write_txn, table_name)?;
             let updated = assign_foreign_key_constraint_names_avoiding(
                 schema.clone().with_foreign_keys(fks),
                 &index_names,
@@ -16194,17 +16310,17 @@ impl Storage {
             // 親表それぞれの stale 索引（他の DROP で登録簿に残ったまま以後
             // 同期されなくなった索引）を、まだ新 FK を含まない現在のカタログ
             // から求めた「本当に必要な索引名」で刈り込む。
-            let required_child = required_key_index_names_in_txn(&write_txn, table_name)?;
+            let required_child = required_key_index_names_in_txn(write_txn, table_name)?;
             crate::key_index::prune_unneeded_indexes_in_txn(
-                &write_txn,
+                write_txn,
                 table_name,
                 &required_child,
             )?;
             if parent_table_name != table_name {
                 let required_parent =
-                    required_key_index_names_in_txn(&write_txn, &parent_table_name)?;
+                    required_key_index_names_in_txn(write_txn, &parent_table_name)?;
                 crate::key_index::prune_unneeded_indexes_in_txn(
-                    &write_txn,
+                    write_txn,
                     &parent_table_name,
                     &required_parent,
                 )?;
@@ -16213,7 +16329,7 @@ impl Storage {
             // 全テナントの既存行検証（RLS-9・RLS-10 (c)）。違反があれば副作用
             // ゼロで拒否する（write_txn は commit しない）。
             crate::constraint::verify_new_foreign_key_all_tenants_in_txn(
-                &write_txn,
+                write_txn,
                 &parent_table_name,
                 parent,
                 &updated,
@@ -16233,10 +16349,6 @@ impl Storage {
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
         }
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
     }
 
@@ -16263,16 +16375,34 @@ impl Storage {
         validate_relation_key(table_name)?;
         validate_identifier(name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Self::alter_table_drop_constraint_in_txn(&write_txn, table_name, name)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
+    }
+
+    /// [`Self::alter_table_drop_constraint`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
+    /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_table_drop_constraint_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        name: &str,
+    ) -> Result<()> {
+        validate_relation_key(table_name)?;
+        validate_identifier(name)?;
         // `CREATE UNIQUE INDEX` 由来の UNIQUE 制約は制約としては扱わない（Issue #1616・
         // INDEX-9）。名前解決より前に索引カタログで判定し、`DROP INDEX` でのみ外せるようにする
         // （無ければ `schema.unique_constraints` の検索で成功してしまう）。
-        if unique_index_def_for_table_in_txn(&write_txn, table_name, name)? {
+        if unique_index_def_for_table_in_txn(write_txn, table_name, name)? {
             return Err(CatalogError::ConstraintNotFound(name.to_string()));
         }
         let mut dropped_fk_parent_table: Option<String> = None;
         let mut dropped_primary_key = false;
         {
-            let schema = require_table_schema_write_any_identity(&write_txn, table_name)?;
+            let schema = require_table_schema_write_any_identity(write_txn, table_name)?;
             let unique_index = schema
                 .unique_constraints
                 .iter()
@@ -16296,7 +16426,7 @@ impl Storage {
 
                 // FK 依存検査（自己参照を含む）: `parent_columns` の集合が削除対象の
                 // 列集合と一致する宣言が 1 件でもあれば拒否する。
-                let referencing = referencing_foreign_keys_in_txn(&write_txn, table_name)?;
+                let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
                 let target_set: std::collections::HashSet<&str> =
                     target_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
@@ -16341,7 +16471,7 @@ impl Storage {
                 // FK 依存検査（自己参照を含む）: `parent_columns` の集合が PK の列集合と
                 // 一致する宣言があれば拒否する（同じ集合を UNIQUE が覆っていても救済
                 // しない。UNIQUE 削除時と対称の fail-closed）。
-                let referencing = referencing_foreign_keys_in_txn(&write_txn, table_name)?;
+                let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
                 let pk_set: std::collections::HashSet<&str> =
                     pk_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
@@ -16387,22 +16517,19 @@ impl Storage {
         // 他の FOREIGN KEY の子側索引まで巻き添えで削除する fail-open になる。
         // Cursor codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6muWhg`）。
         // FOREIGN KEY 削除時は削除した FK の参照先（親）表側も同様に対象にする。
-        let required_self = required_key_index_names_in_txn(&write_txn, table_name)?;
-        crate::key_index::prune_unneeded_indexes_in_txn(&write_txn, table_name, &required_self)?;
+        let required_self = required_key_index_names_in_txn(write_txn, table_name)?;
+        crate::key_index::prune_unneeded_indexes_in_txn(write_txn, table_name, &required_self)?;
         if let Some(parent_table) = &dropped_fk_parent_table {
             if parent_table != table_name {
-                let required_parent = required_key_index_names_in_txn(&write_txn, parent_table)?;
+                let required_parent = required_key_index_names_in_txn(write_txn, parent_table)?;
                 crate::key_index::prune_unneeded_indexes_in_txn(
-                    &write_txn,
+                    write_txn,
                     parent_table,
                     &required_parent,
                 )?;
             }
         }
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
+        Ok(())
     }
 
     /// `NUMERIC(p, s)` 列の精度 `p` を拡大する（`ALTER TABLE ... ALTER COLUMN
@@ -16515,16 +16642,62 @@ impl Storage {
         collation: Option<crate::collation::Collation>,
         using: Option<&Expr>,
     ) -> std::result::Result<(), AlterCheckError> {
+        Self::prevalidate_alter_type_target(target, collation)?;
+        self.alter_column_type_with(
+            table_name,
+            column_name,
+            using,
+            Self::collated_type_decider(column_name, target, collation, using),
+        )
+    }
+
+    /// [`Self::alter_table_alter_column_type_collated`] の write txn 内本体（共有 write txn 版。SQL-80・
+    /// Issue #3552）。型・照合の事前検査と `decide` の組み立ては自動コミットと同じ関数を通す。
+    pub(crate) fn alter_table_alter_column_type_collated_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        column_name: &str,
+        target: &ColumnType,
+        collation: Option<crate::collation::Collation>,
+        using: Option<&Expr>,
+    ) -> std::result::Result<(), AlterCheckError> {
+        Self::prevalidate_alter_type_target(target, collation)?;
+        Self::alter_column_type_in_txn(
+            write_txn,
+            table_name,
+            column_name,
+            using,
+            Self::collated_type_decider(column_name, target, collation, using),
+        )
+    }
+
+    /// 型変更の目標型・照合の txn 開始前検査（精度・照合を付けられる型か）。
+    fn prevalidate_alter_type_target(
+        target: &ColumnType,
+        collation: Option<crate::collation::Collation>,
+    ) -> Result<()> {
         if let ColumnType::Numeric { precision, scale } = target {
             validate_numeric_precision_scale(*precision, *scale)?;
         }
         if collation.is_some() && !crate::collation::is_collatable(target) {
             return Err(CatalogError::Invalid(
                 "collation is not allowed for this column type".to_string(),
-            )
-            .into());
+            ));
         }
-        self.alter_column_type_with(table_name, column_name, using, |col| {
+        Ok(())
+    }
+
+    /// [`Self::alter_column_type_in_txn`] へ渡す `decide`（新しい型・照合・実行計画の決定）を組み立てる。
+    fn collated_type_decider<'a>(
+        column_name: &'a str,
+        target: &'a ColumnType,
+        collation: Option<crate::collation::Collation>,
+        using: Option<&'a Expr>,
+    ) -> impl FnOnce(
+        &ColumnDef,
+    ) -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>
+           + 'a {
+        move |col| {
             // `USING` 省略と `USING <対象列>` は同じ（行の値をそのまま代入変換する）。それ以外の
             // 式は、同じ型への変更でも既存の経路へ流さず必ず一般変換で評価する（式を無視する
             // fail-open を作らない）。
@@ -16549,7 +16722,7 @@ impl Storage {
                 }
             }
             Ok((target.clone(), collation, AlterPlan::RewriteExpr))
-        })
+        }
     }
 
     /// 型変更の可否判定（照合を除く）。[`Self::alter_table_alter_column_type_collated`] の
@@ -16646,30 +16819,48 @@ impl Storage {
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
     ) -> std::result::Result<(), AlterCheckError> {
-        validate_relation_key(table_name)?;
-        validate_identifier(column_name)?;
-        if column_name == "id" || column_name == "tenant_id" || column_name == "visibility" {
-            return Err(CatalogError::ProtectedColumn(column_name.to_string()).into());
-        }
+        Self::validate_alter_column_target(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        bump_table_generation_in_txn(&write_txn, table_name)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(())
+    }
+
+    /// [`Self::alter_column_type_with`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。
+    /// SQL-80・Issue #3552）。自動コミットと、明示・暗黙 Tx の `ALTER COLUMN TYPE`（`sql::ddl` 経由で共有
+    /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が txn を
+    /// 破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
+    pub(crate) fn alter_column_type_in_txn(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        column_name: &str,
+        using: Option<&Expr>,
+        decide: impl FnOnce(
+            &ColumnDef,
+        )
+            -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
+    ) -> std::result::Result<(), AlterCheckError> {
+        Self::validate_alter_column_target(table_name, column_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。文言はビューの既存拒否と揃える）。
-        if !materialized::materialized_views_referencing_in_txn(&write_txn, table_name)?.is_empty()
-        {
+        if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used by a view or rule".to_string(),
             }));
         }
         // 標準形の関数本体が参照する表の列の型変更は拒否する（`2BP01`。Issue #2219）。
-        reject_relation_with_function_dependents_in_txn(&write_txn, table_name)?;
+        reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
         // `UPDATE OF` が参照する列の型変更は拒否する（TABLE-45・Issue #1722 の暫定ガード）。
-        if trigger::triggers_referencing_column_in_txn(&*write_txn, table_name, column_name)? {
+        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, column_name)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used by a trigger".to_string(),
             }));
         }
         // ポリシーの式が参照する列の型変更は拒否する（RLS-13・Issue #2274 の暫定ガード）。
-        if policy::policies_referencing_column_in_txn(&*write_txn, table_name, column_name)? {
+        if policy::policies_referencing_column_in_txn(write_txn, table_name, column_name)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used in a policy definition".to_string(),
             }));
@@ -16696,7 +16887,7 @@ impl Storage {
                     .ok_or_else(|| CatalogError::TableNotFound(table_name.to_string()))?;
                 guard.value().to_vec()
             };
-            let mut resolve = |name: &str| get_enum_type_in_write_txn(&write_txn, name);
+            let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
             let old_schema = decode_schema_with_resolver(table_name, &existing, &mut resolve)?;
             let mut schema = old_schema.clone();
             let logical_index = schema
@@ -16804,7 +16995,7 @@ impl Storage {
             };
             if matches!(plan, AlterPlan::ValidateSmallIntRange) {
                 let outcome = crate::column_rewrite::validate_rows_fit_smallint_in_txn(
-                    &write_txn,
+                    write_txn,
                     table_name,
                     &old_schema,
                     logical_index,
@@ -16815,7 +17006,7 @@ impl Storage {
             }
             if let AlterPlan::Rewrite(kind) = plan {
                 let outcome = crate::column_rewrite::rewrite_rows_for_widening_in_txn(
-                    &write_txn,
+                    write_txn,
                     table_name,
                     &old_schema,
                     &schema,
@@ -16837,13 +17028,13 @@ impl Storage {
                 // 失効させる（Issue #1402）。次の書き込み・検査で新しい型により遅延再構築
                 // される。行ストアのハンドルは上の関数内で drop 済み。
                 invalidate_user_uniq_if_key_column_in_txn(
-                    &write_txn,
+                    write_txn,
                     table_name,
                     &schema,
                     column_name,
                 )?;
                 crate::key_index::drop_indexes_containing_column_in_txn(
-                    &write_txn,
+                    write_txn,
                     table_name,
                     column_name,
                 )?;
@@ -16854,7 +17045,7 @@ impl Storage {
                 // コードで担保する。違反は `23514`・評価エラーは透過、他は fail-closed）。
                 if check_dependent {
                     revalidate_checks_after_type_change_in_txn(
-                        &write_txn,
+                        write_txn,
                         table_name,
                         &old_schema,
                         &schema,
@@ -16878,7 +17069,7 @@ impl Storage {
             // 一般変換は値を変えうるため、新スキーマで PK／UNIQUE の重複・FK の型照合と
             // 参照整合性を下で再検証する（TABLE-40 (3)(4)・Issue #1637）。
             let rewritten_schema = alter_column_type_rewrite_expr_in_txn(
-                &write_txn,
+                write_txn,
                 table_name,
                 column_name,
                 using,
@@ -16896,22 +17087,18 @@ impl Storage {
         // 手放した後（検証が開き直すため）・世代 bump と commit の前に行う。違反は commit せず
         // txn を破棄するので表（カタログ・行・索引）は一切変わらない。
         if let Some(new_schema) = &revalidate_schema {
-            revalidate_keys_after_type_change(&write_txn, table_name, new_schema, column_name)?;
+            revalidate_keys_after_type_change(write_txn, table_name, new_schema, column_name)?;
         }
         // 変更列を参照する式索引の再束縛・既存行の再検証・一意キーの再走査（INDEX-10、Issue #1651）。
         // 式キー索引はテーブル世代ごとに作り直す派生物のため、下の世代 bump が「再構築」を成立させる。
         if let Some(new_schema) = &final_schema {
             rebuild_expression_indexes_after_type_change_in_txn(
-                &write_txn,
+                write_txn,
                 table_name,
                 new_schema,
                 column_name,
             )?;
         }
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
 

@@ -2085,6 +2085,10 @@ where
         .iter()
         .map_err(|e| TenantWriteError::Catalog(CatalogError::from(e)))?
     {
+        // Issue #3552: 既存行の走査中も文の期限・切断検出を確認する（commit 前の `Err`。副作用ゼロ）。
+        // `compiled.enforce` のエラーを `XX000` へ丸める写像の外に置く（中断を破損へ丸めない）。
+        crate::interrupt::check_reason()
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
         let (k, v) = entry.map_err(|e| TenantWriteError::Catalog(CatalogError::from(e)))?;
         let (key_tenant, id) = k.value();
         let buf = v.value();
@@ -3568,6 +3572,7 @@ fn enforce_referencing_rows_by_scan_for_fk(
     child_schema: &TableSchema,
     fk: &ForeignKeyDef,
     tenant_id: &str,
+    interruptible: bool,
 ) -> Result<(), TenantWriteError> {
     let (specs, mask) = foreign_key_specs(child_schema)?;
     let Some(spec) = specs.iter().find(|s| s.fk == fk) else {
@@ -3596,6 +3601,12 @@ fn enforce_referencing_rows_by_scan_for_fk(
             .range::<(&str, u64)>((range_start, range_end))
             .map_err(CatalogError::from)?
         {
+            // Issue #3552: `ADD FOREIGN KEY` の全行検証だけは文の期限・切断検出を確認する（`interruptible`。
+            // commit 前の `Err` で副作用ゼロ）。COMMIT 時の遅延 FK 検査・親側の削除検査は挙動を変えない。
+            if interruptible {
+                crate::interrupt::check_reason()
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+            }
             let (k, v) = entry.map_err(CatalogError::from)?;
             let (key_tenant, _id) = k.value();
             if key_tenant != tenant_id {
@@ -3659,6 +3670,9 @@ pub(crate) fn verify_new_foreign_key_all_tenants_in_txn(
             }
         };
         for entry in row_table.iter().map_err(CatalogError::from)? {
+            // Issue #3552: テナント集合の収集（全行走査）でも期限・切断検出を確認する（commit 前の `Err`）。
+            crate::interrupt::check_reason()
+                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
             let (k, _v) = entry.map_err(CatalogError::from)?;
             let (tenant, _id) = k.value();
             tenants.insert(tenant.to_string());
@@ -3678,6 +3692,7 @@ pub(crate) fn verify_new_foreign_key_all_tenants_in_txn(
             child_schema,
             fk,
             tenant_id,
+            true,
         )?;
     }
     Ok(())
@@ -3974,6 +3989,7 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
                     child_schema,
                     fk,
                     tenant_id,
+                    false,
                 )?;
                 crate::key_index::ensure_index_in_txn(
                     write_txn,
@@ -4050,6 +4066,7 @@ fn verify_no_action_backstop_by_scan(
             child_schema,
             fk,
             tenant_id,
+            false,
         )?;
     }
     Ok(())
@@ -4098,6 +4115,7 @@ pub(crate) fn enforce_deferred_foreign_keys_in_txn(
             &schema,
             fk,
             tenant_id,
+            false,
         )?;
     }
 
@@ -4114,6 +4132,7 @@ pub(crate) fn enforce_deferred_foreign_keys_in_txn(
             child_schema,
             fk,
             tenant_id,
+            false,
         )?;
     }
     Ok(())
@@ -4140,6 +4159,7 @@ pub(crate) fn enforce_immediate_foreign_keys_by_scan_in_txn(
             &schema,
             fk,
             tenant_id,
+            false,
         )?;
     }
     Ok(())

@@ -1409,19 +1409,20 @@ fn run_alter_actions_in_txn(
 }
 
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・
-/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの複数アクション）。それ以外は `None`
-/// （呼び出し元が writer を取る前に `0A000` で拒否する。SQL-80・Issue #3313）。
+/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの複数アクション。および単独の
+/// `ADD [CONSTRAINT] UNIQUE／PRIMARY KEY／CHECK／FOREIGN KEY`・`DROP CONSTRAINT`・`RENAME TO`・
+/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552）。それ以外（`SET SCHEMA`・行セキュリティ・
+/// `DROP EXPRESSION`、およびそれらや制約・改名・型変更を含む複数アクション）は `None`
+/// （呼び出し元が writer を取る前に `0A000` で拒否する。fail-closed）。
 pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Option<&str> {
     match validated {
-        // 複数アクションの各アクションにも単独 ALTER と同じ形式フィルタを適用する（DROP EXPRESSION 等を
-        // 複数アクションの中から Tx 内へ持ち込ませない）。入れ子の Multiple は構文段で作られないため拒否する。
+        // 複数アクションの各アクションにも形式フィルタを適用する（DROP EXPRESSION や制約・改名・型変更を
+        // 複数アクションの中から Tx 内へ持ち込ませない。構文段の拒否と二重の防御）。入れ子の Multiple は
+        // 構文段で作られないため拒否する。
         ValidatedAlterTable::Multiple(stmt) => stmt
             .actions
             .iter()
-            .all(|a| {
-                !matches!(a, ValidatedAlterTable::Multiple(_))
-                    && alter_table_in_txn_target(a).is_some()
-            })
+            .all(multi_action_child_in_txn)
             .then_some(stmt.table_name.as_str()),
         ValidatedAlterTable::AddColumn(stmt) => Some(stmt.table_name.as_str()),
         ValidatedAlterTable::DropColumn(stmt) => Some(stmt.table_name.as_str()),
@@ -1429,15 +1430,42 @@ pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Opti
         ValidatedAlterTable::AlterColumnDropNotNull(stmt) => Some(stmt.table_name.as_str()),
         ValidatedAlterTable::AlterColumnSetDefault(stmt) => Some(stmt.table_name.as_str()),
         ValidatedAlterTable::AlterColumnDropDefault(stmt) => Some(stmt.table_name.as_str()),
-        _ => None,
+        // 単独形のみ（SQL-80・Issue #3552）。複数アクションの子としては受理しない。
+        ValidatedAlterTable::AddUnique(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::AddPrimaryKey(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::AddCheck(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::AddForeignKey(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::DropConstraint(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::RenameColumn(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::RenameTable(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::AlterColumnType(stmt) => Some(stmt.table_name.as_str()),
+        ValidatedAlterTable::AlterColumnDropExpression(_)
+        | ValidatedAlterTable::SetSchema(_)
+        | ValidatedAlterTable::RowSecurity(_) => None,
     }
 }
 
-/// `ALTER TABLE` を共有 write txn（明示・暗黙 Tx）の中で適用する（SQL-80・Issue #3313）。受理するのは
+/// 複数アクションの子として共有 write txn で適用できる形か（`ADD COLUMN`・`DROP COLUMN`・
+/// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` だけ。Issue #3313）。制約の追加・削除・改名・型変更は
+/// 単独形だけを受理し（Issue #3552）、複数アクションの中では構文段と同じく拒否する。
+fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
+    matches!(
+        action,
+        ValidatedAlterTable::AddColumn(_)
+            | ValidatedAlterTable::DropColumn(_)
+            | ValidatedAlterTable::AlterColumnSetNotNull(_)
+            | ValidatedAlterTable::AlterColumnDropNotNull(_)
+            | ValidatedAlterTable::AlterColumnSetDefault(_)
+            | ValidatedAlterTable::AlterColumnDropDefault(_)
+    )
+}
+
+/// `ALTER TABLE` を共有 write txn（明示・暗黙 Tx）の中で適用する（SQL-80・Issue #3313・#3552）。受理するのは
 /// `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの
-/// 複数アクション。適用の本体は複数アクション経路（[`run_alter_actions_in_txn`]）と同じで、スキーマは
-/// 常に write txn 内のもの（同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形
-/// （制約の追加・削除、型変更、改名、`SET SCHEMA`、行セキュリティ）は `0A000`（何も適用しない）。
+/// 複数アクション、および単独の制約の追加・削除・改名・型変更（[`execute_constraint_alter_in_txn`]）。
+/// 適用の本体は自動コミット側と同じ catalog の `*_in_txn` 本体で、スキーマは常に write txn 内のもの
+/// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（`SET SCHEMA`・行セキュリティ・
+/// `DROP EXPRESSION`・制約や改名や型変更を含む複数アクション）は `0A000`（何も適用しない）。
 /// 戻り値の第 2 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID（commit 成功後に採番器から捨てる）、
 /// 第 3 要素は全アクションのうちカタログを変えたものがあったか（`false` は全て冪等な no-op。呼び出し元が
 /// DDL を積んだ印を巻き戻すのに使う）。
@@ -1452,6 +1480,11 @@ pub(crate) fn execute_alter_table_in_txn(
             "this ALTER TABLE action is not supported inside a transaction block",
         ));
     };
+    if !matches!(validated, ValidatedAlterTable::Multiple(_))
+        && !multi_action_child_in_txn(validated)
+    {
+        return execute_constraint_alter_in_txn(storage, write_txn, validated, limits);
+    }
     let actions: Vec<&ValidatedAlterTable> = match validated {
         ValidatedAlterTable::Multiple(stmt) => stmt.actions.iter().collect(),
         _ => vec![validated],
@@ -1495,6 +1528,345 @@ pub(crate) fn execute_alter_table_in_txn(
         dropped_sequence_ids,
         changed.get(),
     ))
+}
+
+/// 共有 write txn 内の `AlterCheckError` を SQL 表層の契約へ写す（自動コミットの各 `execute_alter_table_*` と
+/// 同じ写像 `map` を通す）。`TableNotFound` は対象表の不在として write txn から `42P01`／`42809` を判別する。
+fn map_constraint_alter_in_txn_error(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    e: AlterCheckError,
+    map: fn(CatalogError) -> SqlSurfaceError,
+) -> SqlSurfaceError {
+    match e {
+        AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => {
+            undefined_table_or_view_in_txn(write_txn, table_name)
+        }
+        AlterCheckError::Catalog(other) => map(other),
+        AlterCheckError::Sql(sql_err) => sql_err,
+    }
+}
+
+/// 対象表のスキーマを write txn から読む（不在は `42P01`／`42809`、読み出し失敗は `map` で fail-closed）。
+/// 自動コミットの存在確認・事前判定が確定済みカタログから読むのに対し、Tx では同じ Tx で作った表・
+/// 前の文の変更を含む write txn の状態を読む（SQL-80 V1・V3）。
+fn schema_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    map: fn(CatalogError) -> SqlSurfaceError,
+) -> Result<TableSchema, SqlSurfaceError> {
+    match crate::catalog::get_table_schema_in_txn_impl(write_txn, table_name, false) {
+        Ok(schema) => Ok(schema),
+        Err(CatalogError::TableNotFound(_)) => {
+            Err(undefined_table_or_view_in_txn(write_txn, table_name))
+        }
+        Err(other) => Err(map(other)),
+    }
+}
+
+/// 単独の制約の追加・削除・改名・型変更を共有 write txn（明示・暗黙 Tx）の中で適用する（SQL-80・
+/// Issue #3552）。`ADD [CONSTRAINT] UNIQUE／PRIMARY KEY／CHECK／FOREIGN KEY`・`DROP CONSTRAINT`・
+/// `RENAME TO`・`RENAME COLUMN`・`ALTER COLUMN TYPE` の各形について、自動コミットの
+/// `execute_alter_table_*` と同じ判定順・同じ写像（SQLSTATE・文言）・同じ catalog の `*_in_txn` 本体を通す
+/// （第 2 の実装を作らない）。`Err` の場合は呼び出し側が Tx を復帰不可の失敗にする（部分適用を commit しない）。
+///
+/// 呼び出し元は `core::txn_ddl`（DDL 権限ゲート・writer 取得・DDL 済みの印の後）で、`ALTER TABLE` の
+/// 形が [`alter_table_in_txn_target`] を通っていること・一時表と SCHEMA 配下の表は振り分け段で拒否済みで
+/// あることが前提。戻り値は [`execute_alter_table_in_txn`] と同じ（所有 SEQUENCE の削除は無いので空、
+/// 変更は常にあるので `true`）。
+fn execute_constraint_alter_in_txn(
+    storage: &Storage,
+    write_txn: &redb::WriteTransaction,
+    validated: &ValidatedAlterTable,
+    limits: &SchemaLimits,
+) -> Result<(AlterTableOutcome, Vec<u64>, bool), SqlSurfaceError> {
+    let (table_name, action) = match validated {
+        ValidatedAlterTable::AddUnique(stmt) => {
+            schema_in_txn(write_txn, &stmt.table_name, map_alter_constraint_error)?;
+            let columns: Vec<&str> = stmt.columns.iter().map(|c| c.as_str()).collect();
+            let (confirmed_name, _) =
+                Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                    let name = Storage::alter_table_add_named_unique_constraint_in_txn(
+                        txn,
+                        &stmt.table_name,
+                        stmt.constraint_name.as_deref(),
+                        &columns,
+                    )?;
+                    Ok((name, true, Vec::new()))
+                })
+                .map_err(|e| {
+                    map_constraint_alter_in_txn_error(
+                        write_txn,
+                        &stmt.table_name,
+                        e,
+                        map_alter_constraint_error,
+                    )
+                })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::AddConstraint {
+                    constraint_name: confirmed_name,
+                },
+            )
+        }
+        ValidatedAlterTable::AddPrimaryKey(stmt) => {
+            schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            let columns: Vec<&str> = stmt.columns.iter().map(|c| c.as_str()).collect();
+            let (confirmed_name, _) =
+                Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                    let name = Storage::alter_table_add_named_primary_key_in_txn(
+                        txn,
+                        &stmt.table_name,
+                        stmt.constraint_name.as_deref(),
+                        &columns,
+                    )?;
+                    Ok((name, true, Vec::new()))
+                })
+                .map_err(|e| {
+                    map_constraint_alter_in_txn_error(
+                        write_txn,
+                        &stmt.table_name,
+                        e,
+                        map_alter_constraint_error,
+                    )
+                })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::AddConstraint {
+                    constraint_name: confirmed_name,
+                },
+            )
+        }
+        ValidatedAlterTable::AddCheck(stmt) => {
+            schema_in_txn(
+                write_txn,
+                &stmt.table_name,
+                map_add_check_or_foreign_key_error,
+            )?;
+            let (confirmed_name, _) =
+                Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                    let name = Storage::alter_table_add_check_constraint_in_txn(
+                        txn,
+                        &stmt.table_name,
+                        &stmt.check,
+                    )?;
+                    Ok((name, true, Vec::new()))
+                })
+                .map_err(|e| {
+                    map_constraint_alter_in_txn_error(
+                        write_txn,
+                        &stmt.table_name,
+                        e,
+                        map_add_check_or_foreign_key_error,
+                    )
+                })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::AddConstraint {
+                    constraint_name: confirmed_name,
+                },
+            )
+        }
+        ValidatedAlterTable::AddForeignKey(stmt) => {
+            let schema = schema_in_txn(
+                write_txn,
+                &stmt.table_name,
+                map_add_check_or_foreign_key_error,
+            )?;
+            precheck_add_foreign_key(&schema, stmt)?;
+            let (confirmed_name, _) =
+                Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                    let name = Storage::alter_table_add_foreign_key_in_txn(
+                        txn,
+                        &stmt.table_name,
+                        stmt.constraint_name.as_deref(),
+                        stmt.foreign_key.clone(),
+                    )?;
+                    Ok((name, true, Vec::new()))
+                })
+                .map_err(|e| match e {
+                    // 参照先（親）表の不在は、エラーが運ぶ親表名のまま写す（自動コミットと同じ。子表名で
+                    // 一律に置き換えない）。
+                    AlterCheckError::Catalog(CatalogError::TableNotFound(name))
+                        if name != stmt.table_name =>
+                    {
+                        map_add_check_or_foreign_key_error(CatalogError::TableNotFound(name))
+                    }
+                    other => map_constraint_alter_in_txn_error(
+                        write_txn,
+                        &stmt.table_name,
+                        other,
+                        map_add_check_or_foreign_key_error,
+                    ),
+                })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::AddConstraint {
+                    constraint_name: confirmed_name,
+                },
+            )
+        }
+        ValidatedAlterTable::DropConstraint(stmt) => {
+            schema_in_txn(write_txn, &stmt.table_name, map_alter_constraint_error)?;
+            Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                Storage::alter_table_drop_constraint_in_txn(
+                    txn,
+                    &stmt.table_name,
+                    &stmt.constraint_name,
+                )?;
+                Ok(((), true, Vec::new()))
+            })
+            .map_err(|e| {
+                map_constraint_alter_in_txn_error(
+                    write_txn,
+                    &stmt.table_name,
+                    e,
+                    map_alter_constraint_error,
+                )
+            })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::DropConstraint {
+                    constraint_name: stmt.constraint_name.clone(),
+                },
+            )
+        }
+        ValidatedAlterTable::RenameColumn(stmt) => {
+            schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                Storage::alter_table_rename_column_in_txn(
+                    txn,
+                    &stmt.table_name,
+                    &stmt.column_name,
+                    &stmt.new_column_name,
+                )?;
+                Ok(((), true, Vec::new()))
+            })
+            .map_err(|e| {
+                map_constraint_alter_in_txn_error(
+                    write_txn,
+                    &stmt.table_name,
+                    e,
+                    map_rename_column_error,
+                )
+            })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::RenameColumn {
+                    column_name: stmt.column_name.clone(),
+                    new_column_name: stmt.new_column_name.clone(),
+                },
+            )
+        }
+        ValidatedAlterTable::RenameTable(stmt) => {
+            schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            // 改名先は同じ SCHEMA に置く（自動コミットと同じ。TABLE-27・Issue #1717）。
+            let new_key =
+                crate::catalog::namespace::sibling_key(&stmt.table_name, &stmt.new_table_name)
+                    .map_err(crate::catalog::table_lookup_error)?;
+            // 旧名・新名・子表の `note_ddl`・世代 bump は本体が行う（`alter_table_in_shared_txn` を通さない。
+            // 旧名を二重に bump しない）。
+            Storage::alter_table_rename_in_txn(write_txn, &stmt.table_name, &new_key).map_err(
+                |e| match e {
+                    AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => {
+                        undefined_table_or_view_in_txn(write_txn, &stmt.table_name)
+                    }
+                    AlterCheckError::Catalog(CatalogError::TableAlreadyExists(name)) => {
+                        SqlSurfaceError::duplicate_table(name)
+                    }
+                    AlterCheckError::Catalog(other) => map_drop_alter_column_error(other),
+                    AlterCheckError::Sql(sql_err) => sql_err,
+                },
+            )?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::RenameTable {
+                    new_table_name: stmt.new_table_name.clone(),
+                },
+            )
+        }
+        ValidatedAlterTable::AlterColumnType(stmt) => {
+            let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
+            let target = resolve_alter_target_type(storage, &stmt.column_type, limits)?;
+            check_column_collation(&target, stmt.collation)?;
+            // 同じ Tx で DROP した ENUM 型は目標型にできない（確定済みカタログの解決だけでは見落とす。
+            // fail-closed）。同じ Tx で作った型を使う形は拒否のまま（CREATE TABLE と同じ `42704`）。
+            ensure_enum_types_alive_in_txn(write_txn, &target)?;
+            precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
+            Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {
+                Storage::alter_table_alter_column_type_collated_in_txn(
+                    txn,
+                    &stmt.table_name,
+                    &stmt.column_name,
+                    &target,
+                    stmt.collation,
+                    stmt.using.as_ref(),
+                )?;
+                Ok(((), true, Vec::new()))
+            })
+            .map_err(|e| {
+                map_constraint_alter_in_txn_error(
+                    write_txn,
+                    &stmt.table_name,
+                    e,
+                    map_drop_alter_column_error,
+                )
+            })?;
+            (
+                stmt.table_name.as_str(),
+                AlterTableAction::AlterColumnType {
+                    column_name: stmt.column_name.clone(),
+                },
+            )
+        }
+        // 呼び出し元が [`alter_table_in_txn_target`] で受理した形だけを渡す。それ以外へ到達した場合は
+        // fail-closed で拒否する（何も適用しない）。
+        ValidatedAlterTable::Multiple(_)
+        | ValidatedAlterTable::AddColumn(_)
+        | ValidatedAlterTable::DropColumn(_)
+        | ValidatedAlterTable::AlterColumnSetNotNull(_)
+        | ValidatedAlterTable::AlterColumnDropNotNull(_)
+        | ValidatedAlterTable::AlterColumnSetDefault(_)
+        | ValidatedAlterTable::AlterColumnDropDefault(_)
+        | ValidatedAlterTable::AlterColumnDropExpression(_)
+        | ValidatedAlterTable::SetSchema(_)
+        | ValidatedAlterTable::RowSecurity(_) => {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this ALTER TABLE action is not supported inside a transaction block",
+            ));
+        }
+    };
+    Ok((
+        AlterTableOutcome {
+            table_name: table_name.to_string(),
+            action,
+        },
+        Vec::new(),
+        true,
+    ))
+}
+
+/// 型変更の目標型が ENUM（配列の要素を含む）なら、その型が write txn 上にも存在することを確かめる
+/// （同じ Tx で `DROP TYPE` した型への変更を `42704` で拒否する。SQL-80・Issue #3552）。
+fn ensure_enum_types_alive_in_txn(
+    write_txn: &redb::WriteTransaction,
+    target: &ColumnType,
+) -> Result<(), SqlSurfaceError> {
+    let def = match target {
+        ColumnType::Enum(def) => Some(def),
+        ColumnType::Array(array) => array.enum_def(),
+        _ => None,
+    };
+    let Some(def) = def else {
+        return Ok(());
+    };
+    match crate::catalog::get_enum_type_in_write_txn(write_txn, def.name()) {
+        Ok(_) => Ok(()),
+        Err(CatalogError::TypeNotFound(_)) => Err(SqlSurfaceError::UndefinedType {
+            name: def.name().to_string(),
+        }),
+        Err(other) => Err(map_drop_alter_column_error(other)),
+    }
 }
 
 /// 複数アクションの列属性変更 pass の番号（[`alter_action_pass`] 参照）。
@@ -1742,24 +2114,7 @@ pub(crate) fn execute_alter_table_add_foreign_key(
     stmt: &crate::sql::allowlist::ValidatedAlterTableAddForeignKey,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
     match storage.get_table_schema(&stmt.table_name) {
-        Ok(schema) => {
-            reject_time_default_set_default(
-                &schema.columns,
-                std::slice::from_ref(&stmt.foreign_key),
-            )?;
-            // 生成列を参照元に含む FK の禁止アクションは `CREATE TABLE` と同じ検査・同じ `42601`
-            // （TABLE-50・Issue #3327）。
-            let generated_names: Vec<&str> = schema
-                .columns
-                .iter()
-                .filter(|c| c.generated.is_some())
-                .map(|c| c.name.as_str())
-                .collect();
-            crate::sql::allowlist::reject_generated_fk_referential_actions(
-                std::slice::from_ref(&stmt.foreign_key),
-                &generated_names,
-            )?;
-        }
+        Ok(schema) => precheck_add_foreign_key(&schema, stmt)?,
         Err(CatalogError::TableNotFound(_)) => {
             return Err(undefined_table_or_view(storage, &stmt.table_name));
         }
@@ -1783,6 +2138,29 @@ pub(crate) fn execute_alter_table_add_foreign_key(
             constraint_name: confirmed_name,
         },
     })
+}
+
+/// `ADD FOREIGN KEY` の、スキーマだけに依存する事前判定（時刻 DEFAULT 列への `SET DEFAULT` の禁止と、
+/// 生成列を参照元に含む FK の禁止アクション。TABLE-50・Issue #3327）。自動コミット
+/// （[`execute_alter_table_add_foreign_key`]。確定済みカタログのスキーマ）と共有 write txn 版
+/// （[`execute_constraint_alter_in_txn`]。write txn のスキーマ）が同じ判定を通す（Issue #3552）。
+fn precheck_add_foreign_key(
+    schema: &TableSchema,
+    stmt: &crate::sql::allowlist::ValidatedAlterTableAddForeignKey,
+) -> Result<(), SqlSurfaceError> {
+    reject_time_default_set_default(&schema.columns, std::slice::from_ref(&stmt.foreign_key))?;
+    // 生成列を参照元に含む FK の禁止アクションは `CREATE TABLE` と同じ検査・同じ `42601`
+    // （TABLE-50・Issue #3327）。
+    let generated_names: Vec<&str> = schema
+        .columns
+        .iter()
+        .filter(|c| c.generated.is_some())
+        .map(|c| c.name.as_str())
+        .collect();
+    crate::sql::allowlist::reject_generated_fk_referential_actions(
+        std::slice::from_ref(&stmt.foreign_key),
+        &generated_names,
+    )
 }
 
 /// `ALTER TABLE ... ADD CONSTRAINT` の CHECK・FOREIGN KEY 経路専用の写像
@@ -2184,6 +2562,16 @@ fn precheck_alter_type_conversion(
             CatalogError::TableNotFound(_) => undefined_table_or_view(storage, &stmt.table_name),
             other => map_drop_alter_column_error(other),
         })?;
+    precheck_alter_type_conversion_with_schema(&schema, stmt, target)
+}
+
+/// [`precheck_alter_type_conversion`] のスキーマを受け取る本体（自動コミットは確定済みカタログ、共有
+/// write txn 版は write txn から読んだスキーマを渡す。判定のロジックは 1 つ。Issue #3552）。
+fn precheck_alter_type_conversion_with_schema(
+    schema: &TableSchema,
+    stmt: &ValidatedAlterTableAlterColumnType,
+    target: &ColumnType,
+) -> Result<(), SqlSurfaceError> {
     let Some((index, column)) = schema
         .columns
         .iter()
@@ -2195,7 +2583,7 @@ fn precheck_alter_type_conversion(
     if let Some(using) = &stmt.using {
         // 早期検証（束縛エラー・`42804`）だけを行う。式の束縛は、カタログが write txn 内で
         // 旧スキーマに対してやり直す（TOCTOU 対策）。行は読まない。
-        crate::sql::alter_using::bind_alter_conversion(Some(using), &schema, index, target)?;
+        crate::sql::alter_using::bind_alter_conversion(Some(using), schema, index, target)?;
         return Ok(());
     }
     if crate::sql::cast::column_assignment_convertible(&column.ty, target) == Some(false) {
