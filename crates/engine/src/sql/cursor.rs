@@ -377,11 +377,14 @@ pub(crate) fn validate_declare_tokens_structure_only(
 /// `u32` に収まらない値のみ `42601`。
 ///
 /// `FROM`／`IN` は任意（Issue #3556）。残りが 1 トークンだけの形は名前のみで `NEXT` と同じ
-/// （単独の向き語もカーソル名）。`IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
+/// （単独の向き語もカーソル名）。区切り語を省いた位置では `IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
 /// 名前が来る形は件数なしとして読む。`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
 /// fail-closed に拒否する（未知の形を前方向へ読み替える fail-open 経路を作らない）。
-/// 向き語と `IN` は `Token::Ident`（大小無視）のみ受理する。字句解析は `IN` 等の引用を
-/// 区別しない（従来挙動と同じ）が、受理後の意味は引用なしと同一で無害。
+/// 向き語と `IN` は引用なしの `Token::Ident`（大小無視）を受理する。字句解析は `FETCH`／`MOVE` 文に
+/// 限り引用付きの向き語・`IN` を `Token::QuotedNull` にして区別を残す。引用付きの向き語は、後ろに
+/// 区切り語がある従来の形（`FETCH "next" FROM c`）でだけ向き語として読み、区切り語を省いた
+/// `FETCH "next" c` は従来どおり `42601`。区切り語の直後の名前位置では `in`（引用の有無を問わない）
+/// もカーソル名になる（既存の `FETCH FROM in` の互換維持。PG17 は `42601` で意図した差）。
 /// `$n`（拡張クエリのパラメータ）は `sql::params::validate_param_positions` が
 /// 先頭トークンで判定し fail-closed に拒否する。
 ///
@@ -421,22 +424,22 @@ fn parse_motion_tokens(
     // 単独の向き語（`FETCH next` 等）もカーソル名になる。数値・`FROM`・`IN`・`ALL`・記号は
     // 名前にならず 42601（fail-closed）。
     if let [only] = rest {
-        let name = parse_motion_cursor_name(only, kind)?;
+        let name = parse_motion_cursor_name(only, kind, false)?;
         let n = crate::sql::parser::validate_search_limit_with(1, result_limits)
             .map(FetchCount::Rows)?;
         return Ok((name, FetchDirection::Forward(n)));
     }
     let (direction, rest) = parse_fetch_direction(rest, result_limits, kind)?;
     // `FROM`／`IN` は PG17 と同じく任意（Issue #3556）。
-    let rest = match rest.split_first() {
-        Some((Token::Keyword(Keyword::From), tail)) => tail,
-        Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => tail,
-        _ => rest,
+    let (rest, explicit) = match rest.split_first() {
+        Some((Token::Keyword(Keyword::From), tail)) => (tail, true),
+        Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => (tail, true),
+        _ => (rest, false),
     };
     let (name_token, rest) = rest.split_first().ok_or_else(|| {
         SqlSurfaceError::unsupported(format!("malformed {} statement", kind.label()))
     })?;
-    let name = parse_motion_cursor_name(name_token, kind)?;
+    let name = parse_motion_cursor_name(name_token, kind, explicit)?;
     if !rest.is_empty() {
         return Err(SqlSurfaceError::unsupported(format!(
             "unsupported clause after {} statement",
@@ -446,17 +449,22 @@ fn parse_motion_tokens(
     Ok((name, direction))
 }
 
-/// `FETCH`／`MOVE` の名前位置のトークンをカーソル名として検証する。`IN` は PG17 で予約語の
-/// ため名前にしない（`FETCH FROM IN` 等の曖昧さを除く）。それ以外は識別子契約
-/// （[`validate_cursor_name`]）に従う。
-fn parse_motion_cursor_name(token: &Token, kind: CursorMotion) -> Result<String, SqlSurfaceError> {
+/// `FETCH`／`MOVE` の名前位置のトークンをカーソル名として検証する。区切り語（`FROM`／`IN`）を
+/// 省いた曖昧な位置（`explicit == false`）では引用なしの `IN` を名前にしない。区切り語を
+/// 消費済みの位置では従来どおり識別子契約（[`validate_cursor_name`]）に従う（既存の
+/// `FETCH FROM in` の互換維持。Issue #3556）。
+fn parse_motion_cursor_name(
+    token: &Token,
+    kind: CursorMotion,
+    explicit: bool,
+) -> Result<String, SqlSurfaceError> {
     let (Token::Ident(raw_name) | Token::QuotedNull(raw_name)) = token else {
         return Err(SqlSurfaceError::unsupported(format!(
             "malformed {} statement",
             kind.label()
         )));
     };
-    if matches!(token, Token::Ident(w) if w.eq_ignore_ascii_case("IN")) {
+    if !explicit && matches!(token, Token::Ident(w) if w.eq_ignore_ascii_case("IN")) {
         return Err(SqlSurfaceError::unsupported(format!(
             "malformed {} statement",
             kind.label()
@@ -547,8 +555,16 @@ fn parse_fetch_direction<'a>(
         return Ok((FetchDirection::Forward(next_one()?), rest));
     }
     let (first, tail) = rest.split_first().ok_or_else(malformed)?;
+    // 引用付きの向き語（`FETCH "next" FROM c`）は、後ろに区切り語（`FROM`／`IN`）がある従来の
+    // 形でだけ向き語として読む。区切り語を省いた形では名前として扱う（`FETCH "next" c` は
+    // 42601。Issue #3556）。
+    let has_delimiter_after = tail.iter().any(|t| {
+        matches!(t, Token::Keyword(Keyword::From))
+            || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
+    });
     let word = match first {
         Token::Ident(w) => Some(w.as_str()),
+        Token::QuotedNull(w) if has_delimiter_after => Some(w.as_str()),
         _ => None,
     };
     let is = |kw: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(kw));
@@ -1485,10 +1501,54 @@ mod tests {
             ("FETCH FORWARD 2 c", Forward(Rows(2))),
             ("FETCH BACKWARD ALL c", Backward(All)),
             ("FETCH FROM next", Forward(Rows(1))),
+            // 区切り語の後ろでは従来どおり `in` もカーソル名（Issue #3556 レビュー指摘）。
+            ("FETCH FROM in", Forward(Rows(1))),
+            ("FETCH IN in", Forward(Rows(1))),
+            ("FETCH NEXT FROM in", Forward(Rows(1))),
             ("FETCH LAST FROM c;", Absolute(-1)),
             ("FETCH BACKWARD ALL IN c;", Backward(All)),
         ] {
             assert_eq!(fetch_dir(sql).expect(sql), expect, "{sql}");
+        }
+    }
+
+    /// 引用付きの向き語は省略形で方向として読まれず 42601（`FETCH "next" c` が NEXT に化けない）。
+    /// 名前位置では引用付きの語もカーソル名として受理する（Issue #3556 レビュー指摘）。
+    #[test]
+    fn fetch_move_quoted_motion_words_are_not_directions() {
+        for sql in [
+            "FETCH \"next\" c",
+            "MOVE \"next\" c",
+            "FETCH \"all\" c",
+            "FETCH \"in\" c",
+            "FETCH \"forward\" c",
+        ] {
+            let toks = crate::sql::lexer::tokenize_marked(sql).expect(sql);
+            let r = if sql.starts_with("FETCH") {
+                validate_fetch_tokens(&toks, &Default::default())
+            } else {
+                validate_move_tokens(&toks, &Default::default())
+            };
+            assert_eq!(r.expect_err(sql).wire_code(), "42601", "{sql}");
+        }
+        for (sql, name) in [
+            ("FETCH \"next\"", "next"),
+            ("FETCH NEXT \"in\"", "in"),
+            ("FETCH FROM \"in\"", "in"),
+            ("MOVE NEXT FROM in", "in"),
+        ] {
+            let toks = crate::sql::lexer::tokenize_marked(sql).expect(sql);
+            let stmt = if sql.starts_with("FETCH") {
+                validate_fetch_tokens(&toks, &Default::default())
+            } else {
+                validate_move_tokens(&toks, &Default::default())
+            };
+            match stmt.expect(sql) {
+                CursorStatement::Fetch { name: n, .. } | CursorStatement::Move { name: n, .. } => {
+                    assert_eq!(n, name, "{sql}")
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
         }
     }
 
@@ -1504,7 +1564,6 @@ mod tests {
             "FETCH ABSOLUTE c",
             "FETCH PRIOR 1 c",
             "FETCH NEXT c d",
-            "FETCH FROM IN",
             "FETCH FIRST 2 ROWS ONLY",
             "FETCH ALL 3 FROM c",
             "FETCH ALL ALL FROM c",

@@ -7642,7 +7642,7 @@ impl EngineCore {
         let literal_sensitive_head = matches!(
             tokens.first(),
             Some(crate::sql::lexer::Token::Ident(name))
-                if ["INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE"]
+                if ["INSERT", "UPDATE", "CREATE", "ALTER", "WITH", "MERGE", "FETCH", "MOVE"]
                     .iter()
                     .any(|kw| name.eq_ignore_ascii_case(kw))
         ) || matches!(

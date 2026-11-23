@@ -862,6 +862,8 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
+                    // `FETCH`／`MOVE` の引用付き向き語・`IN` は向き語として読ませない（Issue #3556）。
+                    || (is_fetch_move_head(&tokens) && is_motion_word(content))
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
                 || is_value_function_keyword(content)
@@ -1375,6 +1377,22 @@ fn is_create_function_head(tokens: &[Token]) -> bool {
     let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     word(0, "CREATE")
         && (word(1, "FUNCTION") || (word(1, "OR") && word(2, "REPLACE") && word(3, "FUNCTION")))
+}
+
+/// 先頭が `FETCH`／`MOVE`（引用の有無は問わない）か（Issue #3556）。
+fn is_fetch_move_head(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::Ident(a))
+        if a.eq_ignore_ascii_case("FETCH") || a.eq_ignore_ascii_case("MOVE"))
+}
+
+/// `FETCH`／`MOVE` で引用なしなら向き語・区切り語として読まれる語か（大小無視。Issue #3556）。
+fn is_motion_word(content: &str) -> bool {
+    [
+        "NEXT", "PRIOR", "FIRST", "LAST", "ABSOLUTE", "RELATIVE", "ALL", "FORWARD", "BACKWARD",
+        "IN",
+    ]
+    .iter()
+    .any(|k| content.eq_ignore_ascii_case(k))
 }
 
 /// 走査済みのトークン列が、標準形の本体（`RETURN <式>`・`BEGIN ATOMIC ...`）に入っているか

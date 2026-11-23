@@ -269,6 +269,8 @@ const INTENDED_DIFFERENCES: &[(&str, &str, &str, &str)] = &[
         "42601",
         "矛盾する修飾語",
     ),
+    // 区切り語の直後の `in` はカーソル名（既存の `FETCH FROM in` の互換維持）。カーソルが無ければ 34000。
+    ("FETCH FROM IN", "42601", "34000", "区切り語後の in"),
 ];
 
 /// 意図した差の表を実行して、本実装の値が表のとおりであること。
@@ -399,7 +401,6 @@ const AMBIGUOUS_FORMS_PG17: &[(&str, &str)] = &[
     ("FETCH FIRST 2 ROWS ONLY", "err:42601"),
     ("FETCH FORWARD NEXT FROM c", "err:42601"),
     ("FETCH - - 1 c", "err:42601"),
-    ("FETCH FROM IN", "err:42601"),
     ("MOVE ALL", "err:42601"),
     ("MOVE in", "err:42601"),
     ("FETCH absolute", "err:34000"),
