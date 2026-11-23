@@ -42,7 +42,31 @@ fn fixture(tag: &str) -> Fixture {
     storage
         .create_view("v", "t", "SELECT * FROM t")
         .expect("create view");
+    for (id, name) in [(ROLE, "r_bound"), (99, "r_from")] {
+        put_role(&storage, id, name);
+    }
     Fixture { storage, path }
+}
+
+/// 固定 ID のロール行を直接書く（束縛済みロールの実在検査のため。ID 払い出しを経ない）。
+fn put_role(storage: &Storage, id: u64, name: &str) {
+    use crate::catalog::role::{encode_role_def, RoleAttributes, RoleDef, ROLES_TABLE};
+    let def = RoleDef {
+        id,
+        name: name.to_string(),
+        attributes: RoleAttributes::default(),
+        connection_limit: -1,
+        valid_until: None,
+        scram_verifier: Vec::new(),
+        legacy_phc: Vec::new(),
+    };
+    let blob = encode_role_def(&def).expect("encode role");
+    let txn = storage.begin_write_txn().expect("begin write");
+    {
+        let mut t = txn.open_table_logged(ROLES_TABLE).expect("open roles");
+        t.insert((TENANT, name), blob.as_slice()).expect("put role");
+    }
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
 fn grant(storage: &Storage, tenant: &str, relation: &str, privileges: u16) {
@@ -511,5 +535,45 @@ fn invalidated_errors_are_fixed_and_close_the_cursor() {
     assert_ne!(
         SqlSurfaceError::CursorCanOnlyScanForward.client_message(),
         SqlSurfaceError::CursorNoLongerValid.client_message()
+    );
+}
+
+/// 束縛済みのログインロールが `DROP ROLE` 相当で消えると、PUBLIC の付与だけで宣言したカーソルでも `42501` で閉じる。
+#[test]
+fn dropped_bound_role_is_privilege_lost() {
+    let f = fixture("droprole");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    crate::catalog::role::remove_role_in_txn(&txn, TENANT, "r_bound").expect("remove role");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "42501"
+    );
+}
+
+/// 計上バイト数は修飾子・列名・`QuotedNull` の内容を含む。
+#[test]
+fn token_bytes_counts_owned_strings() {
+    let base = std::mem::size_of::<Token>();
+    assert_eq!(token_bytes(&Token::QuotedNull("abc".into())), base + 3);
+    assert_eq!(
+        token_bytes(&Token::QualifiedStar {
+            qualifier: "ab".into()
+        }),
+        base + 2
+    );
+    assert_eq!(
+        token_bytes(&Token::QualifiedIdent {
+            qualifier: "ab".into(),
+            name: "cde".into()
+        }),
+        base + 5
     );
 }

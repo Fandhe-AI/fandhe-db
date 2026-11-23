@@ -35,7 +35,7 @@ use crate::catalog::privilege::{
     relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
     RelationIdentity, MAX_IDENTITY_BYTES,
 };
-use crate::catalog::role::{role_set_reachability_in_txn, SetReachability};
+use crate::catalog::role::{get_role_by_id_in_txn, role_set_reachability_in_txn, SetReachability};
 use crate::catalog::row_security::row_security_state_in_txn;
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -133,13 +133,44 @@ fn string_bytes(s: &str) -> usize {
 
 /// トークン 1 件の概算（enum 本体＋文字列を持つ variant の内容）。
 fn token_bytes(t: &Token) -> usize {
+    // 文字列を所有する variant を網羅する。`_` を使わず全 variant を列挙し、variant の追加時にコンパイルで計上漏れを検出する。
     let heap = match t {
         Token::Ident(s)
         | Token::QuotedBoolWord(s)
         | Token::QuotedCollationName(s)
         | Token::StringLiteral(s)
-        | Token::Number(s) => s.len(),
-        _ => 0,
+        | Token::Number(s)
+        | Token::QuotedNull(s)
+        | Token::QualifiedStar { qualifier: s } => s.len(),
+        Token::QualifiedIdent { qualifier, name } => qualifier.len().saturating_add(name.len()),
+        Token::Keyword(_)
+        | Token::QuotedDollarUser
+        | Token::Punct(_)
+        | Token::NamedArgArrow
+        | Token::Arrow
+        | Token::ArrowText
+        | Token::HashArrow
+        | Token::HashArrowText
+        | Token::HashMinus
+        | Token::JsonContains
+        | Token::JsonPathExists
+        | Token::JsonPathMatch
+        | Token::JsonContainedBy
+        | Token::JsonExists
+        | Token::JsonExistsAny
+        | Token::JsonExistsAll
+        | Token::ArrayOverlap
+        | Token::RegexMatch
+        | Token::RegexMatchCi
+        | Token::RegexNotMatch
+        | Token::RegexNotMatchCi
+        | Token::TypeCast
+        | Token::Concat
+        | Token::DistanceOp(_)
+        | Token::BitDistanceOp(_)
+        | Token::Le
+        | Token::Ge
+        | Token::Param(_) => 0,
     };
     std::mem::size_of::<Token>().saturating_add(heap)
 }
@@ -410,6 +441,19 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
         Ok((defs, used)) if defs == premise.table_defs => used,
         _ => return Err(PremiseChanged),
     };
+    // 1b. 束縛済みのログインロール・現在ロールが実在するか（`DROP ROLE` は既存セッションの記録 ID を変えず、ACL 判定は
+    // ロールの実在を見ずに PUBLIC の付与を合算するため、ここで明示的に閉じる）。不在は `42501`、照会失敗は `55000`。
+    let mut bound = [premise.session_role_id, premise.current_role_id];
+    if bound[0] == bound[1] {
+        bound[1] = None;
+    }
+    for id in bound.into_iter().flatten() {
+        match get_role_by_id_in_txn(src, &premise.tenant, id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(PrivilegeLost),
+            Err(_) => return Err(PremiseChanged),
+        }
+    }
     // 2. `SET ROLE` 中なら、セッションのロールから現在ロールへ引き続き切り替えられるか（`SET ROLE` の認可と同じ判定）。
     if premise.current_role_id != premise.session_role_id {
         let (Some(from), Some(to)) = (premise.session_role_id, premise.current_role_id) else {
