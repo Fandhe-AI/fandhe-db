@@ -10,6 +10,7 @@
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::row_codec::ArrayValue;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::exec::Cell;
 use engine::sql::mode::SessionState;
@@ -810,25 +811,22 @@ fn create_type_validation_failure_does_not_hold_the_writer() {
 
 const MOOD_TABLE: &str = "CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood DEFAULT 'ok', ms mood[4])";
 
-/// `tm` の全行を id 昇順の Debug 文字列で返す（ENUM・ENUM 配列の値の読み戻し確認用）。
-fn tm_rows(core: &EngineCore) -> Vec<String> {
+/// `tm` の `id` 行の (m, ms) セルを返す（ENUM・ENUM 配列の読み戻し確認用）。
+fn tm_row(core: &EngineCore, id: u64) -> (Cell, Cell) {
     let r = core
-        .execute_sql(&ctx("alice"), "SELECT id, m, ms FROM tm LIMIT 1000")
+        .execute_sql(
+            &ctx("alice"),
+            &format!("SELECT m, ms FROM tm WHERE id = {id} LIMIT 10"),
+        )
         .expect("select tm");
-    let mut rows: Vec<(u64, String)> = r
-        .rows
-        .iter()
-        .map(|row| {
-            let id = match row.cells[0] {
-                Cell::SignedInteger(v) => v as u64,
-                Cell::Integer(v) => v,
-                ref o => panic!("id cell {o:?}"),
-            };
-            (id, format!("{:?} {:?}", row.cells[1], row.cells[2]))
-        })
-        .collect();
-    rows.sort();
-    rows.into_iter().map(|(_, s)| s).collect()
+    assert_eq!(r.rows.len(), 1, "id={id} は 1 行: {:?}", r.rows);
+    (r.rows[0].cells[0].clone(), r.rows[0].cells[1].clone())
+}
+
+fn enum_array(labels: &[&str]) -> Cell {
+    Cell::Array(ArrayValue::Enum(
+        labels.iter().map(|l| Some((*l).to_string())).collect(),
+    ))
 }
 
 #[test]
@@ -858,13 +856,12 @@ fn enum_type_created_in_the_same_txn_is_usable_in_create_table() {
     );
     commit(&core, &mut session, &mut txn);
 
-    let rows = tm_rows(&core);
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows[0].contains("happy") && rows[0].contains("sad"),
-        "{rows:?}"
+    // 行 1: スカラー値・配列の全要素と順序。行 2: 列省略時の DEFAULT と NULL 配列。
+    assert_eq!(
+        tm_row(&core, 1),
+        (Cell::Text("happy".to_string()), enum_array(&["sad", "ok"]))
     );
-    assert!(rows[1].contains("ok"), "DEFAULT 'ok' が入る: {rows:?}");
+    assert_eq!(tm_row(&core, 2), (Cell::Text("ok".to_string()), Cell::Null));
     // 列型が確定済みの ENUM 型であること（語彙外ラベルは 22P02）。
     assert_eq!(
         auto_code(
@@ -944,16 +941,13 @@ fn rollback_leaves_neither_the_enum_type_nor_the_table() {
 #[test]
 fn enum_type_dropped_in_the_same_txn_cannot_be_used_by_create_table() {
     let (core, _g) = new_core("sql3547-dropped");
+    // 型は事前に確定させる（確定済みカタログへ戻る退行を検出するため）。
+    auto_ok(&core, "alice", "CREATE TYPE m3 AS ENUM ('a')");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
-        "CREATE TYPE m3 AS ENUM ('a')",
-    );
     tx_ok(&core, &mut session, &mut txn, "DROP TYPE m3");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after_drop");
     assert_eq!(
         tx_code(
             &core,
@@ -963,7 +957,17 @@ fn enum_type_dropped_in_the_same_txn_cannot_be_used_by_create_table() {
         ),
         "42704"
     );
+    // 失敗後も削除後のセーブポイントへ戻って処理を再開できる。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_drop");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE t4 (id BIGINT PRIMARY KEY)",
+    );
     rollback(&core, &mut session, &mut txn);
+    // ROLLBACK で DROP も取り消され、確定済みの型が残る。
+    auto_ok(&core, "alice", "DROP TYPE m3");
 }
 
 #[test]

@@ -5398,17 +5398,10 @@ fn get_enum_type_in_write_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<Arc<EnumTypeDef>> {
-    let table = match write_txn.open_table_logged(ENUM_TYPES_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(CatalogError::TypeNotFound(name.to_string()))
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let guard = table
-        .get(name)?
-        .ok_or_else(|| CatalogError::TypeNotFound(name.to_string()))?;
-    Ok(Arc::new(decode_enum_type_def(name, guard.value())?))
+    // 副作用なしの参照（ReadSource 経由）。open_table_logged は内部表が未作成だと空表を作り、
+    // ENUM 未使用 DB の Tx 内 CREATE TABLE でも COMMIT で永続化されてしまうため使わない。
+    // 内部表が未作成の場合も TypeNotFound を返す。
+    get_enum_type_in_read_txn(write_txn, name)
 }
 
 /// 常に未解決を返す [`ColumnType::from_catalog_fields`] 用リゾルバ。txn を
