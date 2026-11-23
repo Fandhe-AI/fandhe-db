@@ -6872,8 +6872,12 @@ impl EngineCore {
                 }
                 .map_err(crate::catalog::table_lookup_error)
             };
-            if let Some(src) = src {
-                return run(src);
+            // 共有 write txn は ENUM 型名の存在確認だけに使う。表・索引・SEQUENCE の存在確認は従来どおり
+            // 確定済みカタログで行い、外部キー参照先・`nextval` 等の解決先を変えない（Issue #3547）。
+            match src {
+                Some(PathSnap::Writer(_)) if !matches!(kind, NameKind::Type) => {}
+                Some(src) => return run(src),
+                None => {}
             }
             let mut slot = lazy.borrow_mut();
             if slot.is_none() {
