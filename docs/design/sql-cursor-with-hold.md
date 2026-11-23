@@ -112,7 +112,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | Tx の終わり方・出来事 | その Tx で宣言した `WITH HOLD` | 前の Tx から持ち越したカーソル |
 | --------------------- | ------------------------------ | ------------------------------ |
 | `COMMIT` 成功（明示・暗黙） | held 登録簿へ移す。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、持ち越した後に閉じる（以後 `34000`。下の「未送信の行を残した portal と COMMIT」・D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、同じく閉じる（D6） |
-| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る（暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる） |
+| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
 | `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
@@ -577,7 +577,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     未受信の行を飛ばした結果を返さない（D6「簡易クエリと無名 portal の順序」）
   - 宣言した Tx の中で `WITH HOLD` の個体の中断 portal を Close してから `COMMIT` すると、その個体は持ち越されず以後 `34000`
   - 名前付き portal を `max_rows=1` で中断し、Sync を越えて保持したまま簡易クエリで `COMMIT` すると、その後の `FETCH` は `34000` で、
-    未受信の行を返さない。同じ Sync サイクルの中で `COMMIT` する場合（初回 Sync の前に名前付き portal を中断し、拡張クエリで `COMMIT` する）は、保持行が残っている間の別の `FETCH`／`MOVE` は `55000`、Sync で保持行を破棄した後の `FETCH` は `34000` で、いずれも未受信の行を返さない（メッセージの順序ごとに期待値を固定する）。`max_rows=0` で完了した portal の後に `COMMIT` した場合は、
+    未受信の行を返さない。同じ Sync サイクルの中で `COMMIT` する場合（初回 Sync の前に名前付き portal を中断し、拡張クエリで `COMMIT` する）は、メッセージの順序を固定して独立した 2 件のケースに分ける。Sync を送ると保持行が破棄されるため、`55000` の区間は Sync の前でしか確かめられず、`55000` の後は Sync までメッセージが読み捨てられる。(1) `COMMIT` の後、最初の Sync の前に別の `FETCH`／`MOVE` を送り、`55000` で位置が変わらないことを確かめる（その後の Sync でエラー状態を解く）。(2) 別の接続・別のケースで、`COMMIT` の後に先に Sync を送って保持行を破棄してから新しい `FETCH` を送り、最初のエラーとして `34000` を確かめる。いずれも未受信の行を返さない。`max_rows=0` で完了した portal の後に `COMMIT` した場合は、
     持ち越したカーソルの `FETCH` が続きの行を返す
   - 中断した `FETCH` portal を、`SET ROLE` を挟んだ再開・`Failed` の Tx での Execute（`25P02`）・`Idle`／`Failed` の Sync・
     明示 Tx 中の Sync（無名 portal）・portal の Close・Close(Statement)・無名 portal の置換・簡易クエリの前の破棄で捨てると、
