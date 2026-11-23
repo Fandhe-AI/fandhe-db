@@ -616,11 +616,11 @@ fn table_definition_over_budget_is_rejected_before_copy() {
     let f = fixture("defbudget");
     let rt = begin_read(&f.storage);
     assert!(
-        crate::catalog::privilege::table_definition_in_txn(&rt, "t", 1 << 20)
+        crate::catalog::privilege::table_definition_bytes_in_txn(&rt, "t", 1 << 20)
             .expect("ok")
             .is_some()
     );
-    assert!(crate::catalog::privilege::table_definition_in_txn(&rt, "t", 1).is_err());
+    assert!(crate::catalog::privilege::table_definition_bytes_in_txn(&rt, "t", 1).is_err());
 }
 
 /// 失敗は常にカーソルを閉じ、文言は固定でカーソル名・relation 名を含まない。
@@ -738,5 +738,333 @@ fn token_bytes_counts_owned_strings() {
             name: "cde".into()
         }),
         base + 5
+    );
+}
+
+/// matview の `REFRESH`（`populated` の書き戻し）と `WITH NO DATA` への戻しは行の状態の変化で、定義の変化ではない。
+/// 持ち越しカーソルを閉じない（#3600 の定義の指紋と同じ扱い）。
+#[test]
+fn matview_refresh_keeps_cursor() {
+    let f = fixture("mv-refresh");
+    let s = session();
+    let def = crate::catalog::materialized::MaterializedViewDef {
+        name: "mv".to_string(),
+        base_relations: vec!["t".to_string()],
+        body_sql: "SELECT embedding FROM t".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        populated: false,
+    };
+    f.storage.create_materialized_view(&def).expect("mv");
+    grant(&f.storage, TENANT, "mv", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "mv", &s);
+    f.storage
+        .replace_materialized_view_entities("mv", &[], 10)
+        .expect("refresh");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .clear_materialized_view_entities("mv")
+        .expect("clear");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+}
+
+/// 起点は呼び出し元が渡した名前と、権限の要求・解析が解決した名前の和になる。要求にだけ現れる relation（ここでは `t2`）の
+/// 定義変更も閉包に入っており、持ち越しカーソルを閉じる。
+#[test]
+fn wants_and_parsed_relations_join_the_roots() {
+    let f = fixture("roots-union");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, "t2", PRIV_SELECT);
+    let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        wants,
+        Vec::new(),
+        vec!["v".to_string(), "t2".to_string()],
+    )
+    .expect("capture");
+    assert!(premise.roots.iter().any(|r| r == "t2"));
+    assert!(premise.identities.iter().any(|(n, _)| n == "t2"));
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .alter_table_add_column("t2", ColumnDef::new("extra", ColumnType::Text, true))
+        .expect("alter t2");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 行の書き込み（INSERT・UPDATE・DELETE・TRUNCATE）はカタログの定義・権限・可視性を変えないので、閉じない。
+#[test]
+fn row_writes_keep_cursor() {
+    use crate::catalog::DropBehavior;
+    use crate::sql::using_operation_id::OperationId;
+    use crate::storage::{RowInput, Visibility};
+    let f = fixture("row-writes");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let ok = |label: &str| {
+        assert_eq!(
+            code(recheck_at_operation(&f.storage, None, &premise, &s)),
+            "ok",
+            "{label}"
+        );
+    };
+    let ctx = crate::policy::PolicyContext::new(TENANT).expect("ctx");
+    let row = RowInput {
+        tenant_id: TENANT,
+        visibility: Visibility::Private,
+        embedding: &[1.0, 0.0],
+        metadata: &[],
+    };
+    f.storage
+        .insert_rows_into_table("t", &[(1, row)])
+        .expect("insert");
+    ok("insert");
+    let row = RowInput {
+        tenant_id: TENANT,
+        visibility: Visibility::Private,
+        embedding: &[0.0, 1.0],
+        metadata: &[],
+    };
+    let op = OperationId::parse("op-upd").expect("op");
+    crate::tenant::update_row(&f.storage, "t", &ctx, 1, &row, &op).expect("update");
+    ok("update");
+    let op = OperationId::parse("op-del").expect("op");
+    crate::tenant::delete_row(&f.storage, "t", &ctx, 1, &op).expect("delete");
+    ok("delete");
+    let op = OperationId::parse("op-trunc").expect("op");
+    let ledger = crate::recovery::required_op_id::LedgerMode::Ledgered
+        .resolve(Some(&op))
+        .expect("ledger");
+    crate::tenant::truncate_tables_unchecked(
+        crate::tenant::WriteTarget::Autocommit(&f.storage),
+        &["t".to_string()],
+        DropBehavior::Restrict,
+        false,
+        &ctx,
+        ledger,
+        None,
+        None,
+    )
+    .expect("truncate");
+    ok("truncate");
+}
+
+/// データを持つ matview の `REFRESH` も、定義の変化ではないので閉じない（`populated` と実体は照合に入らない）。
+#[test]
+fn matview_refresh_with_rows_keeps_cursor() {
+    use crate::row_codec::Value;
+    let f = fixture("mv-refresh-rows");
+    let s = session();
+    let def = crate::catalog::materialized::MaterializedViewDef {
+        name: "mv".to_string(),
+        base_relations: vec!["t".to_string()],
+        body_sql: "SELECT embedding FROM t".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        populated: false,
+    };
+    f.storage.create_materialized_view(&def).expect("mv");
+    grant(&f.storage, TENANT, "mv", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "mv", &s);
+    let ctx = crate::policy::PolicyContext::new(TENANT).expect("ctx");
+    f.storage
+        .replace_materialized_view_entities(
+            "mv",
+            &[(ctx, vec![vec![Value::Vector(vec![1.0, 0.0])]])],
+            10,
+        )
+        .expect("refresh with rows");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+}
+
+/// 入れ子のビュー（ビュー→ビュー）の内側の定義を置換すると、外側のビューを起点にしたカーソルが閉じる。
+#[test]
+fn nested_view_replacement_is_premise_changed() {
+    let f = fixture("nested-view");
+    let s = session();
+    f.storage
+        .create_view("v2", "v", "SELECT * FROM v")
+        .expect("outer view");
+    grant(&f.storage, TENANT, "v2", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v2", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .create_or_replace_view_checked(
+            "v",
+            "t",
+            "SELECT * FROM t WHERE 1 = 0",
+            &[],
+            Some(&ViewDef {
+                base_relation: "t".to_string(),
+                body_sql: "SELECT * FROM t".to_string(),
+                column_aliases: Vec::new(),
+                check_option: ViewCheckOption::None,
+            }),
+            None,
+            false,
+            ViewCheckOption::None,
+        )
+        .expect("replace inner view");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// `mv` を基底に持つビュー `vm` を、ビュー表へ直接書く（`create_view` は基底に実表だけを受けるため。SQL 表層の
+/// `CREATE VIEW ... FROM mv` が作る形と同じ格納）。
+fn put_view_over_mv(storage: &Storage) {
+    let bytes = crate::catalog::encode_view_def(&ViewDef {
+        base_relation: "mv".to_string(),
+        body_sql: "SELECT * FROM mv".to_string(),
+        column_aliases: Vec::new(),
+        check_option: ViewCheckOption::None,
+    })
+    .expect("encode view");
+    let txn = storage.begin_write_txn().expect("begin write");
+    {
+        let mut views = txn
+            .open_table_logged(crate::catalog::VIEWS_TABLE)
+            .expect("open views");
+        views.insert("vm", bytes.as_slice()).expect("put view");
+    }
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+/// ビュー→matview の入れ子: 外側のビューを起点にしたカーソルは、matview を作り直す（定義を変える）と閉じる。
+#[test]
+fn view_over_materialized_view_redefinition_is_premise_changed() {
+    let f = fixture("view-over-mv");
+    let s = session();
+    let mv = |body: &str| crate::catalog::materialized::MaterializedViewDef {
+        name: "mv".to_string(),
+        base_relations: vec!["t".to_string()],
+        body_sql: body.to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        populated: false,
+    };
+    f.storage
+        .create_materialized_view(&mv("SELECT embedding FROM t"))
+        .expect("mv");
+    put_view_over_mv(&f.storage);
+    grant(&f.storage, TENANT, "vm", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "vm", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    // 依存ビューがあるので、いったんビューを外してから matview を別の定義で作り直し、同じ名前・同じ形のビューを張り直す。
+    f.storage.drop_view("vm").expect("drop view");
+    f.storage.drop_materialized_view("mv").expect("drop mv");
+    f.storage
+        .create_materialized_view(&mv("SELECT embedding FROM t WHERE 1 = 0"))
+        .expect("recreate mv");
+    put_view_over_mv(&f.storage);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// SCHEMA 配下の起点の実表の定義変更でも閉じる（USAGE は付与済み）。
+#[test]
+fn schema_rooted_table_definition_change_is_premise_changed() {
+    let f = fixture("schema-root-def");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Schema(sid),
+        ROLE,
+        GRANTOR,
+        crate::catalog::privilege::PRIV_USAGE,
+        0,
+    )
+    .expect("schema acl");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let premise = capture_on(&begin_read(&f.storage), &key, &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .alter_table_add_column(&key, ColumnDef::new("extra", ColumnType::Text, true))
+        .expect("alter table in schema");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 段の順序: 確定済み側に可視性の差（RLS の有効化）があり、呼び出し元の Tx 側に権限失効があるとき、権限（`42501`）が
+/// 可視性（`55000`）より先に返る。
+#[test]
+fn caller_txn_privilege_loss_wins_over_committed_visibility_change() {
+    let f = fixture("own-priv-first");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    f.storage
+        .alter_table_row_security(
+            TENANT,
+            "t",
+            crate::catalog::row_security::RowSecurityAction::Enable,
+        )
+        .expect("enable rls");
+    let w = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &w,
+        TENANT,
+        &PrivilegeObject::Table("v".to_string()),
+        ROLE,
+        GRANTOR,
+        0,
+        0,
+    )
+    .expect("revoke in writer");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        "42501"
     );
 }

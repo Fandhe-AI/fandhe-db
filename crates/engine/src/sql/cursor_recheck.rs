@@ -32,7 +32,7 @@ use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
-    relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
+    relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_bytes_in_txn,
     RelationIdentity, MAX_IDENTITY_BYTES,
 };
 use crate::catalog::role::{
@@ -331,9 +331,10 @@ fn table_defs_in_txn<R: ReadSource>(
             continue;
         }
         // 残り予算を渡し、超過が確定している格納値は複製せずに拒否する。
-        let bytes = table_definition_in_txn(src, name, MAX_IDENTITY_BYTES.saturating_sub(total))
-            .map_err(lookup_error)?
-            .ok_or(SqlSurfaceError::CursorNoLongerValid)?;
+        let bytes =
+            table_definition_bytes_in_txn(src, name, MAX_IDENTITY_BYTES.saturating_sub(total))
+                .map_err(lookup_error)?
+                .ok_or(SqlSurfaceError::CursorNoLongerValid)?;
         total = total.saturating_add(bytes.len());
         if total > MAX_IDENTITY_BYTES {
             return Err(SqlSurfaceError::payload_too_large(
@@ -444,7 +445,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
     session: &SessionState,
-    roots: Vec<String>,
+    mut roots: Vec<String>,
     wants: Vec<Want>,
     tokens: Vec<Token>,
     parsed_relations: Vec<String>,
@@ -452,7 +453,18 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
     read::recorded_relation_names(&wants)?;
     crate::sql::privilege_gate::columns::check_explicit_count(&wants)?;
-    let identities = relation_identity_closure_in_txn(src, &roots).map_err(lookup_error)?;
+    // 起点は呼び出し元が渡した名前と、権限の要求・解析が解決した名前の和にする（ADR D4）。権限の再判定が見る relation の
+    // 定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。件数は閉包の上限（`MAX_IDENTITY_RELATIONS`）で縛る。
+    for name in wants
+        .iter()
+        .map(|w| w.relation.as_str())
+        .chain(parsed_relations.iter().map(String::as_str))
+    {
+        if !roots.iter().any(|r| r == name) {
+            roots.push(name.to_string());
+        }
+    }
+    let identities = normalized_identity_closure_in_txn(src, &roots).map_err(lookup_error)?;
     if identities
         .iter()
         .any(|(_, id)| matches!(id, RelationIdentity::Missing))
@@ -481,6 +493,22 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     Ok(premise)
 }
 
+/// 再検査で比べる relation の同一性。[`relation_identity_closure_in_txn`] の結果のうち matview の定義から、`REFRESH` で
+/// 変わる行の状態 `populated` を落とす（`#3600` の定義の指紋と同じ扱い。行の内容の変化で持ち越しカーソルを閉じない）。
+/// 宣言時の記録と再検査の照合が同じ正規化を通る（読めない定義は破損として `Err`。fail-closed）。
+fn normalized_identity_closure_in_txn<R: ReadSource>(
+    src: &R,
+    roots: &[String],
+) -> crate::catalog::Result<Vec<(String, RelationIdentity)>> {
+    let mut out = relation_identity_closure_in_txn(src, roots)?;
+    for (name, identity) in &mut out {
+        if let RelationIdentity::MaterializedView(bytes) = identity {
+            *bytes = crate::catalog::privilege::normalize_materialized_definition(name, bytes)?;
+        }
+    }
+    Ok(out)
+}
+
 /// 再検査の定義の段（ADR D4 の 1）。ロールの食い違いと、記録した relation の解決・定義（実表の定義を含む）の照合だけを
 /// 行い、通れば現在の relation の解決結果と実表定義の保持量を返す。権限・可視性には進まない（呼び出し元の Tx 側の
 /// 定義変更を、確定済み側の権限失効より先に扱うため、[`recheck_at_operation`] が段ごとに両読み取り源へ適用する）。
@@ -497,7 +525,8 @@ fn recheck_definitions_in_txn<R: ReadSource>(
         return Err(PremiseChanged);
     }
     // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
-    let now = relation_identity_closure_in_txn(src, &premise.roots).map_err(|_| PremiseChanged)?;
+    let now =
+        normalized_identity_closure_in_txn(src, &premise.roots).map_err(|_| PremiseChanged)?;
     if now
         .iter()
         .any(|(_, id)| matches!(id, RelationIdentity::Missing))
@@ -521,15 +550,15 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
     session: &SessionState,
 ) -> Result<(), HeldCursorInvalidated> {
     let defs = recheck_definitions_in_txn(src, premise, session)?;
-    recheck_rest_in_txn(src, premise, session, defs)
+    recheck_privileges_in_txn(src, premise, session)?;
+    recheck_visibility_in_txn(src, premise, session, defs)
 }
 
-/// 再検査の定義より後の段（ADR D4 の 1b 以降: ロール実在 → 切替先ロール → 権限 → 可視性）。`defs` は定義の段の結果。
-fn recheck_rest_in_txn<R: ReadSource>(
+/// 再検査の権限の段（ADR D4 の 1b〜3: ロール実在 → 切替先ロール → SCHEMA の USAGE → 記録した要求の権限）。
+fn recheck_privileges_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
-    (now, used_bytes): (Vec<(String, RelationIdentity)>, usize),
 ) -> Result<(), HeldCursorInvalidated> {
     use HeldCursorInvalidated::{PremiseChanged, PrivilegeLost};
     // 1b. 束縛済みのログインロール・現在ロールが実在するか（`DROP ROLE` は既存セッションの記録 ID を変えず、ACL 判定は
@@ -595,7 +624,17 @@ fn recheck_rest_in_txn<R: ReadSource>(
             PremiseChanged
         }
     })?;
-    // 4. 可視性の指紋。
+    Ok(())
+}
+
+/// 再検査の可視性の段（ADR D4 の 4）。`defs` は定義の段の結果（現在の relation の解決結果と実表定義の保持量）。
+fn recheck_visibility_in_txn<R: ReadSource>(
+    src: &R,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+    (now, used_bytes): (Vec<(String, RelationIdentity)>, usize),
+) -> Result<(), HeldCursorInvalidated> {
+    use HeldCursorInvalidated::PremiseChanged;
     let actor = visibility_actor(session);
     let visibility = visibility_in_txn(src, &premise.tenant, &actor, &now, used_bytes)
         .map_err(|_| PremiseChanged)?;
@@ -620,18 +659,22 @@ pub(crate) fn recheck_at_operation(
         .db()
         .begin_read()
         .map_err(|_| HeldCursorInvalidated::PremiseChanged)?;
-    // ADR D4 の判定順を両読み取り源にまたがって保つ。定義の段を確定済み側 → 呼び出し元の Tx 側の順に先に通し、
-    // どちらかの定義変更（`55000`）を、どちらかの権限失効（`42501`）より先に返す。両方の定義が一致して初めて、
-    // 残りの段（ロール・権限・可視性）を確定済み側 → 呼び出し元の Tx 側の順に通す（各段の読み取り源は 1 つのまま。
-    // 両方失敗なら確定済み側の誤りを返す）。
+    // ADR D4 の判定順を両読み取り源にまたがって保つ。段ごとに確定済み側 → 呼び出し元の Tx 側の順に通し、前の段が
+    // 両方通ってから次の段へ進む（定義 → 権限 → 可視性）。どちらかの定義変更（`55000`）はどちらかの権限失効（`42501`）より
+    // 先に、どちらかの権限失効は可視性の差（`55000`）より先に返る。各段の読み取り源は 1 つのまま。同じ段で両方失敗なら
+    // 確定済み側の誤りを返す。
     let committed_defs = recheck_definitions_in_txn(&rt, premise, session)?;
     let own_defs = match own_txn {
         Some(w) => Some(recheck_definitions_in_txn(w, premise, session)?),
         None => None,
     };
-    recheck_rest_in_txn(&rt, premise, session, committed_defs)?;
+    recheck_privileges_in_txn(&rt, premise, session)?;
+    if let Some(w) = own_txn {
+        recheck_privileges_in_txn(w, premise, session)?;
+    }
+    recheck_visibility_in_txn(&rt, premise, session, committed_defs)?;
     match (own_txn, own_defs) {
-        (Some(w), Some(defs)) => recheck_rest_in_txn(w, premise, session, defs),
+        (Some(w), Some(defs)) => recheck_visibility_in_txn(w, premise, session, defs),
         _ => Ok(()),
     }
 }

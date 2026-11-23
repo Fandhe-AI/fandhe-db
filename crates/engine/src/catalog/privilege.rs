@@ -904,34 +904,6 @@ fn relation_identity_within_limit_in_txn<R: ReadSource>(
     Ok(RelationIdentity::Missing)
 }
 
-/// 実表 `key` の定義（`CATALOG_TABLE` の格納バイト列）を `src` のスナップショットで引く。表が無ければ `None`。
-/// [`RelationIdentity::Table`] は存在しか持たないため、持ち越したカーソルの再検査（`sql::cursor_recheck`。Issue #3573）が
-/// 列の型変更などの定義の変化を検知する指紋として使う。`max_len` は複製してよい残り予算で、借用した格納値の長さが
-/// これを超えるときは複製せずに `ViewLimitExceeded`（fail-closed。カタログ値は最大 2 MiB のため、予算超過が確定して
-/// いる値を複製しない）。
-pub(crate) fn table_definition_in_txn<R: ReadSource>(
-    src: &R,
-    key: &str,
-    max_len: usize,
-) -> Result<Option<Vec<u8>>> {
-    match src.open_table(super::CATALOG_TABLE) {
-        Ok(t) => match t.get(key)? {
-            None => Ok(None),
-            Some(v) => {
-                let value = v.value();
-                if value.len() > max_len {
-                    return Err(CatalogError::ViewLimitExceeded(
-                        "referenced relation definitions are too large".to_string(),
-                    ));
-                }
-                Ok(Some(value.to_vec()))
-            }
-        },
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// 同一性を取る relation の上限（ビューの入れ子を辿る探索の打ち切り。untrusted 入力で無制限に広げない）。
 pub(crate) const MAX_IDENTITY_RELATIONS: usize = 1024;
 
@@ -1006,7 +978,7 @@ pub(crate) struct RelationFingerprintEntry {
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
 /// 読めない定義は破損として `Err`（fail-closed）。
-fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut def = super::materialized::decode_materialized_view_def(name, bytes)?;
     def.populated = false;
     super::materialized::encode_materialized_view_def(&def)
@@ -1015,7 +987,7 @@ fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>
 /// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。
 /// 値が `limit` バイトを超えるときは、redb の値を借用している間に長さを検査して `Err` を返し、複製しない
 /// （カタログ値は最大 2 MiB。残り予算を超える定義を照合のたびに確保しないため）。
-pub(super) fn table_definition_bytes_in_txn<R: ReadSource>(
+pub(crate) fn table_definition_bytes_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
     limit: usize,
