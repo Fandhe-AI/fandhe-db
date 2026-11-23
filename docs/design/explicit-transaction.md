@@ -1564,7 +1564,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   トリガの有無の判定は確定済みカタログを読むが、トリガの DDL は保護対象 DDL として別の分岐で後続文を拒否するため、この分岐に来る Tx では
   確定済みと write txn のトリガ定義が一致する（変更不要）。
 - **`search_path` の解決**: 未修飾名の解決（`with_search_path_lookup`）の表の存在確認は、DDL を積んだ Tx の文の区間では `sql::txn_overlay` の
-  重ね見も参照する。確定済みカタログだけを見ると、同じ Tx で作った `public.t` を見落とし、先順位 SCHEMA の同名表（`s.t`）へ解決して別の表を
+  重ね見も参照する。確定済みカタログだけを見ると、同じ Tx で作った `public.t`（`search_path = public, s` では先順位）を見落とし、後順位の確定済みの同名表（`s.t`）へ解決して別の表を
   変更してしまう。同名表が複数の SCHEMA にあるときの更新先は回帰テストで固定した。
 - **`TRUNCATE` の `RESTART IDENTITY`**: 連鎖後の対象に所有 SEQUENCE（IDENTITY 列）を持つ表があると、Tx 内では `0A000` で拒否する
   （`truncate_tables_unchecked` の既存の規則。DDL 済みの Tx でも同じ）。許可リストの `TRUNCATE` は `RESTART IDENTITY` 無し、または所有 SEQUENCE の無い表に限る。
