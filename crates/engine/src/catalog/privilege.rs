@@ -1008,6 +1008,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if let RelationIdentity::MaterializedView(bytes) = &identity {
                 // 破損は辿りきれない依存先を見逃さないよう、そのまま `CorruptSchema` で拒否する（fail-closed）。
                 let def = super::materialized::decode_materialized_view_def(&name, bytes)?;
+                // 依存先一覧は保存本文と食い違っても復号を通りうる（別の有効なキーへの化け）。ビューと同じ字句解析・
+                // 参照解決で本文から直接依存先を取り、一覧に無い参照は破損として拒否する（fail-closed）。
+                // 本文の参照も閉包へ加え、一覧が化けても本文が読む表の変更を指紋が取りこぼさないようにする。
+                let tokens =
+                    crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?;
+                let body_refs = crate::sql::search_path::resolved_relation_ref_names(&tokens);
+                if body_refs.iter().any(|r| !def.base_relations.contains(r)) {
+                    return Err(CatalogError::CorruptSchema(
+                        "materialized view base relations mismatch".to_string(),
+                    ));
+                }
+                queue.extend(body_refs);
                 queue.extend(def.base_relations);
             }
         }

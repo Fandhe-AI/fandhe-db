@@ -860,10 +860,25 @@ fn relation_grants_collect_column_rows_for_the_role_and_public_only() {
 
 /// 名前と依存先だけを指定して matview を作る（`MaterializedViewDef` の他の欄は固定）。
 fn mk_matview(s: &Storage, name: &str, bases: &[&str]) {
+    let mut body = "SELECT a FROM ".to_string();
+    for (i, b) in bases.iter().enumerate() {
+        if i > 0 {
+            body.push_str(" JOIN ");
+        }
+        body.push_str(b);
+        if i > 0 {
+            body.push_str(" ON 1 = 1");
+        }
+    }
+    mk_matview_with_body(s, name, bases, &body);
+}
+
+/// 依存先一覧と保存本文を独立に指定して matview を作る（食い違う定義の回帰用）。
+fn mk_matview_with_body(s: &Storage, name: &str, bases: &[&str], body: &str) {
     s.create_materialized_view(&MaterializedViewDef {
         name: name.to_string(),
         base_relations: bases.iter().map(|b| b.to_string()).collect(),
-        body_sql: "SELECT a FROM t1".to_string(),
+        body_sql: body.to_string(),
         column_aliases: Vec::new(),
         columns: vec![ColumnDef::new("a", ColumnType::Text, true)],
         populated: false,
@@ -1001,4 +1016,25 @@ fn held_cursor_closure_fails_closed_on_corrupt_matview_definition() {
         Err(CatalogError::CorruptSchema(_))
     ));
     assert!(portal(&s, &["mv_bad"]).is_ok());
+}
+
+/// 保存本文が t1・t2 を読むのに依存先一覧の t2 が別の有効キー（t3）に化けた定義は `CorruptSchema`。
+/// 受理すると指紋が t2 の変更を取りこぼし、定義の再検査をすり抜ける（レビュー指摘）。
+#[test]
+fn held_cursor_closure_rejects_base_list_mismatching_body() {
+    let (_g, s) = open("priv-held-mismatch");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    mk_table(&s, "t3");
+    mk_matview_with_body(
+        &s,
+        "mv_mis",
+        &["t1", "t3"],
+        "SELECT a FROM t1 JOIN t2 ON 1 = 1",
+    );
+    assert!(matches!(
+        held(&s, &["mv_mis"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_mis"]).is_ok());
 }
