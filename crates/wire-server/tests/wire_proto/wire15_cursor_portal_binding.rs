@@ -9,6 +9,10 @@
 //! `wire942_extended_transaction.rs`（トランザクション期限切れ後の portal
 //! 拒否）・`wire11_bind_execute_sync.rs`（`max_rows` 分割送出）と同じ流儀
 //! （生バイトの wire クライアント＋in-process サーバー）を使う。
+//!
+//! 末尾の「最初の Execute の照合」節（Issue #3575）は、Bind 時に記録した個体との照合を
+//! `WITHOUT HOLD` のカーソルで固定する。持ち越したカーソル（`WITH HOLD`）の場合は、
+//! #3340 で `WITH HOLD` の受理が入った後に同じ照合で固定する。
 
 use crate::common;
 
@@ -989,6 +993,117 @@ fn backward_suspended_portal_follows_rollback_to_contract() {
     let (kind, body) = read_message(&mut stream);
     assert_eq!(kind, b'E', "closed cursor portal must not resume");
     assert!(String::from_utf8_lossy(&body).contains("34000"));
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z');
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+// --- 最初の Execute の照合（Issue #3575） --------------------------------------------
+//
+// Bind で記録した個体と世代を、最初の Execute でもエンジンで位置を動かす前に照合する。
+
+/// 簡易クエリの `FETCH 1 FROM c` が返す先頭列の値を読む。
+fn simple_fetch_one_id(stream: &mut std::net::TcpStream) -> String {
+    send_simple_query(stream, "FETCH 1 FROM c");
+    let (kind, body) = read_message(stream);
+    assert_eq!(kind, b'T', "expected RowDescription");
+    drop(body);
+    let (kind, body) = read_message(stream);
+    assert_eq!(kind, b'D', "expected DataRow");
+    let id = data_row_first_column(&body);
+    assert_eq!(read_command_complete(stream), "FETCH 1");
+    read_ready_for_query(stream);
+    id
+}
+
+/// 最初の Execute が `34000` を返し、行を 1 つも送らず、Sync 後に `E` で戻ることを確かめる。
+fn assert_first_execute_rejected(stream: &mut std::net::TcpStream) {
+    send_length_prefixed_message(stream, b'E', &execute_body("pf", 0));
+    assert_eq!(read_error_sqlstate(stream), "34000");
+    sync_and_expect_status(stream, b'E');
+}
+
+#[test]
+fn first_execute_rejected_after_close_and_redeclare_with_same_columns() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    let declare = "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 5";
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 5 FROM c");
+    simple_ok(&mut stream, "CLOSE c", "CLOSE CURSOR");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    simple_ok(&mut stream, "SAVEPOINT s", "SAVEPOINT");
+
+    assert_first_execute_rejected(&mut stream);
+
+    simple_ok(&mut stream, "ROLLBACK TO s", "ROLLBACK");
+    assert_eq!(
+        simple_fetch_one_id(&mut stream),
+        "1",
+        "the redeclared cursor must not have moved"
+    );
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+#[test]
+fn first_execute_rejected_after_transaction_restart_with_same_cursor_name() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    let declare = "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 5";
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 5 FROM c");
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(&mut stream, declare, "DECLARE CURSOR");
+    simple_ok(&mut stream, "SAVEPOINT s", "SAVEPOINT");
+
+    assert_first_execute_rejected(&mut stream);
+
+    simple_ok(&mut stream, "ROLLBACK TO s", "ROLLBACK");
+    assert_eq!(simple_fetch_one_id(&mut stream), "1");
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
+
+/// 対照: 入れ替わりが無ければ、位置が動いていても（個体は同じなので）最初の Execute は続きの行を返す。
+#[test]
+fn first_execute_without_swap_returns_rows_from_bound_cursor() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c CURSOR FOR SELECT id FROM documents ORDER BY id LIMIT 5",
+        "DECLARE CURSOR",
+    );
+    parse_and_bind(&mut stream, "sf", "pf", "FETCH 5 FROM c");
+    simple_ok(&mut stream, "MOVE FORWARD 1 IN c", "MOVE 1");
+
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pf", 0));
+    let mut ids = Vec::new();
+    loop {
+        let (kind, body) = read_message(&mut stream);
+        match kind {
+            b'D' => ids.push(data_row_first_column(&body)),
+            b'C' => break,
+            other => panic!("unexpected message {}", other as char),
+        }
+    }
+    assert_eq!(ids, ["2", "3", "4", "5"]);
     send_sync(&mut stream);
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'Z');
