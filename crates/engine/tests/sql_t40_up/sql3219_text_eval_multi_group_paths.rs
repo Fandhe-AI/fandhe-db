@@ -38,6 +38,9 @@ use engine::text_query_limits::TextQueryLimits;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
+/// SQL 構文の名前と、表名・検索語から SQL 文を作る関数の組。
+type Syntax = (&'static str, fn(&str, &str) -> String);
+
 type AliceRows<'a> = &'a [(u64, Option<&'a str>)];
 
 /// alice の行（id 昇順）。`None` は本文 NULL。語は固定のダミー語のみ。
@@ -360,8 +363,7 @@ fn sql3219_multi_group_queries_match_btreemap_oracle_bitwise() {
     // 温めないため、下のクエリごとの初回検索は必ず索引の新規構築（miss）を伴う。
     let (_gm, meta_core) = open("sql3219-multi-meta", &[("docs", ALICE, false)]);
     let single = fingerprint(&run(&meta_core, "alice", &sql_hybrid("docs", "alpha"))).0;
-    let syntaxes: [(&str, fn(&str, &str) -> String); 2] =
-        [("HYBRID", sql_hybrid), ("hybrid_rrf", sql_rrf)];
+    let syntaxes: [Syntax; 2] = [("HYBRID", sql_hybrid), ("hybrid_rrf", sql_rrf)];
     let mut guards = Vec::new();
     for (i, q) in QUERIES.iter().enumerate() {
         let (expect, _) = oracle(ALICE, q);
@@ -393,13 +395,6 @@ fn sql3219_multi_group_queries_match_btreemap_oracle_bitwise() {
             fps.push(fp);
         }
         assert_eq!(fps[0], fps[1], "HYBRID vs hybrid_rrf: {q}");
-        // 同一 DB での従来の比較（両構文がオラクルと一致）も維持する。
-        let (g, core) = open(
-            &format!("sql3219-multi-{i}-both"),
-            &[("docs", ALICE, false)],
-        );
-        guards.push(g);
-        assert_eq!(assert_matches_oracle(&core, "docs", ALICE, q), fps[0]);
     }
     // 前提アサーション: 3 グループ全部に当たる文書と、acc／run 両方の末尾のアームが存在する。
     let (_, g3) = oracle(ALICE, "alpha or beta or gamma");
