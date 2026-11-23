@@ -463,10 +463,9 @@ pub(crate) fn execute_create_table_in_txn(
         )
         .and_then(|_| {
             crate::storage::commit_log::note_ddl(write_txn, &schema.name);
-            crate::catalog::bump_table_generation_in_txn(write_txn, &schema.name)?;
-            // 世代 bump の後に期限を超えていたら成功を返さない（暗黙 Tx の最終文で期限切れの作成が確定するのを防ぐ。
-            // `Interrupted` は下の `map_create_table_catalog_error` が `57014` へ写す）。
-            crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)
+            // 期限の最終確認は `create_table_with_implicit_sequences_in_txn` の終端にある（`note_ddl` の前。`Interrupted`
+            // は下の `map_create_table_catalog_error` が `57014` へ写す）。ここから先は入力長に比例しない。
+            crate::catalog::bump_table_generation_in_txn(write_txn, &schema.name)
         })
     };
     match created {

@@ -89,23 +89,97 @@ thread_local! {
     static CLOCK_JUMP: Cell<Option<(u64, std::time::Duration)>> = const { Cell::new(None) };
 }
 
-/// 時計を `by` 進める（テスト専用。以降の [`clock_now`] に反映される）。
-#[cfg(test)]
-pub(crate) fn advance_clock(by: std::time::Duration) {
-    CLOCK_SKEW.with(|k| k.set(k.get() + by));
-}
-
-/// `after_reads` 回の [`clock_now`] の後の次の読み出しで時計を `by` 進める（テスト専用）。確認点の位置を、
-/// 読み出し回数の較正で決定的に狙うために使う。
-#[cfg(test)]
-pub(crate) fn schedule_clock_jump(after_reads: u64, by: std::time::Duration) {
-    CLOCK_JUMP.with(|j| j.set(Some((after_reads, by))));
-}
-
 /// このスレッドでの [`clock_now`] の累計呼び出し回数（テスト専用）。
 #[cfg(test)]
 pub(crate) fn clock_reads() -> u64 {
     CLOCK_READS.with(Cell::get)
+}
+
+/// [`advance_clock`]・[`schedule_clock_jump`] が返すガード。drop で時計の進みと予約を元へ戻す
+/// （スレッドが再利用されても他のテストの時計を汚さない）。
+#[cfg(test)]
+#[must_use = "dropping the guard immediately restores the clock"]
+pub(crate) struct ClockGuard {
+    skew: std::time::Duration,
+    jump: Option<(u64, std::time::Duration)>,
+}
+
+#[cfg(test)]
+impl Drop for ClockGuard {
+    fn drop(&mut self) {
+        CLOCK_SKEW.with(|k| k.set(self.skew));
+        CLOCK_JUMP.with(|j| j.set(self.jump));
+    }
+}
+
+#[cfg(test)]
+fn clock_guard() -> ClockGuard {
+    ClockGuard {
+        skew: CLOCK_SKEW.with(Cell::get),
+        jump: CLOCK_JUMP.with(Cell::get),
+    }
+}
+
+/// 時計を `by` 進める（テスト専用。以降の [`clock_now`] に反映され、ガードの drop で戻る）。
+#[cfg(test)]
+pub(crate) fn advance_clock(by: std::time::Duration) -> ClockGuard {
+    let g = clock_guard();
+    CLOCK_SKEW.with(|k| k.set(k.get() + by));
+    g
+}
+
+/// `after_reads` 回の [`clock_now`] の後の次の読み出しで時計を `by` 進める（テスト専用。ガードの drop で戻る）。
+/// 確認点の位置を、読み出し回数の較正で決定的に狙うために使う。
+#[cfg(test)]
+pub(crate) fn schedule_clock_jump(after_reads: u64, by: std::time::Duration) -> ClockGuard {
+    let g = clock_guard();
+    CLOCK_JUMP.with(|j| j.set(Some((after_reads, by))));
+    g
+}
+
+/// 確認点の通過記録（テスト専用）: `(確認点の名前, 通過前の時計読み出し回数, 通過後の回数, 中断したか)`。
+#[cfg(test)]
+pub(crate) type SiteRecord = (&'static str, u64, u64, bool);
+
+#[cfg(test)]
+thread_local! {
+    static SITE_LOG: RefCell<Vec<SiteRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 確認点の通過記録を取り出して空にする（テスト専用）。
+#[cfg(test)]
+pub(crate) fn take_site_log() -> Vec<SiteRecord> {
+    SITE_LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
+#[cfg(test)]
+fn record_site(site: &'static str, before: u64, fired: bool) {
+    SITE_LOG.with(|l| l.borrow_mut().push((site, before, clock_reads(), fired)));
+}
+
+/// [`check_now_reason`] に確認点の名前を付けた版。本番では同一の挙動で、テストでは通過・発火を記録して
+/// 「どの確認点で中断したか」を識別できる（確認点を消すと対応するテストが落ちるようにするため）。
+pub(crate) fn check_now_reason_at(site: &'static str) -> Result<(), InterruptReason> {
+    #[cfg(test)]
+    let before = clock_reads();
+    let r = check_now_reason();
+    #[cfg(test)]
+    record_site(site, before, r.is_err());
+    #[cfg(not(test))]
+    let _ = site;
+    r
+}
+
+/// [`check_reason`] に確認点の名前を付けた版（[`check_now_reason_at`] と同じ用途）。
+pub(crate) fn check_reason_at(site: &'static str) -> Result<(), InterruptReason> {
+    #[cfg(test)]
+    let before = clock_reads();
+    let r = check_reason();
+    #[cfg(test)]
+    record_site(site, before, r.is_err());
+    #[cfg(not(test))]
+    let _ = site;
+    r
 }
 
 type PollFn = Box<dyn FnMut() -> Option<InterruptReason>>;

@@ -763,7 +763,9 @@ fn serial_spellings_are_column_type_keywords() {
 /// 較正し、最後の読み出しだけで期限を超えさせる（スケジューリング遅延に依存しない）。
 mod post_loop_deadline {
     use super::*;
-    use crate::interrupt::{clock_reads, schedule_clock_jump, DeadlineScope, StatementDeadline};
+    use crate::interrupt::{
+        clock_reads, schedule_clock_jump, take_site_log, DeadlineScope, StatementDeadline,
+    };
     use crate::schema_limits::SchemaLimits;
 
     const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -788,24 +790,36 @@ mod post_loop_deadline {
         }
     }
 
-    /// `run` を期限なし相当（1 時間先）で 1 回流して時計の読み出し回数を数え、別名の表で最後の読み出しだけ
-    /// 期限を超えさせて `57014` と残骸なしを確かめる。
+    /// `run` を期限なし相当（1 時間先）で 1 回流して確認点の通過を記録し、別名の表で終端の確認点（`final`）の
+    /// 読み出しだけ期限を超えさせて、`final` で中断した `57014` と残骸なしを確かめる。
     fn assert_fires_at_the_final_check(
         storage: &Storage,
         run: &dyn Fn(&str) -> Result<(), SqlSurfaceError>,
     ) {
-        let reads = {
+        let (base, log) = {
             let _d =
                 DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
-            let before = clock_reads();
+            let _ = take_site_log();
+            let base = clock_reads();
             run("calib").expect("calibration run");
-            clock_reads() - before
+            (base, take_site_log())
         };
-        assert!(reads >= 3, "checks read the clock: {reads}");
+        let left = log
+            .iter()
+            .find(|(name, before, after, _)| *name == "final" && after > before)
+            .map(|(_, before, _, _)| *before - base)
+            .expect("the final checkpoint reads the clock");
         let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
-        schedule_clock_jump(reads - 1, HOUR * 2);
+        let _ = take_site_log();
+        let _j = schedule_clock_jump(left, HOUR * 2);
         let err = run("late").expect_err("the final check fires");
         assert_eq!(err.wire_code(), "57014", "{err:?}");
+        let fired: Vec<&str> = take_site_log()
+            .iter()
+            .filter(|r| r.3)
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(fired.first().copied(), Some("final"), "{fired:?}");
         nothing_remains(storage, "late");
     }
 

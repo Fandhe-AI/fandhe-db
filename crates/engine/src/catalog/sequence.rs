@@ -1295,7 +1295,7 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
         // `map_create_table_catalog_error` が `57014` 系へ写す。Tx 側は commit 前なので副作用は残らない）。
         // 間引きなしの即時版を使う（`check_reason` は `CHECK_STRIDE` 回に 1 回しか時計を読まず、列数が少ないと
         // 文頭の 1 回しか効かない）。
-        crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_reason_at("column").map_err(CatalogError::Interrupted)?;
         let column = &implicit.column;
         let seq_name =
             choose_implicit_sequence_name_in_txn(write_txn, &schema.name, column, &created)?;
@@ -1326,8 +1326,8 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     let (named_schema, pre_encoded) = Storage::prepare_create_table(&named_schema)?;
     Storage::create_table_in_txn(write_txn, &named_schema, pre_encoded)?;
     for (implicit, seq_name) in serials.iter().zip(&created) {
-        // 列数に比例するループのため、間引き付きの中断確認を置く。
-        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        // 列数に比例し、反復ごとに redb へ書くため、間引きなしの中断確認を置く。
+        crate::interrupt::check_now_reason_at("owner").map_err(CatalogError::Interrupted)?;
         set_sequence_owner_in_txn(
             write_txn,
             seq_name,
@@ -1341,15 +1341,16 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     // 適用する（Issue #2237）。予約が無い（未束縛の作成）なら何も適用しない。
     if let Some((tenant, role)) = super::privilege::owner::pending_creator_for_key(&schema.name) {
         for (seq_name, seq_id) in created.iter().zip(&created_ids) {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_now_reason_at("acl").map_err(CatalogError::Interrupted)?;
             super::privilege::default_acl::apply_default_acl_to_sequence_in_txn(
                 write_txn, &tenant, role, seq_name, *seq_id,
             )?;
         }
     }
     // 表の作成・所有関係・既定 ACL の設定の後に期限を超えていたら成功を返さない（呼び出し元は txn を破棄する。
-    // 暗黙 Tx の最終文で期限切れの作成が確定するのを防ぐ）。
-    crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
+    // 暗黙 Tx の最終文で期限切れの作成が確定するのを防ぐ）。呼び出し元の commit 記録（`note_ddl`）・世代 bump は
+    // この確認の後に行うため、中断した作成の痕跡を commit 記録へ残さない。確認の後に残る処理は入力長に比例しない。
+    crate::interrupt::check_now_reason_at("final").map_err(CatalogError::Interrupted)?;
     Ok(created)
 }
 
@@ -1397,7 +1398,7 @@ pub(crate) fn choose_implicit_sequence_name_in_txn(
     };
     for pass in 0..=MAX_SEQUENCES {
         // 衝突候補を最大 `MAX_SEQUENCES` 件まで照会するため、間引き付きの中断確認を置く（スコープが無ければ no-op）。
-        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("name_candidates").map_err(CatalogError::Interrupted)?;
         let label = if pass == 0 {
             "seq".to_string()
         } else {
@@ -1788,8 +1789,6 @@ impl Storage {
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &schema.name);
         super::bump_table_generation_in_txn(&write_txn, &schema.name)?;
-        // 世代 bump の後・commit の前の最終確認（期限切れの作成を確定させない）。
-        crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(super::convert_storage_error)?;
         Ok(created)
@@ -2046,13 +2045,14 @@ mod tests {
         (schema, serials)
     }
 
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
     /// 暗黙 SEQUENCE の作成が中断確認点で打ち切られる（Issue #3553）。列ごとの確認は間引きなしの即時版で、
     /// 間引き付きの確認が通過済み（次の時計読みまで間がある）でも、期限を過ぎていれば発火する。時計は
     /// テスト用フックで進めるため、スケジューリング遅延に依存しない。
     #[test]
     fn implicit_sequence_creation_is_interrupted_by_the_per_column_immediate_check() {
         use crate::interrupt::{advance_clock, DeadlineScope, StatementDeadline};
-        let hour = std::time::Duration::from_secs(3600);
         let (storage, _g) = tmp_storage("implicit-seq-interrupt");
         let (schema, serials) = two_serial_fixture("t");
         // 対照: 期限が無ければ作成できる（txn は破棄する）。
@@ -2066,10 +2066,10 @@ mod tests {
             )
             .expect("create without a deadline");
         }
-        let _g = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
+        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
         // 最初の確認（間引き付き）は通り、間引きカウンタが進む。
         crate::interrupt::check_reason().expect("not expired yet");
-        advance_clock(hour * 2);
+        let _c = advance_clock(HOUR * 2);
         assert!(
             crate::interrupt::check_reason().is_ok(),
             "the strided check must not read the clock again yet"
@@ -2085,46 +2085,162 @@ mod tests {
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
     }
 
-    /// 列ループの後（表の作成・所有関係・既定 ACL の設定の後）に期限を超えたら、成功を返さない。時計読み出し
-    /// 回数を較正し、最後の読み出し（成功を返す直前の確認）だけで期限を超えさせる。
-    #[test]
-    fn implicit_sequence_creation_checks_the_deadline_after_the_column_loop() {
+    /// 作成の前提を足す設定（名前候補の衝突・既定 ACL の予約）。
+    #[derive(Clone, Copy)]
+    struct Setup {
+        /// `t_a_seq` と `t_a_seq1`..`t_a_seq1029` を先に作り、列 `a` の名前候補の探索を stride 超えにする。
+        collide: bool,
+        /// 表の作成者の予約を置き、既定 ACL の適用ループを通す。
+        owner: bool,
+    }
+
+    fn run_create(
+        storage: &Storage,
+        schema: &TableSchema,
+        serials: &[ImplicitSequence],
+        setup: Setup,
+        role: Option<u64>,
+    ) -> Result<Vec<String>> {
+        let txn = storage.begin_write_txn().expect("txn");
+        if setup.collide {
+            create_sequence_in_txn(&txn, "t_a_seq", &params()).expect("seed");
+            for i in 1..1030 {
+                create_sequence_in_txn(&txn, &format!("t_a_seq{i}"), &params()).expect("seed");
+            }
+        }
+        let _owner = role
+            .map(|r| crate::catalog::privilege::owner::arm_pending_owner("tenant", "t", Some(r)));
+        create_table_with_implicit_sequences_in_txn(
+            storage.sequence_allocator(),
+            &txn,
+            schema,
+            serials,
+        )
+    }
+
+    /// `site` の確認点それぞれ（時計を実際に読んだ通過）について、その読み出しだけで期限を超えさせると、
+    /// 同じ名前の確認点で `Interrupted` になることを確かめる。確認点を消す・別の確認点へ付け替えると、
+    /// 対象の通過が見つからない、または別の名前で中断するため落ちる。時計読み出し回数は較正で求める。
+    fn assert_each_reading_site_fires(site: &'static str, setup: Setup, expected_sites: usize) {
         use crate::interrupt::{
-            clock_reads, schedule_clock_jump, DeadlineScope, StatementDeadline,
+            clock_reads, schedule_clock_jump, take_site_log, DeadlineScope, StatementDeadline,
         };
-        let hour = std::time::Duration::from_secs(3600);
-        let (storage, _g) = tmp_storage("implicit-seq-post-loop");
+        let (storage, _g) = tmp_storage("implicit-seq-sites");
         let (schema, serials) = two_serial_fixture("t");
-        let run = |storage: &Storage| {
-            let txn = storage.begin_write_txn().expect("txn");
-            create_table_with_implicit_sequences_in_txn(
-                storage.sequence_allocator(),
-                &txn,
-                &schema,
-                &serials,
-            )
-        };
-        let reads = {
+        // 既定 ACL の適用先になるロール（作成者の予約に使う）。writer を取る前に作っておく。
+        let role = setup.owner.then(|| {
+            storage
+                .create_role(
+                    "tenant",
+                    &crate::catalog::role::RoleDef {
+                        id: 0,
+                        name: "r".to_string(),
+                        attributes: crate::catalog::role::RoleAttributes::default(),
+                        connection_limit: -1,
+                        valid_until: None,
+                        scram_verifier: Vec::new(),
+                        legacy_phc: Vec::new(),
+                    },
+                )
+                .expect("role")
+        });
+        let calibrate = || {
             let _d =
-                DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
-            let before = clock_reads();
-            run(&storage).expect("calibration run");
-            clock_reads() - before
+                DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+            let _ = take_site_log();
+            let base = clock_reads();
+            run_create(&storage, &schema, &serials, setup, role).expect("calibration run");
+            (base, take_site_log())
         };
-        assert!(
-            reads >= 3,
-            "per-column and final checks read the clock: {reads}"
+        let (base, log) = calibrate();
+        let targets: Vec<u64> = log
+            .iter()
+            .filter(|(name, before, after, _)| *name == site && after > before)
+            .map(|(_, before, _, _)| *before - base)
+            .collect();
+        assert_eq!(
+            targets.len(),
+            expected_sites,
+            "reading passes of {site}: {log:?}"
         );
-        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
-        schedule_clock_jump(reads - 1, hour * 2);
-        let err = run(&storage).expect_err("the final check fires");
-        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
-        // txn は破棄されたため、何も確定していない。
-        assert!(storage.get_table_schema("t").is_err());
-        assert!(storage
-            .sequence_definition("t_a_seq")
-            .expect("read")
-            .is_none());
+        for left in targets {
+            let _d =
+                DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+            let _ = take_site_log();
+            let _j = schedule_clock_jump(left, HOUR * 2);
+            let err = run_create(&storage, &schema, &serials, setup, role)
+                .expect_err("the targeted check fires");
+            assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|r| r.3)
+                .map(|r| r.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            // txn は破棄されたため、何も確定していない。
+            assert!(storage.get_table_schema("t").is_err());
+        }
+    }
+
+    #[test]
+    fn column_checkpoint_fires_for_every_column() {
+        assert_each_reading_site_fires(
+            "column",
+            Setup {
+                collide: false,
+                owner: false,
+            },
+            2,
+        );
+    }
+
+    #[test]
+    fn name_candidate_checkpoint_fires_past_the_stride() {
+        // 先頭の通過（pass 0）と、1024 回目の通過の 2 回だけ時計を読む。
+        assert_each_reading_site_fires(
+            "name_candidates",
+            Setup {
+                collide: true,
+                owner: false,
+            },
+            2,
+        );
+    }
+
+    #[test]
+    fn owner_checkpoint_fires_for_every_column() {
+        assert_each_reading_site_fires(
+            "owner",
+            Setup {
+                collide: false,
+                owner: false,
+            },
+            2,
+        );
+    }
+
+    #[test]
+    fn acl_checkpoint_fires_for_every_column() {
+        assert_each_reading_site_fires(
+            "acl",
+            Setup {
+                collide: false,
+                owner: true,
+            },
+            2,
+        );
+    }
+
+    #[test]
+    fn final_checkpoint_fires_after_the_whole_creation() {
+        assert_each_reading_site_fires(
+            "final",
+            Setup {
+                collide: false,
+                owner: true,
+            },
+            1,
+        );
     }
 
     #[test]
