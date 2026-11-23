@@ -265,6 +265,26 @@ fn caller_txn_uncommitted_view_must_also_pass() {
     );
 }
 
+/// 確定済み側が権限失効でも、呼び出し元の Tx だけが参照ビューの定義を変えているなら `55000` を優先する（ADR D4 の判定順）。
+#[test]
+fn caller_txn_definition_change_wins_over_committed_privilege_loss() {
+    let f = fixture("own_def_first");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    grant(&f.storage, TENANT, "v", 0);
+    let w = f.storage.begin_write_txn().expect("begin write");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        "42501"
+    );
+    put_view(&w, "SELECT * FROM t WHERE 1 = 0");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        "55000"
+    );
+}
+
 /// 到達した実表の定義（列の追加など格納バイト列）が変わると、ACL・RLS が同じでも `55000`。
 #[test]
 fn table_definition_change_is_premise_changed() {

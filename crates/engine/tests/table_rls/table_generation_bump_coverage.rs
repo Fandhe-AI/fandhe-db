@@ -628,17 +628,17 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // PR #2867 レビュー対応で role.rs の行番号が +1 行移動したための追随（同じ理由で対象外）。
     // Issue #2232 の取り込み・メンバーシップ blob の版 3 追加で role.rs の行番号が +92 行移動（同じ理由で対象外）。
     // Issue #3573（`role_set_reachability_in_txn` の追加）で role.rs の行番号が +26 行移動したための追随（同じ理由で対象外）。
-    ("catalog/role.rs", 1512),
+    ("catalog/role.rs", 1518),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。
     ("sql/cursor_recheck/tests.rs", 69),
     ("sql/cursor_recheck/tests.rs", 93),
     ("sql/cursor_recheck/tests.rs", 186),
-    ("sql/cursor_recheck/tests.rs", 321),
-    ("sql/cursor_recheck/tests.rs", 436),
-    ("sql/cursor_recheck/tests.rs", 486),
-    ("sql/cursor_recheck/tests.rs", 646),
+    ("sql/cursor_recheck/tests.rs", 341),
+    ("sql/cursor_recheck/tests.rs", 456),
+    ("sql/cursor_recheck/tests.rs", 506),
+    ("sql/cursor_recheck/tests.rs", 666),
     // Issue #3316（SQL-80）: ロール・メンバーシップ・既定権限・関数削除の書き込み本体を `Storage::run_catalog_write`
     // （単独 commit と明示 Tx の共有 write txn への相乗りの共通入口）へ移した。commit するのは本体が `target` なしで
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く

@@ -481,14 +481,15 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     Ok(premise)
 }
 
-/// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
-/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、定義 → 切替先ロール → 権限 → 可視性。
-pub(crate) fn recheck_in_txn<R: ReadSource>(
+/// 再検査の定義の段（ADR D4 の 1）。ロールの食い違いと、記録した relation の解決・定義（実表の定義を含む）の照合だけを
+/// 行い、通れば現在の relation の解決結果と実表定義の保持量を返す。権限・可視性には進まない（呼び出し元の Tx 側の
+/// 定義変更を、確定済み側の権限失効より先に扱うため、[`recheck_at_operation`] が段ごとに両読み取り源へ適用する）。
+fn recheck_definitions_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
-) -> Result<(), HeldCursorInvalidated> {
-    use HeldCursorInvalidated::{PremiseChanged, PrivilegeLost};
+) -> Result<(Vec<(String, RelationIdentity)>, usize), HeldCursorInvalidated> {
+    use HeldCursorInvalidated::PremiseChanged;
     // ロールの照合（`34000`。閉じない）は呼び出し元の前段。ここへ来て食い違うのは契約違反なので、行を返さず閉じる。
     if session.session_role_id() != premise.session_role_id
         || session.current_role_id() != premise.current_role_id
@@ -509,6 +510,28 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
         Ok((defs, used)) if defs == premise.table_defs => used,
         _ => return Err(PremiseChanged),
     };
+    Ok((now, used_bytes))
+}
+
+/// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
+/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、定義 → 切替先ロール → 権限 → 可視性。
+pub(crate) fn recheck_in_txn<R: ReadSource>(
+    src: &R,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+) -> Result<(), HeldCursorInvalidated> {
+    let defs = recheck_definitions_in_txn(src, premise, session)?;
+    recheck_rest_in_txn(src, premise, session, defs)
+}
+
+/// 再検査の定義より後の段（ADR D4 の 1b 以降: ロール実在 → 切替先ロール → 権限 → 可視性）。`defs` は定義の段の結果。
+fn recheck_rest_in_txn<R: ReadSource>(
+    src: &R,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+    (now, used_bytes): (Vec<(String, RelationIdentity)>, usize),
+) -> Result<(), HeldCursorInvalidated> {
+    use HeldCursorInvalidated::{PremiseChanged, PrivilegeLost};
     // 1b. 束縛済みのログインロール・現在ロールが実在するか（`DROP ROLE` は既存セッションの記録 ID を変えず、ACL 判定は
     // ロールの実在を見ずに PUBLIC の付与を合算するため、ここで明示的に閉じる）。不在は `42501`、照会失敗は `55000`。
     let mut bound: Vec<u64> = Vec::new();
@@ -584,7 +607,7 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
 
 /// 操作ごとの入口。確定済みカタログの読み取り Tx を **入口で 1 回だけ** 開いて [`recheck_in_txn`] へ渡す。
 /// 呼び出し元の Tx が未 commit の変更を持つ（`own_txn` が `Some`）場合は、同じコアをその Tx の見え方でもう 1 回通し、
-/// 両方が通るときだけ `Ok` にする（厳しい側。両方失敗なら確定済み側の誤りを返す）。読み取り Tx を開けなければ
+/// 両方が通るときだけ `Ok` にする（厳しい側。両方失敗なら確定済み側の誤りを返すが、どちらかが定義変更なら `55000` を優先する）。読み取り Tx を開けなければ
 /// 「変化なし」に倒さず `55000` で閉じる。
 pub(crate) fn recheck_at_operation(
     storage: &Storage,
@@ -597,10 +620,19 @@ pub(crate) fn recheck_at_operation(
         .db()
         .begin_read()
         .map_err(|_| HeldCursorInvalidated::PremiseChanged)?;
-    recheck_in_txn(&rt, premise, session)?;
-    match own_txn {
-        Some(w) => recheck_in_txn(w, premise, session),
-        None => Ok(()),
+    // ADR D4 の判定順を両読み取り源にまたがって保つ。定義の段を確定済み側 → 呼び出し元の Tx 側の順に先に通し、
+    // どちらかの定義変更（`55000`）を、どちらかの権限失効（`42501`）より先に返す。両方の定義が一致して初めて、
+    // 残りの段（ロール・権限・可視性）を確定済み側 → 呼び出し元の Tx 側の順に通す（各段の読み取り源は 1 つのまま。
+    // 両方失敗なら確定済み側の誤りを返す）。
+    let committed_defs = recheck_definitions_in_txn(&rt, premise, session)?;
+    let own_defs = match own_txn {
+        Some(w) => Some(recheck_definitions_in_txn(w, premise, session)?),
+        None => None,
+    };
+    recheck_rest_in_txn(&rt, premise, session, committed_defs)?;
+    match (own_txn, own_defs) {
+        (Some(w), Some(defs)) => recheck_rest_in_txn(w, premise, session, defs),
+        _ => Ok(()),
     }
 }
 
