@@ -883,7 +883,7 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
 }
 
 /// 同一性を取る relation の上限（ビューの入れ子を辿る探索の打ち切り。untrusted 入力で無制限に広げない）。
-const MAX_IDENTITY_RELATIONS: usize = 1024;
+pub(crate) const MAX_IDENTITY_RELATIONS: usize = 1024;
 
 /// 1 文の同一性として保持する定義バイト列の合計上限（ビュー・matview の定義。生成中に打ち切る）。portal ごとに
 /// 保持されるため、接続単位の保持量上限（wire-server の `MAX_BOUND_PARAM_BYTES_PER_SESSION`）より十分小さくする。
