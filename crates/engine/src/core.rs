@@ -12718,7 +12718,13 @@ impl EngineCore {
                 latest_own = self.begin_read_txn()?;
                 Some(&latest_own)
             };
-            let refreshed = self.refresh_prepared_snap(session, prepared, src)?;
+            // `CREATE TABLE` で共有 write txn を名前解決に使う Tx は、Bind（`refresh_prepared_in_txn`）と同じ
+            // 読み取り元で型名を解決し直す（確定済みカタログへ戻すと Bind と別の型・SCHEMA を選びうる。Issue #3547）。
+            let path_src = match Self::writer_path_src(txn, prepared)? {
+                Some(w) => Some(w),
+                None => src.map(PathSnap::Read),
+            };
+            let refreshed = self.refresh_prepared_src(session, prepared, path_src)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             Self::check_prepared_for_session(session, prepared)?;
             // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、

@@ -1337,3 +1337,45 @@ fn create_table_enum_after_schema_rename_reaches_the_schema_ddl_gate() {
     );
     rollback(&core, &mut session, &mut txn);
 }
+
+/// Issue #3547（codex P2）: Describe（`describe_prepared_in_txn`）も Bind と同じ読み取り元で型名を解決し直す。
+/// 確定済みの `s.mood` と `search_path = public, s` があり、同じ Tx で `public.mood` を作った後でも、
+/// Describe は成功し（結果列なし）、続く Bind・Execute も `public.mood` で通る。
+#[test]
+fn describe_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-describe-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = std::sync::Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547d (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code())),
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("refresh {} {e}", e.wire_code()));
+    let columns = core
+        .describe_prepared_in_txn(&session, &txn, &refreshed)
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()));
+    assert!(columns.is_none_or(|c| c.is_empty()));
+    rollback(&core, &mut session, &mut txn);
+}
