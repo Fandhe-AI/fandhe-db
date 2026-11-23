@@ -839,7 +839,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   write txn の起点と一致する）でだけ受理し、積んだ後は `0A000`。本文の参照先・名前衝突・件数上限は write txn 内の
   本体が判定する。同じ Tx で作った VIEW を読むと確定済みカタログに無いため `42P01`（fail-closed）
 - 型: 同じ Tx で作った ENUM 型を使う `CREATE TABLE` は Issue #3547 で受理する（列型の解決を共有 write txn から行う。
-  同じ Tx で `DROP TYPE` した型は `42704`、依存列があれば `2BP01`）。同じ Tx の型を使う `ALTER TABLE ... ADD COLUMN` は
+  同じ Tx で `DROP TYPE` した型は、利用可能な型が解決されなければ `42704`（`search_path` の後順位の SCHEMA に同名の型が残るときは、そちらへ解決され public 表からのスキーマ境界をまたぐ依存として `42501`）、依存列があれば `2BP01`）。同じ Tx の型を使う `ALTER TABLE ... ADD COLUMN` は
   確定済みカタログを読むため `42704` のまま（受け皿 #3533）
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す

@@ -6861,6 +6861,8 @@ impl EngineCore {
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),
                 NameKind::Sequence => crate::catalog::sequence::sequence_exists_in(src, key),
+                // 候補ごとに内部表の存在を引き直す（共有 write txn では `list_tables()` を繰り返す）。
+                // 文あたりの型名・SCHEMA 候補は少数のため、存在確認の共有化は性能・整理として今回は見送る（Issue #3547）。
                 NameKind::Type => crate::catalog::enum_type_exists_in(src, key),
             }
         }
