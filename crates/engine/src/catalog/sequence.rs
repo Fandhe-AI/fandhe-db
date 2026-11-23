@@ -1293,7 +1293,9 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
         // 共有 writer を保持したまま列ごとに作るため、Tx の持続時間上限・`statement_timeout` の確認点を置く
         // （`execute_table_ddl_in_txn` が設定した期限を `CatalogError::Interrupted` で打ち切る。呼び出し元の
         // `map_create_table_catalog_error` が `57014` 系へ写す。Tx 側は commit 前なので副作用は残らない）。
-        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        // 間引きなしの即時版を使う（`check_reason` は `CHECK_STRIDE` 回に 1 回しか時計を読まず、列数が少ないと
+        // 文頭の 1 回しか効かない）。
+        crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
         let column = &implicit.column;
         let seq_name =
             choose_implicit_sequence_name_in_txn(write_txn, &schema.name, column, &created)?;
@@ -2017,10 +2019,11 @@ mod tests {
         }
     }
 
-    /// 暗黙 SEQUENCE の作成が中断確認点を通る（Issue #3553）。確認回数を数えるプローブで列ごとに確認が入ることを確かめ、
-    /// 期限に当たった場合は `Interrupted` で打ち切られる（呼び出し側が write txn を破棄するため何も残らない）。
+    /// 暗黙 SEQUENCE の作成が中断確認点で打ち切られる（Issue #3553）。列ごとの確認は間引きなしの即時版で、
+    /// 間引き付きの確認が既に通過済み（次の時計読みまで間がある）でも、実時間の期限を過ぎていれば発火する。
     #[test]
-    fn implicit_sequence_creation_passes_interrupt_checkpoints() {
+    fn implicit_sequence_creation_is_interrupted_by_a_real_time_deadline() {
+        use crate::interrupt::{DeadlineScope, StatementDeadline};
         let (storage, _g) = tmp_storage("implicit-seq-interrupt");
         let schema = crate::catalog::TableSchema::new(
             "t",
@@ -2037,8 +2040,8 @@ mod tests {
                 identity: None,
             })
             .collect();
+        // 対照: 期限が無ければ作成できる。
         {
-            let _p = crate::interrupt::install_fire_after_checks(u32::MAX);
             let txn = storage.begin_write_txn().expect("txn");
             create_table_with_implicit_sequences_in_txn(
                 storage.sequence_allocator(),
@@ -2046,13 +2049,19 @@ mod tests {
                 &schema,
                 &serials,
             )
-            .expect("create");
-            assert!(
-                crate::interrupt::checks_seen() >= 2,
-                "each column must pass a checkpoint"
-            );
+            .expect("create without a deadline");
         }
-        let _p = crate::interrupt::install_fire_after_checks(0);
+        let _g = DeadlineScope::install(StatementDeadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(30),
+        ));
+        // 間引き付きの確認を 1 回通して間引きカウンタを進める（以降の `check_reason` は当面時計を読まない）。
+        crate::interrupt::check_reason().expect("not expired yet");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            crate::interrupt::check_reason().is_ok(),
+            "the strided check must not read the clock yet"
+        );
         let txn = storage.begin_write_txn().expect("txn");
         let err = create_table_with_implicit_sequences_in_txn(
             storage.sequence_allocator(),
@@ -2060,7 +2069,7 @@ mod tests {
             &schema,
             &serials,
         )
-        .expect_err("deadline fires at the first checkpoint");
+        .expect_err("the per-column immediate check fires");
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
     }
 

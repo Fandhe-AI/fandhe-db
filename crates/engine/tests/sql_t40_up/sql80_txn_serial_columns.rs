@@ -569,9 +569,14 @@ fn rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_th
 /// - どの組み合わせでも、表と暗黙 SEQUENCE は一緒に存在するか一緒に無く、孤児 SEQUENCE は残らない
 ///
 /// 期限切れは確認点の通過回数で発火位置を 0 から順に動かし、書き込み前・途中・完了後のどこで当たっても
-/// 同じ不変条件が成り立つことを確かめる（`install_fire_after_checks`。完了後に当たらない場合は成功として扱う）。
+/// 同じ不変条件が成り立つことを確かめる（`install_fire_after_checks`。発火させる場合は必ず `57014`、`u32::MAX` は
+/// 期限なしで必ず成功）。
+///
+/// 固定していない経路: ストレージエラー等の `XX000`（`SessionTransaction::fail_for` が共有 write txn を破棄して
+/// 復帰不可にする）は fault-injection の経路が無く、この表には含めていない（設計記録に明記）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Failure {
+    /// `u32::MAX` は期限なし（成功）。それ以外は確認回数 `n` で期限切れを発火させる（`57014`）。
     Deadline(u32),
     Constraint,
     MissingRef,
@@ -642,13 +647,19 @@ fn run_midway_case(failure: Failure, sp: Sp, end: End) {
         ),
     };
     let first = {
-        let _p = probe.map(install_fire_after_checks);
+        let _p = probe
+            .filter(|n| *n != u32::MAX)
+            .map(install_fire_after_checks);
         tx(&core, &mut session, &mut txn, create_v)
     };
     let failed = first.is_err();
     match (&failure, &first) {
-        (Failure::Deadline(_), Err(e)) => assert_eq!(e.wire_code(), "57014", "{label}"),
-        (Failure::Deadline(_), Ok(_)) => {}
+        (Failure::Deadline(n), Err(e)) if *n != u32::MAX => {
+            assert_eq!(e.wire_code(), "57014", "{label}")
+        }
+        // 期限切れを発火させる掃引は必ず 57014、期限なしは必ず成功する。
+        (Failure::Deadline(n), Ok(_)) if *n == u32::MAX => {}
+        (Failure::Deadline(_), _) => panic!("{label}: unexpected deadline outcome {first:?}"),
         (Failure::Constraint, Err(e)) => assert_eq!(e.wire_code(), "42830", "{label}"),
         (Failure::MissingRef, Err(e)) => assert_eq!(e.wire_code(), "42P01", "{label}"),
         (_, Ok(_)) => panic!("{label}: the statement must fail"),
@@ -715,6 +726,7 @@ fn run_midway_case(failure: Failure, sp: Sp, end: End) {
 fn midway_create_failure_matrix_is_consistent_for_every_combination() {
     let mut failures = vec![Failure::Constraint, Failure::MissingRef];
     failures.extend((0..=12).map(Failure::Deadline));
+    failures.push(Failure::Deadline(u32::MAX));
     for failure in failures {
         for sp in [Sp::None, Sp::Before, Sp::After] {
             for end in [End::Commit, End::Rollback, End::RollbackTo] {
