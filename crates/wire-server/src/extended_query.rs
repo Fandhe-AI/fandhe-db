@@ -948,6 +948,16 @@ struct CursorBinding {
     cursor_id: u64,
 }
 
+impl CursorBinding {
+    /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
+    /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
+    /// 各呼び出し元が決める）。
+    fn is_still_valid(&self, txn: &engine::sql::transaction::SessionTransaction) -> bool {
+        txn.active_generation() == Some(self.txn_generation)
+            && txn.cursor_id(&self.cursor_name) == Some(self.cursor_id)
+    }
+}
+
 struct Portal {
     /// この portal を作った statement 名（Close(Statement) が派生 portal も
     /// 連動して閉じるために使う）。
@@ -2515,10 +2525,7 @@ fn execute_portal<'e, S: WireStream>(
                 .portals
                 .get(portal_name)
                 .and_then(|p| p.cursor_binding.as_ref())
-                .is_some_and(|b| {
-                    txn.active_generation() == Some(b.txn_generation)
-                        && txn.cursor_id(&b.cursor_name) == Some(b.cursor_id)
-                });
+                .is_some_and(|b| b.is_still_valid(txn));
             if !still_valid {
                 if let Some(portal) = state.portals.get_mut(portal_name) {
                     portal.state = PortalState::Failed;
@@ -2919,8 +2926,7 @@ fn execute_portal<'e, S: WireStream>(
     // `Ready`（初回実行）はこの分岐に到達せず、上のブロックで Bind 時の束縛を照合する
     // （Issue #3575）。
     if let (PortalState::Suspended(_), Some(binding)) = (&portal.state, &portal.cursor_binding) {
-        let still_valid = txn.active_generation() == Some(binding.txn_generation)
-            && txn.cursor_id(&binding.cursor_name) == Some(binding.cursor_id);
+        let still_valid = binding.is_still_valid(txn);
         if !still_valid {
             portal.state = PortalState::Failed;
             return Err(HandlerError::Sql(
