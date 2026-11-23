@@ -154,6 +154,62 @@
 "move" c	ERR 42601	ERR 42601
 "move" c d	ERR 42601	ERR 42601
 "move" in	ERR 42601	ERR 42601
+/* " */ FETCH 10001 c	ERR 22000	ERR 22000
+/* " */ FETCH 5 c	ERR 42601	OK c Forward(Rows(5))
+/* " */ FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* " */ FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* " */ FETCH NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* " */ FETCH NEXT in	ERR 42601	ERR 42601
+/* " */ FETCH c	ERR 42601	OK c Forward(Rows(1))
+/* " */ MOVE 10001 c	ERR 22000	ERR 22000
+/* " */ MOVE 5 c	ERR 42601	OK c Forward(Rows(5))
+/* " */ MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* " */ MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* " */ MOVE NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* " */ MOVE NEXT in	ERR 42601	ERR 42601
+/* " */ MOVE c	ERR 42601	OK c Forward(Rows(1))
+/* "' */ FETCH 10001 c	ERR 22000	ERR 22000
+/* "' */ FETCH 5 c	ERR 42601	OK c Forward(Rows(5))
+/* "' */ FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* "' */ FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* "' */ FETCH NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* "' */ FETCH NEXT in	ERR 42601	ERR 42601
+/* "' */ FETCH c	ERR 42601	OK c Forward(Rows(1))
+/* "' */ MOVE 10001 c	ERR 22000	ERR 22000
+/* "' */ MOVE 5 c	ERR 42601	OK c Forward(Rows(5))
+/* "' */ MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* "' */ MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* "' */ MOVE NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* "' */ MOVE NEXT in	ERR 42601	ERR 42601
+/* "' */ MOVE c	ERR 42601	OK c Forward(Rows(1))
+/* ' " ' */ FETCH 10001 c	ERR 22000	ERR 22000
+/* ' " ' */ FETCH 5 c	ERR 42601	OK c Forward(Rows(5))
+/* ' " ' */ FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' " ' */ FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' " ' */ FETCH NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* ' " ' */ FETCH NEXT in	ERR 42601	ERR 42601
+/* ' " ' */ FETCH c	ERR 42601	OK c Forward(Rows(1))
+/* ' " ' */ MOVE 10001 c	ERR 22000	ERR 22000
+/* ' " ' */ MOVE 5 c	ERR 42601	OK c Forward(Rows(5))
+/* ' " ' */ MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' " ' */ MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' " ' */ MOVE NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* ' " ' */ MOVE NEXT in	ERR 42601	ERR 42601
+/* ' " ' */ MOVE c	ERR 42601	OK c Forward(Rows(1))
+/* ' */ FETCH 10001 c	ERR 22000	ERR 22000
+/* ' */ FETCH 5 c	ERR 42601	OK c Forward(Rows(5))
+/* ' */ FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' */ FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' */ FETCH NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* ' */ FETCH NEXT in	ERR 42601	ERR 42601
+/* ' */ FETCH c	ERR 42601	OK c Forward(Rows(1))
+/* ' */ MOVE 10001 c	ERR 22000	ERR 22000
+/* ' */ MOVE 5 c	ERR 42601	OK c Forward(Rows(5))
+/* ' */ MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' */ MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+/* ' */ MOVE NEXT c	ERR 42601	OK c Forward(Rows(1))
+/* ' */ MOVE NEXT in	ERR 42601	ERR 42601
+/* ' */ MOVE c	ERR 42601	OK c Forward(Rows(1))
 /* k */ FETCH "next" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 /* k */ FETCH 10001	ERR 22000	ERR 22000
 /* k */ FETCH 10001 c	ERR 22000	ERR 22000
@@ -884,6 +940,34 @@ FETCH -1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH -1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH -1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 FETCH -1 c	ERR 42601	OK c Backward(Rows(1))
+FETCH /* " */ 10001 c	ERR 22000	ERR 22000
+FETCH /* " */ 5 c	ERR 42601	OK c Forward(Rows(5))
+FETCH /* " */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* " */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* " */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* " */ NEXT in	ERR 42601	ERR 42601
+FETCH /* " */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* "' */ 10001 c	ERR 22000	ERR 22000
+FETCH /* "' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+FETCH /* "' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* "' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* "' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* "' */ NEXT in	ERR 42601	ERR 42601
+FETCH /* "' */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* ' " ' */ 10001 c	ERR 22000	ERR 22000
+FETCH /* ' " ' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+FETCH /* ' " ' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* ' " ' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* ' " ' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* ' " ' */ NEXT in	ERR 42601	ERR 42601
+FETCH /* ' " ' */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* ' */ 10001 c	ERR 22000	ERR 22000
+FETCH /* ' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+FETCH /* ' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* ' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH /* ' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+FETCH /* ' */ NEXT in	ERR 42601	ERR 42601
+FETCH /* ' */ c	ERR 42601	OK c Forward(Rows(1))
 FETCH /* k */ "next" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH /* k */ 10001	ERR 22000	ERR 22000
 FETCH /* k */ 10001 c	ERR 22000	ERR 22000
@@ -913,11 +997,27 @@ FETCH 10000 IN c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 FETCH 10000 c	ERR 42601	OK c Forward(Rows(10000))
 FETCH 10001	ERR 22000	ERR 22000
 FETCH 10001 "IN" c	ERR 22000	ERR 22000
+FETCH 10001 /* " */ c	ERR 22000	ERR 22000
+FETCH 10001 /* "' */ c	ERR 22000	ERR 22000
+FETCH 10001 /* ' " ' */ c	ERR 22000	ERR 22000
+FETCH 10001 /* ' */ c	ERR 22000	ERR 22000
 FETCH 10001 /* k */	ERR 22000	ERR 22000
 FETCH 10001 ;	ERR 22000	ERR 22000
 FETCH 10001 FROM c	ERR 22000	ERR 22000
 FETCH 10001 IN c	ERR 22000	ERR 22000
 FETCH 10001 c	ERR 22000	ERR 22000
+FETCH 10001 c -- "\n	ERR 22000	ERR 22000
+FETCH 10001 c -- "'\n	ERR 22000	ERR 22000
+FETCH 10001 c -- '\n	ERR 22000	ERR 22000
+FETCH 10001 c -- ' " '\n	ERR 22000	ERR 22000
+FETCH 10001 c /* " */	ERR 22000	ERR 22000
+FETCH 10001 c /* " */;	ERR 22000	ERR 22000
+FETCH 10001 c /* "' */	ERR 22000	ERR 22000
+FETCH 10001 c /* "' */;	ERR 22000	ERR 22000
+FETCH 10001 c /* ' " ' */	ERR 22000	ERR 22000
+FETCH 10001 c /* ' " ' */;	ERR 22000	ERR 22000
+FETCH 10001 c /* ' */	ERR 22000	ERR 22000
+FETCH 10001 c /* ' */;	ERR 22000	ERR 22000
 FETCH 10001 c /* k */	ERR 22000	ERR 22000
 FETCH 10001 c ;	ERR 22000	ERR 22000
 FETCH 10001 c;	ERR 22000	ERR 22000
@@ -935,8 +1035,24 @@ FETCH 4294967296 FROM c	ERR 42601	ERR 42601
 FETCH 4294967296 IN c	ERR 42601	ERR 42601
 FETCH 4294967296 c	ERR 42601	ERR 42601
 FETCH 5	ERR 42601	ERR 42601
+FETCH 5 /* " */ c	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 /* "' */ c	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 /* ' " ' */ c	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 /* ' */ c	ERR 42601	OK c Forward(Rows(5))
 FETCH 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
 FETCH 5 c	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c -- "\n	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c -- "'\n	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c -- '\n	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c -- ' " '\n	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* " */	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* " */;	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* "' */	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* "' */;	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* ' " ' */	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* ' " ' */;	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* ' */	ERR 42601	OK c Forward(Rows(5))
+FETCH 5 c /* ' */;	ERR 42601	OK c Forward(Rows(5))
 FETCH 5 c /* k */	ERR 42601	OK c Forward(Rows(5))
 FETCH 5 c ;	ERR 42601	OK c Forward(Rows(5))
 FETCH 5 c;	ERR 42601	OK c Forward(Rows(5))
@@ -1361,8 +1477,25 @@ FETCH FROM "all"	ERR 42601	ERR 42601
 FETCH FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 FETCH FROM "next"	OK next Forward(Rows(1))	OK next Forward(Rows(1))
+FETCH FROM /* " */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM /* "' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM /* ' " ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM /* ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM U&"c"	LEXERR	LEXERR
 FETCH FROM all	ERR 42601	ERR 42601
 FETCH FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c -- "\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c -- "'\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c -- '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c -- ' " '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* " */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* " */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* "' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* "' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* ' " ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* ' " ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH FROM c /* ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH FROM c d	ERR 42601	ERR 42601
@@ -1463,6 +1596,14 @@ FETCH NEXT "in"	ERR 42601	ERR 42601
 FETCH NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT "next"	ERR 42601	ERR 42601
 FETCH NEXT $1	ERR 42601	ERR 42601
+FETCH NEXT /* " */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT /* " */ in	ERR 42601	ERR 42601
+FETCH NEXT /* "' */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT /* "' */ in	ERR 42601	ERR 42601
+FETCH NEXT /* ' " ' */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT /* ' " ' */ in	ERR 42601	ERR 42601
+FETCH NEXT /* ' */ c	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT /* ' */ in	ERR 42601	ERR 42601
 FETCH NEXT /* k */	ERR 42601	OK NEXT Forward(Rows(1))
 FETCH NEXT ;	ERR 42601	OK NEXT Forward(Rows(1))
 FETCH NEXT FROM	ERR 42601	ERR 42601
@@ -1471,8 +1612,24 @@ FETCH NEXT FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 FETCH NEXT FROM "next"	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 FETCH NEXT FROM $1	ERR 42601	ERR 42601
+FETCH NEXT FROM /* " */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM /* "' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM /* ' " ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM /* ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT FROM all	ERR 42601	ERR 42601
 FETCH NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c -- "\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c -- "'\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c -- '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c -- ' " '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* " */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* " */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* "' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* "' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* ' " ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* ' " ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+FETCH NEXT FROM c /* ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 FETCH NEXT FROM c;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -1520,8 +1677,21 @@ FETCH NEXT NEXT all	ERR 42601	ERR 42601
 FETCH NEXT NEXT c	ERR 42601	ERR 42601
 FETCH NEXT NEXT in	ERR 42601	ERR 42601
 FETCH NEXT NEXT next	ERR 42601	ERR 42601
+FETCH NEXT U&"c"	LEXERR	LEXERR
 FETCH NEXT all	ERR 42601	ERR 42601
 FETCH NEXT c	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c -- "\n	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c -- "'\n	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c -- '\n	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c -- ' " '\n	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* " */	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* " */;	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* "' */	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* "' */;	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* ' " ' */	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* ' " ' */;	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* ' */	ERR 42601	OK c Forward(Rows(1))
+FETCH NEXT c /* ' */;	ERR 42601	OK c Forward(Rows(1))
 FETCH NEXT c /* k */	ERR 42601	OK c Forward(Rows(1))
 FETCH NEXT c ;	ERR 42601	OK c Forward(Rows(1))
 FETCH NEXT c d	ERR 42601	ERR 42601
@@ -1529,6 +1699,18 @@ FETCH NEXT c;	ERR 42601	OK c Forward(Rows(1))
 FETCH NEXT c; x	ERR 42601	ERR 42601
 FETCH NEXT c;;	ERR 42601	ERR 42601
 FETCH NEXT in	ERR 42601	ERR 42601
+FETCH NEXT in -- "\n	ERR 42601	ERR 42601
+FETCH NEXT in -- "'\n	ERR 42601	ERR 42601
+FETCH NEXT in -- '\n	ERR 42601	ERR 42601
+FETCH NEXT in -- ' " '\n	ERR 42601	ERR 42601
+FETCH NEXT in /* " */	ERR 42601	ERR 42601
+FETCH NEXT in /* " */;	ERR 42601	ERR 42601
+FETCH NEXT in /* "' */	ERR 42601	ERR 42601
+FETCH NEXT in /* "' */;	ERR 42601	ERR 42601
+FETCH NEXT in /* ' " ' */	ERR 42601	ERR 42601
+FETCH NEXT in /* ' " ' */;	ERR 42601	ERR 42601
+FETCH NEXT in /* ' */	ERR 42601	ERR 42601
+FETCH NEXT in /* ' */;	ERR 42601	ERR 42601
 FETCH NEXT next	ERR 42601	OK next Forward(Rows(1))
 FETCH NEXT;	ERR 42601	OK NEXT Forward(Rows(1))
 FETCH NEXT; x	ERR 42601	ERR 42601
@@ -1645,8 +1827,22 @@ FETCH RELATIVE 99999999999999999999 "IN" c	ERR 42601	ERR 42601
 FETCH RELATIVE 99999999999999999999 FROM c	ERR 42601	ERR 42601
 FETCH RELATIVE 99999999999999999999 IN c	ERR 42601	ERR 42601
 FETCH RELATIVE 99999999999999999999 c	ERR 42601	ERR 42601
+FETCH U&"c"	LEXERR	LEXERR
+FETCH U&"c" FROM c	LEXERR	LEXERR
 FETCH all	ERR 42601	ERR 42601
 FETCH c	ERR 42601	OK c Forward(Rows(1))
+FETCH c -- "\n	ERR 42601	OK c Forward(Rows(1))
+FETCH c -- "'\n	ERR 42601	OK c Forward(Rows(1))
+FETCH c -- '\n	ERR 42601	OK c Forward(Rows(1))
+FETCH c -- ' " '\n	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* " */	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* " */;	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* "' */	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* "' */;	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* ' " ' */	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* ' " ' */;	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* ' */	ERR 42601	OK c Forward(Rows(1))
+FETCH c /* ' */;	ERR 42601	OK c Forward(Rows(1))
 FETCH c /* k */	ERR 42601	OK c Forward(Rows(1))
 FETCH c ;	ERR 42601	OK c Forward(Rows(1))
 FETCH c d	ERR 42601	ERR 42601
@@ -2365,6 +2561,34 @@ MOVE -1 "IN" c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE -1 FROM c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE -1 IN c	OK c Backward(Rows(1))	OK c Backward(Rows(1))
 MOVE -1 c	ERR 42601	OK c Backward(Rows(1))
+MOVE /* " */ 10001 c	ERR 22000	ERR 22000
+MOVE /* " */ 5 c	ERR 42601	OK c Forward(Rows(5))
+MOVE /* " */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* " */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* " */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* " */ NEXT in	ERR 42601	ERR 42601
+MOVE /* " */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* "' */ 10001 c	ERR 22000	ERR 22000
+MOVE /* "' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+MOVE /* "' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* "' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* "' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* "' */ NEXT in	ERR 42601	ERR 42601
+MOVE /* "' */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* ' " ' */ 10001 c	ERR 22000	ERR 22000
+MOVE /* ' " ' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+MOVE /* ' " ' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* ' " ' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* ' " ' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* ' " ' */ NEXT in	ERR 42601	ERR 42601
+MOVE /* ' " ' */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* ' */ 10001 c	ERR 22000	ERR 22000
+MOVE /* ' */ 5 c	ERR 42601	OK c Forward(Rows(5))
+MOVE /* ' */ FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* ' */ NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE /* ' */ NEXT c	ERR 42601	OK c Forward(Rows(1))
+MOVE /* ' */ NEXT in	ERR 42601	ERR 42601
+MOVE /* ' */ c	ERR 42601	OK c Forward(Rows(1))
 MOVE /* k */ "next" FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE /* k */ 10001	ERR 22000	ERR 22000
 MOVE /* k */ 10001 c	ERR 22000	ERR 22000
@@ -2394,11 +2618,27 @@ MOVE 10000 IN c	OK c Forward(Rows(10000))	OK c Forward(Rows(10000))
 MOVE 10000 c	ERR 42601	OK c Forward(Rows(10000))
 MOVE 10001	ERR 22000	ERR 22000
 MOVE 10001 "IN" c	ERR 22000	ERR 22000
+MOVE 10001 /* " */ c	ERR 22000	ERR 22000
+MOVE 10001 /* "' */ c	ERR 22000	ERR 22000
+MOVE 10001 /* ' " ' */ c	ERR 22000	ERR 22000
+MOVE 10001 /* ' */ c	ERR 22000	ERR 22000
 MOVE 10001 /* k */	ERR 22000	ERR 22000
 MOVE 10001 ;	ERR 22000	ERR 22000
 MOVE 10001 FROM c	ERR 22000	ERR 22000
 MOVE 10001 IN c	ERR 22000	ERR 22000
 MOVE 10001 c	ERR 22000	ERR 22000
+MOVE 10001 c -- "\n	ERR 22000	ERR 22000
+MOVE 10001 c -- "'\n	ERR 22000	ERR 22000
+MOVE 10001 c -- '\n	ERR 22000	ERR 22000
+MOVE 10001 c -- ' " '\n	ERR 22000	ERR 22000
+MOVE 10001 c /* " */	ERR 22000	ERR 22000
+MOVE 10001 c /* " */;	ERR 22000	ERR 22000
+MOVE 10001 c /* "' */	ERR 22000	ERR 22000
+MOVE 10001 c /* "' */;	ERR 22000	ERR 22000
+MOVE 10001 c /* ' " ' */	ERR 22000	ERR 22000
+MOVE 10001 c /* ' " ' */;	ERR 22000	ERR 22000
+MOVE 10001 c /* ' */	ERR 22000	ERR 22000
+MOVE 10001 c /* ' */;	ERR 22000	ERR 22000
 MOVE 10001 c /* k */	ERR 22000	ERR 22000
 MOVE 10001 c ;	ERR 22000	ERR 22000
 MOVE 10001 c;	ERR 22000	ERR 22000
@@ -2416,8 +2656,24 @@ MOVE 4294967296 FROM c	ERR 42601	ERR 42601
 MOVE 4294967296 IN c	ERR 42601	ERR 42601
 MOVE 4294967296 c	ERR 42601	ERR 42601
 MOVE 5	ERR 42601	ERR 42601
+MOVE 5 /* " */ c	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 /* "' */ c	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 /* ' " ' */ c	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 /* ' */ c	ERR 42601	OK c Forward(Rows(5))
 MOVE 5 FROM c	OK c Forward(Rows(5))	OK c Forward(Rows(5))
 MOVE 5 c	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c -- "\n	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c -- "'\n	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c -- '\n	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c -- ' " '\n	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* " */	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* " */;	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* "' */	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* "' */;	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* ' " ' */	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* ' " ' */;	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* ' */	ERR 42601	OK c Forward(Rows(5))
+MOVE 5 c /* ' */;	ERR 42601	OK c Forward(Rows(5))
 MOVE 5 c /* k */	ERR 42601	OK c Forward(Rows(5))
 MOVE 5 c ;	ERR 42601	OK c Forward(Rows(5))
 MOVE 5 c;	ERR 42601	OK c Forward(Rows(5))
@@ -2842,8 +3098,25 @@ MOVE FROM "all"	ERR 42601	ERR 42601
 MOVE FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 MOVE FROM "next"	OK next Forward(Rows(1))	OK next Forward(Rows(1))
+MOVE FROM /* " */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM /* "' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM /* ' " ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM /* ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM U&"c"	LEXERR	LEXERR
 MOVE FROM all	ERR 42601	ERR 42601
 MOVE FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c -- "\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c -- "'\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c -- '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c -- ' " '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* " */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* " */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* "' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* "' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* ' " ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* ' " ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE FROM c /* ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE FROM c d	ERR 42601	ERR 42601
@@ -2944,6 +3217,14 @@ MOVE NEXT "in"	ERR 42601	ERR 42601
 MOVE NEXT "in" c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT "next"	ERR 42601	ERR 42601
 MOVE NEXT $1	ERR 42601	ERR 42601
+MOVE NEXT /* " */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT /* " */ in	ERR 42601	ERR 42601
+MOVE NEXT /* "' */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT /* "' */ in	ERR 42601	ERR 42601
+MOVE NEXT /* ' " ' */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT /* ' " ' */ in	ERR 42601	ERR 42601
+MOVE NEXT /* ' */ c	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT /* ' */ in	ERR 42601	ERR 42601
 MOVE NEXT /* k */	ERR 42601	OK NEXT Forward(Rows(1))
 MOVE NEXT ;	ERR 42601	OK NEXT Forward(Rows(1))
 MOVE NEXT FROM	ERR 42601	ERR 42601
@@ -2952,8 +3233,24 @@ MOVE NEXT FROM "c"	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT FROM "in"	OK in Forward(Rows(1))	OK in Forward(Rows(1))
 MOVE NEXT FROM "next"	OK next Forward(Rows(1))	OK next Forward(Rows(1))
 MOVE NEXT FROM $1	ERR 42601	ERR 42601
+MOVE NEXT FROM /* " */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM /* "' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM /* ' " ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM /* ' */ c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT FROM all	ERR 42601	ERR 42601
 MOVE NEXT FROM c	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c -- "\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c -- "'\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c -- '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c -- ' " '\n	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* " */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* " */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* "' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* "' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* ' " ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* ' " ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* ' */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
+MOVE NEXT FROM c /* ' */;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT FROM c /* k */	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT FROM c ;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
 MOVE NEXT FROM c;	OK c Forward(Rows(1))	OK c Forward(Rows(1))
@@ -3001,8 +3298,21 @@ MOVE NEXT NEXT all	ERR 42601	ERR 42601
 MOVE NEXT NEXT c	ERR 42601	ERR 42601
 MOVE NEXT NEXT in	ERR 42601	ERR 42601
 MOVE NEXT NEXT next	ERR 42601	ERR 42601
+MOVE NEXT U&"c"	LEXERR	LEXERR
 MOVE NEXT all	ERR 42601	ERR 42601
 MOVE NEXT c	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c -- "\n	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c -- "'\n	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c -- '\n	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c -- ' " '\n	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* " */	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* " */;	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* "' */	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* "' */;	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* ' " ' */	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* ' " ' */;	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* ' */	ERR 42601	OK c Forward(Rows(1))
+MOVE NEXT c /* ' */;	ERR 42601	OK c Forward(Rows(1))
 MOVE NEXT c /* k */	ERR 42601	OK c Forward(Rows(1))
 MOVE NEXT c ;	ERR 42601	OK c Forward(Rows(1))
 MOVE NEXT c d	ERR 42601	ERR 42601
@@ -3010,6 +3320,18 @@ MOVE NEXT c;	ERR 42601	OK c Forward(Rows(1))
 MOVE NEXT c; x	ERR 42601	ERR 42601
 MOVE NEXT c;;	ERR 42601	ERR 42601
 MOVE NEXT in	ERR 42601	ERR 42601
+MOVE NEXT in -- "\n	ERR 42601	ERR 42601
+MOVE NEXT in -- "'\n	ERR 42601	ERR 42601
+MOVE NEXT in -- '\n	ERR 42601	ERR 42601
+MOVE NEXT in -- ' " '\n	ERR 42601	ERR 42601
+MOVE NEXT in /* " */	ERR 42601	ERR 42601
+MOVE NEXT in /* " */;	ERR 42601	ERR 42601
+MOVE NEXT in /* "' */	ERR 42601	ERR 42601
+MOVE NEXT in /* "' */;	ERR 42601	ERR 42601
+MOVE NEXT in /* ' " ' */	ERR 42601	ERR 42601
+MOVE NEXT in /* ' " ' */;	ERR 42601	ERR 42601
+MOVE NEXT in /* ' */	ERR 42601	ERR 42601
+MOVE NEXT in /* ' */;	ERR 42601	ERR 42601
 MOVE NEXT next	ERR 42601	OK next Forward(Rows(1))
 MOVE NEXT;	ERR 42601	OK NEXT Forward(Rows(1))
 MOVE NEXT; x	ERR 42601	ERR 42601
@@ -3126,8 +3448,22 @@ MOVE RELATIVE 99999999999999999999 "IN" c	ERR 42601	ERR 42601
 MOVE RELATIVE 99999999999999999999 FROM c	ERR 42601	ERR 42601
 MOVE RELATIVE 99999999999999999999 IN c	ERR 42601	ERR 42601
 MOVE RELATIVE 99999999999999999999 c	ERR 42601	ERR 42601
+MOVE U&"c"	LEXERR	LEXERR
+MOVE U&"c" FROM c	LEXERR	LEXERR
 MOVE all	ERR 42601	ERR 42601
 MOVE c	ERR 42601	OK c Forward(Rows(1))
+MOVE c -- "\n	ERR 42601	OK c Forward(Rows(1))
+MOVE c -- "'\n	ERR 42601	OK c Forward(Rows(1))
+MOVE c -- '\n	ERR 42601	OK c Forward(Rows(1))
+MOVE c -- ' " '\n	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* " */	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* " */;	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* "' */	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* "' */;	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* ' " ' */	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* ' " ' */;	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* ' */	ERR 42601	OK c Forward(Rows(1))
+MOVE c /* ' */;	ERR 42601	OK c Forward(Rows(1))
 MOVE c /* k */	ERR 42601	OK c Forward(Rows(1))
 MOVE c ;	ERR 42601	OK c Forward(Rows(1))
 MOVE c d	ERR 42601	ERR 42601

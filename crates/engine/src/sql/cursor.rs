@@ -451,7 +451,7 @@ fn parse_motion_lenient(
 /// 区切り語を省いた `FETCH`／`MOVE`（`FETCH [ <direction> ] <name>`）に `FROM` を補う（Issue #3556）。
 ///
 /// 字句解析の返り値（`tokens`）は main と同じで、他の段（名前解決・`search_path` の判定・権限ゲート等）は
-/// 従来と同じトークンを見る。補うのは「引用符を一切含まず、区切り語を省いただけで受理される形」だけで、
+/// 従来と同じトークンを見る。補うのは「引用付き識別子を一切含まず、区切り語を省いただけで受理される形」だけで、
 /// その場合も `FROM` を 1 個挿入するだけ。それ以外（引用付き識別子を含む文・区切り語を伴う文・
 /// 拒否される形・`FETCH`／`MOVE` 以外）は何も変えず、区切り語必須の従来の構文解析（[`validate_fetch_tokens`]・
 /// [`validate_move_tokens`]）が従来と同じ結果を返す。engine の簡易クエリ・拡張クエリ・明示 Tx の
@@ -466,14 +466,19 @@ pub(crate) fn insert_omitted_delimiter(
         Some(Token::Ident(h)) if h.eq_ignore_ascii_case("MOVE") => CursorMotion::Move,
         _ => return tokens,
     };
-    // 引用付き識別子（文頭語を含む）は字句解析で `Ident` に潰れるため、原文の `"` で保守的に判定する
-    // （引用符を含む文は区切り語必須の従来の読み方のまま）。
-    if sql.contains('"') {
-        return tokens;
-    }
     let Ok((_, _, false)) = parse_motion_lenient(&tokens, result_limits, kind) else {
         return tokens;
     };
+    // 引用付き識別子（文頭語を含む）は字句解析で `Ident` に潰れるため、字句解析が返す「引用付き識別子から
+    // 作られたトークン」の位置情報で判定する（コメント・文字列リテラル中の `"` は引用ではない）。再解析に
+    // 失敗する・トークン数が合わない場合は補わない（従来の読み方のまま）。省略形が受理される文だけが
+    // ここまで来るため、再解析のコストはその場合に限られる。
+    let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
+        return tokens;
+    };
+    if relexed.len() != tokens.len() || quoted.iter().any(|q| *q) {
+        return tokens;
+    }
     // 名前は末尾（末尾の単一 `;` を除く）の 1 トークン。その直前に `FROM` を挿入する。
     let end = crate::sql::lexer::strip_one_trailing_semicolon(&tokens).len();
     if let Some(at) = end.checked_sub(1) {
@@ -613,7 +618,9 @@ fn parse_fetch_direction<'a>(
         return Ok((FetchDirection::Forward(next_one()?), rest));
     }
     let (first, tail) = rest.split_first().ok_or_else(malformed)?;
-    // 引用付きの語は向き語にしない（従来構文は呼び出し元が引用を外して先に試す）。
+    // 字句解析後の `Ident` をそのまま照合する（引用の有無はここでは見ない。引用付きの `"next"` も向き語として
+    // 読めるため `FETCH "next" FROM c` は受理される。引用の有無を検査するのは区切り語を補う段
+    // [`insert_omitted_delimiter`] だけで、引用付き識別子を含む文は区切り語を補わない）。
     let word = match first {
         Token::Ident(w) => Some(w.as_str()),
         _ => None,
@@ -2849,6 +2856,34 @@ mod motion_parity {
                 }
             }
         }
+        // E: コメントの中の `"`・`'` は引用ではない（字句解析でコメントは除去され、トークン列は
+        // コメントの無い文と同じになる）。コメントは文頭・文頭語の後・名前の前・名前の後・末尾に置く。
+        // `U&"..."` は字句解析が受けない形（字句エラー）で、main と同じ結果のまま。
+        for base in ["FETCH", "MOVE"] {
+            for b in [
+                "c",
+                "NEXT c",
+                "FROM c",
+                "NEXT FROM c",
+                "5 c",
+                "10001 c",
+                "NEXT in",
+            ] {
+                for c in ["\"", "'", "' \" '", "\"'"] {
+                    out.push(format!("{base} {b} /* {c} */"));
+                    out.push(format!("{base} /* {c} */ {b}"));
+                    out.push(format!("/* {c} */ {base} {b}"));
+                    out.push(format!("{base} {b} -- {c}\n"));
+                    out.push(format!("{base} {b} /* {c} */;"));
+                    if let Some((pre, last)) = b.rsplit_once(' ') {
+                        out.push(format!("{base} {pre} /* {c} */ {last}"));
+                    }
+                }
+            }
+            for b in ["U&\"c\"", "NEXT U&\"c\"", "FROM U&\"c\"", "U&\"c\" FROM c"] {
+                out.push(format!("{base} {b}"));
+            }
+        }
         out.sort();
         out.dedup();
         out
@@ -2863,20 +2898,31 @@ mod motion_parity {
         }
     }
 
+    /// 引用付き識別子から作られたトークンを含むか（コメント・文字列リテラル中の `"` は含まない）。
+    fn has_quoted_identifier(sql: &str) -> bool {
+        crate::sql::lexer::tokenize_with_params_quoted(sql)
+            .map(|(_, quoted)| quoted.iter().any(|q| *q))
+            .unwrap_or(false)
+    }
+
     fn outcome(sql: &str) -> String {
         let limits = crate::result_limits::ResultLimits::default();
-        let lexed = lex(sql);
-        let tokens = match lexed {
-            Ok(t) => insert_omitted_delimiter(sql, t, &limits),
-            Err(_) => return "LEXERR".to_string(),
-        };
-        // 本番の parse_tokens と同じく、先頭語が FETCH／MOVE（大小無視）の文だけを渡す。
+        match lex(sql) {
+            Ok(t) => outcome_of_tokens(&insert_omitted_delimiter(sql, t, &limits)),
+            Err(_) => "LEXERR".to_string(),
+        }
+    }
+
+    /// 構文検証（区切り語必須の従来の文法）へ渡したときの結果。先頭語が FETCH／MOVE（大小無視）の文だけを
+    /// 本番の `parse_tokens` と同じく検証へ渡す。
+    fn outcome_of_tokens(tokens: &[Token]) -> String {
+        let limits = crate::result_limits::ResultLimits::default();
         let r = match tokens.first() {
             Some(Token::Ident(h)) if h.eq_ignore_ascii_case("FETCH") => {
-                validate_fetch_tokens(&tokens, &limits)
+                validate_fetch_tokens(tokens, &limits)
             }
             Some(Token::Ident(h)) if h.eq_ignore_ascii_case("MOVE") => {
-                validate_move_tokens(&tokens, &limits)
+                validate_move_tokens(tokens, &limits)
             }
             _ => return "NOTMOTION".to_string(),
         };
@@ -2888,9 +2934,29 @@ mod motion_parity {
         }
     }
 
-    /// 構文検証へ渡るトークン列は、公開の字句解析の返り値（main と同じ）そのものか、引用符を含まない
-    /// 区切り語省略形に `FROM` を 1 個挿入しただけのもの。後者は main が `42601` にする形に限る。
-    /// 名前解決・`search_path` の判定・権限ゲートなどの前段は、この列を main と同じに見る。
+    /// 引用付き識別子を含まず、区切り語も無い `FETCH`／`MOVE` のトークン列に、名前の直前へ `FROM` を補った列
+    /// （と、名前が引用なしの `IN` か）。省略形の「あるべき結果」を求めるための逆向きの基準。
+    fn omitted_twin(sql: &str, tokens: &[Token]) -> Option<(Vec<Token>, bool)> {
+        let is_motion = matches!(tokens.first(), Some(Token::Ident(h))
+            if h.eq_ignore_ascii_case("FETCH") || h.eq_ignore_ascii_case("MOVE"));
+        if !is_motion || has_quoted_identifier(sql) {
+            return None;
+        }
+        let has_delimiter = tokens.iter().skip(1).any(|t| {
+            matches!(t, Token::Keyword(Keyword::From))
+                || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
+        });
+        let end = crate::sql::lexer::strip_one_trailing_semicolon(tokens).len();
+        if has_delimiter || end < 2 {
+            return None;
+        }
+        let name_is_in =
+            matches!(tokens.get(end - 1), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"));
+        let mut twin = tokens.to_vec();
+        twin.insert(end - 1, Token::Keyword(Keyword::From));
+        Some((twin, name_is_in))
+    }
+
     #[test]
     fn token_stream_differs_from_main_only_by_one_inserted_from() {
         let golden = include_str!("testdata/fetch_move_main_parity.tsv");
@@ -2911,7 +2977,7 @@ mod motion_parity {
             let changed = normalized != public;
             assert_eq!(changed, main != now, "挿入は省略形の受理と一致する: {sql}");
             if changed {
-                assert!(!sql.contains('"'), "{sql}");
+                assert!(!has_quoted_identifier(&sql), "{sql}");
                 assert_eq!(main, "ERR 42601", "{sql}");
                 assert_eq!(normalized.len(), public.len() + 1, "{sql}");
                 let from_at = normalized
@@ -2951,6 +3017,24 @@ mod motion_parity {
             if got != now {
                 mismatches.push(format!("{sql}: got {got} want {now}"));
             }
+            // 逆向きの基準: 引用付き識別子を含まない省略形（コメント除去後）は、`FROM` を補った形の
+            // 結果と必ず一致する。補った形が受理されるのに本実装が拒否してよいのは、名前が引用なしの
+            // `IN` のとき（区切り語を省いた位置では `IN` は名前にならない）だけ。
+            if let Ok(public) = lex(&sql) {
+                if let Some((twin, name_is_in)) = omitted_twin(&sql, &public) {
+                    let want = outcome_of_tokens(&twin);
+                    if want.starts_with("OK ") {
+                        if now.starts_with("OK ") {
+                            assert_eq!(want, now, "FROM を補った形と一致: {sql}");
+                        } else {
+                            assert!(
+                                name_is_in,
+                                "省略形が拒否されるのは名前が IN のときだけ: {sql}"
+                            );
+                        }
+                    }
+                }
+            }
             if main != now {
                 // main との差は、引用を一切含まず（文頭語も引用なし）区切り語を省いただけの形の受理。
                 let tokens = lex(&sql).expect("tokenize");
@@ -2959,7 +3043,7 @@ mod motion_parity {
                         || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
                 });
                 assert!(
-                    !sql.contains('"') && !has_delimiter,
+                    !has_quoted_identifier(&sql) && !has_delimiter,
                     "main との差は引用を含まず区切り語を省いた形に限る: {sql}"
                 );
                 assert_eq!(main, "ERR 42601", "{sql}");
