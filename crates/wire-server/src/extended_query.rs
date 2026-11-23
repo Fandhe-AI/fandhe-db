@@ -54,10 +54,10 @@
 //! その statement から作られた portal もまとめて閉じる。
 //!
 //! カーソル `FETCH`（WIRE-15・TASK-218）から作った portal は、Sync 境界とは
-//! 別に、実行成功時点で束縛した [`CursorBinding`]（トランザクション世代・
-//! カーソル個体識別子）を中断保持分の再開前に突き合わせる——`CLOSE`／
-//! `COMMIT`／`ROLLBACK`（→ 世代不一致）・同名での再 `DECLARE`（→ 識別子
-//! 不一致）を、名前付き portal が Sync を跨がず生き残っている間に挟んでも
+//! 別に、Bind で記録した [`CursorBinding`]（トランザクション世代・
+//! カーソル個体識別子）を最初の Execute（Issue #3575）と中断保持分の再開前に突き合わせる——`COMMIT`／`ROLLBACK`
+//! （→ 世代不一致）、`CLOSE`・同名での再 `DECLARE`（`CLOSE` は世代を変えないため、
+//! いずれもカーソル個体識別子の不一致）を、名前付き portal が Sync を跨がず生き残っている間に挟んでも
 //! 蓄積済みフレームを送出しない（PR #1049 レビュー指摘対応。詳細は
 //! `docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節
 //! 参照）。`Fetch` 以外の文から作った portal は対象外。
@@ -929,16 +929,15 @@ enum PortalState {
     Failed,
 }
 
-/// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）を実行
-/// した portal が、その実行成功時点で束縛したトランザクション世代・カーソル
-/// 個体識別子（PR #1049 レビュー指摘対応: cursor Bugbot P1「終了した
-/// カーソルの FETCH portal から行を送出できる」）。この portal の中断保持分
-/// （[`PortalState::Suspended`]）を再送出する前に
-/// [`engine::sql::transaction::SessionTransaction::active_generation`]／
-/// `cursor_id` と突き合わせ、`CLOSE`／`COMMIT`／`ROLLBACK`（→ 世代不一致）や
-/// 同名での再 `DECLARE`（→ 識別子不一致）を挟んでいないかを検証する。`Fetch`
-/// 以外の文（通常の検索 `SELECT`・集計・広域取得等）から作られた portal は
-/// 常に `None`（この検証の対象外。既存の挙動を変えない）。
+/// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、
+/// Bind で列を求めた時点で記録したトランザクション世代・カーソル個体識別子
+/// （Issue #3575。PR #1049 レビュー指摘: cursor Bugbot P1「終了したカーソルの FETCH portal から
+/// 行を送出できる」の是正を含む）。最初の Execute と中断保持分（[`PortalState::Suspended`]）の
+/// 再送出の前に
+/// [`engine::sql::transaction::SessionTransaction::active_generation`]／`cursor_id` と
+/// 突き合わせ、`COMMIT`／`ROLLBACK`（→ 世代不一致）や、`CLOSE`・同名での再 `DECLARE`
+/// （`CLOSE` は世代を変えないため、いずれも識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
+/// 常に `None`（この検証の対象外）。
 #[derive(Debug, Clone)]
 struct CursorBinding {
     /// 束縛先のカーソル名（`FETCH ... FROM <name>`）。再送出前の検証で
@@ -947,6 +946,16 @@ struct CursorBinding {
     cursor_name: String,
     txn_generation: u64,
     cursor_id: u64,
+}
+
+impl CursorBinding {
+    /// Bind 時に記録した世代・カーソル個体が現在も有効かを返す。初回 Execute と
+    /// 中断保持分の再送出の双方が共有する照合条件（束縛なしの扱いと失敗時の状態遷移は
+    /// 各呼び出し元が決める）。
+    fn is_still_valid(&self, txn: &engine::sql::transaction::SessionTransaction) -> bool {
+        txn.active_generation() == Some(self.txn_generation)
+            && txn.cursor_id(&self.cursor_name) == Some(self.cursor_id)
+    }
 }
 
 struct Portal {
@@ -966,9 +975,8 @@ struct Portal {
     /// （PostgreSQL の Bind 規則と同じ）。
     result_formats: Vec<result_encoder::FormatCode>,
     state: PortalState,
-    /// [`CursorBinding`] 参照。Bind 時点では常に `None`（内側 SELECT 未実行の
-    /// ため束縛先のカーソルが未確定）で、`FETCH` の初回実行が成功した直後
-    /// （`execute_portal`）に一度だけ設定する。
+    /// [`CursorBinding`] 参照。`FETCH` の portal は Bind で列を求めた時点の個体を記録し
+    /// （[`fetch_cursor_binding`]）、以降は書き換えない。`FETCH` 以外は常に `None`。
     cursor_binding: Option<CursorBinding>,
     /// Bind 時点の明示トランザクション世代（`SessionTransaction::
     /// active_generation`。`Idle` 等では `None`）。Sync を越えて名前付き portal を
@@ -2183,13 +2191,20 @@ fn handle_bind_body(
         _ => 0,
     };
     let prepared_snapshot = refreshed;
+    // Issue #3575: `FETCH` の portal は、Bind で結果列を求めた時点のカーソルの個体を記録する
+    // （最初の Execute と中断の後の再開の前に照合する）。名前の複製は識別子長の上限内で、
+    // portal の本数にも上限があるため `bound_bytes` へは算入しない。
+    let cursor_binding = match &portal_body {
+        PortalBody::Parsed(parsed) => fetch_cursor_binding(parsed, txn),
+        PortalBody::Empty => None,
+    };
     let portal = Portal {
         source_statement: msg.statement_name,
         body: portal_body,
         columns,
         result_formats,
         state: PortalState::Ready,
-        cursor_binding: None,
+        cursor_binding,
         bound_txn_generation: txn.active_generation(),
         survived_sync: false,
         // portal ごとに保持する relation 定義のコピーも、束縛値と同じ接続単位の上限へ算入する。
@@ -2383,6 +2398,27 @@ fn portal_is_exempt_while_failed(state: &ExtendedQueryState, portal_name: &str) 
     }
 }
 
+/// `parsed` がカーソル `FETCH` なら、`txn` の現時点で名前が指すカーソルの個体と Tx の世代を
+/// [`CursorBinding`] として返す（Issue #3575）。Bind から呼ばれ、`describe_parsed_in_txn` が
+/// 列を求めた時点と同じ個体を記録する。`FETCH` 以外、またはカーソルが引けないときは `None`。
+fn fetch_cursor_binding(
+    parsed: &ParsedSql,
+    txn: &engine::sql::transaction::SessionTransaction<'_>,
+) -> Option<CursorBinding> {
+    match parsed.peel_session_route() {
+        ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { name, .. }) => {
+            let txn_generation = txn.active_generation()?;
+            let cursor_id = txn.cursor_id(name)?;
+            Some(CursorBinding {
+                cursor_name: name.clone(),
+                txn_generation,
+                cursor_id,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Execute 本体（`crate::simple_query::execute_with_emergency_registration` と
 /// `map_outcome`/`TagShape` を再利用し、簡易クエリの `run_statement` と同じ
 /// 緊急応答登録位置・タグ組み立て規則を共有する。WIRE-11: 第 2 の実行器を
@@ -2477,6 +2513,29 @@ fn execute_portal<'e, S: WireStream>(
                 portal.result_formats.clone(),
             )
         };
+
+        // Issue #3575: 最初の Execute でも、Bind で記録したカーソルの個体と世代を、エンジンで `FETCH`
+        // を実行して位置を動かす前に照合する（`CLOSE` ＋ 同名・同じ結果列の再 `DECLARE` や Tx の
+        // 張り直しで別の個体の行を返さない）。判定順は個体の存在（`34000`）が権限の再検査（`42501`）
+        // より先。`FETCH` なのに束縛が無い場合も fail-closed で拒否する。位置は動かさない。
+        if let ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. }) =
+            parsed.peel_session_route()
+        {
+            let still_valid = state
+                .portals
+                .get(portal_name)
+                .and_then(|p| p.cursor_binding.as_ref())
+                .is_some_and(|b| b.is_still_valid(txn));
+            if !still_valid {
+                if let Some(portal) = state.portals.get_mut(portal_name) {
+                    portal.state = PortalState::Failed;
+                }
+                txn.fail();
+                return Err(HandlerError::Sql(
+                    engine::sql::allowlist::SqlSurfaceError::invalid_cursor_name(),
+                ));
+            }
+        }
 
         // SQL-40・Issue #1967: 結果を初めて具体化する前に読み取り権限を現在の主体で再検査する
         // （Bind 後の `REVOKE` や、別 portal の `SET ROLE` を反映する。fail-closed）。準備済み文が
@@ -2648,27 +2707,6 @@ fn execute_portal<'e, S: WireStream>(
         }
         let outcome = outcome.map_err(HandlerError::Sql)?;
 
-        // `parsed` がカーソル `FETCH` なら、実行が成功したこの時点（`txn` は
-        // 実行後の状態）のトランザクション世代・カーソル個体識別子を portal へ
-        // 束縛する（PR #1049 レビュー指摘対応。cursor Bugbot P1「終了した
-        // カーソルの FETCH portal から行を送出できる」の是正）。`FETCH` 以外は
-        // 常に `None`（この検証の対象外。既存の挙動を変えない）。中断保持
-        // （`PortalState::Suspended`）へ回った場合はこの束縛を再送出前の
-        // 検証に使い、`CLOSE`／`COMMIT`／`ROLLBACK`／再 `DECLARE` を挟んで
-        // いれば以降の再 Execute を拒否する（本関数冒頭の検証ブロック参照）。
-        let cursor_binding = match parsed.peel_session_route() {
-            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { name, .. }) => {
-                txn.active_generation().and_then(|txn_generation| {
-                    txn.cursor_id(name).map(|cursor_id| CursorBinding {
-                        cursor_name: name.clone(),
-                        txn_generation,
-                        cursor_id,
-                    })
-                })
-            }
-            _ => None,
-        };
-
         // ここに到達した時点で `is_write_statement` なら commit は既に成功
         // している（上のコメント参照）。これ以降（結果列整合検査・行
         // エンコード・中断バイト上限判定・応答フレーム送出）で発生する失敗は
@@ -2697,7 +2735,10 @@ fn execute_portal<'e, S: WireStream>(
         // 遷移を行う（`respond_error_and_await_sync` 参照）が、その受け渡しに
         // 依存せずこの失敗箇所で局所的に保証する。`fail` は `Active` 以外では
         // 何もしない（冪等）。
-        let is_cursor_fetch = cursor_binding.is_some();
+        let is_cursor_fetch = matches!(
+            parsed.peel_session_route(),
+            ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
+        );
         let response = (|| -> Result<(), HandlerError> {
             match crate::simple_query::map_outcome(outcome) {
                 crate::simple_query::OutcomeResponse::Command { tag } => {
@@ -2706,7 +2747,6 @@ fn execute_portal<'e, S: WireStream>(
                         .get_mut(portal_name)
                         .ok_or(HandlerError::UnknownPortal)?;
                     portal.state = PortalState::Done { tag: tag.clone() };
-                    portal.cursor_binding = cursor_binding;
                     write_command_complete(stream, &tag).map_err(commit_wrap)
                 }
                 crate::simple_query::OutcomeResponse::Rows { result, shape } => {
@@ -2828,7 +2868,6 @@ fn execute_portal<'e, S: WireStream>(
                             .get_mut(portal_name)
                             .ok_or(HandlerError::UnknownPortal)?;
                         portal.state = PortalState::Done { tag };
-                        portal.cursor_binding = cursor_binding;
                         return Ok(());
                     }
 
@@ -2850,7 +2889,6 @@ fn execute_portal<'e, S: WireStream>(
                         shape,
                         committed: is_write_statement,
                     });
-                    portal.cursor_binding = cursor_binding;
                     Ok(())
                 }
             }
@@ -2877,7 +2915,7 @@ fn execute_portal<'e, S: WireStream>(
     }
 
     // カーソル `FETCH` 由来 portal の中断保持分（`PortalState::Suspended`）を
-    // 再送出する前に、実行成功時点で束縛した世代・カーソル個体識別子が現在も
+    // 再送出する前に、Bind 時に記録した世代・カーソル個体識別子が現在も
     // 有効かを検証する（PR #1049 レビュー指摘対応。cursor Bugbot P1「終了した
     // カーソルの FETCH portal から行を送出できる」の是正）。`CLOSE`（同名の
     // 再 `DECLARE` を含む）・`COMMIT`／`ROLLBACK`（→ 新しい世代／`Idle`）の
@@ -2885,11 +2923,10 @@ fn execute_portal<'e, S: WireStream>(
     // 保持行を送出し得る `Suspended` のみ（`Done` は直前で処理済み、`Failed`
     // は下の分岐で `PortalFailed` になる）。`Fetch` 以外から作った portal は
     // `cursor_binding` が常に `None` のため対象外（既存の挙動を変えない）。
-    // `Ready`（初回実行）はこの分岐に到達しない（`needs_execution` 判定で
-    // 上のブロックへ流れ、この時点では既に `return` 済みのため）。
+    // `Ready`（初回実行）はこの分岐に到達せず、上のブロックで Bind 時の束縛を照合する
+    // （Issue #3575）。
     if let (PortalState::Suspended(_), Some(binding)) = (&portal.state, &portal.cursor_binding) {
-        let still_valid = txn.active_generation() == Some(binding.txn_generation)
-            && txn.cursor_id(&binding.cursor_name) == Some(binding.cursor_id);
+        let still_valid = binding.is_still_valid(txn);
         if !still_valid {
             portal.state = PortalState::Failed;
             return Err(HandlerError::Sql(
