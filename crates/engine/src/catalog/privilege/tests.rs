@@ -1069,8 +1069,15 @@ fn held_cursor_closure_rejects_extra_base_relation_not_in_body() {
 #[test]
 fn held_cursor_closure_rejects_missing_base_relation() {
     let (_g, s) = open("priv-held-missing");
-    mk_table(&s, "t1");
+    // 登録は依存先の実在を要求するため、実在する状態で作ってから依存先だけをカタログから除去する。
+    mk_table(&s, "t_gone");
     mk_matview_with_body(&s, "mv_gone", &["t_gone"], "SELECT a FROM t_gone");
+    write(&s, |t| {
+        let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+        c.remove("t_gone")?;
+        Ok(())
+    })
+    .expect("remove base");
     assert!(matches!(
         held(&s, &["mv_gone"]),
         Err(CatalogError::CorruptSchema(_))

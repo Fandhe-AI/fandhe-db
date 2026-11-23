@@ -950,7 +950,7 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 /// `WITH HOLD` カーソルの定義の指紋の材料（Issue #3574。ADR `docs/design/sql-cursor-with-hold.md` D4。WIRE-27）。
 /// [`IdentityScope::HeldCursor`] で閉包を取り、matview は `base_relations` を再帰的に辿って基底表まで届かせる。
 /// 件数・バイトの上限と重複の打ち切りは portal と共通で、超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
-/// matview の定義の破損は `Err(CorruptSchema)`（fail-closed）。`ReadSource` を受けるのは、宣言時の
+/// matview の定義の破損・依存先の欠落は `Err(CorruptSchema)`（fail-closed。宣言時も再照合時も同じ）。`ReadSource` を受けるのは、宣言時の
 /// 1 つのスナップショットで取るため。
 #[cfg_attr(not(test), allow(dead_code))] // #3340 の定義の再検査が使う。それまではテストだけが呼ぶ
 pub(crate) fn held_cursor_definition_identity_in_txn<R: ReadSource>(
@@ -1028,9 +1028,10 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         "materialized view base relations mismatch".to_string(),
                     ));
                 }
-                // matview の依存先は登録時に全て実在が必須。欠落した依存先は `Missing` で指紋に載り再照合でも同じ値に
-                // なって不整合を検出できないため、初回取得時点で破損として拒否する（fail-closed）。宣言後に依存先が
-                // 消えた場合は、記録済みの定義バイト列が `Missing` と食い違い、再照合でカーソルを閉じる判定になる。
+                // matview の依存先は登録時に全て実在が必須。欠落した依存先を `Missing` のまま指紋に載せると、
+                // 再照合でも同じ値になり不整合を検出できないため、欠落は常に `CorruptSchema` で拒否する（fail-closed）。
+                // 宣言時（初回取得）でも再照合でも同じ入口が同じエラーを返す。再照合側の #3340 の呼び出し元は、
+                // 閉包の `Err` と指紋の不一致のどちらも D4 の `55000` とカーソル閉鎖に結び付けること。
                 for rel in &body_relations {
                     if !relation_exists_in_txn(src, rel)? {
                         return Err(CatalogError::CorruptSchema(
