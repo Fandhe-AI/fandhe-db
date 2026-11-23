@@ -405,12 +405,26 @@ fn alter_column_type_commit_rollback_and_unconvertible_values() {
         "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
         false,
     );
+    // ROLLBACK 直後: 列は TEXT のまま、値も文字列のまま（カタログだけ・行だけの書き換えが残らない）。
+    assert_eq!(
+        rows(&core, "alice", "SELECT s FROM v WHERE s = '10'"),
+        Ok(1)
+    );
+    assert_eq!(
+        rows(&core, "alice", "SELECT s FROM v WHERE s = 10"),
+        Err("42883")
+    );
     run_one(
         &core,
         "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
         true,
     );
+    // COMMIT 後: 列は BIGINT になり、整数として比較できる。
     assert_eq!(rows(&core, "alice", "SELECT s FROM v WHERE s = 10"), Ok(1));
+    assert_eq!(
+        rows(&core, "alice", "SELECT s FROM v WHERE s = 'x'"),
+        Err("22P02")
+    );
 }
 
 #[test]

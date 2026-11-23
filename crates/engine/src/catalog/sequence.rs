@@ -1526,6 +1526,16 @@ fn owned_sequence_entries_in_txn<S: ReadSource>(
     write_txn: &S,
     matches: &impl Fn(&SequenceOwner) -> bool,
 ) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
+    owned_sequence_entries_with(write_txn, matches, false)
+}
+
+/// [`owned_sequence_entries_in_txn`] の本体。`interruptible` が真なら走査ループで文の期限・切断検出を
+/// 確認し、中断なら `CatalogError::Interrupted`（Issue #3552。改名の所有者追従が使う）。
+fn owned_sequence_entries_with<S: ReadSource>(
+    write_txn: &S,
+    matches: &impl Fn(&SequenceOwner) -> bool,
+    interruptible: bool,
+) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
     let table = match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -1533,6 +1543,9 @@ fn owned_sequence_entries_in_txn<S: ReadSource>(
     };
     let mut out = Vec::new();
     for entry in table.iter()?.take(MAX_SEQUENCES) {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         let (k, v) = entry?;
         let (def, owner) = decode_sequence_def_with_owner(v.value())?;
         if let Some(owner) = owner {
@@ -1600,8 +1613,10 @@ pub(crate) fn rewrite_sequence_owners_in_txn(
     write_txn: &redb::WriteTransaction,
     rewrite: impl Fn(&SequenceOwner) -> Option<SequenceOwner>,
 ) -> Result<()> {
-    let targets = owned_sequence_entries_in_txn(write_txn, &|o| rewrite(o).is_some())?;
+    // 全 SEQUENCE の走査・更新とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    let targets = owned_sequence_entries_with(write_txn, &|o| rewrite(o).is_some(), true)?;
     for (name, def, owner) in targets {
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let Some(new_owner) = rewrite(&owner) else {
             continue;
         };

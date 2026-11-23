@@ -1061,7 +1061,7 @@ fn build_add_column_def(
     stmt: &ValidatedAlterTableAddColumn,
     limits: &SchemaLimits,
 ) -> Result<ColumnDef, SqlSurfaceError> {
-    let ty = resolve_column_type(storage, &stmt.column_type, limits)?;
+    let ty = resolve_column_type(storage, &stmt.column_type, limits, None)?;
     check_column_collation(&ty, stmt.collation)?;
     let default = match &stmt.default {
         None => None,
@@ -1787,7 +1787,9 @@ fn execute_constraint_alter_in_txn(
         }
         ValidatedAlterTable::AlterColumnType(stmt) => {
             let schema = schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
-            let target = resolve_alter_target_type(storage, &stmt.column_type, limits)?;
+            // 別名と ENUM の衝突判定は write txn 上で行う（同じ Tx で `DROP TYPE` した型を見落とさない）。
+            let target =
+                resolve_alter_target_type(storage, &stmt.column_type, limits, Some(write_txn))?;
             check_column_collation(&target, stmt.collation)?;
             // 同じ Tx で DROP した ENUM 型は目標型にできない（確定済みカタログの解決だけでは見落とす。
             // fail-closed）。同じ Tx で作った型を使う形は拒否のまま（CREATE TABLE と同じ `42704`）。
@@ -2513,7 +2515,7 @@ pub(crate) fn execute_alter_table_alter_column_type(
     limits: &SchemaLimits,
 ) -> Result<AlterTableOutcome, SqlSurfaceError> {
     ensure_table_exists(storage, &stmt.table_name)?;
-    let target = resolve_alter_target_type(storage, &stmt.column_type, limits)?;
+    let target = resolve_alter_target_type(storage, &stmt.column_type, limits, None)?;
     check_column_collation(&target, stmt.collation)?;
     precheck_alter_type_conversion(storage, stmt, &target)?;
     storage
@@ -2864,17 +2866,21 @@ fn ensure_table_exists(storage: &Storage, table_name: &str) -> Result<(), SqlSur
 /// `ALTER COLUMN TYPE` の目標型解決。[`resolve_column_type`] と異なり `VECTOR` を
 /// `0A000` にせず `ColumnType::Vector` へ写し、engine 側の互換性判定で
 /// `IncompatibleTypeChange`（`42804`）に落とす。それ以外は [`resolve_column_type`] に委譲。
+///
+/// `write_txn` が `Some` のとき（共有 write txn 上の明示 Tx。Issue #3552）は、型名別名と ENUM の
+/// 衝突判定を確定済みカタログではなくその txn 上で行う。
 fn resolve_alter_target_type(
     storage: &Storage,
     ty: &SqlColumnTypeName,
     limits: &SchemaLimits,
+    write_txn: Option<&redb::WriteTransaction>,
 ) -> Result<ColumnType, SqlSurfaceError> {
     match ty {
         SqlColumnTypeName::Vector(dim) => Ok(ColumnType::Vector(*dim)),
         SqlColumnTypeName::HalfVec(dim) => Ok(ColumnType::HalfVec(*dim)),
         SqlColumnTypeName::Int8Vec(dim) => Ok(ColumnType::Int8Vec(*dim)),
         SqlColumnTypeName::SparseVec(dim) => Ok(ColumnType::SparseVec(*dim)),
-        other => resolve_column_type(storage, other, limits),
+        other => resolve_column_type(storage, other, limits, write_txn),
     }
 }
 
@@ -3033,6 +3039,7 @@ fn resolve_column_type(
     storage: &Storage,
     ty: &SqlColumnTypeName,
     limits: &SchemaLimits,
+    write_txn: Option<&redb::WriteTransaction>,
 ) -> Result<ColumnType, SqlSurfaceError> {
     // VECTOR 列の追加は nullable な列としてのみ成立する（Issue #2042・TABLE-26 (4)）。
     // 既存行は embedding を持たない（空 = NULL）ため、`NOT NULL` 付き（DEFAULT を持てない）は
@@ -3058,7 +3065,10 @@ fn resolve_column_type(
         });
     }
     if let Some(alias) = alias_spelling(ty) {
-        reject_alias_enum_collision(storage, alias)?;
+        match write_txn {
+            Some(txn) => reject_alias_enum_collision_in_txn(txn, alias)?,
+            None => reject_alias_enum_collision(storage, alias)?,
+        }
     }
     // 明示 `[N]` が起動時設定 `--max-array-elements`（Issue #1548）を超える宣言は
     // `42601`。`[]` 省略は設定値を既定の要素数にする。
@@ -3107,6 +3117,21 @@ pub(crate) fn reject_alias_enum_collision(
     alias: &str,
 ) -> Result<(), SqlSurfaceError> {
     match storage.get_enum_type(alias) {
+        Ok(_) => Err(SqlSurfaceError::UnsupportedSyntax {
+            detail: format!("type name {alias} collides with an existing enum type"),
+        }),
+        Err(CatalogError::TypeNotFound(_)) => Ok(()),
+        Err(other) => Err(map_add_column_error(other)),
+    }
+}
+
+/// [`reject_alias_enum_collision`] の write txn 版（共有 Tx の `ALTER COLUMN TYPE`。Issue #3552）。
+/// 同じ Tx で `DROP TYPE` 済みの型とは衝突しない。
+fn reject_alias_enum_collision_in_txn(
+    write_txn: &redb::WriteTransaction,
+    alias: &str,
+) -> Result<(), SqlSurfaceError> {
+    match crate::catalog::get_enum_type_in_write_txn(write_txn, alias) {
         Ok(_) => Err(SqlSurfaceError::UnsupportedSyntax {
             detail: format!("type name {alias} collides with an existing enum type"),
         }),

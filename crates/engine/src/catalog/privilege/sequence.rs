@@ -40,7 +40,11 @@ pub(crate) fn remove_sequence_acl_in_txn(
     sequence_id: u64,
 ) -> Result<()> {
     let key = sequence_id.to_string();
-    remove_matching(write_txn, &|kind, k, _| kind == KIND_SEQUENCE && k == key)
+    remove_matching(
+        write_txn,
+        &|kind, k, _| kind == KIND_SEQUENCE && k == key,
+        false,
+    )
 }
 
 impl Storage {
