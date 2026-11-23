@@ -2347,3 +2347,79 @@ fn move_describes_as_no_data_and_rejects_bad_syntax() {
         assert_eq!(err.wire_code(), "42601", "{sql}");
     }
 }
+
+/// 区切り語を省いた `FETCH`／`MOVE` は、前段（`search_path` の判定・一時カタログの経路）を通っても
+/// `FROM` 付きの明示形と同じ結果になる（Issue #3556）。省略形では後段が `FROM` を補った列を見るため、
+/// 一時表があるセッションと、`public` を隠した `search_path` の両方で、明示形と結果が食い違わないことを確かめる。
+#[test]
+fn omitted_delimiter_matches_explicit_form_through_search_path_and_temp_routes() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_rows(&engine, &caller, 4);
+
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    // 一時表を持つセッション（一時カタログの経路）。
+    engine
+        .execute_sql_in_session(
+            &caller,
+            &mut session,
+            "CREATE TEMP TABLE tt (id BIGINT PRIMARY KEY)",
+        )
+        .expect("temp table");
+
+    // 文ごとに新しい Tx で、カーソル `c`（SCROLL）を宣言してから実行し、結果を文字列で返す。
+    let run = |session: &mut SessionState, declare: bool, stmt: &str| -> String {
+        let mut txn = engine.new_session_transaction();
+        engine
+            .execute_sql_in_txn(&caller, session, &mut txn, "BEGIN")
+            .expect("begin");
+        if declare {
+            engine
+                .execute_sql_in_txn(
+                    &caller,
+                    session,
+                    &mut txn,
+                    &format!("DECLARE c SCROLL CURSOR FOR SELECT id FROM {TABLE} LIMIT 100"),
+                )
+                .expect("declare");
+        }
+        let out = match engine.execute_sql_in_txn(&caller, session, &mut txn, stmt) {
+            Ok(SqlOutcome::Fetch(r)) => format!("rows {:?}", row_ids(&r)),
+            Ok(other) => format!("{other:?}"),
+            Err(e) => format!("err {}", e.wire_code()),
+        };
+        let _ = engine.execute_sql_in_txn(&caller, session, &mut txn, "ROLLBACK");
+        out
+    };
+    let pairs = [
+        ("FETCH c", "FETCH FROM c"),
+        ("FETCH NEXT c", "FETCH NEXT FROM c"),
+        ("FETCH FORWARD 2 c", "FETCH FORWARD 2 FROM c"),
+        ("FETCH LAST c", "FETCH LAST FROM c"),
+        ("MOVE c", "MOVE FROM c"),
+    ];
+    for (omitted, explicit) in pairs {
+        let a = run(&mut session, true, omitted);
+        assert!(!a.starts_with("err"), "{omitted}: {a}");
+        assert_eq!(a, run(&mut session, true, explicit), "temp: {omitted}");
+    }
+
+    // `public` を隠した `search_path`（カーソルが無いので、どちらも同じ SQLSTATE で拒否される）。
+    engine
+        .execute_sql_in_session(&caller, &mut session, "CREATE SCHEMA s")
+        .expect("schema");
+    engine
+        .execute_sql_in_session(&caller, &mut session, "SET search_path TO s")
+        .expect("search_path");
+    for (omitted, explicit) in pairs {
+        let a = run(&mut session, false, omitted);
+        assert_eq!(a, "err 34000", "{omitted}");
+        assert_eq!(
+            a,
+            run(&mut session, false, explicit),
+            "search_path: {omitted}"
+        );
+    }
+}

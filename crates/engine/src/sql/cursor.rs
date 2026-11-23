@@ -380,7 +380,7 @@ pub(crate) fn validate_declare_tokens_structure_only(
 /// （単独の向き語もカーソル名）。区切り語を省いた位置では `IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
 /// 名前が来る形は件数なしとして読む。`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
 /// fail-closed に拒否する（未知の形を前方向へ読み替える fail-open 経路を作らない）。
-/// この関数自体は区切り語が必須の従来の文法で読む。区切り語を省いた形は、引用符を一切含まない場合に限り、
+/// この関数自体は区切り語が必須の従来の文法で読む。区切り語を省いた形は、引用付き識別子を含まない場合に限り、
 /// 入口が字句解析の直後に [`insert_omitted_delimiter`] で `FROM` を補ってから渡す（引用付き識別子を含む文・
 /// PL/pgSQL の動的文字列は従来どおり区切り語必須）。区切り語の直後の名前位置では `in` もカーソル名に
 /// なる（既存の `FETCH FROM in` の互換維持。PG17 は `42601` で意図した差）。
@@ -450,10 +450,11 @@ fn parse_motion_lenient(
 
 /// 区切り語を省いた `FETCH`／`MOVE`（`FETCH [ <direction> ] <name>`）に `FROM` を補う（Issue #3556）。
 ///
-/// 字句解析の返り値（`tokens`）は main と同じで、他の段（名前解決・`search_path` の判定・権限ゲート等）は
-/// 従来と同じトークンを見る。補うのは「引用付き識別子を一切含まず、区切り語を省いただけで受理される形」だけで、
-/// その場合も `FROM` を 1 個挿入するだけ。それ以外（引用付き識別子を含む文・区切り語を伴う文・
-/// 拒否される形・`FETCH`／`MOVE` 以外）は何も変えず、区切り語必須の従来の構文解析（[`validate_fetch_tokens`]・
+/// 字句解析の返り値（`tokens`）は main と同じ。この関数は省略形が受理される文に限り `FROM` を 1 個挿入するので、
+/// 後段（`parse_tokens_gated`・名前解決・`search_path` の判定・権限ゲート等）は、省略形では `FROM` を補った列
+/// （明示形と同じ列）を見る。補うのは「引用付き識別子を一切含まず、区切り語を省いただけで受理される形」だけで、
+/// 引用付き識別子を含む文・区切り語を伴う文・拒否される形・`FETCH`／`MOVE` 以外は何も変えず、後段も main と
+/// 同じ列を見る。補わない文は、区切り語必須の従来の構文解析（[`validate_fetch_tokens`]・
 /// [`validate_move_tokens`]）が従来と同じ結果を返す。engine の簡易クエリ・拡張クエリ・明示 Tx の
 /// 入口が字句解析の直後に呼ぶ。PL/pgSQL の動的文字列（`EXECUTE`）は呼ばない（従来どおり区切り語必須）。
 pub(crate) fn insert_omitted_delimiter(
@@ -476,6 +477,13 @@ pub(crate) fn insert_omitted_delimiter(
     let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
         return tokens;
     };
+    // 不変条件: 呼び出し元は `tokens` を同じ `sql` の字句解析から得ているので、再解析のトークン数は一致する
+    // （どの入口も `sql` と `tokens` を対で渡す）。食い違えば位置情報が使えないため補わない（fail-closed）。
+    debug_assert_eq!(
+        relexed.len(),
+        tokens.len(),
+        "tokens must come from the same sql"
+    );
     if relexed.len() != tokens.len() || quoted.iter().any(|q| *q) {
         return tokens;
     }
@@ -2646,6 +2654,9 @@ mod tests {
 /// コメント・空白の掛け合わせを機械的に作り、期待値は `testdata/fetch_move_main_parity.tsv`
 /// （列: 文・main の結果・本実装の結果）に固定する。区切り語の省略を受理する以外は main と変えない
 /// 契約と、省略形の結果が「同じ文に `FROM` を補った形の main の結果」と一致することを守る。
+/// 表の再生成手順: 生成軸を変えたら、各文について「main の結果」を、公開の字句解析の返り値を区切り語必須の
+/// 構文検証（[`outcome_of_tokens`]）へ直接渡して求め（この方式が main と一致することは、実際に main を
+/// ビルドして得た 3542 行で確認済み）、「本実装の結果」を [`outcome`] で求めて 3 列の TSV に書き出す。
 #[cfg(test)]
 mod motion_parity {
     use super::*;
@@ -2714,30 +2725,38 @@ mod motion_parity {
     }
 
     /// 並び（語, 引用付きにできるか）の引用の有無の全組み合わせを文字列の並びへ展開する。
-    fn expand(slots: &[(String, bool)]) -> Vec<Vec<String>> {
+    fn expand(slots: &[(String, bool)]) -> Vec<(Vec<String>, bool)> {
         let n = slots.len();
         let mut out = Vec::new();
         for mask in 0..(1u32 << n) {
             let mut parts = Vec::new();
             let mut ok = true;
+            let mut any_quoted = false;
             for (i, (w, q)) in slots.iter().enumerate() {
                 let quoted = mask & (1 << i) != 0;
                 if quoted && !*q {
                     ok = false;
                     break;
                 }
+                any_quoted |= quoted || w.starts_with('"');
                 parts.push(if quoted { quote(w) } else { w.clone() });
             }
             if ok {
-                out.push(parts);
+                out.push((parts, any_quoted));
             }
         }
         out
     }
 
-    /// 入力の掛け合わせ。FETCH／MOVE の別は先頭語を差し替えて作る。
+    /// 入力の文だけ（順序は表と同じ）。
     fn cases() -> Vec<String> {
-        let mut out = Vec::new();
+        labeled_cases().into_iter().map(|(sql, _)| sql).collect()
+    }
+
+    /// 入力の掛け合わせ。FETCH／MOVE の別は先頭語を差し替えて作る。各文には、生成時に決めた
+    /// 「引用付き識別子を入れたか」のラベルを付ける（文字列から再判定しない。字句解析の判定との突き合わせに使う）。
+    fn labeled_cases() -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
         let heads_of = |base: &str| -> Vec<String> {
             HEADS
                 .iter()
@@ -2757,8 +2776,8 @@ mod motion_parity {
                             slots.push((delim.to_string(), dq));
                         }
                         slots.push((name.to_string(), nq));
-                        for parts in expand(&slots) {
-                            out.push(format!("{base} {}", parts.join(" ")));
+                        for (parts, quoted) in expand(&slots) {
+                            out.push((format!("{base} {}", parts.join(" ")), quoted));
                         }
                     }
                 }
@@ -2773,8 +2792,8 @@ mod motion_parity {
                         slots.push((delim.to_string(), dq));
                     }
                     slots.push(("c".to_string(), false));
-                    for parts in expand(&slots) {
-                        out.push(format!("{base} {}", parts.join(" ")));
+                    for (parts, quoted) in expand(&slots) {
+                        out.push((format!("{base} {}", parts.join(" ")), quoted));
                     }
                 }
             }
@@ -2819,7 +2838,8 @@ mod motion_parity {
         for base in ["FETCH", "MOVE"] {
             for head in heads_of(base) {
                 for shape in shapes {
-                    out.push(format!("{head} {shape}").trim_end().to_string());
+                    let quoted = head.contains('"') || shape.contains('"');
+                    out.push((format!("{head} {shape}").trim_end().to_string(), quoted));
                 }
             }
         }
@@ -2852,13 +2872,14 @@ mod motion_parity {
                     format!("  {base} {b}"),
                     format!("/* k */ {base} {b}"),
                 ] {
-                    out.push(stmt);
+                    out.push((stmt, b.contains('"')));
                 }
             }
         }
         // E: コメントの中の `"`・`'` は引用ではない（字句解析でコメントは除去され、トークン列は
         // コメントの無い文と同じになる）。コメントは文頭・文頭語の後・名前の前・名前の後・末尾に置く。
-        // `U&"..."` は字句解析が受けない形（字句エラー）で、main と同じ結果のまま。
+        // 入れ子のブロックコメント・行コメント中の `'` も含む。`U&"..."` は字句解析が受けない形
+        // （字句エラー）で、main と同じ結果のまま。
         for base in ["FETCH", "MOVE"] {
             for b in [
                 "c",
@@ -2869,23 +2890,51 @@ mod motion_parity {
                 "10001 c",
                 "NEXT in",
             ] {
-                for c in ["\"", "'", "' \" '", "\"'"] {
-                    out.push(format!("{base} {b} /* {c} */"));
-                    out.push(format!("{base} /* {c} */ {b}"));
-                    out.push(format!("/* {c} */ {base} {b}"));
-                    out.push(format!("{base} {b} -- {c}\n"));
-                    out.push(format!("{base} {b} /* {c} */;"));
+                for c in ["\"", "'", "' \" '", "\"'", "/* \" */", "/* ' */"] {
+                    let mut v = vec![
+                        format!("{base} {b} /* {c} */"),
+                        format!("{base} /* {c} */ {b}"),
+                        format!("/* {c} */ {base} {b}"),
+                        format!("{base} {b} -- {c}\n"),
+                        format!("{base} {b} /* {c} */;"),
+                    ];
                     if let Some((pre, last)) = b.rsplit_once(' ') {
-                        out.push(format!("{base} {pre} /* {c} */ {last}"));
+                        v.push(format!("{base} {pre} /* {c} */ {last}"));
                     }
+                    out.extend(v.into_iter().map(|stmt| (stmt, false)));
                 }
             }
             for b in ["U&\"c\"", "NEXT U&\"c\"", "FROM U&\"c\"", "U&\"c\" FROM c"] {
-                out.push(format!("{base} {b}"));
+                out.push((format!("{base} {b}"), true));
             }
         }
+        // H: 手書きの期待ラベル付き（生成軸と独立。文字列リテラル・`E'..'`・`""`・入れ子コメントなど）。
+        for (stmt, quoted) in [
+            ("FETCH c /* \" */", false),
+            ("FETCH c -- \"\n", false),
+            ("FETCH c /* ' */", false),
+            ("FETCH c /* /* \" */ */", false),
+            ("FETCH c 'a\"b'", false),
+            ("FETCH c E'a\"b'", false),
+            ("MOVE c /* \" */", false),
+            ("MOVE NEXT c -- ' \"\n", false),
+            ("FETCH \"\" c", true),
+            ("FETCH NEXT \"c\"", true),
+            ("FETCH \"next\" c", true),
+            ("\"FETCH\" c", true),
+            ("FETCH c \"x\"", true),
+            ("FETCH c /* \" */ \"x\"", true),
+        ] {
+            out.push((stmt.to_string(), quoted));
+        }
         out.sort();
-        out.dedup();
+        // 同じ文が複数の軸から出ても、引用のラベルは一致する。
+        for pair in out.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                assert_eq!(pair[0].1, pair[1].1, "ラベルの不一致: {}", pair[0].0);
+            }
+        }
+        out.dedup_by(|a, b| a.0 == b.0);
         out
     }
 
@@ -2898,6 +2947,17 @@ mod motion_parity {
         }
     }
 
+    /// 生成時に決めた「引用付き識別子を入れたか」のラベル（文字列から再判定しない独立した基準）。
+    fn quoted_label(sql: &str) -> bool {
+        static LABELS: std::sync::OnceLock<std::collections::HashMap<String, bool>> =
+            std::sync::OnceLock::new();
+        *LABELS
+            .get_or_init(|| labeled_cases().into_iter().collect())
+            .get(sql)
+            .expect("生成した文")
+    }
+
+    /// 字句解析の判定（本番と同じ副経路）。生成時のラベルとの突き合わせに使う。
     /// 引用付き識別子から作られたトークンを含むか（コメント・文字列リテラル中の `"` は含まない）。
     fn has_quoted_identifier(sql: &str) -> bool {
         crate::sql::lexer::tokenize_with_params_quoted(sql)
@@ -2936,10 +2996,10 @@ mod motion_parity {
 
     /// 引用付き識別子を含まず、区切り語も無い `FETCH`／`MOVE` のトークン列に、名前の直前へ `FROM` を補った列
     /// （と、名前が引用なしの `IN` か）。省略形の「あるべき結果」を求めるための逆向きの基準。
-    fn omitted_twin(sql: &str, tokens: &[Token]) -> Option<(Vec<Token>, bool)> {
+    fn omitted_twin(quoted: bool, tokens: &[Token]) -> Option<(Vec<Token>, bool)> {
         let is_motion = matches!(tokens.first(), Some(Token::Ident(h))
             if h.eq_ignore_ascii_case("FETCH") || h.eq_ignore_ascii_case("MOVE"));
-        if !is_motion || has_quoted_identifier(sql) {
+        if !is_motion || quoted {
             return None;
         }
         let has_delimiter = tokens.iter().skip(1).any(|t| {
@@ -2955,6 +3015,17 @@ mod motion_parity {
         let mut twin = tokens.to_vec();
         twin.insert(end - 1, Token::Keyword(Keyword::From));
         Some((twin, name_is_in))
+    }
+
+    /// 字句解析が「引用付き識別子から作った」と判定するトークンの有無が、生成時に決めたラベルと
+    /// 全入力で一致する（コメント・文字列リテラル・`E'..'` 中の `"` は引用ではない）。
+    #[test]
+    fn lexer_quoted_identifier_detection_matches_generation_labels() {
+        for (sql, label) in labeled_cases() {
+            if lex(&sql).is_ok() {
+                assert_eq!(has_quoted_identifier(&sql), label, "{sql}");
+            }
+        }
     }
 
     #[test]
@@ -2977,7 +3048,7 @@ mod motion_parity {
             let changed = normalized != public;
             assert_eq!(changed, main != now, "挿入は省略形の受理と一致する: {sql}");
             if changed {
-                assert!(!has_quoted_identifier(&sql), "{sql}");
+                assert!(!quoted_label(&sql), "{sql}");
                 assert_eq!(main, "ERR 42601", "{sql}");
                 assert_eq!(normalized.len(), public.len() + 1, "{sql}");
                 let from_at = normalized
@@ -3021,7 +3092,7 @@ mod motion_parity {
             // 結果と必ず一致する。補った形が受理されるのに本実装が拒否してよいのは、名前が引用なしの
             // `IN` のとき（区切り語を省いた位置では `IN` は名前にならない）だけ。
             if let Ok(public) = lex(&sql) {
-                if let Some((twin, name_is_in)) = omitted_twin(&sql, &public) {
+                if let Some((twin, name_is_in)) = omitted_twin(quoted_label(&sql), &public) {
                     let want = outcome_of_tokens(&twin);
                     if want.starts_with("OK ") {
                         if now.starts_with("OK ") {
@@ -3043,7 +3114,7 @@ mod motion_parity {
                         || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
                 });
                 assert!(
-                    !has_quoted_identifier(&sql) && !has_delimiter,
+                    !quoted_label(&sql) && !has_delimiter,
                     "main との差は引用を含まず区切り語を省いた形に限る: {sql}"
                 );
                 assert_eq!(main, "ERR 42601", "{sql}");
