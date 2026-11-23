@@ -90,6 +90,10 @@ pub mod ddl_export;
 // TRIGGER のカタログ（TABLE-45・Issue #1722。設計記録: `docs/design/trigger-catalog.md`）。
 pub(crate) mod policy;
 pub(crate) mod trigger;
+// relation の「定義の版」（Issue #3581。設計記録: `docs/design/sql-cursor-with-hold.md` の D4）。
+// 読み取り側（持ち越しカーソルの再検査）は #3340 が結線するまで crate 内の呼び出し元がテストだけになる。
+#[allow(dead_code)]
+pub(crate) mod relation_revision;
 // ロール・メンバーシップ・ログイン名対応表と ACL のカタログ（SQL-39・SQL-40 のポインタ、Issue #1961。設計記録:
 // `docs/design/role-privilege-model.md`）。利用側のうち CREATE／DROP ROLE（#1962）は結線済みで、GRANT #1965・
 // 検査ゲート #1966 ほかが入るまでは crate 内の呼び出し元がテストと relation のライフサイクル掃除だけのため、dead_code を許可する。
@@ -2401,6 +2405,7 @@ fn drop_unique_index_constraint_in_txn(
     {
         let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
         catalog_table.insert(def.table.as_str(), encoded.as_slice())?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
     }
     write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(&def.table)))?;
     let required = required_key_index_names_in_txn(write_txn, &def.table)?;
@@ -2618,6 +2623,7 @@ fn rewrite_views_for_renamed_table_in_txn(
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, name.as_str())?;
         // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
         crate::storage::commit_log::note_ddl(write_txn, name);
     }
@@ -2767,6 +2773,7 @@ fn rewrite_views_for_renamed_column_in_txn(
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, name.as_str())?;
         // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
         crate::storage::commit_log::note_ddl(write_txn, name);
     }
@@ -2997,6 +3004,7 @@ fn rename_table_key_in_txn(
             table
                 .insert(child.name.as_str(), child_encoded.as_slice())
                 .map_err(CatalogError::from)?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, child.name.as_str())?;
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(write_txn, &child.name);
@@ -3024,7 +3032,9 @@ fn rename_table_key_in_txn(
         table
             .insert(new_table_name, encoded.as_slice())
             .map_err(CatalogError::from)?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, new_table_name)?;
         let removed = table.remove(table_name).map_err(CatalogError::from)?;
+        relation_revision::remove_relation_revision_in_txn(write_txn, table_name)?;
         if removed.is_none() {
             return Err(
                 CatalogError::CorruptSchema("table disappeared during rename".to_string()).into(),
@@ -3370,6 +3380,7 @@ fn alter_column_type_rewrite_expr_in_txn(
     table
         .insert(table_name, encoded.as_slice())
         .map_err(CatalogError::from)?;
+    relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
     Ok(schema)
 }
 
@@ -6571,6 +6582,7 @@ fn drop_view_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()
     if views_table.remove(name)?.is_none() {
         return Err(CatalogError::ViewNotFound(name.to_string()));
     }
+    relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
     // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
     drop(views_table);
     privilege::remove_relation_acl_in_txn(write_txn, name)?;
@@ -6605,6 +6617,7 @@ fn drop_foreign_key_in_txn(
         let encoded = encode_schema(&updated)?;
         let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
         catalog_table.insert(child_table, encoded.as_slice())?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, child_table)?;
     }
     let required = required_key_index_names_in_txn(write_txn, child_table)?;
     crate::key_index::prune_unneeded_indexes_in_txn(write_txn, child_table, &required)?;
@@ -13448,6 +13461,7 @@ pub(crate) fn write_schema_in_txn(
     let encoded = encode_schema(schema)?;
     let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
     catalog_table.insert(schema.name.as_str(), encoded.as_slice())?;
+    relation_revision::stamp_relation_revision_in_txn(write_txn, schema.name.as_str())?;
     Ok(())
 }
 
@@ -13809,6 +13823,7 @@ impl Storage {
         {
             let mut table = write_txn.open_table_logged(CATALOG_TABLE)?;
             table.insert(schema.name.as_str(), encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, schema.name.as_str())?;
         }
         // 予約された作成者を所有者として同じ txn に書く（Issue #2236。別 txn だと DROP・同名再作成と競合する）。
         privilege::owner::apply_pending_relation_owner_in_txn(write_txn, schema.name.as_str())?;
@@ -14082,6 +14097,8 @@ impl Storage {
             crate::storage::commit_log::note_ddl(write_txn, name);
             bump_table_generation_in_txn(write_txn, name)?;
         }
+        // 定義の版（Issue #3581）は版の表の存在確認を 1 回に束ねて全対象ぶんを消す。
+        relation_revision::remove_relation_revisions_in_txn(write_txn, existing.iter().copied())?;
         // 索引宣言（TASK-206・INDEX-7、Issue #908）は 1 回にまとめる（カタログ世代の bump も 1 回）。
         retain_index_defs_in_txn(write_txn, |def| !existing.contains(&def.table.as_str()))?;
         // 削除した表が所有する SEQUENCE（SERIAL 等）を同じ txn で道連れにする（TABLE-24・
@@ -14431,6 +14448,7 @@ impl Storage {
             schema.columns.push(column);
             let encoded = encode_schema(&schema)?;
             table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
             (old_schema, schema)
         };
         Ok(result)
@@ -14752,6 +14770,7 @@ impl Storage {
             // を含む全ての不変条件を検証する。ここでの追加検証は不要。
             let encoded = encode_schema_impl(&schema, !defer_live_check)?;
             table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
         // 削除した列を含む索引宣言（TASK-206・INDEX-7、Issue #908）も同一 txn で
         // 削除する（[`delete_indexes_referencing_column_in_txn`] 参照）。
@@ -14937,6 +14956,7 @@ impl Storage {
                 table
                     .insert(child.name.as_str(), child_encoded.as_slice())
                     .map_err(CatalogError::from)?;
+                relation_revision::stamp_relation_revision_in_txn(&write_txn, child.name.as_str())?;
             }
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
             crate::storage::commit_log::note_ddl(&write_txn, &child.name);
@@ -14973,6 +14993,7 @@ impl Storage {
             table
                 .insert(table_name, encoded.as_slice())
                 .map_err(CatalogError::from)?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         // 列の権限（ACL。全テナント分）も新しい列名へ移す（SQL-40・Issue #1961）。
         privilege::rename_column_acl_in_txn(&write_txn, table_name, old_name, new_name)?;
@@ -15221,6 +15242,7 @@ impl Storage {
             table
                 .insert(new_key, encoded.as_slice())
                 .map_err(CatalogError::from)?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, new_key)?;
         }
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -15356,6 +15378,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         // 永続一意索引（TABLE-16・TASK-204、Issue #1070）を無効化する。索引の
         // マーカーは列宣言のシグネチャを保持しており本来は自動で不一致検出
@@ -15482,6 +15505,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(table_name)))?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
@@ -15597,6 +15621,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
         Ok(AlterApply::Applied)
     }
@@ -15689,6 +15714,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
         Ok(AlterApply::Applied)
     }
@@ -15761,6 +15787,7 @@ impl Storage {
         catalog_table
             .insert(table_name, encoded.as_slice())
             .map_err(CatalogError::from)?;
+        relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         Ok(AlterApply::Applied)
     }
 
@@ -15903,6 +15930,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
         Ok(AlterApply::Applied)
     }
@@ -16060,6 +16088,7 @@ impl Storage {
             catalog_table
                 .insert(table_name, encoded.as_slice())
                 .map_err(CatalogError::from)?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, table_name);
@@ -16232,6 +16261,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, table_name);
@@ -16370,6 +16400,7 @@ impl Storage {
             let encoded = encode_schema(&updated)?;
             let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             catalog_table.insert(table_name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
         }
         // PRIMARY KEY 削除時は永続一意索引を無効化する（PK も UNIQUE も残らない場合
         // `enforce_unique_keys_in_txn` は即 return し、古い索引が残り続けるのを防ぐ。
@@ -16866,6 +16897,7 @@ impl Storage {
             table
                 .insert(table_name, encoded.as_slice())
                 .map_err(CatalogError::from)?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, table_name)?;
             final_schema = Some(schema.clone());
             if matches!(
                 plan,
@@ -17213,6 +17245,7 @@ impl Storage {
                 ));
             }
             views_table.insert(name, encoded)?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
             // 予約された作成者を所有者として同じ txn に書く（Issue #2236）。
@@ -17291,6 +17324,7 @@ impl Storage {
                 if views_table.remove(name)?.is_none() {
                     return Err(CatalogError::ViewNotFound(name.to_string()));
                 }
+                relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
                 // ビューの権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
                 drop(views_table);
                 privilege::remove_relation_acl_in_txn(write_txn, name)?;
@@ -17719,6 +17753,7 @@ impl Storage {
                 let encoded_schema = encode_schema(updated)?;
                 let mut catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
                 catalog_table.insert(def.table.as_str(), encoded_schema.as_slice())?;
+                relation_revision::stamp_relation_revision_in_txn(write_txn, def.table.as_str())?;
             }
             // GIN 相当索引（INDEX-8、Issue #2207）の初回構築。同じ write txn で全テナント・全可視性の
             // 既存行を 1 回だけ走査して抽出・上限検証・ポスティング書き込みを行う。上限超過は `54000`
@@ -18077,6 +18112,7 @@ impl Storage {
                 }
             }
             views_table.insert(name, encoded.as_slice())?;
+            relation_revision::stamp_relation_revision_in_txn(&write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(&write_txn, name);
             // 新規に作った（旧定義なし）ときだけ、予約された作成者を所有者として同じ txn に書く
