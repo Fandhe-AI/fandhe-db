@@ -423,6 +423,7 @@ pub(crate) fn precheck_create_table_in_txn(
 pub(crate) fn execute_create_table_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
+    prechecked: Option<TableSchema>,
     limits: &SchemaLimits,
 ) -> Result<CreateTableOutcome, SqlSurfaceError> {
     let internal = || SqlSurfaceError::Internal {
@@ -434,7 +435,12 @@ pub(crate) fn execute_create_table_in_txn(
     {
         return Ok(CreateTableOutcome {});
     }
-    let schema = precheck_create_table_in_txn(write_txn, validated, limits)?;
+    // 呼び出し元が事前検査（`precheck_create_table_in_txn`）で構築済みの表スキーマを渡したときは
+    // 再構築しない（ENUM 定義の取得・存在確認の走査を同じ文で二重にしない）。
+    let schema = match prechecked {
+        Some(schema) => schema,
+        None => precheck_create_table_in_txn(write_txn, validated, limits)?,
+    };
     match Storage::create_table_in_shared_txn(write_txn, &schema) {
         Err(CatalogError::TableAlreadyExists(_)) if validated.if_not_exists => {
             Ok(CreateTableOutcome {})

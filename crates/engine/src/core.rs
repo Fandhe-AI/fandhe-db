@@ -7154,6 +7154,8 @@ impl EngineCore {
     ) -> Result<Option<PathSnap<'t>>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
             || !crate::sql::allowlist::is_create_table_statement(&prepared.tokens)
+            // `CREATE TABLE AS` は内側の SELECT の解決を確定済みカタログに保つ（ENUM 解決の方針と揃える）。
+            || crate::sql::allowlist::is_create_table_as_statement(&prepared.tokens)
         {
             return Ok(None);
         }

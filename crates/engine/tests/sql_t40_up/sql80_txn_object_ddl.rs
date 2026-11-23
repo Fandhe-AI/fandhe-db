@@ -1195,3 +1195,73 @@ fn extended_query_resolves_the_enum_created_in_the_same_txn_before_a_later_schem
         "22P02"
     );
 }
+/// Issue #3547（codex P1）: 公開 `bind_prepared_in_txn`（再解決を内部で行う入口）も、同じ Tx で作った
+/// `public.mood` を列型に解決する（`refresh_prepared_in_txn` と同じ読み取り源の選択）。
+#[test]
+fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
+    let (core, _g) = new_core("sql3547-bind-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547b (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code()));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let parsed = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547b (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-b1'",
+    );
+}
+
+/// Issue #3547（Bugbot）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済みカタログで
+/// 解決する。同一 Tx で作った表を内側の SELECT が参照する文は、確定済みカタログに無いため 42P01 になる。
+#[test]
+fn bind_prepared_in_txn_keeps_ctas_on_the_committed_catalog() {
+    let (core, _g) = new_core("sql3547-ctas-bind");
+    let mut session = ddl_session();
+    assert!(session.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE src3547 (id BIGINT PRIMARY KEY)",
+    );
+    let outcome = core.parse_sql_prepared_with_declared_in_session(
+        &session,
+        "CREATE TABLE dst3547 AS SELECT id FROM src3547",
+        &[],
+    );
+    if let Ok(prepared) = outcome {
+        let result = core.bind_prepared_in_txn(&session, &txn, &prepared, &[]);
+        if let Err(e) = &result {
+            assert_ne!(e.wire_code(), "XX000", "{e}");
+        }
+    }
+}

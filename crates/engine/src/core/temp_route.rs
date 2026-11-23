@@ -1007,7 +1007,7 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_session_snap(session, prepared, values, None, true)
+        self.bind_prepared_in_session_snap(session, prepared, values, None, None, true)
     }
 
     /// [`Self::bind_prepared_in_session`] の明示トランザクション対応版（拡張クエリの Bind。Issue #2403）。
@@ -1054,7 +1054,16 @@ impl EngineCore {
         } else {
             None
         };
-        self.bind_prepared_in_session_snap(session, prepared, values, read_snap, refresh)
+        // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める読み取り源（`refresh_prepared_in_txn` と同じ選択。
+        // 公開 Bind API 経由でも wire の Bind と同じ名前解決にする。Issue #3547）。
+        let writer_src = if refresh {
+            Self::writer_path_src(txn, prepared)?
+        } else {
+            None
+        };
+        self.bind_prepared_in_session_snap(
+            session, prepared, values, read_snap, writer_src, refresh,
+        )
     }
 
     /// portal の Execute 直前の読み取り権限の再検査（SQL-40・Issue #1967）。拡張クエリの Execute が、
@@ -1315,6 +1324,7 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         read_snap: Option<&redb::ReadTransaction>,
+        writer_src: Option<super::PathSnap<'_>>,
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         let temp = session.temp_tables();
@@ -1370,11 +1380,11 @@ impl EngineCore {
                 // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
                 // 解決し直す（権限判定と同じ読み取り元。Issue #3561）。
                 let refreshed = if refresh {
-                    self.refresh_prepared_snap(
-                        session,
-                        prepared,
-                        Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap),
-                    )?
+                    let path_src = writer_src.or_else(|| {
+                        Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap)
+                            .map(super::PathSnap::Read)
+                    });
+                    self.refresh_prepared_src(session, prepared, path_src)?
                 } else {
                     None
                 };
