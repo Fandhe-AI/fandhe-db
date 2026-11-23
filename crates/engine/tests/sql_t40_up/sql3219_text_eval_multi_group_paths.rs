@@ -360,22 +360,46 @@ fn sql3219_multi_group_queries_match_btreemap_oracle_bitwise() {
     // 温めないため、下のクエリごとの初回検索は必ず索引の新規構築（miss）を伴う。
     let (_gm, meta_core) = open("sql3219-multi-meta", &[("docs", ALICE, false)]);
     let single = fingerprint(&run(&meta_core, "alice", &sql_hybrid("docs", "alpha"))).0;
+    let syntaxes: [(&str, fn(&str, &str) -> String); 2] =
+        [("HYBRID", sql_hybrid), ("hybrid_rrf", sql_rrf)];
     let mut guards = Vec::new();
     for (i, q) in QUERIES.iter().enumerate() {
-        // クエリごとに DB と `EngineCore` を作り直し、キャッシュが空の状態から始める。
-        let (g, core) = open(&format!("sql3219-multi-{i}"), &[("docs", ALICE, false)]);
+        let (expect, _) = oracle(ALICE, q);
+        let mut fps = Vec::new();
+        for (name, make_sql) in syntaxes {
+            // 構文ごとに DB と `EngineCore` を作り直し、キャッシュが空の状態から同じ検索を 2 回流す。
+            let label = format!("sql3219-multi-{i}-{name}");
+            let (g, core) = open(&label, &[("docs", ALICE, false)]);
+            guards.push(g);
+            let sql = make_sql("docs", q);
+            let before = core.sparse_index_cache_stats();
+            let cold = run(&core, "alice", &sql);
+            let mid = core.sparse_index_cache_stats();
+            assert_eq!(
+                mid.misses - before.misses,
+                1,
+                "{name} builds the index: {q}"
+            );
+            assert_eq!(mid.hits - before.hits, 0, "{name} first run is a miss: {q}");
+            let hot = run(&core, "alice", &sql);
+            let after = core.sparse_index_cache_stats();
+            assert_eq!(after.misses, mid.misses, "{name} must not rebuild: {q}");
+            assert_eq!(after.hits - mid.hits, 1, "{name} second run hits: {q}");
+            assert_eq!(observed(&cold), expect, "{name} cold: {q}");
+            assert_eq!(observed(&hot), expect, "{name} hot: {q}");
+            let fp = fingerprint(&cold);
+            assert_eq!(fingerprint(&hot), fp, "{name} cold vs hot: {q}");
+            assert_eq!(fp.0, single, "{name} column meta differs: {q}");
+            fps.push(fp);
+        }
+        assert_eq!(fps[0], fps[1], "HYBRID vs hybrid_rrf: {q}");
+        // 同一 DB での従来の比較（両構文がオラクルと一致）も維持する。
+        let (g, core) = open(
+            &format!("sql3219-multi-{i}-both"),
+            &[("docs", ALICE, false)],
+        );
         guards.push(g);
-        let cold = fingerprint(&run(&core, "alice", &sql_hybrid("docs", q)));
-        let after_cold = core.sparse_index_cache_stats();
-        assert_eq!(after_cold.misses, 1, "first run builds the index: {q}");
-        assert_eq!(after_cold.hits, 0, "first run must not hit the cache: {q}");
-        let fp = assert_matches_oracle(&core, "docs", ALICE, q);
-        assert_eq!(fp.0, single, "column meta differs: {q}");
-        // 初回（索引の新規構築）の結果とオラクル一致後（キャッシュ命中）の結果が同一。
-        assert_eq!(cold, fp, "cold run differs from cached run: {q}");
-        let after = core.sparse_index_cache_stats();
-        assert_eq!(after.misses, 1, "no rebuild after the first run: {q}");
-        assert!(after.hits >= 1, "later runs hit the cache: {q}");
+        assert_eq!(assert_matches_oracle(&core, "docs", ALICE, q), fps[0]);
     }
     // 前提アサーション: 3 グループ全部に当たる文書と、acc／run 両方の末尾のアームが存在する。
     let (_, g3) = oracle(ALICE, "alpha or beta or gamma");
