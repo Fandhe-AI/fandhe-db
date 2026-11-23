@@ -862,7 +862,8 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     /// 未修飾の関係名を、発火元・呼び出し元から引き継いだ `search_path` で内部キーへ書き換える。埋め込み SQL の
     /// 解析入口（`EngineCore::parse_tokens_gated`）と同じ解決（`EngineCore::with_search_path_lookup`）を通し、
     /// 変数と列の衝突判定・`%TYPE`・`%ROWTYPE` の表の解決を実行される文の解決先にそろえる（Issue #3546）。
-    /// 既定の path（テナント SCHEMA を含まず `public` も隠れない）では何もしない。
+    /// 既定の path（テナント SCHEMA を含まず `public` も隠れない）では何もしない。`public` が隠れた path では
+    /// 参照ゲート（`check_unqualified_refs`）も通す。
     fn resolve_search_path_names(&self, tokens: &mut [Token]) -> Result<(), SqlSurfaceError> {
         let session: &SessionState = &*self.session;
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
@@ -876,6 +877,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             |lookup| crate::sql::search_path::resolve_path_refs(session, tokens, &[], lookup),
         )?;
         crate::sql::search_path::apply_rewrites(tokens, resolution.rewrites);
+        // 埋め込み SQL の解析入口（`parse_tokens_gated_core`）と同じ参照ゲート。`public` が隠れた path で
+        // どの要素にも無い未修飾名を、`public` の表として読まず `42P01` にそろえる。
+        crate::sql::search_path::check_unqualified_refs(session, tokens, &[])?;
         Ok(())
     }
 
