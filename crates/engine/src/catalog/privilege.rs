@@ -1028,6 +1028,16 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         "materialized view base relations mismatch".to_string(),
                     ));
                 }
+                // matview の依存先は登録時に全て実在が必須。欠落した依存先は `Missing` で指紋に載り再照合でも同じ値に
+                // なって不整合を検出できないため、初回取得時点で破損として拒否する（fail-closed）。宣言後に依存先が
+                // 消えた場合は、記録済みの定義バイト列が `Missing` と食い違い、再照合でカーソルを閉じる判定になる。
+                for rel in &body_relations {
+                    if !relation_exists_in_txn(src, rel)? {
+                        return Err(CatalogError::CorruptSchema(
+                            "materialized view base relation missing".to_string(),
+                        ));
+                    }
+                }
                 // 集合一致を確認済みの本文由来の依存先を一度だけ積む（一覧との二重投入を避ける）。
                 queue.extend(body_relations);
             }

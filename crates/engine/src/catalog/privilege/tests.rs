@@ -1065,6 +1065,19 @@ fn held_cursor_closure_rejects_extra_base_relation_not_in_body() {
     assert!(portal(&s, &["mv_extra"]).is_ok());
 }
 
+/// 依存先が存在しない matview は `CorruptSchema`（`Missing` の指紋を成功として返さない。レビュー指摘）。
+#[test]
+fn held_cursor_closure_rejects_missing_base_relation() {
+    let (_g, s) = open("priv-held-missing");
+    mk_table(&s, "t1");
+    mk_matview_with_body(&s, "mv_gone", &["t_gone"], "SELECT a FROM t_gone");
+    assert!(matches!(
+        held(&s, &["mv_gone"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_gone"]).is_ok());
+}
+
 /// 構文として読めない保存本文の matview は `CorruptSchema`（参照名を抽出できても指紋を作らない）。
 #[test]
 fn held_cursor_closure_rejects_syntactically_invalid_matview_body() {
