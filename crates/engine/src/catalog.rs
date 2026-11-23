@@ -16986,15 +16986,39 @@ impl Storage {
     /// 共有 write txn（明示・暗黙 Tx）から ENUM 型を引く（Issue #3547・SQL-80）。Tx 内 `CREATE TABLE` の
     /// 列型解決が、同じ Tx で作った型・`DROP` した型を確定済みカタログ越しに見誤らないために使う。
     /// 検証順・エラー型は [`Self::get_enum_type`] と同じ（キー検証 → 引き）。
+    ///
+    /// 内部表の存在確認（`list_tables` の走査）は呼び出し側の 1 文ごとの共有キャッシュ `table_exists`
+    /// （未確認は `None`）で 1 回に抑える。副作用なしの参照のため、`open_table_logged` は使わない
+    /// （内部表が未作成だと空表を作り、ENUM 未使用 DB の Tx 内 `CREATE TABLE` でも COMMIT で永続化されるため）。
     pub(crate) fn get_enum_type_in_shared_txn(
         write_txn: &redb::WriteTransaction,
+        table_exists: &std::cell::Cell<Option<bool>>,
         name: &str,
     ) -> Result<Arc<EnumTypeDef>> {
+        use redb::TableHandle;
         validate_relation_key(name)?;
-        // 副作用なしの参照（ReadSource 経由）。`open_table_logged` は内部表が未作成だと空表を作り、
-        // ENUM 未使用 DB の Tx 内 `CREATE TABLE` でも COMMIT で永続化されてしまうため使わない。
-        // 内部表の列挙が増えるため、既存の書き込み用リゾルバ（`get_enum_type_in_write_txn`）とは分けている。
-        get_enum_type_in_read_txn(write_txn, name)
+        let exists = match table_exists.get() {
+            Some(v) => v,
+            None => {
+                let v = write_txn
+                    .list_tables()
+                    .map_err(redb::TableError::Storage)?
+                    .any(|handle| handle.name() == ENUM_TYPES_TABLE.name());
+                table_exists.set(Some(v));
+                v
+            }
+        };
+        if !exists {
+            return Err(CatalogError::TypeNotFound(name.to_string()));
+        }
+        // 許可（clippy::disallowed_methods）: 存在確認済みのため表は作られず、戻り値は読み取り専用の
+        // ハンドルとしてここで閉じる（読み取り用の open は変更ログの捕捉対象外）。
+        #[allow(clippy::disallowed_methods)]
+        let table = redb::WriteTransaction::open_table(write_txn, ENUM_TYPES_TABLE)?;
+        let guard = table
+            .get(name)?
+            .ok_or_else(|| CatalogError::TypeNotFound(name.to_string()))?;
+        Ok(Arc::new(decode_enum_type_def(name, guard.value())?))
     }
 
     /// `ALTER TYPE <name> ADD VALUE '<label>'` 相当（TABLE-14・TASK-198）。既存

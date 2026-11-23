@@ -1093,3 +1093,49 @@ fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
     );
     rollback(&core, &mut session, &mut txn);
 }
+
+/// Issue #3547（codex P1）: `search_path = public, s` で `s.mood` が確定済みでも、同じ Tx で作った
+/// `public.mood` を列型に使える。型の存在確認を確定済みカタログで引くと未確定の `public.mood` を見落とし、
+/// `s.mood` へ書き換わってスキーマ境界をまたぐ依存（`42501`）になる。
+#[test]
+fn unqualified_type_resolves_to_the_enum_created_in_the_same_txn_before_a_later_schema() {
+    let (core, _g) = new_core("sql3547-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE public.t3547 (id BIGINT PRIMARY KEY, m mood)",
+    );
+    commit(&core, &mut session, &mut txn);
+    // 列型は public.mood（語彙 'b'）。s.mood（語彙 'a'）ではない。
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547 (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-p1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t3547 (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3547-p2'"
+        ),
+        "22P02"
+    );
+}

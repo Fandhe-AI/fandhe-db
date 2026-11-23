@@ -132,7 +132,11 @@ pub(crate) fn build_table_schema(
 #[derive(Clone, Copy)]
 pub(crate) enum EnumTypeSource<'a> {
     Committed(&'a Storage),
-    WriteTxn(&'a redb::WriteTransaction),
+    /// 共有 write txn と、1 文内で共有する「ENUM 型の内部表が在るか」のキャッシュ（走査を 1 回にする）。
+    WriteTxn(
+        &'a redb::WriteTransaction,
+        &'a std::cell::Cell<Option<bool>>,
+    ),
 }
 
 impl EnumTypeSource<'_> {
@@ -140,7 +144,9 @@ impl EnumTypeSource<'_> {
     fn get(&self, name: &str) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, CatalogError> {
         match self {
             Self::Committed(storage) => storage.get_enum_type(name),
-            Self::WriteTxn(write_txn) => Storage::get_enum_type_in_shared_txn(write_txn, name),
+            Self::WriteTxn(write_txn, exists) => {
+                Storage::get_enum_type_in_shared_txn(write_txn, exists, name)
+            }
         }
     }
 }
@@ -395,8 +401,12 @@ pub(crate) fn precheck_create_table_in_txn(
 ) -> Result<TableSchema, SqlSurfaceError> {
     crate::sql::schema_dependency::check_create_table(validated)?;
     // ENUM 型は共有 write txn から解決する（同じ Tx で作った型を使える。Issue #3547）。
-    let schema =
-        build_table_schema_with(Some(EnumTypeSource::WriteTxn(write_txn)), validated, limits)?;
+    let enum_table_exists = std::cell::Cell::new(None);
+    let schema = build_table_schema_with(
+        Some(EnumTypeSource::WriteTxn(write_txn, &enum_table_exists)),
+        validated,
+        limits,
+    )?;
     if !implicit_sequences_in_column_order(&schema, validated)?.is_empty() {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "SERIAL and IDENTITY columns are not supported in CREATE TABLE inside a transaction block",

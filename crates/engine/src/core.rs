@@ -3278,6 +3278,24 @@ pub struct PreparedSql {
     path_stamp: Option<PreparedPathStamp>,
 }
 
+/// `search_path` 解決の読み取り源（Issue #3547）。確定済み・`BEGIN` 時点のスナップショットか、
+/// 同じ Tx の未 commit 変更（`CREATE TYPE`・`CREATE SCHEMA` 等）を含む共有 write txn。
+#[derive(Clone, Copy)]
+pub(crate) enum PathSnap<'a> {
+    Read(&'a redb::ReadTransaction),
+    Writer(&'a redb::WriteTransaction),
+}
+
+impl<'a> PathSnap<'a> {
+    /// 確定済み側のスナップショット（`Writer` は `None`）。
+    fn as_read(self) -> Option<&'a redb::ReadTransaction> {
+        match self {
+            Self::Read(r) => Some(r),
+            Self::Writer(_) => None,
+        }
+    }
+}
+
 /// 準備済み文に刻む `search_path` の解決情報（Issue #3197）。[`EngineCore::refresh_prepared_in_txn`] が
 /// 使う。保持量は SQL テキストとトークン列 1 組分で、wire 層の文あたり・セッションあたりの上限が抑える。
 #[derive(Debug, Clone)]
@@ -6672,8 +6690,11 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         tenant: &str,
         resolver: Option<crate::sql::relation_name::SchemaResolver<'_>>,
-        read_snap: Option<&redb::ReadTransaction>,
+        path_src: Option<PathSnap<'_>>,
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
+        // 以降の検証・ビュー展開は確定済み側の読み取り源だけを使い、共有 write txn は未修飾名の解決（型・SCHEMA の
+        // 存在判定）にだけ使う（Issue #3547）。
+        let read_snap = path_src.and_then(PathSnap::as_read);
         // Issue #2125: 構文解析中の定数式評価（INSERT VALUES・列 DEFAULT の `ts_headline` 畳み込み）にも
         // 設定済みの上限を効かせる（束縛区間より前に評価されるため、ここで張らないとハード上限に戻る）。
         let _bind_limits_scope = self.sparsevec_limits_scope();
@@ -6683,7 +6704,7 @@ impl EngineCore {
         // 作らない）。読み取り以外の文は書き換えず検出だけ行い、解決される参照があれば解析の後で `0A000`。
         let mut tokens = tokens;
         let path_gate =
-            self.resolve_search_path_for_statement(&mut tokens, session, tenant, read_snap)?;
+            self.resolve_search_path_for_statement(&mut tokens, session, tenant, path_src)?;
         let gate_tokens = session.object_privileges_enforced().then(|| tokens.clone());
         // parse 中に実在を確認した relation 名の記録先。ACL 照会の時点で見つからない名前を、解析後に
         // DROP された参照先として権限ゲートが拒否する根拠になる（通常 SQL でも省略しない）。
@@ -6735,42 +6756,77 @@ impl EngineCore {
             &crate::sql::search_path::PathLookup<'_>,
         ) -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
+        self.with_search_path_lookup_src(tenant, session, read_snap.map(PathSnap::Read), f)
+    }
+
+    /// [`Self::with_search_path_lookup`] の読み取り源指定版（Issue #3547）。`src` が `Writer` なら存在判定・
+    /// SCHEMA の ID・USAGE のすべてを共有 write txn（同じ Tx で作った型・SCHEMA 変更を含む）から引く。
+    pub(crate) fn with_search_path_lookup_src<T>(
+        &self,
+        tenant: &str,
+        session: &crate::sql::mode::SessionState,
+        src: Option<PathSnap<'_>>,
+        f: impl FnOnce(
+            &crate::sql::search_path::PathLookup<'_>,
+        ) -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
+    ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::search_path::NameKind;
         let lazy: std::cell::RefCell<Option<redb::ReadTransaction>> = std::cell::RefCell::new(None);
-        // 存在判定・SCHEMA の ID・USAGE の 3 つとも同じ読み取り源（`read_snap`、無ければ文ごとの lazy txn）で
+        // 存在判定・SCHEMA の ID・USAGE の 3 つとも同じ読み取り源（`src`、無ければ文ごとの lazy txn）で
         // 引く。混在させると BEGIN 後の RENAME・DROP SCHEMA・REVOKE で SCHEMA を飛ばし public の別表を返す。
         let with_snap =
             |op: &dyn Fn(
-                &redb::ReadTransaction,
+                PathSnap<'_>,
             )
                 -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError>|
              -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError> {
-                if let Some(snap) = read_snap {
-                    return op(snap);
+                if let Some(src) = src {
+                    return op(src);
                 }
                 let mut slot = lazy.borrow_mut();
                 if slot.is_none() {
                     *slot = Some(self.begin_read_txn()?);
                 }
                 match slot.as_ref() {
-                    Some(snap) => op(snap),
+                    Some(snap) => op(PathSnap::Read(snap)),
                     None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                         detail: "search_path lookup snapshot unavailable".to_string(),
                     }),
                 }
             };
+        fn sid<R: crate::storage::read_source::ReadSource>(
+            r: &R,
+            tenant: &str,
+            name: &str,
+        ) -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError> {
+            crate::catalog::namespace::schema_id_in_txn(r, tenant, name)
+                .map_err(crate::catalog::table_lookup_error)
+        }
+        fn usage<R: crate::storage::read_source::ReadSource>(
+            r: &R,
+            session: &crate::sql::mode::SessionState,
+            tenant: &str,
+            id: u64,
+        ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+            crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                crate::catalog::privilege::schema_privileges_in_txn(r, tenant, id, &[role])
+                    .map_err(crate::catalog::table_lookup_error)
+            })
+        }
         let schema_id = |name: &str| {
             with_snap(&|snap| {
-                let Some(id) = crate::catalog::namespace::schema_id_in_txn(snap, tenant, name)
-                    .map_err(crate::catalog::table_lookup_error)?
-                else {
+                let id = match snap {
+                    PathSnap::Read(r) => sid(r, tenant, name)?,
+                    PathSnap::Writer(w) => sid(w, tenant, name)?,
+                };
+                let Some(id) = id else {
                     return Ok(None);
                 };
-                let usage = crate::sql::schema_privilege::check_schema_usage(session, &|role| {
-                    crate::catalog::privilege::schema_privileges_in_txn(snap, tenant, id, &[role])
-                        .map_err(crate::catalog::table_lookup_error)
-                });
-                match usage {
+                let verdict = match snap {
+                    PathSnap::Read(r) => usage(r, session, tenant, id),
+                    PathSnap::Writer(w) => usage(w, session, tenant, id),
+                };
+                match verdict {
                     Ok(()) => Ok(Some(id)),
                     Err(crate::sql::allowlist::SqlSurfaceError::InsufficientPrivilege) => Ok(None),
                     Err(e) => Err(e),
@@ -6781,34 +6837,49 @@ impl EngineCore {
         // `None`（権限の有無が存在オラクルにならない。設計記録 K4）。
         let creation_schema_id = |name: &str| {
             with_snap(&|snap| {
-                let Some(id) = crate::catalog::namespace::schema_id_in_txn(snap, tenant, name)
-                    .map_err(crate::catalog::table_lookup_error)?
-                else {
+                let id = match snap {
+                    PathSnap::Read(r) => sid(r, tenant, name)?,
+                    PathSnap::Writer(w) => sid(w, tenant, name)?,
+                };
+                let Some(id) = id else {
                     return Ok(None);
                 };
-                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
-                    crate::catalog::privilege::schema_privileges_in_txn(snap, tenant, id, &[role])
-                        .map_err(crate::catalog::table_lookup_error)
-                })?;
+                match snap {
+                    PathSnap::Read(r) => usage(r, session, tenant, id)?,
+                    PathSnap::Writer(w) => usage(w, session, tenant, id)?,
+                }
                 Ok(Some(id))
             })
         };
-        let exists = |key: &str, kind: NameKind| {
-            let probe = |src: &redb::ReadTransaction| match kind {
+        fn probe<R: crate::storage::read_source::ReadSource>(
+            src: &R,
+            key: &str,
+            kind: NameKind,
+        ) -> Result<bool, crate::catalog::CatalogError> {
+            match kind {
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),
                 NameKind::Sequence => crate::catalog::sequence::sequence_exists_in(src, key),
                 NameKind::Type => crate::catalog::enum_type_exists_in(src, key),
+            }
+        }
+        let exists = |key: &str, kind: NameKind| {
+            let run = |snap: PathSnap<'_>| {
+                match snap {
+                    PathSnap::Read(r) => probe(r, key, kind),
+                    PathSnap::Writer(w) => probe(w, key, kind),
+                }
+                .map_err(crate::catalog::table_lookup_error)
             };
-            if let Some(snap) = read_snap {
-                return probe(snap).map_err(crate::catalog::table_lookup_error);
+            if let Some(src) = src {
+                return run(src);
             }
             let mut slot = lazy.borrow_mut();
             if slot.is_none() {
                 *slot = Some(self.begin_read_txn()?);
             }
             match slot.as_ref() {
-                Some(snap) => probe(snap).map_err(crate::catalog::table_lookup_error),
+                Some(snap) => run(PathSnap::Read(snap)),
                 None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                     detail: "search_path lookup snapshot unavailable".to_string(),
                 }),
@@ -6829,12 +6900,12 @@ impl EngineCore {
         tokens: &mut [crate::sql::lexer::Token],
         session: &crate::sql::mode::SessionState,
         tenant: &str,
-        read_snap: Option<&redb::ReadTransaction>,
+        path_src: Option<PathSnap<'_>>,
     ) -> Result<PathGate, crate::sql::allowlist::SqlSurfaceError> {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
             return Ok(PathGate::default());
         }
-        let resolution = self.with_search_path_lookup(tenant, session, read_snap, |lookup| {
+        let resolution = self.with_search_path_lookup_src(tenant, session, path_src, |lookup| {
             crate::sql::search_path::resolve_statement_refs(session, tokens, &[], lookup)
         })?;
         let gate = PathGate {
@@ -11197,23 +11268,26 @@ impl EngineCore {
                 let resolver = self.schema_resolver_for(ctx, session);
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
                 // `BEGIN` 時点のスナップショットのカタログで行う（Issue #2403）。
-                let read_snap = if txn.status()
-                    == crate::sql::transaction::TransactionStatus::InTransaction
-                {
-                    match txn.read_source()? {
-                        crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                self.parse_tokens_gated(
-                    tokens,
-                    session,
-                    ctx.tenant_id(),
-                    Some(&resolver),
-                    read_snap,
-                )
+                // 共有 write txn に未 commit の変更がある間（DDL 後など）は、未修飾名の型・SCHEMA の存在判定も
+                // そこから引く（同じ Tx で作った型を見落として別 SCHEMA の同名型へ書き換えない。Issue #3547）。
+                let path_src =
+                    if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
+                        match txn.read_source()? {
+                            crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => {
+                                Some(PathSnap::Read(snap))
+                            }
+                            // 影響範囲を `CREATE TABLE` に絞る（GRANT・ポリシー等の名前解決は従来どおり確定済みカタログ）。
+                            crate::sql::transaction::TxnReadSource::Writer(w)
+                                if crate::sql::allowlist::is_create_table_statement(&tokens) =>
+                            {
+                                Some(PathSnap::Writer(w))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                self.parse_tokens_gated(tokens, session, ctx.tenant_id(), Some(&resolver), path_src)
             })();
             match parsed {
                 Ok(parsed) => parsed,
