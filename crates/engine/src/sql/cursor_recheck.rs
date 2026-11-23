@@ -297,6 +297,17 @@ fn table_defs_in_txn<R: ReadSource>(
     Ok((out, total))
 }
 
+/// 可視性の指紋と読み取りの適用判定に渡す判定主体。宣言時（[`capture_premise_in_txn`]）と再検査
+/// （[`recheck_in_txn`]）が必ずこの関数を通す唯一の取得点。
+///
+/// 前提（結線条件）: 現状 `PolicyActor::from_session` は `bypass_rls` を常に `false`（利用者ポリシーを適用する側）
+/// にし、読み取り側の判定も同じ値を使う。`BYPASSRLS` のロール属性が読み取りの判定に効くようになる際は、
+/// 読み取り判定とこの関数が同じ読み取り源（`src`）から実属性を取得する処理を共有しなければならない。
+/// 再検査だけ固定値のままだと、属性の剥奪の前後で指紋が同じになり検知できない。
+fn visibility_actor(session: &SessionState) -> PolicyActor {
+    PolicyActor::from_session(session)
+}
+
 /// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
 /// 唯一の計算点。判定は `policy_applicability::decide` を通し、所有者の扱いは暫定で常に非所有者（`policies_apply` と同じ）。
 fn visibility_in_txn<R: ReadSource>(
@@ -384,7 +395,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     }
     let (table_defs, used_bytes) = table_defs_in_txn(src, &identities)?;
     let schema_ids = schema_ids_of(&roots);
-    let actor = PolicyActor::from_session(session);
+    let actor = visibility_actor(session);
     let visibility = visibility_in_txn(src, tenant, &actor, &identities, used_bytes)?;
     let retained_bytes = estimate_retained_bytes(
         tenant,
@@ -501,7 +512,7 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
         }
     })?;
     // 4. 可視性の指紋。
-    let actor = PolicyActor::from_session(session);
+    let actor = visibility_actor(session);
     let visibility = visibility_in_txn(src, &premise.tenant, &actor, &now, used_bytes)
         .map_err(|_| PremiseChanged)?;
     if visibility != premise.visibility {

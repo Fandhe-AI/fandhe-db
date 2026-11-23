@@ -70,12 +70,21 @@ fn put_role(storage: &Storage, id: u64, name: &str) {
 }
 
 fn grant(storage: &Storage, tenant: &str, relation: &str, privileges: u16) {
+    grant_in(storage, tenant, ROLE, relation, privileges);
+}
+
+/// 付与先 ID（`PUBLIC_GRANTEE_ID` を含む）を指定して ACL を書く。
+fn grant_to(storage: &Storage, grantee: u64, relation: &str, privileges: u16) {
+    grant_in(storage, TENANT, grantee, relation, privileges);
+}
+
+fn grant_in(storage: &Storage, tenant: &str, grantee: u64, relation: &str, privileges: u16) {
     let txn = storage.begin_write_txn().expect("begin write");
     upsert_acl_in_txn(
         &txn,
         tenant,
         &PrivilegeObject::Table(relation.to_string()),
-        ROLE,
+        grantee,
         GRANTOR,
         privileges,
         0,
@@ -543,7 +552,12 @@ fn invalidated_errors_are_fixed_and_close_the_cursor() {
 fn dropped_bound_role_is_privilege_lost() {
     let f = fixture("droprole");
     let s = session();
-    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant_to(
+        &f.storage,
+        crate::catalog::privilege::PUBLIC_GRANTEE_ID,
+        "v",
+        PRIV_SELECT,
+    );
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     assert_eq!(
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
@@ -555,6 +569,57 @@ fn dropped_bound_role_is_privilege_lost() {
     assert_eq!(
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
         "42501"
+    );
+}
+
+/// 行セキュリティが有効なまま、`SELECT` ポリシーの `USING` だけが変わると可視性の指紋が変わり `55000` で閉じる。
+#[test]
+fn select_policy_using_change_is_premise_changed() {
+    use crate::catalog::policy::{PolicyCommand, PolicyDef, PolicyExprs, PolicyRole};
+    let f = fixture("policy-using");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    f.storage
+        .alter_table_row_security(
+            TENANT,
+            "t",
+            crate::catalog::row_security::RowSecurityAction::Enable,
+        )
+        .expect("enable rls");
+    let def = PolicyDef {
+        id: 0,
+        name: "p".to_string(),
+        permissive: true,
+        command: PolicyCommand::Select,
+        roles: vec![PolicyRole::Public],
+        using_sql: None,
+        check_sql: None,
+        referenced_columns: Vec::new(),
+    };
+    f.storage
+        .create_policy::<CatalogError, _>(TENANT, "t", &def, |_| {
+            Ok(PolicyExprs {
+                using_sql: Some("true".to_string()),
+                check_sql: None,
+                referenced_columns: Vec::new(),
+            })
+        })
+        .expect("create policy");
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .alter_policy::<CatalogError, _>(TENANT, "t", "p", |_, cur| {
+            let mut next = cur.clone();
+            next.using_sql = Some("false".to_string());
+            Ok(next)
+        })
+        .expect("alter policy");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
     );
 }
 
