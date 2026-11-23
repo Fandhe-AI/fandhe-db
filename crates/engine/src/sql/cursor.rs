@@ -434,6 +434,11 @@ fn parse_motion_tokens(
     let (rest, explicit) = match rest.split_first() {
         Some((Token::Keyword(Keyword::From), tail)) => (tail, true),
         Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => (tail, true),
+        // 引用付きの `"in"` は、名前が後続するときだけ区切り語（従来構文の互換維持）。
+        // 末尾にあるときは名前として読む。
+        Some((Token::QuotedNull(w), tail)) if w.eq_ignore_ascii_case("IN") && !tail.is_empty() => {
+            (tail, true)
+        }
         _ => (rest, false),
     };
     let (name_token, rest) = rest.split_first().ok_or_else(|| {
@@ -481,6 +486,15 @@ fn at_name_or_from_in(rest: &[Token]) -> bool {
         Some(Token::Ident(w)) => !w.eq_ignore_ascii_case("ALL"),
         _ => at_from_or_in(rest),
     }
+}
+
+/// トークン列に区切り語（`FROM`・引用なしの `IN`）が含まれるか。引用付きの向き語・`ALL` を
+/// 従来構文（区切り語を伴う形）として読むかの判定に使う（Issue #3556）。
+fn contains_delimiter(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(t, Token::Keyword(Keyword::From))
+            || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
+    })
 }
 
 /// `FROM`／`IN` の直前（向き語の後ろに件数が無い）かどうか。
@@ -558,10 +572,7 @@ fn parse_fetch_direction<'a>(
     // 引用付きの向き語（`FETCH "next" FROM c`）は、後ろに区切り語（`FROM`／`IN`）がある従来の
     // 形でだけ向き語として読む。区切り語を省いた形では名前として扱う（`FETCH "next" c` は
     // 42601。Issue #3556）。
-    let has_delimiter_after = tail.iter().any(|t| {
-        matches!(t, Token::Keyword(Keyword::From))
-            || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
-    });
+    let has_delimiter_after = contains_delimiter(tail);
     let word = match first {
         Token::Ident(w) => Some(w.as_str()),
         Token::QuotedNull(w) if has_delimiter_after => Some(w.as_str()),
@@ -599,6 +610,17 @@ fn parse_fetch_direction<'a>(
     }
     if is("FORWARD") || is("BACKWARD") {
         let backward = is("BACKWARD");
+        // 区切り語を伴う従来形の引用付き `"all"`（`FORWARD "all" FROM c`）は全件指定。
+        if let Some((Token::QuotedNull(w), after)) = tail.split_first() {
+            if w.eq_ignore_ascii_case("ALL") && contains_delimiter(after) {
+                let direction = if backward {
+                    FetchDirection::Backward(FetchCount::All)
+                } else {
+                    FetchDirection::Forward(FetchCount::All)
+                };
+                return Ok((direction, after));
+            }
+        }
         if at_name_or_from_in(tail) {
             let n = next_one()?;
             let direction = if backward {
@@ -1175,6 +1197,37 @@ mod tests {
         ) -> Result<QueryResult, SqlSurfaceError> {
             self.fetch(name, FetchDirection::Backward(count), max)
         }
+    }
+
+    /// 引用付きの区切り語 `"in"`・件数 `"all"` を伴う従来構文は受理し、末尾の `"in"` は名前になる
+    /// （Issue #3556。base は引用の有無を区別せず受理していた構文の互換維持）。
+    #[test]
+    fn quoted_delimiter_and_all_keep_legacy_forms() {
+        let limits = crate::result_limits::ResultLimits::default();
+        let parse = |sql: &str| {
+            let tokens = crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
+            validate_fetch_tokens(&tokens, &limits)
+        };
+        let name_of = |sql: &str| match parse(sql).expect(sql) {
+            CursorStatement::Fetch { name, direction } => (name, direction),
+            _ => panic!("not fetch: {sql}"),
+        };
+        let (name, _) = name_of("FETCH NEXT \"in\" c");
+        assert_eq!(name, "c");
+        let (name, _) = name_of("FETCH NEXT \"in\"");
+        assert_eq!(name, "in");
+        let (name, direction) = name_of("FETCH FORWARD \"all\" FROM c");
+        assert_eq!(name, "c");
+        assert!(matches!(
+            direction,
+            FetchDirection::Forward(FetchCount::All)
+        ));
+        let (_, direction) = name_of("FETCH BACKWARD \"all\" IN c");
+        assert!(matches!(
+            direction,
+            FetchDirection::Backward(FetchCount::All)
+        ));
+        assert!(parse("FETCH \"next\" c").is_err());
     }
 
     struct FakeCatalog;
