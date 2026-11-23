@@ -112,7 +112,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | Tx の終わり方・出来事 | その Tx で宣言した `WITH HOLD` | 前の Tx から持ち越したカーソル |
 | --------------------- | ------------------------------ | ------------------------------ |
 | `COMMIT` 成功（明示・暗黙） | held 登録簿へ移す。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、持ち越した後に閉じる（以後 `34000`。下の「未送信の行を残した portal と COMMIT」・D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、同じく閉じる（D6） |
-| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ） | 残る（暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる） |
+| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る（暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる） |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
 | `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
@@ -131,7 +131,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 
 表の `COMMIT` の行には例外がある。保持行を残して中断（`Suspended`）した `FETCH` の portal は、`COMMIT` の後の破棄（D7）で
 保持行を捨てるため、束縛した個体は D6 の不変条件で閉じる。対象の portal は、名前付きで Sync を越えて残るものと、同じ Sync サイクルの
-中で `COMMIT` を受けたものの 2 種類である。無名 portal は、Sync か簡易クエリの前の破棄で閉じる（D6）。
+中で `COMMIT` を受けたものの 2 種類である。この規則は `COMMIT` の応答結果（成功・`state=may_be_committed`）に依らず、保持行を捨てる際は常に束縛した個体を閉じる。無名 portal は、Sync か簡易クエリの前の破棄で閉じる（D6）。
 
 - 閉鎖は `cursor_id` で個体を引き、Tx 登録簿と held 登録簿の両方に効く（D6「閉鎖の対象は `WITH HOLD` の個体全体」）。したがって、
   結果は portal の破棄と登録簿の移動の順序に依らない
@@ -577,7 +577,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     未受信の行を飛ばした結果を返さない（D6「簡易クエリと無名 portal の順序」）
   - 宣言した Tx の中で `WITH HOLD` の個体の中断 portal を Close してから `COMMIT` すると、その個体は持ち越されず以後 `34000`
   - 名前付き portal を `max_rows=1` で中断し、Sync を越えて保持したまま簡易クエリで `COMMIT` すると、その後の `FETCH` は `34000` で、
-    未受信の行を返さない。同じ Sync サイクルの中で `COMMIT` する場合も同じ。`max_rows=0` で完了した portal の後に `COMMIT` した場合は、
+    未受信の行を返さない。同じ Sync サイクルの中で `COMMIT` する場合（初回 Sync の前に名前付き portal を中断し、拡張クエリで `COMMIT` する）は、保持行が残っている間の別の `FETCH`／`MOVE` は `55000`、Sync で保持行を破棄した後の `FETCH` は `34000` で、いずれも未受信の行を返さない（メッセージの順序ごとに期待値を固定する）。`max_rows=0` で完了した portal の後に `COMMIT` した場合は、
     持ち越したカーソルの `FETCH` が続きの行を返す
   - 中断した `FETCH` portal を、`SET ROLE` を挟んだ再開・`Failed` の Tx での Execute（`25P02`）・`Idle`／`Failed` の Sync・
     明示 Tx 中の Sync（無名 portal）・portal の Close・Close(Statement)・無名 portal の置換・簡易クエリの前の破棄で捨てると、
@@ -594,7 +594,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   - `ROLLBACK`・COMMIT の失敗（`23503`・持続時間の上限超過）・`Failed` 後の `ROLLBACK` で、その Tx の `WITH HOLD` が破棄され、
     前の Tx から持ち越したカーソルは位置を保って残る
   - COMMIT 成功の後、`state=may_be_committed` のエラーを返して接続が続く場合は持ち越したカーソルが残り、応答の書き込みに
-    失敗して接続が終わる場合は破棄される
+    失敗して接続が終わる場合は破棄される。未送信の行を残した `FETCH` の portal に束縛した個体は、`state=may_be_committed` の場合も閉じ、
+    以後 `34000` になる（未送信の印が残って `55000` を返し続けない）
   - 持続時間の上限超過と復帰できない文のエラーでは、その Tx の `WITH HOLD` がその場で破棄される
   - 後の Tx の中の `CLOSE` が `ROLLBACK` で戻らない
   - `SessionTransaction` の drop（切断）で held 登録簿が空になる
