@@ -552,6 +552,16 @@ pub(crate) fn drop_indexes_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), CatalogError> {
+    drop_indexes_for_table_with(write_txn, table, false)
+}
+
+/// [`drop_indexes_for_table_in_txn`] の本体。`interruptible` が真なら全テナント分の登録簿エントリの
+/// 走査・削除で文の期限・切断検出を確認する（Issue #3552。`RENAME TO` が使う。`DROP TABLE` は偽）。
+pub(crate) fn drop_indexes_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<(), CatalogError> {
     // 登録簿はテナント単位（モジュール doc 参照）だが、fwd／rev の実テーブルは
     // `(table, name)` で共有するため、削除は一意な索引名ごとに 1 回で足りる。
     let entries = registry_entries_for_table(write_txn, table)?;
@@ -560,6 +570,9 @@ pub(crate) fn drop_indexes_for_table_in_txn(
     }
     let unique_names: BTreeSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     for name in &unique_names {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
@@ -573,6 +586,9 @@ pub(crate) fn drop_indexes_for_table_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         reg.remove((table, name.as_str(), tenant.as_str()))?;
     }
     Ok(())

@@ -465,33 +465,53 @@ pub(crate) fn remove_policies_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table_key: &str,
 ) -> Result<()> {
+    remove_policies_for_table_with(write_txn, table_key, false)
+}
+
+/// [`remove_policies_for_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
+/// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
+fn remove_policies_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table_key: &str,
+    interruptible: bool,
+) -> Result<()> {
     loop {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+        }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
         for (scope, name, _) in &batch {
+            if interruptible {
+                crate::interrupt::check_reason()
+                    .map_err(crate::catalog::CatalogError::Interrupted)?;
+            }
             table.remove((table_key, scope.as_str(), name.as_str()))?;
         }
     }
 }
 
 /// 表の改名に追随して全テナント分の定義を新しい表キーへ移す（`ALTER TABLE RENAME` から同じ write txn で
-/// 呼ぶ）。改名先に残っていた定義（通常は無い孤児）は先に掃除する。
+/// 呼ぶ）。改名先に残っていた定義（通常は無い孤児）は先に掃除する。掃除・移送とも文の期限・切断検出を
+/// 確認する（Issue #3552。中断なら Tx ごと破棄）。
 pub(crate) fn rename_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old_key: &str,
     new_key: &str,
 ) -> Result<()> {
-    remove_policies_for_table_in_txn(write_txn, new_key)?;
+    remove_policies_for_table_with(write_txn, new_key, true)?;
     loop {
+        crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
         for (scope, name, blob) in &batch {
+            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str(), name.as_str()))?;
             table.insert((new_key, scope.as_str(), name.as_str()), blob.as_slice())?;
         }
@@ -511,6 +531,8 @@ pub(crate) fn policies_referencing_column_in_txn<R: ReadSource>(
         Err(e) => return Err(e.into()),
     };
     for entry in table.range((table_key, "", "")..)? {
+        // Issue #3552: 全テナントの定義を読み進めるため文の期限・切断検出を確認する（DDL のガード専用）。
+        crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
         let (k, v) = entry?;
         let (t, _, name) = k.value();
         if t != table_key {

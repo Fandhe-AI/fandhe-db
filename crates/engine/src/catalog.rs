@@ -2577,6 +2577,8 @@ fn rewrite_views_for_renamed_table_in_txn(
     let mut planned: Vec<(String, Vec<u8>)> = Vec::new();
     let mut scanned = 0usize;
     for entry in views_table.iter().map_err(CatalogError::from)? {
+        // Issue #3552: ビュー定義の走査・再描画も文の期限・切断検出を確認する（改名専用。commit 前の `Err`）。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let (key, value) = entry.map_err(CatalogError::from)?;
         if scanned >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded("too many views".to_string()).into());
@@ -2615,6 +2617,7 @@ fn rewrite_views_for_renamed_table_in_txn(
     }
     // 計画が確定した後にだけ書き込む。
     for (name, encoded) in &planned {
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
@@ -2663,6 +2666,8 @@ fn rewrite_views_for_renamed_column_in_txn(
     let mut defs: std::collections::HashMap<String, ViewDef> = std::collections::HashMap::new();
     let mut buffered_relations: Vec<Vec<String>> = Vec::new();
     for entry in views_table.iter().map_err(CatalogError::from)? {
+        // Issue #3552: ビュー定義の走査も文の期限・切断検出を確認する（改名専用。commit 前の `Err`）。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let (key, value) = entry.map_err(CatalogError::from)?;
         if defs.len().saturating_add(buffered_relations.len()) >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded("too many views".to_string()).into());
@@ -2712,6 +2717,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     // 4. 単純形ビューの書き換えを計画する。
     let mut planned: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, def) in &defs {
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let parent_columns: &[String] = if def.base_relation == table {
             &table_columns
         } else {
@@ -2764,6 +2770,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     }
     // 5. 計画が確定した後にだけ書き込む。
     for (name, encoded) in &planned {
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
@@ -2976,6 +2983,8 @@ fn rename_table_key_in_txn(
     if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
         return Err(CatalogError::DependentViewsExist(table_name.to_string()).into());
     }
+    // 以降は全テナント・全定義にまたがる付け替えが続く。段の境目でも文の期限・切断検出を確認する（Issue #3552）。
+    crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
     rewrite_views_for_renamed_table_in_txn(write_txn, table_name, new_table_name)?;
 
     // 他表から参照される FK の付け替え（Issue #1624）。自表のカタログを書き換える前に、
@@ -2987,6 +2996,7 @@ fn rename_table_key_in_txn(
         if child.name == table_name || !seen_children.insert(child.name.clone()) {
             continue;
         }
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         let mut child = child;
         child.rename_parent_table_references(table_name, new_table_name);
         let child_encoded = encode_schema(&child)?;
@@ -3073,7 +3083,7 @@ fn rename_table_key_in_txn(
         write_txn
             .delete_table_logged(user_uniq_table_def(&user_uniq_table_name(name)))
             .map_err(CatalogError::from)?;
-        crate::key_index::drop_indexes_for_table_in_txn(write_txn, name)?;
+        crate::key_index::drop_indexes_for_table_with(write_txn, name, true)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(write_txn, name);
         bump_table_generation_in_txn(write_txn, name)?;
@@ -3137,6 +3147,7 @@ fn rename_index_def_table_in_txn(
                     "index catalog exceeds {MAX_INDEX_COUNT} entries"
                 )));
             }
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
             let (key, value) = entry?;
             let name = key.value().to_string();
             let mut def = decode_index_def(&name, value.value())?;
