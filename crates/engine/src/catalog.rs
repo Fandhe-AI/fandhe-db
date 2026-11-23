@@ -3082,8 +3082,16 @@ fn rename_table_key_in_txn(
         .map_err(convert_storage_error)?;
     crate::recovery::partitioned_job::delete_table_in_txn(write_txn, new_table_name)
         .map_err(convert_storage_error)?;
-    crate::recovery::ledger::rename_table_in_txn(write_txn, table_name, new_table_name)
-        .map_err(convert_storage_error)?;
+    // 台帳の走査・移送ループも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    crate::recovery::ledger::rename_table_in_txn_interruptible(
+        write_txn,
+        table_name,
+        new_table_name,
+    )
+    .map_err(|e| match e {
+        Ok(storage) => convert_storage_error(storage),
+        Err(reason) => CatalogError::Interrupted(reason),
+    })?;
     // rowid 採番状態（TABLE-23・Issue #2193）も旧名から新名へ移す（再利用しないため）。
     rowid_alloc::rename_table_in_txn(write_txn, table_name, new_table_name)?;
     crate::recovery::partitioned_job::rename_table_in_txn(write_txn, table_name, new_table_name)

@@ -736,10 +736,40 @@ pub(crate) fn delete_table_in_txn(
 /// fail-closed で `Codec` エラーにする（呼び出し元が直前に新名分を掃除するため通常は到達
 /// しない。メッセージにテナント・表名・`operation_id` を含めない）。走査は
 /// [`DELETE_BATCH_SIZE`] 件単位の有界バッチで前方一方向に進める。
+#[cfg(test)]
 pub(crate) fn rename_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old: &str,
     new: &str,
+) -> Result<(), StorageError> {
+    let mut interrupted = None;
+    rename_table_in_txn_inner(write_txn, old, new, &mut interrupted)
+}
+
+/// [`rename_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// catalog から呼ぶ）。走査中に文の期限・切断検出が成立したら `Err(Err(reason))` を返し、
+/// 呼び出し元は途中の変更を含む txn を破棄する（commit 前の `Err`。副作用ゼロ）。
+pub(crate) fn rename_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    match rename_table_in_txn_inner(write_txn, old, new, &mut interrupted) {
+        Ok(()) => Ok(()),
+        Err(e) => match interrupted {
+            Some(reason) => Err(Err(reason)),
+            None => Err(Ok(e)),
+        },
+    }
+}
+
+/// 本体。中断を検出したときは `interrupted` へ理由を入れ、ダミーの `Codec` エラーで巻き戻す。
+fn rename_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let existing_table_names: std::collections::HashSet<String> = write_txn
         .list_tables()
@@ -761,6 +791,10 @@ pub(crate) fn rename_table_in_txn(
                 };
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if let Err(reason) = crate::interrupt::check_reason() {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger rename interrupted".into()));
+                    }
                     let (k, v) = entry?;
                     let (tenant_id, table_name, op_id) = k.value();
                     if table_name == old {
@@ -803,6 +837,10 @@ pub(crate) fn rename_table_in_txn(
                 };
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if let Err(reason) = crate::interrupt::check_reason() {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger rename interrupted".into()));
+                    }
                     let (k, v) = entry?;
                     let (tenant_id, table_name) = k.value();
                     if table_name == old {

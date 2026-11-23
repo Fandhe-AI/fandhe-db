@@ -310,6 +310,7 @@ fn rename_table_commit_and_rollback() {
     violation(&core, "ALTER TABLE u RENAME TO t2", "42P07");
 }
 
+/// tracked: #3549
 #[test]
 fn statements_after_rename_or_drop_constraint_are_rejected_fail_closed() {
     // 古い ACL・カタログで読まないための暫定拒否（受け皿 #3549）。ROLLBACK で痕跡は残らない。

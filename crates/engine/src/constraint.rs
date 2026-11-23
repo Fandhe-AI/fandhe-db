@@ -2972,6 +2972,8 @@ fn verify_required_parent_keys(
                 }
             };
             for id in ids {
+                crate::interrupt::check_reason()
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 if row_table
                     .get(parent_row_key_by_id_value(parent_schema, tenant_id, id)?)
                     .map_err(CatalogError::from)?
@@ -2989,6 +2991,8 @@ fn verify_required_parent_keys(
             let recoder = FkKeyRecoder::new(child_schema, parent_schema, fk)?;
             let mut pending: BTreeSet<Vec<u8>> = BTreeSet::new();
             for key in child_pending {
+                crate::interrupt::check_reason()
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 match recoder.child_to_parent(key)? {
                     Some(recoded) => {
                         pending.insert(recoded);
@@ -3072,6 +3076,9 @@ fn verify_required_parent_keys_by_scan(
         .range::<(&str, u64)>((range_start, range_end))
         .map_err(CatalogError::from)?
     {
+        // Issue #3552: 親側の全行走査も文の期限・切断検出を確認する（commit 前の `Err`）。
+        crate::interrupt::check_reason()
+            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
         let (k, v) = entry.map_err(CatalogError::from)?;
         let (key_tenant, _id) = k.value();
         if key_tenant != tenant_id {

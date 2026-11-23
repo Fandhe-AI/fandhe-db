@@ -743,6 +743,9 @@ pub(crate) fn ensure_index_in_txn(
                 .range::<(&str, u64)>((start, end))
                 .map_err(CatalogError::from)?;
             for entry in &mut iter {
+                // Issue #3552: 索引バックフィルも文の期限・切断検出を確認する（commit 前の `Err`）。
+                crate::interrupt::check_reason()
+                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 let (k, v) = entry.map_err(CatalogError::from)?;
                 let (key_tenant, rowid) = split_row_key(k.value());
                 let id = rowid.to_index_raw();
