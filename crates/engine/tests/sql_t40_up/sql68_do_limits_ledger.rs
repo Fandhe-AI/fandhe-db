@@ -348,6 +348,25 @@ fn do_rejects_operation_id_without_recording_or_executing() {
     assert!(!recorded(&core, "alice", "y"));
 }
 
+/// 動的 SQL（`EXECUTE '<文>'`）の `FETCH`／`MOVE` でも、引用付きの向き語・文頭語を含む形は区切り語を
+/// 省略できず、通常の SQL と同じ `42601` のまま（Issue #3556。`0A000` へ変わらない）。
+#[test]
+fn execute_string_quoted_cursor_motion_keeps_syntax_error() {
+    let (core, _g) = setup("sql68-exec-motion", None, None, LedgerMode::Optional);
+    for stmt in [
+        r#"FETCH "next" c"#,
+        r#"MOVE "next" c"#,
+        r#""FETCH" c"#,
+        r#"FETCH NEXT "c""#,
+    ] {
+        let body = do_lit(&format!(
+            "BEGIN EXECUTE '{}'; END",
+            stmt.replace('\'', "''")
+        ));
+        assert_eq!(fail(&core, "alice", &body).0, "42601", "{stmt}");
+    }
+}
+
 #[test]
 fn ledgered_mode_allows_reads_and_rejects_writes_without_side_effects() {
     let (core, _g) = setup("sql68-led-ledgered", None, None, LedgerMode::Ledgered);

@@ -1090,7 +1090,9 @@ impl PlHost for CorePlHost<'_, '_> {
                 "EXECUTE string is too large",
             ));
         }
-        let toks = lexer::tokenize_with_params(query)
+        // 動的文字列に `FETCH`／`MOVE` が来た場合も、引用付き識別子の印つきで読む（区切り語の省略を
+        // 受理するのは引用を含まない形だけ。通常の SQL と同じ結果にする。Issue #3556）。
+        let toks = lexer::tokenize_with_params_motion(query)
             .map_err(|_| SqlSurfaceError::unsupported("syntax error in the EXECUTE string"))?;
         let toks = subst::substitute_params(&toks, using, subst::NumStyle::Typed)?;
         let out = self.run_tokens(toks)?;
