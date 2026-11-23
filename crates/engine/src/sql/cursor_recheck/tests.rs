@@ -5,6 +5,7 @@
 use super::*;
 use crate::catalog::privilege::{upsert_acl_in_txn, PrivilegeObject, PRIV_SELECT};
 use crate::catalog::{ColumnDef, ColumnType, TableSchema, ViewCheckOption, ViewDef};
+use crate::sql::lexer::Token;
 use crate::storage::change_log::CaptureWriteTxn;
 
 const TENANT: &str = "t1";
@@ -372,18 +373,123 @@ fn row_security_toggle_is_premise_changed() {
     );
 }
 
-/// `SET ROLE` 中は、切替先ロールへ引き続き切り替えられることも再検査する。メンバーシップが無ければ `42501`。
+/// 切替元ロール（セッション側 99）の `SET` 資格で切替先 `ROLE`（現在ロール側）へ切り替えている間だけ通る。
+/// `bind_role_ids` の引数順は (current, session)。資格だけを取り消すと `42501`（`ROLE` の `SELECT` 付与は残る）。
 #[test]
-fn switched_role_without_membership_is_privilege_lost() {
+fn switched_role_requires_set_membership_until_revoked() {
     let f = fixture("setrole");
+    const FROM: u64 = 99;
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     let mut s = SessionState::default();
-    s.bind_role_ids(ROLE, 99);
+    s.bind_role_ids(ROLE, FROM);
+    let set_membership = |on: bool| {
+        let txn = f.storage.begin_write_txn().expect("begin write");
+        if on {
+            crate::catalog::role::put_membership_in_txn(
+                &txn,
+                TENANT,
+                FROM,
+                ROLE,
+                crate::catalog::role::MembershipOptions {
+                    set: true,
+                    ..Default::default()
+                },
+            )
+            .expect("put membership");
+        } else {
+            crate::catalog::role::remove_membership_in_txn(&txn, TENANT, FROM, ROLE)
+                .expect("remove membership");
+        }
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    };
+    set_membership(true);
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    set_membership(false);
     assert_eq!(
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
         "42501"
     );
+}
+
+/// `FORCE` の切替は、判定の結果（ここでは `Skip` のまま）が同じでも指紋の不一致になる。
+#[test]
+fn force_toggle_is_premise_changed() {
+    let f = fixture("force");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    f.storage
+        .alter_table_row_security(
+            TENANT,
+            "t",
+            crate::catalog::row_security::RowSecurityAction::Force,
+        )
+        .expect("force rls");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 所有者の変更は、旧所有者に明示 `SELECT` が残って ACL が通っても `55000`。
+#[test]
+fn owner_change_is_premise_changed() {
+    let f = fixture("owner");
+    let s = session();
+    grant(&f.storage, TENANT, "t", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "t", &s);
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    crate::catalog::privilege::owner::set_owner_unchecked_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Table("t".to_string()),
+        ROLE,
+    )
+    .expect("set owner");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 記録全体の概算保持量が取れ、トークン列・要求が増えると大きくなる。
+#[test]
+fn retained_bytes_counts_whole_record() {
+    let f = fixture("bytes");
+    let s = session();
+    grant(&f.storage, TENANT, "t", PRIV_SELECT);
+    let rt = begin_read(&f.storage);
+    let small = capture_on(&rt, "t", &s);
+    let big = capture_premise_in_txn(
+        &rt,
+        TENANT,
+        &s,
+        vec!["t".to_string()],
+        Want::all("t", PRIV_SELECT),
+        (0..1000).map(|_| Token::Ident("x".repeat(100))).collect(),
+        vec!["t".to_string()],
+    )
+    .expect("capture");
+    assert!(small.retained_bytes() > 0);
+    assert!(big.retained_bytes() >= small.retained_bytes() + 100_000);
+}
+
+/// 残り予算を超える実表の定義は複製せずに拒否する（`54000` 側のエラー）。
+#[test]
+fn table_definition_over_budget_is_rejected_before_copy() {
+    let f = fixture("defbudget");
+    let rt = begin_read(&f.storage);
+    assert!(
+        crate::catalog::privilege::table_definition_in_txn(&rt, "t", 1 << 20)
+            .expect("ok")
+            .is_some()
+    );
+    assert!(crate::catalog::privilege::table_definition_in_txn(&rt, "t", 1).is_err());
 }
 
 /// 失敗は常にカーソルを閉じ、文言は固定でカーソル名・relation 名を含まない。

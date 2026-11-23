@@ -884,13 +884,27 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
 
 /// 実表 `key` の定義（`CATALOG_TABLE` の格納バイト列）を `src` のスナップショットで引く。表が無ければ `None`。
 /// [`RelationIdentity::Table`] は存在しか持たないため、持ち越したカーソルの再検査（`sql::cursor_recheck`。Issue #3573）が
-/// 列の型変更などの定義の変化を検知する指紋として使う。バイト列の保持量の上限は呼び出し元が数える。
+/// 列の型変更などの定義の変化を検知する指紋として使う。`max_len` は複製してよい残り予算で、借用した格納値の長さが
+/// これを超えるときは複製せずに `ViewLimitExceeded`（fail-closed。カタログ値は最大 2 MiB のため、予算超過が確定して
+/// いる値を複製しない）。
 pub(crate) fn table_definition_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
+    max_len: usize,
 ) -> Result<Option<Vec<u8>>> {
     match src.open_table(super::CATALOG_TABLE) {
-        Ok(t) => Ok(t.get(key)?.map(|v| v.value().to_vec())),
+        Ok(t) => match t.get(key)? {
+            None => Ok(None),
+            Some(v) => {
+                let value = v.value();
+                if value.len() > max_len {
+                    return Err(CatalogError::ViewLimitExceeded(
+                        "referenced relation definitions are too large".to_string(),
+                    ));
+                }
+                Ok(Some(value.to_vec()))
+            }
+        },
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }

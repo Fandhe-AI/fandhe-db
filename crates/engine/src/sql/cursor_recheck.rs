@@ -29,6 +29,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::catalog::policy::{encode_policy_def, PolicyCommand};
+use crate::catalog::privilege::owner::is_owner_in_txn;
+use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
     relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
     RelationIdentity, MAX_IDENTITY_BYTES,
@@ -74,6 +76,14 @@ impl HeldCursorInvalidated {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VisibilityPrint {
     relation: String,
+    /// 行セキュリティの `ENABLE`／`FORCE`（ADR D4。判定が同じ結果でも `FORCE` の切替を見逃さない）。
+    enabled: bool,
+    forced: bool,
+    /// 現在のロールが表の所有者か（所有者表を `src` から引く。旧所有者に明示 `SELECT` が残る所有者変更で
+    /// ACL・可視性が同じでも失効させる）。
+    is_owner: bool,
+    /// 判定入力の `actor.bypass_rls`。
+    bypass_rls: bool,
     /// 判定入力の `actor.row_security`（宣言時と再検査時の値を比較に含める。行セキュリティが無効な表でも切替を見逃さない）。
     row_security: bool,
     /// `policy_applicability::decide` の結果（0: Skip、1: Apply、2: RejectRowSecurityOff）。
@@ -104,6 +114,96 @@ pub(crate) struct HeldCursorPremise {
     tokens: Vec<Token>,
     parsed_relations: Vec<String>,
     visibility: Vec<VisibilityPrint>,
+    /// 記録全体の概算保持バイト数（取得時に計算。ADR D5 の課金）。
+    retained_bytes: usize,
+}
+
+impl HeldCursorPremise {
+    /// 再検査用の記録全体（定義・権限の要求・トークン列・可視性の指紋・relation のキー）の概算保持バイト数。
+    /// #3340 の `DECLARE` が、行集合の生成前に接続の 16 MiB 予算（`remaining_bytes`）から差し引く。
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+}
+
+/// `String` 1 件の概算（ヘッダ＋内容）。
+fn string_bytes(s: &str) -> usize {
+    std::mem::size_of::<String>().saturating_add(s.len())
+}
+
+/// トークン 1 件の概算（enum 本体＋文字列を持つ variant の内容）。
+fn token_bytes(t: &Token) -> usize {
+    let heap = match t {
+        Token::Ident(s)
+        | Token::QuotedBoolWord(s)
+        | Token::QuotedCollationName(s)
+        | Token::StringLiteral(s)
+        | Token::Number(s) => s.len(),
+        _ => 0,
+    };
+    std::mem::size_of::<Token>().saturating_add(heap)
+}
+
+/// 権限の要求 1 件の概算（列名の一覧を含む）。
+fn want_bytes(w: &Want) -> usize {
+    let cols = match &w.cols {
+        crate::sql::privilege_gate::columns::ColumnSpec::Names(names) => names
+            .iter()
+            .fold(0usize, |a, n| a.saturating_add(string_bytes(n))),
+        _ => 0,
+    };
+    std::mem::size_of::<Want>()
+        .saturating_add(w.relation.len())
+        .saturating_add(cols)
+}
+
+/// 記録の各フィールドの概算を合算する（飽和加算）。
+#[allow(clippy::too_many_arguments)]
+fn estimate_retained_bytes(
+    tenant: &str,
+    roots: &[String],
+    identities: &[(String, RelationIdentity)],
+    table_defs: &TableDefs,
+    schema_ids: &[u64],
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+    visibility: &[VisibilityPrint],
+) -> usize {
+    let mut total = std::mem::size_of::<HeldCursorPremise>().saturating_add(tenant.len());
+    for r in roots.iter().chain(parsed_relations) {
+        total = total.saturating_add(string_bytes(r));
+    }
+    for (n, id) in identities {
+        total = total
+            .saturating_add(string_bytes(n))
+            .saturating_add(std::mem::size_of::<RelationIdentity>())
+            .saturating_add(id.retained_bytes());
+    }
+    for (n, b) in table_defs {
+        total = total
+            .saturating_add(string_bytes(n))
+            .saturating_add(std::mem::size_of::<Vec<u8>>())
+            .saturating_add(b.len());
+    }
+    total = total.saturating_add(schema_ids.len().saturating_mul(std::mem::size_of::<u64>()));
+    total = wants
+        .iter()
+        .fold(total, |a, w| a.saturating_add(want_bytes(w)));
+    total = tokens
+        .iter()
+        .fold(total, |a, t| a.saturating_add(token_bytes(t)));
+    for v in visibility {
+        total = total
+            .saturating_add(std::mem::size_of::<VisibilityPrint>())
+            .saturating_add(v.relation.len());
+        for p in &v.policies {
+            total = total
+                .saturating_add(std::mem::size_of::<Vec<u8>>())
+                .saturating_add(p.len());
+        }
+    }
+    total
 }
 
 /// 実表の定義（名前と `CATALOG_TABLE` の格納バイト列）の並び。
@@ -151,7 +251,8 @@ fn table_defs_in_txn<R: ReadSource>(
         if !matches!(identity, RelationIdentity::Table) {
             continue;
         }
-        let bytes = table_definition_in_txn(src, name)
+        // 残り予算を渡し、超過が確定している格納値は複製せずに拒否する。
+        let bytes = table_definition_in_txn(src, name, MAX_IDENTITY_BYTES.saturating_sub(total))
             .map_err(lookup_error)?
             .ok_or(SqlSurfaceError::CursorNoLongerValid)?;
         total = total.saturating_add(bytes.len());
@@ -182,6 +283,12 @@ fn visibility_in_txn<R: ReadSource>(
             continue;
         }
         let state = row_security_state_in_txn(src, tenant, name).map_err(lookup_error)?;
+        // 所有者判定は宣言時・再検査時とも同じ読み取り源から引く。ロール未束縛は所有者でない（fail-closed 側）。
+        let is_owner = match actor.current_role_id {
+            Some(role) => is_owner_in_txn(src, tenant, &PrivilegeObject::Table(name.clone()), role)
+                .map_err(lookup_error)?,
+            None => false,
+        };
         let decision = match decide(state, actor, false) {
             PolicyDecision::Skip => 0u8,
             PolicyDecision::Apply => 1,
@@ -211,6 +318,10 @@ fn visibility_in_txn<R: ReadSource>(
         }
         out.push(VisibilityPrint {
             relation: name.clone(),
+            enabled: state.enabled,
+            forced: state.forced,
+            is_owner,
+            bypass_rls: actor.bypass_rls,
             row_security: actor.row_security,
             decision,
             policies,
@@ -244,6 +355,17 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     let schema_ids = schema_ids_of(&roots);
     let actor = PolicyActor::from_session(session);
     let visibility = visibility_in_txn(src, tenant, &actor, &identities, used_bytes)?;
+    let retained_bytes = estimate_retained_bytes(
+        tenant,
+        &roots,
+        &identities,
+        &table_defs,
+        &schema_ids,
+        &wants,
+        &tokens,
+        &parsed_relations,
+        &visibility,
+    );
     Ok(HeldCursorPremise {
         tenant: tenant.to_string(),
         session_role_id: session.session_role_id(),
@@ -256,6 +378,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
         tokens,
         parsed_relations,
         visibility,
+        retained_bytes,
     })
 }
 
