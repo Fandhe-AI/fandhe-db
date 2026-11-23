@@ -1003,7 +1003,7 @@ fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
             "{n} missing: {before:?}"
         );
     }
-    f.admin_run("INSERT INTO ca (embedding, n) VALUES ('[1,2]', 1)");
+    f.admin_run("INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)");
     f.admin_run("UPDATE ca SET n = 2");
     f.admin_run("DELETE FROM ca");
     assert_eq!(before, held_identity(&f, "mv_out"));
