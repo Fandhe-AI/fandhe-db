@@ -44,14 +44,14 @@ ENUM 型のカタログ API は `PolicyContext` を取らない（public の型�
 
 - `CommandComplete` タグは `CREATE TYPE`／`DROP TYPE`（件数なし）。
 - Describe は結果列なし。拡張クエリの `$n` は `42601`。
-- 明示・暗黙トランザクション内の `CREATE TYPE`／`DROP TYPE` は共有 write txn に積まれる（Issue #3315。`explicit-transaction.md`「#3315 の実装記録」）。同じ Tx で作った型を使う `CREATE TABLE` は `42704`（fail-closed。受け皿 #3533 の F6。#3311 の残り）。SCHEMA 配下の型は `0A000`。
+- 明示・暗黙トランザクション内の `CREATE TYPE`／`DROP TYPE` は共有 write txn に積まれる（Issue #3315。`explicit-transaction.md`「#3315 の実装記録」）。同じ Tx で作った型は、同じ Tx の `CREATE TABLE` の列型（ENUM 配列の要素型を含む）に使える（Issue #3547・SQL-80）。列型の解決と型名エイリアスの衝突判定、および未修飾名の `DROP TYPE` の型名解決は、確定済みカタログではなく共有 write txn から行う（同じ名前を文ごとに別の型へ解決しない）。同じ Tx で `DROP TYPE` した型は、指定名から利用可能な型が解決されなければ `42704`（未修飾名は共有 write txn の状態で `search_path` を探索するため、後順位の SCHEMA に同名の型が残っていれば、そちらに解決されてスキーマ境界をまたぐ依存として `42501` になる）、依存列を作った後の `DROP TYPE` は `2BP01`、`ROLLBACK` では型も表も残らない。他セッションからは確定前の型が見えない（`42704`）。同じ Tx の型を使う `ALTER TABLE ... ADD COLUMN` は `42704` のまま（受け皿 #3533）。SCHEMA 配下の型・表の形は変えない（`42501`・`0A000`）。
 
 ## 既知の制限・対象外
 
 - 型名の重複は Issue #1405 で `42710`（`SqlSurfaceError::DuplicateType`）へ是正済み（当初は `42P07`）。
 - 型数上限（`MAX_ENUM_TYPES`）超過はカタログが `Invalid` を返すため `42601`（`54000` ではない）。
-- `ALTER TYPE ... ADD VALUE` の SQL 公開、`CREATE TABLE` 列定義での ENUM 型名、NoSQL 表層での型 DDL は対象外
-  （ENUM 列は `ALTER TABLE ... ADD COLUMN` で宣言する）。
+- `ALTER TYPE ... ADD VALUE` の SQL 公開、NoSQL 表層での型 DDL は対象外
+  （ENUM 列は `CREATE TABLE` の列定義、または `ALTER TABLE ... ADD COLUMN` で宣言する）。
 
 ## 破壊的変更
 

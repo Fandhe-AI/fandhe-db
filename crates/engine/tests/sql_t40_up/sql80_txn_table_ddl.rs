@@ -508,28 +508,6 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
-// SERIAL/IDENTITY 列の Tx 内対応は未対応（受け皿は #3553）。制約・改名・型変更は #3552 で受理済み。
-#[test]
-// tracked: #3553
-fn unsupported_alter_actions_and_serial_columns_are_rejected_with_0a000() {
-    let (core, _guard) = new_core("sql80-unsupported-forms");
-    let mut session = ddl_session();
-    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
-        .expect("create");
-    {
-        let sql = "CREATE TABLE s (id BIGINT PRIMARY KEY, n SERIAL)";
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
-    assert_eq!(read_rows(&core, "alice", "SELECT id FROM s"), Err("42P01"));
-}
-
 #[test]
 fn ddl_counts_toward_the_statement_limit() {
     use engine::sql::transaction::TransactionLimits;
@@ -1157,9 +1135,10 @@ fn noop_alter_table_does_not_mark_the_transaction_as_having_ddl() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
-/// `ADD COLUMN` の SERIAL・IDENTITY は暗黙 SEQUENCE を作る型で、`CREATE TABLE` と同じく Tx 内でも
-/// `0A000`（DDL の印を立てる前に拒否され、後続の文は通る）。
+/// `ADD COLUMN` の SERIAL・IDENTITY は構文段で autocommit と共通に `0A000`（既存行への採番補完が要る）。
+/// Tx 内でも同じで、DDL の印を立てる前に拒否され、後続の文は通る（受け皿は #3533）。
 #[test]
+// tracked: #3533
 fn add_column_serial_and_identity_are_rejected_without_marking_ddl() {
     let (core, _guard) = new_core("sql80-add-serial");
     let mut session = ddl_session();

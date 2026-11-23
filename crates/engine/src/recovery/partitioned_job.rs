@@ -961,7 +961,7 @@ fn move_table_rows(
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
                 if interruptible {
-                    if let Err(reason) = crate::interrupt::check_reason() {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("job table scan interrupted".into()));
                     }
@@ -1018,7 +1018,7 @@ fn purge_table_rows(
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
                 if interruptible {
-                    if let Err(reason) = crate::interrupt::check_reason() {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("job table scan interrupted".into()));
                     }

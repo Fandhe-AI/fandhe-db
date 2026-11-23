@@ -544,7 +544,8 @@ fn remove_triggers_for_table_with(
 ) -> Result<()> {
     loop {
         if interruptible {
-            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("trigger_sweep")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
         }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
         if batch.is_empty() {
@@ -553,7 +554,7 @@ fn remove_triggers_for_table_with(
         let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
         for (scope, name, _) in &batch {
             if interruptible {
-                crate::interrupt::check_reason()
+                crate::interrupt::check_reason_at("trigger_sweep")
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((table_key, scope.as_str(), name.as_str()))?;
@@ -571,14 +572,16 @@ pub(crate) fn rename_table_in_txn(
 ) -> Result<()> {
     remove_triggers_for_table_with(write_txn, new_key, true)?;
     loop {
-        crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("trigger_sweep")
+            .map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
         for (scope, name, blob) in &batch {
-            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("trigger_sweep")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str(), name.as_str()))?;
             table.insert((new_key, scope.as_str(), name.as_str()), blob.as_slice())?;
         }
@@ -719,7 +722,8 @@ pub(crate) fn triggers_referencing_column_in_txn<R: ReadSource>(
     };
     for entry in table.range((table_key, "", "")..)? {
         // Issue #3552: 全テナントの定義を読み進めるため文の期限・切断検出を確認する（DDL のガード専用）。
-        crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("trigger_sweep")
+            .map_err(crate::catalog::CatalogError::Interrupted)?;
         let (k, v) = entry?;
         let (t, _, name) = k.value();
         if t != table_key {

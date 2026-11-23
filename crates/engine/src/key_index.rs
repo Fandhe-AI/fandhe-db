@@ -571,7 +571,8 @@ pub(crate) fn drop_indexes_for_table_with(
     let unique_names: BTreeSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     for name in &unique_names {
         if interruptible {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("key_index_scan")
+                .map_err(CatalogError::Interrupted)?;
         }
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
@@ -587,7 +588,8 @@ pub(crate) fn drop_indexes_for_table_with(
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
         if interruptible {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("key_index_scan")
+                .map_err(CatalogError::Interrupted)?;
         }
         reg.remove((table, name.as_str(), tenant.as_str()))?;
     }
@@ -775,7 +777,7 @@ pub(crate) fn ensure_index_in_txn_with(
             for entry in &mut iter {
                 // Issue #3552: `interruptible` のときだけ文の期限・切断検出を確認する（commit 前の `Err`）。
                 if interruptible {
-                    crate::interrupt::check_reason()
+                    crate::interrupt::check_reason_at("key_index_scan")
                         .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
                 }
                 let (k, v) = entry.map_err(CatalogError::from)?;

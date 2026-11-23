@@ -696,7 +696,7 @@ fn delete_table_in_txn_inner(
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
                     if interruptible {
-                        if let Err(reason) = crate::interrupt::check_reason() {
+                        if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan") {
                             *interrupted = Some(reason);
                             return Err(StorageError::Codec("ledger cleanup interrupted".into()));
                         }
@@ -747,7 +747,7 @@ fn delete_table_in_txn_inner(
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
                     if interruptible {
-                        if let Err(reason) = crate::interrupt::check_reason() {
+                        if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan") {
                             *interrupted = Some(reason);
                             return Err(StorageError::Codec("ledger cleanup interrupted".into()));
                         }
@@ -837,7 +837,7 @@ fn rename_table_in_txn_inner(
                 };
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
-                    if let Err(reason) = crate::interrupt::check_reason() {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("ledger rename interrupted".into()));
                     }
@@ -883,7 +883,7 @@ fn rename_table_in_txn_inner(
                 };
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
-                    if let Err(reason) = crate::interrupt::check_reason() {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("ledger rename interrupted".into()));
                     }

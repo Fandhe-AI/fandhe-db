@@ -274,7 +274,7 @@ fn remove_relation_owners_with(
 ) -> Result<()> {
     loop {
         if interruptible {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("owner_sweep").map_err(CatalogError::Interrupted)?;
         }
         let rows = collect_relation_rows(write_txn, relation_key)?;
         if rows.is_empty() {
@@ -283,7 +283,8 @@ fn remove_relation_owners_with(
         let mut table = write_txn.open_table_logged(OWNERS_TABLE)?;
         for (tenant, _) in &rows {
             if interruptible {
-                crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+                crate::interrupt::check_reason_at("owner_sweep")
+                    .map_err(CatalogError::Interrupted)?;
             }
             table.remove((KIND_TABLE, relation_key, tenant.as_str()))?;
         }
@@ -302,14 +303,14 @@ pub(crate) fn rename_relation_owners_in_txn(
     // 改名は掃除・移送とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
     remove_relation_owners_with(write_txn, new_key, true)?;
     loop {
-        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("owner_sweep").map_err(CatalogError::Interrupted)?;
         let rows = collect_relation_rows(write_txn, old_key)?;
         if rows.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(OWNERS_TABLE)?;
         for (tenant, blob) in &rows {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("owner_sweep").map_err(CatalogError::Interrupted)?;
             table.remove((KIND_TABLE, old_key, tenant.as_str()))?;
             table.insert((KIND_TABLE, new_key, tenant.as_str()), blob.as_slice())?;
         }

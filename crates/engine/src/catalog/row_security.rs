@@ -205,7 +205,8 @@ fn remove_row_security_for_table_with(
 ) -> Result<()> {
     loop {
         if interruptible {
-            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("row_security_sweep")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
         }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
         if batch.is_empty() {
@@ -214,7 +215,7 @@ fn remove_row_security_for_table_with(
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, _) in &batch {
             if interruptible {
-                crate::interrupt::check_reason()
+                crate::interrupt::check_reason_at("row_security_sweep")
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((table_key, scope.as_str()))?;
@@ -233,14 +234,16 @@ pub(crate) fn rename_row_security_table_in_txn(
 ) -> Result<()> {
     remove_row_security_for_table_with(write_txn, new_key, true)?;
     loop {
-        crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("row_security_sweep")
+            .map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, blob) in &batch {
-            crate::interrupt::check_reason().map_err(crate::catalog::CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("row_security_sweep")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str()))?;
             table.insert((new_key, scope.as_str()), blob.as_slice())?;
         }
