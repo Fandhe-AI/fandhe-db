@@ -380,11 +380,12 @@ pub(crate) fn validate_declare_tokens_structure_only(
 /// （単独の向き語もカーソル名）。区切り語を省いた位置では `IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
 /// 名前が来る形は件数なしとして読む。`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
 /// fail-closed に拒否する（未知の形を前方向へ読み替える fail-open 経路を作らない）。
-/// 向き語と `IN` は引用なしの `Token::Ident`（大小無視）を受理する。字句解析は `FETCH`／`MOVE` 文に
-/// 限り引用付きの向き語・`IN` を `Token::QuotedNull` にして区別を残す。引用付きの向き語は、後ろに
-/// 区切り語がある従来の形（`FETCH "next" FROM c`）でだけ向き語として読み、区切り語を省いた
-/// `FETCH "next" c` は従来どおり `42601`。区切り語の直後の名前位置では `in`（引用の有無を問わない）
-/// もカーソル名になる（既存の `FETCH FROM in` の互換維持。PG17 は `42601` で意図した差）。
+/// 向き語・`ALL`・`IN` は引用なしの `Token::Ident`（大小無視）を語として受理する。字句解析は
+/// `FETCH`／`MOVE` 文に限り引用付きのそれらを `Token::QuotedNull` にして区別を残す。引用を外して
+/// 読み直した結果が区切り語を明示した従来の形で成功するときは、それを採る（互換維持）。そうでなければ
+/// 引用付きの語はすべて名前として読む（`FETCH "next" c` は `42601`、`FETCH NEXT "in"` はカーソル `in`）。
+/// 区切り語の直後の名前位置では `in` もカーソル名になる（既存の `FETCH FROM in` の互換維持。PG17 は
+/// `42601` で意図した差）。
 /// `$n`（拡張クエリのパラメータ）は `sql::params::validate_param_positions` が
 /// 先頭トークンで判定し fail-closed に拒否する。
 ///
@@ -429,16 +430,44 @@ fn parse_motion_tokens(
             .map(FetchCount::Rows)?;
         return Ok((name, FetchDirection::Forward(n)));
     }
+    // 引用付きの語（`QuotedNull`）を含むときは、従来構文（区切り語が必須だった時代の受理集合）を
+    // 先に試す。従来は引用の有無を区別せず、引用付きの向き語・`ALL`・`IN` も語として読んでいた。
+    // 規則: 引用を外して読み直した結果が「区切り語を明示した形」で成功するなら、それを採る。
+    // 失敗、または区切り語を伴わない形なら、引用付きの語はすべて名前（語ではない）として厳密に読む。
+    // 区切り語を省いた新しい形（`FETCH "next" c` は 42601）で引用付きの語を語として誤認しない。
+    let mut legacy_err = None;
+    if rest.iter().any(|t| matches!(t, Token::QuotedNull(_))) {
+        let unquoted: Vec<Token> = rest
+            .iter()
+            .map(|t| match t {
+                Token::QuotedNull(w) => Token::Ident(w.clone()),
+                other => other.clone(),
+            })
+            .collect();
+        match parse_motion_rest(&unquoted, result_limits, kind) {
+            Ok((name, direction, true)) => return Ok((name, direction)),
+            Ok((_, _, false)) => {}
+            Err(e) => legacy_err = Some(e),
+        }
+    }
+    match parse_motion_rest(rest, result_limits, kind) {
+        Ok((name, direction, _)) => Ok((name, direction)),
+        Err(e) => Err(legacy_err.unwrap_or(e)),
+    }
+}
+
+/// `[ <direction> ] [ FROM | IN ] <name>` を読み、`(名前, 向き, 区切り語を明示したか)` を返す。
+/// 引用付きの語（`QuotedNull`）は語として扱わない（呼び出し元が従来構文の判定で引用を外す）。
+fn parse_motion_rest(
+    rest: &[Token],
+    result_limits: &crate::result_limits::ResultLimits,
+    kind: CursorMotion,
+) -> Result<(String, FetchDirection, bool), SqlSurfaceError> {
     let (direction, rest) = parse_fetch_direction(rest, result_limits, kind)?;
     // `FROM`／`IN` は PG17 と同じく任意（Issue #3556）。
     let (rest, explicit) = match rest.split_first() {
         Some((Token::Keyword(Keyword::From), tail)) => (tail, true),
         Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => (tail, true),
-        // 引用付きの `"in"` は、名前が後続するときだけ区切り語（従来構文の互換維持）。
-        // 末尾にあるときは名前として読む。
-        Some((Token::QuotedNull(w), tail)) if w.eq_ignore_ascii_case("IN") && !tail.is_empty() => {
-            (tail, true)
-        }
         _ => (rest, false),
     };
     let (name_token, rest) = rest.split_first().ok_or_else(|| {
@@ -451,7 +480,7 @@ fn parse_motion_tokens(
             kind.label()
         )));
     }
-    Ok((name, direction))
+    Ok((name, direction, explicit))
 }
 
 /// `FETCH`／`MOVE` の名前位置のトークンをカーソル名として検証する。区切り語（`FROM`／`IN`）を
@@ -486,15 +515,6 @@ fn at_name_or_from_in(rest: &[Token]) -> bool {
         Some(Token::Ident(w)) => !w.eq_ignore_ascii_case("ALL"),
         _ => at_from_or_in(rest),
     }
-}
-
-/// トークン列に区切り語（`FROM`・引用なしの `IN`）が含まれるか。引用付きの向き語・`ALL` を
-/// 従来構文（区切り語を伴う形）として読むかの判定に使う（Issue #3556）。
-fn contains_delimiter(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| {
-        matches!(t, Token::Keyword(Keyword::From))
-            || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
-    })
 }
 
 /// `FROM`／`IN` の直前（向き語の後ろに件数が無い）かどうか。
@@ -569,13 +589,9 @@ fn parse_fetch_direction<'a>(
         return Ok((FetchDirection::Forward(next_one()?), rest));
     }
     let (first, tail) = rest.split_first().ok_or_else(malformed)?;
-    // 引用付きの向き語（`FETCH "next" FROM c`）は、後ろに区切り語（`FROM`／`IN`）がある従来の
-    // 形でだけ向き語として読む。区切り語を省いた形では名前として扱う（`FETCH "next" c` は
-    // 42601。Issue #3556）。
-    let has_delimiter_after = contains_delimiter(tail);
+    // 引用付きの語は向き語にしない（従来構文は呼び出し元が引用を外して先に試す）。
     let word = match first {
         Token::Ident(w) => Some(w.as_str()),
-        Token::QuotedNull(w) if has_delimiter_after => Some(w.as_str()),
         _ => None,
     };
     let is = |kw: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(kw));
@@ -610,17 +626,6 @@ fn parse_fetch_direction<'a>(
     }
     if is("FORWARD") || is("BACKWARD") {
         let backward = is("BACKWARD");
-        // 区切り語を伴う従来形の引用付き `"all"`（`FORWARD "all" FROM c`）は全件指定。
-        if let Some((Token::QuotedNull(w), after)) = tail.split_first() {
-            if w.eq_ignore_ascii_case("ALL") && contains_delimiter(after) {
-                let direction = if backward {
-                    FetchDirection::Backward(FetchCount::All)
-                } else {
-                    FetchDirection::Forward(FetchCount::All)
-                };
-                return Ok((direction, after));
-            }
-        }
         if at_name_or_from_in(tail) {
             let n = next_one()?;
             let direction = if backward {
@@ -1199,35 +1204,61 @@ mod tests {
         }
     }
 
-    /// 引用付きの区切り語 `"in"`・件数 `"all"` を伴う従来構文は受理し、末尾の `"in"` は名前になる
-    /// （Issue #3556。base は引用の有無を区別せず受理していた構文の互換維持）。
+    /// 引用付きの向き語・`ALL`・`IN` の読み方を表で固定する（Issue #3556）。規則は
+    /// [`parse_motion_tokens`]: 引用を外して読み直した結果が区切り語を明示した形で成功するなら
+    /// 従来構文として採り、そうでなければ引用付きの語はすべて名前として厳密に読む。
+    /// FETCH と MOVE は共通経路のため、同じ表を両方の文で流す。
     #[test]
-    fn quoted_delimiter_and_all_keep_legacy_forms() {
+    fn quoted_motion_words_follow_one_rule() {
+        use FetchCount::{All, Rows};
+        use FetchDirection::{Absolute, Backward, Forward};
         let limits = crate::result_limits::ResultLimits::default();
-        let parse = |sql: &str| {
-            let tokens = crate::sql::lexer::tokenize_marked(sql).expect("tokenize");
-            validate_fetch_tokens(&tokens, &limits)
-        };
-        let name_of = |sql: &str| match parse(sql).expect(sql) {
-            CursorStatement::Fetch { name, direction } => (name, direction),
-            _ => panic!("not fetch: {sql}"),
-        };
-        let (name, _) = name_of("FETCH NEXT \"in\" c");
-        assert_eq!(name, "c");
-        let (name, _) = name_of("FETCH NEXT \"in\"");
-        assert_eq!(name, "in");
-        let (name, direction) = name_of("FETCH FORWARD \"all\" FROM c");
-        assert_eq!(name, "c");
-        assert!(matches!(
-            direction,
-            FetchDirection::Forward(FetchCount::All)
-        ));
-        let (_, direction) = name_of("FETCH BACKWARD \"all\" IN c");
-        assert!(matches!(
-            direction,
-            FetchDirection::Backward(FetchCount::All)
-        ));
-        assert!(parse("FETCH \"next\" c").is_err());
+        // (引数部, 期待。None は 42601 相当の拒否)
+        let table: &[(&str, Option<(&str, FetchDirection)>)] = &[
+            // 区切り語を伴う従来構文: 引用付きの向き語・ALL・IN を語として読む。
+            ("\"next\" FROM c", Some(("c", Forward(Rows(1))))),
+            ("\"prior\" IN c", Some(("c", Backward(Rows(1))))),
+            ("\"in\" c", Some(("c", Forward(Rows(1))))),
+            ("NEXT \"in\" c", Some(("c", Forward(Rows(1))))),
+            ("\"next\" \"in\" c", Some(("c", Forward(Rows(1))))),
+            ("\"absolute\" 3 FROM c", Some(("c", Absolute(3)))),
+            ("FORWARD \"all\" FROM c", Some(("c", Forward(All)))),
+            ("BACKWARD \"all\" \"in\" c", Some(("c", Backward(All)))),
+            // 名前だけ・末尾の引用付き IN: 名前として読む。
+            ("\"next\"", Some(("next", Forward(Rows(1))))),
+            ("NEXT \"in\"", Some(("in", Forward(Rows(1))))),
+            ("FORWARD \"in\"", Some(("in", Forward(Rows(1))))),
+            ("FROM \"in\"", Some(("in", Forward(Rows(1))))),
+            // 区切り語を省いた形で引用付きの語を語として誤認しない。
+            ("\"next\" c", None),
+            ("\"all\" c", None),
+            ("\"next\" \"all\"", None),
+            ("FORWARD \"all\" c", None),
+            ("NEXT \"in\" c d", None),
+        ];
+        for head in ["FETCH", "MOVE"] {
+            for (args, want) in table {
+                let sql = format!("{head} {args}");
+                let tokens = crate::sql::lexer::tokenize_marked(&sql).expect("tokenize");
+                let got = if head == "FETCH" {
+                    validate_fetch_tokens(&tokens, &limits)
+                } else {
+                    validate_move_tokens(&tokens, &limits)
+                };
+                match (got, want) {
+                    (
+                        Ok(CursorStatement::Fetch { name, direction })
+                        | Ok(CursorStatement::Move { name, direction }),
+                        Some((want_name, want_direction)),
+                    ) => {
+                        assert_eq!(name, *want_name, "{sql}");
+                        assert_eq!(direction, *want_direction, "{sql}");
+                    }
+                    (Err(e), None) => assert_eq!(e.wire_code(), "42601", "{sql}"),
+                    (got, want) => panic!("{sql}: got {got:?} want {want:?}"),
+                }
+            }
+        }
     }
 
     struct FakeCatalog;
@@ -1566,14 +1597,15 @@ mod tests {
     }
 
     /// 引用付きの向き語は省略形で方向として読まれず 42601（`FETCH "next" c` が NEXT に化けない）。
-    /// 名前位置では引用付きの語もカーソル名として受理する（Issue #3556 レビュー指摘）。
+    /// 名前位置では引用付きの語もカーソル名として受理する（Issue #3556 レビュー指摘）。引用付き `"in"` が
+    /// 名前の前に付く `FETCH "in" c` は従来構文（区切り語として受理）のため、ここではなく
+    /// `quoted_motion_words_follow_one_rule` の表で固定する。
     #[test]
     fn fetch_move_quoted_motion_words_are_not_directions() {
         for sql in [
             "FETCH \"next\" c",
             "MOVE \"next\" c",
             "FETCH \"all\" c",
-            "FETCH \"in\" c",
             "FETCH \"forward\" c",
         ] {
             let toks = crate::sql::lexer::tokenize_marked(sql).expect(sql);
