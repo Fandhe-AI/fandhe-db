@@ -1257,7 +1257,7 @@ fn absent_candidate_is_dropped_from_wants() {
 }
 
 /// 件数の上限は重複を除いた名前の数に適用する。重複を含んで入力が上限を超えても、異なる名前が少なければ通り、
-/// 入力の長さが上限の 2 倍を超えるものは即拒否する（`54000`）。
+/// 異なる名前が上限を超えれば拒否する（`54000`）。
 #[test]
 fn name_limit_applies_to_distinct_names() {
     use crate::catalog::privilege::MAX_IDENTITY_RELATIONS;
@@ -1276,7 +1276,8 @@ fn name_limit_applies_to_distinct_names() {
     )
     .expect("duplicates are not counted twice");
     assert_eq!(premise.roots, vec!["v".to_string()]);
-    let err = capture_premise_in_txn(
+    // 入力の長さが上限の 2 倍を超えても、異なる名前が少なければ通る（同じ表を何度も参照する正当な文を拒否しない）。
+    capture_premise_in_txn(
         &begin_read(&f.storage),
         TENANT,
         &s,
@@ -1285,6 +1286,59 @@ fn name_limit_applies_to_distinct_names() {
         Vec::new(),
         dup(MAX_IDENTITY_RELATIONS * 2 + 1),
     )
-    .expect_err("oversized input is rejected");
+    .expect("long input with few distinct names");
+    // 異なる名前が上限を超えれば拒否する（`54000`）。
+    let many: Vec<String> = (0..=MAX_IDENTITY_RELATIONS)
+        .map(|i| format!("x{i}"))
+        .collect();
+    let err = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        Want::all("v", PRIV_SELECT),
+        Vec::new(),
+        many,
+    )
+    .expect_err("too many distinct names");
     assert_eq!(err.wire_code(), "54000");
+}
+
+/// ロールの不一致の各形: 現在ロールだけが違う（`SET ROLE` 後）、宣言時に `SET ROLE` 中で `RESET ROLE` 後の操作、
+/// 呼び出し元の Tx がある経路。どれも `34000`（カーソルを残す）。
+#[test]
+fn role_mismatch_covers_set_role_reset_role_and_caller_txn() {
+    let f = fixture("role-mismatch-forms");
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    // 宣言時: ログインロール 99、現在ロール ROLE（SET ROLE 中）。
+    let mut declared = SessionState::default();
+    declared.bind_role_ids(ROLE, 99);
+    let premise = capture_on(&begin_read(&f.storage), "v", &declared);
+    // 同じログインロールのまま現在ロールだけが違う。
+    let mut other_current = SessionState::default();
+    other_current.bind_role_ids(55, 99);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &other_current
+        )),
+        "34000"
+    );
+    // RESET ROLE 後（現在ロール = ログインロール）。
+    let mut reset = SessionState::default();
+    reset.bind_role_ids(99, 99);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &reset)),
+        "34000"
+    );
+    // 呼び出し元の Tx がある経路でも、読み取り源を引く前に `34000`。
+    let w = f.storage.begin_write_txn().expect("begin write");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, Some(&w), &premise, &reset)),
+        "34000"
+    );
+    // 宣言時と同じロールの組なら、ロールの照合は通る。
+    assert!(check_roles(&premise, &declared).is_ok());
 }

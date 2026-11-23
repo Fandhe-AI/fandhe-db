@@ -284,11 +284,12 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
     ))
 }
 
-/// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
+/// 起点・要求の名前の件数が閉包の上限（`MAX_IDENTITY_RELATIONS`）を超えたときの `54000`。
 fn too_many_relations() -> SqlSurfaceError {
     SqlSurfaceError::payload_too_large("referenced relation definitions exceed the limit")
 }
 
+/// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
 fn lookup_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::ViewLimitExceeded(_) => {
@@ -419,7 +420,8 @@ fn visibility_in_txn<R: ReadSource>(
 }
 
 /// 宣言時の前提を、宣言と同じ読み取り源 `src` 1 つで記録する（#3340 の `DECLARE` が、行の生成と同じ読み取り源で呼ぶ）。
-/// **契約**: `roots` には利用者が書いた名前を過不足なく渡す（SCHEMA の USAGE の再検査は `roots` だけから導く）。
+/// **契約**: `src` は、カーソルの行を生成した読み取り源と同一であること（別の・古い読み取り源を渡すと、実際に読んだ表が不在
+/// 扱いになって要求から外れ、ACL の再検査の対象にならない）。`roots` には利用者が書いた名前を過不足なく渡す（SCHEMA の USAGE の再検査は `roots` だけから導く）。
 /// `parsed_relations` だけに入れた名前（ビューの展開先など）は USAGE の再検査の対象にならないため、利用者が書いた
 /// `sc.t` を `parsed_relations` にだけ渡すと、`sc` の USAGE の取り消しを検知できない（結線側 #3340 の責務）。
 /// 起点が解決できない（`Missing`）なら `55000`、保持量の上限超過は `54000`（`DECLARE` を失敗させる）。
@@ -442,23 +444,18 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // する（ADR D4）。権限の再判定が見る relation の定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。
     // トークン走査由来の名前候補は構文語・別名の誤分類がありうるので、権限ゲート（`evaluate_in_txn`）と同じく、解析が実在を
     // 確認しておらずカタログにも無い候補は起点に加えない（加えると `Missing` で宣言が失敗する）。件数は閉包の上限で縛る。
-    // 粗い検査: 重複を含む入力の長さが上限の 2 倍を超えるものは即拒否する（untrusted 入力。正確な上限は重複を除いた
-    // 名前の数に適用する）。
-    if roots.len().saturating_add(parsed_relations.len()) > MAX_IDENTITY_RELATIONS.saturating_mul(2)
-    {
-        return Err(too_many_relations());
-    }
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut origin_roots: Vec<String> = Vec::new();
     for name in roots.into_iter().chain(parsed_relations.iter().cloned()) {
+        // 上限は重複を除いた名前の数に適用し、集合の構築中に打ち切る（同じ表を何度も参照する正当な文は拒否しない）。
         if seen.insert(name.clone()) {
+            if origin_roots.len() >= MAX_IDENTITY_RELATIONS {
+                return Err(too_many_relations());
+            }
             origin_roots.push(name);
         }
     }
     let mut roots = origin_roots;
-    if roots.len() > MAX_IDENTITY_RELATIONS {
-        return Err(too_many_relations());
-    }
     // 権限の要求の名前は、同じ読み取り源で実在を確認できたものだけを起点に加え、要求にも残す。解析が確認しておらずカタログに
     // も無い候補（トークン走査由来の構文語・別名の誤分類）は、起点から外すだけでなく要求からも除く（ACL の再検査と定義の
     // 照合の対象を揃える。後から同名の無関係な表が作られても、その表の権限で閉じない）。
@@ -516,6 +513,21 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     Ok(premise)
 }
 
+/// 宣言時のロールとの照合（ADR D4 の判定順の先頭）。宣言時と異なるロール（ログインロール・現在ロールのどちらか一方でも）は、
+/// 不在と同じ `34000` でカーソルを残し、読み取り Tx の開設・定義・権限の判定より先に返す（他のロールのカーソルの存在や
+/// 状態を、読み取りの失敗や `42501`・`55000` の応答差で漏らさない）。
+pub(crate) fn check_roles(
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+) -> Result<(), HeldCursorInvalidated> {
+    if session.session_role_id() != premise.session_role_id
+        || session.current_role_id() != premise.current_role_id
+    {
+        return Err(HeldCursorInvalidated::RoleMismatch);
+    }
+    Ok(())
+}
+
 /// 再検査の定義の段（ADR D4 の 1）。ロールの食い違いと、記録した relation の解決・定義（実表の定義を含む）の照合だけを
 /// 行い、通れば現在の relation の解決結果と実表定義の保持量を返す。権限・可視性には進まない（呼び出し元の Tx 側の
 /// 定義変更を、確定済み側の権限失効より先に扱うため、[`recheck_at_operation`] が段ごとに両読み取り源へ適用する）。
@@ -524,14 +536,9 @@ fn recheck_definitions_in_txn<R: ReadSource>(
     premise: &HeldCursorPremise,
     session: &SessionState,
 ) -> Result<(Vec<RelationFingerprintEntry>, usize), HeldCursorInvalidated> {
-    use HeldCursorInvalidated::{PremiseChanged, RoleMismatch};
-    // 宣言時と異なるロール（ADR D4）は、不在と同じ `34000` でカーソルを残す。定義・権限の判定より先に返し、他のロールの
-    // カーソルの定義や権限の状態を応答差で漏らさない。
-    if session.session_role_id() != premise.session_role_id
-        || session.current_role_id() != premise.current_role_id
-    {
-        return Err(RoleMismatch);
-    }
+    use HeldCursorInvalidated::PremiseChanged;
+    // 入口（`recheck_at_operation`）が済ませたロールの照合を、契約違反への防御としてもう一度行う。
+    check_roles(premise, session)?;
     // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
     // 比較できなければ（上限超過・読み取り失敗）`55000`。版を含むので、同じ定義で作り直した relation も食い違う。
     let now =
@@ -548,12 +555,13 @@ fn recheck_definitions_in_txn<R: ReadSource>(
 }
 
 /// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
-/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、定義 → 切替先ロール → 権限 → 可視性。
+/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、ロールの照合（[`check_roles`]。`34000`） → 定義 → 切替先ロール → 権限 → 可視性。
 pub(crate) fn recheck_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
 ) -> Result<(), HeldCursorInvalidated> {
+    check_roles(premise, session)?;
     let defs = recheck_definitions_in_txn(src, premise, session)?;
     recheck_privileges_in_txn(src, premise, session)?;
     recheck_visibility_in_txn(src, premise, session, defs)
@@ -660,6 +668,9 @@ pub(crate) fn recheck_at_operation(
     session: &SessionState,
 ) -> Result<(), HeldCursorInvalidated> {
     use redb::ReadableDatabase;
+    // ロールの照合は読み取り Tx の開設より前に行う（別ロールの操作が、読み取りの失敗で `55000`（閉じる）になって
+    // カーソルの存在を知らせない）。
+    check_roles(premise, session)?;
     let rt = storage
         .db()
         .begin_read()
