@@ -1,0 +1,275 @@
+//! 持ち越したカーソル（`WITH HOLD`）の前提を、操作ごとに **1 つの読み取り源** で照合し直す再検査のコア
+//! （ADR `docs/design/sql-cursor-with-hold.md` D4「権限・定義・可視性の再検査」と「照合の基準」・Issue #3573）。
+//!
+//! 役割: 宣言時の前提（参照先の定義の指紋・権限の要求・可視性の指紋・読み手のロール）を [`HeldCursorPremise`] に記録し、
+//! `FETCH`／`MOVE`／Describe／中断 portal の再開のたびに「定義 → 切替先ロール → 権限 → 可視性」の順で照合し直す。
+//! 全段は入口で開いた読み取り源 `src` を引数で受け取り、段の内側では読み取り Tx を開かない。段ごとに別の読み取りを
+//! 使うと、ビューの定義を狭める置換と `SELECT` の付与が同じ commit で確定したとき、定義の照合は commit 前、ACL の判定は
+//! commit 後を読み、どの確定状態でも許されなかった組で照合が通って保持行を返してしまう（P0）。
+//!
+//! 呼び出し元（結線は #3340。それまでは単体テストだけが呼ぶ）: `core.rs` の Tx 外の `FETCH`／`MOVE`、wire-server の
+//! Describe(Portal)・中断 portal の再開が [`recheck_at_operation`] を呼ぶ。`DECLARE` は宣言時に開いた 1 つの読み取り源で
+//! [`capture_premise_in_txn`] を呼ぶ。判定は既存の関数（`catalog::privilege::relation_identity_closure_in_txn`・
+//! `catalog::role::role_can_set_in_txn`・`sql::privilege_gate::read` の `evaluate_in_txn`・`sql::policy_applicability::decide`）に
+//! 読み取り源を渡すだけで、第 2 の判定系は作らない。
+//!
+//! 契約:
+//! - 失敗は [`HeldCursorInvalidated`] で、どの variant も「カーソルを閉じる・行を返さない」を意味する（固定文言の
+//!   `42501` か `55000`）。閉じない失敗（名前・ロールの照合の `34000`、後退走査の拒否）とは型で分ける
+//! - 照合できなかった（読み取り Tx の開設・カタログの読み取りの失敗、上限超過）場合は「変化なし」に倒さず `55000` で閉じる
+//!   （fail-closed）。内部の原因はエラーへ載せない（relation 名・ロール ID・テナントを含めない）
+//! - カタログ由来の入力（ACL・メンバーシップ・行セキュリティの状態・ポリシー・定義）は必ず引数の読み取り源から読む。
+//!   セッション由来の入力（所有者相当・現在ロール・`row_security`）はカタログを読まないので読み取りが分かれない
+//! - テナントは宣言したセッションのもの。ACL・ポリシー・メンバーシップはキーの先頭がテナントで分かれ、他テナントの
+//!   状態は結果を変えない。`table_generation` は使わない（他テナントの書き込みの有無を観測させない）
+//!
+//! spec 対応（ポインタのみ）: WIRE-27・RLS-7・SQL-40。
+
+// 結線は #3340（`WITH HOLD` の受理と同時に FETCH／MOVE／Describe へ繋ぐ）。それまでは単体テストだけが呼ぶ。
+#![cfg_attr(not(test), allow(dead_code))]
+
+use crate::catalog::policy::encode_policy_def;
+use crate::catalog::privilege::{
+    relation_identity_closure_in_txn, RelationIdentity, MAX_IDENTITY_BYTES,
+};
+use crate::catalog::row_security::row_security_state_in_txn;
+use crate::catalog::CatalogError;
+use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::lexer::Token;
+use crate::sql::mode::SessionState;
+use crate::sql::policy_applicability::{decide, PolicyActor, PolicyDecision};
+use crate::sql::privilege_gate::columns::Want;
+use crate::sql::privilege_gate::{read, Principal};
+use crate::storage::read_source::ReadSource;
+use crate::storage::Storage;
+
+/// 再検査の失敗。**どの variant もそのカーソルを閉じ、行を返さない**（ADR D4「結果」）。`34000` のように
+/// カーソルを残す失敗はこの型に含めない（型で分けて、閉じ忘れを構造上作らない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldCursorInvalidated {
+    /// 権限・切替先ロールの資格が失われた（固定文言の `42501`）。
+    PrivilegeLost,
+    /// 参照先の消失・定義の変化・可視性の変化、または照合できなかった（固定文言の `55000`）。
+    PremiseChanged,
+}
+
+impl HeldCursorInvalidated {
+    /// 利用者へ返すエラー。文言は固定で、カーソル名・relation 名・ロール ID・テナントを含めない。
+    pub(crate) fn into_error(self) -> SqlSurfaceError {
+        match self {
+            Self::PrivilegeLost => SqlSurfaceError::RelationPermissionDenied,
+            Self::PremiseChanged => SqlSurfaceError::CursorNoLongerValid,
+        }
+    }
+
+    /// 失敗したカーソルを閉じるか。常に真（呼び出し元が分岐を持たないための固定）。
+    pub(crate) const fn closes_cursor(self) -> bool {
+        true
+    }
+}
+
+/// 可視性の指紋 1 件（表 1 つ分）。利用者ポリシーを適用するかの判定とその入力、適用しうるポリシー定義の符号化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibilityPrint {
+    relation: String,
+    enabled: bool,
+    forced: bool,
+    /// `policy_applicability::decide` の結果（0: Skip、1: Apply、2: RejectRowSecurityOff）。
+    decision: u8,
+    /// ポリシー定義の符号化（名前の昇順）。
+    policies: Vec<Vec<u8>>,
+}
+
+/// 宣言時の前提の記録。held 登録簿のカーソルが持ち、操作ごとに [`recheck_in_txn`] へ渡す。
+#[derive(Debug, Clone)]
+pub(crate) struct HeldCursorPremise {
+    tenant: String,
+    session_role_id: Option<u64>,
+    current_role_id: Option<u64>,
+    /// 内側 SELECT が名指しした relation（ビューは展開前の名前）。定義の指紋の起点。
+    roots: Vec<String>,
+    /// 定義の指紋（起点から入れ子まで辿った全 relation）。
+    identities: Vec<(String, RelationIdentity)>,
+    /// 権限ゲートへ渡した要求。`evaluate_in_txn` へそのまま渡す。
+    wants: Vec<Want>,
+    tokens: Vec<Token>,
+    parsed_relations: Vec<String>,
+    visibility: Vec<VisibilityPrint>,
+}
+
+/// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
+fn lookup_error(e: CatalogError) -> SqlSurfaceError {
+    match e {
+        CatalogError::ViewLimitExceeded(_) => {
+            SqlSurfaceError::payload_too_large("referenced relation definitions exceed the limit")
+        }
+        other => crate::catalog::table_lookup_error(other),
+    }
+}
+
+/// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
+/// 唯一の計算点。判定は `policy_applicability::decide` を通し、所有者の扱いは暫定で常に非所有者（`policies_apply` と同じ）。
+fn visibility_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    actor: &PolicyActor,
+    identities: &[(String, RelationIdentity)],
+) -> Result<Vec<VisibilityPrint>, SqlSurfaceError> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for (name, identity) in identities {
+        // ポリシーが付くのは表だけ。ビュー・matview は基底表の指紋が覆う。
+        if !matches!(identity, RelationIdentity::Table) {
+            continue;
+        }
+        let state = row_security_state_in_txn(src, tenant, name).map_err(lookup_error)?;
+        let decision = match decide(state, actor, false) {
+            PolicyDecision::Skip => 0u8,
+            PolicyDecision::Apply => 1,
+            PolicyDecision::RejectRowSecurityOff => 2,
+        };
+        let defs = crate::catalog::policy::list_policies_in_source(src, tenant, name)
+            .map_err(lookup_error)?;
+        let mut policies = Vec::with_capacity(defs.len());
+        for def in &defs {
+            let bytes = encode_policy_def(def).map_err(lookup_error)?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_IDENTITY_BYTES {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "referenced relation definitions exceed the limit",
+                ));
+            }
+            policies.push(bytes);
+        }
+        out.push(VisibilityPrint {
+            relation: name.clone(),
+            enabled: state.enabled,
+            forced: state.forced,
+            decision,
+            policies,
+        });
+    }
+    Ok(out)
+}
+
+/// 宣言時の前提を、宣言と同じ読み取り源 `src` 1 つで記録する（#3340 の `DECLARE` が、行の生成と同じ読み取り源で呼ぶ）。
+/// 起点が解決できない（`Missing`）なら `55000`、保持量の上限超過は `54000`（`DECLARE` を失敗させる）。
+pub(crate) fn capture_premise_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    session: &SessionState,
+    roots: Vec<String>,
+    wants: Vec<Want>,
+    tokens: Vec<Token>,
+    parsed_relations: Vec<String>,
+) -> Result<HeldCursorPremise, SqlSurfaceError> {
+    // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
+    read::recorded_relation_names(&wants)?;
+    crate::sql::privilege_gate::columns::check_explicit_count(&wants)?;
+    let identities = relation_identity_closure_in_txn(src, &roots).map_err(lookup_error)?;
+    if identities
+        .iter()
+        .any(|(_, id)| matches!(id, RelationIdentity::Missing))
+    {
+        return Err(SqlSurfaceError::CursorNoLongerValid);
+    }
+    let actor = PolicyActor::from_session(session);
+    let visibility = visibility_in_txn(src, tenant, &actor, &identities)?;
+    Ok(HeldCursorPremise {
+        tenant: tenant.to_string(),
+        session_role_id: session.session_role_id(),
+        current_role_id: session.current_role_id(),
+        roots,
+        identities,
+        wants,
+        tokens,
+        parsed_relations,
+        visibility,
+    })
+}
+
+/// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
+/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、定義 → 切替先ロール → 権限 → 可視性。
+pub(crate) fn recheck_in_txn<R: ReadSource>(
+    src: &R,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+) -> Result<(), HeldCursorInvalidated> {
+    use HeldCursorInvalidated::{PremiseChanged, PrivilegeLost};
+    // ロールの照合（`34000`。閉じない）は呼び出し元の前段。ここへ来て食い違うのは契約違反なので、行を返さず閉じる。
+    if session.session_role_id() != premise.session_role_id
+        || session.current_role_id() != premise.current_role_id
+    {
+        return Err(PremiseChanged);
+    }
+    // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
+    let now = relation_identity_closure_in_txn(src, &premise.roots).map_err(|_| PremiseChanged)?;
+    if now
+        .iter()
+        .any(|(_, id)| matches!(id, RelationIdentity::Missing))
+        || now != premise.identities
+    {
+        return Err(PremiseChanged);
+    }
+    // 2. `SET ROLE` 中なら、セッションのロールから現在ロールへ引き続き切り替えられるか（`SET ROLE` の認可と同じ判定）。
+    if premise.current_role_id != premise.session_role_id {
+        let (Some(from), Some(to)) = (premise.session_role_id, premise.current_role_id) else {
+            return Err(PrivilegeLost);
+        };
+        match crate::catalog::role::role_can_set_in_txn(src, &premise.tenant, from, to) {
+            Ok(true) => {}
+            Ok(false) => return Err(PrivilegeLost),
+            Err(_) => return Err(PremiseChanged),
+        }
+    }
+    // 3. 記録した要求を宣言時と同じ関数で判定する。解決は 1. で済んでいるので、残る `42P01` 等は `55000` に揃える。
+    let principal = Principal::from_session(session);
+    read::recheck_recorded_in_txn(
+        &principal,
+        src,
+        &premise.tenant,
+        &premise.wants,
+        &premise.tokens,
+        &premise.parsed_relations,
+    )
+    .map_err(|e| {
+        if e.wire_code() == "42501" {
+            PrivilegeLost
+        } else {
+            PremiseChanged
+        }
+    })?;
+    // 4. 可視性の指紋。
+    let actor = PolicyActor::from_session(session);
+    let visibility =
+        visibility_in_txn(src, &premise.tenant, &actor, &now).map_err(|_| PremiseChanged)?;
+    if visibility != premise.visibility {
+        return Err(PremiseChanged);
+    }
+    Ok(())
+}
+
+/// 操作ごとの入口。確定済みカタログの読み取り Tx を **入口で 1 回だけ** 開いて [`recheck_in_txn`] へ渡す。
+/// 呼び出し元の Tx が未 commit の変更を持つ（`own_txn` が `Some`）場合は、同じコアをその Tx の見え方でもう 1 回通し、
+/// 両方が通るときだけ `Ok` にする（厳しい側。両方失敗なら確定済み側の誤りを返す）。読み取り Tx を開けなければ
+/// 「変化なし」に倒さず `55000` で閉じる。
+pub(crate) fn recheck_at_operation(
+    storage: &Storage,
+    own_txn: Option<&redb::WriteTransaction>,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+) -> Result<(), HeldCursorInvalidated> {
+    use redb::ReadableDatabase;
+    let rt = storage
+        .db()
+        .begin_read()
+        .map_err(|_| HeldCursorInvalidated::PremiseChanged)?;
+    recheck_in_txn(&rt, premise, session)?;
+    match own_txn {
+        Some(w) => recheck_in_txn(w, premise, session),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

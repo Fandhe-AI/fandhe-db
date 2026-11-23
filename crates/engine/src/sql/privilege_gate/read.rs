@@ -362,17 +362,7 @@ pub(super) fn require_relations_bits(
     read_snap: Option<&redb::ReadTransaction>,
     parsed_relations: &[String],
 ) -> Result<(), SqlSurfaceError> {
-    let mut names: Vec<String> = Vec::new();
-    for w in wants {
-        if !names.contains(&w.relation) {
-            names.push(w.relation.clone());
-        }
-        if names.len() > MAX_READ_RELATION_REFS {
-            return Err(SqlSurfaceError::payload_too_large(
-                "too many relation references",
-            ));
-        }
-    }
+    let names = recorded_relation_names(wants)?;
     if names.is_empty() {
         return Ok(());
     }
@@ -478,6 +468,55 @@ pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
         )?;
     }
     Ok(())
+}
+
+/// 持ち越したカーソルの再検査（`sql::cursor_recheck`。ADR `docs/design/sql-cursor-with-hold.md` D4・Issue #3573）用の
+/// 入口。宣言時に権限ゲートへ渡した要求（`wants`・名前解決済みトークン・解析が確認した relation 名）を、呼び出し元が
+/// 開いた読み取り源 `src` 1 つで判定し直す。名前の導出・件数の上限・列数の上限は [`require_relations_bits`] と同じ検査を
+/// 通し、判定は [`evaluate_in_txn`] へそのまま渡す（第 2 の判定系を作らない）。`src` 以外のカタログは読まない。
+/// 現在ロール未束縛・運用者権限の主体は、宣言時と同じく ACL を引かずに通す。
+pub(crate) fn recheck_recorded_in_txn<R: crate::storage::read_source::ReadSource>(
+    principal: &Principal,
+    src: &R,
+    tenant: &str,
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+) -> Result<(), SqlSurfaceError> {
+    if !principal.needs_acl_lookup() {
+        return Ok(());
+    }
+    let names = recorded_relation_names(wants)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    columns::check_explicit_count(wants)?;
+    evaluate_in_txn(
+        principal,
+        src,
+        tenant,
+        &names,
+        wants,
+        tokens,
+        parsed_relations,
+    )
+}
+
+/// 要求の並びから relation 名の種類を集める（重複除去。[`MAX_READ_RELATION_REFS`] 超過は `54000`）。
+/// [`require_relations_bits`] の名前の導出と、持ち越したカーソルの記録・再検査が共有する。
+pub(crate) fn recorded_relation_names(wants: &[Want]) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut names: Vec<String> = Vec::new();
+    for w in wants {
+        if !names.contains(&w.relation) {
+            names.push(w.relation.clone());
+        }
+        if names.len() > MAX_READ_RELATION_REFS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many relation references",
+            ));
+        }
+    }
+    Ok(names)
 }
 
 /// 表名を直接受け取る入口（HTTP 表層の bound 読み取り API）用。`table` は解決済みの relation キー。
