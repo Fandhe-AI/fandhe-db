@@ -348,12 +348,17 @@ fn do_rejects_operation_id_without_recording_or_executing() {
     assert!(!recorded(&core, "alice", "y"));
 }
 
-/// 動的 SQL（`EXECUTE '<文>'`）の `FETCH`／`MOVE` でも、引用付きの向き語・文頭語を含む形は区切り語を
-/// 省略できず、通常の SQL と同じ `42601` のまま（Issue #3556。`0A000` へ変わらない）。
+/// 動的 SQL（`EXECUTE '<文>'`）の `FETCH`／`MOVE` は、区切り語（`FROM`／`IN`）の省略を受理せず、
+/// 引用なし・引用付きのどちらも従来どおり `42601` のまま（Issue #3556。PL/pgSQL ではカーソル文自体が
+/// 対象外で、省略を受理する利点が無い。`0A000` へ変わらず、`EXCEPTION WHEN syntax_error` で捕捉できる）。
 #[test]
-fn execute_string_quoted_cursor_motion_keeps_syntax_error() {
+fn execute_string_cursor_motion_without_delimiter_stays_syntax_error() {
     let (core, _g) = setup("sql68-exec-motion", None, None, LedgerMode::Optional);
     for stmt in [
+        "FETCH c",
+        "MOVE c",
+        "FETCH NEXT c",
+        "MOVE NEXT c",
         r#"FETCH "next" c"#,
         r#"MOVE "next" c"#,
         r#""FETCH" c"#,
@@ -365,6 +370,18 @@ fn execute_string_quoted_cursor_motion_keeps_syntax_error() {
         ));
         assert_eq!(fail(&core, "alice", &body).0, "42601", "{stmt}");
     }
+}
+
+/// 上の拒否は `EXCEPTION WHEN syntax_error` で捕捉できる（従来どおりの条件名と SQLSTATE）。
+#[test]
+fn execute_string_cursor_motion_syntax_error_is_catchable() {
+    let (core, _g) = setup("sql68-exec-motion-catch", None, None, LedgerMode::Optional);
+    let body = do_lit(
+        "BEGIN EXECUTE 'FETCH c'; EXCEPTION WHEN syntax_error THEN \
+         INSERT INTO t (n) VALUES (7); END",
+    );
+    run(&core, "alice", &body).expect("syntax_error is caught");
+    assert_eq!(count(&core, "alice", "t"), 1, "handler ran");
 }
 
 #[test]

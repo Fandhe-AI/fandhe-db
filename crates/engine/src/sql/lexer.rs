@@ -436,7 +436,7 @@ pub(crate) fn requote_legacy_value_function_columns(tokens: &mut [Token]) {
 /// 未引用が真偽リテラルを意味する形式）は戻さない。`= true` のような値位置は対象外。
 /// 呼び出し元は `sql::view`（参照時）・カタログのビュー本文検査・作成時の自己検証。
 pub(crate) fn tokenize_stored_view_body(input: &str) -> Result<Vec<Token>, LexError> {
-    let mut tokens = tokenize_impl(input, false, true, true, None, false)?;
+    let mut tokens = tokenize_impl(input, false, true, true, None)?;
     requote_legacy_value_function_columns(&mut tokens);
     if input.starts_with(STORED_BODY_BOOL_LITERAL_MARKER) {
         return Ok(tokens);
@@ -547,14 +547,14 @@ pub(crate) fn quoted_bool_word_in_leaf_position(tokens: &[Token], i: usize) -> b
 /// のみが受理する。両者は [`tokenize_impl`] を共有し、この関数の既存の受理・拒否
 /// 契約は一切変えない）。
 pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, false, false, None, false)
+    tokenize_impl(input, false, false, false, None)
 }
 
 /// 本実装自身が描画した SQL（[`render_tokens`]・ビュー本文の正規化描画）の再字句解析。
 /// [`tokenize`] と同一だが、SCHEMA 配下の内部キーの引用形（`"#<id>.<name>"`）を受理する
 /// （利用者入力には使わない。Issue #1717）。
 pub(crate) fn tokenize_rendered(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, false, true, None, false)
+    tokenize_impl(input, false, false, true, None)
 }
 
 /// 括弧なし SQL 値関数の予約語か（大小無視。SQL-37・Issue #1586。引用付きの同名識別子を
@@ -577,14 +577,7 @@ pub(crate) fn is_value_function_keyword(s: &str) -> bool {
 /// 返したトークン列を許可リストの `Parser` 以外へ渡す場合は [`demote_quoted_null`] で
 /// `Ident` へ戻す（識別子位置では従来どおり `Ident` として扱うため）。
 pub fn tokenize_marked(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, false, None, false)
-}
-
-/// [`tokenize_marked`] に、`FETCH`／`MOVE` 文の引用付き識別子の印（[`Token::QuotedNull`]）を加えた
-/// engine 内部専用の字句解析（Issue #3556）。公開の [`tokenize_marked`] の返り値は変えず、引用の有無を
-/// 区別する必要があるカーソル文の構文解析（`sql::cursor`）へ渡す経路だけが呼ぶ。
-pub(crate) fn tokenize_marked_motion(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, false, true, false, None, true)
+    tokenize_impl(input, false, true, false, None)
 }
 
 /// 引用付き `NULL` の [`Token::QuotedNull`] を `Token::Ident` へ戻す（引用情報を捨てる。
@@ -611,13 +604,7 @@ pub fn demote_quoted_null(tokens: Vec<Token>) -> Vec<Token> {
 /// プロトコル・許可リスト構造検証（`sql::allowlist`）は引き続き [`tokenize`]
 /// （`$` を拒否する既定の字句解析）を使う。
 pub fn tokenize_with_params(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, true, true, false, None, false)
-}
-
-/// [`tokenize_with_params`] の `FETCH`／`MOVE` 引用印つき版（[`tokenize_marked_motion`] と同じ目的。
-/// 拡張クエリの Parse 経路が使う。Issue #3556）。
-pub(crate) fn tokenize_with_params_motion(input: &str) -> Result<Vec<Token>, LexError> {
-    tokenize_impl(input, true, true, false, None, true)
+    tokenize_impl(input, true, true, false, None)
 }
 
 /// [`tokenize_with_params`] と同一の字句解析に、各トークンが二重引用符付き識別子から作られたかを
@@ -631,7 +618,7 @@ pub(crate) fn tokenize_with_params_quoted(
     input: &str,
 ) -> Result<(Vec<Token>, Vec<bool>), LexError> {
     let mut quoted_at: Vec<usize> = Vec::new();
-    let tokens = tokenize_impl(input, true, true, false, Some(&mut quoted_at), false)?;
+    let tokens = tokenize_impl(input, true, true, false, Some(&mut quoted_at))?;
     let mut quoted = vec![false; tokens.len()];
     for i in quoted_at {
         if let Some(q) = quoted.get_mut(i) {
@@ -650,7 +637,6 @@ fn tokenize_impl(
     mark_quoted_null: bool,
     allow_internal_keys: bool,
     mut quoted_out: Option<&mut Vec<usize>>,
-    mark_motion: bool,
 ) -> Result<Vec<Token>, LexError> {
     if input.len() > MAX_INPUT_LEN {
         return Err(LexError {
@@ -660,10 +646,6 @@ fn tokenize_impl(
     }
 
     let mut tokens = Vec::new();
-    // 文頭語が二重引用符付きの `"FETCH"`／`"MOVE"` か。その場合は後続の識別子もすべて `QuotedNull` にして
-    // 引用情報を保つ（文頭語の引用は `Ident` に潰れるため。`parse_motion_tokens` が区切り語の省略を
-    // 引用を含まない形に限る判定に使う。Issue #3556）。
-    let mut quoted_motion_head = false;
     let mut chars = input.char_indices().peekable();
 
     while let Some(&(offset, c)) = chars.peek() {
@@ -872,12 +854,6 @@ fn tokenize_impl(
                     byte_offset: offset,
                 });
             }
-            if mark_motion
-                && tokens.is_empty()
-                && (content.eq_ignore_ascii_case("FETCH") || content.eq_ignore_ascii_case("MOVE"))
-            {
-                quoted_motion_head = true;
-            }
             if content.eq_ignore_ascii_case("true") || content.eq_ignore_ascii_case("false") {
                 tokens.push(Token::QuotedBoolWord(content.to_string()));
             } else if (mark_quoted_null
@@ -886,9 +862,6 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
-                    // `FETCH`／`MOVE` の引用付き識別子（向き語・`ALL`・`IN`・カーソル名）は引用なしの語と
-                    // 区別して読む（区切り語の省略を受理するのは引用を含まない形だけ。Issue #3556）。
-                    || (mark_motion && is_fetch_move_head(&tokens))
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
                 || is_value_function_keyword(content)
@@ -1203,7 +1176,6 @@ fn tokenize_impl(
             }
             match keyword_from_str(&word) {
                 Some(kw) => tokens.push(Token::Keyword(kw)),
-                None if quoted_motion_head => tokens.push(Token::QuotedNull(word)),
                 None => tokens.push(Token::Ident(word)),
             }
             advance_to(&mut chars, next_offset);
@@ -1403,12 +1375,6 @@ fn is_create_function_head(tokens: &[Token]) -> bool {
     let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Ident(x)) if x.eq_ignore_ascii_case(w));
     word(0, "CREATE")
         && (word(1, "FUNCTION") || (word(1, "OR") && word(2, "REPLACE") && word(3, "FUNCTION")))
-}
-
-/// 先頭が `FETCH`／`MOVE`（引用の有無は問わない）か（Issue #3556）。
-fn is_fetch_move_head(tokens: &[Token]) -> bool {
-    matches!(tokens.first(), Some(Token::Ident(a))
-        if a.eq_ignore_ascii_case("FETCH") || a.eq_ignore_ascii_case("MOVE"))
 }
 
 /// 走査済みのトークン列が、標準形の本体（`RETURN <式>`・`BEGIN ATOMIC ...`）に入っているか
