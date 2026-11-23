@@ -950,7 +950,7 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 /// `WITH HOLD` カーソルの定義の指紋の材料（Issue #3574。ADR `docs/design/sql-cursor-with-hold.md` D4。WIRE-27）。
 /// [`IdentityScope::HeldCursor`] で閉包を取り、matview は `base_relations` を再帰的に辿って基底表まで届かせる。
 /// 件数・バイトの上限と重複の打ち切りは portal と共通で、超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
-/// matview の定義の破損・依存先の欠落は `Err(CorruptSchema)`（fail-closed。宣言時も再照合時も同じ）。`ReadSource` を受けるのは、宣言時の
+/// matview の定義の破損・matview／ビューの基底の欠落・依存関係の循環は `Err(CorruptSchema)`（fail-closed。宣言時も再照合時も同じ）。`ReadSource` を受けるのは、宣言時の
 /// 1 つのスナップショットで取るため。
 #[cfg_attr(not(test), allow(dead_code))] // #3340 の定義の再検査が使う。それまではテストだけが呼ぶ
 pub(crate) fn held_cursor_definition_identity_in_txn<R: ReadSource>(
@@ -970,6 +970,8 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
     let mut total_bytes = 0usize;
     let mut queue: Vec<String> = roots.to_vec();
     let mut cursor = 0usize;
+    // HeldCursor でだけ集める依存の辺（ビュー・matview から依存先へ）。循環の検出に使う。
+    let mut edges: Vec<(String, Vec<String>)> = Vec::new();
     while let Some(name) = queue.get(cursor).cloned() {
         cursor += 1;
         if out.iter().any(|(n, _)| *n == name) {
@@ -995,6 +997,16 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
         }
         if let RelationIdentity::View(bytes) = &identity {
             let def = super::decode_view_def(bytes)?;
+            // HeldCursor ではビューの基底表も実在を必須にする（欠落を `Missing` のまま指紋に載せない。fail-closed）。
+            // 本文由来の参照名は、システムカタログ等の仮想 relation を正当に含みうるため実在検査の対象にしない。
+            if scope == IdentityScope::HeldCursor
+                && !relation_exists_in_txn(src, &def.base_relation)?
+            {
+                return Err(CatalogError::CorruptSchema(
+                    "view base relation missing".to_string(),
+                ));
+            }
+            let edge_start = queue.len();
             queue.push(def.base_relation.clone());
             // 保存済みの本文は展開側と同じ字句解析（bool リテラルのマーカー・引用された内部キーを受理）で読む。
             // 読めない本文は展開側でも検証に失敗する破損として、辿りきれない入れ子を見逃さず拒否する。
@@ -1003,6 +1015,12 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             queue.extend(crate::sql::search_path::resolved_relation_ref_names(
                 &tokens,
             ));
+            if scope == IdentityScope::HeldCursor {
+                edges.push((
+                    name.clone(),
+                    queue.iter().skip(edge_start).cloned().collect(),
+                ));
+            }
         }
         if scope == IdentityScope::HeldCursor {
             if let RelationIdentity::MaterializedView(bytes) = &identity {
@@ -1040,12 +1058,32 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                     }
                 }
                 // 集合一致を確認済みの本文由来の依存先を一度だけ積む（一覧との二重投入を避ける）。
+                edges.push((name.clone(), body_relations.clone()));
                 queue.extend(body_relations);
             }
         }
         out.push((name, identity));
     }
+    if has_dependency_cycle(edges) {
+        return Err(CatalogError::CorruptSchema(
+            "cyclic relation dependency".to_string(),
+        ));
+    }
     Ok(out)
+}
+
+/// 辺（定義を持つ relation → その依存先）に循環があるか。依存先を持たなくなった relation を繰り返し取り除き、
+/// 残りがあれば循環（共有された正常な依存先＝菱形は残らない）。辺の数は [`MAX_IDENTITY_RELATIONS`] で抑えられる。
+fn has_dependency_cycle(mut remaining: Vec<(String, Vec<String>)>) -> bool {
+    loop {
+        let names: std::collections::HashSet<String> =
+            remaining.iter().map(|(n, _)| n.clone()).collect();
+        let before = remaining.len();
+        remaining.retain(|(_, deps)| deps.iter().any(|d| names.contains(d)));
+        if remaining.len() == before {
+            return !remaining.is_empty();
+        }
+    }
 }
 
 impl Storage {

@@ -1080,9 +1080,59 @@ fn held_cursor_closure_rejects_missing_base_relation() {
     .expect("remove base");
     assert!(matches!(
         held(&s, &["mv_gone"]),
-        Err(CatalogError::CorruptSchema(_))
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("missing")
     ));
     assert!(portal(&s, &["mv_gone"]).is_ok());
+}
+
+/// ビューの基底表が欠落した定義は、ビューを根にしても matview 越しでも `CorruptSchema`（`Missing` を指紋に載せない）。
+#[test]
+fn held_cursor_closure_rejects_missing_view_base_relation() {
+    let (_g, s) = open("priv-held-view-missing");
+    put_view(&s, "v_orphan", "t_gone", "SELECT a FROM t_gone");
+    assert!(matches!(
+        held(&s, &["v_orphan"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("missing")
+    ));
+    mk_table(&s, "t1");
+    mk_matview(&s, "mv_via", &["v_orphan"]);
+    assert!(matches!(
+        held(&s, &["mv_via"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("missing")
+    ));
+}
+
+/// matview が自身を依存先に持つ循環は `CorruptSchema`。同じ依存先を複数の経路が共有する菱形は通る。
+#[test]
+fn held_cursor_closure_rejects_matview_cycle_but_allows_shared_base() {
+    let (_g, s) = open("priv-held-cycle");
+    mk_table(&s, "t1");
+    mk_matview(&s, "mv_a", &["t1"]);
+    mk_matview(&s, "mv_b", &["mv_a"]);
+    // mv_b の定義（mv_a を読む）を mv_a のキーへ複製し、mv_a が自身を読む破損を作る。
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        let bytes = m.get("mv_b")?.expect("mv_b").value().to_vec();
+        m.insert("mv_a", bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("make cycle");
+    assert!(matches!(
+        held(&s, &["mv_a"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("cyclic")
+    ));
+    assert!(matches!(
+        held(&s, &["mv_b"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("cyclic")
+    ));
+
+    let (_g2, s2) = open("priv-held-diamond");
+    mk_table(&s2, "t1");
+    put_view(&s2, "v1", "t1", "SELECT a FROM t1");
+    put_view(&s2, "v2", "t1", "SELECT a FROM t1");
+    mk_matview(&s2, "mv_d", &["v1", "v2"]);
+    let ids = held(&s2, &["mv_d"]).expect("diamond");
+    assert_eq!(ids.iter().filter(|(k, _)| k == "t1").count(), 1);
 }
 
 /// 構文として読めない保存本文の matview は `CorruptSchema`（参照名を抽出できても指紋を作らない）。

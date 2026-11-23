@@ -199,7 +199,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     matview・ビューを経て基底表まで届く）。到達した表は `RelationIdentity::TableSchema`、すなわち `CATALOG_TABLE` の格納バイト列
     （`replace_fingerprint` が表について使う材料と同じ）で表すので、基底表の `ALTER TABLE` も 1 つの関数で検知する。不在は
     `RelationIdentity::Missing`。件数（`MAX_IDENTITY_RELATIONS`）・バイト（`MAX_IDENTITY_BYTES`）の上限と重複の打ち切りは
-    portal と共通で、超過は `54000`、matview 定義の破損は fail-closed。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
+    portal と共通で、超過は `54000`、matview 定義の破損・matview とビューの基底の欠落・依存関係の循環は `CorruptSchema` で fail-closed（宣言時も再照合時も同じ入口が同じエラーを返す。#3340 の呼び出し元は `55000` とカーソル閉鎖に結び付ける）。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
     DDL の経路だけで、行の書き込みの経路（`tenant.rs`）は触れない（行の書き込みで指紋が変わらないことは #3574 の `EngineCore`
     経由のテストで固定した。持ち越したカーソルでの E2E の固定は #3340）
   - **作成ごとの識別子（新設を #3340 の要件にする）**: 閉包が保持する定義のバイト列（ビュー・matview の定義、表の格納バイト列）は内容を比べるため、参照先を `DROP` してから同じキー・
