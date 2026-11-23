@@ -32,8 +32,8 @@ use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
-    relation_definition_fingerprint_in_txn, relation_exists_in_txn, schema_privileges_in_txn,
-    RelationFingerprintEntry, RelationIdentity, MAX_IDENTITY_BYTES,
+    relation_definition_fingerprint_in_txn, relation_identity_in_txn, schema_privileges_in_txn,
+    RelationFingerprintEntry, RelationIdentity, MAX_IDENTITY_BYTES, MAX_IDENTITY_RELATIONS,
 };
 use crate::catalog::relation_revision::RELATION_REVISION_RETAINED_BYTES;
 use crate::catalog::role::{
@@ -222,7 +222,10 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
         total = total
             .saturating_add(string_bytes(&e.name))
             .saturating_add(std::mem::size_of::<RelationFingerprintEntry>())
-            .saturating_add(e.identity.retained_bytes())
+            .saturating_add(match &e.identity {
+                RelationIdentity::View(b) | RelationIdentity::MaterializedView(b) => b.capacity(),
+                RelationIdentity::Missing | RelationIdentity::Table => 0,
+            })
             .saturating_add(e.table_definition.capacity());
     }
     total = total.saturating_add(spare_bytes(
@@ -406,6 +409,9 @@ fn visibility_in_txn<R: ReadSource>(
 }
 
 /// 宣言時の前提を、宣言と同じ読み取り源 `src` 1 つで記録する（#3340 の `DECLARE` が、行の生成と同じ読み取り源で呼ぶ）。
+/// **契約**: `roots` には利用者が書いた名前を過不足なく渡す（SCHEMA の USAGE の再検査は `roots` だけから導く）。
+/// `parsed_relations` だけに入れた名前（ビューの展開先など）は USAGE の再検査の対象にならないため、利用者が書いた
+/// `sc.t` を `parsed_relations` にだけ渡すと、`sc` の USAGE の取り消しを検知できない（結線側 #3340 の責務）。
 /// 起点が解決できない（`Missing`）なら `55000`、保持量の上限超過は `54000`（`DECLARE` を失敗させる）。
 pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     src: &R,
@@ -426,6 +432,12 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // する（ADR D4）。権限の再判定が見る relation の定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。
     // トークン走査由来の名前候補は構文語・別名の誤分類がありうるので、権限ゲート（`evaluate_in_txn`）と同じく、解析が実在を
     // 確認しておらずカタログにも無い候補は起点に加えない（加えると `Missing` で宣言が失敗する）。件数は閉包の上限で縛る。
+    // 重複排除の走査（O(n²)）の前に、件数を閉包と同じ上限で縛る（untrusted 入力）。
+    if roots.len().saturating_add(parsed_relations.len()) > MAX_IDENTITY_RELATIONS {
+        return Err(SqlSurfaceError::payload_too_large(
+            "referenced relation definitions exceed the limit",
+        ));
+    }
     for name in parsed_relations.iter().map(String::as_str) {
         if !roots.iter().any(|r| r == name) {
             roots.push(name.to_string());
@@ -433,9 +445,18 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     }
     for want in &wants {
         let name = want.relation.as_str();
+        // 実在は、後段の定義の指紋と同じ根拠（同一性が `Missing` でない）で判定する。
         if !roots.iter().any(|r| r == name)
-            && relation_exists_in_txn(src, name).map_err(lookup_error)?
+            && !matches!(
+                relation_identity_in_txn(src, name).map_err(lookup_error)?,
+                RelationIdentity::Missing
+            )
         {
+            if roots.len() >= MAX_IDENTITY_RELATIONS {
+                return Err(SqlSurfaceError::payload_too_large(
+                    "referenced relation definitions exceed the limit",
+                ));
+            }
             roots.push(name.to_string());
         }
     }
