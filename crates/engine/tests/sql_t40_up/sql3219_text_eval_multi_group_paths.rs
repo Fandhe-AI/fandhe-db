@@ -74,6 +74,26 @@ const BOB: &[(u64, &str, Visibility)] = &[
     (1008, "alpha alpha alpha", Visibility::Private),
 ];
 
+/// 加算順感度用の専用 fixture の本文を作る。文書長 9 で alpha・beta・gamma の tf が各 1 以上の全 3 つ組
+/// （28 文書）。全文書が 3 語すべてを含み文書長も同じなので df・dl が等しく、各グループの BM25 は tf だけで
+/// 決まる同一関数になる。tf の順列違いは数学的には同点だが、浮動小数の加算は結合的でないため、グループの
+/// 加算順で和の最下位ビットが変わり、疎順位・同点群が変わる（前提はテスト側で検証する）。
+fn order_bodies() -> Vec<String> {
+    let names = ["alpha", "beta", "gamma"];
+    let mut out = Vec::new();
+    for a in 1..=7usize {
+        for b in 1..=(8 - a) {
+            let c = 9 - a - b;
+            let body: Vec<&str> = [(0, a), (1, b), (2, c)]
+                .iter()
+                .flat_map(|&(n, k)| std::iter::repeat_n(names[n], k))
+                .collect();
+            out.push(body.join(" "));
+        }
+    }
+    out
+}
+
 const QUERIES: &[&str] = &[
     "alpha or beta",
     "beta or alpha",
@@ -502,4 +522,46 @@ fn polluted(q: &str) -> Vec<Expect> {
             score_bits: h.score.to_bits(),
         })
         .collect()
+}
+
+/// 3 グループの加算順を入れ替えると疎順位・同点群が変わる fixture で、SQL 結果が「入力順加算」の
+/// オラクルと一致し、評価器がグループを並べ替えていないことを固定する（レビュー指摘 P2）。
+#[test]
+fn sql3219_group_addition_order_is_preserved_through_sql() {
+    let bodies = order_bodies();
+    let order: Vec<(u64, Option<&str>)> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i as u64 + 1, Some(b.as_str())))
+        .collect();
+    let (_g, core) = open("sql3219-order", &[("ord", &order, false)]);
+    let names = ["alpha", "beta", "gamma"];
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let queries: Vec<String> = perms
+        .iter()
+        .map(|p| p.map(|i| names[i]).join(" or "))
+        .collect();
+    // 前提アサーション: 加算順の入れ替えだけで疎順位（同点群を含む）が変わる検索語の組が存在する。
+    let sparse_ranks = |q: &str| -> Vec<(u64, Option<u32>)> {
+        oracle(&order, q)
+            .0
+            .iter()
+            .map(|e| (e.id, e.sparse))
+            .collect()
+    };
+    let base = sparse_ranks(&queries[0]);
+    assert!(
+        queries.iter().any(|q| sparse_ranks(q) != base),
+        "fixture must be sensitive to group addition order"
+    );
+    for q in &queries {
+        assert_matches_oracle(&core, "ord", &order, q);
+    }
 }
