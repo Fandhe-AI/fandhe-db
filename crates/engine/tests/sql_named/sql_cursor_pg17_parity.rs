@@ -15,6 +15,8 @@
 //!   3. ケースごとに新しい `BEGIN` → `DECLARE c {SCROLL|NO SCROLL} CURSOR FOR SELECT id FROM t ORDER BY id`
 //!      → 開始位置 → 対象文 → プローブ → `ROLLBACK` を `psql -X -At`（`\set VERBOSITY sqlstate`）で流し、
 //!      標準出力と標準エラーを分けて記録する（エラーを savepoint で回復して後続を流さない）。
+//! - 曖昧な形（単独の向き語・名前だけ・`IN`／`ALL` の位置など）は `AMBIGUOUS_FORMS_PG17`（PostgreSQL
+//!   17.12・Debian 17.12-1.pgdg13+1 実測）で照合する。再採取は同じ手順でコンテナ名を一意にし、ポートを公開しない。
 //! - PG の「指定なし」カーソルは計画次第で後ろ向きを許すため TSV に載せない。本実装は指定なしを
 //!   NO SCROLL と同じに扱う（意図した差。`docs/design/sql-cursor.md`）。
 //! - テナント越境は 3 テナントで固定する（他テナントの行が行・件数・位置・`wire_code` に影響しない）。
@@ -190,7 +192,7 @@ fn replay(
     (result, probe)
 }
 
-/// TSV の全行（向き × 位置 × 修飾語 × FETCH／MOVE）を、`FROM`／`IN` と末尾 `;` の有無で再現して照合する。
+/// TSV の全行（向き × 位置 × 修飾語 × FETCH／MOVE）を、`FROM`／`IN`／省略と末尾 `;` の有無で再現して照合する。
 /// 指定なしのカーソルは NO SCROLL と同じ結果になる（意図した差）ことも同時に確かめる。
 #[test]
 fn directions_match_pg17_measurements() {
@@ -215,6 +217,8 @@ fn directions_match_pg17_measurements() {
             stmt.to_string(),
             format!("{stmt};"),
             stmt.replace(" FROM c", " IN c"),
+            // FROM／IN を省いた形（Issue #3556。`FETCH FROM c` は `FETCH c` になる）。
+            stmt.replace(" FROM c", " c"),
         ] {
             let (result, probe) = replay(&engine, &caller, head, start, &variant, relative);
             if (result.as_str(), probe.as_str()) != (want_result, want_probe) {
@@ -313,9 +317,8 @@ fn duplicate_cursor_name_differs_from_pg17_by_design() {
     assert_eq!(err.wire_code(), "22000");
 }
 
-/// `WITH HOLD`（PG17 は受理）は `0A000`、`FROM`／`IN` の省略（PG17 は受理）は `42601`。
-/// `BINARY`（PG17 は受理）は意図した `0A000`。
-// tracked: #3340, #3534
+/// `WITH HOLD`（PG17 は受理）は `0A000`。`BINARY`（PG17 は受理）は意図した `0A000`。
+// tracked: #3340
 // intentional: docs/design/sql-cursor.md
 #[test]
 fn forms_accepted_by_pg17_but_rejected_here_stay_fail_closed() {
@@ -343,18 +346,100 @@ fn forms_accepted_by_pg17_but_rejected_here_stay_fail_closed() {
             .expect_err(sql);
         assert_eq!(err.wire_code(), code, "{sql}");
     }
-    for sql in ["FETCH c", "MOVE c"] {
+}
+
+/// 向き語・件数・カーソル名の区別（曖昧な形）の PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）実測
+/// （Issue #3556）。設定はカーソル `c`（未使用）・`next`（2 行読了）・`forward`（3 行）・`prior`（4 行）・
+/// `first`（1 行）。いずれも `SELECT id FROM t ORDER BY id`（id 1..=5）の SCROLL カーソルで、
+/// 各文を新しい Tx で実行する。再採取は上のモジュール doc の手順に、一意なコンテナ名・ポート非公開で
+/// 当該設定を加える。`err:` の文は Tx が Failed になることも確かめる。
+const AMBIGUOUS_FORMS_PG17: &[(&str, &str)] = &[
+    ("FETCH c", "rows:1"),
+    ("MOVE c", "move:1"),
+    ("FETCH next", "rows:3"),
+    ("FETCH forward", "rows:4"),
+    ("FETCH prior", "rows:5"),
+    ("FETCH first", "rows:2"),
+    ("MOVE next", "move:1"),
+    ("FETCH NEXT next", "rows:3"),
+    ("FETCH FORWARD forward", "rows:4"),
+    ("FETCH FORWARD next", "rows:3"),
+    ("FETCH BACKWARD next", "rows:1"),
+    ("FETCH prior prior", "rows:3"),
+    ("FETCH FIRST next", "rows:1"),
+    ("FETCH 1 c", "rows:1"),
+    ("FETCH -1 c", "rows:"),
+    ("FETCH +2 c", "rows:1,2"),
+    ("FETCH 0 c", "rows:"),
+    ("FETCH ALL c", "rows:1,2,3,4,5"),
+    ("MOVE ALL c", "move:5"),
+    ("MOVE 3 c", "move:3"),
+    ("FETCH FORWARD 2 c", "rows:1,2"),
+    ("FETCH FORWARD -1 c", "rows:"),
+    ("FETCH FORWARD c", "rows:1"),
+    ("FETCH BACKWARD c", "rows:"),
+    ("FETCH BACKWARD ALL c", "rows:"),
+    ("FETCH RELATIVE 2 c", "rows:2"),
+    ("FETCH RELATIVE 0 c", "rows:"),
+    ("FETCH LAST c", "rows:5"),
+    ("FETCH ABSOLUTE 2 c", "rows:2"),
+    ("FETCH FROM next", "rows:3"),
+    ("FETCH IN c", "rows:1"),
+    ("FETCH PRIOR IN c", "rows:"),
+    ("FETCH ALL", "err:42601"),
+    ("FETCH FORWARD ALL", "err:42601"),
+    ("FETCH in", "err:42601"),
+    ("FETCH NEXT in", "err:42601"),
+    ("FETCH FROM", "err:42601"),
+    ("FETCH NEXT FROM", "err:42601"),
+    ("FETCH 5", "err:42601"),
+    ("FETCH ABSOLUTE c", "err:42601"),
+    ("FETCH PRIOR 1 c", "err:42601"),
+    ("FETCH NEXT c d", "err:42601"),
+    ("FETCH FIRST 2 ROWS ONLY", "err:42601"),
+    ("FETCH FORWARD NEXT FROM c", "err:42601"),
+    ("FETCH - - 1 c", "err:42601"),
+    ("FETCH FROM IN", "err:42601"),
+    ("MOVE ALL", "err:42601"),
+    ("MOVE in", "err:42601"),
+    ("FETCH absolute", "err:34000"),
+    ("FETCH missing", "err:34000"),
+];
+
+/// 曖昧な形の結果・SQLSTATE が PG17 実測（[`AMBIGUOUS_FORMS_PG17`]）と一致する。
+#[test]
+fn ambiguous_fetch_forms_match_pg17_measurements() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_ids(&engine, &caller, &[1, 2, 3, 4, 5], "ja");
+    let mut mismatches = Vec::new();
+    for (stmt, want) in AMBIGUOUS_FORMS_PG17 {
         let (mut session, mut txn) = open_txn(
             &engine,
             &caller,
             "DECLARE c SCROLL CURSOR",
-            &format!("SELECT id FROM {TABLE} LIMIT 10"),
+            &format!("SELECT id FROM {TABLE} LIMIT 100"),
         );
-        let err = engine
-            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
-            .expect_err(sql);
-        assert_eq!(err.wire_code(), "42601", "{sql}");
+        for (name, advance) in [("next", 2), ("forward", 3), ("prior", 4), ("first", 1)] {
+            for sql in [
+                format!("DECLARE {name} SCROLL CURSOR FOR SELECT id FROM {TABLE} LIMIT 100"),
+                format!("FETCH {advance} FROM {name}"),
+            ] {
+                engine
+                    .execute_sql_in_txn(&caller, &mut session, &mut txn, &sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+        }
+        let got = run_result(&engine, &caller, &mut session, &mut txn, stmt);
+        if got.starts_with("err:") {
+            assert_eq!(txn.status(), TransactionStatus::Failed, "{stmt}");
+        }
+        if got != *want {
+            mismatches.push(format!("{stmt}: got {got} want {want}"));
+        }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 // --- 3 テナントの越境 ---------------------------------------------------------------
@@ -384,7 +469,7 @@ fn id_and_mark(result: &engine::sql::exec::QueryResult) -> Vec<(u64, String)> {
 /// 他テナントの行を後から足しても各テナントの結果は完全に一致する。
 #[test]
 fn three_tenants_see_only_their_own_rows_counts_and_positions() {
-    let script: [&str; 8] = [
+    let script: [&str; 12] = [
         "FETCH LAST FROM c",
         "FETCH ABSOLUTE -1 FROM c",
         "FETCH BACKWARD ALL FROM c",
@@ -393,6 +478,11 @@ fn three_tenants_see_only_their_own_rows_counts_and_positions() {
         "MOVE FORWARD ALL FROM c",
         "MOVE ABSOLUTE 2 FROM c",
         "FETCH PRIOR FROM c",
+        // FROM／IN を省いた形（Issue #3556）。
+        "FETCH LAST c",
+        "FETCH BACKWARD ALL c",
+        "MOVE ALL c",
+        "MOVE ABSOLUTE 2 c",
     ];
     let run_all = |extra_rows_present: bool| {
         let (engine, path) = new_core();
@@ -457,8 +547,16 @@ fn three_tenants_see_only_their_own_rows_counts_and_positions() {
             "move:3",
             "move:1",
             "rows:1",
+            "rows:3",
+            "rows:2,1",
+            "move:3",
+            "move:1",
         ]
     );
+    assert_eq!(together[1][8], "rows:105");
+    assert_eq!(together[2][8], "rows:207");
+    assert_eq!(together[1][10], "move:5");
+    assert_eq!(together[2][10], "move:7");
     // b（5 行）・c（7 行）の件数は自分の行数だけで決まる。
     assert_eq!(together[1][4], "move:5");
     assert_eq!(together[2][4], "move:7");
@@ -492,6 +590,10 @@ fn other_tenant_sessions_get_the_same_34000_for_every_direction() {
         "MOVE ABSOLUTE 2 FROM c",
         "MOVE 0 FROM c",
         "MOVE FORWARD ALL FROM absent_cursor",
+        "FETCH c",
+        "FETCH LAST c",
+        "MOVE c",
+        "MOVE ABSOLUTE 2 c",
     ] {
         for caller in &callers[1..] {
             let mut session = SessionState::default();

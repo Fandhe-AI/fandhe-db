@@ -365,7 +365,7 @@ pub(crate) fn validate_declare_tokens_structure_only(
     validate_declare_tokens(tokens, &AlwaysExistsLookup, limits)
 }
 
-/// `FETCH [ <direction> ] { FROM | IN } <name>`（Issue #3173・#3174・#3335・WIRE-15・WIRE-27 (1)）。
+/// `FETCH [ <direction> ] [ FROM | IN ] <name>`（Issue #3173・#3174・#3335・WIRE-15・WIRE-27 (1)）。
 ///
 /// `<direction>` は `NEXT`・`PRIOR`・`FIRST`・`LAST`・`ABSOLUTE <n>`・`RELATIVE <n>`・
 /// `<n>`・`ALL`・`FORWARD [<n> | ALL]`・`BACKWARD [<n> | ALL]`（`<n>` は符号付き整数）。
@@ -376,7 +376,9 @@ pub(crate) fn validate_declare_tokens_structure_only(
 /// `ABSOLUTE`／`RELATIVE` の数値は位置であり返す行は高々 1 行のため行数上限は適用せず、
 /// `u32` に収まらない値のみ `42601`。
 ///
-/// `FROM`／`IN` の省略・`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
+/// `FROM`／`IN` は任意（Issue #3556）。残りが 1 トークンだけの形は名前のみで `NEXT` と同じ
+/// （単独の向き語もカーソル名）。`IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
+/// 名前が来る形は件数なしとして読む。`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
 /// fail-closed に拒否する（未知の形を前方向へ読み替える fail-open 経路を作らない）。
 /// 向き語と `IN` は `Token::Ident`（大小無視）のみ受理する。字句解析は `IN` 等の引用を
 /// 区別しない（従来挙動と同じ）が、受理後の意味は引用なしと同一で無害。
@@ -393,7 +395,7 @@ pub(crate) fn validate_fetch_tokens(
     Ok(CursorStatement::Fetch { name, direction })
 }
 
-/// `MOVE [ <direction> ] { FROM | IN } <name>`（Issue #3336・WIRE-27・WIRE-15）。
+/// `MOVE [ <direction> ] [ FROM | IN ] <name>`（Issue #3336・WIRE-27・WIRE-15）。
 ///
 /// 向きと件数の文法・上限検証・拒否集合は `FETCH` と完全に同一（[`validate_fetch_tokens`] と
 /// 共通の [`parse_motion_tokens`] を呼ぶ薄い入口）。違いはエラー文言が `MOVE` になることだけ。
@@ -415,22 +417,26 @@ fn parse_motion_tokens(
     // 末尾の単一 `;` を受理する（Issue #3171）。
     let tokens = crate::sql::lexer::strip_one_trailing_semicolon(tokens);
     let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
+    // 残りが 1 トークンだけの形は名前だけ（PG17 の `fetch_args: cursor_name`）で NEXT として読む。
+    // 単独の向き語（`FETCH next` 等）もカーソル名になる。数値・`FROM`・`IN`・`ALL`・記号は
+    // 名前にならず 42601（fail-closed）。
+    if let [only] = rest {
+        let name = parse_motion_cursor_name(only, kind)?;
+        let n = crate::sql::parser::validate_search_limit_with(1, result_limits)
+            .map(FetchCount::Rows)?;
+        return Ok((name, FetchDirection::Forward(n)));
+    }
     let (direction, rest) = parse_fetch_direction(rest, result_limits, kind)?;
+    // `FROM`／`IN` は PG17 と同じく任意（Issue #3556）。
     let rest = match rest.split_first() {
         Some((Token::Keyword(Keyword::From), tail)) => tail,
         Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => tail,
-        _ => return Err(SqlSurfaceError::unsupported("expected FROM or IN")),
+        _ => rest,
     };
     let (name_token, rest) = rest.split_first().ok_or_else(|| {
         SqlSurfaceError::unsupported(format!("malformed {} statement", kind.label()))
     })?;
-    let (Token::Ident(raw_name) | Token::QuotedNull(raw_name)) = name_token else {
-        return Err(SqlSurfaceError::unsupported(format!(
-            "malformed {} statement",
-            kind.label()
-        )));
-    };
-    let name = validate_cursor_name(raw_name)?;
+    let name = parse_motion_cursor_name(name_token, kind)?;
     if !rest.is_empty() {
         return Err(SqlSurfaceError::unsupported(format!(
             "unsupported clause after {} statement",
@@ -438,6 +444,35 @@ fn parse_motion_tokens(
         )));
     }
     Ok((name, direction))
+}
+
+/// `FETCH`／`MOVE` の名前位置のトークンをカーソル名として検証する。`IN` は PG17 で予約語の
+/// ため名前にしない（`FETCH FROM IN` 等の曖昧さを除く）。それ以外は識別子契約
+/// （[`validate_cursor_name`]）に従う。
+fn parse_motion_cursor_name(token: &Token, kind: CursorMotion) -> Result<String, SqlSurfaceError> {
+    let (Token::Ident(raw_name) | Token::QuotedNull(raw_name)) = token else {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "malformed {} statement",
+            kind.label()
+        )));
+    };
+    if matches!(token, Token::Ident(w) if w.eq_ignore_ascii_case("IN")) {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "malformed {} statement",
+            kind.label()
+        )));
+    }
+    validate_cursor_name(raw_name)
+}
+
+/// 件数を伴わない向き語（`FORWARD`／`BACKWARD`）の直後かどうか。`FROM`／`IN`、または
+/// 名前トークン（`ALL` 以外の識別子）が続くときは件数が無い。
+fn at_name_or_from_in(rest: &[Token]) -> bool {
+    match rest.first() {
+        Some(Token::QuotedNull(_)) => true,
+        Some(Token::Ident(w)) => !w.eq_ignore_ascii_case("ALL"),
+        _ => at_from_or_in(rest),
+    }
 }
 
 /// `FROM`／`IN` の直前（向き語の後ろに件数が無い）かどうか。
@@ -548,7 +583,7 @@ fn parse_fetch_direction<'a>(
     }
     if is("FORWARD") || is("BACKWARD") {
         let backward = is("BACKWARD");
-        if at_from_or_in(tail) {
+        if at_name_or_from_in(tail) {
             let n = next_one()?;
             let direction = if backward {
                 FetchDirection::Backward(n)
@@ -1375,7 +1410,9 @@ mod tests {
     fn fetch_dir(sql: &str) -> Result<FetchDirection, SqlSurfaceError> {
         match validate_fetch_tokens(&tokens_of(sql), &Default::default())? {
             CursorStatement::Fetch { name, direction } => {
-                assert_eq!(name, "c", "{sql}");
+                // 名前は文の最後の語（省略形では単独の向き語が名前になる。Issue #3556）。
+                let last = sql.trim_end_matches(';').split_whitespace().last();
+                assert_eq!(Some(name.as_str()), last, "{sql}");
                 Ok(direction)
             }
             other => panic!("not a FETCH: {other:?}"),
@@ -1426,6 +1463,28 @@ mod tests {
             ("FETCH 0 FROM c", Current { backward: false }),
             ("FETCH FROM c", Forward(Rows(1))),
             ("FETCH IN c", Forward(Rows(1))),
+            // FROM／IN 省略形（Issue #3556）。
+            ("FETCH c", Forward(Rows(1))),
+            ("FETCH next", Forward(Rows(1))),
+            ("FETCH forward", Forward(Rows(1))),
+            ("FETCH NEXT c", Forward(Rows(1))),
+            ("FETCH NEXT next", Forward(Rows(1))),
+            ("FETCH FORWARD forward", Forward(Rows(1))),
+            ("FETCH FORWARD c", Forward(Rows(1))),
+            ("FETCH BACKWARD next", Backward(Rows(1))),
+            ("FETCH PRIOR c;", Backward(Rows(1))),
+            ("FETCH FIRST next", Absolute(1)),
+            ("FETCH LAST c", Absolute(-1)),
+            ("FETCH ALL c", Forward(All)),
+            ("FETCH 1 c", Forward(Rows(1))),
+            ("FETCH -1 c", Backward(Rows(1))),
+            ("FETCH 0 c", Current { backward: false }),
+            ("FETCH ABSOLUTE 2 c", Absolute(2)),
+            ("FETCH RELATIVE 2 c", Relative(2)),
+            ("FETCH RELATIVE 0 c", Current { backward: false }),
+            ("FETCH FORWARD 2 c", Forward(Rows(2))),
+            ("FETCH BACKWARD ALL c", Backward(All)),
+            ("FETCH FROM next", Forward(Rows(1))),
             ("FETCH LAST FROM c;", Absolute(-1)),
             ("FETCH BACKWARD ALL IN c;", Backward(All)),
         ] {
@@ -1436,7 +1495,17 @@ mod tests {
     #[test]
     fn fetch_rejects_malformed_forms_with_42601() {
         for sql in [
-            "FETCH ALL c",
+            "FETCH ALL",
+            "FETCH FORWARD ALL",
+            "FETCH in",
+            "FETCH NEXT in",
+            "FETCH NEXT FROM",
+            "FETCH 5",
+            "FETCH ABSOLUTE c",
+            "FETCH PRIOR 1 c",
+            "FETCH NEXT c d",
+            "FETCH FROM IN",
+            "FETCH FIRST 2 ROWS ONLY",
             "FETCH ALL 3 FROM c",
             "FETCH ALL ALL FROM c",
             "FETCH FORWARD ALL ALL FROM c",
@@ -1460,10 +1529,6 @@ mod tests {
             "FETCH FORWARD NEXT FROM c",
             "FETCH FORWARD FORWARD 1 FROM c",
             "FETCH NEXT 3 FROM c",
-            "FETCH c",
-            "FETCH PRIOR c",
-            "FETCH NEXT c",
-            "FETCH 1 c",
             "FETCH 1 IN FROM c",
             "FETCH 1 FROM IN c",
             "FETCH 1 FROM c extra",
@@ -1484,6 +1549,7 @@ mod tests {
         // 行数として扱う件数は絶対値が上限（既定 10000）を超えると 22000（従来どおり）。
         for sql in [
             "FETCH 10001 FROM c",
+            "FETCH 10001 c",
             "FETCH -10001 FROM c",
             "FETCH FORWARD 10001 FROM c",
             "FETCH FORWARD -10001 FROM c",
@@ -2346,12 +2412,12 @@ mod tests {
     fn move_rejects_malformed_forms_with_42601() {
         for sql in [
             "MOVE",
-            "MOVE c",
-            "MOVE NEXT c",
+            "MOVE ALL",
+            "MOVE in",
             "MOVE FROM",
             "MOVE FROM c extra",
             "MOVE PRIOR 1 IN c",
-            "MOVE FORWARD --1 IN c",
+            "MOVE FORWARD - - 1 IN c",
             "MOVE 4294967296 IN c",
             "MOVE ABSOLUTE 4294967296 IN c",
             "MOVE FROM ALL",

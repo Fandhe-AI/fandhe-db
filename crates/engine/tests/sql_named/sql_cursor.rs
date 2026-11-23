@@ -2034,6 +2034,9 @@ fn fetch_directions_respect_tenant_boundary() {
         "FETCH BACKWARD ALL FROM c",
         "FETCH 0 FROM c",
         "FETCH LAST FROM missing_cursor",
+        "FETCH c",
+        "FETCH LAST c",
+        "FETCH missing_cursor",
     ] {
         let mut b_session = SessionState::default();
         let mut b_txn = engine.new_session_transaction();
@@ -2057,6 +2060,9 @@ fn parse_sql_prepared_accepts_fetch_directions() {
         "FETCH BACKWARD ALL FROM c;",
         "FETCH 0 FROM c",
         "FETCH PRIOR IN c",
+        "FETCH c",
+        "FETCH NEXT c;",
+        "MOVE c",
     ] {
         engine
             .parse_sql_prepared(sql)
@@ -2064,16 +2070,96 @@ fn parse_sql_prepared_accepts_fetch_directions() {
     }
 }
 
-/// `FROM`／`IN` の省略は向きではなく文法の任意要素のため今回の範囲外で、前方向へ読み替えず
-/// `42601` で拒否する（fail-closed）。
-// tracked: #3534
+/// `FROM`／`IN` を省いた FETCH／MOVE（Issue #3556・WIRE-27）が、`FROM` 付きと同じ行・位置・
+/// 件数になる。各形を同じ開始位置（id 3 を読んだ直後）から両形で流して突き合わせる。
 #[test]
-fn fetch_without_from_or_in_is_rejected_for_now() {
+fn fetch_and_move_without_from_or_in_match_from_forms() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
-    seed_rows(&engine, &caller, 2);
-    for sql in ["FETCH c", "FETCH PRIOR c", "FETCH NEXT c"] {
+    seed_rows(&engine, &caller, 5);
+    let forms = [
+        "NEXT",
+        "PRIOR",
+        "FIRST",
+        "LAST",
+        "ABSOLUTE 2",
+        "RELATIVE 1",
+        "RELATIVE -1",
+        "2",
+        "-1",
+        "0",
+        "ALL",
+        "FORWARD",
+        "FORWARD 2",
+        "BACKWARD",
+        "BACKWARD 2",
+        "BACKWARD ALL",
+    ];
+    let run = |tail: &str, with_from: bool| {
+        let (mut session, mut txn) = open_cursor_txn(&engine, &caller, "DECLARE c SCROLL CURSOR");
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH 3 FROM c");
+        let sep = if with_from { "FROM " } else { "" };
+        let f = fetch_ids(
+            &engine,
+            &caller,
+            &mut session,
+            &mut txn,
+            &format!("FETCH {tail} {sep}c"),
+        );
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{tail}");
+        let after = fetch_ids(
+            &engine,
+            &caller,
+            &mut session,
+            &mut txn,
+            "FETCH FORWARD 1 FROM c",
+        );
+        let (mut session, mut txn) = open_cursor_txn(&engine, &caller, "DECLARE c SCROLL CURSOR");
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH 3 FROM c");
+        let m = move_count(
+            &engine,
+            &caller,
+            &mut session,
+            &mut txn,
+            &format!("MOVE {tail} {sep}c"),
+        );
+        let m_after = fetch_ids(
+            &engine,
+            &caller,
+            &mut session,
+            &mut txn,
+            "FETCH FORWARD 1 FROM c",
+        );
+        (f, after, m, m_after)
+    };
+    for tail in forms {
+        assert_eq!(run(tail, false), run(tail, true), "{tail}");
+    }
+    // 向きなし（名前だけ）は NEXT、`;` あり・IN でも同じ。
+    let (mut session, mut txn) = open_cursor_txn(&engine, &caller, "DECLARE c SCROLL CURSOR");
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH c"),
+        vec![1]
+    );
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH c;"),
+        vec![2]
+    );
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH IN c"),
+        vec![3]
+    );
+    assert_eq!(
+        move_count(&engine, &caller, &mut session, &mut txn, "MOVE c"),
+        1
+    );
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH c"),
+        vec![5]
+    );
+    // 構文として拒否する形は Tx を Failed にする。
+    for sql in ["FETCH ALL", "FETCH 5", "FETCH NEXT IN", "FETCH PRIOR 1 c"] {
         let (mut session, mut txn) = open_cursor_txn(&engine, &caller, "DECLARE c SCROLL CURSOR");
         let err = engine
             .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
@@ -2081,6 +2167,38 @@ fn fetch_without_from_or_in_is_rejected_for_now() {
         assert_eq!(err.wire_code(), "42601", "{sql}");
         assert_eq!(txn.status(), TransactionStatus::Failed, "{sql}");
     }
+}
+
+/// 向き語と同じ綴りのカーソル名（Issue #3556）。単独なら名前、向き語＋名前なら向きと名前。
+#[test]
+fn fetch_treats_lone_direction_word_as_cursor_name() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_rows(&engine, &caller, 3);
+    let (mut session, mut txn) = open_cursor_txn(&engine, &caller, "DECLARE next SCROLL CURSOR");
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH next"),
+        vec![1]
+    );
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH NEXT next"),
+        vec![2]
+    );
+    assert_eq!(
+        fetch_ids(&engine, &caller, &mut session, &mut txn, "FETCH FROM next"),
+        vec![3]
+    );
+    assert_eq!(
+        fetch_ids(
+            &engine,
+            &caller,
+            &mut session,
+            &mut txn,
+            "FETCH BACKWARD next"
+        ),
+        vec![2]
+    );
 }
 
 // --- MOVE（Issue #3336・WIRE-27） --------------------------------------------------
@@ -2187,7 +2305,12 @@ fn move_respects_tenant_boundary_and_counts_only_visible_rows() {
         ),
         3
     );
-    for sql in ["MOVE NEXT FROM c", "MOVE NEXT FROM missing_cursor"] {
+    for sql in [
+        "MOVE NEXT FROM c",
+        "MOVE NEXT FROM missing_cursor",
+        "MOVE c",
+        "MOVE ALL c",
+    ] {
         let mut b_session = SessionState::default();
         let mut b_txn = engine.new_session_transaction();
         engine
@@ -2213,12 +2336,13 @@ fn move_describes_as_no_data_and_rejects_bad_syntax() {
         .describe_parsed_in_txn(&session, &txn, &parsed)
         .expect("describe")
         .is_none());
-    for sql in [
-        "MOVE c",
-        "MOVE NEXT c",
-        "MOVE PRIOR 1 FROM c",
-        "MOVE $1 FROM c",
-    ] {
+    // 省略形の MOVE も NoData（Issue #3556）。
+    let parsed = engine.parse_sql("MOVE c").expect("parse MOVE c");
+    assert!(engine
+        .describe_parsed_in_txn(&session, &txn, &parsed)
+        .expect("describe")
+        .is_none());
+    for sql in ["MOVE ALL", "MOVE PRIOR 1 FROM c", "MOVE $1 FROM c"] {
         let err = engine.parse_sql(sql).expect_err(sql);
         assert_eq!(err.wire_code(), "42601", "{sql}");
     }
