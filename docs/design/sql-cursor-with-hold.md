@@ -588,6 +588,10 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   - 名前付き portal を `max_rows=1` で中断し、`COMMIT` が確定した後に応答が `state=may_be_committed` のエラーへ差し替わって
     接続が続く場合、portal は Tx 世代の終了で失効し、破棄の後の `FETCH` は `34000` を返す（wire 層の `PortalStore` の失効から
     閉鎖の要求までを通しで確かめる。層 A の `state=may_be_committed` のケースでは確認できない）。未受信の行は返さない
+  - 前の Tx で持ち越した個体を、後続 Tx の中の名前付き `FETCH` portal に `max_rows=1` で束縛して中断し、Sync を越えて保持したまま、
+    遅延 `FOREIGN KEY` 違反で `COMMIT` が `23503` を返した後、同じ接続でその個体への `FETCH` が `34000` を返す（確定前の失敗経路でも、
+    `PortalStore` の失効から閉鎖の要求までが出ることを通しで確かめる。層 A は閉鎖要求を模擬するため、この経路の欠落は検出できない）。
+    未受信の行は返さない
   - 前の Tx から持ち越した個体の中断 portal を残したまま後の Tx を `Failed` にし、その portal への Execute・Sync・`ROLLBACK` の
     後に `FETCH` すると `34000` になる（未受信の行を飛ばして再開しない）
   - プーラーの手順（`ROLLBACK` → 既存の初期化 → `CLOSE ALL` の成功の確認）の後、同じロールで接続し直した利用者から前のカーソルが
