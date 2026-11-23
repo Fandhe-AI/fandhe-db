@@ -207,6 +207,24 @@ fn rollback_restores_previous_revision() {
     assert_eq!(rev(&s, "t"), r0);
 }
 
+/// savepoint への復元は、同じ write txn の DDL が書いた定義と版を一緒に元へ戻す（commit 後も両方が元の値。Issue #3581）。
+#[test]
+fn savepoint_restore_reverts_definition_and_revision_together() {
+    let (_g, s) = open("relrev-savepoint");
+    s.create_table(&t_schema("t")).expect("table");
+    let def0 = table_bytes(&s, "t");
+    let r0 = rev(&s, "t");
+    let mut w = s.db().begin_write().expect("w");
+    // redb の制約上、savepoint は writer が表を開く前に作る。
+    let sp = w.ephemeral_savepoint().expect("savepoint");
+    Storage::alter_table_set_not_null_in_txn(&w, "t", "a").expect("alter");
+    assert_ne!(relation_revision_in_txn(&w, "t").expect("in-txn rev"), r0);
+    w.restore_savepoint(&sp).expect("restore");
+    w.commit().expect("commit");
+    assert_eq!(table_bytes(&s, "t"), def0);
+    assert_eq!(rev(&s, "t"), r0);
+}
+
 #[test]
 fn other_schema_ddl_does_not_change_own_key() {
     let (_g, s) = open("relrev-tenant");

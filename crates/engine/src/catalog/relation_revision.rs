@@ -94,19 +94,38 @@ pub(crate) fn remove_relation_revisions_in_txn<'a>(
     Ok(())
 }
 
-/// `key` の版を読む。表・行が無ければ 0（導入前の relation）。読み取りの失敗は `Err`。
-pub(crate) fn relation_revision_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<u64> {
-    let table = match src.open_table(RELATION_REVISION_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
-        Err(e) => return Err(e.into()),
+/// 版の表を読み取りで開く。表が無ければ `None`（導入前の DB。作らない）。複数 key を引く呼び出し側が
+/// 1 回だけ開いて [`revision_from_table`] で使い回す（`WriteTransaction` では開くたびに物理表の一覧探索が走る）。
+pub(crate) fn open_revision_table<R: ReadSource>(
+    src: &R,
+) -> Result<Option<R::Table<'_, &'static str, u64>>> {
+    match src.open_table(RELATION_REVISION_TABLE) {
+        Ok(t) => Ok(Some(t)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`open_revision_table`] で開いたハンドルから `key` の版を引く。表・行が無ければ 0。
+pub(crate) fn revision_from_table<T: ReadableTable<&'static str, u64>>(
+    table: Option<&T>,
+    key: &str,
+) -> Result<u64> {
+    let Some(table) = table else {
+        return Ok(0);
     };
     let value = table.get(key)?.map(|v| v.value()).unwrap_or(0);
     Ok(value)
 }
 
-/// `keys` の版を同じスナップショットでまとめて読む。件数は [`MAX_IDENTITY_RELATIONS`] を上限とし、
-/// 超過は `Err`（untrusted 入力で無制限に広げない）。
+/// `key` の版を読む。表・行が無ければ 0（導入前の relation）。読み取りの失敗は `Err`。
+pub(crate) fn relation_revision_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<u64> {
+    let table = open_revision_table(src)?;
+    revision_from_table(table.as_ref(), key)
+}
+
+/// `keys` の版を同じスナップショットでまとめて読む（版の表は 1 回だけ開く）。件数は
+/// [`MAX_IDENTITY_RELATIONS`] を上限とし、超過は `Err`（untrusted 入力で無制限に広げない）。
 pub(crate) fn relation_revisions_in_txn<R: ReadSource>(
     src: &R,
     keys: &[String],
@@ -116,8 +135,9 @@ pub(crate) fn relation_revisions_in_txn<R: ReadSource>(
             "too many relations referenced".to_string(),
         ));
     }
+    let table = open_revision_table(src)?;
     keys.iter()
-        .map(|k| Ok((k.clone(), relation_revision_in_txn(src, k)?)))
+        .map(|k| Ok((k.clone(), revision_from_table(table.as_ref(), k)?)))
         .collect()
 }
 

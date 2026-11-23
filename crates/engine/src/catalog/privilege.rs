@@ -849,13 +849,31 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
     src: &R,
     key: &str,
 ) -> Result<RelationIdentity> {
+    relation_identity_within_limit_in_txn(src, key, usize::MAX)
+}
+
+/// [`relation_identity_in_txn`] の定義バイト数の上限つき版。ビュー・matview の定義が `limit` を超えるときは、
+/// redb の値を借用している間に長さを検査して `Err`（fail-closed）を返し、複製しない
+/// （閉包・指紋の残り予算を超える定義を確保してから捨てないため）。
+fn relation_identity_within_limit_in_txn<R: ReadSource>(
+    src: &R,
+    key: &str,
+    limit: usize,
+) -> Result<RelationIdentity> {
     if validate_relation_key(key).is_err() {
         return Ok(RelationIdentity::Missing);
     }
+    let too_large = || {
+        CatalogError::ViewLimitExceeded("referenced relation definitions are too large".to_string())
+    };
     match src.open_table(super::VIEWS_TABLE) {
         Ok(t) => {
             if let Some(v) = t.get(key)? {
-                return Ok(RelationIdentity::View(v.value().to_vec()));
+                let bytes = v.value();
+                if bytes.len() > limit {
+                    return Err(too_large());
+                }
+                return Ok(RelationIdentity::View(bytes.to_vec()));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -864,7 +882,11 @@ pub(crate) fn relation_identity_in_txn<R: ReadSource>(
     match src.open_table(super::materialized::MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => {
             if let Some(v) = t.get(key)? {
-                return Ok(RelationIdentity::MaterializedView(v.value().to_vec()));
+                let bytes = v.value();
+                if bytes.len() > limit {
+                    return Err(too_large());
+                }
+                return Ok(RelationIdentity::MaterializedView(bytes.to_vec()));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -911,7 +933,11 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
                 "too many relations referenced".to_string(),
             ));
         }
-        let identity = relation_identity_in_txn(src, &name)?;
+        let identity = relation_identity_within_limit_in_txn(
+            src,
+            &name,
+            MAX_IDENTITY_BYTES.saturating_sub(total_bytes),
+        )?;
         // 定義のバイト列は生成中に合計を数え、上限を超えたら保持せず拒否する（fail-closed）。
         total_bytes = total_bytes.saturating_add(identity.retained_bytes());
         if total_bytes > MAX_IDENTITY_BYTES {
@@ -999,21 +1025,28 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
     roots: &[String],
 ) -> Result<Vec<RelationFingerprintEntry>> {
     let identities = relation_identity_closure_in_txn(src, roots)?;
-    let mut total_bytes = 0usize;
+    // 閉包が保持したビュー・matview の定義ぶんを先に課金し、実表定義・版と同じ予算を共有する。
+    let mut total_bytes = identities
+        .iter()
+        .fold(0usize, |acc, (_, i)| acc.saturating_add(i.retained_bytes()));
+    // 版の表は 1 回だけ開き、全 relation で使い回す。
+    let revision_table = super::relation_revision::open_revision_table(src)?;
     let mut out = Vec::with_capacity(identities.len());
     for (name, identity) in identities {
+        let before = identity.retained_bytes();
         let identity = match identity {
             RelationIdentity::MaterializedView(b) => {
                 RelationIdentity::MaterializedView(normalize_materialized_definition(&name, &b)?)
             }
             other => other,
         };
+        // 正規化で定義が伸びた場合の差分だけ追加で課金する（元のぶんは閉包ぶんとして課金済み）。
+        total_bytes = total_bytes.saturating_add(identity.retained_bytes().saturating_sub(before));
         let table_definition = match identity {
             RelationIdentity::Table => {
                 // 残り予算（同一性・版の課金を引いた後）を超える定義は、複製する前に拒否する。
                 let remaining = MAX_IDENTITY_BYTES
                     .saturating_sub(total_bytes)
-                    .saturating_sub(identity.retained_bytes())
                     .saturating_sub(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
                 table_definition_bytes_in_txn(src, &name, remaining)?.ok_or_else(|| {
                     CatalogError::CorruptSchema("table vanished within snapshot".to_string())
@@ -1022,7 +1055,6 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
             _ => Vec::new(),
         };
         total_bytes = total_bytes
-            .saturating_add(identity.retained_bytes())
             .saturating_add(table_definition.len())
             .saturating_add(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
         if total_bytes > MAX_IDENTITY_BYTES {
@@ -1030,7 +1062,8 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
                 "referenced relation definitions are too large".to_string(),
             ));
         }
-        let revision = super::relation_revision::relation_revision_in_txn(src, &name)?;
+        let revision =
+            super::relation_revision::revision_from_table(revision_table.as_ref(), &name)?;
         out.push(RelationFingerprintEntry {
             name,
             identity,

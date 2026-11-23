@@ -639,13 +639,13 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // （同じ理由で対象外）。
     ("catalog/role/bootstrap.rs", 599),
     ("catalog/role/bootstrap/tests.rs", 42),
-    // Issue #3581: `catalog/relation_revision/tests.rs` の 3 箇所（141・239・253）は `#[cfg(test)]` 内で、relation の
+    // Issue #3581: `catalog/relation_revision/tests.rs` の 3 箇所（141・257・271）は `#[cfg(test)]` 内で、relation の
     // 「定義の版」の表（`relation_revision`・`relation_revision_counter`）または matview の drop を直接操作して
     // 版の挙動だけを検証する補助。`user_rows/{table}` の行は書かず、`USING PLAN` の世代照合が見る表の内容を
     // 変えないため、表世代の bump は不要（定義を書き換える本体の経路は上の catalog.rs の各エントリが担う）。
     ("catalog/relation_revision/tests.rs", 141),
-    ("catalog/relation_revision/tests.rs", 239),
-    ("catalog/relation_revision/tests.rs", 253),
+    ("catalog/relation_revision/tests.rs", 257),
+    ("catalog/relation_revision/tests.rs", 271),
     // Issue #3096: 論理ダンプの復元指示（`Storage::apply_restore_directive`）。ロール・権限・既定権限・
     // 初期権限・マーカーの専用表だけを書き、表の行・スキーマ・世代に影響しない（同じ理由で対象外）。
     ("catalog/ddl_export/restore_apply.rs", 320),
