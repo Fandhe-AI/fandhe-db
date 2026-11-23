@@ -262,7 +262,9 @@ impl EngineCore {
                 }
                 drop(rows);
             }
-            crate::interrupt::check()?;
+            // 最終書き込み後・成功を返す前の即時確認（`check` は間引きで時計を読まない場合があり、
+            // 最後の文脈の保存中に期限が切れても成功へ進んで自動コミットされうるため）。
+            final_deadline_check()?;
         }
         finish_streamed_create_in_txn(write_txn, &def.name).map_err(map_create_matview_error)?;
         Ok(CreateMaterializedViewOutcome {
@@ -332,7 +334,7 @@ impl EngineCore {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(name)) => {
                 // 表・ビュー・索引と名前空間を共有する。存在すれば種別違い（42809）。
-                return match crate::catalog::relation_name_exists_in_txn(write_txn, &name) {
+                return match matview_name_taken_by_non_sequence(write_txn, &name) {
                     Ok(true) => Err(SqlSurfaceError::WrongObjectType { name }),
                     Ok(false) => Err(SqlSurfaceError::UndefinedTable { name }),
                     Err(e) => Err(map_refresh_matview_error(e)),
@@ -415,7 +417,8 @@ impl EngineCore {
             }
             drop(rows);
         }
-        crate::interrupt::check()?;
+        // 最終書き込み後・成功を返す前の即時確認（間引きの `check` では期限切れを見逃しうる）。
+        final_deadline_check()?;
         finish_streamed_refresh_in_txn(write_txn, &def, true).map_err(map_refresh_matview_error)?;
         Ok(RefreshMaterializedViewOutcome { populated: true })
     }
@@ -499,4 +502,23 @@ impl EngineCore {
         }
         Ok(rows)
     }
+}
+
+/// matview の実体化完了直後に、間引きを通さず期限・切断を即時確認する
+/// （`create_materialized_view_body`・`refresh_materialized_view_body` の成功返却直前。SQL-71 のポインタ）。
+fn final_deadline_check() -> Result<(), SqlSurfaceError> {
+    crate::interrupt::check_now_reason().map_err(|reason| SqlSurfaceError::QueryCanceled { reason })
+}
+
+/// `REFRESH` の対象名が表・ビュー・索引・matview として使用済みかを write txn 上で判定する。
+/// 従来の自動コミット経路（`Storage::relation_name_exists`）と同じ対象種別に揃えるため
+/// SEQUENCE は含めない（シーケンス名への REFRESH は従来どおり `42P01`。エラー契約の互換維持）。
+fn matview_name_taken_by_non_sequence(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<bool, CatalogError> {
+    Ok(crate::catalog::table_exists_in_txn(write_txn, name)?
+        || crate::catalog::view_exists_in_txn(write_txn, name)?
+        || crate::catalog::index_name_exists_in_txn(write_txn, name)?
+        || crate::catalog::materialized_view_exists_in_txn(write_txn, name)?)
 }
