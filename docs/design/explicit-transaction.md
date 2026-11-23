@@ -732,9 +732,11 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   [RESTRICT|CASCADE]`（永続表のみ）・`ALTER TABLE` の `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・
   `SET/DROP DEFAULT` とそれらの複数アクション・`CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX`
 - DDL 後の文（暫定の許可リスト。受け皿は #3533。#3311 の残り）: 受理するのは DDL・Tx 制御・`SET`/`SHOW`・`INSERT`
-  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
-  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。表・索引を DROP した後は DDL 以外を `0A000` にする。
-  それ以外（`UPDATE`・`DELETE`・`TRUNCATE`・`EXPLAIN`・`COPY`・カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
+  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`UPDATE`・`DELETE`・`TRUNCATE`（#3546。単一行・述語形・`RETURNING`）・
+  `SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
+  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。表・索引を DROP した後は DDL 以外を `0A000` にする（受け皿は #3549）。
+  それ以外（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新〔受け皿は #3533〕、
+  `EXPLAIN`・`COPY`〔#3550〕・カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
   拡張クエリの Execute（Parse・Bind 済みの文）は、確定済みカタログで束縛した文を実行しないため、DDL・Tx 制御・
   `SET`/`SHOW` 以外を `0A000` にする（`execute_parsed_in_txn_unscrubbed`。V7。受け皿は #3533。#3311 の残り）。`COPY` は
   `begin_copy_in_txn` が同じく `0A000`。同じ Tx で作った表への SELECT・INSERT を Parse 時点で解決できない
@@ -782,7 +784,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   索引カタログ・一意の強制・FK・生成列・世代キャッシュについても write txn を読むことを示せていない。規則（束縛と実行の両方が
   write txn を読むことを追跡で示せた種類だけを許可リストへ入れる）に従い、`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・
   `ON CONFLICT ON CONSTRAINT`・DROP 後の参照・`EXPLAIN`・`USING PLAN`・拡張クエリの Execute（`25001` の順序を除く）は `0A000` のまま残し、
-  受け皿は #3533（#3311 の残り）とした。
+  受け皿は #3533（#3311 の残り）とした。`UPDATE`・`DELETE`・`TRUNCATE` は #3546 で結線した（下の「#3546 の実装記録」）。
 - **権限の再判定（V2）**: 表・索引の DDL の権限ゲート（`require_ddl`）はセッションの主体だけで決まりカタログを読まないため、
   write txn 上で再判定する意味がない。カタログに依存する `require_creation_target`（SCHEMA の権限）は、SCHEMA 配下の DDL を `0A000` のまま
   残すため結線していない。結線するときは writer を取った後で write txn 上で再判定する。束縛ロールの DDL 後の DML の権限は、DML を結線した時点で検証する。
@@ -1551,3 +1553,15 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - テスト: `crates/engine/tests/sql_t01_39/sql31_trailing_semicolon.rs`・
   `crates/wire-server/tests/wire_proto/sql31_trailing_semicolon.rs`、単体テストは `sql/transaction.rs`・
   `sql/cursor.rs`・`sql/lexer.rs`。
+
+### #3546 の実装記録（DDL 済みの Tx の UPDATE・DELETE・TRUNCATE。SQL-80）
+
+- **結線**: `EngineCore::dml_table_schema` を設け、`UPDATE`・`DELETE`（単一行・述語形・`RETURNING`）の束縛が読む表スキーマを書き込み先に
+  そろえた。`WriteTarget::InTxn` は共有 write txn、`Autocommit` は従来どおり確定済みカタログ。これで tenant 層の `expected_schema` 照合が
+  同じ Tx で作った表・追加した列・索引と食い違わない。スレッドローカルのオーバーレイには頼らない（データ変更 CTE などからも呼ばれるため）。
+  世代キャッシュには触れない（V4）。DML の実行本体は世代キャッシュを lookup も insert もしない。
+- **許可リスト**: `check_post_ddl_statement` に `UPDATE`・`DELETE`・`TRUNCATE` を `INSERT` と同じ条件（DROP・SCHEMA の DDL の後でない）で加えた。
+  トリガの有無の判定は確定済みカタログを読むが、トリガの DDL は保護対象 DDL として別の分岐で後続文を拒否するため、この分岐に来る Tx では
+  確定済みと write txn のトリガ定義が一致する（変更不要）。
+- **残した `0A000`**: `UPDATE ... FROM`・`DELETE ... USING`（独自の read txn を開く）・`MERGE`・データ変更 CTE・ビュー経由の更新は #3533、DROP の後は #3549。
+- **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。

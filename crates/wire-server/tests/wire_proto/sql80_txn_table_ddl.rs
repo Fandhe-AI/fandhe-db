@@ -169,21 +169,75 @@ fn implicit_transaction_message_rolls_back_the_table_when_a_later_statement_fail
 }
 
 #[test]
-// tracked: #3533
-fn statements_not_yet_wired_after_ddl_fail_the_transaction_with_0a000() {
-    // DDL 後の UPDATE・DELETE 等は未対応。Tx は失敗状態になり ROLLBACK で戻る。
+fn psql_style_backfill_update_delete_truncate_commit_and_rollback() {
+    // Issue #3546（SQL-80）: DDL 済みの Tx の UPDATE・DELETE・TRUNCATE を文末 `;` の単独送信で受理する。
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
-    expect_error(
+    for i in 1..=3 {
+        expect_tag(
+            &mut stream,
+            &format!("INSERT INTO t (id, body) VALUES ({i}, 'a') USING OPERATION_ID 'bf-{i}';"),
+            "INSERT 0 1",
+            b'T',
+        );
+    }
+    expect_tag(
         &mut stream,
-        "UPDATE t SET body = 'b' WHERE id = 1 USING OPERATION_ID 'u-1';",
-        "0A000",
-        b'E',
+        "ALTER TABLE t ADD COLUMN note TEXT;",
+        "ALTER TABLE",
+        b'T',
     );
+    expect_tag(
+        &mut stream,
+        "UPDATE t SET note = 'n' WHERE id > 0 USING OPERATION_ID 'bf-u';",
+        "UPDATE 3",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "DELETE FROM t WHERE id = 1 USING OPERATION_ID 'bf-d';",
+        "DELETE 1",
+        b'T',
+    );
+    // ROLLBACK で表ごと全てが戻る。
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
     expect_error(&mut stream, "SELECT id FROM t LIMIT 1;", "42P01", b'I');
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'bf2-1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN note TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "UPDATE t SET note = 'n' WHERE id = 1 USING OPERATION_ID 'bf2-u';",
+        "UPDATE 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 1);
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(&mut stream, "TRUNCATE t;", "TRUNCATE TABLE", b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 0);
 }
 
 #[test]

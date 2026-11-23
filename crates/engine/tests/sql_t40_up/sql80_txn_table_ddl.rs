@@ -5,7 +5,8 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`CREATE TABLE`・`ALTER TABLE` の一部・
 //! `DROP TABLE`・`CREATE INDEX`・`DROP INDEX` を共有 write txn へ積み、COMMIT で原子的に確定し、
 //! ROLLBACK・失敗では痕跡を残さないことを固定する。DDL 後に実行できる文は暫定の許可リストに限り、
-//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ・UPDATE/DELETE 等）。
+//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ等）。
+//! `UPDATE`・`DELETE`・`TRUNCATE` は Issue #3546 で受理した（束縛・実行とも共有 write txn の表スキーマを読む）。
 //! `sql31_transaction.rs` と同じ流儀（実 `Storage` ＋ `CpuScalarProvider`、`unique_db_path`／`CleanupGuard`）。
 
 use engine::core::EngineCore;
@@ -447,18 +448,450 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
 }
 
 #[test]
-// tracked: #3533
+// tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
-    // DDL 後の UPDATE・DELETE・TRUNCATE・EXPLAIN・COPY 等は未対応。
+    // DDL 後の EXPLAIN は未対応（UPDATE・DELETE・TRUNCATE は Issue #3546 で受理に移した）。
     let (core, _guard) = new_core("sql80-post-ddl-gate");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
         .expect("create");
+    let sql = "EXPLAIN SELECT id FROM t";
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// テナント指定の Tx 内実行（越境試験用）。
+fn txt<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+}
+
+fn affected(o: SqlOutcome) -> u64 {
+    match o {
+        SqlOutcome::Update(u) => u.rows_affected,
+        SqlOutcome::Delete(d) => d.rows_affected,
+        SqlOutcome::Returning(r) => r.rows_affected,
+        other => panic!("expected a DML outcome, got {other:?}"),
+    }
+}
+
+fn seed_three_tenants(core: &EngineCore) {
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    for (tenant, base) in [("alice", 10u64), ("bob", 20), ("carol", 30)] {
+        for i in 0..2 {
+            let id = base + i;
+            let sql = format!(
+                "INSERT INTO t (id, body) VALUES ({id}, 'x') USING OPERATION_ID 'seed-{tenant}-{id}'"
+            );
+            core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), &sql)
+                .expect("seed");
+        }
+    }
+}
+
+#[test]
+fn backfill_update_after_add_column_commits_and_rolls_back() {
+    // Issue #3546（SQL-80）: ADD COLUMN の直後の UPDATE（バックフィル）と SET NOT NULL が同じ Tx で通る。
+    let (core, _guard) = new_core("sql80-backfill");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    // alice の行だけが対象（件数にも他テナントの行は現れない）。
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'z' WHERE id > 0"
+        )),
+        2
+    );
+    // SET NOT NULL は全テナントの既存行を走査する（他テナントの行は NULL のままなので、ここでは付けない。
+    // 単一テナントの版は `backfill_then_set_not_null_commits` が固定する）。
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(2)
+    );
+    assert_eq!(
+        read_rows(&core, "bob", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(0)
+    );
+    assert_eq!(
+        read_rows(&core, "carol", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(0)
+    );
+
+    // ROLLBACK 版: 列も値も残らない。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN d TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET d = 'q' WHERE id > 0"
+        )),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert!(read_rows(&core, "alice", "SELECT d FROM t").is_err());
+}
+
+#[test]
+fn backfill_then_set_not_null_commits() {
+    // Issue #3546（SQL-80）: 単一テナントの表で ADD COLUMN、UPDATE（バックフィル）、SET NOT NULL が同じ Tx で通り、
+    // ROLLBACK では何も残らない。
+    let (core, _guard) = new_core("sql80-backfill-nn");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    for id in [1u64, 2] {
+        let sql = format!(
+            "INSERT INTO t (id, body) VALUES ({id}, 'x') USING OPERATION_ID 'seed-nn-{id}'"
+        );
+        core.execute_sql_in_session(&ctx("alice"), &mut SessionState::default(), &sql)
+            .expect("seed");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'z' WHERE id > 0"
+        )),
+        2
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ALTER COLUMN c SET NOT NULL",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(2)
+    );
+}
+
+#[test]
+fn update_delete_truncate_after_create_table_and_index() {
+    let (core, _guard) = new_core("sql80-dml-after-ddl");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX t_body_u ON t (body)",
+    );
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    // 単一行・述語形の UPDATE。
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u1' WHERE id = 1"
+        )),
+        1
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u2' WHERE id > 1 AND body = 'b2'"
+        )),
+        1
+    );
+    // RETURNING 付き。
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u3' WHERE id = 3 RETURNING id"
+        )),
+        1
+    );
+    // 一意索引の違反（23505）は Tx を Failed にする。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u1' WHERE id = 2"
+        ),
+        "23505"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
+
+    // DELETE・TRUNCATE と COMMIT／ROLLBACK。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE id = 1"
+        )),
+        1
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE body = 'b2' RETURNING id"
+        )),
+        1
+    );
+    assert_eq!(
+        tx_rows(
+            &core,
+            &mut session,
+            &mut txn,
+            "SELECT id FROM t WHERE body = 'b3'"
+        ),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        0
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+    assert!(read_rows(&core, "alice", "SELECT extra FROM t").is_err());
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+}
+
+#[test]
+fn dml_after_ddl_never_crosses_tenants() {
+    let (core, _guard) = new_core("sql80-dml-tenants");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    let t = "alice";
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    )
+    .expect("alter");
+    assert_eq!(
+        affected(
+            txt(
+                &core,
+                t,
+                &mut session,
+                &mut txn,
+                "UPDATE t SET c = 'a' WHERE id > 0 RETURNING id"
+            )
+            .expect("upd")
+        ),
+        2
+    );
+    assert_eq!(
+        affected(
+            txt(
+                &core,
+                t,
+                &mut session,
+                &mut txn,
+                "DELETE FROM t WHERE id > 0 RETURNING id"
+            )
+            .expect("del")
+        ),
+        2
+    );
+    // bob の行（id 20）は件数にも結果にも現れない。
+    assert_eq!(
+        affected(
+            txt(
+                &core,
+                t,
+                &mut session,
+                &mut txn,
+                "UPDATE t SET c = 'a' WHERE id = 20"
+            )
+            .expect("upd")
+        ),
+        0
+    );
+    txt(&core, t, &mut session, &mut txn, "TRUNCATE t").expect("truncate");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(
+            read_rows(&core, tenant, "SELECT id FROM t"),
+            Ok(2),
+            "{tenant} rolled back"
+        );
+    }
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    )
+    .expect("alter");
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "DELETE FROM t WHERE id > 0",
+    )
+    .expect("del");
+    txt(&core, t, &mut session, &mut txn, "TRUNCATE t").expect("truncate");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+    assert_eq!(
+        read_rows(&core, "bob", "SELECT id FROM t"),
+        Ok(2),
+        "bob untouched"
+    );
+    assert_eq!(
+        read_rows(&core, "carol", "SELECT id FROM t"),
+        Ok(2),
+        "carol untouched"
+    );
+}
+
+#[test]
+fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
+    // V4: ROLLBACK 後に世代を再利用しても、write txn から読んだ内容が別セッションへ漏れない。
+    let (core, _guard) = new_core("sql80-dml-v4");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE t SET c = 'a' WHERE id > 0",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DELETE FROM t WHERE id > 0");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
+        assert!(read_rows(&core, tenant, "SELECT c FROM t").is_err());
+    }
+}
+
+#[test]
+fn dml_forms_still_rejected_after_ddl() {
+    // 独自の read txn を開く形・DROP の後は固定文言の 0A000 のまま（fail-closed）。
+    let (core, _guard) = new_core("sql80-dml-still-rejected");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    )
+    .expect("create u");
+    // tracked: #3533
     for sql in [
-        "UPDATE t SET body = 'b' WHERE id = 1",
-        "DELETE FROM t WHERE id = 1",
-        "TRUNCATE t",
-        "EXPLAIN SELECT id FROM t",
+        "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
+        "DELETE FROM t USING u WHERE t.id = u.id",
     ] {
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
@@ -466,18 +899,32 @@ fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
             &core,
             &mut session,
             &mut txn,
-            "CREATE INDEX t_body ON t (body)",
+            "ALTER TABLE t ADD COLUMN extra TEXT",
         );
         assert_eq!(
             tx_code(&core, &mut session, &mut txn, sql),
             "0A000",
             "{sql}"
         );
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    // tracked: #3549
+    for sql in [
+        "UPDATE u SET body = 'x' WHERE id = 1",
+        "DELETE FROM u WHERE id = 1",
+        "TRUNCATE u",
+    ] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, sql),
+            "0A000",
+            "{sql}"
+        );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }
-
 #[test]
 // tracked: #3533
 fn reads_after_a_drop_are_rejected_with_0a000() {

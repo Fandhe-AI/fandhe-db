@@ -192,8 +192,16 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
         // `INSERT ... SELECT` は挿入先スキーマを確定済みカタログから取得する（束縛・実行とも）ため、同じ Tx で
-        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3311）。
+        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3548）。
         ParsedSql::Insert(_) => !removed && !schema_changed,
+        // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
+        // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
+        // 世代キャッシュには触れない（V4）。`DROP` の後（受け皿は #3549）と、`UPDATE ... FROM`・
+        // `DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。
+        // 受け皿は #3533）は下の `_ => false` で拒否したまま。
+        ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
+            !removed && !schema_changed
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
