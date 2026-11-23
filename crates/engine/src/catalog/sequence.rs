@@ -1326,6 +1326,8 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     let (named_schema, pre_encoded) = Storage::prepare_create_table(&named_schema)?;
     Storage::create_table_in_txn(write_txn, &named_schema, pre_encoded)?;
     for (implicit, seq_name) in serials.iter().zip(&created) {
+        // 列数に比例するループのため、間引き付きの中断確認を置く。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         set_sequence_owner_in_txn(
             write_txn,
             seq_name,
@@ -1339,11 +1341,15 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     // 適用する（Issue #2237）。予約が無い（未束縛の作成）なら何も適用しない。
     if let Some((tenant, role)) = super::privilege::owner::pending_creator_for_key(&schema.name) {
         for (seq_name, seq_id) in created.iter().zip(&created_ids) {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
             super::privilege::default_acl::apply_default_acl_to_sequence_in_txn(
                 write_txn, &tenant, role, seq_name, *seq_id,
             )?;
         }
     }
+    // 表の作成・所有関係・既定 ACL の設定の後に期限を超えていたら成功を返さない（呼び出し元は txn を破棄する。
+    // 暗黙 Tx の最終文で期限切れの作成が確定するのを防ぐ）。
+    crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
     Ok(created)
 }
 
@@ -1782,6 +1788,8 @@ impl Storage {
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &schema.name);
         super::bump_table_generation_in_txn(&write_txn, &schema.name)?;
+        // 世代 bump の後・commit の前の最終確認（期限切れの作成を確定させない）。
+        crate::interrupt::check_now_reason().map_err(CatalogError::Interrupted)?;
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(super::convert_storage_error)?;
         Ok(created)
@@ -2019,20 +2027,15 @@ mod tests {
         }
     }
 
-    /// 暗黙 SEQUENCE の作成が中断確認点で打ち切られる（Issue #3553）。列ごとの確認は間引きなしの即時版で、
-    /// 間引き付きの確認が既に通過済み（次の時計読みまで間がある）でも、実時間の期限を過ぎていれば発火する。
-    #[test]
-    fn implicit_sequence_creation_is_interrupted_by_a_real_time_deadline() {
-        use crate::interrupt::{DeadlineScope, StatementDeadline};
-        let (storage, _g) = tmp_storage("implicit-seq-interrupt");
+    fn two_serial_fixture(table: &str) -> (TableSchema, Vec<ImplicitSequence>) {
         let schema = crate::catalog::TableSchema::new(
-            "t",
+            table,
             vec![
                 crate::catalog::ColumnDef::new("a", crate::catalog::ColumnType::Integer, false),
                 crate::catalog::ColumnDef::new("b", crate::catalog::ColumnType::Integer, false),
             ],
         );
-        let serials: Vec<ImplicitSequence> = ["a", "b"]
+        let serials = ["a", "b"]
             .iter()
             .map(|c| ImplicitSequence {
                 column: (*c).to_string(),
@@ -2040,7 +2043,19 @@ mod tests {
                 identity: None,
             })
             .collect();
-        // 対照: 期限が無ければ作成できる。
+        (schema, serials)
+    }
+
+    /// 暗黙 SEQUENCE の作成が中断確認点で打ち切られる（Issue #3553）。列ごとの確認は間引きなしの即時版で、
+    /// 間引き付きの確認が通過済み（次の時計読みまで間がある）でも、期限を過ぎていれば発火する。時計は
+    /// テスト用フックで進めるため、スケジューリング遅延に依存しない。
+    #[test]
+    fn implicit_sequence_creation_is_interrupted_by_the_per_column_immediate_check() {
+        use crate::interrupt::{advance_clock, DeadlineScope, StatementDeadline};
+        let hour = std::time::Duration::from_secs(3600);
+        let (storage, _g) = tmp_storage("implicit-seq-interrupt");
+        let (schema, serials) = two_serial_fixture("t");
+        // 対照: 期限が無ければ作成できる（txn は破棄する）。
         {
             let txn = storage.begin_write_txn().expect("txn");
             create_table_with_implicit_sequences_in_txn(
@@ -2051,16 +2066,13 @@ mod tests {
             )
             .expect("create without a deadline");
         }
-        let _g = DeadlineScope::install(StatementDeadline::after(
-            std::time::Instant::now(),
-            std::time::Duration::from_millis(30),
-        ));
-        // 間引き付きの確認を 1 回通して間引きカウンタを進める（以降の `check_reason` は当面時計を読まない）。
+        let _g = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
+        // 最初の確認（間引き付き）は通り、間引きカウンタが進む。
         crate::interrupt::check_reason().expect("not expired yet");
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        advance_clock(hour * 2);
         assert!(
             crate::interrupt::check_reason().is_ok(),
-            "the strided check must not read the clock yet"
+            "the strided check must not read the clock again yet"
         );
         let txn = storage.begin_write_txn().expect("txn");
         let err = create_table_with_implicit_sequences_in_txn(
@@ -2071,6 +2083,48 @@ mod tests {
         )
         .expect_err("the per-column immediate check fires");
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+    }
+
+    /// 列ループの後（表の作成・所有関係・既定 ACL の設定の後）に期限を超えたら、成功を返さない。時計読み出し
+    /// 回数を較正し、最後の読み出し（成功を返す直前の確認）だけで期限を超えさせる。
+    #[test]
+    fn implicit_sequence_creation_checks_the_deadline_after_the_column_loop() {
+        use crate::interrupt::{
+            clock_reads, schedule_clock_jump, DeadlineScope, StatementDeadline,
+        };
+        let hour = std::time::Duration::from_secs(3600);
+        let (storage, _g) = tmp_storage("implicit-seq-post-loop");
+        let (schema, serials) = two_serial_fixture("t");
+        let run = |storage: &Storage| {
+            let txn = storage.begin_write_txn().expect("txn");
+            create_table_with_implicit_sequences_in_txn(
+                storage.sequence_allocator(),
+                &txn,
+                &schema,
+                &serials,
+            )
+        };
+        let reads = {
+            let _d =
+                DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
+            let before = clock_reads();
+            run(&storage).expect("calibration run");
+            clock_reads() - before
+        };
+        assert!(
+            reads >= 3,
+            "per-column and final checks read the clock: {reads}"
+        );
+        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), hour));
+        schedule_clock_jump(reads - 1, hour * 2);
+        let err = run(&storage).expect_err("the final check fires");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+        // txn は破棄されたため、何も確定していない。
+        assert!(storage.get_table_schema("t").is_err());
+        assert!(storage
+            .sequence_definition("t_a_seq")
+            .expect("read")
+            .is_none());
     }
 
     #[test]

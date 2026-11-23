@@ -62,13 +62,44 @@ pub const CHECK_STRIDE: u32 = 1024;
 /// 「無効時は時計を読まない」「stride ごとに 1 回」を決定的に検証する。
 pub(crate) fn clock_now() -> Instant {
     #[cfg(test)]
-    CLOCK_READS.with(|c| c.set(c.get() + 1));
+    {
+        CLOCK_READS.with(|c| c.set(c.get() + 1));
+        CLOCK_JUMP.with(|j| {
+            if let Some((left, by)) = j.get() {
+                if left == 0 {
+                    CLOCK_SKEW.with(|k| k.set(k.get() + by));
+                    j.set(None);
+                } else {
+                    j.set(Some((left - 1, by)));
+                }
+            }
+        });
+        Instant::now() + CLOCK_SKEW.with(Cell::get)
+    }
+    #[cfg(not(test))]
     Instant::now()
 }
 
 #[cfg(test)]
 thread_local! {
     static CLOCK_READS: Cell<u64> = const { Cell::new(0) };
+    /// テスト専用の時計の進み（[`clock_now`] に加算される）。スケジューリング遅延から切り離して期限切れを作る。
+    static CLOCK_SKEW: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
+    /// テスト専用: 残り読み出し回数と進み幅。`left` 回の読み出しの後の次の読み出しで時計を `by` 進める。
+    static CLOCK_JUMP: Cell<Option<(u64, std::time::Duration)>> = const { Cell::new(None) };
+}
+
+/// 時計を `by` 進める（テスト専用。以降の [`clock_now`] に反映される）。
+#[cfg(test)]
+pub(crate) fn advance_clock(by: std::time::Duration) {
+    CLOCK_SKEW.with(|k| k.set(k.get() + by));
+}
+
+/// `after_reads` 回の [`clock_now`] の後の次の読み出しで時計を `by` 進める（テスト専用）。確認点の位置を、
+/// 読み出し回数の較正で決定的に狙うために使う。
+#[cfg(test)]
+pub(crate) fn schedule_clock_jump(after_reads: u64, by: std::time::Duration) {
+    CLOCK_JUMP.with(|j| j.set(Some((after_reads, by))));
 }
 
 /// このスレッドでの [`clock_now`] の累計呼び出し回数（テスト専用）。
