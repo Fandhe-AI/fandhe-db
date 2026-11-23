@@ -30,8 +30,10 @@
 
 use crate::catalog::policy::encode_policy_def;
 use crate::catalog::privilege::{
-    relation_identity_closure_in_txn, RelationIdentity, MAX_IDENTITY_BYTES,
+    relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
+    RelationIdentity, MAX_IDENTITY_BYTES,
 };
+use crate::catalog::role::{role_set_reachability_in_txn, SetReachability};
 use crate::catalog::row_security::row_security_state_in_txn;
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -90,6 +92,12 @@ pub(crate) struct HeldCursorPremise {
     roots: Vec<String>,
     /// 定義の指紋（起点から入れ子まで辿った全 relation）。
     identities: Vec<(String, RelationIdentity)>,
+    /// 到達した実表の定義（`CATALOG_TABLE` の格納バイト列）。列の型変更など、存在だけの `identities` では
+    /// 見えない定義の変化を検知する。保持量は `identities` と合わせて [`MAX_IDENTITY_BYTES`] で打ち切る。
+    table_defs: Vec<(String, Vec<u8>)>,
+    /// 到達した relation が属する SCHEMA（`#<id>.` キーのもの。宣言時に USAGE を確認した対象）。操作ごとに USAGE を
+    /// 引き直す。
+    schema_ids: Vec<u64>,
     /// 権限ゲートへ渡した要求。`evaluate_in_txn` へそのまま渡す。
     wants: Vec<Want>,
     tokens: Vec<Token>,
@@ -105,6 +113,49 @@ fn lookup_error(e: CatalogError) -> SqlSurfaceError {
         }
         other => crate::catalog::table_lookup_error(other),
     }
+}
+
+/// 到達した全 relation の SCHEMA ID（`#<id>.` キー。裸の名前は SCHEMA を持たない）。重複は除く。
+fn schema_ids_of(identities: &[(String, RelationIdentity)]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for (name, _) in identities {
+        if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
+            crate::catalog::namespace::RelationKey::parse(name)
+        {
+            if !out.contains(&schema_id) {
+                out.push(schema_id);
+            }
+        }
+    }
+    out
+}
+
+/// 到達した実表の定義の格納バイト列を `src` で集める。`identities` が数えた保持量との合計が
+/// [`MAX_IDENTITY_BYTES`] を超えたら `Err`（untrusted 入力で無制限に保持しない）。
+fn table_defs_in_txn<R: ReadSource>(
+    src: &R,
+    identities: &[(String, RelationIdentity)],
+) -> Result<Vec<(String, Vec<u8>)>, SqlSurfaceError> {
+    let mut total = identities
+        .iter()
+        .fold(0usize, |a, (_, id)| a.saturating_add(id.retained_bytes()));
+    let mut out = Vec::new();
+    for (name, identity) in identities {
+        if !matches!(identity, RelationIdentity::Table) {
+            continue;
+        }
+        let bytes = table_definition_in_txn(src, name)
+            .map_err(lookup_error)?
+            .ok_or(SqlSurfaceError::CursorNoLongerValid)?;
+        total = total.saturating_add(bytes.len());
+        if total > MAX_IDENTITY_BYTES {
+            return Err(SqlSurfaceError::payload_too_large(
+                "referenced relation definitions exceed the limit",
+            ));
+        }
+        out.push((name.clone(), bytes));
+    }
+    Ok(out)
 }
 
 /// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
@@ -173,6 +224,8 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     {
         return Err(SqlSurfaceError::CursorNoLongerValid);
     }
+    let table_defs = table_defs_in_txn(src, &identities)?;
+    let schema_ids = schema_ids_of(&identities);
     let actor = PolicyActor::from_session(session);
     let visibility = visibility_in_txn(src, tenant, &actor, &identities)?;
     Ok(HeldCursorPremise {
@@ -181,6 +234,8 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
         current_role_id: session.current_role_id(),
         roots,
         identities,
+        table_defs,
+        schema_ids,
         wants,
         tokens,
         parsed_relations,
@@ -211,15 +266,38 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
     {
         return Err(PremiseChanged);
     }
+    // 実表の定義（列の型変更など）。比較できなければ（上限超過・読み取り失敗）`55000`。
+    match table_defs_in_txn(src, &now) {
+        Ok(defs) if defs == premise.table_defs => {}
+        _ => return Err(PremiseChanged),
+    }
     // 2. `SET ROLE` 中なら、セッションのロールから現在ロールへ引き続き切り替えられるか（`SET ROLE` の認可と同じ判定）。
     if premise.current_role_id != premise.session_role_id {
         let (Some(from), Some(to)) = (premise.session_role_id, premise.current_role_id) else {
             return Err(PrivilegeLost);
         };
-        match crate::catalog::role::role_can_set_in_txn(src, &premise.tenant, from, to) {
-            Ok(true) => {}
-            Ok(false) => return Err(PrivilegeLost),
-            Err(_) => return Err(PremiseChanged),
+        // 探索の上限超過は資格の失効ではなく照合不能（`55000`）。
+        match role_set_reachability_in_txn(src, &premise.tenant, from, to) {
+            Ok(SetReachability::Reachable) => {}
+            Ok(SetReachability::Unreachable) => return Err(PrivilegeLost),
+            Ok(SetReachability::LimitExceeded) | Err(_) => return Err(PremiseChanged),
+        }
+    }
+    // 2b. 到達した relation が属する SCHEMA の USAGE（宣言時の解決器と同じ判定 `check_schema_usage`）。
+    // 取り消されていれば `42501`。ACL を読めなければ照合不能として `55000`。
+    for schema_id in &premise.schema_ids {
+        let lookup_failed = std::cell::Cell::new(false);
+        let verdict = crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+            schema_privileges_in_txn(src, &premise.tenant, *schema_id, &[role]).map_err(|_| {
+                lookup_failed.set(true);
+                SqlSurfaceError::InsufficientPrivilege
+            })
+        });
+        if lookup_failed.get() {
+            return Err(PremiseChanged);
+        }
+        if verdict.is_err() {
+            return Err(PrivilegeLost);
         }
     }
     // 3. 記録した要求を宣言時と同じ関数で判定する。解決は 1. で済んでいるので、残る `42P01` 等は `55000` に揃える。

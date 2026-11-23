@@ -1051,9 +1051,35 @@ pub(crate) fn role_can_set_in_txn<R: ReadSource>(
     from_id: u64,
     target_id: u64,
 ) -> Result<bool> {
+    Ok(matches!(
+        role_set_reachability_in_txn(src, tenant, from_id, target_id)?,
+        SetReachability::Reachable
+    ))
+}
+
+/// [`role_set_reachability_in_txn`] の結果。探索上限の超過を「到達不能」と区別する（持ち越したカーソルの再検査は、
+/// 上限超過を資格の失効ではなく照合不能として扱う。Issue #3573）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetReachability {
+    /// `SET` 真のメンバーシップで到達できる（`from_id == target_id` を含む）。
+    Reachable,
+    /// 探索を尽くしても到達できない。
+    Unreachable,
+    /// 探索の上限（ロール数・辺の総数）を超えたため判定できない。
+    LimitExceeded,
+}
+
+/// [`role_can_set_in_txn`] の本体。上限超過を [`SetReachability::LimitExceeded`] として返す以外は同じ探索を共有する
+/// （`role_can_set_in_txn` は上限超過を拒否側の `false` に倒す）。
+pub(crate) fn role_set_reachability_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    from_id: u64,
+    target_id: u64,
+) -> Result<SetReachability> {
     validate_tenant(tenant)?;
     if from_id == target_id {
-        return Ok(true);
+        return Ok(SetReachability::Reachable);
     }
     let mut visited = std::collections::HashSet::new();
     visited.insert(from_id);
@@ -1064,23 +1090,23 @@ pub(crate) fn role_can_set_in_txn<R: ReadSource>(
         for (granted, opts) in list_memberships_of_member_in_txn(src, tenant, member)? {
             scanned = scanned.saturating_add(1);
             if scanned > MAX_MEMBERSHIP_SCAN {
-                return Ok(false);
+                return Ok(SetReachability::LimitExceeded);
             }
             if !opts.set {
                 continue;
             }
             if granted == target_id {
-                return Ok(true);
+                return Ok(SetReachability::Reachable);
             }
             if visited.insert(granted) {
                 if visited.len() > MAX_ROLES_PER_TENANT {
-                    return Ok(false);
+                    return Ok(SetReachability::LimitExceeded);
                 }
                 queue.push_back(granted);
             }
         }
     }
-    Ok(false)
+    Ok(SetReachability::Unreachable)
 }
 
 /// `SET ROLE <name>` の名前解決と認可を 1 つの読み取りで行う（Issue #1963）。名前は自テナントのカタログだけで

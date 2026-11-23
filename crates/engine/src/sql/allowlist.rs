@@ -968,6 +968,12 @@ pub enum ViewNotUpdatableReason {
 /// SQL 表層のエラー型。ERR-2 参照（docs/spec/04-behavior/error-format.md）。
 /// engine 全体の共通エラー型統合は他タスクの管轄のため、本モジュールローカルの
 /// 型として定義する。
+///
+/// **Issue #3573 で追加した破壊的変更（BREAKING CHANGE）**: `CursorNoLongerValid` variant を追加した
+/// （持ち越したカーソルの前提が変わって閉じる `55000`）。本 enum は `#[non_exhaustive]` を付けていない公開型
+/// のため、網羅的 `match` を書いている下流コードは腕を追加するまでコンパイルが通らない。移行方針:
+/// `CursorCanOnlyScanForward` と同様に `55000` の固定文言の失敗として扱う。spec 側の対応は spec リポ側の
+/// 課題として PR 本文で報告する。
 #[derive(Debug, Clone)]
 pub enum SqlSurfaceError {
     /// 許可リスト外の構文（構文解析失敗を含む）。

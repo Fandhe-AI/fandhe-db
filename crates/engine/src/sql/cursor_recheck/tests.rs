@@ -206,11 +206,95 @@ fn caller_txn_uncommitted_view_must_also_pass() {
     );
     drop(w);
 
-    // 確定済み側が失敗し、writer 側が通る場合も失敗する（確定済み側の誤りを返す）。
+    // 確定済み側が失敗し、writer 側が通る場合も失敗する（確定済み側の誤りを返す）。REVOKE を確定させた後に writer を開き、
+    // writer の中だけで SELECT を再付与する（writer 単独の再検査は成功する状態）。
     grant(&f.storage, TENANT, "v", 0);
     let w = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &w,
+        TENANT,
+        &PrivilegeObject::Table("v".to_string()),
+        ROLE,
+        GRANTOR,
+        PRIV_SELECT,
+        0,
+    )
+    .expect("regrant in writer");
+    // writer 単独では成功し、確定済み側を飛ばすと失敗が見逃される構成であることを確かめる。
+    assert_eq!(
+        code(recheck_in_txn::<redb::WriteTransaction>(&w, &premise, &s)),
+        "ok"
+    );
     assert_eq!(
         code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        "42501"
+    );
+}
+
+/// 到達した実表の定義（列の追加など格納バイト列）が変わると、ACL・RLS が同じでも `55000`。
+#[test]
+fn table_definition_change_is_premise_changed() {
+    let f = fixture("tabledef");
+    let s = session();
+    grant(&f.storage, TENANT, "t", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "t", &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    f.storage
+        .alter_table_add_column("t", ColumnDef::new("extra", ColumnType::Text, true))
+        .expect("alter table");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// SCHEMA の USAGE が取り消されると、relation の ACL が残っていても `42501`。
+#[test]
+fn schema_usage_revoke_is_privilege_lost() {
+    let f = fixture("schemausage");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let set_usage = |bits: u16| {
+        let txn = f.storage.begin_write_txn().expect("begin write");
+        upsert_acl_in_txn(
+            &txn,
+            TENANT,
+            &PrivilegeObject::Schema(sid),
+            ROLE,
+            GRANTOR,
+            bits,
+            0,
+        )
+        .expect("schema acl");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    };
+    set_usage(crate::catalog::privilege::PRIV_USAGE);
+    let premise = capture_on(&begin_read(&f.storage), &key, &s);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+    set_usage(0);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
         "42501"
     );
 }
