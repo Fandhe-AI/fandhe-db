@@ -391,14 +391,19 @@ pub(crate) fn execute_create_table(
     Ok(CreateTableOutcome {})
 }
 
-/// `CREATE TABLE` の Tx 内実行の書き込み前検査（SERIAL・IDENTITY の `0A000` を含む）。何も書かないため、
+/// [`precheck_create_table_in_txn`] の戻り値（表スキーマと暗黙 SEQUENCE の宣言）。
+pub(crate) type PrecheckedCreateTable =
+    (TableSchema, Vec<crate::catalog::sequence::ImplicitSequence>);
+
+/// `CREATE TABLE` の Tx 内実行の書き込み前検査（IDENTITY オプションの `22023` 等を含む）。何も書かないため、
 /// 呼び出し元は DDL を積んだ印（`mark_ddl_started`）を立てる前に呼び、拒否された Tx を `ROLLBACK TO` で
-/// 戻せるままにする（Issue #3313）。検査を通った表スキーマを返す。
+/// 戻せるままにする（Issue #3313）。検査を通った表スキーマと暗黙 SEQUENCE の宣言（SERIAL 系・IDENTITY 列。
+/// 無ければ空。SQL-80・TABLE-24・Issue #3553）を返す。
 pub(crate) fn precheck_create_table_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
     limits: &SchemaLimits,
-) -> Result<TableSchema, SqlSurfaceError> {
+) -> Result<PrecheckedCreateTable, SqlSurfaceError> {
     crate::sql::schema_dependency::check_create_table(validated)?;
     // ENUM 型は共有 write txn から解決する（同じ Tx で作った型を使える。Issue #3547）。
     let enum_table_exists = std::cell::Cell::new(None);
@@ -407,23 +412,23 @@ pub(crate) fn precheck_create_table_in_txn(
         validated,
         limits,
     )?;
-    if !implicit_sequences_in_column_order(&schema, validated)?.is_empty() {
-        return Err(SqlSurfaceError::transaction_feature_not_supported(
-            "SERIAL and IDENTITY columns are not supported in CREATE TABLE inside a transaction block",
-        ));
-    }
-    Ok(schema)
+    let serials = implicit_sequences_in_column_order(&schema, validated)?;
+    Ok((schema, serials))
 }
 
 /// `CREATE TABLE` を共有 write txn（明示・暗黙 Tx）の中で作る（SQL-80・Issue #3313）。判定順・検査・
 /// エラー写像は [`execute_create_table`] と同じで、名前の存在確認は write txn で確定する（同じ Tx の
-/// 前の文で作った表・DROP した表を確定済みカタログで見誤らない）。SERIAL 系・IDENTITY 列は暗黙 SEQUENCE の
-/// 採番状態（メモリ上のカーソル）が ROLLBACK で戻らず、再利用される内部 ID と食い違いうるため `0A000`
-/// （何も作らない。fail-closed）。
+/// 前の文で作った表・DROP した表を確定済みカタログで見誤らない）。
+///
+/// SERIAL 系・IDENTITY 列（Issue #3553）の暗黙 SEQUENCE は表と同じ共有 write txn に積む。内部 ID の払い出しは
+/// `create_sequence_in_txn_evicting` が行い、その ID のメモリ上のカーソルを全テナント分捨てる（Issue #3315）ため、
+/// ROLLBACK・`ROLLBACK TO` で内部 ID のカウンタが戻っても再利用 ID が古いカーソルを引き継がない。
+/// 状態行・定義・既定値は表と一緒に COMMIT で確定し、ROLLBACK で残らない。
 pub(crate) fn execute_create_table_in_txn(
+    storage: &Storage,
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedCreateTable,
-    prechecked: Option<TableSchema>,
+    prechecked: Option<PrecheckedCreateTable>,
     limits: &SchemaLimits,
 ) -> Result<CreateTableOutcome, SqlSurfaceError> {
     let internal = || SqlSurfaceError::Internal {
@@ -435,13 +440,35 @@ pub(crate) fn execute_create_table_in_txn(
     {
         return Ok(CreateTableOutcome {});
     }
-    // 呼び出し元が事前検査（`precheck_create_table_in_txn`）で構築済みの表スキーマを渡したときは
+    // 呼び出し元が事前検査（`precheck_create_table_in_txn`）で構築済みの表スキーマと暗黙 SEQUENCE の宣言を渡したときは
     // 再構築しない（ENUM 定義の取得・存在確認の走査を同じ文で二重にしない）。
-    let schema = match prechecked {
-        Some(schema) => schema,
+    let (schema, serials) = match prechecked {
+        Some(p) => p,
         None => precheck_create_table_in_txn(write_txn, validated, limits)?,
     };
-    match Storage::create_table_in_shared_txn(write_txn, &schema) {
+    let created = if serials.is_empty() {
+        Storage::create_table_in_shared_txn(write_txn, &schema)
+    } else {
+        // `Storage::create_table_in_shared_txn` と同じく commit 記録と表世代の bump を本体の直後に行う
+        // （commit は Tx 側が 1 回だけ行う）。本体の `Err` では呼び出し側が Tx を `Failed` にし、
+        // 以降の `COMMIT` は確定せず `25P02` になる（途中まで積んだ暗黙 SEQUENCE を確定させない）。復帰できるのは、
+        // 復帰可能なエラー（`42P01` など）で、かつ有効な savepoint がある場合だけで、`ROLLBACK TO` が
+        // その書き込みごと巻き戻す。ストレージエラー等の `XX000`（`SessionTransaction::fail_for`）は共有 write txn を
+        // 破棄して復帰不可にするため、savepoint があっても `ROLLBACK` しか受け付けない。
+        crate::catalog::sequence::create_table_with_implicit_sequences_in_txn(
+            storage.sequence_allocator(),
+            write_txn,
+            &schema,
+            &serials,
+        )
+        .and_then(|_| {
+            crate::storage::commit_log::note_ddl(write_txn, &schema.name);
+            // 期限の最終確認は `create_table_with_implicit_sequences_in_txn` の終端にある（`note_ddl` の前。`Interrupted`
+            // は下の `map_create_table_catalog_error` が `57014` へ写す）。ここから先は入力長に比例しない。
+            crate::catalog::bump_table_generation_in_txn(write_txn, &schema.name)
+        })
+    };
+    match created {
         Err(CatalogError::TableAlreadyExists(_)) if validated.if_not_exists => {
             Ok(CreateTableOutcome {})
         }

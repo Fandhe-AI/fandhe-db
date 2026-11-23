@@ -364,7 +364,7 @@ impl EngineCore {
                         .map_err(|_| internal())?;
                 let mut prechecked = None;
                 if !existing_noop {
-                    // 何も書かない拒否（`42P16`・SERIAL/IDENTITY の `0A000` 等）は、DDL を積んだ印を立てる前に
+                    // 何も書かない拒否（`42P16`・IDENTITY オプションの `22023` 等）は、DDL を積んだ印を立てる前に
                     // 返す（`ROLLBACK TO` で戻せるままにする）。
                     if stmt
                         .foreign_keys
@@ -388,6 +388,7 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, &stmt.table_name);
                 let outcome = crate::sql::ddl::execute_create_table_in_txn(
+                    &self.storage,
                     write_txn,
                     stmt,
                     prechecked,
