@@ -512,6 +512,84 @@ fn retained_bytes_counts_whole_record() {
     assert!(big.retained_bytes() >= small.retained_bytes() + 100_000);
 }
 
+/// 余剰容量を持つ入力（`Vec`・`String`）は確保容量で課金される（長さだけで数えると実保持量が予算を超えうる）。
+#[test]
+fn retained_bytes_charges_spare_capacity() {
+    let f = fixture("bytes-cap");
+    let s = session();
+    grant(&f.storage, TENANT, "t", PRIV_SELECT);
+    let rt = begin_read(&f.storage);
+    let build = |spare: usize| {
+        let mut tok = String::with_capacity(10 + spare);
+        tok.push_str("0123456789");
+        let mut tokens = Vec::with_capacity(1 + spare);
+        tokens.push(Token::Ident(tok));
+        capture_premise_in_txn(
+            &rt,
+            TENANT,
+            &s,
+            vec!["t".to_string()],
+            Want::all("t", PRIV_SELECT),
+            tokens,
+            vec!["t".to_string()],
+        )
+        .expect("capture")
+    };
+    let tight = build(0);
+    let loose = build(50_000);
+    assert!(
+        loose.retained_bytes()
+            >= tight.retained_bytes() + 50_000 + 50_000 * std::mem::size_of::<Token>()
+    );
+}
+
+/// `ALL` ポリシーの `WITH CHECK` だけが変わっても読み取りの可視性は変わらないので、カーソルは閉じない。
+#[test]
+fn all_policy_with_check_change_keeps_cursor() {
+    use crate::catalog::policy::{PolicyCommand, PolicyDef, PolicyExprs, PolicyRole};
+    let f = fixture("policy-check");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    f.storage
+        .alter_table_row_security(
+            TENANT,
+            "t",
+            crate::catalog::row_security::RowSecurityAction::Enable,
+        )
+        .expect("enable rls");
+    let def = PolicyDef {
+        id: 0,
+        name: "p".to_string(),
+        permissive: true,
+        command: PolicyCommand::All,
+        roles: vec![PolicyRole::Public],
+        using_sql: None,
+        check_sql: None,
+        referenced_columns: Vec::new(),
+    };
+    f.storage
+        .create_policy::<CatalogError, _>(TENANT, "t", &def, |_| {
+            Ok(PolicyExprs {
+                using_sql: Some("true".to_string()),
+                check_sql: Some("true".to_string()),
+                referenced_columns: Vec::new(),
+            })
+        })
+        .expect("create policy");
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    f.storage
+        .alter_policy::<CatalogError, _>(TENANT, "t", "p", |_, cur| {
+            let mut next = cur.clone();
+            next.check_sql = Some("false".to_string());
+            Ok(next)
+        })
+        .expect("alter policy");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+}
+
 /// 残り予算を超える実表の定義は複製せずに拒否する（`54000` 側のエラー）。
 #[test]
 fn table_definition_over_budget_is_rejected_before_copy() {

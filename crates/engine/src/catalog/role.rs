@@ -521,15 +521,65 @@ pub(crate) fn get_role_by_id_in_txn<R: ReadSource>(
     id: u64,
 ) -> Result<Option<RoleDef>> {
     let mut found: Option<RoleDef> = None;
-    for def in list_roles_in_txn(src, tenant)? {
+    scan_roles(src, tenant, |def| {
         if def.id == id {
             if found.is_some() {
                 return Err(corrupt());
             }
             found = Some(def);
         }
-    }
+        Ok(())
+    })?;
     Ok(found)
+}
+
+/// 内部 ID の集合 `ids` のうち、テナントに実在するものを 1 回の走査で照合する（一覧を保持しない）。戻り値は `ids` と
+/// 同じ並びの実在フラグ。同じ ID の重複は破損（`get_role_by_id_in_txn` と同じ契約）。
+pub(crate) fn roles_exist_by_ids_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    ids: &[u64],
+) -> Result<Vec<bool>> {
+    let mut seen = vec![false; ids.len()];
+    scan_roles(src, tenant, |def| {
+        for (slot, id) in seen.iter_mut().zip(ids) {
+            if def.id == *id {
+                if *slot {
+                    return Err(corrupt());
+                }
+                *slot = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(seen)
+}
+
+/// テナントのロールを 1 件ずつ復号して `visit` へ渡す（一覧を保持しない。件数上限・破損の扱いは
+/// `list_roles_limited` と同じ）。
+fn scan_roles<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    mut visit: impl FnMut(RoleDef) -> Result<()>,
+) -> Result<()> {
+    validate_tenant(tenant)?;
+    let table = match src.open_table(ROLES_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for (count, entry) in table.range((tenant, "")..)?.enumerate() {
+        let (k, v) = entry?;
+        let (t, name) = k.value();
+        if t != tenant {
+            break;
+        }
+        if count >= MAX_ROLES_PER_TENANT {
+            return Err(corrupt());
+        }
+        visit(decode_role_def(name, v.value())?)?;
+    }
+    Ok(())
 }
 
 /// テナントにロールが 1 件でもあるか。表が無ければ `Ok(false)`、先頭の行が破損していれば `Err`

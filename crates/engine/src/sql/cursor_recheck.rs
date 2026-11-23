@@ -28,14 +28,16 @@
 // 結線は #3340（`WITH HOLD` の受理と同時に FETCH／MOVE／Describe へ繋ぐ）。それまでは単体テストだけが呼ぶ。
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::catalog::policy::{encode_policy_def, PolicyCommand};
+use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
     relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_in_txn,
     RelationIdentity, MAX_IDENTITY_BYTES,
 };
-use crate::catalog::role::{get_role_by_id_in_txn, role_set_reachability_in_txn, SetReachability};
+use crate::catalog::role::{
+    role_set_reachability_in_txn, roles_exist_by_ids_in_txn, SetReachability,
+};
 use crate::catalog::row_security::row_security_state_in_txn;
 use crate::catalog::CatalogError;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -126,12 +128,19 @@ impl HeldCursorPremise {
     }
 }
 
-/// `String` 1 件の概算（ヘッダ＋内容）。
-fn string_bytes(s: &str) -> usize {
-    std::mem::size_of::<String>().saturating_add(s.len())
+/// `String` 1 件の概算（ヘッダ＋確保容量）。内容の長さではなく `capacity()` を課金する（入力 `String` は確保容量ごと
+/// 保持するため、余剰容量も実保持量に数える）。
+fn string_bytes(s: &String) -> usize {
+    std::mem::size_of::<String>().saturating_add(s.capacity())
 }
 
-/// トークン 1 件の概算（enum 本体＋文字列を持つ variant の内容）。
+/// `Vec` の余剰容量（`capacity - len` 要素分）のバイト数。要素ごとの概算は `len` 件分しか数えないため、確保済みで
+/// 未使用の領域をここで足す。
+fn spare_bytes(capacity: usize, len: usize, elem_size: usize) -> usize {
+    capacity.saturating_sub(len).saturating_mul(elem_size)
+}
+
+/// トークン 1 件の概算（enum 本体＋文字列を持つ variant の確保容量）。
 fn token_bytes(t: &Token) -> usize {
     // 文字列を所有する variant を網羅する。`_` を使わず全 variant を列挙し、variant の追加時にコンパイルで計上漏れを検出する。
     let heap = match t {
@@ -141,8 +150,10 @@ fn token_bytes(t: &Token) -> usize {
         | Token::StringLiteral(s)
         | Token::Number(s)
         | Token::QuotedNull(s)
-        | Token::QualifiedStar { qualifier: s } => s.len(),
-        Token::QualifiedIdent { qualifier, name } => qualifier.len().saturating_add(name.len()),
+        | Token::QualifiedStar { qualifier: s } => s.capacity(),
+        Token::QualifiedIdent { qualifier, name } => {
+            qualifier.capacity().saturating_add(name.capacity())
+        }
         Token::Keyword(_)
         | Token::QuotedDollarUser
         | Token::Punct(_)
@@ -180,61 +191,98 @@ fn want_bytes(w: &Want) -> usize {
     let cols = match &w.cols {
         crate::sql::privilege_gate::columns::ColumnSpec::Names(names) => names
             .iter()
-            .fold(0usize, |a, n| a.saturating_add(string_bytes(n))),
+            .fold(0usize, |a, n| a.saturating_add(string_bytes(n)))
+            .saturating_add(spare_bytes(
+                names.capacity(),
+                names.len(),
+                std::mem::size_of::<String>(),
+            )),
         _ => 0,
     };
     std::mem::size_of::<Want>()
-        .saturating_add(w.relation.len())
+        .saturating_add(w.relation.capacity())
         .saturating_add(cols)
 }
 
-/// 記録の各フィールドの概算を合算する（飽和加算）。
-#[allow(clippy::too_many_arguments)]
-fn estimate_retained_bytes(
-    tenant: &str,
-    roots: &[String],
-    identities: &[(String, RelationIdentity)],
-    table_defs: &TableDefs,
-    schema_ids: &[u64],
-    wants: &[Want],
-    tokens: &[Token],
-    parsed_relations: &[String],
-    visibility: &[VisibilityPrint],
-) -> usize {
-    let mut total = std::mem::size_of::<HeldCursorPremise>().saturating_add(tenant.len());
-    for r in roots.iter().chain(parsed_relations) {
-        total = total.saturating_add(string_bytes(r));
+/// 記録の各フィールドの概算を合算する（飽和加算）。保持する `Vec`・`String` は確保容量（`capacity()`）で課金する
+/// （宣言時の入力を確保容量ごと保持するため、長さだけで数えると余剰容量の分だけ接続の予算を超えうる）。
+fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
+    let mut total = std::mem::size_of::<HeldCursorPremise>().saturating_add(p.tenant.capacity());
+    for v in [&p.roots, &p.parsed_relations] {
+        for r in v {
+            total = total.saturating_add(string_bytes(r));
+        }
+        total = total.saturating_add(spare_bytes(
+            v.capacity(),
+            v.len(),
+            std::mem::size_of::<String>(),
+        ));
     }
-    for (n, id) in identities {
+    for (n, id) in &p.identities {
         total = total
             .saturating_add(string_bytes(n))
             .saturating_add(std::mem::size_of::<RelationIdentity>())
             .saturating_add(id.retained_bytes());
     }
-    for (n, b) in table_defs {
+    total = total.saturating_add(spare_bytes(
+        p.identities.capacity(),
+        p.identities.len(),
+        std::mem::size_of::<(String, RelationIdentity)>(),
+    ));
+    for (n, b) in &p.table_defs {
         total = total
             .saturating_add(string_bytes(n))
             .saturating_add(std::mem::size_of::<Vec<u8>>())
-            .saturating_add(b.len());
+            .saturating_add(b.capacity());
     }
-    total = total.saturating_add(schema_ids.len().saturating_mul(std::mem::size_of::<u64>()));
-    total = wants
+    total = total.saturating_add(spare_bytes(
+        p.table_defs.capacity(),
+        p.table_defs.len(),
+        std::mem::size_of::<(String, Vec<u8>)>(),
+    ));
+    total = total.saturating_add(
+        p.schema_ids
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>()),
+    );
+    total = p
+        .wants
         .iter()
-        .fold(total, |a, w| a.saturating_add(want_bytes(w)));
-    total = tokens
+        .fold(total, |a, w| a.saturating_add(want_bytes(w)))
+        .saturating_add(spare_bytes(
+            p.wants.capacity(),
+            p.wants.len(),
+            std::mem::size_of::<Want>(),
+        ));
+    total = p
+        .tokens
         .iter()
-        .fold(total, |a, t| a.saturating_add(token_bytes(t)));
-    for v in visibility {
+        .fold(total, |a, t| a.saturating_add(token_bytes(t)))
+        .saturating_add(spare_bytes(
+            p.tokens.capacity(),
+            p.tokens.len(),
+            std::mem::size_of::<Token>(),
+        ));
+    for v in &p.visibility {
         total = total
             .saturating_add(std::mem::size_of::<VisibilityPrint>())
-            .saturating_add(v.relation.len());
-        for p in &v.policies {
+            .saturating_add(v.relation.capacity());
+        for pol in &v.policies {
             total = total
                 .saturating_add(std::mem::size_of::<Vec<u8>>())
-                .saturating_add(p.len());
+                .saturating_add(pol.capacity());
         }
+        total = total.saturating_add(spare_bytes(
+            v.policies.capacity(),
+            v.policies.len(),
+            std::mem::size_of::<Vec<u8>>(),
+        ));
     }
-    total
+    total.saturating_add(spare_bytes(
+        p.visibility.capacity(),
+        p.visibility.len(),
+        std::mem::size_of::<VisibilityPrint>(),
+    ))
 }
 
 /// 実表の定義（名前と `CATALOG_TABLE` の格納バイト列）の並び。
@@ -308,6 +356,22 @@ fn visibility_actor(session: &SessionState) -> PolicyActor {
     PolicyActor::from_session(session)
 }
 
+/// 読み取りの可視性に効くポリシー定義の符号化。読み取り側 `compose_layer` が SELECT で評価する入力（PERMISSIVE／
+/// RESTRICTIVE の別と `USING` 式）だけを含め、`WITH CHECK`・名前・内部 ID・対象ロール・参照列は含めない
+/// （書き込み専用の変更で `ALL` ポリシーの `WITH CHECK` が変わっても、読み取りの可視性は変わらないため閉じない）。
+fn encode_select_visibility(def: &crate::catalog::policy::PolicyDef) -> Vec<u8> {
+    let mut out = vec![u8::from(def.permissive)];
+    match &def.using_sql {
+        Some(sql) => {
+            out.push(1);
+            out.extend_from_slice(&(sql.len() as u64).to_le_bytes());
+            out.extend_from_slice(sql.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out
+}
+
 /// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
 /// 唯一の計算点。判定は `policy_applicability::decide` を通し、所有者の扱いは暫定で常に非所有者（`policies_apply` と同じ）。
 fn visibility_in_txn<R: ReadSource>(
@@ -349,7 +413,7 @@ fn visibility_in_txn<R: ReadSource>(
             if def.command != PolicyCommand::Select && def.command != PolicyCommand::All {
                 continue;
             }
-            let bytes = encode_policy_def(def).map_err(lookup_error)?;
+            let bytes = encode_select_visibility(def);
             total_bytes = total_bytes.saturating_add(bytes.len());
             if total_bytes > MAX_IDENTITY_BYTES {
                 return Err(SqlSurfaceError::payload_too_large(
@@ -397,18 +461,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     let schema_ids = schema_ids_of(&roots);
     let actor = visibility_actor(session);
     let visibility = visibility_in_txn(src, tenant, &actor, &identities, used_bytes)?;
-    let retained_bytes = estimate_retained_bytes(
-        tenant,
-        &roots,
-        &identities,
-        &table_defs,
-        &schema_ids,
-        &wants,
-        &tokens,
-        &parsed_relations,
-        &visibility,
-    );
-    Ok(HeldCursorPremise {
+    let mut premise = HeldCursorPremise {
         tenant: tenant.to_string(),
         session_role_id: session.session_role_id(),
         current_role_id: session.current_role_id(),
@@ -420,8 +473,10 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
         tokens,
         parsed_relations,
         visibility,
-        retained_bytes,
-    })
+        retained_bytes: 0,
+    };
+    premise.retained_bytes = estimate_retained_bytes(&premise);
+    Ok(premise)
 }
 
 /// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
@@ -454,16 +509,20 @@ pub(crate) fn recheck_in_txn<R: ReadSource>(
     };
     // 1b. 束縛済みのログインロール・現在ロールが実在するか（`DROP ROLE` は既存セッションの記録 ID を変えず、ACL 判定は
     // ロールの実在を見ずに PUBLIC の付与を合算するため、ここで明示的に閉じる）。不在は `42501`、照会失敗は `55000`。
-    let mut bound = [premise.session_role_id, premise.current_role_id];
-    if bound[0] == bound[1] {
-        bound[1] = None;
-    }
-    for id in bound.into_iter().flatten() {
-        match get_role_by_id_in_txn(src, &premise.tenant, id) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(PrivilegeLost),
-            Err(_) => return Err(PremiseChanged),
+    let mut bound: Vec<u64> = Vec::new();
+    for id in [premise.session_role_id, premise.current_role_id]
+        .into_iter()
+        .flatten()
+    {
+        if !bound.contains(&id) {
+            bound.push(id);
         }
+    }
+    // 両 ID を同じ読み取り源の 1 回の走査で照合する（ロール一覧を保持せず、切替ごとの走査を 1 回にする）。
+    match roles_exist_by_ids_in_txn(src, &premise.tenant, &bound) {
+        Ok(exist) if exist.iter().all(|e| *e) => {}
+        Ok(_) => return Err(PrivilegeLost),
+        Err(_) => return Err(PremiseChanged),
     }
     // 2. `SET ROLE` 中なら、セッションのロールから現在ロールへ引き続き切り替えられるか（`SET ROLE` の認可と同じ判定）。
     if premise.current_role_id != premise.session_role_id {
