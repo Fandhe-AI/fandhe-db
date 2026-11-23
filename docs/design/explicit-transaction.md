@@ -1342,7 +1342,10 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
 - 本体: `execute_create_table_in_txn` が、宣言があれば `catalog::sequence::create_table_with_implicit_sequences_in_txn`
   を共有 write txn で呼ぶ。暗黙 SEQUENCE の定義・所有者・既定値・既定権限 ACL は表と同じ txn に積まれ、COMMIT で一括確定し、
   ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
-  作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE も維持される。
+  作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE の
+  定義も維持され、永続の状態行だけが savepoint 時点へ戻る（メモリ上のカーソルは戻らず、払い出した値も戻らない）。
+  本体が途中で失敗した場合（暗黙 SEQUENCE を積んだ後の外部キー参照先の不在など）は Tx が `Failed` になり `COMMIT` は確定しない。
+  作成前に置いた有効な savepoint があれば `ROLLBACK TO` で途中までの書き込みごと戻して続けられる
   `commit_log::note_ddl` と表世代の bump は本体の直後に行い、commit は Tx 側が 1 回だけ行う
 - 再利用 ID: 暗黙 SEQUENCE の内部 ID の払い出しは `create_sequence_in_txn_evicting` を通り、その ID のメモリ上のカーソルを
   全テナント分捨てて世代を進める（#3315）。ROLLBACK・`ROLLBACK TO`・接続断・期限切れ・commit 失敗の後に内部 ID のカウンタが

@@ -398,7 +398,9 @@ pub(crate) fn execute_create_table_in_txn(
         Storage::create_table_in_shared_txn(write_txn, &schema)
     } else {
         // `Storage::create_table_in_shared_txn` と同じく commit 記録と表世代の bump を本体の直後に行う
-        // （commit は Tx 側が 1 回だけ行う）。本体の `Err` は呼び出し側が Tx を復帰不可の失敗にする。
+        // （commit は Tx 側が 1 回だけ行う）。本体の `Err` では呼び出し側が Tx を `Failed` にし、
+        // 以降の `COMMIT` は確定せず `ROLLBACK` になる（途中まで積んだ暗黙 SEQUENCE を確定させない）。復帰できるのは、
+        // 作成前に置いた有効な savepoint へ `ROLLBACK TO` した場合だけで、その書き込みごと巻き戻る。
         crate::catalog::sequence::create_table_with_implicit_sequences_in_txn(
             storage.sequence_allocator(),
             write_txn,
