@@ -1238,30 +1238,69 @@ fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
     );
 }
 
-/// Issue #3547（Bugbot）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済みカタログで
-/// 解決する。同一 Tx で作った表を内側の SELECT が参照する文は、確定済みカタログに無いため 42P01 になる。
+/// Issue #3547（Bugbot・codex P2）: `CREATE TABLE AS` の Bind は共有 write txn を名前解決に使わず、確定済み
+/// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
+/// Parse・Bind ともに成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（共有 write txn で
+/// 解決すると path 上の `s` が見つからず `42P01` になる）。
 #[test]
 fn bind_prepared_in_txn_keeps_ctas_on_the_committed_catalog() {
     let (core, _g) = new_core("sql3547-ctas-bind");
     let mut session = ddl_session();
     assert!(session.bind_resolution_tenant("alice"));
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.src (id BIGINT PRIMARY KEY)",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
-        "CREATE TABLE src3547 (id BIGINT PRIMARY KEY)",
-    );
-    let outcome = core.parse_sql_prepared_with_declared_in_session(
-        &session,
-        "CREATE TABLE dst3547 AS SELECT id FROM src3547",
-        &[],
-    );
-    if let Ok(prepared) = outcome {
-        let result = core.bind_prepared_in_txn(&session, &txn, &prepared, &[]);
-        if let Err(e) = &result {
-            assert_ne!(e.wire_code(), "XX000", "{e}");
-        }
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.dst3547 AS SELECT id FROM src",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {}: {e}", e.wire_code()));
+    let parsed = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .unwrap_or_else(|e| panic!("bind {}: {e}", e.wire_code()));
+    let err = core
+        .execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .expect_err("execute after schema DDL");
+    assert_eq!(err.wire_code(), "0A000");
+}
+
+/// Issue #3547（codex P1）: 簡易クエリの `CREATE TABLE AS` も共有 write txn を名前解決に使わず、確定済み
+/// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
+/// 内側の SELECT の `src` は確定済みカタログで解決され、SCHEMA DDL 後の実行ゲート（`0A000`）に到達する
+/// （共有 write txn で解決すると path 上の `s` が見つからず `42P01` になる）。
+#[test]
+fn simple_query_ctas_after_schema_rename_resolves_on_the_committed_catalog() {
+    let (core, _g) = new_core("sql3547-ctas-simple");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.src (id BIGINT PRIMARY KEY)",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE public.dst3547 AS SELECT id FROM src",
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
 }
