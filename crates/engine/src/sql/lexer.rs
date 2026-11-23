@@ -862,8 +862,9 @@ fn tokenize_impl(
                     || content.eq_ignore_ascii_case("DEFAULT")
                     // 引用付き `"case"` は SET 右辺で `CASE WHEN ...` の開始と区別して列参照にする（Issue #3351）。
                     || content.eq_ignore_ascii_case("CASE")
-                    // `FETCH`／`MOVE` の引用付き向き語・`IN` は向き語として読ませない（Issue #3556）。
-                    || (is_fetch_move_head(&tokens) && is_motion_word(content))
+                    // `FETCH`／`MOVE` の引用付き識別子（向き語・`ALL`・`IN`・カーソル名）は引用なしの語と
+                    // 区別して読む（区切り語の省略を受理するのは引用を含まない形だけ。Issue #3556）。
+                    || is_fetch_move_head(&tokens)
                     || (is_create_function_head(&tokens)
                         && (is_clause_word(content) || is_standard_body_started(&tokens)))))
                 || is_value_function_keyword(content)
@@ -1383,16 +1384,6 @@ fn is_create_function_head(tokens: &[Token]) -> bool {
 fn is_fetch_move_head(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Ident(a))
         if a.eq_ignore_ascii_case("FETCH") || a.eq_ignore_ascii_case("MOVE"))
-}
-
-/// `FETCH`／`MOVE` で引用なしなら向き語・区切り語として読まれる語か（大小無視。Issue #3556）。
-fn is_motion_word(content: &str) -> bool {
-    [
-        "NEXT", "PRIOR", "FIRST", "LAST", "ABSOLUTE", "RELATIVE", "ALL", "FORWARD", "BACKWARD",
-        "IN",
-    ]
-    .iter()
-    .any(|k| content.eq_ignore_ascii_case(k))
 }
 
 /// 走査済みのトークン列が、標準形の本体（`RETURN <式>`・`BEGIN ATOMIC ...`）に入っているか

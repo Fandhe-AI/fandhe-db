@@ -410,12 +410,38 @@ const AMBIGUOUS_FORMS_PG17: &[(&str, &str)] = &[
 /// 曖昧な形の結果・SQLSTATE が PG17 実測（[`AMBIGUOUS_FORMS_PG17`]）と一致する。
 #[test]
 fn ambiguous_fetch_forms_match_pg17_measurements() {
+    check_forms(AMBIGUOUS_FORMS_PG17);
+}
+
+/// 二重引用符付きの向き語・`ALL`・`IN`・カーソル名を含む形は、区切り語が必須だった従来（main）の
+/// 結果のまま（Issue #3556）。区切り語を省いた形は拒否（`42601`）、区切り語を伴う形は受理する。
+/// 全組み合わせの照合は `sql::cursor` の単体テスト（`testdata/fetch_move_main_parity.tsv`）が持ち、
+/// ここでは単純問い合わせの経路（字句解析から実行まで）で代表を固定する。
+const QUOTED_FORMS_UNCHANGED: &[(&str, &str)] = &[
+    ("FETCH \"next\" c", "err:42601"),
+    ("MOVE \"next\" c", "err:42601"),
+    ("FETCH NEXT \"in\"", "err:42601"),
+    ("FETCH NEXT \"c\"", "err:42601"),
+    ("FETCH \"next\"", "err:42601"),
+    ("FETCH \"next\" FROM c", "rows:1"),
+    ("FETCH NEXT \"in\" c", "rows:1"),
+    ("FETCH NEXT FROM \"c\"", "rows:1"),
+];
+
+/// 引用付きの形が従来どおりであること。
+#[test]
+fn quoted_motion_forms_keep_pre_omission_results() {
+    check_forms(QUOTED_FORMS_UNCHANGED);
+}
+
+/// 文ごとに新しい Tx で `c`（SCROLL）と向き語名のカーソルを用意して実行し、結果が期待どおりか確かめる。
+fn check_forms(forms: &[(&str, &str)]) {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
     let caller = ctx("tenant-a");
     seed_ids(&engine, &caller, &[1, 2, 3, 4, 5], "ja");
     let mut mismatches = Vec::new();
-    for (stmt, want) in AMBIGUOUS_FORMS_PG17 {
+    for (stmt, want) in forms {
         let (mut session, mut txn) = open_txn(
             &engine,
             &caller,

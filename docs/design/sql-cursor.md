@@ -169,14 +169,18 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   適用せず、`u32` に収まらない値だけ `42601`（O(1) の clamp で処理し、走査も確保もしない）。
   `FROM`／`IN` は任意（Issue #3556）。残りが名前 1 個だけの形（`FETCH c`）は `NEXT` で、単独の向き語
   （`FETCH next`）もカーソル名になる。向き語＋名前（`FETCH NEXT next`・`FETCH FORWARD c`）は向きと名前
-  として読む。区切り語を省いた位置では引用なしの `IN`・`ALL` は名前にならない（引用付きの `"in"` は名前になり、`FETCH NEXT "in"` はカーソル `in` を指す）。余剰な件数（`PRIOR 1`）・符号の
+  として読む。区切り語を省いた位置では引用なしの `IN`・`ALL` は名前にならない。余剰な件数（`PRIOR 1`）・符号の
   重複・`FETCH ALL`・`FETCH 5`・`FETCH NEXT IN` は前方向へ読み替えず `42601` で拒否する（fail-closed）。
   曖昧な形の結果は PG17 17.12 の実測と一致を確認済み（`sql_cursor_pg17_parity.rs` の
   `AMBIGUOUS_FORMS_PG17`）。
-  引用付きの向き語・`ALL`・`IN` は、引用を外して読み直した結果が区切り語を明示した従来の形
-  （`FETCH "next" FROM c`・`FETCH NEXT "in" c`・`FETCH FORWARD "all" FROM c`）で成功するときだけ語として
-  受理し、そうでなければ名前として読む（区切り語を省いた `FETCH "next" c` は `42601`。PG17 も `42601`）。字句解析は `FETCH`／`MOVE` 文に限り引用付きの
-  向き語・`IN` を区別して残す。
+  区切り語の省略を受理するのは、二重引用符付きの識別子（向き語・`ALL`・`IN`・カーソル名。字句解析が
+  `FETCH`／`MOVE` 文に限り区別を残す）を含まない形だけ。引用付きの識別子を含む文は、区切り語が必須だった
+  従来の読み方（引用を外して読む）に固定し、受理か拒否かと SQLSTATE を変えない（`FETCH "next" FROM c`・
+  `FETCH FROM "c"` は受理、`FETCH "next" c`・`FETCH NEXT "in"`・`FETCH NEXT "c"` は従来どおり `42601`）。
+  向き語・引用の有無・区切り・名前の掛け合わせ 4000 通りを `sql/testdata/fetch_move_main_parity.tsv` に固定し、
+  main との差が「引用を含まず区切り語を省いた形の受理」だけであることをテストで確かめる。
+  引用付きの語を含む文の件数上限（`22000`。`FETCH "FORWARD" 10001 c` 等）も main と同じ結果を返す。
+  PG17 は引用付きの名前を区切り語なしでも受理するが、本実装は対応しない（意図した差）。
   PG17 との意図した差: 区切り語の直後の名前位置では `in`（引用の有無を問わない）もカーソル名として
   受理し、カーソルが無ければ `34000`（`FETCH FROM in`。従来から受理していた形の互換維持。PG17 は
   `42601`。`INTENDED_DIFFERENCES` に固定）。カーソル名は識別子契約に従い予約語の綴り
@@ -405,8 +409,8 @@ NO SCROLL でも受理し、タグは行の上なら `MOVE 1`・それ以外は 
 ## 対象外・申し送り
 
 - `WITH HOLD`（#3339・#3340。寿命・メモリ上限・可視性・解放の方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)。Issue #3338）／`CLOSE ALL`／
-  PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）、二重引用符のカーソル名（psycopg 3 の `ServerCursor` はこの形式を
-  使うため非対応になる）。
+  PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）、二重引用符のカーソル名を区切り語なしで指す形
+  （`FETCH NEXT "c"`。従来どおり `42601`。`FETCH FROM "c"` は受理する）。
 - ベクトル順位付けの `SELECT`（SQL-1〜4）のカーソル化（WIRE-15 の対象外）。
 - 主クエリが tail CTE（本文に `ORDER BY`／`LIMIT`／`OFFSET`）を直接読む単一表の `DECLARE`・
   `WITH RECURSIVE`・FROM の派生表・明示 `MATERIALIZED` の具体化経路（カーソルにバイト上限付きの
