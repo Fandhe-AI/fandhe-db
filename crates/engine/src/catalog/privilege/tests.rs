@@ -860,15 +860,22 @@ fn relation_grants_collect_column_rows_for_the_role_and_public_only() {
 
 /// 名前と依存先だけを指定して matview を作る（`MaterializedViewDef` の他の欄は固定）。
 fn mk_matview(s: &Storage, name: &str, bases: &[&str]) {
-    let mut body = "SELECT a FROM ".to_string();
+    let mut body = if bases.len() > 1 {
+        format!("SELECT {}.a FROM ", bases[0])
+    } else {
+        "SELECT a FROM ".to_string()
+    };
     for (i, b) in bases.iter().enumerate() {
         if i > 0 {
             body.push_str(" JOIN ");
         }
         body.push_str(b);
         if i > 0 {
-            body.push_str(" ON 1 = 1");
+            body.push_str(&format!(" ON {}.a = {b}.a", bases[0]));
         }
+    }
+    if bases.len() > 1 {
+        body.push_str(" LIMIT 100");
     }
     mk_matview_with_body(s, name, bases, &body);
 }
@@ -900,14 +907,19 @@ fn portal(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>
     relation_identity_closure_in_txn(&rt, &roots)
 }
 
-/// t1 -> v1 -> mv_inner -> mv_outer（+ t2）の入れ子を作る。
+/// 入れ子 fixture の根（mv_outer と mv_t2）。
+const NESTED_ROOTS: [&str; 2] = ["mv_outer", "mv_t2"];
+
+/// t1 -> v1 -> mv_inner -> mv_outer と t2 -> mv_t2（根は [`NESTED_ROOTS`]）の入れ子を作る。
 fn nested_matview_fixture(label: &str) -> (CleanupGuard, Storage) {
     let (g, s) = open(label);
     mk_table(&s, "t1");
     mk_table(&s, "t2");
     s.create_view("v1", "t1", "SELECT a FROM t1").expect("view");
     mk_matview(&s, "mv_inner", &["v1"]);
-    mk_matview(&s, "mv_outer", &["mv_inner", "t2"]);
+    mk_matview(&s, "mv_outer", &["mv_inner"]);
+    // 表・ビュー・matview の混在 JOIN は本文の許可形状外のため、t2 へは別の matview 経由で届かせる。
+    mk_matview(&s, "mv_t2", &["t2"]);
     (g, s)
 }
 
@@ -916,7 +928,7 @@ fn nested_matview_fixture(label: &str) -> (CleanupGuard, Storage) {
 #[test]
 fn held_cursor_closure_reaches_base_tables_through_nested_matviews() {
     let (_g, s) = nested_matview_fixture("priv-held-reach");
-    let ids = held(&s, &["mv_outer"]).expect("held");
+    let ids = held(&s, &NESTED_ROOTS).expect("held");
     for n in ["mv_outer", "mv_inner", "v1", "t1", "t2"] {
         assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
     }
@@ -934,17 +946,17 @@ fn held_cursor_closure_reaches_base_tables_through_nested_matviews() {
 fn held_cursor_closure_changes_when_a_base_definition_changes() {
     let (_g, s) = nested_matview_fixture("priv-held-alter");
     let portal_before = portal(&s, &["mv_outer"]).expect("p");
-    let before = held(&s, &["mv_outer"]).expect("before");
+    let before = held(&s, &NESTED_ROOTS).expect("before");
     s.alter_table_add_column("t1", ColumnDef::new("c", ColumnType::Text, true))
         .expect("alter t1");
-    let after_t1 = held(&s, &["mv_outer"]).expect("after t1");
+    let after_t1 = held(&s, &NESTED_ROOTS).expect("after t1");
     assert_ne!(before, after_t1);
     s.alter_table_add_column("t2", ColumnDef::new("c", ColumnType::Text, true))
         .expect("alter t2");
-    let after_t2 = held(&s, &["mv_outer"]).expect("after t2");
+    let after_t2 = held(&s, &NESTED_ROOTS).expect("after t2");
     assert_ne!(after_t1, after_t2);
     put_view(&s, "v1", "t1", "SELECT b FROM t1");
-    let after_v1 = held(&s, &["mv_outer"]).expect("after v1");
+    let after_v1 = held(&s, &NESTED_ROOTS).expect("after v1");
     assert_ne!(after_t2, after_v1);
     assert_eq!(portal_before, portal(&s, &["mv_outer"]).expect("p"));
 }
@@ -980,11 +992,11 @@ fn held_cursor_closure_enforces_byte_budget_through_matview_bases() {
 fn held_cursor_closure_enforces_relation_count_through_matview_bases() {
     let (_g, s) = open("priv-held-count");
     mk_table(&s, "t1");
-    // 17 本の matview がそれぞれ 64 本の異なるビューを参照する（合計 1105 relation > 1024）。
+    // 120 本の matview がそれぞれ 8 本（JOIN の表数上限）の異なるビューを参照する（合計 1080 relation > 1024）。
     let mut mids = Vec::new();
-    for m in 0..17 {
+    for m in 0..120 {
         let mut views = Vec::new();
-        for i in 0..64 {
+        for i in 0..8 {
             let name = format!("v{m}_{i}");
             put_view(&s, &name, "t1", "SELECT a FROM t1");
             views.push(name);
@@ -1030,11 +1042,38 @@ fn held_cursor_closure_rejects_base_list_mismatching_body() {
         &s,
         "mv_mis",
         &["t1", "t3"],
-        "SELECT a FROM t1 JOIN t2 ON 1 = 1",
+        "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
     );
     assert!(matches!(
         held(&s, &["mv_mis"]),
         Err(CatalogError::CorruptSchema(_))
     ));
     assert!(portal(&s, &["mv_mis"]).is_ok());
+}
+
+/// 依存先一覧に本文が読まない表（t2）が混入した定義は `CorruptSchema`（部分集合の判定だけでは通ってしまう）。
+#[test]
+fn held_cursor_closure_rejects_extra_base_relation_not_in_body() {
+    let (_g, s) = open("priv-held-extra");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    mk_matview_with_body(&s, "mv_extra", &["t1", "t2"], "SELECT a FROM t1");
+    assert!(matches!(
+        held(&s, &["mv_extra"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_extra"]).is_ok());
+}
+
+/// 構文として読めない保存本文の matview は `CorruptSchema`（参照名を抽出できても指紋を作らない）。
+#[test]
+fn held_cursor_closure_rejects_syntactically_invalid_matview_body() {
+    let (_g, s) = open("priv-held-badsyntax");
+    mk_table(&s, "t1");
+    mk_matview_with_body(&s, "mv_syn", &["t1"], "SELECT FROM FROM t1 WHERE");
+    assert!(matches!(
+        held(&s, &["mv_syn"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_syn"]).is_ok());
 }

@@ -1015,12 +1015,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                     crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
-                let body_refs = crate::sql::search_path::resolved_relation_ref_names(&tokens);
-                if body_refs.iter().any(|r| !def.base_relations.contains(r)) {
+                let body_relations = crate::sql::allowlist::stored_matview_body_relations(&tokens)
+                    .map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?;
+                let mut listed = def.base_relations.clone();
+                listed.sort();
+                listed.dedup();
+                // 部分集合の判定だけでは余分な依存先の混入を見逃すため、集合として一致を要求する。
+                if body_relations != listed {
                     return Err(CatalogError::CorruptSchema(
                         "materialized view base relations mismatch".to_string(),
                     ));
                 }
+                let body_refs = crate::sql::search_path::resolved_relation_ref_names(&tokens);
                 queue.extend(body_refs);
                 queue.extend(def.base_relations);
             }

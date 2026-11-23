@@ -21024,6 +21024,18 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
     (body, true)
 }
 
+/// 保存済み matview 本文を作成時と同じ構造検証へ通し、本文が直接読む relation（重複なし・名前順）を返す
+/// （Issue #3574。engine の `catalog::privilege` が定義の指紋を取る際、依存先一覧との突合に使う）。
+/// 構文として読めない本文・許可形状外の本文は `Err`（呼び出し側は破損として fail-closed に拒否する）。
+pub(crate) fn stored_matview_body_relations(
+    tokens: &[Token],
+) -> Result<Vec<String>, SqlSurfaceError> {
+    let (mut relations, _sql, _buffered) = validate_view_body_for_storage(tokens, &[], false)?;
+    relations.sort();
+    relations.dedup();
+    Ok(relations)
+}
+
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。
 /// TABLE-42・Issue #1664）。本文は `CREATE VIEW` と同じ許可形状（単純形・評価後射影形）で、
 /// ベクトル順位付け（`<=>`・`HYBRID`・`USING PLAN`）は本文検証が `42601` で拒否する。
