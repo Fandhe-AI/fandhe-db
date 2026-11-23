@@ -17,7 +17,6 @@ use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::ddl::AlterTableAction;
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::TransactionStatus;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
@@ -462,7 +461,7 @@ fn structural_rejections() {
 }
 
 /// DDL 権限が無ければ、存在するテーブル・しないテーブルのどちらでも `42501`。
-/// 明示トランザクション内は `0A000` で `Failed` へ遷移し PK は追加されない。
+/// 明示トランザクション内は受理され（Issue #3552）、ROLLBACK で PK は残らない。
 #[test]
 fn permission_and_explicit_transaction_gates() {
     let (core, path, mut session) = setup("alter-pk-gates");
@@ -501,16 +500,13 @@ fn permission_and_explicit_transaction_gates() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs ADD PRIMARY KEY (a)",
-        )
-        .expect_err("explicit transaction must reject DDL");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE docs ADD PRIMARY KEY (a)",
+    )
+    .expect("explicit transaction accepts ADD PRIMARY KEY");
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");
     insert(&core, &mut session, "owner", 1, None, "y", "op-1").expect("no NOT NULL was added");

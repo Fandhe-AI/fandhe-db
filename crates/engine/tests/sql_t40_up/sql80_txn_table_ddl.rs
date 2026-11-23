@@ -508,19 +508,16 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
-// 制約の追加・削除・改名・型変更・SERIAL/IDENTITY 列の Tx 内対応は #3313 の範囲外（受け皿は #3533）。
+// SERIAL/IDENTITY 列の Tx 内対応は未対応（受け皿は #3553）。制約・改名・型変更は #3552 で受理済み。
 #[test]
-// tracked: #3533
+// tracked: #3553
 fn unsupported_alter_actions_and_serial_columns_are_rejected_with_0a000() {
     let (core, _guard) = new_core("sql80-unsupported-forms");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
         .expect("create");
-    for sql in [
-        "ALTER TABLE t RENAME TO t2",
-        "ALTER TABLE t ADD CONSTRAINT t_body_u UNIQUE (body)",
-        "CREATE TABLE s (id BIGINT PRIMARY KEY, n SERIAL)",
-    ] {
+    {
+        let sql = "CREATE TABLE s (id BIGINT PRIMARY KEY, n SERIAL)";
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
         assert_eq!(

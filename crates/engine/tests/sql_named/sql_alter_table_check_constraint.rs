@@ -659,11 +659,10 @@ fn add_check_without_ddl_permission_is_42501_for_existing_and_missing_table() {
     assert_eq!(err.wire_code(), "42501");
 }
 
-/// 明示トランザクション内の `ALTER TABLE ADD/DROP CONSTRAINT CHECK` は、他の
-/// DDL と同じく `0A000` で拒否され、トランザクションは `Failed` へ遷移し、
-/// 制約は変更されない。
+/// 明示トランザクション内の `ALTER TABLE ADD CHECK` は受理され（Issue #3552）、
+/// ROLLBACK で制約は残らない。
 #[test]
-fn alter_table_add_check_inside_explicit_transaction_is_rejected_with_0a000() {
+fn alter_table_add_check_inside_explicit_transaction_is_accepted_and_rolls_back() {
     let (core, path) = new_core("alter-check-explicit-txn");
     let _guard = CleanupGuard(path);
     let owner = ctx("owner");
@@ -673,16 +672,16 @@ fn alter_table_add_check_inside_explicit_transaction_is_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs ADD CHECK (qty > 0)",
-        )
-        .expect_err("ALTER TABLE ADD CHECK inside an explicit transaction must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE docs ADD CHECK (qty > 0)",
+    )
+    .expect("ALTER TABLE ADD CHECK inside an explicit transaction is accepted");
+    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    assert_eq!(txn.status(), TransactionStatus::Idle);
 }
 
 // --- スコープ外構文 ----------------------------------------------------------

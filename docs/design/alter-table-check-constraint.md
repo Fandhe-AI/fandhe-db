@@ -98,7 +98,7 @@ CheckEvaluationFailed(SqlSurfaceError)`（0 除算・`BIGINT` 精度超過等）
 | --- | --- | --- |
 | 構文が許可リスト外（`NOT VALID`・名前不正等） | `sql::allowlist` | `42601` |
 | DDL 権限なし | `require_ddl_permission` | `42501`（カタログ照会より前） |
-| 明示トランザクション内 | 既存 catch-all | `0A000` |
+| 明示トランザクション内 | 受理（Issue #3552） | 共有 write txn 上の同一本体 |
 | テーブルが無い／ビュー・索引名 | `TableNotFound` 等 | `42P01`／`42809` |
 | 明示名の衝突（UNIQUE・CHECK・FOREIGN KEY と同名） | `ConstraintAlreadyExists` | `42710`（Issue #1195。UNIQUE 追加側は `42P07`） |
 | CHECK 件数上限超過 | `ConstraintLimitExceeded` | `54000` |

@@ -58,7 +58,7 @@ Issue（#2399〜#2405・#2408〜#2413）が拠り所にする設計記録で、�
   （読み取りスナップショット）だけを開く。
 - writer は最初の書き込み文で取得する。書き込み文は DML（INSERT・UPDATE・DELETE・
   TRUNCATE・UPSERT・ファイル形 INSERT・COPY FROM）、ロック句、`LOCK TABLE`。
-- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（制約の追加・削除・改名・型変更・SERIAL/IDENTITY 列・SCHEMA 配下・一時表など）と他種別の DDL は、これまでどおり writer を取得する前（SERIAL/IDENTITY 列だけは取得後・何も書く前）に `0A000` で拒否する（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
+- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（SERIAL/IDENTITY 列・SCHEMA 配下・一時表など）と他種別の DDL は、これまでどおり writer を取得する前（SERIAL/IDENTITY 列だけは取得後・何も書く前）に `0A000` で拒否する（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
 - 読み取りだけのトランザクションは writer を一度も取得しないため、他セッションの
   書き込みを待たせない。
 - 暗黙のトランザクション（WIRE-16）は対象外。従来どおり開始時に取得する（#2401）。
@@ -755,6 +755,14 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   内部 ID と食い違うため）、SCHEMA 配下の表・索引、一時表の DDL（既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
   `sql_t01_39` を流して緑（DDL と DML が混ざる commit を含む）。`make change-log-oracle` の全体（2 段）は未検証
+
+### #3552 の実装記録（ALTER TABLE の制約・改名・型変更）
+
+- `ALTER TABLE` の `ADD CONSTRAINT`（UNIQUE・PRIMARY KEY・CHECK・FOREIGN KEY）・`DROP CONSTRAINT`・`RENAME COLUMN`・`RENAME TO`・`ALTER COLUMN TYPE` の単独形を、明示・暗黙 Tx で受理する。`catalog.rs` の各本体を begin・commit・世代 bump を含まない `*_in_txn` へ切り出し、自動コミット側が同じ本体を呼ぶ（第 2 の実装を作らない）
+- 複数アクションの子は ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT に限り、それ以外は `0A000`（fail-closed）
+- 既存行の走査・書き換えのループは `interrupt::check_reason` で Tx の期限・切断を検査し、超えたら fail-closed で失敗させる
+- `RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` の後は同じ Tx の後続の非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3549）
+- SQLSTATE は自動コミットと同じ写像（23505・23514・23503・22P02・42P07・42701・42704・42703）。テスト: `crates/engine/tests/sql_t40_up/sql3552_txn_alter_constraints.rs`。PostgreSQL 17 実機との突き合わせは本環境に実機が無く未実施（既知の PG の SQLSTATE との一致を根拠とした）
 
 ### #3314 の実装記録（上限・`25001`・可視性の固定）
 

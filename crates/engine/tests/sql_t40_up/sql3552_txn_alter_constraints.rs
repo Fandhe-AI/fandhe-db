@@ -1,0 +1,419 @@
+//! 明示トランザクション内の ALTER TABLE の制約の追加・削除・改名と ALTER COLUMN TYPE（Issue #3552。
+//! SQL-80・TABLE-22 のポインタ。設計記録: `docs/design/explicit-transaction.md`）の結合テスト。
+//!
+//! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、各形が共有 write txn 上で自動コミット
+//! 版と同じ本体（`*_in_txn`）を通り、COMMIT で確定・ROLLBACK で痕跡なしになること、既存行の違反・型変換不能で
+//! PostgreSQL と同じ SQLSTATE（23505・23514・23503・22P02）の失敗になること、別テナントから見えないことを固定する。
+//! 改名・制約削除の後は古い権限情報を読まないよう後続の非 DDL 文を拒否する（受け皿は #3549）。
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+/// DDL 権限つき autocommit で 1 文を実行して成功を要求する（準備用）。
+fn auto(core: &EngineCore, tenant: &str, sql: &str) {
+    core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), session, txn, sql)
+}
+
+fn tx_ok<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) {
+    tx(core, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+fn tx_code<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> &'static str {
+    tx(core, session, txn, sql).expect_err(sql).wire_code()
+}
+
+/// 別セッション（DDL 権限なし autocommit）の SELECT。`Ok(行数)`／`Err(wire_code)`。
+fn rows(core: &EngineCore, tenant: &str, sql: &str) -> Result<usize, &'static str> {
+    match core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), sql) {
+        Ok(SqlOutcome::Query(r)) => Ok(r.rows.len()),
+        Ok(other) => panic!("expected Query, got {other:?}"),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
+/// DDL 権限つき autocommit の 1 文のエラーコード。
+fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
+    core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql)
+        .expect_err(sql)
+        .wire_code()
+}
+
+fn setup(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, guard) = new_core(label);
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-1'",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO t (id, body) VALUES (2, 'a') USING OPERATION_ID 'op-2'",
+    );
+    (core, guard)
+}
+
+/// BEGIN → `sql`（成功）→ COMMIT／ROLLBACK を行う。
+fn run_one(core: &EngineCore, sql: &str, commit: bool) {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(core, &mut session, &mut txn, "BEGIN");
+    tx_ok(core, &mut session, &mut txn, sql);
+    let end = if commit { "COMMIT" } else { "ROLLBACK" };
+    tx_ok(core, &mut session, &mut txn, end);
+    assert_eq!(txn.status(), TransactionStatus::Idle);
+}
+
+/// 失敗する形: Tx は指定 SQLSTATE で失敗し、ROLLBACK 後に何も残らない。
+fn violation(core: &EngineCore, sql: &str, code: &str) {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(core, &mut session, &mut txn, "BEGIN");
+    assert_eq!(tx_code(core, &mut session, &mut txn, sql), code, "{sql}");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+}
+
+#[test]
+fn add_unique_commit_enforces_and_rollback_leaves_nothing() {
+    let (core, _g) = setup("sql3552-unique");
+    run_one(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)",
+        false,
+    );
+    run_one(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)",
+        true,
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)"
+        ),
+        "42P07"
+    );
+}
+
+#[test]
+fn add_unique_over_duplicate_rows_fails_with_23505() {
+    let (core, _g) = setup("sql3552-unique-dup");
+    violation(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT t_body_u UNIQUE (body)",
+        "23505",
+    );
+    run_one(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)",
+        true,
+    );
+}
+
+#[test]
+fn add_check_validates_existing_rows() {
+    let (core, _g) = setup("sql3552-check");
+    violation(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT c1 CHECK (id > 1)",
+        "23514",
+    );
+    run_one(
+        &core,
+        "ALTER TABLE t ADD CONSTRAINT c1 CHECK (id > 0)",
+        true,
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t (id, body) VALUES (0, 'z') USING OPERATION_ID 'op-z'"
+        ),
+        "23514"
+    );
+}
+
+#[test]
+fn add_foreign_key_validates_existing_rows() {
+    let (core, _g) = setup("sql3552-fk");
+    auto(&core, "alice", "CREATE TABLE p (id BIGINT PRIMARY KEY)");
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO p (id) VALUES (1) USING OPERATION_ID 'op-p1'",
+    );
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO c (id, pid) VALUES (1, 9) USING OPERATION_ID 'op-c1'",
+    );
+    violation(
+        &core,
+        "ALTER TABLE c ADD CONSTRAINT c_fk FOREIGN KEY (pid) REFERENCES p (id)",
+        "23503",
+    );
+    auto(&core, "alice", "DELETE FROM c WHERE id = 1");
+    run_one(
+        &core,
+        "ALTER TABLE c ADD CONSTRAINT c_fk FOREIGN KEY (pid) REFERENCES p (id)",
+        true,
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO c (id, pid) VALUES (2, 9) USING OPERATION_ID 'op-c2'"
+        ),
+        "23503"
+    );
+}
+
+#[test]
+fn add_primary_key_commit_and_rollback() {
+    let (core, _g) = new_core("sql3552-pk");
+    auto(&core, "alice", "CREATE TABLE n (a BIGINT NOT NULL, b TEXT)");
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO n (a, b) VALUES (1, 'x') USING OPERATION_ID 'op-n1'",
+    );
+    run_one(
+        &core,
+        "ALTER TABLE n ADD CONSTRAINT n_pk PRIMARY KEY (a)",
+        false,
+    );
+    run_one(
+        &core,
+        "ALTER TABLE n ADD CONSTRAINT n_pk PRIMARY KEY (a)",
+        true,
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "ALTER TABLE n ADD CONSTRAINT n_pk2 PRIMARY KEY (b)"
+        ),
+        "42P16"
+    );
+}
+
+#[test]
+fn drop_constraint_commits_and_rolls_back() {
+    let (core, _g) = setup("sql3552-drop-constraint");
+    auto(
+        &core,
+        "alice",
+        "ALTER TABLE t ADD CONSTRAINT t_c CHECK (id > 0)",
+    );
+    run_one(&core, "ALTER TABLE t DROP CONSTRAINT t_c", false);
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t (id, body) VALUES (0, 'z') USING OPERATION_ID 'op-z0'"
+        ),
+        "23514"
+    );
+    run_one(&core, "ALTER TABLE t DROP CONSTRAINT t_c", true);
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO t (id, body) VALUES (0, 'z') USING OPERATION_ID 'op-z1'",
+    );
+    violation(&core, "ALTER TABLE t DROP CONSTRAINT nope", "42704");
+}
+
+#[test]
+fn rename_column_commit_and_rollback() {
+    let (core, _g) = setup("sql3552-rename-col");
+    run_one(&core, "ALTER TABLE t RENAME COLUMN body TO note", false);
+    assert_eq!(rows(&core, "alice", "SELECT body FROM t"), Ok(2));
+    run_one(&core, "ALTER TABLE t RENAME COLUMN body TO note", true);
+    assert_eq!(rows(&core, "alice", "SELECT note FROM t"), Ok(2));
+    assert_eq!(rows(&core, "alice", "SELECT body FROM t"), Err("42703"));
+    violation(&core, "ALTER TABLE t RENAME COLUMN nope TO x", "42703");
+    auto(&core, "alice", "ALTER TABLE t ADD COLUMN extra TEXT");
+    violation(&core, "ALTER TABLE t RENAME COLUMN note TO extra", "42701");
+}
+
+#[test]
+fn rename_table_commit_and_rollback() {
+    let (core, _g) = setup("sql3552-rename-table");
+    run_one(&core, "ALTER TABLE t RENAME TO t2", false);
+    assert_eq!(rows(&core, "alice", "SELECT id FROM t"), Ok(2));
+    assert_eq!(rows(&core, "alice", "SELECT id FROM t2"), Err("42P01"));
+    run_one(&core, "ALTER TABLE t RENAME TO t2", true);
+    assert_eq!(rows(&core, "alice", "SELECT id FROM t2"), Ok(2));
+    assert_eq!(rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
+    auto(&core, "alice", "CREATE TABLE u (id BIGINT PRIMARY KEY)");
+    violation(&core, "ALTER TABLE u RENAME TO t2", "42P07");
+}
+
+#[test]
+fn statements_after_rename_or_drop_constraint_are_rejected_fail_closed() {
+    // 古い ACL・カタログで読まないための暫定拒否（受け皿 #3549）。ROLLBACK で痕跡は残らない。
+    let (core, _g) = setup("sql3552-after-rename");
+    auto(
+        &core,
+        "alice",
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (id > 0)",
+    );
+    for (ddl, table) in [
+        ("ALTER TABLE t RENAME TO t2", "t2"),
+        ("ALTER TABLE t RENAME COLUMN body TO note", "t"),
+        ("ALTER TABLE t DROP CONSTRAINT k", "t"),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut session, &mut txn, "BEGIN");
+        tx_ok(&core, &mut session, &mut txn, ddl);
+        assert_eq!(
+            tx_code(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("SELECT id FROM {table}")
+            ),
+            "0A000",
+            "{ddl}"
+        );
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    assert_eq!(rows(&core, "alice", "SELECT id, body FROM t"), Ok(2));
+}
+
+#[test]
+fn alter_column_type_commit_rollback_and_unconvertible_values() {
+    let (core, _g) = new_core("sql3552-type");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, s TEXT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO v (id, s) VALUES (1, '10') USING OPERATION_ID 'op-v1'",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO v (id, s) VALUES (2, 'x') USING OPERATION_ID 'op-v2'",
+    );
+    violation(
+        &core,
+        "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
+        "22P02",
+    );
+    auto(&core, "alice", "DELETE FROM v WHERE id = 2");
+    run_one(
+        &core,
+        "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
+        false,
+    );
+    run_one(
+        &core,
+        "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
+        true,
+    );
+    assert_eq!(rows(&core, "alice", "SELECT s FROM v WHERE s = 10"), Ok(1));
+}
+
+#[test]
+fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
+    // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。
+    let (core, _g) = setup("sql3552-tenants");
+    auto(
+        &core,
+        "bob",
+        "INSERT INTO t (id, body) VALUES (100, 'b') USING OPERATION_ID 'op-b'",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (id > 0)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t RENAME COLUMN body TO note",
+    );
+    assert_eq!(rows(&core, "bob", "SELECT body FROM t"), Ok(1));
+    assert_eq!(rows(&core, "carol", "SELECT body FROM t"), Ok(0));
+    for tenant in ["bob", "carol"] {
+        let mut s = SessionState::default();
+        let e = core
+            .execute_sql_in_session(&ctx(tenant), &mut s, "ALTER TABLE t RENAME TO z")
+            .expect_err("no ddl permission");
+        assert_eq!(e.wire_code(), "42501");
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(rows(&core, "bob", "SELECT note FROM t"), Ok(1));
+    assert_eq!(rows(&core, "carol", "SELECT note FROM t"), Ok(0));
+}

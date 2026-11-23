@@ -54,3 +54,7 @@ Issue #1623（親 #1622、TABLE-38 のポインタ）。仕様本文は転記せ
 
 `Storage::alter_table_rename` は、台帳・分割実行ジョブの移送と並べて `catalog::rowid_alloc::rename_table_in_txn` を
 同一 txn で呼ぶ（ポインタ: TABLE-23）。契約の詳細は spec を正とし、本書には記載しない。
+
+## 明示トランザクション内（Issue #3552）
+
+`ALTER TABLE ... RENAME TO` は明示・暗黙 Tx で受理する。本体は自動コミットと同じ `alter_table_rename_in_txn` で、ROLLBACK で改名は残らない。改名後の同じ Tx の後続の非 DDL 文は `0A000` で拒否する（受け皿 #3549）。

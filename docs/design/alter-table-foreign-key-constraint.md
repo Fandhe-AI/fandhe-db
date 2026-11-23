@@ -90,7 +90,7 @@ v11 の上位集合。`uniq:`／`checks:` セクションは 0 件を許し（�
 | 条件 | `CatalogError` | `wire_code` |
 | --- | --- | --- |
 | DDL 権限なし | ― | `42501`（カタログ照会より前） |
-| 明示トランザクション内 | ― | `0A000`（既存 catch-all） |
+| 明示トランザクション内 | ― | 受理（Issue #3552。既存行の検証・親側の世代 bump は自動コミットと同じ本体） |
 | 構文が許可リスト外（`NOT VALID`・列制約 `CONSTRAINT n REFERENCES` 等） | ― | `42601` |
 | 子テーブルが無い／ビュー・索引名 | `TableNotFound`／`WrongObjectKind` | `42P01`／`42809`（子） |
 | 親テーブルが無い／ビュー・索引名 | `TableNotFound`／`WrongObjectKind` | `42P01`／`42809`（**親**の名前で報告） |
