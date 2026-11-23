@@ -2908,7 +2908,7 @@ fn execute_portal<'e, S: WireStream>(
     }
 
     // カーソル `FETCH` 由来 portal の中断保持分（`PortalState::Suspended`）を
-    // 再送出する前に、実行成功時点で束縛した世代・カーソル個体識別子が現在も
+    // 再送出する前に、Bind 時に記録した世代・カーソル個体識別子が現在も
     // 有効かを検証する（PR #1049 レビュー指摘対応。cursor Bugbot P1「終了した
     // カーソルの FETCH portal から行を送出できる」の是正）。`CLOSE`（同名の
     // 再 `DECLARE` を含む）・`COMMIT`／`ROLLBACK`（→ 新しい世代／`Idle`）の

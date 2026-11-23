@@ -283,7 +283,7 @@ handle_bind`。Issue #3575 で実行成功時点から移した）で以下の 2
 （通常の検索 `SELECT`・集計・広域取得等）から作った portal は束縛が常に
 `None` のためこの検証の対象外で、既存の挙動は変えない。
 
-検証対象は保持行を送出し得る `Suspended` のみとする。全行を送出済みの
+再開時の分岐（蓄積済みフレームの再送出）で検証対象になるのは、保持行を送出し得る `Suspended` のみとする（初回 Execute の `Ready` は上記のとおり別途照合する）。全行を送出済みの
 `Done` portal の再 Execute は、`FETCH` 以外の portal と同じく保持済みの
 完了タグ（`CommandComplete`）を再送するだけで行を一切送出しないため、
 `CLOSE`／`COMMIT`／`ROLLBACK` を挟んでいても `34000` にはしない
