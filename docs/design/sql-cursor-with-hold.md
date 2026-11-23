@@ -114,7 +114,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | `COMMIT` 成功（明示・暗黙） | held 登録簿へ移す。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、持ち越した後に閉じる（portal が保持行を残している間は `55000`、portal の破棄による閉鎖の後は `34000`。閉鎖が登録簿への移動より先になる順序もあり、その場合は移動せず `34000`。下の「未送信の行を残した portal と COMMIT」・D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、同じく閉じる（D6） |
 | `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
-| `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx は終了して portal は失効し、保持行を捨てるため。以後 `34000`。D6） |
+| `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗。`Idle` へ戻る） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx は終了して portal は失効し、保持行を捨てるため。以後 `34000`。D6） |
+| `COMMIT` 失敗（持続時間の上限超過の `54000`。`Failed` へ遷移する） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、`Idle` へ戻る失敗の行と同じく、保持行を残した中断 portal に束縛した個体は portal の破棄で閉じる（`Failed` では有効な Tx 世代が無くなるため、portal は次メッセージ処理の先頭で失効する）。直後の `FETCH`／`MOVE` は、カーソルの照会より前に `25P02` になり、`ROLLBACK` で `Failed` を抜けた後の照会で `34000` になる（explicit-transaction.md の契約を変えない） |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
 | `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない |
 | `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない |
@@ -592,6 +593,9 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     遅延 `FOREIGN KEY` 違反で `COMMIT` が `23503` を返した後、同じ接続でその個体への `FETCH` が `34000` を返す（確定前の失敗経路でも、
     `PortalStore` の失効から閉鎖の要求までが出ることを通しで確かめる。層 A は閉鎖要求を模擬するため、この経路の欠落は検出できない）。
     未受信の行は返さない
+  - 同じ構成で、持続時間の上限を超えた `COMMIT` が `54000` を返して Tx が `Failed` になる場合（上限を短くした別ケース）は、
+    直後の `FETCH` が `25P02` になり、`ROLLBACK` の後の `FETCH` が `34000` になる。`23503` のケースとは `Failed` を経由する点が異なり、
+    `25P02` の区間でも未受信の行を返さない
   - 前の Tx から持ち越した個体の中断 portal を残したまま後の Tx を `Failed` にし、その portal への Execute・Sync・`ROLLBACK` の
     後に `FETCH` すると `34000` になる（未受信の行を飛ばして再開しない）
   - プーラーの手順（`ROLLBACK` → 既存の初期化 → `CLOSE ALL` の成功の確認）の後、同じロールで接続し直した利用者から前のカーソルが
