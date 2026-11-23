@@ -422,6 +422,8 @@ fn visibility_in_txn<R: ReadSource>(
             }
             policies.push(bytes);
         }
+        // 名前順の並びは改名で入れ替わる。適用ポリシーは集合として比較するため符号化済みの定義で整列する。
+        policies.sort();
         out.push(VisibilityPrint {
             relation: name.clone(),
             enabled: state.enabled,

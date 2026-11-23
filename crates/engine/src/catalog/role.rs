@@ -540,6 +540,12 @@ pub(crate) fn roles_exist_by_ids_in_txn<R: ReadSource>(
     tenant: &str,
     ids: &[u64],
 ) -> Result<Vec<bool>> {
+    // 照合対象が無ければロール表を開かない（無関係なロール定義の読み取りエラーでカーソルを失効させない）。
+    // テナント名の検証だけは走査時と同じく先に行う。
+    if ids.is_empty() {
+        validate_tenant(tenant)?;
+        return Ok(Vec::new());
+    }
     let mut seen = vec![false; ids.len()];
     scan_roles(src, tenant, |def| {
         for (slot, id) in seen.iter_mut().zip(ids) {
