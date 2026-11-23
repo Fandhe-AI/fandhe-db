@@ -978,7 +978,7 @@ pub(crate) struct RelationFingerprintEntry {
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
 /// 読めない定義は破損として `Err`（fail-closed）。
-pub(crate) fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut def = super::materialized::decode_materialized_view_def(name, bytes)?;
     def.populated = false;
     super::materialized::encode_materialized_view_def(&def)
@@ -1087,7 +1087,7 @@ impl Storage {
 }
 
 /// `key` が表・ビュー・matview のいずれかとして登録済みか（索引・SEQUENCE は relation ではない）。
-fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
+pub(crate) fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
     for def in [
         super::CATALOG_TABLE,
         super::VIEWS_TABLE,

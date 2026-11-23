@@ -9,7 +9,7 @@
 //!
 //! 呼び出し元（結線は #3340。それまでは単体テストだけが呼ぶ）: `core.rs` の Tx 外の `FETCH`／`MOVE`、wire-server の
 //! Describe(Portal)・中断 portal の再開が [`recheck_at_operation`] を呼ぶ。`DECLARE` は宣言時に開いた 1 つの読み取り源で
-//! [`capture_premise_in_txn`] を呼ぶ。判定は既存の関数（`catalog::privilege::relation_identity_closure_in_txn`・
+//! [`capture_premise_in_txn`] を呼ぶ。判定は既存の関数（`catalog::privilege::relation_definition_fingerprint_in_txn`・
 //! `catalog::role::role_can_set_in_txn`・`sql::privilege_gate::read` の `evaluate_in_txn`・`sql::policy_applicability::decide`）に
 //! 読み取り源を渡すだけで、第 2 の判定系は作らない。
 //!
@@ -32,9 +32,10 @@ use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
-    relation_identity_closure_in_txn, schema_privileges_in_txn, table_definition_bytes_in_txn,
-    RelationIdentity, MAX_IDENTITY_BYTES,
+    relation_definition_fingerprint_in_txn, relation_exists_in_txn, schema_privileges_in_txn,
+    RelationFingerprintEntry, RelationIdentity, MAX_IDENTITY_BYTES,
 };
+use crate::catalog::relation_revision::RELATION_REVISION_RETAINED_BYTES;
 use crate::catalog::role::{
     role_set_reachability_in_txn, roles_exist_by_ids_in_txn, SetReachability,
 };
@@ -103,11 +104,10 @@ pub(crate) struct HeldCursorPremise {
     current_role_id: Option<u64>,
     /// 内側 SELECT が名指しした relation（ビューは展開前の名前）。定義の指紋の起点。
     roots: Vec<String>,
-    /// 定義の指紋（起点から入れ子まで辿った全 relation）。
-    identities: Vec<(String, RelationIdentity)>,
-    /// 到達した実表の定義（`CATALOG_TABLE` の格納バイト列）。列の型変更など、存在だけの `identities` では
-    /// 見えない定義の変化を検知する。保持量は `identities` と合わせて [`MAX_IDENTITY_BYTES`] で打ち切る。
-    table_defs: TableDefs,
+    /// 定義の指紋（起点から入れ子まで辿った全 relation の同一性・実表の定義・定義の版。#3600 の
+    /// `relation_definition_fingerprint_in_txn`）。版は作成・定義変更のたびに進むので、同じ定義で作り直した
+    /// relation（`DROP` → `CREATE`）や、定義を置き換えて元へ戻した場合も食い違う。保持量は [`MAX_IDENTITY_BYTES`] で打ち切る。
+    fingerprint: Vec<RelationFingerprintEntry>,
     /// 利用者が書いた名前（起点）が属する SCHEMA（`#<id>.` キーのもの。宣言時に USAGE を確認した対象。展開先は含めない）。操作ごとに USAGE を
     /// 引き直す。
     schema_ids: Vec<u64>,
@@ -218,27 +218,17 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
             std::mem::size_of::<String>(),
         ));
     }
-    for (n, id) in &p.identities {
+    for e in &p.fingerprint {
         total = total
-            .saturating_add(string_bytes(n))
-            .saturating_add(std::mem::size_of::<RelationIdentity>())
-            .saturating_add(id.retained_bytes());
+            .saturating_add(string_bytes(&e.name))
+            .saturating_add(std::mem::size_of::<RelationFingerprintEntry>())
+            .saturating_add(e.identity.retained_bytes())
+            .saturating_add(e.table_definition.capacity());
     }
     total = total.saturating_add(spare_bytes(
-        p.identities.capacity(),
-        p.identities.len(),
-        std::mem::size_of::<(String, RelationIdentity)>(),
-    ));
-    for (n, b) in &p.table_defs {
-        total = total
-            .saturating_add(string_bytes(n))
-            .saturating_add(std::mem::size_of::<Vec<u8>>())
-            .saturating_add(b.capacity());
-    }
-    total = total.saturating_add(spare_bytes(
-        p.table_defs.capacity(),
-        p.table_defs.len(),
-        std::mem::size_of::<(String, Vec<u8>)>(),
+        p.fingerprint.capacity(),
+        p.fingerprint.len(),
+        std::mem::size_of::<RelationFingerprintEntry>(),
     ));
     total = total.saturating_add(
         p.schema_ids
@@ -285,9 +275,6 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
     ))
 }
 
-/// 実表の定義（名前と `CATALOG_TABLE` の格納バイト列）の並び。
-type TableDefs = Vec<(String, Vec<u8>)>;
-
 /// 定義の指紋の取得で起きたカタログエラーの写像。件数・合計バイトの上限超過は他の件数上限と同じ `54000`。
 fn lookup_error(e: CatalogError) -> SqlSurfaceError {
     match e {
@@ -300,7 +287,7 @@ fn lookup_error(e: CatalogError) -> SqlSurfaceError {
 
 /// 利用者が書いた名前（起点 `roots`）が属する SCHEMA ID（`#<id>.` キー。裸の名前は SCHEMA を持たない）。重複は除く。
 /// 宣言時の名前解決で USAGE を確認した対象だけで、ビューの展開先の SCHEMA は含めない（展開先の USAGE は呼び出し時に
-/// 要求されない。定義の照合 `identities` は引き続き展開先まで含める）。
+/// 要求されない。定義の照合 `fingerprint` は引き続き展開先まで含める）。
 fn schema_ids_of(roots: &[String]) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     for name in roots {
@@ -315,35 +302,14 @@ fn schema_ids_of(roots: &[String]) -> Vec<u64> {
     out
 }
 
-/// 到達した実表の定義の格納バイト列を `src` で集め、`identities` 分を含む保持量の合計も返す。合計が
-/// [`MAX_IDENTITY_BYTES`] を超えたら `Err`（untrusted 入力で無制限に保持しない）。返した合計は可視性の指紋の
-/// 予算の起点になり、指紋全体で 1 つの上限（ADR D5）に収める。
-fn table_defs_in_txn<R: ReadSource>(
-    src: &R,
-    identities: &[(String, RelationIdentity)],
-) -> Result<(TableDefs, usize), SqlSurfaceError> {
-    let mut total = identities
-        .iter()
-        .fold(0usize, |a, (_, id)| a.saturating_add(id.retained_bytes()));
-    let mut out = Vec::new();
-    for (name, identity) in identities {
-        if !matches!(identity, RelationIdentity::Table) {
-            continue;
-        }
-        // 残り予算を渡し、超過が確定している格納値は複製せずに拒否する。
-        let bytes =
-            table_definition_bytes_in_txn(src, name, MAX_IDENTITY_BYTES.saturating_sub(total))
-                .map_err(lookup_error)?
-                .ok_or(SqlSurfaceError::CursorNoLongerValid)?;
-        total = total.saturating_add(bytes.len());
-        if total > MAX_IDENTITY_BYTES {
-            return Err(SqlSurfaceError::payload_too_large(
-                "referenced relation definitions exceed the limit",
-            ));
-        }
-        out.push((name.clone(), bytes));
-    }
-    Ok((out, total))
+/// 定義の指紋が占める保持量（同一性・実表の定義・版）。可視性の指紋の予算の起点になり、指紋全体で 1 つの上限
+/// （ADR D5。[`MAX_IDENTITY_BYTES`]）に収める。指紋の計算自体が同じ上限で打ち切るため、ここでは合算だけを行う。
+fn fingerprint_bytes(entries: &[RelationFingerprintEntry]) -> usize {
+    entries.iter().fold(0usize, |a, e| {
+        a.saturating_add(e.identity.retained_bytes())
+            .saturating_add(e.table_definition.len())
+            .saturating_add(RELATION_REVISION_RETAINED_BYTES)
+    })
 }
 
 /// 可視性の指紋と読み取りの適用判定に渡す判定主体。宣言時（[`capture_premise_in_txn`]）と再検査
@@ -379,12 +345,12 @@ fn visibility_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
     actor: &PolicyActor,
-    identities: &[(String, RelationIdentity)],
+    entries: &[RelationFingerprintEntry],
     used_bytes: usize,
 ) -> Result<Vec<VisibilityPrint>, SqlSurfaceError> {
     let mut out = Vec::new();
     let mut total_bytes = used_bytes;
-    for (name, identity) in identities {
+    for RelationFingerprintEntry { name, identity, .. } in entries {
         // ポリシーが付くのは表だけ。ビュー・matview は基底表の指紋が覆う。
         if !matches!(identity, RelationIdentity::Table) {
             continue;
@@ -453,35 +419,42 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
     read::recorded_relation_names(&wants)?;
     crate::sql::privilege_gate::columns::check_explicit_count(&wants)?;
-    // 起点は呼び出し元が渡した名前と、権限の要求・解析が解決した名前の和にする（ADR D4）。権限の再判定が見る relation の
-    // 定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。件数は閉包の上限（`MAX_IDENTITY_RELATIONS`）で縛る。
-    for name in wants
-        .iter()
-        .map(|w| w.relation.as_str())
-        .chain(parsed_relations.iter().map(String::as_str))
-    {
+    // SCHEMA の USAGE は呼び出し元が渡した起点（利用者が書いた名前）だけから取る。以降に足す名前にはビューの展開先が
+    // 混じりうり、展開先の USAGE は呼び出し時に要求されない（宣言が通るのに最初の再検査が `42501` になるのを防ぐ）。
+    let schema_ids = schema_ids_of(&roots);
+    // 起点は呼び出し元が渡した名前、解析が実在を確認した名前、権限の要求の名前のうち同じ読み取り源で実在が確認できたものの和に
+    // する（ADR D4）。権限の再判定が見る relation の定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。
+    // トークン走査由来の名前候補は構文語・別名の誤分類がありうるので、権限ゲート（`evaluate_in_txn`）と同じく、解析が実在を
+    // 確認しておらずカタログにも無い候補は起点に加えない（加えると `Missing` で宣言が失敗する）。件数は閉包の上限で縛る。
+    for name in parsed_relations.iter().map(String::as_str) {
         if !roots.iter().any(|r| r == name) {
             roots.push(name.to_string());
         }
     }
-    let identities = normalized_identity_closure_in_txn(src, &roots).map_err(lookup_error)?;
-    if identities
+    for want in &wants {
+        let name = want.relation.as_str();
+        if !roots.iter().any(|r| r == name)
+            && relation_exists_in_txn(src, name).map_err(lookup_error)?
+        {
+            roots.push(name.to_string());
+        }
+    }
+    let fingerprint = relation_definition_fingerprint_in_txn(src, &roots).map_err(lookup_error)?;
+    if fingerprint
         .iter()
-        .any(|(_, id)| matches!(id, RelationIdentity::Missing))
+        .any(|e| matches!(e.identity, RelationIdentity::Missing))
     {
         return Err(SqlSurfaceError::CursorNoLongerValid);
     }
-    let (table_defs, used_bytes) = table_defs_in_txn(src, &identities)?;
-    let schema_ids = schema_ids_of(&roots);
+    let used_bytes = fingerprint_bytes(&fingerprint);
     let actor = visibility_actor(session);
-    let visibility = visibility_in_txn(src, tenant, &actor, &identities, used_bytes)?;
+    let visibility = visibility_in_txn(src, tenant, &actor, &fingerprint, used_bytes)?;
     let mut premise = HeldCursorPremise {
         tenant: tenant.to_string(),
         session_role_id: session.session_role_id(),
         current_role_id: session.current_role_id(),
         roots,
-        identities,
-        table_defs,
+        fingerprint,
         schema_ids,
         wants,
         tokens,
@@ -493,22 +466,6 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     Ok(premise)
 }
 
-/// 再検査で比べる relation の同一性。[`relation_identity_closure_in_txn`] の結果のうち matview の定義から、`REFRESH` で
-/// 変わる行の状態 `populated` を落とす（`#3600` の定義の指紋と同じ扱い。行の内容の変化で持ち越しカーソルを閉じない）。
-/// 宣言時の記録と再検査の照合が同じ正規化を通る（読めない定義は破損として `Err`。fail-closed）。
-fn normalized_identity_closure_in_txn<R: ReadSource>(
-    src: &R,
-    roots: &[String],
-) -> crate::catalog::Result<Vec<(String, RelationIdentity)>> {
-    let mut out = relation_identity_closure_in_txn(src, roots)?;
-    for (name, identity) in &mut out {
-        if let RelationIdentity::MaterializedView(bytes) = identity {
-            *bytes = crate::catalog::privilege::normalize_materialized_definition(name, bytes)?;
-        }
-    }
-    Ok(out)
-}
-
 /// 再検査の定義の段（ADR D4 の 1）。ロールの食い違いと、記録した relation の解決・定義（実表の定義を含む）の照合だけを
 /// 行い、通れば現在の relation の解決結果と実表定義の保持量を返す。権限・可視性には進まない（呼び出し元の Tx 側の
 /// 定義変更を、確定済み側の権限失効より先に扱うため、[`recheck_at_operation`] が段ごとに両読み取り源へ適用する）。
@@ -516,7 +473,7 @@ fn recheck_definitions_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
-) -> Result<(Vec<(String, RelationIdentity)>, usize), HeldCursorInvalidated> {
+) -> Result<(Vec<RelationFingerprintEntry>, usize), HeldCursorInvalidated> {
     use HeldCursorInvalidated::PremiseChanged;
     // ロールの照合（`34000`。閉じない）は呼び出し元の前段。ここへ来て食い違うのは契約違反なので、行を返さず閉じる。
     if session.session_role_id() != premise.session_role_id
@@ -525,20 +482,17 @@ fn recheck_definitions_in_txn<R: ReadSource>(
         return Err(PremiseChanged);
     }
     // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
+    // 比較できなければ（上限超過・読み取り失敗）`55000`。版を含むので、同じ定義で作り直した relation も食い違う。
     let now =
-        normalized_identity_closure_in_txn(src, &premise.roots).map_err(|_| PremiseChanged)?;
+        relation_definition_fingerprint_in_txn(src, &premise.roots).map_err(|_| PremiseChanged)?;
     if now
         .iter()
-        .any(|(_, id)| matches!(id, RelationIdentity::Missing))
-        || now != premise.identities
+        .any(|e| matches!(e.identity, RelationIdentity::Missing))
+        || now != premise.fingerprint
     {
         return Err(PremiseChanged);
     }
-    // 実表の定義（列の型変更など）。比較できなければ（上限超過・読み取り失敗）`55000`。
-    let used_bytes = match table_defs_in_txn(src, &now) {
-        Ok((defs, used)) if defs == premise.table_defs => used,
-        _ => return Err(PremiseChanged),
-    };
+    let used_bytes = fingerprint_bytes(&now);
     Ok((now, used_bytes))
 }
 
@@ -632,7 +586,7 @@ fn recheck_visibility_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
-    (now, used_bytes): (Vec<(String, RelationIdentity)>, usize),
+    (now, used_bytes): (Vec<RelationFingerprintEntry>, usize),
 ) -> Result<(), HeldCursorInvalidated> {
     use HeldCursorInvalidated::PremiseChanged;
     let actor = visibility_actor(session);

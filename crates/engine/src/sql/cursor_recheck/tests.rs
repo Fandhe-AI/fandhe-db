@@ -794,7 +794,7 @@ fn wants_and_parsed_relations_join_the_roots() {
     )
     .expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
-    assert!(premise.identities.iter().any(|(n, _)| n == "t2"));
+    assert!(premise.fingerprint.iter().any(|e| e.name == "t2"));
     assert_eq!(
         code(recheck_at_operation(&f.storage, None, &premise, &s)),
         "ok"
@@ -1066,5 +1066,120 @@ fn caller_txn_privilege_loss_wins_over_committed_visibility_change() {
     assert_eq!(
         code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
         "42501"
+    );
+}
+
+/// トークン走査由来で解析が実在を確認しておらず、カタログにも無い名前候補（構文語・別名の誤分類）が要求に混じっても、
+/// 宣言は失敗しない（権限ゲートと同じく読み飛ばし、起点にも加えない）。実在する要求側の名前は起点に入る。
+#[test]
+fn unresolved_token_candidates_do_not_fail_the_declaration() {
+    let f = fixture("unresolved-candidate");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let wants = [
+        Want::all("v", PRIV_SELECT),
+        Want::all("not_a_relation", PRIV_SELECT),
+    ]
+    .concat();
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        wants,
+        Vec::new(),
+        vec!["v".to_string()],
+    )
+    .expect("declaration must pass");
+    assert!(!premise.roots.iter().any(|r| r == "not_a_relation"));
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
+    );
+}
+
+/// 同じ名前・同じ定義で作り直した relation は、定義の版が進むので食い違う（定義のバイト列は一致する）。
+#[test]
+fn recreated_relation_with_same_definition_is_premise_changed() {
+    let f = fixture("recreate-same-def");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    f.storage.drop_view("v").expect("drop view");
+    f.storage
+        .create_view("v", "t", "SELECT * FROM t")
+        .expect("recreate view with the same definition");
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// 権限の要求にだけ現れ、カタログに実在する名前（`parsed_relations` には無い）も起点に加わり、その定義変更で閉じる。
+#[test]
+fn existing_want_only_candidate_joins_the_roots() {
+    let f = fixture("want-only-root");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, "t2", PRIV_SELECT);
+    let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        wants,
+        Vec::new(),
+        vec!["v".to_string()],
+    )
+    .expect("capture");
+    assert!(premise.roots.iter().any(|r| r == "t2"));
+    f.storage
+        .alter_table_add_column("t2", ColumnDef::new("extra", ColumnType::Text, true))
+        .expect("alter t2");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "55000"
+    );
+}
+
+/// SCHEMA の USAGE は呼び出し元が渡した起点だけで要求する。解析・要求が運んできた名前（ビューの展開先など）が USAGE の
+/// 無い SCHEMA に属していても、宣言は通り、最初の再検査も `ok` になる。
+#[test]
+fn schema_usage_is_required_for_roots_only() {
+    let f = fixture("usage-roots-only");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        TENANT,
+        &s,
+        vec!["v".to_string()],
+        Want::all("v", PRIV_SELECT),
+        Vec::new(),
+        vec!["v".to_string(), key.clone()],
+    )
+    .expect("capture");
+    assert!(premise.schema_ids.is_empty());
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        "ok"
     );
 }
