@@ -115,7 +115,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
 | `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗。`Idle` へ戻る） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx は終了して portal は失効し、保持行を捨てるため。以後 `34000`。D6） |
-| `COMMIT` 失敗（持続時間の上限超過の `54000`）。明示 Tx は `Failed` へ遷移する | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、`Idle` へ戻る失敗の行と同じく、保持行を残した中断 portal に束縛した個体は portal の破棄で閉じる（portal の破棄の時点は Sync の前後で異なる。下の「portal の破棄の時点」）。明示 Tx では、破棄の後の `FETCH`／`MOVE` はカーソルの照会より前に `25P02` になり、`ROLLBACK` で `Failed` を抜けた後の照会で `34000` になる（explicit-transaction.md の契約を変えない）。暗黙 Tx の `commit_implicit` の上限超過は `Failed` を経ず `Idle` へ戻る失敗で、`23503` などの行と同じく以後 `34000` になる（`25P02` と `ROLLBACK` は経ない。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は D6 で閉じる） |
+| `COMMIT` 失敗（持続時間の上限超過の `54000`）。明示 Tx は `Failed` へ遷移する | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、`Idle` へ戻る失敗の行と同じく、保持行を残した中断 portal に束縛した個体は portal の破棄で閉じる（破棄の時点は下の「portal の破棄の時点」）。明示 Tx では、`Failed` の間の `FETCH`／`MOVE` は `25P02` で、`ROLLBACK` の後の照会で `34000` になる（explicit-transaction.md の契約を変えない）。暗黙 Tx の `commit_implicit` の上限超過は `Failed` を経ず `Idle` へ戻る失敗の行と同じ扱いになる |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
 | `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない |
 | `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない |
@@ -148,16 +148,10 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 
 #### portal の破棄の時点
 
-`COMMIT` が失敗・成功のどちらで終わっても、Tx が `Active` でなくなった後の portal の破棄の時点は、portal が Sync を越えたかで異なる
-（`PortalStore::discard_retained_outside_generation` が先頭で破棄するのは、Sync を越えた portal だけ）。
-
-| portal | 破棄の時点 | 破棄までの間の観測 |
-| ------ | ---------- | ------------------ |
-| Sync を越えた名前付き portal（簡易クエリの `COMMIT`、または Sync の後の拡張クエリの `COMMIT`） | `COMMIT` の次のメッセージ処理の先頭（`Idle` へ戻る場合も `Failed` へ遷移する場合も） | なし（破棄の後に次のメッセージを処理する） |
-| 初回 Sync の前に作り、同じ Sync サイクルの中で `COMMIT` を受けた portal（拡張クエリ） | 次の Sync（`Idle`／`Failed` の Sync は全 portal を破棄する） | `COMMIT` が成功して接続が続く場合は、Sync までの間は個体が `55000` を返す。`COMMIT` が失敗した場合は、エラー後の同期回復で、Sync までのメッセージ（`FETCH`・`ROLLBACK` を含む）は読み捨てられ、応答しない |
-
-- 失敗した `COMMIT` の後に `25P02` を観測する手順（明示 Tx の上限超過）は、Sync を越えた portal に束縛した個体で、簡易クエリまたは
-  Sync の後のメッセージとして送る。同じ Sync サイクルの中では観測できない
+portal の破棄の時点は、この ADR では固定しない。Sync の前後、期限切れの検査が `COMMIT` の受信時か実行中か、成功か失敗かで
+時点が変わりうるが、どの場合も「保持行を捨てる際は束縛した個体を閉じる」（D6）ことだけを規定する。破棄の時点の詳細は実装
+（`crates/wire-server/src/extended_query.rs` の `PortalStore`・`handle_sync`、`handshake::post_auth_loop` の先頭の失効処理）に従う。
+破棄の前の `FETCH`／`MOVE` は、保持行が残っている間は `55000` で拒否する（D6）。
 
 ### D3. 文の振り分け（どの登録簿を引くか）
 
@@ -608,11 +602,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     遅延 `FOREIGN KEY` 違反で `COMMIT` が `23503` を返した後、同じ接続でその個体への `FETCH` が `34000` を返す（確定前の失敗経路でも、
     `PortalStore` の失効から閉鎖の要求までが出ることを通しで確かめる。層 A は閉鎖要求を模擬するため、この経路の欠落は検出できない）。
     未受信の行は返さない
-  - 同じ構成で、持続時間の上限を超えた `COMMIT` が `54000` を返して Tx が `Failed` になる場合（上限を短くした別ケース）は、
-    portal を Sync を越えて保持した構成で、簡易クエリの `FETCH` が `25P02` になり、`ROLLBACK` の後の `FETCH` が `34000` になる。
-    初回 Sync の前の portal の構成では、エラー後の Sync までメッセージが読み捨てられるため `25P02` は観測せず、Sync の後に `ROLLBACK`、
-    続けて `FETCH` が `34000` になることだけを確かめる。`23503` のケースとは `Failed` を経由する点が異なり、
-    `25P02` の区間でも未受信の行を返さない
+  - 同じ構成で、持続時間の上限を超えた `COMMIT` が `54000` を返して明示 Tx が `Failed` になる場合は、`ROLLBACK` の後の `FETCH` が
+    `34000` になり、未受信の行を返さない（`Failed` の間の応答の細部は実装に従う）
   - 前の Tx から持ち越した個体の中断 portal を残したまま後の Tx を `Failed` にし、その portal への Execute・Sync・`ROLLBACK` の
     後に `FETCH` すると `34000` になる（未受信の行を飛ばして再開しない）
   - プーラーの手順（`ROLLBACK` → 既存の初期化 → `CLOSE ALL` の成功の確認）の後、同じロールで接続し直した利用者から前のカーソルが
