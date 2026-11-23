@@ -356,15 +356,26 @@ fn assert_matches_oracle(
 
 #[test]
 fn sql3219_multi_group_queries_match_btreemap_oracle_bitwise() {
-    let (_g, core) = open("sql3219-multi", &[("docs", ALICE, false)]);
-    // 列メタは多グループ文と単一グループ文で同一。
-    let single = fingerprint(&run(&core, "alice", &sql_hybrid("docs", "alpha"))).0;
-    for q in QUERIES {
+    // 列メタは別の DB（別の `EngineCore`）の単一グループ文から得る。検証対象の DB の疎索引キャッシュを
+    // 温めないため、下のクエリごとの初回検索は必ず索引の新規構築（miss）を伴う。
+    let (_gm, meta_core) = open("sql3219-multi-meta", &[("docs", ALICE, false)]);
+    let single = fingerprint(&run(&meta_core, "alice", &sql_hybrid("docs", "alpha"))).0;
+    let mut guards = Vec::new();
+    for (i, q) in QUERIES.iter().enumerate() {
+        // クエリごとに DB と `EngineCore` を作り直し、キャッシュが空の状態から始める。
+        let (g, core) = open(&format!("sql3219-multi-{i}"), &[("docs", ALICE, false)]);
+        guards.push(g);
+        let cold = fingerprint(&run(&core, "alice", &sql_hybrid("docs", q)));
+        let after_cold = core.sparse_index_cache_stats();
+        assert_eq!(after_cold.misses, 1, "first run builds the index: {q}");
+        assert_eq!(after_cold.hits, 0, "first run must not hit the cache: {q}");
         let fp = assert_matches_oracle(&core, "docs", ALICE, q);
         assert_eq!(fp.0, single, "column meta differs: {q}");
-        // 2 回目（疎索引キャッシュに当たりうる）も 1 回目と同一。
-        let again = fingerprint(&run(&core, "alice", &sql_hybrid("docs", q)));
-        assert_eq!(again, fp, "second run differs: {q}");
+        // 初回（索引の新規構築）の結果とオラクル一致後（キャッシュ命中）の結果が同一。
+        assert_eq!(cold, fp, "cold run differs from cached run: {q}");
+        let after = core.sparse_index_cache_stats();
+        assert_eq!(after.misses, 1, "no rebuild after the first run: {q}");
+        assert!(after.hits >= 1, "later runs hit the cache: {q}");
     }
     // 前提アサーション: 3 グループ全部に当たる文書と、acc／run 両方の末尾のアームが存在する。
     let (_, g3) = oracle(ALICE, "alpha or beta or gamma");
@@ -436,10 +447,12 @@ fn sql3219_empty_results_match_oracle() {
     // 可視行なし / 本文がすべて NULL は縮退経路で、多グループの累積には届かない（Issue の形の網羅のために置く）。
     let q = "alpha or beta";
     let shape = fingerprint(&run(&core, "alice", &sql_hybrid("docs", q))).0;
-    let r = run(&core, "alice", &sql_hybrid("bob_only", q));
-    assert!(r.rows.is_empty());
-    assert_eq!(fingerprint(&r).0, shape);
-    assert_matches_oracle(&core, "nulls", &all_null, q);
+    // 両構文（HYBRID・hybrid_rrf）で空結果がオラクルと一致し、列メタが通常結果と同じ。
+    let empty = assert_matches_oracle(&core, "bob_only", &[], q);
+    assert!(empty.1.is_empty());
+    assert_eq!(empty.0, shape);
+    let nulls = assert_matches_oracle(&core, "nulls", &all_null, q);
+    assert_eq!(nulls.0, shape);
 }
 
 #[test]
