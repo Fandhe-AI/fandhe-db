@@ -26,6 +26,13 @@ fn t_schema(name: &str) -> TableSchema {
     )
 }
 
+/// 現在の定義を期待値として `v` を置換する（`expected_old` が無いと `ViewDefinitionChanged` になる）。
+fn replace_v(s: &Storage, body: &str) {
+    let old = s.view_definition("v").expect("def");
+    s.create_or_replace_view("v", "t", body, &[], old.as_ref())
+        .expect("replace");
+}
+
 fn rev(s: &Storage, key: &str) -> u64 {
     let rt = s.db().begin_read().expect("read");
     relation_revision_in_txn(&rt, key).expect("rev")
@@ -70,12 +77,10 @@ fn view_replaced_then_restored_changes_revision_although_bytes_match() {
     let r0 = rev(&s, "v");
     let b0 = view_bytes(&s, "v");
     assert!(r0 >= 1);
-    s.create_or_replace_view("v", "t", "SELECT a FROM t WHERE a = 'x'", &[], None)
-        .expect("replace");
+    replace_v(&s, "SELECT a FROM t WHERE a = 'x'");
     let r1 = rev(&s, "v");
     assert!(r1 > r0);
-    s.create_or_replace_view("v", "t", "SELECT a FROM t", &[], None)
-        .expect("restore");
+    replace_v(&s, "SELECT a FROM t");
     // 既存の照合（バイト列の比較）では素通りする状態であることを先に固定する。
     assert_eq!(view_bytes(&s, "v"), b0);
     assert!(rev(&s, "v") > r1);
@@ -88,8 +93,7 @@ fn identical_replace_still_advances() {
     s.create_table(&t_schema("t")).expect("table");
     s.create_view("v", "t", "SELECT a FROM t").expect("view");
     let r0 = rev(&s, "v");
-    s.create_or_replace_view("v", "t", "SELECT a FROM t", &[], None)
-        .expect("replace");
+    replace_v(&s, "SELECT a FROM t");
     assert!(rev(&s, "v") > r0);
 }
 
@@ -263,4 +267,32 @@ fn bulk_read_is_bounded() {
         relation_revisions_in_txn(&rt, &keys[..2]).expect("ok"),
         vec![("k0".to_string(), 0), ("k1".to_string(), 0)]
     );
+}
+
+/// 持ち越しカーソルの定義の再検査が取る指紋（`relation_definition_fingerprint_in_txn`）で、ビューを置換して
+/// 元へ戻した場合と、基底表の `ALTER TABLE` を戻した場合の ABA が食い違うことを固定する（Issue #3581）。
+/// 行の書き込みで版が進まないことは `row_writes_do_not_advance_revision` が固定する。`FETCH` の `55000` への
+/// 結線は #3340（held 登録簿）の範囲。
+#[test]
+fn fingerprint_detects_aba() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    let (_g, s) = open("relrev-fingerprint");
+    s.create_table(&t_schema("t")).expect("table");
+    s.create_view("v", "t", "SELECT a FROM t").expect("view");
+    let fp = |s: &Storage| {
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["v".to_string()]).expect("fp")
+    };
+    let f0 = fp(&s);
+    assert_eq!(f0.len(), 2);
+    assert_eq!(f0, fp(&s));
+
+    replace_v(&s, "SELECT a FROM t WHERE a = 'x'");
+    replace_v(&s, "SELECT a FROM t");
+    let f1 = fp(&s);
+    assert_ne!(f0, f1);
+
+    s.alter_table_set_not_null("t", "a").expect("set");
+    s.alter_table_drop_not_null("t", "a").expect("drop");
+    assert_ne!(f1, fp(&s));
 }

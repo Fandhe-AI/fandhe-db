@@ -935,6 +935,37 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
     Ok(out)
 }
 
+/// 持ち越しカーソルの定義の再検査（#3340。設計記録 `docs/design/sql-cursor-with-hold.md` の D4・Issue #3581）が
+/// 宣言時と照合時に取り比べる指紋。[`relation_identity_closure_in_txn`] の同一性に、relation ごとの
+/// 「定義の版」（[`super::relation_revision`]）を添える。版は定義を書き換える DDL でだけ進むので、定義を
+/// 置き換えて元へ戻した（同一性のバイト列が宣言時と一致する）場合も食い違う。導入前の relation は版 0。
+/// 版 1 つぶんの保持量（[`super::relation_revision::RELATION_REVISION_RETAINED_BYTES`]）も
+/// [`MAX_IDENTITY_BYTES`] の課金に含め、超過・版の読み取りの失敗は `Err`（fail-closed）で返す。
+/// 結線先の `WITH HOLD` の held 登録簿は #3340 で実装する（本関数はその前提の部品）。
+#[allow(dead_code)]
+pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
+    src: &R,
+    roots: &[String],
+) -> Result<Vec<(String, RelationIdentity, u64)>> {
+    let identities = relation_identity_closure_in_txn(src, roots)?;
+    let mut total_bytes = identities.iter().fold(0usize, |acc, (_, id)| {
+        acc.saturating_add(id.retained_bytes())
+    });
+    let mut out = Vec::with_capacity(identities.len());
+    for (name, identity) in identities {
+        total_bytes =
+            total_bytes.saturating_add(super::relation_revision::RELATION_REVISION_RETAINED_BYTES);
+        if total_bytes > MAX_IDENTITY_BYTES {
+            return Err(CatalogError::ViewLimitExceeded(
+                "referenced relation definitions are too large".to_string(),
+            ));
+        }
+        let revision = super::relation_revision::relation_revision_in_txn(src, &name)?;
+        out.push((name, identity, revision));
+    }
+    Ok(out)
+}
+
 impl Storage {
     /// [`relation_identity_closure_in_txn`] を新しい読み取り Tx で呼ぶ。
     pub(crate) fn relation_identities(

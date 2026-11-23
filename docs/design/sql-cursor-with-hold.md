@@ -229,8 +229,12 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
       前提の崩れとして閉じる
     - テナント境界: 値は利用者へ一切返さない（エラー文言・`EXPLAIN`・カタログ照会のいずれにも出さない）。カウンタは他テナントの
       DDL でも進むが、照合は自分が解決したキーの値だけを比べるため、他テナントの活動の有無は推せない
-    - 実装の範囲: 版の払い出し・保存・削除・読み取りは Issue #3581 で `catalog::relation_revision` に実装した。版を指紋へ含め、
-      戻した後の `FETCH` が `55000` で閉じることを固定するのは #3340（held 登録簿・定義の再検査の結線）
+    - 実装の範囲: 版の払い出し・保存・削除・読み取りと、同一性に版を添えた指紋の取得
+      （`privilege::relation_definition_fingerprint_in_txn`。版 1 つぶん 8 バイトを `MAX_IDENTITY_BYTES` へ算入し、超過・
+      読み取りの失敗は `Err`）は Issue #3581 で実装し、ビューの置換と復元・基底表の `ALTER TABLE` と復元で指紋が食い違うことを
+      engine の単体テストで固定した。`WITH HOLD` は現状 `0A000` で held 登録簿が無く、持ち越しカーソルの `FETCH` が存在しないため、
+      戻した後の `FETCH` が `55000` で閉じることの結線と結合テストは #3340（held 登録簿・定義の再検査）の受け入れ条件として残す。
+      既存の portal の同一性（`RelationIdentity`）の等価判定には版を加えない（索引・制約の DDL で既存 portal が新たに失効しないため）
   - 起点の名前は、`prepared_relation_identity_in_txn` と同じく `search_path::resolved_relation_ref_names` と解析が解決した
     名前の和にする。#1967 の portal の検査は権限を強制しないセッションで省くが、こちらは行集合の前提なので常に行う
   - **宣言時のスナップショット**: relation の解決、ビューの展開（`validate_declare_inner`）、権限と可視性の判定、定義の指紋の
