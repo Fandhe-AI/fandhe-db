@@ -1242,6 +1242,7 @@ fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
 /// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
 /// Parse・Bind ともに成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（共有 write txn で
 /// 解決すると path 上の `s` が見つからず `42P01` になる）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn bind_prepared_in_txn_keeps_ctas_on_the_committed_catalog() {
     let (core, _g) = new_core("sql3547-ctas-bind");
@@ -1278,6 +1279,7 @@ fn bind_prepared_in_txn_keeps_ctas_on_the_committed_catalog() {
 /// カタログで解決する。確定済みの `s.src` と `search_path = s` があり、Tx 内で `s` を改名した後でも、
 /// 内側の SELECT の `src` は確定済みカタログで解決され、SCHEMA DDL 後の実行ゲート（`0A000`）に到達する
 /// （共有 write txn で解決すると path 上の `s` が見つからず `42P01` になる）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn simple_query_ctas_after_schema_rename_resolves_on_the_committed_catalog() {
     let (core, _g) = new_core("sql3547-ctas-simple");
@@ -1299,6 +1301,37 @@ fn simple_query_ctas_after_schema_rename_resolves_on_the_committed_catalog() {
             &mut session,
             &mut txn,
             "CREATE TABLE public.dst3547 AS SELECT id FROM src",
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+/// Issue #3547（codex P1）: 確定済みの `s.mood` と `search_path = s` があり、Tx 内で `s` を改名した後の
+/// `CREATE TABLE`（未修飾の ENUM 型）は、共有 write txn ではなく確定済みカタログで型を解決する。
+/// 解決は成功し、実行は SCHEMA DDL 後の実行ゲート（`0A000`）に到達する（`42704` に回帰しない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn create_table_enum_after_schema_rename_reaches_the_schema_ddl_gate() {
+    let (core, _g) = new_core("sql3547-enum-rename");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a', 'b')",
+        "SET search_path TO s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SCHEMA s RENAME TO s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE public.t3547r (id BIGINT PRIMARY KEY, m mood)",
         ),
         "0A000"
     );
