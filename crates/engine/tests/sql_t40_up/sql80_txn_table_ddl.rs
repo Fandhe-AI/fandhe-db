@@ -523,6 +523,57 @@ fn trigger_variable_conflict_with_column_added_in_same_txn_is_42702() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// 束縛ロールのセッション（`bind_role_ids`。`allow_ddl` は付けない）。
+fn role_session(tenant: &str, role_id: u64) -> SessionState {
+    let mut s = SessionState::default();
+    s.bind_role_ids(role_id, role_id);
+    assert!(s.bind_resolution_tenant(tenant));
+    s
+}
+
+/// 変数と列の衝突検査は、SELECT 権限の無い表の列の存在を `42702` の有無で示さない（Issue #3546・PR 指摘。
+/// 埋め込み SQL の権限ゲートと同じ規則）。変数名が実在列に一致する本体と一致しない本体は、権限が無い間は
+/// 同じ応答（`42501`）になり、SELECT を付与すると前者だけ `42702` になる（陽性対照）。
+#[test]
+fn variable_column_conflict_check_does_not_reveal_columns_without_select() {
+    let (core, _guard) = new_core("sql80-conflict-privilege");
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        core.execute_sql_in_session(&c, &mut op, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut owner = role_session("alice", 1);
+    owner.allow_ddl();
+    for sql in [
+        "CREATE TABLE docs (n INTEGER, m INTEGER)",
+        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-docs-1'",
+    ] {
+        core.execute_sql_in_session(&c, &mut owner, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let attempt = |var: &str| {
+        let mut s = role_session("alice", 2);
+        let sql = format!(
+            "DO 'DECLARE {var} INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= {var}; END'"
+        );
+        core.execute_sql_in_session(&c, &mut s, &sql)
+            .map(|_| ())
+            .map_err(|e| (e.wire_code().to_string(), e.to_string()))
+    };
+    // 権限なし: 実在列と同名（m）でも別名（zz）でも、コードも文面も同じ。
+    let hit = attempt("m");
+    let miss = attempt("zz");
+    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
+    assert_eq!(hit, miss);
+    // 付与後: 実在列と同名は 42702、別名は成功する。
+    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    assert_eq!(attempt("m").err().map(|e| e.0), Some("42702".to_string()));
+    assert_eq!(attempt("zz"), Ok(()));
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {

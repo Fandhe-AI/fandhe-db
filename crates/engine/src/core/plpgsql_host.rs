@@ -545,6 +545,18 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(Token::Ident(rel)) = work.get(p.index) else {
                 continue;
             };
+            // 列定義を見る前に、埋め込み SQL の権限ゲートと同じ表への SELECT 権限を確かめる。権限の無い表は
+            // 検査を省き（後続の権限ゲートが `42501` を返す）、列の有無を `42702` の有無で示さない。
+            if crate::sql::privilege_gate::read::require_table_select(
+                &self.core.storage,
+                self.ctx.tenant_id(),
+                self.session,
+                rel,
+            )
+            .is_err()
+            {
+                continue;
+            }
             let Ok(schema) = self.relation_schema(rel) else {
                 continue;
             };
