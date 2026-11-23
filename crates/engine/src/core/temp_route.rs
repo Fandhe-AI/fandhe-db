@@ -885,7 +885,7 @@ impl EngineCore {
         session: &SessionState,
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
-        read_snap: Option<&redb::ReadTransaction>,
+        read_snap: Option<super::PathSnap<'_>>,
         gate_reached: &std::cell::Cell<bool>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let temp = session.temp_tables();

@@ -1139,3 +1139,59 @@ fn unqualified_type_resolves_to_the_enum_created_in_the_same_txn_before_a_later_
         "22P02"
     );
 }
+
+/// Issue #3547（codex P1）: 拡張クエリでも同じ。Parse は確定済みカタログで `mood` を `s.mood` に解決するが、
+/// 同じ Tx で `public.mood` を作ったあとの Bind 前の再解決（`refresh_prepared_in_txn`）が共有 write txn を
+/// 参照し、列型を `public.mood` にする（簡易クエリと同じ結果）。
+#[test]
+fn extended_query_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() {
+    let (core, _g) = new_core("sql3547-ext-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = std::sync::Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &session,
+            "CREATE TABLE public.t3547x (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code())),
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("refresh {} {e}", e.wire_code()));
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO t3547x (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3547-x1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO t3547x (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3547-x2'"
+        ),
+        "22P02"
+    );
+}
