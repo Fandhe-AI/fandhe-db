@@ -933,6 +933,136 @@ fn unqualified_dml_after_ddl_targets_the_earlier_path_table_not_a_later_schema_o
     }
 }
 
+/// Issue #3546（PR 指摘）: 先順位の `public` に同じ Tx で作ったビュー・SEQUENCE があるとき、未修飾の
+/// `UPDATE`・`DELETE`・`TRUNCATE` は後順位の確定済み `s.t` へ落ちず、`s.t` は変更されない。
+#[test]
+fn unqualified_dml_after_view_or_sequence_never_falls_through_to_a_later_schema_table() {
+    let shadows = [
+        "CREATE VIEW t AS SELECT id, body FROM base",
+        "CREATE SEQUENCE t",
+    ];
+    let dmls = [
+        "TRUNCATE t",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET body = 'changed' WHERE id = 1",
+    ];
+    for (i, shadow) in shadows.into_iter().enumerate() {
+        for (j, dml) in dmls.into_iter().enumerate() {
+            let (core, _guard) = new_core(&format!("sql80-dml-shadow-{i}-{j}"));
+            let mut session = ddl_session();
+            for sql in [
+                "CREATE SCHEMA s",
+                "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO s.t (id, body) VALUES (1, 'keep') USING OPERATION_ID 'op-s-1'",
+                "SET search_path TO public, s",
+            ] {
+                core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+            let mut txn = core.new_session_transaction();
+            begin(&core, &mut session, &mut txn);
+            tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                "CREATE TABLE base (id BIGINT PRIMARY KEY, body TEXT)",
+            );
+            tx_ok(&core, &mut session, &mut txn, shadow);
+            // 先順位の関係が名前を占めるため、DML は成功・失敗のどちらでもよいが `s.t` へは作用しない。
+            let _ = tx(&core, &mut session, &mut txn, dml);
+            let _ = tx(&core, &mut session, &mut txn, "COMMIT");
+            assert_eq!(
+                read_rows_in(&core, &session, "SELECT id FROM s.t WHERE body = 'keep'"),
+                Ok(1),
+                "{shadow} / {dml}"
+            );
+            assert_eq!(
+                read_rows_in(&core, &session, "SELECT id FROM s.t"),
+                Ok(1),
+                "{shadow} / {dml}"
+            );
+        }
+    }
+}
+
+/// Issue #3546（PR 指摘）: 疑似列 `id` を持つ従来方式（`RowIdentity::LegacyId`）の表でも、DDL 後の
+/// 単一行形・`RETURNING` 付きの `UPDATE`・`DELETE` が共有 write txn の表スキーマで動く。
+#[test]
+fn update_delete_returning_after_ddl_on_a_legacy_id_table() {
+    let (core, _guard) = new_core("sql80-dml-legacy-id");
+    let mut session = ddl_session();
+    core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, "CREATE TABLE lt (body TEXT)")
+        .expect("create legacy table");
+    for i in 1..=4u64 {
+        core.execute_sql_in_session(
+            &ctx("alice"),
+            &mut session,
+            &format!(
+                "INSERT INTO lt (id, body) VALUES ({i}, 'b{i}') USING OPERATION_ID 'op-lt-{i}'"
+            ),
+        )
+        .expect("seed");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE lt ADD COLUMN extra TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE lt SET body = 'u1', extra = 'e' WHERE id = 1"
+        )),
+        1
+    );
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE lt SET body = 'u2' WHERE id = 2 RETURNING id, body, extra",
+    ));
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0].cells[0],
+        engine::sql::exec::Cell::SignedInteger(2)
+    );
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("u2".into())
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "DELETE FROM lt WHERE id = 3"
+        )),
+        1
+    );
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DELETE FROM lt WHERE id = 4 RETURNING id, body",
+    ));
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("b4".into())
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM lt"),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM lt"), Ok(4));
+}
+
 fn read_rows_in(
     core: &EngineCore,
     session: &SessionState,

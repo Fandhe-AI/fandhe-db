@@ -18903,6 +18903,53 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
     sequence::sequence_exists_in(src, key)
 }
 
+/// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を
+/// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
+/// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。
+/// 各表の走査は [`MAX_LIST_TABLES`] 件で打ち切り、超過は `Err`（fail-closed）。
+pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+) -> Result<std::collections::HashSet<String>> {
+    let mut keys = std::collections::HashSet::new();
+    for def in [VIEWS_TABLE, materialized::MATERIALIZED_VIEWS_TABLE] {
+        let table = match src.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut count = 0usize;
+        for entry in table.iter()? {
+            count += 1;
+            if count > MAX_LIST_TABLES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many views: exceeds {MAX_LIST_TABLES}"
+                )));
+            }
+            let (key, _value) = entry?;
+            keys.insert(key.value().to_string());
+        }
+    }
+    match src.open_table(sequence::SEQUENCES_TABLE) {
+        Ok(table) => {
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                count += 1;
+                if count > sequence::MAX_SEQUENCES {
+                    return Err(CatalogError::Invalid(format!(
+                        "too many sequences: exceeds {}",
+                        sequence::MAX_SEQUENCES
+                    )));
+                }
+                let (key, _value) = entry?;
+                keys.insert(sequence::sequence_entry_name(key.value()));
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(keys)
+}
+
 /// `key` が表・ビュー・matview のいずれかとして登録済みかを読み取り源で判定する。
 fn relation_exists_in_source<R: crate::storage::read_source::ReadSource>(
     src: &R,

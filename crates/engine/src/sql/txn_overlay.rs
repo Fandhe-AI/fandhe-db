@@ -18,12 +18,15 @@ use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::transaction::SessionTransaction;
 use crate::storage::Storage;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 張った重ね見（対象の `Storage` のアドレスと、Tx が変更した表のスキーマ。`None` は同じ Tx で DROP 済み）。
 struct Overlay {
     storage_addr: usize,
     schemas: HashMap<String, Option<TableSchema>>,
+    /// write txn 上のビュー・matview・SEQUENCE のキー（Issue #3546。未修飾名の解決が、同じ Tx で作った
+    /// 先順位の非表の関係を飛ばして後順位の同名表へ落ちないよう、存在判定だけに使う）。
+    non_table_relations: HashSet<String>,
 }
 
 thread_local! {
@@ -63,10 +66,13 @@ impl TxnCatalogOverlayScope {
             };
             schemas.insert(name, entry);
         }
+        let non_table_relations =
+            crate::catalog::non_table_relation_keys_in(write_txn).map_err(|_| internal())?;
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
                 schemas,
+                non_table_relations,
             })
         });
         Ok(Some(Self { prev }))
@@ -91,6 +97,24 @@ pub(crate) fn overlay_schema(storage: &Storage, name: &str) -> Option<Option<Tab
             return None;
         }
         overlay.schemas.get(name).cloned()
+    })
+}
+
+/// 重ね見が、`name` を同じ Tx で作った（または write txn に存在する）関係として知っているか
+/// （表はスキーマあり、ビュー・matview・SEQUENCE はキーの有無。DROP 済みの表は `false`）。
+/// `search_path` の未修飾名の解決が、確定済みカタログだけでは先順位の関係を見落とすのを防ぐ
+/// （Issue #3546。`core.rs::with_search_path_lookup` の存在判定が使う）。
+pub(crate) fn overlay_relation_exists(storage: &Storage, name: &str) -> bool {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let Some(overlay) = guard.as_ref() else {
+            return false;
+        };
+        if overlay.storage_addr != addr_of(storage) {
+            return false;
+        }
+        matches!(overlay.schemas.get(name), Some(Some(_)))
+            || overlay.non_table_relations.contains(name)
     })
 }
 

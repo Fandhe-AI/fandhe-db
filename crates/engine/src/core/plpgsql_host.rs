@@ -522,6 +522,11 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             return Ok(());
         }
         let mut work: Vec<Token> = tokens.to_vec();
+        // 埋め込み SQL と同じ順（`search_path` → 関係名の書き換え）で未修飾名を解決する。解決に失敗する文は、
+        // 後続の解析が同じ理由で拒否する（ここでは検査を省く）。
+        if self.resolve_search_path_names(&mut work).is_err() {
+            return Ok(());
+        }
         {
             let resolver = self.core.schema_resolver_for(self.ctx, self.session);
             // 関係名の解決に失敗する文は、後続の解析が同じ理由で拒否する（ここでは検査を省く）。
@@ -836,6 +841,11 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             Token::Keyword(Keyword::From),
             rel,
         ];
+        self.resolve_search_path_names(&mut toks)
+            .map_err(|e| match e {
+                SqlSurfaceError::InsufficientPrivilege => e,
+                _ => not_found(),
+            })?;
         let resolver = self.core.schema_resolver_for(self.ctx, self.session);
         crate::sql::relation_name::rewrite_relation_names_full(&mut toks, Some(&resolver))
             .map_err(|e| match e {
@@ -847,6 +857,24 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             return Err(not_found());
         };
         self.relation_schema(key).map_err(|_| not_found())
+    }
+
+    /// 未修飾の関係名を、発火元・呼び出し元から引き継いだ `search_path` で内部キーへ書き換える。埋め込み SQL の
+    /// 解析入口（`EngineCore::parse_tokens_gated`）と同じ解決（`EngineCore::with_search_path_lookup`）を通し、
+    /// 変数と列の衝突判定・`%TYPE`・`%ROWTYPE` の表の解決を実行される文の解決先にそろえる（Issue #3546）。
+    /// 既定の path（テナント SCHEMA を含まず `public` も隠れない）では何もしない。
+    fn resolve_search_path_names(&self, tokens: &mut [Token]) -> Result<(), SqlSurfaceError> {
+        let session: &SessionState = &*self.session;
+        if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
+            return Ok(());
+        }
+        let resolution =
+            self.core
+                .with_search_path_lookup(self.ctx.tenant_id(), session, None, |lookup| {
+                    crate::sql::search_path::resolve_path_refs(session, tokens, &[], lookup)
+                })?;
+        crate::sql::search_path::apply_rewrites(tokens, resolution.rewrites);
+        Ok(())
     }
 
     /// 解決済みの表キーのスキーマを引く。トリガ発火文脈は外側の write txn から読み、同じ Tx で先に

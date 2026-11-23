@@ -6794,15 +6794,13 @@ impl EngineCore {
             })
         };
         let exists = |key: &str, kind: NameKind| {
-            // Issue #3546: DDL を積んだ Tx の文の区間では、同じ Tx で作った表を重ね見（`sql::txn_overlay`）から
-            // 存在ありとする。見落とすと先順位の `public` の表（例: `search_path = public, s`）を飛ばし、
-            // 後順位の確定済み SCHEMA の同名表へ誤って解決し、別の表を変更しうる。DROP 済み（`Some(None)`）は確定済みカタログの判定へ任せる（DROP 後の
-            // DML は許可リストが拒否する）。
+            // Issue #3546: DDL を積んだ Tx の文の区間では、同じ Tx で作った表・ビュー・SEQUENCE を重ね見
+            // （`sql::txn_overlay`）から存在ありとする。見落とすと先順位の `public` の関係（例:
+            // `search_path = public, s`）を飛ばし、後順位の確定済み SCHEMA の同名表へ誤って解決し、別の表を
+            // 変更しうる。先順位がビューなら、そのビューへ解決されて DML は従来どおり拒否される。DROP 済みの表は
+            // 確定済みカタログの判定へ任せる（DROP 後の DML は許可リストが拒否する）。
             if matches!(kind, NameKind::Relation)
-                && matches!(
-                    crate::sql::txn_overlay::overlay_schema(&self.storage, key),
-                    Some(Some(_))
-                )
+                && crate::sql::txn_overlay::overlay_relation_exists(&self.storage, key)
             {
                 return Ok(true);
             }
