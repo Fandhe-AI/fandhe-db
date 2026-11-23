@@ -632,6 +632,45 @@ pub(crate) fn delete_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), StorageError> {
+    let mut interrupted = None;
+    delete_table_in_txn_inner(write_txn, table, false, &mut interrupted)
+}
+
+/// [`delete_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// 新名側の孤児記録を掃除するときに catalog から呼ぶ）。走査中に文の期限・切断検出が成立したら
+/// `Err(Err(reason))` を返し、呼び出し元は途中の変更を含む txn を破棄する（commit 前の `Err`）。
+pub(crate) fn delete_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = delete_table_in_txn_inner(write_txn, table, true, &mut interrupted);
+    split_interrupt(result, interrupted)
+}
+
+/// 中断確認つきの本体が返した `Err` を、中断（理由つき）とそれ以外の保存エラーへ振り分ける。
+/// `interrupted` が入っていれば、そのときの `Err` はダミーの巻き戻し用エラーなので理由を優先する。
+pub(crate) fn split_interrupt(
+    result: Result<(), StorageError>,
+    interrupted: Option<crate::interrupt::InterruptReason>,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => match interrupted {
+            Some(reason) => Err(Err(reason)),
+            None => Err(Ok(e)),
+        },
+    }
+}
+
+/// 本体。`interruptible` が真のとき、走査ループで中断を検出したら `interrupted` へ理由を入れ、
+/// ダミーの `Codec` エラーで巻き戻す。偽なら従来どおり中断しない（`DROP TABLE` 等の既存呼び出し）。
+fn delete_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
     let existing_table_names: std::collections::HashSet<String> = write_txn
         .list_tables()
         .map_err(StorageError::from)?
@@ -656,6 +695,12 @@ pub(crate) fn delete_table_in_txn(
                 };
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if interruptible {
+                        if let Err(reason) = crate::interrupt::check_reason() {
+                            *interrupted = Some(reason);
+                            return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                        }
+                    }
                     let (k, _v) = entry?;
                     let (tenant_id, table_name, op_id) = k.value();
                     if table_name == table {
@@ -701,6 +746,12 @@ pub(crate) fn delete_table_in_txn(
                 };
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if interruptible {
+                        if let Err(reason) = crate::interrupt::check_reason() {
+                            *interrupted = Some(reason);
+                            return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                        }
+                    }
                     let (k, _v) = entry?;
                     let (tenant_id, table_name) = k.value();
                     if table_name == table {
@@ -755,13 +806,8 @@ pub(crate) fn rename_table_in_txn_interruptible(
     new: &str,
 ) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
     let mut interrupted = None;
-    match rename_table_in_txn_inner(write_txn, old, new, &mut interrupted) {
-        Ok(()) => Ok(()),
-        Err(e) => match interrupted {
-            Some(reason) => Err(Err(reason)),
-            None => Err(Ok(e)),
-        },
-    }
+    let result = rename_table_in_txn_inner(write_txn, old, new, &mut interrupted);
+    split_interrupt(result, interrupted)
 }
 
 /// 本体。中断を検出したときは `interrupted` へ理由を入れ、ダミーの `Codec` エラーで巻き戻す。

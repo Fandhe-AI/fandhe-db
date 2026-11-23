@@ -3078,24 +3078,31 @@ fn rename_table_key_in_txn(
         crate::storage::commit_log::note_ddl(write_txn, name);
         bump_table_generation_in_txn(write_txn, name)?;
     }
-    crate::recovery::ledger::delete_table_in_txn(write_txn, new_table_name)
-        .map_err(convert_storage_error)?;
-    crate::recovery::partitioned_job::delete_table_in_txn(write_txn, new_table_name)
-        .map_err(convert_storage_error)?;
-    // 台帳の走査・移送ループも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    // 台帳・分割実行ジョブの掃除と移送は全テナントの記録を走査するため、いずれも文の期限・切断検出を
+    // 確認する（Issue #3552。中断なら `CatalogError::Interrupted` で Tx ごと破棄）。
+    let interrupt_or_storage =
+        |e: std::result::Result<StorageError, crate::interrupt::InterruptReason>| match e {
+            Ok(storage) => convert_storage_error(storage),
+            Err(reason) => CatalogError::Interrupted(reason),
+        };
+    crate::recovery::ledger::delete_table_in_txn_interruptible(write_txn, new_table_name)
+        .map_err(interrupt_or_storage)?;
+    crate::recovery::partitioned_job::delete_table_in_txn_interruptible(write_txn, new_table_name)
+        .map_err(interrupt_or_storage)?;
     crate::recovery::ledger::rename_table_in_txn_interruptible(
         write_txn,
         table_name,
         new_table_name,
     )
-    .map_err(|e| match e {
-        Ok(storage) => convert_storage_error(storage),
-        Err(reason) => CatalogError::Interrupted(reason),
-    })?;
+    .map_err(interrupt_or_storage)?;
     // rowid 採番状態（TABLE-23・Issue #2193）も旧名から新名へ移す（再利用しないため）。
     rowid_alloc::rename_table_in_txn(write_txn, table_name, new_table_name)?;
-    crate::recovery::partitioned_job::rename_table_in_txn(write_txn, table_name, new_table_name)
-        .map_err(convert_storage_error)?;
+    crate::recovery::partitioned_job::rename_table_in_txn_interruptible(
+        write_txn,
+        table_name,
+        new_table_name,
+    )
+    .map_err(interrupt_or_storage)?;
     // 表が所有する SEQUENCE の所有者（表名）を追従させる（TABLE-24・Issue #1694）。SEQUENCE 自体の
     // 名前・`DEFAULT nextval` の参照名は変えない（PostgreSQL と同じ）。
     sequence::rewrite_sequence_owners_in_txn(write_txn, |owner| {

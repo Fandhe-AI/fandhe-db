@@ -131,21 +131,53 @@ fn violation(core: &EngineCore, sql: &str, code: &str) {
 #[test]
 fn add_unique_commit_enforces_and_rollback_leaves_nothing() {
     let (core, _g) = setup("sql3552-unique");
+    // 既存の一意性（主キー）が無い列 `code` に UNIQUE を足し、書き込み時に効くことを確かめる。
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, code TEXT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO u (id, code) VALUES (1, 'x') USING OPERATION_ID 'u-1'",
+    );
     run_one(
         &core,
-        "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)",
+        "ALTER TABLE u ADD CONSTRAINT u_code_u UNIQUE (code)",
         false,
     );
+    // ROLLBACK 後は制約が残らず、別の主キーで同じ値を書ける。
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO u (id, code) VALUES (2, 'x') USING OPERATION_ID 'u-2'",
+    );
+    auto(
+        &core,
+        "alice",
+        "DELETE FROM u WHERE id = 2 USING OPERATION_ID 'u-del-2'",
+    );
     run_one(
         &core,
-        "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)",
+        "ALTER TABLE u ADD CONSTRAINT u_code_u UNIQUE (code)",
         true,
     );
+    // COMMIT 後は別の主キーを持つ重複行が 23505 で拒否される。
     assert_eq!(
         auto_code(
             &core,
             "alice",
-            "ALTER TABLE t ADD CONSTRAINT t_id_u UNIQUE (id)"
+            "INSERT INTO u (id, code) VALUES (3, 'x') USING OPERATION_ID 'u-3'"
+        ),
+        "23505"
+    );
+    // 同名の制約の再追加は 42P07（制約名が保存されている）。
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "ALTER TABLE u ADD CONSTRAINT u_code_u UNIQUE (code)"
         ),
         "42P07"
     );

@@ -708,6 +708,20 @@ pub(crate) fn ensure_index_in_txn(
     columns: &[String],
     tenant_id: &str,
 ) -> Result<(), TenantWriteError> {
+    ensure_index_in_txn_with(write_txn, table, schema, columns, tenant_id, false)
+}
+
+/// [`ensure_index_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら backfill の
+/// 行走査で文の期限・切断検出を確認し、中断なら commit 前の `Err` で返す。`ADD FOREIGN KEY` の
+/// 検証経路だけが真で呼び、DML・COMMIT 時の検査は従来どおり中断しない（`ensure_index_in_txn`＝偽）。
+pub(crate) fn ensure_index_in_txn_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    schema: &TableSchema,
+    columns: &[String],
+    tenant_id: &str,
+    interruptible: bool,
+) -> Result<(), TenantWriteError> {
     let name = index_name_for_columns(columns);
     if is_registered(write_txn, table, &name, tenant_id)? {
         return Ok(());
@@ -743,9 +757,11 @@ pub(crate) fn ensure_index_in_txn(
                 .range::<(&str, u64)>((start, end))
                 .map_err(CatalogError::from)?;
             for entry in &mut iter {
-                // Issue #3552: 索引バックフィルも文の期限・切断検出を確認する（commit 前の `Err`）。
-                crate::interrupt::check_reason()
-                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                // Issue #3552: `interruptible` のときだけ文の期限・切断検出を確認する（commit 前の `Err`）。
+                if interruptible {
+                    crate::interrupt::check_reason()
+                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                }
                 let (k, v) = entry.map_err(CatalogError::from)?;
                 let (key_tenant, rowid) = split_row_key(k.value());
                 let id = rowid.to_index_raw();

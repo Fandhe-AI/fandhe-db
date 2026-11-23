@@ -855,6 +855,28 @@ pub(crate) fn delete_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), StorageError> {
+    let mut interrupted = None;
+    delete_table_in_txn_inner(write_txn, table, false, &mut interrupted)
+}
+
+/// [`delete_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// 新名側の孤児ジョブ記録を掃除するときに catalog から呼ぶ）。走査中に文の期限・切断検出が
+/// 成立したら `Err(Err(reason))` を返し、呼び出し元は txn を破棄する（commit 前の `Err`）。
+pub(crate) fn delete_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = delete_table_in_txn_inner(write_txn, table, true, &mut interrupted);
+    crate::recovery::ledger::split_interrupt(result, interrupted)
+}
+
+fn delete_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
     let existing: std::collections::HashSet<String> = write_txn
         .list_tables()
         .map_err(StorageError::from)?
@@ -862,7 +884,7 @@ pub(crate) fn delete_table_in_txn(
         .collect();
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
-            purge_table_rows(write_txn, def, table)?;
+            purge_table_rows(write_txn, def, table, interruptible, interrupted)?;
         }
     }
     Ok(())
@@ -874,10 +896,34 @@ pub(crate) fn delete_table_in_txn(
 /// `Running` 記録がある」は保たれる。値は無加工でコピーする。テーブル未作成なら no-op。
 /// 移送先に同じキーが既にあれば fail-closed で `Codec` エラー（呼び出し元が直前に新名分を
 /// 掃除するため通常は到達しない）。
+#[cfg(test)]
 pub(crate) fn rename_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old: &str,
     new: &str,
+) -> Result<(), StorageError> {
+    let mut interrupted = None;
+    rename_table_in_txn_inner(write_txn, old, new, false, &mut interrupted)
+}
+
+/// [`rename_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// catalog から呼ぶ）。走査中に中断が成立したら `Err(Err(reason))`（commit 前の `Err`）。
+pub(crate) fn rename_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = rename_table_in_txn_inner(write_txn, old, new, true, &mut interrupted);
+    crate::recovery::ledger::split_interrupt(result, interrupted)
+}
+
+fn rename_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let existing: std::collections::HashSet<String> = write_txn
         .list_tables()
@@ -886,7 +932,7 @@ pub(crate) fn rename_table_in_txn(
         .collect();
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
-            move_table_rows(write_txn, def, old, new)?;
+            move_table_rows(write_txn, def, old, new, interruptible, interrupted)?;
         }
     }
     Ok(())
@@ -899,6 +945,8 @@ fn move_table_rows(
     def: TableDefinition<(&str, &str, &str), &[u8]>,
     old: &str,
     new: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let mut handle = write_txn.open_table_logged(def)?;
     let mut resume_after: Option<(String, String, String)> = None;
@@ -912,6 +960,12 @@ fn move_table_rows(
             };
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason() {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("job table scan interrupted".into()));
+                    }
+                }
                 let (k, v) = entry?;
                 let (t, tb, op) = k.value();
                 if tb == old {
@@ -948,6 +1002,8 @@ fn purge_table_rows(
     write_txn: &redb::WriteTransaction,
     def: TableDefinition<(&str, &str, &str), &[u8]>,
     table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let mut handle = write_txn.open_table_logged(def)?;
     let mut resume_after: Option<(String, String, String)> = None;
@@ -961,6 +1017,12 @@ fn purge_table_rows(
             };
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason() {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("job table scan interrupted".into()));
+                    }
+                }
                 let (k, _v) = entry?;
                 let (t, tb, op) = k.value();
                 if tb == table {

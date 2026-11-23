@@ -2949,6 +2949,7 @@ fn verify_required_parent_keys(
     fk: &ForeignKeyDef,
     tenant_id: &str,
     required: RequiredParentKeys,
+    interruptible: bool,
 ) -> Result<(), TenantWriteError> {
     if required.is_empty() {
         return Ok(());
@@ -2972,8 +2973,10 @@ fn verify_required_parent_keys(
                 }
             };
             for id in ids {
-                crate::interrupt::check_reason()
-                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                if interruptible {
+                    crate::interrupt::check_reason()
+                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                }
                 if row_table
                     .get(parent_row_key_by_id_value(parent_schema, tenant_id, id)?)
                     .map_err(CatalogError::from)?
@@ -2991,8 +2994,10 @@ fn verify_required_parent_keys(
             let recoder = FkKeyRecoder::new(child_schema, parent_schema, fk)?;
             let mut pending: BTreeSet<Vec<u8>> = BTreeSet::new();
             for key in child_pending {
-                crate::interrupt::check_reason()
-                    .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                if interruptible {
+                    crate::interrupt::check_reason()
+                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                }
                 match recoder.child_to_parent(key)? {
                     Some(recoded) => {
                         pending.insert(recoded);
@@ -3017,13 +3022,15 @@ fn verify_required_parent_keys(
                         &columns,
                         tenant_id,
                         pending,
+                        interruptible,
                     )?;
-                    crate::key_index::ensure_index_in_txn(
+                    crate::key_index::ensure_index_in_txn_with(
                         write_txn,
                         parent_table,
                         parent_schema,
                         &columns,
                         tenant_id,
+                        interruptible,
                     )?;
                     Ok(())
                 }
@@ -3042,6 +3049,7 @@ fn verify_required_parent_keys_by_scan(
     parent_columns: &[String],
     tenant_id: &str,
     mut pending: BTreeSet<Vec<u8>>,
+    interruptible: bool,
 ) -> Result<(), TenantWriteError> {
     let row_table_name = crate::catalog::user_rows_table_name(parent_table);
     let row_table =
@@ -3076,9 +3084,12 @@ fn verify_required_parent_keys_by_scan(
         .range::<(&str, u64)>((range_start, range_end))
         .map_err(CatalogError::from)?
     {
-        // Issue #3552: 親側の全行走査も文の期限・切断検出を確認する（commit 前の `Err`）。
-        crate::interrupt::check_reason()
-            .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+        // Issue #3552: `ADD FOREIGN KEY` の親側の全行走査だけは文の期限・切断検出を確認する
+        // （`interruptible`。commit 前の `Err`）。DML・COMMIT 時の検査は従来どおり中断しない。
+        if interruptible {
+            crate::interrupt::check_reason()
+                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+        }
         let (k, v) = entry.map_err(CatalogError::from)?;
         let (key_tenant, _id) = k.value();
         if key_tenant != tenant_id {
@@ -3190,6 +3201,7 @@ fn enforce_foreign_keys_in_txn(
             spec.fk,
             tenant_id,
             req,
+            false,
         )?;
     }
     Ok(())
@@ -3631,6 +3643,7 @@ fn enforce_referencing_rows_by_scan_for_fk(
         fk,
         tenant_id,
         required,
+        interruptible,
     )
 }
 
