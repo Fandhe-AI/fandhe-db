@@ -785,7 +785,7 @@ fn table_definition_over_budget_is_rejected_before_copy() {
     assert!(crate::catalog::privilege::table_definition_bytes_in_txn(&rt, "t", 1).is_err());
 }
 
-/// 失敗は常にカーソルを閉じ、文言は固定でカーソル名・relation 名を含まない。
+/// 閉じる失敗（`42501`・`55000`）の文言は固定でカーソル名・relation 名を含まない。ロール・コンテキストの不一致（`34000`）は残す。
 #[test]
 fn invalidated_errors_are_fixed_and_close_the_cursor() {
     for v in [
@@ -1452,7 +1452,7 @@ fn schema_usage_is_required_for_roots_only() {
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
-            Want::all("v", PRIV_SELECT),
+            [Want::all("v", PRIV_SELECT), Want::all(&key, PRIV_SELECT)].concat(),
             Vec::new(),
             vec!["v".to_string(), key.clone()],
         ),
@@ -1609,7 +1609,14 @@ fn name_limit_applies_to_distinct_names() {
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(Want::all("v", PRIV_SELECT), Vec::new(), many),
+        GateRecord::from_parts(
+            many.iter()
+                .flat_map(|n| Want::all(n, PRIV_SELECT))
+                .chain(Want::all("v", PRIV_SELECT))
+                .collect(),
+            Vec::new(),
+            many.clone(),
+        ),
     )
     .expect_err("too many distinct names");
     assert_eq!(err.wire_code(), "54000");
@@ -1746,8 +1753,8 @@ fn declaration_without_requirement_for_a_root_is_rejected() {
     )
     .expect_err("empty requirements must be rejected");
     assert_eq!(err.wire_code(), "XX000");
-    // 別の名前の要求だけでも、起点 `v` の要求が無ければ拒否する。
-    assert!(capture_premise_in_txn(
+    // 別の名前の要求だけでも、起点 `v` の要求が無ければ、同じ理由（要求の欠落）で拒否する。
+    let err = capture_premise_in_txn(
         &begin_read(&f.storage),
         &test_ctx(),
         &s,
@@ -1755,10 +1762,11 @@ fn declaration_without_requirement_for_a_root_is_rejected() {
         GateRecord::from_parts(
             Want::all("t2", PRIV_SELECT),
             Vec::new(),
-            vec!["v".to_string()]
+            vec!["v".to_string()],
         ),
     )
-    .is_err());
+    .expect_err("requirement for another name only");
+    assert!(format!("{err:?}").contains("lacks a privilege requirement"));
     // 要求のある記録は受理され、取り消しで閉じる。
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     grant(&f.storage, TENANT, "v", 0);
@@ -1780,4 +1788,232 @@ fn gate_record_carries_the_gate_requirements() {
     use crate::sql::privilege_gate::read::{record_read_requirements, ReadRequirement};
     let rec = record_read_requirements(&[], ReadRequirement::Select, &["v".to_string()]);
     assert_eq!(rec.wanted_relations().collect::<Vec<_>>(), vec!["v"]);
+}
+
+/// `parsed_relations`（解析が実在を確認した名前）にだけ現れ、要求が無い名前は、起点でなくても拒否する。要求があれば受理する。
+#[test]
+fn parsed_relation_without_requirement_is_rejected() {
+    let f = fixture("parsed-missing-want");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, "t2", PRIV_SELECT);
+    let parsed = vec!["v".to_string(), "t2".to_string()];
+    let err = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Want::all("v", PRIV_SELECT), Vec::new(), parsed.clone()),
+    )
+    .expect_err("parsed relation without requirement");
+    assert!(format!("{err:?}").contains("lacks a privilege requirement"));
+    capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(
+            [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat(),
+            Vec::new(),
+            parsed,
+        ),
+    )
+    .expect("with requirements");
+}
+
+/// 実トークン（SCHEMA 修飾の内部キー `#<id>.t` と CTE を含む文）から権限ゲートと同じ関数で作った記録が、宣言で受理され、
+/// SCHEMA の USAGE の再検査の対象はトークン由来の名前から導かれる。CTE 名は要求に入らない。
+#[test]
+fn recorded_requirements_from_real_tokens_are_accepted() {
+    use crate::sql::privilege_gate::read::{record_read_requirements, ReadRequirement};
+    let f = fixture("real-tokens");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Schema(sid),
+        ROLE,
+        GRANTOR,
+        crate::catalog::privilege::PRIV_USAGE,
+        0,
+    )
+    .expect("schema acl");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    // 名前解決後のトークン列（SCHEMA 修飾は内部キーへ解決済み）。
+    let mut tokens = crate::sql::lexer::tokenize("WITH c AS (SELECT * FROM st) SELECT * FROM c")
+        .expect("tokenize");
+    // 名前解決器が行う、SCHEMA 修飾名の内部キーへの置き換え。
+    for t in &mut tokens {
+        if matches!(t, Token::Ident(n) if n == "st") {
+            *t = Token::Ident(key.clone());
+        }
+    }
+    let record = record_read_requirements(&tokens, ReadRequirement::Select, &[key.clone()]);
+    assert!(record.wanted_relations().all(|n| n != "c"));
+    let premise =
+        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
+            .expect("declaration from real tokens");
+    assert_eq!(premise.schema_ids, vec![sid]);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+}
+
+/// 未束縛・所有者相当のセッション（権限ゲートが ACL を引かない主体）は、空の記録でも宣言でき、操作も通る。操作時に ACL を
+/// 引く主体へ変わっていれば `34000`（宣言時の前提と違うため）。
+#[test]
+fn declaration_by_principal_without_acl_lookup_is_accepted_and_bound_to_it() {
+    let f = fixture("no-acl-principal");
+    let unbound = SessionState::default();
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &unbound,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+    )
+    .expect("unbound session with an empty record");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &unbound,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    // 所有者相当（初期ロールの全権限）も同じ。
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(ROLE, ROLE);
+    owner.grant_bootstrap_all_privileges();
+    let premise_owner = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &owner,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+    )
+    .expect("owner-equivalent session with an empty record");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise_owner,
+            &owner,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    // ACL を引く主体（所有者相当が外れた `SET ROLE` 後）で、要求の無い記録を再検査へ通さない。
+    let mut bound = SessionState::default();
+    bound.bind_role_ids(ROLE, ROLE);
+    let premise_unbound_roles = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &unbound,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+    )
+    .expect("capture");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise_unbound_roles,
+            &bound,
+            &test_ctx()
+        )),
+        "34000"
+    );
+}
+
+/// ロールの照合は読み取り Tx の開設より前（別ロールの操作は、読み取りの失敗でも `34000`。開設を呼ばない）。一致するロールで
+/// 開設に失敗すれば `55000`（変化なしに倒さない）。
+#[test]
+fn caller_check_runs_before_opening_the_read_source() {
+    let f = fixture("before-open");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    let opened = std::cell::Cell::new(false);
+    let mut other = SessionState::default();
+    other.bind_role_ids(55, 55);
+    let r = recheck_at_operation_with::<redb::ReadTransaction, redb::WriteTransaction>(
+        || {
+            opened.set(true);
+            Err(())
+        },
+        None,
+        &premise,
+        &other,
+        &test_ctx(),
+    );
+    assert_eq!(code(r), "34000");
+    assert!(!opened.get(), "the read source must not be opened");
+    let r = recheck_at_operation_with::<redb::ReadTransaction, redb::WriteTransaction>(
+        || Err(()),
+        None,
+        &premise,
+        &s,
+        &test_ctx(),
+    );
+    assert_eq!(code(r), "55000");
+}
+
+/// ビュー本文由来の名前候補（CTE・`EXTRACT`・`IS DISTINCT FROM`・表関数）が `Missing` として宣言を誤拒否しないか。
+#[test]
+fn view_body_candidates_do_not_reject_the_declaration() {
+    let f = fixture("view-body-candidates");
+    let s = session();
+    let bodies = [
+        ("vc", "WITH c AS (SELECT * FROM t) SELECT * FROM c"),
+        ("vd", "SELECT * FROM t WHERE 1 IS DISTINCT FROM 2"),
+        ("ve", "SELECT EXTRACT(YEAR FROM now()) AS y FROM t"),
+        ("vf", "SELECT * FROM t, generate_series(1, 2)"),
+    ];
+    for (name, body) in bodies {
+        match f.storage.create_view(name, "t", body) {
+            Err(e) => eprintln!("view shape not accepted for {name}: {e:?}"),
+            Ok(()) => {
+                grant(&f.storage, TENANT, name, PRIV_SELECT);
+                let r = capture_premise_in_txn(
+                    &begin_read(&f.storage),
+                    &test_ctx(),
+                    &s,
+                    vec![name.to_string()],
+                    GateRecord::from_parts(
+                        Want::all(name, PRIV_SELECT),
+                        Vec::new(),
+                        vec![name.to_string()],
+                    ),
+                );
+                assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
+            }
+        }
+    }
 }

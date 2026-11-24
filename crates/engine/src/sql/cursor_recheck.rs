@@ -2,7 +2,7 @@
 //! （ADR `docs/design/sql-cursor-with-hold.md` D4「権限・定義・可視性の再検査」と「照合の基準」・Issue #3573）。
 //!
 //! 役割: 宣言時の前提（参照先の定義の指紋・権限の要求・可視性の指紋・読み手のロール）を [`HeldCursorPremise`] に記録し、
-//! `FETCH`／`MOVE`／Describe／中断 portal の再開のたびに「定義 → 切替先ロール → 権限 → 可視性」の順で照合し直す。
+//! `FETCH`／`MOVE`／Describe／中断 portal の再開のたびに「ロール・コンテキスト → 定義 → 切替先ロール → 権限 → 可視性」の順で照合し直す。
 //! 全段は入口で開いた読み取り源 `src` を引数で受け取り、段の内側では読み取り Tx を開かない。段ごとに別の読み取りを
 //! 使うと、ビューの定義を狭める置換と `SELECT` の付与が同じ commit で確定したとき、定義の照合は commit 前、ACL の判定は
 //! commit 後を読み、どの確定状態でも許されなかった組で照合が通って保持行を返してしまう（P0）。
@@ -111,6 +111,9 @@ pub(crate) struct HeldCursorPremise {
     /// 宣言時の行可視性のコンテキスト（テナントと許可可視性）。操作時のコンテキストと完全一致するときだけ再検査へ進む
     /// （許可可視性が `Private` を含む宣言から `Public` のみへ狭まったセッションが、宣言時の行を読み続けない）。
     ctx: PolicyContext,
+    /// 宣言時に権限ゲートが ACL を引く主体だったか（`Principal::needs_acl_lookup`）。操作時と違えば `RoleMismatch`
+    /// （所有者相当・未束縛だった宣言を、権限を引く主体で再検査して要求の欠けた記録で通さない）。
+    needs_acl: bool,
     session_role_id: Option<u64>,
     current_role_id: Option<u64>,
     /// 内側 SELECT が名指しした relation（ビューは展開前の名前）。定義の指紋の起点。
@@ -361,7 +364,7 @@ fn encode_select_visibility(def: &crate::catalog::policy::PolicyDef) -> Vec<u8> 
 }
 
 /// 可視性の指紋を `src` で計算する。宣言時（[`capture_premise_in_txn`]）と再検査（[`recheck_in_txn`]）が共有する
-/// 唯一の計算点。判定は `policy_applicability::decide` を通し、所有者の扱いは暫定で常に非所有者（`policies_apply` と同じ）。
+/// 唯一の計算点。判定は `policy_applicability::decide` を通す。所有者は現在ロールから同じ読み取り源で引く（ロール未束縛は非所有者）。
 fn visibility_in_txn<R: ReadSource>(
     src: &R,
     tenant: &str,
@@ -440,24 +443,32 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     record: GateRecord,
 ) -> Result<HeldCursorPremise, SqlSurfaceError> {
     let tenant = ctx.tenant_id();
-    let (wants, tokens, parsed_relations) = record.into_parts();
-    // 実表を参照する束縛済みロール（権限ゲートが ACL を引く主体）では、起点の名前それぞれに権限の要求が記録されていること。
-    // 要求が欠けた記録は、`REVOKE` 後も再検査が空の要求で通ってしまう（fail-closed に拒否する）。
-    if Principal::from_session(session).needs_acl_lookup()
+    let needs_acl = Principal::from_session(session).needs_acl_lookup();
+    // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、起点と解析が確認した名前のそれぞれに `SELECT` の要求が
+    // 記録されていること。要求が欠けた記録は、`REVOKE` 後も再検査が空の要求で通ってしまう（fail-closed に拒否する）。
+    // ビューの展開先など、ゲートが評価した名前は `parsed_relations` に含まれるため、展開先にだけ要求を求めて誤拒否はしない。
+    if needs_acl
         && roots
             .iter()
-            .any(|r| !wants.iter().any(|w| w.relation == *r))
+            .map(String::as_str)
+            .chain(record.parsed_relations().iter().map(String::as_str))
+            .any(|n| !record.has_select_requirement(n))
     {
         return Err(SqlSurfaceError::Internal {
             detail: "cursor premise lacks a privilege requirement".to_string(),
         });
     }
+    // SCHEMA の USAGE の再検査の対象は、利用者が書いた名前（呼び出し元の起点と、ゲートが評価したトークン列から導いた名前）。
+    // ビューの展開先は含めない（展開先の USAGE は呼び出し時に要求されず、含めると宣言が通るのに最初の再検査が `42501` になる）。
+    let mut written = roots.clone();
+    written.extend(crate::sql::search_path::resolved_relation_ref_names(
+        record.tokens(),
+    ));
+    let schema_ids = schema_ids_of(&written);
+    let (wants, tokens, parsed_relations) = record.into_parts();
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
     read::recorded_relation_names(&wants)?;
     crate::sql::privilege_gate::columns::check_explicit_count(&wants)?;
-    // SCHEMA の USAGE は呼び出し元が渡した起点（利用者が書いた名前）だけから取る。以降に足す名前にはビューの展開先が
-    // 混じりうり、展開先の USAGE は呼び出し時に要求されない（宣言が通るのに最初の再検査が `42501` になるのを防ぐ）。
-    let schema_ids = schema_ids_of(&roots);
     // 起点は呼び出し元が渡した名前、解析が実在を確認した名前、権限の要求の名前のうち同じ読み取り源で実在が確認できたものの和に
     // する（ADR D4）。権限の再判定が見る relation の定義・可視性も同じ閉包で照合するため、要求に現れる名前が閉包から漏れない。
     // トークン走査由来の名前候補は構文語・別名の誤分類がありうるので、権限ゲート（`evaluate_in_txn`）と同じく、解析が実在を
@@ -488,7 +499,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
         if absent.contains(name) {
             continue;
         }
-        // 実在は、後段の定義の指紋と同じ根拠（同一性が `Missing` でない）で判定する。
+        // 実在は、権限ゲートの ACL 照会と同じ根拠（表・ビュー・matview のいずれかとして登録済み）で判定する。
         // 定義の複製は予算つきの指紋取得に集約するため、ここでは存在だけを引く。
         if !relation_exists_in_txn(src, name).map_err(lookup_error)? {
             absent.insert(name.to_string());
@@ -515,6 +526,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     let mut premise = HeldCursorPremise {
         tenant: tenant.to_string(),
         ctx: ctx.clone(),
+        needs_acl,
         session_role_id: session.session_role_id(),
         current_role_id: session.current_role_id(),
         roots,
@@ -542,6 +554,7 @@ pub(crate) fn check_caller(
     if session.session_role_id() != premise.session_role_id
         || session.current_role_id() != premise.current_role_id
         || *ctx != premise.ctx
+        || Principal::from_session(session).needs_acl_lookup() != premise.needs_acl
     {
         return Err(HeldCursorInvalidated::RoleMismatch);
     }
@@ -573,20 +586,6 @@ fn recheck_definitions_in_txn<R: ReadSource>(
     }
     let used_bytes = fingerprint_bytes(&now);
     Ok((now, used_bytes))
-}
-
-/// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
-/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、ロールの照合（[`check_caller`]。`34000`） → 定義 → 切替先ロール → 権限 → 可視性。
-pub(crate) fn recheck_in_txn<R: ReadSource>(
-    src: &R,
-    premise: &HeldCursorPremise,
-    session: &SessionState,
-    ctx: &PolicyContext,
-) -> Result<(), HeldCursorInvalidated> {
-    check_caller(premise, session, ctx)?;
-    let defs = recheck_definitions_in_txn(src, premise, session, ctx)?;
-    recheck_privileges_in_txn(src, premise, session)?;
-    recheck_visibility_in_txn(src, premise, session, defs)
 }
 
 /// 再検査の権限の段（ADR D4 の 1b〜3: ロール実在 → 切替先ロール → SCHEMA の USAGE → 記録した要求の権限）。
@@ -679,10 +678,50 @@ fn recheck_visibility_in_txn<R: ReadSource>(
     Ok(())
 }
 
-/// 操作ごとの入口。確定済みカタログの読み取り Tx を **入口で 1 回だけ** 開いて [`recheck_in_txn`] へ渡す。
-/// 呼び出し元の Tx が未 commit の変更を持つ（`own_txn` が `Some`）場合は、同じコアをその Tx の見え方でもう 1 回通し、
-/// 両方が通るときだけ `Ok` にする（厳しい側。両方失敗なら確定済み側の誤りを返すが、どちらかが定義変更なら `55000` を優先する）。読み取り Tx を開けなければ
-/// 「変化なし」に倒さず `55000` で閉じる。
+/// 再検査の段の並べ方（唯一の実装。[`recheck_in_txn`] と [`recheck_at_operation`] が共有する）。判定順は ADR D4 のとおり、
+/// ロールの照合（[`check_caller`]。`34000`） → 定義 → 切替先ロール → 権限 → 可視性。段ごとに確定済み側 `committed` →
+/// 呼び出し元の Tx 側 `own` の順に通し、前の段が両方通ってから次の段へ進む。どちらかの定義変更（`55000`）はどちらかの権限失効
+/// （`42501`）より先に、どちらかの権限失効は可視性の差（`55000`）より先に返る。各段の読み取り源は 1 つのまま（段の内側で
+/// 読み取り Tx を開かない）。同じ段で両方失敗なら確定済み側の誤りを返す。
+fn recheck_stages<A: ReadSource, B: ReadSource>(
+    committed: &A,
+    own: Option<&B>,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+    ctx: &PolicyContext,
+) -> Result<(), HeldCursorInvalidated> {
+    let committed_defs = recheck_definitions_in_txn(committed, premise, session, ctx)?;
+    let own_defs = match own {
+        Some(w) => Some(recheck_definitions_in_txn(w, premise, session, ctx)?),
+        None => None,
+    };
+    recheck_privileges_in_txn(committed, premise, session)?;
+    if let Some(w) = own {
+        recheck_privileges_in_txn(w, premise, session)?;
+    }
+    recheck_visibility_in_txn(committed, premise, session, committed_defs)?;
+    match (own, own_defs) {
+        (Some(w), Some(defs)) => recheck_visibility_in_txn(w, premise, session, defs),
+        _ => Ok(()),
+    }
+}
+
+/// 読み取り源 1 つに対する再検査（単体テストと、呼び出し元の Tx を持たない呼び出し用）。読み取り源は `src` の 1 つだけで、
+/// `&Storage`・`&EngineCore` を取らない。ロールの照合を先頭で行う。
+pub(crate) fn recheck_in_txn<R: ReadSource>(
+    src: &R,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+    ctx: &PolicyContext,
+) -> Result<(), HeldCursorInvalidated> {
+    check_caller(premise, session, ctx)?;
+    recheck_stages::<R, R>(src, None, premise, session, ctx)
+}
+
+/// 操作ごとの入口。確定済みカタログの読み取り Tx を **入口で 1 回だけ** 開いて [`recheck_stages`] へ渡す。
+/// 呼び出し元の Tx が未 commit の変更を持つ（`own_txn` が `Some`）場合は、同じ段をその Tx の見え方でも通し、
+/// 両方が通るときだけ `Ok` にする（厳しい側）。読み取り Tx を開けなければ「変化なし」に倒さず `55000` で閉じる。
+/// ロールの照合は読み取り Tx の開設より前に行う。
 pub(crate) fn recheck_at_operation(
     storage: &Storage,
     own_txn: Option<&redb::WriteTransaction>,
@@ -691,31 +730,27 @@ pub(crate) fn recheck_at_operation(
     ctx: &PolicyContext,
 ) -> Result<(), HeldCursorInvalidated> {
     use redb::ReadableDatabase;
-    // ロールの照合は読み取り Tx の開設より前に行う（別ロールの操作が、読み取りの失敗で `55000`（閉じる）になって
-    // カーソルの存在を知らせない）。
+    recheck_at_operation_with(
+        || storage.db().begin_read().map_err(|_| ()),
+        own_txn,
+        premise,
+        session,
+        ctx,
+    )
+}
+
+/// [`recheck_at_operation`] の本体。確定済みの読み取り源の開設 `open` を引数に取り、ロールの照合が開設より前であること
+/// （別ロールの操作が、読み取りの失敗で `55000` になってカーソルの存在を知らせない）を単体テストで固定できるようにする。
+fn recheck_at_operation_with<A: ReadSource, B: ReadSource>(
+    open: impl FnOnce() -> Result<A, ()>,
+    own_txn: Option<&B>,
+    premise: &HeldCursorPremise,
+    session: &SessionState,
+    ctx: &PolicyContext,
+) -> Result<(), HeldCursorInvalidated> {
     check_caller(premise, session, ctx)?;
-    let rt = storage
-        .db()
-        .begin_read()
-        .map_err(|_| HeldCursorInvalidated::PremiseChanged)?;
-    // ADR D4 の判定順を両読み取り源にまたがって保つ。段ごとに確定済み側 → 呼び出し元の Tx 側の順に通し、前の段が
-    // 両方通ってから次の段へ進む（定義 → 権限 → 可視性）。どちらかの定義変更（`55000`）はどちらかの権限失効（`42501`）より
-    // 先に、どちらかの権限失効は可視性の差（`55000`）より先に返る。各段の読み取り源は 1 つのまま。同じ段で両方失敗なら
-    // 確定済み側の誤りを返す。
-    let committed_defs = recheck_definitions_in_txn(&rt, premise, session, ctx)?;
-    let own_defs = match own_txn {
-        Some(w) => Some(recheck_definitions_in_txn(w, premise, session, ctx)?),
-        None => None,
-    };
-    recheck_privileges_in_txn(&rt, premise, session)?;
-    if let Some(w) = own_txn {
-        recheck_privileges_in_txn(w, premise, session)?;
-    }
-    recheck_visibility_in_txn(&rt, premise, session, committed_defs)?;
-    match (own_txn, own_defs) {
-        (Some(w), Some(defs)) => recheck_visibility_in_txn(w, premise, session, defs),
-        _ => Ok(()),
-    }
+    let committed = open().map_err(|_| HeldCursorInvalidated::PremiseChanged)?;
+    recheck_stages(&committed, own_txn, premise, session, ctx)
 }
 
 #[cfg(test)]

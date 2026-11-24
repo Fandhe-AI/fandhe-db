@@ -280,7 +280,7 @@ pub(crate) fn require_read_privileges_resolved(
 /// ADR D4 の「宣言時に権限ゲートへ渡した要求を記録して再評価する」の入力）。要求（`wants`）・名前解決済みのトークン列・
 /// 解析が実在を確認した relation 名の 3 点を 1 つにまとめ、`capture_premise_in_txn` が独立した引数の欠落（実表を参照するのに
 /// 要求が空のまま受理される）を作れないようにする。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct GateRecord {
     wants: Vec<Want>,
     tokens: Vec<Token>,
@@ -290,7 +290,9 @@ pub(crate) struct GateRecord {
 // 結線は #3340（`DECLARE` が権限ゲートの直後に記録を作る）。それまでは単体テストだけが呼ぶ。
 #[cfg_attr(not(test), allow(dead_code))]
 impl GateRecord {
-    /// 3 点から記録を作る。権限ゲートが評価した値をそのまま渡すこと（`record_read_requirements` が通常の入口）。
+    /// 3 点から記録を作る（単体テスト専用。本番の入口は [`record_read_requirements`] だけで、ゲートと同じ関数から要求を
+    /// 作る。無検査で記録を作れる口を本番に置かない）。
+    #[cfg(test)]
     pub(crate) fn from_parts(
         wants: Vec<Want>,
         tokens: Vec<Token>,
@@ -303,9 +305,27 @@ impl GateRecord {
         }
     }
 
-    /// 要求が名指しする relation 名（重複なし）。
+    /// 名前 `name` に `SELECT` 権限の要求が記録されているか（`bits` に `PRIV_SELECT` を含む要求があるか）。
+    pub(crate) fn has_select_requirement(&self, name: &str) -> bool {
+        self.wants
+            .iter()
+            .any(|w| w.relation == name && w.bits & PRIV_SELECT != 0)
+    }
+
+    /// 記録された要求が名指しする relation 名（重複あり）。
+    #[cfg(test)]
     pub(crate) fn wanted_relations(&self) -> impl Iterator<Item = &str> {
         self.wants.iter().map(|w| w.relation.as_str())
+    }
+
+    /// 解析が実在を確認した relation 名。
+    pub(crate) fn parsed_relations(&self) -> &[String] {
+        &self.parsed_relations
+    }
+
+    /// 名前解決済みのトークン列。
+    pub(crate) fn tokens(&self) -> &[Token] {
+        &self.tokens
     }
 
     /// 記録を 3 点へ分解する。
@@ -324,11 +344,11 @@ pub(crate) fn record_read_requirements(
     parsed_relations: &[String],
 ) -> GateRecord {
     let names = gate_relation_names(resolved_tokens, parsed_relations);
-    GateRecord::from_parts(
-        read_wants(requirement, &names),
-        resolved_tokens.to_vec(),
-        parsed_relations.to_vec(),
-    )
+    GateRecord {
+        wants: read_wants(requirement, &names),
+        tokens: resolved_tokens.to_vec(),
+        parsed_relations: parsed_relations.to_vec(),
+    }
 }
 
 /// 読み取りの要求を relation ごとの [`Want`] へ展開する。
