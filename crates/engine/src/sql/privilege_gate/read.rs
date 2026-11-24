@@ -276,6 +276,61 @@ pub(crate) fn require_read_privileges_resolved(
     )
 }
 
+/// 権限ゲートが評価した読み取りの要求の記録（持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す専用の型。
+/// ADR D4 の「宣言時に権限ゲートへ渡した要求を記録して再評価する」の入力）。要求（`wants`）・名前解決済みのトークン列・
+/// 解析が実在を確認した relation 名の 3 点を 1 つにまとめ、`capture_premise_in_txn` が独立した引数の欠落（実表を参照するのに
+/// 要求が空のまま受理される）を作れないようにする。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GateRecord {
+    wants: Vec<Want>,
+    tokens: Vec<Token>,
+    parsed_relations: Vec<String>,
+}
+
+// 結線は #3340（`DECLARE` が権限ゲートの直後に記録を作る）。それまでは単体テストだけが呼ぶ。
+#[cfg_attr(not(test), allow(dead_code))]
+impl GateRecord {
+    /// 3 点から記録を作る。権限ゲートが評価した値をそのまま渡すこと（`record_read_requirements` が通常の入口）。
+    pub(crate) fn from_parts(
+        wants: Vec<Want>,
+        tokens: Vec<Token>,
+        parsed_relations: Vec<String>,
+    ) -> Self {
+        Self {
+            wants,
+            tokens,
+            parsed_relations,
+        }
+    }
+
+    /// 要求が名指しする relation 名（重複なし）。
+    pub(crate) fn wanted_relations(&self) -> impl Iterator<Item = &str> {
+        self.wants.iter().map(|w| w.relation.as_str())
+    }
+
+    /// 記録を 3 点へ分解する。
+    pub(crate) fn into_parts(self) -> (Vec<Want>, Vec<Token>, Vec<String>) {
+        (self.wants, self.tokens, self.parsed_relations)
+    }
+}
+
+/// [`require_read_privileges_resolved`] が評価するのと同じ要求を、記録として返す（`DECLARE` が権限ゲートを通した直後に、
+/// 同じ `requirement`・名前解決済みトークン列・`parsed_relations` で呼ぶ）。要求を作る関数（`read_wants`・
+/// `gate_relation_names`）はゲートと共有し、第 2 の要求の組み立てを作らない。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn record_read_requirements(
+    resolved_tokens: &[Token],
+    requirement: ReadRequirement,
+    parsed_relations: &[String],
+) -> GateRecord {
+    let names = gate_relation_names(resolved_tokens, parsed_relations);
+    GateRecord::from_parts(
+        read_wants(requirement, &names),
+        resolved_tokens.to_vec(),
+        parsed_relations.to_vec(),
+    )
+}
+
 /// 読み取りの要求を relation ごとの [`Want`] へ展開する。
 fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
     let mut out = Vec::new();

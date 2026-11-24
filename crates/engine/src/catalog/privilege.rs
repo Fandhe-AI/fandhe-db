@@ -1085,7 +1085,7 @@ impl Storage {
 }
 
 /// `key` が表・ビュー・matview のいずれかとして登録済みか（索引・SEQUENCE は relation ではない）。
-fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
+pub(crate) fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
     for def in [
         super::CATALOG_TABLE,
         super::VIEWS_TABLE,

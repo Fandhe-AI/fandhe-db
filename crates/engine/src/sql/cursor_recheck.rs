@@ -33,7 +33,7 @@ use crate::catalog::policy::PolicyCommand;
 use crate::catalog::privilege::owner::is_owner_in_txn;
 use crate::catalog::privilege::PrivilegeObject;
 use crate::catalog::privilege::{
-    relation_definition_fingerprint_in_txn, relation_identity_in_txn, schema_privileges_in_txn,
+    relation_definition_fingerprint_in_txn, relation_exists_in_txn, schema_privileges_in_txn,
     RelationFingerprintEntry, RelationIdentity, MAX_IDENTITY_BYTES, MAX_IDENTITY_RELATIONS,
 };
 use crate::catalog::relation_revision::RELATION_REVISION_RETAINED_BYTES;
@@ -42,11 +42,13 @@ use crate::catalog::role::{
 };
 use crate::catalog::row_security::row_security_state_in_txn;
 use crate::catalog::CatalogError;
+use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::sql::lexer::Token;
 use crate::sql::mode::SessionState;
 use crate::sql::policy_applicability::{decide, PolicyActor, PolicyDecision};
 use crate::sql::privilege_gate::columns::Want;
+use crate::sql::privilege_gate::read::GateRecord;
 use crate::sql::privilege_gate::{read, Principal};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Storage;
@@ -106,6 +108,9 @@ struct VisibilityPrint {
 #[derive(Debug, Clone)]
 pub(crate) struct HeldCursorPremise {
     tenant: String,
+    /// 宣言時の行可視性のコンテキスト（テナントと許可可視性）。操作時のコンテキストと完全一致するときだけ再検査へ進む
+    /// （許可可視性が `Private` を含む宣言から `Public` のみへ狭まったセッションが、宣言時の行を読み続けない）。
+    ctx: PolicyContext,
     session_role_id: Option<u64>,
     current_role_id: Option<u64>,
     /// 内側 SELECT が名指しした relation（ビューは展開前の名前）。定義の指紋の起点。
@@ -213,7 +218,9 @@ fn want_bytes(w: &Want) -> usize {
 /// 記録の各フィールドの概算を合算する（飽和加算）。保持する `Vec`・`String` は確保容量（`capacity()`）で課金する
 /// （宣言時の入力を確保容量ごと保持するため、長さだけで数えると余剰容量の分だけ接続の予算を超えうる）。
 fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
-    let mut total = std::mem::size_of::<HeldCursorPremise>().saturating_add(p.tenant.capacity());
+    let mut total = std::mem::size_of::<HeldCursorPremise>()
+        .saturating_add(p.tenant.capacity())
+        .saturating_add(p.ctx.tenant_id().len());
     for v in [&p.roots, &p.parsed_relations] {
         for r in v {
             total = total.saturating_add(string_bytes(r));
@@ -427,13 +434,24 @@ fn visibility_in_txn<R: ReadSource>(
 /// 起点が解決できない（`Missing`）なら `55000`、保持量の上限超過は `54000`（`DECLARE` を失敗させる）。
 pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     src: &R,
-    tenant: &str,
+    ctx: &PolicyContext,
     session: &SessionState,
     roots: Vec<String>,
-    wants: Vec<Want>,
-    tokens: Vec<Token>,
-    parsed_relations: Vec<String>,
+    record: GateRecord,
 ) -> Result<HeldCursorPremise, SqlSurfaceError> {
+    let tenant = ctx.tenant_id();
+    let (wants, tokens, parsed_relations) = record.into_parts();
+    // 実表を参照する束縛済みロール（権限ゲートが ACL を引く主体）では、起点の名前それぞれに権限の要求が記録されていること。
+    // 要求が欠けた記録は、`REVOKE` 後も再検査が空の要求で通ってしまう（fail-closed に拒否する）。
+    if Principal::from_session(session).needs_acl_lookup()
+        && roots
+            .iter()
+            .any(|r| !wants.iter().any(|w| w.relation == *r))
+    {
+        return Err(SqlSurfaceError::Internal {
+            detail: "cursor premise lacks a privilege requirement".to_string(),
+        });
+    }
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
     read::recorded_relation_names(&wants)?;
     crate::sql::privilege_gate::columns::check_explicit_count(&wants)?;
@@ -471,10 +489,8 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
             continue;
         }
         // 実在は、後段の定義の指紋と同じ根拠（同一性が `Missing` でない）で判定する。
-        if matches!(
-            relation_identity_in_txn(src, name).map_err(lookup_error)?,
-            RelationIdentity::Missing
-        ) {
+        // 定義の複製は予算つきの指紋取得に集約するため、ここでは存在だけを引く。
+        if !relation_exists_in_txn(src, name).map_err(lookup_error)? {
             absent.insert(name.to_string());
             continue;
         }
@@ -498,6 +514,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     let visibility = visibility_in_txn(src, tenant, &actor, &fingerprint, used_bytes)?;
     let mut premise = HeldCursorPremise {
         tenant: tenant.to_string(),
+        ctx: ctx.clone(),
         session_role_id: session.session_role_id(),
         current_role_id: session.current_role_id(),
         roots,
@@ -513,15 +530,18 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     Ok(premise)
 }
 
-/// 宣言時のロールとの照合（ADR D4 の判定順の先頭）。宣言時と異なるロール（ログインロール・現在ロールのどちらか一方でも）は、
-/// 不在と同じ `34000` でカーソルを残し、読み取り Tx の開設・定義・権限の判定より先に返す（他のロールのカーソルの存在や
-/// 状態を、読み取りの失敗や `42501`・`55000` の応答差で漏らさない）。
-pub(crate) fn check_roles(
+/// 宣言時のロール・行可視性のコンテキストとの照合（ADR D4 の判定順の先頭）。宣言時と異なるロール（ログインロール・現在ロールの
+/// どちらか一方でも）や、宣言時と一致しない `PolicyContext`（別テナント・許可可視性の変化。狭まった場合を含む）は、不在と同じ
+/// `34000` でカーソルを残し、読み取り Tx の開設・定義・権限の判定より先に返す（他のコンテキストのカーソルの存在や状態を、
+/// 読み取りの失敗や `42501`・`55000` の応答差で漏らさない。宣言時の `premise.tenant` だけでカタログを照会する経路は残さない）。
+pub(crate) fn check_caller(
     premise: &HeldCursorPremise,
     session: &SessionState,
+    ctx: &PolicyContext,
 ) -> Result<(), HeldCursorInvalidated> {
     if session.session_role_id() != premise.session_role_id
         || session.current_role_id() != premise.current_role_id
+        || *ctx != premise.ctx
     {
         return Err(HeldCursorInvalidated::RoleMismatch);
     }
@@ -535,10 +555,11 @@ fn recheck_definitions_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
+    ctx: &PolicyContext,
 ) -> Result<(Vec<RelationFingerprintEntry>, usize), HeldCursorInvalidated> {
     use HeldCursorInvalidated::PremiseChanged;
     // 入口（`recheck_at_operation`）が済ませたロールの照合を、契約違反への防御としてもう一度行う。
-    check_roles(premise, session)?;
+    check_caller(premise, session, ctx)?;
     // 1. 記録した relation の解決と定義の照合。解決できなければ権限ゲートを呼ばず `55000`（`42P01`・`42501` にしない）。
     // 比較できなければ（上限超過・読み取り失敗）`55000`。版を含むので、同じ定義で作り直した relation も食い違う。
     let now =
@@ -555,14 +576,15 @@ fn recheck_definitions_in_txn<R: ReadSource>(
 }
 
 /// 再検査のコア。読み取り源は `src` の 1 つだけで、`&Storage`・`&EngineCore` を取らない（段の内側で読み取り Tx を
-/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、ロールの照合（[`check_roles`]。`34000`） → 定義 → 切替先ロール → 権限 → 可視性。
+/// 開けない構造。全段が同じ見え方で判定されることの保証）。判定順は ADR D4 のとおり、ロールの照合（[`check_caller`]。`34000`） → 定義 → 切替先ロール → 権限 → 可視性。
 pub(crate) fn recheck_in_txn<R: ReadSource>(
     src: &R,
     premise: &HeldCursorPremise,
     session: &SessionState,
+    ctx: &PolicyContext,
 ) -> Result<(), HeldCursorInvalidated> {
-    check_roles(premise, session)?;
-    let defs = recheck_definitions_in_txn(src, premise, session)?;
+    check_caller(premise, session, ctx)?;
+    let defs = recheck_definitions_in_txn(src, premise, session, ctx)?;
     recheck_privileges_in_txn(src, premise, session)?;
     recheck_visibility_in_txn(src, premise, session, defs)
 }
@@ -666,11 +688,12 @@ pub(crate) fn recheck_at_operation(
     own_txn: Option<&redb::WriteTransaction>,
     premise: &HeldCursorPremise,
     session: &SessionState,
+    ctx: &PolicyContext,
 ) -> Result<(), HeldCursorInvalidated> {
     use redb::ReadableDatabase;
     // ロールの照合は読み取り Tx の開設より前に行う（別ロールの操作が、読み取りの失敗で `55000`（閉じる）になって
     // カーソルの存在を知らせない）。
-    check_roles(premise, session)?;
+    check_caller(premise, session, ctx)?;
     let rt = storage
         .db()
         .begin_read()
@@ -679,9 +702,9 @@ pub(crate) fn recheck_at_operation(
     // 両方通ってから次の段へ進む（定義 → 権限 → 可視性）。どちらかの定義変更（`55000`）はどちらかの権限失効（`42501`）より
     // 先に、どちらかの権限失効は可視性の差（`55000`）より先に返る。各段の読み取り源は 1 つのまま。同じ段で両方失敗なら
     // 確定済み側の誤りを返す。
-    let committed_defs = recheck_definitions_in_txn(&rt, premise, session)?;
+    let committed_defs = recheck_definitions_in_txn(&rt, premise, session, ctx)?;
     let own_defs = match own_txn {
-        Some(w) => Some(recheck_definitions_in_txn(w, premise, session)?),
+        Some(w) => Some(recheck_definitions_in_txn(w, premise, session, ctx)?),
         None => None,
     };
     recheck_privileges_in_txn(&rt, premise, session)?;

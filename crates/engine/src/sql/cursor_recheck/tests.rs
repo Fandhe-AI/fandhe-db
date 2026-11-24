@@ -113,6 +113,11 @@ fn put_view(txn: &redb::WriteTransaction, body: &str) {
         .expect("put view");
 }
 
+/// 宣言・操作の両方で使う行可視性のコンテキスト（テナント `TENANT`、既定の許可可視性）。
+fn test_ctx() -> crate::policy::PolicyContext {
+    crate::policy::PolicyContext::new(TENANT).expect("ctx")
+}
+
 fn session() -> SessionState {
     let mut s = SessionState::default();
     s.bind_role_ids(ROLE, ROLE);
@@ -127,12 +132,14 @@ fn begin_read(storage: &Storage) -> redb::ReadTransaction {
 fn capture_on<R: ReadSource>(src: &R, root: &str, session: &SessionState) -> HeldCursorPremise {
     capture_premise_in_txn(
         src,
-        TENANT,
+        &test_ctx(),
         session,
         vec![root.to_string()],
-        Want::all(root, PRIV_SELECT),
-        Vec::new(),
-        vec![root.to_string()],
+        GateRecord::from_parts(
+            Want::all(root, PRIV_SELECT),
+            Vec::new(),
+            vec![root.to_string()],
+        ),
     )
     .expect("capture")
 }
@@ -164,14 +171,17 @@ fn outcomes_are_fixed_per_committed_state_and_snapshot_is_stable() {
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     let rt0 = begin_read(&f.storage);
     let premise = capture_on(&rt0, "v", &s);
-    assert_eq!(code(recheck_in_txn(&rt0, &premise, &s)), "ok");
+    assert_eq!(code(recheck_in_txn(&rt0, &premise, &s, &test_ctx())), "ok");
 
     // S1: REVOKE の確定。
     grant(&f.storage, TENANT, "v", 0);
     let rt1 = begin_read(&f.storage);
-    assert_eq!(code(recheck_in_txn(&rt1, &premise, &s)), "42501");
+    assert_eq!(
+        code(recheck_in_txn(&rt1, &premise, &s, &test_ctx())),
+        "42501"
+    );
     // 古い読み取り源は変わらない。
-    assert_eq!(code(recheck_in_txn(&rt0, &premise, &s)), "ok");
+    assert_eq!(code(recheck_in_txn(&rt0, &premise, &s, &test_ctx())), "ok");
 
     // S2: 定義を狭める置換と GRANT を 1 つの commit で確定。
     let txn = f.storage.begin_write_txn().expect("begin write");
@@ -188,14 +198,26 @@ fn outcomes_are_fixed_per_committed_state_and_snapshot_is_stable() {
     .expect("grant");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     let rt2 = begin_read(&f.storage);
-    assert_eq!(code(recheck_in_txn(&rt2, &premise, &s)), "55000");
+    assert_eq!(
+        code(recheck_in_txn(&rt2, &premise, &s, &test_ctx())),
+        "55000"
+    );
     // rt1 を開いたまま S2 が確定した後も `42501` のまま。どれかの段が最新の確定状態を読むと、定義は S1（一致）、
     // ACL は S2（付与あり）の組になって `ok` に化ける。
-    assert_eq!(code(recheck_in_txn(&rt1, &premise, &s)), "42501");
+    assert_eq!(
+        code(recheck_in_txn(&rt1, &premise, &s, &test_ctx())),
+        "42501"
+    );
 
     // 入口は確定済みの最新を 1 つの読み取りで見る。
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -207,12 +229,24 @@ fn entry_reports_revoke_before_replace() {
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     grant(&f.storage, TENANT, "v", 0);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -228,17 +262,35 @@ fn caller_txn_uncommitted_view_must_also_pass() {
     // 確定済みは変わらず、呼び出し元の Tx だけがビューを狭める（未 commit）。
     let w = f.storage.begin_write_txn().expect("begin write");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     put_view(&w, "SELECT * FROM t WHERE 1 = 0");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
     // 確定済みの見え方だけなら通る（未 commit の変更は確定済み側に影響しない）。
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     drop(w);
@@ -259,11 +311,22 @@ fn caller_txn_uncommitted_view_must_also_pass() {
     .expect("regrant in writer");
     // writer 単独では成功し、確定済み側を飛ばすと失敗が見逃される構成であることを確かめる。
     assert_eq!(
-        code(recheck_in_txn::<redb::WriteTransaction>(&w, &premise, &s)),
+        code(recheck_in_txn::<redb::WriteTransaction>(
+            &w,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -278,12 +341,24 @@ fn caller_txn_definition_change_wins_over_committed_privilege_loss() {
     grant(&f.storage, TENANT, "v", 0);
     let w = f.storage.begin_write_txn().expect("begin write");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
     put_view(&w, "SELECT * FROM t WHERE 1 = 0");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -296,14 +371,26 @@ fn table_definition_change_is_premise_changed() {
     grant(&f.storage, TENANT, "t", PRIV_SELECT);
     let premise = capture_on(&begin_read(&f.storage), "t", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
         .alter_table_add_column("t", ColumnDef::new("extra", ColumnType::Text, true))
         .expect("alter table");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -346,12 +433,24 @@ fn schema_usage_revoke_is_privilege_lost() {
     set_usage(crate::catalog::privilege::PRIV_USAGE);
     let premise = capture_on(&begin_read(&f.storage), &key, &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     set_usage(0);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -366,7 +465,13 @@ fn dropped_relation_is_premise_changed_before_privilege() {
     let premise = capture_on(&begin_read(&f.storage), "t2", &s);
     f.storage.drop_table("t2").expect("drop");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -382,14 +487,26 @@ fn other_tenant_changes_do_not_affect_outcome() {
     grant(&f.storage, "other", "v", PRIV_SELECT);
     grant(&f.storage, "other", "v", 0);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     // 自テナントの取り消しの後は、他テナントの付与があっても通らない。
     grant(&f.storage, TENANT, "v", 0);
     grant(&f.storage, "other", "v", PRIV_SELECT);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -409,7 +526,13 @@ fn visibility_change_is_premise_changed() {
         )
         .expect("enable rls");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -424,7 +547,13 @@ fn row_security_toggle_is_premise_changed() {
     let mut off = session();
     off.set_row_security(false);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &off)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &off,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -461,12 +590,24 @@ fn switched_role_requires_set_membership_until_revoked() {
     set_membership(true);
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     set_membership(false);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -486,7 +627,13 @@ fn force_toggle_is_premise_changed() {
         )
         .expect("force rls");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -508,7 +655,13 @@ fn owner_change_is_premise_changed() {
     .expect("set owner");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -523,12 +676,14 @@ fn retained_bytes_counts_whole_record() {
     let small = capture_on(&rt, "t", &s);
     let big = capture_premise_in_txn(
         &rt,
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["t".to_string()],
-        Want::all("t", PRIV_SELECT),
-        (0..1000).map(|_| Token::Ident("x".repeat(100))).collect(),
-        vec!["t".to_string()],
+        GateRecord::from_parts(
+            Want::all("t", PRIV_SELECT),
+            (0..1000).map(|_| Token::Ident("x".repeat(100))).collect(),
+            vec!["t".to_string()],
+        ),
     )
     .expect("capture");
     assert!(small.retained_bytes() > 0);
@@ -549,12 +704,10 @@ fn retained_bytes_charges_spare_capacity() {
         tokens.push(Token::Ident(tok));
         capture_premise_in_txn(
             &rt,
-            TENANT,
+            &test_ctx(),
             &s,
             vec!["t".to_string()],
-            Want::all("t", PRIV_SELECT),
-            tokens,
-            vec!["t".to_string()],
+            GateRecord::from_parts(Want::all("t", PRIV_SELECT), tokens, vec!["t".to_string()]),
         )
         .expect("capture")
     };
@@ -608,7 +761,13 @@ fn all_policy_with_check_change_keeps_cursor() {
         })
         .expect("alter policy");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
 }
@@ -664,14 +823,26 @@ fn dropped_bound_role_is_privilege_lost() {
     );
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     let txn = f.storage.begin_write_txn().expect("begin write");
     crate::catalog::role::remove_role_in_txn(&txn, TENANT, "r_bound").expect("remove role");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -711,7 +882,13 @@ fn select_policy_using_change_is_premise_changed() {
         .expect("create policy");
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
@@ -722,7 +899,13 @@ fn select_policy_using_change_is_premise_changed() {
         })
         .expect("alter policy");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -768,14 +951,26 @@ fn matview_refresh_keeps_cursor() {
         .replace_materialized_view_entities("mv", &[], 10)
         .expect("refresh");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
         .clear_materialized_view_entities("mv")
         .expect("clear");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
 }
@@ -791,25 +986,35 @@ fn wants_and_parsed_relations_join_the_roots() {
     let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        wants,
-        Vec::new(),
-        vec!["v".to_string(), "t2".to_string()],
+        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string(), "t2".to_string()]),
     )
     .expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
     assert!(premise.fingerprint.iter().any(|e| e.name == "t2"));
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
         .alter_table_add_column("t2", ColumnDef::new("extra", ColumnType::Text, true))
         .expect("alter t2");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -826,7 +1031,13 @@ fn row_writes_keep_cursor() {
     let premise = capture_on(&begin_read(&f.storage), "v", &s);
     let ok = |label: &str| {
         assert_eq!(
-            code(recheck_at_operation(&f.storage, None, &premise, &s)),
+            code(recheck_at_operation(
+                &f.storage,
+                None,
+                &premise,
+                &s,
+                &test_ctx()
+            )),
             "ok",
             "{label}"
         );
@@ -898,7 +1109,13 @@ fn matview_refresh_with_rows_keeps_cursor() {
         )
         .expect("refresh with rows");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
 }
@@ -914,7 +1131,13 @@ fn nested_view_replacement_is_premise_changed() {
     grant(&f.storage, TENANT, "v2", PRIV_SELECT);
     let premise = capture_on(&begin_read(&f.storage), "v2", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
@@ -935,7 +1158,13 @@ fn nested_view_replacement_is_premise_changed() {
         )
         .expect("replace inner view");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -980,7 +1209,13 @@ fn view_over_materialized_view_redefinition_is_premise_changed() {
     grant(&f.storage, TENANT, "vm", PRIV_SELECT);
     let premise = capture_on(&begin_read(&f.storage), "vm", &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     // 依存ビューがあるので、いったんビューを外してから matview を別の定義で作り直し、同じ名前・同じ形のビューを張り直す。
@@ -991,7 +1226,13 @@ fn view_over_materialized_view_redefinition_is_premise_changed() {
         .expect("recreate mv");
     put_view_over_mv(&f.storage);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -1031,14 +1272,26 @@ fn schema_rooted_table_definition_change_is_premise_changed() {
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     let premise = capture_on(&begin_read(&f.storage), &key, &s);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     f.storage
         .alter_table_add_column(&key, ColumnDef::new("extra", ColumnType::Text, true))
         .expect("alter table in schema");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -1070,7 +1323,13 @@ fn caller_txn_privilege_loss_wins_over_committed_visibility_change() {
     )
     .expect("revoke in writer");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -1089,17 +1348,21 @@ fn unresolved_token_candidates_do_not_fail_the_declaration() {
     .concat();
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        wants,
-        Vec::new(),
-        vec!["v".to_string()],
+        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
     )
     .expect("declaration must pass");
     assert!(!premise.roots.iter().any(|r| r == "not_a_relation"));
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
 }
@@ -1117,7 +1380,13 @@ fn recreated_relation_with_same_definition_is_premise_changed() {
         .expect("recreate view with the same definition");
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -1132,12 +1401,10 @@ fn existing_want_only_candidate_joins_the_roots() {
     let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        wants,
-        Vec::new(),
-        vec!["v".to_string()],
+        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
     )
     .expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
@@ -1145,7 +1412,13 @@ fn existing_want_only_candidate_joins_the_roots() {
         .alter_table_add_column("t2", ColumnDef::new("extra", ColumnType::Text, true))
         .expect("alter t2");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "55000"
     );
 }
@@ -1175,17 +1448,25 @@ fn schema_usage_is_required_for_roots_only() {
     grant(&f.storage, TENANT, &key, PRIV_SELECT);
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        Want::all("v", PRIV_SELECT),
-        Vec::new(),
-        vec!["v".to_string(), key.clone()],
+        GateRecord::from_parts(
+            Want::all("v", PRIV_SELECT),
+            Vec::new(),
+            vec!["v".to_string(), key.clone()],
+        ),
     )
     .expect("capture");
     assert!(premise.schema_ids.is_empty());
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
 }
@@ -1201,17 +1482,35 @@ fn role_mismatch_is_34000_and_keeps_cursor() {
     let mut other = SessionState::default();
     other.bind_role_ids(99, 99);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &other)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &other,
+            &test_ctx()
+        )),
         "34000"
     );
     grant(&f.storage, TENANT, "v", 0);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &other)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &other,
+            &test_ctx()
+        )),
         "34000"
     );
     // 宣言したロール自身は権限の取り消しで閉じる。
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -1229,12 +1528,10 @@ fn absent_candidate_is_dropped_from_wants() {
     .concat();
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        wants,
-        Vec::new(),
-        vec!["v".to_string()],
+        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
     )
     .expect("capture");
     assert!(premise.wants.iter().all(|w| w.relation != "late_table"));
@@ -1245,13 +1542,25 @@ fn absent_candidate_is_dropped_from_wants() {
         ))
         .expect("create unrelated table with the same name");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "ok"
     );
     // 実在する要求（`v`）は引き続き再検査され、取り消しで `42501` になる。
     grant(&f.storage, TENANT, "v", 0);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &s)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
         "42501"
     );
 }
@@ -1267,24 +1576,28 @@ fn name_limit_applies_to_distinct_names() {
     let dup = |n: usize| vec!["v".to_string(); n];
     let premise = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        Want::all("v", PRIV_SELECT),
-        Vec::new(),
-        dup(MAX_IDENTITY_RELATIONS + 100),
+        GateRecord::from_parts(
+            Want::all("v", PRIV_SELECT),
+            Vec::new(),
+            dup(MAX_IDENTITY_RELATIONS + 100),
+        ),
     )
     .expect("duplicates are not counted twice");
     assert_eq!(premise.roots, vec!["v".to_string()]);
     // 入力の長さが上限の 2 倍を超えても、異なる名前が少なければ通る（同じ表を何度も参照する正当な文を拒否しない）。
     capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        Want::all("v", PRIV_SELECT),
-        Vec::new(),
-        dup(MAX_IDENTITY_RELATIONS * 2 + 1),
+        GateRecord::from_parts(
+            Want::all("v", PRIV_SELECT),
+            Vec::new(),
+            dup(MAX_IDENTITY_RELATIONS * 2 + 1),
+        ),
     )
     .expect("long input with few distinct names");
     // 異なる名前が上限を超えれば拒否する（`54000`）。
@@ -1293,12 +1606,10 @@ fn name_limit_applies_to_distinct_names() {
         .collect();
     let err = capture_premise_in_txn(
         &begin_read(&f.storage),
-        TENANT,
+        &test_ctx(),
         &s,
         vec!["v".to_string()],
-        Want::all("v", PRIV_SELECT),
-        Vec::new(),
-        many,
+        GateRecord::from_parts(Want::all("v", PRIV_SELECT), Vec::new(), many),
     )
     .expect_err("too many distinct names");
     assert_eq!(err.wire_code(), "54000");
@@ -1322,7 +1633,8 @@ fn role_mismatch_covers_set_role_reset_role_and_caller_txn() {
             &f.storage,
             None,
             &premise,
-            &other_current
+            &other_current,
+            &test_ctx()
         )),
         "34000"
     );
@@ -1330,15 +1642,142 @@ fn role_mismatch_covers_set_role_reset_role_and_caller_txn() {
     let mut reset = SessionState::default();
     reset.bind_role_ids(99, 99);
     assert_eq!(
-        code(recheck_at_operation(&f.storage, None, &premise, &reset)),
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &reset,
+            &test_ctx()
+        )),
         "34000"
     );
     // 呼び出し元の Tx がある経路でも、読み取り源を引く前に `34000`。
     let w = f.storage.begin_write_txn().expect("begin write");
     assert_eq!(
-        code(recheck_at_operation(&f.storage, Some(&w), &premise, &reset)),
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &reset,
+            &test_ctx()
+        )),
         "34000"
     );
     // 宣言時と同じロールの組なら、ロールの照合は通る。
-    assert!(check_roles(&premise, &declared).is_ok());
+    assert!(check_caller(&premise, &declared, &test_ctx()).is_ok());
+}
+
+/// 宣言時と異なる行可視性のコンテキスト（別テナント・許可可視性が狭まったもの）は、読み取り Tx を開く前に `34000` で拒否する
+/// （カーソルを残し、行は返さない）。宣言時の `premise.tenant` だけでカタログを照会して通る経路は無い。
+#[test]
+fn different_policy_context_is_rejected_before_reading() {
+    use crate::storage::Visibility;
+    let f = fixture("ctx-mismatch");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    // 宣言時: Public と Private を許可。
+    let wide = crate::policy::PolicyContext::with_visibilities(
+        TENANT,
+        [Visibility::Public, Visibility::Private],
+    )
+    .expect("wide ctx");
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &wide,
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(
+            Want::all("v", PRIV_SELECT),
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
+    )
+    .expect("capture");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s, &wide)),
+        "ok"
+    );
+    // Public のみへ狭まった。
+    let narrow = crate::policy::PolicyContext::with_visibilities(TENANT, [Visibility::Public])
+        .expect("narrow ctx");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage, None, &premise, &s, &narrow
+        )),
+        "34000"
+    );
+    // 別テナント。
+    let other = crate::policy::PolicyContext::with_visibilities(
+        "t-other",
+        [Visibility::Public, Visibility::Private],
+    )
+    .expect("other tenant ctx");
+    assert_eq!(
+        code(recheck_at_operation(&f.storage, None, &premise, &s, &other)),
+        "34000"
+    );
+    // 呼び出し元の Tx がある経路でも同じ。
+    let w = f.storage.begin_write_txn().expect("begin write");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            Some(&w),
+            &premise,
+            &s,
+            &narrow
+        )),
+        "34000"
+    );
+}
+
+/// 実表を参照する束縛済みロールでは、起点の名前に対する権限の要求が欠けた記録を宣言時に拒否する（`REVOKE` 後も空の要求で
+/// 再検査が通る経路を作らない）。要求のある記録は受理し、`REVOKE` で `42501` になる。
+#[test]
+fn declaration_without_requirement_for_a_root_is_rejected() {
+    let f = fixture("missing-wants");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let err = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+    )
+    .expect_err("empty requirements must be rejected");
+    assert_eq!(err.wire_code(), "XX000");
+    // 別の名前の要求だけでも、起点 `v` の要求が無ければ拒否する。
+    assert!(capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(
+            Want::all("t2", PRIV_SELECT),
+            Vec::new(),
+            vec!["v".to_string()]
+        ),
+    )
+    .is_err());
+    // 要求のある記録は受理され、取り消しで閉じる。
+    let premise = capture_on(&begin_read(&f.storage), "v", &s);
+    grant(&f.storage, TENANT, "v", 0);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "42501"
+    );
+}
+
+/// 権限ゲートの記録の入口 `record_read_requirements` は、ゲートと同じ要求（`read_wants`）を作る。
+#[test]
+fn gate_record_carries_the_gate_requirements() {
+    use crate::sql::privilege_gate::read::{record_read_requirements, ReadRequirement};
+    let rec = record_read_requirements(&[], ReadRequirement::Select, &["v".to_string()]);
+    assert_eq!(rec.wanted_relations().collect::<Vec<_>>(), vec!["v"]);
 }

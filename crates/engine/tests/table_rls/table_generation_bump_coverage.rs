@@ -635,13 +635,13 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。
     ("sql/cursor_recheck/tests.rs", 69),
     ("sql/cursor_recheck/tests.rs", 93),
-    ("sql/cursor_recheck/tests.rs", 189),
-    ("sql/cursor_recheck/tests.rs", 344),
-    ("sql/cursor_recheck/tests.rs", 459),
-    ("sql/cursor_recheck/tests.rs", 509),
-    ("sql/cursor_recheck/tests.rs", 672),
-    ("sql/cursor_recheck/tests.rs", 960),
-    ("sql/cursor_recheck/tests.rs", 1031),
+    ("sql/cursor_recheck/tests.rs", 199),
+    ("sql/cursor_recheck/tests.rs", 431),
+    ("sql/cursor_recheck/tests.rs", 588),
+    ("sql/cursor_recheck/tests.rs", 656),
+    ("sql/cursor_recheck/tests.rs", 837),
+    ("sql/cursor_recheck/tests.rs", 1189),
+    ("sql/cursor_recheck/tests.rs", 1272),
     // Issue #3316（SQL-80）: ロール・メンバーシップ・既定権限・関数削除の書き込み本体を `Storage::run_catalog_write`
     // （単独 commit と明示 Tx の共有 write txn への相乗りの共通入口）へ移した。commit するのは本体が `target` なしで
     // 呼ばれた autocommit のときだけで、本体がロール・メンバーシップ・既定権限・関数カタログの専用表だけを書く
