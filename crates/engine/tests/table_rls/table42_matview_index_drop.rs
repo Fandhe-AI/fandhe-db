@@ -101,10 +101,8 @@ fn open_storage(label: &str) -> (Storage, std::path::PathBuf, CleanupGuard) {
     (storage, path, guard)
 }
 
-/// 実体化対象。実体化は実行者が対象のすべての文脈を包含する場合に限る（#3629）ため、alice の
-/// 許可可視性違いの 2 文脈（Public+Private・Public のみ）を注入する。
 fn all_contexts() -> Vec<PolicyContext> {
-    vec![ctx("alice"), public_only_ctx("alice")]
+    vec![ctx("alice"), ctx("bob"), ctx("carol")]
 }
 
 fn open_core(label: &str) -> (EngineCore, std::path::PathBuf, CleanupGuard) {
@@ -169,17 +167,13 @@ fn rows_of(result: &QueryResult) -> Vec<String> {
         .collect()
 }
 
-/// 注入した各文脈で matview の読み取りと本文の直接実行の結果が一致する。
+/// 各テナントで matview の読み取りと本文の直接実行の結果が一致する。
 fn assert_matches_direct(core: &EngineCore, mv_sql: &str, direct_sql: &str) {
-    for (label, context) in [
-        ("alice", ctx("alice")),
-        ("alice-public-only", public_only_ctx("alice")),
-    ] {
-        let via_mv =
-            query_with(core, &context, mv_sql).unwrap_or_else(|e| panic!("{mv_sql}: {e:?}"));
-        let direct = query_with(core, &context, direct_sql)
-            .unwrap_or_else(|e| panic!("{direct_sql}: {e:?}"));
-        assert_eq!(rows_of(&via_mv), rows_of(&direct), "context {label}");
+    for tenant in ["alice", "bob", "carol"] {
+        let via_mv = query(core, tenant, mv_sql).unwrap_or_else(|e| panic!("{mv_sql}: {e:?}"));
+        let direct =
+            query(core, tenant, direct_sql).unwrap_or_else(|e| panic!("{direct_sql}: {e:?}"));
+        assert_eq!(rows_of(&via_mv), rows_of(&direct), "tenant {tenant}");
     }
 }
 
@@ -190,22 +184,24 @@ const READ_DIRECT: &str = "SELECT lang, body FROM docs ORDER BY body LIMIT 100";
 // --- 索引 -----------------------------------------------------------------------------
 
 #[test]
-fn index_creation_keeps_reads_identical_and_context_isolated() {
+fn index_creation_keeps_reads_identical_and_tenant_isolated() {
     let (core, _p, _g) = open_core("t42i-iso");
     ok(&core, MV_BODY);
     assert_matches_direct(&core, READ_MV, READ_DIRECT);
     ok(&core, "CREATE INDEX ix_body ON mv_b (body)");
     ok(&core, "CREATE UNIQUE INDEX ux_body ON mv_b (body)");
-    // 索引の作成後も、各文脈は自分の文脈の行だけを読む。
+    // 索引の作成後も、各テナントは自分の文脈の行だけを読む。
     assert_matches_direct(&core, READ_MV, READ_DIRECT);
-    let public = query_with(&core, &public_only_ctx("alice"), READ_MV).unwrap();
-    let text = rows_of(&public).join("\n");
+    let bob = query(&core, "bob", READ_MV).unwrap();
+    let text = rows_of(&bob).join("\n");
+    assert!(text.contains("b2") && text.contains("b3"));
     assert!(!text.contains("a4"), "alice private leaked");
-    for leaked in ["b2", "b3", "c1"] {
-        assert!(!text.contains(leaked), "{leaked} leaked");
-    }
-    // 実体化対象外の文脈（別テナント・未注入）は索引があっても `55000`（実体は文脈キー完全一致）。
-    assert_eq!(read_code(&core, &ctx("bob"), READ_MV), "55000");
+    assert!(!text.contains("c1"), "carol private leaked");
+    // 実体化対象外の文脈は索引があっても `55000`（実体は文脈キー完全一致）。
+    assert_eq!(
+        read_code(&core, &public_only_ctx("alice"), READ_MV),
+        "55000"
+    );
     assert_eq!(read_code(&core, &ctx("dave"), READ_MV), "55000");
     // DROP INDEX で外せる。読み取りは不変。
     ok(&core, "DROP INDEX ux_body");
@@ -253,14 +249,14 @@ fn index_declaration_errors_follow_the_sql_contract() {
 }
 
 #[test]
-fn unique_index_is_checked_per_context_without_leaking() {
+fn unique_index_is_checked_per_tenant_context_without_leaking() {
     let (storage, _p, _g) = open_storage("t42i-unique");
-    // alice の完全な文脈（自分の private を含む）だけに body の重複を作る（Public のみの文脈では一意）。
-    insert_row(&storage, "alice", 9, "en", "a4", Visibility::Private);
+    // bob の文脈（public 1 + 自分の private）だけに body の重複を作る。
+    insert_row(&storage, "bob", 9, "en", "b2", Visibility::Private);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_materialization_contexts(all_contexts());
     ok(&core, MV_BODY);
-    // Public のみの文脈は一意だが、完全な文脈に重複があるため作成は拒否される。
+    // alice・carol の文脈は一意だが、bob の文脈に重複があるため作成は拒否される。
     let mut session = allowed_session();
     let e = core
         .execute_sql_in_session(
@@ -268,18 +264,19 @@ fn unique_index_is_checked_per_context_without_leaking() {
             &mut session,
             "CREATE UNIQUE INDEX ux_b ON mv_b (body)",
         )
-        .expect_err("duplicate in the full context");
+        .expect_err("duplicate in bob's context");
     assert_eq!(e.wire_code(), "23505");
     let msg = format!("{e} {e:?}");
-    for leaked in ["bob", "b2", "alice", "carol", "a4"] {
+    for leaked in ["bob", "b2", "alice", "carol"] {
         assert!(!msg.contains(leaked), "error leaks {leaked}: {msg}");
     }
     // カタログは不変: 同名の通常索引をそのまま作れる（宣言が残っていない）。
     ok(&core, "CREATE INDEX ux_b ON mv_b (body)");
     // 一意なキー（lang+body の組）なら全文脈で成立する。
     ok(&core, "CREATE UNIQUE INDEX ux_lb ON mv_b (lang, body)");
+    // 文脈をまたいだ同値は重複ではない（a1/b1 の lang は共有しても組は文脈内で別）。
     let alice = query(&core, "alice", READ_MV).unwrap();
-    assert_eq!(alice.rows.len(), 6);
+    assert_eq!(alice.rows.len(), 5);
 }
 
 // --- DROP ---------------------------------------------------------------------------

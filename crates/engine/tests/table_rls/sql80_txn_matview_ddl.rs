@@ -4,9 +4,9 @@
 //!
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、対象の DDL を共有 write txn へ積み、
 //! COMMIT で原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの
-//! 行が内容・件数・応答に現れないこと、実体化の対象に別テナントの文脈が含まれる `WITH DATA` の CREATE・
-//! REFRESH を走査の前に `42501` で拒否すること（#3629 の判断）、未対応の形が `0A000` で fail-closed になること
-//! （受け皿は #3533）も固定する。
+//! 行が内容・件数・応答に現れないこと、Tx 内で実体化の対象に別テナントの文脈が含まれる `WITH DATA` の CREATE・
+//! REFRESH を走査の前に `42501` で拒否すること（#3629 の判断。autocommit は main のまま成功し、扱いは #3632）、
+//! 未対応の形が `0A000` で fail-closed になること（受け皿は #3533）も固定する。
 //! `sql80_txn_object_ddl.rs`・`table42_refresh_materialized_view.rs` と同じ流儀。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -696,8 +696,8 @@ fn unsupported_shapes_are_rejected_without_a_trace() {
     assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
 }
 
-/// 対象の文脈に別テナントが含まれる `WITH DATA` の CREATE・REFRESH は、Tx 内でも走査・名前の判定・
-/// カタログ変更の前に固定文言の `42501` で拒否される（#3629 の判断。autocommit と同じ本体を共有する）。
+/// 対象の文脈に別テナントが含まれる Tx 内の `WITH DATA` の CREATE・REFRESH は、走査・名前の判定・
+/// カタログ変更の前に固定文言の `42501` で拒否される（#3629 の判断。共有の本体へ認可済みの文脈を渡す）。
 /// 他テナントの行数（上限超過）を変えても応答は変わらず、拒否後に旧実体・定義は変わらない。
 #[test]
 fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
@@ -733,8 +733,6 @@ fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
             assert!(!shown.contains(word), "{sql}: {shown}");
         }
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        // autocommit も同じ拒否になる。
-        assert_eq!(auto_code(&core, "alice", sql), "42501", "{sql}");
     }
     // 何も変わっていない: 定義は未実体化のまま、`fresh` は作られていない。
     assert_eq!(auto_code(&core, "alice", READ_MV), "55000");
@@ -750,6 +748,22 @@ fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
         "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
     );
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// autocommit は別テナントの文脈を含む注入集合でも main と同じく成功し、文脈ごとの実体を作る
+/// （#3629 の拒否は Tx 内だけ。autocommit の扱いは #3632 で決める）。
+#[test]
+fn autocommit_with_cross_tenant_contexts_is_unchanged() {
+    let (core, _g) = new_cross_tenant_core("s80-mv-auto-cross");
+    auto_ok(&core, "alice", MV_BODY);
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(texts(&core, tenant, READ_MV).len(), 1, "{tenant}");
+    }
+    assert_ne!(texts(&core, "alice", READ_MV), texts(&core, "bob", READ_MV));
+    auto_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(texts(&core, tenant, READ_MV).len(), 1, "{tenant}");
+    }
 }
 
 /// 拒否された REFRESH は旧実体を消さない（拒否は旧実体の消去より前）。
@@ -782,6 +796,53 @@ fn rejected_refresh_keeps_the_old_entity() {
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+}
+
+/// `sql` を確認回数 `fire_after` の後で期限切れにする Tx 内で実行し、応答の SQLSTATE（成功なら `ok`）を返す。
+/// 失敗した Tx は復帰不可で、最後に ROLLBACK する（痕跡が残らないことは呼び出し側が確かめる）。
+fn tx_expiring_after(core: &EngineCore, sql: &str, fire_after: u32) -> &'static str {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(core, &mut session, &mut txn);
+    let code = {
+        let _probe = engine::interrupt::install_fire_after_checks(fire_after);
+        tx(core, &mut session, &mut txn, sql)
+            .map(|_| "ok")
+            .unwrap_or_else(|e| e.wire_code())
+    };
+    if code != "ok" {
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{sql}");
+    }
+    tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+    code
+}
+
+/// 期限切れ（`57014`）は成功へ進まず、Tx は復帰不可になって痕跡を残さない（`WITH NO DATA` の CREATE・
+/// REFRESH と DROP を含む。SQL-71 のポインタ）。プローブは確認回数を数えず最初の確認で発火させる
+/// （評価ループを通らない `WITH NO DATA` と DROP では、本体の最後の確認がその確認になる）。
+#[test]
+fn expiry_inside_a_matview_ddl_transaction_never_succeeds_and_leaves_no_trace() {
+    let (core, _g) = new_core("s80-mv-expiry");
+    auto_ok(&core, "alice", MV_BODY);
+    let before = texts(&core, "alice", READ_MV);
+    let create = "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs";
+    let create_no_data = "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs WITH NO DATA";
+
+    for sql in [create, create_no_data] {
+        assert_eq!(tx_expiring_after(&core, sql, 0), "57014", "{sql}");
+        assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
+    }
+    for sql in [
+        "REFRESH MATERIALIZED VIEW mv",
+        "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+        "DROP MATERIALIZED VIEW mv",
+    ] {
+        assert_eq!(tx_expiring_after(&core, sql, 0), "57014", "{sql}");
+        assert_eq!(texts(&core, "alice", READ_MV), before, "{sql}");
+    }
+
+    assert_eq!(texts(&core, "alice", READ_MV), before);
+    assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
 }
 
 /// 実行者の許可可視性が対象の文脈より狭いなら、同一テナントでも Tx 内で拒否される（#3629）。

@@ -5,10 +5,8 @@
 //! `crates/engine/tests/table42_create_materialized_view.rs` が確定オラクルとして検証済みのため、
 //! 本ファイルは `wire_create_view.rs` と同じ流儀で次に徹する。
 //! - 実体化対象の文脈が認証構成（`UserStore::materialization_contexts`。`main.rs` が起動時に
-//!   1 回注入するのと同じ導出）から作られ、**作成していない同一テナントの別ユーザー**の接続でも
-//!   自分の文脈の実体を読めること
-//! - 認証構成に別テナントが含まれる（2 テナント以上）と、`WITH DATA` の `CREATE`・`REFRESH` は
-//!   実行者によらず `42501` で拒否される（#3629 の判断）。`WITH NO DATA` は影響しない
+//!   1 回注入するのと同じ導出）から作られ、**作成していない別テナント**の接続でも自分の文脈の
+//!   実体を読めること
 //! - `CommandComplete` タグ（`WITH DATA` は `SELECT <n>`、`n` は作成者自身の文脈の行数だけ。
 //!   `WITH NO DATA` は `CREATE MATERIALIZED VIEW`）
 //! - `55000`（未実体化）・`42809`（書き込み）の `ErrorResponse` SQLSTATE
@@ -39,35 +37,8 @@ fn allowed_store(users: &[(&str, &str, &str)], allowed: &[&str]) -> UserStore {
         .expect("allowed usernames must be known")
 }
 
-/// 同一テナント（`tenant-a`）の 2 ユーザー（alice は DDL 権限あり・bob は無し）のストアから、`main.rs`
-/// と同じ導出で実体化対象文脈を注入した core を作る。実体化は実行者が対象のすべての文脈を包含する
-/// 場合に限る（#3629）ため、`WITH DATA` が受理されるのは認証構成のテナントが 1 つのときだけ。
+/// 3 テナントのユーザーストアから、`main.rs` と同じ導出で実体化対象文脈を注入した core を作る。
 fn spawn(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
-    spawn_with(
-        label,
-        &[
-            ("alice", "tenant-a", "correct-horse"),
-            ("bob", "tenant-a", "battery-staple"),
-        ],
-    )
-}
-
-/// 3 テナントのユーザーストア。別テナントの文脈を含むため、`WITH DATA` の実体化は拒否される。
-fn spawn_cross_tenant(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
-    spawn_with(
-        label,
-        &[
-            ("alice", "tenant-a", "correct-horse"),
-            ("bob", "tenant-b", "battery-staple"),
-            ("carol", "tenant-c", "staple-battery"),
-        ],
-    )
-}
-
-fn spawn_with(
-    label: &str,
-    users: &[(&str, &str, &str)],
-) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -80,7 +51,14 @@ fn spawn_with(
             ],
         ))
         .expect("create table");
-    let store = allowed_store(users, &["alice"]);
+    let store = allowed_store(
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+        &["alice"],
+    );
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_materialization_contexts(store.materialization_contexts().expect("contexts"));
     let core = Arc::new(core);
@@ -134,10 +112,10 @@ fn read_ids(stream: &mut std::net::TcpStream, sql: &str) -> (Vec<String>, String
     }
 }
 
-/// 許可ユーザーが作成すると、タグは作成者自身の文脈の行数を運び、作成していない同一テナントの別ユーザー
-/// の接続でも同じ文脈の実体を読める。
+/// 許可ユーザーが作成すると、タグは作成者自身の文脈の行数だけを運び、作成していない別テナントの
+/// 接続でも自分の文脈の実体を読める（他テナントの行は混ざらない）。
 #[test]
-fn wire_with_data_tag_counts_the_creators_context_and_same_tenant_users_read_it() {
+fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_their_own() {
     let (addr, _guard) = spawn("wire-mv-with-data");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
@@ -149,61 +127,92 @@ fn wire_with_data_tag_counts_the_creators_context_and_same_tenant_users_read_it(
         &mut alice,
         "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
     );
-    // 同一テナントの 3 行が alice の文脈で見える。
-    assert_eq!(read_command_complete(&mut alice), "SELECT 3");
+    // alice の文脈で見える行は自分の 2 行だけ。bob の 1 行は合算されない。
+    assert_eq!(read_command_complete(&mut alice), "SELECT 2");
     read_ready_for_query(&mut alice);
 
     let (alice_ids, tag) = read_ids(&mut alice, "SELECT id FROM mv LIMIT 100");
     assert_eq!(
         (alice_ids, tag.as_str()),
-        (vec!["1".into(), "2".into(), "3".into()], "SELECT 3")
+        (vec!["1".into(), "2".into()], "SELECT 2")
     );
-    // bob は作成していないが、同じテナントの文脈の実体を読める。
+    // bob は作成していないが、認証構成から導出された文脈の実体を読める。
     let (bob_ids, tag) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
+    assert_eq!((bob_ids, tag.as_str()), (vec!["3".into()], "SELECT 1"));
+    // carol は行を持たないが実体化対象で、空の結果が読める（`55000` ではない）。
+    let mut carol = authenticate_to_ready_for_query(addr, "carol", "staple-battery");
+    let (carol_ids, tag) = read_ids(&mut carol, "SELECT id FROM mv LIMIT 100");
     assert_eq!(
-        (bob_ids, tag.as_str()),
-        (vec!["1".into(), "2".into(), "3".into()], "SELECT 3")
+        (carol_ids, tag.as_str()),
+        (Vec::<String>::new(), "SELECT 0")
     );
 }
 
-/// 認証構成に別テナントが含まれると、`WITH DATA` の CREATE・REFRESH は実行者によらず固定の `42501` で
-/// 拒否される（#3629 の判断）。応答に他テナントの存在・件数は含まれず、`WITH NO DATA` は受理される。
+/// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit の `WITH DATA` は従来どおり成功し、
+/// 明示 Tx 内の `WITH DATA` の CREATE・REFRESH だけが固定の `42501` で拒否される（#3629 の判断。
+/// autocommit の扱いは #3632 で決める）。拒否後は ROLLBACK でき、`WITH NO DATA` は Tx 内でも受理される。
 #[test]
-fn wire_cross_tenant_configuration_rejects_with_data_materialization() {
-    let (addr, _guard) = spawn_cross_tenant("wire-mv-cross");
+fn wire_cross_tenant_configuration_rejects_with_data_only_inside_a_transaction() {
+    let (addr, _guard) = spawn("wire-mv-tx-cross");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
-    let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
     insert(&mut alice, 1, "ja");
-    insert(&mut bob, 3, "ja");
 
-    for sql in [
-        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
-        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs WITH DATA",
-    ] {
-        send_simple_query(&mut alice, sql);
-        expect_error_response_with_sqlstate(&mut alice, "42501");
-        read_ready_for_query(&mut alice);
-    }
+    send_simple_query(&mut alice, "BEGIN");
+    assert_eq!(read_command_complete(&mut alice), "BEGIN");
+    read_ready_for_query(&mut alice);
     send_simple_query(
         &mut alice,
-        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs WITH NO DATA",
+        "CREATE MATERIALIZED VIEW mv_tx AS SELECT id FROM docs",
+    );
+    expect_error_response_with_sqlstate(&mut alice, "42501");
+    read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
+    read_ready_for_query(&mut alice);
+
+    // 何も作られていない。
+    send_simple_query(&mut alice, "SELECT id FROM mv_tx LIMIT 10");
+    expect_error_response_with_sqlstate(&mut alice, "42P01");
+    read_ready_for_query(&mut alice);
+
+    // `WITH NO DATA` は Tx 内でも受理され、Tx 内の REFRESH（`WITH DATA`）は 42501。
+    send_simple_query(&mut alice, "BEGIN");
+    assert_eq!(read_command_complete(&mut alice), "BEGIN");
+    read_ready_for_query(&mut alice);
+    send_simple_query(
+        &mut alice,
+        "CREATE MATERIALIZED VIEW mv_tx AS SELECT id FROM docs WITH NO DATA",
     );
     assert_eq!(
         read_command_complete(&mut alice),
         "CREATE MATERIALIZED VIEW"
     );
     read_ready_for_query(&mut alice);
-    for sql in [
-        "REFRESH MATERIALIZED VIEW mv",
-        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
-    ] {
-        send_simple_query(&mut alice, sql);
-        expect_error_response_with_sqlstate(&mut alice, "42501");
-        read_ready_for_query(&mut alice);
-    }
-    // 拒否のあとも未実体化のまま（`55000`）で、空の正常結果へは変換されない。
-    send_simple_query(&mut alice, "SELECT id FROM mv LIMIT 10");
-    expect_error_response_with_sqlstate(&mut alice, "55000");
+    send_simple_query(&mut alice, "COMMIT");
+    assert_eq!(read_command_complete(&mut alice), "COMMIT");
+    read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "BEGIN");
+    assert_eq!(read_command_complete(&mut alice), "BEGIN");
+    read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv_tx");
+    expect_error_response_with_sqlstate(&mut alice, "42501");
+    read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
+    read_ready_for_query(&mut alice);
+
+    // autocommit は複数テナントの構成でも成功する（main と同じ）。
+    send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv_tx");
+    assert_eq!(
+        read_command_complete(&mut alice),
+        "REFRESH MATERIALIZED VIEW"
+    );
+    read_ready_for_query(&mut alice);
+    send_simple_query(
+        &mut alice,
+        "CREATE MATERIALIZED VIEW mv_auto AS SELECT id FROM docs",
+    );
+    assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
 }
 
@@ -300,9 +309,9 @@ fn wire_extended_query_reads_a_materialized_view() {
 }
 
 /// REFRESH（Issue #1665）: タグは件数を持たない固定の `REFRESH MATERIALIZED VIEW`。REFRESH 後は
-/// 作成者でない同一テナントの別ユーザーの接続でも、更新後の文脈の実体を読める。
+/// 作成者でない別テナントの接続でも、更新後の自分の文脈の実体を読める。
 #[test]
-fn wire_refresh_tag_and_same_tenant_users_read_refreshed_rows() {
+fn wire_refresh_tag_and_other_tenants_read_refreshed_rows() {
     let (addr, _guard) = spawn("wire-mv-refresh");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
@@ -312,13 +321,13 @@ fn wire_refresh_tag_and_same_tenant_users_read_refreshed_rows() {
         &mut alice,
         "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
     );
-    assert_eq!(read_command_complete(&mut alice), "SELECT 2");
+    assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
 
     insert(&mut bob, 4, "en");
-    // REFRESH 前の bob は旧実体（2 行）。
+    // REFRESH 前の bob は旧実体（1 行）。
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
-    assert_eq!(bob_ids, vec!["1".to_string(), "3".to_string()]);
+    assert_eq!(bob_ids, vec!["3".to_string()]);
 
     // DDL 権限の無い bob は 42501。
     send_simple_query(&mut bob, "REFRESH MATERIALIZED VIEW mv");
@@ -333,13 +342,10 @@ fn wire_refresh_tag_and_same_tenant_users_read_refreshed_rows() {
     read_ready_for_query(&mut alice);
 
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
-    assert_eq!(
-        bob_ids,
-        vec!["1".to_string(), "3".to_string(), "4".to_string()]
-    );
+    assert_eq!(bob_ids, vec!["3".to_string(), "4".to_string()]);
 }
 
-/// `WITH NO DATA` の REFRESH 後は全ユーザーの読み取りが `55000`、続く REFRESH で再び読める。
+/// `WITH NO DATA` の REFRESH 後は全テナントの読み取りが `55000`、続く REFRESH で再び読める。
 #[test]
 fn wire_refresh_with_no_data_then_read_is_55000() {
     let (addr, _guard) = spawn("wire-mv-refresh-nodata");
@@ -371,7 +377,7 @@ fn wire_refresh_with_no_data_then_read_is_55000() {
 }
 
 /// `REFRESH ... CONCURRENTLY`（TABLE-42 (4)・Issue #1666）: 適格な UNIQUE 索引が無ければ `55000`、
-/// 作成後は固定タグ `REFRESH MATERIALIZED VIEW` で成功し、同一テナントの別ユーザーは更新後の実体を読める。
+/// 作成後は固定タグ `REFRESH MATERIALIZED VIEW` で成功し、他テナントは更新後の実体を読める。
 #[test]
 fn wire_refresh_concurrently_prereqs_and_tag() {
     let (addr, _guard) = spawn("wire-mv-refresh-conc");
@@ -404,10 +410,10 @@ fn wire_refresh_concurrently_prereqs_and_tag() {
 }
 
 /// matview への索引と `DROP MATERIALIZED VIEW`（TABLE-42 (5)・Issue #1667）の CommandComplete タグ・
-/// 権限ゲート・同一テナントの別ユーザーから見た削除。意味論は `crates/engine/tests/table42_matview_index_drop.rs`
+/// 権限ゲート・他テナント不可視。意味論は `crates/engine/tests/table42_matview_index_drop.rs`
 /// が確定オラクル。
 #[test]
-fn wire_index_and_drop_tags_permission_gate_and_other_users_see_the_drop() {
+fn wire_index_and_drop_tags_permission_gate_and_other_tenants_see_the_drop() {
     let (addr, _guard) = spawn("wire-mv-index-drop");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
@@ -418,7 +424,7 @@ fn wire_index_and_drop_tags_permission_gate_and_other_users_see_the_drop() {
         &mut alice,
         "CREATE MATERIALIZED VIEW mv AS SELECT id, lang FROM docs",
     );
-    assert_eq!(read_command_complete(&mut alice), "SELECT 2");
+    assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
 
     // 索引の作成タグ。DDL 権限の無い bob は存在の有無によらず 42501。
@@ -434,9 +440,9 @@ fn wire_index_and_drop_tags_permission_gate_and_other_users_see_the_drop() {
         expect_error_response_with_sqlstate(&mut bob, "42501");
         read_ready_for_query(&mut bob);
     }
-    // 索引があっても bob は同じ文脈の行を読む。
+    // 索引があっても bob は自分の文脈の行だけを読む。
     let (bob_ids, _) = read_ids(&mut bob, "SELECT id FROM mv LIMIT 100");
-    assert_eq!(bob_ids, vec!["1".to_string(), "2".to_string()]);
+    assert_eq!(bob_ids, vec!["2".to_string()]);
 
     // DROP のタグ。依存する表の RESTRICT 削除は 2BP01。
     send_simple_query(&mut alice, "DROP TABLE docs");

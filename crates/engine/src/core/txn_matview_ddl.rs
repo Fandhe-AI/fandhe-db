@@ -14,10 +14,12 @@
 //! （write txn 上）→ DDL の印 → 本体。本体が失敗した Tx は復帰不可になり（前の savepoint への `ROLLBACK TO`
 //! を除く）、REFRESH が先に消した旧実体や部分的な実体を COMMIT する経路は無い。
 //!
-//! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` を使い、
-//! 成功応答の行数は実行者自身の文脈だけ。`WITH DATA` の CREATE・REFRESH は、実行者が対象のすべての文脈を
-//! 包含する場合に限り受理し、そうでなければ writer の取得・走査より前に固定文言の `42501` で拒否する
-//! （#3629 の判断。他テナントの非公開行に依存する評価量が実行者の成否・期限超過に表れないようにする）。
+//! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` で解決し、
+//! 成功応答の行数は実行者自身の文脈だけ。Tx 内の `WITH DATA` の CREATE・REFRESH は、実行者が対象のすべての
+//! 文脈を包含する場合に限り受理し、そうでなければ writer の取得・走査より前に固定文言の `42501` で拒否する
+//! （`authorize_txn_matview_targets`。#3629 の判断。他テナントの非公開行に依存する評価量が実行者の成否・
+//! 期限超過に表れないようにする）。認可済みの文脈は `MatviewTargets::Authorized` として本体へ渡すため、
+//! Tx で検査を飛ばす経路は無い。autocommit の扱いは #3632 で決める（本 PR では main の挙動のまま）。
 //! 包含する範囲の同一テナントの文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
 //!
 //! 未対応の形（fail-closed の `0A000`。受け皿は #3533）:
@@ -81,10 +83,9 @@ impl EngineCore {
                     return Err(after_ddl_unsupported());
                 }
                 // 実体化の認可（#3629）は writer の取得・名前の存在確認より前（権限の無い主体へ対象の有無を
-                // 返さない）。`WITH NO DATA` は実体化しないため対象外。
-                if stmt.with_data() {
-                    self.materialization_contexts_for(ctx, stmt.name())?;
-                }
+                // 返さない）。`WITH NO DATA` は実体化しないため対象外。結果は本体へ渡す（再解決しない）。
+                let targets =
+                    self.authorize_txn_matview_targets(ctx, stmt.name(), stmt.with_data())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -110,7 +111,8 @@ impl EngineCore {
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
-                let outcome = self.create_materialized_view_body(write_txn, ctx, session, stmt)?;
+                let outcome =
+                    self.create_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::CreateMaterializedView(outcome))
             }
@@ -122,15 +124,15 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
-                // 実体化の認可（#3629）は writer の取得より前。
-                if stmt.with_data() {
-                    self.materialization_contexts_for(ctx, stmt.name())?;
-                }
+                // 実体化の認可（#3629）は writer の取得より前。結果は本体へ渡す（再解決しない）。
+                let targets =
+                    self.authorize_txn_matview_targets(ctx, stmt.name(), stmt.with_data())?;
                 txn.ensure_writer(ctx)?;
                 // 本体は先に旧実体を消すため、印は本体より前に立てる（失敗した Tx は COMMIT できない）。
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let outcome = self.refresh_materialized_view_body(write_txn, ctx, session, stmt)?;
+                let outcome =
+                    self.refresh_materialized_view_body(write_txn, ctx, session, stmt, targets)?;
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::RefreshMaterializedView(outcome))
             }

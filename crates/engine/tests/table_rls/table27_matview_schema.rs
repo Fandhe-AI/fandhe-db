@@ -754,8 +754,7 @@ fn matview_entities_stay_split_by_visibility_in_a_schema() {
 }
 
 /// D-c: 実体化の対象文脈に他テナントの文脈を注入しても、SCHEMA 配下の matview の実体は作成者の
-/// テナントの文脈にしか書かれない。`public` の matview は全文脈を実体化するため、別テナントの文脈を
-/// 含む注入集合では実行者が包含せず `42501` で拒否され、実体は 1 つも書かれない（#3629 の判断）。
+/// テナントの文脈にしか書かれない（`public` の matview は従来どおり全文脈）。
 #[test]
 fn schema_matview_entities_are_written_only_for_the_creator_tenant() {
     use redb::{ReadableDatabase, ReadableTable, TableDefinition};
@@ -786,14 +785,12 @@ fn schema_matview_entities_are_written_only_for_the_creator_tenant() {
             &mut s,
             "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t",
         );
-        let (code, shown) = err_as(
+        ok_as(
             &core,
             "alice",
             &mut s,
             "CREATE MATERIALIZED VIEW pmv AS SELECT id FROM t",
         );
-        assert_eq!(code, "42501");
-        assert!(!shown.contains("bob"), "rejection leaks a tenant: {shown}");
         ok_as(&core, "alice", &mut s, "REFRESH MATERIALIZED VIEW s.mv");
     }
     let db = redb::Database::open(&path).expect("reopen");
@@ -815,7 +812,7 @@ fn schema_matview_entities_are_written_only_for_the_creator_tenant() {
         "schema-scoped matview: creator tenant only"
     );
     assert_eq!(
-        public_entities, 0,
-        "a rejected public matview writes no entity for any context"
+        public_entities, 2,
+        "public matview keeps every injected context"
     );
 }

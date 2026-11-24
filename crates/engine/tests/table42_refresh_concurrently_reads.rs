@@ -2,7 +2,7 @@
 //! （TABLE-42 (4)・Issue #1666）。ポインタ: `docs/spec/04-behavior/data-model.md` の TABLE-42。
 //!
 //! feature `test-sync-points` 限定。REFRESH の commit 直前の同期点で更新スレッドを停止させ、
-//! その間に別文脈（Public のみの文脈）の読み取りが即座に旧実体を返す（ブロックも 55000 もない）ことを、
+//! その間に別テナントの読み取りが即座に旧実体を返す（ブロックも 55000 もない）ことを、
 //! sleep に依存せず `mpsc` で決定的に検証する。`table15_drop_table_concurrency.rs` の流儀に従う。
 #![cfg(feature = "test-sync-points")]
 
@@ -46,20 +46,7 @@ fn sql(core: &EngineCore, tenant: &str, text: &str) -> SqlOutcome {
 }
 
 fn bodies(core: &EngineCore, tenant: &str) -> Vec<String> {
-    bodies_in(core, &ctx(tenant))
-}
-
-/// Public のみの alice の文脈（実体化対象の 2 文脈のうち狭い側）で読む。
-fn public_bodies(core: &EngineCore) -> Vec<String> {
-    bodies_in(core, &PolicyContext::new("alice").expect("valid tenant"))
-}
-
-fn bodies_in(core: &EngineCore, context: &PolicyContext) -> Vec<String> {
-    let mut s = session();
-    let outcome = core
-        .execute_sql_in_session(context, &mut s, "SELECT body FROM mv LIMIT 100")
-        .unwrap_or_else(|e| panic!("read mv: {e:?}"));
-    match outcome {
+    match sql(core, tenant, "SELECT body FROM mv LIMIT 100") {
         SqlOutcome::Query(q) => {
             let mut v: Vec<String> = q
                 .rows
@@ -76,13 +63,13 @@ fn bodies_in(core: &EngineCore, context: &PolicyContext) -> Vec<String> {
     }
 }
 
-fn insert(storage: &Storage, tenant: &str, id: u64, body: &str, visibility: Visibility) {
+fn insert(storage: &Storage, tenant: &str, id: u64, body: &str) {
     engine::tenant::insert_typed_row(
         storage,
         "docs",
         &ctx(tenant),
         id,
-        visibility,
+        Visibility::Private,
         &[
             Value::Vector(vec![id as f32, 0.0]),
             Value::Text(body.to_string()),
@@ -106,8 +93,8 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
             ],
         ))
         .expect("create table");
-    insert(&storage, "alice", 1, "a1", Visibility::Private);
-    insert(&storage, "alice", 2, "p1", Visibility::Public);
+    insert(&storage, "alice", 1, "a1");
+    insert(&storage, "bob", 2, "b1");
 
     // hook は新しい同期点だけを扱い、他は素通しにする（評価側の読み取り同期点で止まらないため）。
     let (reached_tx, reached_rx) = mpsc::channel::<()>();
@@ -122,12 +109,7 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
     })));
     let core = Arc::new(
         EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-            // 実体化は実行者が対象のすべての文脈を包含する場合に限る（#3629）ため、alice の可視性違い
-            // の 2 文脈を注入する。
-            .with_materialization_contexts(vec![
-                ctx("alice"),
-                PolicyContext::new("alice").expect("valid tenant"),
-            ]),
+            .with_materialization_contexts(vec![ctx("alice"), ctx("bob")]),
     );
     sql(
         &core,
@@ -136,8 +118,8 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
     );
     sql(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
     let before_alice = bodies(&core, "alice");
-    let before_public = public_bodies(&core);
-    assert_eq!((before_alice.len(), before_public.len()), (2, 1));
+    let before_bob = bodies(&core, "bob");
+    assert_eq!((before_alice.len(), before_bob.len()), (1, 1));
     // 基表の変更（REFRESH 前は見えない）。
     sql(
         &core,
@@ -163,12 +145,12 @@ fn reads_during_refresh(refresh_sql: &str, label: &str) {
 
     // 更新が commit 直前で止まっている間も、読み取りは旧実体を即座に返す。
     assert_eq!(bodies(&core, "alice"), before_alice);
-    assert_eq!(public_bodies(&core), before_public);
+    assert_eq!(bodies(&core, "bob"), before_bob);
 
     resume_tx.send(()).expect("resume");
     worker.join().expect("join").expect("refresh ok");
     assert!(bodies(&core, "alice").contains(&"a-new".to_string()));
-    assert_eq!(public_bodies(&core), before_public);
+    assert_eq!(bodies(&core, "bob"), before_bob);
 }
 
 #[test]

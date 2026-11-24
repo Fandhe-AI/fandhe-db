@@ -41,6 +41,17 @@ use crate::sql::ddl::{
 use crate::sql::lexer::{Keyword, Token};
 use crate::sql::mode::SessionState;
 
+/// 共有の本体（`create_materialized_view_body`・`refresh_materialized_view_body`）へ渡す、実体化対象の
+/// 文脈の出所。autocommit と Tx で第 2 の実装を作らずに、Tx だけ認可済みの文脈を要求するための型。
+pub(super) enum MatviewTargets {
+    /// autocommit の包み（`execute_*_materialized_view`）が渡す。本体が `materialization_contexts_for` で
+    /// 従来どおり解決する（包含の検査なし。autocommit の扱いは #3632 で決める）。Tx の入口は使わない。
+    Autocommit,
+    /// Tx の入口（`core/txn_matview_ddl.rs`）が [`EngineCore::authorize_txn_matview_targets`] で解決・
+    /// 認可（#3629）した文脈。本体はこの値を再解決せずそのまま使うため、Tx で検査を飛ばせない。
+    Authorized(Vec<PolicyContext>),
+}
+
 /// 実行可能な本文 1 件と、その評価に渡す結果行数上限。
 struct EvalPlan {
     stmt: Statement,
@@ -53,8 +64,6 @@ impl EngineCore {
     /// 実体化の対象文脈を解決する（`CREATE`〔本 Issue〕と後続の `REFRESH`〔#1665〕が共有する）。
     /// 注入済みの集合があればそれを、無ければ作成/更新したセッションの文脈だけを返す。
     /// 文脈数が [`MAX_MATVIEW_CONTEXTS`] を超えたら `54000`（確保・評価の前に検査する）。
-    /// 実行者が対象のすべての文脈を包含しない（別テナント、または許可可視性が広い文脈がある）なら
-    /// `42501`（#3629。`WITH DATA` の `CREATE`・`REFRESH` が走査・書き込みの前に呼ぶ）。
     ///
     /// `matview_name` が SCHEMA 配下の内部キー（`#<id>.<name>`。Issue #3287）のときは、テナントの
     /// SCHEMA は自テナントの名前解決でしか到達できないため、作成・更新者と同じ `tenant_id` の文脈だけに
@@ -76,23 +85,36 @@ impl EngineCore {
             }
             None => vec![creator.clone()],
         };
-        let contexts: Vec<PolicyContext> = if matview_name.starts_with('#') {
-            contexts
+        if matview_name.starts_with('#') {
+            return Ok(contexts
                 .into_iter()
                 .filter(|c| c.tenant_id() == creator.tenant_id())
-                .collect()
-        } else {
-            contexts
-        };
-        // 実体化の認可（#3629 の判断。P0）: 対象のどの文脈についても、実行者がその文脈の見える行を
-        // すべて見られる場合に限る。満たさない実行者の文は、走査・実体化・カタログ変更の前に固定文言の
-        // `42501` で拒否する（他テナントの非公開行に依存する評価量・失敗が、実行者の文の成否・所要時間・
-        // 期限超過〔`57014`・`54000`〕に表れないようにする。fail-closed）。エラーに対象文脈の
-        // テナント・件数を含めない。判定は文脈の値だけで決まり、データには触れない。
-        if !contexts.iter().all(|c| creator.covers_all_visible_to(c)) {
-            return Err(SqlSurfaceError::InsufficientPrivilege);
+                .collect());
         }
         Ok(contexts)
+    }
+
+    /// 明示・暗黙 Tx の入口（`core/txn_matview_ddl.rs`）が、本体へ渡す実体化対象の文脈を解決して認可する
+    /// （#3629 の判断。P0。autocommit は対象外で、判断は #3632）。`WITH DATA` では、対象のどの文脈についても
+    /// 実行者がその文脈の見える行をすべて見られる（同一テナントで可視性が包含される）場合に限り受理し、
+    /// 満たさなければ固定文言の `42501` を返す。入口が writer の取得・名前の存在判定・カタログ読み取りより
+    /// 前に呼ぶため、他テナントの非公開行に依存する評価量・失敗が、実行者の文の成否・所要時間・期限超過
+    /// （`57014`・`54000`）に表れない（fail-closed）。エラーに対象文脈のテナント・件数を含めない。判定は
+    /// 文脈の値だけで決まり、データには触れない。`WITH NO DATA` は実体化しないため対象外（空の集合）。
+    pub(super) fn authorize_txn_matview_targets(
+        &self,
+        executor: &PolicyContext,
+        matview_name: &str,
+        with_data: bool,
+    ) -> Result<MatviewTargets, SqlSurfaceError> {
+        if !with_data {
+            return Ok(MatviewTargets::Authorized(Vec::new()));
+        }
+        let contexts = self.materialization_contexts_for(executor, matview_name)?;
+        if !contexts.iter().all(|c| executor.covers_all_visible_to(c)) {
+            return Err(SqlSurfaceError::InsufficientPrivilege);
+        }
+        Ok(MatviewTargets::Authorized(contexts))
     }
 
     /// 本文（格納形）を、文脈ごとに実行できる 1 つの読み取り文へ変える。1 文脈あたりの行数上限
@@ -157,10 +179,6 @@ impl EngineCore {
             populated: false,
             own_rows: None,
         };
-        // 実体化の認可は名前の存在判定より前に行う（権限の無い主体へ対象の有無を返さない。#3629）。
-        if stmt.with_data() {
-            self.materialization_contexts_for(creator, stmt.name())?;
-        }
         // 早期の名前衝突判定（高価な評価の前に抜ける）。最終判定は下の write txn が担う。
         let exists = self
             .storage
@@ -183,7 +201,13 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_matview_error)?;
-        let outcome = self.create_materialized_view_body(&write_txn, creator, session, stmt)?;
+        let outcome = self.create_materialized_view_body(
+            &write_txn,
+            creator,
+            session,
+            stmt,
+            MatviewTargets::Autocommit,
+        )?;
         if outcome.skipped {
             // 何も書いていない（`IF NOT EXISTS` の競合）。commit せず破棄する。
             return Ok(outcome);
@@ -207,18 +231,12 @@ impl EngineCore {
         creator: &PolicyContext,
         session: &SessionState,
         stmt: &ValidatedCreateMaterializedView,
+        targets: MatviewTargets,
     ) -> Result<CreateMaterializedViewOutcome, SqlSurfaceError> {
         let skipped = CreateMaterializedViewOutcome {
             skipped: true,
             populated: false,
             own_rows: None,
-        };
-        // 実体化の認可（#3629）。カタログの読み取り・本文の束縛・定義の登録より前に行い、結果は
-        // 後段の文脈ごとの評価で再利用する。`WITH NO DATA` は実体化しないため対象外。
-        let contexts = if stmt.with_data() {
-            Some(self.materialization_contexts_for(creator, stmt.name())?)
-        } else {
-            None
         };
         let columns = {
             let view_columns =
@@ -250,7 +268,13 @@ impl EngineCore {
             Err(CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => return Ok(skipped),
             Err(e) => return Err(map_create_matview_error(e)),
         }
-        if let Some(contexts) = contexts {
+        if stmt.with_data() {
+            let contexts = match targets {
+                MatviewTargets::Autocommit => {
+                    self.materialization_contexts_for(creator, stmt.name())?
+                }
+                MatviewTargets::Authorized(contexts) => contexts,
+            };
             let creator_key = ContextKey::from_context(creator);
             let mut seen: Vec<ContextKey> = Vec::new();
             for ctx in contexts {
@@ -300,8 +324,7 @@ impl EngineCore {
     /// `REFRESH MATERIALIZED VIEW` の実行本体（DDL 権限ゲートは呼び出し元が通過済み。
     /// TABLE-42 (1)(3)(4)・Issue #1665）。
     ///
-    /// 判定順: 実体化の認可（`WITH DATA` のみ。実行者が対象の全文脈を包含しなければ `42501`。#3629）
-    /// → 書き込みゲート → 定義のロード（無ければ `42P01`、表・ビュー・索引の名前なら
+    /// 判定順: 書き込みゲート → 定義のロード（無ければ `42P01`、表・ビュー・索引の名前なら
     /// `42809`）→ （`CONCURRENTLY` なら）未実体化 `0A000` → 適格な UNIQUE 索引なし `55000`
     /// → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
     /// → commit（1 回だけ）。評価の読み取り源と書き込みは同一 write txn で、読み手は MVCC
@@ -321,16 +344,18 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
     ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
-        // 実体化の認可は writer の取得・名前の存在判定より前に行う（#3629）。
-        if stmt.with_data() {
-            self.materialization_contexts_for(refresher, stmt.name())?;
-        }
         let write_txn = self
             .storage
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
-        let outcome = self.refresh_materialized_view_body(&write_txn, refresher, session, stmt)?;
+        let outcome = self.refresh_materialized_view_body(
+            &write_txn,
+            refresher,
+            session,
+            stmt,
+            MatviewTargets::Autocommit,
+        )?;
         // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
         // bump_table_generation_in_txn により済ませている（commit は唯一のこの 1 回）。
         #[cfg(feature = "test-sync-points")]
@@ -357,14 +382,8 @@ impl EngineCore {
         refresher: &PolicyContext,
         session: &SessionState,
         stmt: &ValidatedRefreshMaterializedView,
+        targets: MatviewTargets,
     ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
-        // 実体化の認可（#3629）。旧実体の消去・カタログの読み取り・本文の束縛より前に行い、結果は後段の
-        // 文脈ごとの評価で再利用する。`WITH NO DATA` は実体化しないため対象外。
-        let contexts = if stmt.with_data() {
-            Some(self.materialization_contexts_for(refresher, stmt.name())?)
-        } else {
-            None
-        };
         let def = match begin_streamed_refresh_in_txn(write_txn, stmt.name()) {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(name)) => {
@@ -423,10 +442,12 @@ impl EngineCore {
         let cap = plan.cap;
         self.check_matview_body_collations(write_txn, &plan.stmt)?;
 
-        // `WITH DATA` のときだけ先頭で解決済み（上の分岐で `WITH NO DATA` は戻っている）。
-        let contexts = contexts.ok_or_else(|| SqlSurfaceError::Internal {
-            detail: "internal error".to_string(),
-        })?;
+        let contexts = match targets {
+            MatviewTargets::Autocommit => {
+                self.materialization_contexts_for(refresher, &def.name)?
+            }
+            MatviewTargets::Authorized(contexts) => contexts,
+        };
         let refresher_key = ContextKey::from_context(refresher);
         let mut seen: Vec<ContextKey> = Vec::new();
         for ctx in contexts {
