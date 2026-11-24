@@ -604,7 +604,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   - 名前付き portal を `max_rows=1` で中断し、Sync を越えて保持したまま簡易クエリで `COMMIT` すると、その後の `FETCH` は `34000` で、
     未受信の行を返さない
   - 同じ Sync サイクルの中で `COMMIT` する場合（初回 Sync の前に名前付き portal を中断し、拡張クエリで `COMMIT` する）は、portal の破棄の
-    時点を固定しない（実装に従う）。`COMMIT` の後の最初の `FETCH`／`MOVE` は行を返さず、Sync の後に新しい `FETCH` を送ると `34000` になる
+    時点を固定しない（実装に従う）。`COMMIT` の後、Sync の前の `FETCH` は行を返さず、`MOVE` は成功タグ（`MOVE n`）を返さずにエラーになる（SQLSTATE は固定しない。優先順位は #3631）。Sync の後に新しい `FETCH` を送ると `34000` になる
   - `max_rows=0` で完了した portal の後に `COMMIT` した場合は、持ち越したカーソルの `FETCH` が続きの行を返す
   - 前の Tx で持ち越した個体を、後続 Tx の中の `FETCH` の portal に束縛して `max_rows=1` で中断し、保持行を残したまま `COMMIT` する。
     portal の破棄の後、その個体への `FETCH` は `34000` になる
