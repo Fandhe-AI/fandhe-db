@@ -500,13 +500,9 @@ pub(crate) fn insert_omitted_delimiter(
     let Ok((relexed, quoted)) = crate::sql::lexer::tokenize_with_params_quoted(sql) else {
         return tokens;
     };
-    // 不変条件: 呼び出し元は `tokens` を同じ `sql` の字句解析から得ているので、再解析のトークン数は一致する
-    // （どの入口も `sql` と `tokens` を対で渡す）。食い違えば位置情報が使えないため補わない（fail-closed）。
-    debug_assert_eq!(
-        relexed.len(),
-        tokens.len(),
-        "tokens must come from the same sql"
-    );
+    // 簡易クエリ（`tokenize_marked`）・拡張クエリ（`tokenize_with_params`）・ここでの再解析（params 許可 + 位置情報）は
+    // `$` の扱いが異なるため、どの入力でもトークン数が一致するとは保証できない。食い違えば位置情報が使えないので、
+    // `debug_assert` にはせず補わない（fail-closed。従来の区切り語必須の読み方のまま）。
     if relexed.len() != tokens.len() || quoted.iter().any(|q| *q) {
         return tokens;
     }
@@ -3146,6 +3142,15 @@ mod motion_parity {
                         }
                     }
                 }
+            }
+            // 区切り語を省けない経路（公開の字句解析の返り値をそのまま区切り語必須の検証へ渡す）は、
+            // 全行で main の結果（文言を含む）と一致する。省略形の受理行でも、補わない経路は main と同じ。
+            if let Ok(public) = lex(&sql) {
+                assert_eq!(
+                    outcome_of_tokens(&public),
+                    main,
+                    "補わない経路は main と一致: {sql}"
+                );
             }
             if main != now {
                 // main との差は、引用を一切含まず（文頭語も引用なし）区切り語を省いただけの形の受理。
