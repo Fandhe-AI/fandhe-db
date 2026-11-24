@@ -995,6 +995,11 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                 "referenced relation definitions are too large".to_string(),
             ));
         }
+        // HeldCursor では実表の格納値を通常の表スキーマ復号へ通し、復号できない定義を指紋へ載せない（fail-closed）。
+        // 予算の検査の後で、同じスナップショットで保持済みのバイト列をそのまま渡す（再確保しない）。
+        if let RelationIdentity::TableSchema(bytes) = &identity {
+            super::validate_stored_table_schema(src, &name, bytes)?;
+        }
         // HeldCursor では同じキーが複数の種別（表・ビュー・matview）に登録された食い違いを破損として拒否する
         // （最初に見つかった種別だけを指紋に載せると、隠れた側の定義の変更を取りこぼす。fail-closed）。
         if scope == IdentityScope::HeldCursor
@@ -1007,19 +1012,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
         }
         if let RelationIdentity::View(bytes) = &identity {
             let def = super::decode_view_def(bytes)?;
-            let edge_start = queue.len();
-            queue.push(def.base_relation.clone());
             // 保存済みの本文は展開側と同じ字句解析（bool リテラルのマーカー・引用された内部キーを受理）で読む。
             // 読めない本文は展開側でも検証に失敗する破損として、辿りきれない入れ子を見逃さず拒否する。
             let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
                 .map_err(|_| CatalogError::CorruptSchema("invalid stored view body".to_string()))?;
-            queue.extend(crate::sql::search_path::resolved_relation_ref_names(
-                &tokens,
-            ));
             if scope == IdentityScope::HeldCursor {
-                let deps: Vec<String> = queue.iter().skip(edge_start).cloned().collect();
-                // ビューの本文は許可リストの形状（実在する relation だけを読む）で作られるため、基底と本文由来の
-                // 全参照先の実在を必須にする（欠落を `Missing` のまま指紋に載せない。fail-closed）。
+                // 作成時と同じ構造検証（描画は省く）へ通し、検証済みの依存先だけを辿る。許可形状外の本文・
+                //
+                let deps =
+                    crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?;
+                // 実在を必須にするのは構造検証が返した依存先だけ。`base_relation` の生の値は使わない（`WITH` を持つ
+                // ビューでは主問い合わせの最初の `FROM` が CTE 名になりうるため、実在や本文との一致を要求しない）。
+                // 本文が読む全 relation の実在を必須にする（欠落を `Missing` のまま指紋に載せない）。
                 for dep in &deps {
                     if !relation_exists_in_txn(src, dep)? {
                         return Err(CatalogError::CorruptSchema(
@@ -1027,7 +1033,13 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         ));
                     }
                 }
+                queue.extend(deps.iter().cloned());
                 edges.push((name.clone(), deps));
+            } else {
+                queue.push(def.base_relation.clone());
+                queue.extend(crate::sql::search_path::resolved_relation_ref_names(
+                    &tokens,
+                ));
             }
         }
         if scope == IdentityScope::HeldCursor {
@@ -1080,18 +1092,45 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
     Ok(out)
 }
 
-/// 辺（定義を持つ relation → その依存先）に循環があるか。依存先を持たなくなった relation を繰り返し取り除き、
-/// 残りがあれば循環（共有された正常な依存先＝菱形は残らない）。辺の数は [`MAX_IDENTITY_RELATIONS`] で抑えられる。
-fn has_dependency_cycle(mut remaining: Vec<(String, Vec<String>)>) -> bool {
-    loop {
-        let names: std::collections::HashSet<String> =
-            remaining.iter().map(|(n, _)| n.clone()).collect();
-        let before = remaining.len();
-        remaining.retain(|(_, deps)| deps.iter().any(|d| names.contains(d)));
-        if remaining.len() == before {
-            return !remaining.is_empty();
+/// 辺（定義を持つ relation → その依存先）に循環があるか。残りの依存数と逆向きの辺を持つ Kahn の方式で、
+/// 辺 1 本につき 1 回の処理（宣言のたびに走るため二次時間にしない）。依存先を持たない relation（表）は
+/// 節点にならず、共有された正常な依存先（菱形）は拒否しない。全節点を取り除けなければ循環。
+fn has_dependency_cycle(edges: Vec<(String, Vec<String>)>) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let index: HashMap<&str, usize> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _))| (n.as_str(), i))
+        .collect();
+    // 節点 i の未処理の依存数と、依存先 → 依存元の逆向きの辺。
+    let mut remaining = vec![0usize; edges.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); edges.len()];
+    for (i, (_, deps)) in edges.iter().enumerate() {
+        let distinct: HashSet<usize> = deps
+            .iter()
+            .filter_map(|d| index.get(d.as_str()).copied())
+            .collect();
+        remaining[i] = distinct.len();
+        for d in distinct {
+            if let Some(list) = dependents.get_mut(d) {
+                list.push(i);
+            }
         }
     }
+    let mut ready: Vec<usize> = (0..edges.len()).filter(|i| remaining[*i] == 0).collect();
+    let mut removed = 0usize;
+    while let Some(n) = ready.pop() {
+        removed += 1;
+        for &m in dependents.get(n).map(Vec::as_slice).unwrap_or(&[]) {
+            if let Some(r) = remaining.get_mut(m) {
+                *r -= 1;
+                if *r == 0 {
+                    ready.push(m);
+                }
+            }
+        }
+    }
+    removed != edges.len()
 }
 
 /// 持ち越しカーソルの定義の再検査が比べる指紋の 1 relation ぶん。

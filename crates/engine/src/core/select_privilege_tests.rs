@@ -1019,3 +1019,97 @@ fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
         .check_prepared_relation_identity(&s, &txn, &prepared, &portal_identity)
         .expect("base table change must not invalidate the portal");
 }
+
+/// `suffix` で終わる名前の relation の内部キー（SCHEMA 配下は `#<id>.<name>`。表・ビュー・matview を引く）。
+fn internal_keys_named(f: &Fx, name: &str) -> Vec<String> {
+    use redb::{ReadableDatabase, ReadableTable};
+    let rt = f.core.storage_for_test().db().begin_read().expect("read");
+    let mut out = Vec::new();
+    let dot = format!(".{name}");
+    for def in [
+        crate::catalog::VIEWS_TABLE,
+        crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE,
+    ] {
+        if let Ok(t) = redb::ReadTransaction::open_table(&rt, def) {
+            for e in t.iter().expect("iter") {
+                let (k, _) = e.expect("row");
+                if k.value() == name || k.value().ends_with(&dot) {
+                    out.push(k.value().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 作成時の検証を通った正常な定義では、`WITH HOLD` カーソルの定義の指紋（Issue #3574）が誤って
+/// `CorruptSchema` にならない（誤拒否の確認）。作成が受理された形は、根にした指紋が `Ok` になることを固定する。
+/// CTE・導出表・`EXTRACT`・テナント SCHEMA 修飾の基底表・LIMIT の無い JOIN は作成時に拒否される（本文の許可形状外・
+/// `SchemaDependencyForbidden`）ため、指紋の対象にならない。この拒否が緩んだらこの表の `false` を直して再評価する。
+/// `search_path` による未修飾の解決は、保存本文が内部キーでも指紋が `Ok` になることを確かめる。
+#[test]
+fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
+    let f = fx("selpriv-held-valid-forms");
+    let mut s = bound(f.admin, A, true);
+    let mut run =
+        |sql: &str| -> bool { f.core.execute_sql_in_session(&ctx(A), &mut s, sql).is_ok() };
+    assert!(run("CREATE SCHEMA s"));
+    assert!(run("CREATE TABLE s.t (n BIGINT, embedding VECTOR(2))"));
+    // (文, 根の名前, 作成が受理されるか)
+    let cases: Vec<(&str, &str, bool)> = vec![
+        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", false),
+        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", false),
+        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", false),
+        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", false),
+        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", false),
+        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", false),
+        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", false),
+        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", true),
+        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", true),
+        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", true),
+        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", true),
+        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", true),
+        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", true),
+        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", true),
+        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 10", "m_on_wj", true),
+    ];
+    let mut checked = 0usize;
+    for (sql, name, expect_created) in &cases {
+        let created = run(sql);
+        assert_eq!(created, *expect_created, "creation outcome changed: {sql}");
+        if !created {
+            continue;
+        }
+        let keys = internal_keys_named(&f, name);
+        assert!(!keys.is_empty(), "{sql}: no stored relation");
+        for key in keys {
+            use redb::ReadableDatabase;
+            let rt = f.core.storage_for_test().db().begin_read().expect("read");
+            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+                &rt,
+                std::slice::from_ref(&key),
+            );
+            assert!(r.is_ok(), "{sql}: {r:?}");
+            checked += 1;
+        }
+    }
+    // search_path による未修飾の解決（保存本文が内部キーになりうる）。
+    assert!(run("SET search_path = s"));
+    for (sql, name) in [
+        ("CREATE VIEW w_sp AS SELECT n FROM t", "w_sp"),
+        ("CREATE MATERIALIZED VIEW m_sp AS SELECT n FROM t", "m_sp"),
+    ] {
+        assert!(run(sql), "{sql}");
+        for key in internal_keys_named(&f, name) {
+            use redb::ReadableDatabase;
+            let rt = f.core.storage_for_test().db().begin_read().expect("read");
+            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+                &rt,
+                std::slice::from_ref(&key),
+            );
+            assert!(r.is_ok(), "{sql}: {r:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 8, "checked too few relations: {checked}");
+}

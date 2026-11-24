@@ -1167,7 +1167,7 @@ fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
                     s,
                     "r",
                     "t1",
-                    "SELECT t1.a FROM t1 JOIN t_gone ON t1.a = t_gone.a",
+                    "SELECT t1.a FROM t1 JOIN t_gone ON t1.a = t_gone.a LIMIT 100",
                 );
             },
             "r",
@@ -1278,6 +1278,81 @@ fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
             "invalid stored view body",
         ),
         (
+            "table definition undecodable",
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("r", [0xffu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+            "r",
+            "",
+        ),
+        (
+            "table definition undecodable behind a view",
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("t1", [0xffu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+                put_view(s, "r", "t1", "SELECT a FROM t1");
+            },
+            "r",
+            "",
+        ),
+        (
+            "table definition undecodable behind a matview",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview(s, "r", &["t1"]);
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("t1", [0xffu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+            "r",
+            "",
+        ),
+        (
+            "matview definition unreadable behind a view",
+            |s| {
+                write(s, |t| {
+                    let mut m =
+                        t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+                    m.insert("mv_bad", [0xffu8, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage matview");
+                put_view(s, "r", "mv_bad", "SELECT a FROM mv_bad");
+            },
+            "r",
+            "",
+        ),
+        (
+            "view body outside the allowed shape",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "r", "t1", "SELECT a + 1 FROM t1");
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
+            "matview body outside the allowed shape",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_with_body(s, "r", &["t1"], "SELECT a + 1 FROM t1");
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
             "matview body references a view that vanished",
             |s| {
                 mk_table(s, "t1");
@@ -1316,4 +1391,56 @@ fn held_cursor_closure_rejects_syntactically_invalid_matview_body() {
         Err(CatalogError::CorruptSchema(_))
     ));
     assert!(portal(&s, &["mv_syn"]).is_ok());
+}
+
+/// 循環検出（Kahn の方式）の単体: 鎖・菱形・表への依存は循環ではなく、自己ループ・相互・長い輪は循環。
+/// 長い鎖でも辺の数に比例して終わる（二次時間にしない）。
+#[test]
+fn dependency_cycle_detection_distinguishes_diamonds_from_cycles() {
+    let e = |n: &str, d: &[&str]| (n.to_string(), d.iter().map(|x| x.to_string()).collect());
+    assert!(!has_dependency_cycle(Vec::new()));
+    assert!(!has_dependency_cycle(vec![
+        e("a", &["t"]),
+        e("b", &["a", "t"])
+    ]));
+    assert!(!has_dependency_cycle(vec![
+        e("top", &["l", "r"]),
+        e("l", &["base"]),
+        e("r", &["base"]),
+        e("base", &["t"]),
+    ]));
+    assert!(has_dependency_cycle(vec![e("a", &["a"])]));
+    assert!(has_dependency_cycle(vec![e("a", &["b"]), e("b", &["a"])]));
+    assert!(has_dependency_cycle(vec![
+        e("top", &["x"]),
+        e("x", &["y"]),
+        e("y", &["x", "t"]),
+    ]));
+    let n = 20_000;
+    let chain: Vec<(String, Vec<String>)> = (0..n)
+        .map(|i| (format!("n{i}"), vec![format!("n{}", i + 1)]))
+        .collect();
+    assert!(!has_dependency_cycle(chain.clone()));
+    let mut ring = chain;
+    ring.push((format!("n{n}"), vec!["n0".to_string()]));
+    assert!(has_dependency_cycle(ring));
+}
+
+/// `WITH` を持つ本文のビューは作成時に拒否されるため（`view body form is not supported`）、保存されていれば
+/// 作成経路を通らない破損として `CorruptSchema`。`base_relation` が CTE 名でも、遮蔽（実在の表と同名）でも、
+/// 生の `base_relation` の実在や一致を判定に使わない（構造検証が返す依存先だけで決まる）。
+#[test]
+fn held_cursor_closure_rejects_stored_cte_views_without_relying_on_base_relation() {
+    for (label, cte) in [("fresh", "c"), ("shadow", "t2")] {
+        let (_g, s) = open(&format!("priv-held-cte-{label}"));
+        mk_table(&s, "t1");
+        mk_table(&s, "t2");
+        let body = format!("WITH {cte} AS (SELECT a FROM t1) SELECT a FROM {cte}");
+        put_view(&s, "r", cte, &body);
+        let r = held(&s, &["r"]);
+        assert!(
+            matches!(&r, Err(CatalogError::CorruptSchema(m)) if m.contains("invalid stored view body")),
+            "{label}: {r:?}"
+        );
+    }
 }
