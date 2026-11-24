@@ -3156,13 +3156,13 @@ fn resolve_column_type(
     }
     match to_static_column_type_with_array_default(ty, limits.max_array_elements())? {
         StaticColumnType::Resolved(t) => Ok(t),
-        StaticColumnType::EnumCandidate(name) => {
-            Ok(ColumnType::Enum(resolve_enum_type(storage, &name)?))
-        }
+        StaticColumnType::EnumCandidate(name) => Ok(ColumnType::Enum(resolve_enum_type_in(
+            storage, write_txn, &name,
+        )?)),
         // 要素が ENUM の配列（Issue #1357）。型名の存在確認（未登録は 42601）の
         // うえで登録済みの語彙を持つ配列型を組み立てる。
         StaticColumnType::ArrayOfEnumCandidate(name, max_len, ndims) => {
-            let def = resolve_enum_type(storage, &name)?;
+            let def = resolve_enum_type_in(storage, write_txn, &name)?;
             let array = crate::catalog::ArrayType::new_enum(def, max_len)
                 .and_then(|a| a.with_ndims(ndims))
                 .map_err(|e| SqlSurfaceError::unsupported(format!("invalid array type: {e}")))?;
@@ -3219,6 +3219,24 @@ fn reject_alias_enum_collision_in_txn(
         }),
         Err(CatalogError::TypeNotFound(_)) => Ok(()),
         Err(other) => Err(map_add_column_error(other)),
+    }
+}
+
+/// [`resolve_enum_type`] の共有 write txn 対応版。`write_txn` が `Some` のときは確定済みカタログではなく
+/// その txn 上で解決する（同じ Tx で `CREATE TYPE` した型・`DROP TYPE` した型を正しく見る。Issue #3552）。
+fn resolve_enum_type_in(
+    storage: &Storage,
+    write_txn: Option<&redb::WriteTransaction>,
+    name: &str,
+) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, SqlSurfaceError> {
+    match write_txn {
+        None => resolve_enum_type(storage, name),
+        Some(txn) => crate::catalog::get_enum_type_in_write_txn(txn, name).map_err(|e| match e {
+            CatalogError::TypeNotFound(_) => SqlSurfaceError::UndefinedType {
+                name: name.to_string(),
+            },
+            other => map_add_column_error(other),
+        }),
     }
 }
 

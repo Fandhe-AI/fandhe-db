@@ -428,6 +428,51 @@ fn alter_column_type_commit_rollback_and_unconvertible_values() {
 }
 
 #[test]
+fn alter_type_resolves_enum_types_from_the_shared_txn() {
+    // 目標の ENUM は確定済みカタログではなく共有 write txn で解決する。同じ Tx で作った型は解決でき
+    // （text からの変換は未対応のため `42804`。型が無い `42704` ではない）、同じ Tx で DROP した型は `42704`。
+    let (core, _g) = new_core("sql3552-enum");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE e (id BIGINT PRIMARY KEY, s TEXT)",
+    );
+    auto(&core, "alice", "CREATE TYPE old_mood AS ENUM ('a')");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE e ALTER COLUMN s TYPE mood"
+        ),
+        "42804"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE old_mood");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE e ALTER COLUMN s TYPE old_mood"
+        ),
+        "42704"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+#[test]
 fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
     // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。
     let (core, _g) = setup("sql3552-tenants");

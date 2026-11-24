@@ -2630,6 +2630,8 @@ fn rewrite_views_for_renamed_table_in_txn(
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
+        // ビューの relation revision を刻印する（本文を書き換えたため。`note_ddl` は呼び出し元が後でまとめる）。
+        relation_revision::stamp_relation_revision_in_txn(write_txn, name.as_str())?;
         changed.push(name.clone());
     }
     Ok(changed)

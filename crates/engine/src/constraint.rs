@@ -3007,12 +3007,13 @@ fn verify_required_parent_keys(
                 }
             }
             let columns = fk.parent_columns().to_vec();
-            match crate::key_index::all_keys_exist_in_txn(
+            match crate::key_index::all_keys_exist_in_txn_with(
                 write_txn,
                 parent_table,
                 &columns,
                 tenant_id,
                 &pending,
+                interruptible,
             )? {
                 Some(()) => Ok(()),
                 None => {
@@ -3716,6 +3717,9 @@ pub(crate) fn verify_new_foreign_key_all_tenants_in_txn(
             true,
         )?;
     }
+    // 最後のテナントの検証の後も、成功を返す前に期限・切断を確認する（Issue #3552。粗い境界の即時確認）。
+    crate::interrupt::check_now_reason_at("fk_verify_final")
+        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
     Ok(())
 }
 

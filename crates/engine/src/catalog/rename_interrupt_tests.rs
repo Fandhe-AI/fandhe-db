@@ -342,6 +342,7 @@ mod stride_sites {
                     "constraint_scan_3",
                     "constraint_scan_5",
                     "constraint_scan_6",
+                    "key_index_scan_4",
                     "policy_sweep_5",
                 ],
             ),

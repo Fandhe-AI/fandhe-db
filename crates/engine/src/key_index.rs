@@ -923,12 +923,27 @@ fn open_rev_writable<'a>(
 /// （`Ok(Some(()))`）。1 つでも欠ければ即座に
 /// [`TenantWriteError::ForeignKeyViolation`]。索引が未登録なら `Ok(None)`
 /// （呼び出し元がフォールバック走査へ切り替える合図）。
+#[cfg(test)]
 pub(crate) fn all_keys_exist_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
     columns: &[String],
     tenant_id: &str,
     keys: &BTreeSet<Vec<u8>>,
+) -> Result<Option<()>, TenantWriteError> {
+    all_keys_exist_in_txn_with(write_txn, table, columns, tenant_id, keys, false)
+}
+
+/// [`all_keys_exist_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら、キーごとの
+/// 索引照会ループで文の期限・切断検出を確認する（`ADD FOREIGN KEY` の検証だけが真で呼ぶ。DML・COMMIT 時の
+/// 検査は従来どおり中断しない）。
+pub(crate) fn all_keys_exist_in_txn_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    columns: &[String],
+    tenant_id: &str,
+    keys: &BTreeSet<Vec<u8>>,
+    interruptible: bool,
 ) -> Result<Option<()>, TenantWriteError> {
     let name = index_name_for_columns(columns);
     if !is_registered(write_txn, table, &name, tenant_id)? {
@@ -937,6 +952,10 @@ pub(crate) fn all_keys_exist_in_txn(
     let fwd_name = fwd_table_name(table, &name);
     let fwd = open_fwd_readable(write_txn, &fwd_name)?;
     for key in keys {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_4")
+                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+        }
         if !key_present(&fwd, tenant_id, key)? {
             return Err(TenantWriteError::ForeignKeyViolation);
         }
