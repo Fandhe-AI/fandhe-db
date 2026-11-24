@@ -348,6 +348,59 @@ fn do_rejects_operation_id_without_recording_or_executing() {
     assert!(!recorded(&core, "alice", "y"));
 }
 
+/// 動的 SQL（`EXECUTE '<文>'`）の `FETCH`／`MOVE` は、区切り語（`FROM`／`IN`）の省略を受理せず、
+/// 引用なし・引用付きのどちらも従来どおり `42601` のまま（Issue #3556。PL/pgSQL ではカーソル文自体が
+/// 対象外で、省略を受理する利点が無い。`0A000` へ変わらず、`EXCEPTION WHEN syntax_error` で捕捉できる）。
+#[test]
+fn execute_string_cursor_motion_without_delimiter_stays_syntax_error() {
+    let (core, _g) = setup("sql68-exec-motion", None, None, LedgerMode::Optional);
+    for stmt in [
+        "FETCH c",
+        "MOVE c",
+        "FETCH NEXT c",
+        "MOVE NEXT c",
+        r#"FETCH "next" c"#,
+        r#"MOVE "next" c"#,
+        r#""FETCH" c"#,
+        r#"FETCH NEXT "c""#,
+    ] {
+        let body = do_lit(&format!(
+            "BEGIN EXECUTE '{}'; END",
+            stmt.replace('\'', "''")
+        ));
+        assert_eq!(fail(&core, "alice", &body).0, "42601", "{stmt}");
+    }
+}
+
+/// 動的 SQL の拒否のエラー文言は main と同じ（区切り語必須の構文検証は従来の判定順・文言のまま）。
+#[test]
+fn execute_string_cursor_motion_keeps_main_error_messages() {
+    let (core, _g) = setup("sql68-exec-motion-msg", None, None, LedgerMode::Optional);
+    for (stmt, want) in [
+        ("FETCH c", "malformed FETCH statement"),
+        ("MOVE c", "malformed MOVE statement"),
+        ("FETCH FORWARD c", "malformed FETCH statement"),
+        ("FETCH NEXT c", "expected FROM or IN"),
+    ] {
+        let body = do_lit(&format!("BEGIN EXECUTE '{stmt}'; END"));
+        let (code, msg) = fail(&core, "alice", &body);
+        assert_eq!(code, "42601", "{stmt}");
+        assert!(msg.contains(want), "{stmt}: {msg}");
+    }
+}
+
+/// 上の拒否は `EXCEPTION WHEN syntax_error` で捕捉できる（従来どおりの条件名と SQLSTATE）。
+#[test]
+fn execute_string_cursor_motion_syntax_error_is_catchable() {
+    let (core, _g) = setup("sql68-exec-motion-catch", None, None, LedgerMode::Optional);
+    let body = do_lit(
+        "BEGIN EXECUTE 'FETCH c'; EXCEPTION WHEN syntax_error THEN \
+         INSERT INTO t (n) VALUES (7); END",
+    );
+    run(&core, "alice", &body).expect("syntax_error is caught");
+    assert_eq!(count(&core, "alice", "t"), 1, "handler ran");
+}
+
 #[test]
 fn ledgered_mode_allows_reads_and_rejects_writes_without_side_effects() {
     let (core, _g) = setup("sql68-led-ledgered", None, None, LedgerMode::Ledgered);
