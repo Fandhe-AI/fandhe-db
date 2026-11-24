@@ -129,9 +129,9 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 
 #### 未送信の行を残した portal と COMMIT
 
-表の `COMMIT` の行には例外がある。保持行を残して中断（`Suspended`）した `FETCH` の portal は、`COMMIT` の後の破棄（D7）で
-保持行を捨てるため、束縛した個体は D6 の不変条件で閉じる。この規則は `COMMIT` の応答結果（成功・`state=may_be_committed`・失敗）に
-依らない。破棄の時点は実装（`crates/wire-server/src/extended_query.rs` の `PortalStore`・`handle_sync`）に従う。
+表の `COMMIT` の行には例外がある。保持行を残して中断（`Suspended`）した `FETCH` の portal が保持行を手放した時に、
+束縛した個体は D6 の不変条件で閉じる。閉鎖の条件は D6 の不変条件（保持行を手放す遷移）だけで、`COMMIT` の結果そのものは条件にしない。
+したがって、Tx が続く拒否（`Failed` の中の `COMMIT`）は、それだけでは閉じない。破棄の時点は実装（`crates/wire-server/src/extended_query.rs` の `PortalStore`・`handle_sync`）に従う。
 `FETCH`／`MOVE`／`CLOSE` の応答の優先順位は #3631 で定める。
 
 - 閉鎖は `cursor_id` で個体を引き、Tx 登録簿と held 登録簿の両方に効く（D6「閉鎖の対象は `WITH HOLD` の個体全体」）。したがって、
@@ -411,8 +411,6 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - **閉鎖の対象は `WITH HOLD` の個体全体**: 上の閉鎖は held 登録簿の個体に加え、Tx 登録簿にある `WITH HOLD` の個体にも掛ける。
   宣言した Tx の中で中断した `FETCH` portal を捨ててから `COMMIT` すると、未送信行の分まで進んだ位置が D2 で持ち越されるため。
   `WITHOUT HOLD` の個体は Tx と一緒に消えるので、従来どおり扱う
-  - 対になる場合: portal を残したまま `COMMIT` し、移動の後の失効で捨てるときは held 登録簿の個体を閉じる（D2「未送信の行を残した portal と COMMIT」）。
-    どちらの順でも閉鎖は同じ 1 か所から出る
 - **未送信行の残る個体への別の操作は拒否する（採用。オーナーが 2026-11-21 に承認）**: `WITH HOLD` の個体に束縛した中断 portal が
   保持行を残している間は、同じ個体への別の `FETCH`／`MOVE`（別 portal・簡易クエリを含む）を、後退走査の拒否とは別の固定文言の
   `55000` で拒否し、位置を変えない。中断 portal を捨てた後の個体は上の規則で閉じるため、後続の取得が未送信の範囲を飛ばした
@@ -443,7 +441,6 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   （`purge_expired_portals`）。持ち越すのはカーソルの行集合と位置だけ。持ち越したカーソルに束縛した中断 portal を、保持行を
   残したまま破棄・置換・`Failed` へ上書きする場合（D6 の不変条件の各経路。`Failed` の Tx での Execute と Sync を含む）は、
   束縛した個体を閉じる（D6）
-- **COMMIT での失効**: 保持行を残したまま `COMMIT` を受けた portal の失効で個体を閉じる場合は、D2 の例外に当たる
 - **応答の失敗**: D6 の「応答を届けられない場合」の各経路で、wire 層は束縛した `cursor_id` のカーソルを閉じるよう engine へ求める
   （名前ではなく id で閉じ、同名の別個体を閉じない）。簡易クエリ・拡張クエリの両方の経路が対象
 - **Describe(Statement)**: `describe_parsed_in_txn` の `FETCH` の結果列は、Tx 登録簿の次に held 登録簿を引く。`Idle` でも返す
@@ -603,8 +600,6 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   - 宣言した Tx の中で `WITH HOLD` の個体の中断 portal を Close してから `COMMIT` すると、その個体は持ち越されず以後 `34000`
   - 名前付き portal を `max_rows=1` で中断し、Sync を越えて保持したまま簡易クエリで `COMMIT` すると、その後の `FETCH` は `34000` で、
     未受信の行を返さない
-  - 同じ Sync サイクルの中で `COMMIT` する場合（初回 Sync の前に名前付き portal を中断し、拡張クエリで `COMMIT` する）は、portal の破棄の
-    時点を固定しない（実装に従う）。`COMMIT` の後、Sync の前の操作は、同じ中断状態を作った独立したケースで 1 つずつ確かめる。`FETCH` は行を返さず、`MOVE` はその `MOVE` への `ErrorResponse` を返す（SQLSTATE は固定しない。優先順位は #3631）。Sync の後に新しい `FETCH` を送ると `34000` になる
   - `max_rows=0` で完了した portal の後に `COMMIT` した場合は、持ち越したカーソルの `FETCH` が続きの行を返す
   - 前の Tx で持ち越した個体を、後続 Tx の中の `FETCH` の portal に束縛して `max_rows=1` で中断し、保持行を残したまま `COMMIT` する。
     portal の破棄の後、その個体への `FETCH` は `34000` になる
@@ -656,7 +651,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | ロールを変えた後の持ち越しカーソル | 見え方は変わらない（実体化した行を返す） | 不在と同じ `34000`（案 A） | Q3 の決定による意図した差 |
 | 参照先の権限・ポリシーの変更の後の持ち越しカーソル | 実体化した行を返し続ける | 権限なら `42501`、可視性の前提なら `55000` で閉じる（D4） | 意図した差（寿命に上限が無いため） |
 | 参照先のビューの置換・基底表の定義の変更の後の持ち越しカーソル | COMMIT 時に実体化した行を返し続ける | `55000` で閉じる（D4 の定義の再検査） | 意図した差（fail-closed。オーナーの決定 2026-11-21） |
-| 中断した `FETCH` portal の保持行を残したまま `COMMIT` した後 | 要実測 | 束縛した個体を持ち越す前か後に閉じ、以後 `34000`（D2・D6） | 未受信の行を飛ばさないための差 |
+| 中断した `FETCH` portal の保持行を残したまま `COMMIT` した後 | 要実測 | portal が保持行を手放して個体を閉じた後の新規 `FETCH` は `34000`（D2・D6）。手放す前の応答は D6 と #3631 | 未受信の行を飛ばさないための差 |
 | 中断した `FETCH` portal の保持行を捨てた後 | 要実測 | 束縛した個体を閉じる（D6。宣言した Tx の中でも） | 未受信の行を飛ばさないための差 |
 | 中断した `FETCH` portal の保持行が残る個体への別の取得 | 要実測 | `55000` で拒否する（D6） | 未受信の行を飛ばさないための差 |
 | `Failed` の中の `COMMIT` | Tx を `ROLLBACK` として終わらせる（その Tx の `WITH HOLD` は破棄。要実測で確認） | エラーを返して `Failed` のまま。`ROLLBACK TO` で復帰すれば持ち越せる | 既存の Tx の状態機械（[explicit-transaction.md](explicit-transaction.md)）の契約を維持した結果の差 |
