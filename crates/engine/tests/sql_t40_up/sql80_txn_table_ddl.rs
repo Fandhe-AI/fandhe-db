@@ -574,6 +574,147 @@ fn variable_column_conflict_check_does_not_reveal_columns_without_select() {
     assert_eq!(attempt("zz"), Ok(()));
 }
 
+/// 衝突検査の権限テスト用の準備: ロール own（所有者）・r（観測）と表 docs。`owner` セッションを返す。
+fn conflict_world(core: &EngineCore) -> SessionState {
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        core.execute_sql_in_session(&c, &mut op, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut owner = role_session("alice", 1);
+    owner.allow_ddl();
+    for sql in [
+        "CREATE TABLE docs (n INTEGER, m INTEGER)",
+        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-docs-1'",
+    ] {
+        core.execute_sql_in_session(&c, &mut owner, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    owner
+}
+
+/// 変数 `var`（実在列 m と同名なら衝突）を宣言して docs を読む `DO`。
+fn conflict_do(var: &str) -> String {
+    format!(
+        "DO 'DECLARE {var} INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= {var}; END'"
+    )
+}
+
+type Verdict = Result<(), (String, String)>;
+
+fn verdict(r: Result<SqlOutcome, SqlSurfaceError>) -> Verdict {
+    r.map(|_| ())
+        .map_err(|e| (e.wire_code().to_string(), e.to_string()))
+}
+
+fn run_as_r(core: &EngineCore, sql: &str) -> Verdict {
+    let mut s = role_session("alice", 2);
+    verdict(core.execute_sql_in_session(&ctx("alice"), &mut s, sql))
+}
+
+/// 列単位の SELECT だけ（衝突しない列 n のみ）でも、文を実行できる主体は衝突を `42702` で知る。
+/// 変数値への黙った置換は起きない。
+#[test]
+fn variable_column_conflict_with_column_level_select_is_42702() {
+    let (core, _guard) = new_core("sql80-conflict-colsel");
+    let mut owner = conflict_world(&core);
+    core.execute_sql_in_session(&ctx("alice"), &mut owner, "GRANT SELECT (n) ON docs TO r")
+        .expect("grant");
+    assert_eq!(
+        run_as_r(&core, &conflict_do("m")).err().map(|e| e.0),
+        Some("42702".to_string())
+    );
+    assert_eq!(run_as_r(&core, &conflict_do("zz")), Ok(()));
+}
+
+/// 書き込み権限だけ（SELECT なし）では列を読む文を実行できず、衝突の有無で応答が変わらない。
+#[test]
+fn variable_column_conflict_with_write_privilege_only_matches_no_conflict() {
+    let (core, _guard) = new_core("sql80-conflict-writeonly");
+    let mut owner = conflict_world(&core);
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut owner,
+        "GRANT INSERT, UPDATE, DELETE ON docs TO r",
+    )
+    .expect("grant");
+    let hit = run_as_r(&core, &conflict_do("m"));
+    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
+    assert_eq!(hit, run_as_r(&core, &conflict_do("zz")));
+}
+
+/// 明示 Tx の `BEGIN` 後にコミットされた GRANT・REVOKE は、`BEGIN` 時点の権限で判定される。
+/// GRANT 前に始めた Tx は衝突の有無で応答が一致し、REVOKE 前に始めた Tx は衝突を `42702` のまま返す。
+#[test]
+fn variable_column_conflict_follows_the_begin_snapshot_privileges() {
+    let (core, _guard) = new_core("sql80-conflict-snapshot");
+    let c = ctx("alice");
+    let mut owner = conflict_world(&core);
+    // 観測ロール r の明示 Tx を `BEGIN` し、`sql` を 1 文実行した結果を返す（Tx は文ごとに別。失敗で Failed になるため）。
+    let probe = |before: &dyn Fn(&mut SessionState), sql: &str| -> Verdict {
+        let mut s = role_session("alice", 2);
+        let mut txn = core.new_session_transaction();
+        assert_eq!(
+            verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, "BEGIN")),
+            Ok(())
+        );
+        before(&mut s);
+        verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql))
+    };
+    // GRANT が BEGIN の後にコミットされた Tx: 付与はまだ見えず、衝突の有無で応答が一致する（42501）。
+    let grant = |_: &mut SessionState| {
+        let mut o = role_session("alice", 1);
+        o.allow_ddl();
+        core.execute_sql_in_session(&c, &mut o, "GRANT SELECT ON docs TO r")
+            .expect("grant");
+    };
+    let hit = probe(&grant, &conflict_do("m"));
+    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
+    // 同じ状況の「衝突なし」の応答（付与を戻して同条件にする）。
+    let mut o = role_session("alice", 1);
+    o.allow_ddl();
+    core.execute_sql_in_session(&c, &mut o, "REVOKE SELECT ON docs FROM r")
+        .expect("revoke");
+    let miss = probe(&grant, &conflict_do("zz"));
+    assert_eq!(hit, miss);
+    // 付与済みの状態から、REVOKE が BEGIN の後にコミットされた Tx: BEGIN 時点の付与で判定し 42702 のまま。
+    let revoke = |_: &mut SessionState| {
+        let mut o = role_session("alice", 1);
+        o.allow_ddl();
+        core.execute_sql_in_session(&c, &mut o, "REVOKE SELECT ON docs FROM r")
+            .expect("revoke");
+    };
+    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    assert_eq!(
+        probe(&revoke, &conflict_do("m")).err().map(|e| e.0),
+        Some("42702".to_string())
+    );
+}
+
+/// `42702` を `EXCEPTION` で捕捉した後に同じ文をもう一度実行しても、衝突は毎回検出される
+/// （検査済みだけを覚えて 2 回目に素通りし、変数値で置換して成功することはない）。
+/// 2 回目の衝突は、読み取り済みの書き込み Tx では巻き戻せない savepoint のため `0A000` で伝わることがある。
+/// どちらの場合も、全体が成功する（2 回目が黙って置換される）ことはない。
+#[test]
+fn variable_column_conflict_is_not_skipped_after_being_caught() {
+    let (core, _guard) = new_core("sql80-conflict-recatch");
+    let mut owner = conflict_world(&core);
+    core.execute_sql_in_session(&ctx("alice"), &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    let body = "DECLARE m INTEGER := 1; x INTEGER; BEGIN \
+        FOR i IN 1..2 LOOP BEGIN SELECT n INTO x FROM docs WHERE n >= m; \
+        EXCEPTION WHEN OTHERS THEN NULL; END; END LOOP; END";
+    let sql = format!("DO '{}'", body.replace('\'', "''"));
+    let r = run_as_r(&core, &sql);
+    assert!(
+        r.is_err(),
+        "the second run must not silently substitute: {r:?}"
+    );
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {

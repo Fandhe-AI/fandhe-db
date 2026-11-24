@@ -24,7 +24,7 @@
 //! operation_id を本体の実行器へ引き継ぐ配線は、呼び出し位置が operation_id を持つ `INSERT ... VALUES`
 //! 等へ広がる時に入れる。#2218 の呼び出し位置は `SELECT` で operation_id を持たない）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     is_partitioned_write, parsed_operation_id, session_time_zone_scope, EngineCore, ParsedSql,
@@ -237,7 +237,10 @@ pub(super) struct CorePlHost<'a, 'e> {
     pub(super) opts: PlCallOptions,
     /// `42702` の検査済みの文・式（種別（式 0・埋め込み SQL 1）とアドレスをキーにする。本体の AST は起動の間不変で、ループで検査を
     /// 繰り返さない）。値は読み出さないので、アドレスの再利用で誤って参照されることはない。
-    conflict_checked: HashSet<(u8, usize)>,
+    conflict_checked: HashMap<(u8, usize), bool>,
+    /// 実行中の文（`eval_value`・`eval_cond`・`exec_sql`）が変数と列の衝突を持つか。`run_tokens` と
+    /// `run_tokens_trigger` が、埋め込み SQL と同じ解析ゲートを通った後・実行の前に `42702` へ変える。
+    active_conflict: bool,
     /// `DO` ブロックの実行か（`W` の呼び出し文脈を `inline_code_block` と表示する。Issue #2227）。
     inline_block: bool,
 }
@@ -466,6 +469,8 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             )?
         };
         let writes = self.gate_parsed(&parsed)?;
+        // 埋め込み SQL と同じ解析ゲートを通った後・実行の前に、変数と列の衝突を `42702` にする。
+        self.raise_active_conflict()?;
         if writes {
             // 本体の文は operation_id を持たない。台帳必須の構成では書き込みを実行前に拒否する
             // （副作用ゼロ。D8）。
@@ -498,18 +503,36 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     }
 
     /// `42702`（変数名と列名の衝突。D3）の検出。参照する表（`FROM` 等の関係位置）のスキーマを引き、
-    /// 列としても読める位置の未修飾の変数名が、その表の列名（疑似列 `id` を含む）と一致したら拒否する。
-    /// 解析器は列の存在を束縛段まで確かめないため、解析の成否では判定できない。検査結果は文ごとに
-    /// キャッシュする。CTE・導出表・ビューの列は対象外（既知の差。設計書の追記参照）。
-    fn check_conflicts(
-        &mut self,
-        key: (u8, usize),
-        tokens: &[Token],
-        sites: &[VarSite],
-    ) -> Result<(), SqlSurfaceError> {
-        if !self.conflict_checked.insert(key) {
-            return Ok(());
+    /// 列としても読める位置の未修飾の変数名が、その表の列名（疑似列 `id` を含む）と一致するかを
+    /// `active_conflict` へ記録する。ここでは権限を判定せず、エラーも返さない: 衝突は、埋め込み SQL と同じ
+    /// 解析ゲート（`parse_tokens_gated`）を通った文にだけ、実行の前に `42702` として返す
+    /// （[`Self::raise_active_conflict`]）。ゲートで拒否される主体には、衝突の有無で応答が変わらない。
+    /// 結果（bool）は文ごとにキャッシュし、`EXCEPTION` で捕捉した後の再実行でも衝突を落とさない。
+    /// CTE・導出表・ビューの列は対象外（既知の差。設計書の追記参照）。
+    fn check_conflicts(&mut self, key: (u8, usize), tokens: &[Token], sites: &[VarSite]) {
+        let conflict = match self.conflict_checked.get(&key) {
+            Some(c) => *c,
+            None => {
+                let c = self.compute_conflict(tokens, sites);
+                self.conflict_checked.insert(key, c);
+                c
+            }
+        };
+        self.active_conflict = conflict;
+    }
+
+    /// 実行前の最終判定。ゲートを通った文に衝突があれば `42702`。
+    pub(super) fn raise_active_conflict(&self) -> Result<(), SqlSurfaceError> {
+        if self.active_conflict {
+            return Err(SqlSurfaceError::ambiguous_column(
+                "(a PL/pgSQL variable conflicts with a column)",
+            ));
         }
+        Ok(())
+    }
+
+    /// [`Self::check_conflicts`] の本体（キャッシュなし）。
+    fn compute_conflict(&self, tokens: &[Token], sites: &[VarSite]) -> bool {
         let names: Vec<&str> = sites
             .iter()
             .filter(|s| is_column_capable(s.role))
@@ -519,13 +542,13 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             })
             .collect();
         if names.is_empty() {
-            return Ok(());
+            return false;
         }
         let mut work: Vec<Token> = tokens.to_vec();
         // 埋め込み SQL と同じ順（`search_path` → 関係名の書き換え）で未修飾名を解決する。解決に失敗する文は、
         // 後続の解析が同じ理由で拒否する（ここでは検査を省く）。
         if self.resolve_search_path_names(&mut work).is_err() {
-            return Ok(());
+            return false;
         }
         {
             let resolver = self.core.schema_resolver_for(self.ctx, self.session);
@@ -533,7 +556,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             if crate::sql::relation_name::rewrite_relation_names_full(&mut work, Some(&resolver))
                 .is_err()
             {
-                return Ok(());
+                return false;
             }
         }
         let site_positions: HashSet<usize> = sites.iter().map(|s| s.pos).collect();
@@ -545,18 +568,6 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(Token::Ident(rel)) = work.get(p.index) else {
                 continue;
             };
-            // 列定義を見る前に、埋め込み SQL の権限ゲートと同じ表への SELECT 権限を確かめる。権限の無い表は
-            // 検査を省き（後続の権限ゲートが `42501` を返す）、列の有無を `42702` の有無で示さない。
-            if crate::sql::privilege_gate::read::require_table_select(
-                &self.core.storage,
-                self.ctx.tenant_id(),
-                self.session,
-                rel,
-            )
-            .is_err()
-            {
-                continue;
-            }
             let Ok(schema) = self.relation_schema(rel) else {
                 continue;
             };
@@ -568,12 +579,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                         .any(|c| c.name.eq_ignore_ascii_case(n))
             });
             if clash {
-                return Err(SqlSurfaceError::ambiguous_column(
-                    "(a PL/pgSQL variable conflicts with a column)",
-                ));
+                return true;
             }
         }
-        Ok(())
+        false
     }
 
     /// `SELECT 1 WHERE <条件>` を実行して行の有無を返す。FROM の無い `SELECT` の `WHERE` は比較 1 個
@@ -989,8 +998,8 @@ fn split_is_null(toks: &[Token]) -> Option<(&[Token], bool)> {
         .then_some((operand, negated))
 }
 
-impl PlHost for CorePlHost<'_, '_> {
-    fn eval_value(
+impl CorePlHost<'_, '_> {
+    fn eval_value_inner(
         &mut self,
         expr: &SqlExpr,
         env: &dyn VarLookup,
@@ -1003,7 +1012,7 @@ impl PlHost for CorePlHost<'_, '_> {
             return Ok(v);
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs);
         if expr.cond {
             let c = self.eval_cond(expr, env, _budget)?;
             return Ok(match c {
@@ -1037,7 +1046,7 @@ impl PlHost for CorePlHost<'_, '_> {
         }
     }
 
-    fn eval_cond(
+    fn eval_cond_inner(
         &mut self,
         expr: &SqlExpr,
         env: &dyn VarLookup,
@@ -1053,7 +1062,7 @@ impl PlHost for CorePlHost<'_, '_> {
             };
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs)?;
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs);
         // 以降のオペランドは置換前のトークン列の範囲で扱う。変数 1 個だけのオペランドは値を環境から直接
         // 取り、SQL を経由しない（経由すると大きな整数・浮動小数が整数精度の検査で `22003` になる）。
         let orig = expr.tokens.as_slice();
@@ -1113,6 +1122,50 @@ impl PlHost for CorePlHost<'_, '_> {
         Ok(Some(self.where_probe(bare)?))
     }
 
+    fn exec_sql_inner(
+        &mut self,
+        sql: &EmbeddedSql,
+        env: &dyn VarLookup,
+        demand: RowDemand,
+        _budget: &mut ExecBudget,
+    ) -> Result<HostOutcome, SqlSurfaceError> {
+        let key = (1u8, std::ptr::from_ref(sql) as usize);
+        self.check_conflicts(key, &sql.tokens, &sql.var_refs);
+        let toks = subst::substitute(
+            &sql.tokens,
+            &sql.var_refs,
+            env,
+            true,
+            subst::NumStyle::Typed,
+        )?;
+        let out = self.run_tokens(toks)?;
+        map_outcome(out, demand)
+    }
+}
+
+impl PlHost for CorePlHost<'_, '_> {
+    fn eval_value(
+        &mut self,
+        expr: &SqlExpr,
+        env: &dyn VarLookup,
+        _budget: &mut ExecBudget,
+    ) -> Result<PlScalar, SqlSurfaceError> {
+        let r = self.eval_value_inner(expr, env, _budget);
+        self.active_conflict = false;
+        r
+    }
+
+    fn eval_cond(
+        &mut self,
+        expr: &SqlExpr,
+        env: &dyn VarLookup,
+        _budget: &mut ExecBudget,
+    ) -> Result<Option<bool>, SqlSurfaceError> {
+        let r = self.eval_cond_inner(expr, env, _budget);
+        self.active_conflict = false;
+        r
+    }
+
     fn values_equal(
         &mut self,
         a: &PlScalar,
@@ -1142,17 +1195,9 @@ impl PlHost for CorePlHost<'_, '_> {
         demand: RowDemand,
         _budget: &mut ExecBudget,
     ) -> Result<HostOutcome, SqlSurfaceError> {
-        let key = (1u8, std::ptr::from_ref(sql) as usize);
-        self.check_conflicts(key, &sql.tokens, &sql.var_refs)?;
-        let toks = subst::substitute(
-            &sql.tokens,
-            &sql.var_refs,
-            env,
-            true,
-            subst::NumStyle::Typed,
-        )?;
-        let out = self.run_tokens(toks)?;
-        map_outcome(out, demand)
+        let r = self.exec_sql_inner(sql, env, demand, _budget);
+        self.active_conflict = false;
+        r
     }
 
     fn exec_dynamic(
@@ -1397,7 +1442,8 @@ impl EngineCore {
             session,
             txn: HostTxn::Session(txn),
             opts,
-            conflict_checked: HashSet::new(),
+            conflict_checked: HashMap::new(),
+            active_conflict: false,
             inline_block: true,
         };
         run_function(body, args, ret, &mut host, &mut budget)
@@ -1435,7 +1481,8 @@ impl EngineCore {
             session,
             txn: HostTxn::Session(txn),
             opts: PlCallOptions { may_write },
-            conflict_checked: HashSet::new(),
+            conflict_checked: HashMap::new(),
+            active_conflict: false,
             inline_block: false,
         };
         match def.language {
@@ -1501,7 +1548,8 @@ impl EngineCore {
             session,
             txn: HostTxn::Session(txn),
             opts: PlCallOptions { may_write },
-            conflict_checked: HashSet::new(),
+            conflict_checked: HashMap::new(),
+            active_conflict: false,
             inline_block: false,
         };
         let mut body = parse_sql_function_body(&def.body_source, &opts)?;
@@ -1550,7 +1598,8 @@ impl EngineCore {
             session,
             txn: HostTxn::Session(txn),
             opts: inv.opts,
-            conflict_checked: HashSet::new(),
+            conflict_checked: HashMap::new(),
+            active_conflict: false,
             inline_block: false,
         };
         let ret = run_trigger_function(inv.body, &inv.vars, &mut host, &mut budget)?;
@@ -1584,7 +1633,8 @@ impl EngineCore {
                 write_attempts: 0,
             }),
             opts: inv.opts,
-            conflict_checked: HashSet::new(),
+            conflict_checked: HashMap::new(),
+            active_conflict: false,
             inline_block: false,
         };
         let ret = run_trigger_function(inv.body, &inv.vars, &mut host, &mut budget)?;

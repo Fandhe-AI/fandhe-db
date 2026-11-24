@@ -526,6 +526,8 @@ impl CorePlHost<'_, '_> {
             )?
         };
         let writes = self.gate_parsed(&parsed)?;
+        // 埋め込み SQL と同じ解析ゲートを通った後・実行の前に、変数と列の衝突を `42702` にする。
+        self.raise_active_conflict()?;
         // UPDATE の WHERE 内のサブクエリは本体の UPDATE では拒否するため、束縛・実行の前に判定しておく。
         let has_subquery = EngineCore::is_subquery_predicate_dml(&parsed);
         match parsed {
