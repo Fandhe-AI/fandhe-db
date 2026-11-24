@@ -58,7 +58,7 @@ Issue（#2399〜#2405・#2408〜#2413）が拠り所にする設計記録で、�
   （読み取りスナップショット）だけを開く。
 - writer は最初の書き込み文で取得する。書き込み文は DML（INSERT・UPDATE・DELETE・
   TRUNCATE・UPSERT・ファイル形 INSERT・COPY FROM）、ロック句、`LOCK TABLE`。
-- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（制約の追加・削除・改名・型変更・SERIAL/IDENTITY 列・SCHEMA 配下・一時表など）と他種別の DDL は、これまでどおり writer を取得する前（SERIAL/IDENTITY 列だけは取得後・何も書く前）に `0A000` で拒否する（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
+- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（制約の追加・削除・改名・型変更・SCHEMA 配下・一時表など）と他種別の DDL は、これまでどおり writer を取得する前に `0A000` で拒否する（SERIAL/IDENTITY 列を持つ `CREATE TABLE` は #3553 で受理に変えた。「Tx 内の SERIAL・IDENTITY 列」節）（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
 - 読み取りだけのトランザクションは writer を一度も取得しないため、他セッションの
   書き込みを待たせない。
 - 暗黙のトランザクション（WIRE-16）は対象外。従来どおり開始時に取得する（#2401）。
@@ -659,7 +659,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `0A000` を維持（#3311 の残り。受け皿は #3533） | #3533 | 複数の文脈での本文評価と REFRESH の commit 箇所 3 つの監査を別に要する |
 | SEQUENCE | `CREATE`／`ALTER`（`RESTART` なし）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は `0A000`（#3311 の残り。受け皿は #3533） |
 | SCHEMA | 要素なしの `CREATE`／`DROP`（`CASCADE` なし）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`ALTER TABLE ... SET SCHEMA` は `0A000`（#3311 の残り。受け皿は #3533） |
-| 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま） |
+| 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま）。同じ Tx の型を `CREATE TABLE` の列型に使える（#3547）。`ADD COLUMN` は未対応（#3533） |
 | 関数 | `CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION` | 自前。`create_function_in_txn` あり。暗黙 Tx は #2882 で実施済み | 積む（実装済み） | #3316 | `function_generations` は commit 後に進める。ROLLBACK 時はセッションの UDF キャッシュを再読込する |
 | トリガ | `CREATE [OR REPLACE] TRIGGER`・`DROP TRIGGER` | 自前（`create_trigger_inner`・`drop_trigger`） | 積む（実装済み） | #3316 | 共有の public 表への作成を拒否する既存の `0A000`（#3382）は維持する |
 | ポリシー | `CREATE`／`ALTER`／`DROP POLICY`・`ALTER TABLE ... ROW LEVEL SECURITY` | 自前（`policy.rs`・`row_security.rs`） | 積む（実装済み） | #3316 | 積んだ後の後続文は `0A000`（下の「#3316 の実装記録」。結線は #3311 の残りで、受け皿は #3533） |
@@ -751,8 +751,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - `ROLLBACK TO`: 本 Issue では暫定で `0A000`（名前付き・PL/pgSQL の内部 savepoint の両方）、DDL 後の `SAVEPOINT` は
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
 - 未対応のまま残した形（`0A000`）: `ALTER TABLE` の制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE`・`SET SCHEMA`・
-  行セキュリティ、`CREATE TABLE ... AS`、SERIAL/IDENTITY 列（暗黙 SEQUENCE の採番状態が ROLLBACK で戻らず、再利用される
-  内部 ID と食い違うため）、SCHEMA 配下の表・索引、一時表の DDL（既存行を処理する DDL の期限の検査点は #3314 で結線した）
+  行セキュリティ、`CREATE TABLE ... AS`、SCHEMA 配下の表・索引、一時表の DDL（既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
   `sql_t01_39` を流して緑（DDL と DML が混ざる commit を含む）。`make change-log-oracle` の全体（2 段）は未検証
 
@@ -838,13 +837,14 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - VIEW: 列別名・`WITH CHECK OPTION` の事前検査は確定済みカタログを読むため、DDL を積む前の Tx（writer 保持中で
   write txn の起点と一致する）でだけ受理し、積んだ後は `0A000`。本文の参照先・名前衝突・件数上限は write txn 内の
   本体が判定する。同じ Tx で作った VIEW を読むと確定済みカタログに無いため `42P01`（fail-closed）
-- 型: 同じ Tx で作った ENUM 型を使う `CREATE TABLE` は、解析が確定済みカタログを読むため `42704`（fail-closed）。
-  `DROP TYPE` した型を使う列は write txn の再検証で拒否される
+- 型: 同じ Tx で作った ENUM 型を使う `CREATE TABLE` は Issue #3547 で受理する（列型の解決を共有 write txn から行う。
+  同じ Tx で `DROP TYPE` した型は、利用可能な型が解決されなければ `42704`（`search_path` の後順位の SCHEMA に同名の型が残るときは、そちらへ解決され public 表からのスキーマ境界をまたぐ依存として `42501`）、依存列があれば `2BP01`）。同じ Tx の型を使う `ALTER TABLE ... ADD COLUMN` は
+  確定済みカタログを読むため `42704` のまま（受け皿 #3533）
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
 - 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: マテビューの作成・`REFRESH`・削除と索引、SCHEMA 配下の VIEW・SEQUENCE・型
   （内部キー `#<id>.…`）、要素つき `CREATE SCHEMA`、`DROP SCHEMA ... CASCADE`、`ALTER TABLE ... SET SCHEMA`、
-  `CREATE OR REPLACE VIEW`、`ALTER SEQUENCE ... RESTART`、SERIAL・IDENTITY 列。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
+  `CREATE OR REPLACE VIEW`、`ALTER SEQUENCE ... RESTART`。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
   対応しない
 - テスト: engine の `sql80_txn_object_ddl.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・内部 ID の再利用・権限・READ ONLY・拒否の形）、
   wire の `sql80_txn_object_ddl.rs`（psql 形・切断・暗黙 Tx）。拒否を固定していた既存テストは新しい挙動へ更新した
@@ -1331,6 +1331,41 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   `storage::commit_log` 側の経路が要るため本 Issue の対象外。
 - テスト: `crates/engine/tests/sql_t40_up/sql69_savepoint_write_marks.rs`、単体は
   `sql::savepoint`・`sql::transaction`。
+
+## Tx 内の SERIAL・IDENTITY 列（Issue #3553・SQL-80・TABLE-24 ポインタ）
+
+`CREATE TABLE` の SERIAL 系（`SMALLSERIAL`・`SERIAL`・`BIGSERIAL`）と `GENERATED ... AS IDENTITY` を、明示 Tx と
+暗黙 Tx（複数文メッセージ）で受理する（#3313 の暫定の `0A000` を外した）。
+
+- 入口: `sql::ddl::precheck_create_table_in_txn` が表スキーマと暗黙 SEQUENCE の宣言を返す。IDENTITY オプションの
+  `22023` などの意味検証はここで行い、DDL の印（`mark_ddl_started`）を立てる前に失敗する。何も書かない拒否のため、
+  Tx は失敗状態になっても savepoint まで `ROLLBACK TO` で戻せる（PostgreSQL と同じく Tx 自体は中断される）
+- 本体: `execute_create_table_in_txn` が、宣言があれば `catalog::sequence::create_table_with_implicit_sequences_in_txn`
+  を共有 write txn で呼ぶ。暗黙 SEQUENCE の定義・所有者・既定値・既定権限 ACL は表と同じ txn に積まれ、COMMIT で一括確定し、
+  ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
+  作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE の
+  定義も維持され、永続の状態行だけが savepoint 時点へ戻る（メモリ上のカーソルは戻らず、払い出した値も戻らない。`sql80_txn_serial_columns.rs` で確認）。
+  本体が途中で失敗した場合（暗黙 SEQUENCE を積んだ後の外部キー参照先の不在など）は Tx が `Failed` になり `COMMIT` は確定しない。
+  作成前に置いた有効な savepoint があり、エラーが復帰可能（`42P01` など）なら `ROLLBACK TO` で途中までの書き込みごと戻して
+  続けられる。ストレージエラー等の `XX000` は共有 write txn を破棄して復帰不可にする（`ROLLBACK` のみ）。この `XX000` 経路は fault-injection の手段が無いためテストでは固定していない（未固定）。
+  `commit_log::note_ddl` と表世代の bump は本体の直後に行い、commit は Tx 側が 1 回だけ行う
+- 再利用 ID: 暗黙 SEQUENCE の内部 ID の払い出しは `create_sequence_in_txn_evicting` を通り、その ID のメモリ上のカーソルを
+  全テナント分捨てて世代を進める（#3315）。ROLLBACK・`ROLLBACK TO`・接続断・期限切れ・commit 失敗の後に内部 ID のカウンタが
+  戻って ID が再利用されても、古いカーソルとセッションの `currval`・`lastval` を引き継がない
+- COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。ただし SEQUENCE の定義ごと消えるため、
+  同じ名前で作り直すと START から始まる。
+  巻き戻した作成は名前を占有し続けず、再作成では通常の命名規則が働く（`choose_implicit_sequence_name_in_txn` が残存する
+  同名の関係を検査するため、先に `s_id_seq` があれば衝突番号が付く）
+- 中断: 暗黙 SEQUENCE の作成は列ごと（間引きなしの `interrupt::check_now_reason`）・名前候補ごと（間引き付きの `check_reason`）に中断確認点を持ち、Tx の持続時間上限・
+  `statement_timeout` に当たると `CatalogError::Interrupted` で文を打ち切る（`57014`。Tx の上限なら `54000`）。writer を保持したまま
+  長く作り続けない
+- `IF NOT EXISTS` で既存名のときは何も作らず、DDL の印も立てない
+- 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
+  受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表（#3533）
+- テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`〔作成前後の savepoint〕・暗黙 SEQUENCE 作成後の表の作成失敗・再作成時の命名・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
+  再オープン後の継続、作成途中の失敗の網羅〔失敗の種類 x savepoint x 終わり方の表駆動〕）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
+- PostgreSQL 17 との照合: 主要シナリオ（COMMIT 後の採番、ROLLBACK 後の `42P01`、作り直し後の採番、`ROLLBACK TO`、`IF NOT EXISTS`、
+  IDENTITY ALWAYS の明示値 `428C9`、不正オプション `22023`）を実機で確認し、SQLSTATE と値が一致した
 
 ## savepoint 巻き戻しとカーソル（Issue #1946・SQL-69・WIRE-15 ポインタ）
 

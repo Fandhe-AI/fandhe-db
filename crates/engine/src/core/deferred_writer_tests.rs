@@ -246,26 +246,47 @@ fn ddl_in_explicit_txn_takes_writer_and_rolls_back_cleanly() {
     assert!(core.storage.get_table_schema("t9").is_err());
 }
 
-/// SERIAL 列を持つ `CREATE TABLE` は Tx 内では `0A000`（暗黙 SEQUENCE の採番状態が ROLLBACK で戻らないため）。
+/// SERIAL 列を持つ `CREATE TABLE` は明示 Tx 内で受理され（SQL-80・Issue #3553。旧挙動は `0A000`）、表と暗黙
+/// SEQUENCE は共有 write txn に積まれる。COMMIT で確定し、ROLLBACK では表も暗黙 SEQUENCE も残らない。
 #[test]
-fn serial_column_ddl_in_explicit_txn_is_rejected() {
+fn serial_column_ddl_in_explicit_txn_is_accepted_and_follows_commit_or_rollback() {
     let (core, _g) = new_core("deferred-writer-ddl-serial");
     let caller = ctx("tenant-a");
     let mut session = SessionState::default();
     session.allow_ddl();
+
+    // ROLLBACK: DDL の印と writer は立つが、表は残らない。
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &caller,
-            &mut session,
-            &mut txn,
-            "CREATE TABLE t9 (id BIGINT PRIMARY KEY, n SERIAL)",
-        )
-        .expect_err("SERIAL is rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &caller,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE t9 (id BIGINT PRIMARY KEY, n SERIAL)",
+    )
+    .expect("SERIAL is accepted");
+    assert!(txn.write_txn().is_some());
+    assert!(txn.has_ddl());
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    assert!(core.storage.get_table_schema("t9").is_err());
+
+    // COMMIT: 表が確定する。
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &caller,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE t9 (id BIGINT PRIMARY KEY, n SERIAL)",
+    )
+    .expect("SERIAL is accepted again");
+    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
+        .expect("commit");
+    assert!(core.storage.get_table_schema("t9").is_ok());
 }
 
 /// 一時表だけを触る Tx は永続側の writer を取らない。

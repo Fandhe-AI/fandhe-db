@@ -425,7 +425,7 @@ RENAME の追従と `RESTART IDENTITY`・依存 DEFAULT の `2BP01`・原子性�
 ### 12.3 対象外・申し送り
 
 - IDENTITY（`GENERATED ... AS IDENTITY`・428C9）は #1695 で着地した（§13）。`id` 列の SERIAL・IDENTITY 化は #2197・#1696
-- SQL の `OWNED BY` 句、`ADD COLUMN ... SERIAL`（既存行への採番補完）、`AS smallint/integer` の型タグ
+- SQL の `OWNED BY` 句、`ADD COLUMN ... SERIAL`（既存行への採番補完。Tx 内も同じ `0A000` で、受け皿は #3533〔F4・オーナー判断待ち〕）、`AS smallint/integer` の型タグ
 - 修飾名・SCHEMA の追随は #1711・#1717。`pg_get_serial_sequence` と information_schema 相当の表示
 - NoSQL DDL の `serial` 型、DROP TABLE の CASCADE で依存 DEFAULT を連鎖削除すること
 
@@ -472,3 +472,17 @@ SEQUENCE を進めないこと・UPDATE・`OVERRIDING`・DDL の組み合わせ�
 COPY の `DEFAULT nextval` 列は引き続き `0A000`。移行済み表の疑似列 `id` の省略は、COPY・複数行
 INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[migrated-id-identity.md](migrated-id-identity.md)
 の D8・D9）。
+
+## Issue #3553 実装記録（Tx 内の SERIAL・IDENTITY 列と D4 の関係）
+
+- 暗黙 SEQUENCE は表と同じ共有 write txn に積む（`create_table_with_implicit_sequences_in_txn`）。メモリ上の採番値は D4 のとおり
+  非トランザクション性のままで、採番のたびに状態行を同じ txn へ書く。状態行・定義・既定値は COMMIT で表と一緒に確定し、
+  ROLLBACK では内部 ID のカウンタごと戻る
+- `ROLLBACK TO` は、表の作成前の savepoint へ戻した場合に表・暗黙 SEQUENCE の定義・状態行をまとめて消す。作成後の savepoint
+  へ戻した場合は表と SEQUENCE の定義が残り、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは戻らず進んだままなので、
+  戻した後の採番は進んだカーソルから続く（払い出した値は戻らない）
+- ROLLBACK 後に残るメモリ上のカーソルは、次の払い出しで捨てられる孤児だけ（`create_sequence_in_txn_evicting`。#3315）。再利用 ID が古い
+  カーソル・セッションの `currval`・`lastval` を引き継がない
+- COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。SEQUENCE ごと消えるため、作り直すと START から始まる
+- crash の契約（TABLE-24 (4)）・operation_id 台帳は変えない（`make crash-test-sequence`）
+- 設計記録: `explicit-transaction.md`「Tx 内の SERIAL・IDENTITY 列」
