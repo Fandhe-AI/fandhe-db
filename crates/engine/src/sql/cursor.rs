@@ -412,22 +412,45 @@ pub(crate) fn validate_move_tokens(
 
 /// `FETCH`／`MOVE` が共有する構文解析本体。`kind` はエラー文言の出し分けにだけ使う。
 ///
-/// 区切り語（`FROM`／`IN`）が必須の従来（main）の文法で読む。区切り語を省いた形は、入口で
-/// [`insert_omitted_delimiter`] が `FROM` を補ってから渡すため、ここへ届いた時点で区切り語を伴う。
-/// 区切り語が無いまま届いた文（引用付き識別子を含む文・PL/pgSQL の動的文字列など）は従来どおり拒否する。
+/// 区切り語（`FROM`／`IN`）が必須の従来（main）の文法で、判定の順序もエラー文言も main と同一に読む。
+/// 区切り語を省いた形は、入口で [`insert_omitted_delimiter`] が `FROM` を補ってから渡すため、ここへ届いた
+/// 時点で区切り語を伴う。区切り語が無いまま届いた文（引用付き識別子を含む文・PL/pgSQL の動的文字列など）は
+/// 従来どおり拒否する（省略形の検出に使う [`parse_motion_lenient`] とは別の経路）。
 fn parse_motion_tokens(
     tokens: &[Token],
     result_limits: &crate::result_limits::ResultLimits,
     kind: CursorMotion,
 ) -> Result<(String, FetchDirection), SqlSurfaceError> {
-    match parse_motion_lenient(tokens, result_limits, kind)? {
-        (name, direction, true) => Ok((name, direction)),
-        (_, _, false) => Err(SqlSurfaceError::unsupported("expected FROM or IN")),
+    // 末尾の単一 `;` を受理する（Issue #3171）。
+    let tokens = crate::sql::lexer::strip_one_trailing_semicolon(tokens);
+    let rest = tokens.split_first().map_or(&[][..], |(_, tail)| tail);
+    let (direction, rest) = parse_fetch_direction(rest, result_limits, kind, false)?;
+    let rest = match rest.split_first() {
+        Some((Token::Keyword(Keyword::From), tail)) => tail,
+        Some((Token::Ident(w), tail)) if w.eq_ignore_ascii_case("IN") => tail,
+        _ => return Err(SqlSurfaceError::unsupported("expected FROM or IN")),
+    };
+    let (name_token, rest) = rest.split_first().ok_or_else(|| {
+        SqlSurfaceError::unsupported(format!("malformed {} statement", kind.label()))
+    })?;
+    let (Token::Ident(raw_name) | Token::QuotedNull(raw_name)) = name_token else {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "malformed {} statement",
+            kind.label()
+        )));
+    };
+    let name = validate_cursor_name(raw_name)?;
+    if !rest.is_empty() {
+        return Err(SqlSurfaceError::unsupported(format!(
+            "unsupported clause after {} statement",
+            kind.label()
+        )));
     }
+    Ok((name, direction))
 }
 
-/// 区切り語の省略も読む構文解析（`(名前, 向き, 区切り語を明示したか)`）。[`parse_motion_tokens`] が
-/// 区切り語必須の判定に、[`insert_omitted_delimiter`] が省略形の検出に使う。
+/// 区切り語の省略も読む構文解析（`(名前, 向き, 区切り語を明示したか)`）。[`insert_omitted_delimiter`] が
+/// 省略形の検出にだけ使う（区切り語必須の検証 [`parse_motion_tokens`] はここを通らない）。
 fn parse_motion_lenient(
     tokens: &[Token],
     result_limits: &crate::result_limits::ResultLimits,
@@ -501,7 +524,7 @@ fn parse_motion_rest(
     result_limits: &crate::result_limits::ResultLimits,
     kind: CursorMotion,
 ) -> Result<(String, FetchDirection, bool), SqlSurfaceError> {
-    let (direction, rest) = parse_fetch_direction(rest, result_limits, kind)?;
+    let (direction, rest) = parse_fetch_direction(rest, result_limits, kind, true)?;
     // `FROM`／`IN` は PG17 と同じく任意（Issue #3556）。
     let (rest, explicit) = match rest.split_first() {
         Some((Token::Keyword(Keyword::From), tail)) => (tail, true),
@@ -615,6 +638,7 @@ fn parse_fetch_direction<'a>(
     rest: &'a [Token],
     result_limits: &crate::result_limits::ResultLimits,
     kind: CursorMotion,
+    lenient: bool,
 ) -> Result<(FetchDirection, &'a [Token]), SqlSurfaceError> {
     let malformed =
         || SqlSurfaceError::unsupported(format!("malformed {} statement", kind.label()));
@@ -665,7 +689,9 @@ fn parse_fetch_direction<'a>(
     }
     if is("FORWARD") || is("BACKWARD") {
         let backward = is("BACKWARD");
-        if at_name_or_from_in(tail) {
+        // 区切り語を省いた形の検出（`lenient`）では、直後が名前でも件数なしとして読む。区切り語必須の検証では
+        // 従来どおり区切り語の直前だけを件数なしとし、名前が来れば件数として読んで main と同じ誤りにする。
+        if (lenient && at_name_or_from_in(tail)) || at_from_or_in(tail) {
             let n = next_one()?;
             let direction = if backward {
                 FetchDirection::Backward(n)
@@ -2654,9 +2680,11 @@ mod tests {
 /// コメント・空白の掛け合わせを機械的に作り、期待値は `testdata/fetch_move_main_parity.tsv`
 /// （列: 文・main の結果・本実装の結果）に固定する。区切り語の省略を受理する以外は main と変えない
 /// 契約と、省略形の結果が「同じ文に `FROM` を補った形の main の結果」と一致することを守る。
-/// 表の再生成手順: 生成軸を変えたら、各文について「main の結果」を、公開の字句解析の返り値を区切り語必須の
-/// 構文検証（[`outcome_of_tokens`]）へ直接渡して求め（この方式が main と一致することは、実際に main を
-/// ビルドして得た 3542 行で確認済み）、「本実装の結果」を [`outcome`] で求めて 3 列の TSV に書き出す。
+/// 表の再生成手順: 生成軸を変えたら、「main の結果」は 4fe153f7（本機能を入れる前の main）を実際にビルドして、
+/// 各文を公開の字句解析→構文検証へ渡した結果（SQLSTATE とエラー文言を含む。例: `ERR 42601 <文言>`）を採取する。
+/// 「本実装の結果」は [`outcome`] で求めて 3 列の TSV に書き出す。本実装の結果が main と食い違ってよいのは、
+/// 引用付き識別子を含まず区切り語を省いただけの形の受理（main が `42601`）だけで、エラー文言を含む他の全行は
+/// main と完全に一致する（最終版は 3712 行で確認済み）。
 #[cfg(test)]
 mod motion_parity {
     use super::*;
@@ -2990,7 +3018,7 @@ mod motion_parity {
             Ok(CursorStatement::Fetch { name, direction })
             | Ok(CursorStatement::Move { name, direction }) => format!("OK {name} {direction:?}"),
             Ok(other) => format!("OTHER {other:?}"),
-            Err(e) => format!("ERR {}", e.wire_code()),
+            Err(e) => format!("ERR {} {}", e.wire_code(), e),
         }
     }
 
@@ -3002,12 +3030,19 @@ mod motion_parity {
         if !is_motion || quoted {
             return None;
         }
-        let has_delimiter = tokens.iter().skip(1).any(|t| {
-            matches!(t, Token::Keyword(Keyword::From))
-                || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
-        });
         let end = crate::sql::lexer::strip_one_trailing_semicolon(tokens).len();
-        if has_delimiter || end < 2 {
+        if end < 2 {
+            return None;
+        }
+        // 区切り語の検出は名前候補（末尾の 1 トークン）の直前までに絞る。末尾の `IN` は名前候補で、
+        // 区切り語ではない（`FETCH NEXT in` は省略形で、名前 `in` は拒否される）。
+        let has_delimiter = tokens.get(1..end - 1).is_some_and(|mid| {
+            mid.iter().any(|t| {
+                matches!(t, Token::Keyword(Keyword::From))
+                    || matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("IN"))
+            })
+        });
+        if has_delimiter {
             return None;
         }
         let name_is_in =
@@ -3049,7 +3084,7 @@ mod motion_parity {
             assert_eq!(changed, main != now, "挿入は省略形の受理と一致する: {sql}");
             if changed {
                 assert!(!quoted_label(&sql), "{sql}");
-                assert_eq!(main, "ERR 42601", "{sql}");
+                assert!(main.starts_with("ERR 42601 "), "{sql}");
                 assert_eq!(normalized.len(), public.len() + 1, "{sql}");
                 let from_at = normalized
                     .iter()
@@ -3078,6 +3113,7 @@ mod motion_parity {
         let main_of: std::collections::HashMap<&str, &str> =
             rows.iter().map(|r| (r[0], r[1])).collect();
         let mut mismatches = Vec::new();
+        let mut checked_in_name_rows = 0usize;
         for (case, row) in cases.iter().zip(&rows) {
             let [key, main, now] = row[..] else {
                 panic!("不正な行: {row:?}");
@@ -3095,6 +3131,11 @@ mod motion_parity {
                 if let Some((twin, name_is_in)) = omitted_twin(quoted_label(&sql), &public) {
                     let want = outcome_of_tokens(&twin);
                     if want.starts_with("OK ") {
+                        if name_is_in {
+                            // 末尾が `IN` の形: 明示形（`FROM in`）は受理され、省略形は拒否される。
+                            assert!(!now.starts_with("OK "), "省略形は拒否: {sql}");
+                            checked_in_name_rows += 1;
+                        }
                         if now.starts_with("OK ") {
                             assert_eq!(want, now, "FROM を補った形と一致: {sql}");
                         } else {
@@ -3117,13 +3158,13 @@ mod motion_parity {
                     !quoted_label(&sql) && !has_delimiter,
                     "main との差は引用を含まず区切り語を省いた形に限る: {sql}"
                 );
-                assert_eq!(main, "ERR 42601", "{sql}");
+                assert!(main.starts_with("ERR 42601 "), "{sql}");
                 assert!(now.starts_with("OK "), "{sql}");
             }
             // 省略形の結果 = 同じ文に FROM を補った形の main の結果（件数上限の 22000 も同じ）。
             let plain =
                 !sql.contains(['"', ';', '/', '-', '\n', '\t', '$']) && !sql.starts_with(' ');
-            if plain && (now.starts_with("OK ") || now == "ERR 22000") {
+            if plain && (now.starts_with("OK ") || now.starts_with("ERR 22000 ")) {
                 if let Some((prefix, last)) = sql.rsplit_once(' ') {
                     let with_from = format!("{prefix} FROM {last}");
                     let toks: Vec<&str> = sql.split(' ').collect();
@@ -3133,7 +3174,7 @@ mod motion_parity {
                         .any(|t| t.eq_ignore_ascii_case("FROM") || t.eq_ignore_ascii_case("IN"));
                     if omitted && toks.len() >= 2 {
                         if let Some(m) = main_of.get(with_from.as_str()) {
-                            if now.starts_with("OK ") || *m == "ERR 22000" {
+                            if now.starts_with("OK ") || m.starts_with("ERR 22000 ") {
                                 assert_eq!(*m, now, "FROM を補った形の main と一致: {sql}");
                             }
                         }
@@ -3141,6 +3182,10 @@ mod motion_parity {
                 }
             }
         }
+        assert!(
+            checked_in_name_rows > 0,
+            "末尾が IN の形を実際に確認している"
+        );
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }

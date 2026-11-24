@@ -372,6 +372,23 @@ fn execute_string_cursor_motion_without_delimiter_stays_syntax_error() {
     }
 }
 
+/// 動的 SQL の拒否のエラー文言は main と同じ（区切り語必須の構文検証は従来の判定順・文言のまま）。
+#[test]
+fn execute_string_cursor_motion_keeps_main_error_messages() {
+    let (core, _g) = setup("sql68-exec-motion-msg", None, None, LedgerMode::Optional);
+    for (stmt, want) in [
+        ("FETCH c", "malformed FETCH statement"),
+        ("MOVE c", "malformed MOVE statement"),
+        ("FETCH FORWARD c", "malformed FETCH statement"),
+        ("FETCH NEXT c", "expected FROM or IN"),
+    ] {
+        let body = do_lit(&format!("BEGIN EXECUTE '{stmt}'; END"));
+        let (code, msg) = fail(&core, "alice", &body);
+        assert_eq!(code, "42601", "{stmt}");
+        assert!(msg.contains(want), "{stmt}: {msg}");
+    }
+}
+
 /// 上の拒否は `EXCEPTION WHEN syntax_error` で捕捉できる（従来どおりの条件名と SQLSTATE）。
 #[test]
 fn execute_string_cursor_motion_syntax_error_is_catchable() {

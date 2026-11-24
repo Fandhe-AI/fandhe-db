@@ -1365,3 +1365,24 @@ fn wire27_rollback_to_keeps_older_scroll_cursor_and_closes_newer_one() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
 }
+
+/// 区切り語必須の拒否の ErrorResponse のメッセージは main と同じ（Issue #3556）。区切り語を省いても
+/// 受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+#[test]
+fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    for (sql, message) in [
+        ("FETCH \"next\" c;", "expected FROM or IN"),
+        ("FETCH FORWARD \"c\";", "malformed FETCH statement"),
+        ("MOVE FORWARD \"c\";", "malformed MOVE statement"),
+    ] {
+        simple_ok(&mut stream, "BEGIN;", "BEGIN");
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate_and_message(&mut stream, "42601", message);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    }
+}

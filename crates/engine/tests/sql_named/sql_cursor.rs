@@ -2423,3 +2423,37 @@ fn omitted_delimiter_matches_explicit_form_through_search_path_and_temp_routes()
         );
     }
 }
+
+/// 区切り語必須の拒否のエラー文言は main と同じ（Issue #3556）。簡易クエリ・拡張クエリ（Parse）の両方で、
+/// 区切り語を省いても受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+#[test]
+fn rejected_forms_keep_main_error_messages_on_simple_and_extended_paths() {
+    let (engine, path) = new_core();
+    let _cleanup = CleanupGuard(path);
+    let caller = ctx("tenant-a");
+    seed_rows(&engine, &caller, 2);
+    let cases = [
+        (r#"FETCH "next" c"#, "expected FROM or IN"),
+        ("FETCH NEXT c d", "expected FROM or IN"),
+        (r#"FETCH FORWARD "c""#, "malformed FETCH statement"),
+        (r#"MOVE FORWARD "c""#, "malformed MOVE statement"),
+    ];
+    for (sql, want) in cases {
+        let mut session = SessionState::default();
+        let mut txn = engine.new_session_transaction();
+        engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
+            .expect("begin");
+        let e = engine
+            .execute_sql_in_txn(&caller, &mut session, &mut txn, sql)
+            .expect_err(sql);
+        assert_eq!(e.wire_code(), "42601", "{sql}");
+        assert!(e.to_string().contains(want), "simple {sql}: {e}");
+        let e = engine
+            .parse_sql_prepared_with_declared_in_session(&session, sql, &[])
+            .map(|_| ())
+            .expect_err(sql);
+        assert_eq!(e.wire_code(), "42601", "{sql}");
+        assert!(e.to_string().contains(want), "extended {sql}: {e}");
+    }
+}
