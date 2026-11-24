@@ -770,6 +770,40 @@ fn move_over_extended_query_describes_no_data_and_moves_position() {
     assert_eq!(read_command_complete(&mut stream), "ROLLBACK");
     read_ready_for_query(&mut stream);
 }
+/// `FROM`／`IN` を省いた `FETCH`／`MOVE` も拡張クエリで同じ Describe・Execute になり、
+/// portal はカーソル `c` に束縛される（束縛したカーソルを閉じた後の再 Execute は `34000`）。
+#[test]
+fn fetch_and_move_without_from_or_in_over_extended_query() {
+    let (core, _guard) = new_core_with_documents_table();
+    seed_rows(&core, 5);
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    begin_and_declare_c(&mut stream, "SCROLL");
+
+    let (described, ids, tag) = run_extended(&mut stream, "FETCH NEXT c", 0);
+    assert!(described);
+    assert_eq!((ids, tag.as_str()), (vec!["1".to_string()], "FETCH 1"));
+    let (described, ids, tag) = run_extended(&mut stream, "MOVE c", 0);
+    assert!(!described, "MOVE describes as NoData");
+    assert_eq!((ids.len(), tag.as_str()), (0, "MOVE 1"));
+    let (_, ids, tag) = run_extended(&mut stream, "FETCH c;", 0);
+    assert_eq!((ids, tag.as_str()), (vec!["3".to_string()], "FETCH 1"));
+    sync_and_expect_status(&mut stream, b'T');
+
+    // 束縛した portal はカーソル `c` を指す: Bind 後に閉じると Execute は 34000。
+    parse_and_bind(&mut stream, "sb", "pb", "FETCH c");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z');
+    simple_ok(&mut stream, "CLOSE c", "CLOSE CURSOR");
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("pb", 0));
+    assert_eq!(read_error_sqlstate(&mut stream), "34000");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'Z');
+    simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
+}
 // --- SCROLL／MOVE の拡張クエリ（Issue #3337・WIRE-27・WIRE-15） ------------------------
 
 /// `DataRow` 本体（列数 i16 → 各列 長さ i32 ＋値）の第 1 列の文字列。

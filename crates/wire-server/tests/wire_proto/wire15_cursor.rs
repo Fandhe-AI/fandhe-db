@@ -1078,6 +1078,90 @@ fn wire27_move_backward_on_no_scroll_is_55000_and_unknown_name_is_34000() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
 }
+// --- FROM／IN を省いた FETCH／MOVE（Issue #3556・WIRE-27・WIRE-15） -----------------------
+
+/// psql と同じ末尾 `;` 付きの単独送信で、`FROM`／`IN` を省いた各形が `FROM` 付きと同じ行・タグで返る。
+/// 構文として拒否する形は `42601`（ReadyForQuery は `E`）、不在名は `34000`。
+#[test]
+fn wire27_fetch_and_move_without_from_or_in_over_simple_query() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+
+    simple_ok(&mut stream, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut stream,
+        "DECLARE c SCROLL CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    let script: &[(&str, &[&str], &str)] = &[
+        ("FETCH c;", &["1"], "FETCH 1"),
+        ("FETCH NEXT c;", &["2"], "FETCH 1"),
+        ("FETCH 2 c;", &["3", "4"], "FETCH 2"),
+        ("FETCH PRIOR c;", &["3"], "FETCH 1"),
+        ("FETCH FORWARD 1 c;", &["4"], "FETCH 1"),
+        ("FETCH BACKWARD c;", &["3"], "FETCH 1"),
+        ("FETCH FIRST c;", &["1"], "FETCH 1"),
+        ("FETCH LAST c;", &["5"], "FETCH 1"),
+        ("FETCH ABSOLUTE 2 c;", &["2"], "FETCH 1"),
+        ("FETCH RELATIVE 1 c;", &["3"], "FETCH 1"),
+        ("FETCH BACKWARD ALL c;", &["2", "1"], "FETCH 2"),
+        ("FETCH ALL c;", &["1", "2", "3", "4", "5"], "FETCH 5"),
+    ];
+    for (sql, expect_ids, expect_tag) in script {
+        send_simple_query(&mut stream, sql);
+        let (page, tag) = read_fetch_page(&mut stream);
+        assert_eq!(&tag, expect_tag, "{sql}");
+        let want: Vec<String> = expect_ids.iter().map(|s| s.to_string()).collect();
+        assert_eq!(page, want, "{sql}");
+    }
+    simple_ok(&mut stream, "MOVE ABSOLUTE 0 c;", "MOVE 0");
+    simple_ok(&mut stream, "MOVE c;", "MOVE 1");
+    simple_ok(&mut stream, "MOVE ALL c;", "MOVE 4");
+    simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+
+    for (sql, code) in [
+        ("FETCH ALL;", "42601"),
+        ("FETCH NEXT IN;", "42601"),
+        ("FETCH missing_cursor;", "34000"),
+        ("MOVE missing_cursor;", "34000"),
+    ] {
+        simple_ok(&mut stream, "BEGIN;", "BEGIN");
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate(&mut stream, code);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    }
+}
+
+/// 省略形でも他テナントのカーソルは見えず、不在名と同じ `34000` になる。
+#[test]
+fn wire27_fetch_and_move_without_from_or_in_do_not_cross_tenants() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[
+        ("alice", "tenant-a", "correct-horse"),
+        ("bob", "tenant-b", "battery-staple"),
+    ]);
+    let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    simple_ok(&mut alice, "BEGIN;", "BEGIN");
+    simple_ok(
+        &mut alice,
+        "DECLARE c SCROLL CURSOR FOR SELECT id FROM docs LIMIT 100;",
+        "DECLARE CURSOR",
+    );
+    let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+    for sql in ["FETCH c;", "FETCH LAST c;", "MOVE c;", "MOVE ALL c;"] {
+        simple_ok(&mut bob, "BEGIN;", "BEGIN");
+        send_simple_query(&mut bob, sql);
+        expect_error_response_with_sqlstate(&mut bob, "34000");
+        assert_eq!(read_ready_for_query_status(&mut bob), b'E', "{sql}");
+        simple_ok(&mut bob, "ROLLBACK;", "ROLLBACK");
+    }
+    simple_ok(&mut alice, "ROLLBACK;", "ROLLBACK");
+}
+
 // --- 3 テナントの越境・NO SCROLL の境界・savepoint（Issue #3337・WIRE-27・WIRE-15） --------
 
 /// 3 テナントの行（id の範囲・`lang` の印・行数を分ける）。他テナントへ見えない可視性で入れる。
@@ -1280,4 +1364,25 @@ fn wire27_rollback_to_keeps_older_scroll_cursor_and_closes_newer_one() {
     expect_error_response_with_sqlstate(&mut stream, "34000");
     assert_eq!(read_ready_for_query_status(&mut stream), b'E');
     simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+}
+
+/// 区切り語必須の拒否の ErrorResponse のメッセージは main と同じ（Issue #3556）。区切り語を省いても
+/// 受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+#[test]
+fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
+    let (core, _guard) = new_core_with_rows();
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine(&users_path, core);
+    let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    for (sql, message) in [
+        ("FETCH \"next\" c;", "expected FROM or IN"),
+        ("FETCH FORWARD \"c\";", "malformed FETCH statement"),
+        ("MOVE FORWARD \"c\";", "malformed MOVE statement"),
+    ] {
+        simple_ok(&mut stream, "BEGIN;", "BEGIN");
+        send_simple_query(&mut stream, sql);
+        expect_error_response_with_sqlstate_and_message(&mut stream, "42601", message);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        simple_ok(&mut stream, "ROLLBACK;", "ROLLBACK");
+    }
 }
