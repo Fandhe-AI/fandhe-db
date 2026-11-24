@@ -525,16 +525,15 @@ fn cursor_fetch_statements_still_parse() {
         "FETCH ABSOLUTE -1 FROM c",
         "FETCH RELATIVE 2 FROM c",
         "FETCH BACKWARD ALL FROM c",
+        // FROM／IN の省略形（Issue #3556）。
+        "FETCH PRIOR c",
+        "FETCH c",
     ] {
         let parsed = core.parse_sql(sql);
         assert!(parsed.is_ok(), "{sql}: {:?}", parsed.err());
     }
-    // カーソル文の文法外（`FETCH FIRST n ROWS ONLY` 形・`FROM` の省略）は従来どおり構文エラー。
-    for sql in [
-        "FETCH FIRST 2 ROWS ONLY",
-        "FETCH PRIOR c",
-        "FETCH FIRST FROM",
-    ] {
+    // カーソル文の文法外（`FETCH FIRST n ROWS ONLY` 形・名前の欠落）は従来どおり構文エラー。
+    for sql in ["FETCH FIRST 2 ROWS ONLY", "FETCH FIRST FROM"] {
         assert_eq!(
             core.parse_sql(sql).err().map(|e| e.wire_code()),
             Some("42601"),
