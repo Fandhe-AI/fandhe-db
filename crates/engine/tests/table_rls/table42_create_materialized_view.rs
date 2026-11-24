@@ -105,11 +105,18 @@ fn open_storage(label: &str) -> (Storage, std::path::PathBuf, CleanupGuard) {
     (storage, path, guard)
 }
 
+/// 実体化対象。実体化は実行者が対象のすべての文脈を包含する場合に限る（#3629）ため、alice の
+/// 許可可視性違いの 2 文脈（Public+Private・Public のみ）を注入する（別テナントの文脈は拒否の固定へ）。
 fn all_contexts() -> Vec<PolicyContext> {
+    vec![ctx("alice"), public_only_ctx("alice")]
+}
+
+/// 別テナントの文脈を含む注入集合（alice・bob・carol）。どの実行者でも `WITH DATA` の実体化は拒否される。
+fn cross_tenant_contexts() -> Vec<PolicyContext> {
     vec![ctx("alice"), ctx("bob"), ctx("carol")]
 }
 
-/// 実体化対象を alice・bob・carol に注入した core。
+/// 実体化対象を alice の 2 文脈に注入した core。
 fn open_core(label: &str) -> (EngineCore, CleanupGuard) {
     let (storage, _path, guard) = open_storage(label);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
@@ -183,16 +190,20 @@ fn cells(result: &QueryResult) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// 各テナントで `mv_sql`（matview の読み取り）と `direct_sql`（本文の直接実行）の結果が一致する。
+/// 注入した各文脈で `mv_sql`（matview の読み取り）と `direct_sql`（本文の直接実行）の結果が一致する。
 fn assert_matches_direct(core: &EngineCore, mv_sql: &str, direct_sql: &str) {
-    for tenant in ["alice", "bob", "carol"] {
-        let via_mv = query(core, tenant, mv_sql).unwrap_or_else(|e| panic!("{mv_sql}: {e:?}"));
-        let direct =
-            query(core, tenant, direct_sql).unwrap_or_else(|e| panic!("{direct_sql}: {e:?}"));
+    for (label, context) in [
+        ("alice", ctx("alice")),
+        ("alice-public-only", public_only_ctx("alice")),
+    ] {
+        let via_mv =
+            query_with(core, &context, mv_sql).unwrap_or_else(|e| panic!("{mv_sql}: {e:?}"));
+        let direct = query_with(core, &context, direct_sql)
+            .unwrap_or_else(|e| panic!("{direct_sql}: {e:?}"));
         assert_eq!(
             cells(&via_mv),
             cells(&direct),
-            "tenant {tenant}: {mv_sql} vs {direct_sql}"
+            "context {label}: {mv_sql} vs {direct_sql}"
         );
     }
 }
@@ -205,7 +216,7 @@ fn tag_rows(outcome: &SqlOutcome) -> (bool, bool, Option<u64>) {
 }
 
 #[test]
-fn with_data_matches_direct_execution_for_every_tenant() {
+fn with_data_matches_direct_execution_for_every_context() {
     let (core, _g) = open_core("t42-direct");
     create_ok(
         &core,
@@ -276,31 +287,133 @@ fn tenants_do_not_see_each_others_private_rows_or_counts() {
     let (skipped, populated, own) = tag_rows(&outcome);
     assert!(!skipped && populated);
     assert_eq!(own, Some(5));
-    let bob = query(&core, "bob", "SELECT body FROM mv_b LIMIT 100").unwrap();
-    let bodies: Vec<String> = bob
-        .rows
-        .iter()
-        .map(|r| match &r.cells[0] {
-            Cell::Text(t) => t.clone(),
-            other => panic!("unexpected cell {other:?}"),
-        })
-        .collect();
-    assert!(bodies.contains(&"b2".to_string()) && bodies.contains(&"b3".to_string()));
-    assert!(!bodies.contains(&"a4".to_string()), "alice private leaked");
-    assert!(!bodies.contains(&"c1".to_string()), "carol private leaked");
+    let bodies_of = |context: &PolicyContext| -> Vec<String> {
+        query_with(&core, context, "SELECT body FROM mv_b LIMIT 100")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| match &r.cells[0] {
+                Cell::Text(t) => t.clone(),
+                other => panic!("unexpected cell {other:?}"),
+            })
+            .collect()
+    };
+    // Public のみの文脈には自分の private（a4）も、他テナントの private も出ない。
+    let public_bodies = bodies_of(&public_only_ctx("alice"));
+    assert_eq!(public_bodies.len(), 4);
+    assert!(!public_bodies.contains(&"a4".to_string()));
+    for leaked in ["b2", "b3", "c1"] {
+        assert!(
+            !public_bodies.contains(&leaked.to_string()),
+            "{leaked} leaked"
+        );
+    }
+    // 他テナントの文脈は実体化の対象外で、行も件数も返らない（固定の 55000）。
+    for tenant in ["bob", "carol"] {
+        assert_eq!(
+            err_code(&core, tenant, "SELECT body FROM mv_b LIMIT 100"),
+            "55000"
+        );
+    }
+}
+
+// 対象ビヘイビア: TABLE-42（#3629 の判断）。実体化は、実行者が対象のすべての文脈を包含する場合に限る。
+// 別テナントの文脈を含むなら、走査・名前の判定・カタログ変更の前に固定文言の 42501 で拒否する。
+#[test]
+fn cross_tenant_contexts_reject_with_data_before_any_scan_or_lookup() {
+    let (storage, _p, _g) = open_storage("t42-cross-reject");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(cross_tenant_contexts());
+    for sql in [
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs",
+        // 本文の束縛・名前の存在判定より前に拒否される（対象の有無・本文の可否を返さない）。
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM missing_table",
+        "CREATE MATERIALIZED VIEW docs AS SELECT body FROM docs",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS docs AS SELECT body FROM docs",
+    ] {
+        let mut session = allowed_session();
+        let e = ddl(&core, "alice", &mut session, sql).expect_err(sql);
+        assert_eq!(e.wire_code(), "42501", "{sql}");
+        // 他テナントの存在・件数を含まない固定文言。
+        let shown = format!("{e} {}", e.client_message());
+        for word in ["bob", "carol"] {
+            assert!(!shown.contains(word), "{sql}: {shown}");
+        }
+    }
+    // 何も作られていない。
+    assert_eq!(
+        err_code(&core, "alice", "SELECT body FROM mv_x LIMIT 1"),
+        "42P01"
+    );
+    // 評価量（他テナントの行数上限）を変えても同じ応答になる（成否・応答が他テナントの量に依存しない）。
+    let (storage, _p2, _g2) = open_storage("t42-cross-reject-limit");
+    let limited = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_result_limits(ResultLimits::new(5))
+        .with_materialization_contexts(cross_tenant_contexts());
+    assert_eq!(
+        create_err(
+            &limited,
+            "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs"
+        ),
+        "42501"
+    );
+    // `WITH NO DATA` は実体化しないため従来どおり受理される（定義だけが残る）。
+    let outcome = create_ok(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_nd AS SELECT body FROM docs WITH NO DATA",
+    );
+    assert_eq!(tag_rows(&outcome), (false, false, None));
+}
+
+#[test]
+fn executor_narrower_than_a_target_context_is_rejected() {
+    let (core, _g) = open_core("t42-narrow-exec");
+    let narrow = public_only_ctx("alice");
+    let mut session = allowed_session();
+    // Public のみの実行者は、Private も見える文脈（alice の完全な文脈）を包含しない。
+    let e = core
+        .execute_sql_in_session(
+            &narrow,
+            &mut session,
+            "CREATE MATERIALIZED VIEW mv_nr AS SELECT body FROM docs",
+        )
+        .expect_err("narrower executor must be rejected");
+    assert_eq!(e.wire_code(), "42501");
+    assert_eq!(
+        err_code(&core, "alice", "SELECT body FROM mv_nr LIMIT 1"),
+        "42P01"
+    );
+    // 同じ実行者でも、対象が自分の文脈だけなら受理される。
+    let (storage, _p, _g2) = open_storage("t42-narrow-own");
+    let own_only = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![public_only_ctx("alice")]);
+    let mut session = allowed_session();
+    own_only
+        .execute_sql_in_session(
+            &narrow,
+            &mut session,
+            "CREATE MATERIALIZED VIEW mv_nr AS SELECT body FROM docs",
+        )
+        .expect("an executor covering every target context is accepted");
 }
 
 #[test]
 fn creator_row_count_is_zero_when_creator_context_is_not_materialized() {
     let (storage, _p, _g) = open_storage("t42-own-zero");
+    // 作成者（alice の完全な文脈）を包含する、Public のみの文脈だけを注入する。
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_materialization_contexts(vec![ctx("bob")]);
+        .with_materialization_contexts(vec![public_only_ctx("alice")]);
     let outcome = create_ok(
         &core,
         "CREATE MATERIALIZED VIEW mv_z AS SELECT body FROM docs",
     );
     assert_eq!(tag_rows(&outcome), (false, true, None));
-    assert!(query(&core, "bob", "SELECT body FROM mv_z LIMIT 10").is_ok());
+    assert!(query_with(
+        &core,
+        &public_only_ctx("alice"),
+        "SELECT body FROM mv_z LIMIT 10"
+    )
+    .is_ok());
     assert_eq!(
         err_code(&core, "alice", "SELECT body FROM mv_z LIMIT 10"),
         "55000"
@@ -308,8 +421,24 @@ fn creator_row_count_is_zero_when_creator_context_is_not_materialized() {
 }
 
 #[test]
+fn another_tenants_context_alone_is_rejected_not_silently_skipped() {
+    let (storage, _p, _g) = open_storage("t42-other-only");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("bob")]);
+    assert_eq!(
+        create_err(
+            &core,
+            "CREATE MATERIALIZED VIEW mv_z AS SELECT body FROM docs"
+        ),
+        "42501"
+    );
+}
+
+#[test]
 fn contexts_outside_the_injected_set_are_not_populated() {
-    let (core, _g) = open_core("t42-outside");
+    let (storage, _p, _g) = open_storage("t42-outside");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("alice")]);
     create_ok(
         &core,
         "CREATE MATERIALIZED VIEW mv_o AS SELECT body FROM docs",
@@ -409,26 +538,28 @@ fn if_not_exists_is_a_noop_for_any_relation_kind() {
 }
 
 #[test]
-fn row_limit_is_per_context_and_other_context_failure_is_hidden() {
+fn row_limit_is_per_context_not_summed() {
     let (storage, _p, _g) = open_storage("t42-limit");
-    // alice の可視行は 5 行、bob は 6 行、carol は 5 行。上限 5 なら bob だけが超過する。
+    // alice の完全な文脈の可視行は 5 行、Public のみの文脈は 4 行。上限 5 なら両方が収まり、
+    // 合計（9 行）では数えない。
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_result_limits(ResultLimits::new(5))
         .with_materialization_contexts(all_contexts());
-    // 作成者以外の文脈の超過は作成者へ報告されない（成否の差による一致件数の探りを防ぐ）。
     let outcome = create_ok(
         &core,
         "CREATE MATERIALIZED VIEW mv_l AS SELECT body FROM docs",
     );
     assert_eq!(tag_rows(&outcome), (false, true, Some(5)));
-    // 超過した文脈（bob）は実体を持たず、空の正常結果ではなく 55000 で拒否される。
-    assert_eq!(
-        err_code(&core, "bob", "SELECT body FROM mv_l LIMIT 5"),
-        "55000"
-    );
     let r = query(&core, "alice", "SELECT body FROM mv_l LIMIT 5").unwrap();
     assert_eq!(r.rows.len(), 5);
-    // 作成者自身の文脈が超過するなら従来どおり 54000 で何も作られない。
+    let r = query_with(
+        &core,
+        &public_only_ctx("alice"),
+        "SELECT body FROM mv_l LIMIT 5",
+    )
+    .unwrap();
+    assert_eq!(r.rows.len(), 4);
+    // 実行者自身の文脈が超過するなら 54000 で何も作られない。
     let (storage3, _p3, _g3) = open_storage("t42-limit-own");
     let core3 = EngineCore::from_storage(storage3, Box::new(CpuScalarProvider))
         .with_result_limits(ResultLimits::new(4))
@@ -444,16 +575,6 @@ fn row_limit_is_per_context_and_other_context_failure_is_hidden() {
         err_code(&core3, "alice", "SELECT body FROM mv_l LIMIT 1"),
         "42P01"
     );
-    // 合計では数えない: alice だけを対象にすれば（5 行 = 上限ちょうど）成功する。
-    let (storage2, _p2, _g2) = open_storage("t42-limit-ok");
-    let core2 = EngineCore::from_storage(storage2, Box::new(CpuScalarProvider))
-        .with_result_limits(ResultLimits::new(5))
-        .with_materialization_contexts(vec![ctx("alice"), ctx("carol")]);
-    let outcome = create_ok(
-        &core2,
-        "CREATE MATERIALIZED VIEW mv_l AS SELECT body FROM docs",
-    );
-    assert_eq!(tag_rows(&outcome), (false, true, Some(5)));
 }
 
 #[test]
@@ -609,13 +730,13 @@ fn definitions_and_entities_survive_reopen() {
             &core,
             "CREATE MATERIALIZED VIEW mv_r AS SELECT lang, body FROM docs",
         );
-        let before = query(&core, "bob", "SELECT lang, body FROM mv_r LIMIT 100").unwrap();
-        assert_eq!(before.rows.len(), 6);
+        let before = query(&core, "alice", "SELECT lang, body FROM mv_r LIMIT 100").unwrap();
+        assert_eq!(before.rows.len(), 5);
     }
     let reopened = Storage::open(&path).expect("reopen");
     let core = EngineCore::from_storage(reopened, Box::new(CpuScalarProvider));
-    let after = query(&core, "bob", "SELECT lang, body FROM mv_r LIMIT 100").unwrap();
-    assert_eq!(after.rows.len(), 6);
+    let after = query(&core, "alice", "SELECT lang, body FROM mv_r LIMIT 100").unwrap();
+    assert_eq!(after.rows.len(), 5);
     assert_eq!(
         err_code(&core, "dave", "SELECT lang FROM mv_r LIMIT 1"),
         "55000"

@@ -348,6 +348,14 @@ impl RowCheck {
     }
 }
 
+/// 成功を返す直前の最終確認（Issue #3555）。間引きを通さず、期限と poll スタック（切断・キャンセル）を
+/// 即時に評価する。`CHECK_STRIDE` 間引きの [`check`] は直前の書き込み中に生じた期限切れ・切断を
+/// 見逃しうるため、MATERIALIZED VIEW の DDL 本体が最後のカタログ変更の後に呼ぶ（自動コミットでは
+/// この後の commit が確定になる）。抑止区間・再入の扱いは [`check`] と同一。
+pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+    check_due()
+}
+
 /// [`RowCheck::tick`] の評価点。間引きを通さず即時に判定する。
 #[cold]
 #[inline(never)]

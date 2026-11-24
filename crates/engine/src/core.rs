@@ -4609,6 +4609,10 @@ impl EngineCore {
     /// `wire-server` が起動時に認証構成（UserStore）のテナント集合から導出した文脈を 1 回だけ
     /// 注入する。文脈は [`crate::catalog::materialized::ContextKey`] で重複を除き、決定的な順序に
     /// 並べる。未呼び出し（Rust API の埋め込み・テスト）なら作成セッションの文脈だけを実体化する。
+    ///
+    /// 実体化（`WITH DATA` の `CREATE`・`REFRESH`）は、実行者がすべての対象文脈を包含する場合
+    /// （同一テナントで、対象の許可可視性が実行者の部分集合）に限り受理し、それ以外は走査の前に
+    /// `42501` で拒否する（#3629 の判断）。別テナントの文脈を含めると、誰が実行しても拒否される。
     pub fn with_materialization_contexts(mut self, contexts: Vec<PolicyContext>) -> Self {
         let mut keyed: Vec<(crate::catalog::materialized::ContextKey, PolicyContext)> = contexts
             .into_iter()

@@ -15,7 +15,10 @@
 //! を除く）、REFRESH が先に消した旧実体や部分的な実体を COMMIT する経路は無い。
 //!
 //! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` を使い、
-//! 成功応答の行数は実行者自身の文脈だけ、他文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
+//! 成功応答の行数は実行者自身の文脈だけ。`WITH DATA` の CREATE・REFRESH は、実行者が対象のすべての文脈を
+//! 包含する場合に限り受理し、そうでなければ writer の取得・走査より前に固定文言の `42501` で拒否する
+//! （#3629 の判断。他テナントの非公開行に依存する評価量が実行者の成否・期限超過に表れないようにする）。
+//! 包含する範囲の同一テナントの文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
 //!
 //! 未対応の形（fail-closed の `0A000`。受け皿は #3533）:
 //! - SCHEMA 配下のマテビュー（内部キー `#<id>.<name>`）の CREATE・REFRESH・DROP
@@ -77,6 +80,11 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
+                // 実体化の認可（#3629）は writer の取得・名前の存在確認より前（権限の無い主体へ対象の有無を
+                // 返さない）。`WITH NO DATA` は実体化しないため対象外。
+                if stmt.with_data() {
+                    self.materialization_contexts_for(ctx, stmt.name())?;
+                }
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -114,6 +122,10 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
+                // 実体化の認可（#3629）は writer の取得より前。
+                if stmt.with_data() {
+                    self.materialization_contexts_for(ctx, stmt.name())?;
+                }
                 txn.ensure_writer(ctx)?;
                 // 本体は先に旧実体を消すため、印は本体より前に立てる（失敗した Tx は COMMIT できない）。
                 txn.mark_ddl_started();
@@ -132,6 +144,9 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome =
                     crate::sql::ddl::execute_drop_materialized_view_in_txn(write_txn, stmt)?;
+                // 依存列挙・連鎖削除の後・成功を返す前の即時確認（期限切れ・切断なら Tx は復帰不可になり、
+                // 削除は COMMIT されない）。
+                crate::interrupt::check_now()?;
                 if outcome.skipped {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);

@@ -3,8 +3,10 @@
 //! Issue #3555。親: #3533。設計記録: `docs/design/explicit-transaction.md`）の結合テスト。
 //!
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、対象の DDL を共有 write txn へ積み、
-//! COMMIT で原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントで他テナントの行が
-//! 内容・件数・応答に現れないこと、未対応の形が `0A000` で fail-closed になること（受け皿は #3533）も固定する。
+//! COMMIT で原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの
+//! 行が内容・件数・応答に現れないこと、実体化の対象に別テナントの文脈が含まれる `WITH DATA` の CREATE・
+//! REFRESH を走査の前に `42501` で拒否すること（#3629 の判断）、未対応の形が `0A000` で fail-closed になること
+//! （受け皿は #3533）も固定する。
 //! `sql80_txn_object_ddl.rs`・`table42_refresh_materialized_view.rs` と同じ流儀。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -62,8 +64,24 @@ fn seed_row(storage: &Storage, tenant: &str, id: u64, body: &str) {
     .expect("seed row");
 }
 
-/// alice・bob・carol の 3 テナントの文脈を実体化対象に注入した core（各テナントに private 行を 1 件）。
+/// alice の許可可視性違いの 2 文脈（Public+Private・Public のみ）を実体化対象に注入した core。各テナント
+/// （alice・bob・carol）に private 行を 1 件置く（実体化は実行者が対象の全文脈を包含する場合に限る。#3629）。
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    new_core_with(
+        label,
+        vec![
+            ctx("alice"),
+            PolicyContext::new("alice").expect("valid tenant"),
+        ],
+    )
+}
+
+/// 別テナントの文脈を含む注入集合の core（どの実行者でも `WITH DATA` の実体化は拒否される）。
+fn new_cross_tenant_core(label: &str) -> (EngineCore, CleanupGuard) {
+    new_core_with(label, vec![ctx("alice"), ctx("bob"), ctx("carol")])
+}
+
+fn new_core_with(label: &str, contexts: Vec<PolicyContext>) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
     storage.create_table(&schema()).expect("create table");
@@ -71,7 +89,7 @@ fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     seed_row(&storage, "bob", 2, "b1");
     seed_row(&storage, "carol", 3, "c1");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_materialization_contexts(vec![ctx("alice"), ctx("bob"), ctx("carol")]);
+        .with_materialization_contexts(contexts);
     (core, CleanupGuard(path))
 }
 
@@ -122,9 +140,14 @@ fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
 
 /// テナント `tenant` から見た `sql` の `body` 列（先頭列）の文字列表現を整列して返す。
 fn texts(core: &EngineCore, tenant: &str, sql: &str) -> Vec<String> {
+    texts_with(core, &ctx(tenant), sql)
+}
+
+/// 文脈 `context` から見た `sql` の `body` 列（先頭列）の文字列表現を整列して返す。
+fn texts_with(core: &EngineCore, context: &PolicyContext, sql: &str) -> Vec<String> {
     let mut session = SessionState::default();
     match core
-        .execute_sql_in_session(&ctx(tenant), &mut session, sql)
+        .execute_sql_in_session(context, &mut session, sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
     {
         SqlOutcome::Query(result) => {
@@ -150,9 +173,10 @@ fn insert_sql(id: u64, body: &str) -> String {
 const MV_BODY: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 const READ_MV: &str = "SELECT body FROM mv";
 
-/// 受理: 作成して COMMIT すると全テナントの文脈で実体化され、各テナントは自分の行だけを読む。
+/// 受理: 作成して COMMIT すると対象の全文脈で実体化され、各文脈は自分が見える行だけを読む。
+/// 対象外の他テナントは行も件数も得られず、固定の `55000` になる。
 #[test]
-fn create_commits_and_each_tenant_reads_only_its_own_rows() {
+fn create_commits_and_each_context_reads_only_its_own_rows() {
     let (core, _g) = new_core("s80-mv-create");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
@@ -169,11 +193,13 @@ fn create_commits_and_each_tenant_reads_only_its_own_rows() {
         tx_ok(&core, &mut session, &mut txn, "COMMIT"),
         SqlOutcome::Commit
     );
-    for (tenant, n) in [("alice", 1), ("bob", 1), ("carol", 1)] {
-        assert_eq!(texts(&core, tenant, READ_MV).len(), n, "{tenant}");
+    assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+    // Public のみの文脈には alice の private 行が出ない（行は 1 件の private のみ）。
+    let public = PolicyContext::new("alice").expect("valid tenant");
+    assert!(texts_with(&core, &public, READ_MV).is_empty());
+    for tenant in ["bob", "carol"] {
+        assert_eq!(auto_code(&core, tenant, READ_MV), "55000", "{tenant}");
     }
-    assert_ne!(texts(&core, "alice", READ_MV), texts(&core, "bob", READ_MV));
-    assert_ne!(texts(&core, "bob", READ_MV), texts(&core, "carol", READ_MV));
 }
 
 /// ROLLBACK では定義も実体も残らず、同名で作り直せる。
@@ -241,7 +267,6 @@ fn create_with_no_data_and_if_not_exists() {
 fn refresh_reflects_rows_written_in_the_same_transaction() {
     let (core, _g) = new_core("s80-mv-refresh");
     auto_ok(&core, "alice", MV_BODY);
-    let before_bob = texts(&core, "bob", READ_MV);
     let before_alice = texts(&core, "alice", READ_MV);
 
     // ROLLBACK: 旧実体のまま。
@@ -258,7 +283,7 @@ fn refresh_reflects_rows_written_in_the_same_transaction() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(texts(&core, "alice", READ_MV), before_alice);
 
-    // COMMIT: alice だけが新しい行を読み、bob・carol は変わらない。
+    // COMMIT: alice だけが新しい行を読み、対象外の bob・carol は 55000 のまま。
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, &insert_sql(10, "a-new"));
@@ -273,8 +298,9 @@ fn refresh_reflects_rows_written_in_the_same_transaction() {
     }
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(texts(&core, "alice", READ_MV).len(), 2);
-    assert_eq!(texts(&core, "bob", READ_MV), before_bob);
-    assert_eq!(texts(&core, "carol", READ_MV).len(), 1);
+    for tenant in ["bob", "carol"] {
+        assert_eq!(auto_code(&core, tenant, READ_MV), "55000", "{tenant}");
+    }
 }
 
 /// `WITH NO DATA` の REFRESH は実体を破棄して未実体化にする（COMMIT で確定、ROLLBACK で旧実体のまま）。
@@ -670,24 +696,108 @@ fn unsupported_shapes_are_rejected_without_a_trace() {
     assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
 }
 
-/// 3 テナントで、1 つのテナントの文脈の評価だけが失敗する（行数上限）場合も、他テナントの失敗は
-/// 実行者へ返らない（autocommit と同じ規則）。実行者自身の文脈の失敗は返り、Tx は復帰不可になる。
+/// 対象の文脈に別テナントが含まれる `WITH DATA` の CREATE・REFRESH は、Tx 内でも走査・名前の判定・
+/// カタログ変更の前に固定文言の `42501` で拒否される（#3629 の判断。autocommit と同じ本体を共有する）。
+/// 他テナントの行数（上限超過）を変えても応答は変わらず、拒否後に旧実体・定義は変わらない。
 #[test]
-fn other_tenant_failure_is_not_reported_to_the_executor() {
-    let (core, _g) = new_core("s80-mv-limit");
+fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
+    let (core, _g) = new_cross_tenant_core("s80-mv-cross");
+    // 他テナントの文脈だけが上限（1 行）を超える状況でも応答は同一（成否・期限が他テナントの量に依存しない）。
     let core = core.with_result_limits(ResultLimits::new(1));
-    // bob の行を 2 件に増やし、bob の文脈だけが上限（1 行）を超える。
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("bob"), &mut session, &insert_sql(30, "b2"))
         .expect("bob insert");
+    // `WITH NO DATA` は実体化しないため受理される。
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs WITH NO DATA",
+    );
+    for sql in [
+        MV_BODY,
+        "CREATE MATERIALIZED VIEW fresh AS SELECT body FROM docs",
+        // 本文の束縛・名前の存在判定より前に拒否される（対象の有無・本文の可否を返さない）。
+        "CREATE MATERIALIZED VIEW fresh AS SELECT body FROM missing_table",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS docs AS SELECT body FROM docs",
+        "REFRESH MATERIALIZED VIEW mv",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+        "REFRESH MATERIALIZED VIEW ghost",
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        let e = tx(&core, &mut session, &mut txn, sql).expect_err(sql);
+        assert_eq!(e.wire_code(), "42501", "{sql}");
+        let shown = format!("{e} {}", e.client_message());
+        for word in ["bob", "carol"] {
+            assert!(!shown.contains(word), "{sql}: {shown}");
+        }
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        // autocommit も同じ拒否になる。
+        assert_eq!(auto_code(&core, "alice", sql), "42501", "{sql}");
+    }
+    // 何も変わっていない: 定義は未実体化のまま、`fresh` は作られていない。
+    assert_eq!(auto_code(&core, "alice", READ_MV), "55000");
+    assert_eq!(auto_code(&core, "alice", "SELECT body FROM fresh"), "42P01");
+    // `REFRESH ... WITH NO DATA` は実体化しないため受理される。
+    let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
-    match tx_ok(&core, &mut session, &mut txn, MV_BODY) {
-        SqlOutcome::CreateMaterializedView(o) => assert_eq!(o.own_rows(), Some(1)),
-        other => panic!("unexpected {other:?}"),
-    }
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+    );
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// 拒否された REFRESH は旧実体を消さない（拒否は旧実体の消去より前）。
+#[test]
+fn rejected_refresh_keeps_the_old_entity() {
+    let path = unique_db_path("s80-mv-cross-keep");
+    let _g = CleanupGuard(path.clone());
+    {
+        let storage = Storage::open(&path).expect("open storage");
+        storage.create_table(&schema()).expect("create table");
+        seed_row(&storage, "alice", 1, "a1");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(vec![ctx("alice")]);
+        auto_ok(&core, "alice", MV_BODY);
+    }
+    let storage = Storage::open(&path).expect("reopen storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("alice"), ctx("bob")]);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "REFRESH MATERIALIZED VIEW mv"
+        ),
+        "42501"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
-    assert_eq!(auto_code(&core, "bob", READ_MV), "55000");
-    assert_eq!(texts(&core, "carol", READ_MV).len(), 1);
+}
+
+/// 実行者の許可可視性が対象の文脈より狭いなら、同一テナントでも Tx 内で拒否される（#3629）。
+#[test]
+fn executor_narrower_than_a_target_context_is_rejected_inside_a_transaction() {
+    let (core, _g) = new_core("s80-mv-narrow");
+    let narrow = PolicyContext::new("alice").expect("valid tenant");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&narrow, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let e = core
+        .execute_sql_in_txn(&narrow, &mut session, &mut txn, MV_BODY)
+        .expect_err("narrower executor must be rejected");
+    assert_eq!(e.wire_code(), "42501");
+    core.execute_sql_in_txn(&narrow, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
 }
