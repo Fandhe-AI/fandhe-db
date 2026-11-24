@@ -119,12 +119,12 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 | `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx 世代は終了して portal は失効するため。D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
 | `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗。`Idle` へ戻る） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（Tx は終了して portal は失効し、保持行を捨てるため。以後 `34000`。D6） |
-| `COMMIT` 失敗（持続時間の上限超過の `54000`）。明示 Tx は `Failed` へ遷移する | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、`Idle` へ戻る失敗の行と同じく、保持行を残した中断 portal に束縛した個体は portal の破棄で閉じる（破棄の時点は下の「portal の破棄の時点」）。明示 Tx では、`COMMIT` 自身が `54000` を通知した後は、後続の正常な `FETCH`／`MOVE`／`CLOSE` は未通知の `54000` を返さず、`Failed` の間の `FETCH`／`MOVE`／`CLOSE` は優先順位の行 2 により（期限切れを未通知の最初の文なら行 1 の `54000` が先）`25P02` で、`ROLLBACK` の後の照会で `34000` になる（explicit-transaction.md の契約を変えない）。暗黙 Tx の `commit_implicit` の上限超過は `Failed` を経ず `Idle` へ戻る失敗の行と同じ扱いになる |
+| `COMMIT` 失敗（持続時間の上限超過の `54000`）。明示 Tx は `Failed` へ遷移する | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、`Idle` へ戻る失敗の行と同じく、保持行を残した中断 portal に束縛した個体は portal の破棄で閉じる（破棄の時点は下の「portal の破棄の時点」）。明示 Tx では、`COMMIT` 自身が `54000` を通知した後は、後続の正常な `FETCH`／`MOVE`／`CLOSE` は未通知の `54000` を返さず、`Failed` の間の `FETCH`／`MOVE`／`CLOSE` は優先順位の行 2 により（期限切れを未通知の最初の文なら行 1 の `54000` が先）`25P02` で、束縛した個体を閉じた場合に限り、`ROLLBACK` の後の照会で `34000` になる（explicit-transaction.md の契約を変えない）。暗黙 Tx の `commit_implicit` の上限超過は `Failed` を経ず `Idle` へ戻る失敗の行と同じ扱いになる |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
 | `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない |
 | `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない |
 | 持続時間の上限超過（`release_if_expired`） | その場で `ActiveTxn` ごと破棄（`Failed` へ遷移し、`FailedRecoverable` からの遷移でも破棄） | 残る |
-| 復帰できない文のエラー（`fail` で `Failed`。巻き戻せる savepoint が無い・内部エラー・直列化失敗） | その場で `ActiveTxn` ごと破棄 | 残る |
+| 復帰できない文のエラー（`fail` で `Failed`。巻き戻せる savepoint が無い・内部エラー・直列化失敗・文数の上限超過の `54000`） | その場で `ActiveTxn` ごと破棄 | 残る |
 | 復帰できる文のエラー（`fail` で `FailedRecoverable`） | 保持する。以後は `ROLLBACK`（破棄）・`ROLLBACK TO`（savepoint より後のものだけ閉じる）の行に従う | 残る |
 | 暗黙 Tx の失敗（`abort_if_implicit`） | その場で破棄 | 残る（取得結果を返せなかったものは D6 で閉じる） |
 | `CLOSE <name>` | 閉じる | 閉じる（その場で held 登録簿から外す。後の `ROLLBACK` で戻らない） |
@@ -142,7 +142,7 @@ D2 の各行と D3・D4・D6 が返す、持ち越したカーソルへの `FETC
 
 | 順 | 条件 | 応答 | カーソルの扱い |
 | -- | ---- | ---- | -------------- |
-| 1 | 持続時間の上限を過ぎて `release_if_expired` が Tx を `Failed` にした後の、`COMMIT` を含む最初の文で、期限切れをまだ通知していない（explicit-transaction.md の契約） | `54000`（1 回だけ。通知した後は行 2） | 位置を動かさない |
+| 1 | 持続時間の上限を過ぎて `release_if_expired` が Tx を `Failed` にした後の、`ROLLBACK` 系以外の最初の文（`COMMIT` を含む）で、期限切れをまだ通知していない（explicit-transaction.md の契約） | `54000`（1 回だけ。通知した後は行 2） | 位置を動かさない |
 | 2 | 失敗済みの Tx（`Failed`／`FailedRecoverable`）の、`ROLLBACK` 系以外の文 | `25P02` | 拒否された文は個体に触れない（portal の後始末による閉鎖はこの表の外。下記） |
 | 3 | 構文・件数の拒否（parse 時の判定。行 1・2 より後。explicit-transaction.md の parse 前判定の契約） | `42601`／`22000` | 位置を動かさず、閉じない |
 | 4 | 個体が存在しない（名前の不在・ロールの不一致・閉鎖の後） | `34000` | 閉じない。ただし中断 portal の再開で保持行を捨てる場合は、束縛した個体を閉じる（D4・D7） |
@@ -151,7 +151,7 @@ D2 の各行と D3・D4・D6 が返す、持ち越したカーソルへの `FETC
 | 7 | 位置を進めた後に応答を生成できない・届けられない（中断 portal のバイト上限の `54000`・送出の失敗。D6 の経路に限る。取り消し `57014` は FETCH／MOVE に取り消し点が無いため対象外） | `54000` など | 応答を作った個体だけを `cursor_id` で閉じる（D6） |
 
 - 適用範囲（SQL 文）: `CLOSE <name>` は行 1〜4 だけを適用し、成功すれば閉じる。`CLOSE ALL` は行 1〜3 を適用し（構文・件数の拒否では何も閉じない）、検証を通った場合に両登録簿の全件を閉じる。保持行があっても
-  `CLOSE` は拒否しない（D6）。行 5 は Describe にも掛かり、行 6 以降は `FETCH`／`MOVE` と再開だけに掛かる
+  `CLOSE` は拒否しない（D6）。行 4・5 は Describe にも掛かり（ロール不一致の `34000` では閉じない。D7）、行 6 以降は `FETCH`／`MOVE` と再開だけに掛かる
 - 適用範囲（拡張問合せのメッセージ。既存の契約は explicit-transaction.md の失敗済み Tx の対照表）。メッセージ本体の構造検証
   （`08P01`）は、どの行より先に行う。失敗済み Tx での各メッセージの応答は次のとおり
 
