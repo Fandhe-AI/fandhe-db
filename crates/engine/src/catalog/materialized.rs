@@ -417,7 +417,7 @@ fn validate_def_shape(def: &MaterializedViewDef) -> Result<()> {
 }
 
 /// [`MaterializedViewDef`] の blob 化。名前はキーが持つため含めない。
-fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<Vec<u8>> {
+pub(crate) fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<Vec<u8>> {
     validate_def_shape(def)?;
     let schema_blob = encode_schema(&TableSchema::new(def.name.clone(), def.columns.clone()))?;
     if schema_blob.len() > MAX_SCHEMA_BLOB_BYTES {
@@ -651,6 +651,8 @@ fn insert_def_in_txn(
     }
     table.insert(def.name.as_str(), encoded)?;
     drop(table);
+    // 定義の版（Issue #3581）。REFRESH は `store_def_in_txn` 側で定義を変えないため進めない。
+    super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
     // （Issue #2236。作成の全経路がこの関数を通る）。
     super::privilege::owner::apply_pending_relation_owner_in_txn(write_txn, &def.name)?;
@@ -1453,6 +1455,7 @@ pub(crate) fn drop_materialized_view_in_txn(
             return Err(CatalogError::ViewNotFound(name.to_string()));
         }
     }
+    super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
     delete_all_meta_in_txn(write_txn, name)?;
     delete_rows_table_in_txn(write_txn, name)?;
     retain_index_defs_in_txn(write_txn, |def| def.table != name)?;

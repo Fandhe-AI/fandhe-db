@@ -15,7 +15,7 @@
 明示トランザクション（Issue #942）の中で次の 3 文を受理できるようにする。
 
 - `DECLARE <name> [SCROLL | NO SCROLL | INSENSITIVE | ASENSITIVE]... CURSOR [WITHOUT HOLD] FOR <SELECT>`（修飾語は Issue #3334）
-- `FETCH [ <direction> ] { FROM | IN } <name>`（向きは §4。Issue #3335）
+- `FETCH [ <direction> ] [ FROM | IN ] <name>`（向きは §4。Issue #3335・#3556）
 - `CLOSE <name>`
 
 ## 設計の要点（判断記録）
@@ -157,7 +157,7 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   評価を計上するため、通常の SELECT より早く `54000` に達しうる（安全側の差）。
   SELECT 権限は全枝・CTE 本文の基底表・JOIN の相手表を `DECLARE` の時点で検査する。
 - **`FETCH`**（Issue #3173・#3174・#3335・WIRE-27 (1)(2)）: 受理するのは
-  `FETCH [ <direction> ] { FROM | IN } <name>`。`<direction>` は `NEXT`・`PRIOR`・`FIRST`・`LAST`・
+  `FETCH [ <direction> ] [ FROM | IN ] <name>`。`<direction>` は `NEXT`・`PRIOR`・`FIRST`・`LAST`・
   `ABSOLUTE <n>`・`RELATIVE <n>`・`<n>`・`ALL`・`FORWARD [<n> | ALL]`・`BACKWARD [<n> | ALL]`
   （`<n>` は `+`／`-` 付きの整数）。向きの省略は `NEXT`、件数なしの `FORWARD` は `NEXT`、件数なしの
   `BACKWARD` は `PRIOR` と同じ。`IN` は `FROM` の別名。負の件数は向きを反転する（`FETCH -2` は
@@ -167,8 +167,27 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   行数として扱う件数（`<n>`・`FORWARD <n>`・`BACKWARD <n>`。絶対値）は `validate_search_limit_with`
   （`1..=max_result_rows`）を通す。`ABSOLUTE`／`RELATIVE` の数値は位置で返す行は高々 1 行のため行数上限は
   適用せず、`u32` に収まらない値だけ `42601`（O(1) の clamp で処理し、走査も確保もしない）。
-  `FROM`／`IN` の省略（`FETCH c`・`FETCH NEXT c`）・余剰な件数（`PRIOR 1`）・符号の重複は前方向へ
-  読み替えず `42601` で拒否する（fail-closed。`FROM`／`IN` の省略は受け皿 #3534。#3333 の残り）。
+  `FROM`／`IN` は任意（Issue #3556）。残りが名前 1 個だけの形（`FETCH c`）は `NEXT` で、単独の向き語
+  （`FETCH next`）もカーソル名になる。向き語＋名前（`FETCH NEXT next`・`FETCH FORWARD c`）は向きと名前
+  として読む。区切り語を省いた位置では引用なしの `IN`・`ALL` は名前にならない。余剰な件数（`PRIOR 1`）・符号の
+  重複・`FETCH ALL`・`FETCH 5`・`FETCH NEXT IN` は前方向へ読み替えず `42601` で拒否する（fail-closed）。
+  曖昧な形の結果は PG17 17.12 の実測と一致を確認済み（`sql_cursor_pg17_parity.rs` の
+  `AMBIGUOUS_FORMS_PG17`）。
+  区切り語の省略は、二重引用符付き識別子（字句解析が引用付きと判定したトークン。コメント・文字列リテラル中の `"` は引用ではない）を含まない形に限り、字句解析の直後に `FROM` を 1 個補ってから
+  区切り語必須の従来の文法で読む（`sql::cursor::insert_omitted_delimiter`）。字句解析の返り値は main と同じ。省略形に限り、後段（名前解決・`search_path` の判定・権限ゲート）は
+  `FROM` を補った列（明示形と同じ列）を見る。引用付き識別子を含む文は、受理か拒否かと
+  SQLSTATE を変えない（`FETCH "next" FROM c`・`FETCH FROM "c"` は受理、`FETCH "next" c`・`FETCH NEXT "in"`・
+  `FETCH NEXT "c"` は従来どおり `42601`）。PL/pgSQL の動的文字列（`EXECUTE 'FETCH c'`）も区切り語必須のままで
+  `42601`（カーソル文は PL/pgSQL 本体の対象外）。文頭語の引用・大小、文の形、件数の値（0・上限・上限超過・
+  境界超え・小数・`$1`）、向き語・引用の有無・区切り・名前、末尾の `;`・コメント・空白の掛け合わせ 3712 通りを
+  `sql/testdata/fetch_move_main_parity.tsv` に固定し、main との差が「引用付き識別子を含まず区切り語を省いただけの形の
+  受理」だけであること、省略形の結果が同じ文に `FROM` を補った形の main の結果と一致すること（コメント中の `"`・`'` を文頭・名前の前後・末尾に置いた形を含む。逆向きにも、補った形が受理されるのに拒否されてよいのは名前が引用なしの `IN` のときだけ）をテストで確かめる。
+  件数だけで上限を超える形（`FETCH 10001`）と引用付きの語を含む文の件数上限は main と同じ `22000`。区切り語必須の拒否のエラー文言も main と同じ（`malformed FETCH statement`・`expected FROM or IN` 等。表は main をビルドして採取した SQLSTATE と文言を含み、省略形の受理を除く全行の一致をテストで固定）。
+  PG17 は引用付きの名前を区切り語なしでも受理するが、本実装は対応しない（意図した差）。
+  PG17 との意図した差: 区切り語の直後の名前位置では `in`（引用の有無を問わない）もカーソル名として
+  受理し、カーソルが無ければ `34000`（`FETCH FROM in`。従来から受理していた形の互換維持。PG17 は
+  `42601`。`INTENDED_DIFFERENCES` に固定）。カーソル名は識別子契約に従い予約語の綴り
+  （`FETCH FROM group` 等）も `34000` 等で扱う（PG17 は `42601`）。
 - **`CLOSE`**: 受理するのは `CLOSE <name>` のみ。`CLOSE ALL` は明示的に
   拒否する（`ALL` 自体は識別子として妥当な形のため、拒否しないと「たまたま
   `ALL` という名前のカーソルが存在する場合にだけ動く曖昧な構文」になって
@@ -185,10 +204,10 @@ RLS-7 の暗黙適用がそのまま効く。カーソルは接続ごとの `Ses
   位置だけで判定するため、先頭語を見て弾かないと `DECLARE ... FOR SELECT
   ... WHERE col = $1` のような形が誤って受理されてしまう）。
 
-- **`MOVE`**（Issue #3336・WIRE-27）: `MOVE [<向き>] { FROM | IN } <name>`。向き・件数の文法、
+- **`MOVE`**（Issue #3336・WIRE-27）: `MOVE [<向き>] [ FROM | IN ] <name>`。向き・件数の文法、
   上限検証（`22000`）、`42601` の拒否集合は `FETCH` と完全に同一で、`sql::cursor` の共通関数
   （`parse_motion_tokens`）を `validate_fetch_tokens`／`validate_move_tokens` が呼ぶ。違いは
-  エラー文言の文名だけ。`FROM`／`IN` の省略（`MOVE c`）は `FETCH` と同じく `42601`。
+  エラー文言の文名だけ。`FROM`／`IN` の省略（`MOVE c`）も `FETCH` と同じく受理する（`MOVE ALL`・`MOVE in` は `42601`）。
   PG は任意の大きさの件数を受理するが、本実装は `FETCH` と同じく `u32` と `max_result_rows` で
   制限する（意図した差。行集合は `DECLARE` 時点で cap 済みなので、上限超の件数は `ALL` で代替でき機能は失われない）。
 
@@ -385,7 +404,6 @@ NO SCROLL でも受理し、タグは行の上なら `MOVE 1`・それ以外は 
 | 同名カーソルの再 `DECLARE` | `42P03` | `22000` | 既存の契約 |
 | `WITH HOLD` | 受理 | `0A000` | 受け皿 #3340（方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)） |
 | `BINARY` | 受理 | `0A000` | 意図した拒否（上記） |
-| `FROM`／`IN` の省略（`FETCH c`・`MOVE c`） | 受理（`NEXT`） | `42601` | 受け皿 #3534（#3333 の残り） |
 | カーソル自身の実行が `55000` で失敗した後の `ROLLBACK TO` | そのカーソルは使えなくなる（以降 `55000`） | 位置を保って使い続けられる | 既存の契約（SQL-69 (5)・WIRE-27 (2) のポインタ先）を維持。PG17 に合わせるかは spec 側の判断事項 |
 
 - 他の形（SCROLL・NO SCROLL × 向き × 位置 × `FETCH`／`MOVE`）に差は無い。
@@ -393,9 +411,9 @@ NO SCROLL でも受理し、タグは行の上なら `MOVE 1`・それ以外は 
 
 ## 対象外・申し送り
 
-- `WITH HOLD`（#3339・#3340。寿命・メモリ上限・可視性・解放の方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)。Issue #3338）／`FROM`・`IN` 省略の `FETCH`（受け皿 #3534。#3333 の残り）／`CLOSE ALL`／
-  PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）、二重引用符のカーソル名（psycopg 3 の `ServerCursor` はこの形式を
-  使うため非対応になる）。
+- `WITH HOLD`（#3339・#3340。寿命・メモリ上限・可視性・解放の方式は [sql-cursor-with-hold.md](sql-cursor-with-hold.md)。Issue #3338）／`CLOSE ALL`／
+  PL/pgSQL 本体内の `MOVE`（範囲外語として `0A000` のまま）、二重引用符のカーソル名を区切り語なしで指す形
+  （`FETCH NEXT "c"`。従来どおり `42601`。`FETCH FROM "c"` は受理する）。
 - ベクトル順位付けの `SELECT`（SQL-1〜4）のカーソル化（WIRE-15 の対象外）。
 - 主クエリが tail CTE（本文に `ORDER BY`／`LIMIT`／`OFFSET`）を直接読む単一表の `DECLARE`・
   `WITH RECURSIVE`・FROM の派生表・明示 `MATERIALIZED` の具体化経路（カーソルにバイト上限付きの
