@@ -111,10 +111,10 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 
 | Tx の終わり方・出来事 | その Tx で宣言した `WITH HOLD` | 前の Tx から持ち越したカーソル |
 | --------------------- | ------------------------------ | ------------------------------ |
-| `COMMIT` 成功（明示・暗黙） | held 登録簿へ移す。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は閉じる（以後 `34000`。portal の破棄が登録簿への移動より先なら Tx 登録簿の個体を閉じて移さず、後なら held 登録簿の個体を閉じる。下の「未送信の行を残した portal と COMMIT」・D6） | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、同じく閉じる（D6） |
-| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ）。ただし、未送信の行を残した `FETCH` の portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（D6） | 残る。ただし、保持行を残したまま失効した中断 portal に束縛した個体は、`COMMIT` 成功の行と同じく閉じる（D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
+| `COMMIT` 成功（明示・暗黙） | held 登録簿へ移す（例外は下の「未送信の行を残した portal と COMMIT」・D6） | 残る（例外は同じ節・D6） |
+| `COMMIT` 成功の後、同期確認の失敗などで `state=may_be_committed` のエラーを返し、接続は続く場合 | 移したまま残す（commit は確定済み。PG17 と同じ。例外は下の節・D6） | 残る（例外は同じ節・D6）。暗黙 Tx の最後の文の `FETCH`／`MOVE` で動かした個体は、応答が届かないため D6 で閉じる |
 | `COMMIT` 成功の後、応答の書き込みに失敗して接続が終わる場合 | 接続の終了の行と同じく `SessionTransaction` の drop で消える | 同左 |
-| `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る。ただし、その Tx の中で作った中断 portal が保持行を残したまま失効した個体は、`COMMIT` 成功の行と同じく閉じる（D6） |
+| `COMMIT` 失敗（遅延 `FOREIGN KEY` の `23503`・commit 自体の失敗・持続時間の上限超過の `54000`） | 移さず `ActiveTxn` と一緒に破棄 | 残る（例外は下の節・D6） |
 | `Failed` の中の `COMMIT` | 現行どおりエラーを返して状態を変えない（`Failed`／`FailedRecoverable` のまま）。後の `ROLLBACK` で破棄。`FailedRecoverable` から `ROLLBACK TO` で `Active` に戻り commit に成功すれば、その時点で残っているものを持ち越す（PG17 との差。下の表） | 残る |
 | `ROLLBACK`（`Active`／`Failed`） | 破棄（PG17 と同じ） | 残る。位置の移動と `CLOSE` は巻き戻さない |
 | `ROLLBACK TO SAVEPOINT` | savepoint より後に宣言したものは閉じる（既存の `close_declared_since`） | 残る。位置は巻き戻さない |
@@ -407,7 +407,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     個体も閉じる）
 - **応答を届け終えた操作は対象外**: 暗黙 Tx の途中の文（`ImplicitIntermediate`）は後続の文や commit より先に結果を送るため、
   その後に commit が失敗しても、その `FETCH`／`MOVE` で動いたカーソルは閉じない（D2 のとおり残る）。明示 Tx の中の `FETCH` も
-  文ごとに応答を返してから `COMMIT` を受けるため、`COMMIT` の失敗では閉じない（保持行を残した中断 portal に束縛した個体は、portal の破棄で閉じる。D2 の `COMMIT` の例外）
+  文ごとに応答を返してから `COMMIT` を受けるため、`COMMIT` の失敗では閉じない
 - **閉鎖の対象は `WITH HOLD` の個体全体**: 上の閉鎖は held 登録簿の個体に加え、Tx 登録簿にある `WITH HOLD` の個体にも掛ける。
   宣言した Tx の中で中断した `FETCH` portal を捨ててから `COMMIT` すると、未送信行の分まで進んだ位置が D2 で持ち越されるため。
   `WITHOUT HOLD` の個体は Tx と一緒に消えるので、従来どおり扱う
