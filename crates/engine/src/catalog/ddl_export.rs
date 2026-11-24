@@ -276,6 +276,8 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "role_id_counter",
     "policy_id_counter",
     "trigger_id_counter",
+    "relation_revision",
+    "relation_revision_counter",
     "function_id_counter",
     "sequence_id_counter",
     "sequence_state",

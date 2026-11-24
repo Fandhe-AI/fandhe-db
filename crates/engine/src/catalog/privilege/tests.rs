@@ -1135,6 +1135,176 @@ fn held_cursor_closure_rejects_matview_cycle_but_allows_shared_base() {
     assert_eq!(ids.iter().filter(|(k, _)| k == "t1").count(), 1);
 }
 
+/// カタログ（実表の登録）から `name` の行だけを除去する（依存先の欠落を作る。登録 API は依存先の実在を要求する）。
+fn remove_table_entry(s: &Storage, name: &str) {
+    write(s, |t| {
+        let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+        c.remove(name)?;
+        Ok(())
+    })
+    .expect("remove entry");
+}
+
+/// 閉包が辿る全経路（根・ビューの基底・ビュー本文の参照・matview の依存先・入れ子）と、全ての破損の形
+/// （欠落・循環・種別の二重登録・定義の読み出し失敗）を表で固定する。各行は `HeldCursor` の閉包が
+/// `CorruptSchema`（メッセージの断片つき）で拒否し、portal の閉包は影響を受けない（別スコープ）ことを確認する。
+/// 同種の指摘が経路ごとに続いたため、新しい経路・破損の形を足すときはこの表へ 1 行足す。
+#[test]
+fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
+    type Setup = fn(&Storage);
+    let cases: Vec<(&str, Setup, &str, &str)> = vec![
+        (
+            "view base missing",
+            |s| put_view(s, "r", "t_gone", "SELECT a FROM t_gone"),
+            "r",
+            "missing",
+        ),
+        (
+            "view join body ref missing",
+            |s| {
+                mk_table(s, "t1");
+                put_view(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT t1.a FROM t1 JOIN t_gone ON t1.a = t_gone.a",
+                );
+            },
+            "r",
+            "missing",
+        ),
+        (
+            "matview over view with missing base",
+            |s| {
+                put_view(s, "v", "t_gone", "SELECT a FROM t_gone");
+                mk_matview(s, "r", &["v"]);
+            },
+            "r",
+            "missing",
+        ),
+        (
+            "matview over matview with removed base table",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview(s, "mv1", &["t1"]);
+                mk_matview(s, "r", &["mv1"]);
+                remove_table_entry(s, "t1");
+            },
+            "r",
+            "missing",
+        ),
+        (
+            "view over view over removed table",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v1", "t1", "SELECT a FROM t1");
+                put_view(s, "r", "v1", "SELECT a FROM v1");
+                remove_table_entry(s, "t1");
+            },
+            "r",
+            "missing",
+        ),
+        (
+            "view self cycle",
+            |s| put_view(s, "r", "r", "SELECT a FROM r"),
+            "r",
+            "cyclic",
+        ),
+        (
+            "view to view cycle",
+            |s| {
+                put_view(s, "r", "v2", "SELECT a FROM v2");
+                put_view(s, "v2", "r", "SELECT a FROM r");
+            },
+            "r",
+            "cyclic",
+        ),
+        (
+            "matview and view cycle",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v", "t1", "SELECT a FROM t1");
+                mk_matview(s, "r", &["v"]);
+                put_view(s, "v", "r", "SELECT a FROM r");
+            },
+            "r",
+            "cyclic",
+        ),
+        (
+            "view registered as table too",
+            |s| {
+                mk_table(s, "r");
+                put_view(s, "r", "r", "SELECT a FROM r");
+            },
+            "r",
+            "multiple kinds",
+        ),
+        (
+            "matview registered as table too",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview(s, "r", &["t1"]);
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    let bytes = c.get("t1")?.expect("t1").value().to_vec();
+                    c.insert("r", bytes.as_slice())?;
+                    Ok(())
+                })
+                .expect("dup");
+            },
+            "r",
+            "multiple kinds",
+        ),
+        (
+            "view definition unreadable",
+            |s| {
+                write(s, |t| {
+                    let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+                    v.insert("r", [0xffu8, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage");
+            },
+            "r",
+            "",
+        ),
+        (
+            "view body lexically invalid",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "r", "t1", "SELECT 'unterminated FROM t1");
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
+            "matview body references a view that vanished",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v", "t1", "SELECT a FROM t1");
+                mk_matview(s, "r", &["v"]);
+                write(s, |t| {
+                    let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+                    v.remove("v")?;
+                    Ok(())
+                })
+                .expect("remove view");
+            },
+            "r",
+            "missing",
+        ),
+    ];
+    for (label, setup, root, fragment) in cases {
+        let (_g, s) = open(&format!("priv-held-shape-{}", label.replace(' ', "-")));
+        setup(&s);
+        let r = held(&s, &[root]);
+        assert!(
+            matches!(&r, Err(CatalogError::CorruptSchema(m)) if m.contains(fragment)),
+            "{label}: {r:?}"
+        );
+    }
+}
+
 /// 構文として読めない保存本文の matview は `CorruptSchema`（参照名を抽出できても指紋を作らない）。
 #[test]
 fn held_cursor_closure_rejects_syntactically_invalid_matview_body() {
