@@ -326,6 +326,27 @@ fn prepared_statements_resolve_with_the_bound_tenant_and_hide_internal_keys() {
     assert_eq!(e.wire_code(), "XX000");
 }
 
+/// 前段の名前解決（`nextval('<SCHEMA>.<名前>')` の SCHEMA 解決）は、`FETCH`／`MOVE` の引用付き識別子の有無で
+/// 結果が変わらない（Issue #3556。引用の有無はカーソル構文の検証だけが見る。トークン列は従来と同じ）。
+/// 束縛したテナントでの拡張クエリ Parse で、不在 SCHEMA は引用の有無にかかわらず `3F000`。
+#[test]
+fn cursor_statement_name_resolution_is_unchanged_by_quoting() {
+    let (core, _g) = new_core("t27-objects-fetch-quoted");
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant(TENANT));
+    let parse_code = |sql: &str| {
+        core.parse_sql_prepared_with_declared_in_session(&s, sql, &[])
+            .map(|_| "OK".to_string())
+            .unwrap_or_else(|e| e.wire_code().to_string())
+    };
+    for head in ["FETCH", "MOVE"] {
+        let unquoted = parse_code(&format!("{head} FROM nextval('missing_schema.seq')"));
+        let quoted = parse_code(&format!("{head} FROM \"nextval\"('missing_schema.seq')"));
+        assert_eq!(unquoted, "3F000", "{head} unquoted");
+        assert_eq!(quoted, unquoted, "{head} quoted");
+    }
+}
+
 /// 永続化の往復: 再オープン後も SCHEMA 配下の表・ビュー・索引・SEQUENCE・DEFAULT が使える
 /// （decode 側の relation キー検証と、格納形式の版を上げないことの確認）。
 #[test]

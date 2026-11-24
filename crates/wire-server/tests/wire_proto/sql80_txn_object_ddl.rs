@@ -162,3 +162,89 @@ fn implicit_transaction_failure_rolls_back_the_object_ddl() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     expect_tag(&mut stream, "CREATE SEQUENCE s1;", "CREATE SEQUENCE", b'I');
 }
+/// Issue #3547: 同じ Tx で作った ENUM 型を `CREATE TABLE` の列型（スカラー・配列）に使える（psql 形）。
+#[test]
+fn psql_style_enum_type_is_usable_by_create_table_in_the_same_txn() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood DEFAULT 'ok', ms mood[4]);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO tm (id, m, ms) VALUES (1, 'happy', '{sad,ok}') USING OPERATION_ID 'w3547-1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    // 確定後は型が依存列つきで残り、語彙外ラベルは拒否される。
+    expect_error(&mut stream, "DROP TYPE mood;", "2BP01", b'I');
+    expect_error(
+        &mut stream,
+        "INSERT INTO tm (id, m) VALUES (2, 'nope') USING OPERATION_ID 'w3547-2';",
+        "22P02",
+        b'I',
+    );
+}
+
+/// Issue #3547: 暗黙 Tx（複数文メッセージ）でも同じ。全体が確定する。
+#[test]
+fn implicit_transaction_enum_type_is_usable_by_create_table() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    send_simple_query(
+        &mut stream,
+        "CREATE TYPE mood AS ENUM ('a', 'b'); \
+         CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood, ms mood[]); \
+         INSERT INTO tm (id, m, ms) VALUES (1, 'a', '{b}') USING OPERATION_ID 'w3547-i1'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TYPE");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(
+        &mut stream,
+        "CREATE TYPE mood AS ENUM ('x');",
+        "42710",
+        b'I',
+    );
+}
+
+/// Issue #3547: 暗黙 Tx の後続の文が失敗すると、型も表も残らない。
+#[test]
+fn implicit_transaction_failure_leaves_neither_enum_type_nor_table() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    send_simple_query(
+        &mut stream,
+        "CREATE TYPE mood AS ENUM ('a'); \
+         CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood); \
+         DROP SEQUENCE ghost",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TYPE");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE mood AS ENUM ('a');",
+        "CREATE TYPE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE tm (id BIGINT PRIMARY KEY, m mood);",
+        "CREATE TABLE",
+        b'I',
+    );
+}
