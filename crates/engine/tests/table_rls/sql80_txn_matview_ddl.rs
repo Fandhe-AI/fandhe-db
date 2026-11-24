@@ -766,6 +766,76 @@ fn autocommit_with_cross_tenant_contexts_is_unchanged() {
     }
 }
 
+/// autocommit で `sql` を実行し、結果と確認回数（`fire_after` 回通過した後の確認で期限切れにする。
+/// `u32::MAX` なら発火せず数えるだけ）を返す。
+fn autocommit_with_probe(
+    core: &EngineCore,
+    sql: &str,
+    fire_after: u32,
+) -> (Result<SqlOutcome, SqlSurfaceError>, u32) {
+    let mut session = ddl_session();
+    let _probe = engine::interrupt::install_fire_after_checks(fire_after);
+    let result = core.execute_sql_in_session(&ctx("alice"), &mut session, sql);
+    (result, engine::interrupt::checks_seen())
+}
+
+/// autocommit は、作成者以外の文脈の評価中に期限が切れても、main と同じくその文脈の失敗として隠し、
+/// 成功する（`origin/main` の `matview_exec.rs` は評価失敗を作成者以外なら握りつぶし、期限の確認を持たない）。
+/// 他テナントの負荷が autocommit の実行者の応答に表れないことの固定（#3632 まで main のまま）。
+/// 作成者（alice）だけの実行で確認回数 m を数え、別テナントを含む構成で m 回の後の確認（作成者の評価の
+/// 後、他文脈の評価中）で期限切れにする。期限切れの印は以後も残るため、他文脈はすべて評価に失敗する。
+fn assert_autocommit_hides_other_context_expiry(label: &str, prepare: Option<&str>, sql: &str) {
+    let run_prepare = |core: &EngineCore| {
+        if let Some(p) = prepare {
+            auto_ok(core, "alice", p);
+        }
+    };
+    let (single, _g1) = new_core_with(&format!("{label}-single"), vec![ctx("alice")]);
+    run_prepare(&single);
+    let (result, own_checks) = autocommit_with_probe(&single, sql, u32::MAX);
+    result.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert!(
+        own_checks >= 1,
+        "{sql}: the evaluation passes no check point"
+    );
+
+    let (cross, _g2) = new_cross_tenant_core(&format!("{label}-cal"));
+    run_prepare(&cross);
+    let (result, all_checks) = autocommit_with_probe(&cross, sql, u32::MAX);
+    result.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    assert!(
+        all_checks > own_checks,
+        "{sql}: other contexts pass no check point"
+    );
+
+    let (cross, _g3) = new_cross_tenant_core(&format!("{label}-cancel"));
+    run_prepare(&cross);
+    let (result, _) = autocommit_with_probe(&cross, sql, own_checks);
+    result.unwrap_or_else(|e| panic!("{sql}: expiry in another context must be hidden: {e:?}"));
+    assert_eq!(texts(&cross, "alice", READ_MV).len(), 1, "{sql}");
+    for tenant in ["bob", "carol"] {
+        assert_eq!(
+            auto_code(&cross, tenant, READ_MV),
+            "55000",
+            "{sql}: {tenant}"
+        );
+    }
+}
+
+#[test]
+fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
+    assert_autocommit_hides_other_context_expiry("s80-mv-auto-exp-c", None, MV_BODY);
+}
+
+#[test]
+fn autocommit_refresh_hides_expiry_in_other_contexts_like_main() {
+    assert_autocommit_hides_other_context_expiry(
+        "s80-mv-auto-exp-r",
+        Some(MV_BODY),
+        "REFRESH MATERIALIZED VIEW mv",
+    );
+}
+
 /// 拒否された REFRESH は旧実体を消さない（拒否は旧実体の消去より前）。
 #[test]
 fn rejected_refresh_keeps_the_old_entity() {

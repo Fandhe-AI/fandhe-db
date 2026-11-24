@@ -45,11 +45,31 @@ use crate::sql::mode::SessionState;
 /// 文脈の出所。autocommit と Tx で第 2 の実装を作らずに、Tx だけ認可済みの文脈を要求するための型。
 pub(super) enum MatviewTargets {
     /// autocommit の包み（`execute_*_materialized_view`）が渡す。本体が `materialization_contexts_for` で
-    /// 従来どおり解決する（包含の検査なし。autocommit の扱いは #3632 で決める）。Tx の入口は使わない。
-    Autocommit,
+    /// 従来どおり解決し、評価の順・結果も main と同一にする（包含の検査も、期限・切断の追加の確認も、他文脈の
+    /// 期限切れ・切断の伝播も行わない。他文脈の評価失敗は隠す。autocommit の扱いは #3632 で決める）。
+    /// 不変条件: [`AutocommitToken`] の中身はこのモジュールの外から作れないため、Tx の入口はこの variant を
+    /// 構築できない（Tx で検査を飛ばせない）。
+    Autocommit(AutocommitToken),
     /// Tx の入口（`core/txn_matview_ddl.rs`）が [`EngineCore::authorize_txn_matview_targets`] で解決・
     /// 認可（#3629）した文脈。本体はこの値を再解決せずそのまま使うため、Tx で検査を飛ばせない。
     Authorized(Vec<PolicyContext>),
+}
+
+/// [`MatviewTargets::Autocommit`] を `matview_exec.rs` の中でだけ作れるようにする印（フィールドが非公開）。
+pub(super) struct AutocommitToken(());
+
+impl MatviewTargets {
+    /// autocommit の包みだけが使う。
+    fn autocommit() -> Self {
+        Self::Autocommit(AutocommitToken(()))
+    }
+
+    /// Tx 内（認可済み）か。Tx 内でだけ、文脈ごとの期限・切断の確認と、他文脈の期限切れ・切断の
+    /// 伝播と、最後のカタログ変更後の即時確認を行う。Tx 内は実行者が全文脈を包含している（認可済み）ため、
+    /// 他文脈の期限切れを実行者へ返しても他テナントの負荷は見えない。autocommit は main のまま。
+    fn is_in_txn(&self) -> bool {
+        matches!(self, Self::Authorized(_))
+    }
 }
 
 /// 実行可能な本文 1 件と、その評価に渡す結果行数上限。
@@ -206,7 +226,7 @@ impl EngineCore {
             creator,
             session,
             stmt,
-            MatviewTargets::Autocommit,
+            MatviewTargets::autocommit(),
         )?;
         if outcome.skipped {
             // 何も書いていない（`IF NOT EXISTS` の競合）。commit せず破棄する。
@@ -233,6 +253,7 @@ impl EngineCore {
         stmt: &ValidatedCreateMaterializedView,
         targets: MatviewTargets,
     ) -> Result<CreateMaterializedViewOutcome, SqlSurfaceError> {
+        let in_txn = targets.is_in_txn();
         let skipped = CreateMaterializedViewOutcome {
             skipped: true,
             populated: false,
@@ -270,7 +291,7 @@ impl EngineCore {
         }
         if stmt.with_data() {
             let contexts = match targets {
-                MatviewTargets::Autocommit => {
+                MatviewTargets::Autocommit(_) => {
                     self.materialization_contexts_for(creator, stmt.name())?
                 }
                 MatviewTargets::Authorized(contexts) => contexts,
@@ -278,15 +299,19 @@ impl EngineCore {
             let creator_key = ContextKey::from_context(creator);
             let mut seen: Vec<ContextKey> = Vec::new();
             for ctx in contexts {
-                // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く）。
-                crate::interrupt::check()?;
+                // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く。autocommit は main のまま）。
+                if in_txn {
+                    crate::interrupt::check()?;
+                }
                 let is_creator = ContextKey::from_context(&ctx) == creator_key;
                 let rows = match self
                     .eval_matview_body_for(write_txn, &ctx, session, &plan, &columns, cap)
                 {
                     Ok(rows) => rows,
-                    // 期限切れ・切断は文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる）。
-                    Err(e @ SqlSurfaceError::QueryCanceled { .. }) => return Err(e),
+                    // Tx 内は期限切れ・切断を文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる。
+                    // 実行者が全文脈を包含しているため、他文脈の期限切れを返しても他テナントの負荷は見えない）。
+                    // autocommit は main のまま、作成者以外の文脈の失敗として隠す。
+                    Err(e @ SqlSurfaceError::QueryCanceled { .. }) if in_txn => return Err(e),
                     // 作成者以外の文脈の評価失敗（行数超過・実行時エラー等）は他テナントのデータに
                     // 依存するため作成者へ返さない（成否の差で不可視な一致件数を探れてしまう。
                     // テナント境界・fail-closed）。その文脈の実体メタは保存せず、読み取りは
@@ -310,10 +335,11 @@ impl EngineCore {
             }
         }
         finish_streamed_create_in_txn(write_txn, &def.name).map_err(map_create_matview_error)?;
-        // 最後のカタログ変更の後・成功を返す前の即時確認（`WITH NO DATA` を含む。`check` は間引きで
-        // 時計・切断を読まない場合があり、最後の書き込み中に期限切れ・切断が生じても成功へ進んで
-        // 自動コミットされうるため）。
-        crate::interrupt::check_now()?;
+        // Tx 内のみ: 最後のカタログ変更の後・成功を返す前の即時確認（`WITH NO DATA` を含む。`check` は
+        // 間引きで時計・切断を読まない場合があり、最後の書き込み中に期限切れ・切断が生じても成功へ進むため）。
+        if in_txn {
+            crate::interrupt::check_now()?;
+        }
         Ok(CreateMaterializedViewOutcome {
             skipped: false,
             populated: stmt.with_data(),
@@ -354,7 +380,7 @@ impl EngineCore {
             refresher,
             session,
             stmt,
-            MatviewTargets::Autocommit,
+            MatviewTargets::autocommit(),
         )?;
         // 表単位の世代の bump は finish_streamed_refresh_in_txn が同じ txn 内で
         // bump_table_generation_in_txn により済ませている（commit は唯一のこの 1 回）。
@@ -384,6 +410,7 @@ impl EngineCore {
         stmt: &ValidatedRefreshMaterializedView,
         targets: MatviewTargets,
     ) -> Result<RefreshMaterializedViewOutcome, SqlSurfaceError> {
+        let in_txn = targets.is_in_txn();
         let def = match begin_streamed_refresh_in_txn(write_txn, stmt.name()) {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(name)) => {
@@ -419,8 +446,10 @@ impl EngineCore {
         if !stmt.with_data() {
             finish_streamed_refresh_in_txn(write_txn, &def, false)
                 .map_err(map_refresh_matview_error)?;
-            // 全文脈の旧実体を消した後・成功を返す前の即時確認（間引きの `check` では見逃しうる）。
-            crate::interrupt::check_now()?;
+            // Tx 内のみ: 全文脈の旧実体を消した後・成功を返す前の即時確認（間引きの `check` では見逃しうる）。
+            if in_txn {
+                crate::interrupt::check_now()?;
+            }
             return Ok(RefreshMaterializedViewOutcome { populated: false });
         }
 
@@ -443,7 +472,7 @@ impl EngineCore {
         self.check_matview_body_collations(write_txn, &plan.stmt)?;
 
         let contexts = match targets {
-            MatviewTargets::Autocommit => {
+            MatviewTargets::Autocommit(_) => {
                 self.materialization_contexts_for(refresher, &def.name)?
             }
             MatviewTargets::Authorized(contexts) => contexts,
@@ -451,8 +480,10 @@ impl EngineCore {
         let refresher_key = ContextKey::from_context(refresher);
         let mut seen: Vec<ContextKey> = Vec::new();
         for ctx in contexts {
-            // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く）。
-            crate::interrupt::check()?;
+            // 期限・切断の確認点（文脈ごと。Tx では持続時間の期限もここで効く。autocommit は main のまま）。
+            if in_txn {
+                crate::interrupt::check()?;
+            }
             let is_refresher = ContextKey::from_context(&ctx) == refresher_key;
             let rows = match self.eval_matview_body_for(
                 write_txn,
@@ -463,8 +494,9 @@ impl EngineCore {
                 cap,
             ) {
                 Ok(rows) => rows,
-                // 期限切れ・切断は文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる）。
-                Err(e @ SqlSurfaceError::QueryCanceled { .. }) => return Err(e),
+                // Tx 内は期限切れ・切断を文脈によらず伝播する（実行者が全文脈を包含しているため、他文脈の
+                // 期限切れを返しても他テナントの負荷は見えない）。autocommit は main のまま隠す。
+                Err(e @ SqlSurfaceError::QueryCanceled { .. }) if in_txn => return Err(e),
                 Err(_) if !is_refresher => continue,
                 Err(e) => return Err(e),
             };
@@ -479,8 +511,10 @@ impl EngineCore {
             drop(rows);
         }
         finish_streamed_refresh_in_txn(write_txn, &def, true).map_err(map_refresh_matview_error)?;
-        // 最後のカタログ変更の後・成功を返す前の即時確認（期限と切断・キャンセルの両方）。
-        crate::interrupt::check_now()?;
+        // Tx 内のみ: 最後のカタログ変更の後・成功を返す前の即時確認（期限と切断・キャンセルの両方）。
+        if in_txn {
+            crate::interrupt::check_now()?;
+        }
         Ok(RefreshMaterializedViewOutcome { populated: true })
     }
 
