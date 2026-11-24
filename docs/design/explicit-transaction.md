@@ -750,7 +750,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   （`sql80_txn_table_ddl.rs`）で固定した
 - `ROLLBACK TO`: 本 Issue では暫定で `0A000`（名前付き・PL/pgSQL の内部 savepoint の両方）、DDL 後の `SAVEPOINT` は
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
-- 未対応のまま残した形（`0A000`）: `ALTER TABLE` の制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE`・`SET SCHEMA`・
+- 未対応のまま残した形（`0A000`。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` は #3552 で受理に変えた。下記の #3552 の実装記録）: `ALTER TABLE` の制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE`・`SET SCHEMA`・
   行セキュリティ、`CREATE TABLE ... AS`、SCHEMA 配下の表・索引、一時表の DDL（既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
   `sql_t01_39` を流して緑（DDL と DML が混ざる commit を含む）。`make change-log-oracle` の全体（2 段）は未検証
@@ -761,7 +761,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 複数アクションの子は ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT に限り、それ以外は `0A000`（fail-closed）
 - 既存行の走査・書き換えのループは `interrupt::check_reason` で Tx の期限・切断を検査し、超えたら fail-closed で失敗させる
 - `RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` の後は同じ Tx の後続の非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3549）
-- 中断確認: 改名・型変更の全テナント走査は、粗い境界で名前付きの即時確認（`check_now_reason_at`）、長いループで間引き付きの確認を行い、成功を返す前の最後の確認は `note_ddl`・世代 bump より前に置く（savepoint で戻らないため）。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`
+- 中断確認: 改名・型変更の全テナント走査は、粗い境界で名前付きの即時確認（`check_now_reason_at`。期限だけを見る。切断〔ClientGone〕は見ない）、長いループで間引き付きの確認（`check_reason_at`。期限と切断の両方を見る）を行う。成功を返す前の最後の確認（`rename_final`・`rename_column_final`・`alter_type_final`）は `note_ddl`・世代 bump より前に置く（savepoint で戻らないため）。ただし `RENAME` では、最後の確認の後に子表・旧名・新名の `note_ddl` と世代 bump が残り、その件数は子表の数に比例する（確認はしない。件数は有界で、失敗しうるのは世代カウンタ溢れだけ）。`DROP COLUMN` は列参照のガード（`triggers_referencing_column_in_txn`・`policies_referencing_column_in_txn`）を `interruptible=false` で呼び、従来どおり中断しない。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`（粗い確認点はクロック前進、間引き付きは `install_fire_after_checks_isolated` で 1 つずつ発火）
 - SQLSTATE は自動コミットと同じ写像（23505・23514・23503・22P02・42P07・42701・42704・42703）。テスト: `crates/engine/tests/sql_t40_up/sql3552_txn_alter_constraints.rs`。PostgreSQL 17 実機との突き合わせは本環境に実機が無く未実施（既知の PG の SQLSTATE との一致を根拠とした）
 
 ### #3314 の実装記録（上限・`25001`・可視性の固定）

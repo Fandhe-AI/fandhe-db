@@ -17,9 +17,26 @@ fn tmp_storage(label: &str) -> (Storage, crate::test_util::temp_db::CleanupGuard
     (Storage::open(&path).expect("open storage"), guard)
 }
 
+/// 親表 `t`（主キー `a`）と、それを参照する子表 `c`（FK `b`）。子表は改名の「子表の付け替え」の対象になる。
 fn fixture(storage: &Storage) {
-    let schema = TableSchema::new("t", vec![ColumnDef::new("a", ColumnType::Integer, false)]);
-    storage.create_table(&schema).expect("create table");
+    let parent = TableSchema::new(
+        "t",
+        vec![
+            ColumnDef::new("a", ColumnType::Integer, false),
+            ColumnDef::new("d", ColumnType::Integer, true),
+        ],
+    )
+    .with_primary_key(vec!["a".to_string()]);
+    storage.create_table(&parent).expect("create parent");
+    let child = TableSchema::new("c", vec![ColumnDef::new("b", ColumnType::Integer, true)])
+        .with_foreign_keys(vec![ForeignKeyDef::new(
+            vec!["b".to_string()],
+            "t".to_string(),
+            vec!["a".to_string()],
+            ReferentialAction::NoAction,
+            ReferentialAction::NoAction,
+        )]);
+    storage.create_table(&child).expect("create child");
 }
 
 fn into_catalog(e: AlterCheckError) -> CatalogError {
@@ -33,6 +50,7 @@ fn into_catalog(e: AlterCheckError) -> CatalogError {
 /// 1 回ずつ期限超過にして、その名前の確認点で最初に中断することを確かめる。
 fn assert_reading_sites_fire(
     label: &str,
+    expect_footprint: bool,
     expected: &[&str],
     run: impl Fn(&redb::WriteTransaction) -> Result<()>,
 ) {
@@ -44,6 +62,10 @@ fn assert_reading_sites_fire(
         let _ = take_site_log();
         let base = clock_reads();
         run(&txn).expect("calibration run");
+        // 成功した文は足跡に DDL を積む（観測手段が生きていることの確認。中断時の「何も積まない」の対照）。
+        let recorded = crate::storage::commit_log::ddl_tables_for_test(&txn)
+            .expect("the write txn has a commit-log frame");
+        assert_eq!(recorded.is_empty(), !expect_footprint, "{recorded:?}");
         (base, take_site_log())
     };
     let (base, log) = calibrate;
@@ -67,10 +89,16 @@ fn assert_reading_sites_fire(
             .map(|r| r.0)
             .collect();
         assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+        // 中断した文は、確認点が `note_ddl` より前にあるため、足跡（DDL の記録）を何も残していない。
+        assert_eq!(
+            crate::storage::commit_log::ddl_tables_for_test(&txn),
+            Some(Vec::new()),
+            "{site}"
+        );
         // txn は破棄する（commit しない）。何も確定していない。
         drop(txn);
         let schema = storage.get_table_schema("t").expect("t is untouched");
-        assert_eq!(schema.columns.len(), 1);
+        assert_eq!(schema.columns.len(), 2);
         assert!(storage.get_table_schema("t2").is_err());
     }
 }
@@ -79,12 +107,13 @@ fn assert_reading_sites_fire(
 fn rename_table_checkpoints_each_fire_and_leave_nothing() {
     assert_reading_sites_fire(
         "rename-sites",
+        true,
         &[
             "rename_views",
+            // 間引き付きの確認は、スコープ内の最初の通過だけが時計を読む（以降は 1024 回に 1 回）。
+            "rename_children",
             "rename_index_defs",
             "rename_triggers",
-            // 間引き付きの確認は、スコープ内の最初の通過だけが時計を読む（以降は 1024 回に 1 回）。
-            "trigger_sweep",
             "rename_policies",
             "rename_row_security",
             "rename_acl",
@@ -103,12 +132,14 @@ fn rename_table_checkpoints_each_fire_and_leave_nothing() {
 fn rename_column_checkpoints_each_fire_and_leave_nothing() {
     assert_reading_sites_fire(
         "rename-col-sites",
+        true,
         &[
+            "rename_column_children",
             "rename_column_acl",
             "rename_column_sequences",
             "rename_column_final",
         ],
-        |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "a", "b").map_err(into_catalog),
+        |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
     );
 }
 
@@ -116,12 +147,13 @@ fn rename_column_checkpoints_each_fire_and_leave_nothing() {
 fn alter_column_type_checkpoints_each_fire_and_leave_nothing() {
     assert_reading_sites_fire(
         "alter-type-sites",
+        false,
         &["alter_type_guards", "alter_type_final"],
         |txn| {
             Storage::alter_table_alter_column_type_collated_in_txn(
                 txn,
                 "t",
-                "a",
+                "d",
                 &ColumnType::BigInt,
                 None,
                 None,
@@ -129,4 +161,209 @@ fn alter_column_type_checkpoints_each_fire_and_leave_nothing() {
             .map_err(into_catalog)
         },
     );
+}
+
+// --- 間引き付きの確認点（長い走査ループ）の固定 --------------------------------------------------
+//
+// 間引き付きの確認はスコープ内で間引きカウンタを共有し、データの少ない fixture では最初の通過しか時計を
+// 読まない。そこで「n 回目の `check_reason` で発火する」テスト用プローブ（時計に依存せず、期限は 1 日先に
+// 置くため即時の確認点は巻き込まない）で、確認回数 0..N を 1 つずつ発火させ、最初に発火した名前付き確認点の
+// 集合が期待と一致することを確かめる。確認点を消す・名前を変えると、集合が変わって落ちる。
+
+mod stride_sites {
+    use crate::core::EngineCore;
+    use crate::interrupt::{install_fire_after_checks_isolated, take_site_log};
+    use crate::kernel::CpuScalarProvider;
+    use crate::policy::PolicyContext;
+    use crate::sql::allowlist::SqlSurfaceError;
+    use crate::sql::mode::SessionState;
+    use crate::sql::transaction::TransactionStatus;
+    use crate::storage::{Storage, Visibility};
+    use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+    use std::collections::BTreeSet;
+
+    fn ctx() -> PolicyContext {
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant")
+    }
+
+    fn operator() -> SessionState {
+        let mut s = SessionState::default();
+        s.bind_role_ids(1, 1);
+        s.allow_ddl();
+        s
+    }
+
+    fn setup(label: &str) -> (EngineCore, CleanupGuard) {
+        let path = unique_db_path(label);
+        let guard = CleanupGuard(path.clone());
+        let core = EngineCore::from_storage(
+            Storage::open(&path).expect("open storage"),
+            Box::new(CpuScalarProvider),
+        );
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE ROLE alice");
+        run("CREATE ROLE bob");
+        // 所有者・SEQUENCE の所有者・UNIQUE・主キーを持つ親表。
+        run("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT UNIQUE, n SERIAL)");
+        run("INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-1'");
+        // 子表の FK（親表のキー索引の登録・子表の付け替え）。
+        run("CREATE TABLE c (id BIGINT PRIMARY KEY, p BIGINT, FOREIGN KEY (p) REFERENCES t (id))");
+        run("INSERT INTO c (id, p) VALUES (1, 1) USING OPERATION_ID 'op-c1'");
+        run("CREATE INDEX t_body_idx ON t (body)");
+        run("CREATE VIEW v AS SELECT id, body FROM t");
+        run("GRANT SELECT ON t TO bob");
+        run("ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY p ON t FOR SELECT USING (id > 0)");
+        // 型変更用（ビューが列を使うと型変更は拒否されるため、ビューの無い別表に置く）。
+        run("CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT UNIQUE, p BIGINT, FOREIGN KEY (p) REFERENCES t (id))");
+        run("INSERT INTO u (id, body, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-u1'");
+        run("CREATE TABLE w (id BIGINT PRIMARY KEY, b TEXT, p BIGINT)");
+        run("INSERT INTO w (id, b, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-w1'");
+        run("ALTER TABLE u ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY pu ON u FOR SELECT USING (id > 0)");
+        (core, guard)
+    }
+
+    /// `sql` を Tx 内で実行し（最後は ROLLBACK）、プローブの発火位置 n を 0 から 1 つずつ進めて、最初に
+    /// 発火した名前付き確認点の集合を返す。文が最後まで成功した n（確認回数を超えた）で打ち切る。
+    /// 発火した実行は Tx が `Failed` になり、ROLLBACK で何も残らない。
+    fn first_fired_sites(core: &EngineCore, sql: &str) -> BTreeSet<&'static str> {
+        let mut session = operator();
+        let mut fired_names = BTreeSet::new();
+        for n in 0..5000u32 {
+            let mut txn = core.new_session_transaction();
+            core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "BEGIN")
+                .expect("begin");
+            let _ = take_site_log();
+            let g = install_fire_after_checks_isolated(n);
+            let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+            drop(g);
+            let log = take_site_log();
+            let completed = match r {
+                Ok(_) => true,
+                Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                    assert_eq!(txn.status(), TransactionStatus::Failed, "n={n}");
+                    if let Some(rec) = log.iter().find(|rec| rec.3) {
+                        fired_names.insert(rec.0);
+                    }
+                    false
+                }
+                Err(e) => panic!("{sql}: probe n={n}: {e:?}"),
+            };
+            core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                .expect("rollback");
+            if completed {
+                return fired_names;
+            }
+        }
+        panic!("{sql}: the statement never completed within 5000 checks");
+    }
+
+    fn set(names: &[&'static str]) -> BTreeSet<&'static str> {
+        names.iter().copied().collect()
+    }
+
+    /// 各文について、間引き付きの確認点（`check_reason_at`）が 1 つずつ発火し、文が失敗しても何も残らない。
+    /// 期待は到達する名前付き確認点の全集合。確認点を消す・名前を変えると集合が変わって落ちる。
+    /// 掃除対象が無いと走らない確認点（改名先の孤児行の掃除ループなど）は、この fixture では通過しない。
+    #[test]
+    fn stride_sites_each_fire_for_rename_and_type_change() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "ALTER TABLE t RENAME TO t2",
+                &[
+                    "acl_sweep_1",
+                    "acl_sweep_3",
+                    "catalog_scan_1",
+                    "catalog_scan_2",
+                    "catalog_scan_6",
+                    "key_index_scan_1",
+                    "key_index_scan_2",
+                    "ledger_scan_1",
+                    "ledger_scan_2",
+                    "ledger_scan_3",
+                    "ledger_scan_4",
+                    "owner_sweep_1",
+                    "owner_sweep_3",
+                    "owner_sweep_4",
+                    "policy_sweep_1",
+                    "policy_sweep_3",
+                    "policy_sweep_4",
+                    "rename_children",
+                    "row_security_sweep_1",
+                    "row_security_sweep_3",
+                    "row_security_sweep_4",
+                    "sequence_owner_scan_1",
+                    "sequence_owner_scan_2",
+                    "trigger_sweep_1",
+                    "trigger_sweep_3",
+                ],
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN body TO body2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_3",
+                    "catalog_scan_4",
+                    "catalog_scan_5",
+                    "policy_sweep_5",
+                    "rename_column_children",
+                    "sequence_owner_scan_1",
+                ],
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN n TO n2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_3",
+                    "catalog_scan_4",
+                    "policy_sweep_5",
+                    "rename_column_children",
+                    "sequence_owner_scan_1",
+                    "sequence_owner_scan_2",
+                ],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN body TYPE CHAR(3)",
+                &["column_rewrite_scan_2", "policy_sweep_5"],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN body TYPE VARCHAR(20) USING body::varchar",
+                &["column_rewrite_scan_1", "policy_sweep_5"],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN p TYPE BIGINT USING p + 0",
+                &[
+                    "column_rewrite_scan_1",
+                    "constraint_scan_3",
+                    "constraint_scan_5",
+                    "constraint_scan_6",
+                    "policy_sweep_5",
+                ],
+            ),
+            (
+                "ALTER TABLE u ADD CONSTRAINT ck CHECK (id > 0)",
+                &["constraint_scan_1"],
+            ),
+            (
+                "ALTER TABLE w ADD FOREIGN KEY (b) REFERENCES t (body)",
+                &[
+                    "constraint_scan_3",
+                    "constraint_scan_4",
+                    "constraint_scan_5",
+                    "constraint_scan_6",
+                    "key_index_scan_3",
+                ],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let (core, _g) = setup("stride-sites");
+            let got = first_fired_sites(&core, sql);
+            assert_eq!(got, set(expected), "{sql}");
+        }
+    }
 }

@@ -487,7 +487,7 @@ fn collect_matching<R: ReadSource>(
         // Issue #3552: 無関係な行も含めて全テナントの ACL を読み進めるため、`interruptible` のときは
         // 文の期限・切断検出を確認する（commit 前の `Err`。呼び出し元は txn を破棄する）。
         if interruptible {
-            crate::interrupt::check_reason_at("acl_sweep").map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("acl_sweep_1").map_err(CatalogError::Interrupted)?;
         }
         let (k, v) = entry?;
         let (t, kind, key, col, grantee, grantor) = k.value();
@@ -527,7 +527,7 @@ fn remove_matching(
         let mut table = write_txn.open_table_logged(ACL_TABLE)?;
         for ((t, kind, key, col, grantee, grantor), _) in &batch {
             if interruptible {
-                crate::interrupt::check_reason_at("acl_sweep")
+                crate::interrupt::check_reason_at("acl_sweep_2")
                     .map_err(CatalogError::Interrupted)?;
             }
             table.remove((
@@ -562,7 +562,7 @@ fn move_matching(
         let mut table = write_txn.open_table_logged(ACL_TABLE)?;
         for (old, blob) in &batch {
             if interruptible {
-                crate::interrupt::check_reason_at("acl_sweep")
+                crate::interrupt::check_reason_at("acl_sweep_3")
                     .map_err(CatalogError::Interrupted)?;
             }
             let new = rewrite(old);

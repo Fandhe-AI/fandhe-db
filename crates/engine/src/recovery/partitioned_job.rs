@@ -961,7 +961,7 @@ fn move_table_rows(
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
                 if interruptible {
-                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan") {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan_1") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("job table scan interrupted".into()));
                     }
@@ -1018,7 +1018,7 @@ fn purge_table_rows(
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
                 if interruptible {
-                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan") {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan_2") {
                         *interrupted = Some(reason);
                         return Err(StorageError::Codec("job table scan interrupted".into()));
                     }
@@ -2582,5 +2582,59 @@ mod tests {
         let wt = db.begin_write().expect("w");
         rename_table_in_txn(&wt, "docs", "docs2").expect("noop");
         assert_eq!(wt.list_tables().expect("list").count(), 0);
+    }
+
+    /// 改名の掃除・移送の走査（Issue #3552）の確認点が、それぞれ名前付きで発火し、txn を破棄すれば何も
+    /// 変わらない。確認点を消す・付け替えると、発火した名前が変わって落ちる。
+    #[test]
+    fn interruptible_job_scans_fire_their_named_sites() {
+        use crate::interrupt::{install_fire_after_checks_isolated, take_site_log};
+        let (db, _g) = open_db("pj-interrupt-sites");
+        let id = op("op-1");
+        let wt = db.begin_write().expect("w");
+        for (t, tb) in [("t1", "docs"), ("t2", "docs2")] {
+            record_chunk_progress_in_txn(
+                &wt,
+                &key(t, tb, &id),
+                &hash("h"),
+                1,
+                rid(1),
+                100,
+                None,
+                false,
+            )
+            .expect("p");
+        }
+        wt.commit().expect("c");
+        type Run = fn(
+            &redb::WriteTransaction,
+        )
+            -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
+        let cases: [(&str, Run); 2] = [
+            ("job_scan_2", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("job_scan_1", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
+        ];
+        for (site, run) in cases {
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_after_checks_isolated(0);
+            let r = run(&wt);
+            drop(g);
+            assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|rec| rec.3)
+                .map(|rec| rec.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            drop(wt);
+            // 破棄したので、記録は元の表名のまま。
+            assert!(read_job(&db, &key("t1", "docs", &id)).is_some());
+            assert!(read_job(&db, &key("t2", "docs2", &id)).is_some());
+        }
     }
 }

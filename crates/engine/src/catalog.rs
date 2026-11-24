@@ -2585,7 +2585,7 @@ fn rewrite_views_for_renamed_table_in_txn(
     let mut scanned = 0usize;
     for entry in views_table.iter().map_err(CatalogError::from)? {
         // Issue #3552: ビュー定義の走査・再描画も文の期限・切断検出を確認する（改名専用。commit 前の `Err`）。
-        crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("catalog_scan_1").map_err(CatalogError::Interrupted)?;
         let (key, value) = entry.map_err(CatalogError::from)?;
         if scanned >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded("too many views".to_string()).into());
@@ -2626,7 +2626,7 @@ fn rewrite_views_for_renamed_table_in_txn(
     // 中断確認をすべて終えた後にまとめて行う（`note_ddl` は savepoint で戻らないため、確認より前に置かない）。
     let mut changed: Vec<String> = Vec::with_capacity(planned.len());
     for (name, encoded) in &planned {
-        crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("catalog_scan_2").map_err(CatalogError::Interrupted)?;
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
@@ -2675,7 +2675,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     let mut buffered_relations: Vec<Vec<String>> = Vec::new();
     for entry in views_table.iter().map_err(CatalogError::from)? {
         // Issue #3552: ビュー定義の走査も文の期限・切断検出を確認する（改名専用。commit 前の `Err`）。
-        crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("catalog_scan_3").map_err(CatalogError::Interrupted)?;
         let (key, value) = entry.map_err(CatalogError::from)?;
         if defs.len().saturating_add(buffered_relations.len()) >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded("too many views".to_string()).into());
@@ -2725,7 +2725,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     // 4. 単純形ビューの書き換えを計画する。
     let mut planned: Vec<(String, Vec<u8>)> = Vec::new();
     for (name, def) in &defs {
-        crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("catalog_scan_4").map_err(CatalogError::Interrupted)?;
         let parent_columns: &[String] = if def.base_relation == table {
             &table_columns
         } else {
@@ -2780,7 +2780,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     // `note_ddl` は呼び出し元が、中断確認をすべて終えた後にまとめて行う（savepoint で戻らないため）。
     let mut changed: Vec<String> = Vec::with_capacity(planned.len());
     for (name, encoded) in &planned {
-        crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_reason_at("catalog_scan_5").map_err(CatalogError::Interrupted)?;
         views_table
             .insert(name.as_str(), encoded.as_slice())
             .map_err(CatalogError::from)?;
@@ -3185,7 +3185,8 @@ fn rename_index_def_table_in_txn(
                     "index catalog exceeds {MAX_INDEX_COUNT} entries"
                 )));
             }
-            crate::interrupt::check_reason_at("catalog_scan").map_err(CatalogError::Interrupted)?;
+            crate::interrupt::check_reason_at("catalog_scan_6")
+                .map_err(CatalogError::Interrupted)?;
             let (key, value) = entry?;
             let name = key.value().to_string();
             let mut def = decode_index_def(&name, value.value())?;
@@ -14717,14 +14718,24 @@ impl Storage {
             reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
             // `UPDATE OF` が参照する列は削除できない（TABLE-45・Issue #1722。CASCADE による連鎖削除は
             // 未対応のため RESTRICT・CASCADE とも `2BP01`。トリガ名・テナントを応答に含めない）。
-            if trigger::triggers_referencing_column_in_txn(write_txn, table_name, column_name)? {
+            if trigger::triggers_referencing_column_in_txn(
+                write_txn,
+                table_name,
+                column_name,
+                false,
+            )? {
                 return Err(CatalogError::DependentObjectsStillExist(
                     column_name.to_string(),
                 ));
             }
             // ポリシーの式が参照する列も同様に削除できない（RLS-13・Issue #2274。ポリシー名・テナントを
             // 応答に含めない。CASCADE による連鎖削除は未対応）。
-            if policy::policies_referencing_column_in_txn(write_txn, table_name, column_name)? {
+            if policy::policies_referencing_column_in_txn(
+                write_txn,
+                table_name,
+                column_name,
+                false,
+            )? {
                 return Err(CatalogError::DependentObjectsStillExist(
                     column_name.to_string(),
                 ));
@@ -14923,13 +14934,13 @@ impl Storage {
         // 標準形の関数本体が参照する表の列の改名は拒否する（`2BP01`。Issue #2219）。
         reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
         // `UPDATE OF` が参照する列の改名は追随が入るまで拒否する（TABLE-45・Issue #1722 の暫定ガード）。
-        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, old_name)? {
+        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, old_name, true)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column used by a trigger is not supported".to_string(),
             }));
         }
         // ポリシーの式が参照する列の改名は追随が入るまで拒否する（RLS-13・Issue #2274 の暫定ガード）。
-        if policy::policies_referencing_column_in_txn(write_txn, table_name, old_name)? {
+        if policy::policies_referencing_column_in_txn(write_txn, table_name, old_name, true)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column used by a policy is not supported".to_string(),
             }));
@@ -15022,10 +15033,13 @@ impl Storage {
         // （`referencing_foreign_keys_in_txn` の契約）。
         let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
         let mut seen_children: std::collections::BTreeSet<String> = Default::default();
+        let mut child_notes: Vec<String> = Vec::new();
         for (child, _) in referencing {
             if child.name == table_name || !seen_children.insert(child.name.clone()) {
                 continue;
             }
+            crate::interrupt::check_reason_at("rename_column_children")
+                .map_err(CatalogError::Interrupted)?;
             let mut child = child;
             child.rename_parent_column_references(table_name, old_name, new_name);
             let child_encoded = encode_schema(&child)?;
@@ -15038,9 +15052,8 @@ impl Storage {
                     .map_err(CatalogError::from)?;
                 relation_revision::stamp_relation_revision_in_txn(write_txn, child.name.as_str())?;
             }
-            // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-            crate::storage::commit_log::note_ddl(write_txn, &child.name);
-            bump_table_generation_in_txn(write_txn, &child.name)?;
+            // commit 記録と世代 bump は、確認点をすべて通過した後（`rename_column_final` の後）にまとめて行う。
+            child_notes.push(child.name.clone());
         }
         // 式索引の式テキストも改名後のスキーマで再束縛して追随させる（INDEX-10、Issue #1651）。
         let unique_expression_touched =
@@ -15096,6 +15109,10 @@ impl Storage {
         for name in &view_notes {
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
+        }
+        for name in &child_notes {
+            crate::storage::commit_log::note_ddl(write_txn, name);
+            bump_table_generation_in_txn(write_txn, name)?;
         }
         Ok(())
     }
@@ -16950,13 +16967,13 @@ impl Storage {
         // 標準形の関数本体が参照する表の列の型変更は拒否する（`2BP01`。Issue #2219）。
         reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
         // `UPDATE OF` が参照する列の型変更は拒否する（TABLE-45・Issue #1722 の暫定ガード）。
-        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, column_name)? {
+        if trigger::triggers_referencing_column_in_txn(write_txn, table_name, column_name, true)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used by a trigger".to_string(),
             }));
         }
         // ポリシーの式が参照する列の型変更は拒否する（RLS-13・Issue #2274 の暫定ガード）。
-        if policy::policies_referencing_column_in_txn(write_txn, table_name, column_name)? {
+        if policy::policies_referencing_column_in_txn(write_txn, table_name, column_name, true)? {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used in a policy definition".to_string(),
             }));

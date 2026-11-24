@@ -477,7 +477,7 @@ fn remove_policies_for_table_with(
 ) -> Result<()> {
     loop {
         if interruptible {
-            crate::interrupt::check_reason_at("policy_sweep")
+            crate::interrupt::check_reason_at("policy_sweep_1")
                 .map_err(crate::catalog::CatalogError::Interrupted)?;
         }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
@@ -487,7 +487,7 @@ fn remove_policies_for_table_with(
         let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
         for (scope, name, _) in &batch {
             if interruptible {
-                crate::interrupt::check_reason_at("policy_sweep")
+                crate::interrupt::check_reason_at("policy_sweep_2")
                     .map_err(crate::catalog::CatalogError::Interrupted)?;
             }
             table.remove((table_key, scope.as_str(), name.as_str()))?;
@@ -505,7 +505,7 @@ pub(crate) fn rename_table_in_txn(
 ) -> Result<()> {
     remove_policies_for_table_with(write_txn, new_key, true)?;
     loop {
-        crate::interrupt::check_reason_at("policy_sweep")
+        crate::interrupt::check_reason_at("policy_sweep_3")
             .map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
@@ -513,7 +513,7 @@ pub(crate) fn rename_table_in_txn(
         }
         let mut table = write_txn.open_table_logged(POLICIES_TABLE)?;
         for (scope, name, blob) in &batch {
-            crate::interrupt::check_reason_at("policy_sweep")
+            crate::interrupt::check_reason_at("policy_sweep_4")
                 .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str(), name.as_str()))?;
             table.insert((new_key, scope.as_str(), name.as_str()), blob.as_slice())?;
@@ -527,6 +527,7 @@ pub(crate) fn policies_referencing_column_in_txn<R: ReadSource>(
     src: &R,
     table_key: &str,
     column: &str,
+    interruptible: bool,
 ) -> Result<bool> {
     let table = match src.open_table(POLICIES_TABLE) {
         Ok(t) => t,
@@ -534,9 +535,12 @@ pub(crate) fn policies_referencing_column_in_txn<R: ReadSource>(
         Err(e) => return Err(e.into()),
     };
     for entry in table.range((table_key, "", "")..)? {
-        // Issue #3552: 全テナントの定義を読み進めるため文の期限・切断検出を確認する（DDL のガード専用）。
-        crate::interrupt::check_reason_at("policy_sweep")
-            .map_err(crate::catalog::CatalogError::Interrupted)?;
+        // Issue #3552: 全テナントの定義を読み進めるため、`interruptible` のときだけ文の期限・切断検出を確認する
+        // （改名・型変更のガード用。`DROP COLUMN` は偽で従来どおり中断しない）。
+        if interruptible {
+            crate::interrupt::check_reason_at("policy_sweep_5")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
+        }
         let (k, v) = entry?;
         let (t, _, name) = k.value();
         if t != table_key {

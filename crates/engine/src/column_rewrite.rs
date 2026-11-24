@@ -189,7 +189,7 @@ pub(crate) fn rewrite_rows_with_conversion_in_txn(
         for (tenant, id) in &keys {
             // Issue #3552: 既存行の走査・書き換え中も文の期限・切断検出を確認する（commit 前の `Err`。
             // 副作用ゼロ。Tx 内の `ALTER COLUMN TYPE` は Tx の持続時間上限の期限もここで見る）。
-            crate::interrupt::check_reason_at("column_rewrite_scan")
+            crate::interrupt::check_reason_at("column_rewrite_scan_1")
                 .map_err(CatalogError::Interrupted)?;
             let raw: Vec<u8> = match row_table.get((tenant.as_str(), *id))? {
                 Some(g) => g.value().to_vec(),
@@ -417,7 +417,7 @@ fn scan_rows_in_txn(
         for (tenant, id) in &keys {
             // Issue #3552: 既存行の走査・書き換え中も文の期限・切断検出を確認する（commit 前の `Err`。
             // 副作用ゼロ。Tx 内の `ALTER COLUMN TYPE` は Tx の持続時間上限の期限もここで見る）。
-            crate::interrupt::check_reason_at("column_rewrite_scan")
+            crate::interrupt::check_reason_at("column_rewrite_scan_2")
                 .map_err(CatalogError::Interrupted)?;
             let raw: Vec<u8> = match row_table.get((tenant.as_str(), *id))? {
                 Some(g) => g.value().to_vec(),

@@ -1559,7 +1559,7 @@ fn owned_sequence_entries_with<S: ReadSource>(
     let mut out = Vec::new();
     for entry in table.iter()?.take(MAX_SEQUENCES) {
         if interruptible {
-            crate::interrupt::check_reason_at("sequence_owner_scan")
+            crate::interrupt::check_reason_at("sequence_owner_scan_1")
                 .map_err(CatalogError::Interrupted)?;
         }
         let (k, v) = entry?;
@@ -1632,7 +1632,7 @@ pub(crate) fn rewrite_sequence_owners_in_txn(
     // 全 SEQUENCE の走査・更新とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
     let targets = owned_sequence_entries_with(write_txn, &|o| rewrite(o).is_some(), true)?;
     for (name, def, owner) in targets {
-        crate::interrupt::check_reason_at("sequence_owner_scan")
+        crate::interrupt::check_reason_at("sequence_owner_scan_2")
             .map_err(CatalogError::Interrupted)?;
         let Some(new_owner) = rewrite(&owner) else {
             continue;

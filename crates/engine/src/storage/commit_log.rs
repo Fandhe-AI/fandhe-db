@@ -632,6 +632,23 @@ pub(crate) fn note_ddl(write_txn: &redb::WriteTransaction, table: &str) {
     }
 }
 
+/// `write_txn` の足跡に DDL として積まれた表名（小文字化済み・昇順）。frame が無ければ `None`
+/// （テスト専用。中断した文が `note_ddl` を残していないこと、残す文では残っていることの観測に使う。
+/// Issue #3552）。
+#[cfg(test)]
+pub(crate) fn ddl_tables_for_test(write_txn: &redb::WriteTransaction) -> Option<Vec<String>> {
+    let frame = frame_for(write_txn)?;
+    let st = frame.lock();
+    let mut tables: Vec<String> = st
+        .tables
+        .iter()
+        .filter(|(_, fp)| fp.ddl)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    tables.sort();
+    Some(tables)
+}
+
 // ---------------------------------------------------------------------------
 // commit 境界との結線
 // ---------------------------------------------------------------------------

@@ -192,6 +192,28 @@ pub fn install_fire_after_checks(n: u32) -> DeadlineGuard {
     }
 }
 
+/// [`install_fire_after_checks`] の「粗い確認点を巻き込まない」版（lib テスト専用）。間引き付きの確認
+/// （[`check_reason`](super::check_reason)）だけを `n` 回目で発火させ、期限そのものは 1 日先に置くため、
+/// 時計を読む即時の確認（`check_now_reason`）は発火しない。名前付きの確認点
+/// （`check_reason_at`）を 1 つずつ決定的に発火させて、その位置を固定するために使う（Issue #3552）。
+#[cfg(test)]
+pub(crate) fn install_fire_after_checks_isolated(n: u32) -> DeadlineGuard {
+    let prev = DEADLINE.with(Cell::get);
+    DEADLINE.with(|c| {
+        c.set(Slot {
+            at: Some(Instant::now() + Duration::from_secs(24 * 3600)),
+            countdown: 0,
+            fired: false,
+            fire_after: Some(n),
+            seen: 0,
+        })
+    });
+    DeadlineGuard {
+        prev,
+        _not_send: PhantomData,
+    }
+}
+
 /// [`install_fire_after_checks`] 有効中の確認回数（テスト専用。無効時は 0）。
 #[doc(hidden)]
 pub fn checks_seen() -> u32 {
