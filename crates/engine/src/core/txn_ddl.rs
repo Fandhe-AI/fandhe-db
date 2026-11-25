@@ -262,62 +262,77 @@ pub(super) fn check_post_ddl_triggers(
         return Ok(());
     }
     let parsed = parsed.peel_session_route();
-    // (起点の表, 起点のイベント, 外部キーで波及する子表を辿るか, 子表で見るイベント)
-    let (targets, op_bits, cascade, child_bits): (Vec<String>, u8, bool, u8) = match parsed {
+    // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
+    let (targets, op_bits, truncate_cascade): (Vec<String>, u8, bool) = match parsed {
         ParsedSql::Update(form) => {
             let name = match form {
                 ValidatedUpdateForm::Single(v) => v.table_name.clone(),
                 ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
             };
-            (
-                vec![name],
-                TriggerEvents::UPDATE,
-                true,
-                TriggerEvents::UPDATE | TriggerEvents::DELETE,
-            )
+            (vec![name], TriggerEvents::UPDATE, false)
         }
         ParsedSql::Delete(stmt) => {
             let name = match stmt {
                 DeleteStatement::SingleRow(v) => v.table_name.clone(),
                 DeleteStatement::Predicate(v) => v.table_name().to_string(),
             };
-            (
-                vec![name],
-                TriggerEvents::DELETE,
-                true,
-                TriggerEvents::UPDATE | TriggerEvents::DELETE,
-            )
+            (vec![name], TriggerEvents::DELETE, false)
         }
         ParsedSql::Truncate(t) => (
             t.table_names.clone(),
             TriggerEvents::TRUNCATE,
             t.behavior == DropBehavior::Cascade,
-            TriggerEvents::TRUNCATE,
         ),
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;
-    let has_trigger = |table: &str, bits: u8| -> Result<bool, SqlSurfaceError> {
-        let defs = list_triggers_in_txn(write_txn, tenant, table).map_err(|_| internal())?;
-        Ok(defs.iter().any(|d| d.events.bits() & bits != 0))
+    let rejected = || {
+        SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
+        )
     };
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue: Vec<(String, u8)> = targets.into_iter().map(|t| (t, op_bits)).collect();
-    while let Some((table, bits)) = queue.pop() {
-        if !seen.insert(table.clone()) {
-            continue;
-        }
-        if has_trigger(&table, bits)? {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
-            ));
-        }
-        if cascade {
-            let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &table)
-                .map_err(|_| internal())?;
-            for (child, _fk) in children {
-                queue.push((child.name, child_bits));
+    // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
+    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(|_| internal())? {
+        return Ok(());
+    }
+    let has_trigger = |table: &str| -> Result<bool, SqlSurfaceError> {
+        let defs = list_triggers_in_txn(write_txn, tenant, table).map_err(|_| internal())?;
+        Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
+    };
+    if op_bits == TriggerEvents::TRUNCATE {
+        // 文トリガは対象表（`CASCADE` では外部キーで連鎖して加わる表を含む）ごとに発火する。イベントは 1 種類なので、
+        // 訪問済みは表名だけで足りる。
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue = targets;
+        while let Some(table) = queue.pop() {
+            crate::interrupt::check()?;
+            if !seen.insert(table.clone()) {
+                continue;
             }
+            if has_trigger(&table)? {
+                return Err(rejected());
+            }
+            if truncate_cascade {
+                let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &table)
+                    .map_err(|_| internal())?;
+                queue.extend(children.into_iter().map(|(child, _fk)| child.name));
+            }
+        }
+        return Ok(());
+    }
+    for table in &targets {
+        crate::interrupt::check()?;
+        if has_trigger(table)? {
+            return Err(rejected());
+        }
+        // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
+        // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
+        match crate::trigger::plan::reject_referential_child_triggers(
+            write_txn, tenant, table, op_bits,
+        ) {
+            Ok(()) => {}
+            Err(crate::tenant::TenantWriteError::TriggerFailed(_)) => return Err(rejected()),
+            Err(_) => return Err(internal()),
         }
     }
     Ok(())

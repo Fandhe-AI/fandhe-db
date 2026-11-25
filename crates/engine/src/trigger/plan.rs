@@ -396,7 +396,9 @@ pub(crate) fn guard_unwired_dml(
 }
 
 /// トリガ表に 1 件でも定義があるか（全テナント。有無の判定だけで中身は読まない）。
-fn any_triggers_exist(write_txn: &redb::WriteTransaction) -> Result<bool, TenantWriteError> {
+pub(crate) fn any_triggers_exist(
+    write_txn: &redb::WriteTransaction,
+) -> Result<bool, TenantWriteError> {
     use redb::ReadableTableMetadata;
     let table = match write_txn.open_table_logged(crate::catalog::trigger::TRIGGERS_TABLE) {
         Ok(t) => t,

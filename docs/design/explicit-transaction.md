@@ -1600,7 +1600,13 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `UPDATE`・`DELETE`・`TRUNCATE` が行・文トリガを発火しうる場合は、書き込みの前に固定文言の `0A000` で拒否する（`check_post_ddl_triggers`。
   受け皿は #3533）。判定は共有 write txn 上のトリガ・外部キーのカタログだけで行い（対象表と、外部キーの参照アクションで波及しうる
   子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）、行数・行の内容・他テナントの行に依存しない
-  （0 件でも拒否する）。参照アクションが `NO ACTION`・`RESTRICT` の子表も保守的に数える。`INSERT` 起点の発火（本体・トリガ本体の中の
+  （0 件でも拒否する）。外部キーで波及する子表は、トリガの実行計画と同じ走査（`reject_referential_child_triggers`）で辿る
+  （親の DELETE → ON DELETE の動作、親の UPDATE → ON UPDATE の動作。CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
+  NO ACTION・RESTRICT は何も起きない。表ごとにイベント別に訪問済みを持ち、自己参照・循環で止まる）。保守的な拒否: `WHEN` 付き・
+  `UPDATE OF` 付きのトリガも、該当イベントを持てば数える（実際には発火しない場合も拒否する。受け皿は #3533）。
+  無効化されたトリガ・継承・パーティション表は SQL 表層に無い。判定は読み取り専用 Tx（`25006`）の後に走り、対象は `search_path`
+  解決後の内部キーで引く。書き込み権限ゲート（`42501`）は構文解析で先に走る。表・索引の DDL は運用者権限（所有者相当で ACL 照会の
+  対象外）を要求するため、DDL 済みの Tx に ACL の対象になる主体は到達せず、トリガの有無が権限の無い主体へ見える経路は無い。`INSERT` 起点の発火（本体・トリガ本体の中の
   `UPDATE`／`DELETE`・`ON CONFLICT DO UPDATE`・外部キーの連鎖）は main と同じく通す。拡張クエリの Execute は DDL 後の DML をすべて `0A000` にする既存の規則のままで、
   PL/pgSQL（`DO`・ルーチン呼び出し）からの `UPDATE`・`DELETE`・`TRUNCATE` も DDL 後は到達しない。
 - **`search_path` の解決**: 未修飾名の解決（`with_search_path_lookup`）の表の存在確認は、DDL を積んだ Tx の文の区間では `sql::txn_overlay` の

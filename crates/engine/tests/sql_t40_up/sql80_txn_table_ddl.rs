@@ -462,10 +462,11 @@ fn verdict(r: Result<SqlOutcome, SqlSurfaceError>) -> Verdict {
         .map_err(|e| (e.wire_code().to_string(), e.to_string()))
 }
 
-/// 束縛ロール（DDL 権限つき）が同じ Tx で作った表への DML（Issue #3546・PR 指摘）。表の存在と所有者権限は
-/// 共有 write txn 上で判定され、確定済みカタログに無いことで `42P01` にならない。
+/// 運用者権限（`allow_ddl`。所有者相当で ACL 照会の対象外）を持つ束縛ロールが、同じ Tx で作った表へ DML できる範囲の
+/// テスト（Issue #3546・PR 指摘）。表を作れるのは運用者権限のセッションだけで、ACL の対象になる主体が同じ Tx で作った表を
+/// 操作する経路はここでは扱わない。
 #[test]
-fn bound_role_can_dml_a_table_created_in_the_same_txn() {
+fn operator_bound_role_can_dml_a_table_created_in_the_same_txn() {
     let (core, _guard) = new_core("sql80-bound-role-dml");
     let c = ctx("alice");
     let mut op = ddl_session();
@@ -622,12 +623,6 @@ fn triggers_firing_from_update_delete_truncate_after_ddl_are_rejected_before_any
             "fk-cascade-delete-child",
             row("AFTER DELETE", "chi"),
             "DELETE FROM s.par WHERE id = 1",
-            false,
-        ),
-        (
-            "fk-cascade-update-child",
-            row("AFTER UPDATE", "chi"),
-            "UPDATE s.par SET id = 2 WHERE id = 1",
             false,
         ),
         // 独自の read txn を開く形は、トリガの有無によらず DDL 後の既存の規則で `0A000`（受け皿は #3533）。
@@ -795,6 +790,178 @@ fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint()
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT n FROM audit"), Ok(0));
+}
+
+/// DDL 済みの Tx に ACL の対象になる主体（運用者権限を持たない束縛ロール）は到達できない（Issue #3546）。
+/// 表・索引の DDL はすべて運用者権限（`ServerDdl`）を要求し、所有者の権限で通る DDL（`DROP SCHEMA`・`ALTER SCHEMA`・
+/// `DROP FUNCTION`・`ALTER ... OWNER TO`）は、積んだ後の許可リストが UPDATE・DELETE・TRUNCATE を拒否する
+/// （SCHEMA・権限系の DDL 後）。運用者権限は所有者相当で ACL 照会の対象外（`SET ROLE` でも外れない）なので、
+/// `check_post_ddl_triggers` が書き込み権限ゲート（`42501`）より前に作用して、権限の無い主体へトリガの有無を
+/// 示す経路は無い。念のため、書き込み権限ゲートは構文解析（`parse_tokens_gated`）で本検査より先に走る。
+#[test]
+fn principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction() {
+    let (core, _guard) = new_core("sql80-trg-priv-order");
+    trigger_world(
+        &core,
+        &["CREATE TRIGGER g1 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"],
+    );
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        core.execute_sql_in_session(&c, &mut op, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    // r が作成者（所有者）になる表。作成は運用者権限つきの r で行い、以降の Tx では運用者権限なしの r で使う。
+    let mut maker = role_session("alice", 2);
+    maker.allow_ddl();
+    core.execute_sql_in_session(&c, &mut maker, "CREATE TABLE mine (a INTEGER)")
+        .expect("create mine");
+    let mut s = role_session("alice", 2);
+    let mut txn = core.new_session_transaction();
+    let mut run = |q: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, q));
+    assert_eq!(run("BEGIN"), Ok(()));
+    // 所有者でも運用者権限が無ければ表の DDL を積めない（`42501`）ので、DDL 済みの Tx にならない。
+    let alter = run("ALTER TABLE mine ADD COLUMN z INTEGER");
+    assert_eq!(alter.err().map(|e| e.0), Some("42501".to_string()));
+}
+
+/// 未修飾名の UPDATE・DELETE・TRUNCATE も、`search_path` 解決後の内部キーでトリガを判定する
+/// （解決前の裸の名前でトリガを引き損ねて素通りしない）。
+#[test]
+// tracked: #3533
+fn trigger_rejection_uses_the_search_path_resolved_table() {
+    let (core, _guard) = new_core("sql80-trg-searchpath");
+    trigger_world(
+        &core,
+        &["CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"],
+    );
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "SET search_path TO s, public")
+        .expect("search_path");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+}
+
+/// 外部キーの参照アクションで波及するトリガのイベント（親の DELETE → ON DELETE の動作、親の UPDATE → ON UPDATE の
+/// 動作。CASCADE は同じイベント〔DELETE は DELETE、UPDATE は UPDATE〕、SET NULL・SET DEFAULT は UPDATE、
+/// NO ACTION・RESTRICT は何も起きない）。自己参照・複数段の連鎖でも、表ごとにイベント別に辿り、循環で止まる。
+#[test]
+// tracked: #3533
+fn referential_actions_propagate_trigger_events_after_ddl() {
+    let trg = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
+    };
+    // (ラベル, 表の DDL, トリガの DDL, 文, 拒否されるか)
+    let cases: Vec<(&str, Vec<&str>, String, &str, bool)> = vec![
+        (
+            "self-ref-set-null",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES s.e ON DELETE SET NULL)"],
+            trg("AFTER UPDATE", "e"),
+            "DELETE FROM s.e WHERE id = 99",
+            true,
+        ),
+        (
+            "self-ref-set-default",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT DEFAULT 1 REFERENCES s.e ON DELETE SET DEFAULT)"],
+            trg("AFTER UPDATE", "e"),
+            "DELETE FROM s.e WHERE id = 99",
+            true,
+        ),
+        (
+            "self-ref-cascade",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES s.e ON DELETE CASCADE)"],
+            trg("AFTER DELETE", "e"),
+            "UPDATE s.e SET id = 2 WHERE id = 1",
+            // UPDATE の連鎖は ON UPDATE（既定 NO ACTION）で何も起きず、起点にも DELETE トリガは無いため通る。
+            false,
+        ),
+        (
+            "on-update-cascade-child",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON UPDATE CASCADE)",
+            ],
+            trg("AFTER UPDATE", "c"),
+            "UPDATE s.p SET id = 2 WHERE id = 1",
+            true,
+        ),
+        (
+            "no-action-child-is-not-affected",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE NO ACTION)",
+            ],
+            trg("AFTER DELETE", "c"),
+            "DELETE FROM s.p WHERE id = 1",
+            false,
+        ),
+        (
+            "cascade-delete-child-update-trigger-only",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE CASCADE)",
+            ],
+            trg("AFTER UPDATE", "c"),
+            "DELETE FROM s.p WHERE id = 1",
+            false,
+        ),
+        (
+            "three-level-chain",
+            vec![
+                "CREATE TABLE s.g1 (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.g2 (id BIGINT PRIMARY KEY, p BIGINT REFERENCES s.g1 ON DELETE CASCADE)",
+                "CREATE TABLE s.g3 (id BIGINT PRIMARY KEY, p BIGINT REFERENCES s.g2 ON DELETE SET NULL)",
+            ],
+            trg("AFTER UPDATE", "g3"),
+            "DELETE FROM s.g1 WHERE id = 1",
+            true,
+        ),
+    ];
+    for (label, tables, trigger, sql, rejected) in cases {
+        let (core, _guard) = new_core(&format!("sql80-trg-fk-{label}"));
+        let mut session = ddl_session();
+        let mut setup: Vec<&str> = vec![
+            "CREATE SCHEMA s",
+            "CREATE TABLE audit (n INTEGER)",
+            "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        ];
+        setup.extend(tables);
+        setup.push(trigger.as_str());
+        for q in setup {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, q)
+                .unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        let r = tx(&core, &mut session, &mut txn, sql);
+        if rejected {
+            assert_eq!(r.expect_err(label).wire_code(), "0A000", "{label}");
+        } else {
+            assert!(r.is_ok(), "{label}: {r:?}");
+        }
+    }
 }
 
 #[test]
