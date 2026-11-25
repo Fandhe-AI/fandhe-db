@@ -52,29 +52,25 @@ fn addr_of(storage: &Storage) -> usize {
     std::ptr::from_ref(storage) as usize
 }
 
-/// 文が関係名を解決しうるか（先頭の語が Tx 制御・`SET`/`SHOW`/`RESET` なら偽）。偽なら、非表の関係キーの
-/// 収集を省く（`COMMIT`・`ROLLBACK`・`SAVEPOINT` などでカタログ規模の走査を走らせない）。判定できない形は真（走査する）。
+/// 文が未修飾の関係名を解決しうるか（字句解析の結果で判定する。先頭の語・コメント・空白・大文字小文字に依存しない）。
+/// テーブル参照位置（`relation_name::relation_positions`。名前解決の存在判定が引く対象と同じ位置判定）に未修飾の識別子が
+/// 1 つも無い文（Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの文）は偽で、非表の関係キーの収集を省く。
+/// 字句解析に失敗する・判定できない形・`regclass` 等の型名を含む文は真（走査する側。名前解決の結果を変えない）。
 pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
-    let first = sql
-        .trim_start()
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    ![
-        "BEGIN",
-        "START",
-        "COMMIT",
-        "END",
-        "ROLLBACK",
-        "ABORT",
-        "SAVEPOINT",
-        "RELEASE",
-        "SET",
-        "SHOW",
-        "RESET",
-    ]
-    .iter()
-    .any(|k| first.eq_ignore_ascii_case(k))
+    use crate::sql::lexer::{tokenize, Token};
+    let Ok(tokens) = tokenize(sql) else {
+        return true;
+    };
+    let has_regtype = tokens
+        .iter()
+        .any(|t| matches!(t, Token::Ident(n) if n.to_ascii_lowercase().starts_with("reg")));
+    if has_regtype {
+        return true;
+    }
+    crate::sql::relation_name::relation_positions(&tokens)
+        .positions
+        .iter()
+        .any(|p| matches!(tokens.get(p.index), Some(Token::Ident(_))))
 }
 
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。

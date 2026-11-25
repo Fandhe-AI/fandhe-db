@@ -60,9 +60,7 @@ use crate::storage::{RowInput, Visibility};
 // DROP の依存オブジェクト列挙層（TABLE-37・Issue #1640）。呼び出し元の `Storage::drop_*`
 // （Issue #1639・#1641）が結線済み（`drop_tables` の CASCADE と `drop_view_with_behavior`）。
 mod dependency;
-pub(crate) use dependency::{
-    truncate_closure_in_txn, truncate_closure_interruptible_in_txn, TruncateClosureError,
-};
+pub(crate) use dependency::{truncate_closure_in_txn, TruncateClosureError};
 
 // matview のカタログと文脈単位の実体ストア（TABLE-42 (2)、Issue #1663）。SQL 表層からの
 // 配線は #1664〜#1667 で進めており、`REFRESH` など未結線の API（#1665・#1666）は当面
@@ -18978,6 +18976,17 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
         return Ok(true);
     }
     sequence::sequence_exists_in(src, key)
+}
+
+/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。DDL 済みの Tx の
+/// トリガの事前判定だけが使う）。本体は `dependency` モジュール。再公開の宣言を増やさず、行番号に依存する検査
+/// （`tests/table_rls/table_generation_bump_coverage.rs`）の対象行を動かさないため、ここに薄い入口として置く。
+pub(crate) fn truncate_closure_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: DropBehavior,
+) -> std::result::Result<dependency::TruncateClosure, TruncateClosureError> {
+    dependency::truncate_closure_interruptible_in_txn(write_txn, tables, behavior)
 }
 
 /// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を

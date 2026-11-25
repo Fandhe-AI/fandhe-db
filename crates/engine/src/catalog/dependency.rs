@@ -1628,27 +1628,33 @@ mod tests {
         }
     }
 
-    /// Tx 制御・`SET`/`SHOW` は関係名を解決しない文として、非表キーの収集を省く（それ以外は走査する）。
+    /// 字句解析の結果で判定する: Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの文（先頭コメント・大文字小文字を含む）は
+    /// 関係名を解決しない文として非表キーの収集を省き、未修飾名を持つ文・字句解析できない文・`regclass` を含む文は走査する。
     #[test]
-    fn statements_that_resolve_names_are_distinguished_from_control_statements() {
+    fn statements_that_resolve_names_are_distinguished_by_tokens() {
         use crate::sql::txn_overlay::statement_may_resolve_names as may;
         for sql in [
             "COMMIT",
-            " rollback to sp",
-            "SAVEPOINT x",
+            "  -- note\n rollback to sp",
+            "/* c */ SAVEPOINT x",
             "set search_path = s",
             "SHOW x",
             "BEGIN",
+            "SELECT 1",
+            "UPDATE s.t SET a = 1",
+            "DELETE FROM s.t WHERE a = 1",
+            "TRUNCATE s.t",
         ] {
             assert!(!may(sql), "{sql}");
         }
         for sql in [
             "UPDATE t SET a = 1",
             "delete from t",
-            "TRUNCATE t",
-            "SELECT 1",
+            "-- c\nTRUNCATE t",
+            "SELECT a FROM t",
             "INSERT INTO t VALUES (1)",
-            "",
+            "SELECT 'x'::regclass",
+            "SELECT 'unterminated",
         ] {
             assert!(may(sql), "{sql}");
         }

@@ -1037,14 +1037,28 @@ fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
 // tracked: #3533
 fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to() {
     use engine::interrupt::{InterruptReason, InterruptScope};
-    for (label, sql, path) in [
-        ("update", "UPDATE s.tt SET n = 2 WHERE n = 1", false),
-        ("delete-fk-walk", "DELETE FROM s.par WHERE id = 1", false),
-        ("truncate-cascade", "TRUNCATE s.par CASCADE", false),
+    // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE)。
+    // `s.chi` のトリガは UPDATE・TRUNCATE だけなので、`s.tt`・`s.par` の UPDATE・DELETE は成功し、`TRUNCATE s.par CASCADE` は
+    // 子表 `s.chi` の TRUNCATE トリガで固定の `0A000` になる。
+    for (label, sql, path, expected) in [
+        ("update", "UPDATE s.tt SET n = 2 WHERE n = 1", false, None),
+        (
+            "delete-fk-walk",
+            "DELETE FROM s.par WHERE id = 1",
+            false,
+            None,
+        ),
+        (
+            "truncate-cascade",
+            "TRUNCATE s.par CASCADE",
+            false,
+            Some("0A000"),
+        ),
         (
             "unqualified-search-path",
             "UPDATE tt SET n = 2 WHERE n = 1",
             true,
+            None,
         ),
     ] {
         let (core, _guard) = new_core(&format!("sql80-trg-cancel-{label}"));
@@ -1081,10 +1095,13 @@ fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_
         assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
         assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
-        // 復帰後は同じ文を中断なしで実行でき、トリガ判定の拒否（0A000）が返る（`s.chi` のトリガは UPDATE・TRUNCATE）。
+        // 復帰後は同じ文を中断なしで実行でき、期待どおりの結果になる（中断の状態が残らない）。
         let again = tx(&core, &mut session, &mut txn, sql);
-        let code = again.as_ref().err().map(|e| e.wire_code());
-        assert!(matches!(code, Some("0A000") | None), "{label}: {again:?}");
+        assert_eq!(
+            again.as_ref().err().map(|e| e.wire_code()),
+            expected,
+            "{label}: {again:?}"
+        );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(
             read_rows(&core, "alice", "SELECT n FROM audit"),
@@ -1092,6 +1109,60 @@ fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_
             "{label}"
         );
     }
+}
+
+/// 名前を解決しない文では、非表の関係キーの収集（走査）が走らない。中断確認の poll の回数で観測する:
+/// 先頭コメント付きの `ROLLBACK TO`・`COMMIT`・`SELECT 1` は 0 回、未修飾の関係名を持つ文は走査で 1 回以上。
+/// 完全修飾名だけの文の判定は `statement_may_resolve_names` の単体テストが固定する。
+#[test]
+fn name_free_statements_do_not_scan_the_catalog_in_a_ddl_transaction() {
+    use engine::interrupt::InterruptScope;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (core, _guard) = new_core("sql80-no-scan");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE audit (n INTEGER)",
+        "CREATE VIEW vv AS SELECT n FROM audit",
+        "CREATE SEQUENCE sq",
+        "SET search_path TO s, public",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    fn polls<'a>(
+        core: &'a EngineCore,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'a>,
+        sql: &str,
+    ) -> u32 {
+        let calls = Rc::new(Cell::new(0u32));
+        let seen = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            seen.set(seen.get() + 1);
+            None
+        }));
+        let r = tx(core, session, txn, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+        calls.get()
+    }
+    assert_eq!(polls(&core, &mut session, &mut txn, "-- c\nSELECT 1"), 0);
+    assert!(polls(&core, &mut session, &mut txn, "SELECT n FROM audit") >= 1);
+    assert_eq!(
+        polls(&core, &mut session, &mut txn, "/* c */ ROLLBACK TO sp"),
+        0
+    );
+    assert_eq!(polls(&core, &mut session, &mut txn, "-- c\n commit"), 0);
 }
 
 #[test]
