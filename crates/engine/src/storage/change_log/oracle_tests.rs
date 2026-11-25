@@ -544,13 +544,20 @@ fn event_limit_fixture(label: &str, max_events: usize) -> (EngineCore, SessionSt
     (core, session, guard)
 }
 
-/// `steps` を 1 つの明示 Tx で流し、いずれかの文（COMMIT を含む）が失敗したら `false` を返す。
-fn txn_steps_commit(core: &EngineCore, session: &mut SessionState, steps: &[&str]) -> bool {
+/// `steps` を 1 つの明示 Tx で流し、最初に失敗した文の wire_code を返す（すべて成功なら `None`）。
+/// 失敗の理由（どの文が・どのコードで）を呼び出し側が区別して検証できるようにする。
+fn txn_first_failure(
+    core: &EngineCore,
+    session: &mut SessionState,
+    steps: &[&str],
+) -> Option<(String, &'static str)> {
     let c = ctx("tenant-a");
     let mut txn = core.new_session_transaction();
-    steps
-        .iter()
-        .all(|sql| core.execute_sql_in_txn(&c, session, &mut txn, sql).is_ok())
+    steps.iter().find_map(|sql| {
+        core.execute_sql_in_txn(&c, session, &mut txn, sql)
+            .err()
+            .map(|e| ((*sql).to_string(), e.wire_code()))
+    })
 }
 
 /// 書き込み後の savepoint への `ROLLBACK TO`（差分の再適用が、基底に在って savepoint 時点に無い表を削除する）が、
@@ -570,40 +577,47 @@ fn rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary() {
     let boundary = (1..=32)
         .find(|&m| {
             let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary-probe", m);
-            txn_steps_commit(&core, &mut session, &TWO_DROPS)
+            txn_first_failure(&core, &mut session, &TWO_DROPS).is_none()
         })
         .expect("a limit that fits two drops");
-    // ちょうど境界の上限で、DROP 2 件の後の savepoint へ 2 回 ROLLBACK TO して COMMIT できる。
+    // ちょうど境界の上限で、DROP 2 件の後の savepoint へ 2 回 ROLLBACK TO して COMMIT できる（失敗なし）。
     let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary", boundary);
-    assert!(txn_steps_commit(
-        &core,
-        &mut session,
-        &[
-            "BEGIN",
-            "INSERT INTO small (id, n) VALUES (1, 1)",
-            "DROP TABLE x",
-            "DROP TABLE y",
-            "SAVEPOINT s",
-            "CREATE TABLE w (id BIGINT PRIMARY KEY)",
-            "ROLLBACK TO s",
-            "ROLLBACK TO s",
-            "COMMIT",
-        ],
-    ));
-    // 上限を本当に超えた Tx（DROP 3 件）は拒否のまま。
+    assert_eq!(
+        txn_first_failure(
+            &core,
+            &mut session,
+            &[
+                "BEGIN",
+                "INSERT INTO small (id, n) VALUES (1, 1)",
+                "DROP TABLE x",
+                "DROP TABLE y",
+                "SAVEPOINT s",
+                "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+                "ROLLBACK TO s",
+                "ROLLBACK TO s",
+                "COMMIT",
+            ],
+        ),
+        None
+    );
+    // 上限を本当に超えた Tx（DROP 3 件）は、COMMIT より前の文はすべて成功し、COMMIT だけが
+    // `CommitFootprintUnrecordable`（54000）で拒否される。
     let (core, mut session, _g) = event_limit_fixture("oracle-event-over", boundary);
-    assert!(!txn_steps_commit(
-        &core,
-        &mut session,
-        &[
-            "BEGIN",
-            "INSERT INTO small (id, n) VALUES (1, 1)",
-            "DROP TABLE x",
-            "DROP TABLE y",
-            "DROP TABLE z",
-            "COMMIT",
-        ],
-    ));
+    assert_eq!(
+        txn_first_failure(
+            &core,
+            &mut session,
+            &[
+                "BEGIN",
+                "INSERT INTO small (id, n) VALUES (1, 1)",
+                "DROP TABLE x",
+                "DROP TABLE y",
+                "DROP TABLE z",
+                "COMMIT",
+            ],
+        ),
+        Some(("COMMIT".to_string(), "54000"))
+    );
 }
 
 /// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
