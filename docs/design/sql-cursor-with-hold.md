@@ -209,7 +209,8 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
   ビューの `SELECT` 権限と基底表のポリシーが同じなら、権限と可視性の再検査は通る。照合しないと、置換前の定義でだけ見えて
   いた行を返し続ける
   - 材料は既存のものを使い、第 2 の判定系を作らない（作成ごとの識別子だけは新設する。次の項）。閉包の本体は 1 つで、辿る範囲だけを
-    `catalog::privilege::IdentityScope` で切り替える（Issue #3574）。カーソルは `IdentityScope::HeldCursor` の入口
+    `catalog::privilege::IdentityScope` で切り替える（Issue #3574）。カーソルの指紋の入口は
+    `relation_definition_fingerprint_in_txn`（版・実表の定義を添える）で、その材料の閉包を `IdentityScope::HeldCursor` の
     `held_cursor_definition_identity_in_txn` で取る（`ReadSource` を取るので宣言と同じ読み取り源で取れる）。ビューは
     `base_relation` と保存本文の参照名を辿り、matview は `MaterializedViewDef::base_relations` を再帰的に辿る（入れ子の
     matview・ビューを経て基底表まで届く）。到達した表は `RelationIdentity::TableSchema`、すなわち `CATALOG_TABLE` の格納バイト列
@@ -514,7 +515,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - engine: `CursorRegistry`（`hold`・宣言時のロール・id の払い出し元）、`SessionTransaction`（held 登録簿・id カウンタ・commit 成功時の
   移動・Tx 外の取得口・`CLOSE ALL`）、`core.rs`（Tx 外の `FETCH`／`MOVE`／`CLOSE` の分岐、`WITH HOLD` の `0A000` の撤去、
   ロールの照合、権限・定義・可視性の再検査、Describe）、`sql::privilege_gate`（記録した要求での再検査の入口）、
-  `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。`IdentityScope::HeldCursor` の入口 `held_cursor_definition_identity_in_txn`）、
+  `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。指紋の入口は `relation_definition_fingerprint_in_txn` で、その閉包は `IdentityScope::HeldCursor` の `held_cursor_definition_identity_in_txn`）、
   `catalog`（relation の作成ごとの識別子の採番・保存・削除。表・ビュー・matview の作成と `DROP` の各経路）、
   `EngineCore::execute_cursor_in_active_txn`（確定状態の経路を 1 つの読み取り Tx にまとめる）、
   `simple_query`・`extended_query`（応答を届けられない場合の持ち越しカーソルの閉鎖）
