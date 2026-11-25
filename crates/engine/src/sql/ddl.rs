@@ -1865,8 +1865,8 @@ fn execute_constraint_alter_in_txn(
             let target =
                 resolve_alter_target_type(storage, &stmt.column_type, limits, Some(write_txn))?;
             check_column_collation(&target, stmt.collation)?;
-            // 同じ Tx で DROP した ENUM 型は目標型にできない（確定済みカタログの解決だけでは見落とす。
-            // fail-closed）。同じ Tx で作った型を使う形は拒否のまま（CREATE TABLE と同じ `42704`）。
+            // 目標型の解決は共有 write txn から行うため、同じ Tx で作った型は解決され（text からの変換は
+            // 未対応のため `42804`）、同じ Tx で DROP した型は `42704` になる。念のため解決後にも存在を確かめる。
             ensure_enum_types_alive_in_txn(write_txn, &target)?;
             precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
             Storage::alter_table_in_shared_txn(write_txn, &stmt.table_name, |txn| {

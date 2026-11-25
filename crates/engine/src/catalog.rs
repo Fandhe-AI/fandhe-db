@@ -10655,7 +10655,7 @@ fn revalidate_keys_after_type_change(
         }
         to_verify.push((new_schema.clone(), fk.clone(), parent));
     }
-    for (child, fk) in referencing_foreign_keys_in_txn(write_txn, table_name)? {
+    for (child, fk) in referencing_foreign_keys_with(write_txn, table_name, true)? {
         if !fk.parent_columns().iter().any(|c| c == column_name) {
             continue;
         }
@@ -14238,6 +14238,11 @@ impl Storage {
     ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
         let (out, changed, dropped_sequence_ids) = f(write_txn)?;
         if changed {
+            // 共有 write txn の ALTER 全経路が通る唯一の合流点。`note_ddl`・世代 bump は savepoint で戻らない
+            // ため、その前に期限と切断の両方を間引きなしで確認する（Issue #3552）。空表で行走査が一度も
+            // 確認しない形や、最後の確認の後に期限を迎えた形もここで拒否する。
+            crate::interrupt::check_now_at("alter_shared_final")
+                .map_err(CatalogError::Interrupted)?;
             crate::storage::commit_log::note_ddl(write_txn, table_name);
             bump_table_generation_in_txn(write_txn, table_name)?;
         }
@@ -14263,6 +14268,8 @@ impl Storage {
         if !changed {
             return Ok(out);
         }
+        // commit 前の最終確認（共有 Tx の `alter_table_in_shared_txn` と同じ。期限と切断を間引きなしで見る）。
+        crate::interrupt::check_now_at("alter_single_final").map_err(CatalogError::Interrupted)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, table_name);
         bump_table_generation_in_txn(&write_txn, table_name)?;
