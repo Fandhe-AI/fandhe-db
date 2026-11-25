@@ -2725,6 +2725,8 @@ fn rewrite_views_for_renamed_column_in_txn(
         std::collections::HashMap::new();
     let names: Vec<String> = defs.keys().cloned().collect();
     for name in &names {
+        // Issue #3552: 公開列の導出（ビューの連鎖をたどる）も文の期限・切断検出を確認する。
+        crate::interrupt::check_reason_at("catalog_scan_16").map_err(CatalogError::Interrupted)?;
         match exposed_columns_of_view(&defs, &mut exposed, name, table, &table_columns) {
             Ok(ViewExposure::Broken) | Err(CatalogError::CorruptSchema(_)) => {
                 return Err(refused());
@@ -2741,6 +2743,7 @@ fn rewrite_views_for_renamed_column_in_txn(
     };
     // 3. 評価後射影形ビューは、表を読む／改名元を公開するビューを読むなら拒否する。
     for relations in &buffered_relations {
+        crate::interrupt::check_reason_at("catalog_scan_17").map_err(CatalogError::Interrupted)?;
         if relations.iter().any(|r| exposes_old(r)) {
             return Err(refused());
         }

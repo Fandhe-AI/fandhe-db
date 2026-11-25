@@ -327,6 +327,8 @@ mod stride_sites {
         run("CREATE TABLE x (id BIGINT PRIMARY KEY, q BIGINT, CONSTRAINT x_fk FOREIGN KEY (q) REFERENCES u (id))");
         run("INSERT INTO x (id, q) VALUES (1, 1) USING OPERATION_ID 'op-x1'");
         run("CREATE TABLE np (k BIGINT, b TEXT)");
+        // 評価後射影形ビュー（集計）。別表を読むため、`t` の改名・列改名では拒否されず、依存検査の区間を通る。
+        run("CREATE VIEW vb AS SELECT count(*) FROM np");
         run("INSERT INTO np (k, b) VALUES (1, 'a') USING OPERATION_ID 'op-np1'");
         run("ALTER TABLE u ADD CONSTRAINT u_ck CHECK (id > 0)");
         run("CREATE TABLE w (id BIGINT PRIMARY KEY, b TEXT, p BIGINT)");
@@ -421,6 +423,8 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN body TO body2",
                 &[
                     "acl_sweep_1",
+                    "catalog_scan_16",
+                    "catalog_scan_17",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_5",
@@ -437,6 +441,8 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN n TO n2",
                 &[
                     "acl_sweep_1",
+                    "catalog_scan_16",
+                    "catalog_scan_17",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_7",
