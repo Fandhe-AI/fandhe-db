@@ -277,20 +277,63 @@ fn is_on_true(after: &[Token]) -> bool {
 /// `tokens` に FROM／JOIN／`,` の直後の `LATERAL (` があるか（`CREATE VIEW` 本文の分類が LATERAL を含む
 /// JOIN 本文の受理経路へ進むかの判定。抽出の受理・拒否には依存しない。Issue #3321・#3324）。
 pub(crate) fn contains_lateral(tokens: &[Token]) -> bool {
-    tokens
-        .iter()
-        .enumerate()
-        .any(|(i, _)| is_lateral_introducer(tokens, i) && position_before(tokens, i).is_some())
+    tokens.iter().enumerate().any(|(i, t)| {
+        let next = |n: usize| tokens.get(i.saturating_add(n));
+        // `LATERAL (`・`LATERAL <関数名> (`・`LATERAL ROWS FROM`（Issue #3360）。
+        let item = matches!(next(1), Some(Token::Punct('(')))
+            || (matches!(next(1), Some(Token::Ident(_)))
+                && matches!(next(2), Some(Token::Punct('('))))
+            || (is_ident(next(1), "ROWS")
+                && matches!(next(2), Some(Token::Keyword(Keyword::From))));
+        is_ident(Some(t), "LATERAL") && item && position_before(tokens, i).is_some()
+    })
 }
 
-/// `tokens[at]` が導入語としての `LATERAL`（実表名ではない）か。`LATERAL (`・`LATERAL <関数名> (`・
-/// `LATERAL ROWS FROM`（Issue #3360）の形で、FROM 句のパーサと保存済み本文の参照先の列挙が同じ条件を使う。
-pub(crate) fn is_lateral_introducer(tokens: &[Token], at: usize) -> bool {
+/// FROM 句の `LATERAL` の直後の形（Issue #3324・#3360）。抽出器（`extract_at`）と、保存済み本文の参照先の列挙
+/// （`catalog::privilege` の閉包。導入語と実表名 `lateral` の見分け）が同じ条件を使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LateralItemKind {
+    /// `LATERAL (`（派生表。続きが `SELECT` でなければ抽出器は `0A000`）。
+    Paren,
+    /// `LATERAL unnest (`（関数形）。
+    Unnest,
+    /// `LATERAL <unnest 以外の名前> (`。`JOIN`・`ON`・`USING` の名前は関数形ではなく実表名の後続なので含めない。
+    /// 抽出器は `0A000` で拒否する（保存済みの本文には残らない）。
+    OtherFunc,
+    /// `LATERAL ROWS FROM`（抽出器は `0A000` で拒否する）。
+    RowsFrom,
+}
+
+/// `tokens[at]` が `LATERAL` で、直後が導入語の形ならその種別。実表名 `lateral`（直後が別名・`,`・`JOIN`・`ON`・`USING`・
+/// `WHERE` など）なら `None`。位置（`FROM`／`JOIN`／`,` の直後か）の判定は呼び出し側が行う。
+pub(crate) fn lateral_item_kind(tokens: &[Token], at: usize) -> Option<LateralItemKind> {
+    if !is_ident(tokens.get(at), "LATERAL") {
+        return None;
+    }
     let next = |n: usize| tokens.get(at.saturating_add(n));
-    let item = matches!(next(1), Some(Token::Punct('(')))
-        || (matches!(next(1), Some(Token::Ident(_))) && matches!(next(2), Some(Token::Punct('('))))
-        || (is_ident(next(1), "ROWS") && matches!(next(2), Some(Token::Keyword(Keyword::From))));
-    is_ident(tokens.get(at), "LATERAL") && item
+    if matches!(next(1), Some(Token::Punct('('))) {
+        return Some(LateralItemKind::Paren);
+    }
+    if is_ident(next(1), "ROWS") && matches!(next(2), Some(Token::Keyword(Keyword::From))) {
+        return Some(LateralItemKind::RowsFrom);
+    }
+    if let (Some(Token::Ident(name)), Some(Token::Punct('('))) = (next(1), next(2)) {
+        if name.eq_ignore_ascii_case("unnest") {
+            return Some(LateralItemKind::Unnest);
+        }
+        if !["JOIN", "ON", "USING"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w))
+        {
+            return Some(LateralItemKind::OtherFunc);
+        }
+    }
+    None
+}
+
+/// `tokens[at]` が導入語としての `LATERAL`（実表名ではない）か。
+pub(crate) fn is_lateral_introducer(tokens: &[Token], at: usize) -> bool {
+    lateral_item_kind(tokens, at).is_some()
 }
 
 /// 深さ 0 の FROM 句を終わらせるトークンか。
@@ -360,37 +403,28 @@ fn extract_at(
             if in_from {
                 let lateral_item =
                     is_ident(Some(tok), "LATERAL") && position_before(tokens, i).is_some();
-                let lateral_kw = lateral_item
-                    && matches!(tokens.get(i.saturating_add(1)), Some(Token::Punct('(')));
+                let kind = if lateral_item {
+                    lateral_item_kind(tokens, i)
+                } else {
+                    None
+                };
+                let lateral_kw = kind == Some(LateralItemKind::Paren);
                 // `LATERAL unnest(` の関数形（Issue #3360）。`ROWS FROM (...)`・unnest 以外の関数名は
                 // 固定文言の `0A000`（外側の文の構文より前に拒否する）。
                 let mut func_kw = false;
-                if lateral_item {
-                    if is_ident(tokens.get(i.saturating_add(1)), "ROWS")
-                        && matches!(
-                            tokens.get(i.saturating_add(2)),
-                            Some(Token::Keyword(Keyword::From))
-                        )
-                    {
+                match kind {
+                    Some(LateralItemKind::RowsFrom) => {
                         return Err(SqlSurfaceError::feature_not_supported(
                             "ROWS FROM is not supported",
                         ));
                     }
-                    if let (Some(Token::Ident(name)), Some(Token::Punct('('))) = (
-                        tokens.get(i.saturating_add(1)),
-                        tokens.get(i.saturating_add(2)),
-                    ) {
-                        if name.eq_ignore_ascii_case("unnest") {
-                            func_kw = true;
-                        } else if !["JOIN", "ON", "USING"]
-                            .iter()
-                            .any(|w| name.eq_ignore_ascii_case(w))
-                        {
-                            return Err(SqlSurfaceError::feature_not_supported(
-                                "only unnest is supported as a set-returning function with LATERAL",
-                            ));
-                        }
+                    Some(LateralItemKind::OtherFunc) => {
+                        return Err(SqlSurfaceError::feature_not_supported(
+                            "only unnest is supported as a set-returning function with LATERAL",
+                        ));
                     }
+                    Some(LateralItemKind::Unnest) => func_kw = true,
+                    _ => {}
                 }
                 // `LATERAL (` の `(`、`LATERAL unnest (` の `(` の位置（LATERAL でなければ `i` 自身）。
                 let paren_at = if lateral_kw {

@@ -1293,3 +1293,55 @@ fn held_cursor_identity_follows_a_table_named_like_the_lateral_keyword_in_latera
         );
     }
 }
+
+/// `LATERAL` の直後の語が JOIN・ON・USING・別名・`,`・`WHERE` のときは、FROM 句の抽出器と同じ条件で実表名 `lateral` と
+/// 読まれる。`JOIN LATERAL (...)` と同じ本文に置いても、その表は閉包の依存先に入り、表の変更で指紋が変わる。
+#[test]
+fn held_cursor_identity_reads_lateral_followed_by_join_words_as_a_table() {
+    let f = fx("selpriv-held-lateral-adjacent");
+    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
+    let derived = "JOIN LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t ON true";
+    let forms = [
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral ON (d.n = lateral.n) {derived} LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral USING (n) {derived} LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral x ON (d.n = x.n) {derived} LIMIT 100"),
+        format!("SELECT d.id AS did, t.n AS tn FROM lateral JOIN ca d ON (d.n = lateral.n) {derived} LIMIT 100"),
+        "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t, lateral WHERE (d.n = lateral.n) LIMIT 100".to_string(),
+        "SELECT d.id AS did, t.n AS tn FROM ca d, lateral, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100".to_string(),
+    ];
+    let mut s = bound(f.admin, A, true);
+    let mut failures = Vec::new();
+    let mut created = Vec::new();
+    for (i, body) in forms.iter().enumerate() {
+        let name = format!("v_adj{i}");
+        let r = code(f.core.execute_sql_in_session(
+            &ctx(A),
+            &mut s,
+            &format!("CREATE VIEW {name} AS {body}"),
+        ));
+        if r == "ok" {
+            created.push(name);
+        } else {
+            failures.push(format!("{r}: {body}"));
+        }
+    }
+    assert!(failures.is_empty(), "not creatable: {failures:#?}");
+    let closure = |name: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(&f, name);
+        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    };
+    let before: Vec<_> = created.iter().map(|n| closure(n)).collect();
+    for (n, ids) in created.iter().zip(&before) {
+        for t in ["ca", "cb", "lateral"] {
+            assert!(ids.iter().any(|(k, _)| k == t), "{n}: {t} missing: {ids:?}");
+        }
+    }
+    f.admin_run("ALTER TABLE \"lateral\" ADD COLUMN extra TEXT");
+    for (n, b) in created.iter().zip(&before) {
+        assert_ne!(*b, closure(n), "{n}: the table lateral must be tracked");
+    }
+}
