@@ -620,6 +620,89 @@ fn rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary() {
     );
 }
 
+/// `small` へ新規行を `rows` 件入れる INSERT 文（1 文あたり 250 行）を返す。
+fn bulk_inserts(rows: u64) -> Vec<String> {
+    (0..rows.div_ceil(250))
+        .map(|chunk| {
+            let values: Vec<String> = (0..250u64)
+                .map(|i| chunk * 250 + i)
+                .filter(|id| *id < rows)
+                .map(|id| format!("({}, {id})", 10_000 + id))
+                .collect();
+            format!("INSERT INTO small (id, n) VALUES {}", values.join(", "))
+        })
+        .collect()
+}
+
+/// #3639 の P1: savepoint の後に大量の行を入れた表を DROP して `ROLLBACK TO` した Tx は、別表の少量の書き込みを
+/// COMMIT できる。取り消した INSERT のキー（変更ログの書いたキーは戻さない）が、イベントの切り詰め後に
+/// 「基底にも最終にも無い remove」としてペイロードを消費してはならない（main は `Dropped` による全行記録で通る）。
+#[test]
+fn rolled_back_bulk_insert_keys_do_not_consume_the_payload_cap() {
+    for imaged in [false, true] {
+        let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-bulk-keys");
+        let c = ctx("tenant-a");
+        core.execute_sql_in_session(&c, &mut session, "INSERT INTO small (id, n) VALUES (1, 1)")
+            .expect("seed small");
+        let mut steps: Vec<String> = vec!["BEGIN".into()];
+        if imaged {
+            steps.push("INSERT INTO big (id, body) VALUES (2000, 'a')".into());
+        }
+        steps.push("SAVEPOINT s".into());
+        steps.extend(bulk_inserts(1000));
+        steps.push("DROP TABLE small".into());
+        steps.push("ROLLBACK TO s".into());
+        steps.push("INSERT INTO big (id, body) VALUES (2001, 'b')".into());
+        steps.push("COMMIT".into());
+        let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+        run_txn_steps(&core, &mut session, &refs);
+    }
+}
+
+/// #3639 の P1 の回帰（キーは戻さず、イベントだけ水位へ戻す組み合わせ）: savepoint 前に書いた行、savepoint 後の
+/// 大量 DELETE・TRUNCATE・INSERT・索引の DROP・表の DROP を、入れ子・同じ savepoint への複数回の `ROLLBACK TO`
+/// と組み合わせる。各 commit の記録を実差分と突き合わせ（oracle）、再生結果が最終状態と一致する。
+/// 基底に在るキーの remove・値は記録され、基底にも最終にも無いキーの remove だけが落ちる。
+#[test]
+fn rollback_to_with_surviving_keys_records_the_real_diff() {
+    scenario(
+        "oracle-rollback-to-surviving-keys",
+        "tenant-a",
+        &[
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO t (id, body) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+            "CREATE INDEX t_body ON t (body)",
+            "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO o (id, body) VALUES (1, 'x')",
+            "BEGIN",
+            // savepoint 前に書いた行（キーは savepoint の前後どちらでも残る）。
+            "UPDATE t SET body = 'pre' WHERE id = 4",
+            "INSERT INTO t (id, body) VALUES (5, 'e')",
+            "SAVEPOINT a",
+            "DELETE FROM t WHERE id < 3",
+            "INSERT INTO t (id, body) VALUES (6, 'f'), (7, 'g'), (8, 'h')",
+            "SAVEPOINT b",
+            "TRUNCATE t",
+            "ROLLBACK TO b",
+            "DROP INDEX t_body",
+            "DROP TABLE t",
+            "ROLLBACK TO a",
+            "ROLLBACK TO a",
+            "UPDATE o SET body = 'y' WHERE id = 1",
+            "COMMIT",
+            // 取り消した後の最終状態から、さらに書いて commit する。
+            "BEGIN",
+            "SAVEPOINT c",
+            "DELETE FROM t",
+            "INSERT INTO t (id, body) VALUES (100, 'n')",
+            "DROP TABLE t",
+            "ROLLBACK TO c",
+            "INSERT INTO o (id, body) VALUES (2, 'z')",
+            "COMMIT",
+        ],
+    );
+}
+
 /// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
 #[test]
 fn kept_drop_still_commits_under_the_payload_cap() {

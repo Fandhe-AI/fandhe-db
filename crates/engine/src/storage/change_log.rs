@@ -1119,7 +1119,13 @@ impl CaptureSession {
             if !final_names.contains(name.as_ref()) || full.contains(name.as_ref()) {
                 continue;
             }
-            let img = read_image(write_txn, name, ReadMode::Keys(keys), &mut meter)?;
+            // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
+            let img = read_image(
+                write_txn,
+                name,
+                ReadMode::KeysSince(keys, &self.base),
+                &mut meter,
+            )?;
             changes.insert(name, into_change(name, img)?);
         }
         body.tables = changes.into_values().collect();
@@ -1849,7 +1855,7 @@ mod tests {
         let txn = storage.begin_write_txn().expect("txn");
         {
             let mut t = CapturingTable::open(&txn, USERS).expect("open");
-            // 書いてから戻す・書いてから消す（キー集合は上位集合。最終内容だけが記録される）。
+            // 書いてから戻す・書いてから消す（キー集合は上位集合。基底との差分だけが記録される）。
             t.insert("k", b"2".as_slice()).expect("insert");
             t.insert("k", b"1".as_slice()).expect("insert");
             t.insert("tmp", b"x".as_slice()).expect("insert");
@@ -1859,7 +1865,8 @@ mod tests {
         let recs = records(&storage);
         let c = change(&recs[1], "t_users");
         assert_eq!(c.upserts, vec![(b"k".to_vec(), b"1".to_vec())]);
-        assert_eq!(c.removes, vec![b"tmp".to_vec()]);
+        // 基底に無いキー（`tmp`）の remove は no-op なので記録しない（#3639）。
+        assert!(c.removes.is_empty());
     }
 
     #[test]
