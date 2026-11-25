@@ -602,6 +602,199 @@ fn select_after_alter_type_in_the_same_txn_binds_the_new_column_type() {
     );
 }
 
+/// 改名を SAVEPOINT へ `ROLLBACK TO` で取り消した後、別の変更を同じ Tx で COMMIT できる。表は元の名前のまま、
+/// 行は欠落も余分も無い（変更ログが有効な構成〔`make change-log-oracle`〕では、COMMIT の記録が実際の差分と
+/// 一致することをオラクルが突き合わせる。取り消した改名のイベントは過剰に記録されうるが、最終状態は変わらない。
+/// 受け皿 #3622）。
+#[test]
+fn rename_undone_by_rollback_to_commits_with_the_original_table_intact() {
+    let (core, _g) = setup("sql3552-rename-rbto");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+    tx_ok(&core, &mut session, &mut txn, "ALTER TABLE t RENAME TO t2");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO SAVEPOINT s");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id, body) VALUES (3, 'c') USING OPERATION_ID 'op-rb-3'",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(rows(&core, "alice", "SELECT id, body FROM t"), Ok(3));
+    assert_eq!(rows(&core, "alice", "SELECT id FROM t2"), Err("42P01"));
+}
+
+/// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、改名・制約削除の後は `0A000`（古い権限・スキーマで
+/// 実行しない契約。受け皿 #3549）。
+// tracked: #3549
+#[test]
+fn update_delete_truncate_after_rename_or_drop_constraint_are_rejected_with_0a000() {
+    for ddl in [
+        "ALTER TABLE t RENAME TO t2",
+        "ALTER TABLE t RENAME COLUMN body TO body2",
+        "ALTER TABLE t DROP CONSTRAINT t_ck",
+    ] {
+        let (core, _g) = setup("sql3552-dml-after-rename");
+        auto(
+            &core,
+            "alice",
+            "ALTER TABLE t ADD CONSTRAINT t_ck CHECK (id > 0)",
+        );
+        let table = if ddl.contains("RENAME TO") { "t2" } else { "t" };
+        let col = if ddl.contains("COLUMN") {
+            "body2"
+        } else {
+            "body"
+        };
+        for sql in [
+            format!("UPDATE {table} SET {col} = 'z' WHERE id = 1 USING OPERATION_ID 'x-u'"),
+            format!("DELETE FROM {table} WHERE id = 1 USING OPERATION_ID 'x-d'"),
+            format!("TRUNCATE {table}"),
+        ] {
+            let mut s2 = ddl_session();
+            let mut t2 = core.new_session_transaction();
+            // 失敗した Tx は復帰できないため、文ごとに新しい Tx で同じ DDL を積み直す。
+            tx_ok(&core, &mut s2, &mut t2, "BEGIN");
+            tx_ok(&core, &mut s2, &mut t2, ddl);
+            assert_eq!(
+                tx_code(&core, &mut s2, &mut t2, &sql),
+                "0A000",
+                "{ddl}: {sql}"
+            );
+            tx_ok(&core, &mut s2, &mut t2, "ROLLBACK");
+        }
+    }
+}
+
+/// 同じ Tx で足した UNIQUE・CHECK・FOREIGN KEY（参照アクションを含む）は、その後の UPDATE・DELETE・TRUNCATE が
+/// 新しい制約で検証される。型変更の後の UPDATE は新しい列型で束縛される。
+#[test]
+fn update_delete_truncate_are_validated_by_constraints_added_in_the_same_txn() {
+    let (core, _g) = new_core("sql3552-dml-after-add");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, code TEXT, k INTEGER)",
+    );
+    for (i, c) in [(1, "a"), (2, "b")] {
+        auto(
+            &core,
+            "alice",
+            &format!(
+                "INSERT INTO p (id, code, k) VALUES ({i}, '{c}', {i}) USING OPERATION_ID 'p-{i}'"
+            ),
+        );
+    }
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO c (id, pid) VALUES (1, 1) USING OPERATION_ID 'c-1'",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    // UNIQUE・CHECK を足した直後の UPDATE は新しい制約で拒否される（SAVEPOINT で復帰）。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE p ADD CONSTRAINT p_code_u UNIQUE (code)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE p ADD CONSTRAINT p_k_ck CHECK (k > 0)",
+    );
+    for (sql, code) in [
+        (
+            "UPDATE p SET code = 'a' WHERE id = 2 USING OPERATION_ID 'u-1'",
+            "23505",
+        ),
+        (
+            "UPDATE p SET k = -1 WHERE id = 2 USING OPERATION_ID 'u-2'",
+            "23514",
+        ),
+    ] {
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+        assert_eq!(tx_code(&core, &mut session, &mut txn, sql), code, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO SAVEPOINT s");
+    }
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE p SET code = 'z' WHERE id = 2 USING OPERATION_ID 'u-3'",
+    );
+    // FOREIGN KEY（参照アクションなし）を足した直後: 参照される親の DELETE は 23503、TRUNCATE は拒否される。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE c ADD CONSTRAINT c_pid_fk FOREIGN KEY (pid) REFERENCES p (id)",
+    );
+    for (sql, code) in [
+        (
+            "DELETE FROM p WHERE id = 1 USING OPERATION_ID 'd-1'",
+            "23503",
+        ),
+        (
+            "UPDATE c SET pid = 99 WHERE id = 1 USING OPERATION_ID 'u-4'",
+            "23503",
+        ),
+        ("TRUNCATE p", "0A000"),
+    ] {
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+        assert_eq!(tx_code(&core, &mut session, &mut txn, sql), code, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO SAVEPOINT s");
+    }
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // 参照アクション（ON DELETE CASCADE）を足した Tx では、親の DELETE が子へ波及する。
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE c ADD CONSTRAINT c_pid_fk FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DELETE FROM p WHERE id = 1 USING OPERATION_ID 'd-2'",
+    );
+    match tx(&core, &mut session, &mut txn, "SELECT id FROM c") {
+        Ok(SqlOutcome::Query(r)) => assert_eq!(r.rows.len(), 0, "the child row cascades"),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(rows(&core, "alice", "SELECT id FROM c"), Ok(1));
+    // 型変更の後の UPDATE は新しい型で束縛される（BIGINT に整数を代入でき、文字列は 22P02）。
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE p ALTER COLUMN k TYPE BIGINT",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE p SET k = 9000000000 WHERE id = 1 USING OPERATION_ID 'u-5'",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
 #[test]
 fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
     // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。

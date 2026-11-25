@@ -207,6 +207,17 @@ impl PolicyContext {
     pub(crate) fn allows_private(&self) -> bool {
         self.allowed.private
     }
+
+    /// このコンテキストが `target` の見える行をすべて見られるか（#3629 の判断。Tx 内の matview の
+    /// 実体化の認可）。`target` が見えうる範囲より狭い実行者に、`target` 文脈での本文評価（他テナントの
+    /// 非公開行に依存する走査量・失敗）の成否を観測させないための判定で、engine にはテナントを
+    /// 跨いで読める主体が無いため、同一テナントかつ許可可視性が `target` を包含する場合だけ真にする
+    /// （曖昧なら偽。fail-closed）。判定は `PolicyContext` の値だけで決まり、データには触れない。
+    pub(crate) fn covers_all_visible_to(&self, target: &PolicyContext) -> bool {
+        self.tenant_id.as_bytes() == target.tenant_id.as_bytes()
+            && (!target.allowed.public || self.allowed.public)
+            && (!target.allowed.private || self.allowed.private)
+    }
 }
 
 #[cfg(test)]
@@ -348,5 +359,27 @@ mod tests {
             PolicyContext::with_visibilities("tenant-a", [Visibility::Private, Visibility::Public])
                 .expect("valid tenant");
         assert_eq!(a, b);
+    }
+
+    /// 実体化の認可（#3629）: 同一テナントで、対象の許可可視性が実行者の部分集合のときだけ真。
+    #[test]
+    fn covers_all_visible_to_requires_same_tenant_and_subset_visibility() {
+        let full = |t: &str| {
+            PolicyContext::with_visibilities(t, [Visibility::Public, Visibility::Private])
+                .expect("valid tenant")
+        };
+        let public = |t: &str| PolicyContext::new(t).expect("valid tenant");
+        let none = PolicyContext::with_visibilities("a", []).expect("valid tenant");
+        // 自分自身・自分より狭い同一テナントの文脈は包含する。
+        assert!(full("a").covers_all_visible_to(&full("a")));
+        assert!(full("a").covers_all_visible_to(&public("a")));
+        assert!(full("a").covers_all_visible_to(&none));
+        assert!(public("a").covers_all_visible_to(&public("a")));
+        // 自分より広い文脈（Private を許す文脈）は包含しない。
+        assert!(!public("a").covers_all_visible_to(&full("a")));
+        assert!(!none.covers_all_visible_to(&public("a")));
+        // 別テナントは、可視性が同じでも包含しない（他テナントの非公開行を見られない）。
+        assert!(!full("a").covers_all_visible_to(&full("b")));
+        assert!(!full("a").covers_all_visible_to(&public("b")));
     }
 }

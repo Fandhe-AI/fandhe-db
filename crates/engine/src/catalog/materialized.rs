@@ -742,10 +742,17 @@ fn unique_column_sets_in_txn(
 /// NULL を含むキーは distinct として数えない（表の一意索引と同じ正準キー）。重複は
 /// `UniqueConstraintViolation`（固定文言で、テナント・値・件数を含めない）。文脈をまたいだ
 /// 比較はしない（呼び出し側が文脈ごとに呼ぶ）。
-fn enforce_unique_rows(sets: &[Vec<usize>], rows: &[Vec<Value>]) -> Result<()> {
+fn enforce_unique_rows(
+    sets: &[Vec<usize>],
+    rows: &[Vec<Value>],
+    interruptible: bool,
+) -> Result<()> {
     for set in sets {
         let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for values in rows {
+            if interruptible {
+                crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            }
             match crate::constraint::unique_key_from_values(set, values) {
                 Ok(Some(key)) => {
                     if !seen.insert(key) {
@@ -949,7 +956,7 @@ fn write_entities_in_txn(
     if entities.iter().any(|(_, rows)| rows.len() >= 2) {
         let sets = unique_column_sets_in_txn(write_txn, name, columns)?;
         for (_, rows) in entities {
-            enforce_unique_rows(&sets, rows)?;
+            enforce_unique_rows(&sets, rows, false)?;
         }
     }
     delete_all_meta_in_txn(write_txn, name)?;
@@ -1074,6 +1081,11 @@ pub(crate) fn is_context_local_failure(e: &CatalogError) -> bool {
 /// 1 文脈分の実体を write txn へ書く。評価結果の行値を呼び出し元が即座に解放できるよう、
 /// 文脈ごとに検査（文脈数上限・キー重複・行数上限）と符号化を済ませる。`seen` は書き込み済みの
 /// 文脈キーで、重複検出と文脈数上限の判定に使う。
+///
+/// `interruptible` は Tx 内の `CREATE MATERIALIZED VIEW` だけが真にする（符号化・一意性検査・挿入の各行ループで、
+/// 間引き付きの期限・切断の確認をする。検出した中断は [`CatalogError::Interrupted`] で返り、
+/// [`is_context_local_failure`] には落ちず、文脈によらず呼び出し元が `57014`〔Tx の持続時間なら `54000`〕で
+/// 伝播する）。autocommit・REFRESH は偽で、確認を足さず main と同じ。
 pub(crate) fn write_context_entity_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &MaterializedViewDef,
@@ -1081,6 +1093,7 @@ pub(crate) fn write_context_entity_in_txn(
     rows: &[Vec<Value>],
     seen: &mut Vec<ContextKey>,
     max_rows_per_context: usize,
+    interruptible: bool,
 ) -> Result<()> {
     if seen.len() >= MAX_MATVIEW_CONTEXTS {
         return Err(CatalogError::ViewLimitExceeded(
@@ -1101,7 +1114,7 @@ pub(crate) fn write_context_entity_in_txn(
     if rows.len() >= 2 {
         // UNIQUE 索引宣言があれば、この文脈の行だけで一意性を検査する（他文脈とは比較しない）。
         let sets = unique_column_sets_in_txn(write_txn, &def.name, &def.columns)?;
-        enforce_unique_rows(&sets, rows)?;
+        enforce_unique_rows(&sets, rows, interruptible)?;
     }
     // 符号化前提（テナント ID の非空・長さ上限）は行数に関係なく先に検査する。行ループ内だけで
     // 検査すると行 0 件の文脈で素通りし、行ありの文脈と成否が分かれる（空・非空の parity 崩れ）。
@@ -1118,6 +1131,9 @@ pub(crate) fn write_context_entity_in_txn(
         .try_reserve_exact(rows.len())
         .map_err(|_| CatalogError::Invalid("materialized view allocation failed".to_string()))?;
     for values in rows {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         let encoded = row_codec::encode_row(&schema, ctx.tenant_id(), Visibility::Private, values)
             .map_err(|_| {
                 CatalogError::Invalid(
@@ -1131,6 +1147,9 @@ pub(crate) fn write_context_entity_in_txn(
     let mut rows_table = write_txn.open_table_logged(rows_def)?;
     let mut meta_table = write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE)?;
     for (i, encoded) in encoded_rows.iter().enumerate() {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         rows_table.insert((key.as_bytes(), i as u64), encoded.as_slice())?;
     }
     meta_table.insert(
@@ -1230,6 +1249,20 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
 }
 
 impl Storage {
+    /// `name` が relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で使用済みかを、**確定済みの
+    /// スナップショット（read txn）の点引きだけ**で返す（何も作らず、書き込み用の表を開かない）。Tx 内の
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS]` が、writer を取得した**後**に呼ぶ早期の存在確認専用
+    /// （Issue #3555）。writer を保持している間は他の commit が無く、先行する DDL を積んだ Tx の CREATE は
+    /// `core/txn_matview_ddl.rs` が `0A000` で拒否済みなので、スナップショットは write txn の起点と一致する。
+    /// 最終的な衝突判定（`42P07`・`IF NOT EXISTS` の skip）は `begin_streamed_create_in_txn` が write txn 上で行う。
+    pub(crate) fn relation_name_taken_snapshot(&self, name: &str) -> Result<bool> {
+        if self.relation_name_exists(name)? {
+            return Ok(true);
+        }
+        let read_txn = self.db().begin_read()?;
+        super::sequence::sequence_exists_in(&read_txn, name)
+    }
+
     /// matview 定義を登録する（実体なし・`populated = false`）。判定順は同一 write txn 内で
     /// 名前の衝突（`TableAlreadyExists`）→ 参照先の存在（`TableNotFound`）→ 件数上限
     /// （`ViewLimitExceeded`）→ 保存。

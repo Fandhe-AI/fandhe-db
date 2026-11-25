@@ -5,7 +5,8 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`CREATE TABLE`・`ALTER TABLE` の一部・
 //! `DROP TABLE`・`CREATE INDEX`・`DROP INDEX` を共有 write txn へ積み、COMMIT で原子的に確定し、
 //! ROLLBACK・失敗では痕跡を残さないことを固定する。DDL 後に実行できる文は暫定の許可リストに限り、
-//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ・UPDATE/DELETE 等）。
+//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ等）。
+//! `UPDATE`・`DELETE`・`TRUNCATE` は Issue #3546 で受理した（束縛・実行とも共有 write txn の表スキーマを読む）。
 //! `sql31_transaction.rs` と同じ流儀（実 `Storage` ＋ `CpuScalarProvider`、`unique_db_path`／`CleanupGuard`）。
 
 use engine::core::EngineCore;
@@ -446,19 +447,1657 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// 束縛ロールのセッション（`bind_role_ids`。`allow_ddl` は付けない）。
+fn role_session(tenant: &str, role_id: u64) -> SessionState {
+    let mut s = SessionState::default();
+    s.bind_role_ids(role_id, role_id);
+    assert!(s.bind_resolution_tenant(tenant));
+    s
+}
+
+type Verdict = Result<(), (String, String)>;
+
+fn verdict(r: Result<SqlOutcome, SqlSurfaceError>) -> Verdict {
+    r.map(|_| ())
+        .map_err(|e| (e.wire_code().to_string(), e.to_string()))
+}
+
+/// 運用者権限（`allow_ddl`。所有者相当で ACL 照会の対象外）を持つ束縛ロールが、同じ Tx で作った表へ DML できる範囲の
+/// テスト（Issue #3546・PR 指摘）。表を作れるのは運用者権限のセッションだけで、ACL の対象になる主体が同じ Tx で作った表を
+/// 操作する経路はここでは扱わない。
+#[test]
+fn operator_bound_role_can_dml_a_table_created_in_the_same_txn() {
+    let (core, _guard) = new_core("sql80-bound-role-dml");
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    core.execute_sql_in_session(&c, &mut op, "CREATE ROLE own")
+        .expect("role");
+    let mut s = role_session("alice", 1);
+    s.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    let mut run = |sql: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql));
+    assert_eq!(run("BEGIN"), Ok(()));
+    assert_eq!(run("CREATE TABLE tb (n INTEGER, m INTEGER)"), Ok(()));
+    let steps = [
+        "INSERT INTO tb (n, m) VALUES (1, 1) USING OPERATION_ID 'op-tb-1'",
+        "UPDATE tb SET m = 2 WHERE n = 1",
+        "DELETE FROM tb WHERE n = 1",
+        "TRUNCATE tb",
+    ];
+    for sql in steps {
+        assert_eq!(run(sql), Ok(()), "{sql}");
+    }
+    assert_eq!(run("COMMIT"), Ok(()));
+}
+
+/// DDL 済みの Tx の UPDATE・DELETE からルーチン（PL/pgSQL 関数）を呼ぶ文は、確定済みカタログの旧定義を
+/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3533 の追跡）。
 #[test]
 // tracked: #3533
+fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
+    let (core, _guard) = new_core("sql80-fn-after-ddl");
+    let c = ctx("alice");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE TABLE docs (n INTEGER, m INTEGER)",
+        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-fn-1'",
+        "CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$ DECLARE extra INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= extra; RETURN a; END $$",
+    ] {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for sql in [
+        "UPDATE docs SET m = 2 WHERE f(n) > 0",
+        "DELETE FROM docs WHERE f(n) > 0",
+    ] {
+        let mut txn = core.new_session_transaction();
+        let mut s = session.clone();
+        let mut run = |q: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, q));
+        assert_eq!(run("BEGIN"), Ok(()));
+        assert_eq!(run("ALTER TABLE docs ADD COLUMN extra INTEGER"), Ok(()));
+        assert_eq!(
+            run(sql).err().map(|e| e.0),
+            Some("0A000".to_string()),
+            "{sql}"
+        );
+    }
+}
+
+/// トリガの発火を調べるテスト用の世界: 表 `tt`・`audit`・外部キーの親子 `par`/`chi` と、`audit` へ 1 行入れる
+/// トリガ関数 `trg()`。`trigger_ddls` の `CREATE TRIGGER` を積む（運用者権限・自テナント alice）。
+fn trigger_world(core: &EngineCore, trigger_ddls: &[&str]) {
+    let mut session = ddl_session();
+    let mut setup = vec![
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (n INTEGER)",
+        "CREATE TABLE audit (n INTEGER)",
+        "CREATE TABLE s.par (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.chi (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.par ON DELETE CASCADE)",
+        "INSERT INTO s.tt (n) VALUES (1) USING OPERATION_ID 'seed-tt'",
+        "INSERT INTO s.par (id) VALUES (1) USING OPERATION_ID 'seed-par'",
+        "INSERT INTO s.chi (id, pid) VALUES (1, 1) USING OPERATION_ID 'seed-chi'",
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) VALUES (1); RETURN NULL; END $$",
+    ];
+    setup.extend_from_slice(trigger_ddls);
+    for sql in setup {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+}
+
+/// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE が起点でトリガが発火しうる文は、書き込みの前に固定の `0A000` で
+/// 拒否される（Issue #3546）。拒否は行数・行の内容に依存しない（0 件でも拒否）。`INSERT` 起点は main と同じく通る。
+/// 拒否された Tx は部分適用を残さない（トリガ本体の書き込み・対象表の変更が無い）。
+#[test]
+// tracked: #3533
+fn triggers_firing_from_update_delete_truncate_after_ddl_are_rejected_before_any_write() {
+    let row = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
+    };
+    let stmt = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH STATEMENT EXECUTE FUNCTION trg()")
+    };
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        (
+            "after-row-update",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+        ),
+        (
+            "before-row-update",
+            row("BEFORE UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+        ),
+        (
+            "single-row-form",
+            row("AFTER UPDATE", "chi"),
+            "UPDATE s.chi SET pid = 1 WHERE id = 1",
+            false,
+        ),
+        (
+            "before-row-delete",
+            row("BEFORE DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            false,
+        ),
+        (
+            "after-row-delete",
+            row("AFTER DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            false,
+        ),
+        (
+            "stmt-update-zero-rows",
+            stmt("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 99",
+            false,
+        ),
+        (
+            "row-update-zero-rows",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 99",
+            false,
+        ),
+        (
+            "stmt-delete",
+            stmt("BEFORE DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 99",
+            false,
+        ),
+        (
+            "truncate-stmt",
+            stmt("AFTER TRUNCATE", "tt"),
+            "TRUNCATE s.tt",
+            false,
+        ),
+        (
+            "truncate-cascade-child",
+            stmt("AFTER TRUNCATE", "chi"),
+            "TRUNCATE s.par CASCADE",
+            false,
+        ),
+        (
+            "fk-cascade-delete-child",
+            row("AFTER DELETE", "chi"),
+            "DELETE FROM s.par WHERE id = 1",
+            false,
+        ),
+        // 独自の read txn を開く形は、トリガの有無によらず DDL 後の既存の規則で `0A000`（受け皿は #3533）。
+        (
+            "update-from",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
+            false,
+        ),
+        (
+            "delete-using",
+            row("AFTER DELETE", "tt"),
+            "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
+            false,
+        ),
+        // 該当イベントのトリガが無ければ通る（拒否は発火しうる場合だけ）。
+        (
+            "other-event-update",
+            row("AFTER INSERT", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            true,
+        ),
+        (
+            "other-event-delete",
+            row("AFTER UPDATE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            true,
+        ),
+        (
+            "truncate-no-trigger",
+            row("AFTER UPDATE", "tt"),
+            "TRUNCATE s.tt",
+            true,
+        ),
+        // INSERT 起点は main と同じく通る（発火を許す）。
+        (
+            "insert-after-row",
+            row("AFTER INSERT", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-1'",
+            true,
+        ),
+        (
+            "insert-before-row",
+            row("BEFORE INSERT", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-2'",
+            true,
+        ),
+        (
+            "insert-with-update-trigger-present",
+            row("AFTER UPDATE", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-3'",
+            true,
+        ),
+    ];
+    for (label, trigger, sql, allowed) in cases {
+        let (core, _guard) = new_core(&format!("sql80-trg-reject-{label}"));
+        trigger_world(&core, &[trigger.as_str()]);
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        let r = tx(&core, &mut session, &mut txn, sql);
+        if allowed {
+            assert!(r.is_ok(), "{label}: {r:?}");
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            continue;
+        }
+        assert_eq!(r.expect_err(label).wire_code(), "0A000", "{label}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        // 部分適用・トリガ本体の書き込みが残っていない。
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM audit"),
+            Ok(0),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM s.tt WHERE n = 1"),
+            Ok(1),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM s.par"),
+            Ok(1),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM s.chi"),
+            Ok(1),
+            "{label}"
+        );
+    }
+}
+
+/// 他テナントのトリガは自テナントの判定に影響しない（トリガは自テナントの SCHEMA の表にだけ定義でき、判定は
+/// 自テナントの定義だけを引く）。savepoint 内の拒否も同じで、`ROLLBACK TO` で Tx へ復帰できる。
+#[test]
+// tracked: #3533
+fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
+    let (core, _guard) = new_core("sql80-trg-reject-tenant");
+    trigger_world(&core, &[]);
+    // bob が自分のテナントの SCHEMA・表にトリガを張る。alice の表とは別の関係で、alice の UPDATE は通る。
+    let mut bob = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (n INTEGER)",
+        "CREATE FUNCTION trg_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER gb AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg_b()",
+    ] {
+        core.execute_sql_in_session(&ctx("bob"), &mut bob, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        )),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // alice 自身のトリガがある場合、savepoint 内の拒否は ROLLBACK TO で復帰できる。
+    let mut a = ddl_session();
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut a,
+        "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+    )
+    .expect("trigger");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT n FROM audit"), Ok(0));
+}
+
+/// DDL 済みの Tx に ACL の対象になる主体（運用者権限を持たない束縛ロール）は到達できない（Issue #3546）。
+/// 表・索引の DDL はすべて運用者権限（`ServerDdl`）を要求し、所有者の権限で通る DDL（`DROP SCHEMA`・`ALTER SCHEMA`・
+/// `DROP FUNCTION`・`ALTER ... OWNER TO`）は、積んだ後の許可リストが UPDATE・DELETE・TRUNCATE を拒否する
+/// （SCHEMA・権限系の DDL 後）。運用者権限は所有者相当で ACL 照会の対象外（`SET ROLE` でも外れない）なので、
+/// `check_post_ddl_triggers` が書き込み権限ゲート（`42501`）より前に作用して、権限の無い主体へトリガの有無を
+/// 示す経路は無い。念のため、書き込み権限ゲートは構文解析（`parse_tokens_gated`）で本検査より先に走る。
+#[test]
+fn principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction() {
+    let (core, _guard) = new_core("sql80-trg-priv-order");
+    trigger_world(
+        &core,
+        &["CREATE TRIGGER g1 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"],
+    );
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
+        core.execute_sql_in_session(&c, &mut op, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    // r が作成者（所有者）になる表。作成は運用者権限つきの r で行い、以降の Tx では運用者権限なしの r で使う。
+    let mut maker = role_session("alice", 2);
+    maker.allow_ddl();
+    core.execute_sql_in_session(&c, &mut maker, "CREATE TABLE mine (a INTEGER)")
+        .expect("create mine");
+    let mut s = role_session("alice", 2);
+    let mut txn = core.new_session_transaction();
+    let mut run = |q: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, q));
+    assert_eq!(run("BEGIN"), Ok(()));
+    // 所有者でも運用者権限が無ければ表の DDL を積めない（`42501`）ので、DDL 済みの Tx にならない。
+    let alter = run("ALTER TABLE mine ADD COLUMN z INTEGER");
+    assert_eq!(alter.err().map(|e| e.0), Some("42501".to_string()));
+}
+
+/// 未修飾名の UPDATE・DELETE・TRUNCATE も、`search_path` 解決後の内部キーでトリガを判定する
+/// （解決前の裸の名前でトリガを引き損ねて素通りしない）。
+#[test]
+// tracked: #3533
+fn trigger_rejection_uses_the_search_path_resolved_table() {
+    let (core, _guard) = new_core("sql80-trg-searchpath");
+    trigger_world(
+        &core,
+        &["CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"],
+    );
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "SET search_path TO s, public")
+        .expect("search_path");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+}
+
+/// 外部キーの参照アクションで波及するトリガのイベント（親の DELETE → ON DELETE の動作、親の UPDATE → ON UPDATE の
+/// 動作。CASCADE は同じイベント〔DELETE は DELETE、UPDATE は UPDATE〕、SET NULL・SET DEFAULT は UPDATE、
+/// NO ACTION・RESTRICT は何も起きない）。自己参照・複数段の連鎖でも、表ごとにイベント別に辿り、循環で止まる。
+#[test]
+// tracked: #3533
+fn referential_actions_propagate_trigger_events_after_ddl() {
+    let trg = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
+    };
+    // (ラベル, 表の DDL, トリガの DDL, 文, 拒否されるか)
+    let cases: Vec<(&str, Vec<&str>, String, &str, bool)> = vec![
+        (
+            "self-ref-set-null",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES s.e ON DELETE SET NULL)"],
+            trg("AFTER UPDATE", "e"),
+            "DELETE FROM s.e WHERE id = 99",
+            true,
+        ),
+        (
+            "self-ref-set-default",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT DEFAULT 1 REFERENCES s.e ON DELETE SET DEFAULT)"],
+            trg("AFTER UPDATE", "e"),
+            "DELETE FROM s.e WHERE id = 99",
+            true,
+        ),
+        (
+            "self-ref-cascade",
+            vec!["CREATE TABLE s.e (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES s.e ON DELETE CASCADE)"],
+            trg("AFTER DELETE", "e"),
+            "UPDATE s.e SET id = 2 WHERE id = 1",
+            // UPDATE の連鎖は ON UPDATE（既定 NO ACTION）で何も起きず、起点にも DELETE トリガは無いため通る。
+            false,
+        ),
+        (
+            "on-update-cascade-child",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON UPDATE CASCADE)",
+            ],
+            trg("AFTER UPDATE", "c"),
+            "UPDATE s.p SET id = 2 WHERE id = 1",
+            true,
+        ),
+        (
+            "no-action-child-is-not-affected",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE NO ACTION)",
+            ],
+            trg("AFTER DELETE", "c"),
+            "DELETE FROM s.p WHERE id = 1",
+            false,
+        ),
+        (
+            "cascade-delete-child-update-trigger-only",
+            vec![
+                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE CASCADE)",
+            ],
+            trg("AFTER UPDATE", "c"),
+            "DELETE FROM s.p WHERE id = 1",
+            false,
+        ),
+        (
+            "three-level-chain",
+            vec![
+                "CREATE TABLE s.g1 (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.g2 (id BIGINT PRIMARY KEY, p BIGINT REFERENCES s.g1 ON DELETE CASCADE)",
+                "CREATE TABLE s.g3 (id BIGINT PRIMARY KEY, p BIGINT REFERENCES s.g2 ON DELETE SET NULL)",
+            ],
+            trg("AFTER UPDATE", "g3"),
+            "DELETE FROM s.g1 WHERE id = 1",
+            true,
+        ),
+    ];
+    for (label, tables, trigger, sql, rejected) in cases {
+        let (core, _guard) = new_core(&format!("sql80-trg-fk-{label}"));
+        let mut session = ddl_session();
+        let mut setup: Vec<&str> = vec![
+            "CREATE SCHEMA s",
+            "CREATE TABLE audit (n INTEGER)",
+            "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        ];
+        setup.extend(tables);
+        setup.push(trigger.as_str());
+        for q in setup {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, q)
+                .unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        let r = tx(&core, &mut session, &mut txn, sql);
+        if rejected {
+            assert_eq!(r.expect_err(label).wire_code(), "0A000", "{label}");
+        } else {
+            assert!(r.is_ok(), "{label}: {r:?}");
+        }
+    }
+}
+
+/// セッションの一時表へ振り分けた文は永続側のトリガ判定の対象外で、同名の永続表（`s.tt`。トリガあり）があっても
+/// 一時表に効く。修飾名 `s.tt` は永続表なので `0A000` のまま。一時・永続が混ざる `TRUNCATE` は拒否される。
+#[test]
+// tracked: #3533
+fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
+    let (core, _guard) = new_core("sql80-trg-temp-route");
+    trigger_world(
+        &core,
+        &[
+            "CREATE TRIGGER g1 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TRIGGER g2 AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TRIGGER g3 AFTER TRUNCATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+        ],
+    );
+    let c = ctx("alice");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE TEMP TABLE tt (n INTEGER)",
+        "SET search_path TO s, public",
+    ] {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    // 一時表（未修飾名は一時表が先）への UPDATE・DELETE・TRUNCATE は永続側のトリガ判定を受けない。
+    for sql in [
+        "UPDATE tt SET n = 2 WHERE n = 1",
+        "DELETE FROM tt WHERE n = 1",
+        "TRUNCATE tt",
+    ] {
+        let r = tx(&core, &mut session, &mut txn, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+    }
+    // 修飾名は永続表: トリガのある表なので拒否される。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // 一時・永続が混ざる TRUNCATE は拒否される（成功して永続表を空にしない）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    let r = tx(&core, &mut session, &mut txn, "TRUNCATE tt, s.tt");
+    assert!(r.is_err(), "{r:?}");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(1));
+}
+
+/// DDL 済みの Tx のトリガ判定の中断（`57014`）は、`XX000`・`0A000`・`22000` へ化けず、Tx は `ROLLBACK TO` で復帰できる
+/// （Issue #3546。判定の走査・子表の走査・`TRUNCATE` の対象集合・名前解決の走査の各経路。各確認点の発火は
+/// `catalog/dependency.rs` の単体テストが固定する）。
+#[test]
+// tracked: #3533
+fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to() {
+    use engine::interrupt::{InterruptReason, InterruptScope};
+    // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE)。
+    // `s.chi` のトリガは UPDATE・TRUNCATE だけなので、`s.tt`・`s.par` の UPDATE・DELETE は成功し、`TRUNCATE s.par CASCADE` は
+    // 子表 `s.chi` の TRUNCATE トリガで固定の `0A000` になる。
+    for (label, sql, path, expected) in [
+        ("update", "UPDATE s.tt SET n = 2 WHERE n = 1", false, None),
+        (
+            "delete-fk-walk",
+            "DELETE FROM s.par WHERE id = 1",
+            false,
+            None,
+        ),
+        (
+            "truncate-cascade",
+            "TRUNCATE s.par CASCADE",
+            false,
+            Some("0A000"),
+        ),
+        (
+            "unqualified-search-path",
+            "UPDATE tt SET n = 2 WHERE n = 1",
+            true,
+            None,
+        ),
+    ] {
+        let (core, _guard) = new_core(&format!("sql80-trg-cancel-{label}"));
+        trigger_world(
+            &core,
+            &[
+                "CREATE TRIGGER g1 AFTER UPDATE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()",
+                "CREATE TRIGGER g2 AFTER TRUNCATE ON s.chi FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+            ],
+        );
+        let mut session = ddl_session();
+        if path {
+            core.execute_sql_in_session(
+                &ctx("alice"),
+                &mut session,
+                "SET search_path TO s, public",
+            )
+            .expect("search_path");
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+        let r = {
+            let _scope = InterruptScope::install(Box::new(|| Some(InterruptReason::UserCancel)));
+            tx(&core, &mut session, &mut txn, sql)
+        };
+        assert_eq!(r.expect_err(label).wire_code(), "57014", "{label}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
+        // 復帰後は同じ文を中断なしで実行でき、期待どおりの結果になる（中断の状態が残らない）。
+        let again = tx(&core, &mut session, &mut txn, sql);
+        assert_eq!(
+            again.as_ref().err().map(|e| e.wire_code()),
+            expected,
+            "{label}: {again:?}"
+        );
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM audit"),
+            Ok(0),
+            "{label}"
+        );
+    }
+}
+
+/// 名前を解決しない文では、非表の関係キーの収集（走査）が走らない。中断確認の poll の回数で観測する:
+/// 先頭コメント付きの `ROLLBACK TO`・`COMMIT`・`SELECT 1` は 0 回、未修飾の関係名を持つ文は走査で 1 回以上。
+/// 完全修飾名だけの文の判定は `statement_may_resolve_names` の単体テストが固定する。
+#[test]
+fn name_free_statements_do_not_scan_the_catalog_in_a_ddl_transaction() {
+    use engine::interrupt::InterruptScope;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (core, _guard) = new_core("sql80-no-scan");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE audit (n INTEGER)",
+        "CREATE VIEW vv AS SELECT n FROM audit",
+        "CREATE SEQUENCE sq",
+        "SET search_path TO s, public",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    fn polls<'a>(
+        core: &'a EngineCore,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'a>,
+        sql: &str,
+    ) -> u32 {
+        let calls = Rc::new(Cell::new(0u32));
+        let seen = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            seen.set(seen.get() + 1);
+            None
+        }));
+        let r = tx(core, session, txn, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+        calls.get()
+    }
+    assert_eq!(polls(&core, &mut session, &mut txn, "-- c\nSELECT 1"), 0);
+    assert!(polls(&core, &mut session, &mut txn, "SELECT n FROM audit") >= 1);
+    assert_eq!(
+        polls(&core, &mut session, &mut txn, "/* c */ ROLLBACK TO sp"),
+        0
+    );
+    assert_eq!(polls(&core, &mut session, &mut txn, "-- c\n commit"), 0);
+}
+
+/// 引用付きで書いた SQL 値関数・予約語由来の名前（`"current_date"`・`"null"`・`"user"` 等。字句解析では `QuotedNull` など）の
+/// 同名表でも、DDL 済みの Tx の未修飾名は `search_path = public, s` の先順位の `public` の新しい表へ解決され、
+/// 後順位の確定済み `s` の同名表は不変（INSERT・UPDATE・DELETE・TRUNCATE・SELECT。Issue #3546・PR 指摘）。
+/// `"current_date"`・`"null"` 等（字句解析では `QuotedNull`）は SCHEMA 配下に表を作れず（`0A000`）、この形の統合テストにできない。
+/// 走査の要否が解決側と同じ集合になることは `catalog/dependency.rs` の単体テスト（`statements_that_resolve_names_...`）が固定する。
+#[test]
+// tracked: #3533
+fn quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl() {
+    // SCHEMA 配下に作れない名前（`"current_date"` 等は `0A000`）は対象外。作れた名前は必ず検証し、1 つも作れなければ失敗する。
+    let mut exercised: Vec<&str> = Vec::new();
+    for (i, name) in [
+        "true",
+        "false",
+        "null",
+        "user",
+        "current_user",
+        "session_user",
+        "current_date",
+        "current_timestamp",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _guard) = new_core(&format!("sql80-quoted-name-{i}"));
+        let c = ctx("alice");
+        let mut session = ddl_session();
+        // 引用付きの修飾名（`s."x"`）は字句解析できないため、`search_path` で s 配下に作る。
+        let mut skipped = false;
+        for sql in [
+            "CREATE SCHEMA s".to_string(),
+            "SET search_path TO s, public".to_string(),
+            format!("CREATE TABLE \"{name}\" (n INTEGER)"),
+            format!("INSERT INTO \"{name}\" (n) VALUES (1) USING OPERATION_ID 'q-seed-{i}'"),
+            "SET search_path TO public, s".to_string(),
+        ] {
+            match core.execute_sql_in_session(&c, &mut session, &sql) {
+                Ok(_) => {}
+                Err(e) if e.wire_code() == "0A000" && sql.starts_with("CREATE TABLE") => {
+                    skipped = true;
+                    break;
+                }
+                Err(e) => panic!("{name}: {sql}: {e:?}"),
+            }
+        }
+        if skipped {
+            continue;
+        }
+        exercised.push(name);
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("CREATE TABLE \"{name}\" (n INTEGER)"),
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("INSERT INTO \"{name}\" (n) VALUES (7) USING OPERATION_ID 'q-ins-{i}'"),
+        );
+        assert_eq!(
+            tx_rows(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("SELECT n FROM \"{name}\" WHERE n = 7")
+            ),
+            1,
+            "{name}: select"
+        );
+        assert_eq!(
+            affected(tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("UPDATE \"{name}\" SET n = 8 WHERE n = 7")
+            )),
+            1,
+            "{name}: update"
+        );
+        assert_eq!(
+            affected(tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("DELETE FROM \"{name}\" WHERE n = 8")
+            )),
+            1,
+            "{name}: delete"
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("INSERT INTO \"{name}\" (n) VALUES (9) USING OPERATION_ID 'q-ins2-{i}'"),
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("TRUNCATE \"{name}\""),
+        );
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        // 先順位の public の表は空（TRUNCATE が効いた）。後順位の s の表は不変（1 行・値 1）。
+        assert_eq!(
+            read_rows_in(&core, &session, &format!("SELECT n FROM \"{name}\"")),
+            Ok(0),
+            "{name}: public"
+        );
+        let mut only_s = session.clone();
+        core.execute_sql_in_session(&c, &mut only_s, "SET search_path TO s")
+            .expect("search_path");
+        assert_eq!(
+            read_rows_in(
+                &core,
+                &only_s,
+                &format!("SELECT n FROM \"{name}\" WHERE n = 1")
+            ),
+            Ok(1),
+            "{name}: s unchanged"
+        );
+    }
+    assert!(
+        !exercised.is_empty(),
+        "no quoted name could be created inside a schema"
+    );
+}
+
+/// `CREATE MATERIALIZED VIEW` を積んだ Tx の基底表への UPDATE・DELETE・TRUNCATE は、autocommit と同じ結果になる
+/// （マテビューは作成時点のスナップショットのまま、基底表だけが変わる。COMMIT 後も壊れない）。
+#[test]
+fn dml_on_the_base_table_after_create_materialized_view_matches_autocommit() {
+    let observe = |core: &EngineCore, session: &mut SessionState| {
+        let c = ctx("alice");
+        let mut q = |sql: &str| match core.execute_sql_in_session(&c, session, sql) {
+            Ok(SqlOutcome::Query(r)) => Ok(r.rows.len()),
+            Ok(o) => panic!("{sql}: {o:?}"),
+            Err(e) => Err(e.wire_code()),
+        };
+        (q("SELECT n FROM base"), q("SELECT n FROM mv"))
+    };
+    let setup = [
+        "CREATE TABLE base (n INTEGER)",
+        "INSERT INTO base (n) VALUES (1) USING OPERATION_ID 'mv-1'",
+        "INSERT INTO base (n) VALUES (2) USING OPERATION_ID 'mv-2'",
+        "INSERT INTO base (n) VALUES (3) USING OPERATION_ID 'mv-3'",
+    ];
+    let steps = [
+        "CREATE MATERIALIZED VIEW mv AS SELECT n FROM base",
+        "UPDATE base SET n = 10 WHERE n = 1",
+        "DELETE FROM base WHERE n = 2",
+        "TRUNCATE base",
+    ];
+    // autocommit の基準。
+    let (core, _g) = new_core("sql80-mv-dml-auto");
+    let mut session = ddl_session();
+    for sql in setup.iter().chain(steps.iter()) {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let expected = observe(&core, &mut session);
+    // 明示 Tx（同じ文列を 1 つの Tx で）。
+    let (core2, _g2) = new_core("sql80-mv-dml-tx");
+    let mut session2 = ddl_session();
+    for sql in setup {
+        core2
+            .execute_sql_in_session(&ctx("alice"), &mut session2, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core2.new_session_transaction();
+    begin(&core2, &mut session2, &mut txn);
+    for sql in steps {
+        tx_ok(&core2, &mut session2, &mut txn, sql);
+    }
+    tx_ok(&core2, &mut session2, &mut txn, "COMMIT");
+    assert_eq!(observe(&core2, &mut session2), expected);
+}
+
+#[test]
+// tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
-    // DDL 後の UPDATE・DELETE・TRUNCATE・EXPLAIN・COPY 等は未対応。
+    // DDL 後の EXPLAIN は未対応（UPDATE・DELETE・TRUNCATE は Issue #3546 で受理に移した）。
     let (core, _guard) = new_core("sql80-post-ddl-gate");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
         .expect("create");
-    for sql in [
-        "UPDATE t SET body = 'b' WHERE id = 1",
-        "DELETE FROM t WHERE id = 1",
+    let sql = "EXPLAIN SELECT id FROM t";
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// テナント指定の Tx 内実行（越境試験用）。
+fn txt<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+}
+
+fn affected(o: SqlOutcome) -> u64 {
+    match o {
+        SqlOutcome::Update(u) => u.rows_affected,
+        SqlOutcome::Delete(d) => d.rows_affected,
+        SqlOutcome::Returning(r) => r.rows_affected,
+        other => panic!("expected a DML outcome, got {other:?}"),
+    }
+}
+
+/// `RETURNING` 付き DML の結果（投影列・返却行）を取り出す。
+fn returning_of(o: SqlOutcome) -> engine::sql::exec::QueryResult {
+    match o {
+        SqlOutcome::Returning(r) => {
+            assert_eq!(r.result.rows.len() as u64, r.rows_affected);
+            r.result
+        }
+        other => panic!("expected a RETURNING outcome, got {other:?}"),
+    }
+}
+
+fn seed_three_tenants(core: &EngineCore) {
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    for (tenant, base) in [("alice", 10u64), ("bob", 20), ("carol", 30)] {
+        for i in 0..2 {
+            let id = base + i;
+            let sql = format!(
+                "INSERT INTO t (id, body) VALUES ({id}, 'x') USING OPERATION_ID 'seed-{tenant}-{id}'"
+            );
+            core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), &sql)
+                .expect("seed");
+        }
+    }
+}
+
+#[test]
+fn backfill_update_after_add_column_commits_and_rolls_back() {
+    // Issue #3546（SQL-80）: ADD COLUMN の直後の UPDATE（バックフィル）と SET NOT NULL が同じ Tx で通る。
+    let (core, _guard) = new_core("sql80-backfill");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    // alice の行だけが対象（件数にも他テナントの行は現れない）。
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'z' WHERE id > 0"
+        )),
+        2
+    );
+    // SET NOT NULL は全テナントの既存行を走査する（他テナントの行は NULL のままなので、ここでは付けない。
+    // 単一テナントの版は `backfill_then_set_not_null_commits` が固定する）。
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(2)
+    );
+    assert_eq!(
+        read_rows(&core, "bob", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(0)
+    );
+    assert_eq!(
+        read_rows(&core, "carol", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(0)
+    );
+
+    // ROLLBACK 版: 列も値も残らない。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN d TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET d = 'q' WHERE id > 0"
+        )),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert!(read_rows(&core, "alice", "SELECT d FROM t").is_err());
+}
+
+#[test]
+fn backfill_then_set_not_null_commits() {
+    // Issue #3546（SQL-80）: 単一テナントの表で ADD COLUMN、UPDATE（バックフィル）、SET NOT NULL が同じ Tx で通り、
+    // ROLLBACK では何も残らない。
+    let (core, _guard) = new_core("sql80-backfill-nn");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    for id in [1u64, 2] {
+        let sql = format!(
+            "INSERT INTO t (id, body) VALUES ({id}, 'x') USING OPERATION_ID 'seed-nn-{id}'"
+        );
+        core.execute_sql_in_session(&ctx("alice"), &mut SessionState::default(), &sql)
+            .expect("seed");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'z' WHERE id > 0"
+        )),
+        2
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ALTER COLUMN c SET NOT NULL",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM t WHERE c = 'z'"),
+        Ok(2)
+    );
+}
+
+#[test]
+fn update_delete_truncate_after_create_table_and_index() {
+    let (core, _guard) = new_core("sql80-dml-after-ddl");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX t_body_u ON t (body)",
+    );
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    // 単一行・述語形の UPDATE。
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u1' WHERE id = 1"
+        )),
+        1
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u2' WHERE id > 1 AND body = 'b2'"
+        )),
+        1
+    );
+    // RETURNING 付き（UPDATE 後の値が返る）。
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE t SET body = 'u3' WHERE id = 3 RETURNING id, body",
+    ));
+    assert_eq!(r.columns.len(), 2);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0].cells[0],
+        engine::sql::exec::Cell::SignedInteger(3)
+    );
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("u3".into())
+    );
+    // 一意索引の違反（23505）は Tx を Failed にする。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = 'u1' WHERE id = 2"
+        ),
+        "23505"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
+
+    // DELETE・TRUNCATE と COMMIT／ROLLBACK。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE id = 1"
+        )),
+        1
+    );
+    // RETURNING 付き（DELETE 前の値が返る）。
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DELETE FROM t WHERE body = 'b2' RETURNING id, body",
+    ));
+    assert_eq!(r.columns.len(), 2);
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0].cells[0],
+        engine::sql::exec::Cell::SignedInteger(2)
+    );
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("b2".into())
+    );
+    assert_eq!(
+        tx_rows(
+            &core,
+            &mut session,
+            &mut txn,
+            "SELECT id FROM t WHERE body = 'b3'"
+        ),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        0
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+    assert!(read_rows(&core, "alice", "SELECT extra FROM t").is_err());
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+}
+
+#[test]
+fn truncate_in_same_txn_as_create_table_keeps_table_and_clears_rows() {
+    let (core, _guard) = new_core("sql80-truncate-same-txn");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    // 同一 Tx で作った（未確定の）表へ行を入れてから TRUNCATE する。
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    for i in 1..=3u64 {
+        tx_ok(&core, &mut session, &mut txn, &insert(i, &format!("b{i}")));
+    }
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE t");
+    // 表は残り、行だけが消える。
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        0
+    );
+    tx_ok(&core, &mut session, &mut txn, &insert(10, "after"));
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+}
+
+/// Issue #3546（PR 指摘）: `search_path` が `public, s` で確定済みの `s.t` があるとき、同じ Tx で作った
+/// `public.t` への未修飾 `UPDATE`・`DELETE`・`TRUNCATE` は `public.t` に作用し、`s.t` を変更しない。
+#[test]
+fn unqualified_dml_after_ddl_targets_the_earlier_path_table_not_a_later_schema_one() {
+    // (DML, COMMIT 後の public.t の行数, 同 body='changed' の行数)。
+    let cases: [(&str, usize, usize); 3] = [
+        ("TRUNCATE t", 0, 0),
+        ("DELETE FROM t WHERE id = 1", 0, 0),
+        ("UPDATE t SET body = 'changed' WHERE id = 1", 1, 1),
+    ];
+    for (n, (dml, public_rows, changed_rows)) in cases.into_iter().enumerate() {
+        let (core, _guard) = new_core(&format!("sql80-dml-path-order-{n}"));
+        let mut session = ddl_session();
+        for sql in [
+            "CREATE SCHEMA s",
+            "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO s.t (id, body) VALUES (1, 'keep') USING OPERATION_ID 'op-s-1'",
+            "SET search_path TO public, s",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, CREATE_T);
+        tx_ok(&core, &mut session, &mut txn, &insert(1, "mine"));
+        // DML の成功を要求する（拒否や黙った無効化を見逃さない）。
+        tx_ok(&core, &mut session, &mut txn, dml);
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        // COMMIT 後に修飾名で変更先を確認する: 作用したのは public.t だけで、s.t は不変。
+        assert_eq!(
+            read_rows_in(&core, &session, "SELECT id FROM public.t"),
+            Ok(public_rows),
+            "{dml}"
+        );
+        assert_eq!(
+            read_rows_in(
+                &core,
+                &session,
+                "SELECT id FROM public.t WHERE body = 'changed'"
+            ),
+            Ok(changed_rows),
+            "{dml}"
+        );
+        assert_eq!(
+            read_rows_in(&core, &session, "SELECT id FROM s.t WHERE body = 'keep'"),
+            Ok(1),
+            "{dml}"
+        );
+        assert_eq!(
+            read_rows_in(&core, &session, "SELECT id FROM s.t"),
+            Ok(1),
+            "{dml}"
+        );
+    }
+}
+
+/// Issue #3546（PR 指摘）: 先順位の `public` に同じ Tx で作ったビュー・SEQUENCE があるとき、未修飾の
+/// `UPDATE`・`DELETE`・`TRUNCATE` は後順位の確定済み `s.t` へ落ちず、`s.t` は変更されない。
+#[test]
+fn unqualified_dml_after_view_or_sequence_never_falls_through_to_a_later_schema_table() {
+    let shadows = [
+        "CREATE VIEW t AS SELECT id, body FROM base",
+        "CREATE SEQUENCE t",
+    ];
+    let dmls = [
         "TRUNCATE t",
-        "EXPLAIN SELECT id FROM t",
+        "DELETE FROM t WHERE id = 1",
+        "UPDATE t SET body = 'changed' WHERE id = 1",
+    ];
+    for (i, shadow) in shadows.into_iter().enumerate() {
+        for (j, dml) in dmls.into_iter().enumerate() {
+            let (core, _guard) = new_core(&format!("sql80-dml-shadow-{i}-{j}"));
+            let mut session = ddl_session();
+            for sql in [
+                "CREATE SCHEMA s",
+                "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO s.t (id, body) VALUES (1, 'keep') USING OPERATION_ID 'op-s-1'",
+                "SET search_path TO public, s",
+            ] {
+                core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+            let mut txn = core.new_session_transaction();
+            begin(&core, &mut session, &mut txn);
+            tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                "CREATE TABLE base (id BIGINT PRIMARY KEY, body TEXT)",
+            );
+            tx_ok(&core, &mut session, &mut txn, shadow);
+            // 先順位の関係が名前を占めるため、DML はその関係へ解決されて拒否される（`s.t` へ落ちて成功しない）。
+            let rejected = tx(&core, &mut session, &mut txn, dml);
+            assert!(
+                rejected.is_err(),
+                "{shadow} / {dml}: resolved to a later-path table: {rejected:?}"
+            );
+            assert_eq!(txn.status(), TransactionStatus::Failed);
+            let _ = tx(&core, &mut session, &mut txn, "COMMIT");
+            assert_eq!(
+                read_rows_in(&core, &session, "SELECT id FROM s.t WHERE body = 'keep'"),
+                Ok(1),
+                "{shadow} / {dml}"
+            );
+            assert_eq!(
+                read_rows_in(&core, &session, "SELECT id FROM s.t"),
+                Ok(1),
+                "{shadow} / {dml}"
+            );
+        }
+    }
+}
+
+/// Issue #3546（PR 指摘）: 疑似列 `id` を持つ従来方式（`RowIdentity::LegacyId`）の表でも、DDL 後の
+/// 単一行形・`RETURNING` 付きの `UPDATE`・`DELETE` が共有 write txn の表スキーマで動く。
+#[test]
+fn update_delete_returning_after_ddl_on_a_legacy_id_table() {
+    let (core, _guard) = new_core("sql80-dml-legacy-id");
+    let mut session = ddl_session();
+    core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, "CREATE TABLE lt (body TEXT)")
+        .expect("create legacy table");
+    for i in 1..=4u64 {
+        core.execute_sql_in_session(
+            &ctx("alice"),
+            &mut session,
+            &format!(
+                "INSERT INTO lt (id, body) VALUES ({i}, 'b{i}') USING OPERATION_ID 'op-lt-{i}'"
+            ),
+        )
+        .expect("seed");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE lt ADD COLUMN extra TEXT",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE lt SET body = 'u1', extra = 'e' WHERE id = 1"
+        )),
+        1
+    );
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE lt SET body = 'u2' WHERE id = 2 RETURNING id, body, extra",
+    ));
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0].cells[0], engine::sql::exec::Cell::Integer(2));
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("u2".into())
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "DELETE FROM lt WHERE id = 3"
+        )),
+        1
+    );
+    let r = returning_of(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DELETE FROM lt WHERE id = 4 RETURNING id, body",
+    ));
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(
+        r.rows[0].cells[1],
+        engine::sql::exec::Cell::Text("b4".into())
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM lt"),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM lt"), Ok(4));
+}
+
+fn read_rows_in(
+    core: &EngineCore,
+    session: &SessionState,
+    sql: &str,
+) -> Result<usize, &'static str> {
+    let mut s = session.clone();
+    match core.execute_sql_in_session(&ctx("alice"), &mut s, sql) {
+        Ok(SqlOutcome::Query(result)) => Ok(result.rows.len()),
+        Ok(other) => panic!("expected Query, got {other:?}"),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
+#[test]
+fn dml_after_ddl_never_crosses_tenants() {
+    let (core, _guard) = new_core("sql80-dml-tenants");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    let t = "alice";
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    )
+    .expect("alter");
+    // 同一 Tx で追加した列 c を RETURNING で束縛でき、alice の行だけが返る。
+    let r = returning_of(
+        txt(
+            &core,
+            t,
+            &mut session,
+            &mut txn,
+            "UPDATE t SET c = 'a' WHERE id > 0 RETURNING id, c",
+        )
+        .expect("upd"),
+    );
+    assert_eq!(r.columns.len(), 2);
+    let mut ids: Vec<engine::sql::exec::Cell> = r.rows.iter().map(|x| x.cells[0].clone()).collect();
+    ids.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(
+        ids,
+        vec![
+            engine::sql::exec::Cell::SignedInteger(10),
+            engine::sql::exec::Cell::SignedInteger(11)
+        ]
+    );
+    for row in &r.rows {
+        assert_eq!(row.cells[1], engine::sql::exec::Cell::Text("a".into()));
+    }
+    // DELETE の RETURNING は削除前（UPDATE 後）の値を返す。
+    let r = returning_of(
+        txt(
+            &core,
+            t,
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE id > 0 RETURNING id, c",
+        )
+        .expect("del"),
+    );
+    let mut ids: Vec<engine::sql::exec::Cell> = r.rows.iter().map(|x| x.cells[0].clone()).collect();
+    ids.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(
+        ids,
+        vec![
+            engine::sql::exec::Cell::SignedInteger(10),
+            engine::sql::exec::Cell::SignedInteger(11)
+        ]
+    );
+    for row in &r.rows {
+        assert_eq!(row.cells[1], engine::sql::exec::Cell::Text("a".into()));
+    }
+    // bob の行（id 20）は件数にも結果にも現れない。
+    assert_eq!(
+        affected(
+            txt(
+                &core,
+                t,
+                &mut session,
+                &mut txn,
+                "UPDATE t SET c = 'a' WHERE id = 20"
+            )
+            .expect("upd")
+        ),
+        0
+    );
+    txt(&core, t, &mut session, &mut txn, "TRUNCATE t").expect("truncate");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(
+            read_rows(&core, tenant, "SELECT id FROM t"),
+            Ok(2),
+            "{tenant} rolled back"
+        );
+    }
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    )
+    .expect("alter");
+    // alice の行を 1 件だけ消して 1 件残し、TRUNCATE が実際に残りを消すことを確かめる。
+    txt(
+        &core,
+        t,
+        &mut session,
+        &mut txn,
+        "DELETE FROM t WHERE id = 10",
+    )
+    .expect("del");
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        1,
+        "one alice row remains before TRUNCATE"
+    );
+    txt(&core, t, &mut session, &mut txn, "TRUNCATE t").expect("truncate");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+    assert_eq!(
+        read_rows(&core, "bob", "SELECT id FROM t"),
+        Ok(2),
+        "bob untouched"
+    );
+    assert_eq!(
+        read_rows(&core, "carol", "SELECT id FROM t"),
+        Ok(2),
+        "carol untouched"
+    );
+}
+
+#[test]
+fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
+    // V4: ROLLBACK 後に世代を再利用しても、write txn から読んだ内容が別セッションへ漏れない。
+    let (core, _guard) = new_core("sql80-dml-v4");
+    seed_three_tenants(&core);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "UPDATE t SET c = 'a' WHERE id > 0",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DELETE FROM t WHERE id > 0");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
+        assert!(read_rows(&core, tenant, "SELECT c FROM t").is_err());
+    }
+    // 世代を再利用させる: 取り消した列 c とは別の列 d を確定し、値も変える。
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "ALTER TABLE t ADD COLUMN d INTEGER",
+    )
+    .expect("alter d");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "UPDATE t SET d = 5 WHERE id = 10",
+    )
+    .expect("update d");
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
+        assert!(
+            read_rows(&core, tenant, "SELECT c FROM t").is_err(),
+            "{tenant}: rolled back column must not appear"
+        );
+        let expect = usize::from(tenant == "alice");
+        assert_eq!(
+            read_rows(&core, tenant, "SELECT id FROM t WHERE d = 5"),
+            Ok(expect),
+            "{tenant}: committed column d and value visible only to the owner"
+        );
+    }
+}
+
+#[test]
+// tracked: #3533
+fn dml_forms_still_rejected_after_ddl() {
+    // 独自の read txn を開く形・DROP の後は固定文言の 0A000 のまま（fail-closed）。
+    let (core, _guard) = new_core("sql80-dml-still-rejected");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    )
+    .expect("create u");
+    // tracked: #3533
+    for sql in [
+        "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
+        "DELETE FROM t USING u WHERE t.id = u.id",
     ] {
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
@@ -466,18 +2105,32 @@ fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
             &core,
             &mut session,
             &mut txn,
-            "CREATE INDEX t_body ON t (body)",
+            "ALTER TABLE t ADD COLUMN extra TEXT",
         );
         assert_eq!(
             tx_code(&core, &mut session, &mut txn, sql),
             "0A000",
             "{sql}"
         );
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    // tracked: #3549
+    for sql in [
+        "UPDATE u SET body = 'x' WHERE id = 1",
+        "DELETE FROM u WHERE id = 1",
+        "TRUNCATE u",
+    ] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, sql),
+            "0A000",
+            "{sql}"
+        );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }
-
 #[test]
 // tracked: #3533
 fn reads_after_a_drop_are_rejected_with_0a000() {

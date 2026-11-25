@@ -321,7 +321,7 @@ pub(crate) fn resolve_altered_definition(
 /// どちらも `name` の部分文字列を借用するだけで確保しない。`#` で始まるが形式が不正な名前は、
 /// 呼び出し前の [`validate_relation_key`] が拒否している（ここでは `public` 側へ倒さず
 /// 空キーの組にして必ず「無い」ことになる）。
-fn sequence_key(name: &str) -> (&str, &str) {
+pub(super) fn sequence_key(name: &str) -> (&str, &str) {
     if name.starts_with('#') {
         return match name.split_once('.') {
             Some((schema, rest)) => (schema, rest),
