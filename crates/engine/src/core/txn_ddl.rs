@@ -248,7 +248,8 @@ pub(super) fn check_post_ddl_statement(
 /// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
 /// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
 /// 行の内容・他テナントや不可視の行には依存しないため、データによる応答差が出ない（0 件でも拒否する）。
-/// 参照アクションが `NO ACTION`・`RESTRICT` の子表も、保守的に波及しうるものとして数える（fail-closed）。
+/// 外部キーの参照アクションは、トリガの実行計画と同じ規則で辿る（CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
+/// NO ACTION・RESTRICT は何も起きない）。`WHEN` 付き・`UPDATE OF` 付きのトリガは、該当イベントを持てば数える（保守的）。
 /// トリガは自テナントの定義だけを引く。文言は文の種類だけで、表名・トリガの有無の詳細を含まない。
 pub(super) fn check_post_ddl_triggers(
     tenant: &str,
@@ -260,6 +261,13 @@ pub(super) fn check_post_ddl_triggers(
     use crate::sql::allowlist::{DeleteStatement, ValidatedUpdateForm};
     if !txn.has_ddl() {
         return Ok(());
+    }
+    // セッションの一時表へ振り分けた文は一時コアで実行する。一時表にトリガ・永続表からの外部キーは付けられないため、
+    // 永続側のトリガ判定の対象外（同名の永続表のトリガで誤って拒否しない）。
+    if let ParsedSql::SessionRouted(routed) = parsed {
+        if !routed.is_persistent() {
+            return Ok(());
+        }
     }
     let parsed = parsed.peel_session_route();
     // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
@@ -309,22 +317,24 @@ pub(super) fn check_post_ddl_triggers(
         Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
     };
     if op_bits == TriggerEvents::TRUNCATE {
-        // 文トリガは対象表（`CASCADE` では外部キーで連鎖して加わる表を含む）ごとに発火する。イベントは 1 種類なので、
-        // 訪問済みは表名だけで足りる。
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut queue = targets;
-        while let Some(table) = queue.pop() {
+        // 文トリガは対象表（`CASCADE` では外部キーで連鎖して加わる表を含む）ごとに発火する。対象の集合は、実行本体と
+        // 同じ関数（重複除去・上限つき）で求める。`RESTRICT` で指定外の参照元がある場合は、実行本体が自分の規則で拒否する。
+        let behavior = if truncate_cascade {
+            DropBehavior::Cascade
+        } else {
+            DropBehavior::Restrict
+        };
+        let closure = match crate::catalog::truncate_closure_in_txn(write_txn, &targets, behavior) {
+            Ok(c) => c.tables,
+            Err(crate::catalog::TruncateClosureError::Referenced { .. }) => return Ok(()),
+            Err(crate::catalog::TruncateClosureError::Catalog(e)) => {
+                return Err(crate::catalog::table_lookup_error(e));
+            }
+        };
+        for table in &closure {
             crate::interrupt::check()?;
-            if !seen.insert(table.clone()) {
-                continue;
-            }
-            if has_trigger(&table)? {
+            if has_trigger(table)? {
                 return Err(rejected());
-            }
-            if truncate_cascade {
-                let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &table)
-                    .map_err(crate::catalog::table_lookup_error)?;
-                queue.extend(children.into_iter().map(|(child, _fk)| child.name));
             }
         }
         return Ok(());
@@ -336,8 +346,10 @@ pub(super) fn check_post_ddl_triggers(
         }
         // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
         // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
-        crate::trigger::plan::reject_referential_child_triggers(write_txn, tenant, table, op_bits)
-            .map_err(&from_write)?;
+        crate::trigger::plan::reject_referential_child_triggers_interruptible(
+            write_txn, tenant, table, op_bits,
+        )
+        .map_err(&from_write)?;
     }
     Ok(())
 }

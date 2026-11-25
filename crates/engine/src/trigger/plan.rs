@@ -438,12 +438,21 @@ fn walk_referential_children(
     table: &str,
     is_delete: bool,
     mode: ChildWalk,
+    interruptible: bool,
 ) -> Result<bool, TenantWriteError> {
     let mut found_row = false;
     let mut visited: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     let mut stack: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     while let Some((parent, delete)) = stack.pop() {
-        let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &parent)?;
+        // 新しい経路（DDL 済みの Tx のトリガ判定）だけ、間引き付きの中断確認を入れる。既存の呼び出しは変えない。
+        let children = if interruptible {
+            crate::interrupt::check_reason_at("trigger_walk").map_err(|reason| {
+                TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
+            })?;
+            crate::catalog::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?
+        } else {
+            crate::catalog::referencing_foreign_keys_in_txn(write_txn, &parent)?
+        };
         for (child_schema, fk) in children {
             let action = if delete {
                 fk.on_delete()
@@ -501,6 +510,28 @@ pub(crate) fn reject_referential_child_triggers(
     guard_referential_children(write_txn, tenant, table, event == TriggerEvents::DELETE)
 }
 
+/// [`reject_referential_child_triggers`] の、走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
+/// DDL 済みの Tx の最上位の `UPDATE`・`DELETE` が子表のトリガを発火しうるかの事前判定だけが使う。既存の経路は変えない）。
+pub(crate) fn reject_referential_child_triggers_interruptible(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    table: &str,
+    event: u8,
+) -> Result<(), TenantWriteError> {
+    if !any_triggers_exist(write_txn)? {
+        return Ok(());
+    }
+    walk_referential_children(
+        write_txn,
+        tenant,
+        table,
+        event == TriggerEvents::DELETE,
+        ChildWalk::RejectAny,
+        true,
+    )
+    .map(|_| ())
+}
+
 /// 未結線の経路（`runtime` なし・[`guard_unwired_dml`]）向け。子表に該当イベントのトリガがあれば `0A000`
 /// （子表の行は参照アクション内で書き換わりトリガが発火しないため、黙って飛ばさない）。
 fn guard_referential_children(
@@ -509,7 +540,15 @@ fn guard_referential_children(
     table: &str,
     is_delete: bool,
 ) -> Result<(), TenantWriteError> {
-    walk_referential_children(write_txn, tenant, table, is_delete, ChildWalk::RejectAny).map(|_| ())
+    walk_referential_children(
+        write_txn,
+        tenant,
+        table,
+        is_delete,
+        ChildWalk::RejectAny,
+        false,
+    )
+    .map(|_| ())
 }
 
 /// 結線済みの経路向け。子表に該当イベントの ROW トリガがあれば `true`（`constraint` が子行ごとに発火する）。
@@ -520,5 +559,12 @@ fn inspect_referential_children(
     table: &str,
     is_delete: bool,
 ) -> Result<bool, TenantWriteError> {
-    walk_referential_children(write_txn, tenant, table, is_delete, ChildWalk::FireRow)
+    walk_referential_children(
+        write_txn,
+        tenant,
+        table,
+        is_delete,
+        ChildWalk::FireRow,
+        false,
+    )
 }

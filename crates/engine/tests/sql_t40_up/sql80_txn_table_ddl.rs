@@ -964,6 +964,72 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
     }
 }
 
+/// セッションの一時表へ振り分けた文は永続側のトリガ判定の対象外で、同名の永続表（`s.tt`。トリガあり）があっても
+/// 一時表に効く。修飾名 `s.tt` は永続表なので `0A000` のまま。一時・永続が混ざる `TRUNCATE` は拒否される。
+#[test]
+// tracked: #3533
+fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
+    let (core, _guard) = new_core("sql80-trg-temp-route");
+    trigger_world(
+        &core,
+        &[
+            "CREATE TRIGGER g1 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TRIGGER g2 AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TRIGGER g3 AFTER TRUNCATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+        ],
+    );
+    let c = ctx("alice");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE TEMP TABLE tt (n INTEGER)",
+        "SET search_path TO s, public",
+    ] {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    // 一時表（未修飾名は一時表が先）への UPDATE・DELETE・TRUNCATE は永続側のトリガ判定を受けない。
+    for sql in [
+        "UPDATE tt SET n = 2 WHERE n = 1",
+        "DELETE FROM tt WHERE n = 1",
+        "TRUNCATE tt",
+    ] {
+        let r = tx(&core, &mut session, &mut txn, sql);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+    }
+    // 修飾名は永続表: トリガのある表なので拒否される。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // 一時・永続が混ざる TRUNCATE は拒否される（成功して永続表を空にしない）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    let r = tx(&core, &mut session, &mut txn, "TRUNCATE tt, s.tt");
+    assert!(r.is_err(), "{r:?}");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(1));
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {

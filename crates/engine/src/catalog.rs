@@ -19000,6 +19000,8 @@ pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSou
                     "too many views: exceeds {MAX_LIST_TABLES}"
                 )));
             }
+            crate::interrupt::check_reason_at("non_table_keys_views")
+                .map_err(CatalogError::Interrupted)?;
             let (key, _value) = entry?;
             keys.insert(key.value().to_string());
         }
@@ -19015,6 +19017,8 @@ pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSou
                         sequence::MAX_SEQUENCES
                     )));
                 }
+                crate::interrupt::check_reason_at("non_table_keys_sequences")
+                    .map_err(CatalogError::Interrupted)?;
                 let (key, _value) = entry?;
                 keys.insert(sequence::sequence_entry_name(key.value()));
             }
@@ -19976,6 +19980,24 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
     parent_table: &str,
 ) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    referencing_foreign_keys_scan_in_txn(write_txn, parent_table, false)
+}
+
+/// [`referencing_foreign_keys_in_txn`] の、走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。DDL 済みの
+/// Tx のトリガ判定が使う新しい経路だけ。既存の DML・COMMIT・分割実行の経路は変えない）。
+pub(crate) fn referencing_foreign_keys_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    parent_table: &str,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    referencing_foreign_keys_scan_in_txn(write_txn, parent_table, true)
+}
+
+/// 中断確認の有無を切り替える本体（`interruptible` が偽なら従来と完全に同一）。
+fn referencing_foreign_keys_scan_in_txn(
+    write_txn: &redb::WriteTransaction,
+    parent_table: &str,
+    interruptible: bool,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
     // FK を持ちうる全版の接頭辞（[`FK_BEARING_FORMAT_VERSIONS`]）を候補にする。
     // 新しい FK 保持版（v12 等）を追加した際にここを見落とすと、`DROP TABLE` の
     // `2BP01` 判定・参照先側の書き込み検査（`constraint::enforce_referencing_rows_in_txn`）
@@ -19992,6 +20014,10 @@ pub(crate) fn referencing_foreign_keys_in_txn(
         };
         let mut candidates = Vec::new();
         for entry in table.iter()? {
+            if interruptible {
+                crate::interrupt::check_reason_at("referencing_fks_scan")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             let (key, value) = entry?;
             if !prefixes.iter().any(|p| value.value().starts_with(p)) {
                 continue;
@@ -20007,6 +20033,10 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     };
     let mut referencing = Vec::new();
     for (name, bytes) in candidates {
+        if interruptible {
+            crate::interrupt::check_now_reason_at("referencing_fks_decode")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
         let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
         for fk in &schema.foreign_keys {

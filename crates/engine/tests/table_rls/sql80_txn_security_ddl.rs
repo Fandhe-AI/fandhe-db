@@ -378,9 +378,11 @@ fn combined_ddl_commits_atomically() {
     assert_eq!(f.rows("t1", &mut bob, "SELECT a FROM u"), Ok(0));
 }
 
-/// 名前解決は確定済みのカタログで行われる。同じ Tx で作った public 表と同名の SCHEMA 配下の表が `search_path` で
-/// 見えるとき、その名前の本種別の DDL が SCHEMA 配下の表へ当たってはならない（別の表の権限・ポリシーを変える
-/// fail-open）。表・索引の DDL を積んだ後は、SCHEMA 配下の内部キーに解決された対象を固定の拒否にする。
+/// 同じ Tx で作った public 表と同名の SCHEMA 配下の確定済みの表（`s.t`）が `search_path = public, s` で両方見えるとき、
+/// 未修飾名の権限・ポリシー・行セキュリティ・所有者の DDL は、先順位の同じ Tx の `public.t` に作用する
+/// （名前解決の存在判定が `sql::txn_overlay` の重ね見を参照するため）。確定済みカタログだけを見ると `s.t` へ誤って
+/// 解決し、別の表の権限を変える fail-open になるので、COMMIT 後に `public.t` に変更が確定し、`s.t` には何も及ばない
+/// （権限なしのまま・行も不変）ことを観測する。
 #[test]
 fn names_resolved_to_schema_tables_after_table_ddl_are_not_applied_to_the_wrong_table() {
     // (ラベル, Tx 内で積む文, COMMIT 後に bob が `public.t` から見る行数)。
