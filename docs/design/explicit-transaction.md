@@ -732,9 +732,11 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   [RESTRICT|CASCADE]`（永続表のみ）・`ALTER TABLE` の `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・
   `SET/DROP DEFAULT` とそれらの複数アクション・`CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX`
 - DDL 後の文（暫定の許可リスト。受け皿は #3533。#3311 の残り）: 受理するのは DDL・Tx 制御・`SET`/`SHOW`・`INSERT`
-  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
-  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。表・索引を DROP した後は DDL 以外を `0A000` にする。
-  それ以外（`UPDATE`・`DELETE`・`TRUNCATE`・`EXPLAIN`・`COPY`・カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
+  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`UPDATE`・`DELETE`（#3546。単一行・述語形・`RETURNING`）・`TRUNCATE`（#3546）・
+  `SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
+  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。表・索引を DROP した後は DDL 以外を `0A000` にする（受け皿は #3549）。
+  それ以外（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新〔受け皿は #3533〕、
+  `EXPLAIN`・`COPY`〔#3550〕・カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
   拡張クエリの Execute（Parse・Bind 済みの文）は、確定済みカタログで束縛した文を実行しないため、DDL・Tx 制御・
   `SET`/`SHOW` 以外を `0A000` にする（`execute_parsed_in_txn_unscrubbed`。V7。受け皿は #3533。#3311 の残り）。`COPY` は
   `begin_copy_in_txn` が同じく `0A000`。同じ Tx で作った表への SELECT・INSERT を Parse 時点で解決できない
@@ -781,7 +783,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   索引カタログ・一意の強制・FK・生成列・世代キャッシュについても write txn を読むことを示せていない。規則（束縛と実行の両方が
   write txn を読むことを追跡で示せた種類だけを許可リストへ入れる）に従い、`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・
   `ON CONFLICT ON CONSTRAINT`・DROP 後の参照・`EXPLAIN`・`USING PLAN`・拡張クエリの Execute（`25001` の順序を除く）は `0A000` のまま残し、
-  受け皿は #3533（#3311 の残り）とした。
+  受け皿は #3533（#3311 の残り）とした。`UPDATE`・`DELETE`・`TRUNCATE` は #3546 で結線した（下の「#3546 の実装記録」）。
 - **権限の再判定（V2）**: 表・索引の DDL の権限ゲート（`require_ddl`）はセッションの主体だけで決まりカタログを読まないため、
   write txn 上で再判定する意味がない。カタログに依存する `require_creation_target`（SCHEMA の権限）は、SCHEMA 配下の DDL を `0A000` のまま
   残すため結線していない。結線するときは writer を取った後で write txn 上で再判定する。束縛ロールの DDL 後の DML の権限は、DML を結線した時点で検証する。
@@ -1604,3 +1606,34 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - テスト: `crates/engine/tests/sql_t01_39/sql31_trailing_semicolon.rs`・
   `crates/wire-server/tests/wire_proto/sql31_trailing_semicolon.rs`、単体テストは `sql/transaction.rs`・
   `sql/cursor.rs`・`sql/lexer.rs`。
+
+### #3546 の実装記録（DDL 済みの Tx の UPDATE・DELETE・TRUNCATE。SQL-80）
+
+- **結線**: `EngineCore::dml_table_schema` を設け、`UPDATE`・`DELETE`（単一行・述語形・`RETURNING`）の束縛が読む表スキーマを書き込み先に
+  そろえた。`WriteTarget::InTxn` は共有 write txn、`Autocommit` は従来どおり確定済みカタログ。これで tenant 層の `expected_schema` 照合が
+  同じ Tx で作った表・追加した列・索引と食い違わない。スレッドローカルのオーバーレイには頼らない（データ変更 CTE などからも呼ばれるため）。
+  世代キャッシュには触れない（V4）。DML の実行本体は世代キャッシュを lookup も insert もしない。
+- **許可リスト**: `check_post_ddl_statement` に `UPDATE`・`DELETE`・`TRUNCATE` を `INSERT` と同じ条件（DROP・SCHEMA の DDL の後でない）で加えた。
+  トリガ本体の名前解決・型解決・変数と列の衝突検査は確定済みカタログを読むため、同じ Tx の DDL と食い違いうる。そこで、最上位の
+  `UPDATE`・`DELETE`・`TRUNCATE` が行・文トリガを発火しうる場合は、書き込みの前に固定文言の `0A000` で拒否する（`check_post_ddl_triggers`。
+  受け皿は #3533）。判定は共有 write txn 上のトリガ・外部キーのカタログだけで行い（対象表と、外部キーの参照アクションで波及しうる
+  子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）、行数・行の内容・他テナントの行に依存しない
+  （0 件でも拒否する）。外部キーで波及する子表は、トリガの実行計画と同じ走査（`reject_referential_child_triggers`）で辿る
+  （親の DELETE → ON DELETE の動作、親の UPDATE → ON UPDATE の動作。CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
+  NO ACTION・RESTRICT は何も起きない。表ごとにイベント別に訪問済みを持ち、自己参照・循環で止まる）。保守的な拒否: `WHEN` 付き・
+  `UPDATE OF` 付きのトリガも、該当イベントを持てば数える（実際には発火しない場合も拒否する。受け皿は #3533）。
+  無効化されたトリガ・継承・パーティション表は SQL 表層に無い。判定は読み取り専用 Tx（`25006`）の後に走り、対象は `search_path`
+  解決後の内部キーで引く。セッションの一時表へ振り分けた文は永続側のトリガ判定の対象外。`TRUNCATE` の対象集合は実行本体と同じ
+  `truncate_closure_in_txn`（重複除去・上限つき）で求める。子表・外部キーの走査には間引き付きの中断確認（`57014`）を入れる（この判定の
+  新しい経路だけ。既存の DML・COMMIT・分割実行の走査は変えない）。書き込み権限ゲート（`42501`）は構文解析で先に走る。表・索引の DDL は運用者権限（所有者相当で ACL 照会の
+  対象外）を要求するため、DDL 済みの Tx に ACL の対象になる主体は到達せず、トリガの有無が権限の無い主体へ見える経路は無い。`INSERT` 起点の発火（本体・トリガ本体の中の
+  `UPDATE`／`DELETE`・`ON CONFLICT DO UPDATE`・外部キーの連鎖）は main と同じく通す。拡張クエリの Execute は DDL 後の DML をすべて `0A000` にする既存の規則のままで、
+  PL/pgSQL（`DO`・ルーチン呼び出し）からの `UPDATE`・`DELETE`・`TRUNCATE` も DDL 後は到達しない。
+- **`search_path` の解決**: 未修飾名の解決（`with_search_path_lookup`）の表の存在確認は、DDL を積んだ Tx の文の区間では `sql::txn_overlay` の
+  重ね見も参照する。確定済みカタログだけを見ると、同じ Tx で作った `public.t`（`search_path = public, s` では先順位）を見落とし、後順位の確定済みの同名表（`s.t`）へ解決して別の表を
+  変更してしまう。同名表が複数の SCHEMA にあるときの更新先は回帰テストで固定した。
+- **`TRUNCATE` の `RESTART IDENTITY`**: 連鎖後の対象に所有 SEQUENCE（IDENTITY 列）を持つ表があると、Tx 内では `0A000` で拒否する
+  （`truncate_tables_unchecked` の既存の規則。DDL 済みの Tx でも同じ）。許可リストの `TRUNCATE` は `RESTART IDENTITY` 無し、または所有 SEQUENCE の無い表に限る。
+- **残した `0A000`**: `UPDATE ... FROM`・`DELETE ... USING`（独自の read txn を開く）・`MERGE`・データ変更 CTE・ビュー経由の更新は #3533、DROP の後は #3549。
+- **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
+- **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。

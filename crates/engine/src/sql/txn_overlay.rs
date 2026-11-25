@@ -15,15 +15,32 @@
 
 use crate::catalog::TableSchema;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::mode::SessionState;
 use crate::sql::transaction::SessionTransaction;
 use crate::storage::Storage;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 張った重ね見（対象の `Storage` のアドレスと、Tx が変更した表のスキーマ。`None` は同じ Tx で DROP 済み）。
 struct Overlay {
     storage_addr: usize,
     schemas: HashMap<String, Option<TableSchema>>,
+    /// write txn 上のビュー・matview・SEQUENCE のキー（Issue #3546。未修飾名の解決が、同じ Tx で作った
+    /// 先順位の非表の関係を飛ばして後順位の同名表へ落ちないよう、存在判定だけに使う）。
+    non_table_relations: HashSet<String>,
+    /// `non_table_relations` を write txn から読んだか（未読なら存在判定は確定済みカタログへ任せる）。
+    relations_scanned: bool,
+}
+
+/// [`overlay_relation`] の判定結果。
+pub(crate) enum OverlayRelation {
+    /// 重ね見が無い・別の `Storage`・関係の走査を省いた文: 確定済みカタログで判定する。
+    Unknown,
+    /// 同じ Tx で作った（または write txn に在る）関係。
+    Present,
+    /// 走査済みで、表の重ね見にも write txn のビュー・matview・SEQUENCE にも無い。確定済みカタログに
+    /// 残るビュー・SEQUENCE は同じ Tx で削除済みなので、呼び出し元は確定済みカタログの**表だけ**を引く。
+    AbsentFromWriteTxn,
 }
 
 thread_local! {
@@ -33,6 +50,17 @@ thread_local! {
 /// [`Storage`] の同一性（アドレス）。重ね見の照合専用で、参照として使い直さない。
 fn addr_of(storage: &Storage) -> usize {
     std::ptr::from_ref(storage) as usize
+}
+
+/// 文が関係名の存在判定を引きうるか。名前解決（`search_path::resolve_path_refs`）と同じ字句解析（`tokenize_marked`）と
+/// 同じ位置・名前の判定（`search_path::may_probe_relation_names`）を使い、自前の条件を持たない。字句解析に失敗する文は
+/// 真（走査する側）。偽は、解決側が照会する関係名が 0 件と言い切れる文（Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの
+/// 文など。先頭コメント・空白・大文字小文字は字句解析で吸収される）だけ。
+pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
+    match crate::sql::lexer::tokenize_marked(sql) {
+        Ok(tokens) => crate::sql::search_path::may_probe_relation_names(&tokens),
+        Err(_) => true,
+    }
 }
 
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
@@ -46,6 +74,8 @@ impl TxnCatalogOverlayScope {
     pub(crate) fn enter(
         storage: &Storage,
         txn: &SessionTransaction<'_>,
+        session: &SessionState,
+        sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -63,10 +93,24 @@ impl TxnCatalogOverlayScope {
             };
             schemas.insert(name, entry);
         }
+        // 非表（ビュー・matview・SEQUENCE）の関係キーの収集は、カタログ規模に比例する。未修飾名の `search_path` 解決
+        // （`core.rs::with_search_path_lookup`）が走りうるセッションの、名前を解決しうる文（Tx 制御・`SET`/`SHOW` 等
+        // 以外）だけで行う。関係名ごとの点引きにするには write txn を解析経路の全呼び出しへ通す必要があり、受け皿は #3633。
+        let relations_scanned = (session.search_path_may_hold_tenant_schema()
+            || session.search_path_hides_public())
+            && statement_may_resolve_names(sql);
+        let non_table_relations = if relations_scanned {
+            crate::catalog::non_table_relation_keys_in(write_txn)
+                .map_err(crate::catalog::table_lookup_error)?
+        } else {
+            HashSet::new()
+        };
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
                 schemas,
+                non_table_relations,
+                relations_scanned,
             })
         });
         Ok(Some(Self { prev }))
@@ -91,6 +135,27 @@ pub(crate) fn overlay_schema(storage: &Storage, name: &str) -> Option<Option<Tab
             return None;
         }
         overlay.schemas.get(name).cloned()
+    })
+}
+
+/// 未修飾名の解決が引く関係 `name` を、重ね見がどう見ているか（表はスキーマあり、ビュー・matview・SEQUENCE は
+/// write txn のキーの有無。Issue #3546。`core.rs::with_search_path_lookup` の存在判定が使う）。
+pub(crate) fn overlay_relation(storage: &Storage, name: &str) -> OverlayRelation {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let Some(overlay) = guard.as_ref() else {
+            return OverlayRelation::Unknown;
+        };
+        if overlay.storage_addr != addr_of(storage) || !overlay.relations_scanned {
+            return OverlayRelation::Unknown;
+        }
+        if matches!(overlay.schemas.get(name), Some(Some(_)))
+            || overlay.non_table_relations.contains(name)
+        {
+            OverlayRelation::Present
+        } else {
+            OverlayRelation::AbsentFromWriteTxn
+        }
     })
 }
 
