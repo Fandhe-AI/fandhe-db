@@ -212,11 +212,18 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
     `catalog::privilege::IdentityScope` で切り替える（Issue #3574）。カーソルの指紋の入口は
     `relation_definition_fingerprint_in_txn`（版・実表の定義を添える）で、その材料の閉包を `IdentityScope::HeldCursor` の
     `held_cursor_definition_identity_in_txn` で取る（`ReadSource` を取るので宣言と同じ読み取り源で取れる）。ビューは
-    `base_relation` と保存本文の参照名を辿り、matview は `MaterializedViewDef::base_relations` を再帰的に辿る（入れ子の
-    matview・ビューを経て基底表まで届く）。到達した表は `RelationIdentity::TableSchema`、すなわち `CATALOG_TABLE` の格納バイト列
+    `base_relation` と、作成時と同じ構造検証が返す本文の参照の和集合を、matview は `MaterializedViewDef::base_relations` と
+    本文の参照の和集合を、それぞれ再帰的に辿る（入れ子の matview・ビューを経て基底表まで届く）。到達した表は `RelationIdentity::TableSchema`、すなわち `CATALOG_TABLE` の格納バイト列
     （`replace_fingerprint` が表について使う材料と同じ）で表すので、基底表の `ALTER TABLE` も 1 つの関数で検知する。不在は
     `RelationIdentity::Missing`。件数（`MAX_IDENTITY_RELATIONS`）・バイト（`MAX_IDENTITY_BYTES`）の上限と重複の打ち切りは
-    portal と共通で、超過は `54000`、matview 定義の破損・matview とビューの基底の欠落・依存関係の循環は `CorruptSchema` で fail-closed（宣言時も再照合時も同じ入口が同じエラーを返す。#3340 の呼び出し元は `55000` とカーソル閉鎖に結び付ける）。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
+    portal と共通で、超過は `54000`。閉包が `CorruptSchema` で拒否するのは、依存先を列挙できない定義だけ（復号・字句解析・構造検証に
+    失敗する本文、読めない定義、依存関係の循環）。閉包はカタログに依存せず、依存先の実在・別名・列数・`CHECK OPTION`・表定義の
+    復号可否・LATERAL の外側 `LIMIT`・依存先一覧と本文の食い違いといった意味の妥当性は見ない（不在は `Missing` として材料に入る）。
+    **見逃しが出ない理由**: 材料は到達した全 relation の格納バイト列全体と版で、宣言後の変更（定義の置換・基底表の変更・基底の
+    `DROP`〔`Missing` への変化〕）はバイト列か版の差として現れる。意味の妥当性は宣言時の `SELECT` が同じスナップショットで確かめて
+    おり、matview の下のビューの本文は `DECLARE` では評価されない（matview は保存済みの行を読む）。照合時は宣言時と同じ関数で指紋を
+    取り直して比べるだけで、意味の再判定をしない。#3340 の呼び出し元は、閉包の `Err` と指紋の不一致のどちらも `55000` とカーソル閉鎖に
+    結び付ける。**対象外**: 保存済み定義の意味的な破損の検出は閉包の責務ではない。コード上、`CATALOG_TABLE` を書くのは `catalog.rs` の
     DDL の経路だけで、行の書き込みの経路（`tenant.rs`）は触れない（行の書き込みで指紋が変わらないことは #3574 の `EngineCore`
     経由のテストで固定した。持ち越したカーソルでの E2E の固定は #3340）
   - **作成ごとの識別子（新設を #3340 の要件にする）**: 閉包が保持する定義のバイト列（ビュー・matview の定義、表の格納バイト列）は内容を比べるため、参照先を `DROP` してから同じキー・

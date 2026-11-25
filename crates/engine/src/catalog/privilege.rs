@@ -948,10 +948,16 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 }
 
 /// `WITH HOLD` カーソルの定義の指紋の材料（Issue #3574。ADR `docs/design/sql-cursor-with-hold.md` D4。WIRE-27）。
-/// [`IdentityScope::HeldCursor`] で閉包を取り、matview は `base_relations` を再帰的に辿って基底表まで届かせる。
-/// 件数・バイトの上限と重複の打ち切りは portal と共通で、超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
-/// matview の定義の破損・matview／ビューの基底の欠落・依存関係の循環は `Err(CorruptSchema)`（fail-closed。宣言時も再照合時も同じ）。`ReadSource` を受けるのは、宣言時の
-/// 1 つのスナップショットで取るため。
+/// [`IdentityScope::HeldCursor`] で閉包を取り、ビューと matview は保存済みの依存先（ビューは `base_relation`、
+/// matview は `base_relations`）と、作成時と同じ構造検証が返す本文の参照の和集合を辿って基底表まで届かせる。
+///
+/// 契約: 閉包は「依存先の列挙に必要な検査」だけを行う。定義の復号・本文の字句解析と参照名の抽出・件数とバイトの
+/// 上限・重複の打ち切り・循環で、読めない・形が不正な定義は `Err(CorruptSchema)`、上限超過は
+/// `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。カタログには依存しない。依存先の実在・別名・列数・
+/// `CHECK OPTION`・表定義の復号可否など定義の意味の妥当性は見ない（`Missing` は材料に入れる）。見逃しが出ないのは、
+/// 材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
+/// スナップショットで確かめ、matview の下のビュー本文は DECLARE で評価されない。保存済み定義の意味的な破損の検出は
+/// 閉包の責務ではない。`ReadSource` を受けるのは、宣言時の 1 つのスナップショットで取るため。
 #[cfg_attr(not(test), allow(dead_code))] // 指紋 `relation_definition_fingerprint_in_txn` が呼ぶ（結線は #3340）
 pub(crate) fn held_cursor_definition_identity_in_txn<R: ReadSource>(
     src: &R,
@@ -995,61 +1001,24 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                 "referenced relation definitions are too large".to_string(),
             ));
         }
-        // HeldCursor では実表の格納値を通常の表スキーマ復号へ通し、復号できない定義を指紋へ載せない（fail-closed）。
-        // 予算の検査の後で、同じスナップショットで保持済みのバイト列をそのまま渡す（再確保しない）。
-        if let RelationIdentity::TableSchema(bytes) = &identity {
-            super::validate_stored_table_schema(src, &name, bytes)?;
-        }
-        // HeldCursor では同じキーが複数の種別（表・ビュー・matview）に登録された食い違いを破損として拒否する
-        // （最初に見つかった種別だけを指紋に載せると、隠れた側の定義の変更を取りこぼす。fail-closed）。
-        if scope == IdentityScope::HeldCursor
-            && !matches!(identity, RelationIdentity::Missing)
-            && relation_kind_count_in_txn(src, &name)? > 1
-        {
-            return Err(CatalogError::CorruptSchema(
-                "relation registered as multiple kinds".to_string(),
-            ));
-        }
+        // 同じキーが複数の種別（表・ビュー・matview）に登録されていても、引く優先順位は参照側と同じ
+        // （ビュー → matview → 表。`relation_identity_scoped_in_txn`）。
         if let RelationIdentity::View(bytes) = &identity {
             let def = super::decode_view_def(bytes)?;
             // 保存済みの本文は展開側と同じ字句解析（bool リテラルのマーカー・引用された内部キーを受理）で読む。
-            // 読めない本文は展開側でも検証に失敗する破損として、辿りきれない入れ子を見逃さず拒否する。
+            // 読めない本文は辿りきれない入れ子を見逃さないよう `CorruptSchema` で拒否する。
             let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
                 .map_err(|_| CatalogError::CorruptSchema("invalid stored view body".to_string()))?;
             if scope == IdentityScope::HeldCursor {
-                // 作成時と同じ構造検証（描画は省く）へ通し、検証済みの依存先だけを辿る。許可形状外の本文は
-                // 破損として拒否する（fail-closed）。
-                // 保存済みの列別名も渡して検証する（作成時は別名の件数を本文の出力列数と突き合わせる）。別名の識別子・
-                // 重複と、評価後射影形の本文に `CHECK OPTION` が付く組（作成時に拒否される）も破損として拒否する。
-                let check =
-                    crate::sql::allowlist::stored_view_body_check(&tokens, &def.column_aliases)
-                        .map_err(|_| {
-                            CatalogError::CorruptSchema("invalid stored view body".to_string())
-                        })?;
-                validate_stored_aliases(&def.column_aliases)?;
-                if check.buffered && def.check_option != super::ViewCheckOption::None {
-                    return Err(CatalogError::CorruptSchema(
-                        "view check option on a non-updatable body".to_string(),
-                    ));
-                }
-                let (first, deps) = (check.first, check.relations);
-                // 作成時の `validate_view_body_matches_base_relation` と同じ規則（ソート前の先頭参照と保存済みの
-                // `base_relation` の一致）。実行時の `sql::view::resolve_from` は `base_relation` を辿るため、本文と別の
-                // 表を指す破損を受理すると、実行で使う表の変更が指紋に入らない（fail-closed）。`WITH` を持つ本文は
-                // 作成時に拒否されるため、この規則で正当な定義を誤って拒否しない。
-                if first.as_deref() != Some(def.base_relation.as_str()) {
-                    return Err(CatalogError::CorruptSchema(
-                        "view base relation does not match body".to_string(),
-                    ));
-                }
-                // 本文が読む全 relation の実在を必須にする（欠落を `Missing` のまま指紋に載せない）。
-                for dep in &deps {
-                    if !relation_exists_in_txn(src, dep)? {
-                        return Err(CatalogError::CorruptSchema(
-                            "view base relation missing".to_string(),
-                        ));
-                    }
-                }
+                // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
+                // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
+                let mut deps =
+                    crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?;
+                deps.push(def.base_relation.clone());
+                deps.sort();
+                deps.dedup();
                 queue.extend(deps.iter().cloned());
                 edges.push((name.clone(), deps));
             } else {
@@ -1061,66 +1030,22 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
         }
         if scope == IdentityScope::HeldCursor {
             if let RelationIdentity::MaterializedView(bytes) = &identity {
-                // 破損は辿りきれない依存先を見逃さないよう、そのまま `CorruptSchema` で拒否する（fail-closed）。
                 let def = super::materialized::decode_materialized_view_def(&name, bytes)?;
-                // 依存先一覧は保存本文と食い違っても復号を通りうる（別の有効なキーへの化け）。ビューと同じ字句解析・
-                // 参照解決で本文から直接依存先を取り、一覧に無い参照は破損として拒否する（fail-closed）。
-                // 本文の参照も閉包へ加え、一覧が化けても本文が読む表の変更を指紋が取りこぼさないようにする。
                 let tokens =
                     crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
-                // 保存済みの列別名も渡して再検証する。別名の識別子・重複と、列名を明示した単純形本文の出力列数と
-                // 列スキーマの件数の対応（作成時は本文の出力列から列スキーマを導く）も突き合わせる。
-                let check =
-                    crate::sql::allowlist::stored_matview_body_check(&tokens, &def.column_aliases)
-                        .map_err(|_| {
-                            CatalogError::CorruptSchema("invalid stored view body".to_string())
-                        })?;
-                validate_stored_aliases(&def.column_aliases)?;
-                // 作成時は列スキーマを本文の出力列から導き、別名は先頭の列から順に公開名を置き換える。したがって別名の
-                // 件数は列数以下で、先頭の列名は別名と一致する（本文の形によらず常に成り立つ）。別名が空（旧形式の復号を
-                // 含む）なら何もしない。
-                if def.column_aliases.len() > def.columns.len()
-                    || def
-                        .column_aliases
-                        .iter()
-                        .zip(def.columns.iter())
-                        .any(|(alias, col)| alias != &col.name)
-                {
-                    return Err(CatalogError::CorruptSchema(
-                        "materialized view columns do not match aliases".to_string(),
-                    ));
-                }
-                if check.simple_columns.is_some_and(|n| n != def.columns.len()) {
-                    return Err(CatalogError::CorruptSchema(
-                        "materialized view column count does not match body".to_string(),
-                    ));
-                }
-                let body_relations = check.relations;
-                let mut listed = def.base_relations.clone();
-                listed.sort();
-                listed.dedup();
-                // 部分集合の判定だけでは余分な依存先の混入を見逃すため、集合として一致を要求する。
-                if body_relations != listed {
-                    return Err(CatalogError::CorruptSchema(
-                        "materialized view base relations mismatch".to_string(),
-                    ));
-                }
-                // matview の依存先は登録時に全て実在が必須。欠落した依存先を `Missing` のまま指紋に載せると、
-                // 再照合でも同じ値になり不整合を検出できないため、欠落は常に `CorruptSchema` で拒否する（fail-closed）。
-                // 宣言時（初回取得）でも再照合でも同じ入口が同じエラーを返す。再照合側の #3340 の呼び出し元は、
-                // 閉包の `Err` と指紋の不一致のどちらも D4 の `55000` とカーソル閉鎖に結び付けること。
-                for rel in &body_relations {
-                    if !relation_exists_in_txn(src, rel)? {
-                        return Err(CatalogError::CorruptSchema(
-                            "materialized view base relation missing".to_string(),
-                        ));
-                    }
-                }
-                // 集合一致を確認済みの本文由来の依存先を一度だけ積む（一覧との二重投入を避ける）。
-                edges.push((name.clone(), body_relations.clone()));
-                queue.extend(body_relations);
+                // 依存先は、保存済みの `base_relations` と構造検証が返した本文の参照の和集合（片方が化けても、
+                // 本文が読む表の変更を取りこぼさない）。一覧と本文の食い違いは拒否しない。
+                let mut deps = crate::sql::allowlist::stored_matview_body_relations(&tokens)
+                    .map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?;
+                deps.extend(def.base_relations.iter().cloned());
+                deps.sort();
+                deps.dedup();
+                queue.extend(deps.iter().cloned());
+                edges.push((name.clone(), deps));
             }
         }
         out.push((name, identity));
@@ -1130,46 +1055,7 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             "cyclic relation dependency".to_string(),
         ));
     }
-    // HeldCursor では、保存済みの通常ビューを参照時と同じ解決（`sql::view::resolve_from`。実カタログの照会つき）へ
-    // 同じ読み取り源で通す。作成時の構造検証が保留した本文（LATERAL・式述語）や、評価後射影形・別名つきビューの上に
-    // 重ねた単純形の検査も、作成時と参照時が共有するこの 1 つの関数が確定する（個別の検査を足さない）。件数・バイトの
-    // 上限と循環の検査を終えた後に行うので、辿る範囲は上限内で有限。
-    if scope == IdentityScope::HeldCursor {
-        let lookup = super::ViewWriteSnapshot::over(src);
-        for (name, identity) in &out {
-            if matches!(identity, RelationIdentity::View(_)) {
-                crate::sql::view::resolve_from(&lookup, name).map_err(stored_view_resolve_error)?;
-            }
-        }
-    }
     Ok(out)
-}
-
-/// 保存済みビューの参照時と同じ解決（`resolve_from`）の失敗を閉包のエラーへ写す。中断は伝え、上限超過は
-/// `ViewLimitExceeded`、それ以外は格納定義の破損として `CorruptSchema`（固定文言。本文・識別子を含めない）。
-fn stored_view_resolve_error(e: crate::sql::allowlist::SqlSurfaceError) -> CatalogError {
-    match e {
-        crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason } => {
-            CatalogError::Interrupted(reason)
-        }
-        crate::sql::allowlist::SqlSurfaceError::PayloadTooLarge { detail } => {
-            CatalogError::ViewLimitExceeded(detail)
-        }
-        _ => CatalogError::CorruptSchema("stored view cannot be resolved".to_string()),
-    }
-}
-
-/// 保存済みの列別名が作成時と同じ規則（各別名が識別子として妥当・重複なし）を満たすか。違反は `CorruptSchema`。
-fn validate_stored_aliases(aliases: &[String]) -> Result<()> {
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for alias in aliases {
-        if super::validate_identifier(alias).is_err() || !seen.insert(alias.as_str()) {
-            return Err(CatalogError::CorruptSchema(
-                "invalid stored column alias".to_string(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// 辺（定義を持つ relation → その依存先）に循環があるか。残りの依存数と逆向きの辺を持つ Kahn の方式で、
@@ -1333,27 +1219,6 @@ impl Storage {
         let rt = self.db().begin_read()?;
         relation_identity_closure_in_txn(&rt, roots)
     }
-}
-
-/// `key` が登録されている種別（表・ビュー・matview）の数。正常な定義では 0 または 1。
-fn relation_kind_count_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<usize> {
-    let mut count = 0usize;
-    for def in [
-        super::CATALOG_TABLE,
-        super::VIEWS_TABLE,
-        super::materialized::MATERIALIZED_VIEWS_TABLE,
-    ] {
-        match src.open_table(def) {
-            Ok(t) => {
-                if t.get(key)?.is_some() {
-                    count += 1;
-                }
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(count)
 }
 
 /// `key` が表・ビュー・matview のいずれかとして登録済みか（索引・SEQUENCE は relation ではない）。

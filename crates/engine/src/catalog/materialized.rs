@@ -457,10 +457,6 @@ pub(crate) fn decode_materialized_view_def(
     };
     let body_sql = r.string(MAX_VIEW_BODY_BYTES)?;
     let base_count = r.count(MAX_MATVIEW_BASE_RELATIONS)?;
-    // 書き込み側（validate_def_shape）は依存先が空の定義を拒否する。読み出しも揃え、依存先 0 は破損として拒否する（fail-closed）。
-    if base_count == 0 {
-        return Err(corrupt("materialized view has no base relations"));
-    }
     let mut base_relations = Vec::new();
     base_relations
         .try_reserve_exact(base_count)
@@ -468,11 +464,6 @@ pub(crate) fn decode_materialized_view_def(
     for _ in 0..base_count {
         let rel = r.string(MAX_RELATION_KEY_LEN)?;
         validate_relation_key(&rel).map_err(|_| corrupt("invalid base relation identifier"))?;
-        // 書き込み側（validate_def_shape）と同じく依存先の一意性を要求する。重複は破損として拒否する（fail-closed）。
-        // 重複を許すと、定義の指紋の閉包探索が同名項目を読み飛ばし、別の依存先の定義変更を検出できなくなる。
-        if base_relations.contains(&rel) {
-            return Err(corrupt("duplicate materialized view base relation"));
-        }
         base_relations.push(rel);
     }
     let alias_count = r.count(MAX_COLUMN_COUNT)?;

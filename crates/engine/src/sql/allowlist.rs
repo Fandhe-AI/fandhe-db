@@ -20906,21 +20906,6 @@ fn validate_view_body_for_storage(
     allow_lateral: bool,
     render: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
-    let (relations, body_sql, buffered, _count) =
-        validate_view_body_for_storage_counted(body_tokens, column_aliases, allow_lateral, render)?;
-    Ok((relations, body_sql, buffered))
-}
-
-/// [`validate_view_body_for_storage`] の本体。第 4 要素は、列名を明示した単純形本文の出力列数
-/// （`*` や評価後射影形の本文は構造から確定しないため `None`）。保存済み定義の再検証が列スキーマの件数と
-/// 突き合わせるために使う。
-fn validate_view_body_for_storage_counted(
-    body_tokens: &[Token],
-    column_aliases: &[String],
-    allow_lateral: bool,
-    render: bool,
-) -> Result<(Vec<String>, String, bool, Option<usize>), SqlSurfaceError> {
-    let mut simple_columns: Option<usize> = None;
     let (relations, body_sql, buffered) = match classify_view_body_opts(
         body_tokens,
         &StructuralOnlyLookup,
@@ -20931,7 +20916,6 @@ fn validate_view_body_for_storage_counted(
             // 列名を明示した単純形本文は出力列数が構造から確定するため、別名の件数超過を
             // カタログ照会なしで `42601` にする（`*` の本文は実行段が導出して突合する）。
             if let Projection::Columns(cols) = &body.projection {
-                simple_columns = Some(cols.len());
                 if column_aliases.len() > cols.len() {
                     return Err(SqlSurfaceError::unsupported(
                         "view column alias list is longer than the view's output columns",
@@ -20948,7 +20932,7 @@ fn validate_view_body_for_storage_counted(
         }
         ViewBodyKind::Buffered { relations, .. } | ViewBodyKind::LateralDeferred { relations } => {
             if !render {
-                return Ok((relations, String::new(), true, None));
+                return Ok((relations, String::new(), true));
             }
             // 検証済みトークン列そのものを正規化描画して永続化する
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
@@ -20969,7 +20953,7 @@ fn validate_view_body_for_storage_counted(
             "view body exceeds the allowed size",
         ));
     }
-    Ok((relations, body_sql, buffered, simple_columns))
+    Ok((relations, body_sql, buffered))
 }
 
 /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <name> [(<alias>, ...)] AS <SELECT 本文>
@@ -21050,54 +21034,30 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
     (body, true)
 }
 
-/// 保存済み定義の再検証結果（[`stored_view_body_check`]・[`stored_matview_body_check`]）。
-#[derive(Debug)]
-pub(crate) struct StoredBodyCheck {
-    /// 主問い合わせの最初の参照（ソート前の先頭。作成時に `base_relation` と突き合わせる値）。
-    pub(crate) first: Option<String>,
-    /// 本文が直接読む relation（重複なし・名前順）。
-    pub(crate) relations: Vec<String>,
-    /// 評価後射影形の本文か（`CHECK OPTION` と両立しない）。
-    pub(crate) buffered: bool,
-    /// 列名を明示した単純形本文の出力列数（確定しない形は `None`）。
-    pub(crate) simple_columns: Option<usize>,
+/// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
+/// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
+/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。別名・列数などの意味の妥当性は
+/// 見ず（空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
+pub(crate) fn stored_view_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    stored_body_relations(tokens, true)
 }
 
-fn stored_body_check(
+/// 保存済み matview 本文について、[`stored_view_body_relations`] と同じ（`CREATE MATERIALIZED VIEW` の許可形状）。
+pub(crate) fn stored_matview_body_relations(
     tokens: &[Token],
-    column_aliases: &[String],
+) -> Result<Vec<String>, SqlSurfaceError> {
+    stored_body_relations(tokens, false)
+}
+
+fn stored_body_relations(
+    tokens: &[Token],
     allow_lateral: bool,
-) -> Result<StoredBodyCheck, SqlSurfaceError> {
-    let (mut relations, _sql, buffered, simple_columns) =
-        validate_view_body_for_storage_counted(tokens, column_aliases, allow_lateral, false)?;
-    let first = relations.first().cloned();
+) -> Result<Vec<String>, SqlSurfaceError> {
+    let (mut relations, _sql, _buffered) =
+        validate_view_body_for_storage(tokens, &[], allow_lateral, false)?;
     relations.sort();
     relations.dedup();
-    Ok(StoredBodyCheck {
-        first,
-        relations,
-        buffered,
-        simple_columns,
-    })
-}
-
-/// 保存済みの通常ビュー本文を、保存済みの列別名つきで作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・
-/// LATERAL の保留・別名の件数）へ通す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が依存先の辿りと
-/// 破損の拒否に使う）。読めない・許可形状外・別名過多の本文は `Err`（呼び出し側は破損として拒否する）。
-pub(crate) fn stored_view_body_check(
-    tokens: &[Token],
-    column_aliases: &[String],
-) -> Result<StoredBodyCheck, SqlSurfaceError> {
-    stored_body_check(tokens, column_aliases, true)
-}
-
-/// 保存済み matview 本文を、保存済みの列別名つきで作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` と同じ
-/// 許可形状・別名の件数）へ通す（Issue #3574。依存先一覧・列スキーマの件数との突合に使う）。
-pub(crate) fn stored_matview_body_check(
-    tokens: &[Token],
-    column_aliases: &[String],
-) -> Result<StoredBodyCheck, SqlSurfaceError> {
-    stored_body_check(tokens, column_aliases, false)
+    Ok(relations)
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。

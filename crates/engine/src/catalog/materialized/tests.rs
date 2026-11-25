@@ -52,42 +52,6 @@ fn table_names(s: &Storage) -> Vec<String> {
         .collect()
 }
 
-/// 依存先数 0 の格納値は、書き込み側（`validate_def_shape`）が作らない形の破損として読み出しでも拒否する
-/// （Issue #3574。`WITH HOLD` の定義の指紋が基底表を辿れなくなるのを防ぐ。fail-closed）。
-#[test]
-fn decode_rejects_zero_base_relations() {
-    let d = def("mv");
-    let bytes = encode_materialized_view_def(&d).expect("encode");
-    // 先頭: version(1) + populated(1) + 本文(4 + len) の後が依存先数(4) と依存先 1 件(4 + len)。
-    let count_at = 2 + 4 + d.body_sql.len();
-    let base_end = count_at + 4 + 4 + "base".len();
-    let mut zero = bytes[..count_at].to_vec();
-    zero.extend_from_slice(&0u32.to_le_bytes());
-    zero.extend_from_slice(&bytes[base_end..]);
-    assert!(matches!(
-        decode_materialized_view_def("mv", &zero),
-        Err(CatalogError::CorruptSchema(_))
-    ));
-}
-
-/// 依存先の重複（`[t1, t2]` が `[t1, t1]` へ破損した形）は、書き込み側が作らない形として読み出しでも拒否する
-/// （Issue #3574。指紋の閉包探索が t2 を読み飛ばすのを防ぐ。fail-closed）。
-#[test]
-fn decode_rejects_duplicate_base_relations() {
-    let mut d = def("mv");
-    d.base_relations = vec!["t1".to_string(), "t2".to_string()];
-    let bytes = encode_materialized_view_def(&d).expect("encode");
-    // 依存先数(4) の後に 1 件目(4 + 2)、2 件目は長さ(4) の後に本文 2 バイト。
-    let second_at = 2 + 4 + d.body_sql.len() + 4 + (4 + 2) + 4;
-    assert_eq!(&bytes[second_at..second_at + 2], b"t2");
-    let mut dup = bytes.clone();
-    dup[second_at..second_at + 2].copy_from_slice(b"t1");
-    assert!(matches!(
-        decode_materialized_view_def("mv", &dup),
-        Err(CatalogError::CorruptSchema(_))
-    ));
-}
-
 #[test]
 fn def_codec_roundtrips_and_rejects_corruption() {
     let mut d = def("mv");
