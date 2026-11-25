@@ -562,6 +562,104 @@ fn delete_all_meta_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Res
     Ok(())
 }
 
+/// matview `name` の保存済み実体のすべての文脈を `executor` が包含するか（`PolicyContext::
+/// covers_all_visible_to`。#3629 の判断）を write txn 上で確かめる。Tx 内の `REFRESH`・`DROP` が、実行者に
+/// 閲覧できない文脈（認証構成から外した文脈・別テナント）の旧実体を、量に応じて消して期限の成否に表さない
+/// ための、削除・カタログ変更・行走査より前の fail-closed の検査。
+///
+/// 費用は実体のメタ表（(matview 名, 文脈キー) の 1 文脈 1 行）の名前の接頭辞の seek と、文脈数に比例する
+/// 範囲走査だけで、行数に依存しない。最初の外れた文脈で打ち切る。文脈数が [`MAX_MATVIEW_CONTEXTS`] を
+/// 超える・文脈キーを復号できない（版・可視性フラグ・UTF-8 の不一致）場合は、判定できないものとして
+/// `false`（拒否側）にする。実体が 1 つも無い（未実体化・不在）なら `true`。他テナントの識別子・件数は返さない。
+pub(crate) fn matview_entities_covered_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    executor: &PolicyContext,
+) -> Result<bool> {
+    let meta = match ReadSource::open_table(write_txn, MATVIEW_ENTITY_META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    let mut contexts = 0usize;
+    for entry in meta.range::<(&str, &[u8])>((name, &[][..])..)? {
+        let (key, _) = entry?;
+        let (n, ctx_bytes) = key.value();
+        if n != name {
+            break;
+        }
+        contexts += 1;
+        if contexts > MAX_MATVIEW_CONTEXTS {
+            return Ok(false);
+        }
+        let Some(target) = decode_context_key(ctx_bytes) else {
+            return Ok(false);
+        };
+        if !executor.covers_all_visible_to(&target) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`ContextKey`] のバイト列（`[版][可視性フラグ][tenant_id]`）を文脈へ戻す。形式の不一致は `None`。
+fn decode_context_key(bytes: &[u8]) -> Option<PolicyContext> {
+    let (&version, rest) = bytes.split_first()?;
+    let (&flags, tenant) = rest.split_first()?;
+    if version != CONTEXT_KEY_VERSION || flags > 3 {
+        return None;
+    }
+    let tenant = std::str::from_utf8(tenant).ok()?;
+    let mut visibilities = Vec::with_capacity(2);
+    if flags & 1 != 0 {
+        visibilities.push(Visibility::Public);
+    }
+    if flags & 2 != 0 {
+        visibilities.push(Visibility::Private);
+    }
+    PolicyContext::with_visibilities(tenant, visibilities).ok()
+}
+
+/// `DROP MATERIALIZED VIEW names [CASCADE|RESTRICT]` が削除する matview（存在する指定名と、`CASCADE` の
+/// 連鎖削除で消える依存先の matview）の保存済み実体のすべての文脈を `executor` が包含するか。何も書かない
+/// 読み取りだけの検査で、`drop_materialized_views_in_txn` の前に呼ぶ。存在しない名前・種別違い・依存を
+/// 正確に列挙できない場合は、ここでは判定対象にせず（実削除側の既存のエラー応答に委ねる）、列挙できた分だけ確かめる。
+pub(crate) fn matview_drop_targets_covered_in_txn(
+    write_txn: &redb::WriteTransaction,
+    names: &[String],
+    behavior: DropBehavior,
+    executor: &PolicyContext,
+) -> Result<bool> {
+    let mut existing: Vec<&str> = Vec::new();
+    for name in names {
+        if validate_relation_key(name).is_ok()
+            && super::materialized_view_exists_in_txn(write_txn, name)?
+            && !existing.contains(&name.as_str())
+        {
+            existing.push(name.as_str());
+        }
+    }
+    let mut targets: Vec<String> = existing.iter().map(|n| (*n).to_string()).collect();
+    if matches!(behavior, DropBehavior::Cascade) && !existing.is_empty() {
+        let roots: Vec<super::dependency::DropTarget> = existing
+            .iter()
+            .map(|n| super::dependency::DropTarget::MaterializedView((*n).to_string()))
+            .collect();
+        let closure = super::dependency::enumerate_drop_dependents_in_txn(write_txn, &roots)?;
+        for object in closure.objects {
+            if let super::dependency::DependentObject::MaterializedView { name } = object {
+                targets.push(name);
+            }
+        }
+    }
+    for name in &targets {
+        if !matview_entities_covered_in_txn(write_txn, name, executor)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// matview `name` の行表を削除する（無ければ何もしない）。
 fn delete_rows_table_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()> {
     let table_name = matview_rows_table_name(name);

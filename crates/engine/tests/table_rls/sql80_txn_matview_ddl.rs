@@ -978,6 +978,68 @@ fn every_matview_statement_in_a_transaction_is_accepted_or_rejected_by_inclusion
     );
 }
 
+/// 認証構成から外した文脈（bob）の旧実体が残っているとき、全文脈を包含する構成（alice だけ）でも、Tx 内の
+/// REFRESH（`WITH NO DATA` を含む）・DROP・DROP CASCADE は、削除より前に固定の `42501` で拒否される
+/// （#3629）。`CASCADE` の依存先の matview だけに旧実体がある形も同じ。拒否後は実体・定義が不変で、
+/// autocommit は main と同じく成功する。旧実体が無ければ従来どおり受理される。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn stale_entities_of_uncovered_contexts_reject_refresh_and_drop_inside_a_transaction() {
+    let path = unique_db_path("s80-mv-stale");
+    let _g = CleanupGuard(path.clone());
+    {
+        let storage = Storage::open(&path).expect("open storage");
+        storage.create_table(&schema()).expect("create table");
+        seed_row(&storage, "alice", 1, "a1");
+        seed_row(&storage, "bob", 2, "b1");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(vec![ctx("alice"), ctx("bob")]);
+        auto_ok(&core, "alice", MV_BODY);
+        auto_ok(
+            &core,
+            "alice",
+            "CREATE MATERIALIZED VIEW mv2 AS SELECT body FROM mv",
+        );
+    }
+    // bob を認証構成から外して開き直す。alice の REFRESH で `mv` の旧実体は alice だけになり、
+    // `mv2` には bob の旧実体が残る（依存先だけに旧実体がある形）。
+    let storage = Storage::open(&path).expect("reopen storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("alice")]);
+    auto_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    let before = texts(&core, "alice", READ_MV);
+    let before2 = texts(&core, "alice", "SELECT body FROM mv2");
+
+    let mut codes = Vec::new();
+    for sql in [
+        "REFRESH MATERIALIZED VIEW mv2",
+        "REFRESH MATERIALIZED VIEW mv2 WITH NO DATA",
+        "DROP MATERIALIZED VIEW mv2",
+        "DROP MATERIALIZED VIEW IF EXISTS mv2",
+        "DROP MATERIALIZED VIEW mv CASCADE",
+    ] {
+        codes.push((sql, tx_once(&core, sql)));
+    }
+    for (sql, (code, message)) in &codes {
+        assert_eq!(*code, "42501", "{sql}");
+        assert!(!message.contains("bob"), "{sql}: {message}");
+    }
+    // 包含する構成での既存の応答（不在・種別違い・旧実体が無い matview）は変わらない。
+    assert_eq!(tx_once(&core, "REFRESH MATERIALIZED VIEW ghost").0, "42P01");
+    assert_eq!(tx_once(&core, "DROP MATERIALIZED VIEW ghost").0, "42P01");
+    assert_eq!(tx_once(&core, "REFRESH MATERIALIZED VIEW mv").0, "ok");
+    assert_eq!(
+        tx_once(&core, "DROP MATERIALIZED VIEW mv RESTRICT").0,
+        "2BP01"
+    );
+    // 拒否のあとも実体・定義は不変。
+    assert_eq!(texts(&core, "alice", READ_MV), before);
+    assert_eq!(texts(&core, "alice", "SELECT body FROM mv2"), before2);
+    // autocommit は main と同じく成功する（認可は Tx 内のみ。扱いは #3632）。
+    auto_ok(&core, "alice", "DROP MATERIALIZED VIEW mv CASCADE");
+    assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv2"), "42P01");
+}
+
 /// DDL を積んだ後の matview の読み取りは `0A000` で拒否される（設計記録の記述を `check_post_ddl_statement` の
 /// 実装と照合する。受け皿は #3533）。
 // tracked: #3533

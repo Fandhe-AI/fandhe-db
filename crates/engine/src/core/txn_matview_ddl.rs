@@ -21,8 +21,9 @@
 //! （`authorize_txn_matview_targets`。#3629 の判断。他テナントの非公開行に依存する評価量・削除量が実行者の
 //! 成否・期限超過に表れないようにする。判定は文の対象名に依存せず、名前の有無で応答は変わらない）。認可済みの
 //! 文脈は `MatviewTargets::Authorized`（認可関数でしか作れない）として本体へ渡すため、Tx で検査を飛ばす経路は
-//! 無い。autocommit の扱いは #3632 で決める（本 PR では main の挙動のまま）。認証構成から外した文脈の旧実体が
-//! 残っている場合に、削除の量が期限の成否に現れうる点だけは #3632 へ引き継ぐ。包含する範囲の同一テナントの
+//! 無い。autocommit の扱いは #3632 で決める（本 PR では main の挙動のまま）。REFRESH・DROP は、保存済みの実体の文脈
+//! （認証構成から外した文脈を含む。`CASCADE` の依存先の matview も）をすべて実行者が包含することも、旧実体の
+//! 削除より前に実体のメタ（文脈数に比例）で確かめ、外れていれば同じ `42501` で拒否する。包含する範囲の同一テナントの
 //! 文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
 //!
 //! 未対応の形（fail-closed の `0A000`。受け皿は #3533）:
@@ -132,6 +133,19 @@ impl EngineCore {
                 // 渡す（再解決しない）。
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // 保存済みの実体の文脈（認証構成から外した文脈・別テナントを含む）をすべて実行者が包含することを、
+                // 旧実体の消去・行走査より前に確かめる（`WITH NO DATA` も同じ。#3629）。外れていれば既存の
+                // 包含の拒否と同じ固定の `42501`。不在・種別違いの応答は包含する構成のまま（実体が無ければ通る）。
+                if !crate::catalog::materialized::matview_entities_covered_in_txn(
+                    write_txn,
+                    stmt.name(),
+                    ctx,
+                )
+                .map_err(crate::sql::ddl::map_refresh_matview_error)?
+                {
+                    return Err(SqlSurfaceError::InsufficientPrivilege);
+                }
                 // 本体は先に旧実体を消すため、印は本体より前に立てる（失敗した Tx は COMMIT できない）。
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -149,6 +163,19 @@ impl EngineCore {
                 // 削除より前に、実行者が対象のすべての文脈を包含することを要求する（対象名に依存しない）。
                 let _authorized = self.authorize_txn_matview_targets(ctx, "")?;
                 txn.ensure_writer(ctx)?;
+                let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // 削除する全 matview（`CASCADE` の依存先を含む）の保存済みの実体の文脈をすべて実行者が包含する
+                // ことを、依存の適用・削除より前に確かめる（#3629）。外れていれば同じ固定の `42501`。
+                if !crate::catalog::materialized::matview_drop_targets_covered_in_txn(
+                    write_txn,
+                    stmt.names(),
+                    stmt.behavior(),
+                    ctx,
+                )
+                .map_err(crate::sql::ddl::map_drop_matview_error)?
+                {
+                    return Err(SqlSurfaceError::InsufficientPrivilege);
+                }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome =
