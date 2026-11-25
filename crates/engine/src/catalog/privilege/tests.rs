@@ -1222,6 +1222,17 @@ fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_lis
     }
 }
 
+/// `t2`・`t3` の定義へ列を足す（本文にしかない・保存済みの依存先にしかない表の変更。`bump_t1` と同じ）。
+fn bump_t2(s: &Storage) {
+    s.alter_table_add_column("t2", ColumnDef::new("zz", ColumnType::Text, true))
+        .expect("alter t2");
+}
+
+fn bump_t3(s: &Storage) {
+    s.alter_table_add_column("t3", ColumnDef::new("zz", ColumnType::Text, true))
+        .expect("alter t3");
+}
+
 /// 表の定義へ列を足して、閉包が届く表の格納バイト列を変える（意味だけの破損の行の既定の変更）。
 fn bump_t1(s: &Storage) {
     s.alter_table_add_column("t1", ColumnDef::new("zz", ColumnType::Text, true))
@@ -1381,6 +1392,45 @@ fn held_cursor_closure_takes_a_fingerprint_of_semantically_broken_definitions_an
                 put_view(s, "r", "t1", "SELECT a FROM t2");
             },
             bump_t1,
+        ),
+        (
+            "view base relation differs from body: a table only the body reads",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", "SELECT a FROM t2");
+            },
+            bump_t2,
+        ),
+        (
+            "matview dependency list differs from body: a table only the body reads",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_table(s, "t3");
+                mk_matview_with_body(
+                    s,
+                    "r",
+                    &["t1", "t3"],
+                    "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
+                );
+            },
+            bump_t2,
+        ),
+        (
+            "matview dependency list differs from body: a table only the list names",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_table(s, "t3");
+                mk_matview_with_body(
+                    s,
+                    "r",
+                    &["t1", "t3"],
+                    "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
+                );
+            },
+            bump_t3,
         ),
         (
             "matview dependency list differs from body",
@@ -1657,4 +1707,34 @@ fn held_cursor_closure_detects_a_base_removed_after_declaration() {
         mk_table(&s, "t1");
         assert_ne!(after, held(&s, &[root]).expect("recreated"), "{root}");
     }
+}
+
+/// 参照先を `DROP` してから同じキー・同じ定義で作り直すと、格納バイト列は同じでも、作成時に払い出す新しい版の差で
+/// 指紋が食い違う（Issue #3581。表・ビュー・matview の各種別。ADR D4 の作成ごとの識別子の役割を版が受け持つ）。
+#[test]
+fn fingerprint_detects_drop_and_recreate_with_the_same_definition() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    let (_g, s) = open("priv-fp-recreate");
+    let fp = |s: &Storage, root: &str| {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &[root.to_string()]).expect("fp")
+    };
+    mk_table(&s, "t1");
+    s.create_view("v", "t1", "SELECT a FROM t1").expect("view");
+    mk_matview(&s, "m", &["t1"]);
+    let (fv, fm, ft) = (fp(&s, "v"), fp(&s, "m"), fp(&s, "t1"));
+    s.drop_view("v").expect("drop view");
+    s.create_view("v", "t1", "SELECT a FROM t1")
+        .expect("recreate view");
+    assert_ne!(fv, fp(&s, "v"), "view");
+    s.drop_materialized_view("m").expect("drop matview");
+    mk_matview(&s, "m", &["t1"]);
+    assert_ne!(fm, fp(&s, "m"), "matview");
+    // 表は依存するビュー・matview があると DROP できないため、先に取り除く。
+    s.drop_view("v").expect("drop view");
+    s.drop_materialized_view("m").expect("drop matview");
+    s.drop_table("t1").expect("drop table");
+    mk_table(&s, "t1");
+    assert_ne!(ft, fp(&s, "t1"), "table");
 }

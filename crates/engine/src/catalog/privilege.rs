@@ -1163,7 +1163,8 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
     roots: &[String],
 ) -> Result<Vec<RelationFingerprintEntry>> {
     // HeldCursor の閉包で matview の基底表まで届かせる。表は格納バイト列（`TableSchema`）として閉包の段階で
-    // バイト予算に課金済みで、欠落・循環の拒否もここで効く（Issue #3574）。
+    // バイト予算に課金済み（Issue #3574）。依存先の欠落は拒否せず `RelationIdentity::Missing` として指紋に含め、宣言後の
+    // 欠落は `Missing` への変化の照合で検知する。循環は閉包の取得時に `CorruptSchema` で拒否する。
     let identities = held_cursor_definition_identity_in_txn(src, roots)?;
     // 閉包が保持したビュー・matview・表の定義ぶんを先に課金し、版と同じ予算を共有する。
     let mut total_bytes = identities

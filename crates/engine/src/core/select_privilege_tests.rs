@@ -968,12 +968,13 @@ fn latest_catalog_statements_check_acl_on_the_latest_catalog_in_a_transaction() 
     );
     assert_eq!(code(explain), "42501");
 }
-/// SQL の DDL で作った入れ子の matview について、`WITH HOLD` カーソル用の定義の指紋（Issue #3574）を取る。
-fn held_identity(f: &Fx, root: &str) -> Vec<(String, crate::catalog::privilege::RelationIdentity)> {
+/// SQL の DDL で作った入れ子の matview について、`WITH HOLD` カーソルの照合に使う指紋
+/// （`relation_definition_fingerprint_in_txn`。Issue #3574・#3581）を取る。
+fn held_identity(f: &Fx, root: &str) -> Vec<crate::catalog::privilege::RelationFingerprintEntry> {
     use redb::ReadableDatabase;
     let rt = f.core.storage_for_test().db().begin_read().expect("read");
-    crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &[root.to_string()])
-        .expect("held identity")
+    crate::catalog::privilege::relation_definition_fingerprint_in_txn(&rt, &[root.to_string()])
+        .expect("fingerprint")
 }
 
 /// SQL 経路の DDL で作った入れ子の matview でも、定義の指紋は基底表まで届く。基底表の `ALTER TABLE` で変わり、
@@ -999,7 +1000,7 @@ fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
     let before = held_identity(&f, "mv_out");
     for n in ["mv_out", "mv_in", "v_in", "ca"] {
         assert!(
-            before.iter().any(|(k, _)| k == n),
+            before.iter().any(|e| e.name == n),
             "{n} missing: {before:?}"
         );
     }
