@@ -1124,7 +1124,8 @@ fn remove_table_entry(s: &Storage, name: &str) {
 const LATERAL_BODY: &str = "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t";
 
 /// 閉包が `CorruptSchema` で拒否するのは、依存先の列挙ができない定義（復号・字句解析・構造検証に失敗する本文、
-/// 読めない定義、循環）だけ。意味の妥当性（実在・別名・列数など）は見ない（`held_cursor_definition_identity_in_txn` の契約）。
+/// 読めない定義、循環）と、LATERAL 保留の本文のうち実カタログの解決（`Resolved` の分類）に通らないもの（外側の `LIMIT` なし・
+/// 内側の表の欠落）。後者は宣言時には必ず解決できているため、解決不能は定義の変更で、カーソルの失効になる。
 #[test]
 fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_listed() {
     type Setup = fn(&Storage);
@@ -1207,6 +1208,64 @@ fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_lis
             |s| {
                 mk_table(s, "t1");
                 mk_matview_with_body(s, "r", &["t1"], "SELECT a + 1 FROM t1");
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body without an outer LIMIT (does not resolve)",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", LATERAL_BODY);
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body without an outer LIMIT behind a matview",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "v", "t1", LATERAL_BODY);
+                mk_matview(s, "r", &["v"]);
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body truncated inside the derived table",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY",
+                );
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body truncated behind a matview (never expanded at declaration)",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(
+                    s,
+                    "v",
+                    "t1",
+                    "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY",
+                );
+                mk_matview(s, "r", &["v"]);
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view whose inner table is gone",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+                remove_table_entry(s, "t2");
             },
             "invalid stored view body",
         ),
@@ -1543,25 +1602,6 @@ fn held_cursor_closure_takes_a_fingerprint_of_semantically_broken_definitions_an
             },
             bump_t1,
         ),
-        (
-            "lateral view body without an outer LIMIT",
-            |s| {
-                mk_table(s, "t1");
-                mk_table(s, "t2");
-                put_view(s, "r", "t1", LATERAL_BODY);
-            },
-            bump_t1,
-        ),
-        (
-            "lateral view body without an outer LIMIT behind a matview",
-            |s| {
-                mk_table(s, "t1");
-                mk_table(s, "t2");
-                put_view(s, "v", "t1", LATERAL_BODY);
-                mk_matview(s, "r", &["v"]);
-            },
-            bump_t1,
-        ),
     ];
     for (label, setup, change) in cases {
         let (_g, s) = open(&format!("priv-held-semantic-{}", label.replace(' ', "-")));
@@ -1873,9 +1913,10 @@ fn held_cursor_closure_treats_views_named_like_the_lateral_keyword_as_cycles() {
     mk_table(&s, "t1");
     mk_table(&s, "t2");
     put_view(&s, "lateral", "t1", &body("lateral"));
+    // 実カタログの解決（`Resolved` の分類）が自己参照を拒否するため、循環の検出より先に `CorruptSchema` になる。
     assert!(matches!(
         held(&s, &["lateral"]),
-        Err(CatalogError::CorruptSchema(m)) if m.contains("cyclic")
+        Err(CatalogError::CorruptSchema(_))
     ));
     let (_g2, s2) = open("priv-held-lateral-mutual");
     mk_table(&s2, "t1");
@@ -1884,6 +1925,6 @@ fn held_cursor_closure_treats_views_named_like_the_lateral_keyword_as_cycles() {
     put_view(&s2, "Lateral", "t1", &body("lateral"));
     assert!(matches!(
         held(&s2, &["lateral"]),
-        Err(CatalogError::CorruptSchema(m)) if m.contains("cyclic")
+        Err(CatalogError::CorruptSchema(_))
     ));
 }

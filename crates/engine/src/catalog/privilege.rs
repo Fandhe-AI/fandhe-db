@@ -953,7 +953,9 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 ///
 /// 契約: 閉包は「依存先の列挙に必要な検査」だけを行う。定義の復号・本文の字句解析と参照名の抽出・件数とバイトの
 /// 上限・重複の打ち切り・循環で、読めない・形が不正な定義は `Err(CorruptSchema)`、上限超過は
-/// `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。カタログには依存しない。依存先の実在・別名・列数・
+/// `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。カタログには依存しない（例外: 構造検証が LATERAL の保留を返す通常ビュー本文は、
+/// 依存先を確定するため、同じ読み取り源越しの実カタログ照会で作成時と同じ `Resolved` の分類に通す。解決できない本文は
+/// `Err(CorruptSchema)` で、宣言時には必ず解決できているため定義の変更によるカーソルの失効になる）。依存先の実在・別名・列数・
 /// `CHECK OPTION`・表定義の復号可否など定義の意味の妥当性は見ない（`Missing` は材料に入れる）。見逃しが出ないのは、
 /// 材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
 /// スナップショットで確かめ、matview の下のビュー本文は DECLARE で評価されない。保存済み定義の意味的な破損の検出は
@@ -1012,10 +1014,11 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
                 // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
-                let mut deps =
-                    crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
-                        CatalogError::CorruptSchema("invalid stored view body".to_string())
-                    })?;
+                let mut deps = crate::sql::allowlist::stored_view_body_relations(
+                    &tokens,
+                    &super::ViewWriteSnapshot::over(src),
+                )
+                .map_err(|_| CatalogError::CorruptSchema("invalid stored view body".to_string()))?;
                 deps.push(def.base_relation.clone());
                 deps.sort();
                 deps.dedup();
