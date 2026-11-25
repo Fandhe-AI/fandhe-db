@@ -2246,6 +2246,8 @@ fn unique_index_names_for_table_in_txn(
                 "index catalog exceeds {MAX_INDEX_COUNT} entries"
             )));
         }
+        // Issue #3552: 制約 DDL だけが呼ぶ全索引宣言の走査のため、文の期限・切断検出を確認する。
+        crate::interrupt::check_reason_at("catalog_scan_9").map_err(CatalogError::Interrupted)?;
         let (key, value) = entry?;
         let def = decode_index_def(key.value(), value.value())?;
         if def.unique && def.table == table {
@@ -2831,6 +2833,8 @@ fn rename_index_def_columns_in_txn(
                 ))
                 .into());
             }
+            crate::interrupt::check_reason_at("catalog_scan_7")
+                .map_err(CatalogError::Interrupted)?;
             let (key, value) = entry.map_err(CatalogError::from)?;
             let name = key.value().to_string();
             let mut def = decode_index_def(&name, value.value())?;
@@ -2992,7 +2996,7 @@ fn rename_table_key_in_txn(
     // 標準形の関数本体が表を名前で保存しているため、改名は追随が入るまで拒否する（`2BP01`。Issue #2219）。
     reject_relation_with_function_dependents_in_txn(write_txn, table_name)?;
     // 暫定ガード（Issue #1663）: matview の参照元の改名は、追随が入るまで拒否する（別 Issue で追跡。Issue #1667 でも対象外）。
-    if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
+    if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?.is_empty() {
         return Err(CatalogError::DependentViewsExist(table_name.to_string()).into());
     }
     // 以降は全テナント・全定義にまたがる付け替えが続く。段の境目（粗い確認点）では間引きなしの即時確認を
@@ -3006,7 +3010,7 @@ fn rename_table_key_in_txn(
     // 他表から参照される FK の付け替え（Issue #1624）。自表のカタログを書き換える前に、
     // `CATALOG_TABLE` のハンドルを解放した状態で列挙する（`referencing_foreign_keys_in_txn`
     // の契約）。自己参照は自表の書き換えで済むため除外し、同じ子は 1 回だけ書く。
-    let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
+    let referencing = referencing_foreign_keys_with(write_txn, table_name, true)?;
     let mut seen_children: std::collections::BTreeSet<String> = Default::default();
     for (child, _) in referencing {
         if child.name == table_name || !seen_children.insert(child.name.clone()) {
@@ -3153,7 +3157,7 @@ fn rename_table_key_in_txn(
     })?;
     // 成功を返す前の最後の確認点。以降の記録（`note_ddl`・世代 bump）は savepoint で戻らないため、
     // 確認はここまでに終える。
-    crate::interrupt::check_now_reason_at("rename_final").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_final").map_err(CatalogError::Interrupted)?;
     for name in &ddl_notes {
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(write_txn, name);
@@ -10429,6 +10433,8 @@ fn rebuild_expression_indexes_after_type_change_in_txn(
                 ))
                 .into());
             }
+            crate::interrupt::check_reason_at("catalog_scan_8")
+                .map_err(CatalogError::Interrupted)?;
             let (key, value) = entry.map_err(CatalogError::from)?;
             let name = key.value().to_string();
             let mut def = decode_index_def(&name, value.value())?;
@@ -14927,7 +14933,9 @@ impl Storage {
         Self::prevalidate_rename_column(table_name, old_name, new_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。表が無ければ空で、従来どおり `TableNotFound` へ進む）。
-        if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
+        if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?
+            .is_empty()
+        {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "renaming a column of a table used by a materialized view is not supported"
                     .to_string(),
@@ -15033,7 +15041,7 @@ impl Storage {
         // 親側 FK: `table` を参照する他テーブル（自己参照は自表の書き換えで済む）の
         // `parent_columns` を追随させる。CATALOG_TABLE のハンドルを解放した状態で呼ぶ
         // （`referencing_foreign_keys_in_txn` の契約）。
-        let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
+        let referencing = referencing_foreign_keys_with(write_txn, table_name, true)?;
         let mut seen_children: std::collections::BTreeSet<String> = Default::default();
         let mut child_notes: Vec<String> = Vec::new();
         for (child, _) in referencing {
@@ -15106,8 +15114,7 @@ impl Storage {
             })
         })?;
         // 成功を返す前の最後の確認点。以降の `note_ddl` は savepoint で戻らないため、確認はここまでに終える。
-        crate::interrupt::check_now_reason_at("rename_column_final")
-            .map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_at("rename_column_final").map_err(CatalogError::Interrupted)?;
         for name in &view_notes {
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
             crate::storage::commit_log::note_ddl(write_txn, name);
@@ -16423,19 +16430,21 @@ impl Storage {
             // 親表それぞれの stale 索引（他の DROP で登録簿に残ったまま以後
             // 同期されなくなった索引）を、まだ新 FK を含まない現在のカタログ
             // から求めた「本当に必要な索引名」で刈り込む。
-            let required_child = required_key_index_names_in_txn(write_txn, table_name)?;
-            crate::key_index::prune_unneeded_indexes_in_txn(
+            let required_child = required_key_index_names_with(write_txn, table_name, true)?;
+            crate::key_index::prune_unneeded_indexes_with(
                 write_txn,
                 table_name,
                 &required_child,
+                true,
             )?;
             if parent_table_name != table_name {
                 let required_parent =
-                    required_key_index_names_in_txn(write_txn, &parent_table_name)?;
-                crate::key_index::prune_unneeded_indexes_in_txn(
+                    required_key_index_names_with(write_txn, &parent_table_name, true)?;
+                crate::key_index::prune_unneeded_indexes_with(
                     write_txn,
                     &parent_table_name,
                     &required_parent,
+                    true,
                 )?;
             }
 
@@ -16540,7 +16549,7 @@ impl Storage {
 
                 // FK 依存検査（自己参照を含む）: `parent_columns` の集合が削除対象の
                 // 列集合と一致する宣言が 1 件でもあれば拒否する。
-                let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
+                let referencing = referencing_foreign_keys_with(write_txn, table_name, true)?;
                 let target_set: std::collections::HashSet<&str> =
                     target_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
@@ -16585,7 +16594,7 @@ impl Storage {
                 // FK 依存検査（自己参照を含む）: `parent_columns` の集合が PK の列集合と
                 // 一致する宣言があれば拒否する（同じ集合を UNIQUE が覆っていても救済
                 // しない。UNIQUE 削除時と対称の fail-closed）。
-                let referencing = referencing_foreign_keys_in_txn(write_txn, table_name)?;
+                let referencing = referencing_foreign_keys_with(write_txn, table_name, true)?;
                 let pk_set: std::collections::HashSet<&str> =
                     pk_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
@@ -16632,15 +16641,16 @@ impl Storage {
         // 他の FOREIGN KEY の子側索引まで巻き添えで削除する fail-open になる。
         // Cursor codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6muWhg`）。
         // FOREIGN KEY 削除時は削除した FK の参照先（親）表側も同様に対象にする。
-        let required_self = required_key_index_names_in_txn(write_txn, table_name)?;
-        crate::key_index::prune_unneeded_indexes_in_txn(write_txn, table_name, &required_self)?;
+        let required_self = required_key_index_names_with(write_txn, table_name, true)?;
+        crate::key_index::prune_unneeded_indexes_with(write_txn, table_name, &required_self, true)?;
         if let Some(parent_table) = &dropped_fk_parent_table {
             if parent_table != table_name {
-                let required_parent = required_key_index_names_in_txn(write_txn, parent_table)?;
-                crate::key_index::prune_unneeded_indexes_in_txn(
+                let required_parent = required_key_index_names_with(write_txn, parent_table, true)?;
+                crate::key_index::prune_unneeded_indexes_with(
                     write_txn,
                     parent_table,
                     &required_parent,
+                    true,
                 )?;
             }
         }
@@ -16961,7 +16971,9 @@ impl Storage {
         Self::validate_alter_column_target(table_name, column_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。文言はビューの既存拒否と揃える）。
-        if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?.is_empty() {
+        if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?
+            .is_empty()
+        {
             return Err(AlterCheckError::Sql(SqlSurfaceError::FeatureNotSupported {
                 detail: "cannot alter type of a column used by a view or rule".to_string(),
             }));
@@ -17220,8 +17232,7 @@ impl Storage {
         }
         // 成功を返す前の最後の確認点。呼び出し元（共有 txn の `alter_table_in_shared_txn`）の `note_ddl`・
         // 世代 bump は savepoint で戻らないため、確認はこの関数の中で終える（Issue #3552）。
-        crate::interrupt::check_now_reason_at("alter_type_final")
-            .map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_at("alter_type_final").map_err(CatalogError::Interrupted)?;
         Ok(())
     }
 
@@ -20194,6 +20205,16 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
     parent_table: &str,
 ) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    referencing_foreign_keys_with(write_txn, parent_table, false)
+}
+
+/// [`referencing_foreign_keys_in_txn`] の本体。`interruptible` が真なら全表カタログの走査と候補のデコードで
+/// 文の期限・切断検出を確認する（Issue #3552。表改名・列改名だけが真で呼ぶ。DML・COMMIT 時の呼び出しは偽）。
+pub(crate) fn referencing_foreign_keys_with(
+    write_txn: &redb::WriteTransaction,
+    parent_table: &str,
+    interruptible: bool,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
     // FK を持ちうる全版の接頭辞（[`FK_BEARING_FORMAT_VERSIONS`]）を候補にする。
     // 新しい FK 保持版（v12 等）を追加した際にここを見落とすと、`DROP TABLE` の
     // `2BP01` 判定・参照先側の書き込み検査（`constraint::enforce_referencing_rows_in_txn`）
@@ -20210,6 +20231,10 @@ pub(crate) fn referencing_foreign_keys_in_txn(
         };
         let mut candidates = Vec::new();
         for entry in table.iter()? {
+            if interruptible {
+                crate::interrupt::check_reason_at("fk_enum_1")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             let (key, value) = entry?;
             if !prefixes.iter().any(|p| value.value().starts_with(p)) {
                 continue;
@@ -20225,6 +20250,9 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     };
     let mut referencing = Vec::new();
     for (name, bytes) in candidates {
+        if interruptible {
+            crate::interrupt::check_reason_at("fk_enum_2").map_err(CatalogError::Interrupted)?;
+        }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
         let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
         for fk in &schema.foreign_keys {
@@ -20286,11 +20314,21 @@ pub(crate) fn required_key_index_names_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<std::collections::BTreeSet<String>> {
+    required_key_index_names_with(write_txn, table, false)
+}
+
+/// [`required_key_index_names_in_txn`] の本体。`interruptible` が真なら参照元 FK の全表走査で文の期限・切断検出を
+/// 確認する（Issue #3552。制約の追加・削除が真で呼ぶ）。
+pub(crate) fn required_key_index_names_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<std::collections::BTreeSet<String>> {
     // 親側索引: 疑似列 `id` を参照する FK は `table` 自身の索引を使わないため除外する。
     // 採番方式の親の `id` は宣言した普通の列で、子の存在検査が `k:id` 索引を使うため
     // 除外しない（Issue #3179）。
     let own_schema = require_table_schema_write_any_identity(write_txn, table)?;
-    let referencing = referencing_foreign_keys_in_txn(write_txn, table)?;
+    let referencing = referencing_foreign_keys_with(write_txn, table, interruptible)?;
     let mut names: std::collections::BTreeSet<String> = referencing
         .iter()
         .filter(|(_, fk)| !fk.references_parent_pseudo_id(&own_schema))

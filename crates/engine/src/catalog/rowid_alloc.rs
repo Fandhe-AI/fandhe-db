@@ -106,16 +106,33 @@ fn max_existing_rowid(
 /// `table` の全テナント分の採番状態を削除する（`DROP TABLE` と同一 txn。同名再作成が古い
 /// 状態を引き継ぐ fail-open を防ぐ）。状態表が未作成なら何もしない（表を作らない）。
 pub(crate) fn delete_table_in_txn(write_txn: &redb::WriteTransaction, table: &str) -> Result<()> {
+    delete_table_with(write_txn, table, false)
+}
+
+/// [`delete_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を確認する
+/// （Issue #3552。改名の掃除用。`DROP TABLE` など復旧・再生を含む呼び出し元は偽で従来どおり中断しない）。
+fn delete_table_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<()> {
     if !state_table_exists(write_txn)? {
         return Ok(());
     }
     let mut state = write_txn.open_table_logged(ROWID_STATE_TABLE)?;
     loop {
+        if interruptible {
+            crate::interrupt::check_reason_at("rowid_scan_1").map_err(CatalogError::Interrupted)?;
+        }
         let keys = collect_tenants(&state, table)?;
         if keys.is_empty() {
             return Ok(());
         }
         for tenant in &keys {
+            if interruptible {
+                crate::interrupt::check_reason_at("rowid_scan_2")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             state.remove((table, tenant.as_str()))?;
         }
     }
@@ -131,14 +148,17 @@ pub(crate) fn rename_table_in_txn(
     if !state_table_exists(write_txn)? {
         return Ok(());
     }
-    delete_table_in_txn(write_txn, new)?;
+    // 改名専用の経路のため、掃除・移送とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    delete_table_with(write_txn, new, true)?;
     let mut state = write_txn.open_table_logged(ROWID_STATE_TABLE)?;
     loop {
+        crate::interrupt::check_reason_at("rowid_scan_3").map_err(CatalogError::Interrupted)?;
         let keys = collect_tenants(&state, old)?;
         if keys.is_empty() {
             return Ok(());
         }
         for tenant in &keys {
+            crate::interrupt::check_reason_at("rowid_scan_4").map_err(CatalogError::Interrupted)?;
             let moved = state.remove((old, tenant.as_str()))?.map(|g| g.value());
             if let Some(v) = moved {
                 state.insert((new, tenant.as_str()), v)?;

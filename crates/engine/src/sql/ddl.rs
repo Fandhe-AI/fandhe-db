@@ -3138,11 +3138,15 @@ fn resolve_column_type(
             detail: "ALTER TABLE ADD COLUMN does not support SPARSEVEC columns yet".to_string(),
         });
     }
+    // ENUM 型の解決元。共有 write txn 上の型変更は write txn から引く（同じ Tx で作った型・DROP した型を
+    // 見誤らない。Issue #3552）。それ以外は確定済みカタログ。
+    let enum_exists_cache = std::cell::Cell::new(None);
+    let enum_source = match write_txn {
+        Some(txn) => EnumTypeSource::WriteTxn(txn, &enum_exists_cache),
+        None => EnumTypeSource::Committed(storage),
+    };
     if let Some(alias) = alias_spelling(ty) {
-        match write_txn {
-            Some(txn) => reject_alias_enum_collision_in_txn(txn, alias)?,
-            None => reject_alias_enum_collision(storage, alias)?,
-        }
+        reject_alias_enum_collision_with(enum_source, alias)?;
     }
     // 明示 `[N]` が起動時設定 `--max-array-elements`（Issue #1548）を超える宣言は
     // `42601`。`[]` 省略は設定値を既定の要素数にする。
@@ -3156,13 +3160,14 @@ fn resolve_column_type(
     }
     match to_static_column_type_with_array_default(ty, limits.max_array_elements())? {
         StaticColumnType::Resolved(t) => Ok(t),
-        StaticColumnType::EnumCandidate(name) => Ok(ColumnType::Enum(resolve_enum_type_in(
-            storage, write_txn, &name,
+        StaticColumnType::EnumCandidate(name) => Ok(ColumnType::Enum(resolve_enum_type_with(
+            enum_source,
+            &name,
         )?)),
         // 要素が ENUM の配列（Issue #1357）。型名の存在確認（未登録は 42601）の
         // うえで登録済みの語彙を持つ配列型を組み立てる。
         StaticColumnType::ArrayOfEnumCandidate(name, max_len, ndims) => {
-            let def = resolve_enum_type_in(storage, write_txn, &name)?;
+            let def = resolve_enum_type_with(enum_source, &name)?;
             let array = crate::catalog::ArrayType::new_enum(def, max_len)
                 .and_then(|a| a.with_ndims(ndims))
                 .map_err(|e| SqlSurfaceError::unsupported(format!("invalid array type: {e}")))?;
@@ -3186,6 +3191,7 @@ fn array_len_over_limit(max: u32, got: u32) -> SqlSurfaceError {
 /// 既に登録されている場合に `42601` で拒否する。エイリアス導入前は同綴りが ENUM 型名
 /// として解決されていたため、組み込み型へ黙って解決し直すと既存の参照意図と食い違う
 /// （fail-closed）。`CREATE TABLE`・`ADD COLUMN`・`ALTER COLUMN TYPE` が共有する。
+#[cfg(test)]
 pub(crate) fn reject_alias_enum_collision(
     storage: &Storage,
     alias: &str,
@@ -3207,47 +3213,7 @@ fn reject_alias_enum_collision_with(
     }
 }
 
-/// [`reject_alias_enum_collision`] の write txn 版（共有 Tx の `ALTER COLUMN TYPE`。Issue #3552）。
-/// 同じ Tx で `DROP TYPE` 済みの型とは衝突しない。
-fn reject_alias_enum_collision_in_txn(
-    write_txn: &redb::WriteTransaction,
-    alias: &str,
-) -> Result<(), SqlSurfaceError> {
-    match crate::catalog::get_enum_type_in_write_txn(write_txn, alias) {
-        Ok(_) => Err(SqlSurfaceError::UnsupportedSyntax {
-            detail: format!("type name {alias} collides with an existing enum type"),
-        }),
-        Err(CatalogError::TypeNotFound(_)) => Ok(()),
-        Err(other) => Err(map_add_column_error(other)),
-    }
-}
-
-/// [`resolve_enum_type`] の共有 write txn 対応版。`write_txn` が `Some` のときは確定済みカタログではなく
-/// その txn 上で解決する（同じ Tx で `CREATE TYPE` した型・`DROP TYPE` した型を正しく見る。Issue #3552）。
-fn resolve_enum_type_in(
-    storage: &Storage,
-    write_txn: Option<&redb::WriteTransaction>,
-    name: &str,
-) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, SqlSurfaceError> {
-    match write_txn {
-        None => resolve_enum_type(storage, name),
-        Some(txn) => crate::catalog::get_enum_type_in_write_txn(txn, name).map_err(|e| match e {
-            CatalogError::TypeNotFound(_) => SqlSurfaceError::UndefinedType {
-                name: name.to_string(),
-            },
-            other => map_add_column_error(other),
-        }),
-    }
-}
-
-fn resolve_enum_type(
-    storage: &Storage,
-    name: &str,
-) -> Result<std::sync::Arc<crate::catalog::EnumTypeDef>, SqlSurfaceError> {
-    resolve_enum_type_with(EnumTypeSource::Committed(storage), name)
-}
-
-/// [`resolve_enum_type`] の解決元指定版。
+/// ENUM 型名を `source` から解決する（未登録は `42704`）。
 fn resolve_enum_type_with(
     source: EnumTypeSource<'_>,
     name: &str,

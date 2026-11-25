@@ -263,6 +263,16 @@ fn registry_entries_for_table(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<Vec<(String, String)>, CatalogError> {
+    registry_entries_for_table_with(write_txn, table, false)
+}
+
+/// [`registry_entries_for_table`] の本体。`interruptible` が真なら全テナント分の登録簿の走査で文の期限・
+/// 切断検出を確認する（Issue #3552。制約 DDL・改名の索引掃除が真で呼ぶ）。
+fn registry_entries_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<Vec<(String, String)>, CatalogError> {
     let reg = match write_txn.open_table_logged(REGISTRY_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -274,6 +284,10 @@ fn registry_entries_for_table(
         .range::<(&str, &str, &str)>((start, std::ops::Bound::Unbounded))
         .map_err(CatalogError::from)?;
     for entry in &mut iter {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_5")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (k, _v) = entry?;
         let (entry_table, name, tenant) = k.value();
         if entry_table != table {
@@ -564,7 +578,7 @@ pub(crate) fn drop_indexes_for_table_with(
 ) -> Result<(), CatalogError> {
     // 登録簿はテナント単位（モジュール doc 参照）だが、fwd／rev の実テーブルは
     // `(table, name)` で共有するため、削除は一意な索引名ごとに 1 回で足りる。
-    let entries = registry_entries_for_table(write_txn, table)?;
+    let entries = registry_entries_for_table_with(write_txn, table, interruptible)?;
     if entries.is_empty() {
         return Ok(());
     }
@@ -622,7 +636,18 @@ pub(crate) fn prune_unneeded_indexes_in_txn(
     table: &str,
     required_names: &BTreeSet<String>,
 ) -> Result<(), CatalogError> {
-    let entries = registry_entries_for_table(write_txn, table)?;
+    prune_unneeded_indexes_with(write_txn, table, required_names, false)
+}
+
+/// [`prune_unneeded_indexes_in_txn`] の本体。`interruptible` が真なら登録簿の走査と全テナント分の削除ループで
+/// 文の期限・切断検出を確認する（Issue #3552。共有 Tx で新たに到達する制約の追加・削除が真で呼ぶ）。
+pub(crate) fn prune_unneeded_indexes_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    required_names: &BTreeSet<String>,
+    interruptible: bool,
+) -> Result<(), CatalogError> {
+    let entries = registry_entries_for_table_with(write_txn, table, interruptible)?;
     if entries.is_empty() {
         return Ok(());
     }
@@ -648,6 +673,10 @@ pub(crate) fn prune_unneeded_indexes_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_6")
+                .map_err(CatalogError::Interrupted)?;
+        }
         if stale_names.contains(name.as_str()) {
             reg.remove((table, name.as_str(), tenant.as_str()))?;
         }

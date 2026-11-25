@@ -111,7 +111,7 @@ fn rename_table_checkpoints_each_fire_and_leave_nothing() {
         &[
             "rename_views",
             // 間引き付きの確認は、スコープ内の最初の通過だけが時計を読む（以降は 1024 回に 1 回）。
-            "rename_children",
+            "fk_enum_1",
             "rename_index_defs",
             "rename_triggers",
             "rename_policies",
@@ -134,7 +134,7 @@ fn rename_column_checkpoints_each_fire_and_leave_nothing() {
         "rename-col-sites",
         true,
         &[
-            "rename_column_children",
+            "fk_enum_1",
             "rename_column_acl",
             "rename_column_sequences",
             "rename_column_final",
@@ -281,8 +281,11 @@ mod stride_sites {
                     "catalog_scan_1",
                     "catalog_scan_2",
                     "catalog_scan_6",
+                    "fk_enum_1",
+                    "fk_enum_2",
                     "key_index_scan_1",
                     "key_index_scan_2",
+                    "key_index_scan_5",
                     "ledger_scan_1",
                     "ledger_scan_2",
                     "ledger_scan_3",
@@ -294,9 +297,13 @@ mod stride_sites {
                     "policy_sweep_3",
                     "policy_sweep_4",
                     "rename_children",
+                    "rename_final",
                     "row_security_sweep_1",
                     "row_security_sweep_3",
                     "row_security_sweep_4",
+                    "rowid_scan_1",
+                    "rowid_scan_3",
+                    "rowid_scan_4",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
                     "trigger_sweep_1",
@@ -310,8 +317,12 @@ mod stride_sites {
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_5",
+                    "catalog_scan_7",
+                    "fk_enum_1",
+                    "fk_enum_2",
                     "policy_sweep_5",
                     "rename_column_children",
+                    "rename_column_final",
                     "sequence_owner_scan_1",
                 ],
             ),
@@ -321,23 +332,39 @@ mod stride_sites {
                     "acl_sweep_1",
                     "catalog_scan_3",
                     "catalog_scan_4",
+                    "catalog_scan_7",
+                    "fk_enum_1",
+                    "fk_enum_2",
                     "policy_sweep_5",
                     "rename_column_children",
+                    "rename_column_final",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
                 ],
             ),
             (
                 "ALTER TABLE u ALTER COLUMN body TYPE CHAR(3)",
-                &["column_rewrite_scan_2", "policy_sweep_5"],
+                &[
+                    "alter_type_final",
+                    "catalog_scan_8",
+                    "column_rewrite_scan_2",
+                    "policy_sweep_5",
+                ],
             ),
             (
                 "ALTER TABLE u ALTER COLUMN body TYPE VARCHAR(20) USING body::varchar",
-                &["column_rewrite_scan_1", "policy_sweep_5"],
+                &[
+                    "alter_type_final",
+                    "catalog_scan_8",
+                    "column_rewrite_scan_1",
+                    "policy_sweep_5",
+                ],
             ),
             (
                 "ALTER TABLE u ALTER COLUMN p TYPE BIGINT USING p + 0",
                 &[
+                    "alter_type_final",
+                    "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "constraint_scan_3",
                     "constraint_scan_5",
@@ -353,18 +380,26 @@ mod stride_sites {
             (
                 "ALTER TABLE w ADD FOREIGN KEY (b) REFERENCES t (body)",
                 &[
+                    "catalog_scan_9",
                     "constraint_scan_3",
                     "constraint_scan_4",
                     "constraint_scan_5",
                     "constraint_scan_6",
+                    "fk_enum_1",
+                    "fk_enum_2",
                     "key_index_scan_3",
+                    "key_index_scan_5",
                 ],
             ),
         ];
+        let mut mismatches = Vec::new();
         for (sql, expected) in cases {
             let (core, _g) = setup("stride-sites");
             let got = first_fired_sites(&core, sql);
-            assert_eq!(got, set(expected), "{sql}");
+            if got != set(expected) {
+                mismatches.push(format!("{sql}\n  got: {got:?}"));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }

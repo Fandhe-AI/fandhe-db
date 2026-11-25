@@ -350,6 +350,31 @@ impl RowCheck {
     }
 }
 
+/// 成功を返す直前の最終確認（Issue #3555）。間引きを通さず、期限と poll スタック（切断・キャンセル）を
+/// 即時に評価する。`CHECK_STRIDE` 間引きの [`check`] は直前の書き込み中に生じた期限切れ・切断を
+/// 見逃しうるため、MATERIALIZED VIEW の DDL 本体が最後のカタログ変更の後に呼ぶ（自動コミットでは
+/// この後の commit が確定になる）。抑止区間・再入の扱いは [`check`] と同一。
+pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+    check_due()
+}
+
+/// [`check_now`] の理由だけを返す版に確認点の名前を付けたもの（Issue #3552。`SqlSurfaceError` を持たない
+/// カタログ層の DDL 本体が、`note_ddl`・世代 bump より前の最終確認に使う）。判定は [`check_now`] と同一
+/// （期限と切断の両方を間引きなしで評価）。テストでは [`check_reason_at`] と同じく通過・発火を記録する。
+pub(crate) fn check_now_at(site: &'static str) -> Result<(), InterruptReason> {
+    #[cfg(test)]
+    let before = clock_reads();
+    let r = match check_now() {
+        Err(crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason }) => Err(reason),
+        _ => Ok(()),
+    };
+    #[cfg(test)]
+    record_site(site, before, r.is_err());
+    #[cfg(not(test))]
+    let _ = site;
+    r
+}
+
 /// [`RowCheck::tick`] の評価点。間引きを通さず即時に判定する。
 #[cold]
 #[inline(never)]
