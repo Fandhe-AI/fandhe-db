@@ -522,7 +522,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
 - engine: `CursorRegistry`（`hold`・宣言時のロール・id の払い出し元）、`SessionTransaction`（held 登録簿・id カウンタ・commit 成功時の
   移動・Tx 外の取得口・`CLOSE ALL`）、`core.rs`（Tx 外の `FETCH`／`MOVE`／`CLOSE` の分岐、`WITH HOLD` の `0A000` の撤去、
   ロールの照合、権限・定義・可視性の再検査、Describe）、`sql::privilege_gate`（記録した要求での再検査の入口）、
-  `catalog::privilege::relation_identity_closure_in_txn`（定義の照合の材料。指紋の入口は `relation_definition_fingerprint_in_txn` で、その閉包は `IdentityScope::HeldCursor` の `held_cursor_definition_identity_in_txn`）、
+  `catalog::privilege::relation_definition_fingerprint_in_txn`（定義の照合の入口。材料の閉包は `held_cursor_definition_identity_in_txn`〔`IdentityScope::HeldCursor`〕。portal の失効判定の `relation_identity_closure_in_txn` は変えない）、
   `catalog`（relation の作成ごとの識別子の採番・保存・削除。表・ビュー・matview の作成と `DROP` の各経路）、
   `EngineCore::execute_cursor_in_active_txn`（確定状態の経路を 1 つの読み取り Tx にまとめる）、
   `simple_query`・`extended_query`（応答を届けられない場合の持ち越しカーソルの閉鎖）

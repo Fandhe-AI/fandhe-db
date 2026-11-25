@@ -1187,3 +1187,28 @@ fn held_cursor_identity_stays_valid_after_ddl_that_reshapes_definitions() {
         }
     }
 }
+
+/// 表名 `lateral`（LATERAL の導入語と同じ綴り）を読むビューでも、指紋が取れて表まで届く（作成できる場合）。
+/// 作成できるかどうかは `eprintln` で確認できる（`--nocapture`）。
+#[test]
+fn held_cursor_identity_handles_a_table_named_lateral() {
+    let f = fx("selpriv-held-lateral-name");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| f.core.execute_sql_in_session(&ctx(A), &mut s, sql).is_ok();
+    let table = run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
+    let view = table && run("CREATE VIEW w_l AS SELECT n FROM \"lateral\"");
+    eprintln!("LATERAL_TABLE_CREATED={table} LATERAL_VIEW_CREATED={view}");
+    if view {
+        let keys = internal_keys_named(&f, "w_l");
+        assert_eq!(keys.len(), 1);
+        let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+            &{
+                use redb::ReadableDatabase;
+                f.core.storage_for_test().db().begin_read().expect("read")
+            },
+            &keys,
+        )
+        .expect("closure");
+        assert!(ids.iter().any(|(k, _)| k == "lateral"), "{ids:?}");
+    }
+}

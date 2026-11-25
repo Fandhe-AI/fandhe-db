@@ -1115,11 +1115,22 @@ pub(crate) struct RelationFingerprintEntry {
 }
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
+/// 復号できた定義の格納バイト列から `populated` のバイトだけを 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、
+/// 版は 1 つだけ（`decode_materialized_view_def` が未知の版を拒否する）。作成時の検証つきの再エンコードは通さない
+/// （重複した基底表名など、復号はできるが作成時検証には通らない保存値でも指紋を取るため）。
 /// 読めない定義は破損として `Err`（fail-closed）。
 fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut def = super::materialized::decode_materialized_view_def(name, bytes)?;
-    def.populated = false;
-    super::materialized::encode_materialized_view_def(&def)
+    super::materialized::decode_materialized_view_def(name, bytes)?;
+    let mut out = bytes.to_vec();
+    match out.get_mut(1) {
+        Some(populated) => *populated = 0,
+        None => {
+            return Err(CatalogError::CorruptSchema(
+                "invalid materialized view definition".to_string(),
+            ))
+        }
+    }
+    Ok(out)
 }
 
 /// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。

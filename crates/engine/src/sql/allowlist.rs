@@ -19852,8 +19852,16 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
     let mut out: Vec<String> = Vec::new();
     // 括弧の深さごとの (SELECT の範囲か, FROM 句の中か)。
     let mut scopes: Vec<(bool, bool)> = vec![(true, false)];
-    let take_name = |next: Option<&Token>, out: &mut Vec<String>| match next {
-        Some(Token::Ident(n) | Token::QuotedNull(n)) if !n.eq_ignore_ascii_case("LATERAL") => {
+    // `FROM`／`JOIN`／`,` の直後の名前を relation 候補に加える。除外するのは、導入語としての `LATERAL`（直後が `(` の
+    // 派生表）だけ。実表名 `lateral`（`FROM lateral x`・`FROM lateral`）や、`LATERAL 名前 (` の形で表名にも読める
+    // `lateral` は候補に残す。字句の段階では引用の有無が失われ、他の語（`only`・`table`・`values`・`unnest`・
+    // `generate_series` など予約語と実表名の二義）も区別しないため、余分な候補は許す方へ倒している。余分な候補は
+    // `Missing` として指紋の材料に入るだけで見逃しは出ない。誤検知は、宣言後に同名の表ができて不一致になる場合に限る。
+    let take_name = |at: usize, out: &mut Vec<String>| match tokens.get(at) {
+        Some(Token::Ident(n) | Token::QuotedNull(n))
+            if !(n.eq_ignore_ascii_case("LATERAL")
+                && matches!(tokens.get(at.saturating_add(1)), Some(Token::Punct('(')))) =>
+        {
             push_relation(out, n);
             Ok(())
         }
@@ -19884,7 +19892,7 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
                 if let Some(s) = scopes.last_mut() {
                     s.1 = true;
                 }
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => {
                 if let Some(s) = scopes.last_mut() {
@@ -19892,10 +19900,10 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
                 }
             }
             Token::Ident(w) if select_scope && w.eq_ignore_ascii_case("JOIN") => {
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Punct(',') if scopes.last() == Some(&(true, true)) => {
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Ident(w)
                 if ["GROUP", "HAVING", "OFFSET", "WINDOW"]
@@ -47428,6 +47436,38 @@ mod body_expr_policy_tests {
     fn classify(sql: &str, check: ViewBodyCheck) -> Result<ViewBodyKind, SqlSurfaceError> {
         let tokens = lexer::tokenize(sql).expect("tokenize");
         classify_view_body(&tokens, &StructuralOnlyLookup, check)
+    }
+
+    /// 保存済みの LATERAL 本文の参照先の字句走査は、導入語としての `LATERAL`（直後が `(`）だけを除外し、
+    /// 実表名 `lateral` は候補に残す（Issue #3574。余分な候補は `Missing` として材料に入るだけで見逃しは出ない）。
+    #[test]
+    fn lateral_body_relations_keeps_a_table_named_lateral() {
+        let rels = |sql: &str| {
+            let tokens = lexer::tokenize(sql).expect("tokenize");
+            lateral_body_relations(&tokens).expect("relations")
+        };
+        let has = |r: &[String], n: &str| r.iter().any(|x| x == n);
+        let r = rels(
+            "SELECT d.id FROM docs d, LATERAL (SELECT x FROM other x WHERE x.a = d.a LIMIT 1) t LIMIT 5",
+        );
+        assert!(
+            has(&r, "docs") && has(&r, "other") && !has(&r, "lateral"),
+            "{r:?}"
+        );
+        let r = rels("SELECT d.id FROM docs d JOIN LATERAL (SELECT x FROM other x LIMIT 1) t ON true LIMIT 5");
+        assert!(
+            has(&r, "docs") && has(&r, "other") && !has(&r, "lateral"),
+            "{r:?}"
+        );
+        for sql in [
+            "SELECT a FROM lateral x LIMIT 5",
+            "SELECT a FROM lateral LIMIT 5",
+            "SELECT a FROM docs d JOIN lateral l ON d.id = l.id LIMIT 5",
+            "SELECT a FROM docs d, lateral l LIMIT 5",
+            "SELECT a FROM \"lateral\" LIMIT 5",
+        ] {
+            assert!(has(&rels(sql), "lateral"), "{sql}");
+        }
     }
 
     #[test]

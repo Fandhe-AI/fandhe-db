@@ -1738,3 +1738,76 @@ fn fingerprint_detects_drop_and_recreate_with_the_same_definition() {
     mk_table(&s, "t1");
     assert_ne!(ft, fp(&s, "t1"), "table");
 }
+
+/// `populated` の正規化は、復号できた定義の格納バイト列から該当バイトだけを落とす。作成時の検証には通らない保存値
+/// （重複した基底表名・識別子でない別名）でも指紋が取れ、`populated` の差では変わらず、ほかの差では変わる。
+#[test]
+fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    // 正規化の結果は、`populated` を偽にした定義の作成時の符号化と一致する（格納形式の位置の前提を固定する）。
+    let mut def = MaterializedViewDef {
+        name: "m".to_string(),
+        base_relations: vec!["t1".to_string()],
+        body_sql: "SELECT a FROM t1".to_string(),
+        column_aliases: vec!["x".to_string()],
+        columns: vec![ColumnDef::new("x", ColumnType::Text, true)],
+        populated: true,
+    };
+    let on = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    def.populated = false;
+    let off = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    assert_ne!(on, off);
+    assert_eq!(
+        normalize_materialized_definition("m", &on).expect("normalize"),
+        off
+    );
+
+    let (_g, s) = open("priv-fp-populated");
+    mk_table(&s, "t1");
+    mk_table(&s, "tx");
+    mk_matview_shaped(&s, "r", &["t1", "tx"], "SELECT a FROM t1", &["zz"], &["a"]);
+    // 復号はできるが作成時の検証には通らない形へ書き換える（基底表名の重複・識別子でない別名）。
+    let mut bytes = {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        let t = redb::ReadTransaction::open_table(
+            &rt,
+            crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE,
+        )
+        .expect("table");
+        let v = t.get("r").expect("get").expect("row");
+        v.value().to_vec()
+    };
+    let replace = |b: &mut Vec<u8>, from: &[u8], to: &[u8]| {
+        let at = b
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("pattern present");
+        b[at..at + to.len()].copy_from_slice(to);
+    };
+    replace(&mut bytes, b"tx", b"t1");
+    replace(&mut bytes, b"zz", b"1 ");
+    let put = |s: &Storage, b: &[u8]| {
+        write(s, |t| {
+            let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+            m.insert("r", b)?;
+            Ok(())
+        })
+        .expect("put");
+    };
+    put(&s, &bytes);
+    let fp = |s: &Storage| {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["r".to_string()]).expect("fingerprint")
+    };
+    let before = fp(&s);
+    // `populated` だけを反転しても指紋は変わらない。
+    let mut flipped = bytes.clone();
+    flipped[1] ^= 1;
+    put(&s, &flipped);
+    assert_eq!(before, fp(&s));
+    // 本文が読む表の定義を変えれば変わる。
+    bump_t1(&s);
+    assert_ne!(before, fp(&s));
+}
