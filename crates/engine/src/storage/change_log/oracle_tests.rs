@@ -365,6 +365,162 @@ fn explicit_transactions_and_savepoints() {
     );
 }
 
+/// Issue #3622・#3624: `ROLLBACK TO` が変更ログの表イベント（`Dropped`）を savepoint 時点へ戻す。
+/// savepoint の前後・入れ子・同名・同じ savepoint への複数回の `ROLLBACK TO`・DROP 後の再作成を流し、
+/// 各 commit の実差分との突き合わせ（oracle）と再生結果の一致で、足跡の戻しすぎ（記録漏れ）が無いことを固定する。
+#[test]
+fn rollback_to_restores_table_events_to_the_savepoint_watermark() {
+    scenario(
+        "oracle-rollback-to-events",
+        "tenant-a",
+        &[
+            "CREATE TABLE a (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a (id, n) VALUES (1, 1), (2, 2)",
+            "INSERT INTO b (id, n) VALUES (1, 1)",
+            "INSERT INTO c (id, n) VALUES (1, 1)",
+            "INSERT INTO d (id, n) VALUES (1, 1)",
+            // writer 取得前の savepoint（Restorable）。取り消した DROP は記録に残らない。
+            "BEGIN",
+            "SAVEPOINT s0",
+            "DROP TABLE a",
+            "ROLLBACK TO s0",
+            "INSERT INTO b (id, n) VALUES (2, 2)",
+            "COMMIT",
+            // 書き込み後の savepoint（Imaged）。savepoint より前の DROP（c）は残り、後の DROP（a・b）は戻る。
+            // 同じ savepoint へ複数回 ROLLBACK TO し、同名の savepoint・入れ子・RELEASE を挟む。
+            // （DROP の後の INSERT は Tx 内で受理されないため、書き込みは最初の DROP より前に置く。）
+            "BEGIN",
+            "INSERT INTO a (id, n) VALUES (3, 3)",
+            "DROP TABLE c",
+            "SAVEPOINT s",
+            "DROP TABLE a",
+            "ROLLBACK TO s",
+            "DROP TABLE b",
+            "ROLLBACK TO s",
+            "SAVEPOINT s",
+            "DROP TABLE d",
+            "SAVEPOINT inner_sp",
+            "CREATE TABLE a2 (id BIGINT PRIMARY KEY)",
+            "ROLLBACK TO inner_sp",
+            "RELEASE SAVEPOINT inner_sp",
+            "ROLLBACK TO s",
+            "COMMIT",
+            // DROP 後の再作成を savepoint の前後に跨がせる（書き込みは DROP の前）。
+            "BEGIN",
+            "INSERT INTO a (id, n) VALUES (4, 4)",
+            "DROP TABLE b",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY, n INTEGER, extra TEXT)",
+            "SAVEPOINT r",
+            "DROP TABLE b",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY)",
+            "DROP TABLE d",
+            "ROLLBACK TO r",
+            "COMMIT",
+        ],
+    );
+}
+
+/// ペイロード上限（8 KiB）を表全体では超え、1 commit では超えない大きさの表 `big` と、小さい表 `small` を持つ
+/// 変更ログ有効な core を作る（Issue #3622・#3624 の再現用）。
+fn payload_cap_fixture(label: &str) -> (EngineCore, SessionState, CleanupGuard) {
+    use super::CaptureLimits;
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let mut storage = Storage::open(&path).expect("open");
+    storage
+        .enable_change_log_with(CaptureLimits {
+            max_payload_bytes: 8 * 1024,
+            ..CaptureLimits::default()
+        })
+        .expect("enable");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let c = ctx("tenant-a");
+    let mut exec = |sql: &str| {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    };
+    exec("CREATE TABLE big (id BIGINT PRIMARY KEY, body TEXT)");
+    exec("CREATE TABLE small (id BIGINT PRIMARY KEY, n INTEGER)");
+    let body = "x".repeat(400);
+    for chunk in 0..8 {
+        let rows: Vec<String> = (0..4)
+            .map(|i| format!("({}, '{body}')", chunk * 4 + i))
+            .collect();
+        exec(&format!(
+            "INSERT INTO big (id, body) VALUES {}",
+            rows.join(", ")
+        ));
+    }
+    (core, session, guard)
+}
+
+/// `steps` を 1 つの明示 Tx の入口で流す。すべて成功しなければならない。
+fn run_txn_steps(core: &EngineCore, session: &mut SessionState, steps: &[&str]) {
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    for sql in steps {
+        core.execute_sql_in_txn(&c, session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+}
+
+/// Issue #3622・#3624: 取り消した `DROP TABLE` の表が、COMMIT 時の全行記録の対象に残らない。大きな表を
+/// `DROP` して `ROLLBACK TO` した Tx が、無関係な小さい書き込みを commit できる（ペイロード上限を超えない）。
+/// 修正前は `Dropped` イベントが残り、表がペイロード上限を超えて COMMIT が拒否された。writer 取得前の savepoint。
+#[test]
+fn rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-payload-cap");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "INSERT INTO small (id, n) VALUES (1, 1)",
+            "COMMIT",
+        ],
+    );
+}
+
+/// 上と同じ。書き込み後の savepoint（差分の再適用を通る経路）と、同じ savepoint への複数回の `ROLLBACK TO`。
+#[test]
+fn rolled_back_drop_after_a_write_savepoint_does_not_exceed_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-payload-cap-imaged");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "INSERT INTO small (id, n) VALUES (2, 2)",
+            "SAVEPOINT s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "INSERT INTO small (id, n) VALUES (3, 3)",
+            "COMMIT",
+        ],
+    );
+}
+
+/// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
+#[test]
+fn kept_drop_still_commits_under_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-kept-drop-payload-cap");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &["BEGIN", "SAVEPOINT s", "DROP TABLE big", "COMMIT"],
+    );
+}
+
 #[test]
 fn temp_tables_do_not_leak_into_the_log() {
     scenario(

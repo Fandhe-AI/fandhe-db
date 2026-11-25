@@ -1465,6 +1465,20 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> CapturingTable<'_, K, V> {
     }
 }
 
+/// 現在の表イベントの個数。frame が無い（変更ログ無効・writer 未取得）なら 0。
+/// `SAVEPOINT` が `WriteMarks` へ控える水位（Issue #3624）。
+pub(crate) fn event_mark(write_txn: &redb::WriteTransaction) -> usize {
+    frame_for(write_txn).map_or(0, |f| f.lock().events.len())
+}
+
+/// `ROLLBACK TO` が呼ぶ。表イベントを `mark` 個まで切り詰め、取り消した DROP・rename の表が COMMIT 時に
+/// 全行記録の対象にならないようにする。積んだキーは上位集合でよいので戻さない。
+pub(crate) fn rollback_events_to(write_txn: &redb::WriteTransaction, mark: usize) {
+    if let Some(frame) = frame_for(write_txn) {
+        frame.lock().events.truncate(mark);
+    }
+}
+
 /// 表を削除する。`Dropped` イベントを積んでから redb へ委譲する（`write_txn.delete_table` の直呼びを置き換える）。
 pub(crate) fn delete_table(
     write_txn: &redb::WriteTransaction,
@@ -1922,6 +1936,37 @@ mod tests {
         assert!(rec.body.tables.iter().all(|t| t.name != "t_new"));
         assert!(!rec.body.dropped.contains(&"t_new".to_string()));
         assert!(rec.body.created.iter().all(|(n, _)| n != "t_new"));
+    }
+
+    /// Issue #3624: 表イベントの水位への切り詰め。`Renamed` の連鎖（a→b→c）と `Dropped` の混在で、
+    /// 水位より前のイベントが順序どおり残り、後のイベントだけが落ちる。水位以上の指定は何も落とさない。
+    #[test]
+    fn rollback_events_to_keeps_events_before_the_mark_in_order() {
+        let (_g, storage) = enabled("change-log-event-mark");
+        let txn = storage.begin_write_txn().expect("txn");
+        {
+            let mut t = CapturingTable::open(&txn, USERS).expect("open");
+            t.insert("a", b"1".as_slice()).expect("insert");
+        }
+        assert_eq!(event_mark(&txn), 0);
+        rename_table(&txn, USERS, RENAMED).expect("rename a->b");
+        let mark = event_mark(&txn);
+        assert_eq!(mark, 1);
+        rename_table(&txn, RENAMED, OTHER).expect("rename b->c");
+        delete_table(&txn, OTHER).expect("drop c");
+        assert_eq!(event_mark(&txn), 3);
+        rollback_events_to(&txn, 99);
+        assert_eq!(event_mark(&txn), 3);
+        rollback_events_to(&txn, mark);
+        let events = frame_for(&txn).expect("frame").lock().events.clone();
+        assert_eq!(
+            events,
+            vec![TableEvent::Renamed {
+                from: USERS.name().into(),
+                to: RENAMED.name().into()
+            }]
+        );
+        txn.abort().expect("abort");
     }
 
     #[test]

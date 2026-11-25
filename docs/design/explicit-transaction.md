@@ -803,7 +803,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `ROLLBACK TO` でだけ取り消せる（差分は redb の実内容から取るため部分的な書き込みも時点へ戻る）。savepoint が無ければ
   従来どおり復帰不可。`XX000`・`40001`・上限超過は従来どおり復帰不可
 - PL/pgSQL・`DO` の内部 savepoint: DDL 後は `pl_rollback_to` が `0A000`（設計 D6。対応しない）
-- 戻さないもの: commit 記録の足跡（`note_ddl`。余分に残るだけで偽陰性を生まない。#1945 節と同じ）、採番状態
+- 戻さないもの: commit 記録の足跡の行（#3622 で DDL 印と変更ログの表イベントは戻すようにした。末尾の節）、採番状態
   （非トランザクショナル）。`function_scopes` は暗黙 Tx 専用で savepoint と交わらないが、明示 Tx の関数 DDL を入れる
   #3316 で同じ水位方式へ含める必要がある（申し送り。#3316 の判断: 戻さなくても余分な世代 bump になるだけで安全。
   「#3316 の実装記録」の S8）
@@ -1347,8 +1347,8 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   残らない。遅延 FK の走査範囲は実際の書き込みに一致する。
 - 戻さないもの: 採番状態（`SequenceAllocator`・`currval`／`lastval`）は PostgreSQL と同じく非
   トランザクショナルで、全体 `ROLLBACK` と同じ扱い。commit 記録の足跡（`commit_log::Frame`）は、巻き戻した行の
-  足跡が残り他の明示 Tx が余分に `40001` を受けうるが安全側（偽陰性は生まない）で、frame の保存・復元には
-  `storage::commit_log` 側の経路が要るため本 Issue の対象外。
+  足跡が残り他の明示 Tx が余分に `40001` を受けうるが安全側（偽陰性は生まない）で、行の足跡は今も戻さない
+  （DDL 印と変更ログの表イベントは #3622 で戻す。末尾の節）。
 - テスト: `crates/engine/tests/sql_t40_up/sql69_savepoint_write_marks.rs`、単体は
   `sql::savepoint`・`sql::transaction`。
 
@@ -1637,3 +1637,35 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **残した `0A000`**: `UPDATE ... FROM`・`DELETE ... USING`（独自の read txn を開く）・`MERGE`・データ変更 CTE・ビュー経由の更新は #3533、DROP の後は #3549。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
 - **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。
+
+### #3622 の実装記録（`ROLLBACK TO` と commit 記録の足跡の巻き戻し。#3623・#3624・#3625・#3626。SQL-69・SQL-80 ポインタ）
+
+- **問題**: `ROLLBACK TO` は redb の状態と `WriteMarks` だけを戻し、commit 記録の足跡を戻さなかった。
+  (1) 変更ログの表イベント（`Dropped`・`Renamed`）が残り、COMMIT 時にその表が全行記録の対象になる。大きな表を DROP して
+  取り消した Tx が、無関係な小さい書き込みの COMMIT でペイロード上限（`CommitFootprintUnrecordable`）に当たる。
+  (2) `commit_log::note_ddl` の印が残り、取り消した DDL が `CommitSession::prepare` の記録に載り、並行する Tx が誤って `40001` になる
+- **水位**: `WriteMarks` に `change_log_events`（表イベントの個数）と `commit_log_ddl_marks`（DDL 印が新しく立った順の列の長さ）を足し、
+  `SAVEPOINT` 時点で控える。writer が未取得なら frame が無いので 0（後から取得された writer の足跡は全部 savepoint より後）。
+  DDL 印は単調に立つだけの集合なので、集合の複製ではなく「false から true に変わった表の列」の長さを水位にする。
+  同じ表に savepoint の前後で印がある場合、後の `note_ddl` は列に積まれず（すでに true）、切り詰めても前の印は残る
+- **戻す位置**: `restore_at`（利用者の `ROLLBACK TO`・失敗からの復帰・PL/pgSQL の内部 savepoint の共通の本体）の、redb の復元・差分の
+  再適用・世代の突き合わせがすべて成功した後。差分の再適用（`table_image::apply`）は `delete_table_logged` で `Dropped` を積み直すので、
+  再適用の後に水位へ切り詰めて二重に積まない。再適用が積み直す表は savepoint より前に DROP 済みで、そのイベントは水位より前に残っている
+- **戻す対象**: 変更ログの表イベント、commit 記録の DDL 印
+- **戻さない対象**: 変更ログの書いたキー（上位集合でよい。表が最終に無ければ読まれず、在れば現在値を読む。同じ物理名が Tx 内で別の型の組になる経路は無い。
+  物理名は接頭辞ごとの型付き定義で生成され、キー型が接頭辞に固定されるため、イベントを戻した後の現在値の読み取りで型が食い違わない）、commit 記録の行の足跡
+  （余分に残るだけで偽陰性を生まない。表の結線も残すので、書き込み表の結線漏れの拒否は起きない。足跡の空の要素が残る状態は `note_table` が作る状態と同じ）、`overflow`（一度立てば維持。
+  拒否側）、採番状態
+- **fail-closed**: 安全性の根拠は、復元後の redb の状態が savepoint 時点の状態に等しく（世代の突き合わせで確認済み）、その状態を作った
+  DROP・rename のイベントと DDL 印がすべて水位より前にあること。水位は復元が成立した後にしか適用しない。変更ログ側の検査
+  （`verify_footprint`。基底に在って最終に無い表のイベント欠落・世代カウンタ表のキー欠落・行数の変化がキー数を超える書き込みを拒否）は
+  補助で、同名の DROP と再作成のようにイベントの欠落を検出できない場合もあるため、検査には頼らない。変更ログのオラクル試験
+  （`storage/change_log/oracle_tests.rs`。`cfg(test)` で常時有効）が各 commit の記録を実差分と突き合わせ、再生結果を最終状態と照合する
+- **`note_ddl` の遅延との関係**: #3597 は `note_ddl` を最後の中断確認の後に積む（積んだ後に拒否・中断されても印を残さない）。
+  本記録の水位は積まれた印の個数なので、積む位置が後ろへ動いても成り立つ。印を積んだ後に `ROLLBACK TO` で取り消した印は列から外れ、
+  積む前に中断された文は列に現れない。どちらの経路でも「savepoint の時点より後に立った印だけが外れる」
+- **世代**: 表世代・グローバル世代の bump は redb の復元と世代の突き合わせで戻るため、本件は触れない
+- **テスト**: `rollback_to_restores_table_events_to_the_savepoint_watermark`・
+  `rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap`（`change_log/oracle_tests.rs`）、
+  `rolled_back_ddl_is_not_a_conflict_for_a_concurrent_transaction`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
+  （`sql80_txn_ddl_savepoint.rs`）、`Renamed` の単体（`change_log.rs`）
