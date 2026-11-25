@@ -718,6 +718,7 @@ fn variable_column_conflict_is_not_skipped_after_being_caught() {
 /// 短絡で実行されない副問い合わせでも、権限の無い主体は衝突・定数オペランドの位置・短絡の有無によらず
 /// 同じ応答（`42501`）になり、権限のある主体は衝突を `42702` で知る（Issue #3546・PR 指摘）。
 #[test]
+// intentional: docs/design/privilege-check-paths.md
 fn short_circuited_subquery_is_gated_before_the_conflict_is_decided() {
     let (core, _guard) = new_core("sql80-conflict-shortcircuit");
     let mut owner = conflict_world(&core);
@@ -801,6 +802,7 @@ fn bound_role_can_dml_a_table_created_in_the_same_txn() {
 /// DDL 済みの Tx の UPDATE・DELETE からルーチン（PL/pgSQL 関数）を呼ぶ文は、確定済みカタログの旧定義を
 /// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3533 の追跡）。
 #[test]
+// tracked: #3533
 fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql80-fn-after-ddl");
     let c = ctx("alice");

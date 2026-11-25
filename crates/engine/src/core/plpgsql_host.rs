@@ -235,8 +235,8 @@ pub(super) struct CorePlHost<'a, 'e> {
     pub(super) session: &'a mut SessionState,
     pub(super) txn: HostTxn<'a, 'e>,
     pub(super) opts: PlCallOptions,
-    /// `42702` の検査済みの文・式（種別（式 0・埋め込み SQL 1）とアドレスをキーにする。本体の AST は起動の間不変で、ループで検査を
-    /// 繰り返さない）。値は読み出さないので、アドレスの再利用で誤って参照されることはない。
+    /// `42702` の衝突判定のキャッシュ（種別（式 0・埋め込み SQL 1）とアドレスをキーにし、値は衝突の有無。本体の AST は
+    /// 起動の間不変で、ループで判定を繰り返さない。判定できなかった結果は覚えない）。
     conflict_checked: HashMap<(u8, usize), bool>,
     /// 実行中の文（`eval_value`・`eval_cond`・`exec_sql`）が変数と列の衝突を持つか。`run_tokens` と
     /// `run_tokens_trigger` が、埋め込み SQL と同じ解析ゲートを通った後・実行の前に `42702` へ変える。
@@ -1114,8 +1114,7 @@ impl CorePlHost<'_, '_> {
         if let Some(v) = bare_literal(expr) {
             return Ok(v);
         }
-        let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs, Some(env))?;
+        // 条件式は `eval_cond` が衝突検査と事前ゲートを行う（ここで先に行うと二重に走る）。
         if expr.cond {
             let c = self.eval_cond(expr, env, _budget)?;
             return Ok(match c {
@@ -1123,6 +1122,8 @@ impl CorePlHost<'_, '_> {
                 None => PlScalar::null(ColumnType::Boolean),
             });
         }
+        let key = (0u8, std::ptr::from_ref(expr) as usize);
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, Some(env))?;
         let toks = subst::substitute(
             &expr.tokens,
             &expr.var_refs,
