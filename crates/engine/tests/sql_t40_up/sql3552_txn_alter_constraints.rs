@@ -183,6 +183,85 @@ fn add_unique_commit_enforces_and_rollback_leaves_nothing() {
     );
 }
 
+/// 同じ Tx の中で、追加した UNIQUE・PRIMARY KEY・CHECK・FOREIGN KEY が後続の INSERT に効く（共有 write txn の
+/// 後続文が変更前のスキーマで検証しない）。違反する INSERT は該当の SQLSTATE で失敗し、Tx は `Failed` になるため、
+/// 各ケースの前に SAVEPOINT を置き、`ROLLBACK TO` で復帰して次のケースへ進む。
+#[test]
+fn constraints_added_in_the_same_txn_apply_to_following_inserts() {
+    let (core, _g) = new_core("sql3552-same-txn");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, code TEXT, k BIGINT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO u (id, code, k) VALUES (1, 'x', 10) USING OPERATION_ID 'u-1'",
+    );
+    auto(&core, "alice", "CREATE TABLE np (k BIGINT, b TEXT)");
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO np (k, b) VALUES (1, 'a') USING OPERATION_ID 'np-1'",
+    );
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE w (id BIGINT PRIMARY KEY, p BIGINT)",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    for (ddl, bad_insert, code) in [
+        (
+            "ALTER TABLE u ADD CONSTRAINT u_code_u UNIQUE (code)",
+            "INSERT INTO u (id, code, k) VALUES (2, 'x', 11) USING OPERATION_ID 'u-2'",
+            "23505",
+        ),
+        (
+            "ALTER TABLE np ADD PRIMARY KEY (k)",
+            "INSERT INTO np (k, b) VALUES (1, 'dup') USING OPERATION_ID 'np-2'",
+            "23505",
+        ),
+        (
+            "ALTER TABLE u ADD CONSTRAINT u_k_ck CHECK (k > 0)",
+            "INSERT INTO u (id, code, k) VALUES (3, 'y', -5) USING OPERATION_ID 'u-3'",
+            "23514",
+        ),
+        (
+            "ALTER TABLE w ADD CONSTRAINT w_p_fk FOREIGN KEY (p) REFERENCES u (id)",
+            "INSERT INTO w (id, p) VALUES (1, 999) USING OPERATION_ID 'w-1'",
+            "23503",
+        ),
+    ] {
+        tx_ok(&core, &mut session, &mut txn, ddl);
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, bad_insert),
+            code,
+            "{bad_insert}"
+        );
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO SAVEPOINT s");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    }
+    // 違反しない INSERT は同じ Tx で通る（制約が過剰に拒否しない）。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO w (id, p) VALUES (1, 1) USING OPERATION_ID 'w-2'",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // ROLLBACK 後は制約が何も残らない（重複値・負値・孤児 FK が通る）。
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO u (id, code, k) VALUES (2, 'x', -1) USING OPERATION_ID 'u-4'",
+    );
+}
+
 #[test]
 fn add_unique_over_duplicate_rows_fails_with_23505() {
     let (core, _g) = setup("sql3552-unique-dup");
@@ -470,6 +549,57 @@ fn alter_type_resolves_enum_types_from_the_shared_txn() {
         "42704"
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 型変更の後、COMMIT の前の同じ Tx の SELECT は、新しい列型で束縛される（確定済みの旧型で束縛しない）。
+/// 整数との比較が通り、変換後の値を読める。型が TEXT のままなら `s = 10` は `42883` になる。
+#[test]
+fn select_after_alter_type_in_the_same_txn_binds_the_new_column_type() {
+    let (core, _g) = new_core("sql3552-type-select");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, s TEXT)",
+    );
+    auto(
+        &core,
+        "alice",
+        "INSERT INTO v (id, s) VALUES (1, '10') USING OPERATION_ID 'op-v1'",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE v ALTER COLUMN s TYPE BIGINT USING s::bigint",
+    );
+    match tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "SELECT s FROM v WHERE s = 10",
+    ) {
+        Ok(SqlOutcome::Query(r)) => assert_eq!(r.rows.len(), 1),
+        other => panic!("expected one row, got {other:?}"),
+    }
+    // 旧型の文字列比較はもう通らない（新しい型で束縛されている）。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "SELECT s FROM v WHERE s = 'x'"
+        ),
+        "22P02"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // ROLLBACK 後は列が TEXT のまま。
+    assert_eq!(
+        rows(&core, "alice", "SELECT s FROM v WHERE s = '10'"),
+        Ok(1)
+    );
 }
 
 #[test]
