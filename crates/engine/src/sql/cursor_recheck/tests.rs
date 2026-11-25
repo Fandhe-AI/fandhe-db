@@ -1865,7 +1865,8 @@ fn recorded_requirements_from_real_tokens_are_accepted() {
             *t = Token::Ident(key.clone());
         }
     }
-    let record = record_read_requirements(&tokens, ReadRequirement::Select, &[key.clone()]);
+    let record =
+        record_read_requirements(&tokens, ReadRequirement::Select, std::slice::from_ref(&key));
     assert!(record.wanted_relations().all(|n| n != "c"));
     let premise =
         capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
@@ -1985,35 +1986,30 @@ fn caller_check_runs_before_opening_the_read_source() {
     assert_eq!(code(r), "55000");
 }
 
-/// ビュー本文由来の名前候補（CTE・`EXTRACT`・`IS DISTINCT FROM`・表関数）が `Missing` として宣言を誤拒否しないか。
+/// 作成できるビューの形（`IS DISTINCT FROM`）の本文由来の名前候補が、`Missing` として宣言を誤拒否しない。
+/// 作成の成功を必須にする（失敗したまま通らない）。CTE・表関数・`EXTRACT` の本文は `create_view` の形の制約で作成できず、字句収集器の
+/// 側（#3593 が閉包を構造検証の依存先へ置き換える）の対象になる。
 #[test]
 fn view_body_candidates_do_not_reject_the_declaration() {
     let f = fixture("view-body-candidates");
     let s = session();
-    let bodies = [
-        ("vc", "WITH c AS (SELECT * FROM t) SELECT * FROM c"),
-        ("vd", "SELECT * FROM t WHERE 1 IS DISTINCT FROM 2"),
-        ("ve", "SELECT EXTRACT(YEAR FROM now()) AS y FROM t"),
-        ("vf", "SELECT * FROM t, generate_series(1, 2)"),
-    ];
+    let bodies = [("vd", "SELECT * FROM t WHERE 1 IS DISTINCT FROM 2")];
     for (name, body) in bodies {
-        match f.storage.create_view(name, "t", body) {
-            Err(e) => eprintln!("view shape not accepted for {name}: {e:?}"),
-            Ok(()) => {
-                grant(&f.storage, TENANT, name, PRIV_SELECT);
-                let r = capture_premise_in_txn(
-                    &begin_read(&f.storage),
-                    &test_ctx(),
-                    &s,
-                    vec![name.to_string()],
-                    GateRecord::from_parts(
-                        Want::all(name, PRIV_SELECT),
-                        Vec::new(),
-                        vec![name.to_string()],
-                    ),
-                );
-                assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
-            }
-        }
+        f.storage
+            .create_view(name, "t", body)
+            .unwrap_or_else(|e| panic!("view {name} must be creatable: {e:?}"));
+        grant(&f.storage, TENANT, name, PRIV_SELECT);
+        let r = capture_premise_in_txn(
+            &begin_read(&f.storage),
+            &test_ctx(),
+            &s,
+            vec![name.to_string()],
+            GateRecord::from_parts(
+                Want::all(name, PRIV_SELECT),
+                Vec::new(),
+                vec![name.to_string()],
+            ),
+        );
+        assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
     }
 }
