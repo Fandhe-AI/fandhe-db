@@ -565,37 +565,57 @@ fn delete_all_meta_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Res
 /// `name` が relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で使用済みかを、**何も作らず**に
 /// write txn 上で判定する（Tx 内の `CREATE MATERIALIZED VIEW [IF NOT EXISTS]` の存在確認専用。Issue #3555）。
 /// 既存の `*_exists_in_txn` は `open_table_logged` が未作成の内部表を空のまま作るため、`IF NOT EXISTS` の no-op
-/// が共有 write txn に空のカタログ表を残しうる。ここでは表の一覧を 1 回だけ列挙して存在する表だけを開き、
-/// 読み取りだけに使う（`ReadSource::open_table` は呼び出しごとに一覧を列挙するため、使い回さない）。
-/// 既存の経路（autocommit・他の DDL）は変えない。
+/// が共有 write txn に空のカタログ表を残しうる。ここでは表の一覧を 1 回だけ列挙し、必要な 5 つの内部表（表・
+/// ビュー・索引・matview・SEQUENCE）の有無だけを記録して（全表名は保持しない）、存在するものだけを読み取り専用
+/// ハンドル（[`open_existing_table_read_only`]）で開く。既存の経路（autocommit・他の DDL）は変えない。
 pub(crate) fn relation_name_taken_read_only_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<bool> {
+    use crate::storage::read_source::open_existing_table_read_only;
     use redb::TableHandle;
-    let existing: std::collections::HashSet<String> = write_txn
+    // 5 つの内部表の有無（順に 表・ビュー・索引・matview・SEQUENCE）。
+    let wanted = [
+        super::CATALOG_TABLE.name(),
+        super::VIEWS_TABLE.name(),
+        super::INDEX_CATALOG_TABLE.name(),
+        MATERIALIZED_VIEWS_TABLE.name(),
+        super::sequence::SEQUENCES_TABLE.name(),
+    ];
+    let mut present = [false; 5];
+    for handle in write_txn
         .list_tables()
         .map_err(|e| CatalogError::from(redb::TableError::Storage(e)))?
-        .map(|handle| handle.name().to_string())
-        .collect();
-    for def in [
+    {
+        if let Some(pos) = wanted.iter().position(|w| *w == handle.name()) {
+            if let Some(slot) = present.get_mut(pos) {
+                *slot = true;
+            }
+        }
+    }
+    for (def, is_present) in [
         super::CATALOG_TABLE,
         super::VIEWS_TABLE,
         super::INDEX_CATALOG_TABLE,
         MATERIALIZED_VIEWS_TABLE,
-    ] {
-        if !existing.contains(def.name()) {
-            continue;
-        }
-        // 許可（clippy::disallowed_methods）: 上で存在を確認した表を読み取りだけに使う（表の作成も書き込みも
-        // 起きない。変更ログの捕捉対象は書き込みハンドル経由の変更だけ）。`ReadSource::open_table` と同じ根拠。
-        #[allow(clippy::disallowed_methods)]
-        let table = redb::WriteTransaction::open_table(write_txn, def)?;
-        if table.get(name)?.is_some() {
+    ]
+    .into_iter()
+    .zip(present)
+    {
+        if is_present
+            && open_existing_table_read_only(write_txn, def)?
+                .get(name)?
+                .is_some()
+        {
             return Ok(true);
         }
     }
-    super::sequence::sequence_exists_in_txn(write_txn, name)
+    let [_, _, _, _, has_sequences] = present;
+    if has_sequences {
+        let table = open_existing_table_read_only(write_txn, super::sequence::SEQUENCES_TABLE)?;
+        return Ok(table.get(super::sequence::sequence_key(name))?.is_some());
+    }
+    Ok(false)
 }
 
 /// matview `name` の行表を削除する（無ければ何もしない）。

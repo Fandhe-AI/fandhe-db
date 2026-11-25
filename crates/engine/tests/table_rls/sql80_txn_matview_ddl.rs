@@ -709,6 +709,49 @@ fn expiry_at_every_check_point_of_a_create_leaves_no_definition_or_entity() {
     );
 }
 
+/// 別の Tx が writer を保持している間も、包含しない構成の Tx 内の CREATE は、writer の待ち（`55P03`）より先に
+/// 固定の `42501` で拒否される（認可は writer の取得より前。#3629）。対照として、包含する構成では同じ状況が
+/// `55P03` になる（writer が実際に保持されている）ことが、順序の証拠になる。時間は計測しない。
+#[test]
+fn rejection_precedes_the_writer_wait_when_another_transaction_holds_the_writer() {
+    let build = |label: &str, contexts: Vec<PolicyContext>| {
+        let path = unique_db_path(label);
+        let storage = Storage::open(&path)
+            .expect("open storage")
+            .with_write_lock_wait(std::time::Duration::from_millis(50));
+        storage.create_table(&schema()).expect("create table");
+        seed_row(&storage, "alice", 1, "a1");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(contexts);
+        (core, CleanupGuard(path))
+    };
+    let (exclusive, _g1) = build("s80-mv-writer-ex", vec![ctx("alice"), ctx("bob")]);
+    let (inclusive, _g2) = build("s80-mv-writer-in", vec![ctx("alice")]);
+    for (label, core, expected) in [
+        ("exclusive", &exclusive, "42501"),
+        ("inclusive", &inclusive, "55P03"),
+    ] {
+        // 保持者: 最初の書き込み文で writer を取得したままの Tx。
+        let mut holder_session = ddl_session();
+        let mut holder = core.new_session_transaction();
+        begin(core, &mut holder_session, &mut holder);
+        tx_ok(
+            core,
+            &mut holder_session,
+            &mut holder,
+            &insert_sql(50, "held"),
+        );
+
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(core, &mut session, &mut txn);
+        let code = tx_code(core, &mut session, &mut txn, MV_BODY);
+        assert_eq!(code, expected, "{label}");
+        tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+        tx_ok(core, &mut holder_session, &mut holder, "ROLLBACK");
+    }
+}
+
 /// 注入された文脈の数が上限（`MAX_MATVIEW_CONTEXTS`）を超える構成でも、包含しない実行者の Tx 内の CREATE は
 /// 全形で、上限の `54000` ではなく固定の `42501` を返す（包含の判定を上限検査より先に行う。#3629）。autocommit
 /// は main のまま（`WITH DATA` は上限の `54000`）。
