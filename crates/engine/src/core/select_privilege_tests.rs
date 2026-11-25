@@ -1100,16 +1100,25 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
         ("CREATE MATERIALIZED VIEW m_sp AS SELECT n FROM t", "m_sp"),
     ] {
         assert!(run(sql), "{sql}");
-        for key in internal_keys_named(&f, name) {
+        let keys = internal_keys_named(&f, name);
+        assert_eq!(keys.len(), 1, "{sql}: stored keys {keys:?}");
+        let rt = {
             use redb::ReadableDatabase;
-            let rt = f.core.storage_for_test().db().begin_read().expect("read");
-            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
-                &rt,
-                std::slice::from_ref(&key),
-            );
-            assert!(r.is_ok(), "{sql}: {r:?}");
-            checked += 1;
-        }
+            f.core.storage_for_test().db().begin_read().expect("read")
+        };
+        let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        // 閉包に SCHEMA 配下の表 `s.t` の内部キー（`#<id>.t`）が含まれる（解決結果が保存本文に現れる）。
+        assert!(
+            ids.iter().any(|(k, id)| k.starts_with('#')
+                && k.ends_with(".t")
+                && matches!(
+                    id,
+                    crate::catalog::privilege::RelationIdentity::TableSchema(_)
+                )),
+            "{sql}: closure lacks s.t: {ids:?}"
+        );
+        checked += 1;
     }
     assert!(checked >= 8, "checked too few relations: {checked}");
 }

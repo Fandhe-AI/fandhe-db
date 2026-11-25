@@ -19063,14 +19063,23 @@ pub(crate) fn get_table_schema_in_txn_impl(
 /// 実表定義の格納バイト列 `bytes`（`CATALOG_TABLE` の値）を、通常の表スキーマ復号と同じ処理へ通して検証する
 /// （Issue #3574。`catalog::privilege` の定義の指紋が、復号できない定義を指紋へ載せないために呼ぶ）。
 /// 呼び出し元が同じスナップショットで既に保持している値を渡すため、格納値を再度確保しない。復号の失敗は
-/// `CorruptSchema`（ENUM 列の語彙は同じ `read_txn` から解決する）。
+/// `CorruptSchema`（ENUM 列の語彙は同じ `read_txn` から解決し、型の欠落も `CorruptSchema` に揃える。ストレージ由来のエラーは伝える）。
 pub(crate) fn validate_stored_table_schema(
     read_txn: &impl crate::storage::read_source::ReadSource,
     table_name: &str,
     bytes: &[u8],
 ) -> Result<()> {
     let mut resolve = |name: &str| get_enum_type_in_read_txn(read_txn, name);
-    decode_schema_with_resolver_impl(table_name, bytes, &mut resolve, true).map(|_| ())
+    decode_schema_with_resolver_impl(table_name, bytes, &mut resolve, true)
+        .map(|_| ())
+        .map_err(|e| match e {
+            // ストレージ由来（読み取りの失敗・中断）はそのまま伝える。
+            e @ (CatalogError::Backend(_) | CatalogError::Interrupted(_)) => e,
+            e @ CatalogError::CorruptSchema(_) => e,
+            // 復号が返しうる他の種別（ENUM・ENUM 配列の型の欠落 `TypeNotFound` など）は、格納定義の復号失敗として
+            // `CorruptSchema` に揃える（メッセージに型名などを含めない）。
+            _ => CatalogError::CorruptSchema("stored table definition is undecodable".to_string()),
+        })
 }
 
 /// カタログ（[`CATALOG_TABLE`]）の `after` より後ろの最小のキー（内部キーのまま。SCHEMA 配下の表の

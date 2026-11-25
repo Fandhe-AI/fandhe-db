@@ -1344,6 +1344,48 @@ fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
             "invalid stored view body",
         ),
         (
+            "view base relation differs from body",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", "SELECT a FROM t2");
+            },
+            "r",
+            "does not match body",
+        ),
+        (
+            "view base relation differs from body behind a matview",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "v", "t1", "SELECT a FROM t2");
+                mk_matview(s, "r", &["v"]);
+            },
+            "r",
+            "does not match body",
+        ),
+        (
+            "table definition references a missing enum type",
+            |s| {
+                let def = s
+                    .create_enum_type("mood", vec!["a".to_string(), "b".to_string()])
+                    .expect("enum");
+                s.create_table(&TableSchema::new(
+                    "r",
+                    vec![ColumnDef::new("m", ColumnType::Enum(def), true)],
+                ))
+                .expect("table");
+                write(s, |t| {
+                    let mut e = t.open_table(crate::catalog::ENUM_TYPES_TABLE)?;
+                    e.remove("mood")?;
+                    Ok(())
+                })
+                .expect("drop enum row");
+            },
+            "r",
+            "undecodable",
+        ),
+        (
             "matview body outside the allowed shape",
             |s| {
                 mk_table(s, "t1");

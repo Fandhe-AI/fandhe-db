@@ -21048,14 +21048,18 @@ pub(crate) fn stored_matview_body_relations(
 }
 
 /// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留を含む）へ通し、
-/// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
-/// 依存先の辿りと破損の拒否に使う）。読めない・許可形状外の本文は `Err`（呼び出し側は破損として拒否する）。
-pub(crate) fn stored_view_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+/// `(主問い合わせの最初の参照〔ソート前の先頭。作成時の `validate_view_body_matches_base_relation` が `base_relation`
+/// と突き合わせる値〕, 本文が直接読む relation〔重複なし・名前順〕)` を返す（Issue #3574。`catalog::privilege` の
+/// `HeldCursor` の閉包が依存先の辿りと破損の拒否に使う）。読めない・許可形状外の本文は `Err`（呼び出し側は破損として拒否する）。
+pub(crate) fn stored_view_body_relations(
+    tokens: &[Token],
+) -> Result<(Option<String>, Vec<String>), SqlSurfaceError> {
     let (mut relations, _sql, _buffered) =
         validate_view_body_for_storage(tokens, &[], true, false)?;
+    let first = relations.first().cloned();
     relations.sort();
     relations.dedup();
-    Ok(relations)
+    Ok((first, relations))
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。

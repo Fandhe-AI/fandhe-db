@@ -1017,14 +1017,21 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             let tokens = crate::sql::lexer::tokenize_stored_view_body(&def.body_sql)
                 .map_err(|_| CatalogError::CorruptSchema("invalid stored view body".to_string()))?;
             if scope == IdentityScope::HeldCursor {
-                // 作成時と同じ構造検証（描画は省く）へ通し、検証済みの依存先だけを辿る。許可形状外の本文・
-                //
-                let deps =
-                    crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
+                // 作成時と同じ構造検証（描画は省く）へ通し、検証済みの依存先だけを辿る。許可形状外の本文は
+                // 破損として拒否する（fail-closed）。
+                let (first, deps) = crate::sql::allowlist::stored_view_body_relations(&tokens)
+                    .map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
-                // 実在を必須にするのは構造検証が返した依存先だけ。`base_relation` の生の値は使わない（`WITH` を持つ
-                // ビューでは主問い合わせの最初の `FROM` が CTE 名になりうるため、実在や本文との一致を要求しない）。
+                // 作成時の `validate_view_body_matches_base_relation` と同じ規則（ソート前の先頭参照と保存済みの
+                // `base_relation` の一致）。実行時の `sql::view::resolve_from` は `base_relation` を辿るため、本文と別の
+                // 表を指す破損を受理すると、実行で使う表の変更が指紋に入らない（fail-closed）。`WITH` を持つ本文は
+                // 作成時に拒否されるため、この規則で正当な定義を誤って拒否しない。
+                if first.as_deref() != Some(def.base_relation.as_str()) {
+                    return Err(CatalogError::CorruptSchema(
+                        "view base relation does not match body".to_string(),
+                    ));
+                }
                 // 本文が読む全 relation の実在を必須にする（欠落を `Missing` のまま指紋に載せない）。
                 for dep in &deps {
                     if !relation_exists_in_txn(src, dep)? {
