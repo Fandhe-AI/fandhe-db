@@ -378,44 +378,84 @@ fn combined_ddl_commits_atomically() {
     assert_eq!(f.rows("t1", &mut bob, "SELECT a FROM u"), Ok(0));
 }
 
-/// 名前解決は確定済みのカタログで行われる。同じ Tx で作った public 表と同名の SCHEMA 配下の表が `search_path` で
-/// 見えるとき、その名前の本種別の DDL が SCHEMA 配下の表へ当たってはならない（別の表の権限・ポリシーを変える
-/// fail-open）。表・索引の DDL を積んだ後は、SCHEMA 配下の内部キーに解決された対象を固定の拒否にする。
-// tracked: #3533
+/// 同じ Tx で作った public 表と同名の SCHEMA 配下の確定済みの表（`s.t`）が `search_path = public, s` で両方見えるとき、
+/// 未修飾名の権限・ポリシー・行セキュリティ・所有者の DDL は、先順位の同じ Tx の `public.t` に作用する
+/// （名前解決の存在判定が `sql::txn_overlay` の重ね見を参照するため）。確定済みカタログだけを見ると `s.t` へ誤って
+/// 解決し、別の表の権限を変える fail-open になるので、COMMIT 後に `public.t` に変更が確定し、`s.t` には何も及ばない
+/// （権限なしのまま・行も不変）ことを観測する。
 #[test]
 fn names_resolved_to_schema_tables_after_table_ddl_are_not_applied_to_the_wrong_table() {
-    let f = fx("sql80_sec_shadow");
-    let mut alice = bound(ALICE, true);
-    let mut bob = bound(BOB, false);
-    f.ok("t1", &mut alice, "CREATE SCHEMA s");
-    f.ok("t1", &mut alice, "CREATE TABLE s.t (a TEXT)");
-    f.ok("t1", &mut alice, "GRANT USAGE ON SCHEMA s TO bob");
-    f.ok("t1", &mut alice, "SET search_path = public, s");
-    for sql in [
-        "GRANT SELECT ON t TO bob",
-        "CREATE POLICY p ON t FOR SELECT USING (a = 'x')",
-        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE t OWNER TO bob",
-    ] {
+    // (ラベル, Tx 内で積む文, COMMIT 後に bob が `public.t` から見る行数)。
+    // 同じ Tx で作った public の `t` は重ね見で存在ありとして解決されるため（Issue #3546）、各文は public の
+    // `t` へ効き、後順位の確定済み `s.t` へは効かない。成功を要求し、COMMIT 後に両表の状態を観測する。
+    let cases: [(&str, &[&str], Result<usize, &str>); 4] = [
+        ("grant", &["GRANT SELECT ON t TO bob"], Ok(2)),
+        (
+            "policy-rls",
+            &[
+                "GRANT SELECT ON t TO bob",
+                "CREATE POLICY p ON t FOR SELECT USING (a = 'x')",
+                "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            ],
+            Ok(1),
+        ),
+        (
+            "rls-only",
+            &[
+                "GRANT SELECT ON t TO bob",
+                "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            ],
+            Ok(0),
+        ),
+        ("owner", &["ALTER TABLE t OWNER TO bob"], Ok(2)),
+    ];
+    for (label, stmts, bob_public_rows) in cases {
+        let f = fx(&format!("sql80_sec_shadow_{label}"));
+        let mut alice = bound(ALICE, true);
+        let mut bob = bound(BOB, false);
+        f.ok("t1", &mut alice, "CREATE SCHEMA s");
+        f.ok("t1", &mut alice, "CREATE TABLE s.t (a TEXT)");
+        f.ok(
+            "t1",
+            &mut alice,
+            "INSERT INTO s.t (a) VALUES ('x') USING OPERATION_ID 'seed-st'",
+        );
+        f.ok("t1", &mut alice, "GRANT USAGE ON SCHEMA s TO bob");
+        f.ok("t1", &mut alice, "SET search_path = public, s");
         let mut txn = f.begin("t1", &mut alice);
         f.tx_ok("t1", &mut alice, &mut txn, "CREATE TABLE t (a TEXT)");
-        let status = f.tx("t1", &mut alice, &mut txn, sql);
-        // 拒否は固定の `0A000`（SCHEMA 配下の内部キーに解決された対象）。受理するなら public の `t` へ当たること。
-        let code = status.map(|_| "ok").unwrap_or_else(|e| e.wire_code());
-        // 名前を `search_path` で解決する文（GRANT・OWNER TO）は SCHEMA 配下の `s.t` へ当たりうるため必ず拒否する。
-        // ポリシー・行セキュリティは未修飾の名前を public の表として扱うため、受理されても public の `t` へ当たる。
-        if sql.starts_with("GRANT") || sql.contains("OWNER TO") {
-            assert_eq!(code, "0A000", "{sql}");
-        } else {
-            assert!(code == "ok" || code == "0A000", "{sql}: {code}");
+        f.tx_ok(
+            "t1",
+            &mut alice,
+            &mut txn,
+            "INSERT INTO t (a) VALUES ('x') USING OPERATION_ID 'pub-x'",
+        );
+        f.tx_ok(
+            "t1",
+            &mut alice,
+            &mut txn,
+            "INSERT INTO t (a) VALUES ('y') USING OPERATION_ID 'pub-y'",
+        );
+        for sql in stmts {
+            f.tx_ok("t1", &mut alice, &mut txn, sql);
         }
-        // 失敗した Tx は ROLLBACK だけが通る。
-        f.tx_ok("t1", &mut alice, &mut txn, "ROLLBACK");
-        // `s.t` には何も効いていない。
+        f.tx_ok("t1", &mut alice, &mut txn, "COMMIT");
+        // 変更先は public.t: 実行した文に対応する状態になっている。
+        assert_eq!(
+            f.rows("t1", &mut bob, "SELECT a FROM public.t"),
+            bob_public_rows,
+            "{label}"
+        );
+        // `s.t` には何も効いていない（権限なしのまま・行も不変）。
         assert_eq!(
             f.rows("t1", &mut bob, "SELECT a FROM s.t"),
             Err("42501"),
-            "{sql}"
+            "{label}"
+        );
+        assert_eq!(
+            f.rows("t1", &mut alice, "SELECT a FROM s.t"),
+            Ok(1),
+            "{label}"
         );
     }
 }

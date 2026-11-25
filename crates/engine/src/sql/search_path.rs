@@ -365,6 +365,23 @@ pub(crate) fn resolved_relation_names(tokens: &[Token]) -> Vec<String> {
     out
 }
 
+/// 名前解決（[`resolve_path_refs_inner`]）が関係（`NameKind::Relation`）の存在判定を引きうる文か（Issue #3546。
+/// DDL 済みの Tx の重ね見が、非表の関係キーの収集を要するかの判定に使う）。解決側と同じ関数を共有する: 未修飾の関係参照
+/// （[`relation_refs`]。`Ident`・`QuotedNull`・`QuotedBoolWord` を [`unqualified_ident_name`] で扱い、構文語・CTE 名・表関数を
+/// 除く）、作成対象名（`create_name` の位置）、`DROP`／`ALTER`／`REFRESH` のオブジェクト名（[`object_ddl_names`]）。
+/// トークン列は解決と同じ字句解析（`tokenize_marked`）の結果を渡すこと。0 件と言い切れる場合だけ偽（走査しない）。
+pub(crate) fn may_probe_relation_names(tokens: &[Token]) -> bool {
+    if crate::sql::allowlist::is_create_schema_statement(tokens) {
+        return false;
+    }
+    !relation_refs(tokens, &[], false).is_empty()
+        || !object_ddl_names(tokens).is_empty()
+        || crate::sql::relation_name::relation_positions(tokens)
+            .positions
+            .iter()
+            .any(|p| p.create_name)
+}
+
 /// 未修飾のテーブル参照の名前集め（参照ゲートの入力）。`skip` はゲート対象外のトークン添字
 /// （準備済み文で `public.` 修飾を外した位置）。トークン列は書き換えない。
 fn unqualified_relation_refs(tokens: &[Token], skip: &[usize]) -> Vec<GateRef> {

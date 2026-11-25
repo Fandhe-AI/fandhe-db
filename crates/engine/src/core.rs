@@ -6864,8 +6864,13 @@ impl EngineCore {
             src: &R,
             key: &str,
             kind: NameKind,
+            tables_only: bool,
         ) -> Result<bool, crate::catalog::CatalogError> {
             match kind {
+                // 同じ Tx で削除したビュー・SEQUENCE は確定済みカタログに残るため、重ね見が走査済みなら表だけを引く。
+                NameKind::Relation if tables_only => {
+                    crate::catalog::table_exists_in_source(src, key)
+                }
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),
                 NameKind::Sequence => crate::catalog::sequence::sequence_exists_in(src, key),
@@ -6875,10 +6880,26 @@ impl EngineCore {
             }
         }
         let exists = |key: &str, kind: NameKind| {
+            // Issue #3546: DDL を積んだ Tx の文の区間では、同じ Tx で作った表・ビュー・SEQUENCE を重ね見
+            // （`sql::txn_overlay`）から存在ありとする。見落とすと先順位の `public` の関係（例:
+            // `search_path = public, s`）を飛ばし、後順位の確定済み SCHEMA の同名表へ誤って解決し、別の表を
+            // 変更しうる。先順位がビューなら、そのビューへ解決されて DML は従来どおり拒否される。逆に、同じ Tx で
+            // 削除したビュー・SEQUENCE（`DROP COLUMN` の所有 SEQUENCE を含む）は確定済みカタログに残るため、
+            // 走査済みの重ね見に無い関係は確定済みカタログの表だけを引く。
+            use crate::sql::txn_overlay::{overlay_relation, OverlayRelation};
+            let overlay = if matches!(kind, NameKind::Relation) {
+                overlay_relation(&self.storage, key)
+            } else {
+                OverlayRelation::Unknown
+            };
+            if matches!(overlay, OverlayRelation::Present) {
+                return Ok(true);
+            }
+            let tables_only = matches!(overlay, OverlayRelation::AbsentFromWriteTxn);
             let run = |snap: PathSnap<'_>| {
                 match snap {
-                    PathSnap::Read(r) => probe(r, key, kind),
-                    PathSnap::Writer(w) => probe(w, key, kind),
+                    PathSnap::Read(r) => probe(r, key, kind, tables_only),
+                    PathSnap::Writer(w) => probe(w, key, kind, tables_only),
                 }
                 .map_err(crate::catalog::table_lookup_error)
             };
@@ -11308,14 +11329,19 @@ impl EngineCore {
         }
         // SQL-80・Issue #3313: DDL を積んだ Tx では、確定済みカタログを読む解析（INSERT の存在確認）が
         // 同じ Tx で作った表を見落とさないよう、write txn 上のスキーマを文の区間だけ重ねて見る。
-        let _overlay_scope =
-            match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(&self.storage, txn) {
-                Ok(scope) => scope,
-                Err(e) => {
-                    txn.fail();
-                    return Err(e);
-                }
-            };
+        let _overlay_scope = match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
+            &self.storage,
+            txn,
+            session,
+            sql,
+        ) {
+            Ok(scope) => scope,
+            Err(e) => {
+                // `XX000`・`40001` は復帰不可、中断（`57014`）などは savepoint があれば `ROLLBACK TO` で復帰できる。
+                txn.fail_for(&e);
+                return Err(e);
+            }
+        };
         // 構文・許可リスト検証のエラーも、明示トランザクション中なら種類を問わず
         // `Failed` へ遷移させる（PostgreSQL と同じ。`Active` のまま残すと後続の
         // `COMMIT` が先行する書き込みを永続化してしまう。PR #1041 レビュー指摘）。
@@ -11587,6 +11613,8 @@ impl EngineCore {
         // SQL-80・Issue #3313: 表・索引の DDL を積んだ Tx は、結線を済ませた種類の文だけを実行する
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
+        // Issue #3546: DDL 済みの Tx の UPDATE・DELETE・TRUNCATE が起点のトリガ発火は、書き込みの前に拒否する。
+        txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
 
         // SQL-37（Issue #1586）: 読み取り文は文の開始時刻とトランザクション開始時刻を確定する
         // （`Active` なのに開始時刻が無い場合は fail-closed の `Internal`）。
@@ -21919,17 +21947,7 @@ impl EngineCore {
         stmt: &crate::sql::allowlist::ValidatedPredicateDelete,
         pre: Option<Option<crate::sql::allowlist::ValidatedPredicateDelete>>,
     ) -> Result<crate::sql::exec::DeleteOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let schema = self
-            .storage
-            .get_table_schema(stmt.table_name())
-            .map_err(|e| match e {
-                CatalogError::TableNotFound(name) => {
-                    crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                }
-                _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                    detail: "failed to load table schema".to_string(),
-                },
-            })?;
+        let schema = self.dml_table_schema(&target, stmt.table_name())?;
         // SQL-53（Issue #1751）: WHERE 内のサブクエリは束縛の前に書き込み txn のスナップショットで解決する。
         let resolved = match pre {
             Some(resolved) => resolved,
@@ -22483,6 +22501,32 @@ impl EngineCore {
             .then(|| crate::sql::set_expr::DeferNotNullBindScope::enter(table))
     }
 
+    /// DML の実行本体が表スキーマを読む入口（Issue #3546・SQL-80）。書き込み先に合わせて読み取り源を選ぶ:
+    /// `InTxn` は共有 write txn（同じ Tx の `CREATE TABLE`・`ALTER TABLE`・`CREATE INDEX` の結果を含む）、
+    /// `Autocommit` は従来どおり確定済みカタログ。確定済みを読むと tenant 層の `expected_schema` 照合が
+    /// 「schema changed after bound」で食い違うため、束縛と実行を同じ読み取り源にそろえる。
+    /// 世代キャッシュには触れない（write txn の内容を載せない。V4）。エラーの写像は
+    /// [`Self::load_table_schema_for_dml`] と同じ（`TableNotFound` は `42P01`、他は固定文言の `XX000`）。
+    fn dml_table_schema(
+        &self,
+        target: &crate::tenant::WriteTarget<'_>,
+        table: &str,
+    ) -> Result<crate::catalog::TableSchema, crate::sql::allowlist::SqlSurfaceError> {
+        match target {
+            crate::tenant::WriteTarget::InTxn(write_txn) => {
+                crate::catalog::get_table_schema_in_txn(*write_txn, table).map_err(|e| match e {
+                    CatalogError::TableNotFound(name) => {
+                        crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
+                    }
+                    _ => crate::sql::allowlist::SqlSurfaceError::Internal {
+                        detail: "failed to load table schema".to_string(),
+                    },
+                })
+            }
+            crate::tenant::WriteTarget::Autocommit(_) => self.load_table_schema_for_dml(table),
+        }
+    }
+
     /// 対象テーブルのスキーマを取得する（`RETURNING` 付き DML の各実行本体が
     /// 共有。`TableNotFound` は `42P01`、それ以外は詳細を含まない固定文言の
     /// `XX000`）。
@@ -22555,7 +22599,7 @@ impl EngineCore {
         pre: Option<Option<crate::sql::allowlist::ValidatedPredicateDelete>>,
         returning_udfs: &crate::sql::udf_call::UdfRegistry,
     ) -> Result<crate::sql::exec::ReturningOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let schema = self.load_table_schema_for_dml(stmt.table_name())?;
+        let schema = self.dml_table_schema(&target, stmt.table_name())?;
         let returning = crate::sql::parser::bind_returning_with_udfs(
             stmt.returning(),
             &schema,
@@ -22603,17 +22647,7 @@ impl EngineCore {
         stmt: &crate::sql::allowlist::ValidatedDelete,
         udfs: &crate::sql::udf_call::UdfRegistry,
     ) -> Result<crate::sql::exec::ReturningOutcome, crate::sql::allowlist::SqlSurfaceError> {
-        let schema = self
-            .storage
-            .get_table_schema(&stmt.table_name)
-            .map_err(|e| match e {
-                CatalogError::TableNotFound(name) => {
-                    crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                }
-                _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                    detail: "failed to load table schema".to_string(),
-                },
-            })?;
+        let schema = self.dml_table_schema(&target, &stmt.table_name)?;
         let returning =
             crate::sql::parser::bind_returning_with_udfs(stmt.returning.as_ref(), &schema, udfs)?
                 .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
@@ -22693,17 +22727,7 @@ impl EngineCore {
             crate::sql::generated_column::GeneratedComputeScope::enter(&stmt.table_name);
         let schema = match lookup.take_schema(&stmt.table_name) {
             Some(schema) => schema,
-            None => self
-                .storage
-                .get_table_schema(&stmt.table_name)
-                .map_err(|e| match e {
-                    CatalogError::TableNotFound(name) => {
-                        crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                    }
-                    _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                        detail: "failed to load table schema".to_string(),
-                    },
-                })?,
+            None => self.dml_table_schema(&target, &stmt.table_name)?,
         };
         let bound = {
             let set_columns: Vec<&str> = stmt.assignments.iter().map(|(n, _)| n.as_str()).collect();
@@ -22764,17 +22788,7 @@ impl EngineCore {
         // 生成列（TABLE-50・Issue #3328）の計算点が結線された SQL 表層の書き込み区間。
         let _generated_scope =
             crate::sql::generated_column::GeneratedComputeScope::enter(table_name);
-        let schema = self
-            .storage
-            .get_table_schema(table_name)
-            .map_err(|e| match e {
-                CatalogError::TableNotFound(name) => {
-                    crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                }
-                _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                    detail: "failed to load table schema".to_string(),
-                },
-            })?;
+        let schema = self.dml_table_schema(&target, table_name)?;
         let ValidatedUpdateForm::Predicate(validated) = stmt else {
             // `Single` は `bind_update_form` へ渡す前にここで直接処理する
             // （`Predicate` 分岐専用の `Self::run_predicate_update` へは
@@ -22933,7 +22947,7 @@ impl EngineCore {
             ValidatedUpdateForm::Single(v) => (v.table_name.as_str(), v.returning.as_ref()),
             ValidatedUpdateForm::Predicate(v) => (v.table_name(), v.returning()),
         };
-        let schema = self.load_table_schema_for_dml(table_name)?;
+        let schema = self.dml_table_schema(&target, table_name)?;
         // 生成列（TABLE-50・Issue #3328）の計算点が結線された SQL 表層の書き込み区間。
         let _generated_scope =
             crate::sql::generated_column::GeneratedComputeScope::enter(table_name);
