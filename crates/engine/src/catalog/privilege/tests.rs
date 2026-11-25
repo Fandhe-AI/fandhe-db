@@ -1192,6 +1192,9 @@ fn remove_table_entry(s: &Storage, name: &str) {
     .expect("remove entry");
 }
 
+/// 外側に `LIMIT` を持たない非集計の LATERAL JOIN 本文（作成時に拒否される形。作成できる形は末尾に `LIMIT 100`）。
+const LATERAL_BODY: &str = "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t";
+
 /// 閉包が辿る全経路（根・ビューの基底・ビュー本文の参照・matview の依存先・入れ子）と、全ての破損の形
 /// （欠落・循環・種別の二重登録・定義の読み出し失敗）を表で固定する。各行は `HeldCursor` の閉包が
 /// `CorruptSchema`（メッセージの断片つき）で拒否し、portal の閉包は影響を受けない（別スコープ）ことを確認する。
@@ -1484,6 +1487,52 @@ fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
             "column count does not match body",
         ),
         (
+            "matview column name differs from its alias",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &["x"], &["a"]);
+            },
+            "r",
+            "do not match aliases",
+        ),
+        (
+            "matview aliases exceed the columns of a buffered body",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(
+                    s,
+                    "r",
+                    &["t1"],
+                    "SELECT a FROM t1 LIMIT 10",
+                    &["x", "y"],
+                    &["x"],
+                );
+            },
+            "r",
+            "do not match aliases",
+        ),
+        (
+            "lateral view body without an outer LIMIT",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", LATERAL_BODY);
+            },
+            "r",
+            "cannot be resolved",
+        ),
+        (
+            "lateral view body without an outer LIMIT behind a matview",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "v", "t1", LATERAL_BODY);
+                mk_matview(s, "r", &["v"]);
+            },
+            "r",
+            "cannot be resolved",
+        ),
+        (
             "view duplicate aliases",
             |s| {
                 mk_table(s, "t1");
@@ -1682,5 +1731,18 @@ fn held_cursor_closure_accepts_aliased_and_checked_definitions() {
     mk_matview_shaped(&s, "m_star", &["t1"], "SELECT * FROM t1", &[], &["a", "b"]);
     for root in ["v_al", "v_all", "v_chk", "v_lim", "m_al", "m_star"] {
         held(&s, &[root]).unwrap_or_else(|e| panic!("{root}: {e:?}"));
+    }
+}
+
+/// 作成できる LATERAL ビュー（外側に `LIMIT` つき）の保存済み定義は、参照時と同じ解決を通り、閉包は内側の表まで届く。
+#[test]
+fn held_cursor_closure_accepts_a_creatable_lateral_view() {
+    let (_g, s) = open("priv-held-lateral-ok");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    put_view(&s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+    let ids = held(&s, &["r"]).expect("lateral view");
+    for n in ["r", "t1", "t2"] {
+        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
     }
 }

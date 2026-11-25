@@ -1078,6 +1078,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                             CatalogError::CorruptSchema("invalid stored view body".to_string())
                         })?;
                 validate_stored_aliases(&def.column_aliases)?;
+                // 作成時は列スキーマを本文の出力列から導き、別名は先頭の列から順に公開名を置き換える。したがって別名の
+                // 件数は列数以下で、先頭の列名は別名と一致する（本文の形によらず常に成り立つ）。別名が空（旧形式の復号を
+                // 含む）なら何もしない。
+                if def.column_aliases.len() > def.columns.len()
+                    || def
+                        .column_aliases
+                        .iter()
+                        .zip(def.columns.iter())
+                        .any(|(alias, col)| alias != &col.name)
+                {
+                    return Err(CatalogError::CorruptSchema(
+                        "materialized view columns do not match aliases".to_string(),
+                    ));
+                }
                 if check.simple_columns.is_some_and(|n| n != def.columns.len()) {
                     return Err(CatalogError::CorruptSchema(
                         "materialized view column count does not match body".to_string(),
@@ -1116,7 +1130,33 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             "cyclic relation dependency".to_string(),
         ));
     }
+    // HeldCursor では、保存済みの通常ビューを参照時と同じ解決（`sql::view::resolve_from`。実カタログの照会つき）へ
+    // 同じ読み取り源で通す。作成時の構造検証が保留した本文（LATERAL・式述語）や、評価後射影形・別名つきビューの上に
+    // 重ねた単純形の検査も、作成時と参照時が共有するこの 1 つの関数が確定する（個別の検査を足さない）。件数・バイトの
+    // 上限と循環の検査を終えた後に行うので、辿る範囲は上限内で有限。
+    if scope == IdentityScope::HeldCursor {
+        let lookup = super::ViewWriteSnapshot::over(src);
+        for (name, identity) in &out {
+            if matches!(identity, RelationIdentity::View(_)) {
+                crate::sql::view::resolve_from(&lookup, name).map_err(stored_view_resolve_error)?;
+            }
+        }
+    }
     Ok(out)
+}
+
+/// 保存済みビューの参照時と同じ解決（`resolve_from`）の失敗を閉包のエラーへ写す。中断は伝え、上限超過は
+/// `ViewLimitExceeded`、それ以外は格納定義の破損として `CorruptSchema`（固定文言。本文・識別子を含めない）。
+fn stored_view_resolve_error(e: crate::sql::allowlist::SqlSurfaceError) -> CatalogError {
+    match e {
+        crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason } => {
+            CatalogError::Interrupted(reason)
+        }
+        crate::sql::allowlist::SqlSurfaceError::PayloadTooLarge { detail } => {
+            CatalogError::ViewLimitExceeded(detail)
+        }
+        _ => CatalogError::CorruptSchema("stored view cannot be resolved".to_string()),
+    }
 }
 
 /// 保存済みの列別名が作成時と同じ規則（各別名が識別子として妥当・重複なし）を満たすか。違反は `CorruptSchema`。

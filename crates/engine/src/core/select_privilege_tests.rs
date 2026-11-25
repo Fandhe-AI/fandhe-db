@@ -1056,38 +1056,36 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
     assert!(run("CREATE SCHEMA s"));
     assert!(run("CREATE TABLE s.t (n BIGINT, embedding VECTOR(2))"));
     // (文, 根の名前, 作成が受理されるか)
-    let cases: Vec<(&str, &str, Option<bool>)> = vec![
-        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", Some(false)),
-        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", Some(false)),
-        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", Some(false)),
-        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", Some(false)),
-        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", Some(false)),
-        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", Some(false)),
-        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", Some(false)),
-        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", Some(true)),
-        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT n FROM w_join", "m_on_wj", Some(true)),
-        ("CREATE VIEW w_on_wj AS SELECT n FROM w_join", "w_on_wj", Some(true)),
-        ("CREATE VIEW w_al (x) AS SELECT n FROM ca", "w_al", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_al (x) AS SELECT n FROM ca", "m_al", Some(true)),
-        ("CREATE VIEW w_two (x, y) AS SELECT n, embedding FROM ca", "w_two", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_two (x) AS SELECT n, embedding FROM ca", "m_two", Some(true)),
-        ("CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca", "m_star", Some(true)),
-        ("CREATE VIEW w_chk AS SELECT n FROM ca WHERE n = 1 WITH CHECK OPTION", "w_chk", Some(true)),
-        ("CREATE OR REPLACE VIEW w_chk AS SELECT n FROM ca WHERE n = 2 WITH LOCAL CHECK OPTION", "w_chk", Some(true)),
+    let cases: Vec<(&str, &str, bool)> = vec![
+        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", false),
+        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", false),
+        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", false),
+        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", false),
+        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", false),
+        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", false),
+        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", false),
+        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", true),
+        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", true),
+        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", true),
+        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", true),
+        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", true),
+        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", true),
+        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", true),
+        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT n FROM w_join", "m_on_wj", true),
+        ("CREATE VIEW w_on_wj AS SELECT n FROM w_join", "w_on_wj", true),
+        ("CREATE VIEW w_al (x) AS SELECT n FROM ca", "w_al", true),
+        ("CREATE MATERIALIZED VIEW m_al (x) AS SELECT n FROM ca", "m_al", true),
+        ("CREATE VIEW w_two (x, y) AS SELECT n, embedding FROM ca", "w_two", true),
+        ("CREATE MATERIALIZED VIEW m_two (x) AS SELECT n, embedding FROM ca", "m_two", true),
+        ("CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca", "m_star", true),
+        ("CREATE VIEW w_lat AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100", "w_lat", true),
+        ("CREATE VIEW w_chk AS SELECT n FROM ca WHERE n = 1 WITH CHECK OPTION", "w_chk", true),
+        ("CREATE OR REPLACE VIEW w_chk AS SELECT n FROM ca WHERE n = 2 WITH LOCAL CHECK OPTION", "w_chk", true),
     ];
     let mut checked = 0usize;
     for (sql, name, expect_created) in &cases {
         let created = run(sql);
-        match expect_created {
-            Some(expected) => assert_eq!(created, *expected, "creation outcome changed: {sql}"),
-            None => eprintln!("CREATED={created}: {sql}"),
-        }
+        assert_eq!(created, *expect_created, "creation outcome changed: {sql}");
         if !created {
             continue;
         }
@@ -1142,4 +1140,49 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
         checked += 1;
     }
     assert!(checked >= 8, "checked too few relations: {checked}");
+}
+
+/// SQL の DDL で定義を変えた後（基底表の `ADD COLUMN`・`RENAME COLUMN`・`CREATE OR REPLACE VIEW` で列を末尾に
+/// 追加・引用識別子の別名）も、作成時に受理された定義は `WITH HOLD` カーソルの指紋（Issue #3574）で誤って
+/// `CorruptSchema` にならない（誤拒否の確認）。
+#[test]
+fn held_cursor_identity_stays_valid_after_ddl_that_reshapes_definitions() {
+    let f = fx("selpriv-held-after-ddl");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| -> bool {
+        let r = f.core.execute_sql_in_session(&ctx(A), &mut s, sql);
+        r.is_ok()
+    };
+    let setup = [
+        "CREATE VIEW v_star AS SELECT * FROM ca",
+        "CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca",
+        "CREATE VIEW v_ren AS SELECT n FROM cb",
+        "CREATE VIEW v_q (\"Mixed\") AS SELECT n FROM cc",
+        "CREATE MATERIALIZED VIEW m_q (\"Mixed\") AS SELECT n FROM cc",
+        "CREATE VIEW v_rep AS SELECT n FROM ca",
+    ];
+    for sql in setup {
+        assert!(run(sql), "{sql}");
+    }
+    let ddl = [
+        "ALTER TABLE ca ADD COLUMN extra TEXT",
+        "ALTER TABLE cb RENAME COLUMN n TO n2",
+        "CREATE OR REPLACE VIEW v_rep AS SELECT n, embedding FROM ca",
+    ];
+    for sql in ddl {
+        assert!(run(sql), "{sql}");
+    }
+    for root in ["v_star", "m_star", "v_ren", "v_q", "m_q", "v_rep"] {
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: stored keys {keys:?}");
+        for key in keys {
+            use redb::ReadableDatabase;
+            let rt = f.core.storage_for_test().db().begin_read().expect("read");
+            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+                &rt,
+                std::slice::from_ref(&key),
+            );
+            assert!(r.is_ok(), "{root}: {r:?}");
+        }
+    }
 }
