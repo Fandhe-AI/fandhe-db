@@ -893,6 +893,53 @@ fn mk_matview_with_body(s: &Storage, name: &str, bases: &[&str], body: &str) {
     .expect("matview");
 }
 
+/// 列別名・`CHECK OPTION` つきで保存済みビューへ直接書き込む（作成時の検証を通らない形も作る）。
+fn put_view_full(
+    s: &Storage,
+    name: &str,
+    base: &str,
+    body: &str,
+    aliases: &[&str],
+    check_option: crate::catalog::ViewCheckOption,
+) {
+    write(s, |t| {
+        let def = crate::catalog::ViewDef {
+            base_relation: base.to_string(),
+            body_sql: body.to_string(),
+            column_aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            check_option,
+        };
+        let bytes = crate::catalog::encode_view_def(&def)?;
+        let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+        v.insert(name, bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("put view");
+}
+
+/// 列別名・列スキーマの件数を指定して matview を作る（別名や列数が本文と食い違う定義の回帰用）。
+fn mk_matview_shaped(
+    s: &Storage,
+    name: &str,
+    bases: &[&str],
+    body: &str,
+    aliases: &[&str],
+    cols: &[&str],
+) {
+    s.create_materialized_view(&MaterializedViewDef {
+        name: name.to_string(),
+        base_relations: bases.iter().map(|b| b.to_string()).collect(),
+        body_sql: body.to_string(),
+        column_aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        columns: cols
+            .iter()
+            .map(|c| ColumnDef::new(*c, ColumnType::Text, true))
+            .collect(),
+        populated: false,
+    })
+    .expect("matview");
+}
+
 fn held(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>> {
     use redb::ReadableDatabase;
     let rt = s.db().begin_read().expect("read");
@@ -1386,6 +1433,105 @@ fn held_cursor_closure_rejects_every_corruption_shape_on_every_path() {
             "undecodable",
         ),
         (
+            "view alias count exceeds the body columns",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1",
+                    &["x", "y"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
+            "view alias count exceeds the body columns behind a matview",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "v",
+                    "t1",
+                    "SELECT a FROM t1",
+                    &["x", "y"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+                mk_matview(s, "r", &["v"]);
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
+            "matview alias count exceeds the body columns",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &["x", "y"], &["a"]);
+            },
+            "r",
+            "invalid stored view body",
+        ),
+        (
+            "matview column count differs from the body projection",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &[], &["a", "b"]);
+            },
+            "r",
+            "column count does not match body",
+        ),
+        (
+            "view duplicate aliases",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a, b FROM t1",
+                    &["x", "x"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            "r",
+            "invalid stored column alias",
+        ),
+        (
+            "view alias is not an identifier",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1",
+                    &["1 bad"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            "r",
+            "invalid stored column alias",
+        ),
+        (
+            "check option on a buffered body",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1 LIMIT 10",
+                    &[],
+                    crate::catalog::ViewCheckOption::Local,
+                );
+            },
+            "r",
+            "check option",
+        ),
+        (
             "matview body outside the allowed shape",
             |s| {
                 mk_table(s, "t1");
@@ -1484,5 +1630,57 @@ fn held_cursor_closure_rejects_stored_cte_views_without_relying_on_base_relation
             matches!(&r, Err(CatalogError::CorruptSchema(m)) if m.contains("invalid stored view body")),
             "{label}: {r:?}"
         );
+    }
+}
+
+/// 作成時に受理される形（列別名つきのビュー・matview、列名を明示した本文、`CHECK OPTION` つきの単純形ビュー）の
+/// 保存済み定義は、再検証でも受理される（誤拒否の確認）。
+#[test]
+fn held_cursor_closure_accepts_aliased_and_checked_definitions() {
+    let (_g, s) = open("priv-held-aliased-ok");
+    mk_table(&s, "t1");
+    put_view_full(
+        &s,
+        "v_al",
+        "t1",
+        "SELECT a, b FROM t1",
+        &["x"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    put_view_full(
+        &s,
+        "v_all",
+        "t1",
+        "SELECT a, b FROM t1",
+        &["x", "y"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    put_view_full(
+        &s,
+        "v_chk",
+        "t1",
+        "SELECT a FROM t1 WHERE a = 'x'",
+        &[],
+        crate::catalog::ViewCheckOption::Cascaded,
+    );
+    put_view_full(
+        &s,
+        "v_lim",
+        "t1",
+        "SELECT a FROM t1 LIMIT 10",
+        &["x"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    mk_matview_shaped(
+        &s,
+        "m_al",
+        &["t1"],
+        "SELECT a, b FROM t1",
+        &["x"],
+        &["x", "b"],
+    );
+    mk_matview_shaped(&s, "m_star", &["t1"], "SELECT * FROM t1", &[], &["a", "b"]);
+    for root in ["v_al", "v_all", "v_chk", "v_lim", "m_al", "m_star"] {
+        held(&s, &[root]).unwrap_or_else(|e| panic!("{root}: {e:?}"));
     }
 }

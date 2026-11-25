@@ -1019,10 +1019,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 作成時と同じ構造検証（描画は省く）へ通し、検証済みの依存先だけを辿る。許可形状外の本文は
                 // 破損として拒否する（fail-closed）。
-                let (first, deps) = crate::sql::allowlist::stored_view_body_relations(&tokens)
-                    .map_err(|_| {
-                        CatalogError::CorruptSchema("invalid stored view body".to_string())
-                    })?;
+                // 保存済みの列別名も渡して検証する（作成時は別名の件数を本文の出力列数と突き合わせる）。別名の識別子・
+                // 重複と、評価後射影形の本文に `CHECK OPTION` が付く組（作成時に拒否される）も破損として拒否する。
+                let check =
+                    crate::sql::allowlist::stored_view_body_check(&tokens, &def.column_aliases)
+                        .map_err(|_| {
+                            CatalogError::CorruptSchema("invalid stored view body".to_string())
+                        })?;
+                validate_stored_aliases(&def.column_aliases)?;
+                if check.buffered && def.check_option != super::ViewCheckOption::None {
+                    return Err(CatalogError::CorruptSchema(
+                        "view check option on a non-updatable body".to_string(),
+                    ));
+                }
+                let (first, deps) = (check.first, check.relations);
                 // 作成時の `validate_view_body_matches_base_relation` と同じ規則（ソート前の先頭参照と保存済みの
                 // `base_relation` の一致）。実行時の `sql::view::resolve_from` は `base_relation` を辿るため、本文と別の
                 // 表を指す破損を受理すると、実行で使う表の変更が指紋に入らない（fail-closed）。`WITH` を持つ本文は
@@ -1060,10 +1070,20 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                     crate::sql::lexer::tokenize_stored_view_body(&def.body_sql).map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
-                let body_relations = crate::sql::allowlist::stored_matview_body_relations(&tokens)
-                    .map_err(|_| {
-                        CatalogError::CorruptSchema("invalid stored view body".to_string())
-                    })?;
+                // 保存済みの列別名も渡して再検証する。別名の識別子・重複と、列名を明示した単純形本文の出力列数と
+                // 列スキーマの件数の対応（作成時は本文の出力列から列スキーマを導く）も突き合わせる。
+                let check =
+                    crate::sql::allowlist::stored_matview_body_check(&tokens, &def.column_aliases)
+                        .map_err(|_| {
+                            CatalogError::CorruptSchema("invalid stored view body".to_string())
+                        })?;
+                validate_stored_aliases(&def.column_aliases)?;
+                if check.simple_columns.is_some_and(|n| n != def.columns.len()) {
+                    return Err(CatalogError::CorruptSchema(
+                        "materialized view column count does not match body".to_string(),
+                    ));
+                }
+                let body_relations = check.relations;
                 let mut listed = def.base_relations.clone();
                 listed.sort();
                 listed.dedup();
@@ -1097,6 +1117,19 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
         ));
     }
     Ok(out)
+}
+
+/// 保存済みの列別名が作成時と同じ規則（各別名が識別子として妥当・重複なし）を満たすか。違反は `CorruptSchema`。
+fn validate_stored_aliases(aliases: &[String]) -> Result<()> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for alias in aliases {
+        if super::validate_identifier(alias).is_err() || !seen.insert(alias.as_str()) {
+            return Err(CatalogError::CorruptSchema(
+                "invalid stored column alias".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 辺（定義を持つ relation → その依存先）に循環があるか。残りの依存数と逆向きの辺を持つ Kahn の方式で、

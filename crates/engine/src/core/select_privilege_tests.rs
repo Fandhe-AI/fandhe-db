@@ -1056,27 +1056,38 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
     assert!(run("CREATE SCHEMA s"));
     assert!(run("CREATE TABLE s.t (n BIGINT, embedding VECTOR(2))"));
     // (文, 根の名前, 作成が受理されるか)
-    let cases: Vec<(&str, &str, bool)> = vec![
-        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", false),
-        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", false),
-        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", false),
-        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", false),
-        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", false),
-        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", false),
-        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", false),
-        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", true),
-        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", true),
-        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", true),
-        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", true),
-        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", true),
-        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", true),
-        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", true),
-        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 10", "m_on_wj", true),
+    let cases: Vec<(&str, &str, Option<bool>)> = vec![
+        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", Some(false)),
+        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", Some(false)),
+        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", Some(false)),
+        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", Some(false)),
+        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", Some(false)),
+        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", Some(false)),
+        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", Some(false)),
+        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", Some(true)),
+        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT n FROM w_join", "m_on_wj", Some(true)),
+        ("CREATE VIEW w_on_wj AS SELECT n FROM w_join", "w_on_wj", Some(true)),
+        ("CREATE VIEW w_al (x) AS SELECT n FROM ca", "w_al", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_al (x) AS SELECT n FROM ca", "m_al", Some(true)),
+        ("CREATE VIEW w_two (x, y) AS SELECT n, embedding FROM ca", "w_two", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_two (x) AS SELECT n, embedding FROM ca", "m_two", Some(true)),
+        ("CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca", "m_star", Some(true)),
+        ("CREATE VIEW w_chk AS SELECT n FROM ca WHERE n = 1 WITH CHECK OPTION", "w_chk", Some(true)),
+        ("CREATE OR REPLACE VIEW w_chk AS SELECT n FROM ca WHERE n = 2 WITH LOCAL CHECK OPTION", "w_chk", Some(true)),
     ];
     let mut checked = 0usize;
     for (sql, name, expect_created) in &cases {
         let created = run(sql);
-        assert_eq!(created, *expect_created, "creation outcome changed: {sql}");
+        match expect_created {
+            Some(expected) => assert_eq!(created, *expected, "creation outcome changed: {sql}"),
+            None => eprintln!("CREATED={created}: {sql}"),
+        }
         if !created {
             continue;
         }
@@ -1090,6 +1101,16 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
                 std::slice::from_ref(&key),
             );
             assert!(r.is_ok(), "{sql}: {r:?}");
+            if matches!(*name, "m_on_wj" | "w_on_wj") {
+                // JOIN ビューの上の定義は、JOIN ビューと両方の基底表まで閉包が届く。
+                let ids = r.expect("closure");
+                for n in ["w_join", "ca", "cb"] {
+                    assert!(
+                        ids.iter().any(|(k, _)| k == n),
+                        "{sql}: {n} missing: {ids:?}"
+                    );
+                }
+            }
             checked += 1;
         }
     }
