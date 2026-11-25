@@ -91,13 +91,13 @@ impl EngineCore {
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
-                let write_txn = txn.write_txn().ok_or_else(internal)?;
-                // 名前の存在確認は write txn 上で確定する（確定済みカタログは同じ Tx の変更を見ない）。
-                let exists = crate::catalog::materialized::relation_name_taken_read_only_in_txn(
-                    write_txn,
-                    stmt.name(),
-                )
-                .map_err(crate::sql::ddl::map_create_matview_error)?;
+                // 名前の存在確認（`42P07`・`IF NOT EXISTS` の skip）は、writer の取得後の確定済みスナップショットの
+                // 点引きで行う（先行する DDL を積んだ Tx は上で `0A000` 済みのため write txn の起点と一致する。何も
+                // 作らず、物理表を列挙しない）。最終的な衝突判定は `begin_streamed_create_in_txn` が write txn 上で行う。
+                let exists = self
+                    .storage
+                    .relation_name_taken_snapshot(stmt.name())
+                    .map_err(crate::sql::ddl::map_create_matview_error)?;
                 if exists {
                     // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。成功を返す直前に期限・切断を
                     // 即時確認する（writer の取得・存在確認中に生じた期限切れを成功へ変えない）。

@@ -682,6 +682,173 @@ fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn())
     panic!("{sql}: the statement never passed every check point");
 }
 
+/// 名前の存在確認は writer 取得後の確定済みスナップショットの点引きで行うため、先行する文が write txn に
+/// 何も積んでいない（何もしない DDL の no-op・savepoint で巻き戻した DDL・失敗した CREATE から戻った後）ときだけ
+/// 受理され、DDL を積んだ後の CREATE は `0A000` になる。最終的な衝突判定は write txn 上（`begin_streamed_create_in_txn`）。
+// tracked: #3533
+#[test]
+fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
+    let (core, _g) = new_core("s80-mv-snapshot-check");
+    let mut session = ddl_session();
+    // 何もしない DDL（`IF NOT EXISTS` の no-op）を 2 回挟んでも、DDL の印は立たず CREATE が通る。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    for _ in 0..2 {
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE IF NOT EXISTS docs (id BIGINT PRIMARY KEY, body TEXT)",
+        );
+    }
+    match tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS docs AS SELECT body FROM docs",
+    ) {
+        SqlOutcome::CreateMaterializedView(o) => assert!(o.skipped()),
+        other => panic!("unexpected {other:?}"),
+    }
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_n AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM mv_n").len(), 1);
+
+    // savepoint で巻き戻した DDL の名前は、巻き戻し後の CREATE が使える。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side (note TEXT)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW side AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM side").len(), 1);
+
+    // 同じ Tx で DDL を積んだ後は、同じ名前の CREATE も `0A000`（スナップショットが古い名前を見ない）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side2 (note TEXT)",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW side2 AS SELECT body FROM docs"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+
+    // 失敗した CREATE（既存名）から `ROLLBACK TO` で戻った後は、`IF NOT EXISTS` が skip で成功する。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW mv_n AS SELECT body FROM docs"
+        ),
+        "42P07"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s2");
+    match tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_n AS SELECT body FROM docs",
+    ) {
+        SqlOutcome::CreateMaterializedView(o) => assert!(o.skipped()),
+        other => panic!("unexpected {other:?}"),
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// 確認回数の単調性（`fire_after` が総確認数以上なら成功する）を使い、総確認数を二分探索で求める。行数が多く
+/// 確認点が増えた場合でも全点を回さずに済む。
+fn total_check_points(core: &EngineCore, sql: &str) -> u32 {
+    let (mut lo, mut hi) = (0u32, 1_000_000u32);
+    assert_eq!(tx_expiring_after(core, sql, hi), "ok", "{sql}");
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tx_expiring_after(core, sql, mid) == "ok" {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// 行数が間引き間隔（`CHECK_STRIDE` = 1024）を超えても、Tx 内の CREATE の符号化・一意性検査・挿入の各行ループで
+/// 期限切れが検出される（確認が行数に比例して増え、どの確認点で切れても `57014` で定義・実体が確定しない）。
+/// 検出した中断は文脈によらず伝播する（作成者以外の文脈でも握りつぶされない）。
+#[test]
+fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
+    let (core, _g) = new_core("s80-mv-expiry-rows");
+    // alice の可視行を 1100 行にする（1 文の複数行 INSERT）。
+    let values: Vec<String> = (10..1110)
+        .map(|id| format!("({id}, '[1.0, 0.0]', 'ja', 'r{id}')"))
+        .collect();
+    auto_ok(
+        &core,
+        "alice",
+        &format!(
+            "INSERT INTO docs (id, embedding, lang, body) VALUES {} USING OPERATION_ID 'op-bulk-expiry'",
+            values.join(", ")
+        ),
+    );
+    let sql = "CREATE MATERIALIZED VIEW mv_rows AS SELECT body FROM docs";
+    let total = total_check_points(&core, sql);
+    // 行ごとの確認（符号化・挿入）が足されているため、確認数は行数（1101）を十分に超える。
+    assert!(total > 2 * 1100, "total check points: {total}");
+    let absent = || {
+        assert_eq!(
+            auto_code(&core, "alice", "SELECT body FROM mv_rows"),
+            "42P01"
+        )
+    };
+    for fire_after in [
+        0,
+        1,
+        2,
+        total / 4,
+        total / 2,
+        total - 3,
+        total - 2,
+        total - 1,
+    ] {
+        assert_eq!(
+            tx_expiring_after(&core, sql, fire_after),
+            "57014",
+            "fire_after={fire_after} of {total}"
+        );
+        absent();
+    }
+    assert_eq!(tx_expiring_after(&core, sql, total), "ok");
+}
+
 /// 作成者以外の文脈の評価中・最後のカタログ変更後の最終確認点を含む全確認点で、Tx 内の CREATE は期限切れで
 /// 失敗し（`57014`）、定義と実体が確定しない。`WITH DATA` は作成者の文脈に加えて Public のみの文脈を評価するため、
 /// 通る確認点の数が `WITH NO DATA` より多い。

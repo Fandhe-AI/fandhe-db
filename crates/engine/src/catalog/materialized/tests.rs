@@ -689,7 +689,8 @@ fn streamed_refresh_replaces_all_contexts_on_commit() {
     let txn = s.begin_write_txn().expect("txn");
     let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
     let mut seen = Vec::new();
-    write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10).expect("write");
+    write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10, false)
+        .expect("write");
     finish_streamed_refresh_in_txn(&txn, &d, true).expect("finish");
     // 世代の bump は finish が bump_table_generation_in_txn で済ませている。
     crate::recovery::commit_boundary::commit(txn).expect("commit");
@@ -714,7 +715,7 @@ fn write_context_entity_rejects_oversized_tenant_even_without_rows() {
         let txn = s.begin_write_txn().expect("txn");
         let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
         let mut seen = Vec::new();
-        let err = write_context_entity_in_txn(&txn, &d, &long, &rows, &mut seen, 10)
+        let err = write_context_entity_in_txn(&txn, &d, &long, &rows, &mut seen, 10, false)
             .expect_err("must fail");
         assert!(is_context_local_failure(&err));
         assert!(seen.is_empty());
@@ -751,7 +752,8 @@ fn streamed_refresh_dropped_txn_keeps_old_entities() {
         let txn = s.begin_write_txn().expect("txn");
         let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
         let mut seen = Vec::new();
-        write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10).expect("write");
+        write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10, false)
+            .expect("write");
         finish_streamed_refresh_in_txn(&txn, &d, true).expect("finish");
         drop(txn);
     }
@@ -912,6 +914,7 @@ fn unique_index_is_enforced_per_context() {
         &[row("x", 1), row("x", 2)],
         &mut seen,
         10,
+        false,
     );
     assert!(matches!(res, Err(CatalogError::UniqueConstraintViolation)));
     drop(write_txn);
@@ -1013,27 +1016,4 @@ fn drop_materialized_views_restrict_ignores_dependents_in_the_same_statement() {
         .expect("both");
     assert_eq!(report.dropped, 2);
     assert!(report.cascaded.is_empty());
-}
-
-/// Tx 内の `CREATE MATERIALIZED VIEW` の存在確認は、未作成の内部表を空のまま作らず（表の一覧が変わらない）、
-/// 表・matview の名前を使用済みと判定する（Issue #3555）。
-#[test]
-fn name_taken_check_creates_no_empty_catalog_tables() {
-    let (_g, _p, s) = open("mv-name-taken-ro");
-    s.create_materialized_view(&def("mv_t")).expect("mv");
-    let txn = s.begin_write_txn().expect("w");
-    let names = |t: &redb::WriteTransaction| -> Vec<String> {
-        let mut v: Vec<String> = t
-            .list_tables()
-            .expect("list")
-            .map(|h| h.name().to_string())
-            .collect();
-        v.sort();
-        v
-    };
-    let before = names(&txn);
-    assert!(relation_name_taken_read_only_in_txn(&txn, "base").expect("table"));
-    assert!(relation_name_taken_read_only_in_txn(&txn, "mv_t").expect("matview"));
-    assert!(!relation_name_taken_read_only_in_txn(&txn, "ghost").expect("absent"));
-    assert_eq!(names(&txn), before);
 }

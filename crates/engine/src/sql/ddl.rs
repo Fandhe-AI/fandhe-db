@@ -3448,7 +3448,8 @@ pub(crate) fn map_create_matview_error(e: CatalogError) -> SqlSurfaceError {
             "materialized view definition or data cannot be stored",
         ),
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
-        // Tx 内の存在確認の列挙中に検出した期限切れ・切断（`relation_name_taken_read_only_in_txn`）。
+        // Tx 内の CREATE の符号化・一意性検査・挿入の行ループで検出した期限切れ・切断（`write_context_entity_in_txn` の
+        // `interruptible`）。文脈によらず `57014` で伝播する。
         CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
