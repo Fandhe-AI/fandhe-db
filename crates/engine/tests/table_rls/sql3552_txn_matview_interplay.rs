@@ -3,7 +3,7 @@
 //! - 改名・型変更・制約削除の後の `CREATE MATERIALIZED VIEW` は、同じ Tx の後続文の拒否（古い判定で読まない）として
 //!   `0A000` になる（受け皿 #3549）。
 //! - `CREATE MATERIALIZED VIEW` の後に同じ Tx で、そのマテビューの基底表を改名・型変更するのは、マテビューが
-//!   基底表を参照している間は依存オブジェクトとして拒否され（改名は `2BP01`、型変更は暫定ガードの `0A000`）、
+//!   基底表を参照している間は依存オブジェクトとして拒否され（応答コードは自動コミットと同じ写像・同じ依存判定）、
 //!   何も変えない。COMMIT 後もマテビューは壊れず元の基底表から読める。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -108,6 +108,16 @@ fn read_rows(core: &EngineCore, sql: &str) -> Result<usize, &'static str> {
     }
 }
 
+/// 同じ文を自動コミットで実行したときの応答コード（マテビュー作成済みの基底表）。Tx 内の応答がこれと同じ
+/// （同じ写像・同じ依存判定を通る）ことを確かめる基準にする。
+fn autocommit_code(ddl: &str) -> &'static str {
+    let (core, _g) = new_core("s3552-mv-auto");
+    auto_ok(&core, MV);
+    core.execute_sql_in_session(&ctx(), &mut ddl_session(), ddl)
+        .expect_err(ddl)
+        .wire_code()
+}
+
 const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 
 // tracked: #3549
@@ -140,11 +150,12 @@ fn create_matview_after_rename_or_alter_type_is_rejected_with_0a000() {
 #[test]
 // intentional: docs/design/alter-table-rename-table.md, docs/design/alter-table-rename-column.md
 fn alter_base_table_after_create_matview_is_refused_and_leaves_the_matview_intact() {
-    for (ddl, code) in [
-        ("ALTER TABLE docs RENAME TO docs2", "2BP01"),
-        ("ALTER TABLE docs RENAME COLUMN body TO body2", "0A000"),
-        ("ALTER TABLE docs ALTER COLUMN n TYPE BIGINT", "0A000"),
+    for ddl in [
+        "ALTER TABLE docs RENAME TO docs2",
+        "ALTER TABLE docs RENAME COLUMN body TO body2",
+        "ALTER TABLE docs ALTER COLUMN n TYPE BIGINT",
     ] {
+        let code = autocommit_code(ddl);
         let (core, _g) = new_core("s3552-mv-then");
         let mut session = ddl_session();
         let mut txn = core.new_session_transaction();
@@ -182,7 +193,7 @@ fn committed_matview_survives_refused_alter_of_its_base_table() {
         let mut txn = core.new_session_transaction();
         tx_ok(&core, &mut session, &mut txn, "BEGIN");
         let code = tx_code(&core, &mut session, &mut txn, ddl);
-        assert!(["2BP01", "0A000"].contains(&code), "{ddl}: {code}");
+        assert_eq!(code, autocommit_code(ddl), "{ddl}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(read_rows(&core, "SELECT body FROM mv"), Ok(1), "{ddl}");
         assert_eq!(read_rows(&core, "SELECT body FROM docs"), Ok(1), "{ddl}");
