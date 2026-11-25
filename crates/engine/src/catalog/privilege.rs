@@ -1023,6 +1023,9 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                     matches!(t, crate::sql::lexer::Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL"))
                 }) {
                     deps.extend(crate::sql::allowlist::lateral_table_names_in_body(&tokens));
+                    // 字句走査の弱点（文脈キーワードと同名の表・カンマ結合・JOIN の連鎖など）を、RLS の判定が使う
+                    // 位置走査（`relation_name::relation_positions` に基づく）との和集合で埋める。
+                    deps.extend(crate::sql::search_path::resolved_relation_names(&tokens));
                 }
                 deps.sort();
                 deps.dedup();
@@ -1122,12 +1125,11 @@ pub(crate) struct RelationFingerprintEntry {
 }
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
-/// 格納バイト列の `populated` のバイトだけを 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、版は 1 つだけ。
+/// 所有済みの格納バイト列の `populated` のバイトをその場で 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、版は 1 つだけ。
 /// 閉包（`held_cursor_definition_identity_in_txn`）が各 matview を既に復号して検証済みのため、ここでは復号し直さず、
 /// 作成時の検証つきの再エンコードも通さない（重複した基底表名などの保存値でも指紋を取るため）。短すぎる値は破損。
-fn normalize_materialized_definition(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut out = bytes.to_vec();
-    match out.get_mut(1) {
+fn normalize_materialized_definition(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+    match bytes.get_mut(1) {
         Some(populated) => *populated = 0,
         None => {
             return Err(CatalogError::CorruptSchema(
@@ -1135,7 +1137,7 @@ fn normalize_materialized_definition(bytes: &[u8]) -> Result<Vec<u8>> {
             ))
         }
     }
-    Ok(out)
+    Ok(bytes)
 }
 
 /// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。
@@ -1194,7 +1196,7 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
         // 表の定義は `table_definition` へ移し、同一性は種別（`Table`）に戻す（同じバイト列を二重に保持しない）。
         let (identity, table_definition) = match identity {
             RelationIdentity::MaterializedView(b) => (
-                RelationIdentity::MaterializedView(normalize_materialized_definition(&b)?),
+                RelationIdentity::MaterializedView(normalize_materialized_definition(b)?),
                 Vec::new(),
             ),
             RelationIdentity::TableSchema(b) => (RelationIdentity::Table, b),

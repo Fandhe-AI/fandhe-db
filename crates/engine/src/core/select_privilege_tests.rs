@@ -1345,3 +1345,60 @@ fn held_cursor_identity_reads_lateral_followed_by_join_words_as_a_table() {
         assert_ne!(*b, closure(n), "{n}: the table lateral must be tracked");
     }
 }
+
+/// 文脈キーワードと同名の表（引用）の後ろにカンマ結合の表を持つ LATERAL 本文。字句の段階では引用が失われ、
+/// `having`・`window`・`offset`・`group` は FROM 句の終端と区別できないため、ビューとして作成できない（`42601`）。
+/// 区別できる名前（`union`・`later`）は作成でき、閉包は後ろの表まで届き、その表の変更で指紋が変わる
+/// （無関係な表の作成・変更では変わらない）。
+#[test]
+fn held_cursor_identity_reaches_tables_after_context_keyword_named_tables() {
+    let f = fx("selpriv-held-keyword-named");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
+    for kw in ["having", "window", "offset", "group", "union", "later"] {
+        assert_eq!(
+            run(&format!(
+                "CREATE TABLE \"{kw}\" (n BIGINT, embedding VECTOR(2))"
+            )),
+            "ok"
+        );
+        let view = run(&format!(
+            "CREATE VIEW v_{kw} AS SELECT d.id AS did, t.n AS tn FROM ca d, \"{kw}\" k, cc, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100"
+        ));
+        if matches!(kw, "having" | "window" | "offset" | "group") {
+            assert_eq!(view, "42601", "{kw} must not be creatable");
+            continue;
+        }
+        assert_eq!(view, "ok", "{kw}");
+    }
+    let closure = |f: &Fx, name: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(f, name);
+        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    };
+    for kw in ["union", "later"] {
+        let name = format!("v_{kw}");
+        let before = closure(&f, &name);
+        for n in ["ca", "cb", "cc", kw] {
+            assert!(
+                before.iter().any(|(k, _)| k == n),
+                "{name}: {n} missing: {before:?}"
+            );
+        }
+        // 無関係な表の作成・変更では変わらない。
+        f.admin_run("CREATE TABLE zzz_unrelated (n BIGINT, embedding VECTOR(2))");
+        f.admin_run("ALTER TABLE zzz_unrelated ADD COLUMN extra TEXT");
+        assert_eq!(before, closure(&f, &name), "{name}: unrelated table");
+        // 後ろの表の変更で変わる。
+        f.admin_run(&format!("ALTER TABLE cc ADD COLUMN extra_{kw} TEXT"));
+        assert_ne!(
+            before,
+            closure(&f, &name),
+            "{name}: the table after the keyword-named one"
+        );
+        f.admin_run("DROP TABLE zzz_unrelated");
+    }
+}

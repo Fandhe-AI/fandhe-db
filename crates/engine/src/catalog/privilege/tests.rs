@@ -1758,7 +1758,7 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
     let off = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
     assert_ne!(on, off);
     assert_eq!(
-        normalize_materialized_definition(&on).expect("normalize"),
+        normalize_materialized_definition(on.clone()).expect("normalize"),
         off
     );
 
@@ -1886,4 +1886,57 @@ fn held_cursor_closure_treats_views_named_like_the_lateral_keyword_as_cycles() {
         held(&s2, &["lateral"]),
         Err(CatalogError::CorruptSchema(m)) if m.contains("cyclic")
     ));
+}
+
+/// 位置走査 `search_path::resolved_relation_names`（RLS の判定と同じ。`relation_name::relation_positions` に基づく）に、
+/// LATERAL の実表名の走査（`lateral_table_names_in_body`）を足した和集合が、保存済み本文の依存先として過不足なく列挙する形の表。
+/// 余分（列名・式・別名・関数名・CTE 名）も取りこぼしも出ない。文脈キーワードと同名の引用表（`having`・`window`・
+/// `offset`・`group`）の後ろのカンマ結合は、字句の段階では FROM 句の終端と区別できず、ビューとして作成できない
+/// （実 SQL の `held_cursor_identity_reaches_tables_after_context_keyword_named_tables` で固定）。このためここでは、
+/// それらの名前で余分が出ないことだけを確かめる。`"union" u, later z` のように集合演算子と同名の表の後ろのカンマ結合は、
+/// この位置走査は取りこぼす（作成できる形）が、作成時と同じ構造検証が返す依存先との和集合（閉包）で届く。
+#[test]
+fn resolved_relation_names_enumerates_exactly_the_relation_positions() {
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("SELECT a FROM t1, \"union\" u LIMIT 5", vec!["t1", "union"]),
+        ("SELECT a FROM t1, later z LIMIT 5", vec!["t1", "later"]),
+        ("SELECT a FROM t1 a JOIN t2 b ON a.a = b.a JOIN t3 c ON b.a = c.a LEFT JOIN t4 ON true, t5 LIMIT 5", vec!["t1", "t2", "t3", "t4", "t5"]),
+        ("SELECT a FROM t1 WHERE a IN (SELECT a FROM t2) AND EXISTS (SELECT 1 FROM t3 WHERE t3.a = t1.a) LIMIT 5", vec!["t1", "t2", "t3"]),
+        ("SELECT d.a FROM (SELECT a FROM t2) d LIMIT 5", vec!["t2"]),
+        ("SELECT EXTRACT(EPOCH FROM a), SUBSTRING(a FROM 1), TRIM(BOTH 'x' FROM a) FROM t1 WHERE a IS DISTINCT FROM 'x' LIMIT 5", vec!["t1"]),
+        ("SELECT a FROM t1 AS x, t2 y LIMIT 5", vec!["t1", "t2"]),
+        ("SELECT d.a FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t LIMIT 5", vec!["t1", "t2"]),
+        ("SELECT d.a FROM t1 d, LATERAL unnest(d.arr) AS u(v) LIMIT 5", vec!["t1"]),
+        ("SELECT d.a FROM t1 d JOIN lateral ON (d.a = lateral.a) JOIN LATERAL (SELECT b FROM t2 x WHERE x.b = d.b LIMIT 2) t ON true LIMIT 5", vec!["t1", "lateral", "t2"]),
+        ("SELECT d.a FROM t1 d JOIN lateral USING (a) LIMIT 5", vec!["t1", "lateral"]),
+        ("SELECT d.a FROM lateral JOIN t1 d ON (d.a = lateral.a) LIMIT 5", vec!["lateral", "t1"]),
+        ("SELECT d.a FROM t1 d, lateral WHERE (d.a = lateral.a) LIMIT 5", vec!["t1", "lateral"]),
+        ("SELECT d.a FROM t1 d, lateral, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b LIMIT 2) t LIMIT 5", vec!["t1", "lateral", "t2"]),
+    ];
+    let mut mismatches = Vec::new();
+    let union_of = |tokens: &[crate::sql::lexer::Token]| {
+        let mut got = crate::sql::search_path::resolved_relation_names(tokens);
+        got.extend(crate::sql::allowlist::lateral_table_names_in_body(tokens));
+        got.sort();
+        got.dedup();
+        got
+    };
+    for kw in ["having", "window", "offset", "group"] {
+        let sql = format!("SELECT a FROM t1, \"{kw}\" k, t9 LIMIT 5");
+        let tokens = crate::sql::lexer::tokenize(&sql).expect("tokenize");
+        let got = union_of(&tokens);
+        if let Some(extra) = got.iter().find(|n| !["t1", kw, "t9"].contains(&n.as_str())) {
+            mismatches.push(format!("{sql}: extra {extra}"));
+        }
+    }
+    for (sql, expected) in cases {
+        let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
+        let got = union_of(&tokens);
+        let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        if got != want {
+            mismatches.push(format!("{sql}\n   got  {got:?}\n   want {want:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
