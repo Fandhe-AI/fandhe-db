@@ -396,6 +396,12 @@ fn drop_permission_gate_comes_first_and_transactions_accept_drop() {
         assert_eq!(e.wire_code(), "42501", "{sql}");
     }
     assert!(query(&core, "alice", READ_MV).is_ok());
+    // Tx 内の DROP も、実行者が対象のすべての文脈を包含する場合に限り受理する（#3629。複数テナントの注入集合
+    // での拒否は `sql80_txn_matview_ddl.rs`）。ここは受理の確認のため alice だけを注入した core を使う。
+    let (storage, _p2, _g2) = open_storage("t42d-gate-txn");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("alice")]);
+    ok(&core, MV_BODY);
     let caller = ctx("alice");
     let mut session = allowed_session();
     let mut txn = core.new_session_transaction();

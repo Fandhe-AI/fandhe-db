@@ -15,12 +15,15 @@
 //! を除く）、REFRESH が先に消した旧実体や部分的な実体を COMMIT する経路は無い。
 //!
 //! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` で解決し、
-//! 成功応答の行数は実行者自身の文脈だけ。Tx 内の `WITH DATA` の CREATE・REFRESH は、実行者が対象のすべての
-//! 文脈を包含する場合に限り受理し、そうでなければ writer の取得・走査より前に固定文言の `42501` で拒否する
-//! （`authorize_txn_matview_targets`。#3629 の判断。他テナントの非公開行に依存する評価量が実行者の成否・
-//! 期限超過に表れないようにする）。認可済みの文脈は `MatviewTargets::Authorized` として本体へ渡すため、
-//! Tx で検査を飛ばす経路は無い。autocommit の扱いは #3632 で決める（本 PR では main の挙動のまま）。
-//! 包含する範囲の同一テナントの文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
+//! 成功応答の行数は実行者自身の文脈だけ。Tx 内の CREATE・REFRESH・DROP は、`WITH NO DATA`・`IF [NOT] EXISTS`・
+//! 存在しない名前を含めて、実行者が対象のすべての文脈（注入された文脈の集合）を包含する場合に限り受理し、
+//! そうでなければ writer の取得・名前の存在判定・走査・削除・カタログ変更より前に固定文言の `42501` で拒否する
+//! （`authorize_txn_matview_targets`。#3629 の判断。他テナントの非公開行に依存する評価量・削除量が実行者の
+//! 成否・期限超過に表れないようにする。判定は文の対象名に依存せず、名前の有無で応答は変わらない）。認可済みの
+//! 文脈は `MatviewTargets::Authorized`（認可関数でしか作れない）として本体へ渡すため、Tx で検査を飛ばす経路は
+//! 無い。autocommit の扱いは #3632 で決める（本 PR では main の挙動のまま）。認証構成から外した文脈の旧実体が
+//! 残っている場合に、削除の量が期限の成否に現れうる点だけは #3632 へ引き継ぐ。包含する範囲の同一テナントの
+//! 文脈の評価失敗は実行者へ返さない（期限・切断だけは伝播する）。
 //!
 //! 未対応の形（fail-closed の `0A000`。受け皿は #3533）:
 //! - SCHEMA 配下のマテビュー（内部キー `#<id>.<name>`）の CREATE・REFRESH・DROP
@@ -82,10 +85,9 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
-                // 実体化の認可（#3629）は writer の取得・名前の存在確認より前（権限の無い主体へ対象の有無を
-                // 返さない）。`WITH NO DATA` は実体化しないため対象外。結果は本体へ渡す（再解決しない）。
-                let targets =
-                    self.authorize_txn_matview_targets(ctx, stmt.name(), stmt.with_data())?;
+                // 実体化の認可（#3629。`WITH NO DATA` も対象）は writer の取得・名前の存在確認（`IF NOT EXISTS`
+                // の no-op を含む）より前（権限の無い主体へ対象の有無を返さない）。結果は本体へ渡す（再解決しない）。
+                let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -93,8 +95,10 @@ impl EngineCore {
                 let exists = crate::catalog::relation_name_exists_in_txn(write_txn, stmt.name())
                     .map_err(crate::sql::ddl::map_create_matview_error)?;
                 if exists {
-                    // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。
+                    // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。成功を返す直前に期限・切断を
+                    // 即時確認する（writer の取得・存在確認中に生じた期限切れを成功へ変えない）。
                     return if stmt.if_not_exists() {
+                        crate::interrupt::check_now()?;
                         Ok(SqlOutcome::CreateMaterializedView(
                             crate::sql::ddl::CreateMaterializedViewOutcome {
                                 skipped: true,
@@ -124,9 +128,9 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
-                // 実体化の認可（#3629）は writer の取得より前。結果は本体へ渡す（再解決しない）。
-                let targets =
-                    self.authorize_txn_matview_targets(ctx, stmt.name(), stmt.with_data())?;
+                // 実体化の認可（#3629。`WITH NO DATA` も対象）は writer の取得・旧実体の削除より前。結果は本体へ
+                // 渡す（再解決しない）。
+                let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 // 本体は先に旧実体を消すため、印は本体より前に立てる（失敗した Tx は COMMIT できない）。
                 txn.mark_ddl_started();
@@ -141,6 +145,9 @@ impl EngineCore {
                 if stmt.names().iter().any(|n| is_schema_key(n)) {
                     return Err(schema_scoped_unsupported());
                 }
+                // 実体化の認可（#3629）。DROP は全文脈の実体を消すため、`IF EXISTS` の no-op・存在判定・依存の列挙・
+                // 削除より前に、実行者が対象のすべての文脈を包含することを要求する（対象名に依存しない）。
+                let _authorized = self.authorize_txn_matview_targets(ctx, "")?;
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;

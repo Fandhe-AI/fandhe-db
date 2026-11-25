@@ -39,6 +39,32 @@ fn allowed_store(users: &[(&str, &str, &str)], allowed: &[&str]) -> UserStore {
 
 /// 3 テナントのユーザーストアから、`main.rs` と同じ導出で実体化対象文脈を注入した core を作る。
 fn spawn(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
+    spawn_with(
+        label,
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-b", "battery-staple"),
+            ("carol", "tenant-c", "staple-battery"),
+        ],
+    )
+}
+
+/// 同一テナント（`tenant-a`）だけのユーザーストア（alice は DDL 権限あり）。実行者が注入された全文脈を
+/// 包含するため、Tx 内の matview の 3 文が受理される構成。
+fn spawn_single_tenant(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
+    spawn_with(
+        label,
+        &[
+            ("alice", "tenant-a", "correct-horse"),
+            ("bob", "tenant-a", "battery-staple"),
+        ],
+    )
+}
+
+fn spawn_with(
+    label: &str,
+    users: &[(&str, &str, &str)],
+) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -51,14 +77,7 @@ fn spawn(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
             ],
         ))
         .expect("create table");
-    let store = allowed_store(
-        &[
-            ("alice", "tenant-a", "correct-horse"),
-            ("bob", "tenant-b", "battery-staple"),
-            ("carol", "tenant-c", "staple-battery"),
-        ],
-        &["alice"],
-    );
+    let store = allowed_store(users, &["alice"]);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_materialization_contexts(store.materialization_contexts().expect("contexts"));
     let core = Arc::new(core);
@@ -148,72 +167,134 @@ fn wire_with_data_tag_counts_only_the_creators_context_and_other_tenants_read_th
     );
 }
 
-/// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit の `WITH DATA` は従来どおり成功し、
-/// 明示 Tx 内の `WITH DATA` の CREATE・REFRESH だけが固定の `42501` で拒否される（#3629 の判断。
-/// autocommit の扱いは #3632 で決める）。拒否後は ROLLBACK でき、`WITH NO DATA` は Tx 内でも受理される。
+/// Tx 内の matview の 1 文を送り、`expected`（`Some(SQLSTATE)` なら ErrorResponse、`None` ならコマンドタグを
+/// 返す成功）を確かめて ROLLBACK する。
+fn in_tx_expect(stream: &mut std::net::TcpStream, sql: &str, expected: Option<&str>) {
+    send_simple_query(stream, "BEGIN");
+    assert_eq!(read_command_complete(stream), "BEGIN");
+    read_ready_for_query(stream);
+    send_simple_query(stream, sql);
+    match expected {
+        Some(sqlstate) => expect_error_response_with_sqlstate(stream, sqlstate),
+        None => {
+            let (kind, body) = read_message(stream);
+            assert_eq!(
+                kind,
+                b'C',
+                "{sql}: expected CommandComplete, got {:?}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+    }
+    read_ready_for_query(stream);
+    send_simple_query(stream, "ROLLBACK");
+    assert_eq!(read_command_complete(stream), "ROLLBACK");
+    read_ready_for_query(stream);
+}
+
+/// Tx 内の matview の 3 文（`WITH DATA`・`WITH NO DATA`・`IF [NOT] EXISTS`・存在する名前・しない名前）。
+const TX_MATVIEW_STATEMENTS: [&str; 11] = [
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT id FROM docs",
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT id FROM docs WITH NO DATA",
+    "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM docs",
+    "REFRESH MATERIALIZED VIEW mv",
+    "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+    "REFRESH MATERIALIZED VIEW ghost",
+    "DROP MATERIALIZED VIEW mv",
+    "DROP MATERIALIZED VIEW IF EXISTS mv",
+    "DROP MATERIALIZED VIEW ghost",
+    "DROP MATERIALIZED VIEW IF EXISTS ghost",
+];
+
+/// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit は従来どおり成功し、明示 Tx 内の matview の
+/// 3 文（`WITH NO DATA`・`IF [NOT] EXISTS`・存在しない名前を含む）はすべて、名前の有無によらず固定の `42501` で
+/// 拒否される（#3629 の判断。autocommit の扱いは #3632 で決める）。拒否後は ROLLBACK でき、何も変わらない。
 #[test]
-fn wire_cross_tenant_configuration_rejects_with_data_only_inside_a_transaction() {
+fn wire_cross_tenant_configuration_rejects_every_matview_statement_inside_a_transaction() {
     let (addr, _guard) = spawn("wire-mv-tx-cross");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     insert(&mut alice, 1, "ja");
-
-    send_simple_query(&mut alice, "BEGIN");
-    assert_eq!(read_command_complete(&mut alice), "BEGIN");
-    read_ready_for_query(&mut alice);
+    // autocommit は複数テナントの構成でも成功する（main と同じ）。
     send_simple_query(
         &mut alice,
-        "CREATE MATERIALIZED VIEW mv_tx AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
     );
-    expect_error_response_with_sqlstate(&mut alice, "42501");
-    read_ready_for_query(&mut alice);
-    send_simple_query(&mut alice, "ROLLBACK");
-    assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
+    assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
 
-    // 何も作られていない。
-    send_simple_query(&mut alice, "SELECT id FROM mv_tx LIMIT 10");
+    for sql in TX_MATVIEW_STATEMENTS {
+        in_tx_expect(&mut alice, sql, Some("42501"));
+    }
+    // 何も変わっていない: `mv` は読め、`mv_new` は作られていない。
+    let (ids, _) = read_ids(&mut alice, "SELECT id FROM mv LIMIT 10");
+    assert_eq!(ids, vec!["1".to_string()]);
+    send_simple_query(&mut alice, "SELECT id FROM mv_new LIMIT 10");
     expect_error_response_with_sqlstate(&mut alice, "42P01");
     read_ready_for_query(&mut alice);
 
-    // `WITH NO DATA` は Tx 内でも受理され、Tx 内の REFRESH（`WITH DATA`）は 42501。
-    send_simple_query(&mut alice, "BEGIN");
-    assert_eq!(read_command_complete(&mut alice), "BEGIN");
-    read_ready_for_query(&mut alice);
-    send_simple_query(
-        &mut alice,
-        "CREATE MATERIALIZED VIEW mv_tx AS SELECT id FROM docs WITH NO DATA",
-    );
-    assert_eq!(
-        read_command_complete(&mut alice),
-        "CREATE MATERIALIZED VIEW"
-    );
-    read_ready_for_query(&mut alice);
-    send_simple_query(&mut alice, "COMMIT");
-    assert_eq!(read_command_complete(&mut alice), "COMMIT");
-    read_ready_for_query(&mut alice);
-    send_simple_query(&mut alice, "BEGIN");
-    assert_eq!(read_command_complete(&mut alice), "BEGIN");
-    read_ready_for_query(&mut alice);
-    send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv_tx");
-    expect_error_response_with_sqlstate(&mut alice, "42501");
-    read_ready_for_query(&mut alice);
-    send_simple_query(&mut alice, "ROLLBACK");
-    assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
-    read_ready_for_query(&mut alice);
-
-    // autocommit は複数テナントの構成でも成功する（main と同じ）。
-    send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv_tx");
+    // autocommit の REFRESH・DROP も従来どおり成功する。
+    send_simple_query(&mut alice, "REFRESH MATERIALIZED VIEW mv");
     assert_eq!(
         read_command_complete(&mut alice),
         "REFRESH MATERIALIZED VIEW"
     );
     read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "DROP MATERIALIZED VIEW mv");
+    assert_eq!(read_command_complete(&mut alice), "DROP MATERIALIZED VIEW");
+    read_ready_for_query(&mut alice);
+}
+
+/// 認証構成のテナントが 1 つ（実行者が全文脈を包含する）なら、同じ 11 文が Tx 内で受理される。
+/// 存在の有無による通常のエラー（`42P07`・`42P01`）は従来どおり。
+#[test]
+fn wire_single_tenant_configuration_accepts_matview_statements_inside_a_transaction() {
+    let (addr, _guard) = spawn_single_tenant("wire-mv-tx-single");
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    insert(&mut alice, 1, "ja");
     send_simple_query(
         &mut alice,
-        "CREATE MATERIALIZED VIEW mv_auto AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
+    let expected: [Option<&str>; 11] = [
+        None,
+        None,
+        Some("42P07"),
+        None,
+        None,
+        None,
+        Some("42P01"),
+        None,
+        None,
+        Some("42P01"),
+        None,
+    ];
+    let mut observed = Vec::new();
+    for sql in TX_MATVIEW_STATEMENTS {
+        send_simple_query(&mut alice, "BEGIN");
+        assert_eq!(read_command_complete(&mut alice), "BEGIN");
+        read_ready_for_query(&mut alice);
+        send_simple_query(&mut alice, sql);
+        let (kind, body) = read_message(&mut alice);
+        let shown = if kind == b'E' {
+            String::from_utf8_lossy(&body).replace('\0', " ")
+        } else {
+            "ok".to_string()
+        };
+        observed.push((sql, shown));
+        read_ready_for_query(&mut alice);
+        send_simple_query(&mut alice, "ROLLBACK");
+        assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
+        read_ready_for_query(&mut alice);
+    }
+    for ((sql, shown), expected) in observed.iter().zip(expected) {
+        match expected {
+            None => assert_eq!(shown, "ok", "{sql}: {observed:?}"),
+            Some(code) => assert!(shown.contains(code), "{sql}: {shown}"),
+        }
+    }
 }
 
 /// `WITH NO DATA` は定義だけを作り（タグ `CREATE MATERIALIZED VIEW`）、読み取りは `55000`。

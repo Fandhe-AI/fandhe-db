@@ -707,7 +707,7 @@ fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("bob"), &mut session, &insert_sql(30, "b2"))
         .expect("bob insert");
-    // `WITH NO DATA` は実体化しないため受理される。
+    // autocommit の `WITH NO DATA` は従来どおり受理される（Tx 内の拒否の対象は別途確かめる）。
     auto_ok(
         &core,
         "alice",
@@ -737,17 +737,15 @@ fn cross_tenant_contexts_are_rejected_inside_a_transaction() {
     // 何も変わっていない: 定義は未実体化のまま、`fresh` は作られていない。
     assert_eq!(auto_code(&core, "alice", READ_MV), "55000");
     assert_eq!(auto_code(&core, "alice", "SELECT body FROM fresh"), "42P01");
-    // `REFRESH ... WITH NO DATA` は実体化しないため受理される。
-    let mut session = ddl_session();
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
+    // `WITH NO DATA` の REFRESH・DROP も同じく拒否される（旧実体の削除量が実行者の成否に表れないように。#3629）。
+    for sql in [
         "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
-    );
-    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        "DROP MATERIALIZED VIEW mv",
+        "DROP MATERIALIZED VIEW IF EXISTS ghost",
+        "CREATE MATERIALIZED VIEW fresh AS SELECT body FROM docs WITH NO DATA",
+    ] {
+        assert_eq!(tx_once(&core, sql).0, "42501", "{sql}");
+    }
 }
 
 /// autocommit は別テナントの文脈を含む注入集合でも main と同じく成功し、文脈ごとの実体を作る
@@ -906,6 +904,8 @@ fn expiry_inside_a_matview_ddl_transaction_never_succeeds_and_leaves_no_trace() 
         "REFRESH MATERIALIZED VIEW mv",
         "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
         "DROP MATERIALIZED VIEW mv",
+        "DROP MATERIALIZED VIEW IF EXISTS ghost",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
     ] {
         assert_eq!(tx_expiring_after(&core, sql, 0), "57014", "{sql}");
         assert_eq!(texts(&core, "alice", READ_MV), before, "{sql}");
@@ -913,6 +913,92 @@ fn expiry_inside_a_matview_ddl_transaction_never_succeeds_and_leaves_no_trace() 
 
     assert_eq!(texts(&core, "alice", READ_MV), before);
     assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
+}
+
+/// 新しい Tx で `sql` を 1 文だけ実行して ROLLBACK し、`(SQLSTATE（成功は "ok"）, エラーの全文言)` を返す。
+fn tx_once(core: &EngineCore, sql: &str) -> (&'static str, String) {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(core, &mut session, &mut txn);
+    let result = tx(core, &mut session, &mut txn, sql);
+    tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+    match result {
+        Ok(_) => ("ok", String::new()),
+        Err(e) => (e.wire_code(), format!("{e} {}", e.client_message())),
+    }
+}
+
+/// Tx 内の matview の 3 文（`WITH DATA`・`WITH NO DATA`・`IF [NOT] EXISTS`・存在する名前・しない名前）。
+const TX_MATVIEW_STATEMENTS: [&str; 11] = [
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs",
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs WITH NO DATA",
+    "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+    "REFRESH MATERIALIZED VIEW mv",
+    "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+    "REFRESH MATERIALIZED VIEW ghost",
+    "DROP MATERIALIZED VIEW mv",
+    "DROP MATERIALIZED VIEW IF EXISTS mv",
+    "DROP MATERIALIZED VIEW ghost",
+    "DROP MATERIALIZED VIEW IF EXISTS ghost",
+];
+
+/// 実行者が注入された全文脈を包含する構成では、Tx 内の 11 文が通常どおり受理される（存在の有無による
+/// `42P07`・`42P01` は従来どおり）。包含しない構成では、11 文のすべて（`WITH NO DATA`・`DROP`・`IF [NOT] EXISTS`
+/// の no-op・存在しない名前を含む）が、名前の有無によらず同じ固定文言の `42501` で拒否され、何も変わらない（#3629）。
+#[test]
+fn every_matview_statement_in_a_transaction_is_accepted_or_rejected_by_inclusion() {
+    let expected_inclusive = [
+        "ok", "ok", "42P07", "ok", "ok", "ok", "42P01", "ok", "ok", "42P01", "ok",
+    ];
+    let (inclusive, _g1) = new_core("s80-mv-matrix-in");
+    auto_ok(&inclusive, "alice", MV_BODY);
+    for (sql, expected) in TX_MATVIEW_STATEMENTS.iter().zip(expected_inclusive) {
+        assert_eq!(tx_once(&inclusive, sql).0, expected, "inclusive: {sql}");
+    }
+
+    let (exclusive, _g2) = new_cross_tenant_core("s80-mv-matrix-ex");
+    auto_ok(&exclusive, "alice", MV_BODY);
+    let mut messages = Vec::new();
+    for sql in TX_MATVIEW_STATEMENTS {
+        let (code, message) = tx_once(&exclusive, sql);
+        assert_eq!(code, "42501", "exclusive: {sql}");
+        for word in ["bob", "carol", "ghost", "mv"] {
+            assert!(!message.contains(word), "{sql}: {message}");
+        }
+        messages.push(message);
+    }
+    // 名前の有無（存在する・しない）・WITH DATA／NO DATA・IF [NOT] EXISTS で応答が変わらない。
+    assert!(messages.windows(2).all(|w| w[0] == w[1]), "{messages:?}");
+    // 何も変わっていない。
+    assert_eq!(texts(&exclusive, "alice", READ_MV).len(), 1);
+    assert_eq!(
+        auto_code(&exclusive, "alice", "SELECT body FROM mv_new"),
+        "42P01"
+    );
+}
+
+/// DDL を積んだ後の matview の読み取りの扱い（設計記録の記述を `check_post_ddl_statement` の実装と照合する）。
+#[test]
+fn matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules() {
+    let (core, _g) = new_core("s80-mv-read-after-ddl");
+    auto_ok(&core, "alice", MV_BODY);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side (note TEXT)",
+    );
+    let code = tx(&core, &mut session, &mut txn, "SELECT body FROM mv")
+        .map(|_| "ok")
+        .unwrap_or_else(|e| e.wire_code());
+    assert_eq!(
+        code, "0A000",
+        "a matview read after DDL in the same transaction is rejected (check_post_ddl_statement)"
+    );
 }
 
 /// 実行者の許可可視性が対象の文脈より狭いなら、同一テナントでも Tx 内で拒否される（#3629）。

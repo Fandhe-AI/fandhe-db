@@ -349,9 +349,10 @@ impl RowCheck {
 }
 
 /// 成功を返す直前の最終確認（Issue #3555）。間引きを通さず、期限と poll スタック（切断・キャンセル）を
-/// 即時に評価する。`CHECK_STRIDE` 間引きの [`check`] は直前の書き込み中に生じた期限切れ・切断を
-/// 見逃しうるため、MATERIALIZED VIEW の DDL 本体が最後のカタログ変更の後に呼ぶ（自動コミットでは
-/// この後の commit が確定になる）。抑止区間・再入の扱いは [`check`] と同一。
+/// 即時に評価する。`CHECK_STRIDE` 間引きの [`check`] は直前の書き込み中に生じた期限切れ・切断を見逃しうるため、
+/// 明示・暗黙 Tx 内の MATERIALIZED VIEW の DDL（`core/txn_matview_ddl.rs` と、認可済みの文脈で呼ばれる
+/// `core/matview_exec.rs` の共有の本体）が、最後のカタログ変更の後・`IF [NOT] EXISTS` の no-op の成功の直前に
+/// 呼ぶ。autocommit の matview 本体は main のまま呼ばない（#3632）。抑止区間・再入の扱いは [`check`] と同一。
 pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
     check_due()
 }

@@ -1351,6 +1351,10 @@ impl Storage {
         if_exists: bool,
         behavior: DropBehavior,
     ) -> Result<DropMaterializedViewsReport> {
+        // 識別子の検証は writer の取得より前（main と同じ順。不正な名前は writer を待たずに拒否する）。
+        for name in names {
+            validate_relation_key(name)?;
+        }
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;

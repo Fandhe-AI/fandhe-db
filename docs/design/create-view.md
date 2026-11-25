@@ -609,11 +609,14 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 ### 構文と判定順序（fail-closed）
 
 - `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <名前> [(<別名>, ...)] AS <本文> [WITH [NO] DATA]`
-  （#1664）: 構文 `42601` → DDL 権限 `42501`（名前解決より先）→ 明示トランザクション内 `0A000`
-  → 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
+  （#1664）: 構文 `42601` → DDL 権限 `42501`（名前解決より先）→ （明示・暗黙トランザクション内は
+  Issue #3555 で受理。Tx 内は、同じ Tx で DDL を積んだ後と SCHEMA 配下が `0A000`、注入された全文脈を実行者が
+  包含しない構成が `42501`〔`WITH NO DATA` を含み、writer の取得・名前の存在判定より前。#3629〕。
+  autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
   → 文脈ごとの評価（行数が `--max-result-rows` 超過で `54000`）。
-- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → 明示
-  トランザクション内 `0A000` → `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
+- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → `42501`
+  → （Tx 内は受理。DDL を積んだ後と SCHEMA 配下は `0A000`、全文脈を包含しない構成は `42501`。#3629）
+  → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
   （無ければ `42P01`、表・ビュー・索引の名前なら `42809`）→ 列形状の再検証（`0A000`）→
   照合順序 → 文脈ごとの評価と逐次書き込み → commit（1 回）。
 - `DROP MATERIALIZED VIEW [IF EXISTS] n1[, n2 ...] [CASCADE|RESTRICT]`（#1667）: `42501` →

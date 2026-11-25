@@ -52,8 +52,12 @@ pub(super) enum MatviewTargets {
     Autocommit(AutocommitToken),
     /// Tx の入口（`core/txn_matview_ddl.rs`）が [`EngineCore::authorize_txn_matview_targets`] で解決・
     /// 認可（#3629）した文脈。本体はこの値を再解決せずそのまま使うため、Tx で検査を飛ばせない。
-    Authorized(Vec<PolicyContext>),
+    Authorized(AuthorizedContexts),
 }
+
+/// 認可済みの実体化対象の文脈。中身（フィールド）が非公開で、[`EngineCore::authorize_txn_matview_targets`]
+/// 以外からは作れない（Tx の入口が認可を経ずに [`MatviewTargets::Authorized`] を作れないようにする）。
+pub(super) struct AuthorizedContexts(Vec<PolicyContext>);
 
 /// [`MatviewTargets::Autocommit`] を `matview_exec.rs` の中でだけ作れるようにする印（フィールドが非公開）。
 pub(super) struct AutocommitToken(());
@@ -114,27 +118,26 @@ impl EngineCore {
         Ok(contexts)
     }
 
-    /// 明示・暗黙 Tx の入口（`core/txn_matview_ddl.rs`）が、本体へ渡す実体化対象の文脈を解決して認可する
-    /// （#3629 の判断。P0。autocommit は対象外で、判断は #3632）。`WITH DATA` では、対象のどの文脈についても
-    /// 実行者がその文脈の見える行をすべて見られる（同一テナントで可視性が包含される）場合に限り受理し、
-    /// 満たさなければ固定文言の `42501` を返す。入口が writer の取得・名前の存在判定・カタログ読み取りより
-    /// 前に呼ぶため、他テナントの非公開行に依存する評価量・失敗が、実行者の文の成否・所要時間・期限超過
-    /// （`57014`・`54000`）に表れない（fail-closed）。エラーに対象文脈のテナント・件数を含めない。判定は
-    /// 文脈の値だけで決まり、データには触れない。`WITH NO DATA` は実体化しないため対象外（空の集合）。
+    /// 明示・暗黙 Tx の入口（`core/txn_matview_ddl.rs`）が、matview の 3 文（CREATE・REFRESH・DROP。
+    /// `WITH NO DATA`・`IF [NOT] EXISTS` を含む）の実行前に、実体化対象の文脈を解決して認可する
+    /// （#3629 の判断。P0。autocommit は対象外で、判断は #3632）。対象のどの文脈についても、実行者が
+    /// その文脈の見える行をすべて見られる（同一テナントで可視性が包含される）場合に限り受理し、満たさなければ
+    /// 固定文言の `42501` を返す。判定は注入された文脈の集合と実行者の値だけで決まり、文の対象名・存在・
+    /// 本文・データに依存しないため、名前の有無で応答が変わらない。入口が writer の取得・名前の存在判定
+    /// （`IF [NOT] EXISTS` の no-op を含む）・カタログ読み取り・旧実体の削除より前に呼ぶので、他テナントの
+    /// 非公開行に依存する評価量・削除量が、実行者の文の成否・所要時間・期限超過（`57014`・`54000`）に表れない
+    /// （fail-closed）。エラーに対象文脈のテナント・件数を含めない。DROP は文脈を使わないので `matview_name`
+    /// に空文字を渡す（SCHEMA 配下の絞り込みを掛けない）。
     pub(super) fn authorize_txn_matview_targets(
         &self,
         executor: &PolicyContext,
         matview_name: &str,
-        with_data: bool,
     ) -> Result<MatviewTargets, SqlSurfaceError> {
-        if !with_data {
-            return Ok(MatviewTargets::Authorized(Vec::new()));
-        }
         let contexts = self.materialization_contexts_for(executor, matview_name)?;
         if !contexts.iter().all(|c| executor.covers_all_visible_to(c)) {
             return Err(SqlSurfaceError::InsufficientPrivilege);
         }
-        Ok(MatviewTargets::Authorized(contexts))
+        Ok(MatviewTargets::Authorized(AuthorizedContexts(contexts)))
     }
 
     /// 本文（格納形）を、文脈ごとに実行できる 1 つの読み取り文へ変える。1 文脈あたりの行数上限
@@ -294,7 +297,7 @@ impl EngineCore {
                 MatviewTargets::Autocommit(_) => {
                     self.materialization_contexts_for(creator, stmt.name())?
                 }
-                MatviewTargets::Authorized(contexts) => contexts,
+                MatviewTargets::Authorized(contexts) => contexts.0,
             };
             let creator_key = ContextKey::from_context(creator);
             let mut seen: Vec<ContextKey> = Vec::new();
@@ -475,7 +478,7 @@ impl EngineCore {
             MatviewTargets::Autocommit(_) => {
                 self.materialization_contexts_for(refresher, &def.name)?
             }
-            MatviewTargets::Authorized(contexts) => contexts,
+            MatviewTargets::Authorized(contexts) => contexts.0,
         };
         let refresher_key = ContextKey::from_context(refresher);
         let mut seen: Vec<ContextKey> = Vec::new();

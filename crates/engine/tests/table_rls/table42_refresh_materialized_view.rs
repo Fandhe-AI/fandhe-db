@@ -409,6 +409,9 @@ fn gate_order_and_transaction_acceptance() {
         &core,
         "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
     );
+    exec_ok(&core, "alice", &insert_sql("alice", 100, "a-new"));
+    let q = "SELECT body FROM mv LIMIT 100";
+    assert!(!has(&core, "alice", q, "a-new"));
     let caller = ctx("alice");
     let mut session = allowed_session();
     let mut txn = core.new_session_transaction();
@@ -424,6 +427,12 @@ fn gate_order_and_transaction_acceptance() {
     .expect("refresh in txn is accepted");
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
         .expect("commit");
+    // COMMIT 後は REFRESH の結果（基表の新しい行）が読める。
+    assert!(has(&core, "alice", q, "a-new"));
+    assert_eq!(
+        bodies(&core, "alice", q),
+        bodies(&core, "alice", "SELECT body FROM docs LIMIT 100")
+    );
 }
 
 #[test]
