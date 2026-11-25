@@ -495,29 +495,9 @@ impl EngineCore {
 }
 
 impl CorePlHost<'_, '_> {
-    /// トリガ発火文脈の 1 文を解析ゲートへ通す（実行しない）。発火文脈には `BEGIN` 時点のスナップショットが無く、
-    /// 確定済みのカタログで解析する。呼び出し元が式スコープの時刻（`trigger_firing_clock_scope`）を張っておく。
-    pub(super) fn parse_trigger_tokens(
-        &mut self,
-        tokens: Vec<Token>,
-    ) -> Result<ParsedSql, SqlSurfaceError> {
-        // parse 中の定数式畳み込みがセッション TimeZone を読む。
-        let _scopes = session_time_zone_scope(self.session);
-        let _body_parse = BodyParseScope::enter();
-        let resolver = self.core.schema_resolver_for(self.ctx, self.session);
-        self.core.parse_tokens_gated(
-            tokens,
-            self.session,
-            self.ctx.tenant_id(),
-            Some(&resolver),
-            None,
-        )
-    }
-
     /// トリガ発火文脈（[`HostTxn::Trigger`]）の 1 文の実行。許可リスト解析（権限ゲートは派生セッションの
     /// ロールで効く）→ 共通ゲート（文種・`USING OPERATION_ID`／`PARTITIONED`・揮発性）→ 本モジュールの
     /// 許可リストの順で、許可した形以外は固定文言の `0A000`（既存の `execute_in_active_txn` へ流さない）。
-    /// 変数と列の衝突は、許可リストの拒否の後・実行の直前に `42702` にする。
     pub(super) fn run_tokens_trigger(
         &mut self,
         tokens: Vec<Token>,
@@ -531,7 +511,20 @@ impl CorePlHost<'_, '_> {
         // 式スコープの時刻は発火 1 回の入口（`trigger_firing_clock_scope`）が張っている。無い入口から直接
         // 呼ばれた場合に備え、ここでは無ければ補う（通常は張り済みで何もしない）。
         let _clock_scope = self.core.trigger_firing_clock_scope()?;
-        let parsed = self.parse_trigger_tokens(tokens)?;
+        let parsed = {
+            // parse 中の定数式畳み込みがセッション TimeZone を読む。
+            let _scopes = session_time_zone_scope(self.session);
+            let _body_parse = BodyParseScope::enter();
+            let resolver = self.core.schema_resolver_for(self.ctx, self.session);
+            // 発火文脈には `BEGIN` 時点のスナップショットが無い。確定済みのカタログで解析する。
+            self.core.parse_tokens_gated(
+                tokens,
+                self.session,
+                self.ctx.tenant_id(),
+                Some(&resolver),
+                None,
+            )?
+        };
         let writes = self.gate_parsed(&parsed)?;
         // UPDATE の WHERE 内のサブクエリは本体の UPDATE では拒否するため、束縛・実行の前に判定しておく。
         let has_subquery = EngineCore::is_subquery_predicate_dml(&parsed);
@@ -543,7 +536,6 @@ impl CorePlHost<'_, '_> {
                 if crate::sql::const_select::calls_routine(&validated, self.session.udfs()) {
                     return Err(unsupported(BODY_UNSUPPORTED));
                 }
-                self.raise_active_conflict()?;
                 self.core.execute_validated_in_session(
                     self.ctx,
                     self.session,
@@ -551,7 +543,6 @@ impl CorePlHost<'_, '_> {
                 )
             }
             ParsedSql::Insert(stmt) if writes => {
-                self.raise_active_conflict()?;
                 // 書き込みの試行を数える（`EXCEPTION` が巻き戻せないブロックで捕捉しないため。成功・失敗を問わない）。
                 if let HostTxn::Trigger(b) = &mut self.txn {
                     b.write_attempts = b.write_attempts.saturating_add(1);
@@ -561,7 +552,6 @@ impl CorePlHost<'_, '_> {
                     .map(CoreOutcome::Insert)
             }
             ParsedSql::Update(form) if writes => {
-                self.raise_active_conflict()?;
                 // 書き込みの試行を数える（`INSERT` と同じ理由）。
                 if let HostTxn::Trigger(b) = &mut self.txn {
                     b.write_attempts = b.write_attempts.saturating_add(1);
@@ -571,7 +561,6 @@ impl CorePlHost<'_, '_> {
                     .map(CoreOutcome::Update)
             }
             ParsedSql::Delete(stmt) if writes => {
-                self.raise_active_conflict()?;
                 // 書き込みの試行を数える（INSERT の腕と同じ。成功・失敗を問わず、実行の前に数える）。
                 if let HostTxn::Trigger(b) = &mut self.txn {
                     b.write_attempts = b.write_attempts.saturating_add(1);
@@ -591,7 +580,6 @@ impl CorePlHost<'_, '_> {
                 if matches!(&stmt, Statement::Select(v) if v.using_plan().is_some()) {
                     return Err(unsupported(BODY_UNSUPPORTED));
                 }
-                self.raise_active_conflict()?;
                 self.core
                     .execute_trigger_select(handle, self.ctx, self.session, stmt)
             }

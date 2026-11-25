@@ -1596,8 +1596,13 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   同じ Tx で作った表・追加した列・索引と食い違わない。スレッドローカルのオーバーレイには頼らない（データ変更 CTE などからも呼ばれるため）。
   世代キャッシュには触れない（V4）。DML の実行本体は世代キャッシュを lookup も insert もしない。
 - **許可リスト**: `check_post_ddl_statement` に `UPDATE`・`DELETE`・`TRUNCATE` を `INSERT` と同じ条件（DROP・SCHEMA の DDL の後でない）で加えた。
-  トリガの有無の判定は確定済みカタログを読むが、トリガの DDL は保護対象 DDL として別の分岐で後続文を拒否するため、この分岐に来る Tx では
-  確定済みと write txn のトリガ定義が一致する（変更不要）。
+  トリガ本体の名前解決・型解決・変数と列の衝突検査は確定済みカタログを読むため、同じ Tx の DDL と食い違いうる。そこで、最上位の
+  `UPDATE`・`DELETE`・`TRUNCATE` が行・文トリガを発火しうる場合は、書き込みの前に固定文言の `0A000` で拒否する（`check_post_ddl_triggers`。
+  受け皿は #3533）。判定は共有 write txn 上のトリガ・外部キーのカタログだけで行い（対象表と、外部キーの参照アクションで波及しうる
+  子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）、行数・行の内容・他テナントの行に依存しない
+  （0 件でも拒否する）。参照アクションが `NO ACTION`・`RESTRICT` の子表も保守的に数える。`INSERT` 起点の発火（本体・トリガ本体の中の
+  `UPDATE`／`DELETE`・`ON CONFLICT DO UPDATE`・外部キーの連鎖）は main と同じく通す。拡張クエリの Execute は DDL 後の DML をすべて `0A000` にする既存の規則のままで、
+  PL/pgSQL（`DO`・ルーチン呼び出し）からの `UPDATE`・`DELETE`・`TRUNCATE` も DDL 後は到達しない。
 - **`search_path` の解決**: 未修飾名の解決（`with_search_path_lookup`）の表の存在確認は、DDL を積んだ Tx の文の区間では `sql::txn_overlay` の
   重ね見も参照する。確定済みカタログだけを見ると、同じ Tx で作った `public.t`（`search_path = public, s` では先順位）を見落とし、後順位の確定済みの同名表（`s.t`）へ解決して別の表を
   変更してしまう。同名表が複数の SCHEMA にあるときの更新先は回帰テストで固定した。
@@ -1605,3 +1610,4 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   （`truncate_tables_unchecked` の既存の規則。DDL 済みの Tx でも同じ）。許可リストの `TRUNCATE` は `RESTART IDENTITY` 無し、または所有 SEQUENCE の無い表に限る。
 - **残した `0A000`**: `UPDATE ... FROM`・`DELETE ... USING`（独自の read txn を開く）・`MERGE`・データ変更 CTE・ビュー経由の更新は #3533、DROP の後は #3549。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
+- **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。

@@ -240,6 +240,89 @@ pub(super) fn check_post_ddl_statement(
     }
 }
 
+/// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
+/// （Issue #3546。受け皿は #3533）。トリガ本体の名前解決・型解決・衝突検査は確定済みカタログを読むため、
+/// 同じ Tx の DDL（`ADD COLUMN`・表の作成）と食い違いうる。main が受理している `INSERT` 起点の発火は変えず、
+/// 起点の文の種類（クライアントが出した最上位の文）だけで判定する。
+///
+/// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
+/// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
+/// 行の内容・他テナントや不可視の行には依存しないため、データによる応答差が出ない（0 件でも拒否する）。
+/// 参照アクションが `NO ACTION`・`RESTRICT` の子表も、保守的に波及しうるものとして数える（fail-closed）。
+/// トリガは自テナントの定義だけを引く。文言は文の種類だけで、表名・トリガの有無の詳細を含まない。
+pub(super) fn check_post_ddl_triggers(
+    tenant: &str,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
+    use crate::catalog::DropBehavior;
+    use crate::sql::allowlist::{DeleteStatement, ValidatedUpdateForm};
+    if !txn.has_ddl() {
+        return Ok(());
+    }
+    let parsed = parsed.peel_session_route();
+    // (起点の表, 起点のイベント, 外部キーで波及する子表を辿るか, 子表で見るイベント)
+    let (targets, op_bits, cascade, child_bits): (Vec<String>, u8, bool, u8) = match parsed {
+        ParsedSql::Update(form) => {
+            let name = match form {
+                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
+                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
+            };
+            (
+                vec![name],
+                TriggerEvents::UPDATE,
+                true,
+                TriggerEvents::UPDATE | TriggerEvents::DELETE,
+            )
+        }
+        ParsedSql::Delete(stmt) => {
+            let name = match stmt {
+                DeleteStatement::SingleRow(v) => v.table_name.clone(),
+                DeleteStatement::Predicate(v) => v.table_name().to_string(),
+            };
+            (
+                vec![name],
+                TriggerEvents::DELETE,
+                true,
+                TriggerEvents::UPDATE | TriggerEvents::DELETE,
+            )
+        }
+        ParsedSql::Truncate(t) => (
+            t.table_names.clone(),
+            TriggerEvents::TRUNCATE,
+            t.behavior == DropBehavior::Cascade,
+            TriggerEvents::TRUNCATE,
+        ),
+        _ => return Ok(()),
+    };
+    let write_txn = txn.write_txn().ok_or_else(internal)?;
+    let has_trigger = |table: &str, bits: u8| -> Result<bool, SqlSurfaceError> {
+        let defs = list_triggers_in_txn(write_txn, tenant, table).map_err(|_| internal())?;
+        Ok(defs.iter().any(|d| d.events.bits() & bits != 0))
+    };
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: Vec<(String, u8)> = targets.into_iter().map(|t| (t, op_bits)).collect();
+    while let Some((table, bits)) = queue.pop() {
+        if !seen.insert(table.clone()) {
+            continue;
+        }
+        if has_trigger(&table, bits)? {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
+            ));
+        }
+        if cascade {
+            let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &table)
+                .map_err(|_| internal())?;
+            for (child, _fk) in children {
+                queue.push((child.name, child_bits));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 拡張クエリの Execute（Parse・Bind 済みの [`ParsedSql`] を実行する入口）で、DDL を積んだ Tx に実行してよいか
 /// 判定する（SQL-80・Issue #3313。V7。受け皿は #3311）。Parse・Bind は確定済みカタログで文を束縛・検証して
 /// おり、同じ Tx で変更した表のスキーマと食い違いうるため、DDL・Tx 制御・`SET`/`SHOW` だけを許す。

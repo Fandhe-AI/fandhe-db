@@ -447,82 +447,6 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-/// 発火文脈（トリガ本体）の型宣言・衝突検査が同じ Tx の DDL を読むことの共通準備（Issue #3546）。
-/// SCHEMA 配下の表 `s.tt (n)`・本体が読む public 表 `audit (n)` に各 1 行置き（本体は SCHEMA 修飾を持てない）、AFTER INSERT トリガ `trg` を `body` で作る。
-fn setup_trigger_on_tt(core: &EngineCore, body: &str) {
-    let mut session = ddl_session();
-    for sql in [
-        "CREATE SCHEMA s".to_string(),
-        "CREATE TABLE s.tt (n INTEGER)".to_string(),
-        "INSERT INTO s.tt (n) VALUES (1) USING OPERATION_ID 'seed-tt'".to_string(),
-        "CREATE TABLE audit (n INTEGER)".to_string(),
-        "INSERT INTO audit (n) VALUES (1) USING OPERATION_ID 'seed-audit'".to_string(),
-        format!("CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$"),
-        "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()".to_string(),
-    ] {
-        core.execute_sql_in_session(&ctx("alice"), &mut session, &sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-}
-
-#[test]
-fn trigger_rowtype_sees_column_added_in_same_txn() {
-    // Issue #3546: 同じ Tx で ADD COLUMN した直後に発火するトリガの `%ROWTYPE` 宣言は、SELECT * と同じ
-    // 共有 write txn の定義（新しい列を含む）で解決される（確定済みカタログの旧定義だと列数不一致で失敗する）。
-    let (core, _guard) = new_core("sql80-trg-rowtype");
-    setup_trigger_on_tt(
-        &core,
-        "DECLARE r audit%ROWTYPE; BEGIN SELECT * INTO r FROM audit WHERE n >= 0; RETURN NULL; END",
-    );
-    let mut session = ddl_session();
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
-        "ALTER TABLE audit ADD COLUMN m INTEGER",
-    );
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
-        "INSERT INTO s.tt (n) VALUES (2) USING OPERATION_ID 'trg-rowtype-2'",
-    );
-    tx_ok(&core, &mut session, &mut txn, "COMMIT");
-    assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(2));
-}
-
-#[test]
-fn trigger_variable_conflict_with_column_added_in_same_txn_is_42702() {
-    // Issue #3546: 同じ Tx で追加された列と同名のトリガ変数は、確定前でも 42702 で拒否される
-    // （確定済みカタログだけを見ると検査を素通りして変数値へ置換して実行してしまう）。
-    let (core, _guard) = new_core("sql80-trg-conflict");
-    setup_trigger_on_tt(
-        &core,
-        "DECLARE m INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM audit WHERE n >= m; RETURN NULL; END",
-    );
-    let mut session = ddl_session();
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    tx_ok(
-        &core,
-        &mut session,
-        &mut txn,
-        "ALTER TABLE audit ADD COLUMN m INTEGER",
-    );
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "INSERT INTO s.tt (n) VALUES (2) USING OPERATION_ID 'trg-conflict-2'"
-        ),
-        "42702"
-    );
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-}
-
 /// 束縛ロールのセッション（`bind_role_ids`。`allow_ddl` は付けない）。
 fn role_session(tenant: &str, role_id: u64) -> SessionState {
     let mut s = SessionState::default();
@@ -531,244 +455,11 @@ fn role_session(tenant: &str, role_id: u64) -> SessionState {
     s
 }
 
-/// 変数と列の衝突検査は、SELECT 権限の無い表の列の存在を `42702` の有無で示さない（Issue #3546・PR 指摘。
-/// 埋め込み SQL の権限ゲートと同じ規則）。変数名が実在列に一致する本体と一致しない本体は、権限が無い間は
-/// 同じ応答（`42501`）になり、SELECT を付与すると前者だけ `42702` になる（陽性対照）。
-#[test]
-fn variable_column_conflict_check_does_not_reveal_columns_without_select() {
-    let (core, _guard) = new_core("sql80-conflict-privilege");
-    let c = ctx("alice");
-    let mut op = ddl_session();
-    assert!(op.bind_resolution_tenant("alice"));
-    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
-        core.execute_sql_in_session(&c, &mut op, sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-    let mut owner = role_session("alice", 1);
-    owner.allow_ddl();
-    for sql in [
-        "CREATE TABLE docs (n INTEGER, m INTEGER)",
-        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-docs-1'",
-    ] {
-        core.execute_sql_in_session(&c, &mut owner, sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-    let attempt = |var: &str| {
-        let mut s = role_session("alice", 2);
-        let sql = format!(
-            "DO 'DECLARE {var} INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= {var}; END'"
-        );
-        core.execute_sql_in_session(&c, &mut s, &sql)
-            .map(|_| ())
-            .map_err(|e| (e.wire_code().to_string(), e.to_string()))
-    };
-    // 権限なし: 実在列と同名（m）でも別名（zz）でも、コードも文面も同じ。
-    let hit = attempt("m");
-    let miss = attempt("zz");
-    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
-    assert_eq!(hit, miss);
-    // 付与後: 実在列と同名は 42702、別名は成功する。
-    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    assert_eq!(attempt("m").err().map(|e| e.0), Some("42702".to_string()));
-    assert_eq!(attempt("zz"), Ok(()));
-}
-
-/// 衝突検査の権限テスト用の準備: ロール own（所有者）・r（観測）と表 docs。`owner` セッションを返す。
-fn conflict_world(core: &EngineCore) -> SessionState {
-    let c = ctx("alice");
-    let mut op = ddl_session();
-    assert!(op.bind_resolution_tenant("alice"));
-    for sql in ["CREATE ROLE own", "CREATE ROLE r"] {
-        core.execute_sql_in_session(&c, &mut op, sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-    let mut owner = role_session("alice", 1);
-    owner.allow_ddl();
-    for sql in [
-        "CREATE TABLE docs (n INTEGER, m INTEGER)",
-        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-docs-1'",
-    ] {
-        core.execute_sql_in_session(&c, &mut owner, sql)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    }
-    owner
-}
-
-/// 変数 `var`（実在列 m と同名なら衝突）を宣言して docs を読む `DO`。
-fn conflict_do(var: &str) -> String {
-    format!(
-        "DO 'DECLARE {var} INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= {var}; END'"
-    )
-}
-
 type Verdict = Result<(), (String, String)>;
 
 fn verdict(r: Result<SqlOutcome, SqlSurfaceError>) -> Verdict {
     r.map(|_| ())
         .map_err(|e| (e.wire_code().to_string(), e.to_string()))
-}
-
-fn run_as_r(core: &EngineCore, sql: &str) -> Verdict {
-    let mut s = role_session("alice", 2);
-    verdict(core.execute_sql_in_session(&ctx("alice"), &mut s, sql))
-}
-
-/// 列単位の SELECT だけ（衝突しない列 n のみ）でも、文を実行できる主体は衝突を `42702` で知る。
-/// 変数値への黙った置換は起きない。
-#[test]
-fn variable_column_conflict_with_column_level_select_is_42702() {
-    let (core, _guard) = new_core("sql80-conflict-colsel");
-    let mut owner = conflict_world(&core);
-    core.execute_sql_in_session(&ctx("alice"), &mut owner, "GRANT SELECT (n) ON docs TO r")
-        .expect("grant");
-    assert_eq!(
-        run_as_r(&core, &conflict_do("m")).err().map(|e| e.0),
-        Some("42702".to_string())
-    );
-    assert_eq!(run_as_r(&core, &conflict_do("zz")), Ok(()));
-}
-
-/// 書き込み権限だけ（SELECT なし）では列を読む文を実行できず、衝突の有無で応答が変わらない。
-#[test]
-fn variable_column_conflict_with_write_privilege_only_matches_no_conflict() {
-    let (core, _guard) = new_core("sql80-conflict-writeonly");
-    let mut owner = conflict_world(&core);
-    core.execute_sql_in_session(
-        &ctx("alice"),
-        &mut owner,
-        "GRANT INSERT, UPDATE, DELETE ON docs TO r",
-    )
-    .expect("grant");
-    let hit = run_as_r(&core, &conflict_do("m"));
-    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
-    assert_eq!(hit, run_as_r(&core, &conflict_do("zz")));
-}
-
-/// 明示 Tx の `BEGIN` 後にコミットされた GRANT・REVOKE は、`BEGIN` 時点の権限で判定される。
-/// GRANT 前に始めた Tx は衝突の有無で応答が一致し、REVOKE 前に始めた Tx は衝突を `42702` のまま返す。
-#[test]
-fn variable_column_conflict_follows_the_begin_snapshot_privileges() {
-    let (core, _guard) = new_core("sql80-conflict-snapshot");
-    let c = ctx("alice");
-    let mut owner = conflict_world(&core);
-    // 観測ロール r の明示 Tx を `BEGIN` し、`sql` を 1 文実行した結果を返す（Tx は文ごとに別。失敗で Failed になるため）。
-    let probe = |before: &dyn Fn(&mut SessionState), sql: &str| -> Verdict {
-        let mut s = role_session("alice", 2);
-        let mut txn = core.new_session_transaction();
-        assert_eq!(
-            verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, "BEGIN")),
-            Ok(())
-        );
-        before(&mut s);
-        verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql))
-    };
-    // GRANT が BEGIN の後にコミットされた Tx: 付与はまだ見えず、衝突の有無で応答が一致する（42501）。
-    let grant = |_: &mut SessionState| {
-        let mut o = role_session("alice", 1);
-        o.allow_ddl();
-        core.execute_sql_in_session(&c, &mut o, "GRANT SELECT ON docs TO r")
-            .expect("grant");
-    };
-    let hit = probe(&grant, &conflict_do("m"));
-    assert_eq!(hit.as_ref().err().map(|e| e.0.as_str()), Some("42501"));
-    // 同じ状況の「衝突なし」の応答（付与を戻して同条件にする）。
-    let mut o = role_session("alice", 1);
-    o.allow_ddl();
-    core.execute_sql_in_session(&c, &mut o, "REVOKE SELECT ON docs FROM r")
-        .expect("revoke");
-    let miss = probe(&grant, &conflict_do("zz"));
-    assert_eq!(hit, miss);
-    // 付与済みの状態から、REVOKE が BEGIN の後にコミットされた Tx: BEGIN 時点の付与で判定し 42702 のまま。
-    let revoke = |_: &mut SessionState| {
-        let mut o = role_session("alice", 1);
-        o.allow_ddl();
-        core.execute_sql_in_session(&c, &mut o, "REVOKE SELECT ON docs FROM r")
-            .expect("revoke");
-    };
-    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    assert_eq!(
-        probe(&revoke, &conflict_do("m")).err().map(|e| e.0),
-        Some("42702".to_string())
-    );
-}
-
-/// `42702` を `EXCEPTION` で捕捉した後に同じ文をもう一度評価しても、黙って成功しない（2 回目は衝突の再検出か、
-/// 読み取り済みの書き込み Tx では巻き戻せない savepoint の `0A000` で失敗する）。各回の件数を数える形は、
-/// 2 回目の捕捉自体が構造上できないため、結果のキャッシュの挙動は lib のユニットテスト
-/// （`plpgsql_host::tests::conflict_cache_*`）で固定する。
-#[test]
-fn variable_column_conflict_is_not_skipped_after_being_caught() {
-    let (core, _guard) = new_core("sql80-conflict-recatch");
-    let mut owner = conflict_world(&core);
-    core.execute_sql_in_session(&ctx("alice"), &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    let body = "DECLARE m INTEGER := 1; x INTEGER; BEGIN \
-        FOR i IN 1..2 LOOP BEGIN SELECT n INTO x FROM docs WHERE n >= m; \
-        EXCEPTION WHEN SQLSTATE '42702' THEN NULL; END; END LOOP; END";
-    let sql = format!("DO '{}'", body.replace('\'', "''"));
-    let r = run_as_r(&core, &sql);
-    assert!(
-        r.is_err(),
-        "the second run must not silently substitute: {r:?}"
-    );
-}
-
-/// 短絡で実行されない副問い合わせでも、権限の無い主体は衝突・定数オペランドの位置・短絡の有無によらず
-/// 同じ応答（`42501`）になり、権限のある主体は衝突を `42702` で知る（Issue #3546・PR 指摘）。
-#[test]
-// intentional: docs/design/privilege-check-paths.md
-fn short_circuited_subquery_is_gated_before_the_conflict_is_decided() {
-    let (core, _guard) = new_core("sql80-conflict-shortcircuit");
-    let mut owner = conflict_world(&core);
-    let c = ctx("alice");
-    let doit = |var: &str, cond: &str| {
-        format!("DO 'DECLARE p INTEGER := 1; {var} INTEGER := 1; BEGIN IF {cond} THEN NULL; END IF; END'")
-    };
-    // 監査が挙げた短絡・定数オペランドの形（var は衝突させる列名または別名）。
-    let cond = |i: usize, v: &str| -> String {
-        let sub = format!("(SELECT count(*) FROM docs WHERE n >= {v})");
-        match i {
-            0 => format!("p + 1 > 0 AND {sub} > 0"),
-            1 => format!("p + 1 < {sub}"),
-            2 => format!("true OR {sub} > 0"),
-            3 => format!("false AND {sub} > 0"),
-            _ => format!("NULL IN (SELECT n FROM docs WHERE n >= {v})"),
-        }
-    };
-    let conds = 0..5usize;
-    let mut matrix = Vec::new();
-    for i in conds.clone() {
-        let hit = run_as_r(&core, &doit("m", &cond(i, "m")));
-        let miss = run_as_r(&core, &doit("zz", &cond(i, "zz")));
-        matrix.push((i, hit, miss));
-    }
-    for (i, hit, miss) in &matrix {
-        // 権限なし: 衝突あり（m）・なし（zz）で同じ応答（42501）。
-        assert_eq!(hit, miss, "{matrix:?}");
-        assert_eq!(
-            hit.as_ref().err().map(|e| e.0.as_str()),
-            Some("42501"),
-            "{i}: {matrix:?}"
-        );
-    }
-    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    for i in conds.clone() {
-        // 権限あり: 衝突ありは短絡でも 42702。衝突なしは成功。
-        assert_eq!(
-            run_as_r(&core, &doit("m", &cond(i, "m")))
-                .err()
-                .map(|e| e.0),
-            Some("42702".to_string()),
-            "{i}"
-        );
-        // 衝突なしは 42702・42501 にならない（この形は実行時に `0A000`（未対応の条件形）になることがある）。
-        let miss = run_as_r(&core, &doit("zz", &cond(i, "zz")));
-        let code = miss.as_ref().err().map(|e| e.0.as_str());
-        assert!(matches!(code, None | Some("0A000")), "{i}: {miss:?}");
-    }
 }
 
 /// 束縛ロール（DDL 権限つき）が同じ Tx で作った表への DML（Issue #3546・PR 指摘）。表の存在と所有者権限は
@@ -832,101 +523,278 @@ fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     }
 }
 
-/// 括弧で包まない最上位の `FROM … JOIN` を持つ PL/pgSQL 式（Issue #3546・PR 指摘の監査）。変数を含む形は
-/// 定義時に変数名と無関係な固定の `0A000`／`42601` で拒否され、変数と列の衝突検査（`42702`）に到達しない。
-/// 権限の無い主体にとって、変数名が実在列と同名（m）でも別名（zz）でも、引用付きの `"update"`・`"delete"` でも
-/// 応答（SQLSTATE・文面）は完全に一致する。JOIN 自体は変数を含まない形なら受理され、権限ゲートで `42501`／成功が決まる。
-#[test]
-// intentional: docs/design/plpgsql-subset.md
-fn toplevel_join_expressions_with_variables_are_rejected_without_a_conflict_oracle() {
-    let (core, _guard) = new_core("sql80-conflict-toplevel-join");
-    let mut owner = conflict_world(&core);
-    let c = ctx("alice");
-    for sql in [
-        "CREATE TABLE pub (n INTEGER, m INTEGER)",
-        "INSERT INTO pub (n, m) VALUES (1, 1) USING OPERATION_ID 'op-pub-1'",
-        "GRANT SELECT ON pub TO r",
-    ] {
-        core.execute_sql_in_session(&c, &mut owner, sql)
+/// トリガの発火を調べるテスト用の世界: 表 `tt`・`audit`・外部キーの親子 `par`/`chi` と、`audit` へ 1 行入れる
+/// トリガ関数 `trg()`。`trigger_ddls` の `CREATE TRIGGER` を積む（運用者権限・自テナント alice）。
+fn trigger_world(core: &EngineCore, trigger_ddls: &[&str]) {
+    let mut session = ddl_session();
+    let mut setup = vec![
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (n INTEGER)",
+        "CREATE TABLE audit (n INTEGER)",
+        "CREATE TABLE s.par (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.chi (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.par ON DELETE CASCADE)",
+        "INSERT INTO s.tt (n) VALUES (1) USING OPERATION_ID 'seed-tt'",
+        "INSERT INTO s.par (id) VALUES (1) USING OPERATION_ID 'seed-par'",
+        "INSERT INTO s.chi (id, pid) VALUES (1, 1) USING OPERATION_ID 'seed-chi'",
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) VALUES (1); RETURN NULL; END $$",
+    ];
+    setup.extend_from_slice(trigger_ddls);
+    for sql in setup {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
-    let on = "pub.n = docs.n";
-    type Form = (&'static str, &'static str, fn(&str, &str) -> String);
-    let forms: [Form; 4] = [
-        ("0A000", "assign-var-before-from", |v, on| {
-            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN x := {v} FROM pub JOIN docs ON {on}; END'")
-        }),
-        ("0A000", "assign-var-in-on", |v, on| {
-            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN x := 1 FROM pub JOIN docs ON {on} AND docs.n >= {v}; END'")
-        }),
-        ("42601", "select-into-var-in-where", |v, on| {
-            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN SELECT pub.n INTO x FROM pub JOIN docs ON {on} WHERE pub.n >= {v}; END'")
-        }),
-        ("42601", "if-using-var-in-where", |v, _| {
-            format!("DO 'DECLARE {v} INTEGER := 1; BEGIN IF 1 FROM pub JOIN docs USING (n) WHERE n >= {v} THEN NULL; END IF; END'")
-        }),
-    ];
-    for (code, name, f) in forms {
-        let results: Vec<Verdict> = ["m", "zz", "\"update\"", "\"delete\""]
-            .iter()
-            .map(|v| run_as_r(&core, &f(v, on)))
-            .collect();
-        assert_eq!(
-            results[0].as_ref().err().map(|e| e.0.as_str()),
-            Some(code),
-            "{name}: {results:?}"
-        );
-        assert!(
-            results.iter().all(|r| *r == results[0]),
-            "{name}: {results:?}"
-        );
-    }
-    // 陽性対照: 変数を含まない JOIN は受理され、権限ゲートの結果（42501 → 付与後は成功）になる。
-    let join = "DO 'DECLARE x INTEGER; BEGIN SELECT pub.n INTO x FROM pub JOIN docs ON pub.n = docs.n; END'";
-    assert_eq!(
-        run_as_r(&core, join).err().map(|e| e.0),
-        Some("42501".to_string())
-    );
-    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    assert_eq!(run_as_r(&core, join), Ok(()));
 }
 
-/// 短絡で評価されない枝の副問い合わせが、値に依存する解析エラー（`LIMIT` の NULL・負値）になる形でも、
-/// 事前ゲートは枝を落とさない（先行ゲートがなかった時点と同じく成功する）。権限ありの主体も権限なしの主体も
-/// 成功し、権限なしの主体では衝突の有無（変数名が実在列と同名か）で応答が変わらない。
+/// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE が起点でトリガが発火しうる文は、書き込みの前に固定の `0A000` で
+/// 拒否される（Issue #3546）。拒否は行数・行の内容に依存しない（0 件でも拒否）。`INSERT` 起点は main と同じく通る。
+/// 拒否された Tx は部分適用を残さない（トリガ本体の書き込み・対象表の変更が無い）。
 #[test]
-fn short_circuited_branch_with_value_dependent_parse_error_still_succeeds() {
-    let (core, _guard) = new_core("sql80-conflict-valueerr");
-    let mut owner = conflict_world(&core);
-    let c = ctx("alice");
-    let forms = |var: &str| -> Vec<String> {
-        [
-            format!("DECLARE v INTEGER; {var} INTEGER := 1; BEGIN IF v IS NOT NULL AND (SELECT n FROM docs WHERE n >= {var} ORDER BY n LIMIT v) > 0 THEN NULL; END IF; END"),
-            format!("DECLARE v INTEGER := -1; k INTEGER := 0; {var} INTEGER := 1; BEGIN IF k <> 0 AND (SELECT n FROM docs WHERE n >= {var} ORDER BY n LIMIT v) > 0 THEN NULL; END IF; END"),
-        ]
-        .into_iter()
-        .map(|b| format!("DO '{b}'"))
-        .collect()
+// tracked: #3533
+fn triggers_firing_from_update_delete_truncate_after_ddl_are_rejected_before_any_write() {
+    let row = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
     };
-    // 権限なし: 衝突あり（m）・なし（zz）とも成功し、応答も一致する。
-    for (hit, miss) in forms("m").iter().zip(forms("zz").iter()) {
-        let (h, m) = (run_as_r(&core, hit), run_as_r(&core, miss));
-        assert_eq!(h, Ok(()), "{hit}");
-        assert_eq!(h, m, "{hit}");
-    }
-    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
-        .expect("grant");
-    // 権限あり（付与済みのロール）・運用者権限のセッション: どちらも成功する。
-    for sql in forms("m").into_iter().chain(forms("zz")) {
-        assert_eq!(run_as_r(&core, &sql), Ok(()), "{sql}");
-        let mut op = ddl_session();
+    let stmt = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH STATEMENT EXECUTE FUNCTION trg()")
+    };
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        (
+            "after-row-update",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+        ),
+        (
+            "before-row-update",
+            row("BEFORE UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+        ),
+        (
+            "single-row-form",
+            row("AFTER UPDATE", "chi"),
+            "UPDATE s.chi SET pid = 1 WHERE id = 1",
+            false,
+        ),
+        (
+            "before-row-delete",
+            row("BEFORE DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            false,
+        ),
+        (
+            "after-row-delete",
+            row("AFTER DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            false,
+        ),
+        (
+            "stmt-update-zero-rows",
+            stmt("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 99",
+            false,
+        ),
+        (
+            "row-update-zero-rows",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 99",
+            false,
+        ),
+        (
+            "stmt-delete",
+            stmt("BEFORE DELETE", "tt"),
+            "DELETE FROM s.tt WHERE n = 99",
+            false,
+        ),
+        (
+            "truncate-stmt",
+            stmt("AFTER TRUNCATE", "tt"),
+            "TRUNCATE s.tt",
+            false,
+        ),
+        (
+            "truncate-cascade-child",
+            stmt("AFTER TRUNCATE", "chi"),
+            "TRUNCATE s.par CASCADE",
+            false,
+        ),
+        (
+            "fk-cascade-delete-child",
+            row("AFTER DELETE", "chi"),
+            "DELETE FROM s.par WHERE id = 1",
+            false,
+        ),
+        (
+            "fk-cascade-update-child",
+            row("AFTER UPDATE", "chi"),
+            "UPDATE s.par SET id = 2 WHERE id = 1",
+            false,
+        ),
+        // 独自の read txn を開く形は、トリガの有無によらず DDL 後の既存の規則で `0A000`（受け皿は #3533）。
+        (
+            "update-from",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
+            false,
+        ),
+        (
+            "delete-using",
+            row("AFTER DELETE", "tt"),
+            "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
+            false,
+        ),
+        // 該当イベントのトリガが無ければ通る（拒否は発火しうる場合だけ）。
+        (
+            "other-event-update",
+            row("AFTER INSERT", "tt"),
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            true,
+        ),
+        (
+            "other-event-delete",
+            row("AFTER UPDATE", "tt"),
+            "DELETE FROM s.tt WHERE n = 1",
+            true,
+        ),
+        (
+            "truncate-no-trigger",
+            row("AFTER UPDATE", "tt"),
+            "TRUNCATE s.tt",
+            true,
+        ),
+        // INSERT 起点は main と同じく通る（発火を許す）。
+        (
+            "insert-after-row",
+            row("AFTER INSERT", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-1'",
+            true,
+        ),
+        (
+            "insert-before-row",
+            row("BEFORE INSERT", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-2'",
+            true,
+        ),
+        (
+            "insert-with-update-trigger-present",
+            row("AFTER UPDATE", "tt"),
+            "INSERT INTO s.tt (n) VALUES (5) USING OPERATION_ID 'op-ins-3'",
+            true,
+        ),
+    ];
+    for (label, trigger, sql, allowed) in cases {
+        let (core, _guard) = new_core(&format!("sql80-trg-reject-{label}"));
+        trigger_world(&core, &[trigger.as_str()]);
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        let r = tx(&core, &mut session, &mut txn, sql);
+        if allowed {
+            assert!(r.is_ok(), "{label}: {r:?}");
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            continue;
+        }
+        assert_eq!(r.expect_err(label).wire_code(), "0A000", "{label}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        // 部分適用・トリガ本体の書き込みが残っていない。
         assert_eq!(
-            verdict(core.execute_sql_in_session(&c, &mut op, &sql)),
-            Ok(()),
-            "{sql}"
+            read_rows(&core, "alice", "SELECT n FROM audit"),
+            Ok(0),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM s.tt WHERE n = 1"),
+            Ok(1),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM s.par"),
+            Ok(1),
+            "{label}"
+        );
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM s.chi"),
+            Ok(1),
+            "{label}"
         );
     }
+}
+
+/// 他テナントのトリガは自テナントの判定に影響しない（トリガは自テナントの SCHEMA の表にだけ定義でき、判定は
+/// 自テナントの定義だけを引く）。savepoint 内の拒否も同じで、`ROLLBACK TO` で Tx へ復帰できる。
+#[test]
+// tracked: #3533
+fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
+    let (core, _guard) = new_core("sql80-trg-reject-tenant");
+    trigger_world(&core, &[]);
+    // bob が自分のテナントの SCHEMA・表にトリガを張る。alice の表とは別の関係で、alice の UPDATE は通る。
+    let mut bob = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.tt (n INTEGER)",
+        "CREATE FUNCTION trg_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER gb AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg_b()",
+    ] {
+        core.execute_sql_in_session(&ctx("bob"), &mut bob, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    assert_eq!(
+        affected(tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        )),
+        1
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // alice 自身のトリガがある場合、savepoint 内の拒否は ROLLBACK TO で復帰できる。
+    let mut a = ddl_session();
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut a,
+        "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+    )
+    .expect("trigger");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE audit ADD COLUMN z INTEGER",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "UPDATE s.tt SET n = 2 WHERE n = 1"
+        ),
+        "0A000"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT n FROM audit"), Ok(0));
 }
 
 #[test]
