@@ -132,10 +132,22 @@ impl EngineCore {
         executor: &PolicyContext,
         matview_name: &str,
     ) -> Result<MatviewTargets, SqlSurfaceError> {
-        let contexts = self.materialization_contexts_for(executor, matview_name)?;
-        if !contexts.iter().all(|c| executor.covers_all_visible_to(c)) {
+        // 包含の判定を文脈数の上限検査（`materialization_contexts_for` の `54000`）より先に行う（包含しない
+        // 実行者へは、注入数が上限を超える構成でも、全形で固定の `42501` を返す。最初の外れで打ち切り、
+        // 参照のまま走査して確保しない）。SCHEMA 配下の絞り込みは `materialization_contexts_for` と同じ。
+        let injected: &[PolicyContext] = match &self.materialization_contexts {
+            Some(list) => list.as_slice(),
+            None => std::slice::from_ref(executor),
+        };
+        let schema_scoped = matview_name.starts_with('#');
+        let covered = injected
+            .iter()
+            .filter(|c| !schema_scoped || c.tenant_id() == executor.tenant_id())
+            .all(|c| executor.covers_all_visible_to(c));
+        if !covered {
             return Err(SqlSurfaceError::InsufficientPrivilege);
         }
+        let contexts = self.materialization_contexts_for(executor, matview_name)?;
         Ok(MatviewTargets::Authorized(AuthorizedContexts(contexts)))
     }
 

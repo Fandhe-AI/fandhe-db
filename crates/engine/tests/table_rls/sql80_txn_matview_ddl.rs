@@ -660,3 +660,220 @@ fn executor_narrower_than_a_target_context_is_rejected_inside_a_transaction() {
         .expect("rollback");
     assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
 }
+
+/// 注入された文脈の数が上限（`MAX_MATVIEW_CONTEXTS`）を超える構成でも、包含しない実行者の Tx 内の CREATE は
+/// 全形で、上限の `54000` ではなく固定の `42501` を返す（包含の判定を上限検査より先に行う。#3629）。autocommit
+/// は main のまま（`WITH DATA` は上限の `54000`）。
+#[test]
+fn inclusion_is_checked_before_the_context_count_limit_inside_a_transaction() {
+    let mut contexts = vec![ctx("alice")];
+    for i in 0..10_000 {
+        contexts.push(ctx(&format!("t{i}")));
+    }
+    let (core, _g) = new_core_with("s80-mv-ctx-limit", contexts);
+    for sql in TX_CREATE_STATEMENTS {
+        assert_eq!(tx_once(&core, sql).0, "42501", "{sql}");
+    }
+    assert_eq!(auto_code(&core, "alice", MV_BODY), "54000");
+}
+
+/// 同じ Tx で作った matview への `CREATE [UNIQUE] INDEX` は、確定済みの matview への索引（main で受理済み）と
+/// 同じく write txn 上で解決され、正しく働く。作成者は注入された全文脈を包含している（認可済み）ため、走査する
+/// 実体は包含される文脈のものだけで、別テナントの実体の走査は起きない。COMMIT 後の `REFRESH CONCURRENTLY`・
+/// UNIQUE 違反の判定（`23505`）・ROLLBACK／`ROLLBACK TO` で索引が残らないことを固定する。
+#[test]
+fn index_on_a_matview_created_in_the_same_transaction_works() {
+    let (core, _g) = new_core("s80-mv-same-tx-index");
+    let mut session = ddl_session();
+
+    // COMMIT で定義・実体・索引が確定し、REFRESH CONCURRENTLY の前提（適格な UNIQUE 索引）を満たす。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX mv_body ON mv (body)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_body2 ON mv (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, "alice", "REFRESH MATERIALIZED VIEW CONCURRENTLY mv");
+    assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+    // 索引宣言は確定している（同名は 42P07）。DROP INDEX で外せる。
+    assert_eq!(
+        auto_code(&core, "alice", "CREATE INDEX mv_body2 ON mv (body)"),
+        "42P07"
+    );
+    auto_ok(&core, "alice", "DROP INDEX mv_body2");
+
+    // UNIQUE 違反: alice の可視行に body の重複があれば、同じ Tx で作った matview への一意索引は 23505。
+    auto_ok(&core, "alice", &insert_sql(10, "a1"));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_dup AS SELECT body FROM docs",
+    );
+    let (code, message) = {
+        let result = tx(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE UNIQUE INDEX mv_dup_u ON mv_dup (body)",
+        );
+        let e = result.expect_err("duplicate in the entity");
+        (e.wire_code(), format!("{e} {}", e.client_message()))
+    };
+    assert_eq!(code, "23505");
+    assert!(
+        !message.contains("bob") && !message.contains("a1"),
+        "{message}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // ROLLBACK で定義・実体・索引宣言のどれも残らない（同名で作り直せ、索引名も再利用できる）。
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT body FROM mv_dup"),
+        "42P01"
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv_dup AS SELECT body FROM docs",
+    );
+    auto_ok(&core, "alice", "CREATE INDEX mv_dup_u ON mv_dup (body)");
+    auto_ok(&core, "alice", "DROP MATERIALIZED VIEW mv_dup");
+
+    // ROLLBACK TO: 索引だけが取り消され、savepoint より前の CREATE は残る。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_sp AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s1");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_sp_i ON mv_sp (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s1");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_sp_i ON mv_sp (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM mv_sp").len(), 2);
+    assert_eq!(
+        auto_code(&core, "alice", "CREATE INDEX mv_sp_i ON mv_sp (body)"),
+        "42P07"
+    );
+}
+
+/// CREATE MATERIALIZED VIEW の後に同じ Tx で許可リストを通る他の DDL の応答（設計記録の表と一致させる）。
+/// 食い違いを残さないため、各文の応答（と COMMIT の可否）を固定する。
+// tracked: #3533, #3555
+#[test]
+fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table() {
+    // (名前, CREATE の後に続ける文, 期待する各応答, COMMIT 後も Tx が生きているか)
+    let cases: [(&str, &[&str], &[&str]); 18] = [
+        ("index", &["CREATE INDEX ix ON mv (body)"], &["ok"]),
+        (
+            "unique index",
+            &["CREATE UNIQUE INDEX ux ON mv (body)"],
+            &["ok"],
+        ),
+        (
+            "index then drop",
+            &["CREATE INDEX ix ON mv (body)", "DROP INDEX ix"],
+            &["ok", "ok"],
+        ),
+        (
+            "view over the matview",
+            &["CREATE VIEW v AS SELECT body FROM mv"],
+            &["42P01"],
+        ),
+        ("table", &["CREATE TABLE side (note TEXT)"], &["ok"]),
+        ("drop base RESTRICT", &["DROP TABLE docs"], &["2BP01"]),
+        ("drop base CASCADE", &["DROP TABLE docs CASCADE"], &["ok"]),
+        (
+            "add base column",
+            &["ALTER TABLE docs ADD COLUMN x TEXT"],
+            &["ok"],
+        ),
+        (
+            "drop base column",
+            &["ALTER TABLE docs DROP COLUMN lang"],
+            &["2BP01"],
+        ),
+        (
+            "rename base column",
+            &["ALTER TABLE docs RENAME COLUMN lang TO language"],
+            &["0A000"],
+        ),
+        (
+            "alter matview as table",
+            &["ALTER TABLE mv ADD COLUMN x TEXT"],
+            &["42809"],
+        ),
+        ("drop matview as table", &["DROP TABLE mv"], &["42809"]),
+        ("drop matview as view", &["DROP VIEW mv"], &["42809"]),
+        ("read the matview", &["SELECT body FROM mv"], &["42P01"]),
+        (
+            "write the matview",
+            &["INSERT INTO mv (body) VALUES ('x') USING OPERATION_ID 'p-1'"],
+            &["42P01"],
+        ),
+        (
+            "create sequence / type / schema",
+            &[
+                "CREATE SEQUENCE s1",
+                "CREATE TYPE ty AS ENUM ('a')",
+                "CREATE SCHEMA sc",
+            ],
+            &["ok", "ok", "ok"],
+        ),
+        (
+            "second create",
+            &["CREATE MATERIALIZED VIEW mvb AS SELECT body FROM mv"],
+            &["0A000"],
+        ),
+        (
+            "refresh / drop the matview",
+            &["REFRESH MATERIALIZED VIEW mv"],
+            &["0A000"],
+        ),
+    ];
+    for (n, (label, statements, expected)) in cases.iter().enumerate() {
+        let (core, _g) = new_core(&format!("s80-mv-after-create-{n}"));
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, MV_BODY);
+        for (sql, expected) in statements.iter().zip(expected.iter()) {
+            let code = tx(&core, &mut session, &mut txn, sql)
+                .map(|_| "ok")
+                .unwrap_or_else(|e| e.wire_code());
+            assert_eq!(code, *expected, "{label}: {sql}");
+        }
+        if txn.status() == TransactionStatus::Failed {
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(auto_code(&core, "alice", READ_MV), "42P01", "{label}");
+        } else {
+            tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        }
+    }
+}
