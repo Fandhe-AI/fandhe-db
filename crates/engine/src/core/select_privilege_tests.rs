@@ -1260,3 +1260,36 @@ fn lateral_views_do_not_depend_on_an_unrelated_table_named_lateral() {
         "creation outcome must not depend on a table named lateral"
     );
 }
+
+/// 識別子は大文字小文字を保って保存・照合される（`"lateral"`・`"Lateral"`・`"LATERAL"` は別の表）。LATERAL の本文で
+/// 実表名の位置にある `"Lateral"` は、導入語の除外に巻き込まれず、閉包の依存先に届く（Issue #3574）。
+#[test]
+fn held_cursor_identity_follows_a_table_named_like_the_lateral_keyword_in_lateral_bodies() {
+    let f = fx("selpriv-held-lateral-spelling");
+    for t in ["lateral", "Lateral", "LATERAL"] {
+        f.admin_run(&format!(
+            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
+        ));
+    }
+    f.admin_run(
+        "CREATE VIEW v_mix AS SELECT d.id AS did, l.n AS ln, t.n AS tn FROM ca d, \"Lateral\" l, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100",
+    );
+    let keys = internal_keys_named(&f, "v_mix");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let rt = {
+        use redb::ReadableDatabase;
+        f.core.storage_for_test().db().begin_read().expect("read")
+    };
+    let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+        .expect("closure");
+    for n in ["ca", "cb", "Lateral"] {
+        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
+    }
+    // 導入語の綴りだけで、読まれていない `lateral`・`LATERAL` は閉包に入らない。
+    for n in ["lateral", "LATERAL"] {
+        assert!(
+            !ids.iter().any(|(k, _)| k == n),
+            "{n} must not be listed: {ids:?}"
+        );
+    }
+}

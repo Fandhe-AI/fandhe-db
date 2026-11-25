@@ -1758,7 +1758,7 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
     let off = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
     assert_ne!(on, off);
     assert_eq!(
-        normalize_materialized_definition("m", &on).expect("normalize"),
+        normalize_materialized_definition(&on).expect("normalize"),
         off
     );
 
@@ -1812,27 +1812,78 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
     assert_ne!(before, fp(&s));
 }
 
-/// LATERAL の語を含む本文のビューは、閉包の列挙に限り表名 `lateral` も候補に足す（字句の段階では実表名と区別できない）。
-/// 実表 `lateral` があればそこまで届き（無ければ `Missing`）、相関の LATERAL 派生表の内側の表も届く。循環の辺には加えない。
+/// 導入語としての `LATERAL` だけの本文は、無関係な表 `lateral`・`Lateral`・`LATERAL` の作成・変更・削除で指紋が変わらない
+/// （導入語は relation ではない。FROM 句のパーサと同じ条件で判定する）。
 #[test]
-fn held_cursor_closure_adds_a_lateral_table_candidate_for_lateral_bodies() {
-    let (_g, s) = open("priv-held-lateral-candidate");
+fn held_cursor_closure_ignores_unrelated_tables_named_like_the_lateral_keyword() {
+    let (_g, s) = open("priv-held-lateral-intro");
     mk_table(&s, "t1");
     mk_table(&s, "t2");
     put_view(&s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
-    let ids = held(&s, &["r"]).expect("without a lateral table");
-    assert!(ids
+    let before = held(&s, &["r"]).expect("before");
+    assert!(!before
         .iter()
-        .any(|(k, i)| k == "lateral" && matches!(i, RelationIdentity::Missing)));
-    mk_table(&s, "lateral");
-    let ids = held(&s, &["r"]).expect("with a lateral table");
-    for n in ["r", "t1", "t2", "lateral"] {
-        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
+        .any(|(k, _)| k.eq_ignore_ascii_case("lateral")));
+    for n in ["lateral", "Lateral", "LATERAL"] {
+        mk_table(&s, n);
+        assert_eq!(before, held(&s, &["r"]).expect("created"), "{n}");
+        s.alter_table_add_column(n, ColumnDef::new("zz", ColumnType::Text, true))
+            .expect("alter");
+        assert_eq!(before, held(&s, &["r"]).expect("altered"), "{n}");
+        remove_table_entry(&s, n);
+        assert_eq!(before, held(&s, &["r"]).expect("removed"), "{n}");
     }
-    assert!(ids
-        .iter()
-        .any(|(k, i)| k == "lateral" && matches!(i, RelationIdentity::TableSchema(_))));
-    // `lateral` という名前のビューが LATERAL 本文を持っても、候補が循環の辺にならず拒否されない。
-    put_view(&s, "lateral", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
-    held(&s, &["lateral"]).expect("a view named lateral is not a cycle");
+}
+
+/// 実表 `lateral`・`Lateral`（relation 名の位置で、導入語の条件を満たさない）を読む LATERAL 本文は、元の綴りのまま
+/// 依存先に入り、その表の変更で指紋が変わる。
+#[test]
+fn held_cursor_closure_follows_tables_named_like_the_lateral_keyword() {
+    for table in ["lateral", "Lateral"] {
+        let (_g, s) = open(&format!("priv-held-lateral-table-{table}"));
+        mk_table(&s, "t1");
+        mk_table(&s, "t2");
+        mk_table(&s, table);
+        let body = format!(
+            "SELECT d.a AS da, l.a AS la, t.b AS tb FROM t1 d, {table} l, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t LIMIT 100"
+        );
+        put_view(&s, "r", "t1", &body);
+        let before = held(&s, &["r"]).expect("closure");
+        for n in ["r", "t1", "t2", table] {
+            assert!(
+                before.iter().any(|(k, _)| k == n),
+                "{n} missing: {before:?}"
+            );
+        }
+        s.alter_table_add_column(table, ColumnDef::new("zz", ColumnType::Text, true))
+            .expect("alter");
+        assert_ne!(before, held(&s, &["r"]).expect("after"), "{table}");
+    }
+}
+
+/// ビュー `lateral` が自身（または `Lateral` を介して互い）を実表名の位置で読む LATERAL 本文は、循環として拒否される。
+#[test]
+fn held_cursor_closure_treats_views_named_like_the_lateral_keyword_as_cycles() {
+    let body = |t: &str| {
+        format!(
+            "SELECT d.a AS da, l.a AS la, t.b AS tb FROM t1 d, {t} l, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t LIMIT 100"
+        )
+    };
+    let (_g, s) = open("priv-held-lateral-self");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    put_view(&s, "lateral", "t1", &body("lateral"));
+    assert!(matches!(
+        held(&s, &["lateral"]),
+        Err(CatalogError::CorruptSchema(m)) if m.contains("cyclic")
+    ));
+    let (_g2, s2) = open("priv-held-lateral-mutual");
+    mk_table(&s2, "t1");
+    mk_table(&s2, "t2");
+    put_view(&s2, "lateral", "t1", &body("Lateral"));
+    put_view(&s2, "Lateral", "t1", &body("lateral"));
+    assert!(matches!(
+        held(&s2, &["lateral"]),
+        Err(CatalogError::CorruptSchema(m)) if m.contains("cyclic")
+    ));
 }

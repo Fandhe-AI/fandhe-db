@@ -1017,16 +1017,16 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
                 deps.push(def.base_relation.clone());
+                // 共有の字句走査（作成・依存記録と共通）は綴りが `LATERAL` の名前を除外する。実表名 `lateral`（大文字小文字を
+                // 含め、導入語の条件を満たさない位置のもの）は、閉包の列挙だけ元の綴りのまま依存先に足す（循環の辺にも入る）。
+                if tokens.iter().any(|t| {
+                    matches!(t, crate::sql::lexer::Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL"))
+                }) {
+                    deps.extend(crate::sql::allowlist::lateral_table_names_in_body(&tokens));
+                }
                 deps.sort();
                 deps.dedup();
                 queue.extend(deps.iter().cloned());
-                // 共有の字句走査（作成・依存記録と共通）は導入語としての `LATERAL` を除外するが、字句の段階では実表名
-                // `lateral` と区別できない。閉包の列挙だけ、本文に `lateral` の語があれば表名の候補としても足す（実在しなければ
-                // `Missing` として材料に入るだけ。循環の辺には加えない）。余分な候補の誤検知は、宣言後に同名の表ができて
-                // 不一致になる場合に限る。作成・依存記録の経路は変えない。
-                if tokens.iter().any(|t| matches!(t, crate::sql::lexer::Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL"))) {
-                    queue.push("lateral".to_string());
-                }
                 edges.push((name.clone(), deps));
             } else {
                 queue.push(def.base_relation.clone());
@@ -1122,12 +1122,10 @@ pub(crate) struct RelationFingerprintEntry {
 }
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
-/// 復号できた定義の格納バイト列から `populated` のバイトだけを 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、
-/// 版は 1 つだけ（`decode_materialized_view_def` が未知の版を拒否する）。作成時の検証つきの再エンコードは通さない
-/// （重複した基底表名など、復号はできるが作成時検証には通らない保存値でも指紋を取るため）。
-/// 読めない定義は破損として `Err`（fail-closed）。
-fn normalize_materialized_definition(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    super::materialized::decode_materialized_view_def(name, bytes)?;
+/// 格納バイト列の `populated` のバイトだけを 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、版は 1 つだけ。
+/// 閉包（`held_cursor_definition_identity_in_txn`）が各 matview を既に復号して検証済みのため、ここでは復号し直さず、
+/// 作成時の検証つきの再エンコードも通さない（重複した基底表名などの保存値でも指紋を取るため）。短すぎる値は破損。
+fn normalize_materialized_definition(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = bytes.to_vec();
     match out.get_mut(1) {
         Some(populated) => *populated = 0,
@@ -1196,7 +1194,7 @@ pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
         // 表の定義は `table_definition` へ移し、同一性は種別（`Table`）に戻す（同じバイト列を二重に保持しない）。
         let (identity, table_definition) = match identity {
             RelationIdentity::MaterializedView(b) => (
-                RelationIdentity::MaterializedView(normalize_materialized_definition(&name, &b)?),
+                RelationIdentity::MaterializedView(normalize_materialized_definition(&b)?),
                 Vec::new(),
             ),
             RelationIdentity::TableSchema(b) => (RelationIdentity::Table, b),

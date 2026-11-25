@@ -277,16 +277,20 @@ fn is_on_true(after: &[Token]) -> bool {
 /// `tokens` に FROM／JOIN／`,` の直後の `LATERAL (` があるか（`CREATE VIEW` 本文の分類が LATERAL を含む
 /// JOIN 本文の受理経路へ進むかの判定。抽出の受理・拒否には依存しない。Issue #3321・#3324）。
 pub(crate) fn contains_lateral(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().any(|(i, t)| {
-        let next = |n: usize| tokens.get(i.saturating_add(n));
-        // `LATERAL (`・`LATERAL <関数名> (`・`LATERAL ROWS FROM`（Issue #3360）。
-        let item = matches!(next(1), Some(Token::Punct('(')))
-            || (matches!(next(1), Some(Token::Ident(_)))
-                && matches!(next(2), Some(Token::Punct('('))))
-            || (is_ident(next(1), "ROWS")
-                && matches!(next(2), Some(Token::Keyword(Keyword::From))));
-        is_ident(Some(t), "LATERAL") && item && position_before(tokens, i).is_some()
-    })
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, _)| is_lateral_introducer(tokens, i) && position_before(tokens, i).is_some())
+}
+
+/// `tokens[at]` が導入語としての `LATERAL`（実表名ではない）か。`LATERAL (`・`LATERAL <関数名> (`・
+/// `LATERAL ROWS FROM`（Issue #3360）の形で、FROM 句のパーサと保存済み本文の参照先の列挙が同じ条件を使う。
+pub(crate) fn is_lateral_introducer(tokens: &[Token], at: usize) -> bool {
+    let next = |n: usize| tokens.get(at.saturating_add(n));
+    let item = matches!(next(1), Some(Token::Punct('(')))
+        || (matches!(next(1), Some(Token::Ident(_))) && matches!(next(2), Some(Token::Punct('('))))
+        || (is_ident(next(1), "ROWS") && matches!(next(2), Some(Token::Keyword(Keyword::From))));
+    is_ident(tokens.get(at), "LATERAL") && item
 }
 
 /// 深さ 0 の FROM 句を終わらせるトークンか。

@@ -19849,11 +19849,35 @@ pub(crate) fn classify_view_body_opts(
 /// 根拠で、実カタログでの再検証が確定する。スキーマ修飾の relation 名は構造検証で解決できないため
 /// 固定の `0A000` で拒否する（fail-closed）。判定は O(トークン数)・添字は `get()`。
 fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    lateral_body_relations_with(tokens, false)
+}
+
+/// 保存済みの LATERAL 本文で、relation 名の位置（`FROM`／`JOIN`／FROM 句内の `,` の直後）にある `lateral`（大文字小文字を
+/// 問わず、元の綴りのまま）を返す。導入語としての `LATERAL`（[`derived_table::is_lateral_introducer`]。FROM 句のパーサと
+/// 同じ条件）は除く。実表名 `lateral` を読む本文の依存先の列挙（`catalog::privilege` の閉包）だけが使い、作成・依存記録の
+/// 経路は [`lateral_body_relations`]（導入語を綴りだけで除外する従来の結果）のまま変えない。読めない本文は空。
+pub(crate) fn lateral_table_names_in_body(tokens: &[Token]) -> Vec<String> {
+    lateral_body_relations_with(tokens, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.eq_ignore_ascii_case("LATERAL"))
+        .collect()
+}
+
+/// [`lateral_body_relations`] の本体。`strict` 偽は従来どおり綴りが `LATERAL` の名前を常に除外する。真は導入語の条件を
+/// 満たすときだけ除外する。
+fn lateral_body_relations_with(
+    tokens: &[Token],
+    strict: bool,
+) -> Result<Vec<String>, SqlSurfaceError> {
     let mut out: Vec<String> = Vec::new();
     // 括弧の深さごとの (SELECT の範囲か, FROM 句の中か)。
     let mut scopes: Vec<(bool, bool)> = vec![(true, false)];
-    let take_name = |next: Option<&Token>, out: &mut Vec<String>| match next {
-        Some(Token::Ident(n) | Token::QuotedNull(n)) if !n.eq_ignore_ascii_case("LATERAL") => {
+    let take_name = |at: usize, out: &mut Vec<String>| match tokens.get(at) {
+        Some(Token::Ident(n) | Token::QuotedNull(n))
+            if !n.eq_ignore_ascii_case("LATERAL")
+                || (strict && !super::derived_table::is_lateral_introducer(tokens, at)) =>
+        {
             push_relation(out, n);
             Ok(())
         }
@@ -19884,7 +19908,7 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
                 if let Some(s) = scopes.last_mut() {
                     s.1 = true;
                 }
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => {
                 if let Some(s) = scopes.last_mut() {
@@ -19892,10 +19916,10 @@ fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceErr
                 }
             }
             Token::Ident(w) if select_scope && w.eq_ignore_ascii_case("JOIN") => {
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Punct(',') if scopes.last() == Some(&(true, true)) => {
-                take_name(next, &mut out)?;
+                take_name(i.saturating_add(1), &mut out)?;
             }
             Token::Ident(w)
                 if ["GROUP", "HAVING", "OFFSET", "WINDOW"]
