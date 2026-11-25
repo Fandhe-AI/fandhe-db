@@ -671,6 +671,7 @@ fn update_delete_truncate_after_rename_or_drop_constraint_are_rejected_with_0a00
 /// 同じ Tx で足した UNIQUE・CHECK・FOREIGN KEY（参照アクションを含む）は、その後の UPDATE・DELETE・TRUNCATE が
 /// 新しい制約で検証される。型変更の後の UPDATE は新しい列型で束縛される。
 #[test]
+// intentional: docs/design/foreign-key.md
 fn update_delete_truncate_are_validated_by_constraints_added_in_the_same_txn() {
     let (core, _g) = new_core("sql3552-dml-after-add");
     auto(
