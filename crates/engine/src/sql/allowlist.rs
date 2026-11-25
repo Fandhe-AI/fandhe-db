@@ -21059,14 +21059,31 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 }
 
 /// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
-/// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
-/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。別名・列数などの意味の妥当性は
-/// 見ず（空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
-pub(crate) fn stored_view_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
-    stored_body_relations(tokens, true)
+/// `(本文が直接読む relation〔重複なし・名前順〕, 検証が LATERAL の保留を返したか)` を返す（Issue #3574。
+/// `catalog::privilege` の `HeldCursor` の閉包が依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため
+/// 使わない）。保留（`ViewBodyKind::LateralDeferred`）の本文の relation は字句走査由来で、実表名 `lateral` を取りこぼしうるため、
+/// 呼び出し側だけが [`lateral_table_names_in_body`] で補う（単純形・評価後射影形の依存先は構造検証が正確）。別名・列数などの
+/// 意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
+pub(crate) fn stored_view_body_relations(
+    tokens: &[Token],
+) -> Result<(Vec<String>, bool), SqlSurfaceError> {
+    let (mut relations, deferred) = match classify_view_body_opts(
+        tokens,
+        &StructuralOnlyLookup,
+        ViewBodyCheck::Structural,
+        true,
+    )? {
+        ViewBodyKind::Simple(body) => (vec![body.table_name], false),
+        ViewBodyKind::Buffered { relations, .. } => (relations, false),
+        ViewBodyKind::LateralDeferred { relations } => (relations, true),
+    };
+    relations.sort();
+    relations.dedup();
+    Ok((relations, deferred))
 }
 
-/// 保存済み matview 本文について、[`stored_view_body_relations`] と同じ（`CREATE MATERIALIZED VIEW` の許可形状）。
+/// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL は受理しない）へ通し、
+/// 本文が直接読む relation（重複なし・名前順）を返す。
 pub(crate) fn stored_matview_body_relations(
     tokens: &[Token],
 ) -> Result<Vec<String>, SqlSurfaceError> {

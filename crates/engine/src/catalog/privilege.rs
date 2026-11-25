@@ -1012,20 +1012,16 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
                 // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
-                let mut deps =
+                let (mut deps, deferred) =
                     crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
                 deps.push(def.base_relation.clone());
-                // 共有の字句走査（作成・依存記録と共通）は綴りが `LATERAL` の名前を除外する。実表名 `lateral`（大文字小文字を
-                // 含め、導入語の条件を満たさない位置のもの）は、閉包の列挙だけ元の綴りのまま依存先に足す（循環の辺にも入る）。
-                if tokens.iter().any(|t| {
-                    matches!(t, crate::sql::lexer::Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL"))
-                }) {
+                // 構造検証が LATERAL の保留を返した本文だけ、依存先が字句走査由来になる。共有の字句走査（作成・依存記録と共通）は
+                // 綴りが `LATERAL` の名前を除外するため、実表名 `lateral`（大文字小文字を含め、導入語の条件を満たさない位置の
+                // もの）を閉包の列挙だけ元の綴りのまま足す（循環の辺にも入る）。単純形・評価後射影形は構造検証が正確で補わない。
+                if deferred {
                     deps.extend(crate::sql::allowlist::lateral_table_names_in_body(&tokens));
-                    // 字句走査の弱点（文脈キーワードと同名の表・カンマ結合・JOIN の連鎖など）を、RLS の判定が使う
-                    // 位置走査（`relation_name::relation_positions` に基づく）との和集合で埋める。
-                    deps.extend(crate::sql::search_path::resolved_relation_names(&tokens));
                 }
                 deps.sort();
                 deps.dedup();

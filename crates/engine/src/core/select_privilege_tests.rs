@@ -1402,3 +1402,57 @@ fn held_cursor_identity_reaches_tables_after_context_keyword_named_tables() {
         f.admin_run("DROP TABLE zzz_unrelated");
     }
 }
+
+/// 構造検証が LATERAL の保留を返した本文の補完（`lateral` の綴りの relation 名）は、実参照だけを足す。列名・別名・表の別名が
+/// `lateral` でも、キーワード名の表（`"join" j`・`"group"`）が併用されていても、閉包に余分な名前は入らず、無関係な表
+/// `lateral`・`j` の作成・変更で指紋は変わらない。
+#[test]
+fn held_cursor_identity_lists_only_real_references_in_lateral_bodies() {
+    let f = fx("selpriv-held-lateral-real-refs");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
+    assert_eq!(
+        run("CREATE TABLE cl (n BIGINT, lateral BIGINT, embedding VECTOR(2))"),
+        "ok"
+    );
+    let derived = "LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t";
+    let forms = [
+        ("v_col", format!("SELECT d.id AS did, d.lateral AS lc, t.n AS tn FROM cl d, {derived} LIMIT 100")),
+        ("v_alias_col", format!("SELECT d.id AS did, d.n AS lateral, t.n AS tn FROM ca d, {derived} LIMIT 100")),
+        ("v_tbl_alias", "SELECT lateral.id AS did, t.n AS tn FROM ca lateral, LATERAL (SELECT n FROM cb x WHERE x.n = lateral.n ORDER BY n LIMIT 2) t LIMIT 100".to_string()),
+        ("v_cte", "WITH lateral AS (SELECT n FROM ca) SELECT d.n AS n FROM lateral d LIMIT 5".to_string()),
+        ("v_tbl_as_alias", "SELECT lateral.id AS did, t.n AS tn FROM ca AS lateral, LATERAL (SELECT n FROM cb x WHERE x.n = lateral.n ORDER BY n LIMIT 2) t LIMIT 100".to_string()),
+    ];
+    for (name, body) in &forms {
+        assert_eq!(
+            run(&format!("CREATE VIEW {name} AS {body}")),
+            "ok",
+            "{name}"
+        );
+    }
+    let closure = |f: &Fx, name: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(f, name);
+        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    };
+    let before: Vec<_> = forms.iter().map(|(n, _)| closure(&f, n)).collect();
+    for ((n, _), ids) in forms.iter().zip(&before) {
+        for bad in ["lateral", "LATERAL", "j", "join"] {
+            assert!(
+                !ids.iter().any(|(k, _)| k == bad),
+                "{n}: unexpected {bad}: {ids:?}"
+            );
+        }
+    }
+    // 無関係な表 `lateral`・`j` の作成・変更で指紋は変わらない。
+    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE j (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("ALTER TABLE j ADD COLUMN extra TEXT");
+    f.admin_run("ALTER TABLE \"lateral\" ADD COLUMN extra TEXT");
+    for ((n, _), b) in forms.iter().zip(&before) {
+        assert_eq!(*b, closure(&f, n), "{n}");
+    }
+}
