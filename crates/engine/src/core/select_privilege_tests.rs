@@ -1486,6 +1486,8 @@ fn held_cursor_identity_lists_only_real_references_in_lateral_bodies() {
 /// LATERAL 保留の本文の依存先は、作成時の保存前の再検証と同じ `Resolved` の分類（閉包の読み取り源越しの実カタログ照会）で
 /// 確定する。同じ文に並ぶ非相関の派生表・外側の副問い合わせなど、あらゆる relation の形で、作成できる本文は実参照が閉包に
 /// 入り、その表の変更で指紋が変わる（取りこぼし無し）。作成できない形は作成拒否のまま。
+// intentional: docs/design/sql-cursor-with-hold.md
+// 作成時の拒否（42601・0A000）は既存の仕様で、保存済みの本文に現れないことの確認として固定している。
 #[test]
 fn held_cursor_identity_follows_every_relation_shape_in_lateral_bodies() {
     let f = fx("selpriv-held-lateral-shapes");
