@@ -19849,35 +19849,11 @@ pub(crate) fn classify_view_body_opts(
 /// 根拠で、実カタログでの再検証が確定する。スキーマ修飾の relation 名は構造検証で解決できないため
 /// 固定の `0A000` で拒否する（fail-closed）。判定は O(トークン数)・添字は `get()`。
 fn lateral_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
-    lateral_body_relations_with(tokens, false)
-}
-
-/// 保存済みの LATERAL 本文で、relation 名の位置（`FROM`／`JOIN`／FROM 句内の `,` の直後）にある `lateral`（大文字小文字を
-/// 問わず、元の綴りのまま）を返す。導入語としての `LATERAL`（[`derived_table::is_lateral_introducer`]。FROM 句のパーサと
-/// 同じ条件）は除く。実表名 `lateral` を読む本文の依存先の列挙（`catalog::privilege` の閉包）だけが使い、作成・依存記録の
-/// 経路は [`lateral_body_relations`]（導入語を綴りだけで除外する従来の結果）のまま変えない。読めない本文は空。
-pub(crate) fn lateral_table_names_in_body(tokens: &[Token]) -> Vec<String> {
-    lateral_body_relations_with(tokens, true)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| n.eq_ignore_ascii_case("LATERAL"))
-        .collect()
-}
-
-/// [`lateral_body_relations`] の本体。`strict` 偽は従来どおり綴りが `LATERAL` の名前を常に除外する。真は導入語の条件を
-/// 満たすときだけ除外する。
-fn lateral_body_relations_with(
-    tokens: &[Token],
-    strict: bool,
-) -> Result<Vec<String>, SqlSurfaceError> {
     let mut out: Vec<String> = Vec::new();
     // 括弧の深さごとの (SELECT の範囲か, FROM 句の中か)。
     let mut scopes: Vec<(bool, bool)> = vec![(true, false)];
-    let take_name = |at: usize, out: &mut Vec<String>| match tokens.get(at) {
-        Some(Token::Ident(n) | Token::QuotedNull(n))
-            if !n.eq_ignore_ascii_case("LATERAL")
-                || (strict && !super::derived_table::is_lateral_introducer(tokens, at)) =>
-        {
+    let take_name = |next: Option<&Token>, out: &mut Vec<String>| match next {
+        Some(Token::Ident(n) | Token::QuotedNull(n)) if !n.eq_ignore_ascii_case("LATERAL") => {
             push_relation(out, n);
             Ok(())
         }
@@ -19908,7 +19884,7 @@ fn lateral_body_relations_with(
                 if let Some(s) = scopes.last_mut() {
                     s.1 = true;
                 }
-                take_name(i.saturating_add(1), &mut out)?;
+                take_name(next, &mut out)?;
             }
             Token::Keyword(Keyword::Where | Keyword::Order | Keyword::Limit) => {
                 if let Some(s) = scopes.last_mut() {
@@ -19916,10 +19892,10 @@ fn lateral_body_relations_with(
                 }
             }
             Token::Ident(w) if select_scope && w.eq_ignore_ascii_case("JOIN") => {
-                take_name(i.saturating_add(1), &mut out)?;
+                take_name(next, &mut out)?;
             }
             Token::Punct(',') if scopes.last() == Some(&(true, true)) => {
-                take_name(i.saturating_add(1), &mut out)?;
+                take_name(next, &mut out)?;
             }
             Token::Ident(w)
                 if ["GROUP", "HAVING", "OFFSET", "WINDOW"]
@@ -21059,27 +21035,26 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 }
 
 /// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
-/// `(本文が直接読む relation〔重複なし・名前順〕, 検証が LATERAL の保留を返したか)` を返す（Issue #3574。
-/// `catalog::privilege` の `HeldCursor` の閉包が依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため
-/// 使わない）。保留（`ViewBodyKind::LateralDeferred`）の本文の relation は字句走査由来で、実表名 `lateral` を取りこぼしうるため、
-/// 呼び出し側だけが [`lateral_table_names_in_body`] で補う（単純形・評価後射影形の依存先は構造検証が正確）。別名・列数などの
-/// 意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
-pub(crate) fn stored_view_body_relations(
-    tokens: &[Token],
-) -> Result<(Vec<String>, bool), SqlSurfaceError> {
-    let (mut relations, deferred) = match classify_view_body_opts(
+/// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
+/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。構造検証が LATERAL の保留を返す本文は、
+/// 字句走査由来の依存先を使わず、FROM 項の構文解析（`derived_table::deferred_body_relations`）で確定した依存先を返す。
+/// 別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema`）。
+pub(crate) fn stored_view_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut relations = match classify_view_body_opts(
         tokens,
         &StructuralOnlyLookup,
         ViewBodyCheck::Structural,
         true,
     )? {
-        ViewBodyKind::Simple(body) => (vec![body.table_name], false),
-        ViewBodyKind::Buffered { relations, .. } => (relations, false),
-        ViewBodyKind::LateralDeferred { relations } => (relations, true),
+        ViewBodyKind::Simple(body) => vec![body.table_name],
+        ViewBodyKind::Buffered { relations, .. } => relations,
+        ViewBodyKind::LateralDeferred { .. } => {
+            super::derived_table::deferred_body_relations(strip_trailing_semicolons(tokens))?
+        }
     };
     relations.sort();
     relations.dedup();
-    Ok((relations, deferred))
+    Ok(relations)
 }
 
 /// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL は受理しない）へ通し、
@@ -25007,6 +24982,42 @@ fn parse_join_statement(
 /// （Issue #3321）。第 2 の JOIN パーサーを持たず [`parse_join_syntax`] を共有する。
 pub(super) fn join_relations_of(tokens: &[Token]) -> Result<Vec<TableRef>, SqlSurfaceError> {
     Ok(parse_join_syntax(tokens)?.relations)
+}
+
+/// 結合構文だけを解析した外側の文（派生表をプレースホルダへ置換済み）が読む relation 名を、サブクエリの内側を含めて返す
+/// （カタログを引かない。保存済みの LATERAL 本文の依存先の列挙〔`derived_table::deferred_body_relations`〕が使う。
+/// プレースホルダ名は呼び出し側が除く）。
+pub(super) fn join_statement_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    let join = parse_join_syntax(tokens)?;
+    let direct: Vec<String> = join
+        .relations
+        .iter()
+        .map(|r| r.table().to_string())
+        .collect();
+    let stmt = Statement::Join(join);
+    let mut out = Vec::new();
+    // 形状の検査（外側の `LIMIT` の有無など意味の妥当性）に通らない定義でも、構文解析で消費した FROM 項の relation は
+    // 返す（意味の妥当性は見ない契約。サブクエリの内側の relation は形状検査を通る定義でだけ加わる）。
+    match check_buffered_body_shape(
+        &stmt,
+        &StructuralOnlyLookup,
+        ViewBodyCheck::Structural,
+        &mut out,
+    ) {
+        Ok(()) => Ok(out),
+        Err(_) => Ok(direct),
+    }
+}
+
+/// FROM 句だけを残した `SELECT x FROM ...` を結合構文の解析にかけ、表名・別名を消費した結果の relation 名を返す
+/// （`derived_table::from_clause_probe` が組む。カタログを引かない。相関のある派生表の本文は、サブクエリ・集計・
+/// `DISTINCT` を持てない〔作成時に拒否される〕ため、FROM の relation だけで足りる）。
+pub(super) fn select_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    Ok(parse_join_syntax(tokens)?
+        .relations
+        .iter()
+        .map(|r| r.table().to_string())
+        .collect())
 }
 
 /// [`parse_join_statement`] の構文部（カタログを引かない）。`WITH` 主クエリの JOIN

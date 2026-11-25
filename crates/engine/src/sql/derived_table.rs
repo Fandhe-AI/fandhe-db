@@ -331,11 +331,6 @@ pub(crate) fn lateral_item_kind(tokens: &[Token], at: usize) -> Option<LateralIt
     None
 }
 
-/// `tokens[at]` が導入語としての `LATERAL`（実表名ではない）か。
-pub(crate) fn is_lateral_introducer(tokens: &[Token], at: usize) -> bool {
-    lateral_item_kind(tokens, at).is_some()
-}
-
 /// 深さ 0 の FROM 句を終わらせるトークンか。
 fn ends_from_clause(tokens: &[Token], idx: usize) -> bool {
     match tokens.get(idx) {
@@ -1210,6 +1205,107 @@ fn lateral_not_executable(tables: &[DerivedTable]) -> Option<SqlSurfaceError> {
         .iter()
         .find_map(|t| t.lateral_reject.as_ref())
         .map(|reason| SqlSurfaceError::feature_not_supported(reason.clone()))
+}
+
+/// 構造検証が LATERAL の保留を返した保存済みビュー本文（左側を持つ LATERAL 派生表を含む JOIN）が読む relation を、
+/// FROM 項の構文解析で確定する（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が `allowlist` 経由で呼ぶ）。
+/// 外側は派生表をプレースホルダへ置換した結合構文を解析して表名・別名を消費した結果から、派生表の本文は同じ構文解析で
+/// 取る（字句走査は使わない。引用付きの予約語名の表・別名・列名を取り違えない）。カタログは引かず、意味の妥当性は見ない。
+/// 解析できない本文は `Err`（呼び出し側は破損として拒否する）。
+pub(crate) fn deferred_body_relations(tokens: &[Token]) -> Result<Vec<String>, SqlSurfaceError> {
+    let limits = NestingLimits::default();
+    let mut st = ExtractState::for_limits(limits);
+    let Some((raw, outer)) = extract_at(tokens, &mut st, 1, true)? else {
+        return Err(SqlSurfaceError::unsupported(
+            "view body form is not supported",
+        ));
+    };
+    let mut out: Vec<String> = Vec::new();
+    out.extend(crate::sql::allowlist::join_statement_relations(&outer)?);
+    collect_derived_bodies(&raw, &mut st, 2, &mut out)?;
+    out.retain(|n| !is_derived_placeholder(n));
+    Ok(out)
+}
+
+/// 派生表の本文の深さ 0 の FROM 句（`FROM` の直後から FROM 句の終端まで）を取り出し、`SELECT x FROM <FROM 句>` の形に
+/// 組み直す。結合構文の解析（表名・別名・`JOIN` を消費する唯一のパーサー）へ、`WHERE` の外側参照や `ORDER BY`・`LIMIT` を
+/// 渡さずに FROM 項だけを解析させるため。FROM 句が無い本文は `Err`。
+fn from_clause_probe(body: &[Token]) -> Result<Vec<Token>, SqlSurfaceError> {
+    let mut depth: usize = 0;
+    let mut start: Option<usize> = None;
+    for (i, tok) in body.iter().enumerate() {
+        match tok {
+            Token::Punct('(') => depth = depth.saturating_add(1),
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth != 0 {
+            continue;
+        }
+        match start {
+            None => {
+                let after_distinct = i
+                    .checked_sub(1)
+                    .and_then(|p| body.get(p))
+                    .is_some_and(|t| is_ident(Some(t), "DISTINCT"));
+                if matches!(tok, Token::Keyword(Keyword::From)) && !after_distinct {
+                    start = Some(i.saturating_add(1));
+                }
+            }
+            Some(s) => {
+                if ends_from_clause(body, i) {
+                    return Ok(probe_tokens(body.get(s..i).unwrap_or(&[])));
+                }
+            }
+        }
+    }
+    match start {
+        Some(s) => Ok(probe_tokens(body.get(s..).unwrap_or(&[]))),
+        None => Err(SqlSurfaceError::unsupported(
+            "view body has no source relation",
+        )),
+    }
+}
+
+fn probe_tokens(from: &[Token]) -> Vec<Token> {
+    let mut t = vec![
+        Token::Keyword(Keyword::Select),
+        Token::Ident("x".to_string()),
+        Token::Keyword(Keyword::From),
+    ];
+    t.extend(from.iter().cloned());
+    // 結合構文のパーサーは 2 つ以上の relation を前提にするため、プレースホルダ名の relation を 1 つ足す
+    // （呼び出し側 `deferred_body_relations` がプレースホルダを除く）。
+    t.push(Token::Punct(','));
+    t.push(Token::Ident(format!("{PLACEHOLDER_PREFIX}0")));
+    t
+}
+
+/// 派生表の本文（入れ子を含む）が読む relation を `out` へ集める。`LATERAL unnest(...)` の関数形は引数が列参照だけで
+/// relation を読まない。
+fn collect_derived_bodies(
+    raw: &[RawDerived],
+    st: &mut ExtractState,
+    depth_level: usize,
+    out: &mut Vec<String>,
+) -> Result<(), SqlSurfaceError> {
+    for r in raw {
+        if r.func.is_some() {
+            continue;
+        }
+        match extract_at(&r.body, st, depth_level, true)? {
+            Some((inner, outer)) => {
+                out.extend(crate::sql::allowlist::select_body_relations(
+                    &from_clause_probe(&outer)?,
+                )?);
+                collect_derived_bodies(&inner, st, depth_level.saturating_add(1), out)?;
+            }
+            None => out.extend(crate::sql::allowlist::select_body_relations(
+                &from_clause_probe(&r.body)?,
+            )?),
+        }
+    }
+    Ok(())
 }
 
 /// セッション最上位の入口で、FROM に派生表を持つ `SELECT` 文を検出して検証し、実行形へ組む。

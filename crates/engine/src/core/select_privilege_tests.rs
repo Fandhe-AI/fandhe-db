@@ -1403,32 +1403,45 @@ fn held_cursor_identity_reaches_tables_after_context_keyword_named_tables() {
     }
 }
 
-/// 構造検証が LATERAL の保留を返した本文の補完（`lateral` の綴りの relation 名）は、実参照だけを足す。列名・別名・表の別名が
-/// `lateral` でも、キーワード名の表（`"join" j`・`"group"`）が併用されていても、閉包に余分な名前は入らず、無関係な表
-/// `lateral`・`j` の作成・変更で指紋は変わらない。
+/// 構造検証が LATERAL の保留を返した本文の依存先は、FROM 項の構文解析（表名・別名を消費した結果）で確定する。引用付きの
+/// 予約語名（`"join"`・`"union"`・`"distinct"` など）の表・別名・列名と LATERAL を併用した形を表で固定する: 作成できる形は、
+/// 実参照が閉包に入り（取りこぼし無し）、別名・列名は入らず（余分無し）、無関係な同名表（`lateral`・`j`・`distinct` など）の作成で
+/// 指紋が変わらない。作成できない形（字句の段階で FROM 句の終端と区別できない `"group"`・`"distinct"` の別名など）は、
+/// 実 SQL で作成拒否（`42601`／`42P01`）のままであることを固定する。
 #[test]
 fn held_cursor_identity_lists_only_real_references_in_lateral_bodies() {
     let f = fx("selpriv-held-lateral-real-refs");
     let mut s = bound(f.admin, A, true);
     let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
-    assert_eq!(
-        run("CREATE TABLE cl (n BIGINT, lateral BIGINT, embedding VECTOR(2))"),
-        "ok"
-    );
-    let derived = "LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t";
-    let forms = [
-        ("v_col", format!("SELECT d.id AS did, d.lateral AS lc, t.n AS tn FROM cl d, {derived} LIMIT 100")),
-        ("v_alias_col", format!("SELECT d.id AS did, d.n AS lateral, t.n AS tn FROM ca d, {derived} LIMIT 100")),
-        ("v_tbl_alias", "SELECT lateral.id AS did, t.n AS tn FROM ca lateral, LATERAL (SELECT n FROM cb x WHERE x.n = lateral.n ORDER BY n LIMIT 2) t LIMIT 100".to_string()),
-        ("v_cte", "WITH lateral AS (SELECT n FROM ca) SELECT d.n AS n FROM lateral d LIMIT 5".to_string()),
-        ("v_tbl_as_alias", "SELECT lateral.id AS did, t.n AS tn FROM ca AS lateral, LATERAL (SELECT n FROM cb x WHERE x.n = lateral.n ORDER BY n LIMIT 2) t LIMIT 100".to_string()),
-    ];
-    for (name, body) in &forms {
+    for t in ["join", "union", "cx"] {
         assert_eq!(
-            run(&format!("CREATE VIEW {name} AS {body}")),
-            "ok",
-            "{name}"
+            run(&format!(
+                "CREATE TABLE \"{t}\" (n BIGINT, lateral BIGINT, embedding VECTOR(2))"
+            )),
+            "ok"
         );
+    }
+    let lat = "LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t";
+    // (名前, 本文, 実参照, 入ってはならない名前, 作成できるか)
+    type Form<'a> = (&'a str, String, Vec<&'a str>, Vec<&'a str>, bool);
+    let forms: Vec<Form> = vec![
+        ("v_join_alias_lateral", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"join\" lateral, {lat} LIMIT 100"), vec!["ca", "cb", "join"], vec!["lateral", "j"], true),
+        ("v_union_tbl", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"union\" u, {lat} LIMIT 100"), vec!["ca", "cb", "union"], vec!["u", "lateral", "j"], true),
+        ("v_col_lateral", format!("SELECT d.id AS did, d.lateral AS lc, t.n AS tn FROM cx d, {lat} LIMIT 100"), vec!["cx", "cb"], vec!["lateral", "j"], true),
+        ("v_alias_col", format!("SELECT d.id AS did, d.n AS lateral, t.n AS tn FROM ca d, {lat} LIMIT 100"), vec!["ca", "cb"], vec!["lateral", "j"], true),
+        ("v_distinct_outer_alias", format!("SELECT d.id AS \"distinct\", t.n AS tn FROM ca d, {lat} LIMIT 100"), vec!["ca", "cb"], vec!["distinct", "lateral"], true),
+        ("v_group_tbl", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"group\" g, {lat} LIMIT 100"), vec![], vec![], false),
+        ("v_join_j", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"join\" j, {lat} LIMIT 100"), vec![], vec![], false),
+        ("v_distinct_derived", format!("SELECT d.id AS did, t.n AS tn FROM ca d, (SELECT n AS \"distinct\" FROM cx) s, {lat} LIMIT 100"), vec![], vec![], false),
+        ("v_distinct_derived_join", format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN (SELECT n distinct FROM cx) s ON true JOIN {lat} ON true LIMIT 100"), vec![], vec![], false),
+    ];
+    let mut created = Vec::new();
+    for (name, body, _, _, creatable) in &forms {
+        let r = run(&format!("CREATE VIEW {name} AS {body}"));
+        assert_eq!(r == "ok", *creatable, "{name}: {r}");
+        if r == "ok" {
+            created.push(name.to_string());
+        }
     }
     let closure = |f: &Fx, name: &str| {
         use redb::ReadableDatabase;
@@ -1438,21 +1451,34 @@ fn held_cursor_identity_lists_only_real_references_in_lateral_bodies() {
         crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"))
     };
-    let before: Vec<_> = forms.iter().map(|(n, _)| closure(&f, n)).collect();
-    for ((n, _), ids) in forms.iter().zip(&before) {
-        for bad in ["lateral", "LATERAL", "j", "join"] {
+    let before: Vec<_> = created.iter().map(|n| closure(&f, n)).collect();
+    for (n, ids) in created.iter().zip(&before) {
+        let (_, _, real, bad, _) = forms.iter().find(|x| x.0 == n).expect("form");
+        for r in real {
+            assert!(ids.iter().any(|(k, _)| k == r), "{n}: missing {r}: {ids:?}");
+        }
+        for b in bad {
             assert!(
-                !ids.iter().any(|(k, _)| k == bad),
-                "{n}: unexpected {bad}: {ids:?}"
+                !ids.iter().any(|(k, _)| k == b),
+                "{n}: unexpected {b}: {ids:?}"
             );
         }
+        // 閉包は {ビュー自身} ∪ 実参照だけ。
+        assert_eq!(ids.len(), real.len() + 1, "{n}: {ids:?}");
     }
-    // 無関係な表 `lateral`・`j` の作成・変更で指紋は変わらない。
-    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
-    f.admin_run("CREATE TABLE j (n BIGINT, embedding VECTOR(2))");
-    f.admin_run("ALTER TABLE j ADD COLUMN extra TEXT");
-    f.admin_run("ALTER TABLE \"lateral\" ADD COLUMN extra TEXT");
-    for ((n, _), b) in forms.iter().zip(&before) {
+    // 無関係な同名表の作成・変更で指紋は変わらない。
+    for t in ["lateral", "j", "distinct", "u"] {
+        f.admin_run(&format!(
+            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
+        ));
+        f.admin_run(&format!("ALTER TABLE \"{t}\" ADD COLUMN extra TEXT"));
+    }
+    for (n, b) in created.iter().zip(&before) {
         assert_eq!(*b, closure(&f, n), "{n}");
+    }
+    // 実参照の変更では変わる。
+    f.admin_run("ALTER TABLE cb ADD COLUMN extra_cb TEXT");
+    for (n, b) in created.iter().zip(&before) {
+        assert_ne!(*b, closure(&f, n), "{n}: cb must be tracked");
     }
 }

@@ -1012,17 +1012,11 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
                 // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
-                let (mut deps, deferred) =
+                let mut deps =
                     crate::sql::allowlist::stored_view_body_relations(&tokens).map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
                     })?;
                 deps.push(def.base_relation.clone());
-                // 構造検証が LATERAL の保留を返した本文だけ、依存先が字句走査由来になる。共有の字句走査（作成・依存記録と共通）は
-                // 綴りが `LATERAL` の名前を除外するため、実表名 `lateral`（大文字小文字を含め、導入語の条件を満たさない位置の
-                // もの）を閉包の列挙だけ元の綴りのまま足す（循環の辺にも入る）。単純形・評価後射影形は構造検証が正確で補わない。
-                if deferred {
-                    deps.extend(crate::sql::allowlist::lateral_table_names_in_body(&tokens));
-                }
                 deps.sort();
                 deps.dedup();
                 queue.extend(deps.iter().cloned());
