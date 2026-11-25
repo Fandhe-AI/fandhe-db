@@ -5,6 +5,9 @@
 //!
 //! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL（Issue #3315）は同じ入口を通り、本体は `core/txn_ddl_objects.rs` が担う。
 //!
+//! `CREATE MATERIALIZED VIEW`（Issue #3555）も同じ入口を通り、本体は `core/txn_matview_ddl.rs` が担う
+//! （`REFRESH`・`DROP` は Tx 内では受理しない）。
+//!
 //! 責務境界: `core.rs` の `execute_in_active_txn_inner`（明示 Tx と複数文メッセージの暗黙 Tx が共有する入口）が
 //! DDL の腕から [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。実行本体は autocommit と同じ `sql::ddl` の
 //! `*_in_txn`（共有 write txn を受け取る。カタログの書き込みは redb の txn に載るため ROLLBACK で消える）で、
@@ -530,6 +533,11 @@ impl EngineCore {
             | ParsedSql::CreateType(_)
             | ParsedSql::DropType(_) => {
                 self.execute_object_ddl_in_txn_inner(ctx, session, txn, parsed)
+            }
+            // `CREATE MATERIALIZED VIEW` は `txn_matview_ddl.rs`（Issue #3555）。`REFRESH`・`DROP` は Tx 内では
+            // 受理しない（`core.rs` の入口の既定の腕が `0A000`。main と同じ）。
+            ParsedSql::CreateMaterializedView(_) => {
+                self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

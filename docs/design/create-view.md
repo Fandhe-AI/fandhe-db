@@ -609,11 +609,14 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 ### 構文と判定順序（fail-closed）
 
 - `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <名前> [(<別名>, ...)] AS <本文> [WITH [NO] DATA]`
-  （#1664）: 構文 `42601` → DDL 権限 `42501`（名前解決より先）→ 明示トランザクション内 `0A000`
-  → 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
+  （#1664）: 構文 `42601` → DDL 権限 `42501`（名前解決より先）→ （明示・暗黙トランザクション内は
+  Issue #3555 で受理。Tx 内の判定順は、先行する DDL を積んだ Tx では `check_post_ddl_statement` が実行入口より先に `0A000`（同じ Tx で DDL を積んだ後の CREATE）→ 作成先の検査 → 本文の依存検査〔SCHEMA 配下への依存は `42501`〕→
+  SCHEMA 配下の名前は `0A000` → 同じ Tx で DDL を積んだ後は `0A000` → 注入された全文脈を実行者が包含しない
+  構成は固定の `42501`〔`WITH NO DATA`・`IF NOT EXISTS` を含み、名前の存在判定より前。明示 Tx では writer の取得より前、暗黙 Tx は開始時に writer を取る既存の契約のため競合時は `55P03` が先。#3629〕
+  → writer の取得（明示 Tx）→ 名前の存在確認（writer 取得後の確定済みスナップショットの点引き。既存名は `42P07`、`IF NOT EXISTS` は何も変えずに成功して skip し DDL の印を立てない）→ 作成先の再判定。autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
   → 文脈ごとの評価（行数が `--max-result-rows` 超過で `54000`）。
 - `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → 明示
-  トランザクション内 `0A000` → `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
+  トランザクション内 `0A000`（Issue #3555 の後も `REFRESH` は Tx 内で未受理。受け皿 #3555）→ `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
   （無ければ `42P01`、表・ビュー・索引の名前なら `42809`）→ 列形状の再検証（`0A000`）→
   照合順序 → 文脈ごとの評価と逐次書き込み → commit（1 回）。
 - `DROP MATERIALIZED VIEW [IF EXISTS] n1[, n2 ...] [CASCADE|RESTRICT]`（#1667）: `42501` →
@@ -681,7 +684,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - 単純形本文の `*` は作成時に展開せず保存する。基表への `ADD COLUMN` で出力列がずれたら
   REFRESH は `0A000` で拒否し旧実体を残す（PostgreSQL は成功する）。
-- 明示トランザクション内の CREATE／REFRESH は `0A000`（PostgreSQL は REFRESH を許す。Issue #3315 の後もマテビューは未結線で、受け皿は #3533。#3311 の残り）。
+- 明示トランザクション内の CREATE は Issue #3555 で受理する（同じ Tx で DDL を積んだ後と SCHEMA 配下は `0A000`。受け皿は #3533）。REFRESH・DROP は Tx 内では `0A000` のまま（PostgreSQL は許す。受け皿は #3555。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3555 の実装記録」）。
 - `CONCURRENTLY` と `WITH NO DATA` の併用は構文段で `42601`。
 - CONCURRENTLY の重複行は `21000` ではなく `23505`（非 CONCURRENTLY と同結果にする方針）。
 - 単一ライタのため、REFRESH 中は基表への書き込みが待たされる。
