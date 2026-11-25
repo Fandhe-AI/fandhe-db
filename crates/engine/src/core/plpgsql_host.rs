@@ -423,6 +423,65 @@ fn is_shape_failure(e: &SqlSurfaceError) -> bool {
     matches!(e.wire_code(), "42601" | "0A000")
 }
 
+/// `tokens` から、`FROM` を含む最外の副問い合わせ `( SELECT .. )` の内側のトークン列を取り出す
+/// （[`CorePlHost::pregate_expression`] が解析ゲートへ通す対象。入れ子は外側の中に含まれる）。
+fn subquery_groups(tokens: &[Token]) -> Vec<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let is_open = matches!(tokens.get(i), Some(Token::Punct('(')))
+            && matches!(tokens.get(i + 1), Some(Token::Keyword(Keyword::Select)));
+        if !is_open {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut j = i;
+        let mut end = None;
+        while let Some(t) = tokens.get(j) {
+            match t {
+                Token::Punct('(') => depth += 1,
+                Token::Punct(')') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(end) = end else {
+            break;
+        };
+        if let Some(inner) = tokens.get(i + 1..end) {
+            if inner
+                .iter()
+                .any(|t| matches!(t, Token::Keyword(Keyword::From)))
+            {
+                out.push(inner.to_vec());
+            }
+        }
+        i = end + 1;
+    }
+    out
+}
+
+/// 衝突判定の結果をキャッシュへ覚え、その値（判定できなかった `None` は覚えず `false`）を返す。
+/// 判定できた結果（衝突あり・なしとも）だけを覚えるので、`EXCEPTION` で `42702` を捕捉した後の同じ文の再評価でも
+/// 衝突は毎回返り、名前解決の一時的な失敗が「衝突なし」として固定されることもない。
+fn remember_conflict(
+    cache: &mut HashMap<(u8, usize), bool>,
+    key: (u8, usize),
+    computed: Option<bool>,
+) -> bool {
+    if let Some(c) = computed {
+        cache.insert(key, c);
+    }
+    computed.unwrap_or(false)
+}
+
 /// 変数名と列名が衝突しうる役割（列としても読める位置）。リテラル専用位置（`LiteralSlot`）と
 /// `INSERT .. VALUES` の定数式（`ConstExpr`・`ConstLone`。表の列を参照できない）は列を受理しないため除く。
 fn is_column_capable(role: VarRole) -> bool {
@@ -437,37 +496,70 @@ fn is_column_capable(role: VarRole) -> bool {
 }
 
 impl<'a, 'e> CorePlHost<'a, 'e> {
+    /// セッション文脈の 1 文を許可リスト解析・権限ゲート（`parse_tokens_gated`）へ通す。明示 Tx の writer 取得前は
+    /// `BEGIN` 時点のスナップショットで解析する（実行の読み取り元と揃える。Issue #2403）。実行はしない。
+    fn parse_session_tokens(&mut self, tokens: Vec<Token>) -> Result<ParsedSql, SqlSurfaceError> {
+        let HostTxn::Session(txn) = &self.txn else {
+            return Err(internal("PL/pgSQL host backend changed during a statement"));
+        };
+        // parse 中の定数式畳み込みがセッション TimeZone を読む。
+        let _tz = session_time_zone_scope(self.session);
+        let resolver = self.core.schema_resolver_for(self.ctx, self.session);
+        let read_snap = if txn.status() == TransactionStatus::InTransaction {
+            match txn.read_source()? {
+                TxnReadSource::BeginSnapshot(snap) => Some(snap),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.core.parse_tokens_gated(
+            tokens,
+            self.session,
+            self.ctx.tenant_id(),
+            Some(&resolver),
+            read_snap.map(crate::core::PathSnap::Read),
+        )
+    }
+
+    /// 1 文を実行せずに、実行時と同じ解析ゲート（権限・参照ゲートを含む）へ通す。バックエンドに応じて
+    /// セッション文脈は [`Self::parse_session_tokens`]、トリガ発火文脈は `parse_trigger_tokens` を使う。
+    fn parse_gate_only(&mut self, tokens: Vec<Token>) -> Result<(), SqlSurfaceError> {
+        if matches!(self.txn, HostTxn::Trigger(_)) {
+            let _clock_scope = self.core.trigger_firing_clock_scope()?;
+            return self.parse_trigger_tokens(tokens).map(|_| ());
+        }
+        self.parse_session_tokens(tokens).map(|_| ())
+    }
+
+    /// 式に含まれる表参照つきの副問い合わせ（`( SELECT .. FROM ..)`）を、評価の前にすべて解析ゲートへ通す
+    /// （実行しない。副作用なし）。短絡評価（`AND`／`OR`・`IN` の左辺 NULL 等）で実行されない部分も含め、
+    /// 権限の無い主体には変数と列の衝突の有無・短絡の有無によらず同じ応答（`42501` 等）を返すための前置き。
+    /// 表を参照しない式（副問い合わせに `FROM` が無い）は何もしない。
+    fn pregate_expression(
+        &mut self,
+        tokens: &[Token],
+        sites: &[VarSite],
+        env: &dyn VarLookup,
+    ) -> Result<(), SqlSurfaceError> {
+        let subs = subquery_groups(tokens);
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let toks = subst::substitute(tokens, sites, env, false, subst::NumStyle::Bare)?;
+        for group in subquery_groups(&toks) {
+            self.parse_gate_only(group)?;
+        }
+        Ok(())
+    }
+
     /// 許可リスト解析 → 文種・書き込みのゲート → 既存の実行本体、の順で 1 文を実行する。トリガ発火文脈
     /// （[`HostTxn::Trigger`]）は `core::plpgsql_trigger_host` の文種ゲート付きの経路へ回す（Issue #3184）。
     fn run_tokens(&mut self, tokens: Vec<Token>) -> Result<CoreOutcome, SqlSurfaceError> {
         if matches!(self.txn, HostTxn::Trigger(_)) {
             return self.run_tokens_trigger(tokens);
         }
-        let HostTxn::Session(txn) = &mut self.txn else {
-            return Err(internal("PL/pgSQL host backend changed during a statement"));
-        };
-        let parsed = {
-            // parse 中の定数式畳み込みがセッション TimeZone を読む。
-            let _tz = session_time_zone_scope(self.session);
-            let resolver = self.core.schema_resolver_for(self.ctx, self.session);
-            // 明示トランザクションの writer 取得前は、検証・ビュー展開を `BEGIN` 時点の
-            // スナップショットのカタログで行い、後続の実行の読み取り元と揃える（Issue #2403）。
-            let read_snap = if txn.status() == TransactionStatus::InTransaction {
-                match txn.read_source()? {
-                    TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            self.core.parse_tokens_gated(
-                tokens,
-                self.session,
-                self.ctx.tenant_id(),
-                Some(&resolver),
-                read_snap.map(crate::core::PathSnap::Read),
-            )?
-        };
+        let parsed = self.parse_session_tokens(tokens)?;
         let writes = self.gate_parsed(&parsed)?;
         // 埋め込み SQL と同じ解析ゲートを通った後・実行の前に、変数と列の衝突を `42702` にする。
         self.raise_active_conflict()?;
@@ -509,16 +601,27 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     /// （[`Self::raise_active_conflict`]）。ゲートで拒否される主体には、衝突の有無で応答が変わらない。
     /// 結果（bool）は文ごとにキャッシュし、`EXCEPTION` で捕捉した後の再実行でも衝突を落とさない。
     /// CTE・導出表・ビューの列は対象外（既知の差。設計書の追記参照）。
-    fn check_conflicts(&mut self, key: (u8, usize), tokens: &[Token], sites: &[VarSite]) {
+    fn check_conflicts(
+        &mut self,
+        key: (u8, usize),
+        tokens: &[Token],
+        sites: &[VarSite],
+        env: Option<&dyn VarLookup>,
+    ) -> Result<(), SqlSurfaceError> {
         let conflict = match self.conflict_checked.get(&key) {
             Some(c) => *c,
             None => {
-                let c = self.compute_conflict(tokens, sites);
-                self.conflict_checked.insert(key, c);
-                c
+                let computed = self.compute_conflict(tokens, sites);
+                remember_conflict(&mut self.conflict_checked, key, computed)
             }
         };
         self.active_conflict = conflict;
+        // 値・条件の式は、短絡で実行されない部分を含めて先に解析ゲートへ通し、その後で衝突を `42702` にする。
+        if let Some(env) = env {
+            self.pregate_expression(tokens, sites, env)?;
+            self.raise_active_conflict()?;
+        }
+        Ok(())
     }
 
     /// 実行前の最終判定。ゲートを通った文に衝突があれば `42702`。
@@ -532,7 +635,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
     }
 
     /// [`Self::check_conflicts`] の本体（キャッシュなし）。
-    fn compute_conflict(&self, tokens: &[Token], sites: &[VarSite]) -> bool {
+    fn compute_conflict(&self, tokens: &[Token], sites: &[VarSite]) -> Option<bool> {
         let names: Vec<&str> = sites
             .iter()
             .filter(|s| is_column_capable(s.role))
@@ -542,13 +645,13 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             })
             .collect();
         if names.is_empty() {
-            return false;
+            return Some(false);
         }
         let mut work: Vec<Token> = tokens.to_vec();
         // 埋め込み SQL と同じ順（`search_path` → 関係名の書き換え）で未修飾名を解決する。解決に失敗する文は、
         // 後続の解析が同じ理由で拒否する（ここでは検査を省く）。
         if self.resolve_search_path_names(&mut work).is_err() {
-            return false;
+            return None;
         }
         {
             let resolver = self.core.schema_resolver_for(self.ctx, self.session);
@@ -556,7 +659,7 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             if crate::sql::relation_name::rewrite_relation_names_full(&mut work, Some(&resolver))
                 .is_err()
             {
-                return false;
+                return None;
             }
         }
         let site_positions: HashSet<usize> = sites.iter().map(|s| s.pos).collect();
@@ -579,10 +682,10 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
                         .any(|c| c.name.eq_ignore_ascii_case(n))
             });
             if clash {
-                return true;
+                return Some(true);
             }
         }
-        false
+        Some(false)
     }
 
     /// `SELECT 1 WHERE <条件>` を実行して行の有無を返す。FROM の無い `SELECT` の `WHERE` は比較 1 個
@@ -1012,7 +1115,7 @@ impl CorePlHost<'_, '_> {
             return Ok(v);
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs);
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, Some(env))?;
         if expr.cond {
             let c = self.eval_cond(expr, env, _budget)?;
             return Ok(match c {
@@ -1062,7 +1165,7 @@ impl CorePlHost<'_, '_> {
             };
         }
         let key = (0u8, std::ptr::from_ref(expr) as usize);
-        self.check_conflicts(key, &expr.tokens, &expr.var_refs);
+        self.check_conflicts(key, &expr.tokens, &expr.var_refs, Some(env))?;
         // 以降のオペランドは置換前のトークン列の範囲で扱う。変数 1 個だけのオペランドは値を環境から直接
         // 取り、SQL を経由しない（経由すると大きな整数・浮動小数が整数精度の検査で `22003` になる）。
         let orig = expr.tokens.as_slice();
@@ -1130,7 +1233,7 @@ impl CorePlHost<'_, '_> {
         _budget: &mut ExecBudget,
     ) -> Result<HostOutcome, SqlSurfaceError> {
         let key = (1u8, std::ptr::from_ref(sql) as usize);
-        self.check_conflicts(key, &sql.tokens, &sql.var_refs);
+        self.check_conflicts(key, &sql.tokens, &sql.var_refs, None)?;
         let toks = subst::substitute(
             &sql.tokens,
             &sql.var_refs,
@@ -1639,5 +1742,41 @@ impl EngineCore {
         };
         let ret = run_trigger_function(inv.body, &inv.vars, &mut host, &mut budget)?;
         map_trigger_return(inv.schema, ret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 衝突ありの結果は覚えられ（再評価で素通りしない）、判定できなかった結果は覚えない。
+    #[test]
+    fn conflict_cache_keeps_conflicts_and_skips_unresolved() {
+        let mut cache = HashMap::new();
+        assert!(!remember_conflict(&mut cache, (0, 1), None));
+        assert!(cache.is_empty());
+        assert!(remember_conflict(&mut cache, (0, 1), Some(true)));
+        assert_eq!(cache.get(&(0, 1)), Some(&true));
+        assert!(!remember_conflict(&mut cache, (0, 2), Some(false)));
+        assert_eq!(cache.get(&(0, 2)), Some(&false));
+    }
+
+    /// 副問い合わせの取り出しは `FROM` を含む最外の `( SELECT .. )` だけ（入れ子は外側に含める。表を参照しない
+    /// 副問い合わせ・括弧だけの式は対象外）。
+    #[test]
+    fn subquery_groups_picks_outermost_from_bearing_selects() {
+        let toks = lexer::tokenize(
+            "p + 1 > 0 AND (SELECT count(*) FROM d WHERE n >= (SELECT 1 FROM e)) > 0 AND (SELECT 1) = 1 AND (2 + 3) = 5",
+        )
+        .expect("tokenize");
+        let groups = subquery_groups(&toks);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0]
+            .iter()
+            .any(|t| matches!(t, Token::Keyword(Keyword::From))));
+        assert!(matches!(
+            groups[0].first(),
+            Some(Token::Keyword(Keyword::Select))
+        ));
     }
 }

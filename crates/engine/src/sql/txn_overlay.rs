@@ -82,7 +82,7 @@ impl TxnCatalogOverlayScope {
             schemas.insert(name, entry);
         }
         // 見送りの記録（性能の指摘が繰り返し出ているため明記）: 走査は文ごとにカタログ規模に比例する。
-        // 関係名ごとの点引きにするには解析経路の読み取り元の型変更が要り、この PR のスコープ外。受け皿の Issue は未起票。
+        // 関係名ごとの点引きにするには解析経路の読み取り元の型変更が要り、この PR のスコープ外。受け皿は #3633。
         // 非表の関係の走査は、未修飾名の `search_path` 解決（`core.rs::with_search_path_lookup`）が走りうる
         // セッションだけで行う。既定の path では存在判定が呼ばれず、カタログ規模の走査を省ける。
         let relations_scanned =

@@ -694,10 +694,10 @@ fn variable_column_conflict_follows_the_begin_snapshot_privileges() {
     );
 }
 
-/// `42702` を `EXCEPTION` で捕捉した後に同じ文をもう一度実行しても、衝突は毎回検出される
-/// （検査済みだけを覚えて 2 回目に素通りし、変数値で置換して成功することはない）。
-/// 2 回目の衝突は、読み取り済みの書き込み Tx では巻き戻せない savepoint のため `0A000` で伝わることがある。
-/// どちらの場合も、全体が成功する（2 回目が黙って置換される）ことはない。
+/// `42702` を `EXCEPTION` で捕捉した後に同じ文をもう一度評価しても、黙って成功しない（2 回目は衝突の再検出か、
+/// 読み取り済みの書き込み Tx では巻き戻せない savepoint の `0A000` で失敗する）。各回の件数を数える形は、
+/// 2 回目の捕捉自体が構造上できないため、結果のキャッシュの挙動は lib のユニットテスト
+/// （`plpgsql_host::tests::conflict_cache_*`）で固定する。
 #[test]
 fn variable_column_conflict_is_not_skipped_after_being_caught() {
     let (core, _guard) = new_core("sql80-conflict-recatch");
@@ -706,13 +706,128 @@ fn variable_column_conflict_is_not_skipped_after_being_caught() {
         .expect("grant");
     let body = "DECLARE m INTEGER := 1; x INTEGER; BEGIN \
         FOR i IN 1..2 LOOP BEGIN SELECT n INTO x FROM docs WHERE n >= m; \
-        EXCEPTION WHEN OTHERS THEN NULL; END; END LOOP; END";
+        EXCEPTION WHEN SQLSTATE '42702' THEN NULL; END; END LOOP; END";
     let sql = format!("DO '{}'", body.replace('\'', "''"));
     let r = run_as_r(&core, &sql);
     assert!(
         r.is_err(),
         "the second run must not silently substitute: {r:?}"
     );
+}
+
+/// 短絡で実行されない副問い合わせでも、権限の無い主体は衝突・定数オペランドの位置・短絡の有無によらず
+/// 同じ応答（`42501`）になり、権限のある主体は衝突を `42702` で知る（Issue #3546・PR 指摘）。
+#[test]
+fn short_circuited_subquery_is_gated_before_the_conflict_is_decided() {
+    let (core, _guard) = new_core("sql80-conflict-shortcircuit");
+    let mut owner = conflict_world(&core);
+    let c = ctx("alice");
+    let doit = |var: &str, cond: &str| {
+        format!("DO 'DECLARE p INTEGER := 1; {var} INTEGER := 1; BEGIN IF {cond} THEN NULL; END IF; END'")
+    };
+    // 監査が挙げた短絡・定数オペランドの形（var は衝突させる列名または別名）。
+    let cond = |i: usize, v: &str| -> String {
+        let sub = format!("(SELECT count(*) FROM docs WHERE n >= {v})");
+        match i {
+            0 => format!("p + 1 > 0 AND {sub} > 0"),
+            1 => format!("p + 1 < {sub}"),
+            2 => format!("true OR {sub} > 0"),
+            3 => format!("false AND {sub} > 0"),
+            _ => format!("NULL IN (SELECT n FROM docs WHERE n >= {v})"),
+        }
+    };
+    let conds = 0..5usize;
+    let mut matrix = Vec::new();
+    for i in conds.clone() {
+        let hit = run_as_r(&core, &doit("m", &cond(i, "m")));
+        let miss = run_as_r(&core, &doit("zz", &cond(i, "zz")));
+        matrix.push((i, hit, miss));
+    }
+    for (i, hit, miss) in &matrix {
+        // 権限なし: 衝突あり（m）・なし（zz）で同じ応答（42501）。
+        assert_eq!(hit, miss, "{matrix:?}");
+        assert_eq!(
+            hit.as_ref().err().map(|e| e.0.as_str()),
+            Some("42501"),
+            "{i}: {matrix:?}"
+        );
+    }
+    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    for i in conds.clone() {
+        // 権限あり: 衝突ありは短絡でも 42702。衝突なしは成功。
+        assert_eq!(
+            run_as_r(&core, &doit("m", &cond(i, "m")))
+                .err()
+                .map(|e| e.0),
+            Some("42702".to_string()),
+            "{i}"
+        );
+        // 衝突なしは 42702・42501 にならない（この形は実行時に `0A000`（未対応の条件形）になることがある）。
+        let miss = run_as_r(&core, &doit("zz", &cond(i, "zz")));
+        let code = miss.as_ref().err().map(|e| e.0.as_str());
+        assert!(matches!(code, None | Some("0A000")), "{i}: {miss:?}");
+    }
+}
+
+/// 束縛ロール（DDL 権限つき）が同じ Tx で作った表への DML（Issue #3546・PR 指摘）。表の存在と所有者権限は
+/// 共有 write txn 上で判定され、確定済みカタログに無いことで `42P01` にならない。
+#[test]
+fn bound_role_can_dml_a_table_created_in_the_same_txn() {
+    let (core, _guard) = new_core("sql80-bound-role-dml");
+    let c = ctx("alice");
+    let mut op = ddl_session();
+    assert!(op.bind_resolution_tenant("alice"));
+    core.execute_sql_in_session(&c, &mut op, "CREATE ROLE own")
+        .expect("role");
+    let mut s = role_session("alice", 1);
+    s.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    let mut run = |sql: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql));
+    assert_eq!(run("BEGIN"), Ok(()));
+    assert_eq!(run("CREATE TABLE tb (n INTEGER, m INTEGER)"), Ok(()));
+    let steps = [
+        "INSERT INTO tb (n, m) VALUES (1, 1) USING OPERATION_ID 'op-tb-1'",
+        "UPDATE tb SET m = 2 WHERE n = 1",
+        "DELETE FROM tb WHERE n = 1",
+        "TRUNCATE tb",
+    ];
+    for sql in steps {
+        assert_eq!(run(sql), Ok(()), "{sql}");
+    }
+    assert_eq!(run("COMMIT"), Ok(()));
+}
+
+/// DDL 済みの Tx の UPDATE・DELETE からルーチン（PL/pgSQL 関数）を呼ぶ文は、確定済みカタログの旧定義を
+/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3533 の追跡）。
+#[test]
+fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
+    let (core, _guard) = new_core("sql80-fn-after-ddl");
+    let c = ctx("alice");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE TABLE docs (n INTEGER, m INTEGER)",
+        "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-fn-1'",
+        "CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$ DECLARE extra INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= extra; RETURN a; END $$",
+    ] {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for sql in [
+        "UPDATE docs SET m = 2 WHERE f(n) > 0",
+        "DELETE FROM docs WHERE f(n) > 0",
+    ] {
+        let mut txn = core.new_session_transaction();
+        let mut s = session.clone();
+        let mut run = |q: &str| verdict(core.execute_sql_in_txn(&c, &mut s, &mut txn, q));
+        assert_eq!(run("BEGIN"), Ok(()));
+        assert_eq!(run("ALTER TABLE docs ADD COLUMN extra INTEGER"), Ok(()));
+        assert_eq!(
+            run(sql).err().map(|e| e.0),
+            Some("0A000".to_string()),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
