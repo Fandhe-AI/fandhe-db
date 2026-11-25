@@ -1486,6 +1486,7 @@ mod tests {
     /// 子表のトリガ判定の走査: 新しい版だけが間引き付きの確認で `QueryCanceled`（`57014`）になり、従来の版は
     /// 同じスコープでも確認せず、子表のトリガ（`SET NULL` → UPDATE）を従来どおり固定の `0A000` で拒否する。
     #[test]
+    // tracked: #3533
     fn referential_trigger_walk_is_interruptible_only_in_the_new_variant() {
         use crate::catalog::trigger::{TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming};
         use crate::sql::allowlist::SqlSurfaceError;
