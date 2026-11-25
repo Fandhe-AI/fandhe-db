@@ -978,7 +978,9 @@ fn every_matview_statement_in_a_transaction_is_accepted_or_rejected_by_inclusion
     );
 }
 
-/// DDL を積んだ後の matview の読み取りの扱い（設計記録の記述を `check_post_ddl_statement` の実装と照合する）。
+/// DDL を積んだ後の matview の読み取りは `0A000` で拒否される（設計記録の記述を `check_post_ddl_statement` の
+/// 実装と照合する。受け皿は #3533）。
+// tracked: #3533
 #[test]
 fn matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules() {
     let (core, _g) = new_core("s80-mv-read-after-ddl");

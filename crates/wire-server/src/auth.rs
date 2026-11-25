@@ -501,7 +501,7 @@ impl UserStore {
 
     /// MATERIALIZED VIEW の初回実体化の対象文脈（TABLE-42・Issue #1664）。認証構成のテナントごとに、
     /// 認証成功後のセッションが実際に持つ `PolicyContext`（[`session_policy_context`] と同一の
-    /// 導出点）を返す。engine はトランザクション内の `WITH DATA` の `CREATE`・`REFRESH` を、実行者が
+    /// 導出点）を返す。engine はトランザクション内の matview の `CREATE`・`REFRESH`・`DROP`（全形）を、実行者が
     /// 対象のすべての文脈を包含する場合（同一テナントで可視性が包含される場合）に限り受理する（#3629 の
     /// 判断）ため、2 テナント以上の構成では Tx 内では誰が実行しても `42501` で拒否される（autocommit は
     /// 従来どおり。扱いは #3632 で決める）。可視性集合まで一致させるのは、engine が実体を許可可視性まで含む文脈キーの

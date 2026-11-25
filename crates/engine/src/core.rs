@@ -4610,9 +4610,9 @@ impl EngineCore {
     /// 注入する。文脈は [`crate::catalog::materialized::ContextKey`] で重複を除き、決定的な順序に
     /// 並べる。未呼び出し（Rust API の埋め込み・テスト）なら作成セッションの文脈だけを実体化する。
     ///
-    /// 明示・暗黙トランザクション内の実体化（`WITH DATA` の `CREATE`・`REFRESH`）は、実行者がすべての
-    /// 対象文脈を包含する場合（同一テナントで、対象の許可可視性が実行者の部分集合）に限り受理し、それ以外は
-    /// 走査の前に `42501` で拒否する（#3629 の判断）。別テナントの文脈を含めると、Tx 内では誰が実行しても
+    /// 明示・暗黙トランザクション内の matview の `CREATE`・`REFRESH`・`DROP`（`WITH NO DATA`・`IF [NOT] EXISTS`
+    /// を含む全形）は、実行者がすべての対象文脈を包含する場合（同一テナントで、対象の許可可視性が実行者の
+    /// 部分集合）に限り受理し、それ以外は writer の取得・存在判定・走査・削除の前に `42501` で拒否する（#3629 の判断）。別テナントの文脈を含めると、Tx 内では誰が実行しても
     /// 拒否される。autocommit は従来どおりで、扱いは #3632 で決める。
     pub fn with_materialization_contexts(mut self, contexts: Vec<PolicyContext>) -> Self {
         let mut keyed: Vec<(crate::catalog::materialized::ContextKey, PolicyContext)> = contexts

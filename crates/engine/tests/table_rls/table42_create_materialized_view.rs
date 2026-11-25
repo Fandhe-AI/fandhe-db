@@ -481,7 +481,7 @@ fn ddl_permission_gate_comes_first_and_transactions_accept_create() {
         let e = ddl(&core, "alice", &mut session, sql).expect_err("denied");
         assert_eq!(e.wire_code(), "42501", "{sql}");
     }
-    // Tx 内の WITH DATA は、実行者が対象のすべての文脈を包含する場合に限り受理する（#3629。複数テナントの
+    // Tx 内の CREATE・REFRESH・DROP（全形）は、実行者が対象のすべての文脈を包含する場合に限り受理する（#3629。複数テナントの
     // 注入集合での拒否は `sql80_txn_matview_ddl.rs`）。ここは受理の確認のため alice だけを注入した core を使う。
     let (storage, _p2, _g2) = open_storage("t42-gate-txn");
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
