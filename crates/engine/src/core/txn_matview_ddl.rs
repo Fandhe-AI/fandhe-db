@@ -17,8 +17,11 @@
 //!
 //! テナント境界（P0）: 本文の評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for` で解決し、
 //! 成功応答の行数は実行者自身の文脈だけ。Tx 内の CREATE は、`WITH NO DATA`・`IF NOT EXISTS` を含めて、実行者が
-//! 対象のすべての文脈（注入された文脈の集合）を包含する場合に限り受理し、そうでなければ writer の取得・名前の
-//! 存在判定・走査・カタログ変更より前に固定文言の `42501` で拒否する（`authorize_txn_matview_targets`。#3629 の
+//! 対象のすべての文脈（注入された文脈の集合）を包含する場合に限り受理し、そうでなければ固定文言の `42501` で
+//! 拒否する。拒否の位置は、明示 Tx（`BEGIN` 後の文）では writer の取得・名前の存在判定・走査・カタログ変更より前、
+//! 暗黙 Tx（複数文メッセージ）では main の既存の契約で開始時に writer を取るため、競合時は `55P03` が先で、
+//! 競合が無ければ名前の存在判定・走査・カタログ変更より前（`55P03` は writer の使用状況だけに依存し、対象名・
+//! 行・テナントの内容に依存しない）（`authorize_txn_matview_targets`。#3629 の
 //! 判断。他テナントの非公開行に依存する評価量が実行者の成否・期限超過に表れないようにする）。認可済みの文脈は
 //! `MatviewTargets::Authorized`（認可関数でしか作れない）として本体へ渡すため、Tx で検査を飛ばす経路は無い。
 //! autocommit は main のまま（扱いは #3632）。
@@ -83,8 +86,8 @@ impl EngineCore {
                 if txn.has_ddl() {
                     return Err(after_ddl_unsupported());
                 }
-                // 実体化の認可（#3629。`WITH NO DATA` も対象）は writer の取得・名前の存在確認（`IF NOT EXISTS`
-                // の no-op を含む）より前（権限の無い主体へ対象の有無を返さない）。結果は本体へ渡す（再解決しない）。
+                // 実体化の認可（#3629。`WITH NO DATA` も対象）は、この入口の writer の取得・名前の存在確認（`IF NOT EXISTS`
+                // の no-op を含む）より前（権限の無い主体へ対象の有無を返さない。暗黙 Tx は開始時に writer 取得済み）。結果は本体へ渡す（再解決しない）。
                 let targets = self.authorize_txn_matview_targets(ctx, stmt.name())?;
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;

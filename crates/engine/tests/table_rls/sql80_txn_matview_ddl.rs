@@ -6,8 +6,9 @@
 //! 原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの行が内容・件数・
 //! 応答に現れないことも確かめる。応答の区別（混同しないこと）:
 //! - Tx 内の CREATE（`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む全形）は、実行者が注入された全文脈を
-//!   包含しない構成では writer の取得・名前の存在判定より前に固定の `42501` で拒否される（#3629 の判断）。包含する
-//!   構成では受理される。autocommit は main のまま成功し、扱いは #3632。
+//!   包含しない構成では、明示 Tx（`BEGIN` 後の文）では writer の取得・名前の存在判定より前に固定の `42501` で拒否される
+//!   （#3629 の判断。暗黙 Tx は開始時に writer を取る既存の契約で、競合時は `55P03` が先。wire 側のテストが固定する）。
+//!   包含する構成では受理される。autocommit は main のまま成功し、扱いは #3632。
 //! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3555）。構成によらない。
 //! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
 //!
@@ -483,7 +484,7 @@ const TX_CREATE_STATEMENTS: [&str; 6] = [
 
 /// 実行者が注入された全文脈を包含する構成では、Tx 内の CREATE の全形が通常どおり受理される（既存名は
 /// `42P07`）。包含しない構成では、全形が名前の有無によらず同じ固定文言の `42501` で拒否され、何も変わらない
-/// （#3629）。拒否は `WITH NO DATA`・`IF NOT EXISTS` の no-op・存在する名前を含めて writer の取得より前。
+/// （#3629）。拒否は `WITH NO DATA`・`IF NOT EXISTS` の no-op・存在する名前を含めて、明示 Tx の writer の取得より前。
 #[test]
 fn every_create_form_in_a_transaction_is_accepted_or_rejected_by_inclusion() {
     let expected_inclusive = ["ok", "ok", "ok", "42P07", "ok", "ok"];
@@ -710,7 +711,7 @@ fn expiry_at_every_check_point_of_a_create_leaves_no_definition_or_entity() {
 }
 
 /// 別の Tx が writer を保持している間も、包含しない構成の Tx 内の CREATE は、writer の待ち（`55P03`）より先に
-/// 固定の `42501` で拒否される（認可は writer の取得より前。#3629）。対照として、包含する構成では同じ状況が
+/// 固定の `42501` で拒否される（明示 Tx では認可は writer の取得より前。#3629）。対照として、包含する構成では同じ状況が
 /// `55P03` になる（writer が実際に保持されている）ことが、順序の証拠になる。時間は計測しない。
 #[test]
 fn rejection_precedes_the_writer_wait_when_another_transaction_holds_the_writer() {

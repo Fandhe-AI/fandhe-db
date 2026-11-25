@@ -67,7 +67,10 @@ fn spawn_with(
 ) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path(label);
     let guard = temp_db::CleanupGuard(path.clone());
-    let storage = Storage::open(&path).expect("open storage");
+    // writer 競合の待機を短くする（競合の有無だけを固定し、時間は計測しない）。
+    let storage = Storage::open(&path)
+        .expect("open storage")
+        .with_write_lock_wait(Duration::from_millis(50));
     storage
         .create_table(&TableSchema::new(
             "docs",
@@ -105,6 +108,18 @@ fn insert(stream: &mut std::net::TcpStream, id: u64, lang: &str) {
         ),
     );
     let _tag = read_command_complete(stream);
+    read_ready_for_query(stream);
+}
+
+/// 開いている明示 Tx の中で INSERT を 1 件実行する（最初の書き込みで writer を取得して保持する）。
+fn insert_in_open_transaction(stream: &mut std::net::TcpStream, id: u64) {
+    send_simple_query(
+        stream,
+        &format!(
+            "INSERT INTO docs (id, embedding, lang) VALUES ({id}, '[0.1,0.2,0.3]', 'ja') USING OPERATION_ID 'op-mv-held-{id}'"
+        ),
+    );
+    assert_eq!(read_command_complete(stream), "INSERT 0 1");
     read_ready_for_query(stream);
 }
 
@@ -248,6 +263,72 @@ fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transactio
     send_simple_query(&mut alice, "DROP MATERIALIZED VIEW mv");
     assert_eq!(read_command_complete(&mut alice), "DROP MATERIALIZED VIEW");
     read_ready_for_query(&mut alice);
+}
+
+/// 暗黙 Tx（複数文メッセージ）は main の既存の契約で開始時に writer を取るため、別セッションが writer を
+/// 保持している間は、包含しない構成の CREATE でも `55P03` が先に返る（対象が存在してもしなくても同じ応答。
+/// `55P03` は writer の使用状況だけに依存する）。保持者がいなければ、同じ文が（対象の有無によらず）固定の
+/// `42501` になる。明示 Tx と違い、認可より先に writer を取る。時間は計測しない。
+// tracked: #3555
+#[test]
+fn wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection() {
+    let (addr, _guard) = spawn("wire-mv-implicit-writer");
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut bob = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+    insert(&mut alice, 1, "ja");
+    send_simple_query(
+        &mut alice,
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs WITH NO DATA",
+    );
+    assert_eq!(
+        read_command_complete(&mut alice),
+        "CREATE MATERIALIZED VIEW"
+    );
+    read_ready_for_query(&mut alice);
+
+    let creates = [
+        "CREATE MATERIALIZED VIEW mv_new AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM docs",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_new AS SELECT id FROM docs WITH NO DATA",
+    ];
+    // bob が writer を保持する（明示 Tx の最初の書き込みで取得）。
+    send_simple_query(&mut bob, "BEGIN");
+    assert_eq!(read_command_complete(&mut bob), "BEGIN");
+    read_ready_for_query(&mut bob);
+    insert_in_open_transaction(&mut bob, 90);
+    for (i, create) in creates.iter().enumerate() {
+        send_simple_query(
+            &mut alice,
+            &format!(
+                "INSERT INTO docs (id, embedding, lang) VALUES ({}, '[0.1,0.2,0.3]', 'ja') \
+                 USING OPERATION_ID 'op-imp-held-{i}'; {create}",
+                100 + i
+            ),
+        );
+        expect_error_response_with_sqlstate(&mut alice, "55P03");
+        read_ready_for_query(&mut alice);
+    }
+    send_simple_query(&mut bob, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut bob), "ROLLBACK");
+    read_ready_for_query(&mut bob);
+
+    // 保持者がいなければ、同じ文は対象の有無によらず固定の 42501（1 文目の INSERT も巻き戻る）。
+    for (i, create) in creates.iter().enumerate() {
+        send_simple_query(
+            &mut alice,
+            &format!(
+                "INSERT INTO docs (id, embedding, lang) VALUES ({}, '[0.1,0.2,0.3]', 'ja') \
+                 USING OPERATION_ID 'op-imp-free-{i}'; {create}",
+                200 + i
+            ),
+        );
+        assert_eq!(read_command_complete(&mut alice), "INSERT 0 1");
+        expect_error_response_with_sqlstate(&mut alice, "42501");
+        read_ready_for_query(&mut alice);
+    }
+    let (ids, _) = read_ids(&mut alice, "SELECT id FROM docs LIMIT 100");
+    assert_eq!(ids, vec!["1".to_string()]);
 }
 
 /// 認証構成のテナントが 1 つ（実行者が全文脈を包含する）なら、Tx 内の CREATE の全形が受理される。

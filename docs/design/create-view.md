@@ -610,10 +610,10 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - `CREATE MATERIALIZED VIEW [IF NOT EXISTS] <名前> [(<別名>, ...)] AS <本文> [WITH [NO] DATA]`
   （#1664）: 構文 `42601` → DDL 権限 `42501`（名前解決より先）→ （明示・暗黙トランザクション内は
-  Issue #3555 で受理。Tx 内の判定順は、作成先の検査 → 本文の依存検査〔SCHEMA 配下への依存は `42501`〕→
+  Issue #3555 で受理。Tx 内の判定順は、先行する DDL を積んだ Tx では `check_post_ddl_statement` が実行入口より先に `0A000`（同じ Tx で DDL を積んだ後の CREATE）→ 作成先の検査 → 本文の依存検査〔SCHEMA 配下への依存は `42501`〕→
   SCHEMA 配下の名前は `0A000` → 同じ Tx で DDL を積んだ後は `0A000` → 注入された全文脈を実行者が包含しない
-  構成は固定の `42501`〔`WITH NO DATA`・`IF NOT EXISTS` を含み、writer の取得・名前の存在判定より前。#3629〕
-  → writer の取得。autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
+  構成は固定の `42501`〔`WITH NO DATA`・`IF NOT EXISTS` を含み、名前の存在判定より前。明示 Tx では writer の取得より前、暗黙 Tx は開始時に writer を取る既存の契約のため競合時は `55P03` が先。#3629〕
+  → writer の取得（明示 Tx）。autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
   → 文脈ごとの評価（行数が `--max-result-rows` 超過で `54000`）。
 - `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → 明示
   トランザクション内 `0A000`（Issue #3555 の後も `REFRESH` は Tx 内で未受理。受け皿 #3555）→ `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード

@@ -4612,7 +4612,8 @@ impl EngineCore {
     ///
     /// 明示・暗黙トランザクション内の `CREATE MATERIALIZED VIEW`（`WITH NO DATA`・`IF NOT EXISTS` を含む全形）は、
     /// 実行者がすべての対象文脈を包含する場合（同一テナントで、対象の許可可視性が実行者の部分集合）に限り
-    /// 受理し、それ以外は writer の取得・存在判定・走査の前に `42501` で拒否する（#3629 の判断）。別テナントの
+    /// 受理し、それ以外は存在判定・走査の前（明示 Tx では writer の取得の前。暗黙 Tx は開始時に writer を取るため、競合時は
+    /// `55P03` が先）に `42501` で拒否する（#3629 の判断）。別テナントの
     /// 文脈を含めると、Tx 内の CREATE は誰が実行しても拒否される。autocommit は従来どおりで、扱いは #3632 で決める。
     pub fn with_materialization_contexts(mut self, contexts: Vec<PolicyContext>) -> Self {
         let mut keyed: Vec<(crate::catalog::materialized::ContextKey, PolicyContext)> = contexts
