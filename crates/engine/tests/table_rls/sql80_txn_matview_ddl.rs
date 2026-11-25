@@ -1,0 +1,1138 @@
+//! 明示トランザクション内の `CREATE MATERIALIZED VIEW`（`WITH [NO] DATA`・`IF NOT EXISTS`・列別名）と、同じ Tx の
+//! マテビューへの索引（SQL-80・SQL-31・SQL-23・TABLE-42・TASK-349 のポインタ、Issue #3555 の一部。親: #3533。
+//! 設計記録: `docs/design/explicit-transaction.md`）の結合テスト。
+//!
+//! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、CREATE を共有 write txn へ積み、COMMIT で
+//! 原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの行が内容・件数・
+//! 応答に現れないことも確かめる。応答の区別（混同しないこと）:
+//! - Tx 内の CREATE（`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む全形）は、実行者が注入された全文脈を
+//!   包含しない構成では、明示 Tx（`BEGIN` 後の文）では writer の取得・名前の存在判定より前に固定の `42501` で拒否される
+//!   （#3629 の判断。暗黙 Tx は開始時に writer を取る既存の契約で、競合時は `55P03` が先。wire 側のテストが固定する）。
+//!   包含する構成では受理される。autocommit は main のまま成功し、扱いは #3632。
+//! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3555）。構成によらない。
+//! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
+//!
+//! `sql80_txn_object_ddl.rs` と同じ流儀。
+
+use engine::catalog::{ColumnDef, ColumnType, TableSchema};
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::recovery::required_op_id::OperationId;
+use engine::result_limits::ResultLimits;
+use engine::row_codec::Value;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn schema() -> TableSchema {
+    TableSchema::new(
+        "docs",
+        vec![
+            ColumnDef::new("embedding", ColumnType::Vector(2), false),
+            ColumnDef::new("lang", ColumnType::Text, false),
+            ColumnDef::new("body", ColumnType::Text, false),
+        ],
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+fn seed_row(storage: &Storage, tenant: &str, id: u64, body: &str) {
+    engine::tenant::insert_typed_row(
+        storage,
+        "docs",
+        &ctx(tenant),
+        id,
+        Visibility::Private,
+        &[
+            Value::Vector(vec![id as f32, 0.0]),
+            Value::Text("ja".to_string()),
+            Value::Text(body.to_string()),
+        ],
+        &OperationId::parse(&format!("seed-{id}")).expect("valid operation id"),
+    )
+    .expect("seed row");
+}
+
+/// alice の許可可視性違いの 2 文脈（Public+Private・Public のみ）を実体化対象に注入した core。各テナント
+/// （alice・bob・carol）に private 行を 1 件置く（実体化は実行者が対象の全文脈を包含する場合に限る。#3629）。
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    new_core_with(
+        label,
+        vec![
+            ctx("alice"),
+            PolicyContext::new("alice").expect("valid tenant"),
+        ],
+    )
+}
+
+/// 別テナントの文脈を含む注入集合の core（どの実行者でも `WITH DATA` の実体化は拒否される）。
+fn new_cross_tenant_core(label: &str) -> (EngineCore, CleanupGuard) {
+    new_core_with(label, vec![ctx("alice"), ctx("bob"), ctx("carol")])
+}
+
+fn new_core_with(label: &str, contexts: Vec<PolicyContext>) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    storage.create_table(&schema()).expect("create table");
+    seed_row(&storage, "alice", 1, "a1");
+    seed_row(&storage, "bob", 2, "b1");
+    seed_row(&storage, "carol", 3, "c1");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+        .with_materialization_contexts(contexts);
+    (core, CleanupGuard(path))
+}
+
+fn tx<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("alice"), session, txn, sql)
+}
+
+fn tx_ok<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> SqlOutcome {
+    tx(core, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn tx_code<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> &'static str {
+    tx(core, session, txn, sql).expect_err(sql).wire_code()
+}
+
+/// `BEGIN` 済みの alice の Tx を返すためのまとめ（呼び出し側が `txn` を持つ）。
+fn begin<'a>(core: &'a EngineCore, session: &mut SessionState, txn: &mut SessionTransaction<'a>) {
+    assert_eq!(tx_ok(core, session, txn, "BEGIN"), SqlOutcome::Begin);
+}
+
+fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Result<SqlOutcome, SqlSurfaceError> {
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx(tenant), &mut session, sql)
+}
+
+fn auto_ok(core: &EngineCore, tenant: &str, sql: &str) {
+    auto(core, tenant, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+fn auto_code(core: &EngineCore, tenant: &str, sql: &str) -> &'static str {
+    auto(core, tenant, sql).expect_err(sql).wire_code()
+}
+
+/// テナント `tenant` から見た `sql` の `body` 列（先頭列）の文字列表現を整列して返す。
+fn texts(core: &EngineCore, tenant: &str, sql: &str) -> Vec<String> {
+    texts_with(core, &ctx(tenant), sql)
+}
+
+/// 文脈 `context` から見た `sql` の `body` 列（先頭列）の文字列表現を整列して返す。
+fn texts_with(core: &EngineCore, context: &PolicyContext, sql: &str) -> Vec<String> {
+    let mut session = SessionState::default();
+    match core
+        .execute_sql_in_session(context, &mut session, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    {
+        SqlOutcome::Query(result) => {
+            let mut v: Vec<String> = result
+                .rows
+                .iter()
+                .map(|r| format!("{:?}", r.cells.first()))
+                .collect();
+            v.sort();
+            v
+        }
+        other => panic!("expected Query for {sql}, got {other:?}"),
+    }
+}
+
+fn insert_sql(id: u64, body: &str) -> String {
+    format!(
+        "INSERT INTO docs (id, embedding, lang, body) VALUES ({id}, '[1.0, 0.0]', 'ja', '{body}') \
+         USING OPERATION_ID 'op-txn-{id}'"
+    )
+}
+
+const MV_BODY: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
+const READ_MV: &str = "SELECT body FROM mv";
+
+/// 受理: 作成して COMMIT すると対象の全文脈で実体化され、各文脈は自分が見える行だけを読む。
+/// 対象外の他テナントは行も件数も得られず、固定の `55000` になる。
+#[test]
+fn create_commits_and_each_context_reads_only_its_own_rows() {
+    let (core, _g) = new_core("s80-mv-create");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    match tx_ok(&core, &mut session, &mut txn, MV_BODY) {
+        SqlOutcome::CreateMaterializedView(o) => {
+            assert!(!o.skipped());
+            // 応答の行数は実行者（alice）の文脈だけ。
+            assert_eq!(o.own_rows(), Some(1));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        tx_ok(&core, &mut session, &mut txn, "COMMIT"),
+        SqlOutcome::Commit
+    );
+    assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+    // Public のみの文脈には alice の private 行が出ない（行は 1 件の private のみ）。
+    let public = PolicyContext::new("alice").expect("valid tenant");
+    assert!(texts_with(&core, &public, READ_MV).is_empty());
+    for tenant in ["bob", "carol"] {
+        assert_eq!(auto_code(&core, tenant, READ_MV), "55000", "{tenant}");
+    }
+}
+
+/// ROLLBACK では定義も実体も残らず、同名で作り直せる。
+#[test]
+fn create_rolls_back_without_a_trace() {
+    let (core, _g) = new_core("s80-mv-create-rb");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    assert_eq!(
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK"),
+        SqlOutcome::Rollback
+    );
+    assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
+    auto_ok(&core, "alice", MV_BODY);
+    assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+}
+
+/// `WITH NO DATA` は未実体化（読み取りは `55000`）。`IF NOT EXISTS` の既存は DDL の印を立てない no-op。
+#[test]
+fn create_with_no_data_and_if_not_exists() {
+    let (core, _g) = new_core("s80-mv-nodata");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs WITH NO DATA",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(auto_code(&core, "alice", READ_MV), "55000");
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    match tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+    ) {
+        SqlOutcome::CreateMaterializedView(o) => assert!(o.skipped()),
+        other => panic!("unexpected {other:?}"),
+    }
+    // no-op は DDL の印を立てないため、後続の読み取りが受理される。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "SELECT body FROM docs LIMIT 5",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, MV_BODY),
+        "42P07",
+        "a duplicate name without IF NOT EXISTS is rejected"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+}
+
+/// Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は受理しない（`0A000` のまま。main と同じ判定位置・同じ応答）。
+/// 対象の有無・`IF EXISTS`・`CASCADE`・`CONCURRENTLY`・`WITH NO DATA`・同じ Tx で作った直後でも変わらず、包含する
+/// 構成でもしない構成でも同じで、何も変えない。受け皿は #3555（Tx 内の REFRESH・DROP）。
+// tracked: #3555
+#[test]
+fn refresh_and_drop_are_not_accepted_inside_a_transaction() {
+    let statements = [
+        "REFRESH MATERIALIZED VIEW mv",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+        "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
+        "REFRESH MATERIALIZED VIEW ghost",
+        "DROP MATERIALIZED VIEW mv",
+        "DROP MATERIALIZED VIEW IF EXISTS mv",
+        "DROP MATERIALIZED VIEW mv CASCADE",
+        "DROP MATERIALIZED VIEW ghost",
+        "DROP MATERIALIZED VIEW IF EXISTS ghost",
+    ];
+    let (inclusive, _g1) = new_core("s80-mv-rd-in");
+    let (exclusive, _g2) = new_cross_tenant_core("s80-mv-rd-ex");
+    for (label, core) in [("inclusive", inclusive), ("exclusive", exclusive)] {
+        auto_ok(&core, "alice", MV_BODY);
+        let before = texts(&core, "alice", READ_MV);
+        let mut messages = Vec::new();
+        for sql in statements {
+            let (code, message) = tx_once(&core, sql);
+            assert_eq!(code, "0A000", "{label}: {sql}");
+            messages.push(message);
+        }
+        assert!(messages.windows(2).all(|w| w[0] == w[1]), "{messages:?}");
+        assert_eq!(texts(&core, "alice", READ_MV), before, "{label}");
+    }
+    // 同じ Tx で CREATE した直後の REFRESH・DROP も `0A000`（Tx は復帰不可になり、CREATE は COMMIT できない）。
+    let (core, _g) = new_core("s80-mv-rd-after-create");
+    for sql in [
+        "REFRESH MATERIALIZED VIEW mv_new",
+        "DROP MATERIALIZED VIEW mv_new",
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs WITH NO DATA",
+        );
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, sql),
+            "0A000",
+            "{sql}"
+        );
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            auto_code(&core, "alice", "SELECT body FROM mv_new"),
+            "42P01"
+        );
+    }
+}
+
+/// `ROLLBACK TO` は savepoint の後の CREATE を取り消す。
+#[test]
+fn rollback_to_undoes_a_create() {
+    let (core, _g) = new_core("s80-mv-savepoint");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s1");
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s1");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
+    // 失敗した CREATE（既存名）から `ROLLBACK TO` で復帰できる。
+    auto_ok(&core, "alice", MV_BODY);
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s2");
+    assert_eq!(tx_code(&core, &mut session, &mut txn, MV_BODY), "42P07");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s2");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// 判定順: 権限の無い主体には対象の有無を問わず `42501` だけが返る。READ ONLY の Tx は `25006`。
+#[test]
+fn gate_order_and_read_only() {
+    let (core, _g) = new_core("s80-mv-gate");
+    auto_ok(&core, "alice", MV_BODY);
+    for sql in [
+        MV_BODY,
+        "CREATE MATERIALIZED VIEW fresh AS SELECT body FROM docs",
+    ] {
+        let mut session = SessionState::default();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, sql),
+            "42501",
+            "{sql}"
+        );
+    }
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN READ ONLY");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW fresh AS SELECT body FROM docs"
+        ),
+        "25006"
+    );
+    assert_eq!(auto_code(&core, "alice", "SELECT body FROM fresh"), "42P01");
+}
+
+/// 未対応の形は `0A000` で fail-closed になり、何も残さない（受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn unsupported_shapes_are_rejected_without_a_trace() {
+    let (core, _g) = new_core("s80-mv-unsupported");
+    let mut session = ddl_session();
+
+    // 同じ Tx で DDL を積んだ後の CREATE（本文の束縛が確定済みカタログを読むため）。
+    // tracked: #3533
+    for setup in [
+        "CREATE TABLE side (note TEXT)",
+        "CREATE POLICY p_all ON docs USING (true)",
+    ] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, setup);
+        assert_eq!(
+            tx_code(
+                &core,
+                &mut session,
+                &mut txn,
+                "CREATE MATERIALIZED VIEW mv_late AS SELECT body FROM docs"
+            ),
+            "0A000",
+            "{setup}"
+        );
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    // 同じ Tx で 2 つ目の CREATE も同様。
+    // tracked: #3533
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs WITH NO DATA",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW mv_new2 AS SELECT body FROM docs WITH NO DATA"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT body FROM mv_new"),
+        "42P01"
+    );
+
+    // SCHEMA 配下のマテビュー。
+    // tracked: #3533
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "CREATE SCHEMA app")
+        .expect("create schema");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE app.t (note TEXT)",
+    )
+    .expect("create schema table");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW app.mv AS SELECT note FROM app.t"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 新しい Tx で `sql` を 1 文だけ実行して ROLLBACK し、`(SQLSTATE（成功は "ok"）, エラーの全文言)` を返す。
+fn tx_once(core: &EngineCore, sql: &str) -> (&'static str, String) {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(core, &mut session, &mut txn);
+    let result = tx(core, &mut session, &mut txn, sql);
+    tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+    match result {
+        Ok(_) => ("ok", String::new()),
+        Err(e) => (e.wire_code(), format!("{e} {}", e.client_message())),
+    }
+}
+
+/// Tx 内の CREATE の全形（`WITH DATA`・`WITH NO DATA`・`IF NOT EXISTS`・別名・存在する名前・しない名前）。
+const TX_CREATE_STATEMENTS: [&str; 6] = [
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs",
+    "CREATE MATERIALIZED VIEW mv_new AS SELECT body FROM docs WITH NO DATA",
+    "CREATE MATERIALIZED VIEW mv_new (b) AS SELECT body FROM docs WITH DATA",
+    "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_new AS SELECT body FROM docs",
+];
+
+/// 実行者が注入された全文脈を包含する構成では、Tx 内の CREATE の全形が通常どおり受理される（既存名は
+/// `42P07`）。包含しない構成では、全形が名前の有無によらず同じ固定文言の `42501` で拒否され、何も変わらない
+/// （#3629）。拒否は `WITH NO DATA`・`IF NOT EXISTS` の no-op・存在する名前を含めて、明示 Tx の writer の取得より前。
+#[test]
+fn every_create_form_in_a_transaction_is_accepted_or_rejected_by_inclusion() {
+    let expected_inclusive = ["ok", "ok", "ok", "42P07", "ok", "ok"];
+    let (inclusive, _g1) = new_core("s80-mv-matrix-in");
+    auto_ok(&inclusive, "alice", MV_BODY);
+    for (sql, expected) in TX_CREATE_STATEMENTS.iter().zip(expected_inclusive) {
+        assert_eq!(tx_once(&inclusive, sql).0, expected, "inclusive: {sql}");
+    }
+
+    let (exclusive, _g2) = new_cross_tenant_core("s80-mv-matrix-ex");
+    auto_ok(&exclusive, "alice", MV_BODY);
+    let mut messages = Vec::new();
+    for sql in TX_CREATE_STATEMENTS {
+        let (code, message) = tx_once(&exclusive, sql);
+        assert_eq!(code, "42501", "exclusive: {sql}");
+        for word in ["bob", "carol", "mv"] {
+            assert!(!message.contains(word), "{sql}: {message}");
+        }
+        messages.push(message);
+    }
+    // 名前の有無（存在する・しない）・WITH DATA／NO DATA・IF NOT EXISTS で応答が変わらない。
+    assert!(messages.windows(2).all(|w| w[0] == w[1]), "{messages:?}");
+    // 何も変わっていない。
+    assert_eq!(texts(&exclusive, "alice", READ_MV).len(), 1);
+    assert_eq!(
+        auto_code(&exclusive, "alice", "SELECT body FROM mv_new"),
+        "42P01"
+    );
+    // 他テナントの行数（上限超過）を変えても応答は同一（成否が他テナントの量に依存しない）。
+    let (limited, _g3) = new_cross_tenant_core("s80-mv-matrix-limit");
+    let limited = limited.with_result_limits(ResultLimits::new(1));
+    let mut session = ddl_session();
+    limited
+        .execute_sql_in_session(&ctx("bob"), &mut session, &insert_sql(30, "b2"))
+        .expect("bob insert");
+    assert_eq!(tx_once(&limited, TX_CREATE_STATEMENTS[0]).1, messages[0]);
+}
+
+/// autocommit は別テナントの文脈を含む注入集合でも main と同じく成功し、文脈ごとの実体を作る
+/// （#3629 の拒否は Tx 内だけ。autocommit の扱いは #3632 で決める）。
+#[test]
+fn autocommit_with_cross_tenant_contexts_is_unchanged() {
+    let (core, _g) = new_cross_tenant_core("s80-mv-auto-cross");
+    auto_ok(&core, "alice", MV_BODY);
+    for tenant in ["alice", "bob", "carol"] {
+        assert_eq!(texts(&core, tenant, READ_MV).len(), 1, "{tenant}");
+    }
+    assert_ne!(texts(&core, "alice", READ_MV), texts(&core, "bob", READ_MV));
+    auto_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    auto_ok(&core, "alice", "DROP MATERIALIZED VIEW mv");
+}
+
+/// autocommit で `sql` を実行し、結果と確認回数（`fire_after` 回通過した後の確認で期限切れにする。
+/// `u32::MAX` なら発火せず数えるだけ）を返す。
+fn autocommit_with_probe(
+    core: &EngineCore,
+    sql: &str,
+    fire_after: u32,
+) -> (Result<SqlOutcome, SqlSurfaceError>, u32) {
+    let mut session = ddl_session();
+    let _probe = engine::interrupt::install_fire_after_checks(fire_after);
+    let result = core.execute_sql_in_session(&ctx("alice"), &mut session, sql);
+    (result, engine::interrupt::checks_seen())
+}
+
+/// autocommit は、作成者以外の文脈の評価中に期限が切れても、main と同じくその文脈の失敗として隠し、
+/// 成功する（`origin/main` の `matview_exec.rs` は評価失敗を作成者以外なら握りつぶし、期限の確認を持たない）。
+/// 他テナントの負荷が autocommit の実行者の応答に表れないことの固定（#3632 まで main のまま）。
+/// 作成者（alice）だけの実行で確認回数 m を数え、別テナントを含む構成で m 回の後の確認（作成者の評価の
+/// 後、他文脈の評価中）で期限切れにする。期限切れの印は以後も残るため、他文脈はすべて評価に失敗する。
+#[test]
+fn autocommit_create_hides_expiry_in_other_contexts_like_main() {
+    let (single, _g1) = new_core_with("s80-mv-auto-exp-single", vec![ctx("alice")]);
+    let (result, own_checks) = autocommit_with_probe(&single, MV_BODY, u32::MAX);
+    result.unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(own_checks >= 1, "the evaluation passes no check point");
+
+    let (cross, _g2) = new_cross_tenant_core("s80-mv-auto-exp-cal");
+    let (result, all_checks) = autocommit_with_probe(&cross, MV_BODY, u32::MAX);
+    result.unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        all_checks > own_checks,
+        "other contexts pass no check point"
+    );
+
+    let (cross, _g3) = new_cross_tenant_core("s80-mv-auto-exp-cancel");
+    let (result, _) = autocommit_with_probe(&cross, MV_BODY, own_checks);
+    result.unwrap_or_else(|e| panic!("expiry in another context must be hidden: {e:?}"));
+    assert_eq!(texts(&cross, "alice", READ_MV).len(), 1);
+    for tenant in ["bob", "carol"] {
+        assert_eq!(auto_code(&cross, tenant, READ_MV), "55000", "{tenant}");
+    }
+}
+
+/// `sql` を確認回数 `fire_after` の後で期限切れにする Tx 内で実行し、応答の SQLSTATE（成功なら `ok`）を返す。
+/// 失敗した Tx は復帰不可で、最後に ROLLBACK する（痕跡が残らないことは呼び出し側が確かめる）。
+fn tx_expiring_after(core: &EngineCore, sql: &str, fire_after: u32) -> &'static str {
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(core, &mut session, &mut txn);
+    let code = {
+        let _probe = engine::interrupt::install_fire_after_checks(fire_after);
+        tx(core, &mut session, &mut txn, sql)
+            .map(|_| "ok")
+            .unwrap_or_else(|e| e.wire_code())
+    };
+    if code != "ok" {
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{sql}");
+    }
+    tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+    code
+}
+
+/// Tx 内の CREATE は、期限切れ（`57014`）で成功へ進まず、Tx は復帰不可になって痕跡を残さない（`WITH NO DATA`・
+/// `IF NOT EXISTS` の no-op を含む。SQL-71 のポインタ）。プローブは最初の確認で発火させる。
+#[test]
+fn expiry_inside_a_create_transaction_never_succeeds_and_leaves_no_trace() {
+    let (core, _g) = new_core("s80-mv-expiry");
+    auto_ok(&core, "alice", MV_BODY);
+    let before = texts(&core, "alice", READ_MV);
+    for sql in [
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs",
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs WITH NO DATA",
+    ] {
+        assert_eq!(tx_expiring_after(&core, sql, 0), "57014", "{sql}");
+        assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
+    }
+    assert_eq!(
+        tx_expiring_after(
+            &core,
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+            0
+        ),
+        "57014"
+    );
+    assert_eq!(texts(&core, "alice", READ_MV), before);
+}
+
+/// DDL を積んだ後の matview の読み取りは `0A000` で拒否される（設計記録の記述を `check_post_ddl_statement` の
+/// 実装と照合する。受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules() {
+    let (core, _g) = new_core("s80-mv-read-after-ddl");
+    auto_ok(&core, "alice", MV_BODY);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side (note TEXT)",
+    );
+    let code = tx(&core, &mut session, &mut txn, "SELECT body FROM mv")
+        .map(|_| "ok")
+        .unwrap_or_else(|e| e.wire_code());
+    assert_eq!(
+        code, "0A000",
+        "a matview read after DDL in the same transaction is rejected (check_post_ddl_statement)"
+    );
+}
+
+/// 実行者の許可可視性が対象の文脈より狭いなら、同一テナントでも Tx 内で拒否される（#3629）。
+#[test]
+fn executor_narrower_than_a_target_context_is_rejected_inside_a_transaction() {
+    let (core, _g) = new_core("s80-mv-narrow");
+    let narrow = PolicyContext::new("alice").expect("valid tenant");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&narrow, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let e = core
+        .execute_sql_in_txn(&narrow, &mut session, &mut txn, MV_BODY)
+        .expect_err("narrower executor must be rejected");
+    assert_eq!(e.wire_code(), "42501");
+    core.execute_sql_in_txn(&narrow, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+    assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
+}
+
+/// 期限切れを確認点ごとに順に起こす（`fire_after` を 0 から増やし、全確認点を回す）。どの確認点でも `57014` で
+/// 失敗し、定義も実体も確定しない（呼び出し側の `settled` が痕跡の無さを確かめる）。最初に成功する回数（= その文が
+/// 通る確認点の数）を返す。作成者以外の文脈の評価中と、最後のカタログ変更後の最終確認点も、ここで回る。
+fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn()) -> u32 {
+    for fire_after in 0..200 {
+        let code = tx_expiring_after(core, sql, fire_after);
+        if code == "ok" {
+            settled();
+            return fire_after;
+        }
+        assert_eq!(code, "57014", "{sql}: fire_after={fire_after}");
+        settled();
+    }
+    panic!("{sql}: the statement never passed every check point");
+}
+
+/// 名前の存在確認は writer 取得後の確定済みスナップショットの点引きで行うため、先行する文が write txn に
+/// 何も積んでいない（何もしない DDL の no-op・savepoint で巻き戻した DDL・失敗した CREATE から戻った後）ときだけ
+/// 受理され、DDL を積んだ後の CREATE は `0A000` になる。最終的な衝突判定は write txn 上（`begin_streamed_create_in_txn`）。
+// tracked: #3533
+#[test]
+fn snapshot_name_check_agrees_with_the_write_txn_for_prior_statements() {
+    let (core, _g) = new_core("s80-mv-snapshot-check");
+    let mut session = ddl_session();
+    // 何もしない DDL（`IF NOT EXISTS` の no-op）を 2 回挟んでも、DDL の印は立たず CREATE が通る。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    for _ in 0..2 {
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE TABLE IF NOT EXISTS docs (id BIGINT PRIMARY KEY, body TEXT)",
+        );
+    }
+    match tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS docs AS SELECT body FROM docs",
+    ) {
+        SqlOutcome::CreateMaterializedView(o) => assert!(o.skipped()),
+        other => panic!("unexpected {other:?}"),
+    }
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_n AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM mv_n").len(), 1);
+
+    // savepoint で巻き戻した DDL の名前は、巻き戻し後の CREATE が使える。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side (note TEXT)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW side AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM side").len(), 1);
+
+    // 同じ Tx で DDL を積んだ後は、同じ名前の CREATE も `0A000`（スナップショットが古い名前を見ない）。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE side2 (note TEXT)",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW side2 AS SELECT body FROM docs"
+        ),
+        "0A000"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+
+    // 失敗した CREATE（既存名）から `ROLLBACK TO` で戻った後は、`IF NOT EXISTS` が skip で成功する。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s2");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE MATERIALIZED VIEW mv_n AS SELECT body FROM docs"
+        ),
+        "42P07"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s2");
+    match tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_n AS SELECT body FROM docs",
+    ) {
+        SqlOutcome::CreateMaterializedView(o) => assert!(o.skipped()),
+        other => panic!("unexpected {other:?}"),
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// 確認回数の単調性（`fire_after` が総確認数以上なら成功する）を使い、総確認数を二分探索で求める。行数が多く
+/// 確認点が増えた場合でも全点を回さずに済む。
+fn total_check_points(core: &EngineCore, sql: &str) -> u32 {
+    let (mut lo, mut hi) = (0u32, 1_000_000u32);
+    assert_eq!(tx_expiring_after(core, sql, hi), "ok", "{sql}");
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tx_expiring_after(core, sql, mid) == "ok" {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// 行数が間引き間隔（`CHECK_STRIDE` = 1024）を超えても、Tx 内の CREATE の符号化・一意性検査・挿入の各行ループで
+/// 期限切れが検出される（確認が行数に比例して増え、どの確認点で切れても `57014` で定義・実体が確定しない）。
+/// 検出した中断は文脈によらず伝播する（作成者以外の文脈でも握りつぶされない）。
+#[test]
+fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
+    let (core, _g) = new_core("s80-mv-expiry-rows");
+    // alice の可視行を 1100 行にする（1 文の複数行 INSERT）。
+    let values: Vec<String> = (10..1110)
+        .map(|id| format!("({id}, '[1.0, 0.0]', 'ja', 'r{id}')"))
+        .collect();
+    auto_ok(
+        &core,
+        "alice",
+        &format!(
+            "INSERT INTO docs (id, embedding, lang, body) VALUES {} USING OPERATION_ID 'op-bulk-expiry'",
+            values.join(", ")
+        ),
+    );
+    let sql = "CREATE MATERIALIZED VIEW mv_rows AS SELECT body FROM docs";
+    let total = total_check_points(&core, sql);
+    // 行ごとの確認（符号化・挿入）が足されているため、確認数は行数（1101）を十分に超える。
+    assert!(total > 2 * 1100, "total check points: {total}");
+    let absent = || {
+        assert_eq!(
+            auto_code(&core, "alice", "SELECT body FROM mv_rows"),
+            "42P01"
+        )
+    };
+    for fire_after in [
+        0,
+        1,
+        2,
+        total / 4,
+        total / 2,
+        total - 3,
+        total - 2,
+        total - 1,
+    ] {
+        assert_eq!(
+            tx_expiring_after(&core, sql, fire_after),
+            "57014",
+            "fire_after={fire_after} of {total}"
+        );
+        absent();
+    }
+    assert_eq!(tx_expiring_after(&core, sql, total), "ok");
+}
+
+/// 作成者以外の文脈の評価中・最後のカタログ変更後の最終確認点を含む全確認点で、Tx 内の CREATE は期限切れで
+/// 失敗し（`57014`）、定義と実体が確定しない。`WITH DATA` は作成者の文脈に加えて Public のみの文脈を評価するため、
+/// 通る確認点の数が `WITH NO DATA` より多い。
+#[test]
+fn expiry_at_every_check_point_of_a_create_leaves_no_definition_or_entity() {
+    let (core, _g) = new_core("s80-mv-expiry-all");
+    auto_ok(&core, "alice", MV_BODY);
+    let before = texts(&core, "alice", READ_MV);
+    let absent = || assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
+    let with_data = expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs",
+        absent,
+    );
+    let no_data = expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs WITH NO DATA",
+        absent,
+    );
+    assert!(with_data > no_data, "{with_data} vs {no_data}");
+    assert!(no_data >= 1, "the final check point must exist");
+    expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+        || assert_eq!(texts(&core, "alice", READ_MV), before),
+    );
+}
+
+/// 別の Tx が writer を保持している間も、包含しない構成の Tx 内の CREATE は、writer の待ち（`55P03`）より先に
+/// 固定の `42501` で拒否される（明示 Tx では認可は writer の取得より前。#3629）。対照として、包含する構成では同じ状況が
+/// `55P03` になる（writer が実際に保持されている）ことが、順序の証拠になる。時間は計測しない。
+#[test]
+fn rejection_precedes_the_writer_wait_when_another_transaction_holds_the_writer() {
+    let build = |label: &str, contexts: Vec<PolicyContext>| {
+        let path = unique_db_path(label);
+        let storage = Storage::open(&path)
+            .expect("open storage")
+            .with_write_lock_wait(std::time::Duration::from_millis(50));
+        storage.create_table(&schema()).expect("create table");
+        seed_row(&storage, "alice", 1, "a1");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(contexts);
+        (core, CleanupGuard(path))
+    };
+    let (exclusive, _g1) = build("s80-mv-writer-ex", vec![ctx("alice"), ctx("bob")]);
+    let (inclusive, _g2) = build("s80-mv-writer-in", vec![ctx("alice")]);
+    for (label, core, expected) in [
+        ("exclusive", &exclusive, "42501"),
+        ("inclusive", &inclusive, "55P03"),
+    ] {
+        // 保持者: 最初の書き込み文で writer を取得したままの Tx。
+        let mut holder_session = ddl_session();
+        let mut holder = core.new_session_transaction();
+        begin(core, &mut holder_session, &mut holder);
+        tx_ok(
+            core,
+            &mut holder_session,
+            &mut holder,
+            &insert_sql(50, "held"),
+        );
+
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(core, &mut session, &mut txn);
+        let code = tx_code(core, &mut session, &mut txn, MV_BODY);
+        assert_eq!(code, expected, "{label}");
+        tx_ok(core, &mut session, &mut txn, "ROLLBACK");
+        tx_ok(core, &mut holder_session, &mut holder, "ROLLBACK");
+    }
+}
+
+/// 注入された文脈の数が上限（`MAX_MATVIEW_CONTEXTS`）を超える構成でも、包含しない実行者の Tx 内の CREATE は
+/// 全形で、上限の `54000` ではなく固定の `42501` を返す（包含の判定を上限検査より先に行う。#3629）。autocommit
+/// は main のまま（`WITH DATA` は上限の `54000`）。
+#[test]
+fn inclusion_is_checked_before_the_context_count_limit_inside_a_transaction() {
+    let mut contexts = vec![ctx("alice")];
+    for i in 0..10_000 {
+        contexts.push(ctx(&format!("t{i}")));
+    }
+    let (core, _g) = new_core_with("s80-mv-ctx-limit", contexts);
+    for sql in TX_CREATE_STATEMENTS {
+        assert_eq!(tx_once(&core, sql).0, "42501", "{sql}");
+    }
+    assert_eq!(auto_code(&core, "alice", MV_BODY), "54000");
+}
+
+/// 同じ Tx で作った matview への `CREATE [UNIQUE] INDEX` は、確定済みの matview への索引（main で受理済み）と
+/// 同じく write txn 上で解決され、正しく働く。作成者は注入された全文脈を包含している（認可済み）ため、走査する
+/// 実体は包含される文脈のものだけで、別テナントの実体の走査は起きない。COMMIT 後の `REFRESH CONCURRENTLY`・
+/// UNIQUE 違反の判定（`23505`）・ROLLBACK／`ROLLBACK TO` で索引が残らないことを固定する。
+#[test]
+fn index_on_a_matview_created_in_the_same_transaction_works() {
+    let (core, _g) = new_core("s80-mv-same-tx-index");
+    let mut session = ddl_session();
+
+    // COMMIT で定義・実体・索引が確定し、REFRESH CONCURRENTLY の前提（適格な UNIQUE 索引）を満たす。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, MV_BODY);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX mv_body ON mv (body)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_body2 ON mv (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, "alice", "REFRESH MATERIALIZED VIEW CONCURRENTLY mv");
+    assert_eq!(texts(&core, "alice", READ_MV).len(), 1);
+    // 索引宣言は確定している（同名は 42P07）。DROP INDEX で外せる。
+    assert_eq!(
+        auto_code(&core, "alice", "CREATE INDEX mv_body2 ON mv (body)"),
+        "42P07"
+    );
+    auto_ok(&core, "alice", "DROP INDEX mv_body2");
+
+    // UNIQUE 違反: alice の可視行に body の重複があれば、同じ Tx で作った matview への一意索引は 23505。
+    auto_ok(&core, "alice", &insert_sql(10, "a1"));
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_dup AS SELECT body FROM docs",
+    );
+    let (code, message) = {
+        let result = tx(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE UNIQUE INDEX mv_dup_u ON mv_dup (body)",
+        );
+        let e = result.expect_err("duplicate in the entity");
+        (e.wire_code(), format!("{e} {}", e.client_message()))
+    };
+    assert_eq!(code, "23505");
+    assert!(
+        !message.contains("bob") && !message.contains("a1"),
+        "{message}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    // ROLLBACK で定義・実体・索引宣言のどれも残らない（同名で作り直せ、索引名も再利用できる）。
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT body FROM mv_dup"),
+        "42P01"
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE MATERIALIZED VIEW mv_dup AS SELECT body FROM docs",
+    );
+    auto_ok(&core, "alice", "CREATE INDEX mv_dup_u ON mv_dup (body)");
+    auto_ok(&core, "alice", "DROP MATERIALIZED VIEW mv_dup");
+
+    // ROLLBACK TO: 索引だけが取り消され、savepoint より前の CREATE は残る。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE MATERIALIZED VIEW mv_sp AS SELECT body FROM docs",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT s1");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_sp_i ON mv_sp (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO s1");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX mv_sp_i ON mv_sp (body)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(texts(&core, "alice", "SELECT body FROM mv_sp").len(), 2);
+    assert_eq!(
+        auto_code(&core, "alice", "CREATE INDEX mv_sp_i ON mv_sp (body)"),
+        "42P07"
+    );
+}
+
+/// CREATE MATERIALIZED VIEW の後に同じ Tx で許可リストを通る他の DDL の応答（設計記録の表と一致させる）。
+/// 食い違いを残さないため、各文の応答（と COMMIT の可否）を固定する。
+// tracked: #3533, #3555
+#[test]
+fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table() {
+    // (名前, CREATE の後に続ける文, 期待する各応答, COMMIT 後も Tx が生きているか)
+    let cases: [(&str, &[&str], &[&str]); 18] = [
+        ("index", &["CREATE INDEX ix ON mv (body)"], &["ok"]),
+        (
+            "unique index",
+            &["CREATE UNIQUE INDEX ux ON mv (body)"],
+            &["ok"],
+        ),
+        (
+            "index then drop",
+            &["CREATE INDEX ix ON mv (body)", "DROP INDEX ix"],
+            &["ok", "ok"],
+        ),
+        (
+            "view over the matview",
+            &["CREATE VIEW v AS SELECT body FROM mv"],
+            &["42P01"],
+        ),
+        ("table", &["CREATE TABLE side (note TEXT)"], &["ok"]),
+        ("drop base RESTRICT", &["DROP TABLE docs"], &["2BP01"]),
+        ("drop base CASCADE", &["DROP TABLE docs CASCADE"], &["ok"]),
+        (
+            "add base column",
+            &["ALTER TABLE docs ADD COLUMN x TEXT"],
+            &["ok"],
+        ),
+        (
+            "drop base column",
+            &["ALTER TABLE docs DROP COLUMN lang"],
+            &["2BP01"],
+        ),
+        (
+            "rename base column",
+            &["ALTER TABLE docs RENAME COLUMN lang TO language"],
+            &["0A000"],
+        ),
+        (
+            "alter matview as table",
+            &["ALTER TABLE mv ADD COLUMN x TEXT"],
+            &["42809"],
+        ),
+        ("drop matview as table", &["DROP TABLE mv"], &["42809"]),
+        ("drop matview as view", &["DROP VIEW mv"], &["42809"]),
+        ("read the matview", &["SELECT body FROM mv"], &["42P01"]),
+        (
+            "write the matview",
+            &["INSERT INTO mv (body) VALUES ('x') USING OPERATION_ID 'p-1'"],
+            &["42P01"],
+        ),
+        (
+            "create sequence / type / schema",
+            &[
+                "CREATE SEQUENCE s1",
+                "CREATE TYPE ty AS ENUM ('a')",
+                "CREATE SCHEMA sc",
+            ],
+            &["ok", "ok", "ok"],
+        ),
+        (
+            "second create",
+            &["CREATE MATERIALIZED VIEW mvb AS SELECT body FROM mv"],
+            &["0A000"],
+        ),
+        (
+            "refresh / drop the matview",
+            &["REFRESH MATERIALIZED VIEW mv"],
+            &["0A000"],
+        ),
+    ];
+    for (n, (label, statements, expected)) in cases.iter().enumerate() {
+        let (core, _g) = new_core(&format!("s80-mv-after-create-{n}"));
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, MV_BODY);
+        for (sql, expected) in statements.iter().zip(expected.iter()) {
+            let code = tx(&core, &mut session, &mut txn, sql)
+                .map(|_| "ok")
+                .unwrap_or_else(|e| e.wire_code());
+            assert_eq!(code, *expected, "{label}: {sql}");
+        }
+        if txn.status() == TransactionStatus::Failed {
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(auto_code(&core, "alice", READ_MV), "42P01", "{label}");
+        } else {
+            tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        }
+    }
+}

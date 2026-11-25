@@ -227,6 +227,11 @@ impl PolicyContext {
     pub(crate) fn allows_private(&self) -> bool {
         self.allowed.private
     }
+    pub(crate) fn covers_all_visible_to(&self, target: &PolicyContext) -> bool {
+        self.tenant_id.as_bytes() == target.tenant_id.as_bytes()
+            && (!target.allowed.public || self.allowed.public)
+            && (!target.allowed.private || self.allowed.private)
+    }
 }
 
 # source: crates/engine/src/policy.rs :: PolicyError
