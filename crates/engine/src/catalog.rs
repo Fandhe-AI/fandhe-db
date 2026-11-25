@@ -1635,12 +1635,21 @@ pub(crate) struct TableExpressionDecls {
 /// フルデコードしない。走査件数が [`MAX_INDEX_COUNT`] を超える・デコードに失敗する場合は `Err`
 /// （`CorruptSchema`。呼び出し元は書き込みを拒否する fail-closed）。redb の走査はキー（索引名）の
 /// 昇順で、順序は決定的。
-fn table_expression_decls_from<T>(index_table: &T, table: &str) -> Result<TableExpressionDecls>
+fn table_expression_decls_from<T>(
+    index_table: &T,
+    table: &str,
+    interruptible: bool,
+) -> Result<TableExpressionDecls>
 where
     T: ReadableTable<&'static str, &'static [u8]>,
 {
     let mut out = TableExpressionDecls::default();
     for (scanned, entry) in index_table.iter()?.enumerate() {
+        // Issue #3552: `interruptible` は DDL（型変更・改名）の再構築経路だけが真。DML ゲートは偽。
+        if interruptible {
+            crate::interrupt::check_reason_at("catalog_scan_10")
+                .map_err(CatalogError::Interrupted)?;
+        }
         if scanned >= MAX_INDEX_COUNT {
             return Err(CatalogError::CorruptSchema(format!(
                 "index catalog exceeds {MAX_INDEX_COUNT} entries"
@@ -1714,8 +1723,18 @@ pub(crate) fn table_expression_decls_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<TableExpressionDecls> {
+    table_expression_decls_with(write_txn, table, false)
+}
+
+/// [`table_expression_decls_in_txn`] の本体。`interruptible` が真なら索引カタログの走査で文の期限・切断検出を
+/// 確認する（Issue #3552。型変更後の式索引・GIN 索引の再構築が真で呼ぶ）。
+pub(crate) fn table_expression_decls_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<TableExpressionDecls> {
     match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
-        Ok(t) => table_expression_decls_from(&t, table),
+        Ok(t) => table_expression_decls_from(&t, table, interruptible),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(TableExpressionDecls::default()),
         Err(e) => Err(e.into()),
     }
@@ -1782,7 +1801,7 @@ pub(crate) fn table_expression_decls_in_read_txn(
     table: &str,
 ) -> Result<TableExpressionDecls> {
     match read_txn.open_table(INDEX_CATALOG_TABLE) {
-        Ok(t) => table_expression_decls_from(&t, table),
+        Ok(t) => table_expression_decls_from(&t, table, false),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(TableExpressionDecls::default()),
         Err(e) => Err(e.into()),
     }
@@ -2937,6 +2956,16 @@ fn rename_index_def_columns_in_txn(
     Ok(unique_expression_touched)
 }
 
+/// ALTER 系 DDL の「最終確認 → 記録」の唯一の入口（Issue #3552）。`note_ddl` は savepoint で戻らないため、
+/// 記録の直前に期限と切断を間引きなしで評価し（[`crate::interrupt::check_now_at`]）、中断なら記録せずに返す。
+/// 自動コミットの ALTER 系（列追加・削除・改名・型変更・既定値・NOT NULL・制約）と共有 write txn の合流点
+/// （[`Storage::alter_table_in_shared_txn`]）が通る。ALTER 経路から `note_ddl` を直接呼ばない。
+fn confirm_ddl_then_note(write_txn: &redb::WriteTransaction, table_name: &str) -> Result<()> {
+    crate::interrupt::check_now_at("ddl_final").map_err(CatalogError::Interrupted)?;
+    crate::storage::commit_log::note_ddl(write_txn, table_name);
+    Ok(())
+}
+
 /// 表のキーを `table_name` から `new_table_name` へ付け替える本体（commit はしない）。
 /// [`Storage::alter_table_rename`]（`ALTER TABLE ... RENAME TO`）と
 /// [`Storage::alter_table_set_schema`]（`ALTER TABLE ... SET SCHEMA`。Issue #3198）が共有する唯一の実装で、
@@ -3301,6 +3330,8 @@ fn views_expose_column_in_txn(
 ) -> Result<bool> {
     let mut defs: std::collections::HashMap<String, ViewDef> = std::collections::HashMap::new();
     for entry in views_table.iter()? {
+        // Issue #3552: DDL（型変更・列削除）専用の全ビュー走査のため、文の期限・切断検出を確認する。
+        crate::interrupt::check_reason_at("catalog_scan_11").map_err(CatalogError::Interrupted)?;
         let (key, value) = entry?;
         if defs.len() >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded(
@@ -3454,7 +3485,7 @@ fn rebuild_gin_indexes_on_column_in_txn(
     schema: &TableSchema,
     column_name: &str,
 ) -> std::result::Result<(), AlterCheckError> {
-    let decls = table_expression_decls_in_txn(write_txn, table_name)?;
+    let decls = table_expression_decls_with(write_txn, table_name, true)?;
     for decl in decls.gins.iter().filter(|d| d.column == column_name) {
         crate::gin_index::build_all_tenants_in_txn(
             write_txn,
@@ -3492,6 +3523,8 @@ fn validate_dependents_statically_in_txn(
     match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
         Ok(index_table) => {
             for (scanned, entry) in index_table.iter().map_err(CatalogError::from)?.enumerate() {
+                crate::interrupt::check_reason_at("catalog_scan_13")
+                    .map_err(CatalogError::Interrupted)?;
                 if scanned >= MAX_INDEX_COUNT {
                     return Err(CatalogError::CorruptSchema(format!(
                         "index catalog exceeds {MAX_INDEX_COUNT} entries"
@@ -7215,6 +7248,8 @@ fn views_reference_column_in_txn(
     // 評価後射影形ビューが読む relation 名（連鎖の到達判定は単純形ビューが出揃った後）。
     let mut buffered_relations: Vec<String> = Vec::new();
     for entry in views_table.iter()? {
+        // Issue #3552: DDL（型変更・列削除）専用の全ビュー走査のため、文の期限・切断検出を確認する。
+        crate::interrupt::check_reason_at("catalog_scan_12").map_err(CatalogError::Interrupted)?;
         let (key, value) = entry?;
         if defs.len().saturating_add(buffered_relations.len()) >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded(
@@ -10507,7 +10542,7 @@ fn rebuild_expression_indexes_after_type_change_in_txn(
         crate::tenant::TenantWriteError::Catalog(c) => AlterCheckError::Catalog(c),
         other => AlterCheckError::Catalog(CatalogError::CorruptSchema(other.to_string())),
     };
-    let decls = table_expression_decls_in_txn(write_txn, table_name)?;
+    let decls = table_expression_decls_with(write_txn, table_name, true)?;
     let Some(compiled) = crate::sql::expression_key_index::CompiledIndexExpressions::compile(
         new_schema,
         &decls.keys,
@@ -14220,7 +14255,7 @@ impl Storage {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::alter_table_add_column_in_txn(&write_txn, table_name, column, max_columns, false)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
     }
@@ -14236,14 +14271,40 @@ impl Storage {
             &redb::WriteTransaction,
         ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
     ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
+        Self::alter_table_in_shared_txn_with(write_txn, table_name, true, f)
+    }
+
+    /// [`Self::alter_table_in_shared_txn`] の、本体が自前の最終確認と記録（`note_ddl`・世代 bump）を済ませる
+    /// 経路向け（列改名・型変更。Issue #3552）。本体が `note_ddl` を呼んだ後に合流点で再び確認すると、確認が
+    /// 中断した場合に記録だけが残る（savepoint で戻らない）ため、ここでは確認せず、`note_ddl` の対象表と世代 bump
+    /// だけを行う。
+    pub(crate) fn alter_table_in_shared_txn_self_confirmed<T>(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        f: impl FnOnce(
+            &redb::WriteTransaction,
+        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
+    ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
+        Self::alter_table_in_shared_txn_with(write_txn, table_name, false, f)
+    }
+
+    fn alter_table_in_shared_txn_with<T>(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        confirm: bool,
+        f: impl FnOnce(
+            &redb::WriteTransaction,
+        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
+    ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
         let (out, changed, dropped_sequence_ids) = f(write_txn)?;
         if changed {
-            // 共有 write txn の ALTER 全経路が通る唯一の合流点。`note_ddl`・世代 bump は savepoint で戻らない
-            // ため、その前に期限と切断の両方を間引きなしで確認する（Issue #3552）。空表で行走査が一度も
-            // 確認しない形や、最後の確認の後に期限を迎えた形もここで拒否する。
-            crate::interrupt::check_now_at("alter_shared_final")
-                .map_err(CatalogError::Interrupted)?;
-            crate::storage::commit_log::note_ddl(write_txn, table_name);
+            if confirm {
+                // 共有 write txn の ALTER 経路の合流点。確認 → 記録の順（`note_ddl`・世代 bump は savepoint で
+                // 戻らない）。空表で行走査が一度も確認しない形や、最後の確認の後に期限を迎えた形もここで拒否する。
+                confirm_ddl_then_note(write_txn, table_name)?;
+            } else {
+                crate::storage::commit_log::note_ddl(write_txn, table_name);
+            }
             bump_table_generation_in_txn(write_txn, table_name)?;
         }
         Ok((out, dropped_sequence_ids))
@@ -14271,7 +14332,7 @@ impl Storage {
         // commit 前の最終確認（共有 Tx の `alter_table_in_shared_txn` と同じ。期限と切断を間引きなしで見る）。
         crate::interrupt::check_now_at("alter_single_final").map_err(CatalogError::Interrupted)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         let allocator = self.sequence_allocator();
         crate::recovery::commit_boundary::commit_and_finish(write_txn, (), |()| {
@@ -14575,7 +14636,7 @@ impl Storage {
             true,
         )?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         // 所有 SEQUENCE のメモリ上の現在値は commit 成功後に捨てる（`drop_tables` と同じ）。
         let allocator = self.sequence_allocator();
@@ -14798,7 +14859,7 @@ impl Storage {
             // このテーブルを直接参照する matview があれば、列単位の追随が入るまで（別 Issue で追跡）
             // 保守的に拒否する（TABLE-42・Issue #1664 の暫定ガード。`REFRESH` が壊れた本文で
             // 失敗する不整合を作らない。表単位の判定で、matview→ビュー→表の推移依存は未対応で別 Issue で追跡）。
-            if !materialized::materialized_views_referencing_in_txn(write_txn, table_name)?
+            if !materialized::materialized_views_referencing_with(write_txn, table_name, true)?
                 .is_empty()
             {
                 return Err(CatalogError::DependentObjectsStillExist(
@@ -14900,7 +14961,7 @@ impl Storage {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -15440,7 +15501,7 @@ impl Storage {
             &write_txn, table_name, name, columns,
         )?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
@@ -15600,7 +15661,7 @@ impl Storage {
         let confirmed_name =
             Self::alter_table_add_named_primary_key_in_txn(&write_txn, table_name, name, columns)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
@@ -15716,7 +15777,7 @@ impl Storage {
             return Ok(());
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -15825,7 +15886,7 @@ impl Storage {
             return Ok(());
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -15877,7 +15938,7 @@ impl Storage {
         };
         // 参照先側の再検査（自己参照は上の `validate_schema` で検査済み。カタログから読める
         // のは変更前スキーマなので除外する）。`CATALOG_TABLE` のハンドルを持たない状態で呼ぶ。
-        for (child, fk) in referencing_foreign_keys_in_txn(write_txn, table_name)? {
+        for (child, fk) in referencing_foreign_keys_with(write_txn, table_name, true)? {
             if child.name == table_name || !fk.parent_columns.iter().any(|c| c == column_name) {
                 continue;
             }
@@ -15920,7 +15981,7 @@ impl Storage {
             return Ok(apply);
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(apply)
@@ -16011,7 +16072,7 @@ impl Storage {
             return Ok(());
         }
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -16156,7 +16217,7 @@ impl Storage {
         let confirmed_name =
             Self::alter_table_add_check_constraint_in_txn(&write_txn, table_name, parsed)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name).map_err(AlterCheckError::Catalog)?;
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(convert_storage_error)
@@ -16334,7 +16395,7 @@ impl Storage {
         let confirmed_name =
             Self::alter_table_add_foreign_key_in_txn(&write_txn, table_name, name, foreign_key)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(confirmed_name)
@@ -16507,7 +16568,7 @@ impl Storage {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::alter_table_drop_constraint_in_txn(&write_txn, table_name, name)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
     }
@@ -16955,7 +17016,7 @@ impl Storage {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, table_name);
+        confirm_ddl_then_note(&write_txn, table_name)?;
         bump_table_generation_in_txn(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
@@ -17384,7 +17445,7 @@ impl Storage {
         };
         for table_name in dependent_tables_in_txn(&write_txn, name)? {
             // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-            crate::storage::commit_log::note_ddl(&write_txn, &table_name);
+            confirm_ddl_then_note(&write_txn, &table_name)?;
             bump_table_generation_in_txn(&write_txn, &table_name)?;
         }
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
@@ -20439,7 +20500,7 @@ pub(crate) fn table_expression_decls_in_source<R: crate::storage::read_source::R
     table: &str,
 ) -> Result<TableExpressionDecls> {
     match source.open_table(INDEX_CATALOG_TABLE) {
-        Ok(t) => table_expression_decls_from(&t, table),
+        Ok(t) => table_expression_decls_from(&t, table, false),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(TableExpressionDecls::default()),
         Err(e) => Err(e.into()),
     }

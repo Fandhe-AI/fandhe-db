@@ -317,13 +317,13 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN body TO body2",
                 &[
                     "acl_sweep_1",
-                    "alter_shared_final",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_5",
                     "catalog_scan_7",
                     "fk_enum_1",
                     "fk_enum_2",
+                    "key_index_scan_5",
                     "policy_sweep_5",
                     "rename_column_children",
                     "rename_column_final",
@@ -334,12 +334,12 @@ mod stride_sites {
                 "ALTER TABLE t RENAME COLUMN n TO n2",
                 &[
                     "acl_sweep_1",
-                    "alter_shared_final",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_7",
                     "fk_enum_1",
                     "fk_enum_2",
+                    "key_index_scan_5",
                     "policy_sweep_5",
                     "rename_column_children",
                     "rename_column_final",
@@ -350,7 +350,6 @@ mod stride_sites {
             (
                 "ALTER TABLE u ALTER COLUMN body TYPE CHAR(3)",
                 &[
-                    "alter_shared_final",
                     "alter_type_final",
                     "catalog_scan_8",
                     "column_rewrite_scan_2",
@@ -362,8 +361,11 @@ mod stride_sites {
             (
                 "ALTER TABLE u ALTER COLUMN body TYPE VARCHAR(20) USING body::varchar",
                 &[
-                    "alter_shared_final",
                     "alter_type_final",
+                    "catalog_scan_10",
+                    "catalog_scan_11",
+                    "catalog_scan_12",
+                    "catalog_scan_13",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "fk_enum_1",
@@ -374,8 +376,11 @@ mod stride_sites {
             (
                 "ALTER TABLE u ALTER COLUMN p TYPE BIGINT USING p + 0",
                 &[
-                    "alter_shared_final",
                     "alter_type_final",
+                    "catalog_scan_10",
+                    "catalog_scan_11",
+                    "catalog_scan_12",
+                    "catalog_scan_13",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "constraint_scan_3",
@@ -389,12 +394,12 @@ mod stride_sites {
             ),
             (
                 "ALTER TABLE u ADD CONSTRAINT ck CHECK (id > 0)",
-                &["alter_shared_final", "constraint_scan_1"],
+                &["ddl_final", "constraint_scan_1"],
             ),
             (
                 "ALTER TABLE w ADD FOREIGN KEY (b) REFERENCES t (body)",
                 &[
-                    "alter_shared_final",
+                    "ddl_final",
                     "catalog_scan_9",
                     "constraint_scan_3",
                     "constraint_scan_4",
@@ -419,7 +424,7 @@ mod stride_sites {
     }
 
     /// 共有 write txn の `ALTER TABLE` は全経路が `alter_table_in_shared_txn` に合流し、`note_ddl` の直前の
-    /// 最終確認（`alter_shared_final`）が、期限と切断を間引きなしで評価する。制約の追加・削除・列追加を含む
+    /// 最終確認（`ddl_final`）が、期限と切断を間引きなしで評価する。制約の追加・削除・列追加を含む
     /// 各形で、その確認点が発火することを固定する（個別の経路に確認点を足し忘れても、合流点が受け止める）。
     #[test]
     fn shared_alter_final_check_fires_for_every_constraint_path() {
@@ -432,7 +437,7 @@ mod stride_sites {
         ] {
             let (core, _g) = setup("stride-final");
             let got = first_fired_sites(&core, sql);
-            assert!(got.contains("alter_shared_final"), "{sql}: {got:?}");
+            assert!(got.contains("ddl_final"), "{sql}: {got:?}");
         }
     }
 }

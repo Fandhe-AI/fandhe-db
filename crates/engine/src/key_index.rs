@@ -698,7 +698,8 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
     table: &str,
     column: &str,
 ) -> Result<(), CatalogError> {
-    let entries = registry_entries_for_table(write_txn, table)?;
+    // DDL（列改名・型変更）専用の経路のため、登録簿の走査・削除とも文の期限・切断検出を確認する（Issue #3552）。
+    let entries = registry_entries_for_table_with(write_txn, table, true)?;
     let stale: BTreeSet<&str> = entries
         .iter()
         .map(|(name, _)| name.as_str())
@@ -710,6 +711,7 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
         return Ok(());
     }
     for name in &stale {
+        crate::interrupt::check_reason_at("key_index_scan_7").map_err(CatalogError::Interrupted)?;
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
@@ -723,6 +725,7 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        crate::interrupt::check_reason_at("key_index_scan_8").map_err(CatalogError::Interrupted)?;
         if stale.contains(name.as_str()) {
             reg.remove((table, name.as_str(), tenant.as_str()))?;
         }
