@@ -1014,3 +1014,26 @@ fn drop_materialized_views_restrict_ignores_dependents_in_the_same_statement() {
     assert_eq!(report.dropped, 2);
     assert!(report.cascaded.is_empty());
 }
+
+/// Tx 内の `CREATE MATERIALIZED VIEW` の存在確認は、未作成の内部表を空のまま作らず（表の一覧が変わらない）、
+/// 表・matview の名前を使用済みと判定する（Issue #3555）。
+#[test]
+fn name_taken_check_creates_no_empty_catalog_tables() {
+    let (_g, _p, s) = open("mv-name-taken-ro");
+    s.create_materialized_view(&def("mv_t")).expect("mv");
+    let txn = s.begin_write_txn().expect("w");
+    let names = |t: &redb::WriteTransaction| -> Vec<String> {
+        let mut v: Vec<String> = t
+            .list_tables()
+            .expect("list")
+            .map(|h| h.name().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = names(&txn);
+    assert!(relation_name_taken_read_only_in_txn(&txn, "base").expect("table"));
+    assert!(relation_name_taken_read_only_in_txn(&txn, "mv_t").expect("matview"));
+    assert!(!relation_name_taken_read_only_in_txn(&txn, "ghost").expect("absent"));
+    assert_eq!(names(&txn), before);
+}

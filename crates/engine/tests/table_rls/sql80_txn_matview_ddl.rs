@@ -1,13 +1,17 @@
-//! 明示トランザクション内のマテリアライズドビューの DDL（`CREATE`・`REFRESH [CONCURRENTLY]`・
-//! `DROP MATERIALIZED VIEW`・マテビューへの索引。SQL-80・SQL-31・SQL-23・TABLE-42・TASK-349 のポインタ、
-//! Issue #3555。親: #3533。設計記録: `docs/design/explicit-transaction.md`）の結合テスト。
+//! 明示トランザクション内の `CREATE MATERIALIZED VIEW`（`WITH [NO] DATA`・`IF NOT EXISTS`・列別名）と、同じ Tx の
+//! マテビューへの索引（SQL-80・SQL-31・SQL-23・TABLE-42・TASK-349 のポインタ、Issue #3555 の一部。親: #3533。
+//! 設計記録: `docs/design/explicit-transaction.md`）の結合テスト。
 //!
-//! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、対象の DDL を共有 write txn へ積み、
-//! COMMIT で原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの
-//! 行が内容・件数・応答に現れないこと、Tx 内で実体化の対象に別テナントの文脈が含まれる `WITH DATA` の CREATE・
-//! REFRESH を走査の前に `42501` で拒否すること（#3629 の判断。autocommit は main のまま成功し、扱いは #3632）、
-//! 未対応の形が `0A000` で fail-closed になること（受け皿は #3533）も固定する。
-//! `sql80_txn_object_ddl.rs`・`table42_refresh_materialized_view.rs` と同じ流儀。
+//! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、CREATE を共有 write txn へ積み、COMMIT で
+//! 原子的に確定し、ROLLBACK では痕跡を残さないことを固定する。3 テナントの行を置き、他テナントの行が内容・件数・
+//! 応答に現れないことも確かめる。応答の区別（混同しないこと）:
+//! - Tx 内の CREATE（`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む全形）は、実行者が注入された全文脈を
+//!   包含しない構成では writer の取得・名前の存在判定より前に固定の `42501` で拒否される（#3629 の判断）。包含する
+//!   構成では受理される。autocommit は main のまま成功し、扱いは #3632。
+//! - Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` は main と同じ `0A000` のまま（受け皿 #3555）。構成によらない。
+//! - 同じ Tx で DDL を積んだ後の CREATE・SCHEMA 配下などの未対応の形も `0A000`（受け皿 #3533）。
+//!
+//! `sql80_txn_object_ddl.rs` と同じ流儀。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -659,6 +663,50 @@ fn executor_narrower_than_a_target_context_is_rejected_inside_a_transaction() {
     core.execute_sql_in_txn(&narrow, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert_eq!(auto_code(&core, "alice", READ_MV), "42P01");
+}
+
+/// 期限切れを確認点ごとに順に起こす（`fire_after` を 0 から増やし、全確認点を回す）。どの確認点でも `57014` で
+/// 失敗し、定義も実体も確定しない（呼び出し側の `settled` が痕跡の無さを確かめる）。最初に成功する回数（= その文が
+/// 通る確認点の数）を返す。作成者以外の文脈の評価中と、最後のカタログ変更後の最終確認点も、ここで回る。
+fn expire_at_every_check_point(core: &EngineCore, sql: &str, settled: impl Fn()) -> u32 {
+    for fire_after in 0..200 {
+        let code = tx_expiring_after(core, sql, fire_after);
+        if code == "ok" {
+            settled();
+            return fire_after;
+        }
+        assert_eq!(code, "57014", "{sql}: fire_after={fire_after}");
+        settled();
+    }
+    panic!("{sql}: the statement never passed every check point");
+}
+
+/// 作成者以外の文脈の評価中・最後のカタログ変更後の最終確認点を含む全確認点で、Tx 内の CREATE は期限切れで
+/// 失敗し（`57014`）、定義と実体が確定しない。`WITH DATA` は作成者の文脈に加えて Public のみの文脈を評価するため、
+/// 通る確認点の数が `WITH NO DATA` より多い。
+#[test]
+fn expiry_at_every_check_point_of_a_create_leaves_no_definition_or_entity() {
+    let (core, _g) = new_core("s80-mv-expiry-all");
+    auto_ok(&core, "alice", MV_BODY);
+    let before = texts(&core, "alice", READ_MV);
+    let absent = || assert_eq!(auto_code(&core, "alice", "SELECT body FROM mv_x"), "42P01");
+    let with_data = expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs",
+        absent,
+    );
+    let no_data = expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW mv_x AS SELECT body FROM docs WITH NO DATA",
+        absent,
+    );
+    assert!(with_data > no_data, "{with_data} vs {no_data}");
+    assert!(no_data >= 1, "the final check point must exist");
+    expire_at_every_check_point(
+        &core,
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT body FROM docs",
+        || assert_eq!(texts(&core, "alice", READ_MV), before),
+    );
 }
 
 /// 注入された文脈の数が上限（`MAX_MATVIEW_CONTEXTS`）を超える構成でも、包含しない実行者の Tx 内の CREATE は

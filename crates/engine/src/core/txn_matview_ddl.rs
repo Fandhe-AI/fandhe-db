@@ -90,8 +90,11 @@ impl EngineCore {
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // 名前の存在確認は write txn 上で確定する（確定済みカタログは同じ Tx の変更を見ない）。
-                let exists = crate::catalog::relation_name_exists_in_txn(write_txn, stmt.name())
-                    .map_err(crate::sql::ddl::map_create_matview_error)?;
+                let exists = crate::catalog::materialized::relation_name_taken_read_only_in_txn(
+                    write_txn,
+                    stmt.name(),
+                )
+                .map_err(crate::sql::ddl::map_create_matview_error)?;
                 if exists {
                     // 何も変えない成功（`IF NOT EXISTS`）は DDL の印を立てない。成功を返す直前に期限・切断を
                     // 即時確認する（writer の取得・存在確認中に生じた期限切れを成功へ変えない）。

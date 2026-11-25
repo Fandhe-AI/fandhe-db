@@ -2441,7 +2441,7 @@ pub(crate) fn index_name_exists_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<bool> {
-    match crate::storage::read_source::ReadSource::open_table(write_txn, INDEX_CATALOG_TABLE) {
+    match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2464,7 +2464,7 @@ pub(crate) fn relation_name_exists_in_txn(
 /// `name` が [`CATALOG_TABLE`] に表として登録済みかを write txn 内で判定する
 /// （relation 名前空間の衝突・存在確認用。表が未作成なら `false` で、表を作らない）。
 pub(crate) fn table_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
-    match crate::storage::read_source::ReadSource::open_table(write_txn, CATALOG_TABLE) {
+    match write_txn.open_table_logged(CATALOG_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2473,7 +2473,7 @@ pub(crate) fn table_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str
 
 /// `name` が [`VIEWS_TABLE`] にビューとして登録済みかを write txn 内で判定する。
 pub(crate) fn view_exists_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
-    match crate::storage::read_source::ReadSource::open_table(write_txn, VIEWS_TABLE) {
+    match write_txn.open_table_logged(VIEWS_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
@@ -2488,10 +2488,7 @@ pub(crate) fn materialized_view_exists_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<bool> {
-    match crate::storage::read_source::ReadSource::open_table(
-        write_txn,
-        materialized::MATERIALIZED_VIEWS_TABLE,
-    ) {
+    match write_txn.open_table_logged(materialized::MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => Ok(t.get(name)?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
