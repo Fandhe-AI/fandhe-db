@@ -1649,14 +1649,17 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   DDL 印は単調に立つだけの集合なので、集合の複製ではなく「false から true に変わった表の列」の長さを水位にする。
   同じ表に savepoint の前後で印がある場合、後の `note_ddl` は列に積まれず（すでに true）、切り詰めても前の印は残る
 - **戻す位置**: `restore_at`（利用者の `ROLLBACK TO`・失敗からの復帰・PL/pgSQL の内部 savepoint の共通の本体）の、redb の復元・差分の
-  再適用・世代の突き合わせがすべて成功した後。差分の再適用（`table_image::apply`）は `delete_table_logged` で `Dropped` を積み直すので、
-  再適用の後に水位へ切り詰めて二重に積まない。再適用が積み直す表は savepoint より前に DROP 済みで、そのイベントは水位より前に残っている
+  再適用・世代の突き合わせがすべて成功した後。差分の再適用（`table_image::apply`。呼び出し元は `restore_at` だけ）の表削除は、イベントを積まない専用の削除にした。
+  削除する表は基底に在って savepoint 時点に無い表（savepoint より前に DROP・改名済み）に限り、そのイベントは水位より前に残っている。
+  積み直すと `max_events` を超えて frame が overflow し、切り詰めても戻らず、上限内の Tx の COMMIT が拒否される。同名の DROP と再作成は
+  差分（delta）側の経路で、削除は行わない。再適用の行の書き込みが積むキーは、savepoint 前に積まれた上位集合と重複して集合に増えない。
+  既に立った overflow による拒否は維持する
 - **戻す対象**: 変更ログの表イベント、commit 記録の DDL 印
 - **戻さない対象**: 変更ログの書いたキー（上位集合でよい。表が最終に無ければ読まれず、在れば現在値を読む。同じ物理名が Tx 内で別の型の組になる経路は無い。
   物理名は接頭辞ごとの型付き定義で生成され、キー型が接頭辞に固定されるため、イベントを戻した後の現在値の読み取りで型が食い違わない）、commit 記録の行の足跡
   （余分に残るだけで偽陰性を生まない。表の結線も残すので、書き込み表の結線漏れの拒否は起きない。足跡の空の要素が残る状態は `note_table` が作る状態と同じ）、`overflow`（一度立てば維持。
   拒否側）、採番状態
-- **fail-closed**: 安全性の根拠は、復元後の redb の状態が savepoint 時点の状態に等しく（世代の突き合わせで確認済み）、その状態を作った
+- **fail-closed**: 安全性の根拠は、復元後の redb の状態が savepoint 時点の状態に等しく（状態の復元は redb の基底復元と保存した差分の再適用が担う。世代の突き合わせ〔`collect_dirty_tables`〕は変更表の集合だけを比べる補助検査で、行の内容や世代値の差は検出しない）、その状態を作った
   DROP・rename のイベントと DDL 印がすべて水位より前にあること。水位は復元が成立した後にしか適用しない。変更ログ側の検査
   （`verify_footprint`。基底に在って最終に無い表のイベント欠落・世代カウンタ表のキー欠落・行数の変化がキー数を超える書き込みを拒否）は
   補助で、同名の DROP と再作成のようにイベントの欠落を検出できない場合もあるため、検査には頼らない。変更ログのオラクル試験
@@ -1666,6 +1669,10 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   積む前に中断された文は列に現れない。どちらの経路でも「savepoint の時点より後に立った印だけが外れる」
 - **世代**: 表世代・グローバル世代の bump は redb の復元と世代の突き合わせで戻るため、本件は触れない
 - **テスト**: `rollback_to_restores_table_events_to_the_savepoint_watermark`・
-  `rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap`（`change_log/oracle_tests.rs`）、
-  `rolled_back_ddl_is_not_a_conflict_for_a_concurrent_transaction`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
-  （`sql80_txn_ddl_savepoint.rs`）、`Renamed` の単体（`change_log.rs`）
+  `rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap`・
+  `rolled_back_drop_after_a_write_savepoint_does_not_exceed_the_payload_cap`（`change_log/oracle_tests.rs`）、
+  `rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary`（同）、
+  `rolled_back_alter_before_the_writer_is_not_a_conflict`・`rolled_back_ddl_after_a_write_savepoint_is_not_a_conflict`・
+  `rolled_back_drop_table_is_not_a_conflict`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
+  （`sql80_txn_ddl_savepoint.rs`）、`rollback_events_to_keeps_events_before_the_mark_in_order`（`change_log.rs`。`Renamed` の連鎖）・
+  `rollback_ddl_to_clears_only_marks_raised_after_the_mark`（`commit_log.rs`）

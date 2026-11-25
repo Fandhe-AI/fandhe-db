@@ -808,7 +808,7 @@ pub(crate) fn capture(
     Ok(Capture::Image(image))
 }
 
-/// 基底へ復元済みの writer に差分を再適用する。呼び出し側は事前に `restore_savepoint` を
+/// 基底へ復元済みの writer に差分を再適用する（`ROLLBACK TO` の復元専用。表削除はイベントを積まない）。呼び出し側は事前に `restore_savepoint` を
 /// 済ませ、開いているテーブルのハンドルが無いこと（本関数内で開閉する）を保証する。
 pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(), ImageError> {
     if !image.dropped.is_empty() {
@@ -818,7 +818,14 @@ pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(),
             .filter(|h| image.dropped.iter().any(|n| n == h.name()))
             .collect();
         for h in handles {
-            writer.delete_table_logged(h).map_err(|_| ImageError)?;
+            // 許可（clippy::disallowed_methods）: 復元専用の表削除は `Dropped` イベントを積まない。
+            // 本関数の呼び出し元は `ROLLBACK TO` の復元（`sql::transaction::restore_at`）だけで、削除する表は
+            // 基底に在って savepoint 時点に無い表（savepoint より前に DROP・改名済み）に限るため、その
+            // イベントは水位より前に既に積まれている。積み直すと `max_events` を超えて frame が overflow
+            // し（切り詰めても戻らない）、上限内の Tx の COMMIT が拒否される。積まない専用の呼び出しにして
+            // 抑止状態を持たせない（panic・早期 return でも残らない）。
+            #[allow(clippy::disallowed_methods)]
+            writer.delete_table(h).map_err(|_| ImageError)?;
         }
     }
     for d in &image.deltas {

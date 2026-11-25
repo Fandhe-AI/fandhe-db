@@ -1789,8 +1789,8 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
         // commit 記録の足跡（変更ログの表イベントと DDL 印）も savepoint 時点へ戻す（Issue #3622）。
-        // 基底への復元と差分の再適用（`table_image::apply` が `Dropped` を積み直す）の後に行うので、
-        // 再適用が積んだ分も含めて水位へ切り詰まり、savepoint より前の DDL の足跡だけが残る。
+        // 基底への復元と差分の再適用（`table_image::apply` の表削除は `Dropped` を積まない）の後に行い、
+        // savepoint より前の DDL の足跡だけが水位までで残る。
         if let Some(writer) = active.writer.as_deref() {
             crate::storage::change_log::rollback_events_to(writer, marks.change_log_events);
             crate::storage::commit_log::rollback_ddl_to(writer, marks.commit_log_ddl_marks);

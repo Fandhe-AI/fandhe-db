@@ -510,6 +510,102 @@ fn rolled_back_drop_after_a_write_savepoint_does_not_exceed_the_payload_cap() {
     );
 }
 
+/// 表 `x`〜`v`・`small` を持つ変更ログ有効な core（表イベントの上限 `max_events`）を作る。
+fn event_limit_fixture(label: &str, max_events: usize) -> (EngineCore, SessionState, CleanupGuard) {
+    use super::CaptureLimits;
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let mut storage = Storage::open(&path).expect("open");
+    storage
+        .enable_change_log_with(CaptureLimits {
+            max_events,
+            ..CaptureLimits::default()
+        })
+        .expect("enable");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let c = ctx("tenant-a");
+    for t in ["x", "y", "z", "u", "v", "small"] {
+        core.execute_sql_in_session(
+            &c,
+            &mut session,
+            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, n INTEGER)"),
+        )
+        .expect("create");
+        // 物理表（行ストア・一意索引）は初回の書き込みで作られる。基底に在る表だけが再適用の削除対象になる。
+        core.execute_sql_in_session(
+            &c,
+            &mut session,
+            &format!("INSERT INTO {t} (id, n) VALUES (100, 100)"),
+        )
+        .expect("seed");
+    }
+    (core, session, guard)
+}
+
+/// `steps` を 1 つの明示 Tx で流し、いずれかの文（COMMIT を含む）が失敗したら `false` を返す。
+fn txn_steps_commit(core: &EngineCore, session: &mut SessionState, steps: &[&str]) -> bool {
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    steps
+        .iter()
+        .all(|sql| core.execute_sql_in_txn(&c, session, &mut txn, sql).is_ok())
+}
+
+/// 書き込み後の savepoint への `ROLLBACK TO`（差分の再適用が、基底に在って savepoint 時点に無い表を削除する）が、
+/// 表イベントを積み直して上限を超えない（#3639 の P1）。修正前は再適用が `Dropped` を積み直して frame が
+/// overflow し、上限内の Tx の COMMIT が `CommitFootprintUnrecordable`（`54000`）になった。DROP 1 件あたりの
+/// イベント数は実装に依存するため、DROP 2 件が ちょうど収まる最小の上限を実測して境界にする。
+/// 本当に上限を超えた Tx（DROP 3 件）は拒否のまま。
+#[test]
+fn rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary() {
+    const TWO_DROPS: [&str; 5] = [
+        "BEGIN",
+        "INSERT INTO small (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+        "DROP TABLE y",
+        "COMMIT",
+    ];
+    let boundary = (1..=32)
+        .find(|&m| {
+            let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary-probe", m);
+            txn_steps_commit(&core, &mut session, &TWO_DROPS)
+        })
+        .expect("a limit that fits two drops");
+    // ちょうど境界の上限で、DROP 2 件の後の savepoint へ 2 回 ROLLBACK TO して COMMIT できる。
+    let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary", boundary);
+    assert!(txn_steps_commit(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "INSERT INTO small (id, n) VALUES (1, 1)",
+            "DROP TABLE x",
+            "DROP TABLE y",
+            "SAVEPOINT s",
+            "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+            "ROLLBACK TO s",
+            "ROLLBACK TO s",
+            "COMMIT",
+        ],
+    ));
+    // 上限を本当に超えた Tx（DROP 3 件）は拒否のまま。
+    let (core, mut session, _g) = event_limit_fixture("oracle-event-over", boundary);
+    assert!(!txn_steps_commit(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "INSERT INTO small (id, n) VALUES (1, 1)",
+            "DROP TABLE x",
+            "DROP TABLE y",
+            "DROP TABLE z",
+            "COMMIT",
+        ],
+    ));
+}
+
 /// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
 #[test]
 fn kept_drop_still_commits_under_the_payload_cap() {
