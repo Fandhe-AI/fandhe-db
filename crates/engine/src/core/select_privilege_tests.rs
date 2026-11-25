@@ -1188,27 +1188,75 @@ fn held_cursor_identity_stays_valid_after_ddl_that_reshapes_definitions() {
     }
 }
 
-/// 表名 `lateral`（LATERAL の導入語と同じ綴り）を読むビューでも、指紋が取れて表まで届く（作成できる場合）。
-/// 作成できるかどうかは `eprintln` で確認できる（`--nocapture`）。
+/// 実表 `lateral`（LATERAL の導入語と同じ綴り）を読む単純形のビューでも、指紋が取れて表まで届く。
 #[test]
 fn held_cursor_identity_handles_a_table_named_lateral() {
     let f = fx("selpriv-held-lateral-name");
-    let mut s = bound(f.admin, A, true);
-    let mut run = |sql: &str| f.core.execute_sql_in_session(&ctx(A), &mut s, sql).is_ok();
-    let table = run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
-    let view = table && run("CREATE VIEW w_l AS SELECT n FROM \"lateral\"");
-    eprintln!("LATERAL_TABLE_CREATED={table} LATERAL_VIEW_CREATED={view}");
-    if view {
-        let keys = internal_keys_named(&f, "w_l");
-        assert_eq!(keys.len(), 1);
-        let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
-            &{
-                use redb::ReadableDatabase;
-                f.core.storage_for_test().db().begin_read().expect("read")
-            },
-            &keys,
-        )
+    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW w_l AS SELECT n FROM \"lateral\"");
+    let keys = internal_keys_named(&f, "w_l");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let rt = {
+        use redb::ReadableDatabase;
+        f.core.storage_for_test().db().begin_read().expect("read")
+    };
+    let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
         .expect("closure");
-        assert!(ids.iter().any(|(k, _)| k == "lateral"), "{ids:?}");
+    assert!(
+        ids.iter().any(|(k, i)| k == "lateral"
+            && matches!(
+                i,
+                crate::catalog::privilege::RelationIdentity::TableSchema(_)
+            )),
+        "{ids:?}"
+    );
+}
+
+/// 共有の字句走査（作成・依存記録の経路）は導入語としての `LATERAL` を除外する。`lateral` という表が無くても、
+/// `FROM t, LATERAL unnest(t.arr)`・`LATERAL generate_series`・相関の `LATERAL` 派生表のビューは作成でき、
+/// 無関係な表 `lateral` を後から作って `DROP` しても依存（`2BP01`）にならない（作成・依存記録は変えない）。
+#[test]
+fn lateral_views_do_not_depend_on_an_unrelated_table_named_lateral() {
+    use crate::catalog::{ArrayElemType, ArrayType};
+    let f = fx("selpriv-lateral-no-dep");
+    f.core
+        .storage_for_test()
+        .create_table(&TableSchema::new(
+            "da",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new(
+                    "arr",
+                    ColumnType::Array(ArrayType::new(ArrayElemType::Integer, 16).expect("array")),
+                    true,
+                ),
+            ],
+        ))
+        .expect("array table");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
+    for sql in [
+        "CREATE VIEW w_un AS SELECT d.id AS did, u.v AS v FROM da d, LATERAL unnest(d.arr) AS u(v) LIMIT 100",
+        "CREATE VIEW w_dt AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100",
+    ] {
+        assert_eq!(run(sql), "ok", "{sql}");
     }
+    // 作成できるかどうかが、未対応の形（`0A000` など）であっても `lateral` の有無で変わらないことの確認用に、
+    // 先に表なしで試し、表を作った後に同じ文を試して同じ結果になることを固定する。
+    let gs = "CREATE VIEW w_gs AS SELECT d.id AS did, u.v AS v FROM ca d, LATERAL generate_series(1, d.n) AS u(v) LIMIT 100";
+    let before = run(gs);
+    assert_eq!(
+        run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))"),
+        "ok"
+    );
+    assert_eq!(run("DROP TABLE \"lateral\""), "ok");
+    assert_eq!(
+        run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))"),
+        "ok"
+    );
+    let after = run("CREATE VIEW w_gs2 AS SELECT d.id AS did, u.v AS v FROM ca d, LATERAL generate_series(1, d.n) AS u(v) LIMIT 100");
+    assert_eq!(
+        before, after,
+        "creation outcome must not depend on a table named lateral"
+    );
 }

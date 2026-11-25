@@ -1811,3 +1811,28 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
     bump_t1(&s);
     assert_ne!(before, fp(&s));
 }
+
+/// LATERAL の語を含む本文のビューは、閉包の列挙に限り表名 `lateral` も候補に足す（字句の段階では実表名と区別できない）。
+/// 実表 `lateral` があればそこまで届き（無ければ `Missing`）、相関の LATERAL 派生表の内側の表も届く。循環の辺には加えない。
+#[test]
+fn held_cursor_closure_adds_a_lateral_table_candidate_for_lateral_bodies() {
+    let (_g, s) = open("priv-held-lateral-candidate");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    put_view(&s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+    let ids = held(&s, &["r"]).expect("without a lateral table");
+    assert!(ids
+        .iter()
+        .any(|(k, i)| k == "lateral" && matches!(i, RelationIdentity::Missing)));
+    mk_table(&s, "lateral");
+    let ids = held(&s, &["r"]).expect("with a lateral table");
+    for n in ["r", "t1", "t2", "lateral"] {
+        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
+    }
+    assert!(ids
+        .iter()
+        .any(|(k, i)| k == "lateral" && matches!(i, RelationIdentity::TableSchema(_))));
+    // `lateral` という名前のビューが LATERAL 本文を持っても、候補が循環の辺にならず拒否されない。
+    put_view(&s, "lateral", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+    held(&s, &["lateral"]).expect("a view named lateral is not a cycle");
+}

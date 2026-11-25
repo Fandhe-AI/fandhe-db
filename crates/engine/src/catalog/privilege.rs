@@ -1020,6 +1020,13 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
                 deps.sort();
                 deps.dedup();
                 queue.extend(deps.iter().cloned());
+                // 共有の字句走査（作成・依存記録と共通）は導入語としての `LATERAL` を除外するが、字句の段階では実表名
+                // `lateral` と区別できない。閉包の列挙だけ、本文に `lateral` の語があれば表名の候補としても足す（実在しなければ
+                // `Missing` として材料に入るだけ。循環の辺には加えない）。余分な候補の誤検知は、宣言後に同名の表ができて
+                // 不一致になる場合に限る。作成・依存記録の経路は変えない。
+                if tokens.iter().any(|t| matches!(t, crate::sql::lexer::Token::Ident(w) if w.eq_ignore_ascii_case("LATERAL"))) {
+                    queue.push("lateral".to_string());
+                }
                 edges.push((name.clone(), deps));
             } else {
                 queue.push(def.base_relation.clone());
