@@ -449,7 +449,17 @@ fn walk_referential_children(
             crate::interrupt::check_reason_at("trigger_walk").map_err(|reason| {
                 TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
             })?;
-            crate::catalog::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?
+            crate::catalog::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)
+                .map_err(|e| match e {
+                    // 中断は `57014` のまま運ぶ。ほかのカタログのエラー（上限超過など）は `22000` の行不正へ化けさせず、
+                    // 表の参照用の既存の写像で返す。
+                    CatalogError::Interrupted(reason) => {
+                        TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
+                    }
+                    other => {
+                        TenantWriteError::TriggerFailed(crate::catalog::table_lookup_error(other))
+                    }
+                })?
         } else {
             crate::catalog::referencing_foreign_keys_in_txn(write_txn, &parent)?
         };

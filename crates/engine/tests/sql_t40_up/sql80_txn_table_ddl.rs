@@ -1030,6 +1030,70 @@ fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
     assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(1));
 }
 
+/// DDL 済みの Tx のトリガ判定の中断（`57014`）は、`XX000`・`0A000`・`22000` へ化けず、Tx は `ROLLBACK TO` で復帰できる
+/// （Issue #3546。判定の走査・子表の走査・`TRUNCATE` の対象集合・名前解決の走査の各経路。各確認点の発火は
+/// `catalog/dependency.rs` の単体テストが固定する）。
+#[test]
+// tracked: #3533
+fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to() {
+    use engine::interrupt::{InterruptReason, InterruptScope};
+    for (label, sql, path) in [
+        ("update", "UPDATE s.tt SET n = 2 WHERE n = 1", false),
+        ("delete-fk-walk", "DELETE FROM s.par WHERE id = 1", false),
+        ("truncate-cascade", "TRUNCATE s.par CASCADE", false),
+        (
+            "unqualified-search-path",
+            "UPDATE tt SET n = 2 WHERE n = 1",
+            true,
+        ),
+    ] {
+        let (core, _guard) = new_core(&format!("sql80-trg-cancel-{label}"));
+        trigger_world(
+            &core,
+            &[
+                "CREATE TRIGGER g1 AFTER UPDATE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()",
+                "CREATE TRIGGER g2 AFTER TRUNCATE ON s.chi FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+            ],
+        );
+        let mut session = ddl_session();
+        if path {
+            core.execute_sql_in_session(
+                &ctx("alice"),
+                &mut session,
+                "SET search_path TO s, public",
+            )
+            .expect("search_path");
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+        let r = {
+            let _scope = InterruptScope::install(Box::new(|| Some(InterruptReason::UserCancel)));
+            tx(&core, &mut session, &mut txn, sql)
+        };
+        assert_eq!(r.expect_err(label).wire_code(), "57014", "{label}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
+        // 復帰後は同じ文を中断なしで実行でき、トリガ判定の拒否（0A000）が返る（`s.chi` のトリガは UPDATE・TRUNCATE）。
+        let again = tx(&core, &mut session, &mut txn, sql);
+        let code = again.as_ref().err().map(|e| e.wire_code());
+        assert!(matches!(code, Some("0A000") | None), "{label}: {again:?}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM audit"),
+            Ok(0),
+            "{label}"
+        );
+    }
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {

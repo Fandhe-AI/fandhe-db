@@ -305,6 +305,9 @@ pub(super) fn check_post_ddl_triggers(
         crate::tenant::TenantWriteError::TriggerFailed(SqlSurfaceError::FeatureNotSupported {
             ..
         }) => rejected(),
+        // カタログ読み取りのエラー（上限超過など）は `22000` の行不正へ化けさせず、表の参照用の既存の写像で返す
+        // （中断の `57014` もここで保たれる）。
+        crate::tenant::TenantWriteError::Catalog(e) => crate::catalog::table_lookup_error(e),
         other => crate::sql::exec::map_write_error(other, "update"),
     };
     // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
@@ -324,7 +327,9 @@ pub(super) fn check_post_ddl_triggers(
         } else {
             DropBehavior::Restrict
         };
-        let closure = match crate::catalog::truncate_closure_in_txn(write_txn, &targets, behavior) {
+        let closure = match crate::catalog::truncate_closure_interruptible_in_txn(
+            write_txn, &targets, behavior,
+        ) {
             Ok(c) => c.tables,
             Err(crate::catalog::TruncateClosureError::Referenced { .. }) => return Ok(()),
             Err(crate::catalog::TruncateClosureError::Catalog(e)) => {

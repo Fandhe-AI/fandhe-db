@@ -108,6 +108,26 @@ pub(crate) fn truncate_closure_in_txn(
     tables: &[String],
     behavior: super::DropBehavior,
 ) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_scan_in_txn(write_txn, tables, behavior, false)
+}
+
+/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
+/// DDL 済みの Tx のトリガの事前判定だけが使う。既存の `TRUNCATE` の実行・他の呼び出しは変えない）。
+pub(crate) fn truncate_closure_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: super::DropBehavior,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_scan_in_txn(write_txn, tables, behavior, true)
+}
+
+/// 中断確認の有無を切り替える本体（`interruptible` が偽なら従来と完全に同一）。
+fn truncate_closure_scan_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: super::DropBehavior,
+    interruptible: bool,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
     let mut all: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for t in tables {
@@ -119,7 +139,16 @@ pub(crate) fn truncate_closure_in_txn(
     let mut cursor = 0usize;
     while let Some(parent) = all.get(cursor).cloned() {
         cursor += 1;
-        let mut children: Vec<String> = referencing_foreign_keys_in_txn(write_txn, &parent)?
+        if interruptible {
+            crate::interrupt::check_reason_at("truncate_closure")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        let referencing = if interruptible {
+            super::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?
+        } else {
+            referencing_foreign_keys_in_txn(write_txn, &parent)?
+        };
+        let mut children: Vec<String> = referencing
             .into_iter()
             .map(|(child, _)| child.name)
             .filter(|name| *name != parent)
@@ -1564,5 +1593,64 @@ mod tests {
             "{new:?}"
         );
         assert_eq!(fired_sites().first().copied(), Some("trigger_walk"));
+    }
+
+    /// `TRUNCATE` の対象集合: 新しい版だけが走査の確認点で中断し、従来の版は同じスコープでも確認しない。
+    /// `RESTRICT` で参照元が見つかる場合も、走査の前に確認されるので中断が優先される。
+    #[test]
+    fn truncate_closure_checks_only_in_the_interruptible_variant() {
+        use super::super::DropBehavior::{Cascade, Restrict};
+        let (storage, _g) = open("dep-trunc-interrupt");
+        storage.create_table(&parent_table("a")).expect("a");
+        storage.create_table(&child_table("b", "a")).expect("b");
+        for behavior in [Cascade, Restrict] {
+            let txn = storage.begin_write_txn().expect("begin write");
+            let names = vec!["a".to_string()];
+            let _ = crate::interrupt::take_site_log();
+            let _scope = cancel_on_nth_poll(1);
+            let plain = truncate_closure_in_txn(&txn, &names, behavior);
+            assert!(
+                !matches!(plain, Err(TruncateClosureError::Catalog(_))),
+                "{plain:?}"
+            );
+            assert!(fired_sites().is_empty());
+            let _ = crate::interrupt::take_site_log();
+            let err = truncate_closure_interruptible_in_txn(&txn, &names, behavior)
+                .expect_err("interrupted");
+            assert!(
+                matches!(
+                    err,
+                    TruncateClosureError::Catalog(CatalogError::Interrupted(_))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fired_sites().first().copied(), Some("truncate_closure"));
+        }
+    }
+
+    /// Tx 制御・`SET`/`SHOW` は関係名を解決しない文として、非表キーの収集を省く（それ以外は走査する）。
+    #[test]
+    fn statements_that_resolve_names_are_distinguished_from_control_statements() {
+        use crate::sql::txn_overlay::statement_may_resolve_names as may;
+        for sql in [
+            "COMMIT",
+            " rollback to sp",
+            "SAVEPOINT x",
+            "set search_path = s",
+            "SHOW x",
+            "BEGIN",
+        ] {
+            assert!(!may(sql), "{sql}");
+        }
+        for sql in [
+            "UPDATE t SET a = 1",
+            "delete from t",
+            "TRUNCATE t",
+            "SELECT 1",
+            "INSERT INTO t VALUES (1)",
+            "",
+        ] {
+            assert!(may(sql), "{sql}");
+        }
     }
 }

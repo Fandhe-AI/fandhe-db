@@ -11326,6 +11326,7 @@ impl EngineCore {
             &self.storage,
             txn,
             session,
+            crate::sql::txn_overlay::statement_may_resolve_names(sql),
         ) {
             Ok(scope) => scope,
             Err(e) => {

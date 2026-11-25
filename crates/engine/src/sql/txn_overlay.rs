@@ -52,6 +52,31 @@ fn addr_of(storage: &Storage) -> usize {
     std::ptr::from_ref(storage) as usize
 }
 
+/// 文が関係名を解決しうるか（先頭の語が Tx 制御・`SET`/`SHOW`/`RESET` なら偽）。偽なら、非表の関係キーの
+/// 収集を省く（`COMMIT`・`ROLLBACK`・`SAVEPOINT` などでカタログ規模の走査を走らせない）。判定できない形は真（走査する）。
+pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    ![
+        "BEGIN",
+        "START",
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "ABORT",
+        "SAVEPOINT",
+        "RELEASE",
+        "SET",
+        "SHOW",
+        "RESET",
+    ]
+    .iter()
+    .any(|k| first.eq_ignore_ascii_case(k))
+}
+
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
 pub(crate) struct TxnCatalogOverlayScope {
     prev: Option<Overlay>,
@@ -64,6 +89,7 @@ impl TxnCatalogOverlayScope {
         storage: &Storage,
         txn: &SessionTransaction<'_>,
         session: &SessionState,
+        resolves_names: bool,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -81,14 +107,14 @@ impl TxnCatalogOverlayScope {
             };
             schemas.insert(name, entry);
         }
-        // 見送りの記録（性能の指摘が繰り返し出ているため明記）: 走査は文ごとにカタログ規模に比例する。
-        // 関係名ごとの点引きにするには解析経路の読み取り元の型変更が要り、この PR のスコープ外。受け皿は #3633。
-        // 非表の関係の走査は、未修飾名の `search_path` 解決（`core.rs::with_search_path_lookup`）が走りうる
-        // セッションだけで行う。既定の path では存在判定が呼ばれず、カタログ規模の走査を省ける。
-        let relations_scanned =
-            session.search_path_may_hold_tenant_schema() || session.search_path_hides_public();
+        // 非表（ビュー・matview・SEQUENCE）の関係キーの収集は、カタログ規模に比例する。未修飾名の `search_path` 解決
+        // （`core.rs::with_search_path_lookup`）が走りうるセッションの、名前を解決しうる文（Tx 制御・`SET`/`SHOW` 等
+        // 以外）だけで行う。関係名ごとの点引きにするには write txn を解析経路の全呼び出しへ通す必要があり、受け皿は #3633。
+        let relations_scanned = resolves_names
+            && (session.search_path_may_hold_tenant_schema() || session.search_path_hides_public());
         let non_table_relations = if relations_scanned {
-            crate::catalog::non_table_relation_keys_in(write_txn).map_err(|_| internal())?
+            crate::catalog::non_table_relation_keys_in(write_txn)
+                .map_err(crate::catalog::table_lookup_error)?
         } else {
             HashSet::new()
         };
