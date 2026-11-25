@@ -3351,6 +3351,7 @@ fn views_expose_column_in_txn(
         std::collections::HashMap::new();
     let names: Vec<String> = defs.keys().cloned().collect();
     for name in names {
+        crate::interrupt::check_reason_at("catalog_scan_15").map_err(CatalogError::Interrupted)?;
         match exposed_columns_of_view(&defs, &mut exposed, &name, table, full_columns)? {
             ViewExposure::Broken => return Ok(true),
             ViewExposure::Columns(cols) if cols.iter().any(|c| c == column) => {
@@ -3487,6 +3488,8 @@ fn rebuild_gin_indexes_on_column_in_txn(
 ) -> std::result::Result<(), AlterCheckError> {
     let decls = table_expression_decls_with(write_txn, table_name, true)?;
     for decl in decls.gins.iter().filter(|d| d.column == column_name) {
+        // 宣言ごとに全テナントの行を再構築するため、宣言の境目でも確認する（Issue #3552）。
+        crate::interrupt::check_reason_at("catalog_scan_14").map_err(CatalogError::Interrupted)?;
         crate::gin_index::build_all_tenants_in_txn(
             write_txn,
             table_name,

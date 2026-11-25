@@ -163,6 +163,106 @@ fn alter_column_type_checkpoints_each_fire_and_leave_nothing() {
     );
 }
 
+// --- 最終確認での切断（ClientGone）の検出 ----------------------------------------------------------
+//
+// 最終確認（`check_now_at`）は期限だけでなく poll スタック（切断・キャンセル）も間引きなしで評価する。
+// 期限を張らず、poll が「最後の呼び出し」で `ClientGone` を返す形で、最終確認が切断を検出し、
+// `note_ddl` を記録せずに中断することを固定する（期限だけを見る確認に退行すると、成功を返して落ちる）。
+
+/// `run` を 2 回実行する。1 回目は poll が常に `None` を返して呼び出し回数 `n` を数え、2 回目は `n` 回目
+/// （最後の確認＝最終確認）だけ `ClientGone` を返す。2 回目は `expected_site` の確認点で `Interrupted(ClientGone)`
+/// になり、DDL の足跡（`note_ddl`）が何も積まれていないことを確かめる。
+fn assert_final_check_detects_client_gone(
+    label: &str,
+    expected_site: &str,
+    body_records_ddl: bool,
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+) {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage(label);
+    fixture(&storage);
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let txn = storage.begin_write_txn().expect("begin");
+        run(&txn).expect("calibration run");
+        // 本体が自分で DDL を記録する経路は、成功時に足跡が積まれる（観測手段が生きていることの確認）。
+        let recorded =
+            crate::storage::commit_log::ddl_tables_for_test(&txn).expect("commit-log frame");
+        assert_eq!(
+            !recorded.is_empty(),
+            body_records_ddl,
+            "{label}: {recorded:?}"
+        );
+        calls.get()
+    };
+    assert!(total >= 1, "{label}: poll was never consulted");
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let txn = storage.begin_write_txn().expect("begin");
+    let _ = take_site_log();
+    let err = run(&txn).expect_err("the final check detects the disconnect");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{label}: {err:?}"
+    );
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|r| r.3)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fired.first().copied(),
+        Some(expected_site),
+        "{label}: {fired:?}"
+    );
+    assert_eq!(
+        crate::storage::commit_log::ddl_tables_for_test(&txn),
+        Some(Vec::new()),
+        "{label}: no DDL footprint"
+    );
+}
+
+#[test]
+fn final_checks_detect_client_gone_before_recording_ddl() {
+    // 表改名（`rename_final`）。
+    assert_final_check_detects_client_gone("gone-rename", "rename_final", true, |txn| {
+        Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
+    });
+    // 列改名（`rename_column_final`。ビュー・子表の記録はこの確認の後）。
+    assert_final_check_detects_client_gone("gone-rename-col", "rename_column_final", true, |txn| {
+        Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog)
+    });
+    // 型変更（`alter_type_final`）。
+    assert_final_check_detects_client_gone("gone-type", "alter_type_final", false, |txn| {
+        Storage::alter_table_alter_column_type_collated_in_txn(
+            txn,
+            "t",
+            "d",
+            &ColumnType::BigInt,
+            None,
+            None,
+        )
+        .map_err(into_catalog)
+    });
+    // 共有 Tx の合流点（`ddl_final`）。本体は何も変えず、変更ありとして返し、記録の直前の確認だけを通す。
+    assert_final_check_detects_client_gone("gone-shared", "ddl_final", true, |txn| {
+        Storage::alter_table_in_shared_txn(txn, "t", |_| Ok(((), true, Vec::new())))
+            .map(|_| ())
+            .map_err(into_catalog)
+    });
+}
+
 // --- 間引き付きの確認点（長い走査ループ）の固定 --------------------------------------------------
 //
 // 間引き付きの確認はスコープ内で間引きカウンタを共有し、データの少ない fixture では最初の通過しか時計を
@@ -221,6 +321,9 @@ mod stride_sites {
         // 型変更用（ビューが列を使うと型変更は拒否されるため、ビューの無い別表に置く）。
         run("CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT UNIQUE, p BIGINT, FOREIGN KEY (p) REFERENCES t (id))");
         run("INSERT INTO u (id, body, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-u1'");
+        // FK を持つ表と、その検査で登録される親・子のキー索引（DROP CONSTRAINT の刈り込み対象）。
+        run("CREATE TABLE x (id BIGINT PRIMARY KEY, q BIGINT, CONSTRAINT x_fk FOREIGN KEY (q) REFERENCES u (id))");
+        run("INSERT INTO x (id, q) VALUES (1, 1) USING OPERATION_ID 'op-x1'");
         run("CREATE TABLE np (k BIGINT, b TEXT)");
         run("INSERT INTO np (k, b) VALUES (1, 'a') USING OPERATION_ID 'op-np1'");
         run("ALTER TABLE u ADD CONSTRAINT u_ck CHECK (id > 0)");
@@ -355,6 +458,7 @@ mod stride_sites {
                     "column_rewrite_scan_2",
                     "fk_enum_1",
                     "fk_enum_2",
+                    "key_index_scan_5",
                     "policy_sweep_5",
                 ],
             ),
@@ -366,10 +470,12 @@ mod stride_sites {
                     "catalog_scan_11",
                     "catalog_scan_12",
                     "catalog_scan_13",
+                    "catalog_scan_15",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "fk_enum_1",
                     "fk_enum_2",
+                    "key_index_scan_5",
                     "policy_sweep_5",
                 ],
             ),
@@ -381,6 +487,7 @@ mod stride_sites {
                     "catalog_scan_11",
                     "catalog_scan_12",
                     "catalog_scan_13",
+                    "catalog_scan_15",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "constraint_scan_3",
@@ -389,7 +496,19 @@ mod stride_sites {
                     "fk_enum_1",
                     "fk_enum_2",
                     "key_index_scan_4",
+                    "key_index_scan_5",
                     "policy_sweep_5",
+                ],
+            ),
+            (
+                "ALTER TABLE x DROP CONSTRAINT x_fk",
+                &[
+                    "ddl_final",
+                    "fk_enum_1",
+                    "fk_enum_2",
+                    "key_index_scan_5",
+                    "key_index_scan_6",
+                    "key_index_scan_9",
                 ],
             ),
             (

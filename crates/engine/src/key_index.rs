@@ -660,6 +660,11 @@ pub(crate) fn prune_unneeded_indexes_with(
         return Ok(());
     }
     for name in &stale_names {
+        // 各索引の実テーブル（順引き・逆引き）の削除の前に確認する（索引の件数に比例するため）。
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_9")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
