@@ -206,7 +206,7 @@ fn upsert_returning_in_implicit_transaction_is_accepted_and_committed() {
 }
 
 /// 暗黙トランザクション内で対応できない文（`CREATE TABLE ... AS`。表・索引の DDL は SQL-80・
-/// Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315、マテリアライズドビューの DDL は Issue #3555 で対応済み。`UPDATE ... RETURNING` は
+/// Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315、`CREATE MATERIALIZED VIEW` は Issue #3555 で対応済み（`REFRESH`・`DROP` は Tx 内で `0A000` のまま）。`UPDATE ... RETURNING` は
 /// Issue #1272 で対応済み）は `0A000`。先行する書き込みは残らず、接続は `'I'`。
 #[test]
 // tracked: #3533

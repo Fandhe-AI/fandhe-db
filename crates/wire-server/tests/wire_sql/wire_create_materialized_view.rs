@@ -50,7 +50,7 @@ fn spawn(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
 }
 
 /// 同一テナント（`tenant-a`）だけのユーザーストア（alice は DDL 権限あり）。実行者が注入された全文脈を
-/// 包含するため、Tx 内の matview の 3 文が受理される構成。
+/// 包含するため、Tx 内の `CREATE MATERIALIZED VIEW`（各構文形）が受理される構成（`REFRESH`・`DROP` は構成によらず `0A000`）。
 fn spawn_single_tenant(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     spawn_with(
         label,
@@ -329,6 +329,77 @@ fn wire_implicit_transaction_takes_the_writer_before_the_inclusion_rejection() {
     }
     let (ids, _) = read_ids(&mut alice, "SELECT id FROM docs LIMIT 100");
     assert_eq!(ids, vec!["1".to_string()]);
+}
+
+/// 拡張クエリ（Parse／Bind／Execute／Sync）で `sql` を 1 回実行し、`(コマンドタグ, ErrorResponse の本文)` と、
+/// 最後の ReadyForQuery のトランザクション状態を返す。
+fn extended_once(
+    stream: &mut std::net::TcpStream,
+    sql: &str,
+) -> (Option<String>, Option<String>, u8) {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', &[]);
+    let (mut tag, mut error) = (None, None);
+    loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'C' => {
+                tag = Some(
+                    String::from_utf8_lossy(&body[..body.len().saturating_sub(1)]).into_owned(),
+                )
+            }
+            b'E' => error = Some(String::from_utf8_lossy(&body).replace('\0', " ")),
+            b'Z' => return (tag, error, body.first().copied().unwrap_or(0)),
+            _ => {}
+        }
+    }
+}
+
+/// 明示 Tx 内の拡張クエリ（Parse／Bind／Execute／Sync）でも、Execute は認可付きの経路へ入る。単一テナントの構成では
+/// COMMIT 後に実体が読め、複数テナントの構成では Execute が固定の `42501` を返し、何も作られない（#3629）。
+#[test]
+fn wire_extended_query_inside_a_transaction_follows_the_inclusion_rule() {
+    let create = "CREATE MATERIALIZED VIEW mv_x AS SELECT id FROM docs";
+    // 単一テナント（包含する）: 受理され、COMMIT 後に読める。
+    let (addr, _guard) = spawn_single_tenant("wire-mv-ext-single");
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    insert(&mut alice, 1, "ja");
+    send_simple_query(&mut alice, "BEGIN");
+    assert_eq!(read_command_complete(&mut alice), "BEGIN");
+    read_ready_for_query(&mut alice);
+    let (tag, error, status) = extended_once(&mut alice, create);
+    assert_eq!(
+        (tag.as_deref(), error, status),
+        (Some("SELECT 1"), None, b'T')
+    );
+    send_simple_query(&mut alice, "COMMIT");
+    assert_eq!(read_command_complete(&mut alice), "COMMIT");
+    read_ready_for_query(&mut alice);
+    let (ids, _) = read_ids(&mut alice, "SELECT id FROM mv_x LIMIT 10");
+    assert_eq!(ids, vec!["1".to_string()]);
+
+    // 複数テナント（包含しない）: Execute が 42501 で、Tx は失敗状態になり、何も作られない。
+    let (addr, _guard2) = spawn("wire-mv-ext-cross");
+    let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    insert(&mut alice, 1, "ja");
+    send_simple_query(&mut alice, "BEGIN");
+    assert_eq!(read_command_complete(&mut alice), "BEGIN");
+    read_ready_for_query(&mut alice);
+    let (tag, error, status) = extended_once(&mut alice, create);
+    assert_eq!(tag, None);
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("42501")),
+        "{error:?}"
+    );
+    assert_eq!(status, b'E');
+    send_simple_query(&mut alice, "ROLLBACK");
+    assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
+    read_ready_for_query(&mut alice);
+    send_simple_query(&mut alice, "SELECT id FROM mv_x LIMIT 10");
+    expect_error_response_with_sqlstate(&mut alice, "42P01");
+    read_ready_for_query(&mut alice);
 }
 
 /// 認証構成のテナントが 1 つ（実行者が全文脈を包含する）なら、Tx 内の CREATE の全形が受理される。

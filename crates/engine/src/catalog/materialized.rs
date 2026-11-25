@@ -587,10 +587,17 @@ pub(crate) fn relation_name_taken_read_only_in_txn(
         .list_tables()
         .map_err(|e| CatalogError::from(redb::TableError::Storage(e)))?
     {
+        // 列挙が長引いても期限・切断を確認できるようにする（間引き付き。この関数は Tx 内の CREATE だけが呼ぶ
+        // ため autocommit に影響しない。単一 writer を保持したまま物理表の総数に比例する処理を有界に保つ）。
+        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
         if let Some(pos) = wanted.iter().position(|w| *w == handle.name()) {
             if let Some(slot) = present.get_mut(pos) {
                 *slot = true;
             }
+        }
+        // 必要な 5 表がそろったら打ち切る。
+        if present.iter().all(|p| *p) {
+            break;
         }
     }
     for (def, is_present) in [
