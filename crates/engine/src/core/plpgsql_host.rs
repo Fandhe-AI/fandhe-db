@@ -534,23 +534,34 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
 
     /// 式に含まれる表参照つきの副問い合わせ（`( SELECT .. FROM ..)`）を、評価の前にすべて解析ゲートへ通す
     /// （実行しない。副作用なし）。短絡評価（`AND`／`OR`・`IN` の左辺 NULL 等）で実行されない部分も含め、
-    /// 権限の無い主体には変数と列の衝突の有無・短絡の有無によらず同じ応答（`42501` 等）を返すための前置き。
+    /// 権限の無い主体には変数と列の衝突の有無・短絡の有無によらず同じ応答（`42501`）を返すための前置き。
     /// 表を参照しない式（副問い合わせに `FROM` が無い）は何もしない。
+    ///
+    /// 戻り値は「ゲートの判定が確定したか」。権限エラー（`42501`）だけを返す。それ以外の解析エラー（`LIMIT` の
+    /// NULL・負値、型の不一致など、短絡で評価されなければ起きない値依存のエラー）は確定できないものとして
+    /// `false` を返し、評価時の解析に任せる（main で成功していた短絡の枝を落とさない。評価される場合は
+    /// `run_tokens` が同じゲートと衝突判定を行うため、衝突の有無で応答が変わることもない）。
     fn pregate_expression(
         &mut self,
         tokens: &[Token],
         sites: &[VarSite],
         env: &dyn VarLookup,
-    ) -> Result<(), SqlSurfaceError> {
-        let subs = subquery_groups(tokens);
-        if subs.is_empty() {
-            return Ok(());
+    ) -> Result<bool, SqlSurfaceError> {
+        if subquery_groups(tokens).is_empty() {
+            return Ok(true);
         }
-        let toks = subst::substitute(tokens, sites, env, false, subst::NumStyle::Bare)?;
+        let Ok(toks) = subst::substitute(tokens, sites, env, false, subst::NumStyle::Bare) else {
+            return Ok(false);
+        };
+        let mut conclusive = true;
         for group in subquery_groups(&toks) {
-            self.parse_gate_only(group)?;
+            match self.parse_gate_only(group) {
+                Ok(()) => {}
+                Err(e) if e.wire_code() == "42501" => return Err(e),
+                Err(_) => conclusive = false,
+            }
         }
-        Ok(())
+        Ok(conclusive)
     }
 
     /// 許可リスト解析 → 文種・書き込みのゲート → 既存の実行本体、の順で 1 文を実行する。トリガ発火文脈
@@ -618,8 +629,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         self.active_conflict = conflict;
         // 値・条件の式は、短絡で実行されない部分を含めて先に解析ゲートへ通し、その後で衝突を `42702` にする。
         if let Some(env) = env {
-            self.pregate_expression(tokens, sites, env)?;
-            self.raise_active_conflict()?;
+            if self.pregate_expression(tokens, sites, env)? {
+                self.raise_active_conflict()?;
+            }
         }
         Ok(())
     }

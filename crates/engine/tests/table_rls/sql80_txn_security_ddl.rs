@@ -381,7 +381,6 @@ fn combined_ddl_commits_atomically() {
 /// 名前解決は確定済みのカタログで行われる。同じ Tx で作った public 表と同名の SCHEMA 配下の表が `search_path` で
 /// 見えるとき、その名前の本種別の DDL が SCHEMA 配下の表へ当たってはならない（別の表の権限・ポリシーを変える
 /// fail-open）。表・索引の DDL を積んだ後は、SCHEMA 配下の内部キーに解決された対象を固定の拒否にする。
-// tracked: #3533
 #[test]
 fn names_resolved_to_schema_tables_after_table_ddl_are_not_applied_to_the_wrong_table() {
     // (ラベル, Tx 内で積む文, COMMIT 後に bob が `public.t` から見る行数)。

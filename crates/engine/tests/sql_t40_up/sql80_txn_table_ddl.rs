@@ -832,6 +832,103 @@ fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     }
 }
 
+/// 括弧で包まない最上位の `FROM … JOIN` を持つ PL/pgSQL 式（Issue #3546・PR 指摘の監査）。変数を含む形は
+/// 定義時に変数名と無関係な固定の `0A000`／`42601` で拒否され、変数と列の衝突検査（`42702`）に到達しない。
+/// 権限の無い主体にとって、変数名が実在列と同名（m）でも別名（zz）でも、引用付きの `"update"`・`"delete"` でも
+/// 応答（SQLSTATE・文面）は完全に一致する。JOIN 自体は変数を含まない形なら受理され、権限ゲートで `42501`／成功が決まる。
+#[test]
+// intentional: docs/design/plpgsql-subset.md
+fn toplevel_join_expressions_with_variables_are_rejected_without_a_conflict_oracle() {
+    let (core, _guard) = new_core("sql80-conflict-toplevel-join");
+    let mut owner = conflict_world(&core);
+    let c = ctx("alice");
+    for sql in [
+        "CREATE TABLE pub (n INTEGER, m INTEGER)",
+        "INSERT INTO pub (n, m) VALUES (1, 1) USING OPERATION_ID 'op-pub-1'",
+        "GRANT SELECT ON pub TO r",
+    ] {
+        core.execute_sql_in_session(&c, &mut owner, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let on = "pub.n = docs.n";
+    type Form = (&'static str, &'static str, fn(&str, &str) -> String);
+    let forms: [Form; 4] = [
+        ("0A000", "assign-var-before-from", |v, on| {
+            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN x := {v} FROM pub JOIN docs ON {on}; END'")
+        }),
+        ("0A000", "assign-var-in-on", |v, on| {
+            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN x := 1 FROM pub JOIN docs ON {on} AND docs.n >= {v}; END'")
+        }),
+        ("42601", "select-into-var-in-where", |v, on| {
+            format!("DO 'DECLARE x INTEGER; {v} INTEGER := 1; BEGIN SELECT pub.n INTO x FROM pub JOIN docs ON {on} WHERE pub.n >= {v}; END'")
+        }),
+        ("42601", "if-using-var-in-where", |v, _| {
+            format!("DO 'DECLARE {v} INTEGER := 1; BEGIN IF 1 FROM pub JOIN docs USING (n) WHERE n >= {v} THEN NULL; END IF; END'")
+        }),
+    ];
+    for (code, name, f) in forms {
+        let results: Vec<Verdict> = ["m", "zz", "\"update\"", "\"delete\""]
+            .iter()
+            .map(|v| run_as_r(&core, &f(v, on)))
+            .collect();
+        assert_eq!(
+            results[0].as_ref().err().map(|e| e.0.as_str()),
+            Some(code),
+            "{name}: {results:?}"
+        );
+        assert!(
+            results.iter().all(|r| *r == results[0]),
+            "{name}: {results:?}"
+        );
+    }
+    // 陽性対照: 変数を含まない JOIN は受理され、権限ゲートの結果（42501 → 付与後は成功）になる。
+    let join = "DO 'DECLARE x INTEGER; BEGIN SELECT pub.n INTO x FROM pub JOIN docs ON pub.n = docs.n; END'";
+    assert_eq!(
+        run_as_r(&core, join).err().map(|e| e.0),
+        Some("42501".to_string())
+    );
+    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    assert_eq!(run_as_r(&core, join), Ok(()));
+}
+
+/// 短絡で評価されない枝の副問い合わせが、値に依存する解析エラー（`LIMIT` の NULL・負値）になる形でも、
+/// 事前ゲートは枝を落とさない（先行ゲートがなかった時点と同じく成功する）。権限ありの主体も権限なしの主体も
+/// 成功し、権限なしの主体では衝突の有無（変数名が実在列と同名か）で応答が変わらない。
+#[test]
+fn short_circuited_branch_with_value_dependent_parse_error_still_succeeds() {
+    let (core, _guard) = new_core("sql80-conflict-valueerr");
+    let mut owner = conflict_world(&core);
+    let c = ctx("alice");
+    let forms = |var: &str| -> Vec<String> {
+        [
+            format!("DECLARE v INTEGER; {var} INTEGER := 1; BEGIN IF v IS NOT NULL AND (SELECT n FROM docs WHERE n >= {var} ORDER BY n LIMIT v) > 0 THEN NULL; END IF; END"),
+            format!("DECLARE v INTEGER := -1; k INTEGER := 0; {var} INTEGER := 1; BEGIN IF k <> 0 AND (SELECT n FROM docs WHERE n >= {var} ORDER BY n LIMIT v) > 0 THEN NULL; END IF; END"),
+        ]
+        .into_iter()
+        .map(|b| format!("DO '{b}'"))
+        .collect()
+    };
+    // 権限なし: 衝突あり（m）・なし（zz）とも成功し、応答も一致する。
+    for (hit, miss) in forms("m").iter().zip(forms("zz").iter()) {
+        let (h, m) = (run_as_r(&core, hit), run_as_r(&core, miss));
+        assert_eq!(h, Ok(()), "{hit}");
+        assert_eq!(h, m, "{hit}");
+    }
+    core.execute_sql_in_session(&c, &mut owner, "GRANT SELECT ON docs TO r")
+        .expect("grant");
+    // 権限あり（付与済みのロール）・運用者権限のセッション: どちらも成功する。
+    for sql in forms("m").into_iter().chain(forms("zz")) {
+        assert_eq!(run_as_r(&core, &sql), Ok(()), "{sql}");
+        let mut op = ddl_session();
+        assert_eq!(
+            verdict(core.execute_sql_in_session(&c, &mut op, &sql)),
+            Ok(()),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
