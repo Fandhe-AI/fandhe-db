@@ -291,12 +291,21 @@ pub(super) fn check_post_ddl_triggers(
             "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
         )
     };
+    // 書き込み側の写像（`TriggerFailed(FeatureNotSupported)` だけを固定文言の拒否にし、中断の `57014` などは
+    // 既存の写像のまま返す）。
+    let from_write = |e: crate::tenant::TenantWriteError| match e {
+        crate::tenant::TenantWriteError::TriggerFailed(SqlSurfaceError::FeatureNotSupported {
+            ..
+        }) => rejected(),
+        other => crate::sql::exec::map_write_error(other, "update"),
+    };
     // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
-    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(|_| internal())? {
+    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(&from_write)? {
         return Ok(());
     }
     let has_trigger = |table: &str| -> Result<bool, SqlSurfaceError> {
-        let defs = list_triggers_in_txn(write_txn, tenant, table).map_err(|_| internal())?;
+        let defs = list_triggers_in_txn(write_txn, tenant, table)
+            .map_err(crate::catalog::table_lookup_error)?;
         Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
     };
     if op_bits == TriggerEvents::TRUNCATE {
@@ -314,7 +323,7 @@ pub(super) fn check_post_ddl_triggers(
             }
             if truncate_cascade {
                 let children = crate::catalog::referencing_foreign_keys_in_txn(write_txn, &table)
-                    .map_err(|_| internal())?;
+                    .map_err(crate::catalog::table_lookup_error)?;
                 queue.extend(children.into_iter().map(|(child, _fk)| child.name));
             }
         }
@@ -327,13 +336,8 @@ pub(super) fn check_post_ddl_triggers(
         }
         // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
         // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
-        match crate::trigger::plan::reject_referential_child_triggers(
-            write_txn, tenant, table, op_bits,
-        ) {
-            Ok(()) => {}
-            Err(crate::tenant::TenantWriteError::TriggerFailed(_)) => return Err(rejected()),
-            Err(_) => return Err(internal()),
-        }
+        crate::trigger::plan::reject_referential_child_triggers(write_txn, tenant, table, op_bits)
+            .map_err(&from_write)?;
     }
     Ok(())
 }
