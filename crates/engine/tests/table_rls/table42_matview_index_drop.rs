@@ -381,7 +381,7 @@ fn drop_contract_errors_multi_and_if_exists() {
 }
 
 #[test]
-fn drop_permission_gate_comes_first_and_transactions_accept_drop() {
+fn drop_permission_gate_comes_first_and_transactions_are_rejected() {
     let (core, _p, _g) = open_core("t42d-gate");
     ok(&core, MV_BODY);
     for sql in [
@@ -396,28 +396,20 @@ fn drop_permission_gate_comes_first_and_transactions_accept_drop() {
         assert_eq!(e.wire_code(), "42501", "{sql}");
     }
     assert!(query(&core, "alice", READ_MV).is_ok());
-    // Tx 内の DROP も、実行者が対象のすべての文脈を包含する場合に限り受理する（#3629。複数テナントの注入集合
-    // での拒否は `sql80_txn_matview_ddl.rs`）。ここは受理の確認のため alice だけを注入した core を使う。
-    let (storage, _p2, _g2) = open_storage("t42d-gate-txn");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
-        .with_materialization_contexts(vec![ctx("alice")]);
-    ok(&core, MV_BODY);
     let caller = ctx("alice");
     let mut session = allowed_session();
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    // SQL-80・Issue #3555: 明示トランザクション内でも受理される（詳細は `sql80_txn_matview_ddl.rs`）。
-    core.execute_sql_in_txn(
-        &caller,
-        &mut session,
-        &mut txn,
-        "DROP MATERIALIZED VIEW mv_b",
-    )
-    .expect("drop in txn is accepted");
-    core.execute_sql_in_txn(&caller, &mut session, &mut txn, "COMMIT")
-        .expect("commit");
-    assert!(gone(&core, "mv_b"));
+    let e = core
+        .execute_sql_in_txn(
+            &caller,
+            &mut session,
+            &mut txn,
+            "DROP MATERIALIZED VIEW mv_b",
+        )
+        .expect_err("ddl in txn");
+    assert_eq!(e.wire_code(), "0A000");
 }
 
 // --- 依存（RESTRICT／CASCADE）---------------------------------------------------------

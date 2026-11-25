@@ -614,9 +614,8 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   包含しない構成が `42501`〔`WITH NO DATA` を含み、writer の取得・名前の存在判定より前。#3629〕。
   autocommit の扱いは #3632）→ 列型の確定（型なし・ENUM・ICU 照合の列を読む本文は `0A000`、不正な列名 `42601`、重複 `42701`）
   → 文脈ごとの評価（行数が `--max-result-rows` 超過で `54000`）。
-- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → `42501`
-  → （Tx 内は受理。DDL を積んだ後と SCHEMA 配下は `0A000`、全文脈を包含しない構成は `42501`。#3629）
-  → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
+- `REFRESH MATERIALIZED VIEW [CONCURRENTLY] <名前> [WITH [NO] DATA]`（#1665）: 構文 → 明示
+  トランザクション内 `0A000`（Issue #3555 の後も `REFRESH` は Tx 内で未受理。受け皿 #3555）→ `42501` → 書き込みゲート（待機超過 `55P03`）→ 定義のロード
   （無ければ `42P01`、表・ビュー・索引の名前なら `42809`）→ 列形状の再検証（`0A000`）→
   照合順序 → 文脈ごとの評価と逐次書き込み → commit（1 回）。
 - `DROP MATERIALIZED VIEW [IF EXISTS] n1[, n2 ...] [CASCADE|RESTRICT]`（#1667）: `42501` →
@@ -684,7 +683,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - 単純形本文の `*` は作成時に展開せず保存する。基表への `ADD COLUMN` で出力列がずれたら
   REFRESH は `0A000` で拒否し旧実体を残す（PostgreSQL は成功する）。
-- 明示トランザクション内の CREATE／REFRESH／DROP は Issue #3555 で受理する（同じ Tx で DDL を積んだ後の CREATE・REFRESH と SCHEMA 配下は `0A000`。受け皿は #3533。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3555 の実装記録」）。
+- 明示トランザクション内の CREATE は Issue #3555 で受理する（同じ Tx で DDL を積んだ後と SCHEMA 配下は `0A000`。受け皿は #3533）。REFRESH・DROP は Tx 内では `0A000` のまま（PostgreSQL は許す。受け皿は #3555。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3555 の実装記録」）。
 - `CONCURRENTLY` と `WITH NO DATA` の併用は構文段で `42601`。
 - CONCURRENTLY の重複行は `21000` ではなく `23505`（非 CONCURRENTLY と同結果にする方針）。
 - 単一ライタのため、REFRESH 中は基表への書き込みが待たされる。

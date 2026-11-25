@@ -192,26 +192,24 @@ fn in_tx_expect(stream: &mut std::net::TcpStream, sql: &str, expected: Option<&s
     read_ready_for_query(stream);
 }
 
-/// Tx 内の matview の 3 文（`WITH DATA`・`WITH NO DATA`・`IF [NOT] EXISTS`・存在する名前・しない名前）。
-const TX_MATVIEW_STATEMENTS: [&str; 11] = [
+/// Tx 内の `CREATE MATERIALIZED VIEW` の全形（`WITH DATA`・`WITH NO DATA`・`IF NOT EXISTS`・別名・存在する名前・
+/// しない名前）。
+const TX_CREATE_STATEMENTS: [&str; 6] = [
     "CREATE MATERIALIZED VIEW mv_new AS SELECT id FROM docs",
     "CREATE MATERIALIZED VIEW mv_new AS SELECT id FROM docs WITH NO DATA",
+    "CREATE MATERIALIZED VIEW mv_new (i) AS SELECT id FROM docs WITH DATA",
     "CREATE MATERIALIZED VIEW mv AS SELECT id FROM docs",
     "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM docs",
-    "REFRESH MATERIALIZED VIEW mv",
-    "REFRESH MATERIALIZED VIEW mv WITH NO DATA",
-    "REFRESH MATERIALIZED VIEW ghost",
-    "DROP MATERIALIZED VIEW mv",
-    "DROP MATERIALIZED VIEW IF EXISTS mv",
-    "DROP MATERIALIZED VIEW ghost",
-    "DROP MATERIALIZED VIEW IF EXISTS ghost",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_new AS SELECT id FROM docs",
 ];
 
-/// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit は従来どおり成功し、明示 Tx 内の matview の
-/// 3 文（`WITH NO DATA`・`IF [NOT] EXISTS`・存在しない名前を含む）はすべて、名前の有無によらず固定の `42501` で
-/// 拒否される（#3629 の判断。autocommit の扱いは #3632 で決める）。拒否後は ROLLBACK でき、何も変わらない。
+/// 認証構成に別テナントが含まれる（3 テナント）場合、autocommit は従来どおり成功し、明示 Tx 内の CREATE は全形
+/// （`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含む）が固定の `42501` で拒否される（#3629 の判断。
+/// autocommit の扱いは #3632 で決める）。Tx 内の `REFRESH`・`DROP` は main と同じ `0A000`（受け皿 #3555）。
+/// 拒否後は ROLLBACK でき、何も変わらない。
+// tracked: #3555
 #[test]
-fn wire_cross_tenant_configuration_rejects_every_matview_statement_inside_a_transaction() {
+fn wire_cross_tenant_configuration_rejects_every_create_form_inside_a_transaction() {
     let (addr, _guard) = spawn("wire-mv-tx-cross");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     insert(&mut alice, 1, "ja");
@@ -223,8 +221,15 @@ fn wire_cross_tenant_configuration_rejects_every_matview_statement_inside_a_tran
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
 
-    for sql in TX_MATVIEW_STATEMENTS {
+    for sql in TX_CREATE_STATEMENTS {
         in_tx_expect(&mut alice, sql, Some("42501"));
+    }
+    for sql in [
+        "REFRESH MATERIALIZED VIEW mv",
+        "DROP MATERIALIZED VIEW mv",
+        "DROP MATERIALIZED VIEW IF EXISTS ghost",
+    ] {
+        in_tx_expect(&mut alice, sql, Some("0A000"));
     }
     // 何も変わっていない: `mv` は読め、`mv_new` は作られていない。
     let (ids, _) = read_ids(&mut alice, "SELECT id FROM mv LIMIT 10");
@@ -245,10 +250,10 @@ fn wire_cross_tenant_configuration_rejects_every_matview_statement_inside_a_tran
     read_ready_for_query(&mut alice);
 }
 
-/// 認証構成のテナントが 1 つ（実行者が全文脈を包含する）なら、同じ 11 文が Tx 内で受理される。
-/// 存在の有無による通常のエラー（`42P07`・`42P01`）は従来どおり。
+/// 認証構成のテナントが 1 つ（実行者が全文脈を包含する）なら、Tx 内の CREATE の全形が受理される。
+/// 存在の有無による通常のエラー（`42P07`）は従来どおり。
 #[test]
-fn wire_single_tenant_configuration_accepts_matview_statements_inside_a_transaction() {
+fn wire_single_tenant_configuration_accepts_create_forms_inside_a_transaction() {
     let (addr, _guard) = spawn_single_tenant("wire-mv-tx-single");
     let mut alice = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
     insert(&mut alice, 1, "ja");
@@ -258,42 +263,9 @@ fn wire_single_tenant_configuration_accepts_matview_statements_inside_a_transact
     );
     assert_eq!(read_command_complete(&mut alice), "SELECT 1");
     read_ready_for_query(&mut alice);
-    let expected: [Option<&str>; 11] = [
-        None,
-        None,
-        Some("42P07"),
-        None,
-        None,
-        None,
-        Some("42P01"),
-        None,
-        None,
-        Some("42P01"),
-        None,
-    ];
-    let mut observed = Vec::new();
-    for sql in TX_MATVIEW_STATEMENTS {
-        send_simple_query(&mut alice, "BEGIN");
-        assert_eq!(read_command_complete(&mut alice), "BEGIN");
-        read_ready_for_query(&mut alice);
-        send_simple_query(&mut alice, sql);
-        let (kind, body) = read_message(&mut alice);
-        let shown = if kind == b'E' {
-            String::from_utf8_lossy(&body).replace('\0', " ")
-        } else {
-            "ok".to_string()
-        };
-        observed.push((sql, shown));
-        read_ready_for_query(&mut alice);
-        send_simple_query(&mut alice, "ROLLBACK");
-        assert_eq!(read_command_complete(&mut alice), "ROLLBACK");
-        read_ready_for_query(&mut alice);
-    }
-    for ((sql, shown), expected) in observed.iter().zip(expected) {
-        match expected {
-            None => assert_eq!(shown, "ok", "{sql}: {observed:?}"),
-            Some(code) => assert!(shown.contains(code), "{sql}: {shown}"),
-        }
+    let expected: [Option<&str>; 6] = [None, None, None, Some("42P07"), None, None];
+    for (sql, expected) in TX_CREATE_STATEMENTS.iter().zip(expected) {
+        in_tx_expect(&mut alice, sql, expected);
     }
 }
 
