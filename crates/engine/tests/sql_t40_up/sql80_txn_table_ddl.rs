@@ -1165,6 +1165,186 @@ fn name_free_statements_do_not_scan_the_catalog_in_a_ddl_transaction() {
     assert_eq!(polls(&core, &mut session, &mut txn, "-- c\n commit"), 0);
 }
 
+/// 引用付きで書いた SQL 値関数・予約語由来の名前（`"current_date"`・`"null"`・`"user"` 等。字句解析では `QuotedNull` など）の
+/// 同名表でも、DDL 済みの Tx の未修飾名は `search_path = public, s` の先順位の `public` の新しい表へ解決され、
+/// 後順位の確定済み `s` の同名表は不変（INSERT・UPDATE・DELETE・TRUNCATE・SELECT。Issue #3546・PR 指摘）。
+/// `"current_date"`・`"null"` 等（字句解析では `QuotedNull`）は SCHEMA 配下に表を作れず（`0A000`）、この形の統合テストにできない。
+/// 走査の要否が解決側と同じ集合になることは `catalog/dependency.rs` の単体テスト（`statements_that_resolve_names_...`）が固定する。
+#[test]
+// tracked: #3533
+fn quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl() {
+    // SCHEMA 配下に作れない名前（`"current_date"` 等は `0A000`）は対象外。作れた名前は必ず検証し、1 つも作れなければ失敗する。
+    let mut exercised: Vec<&str> = Vec::new();
+    for (i, name) in [
+        "true",
+        "false",
+        "null",
+        "user",
+        "current_user",
+        "session_user",
+        "current_date",
+        "current_timestamp",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (core, _guard) = new_core(&format!("sql80-quoted-name-{i}"));
+        let c = ctx("alice");
+        let mut session = ddl_session();
+        // 引用付きの修飾名（`s."x"`）は字句解析できないため、`search_path` で s 配下に作る。
+        let mut skipped = false;
+        for sql in [
+            "CREATE SCHEMA s".to_string(),
+            "SET search_path TO s, public".to_string(),
+            format!("CREATE TABLE \"{name}\" (n INTEGER)"),
+            format!("INSERT INTO \"{name}\" (n) VALUES (1) USING OPERATION_ID 'q-seed-{i}'"),
+            "SET search_path TO public, s".to_string(),
+        ] {
+            match core.execute_sql_in_session(&c, &mut session, &sql) {
+                Ok(_) => {}
+                Err(e) if e.wire_code() == "0A000" && sql.starts_with("CREATE TABLE") => {
+                    skipped = true;
+                    break;
+                }
+                Err(e) => panic!("{name}: {sql}: {e:?}"),
+            }
+        }
+        if skipped {
+            continue;
+        }
+        exercised.push(name);
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("CREATE TABLE \"{name}\" (n INTEGER)"),
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("INSERT INTO \"{name}\" (n) VALUES (7) USING OPERATION_ID 'q-ins-{i}'"),
+        );
+        assert_eq!(
+            tx_rows(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("SELECT n FROM \"{name}\" WHERE n = 7")
+            ),
+            1,
+            "{name}: select"
+        );
+        assert_eq!(
+            affected(tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("UPDATE \"{name}\" SET n = 8 WHERE n = 7")
+            )),
+            1,
+            "{name}: update"
+        );
+        assert_eq!(
+            affected(tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                &format!("DELETE FROM \"{name}\" WHERE n = 8")
+            )),
+            1,
+            "{name}: delete"
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("INSERT INTO \"{name}\" (n) VALUES (9) USING OPERATION_ID 'q-ins2-{i}'"),
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("TRUNCATE \"{name}\""),
+        );
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+        // 先順位の public の表は空（TRUNCATE が効いた）。後順位の s の表は不変（1 行・値 1）。
+        assert_eq!(
+            read_rows_in(&core, &session, &format!("SELECT n FROM \"{name}\"")),
+            Ok(0),
+            "{name}: public"
+        );
+        let mut only_s = session.clone();
+        core.execute_sql_in_session(&c, &mut only_s, "SET search_path TO s")
+            .expect("search_path");
+        assert_eq!(
+            read_rows_in(
+                &core,
+                &only_s,
+                &format!("SELECT n FROM \"{name}\" WHERE n = 1")
+            ),
+            Ok(1),
+            "{name}: s unchanged"
+        );
+    }
+    assert!(
+        !exercised.is_empty(),
+        "no quoted name could be created inside a schema"
+    );
+}
+
+/// `CREATE MATERIALIZED VIEW` を積んだ Tx の基底表への UPDATE・DELETE・TRUNCATE は、autocommit と同じ結果になる
+/// （マテビューは作成時点のスナップショットのまま、基底表だけが変わる。COMMIT 後も壊れない）。
+#[test]
+fn dml_on_the_base_table_after_create_materialized_view_matches_autocommit() {
+    let observe = |core: &EngineCore, session: &mut SessionState| {
+        let c = ctx("alice");
+        let mut q = |sql: &str| match core.execute_sql_in_session(&c, session, sql) {
+            Ok(SqlOutcome::Query(r)) => Ok(r.rows.len()),
+            Ok(o) => panic!("{sql}: {o:?}"),
+            Err(e) => Err(e.wire_code()),
+        };
+        (q("SELECT n FROM base"), q("SELECT n FROM mv"))
+    };
+    let setup = [
+        "CREATE TABLE base (n INTEGER)",
+        "INSERT INTO base (n) VALUES (1) USING OPERATION_ID 'mv-1'",
+        "INSERT INTO base (n) VALUES (2) USING OPERATION_ID 'mv-2'",
+        "INSERT INTO base (n) VALUES (3) USING OPERATION_ID 'mv-3'",
+    ];
+    let steps = [
+        "CREATE MATERIALIZED VIEW mv AS SELECT n FROM base",
+        "UPDATE base SET n = 10 WHERE n = 1",
+        "DELETE FROM base WHERE n = 2",
+        "TRUNCATE base",
+    ];
+    // autocommit の基準。
+    let (core, _g) = new_core("sql80-mv-dml-auto");
+    let mut session = ddl_session();
+    for sql in setup.iter().chain(steps.iter()) {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let expected = observe(&core, &mut session);
+    // 明示 Tx（同じ文列を 1 つの Tx で）。
+    let (core2, _g2) = new_core("sql80-mv-dml-tx");
+    let mut session2 = ddl_session();
+    for sql in setup {
+        core2
+            .execute_sql_in_session(&ctx("alice"), &mut session2, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core2.new_session_transaction();
+    begin(&core2, &mut session2, &mut txn);
+    for sql in steps {
+        tx_ok(&core2, &mut session2, &mut txn, sql);
+    }
+    tx_ok(&core2, &mut session2, &mut txn, "COMMIT");
+    assert_eq!(observe(&core2, &mut session2), expected);
+}
+
 #[test]
 // tracked: #3550
 fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {

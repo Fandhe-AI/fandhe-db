@@ -1641,6 +1641,7 @@ mod tests {
             "SHOW x",
             "BEGIN",
             "SELECT 1",
+            "SELECT 'x'::regclass",
             "UPDATE s.t SET a = 1",
             "DELETE FROM s.t WHERE a = 1",
             "TRUNCATE s.t",
@@ -1653,8 +1654,14 @@ mod tests {
             "-- c\nTRUNCATE t",
             "SELECT a FROM t",
             "INSERT INTO t VALUES (1)",
-            "SELECT 'x'::regclass",
             "SELECT 'unterminated",
+            "UPDATE \"current_date\" SET a = 1",
+            "TRUNCATE \"null\"",
+            "DELETE FROM \"user\" WHERE a = 1",
+            "INSERT INTO \"current_date\" (a) VALUES (1)",
+            "SELECT a FROM \"current_timestamp\"",
+            "CREATE TABLE t (a INTEGER)",
+            "DROP TABLE t",
         ] {
             assert!(may(sql), "{sql}");
         }

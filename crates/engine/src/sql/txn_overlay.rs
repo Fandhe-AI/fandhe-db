@@ -52,25 +52,15 @@ fn addr_of(storage: &Storage) -> usize {
     std::ptr::from_ref(storage) as usize
 }
 
-/// 文が未修飾の関係名を解決しうるか（字句解析の結果で判定する。先頭の語・コメント・空白・大文字小文字に依存しない）。
-/// テーブル参照位置（`relation_name::relation_positions`。名前解決の存在判定が引く対象と同じ位置判定）に未修飾の識別子が
-/// 1 つも無い文（Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの文）は偽で、非表の関係キーの収集を省く。
-/// 字句解析に失敗する・判定できない形・`regclass` 等の型名を含む文は真（走査する側。名前解決の結果を変えない）。
+/// 文が関係名の存在判定を引きうるか。名前解決（`search_path::resolve_path_refs`）と同じ字句解析（`tokenize_marked`）と
+/// 同じ位置・名前の判定（`search_path::may_probe_relation_names`）を使い、自前の条件を持たない。字句解析に失敗する文は
+/// 真（走査する側）。偽は、解決側が照会する関係名が 0 件と言い切れる文（Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの
+/// 文など。先頭コメント・空白・大文字小文字は字句解析で吸収される）だけ。
 pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
-    use crate::sql::lexer::{tokenize, Token};
-    let Ok(tokens) = tokenize(sql) else {
-        return true;
-    };
-    let has_regtype = tokens
-        .iter()
-        .any(|t| matches!(t, Token::Ident(n) if n.to_ascii_lowercase().starts_with("reg")));
-    if has_regtype {
-        return true;
+    match crate::sql::lexer::tokenize_marked(sql) {
+        Ok(tokens) => crate::sql::search_path::may_probe_relation_names(&tokens),
+        Err(_) => true,
     }
-    crate::sql::relation_name::relation_positions(&tokens)
-        .positions
-        .iter()
-        .any(|p| matches!(tokens.get(p.index), Some(Token::Ident(_))))
 }
 
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
@@ -85,7 +75,7 @@ impl TxnCatalogOverlayScope {
         storage: &Storage,
         txn: &SessionTransaction<'_>,
         session: &SessionState,
-        resolves_names: bool,
+        sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -106,8 +96,9 @@ impl TxnCatalogOverlayScope {
         // 非表（ビュー・matview・SEQUENCE）の関係キーの収集は、カタログ規模に比例する。未修飾名の `search_path` 解決
         // （`core.rs::with_search_path_lookup`）が走りうるセッションの、名前を解決しうる文（Tx 制御・`SET`/`SHOW` 等
         // 以外）だけで行う。関係名ごとの点引きにするには write txn を解析経路の全呼び出しへ通す必要があり、受け皿は #3633。
-        let relations_scanned = resolves_names
-            && (session.search_path_may_hold_tenant_schema() || session.search_path_hides_public());
+        let relations_scanned = (session.search_path_may_hold_tenant_schema()
+            || session.search_path_hides_public())
+            && statement_may_resolve_names(sql);
         let non_table_relations = if relations_scanned {
             crate::catalog::non_table_relation_keys_in(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?

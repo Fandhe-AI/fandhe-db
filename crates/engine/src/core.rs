@@ -11333,11 +11333,12 @@ impl EngineCore {
             &self.storage,
             txn,
             session,
-            crate::sql::txn_overlay::statement_may_resolve_names(sql),
+            sql,
         ) {
             Ok(scope) => scope,
             Err(e) => {
-                txn.fail();
+                // `XX000`・`40001` は復帰不可、中断（`57014`）などは savepoint があれば `ROLLBACK TO` で復帰できる。
+                txn.fail_for(&e);
                 return Err(e);
             }
         };
