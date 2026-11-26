@@ -803,7 +803,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `ROLLBACK TO` でだけ取り消せる（差分は redb の実内容から取るため部分的な書き込みも時点へ戻る）。savepoint が無ければ
   従来どおり復帰不可。`XX000`・`40001`・上限超過は従来どおり復帰不可
 - PL/pgSQL・`DO` の内部 savepoint: DDL 後は `pl_rollback_to` が `0A000`（設計 D6。対応しない）
-- 戻さないもの: commit 記録の足跡（`note_ddl`。余分に残るだけで偽陰性を生まない。#1945 節と同じ）、採番状態
+- 戻さないもの: commit 記録の足跡の行（#3622 で DDL 印と変更ログの表イベントは戻すようにした。末尾の節）、採番状態
   （非トランザクショナル）。`function_scopes` は暗黙 Tx 専用で savepoint と交わらないが、明示 Tx の関数 DDL を入れる
   #3316 で同じ水位方式へ含める必要がある（申し送り。#3316 の判断: 戻さなくても余分な世代 bump になるだけで安全。
   「#3316 の実装記録」の S8）
@@ -1347,8 +1347,8 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   残らない。遅延 FK の走査範囲は実際の書き込みに一致する。
 - 戻さないもの: 採番状態（`SequenceAllocator`・`currval`／`lastval`）は PostgreSQL と同じく非
   トランザクショナルで、全体 `ROLLBACK` と同じ扱い。commit 記録の足跡（`commit_log::Frame`）は、巻き戻した行の
-  足跡が残り他の明示 Tx が余分に `40001` を受けうるが安全側（偽陰性は生まない）で、frame の保存・復元には
-  `storage::commit_log` 側の経路が要るため本 Issue の対象外。
+  足跡が残り他の明示 Tx が余分に `40001` を受けうるが安全側（偽陰性は生まない）で、行の足跡は今も戻さない
+  （DDL 印と変更ログの表イベントは #3622 で戻す。末尾の節）。
 - テスト: `crates/engine/tests/sql_t40_up/sql69_savepoint_write_marks.rs`、単体は
   `sql::savepoint`・`sql::transaction`。
 
@@ -1637,3 +1637,104 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **残した `0A000`**: `UPDATE ... FROM`・`DELETE ... USING`（独自の read txn を開く）・`MERGE`・データ変更 CTE・ビュー経由の更新は #3533、DROP の後は #3549。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
 - **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。
+
+### #3622 の実装記録（`ROLLBACK TO` と commit 記録の足跡の巻き戻し。#3623・#3624・#3625・#3626。SQL-69・SQL-80 ポインタ）
+
+- **問題**: `ROLLBACK TO` は redb の状態と `WriteMarks` だけを戻し、commit 記録の足跡を戻さなかった。
+  (1) 変更ログの表イベント（`Dropped`・`Renamed`）が残り、COMMIT 時にその表が全行記録の対象になる。大きな表を DROP して
+  取り消した Tx が、無関係な小さい書き込みの COMMIT でペイロード上限（`CommitFootprintUnrecordable`）に当たる。
+  (2) `commit_log::note_ddl` の印が残り、取り消した DDL が `CommitSession::prepare` の記録に載り、並行する Tx が誤って `40001` になる
+- **水位**: `WriteMarks` に `change_log_events`（表イベントの個数）と `commit_log_ddl_marks`（DDL 印が新しく立った順の列の長さ）を足し、
+  `SAVEPOINT` 時点で控える。writer が未取得なら frame が無いので 0（後から取得された writer の足跡は全部 savepoint より後）。
+  DDL 印は単調に立つだけの集合なので、集合の複製ではなく「false から true に変わった表の列」の長さを水位にする。
+  同じ表に savepoint の前後で印がある場合、後の `note_ddl` は列に積まれず（すでに true）、切り詰めても前の印は残る
+- **戻す位置**: `restore_at`（利用者の `ROLLBACK TO`・失敗からの復帰・PL/pgSQL の内部 savepoint の共通の本体）の、redb の復元・差分の
+  再適用・世代の突き合わせがすべて成功した後。差分の再適用（`table_image::apply`。呼び出し元は `restore_at` だけ）の表削除は、イベントを積まない専用の削除にした。
+  削除する表は基底に在って savepoint 時点に無い表（savepoint より前に DROP・改名済み）に限り、そのイベントは水位より前に残っている。
+  積み直すと `max_events` を超えて frame が overflow し、切り詰めても戻らず、上限内の Tx の COMMIT が拒否される。同名の DROP と再作成は
+  差分（delta）側の経路で、削除は行わない。既に立った overflow による拒否は維持する
+- **再適用が積むキー（受容）**: 再適用の行の書き込み（`table_image::apply_table` の `open_table_logged`）は、キーを frame へ積む。
+  多くは savepoint 前に積まれた集合と重複して増えないが、**増える場合がある**。表イベントで捕捉される物理表の一括削除
+  （`delete_table`）は個々のキーを記録しないため、同名の GIN 索引などを作り直すと、旧索引の行だけのキーが差分の `removes` に入り、
+  再適用で初めて積まれ得る。記録内容は上位集合のままで、誤りも欠落も出ない: その表は savepoint より前の DROP・作成のイベントで
+  `touched` になり、全行で記録される（積んだキーは読まれない）ため、余分なキーは記録に影響しない。副作用として、キー数・キー量の
+  上限（`max_keys`・`max_key_bytes`）に達すると frame が overflow し、COMMIT が `CommitFootprintUnrecordable` で拒否され得る
+  （拒否側。再適用がキーを積む挙動は main から在り、本件は変えない。受容する理由は、拒否は fail-closed で、記録の誤りも欠落も
+  生まないため）。受け皿: #3644
+- **残ったキーの記録（#3639 の P1）**: 変更ログの書いたキーは戻さないため、`ROLLBACK TO` で取り消した INSERT のキーが frame に残る。
+  main は取り消した DROP の表を `Dropped` による全行記録にしてキー集合を読み飛ばしていたが、イベントを戻すと表は `Keys` 記録になり、
+  現在値の無い取り消し済みのキーが `removes` に積まれてペイロードを消費し、大量 INSERT の取り消しで COMMIT が `54000` で拒否され得た
+  （main からの退行）。そこで `Keys` 記録の組み立て（`table_image::ReadMode::KeysSince`）は、現在値が無いキーのうち**基底（Tx 開始時の
+  確定状態）にも無いもの**を `removes` へ積まず、課金もしない。根拠:
+  - 記録は「基底 → 最終」の差分。基底にも最終にも無いキーの remove は no-op で、差分に含まれない
+  - 基底は書き込みトランザクションの開始時点の確定状態で、writer gate により直前の commit と一致する。再生側（PITR・レプリカ・
+    増分バックアップの適用）は `apply_change` で `removes` を `remove` として適用し、存在しないキーの remove は no-op。
+    記録の基底が直前の確定状態であることを前提にしており、基底に無いキーの remove に意味を持たせる経路は無い
+  - 検査はキー集合のまま（`verify_footprint` の行数の変化とキー数の比較は変えない）。除外するのは記録だけ
+  - 追加コストは現在値の無いキーごとの基底の 1 回の引き。走査する件数を抑えるのは frame の `max_keys`（キー数）・`max_key_bytes` で、
+    `build_body` の `Meter` は期限を持たず（`None`）、ペイロード上限は基底にも最終にも無いキーを課金しないため、この走査
+    （現在値と基底の検索）のコストをペイロード上限は抑えない（COMMIT 時に収集済みキーの上限まで引き得る）。基底の表の読み取りの
+    失敗・型の不一致は記録不能として拒否する（拒否側）
+  - 副作用: 同じ Tx で書いて消した新規キー（基底に無い）の remove は記録されなくなる（従来は no-op の remove が載っていた）。
+    変更ログのオラクル試験の「記録した値が現在値と一致する」検査は余分な記録を許すため、記録が減っても整合する
+  - 記録の大きさ: `Keys` が積むのは、キー集合のうち最終に在るものの現在値と、基底に在って最終に無いものの remove だけで、
+    最終の行数と基底の行数の和を超えない（取り消し済みの新規キーの数には依存しない）
+  `Dropped`・`Renamed` を戻した表の組み合わせ（DROP・索引の DROP・savepoint 前に書いた行＋後の DROP・後の大量 DELETE／TRUNCATE と DROP・
+  入れ子・同じ savepoint への複数回）は、変更ログのオラクル試験 `rollback_to_with_surviving_keys_records_the_real_diff` が実差分との
+  突き合わせと再生で固定する。RENAME は Tx 内で未受理（#3597 の後に同じ仕組みで戻る。`Renamed` は単体で固定）。同じ Tx で作った表は
+  基底に無く、イベントによらず全行で記録されるため影響を受けない
+- **Keys 記録が収まらないときの全行記録（#3639 の P1・型ごと）**: 基底に在るキーの remove を残す方針では、savepoint 前の大量 DELETE の
+  基底キーが `removes` になり、main では全行記録（表の置換）で通っていた表がペイロード・要素数の上限で拒否され得る。場面ごとの対処をやめ、
+  `build_body` の 1 か所で型ごと解く。`ROLLBACK TO` が取り消した表イベントに現れた表名を frame の `rolled_back` に控え（main で全行記録
+  だった表と同じ集合）、その表の Keys 記録を組み立てるとき、同じ残り予算で全行記録（`dropped` と `created` に載せる表の置換）も試す。
+  - 採る方: 各候補が、残りの要素数・残りの符号化後のバイト数（上限 − 累計）に収まるかを判定し、両方収まるなら、符号化後の大きさと
+    要素数の両方で全行記録以下のときだけ Keys 記録、そうでなければ全行記録。片方だけ収まるならそれ。どちらも収まらなければ従来どおり
+    `CommitFootprintUnrecordable`（54000）。判定は純関数 `choose_representation` に置き、境界を単体テストで固定する
+  - 符号化後の大きさ: `Meter` の生バイト（キーと値）ではなく、エンコーダと共有する大きさ計算（`bytes_len`・`dropped_entry_len`・
+    `created_entry_len`・`table_change_len`・`payload_len`。長さ 4 バイト・件数・shape・表名を含む）で求める。エンコーダ自身も
+    `payload_len` で上限を先に判定し、単体テストが `payload_len` と実際の符号化結果の一致を確かめる（2 重管理にしない）。累計は
+    固定費（`dropped`・`created`・`tables` の件数 12 バイト）と、通常の表・全行の表の符号化後の消費。残りのバイト数の判定は
+    累計から求め、Keys 記録と全行記録の比較も同じ値で行う。生バイトでは Keys 記録（削除キー分）が大きくても、符号化後は全行記録
+    （`dropped`・`created` の表名分）が大きくなり得るため、生バイトで選ぶと、収まる記録を選び損ねて符号化時に拒否される
+  - 根拠: 表ごとの採用は main の表現（全行記録）以下の大きさで、残りの要素数・残りの符号化後のバイト数は表ごとの消費の和で決まるため、
+    main が通った組み合わせは、要素数でも符号化後の大きさでも必ず main 以下の消費で通る。この類の退行が場面によらず無い。代替の対象は
+    main で全行記録だった表名に限る
+  - 試行の打ち切り: Keys 記録が収まるときは、全行記録の試行を、走査したバイトが Keys 記録の符号化後の大きさを超え、かつ行数が Keys 記録の
+    要素数を超えた時点で打ち切る（その時点で全行記録は両方の指標で Keys 記録より大きく、採られない）。採られない試行が、表ごとに残り予算
+    いっぱいまで読む増幅を避ける。選択結果は変わらない
+  - 取り消した表名の保持: `rolled_back` の件数にも `max_events` の上限があり、超えたら frame の overflow と同じ扱い（積んだ分を捨て、
+    その Tx の COMMIT を commit 前に拒否）にする。fail-closed
+  - 再生: 全行記録は `dropped`（削除）→ `created`（作成）→ 行の適用で表の置換になる。基底に在る表に対してのみ用い（名前が基底に在るので
+    再生側の「無い表の削除」の拒否に当たらない）、PITR・レプリカ・増分の適用・オラクルの再生は、main が `Dropped` の表に用いていた同じ表現を
+    同じ経路で適用する。表ごとの付随状態（索引・GIN・採番・世代の副表）は別の物理表で、それぞれ独立に記録され、置換は物理表の内容を最終内容へ
+    置き換えるだけなので、付随状態の扱いは変わらない。テストは、選ばれた表現（`dropped`・`created` に載るか）を固定し、記録を基底（準備が済んだ時点の全表の内容）へ実際に適用した結果が
+    最終状態と一致することを `base_point`・`finish_from` で照合する
+  - 判定の位置: 上限の判定は、frame の overflow（キー数・バイト・イベント数。組み立て前）と、組み立て段の残り予算・要素数・エンコード後の
+    検査（`encode_record_with`）の 2 段。代替の判定は組み立て段の 1 か所（`build_body`）に置き、要素数は `element_count` と同じ数え方（Keys 記録は `tables` の 1 + 行の数、全行記録は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数）で
+    表ごとに累計する。エンコード後の検査は最終の砦として残る
+  - 順序: 取り消した表の判定は、通常の表の消費（バイト・要素数）を先に確定した後に、名前順で行う。通常の表の後続の消費を見落として全行記録を
+    選び、組み立て後の検査で拒否する誤判定を避けるため。取り消した表が複数あり合計が上限ぎりぎりのときは、先の表の選択が後の表の余地を減らし
+    得る（拒否側。main が通る組み合わせは、各表で main 以下の表現を選ぶので通る）
+  - コスト: 対象表だけ 2 回読む（試行は `Meter` の複製で、各回とも残りのバイト予算で打ち切られる）
+- **戻す対象**: 変更ログの表イベント、commit 記録の DDL 印
+- **戻さない対象**: 変更ログの書いたキー（上位集合でよい。表が最終に無ければ読まれず、在れば現在値を読む。同じ物理名が Tx 内で別の型の組になる経路は無い。
+  物理名は接頭辞ごとの型付き定義で生成され、キー型が接頭辞に固定されるため、イベントを戻した後の現在値の読み取りで型が食い違わない）、commit 記録の行の足跡
+  （余分に残るだけで偽陰性を生まない。表の結線も残すので、書き込み表の結線漏れの拒否は起きない。足跡の空の要素が残る状態は `note_table` が作る状態と同じ）、`overflow`（一度立てば維持。
+  拒否側）、採番状態
+- **fail-closed**: 安全性の根拠は、復元後の redb の状態が savepoint 時点の状態に等しく（状態の復元は redb の基底復元と保存した差分の再適用が担う。世代の突き合わせ〔`collect_dirty_tables`〕は変更表の集合だけを比べる補助検査で、行の内容や世代値の差は検出しない）、その状態を作った
+  DROP・rename のイベントと DDL 印がすべて水位より前にあること。水位は復元が成立した後にしか適用しない。変更ログ側の検査
+  （`verify_footprint`。基底に在って最終に無い表のイベント欠落・世代カウンタ表のキー欠落・行数の変化がキー数を超える書き込みを拒否）は
+  補助で、同名の DROP と再作成のようにイベントの欠落を検出できない場合もあるため、検査には頼らない。変更ログのオラクル試験
+  （`storage/change_log/oracle_tests.rs`。`cfg(test)` で常時有効）が各 commit の記録を実差分と突き合わせ、再生結果を最終状態と照合する
+- **`note_ddl` の遅延との関係**: #3597 は `note_ddl` を最後の中断確認の後に積む（積んだ後に拒否・中断されても印を残さない）。
+  本記録の水位は積まれた印の個数なので、積む位置が後ろへ動いても成り立つ。印を積んだ後に `ROLLBACK TO` で取り消した印は列から外れ、
+  積む前に中断された文は列に現れない。どちらの経路でも「savepoint の時点より後に立った印だけが外れる」
+- **世代**: 表世代・グローバル世代の bump は redb の復元と世代の突き合わせで戻るため、本件は触れない
+- **テスト**: `rollback_to_restores_table_events_to_the_savepoint_watermark`・
+  `rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap`・
+  `rolled_back_drop_after_a_write_savepoint_does_not_exceed_the_payload_cap`（`change_log/oracle_tests.rs`）、
+  `rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary`（同）、
+  `rolled_back_alter_before_the_writer_is_not_a_conflict`・`rolled_back_ddl_after_a_write_savepoint_is_not_a_conflict`・
+  `rolled_back_drop_table_is_not_a_conflict`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
+  （`sql80_txn_ddl_savepoint.rs`）、`rollback_events_to_keeps_events_before_the_mark_in_order`（`change_log.rs`。`Renamed` の連鎖）・
+  `rollback_ddl_to_clears_only_marks_raised_after_the_mark`（`commit_log.rs`）
