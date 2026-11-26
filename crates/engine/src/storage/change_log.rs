@@ -1855,7 +1855,8 @@ mod tests {
         let txn = storage.begin_write_txn().expect("txn");
         {
             let mut t = CapturingTable::open(&txn, USERS).expect("open");
-            // 書いてから戻す・書いてから消す（キー集合は上位集合。基底との差分だけが記録される）。
+            // 書いてから戻す・書いてから消す（収集したキーの最終値を記録する。基底と同じ値へ戻した `k` の upsert は載り、
+            // 基底にも最終にも無いキー `tmp` の remove は省く）。
             t.insert("k", b"2".as_slice()).expect("insert");
             t.insert("k", b"1".as_slice()).expect("insert");
             t.insert("tmp", b"x".as_slice()).expect("insert");

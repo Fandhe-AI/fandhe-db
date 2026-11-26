@@ -703,6 +703,66 @@ fn rollback_to_with_surviving_keys_records_the_real_diff() {
     );
 }
 
+/// #3639 の P2: 基底に在る行を `SAVEPOINT a` より前に DELETE し、`ROLLBACK TO a`（savepoint 後の INSERT・表の DROP の
+/// 取り消し）を経て COMMIT した記録の `removes` と再生結果に、その削除が残る。`KeysSince` が「基底に在るキーの remove」を
+/// 誤って省くと、記録が実差分から欠けてオラクルが落ちる。
+#[test]
+fn deletion_before_the_savepoint_survives_rollback_to_in_the_record() {
+    scenario(
+        "oracle-rollback-to-pre-savepoint-delete",
+        "tenant-a",
+        &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO d (id, body) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO o (id, body) VALUES (1, 'x')",
+            "BEGIN",
+            "DELETE FROM d WHERE id = 1",
+            "SAVEPOINT a",
+            "INSERT INTO d (id, body) VALUES (10, 'n'), (11, 'm')",
+            "DROP TABLE d",
+            "ROLLBACK TO a",
+            "UPDATE o SET body = 'y' WHERE id = 1",
+            "COMMIT",
+        ],
+    );
+    // 記録の結果（再生）で、削除した行が無く、残りの行が基底のまま。
+    let (s, storage) = begin("oracle-rollback-to-pre-savepoint-delete-state");
+    {
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        run_sql(
+            &core,
+            "tenant-a",
+            &mut session,
+            &[
+                "CREATE TABLE d (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO d (id, body) VALUES (1, 'a'), (2, 'b')",
+                "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO o (id, body) VALUES (1, 'x')",
+                "BEGIN",
+                "DELETE FROM d WHERE id = 1",
+                "SAVEPOINT a",
+                "INSERT INTO d (id, body) VALUES (10, 'n')",
+                "DROP TABLE d",
+                "ROLLBACK TO a",
+                "UPDATE o SET body = 'y' WHERE id = 1",
+                "COMMIT",
+            ],
+        );
+        let c = ctx("tenant-a");
+        match core
+            .execute_sql_in_session(&c, &mut SessionState::default(), "SELECT id FROM d")
+            .expect("select")
+        {
+            crate::sql::SqlOutcome::Query(r) => assert_eq!(r.rows.len(), 1),
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+    finish(s);
+}
+
 /// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
 #[test]
 fn kept_drop_still_commits_under_the_payload_cap() {
