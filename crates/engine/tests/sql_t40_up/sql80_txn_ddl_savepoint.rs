@@ -507,3 +507,91 @@ fn ddl_before_the_savepoint_still_conflicts_after_rollback_to() {
         Err("40001")
     );
 }
+
+/// Issue #3622・#3597: Tx 内で受理した `RENAME TO`・`RENAME COLUMN`（`Renamed` の連鎖 a→a2→a3 を含む）を
+/// `ROLLBACK TO` で取り消した後は、並行 Tx の競合判定（`40001`）に採用されない。writer 取得前の savepoint と、
+/// 書き込み後の savepoint（差分の再適用を通る経路）の両方。
+#[test]
+fn rolled_back_rename_is_not_a_conflict() {
+    let before_writer = [
+        "BEGIN",
+        "SAVEPOINT s",
+        "ALTER TABLE a RENAME TO a2",
+        "ALTER TABLE a2 RENAME TO a3",
+        "ROLLBACK TO s",
+        "INSERT INTO c (id) VALUES (1)",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3597-rename-restorable", &before_writer),
+        Ok(())
+    );
+    let after_write = [
+        "BEGIN",
+        "INSERT INTO c (id) VALUES (1)",
+        "SAVEPOINT s",
+        "ALTER TABLE a RENAME TO a2",
+        "ALTER TABLE a2 RENAME COLUMN body TO body2",
+        "ROLLBACK TO s",
+        "ROLLBACK TO s",
+        "INSERT INTO c (id) VALUES (2)",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3597-rename-imaged", &after_write),
+        Ok(())
+    );
+    // 取り消さない改名は本物の競合のまま `40001`。
+    let kept = ["BEGIN", "ALTER TABLE a RENAME TO a2", "COMMIT"];
+    assert_eq!(
+        concurrent_reader_outcome("sql3597-rename-kept", &kept),
+        Err("40001")
+    );
+}
+
+/// Issue #3622・#3597: 取り消した `RENAME` が変更ログの記録へ過剰・過少に残らない。変更ログのオラクルを強制した設定
+/// （`FANDHE_CHANGE_LOG_ORACLE=1`）では、COMMIT の記録を実差分と突き合わせるため、取り消した改名の表イベントが残って
+/// 記録がずれれば panic で落ちる。最終状態（表名・行・別表の書き込み）も固定する。
+#[test]
+fn rolled_back_rename_commits_with_the_original_table_and_rows() {
+    for write_first in [false, true] {
+        let (core, _guard) = new_core(if write_first {
+            "sql3597-rename-log-imaged"
+        } else {
+            "sql3597-rename-log-restorable"
+        });
+        let mut s = ddl_session();
+        for sql in [CREATE_A, CREATE_C] {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .expect("create");
+        }
+        for id in 1..=3 {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, &ins("a", id))
+                .expect("seed");
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut s, &mut txn);
+        if write_first {
+            tx_ok(&core, &mut s, &mut txn, "INSERT INTO c (id) VALUES (1)");
+        }
+        tx_ok(&core, &mut s, &mut txn, "SAVEPOINT s");
+        tx_ok(&core, &mut s, &mut txn, "ALTER TABLE a RENAME TO a2");
+        tx_ok(&core, &mut s, &mut txn, "ALTER TABLE a2 RENAME TO a3");
+        tx_ok(&core, &mut s, &mut txn, "ROLLBACK TO s");
+        tx_ok(&core, &mut s, &mut txn, "INSERT INTO c (id) VALUES (2)");
+        tx_ok(&core, &mut s, &mut txn, "COMMIT");
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+        assert_eq!(read_rows(&core, "alice", "SELECT id FROM a"), Ok(3));
+        for gone in ["a2", "a3"] {
+            assert_eq!(
+                read_rows(&core, "alice", &format!("SELECT id FROM {gone}")),
+                Err("42P01")
+            );
+        }
+        let expected_c = if write_first { 2 } else { 1 };
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT id FROM c"),
+            Ok(expected_c)
+        );
+    }
+}
