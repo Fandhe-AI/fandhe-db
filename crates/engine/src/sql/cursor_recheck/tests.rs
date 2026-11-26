@@ -2016,19 +2016,16 @@ fn view_body_candidates_do_not_reject_the_declaration() {
     }
 }
 
-/// ビュー本文の別名の後ろの句（`ON`）を、参照先の候補と誤認して宣言を拒否しない（別名 `only` は、字句走査が参照先の導入語
-/// として扱う語と同じ綴り）。SQL の `CREATE VIEW` で実際に作成した本文を対象にし、作成の成功を必須にする。
-#[test]
-fn view_alias_followed_by_clause_does_not_reject_the_declaration() {
-    use crate::core::EngineCore;
-    use crate::kernel::CpuScalarProvider;
+/// 表 `t`・`t2`（どちらも `embedding`・`k` 列）を持つ `EngineCore` と、終了時に消す一時ファイル。SQL の `CREATE VIEW` で
+/// 実際に作成できる本文を使うテストの土台。
+fn core_with_tables(tag: &str) -> (crate::core::EngineCore, RemoveOnDrop) {
     let path = std::env::temp_dir().join(format!(
-        "cursor-recheck-view-alias-{}-{:?}.redb",
+        "cursor-recheck-{tag}-{}-{:?}.redb",
         std::process::id(),
         std::thread::current().id()
     ));
     let _ = std::fs::remove_file(&path);
-    let _cleanup = RemoveOnDrop(path.clone());
+    let cleanup = RemoveOnDrop(path.clone());
     let storage = Storage::open(&path).expect("open storage");
     for name in ["t", "t2"] {
         storage
@@ -2041,54 +2038,78 @@ fn view_alias_followed_by_clause_does_not_reject_the_declaration() {
             ))
             .expect("create table");
     }
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let core =
+        crate::core::EngineCore::from_storage(storage, Box::new(crate::kernel::CpuScalarProvider));
+    (core, cleanup)
+}
+
+/// SQL の `CREATE VIEW` を管理者のセッションで実行する（作成の成功を必須にする）。
+fn create_view_sql(core: &crate::core::EngineCore, sql: &str) {
     let mut ddl = SessionState::default();
     ddl.allow_ddl();
-    let ctx = test_ctx();
-    // 先頭は作成できる対照（別名が通常の綴り）。以降は別名が `only` の綴り。
-    let bodies = [
-        (
-            "vk",
-            "SELECT d.k AS kk FROM t d JOIN t2 o ON d.k = o.k LIMIT 100",
-        ),
-        (
-            "vj",
-            "SELECT d.k AS kk FROM t d JOIN t2 AS \"only\" ON d.k = d.k LIMIT 100",
-        ),
-        (
-            "vw",
-            "SELECT d.k AS kk FROM t AS \"only\" d WHERE d.k = d.k LIMIT 100",
-        ),
-    ];
-    let mut created = 0;
-    for (name, body) in bodies {
-        let sql = format!("CREATE VIEW {name} AS {body}");
-        match core.execute_sql_in_session(&ctx, &mut ddl, &sql) {
-            Err(e) if name == "vk" => {
-                panic!("control view must be creatable: {} {e}", e.wire_code())
-            }
-            Err(e) => {
-                eprintln!("view {name} not creatable: {} {e}", e.wire_code());
-                continue;
-            }
-            Ok(_) => created += 1,
-        }
-        let storage = core.storage_for_test();
-        grant(storage, TENANT, name, PRIV_SELECT);
-        let r = capture_premise_in_txn(
-            &begin_read(storage),
-            &test_ctx(),
-            &session(),
+    core.execute_sql_in_session(&test_ctx(), &mut ddl, sql)
+        .unwrap_or_else(|e| panic!("view must be creatable: {} {e}: {sql}", e.wire_code()));
+}
+
+/// 名前 `name` のビューを起点にした宣言（`capture_premise_in_txn`）の結果。
+fn declare_view(
+    core: &crate::core::EngineCore,
+    name: &str,
+) -> Result<HeldCursorPremise, SqlSurfaceError> {
+    let storage = core.storage_for_test();
+    grant(storage, TENANT, name, PRIV_SELECT);
+    capture_premise_in_txn(
+        &begin_read(storage),
+        &test_ctx(),
+        &session(),
+        vec![name.to_string()],
+        GateRecord::from_parts(
+            Want::all(name, PRIV_SELECT),
+            Vec::new(),
             vec![name.to_string()],
-            GateRecord::from_parts(
-                Want::all(name, PRIV_SELECT),
-                Vec::new(),
-                vec![name.to_string()],
-            ),
-        );
+        ),
+    )
+}
+
+/// ビュー本文の別名の後ろの句（`ON`）を、参照先の候補と誤認して宣言を拒否しない（別名 `only` は、字句走査が参照先の導入語
+/// として扱う語と同じ綴り）。別名が `only` のビュー `vj` を SQL の `CREATE VIEW` で作成することと、その宣言（前提の取得）が
+/// 成功することの両方を必須にする。対照 `vk`（通常の別名）も同じ。
+#[test]
+fn view_alias_followed_by_clause_does_not_reject_the_declaration() {
+    let (core, _cleanup) = core_with_tables("view-alias-clause");
+    create_view_sql(
+        &core,
+        "CREATE VIEW vk AS SELECT d.k AS kk FROM t d JOIN t2 o ON d.k = o.k LIMIT 100",
+    );
+    create_view_sql(
+        &core,
+        "CREATE VIEW vj AS SELECT d.k AS kk FROM t d JOIN t2 AS \"only\" ON d.k = d.k LIMIT 100",
+    );
+    for name in ["vk", "vj"] {
+        let r = declare_view(&core, name);
         assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
     }
-    assert!(created >= 1);
+}
+
+/// #3593 の閉包が拒否する形（LATERAL の保留・集計 `FILTER` 内の受理されない副問い合わせ）は、`CREATE VIEW` で作成できるが、
+/// `WITH HOLD` の宣言は固定の `0A000` で拒否される（受け皿は #3641）。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn lateral_and_unsupported_filter_views_are_rejected_at_declaration_with_0a000() {
+    let (core, _cleanup) = core_with_tables("held-0a000");
+    create_view_sql(
+        &core,
+        "CREATE VIEW vl AS SELECT d.k AS dk, x2.k AS xk FROM t d, LATERAL (SELECT k FROM t2 x WHERE x.k = d.k ORDER BY k LIMIT 2) x2 LIMIT 100",
+    );
+    create_view_sql(
+        &core,
+        "CREATE VIEW vf AS SELECT count(*) FILTER (WHERE k IN (SELECT k FROM (SELECT k FROM t2) d)) AS c FROM t",
+    );
+    for name in ["vl", "vf"] {
+        let err = declare_view(&core, name).expect_err("must be rejected");
+        assert_eq!(err.wire_code(), "0A000", "{name}: {err:?}");
+    }
 }
 
 /// テスト終了時に一時ファイルを消す。
