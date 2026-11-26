@@ -1988,8 +1988,9 @@ fn caller_check_runs_before_opening_the_read_source() {
 }
 
 /// 作成できるビューの形（`IS DISTINCT FROM`）の本文由来の名前候補が、`Missing` として宣言を誤拒否しない。
-/// 作成の成功を必須にする（失敗したまま通らない）。CTE・表関数・`EXTRACT` の本文は `create_view` の形の制約で作成できず、字句収集器の
-/// 側（#3593 が閉包を構造検証の依存先へ置き換える）の対象になる。
+/// 作成の成功を必須にする（失敗したまま通らない）。CTE・表関数・`EXTRACT` の本文は `create_view` の形の制約で作成できず、閉包の依存先の
+/// 取得側（#3593 が構造検証つきの抽出に置き換え済み）の対象で、別名の後ろの句は下の `view_alias_followed_by_clause_…` が SQL の
+/// `CREATE VIEW` で作った本文で固定する。
 #[test]
 fn view_body_candidates_do_not_reject_the_declaration() {
     let f = fixture("view-body-candidates");
@@ -2012,5 +2013,89 @@ fn view_body_candidates_do_not_reject_the_declaration() {
             ),
         );
         assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
+    }
+}
+
+/// ビュー本文の別名の後ろの句（`ON`）を、参照先の候補と誤認して宣言を拒否しない（別名 `only` は、字句走査が参照先の導入語
+/// として扱う語と同じ綴り）。SQL の `CREATE VIEW` で実際に作成した本文を対象にし、作成の成功を必須にする。
+#[test]
+fn view_alias_followed_by_clause_does_not_reject_the_declaration() {
+    use crate::core::EngineCore;
+    use crate::kernel::CpuScalarProvider;
+    let path = std::env::temp_dir().join(format!(
+        "cursor-recheck-view-alias-{}-{:?}.redb",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _cleanup = RemoveOnDrop(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    for name in ["t", "t2"] {
+        storage
+            .create_table(&TableSchema::new(
+                name,
+                vec![
+                    ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                    ColumnDef::new("k", ColumnType::Text, true),
+                ],
+            ))
+            .expect("create table");
+    }
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut ddl = SessionState::default();
+    ddl.allow_ddl();
+    let ctx = test_ctx();
+    // 先頭は作成できる対照（別名が通常の綴り）。以降は別名が `only` の綴り。
+    let bodies = [
+        (
+            "vk",
+            "SELECT d.k AS kk FROM t d JOIN t2 o ON d.k = o.k LIMIT 100",
+        ),
+        (
+            "vj",
+            "SELECT d.k AS kk FROM t d JOIN t2 AS \"only\" ON d.k = d.k LIMIT 100",
+        ),
+        (
+            "vw",
+            "SELECT d.k AS kk FROM t AS \"only\" d WHERE d.k = d.k LIMIT 100",
+        ),
+    ];
+    let mut created = 0;
+    for (name, body) in bodies {
+        let sql = format!("CREATE VIEW {name} AS {body}");
+        match core.execute_sql_in_session(&ctx, &mut ddl, &sql) {
+            Err(e) if name == "vk" => {
+                panic!("control view must be creatable: {} {e}", e.wire_code())
+            }
+            Err(e) => {
+                eprintln!("view {name} not creatable: {} {e}", e.wire_code());
+                continue;
+            }
+            Ok(_) => created += 1,
+        }
+        let storage = core.storage_for_test();
+        grant(storage, TENANT, name, PRIV_SELECT);
+        let r = capture_premise_in_txn(
+            &begin_read(storage),
+            &test_ctx(),
+            &session(),
+            vec![name.to_string()],
+            GateRecord::from_parts(
+                Want::all(name, PRIV_SELECT),
+                Vec::new(),
+                vec![name.to_string()],
+            ),
+        );
+        assert!(r.is_ok(), "declaration rejected for {name}: {r:?}");
+    }
+    assert!(created >= 1);
+}
+
+/// テスト終了時に一時ファイルを消す。
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
