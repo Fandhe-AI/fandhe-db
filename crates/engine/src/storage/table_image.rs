@@ -65,6 +65,11 @@ pub(crate) struct Meter {
     remaining: usize,
     deadline: Option<Instant>,
     ticks: u32,
+    /// これまでに計上した（`charge` した）バイト数。
+    used: usize,
+    /// 軟らかい打ち切りの条件 `(バイト, 行数)`: 計上したバイト数が前者を超え、かつ走査した行数が後者を超えたら
+    /// `tick` が `false` を返す（変更ログの全行記録の試行が、採られないと分かった時点で読むのをやめるため）。
+    soft: Option<(usize, usize)>,
 }
 
 impl Meter {
@@ -74,12 +79,24 @@ impl Meter {
             remaining: limit,
             deadline,
             ticks: 0,
+            used: 0,
+            soft: None,
         }
     }
 
-    /// 残りのバイト数（試行用の複製の消費量を求めるために使う）。
-    pub(crate) fn remaining(&self) -> usize {
-        self.remaining
+    /// 軟らかい打ち切りの条件を設定する（[`Meter`] の `soft` を参照）。
+    /// `bytes`・`rows` は設定時点からの増分（計器は表をまたいで累計するため、基準位置を足して保持する）。
+    pub(crate) fn set_soft_cap(&mut self, bytes: usize, rows: usize) {
+        let base_rows = usize::try_from(self.ticks).unwrap_or(usize::MAX);
+        self.soft = Some((
+            self.used.saturating_add(bytes),
+            base_rows.saturating_add(rows),
+        ));
+    }
+
+    /// 軟らかい打ち切りの条件を外す。
+    pub(crate) fn clear_soft_cap(&mut self) {
+        self.soft = None;
     }
 
     /// `n` バイトを計上する。上限超過なら `false`。
@@ -87,6 +104,7 @@ impl Meter {
         match self.remaining.checked_sub(n) {
             Some(r) => {
                 self.remaining = r;
+                self.used = self.used.saturating_add(n);
                 true
             }
             None => false,
@@ -96,6 +114,11 @@ impl Meter {
     /// 1 行走査したことを数え、期限を超えていたら `false`（一定行数ごとにだけ時計を見る）。
     fn tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
+        if let Some((bytes, rows)) = self.soft {
+            if self.used > bytes && usize::try_from(self.ticks).is_ok_and(|t| t > rows) {
+                return false;
+            }
+        }
         if !self.ticks.is_multiple_of(256) {
             return true;
         }
@@ -909,6 +932,38 @@ pub(crate) fn drop_table_named(writer: &WriteTransaction, name: &str) -> Result<
 /// [`SHAPES`] の件数。レコードの shape 番号の上限検証に使う。
 pub(crate) fn shapes_len() -> usize {
     SHAPES.len()
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    /// 軟らかい打ち切り: 計上したバイトが `bytes` を超え、かつ走査した行数が `rows` を超えたときだけ `tick` が `false`
+    /// になる（片方だけの超過では続ける）。基準位置は設定時点からの増分。
+    #[test]
+    fn soft_cap_stops_only_when_both_bytes_and_rows_are_exceeded() {
+        let mut m = Meter::new(1000, None);
+        assert!(m.tick() && m.charge(5)); // 設定前の消費は基準位置に含まれる。
+        m.set_soft_cap(10, 2);
+        for _ in 0..2 {
+            assert!(m.tick());
+            assert!(m.charge(1)); // バイトは超えない。
+        }
+        assert!(m.tick()); // 行は超えたがバイトは超えていない。
+        assert!(m.charge(20)); // バイトを超えた。
+        assert!(!m.tick()); // 行も超えている。
+        m.clear_soft_cap();
+        assert!(m.tick());
+    }
+
+    /// バイトだけ超えて行が少ないうちは続ける。
+    #[test]
+    fn soft_cap_continues_while_rows_are_within() {
+        let mut m = Meter::new(1000, None);
+        m.set_soft_cap(5, 10);
+        assert!(m.tick() && m.charge(50));
+        assert!(m.tick());
+    }
 }
 
 #[cfg(test)]

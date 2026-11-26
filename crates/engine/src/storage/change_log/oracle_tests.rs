@@ -790,7 +790,20 @@ fn run_scenario(
     setup: &[&str],
     steps: &[String],
 ) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
-    // 準備（表の作成・行の投入）は要素数の上限なしで行い、同じファイルを要素数の上限つきで開き直して手順を流す。
+    run_scenario_with(label, max_elements, 8 * 1024, seed_rows, setup, steps)
+}
+
+/// [`run_scenario`] にペイロード上限 `max_payload` を指定する版。成功したときは、記録を基底（準備が済んだ時点の
+/// 全表の内容）へ実際に適用した結果が最終状態と一致することを、`base_point`・`finish_from`（記録の再生）で照合する。
+fn run_scenario_with(
+    label: &str,
+    max_elements: usize,
+    max_payload: usize,
+    seed_rows: u64,
+    setup: &[&str],
+    steps: &[String],
+) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
+    // 準備（表の作成・行の投入）は上限を緩めて行い、同じファイルを上限つきで開き直して手順を流す。
     let (core, mut session, guard) = payload_cap_fixture(label);
     seed_small(&core, &mut session, seed_rows);
     for sql in setup {
@@ -801,19 +814,34 @@ fn run_scenario(
     let mut storage = Storage::open(&guard.0).expect("reopen with limits");
     storage
         .enable_change_log_with(super::CaptureLimits {
-            max_payload_bytes: 8 * 1024,
+            max_payload_bytes: max_payload,
             max_record_elements: max_elements,
             ..super::CaptureLimits::default()
         })
         .expect("enable with limits");
+    let (base, base_lsn) = base_point(&storage);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
     let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
     let failure = txn_first_failure(&core, &mut session, &refs);
     drop(core);
-    let storage = Storage::open(&guard.0).expect("reopen");
-    let record = failure
-        .is_none()
-        .then(|| records(&storage).pop().expect("record"));
+    let record = if failure.is_none() {
+        let storage = Storage::open(&guard.0).expect("reopen");
+        let rec = records(&storage).pop().expect("record");
+        drop(storage);
+        let scenario = Scenario {
+            path: guard.0.clone(),
+            _guard: guard,
+            start: base.clone(),
+            start_gen: base_lsn,
+        };
+        assert!(
+            finish_from(scenario, base, base_lsn) >= 1,
+            "the record is replayed onto the base and matches the final state"
+        );
+        Some(rec)
+    } else {
+        None
+    };
     (failure, record)
 }
 
@@ -889,12 +917,11 @@ const NK_SETUP: &[&str] = &[
     "INSERT INTO nk (id, n) VALUES (0, 0), (1, 1), (2, 2)",
 ];
 
-/// 要素数上限の経路 2: 全行記録が 1 つ超える上限でも、Keys 記録が要素数で収まるなら Keys 記録を採って COMMIT が通る
-/// （全行記録の要素数は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数。2 + 行の数と数えると収まると誤判定し、
-/// 組み立て後の検査で拒否される）。余裕のある上限では、Keys 記録が全行記録より大きい（基底の削除キーの remove を含む）
-/// ため全行記録が選ばれる。
+/// 要素数上限の経路 2: 取り消した表の Keys 記録（行 2 件の upsert と 1 件の remove）は、全行記録より要素数が 1 少なく、
+/// 符号化後も小さいので、余裕のある上限でも Keys 記録が選ばれる。COMMIT が通る最小の要素数の上限でも Keys 記録で通る
+/// （全行記録の要素数は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数）。記録の再生は照合される。
 #[test]
-fn keys_record_is_chosen_when_the_full_record_is_one_element_over_the_limit() {
+fn keys_record_is_chosen_at_the_minimal_element_limit() {
     let steps = drop_rollback_steps(
         "nk",
         &[
@@ -905,19 +932,15 @@ fn keys_record_is_chosen_when_the_full_record_is_one_element_over_the_limit() {
     let unlimited = super::CaptureLimits::default().max_record_elements;
     let (failure, rec) = run_scenario("oracle-elem-keys-probe", unlimited, 0, NK_SETUP, &steps);
     assert_eq!(failure, None);
-    let rec = rec.expect("record");
-    assert!(
-        is_full_record(&rec, "nk"),
-        "keys has a remove, so full is smaller"
-    );
-    let full_total = super::element_count(&rec.body).expect("count");
-    // Keys 記録の要素数は全行記録より 1 少ない（行 2 件 + remove 1 件 + 1 に対し 行 2 件 + 3）。
-    let (failure, rec) = run_scenario("oracle-elem-keys-fit", full_total - 1, 0, NK_SETUP, &steps);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+    let minimal = first_true(1, 256, |limit| {
+        run_scenario("oracle-elem-keys-min", limit, 0, NK_SETUP, &steps)
+            .0
+            .is_none()
+    });
+    let (failure, rec) = run_scenario("oracle-elem-keys-fit", minimal, 0, NK_SETUP, &steps);
     assert_eq!(failure, None);
-    assert!(
-        !is_full_record(&rec.expect("record"), "nk"),
-        "the keys record must be chosen"
-    );
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
 }
 
 /// Keys 記録が全行記録以下（バイト・要素数とも）なら Keys 記録を採る: savepoint 前に一部の行だけ更新した場合。
@@ -933,6 +956,144 @@ fn keys_record_is_chosen_when_it_is_not_larger_than_the_full_record() {
     );
     assert_eq!(failure, None);
     assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// `lo..=hi` で `pred` が最初に真になる値（`pred` は単調: 偽…偽 真…真。`hi` で真であること）を二分探索で求める。
+fn first_true(lo: usize, hi: usize, pred: impl Fn(usize) -> bool) -> usize {
+    assert!(pred(hi), "the predicate holds at the upper bound");
+    let (mut lo, mut hi) = (lo, hi);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// 符号化後のペイロード上限（#3639 の P1）: 取り消した表の Keys 記録と全行記録の選択は、`Meter` の生バイトではなく
+/// 符号化後の大きさ（長さ・表名・shape・件数を含む）で行う。savepoint 前に 1 行を更新し別の 1 行を削除した表は、
+/// 生バイトでは Keys 記録（削除キー分）が大きいが、符号化後は全行記録（`dropped`・`created` の表名分）が大きい。
+/// COMMIT が通る最小のペイロード上限では、符号化後に小さい Keys 記録が選ばれる（生バイトで選ぶと全行記録を選んで
+/// 符号化時に超過し、より大きな上限まで拒否される）。記録の再生は `run_scenario_with` が照合する。
+#[test]
+fn smaller_encoded_keys_record_is_chosen_at_the_minimal_payload_limit() {
+    let setup = [
+        "CREATE TABLE nk (id BIGINT, n INTEGER)",
+        "INSERT INTO nk (id, n) VALUES (0, 0), (1, 1)",
+    ];
+    let steps = drop_rollback_steps(
+        "nk",
+        &[
+            "UPDATE nk SET n = 99 WHERE id = 0",
+            "DELETE FROM nk WHERE id = 1",
+        ],
+    );
+    let elems = super::CaptureLimits::default().max_record_elements;
+    let ok = |limit: usize| {
+        run_scenario_with("oracle-enc-keys-probe", elems, limit, 0, &setup, &steps)
+            .0
+            .is_none()
+    };
+    let minimal = first_true(64, 8 * 1024, ok);
+    let (failure, rec) = run_scenario_with("oracle-enc-keys", elems, minimal, 0, &setup, &steps);
+    assert_eq!(failure, None);
+    assert!(
+        !is_full_record(&rec.expect("record"), "nk"),
+        "the keys record is smaller once encoded"
+    );
+}
+
+/// 符号化後のペイロード上限（#3639 の P1・もう一方）: savepoint 前に多数の短いキーを削除し、長い値の行が少数残る表は、
+/// Keys 記録が要素数では多く、符号化後は全行記録より小さい。余裕のある上限では要素数の少ない全行記録が選ばれ、
+/// 全行記録の符号化後の大きさより 1 小さい上限では、収まる Keys 記録が選ばれて COMMIT が通る（生バイトが収まる
+/// 全行記録を要素数で選ぶと、符号化時に超過して `54000` になる）。
+#[test]
+fn keys_record_is_chosen_one_byte_below_the_encoded_full_record() {
+    let mut setup: Vec<String> = vec!["CREATE TABLE nk (id BIGINT, body TEXT)".to_string()];
+    let long = "y".repeat(300);
+    let values: Vec<String> = (100..105).map(|i| format!("({i}, '{long}')")).collect();
+    setup.push(format!(
+        "INSERT INTO nk (id, body) VALUES {}",
+        values.join(", ")
+    ));
+    let short: Vec<String> = (0..20).map(|i| format!("({i}, 'x')")).collect();
+    setup.push(format!(
+        "INSERT INTO nk (id, body) VALUES {}",
+        short.join(", ")
+    ));
+    let setup_refs: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let steps = drop_rollback_steps("nk", &["DELETE FROM nk WHERE id < 20"]);
+    let elems = super::CaptureLimits::default().max_record_elements;
+    let is_full_at = |limit: usize| {
+        let (failure, rec) = run_scenario_with(
+            "oracle-enc-full-probe",
+            elems,
+            limit,
+            0,
+            &setup_refs,
+            &steps,
+        );
+        failure.is_none() && rec.is_some_and(|r| is_full_record(&r, "nk"))
+    };
+    let full_enc = first_true(64, 8 * 1024, is_full_at);
+    let (failure, rec) = run_scenario_with(
+        "oracle-enc-full-below",
+        elems,
+        full_enc - 1,
+        0,
+        &setup_refs,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// 取り消した表名の保持にも `max_events` の上限がある（#3639）: 異なる表の DROP と `ROLLBACK TO` を繰り返して名前の数が
+/// 上限を超えると、その Tx の COMMIT は拒否される（overflow と同じ扱い。fail-closed）。上限ちょうどは通る。
+#[test]
+fn rolled_back_table_names_are_bounded_by_the_event_limit() {
+    const TWO_DROPS: [&str; 5] = [
+        "BEGIN",
+        "INSERT INTO small (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+        "DROP TABLE y",
+        "COMMIT",
+    ];
+    let boundary = (1..=32)
+        .find(|&m| {
+            let (core, mut session, _g) = event_limit_fixture("oracle-names-probe", m);
+            txn_first_failure(&core, &mut session, &TWO_DROPS).is_none()
+        })
+        .expect("a limit that fits two drops");
+    let rounds = |tables: &[&str]| -> Vec<String> {
+        let mut steps = vec![
+            "BEGIN".to_string(),
+            "INSERT INTO small (id, n) VALUES (1, 1)".to_string(),
+            "SAVEPOINT s".to_string(),
+        ];
+        for t in tables {
+            steps.push(format!("DROP TABLE {t}"));
+            steps.push("ROLLBACK TO s".to_string());
+        }
+        steps.push("COMMIT".to_string());
+        steps
+    };
+    let run = |label: &str, tables: &[&str]| {
+        let (core, mut session, _g) = event_limit_fixture(label, boundary);
+        let steps = rounds(tables);
+        let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+        txn_first_failure(&core, &mut session, &refs)
+    };
+    // 名前の数が上限ちょうど（DROP 2 件分）なら通る。
+    assert_eq!(run("oracle-names-exact", &["x", "y"]), None);
+    // 上限を超える（3 件目の取り消しで超える）と COMMIT が拒否される。
+    assert_eq!(
+        run("oracle-names-over", &["x", "y", "z"]),
+        Some(("COMMIT".to_string(), "54000"))
+    );
 }
 
 /// 両方の表現（Keys 記録・全行記録）が上限を超える Tx は、これまでどおり COMMIT が `54000` で拒否される。
