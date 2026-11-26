@@ -1863,6 +1863,8 @@ fn held_cursor_closure_rejects_lateral_deferred_bodies_with_a_fixed_error() {
 }
 
 /// 固定エラーの wire_code への写し（`table_lookup_error` と同じ前例）は 0A000 で、文言に識別子・本文を含めない。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
 #[test]
 fn held_cursor_lateral_error_maps_to_feature_not_supported() {
     let e = crate::catalog::table_lookup_error(held_cursor_unsupported_lateral_definition());
