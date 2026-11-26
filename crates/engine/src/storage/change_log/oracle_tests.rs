@@ -781,28 +781,158 @@ fn seed_small(core: &EngineCore, session: &mut SessionState, rows: u64) {
     }
 }
 
+/// `steps` を変更ログ有効な fixture（`small` に `seed_rows` 行・ペイロード上限 8 KiB・要素数上限 `max_elements`）で
+/// 1 つの明示 Tx として流す。失敗した文と wire_code（成功なら `None`）と、成功時の最後のレコードを返す。
+fn run_scenario(
+    label: &str,
+    max_elements: usize,
+    seed_rows: u64,
+    setup: &[&str],
+    steps: &[String],
+) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
+    // 準備（表の作成・行の投入）は要素数の上限なしで行い、同じファイルを要素数の上限つきで開き直して手順を流す。
+    let (core, mut session, guard) = payload_cap_fixture(label);
+    seed_small(&core, &mut session, seed_rows);
+    for sql in setup {
+        core.execute_sql_in_session(&ctx("tenant-a"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+    drop(core);
+    let mut storage = Storage::open(&guard.0).expect("reopen with limits");
+    storage
+        .enable_change_log_with(super::CaptureLimits {
+            max_payload_bytes: 8 * 1024,
+            max_record_elements: max_elements,
+            ..super::CaptureLimits::default()
+        })
+        .expect("enable with limits");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let failure = txn_first_failure(&core, &mut session, &refs);
+    drop(core);
+    let storage = Storage::open(&guard.0).expect("reopen");
+    let record = failure
+        .is_none()
+        .then(|| records(&storage).pop().expect("record"));
+    (failure, record)
+}
+
+/// 表 `small` を DROP して `ROLLBACK TO` し、別表（`big`）へ書いて COMMIT する手順。`before` は savepoint 前の文。
+fn drop_rollback_steps(table: &str, before: &[&str]) -> Vec<String> {
+    let mut steps: Vec<String> = vec!["BEGIN".into()];
+    steps.extend(before.iter().map(|s| (*s).to_string()));
+    steps.extend([
+        "SAVEPOINT s".to_string(),
+        format!("DROP TABLE {table}"),
+        "ROLLBACK TO s".to_string(),
+        "INSERT INTO big (id, body) VALUES (2001, 'b')".to_string(),
+        "COMMIT".to_string(),
+    ]);
+    steps
+}
+
+/// レコードが行ストア `user_rows/<table>` を全行記録（`dropped` と `created` に載る表の置換）にしているか。
+fn is_full_record(rec: &ChangeRecord, table: &str) -> bool {
+    let n = format!("user_rows/{table}");
+    let dropped = rec.body.dropped.contains(&n);
+    let created = rec.body.created.iter().any(|(c, _)| *c == n);
+    assert_eq!(dropped, created, "dropped and created agree");
+    dropped
+}
+
 /// #3639 の P1（型ごと）: 表を DROP して `ROLLBACK TO` した表は、main では全行記録（表の置換）だった。Keys 記録が
 /// 上限に収まらないとき（savepoint 前の大量 DELETE の基底キーが `removes` になる）は、同じ表を全行記録でも評価して
-/// 収まる方を採る。全行 DELETE 後と、大半を DELETE して少数が残る場合。記録と再生の一致はオラクルで確認する。
+/// 収まる方を採る。全行 DELETE 後と、大半を DELETE して少数が残る場合。全行記録が選ばれたこと
+/// （`dropped`・`created` に載る）と、記録と再生の一致（オラクル）を確認する。
 #[test]
 fn rolled_back_drop_after_bulk_delete_falls_back_to_the_full_table_record() {
     for keep in [0u64, 10] {
-        let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-bulk-delete");
-        seed_small(&core, &mut session, 600);
-        run_txn_steps(
-            &core,
-            &mut session,
-            &[
-                "BEGIN",
-                &format!("DELETE FROM small WHERE id >= {keep}"),
-                "SAVEPOINT s",
-                "DROP TABLE small",
-                "ROLLBACK TO s",
-                "INSERT INTO big (id, body) VALUES (2001, 'b')",
-                "COMMIT",
-            ],
+        let steps =
+            drop_rollback_steps("small", &[&format!("DELETE FROM small WHERE id >= {keep}")]);
+        let (failure, rec) = run_scenario(
+            "oracle-rollback-to-bulk-delete",
+            super::CaptureLimits::default().max_record_elements,
+            600,
+            &[],
+            &steps,
+        );
+        assert_eq!(failure, None);
+        assert!(
+            is_full_record(&rec.expect("record"), "small"),
+            "keep={keep}"
         );
     }
+}
+
+/// 要素数上限（`max_record_elements`）の経路 1: 全行記録がちょうど残りに収まる上限では全行記録で通り、1 つ少ない
+/// 上限では収まらず（Keys 記録も収まらない）COMMIT が `54000` で拒否される。全行記録の要素数は
+/// `dropped` 1・`created` 1・`tables` 1 と行の数（`element_count` と同じ）。
+#[test]
+fn full_table_record_is_chosen_at_the_exact_element_limit_and_refused_one_below() {
+    let steps = drop_rollback_steps("small", &["DELETE FROM small"]);
+    let unlimited = super::CaptureLimits::default().max_record_elements;
+    let (failure, rec) = run_scenario("oracle-elem-full-probe", unlimited, 600, &[], &steps);
+    assert_eq!(failure, None);
+    let rec = rec.expect("record");
+    assert!(is_full_record(&rec, "small"));
+    let total = super::element_count(&rec.body).expect("count");
+    let (failure, rec) = run_scenario("oracle-elem-full-exact", total, 600, &[], &steps);
+    assert_eq!(failure, None);
+    assert!(is_full_record(&rec.expect("record"), "small"));
+    let (failure, _) = run_scenario("oracle-elem-full-below", total - 1, 600, &[], &steps);
+    assert_eq!(failure, Some(("COMMIT".to_string(), "54000")));
+}
+
+/// 主キー・UNIQUE を持たない表 `nk`（3 行）。一意索引の物理表が付随せず、行ストアだけで要素数を数えられる。
+const NK_SETUP: &[&str] = &[
+    "CREATE TABLE nk (id BIGINT, n INTEGER)",
+    "INSERT INTO nk (id, n) VALUES (0, 0), (1, 1), (2, 2)",
+];
+
+/// 要素数上限の経路 2: 全行記録が 1 つ超える上限でも、Keys 記録が要素数で収まるなら Keys 記録を採って COMMIT が通る
+/// （全行記録の要素数は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数。2 + 行の数と数えると収まると誤判定し、
+/// 組み立て後の検査で拒否される）。余裕のある上限では、Keys 記録が全行記録より大きい（基底の削除キーの remove を含む）
+/// ため全行記録が選ばれる。
+#[test]
+fn keys_record_is_chosen_when_the_full_record_is_one_element_over_the_limit() {
+    let steps = drop_rollback_steps(
+        "nk",
+        &[
+            "UPDATE nk SET n = 99 WHERE id < 2",
+            "DELETE FROM nk WHERE id = 2",
+        ],
+    );
+    let unlimited = super::CaptureLimits::default().max_record_elements;
+    let (failure, rec) = run_scenario("oracle-elem-keys-probe", unlimited, 0, NK_SETUP, &steps);
+    assert_eq!(failure, None);
+    let rec = rec.expect("record");
+    assert!(
+        is_full_record(&rec, "nk"),
+        "keys has a remove, so full is smaller"
+    );
+    let full_total = super::element_count(&rec.body).expect("count");
+    // Keys 記録の要素数は全行記録より 1 少ない（行 2 件 + remove 1 件 + 1 に対し 行 2 件 + 3）。
+    let (failure, rec) = run_scenario("oracle-elem-keys-fit", full_total - 1, 0, NK_SETUP, &steps);
+    assert_eq!(failure, None);
+    assert!(
+        !is_full_record(&rec.expect("record"), "nk"),
+        "the keys record must be chosen"
+    );
+}
+
+/// Keys 記録が全行記録以下（バイト・要素数とも）なら Keys 記録を採る: savepoint 前に一部の行だけ更新した場合。
+#[test]
+fn keys_record_is_chosen_when_it_is_not_larger_than_the_full_record() {
+    let steps = drop_rollback_steps("nk", &["UPDATE nk SET n = 99 WHERE id < 2"]);
+    let (failure, rec) = run_scenario(
+        "oracle-keys-smaller",
+        super::CaptureLimits::default().max_record_elements,
+        0,
+        NK_SETUP,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
 }
 
 /// 両方の表現（Keys 記録・全行記録）が上限を超える Tx は、これまでどおり COMMIT が `54000` で拒否される。

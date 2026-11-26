@@ -1119,7 +1119,8 @@ impl CaptureSession {
             body.created.push(((*name).to_string(), shape_no(&img)?));
             changes.insert(name, into_change(name, img)?);
         }
-        // 要素数（`element_count` と同じ数え方）の残り。組み立て段で表ごとに判定する。
+        // 要素数（`element_count` と同じ数え方）の累計。Keys 記録は `tables` の 1 + 行の数、全行記録は `dropped` 1・
+        // `created` 1・`tables` 1 の 3 + 行の数。組み立て段で表ごとに判定する。
         let mut elements = body
             .dropped
             .len()
@@ -1131,22 +1132,36 @@ impl CaptureSession {
                 .saturating_add(c.removes.len());
         }
         let max_elements = self.state.limits.max_record_elements;
+        let mut deferred: Vec<(&Box<str>, &BTreeSet<Vec<u8>>)> = Vec::new();
         for (name, keys) in &st.keys {
             // 最終に無い表（削除済み）のキーは読む対象にしない。全行で読む表は上位集合として包含する。
             if !final_names.contains(name.as_ref()) || full.contains(name.as_ref()) {
                 continue;
             }
-            // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
-            let keys_mode = ReadMode::KeysSince(keys, &self.base);
-            if !st.rolled_back.contains(name.as_ref()) {
-                let img = read_image(write_txn, name, keys_mode, &mut meter)?;
-                elements = elements
-                    .saturating_add(1)
-                    .saturating_add(img.upserts.len())
-                    .saturating_add(img.removes.len());
-                changes.insert(name, into_change(name, img)?);
+            // `ROLLBACK TO` が取り消した表イベントの表は、他の表の予算を先に確定してから後段で判定する。
+            if st.rolled_back.contains(name.as_ref()) {
+                deferred.push((name, keys));
                 continue;
             }
+            // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
+            let img = read_image(
+                write_txn,
+                name,
+                ReadMode::KeysSince(keys, &self.base),
+                &mut meter,
+            )?;
+            elements = elements
+                .saturating_add(1)
+                .saturating_add(img.upserts.len())
+                .saturating_add(img.removes.len());
+            changes.insert(name, into_change(name, img)?);
+        }
+        // 取り消した表イベントの表（名前順）。通常の表の消費を引いた残りで、表ごとに表現を選ぶ。複数の表が
+        // あって合計が上限ぎりぎりのときは先の表の選択が後の表の余地を減らし得る（拒否側。main が通る組み合わせは
+        // 各表で main 以下の表現を選ぶので通る）。
+        deferred.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, keys) in deferred {
+            let keys_mode = ReadMode::KeysSince(keys, &self.base);
             // `ROLLBACK TO` が取り消した表イベントの表は、main では全行記録だった。Keys 記録と全行記録（表の
             // 置換。dropped と created に載せる）を同じ残り予算で試し、全行記録が収まるなら Keys 記録が
             // 両方の指標（バイト・要素数）で全行記録以下のときだけ Keys 記録を採る。収まらない方は使わない。
@@ -1161,8 +1176,8 @@ impl CaptureSession {
                     i.upserts
                         .len()
                         .saturating_add(i.removes.len())
-                        .saturating_add(1)
-                        < left
+                        .saturating_add(3)
+                        <= left
                 });
             let use_keys = match (&keys_img, &full_img) {
                 (Some(k), Some(f)) => {
@@ -1176,7 +1191,7 @@ impl CaptureSession {
                             <= f.upserts
                                 .len()
                                 .saturating_add(f.removes.len())
-                                .saturating_add(2)
+                                .saturating_add(3)
                 }
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
@@ -1197,7 +1212,10 @@ impl CaptureSession {
                     return Err(Unrecordable::AfterImage.refuse());
                 };
                 meter = full_meter;
-                elements = elements.saturating_add(2).saturating_add(img.upserts.len());
+                elements = elements
+                    .saturating_add(3)
+                    .saturating_add(img.upserts.len())
+                    .saturating_add(img.removes.len());
                 // 基底に在る表の置換（main が `full` の表に使う表現）。
                 body.dropped.push(name.to_string());
                 body.created.push((name.to_string(), shape_no(&img)?));
