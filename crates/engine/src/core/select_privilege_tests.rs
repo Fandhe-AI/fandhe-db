@@ -1336,3 +1336,33 @@ fn held_cursor_identity_handles_keyword_named_tables_outside_lateral_bodies() {
         }
     }
 }
+
+/// 集計項目の `FILTER (WHERE ...)` 内の副問い合わせだけが読む表も、`WITH HOLD` カーソルの定義の指紋の依存先に入り、その表の
+/// 変更で指紋が変わる（ビュー直接。FILTER つきの集計ビューの上の matview は作成時に拒否される `42601`。直接書いた保存済みの
+/// matview 本文は privilege のテストで固定）。実行時（`resolve_aggregate_item_filters`）は FILTER 内の表を読むが、
+/// 作成・依存記録が使う構造検証の relations は辿らない（共有の経路は変えない）。
+#[test]
+fn held_cursor_identity_follows_tables_read_only_inside_an_aggregate_filter() {
+    let f = fx("selpriv-held-agg-filter");
+    f.admin_run("CREATE TABLE cz (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW v_ex AS SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)) AS c FROM ca");
+    f.admin_run(
+        "CREATE VIEW v_in AS SELECT count(*) FILTER (WHERE n IN (SELECT n FROM cz)) AS c FROM ca",
+    );
+    f.admin_run("CREATE VIEW v_grp AS SELECT n, count(*) FILTER (WHERE n IN (SELECT n FROM cy)) AS c FROM ca GROUP BY n");
+    let closure = |root: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{root}: {e:?}"))
+    };
+    for (root, table) in [("v_ex", "cz"), ("v_in", "cz"), ("v_grp", "cy")] {
+        let before = closure(root);
+        assert!(before.iter().any(|(k, _)| k == table), "{root}: {before:?}");
+        f.admin_run(&format!("ALTER TABLE {table} ADD COLUMN extra_{root} TEXT"));
+        assert_ne!(before, closure(root), "{root}: {table} must be tracked");
+    }
+}

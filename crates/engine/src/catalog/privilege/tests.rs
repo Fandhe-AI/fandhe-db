@@ -1120,12 +1120,13 @@ fn remove_table_entry(s: &Storage, name: &str) {
     .expect("remove entry");
 }
 
-/// 外側に `LIMIT` を持たない非集計の LATERAL JOIN 本文（作成時に拒否される形。作成できる形は末尾に `LIMIT 100`）。
+/// 左側の列を束縛する相関 LATERAL JOIN 本文（外側の `LIMIT` なし。作成できる形は末尾に `LIMIT 100`）。構造検証が LATERAL の保留を
+/// 返すため、`LIMIT` の有無によらず、閉包は固定のエラー（`HELD_CURSOR_LATERAL_DEFINITION_MESSAGE`。`0A000` に写る）で拒否する。
 const LATERAL_BODY: &str = "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t";
 
 /// 閉包が `CorruptSchema` で拒否するのは、依存先の列挙ができない定義（復号・字句解析・構造検証に失敗する本文、
-/// 読めない定義、循環）と、LATERAL 保留の本文のうち実カタログの解決（`Resolved` の分類）に通らないもの（外側の `LIMIT` なし・
-/// 内側の表の欠落）。後者は宣言時には必ず解決できているため、解決不能は定義の変更で、カーソルの失効になる。
+/// 読めない定義、循環）だけ。LATERAL 保留の本文は別の入口で固定のエラー（`Invalid`。`0A000` に写る）になる
+/// （`held_cursor_closure_rejects_lateral_deferred_bodies_with_a_fixed_error`）。
 #[test]
 fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_listed() {
     type Setup = fn(&Storage);
@@ -1269,10 +1270,10 @@ fn bump_t1(s: &Storage) {
         .expect("alter t1");
 }
 
-/// 定義の意味だけが壊れた形（依存先の実在・別名・列数・`CHECK OPTION`・表定義の復号可否・LATERAL の外側 `LIMIT`・
+/// 定義の意味だけが壊れた形（依存先の実在・別名・列数・`CHECK OPTION`・表定義の復号可否・
 /// 一覧と本文の食い違い・種別の二重登録）では、閉包はエラーにせず指紋が取れる。宣言後に格納バイト列を変えれば
 /// 指紋は食い違う（見逃しが出ない理由: 材料が格納バイト列全体で、`Missing` も材料に入る）。意味の妥当性は
-/// 宣言時の SELECT が同じスナップショットで確かめる。
+/// 宣言時の SELECT が同じスナップショットで確かめる。LATERAL の保留の本文はこの表の対象外（固定のエラー）。
 #[test]
 fn held_cursor_closure_takes_a_fingerprint_of_semantically_broken_definitions_and_detects_changes()
 {
@@ -1873,4 +1874,24 @@ fn held_cursor_lateral_error_maps_to_feature_not_supported() {
         matches!(&e, crate::sql::allowlist::SqlSurfaceError::FeatureNotSupported { detail } if detail == HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
         "{e:?}"
     );
+}
+
+/// 直接書いた保存済み定義（ビュー・matview）の集計項目の `FILTER` 内の副問い合わせの表も、閉包の依存先に入り、変更で指紋が変わる。
+#[test]
+fn held_cursor_closure_follows_tables_read_only_inside_stored_aggregate_filters() {
+    let (_g, s) = open("priv-held-agg-filter");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    let body = "SELECT count(*) FILTER (WHERE a IN (SELECT a FROM t2)) AS c FROM t1";
+    put_view(&s, "v", "t1", body);
+    mk_matview_with_body(&s, "mv", &["t1"], body);
+    for root in ["v", "mv"] {
+        let before = held(&s, &[root]).unwrap_or_else(|e| panic!("{root}: {e:?}"));
+        assert!(before.iter().any(|(k, _)| k == "t2"), "{root}: {before:?}");
+    }
+    let before_v = held(&s, &["v"]).expect("v");
+    let before_m = held(&s, &["mv"]).expect("mv");
+    bump_t2(&s);
+    assert_ne!(before_v, held(&s, &["v"]).expect("v"));
+    assert_ne!(before_m, held(&s, &["mv"]).expect("mv"));
 }

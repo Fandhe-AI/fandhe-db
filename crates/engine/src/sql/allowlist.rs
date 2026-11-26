@@ -20830,7 +20830,7 @@ pub(crate) fn validate_create_view_tokens(
     // 末尾の `WITH [CASCADED | LOCAL] CHECK OPTION`（Issue #1673）を本文から剥がす。
     let (body_tokens, check_option) = split_view_check_option(rest_tokens);
     let (relations, body_sql, buffered) =
-        validate_view_body_for_storage(body_tokens, &column_aliases, true, true)?;
+        validate_view_body_for_storage(body_tokens, &column_aliases, true)?;
     // 評価後射影形（LIMIT・集計・JOIN 等）の本文は自動更新できないため、CHECK OPTION は宣言できない
     // （構文段の拒否の後に判定する。カタログは照会しない）。
     if buffered && check_option != crate::catalog::ViewCheckOption::None {
@@ -20897,14 +20897,12 @@ type MatviewHead<'a> = (String, bool, Vec<String>, &'a [Token]);
 
 /// ビュー本文（`CREATE VIEW`・`CREATE MATERIALIZED VIEW` 共通。TABLE-18・TABLE-42）の構造検証と
 /// 永続化形の生成。戻り値は `(本文が読む relation の一覧〔先頭が主クエリの最初の FROM〕, 正規化
-/// 描画した本文 SQL)`。`render` 偽（保存済み本文の読み出し検査）では構造検証と依存先抽出だけを行い、
-/// 本文 SQL の描画・往復検証・サイズ検査は省いて空文字を返す。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
+/// 描画した本文 SQL)`。判定順序（構文 `42601` → 本文サイズ `54000`）を保つため、構造検証は
 /// カタログを照会しない [`StructuralOnlyLookup`] で行う。
 fn validate_view_body_for_storage(
     body_tokens: &[Token],
     column_aliases: &[String],
     allow_lateral: bool,
-    render: bool,
 ) -> Result<(Vec<String>, String, bool), SqlSurfaceError> {
     let (relations, body_sql, buffered) = match classify_view_body_opts(
         body_tokens,
@@ -20922,18 +20920,10 @@ fn validate_view_body_for_storage(
                     ));
                 }
             }
-            // 保存用 SQL の描画（往復検証を含む）は書き込み経路（`render` 真）でのみ行う。
-            let sql = if render {
-                render_stored_simple_view_body(&body)?
-            } else {
-                String::new()
-            };
+            let sql = render_stored_simple_view_body(&body)?;
             (vec![body.table_name], sql, false)
         }
         ViewBodyKind::Buffered { relations, .. } | ViewBodyKind::LateralDeferred { relations } => {
-            if !render {
-                return Ok((relations, String::new(), true));
-            }
             // 検証済みトークン列そのものを正規化描画して永続化する
             // （AST からの再描画による丸め・形状取りこぼしを避ける）。
             let stripped = strip_trailing_semicolons(body_tokens);
@@ -21040,17 +21030,41 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 /// （`ViewBodyKind::LateralDeferred`）を返す本文は、依存先の確定に列の束縛（カタログ）が要るため確定できず `Ok(None)`
 /// （呼び出し側は固定のエラーで拒否する。Issue #3641）。カタログは引かない。別名・列数などの意味の妥当性は見ず
 /// （空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
+/// 作成・依存記録が使う構造検証の `relations` が辿らない、集計項目の `FILTER (WHERE ...)` 内の副問い合わせの表は、
+/// 検証済みの AST から別に集めて加える（共有の `relations` は変えない）。
 pub(crate) fn stored_view_body_relations(
     tokens: &[Token],
+) -> Result<Option<Vec<String>>, SqlSurfaceError> {
+    stored_body_relations(tokens, true)
+}
+
+/// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL は受理しない）へ通し、
+/// 本文が直接読む relation（重複なし・名前順。集計項目の `FILTER` 内の表を含む）を返す。
+pub(crate) fn stored_matview_body_relations(
+    tokens: &[Token],
+) -> Result<Vec<String>, SqlSurfaceError> {
+    stored_body_relations(tokens, false)?
+        .ok_or_else(|| SqlSurfaceError::unsupported("view body form is not supported"))
+}
+
+fn stored_body_relations(
+    tokens: &[Token],
+    allow_lateral: bool,
 ) -> Result<Option<Vec<String>>, SqlSurfaceError> {
     let mut relations = match classify_view_body_opts(
         tokens,
         &StructuralOnlyLookup,
         ViewBodyCheck::Structural,
-        true,
+        allow_lateral,
     )? {
         ViewBodyKind::Simple(body) => vec![body.table_name],
-        ViewBodyKind::Buffered { relations, .. } => relations,
+        ViewBodyKind::Buffered {
+            stmt,
+            mut relations,
+        } => {
+            collect_aggregate_filter_relations(&stmt, &mut relations)?;
+            relations
+        }
         ViewBodyKind::LateralDeferred { .. } => return Ok(None),
     };
     relations.sort();
@@ -21058,23 +21072,88 @@ pub(crate) fn stored_view_body_relations(
     Ok(Some(relations))
 }
 
-/// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL は受理しない）へ通し、
-/// 本文が直接読む relation（重複なし・名前順）を返す。
-pub(crate) fn stored_matview_body_relations(
-    tokens: &[Token],
-) -> Result<Vec<String>, SqlSurfaceError> {
-    stored_body_relations(tokens, false)
+/// 集計項目の `FILTER (WHERE ...)` 述語（集合演算の集計枝を含む）の副問い合わせが読む relation を `out` へ集める。
+/// 構造検証の `check_body_aggregate` は主表と外側の `WHERE` だけを辿るが、実行時（`sql::subquery::
+/// resolve_aggregate_item_filters`）は `FILTER` 内の副問い合わせの表も読む。
+fn collect_aggregate_filter_relations(
+    stmt: &Statement,
+    out: &mut Vec<String>,
+) -> Result<(), SqlSurfaceError> {
+    match stmt {
+        Statement::Aggregate(v) => aggregate_filter_relations(v, out),
+        Statement::SetOperation(v) => set_tree_filter_relations(&v.tree, out),
+        _ => Ok(()),
+    }
 }
 
-fn stored_body_relations(
-    tokens: &[Token],
-    allow_lateral: bool,
-) -> Result<Vec<String>, SqlSurfaceError> {
-    let (mut relations, _sql, _buffered) =
-        validate_view_body_for_storage(tokens, &[], allow_lateral, false)?;
-    relations.sort();
-    relations.dedup();
-    Ok(relations)
+fn set_tree_filter_relations(tree: &SetTree, out: &mut Vec<String>) -> Result<(), SqlSurfaceError> {
+    match tree {
+        SetTree::AggregateBranch(agg) => aggregate_filter_relations(&agg.0, out),
+        SetTree::Op { left, right, .. } => {
+            set_tree_filter_relations(left, out)?;
+            set_tree_filter_relations(right, out)
+        }
+        SetTree::Branch(_) | SetTree::LimitedBranch(_) | SetTree::ConstBranch(_) => Ok(()),
+    }
+}
+
+fn aggregate_filter_relations(
+    v: &ValidatedAggregate,
+    out: &mut Vec<String>,
+) -> Result<(), SqlSurfaceError> {
+    for item in &v.items {
+        if let AggregateSelectItem::Aggregate(agg) = item {
+            for p in &agg.filter {
+                filter_pred_relations(p, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn filter_pred_relations(
+    pred: &WherePredicate,
+    out: &mut Vec<String>,
+) -> Result<(), SqlSurfaceError> {
+    match pred {
+        WherePredicate::Not(inner) => filter_pred_relations(inner, out),
+        WherePredicate::Or(branches) => branches
+            .iter()
+            .flatten()
+            .try_for_each(|leaf| filter_pred_relations(leaf, out)),
+        WherePredicate::InSubquery {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::Exists {
+            inner_tokens,
+            depth,
+        }
+        | WherePredicate::QuantifiedSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::ScalarSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => {
+            // 作成時の述語検査（`check_body_subquery`）の形状規則は適用せず、構造検証した内側の文が読む表だけを集める
+            // （`FILTER` 内の副問い合わせは作成時に内側を検証されないため、実行時と同じ読み手に合わせる）。
+            let inner =
+                validate_sql_tokens_with_subquery_ctx(inner_tokens, &StructuralOnlyLookup, *depth)?;
+            let (table, preds) = match &inner {
+                Statement::Scan(v) => (&v.table_name, &v.where_predicates),
+                Statement::Aggregate(v) => (&v.table_name, &v.where_predicates),
+                _ => return Err(body_form_unsupported()),
+            };
+            push_relation(out, table);
+            preds.iter().try_for_each(|p| filter_pred_relations(p, out))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。
@@ -21087,7 +21166,7 @@ pub(crate) fn validate_create_materialized_view_tokens(
     let (name, if_not_exists, column_aliases, rest) = p.parse_create_materialized_view()?;
     let (body_tokens, with_data) = split_matview_data_clause(rest);
     let (mut base_relations, body_sql, _buffered) =
-        validate_view_body_for_storage(body_tokens, &column_aliases, false, true)?;
+        validate_view_body_for_storage(body_tokens, &column_aliases, false)?;
     base_relations.sort();
     base_relations.dedup();
     Ok(ValidatedCreateMaterializedView {
