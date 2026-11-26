@@ -123,10 +123,6 @@ fn rename_table_checkpoints_each_fire_and_leave_nothing() {
             "rename_ledgers",
             "rename_sequences",
             "rename_final",
-            // 最終確認の後の記録（FK の子表 1・旧名・新名）。件数に比例するため 1 件ずつ即時確認する。
-            "ddl_record",
-            "ddl_record",
-            "ddl_record",
         ],
         |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
     );
@@ -143,8 +139,6 @@ fn rename_column_checkpoints_each_fire_and_leave_nothing() {
             "rename_column_acl",
             "rename_column_sequences",
             "rename_column_final",
-            // 最終確認の後の記録（FK の子表 1）。
-            "ddl_record",
         ],
         |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
     );
@@ -185,6 +179,19 @@ fn assert_final_check_detects_client_gone(
     body_records_ddl: bool,
     run: impl Fn(&redb::WriteTransaction) -> Result<()>,
 ) {
+    assert_final_check_detects_client_gone_with(label, expected_site, body_records_ddl, false, run);
+}
+
+/// [`assert_final_check_detects_client_gone`] の本体。`preexisting` が真なら、文の前に別の表の DDL の記録
+/// （savepoint より前の足跡に当たる）を積んでおき、中断した文がそのフレーム（記録の一覧と水位）を一切変えない
+/// ことを確かめる（中断した文が、取り消せない DDL の記録を中断の前に足したり、以前の記録を外したりしない）。
+fn assert_final_check_detects_client_gone_with(
+    label: &str,
+    expected_site: &str,
+    body_records_ddl: bool,
+    preexisting: bool,
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+) {
     use crate::interrupt::{InterruptReason, InterruptScope};
     use std::cell::Cell;
     use std::rc::Rc;
@@ -198,15 +205,20 @@ fn assert_final_check_detects_client_gone(
             None
         }));
         let txn = storage.begin_write_txn().expect("begin");
+        if preexisting {
+            crate::storage::commit_log::note_ddl(&txn, "zz_pre");
+        }
         run(&txn).expect("calibration run");
         // 本体が自分で DDL を記録する経路は、成功時に足跡が積まれる（観測手段が生きていることの確認）。
         let recorded =
             crate::storage::commit_log::ddl_tables_for_test(&txn).expect("commit-log frame");
-        assert_eq!(
-            !recorded.is_empty(),
-            body_records_ddl,
-            "{label}: {recorded:?}"
-        );
+        if !preexisting {
+            assert_eq!(
+                !recorded.is_empty(),
+                body_records_ddl,
+                "{label}: {recorded:?}"
+            );
+        }
         calls.get()
     };
     assert!(total >= 1, "{label}: poll was never consulted");
@@ -217,6 +229,10 @@ fn assert_final_check_detects_client_gone(
         (c.get() == total).then_some(InterruptReason::ClientGone)
     }));
     let txn = storage.begin_write_txn().expect("begin");
+    if preexisting {
+        crate::storage::commit_log::note_ddl(&txn, "zz_pre");
+    }
+    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
     let _ = take_site_log();
     let err = run(&txn).expect_err("the final check detects the disconnect");
     assert!(
@@ -233,21 +249,48 @@ fn assert_final_check_detects_client_gone(
         Some(expected_site),
         "{label}: {fired:?}"
     );
+    let expected: Vec<String> = if preexisting {
+        vec!["zz_pre".to_string()]
+    } else {
+        Vec::new()
+    };
     assert_eq!(
         crate::storage::commit_log::ddl_tables_for_test(&txn),
-        Some(Vec::new()),
-        "{label}: no DDL footprint"
+        Some(expected),
+        "{label}: the frame is unchanged"
+    );
+    assert_eq!(
+        crate::storage::commit_log::ddl_mark(&txn),
+        mark_before,
+        "{label}: the DDL mark is unchanged"
+    );
+}
+
+/// 中断した改名・列改名は、文の前から在る DDL の記録（savepoint より前の足跡）を含め、commit_log のフレームを
+/// 一切変えない（中断してから `rollback_ddl_to` で戻す設計ではなく、取り消せない記録を最終確認の後まで積まない
+/// 構造で保証する）。
+#[test]
+fn interrupted_rename_leaves_a_preexisting_frame_untouched() {
+    assert_final_check_detects_client_gone_with("pre-rename", "rename_final", true, true, |txn| {
+        Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
+    });
+    assert_final_check_detects_client_gone_with(
+        "pre-rename-col",
+        "rename_column_final",
+        true,
+        true,
+        |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
     );
 }
 
 #[test]
 fn final_checks_detect_client_gone_before_recording_ddl() {
-    // 表改名。最後の確認は、最終確認の後の記録（`ddl_record`）。中断すると、積んだ DDL の記録は外される。
-    assert_final_check_detects_client_gone("gone-rename", "ddl_record", true, |txn| {
+    // 表改名（`rename_final`）。最終確認は中断できる処理の最後で、DDL の記録はその後に一括で適用する。
+    assert_final_check_detects_client_gone("gone-rename", "rename_final", true, |txn| {
         Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
     });
-    // 列改名。最後の確認は、最終確認（`rename_column_final`）の後の子表の記録（`ddl_record`）。
-    assert_final_check_detects_client_gone("gone-rename-col", "ddl_record", true, |txn| {
+    // 列改名（`rename_column_final`）。
+    assert_final_check_detects_client_gone("gone-rename-col", "rename_column_final", true, |txn| {
         Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog)
     });
     // 型変更（`alter_type_final`）。
@@ -442,9 +485,9 @@ mod stride_sites {
                     "acl_sweep_1",
                     "acl_sweep_3",
                     "catalog_scan_1",
+                    "catalog_scan_18",
                     "catalog_scan_2",
                     "catalog_scan_6",
-                    "ddl_record",
                     "key_index_scan_1",
                     "key_index_scan_2",
                     "key_index_scan_5",
@@ -490,11 +533,11 @@ mod stride_sites {
                     "acl_sweep_1",
                     "catalog_scan_16",
                     "catalog_scan_17",
+                    "catalog_scan_19",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_5",
                     "catalog_scan_7",
-                    "ddl_record",
                     "key_index_scan_5",
                     "policy_sweep_5",
                     "referencing_fks_decode",
@@ -515,7 +558,6 @@ mod stride_sites {
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_7",
-                    "ddl_record",
                     "key_index_scan_5",
                     "policy_sweep_5",
                     "referencing_fks_decode",
