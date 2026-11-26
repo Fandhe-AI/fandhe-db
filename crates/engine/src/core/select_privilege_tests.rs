@@ -1421,7 +1421,8 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 /// 受理した形だけを依存先（内側の表・ビュー・不在の名前を含む）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
 /// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
 /// 内側の表の実在・相関参照はカタログ依存で純粋な判定に含まれないため、その 2 形（相関 `EXISTS`・不在の表）は
-/// SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない）。受け皿は #3641。
+/// SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
+/// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。受け皿は #3641。
 // intentional: docs/design/sql-cursor-with-hold.md
 // tracked: #3641
 #[test]
