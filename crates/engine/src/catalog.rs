@@ -14297,44 +14297,28 @@ impl Storage {
             &redb::WriteTransaction,
         ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
     ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
-        Self::alter_table_in_shared_txn_with(write_txn, table_name, true, f)
-    }
-
-    /// [`Self::alter_table_in_shared_txn`] の、本体が自前の最終確認と記録（`note_ddl`・世代 bump）を済ませる
-    /// 経路向け（列改名・型変更。Issue #3552）。本体が `note_ddl` を呼んだ後に合流点で再び確認すると、確認が
-    /// 中断した場合に記録だけが残る（`ROLLBACK TO` で復帰するまで記録が残る）ため、ここでは確認せず、`note_ddl` の対象表と世代 bump
-    /// だけを行う。
-    pub(crate) fn alter_table_in_shared_txn_self_confirmed<T>(
-        write_txn: &redb::WriteTransaction,
-        table_name: &str,
-        f: impl FnOnce(
-            &redb::WriteTransaction,
-        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
-    ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
-        Self::alter_table_in_shared_txn_with(write_txn, table_name, false, f)
-    }
-
-    fn alter_table_in_shared_txn_with<T>(
-        write_txn: &redb::WriteTransaction,
-        table_name: &str,
-        confirm: bool,
-        f: impl FnOnce(
-            &redb::WriteTransaction,
-        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
-    ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
         let (out, changed, dropped_sequence_ids) = f(write_txn)?;
         if changed {
             // 世代の更新（redb への書き込み。文の取り消しで戻る）を先に行い、取り消せない DDL の記録は
             // 最終確認の直後に 1 回だけ適用する（中断した文はフレームを変えない）。
             bump_table_generation_in_txn(write_txn, table_name)?;
-            if confirm {
-                // 共有 write txn の ALTER 経路の合流点。空表で行走査が一度も確認しない形や、最後の確認の後に
-                // 期限を迎えた形もここで拒否する。
-                confirm_ddl_then_note(write_txn, table_name)?;
-            } else {
-                crate::storage::commit_log::note_ddl(write_txn, table_name);
-            }
+            // 共有 write txn の ALTER 経路の合流点。空表で行走査が一度も確認しない形や、最後の確認の後に
+            // 期限を迎えた形もここで拒否する。
+            confirm_ddl_then_note(write_txn, table_name)?;
         }
+        Ok((out, dropped_sequence_ids))
+    }
+
+    /// [`Self::alter_table_in_shared_txn`] の、本体が対象表の世代更新・最終確認・DDL の記録をすべて済ませる
+    /// 経路向け（列改名・型変更。Issue #3552）。本体の最終確認の後に世代の書き込みなどを足すと、その区間の期限切れ・
+    /// 切断を見逃して成功を返すため、合流点では何も足さずに本体の結果を返す。
+    pub(crate) fn alter_table_in_shared_txn_self_confirmed<T>(
+        write_txn: &redb::WriteTransaction,
+        f: impl FnOnce(
+            &redb::WriteTransaction,
+        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
+    ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
+        let (out, _changed, dropped_sequence_ids) = f(write_txn)?;
         Ok((out, dropped_sequence_ids))
     }
 
@@ -14986,10 +14970,8 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         Self::prevalidate_rename_column(table_name, old_name, new_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        // 対象表の世代更新・最終確認・DDL の記録は本体が行う（最終確認の後は DDL 印の一括適用だけ）。
         Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        confirm_ddl_then_note(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
@@ -15014,7 +14996,7 @@ impl Storage {
         Ok(())
     }
 
-    /// [`Self::alter_table_rename_column`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。SQL-80・
+    /// [`Self::alter_table_rename_column`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・最終確認・DDL の記録は本体が行う。SQL-80・
     /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
     /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
     /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
@@ -15210,12 +15192,15 @@ impl Storage {
             })
         })?;
         // 中断できる処理の最後の確認点。以降は取り消せない DDL の記録の一括適用だけを行い、適用中は中断しない。
+        // 対象表の世代更新（redb への書き込み）は最終確認より前に行う（文の取り消しで戻る）。
+        bump_table_generation_in_txn(write_txn, table_name)?;
         crate::interrupt::check_now_at("rename_column_final").map_err(CatalogError::Interrupted)?;
-        // ビュー定義の書き換えは表世代を進めないが、DDL としては記録する（子表は世代更新済み）。
+        // ビュー定義の書き換えは表世代を進めないが、DDL としては記録する（子表・対象表は世代更新済み）。
         let names: Vec<String> = view_notes
             .iter()
             .chain(child_notes.iter())
             .cloned()
+            .chain(std::iter::once(table_name.to_string()))
             .collect();
         apply_ddl_records(write_txn, &names);
         Ok(())
@@ -16243,9 +16228,9 @@ impl Storage {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         let confirmed_name =
             Self::alter_table_add_check_constraint_in_txn(&write_txn, table_name, parsed)?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        confirm_ddl_then_note(&write_txn, table_name)?;
+        // 世代の更新（redb への書き込み）を先に行い、最終確認と DDL の記録を最後にまとめる。
         bump_table_generation_in_txn(&write_txn, table_name).map_err(AlterCheckError::Catalog)?;
+        confirm_ddl_then_note(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(convert_storage_error)
             .map_err(AlterCheckError::Catalog)?;
@@ -17045,15 +17030,13 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         Self::validate_alter_column_target(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        // 対象表の世代更新・最終確認・DDL の記録は本体が行う（最終確認の後は DDL 印の一括適用だけ）。
         Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        bump_table_generation_in_txn(&write_txn, table_name)?;
-        confirm_ddl_then_note(&write_txn, table_name)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
 
-    /// [`Self::alter_column_type_with`] の write txn 内本体（begin・commit 記録・世代 bump・commit を含まない。
+    /// [`Self::alter_column_type_with`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・最終確認・DDL の記録は本体が行う。
     /// SQL-80・Issue #3552）。自動コミットと、明示・暗黙 Tx の `ALTER COLUMN TYPE`（`sql::ddl` 経由で共有
     /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が txn を
     /// 破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
@@ -17330,7 +17313,11 @@ impl Storage {
         }
         // 成功を返す前の最後の確認点。呼び出し元（共有 txn の `alter_table_in_shared_txn`）の `note_ddl`・
         // 世代 bump を、中断した文が `ROLLBACK TO` の前に足さないよう、確認はこの関数の中で終える（Issue #3552）。
+        // 対象表の世代更新（redb への書き込み）は最終確認より前に行う（文の取り消しで戻る）。
+        bump_table_generation_in_txn(write_txn, table_name)?;
         crate::interrupt::check_now_at("alter_type_final").map_err(CatalogError::Interrupted)?;
+        // 最終確認の後に残るのは、取り消せない DDL 印の適用（1 表分）だけ。
+        crate::storage::commit_log::note_ddl(write_txn, table_name);
         Ok(())
     }
 

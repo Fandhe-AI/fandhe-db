@@ -148,7 +148,7 @@ fn rename_column_checkpoints_each_fire_and_leave_nothing() {
 fn alter_column_type_checkpoints_each_fire_and_leave_nothing() {
     assert_reading_sites_fire(
         "alter-type-sites",
-        false,
+        true,
         &["alter_type_guards", "alter_type_final"],
         |txn| {
             Storage::alter_table_alter_column_type_collated_in_txn(
@@ -179,7 +179,14 @@ fn assert_final_check_detects_client_gone(
     body_records_ddl: bool,
     run: impl Fn(&redb::WriteTransaction) -> Result<()>,
 ) {
-    assert_final_check_detects_client_gone_with(label, expected_site, body_records_ddl, false, run);
+    assert_final_check_detects_client_gone_with(
+        label,
+        expected_site,
+        body_records_ddl,
+        false,
+        false,
+        run,
+    );
 }
 
 /// [`assert_final_check_detects_client_gone`] の本体。`preexisting` が真なら、文の前に別の表の DDL の記録
@@ -190,6 +197,7 @@ fn assert_final_check_detects_client_gone_with(
     expected_site: &str,
     body_records_ddl: bool,
     preexisting: bool,
+    target_bumped_before_final: bool,
     run: impl Fn(&redb::WriteTransaction) -> Result<()>,
 ) {
     use crate::interrupt::{InterruptReason, InterruptScope};
@@ -233,6 +241,7 @@ fn assert_final_check_detects_client_gone_with(
         crate::storage::commit_log::note_ddl(&txn, "zz_pre");
     }
     let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let generation_before = table_generation_in_txn(&*txn, "t").expect("generation");
     let _ = take_site_log();
     let err = run(&txn).expect_err("the final check detects the disconnect");
     assert!(
@@ -264,6 +273,15 @@ fn assert_final_check_detects_client_gone_with(
         mark_before,
         "{label}: the DDL mark is unchanged"
     );
+    if target_bumped_before_final {
+        // 対象表の世代更新（redb への書き込み）は最終確認より前に済んでいる。最終確認の後に世代の書き込みが
+        // 残っていると、その区間の期限切れ・切断を見逃すため、中断した時点で世代が進んでいることで順序を固定する。
+        assert_eq!(
+            table_generation_in_txn(&*txn, "t").expect("generation"),
+            generation_before + 1,
+            "{label}: the target generation is bumped before the final check"
+        );
+    }
 }
 
 /// 中断した改名・列改名は、文の前から在る DDL の記録（savepoint より前の足跡）を含め、commit_log のフレームを
@@ -271,15 +289,54 @@ fn assert_final_check_detects_client_gone_with(
 /// 構造で保証する）。
 #[test]
 fn interrupted_rename_leaves_a_preexisting_frame_untouched() {
-    assert_final_check_detects_client_gone_with("pre-rename", "rename_final", true, true, |txn| {
-        Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
-    });
+    assert_final_check_detects_client_gone_with(
+        "pre-rename",
+        "rename_final",
+        true,
+        true,
+        false,
+        |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
+    );
     assert_final_check_detects_client_gone_with(
         "pre-rename-col",
         "rename_column_final",
         true,
         true,
+        true,
         |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
+    );
+}
+
+/// 列改名・型変更の対象表の世代更新は、本体の最終確認より前に済んでいる（最終確認の後に redb への世代の書き込みを
+/// 残さない。残すと、その区間の期限切れ・切断を見逃して成功を返す）。最終確認で中断した時点で世代が進んでいる。
+/// 修正前（世代更新が合流点＝最終確認の後）は、中断した時点で世代が進んでおらず落ちる。
+#[test]
+fn target_generation_is_bumped_before_the_final_check() {
+    assert_final_check_detects_client_gone_with(
+        "gen-rename-col",
+        "rename_column_final",
+        true,
+        false,
+        true,
+        |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
+    );
+    assert_final_check_detects_client_gone_with(
+        "gen-type",
+        "alter_type_final",
+        true,
+        false,
+        true,
+        |txn| {
+            Storage::alter_table_alter_column_type_collated_in_txn(
+                txn,
+                "t",
+                "d",
+                &ColumnType::BigInt,
+                None,
+                None,
+            )
+            .map_err(into_catalog)
+        },
     );
 }
 
@@ -294,7 +351,7 @@ fn final_checks_detect_client_gone_before_recording_ddl() {
         Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog)
     });
     // 型変更（`alter_type_final`）。
-    assert_final_check_detects_client_gone("gone-type", "alter_type_final", false, |txn| {
+    assert_final_check_detects_client_gone("gone-type", "alter_type_final", true, |txn| {
         Storage::alter_table_alter_column_type_collated_in_txn(
             txn,
             "t",
