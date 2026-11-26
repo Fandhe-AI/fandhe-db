@@ -604,8 +604,8 @@ fn select_after_alter_type_in_the_same_txn_binds_the_new_column_type() {
 
 /// 改名を SAVEPOINT へ `ROLLBACK TO` で取り消した後、別の変更を同じ Tx で COMMIT できる。表は元の名前のまま、
 /// 行は欠落も余分も無い（変更ログが有効な構成〔`make change-log-oracle`〕では、COMMIT の記録が実際の差分と
-/// 一致することをオラクルが突き合わせる。取り消した改名のイベントは過剰に記録されうるが、最終状態は変わらない。
-/// 受け皿 #3622）。
+/// 一致することをオラクルが突き合わせる）。`ROLLBACK TO` は #3639 以降、取り消した改名の DDL の記録と変更ログの
+/// 表イベントを savepoint の水位へ戻すため、取り消した改名は記録に残らない。
 #[test]
 fn rename_undone_by_rollback_to_commits_with_the_original_table_intact() {
     let (core, _g) = setup("sql3552-rename-rbto");

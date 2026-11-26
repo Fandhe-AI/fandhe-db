@@ -3718,7 +3718,7 @@ pub(crate) fn verify_new_foreign_key_all_tenants_in_txn(
         )?;
     }
     // 最後のテナントの検証の後も、成功を返す前に期限・切断を確認する（Issue #3552。粗い境界の即時確認）。
-    crate::interrupt::check_now_reason_at("fk_verify_final")
+    crate::interrupt::check_now_at("fk_verify_final")
         .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
     Ok(())
 }

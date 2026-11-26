@@ -2644,7 +2644,7 @@ fn rewrite_views_for_renamed_table_in_txn(
         planned.push((key.value().to_string(), encode_view_def(&updated)?));
     }
     // 計画が確定した後にだけ書き込む。commit 記録（SQL-38・Issue #2404）の `note_ddl` は呼び出し元が、
-    // 中断確認をすべて終えた後にまとめて行う（`note_ddl` は savepoint で戻らないため、確認より前に置かない）。
+    // 中断確認をすべて終えた後にまとめて行う（中断した文が `ROLLBACK TO` で復帰する前に DDL の記録を足さないよう、記録は確認の後に置く）。
     let mut changed: Vec<String> = Vec::with_capacity(planned.len());
     for (name, encoded) in &planned {
         crate::interrupt::check_reason_at("catalog_scan_2").map_err(CatalogError::Interrupted)?;
@@ -2803,7 +2803,7 @@ fn rewrite_views_for_renamed_column_in_txn(
         planned.push((name.clone(), encoded));
     }
     // 5. 計画が確定した後にだけ書き込む。
-    // `note_ddl` は呼び出し元が、中断確認をすべて終えた後にまとめて行う（savepoint で戻らないため）。
+    // `note_ddl` は呼び出し元が、中断確認をすべて終えた後にまとめて行う（中断した文が `ROLLBACK TO` で復帰する前に DDL の記録を足さないため）。
     let mut changed: Vec<String> = Vec::with_capacity(planned.len());
     for (name, encoded) in &planned {
         crate::interrupt::check_reason_at("catalog_scan_5").map_err(CatalogError::Interrupted)?;
@@ -2959,7 +2959,7 @@ fn rename_index_def_columns_in_txn(
     Ok(unique_expression_touched)
 }
 
-/// ALTER 系 DDL の「最終確認 → 記録」の唯一の入口（Issue #3552）。`note_ddl` は savepoint で戻らないため、
+/// ALTER 系 DDL の「最終確認 → 記録」の唯一の入口（Issue #3552）。中断した文が `ROLLBACK TO` で復帰する前に DDL の記録（`note_ddl`）を足さないよう、
 /// 記録の直前に期限と切断を間引きなしで評価し（[`crate::interrupt::check_now_at`]）、中断なら記録せずに返す。
 /// 自動コミットの ALTER 系（列追加・削除・改名・型変更・既定値・NOT NULL・制約）と共有 write txn の合流点
 /// （[`Storage::alter_table_in_shared_txn`]）が通る。ALTER 経路から `note_ddl` を直接呼ばない。
@@ -3033,8 +3033,8 @@ fn rename_table_key_in_txn(
     }
     // 以降は全テナント・全定義にまたがる付け替えが続く。段の境目（粗い確認点）では間引きなしの即時確認を
     // 行い、行・定義ごとの長いループは間引き付きの確認を行う（Issue #3552）。`note_ddl`・世代 bump は
-    // savepoint で戻らないため、確認点はすべて下の「記録」の前に置き、記録は最後にまとめて行う。
-    crate::interrupt::check_now_reason_at("rename_views").map_err(CatalogError::Interrupted)?;
+    // 中断した文が `ROLLBACK TO` で復帰する前に DDL の記録を足さないよう、確認点はすべて下の「記録」の前に置き、記録は最後にまとめて行う。
+    crate::interrupt::check_now_at("rename_views").map_err(CatalogError::Interrupted)?;
     let mut ddl_notes: Vec<String> =
         rewrite_views_for_renamed_table_in_txn(write_txn, table_name, new_table_name)?;
     let mut bumps: Vec<String> = Vec::new();
@@ -3066,23 +3066,21 @@ fn rename_table_key_in_txn(
         bumps.push(child.name.clone());
     }
     // 索引宣言の所有テーブル名の付け替え（索引カタログ世代も bump する）。
-    crate::interrupt::check_now_reason_at("rename_index_defs")
-        .map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_index_defs").map_err(CatalogError::Interrupted)?;
     rename_index_def_table_in_txn(write_txn, table_name, new_table_name)?;
     // TRIGGER 定義（全テナント分）も新しい表キーへ移す（TABLE-45・Issue #1722）。
-    crate::interrupt::check_now_reason_at("rename_triggers").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_triggers").map_err(CatalogError::Interrupted)?;
     trigger::rename_table_in_txn(write_txn, table_name, new_table_name)?;
     // 行セキュリティポリシー（全テナント分）も新しい表キーへ移す（RLS-13・Issue #2274）。
-    crate::interrupt::check_now_reason_at("rename_policies").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_policies").map_err(CatalogError::Interrupted)?;
     policy::rename_table_in_txn(write_txn, table_name, new_table_name)?;
     // 行セキュリティ有効化状態（全テナント分）も新しい表キーへ移す（RLS-13・Issue #2275）。
-    crate::interrupt::check_now_reason_at("rename_row_security")
-        .map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_row_security").map_err(CatalogError::Interrupted)?;
     row_security::rename_row_security_table_in_txn(write_txn, table_name, new_table_name)?;
     // 権限（ACL。全テナント分）も新しい表キーへ移す（SQL-40・Issue #1961）。
-    crate::interrupt::check_now_reason_at("rename_acl").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_acl").map_err(CatalogError::Interrupted)?;
     privilege::rename_relation_acl_in_txn(write_txn, table_name, new_table_name)?;
-    crate::interrupt::check_now_reason_at("rename_owners").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_owners").map_err(CatalogError::Interrupted)?;
     privilege::owner::rename_relation_owners_in_txn(write_txn, table_name, new_table_name)?;
 
     // カタログの付け替え（`encode_schema` が不変条件を再検証する）。
@@ -3146,8 +3144,7 @@ fn rename_table_key_in_txn(
         write_txn
             .delete_table_logged(user_uniq_table_def(&user_uniq_table_name(name)))
             .map_err(CatalogError::from)?;
-        crate::interrupt::check_now_reason_at("rename_key_indexes")
-            .map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_at("rename_key_indexes").map_err(CatalogError::Interrupted)?;
         crate::key_index::drop_indexes_for_table_with(write_txn, name, true)?;
         ddl_notes.push(name.to_string());
         bumps.push(name.to_string());
@@ -3159,7 +3156,7 @@ fn rename_table_key_in_txn(
             Ok(storage) => convert_storage_error(storage),
             Err(reason) => CatalogError::Interrupted(reason),
         };
-    crate::interrupt::check_now_reason_at("rename_ledgers").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_ledgers").map_err(CatalogError::Interrupted)?;
     crate::recovery::ledger::delete_table_in_txn_interruptible(write_txn, new_table_name)
         .map_err(interrupt_or_storage)?;
     crate::recovery::partitioned_job::delete_table_in_txn_interruptible(write_txn, new_table_name)
@@ -3180,14 +3177,14 @@ fn rename_table_key_in_txn(
     .map_err(interrupt_or_storage)?;
     // 表が所有する SEQUENCE の所有者（表名）を追従させる（TABLE-24・Issue #1694）。SEQUENCE 自体の
     // 名前・`DEFAULT nextval` の参照名は変えない（PostgreSQL と同じ）。
-    crate::interrupt::check_now_reason_at("rename_sequences").map_err(CatalogError::Interrupted)?;
+    crate::interrupt::check_now_at("rename_sequences").map_err(CatalogError::Interrupted)?;
     sequence::rewrite_sequence_owners_in_txn(write_txn, |owner| {
         (owner.table == table_name).then(|| sequence::SequenceOwner {
             table: new_table_name.to_string(),
             column: owner.column.clone(),
         })
     })?;
-    // 成功を返す前の最後の確認点。以降の記録（`note_ddl`・世代 bump）は savepoint で戻らないため、
+    // 成功を返す前の最後の確認点。以降の記録（`note_ddl`・世代 bump）を、中断した文が `ROLLBACK TO` の前に足さないよう、
     // 確認はここまでに終える。
     crate::interrupt::check_now_at("rename_final").map_err(CatalogError::Interrupted)?;
     for name in &ddl_notes {
@@ -14282,7 +14279,7 @@ impl Storage {
 
     /// [`Self::alter_table_in_shared_txn`] の、本体が自前の最終確認と記録（`note_ddl`・世代 bump）を済ませる
     /// 経路向け（列改名・型変更。Issue #3552）。本体が `note_ddl` を呼んだ後に合流点で再び確認すると、確認が
-    /// 中断した場合に記録だけが残る（savepoint で戻らない）ため、ここでは確認せず、`note_ddl` の対象表と世代 bump
+    /// 中断した場合に記録だけが残る（`ROLLBACK TO` で復帰するまで記録が残る）ため、ここでは確認せず、`note_ddl` の対象表と世代 bump
     /// だけを行う。
     pub(crate) fn alter_table_in_shared_txn_self_confirmed<T>(
         write_txn: &redb::WriteTransaction,
@@ -14305,8 +14302,8 @@ impl Storage {
         let (out, changed, dropped_sequence_ids) = f(write_txn)?;
         if changed {
             if confirm {
-                // 共有 write txn の ALTER 経路の合流点。確認 → 記録の順（`note_ddl`・世代 bump は savepoint で
-                // 戻らない）。空表で行走査が一度も確認しない形や、最後の確認の後に期限を迎えた形もここで拒否する。
+                // 共有 write txn の ALTER 経路の合流点。確認 → 記録の順（中断した文が `ROLLBACK TO` で
+                // 復帰する前に `note_ddl`・世代 bump を足さないため）。空表で行走査が一度も確認しない形や、最後の確認の後に期限を迎えた形もここで拒否する。
                 confirm_ddl_then_note(write_txn, table_name)?;
             } else {
                 crate::storage::commit_log::note_ddl(write_txn, table_name);
@@ -15172,11 +15169,10 @@ impl Storage {
             relation_revision::stamp_relation_revision_in_txn(write_txn, table_name)?;
         }
         // 列の権限（ACL。全テナント分）も新しい列名へ移す（SQL-40・Issue #1961）。
-        crate::interrupt::check_now_reason_at("rename_column_acl")
-            .map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_at("rename_column_acl").map_err(CatalogError::Interrupted)?;
         privilege::rename_column_acl_in_txn(write_txn, table_name, old_name, new_name)?;
         // 列が所有する SEQUENCE の所有者（列名）を追従させる（TABLE-24・Issue #1694）。
-        crate::interrupt::check_now_reason_at("rename_column_sequences")
+        crate::interrupt::check_now_at("rename_column_sequences")
             .map_err(CatalogError::Interrupted)?;
         sequence::rewrite_sequence_owners_in_txn(write_txn, |owner| {
             (owner.table == table_name && owner.column == old_name).then(|| {
@@ -15186,7 +15182,7 @@ impl Storage {
                 }
             })
         })?;
-        // 成功を返す前の最後の確認点。以降の `note_ddl` は savepoint で戻らないため、確認はここまでに終える。
+        // 成功を返す前の最後の確認点。以降の `note_ddl` を、中断した文が `ROLLBACK TO` の前に足さないよう、確認はここまでに終える。
         crate::interrupt::check_now_at("rename_column_final").map_err(CatalogError::Interrupted)?;
         for name in &view_notes {
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
@@ -17066,8 +17062,7 @@ impl Storage {
             }));
         }
         // ガード（matview・関数・トリガ・ポリシーの全走査）を終えた粗い境界での即時確認（Issue #3552）。
-        crate::interrupt::check_now_reason_at("alter_type_guards")
-            .map_err(CatalogError::Interrupted)?;
+        crate::interrupt::check_now_at("alter_type_guards").map_err(CatalogError::Interrupted)?;
         let mut revalidate_schema: Option<TableSchema> = None;
         // 型変更後の最終スキーマ。式索引の再束縛・再検証（INDEX-10、Issue #1651）が使う。
         let mut final_schema: Option<TableSchema> = None;
@@ -17304,7 +17299,7 @@ impl Storage {
             )?;
         }
         // 成功を返す前の最後の確認点。呼び出し元（共有 txn の `alter_table_in_shared_txn`）の `note_ddl`・
-        // 世代 bump は savepoint で戻らないため、確認はこの関数の中で終える（Issue #3552）。
+        // 世代 bump を、中断した文が `ROLLBACK TO` の前に足さないよう、確認はこの関数の中で終える（Issue #3552）。
         crate::interrupt::check_now_at("alter_type_final").map_err(CatalogError::Interrupted)?;
         Ok(())
     }
@@ -20408,7 +20403,7 @@ pub(crate) fn referencing_foreign_keys_with(
     let mut referencing = Vec::new();
     for (name, bytes) in candidates {
         if interruptible {
-            crate::interrupt::check_now_reason_at("referencing_fks_decode")
+            crate::interrupt::check_now_at("referencing_fks_decode")
                 .map_err(CatalogError::Interrupted)?;
         }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);

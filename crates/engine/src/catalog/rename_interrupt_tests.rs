@@ -1,5 +1,5 @@
 //! 共有 write txn 上の `RENAME TO`・`RENAME COLUMN`・`ALTER COLUMN TYPE`（Issue #3552）の中断確認点の
-//! 固定テスト。各確認点（`interrupt::check_now_reason_at` の名前）を通過ごとに 1 回ずつ期限超過にして、
+//! 固定テスト。各確認点（`interrupt::check_now_at`・`check_reason_at` の名前）を通過ごとに 1 回ずつ期限超過にして、
 //! 同じ名前の確認点で `CatalogError::Interrupted` になり、txn を破棄すると何も変わらないことを確かめる。
 //! 確認点を消す・別の名前へ付け替える・順序を入れ替えると、較正した通過列が変わって落ちる。
 //! 長い走査ループの確認点（間引き付き）は、スコープ内の最初の通過だけが時計を読むため、ここでは最初の通過だけを固定する。
@@ -110,8 +110,7 @@ fn rename_table_checkpoints_each_fire_and_leave_nothing() {
         true,
         &[
             "rename_views",
-            // 間引き付きの確認は、スコープ内の最初の通過だけが時計を読む（以降は 1024 回に 1 回）。
-            "referencing_fks_scan",
+            // 即時確認（`check_now_at`）が先に時計を読むと、直後の間引き付きの確認は時計を読まない（間引きの周期が進む）。
             "referencing_fks_decode",
             "rename_index_defs",
             "rename_triggers",
@@ -265,6 +264,54 @@ fn final_checks_detect_client_gone_before_recording_ddl() {
     });
 }
 
+/// FK 逆引きの候補のデコードループ（`referencing_fks_decode`）は、期限だけでなく切断（poll スタック）も評価する。
+/// 期限を張らず、poll が最後の呼び出しで `ClientGone` を返す形で、そのループの確認点で中断することを固定する
+/// （期限しか見ない確認では poll が一度も呼ばれず、中断しない）。
+#[test]
+fn referencing_fks_decode_loop_detects_client_gone() {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage("fks-decode-gone");
+    fixture(&storage);
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let txn = storage.begin_write_txn().expect("begin");
+        let found = referencing_foreign_keys_with(&txn, "t", true).expect("calibration run");
+        assert_eq!(found.len(), 1);
+        calls.get()
+    };
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let txn = storage.begin_write_txn().expect("begin");
+    let _ = take_site_log();
+    let err =
+        referencing_foreign_keys_with(&txn, "t", true).expect_err("the decode loop detects it");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{err:?}"
+    );
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|r| r.3)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fired.first().copied(),
+        Some("referencing_fks_decode"),
+        "{fired:?}"
+    );
+}
+
 // --- 間引き付きの確認点（長い走査ループ）の固定 --------------------------------------------------
 //
 // 間引き付きの確認はスコープ内で間引きカウンタを共有し、データの少ない fixture では最初の通過しか時計を
@@ -404,9 +451,20 @@ mod stride_sites {
                     "policy_sweep_1",
                     "policy_sweep_3",
                     "policy_sweep_4",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
+                    "rename_acl",
                     "rename_children",
                     "rename_final",
+                    "rename_index_defs",
+                    "rename_key_indexes",
+                    "rename_ledgers",
+                    "rename_owners",
+                    "rename_policies",
+                    "rename_row_security",
+                    "rename_sequences",
+                    "rename_triggers",
+                    "rename_views",
                     "row_security_sweep_1",
                     "row_security_sweep_3",
                     "row_security_sweep_4",
@@ -431,9 +489,12 @@ mod stride_sites {
                     "catalog_scan_7",
                     "key_index_scan_5",
                     "policy_sweep_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
+                    "rename_column_acl",
                     "rename_column_children",
                     "rename_column_final",
+                    "rename_column_sequences",
                     "sequence_owner_scan_1",
                 ],
             ),
@@ -448,9 +509,12 @@ mod stride_sites {
                     "catalog_scan_7",
                     "key_index_scan_5",
                     "policy_sweep_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
+                    "rename_column_acl",
                     "rename_column_children",
                     "rename_column_final",
+                    "rename_column_sequences",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
                 ],
@@ -459,10 +523,12 @@ mod stride_sites {
                 "ALTER TABLE u ALTER COLUMN body TYPE CHAR(3)",
                 &[
                     "alter_type_final",
+                    "alter_type_guards",
                     "catalog_scan_8",
                     "column_rewrite_scan_2",
                     "key_index_scan_5",
                     "policy_sweep_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],
             ),
@@ -470,6 +536,7 @@ mod stride_sites {
                 "ALTER TABLE u ALTER COLUMN body TYPE VARCHAR(20) USING body::varchar",
                 &[
                     "alter_type_final",
+                    "alter_type_guards",
                     "catalog_scan_10",
                     "catalog_scan_11",
                     "catalog_scan_12",
@@ -479,6 +546,7 @@ mod stride_sites {
                     "column_rewrite_scan_1",
                     "key_index_scan_5",
                     "policy_sweep_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],
             ),
@@ -486,6 +554,7 @@ mod stride_sites {
                 "ALTER TABLE u ALTER COLUMN p TYPE BIGINT USING p + 0",
                 &[
                     "alter_type_final",
+                    "alter_type_guards",
                     "catalog_scan_10",
                     "catalog_scan_11",
                     "catalog_scan_12",
@@ -496,9 +565,11 @@ mod stride_sites {
                     "constraint_scan_3",
                     "constraint_scan_5",
                     "constraint_scan_6",
+                    "fk_verify_final",
                     "key_index_scan_4",
                     "key_index_scan_5",
                     "policy_sweep_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],
             ),
@@ -509,6 +580,7 @@ mod stride_sites {
                     "key_index_scan_5",
                     "key_index_scan_6",
                     "key_index_scan_9",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],
             ),
@@ -525,8 +597,10 @@ mod stride_sites {
                     "constraint_scan_5",
                     "constraint_scan_6",
                     "ddl_final",
+                    "fk_verify_final",
                     "key_index_scan_3",
                     "key_index_scan_5",
+                    "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],
             ),
