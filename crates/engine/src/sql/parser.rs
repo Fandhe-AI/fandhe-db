@@ -3696,6 +3696,13 @@ pub fn validate_search_limit(raw: u32) -> Result<usize, SqlSurfaceError> {
 /// `limits.max_result_rows()`（起動時 CLI `--max-result-rows`。既定は従来の 10,000）。
 /// 下限（`LIMIT 0` 拒否）・エラー分類（`22000`）は既定版と同一で、メッセージの範囲表示だけが
 /// 設定値に追随する。`EngineCore` の束縛経路と NoSQL 表層（`limit`）が共有する単一実装。
+/// `LIMIT` の生値が下限（1）を下回るか（`LIMIT 0` は拒否）。上限は設定値依存のため含めない。
+/// [`validate_search_limit_with`] と、`sql::subquery::inner_statement_shape_accepted`（カタログ・設定に依存しない
+/// 純粋な判定）が共有する。
+pub(crate) fn search_limit_below_minimum(raw: u32) -> bool {
+    raw == 0
+}
+
 pub fn validate_search_limit_with(
     raw: u32,
     limits: &crate::result_limits::ResultLimits,
@@ -3703,7 +3710,7 @@ pub fn validate_search_limit_with(
     let limit = usize::try_from(raw)
         .map_err(|_| SqlSurfaceError::invalid_input(format!("malformed LIMIT value: {raw}")))?;
     let max = limits.max_result_rows();
-    if limit == 0 || limit > max {
+    if search_limit_below_minimum(raw) || limit > max {
         return Err(SqlSurfaceError::invalid_input(format!(
             "LIMIT {limit} out of range (must be 1..={max})"
         )));

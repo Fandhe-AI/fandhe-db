@@ -1420,8 +1420,8 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 /// （`sql::subquery::inner_statement_shape_accepted`。用途ごとに単一表の走査と、スカラー用途の集計だけを受理）が
 /// 受理した形だけを依存先（内側の表・ビュー・不在の名前を含む）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
 /// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
-/// 内側の表の実在・相関参照はカタログ依存で純粋な判定に含まれないため、その 2 形（相関 `EXISTS`・不在の表）は
-/// SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
+/// 内側の表の実在・相関参照・列の束縛と式の型・`SELECT *` の列数はカタログ依存で純粋な判定に含まれないため、その形
+/// （相関 `EXISTS`・不在の表・`SELECT *`・式の型の不一致。表の第 3 項が `true`）は SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
 /// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。受け皿は #3641。
 // intentional: docs/design/sql-cursor-with-hold.md
 // tracked: #3641
@@ -1429,11 +1429,11 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_path_accepts() {
     use redb::ReadableDatabase;
     let f = fx("selpriv-held-filter-forms");
-    f.admin_run("CREATE TABLE cz (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE cz (n BIGINT, m BIGINT, embedding VECTOR(2))");
     f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
     f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
     // (述語, 閉包に含まれるべき表。`None` は固定のエラーで拒否される形, カタログ依存で SELECT と食い違いうる形か)
-    let forms: [(&str, Option<&[&str]>, bool); 15] = [
+    let forms: &[(&str, Option<&[&str]>, bool)] = &[
         ("n IN (SELECT n FROM cz)", Some(&["cz"]), false),
         (
             "EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)",
@@ -1469,6 +1469,35 @@ fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_pat
         ("n IN (SELECT n FROM (SELECT n FROM cz) d)", None, false),
         ("n IN (SELECT 1)", None, false),
         ("n IN (SELECT n FROM cz GROUP BY n)", None, false),
+        // 共有の純粋な判定が拒否する形（検査ごとに 1 形。投影列数・集計項目数・`LIMIT 0`・DISTINCT・HAVING）。
+        ("n IN (SELECT n, m FROM cz)", None, false),
+        ("n = ANY (SELECT n, m FROM cz)", None, false),
+        ("n = (SELECT n, m FROM cz LIMIT 1)", None, false),
+        ("n = (SELECT count(*), sum(n) FROM cz)", None, false),
+        ("n IN (SELECT n FROM cz LIMIT 0)", None, false),
+        ("EXISTS (SELECT n FROM cz LIMIT 0)", None, false),
+        ("n = (SELECT n FROM cz LIMIT 0)", None, false),
+        ("n IN (SELECT DISTINCT n FROM cz)", None, false),
+        (
+            "n = (SELECT count(*) FROM cz HAVING count(*) > 0)",
+            None,
+            false,
+        ),
+        // 受理される形（`EXISTS` は投影列数を見ない。スカラーの GROUP BY つき集計・LIMIT／OFFSET つき走査）。
+        ("EXISTS (SELECT n, m FROM cz)", Some(&["cz"]), false),
+        (
+            "n = (SELECT count(*) FROM cz GROUP BY n)",
+            Some(&["cz"]),
+            false,
+        ),
+        (
+            "n IN (SELECT n FROM cz LIMIT 5 OFFSET 1)",
+            Some(&["cz"]),
+            false,
+        ),
+        // カタログ依存の検査（`SELECT *` の列数・式の型）は指紋では判定せず、SELECT だけが失敗する。
+        ("n IN (SELECT * FROM cz)", Some(&["cz"]), true),
+        ("n IN (SELECT upper(n) FROM cz)", Some(&["cz"]), true),
     ];
     for (i, (pred, expect, catalog_dependent)) in forms.iter().enumerate() {
         let name = format!("vf{i}");

@@ -728,15 +728,51 @@ fn inner_scan_has_projection_subquery(validated: &ValidatedScan) -> bool {
     !validated.scalar_subquery_items.is_empty()
 }
 
-/// 検証済みの内側の文が、`intent` の用途で実行時に受理される形か（カタログを引かない純粋な判定。
-/// 受理する形は単一表の走査〔ウィンドウ関数・投影位置のサブクエリなし〕と、スカラー用途の集計だけ）。
-/// 実行側は同じ規則を [`execute_inner_query_with_meta`] の分岐で適用し、`catalog::privilege` の定義の指紋
-/// （集計項目の `FILTER` 内の副問い合わせの依存先の列挙。`sql::allowlist`）はこの関数が受理した形だけを列挙する。
-/// 内側の表の実在・相関参照・列の存在はカタログに依存するため、この判定には含まれない。
+/// 内側 Scan の投影列数（`SELECT *` はスキーマ依存のため `None`）。値用途（`IN`・量化比較・スカラー）の
+/// 「ちょうど 1 列」検査（[`inner_scan_prechecks`]）と [`inner_statement_shape_accepted`] が共有する。
+fn inner_scan_projection_len(validated: &ValidatedScan) -> Option<usize> {
+    match &validated.projection {
+        Projection::All => None,
+        Projection::Columns(names) => Some(names.len()),
+        Projection::Items(items) => Some(items.len()),
+    }
+}
+
+/// 内側の集計が集計項目をちょうど 1 つだけ持つか（スカラー用途の検査。[`inner_aggregate_prechecks`] と
+/// [`inner_statement_shape_accepted`] が共有する）。
+fn inner_aggregate_has_single_item(validated: &ValidatedAggregate) -> bool {
+    validated.items.len() == 1
+}
+
+/// 内側 Scan の明示 `LIMIT` が下限（`LIMIT 0`）を下回るか（`22000`。用途によらず拒否する。実行側の
+/// `validate_search_limit_with` と同じ [`super::parser::search_limit_below_minimum`] を使う）。
+/// 上限は設定値（`--max-result-rows`）依存のため純粋な判定には含めない。
+fn inner_scan_limit_below_minimum(validated: &ValidatedScan) -> bool {
+    !validated.limit_implicit && super::parser::search_limit_below_minimum(validated.limit)
+}
+
+/// 検証済みの内側の文が、`intent` の用途で実行時に受理される形か（カタログ・設定値を引かない純粋な判定）。
+///
+/// 受理する形は次のとおり。単一表の走査は、ウィンドウ関数なし・投影位置のサブクエリなし・`LIMIT 0` でない・値用途
+/// （`EXISTS` 以外）では投影がちょうど 1 列（`SELECT *` を除く）。集計は、スカラー用途で集計項目がちょうど 1 つ。
+///
+/// 実行側は同じ検査を [`execute_inner_query_with_meta`] 以下の事前検査・束縛で行い（各検査の本体は上の共有関数）、
+/// `catalog::privilege` の定義の指紋（集計項目の `FILTER` 内の副問い合わせの依存先の列挙。`sql::allowlist`）は
+/// この関数が受理した形だけを列挙する。次の検査はカタログ・設定値に依存するため含めない（実行時だけで失敗する）。
+/// 内側の表の実在・相関参照・列の束縛と式の型（`42P01`・`42601`・`42804` 等）、`SELECT *` の列数、
+/// `LIMIT` の上限（`--max-result-rows`）。
 pub(crate) fn inner_statement_shape_accepted(stmt: &Statement, intent: InnerScanIntent) -> bool {
     match stmt {
-        Statement::Scan(v) => !inner_scan_has_window(v) && !inner_scan_has_projection_subquery(v),
-        Statement::Aggregate(_) => intent_accepts_aggregate(intent),
+        Statement::Scan(v) => {
+            !inner_scan_has_window(v)
+                && !inner_scan_has_projection_subquery(v)
+                && !inner_scan_limit_below_minimum(v)
+                && (intent == InnerScanIntent::ExistenceOnly
+                    || inner_scan_projection_len(v).is_none_or(|n| n == 1))
+        }
+        Statement::Aggregate(v) => {
+            intent_accepts_aggregate(intent) && inner_aggregate_has_single_item(v)
+        }
         _ => false,
     }
 }
@@ -800,12 +836,10 @@ fn inner_scan_prechecks(
         // 追加 codex-review P1 指摘の自己点検: 必要以上の投影で走査コストを払って
         // から拒否する問題を避ける。`resolve_in_subquery` 等の実行後チェックは
         // 想定外の構成を取りこぼさないための多層防御として残す）。
-        let projected_len = match &validated.projection {
-            Projection::All => {
-                usize::from(inner_schema.has_pseudo_id()) + inner_schema.columns.len()
-            }
-            Projection::Columns(names) => names.len(),
-            Projection::Items(items) => items.len(),
+        let projected_len = match inner_scan_projection_len(validated) {
+            Some(n) => n,
+            // `SELECT *` の列数はスキーマに依存する（カタログ依存。純粋な判定には含めない）。
+            None => usize::from(inner_schema.has_pseudo_id()) + inner_schema.columns.len(),
         };
         if projected_len != 1 {
             return Err(SqlSurfaceError::unsupported(
@@ -826,7 +860,7 @@ fn inner_aggregate_prechecks(
     outer_scopes: &[&TableSchema],
     read_txn: &impl crate::storage::read_source::ReadSource,
 ) -> Result<InnerPrecheck, SqlSurfaceError> {
-    if validated.items.len() != 1 {
+    if !inner_aggregate_has_single_item(validated) {
         return Err(SqlSurfaceError::unsupported(
             "subquery used as a value must select exactly one column",
         ));
