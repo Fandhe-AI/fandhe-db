@@ -18893,6 +18893,13 @@ pub(crate) fn table_lookup_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::Invalid(detail) if detail == ROW_IDENTITY_UNSUPPORTED_MESSAGE => {
             SqlSurfaceError::FeatureNotSupported { detail }
         }
+        // `WITH HOLD` カーソルの定義の指紋が LATERAL の保留の本文を拒否する固定文言（Issue #3641）も `0A000`。
+        CatalogError::Invalid(detail)
+            if detail == privilege::HELD_CURSOR_LATERAL_DEFINITION_MESSAGE
+                || detail == privilege::HELD_CURSOR_FILTER_DEFINITION_MESSAGE =>
+        {
+            SqlSurfaceError::FeatureNotSupported { detail }
+        }
         CatalogError::Invalid(detail) => {
             SqlSurfaceError::unsupported(format!("malformed table reference: {detail}"))
         }
@@ -18976,6 +18983,81 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
         return Ok(true);
     }
     sequence::sequence_exists_in(src, key)
+}
+
+/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。DDL 済みの Tx の
+/// トリガの事前判定だけが使う）。本体は `dependency` モジュール。再公開の宣言を増やさず、行番号に依存する検査
+/// （`tests/table_rls/table_generation_bump_coverage.rs`）の対象行を動かさないため、ここに薄い入口として置く。
+pub(crate) fn truncate_closure_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: DropBehavior,
+) -> std::result::Result<dependency::TruncateClosure, TruncateClosureError> {
+    dependency::truncate_closure_interruptible_in_txn(write_txn, tables, behavior)
+}
+
+/// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を
+/// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
+/// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。
+/// 各表の走査は [`MAX_LIST_TABLES`] 件で打ち切り、超過は `Err`（fail-closed）。
+pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+) -> Result<std::collections::HashSet<String>> {
+    let mut keys = std::collections::HashSet::new();
+    for def in [VIEWS_TABLE, materialized::MATERIALIZED_VIEWS_TABLE] {
+        let table = match src.open_table(def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut count = 0usize;
+        for entry in table.iter()? {
+            count += 1;
+            if count > MAX_LIST_TABLES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many views: exceeds {MAX_LIST_TABLES}"
+                )));
+            }
+            crate::interrupt::check_reason_at("non_table_keys_views")
+                .map_err(CatalogError::Interrupted)?;
+            let (key, _value) = entry?;
+            keys.insert(key.value().to_string());
+        }
+    }
+    match src.open_table(sequence::SEQUENCES_TABLE) {
+        Ok(table) => {
+            let mut count = 0usize;
+            for entry in table.iter()? {
+                count += 1;
+                if count > sequence::MAX_SEQUENCES {
+                    return Err(CatalogError::Invalid(format!(
+                        "too many sequences: exceeds {}",
+                        sequence::MAX_SEQUENCES
+                    )));
+                }
+                crate::interrupt::check_reason_at("non_table_keys_sequences")
+                    .map_err(CatalogError::Interrupted)?;
+                let (key, _value) = entry?;
+                keys.insert(sequence::sequence_entry_name(key.value()));
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(keys)
+}
+
+/// `key` が表として登録済みかを読み取り源で判定する（ビュー・matview・SEQUENCE は見ない。Issue #3546。
+/// 同じ Tx のビュー・SEQUENCE の削除を write txn の走査結果で判定する経路が、確定済みカタログの表だけを引くために使う）。
+pub(crate) fn table_exists_in_source<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    key: &str,
+) -> Result<bool> {
+    match src.open_table(CATALOG_TABLE) {
+        Ok(t) => Ok(t.get(key)?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `key` が表・ビュー・matview のいずれかとして登録済みかを読み取り源で判定する。
@@ -19916,6 +19998,24 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
     parent_table: &str,
 ) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    referencing_foreign_keys_scan_in_txn(write_txn, parent_table, false)
+}
+
+/// [`referencing_foreign_keys_in_txn`] の、走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。DDL 済みの
+/// Tx のトリガ判定が使う新しい経路だけ。既存の DML・COMMIT・分割実行の経路は変えない）。
+pub(crate) fn referencing_foreign_keys_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    parent_table: &str,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
+    referencing_foreign_keys_scan_in_txn(write_txn, parent_table, true)
+}
+
+/// 中断確認の有無を切り替える本体（`interruptible` が偽なら従来と完全に同一）。
+fn referencing_foreign_keys_scan_in_txn(
+    write_txn: &redb::WriteTransaction,
+    parent_table: &str,
+    interruptible: bool,
+) -> Result<Vec<(TableSchema, ForeignKeyDef)>> {
     // FK を持ちうる全版の接頭辞（[`FK_BEARING_FORMAT_VERSIONS`]）を候補にする。
     // 新しい FK 保持版（v12 等）を追加した際にここを見落とすと、`DROP TABLE` の
     // `2BP01` 判定・参照先側の書き込み検査（`constraint::enforce_referencing_rows_in_txn`）
@@ -19932,6 +20032,10 @@ pub(crate) fn referencing_foreign_keys_in_txn(
         };
         let mut candidates = Vec::new();
         for entry in table.iter()? {
+            if interruptible {
+                crate::interrupt::check_reason_at("referencing_fks_scan")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             let (key, value) = entry?;
             if !prefixes.iter().any(|p| value.value().starts_with(p)) {
                 continue;
@@ -19947,6 +20051,10 @@ pub(crate) fn referencing_foreign_keys_in_txn(
     };
     let mut referencing = Vec::new();
     for (name, bytes) in candidates {
+        if interruptible {
+            crate::interrupt::check_now_reason_at("referencing_fks_decode")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
         let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
         for fk in &schema.foreign_keys {

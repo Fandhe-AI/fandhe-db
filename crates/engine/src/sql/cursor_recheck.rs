@@ -240,7 +240,9 @@ fn estimate_retained_bytes(p: &HeldCursorPremise) -> usize {
             .saturating_add(std::mem::size_of::<RelationFingerprintEntry>())
             .saturating_add(match &e.identity {
                 RelationIdentity::View(b) | RelationIdentity::MaterializedView(b) => b.capacity(),
-                RelationIdentity::Missing | RelationIdentity::Table => 0,
+                RelationIdentity::Missing
+                | RelationIdentity::Table
+                | RelationIdentity::TableSchema(_) => 0,
             })
             .saturating_add(e.table_definition.capacity());
     }

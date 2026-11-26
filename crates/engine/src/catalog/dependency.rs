@@ -108,6 +108,26 @@ pub(crate) fn truncate_closure_in_txn(
     tables: &[String],
     behavior: super::DropBehavior,
 ) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_scan_in_txn(write_txn, tables, behavior, false)
+}
+
+/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
+/// DDL 済みの Tx のトリガの事前判定だけが使う。既存の `TRUNCATE` の実行・他の呼び出しは変えない）。
+pub(crate) fn truncate_closure_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: super::DropBehavior,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
+    truncate_closure_scan_in_txn(write_txn, tables, behavior, true)
+}
+
+/// 中断確認の有無を切り替える本体（`interruptible` が偽なら従来と完全に同一）。
+fn truncate_closure_scan_in_txn(
+    write_txn: &redb::WriteTransaction,
+    tables: &[String],
+    behavior: super::DropBehavior,
+    interruptible: bool,
+) -> std::result::Result<TruncateClosure, TruncateClosureError> {
     let mut all: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for t in tables {
@@ -119,7 +139,16 @@ pub(crate) fn truncate_closure_in_txn(
     let mut cursor = 0usize;
     while let Some(parent) = all.get(cursor).cloned() {
         cursor += 1;
-        let mut children: Vec<String> = referencing_foreign_keys_in_txn(write_txn, &parent)?
+        if interruptible {
+            crate::interrupt::check_reason_at("truncate_closure")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        let referencing = if interruptible {
+            super::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?
+        } else {
+            referencing_foreign_keys_in_txn(write_txn, &parent)?
+        };
+        let mut children: Vec<String> = referencing
             .into_iter()
             .map(|(child, _)| child.name)
             .filter(|name| *name != parent)
@@ -1353,5 +1382,288 @@ mod tests {
         storage.drop_view("v").expect("drop view");
         storage.drop_table("c").expect("drop child");
         storage.drop_table("p").expect("drop parent");
+    }
+
+    // ---- DDL 済みの Tx のトリガ判定が使う走査の中断確認（Issue #3546）----
+
+    /// `n` 回目の `poll` で中断を確定するスコープ（間引きのため、先頭の確認点で 1 回、
+    /// 以降は即時評価の確認点だけが `poll` を呼ぶ）。
+    fn cancel_on_nth_poll(n: u32) -> crate::interrupt::InterruptGuard {
+        let mut calls = 0u32;
+        crate::interrupt::InterruptScope::install(Box::new(move || {
+            calls += 1;
+            (calls == n).then_some(crate::interrupt::InterruptReason::UserCancel)
+        }))
+    }
+
+    fn fired_sites() -> Vec<&'static str> {
+        crate::interrupt::take_site_log()
+            .iter()
+            .filter(|r| r.3)
+            .map(|r| r.0)
+            .collect()
+    }
+
+    /// 逆参照の走査: 新しい版だけが走査・復号の各確認点で `Interrupted` になり、従来の版は同じスコープでも
+    /// 確認しない（既存の DML・COMMIT・分割実行の経路を変えない）。走査の確認点は poll（間引き付き）、復号の確認点は
+    /// 期限（時計の読み出し）で、確認点の名前は発火の記録で識別する。
+    #[test]
+    fn referencing_scan_checks_only_in_the_interruptible_variant() {
+        use crate::interrupt::{
+            clock_reads, schedule_clock_jump, take_site_log, DeadlineScope, StatementDeadline,
+        };
+        const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+        let (storage, _g) = open("dep-fk-interrupt");
+        storage.create_table(&parent_table("a")).expect("a");
+        storage.create_table(&child_table("b", "a")).expect("b");
+        // 走査の確認点（poll の先頭の確認）。
+        {
+            let txn = storage.begin_write_txn().expect("begin write");
+            let _ = take_site_log();
+            let _scope = cancel_on_nth_poll(1);
+            assert_eq!(
+                referencing_foreign_keys_in_txn(&txn, "a")
+                    .expect("plain")
+                    .len(),
+                1
+            );
+            assert!(fired_sites().is_empty());
+            let _ = take_site_log();
+            let err = crate::catalog::referencing_foreign_keys_interruptible_in_txn(&txn, "a")
+                .expect_err("interrupted");
+            assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+            assert_eq!(fired_sites().first().copied(), Some("referencing_fks_scan"));
+        }
+        // 復号の確認点（期限）。時計の読み出し回数を較正して、その読み出しだけで期限を超えさせる。
+        let txn = storage.begin_write_txn().expect("begin write");
+        let run = || crate::catalog::referencing_foreign_keys_interruptible_in_txn(&txn, "a");
+        let (base, log) = {
+            let _d =
+                DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+            let _ = take_site_log();
+            let base = clock_reads();
+            run().expect("calibration run");
+            (base, take_site_log())
+        };
+        let left = log
+            .iter()
+            .find(|(name, before, after, _)| *name == "referencing_fks_decode" && after > before)
+            .map(|(_, before, _, _)| *before - base)
+            .expect("the decode check reads the clock");
+        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+        let _ = take_site_log();
+        let _j = schedule_clock_jump(left, HOUR * 2);
+        let err = run().expect_err("the decode check fires");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+        assert_eq!(
+            fired_sites().first().copied(),
+            Some("referencing_fks_decode")
+        );
+    }
+
+    /// 非表の関係キーの収集（この PR が新設）: ビュー・SEQUENCE の各走査で中断できる。
+    #[test]
+    fn non_table_relation_keys_scan_is_interruptible() {
+        let (storage, _g) = open("dep-nontable-interrupt");
+        storage.create_table(&parent_table("a")).expect("a");
+        {
+            let txn = storage.begin_write_txn().expect("begin write");
+            let _ = crate::interrupt::take_site_log();
+            let _scope = cancel_on_nth_poll(1);
+            // ビューが無ければ SEQUENCE の確認点が最初の確認になる（SEQUENCE も無ければ確認点は無い）。
+            assert!(crate::catalog::non_table_relation_keys_in(&*txn)
+                .expect("no keys")
+                .is_empty());
+            assert!(fired_sites().is_empty());
+        }
+        storage
+            .create_view("v", "a", "SELECT a FROM a")
+            .expect("view");
+        {
+            let txn = storage.begin_write_txn().expect("begin write");
+            let _ = crate::interrupt::take_site_log();
+            let _scope = cancel_on_nth_poll(1);
+            let err = crate::catalog::non_table_relation_keys_in(&*txn).expect_err("interrupted");
+            assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+            assert_eq!(fired_sites().first().copied(), Some("non_table_keys_views"));
+        }
+        // ビューが無い DB では、SEQUENCE の走査が最初の確認点になる。
+        let (seq_storage, _g2) = open("dep-nontable-interrupt-seq");
+        let txn = seq_storage.begin_write_txn().expect("begin write");
+        crate::catalog::sequence::create_sequence_in_txn(
+            &txn,
+            "sq",
+            &crate::catalog::sequence::SequenceParams {
+                increment: 1,
+                min_value: 1,
+                max_value: i64::MAX,
+                start: 1,
+                cycle: false,
+            },
+        )
+        .expect("sequence");
+        let _ = crate::interrupt::take_site_log();
+        let _scope = cancel_on_nth_poll(1);
+        let err = crate::catalog::non_table_relation_keys_in(&*txn).expect_err("interrupted");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+        assert_eq!(
+            fired_sites().first().copied(),
+            Some("non_table_keys_sequences")
+        );
+    }
+
+    /// 子表のトリガ判定の走査: 新しい版だけが間引き付きの確認で `QueryCanceled`（`57014`）になり、従来の版は
+    /// 同じスコープでも確認せず、子表のトリガ（`SET NULL` → UPDATE）を従来どおり固定の `0A000` で拒否する。
+    #[test]
+    // tracked: #3533
+    fn referential_trigger_walk_is_interruptible_only_in_the_new_variant() {
+        use crate::catalog::trigger::{TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming};
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::tenant::TenantWriteError;
+        let (storage, _g) = open("dep-trigger-walk-interrupt");
+        storage.create_table(&parent_table("a")).expect("a");
+        let child = TableSchema::new("b", cols()).with_foreign_keys(vec![ForeignKeyDef::new(
+            vec!["b".to_string()],
+            "a".to_string(),
+            vec!["a".to_string()],
+            ReferentialAction::SetNull,
+            ReferentialAction::NoAction,
+        )]);
+        storage.create_table(&child).expect("b");
+        let def = TriggerDef {
+            id: 0,
+            name: "g".to_string(),
+            timing: TriggerTiming::After,
+            events: TriggerEvents::from_bits(TriggerEvents::UPDATE).expect("events"),
+            level: TriggerLevel::Row,
+            update_of: Vec::new(),
+            function_key: "f".to_string(),
+            tg_args: Vec::new(),
+            when_sql: None,
+        };
+        let func = crate::catalog::function::FunctionDef {
+            id: 1,
+            function_key: "f".to_string(),
+            params: Vec::new(),
+            return_type: Some(
+                crate::catalog::function::FunctionType::from_column_type(&ColumnType::Integer)
+                    .expect("type"),
+            ),
+            return_shape: crate::catalog::function::ReturnShape::Scalar,
+            language: crate::catalog::function::FunctionLanguage::Sql,
+            body_source: "SELECT 1".to_string(),
+            attrs: crate::catalog::function::FunctionAttributes::default(),
+            standard_body: false,
+        };
+        storage.create_function("tenant", &func).expect("function");
+        storage
+            .create_trigger_for_test("tenant", "b", &def)
+            .expect("trigger");
+        let txn = storage.begin_write_txn().expect("begin write");
+        let _scope = cancel_on_nth_poll(1);
+        let plain = crate::trigger::plan::reject_referential_child_triggers(
+            &txn,
+            "tenant",
+            "a",
+            TriggerEvents::DELETE,
+        );
+        assert!(
+            matches!(
+                plain,
+                Err(TenantWriteError::TriggerFailed(
+                    SqlSurfaceError::FeatureNotSupported { .. }
+                ))
+            ),
+            "{plain:?}"
+        );
+        let _ = crate::interrupt::take_site_log();
+        let new = crate::trigger::plan::reject_referential_child_triggers_interruptible(
+            &txn,
+            "tenant",
+            "a",
+            TriggerEvents::DELETE,
+        );
+        assert!(
+            matches!(
+                new,
+                Err(TenantWriteError::TriggerFailed(
+                    SqlSurfaceError::QueryCanceled { .. }
+                ))
+            ),
+            "{new:?}"
+        );
+        assert_eq!(fired_sites().first().copied(), Some("trigger_walk"));
+    }
+
+    /// `TRUNCATE` の対象集合: 新しい版だけが走査の確認点で中断し、従来の版は同じスコープでも確認しない。
+    /// `RESTRICT` で参照元が見つかる場合も、走査の前に確認されるので中断が優先される。
+    #[test]
+    fn truncate_closure_checks_only_in_the_interruptible_variant() {
+        use super::super::DropBehavior::{Cascade, Restrict};
+        let (storage, _g) = open("dep-trunc-interrupt");
+        storage.create_table(&parent_table("a")).expect("a");
+        storage.create_table(&child_table("b", "a")).expect("b");
+        for behavior in [Cascade, Restrict] {
+            let txn = storage.begin_write_txn().expect("begin write");
+            let names = vec!["a".to_string()];
+            let _ = crate::interrupt::take_site_log();
+            let _scope = cancel_on_nth_poll(1);
+            let plain = truncate_closure_in_txn(&txn, &names, behavior);
+            assert!(
+                !matches!(plain, Err(TruncateClosureError::Catalog(_))),
+                "{plain:?}"
+            );
+            assert!(fired_sites().is_empty());
+            let _ = crate::interrupt::take_site_log();
+            let err = truncate_closure_interruptible_in_txn(&txn, &names, behavior)
+                .expect_err("interrupted");
+            assert!(
+                matches!(
+                    err,
+                    TruncateClosureError::Catalog(CatalogError::Interrupted(_))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(fired_sites().first().copied(), Some("truncate_closure"));
+        }
+    }
+
+    /// 字句解析の結果で判定する: Tx 制御・`SET`/`SHOW`・`SELECT 1`・完全修飾名だけの文（先頭コメント・大文字小文字を含む）は
+    /// 関係名を解決しない文として非表キーの収集を省き、未修飾名を持つ文・字句解析できない文・`regclass` を含む文は走査する。
+    #[test]
+    fn statements_that_resolve_names_are_distinguished_by_tokens() {
+        use crate::sql::txn_overlay::statement_may_resolve_names as may;
+        for sql in [
+            "COMMIT",
+            "  -- note\n rollback to sp",
+            "/* c */ SAVEPOINT x",
+            "set search_path = s",
+            "SHOW x",
+            "BEGIN",
+            "SELECT 1",
+            "SELECT 'x'::regclass",
+            "UPDATE s.t SET a = 1",
+            "DELETE FROM s.t WHERE a = 1",
+            "TRUNCATE s.t",
+        ] {
+            assert!(!may(sql), "{sql}");
+        }
+        for sql in [
+            "UPDATE t SET a = 1",
+            "delete from t",
+            "-- c\nTRUNCATE t",
+            "SELECT a FROM t",
+            "INSERT INTO t VALUES (1)",
+            "SELECT 'unterminated",
+            "UPDATE \"current_date\" SET a = 1",
+            "TRUNCATE \"null\"",
+            "DELETE FROM \"user\" WHERE a = 1",
+            "INSERT INTO \"current_date\" (a) VALUES (1)",
+            "SELECT a FROM \"current_timestamp\"",
+            "CREATE TABLE t (a INTEGER)",
+            "DROP TABLE t",
+        ] {
+            assert!(may(sql), "{sql}");
+        }
     }
 }

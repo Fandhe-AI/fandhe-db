@@ -513,7 +513,7 @@ fn decode_meta(bytes: &[u8]) -> Result<u64> {
 }
 
 /// `name` を参照元とする matview の定義を write txn 内で取得する（表が未作成なら `None`）。
-fn load_def_in_txn(
+pub(crate) fn load_def_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<Option<MaterializedViewDef>> {
@@ -529,11 +529,33 @@ fn load_def_in_txn(
     }
 }
 
-/// 定義を書き戻す。
-fn store_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewDef) -> Result<()> {
-    let encoded = encode_materialized_view_def(def)?;
+/// 定義の `populated` だけを書き戻す（`REFRESH`・実体の書き込み・`WITH NO DATA` の各経路が呼ぶ）。
+/// 格納済みのバイト列の `populated` のバイト（先頭が `[版, populated, ...]` の固定位置）だけを差し替え、
+/// 再符号化した結果は書かない。再符号化すると、旧形式の列定義（例: VECTOR 列の旧フラグ）が新形式へ
+/// 書き換わり、意味の変わらない `REFRESH` で `WITH HOLD` カーソルの定義の指紋（Issue #3581）が変わってしまう。
+/// 一方で従来の再符号化が暗黙に掛けていた検査（[`validate_def_shape`]・列定義のスキーマ検証・上限）は、
+/// 復号した定義を [`encode_materialized_view_def`] へ通して同じ関数で掛け直す（2 重管理にしない。結果のバイト列は捨てる）。
+/// 不正な保存済み定義は `Err` となり、呼び出し元の Tx が破棄されて実体の削除などは確定しない。
+/// 定義が無い・版が不明・短すぎる値も fail-closed で `Err`。
+fn store_populated_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    populated: bool,
+) -> Result<()> {
     let mut table = write_txn.open_table_logged(MATERIALIZED_VIEWS_TABLE)?;
-    table.insert(def.name.as_str(), encoded.as_slice())?;
+    let mut bytes = match table.get(name)? {
+        Some(g) => g.value().to_vec(),
+        None => return Err(CatalogError::ViewNotFound(name.to_string())),
+    };
+    if bytes.first() != Some(&DEF_FORMAT_VERSION) {
+        return Err(corrupt("unknown materialized view definition version"));
+    }
+    encode_materialized_view_def(&decode_materialized_view_def(name, &bytes)?)?;
+    match bytes.get_mut(1) {
+        Some(flag) => *flag = u8::from(populated),
+        None => return Err(corrupt("truncated materialized view definition")),
+    }
+    table.insert(name, bytes.as_slice())?;
     Ok(())
 }
 
@@ -651,7 +673,7 @@ fn insert_def_in_txn(
     }
     table.insert(def.name.as_str(), encoded)?;
     drop(table);
-    // 定義の版（Issue #3581）。REFRESH は `store_def_in_txn` 側で定義を変えないため進めない。
+    // 定義の版（Issue #3581）。REFRESH は `store_populated_in_txn` で `populated` のバイトだけを変えるため進めない。
     super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
     // （Issue #2236。作成の全経路がこの関数を通る）。
@@ -728,10 +750,17 @@ fn unique_column_sets_in_txn(
 /// NULL を含むキーは distinct として数えない（表の一意索引と同じ正準キー）。重複は
 /// `UniqueConstraintViolation`（固定文言で、テナント・値・件数を含めない）。文脈をまたいだ
 /// 比較はしない（呼び出し側が文脈ごとに呼ぶ）。
-fn enforce_unique_rows(sets: &[Vec<usize>], rows: &[Vec<Value>]) -> Result<()> {
+fn enforce_unique_rows(
+    sets: &[Vec<usize>],
+    rows: &[Vec<Value>],
+    interruptible: bool,
+) -> Result<()> {
     for set in sets {
         let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for values in rows {
+            if interruptible {
+                crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+            }
             match crate::constraint::unique_key_from_values(set, values) {
                 Ok(Some(key)) => {
                     if !seen.insert(key) {
@@ -935,7 +964,7 @@ fn write_entities_in_txn(
     if entities.iter().any(|(_, rows)| rows.len() >= 2) {
         let sets = unique_column_sets_in_txn(write_txn, name, columns)?;
         for (_, rows) in entities {
-            enforce_unique_rows(&sets, rows)?;
+            enforce_unique_rows(&sets, rows, false)?;
         }
     }
     delete_all_meta_in_txn(write_txn, name)?;
@@ -1036,9 +1065,7 @@ pub(crate) fn finish_streamed_refresh_in_txn(
     def: &MaterializedViewDef,
     populated: bool,
 ) -> Result<()> {
-    let mut def = def.clone();
-    def.populated = populated;
-    store_def_in_txn(write_txn, &def)?;
+    store_populated_in_txn(write_txn, &def.name, populated)?;
     // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
     crate::storage::commit_log::note_ddl(write_txn, &def.name);
     bump_table_generation_in_txn(write_txn, &def.name)?;
@@ -1060,6 +1087,11 @@ pub(crate) fn is_context_local_failure(e: &CatalogError) -> bool {
 /// 1 文脈分の実体を write txn へ書く。評価結果の行値を呼び出し元が即座に解放できるよう、
 /// 文脈ごとに検査（文脈数上限・キー重複・行数上限）と符号化を済ませる。`seen` は書き込み済みの
 /// 文脈キーで、重複検出と文脈数上限の判定に使う。
+///
+/// `interruptible` は Tx 内の `CREATE MATERIALIZED VIEW` だけが真にする（符号化・一意性検査・挿入の各行ループで、
+/// 間引き付きの期限・切断の確認をする。検出した中断は [`CatalogError::Interrupted`] で返り、
+/// [`is_context_local_failure`] には落ちず、文脈によらず呼び出し元が `57014`〔Tx の持続時間なら `54000`〕で
+/// 伝播する）。autocommit・REFRESH は偽で、確認を足さず main と同じ。
 pub(crate) fn write_context_entity_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &MaterializedViewDef,
@@ -1067,6 +1099,7 @@ pub(crate) fn write_context_entity_in_txn(
     rows: &[Vec<Value>],
     seen: &mut Vec<ContextKey>,
     max_rows_per_context: usize,
+    interruptible: bool,
 ) -> Result<()> {
     if seen.len() >= MAX_MATVIEW_CONTEXTS {
         return Err(CatalogError::ViewLimitExceeded(
@@ -1087,7 +1120,7 @@ pub(crate) fn write_context_entity_in_txn(
     if rows.len() >= 2 {
         // UNIQUE 索引宣言があれば、この文脈の行だけで一意性を検査する（他文脈とは比較しない）。
         let sets = unique_column_sets_in_txn(write_txn, &def.name, &def.columns)?;
-        enforce_unique_rows(&sets, rows)?;
+        enforce_unique_rows(&sets, rows, interruptible)?;
     }
     // 符号化前提（テナント ID の非空・長さ上限）は行数に関係なく先に検査する。行ループ内だけで
     // 検査すると行 0 件の文脈で素通りし、行ありの文脈と成否が分かれる（空・非空の parity 崩れ）。
@@ -1104,6 +1137,9 @@ pub(crate) fn write_context_entity_in_txn(
         .try_reserve_exact(rows.len())
         .map_err(|_| CatalogError::Invalid("materialized view allocation failed".to_string()))?;
     for values in rows {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         let encoded = row_codec::encode_row(&schema, ctx.tenant_id(), Visibility::Private, values)
             .map_err(|_| {
                 CatalogError::Invalid(
@@ -1117,6 +1153,9 @@ pub(crate) fn write_context_entity_in_txn(
     let mut rows_table = write_txn.open_table_logged(rows_def)?;
     let mut meta_table = write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE)?;
     for (i, encoded) in encoded_rows.iter().enumerate() {
+        if interruptible {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
+        }
         rows_table.insert((key.as_bytes(), i as u64), encoded.as_slice())?;
     }
     meta_table.insert(
@@ -1216,6 +1255,20 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
 }
 
 impl Storage {
+    /// `name` が relation の名前空間（表・ビュー・索引・matview・SEQUENCE）で使用済みかを、**確定済みの
+    /// スナップショット（read txn）の点引きだけ**で返す（何も作らず、書き込み用の表を開かない）。Tx 内の
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS]` が、writer を取得した**後**に呼ぶ早期の存在確認専用
+    /// （Issue #3555）。writer を保持している間は他の commit が無く、先行する DDL を積んだ Tx の CREATE は
+    /// `core/txn_matview_ddl.rs` が `0A000` で拒否済みなので、スナップショットは write txn の起点と一致する。
+    /// 最終的な衝突判定（`42P07`・`IF NOT EXISTS` の skip）は `begin_streamed_create_in_txn` が write txn 上で行う。
+    pub(crate) fn relation_name_taken_snapshot(&self, name: &str) -> Result<bool> {
+        if self.relation_name_exists(name)? {
+            return Ok(true);
+        }
+        let read_txn = self.db().begin_read()?;
+        super::sequence::sequence_exists_in(&read_txn, name)
+    }
+
     /// matview 定義を登録する（実体なし・`populated = false`）。判定順は同一 write txn 内で
     /// 名前の衝突（`TableAlreadyExists`）→ 参照先の存在（`TableNotFound`）→ 件数上限
     /// （`ViewLimitExceeded`）→ 保存。
@@ -1285,11 +1338,10 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let mut def = load_def_in_txn(&write_txn, name)?
+        let def = load_def_in_txn(&write_txn, name)?
             .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
         write_entities_in_txn(&write_txn, name, &def.columns, entities, &keys)?;
-        def.populated = true;
-        store_def_in_txn(&write_txn, &def)?;
+        store_populated_in_txn(&write_txn, name, true)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, name);
         bump_table_generation_in_txn(&write_txn, name)?;
@@ -1302,12 +1354,12 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let mut def = load_def_in_txn(&write_txn, name)?
-            .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+        if load_def_in_txn(&write_txn, name)?.is_none() {
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
         delete_all_meta_in_txn(&write_txn, name)?;
         delete_rows_table_in_txn(&write_txn, name)?;
-        def.populated = false;
-        store_def_in_txn(&write_txn, &def)?;
+        store_populated_in_txn(&write_txn, name, false)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, name);
         bump_table_generation_in_txn(&write_txn, name)?;

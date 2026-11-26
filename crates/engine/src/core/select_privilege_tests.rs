@@ -968,3 +968,570 @@ fn latest_catalog_statements_check_acl_on_the_latest_catalog_in_a_transaction() 
     );
     assert_eq!(code(explain), "42501");
 }
+/// SQL の DDL で作った入れ子の matview について、`WITH HOLD` カーソルの照合に使う指紋
+/// （`relation_definition_fingerprint_in_txn`。Issue #3574・#3581）を取る。
+fn held_identity(f: &Fx, root: &str) -> Vec<crate::catalog::privilege::RelationFingerprintEntry> {
+    use redb::ReadableDatabase;
+    let rt = f.core.storage_for_test().db().begin_read().expect("read");
+    crate::catalog::privilege::relation_definition_fingerprint_in_txn(&rt, &[root.to_string()])
+        .expect("fingerprint")
+}
+
+/// SQL 経路の DDL で作った入れ子の matview でも、定義の指紋は基底表まで届く。基底表の `ALTER TABLE` で変わり、
+/// 行の書き込みでは変わらない。portal の失効判定（#1967）は基底表の変更で失効せず、挙動は変わらない。
+#[test]
+fn held_cursor_identity_reaches_base_table_of_sql_created_matviews() {
+    let f = fx("selpriv-held-identity");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_in AS SELECT n FROM v_in");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_out AS SELECT n FROM mv_in");
+    f.admin_run("GRANT SELECT ON mv_out TO alice");
+    let s = bound(f.alice, A, false);
+    let prepared = f
+        .core
+        .parse_sql_prepared_with_declared_in_session(&s, "SELECT n FROM mv_out", &[])
+        .expect("parse");
+    let txn = f.core.new_session_transaction();
+    let portal_identity = f
+        .core
+        .prepared_relation_identity_in_txn(&s, &txn, &prepared)
+        .expect("identity");
+
+    let before = held_identity(&f, "mv_out");
+    for n in ["mv_out", "mv_in", "v_in", "ca"] {
+        assert!(
+            before.iter().any(|e| e.name == n),
+            "{n} missing: {before:?}"
+        );
+    }
+    // 行の書き込みは文ごとに、宣言時相当の指紋と一致し続けることを確かめる（空表へ戻った後だけで比べない）。
+    for sql in [
+        "INSERT INTO ca (id, embedding, n) VALUES (1, '[1,2]', 1)",
+        "UPDATE ca SET n = 2",
+        "DELETE FROM ca",
+    ] {
+        f.admin_run(sql);
+        assert_eq!(before, held_identity(&f, "mv_out"), "changed after: {sql}");
+    }
+
+    f.admin_run("ALTER TABLE ca ADD COLUMN extra TEXT");
+    assert_ne!(before, held_identity(&f, "mv_out"));
+    f.core
+        .check_prepared_relation_identity(&s, &txn, &prepared, &portal_identity)
+        .expect("base table change must not invalidate the portal");
+}
+
+/// `suffix` で終わる名前の relation の内部キー（SCHEMA 配下は `#<id>.<name>`。表・ビュー・matview を引く）。
+fn internal_keys_named(f: &Fx, name: &str) -> Vec<String> {
+    use redb::{ReadableDatabase, ReadableTable};
+    let rt = f.core.storage_for_test().db().begin_read().expect("read");
+    let mut out = Vec::new();
+    let dot = format!(".{name}");
+    for def in [
+        crate::catalog::VIEWS_TABLE,
+        crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE,
+    ] {
+        if let Ok(t) = redb::ReadTransaction::open_table(&rt, def) {
+            for e in t.iter().expect("iter") {
+                let (k, _) = e.expect("row");
+                if k.value() == name || k.value().ends_with(&dot) {
+                    out.push(k.value().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 作成時の検証を通った正常な定義では、`WITH HOLD` カーソルの定義の指紋（Issue #3574）が誤って
+/// `CorruptSchema` にならない（誤拒否の確認）。作成が受理された形は、根にした指紋が `Ok` になることを固定する。
+/// CTE・導出表・`EXTRACT`・テナント SCHEMA 修飾の基底表・LIMIT の無い JOIN は作成時に拒否される（本文の許可形状外・
+/// `SchemaDependencyForbidden`）ため、指紋の対象にならない。この拒否が緩んだらこの表の `false` を直して再評価する。
+/// `search_path` による未修飾の解決は、保存本文が内部キーでも指紋が `Ok` になることを確かめる。
+#[test]
+fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
+    let f = fx("selpriv-held-valid-forms");
+    let mut s = bound(f.admin, A, true);
+    let mut run =
+        |sql: &str| -> bool { f.core.execute_sql_in_session(&ctx(A), &mut s, sql).is_ok() };
+    assert!(run("CREATE SCHEMA s"));
+    assert!(run("CREATE TABLE s.t (n BIGINT, embedding VECTOR(2))"));
+    // (文, 根の名前, 作成が受理されるか)
+    let cases: Vec<(&str, &str, bool)> = vec![
+        ("CREATE VIEW w_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "w_cte", false),
+        ("CREATE MATERIALIZED VIEW m_cte AS WITH c AS (SELECT n FROM ca) SELECT n FROM c", "m_cte", false),
+        ("CREATE VIEW w_shadow AS WITH cb AS (SELECT n FROM ca) SELECT n FROM cb", "w_shadow", false),
+        ("CREATE VIEW w_der AS SELECT n FROM (SELECT n FROM ca) AS d", "w_der", false),
+        ("CREATE VIEW w_ext AS SELECT EXTRACT(EPOCH FROM n) AS e FROM ca", "w_ext", false),
+        ("CREATE VIEW w_sch AS SELECT n FROM s.t", "w_sch", false),
+        ("CREATE MATERIALIZED VIEW m_sch AS SELECT n FROM s.t", "m_sch", false),
+        ("CREATE VIEW w_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "w_dist", true),
+        ("CREATE MATERIALIZED VIEW m_dist AS SELECT n FROM ca WHERE n IS DISTINCT FROM 1", "m_dist", true),
+        ("CREATE VIEW w_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "w_join", true),
+        ("CREATE MATERIALIZED VIEW m_join AS SELECT ca.n FROM ca JOIN cb ON ca.n = cb.n LIMIT 100", "m_join", true),
+        ("CREATE MATERIALIZED VIEW m_base AS SELECT n FROM ca", "m_base", true),
+        ("CREATE MATERIALIZED VIEW m_on_m AS SELECT n FROM m_base", "m_on_m", true),
+        ("CREATE MATERIALIZED VIEW m_on_w AS SELECT n FROM w_dist", "m_on_w", true),
+        ("CREATE MATERIALIZED VIEW m_on_wj AS SELECT n FROM w_join", "m_on_wj", true),
+        ("CREATE VIEW w_on_wj AS SELECT n FROM w_join", "w_on_wj", true),
+        ("CREATE VIEW w_al (x) AS SELECT n FROM ca", "w_al", true),
+        ("CREATE MATERIALIZED VIEW m_al (x) AS SELECT n FROM ca", "m_al", true),
+        ("CREATE VIEW w_two (x, y) AS SELECT n, embedding FROM ca", "w_two", true),
+        ("CREATE MATERIALIZED VIEW m_two (x) AS SELECT n, embedding FROM ca", "m_two", true),
+        ("CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca", "m_star", true),
+        ("CREATE VIEW w_chk AS SELECT n FROM ca WHERE n = 1 WITH CHECK OPTION", "w_chk", true),
+        ("CREATE OR REPLACE VIEW w_chk AS SELECT n FROM ca WHERE n = 2 WITH LOCAL CHECK OPTION", "w_chk", true),
+    ];
+    let mut checked = 0usize;
+    for (sql, name, expect_created) in &cases {
+        let created = run(sql);
+        assert_eq!(created, *expect_created, "creation outcome changed: {sql}");
+        if !created {
+            continue;
+        }
+        let keys = internal_keys_named(&f, name);
+        assert!(!keys.is_empty(), "{sql}: no stored relation");
+        for key in keys {
+            use redb::ReadableDatabase;
+            let rt = f.core.storage_for_test().db().begin_read().expect("read");
+            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+                &rt,
+                std::slice::from_ref(&key),
+            );
+            assert!(r.is_ok(), "{sql}: {r:?}");
+            if matches!(*name, "m_on_wj" | "w_on_wj") {
+                // JOIN ビューの上の定義は、JOIN ビューと両方の基底表まで閉包が届く。
+                let ids = r.expect("closure");
+                for n in ["w_join", "ca", "cb"] {
+                    assert!(
+                        ids.iter().any(|(k, _)| k == n),
+                        "{sql}: {n} missing: {ids:?}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    // search_path による未修飾の解決（保存本文が内部キーになりうる）。
+    assert!(run("SET search_path = s"));
+    for (sql, name) in [
+        ("CREATE VIEW w_sp AS SELECT n FROM t", "w_sp"),
+        ("CREATE MATERIALIZED VIEW m_sp AS SELECT n FROM t", "m_sp"),
+    ] {
+        assert!(run(sql), "{sql}");
+        let keys = internal_keys_named(&f, name);
+        assert_eq!(keys.len(), 1, "{sql}: stored keys {keys:?}");
+        let rt = {
+            use redb::ReadableDatabase;
+            f.core.storage_for_test().db().begin_read().expect("read")
+        };
+        let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        // 閉包に SCHEMA 配下の表 `s.t` の内部キー（`#<id>.t`）が含まれる（解決結果が保存本文に現れる）。
+        assert!(
+            ids.iter().any(|(k, id)| k.starts_with('#')
+                && k.ends_with(".t")
+                && matches!(
+                    id,
+                    crate::catalog::privilege::RelationIdentity::TableSchema(_)
+                )),
+            "{sql}: closure lacks s.t: {ids:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 8, "checked too few relations: {checked}");
+}
+
+/// SQL の DDL で定義を変えた後（基底表の `ADD COLUMN`・`RENAME COLUMN`・`CREATE OR REPLACE VIEW` で列を末尾に
+/// 追加・引用識別子の別名）も、作成時に受理された定義は `WITH HOLD` カーソルの指紋（Issue #3574）で誤って
+/// `CorruptSchema` にならない（誤拒否の確認）。
+#[test]
+fn held_cursor_identity_stays_valid_after_ddl_that_reshapes_definitions() {
+    let f = fx("selpriv-held-after-ddl");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| -> bool {
+        let r = f.core.execute_sql_in_session(&ctx(A), &mut s, sql);
+        r.is_ok()
+    };
+    let setup = [
+        "CREATE VIEW v_star AS SELECT * FROM ca",
+        "CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca",
+        "CREATE VIEW v_ren AS SELECT n FROM cb",
+        "CREATE VIEW v_q (\"Mixed\") AS SELECT n FROM cc",
+        "CREATE MATERIALIZED VIEW m_q (\"Mixed\") AS SELECT n FROM cc",
+        "CREATE VIEW v_rep AS SELECT n FROM ca",
+    ];
+    for sql in setup {
+        assert!(run(sql), "{sql}");
+    }
+    let ddl = [
+        "ALTER TABLE ca ADD COLUMN extra TEXT",
+        "ALTER TABLE cb RENAME COLUMN n TO n2",
+        "CREATE OR REPLACE VIEW v_rep AS SELECT n, embedding FROM ca",
+    ];
+    for sql in ddl {
+        assert!(run(sql), "{sql}");
+    }
+    for root in ["v_star", "m_star", "v_ren", "v_q", "m_q", "v_rep"] {
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: stored keys {keys:?}");
+        for key in keys {
+            use redb::ReadableDatabase;
+            let rt = f.core.storage_for_test().db().begin_read().expect("read");
+            let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(
+                &rt,
+                std::slice::from_ref(&key),
+            );
+            assert!(r.is_ok(), "{root}: {r:?}");
+        }
+    }
+}
+
+/// 実表 `lateral`（LATERAL の導入語と同じ綴り）を読む単純形のビューでも、指紋が取れて表まで届く。
+#[test]
+fn held_cursor_identity_handles_a_table_named_lateral() {
+    let f = fx("selpriv-held-lateral-name");
+    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW w_l AS SELECT n FROM \"lateral\"");
+    let keys = internal_keys_named(&f, "w_l");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let rt = {
+        use redb::ReadableDatabase;
+        f.core.storage_for_test().db().begin_read().expect("read")
+    };
+    let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+        .expect("closure");
+    assert!(
+        ids.iter().any(|(k, i)| k == "lateral"
+            && matches!(
+                i,
+                crate::catalog::privilege::RelationIdentity::TableSchema(_)
+            )),
+        "{ids:?}"
+    );
+}
+
+/// 共有の字句走査（作成・依存記録の経路）は導入語としての `LATERAL` を除外する。`lateral` という表が無くても、
+/// `FROM t, LATERAL unnest(t.arr)`・`LATERAL generate_series`・相関の `LATERAL` 派生表のビューは作成でき、
+/// 無関係な表 `lateral` を後から作って `DROP` しても依存（`2BP01`）にならない（作成・依存記録は変えない）。
+#[test]
+fn lateral_views_do_not_depend_on_an_unrelated_table_named_lateral() {
+    use crate::catalog::{ArrayElemType, ArrayType};
+    let f = fx("selpriv-lateral-no-dep");
+    f.core
+        .storage_for_test()
+        .create_table(&TableSchema::new(
+            "da",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new(
+                    "arr",
+                    ColumnType::Array(ArrayType::new(ArrayElemType::Integer, 16).expect("array")),
+                    true,
+                ),
+            ],
+        ))
+        .expect("array table");
+    let mut s = bound(f.admin, A, true);
+    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
+    for sql in [
+        "CREATE VIEW w_un AS SELECT d.id AS did, u.v AS v FROM da d, LATERAL unnest(d.arr) AS u(v) LIMIT 100",
+        "CREATE VIEW w_dt AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100",
+    ] {
+        assert_eq!(run(sql), "ok", "{sql}");
+    }
+    // 作成できるかどうかが、未対応の形（`0A000` など）であっても `lateral` の有無で変わらないことの確認用に、
+    // 先に表なしで試し、表を作った後に同じ文を試して同じ結果になることを固定する。
+    let gs = "CREATE VIEW w_gs AS SELECT d.id AS did, u.v AS v FROM ca d, LATERAL generate_series(1, d.n) AS u(v) LIMIT 100";
+    let before = run(gs);
+    assert_eq!(
+        run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))"),
+        "ok"
+    );
+    assert_eq!(run("DROP TABLE \"lateral\""), "ok");
+    assert_eq!(
+        run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))"),
+        "ok"
+    );
+    let after = run("CREATE VIEW w_gs2 AS SELECT d.id AS did, u.v AS v FROM ca d, LATERAL generate_series(1, d.n) AS u(v) LIMIT 100");
+    assert_eq!(
+        before, after,
+        "creation outcome must not depend on a table named lateral"
+    );
+}
+
+/// 構造検証が LATERAL の保留を返すビュー（左側の列の束縛が要る相関 LATERAL・`unnest`）は、`WITH HOLD` カーソルの定義の指紋で
+/// 固定のエラー（`0A000`）になる。ビューを根にしても、matview の下でも同じで、`CorruptSchema` ではない。受け皿は #3641。
+/// 閉包はカタログ（表定義・列の一覧）を読まない（`held_cursor_definition_identity_in_txn` はルックアップを受け取らない）。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn held_cursor_identity_rejects_lateral_deferred_views_with_a_fixed_error() {
+    use crate::catalog::{ArrayElemType, ArrayType};
+    let f = fx("selpriv-held-lateral-rejected");
+    f.core
+        .storage_for_test()
+        .create_table(&TableSchema::new(
+            "da",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new(
+                    "arr",
+                    ColumnType::Array(ArrayType::new(ArrayElemType::Integer, 16).expect("array")),
+                    true,
+                ),
+            ],
+        ))
+        .expect("array table");
+    f.admin_run("CREATE VIEW v_corr AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100");
+    f.admin_run("CREATE VIEW v_unnest AS SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(d.arr) AS u(x) LIMIT 100");
+    f.admin_run("CREATE MATERIALIZED VIEW m_corr AS SELECT * FROM v_corr");
+    for root in ["v_corr", "v_unnest", "m_corr"] {
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
+        use redb::ReadableDatabase;
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
+        assert!(
+            matches!(&r, Err(crate::catalog::CatalogError::Invalid(m)) if m == crate::catalog::privilege::HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+            "{root}: {r:?}"
+        );
+        let e = crate::catalog::table_lookup_error(r.expect_err("rejected"));
+        assert_eq!(e.wire_code(), "0A000", "{root}");
+    }
+}
+
+/// LATERAL を含まない本文は、予約語名・`lateral` 名の表を読んでも、指紋が取れて表まで届き、その表の変更で変わる
+/// （無関係な同名表の作成・変更では変わらない）。LATERAL の保留の本文だけが固定のエラーで拒否される（上のテスト）。
+#[test]
+fn held_cursor_identity_handles_keyword_named_tables_outside_lateral_bodies() {
+    let f = fx("selpriv-held-keyword-tables");
+    let names = ["group", "lateral", "distinct", "union", "join"];
+    for t in names {
+        f.admin_run(&format!(
+            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
+        ));
+        f.admin_run(&format!("CREATE VIEW v_{t} AS SELECT n FROM \"{t}\""));
+        f.admin_run(&format!(
+            "CREATE MATERIALIZED VIEW m_{t} AS SELECT n FROM v_{t}"
+        ));
+    }
+    let closure = |root: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{root}: {e:?}"))
+    };
+    for t in names {
+        for root in [format!("v_{t}"), format!("m_{t}")] {
+            let before = closure(&root);
+            assert!(before.iter().any(|(k, _)| k == t), "{root}: {before:?}");
+            f.admin_run("CREATE TABLE zzz_unrelated (n BIGINT, embedding VECTOR(2))");
+            f.admin_run("DROP TABLE zzz_unrelated");
+            assert_eq!(before.len(), closure(&root).len(), "{root}");
+            f.admin_run(&format!("ALTER TABLE \"{t}\" ADD COLUMN extra_{root} TEXT"));
+            assert_ne!(before, closure(&root), "{root}");
+        }
+    }
+}
+
+/// 集計項目の `FILTER (WHERE ...)` 内の副問い合わせだけが読む表も、`WITH HOLD` カーソルの定義の指紋の依存先に入り、その表の
+/// 変更で指紋が変わる（ビュー直接。FILTER つきの集計ビューの上の matview は作成時に拒否される `42601`。直接書いた保存済みの
+/// matview 本文は privilege のテストで固定）。実行時（`resolve_aggregate_item_filters`）は FILTER 内の表を読むが、
+/// 作成・依存記録が使う構造検証の relations は辿らない（共有の経路は変えない）。
+#[test]
+fn held_cursor_identity_follows_tables_read_only_inside_an_aggregate_filter() {
+    let f = fx("selpriv-held-agg-filter");
+    f.admin_run("CREATE TABLE cz (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW v_ex AS SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)) AS c FROM ca");
+    f.admin_run(
+        "CREATE VIEW v_in AS SELECT count(*) FILTER (WHERE n IN (SELECT n FROM cz)) AS c FROM ca",
+    );
+    f.admin_run("CREATE VIEW v_grp AS SELECT n, count(*) FILTER (WHERE n IN (SELECT n FROM cy)) AS c FROM ca GROUP BY n");
+    let closure = |root: &str| {
+        use redb::ReadableDatabase;
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
+            .unwrap_or_else(|e| panic!("{root}: {e:?}"))
+    };
+    for (root, table) in [("v_ex", "cz"), ("v_in", "cz"), ("v_grp", "cy")] {
+        let before = closure(root);
+        assert!(before.iter().any(|(k, _)| k == table), "{root}: {before:?}");
+        f.admin_run(&format!("ALTER TABLE {table} ADD COLUMN extra_{root} TEXT"));
+        assert_ne!(before, closure(root), "{root}: {table} must be tracked");
+    }
+}
+
+/// 意味を変えない書き直しの経路（権限の付与・剥奪・所有者・RLS・索引・実体の `REFRESH`〔`WITH NO DATA` を含む〕）では、
+/// 定義の指紋は変わらない。権限・所有者・RLS と、別のカタログだけを更新する索引操作（`CREATE INDEX`・条件つき `CREATE UNIQUE INDEX`・matview の索引）は定義の格納バイト列と別の表にあり、`REFRESH` は `populated`
+/// だけを差し替えるため（`COMMENT`・`ANALYZE`・`VACUUM` はこの文法に無い）。
+#[test]
+fn held_cursor_identity_ignores_rewrites_that_keep_the_definition() {
+    let f = fx("selpriv-held-rewrites");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_in AS SELECT n FROM v_in");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_out AS SELECT n FROM mv_in");
+    let before = held_identity(&f, "mv_out");
+    for sql in [
+        "GRANT SELECT ON mv_out TO alice",
+        "REVOKE SELECT ON mv_out FROM alice",
+        "GRANT SELECT ON ca TO alice",
+        "REVOKE SELECT ON ca FROM alice",
+        "GRANT SELECT ON v_in TO alice",
+        "GRANT SELECT ON mv_in TO alice",
+        "REFRESH MATERIALIZED VIEW mv_in",
+        "REFRESH MATERIALIZED VIEW mv_in WITH NO DATA",
+        "REFRESH MATERIALIZED VIEW mv_in",
+        "REFRESH MATERIALIZED VIEW mv_out",
+        "CREATE INDEX ix_ca ON ca (n)",
+        "CREATE INDEX ix_part ON ca (n) WHERE n > 1",
+        "CREATE UNIQUE INDEX ux_part ON ca (n) WHERE n > 5",
+        "CREATE INDEX ix_mv ON mv_in (n)",
+        "CREATE UNIQUE INDEX ux_mv ON mv_in (n)",
+        "ALTER TABLE ca OWNER TO alice",
+        "ALTER MATERIALIZED VIEW mv_in OWNER TO alice",
+        "ALTER VIEW v_in OWNER TO alice",
+        "ALTER TABLE ca ENABLE ROW LEVEL SECURITY",
+    ] {
+        f.admin_run(sql);
+        assert_eq!(before, held_identity(&f, "mv_out"), "changed after: {sql}");
+    }
+}
+
+/// 条件の無い `CREATE UNIQUE INDEX` は表の定義（`CATALOG_TABLE`）を更新して版を進めるため、指紋が変わる
+/// （意図どおり。表の定義の変更として失効にする）。条件つき・非 UNIQUE の索引は変えない
+/// （`held_cursor_identity_ignores_rewrites_that_keep_the_definition`）。
+#[test]
+fn held_cursor_identity_follows_an_unconditional_unique_index() {
+    let f = fx("selpriv-held-unique-index");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    let before = held_identity(&f, "v_in");
+    f.admin_run("CREATE UNIQUE INDEX ux_ca ON ca (n)");
+    assert_ne!(before, held_identity(&f, "v_in"));
+}
+
+/// 集計項目の `FILTER` 内の副問い合わせは作成時に検証されないため、作成できても実行時（`execute_inner_query`）が
+/// `42601` で失敗する形がある。`WITH HOLD` カーソルの定義の指紋は、実行側と共有する純粋な判定
+/// （`sql::subquery::inner_statement_shape_accepted`。用途ごとに単一表の走査と、スカラー用途の集計だけを受理）が
+/// 受理した形だけを依存先（内側の表・ビュー・不在の名前を含む）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
+/// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
+/// 内側の表の実在・相関参照・列の束縛と式の型・`SELECT *` の列数はカタログ依存で純粋な判定に含まれないため、その形
+/// （相関 `EXISTS`・不在の表・`SELECT *`・式の型の不一致。表の第 3 項が `true`）は SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない。SELECT のときは実行時のエラー
+/// 〔相関 `EXISTS` は `42601`、不在の表は `42P01`〕になる）。受け皿は #3641。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_path_accepts() {
+    use redb::ReadableDatabase;
+    let f = fx("selpriv-held-filter-forms");
+    f.admin_run("CREATE TABLE cz (n BIGINT, m BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    // (述語, 閉包に含まれるべき表。`None` は固定のエラーで拒否される形, カタログ依存で SELECT と食い違いうる形か)
+    let forms: &[(&str, Option<&[&str]>, bool)] = &[
+        ("n IN (SELECT n FROM cz)", Some(&["cz"]), false),
+        (
+            "EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)",
+            Some(&["cz"]),
+            true,
+        ),
+        (
+            "n IN (SELECT n FROM cz WHERE n IN (SELECT n FROM cy))",
+            Some(&["cz", "cy"]),
+            false,
+        ),
+        ("n = (SELECT count(*) FROM cz)", Some(&["cz"]), false),
+        ("n = (SELECT n FROM cz LIMIT 1)", Some(&["cz"]), false),
+        ("n = ANY (SELECT n FROM cz)", Some(&["cz"]), false),
+        (
+            "n IN (SELECT n FROM cz ORDER BY n LIMIT 3)",
+            Some(&["cz"]),
+            false,
+        ),
+        ("n IN (SELECT n FROM v_in)", Some(&["v_in"]), false),
+        ("n IN (SELECT n FROM nosuch)", Some(&["nosuch"]), true),
+        ("n IN (SELECT count(*) FROM cz)", None, false),
+        (
+            "EXISTS (SELECT 1 FROM cz JOIN cy ON cz.n = cy.n)",
+            None,
+            false,
+        ),
+        (
+            "n IN (SELECT cz.n FROM cz JOIN cy ON cz.n = cy.n)",
+            None,
+            false,
+        ),
+        ("n IN (SELECT n FROM (SELECT n FROM cz) d)", None, false),
+        ("n IN (SELECT 1)", None, false),
+        ("n IN (SELECT n FROM cz GROUP BY n)", None, false),
+        // 共有の純粋な判定が拒否する形（検査ごとに 1 形。投影列数・集計項目数・`LIMIT 0`・DISTINCT・HAVING）。
+        ("n IN (SELECT n, m FROM cz)", None, false),
+        ("n = ANY (SELECT n, m FROM cz)", None, false),
+        ("n = (SELECT n, m FROM cz LIMIT 1)", None, false),
+        ("n = (SELECT count(*), sum(n) FROM cz)", None, false),
+        ("n IN (SELECT n FROM cz LIMIT 0)", None, false),
+        ("EXISTS (SELECT n FROM cz LIMIT 0)", None, false),
+        ("n = (SELECT n FROM cz LIMIT 0)", None, false),
+        ("n IN (SELECT DISTINCT n FROM cz)", None, false),
+        (
+            "n = (SELECT count(*) FROM cz HAVING count(*) > 0)",
+            None,
+            false,
+        ),
+        // 受理される形（`EXISTS` は投影列数を見ない。スカラーの GROUP BY つき集計・LIMIT／OFFSET つき走査）。
+        ("EXISTS (SELECT n, m FROM cz)", Some(&["cz"]), false),
+        (
+            "n = (SELECT count(*) FROM cz GROUP BY n)",
+            Some(&["cz"]),
+            false,
+        ),
+        (
+            "n IN (SELECT n FROM cz LIMIT 5 OFFSET 1)",
+            Some(&["cz"]),
+            false,
+        ),
+        // カタログ依存の検査（`SELECT *` の列数・式の型）は指紋では判定せず、SELECT だけが失敗する。
+        ("n IN (SELECT * FROM cz)", Some(&["cz"]), true),
+        ("n IN (SELECT upper(n) FROM cz)", Some(&["cz"]), true),
+    ];
+    for (i, (pred, expect, catalog_dependent)) in forms.iter().enumerate() {
+        let name = format!("vf{i}");
+        f.admin_run(&format!(
+            "CREATE VIEW {name} AS SELECT count(*) FILTER (WHERE {pred}) AS c FROM ca"
+        ));
+        let select_ok = {
+            let mut s = bound(f.admin, A, true);
+            f.core
+                .execute_sql_in_session(&ctx(A), &mut s, &format!("SELECT c FROM {name}"))
+                .is_ok()
+        };
+        let keys = internal_keys_named(&f, &name);
+        assert_eq!(keys.len(), 1, "{pred}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
+        if !catalog_dependent {
+            assert_eq!(select_ok, r.is_ok(), "{pred}: select_ok={select_ok} {r:?}");
+        }
+        match expect {
+            Some(tables) => {
+                let got = r.unwrap_or_else(|e| panic!("{pred}: {e:?}"));
+                for t in *tables {
+                    assert!(got.iter().any(|(k, _)| k == t), "{pred}: {t} missing");
+                }
+            }
+            None => {
+                assert!(
+                    matches!(&r, Err(crate::catalog::CatalogError::Invalid(m)) if m == crate::catalog::privilege::HELD_CURSOR_FILTER_DEFINITION_MESSAGE),
+                    "{pred}: {r:?}"
+                );
+                let e = crate::catalog::table_lookup_error(r.expect_err("rejected"));
+                assert_eq!(e.wire_code(), "0A000", "{pred}");
+            }
+        }
+    }
+}

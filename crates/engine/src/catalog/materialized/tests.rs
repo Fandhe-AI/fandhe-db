@@ -689,7 +689,8 @@ fn streamed_refresh_replaces_all_contexts_on_commit() {
     let txn = s.begin_write_txn().expect("txn");
     let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
     let mut seen = Vec::new();
-    write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10).expect("write");
+    write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10, false)
+        .expect("write");
     finish_streamed_refresh_in_txn(&txn, &d, true).expect("finish");
     // 世代の bump は finish が bump_table_generation_in_txn で済ませている。
     crate::recovery::commit_boundary::commit(txn).expect("commit");
@@ -714,7 +715,7 @@ fn write_context_entity_rejects_oversized_tenant_even_without_rows() {
         let txn = s.begin_write_txn().expect("txn");
         let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
         let mut seen = Vec::new();
-        let err = write_context_entity_in_txn(&txn, &d, &long, &rows, &mut seen, 10)
+        let err = write_context_entity_in_txn(&txn, &d, &long, &rows, &mut seen, 10, false)
             .expect_err("must fail");
         assert!(is_context_local_failure(&err));
         assert!(seen.is_empty());
@@ -751,7 +752,8 @@ fn streamed_refresh_dropped_txn_keeps_old_entities() {
         let txn = s.begin_write_txn().expect("txn");
         let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
         let mut seen = Vec::new();
-        write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10).expect("write");
+        write_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], &mut seen, 10, false)
+            .expect("write");
         finish_streamed_refresh_in_txn(&txn, &d, true).expect("finish");
         drop(txn);
     }
@@ -912,6 +914,7 @@ fn unique_index_is_enforced_per_context() {
         &[row("x", 1), row("x", 2)],
         &mut seen,
         10,
+        false,
     );
     assert!(matches!(res, Err(CatalogError::UniqueConstraintViolation)));
     drop(write_txn);
@@ -1013,4 +1016,63 @@ fn drop_materialized_views_restrict_ignores_dependents_in_the_same_statement() {
         .expect("both");
     assert_eq!(report.dropped, 2);
     assert!(report.cascaded.is_empty());
+}
+
+/// 不正な保存済み定義（基底 relation の重複）に対する書き戻しの 3 経路（実体の置換・全実体の破棄〔`WITH NO DATA`〕・
+/// `REFRESH` の最終段）は、従来の再符号化と同じ形状検証でエラーになり、旧実体と定義のバイト列が残る。
+#[test]
+fn populated_rewrite_keeps_the_shape_validation_of_the_stored_definition() {
+    let (_g, _p, s) = open("mv-populated-validate");
+    s.create_table(&TableSchema::new(
+        "bas2",
+        vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+    ))
+    .expect("bas2");
+    let mut d = def("mv");
+    d.base_relations = vec!["base".to_string(), "bas2".to_string()];
+    s.create_materialized_view(&d).expect("create");
+    let a = ctx("a");
+    s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("x", 1)])], 10)
+        .expect("fill");
+    let stored = |s: &Storage| {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        let t = redb::ReadTransaction::open_table(&rt, MATERIALIZED_VIEWS_TABLE).expect("table");
+        let v = t.get("mv").expect("get").expect("row");
+        v.value().to_vec()
+    };
+    // 基底 relation の重複（復号はできるが作成時の検証には通らない形）へ書き換える。
+    let mut bytes = stored(&s);
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"bas2")
+        .expect("second base");
+    bytes[at..at + 4].copy_from_slice(b"base");
+    {
+        let txn = s.begin_write_txn().expect("begin");
+        txn.open_table(MATERIALIZED_VIEWS_TABLE)
+            .expect("table")
+            .insert("mv", bytes.as_slice())
+            .expect("put");
+        crate::storage::commit_log::note_ddl(&txn, "mv");
+        bump_table_generation_in_txn(&txn, "mv").expect("bump");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    }
+    let kept = stored(&s);
+    assert!(s.clear_materialized_view_entities("mv").is_err());
+    assert!(s
+        .replace_materialized_view_entities("mv", &[(a.clone(), vec![row("y", 2)])], 10)
+        .is_err());
+    let txn = s.begin_write_txn().expect("begin");
+    let loaded = load_def_in_txn(&txn, "mv").expect("load").expect("def");
+    assert!(finish_streamed_refresh_in_txn(&txn, &loaded, true).is_err());
+    drop(txn);
+    assert_eq!(stored(&s), kept);
+    assert_eq!(
+        s.read_materialized_view("mv", &a)
+            .expect("r")
+            .expect("a")
+            .rows,
+        vec![row("x", 1)]
+    );
 }

@@ -60,11 +60,16 @@ pub(crate) enum Capture {
 }
 
 /// 差分のバイト数と走査の期限を管理する計器。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Meter {
     remaining: usize,
     deadline: Option<Instant>,
     ticks: u32,
+    /// これまでに計上した（`charge` した）バイト数。
+    used: usize,
+    /// 軟らかい打ち切りの条件 `(バイト, 行数)`: 計上したバイト数が前者を超え、かつ走査した行数が後者を超えたら
+    /// `tick` が `false` を返す（変更ログの全行記録の試行が、採られないと分かった時点で読むのをやめるため）。
+    soft: Option<(usize, usize)>,
 }
 
 impl Meter {
@@ -74,7 +79,24 @@ impl Meter {
             remaining: limit,
             deadline,
             ticks: 0,
+            used: 0,
+            soft: None,
         }
+    }
+
+    /// 軟らかい打ち切りの条件を設定する（[`Meter`] の `soft` を参照）。
+    /// `bytes`・`rows` は設定時点からの増分（計器は表をまたいで累計するため、基準位置を足して保持する）。
+    pub(crate) fn set_soft_cap(&mut self, bytes: usize, rows: usize) {
+        let base_rows = usize::try_from(self.ticks).unwrap_or(usize::MAX);
+        self.soft = Some((
+            self.used.saturating_add(bytes),
+            base_rows.saturating_add(rows),
+        ));
+    }
+
+    /// 軟らかい打ち切りの条件を外す。
+    pub(crate) fn clear_soft_cap(&mut self) {
+        self.soft = None;
     }
 
     /// `n` バイトを計上する。上限超過なら `false`。
@@ -82,6 +104,7 @@ impl Meter {
         match self.remaining.checked_sub(n) {
             Some(r) => {
                 self.remaining = r;
+                self.used = self.used.saturating_add(n);
                 true
             }
             None => false,
@@ -91,6 +114,11 @@ impl Meter {
     /// 1 行走査したことを数え、期限を超えていたら `false`（一定行数ごとにだけ時計を見る）。
     fn tick(&mut self) -> bool {
         self.ticks = self.ticks.wrapping_add(1);
+        if let Some((bytes, rows)) = self.soft {
+            if self.used > bytes && usize::try_from(self.ticks).is_ok_and(|t| t > rows) {
+                return false;
+            }
+        }
         if !self.ticks.is_multiple_of(256) {
             return true;
         }
@@ -198,7 +226,12 @@ pub(crate) enum ReadMode<'a> {
     /// 表の全行を読む（作成・rename を経た表）。
     All,
     /// 指定したキー（`K::as_bytes` のバイト列）の現在値だけを読む。値があれば upsert、無ければ remove。
+    #[cfg_attr(not(any(test, feature = "change-log-oracle")), allow(dead_code))]
     Keys(&'a BTreeSet<Vec<u8>>),
+    /// [`Self::Keys`] と同じだが、現在値が無いキーのうち基底（`ReadTransaction`。Tx 開始時の確定状態）にも
+    /// 無いものは no-op の remove なので `removes` へ積まず、ペイロードにも課金しない（変更ログの
+    /// `ROLLBACK TO` 後に残る、取り消した INSERT のキー用）。基底の読み取りの失敗・型の不一致は `Err`（拒否側）。
+    KeysSince(&'a BTreeSet<Vec<u8>>, &'a ReadTransaction),
 }
 
 /// 1 テーブル分の after-image。`shape` は [`SHAPES`] の添字。
@@ -256,7 +289,18 @@ fn read_table<K: Key + 'static, V: Value + 'static>(
                 upserts.push((kb.to_vec(), vb.to_vec()));
             }
         }
-        ReadMode::Keys(keys) => {
+        ReadMode::Keys(keys) | ReadMode::KeysSince(keys, _) => {
+            // 基底の同じ表（型の組）。表が無ければ基底にキーは無い。
+            let base_table = match mode {
+                ReadMode::KeysSince(_, base) => {
+                    match base.open_table(TableDefinition::<K, V>::new(name)) {
+                        Ok(t) => Some(t),
+                        Err(TableError::TableDoesNotExist(_)) => None,
+                        Err(_) => return Err(ImageError),
+                    }
+                }
+                _ => None,
+            };
             for key in keys {
                 if !meter.tick() {
                     return Ok(ReadProbe::OverLimit);
@@ -273,6 +317,17 @@ fn read_table<K: Key + 'static, V: Value + 'static>(
                         upserts.push((key.clone(), vb.to_vec()));
                     }
                     None => {
+                        if let ReadMode::KeysSince(..) = mode {
+                            let in_base = match &base_table {
+                                Some(t) => {
+                                    t.get(K::from_bytes(key)).map_err(|_| ImageError)?.is_some()
+                                }
+                                None => false,
+                            };
+                            if !in_base {
+                                continue;
+                            }
+                        }
                         if !meter.charge(key.len()) {
                             return Ok(ReadProbe::OverLimit);
                         }
@@ -808,7 +863,7 @@ pub(crate) fn capture(
     Ok(Capture::Image(image))
 }
 
-/// 基底へ復元済みの writer に差分を再適用する。呼び出し側は事前に `restore_savepoint` を
+/// 基底へ復元済みの writer に差分を再適用する（`ROLLBACK TO` の復元専用。表削除はイベントを積まない）。呼び出し側は事前に `restore_savepoint` を
 /// 済ませ、開いているテーブルのハンドルが無いこと（本関数内で開閉する）を保証する。
 pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(), ImageError> {
     if !image.dropped.is_empty() {
@@ -818,7 +873,14 @@ pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(),
             .filter(|h| image.dropped.iter().any(|n| n == h.name()))
             .collect();
         for h in handles {
-            writer.delete_table_logged(h).map_err(|_| ImageError)?;
+            // 許可（clippy::disallowed_methods）: 復元専用の表削除は `Dropped` イベントを積まない。
+            // 本関数の呼び出し元は `ROLLBACK TO` の復元（`sql::transaction::restore_at`）だけで、削除する表は
+            // 基底に在って savepoint 時点に無い表（savepoint より前に DROP・改名済み）に限るため、その
+            // イベントは水位より前に既に積まれている。積み直すと `max_events` を超えて frame が overflow
+            // し（切り詰めても戻らない）、上限内の Tx の COMMIT が拒否される。積まない専用の呼び出しにして
+            // 抑止状態を持たせない（panic・早期 return でも残らない）。
+            #[allow(clippy::disallowed_methods)]
+            writer.delete_table(h).map_err(|_| ImageError)?;
         }
     }
     for d in &image.deltas {
@@ -870,6 +932,38 @@ pub(crate) fn drop_table_named(writer: &WriteTransaction, name: &str) -> Result<
 /// [`SHAPES`] の件数。レコードの shape 番号の上限検証に使う。
 pub(crate) fn shapes_len() -> usize {
     SHAPES.len()
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    /// 軟らかい打ち切り: 計上したバイトが `bytes` を超え、かつ走査した行数が `rows` を超えたときだけ `tick` が `false`
+    /// になる（片方だけの超過では続ける）。基準位置は設定時点からの増分。
+    #[test]
+    fn soft_cap_stops_only_when_both_bytes_and_rows_are_exceeded() {
+        let mut m = Meter::new(1000, None);
+        assert!(m.tick() && m.charge(5)); // 設定前の消費は基準位置に含まれる。
+        m.set_soft_cap(10, 2);
+        for _ in 0..2 {
+            assert!(m.tick());
+            assert!(m.charge(1)); // バイトは超えない。
+        }
+        assert!(m.tick()); // 行は超えたがバイトは超えていない。
+        assert!(m.charge(20)); // バイトを超えた。
+        assert!(!m.tick()); // 行も超えている。
+        m.clear_soft_cap();
+        assert!(m.tick());
+    }
+
+    /// バイトだけ超えて行が少ないうちは続ける。
+    #[test]
+    fn soft_cap_continues_while_rows_are_within() {
+        let mut m = Meter::new(1000, None);
+        m.set_soft_cap(5, 10);
+        assert!(m.tick() && m.charge(50));
+        assert!(m.tick());
+    }
 }
 
 #[cfg(test)]

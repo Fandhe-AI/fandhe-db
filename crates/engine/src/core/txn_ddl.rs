@@ -5,6 +5,9 @@
 //!
 //! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL（Issue #3315）は同じ入口を通り、本体は `core/txn_ddl_objects.rs` が担う。
 //!
+//! `CREATE MATERIALIZED VIEW`（Issue #3555）も同じ入口を通り、本体は `core/txn_matview_ddl.rs` が担う
+//! （`REFRESH`・`DROP` は Tx 内では受理しない）。
+//!
 //! 責務境界: `core.rs` の `execute_in_active_txn_inner`（明示 Tx と複数文メッセージの暗黙 Tx が共有する入口）が
 //! DDL の腕から [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。実行本体は autocommit と同じ `sql::ddl` の
 //! `*_in_txn`（共有 write txn を受け取る。カタログの書き込みは redb の txn に載るため ROLLBACK で消える）で、
@@ -192,8 +195,16 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
         // `INSERT ... SELECT` は挿入先スキーマを確定済みカタログから取得する（束縛・実行とも）ため、同じ Tx で
-        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3311）。
+        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3548）。
         ParsedSql::Insert(_) => !removed && !schema_changed,
+        // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
+        // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
+        // 世代キャッシュには触れない（V4）。`DROP` の後（受け皿は #3549）と、`UPDATE ... FROM`・
+        // `DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。
+        // 受け皿は #3533）は下の `_ => false` で拒否したまま。
+        ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
+            !removed && !schema_changed
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
@@ -230,6 +241,125 @@ pub(super) fn check_post_ddl_statement(
             "this statement is not supported after DDL inside a transaction block yet",
         ))
     }
+}
+
+/// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
+/// （Issue #3546。受け皿は #3533）。トリガ本体の名前解決・型解決・衝突検査は確定済みカタログを読むため、
+/// 同じ Tx の DDL（`ADD COLUMN`・表の作成）と食い違いうる。main が受理している `INSERT` 起点の発火は変えず、
+/// 起点の文の種類（クライアントが出した最上位の文）だけで判定する。
+///
+/// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
+/// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
+/// 行の内容・他テナントや不可視の行には依存しないため、データによる応答差が出ない（0 件でも拒否する）。
+/// 外部キーの参照アクションは、トリガの実行計画と同じ規則で辿る（CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
+/// NO ACTION・RESTRICT は何も起きない）。`WHEN` 付き・`UPDATE OF` 付きのトリガは、該当イベントを持てば数える（保守的）。
+/// トリガは自テナントの定義だけを引く。文言は文の種類だけで、表名・トリガの有無の詳細を含まない。
+pub(super) fn check_post_ddl_triggers(
+    tenant: &str,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
+    use crate::catalog::DropBehavior;
+    use crate::sql::allowlist::{DeleteStatement, ValidatedUpdateForm};
+    if !txn.has_ddl() {
+        return Ok(());
+    }
+    // セッションの一時表へ振り分けた文は一時コアで実行する。一時表にトリガ・永続表からの外部キーは付けられないため、
+    // 永続側のトリガ判定の対象外（同名の永続表のトリガで誤って拒否しない）。
+    if let ParsedSql::SessionRouted(routed) = parsed {
+        if !routed.is_persistent() {
+            return Ok(());
+        }
+    }
+    let parsed = parsed.peel_session_route();
+    // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
+    let (targets, op_bits, truncate_cascade): (Vec<String>, u8, bool) = match parsed {
+        ParsedSql::Update(form) => {
+            let name = match form {
+                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
+                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
+            };
+            (vec![name], TriggerEvents::UPDATE, false)
+        }
+        ParsedSql::Delete(stmt) => {
+            let name = match stmt {
+                DeleteStatement::SingleRow(v) => v.table_name.clone(),
+                DeleteStatement::Predicate(v) => v.table_name().to_string(),
+            };
+            (vec![name], TriggerEvents::DELETE, false)
+        }
+        ParsedSql::Truncate(t) => (
+            t.table_names.clone(),
+            TriggerEvents::TRUNCATE,
+            t.behavior == DropBehavior::Cascade,
+        ),
+        _ => return Ok(()),
+    };
+    let write_txn = txn.write_txn().ok_or_else(internal)?;
+    let rejected = || {
+        SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
+        )
+    };
+    // 書き込み側の写像（`TriggerFailed(FeatureNotSupported)` だけを固定文言の拒否にし、中断の `57014` などは
+    // 既存の写像のまま返す）。
+    let from_write = |e: crate::tenant::TenantWriteError| match e {
+        crate::tenant::TenantWriteError::TriggerFailed(SqlSurfaceError::FeatureNotSupported {
+            ..
+        }) => rejected(),
+        // カタログ読み取りのエラー（上限超過など）は `22000` の行不正へ化けさせず、表の参照用の既存の写像で返す
+        // （中断の `57014` もここで保たれる）。
+        crate::tenant::TenantWriteError::Catalog(e) => crate::catalog::table_lookup_error(e),
+        other => crate::sql::exec::map_write_error(other, "update"),
+    };
+    // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
+    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(&from_write)? {
+        return Ok(());
+    }
+    let has_trigger = |table: &str| -> Result<bool, SqlSurfaceError> {
+        let defs = list_triggers_in_txn(write_txn, tenant, table)
+            .map_err(crate::catalog::table_lookup_error)?;
+        Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
+    };
+    if op_bits == TriggerEvents::TRUNCATE {
+        // 文トリガは対象表（`CASCADE` では外部キーで連鎖して加わる表を含む）ごとに発火する。対象の集合は、実行本体と
+        // 同じ関数（重複除去・上限つき）で求める。`RESTRICT` で指定外の参照元がある場合は、実行本体が自分の規則で拒否する。
+        let behavior = if truncate_cascade {
+            DropBehavior::Cascade
+        } else {
+            DropBehavior::Restrict
+        };
+        let closure = match crate::catalog::truncate_closure_interruptible_in_txn(
+            write_txn, &targets, behavior,
+        ) {
+            Ok(c) => c.tables,
+            Err(crate::catalog::TruncateClosureError::Referenced { .. }) => return Ok(()),
+            Err(crate::catalog::TruncateClosureError::Catalog(e)) => {
+                return Err(crate::catalog::table_lookup_error(e));
+            }
+        };
+        for table in &closure {
+            crate::interrupt::check()?;
+            if has_trigger(table)? {
+                return Err(rejected());
+            }
+        }
+        return Ok(());
+    }
+    for table in &targets {
+        crate::interrupt::check()?;
+        if has_trigger(table)? {
+            return Err(rejected());
+        }
+        // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
+        // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
+        crate::trigger::plan::reject_referential_child_triggers_interruptible(
+            write_txn, tenant, table, op_bits,
+        )
+        .map_err(&from_write)?;
+    }
+    Ok(())
 }
 
 /// 拡張クエリの Execute（Parse・Bind 済みの [`ParsedSql`] を実行する入口）で、DDL を積んだ Tx に実行してよいか
@@ -530,6 +660,11 @@ impl EngineCore {
             | ParsedSql::CreateType(_)
             | ParsedSql::DropType(_) => {
                 self.execute_object_ddl_in_txn_inner(ctx, session, txn, parsed)
+            }
+            // `CREATE MATERIALIZED VIEW` は `txn_matview_ddl.rs`（Issue #3555）。`REFRESH`・`DROP` は Tx 内では
+            // 受理しない（`core.rs` の入口の既定の腕が `0A000`。main と同じ）。
+            ParsedSql::CreateMaterializedView(_) => {
+                self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

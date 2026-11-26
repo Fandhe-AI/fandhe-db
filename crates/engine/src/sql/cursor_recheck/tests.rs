@@ -772,17 +772,18 @@ fn all_policy_with_check_change_keeps_cursor() {
     );
 }
 
-/// 残り予算を超える実表の定義は複製せずに拒否する（`54000` 側のエラー）。
+/// 実表の定義（格納バイト列）は閉包が 1 度だけ読んで指紋へ載せ、記録の保持量に含まれる（定義の複製と予算は #3574 の閉包の責務）。
 #[test]
-fn table_definition_over_budget_is_rejected_before_copy() {
+fn table_definition_is_carried_by_the_fingerprint() {
     let f = fixture("defbudget");
-    let rt = begin_read(&f.storage);
-    assert!(
-        crate::catalog::privilege::table_definition_bytes_in_txn(&rt, "t", 1 << 20)
-            .expect("ok")
-            .is_some()
-    );
-    assert!(crate::catalog::privilege::table_definition_bytes_in_txn(&rt, "t", 1).is_err());
+    let premise = capture_on(&begin_read(&f.storage), "t", &session());
+    let entry = premise
+        .fingerprint
+        .iter()
+        .find(|e| e.name == "t")
+        .expect("t is in the fingerprint");
+    assert!(!entry.table_definition.is_empty());
+    assert!(premise.retained_bytes() >= entry.table_definition.len());
 }
 
 /// 閉じる失敗（`42501`・`55000`）の文言は固定でカーソル名・relation 名を含まない。ロール・コンテキストの不一致（`34000`）は残す。

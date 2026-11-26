@@ -1441,6 +1441,16 @@ impl<'e> SessionTransaction<'e> {
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_evict_len: active.ddl.evict_sequences.len(),
+            // writer が無ければ frame も無く、後から取得される writer の足跡は全部 savepoint より後
+            // （水位 0 へ戻すのが正しい）。
+            change_log_events: active
+                .writer
+                .as_deref()
+                .map_or(0, crate::storage::change_log::event_mark),
+            commit_log_ddl_marks: active
+                .writer
+                .as_deref()
+                .map_or(0, crate::storage::commit_log::ddl_mark),
         }
     }
 
@@ -1590,9 +1600,12 @@ impl<'e> SessionTransaction<'e> {
     ///
     /// `operation_id` の Tx 内登録は水位まで戻す（Issue #1944）。
     ///
-    /// 戻さないもの: commit 記録の足跡（巻き戻した行の足跡が
+    /// commit 記録の足跡のうち、変更ログの表イベントと DDL 印は savepoint 時点の水位へ戻す
+    /// （Issue #3622。取り消した DDL が COMMIT の全行記録・競合判定に残らない）。
+    ///
+    /// 戻さないもの: commit 記録の行の足跡（巻き戻した行の足跡が
     /// 残り、他の明示 Tx が余分に `40001` を受けうる安全側の過剰。偽陰性は生まない）、
-    /// 採番状態（`SequenceAllocator`・`currval`。PostgreSQL と同じく非トランザクショナルで、
+    /// 変更ログの書いたキー（上位集合でよい）、採番状態（`SequenceAllocator`・`currval`。PostgreSQL と同じく非トランザクショナルで、
     /// 全体 `ROLLBACK` と同じ扱い）。
     pub fn rollback_to_savepoint(
         &mut self,
@@ -1775,6 +1788,13 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
+        // commit 記録の足跡（変更ログの表イベントと DDL 印）も savepoint 時点へ戻す（Issue #3622）。
+        // 基底への復元と差分の再適用（`table_image::apply` の表削除は `Dropped` を積まない）の後に行い、
+        // savepoint より前の DDL の足跡だけが水位までで残る。
+        if let Some(writer) = active.writer.as_deref() {
+            crate::storage::change_log::rollback_events_to(writer, marks.change_log_events);
+            crate::storage::commit_log::rollback_ddl_to(writer, marks.commit_log_ddl_marks);
+        }
         // 巻き戻した範囲の operation_id を取り消し、同一 Tx 内で再利用できるようにする。
         // 水位は truncate_after の前に読む（Issue #1944）。
         let Some(op_wm) = active.savepoints.op_id_watermark_at(pos) else {

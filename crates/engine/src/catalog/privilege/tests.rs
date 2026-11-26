@@ -856,3 +856,1109 @@ fn relation_grants_collect_column_rows_for_the_role_and_public_only() {
     assert!(shape.pseudo_id && !shape.view_like);
     assert!(relation_shape_in_txn(&rt, "missing").is_err());
 }
+// ---- Issue #3574: WITH HOLD カーソルの定義の指紋が matview の基底表まで届く ----
+
+/// 名前と依存先だけを指定して matview を作る（`MaterializedViewDef` の他の欄は固定）。
+fn mk_matview(s: &Storage, name: &str, bases: &[&str]) {
+    let mut body = if bases.len() > 1 {
+        format!("SELECT {}.a FROM ", bases[0])
+    } else {
+        "SELECT a FROM ".to_string()
+    };
+    for (i, b) in bases.iter().enumerate() {
+        if i > 0 {
+            body.push_str(" JOIN ");
+        }
+        body.push_str(b);
+        if i > 0 {
+            body.push_str(&format!(" ON {}.a = {b}.a", bases[0]));
+        }
+    }
+    if bases.len() > 1 {
+        body.push_str(" LIMIT 100");
+    }
+    mk_matview_with_body(s, name, bases, &body);
+}
+
+/// 依存先一覧と保存本文を独立に指定して matview を作る（食い違う定義の回帰用）。
+fn mk_matview_with_body(s: &Storage, name: &str, bases: &[&str], body: &str) {
+    s.create_materialized_view(&MaterializedViewDef {
+        name: name.to_string(),
+        base_relations: bases.iter().map(|b| b.to_string()).collect(),
+        body_sql: body.to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("a", ColumnType::Text, true)],
+        populated: false,
+    })
+    .expect("matview");
+}
+
+/// 列別名・`CHECK OPTION` つきで保存済みビューへ直接書き込む（作成時の検証を通らない形も作る）。
+fn put_view_full(
+    s: &Storage,
+    name: &str,
+    base: &str,
+    body: &str,
+    aliases: &[&str],
+    check_option: crate::catalog::ViewCheckOption,
+) {
+    write(s, |t| {
+        let def = crate::catalog::ViewDef {
+            base_relation: base.to_string(),
+            body_sql: body.to_string(),
+            column_aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            check_option,
+        };
+        let bytes = crate::catalog::encode_view_def(&def)?;
+        let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+        v.insert(name, bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("put view");
+}
+
+/// 列別名・列スキーマの件数を指定して matview を作る（別名や列数が本文と食い違う定義の回帰用）。
+fn mk_matview_shaped(
+    s: &Storage,
+    name: &str,
+    bases: &[&str],
+    body: &str,
+    aliases: &[&str],
+    cols: &[&str],
+) {
+    s.create_materialized_view(&MaterializedViewDef {
+        name: name.to_string(),
+        base_relations: bases.iter().map(|b| b.to_string()).collect(),
+        body_sql: body.to_string(),
+        column_aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        columns: cols
+            .iter()
+            .map(|c| ColumnDef::new(*c, ColumnType::Text, true))
+            .collect(),
+        populated: false,
+    })
+    .expect("matview");
+}
+
+fn held(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>> {
+    use redb::ReadableDatabase;
+    let rt = s.db().begin_read().expect("read");
+    let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+    held_cursor_definition_identity_in_txn(&rt, &roots)
+}
+
+fn portal(s: &Storage, roots: &[&str]) -> Result<Vec<(String, RelationIdentity)>> {
+    use redb::ReadableDatabase;
+    let rt = s.db().begin_read().expect("read");
+    let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+    relation_identity_closure_in_txn(&rt, &roots)
+}
+
+/// 入れ子 fixture の根（mv_outer と mv_t2）。
+const NESTED_ROOTS: [&str; 2] = ["mv_outer", "mv_t2"];
+
+/// t1 -> v1 -> mv_inner -> mv_outer と t2 -> mv_t2（根は [`NESTED_ROOTS`]）の入れ子を作る。
+fn nested_matview_fixture(label: &str) -> (CleanupGuard, Storage) {
+    let (g, s) = open(label);
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    s.create_view("v1", "t1", "SELECT a FROM t1").expect("view");
+    mk_matview(&s, "mv_inner", &["v1"]);
+    mk_matview(&s, "mv_outer", &["mv_inner"]);
+    // 表・ビュー・matview の混在 JOIN は本文の許可形状外のため、t2 へは別の matview 経由で届かせる。
+    mk_matview(&s, "mv_t2", &["t2"]);
+    (g, s)
+}
+
+/// HeldCursor の閉包は入れ子の matview の下の基底表まで届き、表は格納バイト列で表す。portal の閉包は
+/// matview で止まり表は種別のまま（スコープを分けたことの固定。#1967 の挙動は変えない）。
+#[test]
+fn held_cursor_closure_reaches_base_tables_through_nested_matviews() {
+    let (_g, s) = nested_matview_fixture("priv-held-reach");
+    let ids = held(&s, &NESTED_ROOTS).expect("held");
+    for n in ["mv_outer", "mv_inner", "v1", "t1", "t2"] {
+        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
+    }
+    for n in ["t1", "t2"] {
+        let (_, id) = ids.iter().find(|(k, _)| k == n).expect("table");
+        assert!(matches!(id, RelationIdentity::TableSchema(b) if !b.is_empty()));
+    }
+    let ids = portal(&s, &["mv_outer"]).expect("portal");
+    assert_eq!(ids.len(), 1, "portal stops at the matview: {ids:?}");
+}
+
+/// 基底表・入れ子のビューの定義が変われば、matview の定義が不変でも HeldCursor の閉包が変わる。
+/// portal の閉包は基底表の変更を見ない（誤失効を増やさない）。
+#[test]
+fn held_cursor_closure_changes_when_a_base_definition_changes() {
+    let (_g, s) = nested_matview_fixture("priv-held-alter");
+    let portal_before = portal(&s, &["mv_outer"]).expect("p");
+    let before = held(&s, &NESTED_ROOTS).expect("before");
+    s.alter_table_add_column("t1", ColumnDef::new("c", ColumnType::Text, true))
+        .expect("alter t1");
+    let after_t1 = held(&s, &NESTED_ROOTS).expect("after t1");
+    assert_ne!(before, after_t1);
+    s.alter_table_add_column("t2", ColumnDef::new("c", ColumnType::Text, true))
+        .expect("alter t2");
+    let after_t2 = held(&s, &NESTED_ROOTS).expect("after t2");
+    assert_ne!(after_t1, after_t2);
+    put_view(&s, "v1", "t1", "SELECT b FROM t1");
+    let after_v1 = held(&s, &NESTED_ROOTS).expect("after v1");
+    assert_ne!(after_t2, after_v1);
+    assert_eq!(portal_before, portal(&s, &["mv_outer"]).expect("p"));
+}
+
+/// 定義のバイト列の合計上限は matview の下の基底へ辿った分にも効く（portal は matview で止まるので通る）。
+#[test]
+fn held_cursor_closure_enforces_byte_budget_through_matview_bases() {
+    let (_g, s) = open("priv-held-budget");
+    mk_table(&s, "t1");
+    let pad = "x".repeat(40 * 1024);
+    let mut names = Vec::new();
+    for i in 0..8 {
+        let name = format!("v{i}");
+        put_view(
+            &s,
+            &name,
+            "t1",
+            &format!("SELECT a FROM t1 WHERE a = '{pad}'"),
+        );
+        names.push(name);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    mk_matview(&s, "mv_big", &refs);
+    assert!(matches!(
+        held(&s, &["mv_big"]),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+    assert!(portal(&s, &["mv_big"]).is_ok());
+}
+
+/// 件数の上限（1024）も matview の下の基底へ辿った分に効く。
+#[test]
+fn held_cursor_closure_enforces_relation_count_through_matview_bases() {
+    let (_g, s) = open("priv-held-count");
+    mk_table(&s, "t1");
+    // 120 本の matview がそれぞれ 8 本（JOIN の表数上限）の異なるビューを参照する（合計 1080 relation > 1024）。
+    let mut mids = Vec::new();
+    for m in 0..120 {
+        let mut views = Vec::new();
+        for i in 0..8 {
+            let name = format!("v{m}_{i}");
+            put_view(&s, &name, "t1", "SELECT a FROM t1");
+            views.push(name);
+        }
+        let refs: Vec<&str> = views.iter().map(String::as_str).collect();
+        let mid = format!("mv{m}");
+        mk_matview(&s, &mid, &refs);
+        mids.push(mid);
+    }
+    let refs: Vec<&str> = mids.iter().map(String::as_str).collect();
+    assert!(matches!(
+        held(&s, &refs),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+}
+
+/// matview の定義が破損していれば HeldCursor の閉包は `Err`（fail-closed）。portal は保持するだけで通る。
+#[test]
+fn held_cursor_closure_fails_closed_on_corrupt_matview_definition() {
+    let (_g, s) = open("priv-held-corrupt");
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        m.insert("mv_bad", [0xffu8, 0, 0].as_slice())?;
+        Ok(())
+    })
+    .expect("put corrupt");
+    assert!(matches!(
+        held(&s, &["mv_bad"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_bad"]).is_ok());
+}
+
+/// matview が自身を依存先に持つ循環は `CorruptSchema`。同じ依存先を複数の経路が共有する菱形は通る。
+#[test]
+fn held_cursor_closure_rejects_matview_cycle_but_allows_shared_base() {
+    let (_g, s) = open("priv-held-cycle");
+    mk_table(&s, "t1");
+    mk_matview(&s, "mv_a", &["t1"]);
+    mk_matview(&s, "mv_b", &["mv_a"]);
+    // mv_b の定義（mv_a を読む）を mv_a のキーへ複製し、mv_a が自身を読む破損を作る。
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        let bytes = m.get("mv_b")?.expect("mv_b").value().to_vec();
+        m.insert("mv_a", bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("make cycle");
+    assert!(matches!(
+        held(&s, &["mv_a"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("cyclic")
+    ));
+    assert!(matches!(
+        held(&s, &["mv_b"]),
+        Err(CatalogError::CorruptSchema(ref m)) if m.contains("cyclic")
+    ));
+
+    let (_g2, s2) = open("priv-held-diamond");
+    mk_table(&s2, "t1");
+    put_view(&s2, "v1", "t1", "SELECT a FROM t1");
+    put_view(&s2, "v2", "t1", "SELECT a FROM t1");
+    mk_matview(&s2, "mv_d", &["v1", "v2"]);
+    let ids = held(&s2, &["mv_d"]).expect("diamond");
+    assert_eq!(ids.iter().filter(|(k, _)| k == "t1").count(), 1);
+}
+
+/// カタログ（実表の登録）から `name` の行だけを除去する（依存先の欠落を作る。登録 API は依存先の実在を要求する）。
+fn remove_table_entry(s: &Storage, name: &str) {
+    write(s, |t| {
+        let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+        c.remove(name)?;
+        Ok(())
+    })
+    .expect("remove entry");
+}
+
+/// 左側の列を束縛する相関 LATERAL JOIN 本文（外側の `LIMIT` なし。作成できる形は末尾に `LIMIT 100`）。構造検証が LATERAL の保留を
+/// 返すため、`LIMIT` の有無によらず、閉包は固定のエラー（`HELD_CURSOR_LATERAL_DEFINITION_MESSAGE`。`0A000` に写る）で拒否する。
+const LATERAL_BODY: &str = "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t";
+
+/// 閉包が `CorruptSchema` で拒否するのは、依存先の列挙ができない定義（復号・字句解析・構造検証に失敗する本文、
+/// 読めない定義、循環）だけ。LATERAL 保留の本文は別の入口で固定のエラー（`Invalid`。`0A000` に写る）になる
+/// （`held_cursor_closure_rejects_lateral_deferred_bodies_with_a_fixed_error`）。
+#[test]
+fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_listed() {
+    type Setup = fn(&Storage);
+    let cases: Vec<(&str, Setup, &str)> = vec![
+        (
+            "view self cycle",
+            |s| put_view(s, "r", "r", "SELECT a FROM r"),
+            "cyclic",
+        ),
+        (
+            "view to view cycle",
+            |s| {
+                put_view(s, "r", "v2", "SELECT a FROM v2");
+                put_view(s, "v2", "r", "SELECT a FROM r");
+            },
+            "cyclic",
+        ),
+        (
+            "matview and view cycle",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v", "t1", "SELECT a FROM t1");
+                mk_matview(s, "r", &["v"]);
+                put_view(s, "v", "r", "SELECT a FROM r");
+            },
+            "cyclic",
+        ),
+        (
+            "view definition unreadable",
+            |s| {
+                write(s, |t| {
+                    let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+                    v.insert("r", [0xffu8, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage");
+            },
+            "",
+        ),
+        (
+            "view body lexically invalid",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "r", "t1", "SELECT 'unterminated FROM t1");
+            },
+            "invalid stored view body",
+        ),
+        (
+            "view body outside the allowed shape",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "r", "t1", "SELECT a + 1 FROM t1");
+            },
+            "invalid stored view body",
+        ),
+        (
+            "stored CTE view body",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "r", "c", "WITH c AS (SELECT a FROM t1) SELECT a FROM c");
+            },
+            "invalid stored view body",
+        ),
+        (
+            "matview definition unreadable behind a view",
+            |s| {
+                write(s, |t| {
+                    let mut m =
+                        t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+                    m.insert("mv_bad", [0xffu8, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage matview");
+                put_view(s, "r", "mv_bad", "SELECT a FROM mv_bad");
+            },
+            "",
+        ),
+        (
+            "matview body outside the allowed shape",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_with_body(s, "r", &["t1"], "SELECT a + 1 FROM t1");
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body truncated inside the derived table",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY",
+                );
+            },
+            "invalid stored view body",
+        ),
+        (
+            "lateral view body truncated behind a matview (never expanded at declaration)",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(
+                    s,
+                    "v",
+                    "t1",
+                    "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY",
+                );
+                mk_matview(s, "r", &["v"]);
+            },
+            "invalid stored view body",
+        ),
+    ];
+    for (label, setup, fragment) in cases {
+        let (_g, s) = open(&format!("priv-held-reject-{}", label.replace(' ', "-")));
+        setup(&s);
+        let r = held(&s, &["r"]);
+        assert!(
+            matches!(&r, Err(CatalogError::CorruptSchema(m)) if m.contains(fragment)),
+            "{label}: {r:?}"
+        );
+    }
+}
+
+/// `t2`・`t3` の定義へ列を足す（本文にしかない・保存済みの依存先にしかない表の変更。`bump_t1` と同じ）。
+fn bump_t2(s: &Storage) {
+    s.alter_table_add_column("t2", ColumnDef::new("zz", ColumnType::Text, true))
+        .expect("alter t2");
+}
+
+fn bump_t3(s: &Storage) {
+    s.alter_table_add_column("t3", ColumnDef::new("zz", ColumnType::Text, true))
+        .expect("alter t3");
+}
+
+/// 表の定義へ列を足して、閉包が届く表の格納バイト列を変える（意味だけの破損の行の既定の変更）。
+fn bump_t1(s: &Storage) {
+    s.alter_table_add_column("t1", ColumnDef::new("zz", ColumnType::Text, true))
+        .expect("alter t1");
+}
+
+/// 定義の意味だけが壊れた形（依存先の実在・別名・列数・`CHECK OPTION`・表定義の復号可否・
+/// 一覧と本文の食い違い・種別の二重登録）では、閉包はエラーにせず指紋が取れる。宣言後に格納バイト列を変えれば
+/// 指紋は食い違う（見逃しが出ない理由: 材料が格納バイト列全体で、`Missing` も材料に入る）。意味の妥当性は
+/// 宣言時の SELECT が同じスナップショットで確かめる。LATERAL の保留の本文はこの表の対象外（固定のエラー）。
+#[test]
+fn held_cursor_closure_takes_a_fingerprint_of_semantically_broken_definitions_and_detects_changes()
+{
+    type Setup = fn(&Storage);
+    let cases: Vec<(&str, Setup, Setup)> = vec![
+        (
+            "view base missing",
+            |s| put_view(s, "r", "t_gone", "SELECT a FROM t_gone"),
+            |s| mk_table(s, "t_gone"),
+        ),
+        (
+            "view join body ref missing",
+            |s| {
+                mk_table(s, "t1");
+                put_view(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT t1.a FROM t1 JOIN t_gone ON t1.a = t_gone.a LIMIT 100",
+                );
+            },
+            |s| mk_table(s, "t_gone"),
+        ),
+        (
+            "matview over a view with a missing base",
+            |s| {
+                put_view(s, "v", "t_gone", "SELECT a FROM t_gone");
+                mk_matview(s, "r", &["v"]);
+            },
+            |s| mk_table(s, "t_gone"),
+        ),
+        (
+            "base table removed behind nested matviews",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview(s, "mv1", &["t1"]);
+                mk_matview(s, "r", &["mv1"]);
+                remove_table_entry(s, "t1");
+            },
+            |s| mk_table(s, "t1"),
+        ),
+        (
+            "base table removed behind nested views",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v1", "t1", "SELECT a FROM t1");
+                put_view(s, "r", "v1", "SELECT a FROM v1");
+                remove_table_entry(s, "t1");
+            },
+            |s| mk_table(s, "t1"),
+        ),
+        (
+            "matview body references a view that vanished",
+            |s| {
+                mk_table(s, "t1");
+                put_view(s, "v", "t1", "SELECT a FROM t1");
+                mk_matview(s, "r", &["v"]);
+                write(s, |t| {
+                    let mut v = t.open_table(crate::catalog::VIEWS_TABLE)?;
+                    v.remove("v")?;
+                    Ok(())
+                })
+                .expect("remove view");
+            },
+            |s| put_view(s, "v", "t_other", "SELECT a FROM t_other"),
+        ),
+        (
+            "view registered as table too",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "r");
+                put_view(s, "r", "t1", "SELECT a FROM t1");
+            },
+            bump_t1,
+        ),
+        (
+            "table definition undecodable",
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("r", [0xffu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("r", [0xfeu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+        ),
+        (
+            "table definition undecodable behind a view",
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("t1", [0xffu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+                put_view(s, "r", "t1", "SELECT a FROM t1");
+            },
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("t1", [0xfeu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+        ),
+        (
+            "table definition references a missing enum type",
+            |s| {
+                let def = s
+                    .create_enum_type("mood", vec!["a".to_string(), "b".to_string()])
+                    .expect("enum");
+                s.create_table(&TableSchema::new(
+                    "r",
+                    vec![ColumnDef::new("m", ColumnType::Enum(def), true)],
+                ))
+                .expect("table");
+                write(s, |t| {
+                    let mut e = t.open_table(crate::catalog::ENUM_TYPES_TABLE)?;
+                    e.remove("mood")?;
+                    Ok(())
+                })
+                .expect("drop enum row");
+            },
+            |s| {
+                write(s, |t| {
+                    let mut c = t.open_table(crate::catalog::CATALOG_TABLE)?;
+                    c.insert("r", [0xfeu8, 0, 0, 0].as_slice())?;
+                    Ok(())
+                })
+                .expect("garbage table");
+            },
+        ),
+        (
+            "view base relation differs from body",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", "SELECT a FROM t2");
+            },
+            bump_t1,
+        ),
+        (
+            "view base relation differs from body: a table only the body reads",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                put_view(s, "r", "t1", "SELECT a FROM t2");
+            },
+            bump_t2,
+        ),
+        (
+            "matview dependency list differs from body: a table only the body reads",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_table(s, "t3");
+                mk_matview_with_body(
+                    s,
+                    "r",
+                    &["t1", "t3"],
+                    "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
+                );
+            },
+            bump_t2,
+        ),
+        (
+            "matview dependency list differs from body: a table only the list names",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_table(s, "t3");
+                mk_matview_with_body(
+                    s,
+                    "r",
+                    &["t1", "t3"],
+                    "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
+                );
+            },
+            bump_t3,
+        ),
+        (
+            "matview dependency list differs from body",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_table(s, "t3");
+                mk_matview_with_body(
+                    s,
+                    "r",
+                    &["t1", "t3"],
+                    "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a LIMIT 100",
+                );
+            },
+            bump_t1,
+        ),
+        (
+            "matview dependency list has an extra table",
+            |s| {
+                mk_table(s, "t1");
+                mk_table(s, "t2");
+                mk_matview_with_body(s, "r", &["t1", "t2"], "SELECT a FROM t1");
+            },
+            |s| {
+                s.alter_table_add_column("t2", ColumnDef::new("zz", ColumnType::Text, true))
+                    .expect("alter t2");
+            },
+        ),
+        (
+            "view alias count exceeds the body columns",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1",
+                    &["x", "y"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            bump_t1,
+        ),
+        (
+            "view duplicate aliases",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a, b FROM t1",
+                    &["x", "x"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            bump_t1,
+        ),
+        (
+            "view alias is not an identifier",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1",
+                    &["1 bad"],
+                    crate::catalog::ViewCheckOption::None,
+                );
+            },
+            bump_t1,
+        ),
+        (
+            "check option on a buffered body",
+            |s| {
+                mk_table(s, "t1");
+                put_view_full(
+                    s,
+                    "r",
+                    "t1",
+                    "SELECT a FROM t1 LIMIT 10",
+                    &[],
+                    crate::catalog::ViewCheckOption::Local,
+                );
+            },
+            bump_t1,
+        ),
+        (
+            "matview alias count exceeds the columns",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &["x", "y"], &["a"]);
+            },
+            bump_t1,
+        ),
+        (
+            "matview column count differs from the body projection",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &[], &["a", "b"]);
+            },
+            bump_t1,
+        ),
+        (
+            "matview column name differs from its alias",
+            |s| {
+                mk_table(s, "t1");
+                mk_matview_shaped(s, "r", &["t1"], "SELECT a FROM t1", &["x"], &["a"]);
+            },
+            bump_t1,
+        ),
+    ];
+    for (label, setup, change) in cases {
+        let (_g, s) = open(&format!("priv-held-semantic-{}", label.replace(' ', "-")));
+        setup(&s);
+        let before = held(&s, &["r"]).unwrap_or_else(|e| panic!("{label}: before: {e:?}"));
+        change(&s);
+        let after = held(&s, &["r"]).unwrap_or_else(|e| panic!("{label}: after: {e:?}"));
+        assert_ne!(before, after, "{label}: the change must be detected");
+    }
+}
+
+/// 構文として読めない保存本文の matview は `CorruptSchema`（参照名を抽出できても指紋を作らない）。
+#[test]
+fn held_cursor_closure_rejects_syntactically_invalid_matview_body() {
+    let (_g, s) = open("priv-held-badsyntax");
+    mk_table(&s, "t1");
+    mk_matview_with_body(&s, "mv_syn", &["t1"], "SELECT FROM FROM t1 WHERE");
+    assert!(matches!(
+        held(&s, &["mv_syn"]),
+        Err(CatalogError::CorruptSchema(_))
+    ));
+    assert!(portal(&s, &["mv_syn"]).is_ok());
+}
+
+/// 循環検出（Kahn の方式）の単体: 鎖・菱形・表への依存は循環ではなく、自己ループ・相互・長い輪は循環。
+/// 長い鎖でも辺の数に比例して終わる（二次時間にしない）。
+#[test]
+fn dependency_cycle_detection_distinguishes_diamonds_from_cycles() {
+    let e = |n: &str, d: &[&str]| (n.to_string(), d.iter().map(|x| x.to_string()).collect());
+    assert!(!has_dependency_cycle(Vec::new()));
+    assert!(!has_dependency_cycle(vec![
+        e("a", &["t"]),
+        e("b", &["a", "t"])
+    ]));
+    assert!(!has_dependency_cycle(vec![
+        e("top", &["l", "r"]),
+        e("l", &["base"]),
+        e("r", &["base"]),
+        e("base", &["t"]),
+    ]));
+    assert!(has_dependency_cycle(vec![e("a", &["a"])]));
+    assert!(has_dependency_cycle(vec![e("a", &["b"]), e("b", &["a"])]));
+    assert!(has_dependency_cycle(vec![
+        e("top", &["x"]),
+        e("x", &["y"]),
+        e("y", &["x", "t"]),
+    ]));
+    let n = 20_000;
+    let chain: Vec<(String, Vec<String>)> = (0..n)
+        .map(|i| (format!("n{i}"), vec![format!("n{}", i + 1)]))
+        .collect();
+    assert!(!has_dependency_cycle(chain.clone()));
+    let mut ring = chain;
+    ring.push((format!("n{n}"), vec!["n0".to_string()]));
+    assert!(has_dependency_cycle(ring));
+}
+
+/// 作成時に受理される形（列別名つきのビュー・matview、列名を明示した本文、`CHECK OPTION` つきの単純形ビュー）の
+/// 保存済み定義は、再検証でも受理される（誤拒否の確認）。
+#[test]
+fn held_cursor_closure_accepts_aliased_and_checked_definitions() {
+    let (_g, s) = open("priv-held-aliased-ok");
+    mk_table(&s, "t1");
+    put_view_full(
+        &s,
+        "v_al",
+        "t1",
+        "SELECT a, b FROM t1",
+        &["x"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    put_view_full(
+        &s,
+        "v_all",
+        "t1",
+        "SELECT a, b FROM t1",
+        &["x", "y"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    put_view_full(
+        &s,
+        "v_chk",
+        "t1",
+        "SELECT a FROM t1 WHERE a = 'x'",
+        &[],
+        crate::catalog::ViewCheckOption::Cascaded,
+    );
+    put_view_full(
+        &s,
+        "v_lim",
+        "t1",
+        "SELECT a FROM t1 LIMIT 10",
+        &["x"],
+        crate::catalog::ViewCheckOption::None,
+    );
+    mk_matview_shaped(
+        &s,
+        "m_al",
+        &["t1"],
+        "SELECT a, b FROM t1",
+        &["x"],
+        &["x", "b"],
+    );
+    mk_matview_shaped(&s, "m_star", &["t1"], "SELECT * FROM t1", &[], &["a", "b"]);
+    for root in ["v_al", "v_all", "v_chk", "v_lim", "m_al", "m_star"] {
+        held(&s, &[root]).unwrap_or_else(|e| panic!("{root}: {e:?}"));
+    }
+}
+
+/// 宣言後に基底の表を取り除くと、指紋は `Missing` へ変わって食い違う（実在の検査を閉包に持たせなくても、宣言後の
+/// `DROP` はバイト列の差として検知できる）。ビューを経由する場合も、matview の下のビューの基底でも同じ。
+#[test]
+fn held_cursor_closure_detects_a_base_removed_after_declaration() {
+    let (_g, s) = open("priv-held-drop-after");
+    mk_table(&s, "t1");
+    put_view(&s, "v", "t1", "SELECT a FROM t1");
+    mk_matview(&s, "mv", &["v"]);
+    for root in ["v", "mv"] {
+        let before = held(&s, &[root]).expect("before");
+        assert!(before
+            .iter()
+            .any(|(k, i)| k == "t1" && !matches!(i, RelationIdentity::Missing)));
+        remove_table_entry(&s, "t1");
+        let after = held(&s, &[root]).expect("after");
+        assert!(after
+            .iter()
+            .any(|(k, i)| k == "t1" && matches!(i, RelationIdentity::Missing)));
+        assert_ne!(before, after, "{root}");
+        // 次の根のために戻す（版・定義が違えば別の指紋）。
+        mk_table(&s, "t1");
+        assert_ne!(after, held(&s, &[root]).expect("recreated"), "{root}");
+    }
+}
+
+/// 参照先を `DROP` してから同じキー・同じ定義で作り直すと、格納バイト列は同じでも、作成時に払い出す新しい版の差で
+/// 指紋が食い違う（Issue #3581。表・ビュー・matview の各種別。ADR D4 の作成ごとの識別子の役割を版が受け持つ）。
+#[test]
+fn fingerprint_detects_drop_and_recreate_with_the_same_definition() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    let (_g, s) = open("priv-fp-recreate");
+    let fp = |s: &Storage, root: &str| {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &[root.to_string()]).expect("fp")
+    };
+    mk_table(&s, "t1");
+    s.create_view("v", "t1", "SELECT a FROM t1").expect("view");
+    mk_matview(&s, "m", &["t1"]);
+    let (fv, fm, ft) = (fp(&s, "v"), fp(&s, "m"), fp(&s, "t1"));
+    s.drop_view("v").expect("drop view");
+    s.create_view("v", "t1", "SELECT a FROM t1")
+        .expect("recreate view");
+    assert_ne!(fv, fp(&s, "v"), "view");
+    s.drop_materialized_view("m").expect("drop matview");
+    mk_matview(&s, "m", &["t1"]);
+    assert_ne!(fm, fp(&s, "m"), "matview");
+    // 表は依存するビュー・matview があると DROP できないため、先に取り除く。
+    s.drop_view("v").expect("drop view");
+    s.drop_materialized_view("m").expect("drop matview");
+    s.drop_table("t1").expect("drop table");
+    mk_table(&s, "t1");
+    assert_ne!(ft, fp(&s, "t1"), "table");
+}
+
+/// `populated` の正規化は、復号できた定義の格納バイト列から該当バイトだけを落とす。作成時の検証には通らない保存値
+/// （重複した基底表名・識別子でない別名）でも指紋が取れ、`populated` の差では変わらず、ほかの差では変わる。
+#[test]
+fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    // 正規化の結果は、`populated` を偽にした定義の作成時の符号化と一致する（格納形式の位置の前提を固定する）。
+    let mut def = MaterializedViewDef {
+        name: "m".to_string(),
+        base_relations: vec!["t1".to_string()],
+        body_sql: "SELECT a FROM t1".to_string(),
+        column_aliases: vec!["x".to_string()],
+        columns: vec![ColumnDef::new("x", ColumnType::Text, true)],
+        populated: true,
+    };
+    let on = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    def.populated = false;
+    let off = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    assert_ne!(on, off);
+    assert_eq!(
+        normalize_materialized_definition(on.clone()).expect("normalize"),
+        off
+    );
+
+    let (_g, s) = open("priv-fp-populated");
+    mk_table(&s, "t1");
+    mk_table(&s, "tx");
+    mk_matview_shaped(&s, "r", &["t1", "tx"], "SELECT a FROM t1", &["zz"], &["a"]);
+    // 復号はできるが作成時の検証には通らない形へ書き換える（基底表名の重複・識別子でない別名）。
+    let mut bytes = {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        let t = redb::ReadTransaction::open_table(
+            &rt,
+            crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE,
+        )
+        .expect("table");
+        let v = t.get("r").expect("get").expect("row");
+        v.value().to_vec()
+    };
+    let replace = |b: &mut Vec<u8>, from: &[u8], to: &[u8]| {
+        let at = b
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("pattern present");
+        b[at..at + to.len()].copy_from_slice(to);
+    };
+    replace(&mut bytes, b"tx", b"t1");
+    replace(&mut bytes, b"zz", b"1 ");
+    let put = |s: &Storage, b: &[u8]| {
+        write(s, |t| {
+            let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+            m.insert("r", b)?;
+            Ok(())
+        })
+        .expect("put");
+    };
+    put(&s, &bytes);
+    let fp = |s: &Storage| {
+        use redb::ReadableDatabase;
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["r".to_string()]).expect("fingerprint")
+    };
+    let before = fp(&s);
+    // `populated` だけを反転しても指紋は変わらない。
+    let mut flipped = bytes.clone();
+    flipped[1] ^= 1;
+    put(&s, &flipped);
+    assert_eq!(before, fp(&s));
+    // 本文が読む表の定義を変えれば変わる。
+    bump_t1(&s);
+    assert_ne!(before, fp(&s));
+}
+
+/// 構造検証が LATERAL の保留を返す通常ビュー本文は、依存先を確定できない（列の束縛が要る）ため、閉包は固定のエラー
+/// （`CatalogError::Invalid(HELD_CURSOR_LATERAL_DEFINITION_MESSAGE)`。`CorruptSchema` とは区別する）で拒否する。
+/// ビューを根にしても、matview の下にあっても同じ。受け皿は #3641。外側の `LIMIT` なし・内側の表の欠落でも同じ入口で拒否する
+/// （カタログは読まない）。途中で切れた本文は構造検証が読めず `CorruptSchema`（別の入口）。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn held_cursor_closure_rejects_lateral_deferred_bodies_with_a_fixed_error() {
+    type Setup = fn(&Storage);
+    let cases: Vec<(&str, Setup)> = vec![
+        ("view", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+        }),
+        ("view without an outer LIMIT", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", LATERAL_BODY);
+        }),
+        ("view whose inner table is gone", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            remove_table_entry(s, "t2");
+        }),
+        ("behind a matview", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "v", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            mk_matview(s, "r", &["v"]);
+        }),
+        ("behind a view", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "v", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            put_view(s, "r", "v", "SELECT a FROM v");
+        }),
+    ];
+    for (label, setup) in cases {
+        let (_g, s) = open(&format!("priv-held-lateral-{}", label.replace(' ', "-")));
+        setup(&s);
+        let r = held(&s, &["r"]);
+        assert!(
+            matches!(&r, Err(CatalogError::Invalid(m)) if m == HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+            "{label}: {r:?}"
+        );
+        // portal の閉包（#1967）は変わらず、LATERAL の本文を保持するだけで通る。
+        assert!(portal(&s, &["r"]).is_ok(), "{label}: portal");
+    }
+}
+
+/// 固定エラーの wire_code への写し（`table_lookup_error` と同じ前例）は 0A000 で、文言に識別子・本文を含めない。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn held_cursor_lateral_error_maps_to_feature_not_supported() {
+    let e = crate::catalog::table_lookup_error(held_cursor_unsupported_lateral_definition());
+    assert_eq!(e.wire_code(), "0A000");
+    assert!(
+        matches!(&e, crate::sql::allowlist::SqlSurfaceError::FeatureNotSupported { detail } if detail == HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+        "{e:?}"
+    );
+}
+
+/// 直接書いた保存済み定義（ビュー・matview）の集計項目の `FILTER` 内の副問い合わせの表も、閉包の依存先に入り、変更で指紋が変わる。
+#[test]
+fn held_cursor_closure_follows_tables_read_only_inside_stored_aggregate_filters() {
+    let (_g, s) = open("priv-held-agg-filter");
+    mk_table(&s, "t1");
+    mk_table(&s, "t2");
+    let body = "SELECT count(*) FILTER (WHERE a IN (SELECT a FROM t2)) AS c FROM t1";
+    put_view(&s, "v", "t1", body);
+    mk_matview_with_body(&s, "mv", &["t1"], body);
+    for root in ["v", "mv"] {
+        let before = held(&s, &[root]).unwrap_or_else(|e| panic!("{root}: {e:?}"));
+        assert!(before.iter().any(|(k, _)| k == "t2"), "{root}: {before:?}");
+    }
+    let before_v = held(&s, &["v"]).expect("v");
+    let before_m = held(&s, &["mv"]).expect("mv");
+    bump_t2(&s);
+    assert_ne!(before_v, held(&s, &["v"]).expect("v"));
+    assert_ne!(before_m, held(&s, &["mv"]).expect("mv"));
+}
+
+/// 格納値の複製は残り予算を超える場合に複製前に拒否され（`ViewLimitExceeded`）、予算内なら格納バイト列と一致する
+/// （Issue #3581。`HeldCursor` の閉包が表・ビュー・matview の定義を複製する唯一の入口 `copy_within_budget`）。
+#[test]
+fn definition_copy_is_bounded_by_remaining_budget() {
+    let bytes = vec![7u8; 64];
+    assert!(matches!(
+        copy_within_budget(&bytes, bytes.len() - 1),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+    assert_eq!(copy_within_budget(&bytes, bytes.len()).expect("ok"), bytes);
+    assert_eq!(copy_within_budget(&[], 0).expect("empty"), Vec::<u8>::new());
+}
+
+/// 旧形式の列定義（NOT NULL の VECTOR 列の旧 nullable フラグ `1`）を持つ matview は、意味を変えない書き直し
+/// （`REFRESH` の最終段・実体の書き込み・`WITH NO DATA`）の前後で定義の指紋が一致する。これらの経路は
+/// `populated` のバイトだけを差し替え、定義を復号・再符号化しない（再符号化すると旧フラグが `0` に書き換わる）。
+#[test]
+fn fingerprint_is_stable_across_refresh_of_a_legacy_encoded_matview() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    use redb::ReadableDatabase;
+    let (_g, s) = open("priv-fp-legacy-refresh");
+    mk_table(&s, "t1");
+    s.create_materialized_view(&MaterializedViewDef {
+        name: "m".to_string(),
+        base_relations: vec!["t1".to_string()],
+        body_sql: "SELECT a FROM t1".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("emb", ColumnType::Vector(2), false)],
+        populated: false,
+    })
+    .expect("matview");
+    // 旧形式へ書き換える（VECTOR 列の NOT NULL は旧来 `1` で書かれ、decode は `1` を NOT NULL と読む）。
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        let mut bytes = m.get("m")?.expect("row").value().to_vec();
+        let from = b":vector:2:0\n";
+        let at = bytes
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("new-format vector column");
+        bytes[at + from.len() - 2] = b'1';
+        m.insert("m", bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("legacy rewrite");
+    let fp = || {
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["m".to_string()]).expect("fp")
+    };
+    let before = fp();
+    // REFRESH の最終段（populated を真へ）→ 全実体の破棄（偽へ）→ 再度真へ。
+    write(&s, |t| {
+        let def = crate::catalog::materialized::load_def_in_txn(t, "m")?.expect("def");
+        crate::catalog::materialized::finish_streamed_refresh_in_txn(t, &def, true)
+    })
+    .expect("refresh");
+    assert_eq!(before, fp(), "REFRESH must not change the fingerprint");
+    s.clear_materialized_view_entities("m").expect("clear");
+    assert_eq!(before, fp(), "WITH NO DATA must not change the fingerprint");
+    write(&s, |t| {
+        let def = crate::catalog::materialized::load_def_in_txn(t, "m")?.expect("def");
+        crate::catalog::materialized::finish_streamed_refresh_in_txn(t, &def, true)
+    })
+    .expect("refresh");
+    assert_eq!(before, fp());
+}
