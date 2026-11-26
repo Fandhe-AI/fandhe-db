@@ -446,14 +446,17 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
 ) -> Result<HeldCursorPremise, SqlSurfaceError> {
     let tenant = ctx.tenant_id();
     let needs_acl = Principal::from_session(session).needs_acl_lookup();
-    // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、起点と解析が確認した名前のそれぞれに `SELECT` の要求が
-    // 記録されていること。要求が欠けた記録は、`REVOKE` 後も再検査が空の要求で通ってしまう（fail-closed に拒否する）。
-    // ビューの展開先など、ゲートが評価した名前は `parsed_relations` に含まれるため、展開先にだけ要求を求めて誤拒否はしない。
+    // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、ゲートが評価した全参照先（起点・解析が確認した名前・解決済み
+    // トークン列にだけ現れる名前）のそれぞれに `SELECT` の要求が記録されていること。要求が欠けた記録は、`REVOKE` 後も再検査が
+    // 空の要求で通ってしまう（fail-closed に拒否する）。ゲートの記録（`require_read_privileges_*_recorded`）は、評価した名前
+    // すべてに要求を持つので、正常な宣言は拒否されない。
+    let token_names = crate::sql::search_path::resolved_relation_ref_names(record.tokens());
     if needs_acl
         && roots
             .iter()
             .map(String::as_str)
             .chain(record.parsed_relations().iter().map(String::as_str))
+            .chain(token_names.iter().map(String::as_str))
             .any(|n| !record.has_select_requirement(n))
     {
         return Err(SqlSurfaceError::Internal {
@@ -463,9 +466,7 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
     // SCHEMA の USAGE の再検査の対象は、利用者が書いた名前（呼び出し元の起点と、ゲートが評価したトークン列から導いた名前）。
     // ビューの展開先は含めない（展開先の USAGE は呼び出し時に要求されず、含めると宣言が通るのに最初の再検査が `42501` になる）。
     let mut written = roots.clone();
-    written.extend(crate::sql::search_path::resolved_relation_ref_names(
-        record.tokens(),
-    ));
+    written.extend(token_names);
     let schema_ids = schema_ids_of(&written);
     let (wants, tokens, parsed_relations) = record.into_parts();
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。

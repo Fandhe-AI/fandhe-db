@@ -124,6 +124,31 @@ fn session() -> SessionState {
     s
 }
 
+/// 権限ゲートの評価点（`require_read_privileges_resolved_recorded`）に、名前解決済みのトークン列と解析が確認した名前を渡して
+/// 記録を受け取る（本番の宣言と同じ入口。要求を組み立て直さない）。ゲートが拒否すれば panic する。
+fn gate_record(
+    storage: &Storage,
+    session: &SessionState,
+    tokens: &[Token],
+    parsed: &[String],
+) -> GateRecord {
+    use crate::sql::privilege_gate::read::{
+        require_read_privileges_resolved_recorded, ParsedScope, ReadRequirement,
+    };
+    require_read_privileges_resolved_recorded(
+        storage,
+        TENANT,
+        session,
+        tokens,
+        ReadRequirement::Select,
+        ParsedScope {
+            read_snap: None,
+            parsed_relations: parsed,
+        },
+    )
+    .expect("the gate accepts")
+}
+
 fn begin_read(storage: &Storage) -> redb::ReadTransaction {
     use redb::ReadableDatabase;
     storage.db().begin_read().expect("begin read")
@@ -1783,12 +1808,14 @@ fn declaration_without_requirement_for_a_root_is_rejected() {
     );
 }
 
-/// 権限ゲートの記録の入口 `record_read_requirements` は、ゲートと同じ要求（`read_wants`）を作る。
+/// ゲートの評価点が返す記録は、ゲートが評価した要求そのもの（解析が確認した名前の `SELECT` 要求）を持つ。
 #[test]
 fn gate_record_carries_the_gate_requirements() {
-    use crate::sql::privilege_gate::read::{record_read_requirements, ReadRequirement};
-    let rec = record_read_requirements(&[], ReadRequirement::Select, &["v".to_string()]);
+    let f = fixture("gate-record");
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let rec = gate_record(&f.storage, &session(), &[], &["v".to_string()]);
     assert_eq!(rec.wanted_relations().collect::<Vec<_>>(), vec!["v"]);
+    assert!(rec.has_select_requirement("v"));
 }
 
 /// `parsed_relations`（解析が実在を確認した名前）にだけ現れ、要求が無い名前は、起点でなくても拒否する。要求があれば受理する。
@@ -1826,7 +1853,6 @@ fn parsed_relation_without_requirement_is_rejected() {
 /// SCHEMA の USAGE の再検査の対象はトークン由来の名前から導かれる。CTE 名は要求に入らない。
 #[test]
 fn recorded_requirements_from_real_tokens_are_accepted() {
-    use crate::sql::privilege_gate::read::{record_read_requirements, ReadRequirement};
     let f = fixture("real-tokens");
     let s = session();
     f.storage
@@ -1866,8 +1892,7 @@ fn recorded_requirements_from_real_tokens_are_accepted() {
             *t = Token::Ident(key.clone());
         }
     }
-    let record =
-        record_read_requirements(&tokens, ReadRequirement::Select, std::slice::from_ref(&key));
+    let record = gate_record(&f.storage, &s, &tokens, std::slice::from_ref(&key));
     assert!(record.wanted_relations().all(|n| n != "c"));
     let premise =
         capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
@@ -2119,4 +2144,67 @@ impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// 解決済みトークン列にだけ現れ、`roots`・`parsed_relations` に無い参照先（ここでは `t2`）も、ゲートの記録に要求として入り、
+/// 宣言の起点（定義の指紋）と ACL の再検査の両方に入る。その `SELECT` の取り消しで、再検査は `42501` になる。
+#[test]
+fn token_only_reference_is_gated_recorded_and_closed_on_revoke() {
+    let f = fixture("token-only-ref");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, "t2", PRIV_SELECT);
+    let tokens = crate::sql::lexer::tokenize("SELECT * FROM v, t2").expect("tokenize");
+    let record = gate_record(&f.storage, &s, &tokens, &["v".to_string()]);
+    assert!(record.has_select_requirement("t2"));
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        record,
+    )
+    .expect("capture");
+    assert!(premise.roots.iter().any(|r| r == "t2"));
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    grant(&f.storage, TENANT, "t2", 0);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "42501"
+    );
+}
+
+/// ゲートの評価とは別に組み立てた記録（トークン列には `t2` があるが、要求は `v` だけ）は、`t2` の `SELECT` の取り消しを
+/// 再検査で見逃す。宣言時に、トークン列にだけ現れる参照先の要求の欠落として拒否側に倒す。
+#[test]
+fn record_missing_a_token_only_reference_is_rejected_at_declaration() {
+    let f = fixture("token-only-missing");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    grant(&f.storage, TENANT, "t2", PRIV_SELECT);
+    let tokens = crate::sql::lexer::tokenize("SELECT * FROM v, t2").expect("tokenize");
+    let err = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(Want::all("v", PRIV_SELECT), tokens, vec!["v".to_string()]),
+    )
+    .expect_err("a token-only reference without a requirement must be rejected");
+    assert!(format!("{err:?}").contains("lacks a privilege requirement"));
 }

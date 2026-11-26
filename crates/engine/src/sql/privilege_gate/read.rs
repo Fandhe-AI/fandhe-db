@@ -211,33 +211,36 @@ pub(crate) fn require_read_privileges(
     requirement: ReadRequirement,
     snapshot: ParsedScope<'_>,
 ) -> Result<(), SqlSurfaceError> {
-    let Some(required_bits) = requirement.bits() else {
-        return Ok(());
-    };
-    let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        // 結果が ACL に依存しない主体（未束縛・運用者権限）。`Some(0)` の拒否だけがここで決まる。
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| ());
-    }
-    let mut resolved = tokens.to_vec();
-    crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
-    let names = gate_relation_names(&resolved, snapshot.parsed_relations);
-    require_relations_bits(
+    require_read_privileges_recorded(
         storage,
         tenant,
-        &principal,
-        &read_wants(requirement, &names),
-        &resolved,
-        snapshot.read_snap,
-        snapshot.parsed_relations,
+        session,
+        tokens,
+        resolver,
+        requirement,
+        snapshot,
     )
+    .map(|_| ())
+}
+
+/// [`require_read_privileges`] の本体。検査に成功したとき、**ゲートが実際に評価した要求**を [`GateRecord`] として返す
+/// （持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す。要求の記録の源はこの評価結果ただ 1 つで、記録のために
+/// 要求を組み立て直さない）。
+pub(crate) fn require_read_privileges_recorded(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    tokens: &[Token],
+    resolver: Option<SchemaResolver<'_>>,
+    requirement: ReadRequirement,
+    snapshot: ParsedScope<'_>,
+) -> Result<GateRecord, SqlSurfaceError> {
+    let principal = Principal::from_session(session);
+    let mut resolved = tokens.to_vec();
+    if requirement.bits().is_some() && principal.needs_acl_lookup() {
+        crate::sql::relation_name::rewrite_relation_names_full(&mut resolved, resolver)?;
+    }
+    gate_and_record(storage, tenant, &principal, resolved, requirement, snapshot)
 }
 
 /// [`require_read_privileges`] の、名前解決済みのトークン列を受け取る版（拡張クエリの Parse・Bind・
@@ -250,30 +253,77 @@ pub(crate) fn require_read_privileges_resolved(
     requirement: ReadRequirement,
     scope: ParsedScope<'_>,
 ) -> Result<(), SqlSurfaceError> {
-    let Some(required_bits) = requirement.bits() else {
-        return Ok(());
-    };
+    require_read_privileges_resolved_recorded(
+        storage,
+        tenant,
+        session,
+        resolved_tokens,
+        requirement,
+        scope,
+    )
+    .map(|_| ())
+}
+
+/// [`require_read_privileges_resolved`] の本体（評価した要求を [`GateRecord`] で返す。[`require_read_privileges_recorded`] と同じ）。
+pub(crate) fn require_read_privileges_resolved_recorded(
+    storage: &Storage,
+    tenant: &str,
+    session: &SessionState,
+    resolved_tokens: &[Token],
+    requirement: ReadRequirement,
+    scope: ParsedScope<'_>,
+) -> Result<GateRecord, SqlSurfaceError> {
     let principal = Principal::from_session(session);
-    if !principal.needs_acl_lookup() {
-        return check(
-            &principal,
-            PrivilegeTarget::Relation {
-                required_bits,
-                granted_bits: 0,
-            },
-        )
-        .map(|_| ());
-    }
-    let names = gate_relation_names(resolved_tokens, scope.parsed_relations);
-    require_relations_bits(
+    gate_and_record(
         storage,
         tenant,
         &principal,
-        &read_wants(requirement, &names),
-        resolved_tokens,
-        scope.read_snap,
-        scope.parsed_relations,
+        resolved_tokens.to_vec(),
+        requirement,
+        scope,
     )
+}
+
+/// 読み取りゲートの唯一の評価点。名前の収集・要求の組み立て（`read_wants`）・ACL の評価を行い、評価した要求をそのまま
+/// [`GateRecord`] に入れて返す。ACL を引かない主体・要求の無い文（`NotApplicable`）でも、同じ関数が組み立てた要求を記録する
+/// （評価の有無だけが違い、記録の源は変わらない）。
+fn gate_and_record(
+    storage: &Storage,
+    tenant: &str,
+    principal: &Principal,
+    resolved: Vec<Token>,
+    requirement: ReadRequirement,
+    scope: ParsedScope<'_>,
+) -> Result<GateRecord, SqlSurfaceError> {
+    let names = gate_relation_names(&resolved, scope.parsed_relations);
+    let wants = read_wants(requirement, &names);
+    if let Some(required_bits) = requirement.bits() {
+        if !principal.needs_acl_lookup() {
+            // 結果が ACL に依存しない主体（未束縛・運用者権限）。`Some(0)` の拒否だけがここで決まる。
+            check(
+                principal,
+                PrivilegeTarget::Relation {
+                    required_bits,
+                    granted_bits: 0,
+                },
+            )?;
+        } else {
+            require_relations_bits(
+                storage,
+                tenant,
+                principal,
+                &wants,
+                &resolved,
+                scope.read_snap,
+                scope.parsed_relations,
+            )?;
+        }
+    }
+    Ok(GateRecord {
+        wants,
+        tokens: resolved,
+        parsed_relations: scope.parsed_relations.to_vec(),
+    })
 }
 
 /// 権限ゲートが評価した読み取りの要求の記録（持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す専用の型。
@@ -287,11 +337,11 @@ pub(crate) struct GateRecord {
     parsed_relations: Vec<String>,
 }
 
-// 結線は #3340（`DECLARE` が権限ゲートの直後に記録を作る）。それまでは単体テストだけが呼ぶ。
+// 結線は #3340（`DECLARE` が権限ゲートの `*_recorded` 入口を呼んで記録を受け取る）。それまでは単体テストだけが呼ぶ。
 #[cfg_attr(not(test), allow(dead_code))]
 impl GateRecord {
-    /// 3 点から記録を作る（単体テスト専用。本番の入口は [`record_read_requirements`] だけで、ゲートと同じ関数から要求を
-    /// 作る。無検査で記録を作れる口を本番に置かない）。
+    /// 3 点から記録を作る（単体テスト専用。本番の入口はゲートの評価点 [`require_read_privileges_recorded`]・
+    /// [`require_read_privileges_resolved_recorded`] が返す記録だけで、評価した要求をそのまま入れる。無検査で記録を作れる口を本番に置かない）。
     #[cfg(test)]
     pub(crate) fn from_parts(
         wants: Vec<Want>,
@@ -331,23 +381,6 @@ impl GateRecord {
     /// 記録を 3 点へ分解する。
     pub(crate) fn into_parts(self) -> (Vec<Want>, Vec<Token>, Vec<String>) {
         (self.wants, self.tokens, self.parsed_relations)
-    }
-}
-
-/// [`require_read_privileges_resolved`] が評価するのと同じ要求を、記録として返す（`DECLARE` が権限ゲートを通した直後に、
-/// 同じ `requirement`・名前解決済みトークン列・`parsed_relations` で呼ぶ）。要求を作る関数（`read_wants`・
-/// `gate_relation_names`）はゲートと共有し、第 2 の要求の組み立てを作らない。
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record_read_requirements(
-    resolved_tokens: &[Token],
-    requirement: ReadRequirement,
-    parsed_relations: &[String],
-) -> GateRecord {
-    let names = gate_relation_names(resolved_tokens, parsed_relations);
-    GateRecord {
-        wants: read_wants(requirement, &names),
-        tokens: resolved_tokens.to_vec(),
-        parsed_relations: parsed_relations.to_vec(),
     }
 }
 
