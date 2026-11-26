@@ -21024,6 +21024,152 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
     (body, true)
 }
 
+/// 保存済みビュー本文の依存先の列挙結果（[`stored_view_body_relations`] の戻り値。Issue #3574・#3641）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoredBodyRelations {
+    /// 本文が直接読む relation（重複なし・名前順）。
+    Listed(Vec<String>),
+    /// 構造検証が LATERAL の保留を返す本文。依存先の確定に列の束縛（カタログ）が要るため確定できない。
+    LateralDeferred,
+    /// 集計項目の `FILTER` 内の副問い合わせが、実行時が受理する単一表の走査・集計の形ではなく、依存先を確定できない
+    /// （JOIN・派生表・値のみ・`unnest`・集合演算など。実行時も `42601` で失敗する形）。
+    UnlistedFilterSubquery,
+}
+
+/// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
+/// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
+/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。依存先を確定できない本文
+/// （[`StoredBodyRelations`] の `LateralDeferred`・`UnlistedFilterSubquery`）は、呼び出し側が固定のエラーで拒否する
+/// （Issue #3641）。カタログは引かない。別名・列数などの意味の妥当性は見ず（空の別名で呼ぶ）、読めない・許可形状外の
+/// 本文は `Err`（呼び出し側は `CorruptSchema` にする）。作成・依存記録が使う構造検証の `relations` が辿らない、集計項目の
+/// `FILTER (WHERE ...)` 内の副問い合わせの表は、検証済みの AST から別に集めて加える（共有の `relations` は変えない）。
+pub(crate) fn stored_view_body_relations(
+    tokens: &[Token],
+) -> Result<StoredBodyRelations, SqlSurfaceError> {
+    stored_body_relations(tokens, true)
+}
+
+/// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL・`FILTER` 内の副問い合わせは
+/// 作成時に拒否される）へ通し、本文が直接読む relation（重複なし・名前順）を返す。確定できない本文は `Err`。
+pub(crate) fn stored_matview_body_relations(
+    tokens: &[Token],
+) -> Result<Vec<String>, SqlSurfaceError> {
+    match stored_body_relations(tokens, false)? {
+        StoredBodyRelations::Listed(v) => Ok(v),
+        _ => Err(SqlSurfaceError::unsupported(
+            "view body form is not supported",
+        )),
+    }
+}
+
+fn stored_body_relations(
+    tokens: &[Token],
+    allow_lateral: bool,
+) -> Result<StoredBodyRelations, SqlSurfaceError> {
+    let mut relations = match classify_view_body_opts(
+        tokens,
+        &StructuralOnlyLookup,
+        ViewBodyCheck::Structural,
+        allow_lateral,
+    )? {
+        ViewBodyKind::Simple(body) => vec![body.table_name],
+        ViewBodyKind::Buffered {
+            stmt,
+            mut relations,
+        } => {
+            if !collect_aggregate_filter_relations(&stmt, &mut relations) {
+                return Ok(StoredBodyRelations::UnlistedFilterSubquery);
+            }
+            relations
+        }
+        ViewBodyKind::LateralDeferred { .. } => return Ok(StoredBodyRelations::LateralDeferred),
+    };
+    relations.sort();
+    relations.dedup();
+    Ok(StoredBodyRelations::Listed(relations))
+}
+
+/// 集計項目の `FILTER (WHERE ...)` 述語の副問い合わせが読む relation を `out` へ集める。全て列挙できたときだけ `true`。
+/// 構造検証の `check_body_aggregate` は主表と外側の `WHERE` だけを辿るが、実行時（`sql::subquery::
+/// resolve_aggregate_item_filters` → `execute_inner_query`）は `FILTER` 内の副問い合わせを
+/// `validate_sql_tokens_with_subquery_ctx_limits` で検証し、単一表の走査（`Statement::Scan`）・集計
+/// （`Statement::Aggregate`）だけを実行する（それ以外は `42601`）。抽出は同じ検証・同じ形に合わせる。作成時に `FILTER` 内の
+/// 副問い合わせを受理するのは単独の集計形（`Statement::Aggregate`）だけで、集合演算の集計枝は `subquery_ctx` を持たず
+/// `42601` で拒否される（実 SQL で確認済み）ため、集合演算の枝は辿らない。
+fn collect_aggregate_filter_relations(stmt: &Statement, out: &mut Vec<String>) -> bool {
+    match stmt {
+        Statement::Aggregate(v) => aggregate_filter_relations(v, out),
+        _ => true,
+    }
+}
+
+fn aggregate_filter_relations(v: &ValidatedAggregate, out: &mut Vec<String>) -> bool {
+    v.items.iter().all(|item| match item {
+        AggregateSelectItem::Aggregate(agg) => {
+            agg.filter.iter().all(|p| filter_pred_relations(p, out))
+        }
+        _ => true,
+    })
+}
+
+fn filter_pred_relations(pred: &WherePredicate, out: &mut Vec<String>) -> bool {
+    use crate::sql::subquery::InnerScanIntent;
+    match pred {
+        WherePredicate::Not(inner) => filter_pred_relations(inner, out),
+        WherePredicate::Or(branches) => branches
+            .iter()
+            .flatten()
+            .all(|leaf| filter_pred_relations(leaf, out)),
+        // 述語の用途ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
+        WherePredicate::InSubquery {
+            inner_tokens,
+            depth,
+            ..
+        }
+        | WherePredicate::QuantifiedSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Values, out),
+        WherePredicate::Exists {
+            inner_tokens,
+            depth,
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::ExistenceOnly, out),
+        WherePredicate::ScalarSubqueryCompare {
+            inner_tokens,
+            depth,
+            ..
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Scalar, out),
+        _ => true,
+    }
+}
+
+/// `FILTER` 内の副問い合わせ 1 件の内側が読む relation を `out` へ集める。実行時と同じ検証にかけたうえで、
+/// 実行側と共有する純粋な判定（`sql::subquery::inner_statement_shape_accepted`）が用途 `intent` で受理した形だけを
+/// 列挙する。受理しない形・検証に落ちる形は実行時も失敗するため `false`（列挙できない）。
+fn inner_subquery_relations(
+    inner_tokens: &[Token],
+    depth: usize,
+    intent: crate::sql::subquery::InnerScanIntent,
+    out: &mut Vec<String>,
+) -> bool {
+    let Ok(inner) =
+        validate_sql_tokens_with_subquery_ctx(inner_tokens, &StructuralOnlyLookup, depth)
+    else {
+        return false;
+    };
+    if !crate::sql::subquery::inner_statement_shape_accepted(&inner, intent) {
+        return false;
+    }
+    let (table, preds) = match &inner {
+        Statement::Scan(v) => (&v.table_name, &v.where_predicates),
+        Statement::Aggregate(v) => (&v.table_name, &v.where_predicates),
+        _ => return false,
+    };
+    push_relation(out, table);
+    preds.iter().all(|p| filter_pred_relations(p, out))
+}
+
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。
 /// TABLE-42・Issue #1664）。本文は `CREATE VIEW` と同じ許可形状（単純形・評価後射影形）で、
 /// ベクトル順位付け（`<=>`・`HYBRID`・`USING PLAN`）は本文検証が `42601` で拒否する。
