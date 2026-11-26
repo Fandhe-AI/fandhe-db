@@ -21113,47 +21113,61 @@ fn aggregate_filter_relations(v: &ValidatedAggregate, out: &mut Vec<String>) -> 
 }
 
 fn filter_pred_relations(pred: &WherePredicate, out: &mut Vec<String>) -> bool {
+    use crate::sql::subquery::InnerScanIntent;
     match pred {
         WherePredicate::Not(inner) => filter_pred_relations(inner, out),
         WherePredicate::Or(branches) => branches
             .iter()
             .flatten()
             .all(|leaf| filter_pred_relations(leaf, out)),
+        // 述語の用途ごとの内側の用途は、実行側（`sql::subquery` の `resolve_*`）と同じ対応にする。
         WherePredicate::InSubquery {
             inner_tokens,
             depth,
             ..
         }
-        | WherePredicate::Exists {
-            inner_tokens,
-            depth,
-        }
         | WherePredicate::QuantifiedSubqueryCompare {
             inner_tokens,
             depth,
             ..
-        }
-        | WherePredicate::ScalarSubqueryCompare {
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Values, out),
+        WherePredicate::Exists {
+            inner_tokens,
+            depth,
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::ExistenceOnly, out),
+        WherePredicate::ScalarSubqueryCompare {
             inner_tokens,
             depth,
             ..
-        } => {
-            // 内側は実行時と同じ検証にかけ、検証に落ちる形・走査と集計以外の形は列挙できない（実行時も失敗する）。
-            let Ok(inner) =
-                validate_sql_tokens_with_subquery_ctx(inner_tokens, &StructuralOnlyLookup, *depth)
-            else {
-                return false;
-            };
-            let (table, preds) = match &inner {
-                Statement::Scan(v) => (&v.table_name, &v.where_predicates),
-                Statement::Aggregate(v) => (&v.table_name, &v.where_predicates),
-                _ => return false,
-            };
-            push_relation(out, table);
-            preds.iter().all(|p| filter_pred_relations(p, out))
-        }
+        } => inner_subquery_relations(inner_tokens, *depth, InnerScanIntent::Scalar, out),
         _ => true,
     }
+}
+
+/// `FILTER` 内の副問い合わせ 1 件の内側が読む relation を `out` へ集める。実行時と同じ検証にかけたうえで、
+/// 実行側と共有する純粋な判定（`sql::subquery::inner_statement_shape_accepted`）が用途 `intent` で受理した形だけを
+/// 列挙する。受理しない形・検証に落ちる形は実行時も失敗するため `false`（列挙できない）。
+fn inner_subquery_relations(
+    inner_tokens: &[Token],
+    depth: usize,
+    intent: crate::sql::subquery::InnerScanIntent,
+    out: &mut Vec<String>,
+) -> bool {
+    let Ok(inner) =
+        validate_sql_tokens_with_subquery_ctx(inner_tokens, &StructuralOnlyLookup, depth)
+    else {
+        return false;
+    };
+    if !crate::sql::subquery::inner_statement_shape_accepted(&inner, intent) {
+        return false;
+    }
+    let (table, preds) = match &inner {
+        Statement::Scan(v) => (&v.table_name, &v.where_predicates),
+        Statement::Aggregate(v) => (&v.table_name, &v.where_predicates),
+        _ => return false,
+    };
+    push_relation(out, table);
+    preds.iter().all(|p| filter_pred_relations(p, out))
 }
 
 /// [`ValidatedCreateMaterializedView`] の構造検証本体（`core.rs::parse_tokens` から呼ばれる。

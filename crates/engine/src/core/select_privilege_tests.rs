@@ -1416,9 +1416,12 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
 }
 
 /// 集計項目の `FILTER` 内の副問い合わせは作成時に検証されないため、作成できても実行時（`execute_inner_query`）が
-/// `42601` で失敗する形がある。`WITH HOLD` カーソルの定義の指紋は、実行時が受理する単一表の走査・集計の形では
-/// 依存先（内側の表・ビュー・不在の名前を含む）まで届き、実行時が受理しない形（JOIN・派生表・値のみ・`unnest`・
-/// 内側の `GROUP BY`）は内部エラー（`CorruptSchema`）にせず固定のエラー（`0A000`）で拒否する。受け皿は #3641。
+/// `42601` で失敗する形がある。`WITH HOLD` カーソルの定義の指紋は、実行側と共有する純粋な判定
+/// （`sql::subquery::inner_statement_shape_accepted`。用途ごとに単一表の走査と、スカラー用途の集計だけを受理）が
+/// 受理した形だけを依存先（内側の表・ビュー・不在の名前を含む）まで列挙し、受理しない形は内部エラー（`CorruptSchema`）
+/// にせず固定のエラー（`0A000`）で拒否する。形で決まる形では「実行時の SELECT が成功する ⇔ 指紋を作れる」が成り立つ。
+/// 内側の表の実在・相関参照はカタログ依存で純粋な判定に含まれないため、その 2 形（相関 `EXISTS`・不在の表）は
+/// SELECT が失敗しても指紋は作れる（依存先を多めに集めるだけで漏れにならない）。受け皿は #3641。
 // intentional: docs/design/sql-cursor-with-hold.md
 // tracked: #3641
 #[test]
@@ -1428,36 +1431,62 @@ fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_pat
     f.admin_run("CREATE TABLE cz (n BIGINT, embedding VECTOR(2))");
     f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
     f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
-    // (述語, 閉包に含まれるべき表。`None` は固定のエラーで拒否される形)
-    let forms: [(&str, Option<&[&str]>); 15] = [
-        ("n IN (SELECT n FROM cz)", Some(&["cz"])),
-        ("EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)", Some(&["cz"])),
+    // (述語, 閉包に含まれるべき表。`None` は固定のエラーで拒否される形, カタログ依存で SELECT と食い違いうる形か)
+    let forms: [(&str, Option<&[&str]>, bool); 15] = [
+        ("n IN (SELECT n FROM cz)", Some(&["cz"]), false),
+        (
+            "EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)",
+            Some(&["cz"]),
+            true,
+        ),
         (
             "n IN (SELECT n FROM cz WHERE n IN (SELECT n FROM cy))",
             Some(&["cz", "cy"]),
+            false,
         ),
-        ("n = (SELECT count(*) FROM cz)", Some(&["cz"])),
-        ("n = (SELECT n FROM cz LIMIT 1)", Some(&["cz"])),
-        ("n = ANY (SELECT n FROM cz)", Some(&["cz"])),
-        ("n IN (SELECT n FROM cz ORDER BY n LIMIT 3)", Some(&["cz"])),
-        ("n IN (SELECT n FROM v_in)", Some(&["v_in"])),
-        ("n IN (SELECT n FROM nosuch)", Some(&["nosuch"])),
-        ("n IN (SELECT count(*) FROM cz)", Some(&["cz"])),
-        ("EXISTS (SELECT 1 FROM cz JOIN cy ON cz.n = cy.n)", None),
-        ("n IN (SELECT cz.n FROM cz JOIN cy ON cz.n = cy.n)", None),
-        ("n IN (SELECT n FROM (SELECT n FROM cz) d)", None),
-        ("n IN (SELECT 1)", None),
-        ("n IN (SELECT n FROM cz GROUP BY n)", None),
+        ("n = (SELECT count(*) FROM cz)", Some(&["cz"]), false),
+        ("n = (SELECT n FROM cz LIMIT 1)", Some(&["cz"]), false),
+        ("n = ANY (SELECT n FROM cz)", Some(&["cz"]), false),
+        (
+            "n IN (SELECT n FROM cz ORDER BY n LIMIT 3)",
+            Some(&["cz"]),
+            false,
+        ),
+        ("n IN (SELECT n FROM v_in)", Some(&["v_in"]), false),
+        ("n IN (SELECT n FROM nosuch)", Some(&["nosuch"]), true),
+        ("n IN (SELECT count(*) FROM cz)", None, false),
+        (
+            "EXISTS (SELECT 1 FROM cz JOIN cy ON cz.n = cy.n)",
+            None,
+            false,
+        ),
+        (
+            "n IN (SELECT cz.n FROM cz JOIN cy ON cz.n = cy.n)",
+            None,
+            false,
+        ),
+        ("n IN (SELECT n FROM (SELECT n FROM cz) d)", None, false),
+        ("n IN (SELECT 1)", None, false),
+        ("n IN (SELECT n FROM cz GROUP BY n)", None, false),
     ];
-    for (i, (pred, expect)) in forms.iter().enumerate() {
+    for (i, (pred, expect, catalog_dependent)) in forms.iter().enumerate() {
         let name = format!("vf{i}");
         f.admin_run(&format!(
             "CREATE VIEW {name} AS SELECT count(*) FILTER (WHERE {pred}) AS c FROM ca"
         ));
+        let select_ok = {
+            let mut s = bound(f.admin, A, true);
+            f.core
+                .execute_sql_in_session(&ctx(A), &mut s, &format!("SELECT c FROM {name}"))
+                .is_ok()
+        };
         let keys = internal_keys_named(&f, &name);
         assert_eq!(keys.len(), 1, "{pred}: {keys:?}");
         let rt = f.core.storage_for_test().db().begin_read().expect("read");
         let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
+        if !catalog_dependent {
+            assert_eq!(select_ok, r.is_ok(), "{pred}: select_ok={select_ok} {r:?}");
+        }
         match expect {
             Some(tables) => {
                 let got = r.unwrap_or_else(|e| panic!("{pred}: {e:?}"));

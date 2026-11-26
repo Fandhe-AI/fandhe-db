@@ -391,7 +391,7 @@ pub(crate) fn resolve_where_predicates(
 /// （`bind_scan` → `execute_scan`）を共有しつつ束縛直前の `ValidatedScan` だけを
 /// 使い分ける）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InnerScanIntent {
+pub(crate) enum InnerScanIntent {
     /// `IN`／`NOT IN (SELECT ...)`: 内側の投影値そのものが必要なため、ユーザー
     /// 指定の投影・`LIMIT` をそのまま使う。
     Values,
@@ -663,24 +663,23 @@ fn execute_inner_query_with_meta(
             corr,
             meta_sink,
         )?,
-        (
-            Statement::Aggregate(validated),
-            InnerScanIntent::Scalar | InnerScanIntent::ScalarValue,
-        ) => execute_inner_aggregate_statement(
-            validated,
-            outer_scopes,
-            read_txn,
-            ctx,
-            lookup,
-            udfs,
-            group_limits,
-            nesting_limits,
-            result_limits,
-            budget,
-            in_value_budget,
-            corr,
-            meta_sink,
-        )?,
+        (Statement::Aggregate(validated), intent) if intent_accepts_aggregate(intent) => {
+            execute_inner_aggregate_statement(
+                validated,
+                outer_scopes,
+                read_txn,
+                ctx,
+                lookup,
+                udfs,
+                group_limits,
+                nesting_limits,
+                result_limits,
+                budget,
+                in_value_budget,
+                corr,
+                meta_sink,
+            )?
+        }
         _ => return Err(unsupported_inner_statement()),
     };
 
@@ -705,6 +704,41 @@ fn execute_inner_query_with_meta(
     }
 
     Ok(result)
+}
+
+/// 内側の集計形（`Statement::Aggregate`）を実行する用途か。スカラー用途（スカラー比較・投影位置のスカラー）だけが
+/// 受理し、`IN`・量化比較（[`InnerScanIntent::Values`]）と `EXISTS`（[`InnerScanIntent::ExistenceOnly`]）は
+/// [`unsupported_inner_statement`] で拒否する。[`execute_inner_query_with_meta`]・[`static_validate_inner_query`] と、
+/// `catalog::privilege` の定義の指紋が使う [`inner_statement_shape_accepted`] が同じ判定を共有する。
+fn intent_accepts_aggregate(intent: InnerScanIntent) -> bool {
+    matches!(
+        intent,
+        InnerScanIntent::Scalar | InnerScanIntent::ScalarValue
+    )
+}
+
+/// 内側 Scan がウィンドウ関数を持つか（持てば用途によらず拒否する。[`inner_scan_prechecks`] と
+/// [`inner_statement_shape_accepted`] が共有する）。
+fn inner_scan_has_window(validated: &ValidatedScan) -> bool {
+    !validated.window_items.is_empty()
+}
+
+/// 内側 Scan が投影位置のスカラーサブクエリを持つか（持てば用途によらず拒否する。同上）。
+fn inner_scan_has_projection_subquery(validated: &ValidatedScan) -> bool {
+    !validated.scalar_subquery_items.is_empty()
+}
+
+/// 検証済みの内側の文が、`intent` の用途で実行時に受理される形か（カタログを引かない純粋な判定。
+/// 受理する形は単一表の走査〔ウィンドウ関数・投影位置のサブクエリなし〕と、スカラー用途の集計だけ）。
+/// 実行側は同じ規則を [`execute_inner_query_with_meta`] の分岐で適用し、`catalog::privilege` の定義の指紋
+/// （集計項目の `FILTER` 内の副問い合わせの依存先の列挙。`sql::allowlist`）はこの関数が受理した形だけを列挙する。
+/// 内側の表の実在・相関参照・列の存在はカタログに依存するため、この判定には含まれない。
+pub(crate) fn inner_statement_shape_accepted(stmt: &Statement, intent: InnerScanIntent) -> bool {
+    match stmt {
+        Statement::Scan(v) => !inner_scan_has_window(v) && !inner_scan_has_projection_subquery(v),
+        Statement::Aggregate(_) => intent_accepts_aggregate(intent),
+        _ => false,
+    }
 }
 
 /// 内側が広域取得・スカラー用途の集計形のいずれでもない場合の `42601`。
@@ -735,7 +769,7 @@ fn inner_scan_prechecks(
     // `sql::window::execute_window_scan` へ分岐し、`LIMIT` による早期終了なしに
     // 可視行を全件 materialize する契約（`docs/design/window-functions.md` 参照）。
     // サブクエリとウィンドウ関数の組合せは設計上未検証のため fail-closed に倒す。
-    if !validated.window_items.is_empty() {
+    if inner_scan_has_window(validated) {
         return Err(SqlSurfaceError::unsupported(
             "subquery cannot contain window functions",
         ));
@@ -752,7 +786,7 @@ fn inner_scan_prechecks(
 
     // Issue #1352: 内側自身の投影位置スカラーサブクエリは非対応（WHERE 経由の入れ子は
     // 深さ上限内で従来どおり許可）。投影を黙って落とさないよう intent に関わらず拒否する。
-    if !validated.scalar_subquery_items.is_empty() {
+    if inner_scan_has_projection_subquery(validated) {
         return Err(SqlSurfaceError::unsupported(
             "a subquery cannot contain a scalar subquery in its SELECT list",
         ));
@@ -1378,10 +1412,7 @@ fn static_validate_inner_query_impl(
             };
             Ok((meta, inner))
         }
-        (
-            Statement::Aggregate(mut validated),
-            InnerScanIntent::Scalar | InnerScanIntent::ScalarValue,
-        ) => {
+        (Statement::Aggregate(mut validated), intent) if intent_accepts_aggregate(intent) => {
             let inner_schema =
                 inner_aggregate_prechecks(&validated, outer_scopes, read_txn)?.schema;
             let mut chain: Vec<&TableSchema> = outer_scopes.to_vec();
