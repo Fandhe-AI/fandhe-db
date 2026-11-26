@@ -19276,6 +19276,13 @@ pub(crate) fn table_lookup_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::Invalid(detail) if detail == ROW_IDENTITY_UNSUPPORTED_MESSAGE => {
             SqlSurfaceError::FeatureNotSupported { detail }
         }
+        // `WITH HOLD` カーソルの定義の指紋が LATERAL の保留の本文を拒否する固定文言（Issue #3641）も `0A000`。
+        CatalogError::Invalid(detail)
+            if detail == privilege::HELD_CURSOR_LATERAL_DEFINITION_MESSAGE
+                || detail == privilege::HELD_CURSOR_FILTER_DEFINITION_MESSAGE =>
+        {
+            SqlSurfaceError::FeatureNotSupported { detail }
+        }
         CatalogError::Invalid(detail) => {
             SqlSurfaceError::unsupported(format!("malformed table reference: {detail}"))
         }
