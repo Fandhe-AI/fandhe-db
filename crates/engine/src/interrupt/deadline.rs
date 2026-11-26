@@ -192,12 +192,14 @@ pub fn install_fire_after_checks(n: u32) -> DeadlineGuard {
     }
 }
 
-/// [`install_fire_after_checks`] の「粗い確認点を巻き込まない」版（lib テスト専用）。間引き付きの確認
-/// （[`check_reason`](super::check_reason)）だけを `n` 回目で発火させ、期限そのものは 1 日先に置くため、
-/// 時計を読む即時の確認（`check_now_reason`）は発火しない。名前付きの確認点
-/// （`check_reason_at`）を 1 つずつ決定的に発火させて、その位置を固定するために使う（Issue #3552）。
+/// 時計に依存せず、`n` 回通過した後の次の確認（`n + 1` 回目）で期限超過として発火させる lib テスト専用のプローブ。
+/// 間引き付きの確認（[`check_reason`](super::check_reason)）も、間引きなしの即時確認（`check_now`・
+/// `check_now_at`）も、同じ通過回数に数える（どちらも `poll` を通る）。期限そのものは 1 日先に置くため、時計の
+/// 経過では発火しない。名前付きの確認点（`check_reason_at`・`check_now_at`）を 1 つずつ決定的に発火させて、
+/// その位置を固定するために使う（Issue #3552）。[`install_fire_after_checks`] との違いは、期限を有効にして
+/// 時計を読む経路を保つ点だけ。
 #[cfg(test)]
-pub(crate) fn install_fire_after_checks_isolated(n: u32) -> DeadlineGuard {
+pub(crate) fn install_fire_at_nth_check(n: u32) -> DeadlineGuard {
     let prev = DEADLINE.with(Cell::get);
     DEADLINE.with(|c| {
         c.set(Slot {

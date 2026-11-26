@@ -7294,9 +7294,13 @@ fn views_reference_column_in_txn(
     // 到達するなら保守的に「依存あり」。連鎖走査は循環・過大な連鎖でも
     // `MAX_VIEW_CHAIN_WALK` で打ち切り、fail-closed で「依存あり」とする。
     for rel in &buffered_relations {
+        // Issue #3552: 参照 relation ごと・連鎖の 1 段ごとに、文の期限・切断検出を確認する（DDL 専用）。
+        crate::interrupt::check_reason_at("catalog_scan_21").map_err(CatalogError::Interrupted)?;
         let mut cur: &str = rel;
         let mut steps = 0usize;
         loop {
+            crate::interrupt::check_reason_at("catalog_scan_22")
+                .map_err(CatalogError::Interrupted)?;
             if cur == table {
                 return Ok(true);
             }
@@ -7315,6 +7319,7 @@ fn views_reference_column_in_txn(
         std::collections::HashMap::new();
     let names: Vec<String> = defs.keys().cloned().collect();
     for name in names {
+        crate::interrupt::check_reason_at("catalog_scan_23").map_err(CatalogError::Interrupted)?;
         if exposed_columns_of_view(&defs, &mut exposed, &name, table, remaining_columns)?
             .is_broken()
         {
@@ -7363,6 +7368,8 @@ fn exposed_columns_of_view(
     let mut cur: &str = name;
     let mut parent: ViewExposure;
     loop {
+        // Issue #3552: 公開列の導出で基底方向へ連鎖をたどる 1 段ごと・確定する 1 ビューごとに確認する（DDL 専用）。
+        crate::interrupt::check_reason_at("catalog_scan_24").map_err(CatalogError::Interrupted)?;
         if let Some(cached) = memo.get(cur) {
             parent = from_memo(cached);
             break;
@@ -7395,6 +7402,7 @@ fn exposed_columns_of_view(
     }
     // 2. 基底に近い側から順に、各ビューの削除後公開列集合を確定する。
     for view in chain.into_iter().rev() {
+        crate::interrupt::check_reason_at("catalog_scan_25").map_err(CatalogError::Interrupted)?;
         let parent_columns = match parent {
             ViewExposure::Columns(cols) => cols,
             ViewExposure::Unrelated => {
@@ -16640,6 +16648,8 @@ impl Storage {
                 let target_set: std::collections::HashSet<&str> =
                     target_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
+                    crate::interrupt::check_reason_at("catalog_scan_26")
+                        .map_err(CatalogError::Interrupted)?;
                     let parent_set: std::collections::HashSet<&str> =
                         fk.parent_columns().iter().map(|s| s.as_str()).collect();
                     if parent_set == target_set {
@@ -16685,6 +16695,8 @@ impl Storage {
                 let pk_set: std::collections::HashSet<&str> =
                     pk_columns.iter().map(|s| s.as_str()).collect();
                 for (_referencing_schema, fk) in &referencing {
+                    crate::interrupt::check_reason_at("catalog_scan_27")
+                        .map_err(CatalogError::Interrupted)?;
                     if fk.references_parent_pseudo_id(&schema) {
                         continue;
                     }

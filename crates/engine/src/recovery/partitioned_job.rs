@@ -2588,7 +2588,7 @@ mod tests {
     /// 変わらない。確認点を消す・付け替えると、発火した名前が変わって落ちる。
     #[test]
     fn interruptible_job_scans_fire_their_named_sites() {
-        use crate::interrupt::{install_fire_after_checks_isolated, take_site_log};
+        use crate::interrupt::{install_fire_at_nth_check, take_site_log};
         let (db, _g) = open_db("pj-interrupt-sites");
         let id = op("op-1");
         let wt = db.begin_write().expect("w");
@@ -2621,7 +2621,7 @@ mod tests {
         for (site, run) in cases {
             let wt = db.begin_write().expect("w");
             let _ = take_site_log();
-            let g = install_fire_after_checks_isolated(0);
+            let g = install_fire_at_nth_check(0);
             let r = run(&wt);
             drop(g);
             assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");

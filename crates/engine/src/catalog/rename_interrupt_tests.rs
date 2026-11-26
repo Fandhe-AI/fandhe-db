@@ -370,7 +370,7 @@ fn referencing_fks_decode_loop_detects_client_gone() {
 
 mod stride_sites {
     use crate::core::EngineCore;
-    use crate::interrupt::{install_fire_after_checks_isolated, take_site_log};
+    use crate::interrupt::{install_fire_at_nth_check, take_site_log};
     use crate::kernel::CpuScalarProvider;
     use crate::policy::PolicyContext;
     use crate::sql::allowlist::SqlSurfaceError;
@@ -445,7 +445,7 @@ mod stride_sites {
             core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "BEGIN")
                 .expect("begin");
             let _ = take_site_log();
-            let g = install_fire_after_checks_isolated(n);
+            let g = install_fire_at_nth_check(n);
             let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
             drop(g);
             let log = take_site_log();
@@ -534,6 +534,8 @@ mod stride_sites {
                     "catalog_scan_16",
                     "catalog_scan_17",
                     "catalog_scan_19",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_5",
@@ -555,6 +557,8 @@ mod stride_sites {
                     "acl_sweep_1",
                     "catalog_scan_16",
                     "catalog_scan_17",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_7",
@@ -593,6 +597,11 @@ mod stride_sites {
                     "catalog_scan_12",
                     "catalog_scan_13",
                     "catalog_scan_15",
+                    "catalog_scan_21",
+                    "catalog_scan_22",
+                    "catalog_scan_23",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "key_index_scan_5",
@@ -611,6 +620,11 @@ mod stride_sites {
                     "catalog_scan_12",
                     "catalog_scan_13",
                     "catalog_scan_15",
+                    "catalog_scan_21",
+                    "catalog_scan_22",
+                    "catalog_scan_23",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
                     "catalog_scan_8",
                     "column_rewrite_scan_1",
                     "constraint_scan_3",
@@ -631,6 +645,16 @@ mod stride_sites {
                     "key_index_scan_5",
                     "key_index_scan_6",
                     "key_index_scan_9",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                ],
+            ),
+            (
+                "ALTER TABLE t DROP CONSTRAINT t_body_key",
+                &[
+                    "catalog_scan_26",
+                    "ddl_final",
+                    "key_index_scan_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
                 ],

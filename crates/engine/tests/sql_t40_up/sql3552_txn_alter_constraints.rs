@@ -833,6 +833,26 @@ fn multi_action_alter_with_unsupported_members_is_rejected_by_kind() {
     }
 }
 
+/// `DROP EXPRESSION` を含む複数アクションは、自動コミットでは受理され（構文検証が通し、本体が実装されている）、
+/// 共有 write txn の許可リスト（`multi_action_child_in_txn`）の外のため `0A000` で拒否される（何も適用しない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit() {
+    let (core, _g) = new_core("sql3552-multi-dropexpr");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
+    );
+    let sql = "ALTER TABLE gt ADD COLUMN x TEXT, ALTER COLUMN g DROP EXPRESSION";
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut session, &mut txn, "BEGIN");
+    assert_eq!(tx_code(&core, &mut session, &mut txn, sql), "0A000");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    auto(&core, "alice", sql);
+}
+
 #[test]
 fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
     // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。

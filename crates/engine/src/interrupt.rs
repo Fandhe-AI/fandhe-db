@@ -28,7 +28,7 @@ mod deadline;
 mod statement_timeout;
 
 #[cfg(test)]
-pub(crate) use deadline::install_fire_after_checks_isolated;
+pub(crate) use deadline::install_fire_at_nth_check;
 pub use deadline::{
     checks_seen, current_deadline, install_fire_after_checks, DeadlineGuard, DeadlineScope,
     StatementDeadline,
