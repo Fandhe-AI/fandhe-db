@@ -2959,6 +2959,33 @@ fn rename_index_def_columns_in_txn(
     Ok(unique_expression_touched)
 }
 
+/// 最終確認（`*_final`）の後に、依存オブジェクトの DDL の記録（`note_ddl`）と表世代の更新を行う（Issue #3552）。
+/// 件数（依存ビュー・FK の子表）に比例するため、1 件ごとに期限と切断を間引きなしで確認する（`ddl_record`）。
+/// 中断したときは、この呼び出しで積んだ DDL の記録を `rollback_ddl_to` で外してから返す（中断した文が
+/// `ROLLBACK TO` で復帰する前に DDL の記録を足さない契約を保つ。世代の更新は txn の破棄・復元で戻る）。
+/// `items` は `(表名, 世代を進めるか)`。
+fn record_ddl_interruptibly(
+    write_txn: &redb::WriteTransaction,
+    items: &[(String, bool)],
+) -> Result<()> {
+    let mark = crate::storage::commit_log::ddl_mark(write_txn);
+    for (name, bump) in items {
+        if let Err(reason) = crate::interrupt::check_now_at("ddl_record") {
+            crate::storage::commit_log::rollback_ddl_to(write_txn, mark);
+            return Err(CatalogError::Interrupted(reason));
+        }
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
+        crate::storage::commit_log::note_ddl(write_txn, name);
+        if *bump {
+            if let Err(e) = bump_table_generation_in_txn(write_txn, name) {
+                crate::storage::commit_log::rollback_ddl_to(write_txn, mark);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ALTER 系 DDL の「最終確認 → 記録」の唯一の入口（Issue #3552）。中断した文が `ROLLBACK TO` で復帰する前に DDL の記録（`note_ddl`）を足さないよう、
 /// 記録の直前に期限と切断を間引きなしで評価し（[`crate::interrupt::check_now_at`]）、中断なら記録せずに返す。
 /// 自動コミットの ALTER 系（列追加・削除・改名・型変更・既定値・NOT NULL・制約）と共有 write txn の合流点
@@ -3187,13 +3214,12 @@ fn rename_table_key_in_txn(
     // 成功を返す前の最後の確認点。以降の記録（`note_ddl`・世代 bump）を、中断した文が `ROLLBACK TO` の前に足さないよう、
     // 確認はここまでに終える。
     crate::interrupt::check_now_at("rename_final").map_err(CatalogError::Interrupted)?;
-    for name in &ddl_notes {
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(write_txn, name);
-    }
-    for name in &bumps {
-        bump_table_generation_in_txn(write_txn, name)?;
-    }
+    // 最終確認の後の記録は件数（依存ビュー・FK の子表）に比例するため、1 件ごとに確認する。
+    let items: Vec<(String, bool)> = ddl_notes
+        .iter()
+        .map(|n| (n.clone(), bumps.contains(n)))
+        .collect();
+    record_ddl_interruptibly(write_txn, &items)?;
     Ok(())
 }
 
@@ -15184,14 +15210,14 @@ impl Storage {
         })?;
         // 成功を返す前の最後の確認点。以降の `note_ddl` を、中断した文が `ROLLBACK TO` の前に足さないよう、確認はここまでに終える。
         crate::interrupt::check_now_at("rename_column_final").map_err(CatalogError::Interrupted)?;
-        for name in &view_notes {
-            // commit 記録（SQL-38・Issue #2404）: ビュー定義の書き換えは表世代を進めないため DDL として記録する。
-            crate::storage::commit_log::note_ddl(write_txn, name);
-        }
-        for name in &child_notes {
-            crate::storage::commit_log::note_ddl(write_txn, name);
-            bump_table_generation_in_txn(write_txn, name)?;
-        }
+        // 最終確認の後の記録は件数（書き換えたビュー・FK の子表）に比例するため、1 件ごとに確認する。
+        // ビュー定義の書き換えは表世代を進めないが、DDL としては記録する。
+        let items: Vec<(String, bool)> = view_notes
+            .iter()
+            .map(|n| (n.clone(), false))
+            .chain(child_notes.iter().map(|n| (n.clone(), true)))
+            .collect();
+        record_ddl_interruptibly(write_txn, &items)?;
         Ok(())
     }
 

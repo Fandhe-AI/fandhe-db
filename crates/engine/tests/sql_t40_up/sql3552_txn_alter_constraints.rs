@@ -796,6 +796,43 @@ fn update_delete_truncate_are_validated_by_constraints_added_in_the_same_txn() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// 複数アクションの `ALTER TABLE` は、許可リスト（ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT）の外の
+/// 形を含むと拒否される。RENAME と他のアクションの混在は構文検証で、制約の追加・削除・型変更との混在は Tx 内の
+/// 許可リストで、それぞれ別の SQLSTATE になる（設計記録「複数アクション」の記述の根拠）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn multi_action_alter_with_unsupported_members_is_rejected_by_kind() {
+    let (core, _g) = setup("sql3552-multi");
+    for (sql, code) in [
+        ("ALTER TABLE t RENAME TO t2, ADD COLUMN x TEXT", "42601"),
+        (
+            "ALTER TABLE t RENAME COLUMN body TO b2, ADD COLUMN x TEXT",
+            "42601",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN x TEXT, ADD CONSTRAINT c1 CHECK (id > 0)",
+            "0A000",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN x TEXT, ALTER COLUMN body TYPE VARCHAR(20)",
+            "0A000",
+        ),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut session, &mut txn, "BEGIN");
+        let got = tx_code(&core, &mut session, &mut txn, sql);
+        assert_eq!(got, code, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        // 自動コミットも同じ SQLSTATE（同じ構文検証・同じ許可リスト）。
+        let auto = core
+            .execute_sql_in_session(&ctx("alice"), &mut ddl_session(), sql)
+            .expect_err(sql)
+            .wire_code();
+        assert_eq!(auto, code, "autocommit: {sql}");
+    }
+}
+
 #[test]
 fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
     // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。

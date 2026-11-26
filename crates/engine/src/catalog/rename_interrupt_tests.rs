@@ -123,6 +123,10 @@ fn rename_table_checkpoints_each_fire_and_leave_nothing() {
             "rename_ledgers",
             "rename_sequences",
             "rename_final",
+            // 最終確認の後の記録（FK の子表 1・旧名・新名）。件数に比例するため 1 件ずつ即時確認する。
+            "ddl_record",
+            "ddl_record",
+            "ddl_record",
         ],
         |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
     );
@@ -139,6 +143,8 @@ fn rename_column_checkpoints_each_fire_and_leave_nothing() {
             "rename_column_acl",
             "rename_column_sequences",
             "rename_column_final",
+            // 最終確認の後の記録（FK の子表 1）。
+            "ddl_record",
         ],
         |txn| Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog),
     );
@@ -236,12 +242,12 @@ fn assert_final_check_detects_client_gone(
 
 #[test]
 fn final_checks_detect_client_gone_before_recording_ddl() {
-    // 表改名（`rename_final`）。
-    assert_final_check_detects_client_gone("gone-rename", "rename_final", true, |txn| {
+    // 表改名。最後の確認は、最終確認の後の記録（`ddl_record`）。中断すると、積んだ DDL の記録は外される。
+    assert_final_check_detects_client_gone("gone-rename", "ddl_record", true, |txn| {
         Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
     });
-    // 列改名（`rename_column_final`。ビュー・子表の記録はこの確認の後）。
-    assert_final_check_detects_client_gone("gone-rename-col", "rename_column_final", true, |txn| {
+    // 列改名。最後の確認は、最終確認（`rename_column_final`）の後の子表の記録（`ddl_record`）。
+    assert_final_check_detects_client_gone("gone-rename-col", "ddl_record", true, |txn| {
         Storage::alter_table_rename_column_in_txn(txn, "t", "d", "e").map_err(into_catalog)
     });
     // 型変更（`alter_type_final`）。
@@ -438,6 +444,7 @@ mod stride_sites {
                     "catalog_scan_1",
                     "catalog_scan_2",
                     "catalog_scan_6",
+                    "ddl_record",
                     "key_index_scan_1",
                     "key_index_scan_2",
                     "key_index_scan_5",
@@ -487,6 +494,7 @@ mod stride_sites {
                     "catalog_scan_4",
                     "catalog_scan_5",
                     "catalog_scan_7",
+                    "ddl_record",
                     "key_index_scan_5",
                     "policy_sweep_5",
                     "referencing_fks_decode",
@@ -507,6 +515,7 @@ mod stride_sites {
                     "catalog_scan_3",
                     "catalog_scan_4",
                     "catalog_scan_7",
+                    "ddl_record",
                     "key_index_scan_5",
                     "policy_sweep_5",
                     "referencing_fks_decode",
