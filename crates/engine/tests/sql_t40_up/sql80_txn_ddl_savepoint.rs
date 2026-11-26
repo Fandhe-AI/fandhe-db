@@ -367,3 +367,143 @@ fn do_block_after_ddl_is_still_rejected_with_0a000() {
         "0A000"
     );
 }
+
+/// 並行する明示 Tx `B` が表 `a` を読み、その後に `A` が `setup` を流して COMMIT した後、`B` が別表へ
+/// 書き込む（writer の取得時に commit 記録との競合を判定する）結果の wire_code を返す。`Ok` なら競合なし。
+fn concurrent_reader_outcome(label: &str, setup: &[&str]) -> Result<(), &'static str> {
+    let (core, _guard) = new_core(label);
+    let mut session_a = ddl_session();
+    let mut session_b = ddl_session();
+    for sql in [CREATE_A, CREATE_B, CREATE_C] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session_a, sql)
+            .expect("create");
+    }
+    let mut txn_b = core.new_session_transaction();
+    begin(&core, &mut session_b, &mut txn_b);
+    tx_rows(&core, &mut session_b, &mut txn_b, "SELECT id FROM a");
+    let mut txn_a = core.new_session_transaction();
+    for sql in setup {
+        tx_ok(&core, &mut session_a, &mut txn_a, sql);
+    }
+    let result = tx(&core, &mut session_b, &mut txn_b, &ins("b", 1))
+        .map(|_| ())
+        .map_err(|e| e.wire_code());
+    if result.is_ok() {
+        tx_ok(&core, &mut session_b, &mut txn_b, "COMMIT");
+    }
+    result
+}
+
+/// Issue #3622・#3625: `ROLLBACK TO` で取り消した DDL は、並行 Tx の競合判定（`40001`）に採用されない。
+/// 修正前は DDL 印が残り、別表だけを書いた Tx の COMMIT の後に、表 `a` を読んでいた並行 Tx が `40001` になった。
+/// writer 取得前の savepoint（`ALTER`）。
+#[test]
+fn rolled_back_alter_before_the_writer_is_not_a_conflict() {
+    let setup = [
+        "BEGIN",
+        "SAVEPOINT s",
+        "ALTER TABLE a ADD COLUMN extra TEXT",
+        "ROLLBACK TO s",
+        "INSERT INTO c (id) VALUES (1)",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-restorable", &setup),
+        Ok(())
+    );
+}
+
+/// 書き込み後の savepoint（差分の再適用を通る経路）、複数回の `ROLLBACK TO`、入れ子と `RELEASE`。
+#[test]
+fn rolled_back_ddl_after_a_write_savepoint_is_not_a_conflict() {
+    let setup = [
+        "BEGIN",
+        "INSERT INTO c (id) VALUES (1)",
+        "SAVEPOINT s",
+        "CREATE INDEX a_body ON a (body)",
+        "ROLLBACK TO s",
+        "ALTER TABLE a ADD COLUMN extra TEXT",
+        "SAVEPOINT inner_sp",
+        "CREATE INDEX a_body2 ON a (body)",
+        "ROLLBACK TO inner_sp",
+        "RELEASE SAVEPOINT inner_sp",
+        "ROLLBACK TO s",
+        "ROLLBACK TO s",
+        "INSERT INTO c (id) VALUES (2)",
+        "COMMIT",
+    ];
+    assert_eq!(concurrent_reader_outcome("sql3625-imaged", &setup), Ok(()));
+}
+
+/// `DROP TABLE`（表世代を進める経路）の取り消し。
+#[test]
+fn rolled_back_drop_table_is_not_a_conflict() {
+    let setup = [
+        "BEGIN",
+        "SAVEPOINT s",
+        "DROP TABLE a",
+        "ROLLBACK TO s",
+        "INSERT INTO c (id) VALUES (1)",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-drop-table", &setup),
+        Ok(())
+    );
+}
+
+/// Issue #3622・#3625: savepoint より前に積んだ DDL は競合として残る（本物の競合は `40001` のまま）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn ddl_before_the_savepoint_still_conflicts_after_rollback_to() {
+    let before_only = [
+        "BEGIN",
+        "ALTER TABLE a ADD COLUMN extra TEXT",
+        "SAVEPOINT s",
+        "INSERT INTO c (id) VALUES (1)",
+        "ROLLBACK TO s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-before", &before_only),
+        Err("40001")
+    );
+    // 同じ表に savepoint の前後で DDL を積み、後の分だけ取り消しても前の印は外れない。
+    let same_table = [
+        "BEGIN",
+        "ALTER TABLE a ADD COLUMN extra TEXT",
+        "SAVEPOINT s",
+        "CREATE INDEX a_body ON a (body)",
+        "ROLLBACK TO s",
+        "ROLLBACK TO s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-same-table", &same_table),
+        Err("40001")
+    );
+    let drop_before = [
+        "BEGIN",
+        "DROP TABLE a",
+        "SAVEPOINT s",
+        "DROP TABLE b",
+        "ROLLBACK TO s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-drop-before", &drop_before),
+        Err("40001")
+    );
+    // 取り消していない DDL（savepoint の後・ROLLBACK TO なし）は従来どおり競合する。
+    let kept = [
+        "BEGIN",
+        "SAVEPOINT s",
+        "ALTER TABLE a ADD COLUMN extra TEXT",
+        "RELEASE SAVEPOINT s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        concurrent_reader_outcome("sql3625-kept", &kept),
+        Err("40001")
+    );
+}

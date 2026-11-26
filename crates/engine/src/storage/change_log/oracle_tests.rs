@@ -365,6 +365,799 @@ fn explicit_transactions_and_savepoints() {
     );
 }
 
+/// Issue #3622・#3624: `ROLLBACK TO` が変更ログの表イベント（`Dropped`）を savepoint 時点へ戻す。
+/// savepoint の前後・入れ子・同名・同じ savepoint への複数回の `ROLLBACK TO`・DROP 後の再作成を流し、
+/// 各 commit の実差分との突き合わせ（oracle）と再生結果の一致で、足跡の戻しすぎ（記録漏れ）が無いことを固定する。
+#[test]
+fn rollback_to_restores_table_events_to_the_savepoint_watermark() {
+    scenario(
+        "oracle-rollback-to-events",
+        "tenant-a",
+        &[
+            "CREATE TABLE a (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE c (id BIGINT PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a (id, n) VALUES (1, 1), (2, 2)",
+            "INSERT INTO b (id, n) VALUES (1, 1)",
+            "INSERT INTO c (id, n) VALUES (1, 1)",
+            "INSERT INTO d (id, n) VALUES (1, 1)",
+            // writer 取得前の savepoint（Restorable）。取り消した DROP は記録に残らない。
+            "BEGIN",
+            "SAVEPOINT s0",
+            "DROP TABLE a",
+            "ROLLBACK TO s0",
+            "INSERT INTO b (id, n) VALUES (2, 2)",
+            "COMMIT",
+            // 書き込み後の savepoint（Imaged）。savepoint より前の DROP（c）は残り、後の DROP（a・b）は戻る。
+            // 同じ savepoint へ複数回 ROLLBACK TO し、同名の savepoint・入れ子・RELEASE を挟む。
+            // （DROP の後の INSERT は Tx 内で受理されないため、書き込みは最初の DROP より前に置く。）
+            "BEGIN",
+            "INSERT INTO a (id, n) VALUES (3, 3)",
+            "DROP TABLE c",
+            "SAVEPOINT s",
+            "DROP TABLE a",
+            "ROLLBACK TO s",
+            "DROP TABLE b",
+            "ROLLBACK TO s",
+            "SAVEPOINT s",
+            "DROP TABLE d",
+            "SAVEPOINT inner_sp",
+            "CREATE TABLE a2 (id BIGINT PRIMARY KEY)",
+            "ROLLBACK TO inner_sp",
+            "RELEASE SAVEPOINT inner_sp",
+            "ROLLBACK TO s",
+            "COMMIT",
+            // DROP 後の再作成を savepoint の前後に跨がせる（書き込みは DROP の前）。
+            "BEGIN",
+            "INSERT INTO a (id, n) VALUES (4, 4)",
+            "DROP TABLE b",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY, n INTEGER, extra TEXT)",
+            "SAVEPOINT r",
+            "DROP TABLE b",
+            "CREATE TABLE b (id BIGINT PRIMARY KEY)",
+            "DROP TABLE d",
+            "ROLLBACK TO r",
+            "COMMIT",
+        ],
+    );
+}
+
+/// ペイロード上限（8 KiB）を表全体では超え、1 commit では超えない大きさの表 `big` と、小さい表 `small` を持つ
+/// 変更ログ有効な core を作る（Issue #3622・#3624 の再現用）。
+fn payload_cap_fixture(label: &str) -> (EngineCore, SessionState, CleanupGuard) {
+    use super::CaptureLimits;
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let mut storage = Storage::open(&path).expect("open");
+    storage
+        .enable_change_log_with(CaptureLimits {
+            max_payload_bytes: 8 * 1024,
+            ..CaptureLimits::default()
+        })
+        .expect("enable");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let c = ctx("tenant-a");
+    let mut exec = |sql: &str| {
+        core.execute_sql_in_session(&c, &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    };
+    exec("CREATE TABLE big (id BIGINT PRIMARY KEY, body TEXT)");
+    exec("CREATE TABLE small (id BIGINT PRIMARY KEY, n INTEGER)");
+    let body = "x".repeat(400);
+    for chunk in 0..8 {
+        let rows: Vec<String> = (0..4)
+            .map(|i| format!("({}, '{body}')", chunk * 4 + i))
+            .collect();
+        exec(&format!(
+            "INSERT INTO big (id, body) VALUES {}",
+            rows.join(", ")
+        ));
+    }
+    (core, session, guard)
+}
+
+/// `steps` を 1 つの明示 Tx の入口で流す。すべて成功しなければならない。
+fn run_txn_steps(core: &EngineCore, session: &mut SessionState, steps: &[&str]) {
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    for sql in steps {
+        core.execute_sql_in_txn(&c, session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+}
+
+/// Issue #3622・#3624: 取り消した `DROP TABLE` の表が、COMMIT 時の全行記録の対象に残らない。大きな表を
+/// `DROP` して `ROLLBACK TO` した Tx が、無関係な小さい書き込みを commit できる（ペイロード上限を超えない）。
+/// 修正前は `Dropped` イベントが残り、表がペイロード上限を超えて COMMIT が拒否された。writer 取得前の savepoint。
+#[test]
+fn rolled_back_drop_does_not_force_a_full_table_record_over_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-payload-cap");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "INSERT INTO small (id, n) VALUES (1, 1)",
+            "COMMIT",
+        ],
+    );
+}
+
+/// 上と同じ。書き込み後の savepoint（差分の再適用を通る経路）と、同じ savepoint への複数回の `ROLLBACK TO`。
+#[test]
+fn rolled_back_drop_after_a_write_savepoint_does_not_exceed_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-payload-cap-imaged");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &[
+            "BEGIN",
+            "INSERT INTO small (id, n) VALUES (2, 2)",
+            "SAVEPOINT s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "DROP TABLE big",
+            "ROLLBACK TO s",
+            "INSERT INTO small (id, n) VALUES (3, 3)",
+            "COMMIT",
+        ],
+    );
+}
+
+/// 表 `x`〜`v`・`small` を持つ変更ログ有効な core（表イベントの上限 `max_events`）を作る。
+fn event_limit_fixture(label: &str, max_events: usize) -> (EngineCore, SessionState, CleanupGuard) {
+    use super::CaptureLimits;
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let mut storage = Storage::open(&path).expect("open");
+    storage
+        .enable_change_log_with(CaptureLimits {
+            max_events,
+            ..CaptureLimits::default()
+        })
+        .expect("enable");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let c = ctx("tenant-a");
+    for t in ["x", "y", "z", "u", "v", "small"] {
+        core.execute_sql_in_session(
+            &c,
+            &mut session,
+            &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, n INTEGER)"),
+        )
+        .expect("create");
+        // 物理表（行ストア・一意索引）は初回の書き込みで作られる。基底に在る表だけが再適用の削除対象になる。
+        core.execute_sql_in_session(
+            &c,
+            &mut session,
+            &format!("INSERT INTO {t} (id, n) VALUES (100, 100)"),
+        )
+        .expect("seed");
+    }
+    (core, session, guard)
+}
+
+/// `steps` を 1 つの明示 Tx で流し、最初に失敗した文の wire_code を返す（すべて成功なら `None`）。
+/// 失敗の理由（どの文が・どのコードで）を呼び出し側が区別して検証できるようにする。
+fn txn_first_failure(
+    core: &EngineCore,
+    session: &mut SessionState,
+    steps: &[&str],
+) -> Option<(String, &'static str)> {
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    steps.iter().find_map(|sql| {
+        core.execute_sql_in_txn(&c, session, &mut txn, sql)
+            .err()
+            .map(|e| ((*sql).to_string(), e.wire_code()))
+    })
+}
+
+/// 書き込み後の savepoint への `ROLLBACK TO`（差分の再適用が、基底に在って savepoint 時点に無い表を削除する）が、
+/// 表イベントを積み直して上限を超えない（#3639 の P1）。修正前は再適用が `Dropped` を積み直して frame が
+/// overflow し、上限内の Tx の COMMIT が `CommitFootprintUnrecordable`（`54000`）になった。DROP 1 件あたりの
+/// イベント数は実装に依存するため、DROP 2 件が ちょうど収まる最小の上限を実測して境界にする。
+/// 本当に上限を超えた Tx（DROP 3 件）は拒否のまま。
+#[test]
+fn rollback_to_replay_does_not_overflow_the_event_limit_at_the_boundary() {
+    const TWO_DROPS: [&str; 5] = [
+        "BEGIN",
+        "INSERT INTO small (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+        "DROP TABLE y",
+        "COMMIT",
+    ];
+    let boundary = (1..=32)
+        .find(|&m| {
+            let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary-probe", m);
+            txn_first_failure(&core, &mut session, &TWO_DROPS).is_none()
+        })
+        .expect("a limit that fits two drops");
+    // ちょうど境界の上限で、DROP 2 件の後の savepoint へ 2 回 ROLLBACK TO して COMMIT できる（失敗なし）。
+    let (core, mut session, _g) = event_limit_fixture("oracle-event-boundary", boundary);
+    assert_eq!(
+        txn_first_failure(
+            &core,
+            &mut session,
+            &[
+                "BEGIN",
+                "INSERT INTO small (id, n) VALUES (1, 1)",
+                "DROP TABLE x",
+                "DROP TABLE y",
+                "SAVEPOINT s",
+                "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+                "ROLLBACK TO s",
+                "ROLLBACK TO s",
+                "COMMIT",
+            ],
+        ),
+        None
+    );
+    // 上限を本当に超えた Tx（DROP 3 件）は、COMMIT より前の文はすべて成功し、COMMIT だけが
+    // `CommitFootprintUnrecordable`（54000）で拒否される。
+    let (core, mut session, _g) = event_limit_fixture("oracle-event-over", boundary);
+    assert_eq!(
+        txn_first_failure(
+            &core,
+            &mut session,
+            &[
+                "BEGIN",
+                "INSERT INTO small (id, n) VALUES (1, 1)",
+                "DROP TABLE x",
+                "DROP TABLE y",
+                "DROP TABLE z",
+                "COMMIT",
+            ],
+        ),
+        Some(("COMMIT".to_string(), "54000"))
+    );
+}
+
+/// `small` へ新規行を `rows` 件入れる INSERT 文（1 文あたり 250 行）を返す。
+fn bulk_inserts(rows: u64) -> Vec<String> {
+    (0..rows.div_ceil(250))
+        .map(|chunk| {
+            let values: Vec<String> = (0..250u64)
+                .map(|i| chunk * 250 + i)
+                .filter(|id| *id < rows)
+                .map(|id| format!("({}, {id})", 10_000 + id))
+                .collect();
+            format!("INSERT INTO small (id, n) VALUES {}", values.join(", "))
+        })
+        .collect()
+}
+
+/// #3639 の P1: savepoint の後に大量の行を入れた表を DROP して `ROLLBACK TO` した Tx は、別表の少量の書き込みを
+/// COMMIT できる。取り消した INSERT のキー（変更ログの書いたキーは戻さない）が、イベントの切り詰め後に
+/// 「基底にも最終にも無い remove」としてペイロードを消費してはならない（main は `Dropped` による全行記録で通る）。
+#[test]
+fn rolled_back_bulk_insert_keys_do_not_consume_the_payload_cap() {
+    for imaged in [false, true] {
+        let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-bulk-keys");
+        let c = ctx("tenant-a");
+        core.execute_sql_in_session(&c, &mut session, "INSERT INTO small (id, n) VALUES (1, 1)")
+            .expect("seed small");
+        let mut steps: Vec<String> = vec!["BEGIN".into()];
+        if imaged {
+            steps.push("INSERT INTO big (id, body) VALUES (2000, 'a')".into());
+        }
+        steps.push("SAVEPOINT s".into());
+        steps.extend(bulk_inserts(1000));
+        steps.push("DROP TABLE small".into());
+        steps.push("ROLLBACK TO s".into());
+        steps.push("INSERT INTO big (id, body) VALUES (2001, 'b')".into());
+        steps.push("COMMIT".into());
+        let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+        run_txn_steps(&core, &mut session, &refs);
+    }
+}
+
+/// #3639 の P1 の回帰（キーは戻さず、イベントだけ水位へ戻す組み合わせ）: savepoint 前に書いた行、savepoint 後の
+/// 大量 DELETE・TRUNCATE・INSERT・索引の DROP・表の DROP を、入れ子・同じ savepoint への複数回の `ROLLBACK TO`
+/// と組み合わせる。各 commit の記録を実差分と突き合わせ（oracle）、再生結果が最終状態と一致する。
+/// 基底に在るキーの remove・値は記録され、基底にも最終にも無いキーの remove だけが落ちる。
+#[test]
+fn rollback_to_with_surviving_keys_records_the_real_diff() {
+    scenario(
+        "oracle-rollback-to-surviving-keys",
+        "tenant-a",
+        &[
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO t (id, body) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+            "CREATE INDEX t_body ON t (body)",
+            "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO o (id, body) VALUES (1, 'x')",
+            "BEGIN",
+            // savepoint 前に書いた行（キーは savepoint の前後どちらでも残る）。
+            "UPDATE t SET body = 'pre' WHERE id = 4",
+            "INSERT INTO t (id, body) VALUES (5, 'e')",
+            "SAVEPOINT a",
+            "DELETE FROM t WHERE id < 3",
+            "INSERT INTO t (id, body) VALUES (6, 'f'), (7, 'g'), (8, 'h')",
+            "SAVEPOINT b",
+            "TRUNCATE t",
+            "ROLLBACK TO b",
+            "DROP INDEX t_body",
+            "DROP TABLE t",
+            "ROLLBACK TO a",
+            "ROLLBACK TO a",
+            "UPDATE o SET body = 'y' WHERE id = 1",
+            "COMMIT",
+            // 取り消した後の最終状態から、さらに書いて commit する。
+            "BEGIN",
+            "SAVEPOINT c",
+            "DELETE FROM t",
+            "INSERT INTO t (id, body) VALUES (100, 'n')",
+            "DROP TABLE t",
+            "ROLLBACK TO c",
+            "INSERT INTO o (id, body) VALUES (2, 'z')",
+            "COMMIT",
+        ],
+    );
+}
+
+/// #3639 の P2: 基底に在る行を `SAVEPOINT a` より前に DELETE し、`ROLLBACK TO a`（savepoint 後の INSERT・表の DROP の
+/// 取り消し）を経て COMMIT した記録の `removes` と再生結果に、その削除が残る。`KeysSince` が「基底に在るキーの remove」を
+/// 誤って省くと、記録が実差分から欠けてオラクルが落ちる。
+#[test]
+fn deletion_before_the_savepoint_survives_rollback_to_in_the_record() {
+    scenario(
+        "oracle-rollback-to-pre-savepoint-delete",
+        "tenant-a",
+        &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO d (id, body) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO o (id, body) VALUES (1, 'x')",
+            "BEGIN",
+            "DELETE FROM d WHERE id = 1",
+            "SAVEPOINT a",
+            "INSERT INTO d (id, body) VALUES (10, 'n'), (11, 'm')",
+            "DROP TABLE d",
+            "ROLLBACK TO a",
+            "UPDATE o SET body = 'y' WHERE id = 1",
+            "COMMIT",
+        ],
+    );
+    // 記録の結果（再生）で、削除した行が無く、残りの行が基底のまま。
+    let (s, storage) = begin("oracle-rollback-to-pre-savepoint-delete-state");
+    {
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+        let mut session = SessionState::default();
+        session.allow_ddl();
+        run_sql(
+            &core,
+            "tenant-a",
+            &mut session,
+            &[
+                "CREATE TABLE d (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO d (id, body) VALUES (1, 'a'), (2, 'b')",
+                "CREATE TABLE o (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO o (id, body) VALUES (1, 'x')",
+                "BEGIN",
+                "DELETE FROM d WHERE id = 1",
+                "SAVEPOINT a",
+                "INSERT INTO d (id, body) VALUES (10, 'n')",
+                "DROP TABLE d",
+                "ROLLBACK TO a",
+                "UPDATE o SET body = 'y' WHERE id = 1",
+                "COMMIT",
+            ],
+        );
+        let c = ctx("tenant-a");
+        match core
+            .execute_sql_in_session(&c, &mut SessionState::default(), "SELECT id FROM d")
+            .expect("select")
+        {
+            crate::sql::SqlOutcome::Query(r) => assert_eq!(r.rows.len(), 1),
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+    finish(s);
+}
+
+/// `small` へ行を `rows` 件、1 commit あたり 50 行で入れる（表全体はペイロード上限を超え、1 commit は収まる）。
+fn seed_small(core: &EngineCore, session: &mut SessionState, rows: u64) {
+    let c = ctx("tenant-a");
+    for chunk in 0..rows.div_ceil(50) {
+        let values: Vec<String> = (0..50u64)
+            .map(|i| chunk * 50 + i)
+            .filter(|id| *id < rows)
+            .map(|id| format!("({id}, {id})"))
+            .collect();
+        core.execute_sql_in_session(
+            &c,
+            session,
+            &format!("INSERT INTO small (id, n) VALUES {}", values.join(", ")),
+        )
+        .expect("seed small");
+    }
+}
+
+/// `steps` を変更ログ有効な fixture（`small` に `seed_rows` 行・ペイロード上限 8 KiB・要素数上限 `max_elements`）で
+/// 1 つの明示 Tx として流す。失敗した文と wire_code（成功なら `None`）と、成功時の最後のレコードを返す。
+fn run_scenario(
+    label: &str,
+    max_elements: usize,
+    seed_rows: u64,
+    setup: &[&str],
+    steps: &[String],
+) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
+    run_scenario_with(label, max_elements, 8 * 1024, seed_rows, setup, steps)
+}
+
+/// [`run_scenario`] にペイロード上限 `max_payload` を指定する版。成功したときは、記録を基底（準備が済んだ時点の
+/// 全表の内容）へ実際に適用した結果が最終状態と一致することを、`base_point`・`finish_from`（記録の再生）で照合する。
+fn run_scenario_with(
+    label: &str,
+    max_elements: usize,
+    max_payload: usize,
+    seed_rows: u64,
+    setup: &[&str],
+    steps: &[String],
+) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
+    // 準備（表の作成・行の投入）は `payload_cap_fixture` の上限（ペイロード 8 KiB・要素数は既定）のまま行い、
+    // 同じファイルを `max_payload`・`max_elements` の上限つきで開き直して手順を流す（引数の上限が効くのは開き直した後だけ）。
+    let (core, mut session, guard) = payload_cap_fixture(label);
+    seed_small(&core, &mut session, seed_rows);
+    for sql in setup {
+        core.execute_sql_in_session(&ctx("tenant-a"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+    drop(core);
+    let mut storage = Storage::open(&guard.0).expect("reopen with limits");
+    storage
+        .enable_change_log_with(super::CaptureLimits {
+            max_payload_bytes: max_payload,
+            max_record_elements: max_elements,
+            ..super::CaptureLimits::default()
+        })
+        .expect("enable with limits");
+    let (base, base_lsn) = base_point(&storage);
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let failure = txn_first_failure(&core, &mut session, &refs);
+    drop(core);
+    let record = if failure.is_none() {
+        let storage = Storage::open(&guard.0).expect("reopen");
+        let rec = records(&storage).pop().expect("record");
+        drop(storage);
+        let scenario = Scenario {
+            path: guard.0.clone(),
+            _guard: guard,
+            start: base.clone(),
+            start_gen: base_lsn,
+        };
+        assert!(
+            finish_from(scenario, base, base_lsn) >= 1,
+            "the record is replayed onto the base and matches the final state"
+        );
+        Some(rec)
+    } else {
+        None
+    };
+    (failure, record)
+}
+
+/// 表 `small` を DROP して `ROLLBACK TO` し、別表（`big`）へ書いて COMMIT する手順。`before` は savepoint 前の文。
+fn drop_rollback_steps(table: &str, before: &[&str]) -> Vec<String> {
+    let mut steps: Vec<String> = vec!["BEGIN".into()];
+    steps.extend(before.iter().map(|s| (*s).to_string()));
+    steps.extend([
+        "SAVEPOINT s".to_string(),
+        format!("DROP TABLE {table}"),
+        "ROLLBACK TO s".to_string(),
+        "INSERT INTO big (id, body) VALUES (2001, 'b')".to_string(),
+        "COMMIT".to_string(),
+    ]);
+    steps
+}
+
+/// レコードが行ストア `user_rows/<table>` を全行記録（`dropped` と `created` に載る表の置換）にしているか。
+fn is_full_record(rec: &ChangeRecord, table: &str) -> bool {
+    let n = format!("user_rows/{table}");
+    let dropped = rec.body.dropped.contains(&n);
+    let created = rec.body.created.iter().any(|(c, _)| *c == n);
+    assert_eq!(dropped, created, "dropped and created agree");
+    dropped
+}
+
+/// #3639 の P1（型ごと）: 表を DROP して `ROLLBACK TO` した表は、main では全行記録（表の置換）だった。Keys 記録が
+/// 上限に収まらないとき（savepoint 前の大量 DELETE の基底キーが `removes` になる）は、同じ表を全行記録でも評価して
+/// 収まる方を採る。全行 DELETE 後と、大半を DELETE して少数が残る場合。全行記録が選ばれたこと
+/// （`dropped`・`created` に載る）と、記録と再生の一致（オラクル）を確認する。
+#[test]
+fn rolled_back_drop_after_bulk_delete_falls_back_to_the_full_table_record() {
+    for keep in [0u64, 10] {
+        let steps =
+            drop_rollback_steps("small", &[&format!("DELETE FROM small WHERE id >= {keep}")]);
+        let (failure, rec) = run_scenario(
+            "oracle-rollback-to-bulk-delete",
+            super::CaptureLimits::default().max_record_elements,
+            600,
+            &[],
+            &steps,
+        );
+        assert_eq!(failure, None);
+        assert!(
+            is_full_record(&rec.expect("record"), "small"),
+            "keep={keep}"
+        );
+    }
+}
+
+/// 要素数上限（`max_record_elements`）の経路 1: 全行記録がちょうど残りに収まる上限では全行記録で通り、1 つ少ない
+/// 上限では収まらず（Keys 記録も収まらない）COMMIT が `54000` で拒否される。全行記録の要素数は
+/// `dropped` 1・`created` 1・`tables` 1 と行の数（`element_count` と同じ）。
+#[test]
+fn full_table_record_is_chosen_at_the_exact_element_limit_and_refused_one_below() {
+    let steps = drop_rollback_steps("small", &["DELETE FROM small"]);
+    let unlimited = super::CaptureLimits::default().max_record_elements;
+    let (failure, rec) = run_scenario("oracle-elem-full-probe", unlimited, 600, &[], &steps);
+    assert_eq!(failure, None);
+    let rec = rec.expect("record");
+    assert!(is_full_record(&rec, "small"));
+    let total = super::element_count(&rec.body).expect("count");
+    let (failure, rec) = run_scenario("oracle-elem-full-exact", total, 600, &[], &steps);
+    assert_eq!(failure, None);
+    assert!(is_full_record(&rec.expect("record"), "small"));
+    let (failure, _) = run_scenario("oracle-elem-full-below", total - 1, 600, &[], &steps);
+    assert_eq!(failure, Some(("COMMIT".to_string(), "54000")));
+}
+
+/// 主キー・UNIQUE を持たない表 `nk`（3 行）。一意索引の物理表が付随せず、行ストアだけで要素数を数えられる。
+const NK_SETUP: &[&str] = &[
+    "CREATE TABLE nk (id BIGINT, n INTEGER)",
+    "INSERT INTO nk (id, n) VALUES (0, 0), (1, 1), (2, 2)",
+];
+
+/// 要素数上限の経路 2: 取り消した表の Keys 記録（行 2 件の upsert と 1 件の remove）は、全行記録より要素数が 1 少なく、
+/// 符号化後も小さいので、余裕のある上限でも Keys 記録が選ばれる。COMMIT が通る最小の要素数の上限でも Keys 記録で通る
+/// （全行記録の要素数は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数）。記録の再生は照合される。
+#[test]
+fn keys_record_is_chosen_at_the_minimal_element_limit() {
+    let steps = drop_rollback_steps(
+        "nk",
+        &[
+            "UPDATE nk SET n = 99 WHERE id < 2",
+            "DELETE FROM nk WHERE id = 2",
+        ],
+    );
+    let unlimited = super::CaptureLimits::default().max_record_elements;
+    let (failure, rec) = run_scenario("oracle-elem-keys-probe", unlimited, 0, NK_SETUP, &steps);
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+    let minimal = first_true(1, 256, |limit| {
+        run_scenario("oracle-elem-keys-min", limit, 0, NK_SETUP, &steps)
+            .0
+            .is_none()
+    });
+    let (failure, rec) = run_scenario("oracle-elem-keys-fit", minimal, 0, NK_SETUP, &steps);
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// Keys 記録が全行記録以下（バイト・要素数とも）なら Keys 記録を採る: savepoint 前に一部の行だけ更新した場合。
+#[test]
+fn keys_record_is_chosen_when_it_is_not_larger_than_the_full_record() {
+    let steps = drop_rollback_steps("nk", &["UPDATE nk SET n = 99 WHERE id < 2"]);
+    let (failure, rec) = run_scenario(
+        "oracle-keys-smaller",
+        super::CaptureLimits::default().max_record_elements,
+        0,
+        NK_SETUP,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// `lo..=hi` で `pred` が最初に真になる値（`pred` は単調: 偽…偽 真…真。`hi` で真であること）を二分探索で求める。
+fn first_true(lo: usize, hi: usize, pred: impl Fn(usize) -> bool) -> usize {
+    assert!(pred(hi), "the predicate holds at the upper bound");
+    let (mut lo, mut hi) = (lo, hi);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// 符号化後のペイロード上限（#3639 の P1）: 取り消した表の Keys 記録と全行記録の選択は、`Meter` の生バイトではなく
+/// 符号化後の大きさ（長さ・表名・shape・件数を含む）で行う。savepoint 前に 1 行を更新し別の 1 行を削除した表は、
+/// 生バイトでは Keys 記録（削除キー分）が大きいが、符号化後は全行記録（`dropped`・`created` の表名分）が大きい。
+/// COMMIT が通る最小のペイロード上限では、符号化後に小さい Keys 記録が選ばれる（生バイトで選ぶと全行記録を選んで
+/// 符号化時に超過し、より大きな上限まで拒否される）。記録の再生は `run_scenario_with` が照合する。
+#[test]
+fn smaller_encoded_keys_record_is_chosen_at_the_minimal_payload_limit() {
+    let setup = [
+        "CREATE TABLE nk (id BIGINT, n INTEGER)",
+        "INSERT INTO nk (id, n) VALUES (0, 0), (1, 1)",
+    ];
+    let steps = drop_rollback_steps(
+        "nk",
+        &[
+            "UPDATE nk SET n = 99 WHERE id = 0",
+            "DELETE FROM nk WHERE id = 1",
+        ],
+    );
+    let elems = super::CaptureLimits::default().max_record_elements;
+    let ok = |limit: usize| {
+        run_scenario_with("oracle-enc-keys-probe", elems, limit, 0, &setup, &steps)
+            .0
+            .is_none()
+    };
+    let minimal = first_true(64, 8 * 1024, ok);
+    let (failure, rec) = run_scenario_with("oracle-enc-keys", elems, minimal, 0, &setup, &steps);
+    assert_eq!(failure, None);
+    assert!(
+        !is_full_record(&rec.expect("record"), "nk"),
+        "the keys record is smaller once encoded"
+    );
+}
+
+/// 符号化後のペイロード上限（#3639 の P1・もう一方）: savepoint 前に多数の短いキーを削除し、長い値の行が少数残る表は、
+/// Keys 記録が要素数では多く、符号化後は全行記録より小さい。余裕のある上限では要素数の少ない全行記録が選ばれ、
+/// 全行記録の符号化後の大きさより 1 小さい上限では、収まる Keys 記録が選ばれて COMMIT が通る（生バイトが収まる
+/// 全行記録を要素数で選ぶと、符号化時に超過して `54000` になる）。
+#[test]
+fn keys_record_is_chosen_one_byte_below_the_encoded_full_record() {
+    let mut setup: Vec<String> = vec!["CREATE TABLE nk (id BIGINT, body TEXT)".to_string()];
+    let long = "y".repeat(300);
+    let values: Vec<String> = (100..105).map(|i| format!("({i}, '{long}')")).collect();
+    setup.push(format!(
+        "INSERT INTO nk (id, body) VALUES {}",
+        values.join(", ")
+    ));
+    let short: Vec<String> = (0..20).map(|i| format!("({i}, 'x')")).collect();
+    setup.push(format!(
+        "INSERT INTO nk (id, body) VALUES {}",
+        short.join(", ")
+    ));
+    let setup_refs: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let steps = drop_rollback_steps("nk", &["DELETE FROM nk WHERE id < 20"]);
+    let elems = super::CaptureLimits::default().max_record_elements;
+    let is_full_at = |limit: usize| {
+        let (failure, rec) = run_scenario_with(
+            "oracle-enc-full-probe",
+            elems,
+            limit,
+            0,
+            &setup_refs,
+            &steps,
+        );
+        failure.is_none() && rec.is_some_and(|r| is_full_record(&r, "nk"))
+    };
+    let full_enc = first_true(64, 8 * 1024, is_full_at);
+    let (failure, rec) = run_scenario_with(
+        "oracle-enc-full-below",
+        elems,
+        full_enc - 1,
+        0,
+        &setup_refs,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// 軟らかい打ち切り（`build_body` の経路）: Keys 記録（更新した 1 行）が収まり、全行記録（行の多い表）は Keys 記録より
+/// 大きい表では、全行記録の試行が採られないと分かった時点で打ち切られ、Keys 記録が選ばれる。記録の再生は一致する。
+/// 打ち切りの条件を緩める（バイトまたは行数のどちらかで打ち切る）と、`keys_record_is_chosen_one_byte_below_the_encoded_full_record`
+/// の「要素数の少ない全行記録が選ばれる」側が落ちる（要素数で全行記録が採られる場面を打ち切ってしまうため）。
+#[test]
+fn full_record_trial_is_cut_off_and_the_keys_record_is_chosen() {
+    let long = "z".repeat(100);
+    let values: Vec<String> = (0..40).map(|i| format!("({i}, '{long}')")).collect();
+    let setup = [
+        "CREATE TABLE nk (id BIGINT, body TEXT)".to_string(),
+        format!("INSERT INTO nk (id, body) VALUES {}", values.join(", ")),
+    ];
+    let setup_refs: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let steps = drop_rollback_steps("nk", &["UPDATE nk SET body = 'u' WHERE id = 0"]);
+    let (failure, rec) = run_scenario(
+        "oracle-soft-cap",
+        super::CaptureLimits::default().max_record_elements,
+        0,
+        &setup_refs,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// 取り消した表名の保持にも `max_events` の上限がある（#3639）: 異なる表の DROP と `ROLLBACK TO` を繰り返して名前の数が
+/// 上限を超えると、その Tx の COMMIT は拒否される（overflow と同じ扱い。fail-closed）。上限ちょうどは通る。
+#[test]
+fn rolled_back_table_names_are_bounded_by_the_event_limit() {
+    const TWO_DROPS: [&str; 5] = [
+        "BEGIN",
+        "INSERT INTO small (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+        "DROP TABLE y",
+        "COMMIT",
+    ];
+    let boundary = (1..=32)
+        .find(|&m| {
+            let (core, mut session, _g) = event_limit_fixture("oracle-names-probe", m);
+            txn_first_failure(&core, &mut session, &TWO_DROPS).is_none()
+        })
+        .expect("a limit that fits two drops");
+    let rounds = |tables: &[&str]| -> Vec<String> {
+        let mut steps = vec![
+            "BEGIN".to_string(),
+            "INSERT INTO small (id, n) VALUES (1, 1)".to_string(),
+            "SAVEPOINT s".to_string(),
+        ];
+        for t in tables {
+            steps.push(format!("DROP TABLE {t}"));
+            steps.push("ROLLBACK TO s".to_string());
+        }
+        steps.push("COMMIT".to_string());
+        steps
+    };
+    let run = |label: &str, tables: &[&str]| {
+        let (core, mut session, _g) = event_limit_fixture(label, boundary);
+        let steps = rounds(tables);
+        let refs: Vec<&str> = steps.iter().map(String::as_str).collect();
+        txn_first_failure(&core, &mut session, &refs)
+    };
+    // 名前の数が上限ちょうど（DROP 2 件分）なら通る。
+    assert_eq!(run("oracle-names-exact", &["x", "y"]), None);
+    // 上限を超える（3 件目の取り消しで超える）と COMMIT が拒否される。
+    assert_eq!(
+        run("oracle-names-over", &["x", "y", "z"]),
+        Some(("COMMIT".to_string(), "54000"))
+    );
+}
+
+/// 両方の表現（Keys 記録・全行記録）が上限を超える Tx は、これまでどおり COMMIT が `54000` で拒否される。
+#[test]
+fn rolled_back_drop_over_the_limit_in_both_representations_is_still_refused() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-both-over");
+    seed_small(&core, &mut session, 600);
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    let mut failure = None;
+    for sql in [
+        "BEGIN",
+        "UPDATE small SET n = n + 1",
+        "SAVEPOINT s",
+        "DROP TABLE small",
+        "ROLLBACK TO s",
+        "INSERT INTO big (id, body) VALUES (2001, 'b')",
+        "COMMIT",
+    ] {
+        if let Err(e) = core.execute_sql_in_txn(&c, &mut session, &mut txn, sql) {
+            failure = Some((sql, e.wire_code()));
+            break;
+        }
+    }
+    assert_eq!(failure, Some(("COMMIT", "54000")));
+}
+
+/// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
+#[test]
+fn kept_drop_still_commits_under_the_payload_cap() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-kept-drop-payload-cap");
+    run_txn_steps(
+        &core,
+        &mut session,
+        &["BEGIN", "SAVEPOINT s", "DROP TABLE big", "COMMIT"],
+    );
+}
+
 #[test]
 fn temp_tables_do_not_leak_into_the_log() {
     scenario(
