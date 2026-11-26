@@ -1149,34 +1149,6 @@ fn normalize_materialized_definition(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// `key` の実表定義（`CATALOG_TABLE` の格納バイト列）。実表でなければ `None`。
-/// 値が `limit` バイトを超えるときは、redb の値を借用している間に長さを検査して `Err` を返し、複製しない
-/// （カタログ値は最大 2 MiB。残り予算を超える定義を照合のたびに確保しないため）。
-pub(super) fn table_definition_bytes_in_txn<R: ReadSource>(
-    src: &R,
-    key: &str,
-    limit: usize,
-) -> Result<Option<Vec<u8>>> {
-    let table = match src.open_table(super::CATALOG_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let found = match table.get(key)? {
-        Some(v) => {
-            let bytes = v.value();
-            if bytes.len() > limit {
-                return Err(CatalogError::ViewLimitExceeded(
-                    "referenced relation definitions are too large".to_string(),
-                ));
-            }
-            Some(bytes.to_vec())
-        }
-        None => None,
-    };
-    Ok(found)
-}
-
 /// 持ち越しカーソルの定義の再検査（#3340。設計記録 `docs/design/sql-cursor-with-hold.md` の D4・Issue #3581）が
 /// 宣言時と照合時に取り比べる指紋。[`held_cursor_definition_identity_in_txn`]（matview の基底表まで辿る閉包。Issue #3574）の同一性に、relation ごとの
 /// 「定義の版」（[`super::relation_revision`]）と実表の定義バイト列を添える。版は定義を書き換える DDL で

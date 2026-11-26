@@ -1366,3 +1366,36 @@ fn held_cursor_identity_follows_tables_read_only_inside_an_aggregate_filter() {
         assert_ne!(before, closure(root), "{root}: {table} must be tracked");
     }
 }
+
+/// 意味を変えない書き直しの経路（権限の付与・剥奪・所有者・RLS・索引・実体の `REFRESH`〔`WITH NO DATA` を含む〕）では、
+/// 定義の指紋は変わらない。権限・所有者・RLS・索引は定義の格納バイト列と別の表にあり、`REFRESH` は `populated`
+/// だけを差し替えるため（`COMMENT`・`ANALYZE`・`VACUUM` はこの文法に無い）。
+#[test]
+fn held_cursor_identity_ignores_rewrites_that_keep_the_definition() {
+    let f = fx("selpriv-held-rewrites");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_in AS SELECT n FROM v_in");
+    f.admin_run("CREATE MATERIALIZED VIEW mv_out AS SELECT n FROM mv_in");
+    let before = held_identity(&f, "mv_out");
+    for sql in [
+        "GRANT SELECT ON mv_out TO alice",
+        "REVOKE SELECT ON mv_out FROM alice",
+        "GRANT SELECT ON ca TO alice",
+        "REVOKE SELECT ON ca FROM alice",
+        "GRANT SELECT ON v_in TO alice",
+        "GRANT SELECT ON mv_in TO alice",
+        "REFRESH MATERIALIZED VIEW mv_in",
+        "REFRESH MATERIALIZED VIEW mv_in WITH NO DATA",
+        "REFRESH MATERIALIZED VIEW mv_in",
+        "REFRESH MATERIALIZED VIEW mv_out",
+        "CREATE INDEX ix_ca ON ca (n)",
+        "CREATE INDEX ix_mv ON mv_in (n)",
+        "ALTER TABLE ca OWNER TO alice",
+        "ALTER MATERIALIZED VIEW mv_in OWNER TO alice",
+        "ALTER VIEW v_in OWNER TO alice",
+        "ALTER TABLE ca ENABLE ROW LEVEL SECURITY",
+    ] {
+        f.admin_run(sql);
+        assert_eq!(before, held_identity(&f, "mv_out"), "changed after: {sql}");
+    }
+}

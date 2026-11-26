@@ -513,7 +513,7 @@ fn decode_meta(bytes: &[u8]) -> Result<u64> {
 }
 
 /// `name` を参照元とする matview の定義を write txn 内で取得する（表が未作成なら `None`）。
-fn load_def_in_txn(
+pub(crate) fn load_def_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<Option<MaterializedViewDef>> {
@@ -529,11 +529,29 @@ fn load_def_in_txn(
     }
 }
 
-/// 定義を書き戻す。
-fn store_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewDef) -> Result<()> {
-    let encoded = encode_materialized_view_def(def)?;
+/// 定義の `populated` だけを書き戻す（`REFRESH`・実体の書き込み・`WITH NO DATA` の各経路が呼ぶ）。
+/// 格納済みのバイト列の `populated` のバイト（先頭が `[版, populated, ...]` の固定位置）だけを差し替え、
+/// 定義の復号・再符号化はしない。再符号化すると、旧形式の列定義（例: VECTOR 列の旧フラグ）が新形式へ
+/// 書き換わり、意味の変わらない `REFRESH` で `WITH HOLD` カーソルの定義の指紋（Issue #3581）が変わってしまう。
+/// 定義が無い・版が不明・短すぎる値は fail-closed で `Err`（呼び出し元は事前に定義を復号済み）。
+fn store_populated_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    populated: bool,
+) -> Result<()> {
     let mut table = write_txn.open_table_logged(MATERIALIZED_VIEWS_TABLE)?;
-    table.insert(def.name.as_str(), encoded.as_slice())?;
+    let mut bytes = match table.get(name)? {
+        Some(g) => g.value().to_vec(),
+        None => return Err(CatalogError::ViewNotFound(name.to_string())),
+    };
+    if bytes.first() != Some(&DEF_FORMAT_VERSION) {
+        return Err(corrupt("unknown materialized view definition version"));
+    }
+    match bytes.get_mut(1) {
+        Some(flag) => *flag = u8::from(populated),
+        None => return Err(corrupt("truncated materialized view definition")),
+    }
+    table.insert(name, bytes.as_slice())?;
     Ok(())
 }
 
@@ -651,7 +669,7 @@ fn insert_def_in_txn(
     }
     table.insert(def.name.as_str(), encoded)?;
     drop(table);
-    // 定義の版（Issue #3581）。REFRESH は `store_def_in_txn` 側で定義を変えないため進めない。
+    // 定義の版（Issue #3581）。REFRESH は `store_populated_in_txn` で `populated` のバイトだけを変えるため進めない。
     super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
     // （Issue #2236。作成の全経路がこの関数を通る）。
@@ -1043,9 +1061,7 @@ pub(crate) fn finish_streamed_refresh_in_txn(
     def: &MaterializedViewDef,
     populated: bool,
 ) -> Result<()> {
-    let mut def = def.clone();
-    def.populated = populated;
-    store_def_in_txn(write_txn, &def)?;
+    store_populated_in_txn(write_txn, &def.name, populated)?;
     // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
     crate::storage::commit_log::note_ddl(write_txn, &def.name);
     bump_table_generation_in_txn(write_txn, &def.name)?;
@@ -1318,11 +1334,10 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let mut def = load_def_in_txn(&write_txn, name)?
+        let def = load_def_in_txn(&write_txn, name)?
             .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
         write_entities_in_txn(&write_txn, name, &def.columns, entities, &keys)?;
-        def.populated = true;
-        store_def_in_txn(&write_txn, &def)?;
+        store_populated_in_txn(&write_txn, name, true)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, name);
         bump_table_generation_in_txn(&write_txn, name)?;
@@ -1335,12 +1350,12 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let mut def = load_def_in_txn(&write_txn, name)?
-            .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+        if load_def_in_txn(&write_txn, name)?.is_none() {
+            return Err(CatalogError::ViewNotFound(name.to_string()));
+        }
         delete_all_meta_in_txn(&write_txn, name)?;
         delete_rows_table_in_txn(&write_txn, name)?;
-        def.populated = false;
-        store_def_in_txn(&write_txn, &def)?;
+        store_populated_in_txn(&write_txn, name, false)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, name);
         bump_table_generation_in_txn(&write_txn, name)?;

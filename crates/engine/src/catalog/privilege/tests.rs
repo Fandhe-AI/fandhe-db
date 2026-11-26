@@ -1895,3 +1895,70 @@ fn held_cursor_closure_follows_tables_read_only_inside_stored_aggregate_filters(
     assert_ne!(before_v, held(&s, &["v"]).expect("v"));
     assert_ne!(before_m, held(&s, &["mv"]).expect("mv"));
 }
+
+/// 格納値の複製は残り予算を超える場合に複製前に拒否され（`ViewLimitExceeded`）、予算内なら格納バイト列と一致する
+/// （Issue #3581。`HeldCursor` の閉包が表・ビュー・matview の定義を複製する唯一の入口 `copy_within_budget`）。
+#[test]
+fn definition_copy_is_bounded_by_remaining_budget() {
+    let bytes = vec![7u8; 64];
+    assert!(matches!(
+        copy_within_budget(&bytes, bytes.len() - 1),
+        Err(CatalogError::ViewLimitExceeded(_))
+    ));
+    assert_eq!(copy_within_budget(&bytes, bytes.len()).expect("ok"), bytes);
+    assert_eq!(copy_within_budget(&[], 0).expect("empty"), Vec::<u8>::new());
+}
+
+/// 旧形式の列定義（NOT NULL の VECTOR 列の旧 nullable フラグ `1`）を持つ matview は、意味を変えない書き直し
+/// （`REFRESH` の最終段・実体の書き込み・`WITH NO DATA`）の前後で定義の指紋が一致する。これらの経路は
+/// `populated` のバイトだけを差し替え、定義を復号・再符号化しない（再符号化すると旧フラグが `0` に書き換わる）。
+#[test]
+fn fingerprint_is_stable_across_refresh_of_a_legacy_encoded_matview() {
+    use crate::catalog::privilege::relation_definition_fingerprint_in_txn;
+    use redb::ReadableDatabase;
+    let (_g, s) = open("priv-fp-legacy-refresh");
+    mk_table(&s, "t1");
+    s.create_materialized_view(&MaterializedViewDef {
+        name: "m".to_string(),
+        base_relations: vec!["t1".to_string()],
+        body_sql: "SELECT a FROM t1".to_string(),
+        column_aliases: Vec::new(),
+        columns: vec![ColumnDef::new("emb", ColumnType::Vector(2), false)],
+        populated: false,
+    })
+    .expect("matview");
+    // 旧形式へ書き換える（VECTOR 列の NOT NULL は旧来 `1` で書かれ、decode は `1` を NOT NULL と読む）。
+    write(&s, |t| {
+        let mut m = t.open_table(crate::catalog::materialized::MATERIALIZED_VIEWS_TABLE)?;
+        let mut bytes = m.get("m")?.expect("row").value().to_vec();
+        let from = b":vector:2:0\n";
+        let at = bytes
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("new-format vector column");
+        bytes[at + from.len() - 2] = b'1';
+        m.insert("m", bytes.as_slice())?;
+        Ok(())
+    })
+    .expect("legacy rewrite");
+    let fp = || {
+        let rt = s.db().begin_read().expect("read");
+        relation_definition_fingerprint_in_txn(&rt, &["m".to_string()]).expect("fp")
+    };
+    let before = fp();
+    // REFRESH の最終段（populated を真へ）→ 全実体の破棄（偽へ）→ 再度真へ。
+    write(&s, |t| {
+        let def = crate::catalog::materialized::load_def_in_txn(t, "m")?.expect("def");
+        crate::catalog::materialized::finish_streamed_refresh_in_txn(t, &def, true)
+    })
+    .expect("refresh");
+    assert_eq!(before, fp(), "REFRESH must not change the fingerprint");
+    s.clear_materialized_view_entities("m").expect("clear");
+    assert_eq!(before, fp(), "WITH NO DATA must not change the fingerprint");
+    write(&s, |t| {
+        let def = crate::catalog::materialized::load_def_in_txn(t, "m")?.expect("def");
+        crate::catalog::materialized::finish_streamed_refresh_in_txn(t, &def, true)
+    })
+    .expect("refresh");
+    assert_eq!(before, fp());
+}

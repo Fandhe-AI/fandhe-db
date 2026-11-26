@@ -374,25 +374,6 @@ fn matview_refresh_keeps_fingerprint_and_revision() {
     assert_eq!(fp(&s), f0);
 }
 
-/// 実表定義の複製は残り予算を超える場合に拒否され、予算内なら格納バイト列と一致する（Issue #3581）。
-#[test]
-fn table_definition_copy_is_bounded_by_remaining_budget() {
-    use crate::catalog::privilege::table_definition_bytes_in_txn;
-    let (_g, s) = open("relrev-tabledef-limit");
-    s.create_table(&t_schema("t")).expect("table");
-    let bytes = table_bytes(&s, "t");
-    let rt = s.db().begin_read().expect("read");
-    assert!(table_definition_bytes_in_txn(&rt, "t", bytes.len() - 1).is_err());
-    assert_eq!(
-        table_definition_bytes_in_txn(&rt, "t", bytes.len()).expect("ok"),
-        Some(bytes)
-    );
-    assert_eq!(
-        table_definition_bytes_in_txn(&rt, "absent", 0).expect("none"),
-        None
-    );
-}
-
 /// 複数表の `DROP TABLE` は全対象の版を 1 回の一括削除で消す。版の表が無い DB では空の表を作らない（Issue #3581）。
 #[test]
 fn multi_table_drop_removes_all_revisions() {
