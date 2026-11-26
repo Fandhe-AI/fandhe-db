@@ -1016,13 +1016,18 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
                 // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
-                let Some(mut deps) = crate::sql::allowlist::stored_view_body_relations(&tokens)
+                let mut deps = match crate::sql::allowlist::stored_view_body_relations(&tokens)
                     .map_err(|_| {
                         CatalogError::CorruptSchema("invalid stored view body".to_string())
-                    })?
-                else {
-                    // LATERAL の保留の本文は依存先を確定できない（Issue #3641）。固定のエラーで拒否する。
-                    return Err(held_cursor_unsupported_lateral_definition());
+                    })? {
+                    crate::sql::allowlist::StoredBodyRelations::Listed(deps) => deps,
+                    // 依存先を確定できない本文は固定のエラーで拒否する（Issue #3641。内部エラーにしない）。
+                    crate::sql::allowlist::StoredBodyRelations::LateralDeferred => {
+                        return Err(held_cursor_unsupported_lateral_definition());
+                    }
+                    crate::sql::allowlist::StoredBodyRelations::UnlistedFilterSubquery => {
+                        return Err(held_cursor_unsupported_filter_definition());
+                    }
                 };
                 deps.push(def.base_relation.clone());
                 deps.sort();
@@ -1075,6 +1080,17 @@ pub(crate) const HELD_CURSOR_LATERAL_DEFINITION_MESSAGE: &str =
 /// `catalog::table_lookup_error` が `0A000` に写す。
 pub(crate) fn held_cursor_unsupported_lateral_definition() -> CatalogError {
     CatalogError::Invalid(HELD_CURSOR_LATERAL_DEFINITION_MESSAGE.to_string())
+}
+
+/// `WITH HOLD` カーソルの定義の指紋が、集計項目の `FILTER` 内に実行時が受理しない形の副問い合わせ（JOIN・派生表・
+/// 値のみ・`unnest`・集合演算など。作成は受理されるが SELECT は `42601` で失敗する）を持つビューを拒否する固定文言。
+/// LATERAL の文言とは原因が異なるため別にする（識別子・本文を含めない）。
+pub(crate) const HELD_CURSOR_FILTER_DEFINITION_MESSAGE: &str =
+    "a view with an unsupported aggregate FILTER subquery is not supported by a WITH HOLD cursor";
+
+/// [`HELD_CURSOR_FILTER_DEFINITION_MESSAGE`] を載せた拒否エラー（[`CatalogError::Invalid`]。`table_lookup_error` が `0A000` に写す）。
+pub(crate) fn held_cursor_unsupported_filter_definition() -> CatalogError {
+    CatalogError::Invalid(HELD_CURSOR_FILTER_DEFINITION_MESSAGE.to_string())
 }
 
 /// 辺（定義を持つ relation → その依存先）に循環があるか。残りの依存数と逆向きの辺を持つ Kahn の方式で、

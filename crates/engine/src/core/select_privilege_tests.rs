@@ -1414,3 +1414,65 @@ fn held_cursor_identity_follows_an_unconditional_unique_index() {
     f.admin_run("CREATE UNIQUE INDEX ux_ca ON ca (n)");
     assert_ne!(before, held_identity(&f, "v_in"));
 }
+
+/// 集計項目の `FILTER` 内の副問い合わせは作成時に検証されないため、作成できても実行時（`execute_inner_query`）が
+/// `42601` で失敗する形がある。`WITH HOLD` カーソルの定義の指紋は、実行時が受理する単一表の走査・集計の形では
+/// 依存先（内側の表・ビュー・不在の名前を含む）まで届き、実行時が受理しない形（JOIN・派生表・値のみ・`unnest`・
+/// 内側の `GROUP BY`）は内部エラー（`CorruptSchema`）にせず固定のエラー（`0A000`）で拒否する。受け皿は #3641。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
+#[test]
+fn held_cursor_identity_handles_every_aggregate_filter_subquery_the_creation_path_accepts() {
+    use redb::ReadableDatabase;
+    let f = fx("selpriv-held-filter-forms");
+    f.admin_run("CREATE TABLE cz (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE TABLE cy (n BIGINT, embedding VECTOR(2))");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    // (述語, 閉包に含まれるべき表。`None` は固定のエラーで拒否される形)
+    let forms: [(&str, Option<&[&str]>); 15] = [
+        ("n IN (SELECT n FROM cz)", Some(&["cz"])),
+        ("EXISTS (SELECT 1 FROM cz WHERE cz.n = ca.n)", Some(&["cz"])),
+        (
+            "n IN (SELECT n FROM cz WHERE n IN (SELECT n FROM cy))",
+            Some(&["cz", "cy"]),
+        ),
+        ("n = (SELECT count(*) FROM cz)", Some(&["cz"])),
+        ("n = (SELECT n FROM cz LIMIT 1)", Some(&["cz"])),
+        ("n = ANY (SELECT n FROM cz)", Some(&["cz"])),
+        ("n IN (SELECT n FROM cz ORDER BY n LIMIT 3)", Some(&["cz"])),
+        ("n IN (SELECT n FROM v_in)", Some(&["v_in"])),
+        ("n IN (SELECT n FROM nosuch)", Some(&["nosuch"])),
+        ("n IN (SELECT count(*) FROM cz)", Some(&["cz"])),
+        ("EXISTS (SELECT 1 FROM cz JOIN cy ON cz.n = cy.n)", None),
+        ("n IN (SELECT cz.n FROM cz JOIN cy ON cz.n = cy.n)", None),
+        ("n IN (SELECT n FROM (SELECT n FROM cz) d)", None),
+        ("n IN (SELECT 1)", None),
+        ("n IN (SELECT n FROM cz GROUP BY n)", None),
+    ];
+    for (i, (pred, expect)) in forms.iter().enumerate() {
+        let name = format!("vf{i}");
+        f.admin_run(&format!(
+            "CREATE VIEW {name} AS SELECT count(*) FILTER (WHERE {pred}) AS c FROM ca"
+        ));
+        let keys = internal_keys_named(&f, &name);
+        assert_eq!(keys.len(), 1, "{pred}: {keys:?}");
+        let rt = f.core.storage_for_test().db().begin_read().expect("read");
+        let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
+        match expect {
+            Some(tables) => {
+                let got = r.unwrap_or_else(|e| panic!("{pred}: {e:?}"));
+                for t in *tables {
+                    assert!(got.iter().any(|(k, _)| k == t), "{pred}: {t} missing");
+                }
+            }
+            None => {
+                assert!(
+                    matches!(&r, Err(crate::catalog::CatalogError::Invalid(m)) if m == crate::catalog::privilege::HELD_CURSOR_FILTER_DEFINITION_MESSAGE),
+                    "{pred}: {r:?}"
+                );
+                let e = crate::catalog::table_lookup_error(r.expect_err("rejected"));
+                assert_eq!(e.wire_code(), "0A000", "{pred}");
+            }
+        }
+    }
+}
