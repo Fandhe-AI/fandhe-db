@@ -430,6 +430,9 @@ impl Drop for SnapshotRegistration {
 #[derive(Default)]
 struct FrameState {
     tables: HashMap<Box<str>, TableFootprint>,
+    /// DDL 印が false から true に変わった表の順（`ROLLBACK TO` が水位まで戻す。Issue #3625）。
+    /// 印は単調に立つだけなので、各表は高々 1 回だけ現れる。
+    ddl_order: Vec<Box<str>>,
     elements: usize,
     /// 1 commit の上限を超えた。
     overflow: bool,
@@ -509,10 +512,35 @@ impl Frame {
         if st.overflow {
             return;
         }
+        let mut newly = false;
         if let Some((fp, _)) = Self::entry_mut(&mut st, &table) {
+            newly = !fp.ddl;
             fp.ddl = true;
         }
+        if newly {
+            st.ddl_order.push(table.as_ref().into());
+        }
         self.check_overflow(&mut st);
+    }
+
+    /// 現在の DDL 印の水位（新しく立った印の個数）。
+    fn ddl_mark(&self) -> usize {
+        self.lock().ddl_order.len()
+    }
+
+    /// `mark` より後に新しく立った DDL 印だけを外す。印を外した表の行の足跡・表の要素
+    /// （written な表の結線）は残す（安全側。偽陰性を生まない）。
+    fn rollback_ddl_to(&self, mark: usize) {
+        let mut st = self.lock();
+        if st.ddl_order.len() <= mark {
+            return;
+        }
+        let undone: Vec<Box<str>> = st.ddl_order.drain(mark..).collect();
+        for name in undone {
+            if let Some(fp) = st.tables.get_mut(&name) {
+                fp.ddl = false;
+            }
+        }
     }
 
     fn mark_unrecordable(&self) {
@@ -524,6 +552,7 @@ impl Frame {
             st.overflow = true;
             // 以降は積まない。メモリを無制限に使わないよう既に積んだ分も捨てる。
             st.tables.clear();
+            st.ddl_order.clear();
         }
     }
 }
@@ -629,6 +658,20 @@ pub(crate) fn note_table(write_txn: &redb::WriteTransaction, table: &str) {
 pub(crate) fn note_ddl(write_txn: &redb::WriteTransaction, table: &str) {
     if let Some(frame) = frame_for(write_txn) {
         frame.add_ddl(table);
+    }
+}
+
+/// 現在の DDL 印の水位。frame が無い write トランザクションでは 0（`SAVEPOINT` が
+/// `WriteMarks` へ控え、[`rollback_ddl_to`] が戻す。Issue #3625）。
+pub(crate) fn ddl_mark(write_txn: &redb::WriteTransaction) -> usize {
+    frame_for(write_txn).map_or(0, |f| f.ddl_mark())
+}
+
+/// `ROLLBACK TO` が呼ぶ。`mark` より後に立った DDL 印を外し、取り消した DDL を `CommitSession::prepare` の
+/// 記録（他の Tx の競合判定）へ載せない。savepoint より前の印は残す。
+pub(crate) fn rollback_ddl_to(write_txn: &redb::WriteTransaction, mark: usize) {
+    if let Some(frame) = frame_for(write_txn) {
+        frame.rollback_ddl_to(mark);
     }
 }
 
@@ -762,6 +805,45 @@ mod tests {
             id,
             g_s,
         }
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            state: Mutex::new(FrameState::default()),
+            max_per_commit: 1000,
+        }
+    }
+
+    /// Issue #3625: DDL 印の水位への戻し。savepoint より前の印は残り、同じ表に前後で印があっても前の分は
+    /// 外れない。行の足跡と表の要素は残る（結線漏れにしない）。同じ水位への複数回の戻しも冪等。
+    #[test]
+    fn rollback_ddl_to_clears_only_marks_raised_after_the_mark() {
+        let f = frame();
+        f.add_ddl("Before");
+        f.add_row("both", "t1", Visibility::Private);
+        f.add_ddl("both");
+        let mark = f.ddl_mark();
+        assert_eq!(mark, 2);
+        f.add_ddl("before");
+        f.add_ddl("BOTH");
+        f.add_ddl("after");
+        f.add_row("after", "t1", Visibility::Private);
+        assert_eq!(f.ddl_mark(), 3);
+        for _ in 0..2 {
+            f.rollback_ddl_to(mark);
+            let st = f.lock();
+            assert!(st.tables["before"].ddl);
+            assert!(st.tables["both"].ddl);
+            assert!(!st.tables["after"].ddl);
+            assert!(st.tables["after"].private_tenants.contains("t1"));
+            assert_eq!(st.ddl_order.len(), mark);
+        }
+        // 戻した後に再び立てた印は、また水位より後として数える。
+        f.add_ddl("after");
+        assert!(f.lock().tables["after"].ddl);
+        assert_eq!(f.ddl_mark(), 3);
+        f.rollback_ddl_to(0);
+        assert!(f.lock().tables.values().all(|fp| !fp.ddl));
     }
 
     fn armed(limits: Limits, g: u64) -> Arc<CommitLog> {

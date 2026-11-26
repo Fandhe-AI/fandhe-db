@@ -55,6 +55,13 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_relations: bool,
     /// commit 後に採番器から捨てる SEQUENCE の列の長さ（追記専用の列なので長さが水位になる）。
     pub(crate) ddl_evict_len: usize,
+    /// 作成時点の変更ログの表イベント（`Dropped`・`Renamed`）の個数（Issue #3624）。writer が未取得なら 0。
+    /// `ROLLBACK TO` がこの個数まで切り詰め、取り消した DDL の表が COMMIT 時に全行記録の対象に
+    /// ならないようにする。
+    pub(crate) change_log_events: usize,
+    /// 作成時点の commit 記録の DDL 印の個数（新しく立った順の列の長さ。Issue #3625）。writer が未取得なら 0。
+    /// `ROLLBACK TO` がこの長さを超えて立った印だけを外し、競合判定へ取り消した DDL を残さない。
+    pub(crate) commit_log_ddl_marks: usize,
 }
 
 /// `SAVEPOINT` 時点の書き込み済み内容の差分（Issue #2879）。永続側と一時側（TABLE-44）を別々に

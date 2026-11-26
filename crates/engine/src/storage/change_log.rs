@@ -292,7 +292,66 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> std::result::Result<(), EncodeError
     Ok(())
 }
 
+/// 符号化後のバイト数の計算（エンコーダ [`encode_payload`] と共有する唯一の定義）。長さ・件数・shape は
+/// 4 バイト（`put_u32`）、可変長の列は 4 バイトの長さ + 内容（`put_bytes`）。記録の組み立て段（`build_body`）が
+/// 表現の候補を選ぶとき、`Meter` の生バイトではなく、この符号化後の大きさでペイロード上限への収まりを判定する。
+const U32_LEN: usize = std::mem::size_of::<u32>();
+
+/// 長さ前置きつきバイト列（`put_bytes`）の符号化後の大きさ。
+fn bytes_len(n: usize) -> usize {
+    U32_LEN.saturating_add(n)
+}
+
+/// ペイロードの固定費（`dropped`・`created`・`tables` の件数）。
+const PAYLOAD_FIXED_LEN: usize = 3 * U32_LEN;
+
+/// `dropped` の 1 件分。
+fn dropped_entry_len(name: &str) -> usize {
+    bytes_len(name.len())
+}
+
+/// `created` の 1 件分（表名と shape）。
+fn created_entry_len(name: &str) -> usize {
+    bytes_len(name.len()).saturating_add(U32_LEN)
+}
+
+/// `tables` の 1 件分（表名・shape・upsert と remove の件数と中身）。
+fn table_change_len(t: &TableChange) -> usize {
+    let mut n = bytes_len(t.name.len())
+        .saturating_add(U32_LEN)
+        .saturating_add(U32_LEN);
+    for (k, v) in &t.upserts {
+        n = n
+            .saturating_add(bytes_len(k.len()))
+            .saturating_add(bytes_len(v.len()));
+    }
+    n = n.saturating_add(U32_LEN);
+    for k in &t.removes {
+        n = n.saturating_add(bytes_len(k.len()));
+    }
+    n
+}
+
+/// ペイロード全体の符号化後の大きさ。
+fn payload_len(body: &RecordBody) -> usize {
+    let mut n = PAYLOAD_FIXED_LEN;
+    for d in &body.dropped {
+        n = n.saturating_add(dropped_entry_len(d));
+    }
+    for (c, _) in &body.created {
+        n = n.saturating_add(created_entry_len(c));
+    }
+    for t in &body.tables {
+        n = n.saturating_add(table_change_len(t));
+    }
+    n
+}
+
 fn encode_payload(body: &RecordBody, max: usize) -> std::result::Result<Vec<u8>, EncodeError> {
+    // 共有の大きさ計算で先に弾く（組み立て段の判定と同じ定義。逐次の検査は多層防御として残す）。
+    if payload_len(body) > max {
+        return Err(EncodeError);
+    }
     let mut out = Vec::new();
     put_u32(&mut out, body.dropped.len())?;
     for n in &body.dropped {
@@ -782,6 +841,10 @@ struct FrameState {
     key_count: usize,
     key_bytes: usize,
     events: Vec<TableEvent>,
+    /// `ROLLBACK TO` が取り消した表イベントに現れた表名（`Dropped` の表・`Renamed` の新旧）。main では全行記録に
+    /// なっていた表で、`build_body` は Keys 記録が上限に収まらない・全行記録より大きいとき、同じ表を全行記録で
+    /// も評価する（#3639）。
+    rolled_back: BTreeSet<Box<str>>,
     /// 上限超過・ロック汚染。立ったら以降は積まず、prepare が commit 前に拒否する。
     overflow: bool,
 }
@@ -817,6 +880,7 @@ impl CaptureFrame {
         // 以降は積まない。メモリを無制限に使わないよう積んだ分も捨てる。
         st.keys.clear();
         st.events.clear();
+        st.rolled_back.clear();
         st.key_count = 0;
         st.key_bytes = 0;
     }
@@ -1114,13 +1178,123 @@ impl CaptureSession {
             body.created.push(((*name).to_string(), shape_no(&img)?));
             changes.insert(name, into_change(name, img)?);
         }
+        // 要素数（`element_count` と同じ数え方）とペイロードの符号化後の大きさ（`payload_len` と同じ定義）の累計。
+        // Keys 記録は `tables` の 1 + 行の数、全行記録は `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数。
+        // 組み立て段で、表ごとに残りの要素数・残りのバイト数（上限 − 累計）に収まるかを判定する。
+        let mut elements = body
+            .dropped
+            .len()
+            .saturating_add(body.created.len())
+            .saturating_add(changes.len());
+        let mut payload = PAYLOAD_FIXED_LEN;
+        for d in &body.dropped {
+            payload = payload.saturating_add(dropped_entry_len(d));
+        }
+        for (c, _) in &body.created {
+            payload = payload.saturating_add(created_entry_len(c));
+        }
+        for c in changes.values() {
+            elements = elements
+                .saturating_add(c.upserts.len())
+                .saturating_add(c.removes.len());
+            payload = payload.saturating_add(table_change_len(c));
+        }
+        let max_elements = self.state.limits.max_record_elements;
+        let max_payload = self.state.limits.max_payload_bytes;
+        let mut deferred: Vec<(&Box<str>, &BTreeSet<Vec<u8>>)> = Vec::new();
         for (name, keys) in &st.keys {
             // 最終に無い表（削除済み）のキーは読む対象にしない。全行で読む表は上位集合として包含する。
             if !final_names.contains(name.as_ref()) || full.contains(name.as_ref()) {
                 continue;
             }
-            let img = read_image(write_txn, name, ReadMode::Keys(keys), &mut meter)?;
-            changes.insert(name, into_change(name, img)?);
+            // `ROLLBACK TO` が取り消した表イベントの表は、他の表の予算を先に確定してから後段で判定する。
+            if st.rolled_back.contains(name.as_ref()) {
+                deferred.push((name, keys));
+                continue;
+            }
+            // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
+            let img = read_image(
+                write_txn,
+                name,
+                ReadMode::KeysSince(keys, &self.base),
+                &mut meter,
+            )?;
+            elements = elements.saturating_add(keys_elems(&img));
+            let change = into_change(name, img)?;
+            payload = payload.saturating_add(table_change_len(&change));
+            changes.insert(name, change);
+        }
+        // 取り消した表イベントの表（名前順）。通常の表の消費を引いた残りで、表ごとに表現を選ぶ。複数の表が
+        // あって合計が上限ぎりぎりのときは先の表の選択が後の表の余地を減らし得る（拒否側。main が通る組み合わせは
+        // 各表で main 以下の表現を選ぶので通る）。
+        deferred.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, keys) in deferred {
+            // main では全行記録だった表。Keys 記録と全行記録（表の置換。dropped と created に載せる）を、残りの
+            // 要素数・符号化後のバイト数に収まるかで評価し、`choose_representation` の規則で選ぶ。
+            let left_elems = max_elements.saturating_sub(elements);
+            let left_bytes = max_payload.saturating_sub(payload);
+            let mut keys_meter = meter.clone();
+            let keys_cand = match try_image(
+                write_txn,
+                name,
+                ReadMode::KeysSince(keys, &self.base),
+                &mut keys_meter,
+            )? {
+                Some(img) => {
+                    let elems = keys_elems(&img);
+                    let change = into_change(name, img)?;
+                    let enc = table_change_len(&change);
+                    (elems <= left_elems && enc <= left_bytes)
+                        .then_some((Candidate { enc, elems }, change))
+                }
+                None => None,
+            };
+            // Keys 記録が収まるとき、全行記録は「符号化後の大きさと要素数のどちらかで Keys 記録より小さい」ときしか
+            // 採られない。バイトも行数も Keys 記録を超えた時点で試行を打ち切る（採られない試行で予算いっぱいまで読まない）。
+            let mut full_meter = meter.clone();
+            if let Some((k, _)) = &keys_cand {
+                full_meter.set_soft_cap(k.enc, k.elems);
+            }
+            let full_cand = match try_image(write_txn, name, ReadMode::All, &mut full_meter)? {
+                Some(img) => {
+                    let elems = full_elems(&img);
+                    let change = into_change(name, img)?;
+                    let enc = table_change_len(&change)
+                        .saturating_add(dropped_entry_len(name))
+                        .saturating_add(created_entry_len(name));
+                    (elems <= left_elems && enc <= left_bytes)
+                        .then_some((Candidate { enc, elems }, change))
+                }
+                None => None,
+            };
+            match choose_representation(
+                keys_cand.as_ref().map(|c| c.0),
+                full_cand.as_ref().map(|c| c.0),
+            ) {
+                Some(Representation::Keys) => {
+                    let Some((cand, change)) = keys_cand else {
+                        return Err(Unrecordable::AfterImage.refuse());
+                    };
+                    meter = keys_meter;
+                    elements = elements.saturating_add(cand.elems);
+                    payload = payload.saturating_add(cand.enc);
+                    changes.insert(name, change);
+                }
+                Some(Representation::Full) => {
+                    let Some((cand, change)) = full_cand else {
+                        return Err(Unrecordable::AfterImage.refuse());
+                    };
+                    meter = full_meter;
+                    meter.clear_soft_cap();
+                    elements = elements.saturating_add(cand.elems);
+                    payload = payload.saturating_add(cand.enc);
+                    // 基底に在る表の置換（main が `full` の表に使う表現）。
+                    body.dropped.push(name.to_string());
+                    body.created.push((name.to_string(), change.shape));
+                    changes.insert(name, change);
+                }
+                None => return Err(Unrecordable::AfterImage.refuse()),
+            }
         }
         body.tables = changes.into_values().collect();
         Ok(body)
@@ -1244,6 +1418,71 @@ fn read_image(
         Ok(ReadOutcome::UnknownShape | ReadOutcome::OverLimit) | Err(_) => {
             Err(Unrecordable::AfterImage.refuse())
         }
+    }
+}
+
+/// 表現の候補の大きさ（符号化後のバイト数と、`element_count` と同じ数え方の要素数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Candidate {
+    enc: usize,
+    elems: usize,
+}
+
+/// Keys 記録の要素数（`element_count` と同じ数え方: `tables` の 1 + 行の数）。
+fn keys_elems(img: &AfterImage) -> usize {
+    img.upserts
+        .len()
+        .saturating_add(img.removes.len())
+        .saturating_add(1)
+}
+
+/// 全行記録の要素数（`element_count` と同じ数え方: `dropped` 1・`created` 1・`tables` 1 の 3 + 行の数）。
+fn full_elems(img: &AfterImage) -> usize {
+    img.upserts
+        .len()
+        .saturating_add(img.removes.len())
+        .saturating_add(3)
+}
+
+/// 取り消した表の記録に採る表現。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Representation {
+    Keys,
+    Full,
+}
+
+/// 残りの要素数・バイト数に収まる候補（収まらなければ `None`）から表現を選ぶ。両方収まるなら、符号化後の
+/// 大きさと要素数の両方で全行記録以下のときだけ Keys 記録、そうでなければ全行記録。片方だけ収まるならそれ。
+/// どちらも収まらなければ `None`（記録できない。commit 前に拒否する）。各表で main の表現（全行記録）以下を
+/// 選ぶので、main が通る組み合わせは符号化後の大きさでも要素数でも通る。
+fn choose_representation(
+    keys: Option<Candidate>,
+    full: Option<Candidate>,
+) -> Option<Representation> {
+    match (keys, full) {
+        (Some(k), Some(f)) => Some(if k.enc <= f.enc && k.elems <= f.elems {
+            Representation::Keys
+        } else {
+            Representation::Full
+        }),
+        (Some(_), None) => Some(Representation::Keys),
+        (None, Some(_)) => Some(Representation::Full),
+        (None, None) => None,
+    }
+}
+
+/// [`read_image`] と同じだが、上限超過（`OverLimit`）は拒否ではなく `None` で返す（呼び出し側が別の表現を試す）。
+/// 未知の型・読み取り失敗は拒否（fail-closed）。
+fn try_image(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    mode: ReadMode<'_>,
+    meter: &mut Meter,
+) -> Result<Option<AfterImage>> {
+    match table_image::read_after_image(write_txn, name, mode, meter) {
+        Ok(ReadOutcome::Image(img)) => Ok(Some(img)),
+        Ok(ReadOutcome::OverLimit) => Ok(None),
+        Ok(ReadOutcome::UnknownShape) | Err(_) => Err(Unrecordable::AfterImage.refuse()),
     }
 }
 
@@ -1462,6 +1701,40 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> CapturingTable<'_, K, V> {
             c.note::<K>(key.borrow());
         }
         self.table.insert_reserve(key, value_length)
+    }
+}
+
+/// 現在の表イベントの個数。frame が無い（変更ログ無効・writer 未取得）なら 0。
+/// `SAVEPOINT` が `WriteMarks` へ控える水位（Issue #3624）。
+pub(crate) fn event_mark(write_txn: &redb::WriteTransaction) -> usize {
+    frame_for(write_txn).map_or(0, |f| f.lock().events.len())
+}
+
+/// `ROLLBACK TO` が呼ぶ。表イベントを `mark` 個まで切り詰め、取り消した DROP・rename の表が COMMIT 時に
+/// 全行記録の対象にならないようにする。積んだキーは上位集合でよいので戻さない。
+pub(crate) fn rollback_events_to(write_txn: &redb::WriteTransaction, mark: usize) {
+    if let Some(frame) = frame_for(write_txn) {
+        let mut st = frame.lock();
+        if st.events.len() > mark {
+            let undone: Vec<TableEvent> = st.events.drain(mark..).collect();
+            for e in undone {
+                let (a, b) = match e {
+                    TableEvent::Dropped(n) => (n, None),
+                    TableEvent::Renamed { from, to } => (from, Some(to)),
+                };
+                for n in std::iter::once(a).chain(b) {
+                    // 取り消した表名の保持にも `max_events` を上限にする（超えたら overflow と同じ扱いで、
+                    // その Tx の COMMIT を commit 前に拒否する。fail-closed）。
+                    if !st.rolled_back.contains(&n)
+                        && st.rolled_back.len() >= frame.limits.max_events
+                    {
+                        CaptureFrame::mark_overflow(&mut st);
+                        return;
+                    }
+                    st.rolled_back.insert(n);
+                }
+            }
+        }
     }
 }
 
@@ -1835,7 +2108,8 @@ mod tests {
         let txn = storage.begin_write_txn().expect("txn");
         {
             let mut t = CapturingTable::open(&txn, USERS).expect("open");
-            // 書いてから戻す・書いてから消す（キー集合は上位集合。最終内容だけが記録される）。
+            // 書いてから戻す・書いてから消す（収集したキーの最終値を記録する。基底と同じ値へ戻した `k` の upsert は載り、
+            // 基底にも最終にも無いキー `tmp` の remove は省く）。
             t.insert("k", b"2".as_slice()).expect("insert");
             t.insert("k", b"1".as_slice()).expect("insert");
             t.insert("tmp", b"x".as_slice()).expect("insert");
@@ -1845,7 +2119,8 @@ mod tests {
         let recs = records(&storage);
         let c = change(&recs[1], "t_users");
         assert_eq!(c.upserts, vec![(b"k".to_vec(), b"1".to_vec())]);
-        assert_eq!(c.removes, vec![b"tmp".to_vec()]);
+        // 基底に無いキー（`tmp`）の remove は no-op なので記録しない（#3639）。
+        assert!(c.removes.is_empty());
     }
 
     #[test]
@@ -1922,6 +2197,105 @@ mod tests {
         assert!(rec.body.tables.iter().all(|t| t.name != "t_new"));
         assert!(!rec.body.dropped.contains(&"t_new".to_string()));
         assert!(rec.body.created.iter().all(|(n, _)| n != "t_new"));
+    }
+
+    /// Issue #3624: 表イベントの水位への切り詰め。`Renamed` の連鎖（a→b→c）と `Dropped` の混在で、
+    /// 水位より前のイベントが順序どおり残り、後のイベントだけが落ちる。水位以上の指定は何も落とさない。
+    #[test]
+    fn rollback_events_to_keeps_events_before_the_mark_in_order() {
+        let (_g, storage) = enabled("change-log-event-mark");
+        let txn = storage.begin_write_txn().expect("txn");
+        {
+            let mut t = CapturingTable::open(&txn, USERS).expect("open");
+            t.insert("a", b"1".as_slice()).expect("insert");
+        }
+        assert_eq!(event_mark(&txn), 0);
+        rename_table(&txn, USERS, RENAMED).expect("rename a->b");
+        let mark = event_mark(&txn);
+        assert_eq!(mark, 1);
+        rename_table(&txn, RENAMED, OTHER).expect("rename b->c");
+        delete_table(&txn, OTHER).expect("drop c");
+        assert_eq!(event_mark(&txn), 3);
+        rollback_events_to(&txn, 99);
+        assert_eq!(event_mark(&txn), 3);
+        rollback_events_to(&txn, mark);
+        let events = frame_for(&txn).expect("frame").lock().events.clone();
+        assert_eq!(
+            events,
+            vec![TableEvent::Renamed {
+                from: USERS.name().into(),
+                to: RENAMED.name().into()
+            }]
+        );
+        txn.abort().expect("abort");
+    }
+
+    /// 組み立て段の大きさ計算（`payload_len`）が、エンコーダの出力と一致する（2 重管理にしない）。
+    #[test]
+    fn payload_len_matches_the_encoder_output() {
+        let body = RecordBody {
+            dropped: vec!["t_a".to_string(), "t_long_name".to_string()],
+            created: vec![("t_c".to_string(), 3)],
+            tables: vec![
+                TableChange {
+                    name: "t_x".to_string(),
+                    shape: 1,
+                    upserts: vec![(b"k1".to_vec(), b"value".to_vec()), (b"k".to_vec(), vec![])],
+                    removes: vec![b"gone".to_vec(), vec![]],
+                },
+                TableChange {
+                    name: "t_y".to_string(),
+                    shape: 0,
+                    upserts: vec![],
+                    removes: vec![],
+                },
+            ],
+        };
+        let encoded = encode_payload(&body, usize::MAX).expect("encode");
+        assert_eq!(payload_len(&body), encoded.len());
+        assert_eq!(payload_len(&RecordBody::default()), PAYLOAD_FIXED_LEN);
+        // 上限ちょうどは符号化でき、1 小さい上限は拒否される。
+        assert!(encode_payload(&body, encoded.len()).is_ok());
+        assert!(encode_payload(&body, encoded.len() - 1).is_err());
+    }
+
+    /// 候補の要素数の数え方が `element_count`（レコード全体の数え方）と一致する。
+    #[test]
+    fn candidate_element_counts_match_element_count() {
+        let img = AfterImage {
+            shape: 1,
+            upserts: vec![
+                (b"a".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+            ],
+            removes: vec![b"c".to_vec()],
+        };
+        let keys_body = RecordBody {
+            tables: vec![into_change("t", img.clone()).expect("change")],
+            ..RecordBody::default()
+        };
+        assert_eq!(keys_elems(&img), element_count(&keys_body).expect("count"));
+        let full_body = RecordBody {
+            dropped: vec!["t".to_string()],
+            created: vec![("t".to_string(), 1)],
+            tables: vec![into_change("t", img.clone()).expect("change")],
+        };
+        assert_eq!(full_elems(&img), element_count(&full_body).expect("count"));
+    }
+
+    /// 表現の選択規則: 両方収まるなら符号化後の大きさと要素数の両方で全行記録以下のときだけ Keys 記録。
+    /// 片方だけ収まるならそれ。どちらも収まらなければ `None`。
+    #[test]
+    fn choose_representation_follows_the_rule() {
+        let c = |enc, elems| Some(Candidate { enc, elems });
+        use Representation::{Full, Keys};
+        assert_eq!(choose_representation(c(10, 5), c(20, 8)), Some(Keys));
+        assert_eq!(choose_representation(c(20, 5), c(10, 8)), Some(Full));
+        assert_eq!(choose_representation(c(10, 9), c(20, 8)), Some(Full));
+        assert_eq!(choose_representation(c(10, 8), c(10, 8)), Some(Keys));
+        assert_eq!(choose_representation(c(10, 5), None), Some(Keys));
+        assert_eq!(choose_representation(None, c(10, 5)), Some(Full));
+        assert_eq!(choose_representation(None, None), None);
     }
 
     #[test]
