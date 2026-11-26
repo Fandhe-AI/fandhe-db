@@ -60,7 +60,7 @@ pub(crate) enum Capture {
 }
 
 /// 差分のバイト数と走査の期限を管理する計器。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Meter {
     remaining: usize,
     deadline: Option<Instant>,
@@ -75,6 +75,11 @@ impl Meter {
             deadline,
             ticks: 0,
         }
+    }
+
+    /// 残りのバイト数（試行用の複製の消費量を求めるために使う）。
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
     }
 
     /// `n` バイトを計上する。上限超過なら `false`。

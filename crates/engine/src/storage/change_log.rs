@@ -782,6 +782,10 @@ struct FrameState {
     key_count: usize,
     key_bytes: usize,
     events: Vec<TableEvent>,
+    /// `ROLLBACK TO` が取り消した表イベントに現れた表名（`Dropped` の表・`Renamed` の新旧）。main では全行記録に
+    /// なっていた表で、`build_body` は Keys 記録が上限に収まらない・全行記録より大きいとき、同じ表を全行記録で
+    /// も評価する（#3639）。
+    rolled_back: BTreeSet<Box<str>>,
     /// 上限超過・ロック汚染。立ったら以降は積まず、prepare が commit 前に拒否する。
     overflow: bool,
 }
@@ -817,6 +821,7 @@ impl CaptureFrame {
         // 以降は積まない。メモリを無制限に使わないよう積んだ分も捨てる。
         st.keys.clear();
         st.events.clear();
+        st.rolled_back.clear();
         st.key_count = 0;
         st.key_bytes = 0;
     }
@@ -1114,19 +1119,90 @@ impl CaptureSession {
             body.created.push(((*name).to_string(), shape_no(&img)?));
             changes.insert(name, into_change(name, img)?);
         }
+        // 要素数（`element_count` と同じ数え方）の残り。組み立て段で表ごとに判定する。
+        let mut elements = body
+            .dropped
+            .len()
+            .saturating_add(body.created.len())
+            .saturating_add(changes.len());
+        for c in changes.values() {
+            elements = elements
+                .saturating_add(c.upserts.len())
+                .saturating_add(c.removes.len());
+        }
+        let max_elements = self.state.limits.max_record_elements;
         for (name, keys) in &st.keys {
             // 最終に無い表（削除済み）のキーは読む対象にしない。全行で読む表は上位集合として包含する。
             if !final_names.contains(name.as_ref()) || full.contains(name.as_ref()) {
                 continue;
             }
             // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
-            let img = read_image(
-                write_txn,
-                name,
-                ReadMode::KeysSince(keys, &self.base),
-                &mut meter,
-            )?;
-            changes.insert(name, into_change(name, img)?);
+            let keys_mode = ReadMode::KeysSince(keys, &self.base);
+            if !st.rolled_back.contains(name.as_ref()) {
+                let img = read_image(write_txn, name, keys_mode, &mut meter)?;
+                elements = elements
+                    .saturating_add(1)
+                    .saturating_add(img.upserts.len())
+                    .saturating_add(img.removes.len());
+                changes.insert(name, into_change(name, img)?);
+                continue;
+            }
+            // `ROLLBACK TO` が取り消した表イベントの表は、main では全行記録だった。Keys 記録と全行記録（表の
+            // 置換。dropped と created に載せる）を同じ残り予算で試し、全行記録が収まるなら Keys 記録が
+            // 両方の指標（バイト・要素数）で全行記録以下のときだけ Keys 記録を採る。収まらない方は使わない。
+            // 両方が収まらなければ拒否する（main と同じ）。
+            let left = max_elements.saturating_sub(elements);
+            let mut keys_meter = meter.clone();
+            let keys_img = try_image(write_txn, name, keys_mode, &mut keys_meter)?
+                .filter(|i| i.upserts.len().saturating_add(i.removes.len()) < left);
+            let mut full_meter = meter.clone();
+            let full_img =
+                try_image(write_txn, name, ReadMode::All, &mut full_meter)?.filter(|i| {
+                    i.upserts
+                        .len()
+                        .saturating_add(i.removes.len())
+                        .saturating_add(1)
+                        < left
+                });
+            let use_keys = match (&keys_img, &full_img) {
+                (Some(k), Some(f)) => {
+                    let k_bytes = meter.remaining().saturating_sub(keys_meter.remaining());
+                    let f_bytes = meter.remaining().saturating_sub(full_meter.remaining());
+                    k_bytes <= f_bytes
+                        && k.upserts
+                            .len()
+                            .saturating_add(k.removes.len())
+                            .saturating_add(1)
+                            <= f.upserts
+                                .len()
+                                .saturating_add(f.removes.len())
+                                .saturating_add(2)
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return Err(Unrecordable::AfterImage.refuse()),
+            };
+            if use_keys {
+                let Some(img) = keys_img else {
+                    return Err(Unrecordable::AfterImage.refuse());
+                };
+                meter = keys_meter;
+                elements = elements
+                    .saturating_add(1)
+                    .saturating_add(img.upserts.len())
+                    .saturating_add(img.removes.len());
+                changes.insert(name, into_change(name, img)?);
+            } else {
+                let Some(img) = full_img else {
+                    return Err(Unrecordable::AfterImage.refuse());
+                };
+                meter = full_meter;
+                elements = elements.saturating_add(2).saturating_add(img.upserts.len());
+                // 基底に在る表の置換（main が `full` の表に使う表現）。
+                body.dropped.push(name.to_string());
+                body.created.push((name.to_string(), shape_no(&img)?));
+                changes.insert(name, into_change(name, img)?);
+            }
         }
         body.tables = changes.into_values().collect();
         Ok(body)
@@ -1250,6 +1326,21 @@ fn read_image(
         Ok(ReadOutcome::UnknownShape | ReadOutcome::OverLimit) | Err(_) => {
             Err(Unrecordable::AfterImage.refuse())
         }
+    }
+}
+
+/// [`read_image`] と同じだが、上限超過（`OverLimit`）は拒否ではなく `None` で返す（呼び出し側が別の表現を試す）。
+/// 未知の型・読み取り失敗は拒否（fail-closed）。
+fn try_image(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    mode: ReadMode<'_>,
+    meter: &mut Meter,
+) -> Result<Option<AfterImage>> {
+    match table_image::read_after_image(write_txn, name, mode, meter) {
+        Ok(ReadOutcome::Image(img)) => Ok(Some(img)),
+        Ok(ReadOutcome::OverLimit) => Ok(None),
+        Ok(ReadOutcome::UnknownShape) | Err(_) => Err(Unrecordable::AfterImage.refuse()),
     }
 }
 
@@ -1481,7 +1572,21 @@ pub(crate) fn event_mark(write_txn: &redb::WriteTransaction) -> usize {
 /// 全行記録の対象にならないようにする。積んだキーは上位集合でよいので戻さない。
 pub(crate) fn rollback_events_to(write_txn: &redb::WriteTransaction, mark: usize) {
     if let Some(frame) = frame_for(write_txn) {
-        frame.lock().events.truncate(mark);
+        let mut st = frame.lock();
+        if st.events.len() > mark {
+            let undone: Vec<TableEvent> = st.events.drain(mark..).collect();
+            for e in undone {
+                match e {
+                    TableEvent::Dropped(n) => {
+                        st.rolled_back.insert(n);
+                    }
+                    TableEvent::Renamed { from, to } => {
+                        st.rolled_back.insert(from);
+                        st.rolled_back.insert(to);
+                    }
+                }
+            }
+        }
     }
 }
 

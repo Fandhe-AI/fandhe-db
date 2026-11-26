@@ -763,6 +763,73 @@ fn deletion_before_the_savepoint_survives_rollback_to_in_the_record() {
     finish(s);
 }
 
+/// `small` へ行を `rows` 件、1 commit あたり 50 行で入れる（表全体はペイロード上限を超え、1 commit は収まる）。
+fn seed_small(core: &EngineCore, session: &mut SessionState, rows: u64) {
+    let c = ctx("tenant-a");
+    for chunk in 0..rows.div_ceil(50) {
+        let values: Vec<String> = (0..50u64)
+            .map(|i| chunk * 50 + i)
+            .filter(|id| *id < rows)
+            .map(|id| format!("({id}, {id})"))
+            .collect();
+        core.execute_sql_in_session(
+            &c,
+            session,
+            &format!("INSERT INTO small (id, n) VALUES {}", values.join(", ")),
+        )
+        .expect("seed small");
+    }
+}
+
+/// #3639 の P1（型ごと）: 表を DROP して `ROLLBACK TO` した表は、main では全行記録（表の置換）だった。Keys 記録が
+/// 上限に収まらないとき（savepoint 前の大量 DELETE の基底キーが `removes` になる）は、同じ表を全行記録でも評価して
+/// 収まる方を採る。全行 DELETE 後と、大半を DELETE して少数が残る場合。記録と再生の一致はオラクルで確認する。
+#[test]
+fn rolled_back_drop_after_bulk_delete_falls_back_to_the_full_table_record() {
+    for keep in [0u64, 10] {
+        let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-bulk-delete");
+        seed_small(&core, &mut session, 600);
+        run_txn_steps(
+            &core,
+            &mut session,
+            &[
+                "BEGIN",
+                &format!("DELETE FROM small WHERE id >= {keep}"),
+                "SAVEPOINT s",
+                "DROP TABLE small",
+                "ROLLBACK TO s",
+                "INSERT INTO big (id, body) VALUES (2001, 'b')",
+                "COMMIT",
+            ],
+        );
+    }
+}
+
+/// 両方の表現（Keys 記録・全行記録）が上限を超える Tx は、これまでどおり COMMIT が `54000` で拒否される。
+#[test]
+fn rolled_back_drop_over_the_limit_in_both_representations_is_still_refused() {
+    let (core, mut session, _guard) = payload_cap_fixture("oracle-rollback-to-both-over");
+    seed_small(&core, &mut session, 600);
+    let c = ctx("tenant-a");
+    let mut txn = core.new_session_transaction();
+    let mut failure = None;
+    for sql in [
+        "BEGIN",
+        "UPDATE small SET n = n + 1",
+        "SAVEPOINT s",
+        "DROP TABLE small",
+        "ROLLBACK TO s",
+        "INSERT INTO big (id, body) VALUES (2001, 'b')",
+        "COMMIT",
+    ] {
+        if let Err(e) = core.execute_sql_in_txn(&c, &mut session, &mut txn, sql) {
+            failure = Some((sql, e.wire_code()));
+            break;
+        }
+    }
+    assert_eq!(failure, Some(("COMMIT", "54000")));
+}
+
 /// 取り消していない `DROP` は従来どおり commit できる（表が最終に無いので全行は読まない）。
 #[test]
 fn kept_drop_still_commits_under_the_payload_cap() {
