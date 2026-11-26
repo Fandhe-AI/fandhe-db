@@ -1212,25 +1212,6 @@ fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_lis
             "invalid stored view body",
         ),
         (
-            "lateral view body without an outer LIMIT (does not resolve)",
-            |s| {
-                mk_table(s, "t1");
-                mk_table(s, "t2");
-                put_view(s, "r", "t1", LATERAL_BODY);
-            },
-            "invalid stored view body",
-        ),
-        (
-            "lateral view body without an outer LIMIT behind a matview",
-            |s| {
-                mk_table(s, "t1");
-                mk_table(s, "t2");
-                put_view(s, "v", "t1", LATERAL_BODY);
-                mk_matview(s, "r", &["v"]);
-            },
-            "invalid stored view body",
-        ),
-        (
             "lateral view body truncated inside the derived table",
             |s| {
                 mk_table(s, "t1");
@@ -1256,16 +1237,6 @@ fn held_cursor_closure_rejects_only_definitions_whose_dependencies_cannot_be_lis
                     "SELECT d.a AS da, t.b AS tb FROM t1 d, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY",
                 );
                 mk_matview(s, "r", &["v"]);
-            },
-            "invalid stored view body",
-        ),
-        (
-            "lateral view whose inner table is gone",
-            |s| {
-                mk_table(s, "t1");
-                mk_table(s, "t2");
-                put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
-                remove_table_entry(s, "t2");
             },
             "invalid stored view body",
         ),
@@ -1711,19 +1682,6 @@ fn held_cursor_closure_accepts_aliased_and_checked_definitions() {
     }
 }
 
-/// 作成できる LATERAL ビュー（外側に `LIMIT` つき）の保存済み定義は、参照時と同じ解決を通り、閉包は内側の表まで届く。
-#[test]
-fn held_cursor_closure_accepts_a_creatable_lateral_view() {
-    let (_g, s) = open("priv-held-lateral-ok");
-    mk_table(&s, "t1");
-    mk_table(&s, "t2");
-    put_view(&s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
-    let ids = held(&s, &["r"]).expect("lateral view");
-    for n in ["r", "t1", "t2"] {
-        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
-    }
-}
-
 /// 宣言後に基底の表を取り除くと、指紋は `Missing` へ変わって食い違う（実在の検査を閉包に持たせなくても、宣言後の
 /// `DROP` はバイト列の差として検知できる）。ビューを経由する場合も、matview の下のビューの基底でも同じ。
 #[test]
@@ -1852,79 +1810,65 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
     assert_ne!(before, fp(&s));
 }
 
-/// 導入語としての `LATERAL` だけの本文は、無関係な表 `lateral`・`Lateral`・`LATERAL` の作成・変更・削除で指紋が変わらない
-/// （導入語は relation ではない。FROM 句のパーサと同じ条件で判定する）。
+/// 構造検証が LATERAL の保留を返す通常ビュー本文は、依存先を確定できない（列の束縛が要る）ため、閉包は固定のエラー
+/// （`CatalogError::Invalid(HELD_CURSOR_LATERAL_DEFINITION_MESSAGE)`。`CorruptSchema` とは区別する）で拒否する。
+/// ビューを根にしても、matview の下にあっても同じ。受け皿は #3641。外側の `LIMIT` なし・内側の表の欠落でも同じ入口で拒否する
+/// （カタログは読まない）。途中で切れた本文は構造検証が読めず `CorruptSchema`（別の入口）。
+// intentional: docs/design/sql-cursor-with-hold.md
+// tracked: #3641
 #[test]
-fn held_cursor_closure_ignores_unrelated_tables_named_like_the_lateral_keyword() {
-    let (_g, s) = open("priv-held-lateral-intro");
-    mk_table(&s, "t1");
-    mk_table(&s, "t2");
-    put_view(&s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
-    let before = held(&s, &["r"]).expect("before");
-    assert!(!before
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("lateral")));
-    for n in ["lateral", "Lateral", "LATERAL"] {
-        mk_table(&s, n);
-        assert_eq!(before, held(&s, &["r"]).expect("created"), "{n}");
-        s.alter_table_add_column(n, ColumnDef::new("zz", ColumnType::Text, true))
-            .expect("alter");
-        assert_eq!(before, held(&s, &["r"]).expect("altered"), "{n}");
-        remove_table_entry(&s, n);
-        assert_eq!(before, held(&s, &["r"]).expect("removed"), "{n}");
-    }
-}
-
-/// 実表 `lateral`・`Lateral`（relation 名の位置で、導入語の条件を満たさない）を読む LATERAL 本文は、元の綴りのまま
-/// 依存先に入り、その表の変更で指紋が変わる。
-#[test]
-fn held_cursor_closure_follows_tables_named_like_the_lateral_keyword() {
-    for table in ["lateral", "Lateral"] {
-        let (_g, s) = open(&format!("priv-held-lateral-table-{table}"));
-        mk_table(&s, "t1");
-        mk_table(&s, "t2");
-        mk_table(&s, table);
-        let body = format!(
-            "SELECT d.a AS da, l.a AS la, t.b AS tb FROM t1 d, {table} l, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t LIMIT 100"
+fn held_cursor_closure_rejects_lateral_deferred_bodies_with_a_fixed_error() {
+    type Setup = fn(&Storage);
+    let cases: Vec<(&str, Setup)> = vec![
+        ("view", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+        }),
+        ("view without an outer LIMIT", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", LATERAL_BODY);
+        }),
+        ("view whose inner table is gone", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "r", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            remove_table_entry(s, "t2");
+        }),
+        ("behind a matview", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "v", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            mk_matview(s, "r", &["v"]);
+        }),
+        ("behind a view", |s| {
+            mk_table(s, "t1");
+            mk_table(s, "t2");
+            put_view(s, "v", "t1", &format!("{LATERAL_BODY} LIMIT 100"));
+            put_view(s, "r", "v", "SELECT a FROM v");
+        }),
+    ];
+    for (label, setup) in cases {
+        let (_g, s) = open(&format!("priv-held-lateral-{}", label.replace(' ', "-")));
+        setup(&s);
+        let r = held(&s, &["r"]);
+        assert!(
+            matches!(&r, Err(CatalogError::Invalid(m)) if m == HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+            "{label}: {r:?}"
         );
-        put_view(&s, "r", "t1", &body);
-        let before = held(&s, &["r"]).expect("closure");
-        for n in ["r", "t1", "t2", table] {
-            assert!(
-                before.iter().any(|(k, _)| k == n),
-                "{n} missing: {before:?}"
-            );
-        }
-        s.alter_table_add_column(table, ColumnDef::new("zz", ColumnType::Text, true))
-            .expect("alter");
-        assert_ne!(before, held(&s, &["r"]).expect("after"), "{table}");
+        // portal の閉包（#1967）は変わらず、LATERAL の本文を保持するだけで通る。
+        assert!(portal(&s, &["r"]).is_ok(), "{label}: portal");
     }
 }
 
-/// ビュー `lateral` が自身（または `Lateral` を介して互い）を実表名の位置で読む LATERAL 本文は、循環として拒否される。
+/// 固定エラーの wire_code への写し（`table_lookup_error` と同じ前例）は 0A000 で、文言に識別子・本文を含めない。
 #[test]
-fn held_cursor_closure_treats_views_named_like_the_lateral_keyword_as_cycles() {
-    let body = |t: &str| {
-        format!(
-            "SELECT d.a AS da, l.a AS la, t.b AS tb FROM t1 d, {t} l, LATERAL (SELECT b FROM t2 x WHERE x.b = d.b ORDER BY b LIMIT 2) t LIMIT 100"
-        )
-    };
-    let (_g, s) = open("priv-held-lateral-self");
-    mk_table(&s, "t1");
-    mk_table(&s, "t2");
-    put_view(&s, "lateral", "t1", &body("lateral"));
-    // 実カタログの解決（`Resolved` の分類）が自己参照を拒否するため、循環の検出より先に `CorruptSchema` になる。
-    assert!(matches!(
-        held(&s, &["lateral"]),
-        Err(CatalogError::CorruptSchema(_))
-    ));
-    let (_g2, s2) = open("priv-held-lateral-mutual");
-    mk_table(&s2, "t1");
-    mk_table(&s2, "t2");
-    put_view(&s2, "lateral", "t1", &body("Lateral"));
-    put_view(&s2, "Lateral", "t1", &body("lateral"));
-    assert!(matches!(
-        held(&s2, &["lateral"]),
-        Err(CatalogError::CorruptSchema(_))
-    ));
+fn held_cursor_lateral_error_maps_to_feature_not_supported() {
+    let e = crate::catalog::table_lookup_error(held_cursor_unsupported_lateral_definition());
+    assert_eq!(e.wire_code(), "0A000");
+    assert!(
+        matches!(&e, crate::sql::allowlist::SqlSurfaceError::FeatureNotSupported { detail } if detail == HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+        "{e:?}"
+    );
 }

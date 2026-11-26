@@ -21036,15 +21036,13 @@ fn split_matview_data_clause(tokens: &[Token]) -> (&[Token], bool) {
 
 /// 保存済みの通常ビュー本文を作成時と同じ構造検証（`CREATE VIEW` と同じ許可形状・LATERAL の保留）へ通し、
 /// 本文が直接読む relation（重複なし・名前順）を返す（Issue #3574。`catalog::privilege` の `HeldCursor` の閉包が
-/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。構造検証が LATERAL の保留を返す本文は、
-/// 作成時の保存前の再検証（`catalog::create_view`）と同じく `lookup`（閉包の読み取り源越しの実カタログ照会）で
-/// `ViewBodyCheck::Resolved` の分類に通し、その `relations` を返す（字句走査も FROM 項の自前の解析も使わない）。
-/// 解決できない本文は `Err`（呼び出し側は破損として拒否する。宣言時は必ず解決できているため、解決不能は定義の変更で
-/// カーソルの失効になる）。別名・列数などの意味の妥当性は見ない（空の別名で呼ぶ）。
+/// 依存先の列挙に使う。素の字句走査はビューの別名を参照先と取り違えるため使わない）。構造検証が LATERAL の保留
+/// （`ViewBodyKind::LateralDeferred`）を返す本文は、依存先の確定に列の束縛（カタログ）が要るため確定できず `Ok(None)`
+/// （呼び出し側は固定のエラーで拒否する。Issue #3641）。カタログは引かない。別名・列数などの意味の妥当性は見ず
+/// （空の別名で呼ぶ）、読めない・許可形状外の本文は `Err`（呼び出し側は `CorruptSchema` にする）。
 pub(crate) fn stored_view_body_relations(
     tokens: &[Token],
-    lookup: &impl TableLookup,
-) -> Result<Vec<String>, SqlSurfaceError> {
+) -> Result<Option<Vec<String>>, SqlSurfaceError> {
     let mut relations = match classify_view_body_opts(
         tokens,
         &StructuralOnlyLookup,
@@ -21053,21 +21051,11 @@ pub(crate) fn stored_view_body_relations(
     )? {
         ViewBodyKind::Simple(body) => vec![body.table_name],
         ViewBodyKind::Buffered { relations, .. } => relations,
-        ViewBodyKind::LateralDeferred { .. } => {
-            match classify_view_body_opts(tokens, lookup, ViewBodyCheck::Resolved, true)? {
-                ViewBodyKind::Simple(body) => vec![body.table_name],
-                ViewBodyKind::Buffered { relations, .. } => relations,
-                ViewBodyKind::LateralDeferred { .. } => {
-                    return Err(SqlSurfaceError::unsupported(
-                        "view body form is not supported",
-                    ))
-                }
-            }
-        }
+        ViewBodyKind::LateralDeferred { .. } => return Ok(None),
     };
     relations.sort();
     relations.dedup();
-    Ok(relations)
+    Ok(Some(relations))
 }
 
 /// 保存済み matview 本文を作成時と同じ構造検証（`CREATE MATERIALIZED VIEW` の許可形状。LATERAL は受理しない）へ通し、

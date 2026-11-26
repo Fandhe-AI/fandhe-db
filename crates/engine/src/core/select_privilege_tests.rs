@@ -1079,7 +1079,6 @@ fn held_cursor_identity_accepts_every_form_the_creation_path_accepts() {
         ("CREATE VIEW w_two (x, y) AS SELECT n, embedding FROM ca", "w_two", true),
         ("CREATE MATERIALIZED VIEW m_two (x) AS SELECT n, embedding FROM ca", "m_two", true),
         ("CREATE MATERIALIZED VIEW m_star AS SELECT * FROM ca", "m_star", true),
-        ("CREATE VIEW w_lat AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100", "w_lat", true),
         ("CREATE VIEW w_chk AS SELECT n FROM ca WHERE n = 1 WITH CHECK OPTION", "w_chk", true),
         ("CREATE OR REPLACE VIEW w_chk AS SELECT n FROM ca WHERE n = 2 WITH LOCAL CHECK OPTION", "w_chk", true),
     ];
@@ -1261,333 +1260,79 @@ fn lateral_views_do_not_depend_on_an_unrelated_table_named_lateral() {
     );
 }
 
-/// 識別子は大文字小文字を保って保存・照合される（`"lateral"`・`"Lateral"`・`"LATERAL"` は別の表）。LATERAL の本文で
-/// 実表名の位置にある `"Lateral"` は、導入語の除外に巻き込まれず、閉包の依存先に届く（Issue #3574）。
-#[test]
-fn held_cursor_identity_follows_a_table_named_like_the_lateral_keyword_in_lateral_bodies() {
-    let f = fx("selpriv-held-lateral-spelling");
-    for t in ["lateral", "Lateral", "LATERAL"] {
-        f.admin_run(&format!(
-            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
-        ));
-    }
-    f.admin_run(
-        "CREATE VIEW v_mix AS SELECT d.id AS did, l.n AS ln, t.n AS tn FROM ca d, \"Lateral\" l, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100",
-    );
-    let keys = internal_keys_named(&f, "v_mix");
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    let rt = {
-        use redb::ReadableDatabase;
-        f.core.storage_for_test().db().begin_read().expect("read")
-    };
-    let ids = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-        .expect("closure");
-    for n in ["ca", "cb", "Lateral"] {
-        assert!(ids.iter().any(|(k, _)| k == n), "{n} missing: {ids:?}");
-    }
-    // 導入語の綴りだけで、読まれていない `lateral`・`LATERAL` は閉包に入らない。
-    for n in ["lateral", "LATERAL"] {
-        assert!(
-            !ids.iter().any(|(k, _)| k == n),
-            "{n} must not be listed: {ids:?}"
-        );
-    }
-}
-
-/// `LATERAL` の直後の語が JOIN・ON・USING・別名・`,`・`WHERE` のときは、FROM 句の抽出器と同じ条件で実表名 `lateral` と
-/// 読まれる。`JOIN LATERAL (...)` と同じ本文に置いても、その表は閉包の依存先に入り、表の変更で指紋が変わる。
-#[test]
-fn held_cursor_identity_reads_lateral_followed_by_join_words_as_a_table() {
-    let f = fx("selpriv-held-lateral-adjacent");
-    f.admin_run("CREATE TABLE \"lateral\" (n BIGINT, embedding VECTOR(2))");
-    let derived = "JOIN LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t ON true";
-    let forms = [
-        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral ON (d.n = lateral.n) {derived} LIMIT 100"),
-        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral USING (n) {derived} LIMIT 100"),
-        format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN lateral x ON (d.n = x.n) {derived} LIMIT 100"),
-        format!("SELECT d.id AS did, t.n AS tn FROM lateral JOIN ca d ON (d.n = lateral.n) {derived} LIMIT 100"),
-        "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t, lateral WHERE (d.n = lateral.n) LIMIT 100".to_string(),
-        "SELECT d.id AS did, t.n AS tn FROM ca d, lateral, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100".to_string(),
-    ];
-    let mut s = bound(f.admin, A, true);
-    let mut failures = Vec::new();
-    let mut created = Vec::new();
-    for (i, body) in forms.iter().enumerate() {
-        let name = format!("v_adj{i}");
-        let r = code(f.core.execute_sql_in_session(
-            &ctx(A),
-            &mut s,
-            &format!("CREATE VIEW {name} AS {body}"),
-        ));
-        if r == "ok" {
-            created.push(name);
-        } else {
-            failures.push(format!("{r}: {body}"));
-        }
-    }
-    assert!(failures.is_empty(), "not creatable: {failures:#?}");
-    let closure = |name: &str| {
-        use redb::ReadableDatabase;
-        let keys = internal_keys_named(&f, name);
-        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
-        let rt = f.core.storage_for_test().db().begin_read().expect("read");
-        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
-    };
-    let before: Vec<_> = created.iter().map(|n| closure(n)).collect();
-    for (n, ids) in created.iter().zip(&before) {
-        for t in ["ca", "cb", "lateral"] {
-            assert!(ids.iter().any(|(k, _)| k == t), "{n}: {t} missing: {ids:?}");
-        }
-    }
-    f.admin_run("ALTER TABLE \"lateral\" ADD COLUMN extra TEXT");
-    for (n, b) in created.iter().zip(&before) {
-        assert_ne!(*b, closure(n), "{n}: the table lateral must be tracked");
-    }
-}
-
-/// 文脈キーワードと同名の表（引用）の後ろにカンマ結合の表を持つ LATERAL 本文。字句の段階では引用が失われ、
-/// `having`・`window`・`offset`・`group` は FROM 句の終端と区別できないため、ビューとして作成できない（`42601`）。
-/// 区別できる名前（`union`・`later`）は作成でき、閉包は後ろの表まで届き、その表の変更で指紋が変わる
-/// （無関係な表の作成・変更では変わらない）。
-#[test]
-fn held_cursor_identity_reaches_tables_after_context_keyword_named_tables() {
-    let f = fx("selpriv-held-keyword-named");
-    let mut s = bound(f.admin, A, true);
-    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
-    for kw in ["having", "window", "offset", "group", "union", "later"] {
-        assert_eq!(
-            run(&format!(
-                "CREATE TABLE \"{kw}\" (n BIGINT, embedding VECTOR(2))"
-            )),
-            "ok"
-        );
-        let view = run(&format!(
-            "CREATE VIEW v_{kw} AS SELECT d.id AS did, t.n AS tn FROM ca d, \"{kw}\" k, cc, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100"
-        ));
-        if matches!(kw, "having" | "window" | "offset" | "group") {
-            assert_eq!(view, "42601", "{kw} must not be creatable");
-            continue;
-        }
-        assert_eq!(view, "ok", "{kw}");
-    }
-    let closure = |f: &Fx, name: &str| {
-        use redb::ReadableDatabase;
-        let keys = internal_keys_named(f, name);
-        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
-        let rt = f.core.storage_for_test().db().begin_read().expect("read");
-        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
-    };
-    for kw in ["union", "later"] {
-        let name = format!("v_{kw}");
-        let before = closure(&f, &name);
-        for n in ["ca", "cb", "cc", kw] {
-            assert!(
-                before.iter().any(|(k, _)| k == n),
-                "{name}: {n} missing: {before:?}"
-            );
-        }
-        // 無関係な表の作成・変更では変わらない。
-        f.admin_run("CREATE TABLE zzz_unrelated (n BIGINT, embedding VECTOR(2))");
-        f.admin_run("ALTER TABLE zzz_unrelated ADD COLUMN extra TEXT");
-        assert_eq!(before, closure(&f, &name), "{name}: unrelated table");
-        // 後ろの表の変更で変わる。
-        f.admin_run(&format!("ALTER TABLE cc ADD COLUMN extra_{kw} TEXT"));
-        assert_ne!(
-            before,
-            closure(&f, &name),
-            "{name}: the table after the keyword-named one"
-        );
-        f.admin_run("DROP TABLE zzz_unrelated");
-    }
-}
-
-/// 構造検証が LATERAL の保留を返した本文の依存先は、FROM 項の構文解析（表名・別名を消費した結果）で確定する。引用付きの
-/// 予約語名（`"join"`・`"union"`・`"distinct"` など）の表・別名・列名と LATERAL を併用した形を表で固定する: 作成できる形は、
-/// 実参照が閉包に入り（取りこぼし無し）、別名・列名は入らず（余分無し）、無関係な同名表（`lateral`・`j`・`distinct` など）の作成で
-/// 指紋が変わらない。作成できない形（字句の段階で FROM 句の終端と区別できない `"group"`・`"distinct"` の別名など）は、
-/// 実 SQL で作成拒否（`42601`／`42P01`）のままであることを固定する。
-#[test]
-fn held_cursor_identity_lists_only_real_references_in_lateral_bodies() {
-    let f = fx("selpriv-held-lateral-real-refs");
-    let mut s = bound(f.admin, A, true);
-    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
-    for t in ["join", "union", "cx"] {
-        assert_eq!(
-            run(&format!(
-                "CREATE TABLE \"{t}\" (n BIGINT, lateral BIGINT, embedding VECTOR(2))"
-            )),
-            "ok"
-        );
-    }
-    let lat = "LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t";
-    // (名前, 本文, 実参照, 入ってはならない名前, 作成できるか)
-    type Form<'a> = (&'a str, String, Vec<&'a str>, Vec<&'a str>, bool);
-    let forms: Vec<Form> = vec![
-        ("v_join_alias_lateral", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"join\" lateral, {lat} LIMIT 100"), vec!["ca", "cb", "join"], vec!["lateral", "j"], true),
-        ("v_union_tbl", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"union\" u, {lat} LIMIT 100"), vec!["ca", "cb", "union"], vec!["u", "lateral", "j"], true),
-        ("v_col_lateral", format!("SELECT d.id AS did, d.lateral AS lc, t.n AS tn FROM cx d, {lat} LIMIT 100"), vec!["cx", "cb"], vec!["lateral", "j"], true),
-        ("v_alias_col", format!("SELECT d.id AS did, d.n AS lateral, t.n AS tn FROM ca d, {lat} LIMIT 100"), vec!["ca", "cb"], vec!["lateral", "j"], true),
-        ("v_distinct_outer_alias", format!("SELECT d.id AS \"distinct\", t.n AS tn FROM ca d, {lat} LIMIT 100"), vec!["ca", "cb"], vec!["distinct", "lateral"], true),
-        ("v_group_tbl", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"group\" g, {lat} LIMIT 100"), vec![], vec![], false),
-        ("v_join_j", format!("SELECT d.id AS did, t.n AS tn FROM ca d, \"join\" j, {lat} LIMIT 100"), vec![], vec![], false),
-        ("v_distinct_derived", format!("SELECT d.id AS did, t.n AS tn FROM ca d, (SELECT n AS \"distinct\" FROM cx) s, {lat} LIMIT 100"), vec![], vec![], false),
-        ("v_distinct_derived_join", format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN (SELECT n distinct FROM cx) s ON true JOIN {lat} ON true LIMIT 100"), vec![], vec![], false),
-    ];
-    let mut created = Vec::new();
-    for (name, body, _, _, creatable) in &forms {
-        let r = run(&format!("CREATE VIEW {name} AS {body}"));
-        assert_eq!(r == "ok", *creatable, "{name}: {r}");
-        if r == "ok" {
-            created.push(name.to_string());
-        }
-    }
-    let closure = |f: &Fx, name: &str| {
-        use redb::ReadableDatabase;
-        let keys = internal_keys_named(f, name);
-        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
-        let rt = f.core.storage_for_test().db().begin_read().expect("read");
-        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
-    };
-    let before: Vec<_> = created.iter().map(|n| closure(&f, n)).collect();
-    for (n, ids) in created.iter().zip(&before) {
-        let (_, _, real, bad, _) = forms.iter().find(|x| x.0 == n).expect("form");
-        for r in real {
-            assert!(ids.iter().any(|(k, _)| k == r), "{n}: missing {r}: {ids:?}");
-        }
-        for b in bad {
-            assert!(
-                !ids.iter().any(|(k, _)| k == b),
-                "{n}: unexpected {b}: {ids:?}"
-            );
-        }
-        // 閉包は {ビュー自身} ∪ 実参照だけ。
-        assert_eq!(ids.len(), real.len() + 1, "{n}: {ids:?}");
-    }
-    // 無関係な同名表の作成・変更で指紋は変わらない。
-    for t in ["lateral", "j", "distinct", "u"] {
-        f.admin_run(&format!(
-            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
-        ));
-        f.admin_run(&format!("ALTER TABLE \"{t}\" ADD COLUMN extra TEXT"));
-    }
-    for (n, b) in created.iter().zip(&before) {
-        assert_eq!(*b, closure(&f, n), "{n}");
-    }
-    // 実参照の変更では変わる。
-    f.admin_run("ALTER TABLE cb ADD COLUMN extra_cb TEXT");
-    for (n, b) in created.iter().zip(&before) {
-        assert_ne!(*b, closure(&f, n), "{n}: cb must be tracked");
-    }
-}
-
-/// LATERAL 保留の本文の依存先は、作成時の保存前の再検証と同じ `Resolved` の分類（閉包の読み取り源越しの実カタログ照会）で
-/// 確定する。同じ文に並ぶ非相関の派生表・外側の副問い合わせなど、あらゆる relation の形で、作成できる本文は実参照が閉包に
-/// 入り、その表の変更で指紋が変わる（取りこぼし無し）。作成できない形は作成拒否のまま。
+/// 構造検証が LATERAL の保留を返すビュー（左側の列の束縛が要る相関 LATERAL・`unnest`）は、`WITH HOLD` カーソルの定義の指紋で
+/// 固定のエラー（`0A000`）になる。ビューを根にしても、matview の下でも同じで、`CorruptSchema` ではない。受け皿は #3641。
+/// 閉包はカタログ（表定義・列の一覧）を読まない（`held_cursor_definition_identity_in_txn` はルックアップを受け取らない）。
 // intentional: docs/design/sql-cursor-with-hold.md
-// 作成時の拒否（42601・0A000）は既存の仕様で、保存済みの本文に現れないことの確認として固定している。
+// tracked: #3641
 #[test]
-fn held_cursor_identity_follows_every_relation_shape_in_lateral_bodies() {
-    let f = fx("selpriv-held-lateral-shapes");
-    let mut s = bound(f.admin, A, true);
-    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
-    for t in ["cx", "cz"] {
-        assert_eq!(
-            run(&format!("CREATE TABLE {t} (n BIGINT, embedding VECTOR(2))")),
-            "ok"
-        );
-    }
-    let lat = "LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t";
-    let derived = |inner: &str| {
-        format!("SELECT d.id AS did, t.n AS tn FROM ca d, ({inner}) s, {lat} LIMIT 100")
-    };
-    type Shape<'a> = (&'a str, String, Vec<&'a str>);
-    let shapes: Vec<Shape> = vec![
-        ("in_sub", derived("SELECT n FROM cx WHERE n IN (SELECT n FROM cz)"), vec!["cx", "cz"]),
-        ("exists", derived("SELECT n FROM cx WHERE EXISTS (SELECT 1 FROM cz WHERE cz.n = cx.n)"), vec!["cx", "cz"]),
-        ("scalar_proj", derived("SELECT n, (SELECT max(n) FROM cz) AS m FROM cx"), vec!["cx", "cz"]),
-        ("scalar_where", derived("SELECT n FROM cx WHERE n = (SELECT max(n) FROM cz)"), vec!["cx", "cz"]),
-        ("agg_group", derived("SELECT n, count(*) AS c FROM cx GROUP BY n"), vec!["cx"]),
-        ("distinct", derived("SELECT DISTINCT n FROM cx"), vec!["cx"]),
-        ("union", derived("SELECT n FROM cx UNION SELECT n FROM cz"), vec!["cx", "cz"]),
-        ("intersect", derived("SELECT n FROM cx INTERSECT SELECT n FROM cz"), vec!["cx", "cz"]),
-        ("except", derived("SELECT n FROM cx EXCEPT SELECT n FROM cz"), vec!["cx", "cz"]),
-        ("derived_join", derived("SELECT cx.n FROM cx JOIN cz ON cx.n = cz.n LIMIT 5"), vec!["cx", "cz"]),
-        ("nested_derived", derived("SELECT n FROM (SELECT n FROM cx) i"), vec!["cx"]),
-        ("outer_where_sub", format!("SELECT d.id AS did, t.n AS tn FROM ca d, {lat} WHERE d.n IN (SELECT n FROM cx) LIMIT 100"), vec!["cx"]),
-        ("outer_where_exists", format!("SELECT d.id AS did, t.n AS tn FROM ca d, {lat} WHERE EXISTS (SELECT 1 FROM cx WHERE cx.n = d.n) LIMIT 100"), vec!["cx"]),
-        ("outer_proj_sub", format!("SELECT d.id AS did, (SELECT max(n) FROM cx) AS m, t.n AS tn FROM ca d, {lat} LIMIT 100"), vec!["cx"]),
-        ("outer_join_on_sub", format!("SELECT d.id AS did, t.n AS tn FROM ca d JOIN cz ON d.n = cz.n JOIN {lat} ON true WHERE cz.n IN (SELECT n FROM cx) LIMIT 100"), vec!["cx", "cz"]),
-        ("outer_order_sub", format!("SELECT d.id AS did, t.n AS tn FROM ca d, {lat} ORDER BY (SELECT max(n) FROM cx) LIMIT 100"), vec!["cx"]),
-        ("lat_inner_sub", "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n AND x.n IN (SELECT n FROM cx) ORDER BY n LIMIT 2) t LIMIT 100".to_string(), vec!["cx"]),
-        ("lat_inner_join", "SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT x.n FROM cb x JOIN cx ON x.n = cx.n WHERE x.n = d.n ORDER BY x.n LIMIT 2) t LIMIT 100".to_string(), vec!["cx"]),
-    ];
-    // 作成できる形は入れ子の派生表（FROM 項だけの形）だけ。同じ文に並ぶ非相関の派生表のサブクエリ・集計・`DISTINCT`・
-    // 集合演算・JOIN、外側の副問い合わせ、LATERAL の内側の副問い合わせは、作成時に拒否される（42601／0A000）ため、
-    // 保存済みの本文には現れない。この拒否が緩んだらこの表の期待を直して再評価する。
-    let mut created: Vec<(&str, Vec<&str>)> = Vec::new();
-    for (name, body, expected) in &shapes {
-        let r = run(&format!("CREATE VIEW v_{name} AS {body}"));
-        if *name == "nested_derived" {
-            assert_eq!(r, "ok", "{name}");
-            created.push((name, expected.clone()));
-        } else {
-            assert!(
-                matches!(r.as_str(), "42601" | "0A000"),
-                "{name} must stay rejected at creation: {r}"
-            );
-        }
-    }
-    assert_eq!(created.len(), 1);
-    let closure = |f: &Fx, name: &str| {
+fn held_cursor_identity_rejects_lateral_deferred_views_with_a_fixed_error() {
+    use crate::catalog::{ArrayElemType, ArrayType};
+    let f = fx("selpriv-held-lateral-rejected");
+    f.core
+        .storage_for_test()
+        .create_table(&TableSchema::new(
+            "da",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(2), false),
+                ColumnDef::new(
+                    "arr",
+                    ColumnType::Array(ArrayType::new(ArrayElemType::Integer, 16).expect("array")),
+                    true,
+                ),
+            ],
+        ))
+        .expect("array table");
+    f.admin_run("CREATE VIEW v_corr AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM cb x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100");
+    f.admin_run("CREATE VIEW v_unnest AS SELECT d.id AS did, u.x AS ux FROM da d, LATERAL unnest(d.arr) AS u(x) LIMIT 100");
+    f.admin_run("CREATE MATERIALIZED VIEW m_corr AS SELECT * FROM v_corr");
+    for root in ["v_corr", "v_unnest", "m_corr"] {
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
         use redb::ReadableDatabase;
-        let keys = internal_keys_named(f, &format!("v_{name}"));
-        assert_eq!(keys.len(), 1, "{name}: {keys:?}");
         let rt = f.core.storage_for_test().db().begin_read().expect("read");
-        crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
-    };
-    let before: Vec<_> = created.iter().map(|(n, _)| closure(&f, n)).collect();
-    for ((n, expected), ids) in created.iter().zip(&before) {
-        for t in ["ca", "cb"].iter().chain(expected.iter()) {
-            assert!(ids.iter().any(|(k, _)| k == t), "{n}: missing {t}: {ids:?}");
-        }
-    }
-    for t in ["cx", "cz"] {
-        let snap: Vec<_> = created.iter().map(|(n, _)| closure(&f, n)).collect();
-        f.admin_run(&format!("ALTER TABLE {t} ADD COLUMN extra_{t} TEXT"));
-        for ((n, expected), b) in created.iter().zip(&snap) {
-            if expected.contains(&t) {
-                assert_ne!(*b, closure(&f, n), "{n}: {t} must be tracked");
-            }
-        }
+        let r = crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys);
+        assert!(
+            matches!(&r, Err(crate::catalog::CatalogError::Invalid(m)) if m == crate::catalog::privilege::HELD_CURSOR_LATERAL_DEFINITION_MESSAGE),
+            "{root}: {r:?}"
+        );
+        let e = crate::catalog::table_lookup_error(r.expect_err("rejected"));
+        assert_eq!(e.wire_code(), "0A000", "{root}");
     }
 }
 
-/// LATERAL の内側が予約語名の引用表（`"group"`）を読む形は、作成でき、閉包は実カタログの解決（`Resolved` の分類）で表まで届く
-/// （FROM 句の字句判定を使わないため誤拒否しない）。その表の変更で指紋が変わる。
+/// LATERAL を含まない本文は、予約語名・`lateral` 名の表を読んでも、指紋が取れて表まで届き、その表の変更で変わる
+/// （無関係な同名表の作成・変更では変わらない）。LATERAL の保留の本文だけが固定のエラーで拒否される（上のテスト）。
 #[test]
-fn held_cursor_identity_follows_a_keyword_named_table_inside_a_lateral_body() {
-    let f = fx("selpriv-held-lateral-inner-group");
-    let mut s = bound(f.admin, A, true);
-    let mut run = |sql: &str| code(f.core.execute_sql_in_session(&ctx(A), &mut s, sql));
-    assert_eq!(
-        run("CREATE TABLE \"group\" (n BIGINT, embedding VECTOR(2))"),
-        "ok"
-    );
-    let created = run("CREATE VIEW v_ig AS SELECT d.id AS did, t.n AS tn FROM ca d, LATERAL (SELECT n FROM \"group\" x WHERE x.n = d.n ORDER BY n LIMIT 2) t LIMIT 100");
-    assert_eq!(created, "ok");
-    let closure = |f: &Fx| {
+fn held_cursor_identity_handles_keyword_named_tables_outside_lateral_bodies() {
+    let f = fx("selpriv-held-keyword-tables");
+    let names = ["group", "lateral", "distinct", "union", "join"];
+    for t in names {
+        f.admin_run(&format!(
+            "CREATE TABLE \"{t}\" (n BIGINT, embedding VECTOR(2))"
+        ));
+        f.admin_run(&format!("CREATE VIEW v_{t} AS SELECT n FROM \"{t}\""));
+        f.admin_run(&format!(
+            "CREATE MATERIALIZED VIEW m_{t} AS SELECT n FROM v_{t}"
+        ));
+    }
+    let closure = |root: &str| {
         use redb::ReadableDatabase;
-        let keys = internal_keys_named(f, "v_ig");
+        let keys = internal_keys_named(&f, root);
+        assert_eq!(keys.len(), 1, "{root}: {keys:?}");
         let rt = f.core.storage_for_test().db().begin_read().expect("read");
         crate::catalog::privilege::held_cursor_definition_identity_in_txn(&rt, &keys)
-            .unwrap_or_else(|e| panic!("closure: {e:?}"))
+            .unwrap_or_else(|e| panic!("{root}: {e:?}"))
     };
-    let before = closure(&f);
-    assert!(before.iter().any(|(k, _)| k == "group"), "{before:?}");
-    f.admin_run("ALTER TABLE \"group\" ADD COLUMN extra TEXT");
-    assert_ne!(before, closure(&f));
+    for t in names {
+        for root in [format!("v_{t}"), format!("m_{t}")] {
+            let before = closure(&root);
+            assert!(before.iter().any(|(k, _)| k == t), "{root}: {before:?}");
+            f.admin_run("CREATE TABLE zzz_unrelated (n BIGINT, embedding VECTOR(2))");
+            f.admin_run("DROP TABLE zzz_unrelated");
+            assert_eq!(before.len(), closure(&root).len(), "{root}");
+            f.admin_run(&format!("ALTER TABLE \"{t}\" ADD COLUMN extra_{root} TEXT"));
+            assert_ne!(before, closure(&root), "{root}");
+        }
+    }
 }

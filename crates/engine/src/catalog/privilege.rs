@@ -951,12 +951,13 @@ pub(crate) fn relation_identity_closure_in_txn<R: ReadSource>(
 /// [`IdentityScope::HeldCursor`] で閉包を取り、ビューと matview は保存済みの依存先（ビューは `base_relation`、
 /// matview は `base_relations`）と、作成時と同じ構造検証が返す本文の参照の和集合を辿って基底表まで届かせる。
 ///
-/// 契約: 閉包は「依存先の列挙に必要な検査」だけを行う。定義の復号・本文の字句解析と参照名の抽出・件数とバイトの
-/// 上限・重複の打ち切り・循環で、読めない・形が不正な定義は `Err(CorruptSchema)`、上限超過は
-/// `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。カタログには依存しない（例外: 構造検証が LATERAL の保留を返す通常ビュー本文は、
-/// 依存先を確定するため、同じ読み取り源越しの実カタログ照会で作成時と同じ `Resolved` の分類に通す。解決できない本文は
-/// `Err(CorruptSchema)` で、宣言時には必ず解決できているため定義の変更によるカーソルの失効になる）。依存先の実在・別名・列数・
-/// `CHECK OPTION`・表定義の復号可否など定義の意味の妥当性は見ない（`Missing` は材料に入れる）。見逃しが出ないのは、
+/// 契約: 閉包は「依存先の列挙に必要な検査」だけを行い、カタログに依存しない（例外なし。表定義・列の一覧を読まず、
+/// ルックアップを受け取らない）。定義の復号・本文の字句解析と参照名の抽出・件数とバイトの上限・重複の打ち切り・循環で、
+/// 読めない・形が不正な定義は `Err(CorruptSchema)`、上限超過は `Err(ViewLimitExceeded)`（呼び出し側が `54000` に写す）。
+/// 依存先の実在・別名・列数・`CHECK OPTION`・表定義の復号可否など定義の意味の妥当性は見ない（`Missing` は材料に入れる）。
+/// 構造検証が LATERAL の保留を返す通常ビュー本文は、依存先の確定に列の束縛が要るため確定できず、固定のエラー
+/// （[`held_cursor_unsupported_lateral_definition`]。`CorruptSchema` とは区別し、`table_lookup_error` で `0A000` に写る）で
+/// 拒否する（宣言を拒否する。再検査では定義の変更としてカーソルの失効になる。受け皿は Issue #3641）。見逃しが出ないのは、
 /// 材料が格納バイト列全体と版で、宣言後の変更がバイト列・版の差として現れるため。意味の妥当性は宣言時の SELECT が同じ
 /// スナップショットで確かめ、matview の下のビュー本文は DECLARE で評価されない。保存済み定義の意味的な破損の検出は
 /// 閉包の責務ではない。`ReadSource` を受けるのは、宣言時の 1 つのスナップショットで取るため。
@@ -1014,11 +1015,14 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
             if scope == IdentityScope::HeldCursor {
                 // 依存先は、実行時に辿る `base_relation` と、作成時と同じ構造検証が返した本文の参照の和集合
                 // （片方だけにしない。素の字句走査へ戻さない）。意味の妥当性は見ない（`held_cursor_definition_identity_in_txn`）。
-                let mut deps = crate::sql::allowlist::stored_view_body_relations(
-                    &tokens,
-                    &super::ViewWriteSnapshot::over(src),
-                )
-                .map_err(|_| CatalogError::CorruptSchema("invalid stored view body".to_string()))?;
+                let Some(mut deps) = crate::sql::allowlist::stored_view_body_relations(&tokens)
+                    .map_err(|_| {
+                        CatalogError::CorruptSchema("invalid stored view body".to_string())
+                    })?
+                else {
+                    // LATERAL の保留の本文は依存先を確定できない（Issue #3641）。固定のエラーで拒否する。
+                    return Err(held_cursor_unsupported_lateral_definition());
+                };
                 deps.push(def.base_relation.clone());
                 deps.sort();
                 deps.dedup();
@@ -1059,6 +1063,17 @@ fn relation_identity_closure_scoped_in_txn<R: ReadSource>(
         ));
     }
     Ok(out)
+}
+
+/// `WITH HOLD` カーソルの定義の指紋が、LATERAL の保留の本文（左側の列の束縛が要る相関 LATERAL・`unnest`）を依存先に
+/// 持つときの固定文言（Issue #3641。識別子・本文を含めない）。
+pub(crate) const HELD_CURSOR_LATERAL_DEFINITION_MESSAGE: &str =
+    "a view with a LATERAL subquery is not supported by a WITH HOLD cursor yet";
+
+/// [`HELD_CURSOR_LATERAL_DEFINITION_MESSAGE`] を載せた拒否エラー（[`CatalogError::Invalid`]。`CorruptSchema` と区別する）。
+/// `catalog::table_lookup_error` が `0A000` に写す。
+pub(crate) fn held_cursor_unsupported_lateral_definition() -> CatalogError {
+    CatalogError::Invalid(HELD_CURSOR_LATERAL_DEFINITION_MESSAGE.to_string())
 }
 
 /// 辺（定義を持つ relation → その依存先）に循環があるか。残りの依存数と逆向きの辺を持つ Kahn の方式で、
