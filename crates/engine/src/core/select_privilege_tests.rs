@@ -1368,7 +1368,7 @@ fn held_cursor_identity_follows_tables_read_only_inside_an_aggregate_filter() {
 }
 
 /// 意味を変えない書き直しの経路（権限の付与・剥奪・所有者・RLS・索引・実体の `REFRESH`〔`WITH NO DATA` を含む〕）では、
-/// 定義の指紋は変わらない。権限・所有者・RLS・索引は定義の格納バイト列と別の表にあり、`REFRESH` は `populated`
+/// 定義の指紋は変わらない。権限・所有者・RLS と、別のカタログだけを更新する索引操作（`CREATE INDEX`・条件つき `CREATE UNIQUE INDEX`・matview の索引）は定義の格納バイト列と別の表にあり、`REFRESH` は `populated`
 /// だけを差し替えるため（`COMMENT`・`ANALYZE`・`VACUUM` はこの文法に無い）。
 #[test]
 fn held_cursor_identity_ignores_rewrites_that_keep_the_definition() {
@@ -1389,7 +1389,10 @@ fn held_cursor_identity_ignores_rewrites_that_keep_the_definition() {
         "REFRESH MATERIALIZED VIEW mv_in",
         "REFRESH MATERIALIZED VIEW mv_out",
         "CREATE INDEX ix_ca ON ca (n)",
+        "CREATE INDEX ix_part ON ca (n) WHERE n > 1",
+        "CREATE UNIQUE INDEX ux_part ON ca (n) WHERE n > 5",
         "CREATE INDEX ix_mv ON mv_in (n)",
+        "CREATE UNIQUE INDEX ux_mv ON mv_in (n)",
         "ALTER TABLE ca OWNER TO alice",
         "ALTER MATERIALIZED VIEW mv_in OWNER TO alice",
         "ALTER VIEW v_in OWNER TO alice",
@@ -1398,4 +1401,16 @@ fn held_cursor_identity_ignores_rewrites_that_keep_the_definition() {
         f.admin_run(sql);
         assert_eq!(before, held_identity(&f, "mv_out"), "changed after: {sql}");
     }
+}
+
+/// 条件の無い `CREATE UNIQUE INDEX` は表の定義（`CATALOG_TABLE`）を更新して版を進めるため、指紋が変わる
+/// （意図どおり。表の定義の変更として失効にする）。条件つき・非 UNIQUE の索引は変えない
+/// （`held_cursor_identity_ignores_rewrites_that_keep_the_definition`）。
+#[test]
+fn held_cursor_identity_follows_an_unconditional_unique_index() {
+    let f = fx("selpriv-held-unique-index");
+    f.admin_run("CREATE VIEW v_in AS SELECT n FROM ca");
+    let before = held_identity(&f, "v_in");
+    f.admin_run("CREATE UNIQUE INDEX ux_ca ON ca (n)");
+    assert_ne!(before, held_identity(&f, "v_in"));
 }

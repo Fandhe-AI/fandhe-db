@@ -251,7 +251,7 @@ SQLSTATE、後の Tx の `ROLLBACK` の後の持ち越しカーソルの位置�
       を書き換える索引・制約の DDL・改名に伴う依存ビュー本文の書き換え）のたびに新しい値を保存する。同一内容の置換でも
       進める（単純で fail-closed）。`DROP` で行を消す。改名・`SET SCHEMA` は旧キーの行を消して新キーで払い出す
     - 進めないもの: 行の書き込み（`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`MERGE`・id 省略の採番）、matview の `REFRESH`
-      （`REFRESH`・実体の書き込み・`WITH NO DATA` は定義の格納バイト列の `populated` のバイトだけを差し替え、再符号化しない。旧形式の列定義〔NOT NULL の VECTOR 列の旧フラグ〕を持つ matview でも指紋は変わらない）。権限の付与・剥奪・所有者・RLS・索引は定義の格納バイト列と別の表にあり、指紋を変えない
+      （`REFRESH`・実体の書き込み・`WITH NO DATA` は定義の格納バイト列の `populated` のバイトだけを差し替え、再符号化しない。旧形式の列定義〔NOT NULL の VECTOR 列の旧フラグ〕を持つ matview でも指紋は変わらない）。権限の付与・剥奪・所有者・RLS と、別のカタログだけを更新する索引操作（`CREATE INDEX`・条件つき `CREATE UNIQUE INDEX`・matview の索引）は定義の格納バイト列と別の表にあり、指紋を変えない。条件の無い `CREATE UNIQUE INDEX` は表の定義（`CATALOG_TABLE`）を更新して版を進めるため、指紋が変わる（表の定義の変更として失効にする）
       （行の内容の変化であり定義の変化ではない）、他テナントの書き込み。他テナントの SCHEMA の DDL は別のキーなので、自テナントの
       relation の値は変わらない
     - 兼用: #3340 はこの版を作成ごとの識別子として兼用してよい（第 2 のカウンタを作らない）。最終的な可否は #3340 の実装で確定する

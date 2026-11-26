@@ -21072,28 +21072,18 @@ fn stored_body_relations(
     Ok(Some(relations))
 }
 
-/// 集計項目の `FILTER (WHERE ...)` 述語（集合演算の集計枝を含む）の副問い合わせが読む relation を `out` へ集める。
-/// 構造検証の `check_body_aggregate` は主表と外側の `WHERE` だけを辿るが、実行時（`sql::subquery::
-/// resolve_aggregate_item_filters`）は `FILTER` 内の副問い合わせの表も読む。
+/// 集計項目の `FILTER (WHERE ...)` 述語の副問い合わせが読む relation を `out` へ集める。構造検証の
+/// `check_body_aggregate` は主表と外側の `WHERE` だけを辿るが、実行時（`sql::subquery::
+/// resolve_aggregate_item_filters`）は `FILTER` 内の副問い合わせの表も読む。作成時に `FILTER` 内の副問い合わせを
+/// 受理するのは単独の集計形（`Statement::Aggregate`）だけで、集合演算の集計枝は `subquery_ctx` を持たず
+/// `42601` で拒否される（実 SQL で確認済み）ため、集合演算の枝は辿らない。
 fn collect_aggregate_filter_relations(
     stmt: &Statement,
     out: &mut Vec<String>,
 ) -> Result<(), SqlSurfaceError> {
     match stmt {
         Statement::Aggregate(v) => aggregate_filter_relations(v, out),
-        Statement::SetOperation(v) => set_tree_filter_relations(&v.tree, out),
         _ => Ok(()),
-    }
-}
-
-fn set_tree_filter_relations(tree: &SetTree, out: &mut Vec<String>) -> Result<(), SqlSurfaceError> {
-    match tree {
-        SetTree::AggregateBranch(agg) => aggregate_filter_relations(&agg.0, out),
-        SetTree::Op { left, right, .. } => {
-            set_tree_filter_relations(left, out)?;
-            set_tree_filter_relations(right, out)
-        }
-        SetTree::Branch(_) | SetTree::LimitedBranch(_) | SetTree::ConstBranch(_) => Ok(()),
     }
 }
 

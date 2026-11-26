@@ -531,9 +531,12 @@ pub(crate) fn load_def_in_txn(
 
 /// 定義の `populated` だけを書き戻す（`REFRESH`・実体の書き込み・`WITH NO DATA` の各経路が呼ぶ）。
 /// 格納済みのバイト列の `populated` のバイト（先頭が `[版, populated, ...]` の固定位置）だけを差し替え、
-/// 定義の復号・再符号化はしない。再符号化すると、旧形式の列定義（例: VECTOR 列の旧フラグ）が新形式へ
+/// 再符号化した結果は書かない。再符号化すると、旧形式の列定義（例: VECTOR 列の旧フラグ）が新形式へ
 /// 書き換わり、意味の変わらない `REFRESH` で `WITH HOLD` カーソルの定義の指紋（Issue #3581）が変わってしまう。
-/// 定義が無い・版が不明・短すぎる値は fail-closed で `Err`（呼び出し元は事前に定義を復号済み）。
+/// 一方で従来の再符号化が暗黙に掛けていた検査（[`validate_def_shape`]・列定義のスキーマ検証・上限）は、
+/// 復号した定義を [`encode_materialized_view_def`] へ通して同じ関数で掛け直す（2 重管理にしない。結果のバイト列は捨てる）。
+/// 不正な保存済み定義は `Err` となり、呼び出し元の Tx が破棄されて実体の削除などは確定しない。
+/// 定義が無い・版が不明・短すぎる値も fail-closed で `Err`。
 fn store_populated_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -547,6 +550,7 @@ fn store_populated_in_txn(
     if bytes.first() != Some(&DEF_FORMAT_VERSION) {
         return Err(corrupt("unknown materialized view definition version"));
     }
+    encode_materialized_view_def(&decode_materialized_view_def(name, &bytes)?)?;
     match bytes.get_mut(1) {
         Some(flag) => *flag = u8::from(populated),
         None => return Err(corrupt("truncated materialized view definition")),
