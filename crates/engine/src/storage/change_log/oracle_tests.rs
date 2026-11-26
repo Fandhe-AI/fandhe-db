@@ -803,7 +803,8 @@ fn run_scenario_with(
     setup: &[&str],
     steps: &[String],
 ) -> (Option<(String, &'static str)>, Option<ChangeRecord>) {
-    // 準備（表の作成・行の投入）は上限を緩めて行い、同じファイルを上限つきで開き直して手順を流す。
+    // 準備（表の作成・行の投入）は `payload_cap_fixture` の上限（ペイロード 8 KiB・要素数は既定）のまま行い、
+    // 同じファイルを `max_payload`・`max_elements` の上限つきで開き直して手順を流す（引数の上限が効くのは開き直した後だけ）。
     let (core, mut session, guard) = payload_cap_fixture(label);
     seed_small(&core, &mut session, seed_rows);
     for sql in setup {
@@ -1043,6 +1044,31 @@ fn keys_record_is_chosen_one_byte_below_the_encoded_full_record() {
         "oracle-enc-full-below",
         elems,
         full_enc - 1,
+        0,
+        &setup_refs,
+        &steps,
+    );
+    assert_eq!(failure, None);
+    assert!(!is_full_record(&rec.expect("record"), "nk"));
+}
+
+/// 軟らかい打ち切り（`build_body` の経路）: Keys 記録（更新した 1 行）が収まり、全行記録（行の多い表）は Keys 記録より
+/// 大きい表では、全行記録の試行が採られないと分かった時点で打ち切られ、Keys 記録が選ばれる。記録の再生は一致する。
+/// 打ち切りの条件を緩める（バイトまたは行数のどちらかで打ち切る）と、`keys_record_is_chosen_one_byte_below_the_encoded_full_record`
+/// の「要素数の少ない全行記録が選ばれる」側が落ちる（要素数で全行記録が採られる場面を打ち切ってしまうため）。
+#[test]
+fn full_record_trial_is_cut_off_and_the_keys_record_is_chosen() {
+    let long = "z".repeat(100);
+    let values: Vec<String> = (0..40).map(|i| format!("({i}, '{long}')")).collect();
+    let setup = [
+        "CREATE TABLE nk (id BIGINT, body TEXT)".to_string(),
+        format!("INSERT INTO nk (id, body) VALUES {}", values.join(", ")),
+    ];
+    let setup_refs: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let steps = drop_rollback_steps("nk", &["UPDATE nk SET body = 'u' WHERE id = 0"]);
+    let (failure, rec) = run_scenario(
+        "oracle-soft-cap",
+        super::CaptureLimits::default().max_record_elements,
         0,
         &setup_refs,
         &steps,

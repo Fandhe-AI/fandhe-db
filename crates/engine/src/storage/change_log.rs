@@ -1219,10 +1219,7 @@ impl CaptureSession {
                 ReadMode::KeysSince(keys, &self.base),
                 &mut meter,
             )?;
-            elements = elements
-                .saturating_add(1)
-                .saturating_add(img.upserts.len())
-                .saturating_add(img.removes.len());
+            elements = elements.saturating_add(keys_elems(&img));
             let change = into_change(name, img)?;
             payload = payload.saturating_add(table_change_len(&change));
             changes.insert(name, change);
@@ -1244,11 +1241,7 @@ impl CaptureSession {
                 &mut keys_meter,
             )? {
                 Some(img) => {
-                    let elems = img
-                        .upserts
-                        .len()
-                        .saturating_add(img.removes.len())
-                        .saturating_add(1);
+                    let elems = keys_elems(&img);
                     let change = into_change(name, img)?;
                     let enc = table_change_len(&change);
                     (elems <= left_elems && enc <= left_bytes)
