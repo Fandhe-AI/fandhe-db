@@ -7,6 +7,7 @@
 //! （SEQUENCE・matview を道連れにした DROP、同名の再作成、INSERT トリガのある表）は固定文言の `0A000` のまま。
 
 use engine::core::EngineCore;
+use engine::embedding::HashingEmbedder;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -15,6 +16,7 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::legacy_table::LegacyExec;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -763,4 +765,260 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     for tenant in ["alice", "bob", "carol"] {
         assert_eq!(read_rows(&core, tenant, "SELECT id FROM t"), Ok(2));
     }
+}
+
+/// DROP 済みの Tx の `INSERT ... SELECT` も、`INSERT ... VALUES` と同じトリガ判定（`check_post_ddl_triggers`）を受ける。
+/// INSERT トリガのある表、`ON CONFLICT DO UPDATE` 付きで UPDATE トリガだけがある表は `0A000`（書き込みの前に拒否し、
+/// 痕跡を残さない）。トリガの無い表は受理し、DDL を積まない Tx と結果が一致する。
+#[test]
+// tracked: #3533
+fn insert_select_after_drop_follows_the_trigger_rule() {
+    let (core, _guard) = new_core("sql3549-insel-trigger");
+    seed(&core);
+    setup(
+        &core,
+        "alice",
+        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    );
+    setup(&core, "alice", "CREATE SCHEMA s");
+    for table in ["ti", "tu", "tn"] {
+        setup(
+            &core,
+            "alice",
+            &format!("CREATE TABLE s.{table} (id BIGINT PRIMARY KEY, body TEXT)"),
+        );
+    }
+    setup(
+        &core,
+        "alice",
+        "CREATE TRIGGER tg_ti BEFORE INSERT ON s.ti FOR EACH ROW EXECUTE FUNCTION trg()",
+    );
+    setup(
+        &core,
+        "alice",
+        "CREATE TRIGGER tg_tu BEFORE UPDATE ON s.tu FOR EACH ROW EXECUTE FUNCTION trg()",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    let cases = [
+        // (SQL, 期待)
+        (
+            "INSERT INTO s.ti (id, body) SELECT id, body FROM u",
+            "0A000",
+        ),
+        (
+            "INSERT INTO s.tu (id, body) SELECT id, body FROM u \
+             ON CONFLICT (id) DO UPDATE SET body = 'z'",
+            "0A000",
+        ),
+    ];
+    for (sql, want) in cases {
+        begin(&core, "alice", &mut session, &mut txn);
+        tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
+        assert_eq!(
+            tx_code(&core, "alice", &mut session, &mut txn, sql),
+            want,
+            "{sql}"
+        );
+        tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    // 拒否した文は何も書かない。
+    for table in ["ti", "tu"] {
+        assert_eq!(
+            read_rows(&core, "alice", &format!("SELECT id FROM s.{table}")),
+            Ok(0)
+        );
+    }
+    // トリガの無い表は受理され、DDL を積まない Tx と結果が一致する。
+    let sql = "INSERT INTO s.tn (id, body) SELECT id, body FROM u";
+    begin(&core, "alice", &mut session, &mut txn);
+    let plain = format!("{:?}", tx_ok(&core, "alice", &mut session, &mut txn, sql));
+    let plain_rows = tx_rows(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "SELECT id FROM s.tn",
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
+    let dropped = format!("{:?}", tx_ok(&core, "alice", &mut session, &mut txn, sql));
+    let dropped_rows = tx_rows(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "SELECT id FROM s.tn",
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(plain, dropped);
+    assert_eq!(plain_rows, 2);
+    assert_eq!(plain_rows, dropped_rows);
+}
+
+/// `INSERT ... SELECT` の結果の挿入行数。
+fn insert_rows(o: SqlOutcome) -> u64 {
+    match o {
+        SqlOutcome::Insert(i) => i.rows_affected,
+        other => panic!("expected Insert, got {other:?}"),
+    }
+}
+
+/// DROP 済みの Tx の `INSERT ... SELECT` は、消えた表・ビューを読むと DDL を積まない Tx の DROP 後と同じ `42P01` になる
+/// （書き込みの前に拒否し、挿入先に痕跡を残さない）。残っている表からの `INSERT ... SELECT` は受理する。
+#[test]
+fn insert_select_after_drop_reads_dropped_relations_as_missing() {
+    let (core, _guard) = new_core("sql3549-insel-missing");
+    seed(&core);
+    setup(&core, "alice", "CREATE VIEW vt AS SELECT id, body FROM t");
+    setup(
+        &core,
+        "alice",
+        "CREATE TABLE src (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    // 消した表からの読み取り。
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE src");
+    assert_eq!(
+        tx_code(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "INSERT INTO u (id, body) SELECT id, body FROM src"
+        ),
+        "42P01"
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // CASCADE で消えたビューの読み取り。
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "DROP TABLE t CASCADE",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "INSERT INTO u (id, body) SELECT id, body FROM vt"
+        ),
+        "42P01"
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // 消えていない表からの INSERT ... SELECT は受理され、挿入先の他テナント分は変わらない。
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE src");
+    tx_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE w (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    assert_eq!(
+        insert_rows(tx_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "INSERT INTO w (id, body) SELECT id, body FROM u"
+        )),
+        2
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(2));
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM w"), Err("42P01"));
+    for tenant in ["bob", "carol"] {
+        assert_eq!(read_rows(&core, tenant, "SELECT id FROM u"), Ok(2));
+    }
+}
+
+/// `DROP INDEX` の後の `ON CONFLICT ON CONSTRAINT`: 主キーの制約名は受理し、消した一意索引の名前は
+/// 制約ではないため `42704`（DDL を積まない Tx と同じ）。
+#[test]
+fn on_conflict_on_constraint_after_drop_index() {
+    let (core, _guard) = new_core("sql3549-onconstraint");
+    seed(&core);
+    setup(&core, "alice", "CREATE UNIQUE INDEX u_body ON u (body, id)");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(&core, "alice", &mut session, &mut txn, "DROP INDEX u_body");
+    assert_eq!(
+        insert_rows(tx_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "INSERT INTO u (id, body) SELECT id, body FROM t ON CONFLICT ON CONSTRAINT u_pkey DO NOTHING"
+        )),
+        0
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "INSERT INTO u (id, body) SELECT id, body FROM t ON CONFLICT ON CONSTRAINT u_body DO NOTHING"
+        ),
+        "42704"
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// DROP 済みの Tx のファイル形 `INSERT`（別の表 `f` へ）は、DDL を積まない Tx と同じ結果で受理され、ROLLBACK で残らない。
+#[test]
+fn file_form_insert_after_drop_matches_a_non_ddl_txn() {
+    let run = |label: &str, drop_first: bool| -> Vec<String> {
+        let path = unique_db_path(label);
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path).expect("open storage");
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_embedder(Box::new(HashingEmbedder::new(3).expect("valid dim")));
+        let mut session = ddl_session();
+        for sql in [
+            "CREATE TABLE f (embedding VECTOR(3), path TEXT, body TEXT)",
+            "CREATE TABLE gone (k BIGINT PRIMARY KEY)",
+        ] {
+            core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, sql)
+                .expect("setup");
+        }
+        let mut txn = core.new_session_transaction();
+        begin(&core, "alice", &mut session, &mut txn);
+        if drop_first {
+            tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE gone");
+        }
+        let mut sigs = Vec::new();
+        for sql in [
+            "INSERT INTO f (path, body) VALUES ('a.txt', 'hello') USING OPERATION_ID 'fd-1'",
+            "INSERT INTO f (path, body) VALUES ('a.txt', 'bye') USING OPERATION_ID 'fd-2'",
+            "SELECT id FROM f",
+            "ROLLBACK",
+        ] {
+            let r = tx(&core, "alice", &mut session, &mut txn, sql);
+            sigs.push(match r {
+                Ok(SqlOutcome::Query(q)) => format!("rows:{}", q.rows.len()),
+                Ok(other) => format!(
+                    "ok:{}",
+                    format!("{other:?}").chars().take(12).collect::<String>()
+                ),
+                Err(e) => format!("err:{}", e.wire_code()),
+            });
+        }
+        assert_eq!(read_rows(&core, "alice", "SELECT id FROM f"), Ok(0));
+        sigs
+    };
+    let plain = run("sql3549-file-plain", false);
+    let dropped = run("sql3549-file-dropped", true);
+    assert_eq!(plain, dropped);
+    assert!(plain[2].starts_with("rows:"), "{plain:?}");
 }
