@@ -5,7 +5,7 @@
 //! 場合（定義のバイト列が宣言時と一致する ABA）も検知できるよう、定義を書き換える DDL のたびに進む
 //! 単調な版を relation のキー（裸の名前、または `#<schema_id>.<name>`）ごとに保持する。
 //! 書き込みは `catalog.rs`・`catalog/materialized.rs` の DDL 経路が同じ write txn の中で呼ぶ
-//! （`ROLLBACK`・savepoint で一緒に巻き戻る）。読み取りは将来 #3340 の再検査が呼ぶ。
+//! （`ROLLBACK`・savepoint で一緒に巻き戻る）。読み取りは `sql::cursor_recheck`（Issue #3573）の再検査が指紋経由で呼ぶ（held 登録簿への結線は #3340）。
 //!
 //! 不変条件: 行の書き込み（`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`MERGE`・採番）と matview の
 //! `REFRESH` では進めない（行の内容の変化であり定義の変化ではないため）。払い出しは全体で 1 つの

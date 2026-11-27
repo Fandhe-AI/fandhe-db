@@ -178,6 +178,7 @@ pub(crate) mod correlation;
 pub(crate) mod ctas;
 pub(crate) mod cte;
 pub mod cursor;
+pub(crate) mod cursor_recheck;
 pub(crate) mod datetime_fn;
 pub mod ddl;
 pub(crate) mod ddl_column_type;

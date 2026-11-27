@@ -5732,7 +5732,7 @@ const MAX_VIEW_ALIAS_BYTES: usize = 4 + MAX_COLUMN_COUNT * (4 + MAX_IDENTIFIER_L
 /// UTF-8 を続ける。Issue #1659）。[`encode_enum_type_def`] と同じく untrusted
 /// クライアント入力の直接デコード対象ではなく、格納済みカタログ値のデコード
 /// （破損は `CorruptSchema`）。
-fn encode_view_def(def: &ViewDef) -> Result<Vec<u8>> {
+pub(crate) fn encode_view_def(def: &ViewDef) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     // バージョン（別名なしは従来の v1 と同一バイト列を保つ）。
     // CHECK OPTION あり（Issue #1673）は v3（別名 0 件を許し、末尾に 1 バイト）。

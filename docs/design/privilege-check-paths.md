@@ -117,6 +117,7 @@ SQL 表層のディスパッチは `EngineCore::execute_parsed_statement`（自�
 | ---- | ------------ | ---- |
 | 簡易クエリ（`execute_sql_in_session`・`execute_sql_in_txn`）・PL/pgSQL の埋め込み SQL | 構文解析・名前解決の成功直後、実行より前 | `core.rs` の `parse_tokens_gated` |
 | `DECLARE` | DECLARE の時点（FETCH／CLOSE は再検査しない。[sql-cursor.md](sql-cursor.md) §1） | 同上（`ParsedSql::Cursor`） |
+| 持ち越したカーソル（`WITH HOLD`）の再検査（未結線。#3340 が `FETCH`／`MOVE`／Describe へ繋ぐ） | 操作ごとに、入口で開いた 1 つの読み取り源で、定義・切替先ロール・権限・可視性を順に照合する（[sql-cursor-with-hold.md](sql-cursor-with-hold.md) D4） | `sql/cursor_recheck.rs`（権限の段は `read.rs` の `recheck_recorded_in_txn` から `evaluate_in_txn` へ渡す。Issue #3573） |
 | `EXPLAIN` | 計画を作る前に、対象の文と同じ検査 | 同上（`Statement::Explain`） |
 | 行ロック句つき SELECT | SELECT に加えて UPDATE | 同上（`ParsedSql::LockingSelect`） |
 | 拡張クエリ Parse・Bind・Describe | Parse と Describe で拒否し、Bind は束縛済みのセッションで毎回再検査する | `core/temp_route.rs` の `require_prepared_read_privileges`、wire の `needs_session_revalidation`・Bind の再検証条件 |

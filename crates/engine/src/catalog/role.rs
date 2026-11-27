@@ -521,15 +521,71 @@ pub(crate) fn get_role_by_id_in_txn<R: ReadSource>(
     id: u64,
 ) -> Result<Option<RoleDef>> {
     let mut found: Option<RoleDef> = None;
-    for def in list_roles_in_txn(src, tenant)? {
+    scan_roles(src, tenant, |def| {
         if def.id == id {
             if found.is_some() {
                 return Err(corrupt());
             }
             found = Some(def);
         }
-    }
+        Ok(())
+    })?;
     Ok(found)
+}
+
+/// 内部 ID の集合 `ids` のうち、テナントに実在するものを 1 回の走査で照合する（一覧を保持しない）。戻り値は `ids` と
+/// 同じ並びの実在フラグ。同じ ID の重複は破損（`get_role_by_id_in_txn` と同じ契約）。
+pub(crate) fn roles_exist_by_ids_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    ids: &[u64],
+) -> Result<Vec<bool>> {
+    // 照合対象が無ければロール表を開かない（無関係なロール定義の読み取りエラーでカーソルを失効させない）。
+    // テナント名の検証だけは走査時と同じく先に行う。
+    if ids.is_empty() {
+        validate_tenant(tenant)?;
+        return Ok(Vec::new());
+    }
+    let mut seen = vec![false; ids.len()];
+    scan_roles(src, tenant, |def| {
+        for (slot, id) in seen.iter_mut().zip(ids) {
+            if def.id == *id {
+                if *slot {
+                    return Err(corrupt());
+                }
+                *slot = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(seen)
+}
+
+/// テナントのロールを 1 件ずつ復号して `visit` へ渡す（一覧を保持しない。件数上限・破損の扱いは
+/// `list_roles_limited` と同じ）。
+fn scan_roles<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    mut visit: impl FnMut(RoleDef) -> Result<()>,
+) -> Result<()> {
+    validate_tenant(tenant)?;
+    let table = match src.open_table(ROLES_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for (count, entry) in table.range((tenant, "")..)?.enumerate() {
+        let (k, v) = entry?;
+        let (t, name) = k.value();
+        if t != tenant {
+            break;
+        }
+        if count >= MAX_ROLES_PER_TENANT {
+            return Err(corrupt());
+        }
+        visit(decode_role_def(name, v.value())?)?;
+    }
+    Ok(())
 }
 
 /// テナントにロールが 1 件でもあるか。表が無ければ `Ok(false)`、先頭の行が破損していれば `Err`
@@ -1051,9 +1107,35 @@ pub(crate) fn role_can_set_in_txn<R: ReadSource>(
     from_id: u64,
     target_id: u64,
 ) -> Result<bool> {
+    Ok(matches!(
+        role_set_reachability_in_txn(src, tenant, from_id, target_id)?,
+        SetReachability::Reachable
+    ))
+}
+
+/// [`role_set_reachability_in_txn`] の結果。探索上限の超過を「到達不能」と区別する（持ち越したカーソルの再検査は、
+/// 上限超過を資格の失効ではなく照合不能として扱う。Issue #3573）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetReachability {
+    /// `SET` 真のメンバーシップで到達できる（`from_id == target_id` を含む）。
+    Reachable,
+    /// 探索を尽くしても到達できない。
+    Unreachable,
+    /// 探索の上限（ロール数・辺の総数）を超えたため判定できない。
+    LimitExceeded,
+}
+
+/// [`role_can_set_in_txn`] の本体。上限超過を [`SetReachability::LimitExceeded`] として返す以外は同じ探索を共有する
+/// （`role_can_set_in_txn` は上限超過を拒否側の `false` に倒す）。
+pub(crate) fn role_set_reachability_in_txn<R: ReadSource>(
+    src: &R,
+    tenant: &str,
+    from_id: u64,
+    target_id: u64,
+) -> Result<SetReachability> {
     validate_tenant(tenant)?;
     if from_id == target_id {
-        return Ok(true);
+        return Ok(SetReachability::Reachable);
     }
     let mut visited = std::collections::HashSet::new();
     visited.insert(from_id);
@@ -1064,23 +1146,23 @@ pub(crate) fn role_can_set_in_txn<R: ReadSource>(
         for (granted, opts) in list_memberships_of_member_in_txn(src, tenant, member)? {
             scanned = scanned.saturating_add(1);
             if scanned > MAX_MEMBERSHIP_SCAN {
-                return Ok(false);
+                return Ok(SetReachability::LimitExceeded);
             }
             if !opts.set {
                 continue;
             }
             if granted == target_id {
-                return Ok(true);
+                return Ok(SetReachability::Reachable);
             }
             if visited.insert(granted) {
                 if visited.len() > MAX_ROLES_PER_TENANT {
-                    return Ok(false);
+                    return Ok(SetReachability::LimitExceeded);
                 }
                 queue.push_back(granted);
             }
         }
     }
-    Ok(false)
+    Ok(SetReachability::Unreachable)
 }
 
 /// `SET ROLE <name>` の名前解決と認可を 1 つの読み取りで行う（Issue #1963）。名前は自テナントのカタログだけで
