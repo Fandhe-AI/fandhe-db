@@ -124,8 +124,8 @@ fn session() -> SessionState {
     s
 }
 
-/// 権限ゲートの宣言用の評価点（`require_read_privileges_resolved_recorded_in_txn`）に、名前解決済みのトークン列と解析が確認した名前を
-/// 渡して記録を受け取る（本番の宣言と同じ入口。要求を組み立て直さない）。ゲートが拒否すれば panic する。
+/// 権限ゲートの宣言用の唯一の入口（`require_read_privileges_declared_in_txn`）に、トークン列と解析が確認した名前を渡して記録を
+/// 受け取る（本番の宣言と同じ入口。名前解決・SCHEMA の `USAGE`・`SELECT` を同じ読み取り源で行う）。ゲートが拒否すれば panic する。
 fn gate_record(
     storage: &Storage,
     session: &SessionState,
@@ -142,29 +142,14 @@ fn gate_record_in<R: ReadSource>(
     tokens: &[Token],
     parsed: &[String],
 ) -> Result<GateRecord, SqlSurfaceError> {
-    gate_record_with(
-        src,
-        session,
-        &crate::sql::relation_name::ResolvedTokens::from_resolved(tokens.to_vec(), Vec::new()),
-        parsed,
-    )
-}
-
-/// [`gate_record_in`] の、解決器が確かめた SCHEMA つきのトークン列（`ResolvedTokens`）を渡す版。
-fn gate_record_with<R: ReadSource>(
-    src: &R,
-    session: &SessionState,
-    resolved: &crate::sql::relation_name::ResolvedTokens,
-    parsed: &[String],
-) -> Result<GateRecord, SqlSurfaceError> {
     use crate::sql::privilege_gate::read::{
-        require_read_privileges_resolved_recorded_in_txn, ReadRequirement,
+        require_read_privileges_declared_in_txn, ReadRequirement,
     };
-    require_read_privileges_resolved_recorded_in_txn(
+    require_read_privileges_declared_in_txn(
         src,
         TENANT,
         session,
-        resolved,
+        tokens,
         ReadRequirement::Select,
         parsed,
     )
@@ -2347,7 +2332,6 @@ fn the_gate_evaluates_on_the_callers_read_source() {
 /// 解決器が `USAGE` を確かめた SCHEMA（`ResolvedTokens`）が記録の `schema_ids` に入り、`USAGE` の取り消しで再検査が `42501` になる。
 #[test]
 fn non_relation_position_schema_qualifier_is_usage_checked_from_the_resolver_set() {
-    use crate::sql::relation_name::ResolvedTokens;
     let f = fixture("fn-position-schema");
     let s = session();
     f.storage
@@ -2374,14 +2358,8 @@ fn non_relation_position_schema_qualifier_is_usage_checked_from_the_resolver_set
         crate::recovery::commit_boundary::commit(txn).expect("commit");
     };
     set_usage(crate::catalog::privilege::PRIV_USAGE);
-    // 解決器（`EngineCore::schema_resolver_for` と同じ形: 解決した SCHEMA を返す）。
-    let resolver =
-        |name: &str| -> Result<Option<u64>, SqlSurfaceError> { Ok((name == "sc").then_some(sid)) };
     let tokens = crate::sql::lexer::tokenize("SELECT sc.f(1) FROM t").expect("tokenize");
-    let resolved = ResolvedTokens::resolve(&tokens, Some(&resolver)).expect("resolve");
-    assert_eq!(resolved.verified_schemas(), &[sid]);
-    let record =
-        gate_record_with(&begin_read(&f.storage), &s, &resolved, &["t".to_string()]).expect("gate");
+    let record = gate_record(&f.storage, &s, &tokens, &["t".to_string()]);
     // 名前（表の位置）からは導けない SCHEMA が、記録に入っている。
     assert_eq!(record.schema_ids(), &[sid]);
     let premise = capture_premise_in_txn(
@@ -2473,4 +2451,90 @@ fn relation_name_limit_is_the_same_at_declaration_and_recheck() {
         );
         assert_eq!(code_of(rechecked), expected, "recheck, n={n}");
     }
+}
+
+/// 宣言そのものの拒否: 解析済みの relation が属する SCHEMA について、`SELECT` はあるが `USAGE` が無いとき、宣言（ゲートの記録つき入口）が
+/// `42501` で拒否される（記録を返さない）。`USAGE` を与えれば通り、宣言の直後（カタログを変えない）の再検査は `42501` にならず通る。
+#[test]
+fn declaration_is_rejected_without_schema_usage_and_passes_immediately_with_it() {
+    let f = fixture("declare-no-usage");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let parsed = [key.clone()];
+    let err = gate_record_in(&begin_read(&f.storage), &s, &[], &parsed)
+        .expect_err("SELECT without USAGE must be rejected at declaration");
+    assert_eq!(err.wire_code(), "42501");
+    // USAGE を与える。宣言は通り、カタログを変えずに最初の再検査（FETCH）も通る。
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Schema(sid),
+        ROLE,
+        GRANTOR,
+        crate::catalog::privilege::PRIV_USAGE,
+        0,
+    )
+    .expect("schema acl");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let record = gate_record(&f.storage, &s, &[], &parsed);
+    assert_eq!(record.schema_ids(), &[sid]);
+    let premise =
+        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
+            .expect("capture");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+}
+
+/// 名前解決が `src` を読む: Tx 内で作った未 commit の SCHEMA は、その Tx の読み取り源では解決でき（`USAGE` は所有者の暗黙の
+/// 権限）、確定済みの読み取り源では解決できない（`3F000`）。解決器が `src` とは別にカタログを読めば、この差は出ない。
+#[test]
+fn name_resolution_reads_the_callers_source() {
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("resolve-src");
+    let s = session();
+    let w = f.storage.begin_write_txn().expect("begin write");
+    let sid = crate::catalog::namespace::create_schema_in_txn(
+        &w,
+        TENANT,
+        "scx",
+        crate::catalog::namespace::MAX_SCHEMAS_PER_TENANT,
+        Some(ROLE),
+    )
+    .expect("uncommitted schema");
+    let tokens = crate::sql::lexer::tokenize("SELECT * FROM scx.t").expect("tokenize");
+    let in_tx = ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &tokens)
+        .expect("resolves on the caller's source");
+    assert_eq!(in_tx.verified_schemas(), &[sid]);
+    assert!(in_tx
+        .tokens()
+        .iter()
+        .any(|t| matches!(t, Token::Ident(n) if n == &format!("#{sid}.t"))));
+    // 確定済みの読み取り源には、未 commit の SCHEMA は無い。
+    let err = ResolvedTokens::resolve_in_txn(&begin_read(&f.storage), TENANT, &s, &tokens)
+        .expect_err("not visible on the committed source");
+    assert_eq!(err.wire_code(), "3F000");
 }

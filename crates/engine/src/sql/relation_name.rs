@@ -534,48 +534,40 @@ pub(crate) struct ResolvedTokens {
 }
 
 impl ResolvedTokens {
-    /// `tokens` を `resolver` で解決し直す（[`rewrite_relation_names_full`] と同じ解決）。`resolver` が内部で `USAGE` を検査する
-    /// 契約（`EngineCore::schema_resolver_for`）なので、`Some(id)` を返した SCHEMA は `USAGE` を確かめた集合になる。
-    /// 解決器が無い入口（`None`）は SCHEMA を確かめず、集合は空になる。
+    /// `tokens` を、読み取り源 `src` の SCHEMA・ACL で解決する（宣言用。[`rewrite_relation_names_full`] と同じ解決）。解決器は
+    /// `src` からだけカタログを読む（`src` とは別に読む解決器を渡す口は無い。宣言時の単一の読み取り源。ADR D4）。解決した
+    /// SCHEMA（`Some(id)`）には、`EngineCore::schema_resolver_for` と同じ順序（自テナント内の解決 → `USAGE` の検査）で `src` の
+    /// ACL を使って `USAGE` を検査するので、集合に入った SCHEMA は `USAGE` を確かめ済みになる。
     // 結線は #3340（`DECLARE` が宣言時の名前解決でこの入口を呼ぶ）。それまでは単体テストだけが呼ぶ。
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn resolve(
+    pub(crate) fn resolve_in_txn<R: crate::storage::read_source::ReadSource>(
+        src: &R,
+        tenant: &str,
+        session: &crate::sql::mode::SessionState,
         tokens: &[Token],
-        resolver: Option<SchemaResolver<'_>>,
     ) -> Result<Self, SqlSurfaceError> {
         let mut resolved = tokens.to_vec();
         let seen: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
-        match resolver {
-            Some(inner) => {
-                let recording = |schema: &str| -> Result<Option<u64>, SqlSurfaceError> {
-                    let id = inner(schema)?;
-                    if let Some(i) = id {
-                        let mut v = seen.borrow_mut();
-                        if !v.contains(&i) {
-                            v.push(i);
-                        }
-                    }
-                    Ok(id)
-                };
-                rewrite_relation_names_full(&mut resolved, Some(&recording))?;
+        let recording = |schema: &str| -> Result<Option<u64>, SqlSurfaceError> {
+            let id = crate::catalog::namespace::schema_id_in_txn(src, tenant, schema)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if let Some(i) = id {
+                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(src, tenant, i, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                })?;
+                let mut v = seen.borrow_mut();
+                if !v.contains(&i) {
+                    v.push(i);
+                }
             }
-            None => {
-                rewrite_relation_names_full(&mut resolved, None)?;
-            }
-        }
+            Ok(id)
+        };
+        rewrite_relation_names_full(&mut resolved, Some(&recording))?;
         Ok(Self {
             tokens: resolved,
             verified_schemas: seen.into_inner(),
         })
-    }
-
-    /// 解決済みのトークン列と、既に確かめた SCHEMA から作る（単体テスト専用）。
-    #[cfg(test)]
-    pub(crate) fn from_resolved(tokens: Vec<Token>, verified_schemas: Vec<u64>) -> Self {
-        Self {
-            tokens,
-            verified_schemas,
-        }
     }
 
     /// 名前解決済みのトークン列。

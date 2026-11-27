@@ -277,7 +277,7 @@ pub(crate) fn require_read_privileges_resolved(
 }
 
 /// 権限ゲートが宣言時に行った検査の記録（持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す専用の型。ADR D4 の「宣言時に
-/// 権限ゲートへ渡した要求を記録して再評価する」の入力）。記録の源は、ゲートの評価点（[`require_read_privileges_resolved_recorded_in_txn`]）が
+/// 権限ゲートへ渡した要求を記録して再評価する」の入力）。記録の源は、ゲートの評価点（[`require_read_privileges_declared_in_txn`]）が
 /// 評価した値ただ 1 つで、`capture_premise_in_txn` と再検査は名前から何も導き直さない。入れる検査項目:
 /// - `wants`: relation の `SELECT` の要求（評価した名前それぞれ）
 /// - `names`: ゲートが評価した全参照先（解決済みトークン列から収集した名前 ∪ 解析が実在を確認した名前）
@@ -312,7 +312,7 @@ fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
 #[cfg_attr(not(test), allow(dead_code))]
 impl GateRecord {
     /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
-    /// ゲートの評価点 [`require_read_privileges_resolved_recorded_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
+    /// ゲートの評価点 [`require_read_privileges_declared_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
     #[cfg(test)]
     pub(crate) fn from_parts(
         wants: Vec<Want>,
@@ -364,25 +364,47 @@ impl GateRecord {
     }
 }
 
-/// 持ち越したカーソルの宣言用の権限ゲートの入口。名前解決済みのトークン列（解決器が確かめた SCHEMA つき。`ResolvedTokens`）を、呼び出し元の読み取り源 `src`
-/// （行の生成・`capture_premise_in_txn` と同じ Tx・スナップショット。未 commit の `GRANT`／`REVOKE` を含む）で評価し、評価した要求を
-/// [`GateRecord`] として返す。判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口
-/// （`require_read_privileges*`）は変えず、この入口だけが保持用のデータ（トークン列の複製など）を所有する。
+/// 持ち越したカーソルの宣言用の権限ゲートの入口（唯一）。**宣言時に検査するもの・記録するもの・再検査するものを同じ集合にする**:
+/// - 名前解決（SCHEMA の解決と `USAGE`）、記録する全 SCHEMA の `USAGE`、relation の `SELECT` を、すべて呼び出し元の読み取り源 `src`
+///   （行の生成・`capture_premise_in_txn` と同じ Tx・スナップショット。未 commit の `GRANT`／`REVOKE` を含む）で行う。
+///   `src` とは別にカタログを読む解決器は渡せない（[`ResolvedTokens::resolve_in_txn`] が `src` から読む）
+/// - 記録する `schema_ids` は、解決器が `USAGE` を確かめた SCHEMA と、評価した名前から導いた SCHEMA の和で、その全部の `USAGE` を
+///   記録を返す前に `src` で検査する（通ったときだけ記録を返す。検査していない SCHEMA を記録しない）
+/// - 記録する要求は、評価した要求そのもの。再検査は同じ要求・SCHEMA を `evaluate_in_txn`・`check_schema_usage` で見直す
+///
+/// 判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口（`require_read_privileges*`）は変えず、この入口だけが
+/// 保持用のデータ（トークン列の複製など）を所有する。
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn require_read_privileges_resolved_recorded_in_txn<
+pub(crate) fn require_read_privileges_declared_in_txn<
     R: crate::storage::read_source::ReadSource,
 >(
     src: &R,
     tenant: &str,
     session: &SessionState,
-    resolved: &crate::sql::relation_name::ResolvedTokens,
+    tokens: &[Token],
     requirement: ReadRequirement,
     parsed_relations: &[String],
 ) -> Result<GateRecord, SqlSurfaceError> {
+    let resolved =
+        crate::sql::relation_name::ResolvedTokens::resolve_in_txn(src, tenant, session, tokens)?;
     let resolved_tokens = resolved.tokens();
     let principal = Principal::from_session(session);
     let names = gate_relation_names(resolved_tokens, parsed_relations);
     let wants = read_wants(requirement, &names);
+    // 記録する SCHEMA: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
+    let mut schema_ids = resolved.verified_schemas().to_vec();
+    for id in schema_ids_of_names(&names) {
+        if !schema_ids.contains(&id) {
+            schema_ids.push(id);
+        }
+    }
+    // 記録する全 SCHEMA の `USAGE` を `src` で検査する（解決器が既に確かめた SCHEMA も、同じ `src` なので同じ結果）。
+    for id in &schema_ids {
+        crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+            crate::catalog::privilege::schema_privileges_in_txn(src, tenant, *id, &[role])
+                .map_err(crate::catalog::table_lookup_error)
+        })?;
+    }
     if let Some(required_bits) = requirement.bits() {
         if principal.needs_acl_lookup() {
             let eval_names = checked_recorded_names(&wants)?;
@@ -406,13 +428,6 @@ pub(crate) fn require_read_privileges_resolved_recorded_in_txn<
                     granted_bits: 0,
                 },
             )?;
-        }
-    }
-    // `USAGE` の再検査の対象: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
-    let mut schema_ids = resolved.verified_schemas().to_vec();
-    for id in schema_ids_of_names(&names) {
-        if !schema_ids.contains(&id) {
-            schema_ids.push(id);
         }
     }
     Ok(GateRecord {
