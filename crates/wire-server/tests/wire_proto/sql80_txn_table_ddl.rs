@@ -289,6 +289,89 @@ fn psql_style_backfill_update_delete_truncate_commit_and_rollback() {
 }
 
 #[test]
+fn psql_style_drop_table_then_other_table_reads_and_writes_commit_and_roll_back() {
+    // Issue #3549（SQL-80）: DROP TABLE の後、残っている表への読み取り・DML を文末 `;` の単独送信で受理する。
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    for sql in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, body TEXT);",
+        "INSERT INTO b (id, body) VALUES (1, 'x') USING OPERATION_ID 'dr-seed';",
+    ] {
+        send_simple_query(&mut stream, sql);
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP TABLE a;", "DROP TABLE", b'T');
+    assert_eq!(count_rows(&mut stream, "b"), 1);
+    expect_tag(
+        &mut stream,
+        "INSERT INTO b (id, body) VALUES (2, 'y') USING OPERATION_ID 'dr-2';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "UPDATE b SET body = 'z' WHERE id = 2 USING OPERATION_ID 'dr-u';",
+        "UPDATE 1",
+        b'T',
+    );
+    assert_eq!(count_rows(&mut stream, "b"), 2);
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    // ROLLBACK で a が戻り、b は元のまま。
+    assert_eq!(count_rows(&mut stream, "a"), 0);
+    assert_eq!(count_rows(&mut stream, "b"), 1);
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP TABLE a;", "DROP TABLE", b'T');
+    expect_tag(
+        &mut stream,
+        "INSERT INTO b (id, body) VALUES (2, 'y') USING OPERATION_ID 'dr-3';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_error(&mut stream, "SELECT id FROM a LIMIT 1;", "42P01", b'I');
+    assert_eq!(count_rows(&mut stream, "b"), 2);
+}
+
+#[test]
+fn implicit_transaction_message_with_drop_table_then_other_table_commits_as_a_whole() {
+    // Issue #3549: 複数文メッセージ（暗黙 Tx）でも DROP の後の他の表への DML が全体で確定し、後の文の失敗で全体が戻る。
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    for sql in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, body TEXT);",
+    ] {
+        send_simple_query(&mut stream, sql);
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{sql}");
+    }
+    send_simple_query(
+        &mut stream,
+        "DROP TABLE a; INSERT INTO b (id, body) VALUES (1, 'x') USING OPERATION_ID 'im-1'; \
+         INSERT INTO no_such_table (id) VALUES (1) USING OPERATION_ID 'im-2'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "DROP TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "a"), 0);
+    assert_eq!(count_rows(&mut stream, "b"), 0);
+    send_simple_query(
+        &mut stream,
+        "DROP TABLE a; INSERT INTO b (id, body) VALUES (1, 'x') USING OPERATION_ID 'im-3'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "DROP TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(&mut stream, "SELECT id FROM a LIMIT 1;", "42P01", b'I');
+    assert_eq!(count_rows(&mut stream, "b"), 1);
+}
+
+#[test]
 fn psql_style_scan_ddl_on_a_populated_table_commits() {
     // Issue #3314: 行のある表への一意索引・SET NOT NULL（既存行の走査を伴う DDL）が、Tx の期限の確認点つきで
     // 文末 `;` の単独送信でも通り、COMMIT で確定する。
