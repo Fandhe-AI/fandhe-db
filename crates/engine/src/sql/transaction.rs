@@ -614,9 +614,12 @@ struct TxnDdlState {
 /// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
 /// 食い違いうる間）だけ値を持ち、拡張クエリの準備済み文が Parse・再 Parse の時点の版を刻む。Execute・Bind が
 /// 現在の版と照合し、食い違う文は再 Parse して公告済みの内容と照合する（照合できなければ fail-closed）。
-/// Tx の世代（`generation`）を含めるため、別の Tx の版と一致しない。
+/// セッション内の Tx の世代（`generation`）と、`SessionTransaction` のプロセス内一意な識別子（`instance_id`）を
+/// 含めるため、別の Tx・別のセッションの版と一致しない（`generation` は `new` ごとに 0 へ戻るため、
+/// 識別子が無いと別インスタンスの最初の Tx で同数の DDL を積んだ版と一致してしまう）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TxnCatalogView {
+    instance_id: u64,
     generation: u64,
     epoch: u64,
 }
@@ -861,6 +864,8 @@ pub struct SessionTransaction<'e> {
     /// よいか（同一トランザクション内のままか）を突き合わせるために使う
     /// （PR #1049 レビュー指摘対応。[`Self::active_generation`] 参照）。
     generation: u64,
+    /// `SessionTransaction::new` ごとに採番するプロセス内一意の識別子（[`TxnCatalogView`] に含める）。
+    instance_id: u64,
     /// クライアントへ最後に通知した TimeZone の表示値（wire-server の ParameterStatus 重複抑止の
     /// 記録。TABLE-33・Issue #1575）。`SessionState` ではなくここに置くのは、`ROLLBACK`／abort が
     /// `SessionState` ごと巻き戻す一方、「通知済みの値」は巻き戻してはならない（巻き戻すと
@@ -871,10 +876,14 @@ pub struct SessionTransaction<'e> {
 
 impl<'e> SessionTransaction<'e> {
     pub fn new(limits: TransactionLimits) -> Self {
+        // プロセス内の単調増加カウンタ。飽和しても同値を返すだけで、到達には 2^64 回の生成が要る。
+        static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
             state: TxnState::Idle,
             limits,
             generation: 0,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_time_zone: None,
         }
     }
@@ -2162,6 +2171,7 @@ impl<'e> SessionTransaction<'e> {
     pub(crate) fn catalog_view(&self) -> Option<TxnCatalogView> {
         match &self.state {
             TxnState::Active(a) if a.ddl.started => Some(TxnCatalogView {
+                instance_id: self.instance_id,
                 generation: self.generation,
                 epoch: a.ddl.view_epoch,
             }),
@@ -3279,6 +3289,26 @@ mod tests {
         txn.mark_ddl_started();
         let next = txn.catalog_view().expect("ddl view");
         assert!(next != v1 && next != v2 && next != v3 && next != v4);
+    }
+
+    /// Issue #3551 レビュー指摘: 別の `SessionTransaction` が同数の DDL を積んでも版が一致しない
+    /// （`generation` は `new` ごとに 0 から始まるため、インスタンス識別子で区別する）。
+    #[test]
+    fn catalog_view_differs_across_session_transaction_instances() {
+        let (storage, _guard) = open_test_storage("catalog-view-instances");
+        let (mut a, _sa) = explicit_txn(&storage);
+        a.ensure_writer(&test_ctx()).unwrap();
+        a.mark_ddl_started();
+        let va = a.catalog_view().expect("ddl view");
+        let mut ss = SessionState::default();
+        // 書き込みゲートは 1 つなので、a を閉じてから b で同数の DDL を積む。
+        a.rollback(&mut ss).unwrap();
+        let mut b = SessionTransaction::new(TransactionLimits::default());
+        b.begin(&storage, &ss).unwrap();
+        b.ensure_writer(&test_ctx()).unwrap();
+        b.mark_ddl_started();
+        let vb = b.catalog_view().expect("ddl view");
+        assert_ne!(va, vb);
     }
 
     /// Issue #1944: 巻き戻した operation_id は再利用でき、巻き戻していない ID は従来どおり拒否する。
