@@ -1807,14 +1807,14 @@ fn execute_constraint_alter_in_txn(
         }
         ValidatedAlterTable::RenameColumn(stmt) => {
             schema_in_txn(write_txn, &stmt.table_name, map_drop_alter_column_error)?;
-            Storage::alter_table_in_shared_txn_self_confirmed(write_txn, |txn| {
-                Storage::alter_table_rename_column_in_txn(
+            Storage::alter_table_in_shared_txn_with_notes(write_txn, &stmt.table_name, |txn| {
+                let notes = Storage::alter_table_rename_column_in_txn(
                     txn,
                     &stmt.table_name,
                     &stmt.column_name,
                     &stmt.new_column_name,
                 )?;
-                Ok(((), true, Vec::new()))
+                Ok(((), notes, Vec::new()))
             })
             .map_err(|e| {
                 map_constraint_alter_in_txn_error(
@@ -1869,8 +1869,8 @@ fn execute_constraint_alter_in_txn(
             // 未対応のため `42804`）、同じ Tx で DROP した型は `42704` になる。念のため解決後にも存在を確かめる。
             ensure_enum_types_alive_in_txn(write_txn, &target)?;
             precheck_alter_type_conversion_with_schema(&schema, stmt, &target)?;
-            Storage::alter_table_in_shared_txn_self_confirmed(write_txn, |txn| {
-                Storage::alter_table_alter_column_type_collated_in_txn(
+            Storage::alter_table_in_shared_txn_with_notes(write_txn, &stmt.table_name, |txn| {
+                let notes = Storage::alter_table_alter_column_type_collated_in_txn(
                     txn,
                     &stmt.table_name,
                     &stmt.column_name,
@@ -1878,7 +1878,7 @@ fn execute_constraint_alter_in_txn(
                     stmt.collation,
                     stmt.using.as_ref(),
                 )?;
-                Ok(((), true, Vec::new()))
+                Ok(((), notes, Vec::new()))
             })
             .map_err(|e| {
                 map_constraint_alter_in_txn_error(

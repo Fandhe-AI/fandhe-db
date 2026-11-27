@@ -245,6 +245,17 @@ pub(crate) fn ensure_tenant_key_schema_alive_in_txn<R: ReadSource>(
     tenant_id: &str,
     key: &str,
 ) -> Result<()> {
+    ensure_tenant_key_schema_alive_with(src, tenant_id, key, false)
+}
+
+/// [`ensure_tenant_key_schema_alive_in_txn`] の本体。`interruptible` が真なら全テナントの SCHEMA 定義の走査中に
+/// 間引き付きで文の期限・切断検出を確認する（Issue #3552。SET SCHEMA 用。他の呼び出し元は偽）。
+pub(crate) fn ensure_tenant_key_schema_alive_with<R: ReadSource>(
+    src: &R,
+    tenant_id: &str,
+    key: &str,
+    interruptible: bool,
+) -> Result<()> {
     let RelationKey::InSchema { schema_id, .. } = RelationKey::parse(key)? else {
         return Ok(());
     };
@@ -256,6 +267,10 @@ pub(crate) fn ensure_tenant_key_schema_alive_in_txn<R: ReadSource>(
         Err(e) => return Err(e.into()),
     };
     for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("schema_alive_scan_1")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (k, v) = entry?;
         if k.value().0 == tenant_id && decode_schema_def(v.value()).is_ok_and(|id| id == schema_id)
         {

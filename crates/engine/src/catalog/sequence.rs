@@ -1664,6 +1664,9 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
     let owned = owned_sequence_entries_in_txn(write_txn, &|o| o.table == table_key)?;
     let mut moves: Vec<(String, String)> = Vec::new();
     for (name, _, _) in owned {
+        // SET SCHEMA 専用。所有 SEQUENCE の数は依存の数に比例するため、間引き付きで中断を確認する（Issue #3552）。
+        crate::interrupt::check_reason_at("sequence_move_scan_1")
+            .map_err(CatalogError::Interrupted)?;
         let Some(bare) = name.strip_prefix(from_prefix.as_str()) else {
             continue;
         };
@@ -1680,12 +1683,16 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
     if moves.is_empty() {
         return Ok(moves);
     }
-    for table_name in list_tables_in_txn(write_txn)? {
+    for table_name in super::list_tables_with(write_txn, true)? {
+        crate::interrupt::check_reason_at("sequence_move_scan_2")
+            .map_err(CatalogError::Interrupted)?;
         if table_name == table_key {
             continue;
         }
         let schema = get_table_schema_in_txn_impl(write_txn, &table_name, false)?;
         for (old_name, _) in &moves {
+            crate::interrupt::check_reason_at("sequence_move_scan_3")
+                .map_err(CatalogError::Interrupted)?;
             if schema.columns.iter().any(|c| {
                 c.default_expr
                     .as_ref()
@@ -1708,6 +1715,8 @@ pub(crate) fn apply_sequence_moves_in_txn(
     moves: &[(String, String)],
 ) -> Result<()> {
     for (old_name, new_name) in moves {
+        crate::interrupt::check_reason_at("sequence_move_apply_1")
+            .map_err(CatalogError::Interrupted)?;
         let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
         let blob: Vec<u8> = {
             let guard = table

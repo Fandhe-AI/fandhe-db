@@ -2981,8 +2981,18 @@ fn apply_ddl_records(write_txn: &redb::WriteTransaction, names: &[String]) {
 /// 自動コミットの ALTER 系（列追加・削除・改名・型変更・既定値・NOT NULL・制約）と共有 write txn の合流点
 /// （[`Storage::alter_table_in_shared_txn`]）が通る。ALTER 経路から `note_ddl` を直接呼ばない。
 fn confirm_ddl_then_note(write_txn: &redb::WriteTransaction, table_name: &str) -> Result<()> {
+    confirm_ddl_records_then_note(write_txn, &[table_name.to_string()])
+}
+
+/// [`confirm_ddl_then_note`] の複数表版（Issue #3552）。共有本体（表改名・列改名・型変更・SET SCHEMA）は
+/// 最終確認も DDL の記録も行わず、記録の候補（表名の一覧）だけを返す。各入口が、最後の書き込みを終えた後に
+/// ここを 1 回だけ呼ぶ（最終確認 → 一括適用）。適用中は中断せず、中断した文はフレームを変えない。
+fn confirm_ddl_records_then_note(
+    write_txn: &redb::WriteTransaction,
+    names: &[String],
+) -> Result<()> {
     crate::interrupt::check_now_at("ddl_final").map_err(CatalogError::Interrupted)?;
-    crate::storage::commit_log::note_ddl(write_txn, table_name);
+    apply_ddl_records(write_txn, names);
     Ok(())
 }
 
@@ -2991,11 +3001,16 @@ fn confirm_ddl_then_note(write_txn: &redb::WriteTransaction, table_name: &str) -
 /// [`Storage::alter_table_set_schema`]（`ALTER TABLE ... SET SCHEMA`。Issue #3198）が共有する唯一の実装で、
 /// 呼び出し元が単一の write txn を開き、成功後に 1 回だけ commit する（失敗時は txn ごと破棄）。
 /// 判定・付け替えの内容は [`Storage::alter_table_rename`] のドキュメントに従う。
+///
+/// 最終確認も DDL 印（`note_ddl`）の記録も行わず、記録の候補（旧名・新名・書き換えたビュー・子表）を返す。
+/// 呼び出し元（`alter_table_rename`・`alter_table_rename_in_txn`・`alter_table_set_schema_in_txn`）が、
+/// 自分の最後の書き込みの後に [`confirm_ddl_records_then_note`] を 1 回だけ呼ぶ（SET SCHEMA はこの後にも
+/// 索引・GIN・SEQUENCE・DEFAULT の付け替えが続くため、本体の中には置けない）。
 fn rename_table_key_in_txn(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
     new_table_name: &str,
-) -> std::result::Result<(), AlterCheckError> {
+) -> std::result::Result<Vec<String>, AlterCheckError> {
     let mut schema = {
         let table = write_txn
             .open_table_logged(CATALOG_TABLE)
@@ -3201,11 +3216,9 @@ fn rename_table_key_in_txn(
             column: owner.column.clone(),
         })
     })?;
-    // 中断できる処理の最後の確認点。以降は取り消せない DDL の記録の一括適用だけを行い、適用中は中断しない
-    // （件数に依らず、中断した文はフレームを変えない）。
-    crate::interrupt::check_now_at("rename_final").map_err(CatalogError::Interrupted)?;
-    apply_ddl_records(write_txn, &ddl_notes);
-    Ok(())
+    // 最終確認も DDL の記録もここでは行わない（共有本体。呼び出し元が最後の書き込みを終えた後に
+    // `confirm_ddl_records_then_note` を 1 回だけ呼ぶ。SET SCHEMA は本体の後にも書き込みが続く）。
+    Ok(ddl_notes)
 }
 
 /// 表改名（[`Storage::alter_table_rename`]、Issue #1624）が同一 write txn から呼ぶ。
@@ -10717,6 +10730,10 @@ fn revalidate_keys_after_type_change(
         to_verify.push((new_schema.clone(), fk.clone(), parent));
     }
     for (child, fk) in referencing_foreign_keys_with(write_txn, table_name, true)? {
+        // 参照元 FK の数は依存の数に比例する。対象外の FK が続く場合も中断できるよう、先頭で確認する
+        // （収集側の確認は収集までで、この後の照合・複製は別のループ。Issue #3552）。
+        crate::interrupt::check_reason_at("revalidate_fk_children")
+            .map_err(CatalogError::Interrupted)?;
         if !fk.parent_columns().iter().any(|c| c == column_name) {
             continue;
         }
@@ -10739,6 +10756,8 @@ fn revalidate_keys_after_type_change(
         to_verify.push((child, fk, new_schema.clone()));
     }
     for (child, fk, parent) in &to_verify {
+        crate::interrupt::check_reason_at("revalidate_fk_verify")
+            .map_err(CatalogError::Interrupted)?;
         crate::constraint::verify_new_foreign_key_all_tenants_in_txn(
             write_txn,
             &parent.name,
@@ -14309,16 +14328,18 @@ impl Storage {
         Ok((out, dropped_sequence_ids))
     }
 
-    /// [`Self::alter_table_in_shared_txn`] の、本体が対象表の世代更新・最終確認・DDL の記録をすべて済ませる
-    /// 経路向け（列改名・型変更。Issue #3552）。本体の最終確認の後に世代の書き込みなどを足すと、その区間の期限切れ・
-    /// 切断を見逃して成功を返すため、合流点では何も足さずに本体の結果を返す。
-    pub(crate) fn alter_table_in_shared_txn_self_confirmed<T>(
+    /// [`Self::alter_table_in_shared_txn`] の、本体が DDL 印の候補（表名の一覧）を返す経路向け（列改名・型変更。
+    /// Issue #3552）。本体は最終確認も記録もしない。合流点が、本体の最後の書き込みの後に対象表の世代更新 →
+    /// 最終確認 → 候補の一括適用を 1 回だけ行う（最終確認の後に書き込みを足さない）。常に変更ありとして扱う。
+    pub(crate) fn alter_table_in_shared_txn_with_notes<T>(
         write_txn: &redb::WriteTransaction,
+        table_name: &str,
         f: impl FnOnce(
             &redb::WriteTransaction,
-        ) -> std::result::Result<(T, bool, Vec<u64>), AlterCheckError>,
+        ) -> std::result::Result<(T, Vec<String>, Vec<u64>), AlterCheckError>,
     ) -> std::result::Result<(T, Vec<u64>), AlterCheckError> {
-        let (out, _changed, dropped_sequence_ids) = f(write_txn)?;
+        let (out, notes, dropped_sequence_ids) = f(write_txn)?;
+        Self::finish_alter_with_notes(write_txn, table_name, notes)?;
         Ok((out, dropped_sequence_ids))
     }
 
@@ -14970,8 +14991,10 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         Self::prevalidate_rename_column(table_name, old_name, new_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        // 対象表の世代更新・最終確認・DDL の記録は本体が行う（最終確認の後は DDL 印の一括適用だけ）。
-        Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
+        // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
+        let notes =
+            Self::alter_table_rename_column_in_txn(&write_txn, table_name, old_name, new_name)?;
+        Self::finish_alter_with_notes(&write_txn, table_name, notes)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
@@ -14996,17 +15019,17 @@ impl Storage {
         Ok(())
     }
 
-    /// [`Self::alter_table_rename_column`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・最終確認・DDL の記録は本体が行う。SQL-80・
-    /// Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
+    /// [`Self::alter_table_rename_column`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・
+    /// 最終確認・DDL の記録は行わず、DDL 印の候補（ビュー・子表）を返す。SQL-80・Issue #3552）。自動コミットの本関数と、明示・暗黙 Tx の `ALTER TABLE`（`sql::ddl` 経由で共有
     /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が
     /// txn を破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
-    /// 親側 FK を持つ他テーブルの `note_ddl`・世代 bump は本体の中で行い、対象表自身の分は呼び出し側が行う。
+    /// 親側 FK を持つ他テーブルの世代 bump は本体の中で行い、対象表自身の世代 bump と DDL 印の適用は入口が行う。
     pub(crate) fn alter_table_rename_column_in_txn(
         write_txn: &redb::WriteTransaction,
         table_name: &str,
         old_name: &str,
         new_name: &str,
-    ) -> std::result::Result<(), AlterCheckError> {
+    ) -> std::result::Result<Vec<String>, AlterCheckError> {
         Self::prevalidate_rename_column(table_name, old_name, new_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。表が無ければ空で、従来どおり `TableNotFound` へ進む）。
@@ -15191,19 +15214,23 @@ impl Storage {
                 }
             })
         })?;
-        // 中断できる処理の最後の確認点。以降は取り消せない DDL の記録の一括適用だけを行い、適用中は中断しない。
-        // 対象表の世代更新（redb への書き込み）は最終確認より前に行う（文の取り消しで戻る）。
+        // 最終確認も DDL の記録もここでは行わない（共有本体。入口が [`Self::finish_alter_with_notes`] で
+        // 対象表の世代更新 → 最終確認 → 一括適用を行う）。ビュー定義の書き換えは表世代を進めないが、
+        // DDL としては記録する候補に含める（子表は本体で世代更新済み）。
+        Ok(view_notes.into_iter().chain(child_notes).collect())
+    }
+
+    /// 共有本体（列改名・型変更）が返した DDL 印の候補に対象表を足し、対象表の世代更新（redb への書き込み。
+    /// 文の取り消しで戻る）→ 最終確認 → 一括適用を行う（Issue #3552）。自動コミットの入口と、共有 write txn の
+    /// 合流点（[`Self::alter_table_in_shared_txn_with_notes`]）が、最後の書き込みの後に 1 回だけ呼ぶ。
+    fn finish_alter_with_notes(
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        mut notes: Vec<String>,
+    ) -> Result<()> {
         bump_table_generation_in_txn(write_txn, table_name)?;
-        crate::interrupt::check_now_at("rename_column_final").map_err(CatalogError::Interrupted)?;
-        // ビュー定義の書き換えは表世代を進めないが、DDL としては記録する（子表・対象表は世代更新済み）。
-        let names: Vec<String> = view_notes
-            .iter()
-            .chain(child_notes.iter())
-            .cloned()
-            .chain(std::iter::once(table_name.to_string()))
-            .collect();
-        apply_ddl_records(write_txn, &names);
-        Ok(())
+        notes.push(table_name.to_string());
+        confirm_ddl_records_then_note(write_txn, &notes)
     }
 
     /// 表を改名する（`ALTER TABLE <old> RENAME TO <new>`。TABLE-38 のポインタ、Issue #1623）。
@@ -15240,14 +15267,17 @@ impl Storage {
         validate_relation_key(table_name)?;
         validate_relation_key(new_table_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        rename_table_key_in_txn(&write_txn, table_name, new_table_name)?;
+        let ddl_notes = rename_table_key_in_txn(&write_txn, table_name, new_table_name)?;
+        // 本体の最後の書き込みの後に、最終確認 → DDL 印の一括適用（この入口で 1 回だけ）。
+        confirm_ddl_records_then_note(&write_txn, &ddl_notes)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
 
     /// [`Self::alter_table_rename`] の共有 write txn 版（明示・暗黙 Tx の `ALTER TABLE ... RENAME TO`。
-    /// SQL-80・Issue #3552）。`rename_table_key_in_txn` が旧名・新名・子表の `note_ddl`・世代 bump まで
-    /// 自分で行うため、呼び出し側は追加の `note_ddl`・bump をしない（旧名の二重 bump を避ける）。
+    /// SQL-80・Issue #3552）。`rename_table_key_in_txn` が旧名・新名・子表の世代 bump まで自分で行い、
+    /// DDL 印（`note_ddl`）の候補を返す。本入口が最終確認 → 一括適用を 1 回だけ行うため、呼び出し側は
+    /// 追加の `note_ddl`・bump をしない（旧名の二重 bump を避ける）。
     /// `Err` の場合は呼び出し側が txn を破棄する。
     pub(crate) fn alter_table_rename_in_txn(
         write_txn: &redb::WriteTransaction,
@@ -15256,7 +15286,9 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         validate_relation_key(table_name)?;
         validate_relation_key(new_table_name)?;
-        rename_table_key_in_txn(write_txn, table_name, new_table_name)
+        let ddl_notes = rename_table_key_in_txn(write_txn, table_name, new_table_name)?;
+        confirm_ddl_records_then_note(write_txn, &ddl_notes)?;
+        Ok(())
     }
 
     /// 表をテナントの SCHEMA 間で移す（`ALTER TABLE <s1.t> SET SCHEMA <s2>`。TABLE-27 (7) のポインタ、
@@ -15276,6 +15308,24 @@ impl Storage {
     /// 依存しない。
     pub(crate) fn alter_table_set_schema(
         &self,
+        tenant_id: &str,
+        old_key: &str,
+        new_key: &str,
+    ) -> std::result::Result<(), AlterCheckError> {
+        // キー形式の検査は writer を取る前に済ませる（本体も同じ検査を通す多層防御）。
+        validate_relation_key(old_key)?;
+        validate_relation_key(new_key)?;
+        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Self::alter_table_set_schema_in_txn(&write_txn, tenant_id, old_key, new_key)?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        Ok(())
+    }
+
+    /// [`Self::alter_table_set_schema`] の write txn 内本体（begin・commit を含まない）。表・索引・GIN・SEQUENCE・
+    /// DEFAULT の付け替えをすべて終えた後に、最終確認 → DDL 印の一括適用を 1 回だけ行う入口（Issue #3552）。
+    /// `Err` の場合は呼び出し側が txn を破棄する。
+    pub(crate) fn alter_table_set_schema_in_txn(
+        write_txn: &redb::WriteTransaction,
         tenant_id: &str,
         old_key: &str,
         new_key: &str,
@@ -15304,11 +15354,10 @@ impl Storage {
         if from_name != to_name || from_id == to_id {
             return Err(CatalogError::Invalid("malformed SET SCHEMA request".to_string()).into());
         }
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
         // 両 SCHEMA が呼び出し元テナントのもので生存していること（DROP SCHEMA との競合・越境の多層防御）。
-        namespace::ensure_tenant_key_schema_alive_in_txn(&*write_txn, tenant_id, old_key)?;
-        namespace::ensure_tenant_key_schema_alive_in_txn(&*write_txn, tenant_id, new_key)?;
-        if !table_exists_in_txn(&write_txn, old_key)? {
+        namespace::ensure_tenant_key_schema_alive_with(write_txn, tenant_id, old_key, true)?;
+        namespace::ensure_tenant_key_schema_alive_with(write_txn, tenant_id, new_key, true)?;
+        if !table_exists_in_txn(write_txn, old_key)? {
             return Err(CatalogError::TableNotFound(old_key.to_string()).into());
         }
         // 移す索引（宣言の所有表が移動元で、キーが移動元 SCHEMA 配下のもの）と移動先の衝突判定。
@@ -15324,6 +15373,8 @@ impl Storage {
             if let Some(index_table) = index_table {
                 for (scanned, entry) in index_table.iter().map_err(CatalogError::from)?.enumerate()
                 {
+                    crate::interrupt::check_reason_at("set_schema_scan_1")
+                        .map_err(CatalogError::Interrupted)?;
                     if scanned >= MAX_INDEX_COUNT {
                         return Err(CatalogError::CorruptSchema(format!(
                             "index catalog exceeds {MAX_INDEX_COUNT} entries"
@@ -15351,7 +15402,9 @@ impl Storage {
             }
         }
         for (_, new_index, _) in &index_moves {
-            if relation_name_exists_in_txn(&write_txn, new_index)? {
+            crate::interrupt::check_reason_at("set_schema_scan_2")
+                .map_err(CatalogError::Interrupted)?;
+            if relation_name_exists_in_txn(write_txn, new_index)? {
                 return Err(CatalogError::TableAlreadyExists(
                     namespace::relation_name_part(new_index).to_string(),
                 )
@@ -15359,14 +15412,16 @@ impl Storage {
             }
         }
         let sequence_moves =
-            sequence::plan_owned_sequence_moves_in_txn(&write_txn, old_key, from_id, to_id)?;
+            sequence::plan_owned_sequence_moves_in_txn(write_txn, old_key, from_id, to_id)?;
 
         // 表本体（行ストア・制約・FK・ビュー本文・TRIGGER・POLICY・ACL・台帳・SEQUENCE の所有者を含む）。
-        rename_table_key_in_txn(&write_txn, old_key, new_key)?;
+        let ddl_notes = rename_table_key_in_txn(write_txn, old_key, new_key)?;
 
         // 索引宣言のキー付け替え（blob に索引名は含まれない）と GIN の物理テーブル。
         if !index_moves.is_empty() {
             for (old_index, new_index, is_gin) in &index_moves {
+                crate::interrupt::check_reason_at("set_schema_move_1")
+                    .map_err(CatalogError::Interrupted)?;
                 {
                     let mut index_table = write_txn
                         .open_table_logged(INDEX_CATALOG_TABLE)
@@ -15421,12 +15476,12 @@ impl Storage {
                     }
                 }
             }
-            bump_index_catalog_generation_in_txn(&write_txn)?;
+            bump_index_catalog_generation_in_txn(write_txn)?;
         }
 
         // SEQUENCE の定義キーと、移した表自身の DEFAULT／IDENTITY の参照名。
         if !sequence_moves.is_empty() {
-            sequence::apply_sequence_moves_in_txn(&write_txn, &sequence_moves)?;
+            sequence::apply_sequence_moves_in_txn(write_txn, &sequence_moves)?;
             let mut schema = {
                 let table = write_txn
                     .open_table_logged(CATALOG_TABLE)
@@ -15438,7 +15493,7 @@ impl Storage {
                         .ok_or_else(|| CatalogError::TableNotFound(new_key.to_string()))?;
                     guard.value().to_vec()
                 };
-                let mut resolve = |name: &str| get_enum_type_in_write_txn(&write_txn, name);
+                let mut resolve = |name: &str| get_enum_type_in_write_txn(write_txn, name);
                 decode_schema_with_resolver(new_key, &existing, &mut resolve)?
             };
             sequence::rewrite_default_sequence_names(&mut schema, &sequence_moves);
@@ -15449,9 +15504,10 @@ impl Storage {
             table
                 .insert(new_key, encoded.as_slice())
                 .map_err(CatalogError::from)?;
-            relation_revision::stamp_relation_revision_in_txn(&write_txn, new_key)?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, new_key)?;
         }
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
+        // 最後の書き込み（索引・GIN・SEQUENCE・DEFAULT の付け替え）の後に、最終確認 → DDL 印の一括適用。
+        confirm_ddl_records_then_note(write_txn, &ddl_notes)?;
         Ok(())
     }
 
@@ -15951,6 +16007,8 @@ impl Storage {
         // 参照先側の再検査（自己参照は上の `validate_schema` で検査済み。カタログから読める
         // のは変更前スキーマなので除外する）。`CATALOG_TABLE` のハンドルを持たない状態で呼ぶ。
         for (child, fk) in referencing_foreign_keys_with(write_txn, table_name, true)? {
+            crate::interrupt::check_reason_at("alter_fk_children")
+                .map_err(CatalogError::Interrupted)?;
             if child.name == table_name || !fk.parent_columns.iter().any(|c| c == column_name) {
                 continue;
             }
@@ -16869,7 +16927,7 @@ impl Storage {
         target: &ColumnType,
         collation: Option<crate::collation::Collation>,
         using: Option<&Expr>,
-    ) -> std::result::Result<(), AlterCheckError> {
+    ) -> std::result::Result<Vec<String>, AlterCheckError> {
         Self::prevalidate_alter_type_target(target, collation)?;
         Self::alter_column_type_in_txn(
             write_txn,
@@ -17030,14 +17088,16 @@ impl Storage {
     ) -> std::result::Result<(), AlterCheckError> {
         Self::validate_alter_column_target(table_name, column_name)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        // 対象表の世代更新・最終確認・DDL の記録は本体が行う（最終確認の後は DDL 印の一括適用だけ）。
-        Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
+        // 本体の最後の書き込みの後に、対象表の世代更新 → 最終確認 → DDL 印の一括適用を入口で 1 回だけ行う。
+        let notes =
+            Self::alter_column_type_in_txn(&write_txn, table_name, column_name, using, decide)?;
+        Self::finish_alter_with_notes(&write_txn, table_name, notes)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(())
     }
 
-    /// [`Self::alter_column_type_with`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・最終確認・DDL の記録は本体が行う。
-    /// SQL-80・Issue #3552）。自動コミットと、明示・暗黙 Tx の `ALTER COLUMN TYPE`（`sql::ddl` 経由で共有
+    /// [`Self::alter_column_type_with`] の write txn 内本体（begin・commit を含まない。対象表の世代更新・
+    /// 最終確認・DDL の記録は行わず、DDL 印の候補を返す。SQL-80・Issue #3552）。自動コミットと、明示・暗黙 Tx の `ALTER COLUMN TYPE`（`sql::ddl` 経由で共有
     /// write txn へ積む）が共有する唯一の実装で、第 2 の実装を作らない。`Err` の場合は呼び出し側が txn を
     /// 破棄する（部分的な適用を commit しない）。本体はメモリ上の共有状態を変えない（redb 内のみ）。
     pub(crate) fn alter_column_type_in_txn(
@@ -17049,7 +17109,7 @@ impl Storage {
             &ColumnDef,
         )
             -> Result<(ColumnType, Option<crate::collation::Collation>, AlterPlan)>,
-    ) -> std::result::Result<(), AlterCheckError> {
+    ) -> std::result::Result<Vec<String>, AlterCheckError> {
         Self::validate_alter_column_target(table_name, column_name)?;
         // 直接参照する matview があれば列単位の追随が入るまで（別 Issue で追跡）拒否する（TABLE-42・
         // Issue #1664 の暫定ガード。文言はビューの既存拒否と揃える）。
@@ -17311,14 +17371,9 @@ impl Storage {
                 column_name,
             )?;
         }
-        // 成功を返す前の最後の確認点。呼び出し元（共有 txn の `alter_table_in_shared_txn`）の `note_ddl`・
-        // 世代 bump を、中断した文が `ROLLBACK TO` の前に足さないよう、確認はこの関数の中で終える（Issue #3552）。
-        // 対象表の世代更新（redb への書き込み）は最終確認より前に行う（文の取り消しで戻る）。
-        bump_table_generation_in_txn(write_txn, table_name)?;
-        crate::interrupt::check_now_at("alter_type_final").map_err(CatalogError::Interrupted)?;
-        // 最終確認の後に残るのは、取り消せない DDL 印の適用（1 表分）だけ。
-        crate::storage::commit_log::note_ddl(write_txn, table_name);
-        Ok(())
+        // 最終確認も DDL の記録もここでは行わない（共有本体。入口が [`Self::finish_alter_with_notes`] で
+        // 対象表の世代更新 → 最終確認 → 一括適用を行う）。型変更の DDL 印の候補は対象表だけ。
+        Ok(Vec::new())
     }
 
     /// 新規 ENUM 型を定義する（TABLE-14・TASK-198、Issue #890）。SQL 表層の
@@ -19555,6 +19610,15 @@ pub(crate) fn catalog_has_key(read_txn: &redb::ReadTransaction, key: &str) -> Re
 fn list_tables_in_txn(
     read_txn: &impl crate::storage::read_source::ReadSource,
 ) -> Result<Vec<String>> {
+    list_tables_with(read_txn, false)
+}
+
+/// [`list_tables_in_txn`] の本体。`interruptible` が真ならカタログの走査中に間引き付きで文の期限・切断検出を
+/// 確認する（Issue #3552。SET SCHEMA の依存確認用。他の呼び出し元は偽で従来どおり中断しない）。
+fn list_tables_with(
+    read_txn: &impl crate::storage::read_source::ReadSource,
+    interruptible: bool,
+) -> Result<Vec<String>> {
     // カタログ全体の列挙は参照先を確定できない読み取り（読み取り集合ではワイルドカード。Issue #2404）。
     crate::sql::read_set::record_wildcard();
     let table = match read_txn.open_table(CATALOG_TABLE) {
@@ -19564,6 +19628,10 @@ fn list_tables_in_txn(
     };
     let mut names = Vec::new();
     for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("catalog_scan_28")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (key, _value) = entry?;
         if names.len() >= MAX_LIST_TABLES {
             return Err(CatalogError::Invalid(format!(

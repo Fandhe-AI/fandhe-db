@@ -981,6 +981,13 @@ fn move_table_rows(
             .last()
             .map(|(t, op, _)| (t.clone(), old.to_string(), op.clone()));
         for (t, op, value) in &batch {
+            // 書き戻し側も間引き付きで確認する（Issue #3552）。
+            if interruptible {
+                if let Err(reason) = crate::interrupt::check_reason_at("job_write_1") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("job table scan interrupted".into()));
+                }
+            }
             let occupied = handle
                 .insert((t.as_str(), new, op.as_str()), value.as_slice())?
                 .is_some();
@@ -1036,6 +1043,12 @@ fn purge_table_rows(
         }
         resume_after = keys.last().cloned();
         for (t, tb, op) in &keys {
+            if interruptible {
+                if let Err(reason) = crate::interrupt::check_reason_at("job_write_2") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("job table scan interrupted".into()));
+                }
+            }
             handle.remove((t.as_str(), tb.as_str(), op.as_str()))?;
         }
         if !reached_limit {
@@ -2633,6 +2646,69 @@ mod tests {
             assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
             drop(wt);
             // 破棄したので、記録は元の表名のまま。
+            assert!(read_job(&db, &key("t1", "docs", &id)).is_some());
+            assert!(read_job(&db, &key("t2", "docs2", &id)).is_some());
+        }
+    }
+
+    /// 書き戻し側のループ（`job_write_1`・`job_write_2`）の確認点が、読み取り側とは別に名前付きで発火する。
+    /// 通過位置は、発火させない実行の通過列から求める。txn を破棄すれば何も変わらない。
+    #[test]
+    fn interruptible_job_write_back_fires_its_named_sites() {
+        use crate::interrupt::{install_fire_at_nth_check, take_site_log};
+        let (db, _g) = open_db("pj-interrupt-write-sites");
+        let id = op("op-1");
+        let wt = db.begin_write().expect("w");
+        for (t, tb) in [("t1", "docs"), ("t2", "docs2")] {
+            record_chunk_progress_in_txn(
+                &wt,
+                &key(t, tb, &id),
+                &hash("h"),
+                1,
+                rid(1),
+                100,
+                None,
+                false,
+            )
+            .expect("p");
+        }
+        wt.commit().expect("c");
+        type Run = fn(
+            &redb::WriteTransaction,
+        )
+            -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
+        let cases: [(&str, Run); 2] = [
+            ("job_write_2", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("job_write_1", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
+        ];
+        for (site, run) in cases {
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::MAX);
+            run(&wt).expect("calibration run");
+            drop(g);
+            let nth = take_site_log()
+                .iter()
+                .position(|rec| rec.0 == site)
+                .unwrap_or_else(|| panic!("{site} was never passed"));
+            drop(wt);
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::try_from(nth).expect("small"));
+            let r = run(&wt);
+            drop(g);
+            assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|rec| rec.3)
+                .map(|rec| rec.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            drop(wt);
             assert!(read_job(&db, &key("t1", "docs", &id)).is_some());
             assert!(read_job(&db, &key("t2", "docs2", &id)).is_some());
         }
