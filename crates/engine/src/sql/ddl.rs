@@ -1485,9 +1485,10 @@ fn run_alter_actions_in_txn(
 /// 共有 write txn で適用できる `ALTER TABLE` の形なら対象の表名を返す（`ADD COLUMN`・`DROP COLUMN`・
 /// `ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの複数アクション。および単独の
 /// `ADD [CONSTRAINT] UNIQUE／PRIMARY KEY／CHECK／FOREIGN KEY`・`DROP CONSTRAINT`・`RENAME TO`・
-/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552）。それ以外（`SET SCHEMA`・行セキュリティ・
-/// `DROP EXPRESSION`、およびそれらや制約・改名・型変更を含む複数アクション）は `None`
-/// （呼び出し元が writer を取る前に `0A000` で拒否する。fail-closed）。
+/// `RENAME COLUMN`・`ALTER COLUMN TYPE`。SQL-80・Issue #3313・#3552）。それ以外（`SET SCHEMA`・`DROP EXPRESSION`、
+/// およびそれらや制約・改名・型変更を含む複数アクション）は `None`（呼び出し元が writer を取る前に `0A000` で
+/// 拒否する。fail-closed）。行セキュリティの切替の単独形は、呼び出し元（`core/txn_ddl.rs`）が本関数より前に
+/// 権限・ポリシーの DDL と同じ入口へ回して受理する（Issue #3316）ため、ここでは `None` のままでよい。
 pub(crate) fn alter_table_in_txn_target(validated: &ValidatedAlterTable) -> Option<&str> {
     match validated {
         // 複数アクションの各アクションにも形式フィルタを適用する（DROP EXPRESSION や制約・改名・型変更を
@@ -1538,8 +1539,8 @@ fn multi_action_child_in_txn(action: &ValidatedAlterTable) -> bool {
 /// `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・`SET/DROP DEFAULT` と、それらだけの
 /// 複数アクション、および単独の制約の追加・削除・改名・型変更（[`execute_constraint_alter_in_txn`]）。
 /// 適用の本体は自動コミット側と同じ catalog の `*_in_txn` 本体で、スキーマは常に write txn 内のもの
-/// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（`SET SCHEMA`・行セキュリティ・
-/// `DROP EXPRESSION`・制約や改名や型変更を含む複数アクション）は `0A000`（何も適用しない）。
+/// （同じ Tx で作った表・前の文の変更を含む）を読む。それ以外の形（`SET SCHEMA`・`DROP EXPRESSION`・制約や
+/// 改名や型変更を含む複数アクション）は `0A000`（何も適用しない。行セキュリティの切替は呼び出し元が先に受理する）。
 /// 戻り値の第 2 要素は DROP COLUMN が道連れに削除した所有 SEQUENCE の内部 ID（commit 成功後に採番器から捨てる）、
 /// 第 3 要素は全アクションのうちカタログを変えたものがあったか（`false` は全て冪等な no-op。呼び出し元が
 /// DDL を積んだ印を巻き戻すのに使う）。

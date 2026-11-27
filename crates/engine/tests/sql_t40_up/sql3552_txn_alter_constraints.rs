@@ -853,6 +853,35 @@ fn multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit()
     auto(&core, "alice", sql);
 }
 
+/// 共有 write txn（明示・暗黙 Tx）で今も拒否する `ALTER TABLE` の単独形（`SET SCHEMA`・`ALTER COLUMN ... DROP
+/// EXPRESSION`）と、`SET SCHEMA`・行セキュリティの切替を含む複数アクションの SQLSTATE を固定する（設計記録の
+/// 拒否一覧の根拠。行セキュリティの切替の単独形は #3316 で受理しており、ここには含めない）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn single_forms_still_rejected_in_a_transaction_and_their_mixes() {
+    let (core, _g) = new_core("sql3552-single-rejected");
+    auto(
+        &core,
+        "alice",
+        "CREATE TABLE gt (id BIGINT PRIMARY KEY, g BIGINT GENERATED ALWAYS AS (id + 1) STORED)",
+    );
+    for (sql, code) in [
+        ("ALTER TABLE gt SET SCHEMA s", "0A000"),
+        ("ALTER TABLE gt ALTER COLUMN g DROP EXPRESSION", "0A000"),
+        ("ALTER TABLE gt ADD COLUMN x TEXT, SET SCHEMA s", "42601"),
+        (
+            "ALTER TABLE gt ADD COLUMN x TEXT, ENABLE ROW LEVEL SECURITY",
+            "0A000",
+        ),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, &mut session, &mut txn, "BEGIN");
+        assert_eq!(tx_code(&core, &mut session, &mut txn, sql), code, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+}
+
 #[test]
 fn other_tenants_cannot_observe_or_alter_pending_constraint_changes() {
     // 3 テナント: alice が Tx 内で制約・改名を積む間、bob・carol には旧スキーマと自分の行だけが見える。

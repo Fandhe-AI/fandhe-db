@@ -752,9 +752,10 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   （`sql80_txn_table_ddl.rs`）で固定した
 - `ROLLBACK TO`: 本 Issue では暫定で `0A000`（名前付き・PL/pgSQL の内部 savepoint の両方）、DDL 後の `SAVEPOINT` は
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
-- `ALTER TABLE` のうち Tx 内で今も拒否する形（`0A000`。何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。下記の #3552 の実装記録）:
-  - 単独形: `SET SCHEMA`・行セキュリティの切替（`ENABLE`・`DISABLE`・`FORCE ROW LEVEL SECURITY`）・`ALTER COLUMN ... DROP EXPRESSION`
-  - 複数アクションの中: 制約の追加・削除・型変更・`DROP EXPRESSION` を含む形は `0A000`（自動コミットの複数アクションも制約・型変更の混在は `0A000`）。`RENAME TO`・`RENAME COLUMN` と他のアクションの混在は構文検証が `42601` で拒否する（自動コミットと同じ）
+- `ALTER TABLE` のうち Tx 内で今も拒否する形（何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。行セキュリティの切替の単独形は #3316 で受理している。下記の #3552 の実装記録）。根拠は `alter_table_in_txn_target`（`sql/ddl.rs`）が `None` を返す形と、`into_validated_alter_table`（`sql/allowlist.rs`）の拒否で、`single_forms_still_rejected_in_a_transaction_and_their_mixes`・`multi_action_alter_with_unsupported_members_is_rejected_by_kind`・`multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit` が固定する:
+  - 単独形（`0A000`）: `SET SCHEMA`・`ALTER COLUMN ... DROP EXPRESSION`
+  - 複数アクション（`0A000`）: 制約の追加・削除・型変更・`DROP EXPRESSION`・行セキュリティの切替を含む形（自動コミットの複数アクションも、制約・型変更・行セキュリティの混在は `0A000`）
+  - 複数アクション（`42601`。構文検証が拒否。自動コミットと同じ）: `RENAME TO`・`RENAME COLUMN`・`SET SCHEMA` と他のアクションの混在
   - `ALTER TABLE` 以外の形（`CREATE TABLE ... AS`・SCHEMA 配下の対象・一時表の DDL など）の受理状況は、「明示トランザクション内の DDL の方式」節の表を正とする（本節では重ねて列挙しない。既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
   `sql_t01_39` を流して緑（DDL と DML が混ざる commit を含む）。`make change-log-oracle` の全体（2 段）は未検証
