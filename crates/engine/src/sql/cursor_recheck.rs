@@ -311,23 +311,6 @@ fn lookup_error(e: CatalogError) -> SqlSurfaceError {
     }
 }
 
-/// 利用者が書いた名前（起点 `roots`）が属する SCHEMA ID（`#<id>.` キー。裸の名前は SCHEMA を持たない）。重複は除く。
-/// 宣言時の名前解決で USAGE を確認した対象だけで、ビューの展開先の SCHEMA は含めない（展開先の USAGE は呼び出し時に
-/// 要求されない。定義の照合 `fingerprint` は引き続き展開先まで含める）。
-fn schema_ids_of(roots: &[String]) -> Vec<u64> {
-    let mut out: Vec<u64> = Vec::new();
-    for name in roots {
-        if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
-            crate::catalog::namespace::RelationKey::parse(name.as_str())
-        {
-            if !out.contains(&schema_id) {
-                out.push(schema_id);
-            }
-        }
-    }
-    out
-}
-
 /// 定義の指紋が占める保持量（同一性・実表の定義・版）。可視性の指紋の予算の起点になり、指紋全体で 1 つの上限
 /// （ADR D5。[`MAX_IDENTITY_BYTES`]）に収める。指紋の計算自体が同じ上限で打ち切るため、ここでは合算だけを行う。
 fn fingerprint_bytes(entries: &[RelationFingerprintEntry]) -> usize {
@@ -446,28 +429,24 @@ pub(crate) fn capture_premise_in_txn<R: ReadSource>(
 ) -> Result<HeldCursorPremise, SqlSurfaceError> {
     let tenant = ctx.tenant_id();
     let needs_acl = Principal::from_session(session).needs_acl_lookup();
-    // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、ゲートが評価した全参照先（起点・解析が確認した名前・解決済み
-    // トークン列にだけ現れる名前）のそれぞれに `SELECT` の要求が記録されていること。要求が欠けた記録は、`REVOKE` 後も再検査が
-    // 空の要求で通ってしまう（fail-closed に拒否する）。ゲートの記録（`require_read_privileges_*_recorded`）は、評価した名前
-    // すべてに要求を持つので、正常な宣言は拒否されない。
-    let token_names = crate::sql::search_path::resolved_relation_ref_names(record.tokens());
+    // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、ゲートが評価した全参照先（記録の `names`。解決済みトークン列から
+    // 収集した名前 ∪ 解析が確認した名前）と、呼び出し元が渡した起点のそれぞれに `SELECT` の要求が記録されていること。要求が欠けた
+    // 記録は、`REVOKE` 後も再検査が空の要求で通ってしまう（fail-closed に拒否する）。ここでは名前を導き直さず、記録だけを見る。
     if needs_acl
         && roots
             .iter()
             .map(String::as_str)
             .chain(record.parsed_relations().iter().map(String::as_str))
-            .chain(token_names.iter().map(String::as_str))
+            .chain(record.names().iter().map(String::as_str))
             .any(|n| !record.has_select_requirement(n))
     {
         return Err(SqlSurfaceError::Internal {
             detail: "cursor premise lacks a privilege requirement".to_string(),
         });
     }
-    // SCHEMA の USAGE の再検査の対象は、利用者が書いた名前（呼び出し元の起点と、ゲートが評価したトークン列から導いた名前）。
-    // ビューの展開先は含めない（展開先の USAGE は呼び出し時に要求されず、含めると宣言が通るのに最初の再検査が `42501` になる）。
-    let mut written = roots.clone();
-    written.extend(token_names);
-    let schema_ids = schema_ids_of(&written);
+    // SCHEMA の `USAGE` の再検査の対象は、ゲートが評価した名前から導いて記録した SCHEMA（`record.schema_ids()`）。ビューの展開先は
+    // ゲートが評価しないので含まれない（展開先の `USAGE` は呼び出し時に要求されず、含めると宣言が通るのに最初の再検査が `42501` になる）。
+    let schema_ids = record.schema_ids().to_vec();
     let (wants, tokens, parsed_relations) = record.into_parts();
     // 権限の要求の件数・列数の上限は、宣言時のゲートと同じ検査を通す（untrusted 入力）。
     read::recorded_relation_names(&wants)?;

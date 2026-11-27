@@ -124,29 +124,35 @@ fn session() -> SessionState {
     s
 }
 
-/// 権限ゲートの評価点（`require_read_privileges_resolved_recorded`）に、名前解決済みのトークン列と解析が確認した名前を渡して
-/// 記録を受け取る（本番の宣言と同じ入口。要求を組み立て直さない）。ゲートが拒否すれば panic する。
+/// 権限ゲートの宣言用の評価点（`require_read_privileges_resolved_recorded_in_txn`）に、名前解決済みのトークン列と解析が確認した名前を
+/// 渡して記録を受け取る（本番の宣言と同じ入口。要求を組み立て直さない）。ゲートが拒否すれば panic する。
 fn gate_record(
     storage: &Storage,
     session: &SessionState,
     tokens: &[Token],
     parsed: &[String],
 ) -> GateRecord {
+    gate_record_in(&begin_read(storage), session, tokens, parsed).expect("the gate accepts")
+}
+
+/// [`gate_record`] の、読み取り源を呼び出し元が渡す版（拒否も返す）。
+fn gate_record_in<R: ReadSource>(
+    src: &R,
+    session: &SessionState,
+    tokens: &[Token],
+    parsed: &[String],
+) -> Result<GateRecord, SqlSurfaceError> {
     use crate::sql::privilege_gate::read::{
-        require_read_privileges_resolved_recorded, ParsedScope, ReadRequirement,
+        require_read_privileges_resolved_recorded_in_txn, ReadRequirement,
     };
-    require_read_privileges_resolved_recorded(
-        storage,
+    require_read_privileges_resolved_recorded_in_txn(
+        src,
         TENANT,
         session,
         tokens,
         ReadRequirement::Select,
-        ParsedScope {
-            read_snap: None,
-            parsed_relations: parsed,
-        },
+        parsed,
     )
-    .expect("the gate accepts")
 }
 
 fn begin_read(storage: &Storage) -> redb::ReadTransaction {
@@ -1452,7 +1458,7 @@ fn existing_want_only_candidate_joins_the_roots() {
 /// SCHEMA の USAGE は呼び出し元が渡した起点だけで要求する。解析・要求が運んできた名前（ビューの展開先など）が USAGE の
 /// 無い SCHEMA に属していても、宣言は通り、最初の再検査も `ok` になる。
 #[test]
-fn schema_usage_is_required_for_roots_only() {
+fn schema_usage_is_not_required_for_names_outside_the_gate_record() {
     let f = fixture("usage-roots-only");
     let s = session();
     f.storage
@@ -1478,9 +1484,9 @@ fn schema_usage_is_required_for_roots_only() {
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
-            [Want::all("v", PRIV_SELECT), Want::all(&key, PRIV_SELECT)].concat(),
+            Want::all("v", PRIV_SELECT),
             Vec::new(),
-            vec!["v".to_string(), key.clone()],
+            vec!["v".to_string()],
         ),
     )
     .expect("capture");
@@ -2207,4 +2213,117 @@ fn record_missing_a_token_only_reference_is_rejected_at_declaration() {
     )
     .expect_err("a token-only reference without a requirement must be rejected");
     assert!(format!("{err:?}").contains("lacks a privilege requirement"));
+}
+
+/// 検査項目 SCHEMA の `USAGE`: 解析が直接解決した名前（`parsed_relations`）にだけ現れる SCHEMA 内の表（`roots`・トークン列には無い）も、
+/// ゲートの記録の `schema_ids` に入り、`USAGE` の取り消しで再検査が `42501` になる（呼び出し元が同じ名前を `roots` に渡す契約に頼らない）。
+#[test]
+fn parsed_only_schema_reference_is_usage_checked_from_the_record() {
+    let f = fixture("parsed-only-usage");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let key = format!("#{sid}.st");
+    f.storage
+        .create_table(&TableSchema::new(
+            &key,
+            vec![ColumnDef::new("embedding", ColumnType::Vector(2), false)],
+        ))
+        .expect("create table in schema");
+    grant(&f.storage, TENANT, &key, PRIV_SELECT);
+    let set_usage = |bits: u16| {
+        let txn = f.storage.begin_write_txn().expect("begin write");
+        upsert_acl_in_txn(
+            &txn,
+            TENANT,
+            &PrivilegeObject::Schema(sid),
+            ROLE,
+            GRANTOR,
+            bits,
+            0,
+        )
+        .expect("schema acl");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    };
+    set_usage(crate::catalog::privilege::PRIV_USAGE);
+    let record = gate_record(&f.storage, &s, &[], std::slice::from_ref(&key));
+    assert_eq!(record.schema_ids(), &[sid]);
+    let premise =
+        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
+            .expect("capture");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    set_usage(0);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "42501"
+    );
+}
+
+/// 検査項目 relation の `SELECT`（解析が確認した名前）: 記録の `wants` から、`SELECT` の取り消しで再検査が `42501` になる。
+#[test]
+fn parsed_relation_select_revoke_closes_via_the_record() {
+    let f = fixture("parsed-select-revoke");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let record = gate_record(&f.storage, &s, &[], &["v".to_string()]);
+    let premise =
+        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
+            .expect("capture");
+    grant(&f.storage, TENANT, "v", 0);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "42501"
+    );
+}
+
+/// 読み取り源の一致: ゲートは呼び出し元の Tx の読み取り源で評価する。未 commit の `REVOKE` を持つ Tx では、確定済みに付与が
+/// 残っていても、ゲートが拒否する（確定済み側の付与で記録が作られない）。
+#[test]
+fn the_gate_evaluates_on_the_callers_read_source() {
+    let f = fixture("gate-caller-source");
+    let s = session();
+    grant(&f.storage, TENANT, "v", PRIV_SELECT);
+    let w = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &w,
+        TENANT,
+        &PrivilegeObject::Table("v".to_string()),
+        ROLE,
+        GRANTOR,
+        0,
+        0,
+    )
+    .expect("uncommitted revoke");
+    let err = gate_record_in::<redb::WriteTransaction>(&w, &s, &[], &["v".to_string()])
+        .expect_err("rejected");
+    assert_eq!(err.wire_code(), "42501");
+    // 確定済みの読み取り源なら、付与が残っているので通る。
+    assert!(gate_record_in(&begin_read(&f.storage), &s, &[], &["v".to_string()]).is_ok());
 }
