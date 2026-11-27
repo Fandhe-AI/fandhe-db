@@ -115,29 +115,41 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// - `INSERT ... SELECT`（#3548）・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。独自の read txn を開く）
 /// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
+///
+/// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
+/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3533）。
+/// `EXPLAIN`（ANALYZE なし）は計画と世代照合だけで完結するため `USING PLAN` を伴う形も受理する。
 fn explain_allowed_after_ddl(parsed: &ParsedSql) -> bool {
+    explain_allowed_after_ddl_inner(parsed, false)
+}
+
+fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: bool) -> bool {
     use crate::sql::allowlist::{CteExplainMain, ExplainTarget};
-    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
-    use crate::sql::explain_dml::ExplainDml;
-    use crate::sql::insert_explain::ExplainInsertTarget;
-    let target_ok = |t: &ExplainTarget| match t {
-        ExplainTarget::Search(_)
-        | ExplainTarget::Aggregate(_)
+    match t {
+        ExplainTarget::Search(v) => !analyze || v.using_plan().is_none(),
+        ExplainTarget::Aggregate(_)
         | ExplainTarget::Scan(_)
         | ExplainTarget::Join(_)
         | ExplainTarget::SetOperation(_) => true,
         ExplainTarget::Cte(v) => !matches!(v.main, CteExplainMain::Buffered(_)),
-    };
+    }
+}
+
+fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
+    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+    use crate::sql::explain_dml::ExplainDml;
+    use crate::sql::insert_explain::ExplainInsertTarget;
+    let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
     let dml_ok = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
     let insert_ok = |t: &ExplainInsertTarget| matches!(t, ExplainInsertTarget::Values(_));
     match parsed {
         ParsedSql::Statement(Statement::Explain(t)) => target_ok(t),
         ParsedSql::ExplainInsert(t) => insert_ok(t),
         ParsedSql::ExplainDml(d) => dml_ok(d),
-        ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl(inner),
+        ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(inner, analyze),
         // `EXPLAIN (VERBOSE)` は `output:` の列導出（Describe）が確定済みカタログを引くため未結線（#3533）。
         ParsedSql::ExplainVerbose(_) => false,
-        ParsedSql::ExplainAnalyze(ea) => target_ok(&ea.target),
+        ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
         // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement`・`check_post_ddl_triggers` を
         // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {

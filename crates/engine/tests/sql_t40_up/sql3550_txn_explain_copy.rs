@@ -376,6 +376,26 @@ fn explain_verbose_after_ddl_is_rejected_with_0a000() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
+/// `EXPLAIN ANALYZE ... USING PLAN` は対象を実行するため、DDL 済みの Tx では素の `SELECT ... USING PLAN` と同じ `0A000`
+/// （拒否ゲートの迂回を防ぐ。受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn explain_analyze_using_plan_after_ddl_is_rejected_with_0a000() {
+    let (core, _guard) = new_core("sql3550-analyze-using-plan");
+    let mut session = ddl_session();
+    let plain = "SELECT id FROM t USING PLAN('find a') LIMIT 5";
+    for sql in [plain.to_string(), format!("EXPLAIN ANALYZE {plain}")] {
+        let mut txn = ddl_tx(&core, &mut session);
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, &sql),
+            "0A000",
+            "{sql}"
+        );
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+}
+
 /// DDL 済みの Tx の `EXPLAIN ANALYZE <DML>` は同じ Tx で実際に実行し、ROLLBACK で巻き戻る。
 #[test]
 fn explain_analyze_dml_runs_inside_the_ddl_transaction() {
