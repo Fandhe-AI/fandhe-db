@@ -1045,15 +1045,24 @@ impl EngineCore {
         values: &[Option<Vec<u8>>],
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        let read_snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        {
-            match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // Issue #3551: DDL 済みの Tx の Bind は、再 parse・検証・ビュー展開の名前解決を write txn の内容
+        // （重ね見）で行う。重ね見は拒否の判定（ビュー展開・`ON CONFLICT ON CONSTRAINT` 等）も兼ねる。
+        let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+            &self.storage,
+            txn,
+            session,
+        )?;
+        super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
+        // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
+        // （版が食い違う文は再 Parse して公告済みの内容と照合する）。
+        if refresh && (txn.has_ddl() || prepared.catalog_view().is_some()) {
+            let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
+            let prepared = refreshed.as_ref().unwrap_or(prepared);
+            let read_snap = Self::begin_snapshot_of(txn)?;
+            return self
+                .bind_prepared_in_session_snap(session, prepared, values, read_snap, None, false);
+        }
+        let read_snap = Self::begin_snapshot_of(txn)?;
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める読み取り源（`refresh_prepared_in_txn` と同じ選択。
         // 公開 Bind API 経由でも wire の Bind と同じ名前解決にする。Issue #3547）。
         let writer_src = if refresh {
@@ -1064,6 +1073,49 @@ impl EngineCore {
         self.bind_prepared_in_session_snap(
             session, prepared, values, read_snap, writer_src, refresh,
         )
+    }
+
+    /// 明示 Tx が writer 取得前なら `BEGIN` 時点のスナップショット（それ以外は `None`）。
+    fn begin_snapshot_of<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::ReadTransaction>, SqlSurfaceError> {
+        if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
+            match txn.read_source()? {
+                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Ok(Some(snap)),
+                _ => Ok(None),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// [`Self::parse_sql_prepared_with_declared_in_session`] の明示トランザクション対応版（拡張クエリの Parse。
+    /// Issue #3551）。DDL を積んだ Tx では、write txn 上の表スキーマ（重ね見）で解析し、同じ Tx で作った表・
+    /// 追加した列を参照する文も Parse できるようにする。結果の準備済み文には Tx の表・索引の見え方の版を刻み、
+    /// Bind・Execute が現在の版と照合する（食い違えば再 Parse して公告済みの内容と照合する）。
+    /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
+    /// （一時表は永続カタログの DDL の影響を受けない）。
+    pub fn parse_sql_prepared_with_declared_in_txn(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        sql: &str,
+        declared: &[Option<crate::sql::params::DeclaredParamType>],
+    ) -> Result<super::PreparedSql, SqlSurfaceError> {
+        let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
+            &self.storage,
+            txn,
+            session,
+            sql,
+        )?;
+        let mut prepared =
+            self.parse_sql_prepared_with_declared_in_session(session, sql, declared)?;
+        // 束縛ロールの ACL 判定は確定済みカタログを引く（Issue #3551・D7。受け皿は #3533）。
+        super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
+        if matches!(prepared.route, PreparedRoute::Plain) {
+            prepared.catalog_view = txn.catalog_view();
+        }
+        Ok(prepared)
     }
 
     /// portal の Execute 直前の読み取り権限の再検査（SQL-40・Issue #1967）。拡張クエリの Execute が、
@@ -1193,6 +1245,12 @@ impl EngineCore {
                 txn.read_source(),
                 Ok(crate::sql::transaction::TxnReadSource::BeginSnapshot(_))
             )
+    }
+
+    /// 明示トランザクションが表・索引の DDL を積んでいるか（Issue #3551）。wire 層が、Parse 時の解決結果を使い回さず
+    /// Bind で write txn 上のスキーマにより再検証すべきかの判定に使う。
+    pub fn txn_has_ddl(txn: &crate::sql::transaction::SessionTransaction<'_>) -> bool {
+        txn.has_ddl()
     }
 
     /// 準備済み文のトークン列に現れる SCHEMA 修飾の内部キー（`#<id>.<名前>`。解決器だけが作れる）から

@@ -1,0 +1,804 @@
+//! DDL を積んだ明示 Tx で、拡張クエリ（Parse／Bind／Execute）の文を受理する結合テスト（Issue #3551。
+//! SQL-80・SQL-31 のポインタ。設計記録: `docs/design/explicit-transaction.md` V7）。
+//!
+//! wire-server の拡張クエリ経路と同じ呼び出し順（txn 対応の Parse → `refresh_prepared_in_txn` →
+//! `bind_refreshed_in_txn` → `describe_parsed_in_txn` → `execute_prepared_in_txn`）で、同じ Tx の DDL の後の
+//! `INSERT`・`SELECT`・`UPDATE`・`DELETE`・`TRUNCATE` が通ること、DDL の前に Parse した文が古いスキーマで実行されない
+//! こと、テナント境界が簡易クエリと同じであることを固定する。照合の根拠を持たない生の `ParsedSql` を拒否する安全弁は
+//! `sql80_txn_table_ddl.rs` の `extended_execute_after_ddl_is_rejected_for_everything_but_ddl` が固定する。
+
+use std::sync::Arc;
+
+use engine::core::{EngineCore, PreparedSql};
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        CleanupGuard(path),
+    )
+}
+
+fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+/// DDL 権限を持ち、解決テナントを束縛したセッション（wire-server の接続と同じ）。
+fn session_for(tenant: &str) -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    assert!(session.bind_resolution_tenant(tenant));
+    session
+}
+
+const CREATE_T: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)";
+
+fn simple<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+}
+
+fn simple_ok<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> SqlOutcome {
+    simple(core, tenant, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn parse<'a>(
+    core: &'a EngineCore,
+    session: &SessionState,
+    txn: &SessionTransaction<'a>,
+    sql: &str,
+) -> Result<Arc<PreparedSql>, SqlSurfaceError> {
+    core.parse_sql_prepared_with_declared_in_txn(session, txn, sql, &[])
+        .map(Arc::new)
+}
+
+fn text(v: &str) -> Option<Vec<u8>> {
+    Some(v.as_bytes().to_vec())
+}
+
+/// Bind まで（wire の Bind と同じ順）。portal に相当する `(準備済み文, 束縛済みの文)` を返す。
+fn bind<'a>(
+    core: &'a EngineCore,
+    session: &SessionState,
+    txn: &SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+    values: &[Option<Vec<u8>>],
+) -> Result<(Arc<PreparedSql>, engine::core::ParsedSql), SqlSurfaceError> {
+    let refreshed = core.refresh_prepared_in_txn(session, txn, prepared)?;
+    let parsed = core.bind_refreshed_in_txn(session, txn, &refreshed, values)?;
+    core.describe_parsed_in_txn(session, txn, &parsed)?;
+    Ok((refreshed, parsed))
+}
+
+fn execute<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    portal: &(Arc<PreparedSql>, engine::core::ParsedSql),
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_prepared_in_txn(&ctx(tenant), session, txn, &portal.0, &portal.1)
+}
+
+/// Parse → Bind → Execute を 1 回で行う。
+fn ext<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+    values: &[Option<Vec<u8>>],
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    let prepared = parse(core, session, txn, sql)?;
+    let portal = bind(core, session, txn, &prepared, values)?;
+    execute(core, tenant, session, txn, &portal)
+}
+
+fn ext_ok<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+    values: &[Option<Vec<u8>>],
+) -> SqlOutcome {
+    ext(core, tenant, session, txn, sql, values).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+fn rows(outcome: SqlOutcome) -> usize {
+    match outcome {
+        SqlOutcome::Query(result) => result.rows.len(),
+        other => panic!("expected Query, got {other:?}"),
+    }
+}
+
+/// 自動コミット（別セッション）で件数を数える。`Err` は `wire_code`。
+fn committed_rows(core: &EngineCore, tenant: &str, sql: &str) -> Result<usize, &'static str> {
+    let mut s = SessionState::default();
+    match core.execute_sql_in_session(&ctx(tenant), &mut s, sql) {
+        Ok(outcome) => Ok(rows(outcome)),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
+/// 拡張クエリの結果の `wire_code`（成功は `Ok`）。
+fn code(r: Result<SqlOutcome, SqlSurfaceError>) -> Result<(), &'static str> {
+    r.map(|_| ()).map_err(|e| e.wire_code())
+}
+
+#[test]
+fn create_table_then_extended_dml_commits_and_rolls_back() {
+    for commit in [true, false] {
+        let (core, _guard) = new_core("sql3551-create");
+        let mut session = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+        simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+        for (id, body) in [("1", "a"), ("2", "b"), ("3", "c")] {
+            ext_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                &format!(
+                    "INSERT INTO t (id, body) VALUES ($1, $2) USING OPERATION_ID 'op-ins-{id}'"
+                ),
+                &[text(id), text(body)],
+            );
+        }
+        let n = rows(ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id, body FROM t ORDER BY id",
+            &[],
+        ));
+        assert_eq!(n, 3);
+        ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "UPDATE t SET body = $1 WHERE id = $2",
+            &[text("z"), text("1")],
+        );
+        ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "DELETE FROM t WHERE id = $1",
+            &[text("2")],
+        );
+        assert_eq!(
+            rows(ext_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                "SELECT id FROM t",
+                &[]
+            )),
+            2
+        );
+        if commit {
+            simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+            assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(2));
+        } else {
+            simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(
+                committed_rows(&core, "alice", "SELECT id FROM t"),
+                Err("42P01")
+            );
+        }
+        assert_eq!(txn.status(), TransactionStatus::Idle);
+    }
+}
+
+#[test]
+fn truncate_after_ddl_through_extended_path() {
+    let (core, _guard) = new_core("sql3551-truncate");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    ext_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-trunc-1'",
+        &[],
+    );
+    ext_ok(&core, "alice", &mut session, &mut txn, "TRUNCATE t", &[]);
+    assert_eq!(
+        rows(ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id FROM t",
+            &[]
+        )),
+        0
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+}
+
+#[test]
+fn add_column_then_extended_insert_and_select_see_the_new_column() {
+    let (core, _guard) = new_core("sql3551-add-column");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    ext_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id, body, c) VALUES ($1, $2, $3) USING OPERATION_ID 'op-col-1'",
+        &[text("1"), text("a"), text("x")],
+    );
+    assert_eq!(
+        rows(ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id, body, c FROM t ORDER BY id",
+            &[]
+        )),
+        1
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id, c FROM t"), Ok(1));
+}
+
+/// DDL の前に Parse した文は、DDL の後の Bind で再 Parse して照合する（古いスキーマで実行しない）。
+#[test]
+// intentional: docs/design/explicit-transaction.md
+fn statement_parsed_before_ddl_is_replanned_or_rejected_at_bind() {
+    let (core, _guard) = new_core("sql3551-replan");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let insert = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, body) VALUES ($1, $2) USING OPERATION_ID 'op-replan-1'",
+    )
+    .expect("parse insert");
+    let star = parse(&core, &session, &txn, "SELECT * FROM t").expect("parse star");
+    let id_only = parse(&core, &session, &txn, "SELECT id FROM t").expect("parse id");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    // (a) 列リスト付きの INSERT は、同じ文のまま新しいスキーマで通る。
+    let portal = bind(&core, &session, &txn, &insert, &[text("1"), text("a")]).expect("bind");
+    execute(&core, "alice", &mut session, &mut txn, &portal).expect("insert after ddl");
+    // (c) 関係の無い列の追加では、結果列が変わらない文は通る。
+    let portal = bind(&core, &session, &txn, &id_only, &[]).expect("bind id");
+    assert_eq!(
+        rows(execute(&core, "alice", &mut session, &mut txn, &portal).expect("select id")),
+        1
+    );
+    // (b) `SELECT *` は結果列が変わるため 0A000（公告済みの結果列と食い違う）。
+    let err = bind(&core, &session, &txn, &star, &[]).expect_err("result type changed");
+    assert_eq!(err.wire_code(), "0A000");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+#[test]
+fn statement_referencing_a_dropped_column_fails_at_bind_with_42703() {
+    let (core, _guard) = new_core("sql3551-drop-column");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let sel = parse(&core, &session, &txn, "SELECT body FROM t").expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t DROP COLUMN body",
+    );
+    let err = bind(&core, &session, &txn, &sel, &[]).expect_err("dropped column");
+    assert_eq!(err.wire_code(), "42703");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// Bind の後に同じ Tx で DDL が入った portal は、古いスキーマで実行せず 0A000 で Tx を失敗にする。
+#[test]
+// tracked: #3533
+fn portal_bound_before_ddl_is_rejected_at_execute() {
+    let (core, _guard) = new_core("sql3551-stale-portal");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    let prepared = parse(&core, &session, &txn, "SELECT id FROM t").expect("parse");
+    let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    let err = execute(&core, "alice", &mut session, &mut txn, &portal).expect_err("stale portal");
+    assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // Bind からやり直せば通る。
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let portal = bind(&core, &session, &txn, &prepared, &[]).expect("rebind");
+    execute(&core, "alice", &mut session, &mut txn, &portal).expect("execute");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+#[test]
+// tracked: #3533
+fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
+    let (core, _guard) = new_core("sql3551-rollback");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    // (a) Tx 内で作った表への Parse → ROLLBACK → 次の Tx の Bind は 42P01。
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY)",
+    );
+    let on_u = parse(&core, &session, &txn, "SELECT id FROM u").expect("parse in window");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let err = bind(&core, &session, &txn, &on_u, &[]).expect_err("table is gone");
+    assert_eq!(err.wire_code(), "42P01");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // (b) SAVEPOINT の後の ADD COLUMN を使う INSERT を Parse → ROLLBACK TO → Bind は 42703。
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, "SAVEPOINT sp");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    let uses_c = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, c) VALUES ($1, $2) USING OPERATION_ID 'op-rb-1'",
+    )
+    .expect("parse in window");
+    let portal = bind(&core, &session, &txn, &uses_c, &[text("1"), text("x")]).expect("bind");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK TO sp");
+    // (c) ROLLBACK TO の前に Bind した portal は Execute で 0A000。
+    let err = execute(&core, "alice", &mut session, &mut txn, &portal).expect_err("stale portal");
+    assert_eq!(err.wire_code(), "0A000");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, "SAVEPOINT sp");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    let uses_c = parse(&core, &session, &txn, "SELECT c FROM t").expect("parse in window");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK TO sp");
+    let err = bind(&core, &session, &txn, &uses_c, &[]).expect_err("column was rolled back");
+    assert_eq!(err.wire_code(), "42703");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // (d) DDL の窓で Parse した SELECT は COMMIT の後の Bind で再 Parse され、通る（列は同じ）。
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    let sel = parse(&core, &session, &txn, "SELECT id, body FROM t").expect("parse in window");
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    let portal = bind(&core, &session, &txn, &sel, &[]).expect("bind after commit");
+    execute(&core, "alice", &mut session, &mut txn, &portal).expect("execute after commit");
+}
+
+/// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が一致し、期待値のとおりになる。
+#[test]
+// tracked: #3533
+fn extended_and_simple_paths_agree_after_ddl() {
+    // (文, 期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
+    let statements: [(&str, Result<(), &str>); 12] = [
+        (
+            "INSERT INTO t (id, body) VALUES (5, 'e') USING OPERATION_ID 'op-diff-5'",
+            Ok(()),
+        ),
+        ("SELECT id, body FROM t ORDER BY id", Ok(())),
+        ("SELECT count(*) FROM t", Ok(())),
+        ("UPDATE t SET body = 'u' WHERE id = 1", Ok(())),
+        ("DELETE FROM t WHERE id = 1", Ok(())),
+        ("TRUNCATE t", Ok(())),
+        ("SHOW TimeZone", Ok(())),
+        ("CREATE INDEX t_body_i ON t (body)", Ok(())),
+        // 拒否される形（簡易クエリと同じ SQLSTATE）。
+        ("EXPLAIN SELECT id FROM t", Err("0A000")),
+        (
+            "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
+            Err("0A000"),
+        ),
+        ("SELECT id FROM no_such_table", Err("42P01")),
+        ("SELECT no_such_column FROM t", Err("42703")),
+    ];
+    for (sql, expected) in statements {
+        let (core, _guard) = new_core("sql3551-diff");
+        let mut s1 = session_for("alice");
+        let mut t1 = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut s1, &mut t1, CREATE_T);
+        simple_ok(
+            &core,
+            "alice",
+            &mut s1,
+            &mut t1,
+            "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-seed-1'",
+        );
+        let mut views = Vec::new();
+        for use_ext in [false, true] {
+            let mut s = session_for("alice");
+            let mut t = core.new_session_transaction();
+            simple_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+            simple_ok(
+                &core,
+                "alice",
+                &mut s,
+                &mut t,
+                "ALTER TABLE t ADD COLUMN extra TEXT",
+            );
+            let r = if use_ext {
+                ext(&core, "alice", &mut s, &mut t, sql, &[])
+            } else {
+                simple(&core, "alice", &mut s, &mut t, sql)
+            };
+            views.push(code(r));
+            let _ = simple(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        }
+        assert_eq!(views[0], expected, "simple: {sql}");
+        assert_eq!(views[1], expected, "extended: {sql}");
+    }
+}
+
+/// 3 テナント: DDL 済みの Tx の拡張クエリでも他テナントの行・件数・存在が見えず、更新も及ばない。
+#[test]
+// intentional: docs/design/explicit-transaction.md
+fn extended_path_keeps_the_tenant_boundary_after_ddl() {
+    let (core, _guard) = new_core("sql3551-tenants");
+    let mut owner = session_for("alice");
+    core.execute_sql_in_session(&ctx("alice"), &mut owner, CREATE_T)
+        .expect("create");
+    for (tenant, id) in [("alice", 1), ("bob", 2), ("carol", 3)] {
+        let mut s = session_for(tenant);
+        core.execute_sql_in_session(
+            &ctx(tenant),
+            &mut s,
+            &format!(
+                "INSERT INTO t (id, body) VALUES ({id}, '{tenant}') USING OPERATION_ID 'op-{tenant}'"
+            ),
+        )
+        .unwrap_or_else(|e| panic!("seed {tenant}: {e:?}"));
+        assert_eq!(committed_rows(&core, tenant, "SELECT id FROM t"), Ok(1));
+    }
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    // 結果にも件数にも alice の行だけが現れる（簡易クエリと同じ出力）。
+    for sql in ["SELECT * FROM t", "SELECT count(*) FROM t"] {
+        let via_ext = ext_ok(&core, "alice", &mut session, &mut txn, sql, &[]);
+        let via_simple = simple_ok(&core, "alice", &mut session, &mut txn, sql);
+        assert_eq!(format!("{via_ext:?}"), format!("{via_simple:?}"), "{sql}");
+        if sql.contains('*') && !sql.contains("count") {
+            assert_eq!(rows(via_ext), 1, "{sql}");
+        }
+    }
+    // WHERE なしの UPDATE・DELETE も alice の 1 行にしか及ばない。
+    let upd = ext_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "UPDATE t SET body = 'z'",
+        &[],
+    );
+    let del = ext_ok(&core, "alice", &mut session, &mut txn, "DELETE FROM t", &[]);
+    assert!(format!("{upd:?}").contains('1'), "{upd:?}");
+    assert!(format!("{del:?}").contains('1'), "{del:?}");
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+    // bob・carol の行は変わらない。
+    assert_eq!(committed_rows(&core, "bob", "SELECT id FROM t"), Ok(1));
+    assert_eq!(committed_rows(&core, "carol", "SELECT id FROM t"), Ok(1));
+    // bob が Parse した文を alice のセッションで Bind すると、解決テナントの照合で必ず拒否される。
+    let mut bob = session_for("bob");
+    let mut bob_txn = core.new_session_transaction();
+    simple_ok(&core, "bob", &mut bob, &mut bob_txn, "BEGIN");
+    let bobs = parse(&core, &bob, &bob_txn, "SELECT id FROM t").expect("bob parse");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN d TEXT",
+    );
+    let err = bind(&core, &session, &txn, &bobs, &[]).expect_err("another tenant's statement");
+    assert_eq!(err.wire_code(), "0A000");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // Tx 内で alice が作った表は、COMMIT 前の bob には存在しない。
+    let mut a2 = session_for("alice");
+    let mut t2 = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut a2, &mut t2, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut a2,
+        &mut t2,
+        "CREATE TABLE secret (id BIGINT PRIMARY KEY)",
+    );
+    let b2 = session_for("bob");
+    let t3 = core.new_session_transaction();
+    let err = parse(&core, &b2, &t3, "SELECT id FROM secret").expect_err("not visible");
+    assert_eq!(err.wire_code(), "42P01");
+    simple_ok(&core, "alice", &mut a2, &mut t2, "ROLLBACK");
+}
+
+/// 束縛ロールのセッションは、DDL 済みの Tx の拡張クエリを固定文言の 0A000 で拒否する（fail-closed。
+/// ACL の判定が確定済みカタログを引くため。簡易クエリは別途受理する）。
+#[test]
+// tracked: #3533
+fn bound_role_extended_statement_after_ddl_is_rejected() {
+    let (core, _guard) = new_core("sql3551-bound-role");
+    let c = ctx("alice");
+    let mut op = session_for("alice");
+    core.execute_sql_in_session(&c, &mut op, "CREATE ROLE own")
+        .expect("role");
+    let mut s = SessionState::default();
+    s.bind_role_ids(1, 1);
+    assert!(s.bind_resolution_tenant("alice"));
+    s.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE TABLE tb (n INTEGER, m INTEGER)",
+    );
+    let err = ext(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "INSERT INTO tb (n, m) VALUES (1, 1) USING OPERATION_ID 'op-bound-1'",
+        &[],
+    )
+    .expect_err("bound role extended statement after DDL");
+    assert_eq!(err.wire_code(), "0A000");
+}
+
+/// 分割実行の `25001` は、DDL 後の判定より先に返す（拡張クエリの Execute でも）。
+#[test]
+fn partitioned_dml_through_extended_path_after_ddl_is_25001() {
+    let (core, _guard) = new_core("sql3551-partitioned");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    let r = ext(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "DELETE FROM t WHERE id > 0 USING OPERATION_ID 'p-d' PARTITIONED",
+        &[],
+    );
+    assert_eq!(code(r), Err("25001"));
+}
+
+/// 取り消した・削除した列を指す INSERT は、Parse 時点の検証をすり抜けても Execute で必ず失敗し、行を書かない。
+#[test]
+// tracked: #3533
+fn insert_naming_a_rolled_back_or_dropped_column_fails_and_writes_nothing() {
+    for rollback_to in [true, false] {
+        let (core, _guard) = new_core("sql3551-missing-column");
+        let mut session = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+        simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "ALTER TABLE t ADD COLUMN k TEXT",
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+        if rollback_to {
+            simple_ok(&core, "alice", &mut session, &mut txn, "SAVEPOINT sp");
+            simple_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                "ALTER TABLE t ADD COLUMN c TEXT",
+            );
+        }
+        let column = if rollback_to { "c" } else { "k" };
+        let insert = parse(
+            &core,
+            &session,
+            &txn,
+            &format!("INSERT INTO t (id, {column}) VALUES ($1, $2) USING OPERATION_ID 'op-miss'"),
+        )
+        .expect("parse");
+        if rollback_to {
+            simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK TO sp");
+        } else {
+            simple_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                "ALTER TABLE t DROP COLUMN k",
+            );
+        }
+        let result = bind(&core, &session, &txn, &insert, &[text("1"), text("x")])
+            .and_then(|portal| execute(&core, "alice", &mut session, &mut txn, &portal));
+        let err = result.expect_err("the column no longer exists");
+        // 列が消えると `$n` の推論型が `Text` へ倒れ、公告済みの型と食い違うため再 Parse の照合で 0A000
+        // （PG17 は 42703。いずれも拒否で、行は書かない）。
+        assert_eq!(err.wire_code(), "0A000", "rollback_to={rollback_to}");
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+    }
+}
+/// DDL の前に Parse した INSERT は、同じ Tx で作った一意索引を使って実行される（違反は 23505）。
+#[test]
+fn statement_parsed_before_unique_index_is_checked_against_the_new_index() {
+    let (core, _guard) = new_core("sql3551-unique");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let insert = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, body) VALUES ($1, $2) USING OPERATION_ID 'op-uniq'",
+    )
+    .expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX t_body_u ON t (body)",
+    );
+    let first = bind(&core, &session, &txn, &insert, &[text("1"), text("same")]).expect("bind");
+    execute(&core, "alice", &mut session, &mut txn, &first).expect("first row");
+    // 同じ operation_id は Tx 内で再利用できないため、2 行目は別の文として Parse し直す。
+    let second = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, body) VALUES ($1, $2) USING OPERATION_ID 'op-uniq-2'",
+    )
+    .expect("parse");
+    let portal = bind(&core, &session, &txn, &second, &[text("2"), text("same")]).expect("bind");
+    let err = execute(&core, "alice", &mut session, &mut txn, &portal).expect_err("duplicate");
+    assert_eq!(err.wire_code(), "23505");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+}
+
+/// `ALTER COLUMN TYPE` で `$n` の推論型が変わる文は、再 Parse の照合で `0A000`（fail-closed。PG17 は再計画できる差）。
+#[test]
+// tracked: #3533
+fn statement_whose_parameter_type_changed_by_alter_column_type_is_rejected() {
+    let (core, _guard) = new_core("sql3551-alter-type");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN n INTEGER",
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let insert = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, n) VALUES ($1, $2) USING OPERATION_ID 'op-alt'",
+    )
+    .expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ALTER COLUMN n TYPE BIGINT",
+    );
+    let err = bind(&core, &session, &txn, &insert, &[text("1"), text("2")])
+        .expect_err("parameter type changed");
+    assert_eq!(err.wire_code(), "0A000");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}

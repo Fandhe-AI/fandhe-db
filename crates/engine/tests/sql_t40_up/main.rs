@@ -30,6 +30,7 @@ mod sql3214_id_fold;
 mod sql3219_text_eval_multi_group_paths;
 mod sql3220_dense_id_check_paths;
 mod sql3263_sum_avg_distinct;
+mod sql3551_txn_extended_after_ddl;
 mod sql3552_txn_alter_constraints;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;

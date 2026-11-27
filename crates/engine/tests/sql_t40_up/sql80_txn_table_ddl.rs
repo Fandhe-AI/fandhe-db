@@ -5,7 +5,8 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`CREATE TABLE`・`ALTER TABLE` の一部・
 //! `DROP TABLE`・`CREATE INDEX`・`DROP INDEX` を共有 write txn へ積み、COMMIT で原子的に確定し、
 //! ROLLBACK・失敗では痕跡を残さないことを固定する。DDL 後に実行できる文は暫定の許可リストに限り、
-//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ等）。
+//! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定等）。拡張クエリの Parse／Bind／Execute は
+//! Issue #3551 で受理した（`sql3551_txn_extended_after_ddl.rs`）。
 //! `UPDATE`・`DELETE`・`TRUNCATE` は Issue #3546 で受理した（束縛・実行とも共有 write txn の表スキーマを読む）。
 //! `sql31_transaction.rs` と同じ流儀（実 `Storage` ＋ `CpuScalarProvider`、`unique_db_path`／`CleanupGuard`）。
 
@@ -2435,10 +2436,12 @@ fn drop_if_exists_of_a_missing_table_in_a_transaction_commits_without_effect() {
 }
 
 #[test]
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 fn extended_execute_after_ddl_is_rejected_for_everything_but_ddl() {
-    // V7: Parse 済み（確定済みカタログで束縛した）文は、DDL を積んだ Tx では実行しない。
-    // 古いスキーマで INSERT を束縛してしまう経路を作らない。
+    // V7 の安全弁（Issue #3551）: 照合の根拠（Tx の版の刻印）を持たない生の `ParsedSql`
+    // （`parse_sql` が確定済みカタログで束縛した文）は、DDL を積んだ Tx では DDL・Tx 制御・`SET`/`SHOW` 以外を
+    // 実行しない。古いスキーマで INSERT を束縛してしまう経路を作らない。刻印を持つ準備済み文
+    // （txn 対応の Parse → Bind → `execute_prepared_in_txn`）は受理する（`sql3551_txn_extended_after_ddl.rs`）。
     let (core, _guard) = new_core("sql80-extended");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)

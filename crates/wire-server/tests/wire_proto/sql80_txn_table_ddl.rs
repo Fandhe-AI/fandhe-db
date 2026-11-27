@@ -6,8 +6,8 @@
 //! `BEGIN; CREATE TABLE ...; CREATE INDEX ...; INSERT ...; COMMIT;` が通り、COMMIT で原子的に確定し、
 //! ROLLBACK・失敗では表も索引も残らないことを固定する。複数文メッセージの暗黙トランザクションでも
 //! 同じ DDL が受理され、後続の文の失敗でメッセージ全体（表を含む）がロールバックされる。
-//! DDL 後に実行できる文は暫定の許可リストに限り、拡張クエリで送る DDL 後の SELECT は `0A000`
-//! （受け皿は #3311）。`sql31_trailing_semicolon.rs` と同じ流儀。
+//! DDL 後に実行できる文は暫定の許可リストに限る。拡張クエリ（Parse／Bind／Execute）で送る DDL 後の文は
+//! Issue #3551 で受理した（簡易クエリと同じ範囲）。`sql31_trailing_semicolon.rs` と同じ流儀。
 
 use crate::common;
 use crate::temp_db;
@@ -534,3 +534,270 @@ fn dropped_connection_discards_security_ddl() {
         b'I',
     );
 }
+// ---------------------------------------------------------------------------
+// 拡張クエリ（Parse／Bind／Execute）の受理（Issue #3551。V7）
+// ---------------------------------------------------------------------------
+
+/// `$n` の text 値を持つ `Bind`（'B'）本体。結果 format は text のまま。
+fn bind_with_params(portal: &str, statement: &str, values: &[&str]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&(values.len() as i16).to_be_bytes());
+    for v in values {
+        body.extend_from_slice(&(v.len() as i32).to_be_bytes());
+        body.extend_from_slice(v.as_bytes());
+    }
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body
+}
+
+fn send_sync(stream: &mut std::net::TcpStream) {
+    send_length_prefixed_message(stream, b'S', b"");
+}
+
+/// Parse して `ParseComplete`（'1'）を確認する。
+fn ext_parse(stream: &mut std::net::TcpStream, statement: &str, sql: &str) {
+    send_length_prefixed_message(stream, b'P', &parse_body(statement, sql, 0));
+    let (kind, body) = read_message(stream);
+    assert_eq!(
+        kind,
+        b'1',
+        "ParseComplete for {sql}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// Bind して `BindComplete`（'2'）を確認する。
+fn ext_bind(stream: &mut std::net::TcpStream, portal: &str, statement: &str, values: &[&str]) {
+    send_length_prefixed_message(stream, b'B', &bind_with_params(portal, statement, values));
+    let (kind, body) = read_message(stream);
+    assert_eq!(
+        kind,
+        b'2',
+        "BindComplete: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// Execute して、`DataRow` の数と `CommandComplete` のタグを返す。
+fn ext_execute(stream: &mut std::net::TcpStream, portal: &str) -> (usize, String) {
+    send_length_prefixed_message(stream, b'E', &execute_body(portal, 0));
+    let mut rows = 0;
+    loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'D' => rows += 1,
+            b'C' => {
+                let tag = String::from_utf8_lossy(&body[..body.len() - 1]).into_owned();
+                return (rows, tag);
+            }
+            other => panic!("unexpected message {}", other as char),
+        }
+    }
+}
+
+/// Parse → Bind → Execute → Sync を 1 文ぶん行い、`ReadyForQuery` の状態を確認する。
+fn ext_run(
+    stream: &mut std::net::TcpStream,
+    sql: &str,
+    values: &[&str],
+    status: u8,
+) -> (usize, String) {
+    ext_parse(stream, "", sql);
+    ext_bind(stream, "", "", values);
+    let out = ext_execute(stream, "");
+    send_sync(stream);
+    assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
+    out
+}
+
+#[test]
+fn extended_dml_and_select_after_create_table_commit() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+    let (_, tag) = ext_run(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES ($1, $2) USING OPERATION_ID 'ext-1'",
+        &["1", "a"],
+        b'T',
+    );
+    assert_eq!(tag, "INSERT 0 1");
+    let (rows, _) = ext_run(&mut stream, "SELECT id, body FROM t", &[], b'T');
+    assert_eq!(rows, 1);
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 1);
+}
+
+#[test]
+fn extended_insert_after_add_column_rolls_back_without_residue() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN c TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    let (_, tag) = ext_run(
+        &mut stream,
+        "INSERT INTO t (id, body, c) VALUES ($1, $2, $3) USING OPERATION_ID 'ext-2'",
+        &["1", "a", "x"],
+        b'T',
+    );
+    assert_eq!(tag, "INSERT 0 1");
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 0);
+    expect_error(&mut stream, "SELECT c FROM t LIMIT 1;", "42703", b'I');
+}
+
+/// DDL の前に Parse した `SELECT *` は、同じ Tx の `ADD COLUMN` の後の Bind で `0A000`（結果の型が変わる）。
+#[test]
+// intentional: docs/design/explicit-transaction.md
+fn extended_statement_parsed_before_ddl_is_rejected_at_bind() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    ext_parse(&mut stream, "star", "SELECT * FROM t");
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN c TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    send_length_prefixed_message(&mut stream, b'B', &bind_with_params("", "star", &[]));
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+
+/// Describe(S) は同じ Tx で追加した列を含む `RowDescription` を返す。
+#[test]
+fn extended_describe_sees_columns_added_in_the_same_transaction() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN c TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    ext_parse(&mut stream, "star", "SELECT * FROM t");
+    let mut describe = vec![b'S'];
+    describe.extend_from_slice(b"star\0");
+    send_length_prefixed_message(&mut stream, b'D', &describe);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b't', "ParameterDescription");
+    let columns = read_row_description(&mut stream);
+    assert!(columns.iter().any(|c| c == "c"), "columns: {columns:?}");
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+/// 名前付きの `COMMIT`・`ROLLBACK` を DDL の前に Parse し、DDL の後に Bind・Execute しても通る
+/// （Tx 制御は照合の対象外ではなく、再 Parse の後に同じ受理範囲で実行される）。
+#[test]
+fn extended_commit_and_rollback_parsed_before_ddl_still_work() {
+    for commit in [true, false] {
+        let (core, _guard) = new_core();
+        let mut stream = connect(core);
+        expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+        let control = if commit { "COMMIT" } else { "ROLLBACK" };
+        ext_parse(&mut stream, "ctl", control);
+        expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+        ext_bind(&mut stream, "", "ctl", &[]);
+        let (_, tag) = ext_execute(&mut stream, "");
+        assert_eq!(tag, control);
+        send_sync(&mut stream);
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+        if commit {
+            assert_eq!(count_rows(&mut stream, "t"), 0);
+        } else {
+            expect_error(&mut stream, "SELECT id FROM t LIMIT 1;", "42P01", b'I');
+        }
+    }
+}
+
+/// Bind が `0A000` で失敗して Tx が `Failed` になっても、拡張クエリの `ROLLBACK` で回復できる。
+#[test]
+// intentional: docs/design/explicit-transaction.md
+fn extended_rollback_recovers_a_failed_transaction_after_ddl() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    ext_parse(&mut stream, "star", "SELECT * FROM t");
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN c TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    send_length_prefixed_message(&mut stream, b'B', &bind_with_params("", "star", &[]));
+    expect_error_response_with_sqlstate(&mut stream, "0A000");
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    let (_, tag) = ext_run(&mut stream, "ROLLBACK", &[], b'I');
+    assert_eq!(tag, "ROLLBACK");
+    // DDL は残っていない。
+    expect_error(&mut stream, "SELECT c FROM t LIMIT 1;", "42703", b'I');
+}
+
+/// 3 接続（別テナント）: 一方が DDL 済みの Tx で拡張クエリを実行しても、他方の行は数えられず、
+/// COMMIT 前の表は他方から見えない。
+#[test]
+fn extended_path_after_ddl_does_not_cross_tenants() {
+    let (core, _guard) = new_core();
+    let users_path = write_user_store_file(&[
+        ("alice", "tenant-a", "correct-horse"),
+        ("bob", "tenant-b", "battery-staple"),
+    ]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice", "bob"]);
+    let mut a = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
+    let mut b = authenticate_to_ready_for_query(addr, "bob", "battery-staple");
+    expect_tag(&mut a, CREATE_T, "CREATE TABLE", b'I');
+    expect_tag(
+        &mut a,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'x-a-1';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(
+        &mut b,
+        "INSERT INTO t (id, body) VALUES (2, 'b') USING OPERATION_ID 'x-b-1';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(&mut a, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut a,
+        "ALTER TABLE t ADD COLUMN c TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    // alice の拡張クエリは alice の行だけを数える。
+    let (rows, _) = ext_run(&mut a, "SELECT id FROM t", &[], b'T');
+    assert_eq!(rows, 1);
+    expect_tag(&mut a, CREATE_U, "CREATE TABLE", b'T');
+    // COMMIT 前の表は bob から存在も見えない。
+    expect_error(&mut b, "SELECT id FROM u LIMIT 1;", "42P01", b'I');
+    // bob の行は alice の DELETE の影響を受けない。
+    let (_, tag) = ext_run(&mut a, "DELETE FROM t", &[], b'T');
+    assert_eq!(tag, "DELETE 1");
+    expect_tag(&mut a, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut b, "t"), 1);
+    assert_eq!(count_rows(&mut a, "t"), 0);
+}
+
+const CREATE_U: &str = "CREATE TABLE u (id BIGINT PRIMARY KEY);";

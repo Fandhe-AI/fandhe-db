@@ -3277,6 +3277,11 @@ pub struct PreparedSql {
     /// `search_path` の解決情報（Issue #3197）。セッションを持たない Parse は `None`。Bind・Describe が
     /// Parse 後の `SET search_path`・カタログ変更を検出して再解決・再 Parse する根拠になる。
     path_stamp: Option<PreparedPathStamp>,
+    /// Parse・再 Parse の時点の Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ明示 Tx の中で作った
+    /// 文だけが `Some`（txn 対応の Parse〔[`EngineCore::parse_sql_prepared_with_declared_in_txn`]〕と
+    /// 版が食い違ったときの再 Parse が刻む）。Bind・Describe・Execute が現在の版と照合し、食い違う文は再 Parse して
+    /// 公告済みの内容と照合する（照合できなければ `0A000`。fail-closed）。
+    catalog_view: Option<crate::sql::transaction::TxnCatalogView>,
 }
 
 /// `search_path` 解決の読み取り源（Issue #3547）。確定済み・`BEGIN` 時点のスナップショットか、
@@ -3345,6 +3350,11 @@ fn attach_public_qualified(
 }
 
 impl PreparedSql {
+    /// Parse・再 Parse の時点の Tx の表・索引の見え方の版（Issue #3551）。
+    pub(crate) fn catalog_view(&self) -> Option<crate::sql::transaction::TxnCatalogView> {
+        self.catalog_view
+    }
+
     /// 再解決のために保持している元の SQL のバイト長（刻印の無い文は 0）。wire-server が、ストアに無い再解決後の
     /// 文を保持する portal の保持量へ算入するために使う（Issue #3197）。
     pub fn retained_sql_bytes(&self) -> usize {
@@ -7037,7 +7047,23 @@ impl EngineCore {
         prepared: &PreparedSql,
         path_src: Option<PathSnap<'_>>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        self.refresh_prepared_src_view(session, prepared, path_src, None)
+    }
+
+    /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
+    /// （明示 Tx の Bind・Describe）は、準備済み文の版 `prepared.catalog_view` が現在の版 `v` と違えば、
+    /// `search_path` の判定に関わらず再 Parse する（同じ Tx の DDL・`ROLLBACK TO`・COMMIT で表のスキーマが変わりうる）。
+    /// 呼び出し元が DDL 済みの Tx の重ね見（[`crate::sql::txn_overlay::TxnCatalogOverlayScope`]）を張っていること。
+    /// 再 Parse の入力（刻印）を持たない文は照合できないため `0A000`（fail-closed）。
+    pub(crate) fn refresh_prepared_src_view(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        prepared: &PreparedSql,
+        path_src: Option<PathSnap<'_>>,
+        current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
+    ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
+        let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
         if !matches!(
             prepared.route,
             crate::core::temp_route::PreparedRoute::Plain
@@ -7045,6 +7071,9 @@ impl EngineCore {
             return Ok(None);
         }
         let Some(stamp) = prepared.path_stamp.as_ref() else {
+            if view_stale {
+                return Err(Self::refresh_incompatible());
+            }
             self.reject_prepared_path_resolved_refs(session, prepared, read_snap)?;
             return Ok(None);
         };
@@ -7057,7 +7086,11 @@ impl EngineCore {
         }
         let active =
             session.search_path_may_hold_tenant_schema() || session.search_path_hides_public();
-        if stamp.epoch == session.search_path_epoch() && !active && stamp.rewrites.is_empty() {
+        if !view_stale
+            && stamp.epoch == session.search_path_epoch()
+            && !active
+            && stamp.rewrites.is_empty()
+        {
             return Ok(None);
         }
         let resolution = if active {
@@ -7084,7 +7117,7 @@ impl EngineCore {
         if let Some(e) = resolution.deferred_error {
             return Err(e);
         }
-        if resolution.rewrites == stamp.rewrites {
+        if !view_stale && resolution.rewrites == stamp.rewrites {
             // 書き換えが空のままでは「public 表への hit」と「どの要素にも無い miss」を区別できない。
             // `public` が見えない path に変わったときの miss は、Bind と同じ参照ゲートで `42P01` にする
             // （Describe(S) が public の表の列を公告し続けない）。
@@ -7121,15 +7154,19 @@ impl EngineCore {
         let Some(old_columns) = stamp.columns.as_ref() else {
             return Err(Self::refresh_incompatible());
         };
-        let Ok(new_columns) = self.describe_parsed_in_session_snap(
+        let new_columns = match self.describe_parsed_in_session_snap(
             session,
             &reparsed.dummy_parsed,
             &reparsed.literal_skip,
             &reparsed.where_equality_dummy_flags,
             &self.result_limits,
             read_snap,
-        ) else {
-            return Err(Self::refresh_incompatible());
+        ) {
+            Ok(columns) => columns,
+            // 同じ Tx の DDL で参照先が変わった文の再検証エラー（`42703` 等）は、PostgreSQL の再計画と同じく
+            // そのまま返す（Issue #3551）。それ以外の再解決は従来どおり固定文言の `0A000`。
+            Err(e) if view_stale => return Err(e),
+            Err(_) => return Err(Self::refresh_incompatible()),
         };
         if *old_columns != new_columns {
             return Err(Self::refresh_incompatible());
@@ -7138,6 +7175,10 @@ impl EngineCore {
         let mut reparsed = reparsed;
         if let Some(new_stamp) = reparsed.path_stamp.as_mut() {
             new_stamp.columns = Some(old_columns.clone());
+        }
+        // 照合できた文には現在の版を刻む（以後の Bind・Execute が同じ版なら再 Parse しない。Issue #3551）。
+        if let Some(v) = current_view {
+            reparsed.catalog_view = v;
         }
         Ok(Some(reparsed))
     }
@@ -7159,17 +7200,13 @@ impl EngineCore {
         prepared: &std::sync::Arc<PreparedSql>,
     ) -> Result<std::sync::Arc<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let result = (|| {
-            // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
-            // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
-            let snap =
-                Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
-            // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める（`CREATE TABLE` に限る。Parse の時点では
-            // 共有 write txn を参照できないため、Bind・Describe(S) のここで解決し直す。Issue #3547）。
-            let path_src = match snap {
-                Some(s) => Some(PathSnap::Read(s)),
-                None => Self::writer_path_src(txn, prepared)?,
-            };
-            self.refresh_prepared_src(session, prepared, path_src)
+            // Issue #3551: DDL 済みの Tx では、名前解決を write txn の内容（重ね見）で行う。
+            let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+                &self.storage,
+                txn,
+                session,
+            )?;
+            self.refresh_prepared_for_txn(session, txn, prepared)
         })();
         match result {
             Ok(Some(fresh)) => Ok(std::sync::Arc::new(fresh)),
@@ -7179,6 +7216,28 @@ impl EngineCore {
                 None => e,
             }),
         }
+    }
+
+    /// [`Self::refresh_prepared_in_txn`] の本体（重ね見は呼び出し元が張る）。読み取り元の選択と Tx の版の照合を行う。
+    /// DDL 済みの Tx で、束縛ロールの ACL 判定が確定済みカタログを引く文は固定文言の `0A000`（Issue #3551・D7。
+    /// 受け皿は #3533）。
+    pub(crate) fn refresh_prepared_for_txn(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+    ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
+        txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
+        // 最新のカタログで判定する文（静的な `EXPLAIN`・`USING PLAN`）は、`BEGIN` の後でも最新のカタログで
+        // 解決し直す（読み取り元の選択を先に行い、Describe(S)・Bind の判定と揃える。Issue #3561）。
+        let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
+        // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める（`CREATE TABLE` に限る。Parse の時点では
+        // 共有 write txn を参照できないため、Bind・Describe(S) のここで解決し直す。Issue #3547）。
+        let path_src = match snap {
+            Some(s) => Some(PathSnap::Read(s)),
+            None => Self::writer_path_src(txn, prepared)?,
+        };
+        self.refresh_prepared_src_view(session, prepared, path_src, Some(txn.catalog_view()))
     }
 
     /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型と `DROP TYPE`。`CREATE TABLE AS` は除く）。
@@ -7470,14 +7529,86 @@ impl EngineCore {
                 return Err(e);
             }
         }
-        // SQL-80・Issue #3313（V7。受け皿は #3311）: DDL を積んだ Tx では、拡張クエリで Parse 済みの文
-        // （確定済みカタログで束縛・検証した文）をそのまま実行しない。DDL・Tx 制御・`SET`/`SHOW` 以外は
-        // `0A000` で Tx を失敗にする（簡易クエリは文ごとに write txn 上のスキーマで解析し直す）。
-        if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed) {
+        // SQL-80・Issue #3313（V7）: DDL を積んだ Tx では、Tx の版の刻印を持たない文（この入口が受け取る生の
+        // `ParsedSql`。照合の根拠が無い）をそのまま実行しない。DDL・Tx 制御・`SET`/`SHOW` 以外は
+        // `0A000` で Tx を失敗にする（安全弁。刻印を持つ準備済み文は `execute_prepared_in_txn` が受理する。Issue #3551）。
+        if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed, false) {
             txn.fail();
             return Err(e);
         }
         self.execute_parsed_in_txn_inner(ctx, session, txn, parsed)
+    }
+
+    /// 拡張クエリの Execute の入口（準備済み文の刻印を持つ版。Issue #3551。wire-server の portal が、Bind 時に
+    /// 解決した準備済み文 `prepared` と束縛済みの `parsed` を渡す）。判定順は [`Self::execute_parsed_in_txn_unscrubbed`] と
+    /// 同じ前段（解決テナント・粗い一時表ゲート・`25001` の優先）の後に、Tx の版を照合する。
+    ///
+    /// - `prepared` の版が現在の Tx の版と一致する: 簡易クエリと同じ受理範囲で実行する。DDL 済みの Tx の
+    ///   重ね見（write txn 上の表スキーマ）を実行区間に張り、受理の判定は `execute_in_active_txn_inner` の
+    ///   `check_post_ddl_statement`・`check_post_ddl_triggers` が簡易クエリと同じ関数で行う。
+    /// - 版が食い違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）portal、または DDL 済みの Tx で束縛ロールの
+    ///   ACL 判定が確定済みカタログを引く文: DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000` で Tx を失敗にする
+    ///   （古いスキーマで束縛した文を黙って実行しない。fail-closed）。
+    fn execute_prepared_in_txn_unscrubbed<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::Failed {
+            if let Err(e) = Self::coarse_temp_gate(session, parsed) {
+                txn.fail();
+                return Err(e);
+            }
+        }
+        let stale = prepared.catalog_view != txn.catalog_view();
+        let enforced = txn_ddl::check_extended_enforced_after_ddl(session, txn, parsed);
+        if txn.status() != crate::sql::transaction::TransactionStatus::Failed
+            && (stale || enforced.is_err())
+        {
+            if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed, true) {
+                txn.fail();
+                return Err(if stale {
+                    crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                        "the portal was bound before DDL in this transaction; bind it again",
+                    )
+                } else {
+                    e
+                });
+            }
+        }
+        // DDL 済みの Tx の重ね見を実行区間に張る（ビュー展開・`ON CONFLICT ON CONSTRAINT`・ファイル形 `INSERT` の
+        // 拒否が重ね見の有無で判定されるため、張らずに実行すると fail-open になる）。
+        let _overlay = match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+            &self.storage,
+            txn,
+            session,
+        ) {
+            Ok(scope) => scope,
+            Err(e) => {
+                txn.fail_for(&e);
+                return Err(e);
+            }
+        };
+        self.execute_parsed_in_txn_inner(ctx, session, txn, parsed)
+    }
+
+    /// [`Self::execute_prepared_in_txn_unscrubbed`] の公開入口。出口でだけ SCHEMA 配下の relation の内部キーを
+    /// 利用者向けの `<schema>.<name>` へ戻す（[`Self::execute_parsed_in_txn`] と同じ）。
+    pub fn execute_prepared_in_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        prepared: &PreparedSql,
+        parsed: &ParsedSql,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        Self::check_resolution_tenant(session, ctx)?;
+        self.execute_prepared_in_txn_unscrubbed(ctx, session, txn, prepared, parsed)
+            .map_err(|e| self.scrub_error(ctx, e))
+            .map(|o| self.scrub_outcome(ctx, o))
     }
 
     /// `execute_parsed_in_txn_unscrubbed` の公開入口。判定順序・エラー契約・実行結果は同関数と同一で、
@@ -9258,6 +9389,7 @@ impl EngineCore {
                     st.columns = Some(None);
                     st
                 }),
+                catalog_view: None,
             });
         }
         let param_count = crate::sql::params::validate_param_positions(&tokens)?;
@@ -9435,6 +9567,7 @@ impl EngineCore {
             parsed_relations: parse_hits.recorded_names(),
             route: temp_route::PreparedRoute::Plain,
             path_stamp: path_stamp.take(),
+            catalog_view: None,
         })
     }
 
@@ -9519,7 +9652,9 @@ impl EngineCore {
         let schema_of = |table: &str| -> Option<crate::catalog::TableSchema> {
             match read_snap {
                 Some(rs) => crate::catalog::get_table_schema_in_txn_impl(rs, table, true).ok(),
-                None => self.storage.get_table_schema(table).ok(),
+                // DDL 済みの Tx の重ね見の区間（拡張クエリの Parse・再 Parse。Issue #3551）は、同じ Tx で
+                // 変更した列の型を write txn 上のスキーマで引く。重ね見が無ければ確定済みカタログ。
+                None => crate::sql::txn_overlay::table_schema_overlaid(&self.storage, table).ok(),
             }
         };
         // `INSERT INTO <表> ( <列> {, <列>} ) VALUES`（構文は `Parser::parse_insert` が
@@ -12674,6 +12809,12 @@ impl EngineCore {
         // writer 取得前の明示トランザクションは、Bind の再検証・実行と同じ `BEGIN` 時点のスナップショットで
         // 結果列を決める（Issue #2403。最新カタログで決めると Execute の列比較と食い違う）。
         let snap = Self::describe_snapshot(txn)?;
+        // Issue #3551: DDL 済みの Tx は、結果列の導出も write txn 上のスキーマ（重ね見）で行う。
+        let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+            &self.storage,
+            txn,
+            session,
+        )?;
         Self::coarse_temp_gate(session, parsed)?;
         self.describe_parsed_in_session_snap(
             session,
@@ -12755,6 +12896,13 @@ impl EngineCore {
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         let result = (|| {
+            // Issue #3551: DDL 済みの Tx では、再解決・列の導出を write txn 上のスキーマ（重ね見）で行う。
+            let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+                &self.storage,
+                txn,
+                session,
+            )?;
+            let overlaid = txn.has_ddl();
             // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出の読み取り元を 1 つにする。
             // writer 取得前は `BEGIN` 時点のスナップショット（Issue #2403。Bind・Execute と同じ）。それ以外
             // （`Idle`・writer 取得後）と、最新のカタログで権限を見て実行する文（静的な `EXPLAIN`・`USING PLAN`。
@@ -12772,9 +12920,17 @@ impl EngineCore {
             // 読み取り元で型名を解決し直す（確定済みカタログへ戻すと Bind と別の型・SCHEMA を選びうる。Issue #3547）。
             let path_src = match Self::writer_path_src(txn, prepared)? {
                 Some(w) => Some(w),
+                // 重ね見の区間は確定済みスナップショットを列の導出・解決に使わない（Issue #3551）。
+                None if overlaid => None,
                 None => src.map(PathSnap::Read),
             };
-            let refreshed = self.refresh_prepared_src(session, prepared, path_src)?;
+            txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
+            let refreshed = self.refresh_prepared_src_view(
+                session,
+                prepared,
+                path_src,
+                Some(txn.catalog_view()),
+            )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             Self::check_prepared_for_session(session, prepared)?;
             // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、
@@ -12825,9 +12981,9 @@ impl EngineCore {
                 &prepared.literal_skip,
                 &prepared.where_equality_dummy_flags,
                 &self.result_limits,
-                src,
+                if overlaid { None } else { src },
                 // 最新のカタログで列を導く文（`USING PLAN`）は、権限判定に使った同じ最新のスナップショットで導く。
-                if reads_begin { None } else { src },
+                if reads_begin || overlaid { None } else { src },
             )
         })();
         result.map_err(|e| match session.resolution_tenant() {
@@ -13209,8 +13365,42 @@ impl EngineCore {
     ) -> Result<crate::catalog::TableSchema, crate::sql::allowlist::SqlSurfaceError> {
         match snap {
             Some(snap) => table_schema_in(snap, table_name),
+            None => self.describe_schema_overlaid(table_name),
+        }
+    }
+
+    /// Describe 専用の表スキーマの取得（結果列の導出だけに使い、行は読まない）。DDL 済みの Tx の重ね見の区間
+    /// （拡張クエリの Parse・Bind・Describe。Issue #3551）は、同じ Tx で作った表・変更した列を write txn 上の
+    /// スキーマで見る。重ね見が無ければ [`Self::read_txn_with_schema`] と同じ。実行本体が使う
+    /// [`Self::read_txn_with_schema`] は変えない（確定済みスナップショットの行と write txn のスキーマを混ぜない）。
+    fn describe_schema_overlaid(
+        &self,
+        table_name: &str,
+    ) -> Result<crate::catalog::TableSchema, crate::sql::allowlist::SqlSurfaceError> {
+        match crate::sql::txn_overlay::overlay_schema(&self.storage, table_name) {
+            Some(Some(schema)) => Ok(schema),
+            Some(None) => Err(crate::sql::allowlist::SqlSurfaceError::UndefinedTable {
+                name: table_name.to_string(),
+            }),
             None => Ok(self.read_txn_with_schema(table_name)?.1),
         }
+    }
+
+    /// [`Self::describe_schema_overlaid`] の複数テーブル版。
+    fn describe_schemas_overlaid(
+        &self,
+        table_names: &[String],
+    ) -> Result<
+        std::collections::HashMap<String, crate::catalog::TableSchema>,
+        crate::sql::allowlist::SqlSurfaceError,
+    > {
+        let mut schemas = std::collections::HashMap::with_capacity(table_names.len());
+        for name in table_names {
+            if !schemas.contains_key(name) {
+                schemas.insert(name.clone(), self.describe_schema_overlaid(name)?);
+            }
+        }
+        Ok(schemas)
     }
 
     /// [`Self::describe_table_schema`] の複数テーブル版（単一スナップショット上で解決する）。
@@ -13224,7 +13414,7 @@ impl EngineCore {
     > {
         match snap {
             Some(snap) => table_schemas_in(snap, table_names),
-            None => Ok(self.read_txn_with_schemas(table_names)?.1),
+            None => self.describe_schemas_overlaid(table_names),
         }
     }
 
@@ -13362,7 +13552,7 @@ impl EngineCore {
                 limits,
             ),
             ParsedSql::Insert(stmt) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
+                let schema = self.describe_schema_overlaid(&stmt.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     stmt.returning.as_ref(),
                     &schema,
@@ -13386,7 +13576,7 @@ impl EngineCore {
                     self.bind_insert_select(session, stmt, skip_vector_literal_validation, limits)?;
                 match bound.returning {
                     Some(projection) => {
-                        let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
+                        let schema = self.describe_schema_overlaid(&stmt.table_name)?;
                         Ok(Some(crate::sql::returning::column_meta(
                             &projection,
                             &schema,
@@ -13584,7 +13774,7 @@ impl EngineCore {
             // Issue #1691: 結果列（1 列・bigint）だけを返し、`setval` の書き込みは実行しない。
             ParsedSql::SequenceFunction(stmt) => Ok(Some(crate::sql::sequence_fn::columns(stmt))),
             ParsedSql::Delete(DeleteStatement::SingleRow(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
+                let schema = self.describe_schema_overlaid(&v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13601,7 +13791,7 @@ impl EngineCore {
             // で `RETURNING` を実行結線済みのため、`INSERT`・単一行 `DELETE` と
             // 同じ規則で結果列を返す（`RETURNING` なしは `None`）。
             ParsedSql::Delete(DeleteStatement::Predicate(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
+                let schema = self.describe_schema_overlaid(v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
@@ -13615,7 +13805,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Single(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&v.table_name)?;
+                let schema = self.describe_schema_overlaid(&v.table_name)?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning.as_ref(),
                     &schema,
@@ -13629,7 +13819,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::Update(ValidatedUpdateForm::Predicate(v)) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(v.table_name())?;
+                let schema = self.describe_schema_overlaid(v.table_name())?;
                 match crate::sql::parser::bind_returning_with_udfs(
                     v.returning(),
                     &schema,
