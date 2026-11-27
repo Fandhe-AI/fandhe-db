@@ -2635,7 +2635,7 @@ fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
 #[test]
 // tracked: #3533
 fn dml_forms_still_rejected_after_ddl() {
-    // 独自の read txn を開く形・DROP の後は固定文言の 0A000 のまま（fail-closed）。
+    // 独自の read txn を開く形は固定文言の 0A000 のまま（fail-closed）。
     let (core, _guard) = new_core("sql80-dml-still-rejected");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -2666,27 +2666,11 @@ fn dml_forms_still_rejected_after_ddl() {
         );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
-    // tracked: #3549
-    for sql in [
-        "UPDATE u SET body = 'x' WHERE id = 1",
-        "DELETE FROM u WHERE id = 1",
-        "TRUNCATE u",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
 }
+
 #[test]
-// tracked: #3533
-fn reads_after_a_drop_are_rejected_with_0a000() {
-    // DROP 後の参照は未対応。確定済みカタログでの解析・ビュー展開が古い名前を見るため。
+fn reads_after_a_drop_see_the_remaining_tables() {
+    // Issue #3549: DROP の後、消した表への参照は 42P01、残っている表への参照は受理される。
     let (core, _guard) = new_core("sql80-after-drop");
     let mut session = ddl_session();
     for sql in [CREATE_T, "CREATE TABLE u (id BIGINT PRIMARY KEY)"] {
@@ -2696,7 +2680,6 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-    // 消した表は存在しない。他の表への DDL 以外の文も、結線までは `0A000`。
     assert_eq!(
         tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
         "42P01"
@@ -2706,8 +2689,8 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM u"),
-        "0A000"
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        0
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
