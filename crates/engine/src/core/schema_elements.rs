@@ -84,12 +84,90 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedCreateSchema,
     ) -> Result<CreateSchemaOutcome, SqlSurfaceError> {
-        // 実行順（種別順・同種は記述順。安定ソート）。
+        let elements = Self::gate_schema_elements(session, stmt)?;
+
+        // 所有者（`AUTHORIZATION` の指定、省略時は作成者＝束縛中の現在ロール）。
+        let owner = crate::sql::owner_ddl::resolve_schema_owner(
+            &self.storage,
+            ctx.tenant_id(),
+            session,
+            stmt.authorization.as_ref(),
+        )?;
+        Self::require_owner_is_current_role(session, owner)?;
+
+        // 要素の名前解決（write txn を開く前。確定済みカタログだけを読む）。
+        let prepared = self.prepare_schema_elements(ctx, session, stmt, &elements)?;
+
+        let map_catalog = |e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed");
+        let write_txn = self
+            .storage
+            .begin_write_txn()
+            .map_err(crate::catalog::convert_storage_error)
+            .map_err(map_catalog)?;
+        let bumped_tables = self
+            .create_schema_with_elements_in_txn(ctx, session, &write_txn, stmt, owner, prepared)?;
+        Self::commit_schema_with_elements(write_txn, &bumped_tables)?;
+        Ok(CreateSchemaOutcome {})
+    }
+
+    /// 要素つき `CREATE SCHEMA` を明示・暗黙 Tx の共有 write txn の中で実行する（Issue #3554）。
+    /// `core/txn_ddl_objects.rs` の `CreateSchema` 腕が、Tx が DDL を積む前に限って呼ぶ（要素の名前解決が
+    /// 確定済みカタログを読むため。DDL 後は write txn と食い違いうるので腕が writer を取る前に `0A000` にする。
+    /// 受け皿は #3533 F2）。判定順・要素の作成本体は autocommit と同じ（第 2 の実装を作らない）。
+    /// 所有者は共有 write txn 上で解決する（同じ Tx の `CREATE ROLE` を反映）。作成した表の世代 bump も
+    /// 同じ write txn で行い、commit は Tx の COMMIT が 1 回だけ行う。`Ok(true)` は SCHEMA を作ったこと。
+    pub(crate) fn execute_create_schema_with_elements_in_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+        stmt: &ValidatedCreateSchema,
+    ) -> Result<CreateSchemaOutcome, SqlSurfaceError> {
+        let internal = || SqlSurfaceError::Internal {
+            detail: "internal error".to_string(),
+        };
+        let elements = Self::gate_schema_elements(session, stmt)?;
+        crate::sql::ddl::precheck_create_schema_in_txn(ctx.tenant_id(), stmt)?;
+        if txn.has_ddl() {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "CREATE SCHEMA with schema elements is not supported after DDL inside a transaction block yet",
+            ));
+        }
+        txn.ensure_writer(ctx)?;
+        let owner = {
+            let write_txn = txn.write_txn().ok_or_else(internal)?;
+            crate::sql::owner_ddl::resolve_schema_owner_in_txn(
+                write_txn,
+                ctx.tenant_id(),
+                session,
+                stmt.authorization.as_ref(),
+            )?
+        };
+        Self::require_owner_is_current_role(session, owner)?;
+        // DDL を積む前なので、確定済みカタログは write txn の起点と一致する（writer は単一）。
+        let prepared = self.prepare_schema_elements(ctx, session, stmt, &elements)?;
+        txn.mark_ddl_started();
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        let bumped_tables = self
+            .create_schema_with_elements_in_txn(ctx, session, write_txn, stmt, owner, prepared)?;
+        for table in &bumped_tables {
+            crate::catalog::bump_table_generation_in_txn(write_txn, table)
+                .map_err(|e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed"))?;
+        }
+        txn.mark_schema_changed();
+        txn.mark_ddl_done(false, Vec::new());
+        Ok(CreateSchemaOutcome {})
+    }
+
+    /// 要素ごとの DDL 権限ゲートを課し、実行順（種別順・同種は記述順。安定ソート）の要素を返す。単独の
+    /// `CREATE TABLE`／`VIEW`／`SEQUENCE` と同じ判定で、運用者相当だけが通る。カタログを引く前に置き、
+    /// 権限の無い主体へ SCHEMA・要素の有無を観測させない。
+    fn gate_schema_elements<'s>(
+        session: &SessionState,
+        stmt: &'s ValidatedCreateSchema,
+    ) -> Result<Vec<&'s SchemaElement>, SqlSurfaceError> {
         let mut elements: Vec<&SchemaElement> = stmt.elements.iter().collect();
         elements.sort_by_key(|e| e.kind);
-
-        // 要素ごとの DDL 権限ゲート。単独の `CREATE TABLE`／`VIEW`／`SEQUENCE` と同じ判定で、運用者相当だけが
-        // 通る。カタログを引く前に置き、権限の無い主体へ SCHEMA・要素の有無を観測させない。
         let mut gated: Vec<SchemaElementKind> = Vec::new();
         for e in &elements {
             if gated.contains(&e.kind) {
@@ -105,58 +183,72 @@ impl EngineCore {
                 },
             )?;
         }
+        Ok(elements)
+    }
 
-        // 所有者（`AUTHORIZATION` の指定、省略時は作成者＝束縛中の現在ロール）。要素は SCHEMA 所有者ではなく
-        // 現在ロールの所有で作られるため、現在ロール以外を所有者に指定した要素つき作成は昇格経路になり得る。
-        // 黙って別の所有者で作らず `0A000` で拒否する（fail-closed。設計記録 D2）。
-        let owner = crate::sql::owner_ddl::resolve_schema_owner(
-            &self.storage,
-            ctx.tenant_id(),
-            session,
-            stmt.authorization.as_ref(),
-        )?;
+    /// 要素は SCHEMA 所有者ではなく現在ロールの所有で作られるため、現在ロール以外を所有者に指定した要素つき
+    /// 作成は昇格経路になり得る。黙って別の所有者で作らず `0A000` で拒否する（fail-closed。設計記録 D2）。
+    fn require_owner_is_current_role(
+        session: &SessionState,
+        owner: Option<u64>,
+    ) -> Result<(), SqlSurfaceError> {
         if owner != session.current_role_id().filter(|id| *id != 0) {
             return Err(SqlSurfaceError::feature_not_supported(
                 "CREATE SCHEMA with schema elements requires the schema owner to be the current role",
             ));
         }
+        Ok(())
+    }
 
-        // 要素の名前解決（write txn を開く前。確定済みカタログだけを読む）。
+    /// 全要素の名前解決（write txn を開く前。確定済みカタログだけを読む）。
+    fn prepare_schema_elements(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        stmt: &ValidatedCreateSchema,
+        elements: &[&SchemaElement],
+    ) -> Result<Vec<PreparedElement>, SqlSurfaceError> {
         let mut prepared: Vec<PreparedElement> = Vec::with_capacity(elements.len());
         let mut known: Vec<String> = Vec::new();
-        for e in &elements {
+        for e in elements {
             let p = self.prepare_schema_element(ctx, session, &stmt.name, e, &known)?;
             if let Some(n) = &p.create_name {
                 known.push(n.clone());
             }
             prepared.push(p);
         }
+        Ok(prepared)
+    }
 
+    /// SCHEMA と全要素を与えられた write txn の中で作る本体（begin・世代 bump・commit を含まない。autocommit と
+    /// Tx が共有する）。作った表の名前（呼び出し側が世代を bump する対象）を返す。
+    fn create_schema_with_elements_in_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &ValidatedCreateSchema,
+        owner: Option<u64>,
+        prepared: Vec<PreparedElement>,
+    ) -> Result<Vec<String>, SqlSurfaceError> {
         let map_catalog = |e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed");
-        let write_txn = self
-            .storage
-            .begin_write_txn()
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_catalog)?;
         let schema_id = crate::catalog::namespace::create_schema_in_txn(
-            &write_txn,
+            write_txn,
             ctx.tenant_id(),
             &stmt.name,
             crate::catalog::namespace::MAX_SCHEMAS_PER_TENANT,
             owner,
         )
         .map_err(map_catalog)?;
-
         let mut bumped_tables: Vec<String> = Vec::new();
         for p in prepared {
             if let Some(table) =
-                self.create_schema_element(ctx, session, &write_txn, schema_id, p)?
+                self.create_schema_element(ctx, session, write_txn, schema_id, p)?
             {
                 bumped_tables.push(table);
             }
         }
-        Self::commit_schema_with_elements(write_txn, &bumped_tables)?;
-        Ok(CreateSchemaOutcome {})
+        Ok(bumped_tables)
     }
 
     /// 作成した表の世代を進めてから commit する（`commit_boundary::commit` の悉皆検査の契約。表の作成の

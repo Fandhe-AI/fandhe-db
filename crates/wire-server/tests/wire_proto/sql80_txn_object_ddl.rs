@@ -248,3 +248,100 @@ fn implicit_transaction_failure_leaves_neither_enum_type_nor_table() {
         b'I',
     );
 }
+/// Issue #3554: psql 形の明示 Tx で、`CREATE OR REPLACE VIEW`・`ALTER SEQUENCE ... RESTART`・要素つき
+/// `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` がコマンドタグつきで通り、COMMIT で確定する。
+#[test]
+fn psql_style_object_ddl_forms_commit() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE VIEW v AS SELECT id FROM t;",
+        "CREATE VIEW",
+        b'I',
+    );
+    expect_tag(&mut stream, "CREATE SEQUENCE q;", "CREATE SEQUENCE", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t;",
+        "CREATE VIEW",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "ALTER SEQUENCE q RESTART WITH 5;",
+        "ALTER SEQUENCE",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY);",
+        "CREATE SCHEMA",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP SCHEMA app CASCADE;", "DROP SCHEMA", b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "CREATE SCHEMA app;", "42P06", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP SCHEMA app CASCADE;", "DROP SCHEMA", b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_error(&mut stream, "DROP SCHEMA app;", "3F000", b'I');
+}
+
+/// Issue #3554: 暗黙 Tx（複数文メッセージ）で 4 つの形が 1 つの原子的な単位になり、後続の失敗で全部戻る。
+#[test]
+fn implicit_transaction_object_ddl_forms_are_atomic() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE VIEW v AS SELECT id FROM t;",
+        "CREATE VIEW",
+        b'I',
+    );
+    // 後続の文が失敗すると、置換も作成した SCHEMA も残らない。
+    send_simple_query(
+        &mut stream,
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t; DROP SEQUENCE ghost",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE VIEW");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+
+    send_simple_query(
+        &mut stream,
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY); DROP SCHEMA ghost",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE SCHEMA");
+    expect_error_response_with_sqlstate(&mut stream, "3F000");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(&mut stream, "DROP SCHEMA app;", "3F000", b'I');
+
+    // 成功すれば全部確定する。
+    send_simple_query(
+        &mut stream,
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY); DROP SCHEMA app CASCADE",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE SCHEMA");
+    assert_eq!(read_command_complete(&mut stream), "DROP SCHEMA");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(&mut stream, "DROP SCHEMA app;", "3F000", b'I');
+}

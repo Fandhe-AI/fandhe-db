@@ -292,27 +292,23 @@ fn schema_ddl_inside_explicit_transaction_commits_or_rolls_back() {
     ok_as(&core, "alice", &mut s, "CREATE SCHEMA existing");
 }
 
-/// 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` は明示 Tx 内では未対応で、何も作らず何も消さない
-/// （Issue #3286・#3315）。
-// tracked: #3533
+/// 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` は明示 Tx 内で共有 write txn に積まれ、ROLLBACK では
+/// 何も作らず何も消さず、COMMIT で確定する（Issue #3286・#3315・#3554）。
 #[test]
-fn schema_elements_and_cascade_inside_explicit_transaction_are_rejected() {
-    let (p, _g, core) = open_fixture("sch-txn-unsupported");
+fn schema_elements_and_cascade_inside_explicit_transaction_commit_or_roll_back() {
+    let (p, _g, core) = open_fixture("sch-txn-forms");
     let mut s = allowed_session();
     ok_as(&core, "alice", &mut s, "CREATE SCHEMA existing");
     for sql in [
-        // 要素つきも拒否し、何も作らない（Issue #3286）。
         "CREATE SCHEMA s9 CREATE TABLE x (a INT)",
         "DROP SCHEMA existing CASCADE",
     ] {
         let mut txn = core.new_session_transaction();
         core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")
             .expect("begin");
-        let err = core
-            .execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
-            .expect_err("schema DDL form must be rejected inside a transaction");
-        assert_eq!(err.wire_code(), "0A000", "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
         core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "ROLLBACK")
             .expect("rollback");
     }
@@ -321,7 +317,23 @@ fn schema_elements_and_cascade_inside_explicit_transaction_are_rejected() {
         code_as(&core, "alice", &mut s, "CREATE SCHEMA existing"),
         "42P06"
     );
-    ok_as(&core, "alice", &mut s, "CREATE SCHEMA s9");
+    assert_eq!(code_as(&core, "alice", &mut s, "DROP SCHEMA s9"), "3F000");
+
+    for sql in [
+        "CREATE SCHEMA s9 CREATE TABLE x (a INT)",
+        "DROP SCHEMA existing CASCADE",
+    ] {
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")
+            .expect("begin");
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "COMMIT")
+            .expect("commit");
+    }
+    let core = reopen(core, &p);
+    ok_as(&core, "alice", &mut s, "CREATE SCHEMA existing");
+    assert_eq!(code_as(&core, "alice", &mut s, "CREATE SCHEMA s9"), "42P06");
 }
 
 #[test]

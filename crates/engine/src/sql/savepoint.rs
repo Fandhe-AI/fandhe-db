@@ -55,6 +55,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_relations: bool,
     /// commit 後に採番器から捨てる SEQUENCE の列の長さ（追記専用の列なので長さが水位になる）。
     pub(crate) ddl_evict_len: usize,
+    /// `RESTART` した SEQUENCE の列の長さ（同上。Issue #3554）。
+    pub(crate) ddl_restart_len: usize,
     /// 作成時点の変更ログの表イベント（`Dropped`・`Renamed`）の個数（Issue #3624）。writer が未取得なら 0。
     /// `ROLLBACK TO` がこの個数まで切り詰め、取り消した DDL の表が COMMIT 時に全行記録の対象に
     /// ならないようにする。

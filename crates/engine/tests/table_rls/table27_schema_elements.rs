@@ -401,29 +401,45 @@ fn element_count_is_capped() {
     f.ok(A, &mut s, "DROP SCHEMA big CASCADE");
 }
 
-// intentional: docs/design/schema-tenant-namespace.md
+/// Issue #3554: 明示 Tx 内の要素つき `CREATE SCHEMA` は共有 write txn に積まれ、ROLLBACK で何も残さず、
+/// COMMIT で SCHEMA と要素が全部できる。
 #[test]
-fn explicit_transaction_is_rejected_and_creates_nothing() {
+fn explicit_transaction_commits_or_creates_nothing() {
     let f = fx("sch-el-txn");
     let mut s = ddl_session();
     let mut txn = f.core.new_session_transaction();
     f.core
         .execute_sql_in_txn(&ctx(A), &mut s, &mut txn, "BEGIN")
         .expect("begin");
-    let err = f
-        .core
+    f.core
         .execute_sql_in_txn(
             &ctx(A),
             &mut s,
             &mut txn,
             "CREATE SCHEMA s CREATE TABLE t (id BIGINT)",
         )
-        .expect_err("must be rejected inside a transaction");
-    assert_eq!(err.wire_code(), "0A000");
+        .expect("accepted inside a transaction");
     f.core
         .execute_sql_in_txn(&ctx(A), &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert_eq!(f.code(A, &mut s, "DROP SCHEMA s"), "3F000");
+
+    let mut txn = f.core.new_session_transaction();
+    f.core
+        .execute_sql_in_txn(&ctx(A), &mut s, &mut txn, "BEGIN")
+        .expect("begin");
+    f.core
+        .execute_sql_in_txn(
+            &ctx(A),
+            &mut s,
+            &mut txn,
+            "CREATE SCHEMA s CREATE TABLE t (id BIGINT)",
+        )
+        .expect("accepted inside a transaction");
+    f.core
+        .execute_sql_in_txn(&ctx(A), &mut s, &mut txn, "COMMIT")
+        .expect("commit");
+    f.ok(A, &mut s, "SELECT id FROM s.t LIMIT 1");
 }
 
 #[test]
