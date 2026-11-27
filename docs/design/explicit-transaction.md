@@ -752,8 +752,10 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   （`sql80_txn_table_ddl.rs`）で固定した
 - `ROLLBACK TO`: 本 Issue では暫定で `0A000`（名前付き・PL/pgSQL の内部 savepoint の両方）、DDL 後の `SAVEPOINT` は
   巻き戻し不能として登録していた。改訂 #3317: 下の「#3317 の実装記録」で巻き戻せるようにした
-- 未対応のまま残した形（`0A000`。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` は #3552 で受理に変えた。下記の #3552 の実装記録）: `ALTER TABLE` の制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE`・`SET SCHEMA`・
-  行セキュリティ、`CREATE TABLE ... AS`、SCHEMA 配下の表・索引、一時表の DDL（既存行を処理する DDL の期限の検査点は #3314 で結線した）
+- `ALTER TABLE` のうち Tx 内で今も拒否する形（`0A000`。何も適用しない。改訂 #3552: 制約の追加・削除・`RENAME`・`ALTER COLUMN TYPE` の単独形は受理に変えた。下記の #3552 の実装記録）:
+  - 単独形: `SET SCHEMA`・行セキュリティの切替（`ENABLE`・`DISABLE`・`FORCE ROW LEVEL SECURITY`）・`ALTER COLUMN ... DROP EXPRESSION`
+  - 複数アクションの中: 制約の追加・削除・型変更・`DROP EXPRESSION` を含む形は `0A000`（自動コミットの複数アクションも制約・型変更の混在は `0A000`）。`RENAME TO`・`RENAME COLUMN` と他のアクションの混在は構文検証が `42601` で拒否する（自動コミットと同じ）
+  - `ALTER TABLE` 以外の形（`CREATE TABLE ... AS`・SCHEMA 配下の対象・一時表の DDL など）の受理状況は、「明示トランザクション内の DDL の方式」節の表を正とする（本節では重ねて列挙しない。既存行を処理する DDL の期限の検査点は #3314 で結線した）
 - 変更ログのオラクル試験: `FANDHE_CHANGE_LOG_ORACLE=1`（`--all-features`）で `sql_t40_up`・`sql_named`・`table_rls`・
   `sql_t01_39` を流して緑（DDL と DML が混ざる commit を含む）。`make change-log-oracle` の全体（2 段）は未検証
 
@@ -1670,6 +1672,15 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   上限（`max_keys`・`max_key_bytes`）に達すると frame が overflow し、COMMIT が `CommitFootprintUnrecordable` で拒否され得る
   （拒否側。再適用がキーを積む挙動は main から在り、本件は変えない。受容する理由は、拒否は fail-closed で、記録の誤りも欠落も
   生まないため）。受け皿: #3644
+- **変更ログの上限超過は `ROLLBACK TO` で戻らない（受容）**: 変更ログの frame が一度でもキー数・キー量の上限（`max_keys`・
+  `max_key_bytes`）を超えると `overflow` が立ち、記録済みのキーも捨てられる。`ROLLBACK TO` が戻すのは表イベントと DDL 印の水位
+  （`rollback_events_to`・`rollback_ddl_to`）だけで、キーも `overflow` も戻さない。
+  - (a) 影響: savepoint より後の文で上限を超えると、その文を `ROLLBACK TO` で取り消しても `overflow` が残り、savepoint より前の書き込みを
+    残した COMMIT が `CommitFootprintUnrecordable` で拒否される（savepoint より前の書き込みも確定しない）
+  - (b) 範囲: `ALTER COLUMN TYPE`（行の書き換えごとにキーを積む）に限らず、`UPDATE` など大量の行を書き換える文も同じ。main から在る挙動で、
+    本 Issue（#3552）が持ち込んだものではなく、型変更を受理することで経路が 1 つ増えるだけ
+  - (c) 失敗の向き: 拒否側（fail-closed）。記録の誤りも欠落も生まず、確定できない変更を確定しない。他テナントの情報は漏れない
+  - (d) 受け皿: #3644（`ROLLBACK TO` で変更ログのキー・上限超過の状態を復元する。文単位の保留の設計を含む）。本 Issue では変えない
 - **残ったキーの記録（#3639 の P1）**: 変更ログの書いたキーは戻さないため、`ROLLBACK TO` で取り消した INSERT のキーが frame に残る。
   main は取り消した DROP の表を `Dropped` による全行記録にしてキー集合を読み飛ばしていたが、イベントを戻すと表は `Keys` 記録になり、
   現在値の無い取り消し済みのキーが `removes` に積まれてペイロードを消費し、大量 INSERT の取り消しで COMMIT が `54000` で拒否され得た
