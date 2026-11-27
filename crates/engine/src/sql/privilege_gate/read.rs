@@ -284,13 +284,28 @@ pub(crate) fn require_read_privileges_resolved(
 /// - `schema_ids`: `USAGE` の再検査の対象 SCHEMA。解決器が `USAGE` を確かめた SCHEMA（全位置。`ResolvedTokens`）と、上の名前が属する
 ///   SCHEMA（`#<id>.` キー）の和（多めに要求する側）
 /// - `tokens`・`parsed_relations`: 再検査が同じ判定（`evaluate_in_txn`）を行うための入力
-#[derive(Debug, Clone)]
-pub(crate) struct GateRecord {
+///
+/// 記録は、ゲートが評価した読み取り源への参照 `src` を持つ（型 `GateRecord<'s, R>`）。`capture_premise_in_txn` は記録の `src` から
+/// 読むので、ゲートと capture が別の読み取り源を使う形は書けない（行の生成が同じ `src` を使うことは #3340 の結線の責務）。
+pub(crate) struct GateRecord<'s, R: crate::storage::read_source::ReadSource> {
+    src: &'s R,
     wants: Vec<Want>,
     tokens: Vec<Token>,
     parsed_relations: Vec<String>,
     names: Vec<String>,
     schema_ids: Vec<u64>,
+}
+
+impl<R: crate::storage::read_source::ReadSource> std::fmt::Debug for GateRecord<'_, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateRecord")
+            .field("wants", &self.wants)
+            .field("tokens", &self.tokens)
+            .field("parsed_relations", &self.parsed_relations)
+            .field("names", &self.names)
+            .field("schema_ids", &self.schema_ids)
+            .finish()
+    }
 }
 
 /// 名前（内部キー）が属する SCHEMA の ID（`#<id>.` キーのもの。裸の名前は SCHEMA を持たない）。重複は除く。
@@ -310,11 +325,12 @@ fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
 
 // 結線は #3340（`DECLARE` が権限ゲートの記録つき入口を呼んで記録を受け取る）。それまでは単体テストだけが呼ぶ。
 #[cfg_attr(not(test), allow(dead_code))]
-impl GateRecord {
+impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
     /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
     /// ゲートの評価点 [`require_read_privileges_declared_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
     #[cfg(test)]
     pub(crate) fn from_parts(
+        src: &'s R,
         wants: Vec<Want>,
         tokens: Vec<Token>,
         parsed_relations: Vec<String>,
@@ -322,6 +338,7 @@ impl GateRecord {
         let names = gate_relation_names(&tokens, &parsed_relations);
         let schema_ids = schema_ids_of_names(&names);
         Self {
+            src,
             wants,
             tokens,
             parsed_relations,
@@ -348,7 +365,13 @@ impl GateRecord {
         &self.names
     }
 
-    /// 参照先が属する SCHEMA の ID（`USAGE` の再検査の対象。ゲートが評価した名前から導いた記録）。
+    /// 記録を作った読み取り源（宣言時のゲートが評価した `src`。capture はここから読む）。
+    pub(crate) fn src(&self) -> &'s R {
+        self.src
+    }
+
+    /// `USAGE` の再検査の対象 SCHEMA の ID。解決器が `USAGE` を確かめた SCHEMA と、評価した名前から導いた SCHEMA の和
+    /// （宣言時にその全部の `USAGE` を `src` で検査済み）。
     pub(crate) fn schema_ids(&self) -> &[u64] {
         &self.schema_ids
     }
@@ -376,27 +399,35 @@ impl GateRecord {
 /// 保持用のデータ（トークン列の複製など）を所有する。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn require_read_privileges_declared_in_txn<
+    's,
     R: crate::storage::read_source::ReadSource,
 >(
-    src: &R,
+    src: &'s R,
     tenant: &str,
     session: &SessionState,
     tokens: &[Token],
     requirement: ReadRequirement,
     parsed_relations: &[String],
-) -> Result<GateRecord, SqlSurfaceError> {
+) -> Result<GateRecord<'s, R>, SqlSurfaceError> {
     let resolved =
         crate::sql::relation_name::ResolvedTokens::resolve_in_txn(src, tenant, session, tokens)?;
     let resolved_tokens = resolved.tokens();
     let principal = Principal::from_session(session);
     let names = gate_relation_names(resolved_tokens, parsed_relations);
     let wants = read_wants(requirement, &names);
+    // 件数の上限（`54000`）は、`USAGE`・`SELECT` の検査より前に確かめる（untrusted 入力。要求の名前の数・列数・記録する SCHEMA の数）。
+    let eval_names = checked_recorded_names(&wants)?;
     // 記録する SCHEMA: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
     let mut schema_ids = resolved.verified_schemas().to_vec();
     for id in schema_ids_of_names(&names) {
         if !schema_ids.contains(&id) {
             schema_ids.push(id);
         }
+    }
+    if schema_ids.len() > crate::catalog::privilege::MAX_IDENTITY_RELATIONS {
+        return Err(SqlSurfaceError::payload_too_large(
+            "too many schema references",
+        ));
     }
     // 記録する全 SCHEMA の `USAGE` を `src` で検査する（解決器が既に確かめた SCHEMA も、同じ `src` なので同じ結果）。
     for id in &schema_ids {
@@ -407,7 +438,6 @@ pub(crate) fn require_read_privileges_declared_in_txn<
     }
     if let Some(required_bits) = requirement.bits() {
         if principal.needs_acl_lookup() {
-            let eval_names = checked_recorded_names(&wants)?;
             if !eval_names.is_empty() {
                 evaluate_in_txn(
                     &principal,
@@ -431,6 +461,7 @@ pub(crate) fn require_read_privileges_declared_in_txn<
         }
     }
     Ok(GateRecord {
+        src,
         wants,
         tokens: resolved_tokens.to_vec(),
         parsed_relations: parsed_relations.to_vec(),

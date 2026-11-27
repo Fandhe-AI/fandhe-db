@@ -126,22 +126,22 @@ fn session() -> SessionState {
 
 /// 権限ゲートの宣言用の唯一の入口（`require_read_privileges_declared_in_txn`）に、トークン列と解析が確認した名前を渡して記録を
 /// 受け取る（本番の宣言と同じ入口。名前解決・SCHEMA の `USAGE`・`SELECT` を同じ読み取り源で行う）。ゲートが拒否すれば panic する。
-fn gate_record(
-    storage: &Storage,
+fn gate_record<'s, R: ReadSource>(
+    src: &'s R,
     session: &SessionState,
     tokens: &[Token],
     parsed: &[String],
-) -> GateRecord {
-    gate_record_in(&begin_read(storage), session, tokens, parsed).expect("the gate accepts")
+) -> GateRecord<'s, R> {
+    gate_record_in(src, session, tokens, parsed).expect("the gate accepts")
 }
 
 /// [`gate_record`] の、読み取り源を呼び出し元が渡す版（拒否も返す）。
-fn gate_record_in<R: ReadSource>(
-    src: &R,
+fn gate_record_in<'s, R: ReadSource>(
+    src: &'s R,
     session: &SessionState,
     tokens: &[Token],
     parsed: &[String],
-) -> Result<GateRecord, SqlSurfaceError> {
+) -> Result<GateRecord<'s, R>, SqlSurfaceError> {
     use crate::sql::privilege_gate::read::{
         require_read_privileges_declared_in_txn, ReadRequirement,
     };
@@ -162,11 +162,11 @@ fn begin_read(storage: &Storage) -> redb::ReadTransaction {
 
 fn capture_on<R: ReadSource>(src: &R, root: &str, session: &SessionState) -> HeldCursorPremise {
     capture_premise_in_txn(
-        src,
         &test_ctx(),
         session,
         vec![root.to_string()],
         GateRecord::from_parts(
+            src,
             Want::all(root, PRIV_SELECT),
             Vec::new(),
             vec![root.to_string()],
@@ -706,11 +706,11 @@ fn retained_bytes_counts_whole_record() {
     let rt = begin_read(&f.storage);
     let small = capture_on(&rt, "t", &s);
     let big = capture_premise_in_txn(
-        &rt,
         &test_ctx(),
         &s,
         vec!["t".to_string()],
         GateRecord::from_parts(
+            &rt,
             Want::all("t", PRIV_SELECT),
             (0..1000).map(|_| Token::Ident("x".repeat(100))).collect(),
             vec!["t".to_string()],
@@ -734,11 +734,15 @@ fn retained_bytes_charges_spare_capacity() {
         let mut tokens = Vec::with_capacity(1 + spare);
         tokens.push(Token::Ident(tok));
         capture_premise_in_txn(
-            &rt,
             &test_ctx(),
             &s,
             vec!["t".to_string()],
-            GateRecord::from_parts(Want::all("t", PRIV_SELECT), tokens, vec!["t".to_string()]),
+            GateRecord::from_parts(
+                &rt,
+                Want::all("t", PRIV_SELECT),
+                tokens,
+                vec!["t".to_string()],
+            ),
         )
         .expect("capture")
     };
@@ -1017,11 +1021,15 @@ fn wants_and_parsed_relations_join_the_roots() {
     grant(&f.storage, TENANT, "t2", PRIV_SELECT);
     let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string(), "t2".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            wants,
+            Vec::new(),
+            vec!["v".to_string(), "t2".to_string()],
+        ),
     )
     .expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
@@ -1379,11 +1387,15 @@ fn unresolved_token_candidates_do_not_fail_the_declaration() {
     ]
     .concat();
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            wants,
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("declaration must pass");
     assert!(!premise.roots.iter().any(|r| r == "not_a_relation"));
@@ -1432,11 +1444,15 @@ fn existing_want_only_candidate_joins_the_roots() {
     grant(&f.storage, TENANT, "t2", PRIV_SELECT);
     let wants = [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat();
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            wants,
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
@@ -1479,11 +1495,11 @@ fn schema_usage_is_not_required_for_names_outside_the_gate_record() {
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     grant(&f.storage, TENANT, &key, PRIV_SELECT);
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             Want::all("v", PRIV_SELECT),
             Vec::new(),
             vec!["v".to_string()],
@@ -1559,11 +1575,15 @@ fn absent_candidate_is_dropped_from_wants() {
     ]
     .concat();
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(wants, Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            wants,
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("capture");
     assert!(premise.wants.iter().all(|w| w.relation != "late_table"));
@@ -1607,11 +1627,11 @@ fn name_limit_applies_to_distinct_names() {
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     let dup = |n: usize| vec!["v".to_string(); n];
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             Want::all("v", PRIV_SELECT),
             Vec::new(),
             dup(MAX_IDENTITY_RELATIONS + 100),
@@ -1621,11 +1641,11 @@ fn name_limit_applies_to_distinct_names() {
     assert_eq!(premise.roots, vec!["v".to_string()]);
     // 入力の長さが上限の 2 倍を超えても、異なる名前が少なければ通る（同じ表を何度も参照する正当な文を拒否しない）。
     capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             Want::all("v", PRIV_SELECT),
             Vec::new(),
             dup(MAX_IDENTITY_RELATIONS * 2 + 1),
@@ -1637,11 +1657,11 @@ fn name_limit_applies_to_distinct_names() {
         .map(|i| format!("x{i}"))
         .collect();
     let err = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             many.iter()
                 .flat_map(|n| Want::all(n, PRIV_SELECT))
                 .chain(Want::all("v", PRIV_SELECT))
@@ -1721,11 +1741,11 @@ fn different_policy_context_is_rejected_before_reading() {
     )
     .expect("wide ctx");
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &wide,
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             Want::all("v", PRIV_SELECT),
             Vec::new(),
             vec!["v".to_string()],
@@ -1777,21 +1797,25 @@ fn declaration_without_requirement_for_a_root_is_rejected() {
     let s = session();
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     let err = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Vec::new(),
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect_err("empty requirements must be rejected");
     assert_eq!(err.wire_code(), "XX000");
     // 別の名前の要求だけでも、起点 `v` の要求が無ければ、同じ理由（要求の欠落）で拒否する。
     let err = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
             Want::all("t2", PRIV_SELECT),
             Vec::new(),
             vec!["v".to_string()],
@@ -1819,7 +1843,8 @@ fn declaration_without_requirement_for_a_root_is_rejected() {
 fn gate_record_carries_the_gate_requirements() {
     let f = fixture("gate-record");
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
-    let rec = gate_record(&f.storage, &session(), &[], &["v".to_string()]);
+    let rt = begin_read(&f.storage);
+    let rec = gate_record(&rt, &session(), &[], &["v".to_string()]);
     assert_eq!(rec.wanted_relations().collect::<Vec<_>>(), vec!["v"]);
     assert!(rec.has_select_requirement("v"));
 }
@@ -1833,20 +1858,24 @@ fn parsed_relation_without_requirement_is_rejected() {
     grant(&f.storage, TENANT, "t2", PRIV_SELECT);
     let parsed = vec!["v".to_string(), "t2".to_string()];
     let err = capture_premise_in_txn(
-        &begin_read(&f.storage),
-        &test_ctx(),
-        &s,
-        vec!["v".to_string()],
-        GateRecord::from_parts(Want::all("v", PRIV_SELECT), Vec::new(), parsed.clone()),
-    )
-    .expect_err("parsed relation without requirement");
-    assert!(format!("{err:?}").contains("lacks a privilege requirement"));
-    capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
         GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Want::all("v", PRIV_SELECT),
+            Vec::new(),
+            parsed.clone(),
+        ),
+    )
+    .expect_err("parsed relation without requirement");
+    assert!(format!("{err:?}").contains("lacks a privilege requirement"));
+    capture_premise_in_txn(
+        &test_ctx(),
+        &s,
+        vec!["v".to_string()],
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
             [Want::all("v", PRIV_SELECT), Want::all("t2", PRIV_SELECT)].concat(),
             Vec::new(),
             parsed,
@@ -1898,11 +1927,11 @@ fn recorded_requirements_from_real_tokens_are_accepted() {
             *t = Token::Ident(key.clone());
         }
     }
-    let record = gate_record(&f.storage, &s, &tokens, std::slice::from_ref(&key));
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &tokens, std::slice::from_ref(&key));
     assert!(record.wanted_relations().all(|n| n != "c"));
-    let premise =
-        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
-            .expect("declaration from real tokens");
+    let premise = capture_premise_in_txn(&test_ctx(), &s, Vec::new(), record)
+        .expect("declaration from real tokens");
     assert_eq!(premise.schema_ids, vec![sid]);
     assert_eq!(
         code(recheck_at_operation(
@@ -1923,11 +1952,15 @@ fn declaration_by_principal_without_acl_lookup_is_accepted_and_bound_to_it() {
     let f = fixture("no-acl-principal");
     let unbound = SessionState::default();
     let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &unbound,
         vec!["v".to_string()],
-        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Vec::new(),
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("unbound session with an empty record");
     assert_eq!(
@@ -1945,11 +1978,15 @@ fn declaration_by_principal_without_acl_lookup_is_accepted_and_bound_to_it() {
     owner.bind_role_ids(ROLE, ROLE);
     owner.grant_bootstrap_all_privileges();
     let premise_owner = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &owner,
         vec!["v".to_string()],
-        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Vec::new(),
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("owner-equivalent session with an empty record");
     assert_eq!(
@@ -1966,11 +2003,15 @@ fn declaration_by_principal_without_acl_lookup_is_accepted_and_bound_to_it() {
     let mut bound = SessionState::default();
     bound.bind_role_ids(ROLE, ROLE);
     let premise_unbound_roles = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &unbound,
         vec!["v".to_string()],
-        GateRecord::from_parts(Vec::new(), Vec::new(), vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Vec::new(),
+            Vec::new(),
+            vec!["v".to_string()],
+        ),
     )
     .expect("capture");
     assert_eq!(
@@ -2033,11 +2074,11 @@ fn view_body_candidates_do_not_reject_the_declaration() {
             .unwrap_or_else(|e| panic!("view {name} must be creatable: {e:?}"));
         grant(&f.storage, TENANT, name, PRIV_SELECT);
         let r = capture_premise_in_txn(
-            &begin_read(&f.storage),
             &test_ctx(),
             &s,
             vec![name.to_string()],
             GateRecord::from_parts(
+                &begin_read(&f.storage),
                 Want::all(name, PRIV_SELECT),
                 Vec::new(),
                 vec![name.to_string()],
@@ -2090,11 +2131,11 @@ fn declare_view(
     let storage = core.storage_for_test();
     grant(storage, TENANT, name, PRIV_SELECT);
     capture_premise_in_txn(
-        &begin_read(storage),
         &test_ctx(),
         &session(),
         vec![name.to_string()],
         GateRecord::from_parts(
+            &begin_read(storage),
             Want::all(name, PRIV_SELECT),
             Vec::new(),
             vec![name.to_string()],
@@ -2161,16 +2202,11 @@ fn token_only_reference_is_gated_recorded_and_closed_on_revoke() {
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
     grant(&f.storage, TENANT, "t2", PRIV_SELECT);
     let tokens = crate::sql::lexer::tokenize("SELECT * FROM v, t2").expect("tokenize");
-    let record = gate_record(&f.storage, &s, &tokens, &["v".to_string()]);
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &tokens, &["v".to_string()]);
     assert!(record.has_select_requirement("t2"));
-    let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
-        &test_ctx(),
-        &s,
-        vec!["v".to_string()],
-        record,
-    )
-    .expect("capture");
+    let premise =
+        capture_premise_in_txn(&test_ctx(), &s, vec!["v".to_string()], record).expect("capture");
     assert!(premise.roots.iter().any(|r| r == "t2"));
     assert_eq!(
         code(recheck_at_operation(
@@ -2205,11 +2241,15 @@ fn record_missing_a_token_only_reference_is_rejected_at_declaration() {
     grant(&f.storage, TENANT, "t2", PRIV_SELECT);
     let tokens = crate::sql::lexer::tokenize("SELECT * FROM v, t2").expect("tokenize");
     let err = capture_premise_in_txn(
-        &begin_read(&f.storage),
         &test_ctx(),
         &s,
         vec!["v".to_string()],
-        GateRecord::from_parts(Want::all("v", PRIV_SELECT), tokens, vec!["v".to_string()]),
+        GateRecord::from_parts(
+            &begin_read(&f.storage),
+            Want::all("v", PRIV_SELECT),
+            tokens,
+            vec!["v".to_string()],
+        ),
     )
     .expect_err("a token-only reference without a requirement must be rejected");
     assert!(format!("{err:?}").contains("lacks a privilege requirement"));
@@ -2252,11 +2292,10 @@ fn parsed_only_schema_reference_is_usage_checked_from_the_record() {
         crate::recovery::commit_boundary::commit(txn).expect("commit");
     };
     set_usage(crate::catalog::privilege::PRIV_USAGE);
-    let record = gate_record(&f.storage, &s, &[], std::slice::from_ref(&key));
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &[], std::slice::from_ref(&key));
     assert_eq!(record.schema_ids(), &[sid]);
-    let premise =
-        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
-            .expect("capture");
+    let premise = capture_premise_in_txn(&test_ctx(), &s, Vec::new(), record).expect("capture");
     assert_eq!(
         code(recheck_at_operation(
             &f.storage,
@@ -2286,10 +2325,9 @@ fn parsed_relation_select_revoke_closes_via_the_record() {
     let f = fixture("parsed-select-revoke");
     let s = session();
     grant(&f.storage, TENANT, "v", PRIV_SELECT);
-    let record = gate_record(&f.storage, &s, &[], &["v".to_string()]);
-    let premise =
-        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
-            .expect("capture");
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &[], &["v".to_string()]);
+    let premise = capture_premise_in_txn(&test_ctx(), &s, Vec::new(), record).expect("capture");
     grant(&f.storage, TENANT, "v", 0);
     assert_eq!(
         code(recheck_at_operation(
@@ -2359,17 +2397,12 @@ fn non_relation_position_schema_qualifier_is_usage_checked_from_the_resolver_set
     };
     set_usage(crate::catalog::privilege::PRIV_USAGE);
     let tokens = crate::sql::lexer::tokenize("SELECT sc.f(1) FROM t").expect("tokenize");
-    let record = gate_record(&f.storage, &s, &tokens, &["t".to_string()]);
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &tokens, &["t".to_string()]);
     // 名前（表の位置）からは導けない SCHEMA が、記録に入っている。
     assert_eq!(record.schema_ids(), &[sid]);
-    let premise = capture_premise_in_txn(
-        &begin_read(&f.storage),
-        &test_ctx(),
-        &s,
-        vec!["t".to_string()],
-        record,
-    )
-    .expect("capture");
+    let premise =
+        capture_premise_in_txn(&test_ctx(), &s, vec!["t".to_string()], record).expect("capture");
     assert_eq!(
         code(recheck_at_operation(
             &f.storage,
@@ -2421,7 +2454,8 @@ fn relation_name_limit_is_the_same_at_declaration_and_recheck() {
             ReadRequirement::Select,
             scope,
         );
-        let declared = gate_record_in(&begin_read(&f.storage), &s, &tokens, &[]);
+        let rt_decl = begin_read(&f.storage);
+        let declared = gate_record_in(&rt_decl, &s, &tokens, &[]);
         let wants: Vec<Want> = names
             .iter()
             .flat_map(|n| Want::all(n, PRIV_SELECT))
@@ -2492,11 +2526,10 @@ fn declaration_is_rejected_without_schema_usage_and_passes_immediately_with_it()
     )
     .expect("schema acl");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
-    let record = gate_record(&f.storage, &s, &[], &parsed);
+    let rt = begin_read(&f.storage);
+    let record = gate_record(&rt, &s, &[], &parsed);
     assert_eq!(record.schema_ids(), &[sid]);
-    let premise =
-        capture_premise_in_txn(&begin_read(&f.storage), &test_ctx(), &s, Vec::new(), record)
-            .expect("capture");
+    let premise = capture_premise_in_txn(&test_ctx(), &s, Vec::new(), record).expect("capture");
     assert_eq!(
         code(recheck_at_operation(
             &f.storage,
@@ -2537,4 +2570,93 @@ fn name_resolution_reads_the_callers_source() {
     let err = ResolvedTokens::resolve_in_txn(&begin_read(&f.storage), TENANT, &s, &tokens)
         .expect_err("not visible on the committed source");
     assert_eq!(err.wire_code(), "3F000");
+}
+
+/// 記録する SCHEMA の数の上限（`MAX_IDENTITY_RELATIONS`）は、`USAGE` の検査より前に確かめる。表の位置ではない修飾（関数名の位置）の
+/// SCHEMA を上限ちょうど（1024）まで集められ、上限 + 1 は `54000` で拒否される（上限 + 1 番目の SCHEMA は `USAGE` が無いが、
+/// `42501` ではなく `54000` が先に返る）。解決器の集合と名前から導いた集合の和にも同じ上限が掛かる。
+#[test]
+fn recorded_schema_count_limit_is_checked_before_usage_at_the_boundary() {
+    use crate::catalog::namespace::{create_schema_in_txn, MAX_SCHEMAS_PER_TENANT};
+    use crate::catalog::privilege::MAX_IDENTITY_RELATIONS;
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("schema-limit");
+    let s = session();
+    let w = f.storage.begin_write_txn().expect("begin write");
+    // 先頭 MAX 個はセッションのロールが所有者（暗黙の `USAGE`）。最後の 1 個は別のロールの所有で、`USAGE` が無い。
+    let mut ids = Vec::new();
+    for i in 0..=MAX_IDENTITY_RELATIONS {
+        let owner = if i < MAX_IDENTITY_RELATIONS { ROLE } else { 99 };
+        ids.push(
+            create_schema_in_txn(
+                &w,
+                TENANT,
+                &format!("s{i}"),
+                MAX_SCHEMAS_PER_TENANT,
+                Some(owner),
+            )
+            .expect("create schema"),
+        );
+    }
+    let sql = |n: usize| {
+        let calls: Vec<String> = (0..n).map(|i| format!("s{i}.f(1)")).collect();
+        format!("SELECT {} FROM t", calls.join(", "))
+    };
+    let at_limit = crate::sql::lexer::tokenize(&sql(MAX_IDENTITY_RELATIONS)).expect("tokenize");
+    let ok = ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &at_limit)
+        .expect("exactly at the limit");
+    assert_eq!(ok.verified_schemas().len(), MAX_IDENTITY_RELATIONS);
+    let over = crate::sql::lexer::tokenize(&sql(MAX_IDENTITY_RELATIONS + 1)).expect("tokenize");
+    let err = ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &over)
+        .expect_err("limit + 1");
+    assert_eq!(
+        err.wire_code(),
+        "54000",
+        "the limit is checked before USAGE"
+    );
+    // 解決器の集合（上限ちょうど）と、解析済みの名前から導いた別の SCHEMA の和が上限を超えると、ゲートの入口が `54000`。
+    let extra = format!("#{}.t", ids[MAX_IDENTITY_RELATIONS]);
+    let err = gate_record_in::<redb::WriteTransaction>(&w, &s, &at_limit, &[extra])
+        .expect_err("union over the limit");
+    assert_eq!(err.wire_code(), "54000");
+}
+
+/// 二重の名前解決: 呼び出し側が既に解決した（`search_path` の展開で `#<id>.<name>` の内部キーにした）トークン列に、宣言用の入口が
+/// もう一度解決を掛けても、トークン列は変わらず、解決器は呼ばれない（解決は `QualifiedIdent` の位置だけに働き、内部キーの
+/// `Ident` は対象外。`relation_name::rewrite_relation_names_full` の `QualifiedIdent` が無ければ早期に戻る分岐）。
+#[test]
+fn resolving_already_resolved_tokens_is_a_no_op() {
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("double-resolve");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    let txn = f.storage.begin_write_txn().expect("begin write");
+    upsert_acl_in_txn(
+        &txn,
+        TENANT,
+        &PrivilegeObject::Schema(sid),
+        ROLE,
+        GRANTOR,
+        crate::catalog::privilege::PRIV_USAGE,
+        0,
+    )
+    .expect("schema acl");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let rt = begin_read(&f.storage);
+    let tokens = crate::sql::lexer::tokenize("SELECT * FROM sc.t").expect("tokenize");
+    let first = ResolvedTokens::resolve_in_txn(&rt, TENANT, &s, &tokens).expect("first");
+    assert_eq!(first.verified_schemas(), &[sid]);
+    let second = ResolvedTokens::resolve_in_txn(&rt, TENANT, &s, first.tokens()).expect("second");
+    assert_eq!(
+        format!("{:?}", second.tokens()),
+        format!("{:?}", first.tokens())
+    );
+    assert!(second.verified_schemas().is_empty());
 }

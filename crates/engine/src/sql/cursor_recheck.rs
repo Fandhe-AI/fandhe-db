@@ -415,18 +415,20 @@ fn visibility_in_txn<R: ReadSource>(
 }
 
 /// 宣言時の前提を、宣言と同じ読み取り源 `src` 1 つで記録する（#3340 の `DECLARE` が、行の生成と同じ読み取り源で呼ぶ）。
-/// **契約**: `src` は、カーソルの行を生成した読み取り源と同一であること（別の・古い読み取り源を渡すと、実際に読んだ表が不在
-/// 扱いになって要求から外れ、ACL の再検査の対象にならない）。`roots` には利用者が書いた名前を過不足なく渡す（SCHEMA の USAGE の再検査は `roots` だけから導く）。
+/// **契約**: 読み取り源は、ゲートの記録 `record` が持つ `src`（宣言時のゲートが評価した読み取り源。型で結ばれ、別の読み取り源は渡せない）。
+/// その `src` が、カーソルの行を生成した読み取り源と同一であること（行の生成との一致は #3340 の結線の責務。別の・古い読み取り源だと、
+/// 実際に読んだ表が不在扱いになって要求から外れ、ACL の再検査の対象にならない）。`roots` には利用者が書いた名前を過不足なく渡す（SCHEMA の USAGE の再検査は `roots` だけから導く）。
 /// `parsed_relations` だけに入れた名前（ビューの展開先など）は USAGE の再検査の対象にならないため、利用者が書いた
 /// `sc.t` を `parsed_relations` にだけ渡すと、`sc` の USAGE の取り消しを検知できない（結線側 #3340 の責務）。
 /// 起点が解決できない（`Missing`）なら `55000`、保持量の上限超過は `54000`（`DECLARE` を失敗させる）。
 pub(crate) fn capture_premise_in_txn<R: ReadSource>(
-    src: &R,
     ctx: &PolicyContext,
     session: &SessionState,
     roots: Vec<String>,
-    record: GateRecord,
+    record: GateRecord<'_, R>,
 ) -> Result<HeldCursorPremise, SqlSurfaceError> {
+    // 読み取り源は記録が持つ（宣言時のゲートが評価した `src`）。別の読み取り源を渡す引数は無い。
+    let src = record.src();
     let tenant = ctx.tenant_id();
     let needs_acl = Principal::from_session(session).needs_acl_lookup();
     // 権限ゲートが ACL を引く主体（束縛済みで運用者権限なし）では、ゲートが評価した全参照先（記録の `names`。解決済みトークン列から

@@ -552,6 +552,14 @@ impl ResolvedTokens {
             let id = crate::catalog::namespace::schema_id_in_txn(src, tenant, schema)
                 .map_err(crate::catalog::table_lookup_error)?;
             if let Some(i) = id {
+                // 記録する SCHEMA の数の上限（`54000`）は、`USAGE` の検査より前に確かめる（untrusted 入力）。
+                if !seen.borrow().contains(&i)
+                    && seen.borrow().len() >= crate::catalog::privilege::MAX_IDENTITY_RELATIONS
+                {
+                    return Err(SqlSurfaceError::payload_too_large(
+                        "too many schema references",
+                    ));
+                }
                 crate::sql::schema_privilege::check_schema_usage(session, &|role| {
                     crate::catalog::privilege::schema_privileges_in_txn(src, tenant, i, &[role])
                         .map_err(crate::catalog::table_lookup_error)
