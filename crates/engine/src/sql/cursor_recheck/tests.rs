@@ -142,6 +142,21 @@ fn gate_record_in<R: ReadSource>(
     tokens: &[Token],
     parsed: &[String],
 ) -> Result<GateRecord, SqlSurfaceError> {
+    gate_record_with(
+        src,
+        session,
+        &crate::sql::relation_name::ResolvedTokens::from_resolved(tokens.to_vec(), Vec::new()),
+        parsed,
+    )
+}
+
+/// [`gate_record_in`] の、解決器が確かめた SCHEMA つきのトークン列（`ResolvedTokens`）を渡す版。
+fn gate_record_with<R: ReadSource>(
+    src: &R,
+    session: &SessionState,
+    resolved: &crate::sql::relation_name::ResolvedTokens,
+    parsed: &[String],
+) -> Result<GateRecord, SqlSurfaceError> {
     use crate::sql::privilege_gate::read::{
         require_read_privileges_resolved_recorded_in_txn, ReadRequirement,
     };
@@ -149,7 +164,7 @@ fn gate_record_in<R: ReadSource>(
         src,
         TENANT,
         session,
-        tokens,
+        resolved,
         ReadRequirement::Select,
         parsed,
     )
@@ -2326,4 +2341,136 @@ fn the_gate_evaluates_on_the_callers_read_source() {
     assert_eq!(err.wire_code(), "42501");
     // 確定済みの読み取り源なら、付与が残っているので通る。
     assert!(gate_record_in(&begin_read(&f.storage), &s, &[], &["v".to_string()]).is_ok());
+}
+
+/// 検査項目 SCHEMA の `USAGE`（表の位置ではない修飾）: `SELECT sc.f(1) FROM t` の `sc` は関数名の位置の修飾で、表の名前からは導けない。
+/// 解決器が `USAGE` を確かめた SCHEMA（`ResolvedTokens`）が記録の `schema_ids` に入り、`USAGE` の取り消しで再検査が `42501` になる。
+#[test]
+fn non_relation_position_schema_qualifier_is_usage_checked_from_the_resolver_set() {
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("fn-position-schema");
+    let s = session();
+    f.storage
+        .create_schema(TENANT, "sc", false)
+        .expect("create schema");
+    let sid = f
+        .storage
+        .schema_id(TENANT, "sc")
+        .expect("lookup")
+        .expect("some");
+    grant(&f.storage, TENANT, "t", PRIV_SELECT);
+    let set_usage = |bits: u16| {
+        let txn = f.storage.begin_write_txn().expect("begin write");
+        upsert_acl_in_txn(
+            &txn,
+            TENANT,
+            &PrivilegeObject::Schema(sid),
+            ROLE,
+            GRANTOR,
+            bits,
+            0,
+        )
+        .expect("schema acl");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    };
+    set_usage(crate::catalog::privilege::PRIV_USAGE);
+    // 解決器（`EngineCore::schema_resolver_for` と同じ形: 解決した SCHEMA を返す）。
+    let resolver =
+        |name: &str| -> Result<Option<u64>, SqlSurfaceError> { Ok((name == "sc").then_some(sid)) };
+    let tokens = crate::sql::lexer::tokenize("SELECT sc.f(1) FROM t").expect("tokenize");
+    let resolved = ResolvedTokens::resolve(&tokens, Some(&resolver)).expect("resolve");
+    assert_eq!(resolved.verified_schemas(), &[sid]);
+    let record =
+        gate_record_with(&begin_read(&f.storage), &s, &resolved, &["t".to_string()]).expect("gate");
+    // 名前（表の位置）からは導けない SCHEMA が、記録に入っている。
+    assert_eq!(record.schema_ids(), &[sid]);
+    let premise = capture_premise_in_txn(
+        &begin_read(&f.storage),
+        &test_ctx(),
+        &s,
+        vec!["t".to_string()],
+        record,
+    )
+    .expect("capture");
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "ok"
+    );
+    set_usage(0);
+    assert_eq!(
+        code(recheck_at_operation(
+            &f.storage,
+            None,
+            &premise,
+            &s,
+            &test_ctx()
+        )),
+        "42501"
+    );
+}
+
+/// 名前の重複除去と件数の上限（`MAX_READ_RELATION_REFS`）は、既存のゲート・宣言用の記録つきの入口・再検査で同じ判定になる。
+/// 上限ちょうどは通り、上限 + 1 は `54000` で拒否される。
+#[test]
+fn relation_name_limit_is_the_same_at_declaration_and_recheck() {
+    use crate::sql::privilege_gate::read::{
+        recheck_recorded_in_txn, require_read_privileges_resolved, ParsedScope, ReadRequirement,
+        MAX_READ_RELATION_REFS,
+    };
+    use crate::sql::privilege_gate::Principal;
+    let f = fixture("name-limit");
+    let s = session();
+    for n in [MAX_READ_RELATION_REFS, MAX_READ_RELATION_REFS + 1] {
+        // 重複を含む入力（同じ名前を 2 回）でも、異なる名前の数だけが数えられる。
+        let names: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+        let sql = format!("SELECT * FROM {}, x0", names.join(", "));
+        let tokens = crate::sql::lexer::tokenize(&sql).expect("tokenize");
+        let scope = ParsedScope {
+            read_snap: None,
+            parsed_relations: &[],
+        };
+        let existing = require_read_privileges_resolved(
+            &f.storage,
+            TENANT,
+            &s,
+            &tokens,
+            ReadRequirement::Select,
+            scope,
+        );
+        let declared = gate_record_in(&begin_read(&f.storage), &s, &tokens, &[]);
+        let wants: Vec<Want> = names
+            .iter()
+            .flat_map(|n| Want::all(n, PRIV_SELECT))
+            .collect();
+        let rechecked = recheck_recorded_in_txn(
+            &Principal::from_session(&s),
+            &begin_read(&f.storage),
+            TENANT,
+            &wants,
+            &[],
+            &[],
+        );
+        let code_of = |r: Result<(), SqlSurfaceError>| match r {
+            Ok(()) => "ok".to_string(),
+            Err(e) => e.wire_code().to_string(),
+        };
+        let expected = if n > MAX_READ_RELATION_REFS {
+            "54000"
+        } else {
+            "ok"
+        };
+        assert_eq!(code_of(existing), expected, "existing gate, n={n}");
+        assert_eq!(
+            code_of(declared.map(|_| ())),
+            expected,
+            "declaration gate, n={n}"
+        );
+        assert_eq!(code_of(rechecked), expected, "recheck, n={n}");
+    }
 }

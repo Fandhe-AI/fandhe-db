@@ -281,7 +281,8 @@ pub(crate) fn require_read_privileges_resolved(
 /// 評価した値ただ 1 つで、`capture_premise_in_txn` と再検査は名前から何も導き直さない。入れる検査項目:
 /// - `wants`: relation の `SELECT` の要求（評価した名前それぞれ）
 /// - `names`: ゲートが評価した全参照先（解決済みトークン列から収集した名前 ∪ 解析が実在を確認した名前）
-/// - `schema_ids`: 上の名前が属する SCHEMA（`#<id>.` キー）。`USAGE` の再検査の対象
+/// - `schema_ids`: `USAGE` の再検査の対象 SCHEMA。解決器が `USAGE` を確かめた SCHEMA（全位置。`ResolvedTokens`）と、上の名前が属する
+///   SCHEMA（`#<id>.` キー）の和（多めに要求する側）
 /// - `tokens`・`parsed_relations`: 再検査が同じ判定（`evaluate_in_txn`）を行うための入力
 #[derive(Debug, Clone)]
 pub(crate) struct GateRecord {
@@ -363,7 +364,7 @@ impl GateRecord {
     }
 }
 
-/// 持ち越したカーソルの宣言用の権限ゲートの入口。名前解決済みのトークン列 `resolved_tokens` を、呼び出し元の読み取り源 `src`
+/// 持ち越したカーソルの宣言用の権限ゲートの入口。名前解決済みのトークン列（解決器が確かめた SCHEMA つき。`ResolvedTokens`）を、呼び出し元の読み取り源 `src`
 /// （行の生成・`capture_premise_in_txn` と同じ Tx・スナップショット。未 commit の `GRANT`／`REVOKE` を含む）で評価し、評価した要求を
 /// [`GateRecord`] として返す。判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口
 /// （`require_read_privileges*`）は変えず、この入口だけが保持用のデータ（トークン列の複製など）を所有する。
@@ -374,10 +375,11 @@ pub(crate) fn require_read_privileges_resolved_recorded_in_txn<
     src: &R,
     tenant: &str,
     session: &SessionState,
-    resolved_tokens: &[Token],
+    resolved: &crate::sql::relation_name::ResolvedTokens,
     requirement: ReadRequirement,
     parsed_relations: &[String],
 ) -> Result<GateRecord, SqlSurfaceError> {
+    let resolved_tokens = resolved.tokens();
     let principal = Principal::from_session(session);
     let names = gate_relation_names(resolved_tokens, parsed_relations);
     let wants = read_wants(requirement, &names);
@@ -406,7 +408,13 @@ pub(crate) fn require_read_privileges_resolved_recorded_in_txn<
             )?;
         }
     }
-    let schema_ids = schema_ids_of_names(&names);
+    // `USAGE` の再検査の対象: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
+    let mut schema_ids = resolved.verified_schemas().to_vec();
+    for id in schema_ids_of_names(&names) {
+        if !schema_ids.contains(&id) {
+            schema_ids.push(id);
+        }
+    }
     Ok(GateRecord {
         wants,
         tokens: resolved_tokens.to_vec(),

@@ -522,6 +522,73 @@ pub(crate) fn rewrite_relation_names(
     })
 }
 
+/// 名前解決を終えたトークン列と、解決器が `USAGE` を確かめた SCHEMA の集合（持ち越したカーソルの宣言用。ADR D4）。
+/// 全位置（表・関数・型・シーケンスなど、解決器を呼ぶ位置のすべて）で解決器が `Some(id)` を返した SCHEMA を集める。作れるのは
+/// [`Self::resolve`] だけ（フィールドは非公開）なので、宣言用の権限ゲートの入口（`privilege_gate::read` の記録つき入口）は、
+/// 解決器が確かめた SCHEMA を必ず受け取る。名前から SCHEMA を導き直す経路だけでは、関数呼び出しなど表の位置ではない修飾を
+/// 見落とす。
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedTokens {
+    tokens: Vec<Token>,
+    verified_schemas: Vec<u64>,
+}
+
+impl ResolvedTokens {
+    /// `tokens` を `resolver` で解決し直す（[`rewrite_relation_names_full`] と同じ解決）。`resolver` が内部で `USAGE` を検査する
+    /// 契約（`EngineCore::schema_resolver_for`）なので、`Some(id)` を返した SCHEMA は `USAGE` を確かめた集合になる。
+    /// 解決器が無い入口（`None`）は SCHEMA を確かめず、集合は空になる。
+    // 結線は #3340（`DECLARE` が宣言時の名前解決でこの入口を呼ぶ）。それまでは単体テストだけが呼ぶ。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve(
+        tokens: &[Token],
+        resolver: Option<SchemaResolver<'_>>,
+    ) -> Result<Self, SqlSurfaceError> {
+        let mut resolved = tokens.to_vec();
+        let seen: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        match resolver {
+            Some(inner) => {
+                let recording = |schema: &str| -> Result<Option<u64>, SqlSurfaceError> {
+                    let id = inner(schema)?;
+                    if let Some(i) = id {
+                        let mut v = seen.borrow_mut();
+                        if !v.contains(&i) {
+                            v.push(i);
+                        }
+                    }
+                    Ok(id)
+                };
+                rewrite_relation_names_full(&mut resolved, Some(&recording))?;
+            }
+            None => {
+                rewrite_relation_names_full(&mut resolved, None)?;
+            }
+        }
+        Ok(Self {
+            tokens: resolved,
+            verified_schemas: seen.into_inner(),
+        })
+    }
+
+    /// 解決済みのトークン列と、既に確かめた SCHEMA から作る（単体テスト専用）。
+    #[cfg(test)]
+    pub(crate) fn from_resolved(tokens: Vec<Token>, verified_schemas: Vec<u64>) -> Self {
+        Self {
+            tokens,
+            verified_schemas,
+        }
+    }
+
+    /// 名前解決済みのトークン列。
+    pub(crate) fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    /// 解決器が `USAGE` を確かめた SCHEMA の ID。
+    pub(crate) fn verified_schemas(&self) -> &[u64] {
+        &self.verified_schemas
+    }
+}
+
 /// [`rewrite_relation_names`] の位置情報つき版。
 pub(crate) fn rewrite_relation_names_full(
     tokens: &mut [Token],
