@@ -1675,11 +1675,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   呼び出し元が選んだ読み取り源から引く（`index_file` が `target` を見て `InTxn` は共有 write txn、`Autocommit` は確定済み）。バッチ経路は autocommit 専用で
   確定済みのまま。置換書き込み（`replace_typed_rows_by_text_key`）は元から write txn のスキーマを読む。
 - **トリガ**: `INSERT ... SELECT`（`ON CONFLICT DO UPDATE` を含む）起点の発火は、`INSERT ... VALUES` と同じ方針で通す。`check_post_ddl_triggers` の対象には
-  加えない。トリガ本体が確定済みカタログを読む件は #3546 と同じく受け皿 #3533 のまま。
+  加えない（`dropped` の Tx だけ #3549 との統合で対象に加えた。#3549 の記録を参照）。トリガ本体が確定済みカタログを読む件は #3546 と同じく受け皿 #3533 のまま。
 - **テナント境界**: 内側 SELECT は既存の RLS を適用する読み取り経路でしか評価しない。挿入行の所有テナントと可視性は書き込み段が固定する。
   3 テナントの結合テスト（`sql80_txn_table_ddl.rs`）で、他テナントの行が結果・件数・`RETURNING` に出ないこと、同じキーへの `ON CONFLICT ON CONSTRAINT` が
   他テナントの行を更新しないこと、ファイル形の置換が他テナントの行を消さないことを固定した。
-- **残した `0A000`**: 内側が結線外の形（上記）・DROP の後（#3549）・`EXPLAIN INSERT`／`COPY`（#3550）・拡張クエリの Execute／Describe（#3551）・
+- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT`／`COPY`（#3550）・拡張クエリの Execute／Describe（#3551）・
   トリガ本体の確定済みカタログ参照（#3533）。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。既知の PG の挙動（`INSERT ... SELECT` の `INSERT 0 n` のタグ、
   `ON CONFLICT ON CONSTRAINT` に一意索引名を渡したときの `42704`）に合わせ、DDL を積んでいない Tx との結果・SQLSTATE の一致を結合テストで固定した。受け皿は #3533。
@@ -1699,7 +1699,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。規模は #3633）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
-- **トリガ**: `dropped` の Tx の `INSERT`（`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
+- **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
 - **キャッシュ（V4）**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は作っていない。ROLLBACK 後に別セッションの結果が元に戻ることは結合テストで固定した。
 - **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`EXPLAIN`・`COPY` は #3550、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
 - **PG17 との照合**: PG17 実機での照合は未検証（テストの期待値は既知の PG17 の SQLSTATE にそろえた。受け皿 #3533）。
