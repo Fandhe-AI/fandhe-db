@@ -289,6 +289,123 @@ fn psql_style_backfill_update_delete_truncate_commit_and_rollback() {
 }
 
 #[test]
+fn psql_style_insert_select_and_on_conflict_on_constraint_after_ddl() {
+    // Issue #3548（SQL-80）: DDL 済みの Tx の `INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` を、文末 `;` の
+    // 単独送信で受理する。コマンドタグ・SQLSTATE・Tx の状態は DDL を積んでいない Tx と同じ。
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN note TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE UNIQUE INDEX u_body ON u (body);",
+        "CREATE INDEX",
+        b'T',
+    );
+    for i in 1..=2 {
+        expect_tag(
+            &mut stream,
+            &format!("INSERT INTO t (id, body) VALUES ({i}, 'b{i}') USING OPERATION_ID 'is-{i}';"),
+            "INSERT 0 1",
+            b'T',
+        );
+    }
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) SELECT id, body FROM t;",
+        "INSERT 0 2",
+        b'T',
+    );
+    // 制約名（PK）への `ON CONFLICT ON CONSTRAINT` は受理し、衝突は何もしない。
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) SELECT id, body FROM t ON CONFLICT ON CONSTRAINT u_pkey DO NOTHING;",
+        "INSERT 0 0",
+        b'T',
+    );
+    assert_eq!(count_rows(&mut stream, "u"), 2);
+    // `CREATE UNIQUE INDEX` 由来の名前は制約ではない（`42704`。Tx は失敗状態）。
+    expect_error(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (9, 'z') ON CONFLICT ON CONSTRAINT u_body DO NOTHING;",
+        "42704",
+        b'E',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT id FROM u LIMIT 1;", "42P01", b'I');
+
+    // COMMIT した場合は確定した行が見える。
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'is2-1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) SELECT id, body FROM t;",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "u"), 1);
+}
+
+#[test]
+fn implicit_transaction_message_with_insert_select_commits_and_rolls_back_as_a_whole() {
+    // Issue #3548: 1 メッセージ内の `CREATE TABLE; INSERT ... SELECT` はコマンドタグの並びどおりに応答し、
+    // 後続の文の失敗でメッセージ全体（表を含む）がロールバックされる。
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, body TEXT); \
+         INSERT INTO a (id, body) VALUES (1, 'x') USING OPERATION_ID 'sel-1'; \
+         CREATE TABLE b (id BIGINT PRIMARY KEY, body TEXT); \
+         INSERT INTO b (id, body) SELECT id, body FROM a",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "b"), 1);
+
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, body TEXT); \
+         INSERT INTO c (id, body) SELECT id, body FROM a; \
+         INSERT INTO no_such_table (id) VALUES (1) USING OPERATION_ID 'sel-2'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    // 表ごとロールバックされている。
+    expect_error(&mut stream, "SELECT id FROM c LIMIT 1;", "42P01", b'I');
+}
+
+#[test]
 fn psql_style_scan_ddl_on_a_populated_table_commits() {
     // Issue #3314: 行のある表への一意索引・SET NOT NULL（既存行の走査を伴う DDL）が、Tx の期限の確認点つきで
     // 文末 `;` の単独送信でも通り、COMMIT で確定する。
