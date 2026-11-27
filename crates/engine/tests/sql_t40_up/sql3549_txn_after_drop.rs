@@ -319,6 +319,26 @@ fn references_to_dropped_objects_use_the_same_sqlstate_as_autocommit() {
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // 修飾済みの参照（`public.vt`）も未修飾と同じ 42P01 になる（修飾の有無でエラー契約を分けない）。
+    begin(&core, "alice", &mut session, &mut txn);
+    tx_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "DROP TABLE t CASCADE",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id FROM public.vt"
+        ),
+        "42P01"
+    );
+    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     begin(&core, "alice", &mut session, &mut txn);
     tx_ok(
         &core,

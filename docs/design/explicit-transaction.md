@@ -1650,7 +1650,6 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
 - **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。
 
-
 ### #3549 の実装記録（DDL 済みの Tx で DROP の後の参照を受理する。SQL-80）
 
 - **印の分割**: `TxnDdlState` に `dropped` を加えた。`removed` は「後続の参照をまだ結線していない形」の印のままで、`check_post_ddl_statement` の許可リストはこちらだけを見る。`dropped` は許可リストを閉じず、重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。savepoint の印（`WriteMarks::ddl_dropped`）でも保存・復元する。

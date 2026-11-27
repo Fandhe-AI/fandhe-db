@@ -71,6 +71,14 @@ pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
     }
 }
 
+/// 文が関係を修飾の有無を問わず参照しうるか（Issue #3549。DROP 済みの Tx の非表キー走査の要否）。字句解析に失敗する文は真。
+fn statement_may_reference_relations(sql: &str) -> bool {
+    match crate::sql::lexer::tokenize_marked(sql) {
+        Ok(tokens) => crate::sql::search_path::may_reference_relations(&tokens),
+        Err(_) => true,
+    }
+}
+
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
 pub(crate) struct TxnCatalogOverlayScope {
     prev: Option<Overlay>,
@@ -110,7 +118,7 @@ impl TxnCatalogOverlayScope {
         // Issue #3549: 結線済みの DROP を積んだ Tx は、消えたビューを `view_definition` が判定できるよう、名前を解決しうる
         // 文で非表の関係のキーも読む（走査の規模の点引き化は #3633）。
         let non_table_scanned =
-            relations_scanned || (txn.ddl_dropped() && statement_may_resolve_names(sql));
+            relations_scanned || (txn.ddl_dropped() && statement_may_reference_relations(sql));
         let non_table_relations = if non_table_scanned {
             crate::catalog::non_table_relation_keys_in(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?

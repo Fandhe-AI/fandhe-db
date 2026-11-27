@@ -382,6 +382,20 @@ pub(crate) fn may_probe_relation_names(tokens: &[Token]) -> bool {
             .any(|p| p.create_name)
 }
 
+/// 文が関係（表・ビュー等）を修飾の有無を問わず 1 件でも参照しうるか（Issue #3549。DROP 済みの Tx が、消えたビューを
+/// 判定するために非表の関係キーを読む要否に使う）。[`may_probe_relation_names`] が未修飾名だけを見るのに対し、
+/// 位置走査（[`crate::sql::relation_name::relation_positions`]）が返す修飾名（`public.v`）の位置も数える。
+/// 0 件と言い切れる場合だけ偽。
+pub(crate) fn may_reference_relations(tokens: &[Token]) -> bool {
+    if crate::sql::allowlist::is_create_schema_statement(tokens) {
+        return false;
+    }
+    may_probe_relation_names(tokens)
+        || !crate::sql::relation_name::relation_positions(tokens)
+            .positions
+            .is_empty()
+}
+
 /// 未修飾のテーブル参照の名前集め（参照ゲートの入力）。`skip` はゲート対象外のトークン添字
 /// （準備済み文で `public.` 修飾を外した位置）。トークン列は書き換えない。
 fn unqualified_relation_refs(tokens: &[Token], skip: &[usize]) -> Vec<GateRef> {
