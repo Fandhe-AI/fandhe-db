@@ -1397,26 +1397,43 @@ fn other_tenant_with_the_same_path_cannot_create_or_write_into_the_schema() {
     );
 }
 
-/// 明示トランザクション内の DDL は、path 形でも従来どおり `0A000`（この前提を固定する）。
+/// 明示トランザクション内の `CREATE TABLE` は、path で解決した作成先の SCHEMA 配下へ作られる（Issue #3607）。
+/// 同じ名前が `public` に作られることはなく、ROLLBACK では何も残らない。
 #[test]
-fn ddl_in_an_explicit_transaction_stays_unsupported_with_a_path_schema() {
+fn create_table_in_an_explicit_transaction_lands_in_the_path_schema() {
     let (core, _g, mut s) = q1_world("sp-ddl-in-txn");
     ok(&core, &mut s, "SET search_path TO q1, public");
     let c = ctx(TENANT);
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&c, &mut s, &mut txn, "BEGIN")
         .expect("begin");
-    let e = core
-        .execute_sql_in_txn(
-            &c,
-            &mut s,
-            &mut txn,
-            "CREATE TABLE tx1 (id BIGINT PRIMARY KEY)",
-        )
-        .expect_err("DDL in txn");
-    assert_eq!(e.wire_code(), "0A000");
+    core.execute_sql_in_txn(
+        &c,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE tx1 (id BIGINT PRIMARY KEY)",
+    )
+    .expect("create in txn");
+    core.execute_sql_in_txn(&c, &mut s, &mut txn, "COMMIT")
+        .expect("commit");
+    assert!(ids(&core, &mut s, "SELECT id FROM q1.tx1 LIMIT 100").is_empty());
+    let (code, msg) = err(&core, &mut s, "SELECT id FROM public.tx1 LIMIT 100");
+    assert_eq!(code, "42P01");
+    assert!(!msg.contains('#'), "{msg}");
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&c, &mut s, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &c,
+        &mut s,
+        &mut txn,
+        "CREATE TABLE tx2 (id BIGINT PRIMARY KEY)",
+    )
+    .expect("create in txn");
     core.execute_sql_in_txn(&c, &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
+    let (code, _) = err(&core, &mut s, "SELECT id FROM q1.tx2 LIMIT 100");
+    assert_eq!(code, "42P01");
 }
 
 /// Issue #3199: 未修飾の `ALTER TABLE t SET SCHEMA ..` は修飾形（`q1.t`）と同じ経路に乗る。
