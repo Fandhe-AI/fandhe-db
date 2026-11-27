@@ -48,4 +48,4 @@ TABLE-38 のポインタ。ビューの追随は `catalog::rewrite_views_for_ren
 
 ## 明示トランザクション内（Issue #3552）
 
-`ALTER TABLE ... RENAME COLUMN` は明示・暗黙 Tx で受理する。本体は自動コミットと同じ `alter_table_rename_column_in_txn` で、ROLLBACK で改名は残らない。改名後は古い権限情報を読まないよう、同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（受け皿 #3549）。トランザクション制御・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL は許可する。
+`ALTER TABLE ... RENAME COLUMN` は明示・暗黙 Tx で受理する。本体は自動コミットと同じ `alter_table_rename_column_in_txn` で、ROLLBACK で改名は残らない。改名後は古い権限情報を読まないよう、同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（受け皿 #3533）。トランザクション制御・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL は許可する。

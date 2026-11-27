@@ -6895,6 +6895,11 @@ impl EngineCore {
             if matches!(overlay, OverlayRelation::Present) {
                 return Ok(true);
             }
+            // Issue #3549: 同じ Tx で DROP 済みの表は、確定済みカタログに残っていても在るとしない
+            // （後順位の SCHEMA の同名の関係へ解決させる。PG と同じ）。
+            if matches!(overlay, OverlayRelation::DroppedInWriteTxn) {
+                return Ok(false);
+            }
             let tables_only = matches!(overlay, OverlayRelation::AbsentFromWriteTxn);
             let run = |snap: PathSnap<'_>| {
                 match snap {
