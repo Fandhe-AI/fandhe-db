@@ -510,6 +510,19 @@ fn set_schema_setup(s: &Storage) {
     }];
     s.create_table_with_implicit_sequences(&table, &serials)
         .expect("table with serial");
+    // 別表 `o`（自分の SERIAL 列だけを持つ）。SET SCHEMA の依存確認は他表の `DEFAULT nextval` を 1 表ずつ照合するため、
+    // 他表が 1 つ以上あって初めて `sequence_move_scan_3` を通る。`t` の SEQUENCE は参照しないので移動は拒否されない。
+    let other = TableSchema::new(
+        set_schema_key(s, "a2", "o"),
+        vec![ColumnDef::new("m", ColumnType::BigInt, false)],
+    );
+    let other_serials = [crate::catalog::sequence::ImplicitSequence {
+        column: "m".to_string(),
+        params: serials[0].params,
+        identity: None,
+    }];
+    s.create_table_with_implicit_sequences(&other, &other_serials)
+        .expect("other table with serial");
     s.create_index(&IndexDef::new(
         set_schema_key(s, "a1", "i"),
         set_schema_key(s, "a1", "t"),
@@ -567,8 +580,7 @@ fn last_check_is_after_the_last_write_for_set_schema() {
 
 /// SET SCHEMA の走査・付け替えのループ（全テナントの SCHEMA 定義・索引カタログ・カタログ全体・移す索引・
 /// 所有 SEQUENCE）が、それぞれ名前付きの確認点で中断でき、中断した文は何も変えない（Tx 内の本体を捨てると
-/// 元の SCHEMA に表が残る）。確認点を消す・名前を変えると集合が変わって落ちる。他表の `DEFAULT` を照合する
-/// `sequence_move_scan_3` は、この fixture に他表が無いため通らない。
+/// 元の SCHEMA に表が残る）。確認点を消す・名前を変えると集合が変わって落ちる。
 #[test]
 fn set_schema_stride_sites_each_fire_and_leave_nothing() {
     use crate::interrupt::install_fire_at_nth_check;
@@ -632,8 +644,10 @@ fn set_schema_stride_sites_each_fire_and_leave_nothing() {
         "row_security_sweep_3",
         "schema_alive_scan_1",
         "sequence_move_apply_1",
+        "sequence_move_collect_1",
         "sequence_move_scan_1",
         "sequence_move_scan_2",
+        "sequence_move_scan_3",
         "sequence_owner_scan_1",
         "sequence_owner_scan_2",
         "set_schema_move_1",
@@ -645,6 +659,66 @@ fn set_schema_stride_sites_each_fire_and_leave_nothing() {
     .into_iter()
     .collect();
     assert_eq!(fired_names, expected, "got: {fired_names:?}");
+}
+
+/// `ALTER TYPE ... ADD VALUE` は、依存表すべての世代更新を終えてから、最終確認 `ddl_final` を 1 回だけ置き、
+/// 依存表の DDL 印を一括で適用する（表ごとに「世代更新 → 確認 → 記録」を繰り返さない。Issue #3552）。
+/// 最終確認が最後の通過で、そこで切断を検出すると、型の定義は変わらない（txn を破棄する）。
+#[test]
+fn enum_add_value_has_one_final_check_after_all_dependent_bumps() {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage("enum-add-value");
+    storage
+        .create_enum_type("mood", vec!["a".to_string()])
+        .expect("type");
+    let ty = storage.get_enum_type("mood").expect("get");
+    for name in ["e1", "e2", "e3"] {
+        storage
+            .create_table(&TableSchema::new(
+                name,
+                vec![ColumnDef::new("m", ColumnType::Enum(ty.clone()), true)],
+            ))
+            .expect("table");
+    }
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let _ = take_site_log();
+        storage
+            .alter_enum_type_add_value("mood", "b".to_string())
+            .expect("calibration run");
+        let log: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+        assert_eq!(
+            log.iter().filter(|n| **n == "ddl_final").count(),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(log.last().copied(), Some("ddl_final"), "{log:?}");
+        assert!(log.contains(&"enum_add_value_bump"), "{log:?}");
+        assert!(log.contains(&"enum_dependents_scan"), "{log:?}");
+        calls.get()
+    };
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let err = storage
+        .alter_enum_type_add_value("mood", "c".to_string())
+        .expect_err("the final check detects the disconnect");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{err:?}"
+    );
+    let labels = storage.get_enum_type("mood").expect("get").labels.clone();
+    assert_eq!(labels, vec!["a".to_string(), "b".to_string()]);
 }
 
 /// FK 逆引きの候補のデコードループ（`referencing_fks_decode`）は、期限だけでなく切断（poll スタック）も評価する。
@@ -761,6 +835,9 @@ mod stride_sites {
         run("CREATE VIEW vb AS SELECT count(*) FROM np");
         run("INSERT INTO np (k, b) VALUES (1, 'a') USING OPERATION_ID 'op-np1'");
         run("ALTER TABLE u ADD CONSTRAINT u_ck CHECK (id > 0)");
+        // NOT NULL の非主キー列を FK の親にした表（`DROP NOT NULL` の参照元 FK 照合ループを通す）。
+        run("CREATE TABLE r (id BIGINT PRIMARY KEY, k BIGINT NOT NULL UNIQUE)");
+        run("CREATE TABLE rc (id BIGINT PRIMARY KEY, k BIGINT, FOREIGN KEY (k) REFERENCES r (k))");
         run("CREATE TABLE w (id BIGINT PRIMARY KEY, b TEXT, p BIGINT)");
         run("INSERT INTO w (id, b, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-w1'");
         run("ALTER TABLE u ENABLE ROW LEVEL SECURITY");
@@ -976,6 +1053,15 @@ mod stride_sites {
                     "referencing_fks_scan",
                     "revalidate_fk_children",
                     "revalidate_fk_verify",
+                ],
+            ),
+            (
+                "ALTER TABLE r ALTER COLUMN k DROP NOT NULL",
+                &[
+                    "alter_fk_children",
+                    "ddl_final",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
                 ],
             ),
             (

@@ -3076,10 +3076,11 @@ fn rename_table_key_in_txn(
     let referencing = referencing_foreign_keys_with(write_txn, table_name, true)?;
     let mut seen_children: std::collections::BTreeSet<String> = Default::default();
     for (child, _) in referencing {
+        // 確認はループの先頭（`continue` より前）に置く。自己参照・重複で読み飛ばす反復が続いても中断できる。
+        crate::interrupt::check_reason_at("rename_children").map_err(CatalogError::Interrupted)?;
         if child.name == table_name || !seen_children.insert(child.name.clone()) {
             continue;
         }
-        crate::interrupt::check_reason_at("rename_children").map_err(CatalogError::Interrupted)?;
         let mut child = child;
         child.rename_parent_table_references(table_name, new_table_name);
         let child_encoded = encode_schema(&child)?;
@@ -10490,7 +10491,7 @@ fn rebuild_expression_indexes_after_type_change_in_txn(
     column_name: &str,
 ) -> std::result::Result<(), AlterCheckError> {
     let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut affected_unique: Vec<String> = Vec::new();
+    let mut affected_unique: std::collections::BTreeSet<String> = Default::default();
     let mut any_affected = false;
     {
         let index_table = match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
@@ -10549,7 +10550,7 @@ fn rebuild_expression_indexes_after_type_change_in_txn(
                 }
             }
             if def.unique {
-                affected_unique.push(name.clone());
+                affected_unique.insert(name.clone());
             }
             if changed {
                 updates.push((name, encode_index_def(&def)?));
@@ -15145,11 +15146,12 @@ impl Storage {
         let mut seen_children: std::collections::BTreeSet<String> = Default::default();
         let mut child_notes: Vec<String> = Vec::new();
         for (child, _) in referencing {
+            // 確認はループの先頭（`continue` より前）に置く。
+            crate::interrupt::check_reason_at("rename_column_children")
+                .map_err(CatalogError::Interrupted)?;
             if child.name == table_name || !seen_children.insert(child.name.clone()) {
                 continue;
             }
-            crate::interrupt::check_reason_at("rename_column_children")
-                .map_err(CatalogError::Interrupted)?;
             let mut child = child;
             child.rename_parent_column_references(table_name, old_name, new_name);
             let child_encoded = encode_schema(&child)?;
@@ -17070,9 +17072,11 @@ impl Storage {
     /// 一意性・参照整合性検査をすり抜ける fail-open を避ける。Issue #1402）→
     /// 変更列を参照する CHECK の再コンパイルと全テナント・全可視性の既存行の再検証
     /// （多層防御。可視性で絞ると不可視行の違反を見逃す fail-open になるため
-    /// `PolicyContext` は取らない。ADD CHECK と同じ）→ 書き戻し → 世代 bump →
-    /// commit を行う（commit の直前行に必ず bump を置く。
-    /// `table_generation_bump_coverage`）。拒否・失敗時は commit せず副作用ゼロ。
+    /// `PolicyContext` は取らない。ADD CHECK と同じ）→ 書き戻し（ここまでが共有本体
+    /// [`Self::alter_column_type_in_txn`]）→ 入口の [`Self::finish_alter_with_notes`] が対象表の世代 bump →
+    /// 最終確認 → DDL 印の一括適用 → commit を行う。世代 bump は commit の直前行ではなく補助の中にあるため、
+    /// この commit は `table_generation_bump_coverage` の許可リストに理由つきで載せている（Issue #3552）。
+    /// 拒否・失敗時は commit せず副作用ゼロ。
     /// 呼び出し元は [`Self::alter_table_alter_column_type`]（SQL 表層
     /// `sql::ddl::execute_alter_table_alter_column_type` 経由）と
     /// [`Self::alter_table_widen_numeric_precision`]。
@@ -17515,11 +17519,15 @@ impl Storage {
             table.insert(name, encoded.as_slice())?;
             def
         };
-        for table_name in dependent_tables_in_txn(&write_txn, name)? {
-            // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-            bump_table_generation_in_txn(&write_txn, &table_name)?;
-            confirm_ddl_then_note(&write_txn, &table_name)?;
+        // 依存表の世代更新（redb への書き込み。中断した文の取り消しで戻る）を全表分終えてから、最終確認 →
+        // DDL 印の一括適用を 1 回だけ行う（表ごとに確認と記録を繰り返さない。Issue #3552）。
+        let dependents = dependent_tables_with(&write_txn, name, true)?;
+        for table_name in &dependents {
+            crate::interrupt::check_reason_at("enum_add_value_bump")
+                .map_err(CatalogError::Interrupted)?;
+            bump_table_generation_in_txn(&write_txn, table_name)?;
         }
+        confirm_ddl_records_then_note(&write_txn, &dependents)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)?;
         Ok(Arc::new(updated))
     }
@@ -20305,6 +20313,16 @@ fn dependent_tables_in_txn(
     write_txn: &redb::WriteTransaction,
     type_name: &str,
 ) -> Result<Vec<String>> {
+    dependent_tables_with(write_txn, type_name, false)
+}
+
+/// [`dependent_tables_in_txn`] の本体。`interruptible` が真ならカタログ全体の走査中に間引き付きで文の期限・切断検出を
+/// 確認する（Issue #3552。`ALTER TYPE ... ADD VALUE` 用。他の呼び出し元は偽で従来どおり中断しない）。
+fn dependent_tables_with(
+    write_txn: &redb::WriteTransaction,
+    type_name: &str,
+    interruptible: bool,
+) -> Result<Vec<String>> {
     // 読み取り専用オープン（欠落時に空のカタログ表を作らない。依存列挙
     // `catalog::dependency` の read-only 契約を commit 後も保つため。Issue #1640）。
     let table = match crate::storage::read_source::ReadSource::open_table(write_txn, CATALOG_TABLE)
@@ -20315,6 +20333,10 @@ fn dependent_tables_in_txn(
     };
     let mut dependents = Vec::new();
     for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("enum_dependents_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (key, value) = entry?;
         if dependents.len() >= MAX_LIST_TABLES {
             return Err(CatalogError::Invalid(format!(
