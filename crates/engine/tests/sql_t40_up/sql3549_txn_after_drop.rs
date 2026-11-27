@@ -288,6 +288,7 @@ fn three_tenants_never_see_each_others_rows_after_drop() {
 }
 
 #[test]
+// tracked: #3533
 fn references_to_dropped_objects_use_the_same_sqlstate_as_autocommit() {
     let (core, _guard) = new_core("sql3549-sqlstate");
     seed(&core);
@@ -471,6 +472,7 @@ fn tx_code_after_commit(core: &EngineCore) -> &'static str {
 }
 
 #[test]
+// tracked: #3548
 fn on_conflict_after_dropping_the_arbiter_index_is_never_silently_accepted() {
     // 裁定役の一意索引を消した後の `ON CONFLICT (col)`。PG は `42P10`。確定済みの索引カタログで推論して
     // 消した索引を使う fail-open にならないこと（受理するなら重複は 23505 ではなく挿入される）を固定する。
