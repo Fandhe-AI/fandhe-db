@@ -66,7 +66,16 @@ pub(crate) fn remove_relation_revision_in_txn(
     write_txn: &redb::WriteTransaction,
     key: &str,
 ) -> Result<()> {
-    remove_relation_revisions_in_txn(write_txn, [key])
+    remove_relation_revisions_with(write_txn, [key], None)
+}
+
+/// [`remove_relation_revision_in_txn`] の、物理表の列挙中に文の期限・切断検出を確認する版（Issue #3552。
+/// 表改名の旧キーの掃除用。`DROP` など他の呼び出し元は従来どおり中断しない版を使う）。
+pub(crate) fn remove_relation_revision_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    key: &str,
+) -> Result<()> {
+    remove_relation_revisions_with(write_txn, [key], Some("table_listing_revision"))
 }
 
 /// `keys` の版の行をまとめて消す（複数表の `DROP TABLE` 用）。版の表の存在確認は 1 回だけ行い、
@@ -75,15 +84,27 @@ pub(crate) fn remove_relation_revisions_in_txn<'a>(
     write_txn: &redb::WriteTransaction,
     keys: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
+    remove_relation_revisions_with(write_txn, keys, None)
+}
+
+/// [`remove_relation_revisions_in_txn`] の本体。`site` が `Some` なら物理表の列挙中に確認する。
+fn remove_relation_revisions_with<'a>(
+    write_txn: &redb::WriteTransaction,
+    keys: impl IntoIterator<Item = &'a str>,
+    site: Option<&'static str>,
+) -> Result<()> {
     let mut keys = keys.into_iter().peekable();
     if keys.peek().is_none() {
         return Ok(());
     }
     // 表が無い（導入前の DB の最初の DROP 等）ときに `open_table_logged` が空の表を作って永続化しないよう、
     // 存在を確認してから記録付きハンドルを開く。物理表の一覧走査を対象数だけ繰り返さないよう 1 回に束ねる。
-    let exists = write_txn
-        .list_tables()?
-        .any(|h| h.name() == RELATION_REVISION_TABLE.name());
+    let exists = crate::storage::table_listing::redb_table_exists(
+        write_txn,
+        RELATION_REVISION_TABLE.name(),
+        site,
+    )
+    .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
     if !exists {
         return Ok(());
     }

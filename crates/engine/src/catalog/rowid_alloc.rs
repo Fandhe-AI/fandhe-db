@@ -36,11 +36,18 @@ const EXHAUSTED_MESSAGE: &str = "row id space exhausted";
 const BATCH: usize = 1024;
 
 /// 状態表が作成済みかを返す（未作成で表を作らないために使う）。
+#[cfg(test)]
 fn state_table_exists(write_txn: &redb::WriteTransaction) -> Result<bool> {
-    let exists = write_txn
-        .list_tables()?
-        .any(|handle| handle.name() == ROWID_STATE_TABLE.name());
-    Ok(exists)
+    state_table_exists_with(write_txn, None)
+}
+
+/// [`state_table_exists`] の本体。`site` が `Some` なら物理表の列挙中に確認する（Issue #3552。改名・掃除用）。
+fn state_table_exists_with(
+    write_txn: &redb::WriteTransaction,
+    site: Option<&'static str>,
+) -> Result<bool> {
+    crate::storage::table_listing::redb_table_exists(write_txn, ROWID_STATE_TABLE.name(), site)
+        .map_err(crate::storage::table_listing::TableListingError::into_catalog)
 }
 
 /// `table` の `tenant` に対して `n` 個の連続 rowid を払い出し、状態行を同一 txn へ書く。
@@ -116,7 +123,7 @@ fn delete_table_with(
     table: &str,
     interruptible: bool,
 ) -> Result<()> {
-    if !state_table_exists(write_txn)? {
+    if !state_table_exists_with(write_txn, interruptible.then_some("table_listing_rowid"))? {
         return Ok(());
     }
     let mut state = write_txn.open_table_logged(ROWID_STATE_TABLE)?;
@@ -145,7 +152,7 @@ pub(crate) fn rename_table_in_txn(
     old: &str,
     new: &str,
 ) -> Result<()> {
-    if !state_table_exists(write_txn)? {
+    if !state_table_exists_with(write_txn, Some("table_listing_rowid"))? {
         return Ok(());
     }
     // 改名専用の経路のため、掃除・移送とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。

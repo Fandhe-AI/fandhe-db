@@ -877,11 +877,11 @@ fn delete_table_in_txn_inner(
     interruptible: bool,
     interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
-    let existing: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let existing = crate::recovery::ledger::listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_job"),
+        interrupted,
+    )?;
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
             purge_table_rows(write_txn, def, table, interruptible, interrupted)?;
@@ -925,11 +925,11 @@ fn rename_table_in_txn_inner(
     interruptible: bool,
     interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
-    let existing: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let existing = crate::recovery::ledger::listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_job"),
+        interrupted,
+    )?;
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
             move_table_rows(write_txn, def, old, new, interruptible, interrupted)?;
@@ -2623,7 +2623,13 @@ mod tests {
             &redb::WriteTransaction,
         )
             -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
-        let cases: [(&str, Run); 2] = [
+        let cases: [(&str, Run); 4] = [
+            ("table_listing_job", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("table_listing_job", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
             ("job_scan_2", |wt| {
                 delete_table_in_txn_interruptible(wt, "docs2")
             }),
@@ -2632,9 +2638,21 @@ mod tests {
             }),
         ];
         for (site, run) in cases {
+            // 発火させない実行で、その確認点が初めて通過する位置を求める（列挙の確認点が先に通るため、
+            // 最初の通過とは限らない）。
             let wt = db.begin_write().expect("w");
             let _ = take_site_log();
-            let g = install_fire_at_nth_check(0);
+            let g = install_fire_at_nth_check(u32::MAX);
+            run(&wt).expect("calibration run");
+            drop(g);
+            let nth = take_site_log()
+                .iter()
+                .position(|rec| rec.0 == site)
+                .unwrap_or_else(|| panic!("{site} was never passed"));
+            drop(wt);
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::try_from(nth).expect("small"));
             let r = run(&wt);
             drop(g);
             assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");

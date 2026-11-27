@@ -3128,7 +3128,7 @@ fn rename_table_key_in_txn(
             .map_err(CatalogError::from)?;
         relation_revision::stamp_relation_revision_in_txn(write_txn, new_table_name)?;
         let removed = table.remove(table_name).map_err(CatalogError::from)?;
-        relation_revision::remove_relation_revision_in_txn(write_txn, table_name)?;
+        relation_revision::remove_relation_revision_interruptible_in_txn(write_txn, table_name)?;
         if removed.is_none() {
             return Err(
                 CatalogError::CorruptSchema("table disappeared during rename".to_string()).into(),
@@ -3147,13 +3147,12 @@ fn rename_table_key_in_txn(
         Err(redb::TableError::TableDoesNotExist(_)) => {
             // 改名元が未作成でも、改名先の孤児行テーブルは露出させない。
             // `open_table` は未存在を作成してしまうため `list_tables` で存在確認する。
-            let target_exists = {
-                use redb::TableHandle;
-                write_txn
-                    .list_tables()
-                    .map_err(CatalogError::from)?
-                    .any(|handle| handle.name() == new_rows)
-            };
+            let target_exists = crate::storage::table_listing::redb_table_exists(
+                write_txn,
+                &new_rows,
+                Some("table_listing_rename"),
+            )
+            .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
             if target_exists {
                 return Err(CatalogError::CorruptSchema(
                     "row store already exists for rename target".to_string(),
@@ -15454,13 +15453,14 @@ impl Storage {
                         Ok(()) => {}
                         Err(redb::TableError::TableDoesNotExist(_)) => {
                             // 改名元が未作成でも、改名先の孤児は露出させない。
-                            let target_exists = {
-                                use redb::TableHandle;
-                                write_txn
-                                    .list_tables()
-                                    .map_err(CatalogError::from)?
-                                    .any(|handle| handle.name() == new_gin)
-                            };
+                            let target_exists = crate::storage::table_listing::redb_table_exists(
+                                write_txn,
+                                &new_gin,
+                                Some("table_listing_move"),
+                            )
+                            .map_err(
+                                crate::storage::table_listing::TableListingError::into_catalog,
+                            )?;
                             if target_exists {
                                 return Err(CatalogError::CorruptSchema(
                                     "index store already exists for move target".to_string(),
@@ -20596,11 +20596,20 @@ pub(crate) fn required_key_index_names_with(
     // 除外しない（Issue #3179）。
     let own_schema = require_table_schema_write_any_identity(write_txn, table)?;
     let referencing = referencing_foreign_keys_with(write_txn, table, interruptible)?;
-    let mut names: std::collections::BTreeSet<String> = referencing
-        .iter()
-        .filter(|(_, fk)| !fk.references_parent_pseudo_id(&own_schema))
-        .map(|(_, fk)| crate::key_index::index_name_for_columns(fk.parent_columns()))
-        .collect();
+    // 参照元 FK の数は依存の数に比例するため、`interruptible` のときは反復ごとに確認する（Issue #3552。
+    // イテレータの連鎖にすると確認点を置けないため for ループにする）。
+    let mut names: std::collections::BTreeSet<String> = Default::default();
+    for (_, fk) in &referencing {
+        if interruptible {
+            crate::interrupt::check_reason_at("required_index_names_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        if !fk.references_parent_pseudo_id(&own_schema) {
+            names.insert(crate::key_index::index_name_for_columns(
+                fk.parent_columns(),
+            ));
+        }
+    }
     // 子側索引: `id` 参照 FK も `table` 自身の参照元列索引を構築・使用する
     // ため除外しない（`constraint::enforce_referencing_rows_in_txn` の
     // `fk.references_parent_id()` 分岐が `none_referenced_in_txn` 経由で

@@ -586,6 +586,15 @@ fn set_schema_stride_sites_each_fire_and_leave_nothing() {
     use crate::interrupt::install_fire_at_nth_check;
     let (storage, _g) = tmp_storage("set-schema-stride");
     set_schema_setup(&storage);
+    // GIN の物理表が未作成の状態にする（改名元が無い場合の、移動先の孤児確認 `table_listing_move` を通す）。
+    {
+        let wt = storage.db().begin_write().expect("begin");
+        wt.delete_table(user_gin_table_def(&user_gin_table_name(&set_schema_key(
+            &storage, "a1", "g",
+        ))))
+        .expect("drop physical gin table");
+        wt.commit().expect("commit");
+    }
     let (a1t, a2t) = (
         set_schema_key(&storage, "a1", "t"),
         set_schema_key(&storage, "a2", "t"),
@@ -653,6 +662,11 @@ fn set_schema_stride_sites_each_fire_and_leave_nothing() {
         "set_schema_move_1",
         "set_schema_scan_1",
         "set_schema_scan_2",
+        "table_listing_job",
+        "table_listing_ledger",
+        "table_listing_move",
+        "table_listing_revision",
+        "table_listing_rowid",
         "trigger_sweep_1",
         "trigger_sweep_3",
     ]
@@ -936,6 +950,10 @@ mod stride_sites {
                     "rowid_scan_4",
                     "sequence_owner_scan_1",
                     "sequence_owner_scan_2",
+                    "table_listing_job",
+                    "table_listing_ledger",
+                    "table_listing_revision",
+                    "table_listing_rowid",
                     "trigger_sweep_1",
                     "trigger_sweep_3",
                 ],
@@ -955,6 +973,7 @@ mod stride_sites {
                     "catalog_scan_7",
                     "ddl_final",
                     "key_index_scan_5",
+                    "key_index_scan_8",
                     "policy_sweep_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
@@ -977,6 +996,7 @@ mod stride_sites {
                     "catalog_scan_7",
                     "ddl_final",
                     "key_index_scan_5",
+                    "key_index_scan_8",
                     "policy_sweep_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
@@ -995,6 +1015,7 @@ mod stride_sites {
                     "column_rewrite_scan_2",
                     "ddl_final",
                     "key_index_scan_5",
+                    "key_index_scan_8",
                     "policy_sweep_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
@@ -1019,6 +1040,7 @@ mod stride_sites {
                     "column_rewrite_scan_1",
                     "ddl_final",
                     "key_index_scan_5",
+                    "key_index_scan_8",
                     "policy_sweep_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
@@ -1048,11 +1070,56 @@ mod stride_sites {
                     "fk_verify_final",
                     "key_index_scan_4",
                     "key_index_scan_5",
+                    "key_index_scan_8",
                     "policy_sweep_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
                     "revalidate_fk_children",
                     "revalidate_fk_verify",
+                ],
+            ),
+            (
+                // 行ストアが未作成の表の改名は、改名先の孤児を物理表の一覧で確認する（`table_listing_rename`）。
+                "ALTER TABLE rc RENAME TO rc2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_1",
+                    "catalog_scan_6",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "ledger_scan_1",
+                    "ledger_scan_2",
+                    "ledger_scan_3",
+                    "ledger_scan_4",
+                    "owner_sweep_1",
+                    "owner_sweep_3",
+                    "owner_sweep_4",
+                    "policy_sweep_1",
+                    "policy_sweep_3",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_acl",
+                    "rename_index_defs",
+                    "rename_key_indexes",
+                    "rename_ledgers",
+                    "rename_owners",
+                    "rename_policies",
+                    "rename_row_security",
+                    "rename_sequences",
+                    "rename_triggers",
+                    "rename_views",
+                    "row_security_sweep_1",
+                    "row_security_sweep_3",
+                    "rowid_scan_1",
+                    "rowid_scan_3",
+                    "sequence_owner_scan_1",
+                    "table_listing_job",
+                    "table_listing_ledger",
+                    "table_listing_rename",
+                    "table_listing_revision",
+                    "table_listing_rowid",
+                    "trigger_sweep_1",
+                    "trigger_sweep_3",
                 ],
             ),
             (
@@ -1068,6 +1135,7 @@ mod stride_sites {
                 "ALTER TABLE x DROP CONSTRAINT x_fk",
                 &[
                     "ddl_final",
+                    "key_index_scan_10",
                     "key_index_scan_5",
                     "key_index_scan_6",
                     "key_index_scan_9",
@@ -1080,9 +1148,11 @@ mod stride_sites {
                 &[
                     "catalog_scan_26",
                     "ddl_final",
+                    "key_index_scan_10",
                     "key_index_scan_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
+                    "required_index_names_scan",
                 ],
             ),
             (
@@ -1099,10 +1169,12 @@ mod stride_sites {
                     "constraint_scan_6",
                     "ddl_final",
                     "fk_verify_final",
+                    "key_index_scan_10",
                     "key_index_scan_3",
                     "key_index_scan_5",
                     "referencing_fks_decode",
                     "referencing_fks_scan",
+                    "required_index_names_scan",
                 ],
             ),
         ];

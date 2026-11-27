@@ -648,6 +648,24 @@ pub(crate) fn delete_table_in_txn_interruptible(
     split_interrupt(result, interrupted)
 }
 
+/// 物理表の名前の集合を引く（掃除・移送の入口が使う）。`site` が `Some` なら列挙の反復ごとに文の期限・切断検出を
+/// 確認し、中断を検出したら `interrupted` へ理由を入れてダミーの `Codec` エラーで巻き戻す（Issue #3552。
+/// [`split_interrupt`] が呼び出し元へ中断として返す）。
+pub(crate) fn listed_table_names(
+    write_txn: &redb::WriteTransaction,
+    site: Option<&'static str>,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<std::collections::HashSet<String>, StorageError> {
+    use crate::storage::table_listing::{redb_table_names, TableListingError};
+    redb_table_names(write_txn, site).map_err(|e| match e {
+        TableListingError::Storage(s) => StorageError::from(s),
+        TableListingError::Interrupted(reason) => {
+            *interrupted = Some(reason);
+            StorageError::Codec("table listing interrupted".into())
+        }
+    })
+}
+
 /// 中断確認つきの本体が返した `Err` を、中断（理由つき）とそれ以外の保存エラーへ振り分ける。
 /// `interrupted` が入っていれば、そのときの `Err` はダミーの巻き戻し用エラーなので理由を優先する。
 pub(crate) fn split_interrupt(
@@ -671,11 +689,11 @@ fn delete_table_in_txn_inner(
     interruptible: bool,
     interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
-    let existing_table_names: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let existing_table_names = listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_ledger"),
+        interrupted,
+    )?;
 
     if existing_table_names.contains(OP_LEDGER_TABLE.name()) {
         // 同一 write txn 内で同じテーブルを二重に `open_table` すると
@@ -831,11 +849,8 @@ fn rename_table_in_txn_inner(
     new: &str,
     interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
-    let existing_table_names: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let existing_table_names =
+        listed_table_names(write_txn, Some("table_listing_ledger"), interrupted)?;
     let target_exists = || StorageError::Codec("ledger rename target already has entries".into());
 
     if existing_table_names.contains(OP_LEDGER_TABLE.name()) {
@@ -2162,7 +2177,13 @@ mod tests {
             &redb::WriteTransaction,
         )
             -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
-        let cases: [(&str, Run); 4] = [
+        let cases: [(&str, Run); 6] = [
+            ("table_listing_ledger", |wt| {
+                delete_table_in_txn_interruptible(wt, "documents")
+            }),
+            ("table_listing_ledger", |wt| {
+                rename_table_in_txn_interruptible(wt, "documents", "docs3")
+            }),
             ("ledger_write_1", |wt| {
                 delete_table_in_txn_interruptible(wt, "documents")
             }),

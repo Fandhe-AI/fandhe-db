@@ -651,11 +651,18 @@ pub(crate) fn prune_unneeded_indexes_with(
     if entries.is_empty() {
         return Ok(());
     }
-    let stale_names: BTreeSet<&str> = entries
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !required_names.contains(*name))
-        .collect();
+    // 登録簿の件数（全テナント分）に比例するため、`interruptible` のときは反復ごとに確認する
+    // （イテレータの連鎖にすると確認点を置けない。Issue #3552）。
+    let mut stale_names: BTreeSet<&str> = BTreeSet::new();
+    for (name, _) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_10")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        if !required_names.contains(name.as_str()) {
+            stale_names.insert(name.as_str());
+        }
+    }
     if stale_names.is_empty() {
         return Ok(());
     }
@@ -705,13 +712,15 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
 ) -> Result<(), CatalogError> {
     // DDL（列改名・型変更）専用の経路のため、登録簿の走査・削除とも文の期限・切断検出を確認する（Issue #3552）。
     let entries = registry_entries_for_table_with(write_txn, table, true)?;
-    let stale: BTreeSet<&str> = entries
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| {
-            columns_from_index_name(name).is_some_and(|cols| cols.iter().any(|c| c == column))
-        })
-        .collect();
+    // 削除対象の集計も、登録簿の件数（全テナント分）に比例するため、for ループで反復ごとに確認する
+    // （イテレータの連鎖にすると確認点を置けない。Issue #3552）。
+    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    for (name, _) in &entries {
+        crate::interrupt::check_reason_at("key_index_scan_8").map_err(CatalogError::Interrupted)?;
+        if columns_from_index_name(name).is_some_and(|cols| cols.iter().any(|c| c == column)) {
+            stale.insert(name.as_str());
+        }
+    }
     if stale.is_empty() {
         return Ok(());
     }
