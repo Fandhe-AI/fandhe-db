@@ -548,30 +548,48 @@ impl ResolvedTokens {
     ) -> Result<Self, SqlSurfaceError> {
         let mut resolved = tokens.to_vec();
         let seen: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        // 解決器が返したエラー（`USAGE` の拒否・件数の上限・カタログの参照の失敗）は 1 件も捨てない。
+        // `rewrite_relation_names_full` は、修飾列が残る文では 42501 以外の保留したエラーを捨てて `Ok` を返すので、最初のエラーを
+        // 自分で覚えておき、書き換えの結果によらず返す（fail-closed。記録を使わない既存の経路の挙動は変えない）。
+        let first_error: std::cell::RefCell<Option<SqlSurfaceError>> =
+            std::cell::RefCell::new(None);
         let recording = |schema: &str| -> Result<Option<u64>, SqlSurfaceError> {
-            let id = crate::catalog::namespace::schema_id_in_txn(src, tenant, schema)
-                .map_err(crate::catalog::table_lookup_error)?;
-            if let Some(i) = id {
-                // 記録する SCHEMA の数の上限（`54000`）は、`USAGE` の検査より前に確かめる（untrusted 入力）。
-                if !seen.borrow().contains(&i)
-                    && seen.borrow().len() >= crate::catalog::privilege::MAX_IDENTITY_RELATIONS
-                {
-                    return Err(SqlSurfaceError::payload_too_large(
-                        "too many schema references",
-                    ));
+            let outcome = (|| -> Result<Option<u64>, SqlSurfaceError> {
+                let id = crate::catalog::namespace::schema_id_in_txn(src, tenant, schema)
+                    .map_err(crate::catalog::table_lookup_error)?;
+                if let Some(i) = id {
+                    // 記録する SCHEMA の数の上限（`54000`）は、`USAGE` の検査より前に確かめる（untrusted 入力）。
+                    if !seen.borrow().contains(&i)
+                        && seen.borrow().len() >= crate::catalog::privilege::MAX_IDENTITY_RELATIONS
+                    {
+                        return Err(SqlSurfaceError::payload_too_large(
+                            "too many schema references",
+                        ));
+                    }
+                    crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                        crate::catalog::privilege::schema_privileges_in_txn(src, tenant, i, &[role])
+                            .map_err(crate::catalog::table_lookup_error)
+                    })?;
+                    let mut v = seen.borrow_mut();
+                    if !v.contains(&i) {
+                        v.push(i);
+                    }
                 }
-                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
-                    crate::catalog::privilege::schema_privileges_in_txn(src, tenant, i, &[role])
-                        .map_err(crate::catalog::table_lookup_error)
-                })?;
-                let mut v = seen.borrow_mut();
-                if !v.contains(&i) {
-                    v.push(i);
+                Ok(id)
+            })();
+            if let Err(e) = &outcome {
+                let mut slot = first_error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(e.clone());
                 }
             }
-            Ok(id)
+            outcome
         };
-        rewrite_relation_names_full(&mut resolved, Some(&recording))?;
+        let rewritten = rewrite_relation_names_full(&mut resolved, Some(&recording));
+        if let Some(e) = first_error.into_inner() {
+            return Err(e);
+        }
+        rewritten?;
         Ok(Self {
             tokens: resolved,
             verified_schemas: seen.into_inner(),

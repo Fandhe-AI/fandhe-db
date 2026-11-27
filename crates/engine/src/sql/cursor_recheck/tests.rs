@@ -2660,3 +2660,79 @@ fn resolving_already_resolved_tokens_is_a_no_op() {
     );
     assert!(second.verified_schemas().is_empty());
 }
+
+/// 宣言用の解決は、解決器が返したエラーを 1 件も捨てない。`rewrite_relation_names_full` は、修飾列（存在しない SCHEMA の
+/// 関数位置の修飾 `nosuch.lower(k)`）が残る文では 42501 以外の保留したエラーを捨てて `Ok` を返すが、宣言用の解決は最初の
+/// 解決器のエラーを必ず返す（fail-closed）。
+#[test]
+fn declaration_resolution_never_drops_resolver_errors_with_residual_column_qualifier() {
+    use crate::catalog::namespace::{create_schema_in_txn, MAX_SCHEMAS_PER_TENANT};
+    use crate::catalog::privilege::MAX_IDENTITY_RELATIONS;
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("resolver-errors");
+    let s = session();
+    let w = f.storage.begin_write_txn().expect("begin write");
+    // s0.. は所有者がセッションのロール（暗黙の `USAGE`）。`nu` は所有者が別のロール（`USAGE` が無い）。
+    for i in 0..=MAX_IDENTITY_RELATIONS {
+        create_schema_in_txn(
+            &w,
+            TENANT,
+            &format!("s{i}"),
+            MAX_SCHEMAS_PER_TENANT,
+            Some(ROLE),
+        )
+        .expect("create schema");
+    }
+    create_schema_in_txn(&w, TENANT, "nu", MAX_SCHEMAS_PER_TENANT, Some(99)).expect("nu");
+    let resolve = |sql: &str| {
+        let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
+        ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &tokens)
+    };
+    let calls = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("s{i}.f(1)"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // 修飾列（存在しない SCHEMA の関数位置の修飾）が残る文でも、SCHEMA の数の上限は `54000`。
+    let err = resolve(&format!(
+        "SELECT nosuch.lower(k), {} FROM t",
+        calls(MAX_IDENTITY_RELATIONS + 1)
+    ))
+    .expect_err("limit + 1 must not be swallowed");
+    assert_eq!(err.wire_code(), "54000");
+    // 上限ちょうどは通る（修飾列が残っていても）。
+    let ok = resolve(&format!(
+        "SELECT nosuch.lower(k), {} FROM t",
+        calls(MAX_IDENTITY_RELATIONS)
+    ))
+    .expect("exactly at the limit");
+    assert_eq!(ok.verified_schemas().len(), MAX_IDENTITY_RELATIONS);
+    // 上限内の後ろの方の SCHEMA に `USAGE` が無ければ `42501`。
+    let err = resolve(&format!(
+        "SELECT nosuch.lower(k), {}, nu.f(1) FROM t",
+        calls(10)
+    ))
+    .expect_err("late schema without USAGE");
+    assert_eq!(err.wire_code(), "42501");
+}
+
+/// カタログの参照の失敗（壊れた SCHEMA の行）も、修飾列が残る文で捨てず、拒否側に倒れる。
+#[test]
+fn declaration_resolution_fails_closed_on_catalog_lookup_failure() {
+    use crate::sql::relation_name::ResolvedTokens;
+    let f = fixture("resolver-corrupt");
+    let s = session();
+    let w = f.storage.begin_write_txn().expect("begin write");
+    {
+        let mut t = w
+            .open_table_logged(crate::catalog::namespace::SCHEMAS_TABLE)
+            .expect("open schemas");
+        t.insert((TENANT, "bad"), &[1u8, 2][..])
+            .expect("corrupt row");
+    }
+    let tokens =
+        crate::sql::lexer::tokenize("SELECT nosuch.lower(k), bad.f(1) FROM t").expect("tokenize");
+    let r = ResolvedTokens::resolve_in_txn::<redb::WriteTransaction>(&w, TENANT, &s, &tokens);
+    assert!(r.is_err(), "a failed catalog lookup must be rejected");
+}
