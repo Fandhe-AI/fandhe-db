@@ -108,8 +108,14 @@ fn read_rows(core: &EngineCore, sql: &str) -> Result<usize, &'static str> {
     }
 }
 
-/// 同じ文を自動コミットで実行したときの応答コード（マテビュー作成済みの基底表）。Tx 内の応答がこれと同じ
-/// （同じ写像・同じ依存判定を通る）ことを確かめる基準にする。
+/// マテビューに参照される基底表への `RENAME`・`RENAME COLUMN`・`ALTER COLUMN TYPE` の応答コード。
+/// 追随が入るまでの暫定拒否（設計記録 `alter-table-rename-table.md`・`alter-table-rename-column.md`）で、
+/// 自動コミットも Tx 内も固定の `0A000`（`XX000` の内部エラーにしない）。「両経路が一致する」だけの確認では
+/// 両方が `XX000` でも通るため、期待値をここで直接固定する。
+const MATVIEW_DEPENDENT_ALTER_CODE: &str = "0A000";
+
+/// 同じ文を自動コミットで実行したときの応答コード（マテビュー作成済みの基底表）。Tx 内の応答と、固定の期待値の
+/// 両方に突き合わせる基準にする。
 fn autocommit_code(ddl: &str) -> &'static str {
     let (core, _g) = new_core("s3552-mv-auto");
     auto_ok(&core, MV);
@@ -162,7 +168,8 @@ fn alter_base_table_after_create_matview_is_refused_and_leaves_the_matview_intac
         tx_ok(&core, &mut session, &mut txn, "BEGIN");
         tx_ok(&core, &mut session, &mut txn, MV);
         let got = tx_code(&core, &mut session, &mut txn, ddl);
-        assert_eq!(got, code, "{ddl}");
+        assert_eq!(got, MATVIEW_DEPENDENT_ALTER_CODE, "tx: {ddl}");
+        assert_eq!(code, MATVIEW_DEPENDENT_ALTER_CODE, "autocommit: {ddl}");
         assert_eq!(txn.status(), TransactionStatus::Failed);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(
@@ -193,7 +200,12 @@ fn committed_matview_survives_refused_alter_of_its_base_table() {
         let mut txn = core.new_session_transaction();
         tx_ok(&core, &mut session, &mut txn, "BEGIN");
         let code = tx_code(&core, &mut session, &mut txn, ddl);
-        assert_eq!(code, autocommit_code(ddl), "{ddl}");
+        assert_eq!(code, MATVIEW_DEPENDENT_ALTER_CODE, "tx: {ddl}");
+        assert_eq!(
+            autocommit_code(ddl),
+            MATVIEW_DEPENDENT_ALTER_CODE,
+            "autocommit: {ddl}"
+        );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(read_rows(&core, "SELECT body FROM mv"), Ok(1), "{ddl}");
         assert_eq!(read_rows(&core, "SELECT body FROM docs"), Ok(1), "{ddl}");

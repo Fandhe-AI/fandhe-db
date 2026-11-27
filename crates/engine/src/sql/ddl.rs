@@ -2265,6 +2265,9 @@ fn map_add_check_or_foreign_key_error(e: CatalogError) -> SqlSurfaceError {
 /// `TenantWriteError::ForeignKeyViolation` と同じ固定文言）。エラー文言に
 /// テナント・行内容・redb 内部詳細は含めない（security.md P0）。
 fn map_alter_constraint_error(e: CatalogError) -> SqlSurfaceError {
+    if let Some(mapped) = map_alter_shared_user_errors(&e) {
+        return mapped;
+    }
     match e {
         CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
         CatalogError::WrongObjectKind(name) => SqlSurfaceError::WrongObjectType { name },
@@ -2965,6 +2968,9 @@ fn resolve_alter_target_type(
 /// 非互換な型変更は `42804`。文言に含めるのは列名と型タグのみ（行値・テナント情報なし）。
 /// 全 variant を明示列挙しワイルドカード腕を置かない（fail-closed）。
 fn map_drop_alter_column_error(e: CatalogError) -> SqlSurfaceError {
+    if let Some(mapped) = map_alter_shared_user_errors(&e) {
+        return mapped;
+    }
     match e {
         CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
         CatalogError::WrongObjectKind(name) => SqlSurfaceError::WrongObjectType { name },
@@ -3031,6 +3037,32 @@ fn map_drop_alter_column_error(e: CatalogError) -> SqlSurfaceError {
             detail: "internal error".to_string(),
         },
     }
+}
+
+/// `ALTER TABLE` の各経路（自動コミットと共有 write txn の両方。写像関数 [`map_drop_alter_column_error`]・
+/// [`map_alter_constraint_error`] が先頭で呼ぶ共通部）で、利用者の操作で起きうるのに `XX000` へ落ちていた
+/// [`CatalogError`] を写像する。該当しなければ `None`（各写像関数の本来の分岐へ進む）。
+/// - `DependentViewsExist`: ビュー・マテビューに参照される表の改名など、追随が入るまでの暫定拒否は固定文言の
+///   `0A000`（本リポの暫定拒否の方針。依存の存在は表名を含まない固定文言で伝える）
+/// - `ViewDefinitionChanged`: 競合による旧定義の変化は `55P03`（再試行できる。`map_replace_view_error` と同じ）
+/// - `ViewLimitExceeded`: ビュー本文・連鎖の上限は `54000`（`map_create_view_error` と同じ）
+/// - `TableAlreadyExists`・`ColumnAlreadyExists`・`TypeNotFound`: 名前の衝突・不在は `42P07`・`42701`・`42704`
+///
+/// それ以外（破損・内部不整合・本 DDL から到達しない種類）は `None` のまま各関数の `Internal` へ丸める（fail-closed）。
+fn map_alter_shared_user_errors(e: &CatalogError) -> Option<SqlSurfaceError> {
+    Some(match e {
+        CatalogError::DependentViewsExist(_) => SqlSurfaceError::feature_not_supported(
+            "cannot alter a table referenced by a view or materialized view",
+        ),
+        CatalogError::ViewDefinitionChanged(_) => SqlSurfaceError::LockNotAvailable,
+        CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge {
+            detail: detail.clone(),
+        },
+        CatalogError::TableAlreadyExists(name) => SqlSurfaceError::duplicate_table(name.clone()),
+        CatalogError::ColumnAlreadyExists(name) => SqlSurfaceError::duplicate_column(name.clone()),
+        CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedObject { name: name.clone() },
+        _ => return None,
+    })
 }
 
 /// `RENAME COLUMN` の [`CatalogError`] を SQL 表層の契約へ写像する（TABLE-38 の
@@ -5128,6 +5160,68 @@ pub(crate) fn execute_drop_type_in_txn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ALTER TABLE` の各写像関数（自動コミットと共有 write txn が共有する [`map_drop_alter_column_error`]・
+    /// [`map_alter_constraint_error`]・[`map_rename_column_error`]）は、利用者の操作で起きうる [`CatalogError`] を
+    /// `XX000` へ落とさず、期待する SQLSTATE を直接返す（「両経路が一致する」だけでは、両方が `XX000` でも通る）。
+    /// 表は CatalogError の種類 → SQLSTATE。内部の破損・不整合だけが `XX000` のまま残る。
+    #[test]
+    fn alter_error_mappings_pin_user_reachable_variants_and_keep_internal_ones_xx000() {
+        type Map = fn(CatalogError) -> SqlSurfaceError;
+        let maps: [(&str, Map); 3] = [
+            ("drop_alter_column", map_drop_alter_column_error),
+            ("alter_constraint", map_alter_constraint_error),
+            ("rename_column", map_rename_column_error),
+        ];
+        type Case = (&'static str, fn() -> CatalogError, &'static str);
+        let user_reachable: [Case; 6] = [
+            // 暫定拒否: ビュー・マテビューに参照される表の改名など。
+            (
+                "DependentViewsExist",
+                || CatalogError::DependentViewsExist("t".into()),
+                "0A000",
+            ),
+            (
+                "ViewDefinitionChanged",
+                || CatalogError::ViewDefinitionChanged("v".into()),
+                "55P03",
+            ),
+            (
+                "ViewLimitExceeded",
+                || CatalogError::ViewLimitExceeded("limit".into()),
+                "54000",
+            ),
+            (
+                "TableAlreadyExists",
+                || CatalogError::TableAlreadyExists("t".into()),
+                "42P07",
+            ),
+            (
+                "ColumnAlreadyExists",
+                || CatalogError::ColumnAlreadyExists("c".into()),
+                "42701",
+            ),
+            (
+                "TypeNotFound",
+                || CatalogError::TypeNotFound("e".into()),
+                "42704",
+            ),
+        ];
+        for (map_name, map) in maps {
+            for (variant, make, code) in user_reachable {
+                assert_eq!(map(make()).wire_code(), code, "{map_name}: {variant}");
+            }
+            // 内部の破損・不整合は詳細を出さない `XX000` のまま（fail-closed）。
+            for make in [
+                (|| CatalogError::CorruptSchema("x".into())) as fn() -> CatalogError,
+                || CatalogError::RowNotFound(1),
+                || CatalogError::IncompatibleRowKeyFormat,
+                || CatalogError::TableGenerationCounterOverflow,
+            ] {
+                assert_eq!(map(make()).wire_code(), "XX000", "{map_name}");
+            }
+        }
+    }
 
     /// Issue #3240: ビュー定義の拒否は原因別の固定文言へ写り、未知の detail は汎用文言へ丸める
     /// （内部キー・識別子を応答へ出さない）。未対応機能だけが `0A000`。
