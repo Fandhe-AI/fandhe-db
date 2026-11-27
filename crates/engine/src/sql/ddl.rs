@@ -5165,6 +5165,7 @@ mod tests {
     /// [`map_alter_constraint_error`]・[`map_rename_column_error`]）は、利用者の操作で起きうる [`CatalogError`] を
     /// `XX000` へ落とさず、期待する SQLSTATE を直接返す（「両経路が一致する」だけでは、両方が `XX000` でも通る）。
     /// 表は CatalogError の種類 → SQLSTATE。内部の破損・不整合だけが `XX000` のまま残る。
+    // intentional: docs/design/alter-table-rename-table.md, docs/design/alter-table-rename-column.md
     #[test]
     fn alter_error_mappings_pin_user_reachable_variants_and_keep_internal_ones_xx000() {
         type Map = fn(CatalogError) -> SqlSurfaceError;
