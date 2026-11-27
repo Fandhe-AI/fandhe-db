@@ -814,12 +814,10 @@ fn out_of_scope_alter_table_foreign_key_forms_are_rejected_with_42601() {
     }
 }
 
-/// 明示トランザクション内の `ALTER TABLE ... ADD FOREIGN KEY` は DDL を
-/// 拒否する既存の catch-all により `0A000` になり、トランザクションを失敗
-/// させる（SQL-31・TASK-221。`sql_alter_table_unique_constraint.rs` の同種
-/// テストと同じ判定）。
+/// 明示トランザクション内の `ALTER TABLE ... ADD FOREIGN KEY` は受理され
+/// （SQL-31・TASK-221・Issue #3552）、ROLLBACK で制約は残らない。
 #[test]
-fn add_foreign_key_inside_explicit_transaction_is_rejected_with_0a000() {
+fn add_foreign_key_inside_explicit_transaction_is_accepted_and_rolls_back() {
     let (core, path) = new_core("alter-fk-explicit-txn");
     let _guard = CleanupGuard(path);
     let owner = ctx("owner");
@@ -840,16 +838,13 @@ fn add_foreign_key_inside_explicit_transaction_is_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE children ADD FOREIGN KEY (parent_id) REFERENCES parents",
-        )
-        .expect_err("ALTER TABLE ADD FOREIGN KEY inside an explicit transaction must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE children ADD FOREIGN KEY (parent_id) REFERENCES parents",
+    )
+    .expect("ALTER TABLE ADD FOREIGN KEY inside an explicit transaction is accepted");
 
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");

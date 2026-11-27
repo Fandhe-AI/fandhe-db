@@ -45,3 +45,7 @@ TABLE-38 のポインタ。ビューの追随は `catalog::rewrite_views_for_ren
 ### 生成列への追随（Issue #3331）
 
 - 生成列の式が参照する列の改名は、生成式と参照列へ AST 経由で追随する（CHECK と同じ作法。失敗は `0A000` で全体を破棄）。詳細は [generated-column.md](generated-column.md) の「Issue #3331 で確定した事項」。
+
+## 明示トランザクション内（Issue #3552）
+
+`ALTER TABLE ... RENAME COLUMN` は明示・暗黙 Tx で受理する。本体は自動コミットと同じ `alter_table_rename_column_in_txn` で、ROLLBACK で改名は残らない。改名後は古い権限情報を読まないよう、同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（受け皿 #3549）。トランザクション制御・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL は許可する。

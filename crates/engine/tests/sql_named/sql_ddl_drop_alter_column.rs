@@ -466,40 +466,28 @@ fn permission_denial_is_identical_regardless_of_existence_and_has_no_side_effect
         .expect("note still exists");
 }
 
-/// 明示トランザクション内の `DROP COLUMN` は受理され、ROLLBACK で列が戻る（SQL-80・Issue #3313）。
-/// `ALTER COLUMN ... TYPE` は未対応のまま `0A000`（既存行の書き換えを伴う形。受け皿は #3533）。
-// tracked: #3533
+/// 明示トランザクション内の `DROP COLUMN` と `ALTER COLUMN ... TYPE` は受理され、ROLLBACK で元に戻る
+/// （SQL-80・Issue #3313・#3552）。
 #[test]
-fn ddl_inside_explicit_transaction_is_rejected_with_0a000() {
+fn ddl_inside_explicit_transaction_is_accepted_and_rolls_back() {
     let (core, path) = new_core();
     let _guard = CleanupGuard(path);
     let mut session = ddl_session();
     let owner = ctx();
-    let mut txn = core.new_session_transaction();
-    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
-        .expect("begin");
-    core.execute_sql_in_txn(
-        &owner,
-        &mut session,
-        &mut txn,
+    for sql in [
         "ALTER TABLE docs DROP COLUMN note",
-    )
-    .expect("DROP COLUMN is accepted inside an explicit transaction");
-    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
-        .expect("rollback");
-
-    let mut txn = core.new_session_transaction();
-    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
-        .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs ALTER COLUMN amount TYPE NUMERIC(10,2)",
-        )
-        .expect_err("ALTER COLUMN TYPE inside an explicit transaction is not supported yet");
-    assert_eq!(err.wire_code(), "0A000");
+        "ALTER TABLE docs ALTER COLUMN amount TYPE NUMERIC(10,2)",
+    ] {
+        let mut txn = core.new_session_transaction();
+        core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
+            .expect("begin");
+        core.execute_sql_in_txn(&owner, &mut session, &mut txn, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
+            .expect("rollback");
+    }
+    core.execute_sql(&ctx(), &format!("SELECT note FROM {TABLE} LIMIT 1"))
+        .expect("note restored after rollback");
 }
 
 // ---- Issue #1361: INTEGER→BIGINT・REAL→DOUBLE PRECISION（行の再エンコードを伴う拡大） ----

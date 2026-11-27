@@ -855,14 +855,36 @@ pub(crate) fn delete_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), StorageError> {
-    let existing: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let mut interrupted = None;
+    delete_table_in_txn_inner(write_txn, table, false, &mut interrupted)
+}
+
+/// [`delete_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// 新名側の孤児ジョブ記録を掃除するときに catalog から呼ぶ）。走査中に文の期限・切断検出が
+/// 成立したら `Err(Err(reason))` を返し、呼び出し元は txn を破棄する（commit 前の `Err`）。
+pub(crate) fn delete_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = delete_table_in_txn_inner(write_txn, table, true, &mut interrupted);
+    crate::recovery::ledger::split_interrupt(result, interrupted)
+}
+
+fn delete_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
+    let existing = crate::recovery::ledger::listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_job"),
+        interrupted,
+    )?;
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
-            purge_table_rows(write_txn, def, table)?;
+            purge_table_rows(write_txn, def, table, interruptible, interrupted)?;
         }
     }
     Ok(())
@@ -874,19 +896,43 @@ pub(crate) fn delete_table_in_txn(
 /// `Running` 記録がある」は保たれる。値は無加工でコピーする。テーブル未作成なら no-op。
 /// 移送先に同じキーが既にあれば fail-closed で `Codec` エラー（呼び出し元が直前に新名分を
 /// 掃除するため通常は到達しない）。
+#[cfg(test)]
 pub(crate) fn rename_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old: &str,
     new: &str,
 ) -> Result<(), StorageError> {
-    let existing: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let mut interrupted = None;
+    rename_table_in_txn_inner(write_txn, old, new, false, &mut interrupted)
+}
+
+/// [`rename_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// catalog から呼ぶ）。走査中に中断が成立したら `Err(Err(reason))`（commit 前の `Err`）。
+pub(crate) fn rename_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = rename_table_in_txn_inner(write_txn, old, new, true, &mut interrupted);
+    crate::recovery::ledger::split_interrupt(result, interrupted)
+}
+
+fn rename_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
+    let existing = crate::recovery::ledger::listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_job"),
+        interrupted,
+    )?;
     for def in [PARTITIONED_JOB_TABLE, PARTITIONED_JOB_ACTIVE_TABLE] {
         if existing.contains(def.name()) {
-            move_table_rows(write_txn, def, old, new)?;
+            move_table_rows(write_txn, def, old, new, interruptible, interrupted)?;
         }
     }
     Ok(())
@@ -899,6 +945,8 @@ fn move_table_rows(
     def: TableDefinition<(&str, &str, &str), &[u8]>,
     old: &str,
     new: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let mut handle = write_txn.open_table_logged(def)?;
     let mut resume_after: Option<(String, String, String)> = None;
@@ -912,6 +960,12 @@ fn move_table_rows(
             };
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan_1") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("job table scan interrupted".into()));
+                    }
+                }
                 let (k, v) = entry?;
                 let (t, tb, op) = k.value();
                 if tb == old {
@@ -927,6 +981,13 @@ fn move_table_rows(
             .last()
             .map(|(t, op, _)| (t.clone(), old.to_string(), op.clone()));
         for (t, op, value) in &batch {
+            // 書き戻し側も間引き付きで確認する（Issue #3552）。
+            if interruptible {
+                if let Err(reason) = crate::interrupt::check_reason_at("job_write_1") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("job table scan interrupted".into()));
+                }
+            }
             let occupied = handle
                 .insert((t.as_str(), new, op.as_str()), value.as_slice())?
                 .is_some();
@@ -948,6 +1009,8 @@ fn purge_table_rows(
     write_txn: &redb::WriteTransaction,
     def: TableDefinition<(&str, &str, &str), &[u8]>,
     table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
 ) -> Result<(), StorageError> {
     let mut handle = write_txn.open_table_logged(def)?;
     let mut resume_after: Option<(String, String, String)> = None;
@@ -961,6 +1024,12 @@ fn purge_table_rows(
             };
             let iter = handle.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
             for entry in iter {
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason_at("job_scan_2") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("job table scan interrupted".into()));
+                    }
+                }
                 let (k, _v) = entry?;
                 let (t, tb, op) = k.value();
                 if tb == table {
@@ -974,6 +1043,12 @@ fn purge_table_rows(
         }
         resume_after = keys.last().cloned();
         for (t, tb, op) in &keys {
+            if interruptible {
+                if let Err(reason) = crate::interrupt::check_reason_at("job_write_2") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("job table scan interrupted".into()));
+                }
+            }
             handle.remove((t.as_str(), tb.as_str(), op.as_str()))?;
         }
         if !reached_limit {
@@ -2520,5 +2595,140 @@ mod tests {
         let wt = db.begin_write().expect("w");
         rename_table_in_txn(&wt, "docs", "docs2").expect("noop");
         assert_eq!(wt.list_tables().expect("list").count(), 0);
+    }
+
+    /// 改名の掃除・移送の走査（Issue #3552）の確認点が、それぞれ名前付きで発火し、txn を破棄すれば何も
+    /// 変わらない。確認点を消す・付け替えると、発火した名前が変わって落ちる。
+    #[test]
+    fn interruptible_job_scans_fire_their_named_sites() {
+        use crate::interrupt::{install_fire_at_nth_check, take_site_log};
+        let (db, _g) = open_db("pj-interrupt-sites");
+        let id = op("op-1");
+        let wt = db.begin_write().expect("w");
+        for (t, tb) in [("t1", "docs"), ("t2", "docs2")] {
+            record_chunk_progress_in_txn(
+                &wt,
+                &key(t, tb, &id),
+                &hash("h"),
+                1,
+                rid(1),
+                100,
+                None,
+                false,
+            )
+            .expect("p");
+        }
+        wt.commit().expect("c");
+        type Run = fn(
+            &redb::WriteTransaction,
+        )
+            -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
+        let cases: [(&str, Run); 4] = [
+            ("table_listing_job", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("table_listing_job", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
+            ("job_scan_2", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("job_scan_1", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
+        ];
+        for (site, run) in cases {
+            // 発火させない実行で、その確認点が初めて通過する位置を求める（列挙の確認点が先に通るため、
+            // 最初の通過とは限らない）。
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::MAX);
+            run(&wt).expect("calibration run");
+            drop(g);
+            let nth = take_site_log()
+                .iter()
+                .position(|rec| rec.0 == site)
+                .unwrap_or_else(|| panic!("{site} was never passed"));
+            drop(wt);
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::try_from(nth).expect("small"));
+            let r = run(&wt);
+            drop(g);
+            assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|rec| rec.3)
+                .map(|rec| rec.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            drop(wt);
+            // 破棄したので、記録は元の表名のまま。
+            assert!(read_job(&db, &key("t1", "docs", &id)).is_some());
+            assert!(read_job(&db, &key("t2", "docs2", &id)).is_some());
+        }
+    }
+
+    /// 書き戻し側のループ（`job_write_1`・`job_write_2`）の確認点が、読み取り側とは別に名前付きで発火する。
+    /// 通過位置は、発火させない実行の通過列から求める。txn を破棄すれば何も変わらない。
+    #[test]
+    fn interruptible_job_write_back_fires_its_named_sites() {
+        use crate::interrupt::{install_fire_at_nth_check, take_site_log};
+        let (db, _g) = open_db("pj-interrupt-write-sites");
+        let id = op("op-1");
+        let wt = db.begin_write().expect("w");
+        for (t, tb) in [("t1", "docs"), ("t2", "docs2")] {
+            record_chunk_progress_in_txn(
+                &wt,
+                &key(t, tb, &id),
+                &hash("h"),
+                1,
+                rid(1),
+                100,
+                None,
+                false,
+            )
+            .expect("p");
+        }
+        wt.commit().expect("c");
+        type Run = fn(
+            &redb::WriteTransaction,
+        )
+            -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
+        let cases: [(&str, Run); 2] = [
+            ("job_write_2", |wt| {
+                delete_table_in_txn_interruptible(wt, "docs2")
+            }),
+            ("job_write_1", |wt| {
+                rename_table_in_txn_interruptible(wt, "docs", "docs3")
+            }),
+        ];
+        for (site, run) in cases {
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::MAX);
+            run(&wt).expect("calibration run");
+            drop(g);
+            let nth = take_site_log()
+                .iter()
+                .position(|rec| rec.0 == site)
+                .unwrap_or_else(|| panic!("{site} was never passed"));
+            drop(wt);
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::try_from(nth).expect("small"));
+            let r = run(&wt);
+            drop(g);
+            assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|rec| rec.3)
+                .map(|rec| rec.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            drop(wt);
+            assert!(read_job(&db, &key("t1", "docs", &id)).is_some());
+            assert!(read_job(&db, &key("t2", "docs2", &id)).is_some());
+        }
     }
 }

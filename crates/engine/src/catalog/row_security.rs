@@ -193,13 +193,31 @@ pub(crate) fn remove_row_security_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table_key: &str,
 ) -> Result<()> {
+    remove_row_security_for_table_with(write_txn, table_key, false)
+}
+
+/// [`remove_row_security_for_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
+/// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
+fn remove_row_security_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table_key: &str,
+    interruptible: bool,
+) -> Result<()> {
     loop {
+        if interruptible {
+            crate::interrupt::check_reason_at("row_security_sweep_1")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
+        }
         let batch = collect_table_keys(write_txn, table_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, _) in &batch {
+            if interruptible {
+                crate::interrupt::check_reason_at("row_security_sweep_2")
+                    .map_err(crate::catalog::CatalogError::Interrupted)?;
+            }
             table.remove((table_key, scope.as_str()))?;
         }
     }
@@ -207,20 +225,25 @@ pub(crate) fn remove_row_security_for_table_in_txn(
 
 /// 表の改名に追随して全テナント分の状態を新しい表キーへ移す（`ALTER TABLE RENAME` から同じ write txn で
 /// 呼ぶ）。改名先に残っていた状態（通常は無い孤児）は先に掃除する。`SET SCHEMA` は表キーが変わらない
-/// （共有 `public` から別 SCHEMA への実移動は未実装で拒否される）ため追随不要。
+/// （共有 `public` から別 SCHEMA への実移動は未実装で拒否される）ため追随不要。掃除・移送とも文の期限・
+/// 切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
 pub(crate) fn rename_row_security_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old_key: &str,
     new_key: &str,
 ) -> Result<()> {
-    remove_row_security_for_table_in_txn(write_txn, new_key)?;
+    remove_row_security_for_table_with(write_txn, new_key, true)?;
     loop {
+        crate::interrupt::check_reason_at("row_security_sweep_3")
+            .map_err(crate::catalog::CatalogError::Interrupted)?;
         let batch = collect_table_keys(write_txn, old_key, SWEEP_BATCH)?;
         if batch.is_empty() {
             return Ok(());
         }
         let mut table = write_txn.open_table_logged(ROW_SECURITY_TABLE)?;
         for (scope, blob) in &batch {
+            crate::interrupt::check_reason_at("row_security_sweep_4")
+                .map_err(crate::catalog::CatalogError::Interrupted)?;
             table.remove((old_key, scope.as_str()))?;
             table.insert((new_key, scope.as_str()), blob.as_slice())?;
         }

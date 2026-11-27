@@ -342,7 +342,8 @@ fn rename_requires_ddl_permission_without_existence_oracle() {
 }
 
 #[test]
-fn rename_inside_explicit_transaction_is_rejected() {
+fn rename_inside_explicit_transaction_is_accepted_and_rolls_back() {
+    // Issue #3552: 明示 Tx 内の RENAME TO は受理され、ROLLBACK で旧名のまま残る。
     let (core, path) = new_core();
     let _guard = CleanupGuard(path);
     let mut session = ddl_session();
@@ -350,15 +351,15 @@ fn rename_inside_explicit_transaction_is_rejected() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs RENAME TO x",
-        )
-        .expect_err("DDL inside an explicit transaction must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE docs RENAME TO x",
+    )
+    .expect("RENAME TO inside an explicit transaction is accepted");
+    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
     assert!(notes(&core, "alice", "docs").is_ok());
 }
 

@@ -27,6 +27,8 @@
 mod deadline;
 mod statement_timeout;
 
+#[cfg(test)]
+pub(crate) use deadline::install_fire_at_nth_check;
 pub use deadline::{
     checks_seen, current_deadline, install_fire_after_checks, DeadlineGuard, DeadlineScope,
     StatementDeadline,
@@ -355,6 +357,23 @@ impl RowCheck {
 /// 呼ぶ。autocommit の matview 本体は main のまま呼ばない（#3632）。抑止区間・再入の扱いは [`check`] と同一。
 pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
     check_due()
+}
+
+/// [`check_now`] の理由だけを返す版に確認点の名前を付けたもの（Issue #3552。`SqlSurfaceError` を持たない
+/// カタログ層の DDL 本体が、`note_ddl`・世代 bump より前の最終確認に使う）。判定は [`check_now`] と同一
+/// （期限と切断の両方を間引きなしで評価）。テストでは [`check_reason_at`] と同じく通過・発火を記録する。
+pub(crate) fn check_now_at(site: &'static str) -> Result<(), InterruptReason> {
+    #[cfg(test)]
+    let before = clock_reads();
+    let r = match check_now() {
+        Err(crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason }) => Err(reason),
+        _ => Ok(()),
+    };
+    #[cfg(test)]
+    record_site(site, before, r.is_err());
+    #[cfg(not(test))]
+    let _ = site;
+    r
 }
 
 /// [`RowCheck::tick`] の評価点。間引きを通さず即時に判定する。

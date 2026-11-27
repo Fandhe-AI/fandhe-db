@@ -2161,30 +2161,6 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
-// 制約の追加・削除・改名・型変更の Tx 内対応は #3313 の範囲外（受け皿は #3552）。SERIAL/IDENTITY 列を持つ
-// `CREATE TABLE` は #3553 で受理に変わった（`sql80_txn_serial_columns.rs`）。
-#[test]
-// tracked: #3552
-fn unsupported_alter_actions_are_rejected_with_0a000() {
-    let (core, _guard) = new_core("sql80-unsupported-forms");
-    let mut session = ddl_session();
-    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
-        .expect("create");
-    for sql in [
-        "ALTER TABLE t RENAME TO t2",
-        "ALTER TABLE t ADD CONSTRAINT t_body_u UNIQUE (body)",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
-}
-
 #[test]
 fn ddl_counts_toward_the_statement_limit() {
     use engine::sql::transaction::TransactionLimits;

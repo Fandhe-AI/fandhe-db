@@ -632,11 +632,68 @@ pub(crate) fn delete_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), StorageError> {
-    let existing_table_names: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let mut interrupted = None;
+    delete_table_in_txn_inner(write_txn, table, false, &mut interrupted)
+}
+
+/// [`delete_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// 新名側の孤児記録を掃除するときに catalog から呼ぶ）。走査中に文の期限・切断検出が成立したら
+/// `Err(Err(reason))` を返し、呼び出し元は途中の変更を含む txn を破棄する（commit 前の `Err`）。
+pub(crate) fn delete_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = delete_table_in_txn_inner(write_txn, table, true, &mut interrupted);
+    split_interrupt(result, interrupted)
+}
+
+/// 物理表の名前の集合を引く（掃除・移送の入口が使う）。`site` が `Some` なら列挙の反復ごとに文の期限・切断検出を
+/// 確認し、中断を検出したら `interrupted` へ理由を入れてダミーの `Codec` エラーで巻き戻す（Issue #3552。
+/// [`split_interrupt`] が呼び出し元へ中断として返す）。
+pub(crate) fn listed_table_names(
+    write_txn: &redb::WriteTransaction,
+    site: Option<&'static str>,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<std::collections::HashSet<String>, StorageError> {
+    use crate::storage::table_listing::{redb_table_names, TableListingError};
+    redb_table_names(write_txn, site).map_err(|e| match e {
+        TableListingError::Storage(s) => StorageError::from(s),
+        TableListingError::Interrupted(reason) => {
+            *interrupted = Some(reason);
+            StorageError::Codec("table listing interrupted".into())
+        }
+    })
+}
+
+/// 中断確認つきの本体が返した `Err` を、中断（理由つき）とそれ以外の保存エラーへ振り分ける。
+/// `interrupted` が入っていれば、そのときの `Err` はダミーの巻き戻し用エラーなので理由を優先する。
+pub(crate) fn split_interrupt(
+    result: Result<(), StorageError>,
+    interrupted: Option<crate::interrupt::InterruptReason>,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => match interrupted {
+            Some(reason) => Err(Err(reason)),
+            None => Err(Ok(e)),
+        },
+    }
+}
+
+/// 本体。`interruptible` が真のとき、走査ループで中断を検出したら `interrupted` へ理由を入れ、
+/// ダミーの `Codec` エラーで巻き戻す。偽なら従来どおり中断しない（`DROP TABLE` 等の既存呼び出し）。
+fn delete_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
+    let existing_table_names = listed_table_names(
+        write_txn,
+        interruptible.then_some("table_listing_ledger"),
+        interrupted,
+    )?;
 
     if existing_table_names.contains(OP_LEDGER_TABLE.name()) {
         // 同一 write txn 内で同じテーブルを二重に `open_table` すると
@@ -656,6 +713,12 @@ pub(crate) fn delete_table_in_txn(
                 };
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if interruptible {
+                        if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan_1") {
+                            *interrupted = Some(reason);
+                            return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                        }
+                    }
                     let (k, _v) = entry?;
                     let (tenant_id, table_name, op_id) = k.value();
                     if table_name == table {
@@ -675,6 +738,14 @@ pub(crate) fn delete_table_in_txn(
             }
             resume_after = keys_to_remove.last().cloned();
             for (tenant_id, table_name, op_id) in &keys_to_remove {
+                // 書き戻し（削除）側も間引き付きで確認する（Issue #3552。読み取り側だけだと、期限切れ・切断の後も
+                // バッチ分の書き込みを続けて writer を保持する）。
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_write_1") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                    }
+                }
                 ledger_table.remove((tenant_id.as_str(), table_name.as_str(), op_id.as_str()))?;
             }
             if !reached_batch_limit {
@@ -701,6 +772,12 @@ pub(crate) fn delete_table_in_txn(
                 };
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if interruptible {
+                        if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan_2") {
+                            *interrupted = Some(reason);
+                            return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                        }
+                    }
                     let (k, _v) = entry?;
                     let (tenant_id, table_name) = k.value();
                     if table_name == table {
@@ -714,6 +791,12 @@ pub(crate) fn delete_table_in_txn(
             }
             resume_after = keys_to_remove.last().cloned();
             for (tenant_id, table_name) in &keys_to_remove {
+                if interruptible {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_write_2") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger cleanup interrupted".into()));
+                    }
+                }
                 last_op_table.remove((tenant_id.as_str(), table_name.as_str()))?;
             }
             if !reached_batch_limit {
@@ -736,16 +819,38 @@ pub(crate) fn delete_table_in_txn(
 /// fail-closed で `Codec` エラーにする（呼び出し元が直前に新名分を掃除するため通常は到達
 /// しない。メッセージにテナント・表名・`operation_id` を含めない）。走査は
 /// [`DELETE_BATCH_SIZE`] 件単位の有界バッチで前方一方向に進める。
+#[cfg(test)]
 pub(crate) fn rename_table_in_txn(
     write_txn: &redb::WriteTransaction,
     old: &str,
     new: &str,
 ) -> Result<(), StorageError> {
-    let existing_table_names: std::collections::HashSet<String> = write_txn
-        .list_tables()
-        .map_err(StorageError::from)?
-        .map(|handle| handle.name().to_string())
-        .collect();
+    let mut interrupted = None;
+    rename_table_in_txn_inner(write_txn, old, new, &mut interrupted)
+}
+
+/// [`rename_table_in_txn`] の中断確認つき版（Issue #3552。共有 write txn 上の `RENAME TO` が
+/// catalog から呼ぶ）。走査中に文の期限・切断検出が成立したら `Err(Err(reason))` を返し、
+/// 呼び出し元は途中の変更を含む txn を破棄する（commit 前の `Err`。副作用ゼロ）。
+pub(crate) fn rename_table_in_txn_interruptible(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+) -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>> {
+    let mut interrupted = None;
+    let result = rename_table_in_txn_inner(write_txn, old, new, &mut interrupted);
+    split_interrupt(result, interrupted)
+}
+
+/// 本体。中断を検出したときは `interrupted` へ理由を入れ、ダミーの `Codec` エラーで巻き戻す。
+fn rename_table_in_txn_inner(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+    interrupted: &mut Option<crate::interrupt::InterruptReason>,
+) -> Result<(), StorageError> {
+    let existing_table_names =
+        listed_table_names(write_txn, Some("table_listing_ledger"), interrupted)?;
     let target_exists = || StorageError::Codec("ledger rename target already has entries".into());
 
     if existing_table_names.contains(OP_LEDGER_TABLE.name()) {
@@ -761,6 +866,10 @@ pub(crate) fn rename_table_in_txn(
                 };
                 let iter = ledger_table.range::<(&str, &str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan_3") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger rename interrupted".into()));
+                    }
                     let (k, v) = entry?;
                     let (tenant_id, table_name, op_id) = k.value();
                     if table_name == old {
@@ -776,6 +885,10 @@ pub(crate) fn rename_table_in_txn(
                 .last()
                 .map(|(t, op, _)| (t.clone(), old.to_string(), op.clone()));
             for (tenant_id, op_id, value) in &batch {
+                if let Err(reason) = crate::interrupt::check_reason_at("ledger_write_3") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("ledger rename interrupted".into()));
+                }
                 let occupied = ledger_table
                     .insert((tenant_id.as_str(), new, op_id.as_str()), value.as_slice())?
                     .is_some();
@@ -803,6 +916,10 @@ pub(crate) fn rename_table_in_txn(
                 };
                 let iter = last_op_table.range::<(&str, &str)>((lower, Bound::Unbounded))?;
                 for entry in iter {
+                    if let Err(reason) = crate::interrupt::check_reason_at("ledger_scan_4") {
+                        *interrupted = Some(reason);
+                        return Err(StorageError::Codec("ledger rename interrupted".into()));
+                    }
                     let (k, v) = entry?;
                     let (tenant_id, table_name) = k.value();
                     if table_name == old {
@@ -816,6 +933,10 @@ pub(crate) fn rename_table_in_txn(
             }
             resume_after = batch.last().map(|(t, _)| (t.clone(), old.to_string()));
             for (tenant_id, value) in &batch {
+                if let Err(reason) = crate::interrupt::check_reason_at("ledger_write_4") {
+                    *interrupted = Some(reason);
+                    return Err(StorageError::Codec("ledger rename interrupted".into()));
+                }
                 let occupied = last_op_table
                     .insert((tenant_id.as_str(), new), value.as_slice())?
                     .is_some();
@@ -2031,6 +2152,81 @@ mod tests {
         assert!(last.get(("tenant-a", "docs2")).expect("get").is_some());
         assert!(last.get(("tenant-a", "documents")).expect("get").is_none());
         assert!(last.get(("tenant-a", "other")).expect("get").is_some());
+    }
+
+    /// 台帳・`last_op` の掃除と移送の「書き戻し」側のループ（Issue #3552）の確認点が、読み取り側とは別に、それぞれ
+    /// 名前付きで発火する。読み取り側だけを確認すると、期限切れ・切断の後もバッチ分の書き込みを続けて writer を
+    /// 保持するため、書き戻しの 1 行ごとに確認する。各確認点の通過位置は、発火させない実行の通過列から求める。
+    #[test]
+    fn write_back_loops_fire_their_named_sites() {
+        use crate::interrupt::{install_fire_at_nth_check, take_site_log};
+        let path = unique_db_path("ledger-write-sites");
+        let _guard = CleanupGuard(path.clone());
+        let db = redb::Database::create(&path).expect("create db");
+        let wt = db.begin_write().expect("w");
+        record_in_txn(
+            &wt,
+            "tenant-a",
+            "documents",
+            LedgerWrite::Record(&op("op-1")),
+            &hash("c"),
+        )
+        .expect("record");
+        wt.commit().expect("commit");
+        type Run = fn(
+            &redb::WriteTransaction,
+        )
+            -> Result<(), Result<StorageError, crate::interrupt::InterruptReason>>;
+        let cases: [(&str, Run); 6] = [
+            ("table_listing_ledger", |wt| {
+                delete_table_in_txn_interruptible(wt, "documents")
+            }),
+            ("table_listing_ledger", |wt| {
+                rename_table_in_txn_interruptible(wt, "documents", "docs3")
+            }),
+            ("ledger_write_1", |wt| {
+                delete_table_in_txn_interruptible(wt, "documents")
+            }),
+            ("ledger_write_2", |wt| {
+                delete_table_in_txn_interruptible(wt, "documents")
+            }),
+            ("ledger_write_3", |wt| {
+                rename_table_in_txn_interruptible(wt, "documents", "docs3")
+            }),
+            ("ledger_write_4", |wt| {
+                rename_table_in_txn_interruptible(wt, "documents", "docs3")
+            }),
+        ];
+        for (site, run) in cases {
+            // 発火させない実行で、その確認点が初めて通過する位置（それまでの通過回数）を求める。
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::MAX);
+            run(&wt).expect("calibration run");
+            drop(g);
+            let nth = take_site_log()
+                .iter()
+                .position(|rec| rec.0 == site)
+                .unwrap_or_else(|| panic!("{site} was never passed"));
+            drop(wt);
+            let wt = db.begin_write().expect("w");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(u32::try_from(nth).expect("small"));
+            let r = run(&wt);
+            drop(g);
+            assert!(matches!(r, Err(Err(_))), "{site}: {r:?}");
+            let fired: Vec<&str> = take_site_log()
+                .iter()
+                .filter(|rec| rec.3)
+                .map(|rec| rec.0)
+                .collect();
+            assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+            drop(wt);
+            // txn を破棄したので、記録は元の表名のまま残る。
+            let rt = db.begin_read().expect("r");
+            assert!(contains_in_read_txn(&rt, "tenant-a", "documents", &op("op-1")).expect("c"));
+            assert!(!contains_in_read_txn(&rt, "tenant-a", "docs3", &op("op-1")).expect("c"));
+        }
     }
 
     // (R-2) 移送先に同じキーが残っていれば fail-closed。

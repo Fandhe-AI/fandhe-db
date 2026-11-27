@@ -241,7 +241,7 @@ fn permission_gate_precedes_using_binding() {
 }
 
 #[test]
-fn using_inside_explicit_transaction_is_rejected_with_0a000() {
+fn using_inside_explicit_transaction_is_accepted_and_rolls_back() {
     let (core, path) = new_core();
     let _guard = CleanupGuard(path);
     let mut session = ddl_session();
@@ -249,13 +249,13 @@ fn using_inside_explicit_transaction_is_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs ALTER COLUMN qty TYPE BIGINT USING qty",
-        )
-        .expect_err("DDL inside an explicit transaction must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE docs ALTER COLUMN qty TYPE BIGINT USING qty",
+    )
+    .expect("ALTER COLUMN TYPE inside an explicit transaction is accepted (Issue #3552)");
+    core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
 }

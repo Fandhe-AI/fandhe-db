@@ -263,6 +263,16 @@ fn registry_entries_for_table(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<Vec<(String, String)>, CatalogError> {
+    registry_entries_for_table_with(write_txn, table, false)
+}
+
+/// [`registry_entries_for_table`] の本体。`interruptible` が真なら全テナント分の登録簿の走査で文の期限・
+/// 切断検出を確認する（Issue #3552。制約 DDL・改名の索引掃除が真で呼ぶ）。
+fn registry_entries_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<Vec<(String, String)>, CatalogError> {
     let reg = match write_txn.open_table_logged(REGISTRY_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -274,6 +284,10 @@ fn registry_entries_for_table(
         .range::<(&str, &str, &str)>((start, std::ops::Bound::Unbounded))
         .map_err(CatalogError::from)?;
     for entry in &mut iter {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_5")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (k, _v) = entry?;
         let (entry_table, name, tenant) = k.value();
         if entry_table != table {
@@ -552,14 +566,28 @@ pub(crate) fn drop_indexes_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
 ) -> Result<(), CatalogError> {
+    drop_indexes_for_table_with(write_txn, table, false)
+}
+
+/// [`drop_indexes_for_table_in_txn`] の本体。`interruptible` が真なら全テナント分の登録簿エントリの
+/// 走査・削除で文の期限・切断検出を確認する（Issue #3552。`RENAME TO` が使う。`DROP TABLE` は偽）。
+pub(crate) fn drop_indexes_for_table_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    interruptible: bool,
+) -> Result<(), CatalogError> {
     // 登録簿はテナント単位（モジュール doc 参照）だが、fwd／rev の実テーブルは
     // `(table, name)` で共有するため、削除は一意な索引名ごとに 1 回で足りる。
-    let entries = registry_entries_for_table(write_txn, table)?;
+    let entries = registry_entries_for_table_with(write_txn, table, interruptible)?;
     if entries.is_empty() {
         return Ok(());
     }
     let unique_names: BTreeSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     for name in &unique_names {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_1")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
@@ -573,6 +601,10 @@ pub(crate) fn drop_indexes_for_table_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_2")
+                .map_err(CatalogError::Interrupted)?;
+        }
         reg.remove((table, name.as_str(), tenant.as_str()))?;
     }
     Ok(())
@@ -604,19 +636,42 @@ pub(crate) fn prune_unneeded_indexes_in_txn(
     table: &str,
     required_names: &BTreeSet<String>,
 ) -> Result<(), CatalogError> {
-    let entries = registry_entries_for_table(write_txn, table)?;
+    prune_unneeded_indexes_with(write_txn, table, required_names, false)
+}
+
+/// [`prune_unneeded_indexes_in_txn`] の本体。`interruptible` が真なら登録簿の走査と全テナント分の削除ループで
+/// 文の期限・切断検出を確認する（Issue #3552。共有 Tx で新たに到達する制約の追加・削除が真で呼ぶ）。
+pub(crate) fn prune_unneeded_indexes_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    required_names: &BTreeSet<String>,
+    interruptible: bool,
+) -> Result<(), CatalogError> {
+    let entries = registry_entries_for_table_with(write_txn, table, interruptible)?;
     if entries.is_empty() {
         return Ok(());
     }
-    let stale_names: BTreeSet<&str> = entries
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !required_names.contains(*name))
-        .collect();
+    // 登録簿の件数（全テナント分）に比例するため、`interruptible` のときは反復ごとに確認する
+    // （イテレータの連鎖にすると確認点を置けない。Issue #3552）。
+    let mut stale_names: BTreeSet<&str> = BTreeSet::new();
+    for (name, _) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_10")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        if !required_names.contains(name.as_str()) {
+            stale_names.insert(name.as_str());
+        }
+    }
     if stale_names.is_empty() {
         return Ok(());
     }
     for name in &stale_names {
+        // 各索引の実テーブル（順引き・逆引き）の削除の前に確認する（索引の件数に比例するため）。
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_9")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
@@ -630,6 +685,10 @@ pub(crate) fn prune_unneeded_indexes_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_6")
+                .map_err(CatalogError::Interrupted)?;
+        }
         if stale_names.contains(name.as_str()) {
             reg.remove((table, name.as_str(), tenant.as_str()))?;
         }
@@ -651,18 +710,22 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
     table: &str,
     column: &str,
 ) -> Result<(), CatalogError> {
-    let entries = registry_entries_for_table(write_txn, table)?;
-    let stale: BTreeSet<&str> = entries
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| {
-            columns_from_index_name(name).is_some_and(|cols| cols.iter().any(|c| c == column))
-        })
-        .collect();
+    // DDL（列改名・型変更）専用の経路のため、登録簿の走査・削除とも文の期限・切断検出を確認する（Issue #3552）。
+    let entries = registry_entries_for_table_with(write_txn, table, true)?;
+    // 削除対象の集計も、登録簿の件数（全テナント分）に比例するため、for ループで反復ごとに確認する
+    // （イテレータの連鎖にすると確認点を置けない。Issue #3552）。
+    let mut stale: BTreeSet<&str> = BTreeSet::new();
+    for (name, _) in &entries {
+        crate::interrupt::check_reason_at("key_index_scan_8").map_err(CatalogError::Interrupted)?;
+        if columns_from_index_name(name).is_some_and(|cols| cols.iter().any(|c| c == column)) {
+            stale.insert(name.as_str());
+        }
+    }
     if stale.is_empty() {
         return Ok(());
     }
     for name in &stale {
+        crate::interrupt::check_reason_at("key_index_scan_7").map_err(CatalogError::Interrupted)?;
         let fwd_name = fwd_table_name(table, name);
         let rev_name = rev_table_name(table, name);
         match write_txn.delete_table_logged(fwd_table_def(&fwd_name)) {
@@ -676,6 +739,7 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
     }
     let mut reg = write_txn.open_table_logged(REGISTRY_TABLE)?;
     for (name, tenant) in &entries {
+        crate::interrupt::check_reason_at("key_index_scan_8").map_err(CatalogError::Interrupted)?;
         if stale.contains(name.as_str()) {
             reg.remove((table, name.as_str(), tenant.as_str()))?;
         }
@@ -707,6 +771,20 @@ pub(crate) fn ensure_index_in_txn(
     schema: &TableSchema,
     columns: &[String],
     tenant_id: &str,
+) -> Result<(), TenantWriteError> {
+    ensure_index_in_txn_with(write_txn, table, schema, columns, tenant_id, false)
+}
+
+/// [`ensure_index_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら backfill の
+/// 行走査で文の期限・切断検出を確認し、中断なら commit 前の `Err` で返す。`ADD FOREIGN KEY` の
+/// 検証経路だけが真で呼び、DML・COMMIT 時の検査は従来どおり中断しない（`ensure_index_in_txn`＝偽）。
+pub(crate) fn ensure_index_in_txn_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    schema: &TableSchema,
+    columns: &[String],
+    tenant_id: &str,
+    interruptible: bool,
 ) -> Result<(), TenantWriteError> {
     let name = index_name_for_columns(columns);
     if is_registered(write_txn, table, &name, tenant_id)? {
@@ -743,6 +821,11 @@ pub(crate) fn ensure_index_in_txn(
                 .range::<(&str, u64)>((start, end))
                 .map_err(CatalogError::from)?;
             for entry in &mut iter {
+                // Issue #3552: `interruptible` のときだけ文の期限・切断検出を確認する（commit 前の `Err`）。
+                if interruptible {
+                    crate::interrupt::check_reason_at("key_index_scan_3")
+                        .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+                }
                 let (k, v) = entry.map_err(CatalogError::from)?;
                 let (key_tenant, rowid) = split_row_key(k.value());
                 let id = rowid.to_index_raw();
@@ -827,13 +910,16 @@ where
 /// 存在確認だけがこの状態を検出できる）。順引き・逆引きいずれのテーブル名にも
 /// 使う（`fwd_name`／`rev_name` は同じ redb テーブル名前空間を共有するため
 /// 判定方法は同一）。
+///
+/// `site` が `Some` なら物理表の列挙中に、その名前の確認点で文の期限・切断検出を確認する（Issue #3552。
+/// `ADD FOREIGN KEY` の検証だけが渡す。DML・COMMIT 時の検査は `None` で従来どおり中断しない）。
 fn named_table_exists(
     write_txn: &redb::WriteTransaction,
     name: &str,
+    site: Option<&'static str>,
 ) -> Result<bool, CatalogError> {
-    use redb::TableHandle;
-    let mut tables = write_txn.list_tables().map_err(CatalogError::from)?;
-    Ok(tables.any(|t| t.name() == name))
+    crate::storage::table_listing::redb_table_exists(write_txn, name, site)
+        .map_err(crate::storage::table_listing::TableListingError::into_catalog)
 }
 
 /// 登録済み（[`is_registered`] が `true`）の索引の順引きテーブルを開く
@@ -852,7 +938,17 @@ fn open_fwd_readable<'a>(
     write_txn: &'a redb::WriteTransaction,
     fwd_name: &str,
 ) -> Result<FwdTable<'a>, TenantWriteError> {
-    if !named_table_exists(write_txn, fwd_name).map_err(TenantWriteError::from)? {
+    open_fwd_readable_with(write_txn, fwd_name, None)
+}
+
+/// [`open_fwd_readable`] の本体。`site` が `Some` なら存在確認の列挙中に中断を確認する
+/// （`all_keys_exist_in_txn_with` が `interruptible` のときだけ渡す。Issue #3552）。
+fn open_fwd_readable_with<'a>(
+    write_txn: &'a redb::WriteTransaction,
+    fwd_name: &str,
+    site: Option<&'static str>,
+) -> Result<FwdTable<'a>, TenantWriteError> {
+    if !named_table_exists(write_txn, fwd_name, site).map_err(TenantWriteError::from)? {
         return Err(TenantWriteError::from(CatalogError::CorruptSchema(
             format!("registered key index is missing its forward table {fwd_name:?}"),
         )));
@@ -870,7 +966,7 @@ fn open_rev_writable<'a>(
     write_txn: &'a redb::WriteTransaction,
     rev_name: &str,
 ) -> Result<CapturingTable<'a, (&'static str, u64), &'static [u8]>, TenantWriteError> {
-    if !named_table_exists(write_txn, rev_name).map_err(TenantWriteError::from)? {
+    if !named_table_exists(write_txn, rev_name, None).map_err(TenantWriteError::from)? {
         return Err(TenantWriteError::from(CatalogError::CorruptSchema(
             format!("registered key index is missing its reverse table {rev_name:?}"),
         )));
@@ -886,6 +982,7 @@ fn open_rev_writable<'a>(
 /// （`Ok(Some(()))`）。1 つでも欠ければ即座に
 /// [`TenantWriteError::ForeignKeyViolation`]。索引が未登録なら `Ok(None)`
 /// （呼び出し元がフォールバック走査へ切り替える合図）。
+#[cfg(test)]
 pub(crate) fn all_keys_exist_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -893,13 +990,35 @@ pub(crate) fn all_keys_exist_in_txn(
     tenant_id: &str,
     keys: &BTreeSet<Vec<u8>>,
 ) -> Result<Option<()>, TenantWriteError> {
+    all_keys_exist_in_txn_with(write_txn, table, columns, tenant_id, keys, false)
+}
+
+/// [`all_keys_exist_in_txn`] の中断確認つき版（Issue #3552）。`interruptible` が真なら、キーごとの
+/// 索引照会ループで文の期限・切断検出を確認する（`ADD FOREIGN KEY` の検証だけが真で呼ぶ。DML・COMMIT 時の
+/// 検査は従来どおり中断しない）。
+pub(crate) fn all_keys_exist_in_txn_with(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    columns: &[String],
+    tenant_id: &str,
+    keys: &BTreeSet<Vec<u8>>,
+    interruptible: bool,
+) -> Result<Option<()>, TenantWriteError> {
     let name = index_name_for_columns(columns);
     if !is_registered(write_txn, table, &name, tenant_id)? {
         return Ok(None);
     }
     let fwd_name = fwd_table_name(table, &name);
-    let fwd = open_fwd_readable(write_txn, &fwd_name)?;
+    let fwd = open_fwd_readable_with(
+        write_txn,
+        &fwd_name,
+        interruptible.then_some("table_listing_key_index"),
+    )?;
     for key in keys {
+        if interruptible {
+            crate::interrupt::check_reason_at("key_index_scan_4")
+                .map_err(|r| TenantWriteError::Catalog(CatalogError::Interrupted(r)))?;
+        }
         if !key_present(&fwd, tenant_id, key)? {
             return Err(TenantWriteError::ForeignKeyViolation);
         }

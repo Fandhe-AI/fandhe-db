@@ -1541,6 +1541,17 @@ fn owned_sequence_entries_in_txn<S: ReadSource>(
     write_txn: &S,
     matches: &impl Fn(&SequenceOwner) -> bool,
 ) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
+    owned_sequence_entries_with(write_txn, matches, None)
+}
+
+/// [`owned_sequence_entries_in_txn`] の本体。`site` が `Some` なら走査ループで、その名前の確認点により文の期限・
+/// 切断検出を確認し、中断なら `CatalogError::Interrupted`（Issue #3552。改名の所有者追従と SET SCHEMA が使う。
+/// 確認点の名前は呼び出し元ごとに分け、どの入口の走査かを試験で識別できるようにする）。
+fn owned_sequence_entries_with<S: ReadSource>(
+    write_txn: &S,
+    matches: &impl Fn(&SequenceOwner) -> bool,
+    site: Option<&'static str>,
+) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
     let table = match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -1548,6 +1559,9 @@ fn owned_sequence_entries_in_txn<S: ReadSource>(
     };
     let mut out = Vec::new();
     for entry in table.iter()?.take(MAX_SEQUENCES) {
+        if let Some(site) = site {
+            crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
+        }
         let (k, v) = entry?;
         let (def, owner) = decode_sequence_def_with_owner(v.value())?;
         if let Some(owner) = owner {
@@ -1615,8 +1629,15 @@ pub(crate) fn rewrite_sequence_owners_in_txn(
     write_txn: &redb::WriteTransaction,
     rewrite: impl Fn(&SequenceOwner) -> Option<SequenceOwner>,
 ) -> Result<()> {
-    let targets = owned_sequence_entries_in_txn(write_txn, &|o| rewrite(o).is_some())?;
+    // 全 SEQUENCE の走査・更新とも文の期限・切断検出を確認する（Issue #3552。中断なら Tx ごと破棄）。
+    let targets = owned_sequence_entries_with(
+        write_txn,
+        &|o| rewrite(o).is_some(),
+        Some("sequence_owner_scan_1"),
+    )?;
     for (name, def, owner) in targets {
+        crate::interrupt::check_reason_at("sequence_owner_scan_2")
+            .map_err(CatalogError::Interrupted)?;
         let Some(new_owner) = rewrite(&owner) else {
             continue;
         };
@@ -1644,9 +1665,18 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
 ) -> Result<Vec<(String, String)>> {
     let from_prefix = RelationKey::schema_prefix(from_schema);
     let to_prefix = RelationKey::schema_prefix(to_schema);
-    let owned = owned_sequence_entries_in_txn(write_txn, &|o| o.table == table_key)?;
+    // SET SCHEMA 専用。全テナントの SEQUENCES を読むため、表改名の `sequence_owner_scan_1` とは別名の確認点で
+    // 中断を確認する（Issue #3552）。
+    let owned = owned_sequence_entries_with(
+        write_txn,
+        &|o| o.table == table_key,
+        Some("sequence_move_collect_1"),
+    )?;
     let mut moves: Vec<(String, String)> = Vec::new();
     for (name, _, _) in owned {
+        // SET SCHEMA 専用。所有 SEQUENCE の数は依存の数に比例するため、間引き付きで中断を確認する（Issue #3552）。
+        crate::interrupt::check_reason_at("sequence_move_scan_1")
+            .map_err(CatalogError::Interrupted)?;
         let Some(bare) = name.strip_prefix(from_prefix.as_str()) else {
             continue;
         };
@@ -1663,12 +1693,16 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
     if moves.is_empty() {
         return Ok(moves);
     }
-    for table_name in list_tables_in_txn(write_txn)? {
+    for table_name in super::list_tables_with(write_txn, true)? {
+        crate::interrupt::check_reason_at("sequence_move_scan_2")
+            .map_err(CatalogError::Interrupted)?;
         if table_name == table_key {
             continue;
         }
         let schema = get_table_schema_in_txn_impl(write_txn, &table_name, false)?;
         for (old_name, _) in &moves {
+            crate::interrupt::check_reason_at("sequence_move_scan_3")
+                .map_err(CatalogError::Interrupted)?;
             if schema.columns.iter().any(|c| {
                 c.default_expr
                     .as_ref()
@@ -1691,6 +1725,8 @@ pub(crate) fn apply_sequence_moves_in_txn(
     moves: &[(String, String)],
 ) -> Result<()> {
     for (old_name, new_name) in moves {
+        crate::interrupt::check_reason_at("sequence_move_apply_1")
+            .map_err(CatalogError::Interrupted)?;
         let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
         let blob: Vec<u8> = {
             let guard = table

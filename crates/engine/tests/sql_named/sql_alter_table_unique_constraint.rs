@@ -601,11 +601,10 @@ fn out_of_scope_alter_table_forms_are_rejected_with_42601() {
 
 // --- 明示トランザクション内 --------------------------------------------------
 
-/// 明示トランザクション内の `ALTER TABLE ADD/DROP CONSTRAINT` は、他の DDL と
-/// 同じく DDL 権限の有無に関わらず `0A000` で拒否され、トランザクションは
-/// `Failed` へ遷移し、制約は変更されない。
+/// 明示トランザクション内の `ALTER TABLE ADD UNIQUE` は受理され（Issue #3552）、
+/// ROLLBACK で制約は残らない。
 #[test]
-fn alter_table_add_unique_inside_explicit_transaction_is_rejected_with_0a000() {
+fn alter_table_add_unique_inside_explicit_transaction_is_accepted_and_rolls_back() {
     let (core, path) = new_core("alter-unique-explicit-txn");
     let _guard = CleanupGuard(path);
     let owner = ctx("owner");
@@ -615,16 +614,13 @@ fn alter_table_add_unique_inside_explicit_transaction_is_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &owner,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE docs ADD UNIQUE (a)",
-        )
-        .expect_err("ALTER TABLE ADD UNIQUE inside an explicit transaction must be rejected");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &owner,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE docs ADD UNIQUE (a)",
+    )
+    .expect("ALTER TABLE ADD UNIQUE inside an explicit transaction is accepted");
 
     core.execute_sql_in_txn(&owner, &mut session, &mut txn, "ROLLBACK")
         .expect("rollback");

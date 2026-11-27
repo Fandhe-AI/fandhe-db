@@ -590,7 +590,18 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                txn.mark_ddl_done(false, evict);
+                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`）は、DROP の後と
+                // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
+                // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
+                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3549）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
+                // 名前を変えないため `ADD COLUMN` 等と同じく重ね見（`sql::txn_overlay`）で新しいスキーマを見る。
+                let removes_name = matches!(
+                    stmt,
+                    crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
+                        | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
+                        | crate::sql::allowlist::ValidatedAlterTable::DropConstraint(_)
+                );
+                txn.mark_ddl_done(removes_name, evict);
                 Ok(SqlOutcome::AlterTable(outcome))
             }
             ParsedSql::CreateIndex(stmt) => {

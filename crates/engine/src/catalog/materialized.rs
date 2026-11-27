@@ -598,6 +598,16 @@ pub(crate) fn materialized_views_referencing_in_txn(
     write_txn: &redb::WriteTransaction,
     relation: &str,
 ) -> Result<Vec<String>> {
+    materialized_views_referencing_with(write_txn, relation, false)
+}
+
+/// [`materialized_views_referencing_in_txn`] の本体。`interruptible` が真なら全 matview の走査で文の期限・
+/// 切断検出を確認する（Issue #3552。表改名・列改名・型変更のガードが真で呼ぶ。DROP 系は偽）。
+pub(crate) fn materialized_views_referencing_with(
+    write_txn: &redb::WriteTransaction,
+    relation: &str,
+    interruptible: bool,
+) -> Result<Vec<String>> {
     let table = match write_txn.open_table_logged(MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -609,6 +619,10 @@ pub(crate) fn materialized_views_referencing_in_txn(
         seen += 1;
         if seen > MAX_MATERIALIZED_VIEWS {
             return Err(corrupt("too many materialized views"));
+        }
+        if interruptible {
+            crate::interrupt::check_reason_at("matview_scan_1")
+                .map_err(CatalogError::Interrupted)?;
         }
         let (key, value) = entry?;
         let def = decode_materialized_view_def(key.value(), value.value())?;

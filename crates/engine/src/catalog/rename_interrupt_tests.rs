@@ -1,0 +1,1237 @@
+//! 共有 write txn 上の `RENAME TO`・`RENAME COLUMN`・`ALTER COLUMN TYPE`（Issue #3552）の中断確認点の
+//! 固定テスト。各確認点（`interrupt::check_now_at`・`check_reason_at` の名前）を通過ごとに 1 回ずつ期限超過にして、
+//! 同じ名前の確認点で `CatalogError::Interrupted` になり、txn を破棄すると何も変わらないことを確かめる。
+//! 確認点を消す・別の名前へ付け替える・順序を入れ替えると、較正した通過列が変わって落ちる。
+//! 長い走査ループの確認点（間引き付き）は、スコープ内の最初の通過だけが時計を読むため、ここでは最初の通過だけを固定する。
+
+use super::*;
+use crate::interrupt::{
+    clock_reads, schedule_clock_jump, take_site_log, DeadlineScope, StatementDeadline,
+};
+
+const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn tmp_storage(label: &str) -> (Storage, crate::test_util::temp_db::CleanupGuard) {
+    let path = crate::test_util::temp_db::unique_db_path(label);
+    let guard = crate::test_util::temp_db::CleanupGuard(path.clone());
+    (Storage::open(&path).expect("open storage"), guard)
+}
+
+/// 親表 `t`（主キー `a`）と、それを参照する子表 `c`（FK `b`）。子表は改名の「子表の付け替え」の対象になる。
+fn fixture(storage: &Storage) {
+    let parent = TableSchema::new(
+        "t",
+        vec![
+            ColumnDef::new("a", ColumnType::Integer, false),
+            ColumnDef::new("d", ColumnType::Integer, true),
+        ],
+    )
+    .with_primary_key(vec!["a".to_string()]);
+    storage.create_table(&parent).expect("create parent");
+    let child = TableSchema::new("c", vec![ColumnDef::new("b", ColumnType::Integer, true)])
+        .with_foreign_keys(vec![ForeignKeyDef::new(
+            vec!["b".to_string()],
+            "t".to_string(),
+            vec!["a".to_string()],
+            ReferentialAction::NoAction,
+            ReferentialAction::NoAction,
+        )]);
+    storage.create_table(&child).expect("create child");
+}
+
+fn into_catalog(e: AlterCheckError) -> CatalogError {
+    match e {
+        AlterCheckError::Catalog(c) => c,
+        AlterCheckError::Sql(s) => panic!("unexpected sql error: {s:?}"),
+    }
+}
+
+/// 共有 write txn の合流点を通した列改名（本体は DDL 印の候補を返すだけで、最終確認と一括適用は合流点が行う）。
+fn rename_column_entry(txn: &redb::WriteTransaction) -> Result<()> {
+    Storage::alter_table_in_shared_txn_with_notes(txn, "t", |t| {
+        let notes = Storage::alter_table_rename_column_in_txn(t, "t", "d", "e")?;
+        Ok(((), notes, Vec::new()))
+    })
+    .map(|_| ())
+    .map_err(into_catalog)
+}
+
+/// 共有 write txn の合流点を通した型変更（[`rename_column_entry`] と同じ構造）。
+fn alter_type_entry(txn: &redb::WriteTransaction) -> Result<()> {
+    Storage::alter_table_in_shared_txn_with_notes(txn, "t", |t| {
+        let notes = Storage::alter_table_alter_column_type_collated_in_txn(
+            t,
+            "t",
+            "d",
+            &ColumnType::BigInt,
+            None,
+            None,
+        )?;
+        Ok(((), notes, Vec::new()))
+    })
+    .map(|_| ())
+    .map_err(into_catalog)
+}
+
+/// `run` を較正して時計を読んだ確認点の名前列が `expected` と一致することを確かめ、続いて各通過を
+/// 1 回ずつ期限超過にして、その名前の確認点で最初に中断することを確かめる。
+fn assert_reading_sites_fire(
+    label: &str,
+    expect_footprint: bool,
+    expected: &[&str],
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+) {
+    let (storage, _g) = tmp_storage(label);
+    fixture(&storage);
+    let calibrate = {
+        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+        let txn = storage.begin_write_txn().expect("begin");
+        let _ = take_site_log();
+        let base = clock_reads();
+        run(&txn).expect("calibration run");
+        // 成功した文は足跡に DDL を積む（観測手段が生きていることの確認。中断時の「何も積まない」の対照）。
+        let recorded = crate::storage::commit_log::ddl_tables_for_test(&txn)
+            .expect("the write txn has a commit-log frame");
+        assert_eq!(recorded.is_empty(), !expect_footprint, "{recorded:?}");
+        (base, take_site_log())
+    };
+    let (base, log) = calibrate;
+    let reading: Vec<(&str, u64)> = log
+        .iter()
+        .filter(|(_, before, after, _)| after > before)
+        .map(|(name, before, _, _)| (*name, *before - base))
+        .collect();
+    let names: Vec<&str> = reading.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, expected, "reading passes: {log:?}");
+    for (site, left) in reading {
+        let _d = DeadlineScope::install(StatementDeadline::after(std::time::Instant::now(), HOUR));
+        let txn = storage.begin_write_txn().expect("begin");
+        let _ = take_site_log();
+        let _j = schedule_clock_jump(left, HOUR * 2);
+        let err = run(&txn).expect_err("the targeted check fires");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+        let fired: Vec<&str> = take_site_log()
+            .iter()
+            .filter(|r| r.3)
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(fired.first().copied(), Some(site), "{fired:?}");
+        // 中断した文は、確認点が `note_ddl` より前にあるため、足跡（DDL の記録）を何も残していない。
+        assert_eq!(
+            crate::storage::commit_log::ddl_tables_for_test(&txn),
+            Some(Vec::new()),
+            "{site}"
+        );
+        // txn は破棄する（commit しない）。何も確定していない。
+        drop(txn);
+        let schema = storage.get_table_schema("t").expect("t is untouched");
+        assert_eq!(schema.columns.len(), 2);
+        assert!(storage.get_table_schema("t2").is_err());
+    }
+}
+
+#[test]
+fn rename_table_checkpoints_each_fire_and_leave_nothing() {
+    assert_reading_sites_fire(
+        "rename-sites",
+        true,
+        &[
+            "rename_views",
+            // 即時確認（`check_now_at`）が先に時計を読むと、直後の間引き付きの確認は時計を読まない（間引きの周期が進む）。
+            "referencing_fks_decode",
+            "rename_index_defs",
+            "rename_triggers",
+            "rename_policies",
+            "rename_row_security",
+            "rename_acl",
+            "rename_owners",
+            "rename_key_indexes",
+            "rename_key_indexes",
+            "rename_ledgers",
+            "rename_sequences",
+            "ddl_final",
+        ],
+        |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
+    );
+}
+
+#[test]
+fn rename_column_checkpoints_each_fire_and_leave_nothing() {
+    assert_reading_sites_fire(
+        "rename-col-sites",
+        true,
+        &[
+            "referencing_fks_scan",
+            "referencing_fks_decode",
+            "rename_column_acl",
+            "rename_column_sequences",
+            "ddl_final",
+        ],
+        rename_column_entry,
+    );
+}
+
+#[test]
+fn alter_column_type_checkpoints_each_fire_and_leave_nothing() {
+    assert_reading_sites_fire(
+        "alter-type-sites",
+        true,
+        &["alter_type_guards", "ddl_final"],
+        alter_type_entry,
+    );
+}
+
+// --- 最終確認での切断（ClientGone）の検出 ----------------------------------------------------------
+//
+// 最終確認（`check_now_at`）は期限だけでなく poll スタック（切断・キャンセル）も間引きなしで評価する。
+// 期限を張らず、poll が「最後の呼び出し」で `ClientGone` を返す形で、最終確認が切断を検出し、
+// `note_ddl` を記録せずに中断することを固定する（期限だけを見る確認に退行すると、成功を返して落ちる）。
+
+/// `run` を 2 回実行する。1 回目は poll が常に `None` を返して呼び出し回数 `n` を数え、2 回目は `n` 回目
+/// （最後の確認＝最終確認）だけ `ClientGone` を返す。2 回目は `expected_site` の確認点で `Interrupted(ClientGone)`
+/// になり、DDL の足跡（`note_ddl`）が何も積まれていないことを確かめる。
+fn assert_final_check_detects_client_gone(
+    label: &str,
+    expected_site: &str,
+    body_records_ddl: bool,
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+) {
+    assert_final_check_detects_client_gone_with(
+        label,
+        expected_site,
+        body_records_ddl,
+        false,
+        false,
+        run,
+    );
+}
+
+/// [`assert_final_check_detects_client_gone`] の本体。`preexisting` が真なら、文の前に別の表の DDL の記録
+/// （savepoint より前の足跡に当たる）を積んでおき、中断した文がそのフレーム（記録の一覧と水位）を一切変えない
+/// ことを確かめる（中断した文が、取り消せない DDL の記録を中断の前に足したり、以前の記録を外したりしない）。
+fn assert_final_check_detects_client_gone_with(
+    label: &str,
+    expected_site: &str,
+    body_records_ddl: bool,
+    preexisting: bool,
+    target_bumped_before_final: bool,
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+) {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage(label);
+    fixture(&storage);
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let txn = storage.begin_write_txn().expect("begin");
+        if preexisting {
+            crate::storage::commit_log::note_ddl(&txn, "zz_pre");
+        }
+        run(&txn).expect("calibration run");
+        // 本体が自分で DDL を記録する経路は、成功時に足跡が積まれる（観測手段が生きていることの確認）。
+        let recorded =
+            crate::storage::commit_log::ddl_tables_for_test(&txn).expect("commit-log frame");
+        if !preexisting {
+            assert_eq!(
+                !recorded.is_empty(),
+                body_records_ddl,
+                "{label}: {recorded:?}"
+            );
+        }
+        calls.get()
+    };
+    assert!(total >= 1, "{label}: poll was never consulted");
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let txn = storage.begin_write_txn().expect("begin");
+    if preexisting {
+        crate::storage::commit_log::note_ddl(&txn, "zz_pre");
+    }
+    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let generation_before = table_generation_in_txn(&*txn, "t").expect("generation");
+    let _ = take_site_log();
+    let err = run(&txn).expect_err("the final check detects the disconnect");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{label}: {err:?}"
+    );
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|r| r.3)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fired.first().copied(),
+        Some(expected_site),
+        "{label}: {fired:?}"
+    );
+    let expected: Vec<String> = if preexisting {
+        vec!["zz_pre".to_string()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(
+        crate::storage::commit_log::ddl_tables_for_test(&txn),
+        Some(expected),
+        "{label}: the frame is unchanged"
+    );
+    assert_eq!(
+        crate::storage::commit_log::ddl_mark(&txn),
+        mark_before,
+        "{label}: the DDL mark is unchanged"
+    );
+    if target_bumped_before_final {
+        // 対象表の世代更新（redb への書き込み）は最終確認より前に済んでいる。最終確認の後に世代の書き込みが
+        // 残っていると、その区間の期限切れ・切断を見逃すため、中断した時点で世代が進んでいることで順序を固定する。
+        assert_eq!(
+            table_generation_in_txn(&*txn, "t").expect("generation"),
+            generation_before + 1,
+            "{label}: the target generation is bumped before the final check"
+        );
+    }
+}
+
+/// 中断した改名・列改名は、文の前から在る DDL の記録（savepoint より前の足跡）を含め、commit_log のフレームを
+/// 一切変えない（中断してから `rollback_ddl_to` で戻す設計ではなく、取り消せない記録を最終確認の後まで積まない
+/// 構造で保証する）。
+#[test]
+fn interrupted_rename_leaves_a_preexisting_frame_untouched() {
+    assert_final_check_detects_client_gone_with(
+        "pre-rename",
+        "ddl_final",
+        true,
+        true,
+        false,
+        |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
+    );
+    assert_final_check_detects_client_gone_with(
+        "pre-rename-col",
+        "ddl_final",
+        true,
+        true,
+        true,
+        rename_column_entry,
+    );
+}
+
+/// 列改名・型変更の対象表の世代更新は、本体の最終確認より前に済んでいる（最終確認の後に redb への世代の書き込みを
+/// 残さない。残すと、その区間の期限切れ・切断を見逃して成功を返す）。最終確認で中断した時点で世代が進んでいる。
+/// 修正前（世代更新が合流点＝最終確認の後）は、中断した時点で世代が進んでおらず落ちる。
+#[test]
+fn target_generation_is_bumped_before_the_final_check() {
+    assert_final_check_detects_client_gone_with(
+        "gen-rename-col",
+        "ddl_final",
+        true,
+        false,
+        true,
+        rename_column_entry,
+    );
+    assert_final_check_detects_client_gone_with(
+        "gen-type",
+        "ddl_final",
+        true,
+        false,
+        true,
+        alter_type_entry,
+    );
+}
+
+#[test]
+fn final_checks_detect_client_gone_before_recording_ddl() {
+    // 表改名・列改名・型変更は、共有本体が最終確認を持たず、入口（合流点）が `ddl_final` を 1 回だけ置く。
+    assert_final_check_detects_client_gone("gone-rename", "ddl_final", true, |txn| {
+        Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog)
+    });
+    assert_final_check_detects_client_gone(
+        "gone-rename-col",
+        "ddl_final",
+        true,
+        rename_column_entry,
+    );
+    assert_final_check_detects_client_gone("gone-type", "ddl_final", true, alter_type_entry);
+    // 共有 Tx の合流点（`ddl_final`）。本体は何も変えず、変更ありとして返し、記録の直前の確認だけを通す。
+    assert_final_check_detects_client_gone("gone-shared", "ddl_final", true, |txn| {
+        Storage::alter_table_in_shared_txn(txn, "t", |_| Ok(((), true, Vec::new())))
+            .map(|_| ())
+            .map_err(into_catalog)
+    });
+}
+
+// --- 共有本体ごとの「最後の確認点は最後の書き込みの後」の固定 ------------------------------------------
+//
+// 共有本体（`rename_table_key_in_txn`・列改名・型変更・SET SCHEMA の本体）は最終確認も DDL 印の記録も持たず、
+// 入口が最後の書き込みの後に `ddl_final` を 1 回だけ置く。次の 2 点を入口ごとに固定する。
+//  (1) 成功した文の確認点の通過列は、`ddl_final` がちょうど 1 回で、かつ最後である。
+//  (2) 切断を `ddl_final`（最後の確認）で検出して中断した時点で、txn 内の redb にはその文の書き込みがすべて
+//      済んでいる（最後の書き込みが確認より後ろに残っていない）。フレームは文の前のままである。
+
+/// `run` を 2 回実行する。1 回目で `ddl_final` が最後の 1 回であることを確かめ、2 回目は最後の確認で
+/// `ClientGone` を返して中断させ、`applied` が真（書き込みが済んでいる）かつフレームが未変更であることを確かめる。
+fn assert_last_check_is_final_after_all_writes(
+    label: &str,
+    setup: impl Fn(&Storage),
+    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+    applied: impl Fn(&redb::WriteTransaction) -> bool,
+) {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage(label);
+    setup(&storage);
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let txn = storage.begin_write_txn().expect("begin");
+        let _ = take_site_log();
+        run(&txn).expect("calibration run");
+        let log: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+        assert_eq!(
+            log.iter().filter(|n| **n == "ddl_final").count(),
+            1,
+            "{label}: exactly one final check: {log:?}"
+        );
+        assert_eq!(log.last().copied(), Some("ddl_final"), "{label}: {log:?}");
+        assert!(applied(&txn), "{label}: the statement applied on success");
+        calls.get()
+    };
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let txn = storage.begin_write_txn().expect("begin");
+    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let _ = take_site_log();
+    let err = run(&txn).expect_err("the final check detects the disconnect");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{label}: {err:?}"
+    );
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|r| r.3)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fired.first().copied(),
+        Some("ddl_final"),
+        "{label}: {fired:?}"
+    );
+    assert!(
+        applied(&txn),
+        "{label}: every write precedes the final check"
+    );
+    assert_eq!(
+        crate::storage::commit_log::ddl_tables_for_test(&txn),
+        Some(Vec::new()),
+        "{label}: the frame is unchanged"
+    );
+    assert_eq!(crate::storage::commit_log::ddl_mark(&txn), mark_before);
+}
+
+#[test]
+fn last_check_is_after_the_last_write_for_rename_and_column_bodies() {
+    assert_last_check_is_final_after_all_writes(
+        "last-rename",
+        fixture,
+        |txn| Storage::alter_table_rename_in_txn(txn, "t", "t2").map_err(into_catalog),
+        |txn| {
+            table_exists_in_txn(txn, "t2").expect("exists")
+                && !table_exists_in_txn(txn, "t").expect("exists")
+        },
+    );
+    assert_last_check_is_final_after_all_writes(
+        "last-rename-col",
+        fixture,
+        rename_column_entry,
+        |txn| {
+            get_table_schema_in_txn_impl(txn, "t", false)
+                .is_ok_and(|s| s.columns.iter().any(|c| c.name == "e"))
+        },
+    );
+    assert_last_check_is_final_after_all_writes("last-type", fixture, alter_type_entry, |txn| {
+        get_table_schema_in_txn_impl(txn, "t", false).is_ok_and(|s| {
+            s.columns
+                .iter()
+                .any(|c| c.name == "d" && c.ty == ColumnType::BigInt)
+        })
+    });
+}
+
+/// SET SCHEMA 用の fixture。`alice` の SCHEMA `a1`・`a2`、`a1` 配下の表 `t`（SERIAL 列 `n`・`name`・JSONB 列 `j`）と
+/// その btree 索引 `i`・GIN 索引 `g`・所有 SEQUENCE。索引・GIN・SEQUENCE・`DEFAULT nextval` が揃っていないと、
+/// 共通本体の後に続く書き込みが走らず、最終確認の位置を固定できない。
+fn set_schema_key(s: &Storage, schema: &str, name: &str) -> String {
+    crate::catalog::namespace::RelationKey::InSchema {
+        schema_id: s.schema_id("alice", schema).expect("id").expect("exists"),
+        name: name.to_string(),
+    }
+    .encode()
+}
+
+fn set_schema_setup(s: &Storage) {
+    for name in ["a1", "a2"] {
+        s.create_schema("alice", name, false).expect("schema");
+    }
+    let table = TableSchema::new(
+        set_schema_key(s, "a1", "t"),
+        vec![
+            ColumnDef::new("n", ColumnType::BigInt, false),
+            ColumnDef::new("name", ColumnType::Text, true),
+            ColumnDef::new("j", ColumnType::Jsonb, true),
+        ],
+    );
+    let serials = [crate::catalog::sequence::ImplicitSequence {
+        column: "n".to_string(),
+        params: crate::catalog::sequence::SequenceParams {
+            increment: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            start: 1,
+            cycle: false,
+        },
+        identity: None,
+    }];
+    s.create_table_with_implicit_sequences(&table, &serials)
+        .expect("table with serial");
+    // 別表 `o`（自分の SERIAL 列だけを持つ）。SET SCHEMA の依存確認は他表の `DEFAULT nextval` を 1 表ずつ照合するため、
+    // 他表が 1 つ以上あって初めて `sequence_move_scan_3` を通る。`t` の SEQUENCE は参照しないので移動は拒否されない。
+    let other = TableSchema::new(
+        set_schema_key(s, "a2", "o"),
+        vec![ColumnDef::new("m", ColumnType::BigInt, false)],
+    );
+    let other_serials = [crate::catalog::sequence::ImplicitSequence {
+        column: "m".to_string(),
+        params: serials[0].params,
+        identity: None,
+    }];
+    s.create_table_with_implicit_sequences(&other, &other_serials)
+        .expect("other table with serial");
+    s.create_index(&IndexDef::new(
+        set_schema_key(s, "a1", "i"),
+        set_schema_key(s, "a1", "t"),
+        IndexKind::Scalar,
+        vec!["name".to_string()],
+    ))
+    .expect("btree index");
+    s.create_index(&IndexDef::new(
+        set_schema_key(s, "a1", "g"),
+        set_schema_key(s, "a1", "t"),
+        IndexKind::Gin(GinOpClass::JsonbOps),
+        vec!["j".to_string()],
+    ))
+    .expect("gin index");
+}
+
+/// SET SCHEMA の本体は、表のキー付け替えの後に、索引宣言・GIN の物理テーブル・所有 SEQUENCE・`DEFAULT nextval`
+/// の参照名を移す。最終確認はそのすべての後ろにある（共通本体の確認の後に書き込みが続く構造を作らない）。
+/// 索引・GIN・SEQUENCE・DEFAULT を持つ表で、それぞれが移った後に `ddl_final` が最後に通ることを固定する。
+#[test]
+fn last_check_is_after_the_last_write_for_set_schema() {
+    let (probe, _pg) = tmp_storage("last-set-schema-probe");
+    set_schema_setup(&probe);
+    let (a1t, a2t) = (
+        set_schema_key(&probe, "a1", "t"),
+        set_schema_key(&probe, "a2", "t"),
+    );
+    let (a2i, a2g) = (
+        set_schema_key(&probe, "a2", "i"),
+        set_schema_key(&probe, "a2", "g"),
+    );
+    let a2_seq = set_schema_key(&probe, "a2", "t_n_seq");
+    let run = |txn: &redb::WriteTransaction| {
+        Storage::alter_table_set_schema_in_txn(txn, "alice", &a1t, &a2t).map_err(into_catalog)
+    };
+    let applied = |txn: &redb::WriteTransaction| {
+        let gin_moved = {
+            use redb::TableHandle;
+            let target = user_gin_table_name(&a2g);
+            txn.list_tables().expect("list").any(|h| h.name() == target)
+        };
+        let default_moved = get_table_schema_in_txn_impl(txn, &a2t, false).is_ok_and(|s| {
+            s.columns.iter().any(|c| {
+                matches!(&c.default_expr, Some(ColumnDefault::Sequence(name)) if *name == a2_seq)
+            })
+        });
+        table_exists_in_txn(txn, &a2t).expect("exists")
+            && relation_name_exists_in_txn(txn, &a2i).expect("exists")
+            && gin_moved
+            && sequence::sequence_exists_in_txn(txn, &a2_seq).expect("exists")
+            && default_moved
+    };
+    assert_last_check_is_final_after_all_writes("last-set-schema", set_schema_setup, run, applied);
+}
+
+/// SET SCHEMA の走査・付け替えのループ（全テナントの SCHEMA 定義・索引カタログ・カタログ全体・移す索引・
+/// 所有 SEQUENCE）が、それぞれ名前付きの確認点で中断でき、中断した文は何も変えない（Tx 内の本体を捨てると
+/// 元の SCHEMA に表が残る）。確認点を消す・名前を変えると集合が変わって落ちる。
+#[test]
+fn set_schema_stride_sites_each_fire_and_leave_nothing() {
+    use crate::interrupt::install_fire_at_nth_check;
+    let (storage, _g) = tmp_storage("set-schema-stride");
+    set_schema_setup(&storage);
+    // GIN の物理表が未作成の状態にする（改名元が無い場合の、移動先の孤児確認 `table_listing_move` を通す）。
+    {
+        let wt = storage.db().begin_write().expect("begin");
+        wt.delete_table(user_gin_table_def(&user_gin_table_name(&set_schema_key(
+            &storage, "a1", "g",
+        ))))
+        .expect("drop physical gin table");
+        wt.commit().expect("commit");
+    }
+    let (a1t, a2t) = (
+        set_schema_key(&storage, "a1", "t"),
+        set_schema_key(&storage, "a2", "t"),
+    );
+    let mut fired_names = std::collections::BTreeSet::new();
+    let mut completed = false;
+    for n in 0..2000u32 {
+        let txn = storage.begin_write_txn().expect("begin");
+        let _ = take_site_log();
+        let g = install_fire_at_nth_check(n);
+        let r = Storage::alter_table_set_schema_in_txn(&txn, "alice", &a1t, &a2t);
+        drop(g);
+        let log = take_site_log();
+        match r {
+            Ok(()) => {
+                completed = true;
+                break;
+            }
+            Err(AlterCheckError::Catalog(CatalogError::Interrupted(_))) => {
+                if let Some(rec) = log.iter().find(|rec| rec.3) {
+                    fired_names.insert(rec.0);
+                }
+            }
+            Err(e) => panic!("probe n={n}: {e:?}"),
+        }
+        drop(txn);
+        assert!(storage.get_table_schema(&a1t).is_ok(), "n={n}: moved");
+        assert!(storage.get_table_schema(&a2t).is_err(), "n={n}: moved");
+    }
+    assert!(
+        completed,
+        "the statement never completed within 2000 checks"
+    );
+    let expected: std::collections::BTreeSet<&str> = [
+        "catalog_scan_18",
+        "catalog_scan_28",
+        "catalog_scan_6",
+        "ddl_final",
+        "owner_sweep_1",
+        "owner_sweep_3",
+        "policy_sweep_1",
+        "policy_sweep_3",
+        "referencing_fks_decode",
+        "referencing_fks_scan",
+        "rename_acl",
+        "rename_index_defs",
+        "rename_key_indexes",
+        "rename_ledgers",
+        "rename_owners",
+        "rename_policies",
+        "rename_row_security",
+        "rename_sequences",
+        "rename_triggers",
+        "rename_views",
+        "row_security_sweep_1",
+        "row_security_sweep_3",
+        "schema_alive_scan_1",
+        "sequence_move_apply_1",
+        "sequence_move_collect_1",
+        "sequence_move_scan_1",
+        "sequence_move_scan_2",
+        "sequence_move_scan_3",
+        "sequence_owner_scan_1",
+        "sequence_owner_scan_2",
+        "set_schema_move_1",
+        "set_schema_scan_1",
+        "set_schema_scan_2",
+        "table_listing_job",
+        "table_listing_ledger",
+        "table_listing_move",
+        "table_listing_revision",
+        "table_listing_rowid",
+        "trigger_sweep_1",
+        "trigger_sweep_3",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(fired_names, expected, "got: {fired_names:?}");
+}
+
+/// `ALTER TYPE ... ADD VALUE` は、依存表すべての世代更新を終えてから、最終確認 `ddl_final` を 1 回だけ置き、
+/// 依存表の DDL 印を一括で適用する（表ごとに「世代更新 → 確認 → 記録」を繰り返さない。Issue #3552）。
+/// 最終確認が最後の通過で、そこで切断を検出すると、型の定義は変わらない（txn を破棄する）。
+#[test]
+fn enum_add_value_has_one_final_check_after_all_dependent_bumps() {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage("enum-add-value");
+    storage
+        .create_enum_type("mood", vec!["a".to_string()])
+        .expect("type");
+    let ty = storage.get_enum_type("mood").expect("get");
+    for name in ["e1", "e2", "e3"] {
+        storage
+            .create_table(&TableSchema::new(
+                name,
+                vec![ColumnDef::new("m", ColumnType::Enum(ty.clone()), true)],
+            ))
+            .expect("table");
+    }
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let _ = take_site_log();
+        storage
+            .alter_enum_type_add_value("mood", "b".to_string())
+            .expect("calibration run");
+        let log: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+        assert_eq!(
+            log.iter().filter(|n| **n == "ddl_final").count(),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(log.last().copied(), Some("ddl_final"), "{log:?}");
+        assert!(log.contains(&"enum_add_value_bump"), "{log:?}");
+        assert!(log.contains(&"enum_dependents_scan"), "{log:?}");
+        calls.get()
+    };
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let err = storage
+        .alter_enum_type_add_value("mood", "c".to_string())
+        .expect_err("the final check detects the disconnect");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{err:?}"
+    );
+    let labels = storage.get_enum_type("mood").expect("get").labels.clone();
+    assert_eq!(labels, vec!["a".to_string(), "b".to_string()]);
+}
+
+/// 共有 Tx の型解決（`get_enum_type_in_shared_txn`。`ALTER COLUMN TYPE` の目標型の解決も通る）の物理表の
+/// 存在確認は、列挙の反復ごとに `table_listing_enum` の確認点を通り、中断なら `Interrupted` を返す。
+#[test]
+fn enum_type_resolution_listing_fires_its_named_site() {
+    use crate::interrupt::install_fire_at_nth_check;
+    let (storage, _g) = tmp_storage("enum-listing");
+    // 物理表が 1 つも無いと列挙の反復が 0 回で確認点を通らないため、先に型を 1 つ作って内部表を存在させる。
+    storage
+        .create_enum_type("other", vec!["a".to_string()])
+        .expect("type");
+    let txn = storage.begin_write_txn().expect("begin");
+    let exists = std::cell::Cell::new(None);
+    let _ = take_site_log();
+    let g = install_fire_at_nth_check(0);
+    let r = Storage::get_enum_type_in_shared_txn(&txn, &exists, "mood");
+    drop(g);
+    assert!(matches!(r, Err(CatalogError::Interrupted(_))), "{r:?}");
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|x| x.3)
+        .map(|x| x.0)
+        .collect();
+    assert_eq!(fired.first().copied(), Some("table_listing_enum"));
+}
+
+/// FK 逆引きの候補のデコードループ（`referencing_fks_decode`）は、期限だけでなく切断（poll スタック）も評価する。
+/// 期限を張らず、poll が最後の呼び出しで `ClientGone` を返す形で、そのループの確認点で中断することを固定する
+/// （期限しか見ない確認では poll が一度も呼ばれず、中断しない）。
+#[test]
+fn referencing_fks_decode_loop_detects_client_gone() {
+    use crate::interrupt::{InterruptReason, InterruptScope};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (storage, _g) = tmp_storage("fks-decode-gone");
+    fixture(&storage);
+    let calls = Rc::new(Cell::new(0u32));
+    let total = {
+        let c = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            c.set(c.get() + 1);
+            None
+        }));
+        let txn = storage.begin_write_txn().expect("begin");
+        let found = referencing_foreign_keys_with(&txn, "t", true).expect("calibration run");
+        assert_eq!(found.len(), 1);
+        calls.get()
+    };
+    let seen = Rc::new(Cell::new(0u32));
+    let c = Rc::clone(&seen);
+    let _scope = InterruptScope::install(Box::new(move || {
+        c.set(c.get() + 1);
+        (c.get() == total).then_some(InterruptReason::ClientGone)
+    }));
+    let txn = storage.begin_write_txn().expect("begin");
+    let _ = take_site_log();
+    let err =
+        referencing_foreign_keys_with(&txn, "t", true).expect_err("the decode loop detects it");
+    assert!(
+        matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
+        "{err:?}"
+    );
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|r| r.3)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fired.first().copied(),
+        Some("referencing_fks_decode"),
+        "{fired:?}"
+    );
+}
+
+// --- 間引き付きの確認点（長い走査ループ）の固定 --------------------------------------------------
+//
+// 間引き付きの確認はスコープ内で間引きカウンタを共有し、データの少ない fixture では最初の通過しか時計を
+// 読まない。そこで「n 回目の `check_reason` で発火する」テスト用プローブ（時計に依存せず、期限は 1 日先に
+// 置くため即時の確認点は巻き込まない）で、確認回数 0..N を 1 つずつ発火させ、最初に発火した名前付き確認点の
+// 集合が期待と一致することを確かめる。確認点を消す・名前を変えると、集合が変わって落ちる。
+
+mod stride_sites {
+    use crate::core::EngineCore;
+    use crate::interrupt::{install_fire_at_nth_check, take_site_log};
+    use crate::kernel::CpuScalarProvider;
+    use crate::policy::PolicyContext;
+    use crate::sql::allowlist::SqlSurfaceError;
+    use crate::sql::mode::SessionState;
+    use crate::sql::transaction::TransactionStatus;
+    use crate::storage::{Storage, Visibility};
+    use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+    use std::collections::BTreeSet;
+
+    fn ctx() -> PolicyContext {
+        PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
+            .expect("valid tenant")
+    }
+
+    fn operator() -> SessionState {
+        let mut s = SessionState::default();
+        s.bind_role_ids(1, 1);
+        s.allow_ddl();
+        s
+    }
+
+    fn setup(label: &str) -> (EngineCore, CleanupGuard) {
+        let path = unique_db_path(label);
+        let guard = CleanupGuard(path.clone());
+        let core = EngineCore::from_storage(
+            Storage::open(&path).expect("open storage"),
+            Box::new(CpuScalarProvider),
+        );
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE ROLE alice");
+        run("CREATE ROLE bob");
+        // 所有者・SEQUENCE の所有者・UNIQUE・主キーを持つ親表。
+        run("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT UNIQUE, n SERIAL)");
+        run("INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-1'");
+        // 子表の FK（親表のキー索引の登録・子表の付け替え）。
+        run("CREATE TABLE c (id BIGINT PRIMARY KEY, p BIGINT, FOREIGN KEY (p) REFERENCES t (id))");
+        run("INSERT INTO c (id, p) VALUES (1, 1) USING OPERATION_ID 'op-c1'");
+        run("CREATE INDEX t_body_idx ON t (body)");
+        run("CREATE VIEW v AS SELECT id, body FROM t");
+        run("GRANT SELECT ON t TO bob");
+        run("ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY p ON t FOR SELECT USING (id > 0)");
+        // 型変更用（ビューが列を使うと型変更は拒否されるため、ビューの無い別表に置く）。
+        run("CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT UNIQUE, p BIGINT, FOREIGN KEY (p) REFERENCES t (id))");
+        run("INSERT INTO u (id, body, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-u1'");
+        // FK を持つ表と、その検査で登録される親・子のキー索引（DROP CONSTRAINT の刈り込み対象）。
+        run("CREATE TABLE x (id BIGINT PRIMARY KEY, q BIGINT, CONSTRAINT x_fk FOREIGN KEY (q) REFERENCES u (id))");
+        run("INSERT INTO x (id, q) VALUES (1, 1) USING OPERATION_ID 'op-x1'");
+        run("CREATE TABLE np (k BIGINT, b TEXT)");
+        // 評価後射影形ビュー（集計）。別表を読むため、`t` の改名・列改名では拒否されず、依存検査の区間を通る。
+        run("CREATE VIEW vb AS SELECT count(*) FROM np");
+        run("INSERT INTO np (k, b) VALUES (1, 'a') USING OPERATION_ID 'op-np1'");
+        run("ALTER TABLE u ADD CONSTRAINT u_ck CHECK (id > 0)");
+        // NOT NULL の非主キー列を FK の親にした表（`DROP NOT NULL` の参照元 FK 照合ループを通す）。
+        run("CREATE TABLE r (id BIGINT PRIMARY KEY, k BIGINT NOT NULL UNIQUE)");
+        run("CREATE TABLE rc (id BIGINT PRIMARY KEY, k BIGINT, FOREIGN KEY (k) REFERENCES r (k))");
+        run("CREATE TABLE w (id BIGINT PRIMARY KEY, b TEXT, p BIGINT)");
+        run("INSERT INTO w (id, b, p) VALUES (1, 'a', 1) USING OPERATION_ID 'op-w1'");
+        run("ALTER TABLE u ENABLE ROW LEVEL SECURITY");
+        run("CREATE POLICY pu ON u FOR SELECT USING (id > 0)");
+        (core, guard)
+    }
+
+    /// `sql` を Tx 内で実行し（最後は ROLLBACK）、プローブの発火位置 n を 0 から 1 つずつ進めて、最初に
+    /// 発火した名前付き確認点の集合を返す。文が最後まで成功した n（確認回数を超えた）で打ち切る。
+    /// 発火した実行は Tx が `Failed` になり、ROLLBACK で何も残らない。
+    fn first_fired_sites(core: &EngineCore, sql: &str) -> BTreeSet<&'static str> {
+        let mut session = operator();
+        let mut fired_names = BTreeSet::new();
+        for n in 0..5000u32 {
+            let mut txn = core.new_session_transaction();
+            core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "BEGIN")
+                .expect("begin");
+            let _ = take_site_log();
+            let g = install_fire_at_nth_check(n);
+            let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+            drop(g);
+            let log = take_site_log();
+            let completed = match r {
+                Ok(_) => true,
+                Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                    assert_eq!(txn.status(), TransactionStatus::Failed, "n={n}");
+                    if let Some(rec) = log.iter().find(|rec| rec.3) {
+                        fired_names.insert(rec.0);
+                    }
+                    false
+                }
+                Err(e) => panic!("{sql}: probe n={n}: {e:?}"),
+            };
+            core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                .expect("rollback");
+            if completed {
+                return fired_names;
+            }
+        }
+        panic!("{sql}: the statement never completed within 5000 checks");
+    }
+
+    fn set(names: &[&'static str]) -> BTreeSet<&'static str> {
+        names.iter().copied().collect()
+    }
+
+    /// 各文について、間引き付きの確認点（`check_reason_at`）が 1 つずつ発火し、文が失敗しても何も残らない。
+    /// 期待は到達する名前付き確認点の全集合。確認点を消す・名前を変えると集合が変わって落ちる。
+    /// 掃除対象が無いと走らない確認点（改名先の孤児行の掃除ループなど）は、この fixture では通過しない。
+    #[test]
+    fn stride_sites_each_fire_for_rename_and_type_change() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "ALTER TABLE t RENAME TO t2",
+                &[
+                    "acl_sweep_1",
+                    "acl_sweep_3",
+                    "catalog_scan_1",
+                    "catalog_scan_18",
+                    "catalog_scan_2",
+                    "catalog_scan_6",
+                    "ddl_final",
+                    "key_index_scan_1",
+                    "key_index_scan_2",
+                    "key_index_scan_5",
+                    "ledger_scan_1",
+                    "ledger_scan_2",
+                    "ledger_scan_3",
+                    "ledger_scan_4",
+                    "ledger_write_3",
+                    "ledger_write_4",
+                    "owner_sweep_1",
+                    "owner_sweep_3",
+                    "owner_sweep_4",
+                    "policy_sweep_1",
+                    "policy_sweep_3",
+                    "policy_sweep_4",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_acl",
+                    "rename_children",
+                    "rename_index_defs",
+                    "rename_key_indexes",
+                    "rename_ledgers",
+                    "rename_owners",
+                    "rename_policies",
+                    "rename_row_security",
+                    "rename_sequences",
+                    "rename_triggers",
+                    "rename_views",
+                    "row_security_sweep_1",
+                    "row_security_sweep_3",
+                    "row_security_sweep_4",
+                    "rowid_scan_1",
+                    "rowid_scan_3",
+                    "rowid_scan_4",
+                    "sequence_owner_scan_1",
+                    "sequence_owner_scan_2",
+                    "table_listing_job",
+                    "table_listing_ledger",
+                    "table_listing_revision",
+                    "table_listing_rowid",
+                    "trigger_sweep_1",
+                    "trigger_sweep_3",
+                ],
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN body TO body2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_16",
+                    "catalog_scan_17",
+                    "catalog_scan_19",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
+                    "catalog_scan_3",
+                    "catalog_scan_4",
+                    "catalog_scan_5",
+                    "catalog_scan_7",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "key_index_scan_8",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_column_acl",
+                    "rename_column_children",
+                    "rename_column_sequences",
+                    "sequence_owner_scan_1",
+                ],
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN n TO n2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_16",
+                    "catalog_scan_17",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
+                    "catalog_scan_3",
+                    "catalog_scan_4",
+                    "catalog_scan_7",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "key_index_scan_8",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_column_acl",
+                    "rename_column_children",
+                    "rename_column_sequences",
+                    "sequence_owner_scan_1",
+                    "sequence_owner_scan_2",
+                ],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN body TYPE CHAR(3)",
+                &[
+                    "alter_type_guards",
+                    "catalog_scan_8",
+                    "column_rewrite_scan_2",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "key_index_scan_8",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "revalidate_fk_children",
+                    "table_listing_enum",
+                ],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN body TYPE VARCHAR(20) USING body::varchar",
+                &[
+                    "alter_type_guards",
+                    "catalog_scan_10",
+                    "catalog_scan_11",
+                    "catalog_scan_12",
+                    "catalog_scan_13",
+                    "catalog_scan_15",
+                    "catalog_scan_21",
+                    "catalog_scan_22",
+                    "catalog_scan_23",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
+                    "catalog_scan_8",
+                    "column_rewrite_scan_1",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "key_index_scan_8",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "revalidate_fk_children",
+                    "table_listing_enum",
+                ],
+            ),
+            (
+                "ALTER TABLE u ALTER COLUMN p TYPE BIGINT USING p + 0",
+                &[
+                    "alter_type_guards",
+                    "catalog_scan_10",
+                    "catalog_scan_11",
+                    "catalog_scan_12",
+                    "catalog_scan_13",
+                    "catalog_scan_15",
+                    "catalog_scan_21",
+                    "catalog_scan_22",
+                    "catalog_scan_23",
+                    "catalog_scan_24",
+                    "catalog_scan_25",
+                    "catalog_scan_8",
+                    "column_rewrite_scan_1",
+                    "constraint_scan_3",
+                    "constraint_scan_5",
+                    "constraint_scan_6",
+                    "ddl_final",
+                    "fk_verify_final",
+                    "key_index_scan_4",
+                    "key_index_scan_5",
+                    "key_index_scan_8",
+                    "policy_sweep_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "revalidate_fk_children",
+                    "revalidate_fk_verify",
+                    "table_listing_key_index",
+                ],
+            ),
+            (
+                // 行ストアが未作成の表の改名は、改名先の孤児を物理表の一覧で確認する（`table_listing_rename`）。
+                "ALTER TABLE rc RENAME TO rc2",
+                &[
+                    "acl_sweep_1",
+                    "catalog_scan_1",
+                    "catalog_scan_6",
+                    "ddl_final",
+                    "key_index_scan_5",
+                    "ledger_scan_1",
+                    "ledger_scan_2",
+                    "ledger_scan_3",
+                    "ledger_scan_4",
+                    "owner_sweep_1",
+                    "owner_sweep_3",
+                    "owner_sweep_4",
+                    "policy_sweep_1",
+                    "policy_sweep_3",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "rename_acl",
+                    "rename_index_defs",
+                    "rename_key_indexes",
+                    "rename_ledgers",
+                    "rename_owners",
+                    "rename_policies",
+                    "rename_row_security",
+                    "rename_sequences",
+                    "rename_triggers",
+                    "rename_views",
+                    "row_security_sweep_1",
+                    "row_security_sweep_3",
+                    "rowid_scan_1",
+                    "rowid_scan_3",
+                    "sequence_owner_scan_1",
+                    "table_listing_job",
+                    "table_listing_ledger",
+                    "table_listing_rename",
+                    "table_listing_revision",
+                    "table_listing_rowid",
+                    "trigger_sweep_1",
+                    "trigger_sweep_3",
+                ],
+            ),
+            (
+                "ALTER TABLE r ALTER COLUMN k DROP NOT NULL",
+                &[
+                    "alter_fk_children",
+                    "ddl_final",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                ],
+            ),
+            (
+                "ALTER TABLE x DROP CONSTRAINT x_fk",
+                &[
+                    "ddl_final",
+                    "key_index_scan_10",
+                    "key_index_scan_5",
+                    "key_index_scan_6",
+                    "key_index_scan_9",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                ],
+            ),
+            (
+                "ALTER TABLE t DROP CONSTRAINT t_body_key",
+                &[
+                    "catalog_scan_26",
+                    "ddl_final",
+                    "key_index_scan_10",
+                    "key_index_scan_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "required_index_names_scan",
+                ],
+            ),
+            (
+                "ALTER TABLE u ADD CONSTRAINT ck CHECK (id > 0)",
+                &["ddl_final", "constraint_scan_1"],
+            ),
+            (
+                "ALTER TABLE w ADD FOREIGN KEY (b) REFERENCES t (body)",
+                &[
+                    "catalog_scan_9",
+                    "constraint_scan_3",
+                    "constraint_scan_4",
+                    "constraint_scan_5",
+                    "constraint_scan_6",
+                    "ddl_final",
+                    "fk_verify_final",
+                    "key_index_scan_10",
+                    "key_index_scan_3",
+                    "key_index_scan_5",
+                    "referencing_fks_decode",
+                    "referencing_fks_scan",
+                    "required_index_names_scan",
+                ],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (sql, expected) in cases {
+            let (core, _g) = setup("stride-sites");
+            let got = first_fired_sites(&core, sql);
+            if got != set(expected) {
+                mismatches.push(format!("{sql}\n  got: {got:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// 共有 write txn の `ALTER TABLE` は全経路が `alter_table_in_shared_txn` に合流し、`note_ddl` の直前の
+    /// 最終確認（`ddl_final`）が、期限と切断を間引きなしで評価する。制約の追加・削除・列追加を含む
+    /// 各形で、その確認点が発火することを固定する（個別の経路に確認点を足し忘れても、合流点が受け止める）。
+    #[test]
+    fn shared_alter_final_check_fires_for_every_constraint_path() {
+        for sql in [
+            "ALTER TABLE u ADD CONSTRAINT u_p_u UNIQUE (p)",
+            "ALTER TABLE np ADD PRIMARY KEY (k)",
+            "ALTER TABLE u ADD CONSTRAINT u_ck2 CHECK (id > 0)",
+            "ALTER TABLE u DROP CONSTRAINT u_ck",
+            "ALTER TABLE np ADD COLUMN c TEXT",
+        ] {
+            let (core, _g) = setup("stride-final");
+            let got = first_fired_sites(&core, sql);
+            assert!(got.contains("ddl_final"), "{sql}: {got:?}");
+        }
+    }
+}

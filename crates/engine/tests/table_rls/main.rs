@@ -77,6 +77,7 @@ mod rls_safety_net;
 mod rls_security;
 mod row_codec;
 mod row_id_tenant_scope;
+mod sql3552_txn_matview_interplay;
 mod sql39_alter_set_role;
 mod sql39_role_ddl;
 mod sql39_role_login;

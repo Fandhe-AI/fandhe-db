@@ -47,6 +47,7 @@ pub(crate) mod rowid;
 pub mod snapshot;
 mod stale_temp;
 pub(crate) mod table_image;
+pub(crate) mod table_listing;
 mod work_dir;
 pub(crate) mod writer_gate;
 
