@@ -1,7 +1,7 @@
 //! 明示 Tx 内の `ALTER TABLE`（改名・型変更・制約削除。Issue #3552）と `CREATE MATERIALIZED VIEW`
 //! （Issue #3555）の組み合わせ（SQL-80・TABLE-42・TABLE-38 のポインタ）の結合テスト。fail-closed を固定する:
 //! - 改名・型変更・制約削除の後の `CREATE MATERIALIZED VIEW` は、同じ Tx の後続文の拒否（古い判定で読まない）として
-//!   `0A000` になる（受け皿 #3549）。
+//!   `0A000` になる（受け皿 #3533）。
 //! - `CREATE MATERIALIZED VIEW` の後に同じ Tx で、そのマテビューの基底表を改名・型変更するのは、マテビューが
 //!   基底表を参照している間は依存オブジェクトとして拒否され（応答コードは自動コミットと同じ写像・同じ依存判定）、
 //!   何も変えない。COMMIT 後もマテビューは壊れず元の基底表から読める。
@@ -126,7 +126,7 @@ fn autocommit_code(ddl: &str) -> &'static str {
 
 const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
 
-// tracked: #3549
+// tracked: #3533
 #[test]
 fn create_matview_after_rename_or_alter_type_is_rejected_with_0a000() {
     for ddl in [
@@ -140,7 +140,7 @@ fn create_matview_after_rename_or_alter_type_is_rejected_with_0a000() {
         tx_ok(&core, &mut session, &mut txn, "BEGIN");
         tx_ok(&core, &mut session, &mut txn, ddl);
         let code = tx_code(&core, &mut session, &mut txn, MV);
-        // 改名は古い ACL を読まない契約（#3549）で、型変更は同じ Tx の DDL の後の CREATE として、どちらも固定の `0A000`。
+        // 改名は古い ACL を読まない契約（#3533）で、型変更は同じ Tx の DDL の後の CREATE として、どちらも固定の `0A000`。
         assert_eq!(code, "0A000", "{ddl}");
         assert_eq!(txn.status(), TransactionStatus::Failed);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
