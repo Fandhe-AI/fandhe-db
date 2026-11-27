@@ -735,6 +735,31 @@ fn enum_add_value_has_one_final_check_after_all_dependent_bumps() {
     assert_eq!(labels, vec!["a".to_string(), "b".to_string()]);
 }
 
+/// 共有 Tx の型解決（`get_enum_type_in_shared_txn`。`ALTER COLUMN TYPE` の目標型の解決も通る）の物理表の
+/// 存在確認は、列挙の反復ごとに `table_listing_enum` の確認点を通り、中断なら `Interrupted` を返す。
+#[test]
+fn enum_type_resolution_listing_fires_its_named_site() {
+    use crate::interrupt::install_fire_at_nth_check;
+    let (storage, _g) = tmp_storage("enum-listing");
+    // 物理表が 1 つも無いと列挙の反復が 0 回で確認点を通らないため、先に型を 1 つ作って内部表を存在させる。
+    storage
+        .create_enum_type("other", vec!["a".to_string()])
+        .expect("type");
+    let txn = storage.begin_write_txn().expect("begin");
+    let exists = std::cell::Cell::new(None);
+    let _ = take_site_log();
+    let g = install_fire_at_nth_check(0);
+    let r = Storage::get_enum_type_in_shared_txn(&txn, &exists, "mood");
+    drop(g);
+    assert!(matches!(r, Err(CatalogError::Interrupted(_))), "{r:?}");
+    let fired: Vec<&str> = take_site_log()
+        .iter()
+        .filter(|x| x.3)
+        .map(|x| x.0)
+        .collect();
+    assert_eq!(fired.first().copied(), Some("table_listing_enum"));
+}
+
 /// FK 逆引きの候補のデコードループ（`referencing_fks_decode`）は、期限だけでなく切断（poll スタック）も評価する。
 /// 期限を張らず、poll が最後の呼び出しで `ClientGone` を返す形で、そのループの確認点で中断することを固定する
 /// （期限しか見ない確認では poll が一度も呼ばれず、中断しない）。
@@ -1020,6 +1045,7 @@ mod stride_sites {
                     "referencing_fks_decode",
                     "referencing_fks_scan",
                     "revalidate_fk_children",
+                    "table_listing_enum",
                 ],
             ),
             (
@@ -1045,6 +1071,7 @@ mod stride_sites {
                     "referencing_fks_decode",
                     "referencing_fks_scan",
                     "revalidate_fk_children",
+                    "table_listing_enum",
                 ],
             ),
             (
@@ -1076,6 +1103,7 @@ mod stride_sites {
                     "referencing_fks_scan",
                     "revalidate_fk_children",
                     "revalidate_fk_verify",
+                    "table_listing_key_index",
                 ],
             ),
             (

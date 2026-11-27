@@ -910,13 +910,16 @@ where
 /// 存在確認だけがこの状態を検出できる）。順引き・逆引きいずれのテーブル名にも
 /// 使う（`fwd_name`／`rev_name` は同じ redb テーブル名前空間を共有するため
 /// 判定方法は同一）。
+///
+/// `site` が `Some` なら物理表の列挙中に、その名前の確認点で文の期限・切断検出を確認する（Issue #3552。
+/// `ADD FOREIGN KEY` の検証だけが渡す。DML・COMMIT 時の検査は `None` で従来どおり中断しない）。
 fn named_table_exists(
     write_txn: &redb::WriteTransaction,
     name: &str,
+    site: Option<&'static str>,
 ) -> Result<bool, CatalogError> {
-    use redb::TableHandle;
-    let mut tables = write_txn.list_tables().map_err(CatalogError::from)?;
-    Ok(tables.any(|t| t.name() == name))
+    crate::storage::table_listing::redb_table_exists(write_txn, name, site)
+        .map_err(crate::storage::table_listing::TableListingError::into_catalog)
 }
 
 /// 登録済み（[`is_registered`] が `true`）の索引の順引きテーブルを開く
@@ -935,7 +938,17 @@ fn open_fwd_readable<'a>(
     write_txn: &'a redb::WriteTransaction,
     fwd_name: &str,
 ) -> Result<FwdTable<'a>, TenantWriteError> {
-    if !named_table_exists(write_txn, fwd_name).map_err(TenantWriteError::from)? {
+    open_fwd_readable_with(write_txn, fwd_name, None)
+}
+
+/// [`open_fwd_readable`] の本体。`site` が `Some` なら存在確認の列挙中に中断を確認する
+/// （`all_keys_exist_in_txn_with` が `interruptible` のときだけ渡す。Issue #3552）。
+fn open_fwd_readable_with<'a>(
+    write_txn: &'a redb::WriteTransaction,
+    fwd_name: &str,
+    site: Option<&'static str>,
+) -> Result<FwdTable<'a>, TenantWriteError> {
+    if !named_table_exists(write_txn, fwd_name, site).map_err(TenantWriteError::from)? {
         return Err(TenantWriteError::from(CatalogError::CorruptSchema(
             format!("registered key index is missing its forward table {fwd_name:?}"),
         )));
@@ -953,7 +966,7 @@ fn open_rev_writable<'a>(
     write_txn: &'a redb::WriteTransaction,
     rev_name: &str,
 ) -> Result<CapturingTable<'a, (&'static str, u64), &'static [u8]>, TenantWriteError> {
-    if !named_table_exists(write_txn, rev_name).map_err(TenantWriteError::from)? {
+    if !named_table_exists(write_txn, rev_name, None).map_err(TenantWriteError::from)? {
         return Err(TenantWriteError::from(CatalogError::CorruptSchema(
             format!("registered key index is missing its reverse table {rev_name:?}"),
         )));
@@ -996,7 +1009,11 @@ pub(crate) fn all_keys_exist_in_txn_with(
         return Ok(None);
     }
     let fwd_name = fwd_table_name(table, &name);
-    let fwd = open_fwd_readable(write_txn, &fwd_name)?;
+    let fwd = open_fwd_readable_with(
+        write_txn,
+        &fwd_name,
+        interruptible.then_some("table_listing_key_index"),
+    )?;
     for key in keys {
         if interruptible {
             crate::interrupt::check_reason_at("key_index_scan_4")

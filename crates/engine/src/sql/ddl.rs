@@ -3044,9 +3044,12 @@ fn map_drop_alter_column_error(e: CatalogError) -> SqlSurfaceError {
 /// [`CatalogError`] を写像する。該当しなければ `None`（各写像関数の本来の分岐へ進む）。
 /// - `DependentViewsExist`: ビュー・マテビューに参照される表の改名など、追随が入るまでの暫定拒否は固定文言の
 ///   `0A000`（本リポの暫定拒否の方針。依存の存在は表名を含まない固定文言で伝える）
-/// - `ViewDefinitionChanged`: 競合による旧定義の変化は `55P03`（再試行できる。`map_replace_view_error` と同じ）
+/// - `ViewDefinitionChanged`: `55P03`。`ALTER TABLE` の本体からは到達しない（返すのは `CREATE OR REPLACE VIEW` の
+///   比較・置換だけ）安全網で、既存の `map_replace_view_error` と同じ写像にして `XX000` へ落とさない
 /// - `ViewLimitExceeded`: ビュー本文・連鎖の上限は `54000`（`map_create_view_error` と同じ）
-/// - `TableAlreadyExists`・`ColumnAlreadyExists`・`TypeNotFound`: 名前の衝突・不在は `42P07`・`42701`・`42704`
+/// - `TableAlreadyExists`・`ColumnAlreadyExists`・`TypeNotFound`: 名前の衝突・不在は `42P07`・`42701`・
+///   `42704`（型は他の経路と同じ `UndefinedType`）。relation の名前は `#<id>.<name>` の内部キーを出さないよう
+///   `relation_name_part` を通した公開名にする
 ///
 /// それ以外（破損・内部不整合・本 DDL から到達しない種類）は `None` のまま各関数の `Internal` へ丸める（fail-closed）。
 fn map_alter_shared_user_errors(e: &CatalogError) -> Option<SqlSurfaceError> {
@@ -3058,9 +3061,13 @@ fn map_alter_shared_user_errors(e: &CatalogError) -> Option<SqlSurfaceError> {
         CatalogError::ViewLimitExceeded(detail) => SqlSurfaceError::PayloadTooLarge {
             detail: detail.clone(),
         },
-        CatalogError::TableAlreadyExists(name) => SqlSurfaceError::duplicate_table(name.clone()),
+        CatalogError::TableAlreadyExists(name) => SqlSurfaceError::duplicate_table(
+            crate::catalog::namespace::relation_name_part(name).to_string(),
+        ),
         CatalogError::ColumnAlreadyExists(name) => SqlSurfaceError::duplicate_column(name.clone()),
-        CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedObject { name: name.clone() },
+        CatalogError::TypeNotFound(name) => SqlSurfaceError::UndefinedType {
+            name: crate::catalog::namespace::relation_name_part(name).to_string(),
+        },
         _ => return None,
     })
 }
@@ -5208,6 +5215,16 @@ mod tests {
                 "42704",
             ),
         ];
+        // relation の名前は内部キー（`#<id>.<name>`）を出さず、公開名だけにする（P2。共通の写像でも同じ）。
+        for (_, map) in maps {
+            for make in [
+                (|| CatalogError::TableAlreadyExists("#7.t".into())) as fn() -> CatalogError,
+                || CatalogError::TypeNotFound("#7.e".into()),
+            ] {
+                let shown = map(make()).to_string();
+                assert!(!shown.contains("#7."), "{shown}");
+            }
+        }
         for (map_name, map) in maps {
             for (variant, make, code) in user_reachable {
                 assert_eq!(map(make()).wire_code(), code, "{map_name}: {variant}");

@@ -17465,10 +17465,13 @@ impl Storage {
         let exists = match table_exists.get() {
             Some(v) => v,
             None => {
-                let v = write_txn
-                    .list_tables()
-                    .map_err(redb::TableError::Storage)?
-                    .any(|handle| handle.name() == ENUM_TYPES_TABLE.name());
+                // 型の解決は `ALTER COLUMN TYPE` の目標型の解決も通るため、列挙中に確認する（Issue #3552）。
+                let v = crate::storage::table_listing::redb_table_exists(
+                    write_txn,
+                    ENUM_TYPES_TABLE.name(),
+                    Some("table_listing_enum"),
+                )
+                .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
                 table_exists.set(Some(v));
                 v
             }
