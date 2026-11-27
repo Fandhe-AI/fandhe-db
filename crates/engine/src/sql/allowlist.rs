@@ -968,6 +968,12 @@ pub enum ViewNotUpdatableReason {
 /// SQL 表層のエラー型。ERR-2 参照（docs/spec/04-behavior/error-format.md）。
 /// engine 全体の共通エラー型統合は他タスクの管轄のため、本モジュールローカルの
 /// 型として定義する。
+///
+/// **Issue #3573 で追加した破壊的変更（BREAKING CHANGE）**: `CursorNoLongerValid` variant を追加した
+/// （持ち越したカーソルの前提が変わって閉じる `55000`）。本 enum は `#[non_exhaustive]` を付けていない公開型
+/// のため、網羅的 `match` を書いている下流コードは腕を追加するまでコンパイルが通らない。移行方針:
+/// `CursorCanOnlyScanForward` と同様に `55000` の固定文言の失敗として扱う。spec 側の対応は spec リポ側の
+/// 課題として PR 本文で報告する。
 #[derive(Debug, Clone)]
 pub enum SqlSurfaceError {
     /// 許可リスト外の構文（構文解析失敗を含む）。
@@ -1159,6 +1165,11 @@ pub enum SqlSurfaceError {
     /// 逆方向に移動できない（SCROLL でない）カーソルへ逆方向の取得を要求した（`55000`。
     /// WIRE-27 (2)・Issue #3334）。文言は PG と同じ固定文で、カーソル名・件数を含めない。
     CursorCanOnlyScanForward,
+    /// 持ち越したカーソルの前提（参照先の定義・可視性。参照先の消失を含む）が宣言時から変わった
+    /// （`55000`。WIRE-27・ADR `docs/design/sql-cursor-with-hold.md` D4・Issue #3573）。後退走査の拒否
+    /// （[`Self::CursorCanOnlyScanForward`]。カーソルを残す）とは文言で区別し、こちらはカーソルを閉じる。
+    /// 文言は固定で、カーソル名・relation 名・件数・テナントを含めない。
+    CursorNoLongerValid,
     /// `currval` を、そのセッションで `nextval` を一度も呼んでいない SEQUENCE に対して呼んだ
     /// （TABLE-24・ERR-6: `55000`。Issue #1690）。名前・値・テナントを含まない固定文言。
     SequenceNotYetDefined,
@@ -2152,6 +2163,7 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::ReadOnlySqlTransaction => ErrorClass::ReadOnlySqlTransaction,
             SqlSurfaceError::MaterializedViewNotPopulated
             | SqlSurfaceError::CursorCanOnlyScanForward
+            | SqlSurfaceError::CursorNoLongerValid
             | SqlSurfaceError::MaterializedViewNotRefreshableConcurrently
             | SqlSurfaceError::SequenceNotYetDefined
             | SqlSurfaceError::LastvalNotYetDefined
@@ -2397,6 +2409,9 @@ impl std::fmt::Display for SqlSurfaceError {
             }
             SqlSurfaceError::CursorCanOnlyScanForward => {
                 write!(f, "cursor can only scan forward")
+            }
+            SqlSurfaceError::CursorNoLongerValid => {
+                write!(f, "cursor is no longer valid")
             }
             SqlSurfaceError::MaterializedViewNotRefreshableConcurrently => {
                 write!(f, "cannot refresh materialized view concurrently")

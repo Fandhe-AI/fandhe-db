@@ -522,6 +522,91 @@ pub(crate) fn rewrite_relation_names(
     })
 }
 
+/// 名前解決を終えたトークン列と、解決器が `USAGE` を確かめた SCHEMA の集合（持ち越したカーソルの宣言用。ADR D4）。
+/// 全位置（表・関数・型・シーケンスなど、解決器を呼ぶ位置のすべて）で解決器が `Some(id)` を返した SCHEMA を集める。作れるのは
+/// [`Self::resolve`] だけ（フィールドは非公開）なので、宣言用の権限ゲートの入口（`privilege_gate::read` の記録つき入口）は、
+/// 解決器が確かめた SCHEMA を必ず受け取る。名前から SCHEMA を導き直す経路だけでは、関数呼び出しなど表の位置ではない修飾を
+/// 見落とす。
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedTokens {
+    tokens: Vec<Token>,
+    verified_schemas: Vec<u64>,
+}
+
+impl ResolvedTokens {
+    /// `tokens` を、読み取り源 `src` の SCHEMA・ACL で解決する（宣言用。[`rewrite_relation_names_full`] と同じ解決）。解決器は
+    /// `src` からだけカタログを読む（`src` とは別に読む解決器を渡す口は無い。宣言時の単一の読み取り源。ADR D4）。解決した
+    /// SCHEMA（`Some(id)`）には、`EngineCore::schema_resolver_for` と同じ順序（自テナント内の解決 → `USAGE` の検査）で `src` の
+    /// ACL を使って `USAGE` を検査するので、集合に入った SCHEMA は `USAGE` を確かめ済みになる。
+    // 結線は #3340（`DECLARE` が宣言時の名前解決でこの入口を呼ぶ）。それまでは単体テストだけが呼ぶ。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_in_txn<R: crate::storage::read_source::ReadSource>(
+        src: &R,
+        tenant: &str,
+        session: &crate::sql::mode::SessionState,
+        tokens: &[Token],
+    ) -> Result<Self, SqlSurfaceError> {
+        let mut resolved = tokens.to_vec();
+        let seen: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        // 解決器が返したエラー（`USAGE` の拒否・件数の上限・カタログの参照の失敗）は 1 件も捨てない。
+        // `rewrite_relation_names_full` は、修飾列が残る文では 42501 以外の保留したエラーを捨てて `Ok` を返すので、最初のエラーを
+        // 自分で覚えておき、書き換えの結果によらず返す（fail-closed。記録を使わない既存の経路の挙動は変えない）。
+        let first_error: std::cell::RefCell<Option<SqlSurfaceError>> =
+            std::cell::RefCell::new(None);
+        let recording = |schema: &str| -> Result<Option<u64>, SqlSurfaceError> {
+            let outcome = (|| -> Result<Option<u64>, SqlSurfaceError> {
+                let id = crate::catalog::namespace::schema_id_in_txn(src, tenant, schema)
+                    .map_err(crate::catalog::table_lookup_error)?;
+                if let Some(i) = id {
+                    // 記録する SCHEMA の数の上限（`54000`）は、`USAGE` の検査より前に確かめる（untrusted 入力）。
+                    if !seen.borrow().contains(&i)
+                        && seen.borrow().len() >= crate::catalog::privilege::MAX_IDENTITY_RELATIONS
+                    {
+                        return Err(SqlSurfaceError::payload_too_large(
+                            "too many schema references",
+                        ));
+                    }
+                    crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                        crate::catalog::privilege::schema_privileges_in_txn(src, tenant, i, &[role])
+                            .map_err(crate::catalog::table_lookup_error)
+                    })?;
+                    let mut v = seen.borrow_mut();
+                    if !v.contains(&i) {
+                        v.push(i);
+                    }
+                }
+                Ok(id)
+            })();
+            if let Err(e) = &outcome {
+                let mut slot = first_error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(e.clone());
+                }
+            }
+            outcome
+        };
+        let rewritten = rewrite_relation_names_full(&mut resolved, Some(&recording));
+        if let Some(e) = first_error.into_inner() {
+            return Err(e);
+        }
+        rewritten?;
+        Ok(Self {
+            tokens: resolved,
+            verified_schemas: seen.into_inner(),
+        })
+    }
+
+    /// 名前解決済みのトークン列。
+    pub(crate) fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    /// 解決器が `USAGE` を確かめた SCHEMA の ID。
+    pub(crate) fn verified_schemas(&self) -> &[u64] {
+        &self.verified_schemas
+    }
+}
+
 /// [`rewrite_relation_names`] の位置情報つき版。
 pub(crate) fn rewrite_relation_names_full(
     tokens: &mut [Token],

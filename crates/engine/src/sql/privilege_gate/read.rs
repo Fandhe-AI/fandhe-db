@@ -276,6 +276,210 @@ pub(crate) fn require_read_privileges_resolved(
     )
 }
 
+/// 権限ゲートが宣言時に行った検査の記録（持ち越したカーソルの宣言時に `sql::cursor_recheck` へ渡す専用の型。ADR D4 の「宣言時に
+/// 権限ゲートへ渡した要求を記録して再評価する」の入力）。記録の源は、ゲートの評価点（[`require_read_privileges_declared_in_txn`]）が
+/// 評価した値ただ 1 つで、`capture_premise_in_txn` と再検査は名前から何も導き直さない。入れる検査項目:
+/// - `wants`: relation の `SELECT` の要求（評価した名前それぞれ）
+/// - `names`: ゲートが評価した全参照先（解決済みトークン列から収集した名前 ∪ 解析が実在を確認した名前）
+/// - `schema_ids`: `USAGE` の再検査の対象 SCHEMA。解決器が `USAGE` を確かめた SCHEMA（全位置。`ResolvedTokens`）と、上の名前が属する
+///   SCHEMA（`#<id>.` キー）の和（多めに要求する側）
+/// - `tokens`・`parsed_relations`: 再検査が同じ判定（`evaluate_in_txn`）を行うための入力
+///
+/// 記録は、ゲートが評価した読み取り源への参照 `src` を持つ（型 `GateRecord<'s, R>`）。`capture_premise_in_txn` は記録の `src` から
+/// 読むので、ゲートと capture が別の読み取り源を使う形は書けない（行の生成が同じ `src` を使うことは #3340 の結線の責務）。
+pub(crate) struct GateRecord<'s, R: crate::storage::read_source::ReadSource> {
+    src: &'s R,
+    wants: Vec<Want>,
+    tokens: Vec<Token>,
+    parsed_relations: Vec<String>,
+    names: Vec<String>,
+    schema_ids: Vec<u64>,
+}
+
+impl<R: crate::storage::read_source::ReadSource> std::fmt::Debug for GateRecord<'_, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateRecord")
+            .field("wants", &self.wants)
+            .field("tokens", &self.tokens)
+            .field("parsed_relations", &self.parsed_relations)
+            .field("names", &self.names)
+            .field("schema_ids", &self.schema_ids)
+            .finish()
+    }
+}
+
+/// 名前（内部キー）が属する SCHEMA の ID（`#<id>.` キーのもの。裸の名前は SCHEMA を持たない）。重複は除く。
+fn schema_ids_of_names(names: &[String]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for name in names {
+        if let Ok(crate::catalog::namespace::RelationKey::InSchema { schema_id, .. }) =
+            crate::catalog::namespace::RelationKey::parse(name.as_str())
+        {
+            if !out.contains(&schema_id) {
+                out.push(schema_id);
+            }
+        }
+    }
+    out
+}
+
+// 結線は #3340（`DECLARE` が権限ゲートの記録つき入口を呼んで記録を受け取る）。それまでは単体テストだけが呼ぶ。
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'s, R: crate::storage::read_source::ReadSource> GateRecord<'s, R> {
+    /// 3 点から記録を作る（単体テスト専用。名前と SCHEMA は、ゲートと同じ関数（`gate_relation_names`）で導く。本番の入口は
+    /// ゲートの評価点 [`require_read_privileges_declared_in_txn`] が返す記録だけで、評価した値をそのまま入れる）。
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        src: &'s R,
+        wants: Vec<Want>,
+        tokens: Vec<Token>,
+        parsed_relations: Vec<String>,
+    ) -> Self {
+        let names = gate_relation_names(&tokens, &parsed_relations);
+        let schema_ids = schema_ids_of_names(&names);
+        Self {
+            src,
+            wants,
+            tokens,
+            parsed_relations,
+            names,
+            schema_ids,
+        }
+    }
+
+    /// 名前 `name` に `SELECT` 権限の要求が記録されているか（`bits` に `PRIV_SELECT` を含む要求があるか）。
+    pub(crate) fn has_select_requirement(&self, name: &str) -> bool {
+        self.wants
+            .iter()
+            .any(|w| w.relation == name && w.bits & PRIV_SELECT != 0)
+    }
+
+    /// 記録された要求が名指しする relation 名（重複あり）。
+    #[cfg(test)]
+    pub(crate) fn wanted_relations(&self) -> impl Iterator<Item = &str> {
+        self.wants.iter().map(|w| w.relation.as_str())
+    }
+
+    /// ゲートが評価した全参照先の名前。
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// 記録を作った読み取り源（宣言時のゲートが評価した `src`。capture はここから読む）。
+    pub(crate) fn src(&self) -> &'s R {
+        self.src
+    }
+
+    /// `USAGE` の再検査の対象 SCHEMA の ID。解決器が `USAGE` を確かめた SCHEMA と、評価した名前から導いた SCHEMA の和
+    /// （宣言時にその全部の `USAGE` を `src` で検査済み）。
+    pub(crate) fn schema_ids(&self) -> &[u64] {
+        &self.schema_ids
+    }
+
+    /// 解析が実在を確認した relation 名。
+    pub(crate) fn parsed_relations(&self) -> &[String] {
+        &self.parsed_relations
+    }
+
+    /// 記録を 3 点へ分解する。
+    pub(crate) fn into_parts(self) -> (Vec<Want>, Vec<Token>, Vec<String>) {
+        (self.wants, self.tokens, self.parsed_relations)
+    }
+}
+
+/// 持ち越したカーソルの宣言用の権限ゲートの入口（唯一）。**宣言時に検査するもの・記録するもの・再検査するものを同じ集合にする**:
+/// - 名前解決（SCHEMA の解決と `USAGE`）、記録する全 SCHEMA の `USAGE`、relation の `SELECT` を、すべて呼び出し元の読み取り源 `src`
+///   （行の生成・`capture_premise_in_txn` と同じ Tx・スナップショット。未 commit の `GRANT`／`REVOKE` を含む）で行う。
+///   `src` とは別にカタログを読む解決器は渡せない（[`ResolvedTokens::resolve_in_txn`] が `src` から読む）
+/// - 記録する `schema_ids` は、解決器が `USAGE` を確かめた SCHEMA と、評価した名前から導いた SCHEMA の和で、その全部の `USAGE` を
+///   記録を返す前に `src` で検査する（通ったときだけ記録を返す。検査していない SCHEMA を記録しない）
+/// - 記録する要求は、評価した要求そのもの。再検査は同じ要求・SCHEMA を `evaluate_in_txn`・`check_schema_usage` で見直す
+///
+/// 判定は既存のゲートと同じ（`evaluate_in_txn`・`check`）。記録を使わない既存の入口（`require_read_privileges*`）は変えず、この入口だけが
+/// 保持用のデータ（トークン列の複製など）を所有する。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn require_read_privileges_declared_in_txn<
+    's,
+    R: crate::storage::read_source::ReadSource,
+>(
+    src: &'s R,
+    tenant: &str,
+    session: &SessionState,
+    tokens: &[Token],
+    requirement: ReadRequirement,
+    parsed_relations: &[String],
+) -> Result<GateRecord<'s, R>, SqlSurfaceError> {
+    let resolved =
+        crate::sql::relation_name::ResolvedTokens::resolve_in_txn(src, tenant, session, tokens)?;
+    let resolved_tokens = resolved.tokens();
+    let principal = Principal::from_session(session);
+    let names = gate_relation_names(resolved_tokens, parsed_relations);
+    let wants = read_wants(requirement, &names);
+    // 件数の上限（`54000`）は、`USAGE`・`SELECT` の検査より前に確かめる（untrusted 入力。要求の名前の数・列数・記録する SCHEMA の数）。
+    let eval_names = checked_recorded_names(&wants)?;
+    // 記録する SCHEMA: 解決器が確かめた SCHEMA（全位置）と、評価した名前から導いた SCHEMA の和（多めに要求する側）。
+    let mut schema_ids = resolved.verified_schemas().to_vec();
+    for id in schema_ids_of_names(&names) {
+        if !schema_ids.contains(&id) {
+            schema_ids.push(id);
+        }
+    }
+    if schema_ids.len() > crate::catalog::privilege::MAX_IDENTITY_RELATIONS {
+        return Err(SqlSurfaceError::payload_too_large(
+            "too many schema references",
+        ));
+    }
+    // 記録する全 SCHEMA の `USAGE` を `src` で検査する（解決器が既に確かめた SCHEMA も、同じ `src` なので同じ結果）。
+    for id in &schema_ids {
+        crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+            crate::catalog::privilege::schema_privileges_in_txn(src, tenant, *id, &[role])
+                .map_err(crate::catalog::table_lookup_error)
+        })?;
+    }
+    if let Some(required_bits) = requirement.bits() {
+        if principal.needs_acl_lookup() {
+            if !eval_names.is_empty() {
+                evaluate_in_txn(
+                    &principal,
+                    src,
+                    tenant,
+                    &eval_names,
+                    &wants,
+                    resolved_tokens,
+                    parsed_relations,
+                )?;
+            }
+        } else {
+            // 結果が ACL に依存しない主体（未束縛・運用者権限）。`Some(0)` の拒否だけがここで決まる。
+            check(
+                &principal,
+                PrivilegeTarget::Relation {
+                    required_bits,
+                    granted_bits: 0,
+                },
+            )?;
+        }
+    }
+    Ok(GateRecord {
+        src,
+        wants,
+        tokens: resolved_tokens.to_vec(),
+        parsed_relations: parsed_relations.to_vec(),
+        names,
+        schema_ids,
+    })
+}
+
+/// 要求 `wants` が名指しする relation 名を、件数・列数の上限を検査して返す（ACL の照会より前に行う。untrusted 入力。
+/// [`require_relations_bits`] と宣言用の記録つき入口が共有する）。要求が空なら空の一覧で、列数の検査も省く。
+fn checked_recorded_names(wants: &[Want]) -> Result<Vec<String>, SqlSurfaceError> {
+    let names = recorded_relation_names(wants)?;
+    if !names.is_empty() {
+        columns::check_explicit_count(wants)?;
+    }
+    Ok(names)
+}
+
 /// 読み取りの要求を relation ごとの [`Want`] へ展開する。
 fn read_wants(requirement: ReadRequirement, names: &[String]) -> Vec<Want> {
     let mut out = Vec::new();
@@ -478,6 +682,55 @@ pub(super) fn evaluate_in_txn<R: crate::storage::read_source::ReadSource>(
         )?;
     }
     Ok(())
+}
+
+/// 持ち越したカーソルの再検査（`sql::cursor_recheck`。ADR `docs/design/sql-cursor-with-hold.md` D4・Issue #3573）用の
+/// 入口。宣言時に権限ゲートへ渡した要求（`wants`・名前解決済みトークン・解析が確認した relation 名）を、呼び出し元が
+/// 開いた読み取り源 `src` 1 つで判定し直す。名前の導出・件数の上限・列数の上限は [`require_relations_bits`] と同じ検査を
+/// 通し、判定は [`evaluate_in_txn`] へそのまま渡す（第 2 の判定系を作らない）。`src` 以外のカタログは読まない。
+/// 現在ロール未束縛・運用者権限の主体は、宣言時と同じく ACL を引かずに通す。
+pub(crate) fn recheck_recorded_in_txn<R: crate::storage::read_source::ReadSource>(
+    principal: &Principal,
+    src: &R,
+    tenant: &str,
+    wants: &[Want],
+    tokens: &[Token],
+    parsed_relations: &[String],
+) -> Result<(), SqlSurfaceError> {
+    if !principal.needs_acl_lookup() {
+        return Ok(());
+    }
+    let names = recorded_relation_names(wants)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    columns::check_explicit_count(wants)?;
+    evaluate_in_txn(
+        principal,
+        src,
+        tenant,
+        &names,
+        wants,
+        tokens,
+        parsed_relations,
+    )
+}
+
+/// 要求の並びから relation 名の種類を集める（重複除去。[`MAX_READ_RELATION_REFS`] 超過は `54000`）。
+/// [`require_relations_bits`] の名前の導出と、持ち越したカーソルの記録・再検査が共有する。
+pub(crate) fn recorded_relation_names(wants: &[Want]) -> Result<Vec<String>, SqlSurfaceError> {
+    let mut names: Vec<String> = Vec::new();
+    for w in wants {
+        if !names.contains(&w.relation) {
+            names.push(w.relation.clone());
+        }
+        if names.len() > MAX_READ_RELATION_REFS {
+            return Err(SqlSurfaceError::payload_too_large(
+                "too many relation references",
+            ));
+        }
+    }
+    Ok(names)
 }
 
 /// 表名を直接受け取る入口（HTTP 表層の bound 読み取り API）用。`table` は解決済みの relation キー。

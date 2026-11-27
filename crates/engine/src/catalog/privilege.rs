@@ -1182,7 +1182,6 @@ fn has_dependency_cycle(edges: Vec<(String, Vec<String>)>) -> bool {
 
 /// 持ち越しカーソルの定義の再検査が比べる指紋の 1 relation ぶん。
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) struct RelationFingerprintEntry {
     /// relation のキー。
     pub(crate) name: String,
@@ -1218,7 +1217,6 @@ fn normalize_materialized_definition(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
 /// は落として比べる（既存 portal の同一性判定 [`relation_identity_in_txn`] は変えない）。
 /// 版・実表定義・matview 定義のバイト数も [`MAX_IDENTITY_BYTES`] の課金に含め、超過・読み取りの失敗は
 /// `Err`（fail-closed）で返す。結線先の `WITH HOLD` の held 登録簿は #3340 で実装する（本関数はその前提の部品）。
-#[allow(dead_code)]
 pub(crate) fn relation_definition_fingerprint_in_txn<R: ReadSource>(
     src: &R,
     roots: &[String],
@@ -1284,7 +1282,7 @@ impl Storage {
 }
 
 /// `key` が表・ビュー・matview のいずれかとして登録済みか（索引・SEQUENCE は relation ではない）。
-fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
+pub(crate) fn relation_exists_in_txn<R: ReadSource>(src: &R, key: &str) -> Result<bool> {
     for def in [
         super::CATALOG_TABLE,
         super::VIEWS_TABLE,
