@@ -511,8 +511,10 @@ fn schema_elements_failure_leaves_no_schema() {
     assert_eq!(auto_code(&core, "alice", "DROP SCHEMA app"), "3F000");
 }
 
+// 要素つき作成は所有者が現在ロールでなければ拒否する既存の規則（昇格経路の遮断。設計記録 D2）。
+// intentional: docs/design/schema-tenant-namespace.md
 #[test]
-fn schema_elements_accept_a_role_created_in_the_same_txn_as_the_owner() {
+fn schema_elements_with_another_owner_are_rejected_even_for_a_role_created_in_the_same_txn() {
     let (core, _g) = new_core("sql3554-schema-elements-owner");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
