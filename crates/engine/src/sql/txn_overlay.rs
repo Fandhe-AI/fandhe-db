@@ -30,6 +30,10 @@ struct Overlay {
     non_table_relations: HashSet<String>,
     /// `non_table_relations` を write txn から読んだか（未読なら存在判定は確定済みカタログへ任せる）。
     relations_scanned: bool,
+    /// `non_table_relations` を write txn から読んだか。`relations_scanned`（`search_path` の存在判定用）に加え、
+    /// 結線済みの DROP を積んだ Tx（`dropped`）の名前を解決しうる文でも読む（Issue #3549。消えたビューの判定用）。
+    /// 偽のとき `overlay_view_absent` は常に偽（従来どおり `0A000`。fail-closed）。
+    non_table_scanned: bool,
 }
 
 /// [`overlay_relation`] の判定結果。
@@ -41,6 +45,10 @@ pub(crate) enum OverlayRelation {
     /// 走査済みで、表の重ね見にも write txn のビュー・matview・SEQUENCE にも無い。確定済みカタログに
     /// 残るビュー・SEQUENCE は同じ Tx で削除済みなので、呼び出し元は確定済みカタログの**表だけ**を引く。
     AbsentFromWriteTxn,
+    /// 走査済みで、表の重ね見が「同じ Tx で DROP 済み」（`Some(None)`）かつ write txn のビュー・matview・
+    /// SEQUENCE にも無い（Issue #3549）。確定済みカタログに表が残っていても「在る」としてはならず、呼び出し元は
+    /// 存在なしとして後順位の SCHEMA の同名の関係へ解決を進める。
+    DroppedInWriteTxn,
 }
 
 thread_local! {
@@ -63,6 +71,14 @@ pub(crate) fn statement_may_resolve_names(sql: &str) -> bool {
     }
 }
 
+/// 文が関係を修飾の有無を問わず参照しうるか（Issue #3549。DROP 済みの Tx の非表キー走査の要否）。字句解析に失敗する文は真。
+fn statement_may_reference_relations(sql: &str) -> bool {
+    match crate::sql::lexer::tokenize_marked(sql) {
+        Ok(tokens) => crate::sql::search_path::may_reference_relations(&tokens),
+        Err(_) => true,
+    }
+}
+
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
 pub(crate) struct TxnCatalogOverlayScope {
     prev: Option<Overlay>,
@@ -77,7 +93,13 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, session, statement_may_resolve_names(sql))
+        Self::enter_with(
+            storage,
+            txn,
+            session,
+            statement_may_resolve_names(sql),
+            statement_may_reference_relations(sql),
+        )
     }
 
     /// [`Self::enter`] の、SQL テキストを持たない入口用の版（拡張クエリの Bind・Describe・Execute。Issue #3551）。
@@ -88,16 +110,19 @@ impl TxnCatalogOverlayScope {
         txn: &SessionTransaction<'_>,
         session: &SessionState,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, session, true)
+        Self::enter_with(storage, txn, session, true, true)
     }
 
     /// 重ね見を張る本体。`may_resolve_names` は文が関係名の存在判定を引きうるか
-    /// （偽なら非表の関係の走査を省く。[`statement_may_resolve_names`]）。
+    /// （偽なら `search_path` 由来の非表の関係の走査を省く。[`statement_may_resolve_names`]）、
+    /// `may_reference_relations` は文が関係を参照しうるか（DROP 済みの Tx の走査の要否。
+    /// [`statement_may_reference_relations`]）。
     fn enter_with(
         storage: &Storage,
         txn: &SessionTransaction<'_>,
         session: &SessionState,
         may_resolve_names: bool,
+        may_reference_relations: bool,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -121,7 +146,10 @@ impl TxnCatalogOverlayScope {
         let relations_scanned = (session.search_path_may_hold_tenant_schema()
             || session.search_path_hides_public())
             && may_resolve_names;
-        let non_table_relations = if relations_scanned {
+        // Issue #3549: 結線済みの DROP を積んだ Tx は、消えたビューを `view_definition` が判定できるよう、名前を解決しうる
+        // 文で非表の関係のキーも読む（走査の規模の点引き化は #3633）。
+        let non_table_scanned = relations_scanned || (txn.ddl_dropped() && may_reference_relations);
+        let non_table_relations = if non_table_scanned {
             crate::catalog::non_table_relation_keys_in(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?
         } else {
@@ -133,6 +161,7 @@ impl TxnCatalogOverlayScope {
                 schemas,
                 non_table_relations,
                 relations_scanned,
+                non_table_scanned,
             })
         });
         Ok(Some(Self { prev }))
@@ -175,9 +204,27 @@ pub(crate) fn overlay_relation(storage: &Storage, name: &str) -> OverlayRelation
             || overlay.non_table_relations.contains(name)
         {
             OverlayRelation::Present
+        } else if matches!(overlay.schemas.get(name), Some(None)) {
+            OverlayRelation::DroppedInWriteTxn
         } else {
             OverlayRelation::AbsentFromWriteTxn
         }
+    })
+}
+
+/// 確定済みカタログに在るビュー `name` が、同じ Tx で削除済みか（Issue #3549。`TableLookup::view_definition` が使う）。
+/// 非表の関係のキーを走査済みで、write txn にその名前が無いときだけ真（write txn は確定済みの内容を土台にするため、
+/// 無ければ同じ Tx で消えている）。走査していなければ偽（呼び出し元は従来どおり `0A000` にする）。
+pub(crate) fn overlay_view_absent(storage: &Storage, name: &str) -> bool {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        let Some(overlay) = guard.as_ref() else {
+            return false;
+        };
+        overlay.storage_addr == addr_of(storage)
+            && overlay.non_table_scanned
+            && !overlay.non_table_relations.contains(name)
+            && !matches!(overlay.schemas.get(name), Some(Some(_)))
     })
 }
 

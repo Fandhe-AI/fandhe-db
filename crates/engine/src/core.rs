@@ -6905,6 +6905,11 @@ impl EngineCore {
             if matches!(overlay, OverlayRelation::Present) {
                 return Ok(true);
             }
+            // Issue #3549: 同じ Tx で DROP 済みの表は、確定済みカタログに残っていても在るとしない
+            // （後順位の SCHEMA の同名の関係へ解決させる。PG と同じ）。
+            if matches!(overlay, OverlayRelation::DroppedInWriteTxn) {
+                return Ok(false);
+            }
             let tables_only = matches!(overlay, OverlayRelation::AbsentFromWriteTxn);
             let run = |snap: PathSnap<'_>| {
                 match snap {
@@ -8946,12 +8951,19 @@ impl EngineCore {
     /// `INSERT ... SELECT` の束縛（SQL-51・Issue #1732）。挿入先スキーマと内側 SELECT の結果列メタ
     /// （既存の Describe で導出）を突き合わせ、列数・型の不整合を拒否する。実行腕・Describe 腕が呼ぶ。
     /// 内側とのスナップショット一致は要求しない（実行時の再検証は後続 Issue が write txn 内で行う）。
+    ///
+    /// `writer` は、DDL を積んだ Tx の実行腕だけが `Some(共有 write txn)` を渡す（Issue #3548・SQL-80）。
+    /// `Some` のとき、挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON CONSTRAINT` の索引名判定を、
+    /// 確定済みカタログではなく write txn から読む（同じ Tx の DDL の結果を見る。実行本体の
+    /// `dml_table_schema` と同じ読み取り源）。それ以外（autocommit・DDL 済みでない Tx・Describe・EXPLAIN）は
+    /// `None` で、従来どおり確定済みカタログを読む。
     fn bind_insert_select(
         &self,
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedInsertSelect,
         skip: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<
         crate::sql::insert_select::BoundInsertSelectTarget,
         crate::sql::allowlist::SqlSurfaceError,
@@ -8964,23 +8976,32 @@ impl EngineCore {
             .map(crate::result_limits::ResultLimits::new);
         let limits = implicit_limits.as_ref().unwrap_or(limits);
         let source = self
-            .describe_parsed_in_session_impl(
+            .describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement((*stmt.query).clone()),
                 skip,
                 &[],
                 limits,
+                None,
+                None,
+                writer,
             )?
             .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-        let (_read_txn, schema) = self.read_txn_with_schema(&stmt.table_name)?;
+        // `writer` が無くても、DDL 済みの Tx の重ね見の区間（拡張クエリの Describe。Issue #3551）は挿入先スキーマを
+        // write txn 上のスキーマで見る（内側 SELECT の列導出と同じ読み取り源。確定済みカタログの古い表・列で束縛しない）。
+        // 重ね見が無ければ従来どおり確定済みカタログ（`describe_schema_overlaid` が `read_txn_with_schema` へ戻る）。
+        let schema = match writer {
+            Some(write_txn) => table_schema_in(write_txn, &stmt.table_name)?,
+            None => self.read_txn_with_schema(&stmt.table_name)?.1,
+        };
         let bound = crate::sql::insert_select::bind(stmt, &schema, &source, session.udfs())?;
         // `ON CONFLICT` 併用（Issue #2614）の静的な誤りは Describe 段・内側 SELECT の評価前に返す
         // （`42P10`／`42704`／`42809` 等）。結果は捨て、実行本体が自分で取得したスキーマで再束縛する
         // （スキーマ取得と書き込みの間の差を TOCTOU として扱わないため）。
         if let Some(clause) = stmt.on_conflict.as_ref() {
-            self.reject_index_derived_conflict_constraint(&stmt.table_name, Some(clause))?;
+            self.reject_index_derived_conflict_constraint(&stmt.table_name, Some(clause), writer)?;
             crate::sql::parser::bind_conflict_clause(clause, &schema)?;
             // 移行済み表で `id` 省略の UPSERT は実行本体と同じ条件で bind 時にも拒否する
             // （Describe 成功・Execute 必ず拒否の食い違いを作らない）。
@@ -10265,6 +10286,7 @@ impl EngineCore {
             &self.result_limits,
             snap,
             snap,
+            None,
         )
     }
 
@@ -10412,6 +10434,7 @@ impl EngineCore {
                 ctx,
                 session,
                 stmt,
+                false,
             ),
             // SQL-63・Issue #1876: 入口（`execute_parsed_in_session_inner`）が暗黙トランザクションへ
             // 振り分けるため、ここへ到達するのは構造上の誤りだけ（副文ごとの autocommit で原子性を
@@ -12273,11 +12296,14 @@ impl EngineCore {
                 // AFTER ROW トリガが書いた表も COMMIT 時の遅延 FK 検査の対象にする（Issue #1724）。
                 let trigger_scope =
                     crate::tenant::trigger_writes::TriggerWrittenTablesScope::enter();
+                // DDL を積んだ Tx は、束縛（挿入先スキーマ・内側 SELECT の結果列・索引名の判定）も共有 write txn から
+                // 読む（Issue #3548・SQL-80。`check_post_ddl_statement` が受理する形だけがここへ来る）。
                 let outcome = self.execute_parsed_insert_select(
                     crate::core::insert_select_exec::InsertSelectTxn::InTxn(write_txn),
                     ctx,
                     session,
                     stmt,
+                    txn.has_ddl(),
                 )?;
                 txn.mark_written(ctx.tenant_id(), &stmt.table_name);
                 for table in trigger_scope.take() {
@@ -12984,6 +13010,7 @@ impl EngineCore {
                 if overlaid { None } else { src },
                 // 最新のカタログで列を導く文（`USING PLAN`）は、権限判定に使った同じ最新のスナップショットで導く。
                 if reads_begin || overlaid { None } else { src },
+                None,
             )
         })();
         result.map_err(|e| match session.resolution_tenant() {
@@ -13346,7 +13373,7 @@ impl EngineCore {
             })?;
         let mut table_names = Vec::new();
         recursive_cte_tables(validated, &mut table_names);
-        let schemas = self.describe_table_schemas(snap, &table_names)?;
+        let schemas = self.describe_table_schemas(snap, None, &table_names)?;
         let join_limits = crate::sql::join::JoinLimits::from_settings(
             self.group_by_limits,
             self.join_limits,
@@ -13358,11 +13385,18 @@ impl EngineCore {
     /// Describe 用のスキーマ解決（Issue #2403）。`snap` が `Some` なら明示トランザクションの
     /// `BEGIN` 時点スナップショット（Bind の再検証・実行と同じ読み取り源）から、`None` なら最新の
     /// 確定済みスナップショットから引く。拡張クエリの Describe が列型を Execute と同じ時点で決める。
+    ///
+    /// `writer` が `Some` なら、`snap` より優先して明示 Tx の共有 write txn から引く（Issue #3548・SQL-80。
+    /// DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT が、同じ Tx で作った表・追加した列を解決するため）。
     fn describe_table_schema(
         &self,
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
         table_name: &str,
     ) -> Result<crate::catalog::TableSchema, crate::sql::allowlist::SqlSurfaceError> {
+        if let Some(writer) = writer {
+            return table_schema_in(writer, table_name);
+        }
         match snap {
             Some(snap) => table_schema_in(snap, table_name),
             None => self.describe_schema_overlaid(table_name),
@@ -13407,11 +13441,15 @@ impl EngineCore {
     fn describe_table_schemas(
         &self,
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
         table_names: &[String],
     ) -> Result<
         std::collections::HashMap<String, crate::catalog::TableSchema>,
         crate::sql::allowlist::SqlSurfaceError,
     > {
+        if let Some(writer) = writer {
+            return table_schemas_in(writer, table_names);
+        }
         match snap {
             Some(snap) => table_schemas_in(snap, table_names),
             None => self.describe_schemas_overlaid(table_names),
@@ -13473,6 +13511,7 @@ impl EngineCore {
             limits,
             snap,
             None,
+            None,
         )
     }
 
@@ -13480,6 +13519,13 @@ impl EngineCore {
     /// 列を導く文（`USING PLAN` の SELECT。実行が自前で確定スナップショットを開く）に使う、呼び出し側が開いた最新の
     /// 確定済みスナップショット（`None` なら各照会が開く）。Describe(S)（`describe_prepared_in_*`）が、権限判定と
     /// 同じトランザクションを渡して列の導出を同じ時点にそろえる（Issue #3561）。
+    ///
+    /// `writer` は、DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT を束縛するときだけ `Some`
+    /// （Issue #3548・SQL-80。呼び出し元は `bind_insert_select`）。`Some` のとき、表スキーマは `snap`・最新の
+    /// 確定済みスナップショットではなく共有 write txn から引き、重ね見には頼らない。読み取り源を write txn に
+    /// 結線していない文の形（読み取り文以外・`USING PLAN`・再帰 CTE・評価後射影形ビュー・集合返却関数・
+    /// matview など。具体型のスナップショットを要する）は、確定済みカタログの古い内容で束縛しないよう
+    /// `0A000` で拒否する（fail-closed。受け皿は #3533）。
     #[allow(clippy::too_many_arguments)]
     fn describe_parsed_in_session_src(
         &self,
@@ -13490,9 +13536,32 @@ impl EngineCore {
         limits: &crate::result_limits::ResultLimits,
         snap: Option<&redb::ReadTransaction>,
         latest_snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
         use crate::sql::allowlist::{DeleteStatement, Statement, ValidatedUpdateForm};
+
+        // write txn を読み取り源にする束縛は、スキーマだけで列を導ける読み取りの形に限る（上の doc 参照）。
+        if writer.is_some() {
+            let wired = match parsed {
+                ParsedSql::Statement(Statement::Select(v)) => v.using_plan().is_none(),
+                ParsedSql::Statement(
+                    Statement::Aggregate(_)
+                    | Statement::Scan(_)
+                    | Statement::Join(_)
+                    | Statement::SetOperation(_)
+                    | Statement::ConstSelect(_),
+                ) => true,
+                _ => false,
+            };
+            if !wired {
+                return Err(
+                    crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement form is not supported after DDL inside a transaction block yet",
+                    ),
+                );
+            }
+        }
 
         // SQL-37（Issue #1586）: Describe も読み取り文の束縛を通る（値は型決定にしか使わない）。
         let _clock_scope = statement_clock_scope(parsed, None)?;
@@ -13518,6 +13587,7 @@ impl EngineCore {
                 limits,
                 snap,
                 latest_snap,
+                writer,
             ),
             // TABLE-44・Issue #1684: 一時表の文は一時コアが結果列を導出する。
             ParsedSql::SessionRouted(routed) if routed.is_persistent() => {
@@ -13530,6 +13600,7 @@ impl EngineCore {
                     limits,
                     snap,
                     latest_snap,
+                    writer,
                 )
             }
             // Issue #2059: 中身の列を導出し、`QUERY PLAN` 列の型だけ `json` にする（実行しない）。
@@ -13542,6 +13613,7 @@ impl EngineCore {
                     limits,
                     snap,
                     latest_snap,
+                    writer,
                 )?
                 .map(crate::sql::explain_json::columns_to_json)),
             ParsedSql::SessionRouted(routed) => self.describe_temp_routed(
@@ -13572,8 +13644,13 @@ impl EngineCore {
                 .map(Some),
             // SQL-51・Issue #1732: 束縛（列数・型）を通した上で、`RETURNING` の列メタだけを返す。
             ParsedSql::InsertSelect(stmt) => {
-                let bound =
-                    self.bind_insert_select(session, stmt, skip_vector_literal_validation, limits)?;
+                let bound = self.bind_insert_select(
+                    session,
+                    stmt,
+                    skip_vector_literal_validation,
+                    limits,
+                    None,
+                )?;
                 match bound.returning {
                     Some(projection) => {
                         let schema = self.describe_schema_overlaid(&stmt.table_name)?;
@@ -13938,7 +14015,7 @@ impl EngineCore {
                 }]))
             }
             ParsedSql::Statement(Statement::Aggregate(validated)) => {
-                let schema = self.describe_table_schema(snap, validated.table_name())?;
+                let schema = self.describe_table_schema(snap, writer, validated.table_name())?;
                 // Issue #2953: INT8VEC の半径述語（`WHERE v <-> $1 < r`）の `$n` 由来仮値だけを置換する。
                 let validated = &crate::sql::int8vec_knn::int8vec_aggregate_placeholders(
                     validated,
@@ -13956,7 +14033,7 @@ impl EngineCore {
                 )?))
             }
             ParsedSql::Statement(Statement::Scan(validated)) => {
-                let schema = self.describe_table_schema(snap, validated.table_name())?;
+                let schema = self.describe_table_schema(snap, writer, validated.table_name())?;
                 // Issue #2953: INT8VEC 列の半径検索（`WHERE v <-> $1 < r ORDER BY id` 等）の `$n` 由来
                 // ダミー値だけを有効なゼロベクトルへ置換して束縛する（実リテラルは Describe でも検証する）。
                 let validated = &crate::sql::int8vec_knn::int8vec_scan_placeholders(
@@ -13983,7 +14060,7 @@ impl EngineCore {
             ParsedSql::Statement(Statement::SetOperation(validated)) => {
                 let mut table_names = Vec::new();
                 crate::sql::set_op::collect_branch_tables(&validated.tree, &mut table_names);
-                let schemas = self.describe_table_schemas(snap, &table_names)?;
+                let schemas = self.describe_table_schemas(snap, writer, &table_names)?;
                 let columns = crate::sql::set_op::describe_columns(
                     &schemas,
                     &validated.tree,
@@ -14002,7 +14079,7 @@ impl EngineCore {
             // アームと同じ方針）。
             ParsedSql::Statement(Statement::Join(validated)) => {
                 let table_names = crate::sql::join::collect_join_tables(validated);
-                let mut schemas = self.describe_table_schemas(snap, &table_names)?;
+                let mut schemas = self.describe_table_schemas(snap, writer, &table_names)?;
                 let mut cte_ids = crate::sql::join::CteIdColumns::new();
                 // SQL-62・Issue #1861: CTE 入力は本文を実行せず、結果列だけを導出して Execute と同じ
                 // 関数で合成スキーマにする（Describe は本体を実行しない契約）。
@@ -14033,6 +14110,7 @@ impl EngineCore {
                             skip_vector_literal_validation,
                             limits,
                             snap,
+                            writer,
                         )?;
                         let (schema, id_columns) =
                             crate::sql::join::cte_schema(rel.table(), &cols)?;
@@ -14137,7 +14215,7 @@ impl EngineCore {
                 } else {
                     snap
                 };
-                let schema = self.describe_table_schema(snap, &validated.table_name)?;
+                let schema = self.describe_table_schema(snap, writer, &validated.table_name)?;
                 // TABLE-49・Issue #2953: 実行と同じく INT8VEC 列の kNN は広域取得へ書き換えて列メタを導出する
                 // （Describe 成功・Execute 失敗の食い違いを作らない）。`$n` 由来のダミーリテラルだけは
                 // 変換側が有効なゼロベクトルへ置換し、実リテラルは Describe でも検証する。
@@ -15841,6 +15919,7 @@ impl EngineCore {
 
     /// CTE slot `k` の結果列（列名リスト適用後）を、本文を実行せずに導出する（Describe 用。
     /// [`Self::evaluate_cte_slot`] の結果列と一致する）。`snap` は基底表のスキーマ解決の読み取り源。
+    #[allow(clippy::too_many_arguments)]
     fn describe_cte_slot(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -15849,6 +15928,7 @@ impl EngineCore {
         skip_vector_literal_validation: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::{CteSlotSource, SqlSurfaceError, Statement};
         let slot = cte.slots.get(k).ok_or_else(|| SqlSurfaceError::Internal {
@@ -15856,13 +15936,15 @@ impl EngineCore {
         })?;
         let raw = match &slot.source {
             CteSlotSource::Scan(scan) => self
-                .describe_parsed_in_session_snap(
+                .describe_parsed_in_session_src(
                     session,
                     &ParsedSql::Statement(Statement::Scan((**scan).clone())),
                     skip_vector_literal_validation,
                     &[],
                     limits,
                     snap,
+                    None,
+                    writer,
                 )?
                 .ok_or_else(|| SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
@@ -15875,6 +15957,7 @@ impl EngineCore {
                     skip_vector_literal_validation,
                     limits,
                     snap,
+                    writer,
                 )?;
                 // Execute（`evaluate_cte_slot`）と同じ明示 `LIMIT` の範囲検査を Describe でも行い、
                 // Describe 成功・Execute だけ上限違反になる乖離を作らない（Issue #1862）。
@@ -18120,6 +18203,7 @@ impl EngineCore {
                     &crate::sql::parser::LiteralSkip::NONE,
                     &self.explain_limits(),
                     Some(read_txn),
+                    None,
                 )?;
                 let (schema, id_columns) = crate::sql::join::cte_schema(rel.table(), &cols)?;
                 schemas.insert(rel.table().to_string(), schema);
@@ -21734,9 +21818,14 @@ impl EngineCore {
     /// `ON CONFLICT ON CONSTRAINT <名>` の名前が `CREATE UNIQUE INDEX` 由来のとき `42704` で
     /// 拒否する（SQL-49・INDEX-9 (3)、Issue #1737）。`sql::parser::bind_insert_form` の名前解決は
     /// スキーマだけを見る純関数で索引カタログを参照できないため、束縛の前にここで判定する
-    /// （`execute_insert_form`・`execute_insert_returning_form`・ファイル形バッチの 3 経路から呼ぶ）。
-    /// スキーマ取得と本判定は別 txn だが、競合しても返るエラーコードが入れ替わるだけで、
-    /// 書き込みは既存の世代検査で保護される。カタログ I/O 失敗は固定文言の `Internal` に丸める。
+    /// （`execute_insert_form`・`execute_insert_returning_form`・ファイル形バッチ・`INSERT ... SELECT` の
+    /// 束縛と実行から呼ぶ）。カタログ I/O 失敗は固定文言の `Internal` に丸める。
+    ///
+    /// 読み取り源は `writer` で選ぶ（Issue #3548・SQL-80。`dml_table_schema` と同じ規則）。`Some` は明示 Tx の
+    /// 共有 write txn で、同じ Tx の `CREATE UNIQUE INDEX` の結果を含む索引カタログを引く。`None` は確定済みの
+    /// 索引カタログ（スキーマ取得と本判定は別 txn だが、競合しても返るエラーコードが入れ替わるだけで、書き込みは
+    /// 既存の世代検査で保護される）。重ね見の区間（DDL を積んだ Tx）なのに `None` で呼ばれた場合は、確定済みの
+    /// カタログに同じ Tx の一意索引が無く判定を誤る（fail-open になる）ため、防御として `0A000` を返す。
     ///
     /// `table_name`・`on_conflict` を直接受けるのは、VALUES 形（`ValidatedInsert`）と
     /// `INSERT ... SELECT`（`ValidatedInsertSelect`。Issue #2614）で共有するため。
@@ -21744,6 +21833,7 @@ impl EngineCore {
         &self,
         table_name: &str,
         on_conflict: Option<&crate::sql::allowlist::OnConflictClause>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         let Some(crate::sql::allowlist::OnConflictClause {
             target: crate::sql::allowlist::ConflictTargetSpec::Constraint(name),
@@ -21752,17 +21842,22 @@ impl EngineCore {
         else {
             return Ok(());
         };
-        // SQL-80・Issue #3313: 重ね見の区間（DDL を積んだ Tx）では、確定済みの索引カタログに同じ Tx で作った
-        // 一意索引が無いため `CREATE UNIQUE INDEX` 由来かを判定できない。誤って制約として受理（fail-open）
-        // しないよう、write txn の索引カタログを引く結線（#3311）まで `0A000` で拒否する。
-        if crate::sql::txn_overlay::overlay_active(&self.storage) {
-            return Err(
-                crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                    "ON CONFLICT ON CONSTRAINT is not supported after DDL inside a transaction block yet",
-                ),
-            );
-        }
-        match self.storage.is_unique_index_of_table(table_name, name) {
+        let is_unique_index = match writer {
+            Some(write_txn) => {
+                crate::catalog::unique_index_def_for_table_in_txn(write_txn, table_name, name)
+            }
+            None => {
+                if crate::sql::txn_overlay::overlay_active(&self.storage) {
+                    return Err(
+                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                            "ON CONFLICT ON CONSTRAINT is not supported after DDL inside a transaction block yet",
+                        ),
+                    );
+                }
+                self.storage.is_unique_index_of_table(table_name, name)
+            }
+        };
+        match is_unique_index {
             Ok(false) => Ok(()),
             Ok(true) => {
                 Err(crate::sql::allowlist::SqlSurfaceError::UndefinedObject { name: name.clone() })
@@ -21770,6 +21865,17 @@ impl EngineCore {
             Err(_) => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "failed to load table schema".to_string(),
             }),
+        }
+    }
+
+    /// 書き込み先が明示 Tx の共有 write txn ならそれを返す（`Autocommit` は `None`）。
+    /// [`Self::reject_index_derived_conflict_constraint`] の読み取り源の選択に使う。
+    fn write_txn_of<'t>(
+        target: &crate::tenant::WriteTarget<'t>,
+    ) -> Option<&'t redb::WriteTransaction> {
+        match target {
+            crate::tenant::WriteTarget::InTxn(write_txn) => Some(*write_txn),
+            crate::tenant::WriteTarget::Autocommit(_) => None,
         }
     }
 
@@ -21794,26 +21900,17 @@ impl EngineCore {
         self.check_insert_row_count_limit(stmt.rows.len())?;
         // Issue #3308: ① は掛けず、④を束縛前に早期判定する。
         self.validate_row_count_chunk_limit(stmt.rows.len())?;
+        // 解析段のスキーマが無い場合の代わりの経路も、書き込み先に合わせた読み取り源から引く
+        // （Issue #3548。`TableNotFound` 以外は詳細を含まない固定文言の `XX000`。`dml_table_schema` 参照）。
         let schema = match lookup.take_schema(&stmt.table_name) {
             Some(schema) => schema,
-            None => self
-                .storage
-                .get_table_schema(&stmt.table_name)
-                .map_err(|e| match e {
-                    CatalogError::TableNotFound(name) => {
-                        crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                    }
-                    // `TableNotFound` 以外（`CorruptSchema` の格納済みカタログ断片・
-                    // `Backend` の redb I/O 情報等）は detail へ一切展開しない固定文言に
-                    // 丸める（codex-review P0 指摘・PR #189。`CatalogError::CorruptSchema`
-                    // 自身の「wire クライアントへは detail を渡さない」契約と
-                    // security.md P0「エラー経由で内部情報・存在情報を漏らさない」対応）。
-                    _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                        detail: "failed to load table schema".to_string(),
-                    },
-                })?,
+            None => self.dml_table_schema(&target, &stmt.table_name)?,
         };
-        self.reject_index_derived_conflict_constraint(&stmt.table_name, stmt.on_conflict.as_ref())?;
+        self.reject_index_derived_conflict_constraint(
+            &stmt.table_name,
+            stmt.on_conflict.as_ref(),
+            Self::write_txn_of(&target),
+        )?;
         let _sparsevec_limits_scope = self.sparsevec_limits_scope();
         let bound = crate::sql::parser::bind_insert_form(stmt, &schema)?;
         // 生成列（TABLE-50・Issue #3328）の計算点が結線された SQL 表層の書き込み区間。ファイル形は結線しない
@@ -21857,17 +21954,10 @@ impl EngineCore {
                 )
             }
             crate::sql::parser::BoundInsertForm::File(bound) => {
-                // SQL-80・Issue #3313: ファイル形のチャンク化は確定済みカタログからスキーマを引くため、
-                // 同じ Tx で作った表・追加した列を解決できない。結線（#3311）まで `0A000` で拒否する。
-                if crate::sql::txn_overlay::overlay_active(&self.storage) {
-                    return Err(
-                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                            "file-form INSERT is not supported after DDL inside a transaction block yet",
-                        ),
-                    );
-                }
                 // 明示トランザクション内でも受理する（Issue #1353）。埋め込み I/O は BEGIN
                 // 時点で保持済みの単一ライタの下・セッションの `max_duration` の範囲で行う。
+                // DDL を積んだ Tx でも受理する（Issue #3548）。チャンク化段のスキーマ（ベクトル次元）は
+                // `target` に合わせた読み取り源（共有 write txn）から引く（`sql::exec::execute_file_insert`）。
                 crate::sql::exec::execute_file_insert(
                     target,
                     &self.storage,
@@ -21921,24 +22011,18 @@ impl EngineCore {
         self.validate_row_count_chunk_limit(stmt.rows.len())?;
         let schema = match lookup.take_schema(&stmt.table_name) {
             Some(schema) => schema,
-            None => self
-                .storage
-                .get_table_schema(&stmt.table_name)
-                .map_err(|e| match e {
-                    CatalogError::TableNotFound(name) => {
-                        crate::sql::allowlist::SqlSurfaceError::UndefinedTable { name }
-                    }
-                    _ => crate::sql::allowlist::SqlSurfaceError::Internal {
-                        detail: "failed to load table schema".to_string(),
-                    },
-                })?,
+            None => self.dml_table_schema(&target, &stmt.table_name)?,
         };
         let returning =
             crate::sql::parser::bind_returning_with_udfs(stmt.returning.as_ref(), &schema, udfs)?
                 .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "execute_insert_returning_form called without RETURNING".to_string(),
             })?;
-        self.reject_index_derived_conflict_constraint(&stmt.table_name, stmt.on_conflict.as_ref())?;
+        self.reject_index_derived_conflict_constraint(
+            &stmt.table_name,
+            stmt.on_conflict.as_ref(),
+            Self::write_txn_of(&target),
+        )?;
         let _sparsevec_limits_scope = self.sparsevec_limits_scope();
         let bound = crate::sql::parser::bind_insert_form(stmt, &schema)?;
         // 生成列の計算点が結線された SQL 表層の書き込み区間（Issue #3328）。
@@ -23448,6 +23532,7 @@ impl EngineCore {
             self.reject_index_derived_conflict_constraint(
                 &stmt.table_name,
                 stmt.on_conflict.as_ref(),
+                None,
             )?;
             let _sparsevec_limits_scope = self.sparsevec_limits_scope();
             let bound = crate::sql::parser::bind_insert_form(&stmt, &schema)?;

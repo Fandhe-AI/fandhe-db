@@ -4,7 +4,7 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、各形が共有 write txn 上で自動コミット
 //! 版と同じ本体（`*_in_txn`）を通り、COMMIT で確定・ROLLBACK で痕跡なしになること、既存行の違反・型変換不能で
 //! PostgreSQL と同じ SQLSTATE（23505・23514・23503・22P02）の失敗になること、別テナントから見えないことを固定する。
-//! 改名・制約削除の後は古い権限情報を読まないよう後続の非 DDL 文を拒否する（受け皿は #3549）。
+//! 改名・制約削除の後は古い権限情報を読まないよう後続の非 DDL 文を拒否する（受け皿は #3533）。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -421,10 +421,10 @@ fn rename_table_commit_and_rollback() {
     violation(&core, "ALTER TABLE u RENAME TO t2", "42P07");
 }
 
-/// tracked: #3549
+/// tracked: #3533
 #[test]
 fn statements_after_rename_or_drop_constraint_are_rejected_fail_closed() {
-    // 古い ACL・カタログで読まないための暫定拒否（受け皿 #3549）。ROLLBACK で痕跡は残らない。
+    // 古い ACL・カタログで読まないための暫定拒否（受け皿 #3533）。ROLLBACK で痕跡は残らない。
     let (core, _g) = setup("sql3552-after-rename");
     auto(
         &core,
@@ -627,8 +627,8 @@ fn rename_undone_by_rollback_to_commits_with_the_original_table_intact() {
 }
 
 /// 同じ Tx の UPDATE・DELETE・TRUNCATE（Issue #3546）は、改名・制約削除の後は `0A000`（古い権限・スキーマで
-/// 実行しない契約。受け皿 #3549）。
-// tracked: #3549
+/// 実行しない契約。受け皿 #3533）。
+// tracked: #3533
 #[test]
 fn update_delete_truncate_after_rename_or_drop_constraint_are_rejected_with_0a000() {
     for ddl in [
