@@ -802,3 +802,93 @@ fn statement_whose_parameter_type_changed_by_alter_column_type_is_rejected() {
     assert_eq!(err.wire_code(), "0A000");
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
+
+/// #3548（`INSERT ... SELECT` を write txn で束縛する）と #3551（拡張クエリの Parse・Bind・Describe・Execute）の統合:
+/// 同じ Tx で追加した列を挿入先に含む `INSERT ... SELECT` を拡張クエリで送ると、Describe の束縛も
+/// 挿入先スキーマを write txn から読み、確定済みカタログの古い表で `42703` にしない。
+#[test]
+fn extended_insert_select_binds_target_schema_from_the_write_txn() {
+    let (core, _guard) = new_core("sql3551-insert-select-target");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN c TEXT",
+    );
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) VALUES (1, 'a') USING OPERATION_ID 'op-is-seed'",
+    );
+    ext_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id, body, c) SELECT id, body, body FROM u USING OPERATION_ID 'op-is-1'",
+        &[],
+    );
+    assert_eq!(
+        rows(ext_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id, c FROM t",
+            &[]
+        )),
+        1
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+}
+
+/// #3549（DROP の後の参照）と #3551 の統合: 同じ Tx で DROP した表を、拡張クエリの `INSERT ... SELECT`・`SELECT` が
+/// 確定済みカタログの表として読まない（`42P01`）。失敗した Tx は `Failed` になり、何も書かれない。
+#[test]
+fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
+    for sql in [
+        "INSERT INTO t (id, body) SELECT id, body FROM u USING OPERATION_ID 'op-drop-1'",
+        "SELECT id FROM u",
+    ] {
+        let (core, _guard) = new_core("sql3551-after-drop");
+        let mut session = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+        simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+        simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+        simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+        simple_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE u");
+        assert_eq!(
+            code(ext(&core, "alice", &mut session, &mut txn, sql, &[])),
+            Err("42P01"),
+            "{sql}"
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
+        assert_eq!(committed_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+    }
+}

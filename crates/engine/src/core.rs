@@ -8994,7 +8994,7 @@ impl EngineCore {
         // 重ね見が無ければ従来どおり確定済みカタログ（`describe_schema_overlaid` が `read_txn_with_schema` へ戻る）。
         let schema = match writer {
             Some(write_txn) => table_schema_in(write_txn, &stmt.table_name)?,
-            None => self.read_txn_with_schema(&stmt.table_name)?.1,
+            None => self.describe_schema_overlaid(&stmt.table_name)?,
         };
         let bound = crate::sql::insert_select::bind(stmt, &schema, &source, session.udfs())?;
         // `ON CONFLICT` 併用（Issue #2614）の静的な誤りは Describe 段・内側 SELECT の評価前に返す
