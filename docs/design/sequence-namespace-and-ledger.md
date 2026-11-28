@@ -480,7 +480,7 @@ INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[mi
   ROLLBACK では内部 ID のカウンタごと戻る
 - `ROLLBACK TO` は、表の作成前の savepoint へ戻した場合に表・暗黙 SEQUENCE の定義・状態行をまとめて消す。作成後の savepoint
   へ戻した場合は表と SEQUENCE の定義が残り、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは戻らず進んだままなので、
-  戻した後の採番は、同じプロセス内では（接続をまたいでも）進んだカーソルから続き、巻き戻した値は再び出ない
+  戻した後の採番は、同じ Tx 内では進んだカーソルから続き、巻き戻した値は再び出ない
   （`crates/engine/tests/sql_t40_up/sql80_txn_serial_columns.rs` の `rollback_to_savepoint_taken_after_create_keeps_table_and_sequence`）
 - 上の `ROLLBACK TO` の後でプロセスを開き直すと、メモリ上のカーソルは無く、永続の状態行（無ければ START）から再開するため、
   巻き戻した払い出し値が再発行され得る。固定している条件は、Tx 内で表を作り、作成後の savepoint を置き、採番してから `ROLLBACK TO` で戻し、

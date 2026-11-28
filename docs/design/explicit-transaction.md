@@ -1443,7 +1443,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
   作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE の
   定義も維持され、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは `Storage` が持つ `SequenceAllocator` にあり戻らない。
-  同じプロセス内では、接続をまたいでも進んだカーソルから採番が続き、巻き戻した値は再び出ない
+  同じ Tx 内では進んだカーソルから採番が続き、巻き戻した値は再び出ない
   （`sql80_txn_serial_columns.rs` の `rollback_to_savepoint_taken_after_create_keeps_table_and_sequence`）。
   一方、プロセスを開き直すとメモリ上のカーソルは無く、永続の状態行から（状態行が無ければ START から）再開するため、
   巻き戻した払い出し値が再発行され得る。固定している条件は、Tx 内で表を作り、作成後の savepoint を置き、採番してから
