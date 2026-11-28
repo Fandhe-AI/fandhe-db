@@ -892,3 +892,129 @@ fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
         assert_eq!(committed_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
     }
 }
+
+/// 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx の Execute は再 Bind しても拒否される。
+/// 一時表の文が永続表も参照しうるので受理せず拒否したまま（fail-closed）。文言は実態（再 Bind では直らない）に合わせる。
+#[test]
+// tracked: #3533
+fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
+    let (core, _guard) = new_core("sql3551-temp-route");
+    let mut session = session_for("alice");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TEMP TABLE tt (k BIGINT)",
+    )
+    .expect("temp table");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let prepared = parse(&core, &session, &txn, "SELECT k FROM tt").expect("parse");
+    let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind");
+    let err = execute(&core, "alice", &mut session, &mut txn, &portal).expect_err("rejected");
+    assert_eq!(err.wire_code(), "0A000");
+    let message = err.to_string();
+    assert!(message.contains("temporary tables"), "{message}");
+    assert!(!message.contains("bind it again"), "{message}");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// DROP の後に同名の表を作り直した Tx（`removed`）の拡張クエリは、簡易クエリと同じく `0A000` で拒否する。
+#[test]
+// tracked: #3533
+fn extended_statement_after_drop_and_recreate_of_the_same_name_is_rejected() {
+    let (core, _guard) = new_core("sql3551-recreate");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let simple_code = code(simple(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "SELECT id FROM t",
+    ));
+    assert_eq!(simple_code, Err("0A000"));
+    let mut txn2 = core.new_session_transaction();
+    let mut session2 = session_for("alice");
+    simple_ok(&core, "alice", &mut session2, &mut txn2, "BEGIN");
+    simple_ok(&core, "alice", &mut session2, &mut txn2, "DROP TABLE t");
+    simple_ok(&core, "alice", &mut session2, &mut txn2, CREATE_T);
+    assert_eq!(
+        code(ext(
+            &core,
+            "alice",
+            &mut session2,
+            &mut txn2,
+            "SELECT id FROM t",
+            &[]
+        )),
+        Err("0A000")
+    );
+}
+
+/// Describe（Bind の中の `describe_parsed_in_txn`）の `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、
+/// DDL 済みの Tx の重ね見の区間では索引名の判定を write txn で行えないため `0A000`（fail-closed。受け皿 #3533）。
+#[test]
+// tracked: #3533
+fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_is_rejected() {
+    let (core, _guard) = new_core("sql3551-on-constraint");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let prepared = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING \
+         USING OPERATION_ID 'op-oc-1'",
+    );
+    let outcome = prepared.and_then(|p| bind(&core, &session, &txn, &p, &[]).map(|_| ()));
+    assert_eq!(outcome.map_err(|e| e.wire_code()), Err("0A000"));
+}
+
+/// 公開 API の `bind_prepared_in_txn` の再 Parse の失敗は、SCHEMA 配下の表の内部キー（`#<id>.<name>`）を
+/// エラー文言に出さない（`refresh_prepared_in_txn` と同じく解決テナントで利用者向けの名前へ戻す）。
+#[test]
+fn bind_prepared_in_txn_reparse_failure_does_not_leak_internal_relation_keys() {
+    let (core, _guard) = new_core("sql3551-scrub");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let prepared = parse(&core, &session, &txn, "SELECT body FROM s.t").expect("parse");
+    // 別接続が列を落とし、同じ Tx が DDL を積むと、Bind の再 Parse が列の欠落で失敗する。
+    let mut other = session_for("alice");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut other,
+        "ALTER TABLE s.t DROP COLUMN body",
+    )
+    .expect("drop column");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let err = core
+        .bind_prepared_in_txn(&session, &txn, &prepared, &[])
+        .expect_err("column dropped after parse");
+    let message = err.to_string();
+    assert!(!message.contains('#'), "{message}");
+}
