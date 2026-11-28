@@ -1089,8 +1089,9 @@ fn savepoint_rollback_then_enum_array_table_in_the_same_txn() {
     );
 }
 
-/// SCHEMA 配下の型・表の形は #3547 で変えない（受け皿は #3533）。
-// tracked: #3533
+/// SCHEMA 配下の型・表の形は #3547 で変えない（受け皿は #3533）。SCHEMA 配下の表の `CREATE TABLE` は #3607 で
+/// 受理したが、ENUM 列を持つ形は受理しない（受け皿は #3609）。
+// tracked: #3533, #3609
 #[test]
 fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
     let (core, _g) = new_core("sql3547-schema");
@@ -1116,7 +1117,7 @@ fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
             &core,
             &mut session,
             &mut txn,
-            "CREATE TABLE s.ts (id BIGINT PRIMARY KEY)"
+            "CREATE TABLE s.ts (id BIGINT PRIMARY KEY, m s.mood)"
         ),
         "0A000"
     );
