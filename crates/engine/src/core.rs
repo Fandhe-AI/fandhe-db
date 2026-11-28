@@ -12988,6 +12988,21 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
+        self.describe_prepared_in_txn_observed(session, txn, prepared, &mut |_| {})
+    }
+
+    /// [`Self::describe_prepared_in_txn`] の本体。判定順・エラー契約・結果は公開入口と同一で、再解決後に
+    /// USAGE の再検査・表の権限検査・列の導出へ渡す文を `observe` へ 1 回だけ渡す。呼び出し元は公開入口
+    /// （no-op を渡す）と単体テストだけで、テストが Describe の選んだ型名の読み取り元（Bind と同じ writer の
+    /// 重ね見か確定済みカタログか）を、その文への権限の再検査結果で固定するための観測点（Issue #3619）。
+    pub(crate) fn describe_prepared_in_txn_observed(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &PreparedSql,
+        observe: &mut dyn FnMut(&PreparedSql),
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
         let result = (|| {
             // Issue #3551: DDL 済みの Tx では、再解決・列の導出を write txn 上のスキーマ（重ね見）で行う。
             let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
@@ -13025,6 +13040,7 @@ impl EngineCore {
                 Some(txn.catalog_view()),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
+            observe(prepared);
             Self::check_prepared_for_session(session, prepared)?;
             // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、
             // 両方の時点で満たすときだけ通す（Issue #3561。列は `BEGIN` 時点から導く）。
