@@ -1001,3 +1001,63 @@ fn extended_path_after_ddl_does_not_cross_tenants() {
 }
 
 const CREATE_U: &str = "CREATE TABLE u (id BIGINT PRIMARY KEY);";
+
+/// SCHEMA 配下の表の `CREATE TABLE` を、psql 形（文末 `;`）の `BEGIN`／`COMMIT` と `ROLLBACK` で通す
+/// （Issue #3607）。COMMIT で確定し、ROLLBACK では表が残らない。存在しない SCHEMA は `3F000` で Tx が失敗する。
+#[test]
+fn psql_style_create_table_inside_a_schema_commits_and_rolls_back() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO s.t (id, body) VALUES (1, 'x');",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "s.t"), 1);
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.u (id BIGINT PRIMARY KEY);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT id FROM s.u LIMIT 1;", "42P01", b'I');
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_error(
+        &mut stream,
+        "CREATE TABLE nosuch.x (id BIGINT PRIMARY KEY);",
+        "3F000",
+        b'E',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+
+/// 暗黙トランザクション（複数文メッセージ）でも SCHEMA 配下の表の作成と挿入が 1 つの単位で確定する。
+#[test]
+fn implicit_transaction_message_with_a_schema_table_commits_as_a_whole() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    send_simple_query(
+        &mut stream,
+        "CREATE TABLE s.a (id BIGINT PRIMARY KEY, body TEXT); \
+         INSERT INTO s.a (id, body) VALUES (1, 'x') USING OPERATION_ID 'imp-schema-1'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "s.a"), 1);
+}
