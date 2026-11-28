@@ -106,7 +106,8 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
-/// `INSERT ... VALUES`・読み取り（`INSERT ... SELECT` は結線まで拒否）（`USING PLAN`・`EXPLAIN`・ルーチン呼び出し・集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。
+/// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り
+/// （`USING PLAN`・`EXPLAIN`・ルーチン呼び出し・集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。
 /// 後続の参照を結線していない形の DDL（`removed`。`DROP VIEW`・`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`、消した名前の再作成。受け皿は #3533）を積んだ後は、確定済みカタログでの解析・
 /// ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。
@@ -197,9 +198,16 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::CreateType(_)
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
-        // `INSERT ... SELECT` は挿入先スキーマを確定済みカタログから取得する（束縛・実行とも）ため、同じ Tx で
-        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3548）。
         ParsedSql::Insert(_) => !removed && !schema_changed,
+        // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
+        // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
+        // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
+        // 形（下の `post_ddl_read_allowed`）に限る。再帰 CTE・評価後射影形ビュー・集合返却関数・matview・
+        // ルーチン呼び出し・`USING PLAN` は `0A000` のまま（受け皿は #3533）。`removed` の Tx は #3533 まで `0A000`、
+        // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
+        ParsedSql::InsertSelect(v) => {
+            !removed && !schema_changed && post_ddl_read_allowed(session, &v.query)
+        }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、`UPDATE ... FROM`・
@@ -223,16 +231,7 @@ pub(super) fn check_post_ddl_statement(
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_) => true,
-            Statement::Select(v) => !removed && !schema_changed && v.using_plan().is_none(),
-            Statement::Aggregate(_)
-            | Statement::Scan(_)
-            | Statement::Join(_)
-            | Statement::SetOperation(_) => !removed && !schema_changed,
-            Statement::ConstSelect(v) => {
-                !removed
-                    && !schema_changed
-                    && !crate::sql::const_select::calls_routine(v, session.udfs())
-            }
+            read if post_ddl_read_allowed(session, read) => !removed && !schema_changed,
             _ => false,
         },
         _ => false,
@@ -243,6 +242,24 @@ pub(super) fn check_post_ddl_statement(
         Err(SqlSurfaceError::transaction_feature_not_supported(
             "this statement is not supported after DDL inside a transaction block yet",
         ))
+    }
+}
+
+/// DDL を積んだ Tx で、読み取り文 `stmt` を write txn 上で束縛・評価してよい形か（Issue #3548）。最上位の読み取りと、
+/// `INSERT ... SELECT` の内側 SELECT が同じ判定を共有する（判定を 2 か所に持たない）。許可するのは `USING PLAN`
+/// を持たない `Select`・`Aggregate`・`Scan`・`Join`・`SetOperation` と、ルーチンを呼ばない `ConstSelect`。
+/// それ以外（再帰 CTE・評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN`）は
+/// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。`removed`・`schema_changed` の判定は
+/// 呼び出し元が行う。
+fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(v) => v.using_plan().is_none(),
+        Statement::Aggregate(_)
+        | Statement::Scan(_)
+        | Statement::Join(_)
+        | Statement::SetOperation(_) => true,
+        Statement::ConstSelect(v) => !crate::sql::const_select::calls_routine(v, session.udfs()),
+        _ => false,
     }
 }
 
@@ -309,6 +326,18 @@ pub(super) fn check_post_ddl_triggers(
                 bits |= TriggerEvents::UPDATE;
             }
             (vec![stmt.table_name.clone()], bits, false)
+        }
+        // Issue #3548・#3549: `INSERT ... SELECT` も `INSERT ... VALUES` と同じ規則で判定する（`dropped` の Tx に限る。
+        // 内側 SELECT の評価はトリガ本体と無関係のため、対象表の INSERT（と `ON CONFLICT DO UPDATE` の UPDATE）だけを数える）。
+        ParsedSql::InsertSelect(v) if txn.ddl_dropped() => {
+            let mut bits = TriggerEvents::INSERT;
+            if matches!(
+                v.on_conflict.as_ref().map(|c| &c.action),
+                Some(crate::sql::allowlist::OnConflictAction::DoUpdate { .. })
+            ) {
+                bits |= TriggerEvents::UPDATE;
+            }
+            (vec![v.table_name.clone()], bits, false)
         }
         _ => return Ok(()),
     };

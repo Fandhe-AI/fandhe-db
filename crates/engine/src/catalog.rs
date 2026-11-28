@@ -2224,7 +2224,7 @@ pub(crate) fn hnsw_default_metric_in_txn(
 /// [`INDEX_CATALOG_TABLE`] に登録済みかを write txn 内で判定する。`ALTER TABLE ... DROP
 /// CONSTRAINT` が索引由来の UNIQUE 制約を制約として扱わないための判定に使う。索引カタログ未作成は
 /// `false`。値の破損は `CorruptSchema` で fail-closed に返す。
-fn unique_index_def_for_table_in_txn(
+pub(crate) fn unique_index_def_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
     name: &str,
