@@ -19496,6 +19496,7 @@ pub(crate) fn truncate_closure_interruptible_in_txn(
 /// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
 /// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。
 /// 各表の走査は [`MAX_LIST_TABLES`] 件で打ち切り、超過は `Err`（fail-closed）。
+#[cfg(test)]
 pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSource>(
     src: &R,
 ) -> Result<std::collections::HashSet<String>> {
