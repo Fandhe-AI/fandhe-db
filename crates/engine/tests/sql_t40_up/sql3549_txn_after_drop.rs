@@ -494,7 +494,7 @@ fn tx_code_after_commit(core: &EngineCore) -> &'static str {
 }
 
 #[test]
-// tracked: #3548
+// tracked: #3533
 fn on_conflict_after_dropping_the_arbiter_index_is_never_silently_accepted() {
     // 裁定役の一意索引を消した後の `ON CONFLICT (col)`。PG は `42P10`。確定済みの索引カタログで推論して
     // 消した索引を使う fail-open にならないこと（受理するなら重複は 23505 ではなく挿入される）を固定する。

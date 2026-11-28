@@ -84,6 +84,15 @@ struct EvalPlan {
     cap: usize,
 }
 
+/// `eval_matview_body_for` の上限と中断確認の指定（引数の数を抑えるための束ね）。
+/// `cap` は文脈ごとの行数上限、`interruptible` は変換ループの行ごとの中断確認の有無
+/// （Tx 内の CREATE だけ真。Issue #3555）。
+#[derive(Clone, Copy)]
+struct EvalLimits {
+    cap: usize,
+    interruptible: bool,
+}
+
 impl EngineCore {
     /// 実体化の対象文脈を解決する（`CREATE`〔本 Issue〕と後続の `REFRESH`〔#1665〕が共有する）。
     /// 注入済みの集合があればそれを、無ければ作成/更新したセッションの文脈だけを返す。
@@ -319,9 +328,17 @@ impl EngineCore {
                     crate::interrupt::check()?;
                 }
                 let is_creator = ContextKey::from_context(&ctx) == creator_key;
-                let rows = match self
-                    .eval_matview_body_for(write_txn, &ctx, session, &plan, &columns, cap)
-                {
+                let rows = match self.eval_matview_body_for(
+                    write_txn,
+                    &ctx,
+                    session,
+                    &plan,
+                    &columns,
+                    EvalLimits {
+                        cap,
+                        interruptible: in_txn,
+                    },
+                ) {
                     Ok(rows) => rows,
                     // Tx 内は期限切れ・切断を文脈によらず伝播する（握りつぶすと期限超過後に成功を返しうる。
                     // 実行者が全文脈を包含しているため、他文脈の期限切れを返しても他テナントの負荷は見えない）。
@@ -464,7 +481,11 @@ impl EngineCore {
                 session,
                 &plan,
                 &def.columns,
-                cap,
+                // REFRESH は autocommit のみ（Tx 内の受理は #3632 の判断待ち）。確認は足さず main のまま。
+                EvalLimits {
+                    cap,
+                    interruptible: false,
+                },
             ) {
                 Ok(rows) => rows,
                 Err(_) if !is_refresher => continue,
@@ -519,6 +540,11 @@ impl EngineCore {
 
     /// 本文を文脈 `ctx` の `PolicyContext` で評価し、実体の行値へ変換する。行数が `cap` を超えたら
     /// `54000`（文脈ごとに数え、合計では数えない）。
+    ///
+    /// `limits.interruptible` が真のとき、行値への変換ループで行ごとに期限・切断を確認する（Issue #3555）。
+    /// 呼び出し元は `create_materialized_view_body`（Tx 内の CREATE のみ真）と
+    /// `execute_refresh_materialized_view`（常に偽）。autocommit は main の確認点のまま（扱いは #3632）。
+    /// 検出した `57014`・`54000` は呼び出し元が Tx 内では文脈によらず伝播する。
     fn eval_matview_body_for(
         &self,
         read_txn: &impl crate::storage::read_source::ReadSource,
@@ -526,8 +552,9 @@ impl EngineCore {
         creator_session: &SessionState,
         plan: &EvalPlan,
         columns: &[crate::catalog::ColumnDef],
-        cap: usize,
+        limits: EvalLimits,
     ) -> Result<Vec<Vec<Value>>, SqlSurfaceError> {
+        let EvalLimits { cap, interruptible } = limits;
         // 評価用セッションは UDF・検索モードを引き継がず（本文は UDF に依存できない）、
         // 作成者の TimeZone だけを写す。
         let mut eval_session = SessionState::default();
@@ -560,6 +587,9 @@ impl EngineCore {
                 detail: "internal error".to_string(),
             })?;
         for row in result.rows {
+            if interruptible {
+                crate::interrupt::check()?;
+            }
             if row.cells.len() != columns.len() {
                 return Err(SqlSurfaceError::Internal {
                     detail: "materialized view body changed during the statement".to_string(),

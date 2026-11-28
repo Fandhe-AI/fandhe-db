@@ -821,8 +821,8 @@ fn expiry_inside_the_row_loops_of_a_create_is_detected_and_propagated() {
     );
     let sql = "CREATE MATERIALIZED VIEW mv_rows AS SELECT body FROM docs";
     let total = total_check_points(&core, sql);
-    // 行ごとの確認（符号化・挿入）が足されているため、確認数は行数（1101）を十分に超える。
-    assert!(total > 2 * 1100, "total check points: {total}");
+    // 行ごとの確認（変換・符号化・一意性検査・挿入）が足されているため、確認数は 1 行あたり 5 を超える。
+    assert!(total > 5 * 1100, "total check points: {total}");
     let absent = || {
         assert_eq!(
             auto_code(&core, "alice", "SELECT body FROM mv_rows"),
@@ -1136,3 +1136,87 @@ fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table
         }
     }
 }
+/// alice の可視行を `rows` 件足す（1 文の複数行 INSERT。operation id は `op` で一意にする）。
+fn seed_alice_rows(core: &EngineCore, rows: u64, op: &str) {
+    // 1 文のトークン数に上限があるため、1000 行ずつの INSERT に分ける。
+    let ids: Vec<u64> = (10..10 + rows).collect();
+    for (n, chunk) in ids.chunks(1000).enumerate() {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|id| format!("({id}, '[1.0, 0.0]', 'ja', 'r{id}')"))
+            .collect();
+        auto_ok(
+            core,
+            "alice",
+            &format!(
+                "INSERT INTO docs (id, embedding, lang, body) VALUES {} USING OPERATION_ID '{op}-{n}'",
+                values.join(", ")
+            ),
+        );
+    }
+}
+
+/// Tx 内の CREATE は、本文の結果を行値へ変換する区間（`eval_matview_body_for`）でも行ごとに期限・切断を確認する
+/// （Issue #3555。SQL-80・TABLE-42 のポインタ）。行数を 1100 と 2200 にした総確認数の差が、1 行あたり
+/// 変換区間の 1 回分を含む値以上であることで固定する（変換区間の確認を外すと差が下回る）。
+/// どの確認点で切れても `57014` で成功へ進まず、定義と実体が残らない。
+#[test]
+fn expiry_in_the_conversion_loop_of_a_create_is_detected() {
+    let sql = "CREATE MATERIALIZED VIEW mv_conv AS SELECT body FROM docs";
+    let (small, _g1) = new_core("s80-mv-conv-small");
+    seed_alice_rows(&small, 1100, "op-conv-small");
+    let (large, _g2) = new_core("s80-mv-conv-large");
+    seed_alice_rows(&large, 2200, "op-conv-large");
+    let total_small = total_check_points(&small, sql);
+    let total_large = total_check_points(&large, sql);
+    eprintln!("conv totals: small={total_small} large={total_large}");
+    let per_row_diff = total_large - total_small;
+    assert!(
+        per_row_diff >= 1100 * CHECKS_PER_ROW,
+        "check points per row: diff={per_row_diff}"
+    );
+    for fire_after in [total_small / 3, total_small / 2, total_small - 5] {
+        assert_eq!(
+            tx_expiring_after(&small, sql, fire_after),
+            "57014",
+            "fire_after={fire_after}"
+        );
+        assert_eq!(
+            auto_code(&small, "alice", "SELECT body FROM mv_conv"),
+            "42P01"
+        );
+    }
+}
+
+/// autocommit の CREATE・REFRESH の行数あたりの確認回数は、main と変わらない（変換区間の確認は Tx 内の CREATE
+/// だけ。autocommit の扱いは #3632）。
+#[test]
+fn autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check() {
+    let (small, _g1) = new_core("s80-mv-conv-auto-small");
+    seed_alice_rows(&small, 1100, "op-auto-small");
+    let (large, _g2) = new_core("s80-mv-conv-auto-large");
+    seed_alice_rows(&large, 2200, "op-auto-large");
+    let create = "CREATE MATERIALIZED VIEW mv_conv AS SELECT body FROM docs";
+    let (r1, create_small) = autocommit_with_probe(&small, create, u32::MAX);
+    r1.unwrap_or_else(|e| panic!("{e:?}"));
+    let (r2, create_large) = autocommit_with_probe(&large, create, u32::MAX);
+    r2.unwrap_or_else(|e| panic!("{e:?}"));
+    let refresh = "REFRESH MATERIALIZED VIEW mv_conv";
+    let (r3, refresh_small) = autocommit_with_probe(&small, refresh, u32::MAX);
+    r3.unwrap_or_else(|e| panic!("{e:?}"));
+    let (r4, refresh_large) = autocommit_with_probe(&large, refresh, u32::MAX);
+    r4.unwrap_or_else(|e| panic!("{e:?}"));
+    eprintln!(
+        "auto diffs: create={} refresh={}",
+        create_large - create_small,
+        refresh_large - refresh_small
+    );
+    assert_eq!(create_large - create_small, AUTOCOMMIT_CREATE_DIFF);
+    assert_eq!(refresh_large - refresh_small, AUTOCOMMIT_REFRESH_DIFF);
+}
+
+/// 変換区間を含めた Tx 内の CREATE の、1 行あたりの確認数の下限（変換区間の確認を足す前の実測は 4）。
+const CHECKS_PER_ROW: u32 = 5;
+/// autocommit の CREATE・REFRESH の、1100 行の差に対する確認回数の差（main の実測値。1 行あたり 2）。
+const AUTOCOMMIT_CREATE_DIFF: u32 = 2200;
+const AUTOCOMMIT_REFRESH_DIFF: u32 = 2200;

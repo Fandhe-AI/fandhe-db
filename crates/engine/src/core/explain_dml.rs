@@ -93,11 +93,29 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &crate::sql::mode::SessionState,
         explain: &ExplainDml,
+        // Issue #3550: DDL を積んだ Tx は対象表のスキーマを共有 write txn から読む（`None` は確定済みカタログ）。
+        schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
+        // 結合形・`MERGE` は独自の read txn（確定済みカタログ）を開くため、DDL を積んだ Tx では未結線
+        // （受け皿は #3533。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
+        if schema_txn.is_some()
+            && matches!(
+                explain,
+                ExplainDml::UpdateFrom(_) | ExplainDml::DeleteUsing(_) | ExplainDml::Merge(_)
+            )
+        {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after DDL inside a transaction block yet",
+            ));
+        }
+        let load_schema = |table: &str| match schema_txn {
+            Some(w) => self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), table),
+            None => self.load_table_schema_for_dml(table),
+        };
         let shape = match explain {
             ExplainDml::Delete(stmt) => {
-                let schema = self.load_table_schema_for_dml(stmt.table_name())?;
+                let schema = load_schema(stmt.table_name())?;
                 // 通常実行（returning_form_pre）と同じ順序で RETURNING を先に束縛し、wire_code を一致させる。
                 crate::sql::parser::bind_returning_with_udfs(stmt.returning(), &schema, udfs)?;
                 let (bound, _hash) = Self::prepare_predicate_delete(stmt, stmt, &schema, udfs)?;
@@ -109,7 +127,7 @@ impl EngineCore {
                 }
             }
             ExplainDml::Update(stmt) => {
-                let schema = self.load_table_schema_for_dml(stmt.table_name())?;
+                let schema = load_schema(stmt.table_name())?;
                 // 通常実行（returning_form_pre）と同じ順序で RETURNING を先に束縛し、wire_code を一致させる。
                 crate::sql::parser::bind_returning_with_udfs(stmt.returning(), &schema, udfs)?;
                 let set_columns: Vec<&str> =

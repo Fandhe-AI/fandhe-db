@@ -30,7 +30,7 @@ branch protection（classic）は未設定。主なジョブ名:
 
 | 区分 | 必須チェック名 |
 | ---- | -------------- |
-| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（マージ後に必須へ追加予定）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`（マージ後に必須へ追加予定）・`scripts-test`・`simd-codegen-check`・`cross-check` |
+| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名は必須にしない）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
 | `ci.yml` の reusable（lint-docs） | `lint-docs / markdownlint`・`lint-docs / yamllint`・`lint-docs / editorconfig-checker`・`lint-docs / commitlint`・`lint-docs / lint-docs-complete`（集約） |
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
 | `ai-review.yml` | `skip-guard`・`codex / preflight`・`codex / review`・`codex / post_feedback` |
@@ -68,9 +68,12 @@ branch protection（classic）は未設定。主なジョブ名:
    例外の `main-red-notify.yml` は、`ci.yml` の run の完了を `workflow_run` で受けるため別ワークフローにしている（上の「発火条件の方針」）
 2. 必須にするジョブ名は ruleset の更新が要る。命名は既存ジョブ（kebab-case）に揃える
 3. 独立ジョブ（生の steps）は `permissions: contents: read`・`timeout-minutes`・SHA 固定の `actions/checkout`（`fetch-depth` は既定の 1 のまま。ただし `rejection-pin-check` は `origin/main` との merge-base を取るため `fetch-depth: 0`。submodule は取得しない）にする
-4. 不要な `needs` を作らない（独立ジョブは並列）。逆に、セットアップ（checkout・toolchain）が実行時間を支配する小さなジョブは統合を検討する
+4. 不要な `needs` を作らない（独立ジョブは並列）。ジョブを matrix で分割するときは、`strategy.fail-fast: false` にし、
+   既存の必須チェック名を持つ集約ジョブ（`needs` + `if: always()` で、`needs.<id>.result` が `success` のときだけ成功）を置いて
+   ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。分割は target 単位にし、
+   全 target がちょうど 1 つの shard に入ることを実行前に検査する（`scripts/change_log_oracle.sh`）。逆に、セットアップ（checkout・toolchain）が実行時間を支配する小さなジョブは統合を検討する
 5. チェックの中身は `Makefile`/`scripts/` の共通コマンド（`make <target>`）を呼ぶ。CI 独自にロジックを書かない（[makefile](./makefile.md)）。`ci` ターゲットとの対応も保つ
-6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たないため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
+6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たない（例外は rust-ci の test のキャッシュを restore だけする `change-log-oracle-shard`。下の「キャッシュ方針」）ため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
 7. lefthook と同じ検査を CI にも置くのは可（CI が正）。逆にフックへ重い検査を足さない
 8. 追加後に `actionlint` と `yamllint` を通し、PR 上の実測所要時間を PR 本文に記載する
 
@@ -107,9 +110,15 @@ gh run view <run-id> --json jobs --jq '.jobs[] | "\(.name)\t\((.completedAt|from
 
 ### 本リポで触れる範囲
 
-- キャッシュを持つのは reusable の `rust-ci`（`Fandhe-AI/actions` の `rust-base-ci.yml`）だけ。独立ジョブはキャッシュを持たない（上のチェックリスト 6）
+- キャッシュを保存するのは reusable の `rust-ci`（`Fandhe-AI/actions` の `rust-base-ci.yml`）だけ。独立ジョブはキャッシュを持たない（上のチェックリスト 6）
+- 例外: `change-log-oracle-shard`（`change-log-oracle` の分割の各 shard）は、cargo test の対象（`-p fandhe-db-engine --all-features`）の依存の成果物が rust-ci の test と一致するため、
+  rust-ci が main で保存した test のキャッシュを `actions/cache/restore` で**読むだけ**にする（保存しないので件数・容量は増えない）。
+  キーは共有側の test の key / restore-keys の形式（`fandhe-db-<OS>-test-v5-<rustc の版>-<Cargo.lock のハッシュ>`）を `ci.yml` に写しており、
+  共有側が形式を変えると cache miss になるだけで検査は変わらない（miss は `::warning::` で知らせる）。共有側の test のキーを変える PR が
+  入ったら（`v5` の bump・prefix・rustc の版の作り方）、`ci.yml` の `change-log-oracle-shard` の key・restore-keys・rustc の版の step を同じ形に直す
 - キー設計・restore-keys・保存前 prune は**共有側で決まる**。本リポの `ci.yml` から変えられるのは `cache`（`true`）・
   `cache-key-prefix`（`fandhe-db`）・`cache-save` だけ。キーや保存条件を変えたいときは、本リポに独自の `actions/cache` を足さず共有側へ PR を出す
+  （上の `change-log-oracle-shard` の restore は共有側のキーを読むだけで、キーも保存条件も変えない）
 - 共有側の改善（キーに rustc の版を入れる・キーの入力をルートの `Cargo.lock` に絞る・restore / save の分割と
   `cache-save` 入力の追加）は [Fandhe-AI/actions#165](https://github.com/Fandhe-AI/actions/pull/165) で対応済み（2026-10-11 マージ、`@latest` に反映）
 - **保存は main の push だけ**: `rust-ci` の `with:` に `cache-save: ${{ github.ref == 'refs/heads/main' }}` を渡し済み。
