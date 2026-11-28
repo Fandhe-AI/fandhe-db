@@ -46,7 +46,9 @@ branch protection（classic）は未設定。主なジョブ名:
 
 - `push` は default ブランチ（`main`）のみ。PR は `pull_request` で拾い、同一コミットの二重実行を作らない
 - `concurrency`: group は `${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}`（PR 番号を含める。head_ref のみだと fork 間で同名ブランチの別 PR が cancel し合う）。
-  `cancel-in-progress` は PR のみ（`${{ github.event_name == 'pull_request' }}`）。main への push・release・schedule は cancel しない
+  `ci.yml` の `cancel-in-progress` は PR と main への push（`${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}`）。
+  main は squash だけの一直線の履歴で最新の commit を必ず全体検査し、最新の run が赤なら `main-red-notify.yml` が Issue で知らせる（組織の CI 方針 Fandhe-AI/actions#227）。
+  release・schedule・`workflow_dispatch`・Issue を書き込む workflow（`release.yml`・`sync-issue-behavior-ids.yml`・`update-external.yml`）は cancel しない
 - **必須チェックを含む workflow に workflow 単位の `paths` / `paths-ignore` を付けない**（対象外 PR で check が生成されず pending のままマージ不能になる）。
   ジョブ内で変更検知する場合は `detect-features.yml` の `detect-changes` と同型にする（PR の変更ファイル一覧 API で判定し、失敗は fail-closed で「変更あり」）
 - **検証ジョブの skip 化・弱体化は AGENTS.md「CI・ワークフローの改変」で P1 扱い**。docs のみの PR で `ci.yml` の独立ジョブを省略する案

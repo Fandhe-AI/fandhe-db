@@ -18,8 +18,13 @@ concurrency:
   # PR ごとに一意な番号を group に含める（head_ref のみだと fork 間で同名ブランチの
   # 別 PR が同一グループになり、互いの CI を cancel し合う。PR #4 codex P2 指摘）
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # PR のみ古い run を cancel する。main への push は連続マージでも各コミットの結果を残す
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # PR と main への push は、新しい run が来たら古い run を cancel する（組織の CI 方針。Fandhe-AI/actions#227）。
+  # main は squash マージだけの一直線の履歴で、最新の commit は必ず全体を検査する。cancel された古い commit の
+  # 変更は新しい commit の run が含めて検査し、最新の run が赤なら main-red-notify.yml が Issue で知らせる。
+  # 本 workflow に workflow_dispatch・schedule は無い（足すときは group を分けて cancel しないようにする）
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   # --------------------------------------------------
