@@ -51,7 +51,8 @@ branch protection（classic）は未設定。主なジョブ名:
   ジョブ内で変更検知する場合は `detect-features.yml` の `detect-changes` と同型にする（PR の変更ファイル一覧 API で判定し、失敗は fail-closed で「変更あり」）
 - **検証ジョブの skip 化・弱体化は AGENTS.md「CI・ワークフローの改変」で P1 扱い**。docs のみの PR で `ci.yml` の独立ジョブを省略する案
   （`ci-changes` ジョブ + `if:`）は codex review が P1 として指摘したため採用していない。導入するには AGENTS.md の例外をオーナーが先に合意すること。
-  同様に `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する
+  同様に既存の workflow のジョブへの `permissions` の追加（`pull-requests: read` 等）も P1 のため、既存の `contents: read` の範囲で実現する
+  （例外は下の `main-red-notify.yml`。PR のコードを動かさない別 workflow の notify ジョブだけに Issue の操作の権限を付ける）
 - draft PR は現状スキップしない（draft でも CI の早期フィードバックを得る運用）。スキップする場合は `ready_for_review` を `types` に含める
 - schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:00 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
 - `workflow_run`: `main-red-notify.yml` は `ci.yml`（`CI`）の main への push の run の完了で起動し、最新の run が success 以外なら
