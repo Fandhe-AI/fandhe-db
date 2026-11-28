@@ -30,7 +30,8 @@ mod statement_timeout;
 #[cfg(test)]
 pub(crate) use deadline::install_fire_at_nth_check;
 pub use deadline::{
-    checks_seen, current_deadline, install_fire_after_checks, DeadlineGuard, DeadlineScope,
+    checks_seen, current_deadline, install_fire_after_checks,
+    install_fire_after_checks_counting_immediate, probe_fired_site, DeadlineGuard, DeadlineScope,
     StatementDeadline,
 };
 pub(crate) use deadline::{effective_lock_wait, is_expired_now, lock_wait_error};
@@ -164,7 +165,7 @@ fn record_site(site: &'static str, before: u64, fired: bool) {
 pub(crate) fn check_now_reason_at(site: &'static str) -> Result<(), InterruptReason> {
     #[cfg(test)]
     let before = clock_reads();
-    let r = check_now_reason();
+    let r = check_now_reason_site(Some(site));
     #[cfg(test)]
     record_site(site, before, r.is_err());
     #[cfg(not(test))]
@@ -176,7 +177,7 @@ pub(crate) fn check_now_reason_at(site: &'static str) -> Result<(), InterruptRea
 pub(crate) fn check_reason_at(site: &'static str) -> Result<(), InterruptReason> {
     #[cfg(test)]
     let before = clock_reads();
-    let r = check_reason();
+    let r = check_reason_inner(false, Some(site));
     #[cfg(test)]
     record_site(site, before, r.is_err());
     #[cfg(not(test))]
@@ -272,17 +273,19 @@ pub(crate) fn check() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
 /// `BatchSearchError` など。#1953）が自分のエラー型へ写すための確認点で、判定は [`check`] と
 /// 同一（ビット同一の挙動）。
 pub(crate) fn check_reason() -> Result<(), InterruptReason> {
-    check_reason_inner(false)
+    check_reason_inner(false, None)
 }
 
 /// [`check_reason`] の本体。`force` が真なら内部の [`CHECK_STRIDE`] 間引きを飛ばして、
 /// 抑止 → 期限 → poll スタックの順に即時評価する（Issue #3208。[`RowCheck`] 専用）。
-fn check_reason_inner(force: bool) -> Result<(), InterruptReason> {
+///
+/// `site` は確認点の名前（無名なら `None`）。結合テスト用プローブの発火位置の記録にだけ使い、判定には影響しない。
+fn check_reason_inner(force: bool, site: Option<&'static str>) -> Result<(), InterruptReason> {
     if SUPPRESSED.with(Cell::get) > 0 {
         return Ok(());
     }
     // デッドラインは poll スタックと独立に評価する（無効時は時計を読まない）。
-    if let Some(reason) = deadline::poll(force) {
+    if let Some(reason) = deadline::poll(force, site) {
         return Err(reason);
     }
     let fired = STACK.with(|s| {
@@ -365,7 +368,7 @@ pub(crate) fn check_now() -> Result<(), crate::sql::allowlist::SqlSurfaceError> 
 pub(crate) fn check_now_at(site: &'static str) -> Result<(), InterruptReason> {
     #[cfg(test)]
     let before = clock_reads();
-    let r = match check_now() {
+    let r = match check_due_at(Some(site)) {
         Err(crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason }) => Err(reason),
         _ => Ok(()),
     };
@@ -380,7 +383,14 @@ pub(crate) fn check_now_at(site: &'static str) -> Result<(), InterruptReason> {
 #[cold]
 #[inline(never)]
 fn check_due() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
-    check_reason_inner(true)
+    check_due_at(None)
+}
+
+/// [`check_due`] に確認点の名前を渡す版（判定は同一）。
+#[cold]
+#[inline(never)]
+fn check_due_at(site: Option<&'static str>) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+    check_reason_inner(true, site)
         .map_err(|reason| crate::sql::allowlist::SqlSurfaceError::QueryCanceled { reason })
 }
 
@@ -388,8 +398,21 @@ fn check_due() -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
 /// 届かない確認点）用の即時確認（#1953。SQL-71 のポインタ）。stride 間引きをせず毎回時計を
 /// 読む。`suppressed` 区間では no-op、デッドライン無効時は時計を読まない。
 pub(crate) fn check_now_reason() -> Result<(), InterruptReason> {
+    check_now_reason_site(None)
+}
+
+/// [`check_now_reason`] の本体。`site` は確認点の名前（無名なら `None`）。結合テスト用プローブ
+/// （[`install_fire_after_checks_counting_immediate`]）が有効なときだけ、時計を読まずに通過回数で判定する
+/// （`poll` の `fire_after` 腕と同じ。Issue #3611）。それ以外は従来どおり時計で即時判定する。
+fn check_now_reason_site(site: Option<&'static str>) -> Result<(), InterruptReason> {
     if SUPPRESSED.with(Cell::get) > 0 {
         return Ok(());
+    }
+    if deadline::probe_counts_immediate() {
+        return match deadline::poll(true, site) {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        };
     }
     current_deadline()
         .check()
@@ -487,6 +510,101 @@ mod tests {
         let mut rc = RowCheck::new();
         assert!(suppressed(|| rc.tick()).is_ok());
         assert_eq!(calls.get(), 0);
+    }
+
+    /// #3611: 結合テスト用プローブは即時確認点（`check_now_reason`・`check_now_reason_at`）も通過回数に数え、
+    /// `n` 回の通過の後の `n + 1` 回目で発火する。時計は読まず、発火後はラッチされる。
+    #[test]
+    fn counting_immediate_probe_counts_immediate_sites_without_reading_the_clock() {
+        let reads = clock_reads();
+        let _g = install_fire_after_checks_counting_immediate(2);
+        assert_eq!(probe_fired_site(), None);
+        assert!(check_now_reason_at("a").is_ok());
+        assert!(check_now_reason().is_ok());
+        assert_eq!(checks_seen(), 2);
+        assert_eq!(
+            check_now_reason_at("c"),
+            Err(InterruptReason::StatementTimeout)
+        );
+        assert_eq!(probe_fired_site(), Some("c"));
+        // ラッチ後の名前付き確認点は記録を上書きしない。
+        assert_eq!(
+            check_now_reason_at("d"),
+            Err(InterruptReason::StatementTimeout)
+        );
+        assert_eq!(check_reason_at("e"), Err(InterruptReason::StatementTimeout));
+        assert_eq!(probe_fired_site(), Some("c"));
+        assert_eq!(clock_reads(), reads, "the probe never reads the clock");
+    }
+
+    /// #3611: 名前の無い確認点で発火に遷移したら固定の印を返す。間引き付き・間引きなしの名前付き確認点も数える。
+    #[test]
+    fn counting_immediate_probe_marks_unnamed_and_counts_throttled_sites() {
+        {
+            let _g = install_fire_after_checks_counting_immediate(1);
+            assert!(check_reason_at("name_candidates").is_ok());
+            assert!(matches!(check(), Err(e) if e.wire_code() == "57014"));
+            assert_eq!(probe_fired_site(), Some("(unnamed)"));
+        }
+        assert_eq!(
+            probe_fired_site(),
+            None,
+            "drop restores the previous record"
+        );
+        let _g = install_fire_after_checks_counting_immediate(1);
+        assert!(check_now_at("x").is_ok());
+        assert!(check_reason_at("y").is_err());
+        assert_eq!(probe_fired_site(), Some("y"));
+    }
+
+    /// #3611: 入れ子の `DeadlineScope::install` と drop を通っても、プローブの設定・計数・発火位置は保たれる
+    /// （Tx 内 DDL が内側に期限を張る経路の再現）。
+    #[test]
+    fn counting_immediate_probe_survives_nested_scopes() {
+        let _g = install_fire_after_checks_counting_immediate(1);
+        {
+            let _inner = DeadlineScope::install(StatementDeadline::after(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+            ));
+            assert!(check_now_reason_at("a").is_ok());
+            assert_eq!(
+                check_now_reason_at("b"),
+                Err(InterruptReason::StatementTimeout)
+            );
+        }
+        assert_eq!(probe_fired_site(), Some("b"));
+    }
+
+    /// #3611: `suppressed` 区間では計数も発火もしない（`check_reason` と同じ）。
+    #[test]
+    fn counting_immediate_probe_is_silent_while_suppressed() {
+        let _g = install_fire_after_checks_counting_immediate(0);
+        assert!(suppressed(|| check_now_reason_at("a").is_ok()));
+        assert!(suppressed(|| check_reason_at("b").is_ok()));
+        assert_eq!(checks_seen(), 0);
+        assert_eq!(probe_fired_site(), None);
+        assert!(check_now_reason_at("c").is_err());
+        assert_eq!(probe_fired_site(), Some("c"));
+    }
+
+    /// #3611 の回帰ピン: 既存の `install_fire_after_checks` は即時確認点を数えず（従来どおり時計で判定する）、
+    /// 発火位置も記録しない。プローブが無効なら時計の読み出しも従来どおり。
+    #[test]
+    fn plain_probe_and_no_probe_keep_the_previous_immediate_behavior() {
+        {
+            let reads = clock_reads();
+            assert!(check_now_reason_at("a").is_ok());
+            assert_eq!(clock_reads(), reads, "no deadline: the clock is not read");
+            assert_eq!(probe_fired_site(), None);
+        }
+        let _g = install_fire_after_checks(5);
+        let reads = clock_reads();
+        // 期限は「今」に置かれるため、即時確認点は通過回数に関係なく時計で発火する。
+        assert!(check_now_reason_at("a").is_err());
+        assert_eq!(clock_reads(), reads + 1);
+        assert_eq!(checks_seen(), 0, "immediate sites are not counted");
+        assert_eq!(probe_fired_site(), None);
     }
 
     #[test]

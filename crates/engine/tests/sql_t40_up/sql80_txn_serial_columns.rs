@@ -9,7 +9,7 @@
 //! 自体が消えるため作り直すと START から始まる（PostgreSQL と同じ）。`sql80_txn_table_ddl.rs` と同じ流儀。
 
 use engine::core::EngineCore;
-use engine::interrupt::install_fire_after_checks;
+use engine::interrupt::{install_fire_after_checks_counting_immediate, probe_fired_site};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -559,24 +559,28 @@ fn rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_th
     assert_eq!(ids_of(&core, "alice", "s"), vec![1]);
 }
 
-/// 暗黙 SEQUENCE の作成途中の失敗の網羅（Issue #3553）。失敗の種類（期限切れ・制約違反・存在しない参照）×
+/// 暗黙 SEQUENCE の作成途中の失敗の網羅（Issue #3553・#3611）。失敗の種類（期限切れ・制約違反・存在しない参照）×
 /// savepoint（なし・作成前・作成後）× 終わり方（COMMIT・ROLLBACK・`ROLLBACK TO`）の全組み合わせで、次を固定する。
 ///
 /// - 失敗した文の後の Tx は `Failed`。`COMMIT` は `25P02` で何も確定しない（`ROLLBACK` だけが受理される）
 /// - 有効な savepoint（作成前・作成後とも）があれば `ROLLBACK TO` で復帰でき、途中まで積んだ暗黙 SEQUENCE は
 ///   表と一緒に戻る。復帰後の `COMMIT` で残るのは savepoint より前の書き込み（作成後の場合の先行表）だけ
 /// - savepoint が無ければ `ROLLBACK TO` は拒否され、Tx は `ROLLBACK` で終える（何も残らない）
-/// - どの組み合わせでも、表と暗黙 SEQUENCE は一緒に存在するか一緒に無く、孤児 SEQUENCE は残らない
+/// - どの組み合わせでも、表と暗黙 SEQUENCE（`id` 列・`a` 列の 2 本とも）は一緒に存在するか一緒に無く、孤児 SEQUENCE は残らない
 ///
-/// 期限切れは確認点の通過回数で発火位置を 0 から順に動かし、書き込み前・途中・完了後のどこで当たっても
-/// 同じ不変条件が成り立つことを確かめる（`install_fire_after_checks`。発火させる場合は必ず `57014`、`u32::MAX` は
-/// 期限なしで必ず成功）。
+/// 期限切れは `install_fire_after_checks_counting_immediate`（間引き付きの確認点に加えて、暗黙 SEQUENCE の作成本体の
+/// 即時確認点 `column`・`owner`・`acl`・`final` も通過回数に数える）で、確認点の通過回数 `n` を 0 から「期限切れに
+/// ならず成功する最初の `n`」まで掃引する。発火した確認点の名前は `probe_fired_site` で読み、`Sp` ごとに
+/// 名前付きの 5 つの確認点（`column`・`name_candidates`・`owner`・`acl`・`final`）が設計どおりの順に網羅されることを
+/// 固定する（確認点を消す・付け替えるとこの列が変わって落ちる）。期限切れの軸だけ現在ロールを束縛する
+/// （`acl` の確認点は表の作成者の予約があるときだけ通るため）。部分書き込みの後（2 本目の `column` 以降）と最後の
+/// 確認点（`final`）での中断でも、`ROLLBACK TO`・`COMMIT` の挙動と、復帰後の同じ文の再実行（名前の残骸なし）を確かめる。
 ///
 /// 固定していない経路: ストレージエラー等の `XX000`（`SessionTransaction::fail_for` が共有 write txn を破棄して
 /// 復帰不可にする）は fault-injection の経路が無く、この表には含めていない（設計記録に明記）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Failure {
-    /// `u32::MAX` は期限なし（成功）。それ以外は確認回数 `n` で期限切れを発火させる（`57014`）。
+    /// 確認回数 `n` で期限切れを発火させる（`57014`）。`n` が確認点の総数以上なら発火せず成功する。
     Deadline(u32),
     Constraint,
     MissingRef,
@@ -614,11 +618,30 @@ fn table_present(core: &EngineCore, name: &str) -> bool {
     }
 }
 
-fn run_midway_case(failure: Failure, sp: Sp, end: End) {
-    let label = format!("sql3553-matrix-{failure:?}-{sp:?}-{end:?}");
+/// 掃引する CREATE 文（暗黙 SEQUENCE を持つ列が 2 本）。
+const CREATE_V_TWO_SERIALS: &str = "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, a SERIAL)";
+
+/// 現在ロール `r`（`CREATE ROLE r` の作成順 1）を束縛した運用者セッション。
+fn role_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.bind_role_ids(1, 1);
+    session.allow_ddl();
+    session
+}
+
+/// 1 ケースを実行し、期限切れの軸では発火した確認点の名前（発火せず成功なら `None`）を返す。
+/// `recreate` が真なら（`ROLLBACK TO` の終わり方だけ）復帰後に同じ文を作り直して `COMMIT` し、名前の残骸が無いことも確かめる。
+fn run_midway_case(failure: Failure, sp: Sp, end: End, recreate: bool) -> Option<&'static str> {
+    let label = format!("sql3553-matrix-{failure:?}-{sp:?}-{end:?}-{recreate}");
     let (core, _g) = new_core(&label.replace(['(', ')'], ""));
     auto_ok(&core, "alice", "CREATE TABLE p (id TEXT PRIMARY KEY)");
-    let mut session = ddl_session();
+    let mut session = match failure {
+        Failure::Deadline(_) => {
+            auto_ok(&core, "alice", "CREATE ROLE r");
+            role_session()
+        }
+        _ => ddl_session(),
+    };
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     if sp == Sp::After {
@@ -632,34 +655,31 @@ fn run_midway_case(failure: Failure, sp: Sp, end: End) {
     if sp != Sp::None {
         tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
     }
-    let (create_v, probe) = match failure {
-        Failure::Deadline(n) => (
-            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, a SERIAL)",
-            Some(n),
-        ),
-        Failure::Constraint => (
-            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES p)",
-            None,
-        ),
-        Failure::MissingRef => (
-            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)",
-            None,
-        ),
+    let create_v = match failure {
+        Failure::Deadline(_) => CREATE_V_TWO_SERIALS,
+        Failure::Constraint => "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES p)",
+        Failure::MissingRef => {
+            "CREATE TABLE v (id BIGSERIAL PRIMARY KEY, pid BIGINT REFERENCES no_such_parent)"
+        }
     };
-    let first = {
-        let _p = probe
-            .filter(|n| *n != u32::MAX)
-            .map(install_fire_after_checks);
-        tx(&core, &mut session, &mut txn, create_v)
+    let (first, site) = {
+        let _p = match failure {
+            Failure::Deadline(n) => Some(install_fire_after_checks_counting_immediate(n)),
+            _ => None,
+        };
+        let r = tx(&core, &mut session, &mut txn, create_v);
+        // ガードを drop する前に読む（drop で導入前の記録へ戻る）。
+        (r, probe_fired_site())
     };
+    let label = format!("{label} site={site:?}");
     let failed = first.is_err();
     match (&failure, &first) {
-        (Failure::Deadline(n), Err(e)) if *n != u32::MAX => {
+        // 発火した確認点があれば必ず 57014、無ければ（掃引の終端）必ず成功する。
+        (Failure::Deadline(_), Err(e)) => {
+            assert!(site.is_some(), "{label}: a failure needs a fired site");
             assert_eq!(e.wire_code(), "57014", "{label}")
         }
-        // 期限切れを発火させる掃引は必ず 57014、期限なしは必ず成功する。
-        (Failure::Deadline(n), Ok(_)) if *n == u32::MAX => {}
-        (Failure::Deadline(_), _) => panic!("{label}: unexpected deadline outcome {first:?}"),
+        (Failure::Deadline(_), Ok(_)) => assert_eq!(site, None, "{label}"),
         (Failure::Constraint, Err(e)) => assert_eq!(e.wire_code(), "42830", "{label}"),
         (Failure::MissingRef, Err(e)) => assert_eq!(e.wire_code(), "42P01", "{label}"),
         (_, Ok(_)) => panic!("{label}: the statement must fail"),
@@ -707,8 +727,18 @@ fn run_midway_case(failure: Failure, sp: Sp, end: End) {
         End::RollbackTo => {
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
             assert_eq!(txn.status(), TransactionStatus::InTransaction, "{label}");
-            tx_ok(&core, &mut session, &mut txn, "COMMIT");
-            (false, sp == Sp::After)
+            if recreate {
+                // 復帰後に同じ文を作り直せる（途中まで積んだ暗黙 SEQUENCE の名前が残っていれば `seq1` が付く）。
+                tx_ok(&core, &mut session, &mut txn, CREATE_V_TWO_SERIALS);
+                tx_ok(&core, &mut session, &mut txn, "COMMIT");
+                for name in ["v_id_seq1", "v_a_seq1"] {
+                    assert!(!seq_present(&core, name), "{label}: leftover {name}");
+                }
+                (true, sp == Sp::After)
+            } else {
+                tx_ok(&core, &mut session, &mut txn, "COMMIT");
+                (false, sp == Sp::After)
+            }
         }
     };
     assert_eq!(txn.status(), TransactionStatus::Idle, "{label}");
@@ -718,19 +748,106 @@ fn run_midway_case(failure: Failure, sp: Sp, end: End) {
         committed_v,
         "{label}: v seq"
     );
+    // 2 本目の暗黙 SEQUENCE も同じ判定（部分書き込みの後の孤児を検出する）。
+    if matches!(failure, Failure::Deadline(_)) {
+        assert_eq!(
+            seq_present(&core, "v_a_seq"),
+            committed_v,
+            "{label}: v a seq"
+        );
+    }
     assert_eq!(table_present(&core, "w"), keeps_w, "{label}: w");
     assert_eq!(seq_present(&core, "w_id_seq"), keeps_w, "{label}: w seq");
+    site
+}
+
+/// 掃引の上限（確認点の総数は十数個。届かなければ確認点が際限なく増えた不具合として落とす）。
+const MAX_SWEEP: u32 = 1024;
+
+/// `n` を 0 から増やし、発火した確認点の名前を順に集める。発火せず成功した最初の `n`（確認点の総数）で終わる。
+fn sweep_deadline(sp: Sp, end: End) -> Vec<&'static str> {
+    let mut sites = Vec::new();
+    for n in 0..MAX_SWEEP {
+        match run_midway_case(Failure::Deadline(n), sp, end, false) {
+            Some(site) => sites.push(site),
+            None => return sites,
+        }
+    }
+    panic!("{sp:?}/{end:?}: the sweep did not terminate within {MAX_SWEEP} checks");
+}
+
+fn positions(sites: &[&str], name: &str) -> Vec<usize> {
+    sites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s == name)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 #[test]
 fn midway_create_failure_matrix_is_consistent_for_every_combination() {
-    let mut failures = vec![Failure::Constraint, Failure::MissingRef];
-    failures.extend((0..=12).map(Failure::Deadline));
-    failures.push(Failure::Deadline(u32::MAX));
-    for failure in failures {
+    for failure in [Failure::Constraint, Failure::MissingRef] {
         for sp in [Sp::None, Sp::Before, Sp::After] {
             for end in [End::Commit, End::Rollback, End::RollbackTo] {
-                run_midway_case(failure, sp, end);
+                assert_eq!(run_midway_case(failure, sp, end, false), None);
+            }
+        }
+    }
+    // 期限なし相当（確認点の総数より十分大きい `n`）は必ず成功し、発火位置は無い。
+    for sp in [Sp::None, Sp::Before, Sp::After] {
+        for end in [End::Commit, End::Rollback, End::RollbackTo] {
+            assert_eq!(
+                run_midway_case(Failure::Deadline(u32::MAX), sp, end, false),
+                None
+            );
+        }
+    }
+    for sp in [Sp::None, Sp::Before, Sp::After] {
+        let sites = sweep_deadline(sp, End::Commit);
+        // 発火位置は終わり方に依存しない（決定性）。
+        for end in [End::Rollback, End::RollbackTo] {
+            assert_eq!(sweep_deadline(sp, end), sites, "{sp:?}/{end:?}");
+        }
+        // 名前付きの確認点は設計どおりの順・回数で届く。確認点を消す・付け替えるとここが変わる。
+        // 2 列（`id`・`a`）なので、列ごとに `column` と `name_candidates`、続いて列ごとの `owner`・`acl`、最後に `final`。
+        let named: Vec<&str> = sites
+            .iter()
+            .copied()
+            .filter(|s| ["column", "name_candidates", "owner", "acl", "final"].contains(s))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "column",
+                "name_candidates",
+                "column",
+                "name_candidates",
+                "owner",
+                "owner",
+                "acl",
+                "acl",
+                "final"
+            ],
+            "{sp:?}: all sites {sites:?}"
+        );
+        // 部分書き込みの後（2 本目の `column`・`owner`・`acl`）と最後の確認点（`final`）の中断を、復帰後の
+        // 同じ文の再実行まで含めて確かめる（`Sp::None` は `ROLLBACK TO` が拒否されるため対象外）。
+        if sp != Sp::None {
+            let targets = [
+                positions(&sites, "column")[1],
+                positions(&sites, "owner")[0],
+                positions(&sites, "acl")[0],
+                positions(&sites, "final")[0],
+            ];
+            for n in targets {
+                let site = run_midway_case(
+                    Failure::Deadline(u32::try_from(n).expect("small")),
+                    sp,
+                    End::RollbackTo,
+                    true,
+                );
+                assert_eq!(site, sites.get(n).copied(), "{sp:?}: n={n}");
             }
         }
     }
