@@ -1,0 +1,55 @@
+# ジョブ追加・変更時は .claude/rules/github-actions.md に従うこと。
+name: main-red-notify
+
+# main の CI（ci.yml）が赤（success 以外）になったら Issue で知らせ、緑に戻ったら close する
+# （Fandhe-AI/actions の main-red-issue。判定は起動元の run ではなく、CI の main への push の
+# 最新の run で行う。新しい push に置き換えられた run の結果は通知しない）。
+# success 以外は failure・cancelled・timed_out・skipped なども起票する（入力で抑止できない）。
+#
+# ci.yml のジョブではなく workflow_run の別 workflow にしている理由: workflow_run は既定ブランチの
+# workflow 定義だけが起動し、check-run も既定ブランチの commit に付くため、PR の HEAD に required 外の
+# check-run を残さない（ci.yml のジョブにすると全 PR で動き、push の run の完了も待てない）。
+# 品質ゲートではないため必須チェック（ruleset）には含めない。
+#
+# 監視する workflow は ID（339812782 = ci.yml の `CI`）で固定する。`if` と `workflow-id` の
+# 両方に同じ値を書く（起動元の ID を渡すと同じ名前の別 workflow も通るため）。ci.yml を
+# 作り直して ID が変わったら両方を書き換え、ci.yml の `name:` を変えたら `workflows:` と
+# `workflow-name` も同時に直す（名前で購読しているため、直さないと黙って起動しなくなる）。
+# ci.yml の push は `branches: [main]` に限られタグでは動かない（main-red-issue の前提条件）。
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# workflow 全体は権限なし。必要な権限は notify ジョブにだけ付ける
+permissions: {}
+
+# concurrency は付けない（待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）
+
+jobs:
+  notify:
+    # main への push で起動した CI に限る（PR・schedule・workflow_dispatch・同名 head ブランチの
+    # fork PR では動かさない）
+    if: >-
+      github.event.workflow_run.workflow_id == 339812782 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    # public リポジトリのため GitHub ホステッド runner（ci.yml の push と同じ値）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Issue の起票・更新・close に必要な最小権限（actions: read は CI の run の読み取り、
+    # contents: read は main の ref の読み取り、issues: write は Issue とラベルの作成・更新・close）。
+    # checkout はせず、PR のコードはこの権限で動かない（workflow_run は既定ブランチの定義だけが動く）。
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      # Fandhe-AI/actions は可変タグ latest で参照する（AGENTS.md「CI・ワークフローの改変」の例外）
+      - uses: Fandhe-AI/actions/main-red-issue@latest
+        with:
+          workflow-id: '339812782'
+          workflow-name: CI
