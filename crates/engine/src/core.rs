@@ -6918,10 +6918,21 @@ impl EngineCore {
             // 削除したビュー・SEQUENCE（`DROP COLUMN` の所有 SEQUENCE を含む）は確定済みカタログに残るため、
             // 走査済みの重ね見に無い関係は確定済みカタログの表だけを引く。
             use crate::sql::txn_overlay::{overlay_relation, OverlayRelation};
-            let overlay = if matches!(kind, NameKind::Relation) {
-                overlay_relation(&self.storage, key)
-            } else {
-                OverlayRelation::Unknown
+            // Issue #3608: SCHEMA 配下の SEQUENCE（内部キー `#<id>.<name>`。Tx 内の `CREATE TABLE` の SERIAL・IDENTITY 列が
+            // 作る暗黙 SEQUENCE）も重ね見で引く。確定済みカタログだけを見ると先順位の SCHEMA の同名 SEQUENCE を飛ばし、
+            // 後順位の `public` 等の同名 SEQUENCE へ誤って解決する（`nextval('t_id_seq')`・`DEFAULT nextval` が別の
+            // SEQUENCE を進める・束縛する）。Tx 内で SCHEMA 配下の SEQUENCE を消す経路は無い（`DROP SEQUENCE`・
+            // `DROP TABLE` の内部キーは `0A000`、`DROP SCHEMA` は後続文を閉じる）ため、Present だけを採用する。
+            // public のキーは従来どおり確定済みカタログだけを引く（Issue #3547 の方針）。
+            let overlay = match kind {
+                NameKind::Relation => overlay_relation(&self.storage, key),
+                NameKind::Sequence if key.starts_with('#') => {
+                    match overlay_relation(&self.storage, key) {
+                        OverlayRelation::Present => OverlayRelation::Present,
+                        _ => OverlayRelation::Unknown,
+                    }
+                }
+                _ => OverlayRelation::Unknown,
             };
             if matches!(overlay, OverlayRelation::Present) {
                 return Ok(true);

@@ -168,17 +168,12 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
 }
 
 /// SCHEMA 配下の表の `CREATE TABLE` で、Tx 内ではまだ受理しない列の形か（writer を取る前に `0A000` にする）。
-/// SERIAL・IDENTITY 列（暗黙 SEQUENCE の作成。受け皿は #3608）と ENUM 列（配列の要素を含む。型の解決が
-/// 確定済みカタログを読むため。受け皿は #3609）。
+/// ENUM 列（配列の要素を含む。型の解決が確定済みカタログを読むため。受け皿は #3609）。SERIAL・IDENTITY 列は
+/// Issue #3608 で受理済み（暗黙 SEQUENCE は同じ SCHEMA の内部キーで、表と同じ共有 write txn に積む）。
 fn schema_table_unsupported_column_form(
     stmt: &crate::sql::allowlist::ValidatedCreateTable,
 ) -> Option<SqlSurfaceError> {
     use crate::catalog::ColumnType;
-    if !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty() {
-        return Some(SqlSurfaceError::transaction_feature_not_supported(
-            "SERIAL and IDENTITY columns on a table inside a schema are not supported inside a transaction block yet",
-        ));
-    }
     let has_enum = stmt.columns.iter().any(|c| match &c.ty {
         ColumnType::Enum(_) => true,
         ColumnType::Array(a) => a.enum_def().is_some(),

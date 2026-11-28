@@ -1470,7 +1470,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   長く作り続けない
 - `IF NOT EXISTS` で既存名のときは何も作らず、DDL の印も立てない
 - 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
-  受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表は `CREATE TABLE` だけ #3607 で受理に変えた（SERIAL・IDENTITY 列は #3608）
+  受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表は `CREATE TABLE` だけ #3607 で受理に変えた（SERIAL・IDENTITY 列は #3608 で受理に変えた）
 - テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`〔作成前後の savepoint〕・暗黙 SEQUENCE 作成後の表の作成失敗・再作成時の命名・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
   再オープン後の継続、作成途中の失敗の網羅〔失敗の種類 x savepoint x 終わり方の表駆動〕）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
 - PostgreSQL 17 との照合: 主要シナリオ（COMMIT 後の採番、ROLLBACK 後の `42P01`、作り直し後の採番、`ROLLBACK TO`、`IF NOT EXISTS`、
@@ -1930,7 +1930,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   別セッションの変更を見落とす。writer を取った後に `schema_privileges_in_txn` を write txn へ向けて判定し直す
   （`recheck_schema_creation_in_write_txn`）。生存確認の不在は autocommit の本体と同じ写像（`42P01` 系）で、内部キーは出口の `scrub_error` で
   `<schema>.<name>` へ戻る。ACL は自テナントの行だけを引く。
-- **未対応のまま残す形（writer を取る前に固定文言の `0A000`）**: SERIAL・IDENTITY 列（受け皿 #3608）、ENUM 列（配列の要素を含む。受け皿 #3609）。
+- **未対応のまま残す形（writer を取る前に固定文言の `0A000`）**: ENUM 列（配列の要素を含む。受け皿 #3609）。SERIAL・IDENTITY 列は #3608 で受理に変えた（「#3608 の実装記録」）。
   文言は文の種類だけで、名前・存在を含まない。同じ Tx で `CREATE SCHEMA` した直後の `CREATE TABLE`（未確定の SCHEMA は解決器が
   見えず `3F000`。`schema_changed` の印も緩めない。受け皿 #3533）。
 - **後続の文の名前解決（P0）**: 簡易クエリは重ね見（`sql::txn_overlay`）で未修飾名が同じ Tx の `s.t` へ解決される（`search_path = s, public` でも、
@@ -1945,3 +1945,25 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テスト**: `sql80_txn_schema_table.rs`（COMMIT・ROLLBACK・`ROLLBACK TO` の matrix、重複と復帰、`IF NOT EXISTS`、`search_path` の未修飾名、
   同じ Tx の親子表、同名の `public` の表を変えないこと、拡張 Execute の拒否、DROP 済み SCHEMA、テナント境界、再オープン、残す拒否）。wire は
   `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。`table27_search_path.rs` の「Tx 内 DDL は `0A000`」の固定は受理の検査へ置き換えた。
+
+## #3608 の実装記録（SCHEMA 配下の表の Tx 内 `CREATE TABLE` の SERIAL・IDENTITY 列。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3606・#3533）
+
+- **受理する形**: SCHEMA 配下の表の SERIAL 系（SMALLSERIAL・SERIAL・BIGSERIAL）と IDENTITY 列（`ALWAYS`・`BY DEFAULT`、オプション付き）。
+  `core/txn_ddl.rs` の `schema_table_unsupported_column_form` から SERIAL・IDENTITY の拒否を外した。残す拒否は ENUM 列（#3609）だけ。
+  `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY は #3605。
+- **暗黙 SEQUENCE**: 判定順の後半（再判定 → precheck → DDL の印 → 本体）は #3607 のまま。本体は public と共有の
+  `create_table_with_implicit_sequences_in_txn` で、暗黙 SEQUENCE を表と同じ SCHEMA の内部キー（`#<id>.<name>`）で、表と同じ共有 write txn に積む。
+  COMMIT で一括確定し、ROLLBACK・作成前の savepoint への `ROLLBACK TO` で表と一緒に消える（払い出し済みの値は戻らない。作り直すと START から）。
+  既存の名前は衝突番号を付けて避け、エラー文言に内部 ID を含めない。
+- **未修飾の SEQUENCE 文字列引数の解決（P0）**: `nextval('q')`・`currval`・`setval` と `DEFAULT nextval('q')` の未修飾名は、`search_path` の存在判定
+  （`core.rs::with_search_path_lookup_src`）が引く。SEQUENCE は従来、確定済みカタログだけを引いていたため、同じ Tx で作った SCHEMA 配下の
+  SEQUENCE を飛ばして後順位の `public` の同名 SEQUENCE へ解決しうる（別の SEQUENCE を進める・既定値を誤って束縛する）。SCHEMA 配下の SEQUENCE を
+  Tx 内で作る経路はこれが初めてのため、本 Issue で露出する。内部キーの SEQUENCE に限り、重ね見（`sql::txn_overlay` の write txn のキー）の
+  Present を存在ありとして採用する。Tx 内で SCHEMA 配下の SEQUENCE を消す経路は無い（`DROP SEQUENCE`・`DROP TABLE` の内部キーは `0A000`、
+  `DROP SCHEMA` は後続文を閉じる）ため Present だけで足りる。public のキーは従来どおり確定済みカタログを引く（#3547 の方針）。
+- **既知の限界（対象外）**: public の表を Tx 内で SERIAL 付きで作り、`search_path = public, s` に確定済みの `s.t_id_seq` があるとき、
+  確定済みカタログ側だけを見る public のキーの判定が後順位へ落ちうる（#3599 由来。受け皿 #3533）。SCHEMA 配下の表を作った後の拡張 Execute は
+  #3607 の印で従来どおり拒否（受け皿 #3533）。
+- **テスト**: `sql80_txn_schema_serial_columns.rs`（列の種類、COMMIT・ROLLBACK・`ROLLBACK TO`、衝突番号、途中失敗の matrix〔失敗の種類 ×
+  savepoint の位置 × 終わり方。期限切れは位置を掃引〕、内部 ID の再利用、`IF NOT EXISTS`、precheck の復帰、3 テナント、再オープン、
+  エラー文言、`search_path` の解決〔先順位の SCHEMA・`public` 先頭〕）。`sql80_txn_schema_table.rs` の拒否固定は ENUM に絞った。
