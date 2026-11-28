@@ -1681,7 +1681,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テナント境界**: 内側 SELECT は既存の RLS を適用する読み取り経路でしか評価しない。挿入行の所有テナントと可視性は書き込み段が固定する。
   3 テナントの結合テスト（`sql80_txn_table_ddl.rs`）で、他テナントの行が結果・件数・`RETURNING` に出ないこと、同じキーへの `ON CONFLICT ON CONSTRAINT` が
   他テナントの行を更新しないこと、ファイル形の置換が他テナントの行を消さないことを固定した。
-- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT`／`COPY`（#3550）・拡張クエリの Execute／Describe（#3551）・
+- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT ... SELECT`（#3533）・`dropped` の後の `EXPLAIN`・`COPY`（#3533。`dropped` でない Tx の `COPY`・`EXPLAIN INSERT ... VALUES` は #3550 で受理）・拡張クエリの Execute／Describe（#3551）・
   トリガ本体の確定済みカタログ参照（#3533）。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。既知の PG の挙動（`INSERT ... SELECT` の `INSERT 0 n` のタグ、
   `ON CONFLICT ON CONSTRAINT` に一意索引名を渡したときの `42704`）に合わせ、DDL を積んでいない Tx との結果・SQLSTATE の一致を結合テストで固定した。受け皿は #3533。
@@ -1703,7 +1703,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
 - **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
 - **キャッシュ（V4）**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は作っていない。ROLLBACK 後に別セッションの結果が元に戻ることは結合テストで固定した。
-- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`EXPLAIN`・`COPY` は #3550、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
+- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`dropped` でない Tx の `EXPLAIN`・`COPY` は #3550 で受理済み（`dropped` の後の `EXPLAIN`・`COPY` は #3533）、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
 - **PG17 との照合**: PG17 実機での照合は未検証（テストの期待値は既知の PG17 の SQLSTATE にそろえた。受け皿 #3533）。
 - テストは `tests/sql_t40_up/sql3549_txn_after_drop.rs` と、wire-server の `sql80_txn_table_ddl.rs` の psql 形で固定している。
 
@@ -1837,7 +1837,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   DDL の無い Tx では確定済みと一致する）。Bind 時に確定済みカタログで解決した宛先の記録（pin）は、DDL 後は使わない。
   拡張クエリの Execute 経由は `arm_copy_target` が `0A000`（受け皿は #3551）。簡易クエリ・複数文メッセージの暗黙 Tx は受理する（暗黙 Tx は COPY の失敗で表ごと消える）。
 - **残した `0A000`**: DROP の後・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `EXPLAIN`・具体化経路／再帰 CTE・CTE を入力にする JOIN の `EXPLAIN`・`EXPLAIN (VERBOSE)`
-  （`output:` の列導出が確定済みカタログを引く）・`USING PLAN` を伴う `SELECT` 本体は #3533。`EXPLAIN INSERT ... SELECT` は #3548。拡張クエリの `COPY` は #3551。
+  （`output:` の列導出が確定済みカタログを引く）・`USING PLAN` を伴う `SELECT` 本体は #3533。`EXPLAIN INSERT ... SELECT` は #3533。拡張クエリの `COPY` は #3551。
   同じ Tx で作った表への拡張クエリの Parse は、従来どおり確定済みカタログに無く `42P01`。
 - **PG17 との照合**（`postgres:17.11` の使い捨てコンテナ）: `BEGIN; CREATE TABLE; ALTER TABLE ADD COLUMN; CREATE INDEX; COPY ... FROM STDIN`（3 行）は `COPY 3`、
   同じ Tx の `EXPLAIN`（通常・`ANALYZE, FORMAT JSON`）と `COPY ... TO STDOUT` は受理、COMMIT 後は 3 行。ROLLBACK した Tx の表は `42P01`。

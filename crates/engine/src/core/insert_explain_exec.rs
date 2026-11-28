@@ -94,7 +94,7 @@ impl EngineCore {
                 self.insert_values_explain_node(stmt, session.udfs(), schema_txn)?
             }
             // 内側の SELECT・挿入先の読み取りが確定済みカタログを引くため、DDL を積んだ Tx では未結線
-            // （受け皿は #3548。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
+            // （受け皿は #3533。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
             ExplainInsertTarget::Select { .. } if schema_txn.is_some() => {
                 return Err(SqlSurfaceError::transaction_feature_not_supported(
                     "this statement is not supported after DDL inside a transaction block yet",

@@ -21,7 +21,7 @@
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
 //! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。結線していない形の受け皿は #3533・#3548・#3551）。
+//! `check_post_ddl_copy`。結線していない形の受け皿は #3533・#3551）。
 //!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
@@ -106,13 +106,13 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
     )
 }
 
-/// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533・#3548）。
+/// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
 ///
 /// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed` を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `INSERT ... SELECT`（#3548）・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。独自の read txn を開く）
+/// - `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。`INSERT ... SELECT` は内側 SELECT の束縛が未結線。独自の read txn を開く）
 /// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
 ///
