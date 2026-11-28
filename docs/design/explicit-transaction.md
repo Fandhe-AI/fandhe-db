@@ -1442,7 +1442,17 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   を共有 write txn で呼ぶ。暗黙 SEQUENCE の定義・所有者・既定値・既定権限 ACL は表と同じ txn に積まれ、COMMIT で一括確定し、
   ROLLBACK では何も残らない。`ROLLBACK TO` で消えるのは表の作成前に置いた savepoint へ戻した場合だけで、
   作成後に置いた savepoint へ戻すと（`SessionTransaction::restore_at` は savepoint 時点の差分を再適用する）表も暗黙 SEQUENCE の
-  定義も維持され、永続の状態行だけが savepoint 時点へ戻る（メモリ上のカーソルは戻らず、払い出した値も戻らない。`sql80_txn_serial_columns.rs` で確認）。
+  定義も維持され、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは `Storage` が持つ `SequenceAllocator` にあり戻らない。
+  同じプロセス内では、接続をまたいでも進んだカーソルから採番が続き、巻き戻した値は再び出ない
+  （`sql80_txn_serial_columns.rs` の `rollback_to_savepoint_taken_after_create_keeps_table_and_sequence`）。
+  一方、プロセスを開き直すとメモリ上のカーソルは無く、永続の状態行から（状態行が無ければ START から）再開するため、
+  巻き戻した払い出し値が再発行され得る。固定している条件は、Tx 内で表を作り、作成後の savepoint を置き、採番してから
+  `ROLLBACK TO` で戻し、同じ (テナント, SEQUENCE) で採番しないまま COMMIT して開き直す流れで、開き直し後の採番は払い出し済みの 1 から始まる
+  （同ファイルの `rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_the_cursor`）。
+  再発行される値は巻き戻した書き込みにしか入っておらず、commit 済みの行どうしの二重採番にはならないが、`RETURNING`・`currval` で
+  一度観測した値が再び出ることはある。`sequence-namespace-and-ledger.md` の「8.2 アロケータと永続化」・「11.2 補強 txn の不採用」の
+  ROLLBACK 後のクラッシュでの再払い出しと同系統だが、こちらはクラッシュを要さず通常の再オープンで起きる。上記以外の流れ
+  （COMMIT 前に別の採番が状態行を進める場合・既存 SEQUENCE の場合）は未固定。
   本体が途中で失敗した場合（暗黙 SEQUENCE を積んだ後の外部キー参照先の不在など）は Tx が `Failed` になり `COMMIT` は確定しない。
   作成前に置いた有効な savepoint があり、エラーが復帰可能（`42P01` など）なら `ROLLBACK TO` で途中までの書き込みごと戻して
   続けられる。ストレージエラー等の `XX000` は共有 write txn を破棄して復帰不可にする（`ROLLBACK` のみ）。この `XX000` 経路は fault-injection の手段が無いためテストでは固定していない（未固定）。

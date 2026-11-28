@@ -480,7 +480,15 @@ INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[mi
   ROLLBACK では内部 ID のカウンタごと戻る
 - `ROLLBACK TO` は、表の作成前の savepoint へ戻した場合に表・暗黙 SEQUENCE の定義・状態行をまとめて消す。作成後の savepoint
   へ戻した場合は表と SEQUENCE の定義が残り、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは戻らず進んだままなので、
-  戻した後の採番は進んだカーソルから続く（払い出した値は戻らない）
+  戻した後の採番は、同じプロセス内では（接続をまたいでも）進んだカーソルから続き、巻き戻した値は再び出ない
+  （`crates/engine/tests/sql_t40_up/sql80_txn_serial_columns.rs` の `rollback_to_savepoint_taken_after_create_keeps_table_and_sequence`）
+- 上の `ROLLBACK TO` の後でプロセスを開き直すと、メモリ上のカーソルは無く、永続の状態行（無ければ START）から再開するため、
+  巻き戻した払い出し値が再発行され得る。固定している条件は、Tx 内で表を作り、作成後の savepoint を置き、採番してから `ROLLBACK TO` で戻し、
+  同じ (テナント, SEQUENCE) で採番しないまま COMMIT して開き直す流れで、開き直し後の採番は払い出し済みの 1 から始まる
+  （同ファイルの `rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_the_cursor`）。再発行される値は巻き戻した
+  書き込みにしか入っておらず commit 済みの行どうしの二重採番にはならない（[8.2](#82-アロケータと永続化)）が、`RETURNING`・`currval` で
+  一度観測した値が再び出ることはある。[11.2](#112-補強-txn-の不採用) の ROLLBACK 後のクラッシュでの再払い出しと同系統だが、
+  こちらはクラッシュを要さず通常の再オープンで起きる。上記以外の流れ（COMMIT 前に別の採番が状態行を進める場合・既存 SEQUENCE の場合）は未固定
 - ROLLBACK 後に残るメモリ上のカーソルは、次の払い出しで捨てられる孤児だけ（`create_sequence_in_txn_evicting`。#3315）。再利用 ID が古い
   カーソル・セッションの `currval`・`lastval` を引き継がない
 - COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。SEQUENCE ごと消えるため、作り直すと START から始まる
