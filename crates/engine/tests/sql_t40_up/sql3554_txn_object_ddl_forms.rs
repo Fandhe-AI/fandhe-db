@@ -815,3 +815,76 @@ fn public_sequence_restart_in_a_txn_matches_autocommit_and_rollback_changes_no_t
     auto_ok(&core, "alice", &insert_next(4, "pub"));
     assert_eq!(column_n(&core), vec![1, 2, 3, 1]);
 }
+
+// tracked: #3533
+#[test]
+fn nextval_default_ddl_after_restart_never_draws_from_the_stale_current_value() {
+    let (core, _g) = new_core("sql3554-restart-default");
+    auto_ok(&core, "alice", CREATE_T);
+    auto_ok(&core, "alice", "CREATE SEQUENCE q");
+    auto_ok(&core, "alice", &insert_next(1, "q"));
+    auto_ok(&core, "alice", &insert_next(2, "q"));
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE q RESTART");
+    // 既存行の backfill で `nextval` を評価する DDL は、RESTART の有無によらず `0A000`。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE t ADD COLUMN c BIGINT DEFAULT nextval('q')"
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+    // DEFAULT の宣言だけを積む DDL は評価しない。その後の INSERT は `removed` の門が拒否する。
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE q RESTART");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ALTER COLUMN n SET DEFAULT nextval('q')",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO t (id) VALUES (9) USING OPERATION_ID 'op-restart-default'"
+        ),
+        "0A000"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+// tracked: #3533
+#[test]
+fn view_replace_and_schema_with_elements_are_rejected_after_create_function_in_the_txn() {
+    let (core, _g) = new_core("sql3554-after-function");
+    auto_ok(&core, "alice", CREATE_T);
+    auto_ok(&core, "alice", "CREATE VIEW v AS SELECT id FROM t");
+    for sql in [
+        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "CREATE FUNCTION f1() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+        );
+        assert_eq!(
+            tx_code(&core, &mut session, &mut txn, sql),
+            "0A000",
+            "{sql}"
+        );
+        rollback(&core, &mut session, &mut txn);
+    }
+}

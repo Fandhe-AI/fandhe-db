@@ -80,7 +80,7 @@ impl EngineCore {
                     || !matches!(stmt.check_option(), ViewCheckOption::None);
                 // 列別名の突合・`WITH CHECK OPTION` の宣言検査は確定済みカタログを読む。DDL を積む前なら
                 // writer 保持中の write txn の起点と一致するが、積んだ後は食い違いうるため拒否する。
-                if needs_catalog_precheck && txn.has_ddl() {
+                if needs_catalog_precheck && (txn.has_ddl() || txn.has_function_ddl()) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet",
                     ));
@@ -339,7 +339,8 @@ impl EngineCore {
         txn: &mut SessionTransaction<'e>,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        if txn.has_ddl() {
+        // 同じ Tx で作った関数は `has_ddl` を立てず確定済みカタログにも無いため、関数の DDL も同じ条件で拒否する。
+        if txn.has_ddl() || txn.has_function_ddl() {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
             ));

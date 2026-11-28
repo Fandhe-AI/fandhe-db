@@ -128,7 +128,8 @@ impl EngineCore {
         };
         let elements = Self::gate_schema_elements(session, stmt)?;
         crate::sql::ddl::precheck_create_schema_in_txn(ctx.tenant_id(), stmt)?;
-        if txn.has_ddl() {
+        // 同じ Tx で作った関数は `has_ddl` を立てず確定済みカタログにも無いため、関数の DDL も同じ条件で拒否する。
+        if txn.has_ddl() || txn.has_function_ddl() {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "CREATE SCHEMA with schema elements is not supported after DDL inside a transaction block yet",
             ));
