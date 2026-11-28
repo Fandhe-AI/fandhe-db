@@ -89,13 +89,6 @@ fn bind_execute<'a>(
         .map_err(step)
 }
 
-fn row_count(outcome: &SqlOutcome) -> usize {
-    match outcome {
-        SqlOutcome::Query(r) => r.rows.len(),
-        other => panic!("expected Query, got {other:?}"),
-    }
-}
-
 // tracked: #3533
 #[test]
 fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition() {
@@ -118,11 +111,11 @@ fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition
         &mut txn,
         "CREATE OR REPLACE VIEW v AS SELECT id, body FROM t WHERE id = 1",
     );
-    // 古い定義（3 行）を返してはならない。拒否（0A000）か、新しい定義（1 行）のどちらか。
-    match bind_execute(&core, &mut s, &mut txn, &prepared) {
-        Ok(o) => assert_eq!(row_count(&o), 1, "stale view definition was used"),
-        Err(code) => assert_eq!(code, "0A000"),
-    }
+    // 置換で `removed` が立つため、再 Parse の後も `check_post_ddl_statement` が拒否する（受け皿は #3533）。
+    assert_eq!(
+        bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected"),
+        "0A000"
+    );
 }
 
 // tracked: #3533
@@ -161,6 +154,51 @@ fn statement_parsed_before_drop_schema_cascade_is_rejected() {
     tx_ok(&core, &mut s, &mut txn, "BEGIN");
     let prepared = parse(&core, &s, &txn, "SELECT id FROM app.t1");
     tx_ok(&core, &mut s, &mut txn, "DROP SCHEMA app CASCADE");
-    let code = bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected");
-    assert!(matches!(code, "0A000" | "42P01"), "unexpected code {code}");
+    // 再 Parse が消えた `app.t1` を解決できず `42P01`（PG の `3F000` とは異なる。受け皿は #3533）。
+    assert_eq!(
+        bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected"),
+        "42P01"
+    );
+}
+
+// tracked: #3533
+#[test]
+fn statement_on_a_surviving_table_after_drop_schema_cascade_is_rejected() {
+    let (core, _g) = new_core("sql3554-ext-drop-schema-other");
+    auto_ok(&core, "CREATE TABLE keep (id BIGINT PRIMARY KEY)");
+    auto_ok(
+        &core,
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
+    );
+    let mut s = session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    let before = parse(&core, &s, &txn, "SELECT id FROM keep");
+    tx_ok(&core, &mut s, &mut txn, "DROP SCHEMA app CASCADE");
+    // `schema_changed` の門が、無関係な表を読む文も拒否する（`search_path` の解決が確定済みカタログを読むため）。
+    assert_eq!(
+        bind_execute(&core, &mut s, &mut txn, &before).expect_err("must be rejected"),
+        "0A000"
+    );
+}
+
+// tracked: #3533
+#[test]
+fn statement_parsed_after_drop_schema_cascade_is_rejected() {
+    let (core, _g) = new_core("sql3554-ext-drop-schema-after");
+    auto_ok(&core, "CREATE TABLE keep (id BIGINT PRIMARY KEY)");
+    auto_ok(
+        &core,
+        "CREATE SCHEMA app CREATE TABLE t1 (id BIGINT PRIMARY KEY)",
+    );
+    let mut s = session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, &mut s, &mut txn, "BEGIN");
+    tx_ok(&core, &mut s, &mut txn, "DROP SCHEMA app CASCADE");
+    let code =
+        match core.parse_sql_prepared_with_declared_in_txn(&s, &txn, "SELECT id FROM keep", &[]) {
+            Err(e) => e.wire_code(),
+            Ok(p) => bind_execute(&core, &mut s, &mut txn, &Arc::new(p)).expect_err("rejected"),
+        };
+    assert_eq!(code, "0A000");
 }
