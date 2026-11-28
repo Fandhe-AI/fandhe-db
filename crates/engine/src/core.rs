@@ -6917,7 +6917,7 @@ impl EngineCore {
             // 変更しうる。先順位がビューなら、そのビューへ解決されて DML は従来どおり拒否される。逆に、同じ Tx で
             // 削除したビュー・SEQUENCE（`DROP COLUMN` の所有 SEQUENCE を含む）は確定済みカタログに残るため、
             // 走査済みの重ね見に無い関係は確定済みカタログの表だけを引く。
-            use crate::sql::txn_overlay::{overlay_relation, OverlayRelation};
+            use crate::sql::txn_overlay::{overlay_relation, overlay_sequence, OverlayRelation};
             // Issue #3608: SCHEMA 配下の SEQUENCE（内部キー `#<id>.<name>`。Tx 内の `CREATE TABLE` の SERIAL・IDENTITY 列が
             // 作る暗黙 SEQUENCE）も重ね見で引く。確定済みカタログだけを見ると先順位の SCHEMA の同名 SEQUENCE を飛ばし、
             // 後順位の `public` 等の同名 SEQUENCE へ誤って解決する（`nextval('t_id_seq')`・`DEFAULT nextval` が別の
@@ -6926,12 +6926,9 @@ impl EngineCore {
             // public のキーは従来どおり確定済みカタログだけを引く（Issue #3547 の方針）。
             let overlay = match kind {
                 NameKind::Relation => overlay_relation(&self.storage, key),
-                NameKind::Sequence if key.starts_with('#') => {
-                    match overlay_relation(&self.storage, key) {
-                        OverlayRelation::Present => OverlayRelation::Present,
-                        _ => OverlayRelation::Unknown,
-                    }
-                }
+                // 種別付きの重ね見（SEQUENCE のキーだけ）。同名のビュー・matview・Tx 内の表を SEQUENCE の存在と
+                // しない（確定済みカタログの `sequence_exists_in` と同じ判定。Issue #3608 のレビュー指摘）。
+                NameKind::Sequence if key.starts_with('#') => overlay_sequence(&self.storage, key),
                 _ => OverlayRelation::Unknown,
             };
             if matches!(overlay, OverlayRelation::Present) {

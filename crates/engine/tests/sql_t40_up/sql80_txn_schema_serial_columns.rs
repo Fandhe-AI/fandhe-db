@@ -679,6 +679,61 @@ fn unqualified_sequence_argument_resolves_to_the_schema_sequence_not_public() {
     );
 }
 
+/// SEQUENCE の未修飾名解決は SEQUENCE だけを見る（レビュー指摘）。先順位の SCHEMA の同名のビュー・Tx 内の表は、
+/// 後順位の `public` の本物の SEQUENCE を隠さない（autocommit と同じ解決。DDL の有無で名前解決が変わらない）。
+#[test]
+fn same_named_view_or_table_in_front_schema_does_not_hide_a_public_sequence() {
+    let (core, _g) = new_core("sql3608-seq-kind");
+    auto_ok(&core, "alice", "CREATE SCHEMA s");
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE TABLE public.t (id BIGINT, body TEXT)",
+    );
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE TABLE s.base (id BIGINT PRIMARY KEY)",
+    );
+    auto_ok(&core, "alice", "CREATE SEQUENCE public.r");
+    auto_ok(&core, "alice", "CREATE VIEW s.q AS SELECT id FROM s.base");
+    auto_ok(&core, "alice", "CREATE SEQUENCE public.q");
+    // autocommit の基準: public.q（1 件目）が解決される。
+    let mut auto_session = ddl_session();
+    for sql in [
+        "SET search_path TO s, public",
+        "INSERT INTO public.t (id, body) VALUES (nextval('q'), 'auto')",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut auto_session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    // 0: 確定済みの同名ビュー `s.q`。1: 同じ Tx で作った同名の表 `s.r`。
+    for (variant, extra_ddl, seq) in [
+        (0, "CREATE TABLE s.u (id BIGINT PRIMARY KEY)", "q"),
+        (1, "CREATE TABLE s.r (id BIGINT PRIMARY KEY)", "r"),
+    ] {
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "SET search_path TO s, public",
+        );
+        tx_ok(&core, &mut session, &mut txn, extra_ddl);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            &format!("INSERT INTO public.t (id, body) VALUES (nextval('{seq}'), 'v{variant}')"),
+        );
+        tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    }
+    // public.q は autocommit と Tx（variant 0）で 1・2、public.r は Tx（variant 1）で 1 と、いずれも public が進む。
+    assert_eq!(ids_of(&core, "alice", "public.t"), vec![1, 1, 2]);
+}
+
 /// 逆の順序 `search_path = public, s` では、確定済みの `public` の SEQUENCE が先順位で解決される。
 #[test]
 fn public_first_search_path_keeps_resolving_to_the_public_sequence() {
