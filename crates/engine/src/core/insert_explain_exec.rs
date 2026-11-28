@@ -86,10 +86,19 @@ impl EngineCore {
         session: &mut SessionState,
         target: &ExplainInsertTarget,
         structured: bool,
+        // Issue #3550: DDL を積んだ Tx は挿入先のスキーマを共有 write txn から読む（`None` は確定済みカタログ）。
+        schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         let node = match target {
             ExplainInsertTarget::Values(stmt) => {
-                self.insert_values_explain_node(stmt, session.udfs())?
+                self.insert_values_explain_node(stmt, session.udfs(), schema_txn)?
+            }
+            // 内側の SELECT・挿入先の読み取りが確定済みカタログを引くため、DDL を積んだ Tx では未結線
+            // （受け皿は #3533。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
+            ExplainInsertTarget::Select { .. } if schema_txn.is_some() => {
+                return Err(SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after DDL inside a transaction block yet",
+                ));
             }
             ExplainInsertTarget::Select { insert, inner } => {
                 self.insert_select_explain_node(ctx, session, insert, inner, structured)?
@@ -105,27 +114,35 @@ impl EngineCore {
         &self,
         stmt: &crate::sql::allowlist::ValidatedInsert,
         udfs: &crate::sql::udf_call::UdfRegistry,
+        schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<ExplainNode, SqlSurfaceError> {
         self.check_insert_row_count_limit(stmt.rows.len())?;
-        let schema = self
-            .storage
-            .get_table_schema(&stmt.table_name)
-            .map_err(|e| match e {
-                CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
-                // 格納済みカタログ断片・I/O 情報を wire へ出さない固定文言（`execute_insert_form` と同じ）。
-                _ => SqlSurfaceError::Internal {
-                    detail: "failed to load table schema".to_string(),
-                },
-            })?;
+        let schema = match schema_txn {
+            Some(w) => {
+                self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), &stmt.table_name)?
+            }
+            None => self
+                .storage
+                .get_table_schema(&stmt.table_name)
+                .map_err(|e| match e {
+                    CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
+                    // 格納済みカタログ断片・I/O 情報を wire へ出さない固定文言（`execute_insert_form` と同じ）。
+                    _ => SqlSurfaceError::Internal {
+                        detail: "failed to load table schema".to_string(),
+                    },
+                })?,
+        };
         if stmt.returning.is_some() {
             crate::sql::parser::bind_returning_with_udfs(stmt.returning.as_ref(), &schema, udfs)?
                 .ok_or_else(internal)?;
         }
-        // EXPLAIN は確定済みカタログで束縛する（DDL 済みの Tx では受理しない。受け皿は #3550）。
+        // 索引由来の制約名の判定は、スキーマを読んだのと同じ読み取り源で行う（`execute_insert_form` と同じ規則。
+        // DDL を積んだ Tx は共有 write txn、それ以外は確定済みカタログ）。`None` のままだと重ね見の区間で
+        // 常に `0A000` になり、EXPLAIN なしの同じ文と食い違う（Issue #3550）。
         self.reject_index_derived_conflict_constraint(
             &stmt.table_name,
             stmt.on_conflict.as_ref(),
-            None,
+            schema_txn,
         )?;
         let _sparsevec_limits_scope = self.sparsevec_limits_scope();
         let bound = crate::sql::parser::bind_insert_form(stmt, &schema)?;

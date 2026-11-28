@@ -1897,10 +1897,10 @@ fn dml_on_the_base_table_after_create_materialized_view_matches_autocommit() {
     assert_eq!(observe(&core2, &mut session2), expected);
 }
 
+/// DDL 後の `EXPLAIN` は受理する（`UPDATE`・`DELETE`・`TRUNCATE` は Issue #3546、`EXPLAIN` は Issue #3550 で受理に移した）。
+/// 各形の網羅は `sql3550_txn_explain_copy.rs`。
 #[test]
-// tracked: #3550
-fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
-    // DDL 後の EXPLAIN は未対応（UPDATE・DELETE・TRUNCATE は Issue #3546 で受理に移した）。
+fn explain_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql80-post-ddl-gate");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -1914,12 +1914,14 @@ fn statements_not_yet_wired_after_ddl_are_rejected_with_0a000() {
         &mut txn,
         "CREATE INDEX t_body ON t (body)",
     );
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, sql),
-        "0A000",
+    assert!(
+        matches!(
+            tx_ok(&core, &mut session, &mut txn, sql),
+            SqlOutcome::Explain(_)
+        ),
         "{sql}"
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
@@ -3002,9 +3004,10 @@ fn extended_execute_after_ddl_is_rejected_for_everything_but_ddl() {
         .expect("no unique index remains");
 }
 
+/// DDL 後の `COPY`（簡易クエリの形）は受理する（Issue #3550）。拡張クエリ経由・権限等の DDL の後・DROP の後は
+/// `sql3550_txn_explain_copy.rs` と wire-server の結合テストが `0A000` を固定する。
 #[test]
-// tracked: #3533
-fn copy_after_ddl_is_rejected_with_0a000() {
+fn copy_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql80-copy");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -3017,16 +3020,14 @@ fn copy_after_ddl_is_rejected_with_0a000() {
         &mut txn,
         "CREATE UNIQUE INDEX t_body_u ON t (body)",
     );
-    let err = core
-        .begin_copy_in_txn(
-            &ctx("alice"),
-            &session,
-            &mut txn,
-            "COPY t (id, body) FROM STDIN USING OPERATION_ID 'copy-1'",
-        )
-        .expect_err("COPY after DDL");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.begin_copy_in_txn(
+        &ctx("alice"),
+        &session,
+        &mut txn,
+        "COPY t (id, body) FROM STDIN USING OPERATION_ID 'copy-1'",
+    )
+    .expect("COPY after DDL");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 

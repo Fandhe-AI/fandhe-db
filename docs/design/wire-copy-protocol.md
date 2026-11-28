@@ -552,3 +552,12 @@ Issue #1773 の実装に対し、失敗要因と COPY の位置の組み合わ�
   0.7〜0.8 秒だった。
 - 既定値（③ 64 MiB・④ 4096）は変えない。変更が要るかは別判断（受け皿 Issue は未起票）。
 - 未検証: ピークメモリの他 OS での値、`--durability` が異なる構成、同時に複数接続が COPY する場合。
+
+## Issue #3550: DDL を積んだ Tx の COPY（SQL-80・WIRE-17・WIRE-20 ポインタ）
+
+- 簡易クエリの `COPY`（明示 Tx・複数文メッセージの暗黙 Tx）は、同じ Tx の `CREATE TABLE`・`ADD COLUMN`・`CREATE INDEX` の後でも受理する。束縛スキーマ・検証・
+  commit 時の照合は共有 write txn から読む。権限・ポリシー・ロール・トリガの DDL の後、SCHEMA の DDL の後、DROP の後は `0A000`（受け皿は #3533）。
+- 拡張クエリ（Parse・Bind・Execute）の COPY は、Bind 時に確定済みカタログで宛先を解決する。DDL 済みの Tx では Execute の入口が `0A000`
+  （CopyInResponse を送らない。受け皿は #3551）。同じ Tx で作った表への Parse は従来どおり `42P01`。
+- 暗黙 Tx の COPY は DDL と 1 つの原子的な単位になる。COPY の失敗で、同じメッセージで作った表ごと消える。
+- 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3550 の実装記録」。
