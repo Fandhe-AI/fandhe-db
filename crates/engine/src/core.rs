@@ -133,6 +133,9 @@ mod column_privilege_tests;
 mod schema_acl_tests;
 #[cfg(test)]
 mod sequence_function_acl_tests;
+// Tx 内の ENUM 型名の探索で内部表の存在確認を文内で共有する（SQL-80・Issue #3620）。
+#[cfg(test)]
+mod txn_enum_path_lookup_tests;
 // COPY と HTTP（NoSQL）表層の bound 書き込み入口の権限検査（SQL-40・Issue #1969）。
 #[cfg(test)]
 mod copy_privilege_tests;
@@ -6812,6 +6815,9 @@ impl EngineCore {
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::search_path::NameKind;
         let lazy: std::cell::RefCell<Option<redb::ReadTransaction>> = std::cell::RefCell::new(None);
+        // ENUM 内部表の存在確認の 1 回の名前解決内キャッシュ（Issue #3620）。この呼び出しの中でだけ共有する
+        // （Tx・セッションへ持ち上げない。同じ Tx の `CREATE TYPE`・`DROP TYPE`・`ROLLBACK TO` で答えが変わる）。
+        let enum_table_exists: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
         // 存在判定・SCHEMA の ID・USAGE の 3 つとも同じ読み取り源（`src`、無ければ文ごとの lazy txn）で
         // 引く。混在させると BEGIN 後の RENAME・DROP SCHEMA・REVOKE で SCHEMA を飛ばし public の別表を返す。
         let with_snap =
@@ -6905,8 +6911,8 @@ impl EngineCore {
                 NameKind::Relation => crate::catalog::relation_or_sequence_exists_in(src, key),
                 NameKind::Index => crate::catalog::index_exists_in_source(src, key),
                 NameKind::Sequence => crate::catalog::sequence::sequence_exists_in(src, key),
-                // 候補ごとに内部表の存在を引き直す（共有 write txn では `list_tables()` を繰り返す）。
-                // 文あたりの型名・SCHEMA 候補は少数のため、存在確認の共有化は性能・整理として今回は見送る（Issue #3547）。
+                // `Read` の経路はキー検索のみ。共有 write txn は `run` の手前で分岐し、内部表の存在確認を共有する
+                // （Issue #3620。ここへ来る `Writer` は無い）。
                 NameKind::Type => crate::catalog::enum_type_exists_in(src, key),
             }
         }
@@ -6951,6 +6957,14 @@ impl EngineCore {
             // 確定済みカタログで行い、外部キー参照先・`nextval` 等の解決先を変えない（Issue #3547）。
             match src {
                 Some(PathSnap::Writer(_)) if !matches!(kind, NameKind::Type) => {}
+                Some(PathSnap::Writer(w)) => {
+                    return crate::catalog::enum_type_exists_in_shared_txn(
+                        w,
+                        &enum_table_exists,
+                        key,
+                    )
+                    .map_err(crate::catalog::table_lookup_error);
+                }
                 Some(src) => return run(src),
                 None => {}
             }
