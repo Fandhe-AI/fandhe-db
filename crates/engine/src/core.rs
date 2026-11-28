@@ -21995,13 +21995,16 @@ impl EngineCore {
     /// 拒否する（SQL-49・INDEX-9 (3)、Issue #1737）。`sql::parser::bind_insert_form` の名前解決は
     /// スキーマだけを見る純関数で索引カタログを参照できないため、束縛の前にここで判定する
     /// （`execute_insert_form`・`execute_insert_returning_form`・ファイル形バッチ・`INSERT ... SELECT` の
-    /// 束縛と実行から呼ぶ）。カタログ I/O 失敗は固定文言の `Internal` に丸める。
+    /// 束縛と実行、`EXPLAIN INSERT ... VALUES`〔`insert_explain_exec.rs`。Issue #3550〕から呼ぶ）。
+    /// カタログ I/O 失敗は固定文言の `Internal` に丸める。
     ///
     /// 読み取り源は `writer` で選ぶ（Issue #3548・SQL-80。`dml_table_schema` と同じ規則）。`Some` は明示 Tx の
     /// 共有 write txn で、同じ Tx の `CREATE UNIQUE INDEX` の結果を含む索引カタログを引く。`None` は確定済みの
     /// 索引カタログ（スキーマ取得と本判定は別 txn だが、競合しても返るエラーコードが入れ替わるだけで、書き込みは
     /// 既存の世代検査で保護される）。重ね見の区間（DDL を積んだ Tx）なのに `None` で呼ばれた場合は、確定済みの
     /// カタログに同じ Tx の一意索引が無く判定を誤る（fail-open になる）ため、防御として `0A000` を返す。
+    /// したがって `None` を渡してよいのは Tx を持たない入口（autocommit・ファイル形のバッチ投入・Tx 外の
+    /// `EXPLAIN INSERT`）だけで、明示 Tx の入口は書き込み先・スキーマと同じ write txn を渡す。
     ///
     /// `table_name`・`on_conflict` を直接受けるのは、VALUES 形（`ValidatedInsert`）と
     /// `INSERT ... SELECT`（`ValidatedInsertSelect`。Issue #2614）で共有するため。
