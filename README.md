@@ -77,7 +77,7 @@ FANDHE_CHANGE_LOG_ORACLE=1 cargo test -p fandhe-db-engine --features change-log-
 FANDHE_CHANGE_LOG_ORACLE=force cargo test -p fandhe-db-engine --features change-log-oracle --test catalog_latency
 ```
 
-上の 2 段（除外するテストと理由つき）をまとめて流すのは `make change-log-oracle`（`scripts/change_log_oracle.sh`。CI のジョブ `change-log-oracle` と同じ）です。
+上の 2 段（除外するテストと理由つき）をまとめて流すのは `make change-log-oracle`（`scripts/change_log_oracle.sh`）です。CI はこれを結合テストの target 単位で 2 つに分けて並列に流し（`make change-log-oracle-shard SHARD=1|2`。2 つの和は `make change-log-oracle` と同じ）、集約ジョブ `change-log-oracle` が両方の成功を確かめます。
 
 有効化そのものが差になるテスト（`persistence` の「redb の表一覧」の固定など）は、この実行では落ちます
 （無効のときの期待値を固定しているため。落ちた内訳は `docs/design/change-log-pitr.md` の D11）。

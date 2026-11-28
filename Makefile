@@ -168,6 +168,13 @@ crash-test-sequence: ## 採番状態・operation_id 台帳の crash 耐性回帰
 change-log-oracle: ## 変更ログのオラクル試験（結合テストを強制有効化で実行）
 	scripts/change_log_oracle.sh
 
+# 上の試験を target 単位の 2 つに分けた片方を流す（SHARD=1|2。ci.yml の change-log-oracle-shard ジョブが呼ぶ）。
+# 2 つの和は change-log-oracle と同じで、分け方と「全 target がちょうど 1 つの shard に入る」検査はスクリプト冒頭。
+# `ci` には含めない（change-log-oracle が全体を流す）
+.PHONY: change-log-oracle-shard
+change-log-oracle-shard: ## 変更ログのオラクル試験の分割実行（SHARD=1|2。CI 用）
+	scripts/change_log_oracle.sh --shard "$(SHARD)"
+
 # GIN 相当索引の crash 耐性回帰テスト（Issue #2209・INDEX-8 ポインタ。scripts/crash_test_gin_index.sh を実行）
 .PHONY: crash-test-gin-index
 crash-test-gin-index: ## GIN 相当索引の crash 耐性回帰テスト

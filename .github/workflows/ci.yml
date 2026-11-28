@@ -359,11 +359,23 @@ jobs:
   # `<cache-key-prefix>-<OS>-test-v5-<rustc の release>-<commit-hash 先頭 12 桁>-<hashFiles('Cargo.lock')>` を
   # 写したもの。共有側が形式（`v5` の bump など）を変えると cache miss になり、従来どおり cold ビルドするだけで
   # 検査の中身は変わらない（miss は警告で知らせる。.claude/rules/github-actions.md「キャッシュ方針」）。
-  change-log-oracle:
+  #
+  # 分割: 1 段目のテストの実行が約 11 分あり、CI のクリティカルパスだったため、engine の結合テストの target 単位で
+  # 2 つの shard（matrix）に分けて並列に流す（`make change-log-oracle-shard SHARD=<n>`。和は `make change-log-oracle`
+  # と同じ）。分け方と「全 target がちょうど 1 つの shard に入る」検査は scripts/change_log_oracle.sh 冒頭
+  # （満たさなければ何も流さずに失敗する）。必須チェックの名前 `change-log-oracle` は下の集約ジョブが持つため、
+  # ruleset は変えない。shard のジョブ名（`change-log-oracle (shard N)`）は必須チェックにしない。
+  change-log-oracle-shard:
+    name: change-log-oracle (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      # 片方が落ちても、もう片方の結果を最後まで出す（集約ジョブが両方の結果で判定する）
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -404,8 +416,29 @@ jobs:
         run: |
           echo "::warning::cargo cache miss (rust-ci test key ${KEY_PREFIX}*)." \
             "The key format of Fandhe-AI/actions rust-base-ci.yml may have changed; building from scratch."
-      - name: Run change-log-oracle
-        run: make change-log-oracle
+      - name: Run change-log-oracle shard
+        run: make change-log-oracle-shard SHARD=${{ matrix.shard }}
+
+  # change-log-oracle（集約。必須チェック）: 2 つの shard がどちらも success のときだけ成功する。
+  # `if: always()` で、shard が失敗・cancel・skip されても必ず動いて失敗を報告する（skipped にして
+  # 必須チェックを満たしたことにしない）。matrix の needs の result は、全 shard が success のときだけ success
+  change-log-oracle:
+    needs: change-log-oracle-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check change-log-oracle shards
+        env:
+          RESULT: ${{ needs.change-log-oracle-shard.result }}
+        run: |
+          echo "change-log-oracle-shard: ${RESULT}"
+          if [ "${RESULT}" != "success" ]; then
+            echo "::error::change-log-oracle shards did not all succeed (${RESULT})"
+            exit 1
+          fi
 
   # --------------------------------------------------
   # core-api-check（コア API シグネチャ差分検知。TASK-125・対象ビヘイビア CORE-1）
