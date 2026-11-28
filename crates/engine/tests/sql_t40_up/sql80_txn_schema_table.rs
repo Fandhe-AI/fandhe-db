@@ -3,7 +3,7 @@
 //!
 //! 受理（修飾名・`search_path` で解決した未修飾名）、COMMIT・ROLLBACK・ROLLBACK TO の matrix、後続の文の
 //! 名前解決（同名の `public` の表を変えない。P0）、拡張クエリの Execute の拒否、テナント境界（他テナントの
-//! SCHEMA と存在しない SCHEMA で応答が同一）、残す拒否（SERIAL・IDENTITY は #3608、ENUM は #3609、
+//! SCHEMA と存在しない SCHEMA で応答が同一）、残す拒否（ENUM は #3609、SERIAL・IDENTITY の受理は `sql80_txn_schema_serial_columns.rs`、
 //! 同じ Tx の `CREATE SCHEMA` の直後は #3533）を固定する。`sql80_txn_serial_columns.rs` と同じ流儀。
 
 use engine::core::EngineCore;
@@ -691,16 +691,14 @@ fn committed_schema_table_survives_reopen() {
 }
 
 /// 残す拒否は writer を取る前に固定の `0A000` で返り、別のセッションの書き込みを待たせない。
-/// SERIAL・IDENTITY は #3608、ENUM（配列を含む）は #3609。
-// tracked: #3608, #3609
+/// ENUM（配列を含む）は #3609。SERIAL・IDENTITY は #3608 で受理済み（`sql80_txn_schema_serial_columns.rs`）。
+// tracked: #3609
 #[test]
 fn unsupported_forms_stay_rejected_before_taking_the_writer() {
     let (core, _g) = new_core("sql3607-rejects");
     auto_ok(&core, "CREATE SCHEMA s");
     auto_ok(&core, "CREATE TYPE s.mood AS ENUM ('a')");
     for sql in [
-        "CREATE TABLE s.a (id BIGSERIAL PRIMARY KEY)",
-        "CREATE TABLE s.b (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
         "CREATE TABLE s.c (id BIGINT PRIMARY KEY, m s.mood)",
         "CREATE TABLE s.d (id BIGINT PRIMARY KEY, m s.mood[])",
     ] {

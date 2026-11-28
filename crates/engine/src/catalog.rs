@@ -19496,10 +19496,25 @@ pub(crate) fn truncate_closure_interruptible_in_txn(
 /// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
 /// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。
 /// 各表の走査は [`MAX_LIST_TABLES`] 件で打ち切り、超過は `Err`（fail-closed）。
+#[cfg(test)]
 pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSource>(
     src: &R,
 ) -> Result<std::collections::HashSet<String>> {
+    let (mut keys, sequences) = non_table_relation_keys_split_in(src)?;
+    keys.extend(sequences);
+    Ok(keys)
+}
+
+/// [`non_table_relation_keys_in`] を、ビュー・matview のキーと SEQUENCE のキーに分けて返す（Issue #3608。
+/// SEQUENCE の未修飾名解決が、同名のビュー・matview を SEQUENCE と取り違えないための種別付き走査）。
+pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
     let mut keys = std::collections::HashSet::new();
+    let mut sequences = std::collections::HashSet::new();
     for def in [VIEWS_TABLE, materialized::MATERIALIZED_VIEWS_TABLE] {
         let table = match src.open_table(def) {
             Ok(t) => t,
@@ -19534,13 +19549,13 @@ pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSou
                 crate::interrupt::check_reason_at("non_table_keys_sequences")
                     .map_err(CatalogError::Interrupted)?;
                 let (key, _value) = entry?;
-                keys.insert(sequence::sequence_entry_name(key.value()));
+                sequences.insert(sequence::sequence_entry_name(key.value()));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(keys)
+    Ok((keys, sequences))
 }
 
 /// `key` が表として登録済みかを読み取り源で判定する（ビュー・matview・SEQUENCE は見ない。Issue #3546。

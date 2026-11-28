@@ -28,8 +28,14 @@ struct Overlay {
     /// write txn 上のビュー・matview・SEQUENCE のキー（Issue #3546。未修飾名の解決が、同じ Tx で作った
     /// 先順位の非表の関係を飛ばして後順位の同名表へ落ちないよう、存在判定だけに使う）。
     non_table_relations: HashSet<String>,
+    /// `non_table_relations` のうち SEQUENCE のキーだけ（Issue #3608。SEQUENCE の未修飾名解決が、同名のビュー・
+    /// matview・表を SEQUENCE と取り違えないための種別付きの集合）。
+    sequences: HashSet<String>,
     /// `non_table_relations` を write txn から読んだか（未読なら存在判定は確定済みカタログへ任せる）。
     relations_scanned: bool,
+    /// `sequences` を write txn から読んだか（Issue #3608）。関係名の位置が無い文（`SELECT nextval('t_id_seq')`・完全修飾
+    /// `INSERT` の `nextval` 等）でも SEQUENCE の文字列引数の名前解決は走るため、`relations_scanned` とは独立に判定する。
+    sequences_scanned: bool,
     /// `non_table_relations` を write txn から読んだか。`relations_scanned`（`search_path` の存在判定用）に加え、
     /// 結線済みの DROP を積んだ Tx（`dropped`）の名前を解決しうる文でも読む（Issue #3549。消えたビューの判定用）。
     /// 偽のとき `overlay_view_absent` は常に偽（従来どおり `0A000`。fail-closed）。
@@ -79,6 +85,13 @@ fn statement_may_reference_relations(sql: &str) -> bool {
     }
 }
 
+/// 文が SEQUENCE の名前（`nextval`・`currval`・`setval` の文字列引数）を解決しうるか（Issue #3608）。
+/// 字句を厳密に見ず、関数名の部分文字列（大文字小文字を無視）で安全側（偽陽性は走査が増えるだけ）に判定する。
+fn statement_may_resolve_sequence_names(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    lower.contains("nextval") || lower.contains("currval") || lower.contains("setval")
+}
+
 /// 重ね見の RAII ガード（drop で元の重ね見へ戻す）。
 pub(crate) struct TxnCatalogOverlayScope {
     prev: Option<Overlay>,
@@ -99,6 +112,7 @@ impl TxnCatalogOverlayScope {
             session,
             statement_may_resolve_names(sql),
             statement_may_reference_relations(sql),
+            statement_may_resolve_sequence_names(sql),
         )
     }
 
@@ -110,7 +124,7 @@ impl TxnCatalogOverlayScope {
         txn: &SessionTransaction<'_>,
         session: &SessionState,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, session, true, true)
+        Self::enter_with(storage, txn, session, true, true, true)
     }
 
     /// 重ね見を張る本体。`may_resolve_names` は文が関係名の存在判定を引きうるか
@@ -123,6 +137,7 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         may_resolve_names: bool,
         may_reference_relations: bool,
+        may_resolve_sequences: bool,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
@@ -149,18 +164,27 @@ impl TxnCatalogOverlayScope {
         // Issue #3549: 結線済みの DROP を積んだ Tx は、消えたビューを `view_definition` が判定できるよう、名前を解決しうる
         // 文で非表の関係のキーも読む（走査の規模の点引き化は #3633）。
         let non_table_scanned = relations_scanned || (txn.ddl_dropped() && may_reference_relations);
-        let non_table_relations = if non_table_scanned {
-            crate::catalog::non_table_relation_keys_in(write_txn)
-                .map_err(crate::catalog::table_lookup_error)?
+        // Issue #3608: SEQUENCE の名前解決は関係名の有無と独立に走る。`search_path` の解決が走りうるセッションで、
+        // SEQUENCE 名を解決しうる文なら SEQUENCE のキーも読む。
+        let sequences_scanned = (session.search_path_may_hold_tenant_schema()
+            || session.search_path_hides_public())
+            && may_resolve_sequences;
+        let (non_table_relations, sequences) = if non_table_scanned || sequences_scanned {
+            let (mut rels, seqs) = crate::catalog::non_table_relation_keys_split_in(write_txn)
+                .map_err(crate::catalog::table_lookup_error)?;
+            rels.extend(seqs.iter().cloned());
+            (rels, seqs)
         } else {
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
         let prev = OVERLAY.with(|cell| {
             cell.borrow_mut().replace(Overlay {
                 storage_addr: addr_of(storage),
                 schemas,
                 non_table_relations,
+                sequences,
                 relations_scanned,
+                sequences_scanned,
                 non_table_scanned,
             })
         });
@@ -208,6 +232,25 @@ pub(crate) fn overlay_relation(storage: &Storage, name: &str) -> OverlayRelation
             OverlayRelation::DroppedInWriteTxn
         } else {
             OverlayRelation::AbsentFromWriteTxn
+        }
+    })
+}
+
+/// 未修飾名の SEQUENCE の解決が引く `name` が、write txn の SEQUENCE として在るか（Issue #3608）。
+/// 表・ビュー・matview は SEQUENCE ではないため見ない（確定済みカタログ側の `sequence_exists_in` と同じ
+/// 「SEQUENCE のみ」の判定にそろえる）。在るときだけ `Present`、それ以外は `Unknown`（確定済みカタログへ任せる）。
+pub(crate) fn overlay_sequence(storage: &Storage, name: &str) -> OverlayRelation {
+    OVERLAY.with(|cell| {
+        let guard = cell.borrow();
+        match guard.as_ref() {
+            Some(o)
+                if o.storage_addr == addr_of(storage)
+                    && o.sequences_scanned
+                    && o.sequences.contains(name) =>
+            {
+                OverlayRelation::Present
+            }
+            _ => OverlayRelation::Unknown,
         }
     })
 }
