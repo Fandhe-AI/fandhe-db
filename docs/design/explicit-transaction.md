@@ -391,7 +391,7 @@ DML は `PredicateDmlError<E>` を使う）を導入した。Issue #942 では�
 トランザクション内での再利用（`25000`）は全 DML に効く。
 
 **明示トランザクション内で拒否（`0A000`）を維持するもの**: 表・索引以外の DDL と、表・索引の DDL の未対応の形（改訂 #3313: 表・索引の DDL の主な形は受理に変わった。「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）。ファイル形 `INSERT`
-と、`USING PLAN` を伴う検索 SELECT・`EXPLAIN` は Issue #1353 で受理に変わった
+（DDL を積んだ後も #3548 で受理に変わった。「#3548 の実装記録」）と、`USING PLAN` を伴う検索 SELECT・`EXPLAIN` は Issue #1353 で受理に変わった
 （「6. トランザクション内の読み取り」参照）。
 
 **明示トランザクション内の `RETURNING` で拒否（`0A000`）するもの（Issue #1182・#1272・#1273 の
@@ -732,7 +732,8 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   [RESTRICT|CASCADE]`（永続表のみ）・`ALTER TABLE` の `ADD COLUMN`・`DROP COLUMN`・`ALTER COLUMN SET/DROP NOT NULL`・
   `SET/DROP DEFAULT` とそれらの複数アクション・`CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX`
 - DDL 後の文（暫定の許可リスト。受け皿は #3533。#3311 の残り）: 受理するのは DDL・Tx 制御・`SET`/`SHOW`・`INSERT`
-  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`UPDATE`・`DELETE`（#3546。単一行・述語形・`RETURNING`）・`TRUNCATE`（#3546）・
+  （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`INSERT ... SELECT`（#3548。内側が下の読み取りの許可形のとき）・
+  `ON CONFLICT ON CONSTRAINT`（#3548）・ファイル形 `INSERT`（#3548）・`UPDATE`・`DELETE`（#3546。単一行・述語形・`RETURNING`）・`TRUNCATE`（#3546）・
   `SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
   （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。後続の参照を結線していない形の DDL（`removed`）の後は DDL 以外を `0A000` にする（受け皿は #3533。`DROP TABLE`・`DROP INDEX` のうち結線済みの形は #3549 で受理）。
   それ以外（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新〔受け皿は #3533〕、
@@ -795,7 +796,8 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   索引カタログ・一意の強制・FK・生成列・世代キャッシュについても write txn を読むことを示せていない。規則（束縛と実行の両方が
   write txn を読むことを追跡で示せた種類だけを許可リストへ入れる）に従い、`UPDATE`・`DELETE`・`TRUNCATE`・`INSERT ... SELECT`・
   `ON CONFLICT ON CONSTRAINT`・DROP 後の参照・`EXPLAIN`・`USING PLAN`・拡張クエリの Execute（`25001` の順序を除く）は `0A000` のまま残し、
-  受け皿は #3533（#3311 の残り）とした。`UPDATE`・`DELETE`・`TRUNCATE` は #3546 で結線した（下の「#3546 の実装記録」）。
+  受け皿は #3533（#3311 の残り）とした。`UPDATE`・`DELETE`・`TRUNCATE` は #3546 で、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT`・
+  ファイル形 `INSERT` は #3548 で結線した（下の「#3546 の実装記録」「#3548 の実装記録」）。
 - **権限の再判定（V2）**: 表・索引の DDL の権限ゲート（`require_ddl`）はセッションの主体だけで決まりカタログを読まないため、
   write txn 上で再判定する意味がない。カタログに依存する `require_creation_target`（SCHEMA の権限）は、SCHEMA 配下の DDL を `0A000` のまま
   残すため結線していない。結線するときは writer を取った後で write txn 上で再判定する。束縛ロールの DDL 後の DML の権限は、DML を結線した時点で検証する。
@@ -1654,6 +1656,38 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。
 - **PL/pgSQL の衝突検出（`42702`）と権限ゲートの順序**: 本 Issue の範囲外（main のまま）。受け皿は #3637（最上位 `FROM` の衝突の見落としは #3636）。
 
+### #3548 の実装記録（DDL 済みの Tx の INSERT ... SELECT・ON CONFLICT ON CONSTRAINT・ファイル形 INSERT。SQL-80）
+
+- **読み取り源の規則**: #3546 の `dml_table_schema` と同じ。書き込み先が `InTxn` なら共有 write txn、`Autocommit` なら確定済みカタログを読む。
+  実行本体で重ね見（`sql::txn_overlay`）には新たに頼らない。解析段（`parse_insert_select` の `TableLookup`）は従来どおり重ね見を使う。
+- **`INSERT ... SELECT`**: 実行本体（`execute_insert_select`）の挿入先スキーマを `dml_table_schema` に替えた。束縛（`bind_insert_select`）は
+  DDL を積んだ Tx の実行腕だけが共有 write txn を渡す（`execute_parsed_insert_select` の `bind_from_writer`）。渡されたとき、挿入先スキーマ・
+  `ON CONFLICT ON CONSTRAINT` の索引名の判定・内側 SELECT の結果列（Describe）を write txn から読む。Describe 側は
+  `describe_parsed_in_session_src` に `writer` を足し、`describe_table_schema(s)`・`describe_cte_slot` が `writer` を優先する。`writer` が
+  `Some` のときは、スキーマだけで列を導ける読み取りの形（`USING PLAN` なしの `Select`・`Aggregate`・`Scan`・`Join`・`SetOperation`・`ConstSelect`）
+  以外を、確定済みカタログの古い内容で束縛しないよう `0A000` で拒否する（fail-closed）。autocommit・DDL を積んでいない Tx・Describe・
+  `EXPLAIN` は `writer` を渡さず挙動を変えない。内側 SELECT の評価は既存の `execute_read_statement_with_limits(write_txn)` で、世代キャッシュを通らない
+  （V4。キャッシュに write txn の内容を載せない）。
+- **許可リスト**: `check_post_ddl_statement` に `INSERT ... SELECT` の腕を足した。内側の文の種類は `post_ddl_read_allowed` で判定し、最上位の
+  読み取りの判定と共有する。内側が再帰 CTE・評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN` のときは従来どおり `0A000`
+  （受け皿は #3533）。SCHEMA の DDL の後の扱いは変えない。`dropped` の Tx（#3549）の `INSERT ... SELECT` は受理し、トリガ判定（`check_post_ddl_triggers`）は `INSERT ... VALUES` と同じく対象表の INSERT（`ON CONFLICT DO UPDATE` は UPDATE も）を数える（#3549 マージ後の統合時に追加）。
+- **`ON CONFLICT ON CONSTRAINT`**: `reject_index_derived_conflict_constraint` が読み取り源（共有 write txn または確定済み）を受ける。write txn の
+  索引カタログを引く既存の `unique_index_def_for_table_in_txn` を共有する（`ALTER TABLE DROP CONSTRAINT` と同じ判定）。`CREATE UNIQUE INDEX` 由来の
+  名前と存在しない名前は `42704`、同じ Tx で作った制約名（`CREATE TABLE` の PK・`CONSTRAINT .. UNIQUE`・`ALTER TABLE ADD CONSTRAINT`）は受理する。
+  重ね見の区間で読み取り源が確定済みになる呼び出しが残った場合は、防御として従来の `0A000` を返す（fail-open にしない）。
+- **ファイル形 `INSERT`**: `execute_insert_form` の `0A000` を外した。チャンク化段（`incremental::chunk_phase`）が読むスキーマ（ベクトル次元）は
+  呼び出し元が選んだ読み取り源から引く（`index_file` が `target` を見て `InTxn` は共有 write txn、`Autocommit` は確定済み）。バッチ経路は autocommit 専用で
+  確定済みのまま。置換書き込み（`replace_typed_rows_by_text_key`）は元から write txn のスキーマを読む。
+- **トリガ**: `INSERT ... SELECT`（`ON CONFLICT DO UPDATE` を含む）起点の発火は、`INSERT ... VALUES` と同じ方針で通す。`check_post_ddl_triggers` の対象には
+  加えない（`dropped` の Tx だけ #3549 との統合で対象に加えた。#3549 の記録を参照）。トリガ本体が確定済みカタログを読む件は #3546 と同じく受け皿 #3533 のまま。
+- **テナント境界**: 内側 SELECT は既存の RLS を適用する読み取り経路でしか評価しない。挿入行の所有テナントと可視性は書き込み段が固定する。
+  3 テナントの結合テスト（`sql80_txn_table_ddl.rs`）で、他テナントの行が結果・件数・`RETURNING` に出ないこと、同じキーへの `ON CONFLICT ON CONSTRAINT` が
+  他テナントの行を更新しないこと、ファイル形の置換が他テナントの行を消さないことを固定した。
+- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT`／`COPY`（#3550）・拡張クエリの Execute／Describe（#3551）・
+  トリガ本体の確定済みカタログ参照（#3533）。
+- **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。既知の PG の挙動（`INSERT ... SELECT` の `INSERT 0 n` のタグ、
+  `ON CONFLICT ON CONSTRAINT` に一意索引名を渡したときの `42704`）に合わせ、DDL を積んでいない Tx との結果・SQLSTATE の一致を結合テストで固定した。受け皿は #3533。
+
 ### #3549 の実装記録（DDL 済みの Tx で DROP の後の参照を受理する。SQL-80）
 
 - **印の分割**: `TxnDdlState` に `dropped` を加えた。`removed` は「後続の参照をまだ結線していない形」の印のままで、`check_post_ddl_statement` の許可リストはこちらだけを見る。`dropped` は許可リストを閉じず、重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。savepoint の印（`WriteMarks::ddl_dropped`）でも保存・復元する。
@@ -1669,9 +1703,9 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。規模は #3633）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
-- **トリガ**: `dropped` の Tx の `INSERT`（`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
+- **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
 - **キャッシュ（V4）**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は作っていない。ROLLBACK 後に別セッションの結果が元に戻ることは結合テストで固定した。
-- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`EXPLAIN`・`COPY` は #3550、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
+- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`EXPLAIN`・`COPY` は #3550、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
 - **PG17 との照合**: PG17 実機での照合は未検証（テストの期待値は既知の PG17 の SQLSTATE にそろえた。受け皿 #3533）。
 - テストは `tests/sql_t40_up/sql3549_txn_after_drop.rs` と、wire-server の `sql80_txn_table_ddl.rs` の psql 形で固定している。
 
