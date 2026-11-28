@@ -163,10 +163,14 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
-/// `INSERT ... VALUES`・読み取り（`INSERT ... SELECT` は結線まで拒否）・`EXPLAIN` 系（Issue #3550。結線済みの形だけ。
-/// [`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。
-/// `COPY` はこの許可リストを通らない入口のため [`check_post_ddl_copy`] が同じ条件で判定する。
-/// 表・索引を DROP した後は、確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。
+/// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り・`EXPLAIN` 系
+/// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
+/// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
+/// [`check_post_ddl_copy`] が同じ条件で判定する。
+/// 後続の参照を結線していない形の DDL（`removed`。`DROP VIEW`・`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
+/// matview を道連れにした `DROP TABLE`、消した名前の再作成。受け皿は #3533）を積んだ後は、確定済みカタログでの解析・
+/// ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。
+/// Issue #3549）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
 pub(super) fn check_post_ddl_statement(
     session: &SessionState,
@@ -253,12 +257,19 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::CreateType(_)
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
-        // `INSERT ... SELECT` は挿入先スキーマを確定済みカタログから取得する（束縛・実行とも）ため、同じ Tx で
-        // 作った表・追加した列を解決できない。overlay 結線までは fail-closed で拒否する（受け皿は #3548）。
         ParsedSql::Insert(_) => !removed && !schema_changed,
+        // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
+        // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
+        // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
+        // 形（下の `post_ddl_read_allowed`）に限る。再帰 CTE・評価後射影形ビュー・集合返却関数・matview・
+        // ルーチン呼び出し・`USING PLAN` は `0A000` のまま（受け皿は #3533）。`removed` の Tx は #3533 まで `0A000`、
+        // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
+        ParsedSql::InsertSelect(v) => {
+            !removed && !schema_changed && post_ddl_read_allowed(session, &v.query)
+        }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
-        // 世代キャッシュには触れない（V4）。`DROP` の後（受け皿は #3549）と、`UPDATE ... FROM`・
+        // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、`UPDATE ... FROM`・
         // `DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。
         // 受け皿は #3533）は下の `_ => false` で拒否したまま。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
@@ -274,7 +285,10 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::ExplainVerbose(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::ExplainAnalyzeDml(_) => {
-            !removed && !schema_changed && explain_allowed_after_ddl(parsed)
+            // Issue #3549 との統合: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN` は、重ね見が消えた表・ビューを
+            // 「無い」とする検証を `EXPLAIN` の本体（索引・GIN 宣言・世代の読み取り）まで結線していないため、
+            // 拒否のままにする（fail-closed。受け皿は #3533）。
+            !removed && !txn.ddl_dropped() && !schema_changed && explain_allowed_after_ddl(parsed)
         }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
@@ -291,16 +305,7 @@ pub(super) fn check_post_ddl_statement(
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_) => true,
-            Statement::Select(v) => !removed && !schema_changed && v.using_plan().is_none(),
-            Statement::Aggregate(_)
-            | Statement::Scan(_)
-            | Statement::Join(_)
-            | Statement::SetOperation(_) => !removed && !schema_changed,
-            Statement::ConstSelect(v) => {
-                !removed
-                    && !schema_changed
-                    && !crate::sql::const_select::calls_routine(v, session.udfs())
-            }
+            read if post_ddl_read_allowed(session, read) => !removed && !schema_changed,
             _ => false,
         },
         _ => false,
@@ -319,7 +324,8 @@ pub(super) fn check_post_ddl_statement(
 /// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
 ///
 /// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
-/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・表や索引を DROP していない）に
+/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・表や索引を DROP していない
+/// 〔`removed` と `dropped` の両方〕）に
 /// 限る。権限・ポリシーは確定済みカタログから読まれるため、guarded の後に開けると fail-open になる（P0）。
 /// 拡張クエリの Execute 経由（`extended`）は、Bind 時に確定済みカタログで解決した宛先を使うため拒否する
 /// （受け皿は #3551）。DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
@@ -333,12 +339,32 @@ pub(super) fn check_post_ddl_copy(
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    if txn.ddl_schema_changed() || txn.ddl_removed() || extended {
+    // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`check_post_ddl_triggers` の対象外のため
+    // INSERT のトリガ判定を通らない。`COPY` の宛先解決も消えた名前を結線していないため拒否する（受け皿は #3533）。
+    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_dropped() || extended {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "this statement is not supported after DDL inside a transaction block yet",
         ));
     }
     Ok(())
+}
+
+/// DDL を積んだ Tx で、読み取り文 `stmt` を write txn 上で束縛・評価してよい形か（Issue #3548）。最上位の読み取りと、
+/// `INSERT ... SELECT` の内側 SELECT が同じ判定を共有する（判定を 2 か所に持たない）。許可するのは `USING PLAN`
+/// を持たない `Select`・`Aggregate`・`Scan`・`Join`・`SetOperation` と、ルーチンを呼ばない `ConstSelect`。
+/// それ以外（再帰 CTE・評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN`）は
+/// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。`removed`・`schema_changed` の判定は
+/// 呼び出し元が行う。
+fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(v) => v.using_plan().is_none(),
+        Statement::Aggregate(_)
+        | Statement::Scan(_)
+        | Statement::Join(_)
+        | Statement::SetOperation(_) => true,
+        Statement::ConstSelect(v) => !crate::sql::const_select::calls_routine(v, session.udfs()),
+        _ => false,
+    }
 }
 
 /// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
@@ -392,6 +418,31 @@ pub(super) fn check_post_ddl_triggers(
             TriggerEvents::TRUNCATE,
             t.behavior == DropBehavior::Cascade,
         ),
+        // Issue #3549: 表・索引を DROP した Tx（`dropped`）の `INSERT` は、トリガ本体の名前解決が確定済みカタログで
+        // 消した表を引きうるため、INSERT のトリガがあれば拒否する（受け皿は #3533）。`ON CONFLICT DO UPDATE` は
+        // UPDATE のトリガも数える（保守的）。`dropped` でない Tx の `INSERT` は main と同じく判定しない。
+        ParsedSql::Insert(stmt) if txn.ddl_dropped() => {
+            let mut bits = TriggerEvents::INSERT;
+            if matches!(
+                stmt.on_conflict.as_ref().map(|c| &c.action),
+                Some(crate::sql::allowlist::OnConflictAction::DoUpdate { .. })
+            ) {
+                bits |= TriggerEvents::UPDATE;
+            }
+            (vec![stmt.table_name.clone()], bits, false)
+        }
+        // Issue #3548・#3549: `INSERT ... SELECT` も `INSERT ... VALUES` と同じ規則で判定する（`dropped` の Tx に限る。
+        // 内側 SELECT の評価はトリガ本体と無関係のため、対象表の INSERT（と `ON CONFLICT DO UPDATE` の UPDATE）だけを数える）。
+        ParsedSql::InsertSelect(v) if txn.ddl_dropped() => {
+            let mut bits = TriggerEvents::INSERT;
+            if matches!(
+                v.on_conflict.as_ref().map(|c| &c.action),
+                Some(crate::sql::allowlist::OnConflictAction::DoUpdate { .. })
+            ) {
+                bits |= TriggerEvents::UPDATE;
+            }
+            (vec![v.table_name.clone()], bits, false)
+        }
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -452,8 +503,16 @@ pub(super) fn check_post_ddl_triggers(
         }
         // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
         // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
+        // `INSERT` 自体は子表へ波及しない（`ON CONFLICT DO UPDATE` の UPDATE 分だけが波及する）。
+        let cascade_bits = op_bits & !TriggerEvents::INSERT;
+        if cascade_bits == 0 {
+            continue;
+        }
         crate::trigger::plan::reject_referential_child_triggers_interruptible(
-            write_txn, tenant, table, op_bits,
+            write_txn,
+            tenant,
+            table,
+            cascade_bits,
         )
         .map_err(&from_write)?;
     }
@@ -531,6 +590,22 @@ pub(super) fn check_extended_execute_after_ddl(
 }
 
 impl EngineCore {
+    /// 関係の作成が、同じ Tx で `DROP` した名前の再利用か（Issue #3549）。`dropped` の Tx に限り、作った関係のキーが
+    /// 確定済みカタログに在るか（= 確定済みの関係を消して作り直した）を点引きで判定する。判定はカタログだけで行い、
+    /// 行・テナントのデータに依存しない。読み取りの失敗は固定文言の内部エラー（fail-closed）。
+    pub(super) fn reuses_dropped_name(
+        &self,
+        txn: &SessionTransaction<'_>,
+        key: &str,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !txn.ddl_dropped() {
+            return Ok(false);
+        }
+        self.storage
+            .relation_name_exists(key)
+            .map_err(|_| internal())
+    }
+
     /// 明示・暗黙 Tx の表・索引の DDL を、Tx の共有 write txn へ積む（`execute_in_active_txn_inner` の
     /// `CreateTable`・`DropTable`・`AlterTable`・`CreateIndex`・`DropIndex` の腕から呼ばれる）。
     /// 判定順・失敗時の Tx の遷移はモジュールドキュメントのとおり。呼び出し元が `Err` で Tx を `Failed` にする。
@@ -622,7 +697,10 @@ impl EngineCore {
                     prechecked,
                     &self.schema_limits,
                 )?;
-                txn.mark_ddl_done(false, Vec::new());
+                // Issue #3549: 同じ Tx で消した名前の再作成は、ポリシー・トリガ・`nextval` などが確定済みカタログを
+                // 名前で引くため厳格側（`removed`）に倒す（受け皿は #3533）。`IF NOT EXISTS` の no-op は対象外。
+                let reused = !existing_noop && self.reuses_dropped_name(txn, &stmt.table_name)?;
+                txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateTable(outcome))
             }
             ParsedSql::DropTable(stmt) => {
@@ -649,7 +727,17 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                txn.mark_ddl_done(!outcome.skipped, evict);
+                // Issue #3549: SEQUENCE（SERIAL・IDENTITY・所有）・matview を道連れにした DROP は、後続の `nextval`・
+                // matview の解析が確定済みカタログの古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3533）。
+                // それ以外（ビュー・外部キーの連鎖だけ）は重ね見が消えた名前を「無い」とするため `dropped` で足りる。
+                let strict = !evict.is_empty()
+                    || outcome.cascaded.iter().any(|o| {
+                        matches!(o, crate::catalog::CascadedObject::MaterializedView { .. })
+                    });
+                txn.mark_ddl_done(!outcome.skipped && strict, evict);
+                if !outcome.skipped && !strict {
+                    txn.mark_ddl_dropped();
+                }
                 Ok(SqlOutcome::DropTable(outcome))
             }
             ParsedSql::AlterTable(stmt) => {
@@ -691,7 +779,7 @@ impl EngineCore {
                 // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`）は、DROP の後と
                 // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
                 // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
-                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3549）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
+                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3533）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
                 // 名前を変えないため `ADD COLUMN` 等と同じく重ね見（`sql::txn_overlay`）で新しいスキーマを見る。
                 let removes_name = matches!(
                     stmt,
@@ -754,7 +842,12 @@ impl EngineCore {
                 if outcome.skipped() {
                     txn.restore_ddl_started(snap);
                 }
-                txn.mark_ddl_done(!outcome.skipped(), Vec::new());
+                // Issue #3549: 索引は ACL・ポリシー・トリガを持たず、実行の読み取り源は writer のため `dropped`
+                // （許可リストは閉じない）。
+                txn.mark_ddl_done(false, Vec::new());
+                if !outcome.skipped() {
+                    txn.mark_ddl_dropped();
+                }
                 Ok(SqlOutcome::DropIndex(outcome))
             }
             // VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL は `txn_ddl_objects.rs`（Issue #3315）。

@@ -553,6 +553,32 @@ fn unwired_forms_after_ddl_are_rejected_with_0a000() {
     }
 }
 
+/// 統合（#3549 × #3550）: 表を DROP した Tx では、重ね見が消えた表を「無い」とするため、その表への `EXPLAIN`・`COPY` は
+/// `42P01`（消えた表の内容・存在以外の情報を返さない）。DROP と無関係の表への `EXPLAIN`・`COPY` は結線していないため `0A000`。
+// tracked: #3533
+#[test]
+fn explain_and_copy_after_drop_table_never_read_the_dropped_relation() {
+    let (core, _guard) = new_core("sql3550-after-drop-table");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    for follow in ["EXPLAIN SELECT id FROM t", "COPY t TO STDOUT"] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+        let code = if follow.starts_with("COPY") {
+            core.begin_copy_in_txn(&ctx("alice"), &session, &mut txn, follow)
+                .map(|_| "ok")
+                .unwrap_or_else(|e| e.wire_code())
+        } else {
+            tx_code(&core, &mut session, &mut txn, follow)
+        };
+        assert!(["42P01", "0A000"].contains(&code), "{follow}: {code}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{follow}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+}
+
 /// 受理していない `EXPLAIN` の形（`INSERT ... SELECT`・`UPDATE ... FROM`）は DDL 済みの Tx で `0A000`。
 // tracked: #3548
 #[test]

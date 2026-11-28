@@ -7546,8 +7546,9 @@ fn execute_upsert_inner(
 /// Issue #730 で公開 API へ昇格した対比がある（本関数は対象外のまま）。
 /// 明示トランザクション対応（Issue #1353・SQL-31・TASK-221）: `target` が `InTxn` の場合、
 /// 置換書き込みは呼び出し元（`sql::transaction`）が保持する共有 write トランザクションへ行い
-/// commit しない。`storage` はチャンク化段階のスキーマ取得用（トランザクション内は DDL 不可・
-/// 単一ライタ保持のためスキーマは BEGIN 以降不変）。`Autocommit` は従来どおり 1 文 1 トランザクション。
+/// commit しない。チャンク化段階のスキーマ（ベクトル次元）は `InTxn` なら同じ共有 write トランザクションから
+/// 読む（Issue #3548・SQL-80: 同じ Tx の `ALTER TABLE` 等の DDL を反映する。確定済みカタログは読まない）。
+/// `storage` は `Autocommit` のチャンク化段階のスキーマ取得用で、`Autocommit` は従来どおり 1 文 1 トランザクション。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_file_insert(
     target: crate::tenant::WriteTarget<'_>,

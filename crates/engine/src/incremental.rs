@@ -220,13 +220,18 @@ struct ChunkedFile {
 
 /// [`index_file`]・[`index_file_batch`] 共通の副作用ゼロ区間（TASK-122 分割前の
 /// [`index_file`] 手順 1〜2 相当）。次元検証 → `chunk_file` → 空チャンク拒否 →
-/// ファイル単位チャンク数上限 → 総バイト数上限までを行う。`storage.get_table_schema`
-/// によるスキーマ読み取りは発生するが、書き込み・埋め込みサービス呼び出しは一切
+/// ファイル単位チャンク数上限 → 総バイト数上限までを行う。`load_schema` によるスキーマ読み取りは
+/// 発生するが、書き込み・埋め込みサービス呼び出しは一切
 /// 行わない（呼び出し元がバッチの①〜③・④判定を埋め込み・write トランザクション
 /// より前に完了できるようにするための分割。`incremental.rs` モジュールドキュメント
 /// 参照）。
+///
+/// `load_schema` は呼び出し元が書き込み先に合わせて選んだスキーマの読み取り源（Issue #3548・SQL-80）。
+/// 明示 Tx の `index_file` は共有 write txn を渡し（同じ Tx の `ALTER TABLE ADD COLUMN` 等を反映した
+/// ベクトル次元を見る。確定済みカタログを読むと置換書き込みの検査と食い違う）、autocommit とバッチ経路は
+/// 確定済みカタログを渡す。
 fn chunk_phase(
-    storage: &Storage,
+    load_schema: &dyn Fn(&str) -> Result<crate::catalog::TableSchema, crate::catalog::CatalogError>,
     embedder_dim: u32,
     config: &IncrementalConfig,
     input: &BoundFileIndexInput<'_>,
@@ -236,9 +241,7 @@ fn chunk_phase(
     // 誤設定時の無駄な計算・外部 I/O を避ける。`tenant.rs` 側の
     // `validate_embedding_dim` が書き込みトランザクション内でも同じ検証を行うため
     // 二重防御になる）。
-    let schema = storage
-        .get_table_schema(input.table)
-        .map_err(TenantWriteError::Catalog)?;
+    let schema = load_schema(input.table).map_err(TenantWriteError::Catalog)?;
     let table_dim = schema.vector_dim().ok_or_else(|| {
         TenantWriteError::Catalog(crate::catalog::CatalogError::Invalid(
             "table has no VECTOR column".to_string(),
@@ -436,7 +439,24 @@ pub(crate) fn index_file(
     ledger_write: crate::recovery::ledger::LedgerWrite<'_>,
     max_scanned_rows: usize,
 ) -> Result<IndexOutcome, IncrementalError> {
-    let chunked = chunk_phase(storage, embedder.dim(), config, input)?;
+    // スキーマの読み取り源は書き込み先に合わせる（Issue #3548。`chunk_phase` 参照）。
+    let chunked = match &target {
+        crate::tenant::WriteTarget::InTxn(write_txn) => {
+            let write_txn: &redb::WriteTransaction = write_txn;
+            chunk_phase(
+                &|table| crate::catalog::get_table_schema_in_txn(write_txn, table),
+                embedder.dim(),
+                config,
+                input,
+            )?
+        }
+        crate::tenant::WriteTarget::Autocommit(_) => chunk_phase(
+            &|table| storage.get_table_schema(table),
+            embedder.dim(),
+            config,
+            input,
+        )?,
+    };
     embed_and_write_phase(
         target,
         ctx,
@@ -548,8 +568,13 @@ pub(crate) fn index_file_batch(
         .map_err(|_| BatchIncrementalError::Internal("failed to reserve batch chunk buffer"))?;
     let mut total_chunks: usize = 0;
     for (index, item) in items.iter().enumerate() {
-        let chunked = chunk_phase(storage, embedder.dim(), config, &item.input)
-            .map_err(|e| BatchIncrementalError::Item { index, source: e })?;
+        let chunked = chunk_phase(
+            &|table| storage.get_table_schema(table),
+            embedder.dim(),
+            config,
+            &item.input,
+        )
+        .map_err(|e| BatchIncrementalError::Item { index, source: e })?;
         total_chunks =
             total_chunks
                 .checked_add(chunked.chunks.len())

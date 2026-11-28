@@ -7,9 +7,13 @@
 //! ROLLBACK・失敗では痕跡を残さないことを固定する。DDL 後に実行できる文は暫定の許可リストに限り、
 //! それ以外は `0A000` で fail-closed になる（受け皿は #3533。権限の再判定・拡張クエリ等）。
 //! `UPDATE`・`DELETE`・`TRUNCATE` は Issue #3546 で受理した（束縛・実行とも共有 write txn の表スキーマを読む）。
+//! `INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT`・ファイル形の `INSERT` は Issue #3548 で受理した
+//! （挿入先スキーマ・内側 SELECT の結果列・索引名の判定を共有 write txn から読み、DDL を積んでいない Tx と
+//! 同じ結果・SQLSTATE になることを固定する。内側が結線外の形のときは 0A000 のまま）。
 //! `sql31_transaction.rs` と同じ流儀（実 `Storage` ＋ `CpuScalarProvider`、`unique_db_path`／`CleanupGuard`）。
 
 use engine::core::EngineCore;
+use engine::embedding::HashingEmbedder;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -358,28 +362,157 @@ fn ddl_without_ddl_permission_is_42501_and_leaks_no_existence() {
     );
 }
 
-#[test]
-// tracked: #3533
-fn insert_select_after_ddl_is_rejected_with_0a000() {
-    // 挿入先スキーマを確定済みカタログから取る INSERT ... SELECT は、同じ Tx の CREATE TABLE・ADD COLUMN を
-    // 解決できないため、結線までは 0A000 で拒否する（Tx は失敗状態。部分実行しない）。
-    let (core, _guard) = new_core("sql80-insert-select-gate");
+/// 結果の署名（種類・行数・`wire_code`）。DDL を積んだ Tx と積んでいない Tx の結果を比べるために使う
+/// （値は比べない。行の中身は別に検査する）。
+fn sig(r: Result<SqlOutcome, SqlSurfaceError>) -> String {
+    match r {
+        Ok(SqlOutcome::Insert(o)) => format!("insert:{}", o.rows_affected),
+        Ok(SqlOutcome::Returning(r)) => {
+            format!("returning:{}:{}", r.rows_affected, r.result.rows.len())
+        }
+        Ok(SqlOutcome::Query(q)) => format!("query:{}", q.rows.len()),
+        Ok(other) => format!("ok:{other:?}"),
+        Err(e) => format!("err:{}", e.wire_code()),
+    }
+}
+
+/// `INSERT ... SELECT` の元表 `t`（id 1・2）を autocommit で作る。
+fn seed_source_t(core: &EngineCore, session: &mut SessionState) {
+    core.execute_sql_in_session(&ctx("alice"), session, CREATE_T)
+        .expect("create t");
+    for (id, body) in [(1, "a"), (2, "b")] {
+        core.execute_sql_in_session(&ctx("alice"), session, &insert(id, body))
+            .expect("seed t");
+    }
+}
+
+/// `INSERT ... SELECT` の一連の文を流す。`pre == true` なら DDL を autocommit で先に済ませて Tx は DDL を積まず、
+/// `false` なら同じ DDL を Tx の中で積む。どちらも同じ文を同じ順に流すので、署名は一致しなければならない。
+fn run_insert_select_script(
+    label: &str,
+    pre: bool,
+    finish: &str,
+) -> (Vec<String>, EngineCore, CleanupGuard) {
+    let (core, guard) = new_core(label);
     let mut session = ddl_session();
-    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
-        .expect("create");
-    for ddl in [
-        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    seed_source_t(&core, &mut session);
+    let ddls = [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT, extra TEXT)",
         "ALTER TABLE t ADD COLUMN extra TEXT",
+        "CREATE UNIQUE INDEX ui ON u (body)",
+    ];
+    if pre {
+        for ddl in ddls {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+                .expect("pre ddl");
+        }
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if !pre {
+        for ddl in ddls {
+            tx_ok(&core, &mut session, &mut txn, ddl);
+        }
+    }
+    let mut sigs = Vec::new();
+    for sql in [
+        // 列リスト付き（`extra` は省略）
+        "INSERT INTO u (id, body) SELECT id, body FROM t",
+        // 追加した列を元表から読み、挿入先の列にも書く。`ON CONFLICT (id) DO UPDATE` を併用する
+        "UPDATE t SET extra = 'e' WHERE id = 1",
+        "INSERT INTO u (id, body, extra) SELECT id, body, extra FROM t ON CONFLICT (id) DO UPDATE SET extra = EXCLUDED.extra",
+        "SELECT id, body, extra FROM u",
+        // 列リスト省略（宣言順）と RETURNING
+        "INSERT INTO t (id, body, extra) VALUES (3, 'c', 'z')",
+        "INSERT INTO u SELECT id, body, extra FROM t WHERE id = 3 RETURNING id, extra",
+        // 元表を集計・結合した形
+        "INSERT INTO u (id, body) SELECT id + 10, body FROM t WHERE id = 1 ON CONFLICT DO NOTHING",
     ] {
+        sigs.push(sig(tx(&core, &mut session, &mut txn, sql)));
+    }
+    sigs.push(sig(tx(&core, &mut session, &mut txn, finish)));
+    drop(txn);
+    (sigs, core, guard)
+}
+
+#[test]
+fn insert_select_after_ddl_commits_and_matches_a_non_ddl_txn() {
+    let (with_ddl, core, _guard) =
+        run_insert_select_script("sql80-ins-sel-commit-ddl", false, "COMMIT");
+    let (without_ddl, _core2, _guard2) =
+        run_insert_select_script("sql80-ins-sel-commit-pre", true, "COMMIT");
+    assert_eq!(with_ddl, without_ddl);
+    // 受理されている（各文が期待どおりの結果。先頭の 3 件は挿入）。
+    assert_eq!(with_ddl[0], "insert:2");
+    assert_eq!(with_ddl[2], "insert:2");
+    assert_eq!(with_ddl[3], "query:2");
+    assert_eq!(with_ddl[5], "returning:1:1");
+    assert_eq!(with_ddl[7], "ok:Commit");
+    // COMMIT 後は別セッションから確定した行が見え、別テナントには見えない。
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(3));
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM u"), Ok(0));
+}
+
+#[test]
+fn insert_select_after_ddl_rolls_back_every_trace() {
+    let (with_ddl, core, _guard) =
+        run_insert_select_script("sql80-ins-sel-rb-ddl", false, "ROLLBACK");
+    let (without_ddl, core2, _guard2) =
+        run_insert_select_script("sql80-ins-sel-rb-pre", true, "ROLLBACK");
+    assert_eq!(with_ddl, without_ddl);
+    assert_eq!(with_ddl[0], "insert:2");
+    // 表も行も残らない。DDL 済みの Tx では表自体が消え、積んでいない Tx では作成済みの表が空に戻る。
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Err("42P01"));
+    assert_eq!(read_rows(&core2, "alice", "SELECT id FROM u"), Ok(0));
+    // 元表も ADD COLUMN と挿入が巻き戻り、確定済みの 2 行だけに戻る。
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(2));
+}
+
+#[test]
+fn insert_select_unique_violation_after_ddl_matches_a_non_ddl_txn() {
+    // 同じ Tx で作った一意索引が、`INSERT ... SELECT` の挿入にも効く（23505。Tx は Failed）。
+    for pre in [false, true] {
+        let (core, _guard) = new_core(&format!("sql80-ins-sel-unique-{pre}"));
+        let mut session = ddl_session();
+        seed_source_t(&core, &mut session);
+        let ddls = [
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE UNIQUE INDEX ui ON u (body)",
+        ];
+        if pre {
+            for ddl in ddls {
+                core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+                    .expect("pre ddl");
+            }
+        }
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, ddl);
-        let target = if ddl.starts_with("CREATE") { "u" } else { "t" };
-        let sql = format!("INSERT INTO {target} (id, body) SELECT id, body FROM t");
+        if !pre {
+            for ddl in ddls {
+                tx_ok(&core, &mut session, &mut txn, ddl);
+            }
+        }
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO u (id, body) SELECT id, body FROM t",
+        );
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO t (id, body) VALUES (9, 'a') USING OPERATION_ID 'op-9'",
+        );
         assert_eq!(
-            tx_code(&core, &mut session, &mut txn, &sql),
-            "0A000",
-            "{sql}"
+            tx_code(
+                &core,
+                &mut session,
+                &mut txn,
+                "INSERT INTO u (id, body) SELECT id, body FROM t WHERE id = 9"
+            ),
+            "23505",
+            "pre={pre}"
         );
         assert_eq!(txn.status(), TransactionStatus::Failed);
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
@@ -387,11 +520,9 @@ fn insert_select_after_ddl_is_rejected_with_0a000() {
 }
 
 #[test]
-// tracked: #3533
-fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000() {
-    // 同じ Tx で作った一意索引を ON CONFLICT ON CONSTRAINT の対象として受理せず（SQL-49 の 42704 を判定できる
-    // 結線まで 0A000）、ファイル形 INSERT も確定済みカタログを引くため結線まで 0A000 で拒否する（部分実行しない）。
-    let (core, _guard) = new_core("sql80-conflict-file-gate");
+fn insert_select_between_tables_created_in_the_same_txn() {
+    // 元表も挿入先も同じ Tx で作った表（確定済みカタログには存在しない）。
+    let (core, _guard) = new_core("sql80-ins-sel-both-new");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
@@ -399,33 +530,288 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
         &core,
         &mut session,
         &mut txn,
-        "CREATE TABLE v (id BIGINT PRIMARY KEY, k INTEGER)",
+        "CREATE TABLE w (id BIGINT PRIMARY KEY, body TEXT)",
     );
     tx_ok(
         &core,
         &mut session,
         &mut txn,
-        "CREATE UNIQUE INDEX u ON v (k)",
+        "CREATE TABLE x (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO w (id, body) VALUES (1, 'a') USING OPERATION_ID 'w1'",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO w (id, body) VALUES (2, 'b') USING OPERATION_ID 'w2'",
+    );
+    assert_eq!(
+        sig(tx(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO x (id, body) SELECT id, body FROM w"
+        )),
+        "insert:2"
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM x"),
+        2
+    );
+    // 存在しない元表・挿入先は DDL を積んでいない Tx と同じ `42P01`。
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "INSERT INTO x (id, body) SELECT id, body FROM missing"
+        ),
+        "42P01"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM x"), Err("42P01"));
+}
+
+/// 同じ Tx の DDL（作成・追加した制約・一意索引）と、DDL を積んでいない Tx で、`ON CONFLICT ON CONSTRAINT` の
+/// 名前の判定が一致することを確かめる。`pre == true` は DDL を autocommit で先に済ませる。
+fn conflict_on_constraint_sig(
+    pre: bool,
+    constraint: &str,
+    action: &str,
+    select_form: bool,
+) -> String {
+    let (core, _guard) = new_core(&format!("sql80-conflict-{pre}-{constraint}-{select_form}"));
+    let mut session = ddl_session();
+    let ddls = [
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, k INTEGER, m INTEGER, n INTEGER, CONSTRAINT v_k_key UNIQUE (k))",
+        "ALTER TABLE v ADD CONSTRAINT v_n_key UNIQUE (n)",
+        "CREATE UNIQUE INDEX ui ON v (m)",
+    ];
+    // 元表（`INSERT ... SELECT` 形が読む）は autocommit で作っておく。
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE src (id BIGINT PRIMARY KEY, k INTEGER, m INTEGER, n INTEGER)",
+    )
+    .expect("create src");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "INSERT INTO src (id, k, m, n) VALUES (1, 5, 6, 7) USING OPERATION_ID 'src-1'",
+    )
+    .expect("seed src");
+    if pre {
+        for ddl in ddls {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+                .expect("pre ddl");
+        }
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if !pre {
+        for ddl in ddls {
+            tx_ok(&core, &mut session, &mut txn, ddl);
+        }
+    }
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO v (id, k, m, n) VALUES (1, 5, 6, 7) USING OPERATION_ID 'v-1'",
+    );
+    let sql = if select_form {
+        format!("INSERT INTO v (id, k, m, n) SELECT id, k, m, n FROM src ON CONFLICT ON CONSTRAINT {constraint} {action}")
+    } else {
+        format!("INSERT INTO v (id, k, m, n) VALUES (1, 5, 6, 7) ON CONFLICT ON CONSTRAINT {constraint} {action}")
+    };
+    let result = sig(tx(&core, &mut session, &mut txn, &sql));
+    let count = if result.starts_with("err:") {
+        String::new()
+    } else {
+        format!(
+            ",rows={}",
+            tx_rows(&core, &mut session, &mut txn, "SELECT id FROM v")
+        )
+    };
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    format!("{result}{count}")
+}
+
+#[test]
+fn conflict_on_constraint_after_ddl_matches_a_non_ddl_txn() {
+    // (名前, 期待する署名)。制約名（PK・`CONSTRAINT .. UNIQUE`・`ALTER TABLE ADD CONSTRAINT`）は受理し、
+    // `CREATE UNIQUE INDEX` 由来の名前・存在しない名前は 42704（SQL-49・INDEX-9 (3)）。
+    for (name, action, expected_ok) in [
+        ("v_pkey", "DO NOTHING", true),
+        ("v_k_key", "DO NOTHING", true),
+        ("v_n_key", "DO NOTHING", true),
+        ("v_pkey", "DO UPDATE SET m = 60", true),
+        ("ui", "DO NOTHING", false),
+        ("ui", "DO UPDATE SET m = 60", false),
+        ("no_such_name", "DO NOTHING", false),
+    ] {
+        for select_form in [false, true] {
+            let with_ddl = conflict_on_constraint_sig(false, name, action, select_form);
+            let without_ddl = conflict_on_constraint_sig(true, name, action, select_form);
+            assert_eq!(
+                with_ddl, without_ddl,
+                "{name} {action} select={select_form}"
+            );
+            if expected_ok {
+                assert!(
+                    with_ddl.starts_with("insert:") || with_ddl.starts_with("ok:"),
+                    "{name}: {with_ddl}"
+                );
+                assert!(with_ddl.ends_with("rows=1"), "{name}: {with_ddl}");
+            } else {
+                assert_eq!(
+                    with_ddl, "err:42704",
+                    "{name} {action} select={select_form}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conflict_on_constraint_failure_after_ddl_fails_the_transaction_and_commits_nothing() {
+    let (core, _guard) = new_core("sql80-conflict-failed");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, m INTEGER)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE UNIQUE INDEX ui ON v (m)",
     );
     assert_eq!(
         tx_code(
             &core,
             &mut session,
             &mut txn,
-            "INSERT INTO v (id, k) VALUES (1, 1) ON CONFLICT ON CONSTRAINT u DO NOTHING"
+            "INSERT INTO v (id, m) VALUES (1, 1) ON CONFLICT ON CONSTRAINT ui DO NOTHING"
         ),
-        "0A000"
+        "42704"
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM v"), Err("42P01"));
+}
 
-    // ファイル形は疑似列 `id` を持つ従来方式の表だけが対象（`execute_sql_in_session_legacy` で作る）。
-    core.execute_sql_in_session_legacy(
-        &ctx("alice"),
-        &mut session,
-        "CREATE TABLE f (embedding VECTOR(3), path TEXT, body TEXT)",
+/// ファイル形 `INSERT` を試す表 `f`（疑似列 `id` を持つ従来方式。`execute_sql_in_session_legacy` で作る）。
+const CREATE_F: &str = "CREATE TABLE f (embedding VECTOR(3), path TEXT, body TEXT)";
+
+fn file_insert(path: &str, body: &str, op: &str) -> String {
+    format!("INSERT INTO f (path, body) VALUES ('{path}', '{body}') USING OPERATION_ID '{op}'")
+}
+
+fn new_core_with_embedder(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_embedder(Box::new(HashingEmbedder::new(3).expect("valid dim"))),
+        CleanupGuard(path),
     )
-    .expect("create file-form table");
+}
+
+/// ファイル形 `INSERT` の一連の文。`pre == true` は DDL を autocommit で先に済ませる（Tx は DDL を積まない）。
+fn run_file_form_script(
+    label: &str,
+    pre: bool,
+    finish: &str,
+) -> (Vec<String>, EngineCore, CleanupGuard) {
+    let (core, guard) = new_core_with_embedder(label);
+    let mut session = ddl_session();
+    core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, CREATE_F)
+        .expect("create f");
+    let ddls = [
+        "ALTER TABLE f ADD COLUMN extra TEXT",
+        "CREATE UNIQUE INDEX fi ON f (path, body)",
+    ];
+    if pre {
+        for ddl in ddls {
+            core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, ddl)
+                .expect("pre ddl");
+        }
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if !pre {
+        for ddl in ddls {
+            tx_ok(&core, &mut session, &mut txn, ddl);
+        }
+    }
+    let mut sigs = Vec::new();
+    for sql in [
+        file_insert("a.txt", "hello world", "op-f1"),
+        // 同じ path の 2 回目は置換される（行数は増えない）。
+        file_insert("a.txt", "goodbye world", "op-f2"),
+        file_insert("b.txt", "other file", "op-f3"),
+        "SELECT id FROM f".to_string(),
+    ] {
+        sigs.push(sig(tx(&core, &mut session, &mut txn, &sql)));
+    }
+    sigs.push(sig(tx(&core, &mut session, &mut txn, finish)));
+    drop(txn);
+    (sigs, core, guard)
+}
+
+#[test]
+fn file_form_insert_after_ddl_matches_a_non_ddl_txn() {
+    let (with_ddl, core, _guard) = run_file_form_script("sql80-file-commit-ddl", false, "COMMIT");
+    let (without_ddl, _core2, _guard2) =
+        run_file_form_script("sql80-file-commit-pre", true, "COMMIT");
+    assert_eq!(with_ddl, without_ddl);
+    assert!(with_ddl[0].starts_with("insert:"), "{with_ddl:?}");
+    assert!(with_ddl[1].starts_with("insert:"), "{with_ddl:?}");
+    assert_eq!(with_ddl[4], "ok:Commit");
+    // 置換されるので、a.txt の旧チャンクは残らず b.txt と合わせた行だけが確定する。
+    let committed = read_rows(&core, "alice", "SELECT id FROM f").expect("read f");
+    assert!(committed >= 2, "{committed}");
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM f"), Ok(0));
+}
+
+#[test]
+fn file_form_insert_after_ddl_rolls_back_every_row() {
+    let (with_ddl, core, _guard) = run_file_form_script("sql80-file-rb-ddl", false, "ROLLBACK");
+    let (without_ddl, core2, _guard2) = run_file_form_script("sql80-file-rb-pre", true, "ROLLBACK");
+    assert_eq!(with_ddl, without_ddl);
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM f"), Ok(0));
+    assert_eq!(read_rows(&core2, "alice", "SELECT id FROM f"), Ok(0));
+}
+
+#[test]
+fn file_form_insert_after_ddl_changes_nothing_for_other_tenants() {
+    // 他テナントの同じ path の行は、置換でも消えず、件数にも出ない。
+    let (core, _guard) = new_core_with_embedder("sql80-file-tenants");
+    let mut session = ddl_session();
+    core.execute_sql_in_session_legacy(&ctx("alice"), &mut session, CREATE_F)
+        .expect("create f");
+    for tenant in ["bob", "carol"] {
+        core.execute_sql_in_session_legacy(
+            &ctx(tenant),
+            &mut SessionState::default(),
+            &file_insert("a.txt", "tenant body", &format!("seed-{tenant}")),
+        )
+        .expect("seed");
+    }
+    let before_bob = read_rows(&core, "bob", "SELECT id FROM f").expect("bob");
+    let before_carol = read_rows(&core, "carol", "SELECT id FROM f").expect("carol");
+    assert!(before_bob >= 1 && before_carol >= 1);
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(
@@ -434,17 +820,183 @@ fn conflict_on_constraint_and_file_form_insert_after_ddl_are_rejected_with_0a000
         &mut txn,
         "ALTER TABLE f ADD COLUMN extra TEXT",
     );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        &file_insert("a.txt", "alice body", "alice-1"),
+    );
+    // alice の可視行は自分の分だけ（bob・carol の同じ path の行は見えない）。
+    let alice_rows = tx_rows(&core, &mut session, &mut txn, "SELECT id FROM f");
+    assert!(alice_rows >= 1);
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM f"), Ok(before_bob));
     assert_eq!(
-        tx_code(
+        read_rows(&core, "carol", "SELECT id FROM f"),
+        Ok(before_carol)
+    );
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM f"),
+        Ok(alice_rows)
+    );
+}
+
+#[test]
+// tracked: #3533
+fn insert_select_with_unwired_inner_forms_after_ddl_is_rejected_with_0a000() {
+    // 内側が write txn に結線していない形（`USING PLAN`・matview・ビュー展開）は
+    // 固定文言の 0A000 のまま（Tx は Failed。何も書かれない）。
+    let (core, _guard) = new_core("sql80-ins-sel-unwired");
+    let mut session = ddl_session();
+    seed_source_t(&core, &mut session);
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    )
+    .expect("create u");
+    for ddl in [
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM t",
+        "CREATE VIEW vw AS SELECT id, body FROM t",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+            .expect("create view");
+    }
+    for sql in [
+        "INSERT INTO u (id, body) SELECT id, body FROM t USING PLAN('x')",
+        "INSERT INTO u (id, body) SELECT id, body FROM mv",
+        "INSERT INTO u (id, body) SELECT id, body FROM vw",
+    ] {
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
             &core,
             &mut session,
             &mut txn,
-            "INSERT INTO f (path, body) VALUES ('a.txt', 'hello') USING OPERATION_ID 'op-file'"
-        ),
-        "0A000"
+            "ALTER TABLE t ADD COLUMN extra TEXT",
+        );
+        let code = tx_code(&core, &mut session, &mut txn, sql);
+        assert_eq!(code, "0A000", "{sql}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+}
+
+#[test]
+fn insert_select_after_ddl_rollback_leaves_no_cache_residue() {
+    // DDL 済みの Tx で挿入・読み取りした後の ROLLBACK で、世代キャッシュに残骸が無い（V4）。
+    let (core, _guard) = new_core("sql80-ins-sel-cache");
+    let mut session = ddl_session();
+    seed_source_t(&core, &mut session);
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    )
+    .expect("create u");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE u ADD COLUMN extra TEXT",
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) SELECT id, body FROM t",
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id, extra FROM u"),
+        2
+    );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id, extra FROM u"),
+        Err("42703")
+    );
+    // 巻き戻した行は、その後の autocommit の挿入でも読み取りでも現れない。
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "INSERT INTO u (id, body) SELECT id, body FROM t",
+    )
+    .expect("autocommit insert-select");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(2));
+}
+
+#[test]
+fn three_tenants_do_not_leak_through_post_ddl_insert_select() {
+    // alice の DDL 済みの Tx から `INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` を実行しても、
+    // bob・carol の行は結果にも件数にも出ず、他テナントの行は更新されない。
+    let (core, _guard) = new_core("sql80-ins-sel-tenants");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create t");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    )
+    .expect("create u");
+    for (tenant, base) in [("alice", 10u64), ("bob", 20), ("carol", 30)] {
+        for i in 0..2 {
+            let id = base + i;
+            let sql = format!(
+                "INSERT INTO t (id, body) VALUES ({id}, '{tenant}') USING OPERATION_ID 'seed-{tenant}-{id}'"
+            );
+            core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), &sql)
+                .expect("seed");
+        }
+    }
+    // bob の行は u にもあり、alice の `ON CONFLICT` はそれに衝突しない。
+    core.execute_sql_in_session(
+        &ctx("bob"),
+        &mut SessionState::default(),
+        "INSERT INTO u (id, body) VALUES (10, 'bob-original') USING OPERATION_ID 'bob-u-10'",
+    )
+    .expect("seed u");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE u ADD COLUMN extra TEXT",
+    );
+    let r = tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) SELECT id, body FROM t ON CONFLICT ON CONSTRAINT u_pkey DO UPDATE SET body = EXCLUDED.body RETURNING id, body",
+    );
+    let result = returning_of(r);
+    // 挿入されたのは alice の可視行 2 件だけ（bob・carol の行は材料にならず、RETURNING にも出ない）。
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM u"), Ok(1));
+    assert_eq!(read_rows(&core, "carol", "SELECT id FROM u"), Ok(0));
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(2));
+    // bob の行は更新されていない。
+    match core
+        .execute_sql_in_session(
+            &ctx("bob"),
+            &mut SessionState::default(),
+            "SELECT body FROM u WHERE id = 10",
+        )
+        .expect("bob read")
+    {
+        SqlOutcome::Query(q) => assert!(format!("{:?}", q.rows).contains("bob-original")),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// 束縛ロールのセッション（`bind_role_ids`。`allow_ddl` は付けない）。
@@ -2085,7 +2637,7 @@ fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
 #[test]
 // tracked: #3533
 fn dml_forms_still_rejected_after_ddl() {
-    // 独自の read txn を開く形・DROP の後は固定文言の 0A000 のまま（fail-closed）。
+    // 独自の read txn を開く形は固定文言の 0A000 のまま（fail-closed）。
     let (core, _guard) = new_core("sql80-dml-still-rejected");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -2116,27 +2668,11 @@ fn dml_forms_still_rejected_after_ddl() {
         );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
-    // tracked: #3549
-    for sql in [
-        "UPDATE u SET body = 'x' WHERE id = 1",
-        "DELETE FROM u WHERE id = 1",
-        "TRUNCATE u",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
 }
+
 #[test]
-// tracked: #3533
-fn reads_after_a_drop_are_rejected_with_0a000() {
-    // DROP 後の参照は未対応。確定済みカタログでの解析・ビュー展開が古い名前を見るため。
+fn reads_after_a_drop_see_the_remaining_tables() {
+    // Issue #3549: DROP の後、消した表への参照は 42P01、残っている表への参照は受理される。
     let (core, _guard) = new_core("sql80-after-drop");
     let mut session = ddl_session();
     for sql in [CREATE_T, "CREATE TABLE u (id BIGINT PRIMARY KEY)"] {
@@ -2146,7 +2682,6 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-    // 消した表は存在しない。他の表への DDL 以外の文も、結線までは `0A000`。
     assert_eq!(
         tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
         "42P01"
@@ -2156,8 +2691,8 @@ fn reads_after_a_drop_are_rejected_with_0a000() {
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT id FROM u"),
-        "0A000"
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        0
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(0));

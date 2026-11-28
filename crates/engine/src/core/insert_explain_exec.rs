@@ -136,7 +136,12 @@ impl EngineCore {
             crate::sql::parser::bind_returning_with_udfs(stmt.returning.as_ref(), &schema, udfs)?
                 .ok_or_else(internal)?;
         }
-        self.reject_index_derived_conflict_constraint(&stmt.table_name, stmt.on_conflict.as_ref())?;
+        // EXPLAIN は確定済みカタログで束縛する（DDL 済みの Tx では受理しない。受け皿は #3550）。
+        self.reject_index_derived_conflict_constraint(
+            &stmt.table_name,
+            stmt.on_conflict.as_ref(),
+            None,
+        )?;
         let _sparsevec_limits_scope = self.sparsevec_limits_scope();
         let bound = crate::sql::parser::bind_insert_form(stmt, &schema)?;
         let mut conflict = None;
@@ -195,6 +200,7 @@ impl EngineCore {
             insert,
             &crate::sql::parser::LiteralSkip::NONE,
             &self.result_limits,
+            None,
         )?;
         let conflict = match insert.on_conflict.as_ref() {
             None => None,
