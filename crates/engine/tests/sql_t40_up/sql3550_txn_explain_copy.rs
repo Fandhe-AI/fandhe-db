@@ -553,34 +553,138 @@ fn unwired_forms_after_ddl_are_rejected_with_0a000() {
     }
 }
 
-/// 統合（#3549 × #3550）: 表を DROP した Tx では、重ね見が消えた表を「無い」とするため、その表への `EXPLAIN`・`COPY` は
-/// `42P01`（消えた表の内容・存在以外の情報を返さない）。DROP と無関係の表への `EXPLAIN`・`COPY` は結線していないため `0A000`。
+/// 文 `follow` を実行し、wire_code（受理なら `"ok"`）を返す。`COPY` は簡易クエリの入口、それ以外は通常の実行。
+fn follow_code<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    follow: &str,
+) -> &'static str {
+    if follow.starts_with("COPY") {
+        core.begin_copy_in_txn(&ctx("alice"), session, txn, follow)
+            .map(|_| "ok")
+            .unwrap_or_else(|e| e.wire_code())
+    } else {
+        tx_as(core, "alice", session, txn, follow)
+            .map(|_| "ok")
+            .unwrap_or_else(|e| e.wire_code())
+    }
+}
+
+const DROPPED_FOLLOWS: [&str; 5] = [
+    "EXPLAIN SELECT id FROM t",
+    "EXPLAIN ANALYZE SELECT id FROM t",
+    "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a')",
+    "COPY t TO STDOUT",
+    "COPY t FROM STDIN",
+];
+
+/// 統合（#3549 × #3550）: `dropped` の Tx（`DROP INDEX`・別表の `DROP TABLE`）では、`EXPLAIN`（`ANALYZE` 含む）・`COPY`
+/// （`TO`・`FROM`）はすべて `0A000` で Tx は `Failed`。`COPY FROM` は INSERT のトリガ判定を通らないため受理しない。
 // tracked: #3533
 #[test]
-fn explain_and_copy_after_drop_table_never_read_the_dropped_relation() {
-    let (core, _guard) = new_core("sql3550-after-drop-table");
+fn explain_and_copy_are_all_rejected_after_drop() {
+    let (core, _guard) = new_core("sql3550-after-drop");
+    let mut session = ddl_session();
+    for ddl in [CREATE_T, "CREATE TABLE u (id BIGINT PRIMARY KEY)"] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+            .expect("create");
+    }
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE INDEX t_idx ON t (body)",
+    )
+    .expect("seed index");
+    for drop_sql in ["DROP INDEX t_idx", "DROP TABLE u"] {
+        for follow in DROPPED_FOLLOWS {
+            let mut txn = core.new_session_transaction();
+            begin(&core, &mut session, &mut txn);
+            tx_ok(&core, &mut session, &mut txn, drop_sql);
+            let code = follow_code(&core, &mut session, &mut txn, follow);
+            assert_eq!(code, "0A000", "{drop_sql}: {follow}");
+            assert_eq!(
+                txn.status(),
+                TransactionStatus::Failed,
+                "{drop_sql}: {follow}"
+            );
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        }
+    }
+}
+
+/// 表そのものを `DROP TABLE` した Tx では、その表への `EXPLAIN` は解析段で `42P01`（重ね見が消えた表を「無い」とする。
+/// PG と同じで、他テナントの存在情報は含まない）、`COPY` は入口の許可判定で `0A000`。消えた表は読まれない。
+// tracked: #3533
+#[test]
+fn explain_and_copy_on_the_dropped_table_itself_never_read_it() {
+    let (core, _guard) = new_core("sql3550-after-drop-self");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
         .expect("create");
-    for follow in ["EXPLAIN SELECT id FROM t", "COPY t TO STDOUT"] {
+    for follow in DROPPED_FOLLOWS {
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
         tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
-        let code = if follow.starts_with("COPY") {
-            core.begin_copy_in_txn(&ctx("alice"), &session, &mut txn, follow)
-                .map(|_| "ok")
-                .unwrap_or_else(|e| e.wire_code())
+        let code = follow_code(&core, &mut session, &mut txn, follow);
+        // `COPY` は入口の許可判定が先に `0A000`、`EXPLAIN` は解析段が先に `42P01`。どちらも消えた表は読まない。
+        let expect = if follow.starts_with("COPY") {
+            "0A000"
         } else {
-            tx_code(&core, &mut session, &mut txn, follow)
+            "42P01"
         };
-        assert!(["42P01", "0A000"].contains(&code), "{follow}: {code}");
+        assert_eq!(code, expect, "{follow}");
         assert_eq!(txn.status(), TransactionStatus::Failed, "{follow}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }
 
+/// DROP の前に切った savepoint へ `ROLLBACK TO` すると `dropped` が戻り、`EXPLAIN`・`COPY` がまた受理される。
+/// DROP の後に切った savepoint へ戻っても `dropped` のままで `0A000`。
+// tracked: #3533
+#[test]
+fn rollback_to_before_drop_restores_explain_and_copy() {
+    let (core, _guard) = new_core("sql3550-drop-savepoint");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
+        .expect("create");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE INDEX t_idx ON t (body)",
+    )
+    .expect("seed index");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    // DDL を 1 つ積んで `has_ddl` にしてから savepoint を切る（DROP はまだ無い）。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE v (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT before_drop");
+    tx_ok(&core, &mut session, &mut txn, "DROP INDEX t_idx");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after_drop");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_drop");
+    assert_eq!(
+        follow_code(&core, &mut session, &mut txn, "EXPLAIN SELECT id FROM t"),
+        "0A000"
+    );
+    // 失敗した Tx は savepoint へ戻って復帰する。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO before_drop");
+    for follow in ["EXPLAIN SELECT id FROM t", "COPY t TO STDOUT"] {
+        assert_eq!(
+            follow_code(&core, &mut session, &mut txn, follow),
+            "ok",
+            "{follow}"
+        );
+    }
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
 /// 受理していない `EXPLAIN` の形（`INSERT ... SELECT`・`UPDATE ... FROM`）は DDL 済みの Tx で `0A000`。
-// tracked: #3548
+// tracked: #3533
 #[test]
 fn explain_insert_select_after_ddl_is_rejected_with_0a000() {
     let (core, _guard) = new_core("sql3550-explain-insert-select");
