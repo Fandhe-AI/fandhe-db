@@ -20,6 +20,9 @@
 //! （`SessionTransaction::mark_ddl_started`）ため、部分的な DDL を COMMIT する経路は無い。前の savepoint が
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
+//! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
+//! `check_post_ddl_copy`。結線していない形の受け皿は #3533）。
+//!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
 //! カタログと、write txn 上の内容が食い違う経路を作らないため、それ以外は `0A000` で拒否する（fail-closed）。
@@ -108,11 +111,67 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
     )
 }
 
+/// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
+///
+/// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
+/// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
+/// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed` を別に要求する。結線していない形は
+/// `false`（`0A000`。fail-closed）:
+/// - `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。`INSERT ... SELECT` は内側 SELECT の束縛が未結線。独自の read txn を開く）
+/// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
+/// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
+///
+/// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
+/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3533）。
+/// `EXPLAIN`（ANALYZE なし）は計画と世代照合だけで完結するため `USING PLAN` を伴う形も受理する。
+fn explain_allowed_after_ddl(parsed: &ParsedSql) -> bool {
+    explain_allowed_after_ddl_inner(parsed, false)
+}
+
+fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: bool) -> bool {
+    use crate::sql::allowlist::{CteExplainMain, ExplainTarget};
+    match t {
+        ExplainTarget::Search(v) => !analyze || v.using_plan().is_none(),
+        ExplainTarget::Aggregate(_)
+        | ExplainTarget::Scan(_)
+        | ExplainTarget::Join(_)
+        | ExplainTarget::SetOperation(_) => true,
+        ExplainTarget::Cte(v) => !matches!(v.main, CteExplainMain::Buffered(_)),
+    }
+}
+
+fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
+    use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
+    use crate::sql::explain_dml::ExplainDml;
+    use crate::sql::insert_explain::ExplainInsertTarget;
+    let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
+    let dml_ok = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    let insert_ok = |t: &ExplainInsertTarget| matches!(t, ExplainInsertTarget::Values(_));
+    match parsed {
+        ParsedSql::Statement(Statement::Explain(t)) => target_ok(t),
+        ParsedSql::ExplainInsert(t) => insert_ok(t),
+        ParsedSql::ExplainDml(d) => dml_ok(d),
+        ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(inner, analyze),
+        // `EXPLAIN (VERBOSE)` は `output:` の列導出（Describe）が確定済みカタログを引くため未結線（#3533）。
+        ParsedSql::ExplainVerbose(_) => false,
+        ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
+        // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement`・`check_post_ddl_triggers` を
+        // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。
+        ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
+            ExplainAnalyzeDmlTarget::Dml(d) => dml_ok(d),
+            ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t),
+        },
+        _ => false,
+    }
+}
+
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
-/// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り
-/// （`USING PLAN`・`EXPLAIN`・ルーチン呼び出し・集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。
+/// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り・`EXPLAIN` 系
+/// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
+/// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
+/// [`check_post_ddl_copy`] が同じ条件で判定する。
 /// 後続の参照を結線していない形の DDL（`removed`。`DROP VIEW`・`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`、消した名前の再作成。受け皿は #3533）を積んだ後は、確定済みカタログでの解析・
 /// ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。
@@ -221,6 +280,21 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
             !removed && !schema_changed
         }
+        // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
+        // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
+        // `SELECT` 本体は下で拒否のまま。受け皿は #3533）。
+        ParsedSql::Statement(Statement::Explain(_))
+        | ParsedSql::ExplainInsert(_)
+        | ParsedSql::ExplainDml(_)
+        | ParsedSql::ExplainJson(_)
+        | ParsedSql::ExplainVerbose(_)
+        | ParsedSql::ExplainAnalyze(_)
+        | ParsedSql::ExplainAnalyzeDml(_) => {
+            // Issue #3549 との統合: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN` は、重ね見が消えた表・ビューを
+            // 「無い」とする検証を `EXPLAIN` の本体（索引・GIN 宣言・世代の読み取り）まで結線していないため、
+            // 拒否のままにする（fail-closed。受け皿は #3533）。
+            !removed && !txn.ddl_dropped() && !schema_changed && explain_allowed_after_ddl(parsed)
+        }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
             | Statement::SetTimeZone { .. }
@@ -248,6 +322,36 @@ pub(super) fn check_post_ddl_statement(
             "this statement is not supported after DDL inside a transaction block yet",
         ))
     }
+}
+
+/// DDL を積んだ Tx で `COPY` を開始してよいか判定する（Issue #3550。SQL-80・WIRE-17・WIRE-20 のポインタ。
+/// 受け皿は #3533）。`COPY` は [`check_post_ddl_statement`] の許可リストを通らない入口
+/// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
+///
+/// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
+/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・表や索引を DROP していない
+/// 〔`removed` と `dropped` の両方〕）に
+/// 限る。権限・ポリシーは確定済みカタログから読まれるため、guarded の後に開けると fail-open になる（P0）。
+/// 拡張クエリの Execute 経由（`extended`）は、Bind 時に確定済みカタログで解決した宛先を使うため拒否する
+/// （受け皿は #3533）。DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
+pub(super) fn check_post_ddl_copy(
+    txn: &SessionTransaction<'_>,
+    extended: bool,
+) -> Result<(), SqlSurfaceError> {
+    if !txn.has_ddl() {
+        return Ok(());
+    }
+    if txn.has_guarded_ddl() {
+        return Err(after_guarded_ddl_unsupported());
+    }
+    // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`check_post_ddl_triggers` の対象外のため
+    // INSERT のトリガ判定を通らない。`COPY` の宛先解決も消えた名前を結線していないため拒否する（受け皿は #3533）。
+    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_dropped() || extended {
+        return Err(SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after DDL inside a transaction block yet",
+        ));
+    }
+    Ok(())
 }
 
 /// DDL を積んだ Tx で、読み取り文 `stmt` を write txn 上で束縛・評価してよい形か（Issue #3548）。最上位の読み取りと、

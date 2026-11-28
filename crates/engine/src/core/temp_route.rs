@@ -559,6 +559,7 @@ impl EngineCore {
                     crate::sql::allowlist::CopyStatement::From(v),
                     txn_start,
                     None,
+                    None,
                 )?;
                 Ok(Some(match plan {
                     super::CopyPlan::From(copy) => super::CopyPlan::From(copy.with_temp(
@@ -585,6 +586,7 @@ impl EngineCore {
                     ctx,
                     session,
                     crate::sql::allowlist::CopyStatement::To(v),
+                    None,
                     None,
                     None,
                 )?)),
@@ -1685,6 +1687,12 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
+        // Issue #3550（受け皿は #3533）: 拡張クエリの Execute 経由の `COPY` は、Bind 時に確定済みカタログで解決した
+        // 宛先を使うため、DDL を積んだ Tx では `0A000`（簡易クエリの `COPY` は `begin_copy_in_txn_unscrubbed` が受理する）。
+        // 呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
+        if matches!(parsed.peel_session_route(), ParsedSql::Copy(_)) {
+            super::txn_ddl::check_post_ddl_copy(txn, true)?;
+        }
         self.require_copy_target_current(session, txn, parsed)?;
         session.clear_copy_target_pin();
         if let ParsedSql::SessionRouted(routed) = parsed {

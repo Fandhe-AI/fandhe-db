@@ -681,7 +681,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **V2: 権限・ポリシー・ロールの判定**: 同じ Tx の中でこれらを変えた後の判定は、必ず write txn 側の定義で行う（確定済み側で判定すると REVOKE や CREATE POLICY の後に古い権限で読めてしまい fail-open になる）。DDL の権限ゲート（`42501`）は、writer を取る前に 1 回判定し（権限の無い主体に writer を取らせず、従来の順序も保つため）、writer を取った後に write txn 上で再判定する（`BEGIN` 後に他のセッションが commit した REVOKE を見落とさないため）
 - **V3: 名前の存在・衝突の判定**: `42P07`・`42P01` などは writer を取った後に write txn の中で確定する。確定済み状態での事前確認（`relation_name_exists` など）は最適化として使ってよいが、エラーを確定する根拠にはしない（CTAS の TOCTOU 対策と同じ型）。他のセッションの DDL は writer の待機（`55P03`）で直列化されるため、COMMIT 前の名前の衝突を観測できない
 - **V4: キャッシュの構造的ゲートを DDL にも広げる（P0）**: 世代を鍵にするキャッシュ（表世代・redb 内の索引カタログ世代・`DictionaryCache`・`relation_snapshot`・HNSW など）に、write txn から読んだ内容を lookup も insert もしない。ROLLBACK するとその世代番号が再利用され、別のセッションや別のテナントへ漏れるため。決定 6 の既存の規則を DDL にも適用する
-- **V5: `USING PLAN`・`EXPLAIN` の世代照合**: 決定 6 の「Tx 内は DDL 不可なので確定済み側で照合する」という前提は、DDL 済みの Tx では成り立たない。DDL 済みの Tx では照合の前後とも write txn から読む。結線までは `0A000`（#3314）
+- **V5: `USING PLAN`・`EXPLAIN` の世代照合**: 決定 6 の「Tx 内は DDL 不可なので確定済み側で照合する」という前提は、DDL 済みの Tx では成り立たない。DDL 済みの Tx では照合の前後とも write txn から読む。`EXPLAIN` 系は #3550 で結線した（下の「#3550 の実装記録」。`USING PLAN` を伴う `SELECT` 本体は `0A000` のまま〔受け皿は #3533〕）
 - **V6: 他のセッションからの見え方**: redb は commit 前の write txn の内容を他の read txn に見せないため、COMMIT 前の名前・存在は他のセッションから見えない。COMMIT の後は既存の `note_ddl` の記録により、該当する表を読んでいた他の Tx に `40001` が出る（1a-6）。共有されるオブジェクトの DDL はもともと COMMIT 後に全テナントへ見えるため、新しい側チャネルにはならない
 - **V7: 拡張クエリの Parse／Bind／Describe／Execute**（`refresh_prepared_in_txn`・`PreparedPathStamp`。Issue #3551 で実装）: DDL 済みの Tx では名前解決を write txn で行う。できない経路は再 Parse を促す `0A000` にする。ROLLBACK の後は刻印を失効させる。方式は次のとおり
   - **Tx の版**: Tx は表・索引の見え方の版（`TxnCatalogView`＝接続内の Tx の世代＋単調増加の番号）を持つ。番号は DDL を積み始めるたびと `ROLLBACK TO` のたびに進み、`WriteMarks` には入れず戻さない（戻すと、取り消した DDL の後に Parse した文が現在の版と一致する）。DDL を積んでいない間は `None`（確定済みカタログと同じ見え方）。
@@ -747,13 +747,15 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   （単一行・複数行・`ON CONFLICT`・`RETURNING`）・`INSERT ... SELECT`（#3548。内側が下の読み取りの許可形のとき）・
   `ON CONFLICT ON CONSTRAINT`（#3548）・ファイル形 `INSERT`（#3548）・`UPDATE`・`DELETE`（#3546。単一行・述語形・`RETURNING`）・`TRUNCATE`（#3546）・
   `SELECT`/集計/スキャン/JOIN/集合演算/定数 SELECT
-  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）。後続の参照を結線していない形の DDL（`removed`）の後は DDL 以外を `0A000` にする（受け皿は #3533。`DROP TABLE`・`DROP INDEX` のうち結線済みの形は #3549 で受理）。
+  （`USING PLAN`・ルーチン呼び出し・ビュー展開を除く）・`EXPLAIN` 系と `COPY`（#3550。結線済みの形だけ。下の「#3550 の実装記録」）。
+  後続の参照を結線していない形の DDL（`removed`）の後は DDL 以外を `0A000` にする（受け皿は #3533。`DROP TABLE`・`DROP INDEX` のうち結線済みの形は #3549 で受理）。
   それ以外（`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新〔受け皿は #3533〕、
-  `EXPLAIN`・`COPY`〔#3550〕・カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
+  カーソル・`LOCK`・`DO`・`SET ROLE` など）は `0A000`。
   拡張クエリの Execute は、準備済み文の版の刻印が現在の Tx の版と一致する文を簡易クエリと同じ受理範囲で実行する
   （`execute_prepared_in_txn`。V7。Issue #3551）。刻印を持たない生の `ParsedSql`・版が食い違う portal・束縛ロールのセッションは、
-  DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする（`execute_parsed_in_txn_unscrubbed` の安全弁。V7）。`COPY` は
-  `begin_copy_in_txn` が同じく `0A000`（受け皿は #3533）
+  DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする（`execute_parsed_in_txn_unscrubbed` の安全弁。V7）。拡張クエリの `COPY` は
+  Execute の入口（`arm_copy_target`）が `0A000`（#3550。Bind 時に確定済みカタログで宛先を解決するため。受け皿は #3533）。
+  簡易クエリの `COPY` は `begin_copy_in_txn` が受理する。
 - 確定済みカタログを読む解析の表スキーマの引き当て（`impl TableLookup for Storage`・INSERT の
   `InsertSchemaLookup`）は、Tx が変更した表（dirty）の write txn 上のスキーマを文の区間だけ重ねて見る
   （`sql::txn_overlay`。スレッドローカルの RAII。重ねるのは張った `Storage` だけで、一時表用の別 `Storage`
@@ -1695,7 +1697,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テナント境界**: 内側 SELECT は既存の RLS を適用する読み取り経路でしか評価しない。挿入行の所有テナントと可視性は書き込み段が固定する。
   3 テナントの結合テスト（`sql80_txn_table_ddl.rs`）で、他テナントの行が結果・件数・`RETURNING` に出ないこと、同じキーへの `ON CONFLICT ON CONSTRAINT` が
   他テナントの行を更新しないこと、ファイル形の置換が他テナントの行を消さないことを固定した。
-- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT`／`COPY`（#3550）・拡張クエリの Execute／Describe（#3551）・
+- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT ... SELECT`（#3533）・`dropped` の後の `EXPLAIN`・`COPY`（#3533。`dropped` でない Tx の `COPY`・`EXPLAIN INSERT ... VALUES` は #3550 で受理）・拡張クエリの Execute／Describe（#3551）・
   トリガ本体の確定済みカタログ参照（#3533）。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。既知の PG の挙動（`INSERT ... SELECT` の `INSERT 0 n` のタグ、
   `ON CONFLICT ON CONSTRAINT` に一意索引名を渡したときの `42704`）に合わせ、DDL を積んでいない Tx との結果・SQLSTATE の一致を結合テストで固定した。受け皿は #3533。
@@ -1717,7 +1719,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
 - **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
 - **キャッシュ（V4）**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は作っていない。ROLLBACK 後に別セッションの結果が元に戻ることは結合テストで固定した。
-- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551、`EXPLAIN`・`COPY` は #3550、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
+- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551 で受理済み（拡張クエリの `COPY` は #3533）、`dropped` でない Tx の `EXPLAIN`・`COPY` は #3550 で受理済み（`dropped` の後の `EXPLAIN`・`COPY` は #3533）、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
 - **PG17 との照合**: PG17 実機での照合は未検証（テストの期待値は既知の PG17 の SQLSTATE にそろえた。受け皿 #3533）。
 - テストは `tests/sql_t40_up/sql3549_txn_after_drop.rs` と、wire-server の `sql80_txn_table_ddl.rs` の psql 形で固定している。
 
@@ -1830,3 +1832,31 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `rolled_back_drop_table_is_not_a_conflict`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
   （`sql80_txn_ddl_savepoint.rs`）、`rollback_events_to_keeps_events_before_the_mark_in_order`（`change_log.rs`。`Renamed` の連鎖）・
   `rollback_ddl_to_clears_only_marks_raised_after_the_mark`（`commit_log.rs`）
+
+### #3550 の実装記録（DDL 済みの Tx の EXPLAIN・COPY。SQL-80・SQL-75・WIRE-17・WIRE-20 ポインタ）
+
+- **原則**: 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」。`COPY` は同等の `INSERT`（FROM）・`SELECT`（TO）が受理される条件に限る。
+  どちらも権限・ポリシー・ロール・トリガの DDL の後、SCHEMA の DDL の後、表・索引を DROP した後（#3549 で `dropped` を足した後も、`EXPLAIN`・`COPY` は結線していないため同じ。受け皿は #3533）は `0A000`（ACL・ポリシーは確定済みカタログから読まれるため、
+  開けると fail-open になる）。読み取りは write txn から行い（V1・V5）、世代キーのキャッシュには載せない（V4）。
+- **`EXPLAIN`**: `check_post_ddl_statement` が `explain_allowed_after_ddl` で結線済みの形だけ受理する。検索（`USING PLAN` の有無とも）・集計・広域取得・JOIN
+  （実表のみ）・集合演算・インライン展開の CTE・`INSERT ... VALUES`・述語形 `UPDATE`／`DELETE`・`ANALYZE`・`FORMAT JSON`。実行本体は `ExplainReadSource`
+  （`Committed`／`Writer`）を受け、`Writer` では表スキーマ・GIN 宣言・世代を共有 write txn から読む。`EXPLAIN ANALYZE <DML>` の実行時は
+  `execute_in_active_txn_inner` が内側の DML へ許可リストとトリガ判定を再適用する（トリガ付きの表は書き込みの前に `0A000`）。
+- **V4（索引の表示）**: `Writer` 読み取り源（`ReadSource::snapshot()` が `None`）では、実行側が HNSW・スカラー索引・集計のキャッシュを使わない brute-force になる。
+  EXPLAIN も同じにする（ANN は対象外、スカラーは `plain_scan`、集計は `full_scan`、索引名なし）。索引カタログのゲートのキャッシュは lookup も insert もしない。
+  GIN・主キー点検索の分類は静的で、宣言は write txn から読む。
+- **V5**: `EXPLAIN ... USING PLAN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う `SELECT` 本体は拒否のまま）。DDL 済みの Tx では
+  世代の事前・事後照合とも write txn から読む。辞書は write txn から構築し、キャッシュには載せない。LLM の I/O が writer の保持中に起きる点は、
+  dirty な Tx の既存経路と同じ（期限・上限は既存のまま）。決定 6（#1353）の「確定済み側で照合する」は DDL を積んでいない Tx の話として残る。
+- **`COPY`**: 入口の `begin_copy_in_txn_unscrubbed` が `check_post_ddl_copy` で同じ条件を判定する。字句列の名前解決（`search_path`）は文の区間だけ重ね見を張り、
+  `COPY FROM` の検証・束縛スキーマ・commit 時の照合・tenant 層の期待スキーマは write txn から読む（`execute_bound_insert_core` の `InTxn` は共有 write txn。
+  DDL の無い Tx では確定済みと一致する）。Bind 時に確定済みカタログで解決した宛先の記録（pin）は、DDL 後は使わない。
+  拡張クエリの Execute 経由は `arm_copy_target` が `0A000`（受け皿は #3533）。簡易クエリ・複数文メッセージの暗黙 Tx は受理する（暗黙 Tx は COPY の失敗で表ごと消える）。
+- **残した `0A000`**: DROP の後・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `EXPLAIN`・具体化経路／再帰 CTE・CTE を入力にする JOIN の `EXPLAIN`・`EXPLAIN (VERBOSE)`
+  （`output:` の列導出が確定済みカタログを引く）・`USING PLAN` を伴う `SELECT` 本体は #3533。`EXPLAIN INSERT ... SELECT` は #3533。拡張クエリの `COPY` は #3533。
+  同じ Tx で作った表への拡張クエリの Parse は、従来どおり確定済みカタログに無く `42P01`。
+- **PG17 との照合**（`postgres:17.11` の使い捨てコンテナ）: `BEGIN; CREATE TABLE; ALTER TABLE ADD COLUMN; CREATE INDEX; COPY ... FROM STDIN`（3 行）は `COPY 3`、
+  同じ Tx の `EXPLAIN`（通常・`ANALYZE, FORMAT JSON`）と `COPY ... TO STDOUT` は受理、COMMIT 後は 3 行。ROLLBACK した Tx の表は `42P01`。
+  一意索引の下の重複 `COPY` は `23505`。本実装は同じタグ・行数・SQLSTATE をテストで固定した（計画の文面は既存の契約に従い PG とは異なる）。
+- **テスト**: `sql3550_txn_explain_copy.rs`（engine。受理・COMMIT／ROLLBACK・列の追加・一意違反・3 テナント・V4・名前解決・残した拒否）と
+  wire-server の `wire_proto/sql3550_txn_explain_copy.rs`（psql 形・暗黙 Tx・`COPY TO`・拡張クエリの拒否）。`sql80_txn_table_ddl.rs` の拒否固定 2 件は受理へ書き換えた。
