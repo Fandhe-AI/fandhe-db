@@ -4,8 +4,8 @@
 //!
 //! psql の `BEGIN; CREATE TABLE ...; COPY t FROM STDIN` の形（簡易クエリ）が通り、COMMIT・ROLLBACK 後の行数が
 //! 期待どおりになる。複数文メッセージの暗黙トランザクションでは COPY の失敗で表ごと消える（WIRE-20）。
-//! 拡張クエリ（Parse・Bind・Execute）の COPY は Bind 時に確定済みカタログで宛先を解決するため、DDL 済みの Tx では
-//! `0A000`（受け皿は #3533）。
+//! 拡張クエリ（Parse・Bind・Execute）の COPY は、同じ Tx で作った表への Parse・Bind が通っても、DDL 済みの Tx では
+//! `0A000`（Execute の入口 `arm_copy_target` が拒否する。受け皿は #3533）。
 
 use crate::common;
 use crate::temp_db;
@@ -208,8 +208,9 @@ fn copy_to_stdout_after_ddl_returns_uncommitted_rows() {
 fn extended_query_copy_after_ddl_is_rejected_with_0a000() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
-    // Parse・Bind は確定済みカタログで宛先を解決するため、確定済みの表に対して DDL（索引）を積んだ Tx で確かめる
-    // （同じ Tx で作った表への Parse は確定済みカタログに無く、従来どおり `42P01`。受け皿は #3533）。
+    // 確定済みの表に対して DDL（索引）を積んだ Tx で確かめる。同じ Tx で作った表への COPY も、Parse・Bind は
+    // 重ね見で通る（#3551）が、Execute の入口（`arm_copy_target`）が同じく `0A000` にする
+    // （下の `extended_query_copy_into_a_table_created_in_the_tx_is_rejected_with_0a000`。受け皿は #3533）。
     expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(
@@ -224,6 +225,48 @@ fn extended_query_copy_after_ddl_is_rejected_with_0a000() {
         &parse_body(
             "",
             "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3550-6'",
+            0,
+        ),
+    );
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(&mut stream, b'S', b"");
+    let mut saw_0a000 = false;
+    let status;
+    loop {
+        let (kind, body) = read_message(&mut stream);
+        match kind {
+            b'G' => panic!("CopyInResponse must not be sent after DDL on the extended path"),
+            b'E' => {
+                saw_0a000 |= String::from_utf8_lossy(&body).contains("0A000");
+            }
+            b'Z' => {
+                status = body[0];
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_0a000, "expected a 0A000 error");
+    assert_eq!(status, b'E', "the transaction must be failed");
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
+
+/// 同じ Tx で作った表への拡張クエリの COPY も `0A000`（#3551 で Parse・Bind は通るが、Execute の入口が拒否する。
+/// CopyInResponse を送らない）。
+// tracked: #3533
+#[test]
+fn extended_query_copy_into_a_table_created_in_the_tx_is_rejected_with_0a000() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
+    send_length_prefixed_message(
+        &mut stream,
+        b'P',
+        &parse_body(
+            "",
+            "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3551-1'",
             0,
         ),
     );
