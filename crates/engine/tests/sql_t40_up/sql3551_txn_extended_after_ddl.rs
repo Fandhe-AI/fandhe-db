@@ -1135,6 +1135,7 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`）・`removed` の後も同じ。
 #[test]
+// tracked: #3533
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
@@ -1152,6 +1153,16 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
         "EXPLAIN (VERBOSE) SELECT id FROM t",
         "EXPLAIN SELECT id FROM u",
     ];
+    // 両経路が同時に fail-open（または同時に拒否しすぎ）になっても一致だけでは検知できないため、代表の点は期待値を
+    // 明示する（結果は `code` の `wire_code`。`Ok(())` は受理）。
+    let pinned: std::collections::HashMap<(usize, &str), Result<(), &str>> =
+        std::collections::HashMap::from([
+            ((0, "EXPLAIN SELECT id FROM t"), Ok(())),
+            ((0, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
+            ((1, "EXPLAIN SELECT id FROM u"), Err("42P01")),
+            ((1, "EXPLAIN SELECT id FROM t"), Err("0A000")),
+            ((2, "EXPLAIN SELECT id FROM t"), Err("0A000")),
+        ]);
     for (i, setup) in setups.iter().enumerate() {
         for sql in statements {
             let mut results = Vec::new();
@@ -1181,6 +1192,10 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
                 results.push(code(r));
             }
             assert_eq!(results[0], results[1], "setup {i}: {sql}");
+            if let Some(expected) = pinned.get(&(i, sql)) {
+                assert_eq!(results[0], *expected, "simple, setup {i}: {sql}");
+                assert_eq!(results[1], *expected, "extended, setup {i}: {sql}");
+            }
         }
     }
 }
