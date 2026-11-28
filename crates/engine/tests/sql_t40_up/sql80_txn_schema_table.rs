@@ -527,6 +527,59 @@ fn extended_execute_after_creating_a_schema_table_is_rejected() {
     assert_eq!(ids_of(&core, "public.t"), Vec::<i64>::new());
 }
 
+/// 配線の経路（`execute_prepared_in_txn`）: SCHEMA 配下の表を作った後に Parse・Bind した版一致の portal は、
+/// ACL 非検査のセッションでも DML を `0A000` にする。Tx 制御・`SET`/`SHOW` は通る。
+// tracked: #3533
+#[test]
+fn version_matched_portal_after_creating_a_schema_table_is_rejected() {
+    let (core, _g) = new_core("sql3607-portal");
+    auto_ok(&core, "CREATE SCHEMA s");
+    auto_ok(
+        &core,
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let mut session = bound_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_ST);
+    for sql in [
+        "INSERT INTO public.t (id, body) VALUES (1, 'x')",
+        "UPDATE public.t SET body = 'y'",
+        "DELETE FROM public.t",
+    ] {
+        let prepared = core
+            .parse_sql_prepared_with_declared_in_session(&session, sql, &[])
+            .unwrap_or_else(|e| panic!("parse {sql}: {e:?}"));
+        let refreshed = core
+            .refresh_prepared_in_txn(&session, &txn, &std::sync::Arc::new(prepared))
+            .expect("refresh");
+        let parsed = core
+            .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+            .expect("bind");
+        let err = core
+            .execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &refreshed, &parsed)
+            .expect_err("rejected on a version-matched portal");
+        assert_eq!(err.wire_code(), "0A000", "{sql}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, CREATE_ST);
+    }
+    let prepared = core
+        .parse_sql_prepared_with_declared_in_session(&session, "SET search_path TO public", &[])
+        .expect("parse set");
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &std::sync::Arc::new(prepared))
+        .expect("refresh");
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .expect("bind");
+    core.execute_prepared_in_txn(&ctx("alice"), &mut session, &mut txn, &refreshed, &parsed)
+        .expect("SET passes");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "public.t"), Vec::<i64>::new());
+}
+
 /// Parse が DROP 済みの SCHEMA を指す文を Execute した場合、write txn 上の生存確認で `42P01`（autocommit と同じ写像）。
 #[test]
 fn parsed_create_against_a_dropped_schema_is_refused_in_the_write_txn() {
