@@ -679,6 +679,40 @@ fn unqualified_sequence_argument_resolves_to_the_schema_sequence_not_public() {
     );
 }
 
+/// P0（レビュー指摘）: 関係名の位置が無い文（完全修飾の `INSERT ... VALUES (nextval(..))`）でも、未修飾の
+/// SEQUENCE 文字列引数は同じ Tx で作った SCHEMA 配下の SEQUENCE へ解決され、`public` の同名 SEQUENCE を進めない。
+#[test]
+fn nameless_statements_resolve_unqualified_sequence_to_the_schema_sequence() {
+    let (core, _g) = new_core("sql3608-nameless");
+    auto_ok(&core, "alice", "CREATE SCHEMA s");
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE TABLE public.t (id BIGSERIAL PRIMARY KEY, body TEXT)",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "SET search_path TO s, public",
+    );
+    tx_ok(&core, &mut session, &mut txn, CREATE_ST);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO s.t (id, body) VALUES (nextval('t_id_seq'), 'x')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    // s.t_id_seq が進み（1）、public.t_id_seq は進んでいない。
+    assert_eq!(ids_of(&core, "alice", "s.t"), vec![1]);
+    auto_ok(&core, "alice", "INSERT INTO public.t (body) VALUES ('q')");
+    assert_eq!(ids_of(&core, "alice", "public.t"), vec![1]);
+}
+
 /// SEQUENCE の未修飾名解決は SEQUENCE だけを見る（レビュー指摘）。先順位の SCHEMA の同名のビュー・Tx 内の表は、
 /// 後順位の `public` の本物の SEQUENCE を隠さない（autocommit と同じ解決。DDL の有無で名前解決が変わらない）。
 #[test]
