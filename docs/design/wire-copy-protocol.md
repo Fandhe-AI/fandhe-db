@@ -558,6 +558,6 @@ Issue #1773 の実装に対し、失敗要因と COPY の位置の組み合わ�
 - 簡易クエリの `COPY`（明示 Tx・複数文メッセージの暗黙 Tx）は、同じ Tx の `CREATE TABLE`・`ADD COLUMN`・`CREATE INDEX` の後でも受理する。束縛スキーマ・検証・
   commit 時の照合は共有 write txn から読む。権限・ポリシー・ロール・トリガの DDL の後、SCHEMA の DDL の後、DROP の後は `0A000`（受け皿は #3533）。
 - 拡張クエリ（Parse・Bind・Execute）の COPY は、Bind 時に確定済みカタログで宛先を解決する。DDL 済みの Tx では Execute の入口が `0A000`
-  （CopyInResponse を送らない。受け皿は #3533）。同じ Tx で作った表への Parse は従来どおり `42P01`。
+  （CopyInResponse を送らない。受け皿は #3533）。同じ Tx で作った表への COPY も、Parse・Bind は重ね見で通る（#3551）が Execute の入口が同じく `0A000`。
 - 暗黙 Tx の COPY は DDL と 1 つの原子的な単位になる。COPY の失敗で、同じメッセージで作った表ごと消える。
 - 詳細は [explicit-transaction.md](explicit-transaction.md) の「#3550 の実装記録」。

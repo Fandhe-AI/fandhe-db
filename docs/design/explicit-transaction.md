@@ -1854,7 +1854,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   拡張クエリの Execute 経由は `arm_copy_target` が `0A000`（受け皿は #3533）。簡易クエリ・複数文メッセージの暗黙 Tx は受理する（暗黙 Tx は COPY の失敗で表ごと消える）。
 - **残した `0A000`**: DROP の後・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の `EXPLAIN`・具体化経路／再帰 CTE・CTE を入力にする JOIN の `EXPLAIN`・`EXPLAIN (VERBOSE)`
   （`output:` の列導出が確定済みカタログを引く）・`USING PLAN` を伴う `SELECT` 本体は #3533。`EXPLAIN INSERT ... SELECT` は #3533。拡張クエリの `COPY` は #3533。
-  同じ Tx で作った表への拡張クエリの Parse は、従来どおり確定済みカタログに無く `42P01`。
+  同じ Tx で作った表への拡張クエリの Parse・Bind は #3551 の重ね見で通るが、`COPY` は Execute の入口（`arm_copy_target`）が `0A000` にする（`SELECT`・`INSERT` は #3551 で受理）。
 - **PG17 との照合**（`postgres:17.11` の使い捨てコンテナ）: `BEGIN; CREATE TABLE; ALTER TABLE ADD COLUMN; CREATE INDEX; COPY ... FROM STDIN`（3 行）は `COPY 3`、
   同じ Tx の `EXPLAIN`（通常・`ANALYZE, FORMAT JSON`）と `COPY ... TO STDOUT` は受理、COMMIT 後は 3 行。ROLLBACK した Tx の表は `42P01`。
   一意索引の下の重複 `COPY` は `23505`。本実装は同じタグ・行数・SQLSTATE をテストで固定した（計画の文面は既存の契約に従い PG とは異なる）。
