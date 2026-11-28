@@ -794,3 +794,83 @@ fn view_reads_via_explain_after_ddl_are_rejected_with_0a000() {
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
+
+/// `EXPLAIN INSERT ... VALUES ... ON CONFLICT ON CONSTRAINT <name>` の結果（`"ok"`／wire_code）。`pre` が真なら DDL を
+/// autocommit で先に確定させ（DDL を積んでいない Tx）、偽なら同じ Tx で DDL を積む。`explain` が偽なら EXPLAIN なしの
+/// 同じ文を実行する（比較用）。
+fn conflict_constraint_code(pre: bool, explain: bool, name: &str) -> &'static str {
+    let (core, _guard) = new_core(&format!("sql3550-conflict-{pre}-{explain}-{name}"));
+    let mut session = ddl_session();
+    let ddls = [
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, k INTEGER, m INTEGER, CONSTRAINT v_k_key UNIQUE (k))",
+        "CREATE UNIQUE INDEX ui ON v (m)",
+    ];
+    if pre {
+        for d in ddls {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, d)
+                .expect("pre ddl");
+        }
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if !pre {
+        for d in ddls {
+            tx_ok(&core, &mut session, &mut txn, d);
+        }
+    }
+    let prefix = if explain { "EXPLAIN " } else { "" };
+    let sql = format!(
+        "{prefix}INSERT INTO v (id, k, m) VALUES (1, 2, 3) ON CONFLICT ON CONSTRAINT {name} DO NOTHING"
+    );
+    let code = follow_code(&core, &mut session, &mut txn, &sql);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    code
+}
+
+/// 同じ Tx で作った表・索引に対する `EXPLAIN INSERT ... ON CONFLICT ON CONSTRAINT` は、EXPLAIN なしの `INSERT`・
+/// DDL を積んでいない Tx の `EXPLAIN` と同じ結果になる（制約名は受理、索引由来の名前・存在しない名前は `42704`）。
+#[test]
+fn explain_insert_on_constraint_matches_insert_after_ddl() {
+    for (name, expected) in [
+        ("v_pkey", "ok"),
+        ("v_k_key", "ok"),
+        ("ui", "42704"),
+        ("no_such_name", "42704"),
+    ] {
+        let explain_ddl = conflict_constraint_code(false, true, name);
+        let insert_ddl = conflict_constraint_code(false, false, name);
+        let explain_pre = conflict_constraint_code(true, true, name);
+        assert_eq!(explain_ddl, expected, "explain after ddl: {name}");
+        assert_eq!(insert_ddl, expected, "insert after ddl: {name}");
+        assert_eq!(explain_pre, expected, "explain without ddl: {name}");
+    }
+}
+
+/// 索引を DROP した Tx（`dropped`）では `EXPLAIN INSERT` 自体が `0A000` のまま（結線していない形。受け皿は #3533）。
+// tracked: #3533
+#[test]
+fn explain_insert_on_constraint_after_drop_index_is_rejected() {
+    let (core, _guard) = new_core("sql3550-conflict-dropped");
+    let mut session = ddl_session();
+    for d in [
+        "CREATE TABLE v (id BIGINT PRIMARY KEY, m INTEGER)",
+        "CREATE UNIQUE INDEX ui ON v (m)",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, d)
+            .expect("pre ddl");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "DROP INDEX ui");
+    assert_eq!(
+        follow_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "EXPLAIN INSERT INTO v (id, m) VALUES (1, 2) ON CONFLICT ON CONSTRAINT ui DO NOTHING"
+        ),
+        "0A000"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
