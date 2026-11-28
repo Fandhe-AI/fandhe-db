@@ -1472,7 +1472,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
 - 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
   受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表は `CREATE TABLE` だけ #3607 で受理に変えた（SERIAL・IDENTITY 列は #3608 で受理に変えた）
 - テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`〔作成前後の savepoint〕・暗黙 SEQUENCE 作成後の表の作成失敗・再作成時の命名・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
-  再オープン後の継続、作成途中の失敗の網羅〔失敗の種類 x savepoint x 終わり方の表駆動〕）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
+  再オープン後の継続、作成途中の失敗の網羅〔失敗の種類 x savepoint x 終わり方の表駆動。期限切れの軸は Issue #3611 で、即時確認点も数えるプローブ `install_fire_after_checks_counting_immediate` と発火位置の観測口 `probe_fired_site` により、`column`・`name_candidates`・`owner`・`acl`・`final` の発火位置を `Sp` ごとに網羅し、部分書き込みの後と最後の確認点での `ROLLBACK TO`・`COMMIT`・復帰後の再作成を固定する〕）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
 - PostgreSQL 17 との照合: 主要シナリオ（COMMIT 後の採番、ROLLBACK 後の `42P01`、作り直し後の採番、`ROLLBACK TO`、`IF NOT EXISTS`、
   IDENTITY ALWAYS の明示値 `428C9`、不正オプション `22023`）を実機で確認し、SQLSTATE と値が一致した
 

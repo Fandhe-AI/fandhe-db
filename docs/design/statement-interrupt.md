@@ -102,6 +102,8 @@ commit 境界より後（`commit_boundary::commit` の後・台帳の記録・re
 
 既存行を走査する DDL（一意制約の重複走査・`SET NOT NULL`・部分/式索引の既存行検証・GIN の初回構築・生成列の `ADD COLUMN`・実体化ビューの一意索引）の行ループに `check_reason()` を置いた。エラーは `CatalogError::Interrupted` で返し、表層で `QueryCanceled` に写す。確認点は commit より前にあるため副作用は残らない。明示・暗黙 Tx の DDL は `execute_table_ddl_in_txn` が Tx の持続時間の期限を張るため、`statement_timeout` との早い方で打ち切られ、Tx の期限なら `54000` になる。同じ本体を通る autocommit の DDL も `statement_timeout`・切断検出で中断できる。テスト用プローブ（`install_fire_after_checks`）は入れ子の `install` で外れない。
 
+結合テスト用に、即時確認点（`check_now_reason` 系。時計を直接読む）も通過回数に数えるプローブ `install_fire_after_checks_counting_immediate`（Issue #3611）を足した。時計は読まず、発火へ遷移した確認点の名前を別の thread-local に記録し、`probe_fired_site` で読める（名前の無い確認点は `(unnamed)`）。既存の `install_fire_after_checks` の意味は変えない（他の結合テストの確認回数の較正を守るため）。本番経路ではプローブが無効で、判定と時計の読み出しは従来と同一。
+
 ### wire の切断検出
 
 - `WireStream::liveness_probe()`（既定は `None`）が、接続ソケットの複製と受信経路と共有する side buffer の組を返す。認証後セッションの受信経路は `SideBufTcp` で包み、TLS 接続でも TLS レコード復号より下層（生バイト列）に置くため順序が保たれる
