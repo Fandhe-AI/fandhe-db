@@ -7575,13 +7575,26 @@ impl EngineCore {
         {
             if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed, true) {
                 txn.fail();
-                return Err(if stale {
-                    crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                        "the portal was bound before DDL in this transaction; bind it again",
+                return Err(
+                    if stale
+                        && !matches!(
+                            prepared.route,
+                            crate::core::temp_route::PreparedRoute::Plain
+                        )
+                    {
+                        // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
+                        // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。受け皿 #3533）。
+                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                        "statements using temporary tables are not supported after DDL inside a transaction block yet",
                     )
-                } else {
-                    e
-                });
+                    } else if stale {
+                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                            "the portal was bound before DDL in this transaction; bind it again",
+                        )
+                    } else {
+                        e
+                    },
+                );
             }
         }
         // DDL 済みの Tx の重ね見を実行区間に張る（ビュー展開・`ON CONFLICT ON CONSTRAINT`・ファイル形 `INSERT` の
@@ -13420,7 +13433,10 @@ impl EngineCore {
         }
     }
 
-    /// [`Self::describe_schema_overlaid`] の複数テーブル版。
+    /// [`Self::describe_schema_overlaid`] の複数テーブル版。重ね見に載っていない表は、1 つの read txn
+    /// （同一スナップショット）でまとめて確定済みカタログから取得する（[`Self::read_txn_with_schemas`] と同じ保証。
+    /// 表ごとに read txn を開くと、並行 COMMIT を跨いで表同士の型が食い違いうる）。Tx 内で変更された表だけを
+    /// 重ね見の値に置き換える（同じ Tx で DROP 済みの表は `UndefinedTable`）。
     fn describe_schemas_overlaid(
         &self,
         table_names: &[String],
@@ -13429,10 +13445,26 @@ impl EngineCore {
         crate::sql::allowlist::SqlSurfaceError,
     > {
         let mut schemas = std::collections::HashMap::with_capacity(table_names.len());
+        let mut committed: Vec<String> = Vec::new();
         for name in table_names {
-            if !schemas.contains_key(name) {
-                schemas.insert(name.clone(), self.describe_schema_overlaid(name)?);
+            if schemas.contains_key(name) || committed.contains(name) {
+                continue;
             }
+            match crate::sql::txn_overlay::overlay_schema(&self.storage, name) {
+                Some(Some(schema)) => {
+                    schemas.insert(name.clone(), schema);
+                }
+                Some(None) => {
+                    return Err(crate::sql::allowlist::SqlSurfaceError::UndefinedTable {
+                        name: name.clone(),
+                    })
+                }
+                None => committed.push(name.clone()),
+            }
+        }
+        if !committed.is_empty() {
+            let (_read_txn, found) = self.read_txn_with_schemas(&committed)?;
+            schemas.extend(found);
         }
         Ok(schemas)
     }

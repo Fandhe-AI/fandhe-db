@@ -1056,11 +1056,20 @@ impl EngineCore {
         // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
         // （版が食い違う文は再 Parse して公告済みの内容と照合する）。
         if refresh && (txn.has_ddl() || prepared.catalog_view().is_some()) {
-            let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
-            let prepared = refreshed.as_ref().unwrap_or(prepared);
-            let read_snap = Self::begin_snapshot_of(txn)?;
-            return self
-                .bind_prepared_in_session_snap(session, prepared, values, read_snap, None, false);
+            // 再 Parse の検証エラーは内部キー（`#<id>.<name>`）を含みうるため、`refresh_prepared_in_txn` と同じく
+            // 解決テナントで利用者向けの名前へ戻してから返す（公開 API からの呼び出しで内部キーを漏らさない）。
+            let result = (|| {
+                let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
+                let prepared = refreshed.as_ref().unwrap_or(prepared);
+                let read_snap = Self::begin_snapshot_of(txn)?;
+                self.bind_prepared_in_session_snap(
+                    session, prepared, values, read_snap, None, false,
+                )
+            })();
+            return result.map_err(|e| match session.resolution_tenant() {
+                Some(t) => self.scrub_error_for_tenant(t, e),
+                None => e,
+            });
         }
         let read_snap = Self::begin_snapshot_of(txn)?;
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める読み取り源（`refresh_prepared_in_txn` と同じ選択。
