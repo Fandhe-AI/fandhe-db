@@ -136,11 +136,13 @@ impl EngineCore {
             crate::sql::parser::bind_returning_with_udfs(stmt.returning.as_ref(), &schema, udfs)?
                 .ok_or_else(internal)?;
         }
-        // EXPLAIN は確定済みカタログで束縛する（DDL 済みの Tx では受理しない。受け皿は #3550）。
+        // 索引由来の制約名の判定は、スキーマを読んだのと同じ読み取り源で行う（`execute_insert_form` と同じ規則。
+        // DDL を積んだ Tx は共有 write txn、それ以外は確定済みカタログ）。`None` のままだと重ね見の区間で
+        // 常に `0A000` になり、EXPLAIN なしの同じ文と食い違う（Issue #3550）。
         self.reject_index_derived_conflict_constraint(
             &stmt.table_name,
             stmt.on_conflict.as_ref(),
-            None,
+            schema_txn,
         )?;
         let _sparsevec_limits_scope = self.sparsevec_limits_scope();
         let bound = crate::sql::parser::bind_insert_form(stmt, &schema)?;
