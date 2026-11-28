@@ -622,6 +622,11 @@ struct TxnDdlState {
     /// DDL の後に Parse した準備済み文が「現在の版」と一致してしまう）。進める回数は Tx の文数の上限で抑えられ
     /// `u64` を使い切れないが、念のため飽和で止める（飽和しても版を戻す経路は無い）。
     view_epoch: u64,
+    /// この Tx で SCHEMA 配下の関係（内部キー `#<id>.<name>`）を作ったか（Issue #3607）。拡張クエリの Bind での
+    /// 名前の再解決は同じ Tx の重ね見を見ないため、未修飾名が `public` の同名の表へ解決されうる。立てた後の
+    /// 拡張 Execute は Tx 制御・セッション変数の `SET`/`SHOW` 以外を `0A000` にする（fail-closed。受け皿は #3533）。
+    /// `schema_changed` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
+    schema_relations_created: bool,
 }
 
 /// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
@@ -2236,6 +2241,18 @@ impl<'e> SessionTransaction<'e> {
     /// この Tx が SCHEMA の DDL を積んだか（[`TxnDdlState::schema_changed`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_changed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_changed)
+    }
+
+    /// SCHEMA 配下の関係を作った印を立てる（[`TxnDdlState::schema_relations_created`]。Issue #3607）。
+    pub(crate) fn mark_schema_relation_created(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_relations_created = true;
+        }
+    }
+
+    /// この Tx が SCHEMA 配下の関係を作ったか（[`TxnDdlState::schema_relations_created`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_relations_created(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_created)
     }
 
     /// この Tx が後続の参照を結線していない形の DDL を積んだか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。
