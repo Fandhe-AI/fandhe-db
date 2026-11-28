@@ -1697,7 +1697,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テナント境界**: 内側 SELECT は既存の RLS を適用する読み取り経路でしか評価しない。挿入行の所有テナントと可視性は書き込み段が固定する。
   3 テナントの結合テスト（`sql80_txn_table_ddl.rs`）で、他テナントの行が結果・件数・`RETURNING` に出ないこと、同じキーへの `ON CONFLICT ON CONSTRAINT` が
   他テナントの行を更新しないこと、ファイル形の置換が他テナントの行を消さないことを固定した。
-- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT ... SELECT`（#3533）・`dropped` の後の `EXPLAIN`・`COPY`（#3533。`dropped` でない Tx の `COPY`・`EXPLAIN INSERT ... VALUES` は #3550 で受理）・拡張クエリの Execute／Describe（#3551）・
+- **残した `0A000`**: 内側が結線外の形（上記）・`removed` の後（#3533。`dropped` の後は #3549 で受理）・`EXPLAIN INSERT ... SELECT`（#3533）・`dropped` の後の `EXPLAIN`・`COPY`（#3533。`dropped` でない Tx の `COPY`・`EXPLAIN INSERT ... VALUES` は #3550 で受理）・拡張クエリの Execute・Describe（#3551 で受理。拡張クエリの `COPY` は #3533）・
   トリガ本体の確定済みカタログ参照（#3533）。
 - **PG17 との照合**: 未検証（本記録の時点で実機照合は行っていない）。既知の PG の挙動（`INSERT ... SELECT` の `INSERT 0 n` のタグ、
   `ON CONFLICT ON CONSTRAINT` に一意索引名を渡したときの `42704`）に合わせ、DDL を積んでいない Tx との結果・SQLSTATE の一致を結合テストで固定した。受け皿は #3533。
