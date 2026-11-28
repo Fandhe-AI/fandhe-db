@@ -36,6 +36,7 @@ fandhe-db/
 │   ├── recall.yml                 # TASK-104 ハイブリッド検索 Recall 回帰の層 B 閾値ゲート（workflow_dispatch + 週次 schedule。environment recall-gate + strict モードで閾値未評価runの誤green化を防止。pull_request 非対応＝spec 閾値の非公開ログ漏えい防止。PR ゲートは層 A が担う）
 │   ├── toolchain-canary.yml       # Issue #1477 beta toolchain での simd-codegen-check（x86_64・aarch64）週次先行検知（schedule + workflow_dispatch。PR ゲート外）
 │   ├── ai-review.yml              # PR 自動レビュー wrapper
+│   ├── main-red-notify.yml        # main の CI（ci.yml）の push の最新の run が赤なら Issue を起票・緑で close（workflow_run。必須チェックにしない）
 │   ├── detect-features.yml        # Issue #468・#570 の Apple Silicon 実機での feature 検出（情報提供専用。対象外 PR では skipped）
 │   ├── sync-issue-behavior-ids.yml # spec の issue→ビヘイビア ID 対応表から open issue 本文の ID 節（マーカー区間のみ）を同期（main の docs/spec 更新 push + workflow_dispatch〔既定 dry-run〕。pull_request 非対応・SUBMODULE_PAT 必須）
 │   ├── update-external.yml        # submodule・スキルの自動追従（Fandhe-AI/actions の reusable workflow を包む薄い wrapper）
