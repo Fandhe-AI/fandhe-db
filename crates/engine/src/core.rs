@@ -7606,7 +7606,9 @@ impl EngineCore {
         let stale = prepared.catalog_view != txn.catalog_view();
         let enforced = txn_ddl::check_extended_enforced_after_ddl(session, txn, parsed);
         if txn.status() != crate::sql::transaction::TransactionStatus::Failed
-            && (stale || enforced.is_err())
+            // Issue #3607: SCHEMA 配下の関係を作った Tx は、版が一致する portal・ACL 非検査のセッションでも
+            // 拡張クエリの Bind が確定済みカタログで名前を再解決するため、常に同じ判定を通す（fail-closed）。
+            && (stale || enforced.is_err() || txn.ddl_schema_relations_created())
         {
             if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed, true) {
                 txn.fail();

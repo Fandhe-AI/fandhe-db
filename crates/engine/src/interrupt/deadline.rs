@@ -96,6 +96,9 @@ struct Slot {
     fire_after: Option<u32>,
     /// プローブ有効時の確認回数（[`checks_seen`] が返す）。
     seen: u32,
+    /// プローブが即時確認点（`check_now_reason` 系）も通過回数に数え、発火位置を記録するか
+    /// （[`install_fire_after_checks_counting_immediate`] だけが真にする。本番経路では常に偽）。
+    count_immediate: bool,
 }
 
 const EMPTY: Slot = Slot {
@@ -104,10 +107,17 @@ const EMPTY: Slot = Slot {
     fired: false,
     fire_after: None,
     seen: 0,
+    count_immediate: false,
 };
+
+/// 発火位置の印（名前の無い確認点で発火に遷移したとき）。
+const UNNAMED_SITE: &str = "(unnamed)";
 
 thread_local! {
     static DEADLINE: Cell<Slot> = const { Cell::new(EMPTY) };
+    /// [`probe_fired_site`] の記録先。`Slot` とは別に持つ: 内側の [`DeadlineGuard`] の drop は slot を丸ごと
+    /// 戻すため、slot に置くと Tx 内 DDL の内側スコープが外れたときに記録が消える。
+    static FIRED_SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
 /// [`DeadlineScope::install`] が返す RAII ガード。drop で直前のスロットへ戻す（入れ子対応）。
@@ -127,6 +137,8 @@ thread_local! {
 #[must_use = "dropping the guard immediately uninstalls the statement deadline"]
 pub struct DeadlineGuard {
     prev: Slot,
+    /// 発火位置の記録を持つプローブの導入口だけが、導入前の記録を保存する（drop で戻す）。
+    prev_fired_site: Option<Option<&'static str>>,
     _not_send: PhantomData<Rc<()>>,
 }
 
@@ -135,6 +147,9 @@ impl Drop for DeadlineGuard {
         // panic 中の drop でも二重 panic を起こさないよう `try_with` を使う。
         let prev = self.prev;
         let _ = DEADLINE.try_with(|c| c.set(prev));
+        if let Some(site) = self.prev_fired_site {
+            let _ = FIRED_SITE.try_with(|c| c.set(site));
+        }
     }
 }
 
@@ -160,10 +175,12 @@ impl DeadlineScope {
                 // Tx 内 DDL が Tx の期限を張った内側でも、走査の確認点をプローブで決定的に発火できる。
                 fire_after: prev.fire_after,
                 seen: prev.seen,
+                count_immediate: prev.count_immediate,
             })
         });
         DeadlineGuard {
             prev,
+            prev_fired_site: None,
             _not_send: PhantomData,
         }
     }
@@ -184,10 +201,12 @@ pub fn install_fire_after_checks(n: u32) -> DeadlineGuard {
             fired: false,
             fire_after: Some(n),
             seen: 0,
+            count_immediate: false,
         })
     });
     DeadlineGuard {
         prev,
+        prev_fired_site: None,
         _not_send: PhantomData,
     }
 }
@@ -208,12 +227,57 @@ pub(crate) fn install_fire_at_nth_check(n: u32) -> DeadlineGuard {
             fired: false,
             fire_after: Some(n),
             seen: 0,
+            count_immediate: false,
         })
     });
     DeadlineGuard {
         prev,
+        prev_fired_site: None,
         _not_send: PhantomData,
     }
+}
+
+/// 結合テスト専用のプローブ（`#[doc(hidden)]`。本番経路からは呼ばない。Issue #3611）。
+/// [`install_fire_after_checks`] と同じく `n` 回通過した後の `n + 1` 回目で `57014` にするが、間引き付きの
+/// 確認点（`check_reason`）に加えて、時計を直接読む即時確認点（`check_now_reason`・`check_now_reason_at`）も
+/// 通過回数に数える。暗黙 SEQUENCE の作成本体の `column`・`owner`・`acl`・`final` は即時確認点で、
+/// [`install_fire_after_checks`] では時計判定のため `n` に関係なく最初の確認点で発火してしまい、
+/// 確認点ごとの発火位置を結合テストから動かせなかった。時計は読まない（期限は 1 日先）。
+/// 発火した確認点の名前は [`probe_fired_site`] で読む。`u32::MAX` なら発火せず確認回数だけ数える。
+/// 導入時に発火位置の記録を消し、drop で導入前の記録へ戻す。
+#[doc(hidden)]
+pub fn install_fire_after_checks_counting_immediate(n: u32) -> DeadlineGuard {
+    let prev = DEADLINE.with(Cell::get);
+    let prev_site = FIRED_SITE.with(|c| c.replace(None));
+    DEADLINE.with(|c| {
+        c.set(Slot {
+            at: Some(Instant::now() + Duration::from_secs(24 * 3600)),
+            countdown: 0,
+            fired: false,
+            fire_after: Some(n),
+            seen: 0,
+            count_immediate: true,
+        })
+    });
+    DeadlineGuard {
+        prev,
+        prev_fired_site: Some(prev_site),
+        _not_send: PhantomData,
+    }
+}
+
+/// [`install_fire_after_checks_counting_immediate`] のプローブが「この通過で発火へ遷移した」確認点の名前
+/// （名前の無い確認点なら `"(unnamed)"`）。未発火・プローブ無効なら `None`。後続の確認点がラッチで失敗しても
+/// 上書きしない（発火に遷移した呼び出しだけを指す）。テスト専用。
+#[doc(hidden)]
+pub fn probe_fired_site() -> Option<&'static str> {
+    FIRED_SITE.with(Cell::get)
+}
+
+/// 現在のプローブが即時確認点も数える設定か（`check_now_reason` が分岐する。無効時は偽）。
+pub(super) fn probe_counts_immediate() -> bool {
+    let s = DEADLINE.with(Cell::get);
+    s.count_immediate && s.fire_after.is_some()
 }
 
 /// [`install_fire_after_checks`] 有効中の確認回数（テスト専用。無効時は 0）。
@@ -264,7 +328,10 @@ pub(crate) fn lock_wait_error() -> SqlSurfaceError {
 /// `force` が真なら countdown の間引きを飛ばして即時に評価する（Issue #3208。行ループ局所の
 /// カウンタ `RowCheck` が間引き済みのため、ここで二重に間引かない）。ラッチと `fire_after`
 /// プローブは `force` に関係なく同じに評価する。
-pub(super) fn poll(force: bool) -> Option<InterruptReason> {
+///
+/// `site` は確認点の名前（無名なら `None`）。[`install_fire_after_checks_counting_immediate`] のプローブが
+/// 発火へ遷移したときだけ、その名前を [`probe_fired_site`] 用に記録する（本番経路では記録しない）。
+pub(super) fn poll(force: bool, site: Option<&'static str>) -> Option<InterruptReason> {
     DEADLINE.with(|c| {
         let mut s = c.get();
         let at = s.at?;
@@ -275,6 +342,9 @@ pub(super) fn poll(force: bool) -> Option<InterruptReason> {
             if s.seen >= limit {
                 s.fired = true;
                 c.set(s);
+                if s.count_immediate {
+                    let _ = FIRED_SITE.try_with(|f| f.set(Some(site.unwrap_or(UNNAMED_SITE))));
+                }
                 return Some(InterruptReason::StatementTimeout);
             }
             s.seen += 1;

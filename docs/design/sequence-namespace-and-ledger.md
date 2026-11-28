@@ -281,7 +281,7 @@ CACHE は引き続き `0A000` で、内部の値は 1 固定のまま。永続�
 ### 9.2 決定
 
 - **定義 blob v2**: v1 の末尾に `restart_value`（i64）を足す。意味は「状態行を持たないテナントの last_value（`is_called = false`）」。CREATE 時は START、RESTART で更新する。v1 は `restart_value = start` として読み、書き込みは常に v2。`restart_value` が範囲外の blob は `CorruptSchema`
-- **RESTART は全テナントへ作用する**: 定義の `restart_value` の更新と、全テナント分の状態行の削除を同一 txn で行う（DROP と同じ `retain` の走査削除）。#1711 より前は定義が全テナント共有で、呼び出し元だけをリセットすると他テナントに新しい範囲の外の現在値が残りうるため。結果が他テナントの状態に依存しない（TABLE-24 (2) のポインタ）。ただし spec が作用範囲を明示していないため自動運転下で安全側に決めた判断で、人間の確認が要る
+- **RESTART は全テナントへ作用する**: 定義の `restart_value` の更新と、全テナント分の状態行の削除を同一 txn で行う（DROP と同じ `retain` の走査削除）。#1711 より前は定義が全テナント共有で、呼び出し元だけをリセットすると他テナントに新しい範囲の外の現在値が残りうるため。結果が他テナントの状態に依存しない（TABLE-24 (2) のポインタ）。spec が作用範囲を明示していないため自動運転下で安全側に決めた判断で、2026-11-28 にオーナーが確認した
 - **範囲検査の現在値は「呼び出し元テナント＋定義の `restart_value`」に限る**: 他テナントの状態行を検査すると、他テナントの採番の進みが `22023` の有無から観測できる。新しい範囲の外に残った他テナントの現在値は、#1690 の nextval が PG の算術どおりに `2200H`（CYCLE なら折り返し）で処理する
 - **RENAME は定義のキーだけを付け替える**: 内部 ID・状態行は不変（D3）。依存 DEFAULT があれば `0A000`（現状は常に偽。#1690 の `ColumnDefault` の variant が名前で SEQUENCE を保持する場合の fail-closed。`sequence_id` で保持すれば外せる）
 - `CatalogError` は公開型なので variant を足さず、`catalog::sequence` の `AlterSequenceError`（範囲違反とカタログ系）で区別する
@@ -480,7 +480,15 @@ INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[mi
   ROLLBACK では内部 ID のカウンタごと戻る
 - `ROLLBACK TO` は、表の作成前の savepoint へ戻した場合に表・暗黙 SEQUENCE の定義・状態行をまとめて消す。作成後の savepoint
   へ戻した場合は表と SEQUENCE の定義が残り、永続の状態行だけが savepoint 時点へ戻る。メモリ上のカーソルは戻らず進んだままなので、
-  戻した後の採番は進んだカーソルから続く（払い出した値は戻らない）
+  戻した後の採番は、同じ Tx 内では進んだカーソルから続き、巻き戻した値は再び出ない
+  （`crates/engine/tests/sql_t40_up/sql80_txn_serial_columns.rs` の `rollback_to_savepoint_taken_after_create_keeps_table_and_sequence`）
+- 上の `ROLLBACK TO` の後でプロセスを開き直すと、メモリ上のカーソルは無く、永続の状態行（無ければ START）から再開するため、
+  巻き戻した払い出し値が再発行され得る。固定している条件は、Tx 内で表を作り、作成後の savepoint を置き、採番してから `ROLLBACK TO` で戻し、
+  同じ (テナント, SEQUENCE) で採番しないまま COMMIT して開き直す流れで、開き直し後の採番は払い出し済みの 1 から始まる
+  （同ファイルの `rollback_to_savepoint_after_create_reverts_the_persisted_state_row_but_not_the_cursor`）。再発行される値は巻き戻した
+  書き込みにしか入っておらず commit 済みの行どうしの二重採番にはならない（[8.2](#82-アロケータと永続化)）が、`RETURNING`・`currval` で
+  一度観測した値が再び出ることはある。[11.2](#112-補強-txn-の不採用) の ROLLBACK 後のクラッシュでの再払い出しと同系統だが、
+  こちらはクラッシュを要さず通常の再オープンで起きる。上記以外の流れ（COMMIT 前に別の採番が状態行を進める場合・既存 SEQUENCE の場合）は未固定
 - ROLLBACK 後に残るメモリ上のカーソルは、次の払い出しで捨てられる孤児だけ（`create_sequence_in_txn_evicting`。#3315）。再利用 ID が古い
   カーソル・セッションの `currval`・`lastval` を引き継がない
 - COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。SEQUENCE ごと消えるため、作り直すと START から始まる
