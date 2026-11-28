@@ -1633,8 +1633,10 @@ fn handle_parse_body(
         let prepared = {
             let _session_tz_scope =
                 engine::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
+            // Issue #3551: DDL を積んだ明示 Tx では、同じ Tx の DDL を含む名前解決（write txn 上のスキーマ）で
+            // Parse し、準備済み文に Tx の表・索引の見え方の版を刻む。
             engine
-                .parse_sql_prepared_with_declared_in_session(session, &msg.query, &declared_types)
+                .parse_sql_prepared_with_declared_in_txn(session, txn, &msg.query, &declared_types)
                 .map_err(HandlerError::Sql)?
         };
         match prepared.parsed_if_unparameterized() {
@@ -2137,6 +2139,9 @@ fn handle_bind_body(
                 // writer 取得前の明示トランザクションは、Parse 時（最新カタログ）の解決結果を使い回さず、
                 // Bind で `BEGIN` 時点のカタログにより再検証する（Issue #2403）。
                 || EngineCore::txn_reads_begin_snapshot(txn)
+                // DDL を積んだ Tx は、Parse 時の解決結果を使い回さず Bind で write txn 上のスキーマにより
+                // 再検証する（Issue #3551）。
+                || EngineCore::txn_has_ddl(txn)
             {
                 let _session_tz_scope =
                     engine::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
@@ -2686,8 +2691,20 @@ fn execute_portal<'e, S: WireStream>(
         // 無視する（壊れたストリームなら直後の応答の書き込みが失敗し、そちらが commit 後の失敗として
         // `PostCommit` へ包まれる）。
         let notices = engine::notice::StatementNotices::enter();
+        // Issue #3551: Bind 時に解決した準備済み文を持つ portal は、Tx の表・索引の見え方の版を照合して実行する
+        // （DDL 済みの Tx でも簡易クエリと同じ受理範囲）。持たない portal は従来の入口（DDL 済みの Tx では
+        // DDL・Tx 制御・`SET`/`SHOW` 以外を拒否する安全弁）へ渡す。
+        let prepared_for_exec = state
+            .portals
+            .get(portal_name)
+            .and_then(|portal| portal.prepared_snapshot.clone());
         let outcome = crate::simple_query::execute_with_emergency_registration(stream, || {
-            engine.execute_parsed_in_txn(ctx, session, txn, &parsed)
+            match prepared_for_exec.as_deref() {
+                Some(prepared) => {
+                    engine.execute_prepared_in_txn(ctx, session, txn, prepared, &parsed)
+                }
+                None => engine.execute_parsed_in_txn(ctx, session, txn, &parsed),
+            }
         });
         let pending_notices = notices.finish();
         // 同期レプリケーション（Issue #2245）: commit した LSN の確認を、応答を書く前に待つ。取れなければ

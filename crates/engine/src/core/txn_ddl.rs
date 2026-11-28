@@ -21,7 +21,7 @@
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
 //! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。結線していない形の受け皿は #3533・#3551）。
+//! `check_post_ddl_copy`。結線していない形の受け皿は #3533）。
 //!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
@@ -32,6 +32,11 @@
 //! （Issue #3314。超過は復帰不可の `Failed` と `54000`）。
 //! 確定済みカタログで行う解析の表スキーマの引き当ては、Tx が変更した表の write txn 上のスキーマを重ねて
 //! 見る（`sql::txn_overlay`）。
+//!
+//! 拡張クエリ（Issue #3551。V7）: Parse・Bind・Describe・Execute も同じ重ね見の下で行い、準備済み文は Tx の表・索引の
+//! 見え方の版（`SessionTransaction::catalog_view`）を刻む。版が現在と一致する文の受理範囲は簡易クエリと同じ
+//! [`check_post_ddl_statement`] が決め、本モジュールの [`check_extended_execute_after_ddl`] は照合の根拠を持たない文
+//! （生の `ParsedSql`・版が食い違う portal・束縛ロールの ACL 判定）を拒否する安全弁として残る。
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
@@ -320,7 +325,7 @@ pub(super) fn check_post_ddl_statement(
 }
 
 /// DDL を積んだ Tx で `COPY` を開始してよいか判定する（Issue #3550。SQL-80・WIRE-17・WIRE-20 のポインタ。
-/// 受け皿は #3533・#3551）。`COPY` は [`check_post_ddl_statement`] の許可リストを通らない入口
+/// 受け皿は #3533）。`COPY` は [`check_post_ddl_statement`] の許可リストを通らない入口
 /// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
 ///
 /// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
@@ -328,7 +333,7 @@ pub(super) fn check_post_ddl_statement(
 /// 〔`removed` と `dropped` の両方〕）に
 /// 限る。権限・ポリシーは確定済みカタログから読まれるため、guarded の後に開けると fail-open になる（P0）。
 /// 拡張クエリの Execute 経由（`extended`）は、Bind 時に確定済みカタログで解決した宛先を使うため拒否する
-/// （受け皿は #3551）。DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
+/// （受け皿は #3533）。DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
 pub(super) fn check_post_ddl_copy(
     txn: &SessionTransaction<'_>,
     extended: bool,
@@ -519,15 +524,21 @@ pub(super) fn check_post_ddl_triggers(
     Ok(())
 }
 
-/// 拡張クエリの Execute（Parse・Bind 済みの [`ParsedSql`] を実行する入口）で、DDL を積んだ Tx に実行してよいか
-/// 判定する（SQL-80・Issue #3313。V7。受け皿は #3311）。Parse・Bind は確定済みカタログで文を束縛・検証して
-/// おり、同じ Tx で変更した表のスキーマと食い違いうるため、DDL・Tx 制御・`SET`/`SHOW` だけを許す。
-/// DDL を積んでいない Tx では何もしない。永続側を包んだ文（`SessionRouted`）は中身で判定する。
+/// DDL を積んだ Tx で、刻印（Tx の版）を持たない文・版が食い違う文を実行してよいか判定する安全弁
+/// （SQL-80・Issue #3313。V7。Issue #3551 で受理範囲を狭めた）。公開入口 `execute_parsed_in_txn` が渡す生の
+/// [`ParsedSql`]（照合の根拠を持たない文）と、Bind の後に同じ Tx で DDL・`ROLLBACK TO` を挟んだ portal、DDL 済みの
+/// Tx で束縛ロールの ACL 判定が確定済みカタログを引く文は、同じ Tx で変更した表のスキーマと食い違いうるため、
+/// DDL・Tx 制御・`SET`/`SHOW` だけを許す。照合できた文（Tx の版が現在と一致する準備済み文）は本関数を通らず、
+/// `check_post_ddl_statement` が簡易クエリと同じ受理範囲で判定する。
+///
+/// `force` が偽なら、DDL を積んでいない Tx では何もしない。真なら（版が食い違う portal）DDL の有無に関わらず判定する。
+/// 永続側を包んだ文（`SessionRouted`）は中身で判定する。
 pub(super) fn check_extended_execute_after_ddl(
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
+    force: bool,
 ) -> Result<(), SqlSurfaceError> {
-    if !txn.has_ddl() {
+    if !force && !txn.has_ddl() {
         return Ok(());
     }
     // Issue #3314: Tx 内で禁じる文（分割実行。SQL-32）の `25001` は、DDL 後の `0A000` より先に返す。
@@ -587,6 +598,21 @@ pub(super) fn check_extended_execute_after_ddl(
             "this statement is not supported after DDL inside a transaction block yet",
         ))
     }
+}
+
+/// DDL を積んだ Tx で、束縛ロール（ACL を検査するセッション）の拡張クエリが確定済みカタログの ACL・同一性の
+/// 照会を引く文を拒否する（Issue #3551・D7。受け皿は #3533）。同じ Tx で作った表・変えたスキーマを確定済み
+/// カタログの権限判定が知らず、古い判定で通す経路を作らない（fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。
+/// 運用者権限だけのセッション・ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
+pub(super) fn check_extended_enforced_after_ddl(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    if !txn.has_ddl() || !session.object_privileges_enforced() {
+        return Ok(());
+    }
+    check_extended_execute_after_ddl(txn, parsed, false)
 }
 
 impl EngineCore {

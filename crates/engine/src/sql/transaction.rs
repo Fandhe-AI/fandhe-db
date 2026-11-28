@@ -611,6 +611,24 @@ struct TxnDdlState {
     /// セッション変数の `SET`/`SHOW` 以外を `0A000` にする（暫定。受け皿は #3311）。`ROLLBACK TO` でも戻さない
     /// （安全側。後続文の拒否が増えるだけで部分的な DDL を通す経路は作らない）。
     schema_changed: bool,
+    /// Tx 内の表・索引の見え方（カタログの版）を表す単調増加の番号（Issue #3551）。DDL を積み始めるたびと
+    /// `ROLLBACK TO` のたびに進める。`WriteMarks` には含めず、`ROLLBACK TO` で値を戻さない（戻すと、取り消した
+    /// DDL の後に Parse した準備済み文が「現在の版」と一致してしまう）。進める回数は Tx の文数の上限で抑えられ
+    /// `u64` を使い切れないが、念のため飽和で止める（飽和しても版を戻す経路は無い）。
+    view_epoch: u64,
+}
+
+/// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
+/// 食い違いうる間）だけ値を持ち、拡張クエリの準備済み文が Parse・再 Parse の時点の版を刻む。Execute・Bind が
+/// 現在の版と照合し、食い違う文は再 Parse して公告済みの内容と照合する（照合できなければ fail-closed）。
+/// セッション内の Tx の世代（`generation`）と、`SessionTransaction` のプロセス内一意な識別子（`instance_id`）を
+/// 含めるため、別の Tx・別のセッションの版と一致しない（`generation` は `new` ごとに 0 へ戻るため、
+/// 識別子が無いと別インスタンスの最初の Tx で同数の DDL を積んだ版と一致してしまう）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxnCatalogView {
+    instance_id: u64,
+    generation: u64,
+    epoch: u64,
 }
 
 /// トランザクション中の状態。`BEGIN` 時点の読み取りスナップショット（`read_snapshot`）と、
@@ -853,6 +871,8 @@ pub struct SessionTransaction<'e> {
     /// よいか（同一トランザクション内のままか）を突き合わせるために使う
     /// （PR #1049 レビュー指摘対応。[`Self::active_generation`] 参照）。
     generation: u64,
+    /// `SessionTransaction::new` ごとに採番するプロセス内一意の識別子（[`TxnCatalogView`] に含める）。
+    instance_id: u64,
     /// クライアントへ最後に通知した TimeZone の表示値（wire-server の ParameterStatus 重複抑止の
     /// 記録。TABLE-33・Issue #1575）。`SessionState` ではなくここに置くのは、`ROLLBACK`／abort が
     /// `SessionState` ごと巻き戻す一方、「通知済みの値」は巻き戻してはならない（巻き戻すと
@@ -863,10 +883,15 @@ pub struct SessionTransaction<'e> {
 
 impl<'e> SessionTransaction<'e> {
     pub fn new(limits: TransactionLimits) -> Self {
+        // プロセス内の単調増加カウンタ。`fetch_add` は 2^64 で折り返す（飽和しない）が、毎秒 10 億回生成しても到達に
+        // 約 584 年かかり、現実のプロセス寿命では折り返さない。折り返せば別の Tx と識別子が衝突しうる点は認識したうえで許容する。
+        static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
             state: TxnState::Idle,
             limits,
             generation: 0,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             reported_time_zone: None,
         }
     }
@@ -1796,6 +1821,8 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.dropped = marks.ddl_dropped;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
+        // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
+        active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
         // commit 記録の足跡（変更ログの表イベントと DDL 印）も savepoint 時点へ戻す（Issue #3622）。
         // 基底への復元と差分の再適用（`table_image::apply` の表削除は `Dropped` を積まない）の後に行い、
@@ -2084,6 +2111,7 @@ impl<'e> SessionTransaction<'e> {
             active.has_writes = true;
             active.ddl.started = true;
             active.ddl.relations_changed |= relations;
+            active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
             snap
         } else {
             DdlMarkSnapshot::default()
@@ -2098,6 +2126,8 @@ impl<'e> SessionTransaction<'e> {
             active.ddl.started = snap.started;
             active.ddl.guarded = snap.guarded;
             active.ddl.relations_changed = snap.relations_changed;
+            // 印を戻しても版は戻さない（準備済み文の版と一致させない。Issue #3551）。
+            active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         }
     }
 
@@ -2155,6 +2185,20 @@ impl<'e> SessionTransaction<'e> {
     /// ゲートと INSERT のスキーマの読み取り源の切り替えが使う。`Active` 以外では `false`。
     pub(crate) fn has_ddl(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.started)
+    }
+
+    /// この Tx の表・索引の見え方の版（Issue #3551）。DDL を積んでいる間（[`Self::has_ddl`]）だけ `Some`。
+    /// `None` は確定済みカタログ（または `BEGIN` 時点）と同じ見え方を表す。拡張クエリの準備済み文が Parse の時点で
+    /// 刻み、Bind・Execute が現在の版と照合する。
+    pub(crate) fn catalog_view(&self) -> Option<TxnCatalogView> {
+        match &self.state {
+            TxnState::Active(a) if a.ddl.started => Some(TxnCatalogView {
+                instance_id: self.instance_id,
+                generation: self.generation,
+                epoch: a.ddl.view_epoch,
+            }),
+            _ => None,
+        }
     }
 
     /// SCHEMA の DDL を積んだ印を立てる（[`TxnDdlState::schema_changed`]。Issue #3315）。
@@ -3234,6 +3278,59 @@ mod tests {
                 .wire_code(),
             "25P02"
         );
+    }
+
+    /// Issue #3551: 表・索引の見え方の版は DDL・`ROLLBACK TO` で進み、戻らない。DDL を積んでいない間と
+    /// COMMIT の後は `None`。別の Tx の版とは一致しない。
+    #[test]
+    fn catalog_view_advances_and_never_returns_to_a_previous_value() {
+        let (storage, _guard) = open_test_storage("catalog-view");
+        let (mut txn, _s) = explicit_txn(&storage);
+        let mut ss = SessionState::default();
+        assert_eq!(txn.catalog_view(), None);
+        txn.ensure_writer(&test_ctx()).unwrap();
+        txn.mark_ddl_started();
+        let v1 = txn.catalog_view().expect("ddl view");
+        txn.mark_ddl_started();
+        let v2 = txn.catalog_view().expect("ddl view");
+        assert_ne!(v1, v2);
+        txn.savepoint("a", &ss).unwrap();
+        txn.mark_ddl_started();
+        let v3 = txn.catalog_view().expect("ddl view");
+        txn.rollback_to_savepoint("a", &mut ss).unwrap();
+        let v4 = txn.catalog_view().expect("ddl view");
+        assert!(
+            v4 != v1 && v4 != v2 && v4 != v3,
+            "rollback must not reuse a view"
+        );
+        txn.rollback(&mut ss).unwrap();
+        assert_eq!(txn.catalog_view(), None);
+        // 同じ接続の次の Tx の版とも一致しない（世代が違う）。
+        txn.begin(&storage, &ss).unwrap();
+        txn.ensure_writer(&test_ctx()).unwrap();
+        txn.mark_ddl_started();
+        let next = txn.catalog_view().expect("ddl view");
+        assert!(next != v1 && next != v2 && next != v3 && next != v4);
+    }
+
+    /// Issue #3551 レビュー指摘: 別の `SessionTransaction` が同数の DDL を積んでも版が一致しない
+    /// （`generation` は `new` ごとに 0 から始まるため、インスタンス識別子で区別する）。
+    #[test]
+    fn catalog_view_differs_across_session_transaction_instances() {
+        let (storage, _guard) = open_test_storage("catalog-view-instances");
+        let (mut a, _sa) = explicit_txn(&storage);
+        a.ensure_writer(&test_ctx()).unwrap();
+        a.mark_ddl_started();
+        let va = a.catalog_view().expect("ddl view");
+        let mut ss = SessionState::default();
+        // 書き込みゲートは 1 つなので、a を閉じてから b で同数の DDL を積む。
+        a.rollback(&mut ss).unwrap();
+        let mut b = SessionTransaction::new(TransactionLimits::default());
+        b.begin(&storage, &ss).unwrap();
+        b.ensure_writer(&test_ctx()).unwrap();
+        b.mark_ddl_started();
+        let vb = b.catalog_view().expect("ddl view");
+        assert_ne!(va, vb);
     }
 
     /// Issue #1944: 巻き戻した operation_id は再利用でき、巻き戻していない ID は従来どおり拒否する。
