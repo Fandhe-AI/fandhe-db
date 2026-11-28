@@ -1372,7 +1372,9 @@ fn create_table_enum_after_schema_rename_reaches_the_schema_ddl_gate() {
 /// 渡しても、Describe 自身が同じ Tx で作った `public.mood` を共有 write txn から解決して成功し（結果列なし）、
 /// 続く Bind・Execute も `public.mood` で通る。なお CREATE TABLE は結果列を持たず、`s.mood` と `public.mood` の
 /// どちらを選んでも Describe の戻り値は同じになる。選択そのものは `writer_path_src` を共有する Bind 側の
-/// テスト（`bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn`）が固定する。
+/// テスト（`bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn`）と、Describe 側を権限の再検査結果で
+/// 固定する engine 内の単体テスト（`core::schema_acl_tests::explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind`。
+/// Issue #3619）が固定する。
 #[test]
 fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_txn_type() {
     let (core, _g) = new_core("sql3547-describe-path");
