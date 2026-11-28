@@ -546,7 +546,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3554（`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を commit 直後に permit を保持したまま
     // 捨てるため `commit` を `commit_and_finish` へ変更。+27 行で移動、旧: 2850）。書き込み内容・commit の意味は不変。
     // base（main）取り込み（#3549 の `dropped` の追加。+21 行）でさらに移動（旧: 2877）。同上。
-    ("sql/transaction.rs", 2898),
+    // base（main）再取り込み（#3549・#3548・#3555・#3551 の行追加）でさらに移動（旧: 2898）。同上。
+    ("sql/transaction.rs", 2942),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が

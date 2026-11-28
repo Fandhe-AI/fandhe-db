@@ -93,6 +93,37 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
+        Self::enter_with(
+            storage,
+            txn,
+            session,
+            statement_may_resolve_names(sql),
+            statement_may_reference_relations(sql),
+        )
+    }
+
+    /// [`Self::enter`] の、SQL テキストを持たない入口用の版（拡張クエリの Bind・Describe・Execute。Issue #3551）。
+    /// 文の字句を見て走査を省く判定ができないため、`search_path` の解決が走りうるセッションでは常に非表の関係の
+    /// キーを走査する（安全側。走査量は write txn のカタログ規模に比例する）。
+    pub(crate) fn enter_for_prepared(
+        storage: &Storage,
+        txn: &SessionTransaction<'_>,
+        session: &SessionState,
+    ) -> Result<Option<Self>, SqlSurfaceError> {
+        Self::enter_with(storage, txn, session, true, true)
+    }
+
+    /// 重ね見を張る本体。`may_resolve_names` は文が関係名の存在判定を引きうるか
+    /// （偽なら `search_path` 由来の非表の関係の走査を省く。[`statement_may_resolve_names`]）、
+    /// `may_reference_relations` は文が関係を参照しうるか（DROP 済みの Tx の走査の要否。
+    /// [`statement_may_reference_relations`]）。
+    fn enter_with(
+        storage: &Storage,
+        txn: &SessionTransaction<'_>,
+        session: &SessionState,
+        may_resolve_names: bool,
+        may_reference_relations: bool,
+    ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
         };
@@ -114,11 +145,10 @@ impl TxnCatalogOverlayScope {
         // 以外）だけで行う。関係名ごとの点引きにするには write txn を解析経路の全呼び出しへ通す必要があり、受け皿は #3633。
         let relations_scanned = (session.search_path_may_hold_tenant_schema()
             || session.search_path_hides_public())
-            && statement_may_resolve_names(sql);
+            && may_resolve_names;
         // Issue #3549: 結線済みの DROP を積んだ Tx は、消えたビューを `view_definition` が判定できるよう、名前を解決しうる
         // 文で非表の関係のキーも読む（走査の規模の点引き化は #3633）。
-        let non_table_scanned =
-            relations_scanned || (txn.ddl_dropped() && statement_may_reference_relations(sql));
+        let non_table_scanned = relations_scanned || (txn.ddl_dropped() && may_reference_relations);
         let non_table_relations = if non_table_scanned {
             crate::catalog::non_table_relation_keys_in(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?
