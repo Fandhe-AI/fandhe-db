@@ -167,20 +167,6 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
     }
 }
 
-/// SCHEMA 配下の表の `CREATE TABLE` で、Tx 内ではまだ受理しない列の形か（writer を取る前に `0A000` にする）。
-/// SERIAL・IDENTITY 列（暗黙 SEQUENCE の作成。受け皿は #3608）。ENUM 列（配列の要素を含む）は Issue #3609 で
-/// 受理した（型の解決は共有 write txn を読む `EnumTypeSource::WriteTxn`）。
-fn schema_table_unsupported_column_form(
-    stmt: &crate::sql::allowlist::ValidatedCreateTable,
-) -> Option<SqlSurfaceError> {
-    if !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty() {
-        return Some(SqlSurfaceError::transaction_feature_not_supported(
-            "SERIAL and IDENTITY columns on a table inside a schema are not supported inside a transaction block yet",
-        ));
-    }
-    None
-}
-
 /// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか（Issue #3609）。型名の解決が確定済み
 /// カタログに残る `ALTER TABLE` を、同じ Tx で SCHEMA 配下の型を作った後に拒否するための判定。
 fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> bool {
@@ -816,14 +802,7 @@ impl EngineCore {
                     stmt.public_qualified,
                     &stmt.table_name,
                 )?;
-                // Issue #3607: SCHEMA 配下の表で未対応の列の形は、writer を取る前・カタログを読む前に拒否する
-                // （文言は文の種類だけ。名前・存在を含めない）。
                 let in_schema = is_schema_key(&stmt.table_name);
-                if in_schema {
-                    if let Some(e) = schema_table_unsupported_column_form(stmt) {
-                        return Err(e);
-                    }
-                }
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // writer 取得後に、作成先の SCHEMA の生存・USAGE・CREATE を write txn 上で判定し直す
