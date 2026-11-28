@@ -131,9 +131,9 @@ mod column_privilege_tests;
 // SCHEMA 単位の GRANT／REVOKE と USAGE 検査（SQL-40・Issue #2234）。
 #[cfg(test)]
 mod schema_acl_tests;
-// Tx 内の ENUM 型名の探索で内部表の存在確認を文内で共有する（SQL-80・Issue #3620）。
 #[cfg(test)]
 mod sequence_function_acl_tests;
+// Tx 内の ENUM 型名の探索で内部表の存在確認を文内で共有する（SQL-80・Issue #3620）。
 #[cfg(test)]
 mod txn_enum_path_lookup_tests;
 // COPY と HTTP（NoSQL）表層の bound 書き込み入口の権限検査（SQL-40・Issue #1969）。
