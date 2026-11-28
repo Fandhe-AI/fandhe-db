@@ -915,6 +915,11 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
 - **PostgreSQL 17 との照合**: 本実装では実機との突き合わせを行っていない（未検証）。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
   `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
+- **#3551 との統合（拡張クエリ）**: 4 つの形はいずれも `mark_ddl_started` を通り、`restore_ddl_started`（no-op の `DROP SCHEMA IF EXISTS` を含む）
+  と `ROLLBACK TO` の復元でも `TxnCatalogView` の `view_epoch` は進むだけで戻らない。DDL の前に Parse した準備済み文は版の不一致で再 Parse され、
+  結果は `0A000`（置換・RESTART・`schema_changed` の門）か `42P01`（`DROP SCHEMA CASCADE` で消えた表。PG の schema 不在は通常 `3F000` で、差は受け皿 #3533）になる。固定するテストは `sql3554_txn_extended_after_object_ddl.rs`。
+- **同じ Tx で作った関数**: `CREATE FUNCTION` は `has_ddl` を立てないが、確定済みカタログを読む検査（`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`・
+  列別名つき `CREATE VIEW`）の前提を壊すため、`has_function_ddl` でも `0A000` にする（受け皿 #3533）。
 - テスト: engine の `sql3554_txn_object_ddl_forms.rs`（4 つの形の COMMIT・ROLLBACK・`ROLLBACK TO`・再オープン・`42P16`・`42P17`・DDL 後の拒否・3 テナントの越境）、
   既存の拒否固定（`sql80_txn_object_ddl.rs`・`table27_schema_ddl.rs`・`table27_schema_elements.rs`・`table24_alter_sequence.rs`・`table41_view_or_replace.rs`）を受理の固定へ更新、
   wire の `sql80_txn_object_ddl.rs`（コマンドタグ・暗黙 Tx の原子性）。`table_generation_bump_coverage.rs` の commit 位置を追随
