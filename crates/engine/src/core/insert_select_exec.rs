@@ -28,7 +28,7 @@
 
 use super::write_input_cap::WriteInputCap;
 use super::EngineCore;
-use crate::catalog::{CatalogError, TableSchema};
+use crate::catalog::TableSchema;
 use crate::policy::PolicyContext;
 use crate::recovery::content_hash::ContentHash;
 use crate::recovery::required_op_id::OperationId;
@@ -76,20 +76,31 @@ impl EngineCore {
     /// 静的照合。内側 SELECT の結果列メタは Describe で導出）を挿入より前に通し、検証済みの文を
     /// [`InsertSelectRequest`] へ詰めて [`Self::execute_insert_select`] へ渡す。`ON CONFLICT` 句は
     /// そのまま実行本体へ渡す（Issue #2614）。
+    ///
+    /// `bind_from_writer` は、DDL を積んだ Tx（`SessionTransaction::has_ddl`）の実行腕だけが `true` を渡す
+    /// （Issue #3548・SQL-80）。`mode` が `InTxn` かつ `true` のとき、束縛（挿入先スキーマ・内側 SELECT の
+    /// 結果列・`ON CONFLICT ON CONSTRAINT` の索引名の判定）を共有 write txn から読み、同じ Tx の DDL の結果を
+    /// 見る。それ以外は従来どおり確定済みカタログで束縛する（挙動不変）。
     pub(super) fn execute_parsed_insert_select(
         &self,
         mode: InsertSelectTxn<'_>,
         ctx: &PolicyContext,
         session: &mut SessionState,
         stmt: &crate::sql::allowlist::ValidatedInsertSelect,
+        bind_from_writer: bool,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         // 列リスト省略（Issue #2613）は束縛が展開した列名を実行側へ渡す。実行側は実行時のスキーマで
         // 同じ名前を解決し直す（明示形と同じ TOCTOU 特性）。
+        let writer = match (&mode, bind_from_writer) {
+            (InsertSelectTxn::InTxn(write_txn), true) => Some(*write_txn),
+            _ => None,
+        };
         let bound = self.bind_insert_select(
             session,
             stmt,
             &crate::sql::parser::LiteralSkip::NONE,
             &self.result_limits,
+            writer,
         )?;
         self.execute_insert_select(
             mode,
@@ -116,16 +127,16 @@ impl EngineCore {
         session: &mut SessionState,
         req: InsertSelectRequest<'_>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let schema: TableSchema =
-            self.storage
-                .get_table_schema(req.table_name)
-                .map_err(|e| match e {
-                    CatalogError::TableNotFound(name) => SqlSurfaceError::UndefinedTable { name },
-                    // 格納済みカタログ断片・I/O 情報を wire へ出さない固定文言（`execute_insert_form` と同じ）。
-                    _ => SqlSurfaceError::Internal {
-                        detail: "failed to load table schema".to_string(),
-                    },
-                })?;
+        // 書き込み先。台帳の事前照合・0 行の台帳記録・本書き込みで同じ形に揃える。
+        let make_target = || match &mode {
+            InsertSelectTxn::Autocommit => WriteTarget::Autocommit(&self.storage),
+            InsertSelectTxn::InTxn(write_txn) => WriteTarget::InTxn(write_txn),
+        };
+        // 挿入先スキーマは書き込み先に合わせた読み取り源から引く（Issue #3548・SQL-80。`InTxn` は共有 write txn
+        // で、同じ Tx の `CREATE TABLE`・`ALTER TABLE` の結果を含む。`Autocommit` は確定済みカタログ）。
+        // 書き込み段の `expected_schema` 照合と同じ読み取り源にそろえる。エラーの写像は `dml_table_schema` が持つ
+        // （`TableNotFound` は `42P01`、他は格納済みカタログ断片・I/O 情報を出さない固定文言の `XX000`）。
+        let schema: TableSchema = self.dml_table_schema(&make_target(), req.table_name)?;
         // RETURNING は評価より前に束縛する（未知の列は SELECT を走らせる前に `42703`）。
         let returning =
             crate::sql::parser::bind_returning_with_udfs(req.returning, &schema, session.udfs())?;
@@ -137,17 +148,20 @@ impl EngineCore {
         let upsert_plan = match req.on_conflict {
             None => None,
             Some(clause) => {
-                self.reject_index_derived_conflict_constraint(req.table_name, Some(clause))?;
+                // 索引名の判定も書き込み先と同じ読み取り源から行う（Issue #3548。`InTxn` は共有 write txn）。
+                let writer = match &mode {
+                    InsertSelectTxn::InTxn(write_txn) => Some(*write_txn),
+                    InsertSelectTxn::Autocommit => None,
+                };
+                self.reject_index_derived_conflict_constraint(
+                    req.table_name,
+                    Some(clause),
+                    writer,
+                )?;
                 let plan = crate::sql::parser::bind_conflict_clause(clause, &schema)?;
                 crate::sql::insert_select::reject_omitted_id_upsert(&schema, &targets)?;
                 Some(plan)
             }
-        };
-
-        // 書き込み先。台帳の事前照合・0 行の台帳記録・本書き込みで同じ形に揃える。
-        let make_target = || match &mode {
-            InsertSelectTxn::Autocommit => WriteTarget::Autocommit(&self.storage),
-            InsertSelectTxn::InTxn(write_txn) => WriteTarget::InTxn(write_txn),
         };
 
         // 台帳の事前照合は内側 SELECT の評価より前に行う（SQL-51 (5)・RECOVER-10/11）。既に記録済みの

@@ -49,6 +49,8 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_started: bool,
     /// 表・索引を DROP 済みだったか（同上）。
     pub(crate) ddl_removed: bool,
+    /// [`TxnDdlState::dropped`] の保存値（Issue #3549。`removed` と同じく `ROLLBACK TO` で戻す）。
+    pub(crate) ddl_dropped: bool,
     /// 権限・ポリシー等の DDL を積んだ印（Issue #3316）。
     pub(crate) ddl_guarded: bool,
     /// 表・索引の DDL を積んだ印（Issue #3316）。

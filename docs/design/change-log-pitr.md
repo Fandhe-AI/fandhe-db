@@ -819,7 +819,11 @@ Issue #2166 の完了条件に当たる実装メモ。D1 の層 3・D8・D9・D1
   `scripts/change_log_oracle.sh`）。2 段: ①`FANDHE_CHANGE_LOG_ORACLE=1` で、`persist3_on_disk_row_entry_layout_via_raw_redb`
   （redb の表一覧を固定していて、有効化そのものが差になる）と `*_latency_is_independent_of_row_count` の 4 件
   （O(DB) の突き合わせで落ちる）をテスト名で除外して流す。②`=force`（強制有効化のみ）で遅延 4 件だけを流す。
-  除外の理由はスクリプト冒頭とジョブのコメントに書いた。必須チェックへの追加はマージ後に ruleset で行う（ユーザー作業）
+  除外の理由はスクリプト冒頭とジョブのコメントに書いた。必須チェックに登録済み
+- CI では 1 段目を結合テストの target 単位で 2 つの shard（`change-log-oracle-shard`。`make change-log-oracle-shard SHARD=1|2`）
+  に分けて並列に流し、集約ジョブ `change-log-oracle`（必須チェック名）が両方の成功を確かめる。テストの集合・除外・環境変数は
+  分けない場合と同じで、全 target がちょうど 1 つの shard に入ることを実行前に検査する（スクリプト冒頭）。各 shard は rust-ci の
+  test の cargo キャッシュを restore だけする
 - 手元の所要時間は PR 本文に記載する（cold ビルド込み）。手元の実行手順は README「変更ログのオラクル試験」
 
 #### 性能の実測

@@ -104,7 +104,9 @@ impl EngineCore {
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
                 let outcome = crate::sql::ddl::execute_create_view_in_txn(write_txn, stmt)?;
-                txn.mark_ddl_done(false, Vec::new());
+                // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
+                let reused = self.reuses_dropped_name(txn, stmt.name())?;
+                txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateView(outcome))
             }
             ParsedSql::DropView(stmt) => {
@@ -141,7 +143,9 @@ impl EngineCore {
                     write_txn,
                     stmt,
                 )?;
-                txn.mark_ddl_done(false, Vec::new());
+                // Issue #3549: 同じ Tx で消した名前の再作成は厳格側へ倒す（`reuses_dropped_name`）。
+                let reused = self.reuses_dropped_name(txn, stmt.name())?;
+                txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateSequence(outcome))
             }
             ParsedSql::DropSequence(stmt) => {

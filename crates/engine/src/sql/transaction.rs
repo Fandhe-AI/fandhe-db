@@ -583,9 +583,16 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 表・索引を DROP した（名前が消えた）か。確定済みカタログで行う後続文の解析・ビュー展開が古い名前を
-    /// 見るため、この間は DDL 以外の文を `0A000` にする（暫定。受け皿は #3311）。
+    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（`DROP VIEW`・`DROP SEQUENCE`・
+    /// `ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`、SEQUENCE・matview を
+    /// 道連れにした `DROP TABLE`、同じ Tx で消した名前の再作成）を積んだか。確定済みカタログで行う後続文の
+    /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
+    /// （暫定。受け皿は #3533）。
     removed: bool,
+    /// 表・索引を DROP し、後続の参照を結線済みの形（Issue #3549）で積んだか。`removed` と違い許可リストは
+    /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
+    /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
+    dropped: bool,
     /// 権限・ポリシー・行セキュリティ・ロール・トリガ・関数の削除の DDL を積んだか（SQL-80・Issue #3316）。
     /// これらを読む判定（権限ゲート・ポリシー適用・トリガの発火・関数の解決）は確定済みのカタログを引くため、
     /// この間の後続の読み書き・`SET ROLE`・ルーチン呼び出しは古い判定で通さず `0A000` にする（fail-closed。
@@ -1444,6 +1451,7 @@ impl<'e> SessionTransaction<'e> {
             written_by_tenant: active.written_by_tenant.clone(),
             ddl_started: active.ddl.started,
             ddl_removed: active.ddl.removed,
+            ddl_dropped: active.ddl.dropped,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_evict_len: active.ddl.evict_sequences.len(),
@@ -1792,6 +1800,7 @@ impl<'e> SessionTransaction<'e> {
         // 所有 SEQUENCE を commit 後に捨てると採番が重複するため、列も水位まで切り詰める。
         active.ddl.started = marks.ddl_started;
         active.ddl.removed = marks.ddl_removed;
+        active.ddl.dropped = marks.ddl_dropped;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
@@ -2155,6 +2164,18 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
+    /// 表・索引の DROP のうち、後続の参照を結線済みの形を記録する（[`TxnDdlState::dropped`]。Issue #3549）。
+    pub(crate) fn mark_ddl_dropped(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.dropped = true;
+        }
+    }
+
+    /// この Tx が結線済みの形で表・索引を DROP 済みか（[`TxnDdlState::dropped`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_dropped(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.dropped)
+    }
+
     /// この Tx が表・索引の DDL を積み始めているか（SQL-80・Issue #3313）。`core.rs` の DDL 後の許可リストの
     /// ゲートと INSERT のスキーマの読み取り源の切り替えが使う。`Active` 以外では `false`。
     pub(crate) fn has_ddl(&self) -> bool {
@@ -2173,7 +2194,7 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_changed)
     }
 
-    /// この Tx が表・索引を DROP 済みか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。
+    /// この Tx が後続の参照を結線していない形の DDL を積んだか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_removed(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.removed)
     }

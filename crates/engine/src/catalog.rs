@@ -2224,7 +2224,7 @@ pub(crate) fn hnsw_default_metric_in_txn(
 /// [`INDEX_CATALOG_TABLE`] に登録済みかを write txn 内で判定する。`ALTER TABLE ... DROP
 /// CONSTRAINT` が索引由来の UNIQUE 制約を制約として扱わないための判定に使う。索引カタログ未作成は
 /// `false`。値の破損は `CorruptSchema` で fail-closed に返す。
-fn unique_index_def_for_table_in_txn(
+pub(crate) fn unique_index_def_for_table_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
     name: &str,
@@ -19215,6 +19215,11 @@ impl TableLookup for Storage {
         // SQL-80・Issue #3313: DDL を積んだ Tx の区間では、ビュー本体（確定済みカタログ）が Tx 内の表の形と
         // 食い違いうるため、ビュー経由の読みは受け皿（#3311）まで `0A000`（fail-closed。文言に名前を含めない）。
         if def.is_some() && crate::sql::txn_overlay::overlay_active(self) {
+            // Issue #3549: 同じ Tx で（`DROP TABLE ... CASCADE` 等により）削除済みのビューは、DDL を積んでいない Tx の
+            // DROP 後と同じく「無い」として返す（呼び出し元が表として引き直し、`42P01`）。判定できない形は `0A000`。
+            if crate::sql::txn_overlay::overlay_view_absent(self, name) {
+                return Ok(None);
+            }
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "reading a view after DDL inside a transaction block is not supported yet",
             ));
