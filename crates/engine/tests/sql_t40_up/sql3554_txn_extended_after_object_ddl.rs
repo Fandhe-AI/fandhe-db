@@ -96,6 +96,7 @@ fn row_count(outcome: &SqlOutcome) -> usize {
     }
 }
 
+// tracked: #3533
 #[test]
 fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition() {
     let (core, _g) = new_core("sql3554-ext-replace-view");
@@ -124,6 +125,7 @@ fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition
     }
 }
 
+// tracked: #3533
 #[test]
 fn statement_parsed_before_alter_sequence_restart_is_not_run_on_stale_state() {
     let (core, _g) = new_core("sql3554-ext-restart");
@@ -146,6 +148,7 @@ fn statement_parsed_before_alter_sequence_restart_is_not_run_on_stale_state() {
     );
 }
 
+// tracked: #3533
 #[test]
 fn statement_parsed_before_drop_schema_cascade_is_rejected() {
     let (core, _g) = new_core("sql3554-ext-drop-schema");
