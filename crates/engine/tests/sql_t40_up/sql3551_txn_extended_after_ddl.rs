@@ -987,34 +987,144 @@ fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_is_rejected() {
     assert_eq!(outcome.map_err(|e| e.wire_code()), Err("0A000"));
 }
 
-/// 公開 API の `bind_prepared_in_txn` の再 Parse の失敗は、SCHEMA 配下の表の内部キー（`#<id>.<name>`）を
-/// エラー文言に出さない（`refresh_prepared_in_txn` と同じく解決テナントで利用者向けの名前へ戻す）。
-#[test]
-fn bind_prepared_in_txn_reparse_failure_does_not_leak_internal_relation_keys() {
-    let (core, _guard) = new_core("sql3551-scrub");
-    let mut session = session_for("alice");
-    let mut txn = core.new_session_transaction();
+/// SCHEMA 配下の表 `q1.<name>` を作る（自動コミット）。
+fn create_schema_table(core: &EngineCore, session: &mut SessionState, name: &str) {
     for sql in [
-        "CREATE SCHEMA s",
-        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT)",
+        "CREATE SCHEMA IF NOT EXISTS q1".to_string(),
+        format!("CREATE TABLE q1.{name} (id BIGINT PRIMARY KEY, body TEXT)"),
     ] {
-        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+        core.execute_sql_in_session(&ctx("alice"), session, &sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
+}
+
+/// エラーが利用者向けの名前 `q1.<name>` を含み、内部キー（`#<id>.<name>`）を含まないこと。
+fn assert_scrubbed(err: &SqlSurfaceError, name: &str) {
+    let message = err.to_string();
+    assert!(!message.contains('#'), "{message}");
+    assert!(message.contains(&format!("q1.{name}")), "{message}");
+}
+
+/// 公開 API の `bind_prepared_in_txn`（`refresh=true`。DDL 済みの Tx の再 Parse の経路）の失敗は、SCHEMA 配下の表の
+/// 内部キー（`#<id>.<name>`）を文言に出さず `<schema>.<name>` へ戻す。Parse の後に別接続が表を DROP し、
+/// 同じ Tx が DDL を積んでから Bind すると、再 Parse が内部キーつきの `UndefinedTable` で失敗する。
+#[test]
+fn bind_prepared_in_txn_reparse_failure_names_the_schema_table_not_the_internal_key() {
+    let (core, _guard) = new_core("sql3551-scrub-refresh");
+    let mut session = session_for("alice");
+    create_schema_table(&core, &mut session, "a");
+    let mut txn = core.new_session_transaction();
     simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
-    let prepared = parse(&core, &session, &txn, "SELECT body FROM s.t").expect("parse");
-    // 別接続が列を落とし、同じ Tx が DDL を積むと、Bind の再 Parse が列の欠落で失敗する。
+    let prepared = parse(&core, &session, &txn, "SELECT id FROM q1.a").expect("parse");
     let mut other = session_for("alice");
-    core.execute_sql_in_session(
-        &ctx("alice"),
-        &mut other,
-        "ALTER TABLE s.t DROP COLUMN body",
-    )
-    .expect("drop column");
+    core.execute_sql_in_session(&ctx("alice"), &mut other, "DROP TABLE q1.a")
+        .expect("drop");
     simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
     let err = core
         .bind_prepared_in_txn(&session, &txn, &prepared, &[])
-        .expect_err("column dropped after parse");
-    let message = err.to_string();
-    assert!(!message.contains('#'), "{message}");
+        .expect_err("table dropped after parse");
+    assert_eq!(err.wire_code(), "42P01");
+    assert_scrubbed(&err, "a");
+}
+
+/// wire-server の Bind と同じ順（`refresh_prepared_in_txn` → `bind_refreshed_in_txn`。`refresh=false`）の失敗も
+/// 同じく scrub する。refresh の後に別接続が表を DROP すると、Bind の再 Parse が内部キーつきで失敗する。
+#[test]
+fn bind_refreshed_in_txn_failure_names_the_schema_table_not_the_internal_key() {
+    let (core, _guard) = new_core("sql3551-scrub-refreshed");
+    let mut session = session_for("alice");
+    create_schema_table(&core, &mut session, "b");
+    let txn = core.new_session_transaction();
+    let prepared = parse(&core, &session, &txn, "SELECT id FROM q1.b").expect("parse");
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .expect("refresh");
+    let mut other = session_for("alice");
+    core.execute_sql_in_session(&ctx("alice"), &mut other, "DROP TABLE q1.b")
+        .expect("drop");
+    let err = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .expect_err("table dropped after refresh");
+    assert_eq!(err.wire_code(), "42P01");
+    assert_scrubbed(&err, "b");
+}
+
+/// Parse の失敗（`parse_sql_prepared_with_declared_in_txn`）も同じく scrub する。
+#[test]
+fn parse_in_txn_failure_names_the_schema_table_not_the_internal_key() {
+    let (core, _guard) = new_core("sql3551-scrub-parse");
+    let mut session = session_for("alice");
+    create_schema_table(&core, &mut session, "c");
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "DROP TABLE q1.c")
+        .expect("drop");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let err = parse(&core, &session, &txn, "SELECT id FROM q1.c").expect_err("no such table");
+    assert_eq!(err.wire_code(), "42P01");
+    assert_scrubbed(&err, "c");
+}
+
+/// `describe_schemas_overlaid` の回帰: DDL 済みの Tx で、ALTER した表と変更していない表を混ぜた JOIN・UNION の
+/// Describe は、列名・型がそれぞれ正しい表のものになる（変更した表は write txn、していない表は確定済みの
+/// 同一スナップショットから取る）。
+#[test]
+fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
+    let (core, _guard) = new_core("sql3551-describe-mixed");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, n BIGINT)",
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let describe =
+        |core: &EngineCore, session: &SessionState, txn: &SessionTransaction<'_>, sql| {
+            let prepared = parse(core, session, txn, sql)?;
+            let (_, parsed) = bind(core, session, txn, &prepared, &[])?;
+            core.describe_parsed_in_txn(session, txn, &parsed)
+        };
+    let join = describe(
+        &core,
+        &session,
+        &txn,
+        "SELECT t.extra, u.n FROM t JOIN u ON t.id = u.id",
+    )
+    .expect("join describe")
+    .expect("columns");
+    let join = format!("{join:?}");
+    assert!(join.contains("extra") && join.contains('n'), "{join}");
+    // 同じ型の列同士の UNION は通り、列名は左の枝（変更した表の追加列）のものになる。
+    let union_ok = describe(
+        &core,
+        &session,
+        &txn,
+        "SELECT id, extra FROM t UNION SELECT id, extra FROM t",
+    )
+    .expect("union describe")
+    .expect("columns");
+    assert!(format!("{union_ok:?}").contains("extra"));
+    // 追加した TEXT 列と未変更の表の BIGINT 列は、正しい型で比較されて型不一致になる
+    // （古い定義を読んで列が無い `42703` にも、型を取り違えて通ることにもならない）。
+    let mismatch = describe(
+        &core,
+        &session,
+        &txn,
+        "SELECT id, extra FROM t UNION SELECT id, n FROM u",
+    )
+    .expect_err("TEXT vs BIGINT");
+    assert_eq!(mismatch.wire_code(), "42804");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
