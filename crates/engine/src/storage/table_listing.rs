@@ -31,6 +31,29 @@ impl TableListingError {
     }
 }
 
+// write txn の `list_tables()` 呼び出し回数（`#[cfg(test)]` 限定。Issue #3620）。文内の存在確認の共有化が
+// 候補数に比例した全件走査へ退行しないことを、時間でなく回数で示すための計数器。
+#[cfg(test)]
+thread_local! {
+    static WRITE_TXN_LIST_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `list_tables()` を呼ぶ直前に計数器を増やす（`#[cfg(test)]` 限定。`storage::read_source` の入口も使う）。
+#[cfg(test)]
+pub(crate) fn count_write_txn_list_tables() {
+    WRITE_TXN_LIST_TABLES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn count_write_txn_list_tables() {}
+
+/// 計数器の現在値（テスト専用）。
+#[cfg(test)]
+pub(crate) fn write_txn_list_tables_count() -> usize {
+    WRITE_TXN_LIST_TABLES.with(|c| c.get())
+}
+
 fn pass(site: Option<&'static str>) -> Result<(), TableListingError> {
     match site {
         Some(site) => {
@@ -46,6 +69,7 @@ pub(crate) fn redb_table_exists(
     name: &str,
     site: Option<&'static str>,
 ) -> Result<bool, TableListingError> {
+    count_write_txn_list_tables();
     for handle in write_txn
         .list_tables()
         .map_err(TableListingError::Storage)?
@@ -64,6 +88,7 @@ pub(crate) fn redb_table_names(
     site: Option<&'static str>,
 ) -> Result<HashSet<String>, TableListingError> {
     let mut names = HashSet::new();
+    count_write_txn_list_tables();
     for handle in write_txn
         .list_tables()
         .map_err(TableListingError::Storage)?

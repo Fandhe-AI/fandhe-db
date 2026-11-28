@@ -20460,6 +20460,40 @@ pub(crate) fn enum_type_exists_in<R: crate::storage::read_source::ReadSource>(
     Ok(found)
 }
 
+/// 共有 write txn で ENUM 型の内部キー `key` が在るかを引く（Issue #3620。[`enum_type_exists_in`] の write txn 版）。
+/// `core::EngineCore::with_search_path_lookup_src` が候補ごとに呼ぶ。内部表の存在確認（`list_tables` の走査）は
+/// 1 回の名前解決の中でだけ共有するキャッシュ `table_exists`（未確認は `None`）で 1 回に抑える。名前解決の間は
+/// 書き込みが起きないため共有できる。Tx・セッションへ持ち上げてはならない（`CREATE TYPE`・`DROP TYPE`・
+/// `ROLLBACK TO` で答えが変わる）。表が無ければ開かずに偽を返し、表を作らない（読み取り専用ハンドルで副作用なし）。
+/// 従来の経路に中断の確認点が無いため `site` は `None` にし、挙動（中断点の一覧）を変えない。
+pub(crate) fn enum_type_exists_in_shared_txn(
+    write_txn: &redb::WriteTransaction,
+    table_exists: &std::cell::Cell<Option<bool>>,
+    key: &str,
+) -> Result<bool> {
+    use redb::TableHandle;
+    let exists = match table_exists.get() {
+        Some(v) => v,
+        None => {
+            let v = crate::storage::table_listing::redb_table_exists(
+                write_txn,
+                ENUM_TYPES_TABLE.name(),
+                None,
+            )
+            .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
+            table_exists.set(Some(v));
+            v
+        }
+    };
+    if !exists {
+        return Ok(false);
+    }
+    let table =
+        crate::storage::read_source::open_existing_table_read_only(write_txn, ENUM_TYPES_TABLE)?;
+    let found = table.get(key)?.is_some();
+    Ok(found)
+}
+
 /// `create_table` の write txn 内で、`schema` の各 `FOREIGN KEY` 宣言の参照先を
 /// 解決・照合した結果のスキーマを返す（TABLE-17・TASK-205、Issue #907）。
 /// 自己参照は `schema` 自身を参照先とする。参照先名がビュー・索引名なら

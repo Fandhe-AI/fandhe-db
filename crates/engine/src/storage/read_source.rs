@@ -150,6 +150,7 @@ impl ReadSource for redb::WriteTransaction {
         use redb::TableHandle;
         // 存在しないテーブルを `open_table` が作成してしまう副作用を避ける
         // （モジュールドキュメント「副作用の禁止」）。
+        crate::storage::table_listing::count_write_txn_list_tables();
         let exists = self
             .list_tables()
             .map_err(TableError::Storage)?
