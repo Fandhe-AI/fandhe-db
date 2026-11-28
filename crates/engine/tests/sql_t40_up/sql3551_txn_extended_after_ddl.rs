@@ -463,7 +463,7 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
 // tracked: #3533
 fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
-    let statements: [(&str, Result<(), &str>); 12] = [
+    let statements: [(&str, Result<(), &str>); 13] = [
         (
             "INSERT INTO t (id, body) VALUES (5, 'e') USING OPERATION_ID 'op-diff-5'",
             Ok(()),
@@ -475,8 +475,10 @@ fn extended_and_simple_paths_agree_after_ddl() {
         ("TRUNCATE t", Ok(())),
         ("SHOW TimeZone", Ok(())),
         ("CREATE INDEX t_body_i ON t (body)", Ok(())),
-        // 拒否される形（簡易クエリと同じ SQLSTATE）。
-        ("EXPLAIN SELECT id FROM t", Err("0A000")),
+        // `EXPLAIN` は #3550 で結線した形だけ受理する（簡易クエリと同じ）。
+        ("EXPLAIN SELECT id FROM t", Ok(())),
+        // 拒否される形（簡易クエリと同じ SQLSTATE）。`EXPLAIN (VERBOSE)` は未結線（受け皿 #3533）。
+        ("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
         (
             "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
             Err("0A000"),
@@ -1127,4 +1129,58 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
     .expect_err("TEXT vs BIGINT");
     assert_eq!(mismatch.wire_code(), "42804");
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// #3550（`EXPLAIN` 系の DDL 済みの Tx の許可）と #3551（拡張クエリの Execute）の統合: 同じ文を簡易クエリと拡張クエリで
+/// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
+/// DROP の後（`dropped`）・`removed` の後も同じ。
+#[test]
+fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
+    let setups: [&[&str]; 3] = [
+        &["ALTER TABLE t ADD COLUMN extra TEXT"],
+        &["DROP TABLE u"],
+        &["DROP TABLE t", CREATE_T],
+    ];
+    let statements = [
+        "EXPLAIN SELECT id FROM t",
+        "EXPLAIN SELECT a.id FROM t a JOIN t b ON a.id = b.id",
+        "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a')",
+        "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u",
+        "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1",
+        "EXPLAIN ANALYZE SELECT id FROM t",
+        "EXPLAIN (FORMAT JSON) SELECT id FROM t",
+        "EXPLAIN (VERBOSE) SELECT id FROM t",
+        "EXPLAIN SELECT id FROM u",
+    ];
+    for (i, setup) in setups.iter().enumerate() {
+        for sql in statements {
+            let mut results = Vec::new();
+            for extended in [false, true] {
+                let (core, _guard) = new_core(&format!("sql3551-explain-{i}-{extended}"));
+                let mut session = session_for("alice");
+                let mut txn = core.new_session_transaction();
+                simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+                simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+                simple_ok(
+                    &core,
+                    "alice",
+                    &mut session,
+                    &mut txn,
+                    "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+                );
+                simple_ok(&core, "alice", &mut session, &mut txn, "COMMIT");
+                simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+                for ddl in *setup {
+                    simple_ok(&core, "alice", &mut session, &mut txn, ddl);
+                }
+                let r = if extended {
+                    ext(&core, "alice", &mut session, &mut txn, sql, &[])
+                } else {
+                    simple(&core, "alice", &mut session, &mut txn, sql)
+                };
+                results.push(code(r));
+            }
+            assert_eq!(results[0], results[1], "setup {i}: {sql}");
+        }
+    }
 }
