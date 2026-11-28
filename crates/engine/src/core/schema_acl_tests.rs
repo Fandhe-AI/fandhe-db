@@ -926,3 +926,73 @@ fn path_resolved_creation_requires_usage_and_create() {
         "0A000"
     );
 }
+/// Issue #3619（#3547 の回帰テストの補強）: Describe（`describe_prepared_in_txn`）は、Bind
+/// （`refresh_prepared_in_txn`）と同じ読み取り元（writer の重ね見。`writer_path_src`）で ENUM 型名を解決し直す。
+/// `search_path = public, s` で、確定済みの `s.mood` と同じ Tx で作った `public.mood` があるとき、`CREATE TABLE` は
+/// 結果列を持たないため Describe の戻り値では選択を区別できない。そこで Describe が再解決して確定した文
+/// （`describe_prepared_in_txn_observed` の観測点）に、USAGE の無い束縛ロールで SCHEMA の USAGE の再検査を当てる。
+/// `s.mood` を選んでいれば文は SCHEMA `s` を指して `42501`、`public.mood` を選んでいれば `s` を指さず通る。
+/// 本番の Describe では DDL セッションが所有者相当で USAGE の再検査を通らないため、束縛ロールの検査はここで当てる。
+// intentional: docs/design/schema-tenant-namespace.md
+// 根拠の節: 拒否の根拠（Issue #3532）
+#[test]
+fn explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind() {
+    let (core, _g) = new_core("sacl_desc_enum_src");
+    let owner = mk_role(&core, "t1", "owner_r");
+    let alice = mk_role(&core, "t1", "alice");
+    let mut o = bound(owner, true);
+    let mut a = bound(alice, false);
+    ok(&core, "t1", &mut o, "CREATE SCHEMA s");
+    ok(&core, "t1", &mut o, "CREATE TYPE s.mood AS ENUM ('a')");
+    ok(&core, "t1", &mut o, "SET search_path TO public, s");
+    assert!(o.bind_resolution_tenant("t1"));
+    assert!(a.bind_resolution_tenant("t1"));
+    let prepared = std::sync::Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &o,
+            "CREATE TABLE public.t3619 (id BIGINT PRIMARY KEY, m mood)",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code())),
+    );
+    // 陽性対照: Parse 時の文（確定済みの `s.mood` を選ぶ）は SCHEMA `s` を指し、USAGE の無い alice は `42501`。
+    let denied = core
+        .recheck_prepared_schema_usage_snap(&a, &prepared, None, None)
+        .expect_err("s.mood needs USAGE on s");
+    assert_eq!(denied.wire_code(), "42501");
+
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &ctx("t1"),
+        &mut o,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    )
+    .expect("create type");
+
+    let mut captured: Option<super::PreparedSql> = None;
+    let columns = core
+        .describe_prepared_in_txn_observed(&o, &txn, &prepared, &mut |p| {
+            captured = Some(p.clone());
+        })
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()));
+    assert!(columns.is_none_or(|c| c.is_empty()));
+    let captured = captured.expect("describe observed the resolved statement");
+    // 本命: Describe は `public.mood` を選び、SCHEMA `s` を再検査の対象にしない（確定済みへ戻すと `42501`）。
+    core.recheck_prepared_schema_usage_snap(&a, &captured, None, None)
+        .unwrap_or_else(|e| {
+            panic!(
+                "describe must resolve public.mood like bind: {} {e}",
+                e.wire_code()
+            )
+        });
+    // Bind と同じ読み取り元: Bind が返す文も同じ型を選ぶ。
+    let bind_stmt = core
+        .refresh_prepared_in_txn(&o, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("refresh {} {e}", e.wire_code()));
+    assert_eq!(bind_stmt.tokens, captured.tokens);
+    core.execute_sql_in_txn(&ctx("t1"), &mut o, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
