@@ -32,9 +32,11 @@
 //! 名前解決は確定済みのカタログで行われ、同じ Tx で作った public の表・関数は `search_path` で見える SCHEMA 配下の
 //! 同名の関係へ誤って解決されうる（別の関係の権限・ポリシー・トリガを変える fail-open）。そのため表・索引・関数の
 //! DDL を積んだ後は、内部キーに解決された対象を固定の `0A000` で拒否する
-//! （[`reject_schema_keys_after_shape_change`]。受け皿は #3315）。SCHEMA の作成・削除・改名と SCHEMA 配下の表の DDL は
-//! Tx 内で受理しない（`core/txn_ddl.rs`）ので、積んでいない間に解決された内部キーはすべて確定済みの関係を指す。
-//! #3315 が SCHEMA の DDL を受理するときは、この前提を見直す。
+//! （[`reject_schema_keys_after_shape_change`]。受け皿は #3315）。SCHEMA の作成・削除・改名と、SCHEMA 配下の表の
+//! `CREATE TABLE` 以外の DDL は Tx 内で受理しない（`core/txn_ddl.rs`）。SCHEMA 配下の表の `CREATE TABLE`
+//! （Issue #3607）も表の DDL として数えるため、作った後は内部キーに解決された対象を同じ規則で拒否する。
+//! 積んでいない間に解決された内部キーはすべて確定済みの関係を指す。#3315 が SCHEMA の DDL を受理するときは、
+//! この前提を見直す。
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;

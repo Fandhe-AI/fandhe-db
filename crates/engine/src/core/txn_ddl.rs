@@ -16,7 +16,8 @@
 //!
 //! 判定順（autocommit の腕と同じ前段を同じ順で通す。権限の無い主体へ対象の有無を返さない）:
 //! DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→
-//! writer の取得（`55P03`・`40001`）→ DDL 本体。本体が失敗した Tx は `Failed` になり、COMMIT できない
+//! writer の取得（`55P03`・`40001`）→ SCHEMA 配下の作成先の再判定（write txn 上の生存確認・USAGE・CREATE。
+//! Issue #3607）→ DDL 本体。本体が失敗した Tx は `Failed` になり、COMMIT できない
 //! （`SessionTransaction::mark_ddl_started`）ため、部分的な DDL を COMMIT する経路は無い。前の savepoint が
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
@@ -52,8 +53,9 @@ fn internal() -> SqlSurfaceError {
     }
 }
 
-/// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か。SCHEMA 配下の DDL は、後続の文の `search_path` の
-/// 解決が確定済みカタログを読むため DDL 後に別の表へ解決されうる。結線（#3311）までは `0A000`。
+/// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か。`CREATE TABLE`（Issue #3607）以外の SCHEMA 配下の
+/// DDL（`DROP`・`ALTER`・索引）は、後続の文の `search_path` の解決が確定済みカタログを読むため DDL 後に別の表へ
+/// 解決されうる。結線（#3533）までは `0A000`。
 fn is_schema_key(name: &str) -> bool {
     name.starts_with('#')
 }
@@ -163,6 +165,31 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
         },
         _ => false,
     }
+}
+
+/// SCHEMA 配下の表の `CREATE TABLE` で、Tx 内ではまだ受理しない列の形か（writer を取る前に `0A000` にする）。
+/// SERIAL・IDENTITY 列（暗黙 SEQUENCE の作成。受け皿は #3608）と ENUM 列（配列の要素を含む。型の解決が
+/// 確定済みカタログを読むため。受け皿は #3609）。
+fn schema_table_unsupported_column_form(
+    stmt: &crate::sql::allowlist::ValidatedCreateTable,
+) -> Option<SqlSurfaceError> {
+    use crate::catalog::ColumnType;
+    if !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty() {
+        return Some(SqlSurfaceError::transaction_feature_not_supported(
+            "SERIAL and IDENTITY columns on a table inside a schema are not supported inside a transaction block yet",
+        ));
+    }
+    let has_enum = stmt.columns.iter().any(|c| match &c.ty {
+        ColumnType::Enum(_) => true,
+        ColumnType::Array(a) => a.enum_def().is_some(),
+        _ => false,
+    });
+    if has_enum {
+        return Some(SqlSurfaceError::transaction_feature_not_supported(
+            "ENUM columns on a table inside a schema are not supported inside a transaction block yet",
+        ));
+    }
+    None
 }
 
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
@@ -569,6 +596,23 @@ pub(super) fn check_extended_execute_after_ddl(
             ))
         };
     }
+    // Issue #3607: この Tx で SCHEMA 配下の関係を作った後は、拡張クエリの Bind が名前を確定済みカタログで
+    // 再解決する（同じ Tx の重ね見を見ない）ため、未修飾名が `public` の同名の表へ解決されて別の表を変えうる。
+    // Tx 制御・セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする（fail-closed。受け皿は #3533）。
+    if txn.ddl_schema_relations_created() {
+        let allowed = match inner {
+            ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+            ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+            _ => false,
+        };
+        return if allowed {
+            Ok(())
+        } else {
+            Err(SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after creating a relation inside a schema in a transaction block yet",
+            ))
+        };
+    }
     let allowed = match inner {
         ParsedSql::CreateTable(_)
         | ParsedSql::DropTable(_)
@@ -664,6 +708,36 @@ impl EngineCore {
         }
     }
 
+    /// SCHEMA 配下の関係の作成先を、Tx の共有 write txn 上で判定し直す（Issue #3607。`require_creation_target` は
+    /// 確定済みカタログを読むため、同じ Tx の `GRANT`・`REVOKE` や別セッションの確定を見落とす）。
+    /// 順序は生存確認（不在は autocommit の本体と同じ写像）→ USAGE → CREATE。ACL は自テナントの行だけを引く。
+    /// 失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
+    fn recheck_schema_creation_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        relation_key: &str,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(relation_key) else {
+            return Err(internal());
+        };
+        crate::catalog::namespace::ensure_key_schema_alive_in_txn(write_txn, relation_key)
+            .map_err(crate::sql::ddl::map_create_table_catalog_error)?;
+        let lookup = |role: u64| {
+            crate::catalog::privilege::schema_privileges_in_txn(
+                write_txn,
+                ctx.tenant_id(),
+                schema_id,
+                &[role],
+            )
+            .map_err(crate::catalog::table_lookup_error)
+        };
+        crate::sql::schema_privilege::check_schema_usage(session, &lookup)?;
+        crate::sql::schema_privilege::check_schema_create(session, &lookup)
+    }
+
     /// [`Self::execute_table_ddl_in_txn`] の本体（期限を張った区間の内側で実行される）。
     fn execute_table_ddl_in_txn_inner<'e>(
         &'e self,
@@ -681,11 +755,26 @@ impl EngineCore {
                     stmt.public_qualified,
                     &stmt.table_name,
                 )?;
-                if is_schema_key(&stmt.table_name) {
-                    return Err(schema_scoped_ddl_unsupported());
+                // Issue #3607: SCHEMA 配下の表で未対応の列の形は、writer を取る前・カタログを読む前に拒否する
+                // （文言は文の種類だけ。名前・存在を含めない）。
+                let in_schema = is_schema_key(&stmt.table_name);
+                if in_schema {
+                    if let Some(e) = schema_table_unsupported_column_form(stmt) {
+                        return Err(e);
+                    }
                 }
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // writer 取得後に、作成先の SCHEMA の生存・USAGE・CREATE を write txn 上で判定し直す
+                // （同じ Tx の GRANT・REVOKE と、BEGIN 以降に確定した別セッションの変更を反映する）。
+                if in_schema {
+                    self.recheck_schema_creation_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        &stmt.table_name,
+                    )?;
+                }
                 // 永続表の FOREIGN KEY がこのセッションの一時表の名前に解決される場合は `42P16`
                 // （autocommit の腕と同じ。`IF NOT EXISTS` で同名が既にあるときは no-op 成功が先）。
                 let existing_noop = stmt.if_not_exists
@@ -726,6 +815,9 @@ impl EngineCore {
                 // Issue #3549: 同じ Tx で消した名前の再作成は、ポリシー・トリガ・`nextval` などが確定済みカタログを
                 // 名前で引くため厳格側（`removed`）に倒す（受け皿は #3533）。`IF NOT EXISTS` の no-op は対象外。
                 let reused = !existing_noop && self.reuses_dropped_name(txn, &stmt.table_name)?;
+                if in_schema && !existing_noop {
+                    txn.mark_schema_relation_created();
+                }
                 txn.mark_ddl_done(reused, Vec::new());
                 Ok(SqlOutcome::CreateTable(outcome))
             }
