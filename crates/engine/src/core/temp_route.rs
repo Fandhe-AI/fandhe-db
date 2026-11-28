@@ -850,6 +850,18 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
+        let result =
+            self.parse_sql_prepared_with_declared_in_session_unscrubbed(session, sql, declared);
+        self.scrub_for_session(session, result)
+    }
+
+    /// [`Self::parse_sql_prepared_with_declared_in_session`] の本体（scrub は公開入口が行う）。
+    fn parse_sql_prepared_with_declared_in_session_unscrubbed(
+        &self,
+        session: &SessionState,
+        sql: &str,
+        declared: &[Option<crate::sql::params::DeclaredParamType>],
+    ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
         let result =
             self.parse_sql_prepared_in_session_inner(session, sql, declared, None, &gate_reached);
@@ -1007,7 +1019,9 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
-        self.bind_prepared_in_session_snap(session, prepared, values, None, None, true)
+        let result =
+            self.bind_prepared_in_session_snap(session, prepared, values, None, None, true);
+        self.scrub_for_session(session, result)
     }
 
     /// [`Self::bind_prepared_in_session`] の明示トランザクション対応版（拡張クエリの Bind。Issue #2403）。
@@ -1037,7 +1051,36 @@ impl EngineCore {
         self.bind_prepared_in_txn_impl(session, txn, prepared, values, false)
     }
 
+    /// 拡張クエリの公開入口が返すエラーを、解決テナントに応じて scrub する共通の出口（内部キー `#<id>.<name>` を
+    /// 利用者向けの `<schema>.<name>` へ戻す。未束縛のセッションは何もしない。二重に scrub しても結果は変わらない）。
+    fn scrub_for_session<T>(
+        &self,
+        session: &SessionState,
+        result: Result<T, SqlSurfaceError>,
+    ) -> Result<T, SqlSurfaceError> {
+        result.map_err(|e| match session.resolution_tenant() {
+            Some(t) => self.scrub_error_for_tenant(t, e),
+            None => e,
+        })
+    }
+
+    /// Bind の公開入口（[`Self::bind_prepared_in_txn`]・[`Self::bind_refreshed_in_txn`]）の共通の出口。
+    /// 失敗は `refresh` の値・経路（再 Parse・束縛）に関わらず、ここ 1 か所で解決テナントに応じて scrub する
+    /// （内部キー `#<id>.<name>` を利用者向けの `<schema>.<name>` へ戻す。二重に scrub しても結果は変わらない）。
     fn bind_prepared_in_txn_impl(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        prepared: &super::PreparedSql,
+        values: &[Option<Vec<u8>>],
+        refresh: bool,
+    ) -> Result<ParsedSql, SqlSurfaceError> {
+        let result = self.bind_prepared_in_txn_unscrubbed(session, txn, prepared, values, refresh);
+        self.scrub_for_session(session, result)
+    }
+
+    /// [`Self::bind_prepared_in_txn_impl`] の本体（scrub は呼び出し元が行う）。
+    fn bind_prepared_in_txn_unscrubbed(
         &self,
         session: &SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
@@ -1056,20 +1099,11 @@ impl EngineCore {
         // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
         // （版が食い違う文は再 Parse して公告済みの内容と照合する）。
         if refresh && (txn.has_ddl() || prepared.catalog_view().is_some()) {
-            // 再 Parse の検証エラーは内部キー（`#<id>.<name>`）を含みうるため、`refresh_prepared_in_txn` と同じく
-            // 解決テナントで利用者向けの名前へ戻してから返す（公開 API からの呼び出しで内部キーを漏らさない）。
-            let result = (|| {
-                let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
-                let prepared = refreshed.as_ref().unwrap_or(prepared);
-                let read_snap = Self::begin_snapshot_of(txn)?;
-                self.bind_prepared_in_session_snap(
-                    session, prepared, values, read_snap, None, false,
-                )
-            })();
-            return result.map_err(|e| match session.resolution_tenant() {
-                Some(t) => self.scrub_error_for_tenant(t, e),
-                None => e,
-            });
+            let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
+            let prepared = refreshed.as_ref().unwrap_or(prepared);
+            let read_snap = Self::begin_snapshot_of(txn)?;
+            return self
+                .bind_prepared_in_session_snap(session, prepared, values, read_snap, None, false);
         }
         let read_snap = Self::begin_snapshot_of(txn)?;
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める読み取り源（`refresh_prepared_in_txn` と同じ選択。
@@ -1112,6 +1146,19 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
+        let result =
+            self.parse_sql_prepared_with_declared_in_txn_unscrubbed(session, txn, sql, declared);
+        self.scrub_for_session(session, result)
+    }
+
+    /// [`Self::parse_sql_prepared_with_declared_in_txn`] の本体（scrub は公開入口が行う）。
+    fn parse_sql_prepared_with_declared_in_txn_unscrubbed(
+        &self,
+        session: &SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        sql: &str,
+        declared: &[Option<crate::sql::params::DeclaredParamType>],
+    ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let _overlay = crate::sql::txn_overlay::TxnCatalogOverlayScope::enter(
             &self.storage,
             txn,
@@ -1141,39 +1188,42 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         parsed: &ParsedSql,
     ) -> Result<(), SqlSurfaceError> {
-        let read_snap = Self::describe_snapshot(txn)?;
-        let parsed = parsed.peel_session_route();
-        // Issue #3561: Bind と同じ規則で、SCHEMA の生存・USAGE と表の権限を判定し直す（Bind 後の
-        // `REVOKE USAGE` も反映する）。writer 取得前の明示 Tx は `BEGIN` 時点と最新の確定済み状態の両方で、
-        // それ以外は 1 回だけ開く最新の確定済みスナップショットで判定する。
-        let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
-        let select_snap = Self::acl_snapshot_for(parsed, read_snap);
-        let latest_own;
-        let latest = if session.object_privileges_enforced()
-            && (read_snap.is_some() || usage_snap.is_none() || select_snap.is_none())
-        {
-            latest_own = self.begin_read_txn()?;
-            Some(&latest_own)
-        } else {
-            None
-        };
-        let extra = |chosen: Option<&redb::ReadTransaction>| chosen.and(latest);
-        self.recheck_prepared_schema_usage_snap(
-            session,
-            prepared,
-            usage_snap.or(latest),
-            extra(usage_snap),
-        )?;
-        self.require_prepared_read_privileges_acl(
-            session,
-            prepared,
-            parsed,
-            select_snap.or(latest),
-        )?;
-        if let Some(latest) = extra(select_snap) {
-            self.require_prepared_read_privileges_acl(session, prepared, parsed, Some(latest))?;
-        }
-        Ok(())
+        let result = (|| {
+            let read_snap = Self::describe_snapshot(txn)?;
+            let parsed = parsed.peel_session_route();
+            // Issue #3561: Bind と同じ規則で、SCHEMA の生存・USAGE と表の権限を判定し直す（Bind 後の
+            // `REVOKE USAGE` も反映する）。writer 取得前の明示 Tx は `BEGIN` 時点と最新の確定済み状態の両方で、
+            // それ以外は 1 回だけ開く最新の確定済みスナップショットで判定する。
+            let usage_snap = Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap);
+            let select_snap = Self::acl_snapshot_for(parsed, read_snap);
+            let latest_own;
+            let latest = if session.object_privileges_enforced()
+                && (read_snap.is_some() || usage_snap.is_none() || select_snap.is_none())
+            {
+                latest_own = self.begin_read_txn()?;
+                Some(&latest_own)
+            } else {
+                None
+            };
+            let extra = |chosen: Option<&redb::ReadTransaction>| chosen.and(latest);
+            self.recheck_prepared_schema_usage_snap(
+                session,
+                prepared,
+                usage_snap.or(latest),
+                extra(usage_snap),
+            )?;
+            self.require_prepared_read_privileges_acl(
+                session,
+                prepared,
+                parsed,
+                select_snap.or(latest),
+            )?;
+            if let Some(latest) = extra(select_snap) {
+                self.require_prepared_read_privileges_acl(session, prepared, parsed, Some(latest))?;
+            }
+            Ok(())
+        })();
+        self.scrub_for_session(session, result)
     }
 
     /// 準備済み文の参照先（文に直接現れる表・ビュー・matview）の同一性を、実行時のカタログ（明示 Tx では
@@ -1186,42 +1236,48 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &super::PreparedSql,
     ) -> Result<PreparedRelationIdentity, SqlSurfaceError> {
-        if !session.object_privileges_enforced() || matches!(prepared.route, PreparedRoute::Temp(_))
-        {
-            return Ok(PreparedRelationIdentity::default());
-        }
-        let mut names: Vec<String> = Vec::new();
-        for n in crate::sql::search_path::resolved_relation_ref_names(&prepared.tokens) {
-            if !names.contains(&n) {
-                names.push(n);
+        let result = (|| {
+            if !session.object_privileges_enforced()
+                || matches!(prepared.route, PreparedRoute::Temp(_))
+            {
+                return Ok(PreparedRelationIdentity::default());
             }
-            if names.len() > crate::sql::privilege_gate::read::MAX_READ_RELATION_REFS {
-                return Err(SqlSurfaceError::payload_too_large(
-                    "too many relation references",
-                ));
+            let mut names: Vec<String> = Vec::new();
+            for n in crate::sql::search_path::resolved_relation_ref_names(&prepared.tokens) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+                if names.len() > crate::sql::privilege_gate::read::MAX_READ_RELATION_REFS {
+                    return Err(SqlSurfaceError::payload_too_large(
+                        "too many relation references",
+                    ));
+                }
             }
-        }
-        let read_snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
-        {
-            match txn.read_source()? {
-                crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
-                _ => None,
+            let read_snap =
+                if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction {
+                    match txn.read_source()? {
+                        crate::sql::transaction::TxnReadSource::BeginSnapshot(snap) => Some(snap),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            // 文に直接現れる名前に加え、解析が直接解決した名前も取る（収集器の取りこぼしに依存しない）。
+            for n in &prepared.parsed_relations {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
             }
-        } else {
-            None
-        };
-        // 文に直接現れる名前に加え、解析が直接解決した名前も取る（収集器の取りこぼしに依存しない）。
-        for n in &prepared.parsed_relations {
-            if !names.contains(n) {
-                names.push(n.clone());
+            let ids = match read_snap {
+                Some(snap) => {
+                    crate::catalog::privilege::relation_identity_closure_in_txn(snap, &names)
+                }
+                None => self.storage.relation_identities(&names),
             }
-        }
-        let ids = match read_snap {
-            Some(snap) => crate::catalog::privilege::relation_identity_closure_in_txn(snap, &names),
-            None => self.storage.relation_identities(&names),
-        }
-        .map_err(identity_lookup_error)?;
-        Ok(PreparedRelationIdentity(ids))
+            .map_err(identity_lookup_error)?;
+            Ok(PreparedRelationIdentity(ids))
+        })();
+        self.scrub_for_session(session, result)
     }
 
     /// `expected`（Bind 時の同一性）が現在のカタログと一致するかを確かめる。1 つでも違えば（DROP・置換・
@@ -1288,17 +1344,21 @@ impl EngineCore {
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         prepared: &super::PreparedSql,
     ) -> Result<(), SqlSurfaceError> {
-        let snap = Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
-        // `acl_snapshot_for` が `Some` を返すのは `BEGIN` 時点のスナップショットを読むときだけ。そのときは
-        // 最新の確定済みスナップショットでも判定する（Issue #3561）。
-        let latest_own;
-        let latest = if snap.is_some() {
-            latest_own = self.begin_read_txn()?;
-            Some(&latest_own)
-        } else {
-            None
-        };
-        self.recheck_prepared_schema_usage_snap(session, prepared, snap, latest)
+        let result = (|| {
+            let snap =
+                Self::acl_snapshot_for(&prepared.dummy_parsed, Self::describe_snapshot(txn)?);
+            // `acl_snapshot_for` が `Some` を返すのは `BEGIN` 時点のスナップショットを読むときだけ。そのときは
+            // 最新の確定済みスナップショットでも判定する（Issue #3561）。
+            let latest_own;
+            let latest = if snap.is_some() {
+                latest_own = self.begin_read_txn()?;
+                Some(&latest_own)
+            } else {
+                None
+            };
+            self.recheck_prepared_schema_usage_snap(session, prepared, snap, latest)
+        })();
+        self.scrub_for_session(session, result)
     }
 
     /// USAGE 再検査の本体。生存確認と全参照先の USAGE 判定を、`snap`（`None` なら参照先がある場合だけ
