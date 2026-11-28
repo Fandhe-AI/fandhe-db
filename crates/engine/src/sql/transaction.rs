@@ -883,7 +883,8 @@ pub struct SessionTransaction<'e> {
 
 impl<'e> SessionTransaction<'e> {
     pub fn new(limits: TransactionLimits) -> Self {
-        // プロセス内の単調増加カウンタ。飽和しても同値を返すだけで、到達には 2^64 回の生成が要る。
+        // プロセス内の単調増加カウンタ。`fetch_add` は 2^64 で折り返す（飽和しない）が、毎秒 10 億回生成しても到達に
+        // 約 584 年かかり、現実のプロセス寿命では折り返さない。折り返せば別の Tx と識別子が衝突しうる点は認識したうえで許容する。
         static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         Self {

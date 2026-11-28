@@ -1103,7 +1103,8 @@ impl EngineCore {
     /// 追加した列を参照する文も Parse できるようにする。結果の準備済み文には Tx の表・索引の見え方の版を刻み、
     /// Bind・Execute が現在の版と照合する（食い違えば再 Parse して公告済みの内容と照合する）。
     /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
-    /// （一時表は永続カタログの DDL の影響を受けない）。
+    /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は、版の不一致として DDL・Tx 制御・`SET`/`SHOW` 以外を
+    /// `0A000` で拒否する（一時表の文が永続表も参照しうるため受理しない fail-closed。受け皿 #3533）。
     pub fn parse_sql_prepared_with_declared_in_txn(
         &self,
         session: &SessionState,
