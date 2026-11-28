@@ -18504,6 +18504,37 @@ impl Storage {
         appends_columns: bool,
         check_option: ViewCheckOption,
     ) -> Result<()> {
+        let (shape, encoded) = Self::prepare_replace_view(
+            name,
+            base_relation,
+            body_sql,
+            column_aliases,
+            check_option,
+        )?;
+        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
+        Self::create_or_replace_view_in_txn(
+            &write_txn,
+            name,
+            base_relation,
+            body_sql,
+            expected_old,
+            expected_fingerprint,
+            appends_columns,
+            &shape,
+            &encoded,
+        )?;
+        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
+    }
+
+    /// [`Self::create_or_replace_view_checked`] の前処理（write txn を開く前。本文・別名の検証と定義の符号化）。
+    /// autocommit と明示・暗黙 Tx（Issue #3554）が共有し、検証の第 2 実装を作らない。
+    pub(crate) fn prepare_replace_view(
+        name: &str,
+        base_relation: &str,
+        body_sql: &str,
+        column_aliases: &[String],
+        check_option: ViewCheckOption,
+    ) -> Result<(ViewBodyShape, Vec<u8>)> {
         validate_relation_key(name)?;
         if body_sql.len() > MAX_VIEW_BODY_BYTES {
             return Err(CatalogError::ViewLimitExceeded(
@@ -18531,15 +18562,34 @@ impl Storage {
             column_aliases: column_aliases.to_vec(),
             check_option,
         })?;
-        let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        namespace::ensure_key_schema_alive_in_txn(&*write_txn, name)?;
+        Ok((shape, encoded))
+    }
+
+    /// [`Self::create_or_replace_view_checked`] の write txn 内本体（begin・commit を含まない）。旧定義の CAS・
+    /// 指紋照合・新本文の検証・上書き・依存ビューの再検証を `write_txn` の上で行い、置換したか（旧定義があったか。
+    /// `false` は新規作成）を返す。autocommit は begin と commit で包み、明示・暗黙 Tx は共有 write txn を渡す
+    /// （Issue #3554。commit は Tx の COMMIT が 1 回だけ行う）。世代キャッシュは lookup も insert もしない。
+    #[allow(clippy::too_many_arguments)] // 前処理の結果（shape・encoded）と CAS の材料を受けるため 9 引数。
+    pub(crate) fn create_or_replace_view_in_txn(
+        write_txn: &redb::WriteTransaction,
+        name: &str,
+        base_relation: &str,
+        body_sql: &str,
+        expected_old: Option<&ViewDef>,
+        expected_fingerprint: Option<&[u8]>,
+        appends_columns: bool,
+        shape: &ViewBodyShape,
+        encoded: &[u8],
+    ) -> Result<bool> {
+        namespace::ensure_key_schema_alive_in_txn(write_txn, name)?;
+        let replaced;
         {
             let catalog_table = write_txn.open_table_logged(CATALOG_TABLE)?;
             // matview とも名前空間を共有する（TABLE-42 (2)、Issue #1663）。
             if catalog_table.get(name)?.is_some()
-                || index_name_exists_in_txn(&write_txn, name)?
-                || materialized_view_exists_in_txn(&write_txn, name)?
-                || sequence::sequence_exists_in_txn(&write_txn, name)?
+                || index_name_exists_in_txn(write_txn, name)?
+                || materialized_view_exists_in_txn(write_txn, name)?
+                || sequence::sequence_exists_in_txn(write_txn, name)?
             {
                 return Err(CatalogError::WrongObjectKind(name.to_string()));
             }
@@ -18548,6 +18598,7 @@ impl Storage {
                 Some(guard) => Some(decode_view_def(guard.value())?),
                 None => None,
             };
+            replaced = current.is_some();
             if current.as_ref() != expected_old {
                 return Err(CatalogError::ViewDefinitionChanged(name.to_string()));
             }
@@ -18568,21 +18619,21 @@ impl Storage {
                     return Err(CatalogError::ViewReferenceCycle(name.to_string()));
                 }
                 validate_new_view_body_in_txn(
-                    &write_txn,
+                    write_txn,
                     &catalog_table,
                     &views_table,
                     body_sql,
                     base_relation,
-                    &shape,
+                    shape,
                 )?;
             } else {
                 validate_new_view_body_in_txn(
-                    &write_txn,
+                    write_txn,
                     &catalog_table,
                     &views_table,
                     body_sql,
                     base_relation,
-                    &shape,
+                    shape,
                 )?;
                 if views_table.len()? >= MAX_VIEWS as u64 {
                     return Err(CatalogError::ViewLimitExceeded(
@@ -18590,20 +18641,20 @@ impl Storage {
                     ));
                 }
             }
-            views_table.insert(name, encoded.as_slice())?;
-            relation_revision::stamp_relation_revision_in_txn(&write_txn, name)?;
+            views_table.insert(name, encoded)?;
+            relation_revision::stamp_relation_revision_in_txn(write_txn, name)?;
             // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
-            crate::storage::commit_log::note_ddl(&write_txn, name);
+            crate::storage::commit_log::note_ddl(write_txn, name);
             // 新規に作った（旧定義なし）ときだけ、予約された作成者を所有者として同じ txn に書く
             // （置換は既存の所有者を変えない。Issue #2236）。
             if current.is_none() {
-                privilege::owner::apply_pending_relation_owner_in_txn(&write_txn, name)?;
+                privilege::owner::apply_pending_relation_owner_in_txn(write_txn, name)?;
             }
             // 置換（旧定義あり）では、未 commit の新定義を前提に依存ビューを同一 txn で
             // 再検証する。失敗は `?` で txn ごと破棄され、旧定義が残る（原子性）。
             if current.is_some() {
                 revalidate_dependent_views_in_txn(
-                    &write_txn,
+                    write_txn,
                     &catalog_table,
                     &views_table,
                     name,
@@ -18611,7 +18662,7 @@ impl Storage {
                 )?;
             }
         }
-        crate::recovery::commit_boundary::commit(write_txn).map_err(convert_storage_error)
+        Ok(replaced)
     }
 
     /// `CREATE OR REPLACE VIEW`（Issue #1660）の互換性検査が前提にする参照スキーマの指紋を

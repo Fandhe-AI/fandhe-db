@@ -640,23 +640,50 @@ fn ddl_permission_gate_precedes_compatibility_check() {
     }
 }
 
+/// Issue #3554: 明示 Tx 内の `CREATE OR REPLACE VIEW` は共有 write txn に積まれ、ROLLBACK で旧定義のまま、
+/// COMMIT で新定義になる。DDL を積んだ後の置換は確定済みカタログの検査が write txn と食い違いうるため
+/// `0A000`（fail-closed）。
+// tracked: #3533
 #[test]
-fn replace_inside_explicit_transaction_is_not_supported() {
+fn replace_inside_explicit_transaction_commits_or_rolls_back() {
     let (core, _g) = open_core("t41r-txn");
     create_ok(&core, "CREATE VIEW v AS SELECT lang FROM docs");
     let caller = ctx("alice");
     let mut s = allowed_session();
+    let run = |s: &mut _, txn: &mut _, sql: &str| core.execute_sql_in_txn(&caller, s, txn, sql);
+
     let mut txn = core.new_session_transaction();
-    core.execute_sql_in_txn(&caller, &mut s, &mut txn, "BEGIN")
-        .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &caller,
-            &mut s,
-            &mut txn,
-            "CREATE OR REPLACE VIEW v AS SELECT lang, body FROM docs",
-        )
-        .expect_err("ddl in txn");
+    run(&mut s, &mut txn, "BEGIN").expect("begin");
+    run(
+        &mut s,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT lang, body FROM docs",
+    )
+    .expect("replace in txn");
+    run(&mut s, &mut txn, "ROLLBACK").expect("rollback");
+    assert!(query(&core, "alice", "SELECT body FROM v LIMIT 1").is_err());
+
+    let mut txn = core.new_session_transaction();
+    run(&mut s, &mut txn, "BEGIN").expect("begin");
+    run(
+        &mut s,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT lang, body FROM docs",
+    )
+    .expect("replace in txn");
+    run(&mut s, &mut txn, "COMMIT").expect("commit");
+    query(&core, "alice", "SELECT body FROM v LIMIT 1").expect("new definition");
+
+    // DDL を積んだ後の置換は拒否する。
+    let mut txn = core.new_session_transaction();
+    run(&mut s, &mut txn, "BEGIN").expect("begin");
+    run(&mut s, &mut txn, "CREATE SEQUENCE t41r_seq").expect("ddl");
+    let err = run(
+        &mut s,
+        &mut txn,
+        "CREATE OR REPLACE VIEW v AS SELECT lang, body FROM docs",
+    )
+    .expect_err("replace after ddl");
     assert_eq!(err.wire_code(), "0A000");
 }
 

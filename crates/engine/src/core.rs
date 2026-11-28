@@ -13105,51 +13105,13 @@ impl EngineCore {
         // 検査と置換の間の競合による再試行の上限（無制限ループにしない）。
         const MAX_ATTEMPTS: usize = 3;
         for _ in 0..MAX_ATTEMPTS {
-            let old = self.storage.view_definition(stmt.name()).map_err(|_| {
-                SqlSurfaceError::Internal {
-                    detail: "CREATE VIEW failed".to_string(),
-                }
-            })?;
-            let mut fingerprint = None;
-            let mut appends_columns = false;
-            if let Some(old) = &old {
-                // 自己参照・循環（`42P17`）は列互換性（`42P16`）より先に判定する。
-                let reaches_self = self
-                    .storage
-                    .view_body_reaches_self(stmt.name(), stmt.body_sql())
-                    .map_err(crate::sql::ddl::map_replace_view_error)?;
-                if reaches_self {
-                    return Err(crate::sql::ddl::map_replace_view_error(
-                        CatalogError::ViewReferenceCycle(stmt.name().to_string()),
-                    ));
-                }
-                // 互換性検査が前提にする参照スキーマの指紋は、列の導出より前に取る。
-                // 置換時に同一 write txn 内の指紋と照合し、検査後の参照先変更を検出する。
-                fingerprint = Some(
-                    self.storage
-                        .replace_view_fingerprint(
-                            stmt.name(),
-                            stmt.base_relation(),
-                            stmt.body_sql(),
-                            Some(old),
-                        )
-                        .map_err(crate::sql::ddl::map_replace_view_error)?,
-                );
-                let old_cols =
-                    self.view_output_columns(session, &old.body_sql, &old.column_aliases)?;
-                let new_cols =
-                    self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?;
-                crate::sql::view_replace::check_replace_compatible(&old_cols, &new_cols)?;
-                // 互換検査通過後の列数増は末尾追加。依存ビューの `*` 展開への影響を
-                // カタログ層（同一 write txn）が保守的に検査する（Issue #1661）。
-                appends_columns = new_cols.len() > old_cols.len();
-            }
+            let plan = self.plan_replace_view(session, stmt)?;
             match crate::sql::ddl::execute_create_or_replace_view(
                 &self.storage,
                 stmt,
-                old.as_ref(),
-                fingerprint.as_deref(),
-                appends_columns,
+                plan.old.as_ref(),
+                plan.fingerprint.as_deref(),
+                plan.appends_columns,
             ) {
                 Ok(outcome) => return Ok(outcome),
                 Err(CatalogError::ViewDefinitionChanged(_)) => continue,
@@ -13157,6 +13119,64 @@ impl EngineCore {
             }
         }
         Err(SqlSurfaceError::LockNotAvailable)
+    }
+
+    /// `CREATE OR REPLACE VIEW` の検査の計画（確定済みカタログだけを読む）。旧定義の取得 → 自己参照・循環
+    /// （`42P17`）→ 参照スキーマの指紋 → 旧・新の出力列の互換性（`42P16`）の順で、置換の compare-and-swap に
+    /// 渡す材料（[`ReplaceViewPlan`]）を返す。autocommit の再試行ループ（[`Self::create_or_replace_view_in_session`]）
+    /// と明示・暗黙 Tx の腕（`txn_ddl_objects.rs`。Issue #3554）が共有し、検査の第 2 実装を作らない。
+    /// Tx の腕は writer 取得後・DDL を積む前にだけ呼ぶ（確定済みカタログが write txn の起点と一致する）。
+    pub(super) fn plan_replace_view(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+    ) -> Result<ReplaceViewPlan, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::catalog::CatalogError;
+        use crate::sql::allowlist::SqlSurfaceError;
+        let old =
+            self.storage
+                .view_definition(stmt.name())
+                .map_err(|_| SqlSurfaceError::Internal {
+                    detail: "CREATE VIEW failed".to_string(),
+                })?;
+        let mut fingerprint = None;
+        let mut appends_columns = false;
+        if let Some(old) = &old {
+            // 自己参照・循環（`42P17`）は列互換性（`42P16`）より先に判定する。
+            let reaches_self = self
+                .storage
+                .view_body_reaches_self(stmt.name(), stmt.body_sql())
+                .map_err(crate::sql::ddl::map_replace_view_error)?;
+            if reaches_self {
+                return Err(crate::sql::ddl::map_replace_view_error(
+                    CatalogError::ViewReferenceCycle(stmt.name().to_string()),
+                ));
+            }
+            // 互換性検査が前提にする参照スキーマの指紋は、列の導出より前に取る。
+            // 置換時に同一 write txn 内の指紋と照合し、検査後の参照先変更を検出する。
+            fingerprint = Some(
+                self.storage
+                    .replace_view_fingerprint(
+                        stmt.name(),
+                        stmt.base_relation(),
+                        stmt.body_sql(),
+                        Some(old),
+                    )
+                    .map_err(crate::sql::ddl::map_replace_view_error)?,
+            );
+            let old_cols = self.view_output_columns(session, &old.body_sql, &old.column_aliases)?;
+            let new_cols =
+                self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?;
+            crate::sql::view_replace::check_replace_compatible(&old_cols, &new_cols)?;
+            // 互換検査通過後の列数増は末尾追加。依存ビューの `*` 展開への影響を
+            // カタログ層（同一 write txn）が保守的に検査する（Issue #1661）。
+            appends_columns = new_cols.len() > old_cols.len();
+        }
+        Ok(ReplaceViewPlan {
+            old,
+            fingerprint,
+            appends_columns,
+        })
     }
 
     /// ビュー本文 `body_sql`（格納形）と列別名 `column_aliases` から、出力列（名前と静的な型）を
@@ -26691,4 +26711,12 @@ mod searched_ids_tests {
             }
         }
     }
+}
+
+/// `CREATE OR REPLACE VIEW` の検査の結果（[`EngineCore::plan_replace_view`]）。置換の compare-and-swap に渡す
+/// 旧定義・参照スキーマの指紋と、新定義が列を末尾に追加するか（依存ビューの保守的ゲート用）を持つ。
+pub(super) struct ReplaceViewPlan {
+    pub(super) old: Option<crate::catalog::ViewDef>,
+    pub(super) fingerprint: Option<Vec<u8>>,
+    pub(super) appends_columns: bool,
 }

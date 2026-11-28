@@ -98,6 +98,26 @@ pub(crate) enum DropSchemaResult {
     NotFoundSkipped,
 }
 
+/// `DROP SCHEMA ... CASCADE` の write txn 内本体が、配下・依存の matview をどう扱うか（Issue #3554）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatviewCascade {
+    /// matview も同じ txn で消す（autocommit）。
+    Drop,
+    /// matview があれば何も書かずに [`DropSchemaCascade::MatviewBlocked`] を返す（明示・暗黙 Tx。受け皿は #3555）。
+    Reject,
+}
+
+/// [`Storage::drop_schema_cascade_gated_in_txn`] の結果。
+#[derive(Debug)]
+pub(crate) enum DropSchemaCascade {
+    /// 削除した。`sequence_ids` は道連れに消した SEQUENCE の内部 ID（commit 成功後に `evict_dropped` する）。
+    Dropped { sequence_ids: Vec<u64> },
+    /// 存在しなかったため何もしなかった（`IF EXISTS`）。
+    NotFoundSkipped,
+    /// matview があるため何も書かずに止めた（[`MatviewCascade::Reject`] のときだけ）。
+    MatviewBlocked,
+}
+
 fn corrupt() -> CatalogError {
     CatalogError::CorruptSchema("invalid schema definition".to_string())
 }
@@ -824,15 +844,65 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let Some(id) = schema_id_in_txn(&*write_txn, tenant_id, name)? else {
+        let dropped_sequence_ids = match self.drop_schema_cascade_gated_in_txn(
+            &write_txn,
+            tenant_id,
+            name,
+            if_exists,
+            gate,
+            MatviewCascade::Drop,
+        )? {
+            DropSchemaCascade::NotFoundSkipped => return Ok(DropSchemaResult::NotFoundSkipped),
+            DropSchemaCascade::Dropped { sequence_ids } => sequence_ids,
+            // `MatviewCascade::Drop` では返らない。万一来たら何も書かずに拒否する（fail-closed）。
+            DropSchemaCascade::MatviewBlocked => {
+                return Err(CatalogError::DependentObjectsStillExist(name.to_string()))
+            }
+        };
+        let allocator = self.sequence_allocator();
+        crate::recovery::commit_boundary::commit_and_finish(write_txn, (), |()| {
+            for id in &dropped_sequence_ids {
+                allocator.evict_dropped(*id);
+            }
+            // CASCADE が配下の関数行も消すため、commit 成功後に UDF カタログの世代を進める
+            // （他セッションの refresh が検知する。SQL-66・#1921）。
+            self.bump_function_generation(tenant_id);
+            crate::recovery::commit_boundary::PostCommitResult::Ok
+        })
+        .map_err(super::convert_storage_error)?;
+        Ok(DropSchemaResult::Dropped)
+    }
+
+    /// [`Self::drop_schema_cascade_gated`] の write txn 内本体（begin・commit・commit 後の副作用を含まない。
+    /// Issue #3554）。明示・暗黙 Tx は共有 write txn を渡し、commit 成功後に配下 SEQUENCE のメモリ上の現在値の
+    /// 破棄（`evict_dropped`）と UDF カタログの世代の更新を呼び出し側が行う。判定順・削除順は autocommit と同じ。
+    /// `matviews` が [`MatviewCascade::Reject`] のとき、配下または依存の閉包に matview があれば**何も書かずに**
+    /// [`DropSchemaCascade::MatviewBlocked`] を返す（Tx 内の matview の DROP は未対応。受け皿は #3555）。
+    /// 所有者・権限の検査（`42501`）はその判定より前に行うため、権限の無い主体へ matview の有無を返さない。
+    /// 世代キャッシュは lookup も insert もしない（write txn から読んだ内容を載せない。V4）。
+    pub(crate) fn drop_schema_cascade_gated_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        tenant_id: &str,
+        name: &str,
+        if_exists: bool,
+        gate: OwnerGate,
+        matviews: MatviewCascade,
+    ) -> Result<DropSchemaCascade> {
+        validate_tenant_id(tenant_id)?;
+        validate_identifier(name)?;
+        if is_builtin_schema_name(name) {
+            return Err(CatalogError::BuiltinSchema(name.to_string()));
+        }
+        let Some(id) = schema_id_in_txn(write_txn, tenant_id, name)? else {
             return if if_exists {
-                Ok(DropSchemaResult::NotFoundSkipped)
+                Ok(DropSchemaCascade::NotFoundSkipped)
             } else {
                 Err(CatalogError::SchemaNotFound(name.to_string()))
             };
         };
-        gate.check(&*write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
-        let objects = enumerate_schema_objects_in_txn(&*write_txn, id)?;
+        gate.check(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
+        let objects = enumerate_schema_objects_in_txn(write_txn, id)?;
         if gate != OwnerGate::Skip
             && (!objects.tables.is_empty()
                 || !objects.views.is_empty()
@@ -845,6 +915,9 @@ impl Storage {
         }
         if objects.unsupported_kinds {
             return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
+        }
+        if matviews == MatviewCascade::Reject && !objects.matviews.is_empty() {
+            return Ok(DropSchemaCascade::MatviewBlocked);
         }
         // (1) 外部の依存（根集合に含まれない依存側）を求めて先に削除する。
         let roots: Vec<super::dependency::DropTarget> = objects
@@ -865,26 +938,36 @@ impl Storage {
             )
             .collect();
         if !roots.is_empty() {
-            let closure = super::dependency::enumerate_drop_dependents_in_txn(&write_txn, &roots)?;
+            let closure = super::dependency::enumerate_drop_dependents_in_txn(write_txn, &roots)?;
             if closure.conservative {
                 return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
             }
-            super::apply_cascaded_objects_in_txn(&write_txn, closure.objects)?;
+            if matviews == MatviewCascade::Reject
+                && closure.objects.iter().any(|o| {
+                    matches!(
+                        o,
+                        super::dependency::DependentObject::MaterializedView { .. }
+                    )
+                })
+            {
+                return Ok(DropSchemaCascade::MatviewBlocked);
+            }
+            super::apply_cascaded_objects_in_txn(write_txn, closure.objects)?;
         }
         // (2) 配下の matview（キー昇順。実体・索引宣言・ACL・所有者まで同じ txn。Issue #3287）→ ビュー。
         for mv in &objects.matviews {
-            super::materialized::drop_materialized_view_in_txn(&write_txn, mv)?;
-            crate::storage::commit_log::note_ddl(&write_txn, mv);
-            super::bump_table_generation_in_txn(&write_txn, mv)?;
+            super::materialized::drop_materialized_view_in_txn(write_txn, mv)?;
+            crate::storage::commit_log::note_ddl(write_txn, mv);
+            super::bump_table_generation_in_txn(write_txn, mv)?;
         }
         for view in &objects.views {
-            super::drop_view_in_txn(&write_txn, view)?;
+            super::drop_view_in_txn(write_txn, view)?;
         }
         // (3) 配下の表（所有 SEQUENCE も道連れ）。
         let mut dropped_sequence_ids: Vec<u64> = Vec::new();
         if !objects.tables.is_empty() {
             let (_, ids) = self.drop_tables_collecting_sequences(
-                &write_txn,
+                write_txn,
                 &objects.tables,
                 false,
                 super::DropBehavior::Cascade,
@@ -893,48 +976,37 @@ impl Storage {
         }
         // (4) 残りの SEQUENCE（表に所有されていないもの）。
         for seq in &objects.sequences {
-            if super::sequence::sequence_exists_in_txn(&write_txn, seq)? {
-                dropped_sequence_ids.push(super::sequence::drop_sequence_in_txn(&write_txn, seq)?);
+            if super::sequence::sequence_exists_in_txn(write_txn, seq)? {
+                dropped_sequence_ids.push(super::sequence::drop_sequence_in_txn(write_txn, seq)?);
             }
         }
         // (4b) 配下の ENUM 型（Issue #3288）。配下の表を落とした後の `CATALOG_TABLE` を 1 回だけ走査し、
         // 配下の型を参照する列（配列要素を含む）が SCHEMA の外に残っていれば、型を消さず txn ごと破棄する
         // （fail-closed。列の型が宙に浮くため）。残っていなければ型を内部キーの昇順で消す。
         if !objects.enum_types.is_empty() {
-            super::drop_schema_enum_types_in_txn(&write_txn, &objects.enum_types)?;
+            super::drop_schema_enum_types_in_txn(write_txn, &objects.enum_types)?;
         }
         // 配下に残った索引宣言（表を失った孤児。通常は無い）も消す。
         let prefix = RelationKey::schema_prefix(id);
-        super::retain_index_defs_in_txn(&write_txn, |def| !def.name.starts_with(&prefix))?;
+        super::retain_index_defs_in_txn(write_txn, |def| !def.name.starts_with(&prefix))?;
         // TRIGGER（#1722）: 配下の関数を実行するトリガ（`public` 表のものを含む）を、関数を消す前に
         // 同じ txn で消す（消えた関数を参照する孤児定義を作らない。自テナントの定義に限る）。
-        super::trigger::remove_triggers_with_function_prefix_in_txn(
-            &write_txn, tenant_id, &prefix,
-        )?;
+        super::trigger::remove_triggers_with_function_prefix_in_txn(write_txn, tenant_id, &prefix)?;
         // UDF（#1920）: 配下の関数行も同じ txn で消す（自テナント・自 SCHEMA の接頭辞に限る）。
-        super::function::remove_functions_with_prefix_in_txn(&write_txn, tenant_id, &prefix)?;
+        super::function::remove_functions_with_prefix_in_txn(write_txn, tenant_id, &prefix)?;
         // (5) SCHEMA 行。
         {
             let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
             table.remove((tenant_id, name))?;
         }
         // SCHEMA 単位の ACL 行も同じ txn で掃除する（#2234）。
-        super::privilege::remove_schema_acl_in_txn(&write_txn, tenant_id, id)?;
+        super::privilege::remove_schema_acl_in_txn(write_txn, tenant_id, id)?;
         // この SCHEMA 向けの既定権限（`ALTER DEFAULT PRIVILEGES ... IN SCHEMA`）も同じ txn で消す（#2237）。
-        super::privilege::default_acl::remove_schema_default_acl_in_txn(&write_txn, tenant_id, id)?;
-        remove_owner_in_txn(&write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
-        let allocator = self.sequence_allocator();
-        crate::recovery::commit_boundary::commit_and_finish(write_txn, (), |()| {
-            for id in &dropped_sequence_ids {
-                allocator.evict_dropped(*id);
-            }
-            // CASCADE が配下の関数行も消すため、commit 成功後に UDF カタログの世代を進める
-            // （他セッションの refresh が検知する。SQL-66・#1921）。
-            self.bump_function_generation(tenant_id);
-            crate::recovery::commit_boundary::PostCommitResult::Ok
+        super::privilege::default_acl::remove_schema_default_acl_in_txn(write_txn, tenant_id, id)?;
+        remove_owner_in_txn(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
+        Ok(DropSchemaCascade::Dropped {
+            sequence_ids: dropped_sequence_ids,
         })
-        .map_err(super::convert_storage_error)?;
-        Ok(DropSchemaResult::Dropped)
     }
 
     /// `tenant_id` の SCHEMA `old` を `new` へ改名する（TABLE-27 のポインタ、Issue #1716）。

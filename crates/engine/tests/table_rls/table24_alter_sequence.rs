@@ -278,8 +278,8 @@ fn ddl_without_permission_is_rejected_regardless_of_existence() {
     ok(&core, &mut s, "CREATE SEQUENCE x");
 }
 
-/// SQL-80・Issue #3315: RESTART なしの `ALTER SEQUENCE` と `RENAME TO` は共有 write txn に積まれ、ROLLBACK で
-/// 消える。`RESTART` は採番器の現在値を commit 後にしか捨てられないため `0A000`（tracked: #3311）。
+/// SQL-80・Issue #3315・#3554: `ALTER SEQUENCE`（オプション変更・`RESTART`・`RENAME TO`）は共有 write txn に
+/// 積まれ、ROLLBACK で消える。`RESTART` の採番器の現在値の破棄は COMMIT 成功の直後（ROLLBACK では何も捨てない）。
 #[test]
 fn alter_sequence_inside_explicit_transaction_commits_or_rolls_back() {
     let (p, _g, core) = open_fixture("alt-txn");
@@ -305,21 +305,33 @@ fn alter_sequence_inside_explicit_transaction_commits_or_rolls_back() {
         "ALTER SEQUENCE existing RESTART 9223372036854775807",
     );
 
+    // RESTART は ROLLBACK で何も変えず、COMMIT で受理される（Issue #3554）。
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")
         .expect("begin");
-    let err = core
-        .execute_sql_in_txn(
-            &ctx("alice"),
-            &mut s,
-            &mut txn,
-            "ALTER SEQUENCE existing RESTART",
-        )
-        .expect_err("RESTART inside a transaction is not supported yet");
-    assert_eq!(err.wire_code(), "0A000");
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    core.execute_sql_in_txn(
+        &ctx("alice"),
+        &mut s,
+        &mut txn,
+        "ALTER SEQUENCE existing RESTART",
+    )
+    .expect("RESTART inside a transaction");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "ROLLBACK")
         .expect("rollback");
+
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &ctx("alice"),
+        &mut s,
+        &mut txn,
+        "ALTER SEQUENCE existing RESTART 5",
+    )
+    .expect("RESTART inside a transaction");
+    core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "COMMIT")
+        .expect("commit");
 
     let mut txn = core.new_session_transaction();
     core.execute_sql_in_txn(&ctx("alice"), &mut s, &mut txn, "BEGIN")

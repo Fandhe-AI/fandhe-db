@@ -12,20 +12,27 @@
 //! DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→
 //! writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。本体が失敗した Tx は `Failed` になる。
 //!
-//! 未対応の形（fail-closed の `0A000`。受け皿は #3311）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の作成・
-//! 削除・改名、要素つき `CREATE SCHEMA`、`DROP SCHEMA ... CASCADE`、`CREATE OR REPLACE VIEW`、
-//! `ALTER SEQUENCE ... RESTART`、DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW`
-//! （確定済みカタログで行う事前検査が write txn の内容と食い違いうるため）。
+//! 未対応の形（fail-closed の `0A000`。受け皿は #3533・#3555）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
+//! 作成・削除・改名（F2）、DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW`・`CREATE OR REPLACE VIEW`・
+//! 要素つき `CREATE SCHEMA`（確定済みカタログで行う事前検査・名前解決が write txn の内容と食い違いうるため。
+//! DDL を積む前なら writer 保持中の確定済みカタログが write txn の起点と一致するため受理する）、
+//! `ALTER SEQUENCE ... RESTART` の後の `nextval`・`setval`（`removed` の門。F1）、matview を含む SCHEMA の
+//! `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・`ALTER SEQUENCE ... RESTART`・
+//! 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
 //! マテリアライズドビューは `core.rs` の入口が既定の腕（`0A000`）のまま拒否する。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。カタログの
 //! 変更だけを Tx に積み、内部 ID の再利用による古いカーソルの引き継ぎは、払い出し時にその ID のカーソルを
-//! 捨てることで防ぐ（`catalog::sequence::create_sequence_in_txn_evicting`）。
+//! 捨てることで防ぐ（`catalog::sequence::create_sequence_in_txn_evicting`）。`RESTART` はカタログ（定義と
+//! 全テナント分の状態行）だけを Tx に積み、メモリ上の現在値は COMMIT 成功の直後・writer permit の保持中に
+//! 捨てる（`SessionTransaction::mark_sequence_restarted`・`commit_active`。autocommit と同じ順序）。
+//! ROLLBACK・`ROLLBACK TO` では何も捨てない。
 
 use super::{EngineCore, ParsedSql};
 use crate::catalog::ViewCheckOption;
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::SqlSurfaceError;
+use crate::sql::ddl::TxnDropSchema;
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, require_ddl_or_owner, DdlStatementKind};
 use crate::sql::transaction::SessionTransaction;
@@ -67,15 +74,13 @@ impl EngineCore {
                     return Err(schema_scoped_unsupported());
                 }
                 if stmt.or_replace() {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "CREATE OR REPLACE VIEW is not supported inside a transaction block yet",
-                    ));
+                    return self.execute_create_or_replace_view_in_txn(ctx, session, txn, stmt);
                 }
                 let needs_catalog_precheck = !stmt.column_aliases().is_empty()
                     || !matches!(stmt.check_option(), ViewCheckOption::None);
                 // 列別名の突合・`WITH CHECK OPTION` の宣言検査は確定済みカタログを読む。DDL を積む前なら
                 // writer 保持中の write txn の起点と一致するが、積んだ後は食い違いうるため拒否する。
-                if needs_catalog_precheck && txn.has_ddl() {
+                if needs_catalog_precheck && (txn.has_ddl() || txn.has_function_ddl()) {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet",
                     ));
@@ -162,32 +167,36 @@ impl EngineCore {
                 if is_schema_key(stmt.name()) {
                     return Err(schema_scoped_unsupported());
                 }
-                // RESTART は commit 後にしか採番器の現在値を捨てられず、同じ Tx の後続の `nextval` が古い現在値を
-                // 払い出すため未対応（writer を取る前に拒否する）。
-                if crate::sql::ddl::alter_sequence_restarts(stmt) {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "ALTER SEQUENCE RESTART is not supported inside a transaction block yet",
-                    ));
-                }
                 txn.ensure_writer(ctx)?;
                 txn.mark_ddl_started();
+                let restarted_before = txn.restarted_sequences();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let outcome = crate::sql::ddl::execute_alter_sequence_in_txn(
+                let (outcome, restarted) = crate::sql::ddl::execute_alter_sequence_in_txn(
                     &self.storage,
                     write_txn,
                     ctx.tenant_id(),
                     stmt,
+                    &restarted_before,
                 )?;
-                // 後続の `nextval` が確定済みカタログの古い定義・名前を引かないよう、読み取り・INSERT を拒否する。
+                // RESTART した ID は採番器のメモリ上の現在値が古いまま COMMIT まで残る。COMMIT 成功の直後に
+                // writer permit を保持したまま捨てる（`commit_active`）。ROLLBACK・`ROLLBACK TO` では捨てない。
+                if let Some(id) = restarted {
+                    txn.mark_sequence_restarted(id);
+                }
+                // 後続の `nextval`・`setval` が確定済みカタログの古い定義・名前や、RESTART した ID の古い
+                // メモリ上の現在値を引かないよう、読み取り・INSERT を拒否する（`removed`。この門をゆるめるときは
+                // `restart_sequences` の ID のメモリが古いことに注意。受け皿は #3533 F1）。
                 txn.mark_ddl_done(true, Vec::new());
                 Ok(SqlOutcome::AlterSequence(outcome))
             }
             ParsedSql::CreateSchema(stmt) => {
                 require_ddl(session, DdlStatementKind::CreateSchema)?;
                 if !stmt.elements.is_empty() {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "CREATE SCHEMA with schema elements is not supported inside a transaction block yet",
-                    ));
+                    // 要素つき作成は SCHEMA と配下の関係を 1 文の中で作る。要素の名前解決（他の SCHEMA・
+                    // `search_path`）は確定済みカタログを読むため、DDL を積む前に限って受理する（Issue #3554）。
+                    let outcome =
+                        self.execute_create_schema_with_elements_in_txn(ctx, session, txn, stmt)?;
+                    return Ok(SqlOutcome::CreateSchema(outcome));
                 }
                 crate::sql::ddl::precheck_create_schema_in_txn(ctx.tenant_id(), stmt)?;
                 txn.ensure_writer(ctx)?;
@@ -220,29 +229,46 @@ impl EngineCore {
             }
             ParsedSql::DropSchema(stmt) => {
                 let decision = require_ddl_or_owner(session, DdlStatementKind::DropSchema)?;
-                if stmt.cascade {
-                    return Err(SqlSurfaceError::transaction_feature_not_supported(
-                        "DROP SCHEMA CASCADE is not supported inside a transaction block yet",
-                    ));
-                }
                 crate::sql::ddl::precheck_drop_schema_in_txn(ctx.tenant_id(), stmt)?;
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let (outcome, dropped) = crate::sql::ddl::execute_drop_schema_in_txn(
+                let result = crate::sql::ddl::execute_drop_schema_in_txn(
+                    &self.storage,
                     write_txn,
                     ctx.tenant_id(),
                     stmt,
                     decision.owner_gate(),
                 )?;
-                if dropped {
-                    txn.mark_schema_changed();
-                } else {
-                    // `IF EXISTS` で不在の no-op は印を巻き戻す。
-                    txn.restore_ddl_started(snap);
+                match result {
+                    TxnDropSchema::Dropped {
+                        sequence_ids,
+                        functions_touched,
+                    } => {
+                        txn.mark_schema_changed();
+                        if functions_touched {
+                            // CASCADE が配下の関数行を消すため、COMMIT 成功後に UDF カタログの世代を進める。
+                            txn.mark_function_written(ctx.tenant_id());
+                        }
+                        // 配下 SEQUENCE のメモリ上の現在値は COMMIT 成功後にだけ捨てる（`evict_dropped`）。
+                        txn.mark_ddl_done(false, sequence_ids);
+                    }
+                    TxnDropSchema::Skipped => {
+                        // `IF EXISTS` で不在の no-op は印を巻き戻す。
+                        txn.restore_ddl_started(snap);
+                        txn.mark_ddl_done(false, Vec::new());
+                    }
+                    TxnDropSchema::MatviewBlocked => {
+                        // 何も書いていない。Tx は `Failed` になる（他の `0A000` と同じ）。
+                        txn.restore_ddl_started(snap);
+                        return Err(SqlSurfaceError::transaction_feature_not_supported(
+                            "DROP SCHEMA CASCADE of a schema with materialized views is not supported inside a transaction block yet",
+                        ));
+                    }
                 }
-                txn.mark_ddl_done(false, Vec::new());
-                Ok(SqlOutcome::DropSchema(outcome))
+                Ok(SqlOutcome::DropSchema(
+                    crate::sql::ddl::DropSchemaOutcome {},
+                ))
             }
             ParsedSql::AlterSchema(stmt) => {
                 let decision = require_ddl_or_owner(session, DdlStatementKind::AlterSchema)?;
@@ -298,5 +324,69 @@ impl EngineCore {
             // 呼び出し元が上の種別だけを渡す。到達したら fail-closed。
             _ => Err(internal()),
         }
+    }
+
+    /// `CREATE OR REPLACE VIEW` を共有 write txn へ積む（Issue #3554。`CreateView` の腕から呼ばれる）。
+    /// 互換性検査の Describe は確定済みカタログしか読めず、DDL を積んだ後は write txn と食い違いうるため、
+    /// DDL を積む前に限って受理し、積んだ後は writer を取る前・カタログを読む前に `0A000` にする
+    /// （列別名つき `CREATE VIEW` と同じ理由。受け皿は #3533 F7）。判定順は autocommit の腕と同じで、
+    /// writer の取得は互換性検査の前（DDL を積む前なら、writer 保持中の確定済みカタログは write txn の起点と一致）。
+    /// 検査の計画は `plan_replace_view`・置換本体は autocommit と共有する。
+    fn execute_create_or_replace_view_in_txn<'e>(
+        &'e self,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+    ) -> Result<SqlOutcome, SqlSurfaceError> {
+        // 同じ Tx で作った関数は `has_ddl` を立てず確定済みカタログにも無いため、関数の DDL も同じ条件で拒否する。
+        if txn.has_ddl() || txn.has_function_ddl() {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "CREATE OR REPLACE VIEW is not supported after DDL inside a transaction block yet",
+            ));
+        }
+        txn.ensure_writer(ctx)?;
+        self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
+        self.check_create_view_column_aliases(session, stmt)?;
+        // 新定義による循環（`42P17`）は、宣言検査より先に判定する（autocommit の腕と同じ順序）。
+        if self
+            .storage
+            .view_definition(stmt.name())
+            .map_err(crate::sql::ddl::map_replace_view_error)?
+            .is_some()
+            && self
+                .storage
+                .view_body_reaches_self(stmt.name(), stmt.body_sql())
+                .map_err(crate::sql::ddl::map_replace_view_error)?
+        {
+            return Err(crate::sql::ddl::map_replace_view_error(
+                crate::catalog::CatalogError::ViewReferenceCycle(stmt.name().to_string()),
+            ));
+        }
+        crate::sql::view_check::check_declaration(
+            &self.storage,
+            stmt.name(),
+            crate::catalog::ViewDef {
+                base_relation: stmt.base_relation().to_string(),
+                body_sql: stmt.body_sql().to_string(),
+                column_aliases: stmt.column_aliases().to_vec(),
+                check_option: stmt.check_option(),
+            },
+        )?;
+        let plan = self.plan_replace_view(session, stmt)?;
+        txn.mark_ddl_started();
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.name());
+        let (outcome, replaced) = crate::sql::ddl::execute_create_or_replace_view_in_txn(
+            write_txn,
+            stmt,
+            plan.old.as_ref(),
+            plan.fingerprint.as_deref(),
+            plan.appends_columns,
+        )?;
+        // 既存のビューを置換したときは、同じ名前のまま定義が入れ替わるため、後続の読み取り・INSERT を
+        // 拒否する側（`removed`）に倒す。新規作成は `CREATE VIEW` と同じ印。
+        txn.mark_ddl_done(replaced, Vec::new());
+        Ok(SqlOutcome::CreateView(outcome))
     }
 }

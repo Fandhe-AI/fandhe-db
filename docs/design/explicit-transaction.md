@@ -655,10 +655,10 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 表 | 一時表の `CREATE TEMP TABLE`・`DROP TABLE` | 一時ストア＋`SessionTempCatalog`。現状は Tx 内で `0A000`（temp-table.md） | 積む | #3313 | 一時 write txn（`ensure_temp_txn`）と `session_at_begin` の復元で巻き戻す。永続表と一時表を混ぜた DROP は従来どおり `0A000` |
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
-| VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW`・DDL 後の列別名／`WITH CHECK OPTION` つきは `0A000`（#3311 の残り。受け皿は #3533） |
+| VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後の `OR REPLACE`・列別名／`WITH CHECK OPTION` つきは `0A000`（受け皿は #3533） |
 | VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW` だけ受理（Issue #3555 の一部。「#3555 の実装記録」）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。確定済みのマテビューへの UNIQUE 索引は main のまま（認証構成から外した文脈などの旧実体も走査しうる。#3632）。`REFRESH`・`DROP` は `0A000` を維持（受け皿は #3555）。DDL を積んだ後の CREATE・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は、別テナントの旧実体の削除量が期限の成否に表れる扱いを決めてから（#3555・#3632） |
-| SEQUENCE | `CREATE`／`ALTER`（`RESTART` なし）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は `0A000`（#3311 の残り。受け皿は #3533） |
-| SCHEMA | 要素なしの `CREATE`／`DROP`（`CASCADE` なし）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`ALTER TABLE ... SET SCHEMA` は `0A000`（#3311 の残り。受け皿は #3533） |
+| SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval` は `0A000`（受け皿は #3533） |
+| SCHEMA | `CREATE`（要素つきは DDL を積む前。#3554）／`DROP`（`CASCADE` を含む。#3554）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | DDL を積んだ後の要素つき `CREATE SCHEMA`・SCHEMA 配下の関係の DDL・`ALTER TABLE ... SET SCHEMA` は `0A000`（受け皿は #3533）。matview を含む SCHEMA の `DROP SCHEMA ... CASCADE` は `0A000`（受け皿は #3555） |
 | 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま）。同じ Tx の型を `CREATE TABLE` の列型に使える（#3547）。`ADD COLUMN` は未対応（#3533） |
 | 関数 | `CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION` | 自前。`create_function_in_txn` あり。暗黙 Tx は #2882 で実施済み | 積む（実装済み） | #3316 | `function_generations` は commit 後に進める。ROLLBACK 時はセッションの UDF キャッシュを再読込する |
 | トリガ | `CREATE [OR REPLACE] TRIGGER`・`DROP TRIGGER` | 自前（`create_trigger_inner`・`drop_trigger`） | 積む（実装済み） | #3316 | 共有の public 表への作成を拒否する既存の `0A000`（#3382）は維持する |
@@ -847,7 +847,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   autocommit のラッパーに分けた。判定順は #3313 と同じ（READ ONLY → DDL 権限 → 作成先 → 未対応の形の `0A000` →
   writer 取得 → 作成先の再判定 → 本体）
 - 受理した形: `CREATE VIEW`・`DROP VIEW [IF EXISTS] [RESTRICT|CASCADE]`、`CREATE`／`DROP SEQUENCE`・`ALTER SEQUENCE`
-  （`RESTART` なし）・`RENAME TO`、要素なしの `CREATE SCHEMA`・`DROP SCHEMA`（`CASCADE` なし）・`ALTER SCHEMA ... RENAME TO`、
+  （`RESTART` なし。`RESTART` は #3554 で追加）・`RENAME TO`、要素なしの `CREATE SCHEMA`・`DROP SCHEMA`（`CASCADE` なし。要素つき・`CASCADE` は #3554 で追加）・`ALTER SCHEMA ... RENAME TO`、
   `CREATE TYPE ... AS ENUM`・`DROP TYPE`。`IF [NOT] EXISTS` で何も書かない場合は DDL の印を巻き戻す。末尾 `;` と暗黙 Tx
   （複数文メッセージ）でも同じ規則
 - **SEQUENCE の内部 ID の再利用対策**: 内部 ID のカウンタは redb の txn と一緒に ROLLBACK で巻き戻るが、採番器の
@@ -873,11 +873,56 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 権限の再判定（V2）: 作成先の権限（`require_creation_target`）は writer 取得の前後で判定し、SCHEMA の所有者ゲートは本体の
   中で write txn 上に判定する。ACL・ロールの Tx 内 DDL（#3316）が入るときは、確定済み側ではなく write txn 側で判定し直す
 - 未対応として `0A000` を維持（受け皿は #3533。#3311 の残り）: SCHEMA 配下の VIEW・SEQUENCE・型（`CREATE MATERIALIZED VIEW` は Issue #3555 で受理。マテビューへの索引は受理で、`REFRESH`・`DROP` は受け皿 #3555）
-  （内部キー `#<id>.…`）、要素つき `CREATE SCHEMA`、`DROP SCHEMA ... CASCADE`、`ALTER TABLE ... SET SCHEMA`、
-  `CREATE OR REPLACE VIEW`、`ALTER SEQUENCE ... RESTART`。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
+  （内部キー `#<id>.…`）、`ALTER TABLE ... SET SCHEMA`（要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`・`CREATE OR REPLACE VIEW`・
+  `ALTER SEQUENCE ... RESTART` は #3554 で受理した。「#3554 の実装記録」）。PL/pgSQL・`DO` の中の DDL は設計 D6 のとおり
   対応しない
 - テスト: engine の `sql80_txn_object_ddl.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・内部 ID の再利用・権限・READ ONLY・拒否の形）、
   wire の `sql80_txn_object_ddl.rs`（psql 形・切断・暗黙 Tx）。拒否を固定していた既存テストは新しい挙動へ更新した
+
+### #3554 の実装記録（`CREATE OR REPLACE VIEW`・`ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`）
+
+ポインタ: SQL-80・SQL-31・TABLE-24・TABLE-27・TABLE-41・TABLE-42・TASK-349。親 #3533 の F5（MATERIALIZED VIEW 以外）。
+依存・unsafe・CI 構成の変更なし。本体は autocommit と共有し（第 2 の実装を作らない）、commit は Tx の COMMIT が 1 回だけ行う。
+
+- **`CREATE OR REPLACE VIEW`**: DDL を積む前に限って受理する。互換性検査（旧・新の出力列の Describe）は確定済みカタログしか読めず、
+  積んだ後は write txn と食い違いうるため、writer を取る前・カタログを読む前に `0A000`（列別名つき `CREATE VIEW` と同じ理由。受け皿 #3533 F7）。
+  writer 保持中で DDL 前なら確定済みカタログは write txn の起点と一致する。検査の計画は `EngineCore::plan_replace_view`
+  （autocommit の再試行ループと共有）、置換本体は `Storage::create_or_replace_view_in_txn`（旧定義の CAS・指紋・新本文の検証・
+  依存ビューの再検証。前処理は `prepare_replace_view`）。判定順は autocommit と同じ（循環 `42P17` → 列の互換 `42P16`）。
+  Tx 内で CAS が食い違うことは writer の保持と「DDL 前」の条件で起こらず、起きたら再試行せず `XX000`（fail-closed）。
+  DDL の印は、既存を置換したとき `removed`（同じ名前のまま定義が入れ替わるため後続の読み取り・INSERT を拒否）、新規作成のとき `CREATE VIEW` と同じ
+- **`ALTER SEQUENCE ... RESTART`**: カタログ（定義の `restart_value` と全テナント分の状態行の削除）だけを Tx に積む。メモリ上の採番器の
+  現在値は、`TxnDdlState::restart_sequences` に ID を積み、COMMIT 成功の直後・writer permit の保持中に `evict` する（`commit_active` が
+  `commit_and_finish` の post-commit で実行。autocommit の `Storage::alter_sequence` と同じ順序）。既存の `evict_sequences`（`evict_dropped`。
+  permit 解放後・generation も消す）は DROP 用で、RESTART には流用しない（permit 解放後の窓で他セッションが古い現在値から払い出しうる・
+  RESTART で残すべき currval の generation まで消えるため）。ROLLBACK・失敗・接続断では何もしない（メモリの現在値は非 transactional に
+  残る。PostgreSQL と同じく RESTART は transactional、`nextval` は非 transactional）。`ROLLBACK TO` は `WriteMarks::ddl_restart_len` で列を切り詰める。
+  同じ Tx で RESTART した後の `ALTER SEQUENCE`（RESTART なしのオプション変更）は、`alter_sequence_in_txn` が「メモリを信用しない ID」の集合を受け、
+  その ID の現在値を write txn の状態行だけから読む（メモリに残る古い現在値で範囲を誤検査しない）。RESTART の後の `nextval`・`setval`・
+  `INSERT ... DEFAULT nextval` は既存の `removed` の門で `0A000` のまま（受け皿 #3533 F1。門をゆるめるときは `restart_sequences` の ID のメモリが古い点に注意）
+- **要素つき `CREATE SCHEMA`**: DDL を積む前に限って受理する。要素の名前解決（他の SCHEMA・`search_path`・`public` 修飾）は確定済みカタログを
+  読むため、DDL 後（先行する `CREATE SCHEMA` を含む）は writer を取る前に `0A000`（受け皿 #3533 F2）。`execute_create_schema_with_elements` を
+  「権限・所有者・名前解決の準備」と「write txn 内本体（`create_schema_with_elements_in_txn`）」に分け、Tx 版は所有者を共有 write txn 上で解決し
+  （同じ Tx の `CREATE ROLE` を反映）、作成した表の世代 bump も同じ txn で行う。SCHEMA 配下の関係の単独 DDL（F2）は `0A000` のまま。要素つきを受理しても
+  危険でない理由: 名前の解決を 1 文の中で要素の実行器が自前で閉じて行い、作成後は `schema_changed` の門で後続文を SCHEMA の DDL・Tx 制御・`SET`/`SHOW` に絞る
+- **`DROP SCHEMA ... CASCADE`**: `drop_schema_cascade_gated` を write txn 内本体 `drop_schema_cascade_gated_in_txn`（列挙・依存の閉包・削除。commit 後の副作用を含まない）と
+  autocommit の包みに分けた。Tx の腕は commit 後の副作用を印として積む（配下 SEQUENCE の `evict_dropped` は `evict_sequences`、UDF カタログの世代は `mark_function_written`）。
+  配下または依存の閉包に matview があるときは、所有者・権限の検査（`42501`）の後・最初の書き込みの前に何も書かずに `0A000`（#3555 のオーナー決定「Tx 内の
+  matview の DROP は受理しない」を保つ。autocommit は従来どおり消す）。SCHEMA は `(tenant_id, name)` だけで引き、他テナントの同名は不在と同じ `3F000`
+- **V4（キャッシュ）**: write txn から読んだ内容を世代キャッシュへ載せない。互換性検査と名前解決は確定済みカタログだけを読み、in-txn 本体は世代キャッシュを lookup も insert もしない
+- **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、RESTART の後の
+  `nextval`・`setval`（#3533）、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）
+- **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
+- **PostgreSQL 17 との照合**: 本実装では実機との突き合わせを行っていない（未検証）。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
+  `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
+- **#3551 との統合（拡張クエリ）**: 4 つの形はいずれも `mark_ddl_started` を通り、`restore_ddl_started`（no-op の `DROP SCHEMA IF EXISTS` を含む）
+  と `ROLLBACK TO` の復元でも `TxnCatalogView` の `view_epoch` は進むだけで戻らない。DDL の前に Parse した準備済み文は版の不一致で再 Parse され、
+  結果は `0A000`（置換・RESTART・`schema_changed` の門）か `42P01`（`DROP SCHEMA CASCADE` で消えた表。PG の schema 不在は通常 `3F000` で、差は受け皿 #3533）になる。固定するテストは `sql3554_txn_extended_after_object_ddl.rs`。
+- **同じ Tx で作った関数**: `CREATE FUNCTION` は `has_ddl` を立てないが、確定済みカタログを読む検査（`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`・
+  列別名つき `CREATE VIEW`）の前提を壊すため、`has_function_ddl` でも `0A000` にする（受け皿 #3533）。
+- テスト: engine の `sql3554_txn_object_ddl_forms.rs`（4 つの形の COMMIT・ROLLBACK・`ROLLBACK TO`・再オープン・`42P16`・`42P17`・DDL 後の拒否・3 テナントの越境）、
+  既存の拒否固定（`sql80_txn_object_ddl.rs`・`table27_schema_ddl.rs`・`table27_schema_elements.rs`・`table24_alter_sequence.rs`・`table41_view_or_replace.rs`）を受理の固定へ更新、
+  wire の `sql80_txn_object_ddl.rs`（コマンドタグ・暗黙 Tx の原子性）。`table_generation_bump_coverage.rs` の commit 位置を追随
 
 ### #3316 の実装記録（関数・ポリシー・権限・ロール・トリガ）
 
@@ -944,7 +989,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 本文の束縛（出力列・評価計画・照合順序）は確定済みカタログを読む。このため CREATE は、同じ Tx で DDL を積む前なら受理し、積んだ後は `0A000` にする（`txn_ddl.rs` の許可リストの既定の腕と、入口の防御的な再判定）。
 - 期限・切断（Tx 内のみ。fail-closed への変更）: Tx 内（`MatviewTargets::Authorized`）でだけ、本体の文脈ごとの評価ループの周回の先頭に `interrupt::check` を置き、作成者以外の文脈の評価失敗を握りつぶす腕から `QueryCanceled`（期限・切断）を外し、本体の最後のカタログ変更の後（`WITH NO DATA` と `IF NOT EXISTS` の no-op を含む）に間引きなしの `interrupt::check_now`（期限と切断・キャンセルの両方）を置いた。期限が文の期限（`statement_timeout`）なら `57014`、Tx の持続時間の期限（`execute_table_ddl_in_txn` が `txn.duration_exceeded()` を見て変換）なら `54000` で、どちらの期限が先に切れたかではなく、変換時点の Tx の状態で SQLSTATE が決まる（両方が切れていても `txn.duration_exceeded()` が真なら `54000`、そうでなければ `57014`。#3314 の記録と同じ）。**autocommit は main のまま**（確認の追加なし・他文脈の期限切れ・切断は作成者以外の文脈の失敗として隠す。`autocommit_create_hides_expiry_in_other_contexts_like_main` で固定。扱いは #3632 で決める）。`MatviewTargets::Autocommit` は `matview_exec.rs` の外から構築できない（印の型のフィールドが非公開）。
 - テナント境界（P0）: 評価主体と文脈の集合は autocommit と同じ `materialization_contexts_for`。成功応答の行数は実行者自身の文脈だけ。**Tx 内**の CREATE は、`WITH NO DATA`・`IF NOT EXISTS`・存在する名前を含めて、実行者が対象のすべての文脈（注入された文脈の集合）を包含する場合（同一テナントで、対象の許可可視性が実行者の部分集合）に限り受理し、そうでなければ名前の存在判定（`IF NOT EXISTS` の no-op を含む）・走査・カタログ変更の前（明示 Tx では writer の取得の前。暗黙 Tx は開始時に writer を取る既存の契約のため、競合時は `55P03` が先）に固定文言の `42501` で拒否する（#3629 の判断。他テナントの非公開行に依存する評価量が実行者の成否・期限超過〔`57014`・`54000`〕に表れないようにする。判定は `PolicyContext::covers_all_visible_to`、入口は `EngineCore::authorize_txn_matview_targets`。判定は注入集合と実行者の値だけで決まり、対象名・存在に依存しないため、名前の有無で応答は変わらない）。共有の本体は `MatviewTargets` を受け取り、Tx の入口は認可関数でしか作れない `AuthorizedContexts` だけを渡すため、Tx で検査を飛ばす経路は無い（どの入口が Tx に当たるかは、wire-server の `execute_sql_in_txn`〔簡易クエリの明示 Tx・複数文の暗黙 Tx〕と `execute_parsed_in_txn`〔拡張問合せ〕の `InTransaction` の腕だけで、`Idle` は autocommit へ回る）。wire-server は認証構成の全テナントを注入するため、2 テナント以上の構成では Tx 内の CREATE は実行者によらず拒否される。**autocommit は本 PR では変えない**（別テナントの文脈を含む注入集合でも従来どおり成功する）。autocommit の扱いは #3632 で決める。同一テナントの狭い可視性の文脈の評価失敗は実行者へ返さない。保護対象 DDL（権限・ポリシー・ロール・トリガ）の後の CREATE は、本文の評価が確定済みの権限・ポリシーを読むため `0A000`。DDL を積んだ後のマテビューの読み取りは `check_post_ddl_statement` の実装に従い `0A000`（`matview_read_after_ddl_in_a_transaction_follows_the_post_ddl_rules` で固定）。
-- 別の DDL から matview の実体を消せる経路（調査記録）: Tx 内の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` は依存する matview を連鎖削除し、main で既に到達できる経路のため本 PR は変更しない（受け皿 #3632）。`DROP SCHEMA ... CASCADE` は Tx 内で `0A000`。
+- 別の DDL から matview の実体を消せる経路（調査記録）: Tx 内の `DROP TABLE ... CASCADE`・`DROP VIEW ... CASCADE` は依存する matview を連鎖削除し、main で既に到達できる経路のため本 PR は変更しない（受け皿 #3632）。`DROP SCHEMA ... CASCADE` は #3554 で Tx 内で受理し、配下または依存の閉包に matview があるときだけ何も書かずに `0A000`（受け皿は #3555）。
 - 未対応の形（fail-closed の `0A000`。受け皿は #3533・#3555）: SCHEMA 配下のマテビューの CREATE、同じ Tx で DDL を積んだ後の CREATE（同じ Tx で 2 つ目の CREATE を含む）、保護対象 DDL の後の CREATE、確定済みのマテビューの読み取り（DDL を積んだ後。PostgreSQL は受理する）、Tx 内の `REFRESH`・`DROP`（#3555）。同じ Tx で作ったマテビューの読み取り・書き込み・マテビュー上のビュー作成は、確定済みカタログに無いため `42P01`（fail-closed）。PL/pgSQL・`DO` の中のマテビュー DDL は設計 D6 のとおり対応しない。
 - CREATE の後に同じ Tx で許可リストを通る DDL の応答（`ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` で固定）: 同じ Tx で作ったマテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は受理（UNIQUE 違反は `23505`、COMMIT 後に `REFRESH CONCURRENTLY` が通る、ROLLBACK／`ROLLBACK TO` で残らない。`index_on_a_matview_created_in_the_same_transaction_works`）。表の作成・基表への `ADD COLUMN`・`DROP TABLE ... CASCADE`（マテビューも消える）・SEQUENCE・型・SCHEMA の作成は受理。基表の `DROP TABLE`（RESTRICT）・`DROP COLUMN` は `2BP01`、`RENAME COLUMN` は `0A000`。マテビューを表・ビューとして `ALTER`・`DROP` する文は `42809`。同じ Tx での 2 つ目の CREATE・`REFRESH` は `0A000`。マテビュー上のビュー作成・マテビューの読み書きは `42P01`。
 - 変換区間の中断確認と commit 箇所の監査（#3555 の残作業。SQL-80・TABLE-42・SQL-31 のポインタ）:
@@ -960,6 +1005,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | #3313 | 表・索引・制約・CTAS・一時表、変更ログのオラクル試験 |
 | #3314 | 上限の期限検査（実装済み）、`25001` の判定順（実装済み）。V1・V5・V7 の結線と権限の再判定は、追跡の結果を下の記録に残し、残りは #3533（#3311 の残り） |
 | #3315 | VIEW・SEQUENCE・SCHEMA・型（実装済み。「#3315 の実装記録」）。マテビューは `CREATE` だけ #3555 で実装済み（「#3555 の実装記録」）。`REFRESH`・`DROP` は #3555 の残り |
+| #3554 | `CREATE OR REPLACE VIEW`・`ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE`（実装済み。「#3554 の実装記録」。#3533 の F5 のうち MATERIALIZED VIEW 以外） |
 | #3316 | 関数・トリガ・ポリシー・権限・ロール（実装済み。「#3316 の実装記録」。積んだ後の後続文の結線は #3533（#3311 の残り）） |
 | #3317 | `ROLLBACK TO`・接続断・commit 後フックの巻き戻し（実装済み。「#3317 の実装記録」） |
 | #3318 | Tx の途中・COMMIT の途中の SIGKILL で部分 commit が 0 件であること（`crash-test-cross-table` の道具 #2417・#2418 を拡張） |

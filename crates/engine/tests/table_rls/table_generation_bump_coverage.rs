@@ -468,7 +468,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
     // Issue #1737（`is_unique_index_of_table` の追加。`catalog.rs` に +22 行）で追随（旧: 15666）。
-    ("catalog.rs", 18614),
+    ("catalog.rs", 18526),
     // `Storage::drop_tables`（Issue #1684 で本体を `drop_tables_in_txn` へ切り出した）: 世代 bump は
     // 同一 write txn で先に呼ばれる `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で
     // 行われ、本呼び出しはその結果（`dropped > 0`）を単一 commit で確定させるだけ。`bump` が
@@ -543,9 +543,11 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // base（main）取り込みマージの行追加でさらに移動（旧: 2693）。書き込み内容・commit の意味は不変。
     // base（main）再取り込み（#3317 の水位追加）マージの行追加でさらに移動（旧: 2754）。同上。
     // Issue #3622（`ROLLBACK TO` の足跡の水位の追加。+20 行）でさらに移動（旧: 2830）。書き込み内容・commit の意味は不変。
-    // base（main）取り込み（#3549・#3548・#3555）マージの行追加でさらに移動（旧: 2893）。書き込み内容・commit の意味は不変。
-    // NEXT_INSTANCE_ID のコメント修正（+1 行）でさらに移動（旧: 2914）。書き込み内容・commit の意味は不変。
-    ("sql/transaction.rs", 2915),
+    // Issue #3554（`ALTER SEQUENCE ... RESTART` した SEQUENCE のメモリ上の現在値を commit 直後に permit を保持したまま
+    // 捨てるため `commit` を `commit_and_finish` へ変更。+27 行で移動、旧: 2850）。書き込み内容・commit の意味は不変。
+    // base（main）取り込み（#3549 の `dropped` の追加。+21 行）でさらに移動（旧: 2877）。同上。
+    // base（main）再取り込み（#3549・#3548・#3555・#3551 の行追加）でさらに移動（旧: 2898）。同上。
+    ("sql/transaction.rs", 2942),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -737,25 +739,29 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ
     // txn 内で bump 済み。
     ("core/view_instead_of.rs", 217),
-    ("catalog/namespace.rs", 749),
-    ("catalog/namespace.rs", 784),
-    ("catalog/namespace.rs", 964),
-    ("catalog/namespace.rs", 1268),
-    ("catalog/namespace.rs", 1384),
-    ("catalog/sequence.rs", 1781),
-    ("catalog/sequence.rs", 1799),
-    ("catalog/sequence.rs", 1845),
-    ("catalog/sequence.rs", 1880),
-    ("catalog/sequence.rs", 1901),
-    ("catalog/sequence.rs", 1921),
-    ("catalog/sequence.rs", 2054),
-    ("catalog/sequence.rs", 2545),
-    ("catalog/sequence.rs", 2635),
-    ("catalog/sequence.rs", 2675),
-    ("catalog/sequence.rs", 2728),
-    ("catalog/sequence.rs", 2996),
-    ("catalog/sequence.rs", 3042),
-    ("catalog/sequence.rs", 3309),
+    // Issue #3554（`DROP SCHEMA ... CASCADE` の write txn 内本体 `drop_schema_cascade_gated_in_txn` の切り出し）:
+    // 863 行は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
+    // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
+    ("catalog/namespace.rs", 863),
+    ("catalog/namespace.rs", 769),
+    ("catalog/namespace.rs", 804),
+    ("catalog/namespace.rs", 1036),
+    ("catalog/namespace.rs", 1340),
+    ("catalog/namespace.rs", 1456),
+    ("catalog/sequence.rs", 1796),
+    ("catalog/sequence.rs", 1814),
+    ("catalog/sequence.rs", 1860),
+    ("catalog/sequence.rs", 1896),
+    ("catalog/sequence.rs", 1917),
+    ("catalog/sequence.rs", 1937),
+    ("catalog/sequence.rs", 2070),
+    ("catalog/sequence.rs", 2561),
+    ("catalog/sequence.rs", 2651),
+    ("catalog/sequence.rs", 2691),
+    ("catalog/sequence.rs", 2744),
+    ("catalog/sequence.rs", 3012),
+    ("catalog/sequence.rs", 3058),
+    ("catalog/sequence.rs", 3325),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

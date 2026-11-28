@@ -487,7 +487,7 @@ TABLE-41 (2) のポインタ（TABLE-18 の RLS 契約は変えない）。兄�
 - 順序: 構文 → 本文サイズ → DDL 権限（`42501`。互換性の情報を権限のない主体へ返さない）→ 別名の突合
   （`42601`／`42701`）→ 同名が表・索引なら `42809` → 新本文の検証（参照先不存在 `42P01` 等）→
   自己参照・循環 `42P17` → 互換性 `42P16` → 依存ビューあり `0A000` → ネスト深さ `54000` → 置換。
-  不在なら通常の `CREATE VIEW` と同じ。明示トランザクション内の `CREATE VIEW`・`DROP VIEW` は Issue #3315 で受理に変わった（`OR REPLACE` は `0A000`。受け皿 #3533。#3311 の残り）
+  不在なら通常の `CREATE VIEW` と同じ。明示トランザクション内の `CREATE VIEW`・`DROP VIEW` は Issue #3315 で受理に変わった（`OR REPLACE` は Issue #3554 で、DDL を積む前の Tx に限って受理する。互換性検査〔旧・新の出力列の Describe〕が確定済みカタログしか読めず、DDL を積んだ後は write txn と食い違いうるため、積んだ後は `0A000`〔受け皿 #3533〕。判定順は autocommit と同じ〔循環 `42P17` → 列の互換 `42P16`〕。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3554 の実装記録」）
 
 ### 互換性規則（`sql::view_replace::check_replace_compatible`）
 

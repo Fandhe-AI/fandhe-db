@@ -4918,6 +4918,47 @@ pub(crate) fn execute_create_view_in_txn(
     Ok(CreateViewOutcome {})
 }
 
+/// `CREATE OR REPLACE VIEW` を共有 write txn の中で実行する（Issue #3554）。検査（旧定義・循環・列の互換）は
+/// 呼び出し側が `EngineCore::plan_replace_view` で済ませ、その結果を compare-and-swap の材料として渡す。
+/// 置換本体は autocommit と同じ `Storage::create_or_replace_view_in_txn`（旧定義の CAS・指紋・新本文の検証・
+/// 依存ビューの再検証）を通し、エラーの写像も [`map_replace_view_error`] を共有する。Tx 内で CAS が食い違う
+/// ことは writer の保持と「DDL を積む前」の条件で起こらないため、起きたら再試行せず `XX000`（fail-closed）。
+/// 戻り値の真偽は「既存の定義を置換した」（偽は新規作成。所有者は同じ txn で予約済みの作成者になる）。
+pub(crate) fn execute_create_or_replace_view_in_txn(
+    write_txn: &redb::WriteTransaction,
+    validated: &ValidatedCreateView,
+    expected_old: Option<&crate::catalog::ViewDef>,
+    expected_fingerprint: Option<&[u8]>,
+    appends_columns: bool,
+) -> Result<(CreateViewOutcome, bool), SqlSurfaceError> {
+    let (shape, encoded) = Storage::prepare_replace_view(
+        validated.name(),
+        validated.base_relation(),
+        validated.body_sql(),
+        validated.column_aliases(),
+        validated.check_option(),
+    )
+    .map_err(map_replace_view_error)?;
+    let replaced = Storage::create_or_replace_view_in_txn(
+        write_txn,
+        validated.name(),
+        validated.base_relation(),
+        validated.body_sql(),
+        expected_old,
+        expected_fingerprint,
+        appends_columns,
+        &shape,
+        &encoded,
+    )
+    .map_err(|e| match e {
+        CatalogError::ViewDefinitionChanged(_) => SqlSurfaceError::Internal {
+            detail: "CREATE VIEW failed".to_string(),
+        },
+        other => map_replace_view_error(other),
+    })?;
+    Ok((CreateViewOutcome {}, replaced))
+}
+
 /// `DROP VIEW` を共有 write txn の中で実行する（Issue #3315）。`IF EXISTS` で対象が無いときだけ
 /// `skipped` の成功にする（何も書いていない）。連鎖削除（`CASCADE`）も同じ txn に載る。
 pub(crate) fn execute_drop_view_in_txn(
@@ -4961,41 +5002,37 @@ pub(crate) fn execute_drop_sequence_in_txn(
     Ok((DropSequenceOutcome {}, id))
 }
 
-/// `ALTER SEQUENCE` が `RESTART` を伴うか（明示 Tx 内では未対応のため、呼び出し側が writer を取る前に拒否する）。
-pub(crate) fn alter_sequence_restarts(validated: &ValidatedAlterSequence) -> bool {
-    matches!(&validated.action, AlterSequenceAction::Options(alter) if alter.restart.is_some())
-}
-
-/// `ALTER SEQUENCE`（`RESTART` なしのオプション変更と `RENAME TO`）を共有 write txn の中で実行する
-/// （Issue #3315）。採番器の現在値は読むだけで変えない。`RESTART` は呼び出し側が先に拒否している前提で、
-/// 万一来たら採番器のメモリを捨てられないため fail-closed の `0A000` にする。
+/// `ALTER SEQUENCE`（オプション変更・`RESTART`・`RENAME TO`）を共有 write txn の中で実行する（Issue #3315・#3554）。
+/// 戻り値は `RESTART` した SEQUENCE の内部 ID（`RESTART` でなければ `None`）。採番器のメモリ上の現在値は
+/// ここでは変えず、呼び出し側が `mark_sequence_restarted` で記録して COMMIT 成功の直後に捨てる。
+/// `restarted_in_txn` は同じ Tx で既に RESTART した ID（メモリの現在値が古いため範囲検査で読まない）。
 pub(crate) fn execute_alter_sequence_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     validated: &ValidatedAlterSequence,
-) -> Result<AlterSequenceOutcome, SqlSurfaceError> {
+    restarted_in_txn: &[u64],
+) -> Result<(AlterSequenceOutcome, Option<u64>), SqlSurfaceError> {
+    let mut restarted = None;
     match &validated.action {
         AlterSequenceAction::Options(alter) => {
-            if alter.restart.is_some() {
-                return Err(SqlSurfaceError::transaction_feature_not_supported(
-                    "ALTER SEQUENCE RESTART is not supported inside a transaction block yet",
-                ));
-            }
-            crate::catalog::sequence::alter_sequence_in_txn(
+            let id = crate::catalog::sequence::alter_sequence_in_txn(
                 storage.sequence_allocator(),
                 write_txn,
                 validated.name(),
                 tenant_id,
                 alter,
+                restarted_in_txn,
             )
-            .map(|_| ())
             .map_err(|e| match e {
                 AlterSequenceError::Range(r) => {
                     SqlSurfaceError::InvalidParameterValue { detail: r.detail() }
                 }
                 AlterSequenceError::Catalog(c) => map_sequence_error(c, "ALTER SEQUENCE failed"),
-            })?
+            })?;
+            if alter.restart.is_some() {
+                restarted = Some(id);
+            }
         }
         AlterSequenceAction::Rename { new_name } => {
             crate::catalog::sequence::rename_sequence_in_txn(
@@ -5016,7 +5053,7 @@ pub(crate) fn execute_alter_sequence_in_txn(
             })?
         }
     }
-    Ok(AlterSequenceOutcome {})
+    Ok((AlterSequenceOutcome {}, restarted))
 }
 
 /// Tx 内の SCHEMA DDL が writer を取る前に行う静的検査（識別子・予約名・組み込み名。Issue #3315）。
@@ -5092,18 +5129,36 @@ pub(crate) fn execute_alter_schema_in_txn(
     Ok(AlterSchemaOutcome {})
 }
 
-/// `DROP SCHEMA`（`CASCADE` なし）を共有 write txn の中で実行する（Issue #3315）。戻り値の真偽は「削除した」
-/// （`IF EXISTS` で不在のときは何も書かず偽）。`CASCADE` は呼び出し側が先に拒否する。
+/// `DROP SCHEMA`（`CASCADE` あり・なし）を共有 write txn の中で実行する（Issue #3315・#3554）。
+/// 戻り値は [`TxnDropSchema`]。`CASCADE` は配下・依存の matview があれば何も書かずに
+/// [`TxnDropSchema::MatviewBlocked`] を返す（呼び出し側が `0A000` にする）。
 pub(crate) fn execute_drop_schema_in_txn(
+    storage: &Storage,
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     validated: &ValidatedDropSchema,
     gate: OwnerGate,
-) -> Result<(DropSchemaOutcome, bool), SqlSurfaceError> {
+) -> Result<TxnDropSchema, SqlSurfaceError> {
+    use crate::catalog::namespace::{DropSchemaCascade, DropSchemaResult, MatviewCascade};
     if validated.cascade {
-        return Err(SqlSurfaceError::transaction_feature_not_supported(
-            "DROP SCHEMA CASCADE is not supported inside a transaction block yet",
-        ));
+        return match storage
+            .drop_schema_cascade_gated_in_txn(
+                write_txn,
+                tenant_id,
+                validated.name(),
+                validated.if_exists,
+                gate,
+                MatviewCascade::Reject,
+            )
+            .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?
+        {
+            DropSchemaCascade::Dropped { sequence_ids } => Ok(TxnDropSchema::Dropped {
+                sequence_ids,
+                functions_touched: true,
+            }),
+            DropSchemaCascade::NotFoundSkipped => Ok(TxnDropSchema::Skipped),
+            DropSchemaCascade::MatviewBlocked => Ok(TxnDropSchema::MatviewBlocked),
+        };
     }
     let result = crate::catalog::namespace::drop_schema_gated_in_txn(
         write_txn,
@@ -5113,10 +5168,27 @@ pub(crate) fn execute_drop_schema_in_txn(
         gate,
     )
     .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?;
-    Ok((
-        DropSchemaOutcome {},
-        result == crate::catalog::namespace::DropSchemaResult::Dropped,
-    ))
+    Ok(match result {
+        DropSchemaResult::Dropped => TxnDropSchema::Dropped {
+            sequence_ids: Vec::new(),
+            functions_touched: false,
+        },
+        DropSchemaResult::NotFoundSkipped => TxnDropSchema::Skipped,
+    })
+}
+
+/// [`execute_drop_schema_in_txn`] の結果（`core/txn_ddl_objects.rs` が Tx の印・commit 後の副作用へ写す）。
+pub(crate) enum TxnDropSchema {
+    /// 削除した。`sequence_ids` は commit 成功後に採番器から捨てる ID、`functions_touched` は配下の関数行を
+    /// 消しうるか（commit 後に UDF カタログの世代を進める）。
+    Dropped {
+        sequence_ids: Vec<u64>,
+        functions_touched: bool,
+    },
+    /// `IF EXISTS` で不在の no-op。
+    Skipped,
+    /// matview があるため何も書かずに止めた（`CASCADE`。受け皿は #3555）。
+    MatviewBlocked,
 }
 
 /// Tx 内 `CREATE TYPE` の事前検査（Issue #3315）。ラベル数の上限と予約名・ラベルの検証だけを行い何も書かない。

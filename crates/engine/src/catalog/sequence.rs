@@ -943,7 +943,13 @@ fn caller_current_value_in_txn(
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     id: u64,
+    memory_stale: bool,
 ) -> std::result::Result<Option<i64>, AlterSequenceError> {
+    // 同じ Tx で RESTART 済みの ID はメモリ上の現在値が古い（commit 後に捨てる。Issue #3554）ため、
+    // write txn の状態行（RESTART が消した後の行。無ければ `None`）だけを読む。
+    if memory_stale {
+        return Ok(read_state_in_txn(write_txn, tenant_id, id)?.map(|c| c.last_value));
+    }
     let mem = allocator
         .peek_last_value(tenant_id, id)
         .map_err(|e| match e {
@@ -1421,20 +1427,29 @@ pub(crate) fn choose_implicit_sequence_name_in_txn(
 
 /// `ALTER SEQUENCE`（RESTART なしを含む）の write txn 内本体（begin・commit を含まない。Issue #3315）。
 /// 名前の解決・範囲検証・定義の上書きと、RESTART なら全テナント分の状態行の削除を行い、内部 ID を返す。
-/// RESTART のメモリ上の現在値の破棄は commit 成功後に呼び出し側が行う（明示 Tx 内の RESTART は
-/// 同じ Tx の後続の `nextval` が古い現在値を読むため、呼び出し側が拒否する）。
+/// RESTART のメモリ上の現在値の破棄は commit 成功後（writer permit の保持中）に呼び出し側が行う。
+/// 明示 Tx 内では `TxnDdlState::restart_sequences` に積み、COMMIT が破棄する（Issue #3554）。
+/// `restarted_in_txn` は同じ Tx で既に RESTART した内部 ID の集合で、その ID のメモリ上の現在値は
+/// 古いため範囲検査では読まない（autocommit は空）。
 pub(crate) fn alter_sequence_in_txn(
     allocator: &SequenceAllocator,
     write_txn: &redb::WriteTransaction,
     name: &str,
     tenant_id: &str,
     alter: &SequenceAlter,
+    restarted_in_txn: &[u64],
 ) -> std::result::Result<u64, AlterSequenceError> {
     validate_relation_key(name)?;
     let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
     let (def, owner) = decode_sequence_def_with_owner(&bytes)?;
     let caller_current = if alter.restart.is_none() {
-        caller_current_value_in_txn(allocator, write_txn, tenant_id, def.id)?
+        caller_current_value_in_txn(
+            allocator,
+            write_txn,
+            tenant_id,
+            def.id,
+            restarted_in_txn.contains(&def.id),
+        )?
     } else {
         None
     };
@@ -1871,6 +1886,7 @@ impl Storage {
             name,
             tenant_id,
             alter,
+            &[],
         )?;
         // RESTART のときだけメモリ上の現在値を捨てる（それ以外のオプション変更は現在値を保持し、
         // ROLLBACK 済みの消費済み値の再払い出しを防ぐ）。破棄は commit 直後に writer permit を
