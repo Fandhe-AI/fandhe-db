@@ -476,6 +476,47 @@ fn alter_table_with_enum_type_after_creating_a_schema_type_is_rejected() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
+/// SCHEMA 配下の型を作った後でも、組み込み別名（`INT4`・`INT8`・`FLOAT4`・`FLOAT8`）の列型は ENUM 専用の
+/// `0A000` で拒否されず受理される。ENUM 型名（`mood`）は従来どおり拒否される（Issue #3609）。
+// tracked: #3621, #3533
+#[test]
+fn builtin_alias_column_types_are_not_rejected_after_creating_a_schema_type() {
+    let (core, _g) = new_core("sql3609-alias-gate");
+    auto_ok(&core, "CREATE SCHEMA s");
+    auto_ok(&core, "CREATE TABLE pt (id BIGINT PRIMARY KEY)");
+    let mut session = ddl_session();
+    core.execute_sql_in_session(&ctx("alice"), &mut session, "SET search_path TO s, public")
+        .expect("set path");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE s.mood AS ENUM ('sch')",
+    );
+    for alter in [
+        "ALTER TABLE pt ADD COLUMN a INT4",
+        "ALTER TABLE pt ADD COLUMN b INT8",
+        "ALTER TABLE pt ADD COLUMN c FLOAT4",
+        "ALTER TABLE pt ADD COLUMN d FLOAT8",
+        "ALTER TABLE pt ADD COLUMN e INT4[]",
+        "ALTER TABLE pt ALTER COLUMN a TYPE INT8",
+        "ALTER TABLE pt ALTER COLUMN c TYPE FLOAT8",
+    ] {
+        tx_ok(&core, &mut session, &mut txn, alter);
+    }
+    let e = tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE pt ADD COLUMN m mood",
+    )
+    .expect_err("enum");
+    assert_eq!(e.wire_code(), "0A000");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
 /// DROP SCHEMA: 型だけを作った後の RESTRICT は `2BP01`、CASCADE は型・表ごと消え、ROLLBACK で戻る。
 #[test]
 fn drop_schema_after_creating_a_type_in_it() {

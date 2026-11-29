@@ -172,7 +172,9 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
 fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> bool {
     use crate::sql::ddl_column_type::SqlColumnTypeName as T;
     match ty {
-        T::Enum(_) | T::Alias { .. } => true,
+        // 組み込み別名（`INT4`・`INT8`・`FLOAT4`・`FLOAT8` 等の `Alias`）は `CREATE TYPE` が予約しており、
+        // 同一 Tx の SCHEMA 配下の ENUM を指せないため対象外（既存 ENUM との衝突は実行段が拒否する）。
+        T::Enum(_) => true,
         T::Array { elem, .. } => sql_type_may_name_enum(elem),
         _ => false,
     }
