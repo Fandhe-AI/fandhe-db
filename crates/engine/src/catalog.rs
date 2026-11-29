@@ -19641,25 +19641,46 @@ pub(crate) struct NonTablePresence {
 /// 解決器が実際に渡したキー 1 件ぶんの `get` だけで行う。DDL 済みの Tx の名前解決（`sql::txn_overlay`）が使い、
 /// 照会の都度に中断確認（`57014`）を入れるため応答性は走査と同じ。キーは呼び出し元（`(tenant, 名前)` に束縛した
 /// 解決器）が組み立てたものだけを受け取り、本関数は推測も列挙もしない。
-pub(crate) fn non_table_relation_presence_in<R: crate::storage::read_source::ReadSource>(
-    src: &R,
+pub(crate) fn non_table_relation_presence_in(
+    write_txn: &redb::WriteTransaction,
     key: &str,
 ) -> Result<NonTablePresence> {
+    use redb::{ReadableTable, TableHandle};
     crate::interrupt::check_reason_at("overlay_probe").map_err(CatalogError::Interrupted)?;
-    let mut view = false;
-    for def in [VIEWS_TABLE, materialized::MATERIALIZED_VIEWS_TABLE] {
-        match src.open_table(def) {
-            Ok(t) => {
-                if t.get(key)?.is_some() {
-                    view = true;
-                    break;
-                }
-            }
-            Err(redb::TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(e.into()),
+    // 内部表（ビュー・matview・SEQUENCE）の存在確認を 1 回の `list_tables` 走査に共有する。
+    // `ReadSource::open_table` は表ごとに走査するため、点照会 1 件で最大 3 回の全件探索になる（Issue #3633 のレビュー指摘）。
+    let (mut has_views, mut has_matviews, mut has_sequences) = (false, false, false);
+    crate::storage::table_listing::count_write_txn_list_tables();
+    for handle in write_txn.list_tables()? {
+        let name = handle.name();
+        has_views |= name == VIEWS_TABLE.name();
+        has_matviews |= name == materialized::MATERIALIZED_VIEWS_TABLE.name();
+        has_sequences |= name == sequence::SEQUENCES_TABLE.name();
+        if has_views && has_matviews && has_sequences {
+            break;
         }
     }
-    let sequence = sequence::sequence_exists_in(src, key)?;
+    // 存在確認済みの表だけを、変更系を公開しない読み取り専用ハンドルで開く（欠落表を作らない）。
+    let mut view = false;
+    if has_views {
+        let t = crate::storage::read_source::open_existing_table_read_only(write_txn, VIEWS_TABLE)?;
+        view = t.get(key)?.is_some();
+    }
+    if !view && has_matviews {
+        let t = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            materialized::MATERIALIZED_VIEWS_TABLE,
+        )?;
+        view = t.get(key)?.is_some();
+    }
+    let mut sequence = false;
+    if has_sequences {
+        let t = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            sequence::SEQUENCES_TABLE,
+        )?;
+        sequence = t.get(sequence::sequence_key(key))?.is_some();
+    }
     Ok(NonTablePresence { view, sequence })
 }
 

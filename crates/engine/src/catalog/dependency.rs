@@ -1539,24 +1539,24 @@ mod tests {
         for key in [
             "v", "sq", "sq2", "a", "missing", "#7.v", "#7.sq2", "#7.sq", "q",
         ] {
-            let presence = crate::catalog::non_table_relation_presence_in(&*txn, key)
+            let presence = crate::catalog::non_table_relation_presence_in(&txn, key)
                 .unwrap_or_else(|e| panic!("{key}: {e:?}"));
             assert_eq!(presence.view, views.contains(key), "{key}");
             assert_eq!(presence.sequence, seqs.contains(key), "{key}");
         }
         assert!(
-            crate::catalog::non_table_relation_presence_in(&*txn, "v")
+            crate::catalog::non_table_relation_presence_in(&txn, "v")
                 .unwrap()
                 .view
         );
         assert!(
-            crate::catalog::non_table_relation_presence_in(&*txn, "sq2")
+            crate::catalog::non_table_relation_presence_in(&txn, "sq2")
                 .unwrap()
                 .sequence
         );
         let _ = crate::interrupt::take_site_log();
         let _scope = cancel_on_nth_poll(1);
-        let err = crate::catalog::non_table_relation_presence_in(&*txn, "v").expect_err("cancel");
+        let err = crate::catalog::non_table_relation_presence_in(&txn, "v").expect_err("cancel");
         assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
         assert_eq!(fired_sites().first().copied(), Some("overlay_probe"));
     }
