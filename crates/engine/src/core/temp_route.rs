@@ -852,21 +852,30 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
-        let result =
-            self.parse_sql_prepared_with_declared_in_session_unscrubbed(session, sql, declared);
+        // Tx 外の Parse（重ね見なし）なので点照会の窓口は要らない。
+        let result = self
+            .parse_sql_prepared_with_declared_in_session_unscrubbed(session, sql, declared, None);
         self.scrub_for_session(session, result)
     }
 
     /// [`Self::parse_sql_prepared_with_declared_in_session`] の本体（scrub は公開入口が行う）。
+    /// `overlay_probe` は DDL 済みの Tx の重ね見が張られた区間の呼び出しだけが渡す（Issue #3633）。
     fn parse_sql_prepared_with_declared_in_session_unscrubbed(
         &self,
         session: &SessionState,
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
+        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let gate_reached = std::cell::Cell::new(false);
-        let result =
-            self.parse_sql_prepared_in_session_inner(session, sql, declared, None, &gate_reached);
+        let result = self.parse_sql_prepared_in_session_inner(
+            session,
+            sql,
+            declared,
+            None,
+            overlay_probe,
+            &gate_reached,
+        );
         // Issue #3197: 未修飾名の `search_path` 解決と、TABLE-27・Issue #1715 の参照ゲート（`public` が見えない
         // path の `42P01`）は、通常の経路では Parse の中で解決済みのトークンに対して行う。ここで元の SQL を
         // 字句解析して検査するのは、その判定に到達する前に失敗・振り分けられた場合（一時表の経路、字句・修飾名の
@@ -900,6 +909,7 @@ impl EngineCore {
         sql: &str,
         declared: &[Option<crate::sql::params::DeclaredParamType>],
         read_snap: Option<super::PathSnap<'_>>,
+        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         gate_reached: &std::cell::Cell<bool>,
     ) -> Result<super::PreparedSql, SqlSurfaceError> {
         let temp = session.temp_tables();
@@ -909,6 +919,7 @@ impl EngineCore {
                 declared,
                 session,
                 read_snap,
+                overlay_probe,
                 gate_reached,
             );
         }
@@ -932,6 +943,7 @@ impl EngineCore {
                 declared,
                 session,
                 read_snap,
+                overlay_probe,
                 gate_reached,
             );
         }
@@ -942,6 +954,7 @@ impl EngineCore {
                 declared,
                 session,
                 read_snap,
+                overlay_probe,
                 gate_reached,
             )?;
             if let (ParsedSql::DropIndex(stmt), Some(store)) =
@@ -967,6 +980,7 @@ impl EngineCore {
                 declared,
                 session,
                 read_snap,
+                overlay_probe,
                 gate_reached,
             );
         }
@@ -1022,7 +1036,7 @@ impl EngineCore {
         values: &[Option<Vec<u8>>],
     ) -> Result<ParsedSql, SqlSurfaceError> {
         let result =
-            self.bind_prepared_in_session_snap(session, prepared, values, None, None, true);
+            self.bind_prepared_in_session_snap(session, prepared, values, None, (None, None), true);
         self.scrub_for_session(session, result)
     }
 
@@ -1096,6 +1110,7 @@ impl EngineCore {
             &self.storage,
             txn,
             session,
+            prepared.base_tokens(),
         )?;
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         // Tx の版を持つ文・DDL 済みの Tx は、Tx の版の照合つきで解決し直してから束縛する
@@ -1104,8 +1119,14 @@ impl EngineCore {
             let refreshed = self.refresh_prepared_for_txn(session, txn, prepared)?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             let read_snap = Self::begin_snapshot_of(txn)?;
-            return self
-                .bind_prepared_in_session_snap(session, prepared, values, read_snap, None, false);
+            return self.bind_prepared_in_session_snap(
+                session,
+                prepared,
+                values,
+                read_snap,
+                (None, crate::sql::txn_overlay::probe_of(txn)),
+                false,
+            );
         }
         let read_snap = Self::begin_snapshot_of(txn)?;
         // 同じ Tx で作った型・SCHEMA を未修飾名の解決に含める読み取り源（`refresh_prepared_in_txn` と同じ選択。
@@ -1116,7 +1137,12 @@ impl EngineCore {
             None
         };
         self.bind_prepared_in_session_snap(
-            session, prepared, values, read_snap, writer_src, refresh,
+            session,
+            prepared,
+            values,
+            read_snap,
+            (writer_src, crate::sql::txn_overlay::probe_of(txn)),
+            refresh,
         )
     }
 
@@ -1167,8 +1193,12 @@ impl EngineCore {
             session,
             sql,
         )?;
-        let mut prepared =
-            self.parse_sql_prepared_with_declared_in_session(session, sql, declared)?;
+        let mut prepared = self.parse_sql_prepared_with_declared_in_session_unscrubbed(
+            session,
+            sql,
+            declared,
+            crate::sql::txn_overlay::probe_of(txn),
+        )?;
         // 束縛ロールの ACL 判定は確定済みカタログを引く（Issue #3551・D7。受け皿は #3533）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         if matches!(prepared.route, PreparedRoute::Plain) {
@@ -1454,7 +1484,12 @@ impl EngineCore {
         prepared: &super::PreparedSql,
         values: &[Option<Vec<u8>>],
         read_snap: Option<&redb::ReadTransaction>,
-        writer_src: Option<super::PathSnap<'_>>,
+        // 名前解決の入力（共有 write txn を読み取り源にするときの `writer_src` と、DDL 済みの Tx の重ね見の
+        // 点照会の窓口。Issue #3633）。
+        (writer_src, overlay_probe): (
+            Option<super::PathSnap<'_>>,
+            Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        ),
         refresh: bool,
     ) -> Result<ParsedSql, SqlSurfaceError> {
         let temp = session.temp_tables();
@@ -1514,7 +1549,7 @@ impl EngineCore {
                         Self::acl_snapshot_for(&prepared.dummy_parsed, read_snap)
                             .map(super::PathSnap::Read)
                     });
-                    self.refresh_prepared_src(session, prepared, path_src)?
+                    self.refresh_prepared_src(session, prepared, path_src, overlay_probe)?
                 } else {
                     None
                 };
@@ -1591,7 +1626,7 @@ impl EngineCore {
                     let ParsedSql::Copy(vc) = &parsed else {
                         return Err(internal());
                     };
-                    let pin = self.copy_pin_for_sql(session, vc.sql(), read_snap)?;
+                    let pin = self.copy_pin_for_sql(session, vc.sql(), read_snap, overlay_probe)?;
                     return Ok(ParsedSql::SessionRouted(Box::new(
                         SessionRoutedSql::persistent_guarded(parsed, temp)
                             .stamped_with_path_for_copy(session)
@@ -1645,13 +1680,14 @@ impl EngineCore {
         session: &SessionState,
         sql: &str,
         read_snap: Option<&redb::ReadTransaction>,
+        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Vec<(usize, crate::sql::lexer::Token)>, SqlSurfaceError> {
         if !(session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()) {
             return Ok(Vec::new());
         }
         let tenant = session.resolution_tenant().ok_or_else(search_path_stale)?;
         let tokens = crate::sql::lexer::tokenize_marked(sql).map_err(|_| search_path_stale())?;
-        self.copy_path_rewrites(tenant, session, &tokens, read_snap)
+        self.copy_path_rewrites(tenant, session, &tokens, read_snap, overlay_probe)
     }
 
     /// Execute 直前に、`COPY` の宛先が Bind 時と同じ関係へ解決されることを確かめる（Issue #3197）。
@@ -1670,7 +1706,13 @@ impl EngineCore {
             return Ok(());
         };
         let snap = Self::describe_snapshot(txn)?;
-        if self.copy_pin_for_sql(session, vc.sql(), snap)? == *pin {
+        if self.copy_pin_for_sql(
+            session,
+            vc.sql(),
+            snap,
+            crate::sql::txn_overlay::probe_of(txn),
+        )? == *pin
+        {
             Ok(())
         } else {
             Err(search_path_stale())
