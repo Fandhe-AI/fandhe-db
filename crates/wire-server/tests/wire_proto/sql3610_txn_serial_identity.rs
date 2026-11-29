@@ -587,34 +587,46 @@ fn extended_without_begin_creates_serial_table_per_sync_cycle() {
 // 拒否の固定・テナント境界・接続断
 // ---------------------------------------------------------------------------
 
-// tracked: #3605
+/// `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（Issue #3605）は、明示 Tx（簡易・拡張クエリ）と暗黙 Tx
+/// （複数文メッセージ）で受理され、既存行へ採番が埋め戻される。ROLLBACK では列も暗黙 SEQUENCE も残らない。
 #[test]
-fn alter_table_add_column_serial_in_tx_is_0a000() {
+fn alter_table_add_column_serial_and_identity_in_tx_are_accepted() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     expect_tag(&mut stream, CREATE_S, "CREATE TABLE", b'I');
+    expect_tag(&mut stream, &ins_s("a-1"), "INSERT 0 1", b'I');
+    expect_tag(&mut stream, &ins_s("a-2"), "INSERT 0 1", b'I');
+
+    // 明示 Tx（簡易クエリ）: 受理して ROLLBACK すると列も SEQUENCE も残らない。
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
-    expect_error(
+    expect_tag(
         &mut stream,
         "ALTER TABLE s ADD COLUMN n SERIAL;",
-        "0A000",
-        b'E',
+        "ALTER TABLE",
+        b'T',
     );
+    assert_eq!(column_of(&mut stream, "s", "n"), vec![1, 2]);
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT n FROM s;", "42703", b'I');
+    expect_error(&mut stream, "DROP SEQUENCE s_n_seq;", "42P01", b'I');
+
+    // 明示 Tx（拡張クエリ）: Parse・Bind・Execute とも受理され、COMMIT で確定する。
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
-    ext_err(
+    ext_ok(
         &mut stream,
-        "ALTER TABLE s ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY;",
-        "0A000",
-        Stage::Parse,
-        b'E',
+        "ALTER TABLE s ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY",
+        &[],
+        "ALTER TABLE",
+        b'T',
     );
-    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
-    // 暗黙 Tx（複数文メッセージ）でも同じ拒否で、何も残らない。
+    expect_tag(&mut stream, &ins_s("a-3"), "INSERT 0 1", b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(column_of(&mut stream, "s", "m"), vec![1, 2, 3]);
+
+    // 暗黙 Tx（複数文メッセージ）: 途中で失敗すると ADD COLUMN も残らない。
     send_simple_query(
         &mut stream,
-        "INSERT INTO s (body) VALUES ('z') USING OPERATION_ID 'alt-1'; \
-         ALTER TABLE s ADD COLUMN n SERIAL",
+        "ALTER TABLE s ADD COLUMN n SERIAL; SELECT no_such_col FROM s",
     );
     let mut sqlstate = None;
     loop {
@@ -628,8 +640,9 @@ fn alter_table_add_column_serial_in_tx_is_0a000() {
             _ => {}
         }
     }
-    assert_eq!(sqlstate.as_deref(), Some("0A000"));
-    assert_eq!(ids_of(&mut stream, "s"), Vec::<i64>::new());
+    assert_eq!(sqlstate.as_deref(), Some("42703"));
+    expect_error(&mut stream, "SELECT n FROM s;", "42703", b'I');
+    expect_error(&mut stream, "DROP SEQUENCE s_n_seq;", "42P01", b'I');
 }
 
 #[test]

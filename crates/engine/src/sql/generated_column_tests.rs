@@ -126,6 +126,8 @@ fn alter_add_column_accepts_generated_column_and_carries_expression() {
     assert!(crate::sql::allowlist::validate_alter_table_tokens(&tokens).is_ok());
 }
 
+// intentional: docs/design/generated-column.md
+// 残る `0A000` はベクトル系の型の生成列（同書。CREATE TABLE と同じ拒否）。
 #[test]
 fn alter_add_column_generated_syntax_stage_rejections() {
     for (sql, expected) in [
@@ -159,7 +161,7 @@ fn alter_add_column_generated_syntax_stage_rejections() {
         ),
         (
             "ALTER TABLE t ADD COLUMN b SERIAL GENERATED ALWAYS AS (a) STORED",
-            "0A000",
+            "42601",
         ),
         (
             "ALTER TABLE t ADD COLUMN b TIMESTAMPTZ GENERATED ALWAYS AS (now()) STORED",
@@ -271,5 +273,81 @@ fn keyword_literal_generated_expressions_are_accepted_and_roundtrip() {
             def.expression,
             "{sql}"
         );
+    }
+}
+
+/// `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（TABLE-24・Issue #3605）は、構文段で基底の整数型・
+/// `NOT NULL`・種別へ展開される（カタログ非参照。暗黙 SEQUENCE の作成と埋め戻しは実行段）。
+#[test]
+fn alter_add_column_serial_and_identity_syntax_stage_expands_the_declaration() {
+    use crate::sql::ddl_column_type::{SerialKind, SqlColumnTypeName};
+    let parse_add = |sql: &str| {
+        let tokens = tokenize(sql).expect("tokenize");
+        match crate::sql::allowlist::validate_alter_table_tokens(&tokens).expect("accepted") {
+            crate::sql::allowlist::ValidatedAlterTable::AddColumn(a) => a,
+            other => panic!("expected AddColumn, got {other:?}"),
+        }
+    };
+    for (sql, kind, ty) in [
+        (
+            "ALTER TABLE t ADD COLUMN n SMALLSERIAL",
+            SerialKind::Small,
+            SqlColumnTypeName::SmallInt,
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN n SERIAL NOT NULL",
+            SerialKind::Int,
+            SqlColumnTypeName::Integer,
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS n BIGSERIAL",
+            SerialKind::Big,
+            SqlColumnTypeName::BigInt,
+        ),
+    ] {
+        let a = parse_add(sql);
+        assert_eq!(a.serial, Some(kind), "{sql}");
+        assert_eq!(a.column_type, ty, "{sql}");
+        assert!(
+            a.not_null && a.default.is_none() && a.identity.is_none(),
+            "{sql}"
+        );
+    }
+    let a = parse_add("ALTER TABLE t ADD COLUMN n BIGINT GENERATED ALWAYS AS IDENTITY (START 5)");
+    assert!(a.serial.is_none() && a.not_null && a.default.is_none());
+    let (kind, options) = a.identity.expect("identity");
+    assert_eq!(kind, crate::catalog::IdentityKind::Always);
+    assert_eq!(options.start, Some(5));
+}
+
+/// 組み合わせ規則は `CREATE TABLE` と同じ SQLSTATE（カタログ非参照のため存在オラクルにならない）。
+// intentional: docs/design/sequence-namespace-and-ledger.md
+// 残る `0A000`（`SERIAL[]`）は PostgreSQL と同じく型として存在しない配列のため拒否する。
+#[test]
+fn alter_add_column_serial_and_identity_combination_rules() {
+    for (sql, expected) in [
+        ("ALTER TABLE t ADD COLUMN n SERIAL DEFAULT 1", "42601"),
+        ("ALTER TABLE t ADD COLUMN n SERIAL DEFAULT NULL", "42601"),
+        ("ALTER TABLE t ADD COLUMN n SERIAL DEFAULT now()", "42601"),
+        ("ALTER TABLE t ADD COLUMN n SERIAL UNIQUE", "42601"),
+        (
+            "ALTER TABLE t ADD COLUMN n INTEGER DEFAULT 1 GENERATED ALWAYS AS IDENTITY",
+            "42601",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN n SERIAL GENERATED ALWAYS AS IDENTITY",
+            "42601",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN n TEXT GENERATED ALWAYS AS IDENTITY",
+            "22023",
+        ),
+        ("ALTER TABLE t ADD COLUMN n SERIAL[]", "0A000"),
+        ("ALTER TABLE t ADD COLUMN id SERIAL", "42601"),
+    ] {
+        let tokens = tokenize(sql).expect("tokenize");
+        let err = crate::sql::allowlist::validate_alter_table_tokens(&tokens)
+            .expect_err(&format!("{sql} must be rejected"));
+        assert_eq!(err.wire_code(), expected, "{sql}");
     }
 }

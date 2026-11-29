@@ -5766,7 +5766,7 @@ struct ColumnConstraints {
     /// になる `DEFAULT NULL` と区別するため）。SERIAL 列への `DEFAULT` 併記の拒否に使う（Issue #1694）。
     default_declared: bool,
     /// 列制約 `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(<SEQUENCE オプション>)]`
-    /// （TABLE-24・Issue #1695）。`CREATE TABLE` だけが受理し、`ALTER TABLE ADD COLUMN` は `0A000`。
+    /// （TABLE-24・Issue #1695）。`CREATE TABLE` と `ALTER TABLE ADD COLUMN`（Issue #3605）が受理する。
     identity: Option<(crate::catalog::IdentityKind, SequenceOptions)>,
     /// 列制約 `GENERATED ALWAYS AS (<式>) STORED`（生成列。TABLE-50・Issue #3327）の式。構文段で
     /// 先読み検査・決定性検査まで済み。`CREATE TABLE` だけが受理し、`ALTER TABLE ADD COLUMN` は
@@ -6876,6 +6876,15 @@ pub struct ValidatedAlterTableAddColumn {
     /// 構文段で拒否済み。`not_null` でも `default` なしで受理する（値は式で決まる）。
     /// **BREAKING CHANGE**: pub フィールド追加。
     pub generated: Option<Expr>,
+    /// SERIAL 系の列宣言だった場合の種別（TABLE-24・Issue #3605）。`column_type` は基底の整数型へ展開済みで、
+    /// `not_null` は常に `true`、`default` は `None`。`Some` のとき実行段が暗黙 SEQUENCE を作り、既存の
+    /// 全行へ採番を埋め戻す（TABLE-5 の O(1) の fast default は使わない）。`DEFAULT`・生成列・IDENTITY との
+    /// 併記は構文段で拒否済み。**BREAKING CHANGE**: pub フィールド追加。
+    pub serial: Option<crate::sql::ddl_column_type::SerialKind>,
+    /// IDENTITY 列だった場合の種別と SEQUENCE オプション（TABLE-24・Issue #3605）。`serial` と排他。
+    /// オプションの範囲の意味検証（`22023`）は列型の境界が要るため実行段が行う。
+    /// **BREAKING CHANGE**: pub フィールド追加。
+    pub identity: Option<(crate::catalog::IdentityKind, SequenceOptions)>,
 }
 
 /// `ALTER TABLE <table> <アクション>[, <アクション>]*`（2 個以上。TABLE-39 (5) のポインタ、
@@ -16788,16 +16797,26 @@ impl<'a> Parser<'a> {
                     &self.tokens,
                     &mut self.pos,
                 )?;
-                // SERIAL 系は既存行への採番補完（行ごとの nextval）が要るため未対応（fail-closed。
-                // `DEFAULT nextval` の ADD COLUMN と同じ `0A000`。TABLE-24・Issue #1694）。
-                if matches!(
-                    column_type,
-                    crate::sql::ddl_column_type::SqlColumnTypeName::Serial(_)
-                ) {
-                    return Err(SqlSurfaceError::FeatureNotSupported {
-                        detail: "serial is not supported in ALTER TABLE ADD COLUMN".to_string(),
-                    });
-                }
+                // SERIAL 系（TABLE-24・Issue #1694・#3605）は基底の整数型へ展開し、種別を `serial` として運ぶ。
+                // 暗黙 SEQUENCE の作成・既存行への採番の埋め戻しは、カタログを読む実行段が 1 つの write txn で
+                // 行う（ここは構文だけを判定し、存在オラクルにならない）。
+                let (column_type, serial) = match column_type {
+                    crate::sql::ddl_column_type::SqlColumnTypeName::Serial(kind) => (
+                        match kind {
+                            crate::sql::ddl_column_type::SerialKind::Small => {
+                                crate::sql::ddl_column_type::SqlColumnTypeName::SmallInt
+                            }
+                            crate::sql::ddl_column_type::SerialKind::Int => {
+                                crate::sql::ddl_column_type::SqlColumnTypeName::Integer
+                            }
+                            crate::sql::ddl_column_type::SerialKind::Big => {
+                                crate::sql::ddl_column_type::SqlColumnTypeName::BigInt
+                            }
+                        },
+                        Some(kind),
+                    ),
+                    other => (other, None),
+                };
                 // 列制約（Issue #1169）。`UNIQUE` は追加列では受け付けない（`ALTER
                 // TABLE ADD UNIQUE` 形を使う）。`PRIMARY KEY`／`REFERENCES`／`CHECK`
                 // は後続の `expect_end_of_statement` が `42601` で拒否する。
@@ -16807,19 +16826,40 @@ impl<'a> Parser<'a> {
                         "UNIQUE is not supported in ALTER TABLE ADD COLUMN",
                     ));
                 }
-                // IDENTITY 列は既存行への採番補完が要るため未対応（SERIAL と同じ理由。Issue #1695）。
+                // SERIAL 列の `DEFAULT` 併記は `CREATE TABLE` と同じ `42601`（`DEFAULT NULL`・時刻 DEFAULT も
+                // 同じ。fail-closed。Issue #3605）。
+                if serial.is_some() && constraints.default_declared {
+                    return Err(SqlSurfaceError::unsupported(format!(
+                        "multiple default values specified for column {column_name:?}"
+                    )));
+                }
+                // IDENTITY 列（TABLE-24・Issue #1695・#3605）。`DEFAULT` との併記・SERIAL 型との併用は `42601`、
+                // 整数 3 型以外は `22023`（`CREATE TABLE` と同じ判定・SQLSTATE。カタログ非参照）。
                 if constraints.identity.is_some() {
-                    return Err(SqlSurfaceError::FeatureNotSupported {
-                        detail: "identity column is not supported in ALTER TABLE ADD COLUMN"
-                            .to_string(),
-                    });
+                    if constraints.default_declared || serial.is_some() {
+                        return Err(SqlSurfaceError::unsupported(format!(
+                            "both default and identity specified for column {column_name:?}"
+                        )));
+                    }
+                    let integer_type =
+                        match crate::sql::ddl_column_type::to_static_column_type(&column_type) {
+                            Ok(StaticColumnType::Resolved(t)) => {
+                                crate::sql::ddl_column_type::identity_type_bounds(&t).is_some()
+                            }
+                            _ => false,
+                        };
+                    if !integer_type {
+                        return Err(SqlSurfaceError::InvalidParameterValue {
+                            detail: "identity column type must be smallint, integer, or bigint",
+                        });
+                    }
                 }
                 // 生成列（TABLE-50・Issue #3330）。全行の計算（バックフィル）は実行段が行う。ここでは
                 // CREATE TABLE と同じ構文段の組み合わせ規則だけを判定する（カタログ非参照のため存在オラクル
                 // にならない）。`DEFAULT`（`DEFAULT NULL` を含む）との併記は `42601`、ベクトル系の型は `0A000`。
                 // IDENTITY との併記は `GENERATED` 句の重複として `parse_column_constraints` が拒否済み。
                 if constraints.generated.is_some() {
-                    if constraints.default_declared {
+                    if constraints.default_declared || serial.is_some() {
                         return Err(SqlSurfaceError::unsupported(format!(
                             "both default and generation expression specified for column {column_name:?}"
                         )));
@@ -16858,9 +16898,12 @@ impl<'a> Parser<'a> {
                 // ここで同じく拒否される（Issue #1524・fail-closed）。カタログ・行を参照しない構造判定のため、存在オラクル・
                 // 他テナント行の有無の判別手段にならない。
                 // 生成列は値を式で決めるため対象外（TABLE-50・Issue #3330）。
+                // SERIAL・IDENTITY 列も値が採番で決まるため対象外（Issue #3605）。
+                let sequence_backed = serial.is_some() || constraints.identity.is_some();
                 if constraints.not_null
                     && constraints.default.is_none()
                     && constraints.generated.is_none()
+                    && !sequence_backed
                 {
                     return Err(SqlSurfaceError::unsupported(
                         "NOT NULL in ALTER TABLE ADD COLUMN requires a DEFAULT",
@@ -16871,11 +16914,14 @@ impl<'a> Parser<'a> {
                         table_name,
                         column_name,
                         column_type,
-                        not_null: constraints.not_null,
+                        // SERIAL・IDENTITY 列は常に `NOT NULL`（明示は冗長だが受理する）。
+                        not_null: constraints.not_null || sequence_backed,
                         default: constraints.default,
                         collation: constraints.collation,
                         if_not_exists,
                         generated: constraints.generated,
+                        serial,
+                        identity: constraints.identity,
                     },
                 ));
             }
@@ -23433,6 +23479,10 @@ struct ParsedAlterTableAddColumnShape {
     if_not_exists: bool,
     /// 生成列の式（`GENERATED ALWAYS AS (<式>) STORED`。TABLE-50・Issue #3330）。
     generated: Option<Expr>,
+    /// SERIAL 系の列宣言だった場合の種別（TABLE-24・Issue #3605）。`column_type` は基底の整数型へ展開済み。
+    serial: Option<crate::sql::ddl_column_type::SerialKind>,
+    /// IDENTITY 列だった場合の種別と SEQUENCE オプション（TABLE-24・Issue #3605）。
+    identity: Option<(crate::catalog::IdentityKind, SequenceOptions)>,
 }
 
 /// 構文木（[`ValidatedAlterTable`] の元）。カタログ存在確認前の中間結果
@@ -32705,6 +32755,8 @@ fn into_validated_alter_table(
                 collation: shape.collation,
                 if_not_exists: shape.if_not_exists,
                 generated: shape.generated,
+                serial: shape.serial,
+                identity: shape.identity,
             })
         }
         ParsedAlterTableShape::AddUnique {

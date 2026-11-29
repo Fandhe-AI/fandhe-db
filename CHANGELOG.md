@@ -9,6 +9,8 @@
 
 ### Changed
 
+- `ALTER TABLE ... ADD COLUMN` の SERIAL 系（SMALLSERIAL・SERIAL・BIGSERIAL）と IDENTITY 列を受理した（Tx 内・autocommit・複数アクションのすべて。Issue #3605・SQL-80・TABLE-24・TABLE-5 ポインタ。判断は [explicit-transaction.md](docs/design/explicit-transaction.md) の「#3605 の実装記録」節）。暗黙 SEQUENCE の作成・列の追加・既存行への採番の埋め戻し（テナントごとに START から）を 1 つの write txn で行う。
+  BREAKING CHANGE: `sql::allowlist::ValidatedAlterTableAddColumn` に公開フィールド `serial`・`identity` を追加した（構造体リテラルで生成する外部コードは追随が必要）。
 - `MERGE ... RETURNING` と `merge_action()` を実行するようにした（Issue #3356・SQL-79・SQL-53 ポインタ。判断は [sql-merge.md](docs/design/sql-merge.md) の §12）。INSERT・UPDATE は書いた後の値、DELETE は削除前の値を返し、元の列も返せる（BY SOURCE の行では NULL。裸の `*` は元の全列に続けて対象の全列）。コマンドタグは `RETURNING` の有無によらず `MERGE n`。**挙動の変更**: 従来固定文言の `0A000` だった `RETURNING` つきの MERGE が実行される。`merge_action()` を MERGE の `RETURNING` の外で使うと `42601`。該当トリガを持つ表との併用・式の内側の `merge_action()`・台帳記録は `0A000` のまま。
   BREAKING CHANGE: 公開 enum `sql::returning::DmlCommand`（`#[non_exhaustive]` ではない）に variant `Merge` を追加した（網羅 `match` の下流はコンパイルできなくなる。移行は腕の追加。タグは `MERGE <n>`）。
 - `MERGE` を、対象がビュー・対象表に文トリガ・対象表に利用者ポリシー（RLS）の形でも実行するようにした（Issue #3355・SQL-79・TABLE-43・TABLE-45・RLS-13 ポインタ。判断は [sql-merge.md](docs/design/sql-merge.md) の §11）。文トリガは WHEN 句に現れた操作の種類ごとに 1 回発火し、利用者ポリシーは SELECT の USING で対象を絞って UPDATE・DELETE の USING・WITH CHECK の違反を `42501` で拒否し、ビュー対象はビュー述語と `WITH CHECK OPTION`（`44000`）に従う。**挙動の変更**: 従来これらの形は固定文言の `0A000` だった。INSTEAD OF トリガを持つビューは対応せず `0A000` のまま。公開 API の変更なし。
