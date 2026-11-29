@@ -523,6 +523,9 @@ impl CorePlHost<'_, '_> {
                 self.ctx.tenant_id(),
                 Some(&resolver),
                 None,
+                // 発火元の共有 write txn への点照会（外側の文が DDL 済みの Tx の重ね見を張っている場合の名前解決用。
+                // Issue #3633）。
+                Some(handle),
             )?
         };
         let writes = self.gate_parsed(&parsed)?;

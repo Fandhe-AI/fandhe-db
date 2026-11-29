@@ -70,6 +70,8 @@ pub(crate) mod materialized;
 // SEQUENCE のカタログ（TABLE-24・Issue #1688）。relation 名前空間を表・ビュー・索引・matview と
 // 共有するため、`index_name_exists_in_txn` を呼ぶ DDL は `sequence::sequence_exists_in_txn` も併記する。
 #[cfg(test)]
+mod drop_interrupt_tests;
+#[cfg(test)]
 mod generated_column_catalog_tests;
 pub(crate) mod legacy_id_migration;
 #[cfg(test)]
@@ -2530,7 +2532,35 @@ pub(crate) fn materialized_view_exists_in_txn(
 /// HNSW 宣言の消滅を取りこぼさないようにするため）。
 fn retain_index_defs_in_txn(
     write_txn: &redb::WriteTransaction,
+    keep: impl FnMut(&IndexDef) -> bool,
+) -> Result<()> {
+    retain_index_defs_with(write_txn, keep, None)
+}
+
+/// [`retain_index_defs_with`] の確認点の名前の組（走査・削除・GIN の物理表の削除）。
+/// `DROP COLUMN` 専用（Issue #3647）。
+#[derive(Clone, Copy)]
+struct RetainSites {
+    scan: &'static str,
+    remove: &'static str,
+    gin: &'static str,
+}
+
+/// `DROP COLUMN` が列を含む索引宣言を消すときの確認点（Issue #3647）。
+const DROP_COLUMN_RETAIN_SITES: RetainSites = RetainSites {
+    scan: "index_defs_retain_scan",
+    remove: "index_defs_retain_remove",
+    gin: "index_defs_retain_gin",
+};
+
+/// [`retain_index_defs_in_txn`] の本体。`sites` が `Some` なら 3 つのループで間引き付きの確認点により
+/// 文の期限・切断検出を確認し、中断なら commit 前の `CatalogError::Interrupted` を返す（呼び出し側が txn を
+/// 破棄する。Issue #3647。`DROP COLUMN` が使う）。`DROP TABLE`・`DROP SCHEMA`・matview の削除は、本体の途中で
+/// DDL 印（`note_ddl`）を足すため `None` で従来どおり中断しない（中断した文に印が残るのを避ける）。
+fn retain_index_defs_with(
+    write_txn: &redb::WriteTransaction,
     mut keep: impl FnMut(&IndexDef) -> bool,
+    sites: Option<RetainSites>,
 ) -> Result<()> {
     let removed = {
         let mut index_table = match write_txn.open_table_logged(INDEX_CATALOG_TABLE) {
@@ -2546,6 +2576,9 @@ fn retain_index_defs_in_txn(
                     "index catalog exceeds {MAX_INDEX_COUNT} entries"
                 )));
             }
+            if let Some(sites) = sites {
+                crate::interrupt::check_reason_at(sites.scan).map_err(CatalogError::Interrupted)?;
+            }
             let (key, value) = entry?;
             let name = key.value().to_string();
             let def = decode_index_def(&name, value.value())?;
@@ -2557,11 +2590,18 @@ fn retain_index_defs_in_txn(
             }
         }
         for name in &to_remove {
+            if let Some(sites) = sites {
+                crate::interrupt::check_reason_at(sites.remove)
+                    .map_err(CatalogError::Interrupted)?;
+            }
             index_table.remove(name.as_str())?;
         }
         // GIN の物理テーブルは索引カタログのハンドルを閉じてから消す（Issue #2206）。
         drop(index_table);
         for def in &removed_gin {
+            if let Some(sites) = sites {
+                crate::interrupt::check_reason_at(sites.gin).map_err(CatalogError::Interrupted)?;
+            }
             delete_gin_index_table_in_txn(write_txn, def)?;
         }
         !to_remove.is_empty()
@@ -3278,13 +3318,19 @@ fn delete_indexes_referencing_column_in_txn(
     column_name: &str,
 ) -> Result<()> {
     let mut removed_unique_expression_index = false;
-    retain_index_defs_in_txn(write_txn, |def| {
-        let keep = def.table != table_name || !def.referenced_columns().any(|c| c == column_name);
-        if !keep && def.unique && (def.has_expressions() || def.has_predicate()) {
-            removed_unique_expression_index = true;
-        }
-        keep
-    })?;
+    // `DROP COLUMN` 専用のため、索引カタログの走査・削除に確認点を置く（Issue #3647）。
+    retain_index_defs_with(
+        write_txn,
+        |def| {
+            let keep =
+                def.table != table_name || !def.referenced_columns().any(|c| c == column_name);
+            if !keep && def.unique && (def.has_expressions() || def.has_predicate()) {
+                removed_unique_expression_index = true;
+            }
+            keep
+        },
+        Some(DROP_COLUMN_RETAIN_SITES),
+    )?;
     // 一意の式索引（Issue #1651）を消したときは、その正引きエントリを持つ永続一意索引も失効させる
     // （カタログの宣言が消えた時点で強制は外れる。残りのキーは次回の書き込みで再構築される）。
     // 索引カタログのハンドルを `retain_index_defs_in_txn` が閉じた後に呼ぶ。
@@ -14822,7 +14868,7 @@ impl Storage {
         if columns.is_empty() {
             return Ok(Vec::new());
         }
-        sequence::drop_owned_sequences_in_txn(write_txn, keep_sequence_ids, |owner| {
+        sequence::drop_owned_sequences_interruptible_in_txn(write_txn, keep_sequence_ids, |owner| {
             owner.table == table_name && columns.contains(&owner.column)
         })
     }
@@ -14899,7 +14945,7 @@ impl Storage {
                 write_txn,
                 table_name,
                 column_name,
-                false,
+                true,
             )? {
                 return Err(CatalogError::DependentObjectsStillExist(
                     column_name.to_string(),
@@ -14907,12 +14953,8 @@ impl Storage {
             }
             // ポリシーの式が参照する列も同様に削除できない（RLS-13・Issue #2274。ポリシー名・テナントを
             // 応答に含めない。CASCADE による連鎖削除は未対応）。
-            if policy::policies_referencing_column_in_txn(
-                write_txn,
-                table_name,
-                column_name,
-                false,
-            )? {
+            if policy::policies_referencing_column_in_txn(write_txn, table_name, column_name, true)?
+            {
                 return Err(CatalogError::DependentObjectsStillExist(
                     column_name.to_string(),
                 ));
@@ -15018,7 +15060,8 @@ impl Storage {
         // 削除する（[`delete_indexes_referencing_column_in_txn`] 参照）。
         delete_indexes_referencing_column_in_txn(write_txn, table_name, column_name)?;
         // 列の権限（ACL。全テナント分。SQL-40・Issue #1961）。同名列の再追加へ旧付与を引き継がせない。
-        privilege::remove_column_acl_in_txn(write_txn, table_name, column_name)?;
+        // `DROP COLUMN` 専用の入口のため、全テナント分の走査・削除は中断を確認する（Issue #3647）。
+        privilege::remove_column_acl_interruptible_in_txn(write_txn, table_name, column_name)?;
         if !drop_owned_sequences {
             return Ok(Vec::new());
         }
@@ -15026,7 +15069,7 @@ impl Storage {
         // と同じ。所有者が宙に浮く状態を作らない）。他の列の `DEFAULT nextval` が参照していれば
         // `DependentObjectsStillExist`。削除した内部 ID は呼び出し側へ返し、commit 成功後に
         // メモリ上の現在値を `SequenceAllocator::evict` で捨てさせる（カーソル枯渇の防止）。
-        sequence::drop_owned_sequences_in_txn(write_txn, &[], |owner| {
+        sequence::drop_owned_sequences_interruptible_in_txn(write_txn, &[], |owner| {
             owner.table == table_name && owner.column == column_name
         })
     }
@@ -19627,6 +19670,97 @@ pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::R
     Ok((keys, sequences))
 }
 
+/// 1 つの関係キーが write txn の非表の関係として在るか（[`non_table_relation_presence_in`] の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NonTablePresence {
+    /// ビューまたは matview として在る。
+    pub(crate) view: bool,
+    /// SEQUENCE として在る。
+    pub(crate) sequence: bool,
+}
+
+/// 関係キー `key`（裸の名前または内部キー `#<schema_id>.<name>`）だけを読み取り源へ点照会し、ビュー・matview・
+/// SEQUENCE としての有無を返す（Issue #3633）。[`non_table_relation_keys_split_in`] の全走査と同じ集合判定を、
+/// 解決器が実際に渡したキー 1 件ぶんの `get` だけで行う。DDL 済みの Tx の名前解決（`sql::txn_overlay`）が使い、
+/// 照会の都度に中断確認（`57014`）を入れるため応答性は走査と同じ。キーは呼び出し元（`(tenant, 名前)` に束縛した
+/// 解決器）が組み立てたものだけを受け取り、本関数は推測も列挙もしない。
+#[cfg(test)]
+pub(crate) fn non_table_relation_presence_in(
+    write_txn: &redb::WriteTransaction,
+    key: &str,
+) -> Result<NonTablePresence> {
+    let tables = internal_tables_in(write_txn)?;
+    non_table_relation_presence_with(write_txn, tables, key)
+}
+
+/// write txn に内部表（ビュー・matview・SEQUENCE）が作成済みか（[`internal_tables_in`] の結果）。
+/// 1 回の名前解決の呼び出しの中でだけ共有する（Tx・セッションへ持ち上げない。同じ Tx の DDL で答えが変わる）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InternalTables {
+    has_views: bool,
+    has_matviews: bool,
+    has_sequences: bool,
+}
+
+/// 内部表の存在確認を `list_tables` の 1 回の走査で行う（Issue #3633 のレビュー指摘。`ReadSource::open_table` は
+/// 表ごとに走査するため、点照会ごとに最大 3 回の全件探索になる。呼び出し側が名前解決の呼び出しごとに 1 回だけ呼ぶ）。
+pub(crate) fn internal_tables_in(write_txn: &redb::WriteTransaction) -> Result<InternalTables> {
+    use redb::TableHandle;
+    let mut t = InternalTables {
+        has_views: false,
+        has_matviews: false,
+        has_sequences: false,
+    };
+    crate::storage::table_listing::count_write_txn_list_tables();
+    for handle in write_txn.list_tables()? {
+        let name = handle.name();
+        t.has_views |= name == VIEWS_TABLE.name();
+        t.has_matviews |= name == materialized::MATERIALIZED_VIEWS_TABLE.name();
+        t.has_sequences |= name == sequence::SEQUENCES_TABLE.name();
+        if t.has_views && t.has_matviews && t.has_sequences {
+            break;
+        }
+    }
+    Ok(t)
+}
+
+/// [`non_table_relation_presence_in`] の、存在確認済みの内部表（`tables`）への `get` だけを行う版（一覧を走査しない）。
+pub(crate) fn non_table_relation_presence_with(
+    write_txn: &redb::WriteTransaction,
+    tables: InternalTables,
+    key: &str,
+) -> Result<NonTablePresence> {
+    use redb::ReadableTable;
+    crate::interrupt::check_reason_at("overlay_probe").map_err(CatalogError::Interrupted)?;
+    let InternalTables {
+        has_views,
+        has_matviews,
+        has_sequences,
+    } = tables;
+    // 存在確認済みの表だけを、変更系を公開しない読み取り専用ハンドルで開く（欠落表を作らない）。
+    let mut view = false;
+    if has_views {
+        let t = crate::storage::read_source::open_existing_table_read_only(write_txn, VIEWS_TABLE)?;
+        view = t.get(key)?.is_some();
+    }
+    if !view && has_matviews {
+        let t = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            materialized::MATERIALIZED_VIEWS_TABLE,
+        )?;
+        view = t.get(key)?.is_some();
+    }
+    let mut sequence = false;
+    if has_sequences {
+        let t = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            sequence::SEQUENCES_TABLE,
+        )?;
+        sequence = t.get(sequence::sequence_key(key))?.is_some();
+    }
+    Ok(NonTablePresence { view, sequence })
+}
+
 /// `key` が表として登録済みかを読み取り源で判定する（ビュー・matview・SEQUENCE は見ない。Issue #3546。
 /// 同じ Tx のビュー・SEQUENCE の削除を write txn の走査結果で判定する経路が、確定済みカタログの表だけを引くために使う）。
 pub(crate) fn table_exists_in_source<R: crate::storage::read_source::ReadSource>(
@@ -19761,14 +19895,15 @@ pub(crate) fn catalog_has_key(read_txn: &redb::ReadTransaction, key: &str) -> Re
 fn list_tables_in_txn(
     read_txn: &impl crate::storage::read_source::ReadSource,
 ) -> Result<Vec<String>> {
-    list_tables_with(read_txn, false)
+    list_tables_with(read_txn, None)
 }
 
-/// [`list_tables_in_txn`] の本体。`interruptible` が真ならカタログの走査中に間引き付きで文の期限・切断検出を
-/// 確認する（Issue #3552。SET SCHEMA の依存確認用。他の呼び出し元は偽で従来どおり中断しない）。
+/// [`list_tables_in_txn`] の本体。`site` が `Some` ならカタログの走査中にその名前の確認点（間引き付き）で
+/// 文の期限・切断検出を確認する（Issue #3552 の SET SCHEMA、Issue #3647 の `DROP SEQUENCE` の依存確認用。
+/// 確認点の名前は入口ごとに分け、試験でどの走査かを識別する。他の呼び出し元は `None` で従来どおり中断しない）。
 fn list_tables_with(
     read_txn: &impl crate::storage::read_source::ReadSource,
-    interruptible: bool,
+    site: Option<&'static str>,
 ) -> Result<Vec<String>> {
     // カタログ全体の列挙は参照先を確定できない読み取り（読み取り集合ではワイルドカード。Issue #2404）。
     crate::sql::read_set::record_wildcard();
@@ -19779,9 +19914,8 @@ fn list_tables_with(
     };
     let mut names = Vec::new();
     for entry in table.iter()? {
-        if interruptible {
-            crate::interrupt::check_reason_at("catalog_scan_28")
-                .map_err(CatalogError::Interrupted)?;
+        if let Some(site) = site {
+            crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
         }
         let (key, _value) = entry?;
         if names.len() >= MAX_LIST_TABLES {

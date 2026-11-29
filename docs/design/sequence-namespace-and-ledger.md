@@ -514,3 +514,10 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 - **既存列の IDENTITY の追加・変更・削除**（`ALTER COLUMN ... ADD／SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`・
   型変更）は `0A000`。設計上の対象外とし、受け皿の Issue は置かない（要否はオーナー判断）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
 - **既知の差**: `DROP COLUMN m, ADD COLUMN m SERIAL` の新しい暗黙 SEQUENCE の名前は `t_m_seq1`（PostgreSQL は `t_m_seq`）。
+
+## Issue #3647 実装記録（DROP SEQUENCE の中断確認）
+
+- `DROP SEQUENCE`（自動コミット `Storage::drop_sequence`・Tx 内 `execute_drop_sequence_in_txn`）は、本体 `drop_sequence_checked_in_txn` を呼ぶ。依存確認（所有者の走査・表の一覧・表ごとの DEFAULT 参照）・全テナント分の状態行・ACL の走査で、間引き付きの確認点が文の期限・切断を確認する。最後の書き込みの後に `drop_sequence_final`（即時）を 1 回だけ置く。
+- 状態行の削除は、中断する版だけ `retain` の代わりに上限つき（256 件）のバッチ収集とカーソルで行う（`retain` の closure の中から中断できないため）。
+- `DROP SCHEMA CASCADE`・`ALTER SEQUENCE RENAME`・`DROP TABLE` の所有 SEQUENCE の削除は、従来の中断しない版のまま（新しい確認点を通らない）。
+- 中断は `CatalogError::Interrupted` で、`map_sequence_error` が `57014` へ写す（Tx の持続時間超過は Tx 側の写像で `54000`）。

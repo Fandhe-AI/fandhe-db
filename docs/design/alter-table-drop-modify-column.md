@@ -396,3 +396,7 @@ Issue #1636 の暫定ゲート（依存を持つ列を一律 `0A000`）を外し
 ### 生成列の依存と CASCADE（Issue #3331）
 
 - 生成列の式が参照する列の `DROP COLUMN` は `2BP01`。`CASCADE` は依存する生成列を連鎖削除する（それ以外の依存は `2BP01`）。参照列の `ALTER COLUMN TYPE` は `0A000`。詳細は [generated-column.md](generated-column.md) の「Issue #3331 で確定した事項」。
+
+## Issue #3647: DROP COLUMN の中断確認
+
+`DROP COLUMN` の本体は、列参照のガード（トリガ・ポリシー）・索引宣言の走査と削除・列 ACL の掃除・所有 SEQUENCE の削除（依存確認・状態行・ACL）に、間引き付きの確認点を持つ。最終確認は従来どおり入口の `ddl_final` で、中断した文は何も残さない（SQL-80・TABLE-19 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md)）。

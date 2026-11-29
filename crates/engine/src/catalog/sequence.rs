@@ -42,7 +42,7 @@ use crate::storage::read_source::ReadSource;
 
 use super::namespace::RelationKey;
 use super::{
-    get_table_schema_in_txn, get_table_schema_in_txn_impl, list_tables_in_txn, validate_identifier,
+    get_table_schema_in_txn, get_table_schema_in_txn_impl, validate_identifier,
     validate_relation_key, CatalogError, ColumnDefault, Result, Storage, TableSchema,
     MAX_LIST_TABLES,
 };
@@ -867,11 +867,28 @@ fn column_default_references_sequence(default: &ColumnDefault, name: &str) -> bo
 }
 
 /// SEQUENCE `name` を DEFAULT に使う列が 1 つでもあるか（2BP01 判定）。表数は
-/// [`MAX_LIST_TABLES`] で打ち切られる（`list_tables_in_txn` の上限）。
+/// [`MAX_LIST_TABLES`] で打ち切られる（`list_tables_in_txn` の上限）。確認点は置かない
+/// （`ALTER SEQUENCE RENAME` の本体が呼ぶ。中断する版は [`sequence_has_dependents_with`]）。
 fn sequence_has_dependents_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
+    sequence_has_dependents_with(write_txn, name, false)
+}
+
+/// [`sequence_has_dependents_in_txn`] の本体。`interruptible` が真なら、所有者の走査・表の一覧・表ごとの
+/// スキーマ復号の各ループで間引き付きの確認点（`seq_dependents_*`）が文の期限・切断検出を確認し、中断なら
+/// commit 前の `CatalogError::Interrupted` を返す（Issue #3647。依存の数に比例するため。`DROP SEQUENCE`・
+/// `DROP COLUMN` の所有 SEQUENCE の削除が使う）。他の入口は偽で従来どおり中断しない。
+fn sequence_has_dependents_with(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
+) -> Result<bool> {
     // 移行済み表（MigratedId）の疑似列 `id` は列 DEFAULT を持たず所有者だけで結ばれるため、
     // 所有者がその疑似列を指す SEQUENCE も依存ありとして扱う（単独 DROP・RENAME を拒否。#1698）。
-    let owned = owned_sequence_entries_in_txn(write_txn, &|o| o.column == "id")?;
+    let owned = owned_sequence_entries_with(
+        write_txn,
+        &|o| o.column == "id",
+        interruptible.then_some("seq_dependents_owned"),
+    )?;
     for (seq_name, _, owner) in owned {
         if seq_name != name {
             continue;
@@ -883,7 +900,13 @@ fn sequence_has_dependents_in_txn(write_txn: &redb::WriteTransaction, name: &str
             }
         }
     }
-    for table_name in list_tables_in_txn(write_txn)? {
+    let tables =
+        super::list_tables_with(write_txn, interruptible.then_some("seq_dependents_list"))?;
+    for table_name in tables {
+        if interruptible {
+            crate::interrupt::check_reason_at("seq_dependents_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
         // 依存走査はカタログ情報だけを見る。複数アクション `ALTER TABLE` の中間状態（DROP COLUMN
         // 直後で生存列 0 本）の表も読めるよう `require_live = false` で復号する（Issue #1694）。
         let schema = get_table_schema_in_txn_impl(write_txn, &table_name, false)?;
@@ -900,16 +923,78 @@ fn sequence_has_dependents_in_txn(write_txn: &redb::WriteTransaction, name: &str
 
 /// `(tenant_id, sequence_id)` の状態行から `sequence_id` が一致する行を全テナント分削除する。
 /// `retain` で走査削除しキーを無制限に集めない。状態表が未作成なら何もしない（表を作らない）。
+/// 確認点は置かない（`ALTER SEQUENCE RESTART`・`DROP SCHEMA CASCADE` が呼ぶ。中断する版は
+/// [`delete_sequence_state_with`]）。
 fn delete_sequence_state_in_txn(write_txn: &redb::WriteTransaction, id: u64) -> Result<()> {
+    delete_sequence_state_with(write_txn, id, false)
+}
+
+/// 状態行の削除のバッチ上限（収集するキーの件数。無制限に集めない）。
+const STATE_SWEEP_BATCH: usize = 256;
+
+/// [`delete_sequence_state_in_txn`] の本体。`interruptible` が真なら、`retain`（closure の中から中断できない）
+/// の代わりに上限つきのバッチで一致するキーを集めて消すことをカーソルで繰り返し、集める段
+/// （`sequence_state_sweep_1`）と消す段（`sequence_state_sweep_2`）で間引き付きの確認点が文の期限・切断検出を
+/// 確認する（Issue #3647。全テナント分の状態行に比例するため。`DROP SEQUENCE`・`DROP COLUMN` が使う）。
+/// 中断は commit 前の `CatalogError::Interrupted` で、呼び出し側が txn を破棄する。
+fn delete_sequence_state_with(
+    write_txn: &redb::WriteTransaction,
+    id: u64,
+    interruptible: bool,
+) -> Result<()> {
     match ReadSource::open_table(write_txn, SEQUENCE_STATE_TABLE) {
         // 存在確認のハンドルは書き込みオープンの前に解放する（`TableAlreadyOpen` 回避）。
         Ok(t) => drop(t),
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    let mut t = write_txn.open_table_logged(SEQUENCE_STATE_TABLE)?;
-    t.retain(|(_, sid), _| sid != id)?;
-    Ok(())
+    if !interruptible {
+        let mut t = write_txn.open_table_logged(SEQUENCE_STATE_TABLE)?;
+        t.retain(|(_, sid), _| sid != id)?;
+        return Ok(());
+    }
+    let mut cursor: Option<(String, u64)> = None;
+    loop {
+        let mut batch: Vec<(String, u64)> = Vec::new();
+        {
+            let t = ReadSource::open_table(write_txn, SEQUENCE_STATE_TABLE)?;
+            let iter = match &cursor {
+                Some((tenant, sid)) => t.range::<(&str, u64)>((
+                    std::ops::Bound::Excluded((tenant.as_str(), *sid)),
+                    std::ops::Bound::Unbounded,
+                ))?,
+                None => t.iter()?,
+            };
+            for entry in iter {
+                crate::interrupt::check_reason_at("sequence_state_sweep_1")
+                    .map_err(CatalogError::Interrupted)?;
+                let (k, _) = entry?;
+                let (tenant, sid) = k.value();
+                if sid == id {
+                    batch.push((tenant.to_string(), sid));
+                    if batch.len() >= STATE_SWEEP_BATCH {
+                        break;
+                    }
+                }
+            }
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let full = batch.len() >= STATE_SWEEP_BATCH;
+        {
+            let mut t = write_txn.open_table_logged(SEQUENCE_STATE_TABLE)?;
+            for (tenant, sid) in &batch {
+                crate::interrupt::check_reason_at("sequence_state_sweep_2")
+                    .map_err(CatalogError::Interrupted)?;
+                t.remove((tenant.as_str(), *sid))?;
+            }
+        }
+        if !full {
+            return Ok(());
+        }
+        cursor = batch.pop();
+    }
 }
 
 /// 定義 blob を write txn 内で取得する。無ければ他種別の relation か不在かで
@@ -1649,19 +1734,48 @@ pub(crate) fn rename_sequence_in_txn(
 /// `DROP SCHEMA ... CASCADE`〔TABLE-27・Issue #1717〕が共有する本体）。無ければ `TableNotFound`、
 /// `DEFAULT nextval` で参照する列が残っていれば `DependentObjectsStillExist`。戻り値の内部 ID は、
 /// commit 成功後にメモリ上の現在値を [`SequenceAllocator::evict`] で捨てるために呼び出し側が使う。
+/// 確認点は置かない（`DROP SCHEMA CASCADE` は本体の後にも書き込みを続けるため。単独の `DROP SEQUENCE` は
+/// [`drop_sequence_checked_in_txn`]）。
 pub(crate) fn drop_sequence_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<u64> {
+    drop_sequence_with(write_txn, name, false)
+}
+
+/// 単独の `DROP SEQUENCE` の本体（[`Storage::drop_sequence`] と Tx 内の `sql::ddl::execute_drop_sequence_in_txn`
+/// が呼ぶ入口。Issue #3647）。依存確認・状態行・ACL の走査で間引き付きの確認点により文の期限・切断検出を確認し、
+/// 最後の書き込み（ACL の削除）の後に間引きなしの最終確認（`drop_sequence_final`）を 1 回だけ置く。
+/// 中断は commit 前の `CatalogError::Interrupted`（自動コミットは副作用なし・Tx は Failed）。
+/// 最終確認を共有本体の中に置かない理由は、`DROP SCHEMA CASCADE` が本体の後にも書き込みを続けるため。
+pub(crate) fn drop_sequence_checked_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<u64> {
+    let id = drop_sequence_with(write_txn, name, true)?;
+    crate::interrupt::check_now_at("drop_sequence_final").map_err(CatalogError::Interrupted)?;
+    Ok(id)
+}
+
+/// [`drop_sequence_in_txn`] の本体。`interruptible` の意味は [`drop_sequence_checked_in_txn`] を参照。
+fn drop_sequence_with(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
+) -> Result<u64> {
     let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
     let id = decode_sequence_def(&bytes)?.id;
-    if sequence_has_dependents_in_txn(write_txn, name)? {
+    if sequence_has_dependents_with(write_txn, name, interruptible)? {
         return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
     }
     {
         let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
         table.remove(sequence_key(name))?;
     }
-    delete_sequence_state_in_txn(write_txn, id)?;
+    delete_sequence_state_with(write_txn, id, interruptible)?;
     // 定義と同じ txn で全テナント分の ACL 行も消す（Issue #2235。残った行は `DROP ROLE` を永久に拒否する）。
-    super::privilege::remove_sequence_acl_in_txn(write_txn, id)?;
+    if interruptible {
+        super::privilege::remove_sequence_acl_interruptible_in_txn(write_txn, id)?;
+    } else {
+        super::privilege::remove_sequence_acl_in_txn(write_txn, id)?;
+    }
     Ok(id)
 }
 
@@ -1672,42 +1786,73 @@ pub(crate) fn drop_sequence_in_txn(write_txn: &redb::WriteTransaction, name: &st
 /// [`MAX_SEQUENCES`] 件で打ち切り、定義の復号失敗は `CorruptSchema`。返り値の内部 ID は、commit 成功後に
 /// メモリ上の現在値を [`SequenceAllocator::evict`] で捨てるために呼び出し側へ返す（内部 ID は
 /// 再利用しないので、捨て損ねても別 SEQUENCE の値には化けない）。
+/// 確認点は置かない（`DROP TABLE` はループの中で DDL 印を足すため中断すると印が残る。`DROP COLUMN` は
+/// [`drop_owned_sequences_interruptible_in_txn`]）。
 pub(crate) fn drop_owned_sequences_in_txn(
     write_txn: &redb::WriteTransaction,
     keep_ids: &[u64],
     matches: impl Fn(&SequenceOwner) -> bool,
 ) -> Result<Vec<u64>> {
-    let mut targets = owned_sequence_entries_in_txn(write_txn, &matches)?;
+    drop_owned_sequences_with(write_txn, keep_ids, matches, false)
+}
+
+/// [`drop_owned_sequences_in_txn`] の中断確認つき版（`ALTER TABLE DROP COLUMN` 専用の入口。Issue #3647）。
+/// 対象の列挙・対象ごとの依存確認・削除の各ループで間引き付きの確認点（`drop_seq_owned_*`・`seq_dependents_*`・
+/// `sequence_state_sweep_*`・`acl_sweep_*`）が文の期限・切断検出を確認する。最終確認は呼び出し側の入口
+/// （`ddl_final`）が置く。
+pub(crate) fn drop_owned_sequences_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    keep_ids: &[u64],
+    matches: impl Fn(&SequenceOwner) -> bool,
+) -> Result<Vec<u64>> {
+    drop_owned_sequences_with(write_txn, keep_ids, matches, true)
+}
+
+fn drop_owned_sequences_with(
+    write_txn: &redb::WriteTransaction,
+    keep_ids: &[u64],
+    matches: impl Fn(&SequenceOwner) -> bool,
+    interruptible: bool,
+) -> Result<Vec<u64>> {
+    let mut targets = owned_sequence_entries_with(
+        write_txn,
+        &matches,
+        interruptible.then_some("drop_seq_owned_scan"),
+    )?;
     // 同じ文で作った暗黙 SEQUENCE（Issue #3605）は削除対象から除く。
     targets.retain(|(_, def, _)| !keep_ids.contains(&def.id));
     let mut ids = Vec::with_capacity(targets.len());
     for (name, def, _) in &targets {
-        if sequence_has_dependents_in_txn(write_txn, name)? {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_seq_owned_deps")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        if sequence_has_dependents_with(write_txn, name, interruptible)? {
             return Err(CatalogError::DependentObjectsStillExist(name.clone()));
         }
         ids.push(def.id);
     }
     for (name, def, _) in &targets {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_seq_owned_remove")
+                .map_err(CatalogError::Interrupted)?;
+        }
         {
             let mut table = write_txn.open_table_logged(SEQUENCES_TABLE)?;
             table.remove(sequence_key(name))?;
         }
-        delete_sequence_state_in_txn(write_txn, def.id)?;
-        super::privilege::remove_sequence_acl_in_txn(write_txn, def.id)?;
+        delete_sequence_state_with(write_txn, def.id, interruptible)?;
+        if interruptible {
+            super::privilege::remove_sequence_acl_interruptible_in_txn(write_txn, def.id)?;
+        } else {
+            super::privilege::remove_sequence_acl_in_txn(write_txn, def.id)?;
+        }
     }
     Ok(ids)
 }
 
 /// 所有者が `matches` を満たす SEQUENCE の `(名前, 定義, 所有者)` を列挙する
-/// （[`MAX_SEQUENCES`] 件で打ち切り。読み取りハンドルは返す前に解放する）。
-fn owned_sequence_entries_in_txn<S: ReadSource>(
-    write_txn: &S,
-    matches: &impl Fn(&SequenceOwner) -> bool,
-) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
-    owned_sequence_entries_with(write_txn, matches, None)
-}
-
-/// [`owned_sequence_entries_in_txn`] の本体。`site` が `Some` なら走査ループで、その名前の確認点により文の期限・
+/// （[`MAX_SEQUENCES`] 件で打ち切り。読み取りハンドルは返す前に解放する）。`site` が `Some` なら走査ループで、その名前の確認点により文の期限・
 /// 切断検出を確認し、中断なら `CatalogError::Interrupted`（Issue #3552。改名の所有者追従と SET SCHEMA が使う。
 /// 確認点の名前は呼び出し元ごとに分け、どの入口の走査かを試験で識別できるようにする）。
 fn owned_sequence_entries_with<S: ReadSource>(
@@ -1739,7 +1884,7 @@ fn owned_sequence_entries_with<S: ReadSource>(
 /// [`owned_sequence_entries_lenient`] の戻り値（所有者一致の項目, 破損した relation キー）。
 type LenientOwnedScan = (Vec<(String, SequenceDef, SequenceOwner)>, Vec<String>);
 
-/// [`owned_sequence_entries_in_txn`] の寛容版: 定義がデコードできない SEQUENCE は失敗にせず、
+/// [`owned_sequence_entries_with`] の寛容版: 定義がデコードできない SEQUENCE は失敗にせず、
 /// その relation キーを 2 つ目の戻り値に集めて読み飛ばす（Issue #1699。壊れた無関係な 1 件が
 /// DB 全体の open を失敗させないための、移行ドライバ向け入口）。バックエンド（I/O）エラーは
 /// 従来どおり伝播する。破損項目の所有者は判断できないため、呼び出し側は
@@ -1856,7 +2001,7 @@ pub(crate) fn plan_owned_sequence_moves_in_txn(
     if moves.is_empty() {
         return Ok(moves);
     }
-    for table_name in super::list_tables_with(write_txn, true)? {
+    for table_name in super::list_tables_with(write_txn, Some("catalog_scan_28"))? {
         crate::interrupt::check_reason_at("sequence_move_scan_2")
             .map_err(CatalogError::Interrupted)?;
         if table_name == table_key {
@@ -2001,7 +2146,7 @@ impl Storage {
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        let id = drop_sequence_in_txn(&write_txn, name)?;
+        let id = drop_sequence_checked_in_txn(&write_txn, name)?;
         // commit 成功後にだけメモリ上の現在値を捨てる（内部 ID は再利用しないため、失敗時に
         // 残っても害はなく、成功時に残すと全テナント分が滞留する。設計記録 D3）。
         let allocator = self.sequence_allocator();

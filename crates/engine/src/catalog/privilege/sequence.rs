@@ -39,11 +39,28 @@ pub(crate) fn remove_sequence_acl_in_txn(
     write_txn: &redb::WriteTransaction,
     sequence_id: u64,
 ) -> Result<()> {
+    remove_sequence_acl_with(write_txn, sequence_id, false)
+}
+
+/// [`remove_sequence_acl_in_txn`] の中断確認つき版（Issue #3647）。`DROP SEQUENCE` と `DROP COLUMN` が
+/// 所有 SEQUENCE を消すときに呼び、全テナント分の ACL 走査で `acl_sweep_*` が期限・切断検出を確認する。
+pub(crate) fn remove_sequence_acl_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    sequence_id: u64,
+) -> Result<()> {
+    remove_sequence_acl_with(write_txn, sequence_id, true)
+}
+
+fn remove_sequence_acl_with(
+    write_txn: &redb::WriteTransaction,
+    sequence_id: u64,
+    interruptible: bool,
+) -> Result<()> {
     let key = sequence_id.to_string();
     remove_matching(
         write_txn,
         &|kind, k, _| kind == KIND_SEQUENCE && k == key,
-        false,
+        interruptible,
     )
 }
 

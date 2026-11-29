@@ -4842,6 +4842,8 @@ pub(crate) fn map_sequence_error(e: CatalogError, internal_detail: &str) -> SqlS
             SqlSurfaceError::payload_too_large("too many sequences")
         }
         CatalogError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
+        // 依存・状態行・ACL の走査中の期限切れ・切断（Issue #3647。`57014`。Tx の持続時間超過は呼び出し側が `54000` へ変える）。
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
         },
@@ -5167,7 +5169,7 @@ pub(crate) fn execute_drop_sequence_in_txn(
     write_txn: &redb::WriteTransaction,
     validated: &ValidatedDropSequence,
 ) -> Result<(DropSequenceOutcome, u64), SqlSurfaceError> {
-    let id = crate::catalog::sequence::drop_sequence_in_txn(write_txn, validated.name())
+    let id = crate::catalog::sequence::drop_sequence_checked_in_txn(write_txn, validated.name())
         .map_err(|e| map_sequence_error(e, "DROP SEQUENCE failed"))?;
     Ok((DropSequenceOutcome {}, id))
 }
