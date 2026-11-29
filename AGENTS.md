@@ -102,7 +102,8 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   それが保っている安全条件を記録するだけで、レビューの基準を変えない。この動作や下の条件を変える PR は、
   上の「CI・ワークフローの改変」を含む既存の基準で評価する。
   - 省くのは PR だけ。main への push・`workflow_dispatch` は `detect-changes` が `changed=true` を返し
-    全体を実行する。main の失敗は revert を含めて直ちに是正する
+    全体を実行する。main の失敗は revert を含めて直ちに是正する。`main-red-notify.yml` が監視するのは
+    `CI`（`ci.yml`）だけで、本 workflow の main の失敗は Issue にならない（main の commit の check で確かめる）
   - 差分を判定できないとき（変更ファイル一覧・`changed_files` の取得失敗、取得件数と `changed_files` の
     不一致、3000 件以上）は `changed=true` に倒す。rename は旧パスも照合する。消費側は `!= 'false'` で
     判定する。`detect-changes` 自体が失敗したときは、必須チェックの失敗でマージできない
