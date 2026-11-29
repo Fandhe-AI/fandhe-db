@@ -198,6 +198,9 @@ struct Shape {
         &mut Meter,
     ) -> Result<Probe, ImageError>,
     apply: fn(&WriteTransaction, &TableDelta) -> Result<(), ImageError>,
+    /// `ROLLBACK TO` の復元専用の差分の書き戻し（[`apply`] が使う）。[`Self::apply`] と違い、変更ログの
+    /// capture frame へキーを積まない（根拠は [`restore_table`]）。
+    restore: fn(&WriteTransaction, &TableDelta) -> Result<(), ImageError>,
     /// 稼働中バックアップの書き出し（`storage::snapshot`・RECOVER-13 のポインタ）が使う表の複製。
     /// 型の組の一覧を savepoint と共有し、新しい型の表の登録漏れを両機能で同時に検知する。
     copy: fn(
@@ -506,6 +509,36 @@ fn apply_table<K: Key + 'static, V: Value + 'static>(
     Ok(())
 }
 
+/// `ROLLBACK TO` の復元専用の書き戻し。変更ログの capture frame へキーを積まない。
+///
+/// 呼び出し元は [`apply`]（= `sql::transaction::restore_at`）だけ。差分に入る各キーが基底と異なる理由は
+/// 次のどれかで、いずれも記録は既に足りているため、再適用で積まなくても欠落しない（fail-open にならない）。
+/// 1. savepoint より前に `CapturingTable` 経由で書いた。キーは既に frame に在り、`ROLLBACK TO` でも戻さない。
+/// 2. savepoint より前に表を DROP・rename した。そのイベントは水位より前に在って残り、表は全行で記録される。
+/// 3. Tx 内で作った表（基底に無い）。イベントによらず全行で記録される。
+///
+/// 積むと、表の作り直し（旧表にだけ在るキーが `removes` に入る）で `max_keys` を超えて frame が overflow し、
+/// 上限内の Tx の COMMIT が `CommitFootprintUnrecordable` で拒否され得た（Issue #3644）。
+fn restore_table<K: Key + 'static, V: Value + 'static>(
+    writer: &WriteTransaction,
+    delta: &TableDelta,
+) -> Result<(), ImageError> {
+    // 許可（clippy::disallowed_methods）: 上記のとおり復元専用の書き戻しは記録しない。
+    #[allow(clippy::disallowed_methods)]
+    let mut table = writer
+        .open_table(TableDefinition::<K, V>::new(&delta.name))
+        .map_err(|_| ImageError)?;
+    for k in &delta.removes {
+        table.remove(K::from_bytes(k)).map_err(|_| ImageError)?;
+    }
+    for (k, v) in &delta.upserts {
+        table
+            .insert(K::from_bytes(k), V::from_bytes(v))
+            .map_err(|_| ImageError)?;
+    }
+    Ok(())
+}
+
 /// redb の `Value::from_bytes` が panic しない入力かを、実体化せずに確かめる(信頼しないバイト列用)。
 /// 判定は redb 4.2.0 の符号化(固定長は長さ一致・`&str` は UTF-8・タプルは「最後以外の可変長要素の
 /// varint 長を先頭に並べ、固定長要素は長さを持たない」)に従う。`shapes!` が各型の実装を要求する。
@@ -693,6 +726,7 @@ macro_rules! shapes {
             valid_value: <$v as WireCheck>::valid,
             capture: capture_table::<$k, $v>,
             apply: apply_table::<$k, $v>,
+            restore: restore_table::<$k, $v>,
             copy: super::snapshot::copy_table::<$k, $v>,
             scan: super::integrity::scan_table::<$k, $v>,
             read: read_table::<$k, $v>,
@@ -863,7 +897,7 @@ pub(crate) fn capture(
     Ok(Capture::Image(image))
 }
 
-/// 基底へ復元済みの writer に差分を再適用する（`ROLLBACK TO` の復元専用。表削除はイベントを積まない）。呼び出し側は事前に `restore_savepoint` を
+/// 基底へ復元済みの writer に差分を再適用する（`ROLLBACK TO` の復元専用。表削除はイベントを、行の書き戻しはキーを、変更ログへ積まない）。呼び出し側は事前に `restore_savepoint` を
 /// 済ませ、開いているテーブルのハンドルが無いこと（本関数内で開閉する）を保証する。
 pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(), ImageError> {
     if !image.dropped.is_empty() {
@@ -885,7 +919,7 @@ pub(crate) fn apply(writer: &WriteTransaction, image: &TableImage) -> Result<(),
     }
     for d in &image.deltas {
         let shape = SHAPES.get(d.shape).ok_or(ImageError)?;
-        (shape.apply)(writer, d)?;
+        (shape.restore)(writer, d)?;
     }
     Ok(())
 }
