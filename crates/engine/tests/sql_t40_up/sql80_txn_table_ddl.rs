@@ -3327,32 +3327,6 @@ fn noop_alter_table_does_not_mark_the_transaction_as_having_ddl() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
 }
 
-/// `ADD COLUMN` の SERIAL・IDENTITY は構文段で autocommit と共通に `0A000`（既存行への採番補完が要る）。
-/// Tx 内でも同じで、DDL の印を立てる前に拒否され、後続の文は通る（受け皿は #3533）。
-#[test]
-// tracked: #3533
-fn add_column_serial_and_identity_are_rejected_without_marking_ddl() {
-    let (core, _guard) = new_core("sql80-add-serial");
-    let mut session = ddl_session();
-    core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
-        .expect("create");
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    for sql in [
-        "ALTER TABLE t ADD COLUMN m SERIAL",
-        "ALTER TABLE t ADD COLUMN m BIGSERIAL",
-        "ALTER TABLE t ADD COLUMN m INTEGER GENERATED ALWAYS AS IDENTITY",
-    ] {
-        let mut t2 = core.new_session_transaction();
-        let mut s2 = ddl_session();
-        begin(&core, &mut s2, &mut t2);
-        assert_eq!(tx_code(&core, &mut s2, &mut t2, sql), "0A000", "{sql}");
-        tx_ok(&core, &mut s2, &mut t2, "ROLLBACK");
-    }
-    tx_ok(&core, &mut session, &mut txn, &insert(1, "a"));
-    tx_ok(&core, &mut session, &mut txn, "COMMIT");
-}
-
 /// Tx 内で禁じる分割実行（SQL-32）は、DDL を積んだ後でも `25001` を先に返す（`0A000` より先）。Tx は失敗状態で、
 /// COMMIT しても ROLLBACK 扱いになり、DDL は何も残らない（Issue #3314）。
 #[test]

@@ -1360,6 +1360,151 @@ pub(crate) fn create_table_with_implicit_sequences_in_txn(
     Ok(created)
 }
 
+/// `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY の埋め戻し用採番器（Issue #3605。TABLE-24）。
+/// `column_rewrite::backfill_serial_column_in_txn` が行ストアのキー順 `(tenant, rowid)` に呼ぶ。
+///
+/// 採番はテナントごと（TABLE-24 (2)）に START から振り、順序は行キーの順で決定的（PostgreSQL の物理順に
+/// 相当）。テナントの連続区間が終わるたびに状態行 `(tenant, seq_id)` を 1 回だけ書く（メモリは 1 テナント分）。
+/// [`SequenceAllocator`] のメモリ上のカーソルには触れない（`MAX_CURSORS` を消費せず、ROLLBACK 後に古い
+/// カーソルも残さない。後続の `nextval` は状態行から続く）。
+pub(crate) struct BackfillNumbering {
+    params: SequenceParams,
+    sequence_id: u64,
+    /// 現在の区間のテナント（未着手は `None`）。
+    tenant: Option<String>,
+    cursor: SeqCursor,
+}
+
+impl BackfillNumbering {
+    /// START から数え始める採番器を作る（`sequence_id` は作成直後の暗黙 SEQUENCE の内部 ID）。
+    pub(crate) fn new(sequence_id: u64, params: SequenceParams) -> Self {
+        Self {
+            cursor: SeqCursor {
+                last_value: params.start,
+                is_called: false,
+            },
+            params,
+            sequence_id,
+            tenant: None,
+        }
+    }
+
+    /// `tenant` の次の行へ振る値を返す。区間が変わったら直前の区間の状態行を書いてから START へ戻す。
+    /// NO CYCLE の上限・下限への到達は [`AllocError::LimitReached`]（呼び出し元は commit せず txn を破棄する）。
+    pub(crate) fn next_for(
+        &mut self,
+        write_txn: &redb::WriteTransaction,
+        tenant: &str,
+    ) -> std::result::Result<i64, AllocError> {
+        if self.tenant.as_deref() != Some(tenant) {
+            self.flush(write_txn)?;
+            self.tenant = Some(tenant.to_string());
+            self.cursor = SeqCursor {
+                last_value: self.params.start,
+                is_called: false,
+            };
+        }
+        let value = advance(&self.params, &self.cursor)?;
+        self.cursor = SeqCursor {
+            last_value: value,
+            is_called: true,
+        };
+        Ok(value)
+    }
+
+    /// 最後の区間の状態行を書く（走査の完了後に 1 回呼ぶ）。
+    pub(crate) fn finish(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
+        self.flush(write_txn)
+    }
+
+    fn flush(&mut self, write_txn: &redb::WriteTransaction) -> Result<()> {
+        if let Some(tenant) = self.tenant.take() {
+            write_state_in_txn(write_txn, &tenant, self.sequence_id, &self.cursor)?;
+        }
+        Ok(())
+    }
+}
+
+/// `ALTER TABLE ... ADD COLUMN <col> SERIAL|IDENTITY` の write txn 内本体（Issue #3605。TABLE-24・SQL-80。
+/// begin・世代 bump・commit は呼び出し元）。暗黙 SEQUENCE の作成・列の追加・既存行への採番の埋め戻し・所有者の
+/// 設定を 1 つの write txn で行い、`Err` なら呼び出し元は commit せず txn を破棄する（列・SEQUENCE・状態行・
+/// 世代のいずれも残らない）。`sql::ddl::add_implicit_sequence_column_in_txn` が、型解決・列名重複・IDENTITY の
+/// 意味検証を済ませて呼ぶ。作った SEQUENCE の内部 ID を返す（複数アクションの一括削除から除くため）。
+///
+/// 確認点（間引きなし。書き込みの前に 1 回ずつ。名前は新規）: `add_column_sequence`（先頭）・
+/// `add_column_owner`（所有者の設定前）・`add_column_final`（成功を返す直前。この後に書き込みを足さない）。
+/// 埋め戻しの行ループは `add_column_backfill`（`column_rewrite` 側）。
+/// 表の所有者の既定 ACL は適用しない（暗黙の採番は表の INSERT 権限だけで通り、ACL が効くのは明示の
+/// `nextval('<名前>')` だけ。付けない側は fail-closed。受け皿は `docs/design/sequence-namespace-and-ledger.md`）。
+pub(crate) fn add_column_with_implicit_sequence_in_txn(
+    allocator: &SequenceAllocator,
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    mut column: super::ColumnDef,
+    params: &SequenceParams,
+    identity: Option<super::IdentityKind>,
+    max_columns: usize,
+) -> std::result::Result<u64, super::AlterCheckError> {
+    use super::AlterCheckError;
+    validate_relation_key(table_name)?;
+    super::validate_column(&column)?;
+    if column.default_expr.is_some()
+        || column.fill_value.is_some()
+        || column.generated.is_some()
+        || column.nullable
+    {
+        return Err(CatalogError::Invalid(
+            "sequence-backed column definition is invalid".to_string(),
+        )
+        .into());
+    }
+    crate::interrupt::check_now_reason_at("add_column_sequence")
+        .map_err(CatalogError::Interrupted)?;
+    let seq_name = choose_implicit_sequence_name_in_txn(write_txn, table_name, &column.name, &[])?;
+    let seq_id = create_sequence_in_txn_evicting(Some(allocator), write_txn, &seq_name, params)?;
+    let default = match identity {
+        Some(kind) => ColumnDefault::Identity {
+            sequence: seq_name.clone(),
+            kind,
+        },
+        None => ColumnDefault::Sequence(seq_name.clone()),
+    };
+    // 既存行へは埋め戻しで値を入れるため補完値（fast default）は持たない。`NOT NULL` のまま足せる。
+    column.default_expr = Some(default);
+    let column_name = column.name.clone();
+    let max_columns = max_columns.min(super::MAX_COLUMN_COUNT);
+    let (old_schema, new_schema) =
+        Storage::add_column_to_catalog_in_txn(write_txn, table_name, column, max_columns, true)?;
+    let new_index = new_schema
+        .columns
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| CatalogError::CorruptSchema("empty schema".to_string()))?;
+    let mut numbering = BackfillNumbering::new(seq_id, *params);
+    match crate::column_rewrite::backfill_serial_column_in_txn(
+        write_txn,
+        table_name,
+        &old_schema,
+        &new_schema,
+        new_index,
+        &mut numbering,
+    )? {
+        crate::column_rewrite::ConversionOutcome::Done => {}
+        crate::column_rewrite::ConversionOutcome::Failed(e) => return Err(AlterCheckError::Sql(e)),
+    }
+    crate::interrupt::check_now_reason_at("add_column_owner").map_err(CatalogError::Interrupted)?;
+    set_sequence_owner_in_txn(
+        write_txn,
+        &seq_name,
+        Some(SequenceOwner {
+            table: table_name.to_string(),
+            column: column_name,
+        }),
+    )?;
+    crate::interrupt::check_now_reason_at("add_column_final").map_err(CatalogError::Interrupted)?;
+    Ok(seq_id)
+}
+
 /// PostgreSQL の `makeObjectName` 相当。`<name1>_<name2>_<label>` を識別子長上限に収め、
 /// 収まらない場合は長い方の名前から 1 文字ずつ削る（同じ長さなら `name2` を削る）。識別子は
 /// ASCII（`validate_identifier` 済み）の前提で、境界で切れない不正入力は切らずにそのまま返し、
@@ -1529,9 +1674,12 @@ pub(crate) fn drop_sequence_in_txn(write_txn: &redb::WriteTransaction, name: &st
 /// 再利用しないので、捨て損ねても別 SEQUENCE の値には化けない）。
 pub(crate) fn drop_owned_sequences_in_txn(
     write_txn: &redb::WriteTransaction,
+    keep_ids: &[u64],
     matches: impl Fn(&SequenceOwner) -> bool,
 ) -> Result<Vec<u64>> {
-    let targets = owned_sequence_entries_in_txn(write_txn, &matches)?;
+    let mut targets = owned_sequence_entries_in_txn(write_txn, &matches)?;
+    // 同じ文で作った暗黙 SEQUENCE（Issue #3605）は削除対象から除く。
+    targets.retain(|(_, def, _)| !keep_ids.contains(&def.id));
     let mut ids = Vec::with_capacity(targets.len());
     for (name, def, _) in &targets {
         if sequence_has_dependents_in_txn(write_txn, name)? {
@@ -2232,6 +2380,63 @@ mod tests {
             // txn は破棄されたため、何も確定していない。
             assert!(storage.get_table_schema("t").is_err());
         }
+    }
+
+    /// 埋め戻し用採番器: テナントごとに START から数え、区間の終わりに状態行を書く（メモリのカーソルは作らない）。
+    #[test]
+    fn backfill_numbering_counts_per_tenant_and_persists_state_rows() {
+        let (storage, _g) = tmp_storage("backfill-numbering");
+        let p = SequenceParams {
+            increment: 10,
+            min_value: 1,
+            max_value: i64::MAX,
+            start: 100,
+            cycle: false,
+        };
+        let txn = storage.begin_write_txn().expect("txn");
+        let id = create_sequence_in_txn_evicting(Some(storage.sequence_allocator()), &txn, "s", &p)
+            .expect("create");
+        let mut numbering = BackfillNumbering::new(id, p);
+        let mut got = Vec::new();
+        for tenant in ["a", "a", "a", "b", "b"] {
+            got.push(numbering.next_for(&txn, tenant).expect("next"));
+        }
+        assert_eq!(got, vec![100, 110, 120, 100, 110]);
+        // 区間の終わりの状態行は、次の区間へ移ったとき（a）と `finish`（b）で書かれる。
+        let a = read_state_in_txn(&txn, "a", id).expect("read").expect("a");
+        assert_eq!((a.last_value, a.is_called), (120, true));
+        assert!(read_state_in_txn(&txn, "b", id).expect("read").is_none());
+        numbering.finish(&txn).expect("finish");
+        let b = read_state_in_txn(&txn, "b", id).expect("read").expect("b");
+        assert_eq!((b.last_value, b.is_called), (110, true));
+        assert_eq!(storage.sequence_allocator().cursor_count(), 0);
+    }
+
+    /// NO CYCLE の上限到達は `LimitReached`（CYCLE なら折り返す）。
+    #[test]
+    fn backfill_numbering_stops_at_the_limit_unless_cycling() {
+        let (storage, _g) = tmp_storage("backfill-limit");
+        let txn = storage.begin_write_txn().expect("txn");
+        let mut p = SequenceParams {
+            increment: 1,
+            min_value: 1,
+            max_value: 2,
+            start: 1,
+            cycle: false,
+        };
+        let mut numbering = BackfillNumbering::new(7, p);
+        assert_eq!(numbering.next_for(&txn, "a").expect("1"), 1);
+        assert_eq!(numbering.next_for(&txn, "a").expect("2"), 2);
+        assert!(matches!(
+            numbering.next_for(&txn, "a"),
+            Err(AllocError::LimitReached { ascending: true })
+        ));
+        p.cycle = true;
+        let mut numbering = BackfillNumbering::new(7, p);
+        let got: Vec<i64> = (0..3)
+            .map(|_| numbering.next_for(&txn, "a").expect("next"))
+            .collect();
+        assert_eq!(got, vec![1, 2, 1]);
     }
 
     #[test]

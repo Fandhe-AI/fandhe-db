@@ -19,6 +19,8 @@
 //!
 //! 生成列の追加（`ADD COLUMN ... GENERATED ... STORED`。TABLE-50・Issue #3330）の全行バックフィルは
 //! [`backfill_generated_column_in_txn`]（TABLE-5 の O(1) の fast default は使わず全行を書き直す）。
+//! SERIAL・IDENTITY 列の追加（`ADD COLUMN ... SERIAL`・`... GENERATED ... AS IDENTITY`。TABLE-24・Issue #3605）の
+//! 既存行への採番の埋め戻しは [`backfill_serial_column_in_txn`]。
 //!
 //! 契約（fail-closed）:
 //! - 書き換えるのは対象テーブルの行だけで、行キー `(tenant_id, id)`・tenant・
@@ -368,6 +370,140 @@ pub(crate) fn backfill_generated_column_in_txn(
         }
 
         if !full {
+            return Ok(ConversionOutcome::Done);
+        }
+        resume = Some(last);
+    }
+}
+
+/// SERIAL・IDENTITY 列の追加（`ALTER TABLE ... ADD COLUMN`。TABLE-24・SQL-80・Issue #3605）で、全テナント・
+/// 全可視性の既存行へ採番を埋め戻す（`catalog::sequence::add_column_with_implicit_sequence_in_txn` が、列を
+/// カタログへ足した後に同一 write txn 内で呼ぶ）。TABLE-5 の O(1)（fast default）の例外で、行を書き直す。
+///
+/// 値は行ストアのキー順 `(tenant, rowid)` に `numbering`（テナントごとに START から数える）が振る。
+/// [`backfill_generated_column_in_txn`] と同じく共有資源への DDL のため `PolicyContext` で絞らず、エラーは
+/// 値・テナント・行 id を含まない固定文言にする。NO CYCLE の上限到達は `2200H`、行サイズ超過は `54000`
+/// （いずれも [`ConversionOutcome::Failed`]。呼び出し元は commit せず txn を破棄する）。変更ログに捕捉される
+/// （`open_table_logged`）ため、レプリカ・PITR は採番済みの値をそのまま適用する。行数に上限は置かない
+/// （キーは [`REWRITE_BATCH_KEYS`] 単位で集める）。確認点 `add_column_backfill` が文の期限・Tx の持続時間上限を守る。
+pub(crate) fn backfill_serial_column_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    old_schema: &TableSchema,
+    new_schema: &TableSchema,
+    new_index: usize,
+    numbering: &mut crate::catalog::sequence::BackfillNumbering,
+) -> Result<ConversionOutcome, CatalogError> {
+    use crate::catalog::sequence::AllocError;
+    let row_table_name = user_rows_table_name(table_name);
+    let mut row_table = match write_txn.open_table_logged(user_rows_table_def(&row_table_name)) {
+        Ok(t) => t,
+        // 行ストア未作成（既存行 0 件）。
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(ConversionOutcome::Done),
+        Err(e) => return Err(map_row_table_error(e)),
+    };
+    let column_ty = new_schema
+        .columns
+        .get(new_index)
+        .map(|c| c.ty.clone())
+        .ok_or_else(|| corrupt("column index out of range during column rewrite"))?;
+
+    let mut resume: Option<(String, u64)> = None;
+    loop {
+        let mut keys: Vec<(String, u64)> = Vec::new();
+        keys.try_reserve_exact(REWRITE_BATCH_KEYS)
+            .map_err(|_| corrupt("failed to reserve row rewrite batch"))?;
+        {
+            let start = match &resume {
+                Some((t, id)) => Bound::Excluded((t.as_str(), *id)),
+                None => Bound::Unbounded,
+            };
+            for entry in row_table.range::<(&str, u64)>((start, Bound::Unbounded))? {
+                let (k, _v) = entry?;
+                let (tenant, id) = k.value();
+                keys.push((tenant.to_string(), id));
+                if keys.len() >= REWRITE_BATCH_KEYS {
+                    break;
+                }
+            }
+        }
+        let Some(last) = keys.last().cloned() else {
+            numbering.finish(write_txn)?;
+            return Ok(ConversionOutcome::Done);
+        };
+        let full = keys.len() >= REWRITE_BATCH_KEYS;
+
+        for (tenant, id) in &keys {
+            // 既存行の走査中も文の期限・切断検出を確認する（commit 前の `Err`。副作用ゼロ）。
+            crate::interrupt::check_reason_at("add_column_backfill")
+                .map_err(CatalogError::Interrupted)?;
+            let raw: Vec<u8> = match row_table.get((tenant.as_str(), *id))? {
+                Some(g) => g.value().to_vec(),
+                None => return Err(corrupt("row vanished during column rewrite")),
+            };
+            // 行キーとヘッダのテナントの整合もここで検証される（不整合は破損として固定文言）。
+            let row = decode_row_for_key(
+                tenant,
+                crate::storage::rowid::RowId::from_legacy_id(*id),
+                &raw,
+            )
+            .map_err(|_| corrupt("failed to decode row during column rewrite"))?;
+            let mut values = decode_scalar_columns(old_schema, &row.metadata)
+                .map_err(|_| corrupt("failed to decode row payload during column rewrite"))?;
+            if values.len() != new_index {
+                return Err(corrupt("column index out of range during column rewrite"));
+            }
+            let number = match numbering.next_for(write_txn, tenant) {
+                Ok(n) => n,
+                Err(AllocError::LimitReached { ascending }) => {
+                    return Ok(ConversionOutcome::Failed(
+                        SqlSurfaceError::SequenceGeneratorLimitExceeded { ascending },
+                    ))
+                }
+                Err(AllocError::Catalog(e)) => return Err(e),
+                Err(_) => return Err(corrupt("failed to number existing rows")),
+            };
+            // 列型へ収める。暗黙 SEQUENCE の範囲は列型の範囲内なので通常は失敗しない（多層防御。固定文言）。
+            let out_of_range = || {
+                ConversionOutcome::Failed(SqlSurfaceError::numeric_out_of_range(
+                    "sequence value out of range for the column type",
+                ))
+            };
+            let value = match column_ty {
+                crate::catalog::ColumnType::SmallInt => match i16::try_from(number) {
+                    Ok(v) => Value::Integer(i32::from(v)),
+                    Err(_) => return Ok(out_of_range()),
+                },
+                crate::catalog::ColumnType::Integer => match i32::try_from(number) {
+                    Ok(v) => Value::Integer(v),
+                    Err(_) => return Ok(out_of_range()),
+                },
+                crate::catalog::ColumnType::BigInt => Value::BigInt(number),
+                _ => return Err(corrupt("sequence column is not an integer type")),
+            };
+            values.push(value);
+            let metadata = match encode_scalar_columns(new_schema, &values) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Ok(ConversionOutcome::Failed(
+                        SqlSurfaceError::payload_too_large(
+                            "serial column value exceeds the row size limit",
+                        ),
+                    ))
+                }
+            };
+            let encoded = encode_row(&RowInput {
+                tenant_id: &row.tenant_id,
+                visibility: row.visibility,
+                embedding: &row.embedding,
+                metadata: &metadata,
+            })
+            .map_err(|_| corrupt("failed to encode row during column rewrite"))?;
+            row_table.insert((tenant.as_str(), *id), encoded.as_slice())?;
+        }
+
+        if !full {
+            numbering.finish(write_txn)?;
             return Ok(ConversionOutcome::Done);
         }
         resume = Some(last);

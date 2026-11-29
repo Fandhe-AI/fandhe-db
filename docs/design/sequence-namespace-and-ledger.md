@@ -404,7 +404,7 @@ ROLLBACK した値の再出現はオラクルにしない。`write` は数行ご
 
 | 項目 | 決定 |
 | ---- | ---- |
-| 型名解決 | `TYPE_NAME_TABLE` に 6 行を足し、構文木は `SqlColumnTypeName::Serial(SerialKind)`。列定義だけが展開し、`to_static_column_type`・CAST・`ALTER COLUMN TYPE` は `42704`、`ADD COLUMN` と `SERIAL[]` は `0A000`、一時表は `0A000`（暗黙 SEQUENCE を永続カタログへ作れないため） |
+| 型名解決 | `TYPE_NAME_TABLE` に 6 行を足し、構文木は `SqlColumnTypeName::Serial(SerialKind)`。列定義だけが展開し、`to_static_column_type`・CAST・`ALTER COLUMN TYPE` は `42704`、`SERIAL[]` は `0A000`（`ADD COLUMN` は #3605 で受理）、一時表は `0A000`（暗黙 SEQUENCE を永続カタログへ作れないため） |
 | 暗黙 SEQUENCE の値 | INCREMENT 1・MINVALUE 1・START 1・NO CYCLE。MAXVALUE は列型の上限（`i16`／`i32`／`i64`）なので、枯渇は列に入らない値の `22003` ではなく `2200H` になる。定義 blob の型タグは bigint 固定で、`AS` は未対応のまま（既知の差。要確認） |
 | 名前 | PostgreSQL の `ChooseRelationName` 相当。`<table>_<col>_seq` を 63 バイトへ切り詰め、relation 名前空間（表・ビュー・索引・matview・SEQUENCE）と、同じ文で先に決めた名前を避けて `seq1`・`seq2` と数字を足す。試行は `MAX_SEQUENCES + 1` 回で打ち切り `54000`。書き込み txn の中で決める（`catalog::sequence::choose_implicit_sequence_name_in_txn`。#1698 の `<table>_id_seq` も再利用できる。要確認） |
 | 原子性 | SEQUENCE の挿入・表の作成・所有者の設定・世代の bump を 1 つの write txn で行う（`Storage::create_table_with_implicit_sequences`）。表名の衝突・`IF NOT EXISTS`・後段の失敗では txn を破棄し、孤児 SEQUENCE を残さない。SERIAL 列の無い表は従来の `create_table` のままでバイト列も不変 |
@@ -425,7 +425,7 @@ RENAME の追従と `RESTART IDENTITY`・依存 DEFAULT の `2BP01`・原子性�
 ### 12.3 対象外・申し送り
 
 - IDENTITY（`GENERATED ... AS IDENTITY`・428C9）は #1695 で着地した（§13）。`id` 列の SERIAL・IDENTITY 化は #2197・#1696
-- SQL の `OWNED BY` 句、`ADD COLUMN ... SERIAL`（既存行への採番補完。Tx 内も同じ `0A000` で、受け皿は #3533〔F4・オーナー判断待ち〕）、`AS smallint/integer` の型タグ
+- SQL の `OWNED BY` 句、`AS smallint/integer` の型タグ（`ADD COLUMN ... SERIAL` は #3605 で受理）
 - 修飾名・SCHEMA の追随は #1711・#1717。`pg_get_serial_sequence` と information_schema 相当の表示
 - NoSQL DDL の `serial` 型、DROP TABLE の CASCADE で依存 DEFAULT を連鎖削除すること
 
@@ -444,7 +444,7 @@ ERR-6 の `428C9`）。以下は自動運転下の判断で、人間の確認が
 | 428C9 | ALWAYS 列への明示値・明示 NULL（INSERT・複数行 VALUES・ファイル形・UPSERT の挿入側。NoSQL の insert も同じ束縛を通る）と、UPDATE の SET（リテラル・式・述語形）・`DO UPDATE SET` を拒否する。判定は型の束縛より前（型不正な値も 22P02 より先に 428C9）で、スキーマだけで決まりテナントの状態に依存しない。txn・台帳の前なので SEQUENCE を進めない。BY DEFAULT は明示値を受け付け、明示 NULL は `23502` |
 | COPY（要確認） | PostgreSQL の COPY FROM は IDENTITY 列（ALWAYS を含む）へ入力値をそのまま書く（`OVERRIDING SYSTEM VALUE` 相当）ため、428C9 を出さない。IDENTITY 列を省略した COPY は既存の「COPY は `DEFAULT nextval` を採番しない」に従い `0A000` のまま |
 | 構文段の組み合わせ | IDENTITY と `DEFAULT`（`DEFAULT NULL` を含む。順不同）の併記・IDENTITY 句の二重指定・SERIAL 型との併用は `42601`、整数 3 型以外（配列・ENUM 候補を含む）は `22023`。IDENTITY は暗黙に `NOT NULL`。オプションの `AS`／`CACHE`／`OWNED BY`／`SEQUENCE NAME`／`RESTART` と生成列 `GENERATED ALWAYS AS (<式>) STORED` は `0A000`。生成列の設計は [generated-column.md](generated-column.md)（#3326。実装は #3327〜#3332）。オプション列の解析は `CREATE SEQUENCE` と共有ヘルパー（`parse_sequence_option_list`）にした |
-| 未対応形（fail-closed） | `INSERT ... OVERRIDING {SYSTEM\|USER} VALUE`・`ALTER TABLE ... ADD COLUMN ... IDENTITY`・`ALTER COLUMN ... ADD／SET GENERATED`／`DROP IDENTITY`／`RESTART`／`SET <SEQUENCE オプション>`・IDENTITY 列の `ALTER COLUMN TYPE`（暗黙 SEQUENCE の型変更が要るため。要確認）・一時表・FK の `ON DELETE／UPDATE SET DEFAULT` の対象列は `0A000`。IDENTITY 列の `SET DEFAULT`／`DROP DEFAULT`／`DROP NOT NULL` は `42601`（PostgreSQL と同じ分類。要確認） |
+| 未対応形（fail-closed） | `INSERT ... OVERRIDING {SYSTEM\|USER} VALUE`・`ALTER COLUMN ... ADD／SET GENERATED`／`DROP IDENTITY`／`RESTART`／`SET <SEQUENCE オプション>`・IDENTITY 列の `ALTER COLUMN TYPE`（暗黙 SEQUENCE の型変更が要るため。要確認）・一時表・FK の `ON DELETE／UPDATE SET DEFAULT` の対象列は `0A000`。IDENTITY 列の `SET DEFAULT`／`DROP DEFAULT`／`DROP NOT NULL` は `42601`（PostgreSQL と同じ分類。要確認） |
 | 依存 | `DROP SEQUENCE`（`2BP01`）・`DROP TABLE`／`DROP COLUMN` の連動削除・RENAME の追従・`TRUNCATE ... RESTART IDENTITY` は SERIAL と同じ経路で IDENTITY 列にも効く（`column_default_references_sequence` の網羅 match に腕を足した） |
 | 台帳・ハッシュ | 変更しない。省略列に適用した DEFAULT は内容照合ハッシュの材料から外れる（D2）。golden は不変 |
 | `id` 列 | `id` は予約列名のまま。`id` への IDENTITY は従来どおり `42601`（#1696／#1698） |
@@ -459,7 +459,7 @@ SEQUENCE を進めないこと・UPDATE・`OVERRIDING`・DDL の組み合わせ�
 ### 13.3 対象外・申し送り
 
 - `OVERRIDING SYSTEM／USER VALUE` の実装（内容照合ハッシュへの反映設計が要る）
-- ALTER TABLE の ADD／SET GENERATED・DROP IDENTITY・RESTART・オプション変更・`ADD COLUMN ... IDENTITY`
+- ALTER TABLE の ADD／SET GENERATED・DROP IDENTITY・RESTART・オプション変更（`ADD COLUMN ... IDENTITY` は #3605 で受理）
 - IDENTITY 列の `ALTER COLUMN TYPE`（SEQUENCE の型変更）
 - `INSERT ... VALUES (DEFAULT)` キーワードと INSERT … SELECT（本リポに未実装の機能のため該当なし）
 - UPSERT・COPY・ファイル形 INSERT での省略 IDENTITY 列の採番（既存の `0A000` を継承）。UPSERT は省略列の採番拒否が
@@ -494,3 +494,23 @@ INSERT・NoSQL insert でも受理して所有 SEQUENCE から採番する（[mi
 - COMMIT 前に払い出した値は ROLLBACK で戻さない（PostgreSQL と同じ）。SEQUENCE ごと消えるため、作り直すと START から始まる
 - crash の契約（TABLE-24 (4)）・operation_id 台帳は変えない（`make crash-test-sequence`）
 - 設計記録: `explicit-transaction.md`「Tx 内の SERIAL・IDENTITY 列」
+
+## Issue #3605 実装記録（`ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY。TABLE-24・TABLE-5・SQL-80 のポインタ）
+
+Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md) の「#3605 の実装記録」節に置く。ここでは、採番の規則と、
+拒否を残す形の根拠（`intentional:` 注記の参照先）を記す。
+
+| 項目 | 決定 |
+| ---- | ---- |
+| 埋め戻しの採番 | 既存行はテナントごとに START から、行キー `(tenant, rowid)` の順に振る（PostgreSQL の物理順に相当する決定的な順）。状態行はテナントの区間ごとに 1 回書く。メモリ上のカーソルは作らない（後続の `nextval` は状態行から続く）。`CYCLE` 付きの IDENTITY は折り返す |
+| 暗黙 SEQUENCE の定義 | SERIAL は INCREMENT 1・MINVALUE 1・START 1・NO CYCLE・MAXVALUE は列型の上限（`CREATE TABLE` と同じ値を共有）。IDENTITY は列型の境界つきの意味検証（`22023`）。所有者は（表, 列）で、既定 ACL は適用しない |
+| 失敗 | 上限到達は `2200H`、行サイズ超過は `54000`、列名の重複は `42701`。いずれも commit せず txn を破棄する（列・SEQUENCE・状態行・世代のいずれも残らない） |
+
+### 拒否を残す形（fail-closed。`intentional:` 注記の根拠）
+
+- **採番方式以外の行識別方式の表**（NoSQL 表層が作る従来方式・移行済みの従来方式）への `ADD COLUMN ... SERIAL|IDENTITY` は、固定文言の `0A000`。
+  NoSQL 表層の挿入が暗黙 SEQUENCE の既定値を採番するかを確認できていないため、安全側に倒す。確認できた時点で受理に変えてよい。
+- **`SERIAL[]`**（`ADD COLUMN` を含む）は `0A000`。PostgreSQL にも配列の SERIAL 型は無い。
+- **既存列の IDENTITY の追加・変更・削除**（`ALTER COLUMN ... ADD／SET GENERATED`・`DROP IDENTITY`・`RESTART`・`SET <SEQUENCE オプション>`・
+  型変更）は `0A000`。設計上の対象外とし、受け皿の Issue は置かない（要否はオーナー判断）。`ADD COLUMN ... IDENTITY` は #3605 で受理した。
+- **既知の差**: `DROP COLUMN m, ADD COLUMN m SERIAL` の新しい暗黙 SEQUENCE の名前は `t_m_seq1`（PostgreSQL は `t_m_seq`）。
