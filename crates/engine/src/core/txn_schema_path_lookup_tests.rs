@@ -95,7 +95,7 @@ fn resolve_in_writer(
     let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
     let wt = core.storage.begin_write_txn().expect("write txn");
     let before = write_txn_list_tables_count();
-    let r = core.with_search_path_lookup_src(TENANT, s, Some(PathSnap::Writer(&wt)), |l| {
+    let r = core.with_search_path_lookup_src(TENANT, s, Some(PathSnap::Writer(&wt)), None, |l| {
         crate::sql::search_path::resolve_statement_refs(s, &tokens, &[], l)
     });
     let n = write_txn_list_tables_count() - before;
@@ -110,7 +110,7 @@ fn resolve_in_writer(
 fn resolve_in_read(core: &EngineCore, s: &SessionState, sql: &str) -> Result<String, &'static str> {
     let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
     let rt = core.begin_read_txn().expect("read txn");
-    core.with_search_path_lookup_src(TENANT, s, Some(PathSnap::Read(&rt)), |l| {
+    core.with_search_path_lookup_src(TENANT, s, Some(PathSnap::Read(&rt)), None, |l| {
         crate::sql::search_path::resolve_statement_refs(s, &tokens, &[], l)
     })
     .map(|r| format!("{:?}", r.rewrites))
@@ -199,9 +199,10 @@ fn missing_internal_tables_are_not_created() {
     let tokens = crate::sql::lexer::tokenize("SELECT * FROM t").expect("tokenize");
     let wt = core.storage.begin_write_txn().expect("write txn");
     let before = internal_tables_present(&wt);
-    let _ = core.with_search_path_lookup_src(TENANT, &alice, Some(PathSnap::Writer(&wt)), |l| {
-        crate::sql::search_path::resolve_statement_refs(&alice, &tokens, &[], l)
-    });
+    let _ =
+        core.with_search_path_lookup_src(TENANT, &alice, Some(PathSnap::Writer(&wt)), None, |l| {
+            crate::sql::search_path::resolve_statement_refs(&alice, &tokens, &[], l)
+        });
     assert_eq!(
         before,
         internal_tables_present(&wt),
