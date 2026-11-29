@@ -136,6 +136,9 @@ mod sequence_function_acl_tests;
 // Tx 内の ENUM 型名の探索で内部表の存在確認を文内で共有する（SQL-80・Issue #3620）。
 #[cfg(test)]
 mod txn_enum_path_lookup_tests;
+// Tx 内の search_path の SCHEMA 解決（sid・usage）で内部表の存在確認を共有する（SQL-80・Issue #3673）。
+#[cfg(test)]
+mod txn_schema_path_lookup_tests;
 // COPY と HTTP（NoSQL）表層の bound 書き込み入口の権限検査（SQL-40・Issue #1969）。
 #[cfg(test)]
 mod copy_privilege_tests;
@@ -6843,6 +6846,9 @@ impl EngineCore {
         // ENUM 内部表の存在確認の 1 回の名前解決内キャッシュ（Issue #3620）。この呼び出しの中でだけ共有する
         // （Tx・セッションへ持ち上げない。同じ Tx の `CREATE TYPE`・`DROP TYPE`・`ROLLBACK TO` で答えが変わる）。
         let enum_table_exists: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+        // `Writer` の SCHEMA の ID・USAGE が引く内部表（SCHEMAS・ACL・OWNERS）の存在確認の同キャッシュ（Issue #3673）。
+        // search_path の要素数に比例した `list_tables` の全件走査を避ける。寿命・前提は `ExistenceCachedWriteTxn` を参照。
+        let table_existence = crate::storage::read_source::TableExistenceCache::default();
         // 存在判定・SCHEMA の ID・USAGE の 3 つとも同じ読み取り源（`src`、無ければ文ごとの lazy txn）で
         // 引く。混在させると BEGIN 後の RENAME・DROP SCHEMA・REVOKE で SCHEMA を飛ばし public の別表を返す。
         let with_snap =
@@ -6888,14 +6894,29 @@ impl EngineCore {
             with_snap(&|snap| {
                 let id = match snap {
                     PathSnap::Read(r) => sid(r, tenant, name)?,
-                    PathSnap::Writer(w) => sid(w, tenant, name)?,
+                    PathSnap::Writer(w) => sid(
+                        &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                            w,
+                            &table_existence,
+                        ),
+                        tenant,
+                        name,
+                    )?,
                 };
                 let Some(id) = id else {
                     return Ok(None);
                 };
                 let verdict = match snap {
                     PathSnap::Read(r) => usage(r, session, tenant, id),
-                    PathSnap::Writer(w) => usage(w, session, tenant, id),
+                    PathSnap::Writer(w) => usage(
+                        &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                            w,
+                            &table_existence,
+                        ),
+                        session,
+                        tenant,
+                        id,
+                    ),
                 };
                 match verdict {
                     Ok(()) => Ok(Some(id)),
@@ -6910,14 +6931,29 @@ impl EngineCore {
             with_snap(&|snap| {
                 let id = match snap {
                     PathSnap::Read(r) => sid(r, tenant, name)?,
-                    PathSnap::Writer(w) => sid(w, tenant, name)?,
+                    PathSnap::Writer(w) => sid(
+                        &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                            w,
+                            &table_existence,
+                        ),
+                        tenant,
+                        name,
+                    )?,
                 };
                 let Some(id) = id else {
                     return Ok(None);
                 };
                 match snap {
                     PathSnap::Read(r) => usage(r, session, tenant, id)?,
-                    PathSnap::Writer(w) => usage(w, session, tenant, id)?,
+                    PathSnap::Writer(w) => usage(
+                        &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                            w,
+                            &table_existence,
+                        ),
+                        session,
+                        tenant,
+                        id,
+                    )?,
                 }
                 Ok(Some(id))
             })
