@@ -19641,25 +19641,59 @@ pub(crate) struct NonTablePresence {
 /// 解決器が実際に渡したキー 1 件ぶんの `get` だけで行う。DDL 済みの Tx の名前解決（`sql::txn_overlay`）が使い、
 /// 照会の都度に中断確認（`57014`）を入れるため応答性は走査と同じ。キーは呼び出し元（`(tenant, 名前)` に束縛した
 /// 解決器）が組み立てたものだけを受け取り、本関数は推測も列挙もしない。
+#[cfg(test)]
 pub(crate) fn non_table_relation_presence_in(
     write_txn: &redb::WriteTransaction,
     key: &str,
 ) -> Result<NonTablePresence> {
-    use redb::{ReadableTable, TableHandle};
-    crate::interrupt::check_reason_at("overlay_probe").map_err(CatalogError::Interrupted)?;
-    // 内部表（ビュー・matview・SEQUENCE）の存在確認を 1 回の `list_tables` 走査に共有する。
-    // `ReadSource::open_table` は表ごとに走査するため、点照会 1 件で最大 3 回の全件探索になる（Issue #3633 のレビュー指摘）。
-    let (mut has_views, mut has_matviews, mut has_sequences) = (false, false, false);
+    let tables = internal_tables_in(write_txn)?;
+    non_table_relation_presence_with(write_txn, tables, key)
+}
+
+/// write txn に内部表（ビュー・matview・SEQUENCE）が作成済みか（[`internal_tables_in`] の結果）。
+/// 1 回の名前解決の呼び出しの中でだけ共有する（Tx・セッションへ持ち上げない。同じ Tx の DDL で答えが変わる）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InternalTables {
+    has_views: bool,
+    has_matviews: bool,
+    has_sequences: bool,
+}
+
+/// 内部表の存在確認を `list_tables` の 1 回の走査で行う（Issue #3633 のレビュー指摘。`ReadSource::open_table` は
+/// 表ごとに走査するため、点照会ごとに最大 3 回の全件探索になる。呼び出し側が名前解決の呼び出しごとに 1 回だけ呼ぶ）。
+pub(crate) fn internal_tables_in(write_txn: &redb::WriteTransaction) -> Result<InternalTables> {
+    use redb::TableHandle;
+    let mut t = InternalTables {
+        has_views: false,
+        has_matviews: false,
+        has_sequences: false,
+    };
     crate::storage::table_listing::count_write_txn_list_tables();
     for handle in write_txn.list_tables()? {
         let name = handle.name();
-        has_views |= name == VIEWS_TABLE.name();
-        has_matviews |= name == materialized::MATERIALIZED_VIEWS_TABLE.name();
-        has_sequences |= name == sequence::SEQUENCES_TABLE.name();
-        if has_views && has_matviews && has_sequences {
+        t.has_views |= name == VIEWS_TABLE.name();
+        t.has_matviews |= name == materialized::MATERIALIZED_VIEWS_TABLE.name();
+        t.has_sequences |= name == sequence::SEQUENCES_TABLE.name();
+        if t.has_views && t.has_matviews && t.has_sequences {
             break;
         }
     }
+    Ok(t)
+}
+
+/// [`non_table_relation_presence_in`] の、存在確認済みの内部表（`tables`）への `get` だけを行う版（一覧を走査しない）。
+pub(crate) fn non_table_relation_presence_with(
+    write_txn: &redb::WriteTransaction,
+    tables: InternalTables,
+    key: &str,
+) -> Result<NonTablePresence> {
+    use redb::ReadableTable;
+    crate::interrupt::check_reason_at("overlay_probe").map_err(CatalogError::Interrupted)?;
+    let InternalTables {
+        has_views,
+        has_matviews,
+        has_sequences,
+    } = tables;
     // 存在確認済みの表だけを、変更系を公開しない読み取り専用ハンドルで開く（欠落表を作らない）。
     let mut view = false;
     if has_views {

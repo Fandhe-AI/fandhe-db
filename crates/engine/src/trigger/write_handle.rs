@@ -340,10 +340,15 @@ impl<'a> TriggerWriteHandle<'a> {
 /// 有無を点照会するための窓口（Issue #3633）。DDL 済みの Tx の重ね見（`sql::txn_overlay`）が張られた区間で、
 /// 発火元の `search_path` を引き継ぐ本体の名前解決が使う。write txn 自体は公開せず、`key` 1 件の有無だけを返す。
 impl crate::sql::txn_overlay::NonTableProbe for TriggerWriteHandle<'_> {
-    fn non_table_presence(
+    fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables> {
+        crate::catalog::internal_tables_in(self.write_txn)
+    }
+
+    fn non_table_presence_with(
         &self,
+        tables: crate::catalog::InternalTables,
         key: &str,
     ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
-        crate::catalog::non_table_relation_presence_in(self.write_txn, key)
+        crate::catalog::non_table_relation_presence_with(self.write_txn, tables, key)
     }
 }

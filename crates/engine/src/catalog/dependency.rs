@@ -1512,6 +1512,25 @@ mod tests {
         );
     }
 
+    /// 名前解決の呼び出し内で共有する窓口（`CachedProbe`）は、内部表が未作成でも候補キーの数によらず
+    /// `list_tables` の走査を 1 回に抑える（Issue #3633 のレビュー指摘）。
+    #[test]
+    fn cached_probe_lists_internal_tables_once_regardless_of_key_count() {
+        use crate::sql::txn_overlay::{CachedProbe, NonTableProbe};
+        let (storage, _g) = open("dep-nontable-cached");
+        storage.create_table(&parent_table("a")).expect("a");
+        let txn = storage.begin_write_txn().expect("begin write");
+        let probe = CachedProbe::new(&*txn);
+        let before = crate::storage::table_listing::write_txn_list_tables_count();
+        for i in 0..20 {
+            let key = format!("k{i}");
+            let p = probe.non_table_presence(&key).expect("probe");
+            assert!(!p.view && !p.sequence, "{key}");
+        }
+        let after = crate::storage::table_listing::write_txn_list_tables_count();
+        assert_eq!(after - before, 1);
+    }
+
     /// 点照会（Issue #3633）は、全走査（`non_table_relation_keys_split_in`）と同じ集合判定を、キー 1 件ごとに行う。
     /// ビュー・SEQUENCE（裸の名前と SCHEMA 配下の内部キー `#<id>.<name>`）の在る・無いで一致し、点照会は
     /// 中断確認（`overlay_probe`）でも `Interrupted` になる。

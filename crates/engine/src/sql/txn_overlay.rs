@@ -43,19 +43,74 @@ struct Overlay {
 /// 実装は共有 write txn（`redb::WriteTransaction`）と、トリガ本体の実行が借りる書き込みの窓口
 /// （`trigger::write_handle::TriggerWriteHandle`。write txn そのものは公開しない）。
 pub(crate) trait NonTableProbe {
+    /// 内部表（ビュー・matview・SEQUENCE）の作成済みの有無（一覧の走査 1 回）。
+    fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables>;
+
+    /// 存在確認済みの内部表 `tables` に対する `key` の有無（`get` のみ。一覧を走査しない）。
+    fn non_table_presence_with(
+        &self,
+        tables: crate::catalog::InternalTables,
+        key: &str,
+    ) -> crate::catalog::Result<crate::catalog::NonTablePresence>;
+
     /// `key`（裸の名前または `#<schema_id>.<name>`）の有無。中断（`57014`）・読み取り失敗は `Err`。
     fn non_table_presence(
         &self,
         key: &str,
-    ) -> crate::catalog::Result<crate::catalog::NonTablePresence>;
+    ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
+        let tables = self.internal_tables()?;
+        self.non_table_presence_with(tables, key)
+    }
 }
 
 impl NonTableProbe for redb::WriteTransaction {
-    fn non_table_presence(
+    fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables> {
+        crate::catalog::internal_tables_in(self)
+    }
+
+    fn non_table_presence_with(
         &self,
+        tables: crate::catalog::InternalTables,
         key: &str,
     ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
-        crate::catalog::non_table_relation_presence_in(self, key)
+        crate::catalog::non_table_relation_presence_with(self, tables, key)
+    }
+}
+
+/// 1 回の名前解決の呼び出しの中で、内部表の存在確認（一覧の走査）を最初の点照会で 1 回だけ行って共有する窓口。
+/// 候補キーの数・`search_path` の要素数によらず走査は高々 1 回になる（Issue #3633 のレビュー指摘）。
+/// 呼び出しをまたいで持ち越さない（同じ Tx の DDL で答えが変わるため）。
+pub(crate) struct CachedProbe<'a> {
+    inner: &'a dyn NonTableProbe,
+    tables: std::cell::Cell<Option<crate::catalog::InternalTables>>,
+}
+
+impl<'a> CachedProbe<'a> {
+    /// `inner` を包む。まだ走査しない。
+    pub(crate) fn new(inner: &'a dyn NonTableProbe) -> Self {
+        Self {
+            inner,
+            tables: std::cell::Cell::new(None),
+        }
+    }
+}
+
+impl NonTableProbe for CachedProbe<'_> {
+    fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables> {
+        if let Some(t) = self.tables.get() {
+            return Ok(t);
+        }
+        let t = self.inner.internal_tables()?;
+        self.tables.set(Some(t));
+        Ok(t)
+    }
+
+    fn non_table_presence_with(
+        &self,
+        tables: crate::catalog::InternalTables,
+        key: &str,
+    ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
+        self.inner.non_table_presence_with(tables, key)
     }
 }
 

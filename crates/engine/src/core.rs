@@ -6834,6 +6834,11 @@ impl EngineCore {
         ) -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::search_path::NameKind;
+        // 内部表の存在確認（一覧の走査）はこの呼び出しの最初の点照会で 1 回だけ行い、全候補キーで共有する（Issue #3633）。
+        let cached_probe = overlay_probe.map(crate::sql::txn_overlay::CachedProbe::new);
+        let overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe> = cached_probe
+            .as_ref()
+            .map(|c| c as &dyn crate::sql::txn_overlay::NonTableProbe);
         let lazy: std::cell::RefCell<Option<redb::ReadTransaction>> = std::cell::RefCell::new(None);
         // ENUM 内部表の存在確認の 1 回の名前解決内キャッシュ（Issue #3620）。この呼び出しの中でだけ共有する
         // （Tx・セッションへ持ち上げない。同じ Tx の `CREATE TYPE`・`DROP TYPE`・`ROLLBACK TO` で答えが変わる）。
