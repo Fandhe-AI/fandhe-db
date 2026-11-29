@@ -188,6 +188,21 @@ fn create_table_positions(tokens: &[Token], out: &mut Vec<TypePos>) {
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] <表> <アクション>[, ..]` の列の追加・型の変更。
 fn alter_table_positions(tokens: &[Token], out: &mut Vec<TypePos>) {
+    alter_table_scan(tokens, out, &mut false);
+}
+
+/// `ALTER TABLE` 文が `ALTER [COLUMN] .. [SET DATA] TYPE <型>` の列型位置を含むか（Issue #3621）。
+///
+/// 呼び出し元は `core` の `uses_writer_type_resolution`。`ADD COLUMN` だけの文は共有 write txn で
+/// 型名を解決するが、`ALTER COLUMN TYPE` を含む文は従来どおり確定済みカタログで解決するため、
+/// その区別に使う（第 2 の走査器を作らず [`alter_table_scan`] を共有する）。
+pub(crate) fn alter_table_has_alter_type_position(tokens: &[Token]) -> bool {
+    let mut saw = false;
+    alter_table_scan(tokens, &mut Vec::new(), &mut saw);
+    saw
+}
+
+fn alter_table_scan(tokens: &[Token], out: &mut Vec<TypePos>, saw_alter_type: &mut bool) {
     if !(is_word(tokens.first(), "ALTER") && is_word(tokens.get(1), "TABLE")) {
         return;
     }
@@ -248,6 +263,7 @@ fn alter_table_positions(tokens: &[Token], out: &mut Vec<TypePos>) {
                 k += 2;
             }
             if is_word(tokens.get(k), "TYPE") && is_name(tokens.get(k + 1)) {
+                *saw_alter_type = true;
                 out.push(TypePos {
                     index: k + 1,
                     column_type: true,
@@ -280,6 +296,23 @@ mod tests {
 
     fn names(sql: &str) -> Vec<String> {
         positions(sql).into_iter().map(|(n, _)| n).collect()
+    }
+
+    #[test]
+    fn alter_type_position_is_distinguished_from_add_column() {
+        let has = |sql: &str| {
+            alter_table_has_alter_type_position(
+                &crate::sql::lexer::tokenize(sql).expect("tokenize"),
+            )
+        };
+        assert!(!has("ALTER TABLE t ADD COLUMN m mood"));
+        assert!(!has("ALTER TABLE t ADD COLUMN a mood, ADD COLUMN b mood[]"));
+        assert!(has("ALTER TABLE t ALTER COLUMN m TYPE mood"));
+        assert!(has("ALTER TABLE t ALTER m SET DATA TYPE mood"));
+        assert!(has(
+            "ALTER TABLE t ADD COLUMN a mood, ALTER COLUMN m TYPE mood"
+        ));
+        assert!(!has("SELECT 1"));
     }
 
     #[test]

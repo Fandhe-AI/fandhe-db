@@ -7288,12 +7288,16 @@ impl EngineCore {
         self.refresh_prepared_src_view(session, prepared, path_src, Some(txn.catalog_view()))
     }
 
-    /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型と `DROP TYPE`。`CREATE TABLE AS` は除く）。
-    /// 同じ未修飾名を文ごとに別の型へ解決しないよう、両者は同じ読み取り元にそろえる（Issue #3547）。
+    /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE` の
+    /// `ADD COLUMN` の列型。`CREATE TABLE AS` と `ALTER COLUMN TYPE` を含む `ALTER TABLE` は除く）。
+    /// 同じ未修飾名を文ごとに別の型へ解決しないよう、これらは同じ読み取り元にそろえる（Issue #3547・#3621）。
+    /// `ALTER COLUMN TYPE` は確定済みカタログで解決する範囲（Issue #3621 の対象外）なので保守的に偽にする。
     fn uses_writer_type_resolution(tokens: &[crate::sql::lexer::Token]) -> bool {
         (crate::sql::allowlist::is_create_table_statement(tokens)
             && !crate::sql::allowlist::is_create_table_as_statement(tokens))
             || crate::sql::allowlist::is_drop_type_statement(tokens)
+            || (crate::sql::allowlist::is_alter_table_statement(tokens)
+                && !crate::sql::type_name_position::alter_table_has_alter_type_position(tokens))
     }
 
     /// 明示 Tx の共有 write txn が未修飾名の解決の読み取り源になるか（`CREATE TABLE` で、Tx が DDL・書き込みで

@@ -1456,3 +1456,388 @@ fn drop_type_resolves_the_same_type_as_create_table_in_the_same_txn() {
     );
     rollback(&core, &mut session, &mut txn);
 }
+// ---------------------------------------------------------------------------
+// 同じ Tx で作った ENUM 型を ALTER TABLE ... ADD COLUMN の列型に使う（Issue #3621・SQL-80）
+// ---------------------------------------------------------------------------
+
+/// `ADD COLUMN` の対象になる確定済みの表（`CREATE TYPE` と同じ Tx で列を足す形の前提）。
+const CREATE_TA: &str = "CREATE TABLE ta (id BIGINT PRIMARY KEY)";
+
+/// `ta` の `id` 行の (m, ms) セルを返す。
+fn ta_row(core: &EngineCore, id: u64) -> (Cell, Cell) {
+    let r = core
+        .execute_sql(
+            &ctx("alice"),
+            &format!("SELECT m, ms FROM ta WHERE id = {id} LIMIT 10"),
+        )
+        .expect("select ta");
+    assert_eq!(r.rows.len(), 1, "id={id} は 1 行: {:?}", r.rows);
+    (r.rows[0].cells[0].clone(), r.rows[0].cells[1].clone())
+}
+
+#[test]
+fn enum_type_created_in_the_same_txn_is_usable_in_add_column() {
+    let (core, _g) = new_core("sql3621-use");
+    auto_ok(&core, "alice", CREATE_TA);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO ta (id) VALUES (1) USING OPERATION_ID 'op-3621-0'",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad', 'ok')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood DEFAULT 'ok'",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN ms mood[4]",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO ta (id, m, ms) VALUES (2, 'happy', '{sad,ok}') USING OPERATION_ID 'op-3621-1'",
+    );
+    commit(&core, &mut session, &mut txn);
+
+    // 既存行は DEFAULT で補完され、配列は NULL。新しい行は指定した値と配列の全要素・順序を持つ。
+    assert_eq!(ta_row(&core, 1), (Cell::Text("ok".to_string()), Cell::Null));
+    assert_eq!(
+        ta_row(&core, 2),
+        (Cell::Text("happy".to_string()), enum_array(&["sad", "ok"]))
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO ta (id, m) VALUES (3, 'nope') USING OPERATION_ID 'op-3621-2'"
+        ),
+        "22P02"
+    );
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "2BP01");
+}
+
+#[test]
+fn enum_array_without_length_and_multiple_actions_in_the_same_txn_are_usable() {
+    let (core, _g) = new_core("sql3621-multi");
+    auto_ok(&core, "alice", CREATE_TA);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood, ADD COLUMN ms mood[]",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO ta (id, m, ms) VALUES (1, 'sad', '{happy}') USING OPERATION_ID 'op-3621-m1'",
+    );
+}
+
+#[test]
+fn out_of_vocabulary_default_for_a_same_txn_enum_is_rejected_like_autocommit() {
+    let (core, _g) = new_core("sql3621-default");
+    auto_ok(&core, "alice", CREATE_TA);
+    auto_ok(&core, "alice", "CREATE TYPE cm AS ENUM ('a')");
+    let expected = auto_code(
+        &core,
+        "alice",
+        "ALTER TABLE ta ADD COLUMN m cm DEFAULT 'zz'",
+    );
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a')",
+    );
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE ta ADD COLUMN m mood DEFAULT 'zz'"
+        ),
+        expected
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+#[test]
+fn rollback_leaves_neither_the_enum_type_nor_the_added_column() {
+    let (core, _g) = new_core("sql3621-rollback");
+    auto_ok(&core, "alice", CREATE_TA);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood DEFAULT 'sad', ADD COLUMN ms mood[]",
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT m FROM ta LIMIT 1"),
+        "42703"
+    );
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "42704");
+    auto_ok(&core, "alice", "CREATE TYPE mood AS ENUM ('x')");
+}
+
+#[test]
+fn savepoint_rollback_undoes_the_added_column_and_optionally_the_type() {
+    let (core, _g) = new_core("sql3621-savepoint");
+    auto_ok(&core, "alice", CREATE_TA);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT before_type");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after_type");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood",
+    );
+    // 型の作成後・列の追加前へ戻ると列だけが消え、同じ名前・同じ型で列を足し直せる。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_type");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood",
+    );
+    // 型の作成前へ戻ると型も列も残らない。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO before_type");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE ta ADD COLUMN m3 mood"
+        ),
+        "42704"
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(auto_code(&core, "alice", "DROP TYPE mood"), "42704");
+}
+
+#[test]
+fn enum_type_dropped_in_the_same_txn_cannot_be_used_by_add_column() {
+    let (core, _g) = new_core("sql3621-dropped");
+    auto_ok(&core, "alice", CREATE_TA);
+    // 型は事前に確定させる（確定済みカタログで解決する退行を検出するため）。
+    auto_ok(&core, "alice", "CREATE TYPE m3 AS ENUM ('a')");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "DROP TYPE m3");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT after_drop");
+    assert_eq!(
+        tx_code(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE ta ADD COLUMN m m3"
+        ),
+        "42704"
+    );
+    // 失敗後も削除後のセーブポイントへ戻って処理を再開できる。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_drop");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN n BIGINT",
+    );
+    rollback(&core, &mut session, &mut txn);
+    auto_ok(&core, "alice", "DROP TYPE m3");
+}
+
+#[test]
+fn drop_type_after_a_dependent_add_column_in_the_same_txn_is_rejected() {
+    let (core, _g) = new_core("sql3621-dep");
+    auto_ok(&core, "alice", CREATE_TA);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood",
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TYPE mood"),
+        "2BP01"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+#[test]
+fn uncommitted_enum_type_is_invisible_to_other_sessions_add_column() {
+    let (core, _g) = new_core("sql3621-other");
+    auto_ok(&core, "bob", CREATE_TA);
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE mood AS ENUM ('a')",
+    );
+    assert_eq!(
+        auto_code(&core, "bob", "ALTER TABLE ta ADD COLUMN m mood"),
+        "42704"
+    );
+    rollback(&core, &mut session, &mut txn);
+}
+
+/// `search_path = public, s` で `s.mood` が確定済みでも、同じ Tx で作った `public.mood` を ADD COLUMN の
+/// 列型に使える（`CREATE TABLE` と同じ読み取り源。確定済みカタログで引くと `s.mood` へ書き換わる）。
+#[test]
+fn add_column_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() {
+    let (core, _g) = new_core("sql3621-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        CREATE_TA,
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO ta (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3621-p1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO ta (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3621-p2'"
+        ),
+        "22P02"
+    );
+}
+
+/// 拡張クエリ（Describe と Bind 前の再解決）でも ADD COLUMN は同じ Tx で作った `public.mood` を使う。
+#[test]
+fn extended_query_add_column_resolves_the_enum_created_in_the_same_txn() {
+    let (core, _g) = new_core("sql3621-ext-path");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        CREATE_TA,
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert!(session.bind_resolution_tenant("alice"));
+    let prepared = std::sync::Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &session,
+            "ALTER TABLE ta ADD COLUMN m mood",
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("parse {} {e}", e.wire_code())),
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let columns = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("describe {} {e}", e.wire_code()));
+    assert!(columns.is_none_or(|c| c.is_empty()));
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .unwrap_or_else(|e| panic!("refresh {} {e}", e.wire_code()));
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .unwrap_or_else(|e| panic!("bind {} {e}", e.wire_code()));
+    core.execute_parsed_in_txn(&ctx("alice"), &mut session, &mut txn, &parsed)
+        .unwrap_or_else(|e| panic!("execute {} {e}", e.wire_code()));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(
+        &core,
+        "alice",
+        "INSERT INTO ta (id, m) VALUES (1, 'b') USING OPERATION_ID 'op-3621-x1'",
+    );
+    assert_eq!(
+        auto_code(
+            &core,
+            "alice",
+            "INSERT INTO ta (id, m) VALUES (2, 'a') USING OPERATION_ID 'op-3621-x2'"
+        ),
+        "22P02"
+    );
+}

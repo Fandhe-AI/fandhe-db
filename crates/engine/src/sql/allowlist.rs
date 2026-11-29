@@ -22299,6 +22299,13 @@ pub(crate) fn is_create_type_statement(tokens: &[Token]) -> bool {
         && matches!(tokens.get(1), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("TYPE"))
 }
 
+/// 先頭 2 トークンが `ALTER TABLE` か（[`is_create_type_statement`] と同じ流儀。Issue #3621。
+/// `core` の未修飾型名の読み取り源の選択が使う）。
+pub(crate) fn is_alter_table_statement(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("ALTER"))
+        && matches!(tokens.get(1), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("TABLE"))
+}
+
 /// 先頭 2 トークンが `DROP TYPE` か（[`is_create_type_statement`] と同じ流儀）。
 pub(crate) fn is_drop_type_statement(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("DROP"))
