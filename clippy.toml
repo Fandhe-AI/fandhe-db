@@ -9,6 +9,7 @@
 # - crates/engine/src/storage/change_log.rs（ラッパ本体と、記録範囲の例外である本体表・メタ表）
 # - crates/engine/src/storage/change_log/archive.rs（アーカイブの保守 commit が書く本体表・メタ表。同上）
 # - crates/engine/src/storage/change_log/incremental.rs（増分バックアップの適用が追記する本体表。同上）
+# - crates/engine/src/storage/table_image.rs（`ROLLBACK TO` の復元専用の表削除・行の書き戻し。変更ログへ積まない理由は同ファイルのコメント）
 # - crates/engine/src/storage/restore_generation.rs（復元の世代専用表。変更ログの捕捉・表世代の対象外で、保守 commit だけが書く）
 # - crates/engine/src/storage/read_source.rs（読み取り専用の境界でだけ露出するハンドル）
 # - 単体テスト（`#[cfg(test)]`。crates/engine/src/lib.rs の cfg_attr）と、外部クレート側の

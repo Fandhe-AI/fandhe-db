@@ -360,7 +360,8 @@ impl EngineCore {
         let mut skip: Vec<usize> = new_positions.iter().map(|(i, _)| *i).collect();
         skip.extend(info.positions.iter().copied());
         let resolution =
-            self.with_search_path_lookup(ctx.tenant_id(), session, None, |lookup| {
+            // DDL を積んだ Tx は上流で拒否済み（重ね見が張られない）ため、点照会の窓口は要らない。
+            self.with_search_path_lookup(ctx.tenant_id(), session, None, None, |lookup| {
                 crate::sql::search_path::resolve_path_refs(session, &tokens, &skip, lookup)
             })?;
         if let Some(e) = resolution.deferred_error {
