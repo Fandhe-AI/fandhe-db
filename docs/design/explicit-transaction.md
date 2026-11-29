@@ -1882,7 +1882,6 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   （`sql80_txn_ddl_savepoint.rs`）、`rollback_events_to_keeps_events_before_the_mark_in_order`（`change_log.rs`。`Renamed` の連鎖）・
   `rollback_ddl_to_clears_only_marks_raised_after_the_mark`（`commit_log.rs`）
 
-
 ### #3644 の実装記録（`ROLLBACK TO` の差分の再適用が変更ログのキーを積まない。SQL-69・SQL-80・RECOVER-14 ポインタ）
 
 - **問題**: `restore_at` の差分の再適用（`table_image::apply`）は行を `open_table_logged` で書き戻し、キーを capture frame へ積んでいた。
