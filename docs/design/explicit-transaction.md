@@ -1771,11 +1771,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP VIEW`・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` | `removed`（従来どおり。受け皿 #3533） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
-- **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。規模は #3633）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
+- **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
 - **`search_path`**: 同じ Tx で DROP 済みの表（重ね見が `Some(None)`）は `OverlayRelation::DroppedInWriteTxn` とし、存在判定は偽にする。後順位の SCHEMA の同名の表へ解決する（PG と同じ）。
 - **トリガ**: `dropped` の Tx の `INSERT`・`INSERT ... SELECT`（#3548 と同じ規則。`ON CONFLICT DO UPDATE` は UPDATE も数える）は、対象表に該当イベントのトリガがあれば書き込みの前に `0A000`（`check_post_ddl_triggers`。判定は write txn のカタログだけで、データに依存しない。受け皿 #3533）。
 - **キャッシュ（V4）**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は作っていない。ROLLBACK 後に別セッションの結果が元に戻ることは結合テストで固定した。
-- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551 で受理済み（拡張クエリの `COPY` は #3533）、`dropped` でない Tx の `EXPLAIN`・`COPY` は #3550 で受理済み（`dropped` の後の `EXPLAIN`・`COPY` は #3533）、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、非表カタログの全走査をやめることは #3633。
+- **結線していない形（fail-closed）**: 拡張クエリの Execute は #3551 で受理済み（拡張クエリの `COPY` は #3533）、`dropped` でない Tx の `EXPLAIN`・`COPY` は #3550 で受理済み（`dropped` の後の `EXPLAIN`・`COPY` は #3533）、`INSERT ... SELECT`・`ON CONFLICT ON CONSTRAINT` は #3548 で受理済み（`dropped` の Tx でも通る）、`UPDATE ... FROM` 等は #3533、名前解決の存在判定の全走査は #3633 で点照会へ置き換え済み（`view_definition` 用の走査だけが残り、受け皿は #3533）。
 - **PG17 との照合**: PG17 実機での照合は未検証（テストの期待値は既知の PG17 の SQLSTATE にそろえた。受け皿 #3533）。
 - テストは `tests/sql_t40_up/sql3549_txn_after_drop.rs` と、wire-server の `sql80_txn_table_ddl.rs` の psql 形で固定している。
 
@@ -2038,3 +2038,24 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テスト**: `sql80_txn_add_column_serial.rs`（列の種類、テナントごとの埋め戻しと続きの採番、同じ Tx での INSERT、ROLLBACK・
   `ROLLBACK TO`〔ADD の前後〕、`IF NOT EXISTS`、複数アクション、3 テナント、再オープン、autocommit、SCHEMA 配下の表の autocommit、
   従来方式の表の拒否、失敗の種類 × savepoint の位置 × 終わり方の matrix）と wire（`sql3610_txn_serial_identity.rs`）。
+
+## #3633 の実装記録（名前解決が要らない文の非表カタログの全走査をやめる）
+
+親 #3533。SQL-80・SQL-31・TASK-349 のポインタ。依存・unsafe・公開 API の変更なし。
+
+- **方式**: DDL 済みの Tx の重ね見（`sql::txn_overlay`）は、張る時点で write txn のビュー・matview・SEQUENCE の全キーを走査しない。
+  未修飾名の存在判定（`core.rs::with_search_path_lookup_src` の `exists`）が、解決器の渡した `key` だけを write txn へ点照会する
+  （`catalog::non_table_relation_presence_in`。キー 1 件につき最大 3 回の `get` と中断確認 1 回。確認点は `overlay_probe`）。
+  判定規則は全走査の集合判定と同じ（表の重ね見 → ビュー・matview・SEQUENCE の有無 → DROP 済みの表）。同値性は `catalog/dependency.rs` の
+  単体テストが固定する。名前解決が要らない文（`COMMIT`・`ROLLBACK TO`・`SELECT 1`、拡張クエリの Bind・Describe・Execute を含む）では
+  照会も走査も起きない（`sql80_txn_table_ddl.rs`・`sql3551_txn_extended_after_ddl.rs` が poll 回数で固定する）。
+- **窓口の結線**: 点照会の窓口 `NonTableProbe`（`redb::WriteTransaction` と、トリガ本体が借りる `TriggerWriteHandle` が実装する。
+  後者は write txn を公開しない）を、DDL 済みの Tx の文の経路（簡易クエリ・拡張クエリの Parse／Bind／Describe／Execute・`COPY`・
+  PL/pgSQL ホスト・トリガ本体）へ引数で通す。`unsafe` やスレッドローカルへの借用の保持はしない。
+- **fail-closed**: 重ね見が張られた区間で窓口を渡されずに関係・`#` 始まりの SEQUENCE の存在判定が呼ばれたときは、確定済みカタログへ
+  黙って倒さず、名前を含まない固定文言の `0A000`。点照会の中断・読み取り失敗は解析のエラーとして返り、読み取り失敗（`XX000`）は
+  復帰不可（`fail_for`）。
+- **残る走査**: `TableLookup::view_definition` は writer を受け取れないため、`dropped`（または `removed` かつ `search_path` 解決が走りうる）
+  Tx の、関係を参照しうる文だけは非表のキーを走査する（消えたビューの判定用）。準備済み文の入口は `search_path` 書き換え前の
+  トークン列（`PreparedSql::base_tokens`）で要否を字句判定する。受け皿は #3533。
+- **テナント境界**: 照会するキーは `(tenant, 名前)` に束縛した解決器が作ったものだけ。エラー文言に名前・キーを含めない。

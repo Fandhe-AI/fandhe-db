@@ -79,12 +79,17 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   使う**（組織方針。`@latest` への統一・SHA pin の除去を指摘しない）。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の codex / review ジョブ（組織承認済み例外）に限る。
-  **`main-red-notify.yml` の `notify` ジョブの権限も例外**とする（オーナー判断 2026-11-28。
+  **`main-red-notify.yml` の `notify`・`notify-detect-features` ジョブの権限も例外**とする（オーナー判断 2026-11-28。
   組織の CI 方針 Fandhe-AI/actions#227 の「main の CI が赤なら Issue で知らせる」）。
-  `workflow_run` で起動する別 workflow の `notify` ジョブに限り、`actions: read`・`contents: read`・
-  `issues: write` を付けてよい。条件は、workflow 全体を `permissions: {}` にすること・checkout しない
-  こと・`secrets` を参照しないこと・`if` で監視する workflow の ID と同じリポジトリの main への push の
-  run に限ること。この条件を外れる権限の追加や、他の workflow・ジョブへの権限の追加は従来どおり指摘する。
+  `workflow_run` で起動する別 workflow（`main-red-notify.yml`）の中の `notify` ジョブ（`ci.yml` の `CI` を監視）と
+  `notify-detect-features` ジョブ（`detect-features.yml` を監視。2026-11-29 追加。Fandhe-AI/actions#227 の受け入れ条件
+  「main の全体検査と、失敗時の通知」。PR で `detect-apple` を省くため、main の失敗を通知の対象にする。
+  本書の変更はマージ後の次の PR から実効になるため、例外を先に反映し、ジョブは後続の PR で足す）に限り、
+  `actions: read`・`contents: read`・`issues: write` を付けてよい。条件は、workflow 全体を
+  `permissions: {}` にすること・checkout しないこと・`secrets` を参照しないこと・各ジョブの `if` と
+  `workflow-id` で、そのジョブが監視する workflow の ID と同じリポジトリの main への push の run に限ること。
+  この条件を外れる権限の追加や、この 2 ジョブ以外の workflow・ジョブへの権限の追加（監視先の追加を含む）は
+  従来どおり指摘する。
   **`ai-review.yml` の `skip-guard` ジョブが判定する同期 PR の AI レビュー skip も例外**とする
   （オーナー判断 2026-09-29）。`update-external.yml` が生成する同期 PR は上流の取り込み
   そのもので指摘を当該 PR では修正できないため。skip は接頭辞（`chore/skills-update-` /
@@ -102,8 +107,8 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   それが保っている安全条件を記録するだけで、レビューの基準を変えない。この動作や下の条件を変える PR は、
   上の「CI・ワークフローの改変」を含む既存の基準で評価する。
   - 省くのは PR だけ。main への push・`workflow_dispatch` は `detect-changes` が `changed=true` を返し
-    全体を実行する。main の失敗は revert を含めて直ちに是正する。`main-red-notify.yml` が監視するのは
-    `CI`（`ci.yml`）だけで、本 workflow の main の失敗は Issue にならない（main の commit の check で確かめる）
+    全体を実行する。main への push の最新の run が success 以外なら `main-red-notify.yml` の
+    `notify-detect-features` が Issue で知らせる。main の失敗は revert を含めて直ちに是正する
   - 差分を判定できないとき（変更ファイル一覧・`changed_files` の取得失敗、取得件数と `changed_files` の
     不一致、3000 件以上）は `changed=true` に倒す。rename は旧パスも照合する。消費側は `!= 'false'` で
     判定する。`detect-changes` 自体が失敗したときは、必須チェックの失敗でマージできない
