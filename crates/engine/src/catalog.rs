@@ -19627,6 +19627,42 @@ pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::R
     Ok((keys, sequences))
 }
 
+/// 1 つの関係キーが write txn の非表の関係として在るか（[`non_table_relation_presence_in`] の結果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NonTablePresence {
+    /// ビューまたは matview として在る。
+    pub(crate) view: bool,
+    /// SEQUENCE として在る。
+    pub(crate) sequence: bool,
+}
+
+/// 関係キー `key`（裸の名前または内部キー `#<schema_id>.<name>`）だけを読み取り源へ点照会し、ビュー・matview・
+/// SEQUENCE としての有無を返す（Issue #3633）。[`non_table_relation_keys_split_in`] の全走査と同じ集合判定を、
+/// 解決器が実際に渡したキー 1 件ぶんの `get` だけで行う。DDL 済みの Tx の名前解決（`sql::txn_overlay`）が使い、
+/// 照会の都度に中断確認（`57014`）を入れるため応答性は走査と同じ。キーは呼び出し元（`(tenant, 名前)` に束縛した
+/// 解決器）が組み立てたものだけを受け取り、本関数は推測も列挙もしない。
+pub(crate) fn non_table_relation_presence_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    key: &str,
+) -> Result<NonTablePresence> {
+    crate::interrupt::check_reason_at("overlay_probe").map_err(CatalogError::Interrupted)?;
+    let mut view = false;
+    for def in [VIEWS_TABLE, materialized::MATERIALIZED_VIEWS_TABLE] {
+        match src.open_table(def) {
+            Ok(t) => {
+                if t.get(key)?.is_some() {
+                    view = true;
+                    break;
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let sequence = sequence::sequence_exists_in(src, key)?;
+    Ok(NonTablePresence { view, sequence })
+}
+
 /// `key` が表として登録済みかを読み取り源で判定する（ビュー・matview・SEQUENCE は見ない。Issue #3546。
 /// 同じ Tx のビュー・SEQUENCE の削除を write txn の走査結果で判定する経路が、確定済みカタログの表だけを引くために使う）。
 pub(crate) fn table_exists_in_source<R: crate::storage::read_source::ReadSource>(

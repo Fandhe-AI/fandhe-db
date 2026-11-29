@@ -335,3 +335,15 @@ impl<'a> TriggerWriteHandle<'a> {
         self.written_tables.borrow().clone()
     }
 }
+
+/// トリガ本体の埋め込み SQL の未修飾名解決が、外側の文の共有 write txn へ非表の関係（ビュー・matview・SEQUENCE）の
+/// 有無を点照会するための窓口（Issue #3633）。DDL 済みの Tx の重ね見（`sql::txn_overlay`）が張られた区間で、
+/// 発火元の `search_path` を引き継ぐ本体の名前解決が使う。write txn 自体は公開せず、`key` 1 件の有無だけを返す。
+impl crate::sql::txn_overlay::NonTableProbe for TriggerWriteHandle<'_> {
+    fn non_table_presence(
+        &self,
+        key: &str,
+    ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
+        crate::catalog::non_table_relation_presence_in(self.write_txn, key)
+    }
+}
