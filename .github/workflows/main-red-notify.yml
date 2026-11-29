@@ -1,34 +1,43 @@
 # ジョブ追加・変更時は .claude/rules/github-actions.md に従うこと。
 name: main-red-notify
 
-# main の CI（ci.yml）が赤（success 以外）になったら Issue で知らせ、緑に戻ったら close する
-# （Fandhe-AI/actions の main-red-issue。判定は起動元の run ではなく、CI の main への push の
-# 最新の run で行う。新しい push に置き換えられた run の結果は通知しない）。
+# main の検査の workflow（ci.yml の `CI` と detect-features.yml の `Detect features (Apple Silicon)`）が
+# 赤（success 以外）になったら Issue で知らせ、緑に戻ったら close する（Fandhe-AI/actions の main-red-issue。
+# workflow ごとに別のジョブ。判定は起動元の run ではなく、監視する workflow の main への push の最新の run で
+# 行う。新しい push に置き換えられた run の結果は通知しない）。
 # success 以外は failure・cancelled・timed_out・skipped なども起票する（入力で抑止できない）。
+# detect-features の push の run が全体で skipped にならない根拠: `detect-changes` には `if` が無く必ず動き、
+# push では `changed=true` を返すので `detect-apple` も動く。
+# 監視先は組織の CI 方針 Fandhe-AI/actions#227 の「main の全体検査と、失敗時の通知」の対象（PR で省くことが
+# ある検査を main で全体実行する workflow）。それ以外の workflow を足すときは AGENTS.md の例外を先に変える。
 #
 # ci.yml のジョブではなく workflow_run の別 workflow にしている理由: workflow_run は既定ブランチの
 # workflow 定義だけが起動し、check-run も既定ブランチの commit に付くため、PR の HEAD に required 外の
 # check-run を残さない（ci.yml のジョブにすると全 PR で動き、push の run の完了も待てない）。
 # 品質ゲートではないため必須チェック（ruleset）には含めない。
 #
-# 監視する workflow は ID（339812782 = ci.yml の `CI`）で固定する。`if` と `workflow-id` の
-# 両方に同じ値を書く（起動元の ID を渡すと同じ名前の別 workflow も通るため）。ci.yml を
-# 作り直して ID が変わったら両方を書き換え、ci.yml の `name:` を変えたら `workflows:` と
-# `workflow-name` も同時に直す（名前で購読しているため、直さないと黙って起動しなくなる）。
-# ci.yml の push は `branches: [main]` に限られタグでは動かない（main-red-issue の前提条件）。
+# 監視する workflow は ID（339812782 = ci.yml の `CI`、351597335 = detect-features.yml の
+# `Detect features (Apple Silicon)`。
+# `gh api repos/Fandhe-AI/fandhe-db/actions/workflows/<file>.yml --jq '.id, .name, .path'` で確かめた値）で固定する。
+# 各ジョブの `if` と `workflow-id` の両方に同じ値を書く（起動元の ID を渡すと同じ名前の別 workflow も通るため）。監視する workflow を作り直して ID が変わったら両方を書き換え、
+# `name:` を変えたら `workflows:` と `workflow-name` も同時に直す（名前で購読しているため、直さないと
+# 黙って起動しなくなる）。ci.yml・detect-features.yml の push は `branches: [main]` に限られタグでは
+# 動かない（main-red-issue の前提条件）。detect-features.yml の workflow_dispatch の run は監視しない
+# （main-red-issue は push の run だけを見る）。
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, 'Detect features (Apple Silicon)']
     types: [completed]
     branches: [main]
 
-# workflow 全体は権限なし。必要な権限は notify ジョブにだけ付ける
+# workflow 全体は権限なし。必要な権限は notify・notify-detect-features の各ジョブにだけ付ける
 permissions: {}
 
 # concurrency は付けない（待機枠の置き換えで新しい run の完了通知が取り消され、取りこぼすため）
 
 jobs:
+  # ci.yml（`CI`。ID 339812782）
   notify:
     # main への push で起動した CI に限る（PR・schedule・workflow_dispatch・同名 head ブランチの
     # fork PR では動かさない）
@@ -53,3 +62,25 @@ jobs:
         with:
           workflow-id: '339812782'
           workflow-name: CI
+
+  # detect-features.yml（`Detect features (Apple Silicon)`。ID 351597335）
+  notify-detect-features:
+    # main への push で起動した detect-features に限る（PR・workflow_dispatch・同名 head ブランチの
+    # fork PR では動かさない）
+    if: >-
+      github.event.workflow_run.workflow_id == 351597335 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # 権限は notify と同じ理由の最小のもの（checkout せず、secrets を参照しない）
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: Fandhe-AI/actions/main-red-issue@latest
+        with:
+          workflow-id: '351597335'
+          workflow-name: Detect features (Apple Silicon)
