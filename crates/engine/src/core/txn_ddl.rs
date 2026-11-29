@@ -167,24 +167,53 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
     }
 }
 
-/// SCHEMA 配下の表の `CREATE TABLE` で、Tx 内ではまだ受理しない列の形か（writer を取る前に `0A000` にする）。
-/// ENUM 列（配列の要素を含む。型の解決が確定済みカタログを読むため。受け皿は #3609）。SERIAL・IDENTITY 列は
-/// Issue #3608 で受理済み（暗黙 SEQUENCE は同じ SCHEMA の内部キーで、表と同じ共有 write txn に積む）。
-fn schema_table_unsupported_column_form(
-    stmt: &crate::sql::allowlist::ValidatedCreateTable,
-) -> Option<SqlSurfaceError> {
-    use crate::catalog::ColumnType;
-    let has_enum = stmt.columns.iter().any(|c| match &c.ty {
-        ColumnType::Enum(_) => true,
-        ColumnType::Array(a) => a.enum_def().is_some(),
+/// 列型の構文木が ENUM 型名（別名・配列の要素を含む）を指しうるか（Issue #3609）。型名の解決が確定済み
+/// カタログに残る `ALTER TABLE` を、同じ Tx で SCHEMA 配下の型を作った後に拒否するための判定。
+fn sql_type_may_name_enum(ty: &crate::sql::ddl_column_type::SqlColumnTypeName) -> bool {
+    use crate::sql::ddl_column_type::SqlColumnTypeName as T;
+    match ty {
+        // 組み込み別名（`INT4`・`INT8`・`FLOAT4`・`FLOAT8` 等の `Alias`）は `CREATE TYPE` が予約しており、
+        // 同一 Tx の SCHEMA 配下の ENUM を指せないため対象外（既存 ENUM との衝突は実行段が拒否する）。
+        T::Enum(_) => true,
+        T::Array { elem, .. } => sql_type_may_name_enum(elem),
         _ => false,
-    });
-    if has_enum {
-        return Some(SqlSurfaceError::transaction_feature_not_supported(
-            "ENUM columns on a table inside a schema are not supported inside a transaction block yet",
-        ));
     }
-    None
+}
+
+/// `ALTER TABLE` のアクションが ENUM 型の列型を持つか（`Multiple` の子を含む。Issue #3609）。
+fn alter_table_uses_enum_type(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
+    use crate::sql::allowlist::ValidatedAlterTable as A;
+    match stmt {
+        A::AddColumn(a) => sql_type_may_name_enum(&a.column_type),
+        A::AlterColumnType(a) => sql_type_may_name_enum(&a.column_type),
+        A::Multiple(m) => m.actions.iter().any(alter_table_uses_enum_type),
+        _ => false,
+    }
+}
+
+/// `CREATE TABLE` の ENUM 列（配列の要素を含む）の型が属する SCHEMA の ID（内部キーのものだけ。重複なし。
+/// Issue #3609）。
+fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTable) -> Vec<u64> {
+    use crate::catalog::namespace::RelationKey;
+    use crate::catalog::ColumnType;
+    let mut ids: Vec<u64> = Vec::new();
+    for c in &stmt.columns {
+        let name = match &c.ty {
+            ColumnType::Enum(d) => Some(d.name()),
+            ColumnType::Array(a) => a.enum_def().map(|d| d.name()),
+            _ => None,
+        };
+        let Some(name) = name else { continue };
+        if !is_schema_key(name) {
+            continue;
+        }
+        if let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(name) {
+            if !ids.contains(&schema_id) {
+                ids.push(schema_id);
+            }
+        }
+    }
+    ids
 }
 
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
@@ -707,7 +736,7 @@ impl EngineCore {
     /// 確定済みカタログを読むため、同じ Tx の `GRANT`・`REVOKE` や別セッションの確定を見落とす）。
     /// 順序は生存確認（不在は autocommit の本体と同じ写像）→ USAGE → CREATE。ACL は自テナントの行だけを引く。
     /// 失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
-    fn recheck_schema_creation_in_write_txn(
+    pub(super) fn recheck_schema_creation_in_write_txn(
         &self,
         ctx: &PolicyContext,
         session: &SessionState,
@@ -733,6 +762,31 @@ impl EngineCore {
         crate::sql::schema_privilege::check_schema_create(session, &lookup)
     }
 
+    /// `CREATE TABLE` の ENUM 列の型が属する SCHEMA の USAGE を、Tx の共有 write txn 上で判定し直す
+    /// （Issue #3609）。修飾名の解決（`schema_resolver_for`）は確定済みカタログの ACL を読むため、同じ Tx の
+    /// `REVOKE USAGE` を見落とす。autocommit と同じ `42501` に揃える。ACL は自テナントの行だけを引く。
+    /// 失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
+    fn recheck_enum_type_schema_usage_in_write_txn(
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &crate::sql::allowlist::ValidatedCreateTable,
+    ) -> Result<(), SqlSurfaceError> {
+        for schema_id in enum_column_type_schema_ids(stmt) {
+            let lookup = |role: u64| {
+                crate::catalog::privilege::schema_privileges_in_txn(
+                    write_txn,
+                    ctx.tenant_id(),
+                    schema_id,
+                    &[role],
+                )
+                .map_err(crate::catalog::table_lookup_error)
+            };
+            crate::sql::schema_privilege::check_schema_usage(session, &lookup)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::execute_table_ddl_in_txn`] の本体（期限を張った区間の内側で実行される）。
     fn execute_table_ddl_in_txn_inner<'e>(
         &'e self,
@@ -750,14 +804,7 @@ impl EngineCore {
                     stmt.public_qualified,
                     &stmt.table_name,
                 )?;
-                // Issue #3607: SCHEMA 配下の表で未対応の列の形は、writer を取る前・カタログを読む前に拒否する
-                // （文言は文の種類だけ。名前・存在を含めない）。
                 let in_schema = is_schema_key(&stmt.table_name);
-                if in_schema {
-                    if let Some(e) = schema_table_unsupported_column_form(stmt) {
-                        return Err(e);
-                    }
-                }
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 // writer 取得後に、作成先の SCHEMA の生存・USAGE・CREATE を write txn 上で判定し直す
@@ -770,6 +817,9 @@ impl EngineCore {
                         &stmt.table_name,
                     )?;
                 }
+                // Issue #3609: 列型の ENUM 型の SCHEMA の USAGE も write txn 上で判定し直す（作成先が public の
+                // 表でも同じ）。
+                Self::recheck_enum_type_schema_usage_in_write_txn(ctx, session, write_txn, stmt)?;
                 // 永続表の FOREIGN KEY がこのセッションの一時表の名前に解決される場合は `42P16`
                 // （autocommit の腕と同じ。`IF NOT EXISTS` で同名が既にあるときは no-op 成功が先）。
                 let existing_noop = stmt.if_not_exists
@@ -875,6 +925,15 @@ impl EngineCore {
                 };
                 if is_schema_key(table_name) {
                     return Err(schema_scoped_ddl_unsupported());
+                }
+                // Issue #3609: この Tx で SCHEMA 配下の ENUM 型を作った後は、`ADD COLUMN`・`ALTER COLUMN TYPE` の
+                // 型名が確定済みカタログで解決され、同じ Tx の型を見落として別の型（`public` の同名）へ黙って
+                // 解決されうる。ENUM 型の列型を持つ形は writer を取る前に固定文言の `0A000` にする
+                // （fail-closed。名前・存在を含めない。受け皿は #3621・#3533）。
+                if txn.ddl_schema_types_created() && alter_table_uses_enum_type(stmt) {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "ALTER TABLE with an ENUM column type is not supported after creating a type inside a schema in a transaction block yet",
+                    ));
                 }
                 txn.ensure_writer(ctx)?;
                 let snap = txn.mark_ddl_started();
