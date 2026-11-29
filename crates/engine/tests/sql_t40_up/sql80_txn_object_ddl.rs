@@ -1770,6 +1770,40 @@ fn add_column_resolves_the_enum_created_in_the_same_txn_before_a_later_schema() 
     );
 }
 
+/// 組み込み型名の `ALTER COLUMN TYPE` と混在する文は、`ALTER COLUMN TYPE` を含む複数アクションが未対応なので
+/// `0A000`（autocommit と同じ）。`ADD COLUMN` の `mood` が確定済みの `s.mood` へ書き換わって `42501` になる
+/// ことはない（解決源を文単位でなく型名の位置ごとに選ぶ。Issue #3621）。
+#[test]
+fn add_column_mixed_with_builtin_alter_type_is_not_rewritten_to_a_later_schema_type() {
+    let (core, _g) = new_core("sql3621-mixed");
+    let mut session = ddl_session();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TYPE s.mood AS ENUM ('a')",
+        "CREATE TABLE ta (id BIGINT PRIMARY KEY, v INT)",
+        "SET search_path TO public, s",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TYPE public.mood AS ENUM ('b')",
+    );
+    let e = tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE ta ADD COLUMN m mood, ALTER COLUMN v TYPE BIGINT",
+    )
+    .expect_err("mixed");
+    assert_eq!(e.wire_code(), "0A000", "{e}");
+}
+
 /// 拡張クエリ（Describe と Bind 前の再解決）でも ADD COLUMN は同じ Tx で作った `public.mood` を使う。
 #[test]
 fn extended_query_add_column_resolves_the_enum_created_in_the_same_txn() {
