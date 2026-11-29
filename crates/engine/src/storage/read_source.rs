@@ -38,11 +38,15 @@
 //! つもりで空の索引・台帳テーブルが作られ COMMIT で永続化されるのを避けるため、
 //! `WriteTransaction` 実装は `list_tables` で存在を確認してから開き、無ければ
 //! `TableError::TableDoesNotExist` を返す（`ReadTransaction` と同じ契約）。
+//! [`ExistenceCachedWriteTxn`] は存在確認だけを 1 回の名前解決内で共有する派生で、書き込みを挟まない
+//! 呼び出しの中でのみ使う（Issue #3673）。
 
 use std::borrow::Borrow;
 use std::ops::RangeBounds;
 
-use redb::{Key, ReadableTable, ReadableTableMetadata, TableDefinition, TableError, Value};
+use redb::{
+    Key, ReadableTable, ReadableTableMetadata, TableDefinition, TableError, TableHandle, Value,
+};
 
 /// 読み取り本体が行テーブル・カタログ・索引テーブルを開くための入力源。
 /// 実装は [`redb::ReadTransaction`]（確定済みスナップショット）と
@@ -147,15 +151,9 @@ impl ReadSource for redb::WriteTransaction {
         &'s self,
         def: TableDefinition<'_, K, V>,
     ) -> Result<Self::Table<'s, K, V>, TableError> {
-        use redb::TableHandle;
         // 存在しないテーブルを `open_table` が作成してしまう副作用を避ける
         // （モジュールドキュメント「副作用の禁止」）。
-        crate::storage::table_listing::count_write_txn_list_tables();
-        let exists = self
-            .list_tables()
-            .map_err(TableError::Storage)?
-            .any(|handle| handle.name() == def.name());
-        if !exists {
+        if !write_txn_table_exists(self, def.name())? {
             return Err(TableError::TableDoesNotExist(def.name().to_string()));
         }
         // 許可（clippy::disallowed_methods）: 戻り値は変更系を公開しない [`WriteTxnReadTable`] に
@@ -165,6 +163,75 @@ impl ReadSource for redb::WriteTransaction {
         #[allow(clippy::disallowed_methods)]
         let table = redb::WriteTransaction::open_table(self, def);
         table.map(WriteTxnReadTable)
+    }
+
+    fn snapshot(&self) -> Option<&redb::ReadTransaction> {
+        None
+    }
+}
+
+/// write txn に物理表 `name` が在るか（`list_tables` の全件走査。中断の確認点は従来どおり無い）。
+/// [`ReadSource`] の `WriteTransaction` 実装と [`ExistenceCachedWriteTxn`] が共有する存在確認の本体。
+fn write_txn_table_exists(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<bool, TableError> {
+    crate::storage::table_listing::count_write_txn_list_tables();
+    Ok(write_txn
+        .list_tables()
+        .map_err(TableError::Storage)?
+        .any(|handle| handle.name() == name))
+}
+
+/// [`ExistenceCachedWriteTxn`] が共有する、物理表名ごとの存在確認の結果（表のハンドルは持たない）。
+/// 1 回の名前解決の呼び出しのローカルとして作り、Tx・セッション・文へ持ち上げない。
+#[derive(Default)]
+pub(crate) struct TableExistenceCache(std::cell::RefCell<Vec<(String, bool)>>);
+
+/// 共有 write txn の読み取り源で、内部表の存在確認（`list_tables` の全件走査）を
+/// [`TableExistenceCache`] で共有するもの（Issue #3673。SQL-80 のポインタ）。
+/// 呼び出し元は `core::EngineCore::with_search_path_lookup_src` の `Writer` の SCHEMA の ID・USAGE の解決で、
+/// search_path の要素数に比例して SCHEMAS・ACL・OWNERS の存在確認が繰り返されるのを 1 表 1 回に抑える。
+///
+/// 共有の前提は「キャッシュの寿命の間に write txn へ書き込みが無い」こと。同じ Tx の `CREATE SCHEMA`・`GRANT`・
+/// `ALTER ... OWNER`・`ROLLBACK TO` で答えが変わりうるため、1 回の名前解決を超えて持ち上げてはならない。
+/// 書き込みを挟むと無い表を「在る」と誤認し、`open_existing_table_read_only` が表を作りうる。
+/// [`ReadSource::snapshot`] は `None`（世代キャッシュへ未 commit の内容を載せない構造的ゲートの維持）。
+pub(crate) struct ExistenceCachedWriteTxn<'w, 'c> {
+    txn: &'w redb::WriteTransaction,
+    cache: &'c TableExistenceCache,
+}
+
+impl<'w, 'c> ExistenceCachedWriteTxn<'w, 'c> {
+    /// `txn` と、この呼び出しのローカルな `cache` から作る。
+    pub(crate) fn new(txn: &'w redb::WriteTransaction, cache: &'c TableExistenceCache) -> Self {
+        Self { txn, cache }
+    }
+
+    fn exists(&self, name: &str) -> Result<bool, TableError> {
+        if let Some((_, v)) = self.cache.0.borrow().iter().find(|(n, _)| n == name) {
+            return Ok(*v);
+        }
+        let v = write_txn_table_exists(self.txn, name)?;
+        self.cache.0.borrow_mut().push((name.to_string(), v));
+        Ok(v)
+    }
+}
+
+impl ReadSource for ExistenceCachedWriteTxn<'_, '_> {
+    type Table<'s, K: Key + 'static, V: Value + 'static>
+        = WriteTxnReadTable<'s, K, V>
+    where
+        Self: 's;
+
+    fn open_table<'s, K: Key + 'static, V: Value + 'static>(
+        &'s self,
+        def: TableDefinition<'_, K, V>,
+    ) -> Result<Self::Table<'s, K, V>, TableError> {
+        if !self.exists(def.name())? {
+            return Err(TableError::TableDoesNotExist(def.name().to_string()));
+        }
+        open_existing_table_read_only(self.txn, def)
     }
 
     fn snapshot(&self) -> Option<&redb::ReadTransaction> {
