@@ -14247,9 +14247,10 @@ impl Storage {
         // 削除した表が所有する SEQUENCE（SERIAL 等）を同じ txn で道連れにする（TABLE-24・
         // Issue #1694）。表の行は上で消えているため、削除対象外の表の DEFAULT が参照している場合
         // だけ `DependentObjectsStillExist`（`2BP01`。RESTRICT・CASCADE とも。DEFAULT は連鎖削除しない）。
-        let dropped_sequence_ids = sequence::drop_owned_sequences_in_txn(write_txn, |owner| {
-            existing.contains(&owner.table.as_str())
-        })?;
+        let dropped_sequence_ids =
+            sequence::drop_owned_sequences_in_txn(write_txn, &[], |owner| {
+                existing.contains(&owner.table.as_str())
+            })?;
         // TABLE-15・Issue #1363: 全削除済み・commit 前の同期点（feature 限定。既定ビルドでは消える）。
         #[cfg(feature = "test-sync-points")]
         self.sync_point(crate::test_sync::SyncPoint::DropTableBeforeCommit);
@@ -14388,6 +14389,14 @@ impl Storage {
         Ok(())
     }
 
+    /// 既定値が SEQUENCE 由来（SERIAL の `DEFAULT nextval`・IDENTITY）か。
+    fn is_sequence_default(default: &ColumnDefault) -> bool {
+        matches!(
+            default,
+            ColumnDefault::Sequence(_) | ColumnDefault::Identity { .. }
+        )
+    }
+
     /// [`Self::alter_table_add_column_with_limit`] の txn 開始前検査（カタログ・行に依存しない
     /// 判定のみ）。複数アクション経路（Issue #1633）も同じ検査を通す。有効列数上限を返す。
     pub(crate) fn prevalidate_add_column(
@@ -14404,6 +14413,23 @@ impl Storage {
         if column.generated.is_some() {
             return Err(CatalogError::Invalid(
                 "generated column cannot be added without computing existing rows".to_string(),
+            ));
+        }
+        // SEQUENCE を既定値に持つ列（SERIAL・IDENTITY）は既存行への採番の埋め戻しを伴うため、カタログだけを
+        // 書くこの経路では作らせない（fail-closed。Issue #3605。追加は
+        // [`Self::alter_table_add_implicit_sequence_column_in_txn`] だけが行う）。
+        if column
+            .default_expr
+            .as_ref()
+            .is_some_and(Self::is_sequence_default)
+            || column
+                .fill_value
+                .as_ref()
+                .is_some_and(Self::is_sequence_default)
+        {
+            return Err(CatalogError::Invalid(
+                "sequence-backed column cannot be added without numbering existing rows"
+                    .to_string(),
             ));
         }
         // 時刻値関数の DEFAULT は既存行の補完値を固定できず、読み出し時補完が常に失敗して
@@ -14469,6 +14495,20 @@ impl Storage {
                 "generated column cannot be added without computing existing rows".to_string(),
             ));
         }
+        if column
+            .default_expr
+            .as_ref()
+            .is_some_and(Self::is_sequence_default)
+            || column
+                .fill_value
+                .as_ref()
+                .is_some_and(Self::is_sequence_default)
+        {
+            return Err(CatalogError::Invalid(
+                "sequence-backed column cannot be added without numbering existing rows"
+                    .to_string(),
+            ));
+        }
         Self::add_column_to_catalog_in_txn(
             write_txn,
             table_name,
@@ -14530,6 +14570,31 @@ impl Storage {
             crate::column_rewrite::ConversionOutcome::Done => Ok(()),
             crate::column_rewrite::ConversionOutcome::Failed(e) => Err(AlterCheckError::Sql(e)),
         }
+    }
+
+    /// `ALTER TABLE ... ADD COLUMN ... SERIAL|IDENTITY` の write txn 内本体（TABLE-24・SQL-80・Issue #3605）。
+    /// `sql::ddl` の暗黙 SEQUENCE 列の追加 helper（単一アクションと複数アクション・Tx が共有）が、型解決・列名
+    /// 重複・IDENTITY の意味検証を済ませて呼ぶ。暗黙 SEQUENCE の作成・列の追加・全テナント・全可視性の既存行への
+    /// 採番の埋め戻し・所有者の設定を同じ write txn で行う（本体は [`sequence::add_column_with_implicit_sequence_in_txn`]）。
+    /// 失敗は commit せず txn を破棄する呼び出し元の責務。作った SEQUENCE の内部 ID を返す。
+    pub(crate) fn alter_table_add_implicit_sequence_column_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        table_name: &str,
+        column: ColumnDef,
+        params: &sequence::SequenceParams,
+        identity: Option<IdentityKind>,
+        max_columns: usize,
+    ) -> std::result::Result<u64, AlterCheckError> {
+        sequence::add_column_with_implicit_sequence_in_txn(
+            self.sequence_allocator(),
+            write_txn,
+            table_name,
+            column,
+            params,
+            identity,
+            max_columns,
+        )
     }
 
     /// 列をカタログへ足す共通本体（行は読まない）。列を足す前と後のスキーマを返す。
@@ -14745,15 +14810,19 @@ impl Storage {
     /// スキーマに対して依存検査したうえで同じ txn で削除する（Issue #1694。`DROP COLUMN` 直後に検査すると、
     /// 同じ文で除去される `DEFAULT nextval` 依存まで `2BP01` になり記述順で結果が変わるため）。
     /// 返す内部 ID は commit 成功後に `SequenceAllocator::evict` するための値。
+    ///
+    /// `keep_sequence_ids` は同じ文で作った暗黙 SEQUENCE の内部 ID（`DROP COLUMN m, ADD COLUMN m SERIAL` の
+    /// 新しい列の SEQUENCE。所有者の列名が同じでも道連れに消さない。Issue #3605）。
     pub(crate) fn drop_owned_sequences_of_columns_in_txn(
         write_txn: &redb::WriteTransaction,
         table_name: &str,
         columns: &[String],
+        keep_sequence_ids: &[u64],
     ) -> Result<Vec<u64>> {
         if columns.is_empty() {
             return Ok(Vec::new());
         }
-        sequence::drop_owned_sequences_in_txn(write_txn, |owner| {
+        sequence::drop_owned_sequences_in_txn(write_txn, keep_sequence_ids, |owner| {
             owner.table == table_name && columns.contains(&owner.column)
         })
     }
@@ -14957,7 +15026,7 @@ impl Storage {
         // と同じ。所有者が宙に浮く状態を作らない）。他の列の `DEFAULT nextval` が参照していれば
         // `DependentObjectsStillExist`。削除した内部 ID は呼び出し側へ返し、commit 成功後に
         // メモリ上の現在値を `SequenceAllocator::evict` で捨てさせる（カーソル枯渇の防止）。
-        sequence::drop_owned_sequences_in_txn(write_txn, |owner| {
+        sequence::drop_owned_sequences_in_txn(write_txn, &[], |owner| {
             owner.table == table_name && owner.column == column_name
         })
     }

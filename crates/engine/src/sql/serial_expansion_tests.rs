@@ -660,6 +660,9 @@ fn ledger_replay_does_not_consume_serial_value() {
 }
 
 /// 未対応の形は fail-closed で SQLSTATE を固定して拒否し、SEQUENCE も表も作らない。
+// tracked: #3604
+// intentional: docs/design/sequence-namespace-and-ledger.md
+// 一時表の SERIAL は #3604 で要否を決める。`SERIAL[]` は PostgreSQL と同じく型として存在しない配列のため拒否する。
 #[test]
 fn unsupported_forms_are_rejected_without_side_effects() {
     let (_p, _g, core) = fixture("serial-reject");
@@ -702,8 +705,7 @@ fn unsupported_forms_are_rejected_without_side_effects() {
         "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT)",
     );
     for (sql, expected) in [
-        ("ALTER TABLE t ADD COLUMN m SERIAL", "0A000"),
-        ("ALTER TABLE t ADD COLUMN m BIGSERIAL", "0A000"),
+        ("ALTER TABLE t ADD COLUMN m SERIAL[]", "0A000"),
         ("ALTER TABLE t ALTER COLUMN v TYPE serial", "42704"),
     ] {
         assert_eq!(code(&core, "sys", sql), expected, "{sql}");

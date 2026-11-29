@@ -1470,8 +1470,7 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   `statement_timeout` に当たると `CatalogError::Interrupted` で文を打ち切る（`57014`。Tx の上限なら `54000`）。writer を保持したまま
   長く作り続けない
 - `IF NOT EXISTS` で既存名のときは何も作らず、DDL の印も立てない
-- 引き続き `0A000` にする形: `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY（構文段で autocommit と共通。既存行への採番補完が要る。
-  受け皿は #3533）、一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表は `CREATE TABLE` だけ #3607 で受理に変えた（SERIAL・IDENTITY 列は #3608 で受理に変えた）
+- 引き続き `0A000` にする形: 一時表の SERIAL・IDENTITY（autocommit と共通。暗黙 SEQUENCE を永続カタログへ作れない）、SCHEMA 配下の表は `CREATE TABLE` だけ #3607 で受理に変えた（SERIAL・IDENTITY 列は #3608 で受理に変えた）
 - テスト: `sql80_txn_serial_columns.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`〔作成前後の savepoint〕・暗黙 SEQUENCE 作成後の表の作成失敗・再作成時の命名・再利用 ID・`IF NOT EXISTS`・事前検査の失敗・3 テナント・
   再オープン後の継続、作成途中の失敗の網羅〔失敗の種類 x savepoint x 終わり方の表駆動。期限切れの軸は Issue #3611 で、即時確認点も数えるプローブ `install_fire_after_checks_counting_immediate` と発火位置の観測口 `probe_fired_site` により、`column`・`name_candidates`・`owner`・`acl`・`final` の発火位置を `Sp` ごとに網羅し、部分書き込みの後と最後の確認点での `ROLLBACK TO`・`COMMIT`・復帰後の再作成を固定する〕）と wire の暗黙 Tx（`wire_proto/sql80_txn_table_ddl.rs`）。拒否を固定していた `sql80_txn_table_ddl.rs` の関数は SERIAL の行を外した
 - PostgreSQL 17 との照合: 主要シナリオ（COMMIT 後の採番、ROLLBACK 後の `42P01`、作り直し後の採番、`ROLLBACK TO`、`IF NOT EXISTS`、
@@ -1947,11 +1946,35 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   同じ Tx の親子表、同名の `public` の表を変えないこと、拡張 Execute の拒否、DROP 済み SCHEMA、テナント境界、再オープン、残す拒否）。wire は
   `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。`table27_search_path.rs` の「Tx 内 DDL は `0A000`」の固定は受理の検査へ置き換えた。
 
+## #3609 の実装記録（SCHEMA 配下の ENUM 型を同じ Tx の表の列型に使う。SQL-80・SQL-31・TABLE-14・TABLE-27・TASK-349 のポインタ。親 #3606・#3533 の F2）
+
+- **受理する形**: Tx 内の `CREATE TYPE <schema>.<name>`（内部キー `#<id>.<name>`）と、SCHEMA 配下の表の ENUM 列（スカラ・配列の要素）。
+  `core/txn_ddl_objects.rs` の `CreateType` の腕が SCHEMA 配下の型を一律に `0A000` にする検査をやめ、`core/txn_ddl.rs` の
+  `schema_table_unsupported_column_form`（#3608 で SERIAL・IDENTITY の拒否を外し、本 Issue で ENUM の拒否も外したため関数ごと削除）。
+- **判定順（`CREATE TYPE`）**: DDL 権限 → `require_creation_target` → precheck → writer の取得 → 内部キーのときは
+  `recheck_schema_creation_in_write_txn`（生存確認 → USAGE → CREATE。write txn 上）→ DDL の印 → 本体。public の型は従来の再判定のまま。
+  型の本体は `create_enum_type_in_txn` が SCHEMA の生存も確認する。
+- **型の SCHEMA の USAGE（D3）**: 修飾名（`s2.mood`）の解決は確定済みカタログの ACL を読むため、列型の ENUM 型の SCHEMA の USAGE を、
+  writer 取得後に write txn 上で判定し直す（`recheck_enum_type_schema_usage_in_write_txn`）。ACL は自テナントの行だけを引く。
+  失敗は印の前に返る。逆向き（同じ Tx で `GRANT USAGE` した直後に修飾名で解決する形）は解析段で `42501` になる（拒否側。受け皿 #3533）。
+- **`ALTER TABLE` の fail-closed のゲート（D4）**: `CREATE TABLE` と `DROP TYPE` の未修飾の型名は共有 write txn の `search_path` で解決するが、
+  `ALTER TABLE` の `ADD COLUMN`・`ALTER COLUMN TYPE` は確定済みカタログで解決する。同じ Tx で作った SCHEMA 配下の型を見落とし、
+  `public` の同名の型へ黙って解決される形を、ゲート無しで再現できることをテストで確かめた。`TxnDdlState::schema_types_created` の印
+  （`ROLLBACK TO` でも戻さない）が立った後は、ENUM 型の列型（別名・配列の要素・`Multiple` の子を含む）を持つ `ALTER TABLE` を、writer を取る前に
+  固定文言の `0A000` にする。緩めるのは #3621（`ADD COLUMN` の結線）・#3533。
+- **拡張クエリ**: 型だけを作った Tx は `schema_relations_created` を立てない（Bind が型名を引く `CREATE TABLE`・`DROP TYPE` は共有 write txn を見る）。
+- **変えないもの**: autocommit の腕・`require_creation_target` 本体・catalog 層・`sql::ddl` の `*_in_txn` 本体・D7（public の表 ⇄ SCHEMA 配下の型の `42501`）・
+  Tx 内の SCHEMA 配下の `DROP TYPE`（`0A000`。受け皿 #3533）。
+- **テスト**: `sql80_txn_schema_enum.rs`（savepoint の位置 × COMMIT・ROLLBACK の matrix、列の形、`search_path` の autocommit との差分検査、
+  D7 の比較、`ALTER TABLE` のゲート、`DROP SCHEMA`、テナント境界、再オープン）。wire は `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。
+  既知の穴: 同じ Tx の `REVOKE USAGE` を write txn 上の再判定が反映する越境側は、`REVOKE` が SCHEMA の所有者にしか打てず所有者が暗黙の権限を
+  持つため、結合テストでは再現できていない（受け皿 #3533）。
+
 ## #3608 の実装記録（SCHEMA 配下の表の Tx 内 `CREATE TABLE` の SERIAL・IDENTITY 列。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3606・#3533）
 
 - **受理する形**: SCHEMA 配下の表の SERIAL 系（SMALLSERIAL・SERIAL・BIGSERIAL）と IDENTITY 列（`ALWAYS`・`BY DEFAULT`、オプション付き）。
   `core/txn_ddl.rs` の `schema_table_unsupported_column_form` から SERIAL・IDENTITY の拒否を外した。残す拒否は ENUM 列（#3609）だけ。
-  `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY は #3605。
+  `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY は #3605 で受理に変えた。
 - **暗黙 SEQUENCE**: 判定順の後半（再判定 → precheck → DDL の印 → 本体）は #3607 のまま。本体は public と共有の
   `create_table_with_implicit_sequences_in_txn` で、暗黙 SEQUENCE を表と同じ SCHEMA の内部キー（`#<id>.<name>`）で、表と同じ共有 write txn に積む。
   COMMIT で一括確定し、ROLLBACK・作成前の savepoint への `ROLLBACK TO` で表と一緒に消える（払い出し済みの値は戻らない。作り直すと START から）。
@@ -1968,3 +1991,37 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テスト**: `sql80_txn_schema_serial_columns.rs`（列の種類、COMMIT・ROLLBACK・`ROLLBACK TO`、衝突番号、途中失敗の matrix〔失敗の種類 ×
   savepoint の位置 × 終わり方。期限切れは位置を掃引〕、内部 ID の再利用、`IF NOT EXISTS`、precheck の復帰、3 テナント、再オープン、
   エラー文言、`search_path` の解決〔先順位の SCHEMA・`public` 先頭〕）。`sql80_txn_schema_table.rs` の拒否固定は ENUM に絞った。
+
+## #3605 の実装記録（Tx 内の `ALTER TABLE ... ADD COLUMN` の SERIAL・IDENTITY。SQL-80・SQL-31・TABLE-24・TABLE-5・TASK-349 のポインタ。親 #3533）
+
+- **受理する形**: `ALTER TABLE <表> ADD COLUMN <列> {SMALLSERIAL|SERIAL|BIGSERIAL}` と
+  `ADD COLUMN <列> <整数型> GENERATED {ALWAYS|BY DEFAULT} AS IDENTITY [(<SEQUENCE オプション>)]`。単一アクションと
+  複数アクション（`ADD COLUMN a SERIAL, ADD COLUMN b BIGSERIAL` 等）のどちらも、Tx 内と autocommit の両方で受理する
+  （autocommit も受理に変えたのは、拒否が構文段で共通で、本体を共有する方針〔第 2 の DDL 実行器を作らない〕のため。
+  autocommit だけ拒否を残すと Tx だけが受理する逆転になり、受け皿の Issue も無い。自動運転下の判断で、人間の確認が要る）。
+- **1 つの write txn**: 暗黙 SEQUENCE（`<table>_<col>_seq`）の作成・列の追加・既存行への採番の埋め戻し・所有者の設定を
+  同じ共有 write txn で行う（`catalog::sequence::add_column_with_implicit_sequence_in_txn`）。COMMIT で一括確定し、
+  ROLLBACK・ADD 前の savepoint への `ROLLBACK TO` で列・SEQUENCE・状態行が一緒に消える。ADD 後の savepoint へ戻した場合は
+  列と SEQUENCE が残る。再利用された内部 ID の古いカーソルは `create_sequence_in_txn_evicting` が捨てる（#3315）。
+- **埋め戻し**（`column_rewrite::backfill_serial_column_in_txn`）: 全テナント・全可視性の既存行を行キー `(tenant, rowid)` の順に
+  書き直す（TABLE-5 の O(1) の fast default の例外。生成列の ADD COLUMN〔#3330〕と同じ走査）。採番はテナントごとに
+  START から（TABLE-24 (2)）。テナントの連続区間が終わるたびに状態行を 1 回書く（`BackfillNumbering`。メモリは 1 テナント分で、
+  `SequenceAllocator` のメモリ上のカーソルは作らない）。同じ Tx で ADD より前に INSERT した行も埋め戻される。
+  上限到達（NO CYCLE）は `2200H`、行サイズ超過は `54000`。いずれも値・テナント・行 id を含まない固定文言で、commit せず txn を破棄する。
+- **判定順**: 構文段（カタログ非参照。組み合わせ規則は `CREATE TABLE` と同じ SQLSTATE）→ 実行段（`sql::ddl::add_implicit_sequence_column_in_txn`:
+  txn 内のスキーマ取得 → `IF NOT EXISTS` の skip〔SEQUENCE を作らず DDL の印も巻き戻す〕→ 型解決 → 行識別方式 → 列名重複 `42701` →
+  IDENTITY のオプションの意味検証 `22023` → catalog 層の本体）。書き込みの前に決まる判定を先に行う。
+- **中断**: 名前付きの確認点 `add_column_sequence`・`name_candidates`・`add_column_backfill`（行ループ。間引き付き）・
+  `add_column_owner`・`add_column_final`（成功を返す直前）。Tx の持続時間上限・`statement_timeout` で `57014` 系になり、何も残らない。
+- **最下層ガード**: カタログだけを書く `prevalidate_add_column`・`alter_table_add_column_in_txn` は、SEQUENCE 由来の既定値
+  （`ColumnDefault::Sequence`・`Identity`）を持つ列を `Invalid` で拒否する（既存行に値が入らない列を作らせない）。
+- **複数アクション**: `DROP COLUMN m, ADD COLUMN m SERIAL` で、新しい列の暗黙 SEQUENCE が、旧 `m` の所有 SEQUENCE の一括削除に
+  巻き込まれないよう、同じ文で作った SEQUENCE の内部 ID を一括削除の対象から除く。既知の差: 旧 SEQUENCE が文の途中まで残るため、
+  新しい SEQUENCE の名前は `t_m_seq1` になる（PostgreSQL は `t_m_seq`）。
+- **既知の差・対象外**: 表の所有者の既定 ACL（`ALTER DEFAULT PRIVILEGES`）は暗黙 SEQUENCE へ適用しない（暗黙の採番は表の INSERT 権限だけで通り、
+  ACL が効くのは明示の `nextval('<名前>')` だけ。付けない側は fail-closed）。上限到達の `2200H` の成否は他テナントの行数に依存する
+  （利用者が `MAXVALUE`・SMALLSERIAL を選んだ場合に限り、DDL 権限を持つ運用者にだけ観測できる。生成列の評価エラーと同じ、共有資源の DDL の既知の性質）。
+  SCHEMA 配下の表の Tx 内 `ALTER` は従来どおり `0A000`（受け皿 #3606）。一時表の SERIAL・IDENTITY は #3604。
+- **テスト**: `sql80_txn_add_column_serial.rs`（列の種類、テナントごとの埋め戻しと続きの採番、同じ Tx での INSERT、ROLLBACK・
+  `ROLLBACK TO`〔ADD の前後〕、`IF NOT EXISTS`、複数アクション、3 テナント、再オープン、autocommit、SCHEMA 配下の表の autocommit、
+  従来方式の表の拒否、失敗の種類 × savepoint の位置 × 終わり方の matrix）と wire（`sql3610_txn_serial_identity.rs`）。

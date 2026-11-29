@@ -1014,6 +1014,27 @@ pub(crate) fn execute_alter_table_add_column(
             action,
         });
     }
+    // SERIAL・IDENTITY 列（TABLE-24・SQL-80・Issue #3605）。暗黙 SEQUENCE の作成・列の追加・既存行への採番の
+    // 埋め戻しを 1 つの write txn で行う（部分状態を残さない）。複数アクション・Tx と同じ helper を共有する。
+    if stmt.serial.is_some() || stmt.identity.is_some() {
+        let action = storage
+            .alter_table_in_single_txn(&stmt.table_name, |txn| {
+                let (action, apply) = add_implicit_sequence_column_in_txn(
+                    storage,
+                    txn,
+                    &stmt.table_name,
+                    stmt,
+                    limits,
+                    &mut Vec::new(),
+                )?;
+                Ok((action, apply == AlterApply::Applied, Vec::new()))
+            })
+            .map_err(|e| map_alter_check_error_add_column(storage, &stmt.table_name, e))?;
+        return Ok(AlterTableOutcome {
+            table_name: stmt.table_name.clone(),
+            action,
+        });
+    }
     let column = build_add_column_def(storage, stmt, limits, None)?;
     match storage.alter_table_add_column_with_limit(
         &stmt.table_name,
@@ -1114,6 +1135,116 @@ fn add_generated_column_in_txn(
         AlterCheckError::Catalog(c) => alter_in_txn_error(c, map_add_column_error),
         other => other,
     })?;
+    Ok((
+        AlterTableAction::AddColumn {
+            column_name: stmt.column_name.clone(),
+        },
+        AlterApply::Applied,
+    ))
+}
+
+/// 単一アクション経路の ADD COLUMN の `AlterCheckError` を SQL 表層の契約へ写す
+/// （`TableNotFound` は確定済みカタログで `42P01`／`42809` を判別する）。
+fn map_alter_check_error_add_column(
+    storage: &Storage,
+    table_name: &str,
+    e: AlterCheckError,
+) -> SqlSurfaceError {
+    match e {
+        AlterCheckError::Catalog(CatalogError::TableNotFound(_)) => {
+            undefined_table_or_view(storage, table_name)
+        }
+        AlterCheckError::Catalog(other) => map_add_column_error(other),
+        AlterCheckError::Sql(sql_err) => sql_err,
+    }
+}
+
+/// SERIAL 系の暗黙 SEQUENCE の定義値（`CREATE TABLE` と `ADD COLUMN` が共有。TABLE-24・Issue #1694・#3605）。
+fn serial_sequence_params(
+    kind: crate::sql::ddl_column_type::SerialKind,
+) -> crate::catalog::sequence::SequenceParams {
+    crate::catalog::sequence::SequenceParams {
+        increment: 1,
+        min_value: 1,
+        max_value: kind.max_value(),
+        start: 1,
+        cycle: false,
+    }
+}
+
+/// SERIAL・IDENTITY 列の ADD COLUMN を write txn 内で適用する共有 helper（TABLE-24・SQL-80・Issue #3605）。
+/// 単一アクション経路（[`execute_alter_table_add_column`]）と複数アクション・Tx 経路
+/// （[`apply_alter_action_in_txn`]）が呼ぶ。呼び出し元は DDL 権限ゲートと表の存在確認を済ませている。
+///
+/// 判定順（決定的。書き込みの前に決まるものを先に判定する）: txn 内のスキーマ取得 → `IF NOT EXISTS` の skip
+/// （SEQUENCE を作らない）→ 型名解決（[`build_add_column_def`]）→ 採番方式以外の行識別方式の表は `0A000` →
+/// 列名の重複 → IDENTITY のオプションの意味検証（`22023`）→ カタログ層の本体
+/// （`Storage::alter_table_add_implicit_sequence_column_in_txn`。暗黙 SEQUENCE の作成・列の追加・既存行への
+/// 採番の埋め戻し・所有者の設定）。判定は txn 内のスキーマで行うので TOCTOU を作らない。失敗は固定文言で返り、
+/// 呼び出し元は commit せず txn を破棄する。作った SEQUENCE の内部 ID を `created_sequence_ids` へ積む
+/// （複数アクションの一括削除から除くため）。
+fn add_implicit_sequence_column_in_txn(
+    storage: &Storage,
+    txn: &redb::WriteTransaction,
+    table_name: &str,
+    stmt: &ValidatedAlterTableAddColumn,
+    limits: &SchemaLimits,
+    created_sequence_ids: &mut Vec<u64>,
+) -> Result<(AlterTableAction, AlterApply), AlterCheckError> {
+    let schema = crate::catalog::get_table_schema_in_txn_impl(txn, table_name, false)
+        .map_err(|e| alter_in_txn_error(e, map_add_column_error))?;
+    if stmt.if_not_exists && schema.columns.iter().any(|c| c.name == stmt.column_name) {
+        return Ok((
+            AlterTableAction::AddColumnSkipped {
+                column_name: stmt.column_name.clone(),
+            },
+            AlterApply::Unchanged,
+        ));
+    }
+    let column = build_add_column_def(storage, stmt, limits, None).map_err(AlterCheckError::Sql)?;
+    // 採番方式以外の表（NoSQL 表層が作る従来方式・移行済みの従来方式）は、挿入が暗黙 SEQUENCE の既定値を
+    // 採番するかを確認できていないため、安全側に倒して拒否する（fail-closed）。
+    // intentional: docs/design/sequence-namespace-and-ledger.md
+    if schema.row_identity() != crate::catalog::RowIdentity::Allocated {
+        return Err(AlterCheckError::Sql(
+            SqlSurfaceError::feature_not_supported(
+                "serial and identity columns cannot be added to this table surface",
+            ),
+        ));
+    }
+    if schema.columns.iter().any(|c| c.name == stmt.column_name) {
+        return Err(alter_in_txn_error(
+            CatalogError::ColumnAlreadyExists(stmt.column_name.clone()),
+            map_add_column_error,
+        ));
+    }
+    let (params, identity) = match (&stmt.serial, &stmt.identity) {
+        (Some(kind), None) => (serial_sequence_params(*kind), None),
+        (None, Some((kind, options))) => (
+            resolve_identity_sequence_params(&column.ty, options).map_err(AlterCheckError::Sql)?,
+            Some(*kind),
+        ),
+        // 構文段が排他にしている（多層防御。fail-closed）。
+        _ => {
+            return Err(AlterCheckError::Sql(SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            }))
+        }
+    };
+    let seq_id = storage
+        .alter_table_add_implicit_sequence_column_in_txn(
+            txn,
+            table_name,
+            column,
+            &params,
+            identity,
+            limits.max_table_columns(),
+        )
+        .map_err(|e| match e {
+            AlterCheckError::Catalog(c) => alter_in_txn_error(c, map_add_column_error),
+            other => other,
+        })?;
+    created_sequence_ids.push(seq_id);
     Ok((
         AlterTableAction::AddColumn {
             column_name: stmt.column_name.clone(),
@@ -1456,6 +1587,9 @@ fn run_alter_actions_in_txn(
     let mut live_checked = false;
     // DROP COLUMN した列名。所有 SEQUENCE の削除・依存検査は全アクション適用後に行う。
     let mut dropped_columns: Vec<String> = Vec::new();
+    // 同じ文で作った暗黙 SEQUENCE の内部 ID（`DROP COLUMN m, ADD COLUMN m SERIAL` の新しい SEQUENCE を、
+    // 同名の列の所有 SEQUENCE の一括削除から守る。Issue #3605）。
+    let mut created_sequence_ids: Vec<u64> = Vec::new();
     for &i in &order {
         let Some(action) = actions.get(i) else {
             continue;
@@ -1475,6 +1609,7 @@ fn run_alter_actions_in_txn(
             limits,
             &mut dropped_columns,
             enum_in_txn,
+            &mut created_sequence_ids,
         )?;
         changed |= apply == AlterApply::Applied;
         if let Some(slot) = results.get_mut(i) {
@@ -1488,9 +1623,13 @@ fn run_alter_actions_in_txn(
         .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
     // 全アクション適用後のスキーマで、削除列が所有する SEQUENCE の依存検査・削除を行う
     // （同じ文で DEFAULT を外した／参照列を落とした場合は依存なしとして通す）。
-    let dropped_sequence_ids =
-        Storage::drop_owned_sequences_of_columns_in_txn(txn, table_name, &dropped_columns)
-            .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
+    let dropped_sequence_ids = Storage::drop_owned_sequences_of_columns_in_txn(
+        txn,
+        table_name,
+        &dropped_columns,
+        &created_sequence_ids,
+    )
+    .map_err(|e| alter_in_txn_error(e, map_drop_alter_column_error))?;
     Ok((results, changed, dropped_sequence_ids))
 }
 
@@ -1997,6 +2136,7 @@ fn alter_in_txn_error(
 /// txn 内から `Storage` の write txn を開く API は呼ばない（書き込みゲートの再入で `55P03`
 /// になるため）。`ENUM` 型名の解決元は `enum_in_txn` で決まる。真（共有 write txn の Tx 経路。
 /// Issue #3621）なら `txn` 上で解決し、偽（autocommit）なら読み取り専用の `storage` 経由の確定済みカタログ。
+#[allow(clippy::too_many_arguments)] // 共有 write txn の状態（削除列・採番 ID・ENUM 解決源）を引き回すため 8 引数
 fn apply_alter_action_in_txn(
     storage: &Storage,
     txn: &redb::WriteTransaction,
@@ -2005,6 +2145,7 @@ fn apply_alter_action_in_txn(
     limits: &SchemaLimits,
     dropped_columns: &mut Vec<String>,
     enum_in_txn: bool,
+    created_sequence_ids: &mut Vec<u64>,
 ) -> Result<(AlterTableAction, AlterApply), AlterCheckError> {
     use crate::catalog::{get_table_schema_in_txn, get_table_schema_in_txn_impl};
     match action {
@@ -2030,6 +2171,18 @@ fn apply_alter_action_in_txn(
                     expr,
                     limits,
                     enum_in_txn,
+                );
+            }
+            // SERIAL・IDENTITY 列は暗黙 SEQUENCE の作成と既存行への採番の埋め戻しを伴うため、専用の helper
+            // （単一アクション経路と共有）で適用する（Issue #3605）。
+            if stmt.serial.is_some() || stmt.identity.is_some() {
+                return add_implicit_sequence_column_in_txn(
+                    storage,
+                    txn,
+                    table_name,
+                    stmt,
+                    limits,
+                    created_sequence_ids,
                 );
             }
             let column = build_add_column_def(storage, stmt, limits, enum_in_txn.then_some(txn))
@@ -3326,7 +3479,7 @@ fn implicit_sequences_in_column_order(
     schema: &TableSchema,
     validated: &ValidatedCreateTable,
 ) -> Result<Vec<crate::catalog::sequence::ImplicitSequence>, SqlSurfaceError> {
-    use crate::catalog::sequence::{ImplicitSequence, SequenceParams};
+    use crate::catalog::sequence::ImplicitSequence;
     let mut out = Vec::with_capacity(
         validated
             .serial_columns
@@ -3341,13 +3494,7 @@ fn implicit_sequences_in_column_order(
         {
             out.push(ImplicitSequence {
                 column: s.column.clone(),
-                params: SequenceParams {
-                    increment: 1,
-                    min_value: 1,
-                    max_value: s.kind.max_value(),
-                    start: 1,
-                    cycle: false,
-                },
+                params: serial_sequence_params(s.kind),
                 identity: None,
             });
         } else if let Some(i) = validated

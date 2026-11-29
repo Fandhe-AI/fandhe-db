@@ -1089,11 +1089,10 @@ fn savepoint_rollback_then_enum_array_table_in_the_same_txn() {
     );
 }
 
-/// SCHEMA 配下の型・表の形は #3547 で変えない（受け皿は #3533）。SCHEMA 配下の表の `CREATE TABLE` は #3607 で
-/// 受理したが、ENUM 列を持つ形は受理しない（受け皿は #3609）。
-// tracked: #3533, #3609
+/// public の表の列に SCHEMA 配下の型を使う形は、Tx 内でも autocommit と同じ `42501`（スキーマ境界をまたぐ依存。
+/// D7）のまま。SCHEMA 配下の表の ENUM 列は Issue #3609 で受理した（`sql80_txn_schema_enum.rs`）。
 #[test]
-fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
+fn public_table_with_schema_scoped_enum_stays_denied_in_a_txn() {
     let (core, _g) = new_core("sql3547-schema");
     auto_ok(&core, "alice", "CREATE SCHEMA s");
     auto_ok(&core, "alice", "CREATE TYPE s.mood AS ENUM ('a')");
@@ -1108,18 +1107,6 @@ fn schema_scoped_enum_forms_stay_rejected_in_a_txn() {
             "CREATE TABLE tp (id BIGINT PRIMARY KEY, m s.mood)"
         ),
         "42501"
-    );
-    rollback(&core, &mut session, &mut txn);
-    let mut txn = core.new_session_transaction();
-    begin(&core, &mut session, &mut txn);
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "CREATE TABLE s.ts (id BIGINT PRIMARY KEY, m s.mood)"
-        ),
-        "0A000"
     );
     rollback(&core, &mut session, &mut txn);
 }
