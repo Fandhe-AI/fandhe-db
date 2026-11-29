@@ -827,19 +827,19 @@ mod stride_sites {
     use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
     use std::collections::BTreeSet;
 
-    fn ctx() -> PolicyContext {
+    pub(super) fn ctx() -> PolicyContext {
         PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
             .expect("valid tenant")
     }
 
-    fn operator() -> SessionState {
+    pub(super) fn operator() -> SessionState {
         let mut s = SessionState::default();
         s.bind_role_ids(1, 1);
         s.allow_ddl();
         s
     }
 
-    fn setup(label: &str) -> (EngineCore, CleanupGuard) {
+    pub(super) fn setup(label: &str) -> (EngineCore, CleanupGuard) {
         let path = unique_db_path(label);
         let guard = CleanupGuard(path.clone());
         let core = EngineCore::from_storage(
@@ -887,7 +887,7 @@ mod stride_sites {
     /// `sql` を Tx 内で実行し（最後は ROLLBACK）、プローブの発火位置 n を 0 から 1 つずつ進めて、最初に
     /// 発火した名前付き確認点の集合を返す。文が最後まで成功した n（確認回数を超えた）で打ち切る。
     /// 発火した実行は Tx が `Failed` になり、ROLLBACK で何も残らない。
-    fn first_fired_sites(core: &EngineCore, sql: &str) -> BTreeSet<&'static str> {
+    pub(super) fn first_fired_sites(core: &EngineCore, sql: &str) -> BTreeSet<&'static str> {
         let mut session = operator();
         let mut fired_names = BTreeSet::new();
         for n in 0..5000u32 {
@@ -926,6 +926,7 @@ mod stride_sites {
     /// 各文について、間引き付きの確認点（`check_reason_at`）が 1 つずつ発火し、文が失敗しても何も残らない。
     /// 期待は到達する名前付き確認点の全集合。確認点を消す・名前を変えると集合が変わって落ちる。
     /// 掃除対象が無いと走らない確認点（改名先の孤児行の掃除ループなど）は、この fixture では通過しない。
+    /// それらは `orphan_sites`（Issue #3627）が孤児行・トリガ・従来方式の親を足した別 fixture で固定する。
     #[test]
     fn stride_sites_each_fire_for_rename_and_type_change() {
         let cases: &[(&str, &[&str])] = &[
@@ -1233,5 +1234,311 @@ mod stride_sites {
             let got = first_fired_sites(&core, sql);
             assert!(got.contains("ddl_final"), "{sql}: {got:?}");
         }
+    }
+}
+/// 通常の fixture では通らない確認点 8 点（Issue #3627。親: Issue #3552）の固定テスト。
+/// 改名先の孤児行の掃除ループ（`acl_sweep_2`・`owner_sweep_2`・`policy_sweep_2`・`row_security_sweep_2`・
+/// `trigger_sweep_2`）、改名する表のトリガ移送（`trigger_sweep_4`）、SCHEMA 配下の表のトリガ走査
+/// （`trigger_sweep_5`）、FK が `id` を参照する全行検証（`constraint_scan_2`）を、それぞれ通る fixture で固定する。
+/// 共有の `stride_sites::setup` は変えず（既存の全集合の期待を保つため）、このモジュールが別 fixture を持つ。
+/// 孤児は production に入口を足さず、テストが redb を直接書いて作る（旧キーの実在する行を複製して改名先の
+/// キーへ書き換える。blob を自作しないので他の走査のデコードも壊れない）。
+mod orphan_sites {
+    use super::stride_sites::{ctx, first_fired_sites, operator, setup};
+    use super::*;
+    use crate::catalog::policy::POLICIES_TABLE;
+    use crate::catalog::privilege::owner::OWNERS_TABLE;
+    use crate::catalog::privilege::ACL_TABLE;
+    use crate::catalog::row_security::ROW_SECURITY_TABLE;
+    use crate::catalog::trigger::{
+        TriggerDef, TriggerEvents, TriggerLevel, TriggerTiming, TRIGGERS_TABLE,
+    };
+    use crate::interrupt::install_fire_at_nth_check;
+    use std::collections::BTreeSet;
+
+    /// 旧キー `from` の実在する行を複製し、関係名だけを `to` へ書き換えて 5 つのカタログ表へ挿入する。
+    /// 複製元が 0 件の表があれば panic する（注入が空振りすると対照にならないため）。
+    fn plant_orphans(storage: &Storage, from: &str, to: &str) {
+        let wt = storage.db().begin_write().expect("begin");
+        let mut counts = [0usize; 5];
+        {
+            let mut t = wt.open_table(ACL_TABLE).expect("acl");
+            let rows: Vec<_> = t
+                .iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("row");
+                    let (a, b, c, d, e2, f) = k.value();
+                    (
+                        (a.to_string(), b, c.to_string(), d.to_string(), e2, f),
+                        v.value().to_vec(),
+                    )
+                })
+                .filter(|((_, _, c, _, _, _), _)| c == from)
+                .collect();
+            counts[0] = rows.len();
+            for ((a, b, _, d, e2, f), v) in rows {
+                t.insert((a.as_str(), b, to, d.as_str(), e2, f), v.as_slice())
+                    .expect("insert");
+            }
+        }
+        {
+            let mut t = wt.open_table(OWNERS_TABLE).expect("owners");
+            let rows: Vec<_> = t
+                .iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("row");
+                    let (a, b, c) = k.value();
+                    ((a, b.to_string(), c.to_string()), v.value().to_vec())
+                })
+                .filter(|((_, b, _), _)| b == from)
+                .collect();
+            counts[1] = rows.len();
+            for ((a, _, c), v) in rows {
+                t.insert((a, to, c.as_str()), v.as_slice()).expect("insert");
+            }
+        }
+        {
+            let mut t = wt.open_table(POLICIES_TABLE).expect("policies");
+            let rows: Vec<_> = t
+                .iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("row");
+                    let (a, b, c) = k.value();
+                    (
+                        (a.to_string(), b.to_string(), c.to_string()),
+                        v.value().to_vec(),
+                    )
+                })
+                .filter(|((a, _, _), _)| a == from)
+                .collect();
+            counts[2] = rows.len();
+            for ((_, b, c), v) in rows {
+                t.insert((to, b.as_str(), c.as_str()), v.as_slice())
+                    .expect("insert");
+            }
+        }
+        {
+            let mut t = wt.open_table(ROW_SECURITY_TABLE).expect("row security");
+            let rows: Vec<_> = t
+                .iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("row");
+                    let (a, b) = k.value();
+                    ((a.to_string(), b.to_string()), v.value().to_vec())
+                })
+                .filter(|((a, _), _)| a == from)
+                .collect();
+            counts[3] = rows.len();
+            for ((_, b), v) in rows {
+                t.insert((to, b.as_str()), v.as_slice()).expect("insert");
+            }
+        }
+        {
+            let mut t = wt.open_table(TRIGGERS_TABLE).expect("triggers");
+            let rows: Vec<_> = t
+                .iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("row");
+                    let (a, b, c) = k.value();
+                    (
+                        (a.to_string(), b.to_string(), c.to_string()),
+                        v.value().to_vec(),
+                    )
+                })
+                .filter(|((a, _, _), _)| a == from)
+                .collect();
+            counts[4] = rows.len();
+            for ((_, b, c), v) in rows {
+                t.insert((to, b.as_str(), c.as_str()), v.as_slice())
+                    .expect("insert");
+            }
+        }
+        wt.commit().expect("commit");
+        for (i, n) in counts.iter().enumerate() {
+            assert!(*n > 0, "no source rows to clone for catalog table #{i}");
+        }
+    }
+
+    fn trigger_def() -> TriggerDef {
+        TriggerDef {
+            id: 0,
+            name: "trg".to_string(),
+            timing: TriggerTiming::After,
+            events: TriggerEvents::from_bits(TriggerEvents::INSERT).expect("events"),
+            level: TriggerLevel::Row,
+            update_of: Vec::new(),
+            function_key: "f".to_string(),
+            tg_args: Vec::new(),
+            when_sql: None,
+        }
+    }
+
+    fn trigger_function() -> crate::catalog::function::FunctionDef {
+        use crate::catalog::function::*;
+        FunctionDef {
+            id: 1,
+            function_key: "f".to_string(),
+            params: Vec::<FunctionParam>::new(),
+            return_type: Some(FunctionType::from_column_type(&ColumnType::Integer).expect("ty")),
+            return_shape: ReturnShape::Scalar,
+            language: FunctionLanguage::Sql,
+            body_source: "SELECT 1".to_string(),
+            attrs: FunctionAttributes::default(),
+            standard_body: false,
+        }
+    }
+
+    /// 改名先 `t2` に孤児（ACL・所有者・POLICY・RLS 状態・トリガ）があり、改名する表 `t` にもトリガがあると、
+    /// `RENAME TO` は孤児の行ごとの掃除 5 点と、トリガ定義の移送 `trigger_sweep_4` を通る。文は中断すると
+    /// 何も残さない（ROLLBACK 後も `t` が在り、注入した孤児はそのまま残る）。確認点を消す・名前を変えると落ちる。
+    /// 対照: 孤児・トリガの無い `stride_sites::setup` の全集合（`stride_sites_each_fire_for_rename_and_type_change`）
+    /// にはこの 6 点が無い。
+    #[test]
+    fn rename_to_fires_orphan_sweep_and_trigger_move_sites() {
+        let (core, _g) = setup("orphan-rename");
+        let storage = core.storage_for_test();
+        storage
+            .create_function("tenant-a", &trigger_function())
+            .expect("function");
+        storage
+            .create_trigger_for_test("tenant-a", "t", &trigger_def())
+            .expect("trigger");
+        plant_orphans(storage, "t", "t2");
+        let got = first_fired_sites(&core, "ALTER TABLE t RENAME TO t2");
+        for site in [
+            "acl_sweep_2",
+            "owner_sweep_2",
+            "policy_sweep_2",
+            "row_security_sweep_2",
+            "trigger_sweep_2",
+            "trigger_sweep_4",
+        ] {
+            assert!(got.contains(site), "{site} missing: {got:?}");
+        }
+        // 中断した文は何も変えない: 改名元は残り、注入した孤児も掃除されずに残る。
+        assert!(storage.get_table_schema("t").is_ok());
+        assert!(storage.get_table_schema("t2").is_err());
+        let rt = storage.db().begin_read().expect("read");
+        let acl = rt.open_table(ACL_TABLE).expect("acl");
+        let orphan_acl = acl
+            .iter()
+            .expect("iter")
+            .filter(|e| e.as_ref().expect("row").0.value().2 == "t2")
+            .count();
+        assert!(orphan_acl > 0, "the planted orphan ACL rows must survive");
+    }
+
+    /// SCHEMA 配下の表（キー `#<id>.tt`）にトリガがあると、列改名・型変更のガード（`triggers_referencing_column_in_txn`
+    /// を `interruptible=true` で呼ぶ）は `trigger_sweep_5` を通る。SQL の `CREATE TRIGGER` は共有 public 表を拒否し、
+    /// Tx 内の SCHEMA 配下の表の `ALTER` は未対応（Issue #3533）なので、表とトリガは autocommit のストレージ層で
+    /// 作り、`ALTER` 本体もストレージ層から合流点を通して呼ぶ。トリガが `UPDATE OF`・`WHEN` を持たないので
+    /// ガードは拒否せず、中断だけが起きる（毎回、列定義は元のまま）。対照: トリガの無い表では通らない（走査は `table_key` 以上のキーを読み進めて確認するため、対照の表は
+    /// トリガのある表より辞書順で後ろに置き、読み進める行が無いようにする）。
+    #[test]
+    fn column_guards_fire_trigger_scan_site_for_schema_table() {
+        use crate::interrupt::take_site_log;
+        let (storage, _g) = tmp_storage("orphan-trigger-scan");
+        storage.create_schema("alice", "s", false).expect("schema");
+        let key_with = set_schema_key(&storage, "s", "tt");
+        let key_without = set_schema_key(&storage, "s", "zz");
+        for key in [&key_with, &key_without] {
+            let table = TableSchema::new(
+                key.clone(),
+                vec![
+                    ColumnDef::new("n", ColumnType::Integer, true),
+                    ColumnDef::new("m", ColumnType::Integer, true),
+                ],
+            );
+            storage.create_table(&table).expect("create table");
+        }
+        storage
+            .create_function("alice", &trigger_function())
+            .expect("function");
+        storage
+            .create_trigger_for_test("alice", &key_with, &trigger_def())
+            .expect("trigger");
+        type Run = fn(&redb::WriteTransaction, &str) -> Result<()>;
+        let rename: Run = |txn, key| {
+            Storage::alter_table_in_shared_txn_with_notes(txn, key, |t| {
+                let notes = Storage::alter_table_rename_column_in_txn(t, key, "m", "m2")?;
+                Ok(((), notes, Vec::new()))
+            })
+            .map(|_| ())
+            .map_err(into_catalog)
+        };
+        let retype: Run = |txn, key| {
+            Storage::alter_table_in_shared_txn_with_notes(txn, key, |t| {
+                let notes = Storage::alter_table_alter_column_type_collated_in_txn(
+                    t,
+                    key,
+                    "m",
+                    &ColumnType::BigInt,
+                    None,
+                    None,
+                )?;
+                Ok(((), notes, Vec::new()))
+            })
+            .map(|_| ())
+            .map_err(into_catalog)
+        };
+        let fired = |key: &str, run: Run| -> BTreeSet<&'static str> {
+            let mut names = BTreeSet::new();
+            for n in 0..2000u32 {
+                let txn = storage.begin_write_txn().expect("begin");
+                let _ = take_site_log();
+                let g = install_fire_at_nth_check(n);
+                let r = run(&txn, key);
+                drop(g);
+                let log = take_site_log();
+                match r {
+                    Ok(()) => return names,
+                    Err(CatalogError::Interrupted(_)) => {
+                        if let Some(rec) = log.iter().find(|rec| rec.3) {
+                            names.insert(rec.0);
+                        }
+                    }
+                    Err(e) => panic!("probe n={n}: {e:?}"),
+                }
+                drop(txn);
+                let schema = storage.get_table_schema(key).expect("schema");
+                assert!(schema.columns.iter().any(|c| c.name == "m"), "n={n}");
+            }
+            panic!("never completed within 2000 checks");
+        };
+        for (label, run) in [("rename column", rename), ("alter type", retype)] {
+            let with = fired(&key_with, run);
+            assert!(with.contains("trigger_sweep_5"), "{label}: {with:?}");
+            let without = fired(&key_without, run);
+            assert!(!without.contains("trigger_sweep_5"), "{label}: {without:?}");
+        }
+    }
+
+    /// 親が疑似列 `id` を持つ従来方式（`Storage::create_table` の既定）の表で、子の FK が `id` を参照し、
+    /// 子に非 NULL 行があると、`ADD FOREIGN KEY` の全行検証は `RequiredParentKeys::Ids` の腕（`constraint_scan_2`）を
+    /// 通る。対照: 列参照の FK（`stride_sites_each_fire_for_rename_and_type_change` の `REFERENCES t (body)`）の
+    /// 全集合にはこの確認点が無い。
+    #[test]
+    fn add_foreign_key_to_legacy_id_parent_fires_id_lookup_site() {
+        let (core, _g) = setup("orphan-fk-id");
+        let storage = core.storage_for_test();
+        let parent = TableSchema::new("lp", vec![ColumnDef::new("k", ColumnType::Integer, true)]);
+        storage.create_table(&parent).expect("legacy parent");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("INSERT INTO lp (id, k) VALUES (1, 1) USING OPERATION_ID 'op-lp1'");
+        run("CREATE TABLE lc (id BIGINT PRIMARY KEY, p BIGINT)");
+        run("INSERT INTO lc (id, p) VALUES (1, 1) USING OPERATION_ID 'op-lc1'");
+        let got = first_fired_sites(
+            &core,
+            "ALTER TABLE lc ADD FOREIGN KEY (p) REFERENCES lp (id)",
+        );
+        assert!(got.contains("constraint_scan_2"), "{got:?}");
     }
 }
