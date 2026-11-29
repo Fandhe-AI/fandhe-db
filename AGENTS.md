@@ -79,11 +79,12 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   使う**（組織方針。`@latest` への統一・SHA pin の除去を指摘しない）。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の codex / review ジョブ（組織承認済み例外）に限る。
-  **`main-red-notify.yml` の `notify` ジョブの権限も例外**とする（オーナー判断 2026-11-28。
+  **`main-red-notify.yml` の `notify`・`notify-detect-features` ジョブの権限も例外**とする（オーナー判断 2026-11-28。
   組織の CI 方針 Fandhe-AI/actions#227 の「main の CI が赤なら Issue で知らせる」）。
-  `workflow_run` で起動する別 workflow の `notify` ジョブ（`ci.yml` の `CI` を監視）と
+  `workflow_run` で起動する別 workflow（`main-red-notify.yml`）の中の `notify` ジョブ（`ci.yml` の `CI` を監視）と
   `notify-detect-features` ジョブ（`detect-features.yml` を監視。2026-11-29 追加。Fandhe-AI/actions#227 の受け入れ条件
-  「main の全体検査と、失敗時の通知」。PR で `detect-apple` を省くため、main の失敗を通知の対象にする）に限り、
+  「main の全体検査と、失敗時の通知」。PR で `detect-apple` を省くため、main の失敗を通知の対象にする。
+  本書の変更はマージ後の次の PR から実効になるため、例外を先に反映し、ジョブは後続の PR で足す）に限り、
   `actions: read`・`contents: read`・`issues: write` を付けてよい。条件は、workflow 全体を
   `permissions: {}` にすること・checkout しないこと・`secrets` を参照しないこと・各ジョブの `if` と
   `workflow-id` で、そのジョブが監視する workflow の ID と同じリポジトリの main への push の run に限ること。
