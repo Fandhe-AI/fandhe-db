@@ -1061,3 +1061,79 @@ fn implicit_transaction_message_with_a_schema_table_commits_as_a_whole() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.a"), 1);
 }
+/// SCHEMA 配下の ENUM 型の `CREATE TYPE` と、それを列型に使う `CREATE TABLE` を、psql 形（文末 `;`）の
+/// `BEGIN`／`COMMIT` と `ROLLBACK` で通す（Issue #3609）。COMMIT で型も表も確定し、ROLLBACK では残らない。
+#[test]
+fn psql_style_create_type_and_table_with_it_inside_a_schema_commits_and_rolls_back() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE s.mood AS ENUM ('a', 'b');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, m s.mood);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO s.t (id, m) VALUES (1, 'a');",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "s.t"), 1);
+    expect_error(
+        &mut stream,
+        "INSERT INTO s.t (id, m) VALUES (2, 'zzz');",
+        "22P02",
+        b'I',
+    );
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE s.other AS ENUM ('x');",
+        "CREATE TYPE",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.u (id BIGINT PRIMARY KEY, o s.other);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT id FROM s.u LIMIT 1;", "42P01", b'I');
+    expect_tag(
+        &mut stream,
+        "CREATE TYPE s.other AS ENUM ('x');",
+        "CREATE TYPE",
+        b'I',
+    );
+}
+
+/// 暗黙トランザクション（複数文メッセージ）でも SCHEMA 配下の型・その型を使う表の作成・挿入が 1 つの単位で確定する。
+#[test]
+fn implicit_transaction_message_with_a_schema_enum_commits_as_a_whole() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    send_simple_query(
+        &mut stream,
+        "CREATE TYPE s.mood AS ENUM ('a', 'b'); \
+         CREATE TABLE s.a (id BIGINT PRIMARY KEY, m s.mood); \
+         INSERT INTO s.a (id, m) VALUES (1, 'a') USING OPERATION_ID 'imp-schema-enum-1'",
+    );
+    assert_eq!(read_command_complete(&mut stream), "CREATE TYPE");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(count_rows(&mut stream, "s.a"), 1);
+}

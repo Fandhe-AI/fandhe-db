@@ -627,6 +627,13 @@ struct TxnDdlState {
     /// 拡張 Execute は Tx 制御・セッション変数の `SET`/`SHOW` 以外を `0A000` にする（fail-closed。受け皿は #3533）。
     /// `schema_changed` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
+    /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。`CREATE TABLE` と
+    /// `DROP TYPE` の未修飾の型名は共有 write txn で `search_path` を引くが、`ALTER TABLE` の `ADD COLUMN`・
+    /// `ALTER COLUMN TYPE` の型名は確定済みカタログで解決するため、同じ Tx で作った SCHEMA 配下の型を見落とし、
+    /// `public` の同名の型へ黙って解決されうる。立てた後は ENUM 型の列型を持つ `ALTER TABLE` を固定文言の
+    /// `0A000` にする（fail-closed。受け皿は #3621・#3533）。`schema_relations_created` と同じく
+    /// `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
+    schema_types_created: bool,
 }
 
 /// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
@@ -2253,6 +2260,18 @@ impl<'e> SessionTransaction<'e> {
     /// この Tx が SCHEMA 配下の関係を作ったか（[`TxnDdlState::schema_relations_created`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_relations_created(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_created)
+    }
+
+    /// SCHEMA 配下の ENUM 型を作った印を立てる（[`TxnDdlState::schema_types_created`]。Issue #3609）。
+    pub(crate) fn mark_schema_type_created(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_types_created = true;
+        }
+    }
+
+    /// この Tx が SCHEMA 配下の ENUM 型を作ったか（[`TxnDdlState::schema_types_created`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_types_created(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_types_created)
     }
 
     /// この Tx が後続の参照を結線していない形の DDL を積んだか（[`TxnDdlState::removed`]）。`Active` 以外では `false`。

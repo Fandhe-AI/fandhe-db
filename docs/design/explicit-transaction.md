@@ -1945,6 +1945,30 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   同じ Tx の親子表、同名の `public` の表を変えないこと、拡張 Execute の拒否、DROP 済み SCHEMA、テナント境界、再オープン、残す拒否）。wire は
   `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。`table27_search_path.rs` の「Tx 内 DDL は `0A000`」の固定は受理の検査へ置き換えた。
 
+## #3609 の実装記録（SCHEMA 配下の ENUM 型を同じ Tx の表の列型に使う。SQL-80・SQL-31・TABLE-14・TABLE-27・TASK-349 のポインタ。親 #3606・#3533 の F2）
+
+- **受理する形**: Tx 内の `CREATE TYPE <schema>.<name>`（内部キー `#<id>.<name>`）と、SCHEMA 配下の表の ENUM 列（スカラ・配列の要素）。
+  `core/txn_ddl_objects.rs` の `CreateType` の腕が SCHEMA 配下の型を一律に `0A000` にする検査をやめ、`core/txn_ddl.rs` の
+  `schema_table_unsupported_column_form`（#3608 で SERIAL・IDENTITY の拒否を外し、本 Issue で ENUM の拒否も外したため関数ごと削除）。
+- **判定順（`CREATE TYPE`）**: DDL 権限 → `require_creation_target` → precheck → writer の取得 → 内部キーのときは
+  `recheck_schema_creation_in_write_txn`（生存確認 → USAGE → CREATE。write txn 上）→ DDL の印 → 本体。public の型は従来の再判定のまま。
+  型の本体は `create_enum_type_in_txn` が SCHEMA の生存も確認する。
+- **型の SCHEMA の USAGE（D3）**: 修飾名（`s2.mood`）の解決は確定済みカタログの ACL を読むため、列型の ENUM 型の SCHEMA の USAGE を、
+  writer 取得後に write txn 上で判定し直す（`recheck_enum_type_schema_usage_in_write_txn`）。ACL は自テナントの行だけを引く。
+  失敗は印の前に返る。逆向き（同じ Tx で `GRANT USAGE` した直後に修飾名で解決する形）は解析段で `42501` になる（拒否側。受け皿 #3533）。
+- **`ALTER TABLE` の fail-closed のゲート（D4）**: `CREATE TABLE` と `DROP TYPE` の未修飾の型名は共有 write txn の `search_path` で解決するが、
+  `ALTER TABLE` の `ADD COLUMN`・`ALTER COLUMN TYPE` は確定済みカタログで解決する。同じ Tx で作った SCHEMA 配下の型を見落とし、
+  `public` の同名の型へ黙って解決される形を、ゲート無しで再現できることをテストで確かめた。`TxnDdlState::schema_types_created` の印
+  （`ROLLBACK TO` でも戻さない）が立った後は、ENUM 型の列型（別名・配列の要素・`Multiple` の子を含む）を持つ `ALTER TABLE` を、writer を取る前に
+  固定文言の `0A000` にする。緩めるのは #3621（`ADD COLUMN` の結線）・#3533。
+- **拡張クエリ**: 型だけを作った Tx は `schema_relations_created` を立てない（Bind が型名を引く `CREATE TABLE`・`DROP TYPE` は共有 write txn を見る）。
+- **変えないもの**: autocommit の腕・`require_creation_target` 本体・catalog 層・`sql::ddl` の `*_in_txn` 本体・D7（public の表 ⇄ SCHEMA 配下の型の `42501`）・
+  Tx 内の SCHEMA 配下の `DROP TYPE`（`0A000`。受け皿 #3533）。
+- **テスト**: `sql80_txn_schema_enum.rs`（savepoint の位置 × COMMIT・ROLLBACK の matrix、列の形、`search_path` の autocommit との差分検査、
+  D7 の比較、`ALTER TABLE` のゲート、`DROP SCHEMA`、テナント境界、再オープン）。wire は `sql80_txn_table_ddl.rs` に psql 形と暗黙 Tx の追記。
+  既知の穴: 同じ Tx の `REVOKE USAGE` を write txn 上の再判定が反映する越境側は、`REVOKE` が SCHEMA の所有者にしか打てず所有者が暗黙の権限を
+  持つため、結合テストでは再現できていない（受け皿 #3533）。
+
 ## #3608 の実装記録（SCHEMA 配下の表の Tx 内 `CREATE TABLE` の SERIAL・IDENTITY 列。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3606・#3533）
 
 - **受理する形**: SCHEMA 配下の表の SERIAL 系（SMALLSERIAL・SERIAL・BIGSERIAL）と IDENTITY 列（`ALWAYS`・`BY DEFAULT`、オプション付き）。
