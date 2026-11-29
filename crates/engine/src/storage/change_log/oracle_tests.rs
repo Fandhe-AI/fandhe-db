@@ -1828,3 +1828,109 @@ fn replay_from_base_after_full_pruning_repeated() {
     let applied = finish_from(s, base, base_lsn);
     assert!(applied >= 1, "records after the base: {applied}");
 }
+
+/// 変更ログ有効な fixture（`setup` を流した後）を、frame のキー数上限 `max_keys` つきで開き直し、`steps` を
+/// 1 つの明示 Tx として流す。失敗した文と wire_code（成功なら `None`）を返す。成功時は記録の再生と最終状態の
+/// 一致を `finish_from` で照合する（欠落があれば `prepare` の oracle も panic する）。
+fn run_with_key_limit(
+    label: &str,
+    max_keys: usize,
+    setup: &[String],
+    steps: &[&str],
+) -> Option<(String, &'static str)> {
+    // 準備は変更ログを有効にせず流す（行の投入が上限を超えないように）。
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let core = EngineCore::from_storage(
+        Storage::open(&path).expect("open"),
+        Box::new(CpuScalarProvider),
+    );
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    for sql in setup {
+        core.execute_sql_in_session(&ctx("tenant-a"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {:?}", e.wire_code()));
+    }
+    drop(core);
+    let mut storage = Storage::open(&guard.0).expect("reopen with limits");
+    storage
+        .enable_change_log_with(super::CaptureLimits {
+            max_keys,
+            max_payload_bytes: 64 * 1024,
+            ..super::CaptureLimits::default()
+        })
+        .expect("enable with limits");
+    let (base, base_lsn) = base_point(&storage);
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let failure = txn_first_failure(&core, &mut session, steps);
+    drop(core);
+    if failure.is_none() {
+        let scenario = Scenario {
+            path: guard.0.clone(),
+            _guard: guard,
+            start: base.clone(),
+            start_gen: base_lsn,
+        };
+        assert!(finish_from(scenario, base, base_lsn) >= 1);
+    }
+    failure
+}
+
+/// Issue #3644: 同名の GIN 索引を別の列で作り直した Tx の、savepoint への `ROLLBACK TO` の差分の再適用が、
+/// 変更ログのキーを積まない。作り直した索引の物理表は savepoint 時点に在り、基底にだけ在る旧索引のキーが
+/// 再適用の `removes` に入る。frame へ積むと `max_keys` を超え、上限内の Tx の COMMIT が `54000` で拒否された。
+/// `ROLLBACK TO` を含まない同じ手順が通る最小の上限 `M0` で、`ROLLBACK TO` を含む手順も通り（`M0` が旧索引のキー数
+/// より小さく、修正前なら必ず溢れる fixture）、`M0 - 1` では両方とも COMMIT が `54000` になる。
+#[test]
+fn rollback_to_replay_of_a_recreated_gin_index_does_not_push_keys_over_the_key_limit() {
+    const DOCS: u64 = 300;
+    let mut setup = vec![
+        "CREATE TABLE big (id BIGINT PRIMARY KEY, body TEXT)".to_string(),
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, doc_a JSONB, doc_b JSONB)".to_string(),
+    ];
+    for chunk in 0..DOCS.div_ceil(50) {
+        let values: Vec<String> = (0..50u64)
+            .map(|i| chunk * 50 + i)
+            .map(|id| format!("({id}, '{{\"k{id}\": {id}}}', NULL)"))
+            .collect();
+        setup.push(format!(
+            "INSERT INTO g (id, doc_a, doc_b) VALUES {}",
+            values.join(", ")
+        ));
+    }
+    setup.push("CREATE INDEX g_i ON g USING gin (doc_a)".to_string());
+    // DROP 済みの Tx は後続の DML を受理しないことがあるため、書き込み（writer の取得）を索引の作り直しの前に置く。
+    let head = [
+        "BEGIN",
+        "INSERT INTO big (id, body) VALUES (1002, 'z')",
+        "DROP INDEX g_i",
+        "CREATE INDEX g_i ON g USING gin (doc_b)",
+    ];
+    let reference: Vec<&str> = head.iter().copied().chain(["COMMIT"]).collect();
+    let with_rollback: Vec<&str> = head
+        .iter()
+        .copied()
+        .chain(["SAVEPOINT s", "ROLLBACK TO s", "COMMIT"])
+        .collect();
+    let m0 = first_true(1, 4000, |m| {
+        run_with_key_limit("oracle-gin-keys-ref-probe", m, &setup, &reference).is_none()
+    });
+    assert!(
+        m0 < usize::try_from(DOCS).expect("docs"),
+        "the fixture must overflow if the replay pushed the old index keys: m0={m0}"
+    );
+    assert_eq!(
+        run_with_key_limit("oracle-gin-keys-rollback-at", m0, &setup, &with_rollback),
+        None,
+        "ROLLBACK TO fits at the same limit as the reference"
+    );
+    assert_eq!(
+        run_with_key_limit(
+            "oracle-gin-keys-rollback-below",
+            m0 - 1,
+            &setup,
+            &with_rollback
+        ),
+        Some(("COMMIT".to_string(), "54000")),
+    );
+}
