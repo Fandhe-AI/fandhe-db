@@ -16,7 +16,10 @@ name: Detect features (Apple Silicon)
 # `detect-changes` ジョブ（ubuntu・数秒）が PR の変更ファイル一覧から対象パス
 # （`isa.rs`・`detect_features.rs`・`tests/isa.rs`・本 workflow）の変更有無を判定する。
 # 実機検証本体の `detect-apple`（macos-latest）は対象パスが変更された PR と
-# `workflow_dispatch` でのみ実行し、それ以外の PR では skipped の check-run を残す。
+# main への push・`workflow_dispatch` で実行し、それ以外の PR では skipped の check-run を残す。
+# 対象パスには、本 workflow・ルートの `Cargo.lock`・`rust-toolchain.toml`・依存と feature を
+# 定める `Cargo.toml`（ルートと engine）も含める（組織の CI 方針 Fandhe-AI/actions#227 の
+# 「CI 定義・ロックファイル・ツールチェーンを変える PR では省かない」。AGENTS.md の該当節）。
 #
 # paths フィルタ方式（対象外 PR では check-run 自体が存在しない）を採らない理由:
 # 本リポの自動マージ運用（implement-issue-tree の G0 ゲート）は「PR HEAD 上の全
@@ -28,18 +31,24 @@ name: Detect features (Apple Silicon)
 # 改変」の検証ジョブ非弱体化）は維持する。
 on:
   pull_request:
+  # PR で省いた検証を main で必ず実行する（Fandhe-AI/actions#227。main への push は全体を実行する）
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # event を group に含め、main への push と workflow_dispatch が互いを cancel しないようにする。
+  # PR と main への push は新しい run で古い run を cancel する（Fandhe-AI/actions#227）。
+  # workflow_dispatch は cancel しない（.claude/rules/github-actions.md「発火条件の方針」）
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   # 対象パスの変更有無を PR の変更ファイル一覧（REST API）から判定する。
-  # git の履歴取得（fetch-depth: 0）を避けて数秒で終える。workflow_dispatch では
+  # git の履歴取得（fetch-depth: 0）を避けて数秒で終える。main への push・workflow_dispatch では
   # 判定を省略し常に実行対象とする。API 取得に失敗した場合は fail-closed で
   # 「変更あり」と扱い、実機検証を省略しない。
   detect-changes:
@@ -63,7 +72,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "workflow_dispatch: run detect-apple unconditionally"
+            echo "${EVENT_NAME}: run detect-apple unconditionally"
             exit 0
           fi
           # 変更ファイル一覧は 1 回だけ取得し、件数照合と対象パス照合の両方に使う。
@@ -95,6 +104,9 @@ jobs:
             case "$f" in
               crates/engine/examples/detect_features.rs|crates/engine/src/isa.rs|crates/engine/src/isa/x86_block4.rs|crates/engine/src/isa/neon_block4.rs|crates/engine/src/isa/neon_i8.rs|crates/engine/tests/isa.rs|.github/workflows/detect-features.yml)
                 changed=true ;;
+              # CI 定義以外で本ジョブの結果を変えうるもの: ロックファイル・ツールチェーン・依存と feature の定義
+              Cargo.lock|rust-toolchain.toml|Cargo.toml|crates/engine/Cargo.toml)
+                changed=true ;;
             esac
           done <<< "$files"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
@@ -102,7 +114,10 @@ jobs:
 
   detect-apple:
     needs: detect-changes
-    if: needs.detect-changes.outputs.changed == 'true'
+    # 'false' のときだけ省く（出力が空など判定できない値は実行に倒す fail-closed）。
+    # detect-changes 自体が失敗した場合は本ジョブは skipped になるが、必須チェックの
+    # detect-changes が失敗のままなのでマージできない
+    if: needs.detect-changes.outputs.changed != 'false'
     runs-on: macos-latest
     timeout-minutes: 30
     permissions:
