@@ -998,6 +998,7 @@ pub(crate) fn execute_alter_table_add_column(
                     stmt,
                     expr,
                     limits,
+                    false,
                 )?;
                 Ok((action, apply == AlterApply::Applied, Vec::new()))
             })
@@ -1034,7 +1035,7 @@ pub(crate) fn execute_alter_table_add_column(
             action,
         });
     }
-    let column = build_add_column_def(storage, stmt, limits)?;
+    let column = build_add_column_def(storage, stmt, limits, None)?;
     match storage.alter_table_add_column_with_limit(
         &stmt.table_name,
         column,
@@ -1068,6 +1069,7 @@ pub(crate) fn execute_alter_table_add_column(
 /// 判定と SQLSTATE）→ カタログへの追加と全テナント・全可視性の全行の計算
 /// （`Storage::alter_table_add_generated_column_in_txn`）。束縛を txn 内で行うので判定と書き込みの間に
 /// TOCTOU を作らない。評価エラーは固定文言で返り、呼び出し元は commit せず txn を破棄する。
+/// `enum_in_txn` が真なら ENUM 型名を txn 上で解決する（共有 write txn の Tx 経路。Issue #3621）。
 fn add_generated_column_in_txn(
     storage: &Storage,
     txn: &redb::WriteTransaction,
@@ -1075,6 +1077,7 @@ fn add_generated_column_in_txn(
     stmt: &ValidatedAlterTableAddColumn,
     expr: &crate::sql::udf_call::Expr,
     limits: &SchemaLimits,
+    enum_in_txn: bool,
 ) -> Result<(AlterTableAction, AlterApply), AlterCheckError> {
     let schema = crate::catalog::get_table_schema_in_txn_impl(txn, table_name, false)
         .map_err(|e| alter_in_txn_error(e, map_add_column_error))?;
@@ -1086,7 +1089,8 @@ fn add_generated_column_in_txn(
             AlterApply::Unchanged,
         ));
     }
-    let mut column = build_add_column_def(storage, stmt, limits).map_err(AlterCheckError::Sql)?;
+    let mut column = build_add_column_def(storage, stmt, limits, enum_in_txn.then_some(txn))
+        .map_err(AlterCheckError::Sql)?;
     // NoSQL 表層が作る従来方式の表は、生成列の計算点が無いため CREATE TABLE と同じ `0A000`。
     // intentional: docs/design/generated-column.md
     if schema.row_identity() == crate::catalog::RowIdentity::LegacyId {
@@ -1197,7 +1201,7 @@ fn add_implicit_sequence_column_in_txn(
             AlterApply::Unchanged,
         ));
     }
-    let column = build_add_column_def(storage, stmt, limits).map_err(AlterCheckError::Sql)?;
+    let column = build_add_column_def(storage, stmt, limits, None).map_err(AlterCheckError::Sql)?;
     // 採番方式以外の表（NoSQL 表層が作る従来方式・移行済みの従来方式）は、挿入が暗黙 SEQUENCE の既定値を
     // 採番するかを確認できていないため、安全側に倒して拒否する（fail-closed）。
     // intentional: docs/design/sequence-namespace-and-ledger.md
@@ -1261,12 +1265,17 @@ fn add_column_skipped_outcome(stmt: &ValidatedAlterTableAddColumn) -> AlterTable
 
 /// `ADD COLUMN` 文から `ColumnDef` を組み立てる（型解決・COLLATE 適合・DEFAULT の列型整合と
 /// 束縛検証）。単一アクション経路と複数アクション経路（Issue #1633）が共有する。
+///
+/// `write_txn` が `Some` のとき（共有 write txn 上の明示 Tx。Issue #3621）は、ENUM 型名の解決を確定済み
+/// カタログではなくその txn 上で行う（同じ Tx で作った型を使え、同じ Tx で DROP した型は `42704` になる）。
+/// autocommit 経路は `None`（読み取り源・中断点を変えない）。
 fn build_add_column_def(
     storage: &Storage,
     stmt: &ValidatedAlterTableAddColumn,
     limits: &SchemaLimits,
+    write_txn: Option<&redb::WriteTransaction>,
 ) -> Result<ColumnDef, SqlSurfaceError> {
-    let ty = resolve_column_type(storage, &stmt.column_type, limits, None)?;
+    let ty = resolve_column_type(storage, &stmt.column_type, limits, write_txn)?;
     check_column_collation(&ty, stmt.collation)?;
     let default = match &stmt.default {
         None => None,
@@ -1525,7 +1534,7 @@ pub(crate) fn execute_alter_table_multiple(
     let actions: Vec<&ValidatedAlterTable> = stmt.actions.iter().collect();
     let results = storage
         .alter_table_in_single_txn(&stmt.table_name, |txn| {
-            run_alter_actions_in_txn(storage, txn, &stmt.table_name, &actions, limits)
+            run_alter_actions_in_txn(storage, txn, &stmt.table_name, &actions, limits, false)
         })
         .map_err(|e| map_alter_check_error(storage, &stmt.table_name, e))?;
     Ok(AlterTableOutcome {
@@ -1561,12 +1570,14 @@ type AlterActionsApplied = (Vec<Option<AlterTableAction>>, bool, Vec<u64>);
 /// （[`execute_alter_table_multiple`] の autocommit と、共有 write txn 版
 /// [`execute_alter_table_in_txn`] が共有する。第 2 の適用経路を作らない）。戻り値は
 /// （記述順の結果・いずれかがカタログを変えたか・道連れに削除した所有 SEQUENCE の内部 ID）。
+/// `enum_in_txn` は ADD COLUMN の ENUM 型名を txn 上で解決するか（Tx 経路のみ真。Issue #3621）。
 fn run_alter_actions_in_txn(
     storage: &Storage,
     txn: &redb::WriteTransaction,
     table_name: &str,
     actions: &[&ValidatedAlterTable],
     limits: &SchemaLimits,
+    enum_in_txn: bool,
 ) -> Result<AlterActionsApplied, AlterCheckError> {
     let mut order: Vec<usize> = (0..actions.len()).collect();
     // 安定ソート: 同じ pass 内は記述順を保つ。
@@ -1597,6 +1608,7 @@ fn run_alter_actions_in_txn(
             action,
             limits,
             &mut dropped_columns,
+            enum_in_txn,
             &mut created_sequence_ids,
         )?;
         changed |= apply == AlterApply::Applied;
@@ -1714,7 +1726,8 @@ pub(crate) fn execute_alter_table_in_txn(
     let changed = std::cell::Cell::new(false);
     let (results, dropped_sequence_ids) =
         Storage::alter_table_in_shared_txn(write_txn, table_name, |txn| {
-            let applied = run_alter_actions_in_txn(storage, txn, table_name, &actions, limits)?;
+            let applied =
+                run_alter_actions_in_txn(storage, txn, table_name, &actions, limits, true)?;
             changed.set(applied.1);
             Ok(applied)
         })
@@ -2121,7 +2134,9 @@ fn alter_in_txn_error(
 /// 複数アクションの 1 個を write txn 内で適用する。前提・判定は単一アクション経路の
 /// `execute_alter_table_*` と同じで、スキーマは txn 内のもの（前のアクションの結果を含む）を使う。
 /// txn 内から `Storage` の write txn を開く API は呼ばない（書き込みゲートの再入で `55P03`
-/// になるため）。`ENUM` 型名の存在確認だけは読み取り専用の `storage` 経由で行う。
+/// になるため）。`ENUM` 型名の解決元は `enum_in_txn` で決まる。真（共有 write txn の Tx 経路。
+/// Issue #3621）なら `txn` 上で解決し、偽（autocommit）なら読み取り専用の `storage` 経由の確定済みカタログ。
+#[allow(clippy::too_many_arguments)] // 共有 write txn の状態（削除列・採番 ID・ENUM 解決源）を引き回すため 8 引数
 fn apply_alter_action_in_txn(
     storage: &Storage,
     txn: &redb::WriteTransaction,
@@ -2129,6 +2144,7 @@ fn apply_alter_action_in_txn(
     action: &ValidatedAlterTable,
     limits: &SchemaLimits,
     dropped_columns: &mut Vec<String>,
+    enum_in_txn: bool,
     created_sequence_ids: &mut Vec<u64>,
 ) -> Result<(AlterTableAction, AlterApply), AlterCheckError> {
     use crate::catalog::{get_table_schema_in_txn, get_table_schema_in_txn_impl};
@@ -2147,7 +2163,15 @@ fn apply_alter_action_in_txn(
             }
             // 生成列は全行の計算を伴うため、専用の helper（単一アクション経路と共有）で適用する。
             if let Some(expr) = &stmt.generated {
-                return add_generated_column_in_txn(storage, txn, table_name, stmt, expr, limits);
+                return add_generated_column_in_txn(
+                    storage,
+                    txn,
+                    table_name,
+                    stmt,
+                    expr,
+                    limits,
+                    enum_in_txn,
+                );
             }
             // SERIAL・IDENTITY 列は暗黙 SEQUENCE の作成と既存行への採番の埋め戻しを伴うため、専用の helper
             // （単一アクション経路と共有）で適用する（Issue #3605）。
@@ -2161,8 +2185,8 @@ fn apply_alter_action_in_txn(
                     created_sequence_ids,
                 );
             }
-            let column =
-                build_add_column_def(storage, stmt, limits).map_err(AlterCheckError::Sql)?;
+            let column = build_add_column_def(storage, stmt, limits, enum_in_txn.then_some(txn))
+                .map_err(AlterCheckError::Sql)?;
             let max_columns =
                 Storage::prevalidate_add_column(table_name, &column, limits.max_table_columns())
                     .map_err(|e| alter_in_txn_error(e, map_add_column_error))?;
