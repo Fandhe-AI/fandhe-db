@@ -129,3 +129,7 @@ impl EngineCore {
         }
     }
 }
+
+// 世代の再利用（Issue #3634）の前提を固定する単体テスト。
+#[cfg(test)]
+mod generation_reuse_tests;
