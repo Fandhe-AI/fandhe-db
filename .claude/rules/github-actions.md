@@ -57,17 +57,19 @@ branch protection（classic）は未設定。主なジョブ名:
   （例外は下の `main-red-notify.yml`。PR のコードを動かさない別 workflow の notify ジョブだけに Issue の操作の権限を付ける）
 - draft PR は現状スキップしない（draft でも CI の早期フィードバックを得る運用）。スキップする場合は `ready_for_review` を `types` に含める
 - schedule: `bench.yml`（毎週月曜 03:00 UTC）・`recall.yml`（毎週月曜 04:00 UTC）・`toolchain-canary.yml`（毎週月曜 05:00 UTC）・`update-external.yml`（毎日 00:00 UTC）。頻度を上げない。`merge_group` は使っていない（merge queue 未使用）
-- `workflow_run`: `main-red-notify.yml` は `ci.yml`（`CI`）の main への push の run の完了で起動し、最新の run が success 以外なら
-  Issue を起票し、success に戻ったら close する（Fandhe-AI/actions の `main-red-issue`）。check-run は既定ブランチの commit に付き
-  PR の HEAD には出ないため、必須チェックにしない。監視する workflow は ID（`gh api repos/Fandhe-AI/fandhe-db/actions/workflows/ci.yml --jq .id`）で
-  固定し、`ci.yml` の `name:` か ID が変わったら `workflows:`・`if`・`workflow-id`・`workflow-name` を同時に直す。concurrency は付けない
-  （待機枠の置き換えで完了通知を取りこぼす）。権限は workflow 全体を `permissions: {}` にし、notify ジョブだけに Issue の起票・close に
-  要る `actions: read`・`contents: read`・`issues: write` を付ける（checkout しない。workflow_run は既定ブランチの定義だけが動く）
+- `workflow_run`: `main-red-notify.yml` は `ci.yml`（`CI`）と `detect-features.yml`（`Detect features (Apple Silicon)`）の main への
+  push の run の完了で起動し、最新の run が success 以外なら Issue を起票し、success に戻ったら close する（Fandhe-AI/actions の
+  `main-red-issue`。監視する workflow ごとに別のジョブ `notify`・`notify-detect-features`）。check-run は既定ブランチの commit に付き
+  PR の HEAD には出ないため、必須チェックにしない。監視する workflow は ID（`gh api repos/Fandhe-AI/fandhe-db/actions/workflows/<file>.yml --jq .id`）で
+  固定し、監視する workflow の `name:` か ID が変わったら `workflows:`・`if`・`workflow-id`・`workflow-name` を同時に直す。concurrency は付けない
+  （待機枠の置き換えで完了通知を取りこぼす）。権限は workflow 全体を `permissions: {}` にし、notify の各ジョブだけに Issue の起票・close に
+  要る `actions: read`・`contents: read`・`issues: write` を付ける（checkout しない。workflow_run は既定ブランチの定義だけが動く）。
+  監視先を足すには AGENTS.md「CI・ワークフローの改変」の例外を先に変える
 
 ## ジョブ・ワークフローを追加するときのチェックリスト
 
 1. 新しいワークフローを作らず、既存ワークフローへのジョブ追加を優先する（ワークフロー数を増やさない）。
-   例外の `main-red-notify.yml` は、`ci.yml` の run の完了を `workflow_run` で受けるため別ワークフローにしている（上の「発火条件の方針」）
+   例外の `main-red-notify.yml` は、`ci.yml`・`detect-features.yml` の run の完了を `workflow_run` で受けるため別ワークフローにしている（上の「発火条件の方針」）
 2. 必須にするジョブ名は ruleset の更新が要る。命名は既存ジョブ（kebab-case）に揃える
 3. 独立ジョブ（生の steps）は `permissions: contents: read`・`timeout-minutes`・SHA 固定の `actions/checkout`（`fetch-depth` は既定の 1 のまま。ただし `rejection-pin-check` は `origin/main` との merge-base を取るため `fetch-depth: 0`。submodule は取得しない）にする
 4. 不要な `needs` を作らない（独立ジョブは並列）。ジョブを matrix で分割するときは、`strategy.fail-fast: false` にし、
