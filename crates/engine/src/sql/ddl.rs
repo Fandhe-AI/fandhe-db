@@ -1038,7 +1038,6 @@ pub(crate) fn execute_alter_table_add_column(
     })
 }
 
-/// `enum_in_txn` が真なら ENUM 型名を txn 上で解決する（共有 write txn の Tx 経路。Issue #3621）。
 /// 生成列の ADD COLUMN を write txn 内で適用する共有 helper（TABLE-50・RECOVER-11・Issue #3330）。
 /// 単一アクション経路（[`execute_alter_table_add_column`]）と複数アクション経路
 /// （[`apply_alter_action_in_txn`]）が呼ぶ。呼び出し元は DDL 権限ゲートと表の存在確認を済ませている。
@@ -1049,6 +1048,7 @@ pub(crate) fn execute_alter_table_add_column(
 /// 判定と SQLSTATE）→ カタログへの追加と全テナント・全可視性の全行の計算
 /// （`Storage::alter_table_add_generated_column_in_txn`）。束縛を txn 内で行うので判定と書き込みの間に
 /// TOCTOU を作らない。評価エラーは固定文言で返り、呼び出し元は commit せず txn を破棄する。
+/// `enum_in_txn` が真なら ENUM 型名を txn 上で解決する（共有 write txn の Tx 経路。Issue #3621）。
 fn add_generated_column_in_txn(
     storage: &Storage,
     txn: &redb::WriteTransaction,
