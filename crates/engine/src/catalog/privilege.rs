@@ -49,7 +49,10 @@ pub(crate) use function::{
 };
 pub(crate) use owner::list_owners_for_tenant_in_txn;
 pub(crate) use schema::{remove_schema_acl_in_txn, schema_privileges_in_txn};
-pub(crate) use sequence::{remove_sequence_acl_in_txn, sequence_privileges_in_txn};
+pub(crate) use sequence::{
+    remove_sequence_acl_in_txn, remove_sequence_acl_interruptible_in_txn,
+    sequence_privileges_in_txn,
+};
 
 /// ACL の専用カタログ表。キーは `(tenant_id, object_kind, object_key, column, grantee_id, grantor_id)`。
 #[allow(clippy::type_complexity)] // 6 成分の複合キー（先頭 tenant_id）。型別名にすると redb の寿命推論が崩れる。
@@ -657,6 +660,17 @@ pub(crate) fn remove_column_acl_in_txn(
     column: &str,
 ) -> Result<()> {
     remove_column_acl_with(write_txn, relation_key, column, false)
+}
+
+/// [`remove_column_acl_in_txn`] の中断確認つき版（Issue #3647）。`ALTER TABLE DROP COLUMN` の本体が呼ぶ。
+/// 全テナント分の ACL 走査・削除で間引き付きの確認点（`acl_sweep_*`）が文の期限・切断検出を確認する。
+/// 共有する他の入口は DDL 印を本体の途中で足すため、従来の中断しない版を使う。
+pub(crate) fn remove_column_acl_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    relation_key: &str,
+    column: &str,
+) -> Result<()> {
+    remove_column_acl_with(write_txn, relation_key, column, true)
 }
 
 /// [`remove_column_acl_in_txn`] の本体（`interruptible` の意味は [`remove_relation_acl_with`] と同じ）。
