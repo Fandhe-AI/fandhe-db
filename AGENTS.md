@@ -93,6 +93,28 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   作成主体が許可パス内を任意に変更した PR は skip される点を受容済み残留リスクとする
   （Fandhe-AI/actions の `ai-review/README.md` 参照）。条件の緩和（接頭辞・作成主体・
   許可パスの追加や判定の省略）は指摘する
+- **PR での `detect-apple` の省略（現行の動作と安全条件の記録。2026-11-29・組織の CI 方針
+  Fandhe-AI/actions#227）**: `detect-features.yml` の `detect-apple`（`macos-latest` で Apple Silicon
+  実機の feature 検出を記録する。spec 由来の閾値を持たない情報提供用）は、`detect-changes` が PR の
+  変更ファイル一覧に対象パスが無いと判定した PR（`changed=false`）に限り skipped になる。両ジョブは
+  必須チェックで、skipped は合格扱いになる。実行したときの失敗（`cargo run --example detect_features`・
+  `cargo test --test isa`）は必須チェックの失敗としてマージを止める。この節は現行の動作と、
+  それが保っている安全条件を記録するだけで、レビューの基準を変えない。この動作や下の条件を変える PR は、
+  上の「CI・ワークフローの改変」を含む既存の基準で評価する。
+  - 省くのは PR だけ。main への push・`workflow_dispatch` は `detect-changes` が `changed=true` を返し
+    全体を実行する。main の失敗は revert を含めて直ちに是正する
+  - 差分を判定できないとき（変更ファイル一覧・`changed_files` の取得失敗、取得件数と `changed_files` の
+    不一致、3000 件以上）は `changed=true` に倒す。rename は旧パスも照合する。消費側は `!= 'false'` で
+    判定する。`detect-changes` 自体が失敗したときは、必須チェックの失敗でマージできない
+  - 対象パスには、検査対象のソースに加えて本 workflow（CI 定義）・ルートの `Cargo.lock`・
+    `rust-toolchain.toml`・`Cargo.toml`・`crates/engine/Cargo.toml` を含め、これらを変える PR では省かない。
+    本ジョブは検証スクリプト（`scripts/`・`Makefile`）を使わず、secrets も使わない。このリポに
+    チェックサム定義はない
+  - `ci.yml` のジョブ（aarch64 の型検査・codegen 検査の `cross-check` を含む）と `ai-review.yml`
+    （上の `skip-guard` の例外を除く）は PR でも省かない。チェックサム検証・署名・権限の判定、
+    シンボル検査、SHA 固定検査、シークレット・fork 経路に関する検査は弱めない
+  - skip した `detect-apple` の検査項目は、同じ PR の中で別の検査へ置き換えない。置き換える PR には、
+    置き換え前の job 名と検査項目の一覧を示す
 - **危険操作の混入（P1）**: `--no-verify`・force push・フック回避を促す/前提とする
   手順・スクリプトの追加
 
