@@ -1199,3 +1199,48 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
         }
     }
 }
+/// 名前解決が要らない文の拡張クエリ（Parse／Bind／Describe／Execute）は、DDL 済みの Tx でも非表の関係の存在判定を
+/// 引かない（Issue #3633）。判定の点照会は中断確認の poll 回数で観測する: `SELECT 1` は 0 回、未修飾の関係名を持つ文は
+/// 点照会で 1 回以上。同じ Tx で作った表への未修飾名の解決結果は変わらない。
+#[test]
+fn name_free_extended_statements_do_not_probe_the_catalog_after_ddl() {
+    use engine::interrupt::InterruptScope;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (core, _guard) = new_core("sql3551-no-probe");
+    let mut session = session_for("alice");
+    for sql in [CREATE_T, "CREATE SCHEMA s", "SET search_path TO s, public"] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    // DDL を積む（`public` の `t` は `search_path = s, public` で未修飾名のまま `public` へ解決される）。
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN z INTEGER",
+    );
+    fn polls<'a>(
+        core: &'a EngineCore,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'a>,
+        sql: &str,
+    ) -> u32 {
+        let calls = Rc::new(Cell::new(0u32));
+        let seen = Rc::clone(&calls);
+        let _scope = InterruptScope::install(Box::new(move || {
+            seen.set(seen.get() + 1);
+            None
+        }));
+        let r = ext(core, "alice", session, txn, sql, &[]);
+        assert!(r.is_ok(), "{sql}: {r:?}");
+        calls.get()
+    }
+    assert_eq!(polls(&core, &mut session, &mut txn, "SELECT 1"), 0);
+    assert!(polls(&core, &mut session, &mut txn, "SELECT id FROM t") >= 1);
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}

@@ -42,7 +42,7 @@ fn resolve_in_writer(core: &EngineCore, s: &SessionState, sql: &str) -> (usize, 
     let wt = core.storage.begin_write_txn().expect("write txn");
     let before = write_txn_list_tables_count();
     let r = core
-        .with_search_path_lookup_src(TENANT, s, Some(PathSnap::Writer(&wt)), |l| {
+        .with_search_path_lookup_src(TENANT, s, Some(PathSnap::Writer(&wt)), None, |l| {
             crate::sql::search_path::resolve_statement_refs(s, &tokens, &[], l)
         })
         .expect("resolve");
@@ -93,7 +93,7 @@ fn missing_enum_table_resolves_without_creating_it() {
     let tokens = crate::sql::lexer::tokenize(&create_table_sql(3)).expect("tokenize");
     let wt = core.storage.begin_write_txn().expect("write txn");
     let r = core
-        .with_search_path_lookup_src(TENANT, &s, Some(PathSnap::Writer(&wt)), |l| {
+        .with_search_path_lookup_src(TENANT, &s, Some(PathSnap::Writer(&wt)), None, |l| {
             crate::sql::search_path::resolve_statement_refs(&s, &tokens, &[], l)
         })
         .expect("resolve");

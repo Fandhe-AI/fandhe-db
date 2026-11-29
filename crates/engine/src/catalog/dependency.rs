@@ -1512,6 +1512,74 @@ mod tests {
         );
     }
 
+    /// 名前解決の呼び出し内で共有する窓口（`CachedProbe`）は、内部表が未作成でも候補キーの数によらず
+    /// `list_tables` の走査を 1 回に抑える（Issue #3633 のレビュー指摘）。
+    #[test]
+    fn cached_probe_lists_internal_tables_once_regardless_of_key_count() {
+        use crate::sql::txn_overlay::{CachedProbe, NonTableProbe};
+        let (storage, _g) = open("dep-nontable-cached");
+        storage.create_table(&parent_table("a")).expect("a");
+        let txn = storage.begin_write_txn().expect("begin write");
+        let probe = CachedProbe::new(&*txn);
+        let before = crate::storage::table_listing::write_txn_list_tables_count();
+        for i in 0..20 {
+            let key = format!("k{i}");
+            let p = probe.non_table_presence(&key).expect("probe");
+            assert!(!p.view && !p.sequence, "{key}");
+        }
+        let after = crate::storage::table_listing::write_txn_list_tables_count();
+        assert_eq!(after - before, 1);
+    }
+
+    /// 点照会（Issue #3633）は、全走査（`non_table_relation_keys_split_in`）と同じ集合判定を、キー 1 件ごとに行う。
+    /// ビュー・SEQUENCE（裸の名前と SCHEMA 配下の内部キー `#<id>.<name>`）の在る・無いで一致し、点照会は
+    /// 中断確認（`overlay_probe`）でも `Interrupted` になる。
+    #[test]
+    fn non_table_presence_agrees_with_the_full_scan_and_is_interruptible() {
+        let (storage, _g) = open("dep-nontable-presence");
+        storage.create_table(&parent_table("a")).expect("a");
+        storage
+            .create_view("v", "a", "SELECT a FROM a")
+            .expect("view");
+        let params = crate::catalog::sequence::SequenceParams {
+            increment: 1,
+            min_value: 1,
+            max_value: i64::MAX,
+            start: 1,
+            cycle: false,
+        };
+        let txn = storage.begin_write_txn().expect("begin write");
+        for name in ["sq", "sq2"] {
+            crate::catalog::sequence::create_sequence_in_txn(&txn, name, &params)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+        let (views, seqs) =
+            crate::catalog::non_table_relation_keys_split_in(&*txn).expect("full scan");
+        for key in [
+            "v", "sq", "sq2", "a", "missing", "#7.v", "#7.sq2", "#7.sq", "q",
+        ] {
+            let presence = crate::catalog::non_table_relation_presence_in(&txn, key)
+                .unwrap_or_else(|e| panic!("{key}: {e:?}"));
+            assert_eq!(presence.view, views.contains(key), "{key}");
+            assert_eq!(presence.sequence, seqs.contains(key), "{key}");
+        }
+        assert!(
+            crate::catalog::non_table_relation_presence_in(&txn, "v")
+                .unwrap()
+                .view
+        );
+        assert!(
+            crate::catalog::non_table_relation_presence_in(&txn, "sq2")
+                .unwrap()
+                .sequence
+        );
+        let _ = crate::interrupt::take_site_log();
+        let _scope = cancel_on_nth_poll(1);
+        let err = crate::catalog::non_table_relation_presence_in(&txn, "v").expect_err("cancel");
+        assert!(matches!(err, CatalogError::Interrupted(_)), "{err:?}");
+        assert_eq!(fired_sites().first().copied(), Some("overlay_probe"));
+    }
+
     /// 子表のトリガ判定の走査: 新しい版だけが間引き付きの確認で `QueryCanceled`（`57014`）になり、従来の版は
     /// 同じスコープでも確認せず、子表のトリガ（`SET NULL` → UPDATE）を従来どおり固定の `0A000` で拒否する。
     #[test]
@@ -1632,7 +1700,12 @@ mod tests {
     /// 関係名を解決しない文として非表キーの収集を省き、未修飾名を持つ文・字句解析できない文・`regclass` を含む文は走査する。
     #[test]
     fn statements_that_resolve_names_are_distinguished_by_tokens() {
-        use crate::sql::txn_overlay::statement_may_resolve_names as may;
+        // 名前解決が関係名を照会しうるかの字句判定（`search_path` の解決側と同じ関数）。DDL 済みの Tx の重ね見は
+        // この判定で走査を省かず、解決が引いたキーだけを点照会する（Issue #3633）。ここでは解決側の判定の区別を固定する。
+        let may = |sql: &str| match crate::sql::lexer::tokenize_marked(sql) {
+            Ok(tokens) => crate::sql::search_path::may_probe_relation_names(&tokens),
+            Err(_) => true,
+        };
         for sql in [
             "COMMIT",
             "  -- note\n rollback to sp",
