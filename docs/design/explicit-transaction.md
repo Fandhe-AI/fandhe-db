@@ -1794,14 +1794,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   削除する表は基底に在って savepoint 時点に無い表（savepoint より前に DROP・改名済み）に限り、そのイベントは水位より前に残っている。
   積み直すと `max_events` を超えて frame が overflow し、切り詰めても戻らず、上限内の Tx の COMMIT が拒否される。同名の DROP と再作成は
   差分（delta）側の経路で、削除は行わない。既に立った overflow による拒否は維持する
-- **再適用が積むキー（受容）**: 再適用の行の書き込み（`table_image::apply_table` の `open_table_logged`）は、キーを frame へ積む。
-  多くは savepoint 前に積まれた集合と重複して増えないが、**増える場合がある**。表イベントで捕捉される物理表の一括削除
-  （`delete_table`）は個々のキーを記録しないため、同名の GIN 索引などを作り直すと、旧索引の行だけのキーが差分の `removes` に入り、
-  再適用で初めて積まれ得る。記録内容は上位集合のままで、誤りも欠落も出ない: その表は savepoint より前の DROP・作成のイベントで
-  `touched` になり、全行で記録される（積んだキーは読まれない）ため、余分なキーは記録に影響しない。副作用として、キー数・キー量の
-  上限（`max_keys`・`max_key_bytes`）に達すると frame が overflow し、COMMIT が `CommitFootprintUnrecordable` で拒否され得る
-  （拒否側。再適用がキーを積む挙動は main から在り、本件は変えない。受容する理由は、拒否は fail-closed で、記録の誤りも欠落も
-  生まないため）。受け皿: #3644
+- **再適用が積むキー（解消）**: 再適用の行の書き戻しがキーを frame へ積み、同名の GIN 索引の作り直しなどで `max_keys` を超えて上限内の Tx の COMMIT が拒否され得た問題は、#3644 で解消した（「#3644 の実装記録」）
 - **変更ログの上限超過は `ROLLBACK TO` で戻らない（受容）**: 変更ログの frame が一度でもキー数・キー量の上限（`max_keys`・
   `max_key_bytes`）を超えると `overflow` が立ち、記録済みのキーも捨てられる。`ROLLBACK TO` が戻すのは表イベントと DDL 印の水位
   （`rollback_events_to`・`rollback_ddl_to`）だけで、キーも `overflow` も戻さない。
@@ -1810,7 +1803,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - (b) 範囲: `ALTER COLUMN TYPE`（行の書き換えごとにキーを積む）に限らず、`UPDATE` など大量の行を書き換える文も同じ。main から在る挙動で、
     本 Issue（#3552）が持ち込んだものではなく、型変更を受理することで経路が 1 つ増えるだけ
   - (c) 失敗の向き: 拒否側（fail-closed）。記録の誤りも欠落も生まず、確定できない変更を確定しない。他テナントの情報は漏れない
-  - (d) 受け皿: #3644（`ROLLBACK TO` で変更ログのキー・上限超過の状態を復元する。文単位の保留の設計を含む）。本 Issue では変えない
+  - (d) 受け皿: 本件（キー・`overflow` の復元。文単位の保留の設計を含む）は #3644 でも解消せず、新しい追跡 Issue へ切り出す（起票はユーザー承認が要るため、番号は起票後に追記する）。本 Issue では変えない
 - **残ったキーの記録（#3639 の P1）**: 変更ログの書いたキーは戻さないため、`ROLLBACK TO` で取り消した INSERT のキーが frame に残る。
   main は取り消した DROP の表を `Dropped` による全行記録にしてキー集合を読み飛ばしていたが、イベントを戻すと表は `Keys` 記録になり、
   現在値の無い取り消し済みのキーが `removes` に積まれてペイロードを消費し、大量 INSERT の取り消しで COMMIT が `54000` で拒否され得た
@@ -1888,6 +1881,27 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `rolled_back_drop_table_is_not_a_conflict`・`ddl_before_the_savepoint_still_conflicts_after_rollback_to`
   （`sql80_txn_ddl_savepoint.rs`）、`rollback_events_to_keeps_events_before_the_mark_in_order`（`change_log.rs`。`Renamed` の連鎖）・
   `rollback_ddl_to_clears_only_marks_raised_after_the_mark`（`commit_log.rs`）
+
+### #3644 の実装記録（`ROLLBACK TO` の差分の再適用が変更ログのキーを積まない。SQL-69・SQL-80・RECOVER-14 ポインタ）
+
+- **問題**: `restore_at` の差分の再適用（`table_image::apply`）は行を `open_table_logged` で書き戻し、キーを capture frame へ積んでいた。
+  物理表の一括削除（`delete_table`）は個々のキーを記録しないため、同名の GIN 索引を別の列で作り直すなどした Tx では、旧表にだけ在るキーが
+  差分の `removes` に入り、再適用で初めて積まれて `max_keys`・`max_key_bytes` を超え得た。frame は overflow し、上限内の Tx の COMMIT が
+  `CommitFootprintUnrecordable`（`54000`）で拒否された（拒否側。記録の誤りも欠落も無い。main から在った）
+- **方針**: 再適用の書き戻しを、キーを積まない復元専用の開き方（`table_image::restore_table`。素の `open_table`）にした。
+  表削除をイベントを積まない専用の削除にした #3639 と同じ扱い。`apply_change`（増分バックアップの適用）は記録つきの `apply_table` のまま
+- **採らなかった方針**: 積むキーを savepoint 時点へ戻す案は、savepoint ごとのキー集合の複製（最大 `max_keys`）または追記順のログと水位が要り、
+  `overflow` の復元の意味論も決める必要がある。これは「変更ログの上限超過は `ROLLBACK TO` で戻らない」(d) と同じ問題で、規模が大きいため本件の対象外
+- **欠落しない根拠**: 差分に入る各キーが基底と異なる理由は次のどれかで、記録は足りている
+  1. savepoint より前に `CapturingTable` 経由で書いた。キーは既に frame に在り、`ROLLBACK TO` でも戻さない
+  2. savepoint より前に表を DROP・rename した。そのイベントは水位より前に残り、表は `touched` として全行で記録される
+  3. Tx 内で作った表（基底に無い）。イベントによらず全行で記録される
+  - 入れ子の savepoint で前の savepoint へ戻ると後の差分は捨てられ、再適用されるのは前の差分だけで、これにも 1〜3 が成り立つ。
+    `verify_footprint` の検査は変えない（既に立った overflow による拒否も維持）
+- **許可箇所**: 素の `open_table` の `#[allow(clippy::disallowed_methods)]` は `restore_table` の 1 箇所。`clippy.toml` の一覧へ `table_image.rs` を追記した
+- **テスト**: 変更ログのオラクル試験 `rollback_to_replay_of_a_recreated_gin_index_does_not_push_keys_over_the_key_limit`（`oracle_tests.rs`）。
+  `ROLLBACK TO` を含まない手順が通る最小の `max_keys`（`M0`）で `ROLLBACK TO` を含む手順も通り、`M0 - 1` では COMMIT が `54000` になる。
+  `M0` は旧索引のキー数より小さく、修正前は必ず溢れる。記録の再生と最終状態の一致も照合する。修正前の main では `M0` で `54000` になり失敗する
 
 ### #3550 の実装記録（DDL 済みの Tx の EXPLAIN・COPY。SQL-80・SQL-75・WIRE-17・WIRE-20 ポインタ）
 
