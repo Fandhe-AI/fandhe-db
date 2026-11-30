@@ -7082,8 +7082,12 @@ impl EngineCore {
                 }
                 .map_err(crate::catalog::table_lookup_error)
             };
-            // 共有 write txn は ENUM 型名の存在確認だけに使う。表・索引・SEQUENCE の存在確認は従来どおり
-            // 確定済みカタログで行い、外部キー参照先・`nextval` 等の解決先を変えない（Issue #3547）。
+            // ここで共有 write txn（`src` の `Writer`）を存在確認に使うのは ENUM 型名だけ（Issue #3547）。
+            // SEQUENCE は、重ね見が張られた区間では上の `overlay_sequence` が write txn の点照会を正として
+            // 返し終えており（在れば `Present`、無ければ `DroppedInWriteTxn`。Issue #3608・#3702）、ここへは
+            // 来ない。ここへ来る SEQUENCE は重ね見の外（autocommit・DDL を積んでいない Tx）だけで、確定済み
+            // カタログで判定する。表・索引・外部キー参照先など重ね見が判定しなかった名前も従来どおり確定済み
+            // カタログで行い、`nextval` 等の解決先を変えない。
             match src {
                 Some(PathSnap::Writer(_)) if !matches!(kind, NameKind::Type) => {}
                 Some(PathSnap::Writer(w)) => {
