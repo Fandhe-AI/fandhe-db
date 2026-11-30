@@ -1770,7 +1770,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TABLE`（SEQUENCE・matview を道連れにしない） | `dropped` |
 | `DROP TABLE`（SERIAL・IDENTITY・所有 SEQUENCE の `evict` がある、または CASCADE で matview が消える） | `removed`（受け皿 #3533） |
 | `DROP INDEX` | `dropped` |
-| `DROP VIEW`・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` | `removed`（従来どおり。受け皿 #3533） |
+| `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
+| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` | `removed`（従来どおり。受け皿 #3533） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -2106,3 +2107,12 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テスト**: `sql3702_txn_restart_numbering.rs`（上表の全流れ・`DEFAULT nextval`・`currval` のみの書き込み・再オープン・DROP・失敗後の `ROLLBACK TO`・
   3 テナント・SCHEMA 配下の同名 SEQUENCE・残す拒否・未修飾名の解決）、`sql3554_txn_extended_after_object_ddl.rs`（DDL 前に Parse した文）、wire の
   `sql80_txn_object_ddl.rs`（psql 形の明示 Tx・暗黙 Tx）。拒否を受理へ変えた既存テスト（`sql3554_txn_object_ddl_forms.rs`・`sql80_txn_object_ddl.rs`）の注記も整理した。
+
+### #3720 の実装記録（DDL 済みの Tx で DROP VIEW の後の参照を受理する。SQL-80 ポインタ）
+
+- **印の規則**: `DROP VIEW` は `DROP TABLE` と同じ `dropped` にした。`IF EXISTS` の no-op は印を立てない。CASCADE が matview を道連れにした形だけ `removed`（`materialized_view_columns` が確定済みカタログを読むため。受け皿 #3693）。
+- **DML・TRUNCATE の分類の読み取り源**: `INSERT`・`UPDATE`・`DELETE`・`INSERT ... SELECT` の書き込み先がビューかの分類と、`TRUNCATE` 等の `42809`／`55000` への読み替えは、確定済みカタログを直接引いていた。`EngineCore::view_definition_overlaid` を介し、重ね見が「消えた」とするビューは「無い」として扱う（`42P01`）。判定は write txn のカタログの有無だけで、行・ACL・トリガ・テナント別の定義に依存しない。`DROP TABLE ... CASCADE` で消えたビューへの DML も同じ修正で `42P01` になる。
+- **同名の再作成の検出範囲**: `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` の明示名（#3549）に加え、`CREATE INDEX` の索引名が確定済みカタログのビューと同名の形を `removed` にする。`DROP INDEX i` → `CREATE INDEX i` は受理のまま。
+- **残す拒否と受け皿**: SERIAL・IDENTITY の暗黙 SEQUENCE や `ADD UNIQUE`／`ADD PRIMARY KEY` の自動名が消えたビューと衝突する形は検出していない（`DROP TABLE` の後と同じ範囲。受け皿 #3693）。CASCADE が matview を消した後は `0A000`（#3693）。EXPLAIN・COPY は #3694・#3721、INSERT トリガのある表は #3692。
+- **PG17 との照合**: 実機での照合は未検証（受け皿 #3698）。
+- テストは `tests/sql_t40_up/sql3720_txn_after_drop_view.rs`（DDL なしの Tx との差分比較・`IF EXISTS`・RESTRICT／CASCADE・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）で固定している。
