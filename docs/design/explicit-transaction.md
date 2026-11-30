@@ -2291,3 +2291,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 - 書き込み txn 由来の読み取りは `ReadSource::snapshot()` が `None` で、`sql::exec` の `execute_statement_with_cache` は先頭でキャッシュ群（`SqlArenaCache`・`SparseIndexCache`・`HnswIndexCache`・`ScalarIndexCache`）を `None` に落とす。`SqlArenaCache` の参照は世代の一致（`built_table_generation == current_generation`）を条件にする。
 - `sql3737_arena_cache_reuse.rs`: 行トリガつきのベクトル表を DDL 済みの Tx で更新・削除し、Tx の中の検索（順位つき）、Tx を持ったままの別セッション・別テナントの検索、ROLLBACK の後に同じ世代を再利用する別の書き込みを COMMIT した後の検索、COMMIT の場合の検索を絶対値で固定する。変異（世代の一致判定を無効にする、書き込み txn 由来の読み取りへキャッシュを渡す）のどちらでも、このテストだけが失敗する（`sql3550`・`sql3551` は落ちない）。HNSW・スカラー索引のキャッシュは opt-in（`--hnsw-scope`）の core が要るため、この固定の対象外（同じ構造的ゲートの下にある）。
+
+### 子表走査の中断の確認点（#3737）
+
+- 実行本体の子表走査（`walk_referential_children`）は常に中断できる（`trigger_walk`・`referencing_fks_scan`・`referencing_fks_decode`）。autocommit・DDL なしの Tx の同じ文も `57014` になりうるが、中断以外の応答は変えない（`FireRow` の中断以外の失敗は従来の `From<CatalogError>` の写像のまま）。
+- `sql3737_walk_interrupt.rs` が確認点を 0 から全回数まで掃引し、どの位置でも `57014`・Tx は `Failed`・部分適用なし・`ROLLBACK TO` で復帰・全回数で完了、を DDL 済みの Tx（簡易・拡張）・DDL なしの Tx・autocommit で固定する。

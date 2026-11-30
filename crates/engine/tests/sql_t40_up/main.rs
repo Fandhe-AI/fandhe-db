@@ -49,6 +49,7 @@ mod sql3737_function_replace;
 mod sql3737_savepoints_and_cancel;
 mod sql3737_sessions_and_roles;
 mod sql3737_txn_update_delete_triggers;
+mod sql3737_walk_interrupt;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

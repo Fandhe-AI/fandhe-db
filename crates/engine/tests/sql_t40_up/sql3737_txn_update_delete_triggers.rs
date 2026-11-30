@@ -502,13 +502,15 @@ fn explain_analyze_fires_triggers_like_the_oracle() {
     }
 }
 
-/// 子表の走査・行ループの途中のキャンセルは `57014` で、部分適用は残らず、`ROLLBACK TO` の後に同じ文が通る。
+/// `InterruptScope` が最初の確認点（文の入口の判定・子表の走査の入口）で発火する場合の `57014`: 部分適用は残らず、`ROLLBACK TO` の
+/// 後に同じ文が通って件数が絶対値どおりになる。確認点を 0 から全回数まで掃引した位置ごとの固定は
+/// `sql3737_walk_interrupt.rs` が担う。
 #[test]
 fn cancellation_is_57014_without_partial_effects() {
-    for sql in [
-        "UPDATE s.t SET v = v + 1",
-        "DELETE FROM s.par WHERE id = 1",
-        "DELETE FROM s.t WHERE id >= 1",
+    for (sql, want) in [
+        ("UPDATE s.t SET v = v + 1", "UPDATE 3"),
+        ("DELETE FROM s.par WHERE id = 1", "DELETE 1"),
+        ("DELETE FROM s.t WHERE id >= 1", "DELETE 3"),
     ] {
         let (core, _g) = new_core("sql3737-cancel");
         let mut s = ddl_session();
@@ -543,7 +545,11 @@ fn cancellation_is_57014_without_partial_effects() {
             .map(|q| probe_rows(&core, &mut s, &mut txn, q))
             .collect();
         assert_eq!(before, after, "{sql}");
-        assert!(tx(&core, "alice", &mut s, &mut txn, sql).is_ok(), "{sql}");
+        assert_eq!(
+            crate::sql3737_common::brief(&tx(&core, "alice", &mut s, &mut txn, sql)),
+            want,
+            "{sql}"
+        );
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     }
 }
