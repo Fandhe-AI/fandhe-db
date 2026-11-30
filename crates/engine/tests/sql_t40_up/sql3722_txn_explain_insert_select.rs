@@ -792,7 +792,8 @@ fn explain_analyze_insert_select_on_ddl_tx_fires_triggers_like_the_oracle() {
 /// 本体が拒否する形（ルーチン呼び出し・評価後射影形ビュー・集合返却関数・再帰 CTE）は、DDL 済みの Tx で
 /// `EXPLAIN`・`EXPLAIN ANALYZE`・本体の 3 つが同じ SQLSTATE・文言で拒否され（`dropped` の Tx も同じ）、Tx は `Failed`、
 /// 行も監査も書かれない。ルーチン・ビューは DDL を確定させた世界では素の `EXPLAIN` が受理・本体の拒否と食い違うため、
-/// 対照として固定する（許可する形を広げるのは #3695）。
+/// 対照として固定する（許可する形を広げるのは #3695）。集合返却関数（`42601`）と再帰 CTE（`0A000`）は構文の段の
+/// 拒否で DDL の有無に依らないが、#3695 が対象に挙げているため同じ注記にまとめる。
 // tracked: #3695
 #[test]
 fn explain_insert_select_shapes_the_body_rejects_are_rejected_with_the_same_message() {
