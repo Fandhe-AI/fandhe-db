@@ -2235,15 +2235,28 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - wire の `COPY`: psql 形の明示 Tx（タグ・`ReadyForQuery` の状態・本体が書いた値）、`CopyFail`（`22000`・`E`・`COMMIT` は `25P02`）、切断（別接続の DDL を同期点にし、sleep を使わない）、接続間の不可視（alice の 2 本目・bob は読み取りと `COPY (SELECT ...) TO STDOUT` と未コミット表への `COPY FROM`〔`42P01`・`CopyInResponse` なし〕だけ。bob の書き込みは alice の終了後）、拡張クエリの `COPY`（DDL 済みの Tx で `0A000`・`E`・トリガは発火せず行も残らない。注記 `tracked: #3723`）。
 - 3 テナント（engine）: alice の応答は、bob・carol が同名の SCHEMA・表・同じキーの行を持つ世界と誰も持たない世界で、中断・暗黙 Tx・`COPY` の各入口で同一。他テナントの SCHEMA の表を本体が `%TYPE`・`%ROWTYPE`・`search_path` 経由の FROM で指す形は不在と同じ `42P01`（alice 自身が持つ陽性対照あり）。従来方式の public 表の Public 行・Private 行（公開 API で同じ id 空間に作る）は、alice の本体の更新・削除で書き換わらず消えない。
 
+### 追補（codex 指摘・不足分の追加）
+
+- 越境の入口: 暗黙 Tx・末尾 `COPY` の入口が `search_path` を引き継いで他テナントの SCHEMA を探すことを、alice 自身が持つ世界（陽性対照。全形・全入口で通る）と、`search_path` を外した世界（`from_bob` が `42P01 undefined table: secret`）の対で固定した。入口ごとの絶対値（最初の確認点だけ `57014`、他は `42P01`。文言は `%TYPE`・`%ROWTYPE` が `relation`、FROM が表名）を持ち、「本体に届いた入口が 1 つでもある」だけの判定は除いた。
+- 他テナントの SCHEMA を指す文: `INSERT INTO hidden.secret`・`COPY hidden.secret FROM STDIN`・`ALTER TABLE hidden.secret ADD COLUMN` を、DDL 済みの明示 Tx・暗黙 Tx（engine・wire）・autocommit（`COPY` を除く）で、誰も持たない世界と SQLSTATE（`3F000`）・文言・Tx の状態が一致、bob の行・定義と alice の DDL が不変であることを固定した。wire は `CopyInResponse` を送らない。陽性対照（alice 自身の SCHEMA）では INSERT・`COPY` は通り、`ALTER` は Tx 内の SCHEMA 配下の DDL として既知の拒否（注記 `tracked: #3533`）。
+- 部分適用: 先行文（発火して成功）→ `SAVEPOINT` → 文の途中で止まる文（本体の途中の中断・2 行目のキー重複・2 行目の本体の書き込みの重複）→ `ROLLBACK TO` の形を、`INSERT` の複数行・`COPY`・1 行 `COPY` で固定した。`Failed` の間は失敗した文の行を読めないため、戻した後に先行文の値だけが残ることを Tx の中・COMMIT 後の別セッション・その後の autocommit の発火で絶対値で確かめる。中断の位置は先行文つきの前置きで測り直す。
+- 確認点の比例: ループの確認点は 1 周あたり一定（`T(N) - T(0)` と `T(2N) - T(N)` がともに `1 周あたり * N`）で、「本体の途中」の範囲の根拠にした。恒真だった通過数の assert は置き換えた。
+- 巻き戻しの追加形: 完全な DDL の積み直し → 発火 → COMMIT → autocommit の発火（engine・wire）。不完全な積み直しの後の autocommit の発火は `42703`（engine・wire）。キャンセル・切断・期限切れ・本体の途中の中断・1 行 `COPY` の後に `ROLLBACK TO` で戻すと同じ文が通り、COMMIT の後の値も絶対値で固定した。
+- wire の越境: bob が同名の SCHEMA・表・同じキーの行を持つ世界と持たない世界で、alice の `COPY` の応答（成功タグ・重複 `23505`・状態）が一致し、bob の行は不変。
+
 ### 検証の確認
 
 - 変異確認（コミットしない。確認後に `git diff` で `src` が無変更に戻ったことを確かめた）:
   - `enter_for_copy_commit` を `Ok(None)` にすると、落とした列・変数との衝突の形の `COPY` で A と B が食い違い、`every_body_shape_agrees_with_committed_ddl_at_every_entry` が落ちる。追加列の形は重ね見が無くても通ったため、この表駆動が `COPY` の網羅の要になる。
   - 行ループの `interrupt::check`（PL/pgSQL の文・反復の確認点）を外すと、中断の 4 テストが落ちる。
+  - 追補の群（再現: 該当の `src` を編集して `cargo test -p fandhe-db-engine --test sql_t40_up sql3739`・wire は `-p fandhe-db-wire-server --test wire_sql sql3739` を流し、`git checkout -- crates/engine/src` で戻す）:
+    - `plpgsql/interp.rs` の `tick_statement`・`tick_iteration` の末尾 `interrupt::check()` を `Ok(())` にすると、部分適用・中断後の再試行・総当たり・比例の確認など 6 テストが落ちる。
+    - `catalog/namespace.rs` の `schema_id_in_txn` が、自テナントに無い名前を別テナントの SCHEMA から引く（越境を許す）形にすると、他テナントの SCHEMA を指す文・本体の越境の engine のテストと、wire の他テナントの SCHEMA を指す文のテストが落ちる。
+    - wire のデータ不正・積み直し・同名の定義の群は、個別の変異を取っていない（`schema_id_in_txn` を全面的に壊した変異では wire の全テストが落ちる）。
 
 ### 見送り・既知の差
 
-- wire での中断: プローブ・`InterruptScope` は thread-local でサーバースレッドへ届かず、wire で試すと時間依存になるため見送り（engine で固定）。
+- wire での中断の固定: 対応しない（理由: thread-local のプローブがサーバースレッドへ届かず時間依存になるため。engine 側で固定済み）。
 - SAVEPOINT の無い暗黙 Tx: 複数文メッセージに SAVEPOINT は含まれない前提のため該当しない。
 - SCHEMA 配下の表の Public 行: 公開 API で作れないため、従来方式の public 表で固定した。
-- engine で `COPY` の `feed` が失敗した後の Tx の状態遷移は wire 層（`CopyFail`・データ不正）の責務で、engine では書き込みが残らないことだけを固定した。
+- engine で `COPY` の `feed` が失敗した後の Tx の状態遷移は wire 層の責務で、engine では書き込みが残らないことだけを固定した。wire 層は `CopyFail` に加え、データ不正（列不足 `22000`・型不正 `22P02`。2 行目で止まる形を含む）を DDL を先に確定した世界と一致させ、`ReadyForQuery` が `E`・`ROLLBACK` で `I`・DDL と行が残らないこと、`ROLLBACK TO` の後に正しい `COPY` が通ることを固定した。
