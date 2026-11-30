@@ -10,8 +10,8 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 
 use crate::sql3740_drop_constraint_matrix::{
-    auto, bound_session, code, compact, dump, new_core, render, seeded, tx_as, tx_ok, Obs, D_CK,
-    D_CODE, D_FK, D_PK,
+    aligned_pairs, auto, bound_session, code, compact, dump, new_core, play, render, seeded,
+    stmt_v, tx_as, tx_ok, Obs, Oracle, Script, Step, D_CK, D_CODE, D_FK, D_PK, PORTAL_GATE,
 };
 use crate::temp_db::CleanupGuard;
 
@@ -277,6 +277,7 @@ fn uncommitted_drop_constraint_is_invisible_to_other_connections() {
         let (core, _g) = tenant_world(&format!("sql3740-other-{finish}"), Others::Present);
         let a0 = observe(&core, "alice");
         let b0 = observe(&core, "bob");
+        // 確定済みの制約（`t_code`・`t_pkey`）が効いている間の推論は、計画を返す（拒否されない）。
         assert!(a0[..3].iter().all(|o| o.is_ok()), "{a0:?}");
         assert_eq!(compact(&a0[3]), "[[1,c1],[2,c2]]");
         assert_eq!(compact(&b0[3]), "[[1,c1],[2,bx]]");
@@ -804,7 +805,6 @@ fn bound_role_principals_by_entry_and_statement() {
         }
     }
     let joined = table.join("\n");
-    eprintln!("{joined}");
     assert!(bad.is_empty(), "{}\n{joined}", bad.join("\n"));
     assert_eq!(joined, ROLE_TABLE.trim(), "measured role table");
 }
@@ -851,7 +851,7 @@ const POLICY_PRE: [&str; 3] = [
     "CREATE POLICY p ON t AS PERMISSIVE FOR ALL USING (n < 5)",
 ];
 
-const POLICY_STMTS: [&str; 7] = [
+const POLICY_STMTS: [&str; 8] = [
     "SELECT id FROM t ORDER BY id",
     "UPDATE t SET n = n + 1",
     "DELETE FROM t WHERE id = 9",
@@ -859,6 +859,7 @@ const POLICY_STMTS: [&str; 7] = [
     "INSERT INTO t (id, code, n) VALUES (4, 'c4', 9)",
     "INSERT INTO t (id, code, n) VALUES (5, 'c1', 3)",
     "SELECT count(*) FROM t",
+    "INSERT INTO t (id, code, n) VALUES (9, 'hid', 1) ON CONFLICT (code) DO UPDATE SET n = excluded.n",
 ];
 
 /// 行ポリシーつきの表で、DROP CONSTRAINT を積んだ Tx の判定は DROP を先に確定させた世界と一致し、ポリシーが隠す行
@@ -881,15 +882,49 @@ fn row_policy_table_verdicts_do_not_change_across_drop_constraint() {
             &POLICY_STMTS,
         );
         assert_eq!(tx, or, "{name}");
-        // 絶対値: 行ポリシーが隠す行は件数・値のどちらにも現れない。
-        assert_eq!(compact(&tx[0]), "[[1],[2]]", "{name}");
-        assert_eq!(
-            compact(&tx[6]),
-            "[[2]]".replace("[[2]]", &compact(&tx[6])),
-            "{name}"
-        );
+        // 絶対値（隠す行 id 9・n = 9 は、読み取り・件数・UPDATE・DELETE・INSERT・`ON CONFLICT` のどれにも現れない）。
+        let got: Vec<String> = tx.iter().map(compact).collect();
+        assert_eq!(got, policy_expected(name), "{name}");
     }
 }
+
+/// `POLICY_STMTS` の各文の絶対値（`compact` 形）。
+fn policy_expected(name: &str) -> Vec<String> {
+    POLICY_EXPECT
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v.iter().map(|x| x.to_string()).collect())
+        .unwrap_or_default()
+}
+
+const POLICY_EXPECT: [(&str, [&str; 8]); 2] = [
+    (
+        "code",
+        [
+            "[[1],[2]]",
+            "Update(UpdateOutcome{rows_affected:2",
+            "Delete(DeleteOutcome{rows_affected:0",
+            "Insert(InsertOutcome{rows_affected:1,incremental:None",
+            "ERR 42501: new row violates row-level security policy for table \"t\"",
+            "Insert(InsertOutcome{rows_affected:1,incremental:None",
+            "[[2]]",
+            "ERR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification",
+        ],
+    ),
+    (
+        "check",
+        [
+            "[[1],[2]]",
+            "Update(UpdateOutcome{rows_affected:2",
+            "Delete(DeleteOutcome{rows_affected:0",
+            "Insert(InsertOutcome{rows_affected:1,incremental:None",
+            "ERR 42501: new row violates row-level security policy for table \"t\"",
+            "ERR 23505: unique constraint violation",
+            "[[2]]",
+            "ERR 42501: new row violates row-level security policy (USING expression) for table \"t\"",
+        ],
+    ),
+];
 
 /// SCHEMA 配下の表 `s.tt`（共有の public 表にはトリガを置けない）に BEFORE INSERT のトリガを置く。本体は public の `t` へ
 /// code `c1`（既存の行と重複）を書くため、`t_code` の有無が本体の成否に現れる。
@@ -1020,6 +1055,11 @@ fn rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches() {
         // 温める（確定済みの世代 N でキャッシュを作る）。
         let warm = vt_observe(&core);
         assert_eq!(warm, vt_observe(&oracle));
+        // 温めた確定済みの内容の絶対値（alice は 2 行、bob は同じ code の 1 行）。
+        assert_eq!(compact(&warm[0]), "[[1],[2]]");
+        assert_eq!(compact(&warm[1]), "[[1]]");
+        assert_eq!(compact(&warm[2]), "[[2]]");
+        assert_eq!(compact(&warm[4]), "[[7]]");
         let (mut s, mut t) = begin_as(&core, "alice");
         tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
         tx_ok(
@@ -1036,9 +1076,15 @@ fn rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches() {
             &mut t,
             "INSERT INTO vt (id, code, embedding) VALUES (3, 'v1', '[1,0.01]')",
         );
-        // Tx 内の読み取り（write txn の内容。キャッシュには載らない）。
-        for r in VT_READS {
-            assert!(tx_as(&core, "alice", &mut s, &mut t, r).is_ok(), "{r}");
+        // Tx 内の読み取り（write txn の内容。キャッシュには載らない）。重複行 3 を含む絶対値。
+        for (r, want) in VT_READS.iter().zip([
+            "[[1],[3],[2]]",
+            "[[1],[3]]",
+            "[[3]]",
+            "[[1,v1],[2,v2],[3,v1]]",
+        ]) {
+            let got = compact(&render(tx_as(&core, "alice", &mut s, &mut t, r)));
+            assert_eq!(got, want, "{r}");
         }
         assert_eq!(
             compact(&render(tx_as(
@@ -1232,7 +1278,399 @@ fn deadline_during_dml_after_drop_constraint_keeps_only_earlier_statements() {
                 break;
             }
         }
-        eprintln!("{st}: fired {fired} sweep points");
-        assert!(fired >= 1, "{st}: no check point on this path");
+        let expected = match si {
+            0 => 5,
+            1 => 8,
+            2 => 6,
+            3 => 4,
+            _ => 2,
+        };
+        assert_eq!(fired, expected, "{st}: number of sweep points");
     }
+}
+
+// ---- 温めた本体・参照アクションが DROP の前後で古い制約を使わない ----
+
+/// SCHEMA 配下の表 `s.tt` の BEFORE INSERT トリガ。本体は `body = 'dup'` のとき `t` へ code `c1`（既存の行と重複）を、それ以外は
+/// `body` を code として書く。本体を 1 回発火させて温めた後でも、`t_code` の有無が次の発火の成否に現れる。
+const TRG_SETUP: &[&str] = &[
+    "CREATE SCHEMA s",
+    "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT)",
+    "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.body = 'dup' THEN INSERT INTO t (id, code, n) VALUES (NEW.id + 100, 'c1', 1); ELSE INSERT INTO t (id, code, n) VALUES (NEW.id + 100, NEW.body, 1); END IF; RETURN NEW; END $$",
+    "CREATE TRIGGER tg BEFORE INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+];
+const FIRE_WARM: &str = "INSERT INTO s.tt (id, body) VALUES (1, 'w1')";
+const FIRE_DUP2: &str = "INSERT INTO s.tt (id, body) VALUES (2, 'dup')";
+const FIRE_DUP3: &str = "INSERT INTO s.tt (id, body) VALUES (3, 'dup')";
+const FIRE_EXT: &str = "INSERT INTO s.tt (id, body) VALUES ($1, $2)";
+
+fn codes_of_pairs(pairs: &[(Obs, Obs)]) -> Vec<String> {
+    pairs.iter().map(|(g, _)| code(g).to_string()).collect()
+}
+
+fn trg_script(drops: &'static [&'static str], steps: Vec<Step>, oracle: Oracle) -> Script {
+    let mut sc = Script::new(drops, steps);
+    sc.setup_extra = TRG_SETUP;
+    sc.oracle = oracle;
+    sc
+}
+
+/// 同じセッションで DROP の前にトリガを 1 回発火させて本体を温めてから DROP し、もう一度発火する。DROP を先に確定させた世界と
+/// 全手一致し（簡易・拡張）、`t_code` を残した世界（`control`）では `23505` になる。
+#[test]
+fn warmed_trigger_body_follows_the_dropped_constraint() {
+    use Step::*;
+    let simple = vec![Sql(FIRE_WARM), Drop, Sql(FIRE_DUP2)];
+    let ext = vec![
+        Bind("a", stmt_v(FIRE_EXT, &["1", "w1"])),
+        Exec("a"),
+        Drop,
+        Bind("b", stmt_v(FIRE_EXT, &["2", "dup"])),
+        Exec("b"),
+    ];
+    for (name, steps, want) in [
+        ("simple", simple, vec!["ok", "ok"]),
+        ("ext", ext, vec!["ok", "ok", "ok", "ok"]),
+    ] {
+        let sc = trg_script(D_CODE, steps, Oracle::Committed);
+        let got = play(&format!("sql3740-trgwarm-{name}-t"), &sc, true);
+        let orc = play(&format!("sql3740-trgwarm-{name}-o"), &sc, false);
+        let pairs = aligned_pairs(&sc, &got, &orc);
+        for (i, (g, o)) in pairs.iter().enumerate() {
+            assert_eq!(g, o, "{name}: step {i}");
+        }
+        assert_eq!(codes_of_pairs(&pairs), want, "{name}");
+        assert_eq!(got.dumps, orc.dumps, "{name}");
+        // 対照: 制約を残した世界では、同じ 2 回目の発火が `23505`。
+        let ctl = trg_script(
+            &[],
+            match name {
+                "simple" => vec![Sql(FIRE_WARM), Drop, Sql(FIRE_DUP2)],
+                _ => vec![
+                    Bind("a", stmt_v(FIRE_EXT, &["1", "w1"])),
+                    Exec("a"),
+                    Drop,
+                    Bind("b", stmt_v(FIRE_EXT, &["2", "dup"])),
+                    Exec("b"),
+                ],
+            },
+            Oracle::Committed,
+        );
+        let c = play(&format!("sql3740-trgwarm-{name}-c"), &ctl, true);
+        assert_eq!(
+            code(c.steps.last().expect("steps")),
+            "23505",
+            "{name}: control"
+        );
+    }
+}
+
+/// 温めた後の `ROLLBACK TO`（DROP を戻す）と、ROLLBACK の後に別の書き込みを COMMIT して世代を進めた後の発火は、DROP を
+/// 流さない世界と一致し、制約が復元している（`23505`）。DROP の間の発火は通る。
+#[test]
+fn warmed_trigger_body_after_rollback_to_and_rollback_matches_no_drop_world() {
+    use Step::*;
+    // ROLLBACK TO。
+    let simple = vec![
+        Sql(FIRE_WARM),
+        Sql("SAVEPOINT sp"),
+        Drop,
+        Sql(FIRE_DUP2),
+        Sql("ROLLBACK TO sp"),
+        Sql("SAVEPOINT g"),
+        Sql(FIRE_DUP3),
+        Sql("ROLLBACK TO g"),
+    ];
+    let ext = vec![
+        Bind("a", stmt_v(FIRE_EXT, &["1", "w1"])),
+        Exec("a"),
+        Sql("SAVEPOINT sp"),
+        Drop,
+        Bind("b", stmt_v(FIRE_EXT, &["2", "dup"])),
+        Exec("b"),
+        Sql("ROLLBACK TO sp"),
+        Sql("SAVEPOINT g"),
+        Bind("c", stmt_v(FIRE_EXT, &["3", "dup"])),
+        Exec("c"),
+        Sql("ROLLBACK TO g"),
+    ];
+    for (name, steps, from, want) in [
+        (
+            "simple",
+            simple,
+            4,
+            vec!["ok", "ok", "ok", "ok", "ok", "23505", "ok"],
+        ),
+        (
+            "ext",
+            ext,
+            6,
+            vec![
+                "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "23505", "ok",
+            ],
+        ),
+    ] {
+        let sc = trg_script(D_CODE, steps, Oracle::NoDrop);
+        let got = play(&format!("sql3740-trgrb-{name}-t"), &sc, true);
+        let orc = play(&format!("sql3740-trgrb-{name}-o"), &sc, false);
+        let pairs = aligned_pairs(&sc, &got, &orc);
+        assert_eq!(codes_of_pairs(&pairs), want, "{name}");
+        for (i, (g, o)) in pairs.iter().enumerate().skip(from) {
+            assert_eq!(g, o, "{name}: step {i} after the rollback");
+        }
+        assert_eq!(got.dumps, orc.dumps, "{name}");
+    }
+    // ROLLBACK した後に、別の書き込みを COMMIT して（世代を進めて）新しい Tx で発火する。
+    let other = "INSERT INTO par (id, k) VALUES (9, 'w') USING OPERATION_ID 'other-w'";
+    let simple = vec![
+        Sql(FIRE_WARM),
+        Drop,
+        Sql(FIRE_DUP2),
+        Sql("ROLLBACK"),
+        Sql(other),
+        Sql("BEGIN"),
+        Sql(FIRE_DUP3),
+        Sql("ROLLBACK"),
+    ];
+    let ext = vec![
+        Bind("a", stmt_v(FIRE_EXT, &["1", "w1"])),
+        Exec("a"),
+        Drop,
+        Bind("b", stmt_v(FIRE_EXT, &["2", "dup"])),
+        Exec("b"),
+        Sql("ROLLBACK"),
+        Sql(other),
+        Sql("BEGIN"),
+        Bind("c", stmt_v(FIRE_EXT, &["3", "dup"])),
+        Exec("c"),
+        Sql("ROLLBACK"),
+    ];
+    for (name, steps, from, want) in [
+        (
+            "simple",
+            simple,
+            4,
+            vec!["ok", "ok", "ok", "ok", "ok", "23505", "ok"],
+        ),
+        (
+            "ext",
+            ext,
+            6,
+            vec![
+                "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "23505", "ok",
+            ],
+        ),
+    ] {
+        let sc = trg_script(D_CODE, steps, Oracle::NoDrop);
+        let got = play(&format!("sql3740-trgrc-{name}-t"), &sc, true);
+        let orc = play(&format!("sql3740-trgrc-{name}-o"), &sc, false);
+        let pairs = aligned_pairs(&sc, &got, &orc);
+        assert_eq!(codes_of_pairs(&pairs), want, "{name}: {pairs:?}");
+        for (i, (g, o)) in pairs.iter().enumerate().skip(from) {
+            assert_eq!(g, o, "{name}: step {i} after the commit");
+        }
+        assert_eq!(got.dumps, orc.dumps, "{name}");
+    }
+}
+
+/// FK の親側の参照アクション（CASCADE）を DROP の前に 1 回走らせて（`ROLLBACK TO` で戻す）から DROP し、もう一度親を消す。
+/// 子は消えない（DROP を先に確定させた世界と一致）。簡易・拡張の両方。
+#[test]
+fn warmed_foreign_key_action_follows_the_dropped_constraint() {
+    use Step::*;
+    let simple = vec![
+        Sql("SAVEPOINT a"),
+        Sql("DELETE FROM par WHERE id = 1"),
+        Sql("SELECT id FROM t ORDER BY id"),
+        Sql("ROLLBACK TO a"),
+        Drop,
+        Sql("DELETE FROM par WHERE id = 1"),
+        Sql("SELECT id FROM t ORDER BY id"),
+    ];
+    let ext = vec![
+        Sql("SAVEPOINT a"),
+        Bind("w", stmt_v("DELETE FROM par WHERE id = $1", &["1"])),
+        Exec("w"),
+        Sql("SELECT id FROM t ORDER BY id"),
+        Sql("ROLLBACK TO a"),
+        Drop,
+        Bind("d", stmt_v("DELETE FROM par WHERE id = $1", &["1"])),
+        Exec("d"),
+        Sql("SELECT id FROM t ORDER BY id"),
+    ];
+    for (name, steps, from, cascade_at, last_at) in
+        [("simple", simple, 4, 2, 5), ("ext", ext, 5, 3, 7)]
+    {
+        let sc = trg_script(D_FK, steps, Oracle::Committed);
+        let mut sc = sc;
+        sc.setup_extra = &[];
+        let got = play(&format!("sql3740-fkwarm-{name}-t"), &sc, true);
+        let orc = play(&format!("sql3740-fkwarm-{name}-o"), &sc, false);
+        let pairs = aligned_pairs(&sc, &got, &orc);
+        for (i, (g, o)) in pairs.iter().enumerate().skip(from) {
+            assert_eq!(g, o, "{name}: step {i}");
+        }
+        // 温めた CASCADE は子を消し（Tx 側のみ。ROLLBACK TO で戻る）、DROP 後は子が残る。
+        assert_eq!(
+            compact(&pairs[cascade_at].0),
+            "[[2]]",
+            "{name}: warm-up cascades"
+        );
+        assert_eq!(
+            compact(&pairs[last_at].0),
+            "[[1],[2]]",
+            "{name}: no cascade after the drop"
+        );
+        assert_eq!(got.dumps, orc.dumps, "{name}");
+    }
+}
+
+/// SQL 関数・PL/pgSQL 関数の呼び出し。DROP の前に温め、DROP と重複行の書き込みの後に呼ぶ。DDL を積んだ Tx のルーチン呼び出しは
+/// 固定文言で拒否される（`0A000`。DROP を先に確定させた世界は受理するので過剰な拒否で、古い定義の値は返らない）。
+// tracked: #3533
+#[test]
+fn routine_calls_after_drop_constraint_are_gated_not_stale() {
+    use Step::*;
+    // 関数は作ったセッションだけで呼べる。同じセッションで（Tx の前に）作り、呼んで温めてから BEGIN する。
+    let mut sc = Script::new(
+        D_CODE,
+        vec![
+            Sql("CREATE FUNCTION f1() RETURNS BIGINT LANGUAGE sql AS $$ SELECT count(*) FROM t WHERE code = 'c1' $$"),
+            Sql("CREATE FUNCTION f2() RETURNS BIGINT LANGUAGE plpgsql AS $$ DECLARE c BIGINT; BEGIN SELECT count(*) INTO c FROM t WHERE code = 'c1'; RETURN c; END $$"),
+            Sql("SELECT f1()"),
+            Sql("SELECT f2()"),
+            Sql("BEGIN"),
+            Drop,
+            Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)"),
+            Sql("SAVEPOINT g1"),
+            Sql("SELECT f1()"),
+            Sql("ROLLBACK TO g1"),
+            Sql("SAVEPOINT g2"),
+            Sql("SELECT f2()"),
+            Sql("ROLLBACK TO g2"),
+        ],
+    );
+    sc.explicit_begin = true;
+    let got = play("sql3740-routine-t", &sc, true);
+    let orc = play("sql3740-routine-o", &sc, false);
+    let pairs = aligned_pairs(&sc, &got, &orc);
+    let gate: Obs = Err("0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet".to_string());
+    // DROP の前（DDL の無い Tx）の呼び出しは温め: 重複前の 1 行。
+    assert_eq!(compact(&pairs[2].0), "[[1]]");
+    assert_eq!(compact(&pairs[3].0), "[[1]]");
+    // DROP と重複行の書き込みの後: DDL を積んだ Tx のルーチン呼び出しは固定文言の拒否（古い定義の値は返らない）。
+    // DROP を先に確定させた世界は、外れた制約の下で重複を含む 2 を返す。
+    assert_eq!(pairs[7].0, gate, "SQL function");
+    assert_eq!(pairs[10].0, gate, "PL/pgSQL function");
+    assert_eq!(compact(&pairs[7].1), "[[2]]");
+    assert_eq!(compact(&pairs[10].1), "[[2]]");
+}
+
+// ---- 依存するビュー・matview と GROUP BY の主キー依存 ----
+
+/// `DROP CONSTRAINT` の依存判定は、DDL の無い Tx・DDL を積んだ Tx・autocommit で同じ応答（SQLSTATE・文言）になる。
+/// 依存するビュー・matview があっても拒否されない。外した後のビュー・matview の読み取りは、DDL を積んだ Tx では固定文言の
+/// `0A000`（受け皿 #3533。DROP を先に確定させた世界は 2 行を返すので過剰な拒否で、古い行は返らない）で、存在しない名前は
+/// DROP を先に確定させた世界と同じ `42P01`。
+// tracked: #3533
+#[test]
+fn drop_constraint_with_dependent_views_matches_autocommit() {
+    const VIEW: &str = "CREATE VIEW vw AS SELECT id, count(*) AS c FROM t GROUP BY id";
+    const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT id, count(*) AS c FROM t GROUP BY id";
+    let worlds: [(&str, &[&str]); 3] =
+        [("view", &[VIEW]), ("matview", &[MV]), ("both", &[VIEW, MV])];
+    let mut table = Vec::new();
+    for (name, extras) in worlds {
+        for drop in [
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+            "ALTER TABLE t DROP CONSTRAINT t_code",
+        ] {
+            let mk = |tag: &str| {
+                let (core, g) = seeded(&format!("sql3740-viewdep-{name}-{tag}"));
+                for e in extras {
+                    auto(&core, "alice", e);
+                }
+                (core, g)
+            };
+            let (c1, _g1) = mk("auto");
+            let auto_obs = dump(&c1, "alice", drop);
+            let (c2, _g2) = mk("plain");
+            let (mut s, mut t) = begin_as(&c2, "alice");
+            let plain = render(tx_as(&c2, "alice", &mut s, &mut t, drop));
+            tx_ok(&c2, "alice", &mut s, &mut t, "ROLLBACK");
+            let (c3, _g3) = mk("ddl");
+            let (mut s, mut t) = begin_as(&c3, "alice");
+            tx_ok(&c3, "alice", &mut s, &mut t, "CREATE TABLE zz (x INTEGER)");
+            let ddl = render(tx_as(&c3, "alice", &mut s, &mut t, drop));
+            assert_eq!(plain, auto_obs, "{name}: {drop}: plain tx");
+            assert_eq!(ddl, auto_obs, "{name}: {drop}: DDL-ed tx");
+            // 依存するビュー・matview があっても、制約の DROP は拒否されない（制約へ依存するビューという概念が無い）。
+            assert_eq!(code(&auto_obs), "ok", "{name}: {drop}");
+            table.push(format!("{name}: {drop}: {}", short(&auto_obs)));
+            if auto_obs.is_ok() {
+                // 受理された DROP の後の読み取りは、DROP を先に確定させた世界と一致する。
+                for read in [
+                    "SELECT id, c FROM vw ORDER BY id",
+                    "SELECT id, c FROM mv ORDER BY id",
+                ] {
+                    let want = dump(&c1, "alice", read);
+                    tx_ok(&c3, "alice", &mut s, &mut t, "SAVEPOINT g");
+                    let got = render(tx_as(&c3, "alice", &mut s, &mut t, read));
+                    tx_ok(&c3, "alice", &mut s, &mut t, "ROLLBACK TO g");
+                    let is_view = read.contains("vw");
+                    let exists = if is_view {
+                        name != "matview"
+                    } else {
+                        name != "view"
+                    };
+                    if exists {
+                        // 存在するビュー・matview の読み取り: DDL を積んだ Tx は固定文言の拒否（ビュー展開は DROP の後は未結線）。
+                        // DROP を先に確定させた世界は 2 行を返す。古い定義の行は返らない。
+                        let text = if is_view {
+                            "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet"
+                        } else {
+                            "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
+                        };
+                        assert_eq!(got, Err(text.to_string()), "{name}: {drop}: {read}");
+                        assert_eq!(compact(&want), "[[1,1],[2,1]]", "{name}: {drop}: {read}");
+                    } else {
+                        assert_eq!(got, want, "{name}: {drop}: {read}");
+                        assert_eq!(code(&got), "42P01", "{name}: {drop}: {read}");
+                    }
+                    table.push(format!("{name}: {drop}: {read}"));
+                }
+            }
+            tx_ok(&c3, "alice", &mut s, &mut t, "ROLLBACK");
+        }
+    }
+    // 3 つの世界 × 2 つの DROP × （DROP の応答 ＋ 2 つの読み取り）。
+    assert_eq!(table.len(), 18);
+}
+
+/// DDL を積んだ Tx で張った SAVEPOINT へ `ROLLBACK TO` すると版が進み、その前に Bind した portal は固定文言の拒否になる
+/// （fail-closed）。DDL の開始前に張った SAVEPOINT へ戻した場合は portal をそのまま使える（`rollback_to_after_drop_...` が固定）。
+/// 文言は DDL を積んだ Tx に共通の PORTAL_GATE か、別の固定文言かを実測する。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn portal_bound_before_a_savepoint_taken_after_ddl_is_rejected_after_rollback_to() {
+    use Step::*;
+    let dup = stmt_v(
+        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3)",
+        &["3", "c1", "9"],
+    );
+    let mut sc = Script::new(
+        D_CODE,
+        vec![
+            Bind("p", dup.clone()),
+            Drop,
+            Sql("SAVEPOINT s1"),
+            Sql("ROLLBACK TO s1"),
+            Exec("p"),
+        ],
+    );
+    sc.oracle = Oracle::Committed;
+    let got = play("sql3740-spafter-t", &sc, true);
+    let pairs = aligned_pairs(&sc, &got, &got);
+    let last = pairs.last().expect("steps").0.clone();
+    assert_eq!(last, Err(PORTAL_GATE.to_string()), "{:?}", pairs);
 }

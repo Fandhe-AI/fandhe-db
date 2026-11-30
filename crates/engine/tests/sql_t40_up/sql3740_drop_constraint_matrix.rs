@@ -481,6 +481,23 @@ pub(crate) fn differential(label: &str, sc: &Script) -> Run {
     got
 }
 
+/// 台本の各手（`Step::Drop` を除く）について、Tx 側とオラクル側の結果を並べる。
+pub(crate) fn aligned_pairs(sc: &Script, got: &Run, orc: &Run) -> Vec<(Obs, Obs)> {
+    let nd = sc.drops.len();
+    let (mut gi, mut wi) = (0, 0);
+    let mut out = Vec::new();
+    for st in &sc.steps {
+        if matches!(st, Step::Drop) {
+            gi += nd;
+            continue;
+        }
+        out.push((got.steps[gi].clone(), orc.steps[wi].clone()));
+        gi += 1;
+        wi += 1;
+    }
+    out
+}
+
 /// 入口 1 手分の台本。`Simple` は簡易、`Ext` は DROP の後に Parse・Bind。DROP の前の Parse・Bind は `pre_cases` が扱う。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
@@ -1033,7 +1050,11 @@ fn cursor_fetch_after_drop_constraint_is_rejected_by_the_ddl_gate() {
             "{i}: {:?}",
             got.steps
         );
-        assert!(orc.steps.last().is_some_and(|r| r.is_ok()), "{i}");
+        assert_eq!(
+            orc.steps.last(),
+            Some(&Ok("Fetch(QueryResult { columns: [Scalar { name: \"id\", ty: BigInt }], rows: [ResultRow { id: 0, score: 0.0, cells: [SignedInteger(1)] }, ResultRow { id: 0, score: 0.0, cells: [SignedInteger(2)] }] })".to_string())),
+            "{i}"
+        );
         assert_eq!(got.dumps, seed_dumps(), "{i}");
     }
 }
@@ -1114,11 +1135,17 @@ const fn c(
 
 /// 表を `Entry::Simple`・`Entry::Ext` の両方で、DROP を積んだ世界とオラクルへ流し、不一致を集めて報告する。
 fn run_cases(label: &str, cases: &[Case]) {
+    run_cases_with(label, &[], cases);
+}
+
+/// [`run_cases`] に、全ケースの世界へ足す準備（`setup_extra`）を付けたもの。
+fn run_cases_with(label: &str, setup: &'static [&'static str], cases: &[Case]) {
     let seed = seed_dumps();
     let mut bad = Vec::new();
     for (i, cs) in cases.iter().enumerate() {
         for (e, entry) in [Entry::Simple, Entry::Ext].into_iter().enumerate() {
-            let sc = Script::new(cs.drops, single(entry, &stmt(cs.sql)));
+            let mut sc = Script::new(cs.drops, single(entry, &stmt(cs.sql)));
+            sc.setup_extra = setup;
             let got = play(&format!("{label}-{i}-{e}t"), &sc, true);
             let orc = play(&format!("{label}-{i}-{e}o"), &sc, false);
             let nd = cs.drops.len();
@@ -1997,22 +2024,13 @@ fn statement_parsed_before_drop_and_bound_after_matches_oracle() {
 fn point_forms_hit_both_rows_after_primary_key_is_dropped() {
     use Step::*;
     let dup = Sql("INSERT INTO t (id, code, n) VALUES (1, 'z', 9)");
-    for (name, tail, want) in [
+    for (name, tail) in [
         (
             "select",
             Sql("SELECT code FROM t WHERE id = 1 ORDER BY code"),
-            "[[c1],[z]]",
         ),
-        (
-            "update",
-            Sql("UPDATE t SET n = 7 WHERE id = 1"),
-            "rows_affected:2",
-        ),
-        (
-            "delete",
-            Sql("DELETE FROM t WHERE id = 1"),
-            "rows_affected:2",
-        ),
+        ("update", Sql("UPDATE t SET n = 7 WHERE id = 1")),
+        ("delete", Sql("DELETE FROM t WHERE id = 1")),
     ] {
         for ext in [false, true] {
             let tail_steps = if ext {
@@ -2046,8 +2064,12 @@ fn point_forms_hit_both_rows_after_primary_key_is_dropped() {
             let last_g = got.steps.last().expect("steps");
             let last_o = orc.steps.last().expect("steps");
             assert_eq!(last_g, last_o, "{name} ext={ext}");
-            let text = compact(last_g);
-            assert!(text.contains(want), "{name} ext={ext}: {text}");
+            let expect: Obs = match name {
+                "select" => Ok("[ResultRow { id: 0, score: 0.0, cells: [Text(\"c1\")] }, ResultRow { id: 0, score: 0.0, cells: [Text(\"z\")] }]".to_string()),
+                "update" => Ok("Update(UpdateOutcome { rows_affected: 2 })".to_string()),
+                _ => Ok("Delete(DeleteOutcome { rows_affected: 2 })".to_string()),
+            };
+            assert_eq!(last_g, &expect, "{name} ext={ext}");
             assert_eq!(got.dumps, orc.dumps, "{name} ext={ext}");
         }
     }
@@ -2081,5 +2103,53 @@ fn drop_restacked_inside_the_same_tx_after_rollback_to_matches_oracle() {
         ["ok", "ok", "ok", "ok", "ok", "23505", "ok", "ok", "ok"],
         "{:?}",
         got.steps
+    );
+}
+
+/// 主キーを外した後の `GROUP BY id` の形。PostgreSQL が主キーへの関数従属で許す「`GROUP BY id` で他の列を出す」形は、この
+/// エンジンでは集計項目の無い SELECT 句として DROP の有無・PK の有無に関わらず `42601` で拒否され（`control` も同じ）、
+/// 主キーへの関数従属の判定自体が存在しない。集計を伴う形は PK の有無で応答が変わらない。いずれも PK を先に確定させた世界と
+/// 応答（SQLSTATE・文言）が一致する。
+#[test]
+fn group_by_primary_key_dependency_is_not_a_feature_and_is_unchanged_by_the_drop() {
+    run_cases(
+        "sql3740-groupby",
+        &[
+            c(
+                "control: group by id with pk",
+                D_NONE,
+                "SELECT id, code FROM t GROUP BY id",
+                "42601",
+                &[],
+            ),
+            c(
+                "group by id after pk dropped",
+                D_PK,
+                "SELECT id, code FROM t GROUP BY id",
+                "42601",
+                &[],
+            ),
+            c(
+                "group by id, code after pk dropped",
+                D_PK,
+                "SELECT id, code FROM t GROUP BY id, code",
+                "42601",
+                &[],
+            ),
+            c(
+                "aggregate by id after pk dropped",
+                D_PK,
+                "SELECT id, count(*) FROM t GROUP BY id",
+                "ok",
+                &[],
+            ),
+            c(
+                "aggregate by id after unique dropped",
+                D_CODE,
+                "SELECT id, count(*) FROM t GROUP BY id",
+                "ok",
+                &[],
+            ),
+        ],
     );
 }

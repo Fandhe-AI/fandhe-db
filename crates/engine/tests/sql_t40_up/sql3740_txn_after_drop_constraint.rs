@@ -339,6 +339,7 @@ fn dropped_constraint_name_is_not_a_relation() {
         in_tx, committed,
         "the dropped index name resolves like the committed world"
     );
+    assert_eq!(in_tx, "undefined table: t_code");
     // 関係としての応答は DROP の前後で変わらない（制約の索引は関係ではない）ため、DROP の寄与は `ON CONFLICT ON CONSTRAINT`
     // の解決で検出する: DROP の前は受理、DROP の後は DROP を先に確定させた世界と同じ `42704`。
     let upsert =
@@ -467,6 +468,10 @@ fn drop_constraint_combined_with_rename_stays_rejected() {
     let alone_err = tx(&core, &mut s, &mut t, "SELECT id FROM t2").expect_err("rename alone");
     assert_eq!(alone_err.wire_code(), "0A000");
     let alone = alone_err.to_string();
+    assert_eq!(
+        alone,
+        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
+    );
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     // 基準: DROP CONSTRAINT 単独は閉じない。
     let (mut s, mut t) = begin(&core);
