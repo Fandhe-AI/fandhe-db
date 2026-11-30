@@ -2131,6 +2131,28 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
 - **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、
   `sql3550`・`sql3551` の拒否固定テストを受理へ更新。
+- **追加テスト（監査後）**: `sql3721` に、`EXPLAIN ANALYZE` の `UPDATE`／`DELETE`／`INSERT`（トリガの無い表の実行・行数・ROLLBACK・COMMIT 後の中身をオラクルと一致、
+  一意索引を DROP した Tx だけ重複が通る）、トリガ付きの表への 3 イベントの `0A000`（実行前。拒否後に表の中身が不変）、`ROLLBACK TO`（DROP の後の savepoint へ
+  戻っても DROP は有効、DROP の前へ戻すと DROP 前の計画・索引・`23505` が見える）、`search_path = public, s` の同名の表・索引（自テナントの SCHEMA に有る／無い、
+  他テナントの SCHEMA に同名が有る／無い core で出力・文言が同一）、索引名の再利用（表で再利用した Tx は `removed` 相当で全 DML が `0A000`、索引で再利用した
+  場合はオラクルと一致）、集計・スカラー索引・GIN・HNSW 宣言の形、他接続（同テナント・他テナント）の `EXPLAIN` を足した。`sql3551` に拡張クエリの再 Parse
+  （DROP の前に Parse した文の Bind／Execute と DROP の後に Parse した文が簡易クエリ・オラクルと一致、`EXPLAIN ANALYZE INSERT` の ROLLBACK／COMMIT）を足した。
+  `sql3550` の `copy_is_rejected_after_drop` は `DROP INDEX`・`DROP TABLE` の両方の後の `COPY`（`TO`・`FROM` とも `0A000`・Tx は `Failed`）を旧テストの範囲へ戻した。
+- **「DDL を積んでいない Tx と一致」の扱い**: 計画の表示が変わる形は 3 種類で、いずれも DROP を積まない DDL 済みの Tx（#3550）と表示まで一致し、
+  オラクル（DROP を確定させた DB）との差は表示（と HNSW の近似）に限った。
+  - 集計（`count`・`sum` 等）: オラクルは `visible_bitmap_cache`、`Writer` の実行器は `full_scan`（`access_path` の 1 行）。結果行・実行行数は一致。
+  - スカラー索引（等価・積集合）・HNSW 宣言を持つ表（`--hnsw-scope declared`）: `ann_plan:`・`scalar_plan:` が `plain_scan_engine`／`plain_scan` になり、
+    `ANALYZE` の `hnsw_index_cache:`・`hnsw_exact_scan:` の 2 行が出ない。その行以外と `actual_rows` は一致。結果行は、HNSW 宣言が残る確定済みの世界の
+    近似結果ではなく、HNSW 宣言も消した世界（厳密な全走査）と一致する（`Writer` の実行器は常に厳密。近似より良い側で、#3550 から既存の V4）。
+  - 非 UNIQUE のスカラー索引を持たない単純な述語（`WHERE grp = 1`）はオラクルでも `plain_scan` で、差はない。
+- **束縛ロールの権限**: DDL 権限を持つセッションは所有者相当で ACL を飛ばす設計のため、DROP を積んだ Tx の `EXPLAIN`・`EXPLAIN ANALYZE`（SELECT・INSERT・UPDATE・DELETE、
+  他ロールの表・列）はオラクルと同じ結果（受理）になる。ACL が効くロール（DDL 権限なし）は DROP 自体が `42501` で `dropped` に到達しないため、「DROP の後の ACL 拒否」は
+  現状の設計では到達できない（その事実を `acl_enforced_role_cannot_reach_the_dropped_state` が固定する）。拒否後の表の中身の不変は、Tx 内の savepoint 巻き戻しでも
+  消えるため「実行前の拒否」の直接の証明ではない。
+- **比較していない形**: `USING PLAN` を伴う `SELECT`・`EXPLAIN (VERBOSE)`・`EXPLAIN INSERT ... SELECT`・`UPDATE ... FROM`／`DELETE ... USING`・`COPY` は拒否のまま（上の受け皿）。
+  `DROP VIEW` の後の `EXPLAIN` は #3720 の後に足す。
+- **監査**: security-auditor が 09fc1678 を読み取り専用で監査。P0 なし。P1 は比較基準の読み替え（上の「一致」の定義）、P2 は COPY 拒否固定の欠落と
+  `EXPLAIN ANALYZE`・`search_path` のテスト不足で、いずれも上のとおり対応した。
 
 ## #3719 の実装記録（DDL 済みの Tx でトリガ本体が参照する表スキーマを write txn から読む）
 

@@ -628,7 +628,13 @@ fn copy_is_rejected_after_drop() {
         core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
             .expect("create");
     }
-    for drop_sql in ["DROP TABLE u"] {
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE INDEX t_idx ON t (body)",
+    )
+    .expect("seed index");
+    for drop_sql in ["DROP INDEX t_idx", "DROP TABLE u"] {
         for follow in &DROPPED_FOLLOWS[3..] {
             let mut txn = core.new_session_transaction();
             begin(&core, &mut session, &mut txn);

@@ -1252,3 +1252,125 @@ fn name_free_extended_statements_do_not_probe_the_catalog_after_ddl() {
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
+
+/// 結果（計画の行・結果行）の文字列表現。`Err` は `wire_code` と文言。
+fn shown(r: Result<SqlOutcome, SqlSurfaceError>) -> Result<String, String> {
+    match r {
+        Ok(SqlOutcome::Explain(x)) => Ok(format!("{:?}", x.rows)),
+        Ok(SqlOutcome::Query(x)) => Ok(format!("{:?}", x.rows)),
+        Ok(other) => Ok(format!("{other:?}")),
+        Err(e) => Err(format!("{}: {e}", e.wire_code())),
+    }
+}
+
+/// #3721: DROP の前に Parse した `EXPLAIN`、DROP の後に Parse した `EXPLAIN` のどちらも、拡張クエリの Execute は
+/// 簡易クエリと同じ結果（計画・`wire_code`・文言）になり、DROP を確定させた世界とも一致する。消えた表を指す
+/// 文は Bind か Execute で `42P01`。`EXPLAIN ANALYZE INSERT` は同じ Tx に書かれ、ROLLBACK で消える。
+#[test]
+fn explain_through_extended_path_after_drop_matches_simple_and_oracle() {
+    let setup = |core: &EngineCore, session: &mut SessionState| {
+        for sql in [
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE UNIQUE INDEX t_uq ON t (body)",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), session, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    };
+    let forms = [
+        "EXPLAIN SELECT id FROM t",
+        "EXPLAIN SELECT id FROM t WHERE body = 'a'",
+        "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_uq DO NOTHING",
+        "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1",
+        "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM t",
+        "EXPLAIN SELECT id FROM u",
+    ];
+    for drop_sql in ["DROP INDEX t_uq", "DROP TABLE u"] {
+        // オラクル: DROP を確定させた世界の簡易クエリ。
+        let (oracle, _og) = new_core("sql3721-ext-oracle");
+        let mut os = session_for("alice");
+        setup(&oracle, &mut os);
+        oracle
+            .execute_sql_in_session(&ctx("alice"), &mut os, drop_sql)
+            .expect("drop");
+        let mut otxn = oracle.new_session_transaction();
+        simple_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
+        let want: Vec<_> = forms
+            .iter()
+            .map(|f| {
+                simple_ok(&oracle, "alice", &mut os, &mut otxn, "SAVEPOINT g");
+                let r = shown(simple(&oracle, "alice", &mut os, &mut otxn, f));
+                simple_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK TO g");
+                r
+            })
+            .collect();
+        simple_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
+
+        let (core, _g) = new_core("sql3721-ext-core");
+        let mut s = session_for("alice");
+        setup(&core, &mut s);
+        let mut txn = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        // DROP の前に Parse した文（Describe 相当は bind 内）。
+        let early: Vec<_> = forms.iter().map(|f| parse(&core, &s, &txn, f)).collect();
+        simple_ok(&core, "alice", &mut s, &mut txn, drop_sql);
+        simple_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT g");
+        for (i, f) in forms.iter().enumerate() {
+            // DROP の後に Parse → Execute。
+            let late = shown(ext(&core, "alice", &mut s, &mut txn, f, &[]));
+            simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
+            assert_eq!(late, want[i], "{drop_sql}: parsed after DROP: {f}");
+            // 簡易クエリ。
+            let simple_r = shown(simple(&core, "alice", &mut s, &mut txn, f));
+            simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
+            assert_eq!(simple_r, want[i], "{drop_sql}: simple: {f}");
+            // DROP の前に Parse した文の Bind → Execute（Parse 自体が失敗した文は Parse の拒否を比べる）。
+            let early_r = match &early[i] {
+                Ok(p) => shown(
+                    bind(&core, &s, &txn, p, &[])
+                        .and_then(|portal| execute(&core, "alice", &mut s, &mut txn, &portal)),
+                ),
+                Err(e) => Err(format!("{}: {e}", e.wire_code())),
+            };
+            simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
+            assert_eq!(early_r, want[i], "{drop_sql}: parsed before DROP: {f}");
+        }
+        simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    }
+}
+
+/// #3721: 拡張クエリの `EXPLAIN ANALYZE INSERT` は DROP を積んだ Tx に書かれ、ROLLBACK で消え、COMMIT で残る。
+#[test]
+fn extended_explain_analyze_insert_after_drop_follows_rollback_and_commit() {
+    for commit in [false, true] {
+        let (core, _g) = new_core("sql3721-ext-insert");
+        let mut s = session_for("alice");
+        for sql in [CREATE_T, "CREATE TABLE u (id BIGINT PRIMARY KEY)"] {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .expect("create");
+        }
+        let mut txn = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        simple_ok(&core, "alice", &mut s, &mut txn, "DROP TABLE u");
+        ext_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'x3721'",
+            &[],
+        );
+        simple_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            if commit { "COMMIT" } else { "ROLLBACK" },
+        );
+        assert_eq!(
+            committed_rows(&core, "alice", "SELECT id FROM t"),
+            Ok(usize::from(commit))
+        );
+    }
+}
