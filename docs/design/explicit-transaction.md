@@ -2212,3 +2212,38 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
   - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
 - 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。
+
+## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
+
+ポインタ: SQL-80・TABLE-45。親 #3692。`check_post_ddl_triggers` の `UPDATE`・`DELETE` の腕（事前の `0A000`）を外し、実行本体の発火に任せる。
+`TRUNCATE` 起点と `dropped` の Tx の `INSERT` の拒否は残す（受け皿は #3738・#3692）。`UPDATE ... FROM`・`DELETE ... USING` は #3691・#3718。
+
+### 発火経路の読み取り元の棚卸し（UPDATE・DELETE 起点）
+
+| 箇所 | 読み取り元 | 結論 |
+| ---- | ---------- | ---- |
+| 発火の計画（`plan_row_triggers`・`plan_child_row_triggers`）と子表の走査（`walk_referential_children`） | write txn（`list_triggers_in_txn`・`referencing_foreign_keys_in_txn`） | 変更なし。DDL を積んだ Tx のトリガ・外部キーを見る |
+| 対象表のスキーマ（`dml_table_schema`・`TriggerWriteHandle::table_schema`・`relation_schema`・`function_def`） | write txn | 変更なし |
+| 参照アクション（`constraint/referential_triggers.rs`） | write txn | 変更なし |
+| トリガ本体の型解決・`42702`・本体 SQL の解析 | write txn（#3719） | 変更なし。UPDATE・DELETE 起点でも同じ読み口 |
+| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 確定済みのトリガ定義 | 変更なし。同じ Tx で DDL を積んだ後も、トリガ定義の変更は guarded（#3713）・SCHEMA 配下の表の変更は Tx 内 `0A000` で閉じており、確定済みと食い違う状態に到達しない。`sql3737` の `not_null_deferral_follows_before_row_triggers_after_ddl` が両世界の一致で固定する |
+| `dropped` の Tx（表・索引・ビューを DROP 済み）の UPDATE・DELETE | write txn | 本体が消えた表を読む形は、DROP を確定させた世界と同じ `42P01`（古い定義で通さない）。`sql3720`・`sql3737` が固定する |
+
+### 中断の確認点
+
+- 事前判定の子表走査だけが持っていた確認点（`trigger_walk`）を、実行本体の子表走査（`inspect_referential_children`）にも入れた。走査は台帳・行の書き込みより前なので、`57014` でも部分適用は残らない。
+- 中断以外の `CatalogError` の写像は従来のまま（`From<CatalogError>`）。変わるのは、自動コミットの経路でも同じ位置で中断できるようになる点だけ。
+- 分割 DML・未結線の経路（`RejectAny`）は変えない。
+
+### テスト
+
+- `sql3737_txn_update_delete_triggers.rs`: 同じ DDL を Tx に積んだ世界と、自動コミットで確定させた世界の Tx を、簡易・拡張の両経路で比べて一致させ、発火件数は絶対値も固定（BEFORE・AFTER × ROW・STATEMENT × UPDATE・DELETE、0 件の文トリガ、`WHEN`・`UPDATE OF`、NEW の書き換えと `RETURNING`、外部キーの波及先、`EXPLAIN ANALYZE`）。巻き戻し（`ROLLBACK TO`・本体の制約違反 `23505`）、3 テナントの境界、キャンセル（`57014`）、本体が DROP 済みの表を読む形、NOT NULL の延期。
+- `sql80_txn_table_ddl.rs`・`sql3720`・`sql3721`: 事前拒否を前提にしていた期待を、発火する期待（オラクル一致＋絶対値）へ更新。TRUNCATE・`UPDATE ... FROM`・`DELETE ... USING` の拒否は維持。
+- wire 層（`sql3737_txn_update_delete_triggers.rs`）: psql 形の BEGIN → DDL → UPDATE／DELETE → COMMIT／ROLLBACK のコマンドタグ、複数文メッセージの暗黙 Tx の巻き戻し、別テナントからの不可視。
+
+### 見送り・残る拒否
+
+- 同じ Tx で対象の表自身を列変更する・`UPDATE OF` に同じ Tx で足した列・同じ Tx で作った表へのトリガは、SCHEMA 配下の表の ALTER・トリガ DDL の後の制限（Tx 内 `0A000`）で到達しないため組めない（受け皿 #3699・#3713）。
+- 束縛ロール（ACL の対象）は DDL の段で `42501` となり DDL 済みの Tx に到達しない（`sql80_txn_table_ddl.rs` の `principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction`）。拡張クエリの束縛ロールは #3696・#3724。
+- COPY は UPDATE・DELETE に該当しない。
+- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）・実機照合（#3698）。

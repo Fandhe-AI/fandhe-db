@@ -14,6 +14,7 @@ mod rls11_read_your_writes;
 mod sql31_trailing_semicolon;
 mod sql3550_txn_explain_copy;
 mod sql3610_txn_serial_identity;
+mod sql3737_txn_update_delete_triggers;
 mod sql38_set_transaction;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
