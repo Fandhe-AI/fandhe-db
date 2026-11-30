@@ -294,9 +294,8 @@ fn re_adding_constraint_detects_duplicates_written_while_dropped() {
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
 
-/// tracked: #3693
-/// 外した制約の名前は関係として引けない（`42P01`）。`t_ck` は DROP の前から関係ではないため、DROP の寄与を検出できる
-/// UNIQUE の索引名（`t_code`。DROP の前は索引として解決され、DROP の後は DROP を先に確定させた世界と同じ応答になる）も固定する。
+/// 外した制約の名前は関係として引けない（`42P01`。制約の名前は DROP の前から関係名ではない）。DROP の寄与は、制約名を
+/// 指す `ON CONFLICT ON CONSTRAINT` の解決（DROP の前は受理、後は DROP を先に確定させた世界と同じ `42704`）で検出する。
 #[test]
 fn dropped_constraint_name_is_not_a_relation() {
     let (core, _g) = setup("sql3740-name");
@@ -361,7 +360,10 @@ fn dropped_constraint_name_is_not_a_relation() {
     let want = tx(&oracle_core, &mut s, &mut t, upsert).expect_err(upsert);
     assert_eq!(after.to_string(), want.to_string());
     tx_ok(&oracle_core, &mut s, &mut t, "ROLLBACK");
-    let _ = before;
+    assert_eq!(
+        before, in_tx,
+        "a constraint name is not a relation before or after the drop"
+    );
 }
 
 /// `IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601`（未対応）で、Tx 内も同じ応答になる。
