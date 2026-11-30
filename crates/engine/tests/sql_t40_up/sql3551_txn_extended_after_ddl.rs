@@ -1066,6 +1066,80 @@ fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_follows_simple_
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
 
+/// Parse を DDL より前に行った `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` も、DDL の後の Describe(S)
+/// （`describe_prepared_in_txn`）と Bind（再解決・公告列の照合）が write txn で索引名を判定し、受理される（Issue #3695）。
+#[test]
+fn parse_before_ddl_then_describe_and_bind_of_on_constraint_insert_select_is_accepted() {
+    let (core, _guard) = new_core("sql3551-on-constraint-late");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    // 先に DDL を 1 つ積んでから Parse し、その後にもう 1 つ DDL を挟む（準備済み文の版を古くする）。
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+    );
+    let prepared = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
+    )
+    .expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE z (id BIGINT PRIMARY KEY)",
+    );
+    core.describe_prepared_in_txn(&session, &txn, &prepared)
+        .expect("describe(S) after ddl");
+    let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind after ddl");
+    let outcome = execute(&core, "alice", &mut session, &mut txn, &portal);
+    assert!(outcome.is_ok(), "execute: {outcome:?}");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 同じ Tx で作った表・追加した列を対象にした、窓関数つき（内側が集計）の `INSERT ... SELECT` の Describe は、
+/// 集計の本体も write txn で束縛する（確定済みカタログに無い表・列を見失わない。Issue #3695）。
+#[test]
+fn grouped_window_insert_select_after_ddl_sees_tx_local_tables_and_columns() {
+    let (core, _guard) = new_core("sql3551-grouped-window");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, k BIGINT)",
+        "CREATE TABLE o (k BIGINT, c BIGINT, s BIGINT)",
+        "ALTER TABLE g ADD COLUMN extra BIGINT",
+        "INSERT INTO g (id, k, extra) VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)",
+    ] {
+        simple_ok(&core, "alice", &mut session, &mut txn, sql);
+    }
+    let sql = "INSERT INTO o (k, c, s) SELECT extra, COUNT(*), SUM(COUNT(*)) OVER () FROM g GROUP BY extra";
+    let simple_result = simple(&core, "alice", &mut session, &mut txn, sql)
+        .map(|_| ())
+        .map_err(|e| e.wire_code());
+    assert_eq!(simple_result, Ok(()));
+    let prepared = parse(&core, &session, &txn, sql).expect("parse");
+    core.describe_prepared_in_txn(&session, &txn, &prepared)
+        .expect("describe(S)");
+    bind(&core, &session, &txn, &prepared, &[]).expect("bind");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
 /// DDL 済みの Tx の拡張クエリで、`INSERT ... SELECT` の内側が matview の形は受理され（2 行が入る）、ルーチン呼び出しは
 /// 簡易クエリと同じ `0A000` になる（Issue #3695）。評価後射影形ビューは重ね見のゲートが閉じたまま `0A000`（受け皿 #3533）。
 // tracked: #3533
