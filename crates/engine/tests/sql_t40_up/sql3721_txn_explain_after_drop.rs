@@ -449,8 +449,8 @@ fn runm<'a>(
 
 /// Tx を開いて `drop_in_tx` を積み、`stmts` を順に流した結果を返す（`guard` が真なら各文を SAVEPOINT で囲み、
 /// 失敗・成功のどちらでも文の前へ戻す。最後は COMMIT）。
-fn play<'a>(
-    core: &'a EngineCore,
+fn play(
+    core: &EngineCore,
     tenant: &str,
     session: &mut SessionState,
     drop_in_tx: &[&str],
@@ -1619,9 +1619,8 @@ fn dropped_view_name_falls_through_to_a_later_search_path_table_like_oracle() {
             dumps: &["SELECT id FROM t ORDER BY id"],
         });
         assert_eq!(got[0].is_ok(), shadow, "{name}: {:?}", got[0]);
-        assert_eq!(
-            got[8].is_ok(),
-            false,
+        assert!(
+            !got[8].is_ok(),
             "{name}: public.vp must stay gone: {:?}",
             got[8]
         );
@@ -1782,6 +1781,8 @@ fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
 
 /// `ROLLBACK`・DROP の前後の savepoint への `ROLLBACK TO`: DROP の後へ戻っても DROP は有効（`42P01` のまま・オラクルと一致）、
 /// DROP の前へ戻るとビューが戻る（DROP なしの世界と一致）。ROLLBACK した後の別 Tx も元のまま。
+/// DROP の前へ戻した Tx は DDL 済みの Tx に戻り、ビューの読み取りは #3550 から既存の `0A000`（ビュー展開は未対応）。
+// tracked: #3533
 #[test]
 fn rollback_and_rollback_to_around_drop_view_match_oracles() {
     let probes = strings(&[
