@@ -444,7 +444,8 @@ fn walk_referential_children(
     let mut visited: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     let mut stack: Vec<(String, bool)> = vec![(table.to_string(), is_delete)];
     while let Some((parent, delete)) = stack.pop() {
-        // 新しい経路（DDL 済みの Tx のトリガ判定）だけ、間引き付きの中断確認を入れる。既存の呼び出しは変えない。
+        // 間引き付きの中断確認を入れる経路（DDL 済みの Tx のトリガ判定と、Issue #3737 で結線した実行本体の子表走査）。
+        // 走査は台帳・行の書き込みより前なので、中断（`57014`）でも部分適用は残らない。
         let children = if interruptible {
             crate::interrupt::check_reason_at("trigger_walk").map_err(|reason| {
                 TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
@@ -456,6 +457,8 @@ fn walk_referential_children(
                     CatalogError::Interrupted(reason) => {
                         TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled { reason })
                     }
+                    // 実行本体（`FireRow`）は従来どおり `From<CatalogError>` の写像のまま（SQLSTATE を変えない）。
+                    other if mode == ChildWalk::FireRow => TenantWriteError::from(other),
                     other => {
                         TenantWriteError::TriggerFailed(crate::catalog::table_lookup_error(other))
                     }
@@ -575,6 +578,6 @@ fn inspect_referential_children(
         table,
         is_delete,
         ChildWalk::FireRow,
-        false,
+        true,
     )
 }
