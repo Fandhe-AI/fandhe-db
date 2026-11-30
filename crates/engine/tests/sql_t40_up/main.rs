@@ -36,6 +36,7 @@ mod sql3551_txn_extended_after_ddl;
 mod sql3552_txn_alter_constraints;
 mod sql3554_txn_extended_after_object_ddl;
 mod sql3554_txn_object_ddl_forms;
+mod sql3702_txn_restart_numbering;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

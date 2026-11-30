@@ -5174,17 +5174,24 @@ pub(crate) fn execute_drop_sequence_in_txn(
     Ok((DropSequenceOutcome {}, id))
 }
 
-/// `ALTER SEQUENCE`（オプション変更・`RESTART`・`RENAME TO`）を共有 write txn の中で実行する（Issue #3315・#3554）。
-/// 戻り値は `RESTART` した SEQUENCE の内部 ID（`RESTART` でなければ `None`）。採番器のメモリ上の現在値は
-/// ここでは変えず、呼び出し側が `mark_sequence_restarted` で記録して COMMIT 成功の直後に捨てる。
-/// `restarted_in_txn` は同じ Tx で既に RESTART した ID（メモリの現在値が古いため範囲検査で読まない）。
+/// `ALTER SEQUENCE`（オプション変更・`RESTART`・`RENAME TO`）を共有 write txn の中で実行する（Issue #3315・#3554・#3702）。
+/// 戻り値は `RESTART` した SEQUENCE の内部 ID（`RESTART` でなければ `None`）。採番器のメモリ上の現在値はここでは
+/// 変えない。RESTART は write txn 単位の Tx カーソル（`storage::commit_log::begin_sequence_restart`）に記録し、
+/// 以後の採番はそのカーソルで行い、COMMIT が書き戻して採番器のメモリを捨てる。記録できない write txn
+/// （一時ストレージ等）では、状態行を消す前に固定文言の `0A000` で拒否する（fail-closed）。
 pub(crate) fn execute_alter_sequence_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     validated: &ValidatedAlterSequence,
-    restarted_in_txn: &[u64],
 ) -> Result<(AlterSequenceOutcome, Option<u64>), SqlSurfaceError> {
+    if matches!(&validated.action, AlterSequenceAction::Options(a) if a.restart.is_some())
+        && !crate::storage::commit_log::sequence_restarts_available(write_txn)
+    {
+        return Err(SqlSurfaceError::feature_not_supported(
+            "ALTER SEQUENCE RESTART is not supported in this transaction context",
+        ));
+    }
     let mut restarted = None;
     match &validated.action {
         AlterSequenceAction::Options(alter) => {
@@ -5194,7 +5201,6 @@ pub(crate) fn execute_alter_sequence_in_txn(
                 validated.name(),
                 tenant_id,
                 alter,
-                restarted_in_txn,
             )
             .map_err(|e| match e {
                 AlterSequenceError::Range(r) => {
@@ -5203,6 +5209,11 @@ pub(crate) fn execute_alter_sequence_in_txn(
                 AlterSequenceError::Catalog(c) => map_sequence_error(c, "ALTER SEQUENCE failed"),
             })?;
             if alter.restart.is_some() {
+                if !crate::storage::commit_log::begin_sequence_restart(write_txn, id) {
+                    return Err(SqlSurfaceError::Internal {
+                        detail: "sequence restart record unavailable".to_string(),
+                    });
+                }
                 restarted = Some(id);
             }
         }

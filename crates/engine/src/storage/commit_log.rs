@@ -37,6 +37,8 @@ use redb::ReadableDatabase;
 
 use super::{Result, StorageError, Visibility};
 
+pub(crate) mod txn_sequence;
+
 /// 保持する commit 記録の件数上限。
 pub(crate) const MAX_COMMIT_RECORDS: usize = 16_384;
 /// 保持する全記録の足跡要素数の合計上限。
@@ -438,6 +440,9 @@ struct FrameState {
     overflow: bool,
     /// 足跡を取れない書き込み（ヘッダを読めない行など）があった。
     unrecordable: bool,
+    /// `ALTER SEQUENCE ... RESTART` した SEQUENCE の Tx 専用カーソル（Issue #3702）。足跡の上限・競合判定とは
+    /// 無関係で、`check_overflow` も捨てない。
+    restarts: txn_sequence::SequenceRestarts,
 }
 
 pub(crate) struct Frame {
@@ -689,6 +694,79 @@ pub(crate) fn ddl_mark(write_txn: &redb::WriteTransaction) -> usize {
 pub(crate) fn rollback_ddl_to(write_txn: &redb::WriteTransaction, mark: usize) {
     if let Some(frame) = frame_for(write_txn) {
         frame.rollback_ddl_to(mark);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESTART した SEQUENCE の Tx 専用カーソル（Issue #3702）
+// ---------------------------------------------------------------------------
+//
+// 足跡とは別の用途で同じ frame（write txn 単位・`GatedWriteTxn` の寿命）を借りる。採番の本体
+// （`catalog::sequence`）はすべて `&redb::WriteTransaction` を受け取るため、frame なら引数を足さずに全入口へ効き、
+// ROLLBACK・失敗・期限切れ・接続断では frame ごと消える。frame が無い write txn（一時ストレージ・テスト fixture）では
+// RESTART を記録できず、呼び出し元が固定文言で拒否する（fail-closed）。
+
+/// 進行中の write txn が Tx 専用カーソルを持てるか（frame があるか）。
+pub(crate) fn sequence_restarts_available(write_txn: &redb::WriteTransaction) -> bool {
+    frame_for(write_txn).is_some()
+}
+
+/// `sequence_id` の RESTART を記録する（新しい時代を開く）。frame が無ければ `false`。
+pub(crate) fn begin_sequence_restart(write_txn: &redb::WriteTransaction, sequence_id: u64) -> bool {
+    let Some(frame) = frame_for(write_txn) else {
+        return false;
+    };
+    frame.lock().restarts.begin_epoch(sequence_id);
+    true
+}
+
+/// RESTART の水位（`SAVEPOINT` が控える）。frame が無ければ 0。
+pub(crate) fn sequence_restart_mark(write_txn: &redb::WriteTransaction) -> usize {
+    frame_for(write_txn).map_or(0, |f| f.lock().restarts.mark())
+}
+
+/// `ROLLBACK TO` が呼ぶ。`mark` より後の RESTART を取り消す（残った時代のカーソルは戻さない）。
+pub(crate) fn rollback_sequence_restarts_to(write_txn: &redb::WriteTransaction, mark: usize) {
+    if let Some(frame) = frame_for(write_txn) {
+        frame.lock().restarts.rollback_to(mark);
+    }
+}
+
+/// `(tenant, sequence_id)` の Tx カーソルの状態。frame が無ければ RESTART していない扱い。
+pub(crate) fn sequence_txn_cursor(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    sequence_id: u64,
+) -> txn_sequence::TxnCursor {
+    match frame_for(write_txn) {
+        Some(f) => f.lock().restarts.lookup(tenant, sequence_id),
+        None => txn_sequence::TxnCursor::NotRestarted,
+    }
+}
+
+/// RESTART 済みの ID のカーソルを書く。RESTART していなければ `Ok(false)`。
+pub(crate) fn set_sequence_txn_cursor(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    sequence_id: u64,
+    value: txn_sequence::CursorValue,
+) -> std::result::Result<bool, txn_sequence::TooManyCursors> {
+    match frame_for(write_txn) {
+        Some(f) => f.lock().restarts.set(tenant, sequence_id, value),
+        None => Ok(false),
+    }
+}
+
+/// COMMIT 前の書き戻し対象（現在の時代のカーソル）と、COMMIT 成功後に採番器のメモリを捨てる ID の一覧。
+pub(crate) fn sequence_restart_commit_plan(
+    write_txn: &redb::WriteTransaction,
+) -> (Vec<(String, u64, txn_sequence::CursorValue)>, Vec<u64>) {
+    match frame_for(write_txn) {
+        Some(f) => {
+            let st = f.lock();
+            (st.restarts.current_cursors(), st.restarts.restarted_ids())
+        }
+        None => (Vec::new(), Vec::new()),
     }
 }
 

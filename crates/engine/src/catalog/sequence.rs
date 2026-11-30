@@ -38,6 +38,7 @@ pub(crate) use migrated_identity::{
     MigratedIdIdentityOutcome,
 };
 
+use crate::storage::commit_log::txn_sequence::{TooManyCursors, TxnCursor};
 use crate::storage::read_source::ReadSource;
 
 use super::namespace::RelationKey;
@@ -632,6 +633,28 @@ impl SequenceAllocator {
         params: &SequenceParams,
         restart_value: i64,
     ) -> std::result::Result<i64, AllocError> {
+        // 同じ Tx で RESTART した ID は共有メモリ（COMMIT まで古い）を読み書きせず、Tx 専用カーソルで払い出す
+        // （Issue #3702）。共有の現在値は ROLLBACK で変わらず、COMMIT では書き戻しの後に捨てられる。
+        if let TxnCursor::Restarted(txn_cursor) = txn_cursor_of(write_txn, tenant, sequence_id) {
+            let cur = match txn_cursor {
+                Some((last_value, is_called)) => SeqCursor {
+                    last_value,
+                    is_called,
+                },
+                None => read_state_in_txn(write_txn, tenant, sequence_id)?.unwrap_or(SeqCursor {
+                    last_value: restart_value,
+                    is_called: false,
+                }),
+            };
+            let value = advance(params, &cur)?;
+            let next = SeqCursor {
+                last_value: value,
+                is_called: true,
+            };
+            write_state_in_txn(write_txn, tenant, sequence_id, &next)?;
+            set_txn_cursor(write_txn, tenant, sequence_id, &next)?;
+            return Ok(value);
+        }
         let mut guard = self.cursors.lock().map_err(|_| AllocError::Poisoned)?;
         let key = (tenant.to_string(), sequence_id);
         let cur = match guard.get(&key) {
@@ -677,6 +700,22 @@ impl SequenceAllocator {
         tenant: &str,
         sequence_id: u64,
     ) -> std::result::Result<(), AllocError> {
+        // RESTART 済みの ID は Tx カーソルがあればそれを書き、無ければ何もしない（古い共有メモリの値を書くと
+        // RESTART を打ち消す。Issue #3702）。
+        if let TxnCursor::Restarted(txn_cursor) = txn_cursor_of(write_txn, tenant, sequence_id) {
+            if let Some((last_value, is_called)) = txn_cursor {
+                write_state_in_txn(
+                    write_txn,
+                    tenant,
+                    sequence_id,
+                    &SeqCursor {
+                        last_value,
+                        is_called,
+                    },
+                )?;
+            }
+            return Ok(());
+        }
         let guard = self.cursors.lock().map_err(|_| AllocError::Poisoned)?;
         if let Some(c) = guard.get(&(tenant.to_string(), sequence_id)) {
             write_state_in_txn(write_txn, tenant, sequence_id, c)?;
@@ -703,6 +742,13 @@ impl SequenceAllocator {
             last_value: cursor_value.0,
             is_called: cursor_value.1,
         };
+        // RESTART 済みの ID は `apply_now` によらず状態行と Tx カーソルだけを更新する（共有メモリは COMMIT まで
+        // 古く、COMMIT 後に捨てる。Issue #3702）。
+        if let TxnCursor::Restarted(_) = txn_cursor_of(write_txn, tenant, sequence_id) {
+            write_state_in_txn(write_txn, tenant, sequence_id, &cursor)?;
+            set_txn_cursor(write_txn, tenant, sequence_id, &cursor)?;
+            return Ok(());
+        }
         let mut guard = self.cursors.lock().map_err(|_| AllocError::Poisoned)?;
         let key = (tenant.to_string(), sequence_id);
         if !guard.contains_key(&key) && guard.len() >= MAX_CURSORS {
@@ -787,6 +833,52 @@ impl SequenceAllocator {
             guard.retain(|(_, id), _| *id != sequence_id);
         }
     }
+}
+
+/// この Tx で RESTART 済みの ID の Tx 専用カーソルの状態（`storage::commit_log` の frame。Issue #3702）。
+fn txn_cursor_of(write_txn: &redb::WriteTransaction, tenant: &str, sequence_id: u64) -> TxnCursor {
+    crate::storage::commit_log::sequence_txn_cursor(write_txn, tenant, sequence_id)
+}
+
+/// RESTART 済みの ID の Tx 専用カーソルを `cursor` に更新する。上限超過は [`AllocError::TooManyCursors`]。
+fn set_txn_cursor(
+    write_txn: &redb::WriteTransaction,
+    tenant: &str,
+    sequence_id: u64,
+    cursor: &SeqCursor,
+) -> std::result::Result<(), AllocError> {
+    match crate::storage::commit_log::set_sequence_txn_cursor(
+        write_txn,
+        tenant,
+        sequence_id,
+        (cursor.last_value, cursor.is_called),
+    ) {
+        Ok(_) => Ok(()),
+        Err(TooManyCursors) => Err(AllocError::TooManyCursors),
+    }
+}
+
+/// COMMIT の直前に呼ぶ。この Tx で RESTART した ID の現在の時代のカーソルを、永続の状態行へ書き戻す
+/// （`ROLLBACK TO` で状態行だけが戻ったものを含め、払い出し済みの値を COMMIT 後に再発行しないため。Issue #3702）。
+/// 同じ Tx で DROP 済みの ID には書かない（孤児の状態行を作らない）。戻り値は COMMIT 成功後に採番器のメモリを捨てる
+/// RESTART 済みの内部 ID の一覧。frame が無ければ空。
+pub(crate) fn flush_restart_cursors_in_txn(write_txn: &redb::WriteTransaction) -> Result<Vec<u64>> {
+    let (cursors, ids) = crate::storage::commit_log::sequence_restart_commit_plan(write_txn);
+    for (tenant, id, (last_value, is_called)) in cursors {
+        if !sequence_id_exists_in(write_txn, id)? {
+            continue;
+        }
+        write_state_in_txn(
+            write_txn,
+            &tenant,
+            id,
+            &SeqCursor {
+                last_value,
+                is_called,
+            },
+        )?;
+    }
+    Ok(ids)
 }
 
 /// 永続化済みの採番状態を write txn 内で読む（状態表が未作成・行なしは `None`。表を作らない）。
@@ -1028,11 +1120,13 @@ fn caller_current_value_in_txn(
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
     id: u64,
-    memory_stale: bool,
 ) -> std::result::Result<Option<i64>, AlterSequenceError> {
-    // 同じ Tx で RESTART 済みの ID はメモリ上の現在値が古い（commit 後に捨てる。Issue #3554）ため、
-    // write txn の状態行（RESTART が消した後の行。無ければ `None`）だけを読む。
-    if memory_stale {
+    // 同じ Tx で RESTART 済みの ID はメモリ上の現在値が古い（commit 後に捨てる。Issue #3554）ため、Tx カーソル、
+    // 無ければ write txn の状態行（RESTART が消した後の行。無ければ `None`）だけを読む（Issue #3702）。
+    if let TxnCursor::Restarted(txn_cursor) = txn_cursor_of(write_txn, tenant_id, id) {
+        if let Some((last_value, _)) = txn_cursor {
+            return Ok(Some(last_value));
+        }
         return Ok(read_state_in_txn(write_txn, tenant_id, id)?.map(|c| c.last_value));
     }
     let mem = allocator
@@ -1658,28 +1752,20 @@ pub(crate) fn choose_implicit_sequence_name_in_txn(
 /// `ALTER SEQUENCE`（RESTART なしを含む）の write txn 内本体（begin・commit を含まない。Issue #3315）。
 /// 名前の解決・範囲検証・定義の上書きと、RESTART なら全テナント分の状態行の削除を行い、内部 ID を返す。
 /// RESTART のメモリ上の現在値の破棄は commit 成功後（writer permit の保持中）に呼び出し側が行う。
-/// 明示 Tx 内では `TxnDdlState::restart_sequences` に積み、COMMIT が破棄する（Issue #3554）。
-/// `restarted_in_txn` は同じ Tx で既に RESTART した内部 ID の集合で、その ID のメモリ上の現在値は
-/// 古いため範囲検査では読まない（autocommit は空）。
+/// 明示 Tx 内では呼び出し側が `storage::commit_log::begin_sequence_restart` で記録し、COMMIT が書き戻して破棄する
+/// （Issue #3554・#3702）。同じ Tx で既に RESTART した ID のメモリ上の現在値は古いため、範囲検査は Tx カーソルを読む。
 pub(crate) fn alter_sequence_in_txn(
     allocator: &SequenceAllocator,
     write_txn: &redb::WriteTransaction,
     name: &str,
     tenant_id: &str,
     alter: &SequenceAlter,
-    restarted_in_txn: &[u64],
 ) -> std::result::Result<u64, AlterSequenceError> {
     validate_relation_key(name)?;
     let bytes = load_sequence_bytes_in_txn(write_txn, name)?;
     let (def, owner) = decode_sequence_def_with_owner(&bytes)?;
     let caller_current = if alter.restart.is_none() {
-        caller_current_value_in_txn(
-            allocator,
-            write_txn,
-            tenant_id,
-            def.id,
-            restarted_in_txn.contains(&def.id),
-        )?
+        caller_current_value_in_txn(allocator, write_txn, tenant_id, def.id)?
     } else {
         None
     };
@@ -2179,7 +2265,6 @@ impl Storage {
             name,
             tenant_id,
             alter,
-            &[],
         )?;
         // RESTART のときだけメモリ上の現在値を捨てる（それ以外のオプション変更は現在値を保持し、
         // ROLLBACK 済みの消費済み値の再払い出しを防ぐ）。破棄は commit 直後に writer permit を

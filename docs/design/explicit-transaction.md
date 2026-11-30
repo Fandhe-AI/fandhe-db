@@ -657,7 +657,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
 | VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後の `OR REPLACE`・列別名／`WITH CHECK OPTION` つきは `0A000`（受け皿は #3533） |
 | VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW` だけ受理（Issue #3555 の一部。「#3555 の実装記録」）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。確定済みのマテビューへの UNIQUE 索引は main のまま（認証構成から外した文脈などの旧実体も走査しうる。#3632）。`REFRESH`・`DROP` は `0A000` を維持（受け皿は #3555）。DDL を積んだ後の CREATE・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は、別テナントの旧実体の削除量が期限の成否に表れる扱いを決めてから（#3555・#3632） |
-| SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval` は `0A000`（受け皿は #3533） |
+| SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval`・`DEFAULT nextval` は #3702 で受理した（write txn 単位の Tx カーソル。「#3702 の実装記録」）。RESTART の無い `ALTER SEQUENCE`・`RENAME TO` の後は `0A000`（受け皿は #3693） |
 | SCHEMA | `CREATE`（要素つきは DDL を積む前。#3554）／`DROP`（`CASCADE` を含む。#3554）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | DDL を積んだ後の要素つき `CREATE SCHEMA`・SCHEMA 配下の関係の DDL・`ALTER TABLE ... SET SCHEMA` は `0A000`（受け皿は #3533）。matview を含む SCHEMA の `DROP SCHEMA ... CASCADE` は `0A000`（受け皿は #3555） |
 | 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま）。同じ Tx の型を `CREATE TABLE`（#3547）・`ADD COLUMN`（#3621）の列型に使える |
 | 関数 | `CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION` | 自前。`create_function_in_txn` あり。暗黙 Tx は #2882 で実施済み | 積む（実装済み） | #3316 | `function_generations` は commit 後に進める。ROLLBACK 時はセッションの UDF キャッシュを再読込する |
@@ -899,9 +899,9 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   permit 解放後・generation も消す）は DROP 用で、RESTART には流用しない（permit 解放後の窓で他セッションが古い現在値から払い出しうる・
   RESTART で残すべき currval の generation まで消えるため）。ROLLBACK・失敗・接続断では何もしない（メモリの現在値は非 transactional に
   残る。PostgreSQL と同じく RESTART は transactional、`nextval` は非 transactional）。`ROLLBACK TO` は `WriteMarks::ddl_restart_len` で列を切り詰める。
-  同じ Tx で RESTART した後の `ALTER SEQUENCE`（RESTART なしのオプション変更）は、`alter_sequence_in_txn` が「メモリを信用しない ID」の集合を受け、
-  その ID の現在値を write txn の状態行だけから読む（メモリに残る古い現在値で範囲を誤検査しない）。RESTART の後の `nextval`・`setval`・
-  `INSERT ... DEFAULT nextval` は既存の `removed` の門で `0A000` のまま（受け皿 #3533 F1。門をゆるめるときは `restart_sequences` の ID のメモリが古い点に注意）
+  同じ Tx で RESTART した後の `ALTER SEQUENCE`（RESTART なしのオプション変更）は、その ID の現在値を write txn の状態（Tx カーソル、無ければ状態行）だけから読む
+  （メモリに残る古い現在値で範囲を誤検査しない）。RESTART の後の `nextval`・`setval`・`INSERT ... DEFAULT nextval` は #3554 の時点では `removed` の門で
+  `0A000` だったが、#3702 で受理に変えた（下記「#3702 の実装記録」。この段落の `restart_sequences` の列は #3702 で write txn の frame へ移した）
 - **要素つき `CREATE SCHEMA`**: DDL を積む前に限って受理する。要素の名前解決（他の SCHEMA・`search_path`・`public` 修飾）は確定済みカタログを
   読むため、DDL 後（先行する `CREATE SCHEMA` を含む）は writer を取る前に `0A000`（受け皿 #3533 F2）。`execute_create_schema_with_elements` を
   「権限・所有者・名前解決の準備」と「write txn 内本体（`create_schema_with_elements_in_txn`）」に分け、Tx 版は所有者を共有 write txn 上で解決し
@@ -912,8 +912,8 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   配下または依存の閉包に matview があるときは、所有者・権限の検査（`42501`）の後・最初の書き込みの前に何も書かずに `0A000`（#3555 のオーナー決定「Tx 内の
   matview の DROP は受理しない」を保つ。autocommit は従来どおり消す）。SCHEMA は `(tenant_id, name)` だけで引き、他テナントの同名は不在と同じ `3F000`
 - **V4（キャッシュ）**: write txn から読んだ内容を世代キャッシュへ載せない。互換性検査と名前解決は確定済みカタログだけを読み、in-txn 本体は世代キャッシュを lookup も insert もしない
-- **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、RESTART の後の
-  `nextval`・`setval`（#3533）、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）
+- **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、
+  matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）（RESTART の後の `nextval`・`setval` は #3702 で受理した）
 - **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
 - **PostgreSQL 17 との照合**: 本実装では実機との突き合わせを行っていない（未検証）。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
   `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
@@ -2001,7 +2001,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   Present を存在ありとして採用する。Tx 内で SCHEMA 配下の SEQUENCE を消す経路は無い（`DROP SEQUENCE`・`DROP TABLE` の内部キーは `0A000`、
   `DROP SCHEMA` は後続文を閉じる）ため Present だけで足りる。public のキーは従来どおり確定済みカタログを引く（#3547 の方針）。
 - **既知の限界（対象外）**: public の表を Tx 内で SERIAL 付きで作り、`search_path = public, s` に確定済みの `s.t_id_seq` があるとき、
-  確定済みカタログ側だけを見る public のキーの判定が後順位へ落ちうる（#3599 由来。受け皿 #3533）。SCHEMA 配下の表を作った後の拡張 Execute は
+  確定済みカタログ側だけを見る public のキーの判定が後順位へ落ちうる（#3599 由来。#3702 で解消した。「#3702 の実装記録」）。SCHEMA 配下の表を作った後の拡張 Execute は
   #3607 の印で従来どおり拒否（受け皿 #3533）。
 - **テスト**: `sql80_txn_schema_serial_columns.rs`（列の種類、COMMIT・ROLLBACK・`ROLLBACK TO`、衝突番号、途中失敗の matrix〔失敗の種類 ×
   savepoint の位置 × 終わり方。期限切れは位置を掃引〕、内部 ID の再利用、`IF NOT EXISTS`、precheck の復帰、3 テナント、再オープン、
@@ -2054,10 +2054,55 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **窓口の結線**: 点照会の窓口 `NonTableProbe`（`redb::WriteTransaction` と、トリガ本体が借りる `TriggerWriteHandle` が実装する。
   後者は write txn を公開しない）を、DDL 済みの Tx の文の経路（簡易クエリ・拡張クエリの Parse／Bind／Describe／Execute・`COPY`・
   PL/pgSQL ホスト・トリガ本体）へ引数で通す。`unsafe` やスレッドローカルへの借用の保持はしない。
-- **fail-closed**: 重ね見が張られた区間で窓口を渡されずに関係・`#` 始まりの SEQUENCE の存在判定が呼ばれたときは、確定済みカタログへ
+- **fail-closed**: 重ね見が張られた区間で窓口を渡されずに関係・SEQUENCE の存在判定が呼ばれたときは、確定済みカタログへ
   黙って倒さず、名前を含まない固定文言の `0A000`。点照会の中断・読み取り失敗は解析のエラーとして返り、読み取り失敗（`XX000`）は
   復帰不可（`fail_for`）。
 - **残る走査**: `TableLookup::view_definition` は writer を受け取れないため、`dropped`（または `removed` かつ `search_path` 解決が走りうる）
   Tx の、関係を参照しうる文だけは非表のキーを走査する（消えたビューの判定用）。準備済み文の入口は `search_path` 書き換え前の
   トークン列（`PreparedSql::base_tokens`）で要否を字句判定する。受け皿は #3533。
 - **テナント境界**: 照会するキーは `(tenant, 名前)` に束縛した解決器が作ったものだけ。エラー文言に名前・キーを含めない。
+
+## #3702 の実装記録（Tx 内の `ALTER SEQUENCE ... RESTART` の後の採番と、public の SERIAL 作成後の未修飾 SEQUENCE の解決。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3533。#3554・#3608 の残件）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **RESTART の後の採番（Tx カーソル）**: RESTART した内部 ID の採番器のメモリ上の現在値は COMMIT まで古い。そこで、RESTART 済みの ID の
+  `nextval`・`setval`・`currval` の永続化・RESTART なしの `ALTER SEQUENCE` の範囲検査は、共有メモリを読み書きせず、write txn 単位の
+  Tx カーソル（`storage::commit_log::txn_sequence::SequenceRestarts`）で行う。置き場は `commit_log` の frame（`&redb::WriteTransaction` の
+  アドレスで引き、`GatedWriteTxn` の寿命に結び付く）。採番の本体はすべて write txn を受け取るため、引数を足さずに全入口
+  （INSERT・`id` 省略 COPY・トリガ本体・拡張クエリ・`DEFAULT nextval`）へ効く。ROLLBACK・失敗・期限切れ・接続断では frame ごと消え、
+  共有の現在値は変わらない。スレッドローカルの `SequenceScope` に載せる案は、UPDATE・COPY を起点とするトリガ本体などスコープを張らない入口で
+  漏れるため採らなかった。frame が無い write txn（一時ストレージ）では RESTART を固定文言の `0A000` で拒否する（fail-closed）。
+- **意味論**（PostgreSQL 17 の既知の挙動に基づく。実機との照合は未検証で、受け皿は #3698）:
+
+  | 流れ | 結果 |
+  | ---- | ---- |
+  | RESTART → nextval | START（`RESTART WITH`・同じ文の `INCREMENT` も効く）から |
+  | RESTART → nextval → ROLLBACK | RESTART 前の現在値の続き |
+  | RESTART → nextval → COMMIT | Tx 内の値の続き |
+  | RESTART → SAVEPOINT p → nextval → ROLLBACK TO p → nextval | 続き（RESTART より後の採番は savepoint で戻らない） |
+  | SAVEPOINT p → RESTART → nextval → ROLLBACK TO p → nextval | RESTART 前の現在値の続き |
+  | RESTART#1 → nextval → SAVEPOINT p → nextval → RESTART#2 → nextval → ROLLBACK TO p → nextval | RESTART#1 の時代の続き |
+  | RESTART → setval → ROLLBACK | RESTART 前の現在値の続き（メモリは変わらない） |
+
+  Tx カーソルは RESTART ごとの「時代」の追記専用の列で、長さが `SAVEPOINT` の水位（`WriteMarks::ddl_restart_len`）になる。`ROLLBACK TO` は
+  取り消した RESTART の時代だけを捨て、残った時代のカーソルは戻さない。カーソルの総数は `MAX_CURSORS` と同じ上限（超過は `54000`）。
+- **COMMIT**: `commit_active` が commit の前に現在の時代のカーソルを永続の状態行へ書き戻す（`ROLLBACK TO` で状態行だけが戻ったものを含め、
+  払い出し済みの値を COMMIT 後・再オープン後に再発行しない）。同じ Tx で DROP 済みの ID には書かない（孤児の状態行を作らない）。
+  書き戻しの失敗は他の commit 前の失敗と同じく writer を drop して `XX000`。commit の後は permit の保持中に RESTART した ID のメモリを捨てる
+  （ID の一覧は writer を消費する前に frame から取り出す）。RESTART していない SEQUENCE の既存の限界（#3612）は変えない。RESTART した
+  SEQUENCE は COMMIT 前の書き戻しで対象外になる。
+- **門**: `ALTER SEQUENCE ... RESTART` を含む形は `removed` を立てない。RESTART の無いオプション変更・`RENAME TO` は従来どおり `removed`
+  （RESTART の前後に混ぜた Tx も `0A000`。受け皿 #3693）。`setval`・`lastval`（`ParsedSql::SequenceFunction`）は `removed`・`schema_changed` の間だけ
+  拒否する（`check_post_ddl_statement`。実行本体は定義・ACL・存在を write txn から読む）。`guarded`（受け皿 #3713）・`schema_changed`（#3700）は閉じたまま。
+  この許可は RESTART の有無によらず、DDL を積んだ Tx の `setval`・`lastval` 一般に及ぶ（`removed` でない限り）。
+- **未修飾の SEQUENCE 名の解決（P0。#3608 の既知の限界の解消）**: 重ね見が張られた区間の `exists`（`core.rs::with_search_path_lookup_src`）は、
+  SEQUENCE を `public` の裸のキーを含む全キーで write txn への点照会を正とする（在れば存在あり、無ければ存在なし。確定済みカタログへ落とさない）。
+  実行側（`sequence_definition_with_owner_in_txn`・`setval_in_txn`）と読み取り源をそろえ、Tx 内の `DROP COLUMN` が消した所有 SEQUENCE の名前へ
+  解決が残る経路も塞ぐ。表・ビュー・matview は SEQUENCE の存在とみなさない。probe が無いときの `0A000` は維持する。
+- **対象外・残す拒否**: RESTART なしの `ALTER SEQUENCE`・`RENAME TO`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の Tx 内 DDL は #3699、
+  セキュリティ系 DDL・SCHEMA の DDL の後の `setval` 等は #3713・#3700、PostgreSQL 17 実機との照合は #3698。`ALTER TABLE ... ADD COLUMN ... DEFAULT nextval`
+  の既存行の backfill は autocommit でも `0A000` で、Tx・RESTART によらない既存の拒否（暫定の受け皿は #3533）。
+- **テスト**: `sql3702_txn_restart_numbering.rs`（上表の全流れ・`DEFAULT nextval`・`currval` のみの書き込み・再オープン・DROP・失敗後の `ROLLBACK TO`・
+  3 テナント・SCHEMA 配下の同名 SEQUENCE・残す拒否・未修飾名の解決）、`sql3554_txn_extended_after_object_ddl.rs`（DDL 前に Parse した文）、wire の
+  `sql80_txn_object_ddl.rs`（psql 形の明示 Tx・暗黙 Tx）。拒否を受理へ変えた既存テスト（`sql3554_txn_object_ddl_forms.rs`・`sql80_txn_object_ddl.rs`）の注記も整理した。

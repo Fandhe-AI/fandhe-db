@@ -387,21 +387,27 @@ fn restart_after_a_savepoint_rollback_keeps_the_position() {
     assert_eq!(column_n(&core), vec![1, 2, 3, 4]);
 }
 
-// tracked: #3533
+/// RESTART の後の採番は Tx カーソルで START から始まる（Issue #3702。詳細は sql3702_txn_restart_numbering.rs）。
+/// ROLLBACK では共有の現在値が変わらず、COMMIT では Tx の値の続きになる。
 #[test]
-fn restart_then_numbering_statements_in_the_same_txn_are_rejected() {
-    let (core, _g) = seq_core("sql3554-seq-restart-gate");
+fn restart_then_numbering_statements_in_the_same_txn_start_from_the_restart_value() {
+    let (core, _g) = seq_core("sql3554-seq-restart-numbering");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, &insert_next(4, "s")),
-        "0A000"
-    );
+    tx_ok(&core, &mut session, &mut txn, &insert_next(4, "s"));
     rollback(&core, &mut session, &mut txn);
     auto_ok(&core, "alice", &insert_next(4, "s"));
     assert_eq!(column_n(&core), vec![1, 2, 3, 4]);
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
+    tx_ok(&core, &mut session, &mut txn, &insert_next(5, "s"));
+    commit(&core, &mut session, &mut txn);
+    auto_ok(&core, "alice", &insert_next(6, "s"));
+    assert_eq!(column_n(&core), vec![1, 2, 3, 4, 1, 2]);
 }
 
 #[test]
@@ -818,8 +824,8 @@ fn public_sequence_restart_in_a_txn_matches_autocommit_and_rollback_changes_no_t
 
 // tracked: #3533
 #[test]
-fn nextval_default_ddl_after_restart_never_draws_from_the_stale_current_value() {
-    let (core, _g) = new_core("sql3554-restart-default");
+fn add_column_nextval_default_backfill_is_rejected_regardless_of_restart() {
+    let (core, _g) = new_core("sql3554-restart-add-column-default");
     auto_ok(&core, "alice", CREATE_T);
     auto_ok(&core, "alice", "CREATE SEQUENCE q");
     auto_ok(&core, "alice", &insert_next(1, "q"));
@@ -839,7 +845,18 @@ fn nextval_default_ddl_after_restart_never_draws_from_the_stale_current_value() 
         "0A000"
     );
     rollback(&core, &mut session, &mut txn);
-    // DEFAULT の宣言だけを積む DDL は評価しない。その後の INSERT は `removed` の門が拒否する。
+}
+
+/// DEFAULT の宣言だけを積む DDL は評価しない。RESTART の後の INSERT は Tx カーソルの値で DEFAULT を評価する
+/// （Issue #3702）。
+#[test]
+fn set_default_nextval_after_restart_draws_from_the_restarted_position() {
+    let (core, _g) = new_core("sql3554-restart-default");
+    auto_ok(&core, "alice", CREATE_T);
+    auto_ok(&core, "alice", "CREATE SEQUENCE q");
+    auto_ok(&core, "alice", &insert_next(1, "q"));
+    auto_ok(&core, "alice", &insert_next(2, "q"));
+    let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE q RESTART");
@@ -849,16 +866,14 @@ fn nextval_default_ddl_after_restart_never_draws_from_the_stale_current_value() 
         &mut txn,
         "ALTER TABLE t ALTER COLUMN n SET DEFAULT nextval('q')",
     );
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "INSERT INTO t (id) VALUES (9) USING OPERATION_ID 'op-restart-default'"
-        ),
-        "0A000"
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id) VALUES (9) USING OPERATION_ID 'op-restart-default'",
     );
-    rollback(&core, &mut session, &mut txn);
+    commit(&core, &mut session, &mut txn);
+    assert_eq!(column_n(&core), vec![1, 2, 1]);
 }
 
 // tracked: #3533

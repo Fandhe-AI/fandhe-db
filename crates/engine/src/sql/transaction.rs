@@ -606,12 +606,6 @@ struct TxnDdlState {
     /// 削除した SEQUENCE）。内部 ID は ROLLBACK で再利用されうるが、払い出しのたびにその ID のカーソルを
     /// 捨てる（`catalog::sequence::create_sequence_in_txn_evicting`）ため、commit の後に捨てても害はない。
     evict_sequences: Vec<u64>,
-    /// `ALTER SEQUENCE ... RESTART` した SEQUENCE の内部 ID（Issue #3554）。COMMIT 成功の直後・writer permit を
-    /// 保持したまま採番器のメモリ上の現在値を捨てる（autocommit の RESTART と同じ順序。permit の解放後に捨てると
-    /// その窓で他セッションが古い現在値から払い出しうる）。`evict_sequences`（`evict_dropped`。permit 解放後。
-    /// generation も捨てる）とは別の列にする。RESTART では currval の有効性（generation）を残す。
-    /// ROLLBACK・失敗・接続断では `ActiveTxn` と一緒に捨てるため何もしない（メモリの現在値は非 transactional に残る）。
-    restart_sequences: Vec<u64>,
     /// SCHEMA を作成・削除・改名したか（Issue #3315）。後続の文の `search_path` の解決と作成先の選択は
     /// 確定済みカタログを読むため、同じ Tx の後続文が別の SCHEMA に解決されうる。立てた後は SCHEMA の DDL・
     /// セッション変数の `SET`/`SHOW` 以外を `0A000` にする（暫定。受け皿は #3311）。`ROLLBACK TO` でも戻さない
@@ -1492,7 +1486,12 @@ impl<'e> SessionTransaction<'e> {
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
             ddl_evict_len: active.ddl.evict_sequences.len(),
-            ddl_restart_len: active.ddl.restart_sequences.len(),
+            // RESTART した SEQUENCE の Tx カーソルは write txn の frame が持つ（Issue #3702）。writer が無ければ
+            // RESTART も無い（水位 0）。
+            ddl_restart_len: active
+                .writer
+                .as_deref()
+                .map_or(0, crate::storage::commit_log::sequence_restart_mark),
             // writer が無ければ frame も無く、後から取得される writer の足跡は全部 savepoint より後
             // （水位 0 へ戻すのが正しい）。
             change_log_events: active
@@ -1843,13 +1842,17 @@ impl<'e> SessionTransaction<'e> {
         // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
         active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
-        active.ddl.restart_sequences.truncate(marks.ddl_restart_len);
         // commit 記録の足跡（変更ログの表イベントと DDL 印）も savepoint 時点へ戻す（Issue #3622）。
         // 基底への復元と差分の再適用（`table_image::apply` の表削除は `Dropped` を積まない）の後に行い、
         // savepoint より前の DDL の足跡だけが水位までで残る。
         if let Some(writer) = active.writer.as_deref() {
             crate::storage::change_log::rollback_events_to(writer, marks.change_log_events);
             crate::storage::commit_log::rollback_ddl_to(writer, marks.commit_log_ddl_marks);
+            // 取り消した RESTART の時代を捨てる。残った時代のカーソルは戻さない（Issue #3702）。
+            crate::storage::commit_log::rollback_sequence_restarts_to(
+                writer,
+                marks.ddl_restart_len,
+            );
         }
         // 巻き戻した範囲の operation_id を取り消し、同一 Tx 内で再利用できるようにする。
         // 水位は truncate_after の前に読む（Issue #1944）。
@@ -2186,23 +2189,6 @@ impl<'e> SessionTransaction<'e> {
         if let TxnState::Active(active) = &mut self.state {
             active.ddl.removed |= removed;
             active.ddl.evict_sequences.extend(evict_sequences);
-        }
-    }
-
-    /// `ALTER SEQUENCE ... RESTART` した SEQUENCE の内部 ID を記録する（[`TxnDdlState::restart_sequences`]。
-    /// Issue #3554）。COMMIT 成功の直後に permit を保持したまま採番器の現在値を捨てる。
-    pub(crate) fn mark_sequence_restarted(&mut self, id: u64) {
-        if let TxnState::Active(active) = &mut self.state {
-            active.ddl.restart_sequences.push(id);
-        }
-    }
-
-    /// この Tx で `RESTART` 済みの SEQUENCE の内部 ID（採番器のメモリ上の現在値が古い ID。Issue #3554）。
-    /// 同じ Tx の後続の `ALTER SEQUENCE` が現在値を write txn だけから読むために使う。`Active` 以外では空。
-    pub(crate) fn restarted_sequences(&self) -> Vec<u64> {
-        match &self.state {
-            TxnState::Active(a) => a.ddl.restart_sequences.clone(),
-            _ => Vec::new(),
         }
     }
 
@@ -2972,11 +2958,26 @@ fn commit_active(
     }
     // 一時側の commit・`ON COMMIT` は書き込みの有無によらず実行するため、writer が無くても
     // ここで早期 return しない。
+    // RESTART した SEQUENCE の Tx カーソルを commit の前に永続の状態行へ書き戻し、COMMIT 後に捨てる ID を控える
+    // （Issue #3702。`ROLLBACK TO` で状態行だけが戻っても、払い出し済みの値を COMMIT 後に再発行しない）。
+    // 書き戻しの失敗は他の commit 前の失敗と同じく writer を drop（abort）して `XX000`。frame は writer を
+    // 消費する前にしか引けないため、ID はここで取り出す。
+    let restarted_ids = match (has_writes, writer.as_deref()) {
+        (true, Some(w)) => match crate::catalog::sequence::flush_restart_cursors_in_txn(w) {
+            Ok(ids) => ids,
+            Err(_) => {
+                drop(writer);
+                *session = session_at_begin;
+                return Err(internal_error());
+            }
+        },
+        _ => Vec::new(),
+    };
     let result = match writer {
         // RESTART した SEQUENCE のメモリ上の現在値は、commit 直後に writer permit を保持したまま捨てる
         // （Issue #3554。autocommit の `Storage::alter_sequence` と同じ順序）。
         Some(w) if has_writes => crate::recovery::commit_boundary::commit_and_finish(w, (), |()| {
-            for id in &ddl.restart_sequences {
+            for id in &restarted_ids {
                 storage.sequence_allocator().evict(*id);
             }
             crate::recovery::commit_boundary::PostCommitResult::Ok

@@ -167,7 +167,8 @@ pub(crate) fn execute_autocommit(
 
 /// 明示／暗黙トランザクション内での実行。`write_txn` はセッションの共有書き込み txn で、
 /// `setval` はこれへ状態行を書き（commit は呼び出し元の COMMIT）、メモリ上の現在値を即時に
-/// 反映する。戻り値の真偽は「永続状態を書いたか」（呼び出し元が `has_writes` を立てる根拠）。
+/// 反映する（同じ Tx で RESTART 済みの ID は共有メモリでなく Tx カーソルを更新する。Issue #3702）。
+/// 戻り値の真偽は「永続状態を書いたか」（呼び出し元が `has_writes` を立てる根拠）。
 pub(crate) fn execute_in_txn(
     storage: &Storage,
     write_txn: &redb::WriteTransaction,
