@@ -752,7 +752,13 @@ impl EngineCore {
             table_key,
             only_columns,
         )
-        .map_err(|_| internal())?;
+        .map_err(|e| match e {
+            // 中断（文の期限・切断）は内部エラーに潰さず 57014 のまま返す（呼び出し元が Tx を `Failed` にする）。
+            crate::catalog::CatalogError::Interrupted(reason) => {
+                SqlSurfaceError::QueryCanceled { reason }
+            }
+            _ => internal(),
+        })?;
         for seq in &names {
             if self.reuses_dropped_name(txn, seq)? {
                 return Ok(true);
