@@ -171,6 +171,26 @@ impl<'a> TriggerWriteHandle<'a> {
             .map_err(|e| crate::sql::exec::map_insert_write_error(TenantWriteError::from(e)))
     }
 
+    /// 解決済みの関係キー `key` のスキーマを、外側の write txn から読み取り専用で引く（Issue #3719）。
+    /// `core::plpgsql_host` の `42702` 検査・`%TYPE`・`%ROWTYPE` の解決が、同じ Tx で DDL 済みの表の形を
+    /// 取り込むための口。確定済みカタログへは落とさない（fail-closed）。不在・形式不正は区別のない `Ok(None)`、
+    /// 中断・破損・I/O は固定文言へ写して伝播する。raw な write txn は出さない。
+    pub(crate) fn relation_schema(
+        &self,
+        key: &str,
+    ) -> Result<Option<TableSchema>, SqlSurfaceError> {
+        self.with_read_source(
+            |src| match crate::catalog::get_table_schema_in_txn(src, key) {
+                Ok(s) => Ok(Some(s)),
+                Err(
+                    crate::catalog::CatalogError::TableNotFound(_)
+                    | crate::catalog::CatalogError::Invalid(_),
+                ) => Ok(None),
+                Err(e) => Err(crate::catalog::table_lookup_error(e)),
+            },
+        )
+    }
+
     /// 外側の write txn を書き込み先にして `f` を実行し、成功したら `table`（書き込みの対象表）を書いた表として
     /// 記録する（Issue #3184・#3186）。トリガ本体の `INSERT ... VALUES`・`UPDATE` が SQL の同じ文と同じ実行本体
     /// （`sql::exec` の `execute_*_in`）を通すための口で、raw な write txn は `f` の中の `WriteTarget` としてだけ
