@@ -1678,7 +1678,9 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
         }
         // `search_path` を外すと同じ本体が解決できない: 暗黙 Tx・末尾 COPY の入口が `search_path` を引き継ぐ証明。
         if search_path.is_some() {
-            let no_path = observe(&own, None);
+            // 先の観測が確定した行・表を引き継がないよう、新しい世界で確かめる。
+            let (fresh, _gf) = foreign_world("sql3739-for-own-nopath", body, "own");
+            let no_path = observe(&fresh, None);
             for (what, r) in &no_path {
                 let want = if what == "interrupt 0" {
                     &timeout
