@@ -368,8 +368,8 @@ fn dropped_constraint_name_is_not_a_relation() {
 }
 
 /// `IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601`（未対応）で、Tx 内も同じ応答になる。
-/// 拒否は印を立てず、Tx は `Failed` になるだけで、`ROLLBACK TO` で DDL の無い状態へ戻れる。
-// tracked: #3693
+/// 拒否は印を立てず、Tx は `Failed` になるだけで、`ROLLBACK TO` で DDL の無い状態へ戻れる。構文の対応は #3740 の対象にしない
+/// （根拠は docs/design/explicit-transaction.md の「#3740 の実装記録」）。
 #[test]
 fn drop_constraint_if_exists_cascade_restrict_are_rejected_like_autocommit() {
     let (core, _g) = setup("sql3740-if-exists");

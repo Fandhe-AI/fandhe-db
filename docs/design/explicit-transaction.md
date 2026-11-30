@@ -2221,7 +2221,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - `dropped` を選ばなかった理由: `dropped` は COPY とトリガつきの表への INSERT を `0A000` にし、入口ごとの受理を満たせない。
 - 実行・解析は write txn／重ね見（`alter_table_in_shared_txn` が表世代を進め、対象表は dirty になる）を読む。`ADD UNIQUE`・`ADD PRIMARY KEY` は `user_uniq` の実表を消して遅延再構築するため、外して足し直しても古い索引を有効と誤認しない（テストで固定）。
 - `DROP CONSTRAINT IF EXISTS`・`CASCADE`・`RESTRICT` は構文段で未対応（`42601`）。no-op の経路は無い。
-- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。`IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601` で、Tx 内も同じ応答（`tracked: #3693`）。
+- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。`IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601`（構文未対応）で、Tx 内も同じ応答。構文の対応は本 Issue の対象にしない（Tx に固有の拒否ではなく、`IF EXISTS` の no-op の受入基準はオーナー判断で外した）。
 
 ### 制約・索引を名前で引く箇所の一覧（着手時の棚卸しと、印の扱い）
 
