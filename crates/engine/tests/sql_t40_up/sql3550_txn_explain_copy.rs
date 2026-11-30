@@ -731,11 +731,32 @@ fn explain_insert_select_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3550-explain-insert-select");
     let mut session = ddl_session();
     let mut txn = ddl_tx(&core, &mut session);
-    tx_ok(
+    // 計画の全行を絶対値で固定する（受理しただけでは、同じ Tx で作った `t` を解決した計画かどうかが分からない）。
+    let SqlOutcome::Explain(plan) = tx_ok(
         &core,
         &mut session,
         &mut txn,
         "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM t",
+    ) else {
+        panic!("EXPLAIN INSERT ... SELECT must return a plan");
+    };
+    let lines: Vec<String> = plan
+        .rows
+        .iter()
+        .map(|row| format!("{:?}", row.cells))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "[Text(\"insert\")]",
+            "[Text(\"insert_source: select\")]",
+            "[Text(\"on_conflict: none\")]",
+            "[Text(\"returning: none\")]",
+            "[Text(\"operation_id: none\")]",
+            "[Text(\"-> select\")]",
+            "[Text(\"     scalar_plan: plain_scan\")]",
+            "[Text(\"     access_path: full_scan\")]",
+        ]
     );
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");

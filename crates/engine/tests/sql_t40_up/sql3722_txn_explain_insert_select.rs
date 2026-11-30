@@ -11,9 +11,14 @@
 //! 誰も持たない世界と区別できないことを、計画・状態の絶対値で固定する。
 //! PostgreSQL 17 との実機照合は未実施（#3698）。
 
+use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
+use engine::interrupt::{checks_seen, install_fire_after_checks_counting_immediate};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
+use engine::recovery::required_op_id::OperationId;
+use engine::row_codec::Value;
+use engine::search_engine::{self, HnswScope};
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::{SessionTransaction, TransactionStatus};
@@ -881,4 +886,389 @@ fn explain_insert_select_shapes_the_body_rejects_are_rejected_with_the_same_mess
         "1,a;2,b"
     );
     tx_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
+}
+
+const TIMEOUT_MSG: &str = "canceling statement due to statement timeout";
+
+/// `EXPLAIN ANALYZE INSERT ... SELECT` 1 文を確認点の通過回数 N で 0 から全回数まで中断させる（#3737 の掃引と同じ形）。
+/// どの N でも `57014`・固定文言・Tx は `Failed`・`ROLLBACK TO` で復帰・行も監査も書かれない（部分適用なし）。
+/// 全回数ぶん通せば完了し、行・監査は絶対値どおり。COMMIT の後も同じ。`committed_ddl` が `Some` なら DDL を先に確定させた
+/// 世界、`tx_ddl` が `Some` なら同じ Tx に DDL を積む。
+fn sweep_analyze(
+    label: &str,
+    committed_ddl: Option<&str>,
+    tx_ddl: Option<&str>,
+    sql: &str,
+    want: [&str; 4],
+    min_total: u32,
+) {
+    let (core, _g) = trigger_world(label, committed_ddl);
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    if let Some(ddl) = tx_ddl {
+        tx_ok(&core, "alice", &mut s, &mut txn, ddl);
+    }
+    tx_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT sp");
+    // 較正: 中断なしで全回数を数える。
+    let guard = install_fire_after_checks_counting_immediate(u32::MAX);
+    let r = tx_as(&core, "alice", &mut s, &mut txn, sql);
+    let total = checks_seen();
+    drop(guard);
+    assert!(r.is_ok(), "{label}: calibration: {}", brief(&r));
+    assert!(total >= min_total, "{label}: {total} check points");
+    assert_eq!(state_tx(&core, &mut s, &mut txn), want.to_vec(), "{label}");
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(state_tx(&core, &mut s, &mut txn), EMPTY.to_vec(), "{label}");
+    for n in 0..total {
+        let guard = install_fire_after_checks_counting_immediate(n);
+        let r = tx_as(&core, "alice", &mut s, &mut txn, sql);
+        drop(guard);
+        let e = r
+            .as_ref()
+            .err()
+            .unwrap_or_else(|| panic!("{label} n={n}: completed: {}", brief(&r)));
+        assert_eq!(e.wire_code(), "57014", "{label} n={n}");
+        assert_eq!(e.to_string(), TIMEOUT_MSG, "{label} n={n}");
+        assert_eq!(txn.status(), TransactionStatus::Failed, "{label} n={n}");
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+        assert_eq!(
+            txn.status(),
+            TransactionStatus::InTransaction,
+            "{label} n={n}"
+        );
+        assert_eq!(
+            state_tx(&core, &mut s, &mut txn),
+            EMPTY.to_vec(),
+            "{label} n={n}: partial application"
+        );
+    }
+    // 境界: 全回数ぶん通せば完了する。
+    let guard = install_fire_after_checks_counting_immediate(total);
+    let r = tx_as(&core, "alice", &mut s, &mut txn, sql);
+    drop(guard);
+    assert!(r.is_ok(), "{label}: boundary: {}", brief(&r));
+    assert_eq!(state_tx(&core, &mut s, &mut txn), want.to_vec(), "{label}");
+    tx_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    assert_eq!(state_auto(&core), want.to_vec(), "{label}: after COMMIT");
+}
+
+/// ANALYZE の中断掃引: DDL 済みの Tx・`dropped` の Tx・DDL を確定させた世界のいずれでも、確認点のどの位置でも `57014` で、
+/// 部分適用なく `ROLLBACK TO` で復帰する。トリガ付きの表（行トリガの本体も中断できる）とトリガなしの表の両方。
+#[test]
+fn explain_analyze_insert_select_is_interruptible_at_every_check_point() {
+    const FIRED: [&str; 4] = ["1,a;2,b", "", "", "t_ai,INSERT,1;t_ai,INSERT,2"];
+    const PLAIN: [&str; 4] = ["", "1,a;2,b", "", ""];
+    const ALTER: &str = "ALTER TABLE u ADD COLUMN extra TEXT";
+    let into_t2 = "EXPLAIN ANALYZE INSERT INTO s.t2 (id, body) SELECT id, body FROM u";
+    sweep_analyze(
+        "sql3722-int-a",
+        None,
+        Some(ALTER),
+        ANALYZE_INTO_T,
+        FIRED,
+        10,
+    );
+    sweep_analyze(
+        "sql3722-int-b",
+        Some(ALTER),
+        None,
+        ANALYZE_INTO_T,
+        FIRED,
+        10,
+    );
+    sweep_analyze("sql3722-int-c", None, Some(ALTER), into_t2, PLAIN, 4);
+    sweep_analyze(
+        "sql3722-int-d",
+        None,
+        Some("DROP TABLE w"),
+        into_t2,
+        PLAIN,
+        4,
+    );
+    sweep_analyze(
+        "sql3722-int-e",
+        Some("DROP TABLE w"),
+        None,
+        into_t2,
+        PLAIN,
+        4,
+    );
+}
+
+/// 素の `EXPLAIN INSERT ... SELECT` は書き込まず走査もしないため確認点を 1 回も通らない（N = 0 でも中断しない）。
+/// 確認点が増えたらこのテストが落ちるので、ANALYZE と同じ掃引を足すこと。
+#[test]
+fn plain_explain_insert_select_passes_no_check_point() {
+    let (core, _g) = trigger_world("sql3722-int-plain", None);
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "ALTER TABLE u ADD COLUMN extra TEXT",
+    );
+    let guard = install_fire_after_checks_counting_immediate(0);
+    let r = plan_text(
+        &core,
+        &mut s,
+        &mut txn,
+        "EXPLAIN INSERT INTO s.t (id, body) SELECT id, body FROM u",
+    );
+    let seen = checks_seen();
+    drop(guard);
+    assert_eq!(r, Ok(strs(&PLAN_BASIC)));
+    assert_eq!(seen, 0);
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+}
+
+/// 越境: 他テナント（bob）だけが持つ SCHEMA・表を、alice が挿入先・内側のどちらで指しても、誰も持たない世界と
+/// SQLSTATE・文言が一致する（`3F000`。bob の存在は漏れない）。`EXPLAIN`・`EXPLAIN ANALYZE`・本体の 3 形、
+/// DDL 済みの Tx と DDL なしの Tx の両方。拒否の後に行・監査は残らない。
+#[test]
+fn objects_only_another_tenant_has_look_nonexistent_to_explain_insert_select() {
+    use crate::sql3737_txn_update_delete_triggers::ddl_session_for;
+    const MISSING: &str = "3F000: schema does not exist: bs";
+    let forms = [
+        "EXPLAIN INSERT INTO bs.x (id) SELECT id FROM u",
+        "EXPLAIN ANALYZE INSERT INTO bs.x (id) SELECT id FROM u",
+        "INSERT INTO bs.x (id) SELECT id FROM u",
+        "EXPLAIN INSERT INTO s.t2 (id) SELECT id FROM bs.x",
+        "EXPLAIN ANALYZE INSERT INTO s.t2 (id) SELECT id FROM bs.x",
+        "INSERT INTO s.t2 (id) SELECT id FROM bs.x",
+    ];
+    for (world, bob_has) in [("bob", true), ("nobody", false)] {
+        let (core, _g) = trigger_world(&format!("sql3722-x-{world}"), None);
+        if bob_has {
+            let mut bs = ddl_session_for("bob");
+            auto(&core, "bob", &mut bs, "CREATE SCHEMA bs");
+            auto(
+                &core,
+                "bob",
+                &mut bs,
+                "CREATE TABLE bs.x (id BIGINT PRIMARY KEY)",
+            );
+            // 非自明: bob 自身には見えている。
+            assert_eq!(probe_auto(&core, "bob", "SELECT id FROM bs.x"), "");
+        }
+        assert_eq!(
+            probe_auto(&core, "alice", "SELECT id FROM bs.x"),
+            format!("probe failed: {MISSING}"),
+            "{world}"
+        );
+        for ddl in [Some("ALTER TABLE u ADD COLUMN extra TEXT"), None] {
+            let mut s = ddl_session();
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            if let Some(ddl) = ddl {
+                tx_ok(&core, "alice", &mut s, &mut txn, ddl);
+            }
+            tx_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT sp");
+            for sql in forms {
+                assert_eq!(
+                    verdict(&core, &mut s, &mut txn, sql),
+                    MISSING,
+                    "{world} {ddl:?}: {sql}"
+                );
+                assert_eq!(txn.status(), TransactionStatus::Failed);
+                tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+                assert_eq!(state_tx(&core, &mut s, &mut txn), EMPTY.to_vec());
+            }
+            tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        }
+        assert_eq!(state_auto(&core), EMPTY.to_vec(), "{world}");
+    }
+}
+
+/// HNSW（`--hnsw-scope declared`）の opt-in core に `docs`（60 行）・索引宣言 3 つ・挿入先 `sink` を用意する。
+fn docs_core(label: &str, committed_ddl: Option<&str>) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    storage
+        .create_table(&TableSchema::new(
+            "docs",
+            vec![
+                ColumnDef::new("embedding", ColumnType::Vector(4), false),
+                ColumnDef::new("kind", ColumnType::Text, false),
+                ColumnDef::new("topic", ColumnType::Text, false),
+            ],
+        ))
+        .expect("create table");
+    let policy = ctx("alice");
+    for i in 0..60u64 {
+        let op_id = OperationId::parse(&format!("seed-docs-{i}")).expect("operation id");
+        engine::tenant::insert_typed_row(
+            &storage,
+            "docs",
+            &policy,
+            i,
+            Visibility::Public,
+            &[
+                // 近さの同順位が出ない配置（結果行の比較を決定的にする）。
+                Value::Vector(vec![
+                    1.0 + i as f32 * 0.001,
+                    (i % 17) as f32 * 0.37 + 0.1,
+                    ((i * 7) % 13) as f32 * 0.21 + 0.05,
+                    0.5,
+                ]),
+                Value::Text(if i % 2 == 0 { "a" } else { "b" }.to_string()),
+                Value::Text(if i % 3 == 0 { "x" } else { "y" }.to_string()),
+            ],
+            &op_id,
+        )
+        .expect("insert row");
+    }
+    let kind =
+        search_engine::hnsw_kind(engine::hnsw::HnswParams::default()).expect("valid hnsw params");
+    let core =
+        EngineCore::from_storage_with_engine(storage, kind).with_hnsw_scope(HnswScope::Declared);
+    let mut s = ddl_session();
+    for sql in [
+        "CREATE INDEX idx_kind ON docs (kind)",
+        "CREATE INDEX idx_topic ON docs (topic)",
+        "CREATE INDEX idx_vec ON docs USING hnsw (embedding)",
+        "CREATE TABLE sink (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+    ] {
+        auto(&core, "alice", &mut s, sql);
+    }
+    if let Some(ddl) = committed_ddl {
+        auto(&core, "alice", &mut s, ddl);
+    }
+    (core, guard)
+}
+
+/// 内側が検索・スカラー索引の形（HNSW 宣言・索引つきの `docs`）の `EXPLAIN INSERT ... SELECT`: DDL 済みの Tx の計画は、
+/// 同じ Tx の素の `EXPLAIN <内側>` と内側の行が一致し（`INSERT` の見出し 6 行の後ろに 5 桁字下げで並ぶ）、DDL を確定させた
+/// 世界の計画と索引の使用を示す 2 行（`ann_plan:`・`scalar_plan:`）以外が一致する。`Writer` の実行器は常に全走査のため、
+/// DDL 済みの Tx ではその 2 行が `plain_scan_engine`・`plain_scan` になる（#3550 から既存の表示。結果行は厳密側）。
+#[test]
+fn explain_insert_select_index_shapes_match_plain_explain_select_in_the_same_tx() {
+    const HEADER: [&str; 6] = [
+        "insert",
+        "insert_source: select",
+        "on_conflict: none",
+        "returning: none",
+        "operation_id: none",
+        "-> select",
+    ];
+    const ENGINE: [&str; 4] = [
+        "mode: recall",
+        "mode_source: default",
+        "engine: hnsw",
+        "hnsw_params: m=16,ef_construction=100,ef_search=64,resident=f32,sparse_visited_max=0,metric=cosine,iterative_scan=strict_order,max_scan_tuples=20000",
+    ];
+    let vec_order = "ORDER BY embedding <=> '[1,0.5,0.2,0.5]' LIMIT 5";
+    // (内側, 確定済みの世界の ann_plan, 確定済みの世界の scalar_plan)
+    let shapes = [
+        (
+            format!("SELECT id FROM docs {vec_order}"),
+            "hnsw_full_visible index=idx_vec",
+            "plain_scan",
+        ),
+        (
+            format!("SELECT id FROM docs WHERE kind = 'a' {vec_order}"),
+            "hnsw_subset index=idx_vec",
+            "index_equality index=idx_kind",
+        ),
+        (
+            format!("SELECT id FROM docs WHERE kind = 'a' AND topic = 'x' {vec_order}"),
+            "hnsw_subset index=idx_vec",
+            "index_conjunction index=idx_kind,idx_topic",
+        ),
+    ];
+    let (core, _g) = docs_core("sql3722-docs-ddl", None);
+    let (oracle, _og) = docs_core(
+        "sql3722-docs-oracle",
+        Some("CREATE TABLE w2 (id BIGINT PRIMARY KEY)"),
+    );
+    let mut s = ddl_session();
+    let mut os = ddl_session();
+    for (inner, oracle_ann, oracle_scalar) in &shapes {
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        tx_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            "CREATE TABLE w2 (id BIGINT PRIMARY KEY)",
+        );
+        let ins = plan_text(
+            &core,
+            &mut s,
+            &mut txn,
+            &format!("EXPLAIN INSERT INTO sink (id) {inner}"),
+        )
+        .expect("ddl tx insert");
+        let sel = plan_text(&core, &mut s, &mut txn, &format!("EXPLAIN {inner}")).expect("select");
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        let mut otxn = oracle.new_session_transaction();
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
+        let oins = plan_text(
+            &oracle,
+            &mut os,
+            &mut otxn,
+            &format!("EXPLAIN INSERT INTO sink (id) {inner}"),
+        )
+        .expect("oracle insert");
+        let osel = plan_text(&oracle, &mut os, &mut otxn, &format!("EXPLAIN {inner}"))
+            .expect("oracle select");
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
+        // 絶対値: 見出し 6 行 + エンジン 4 行 + 索引の使用 2 行（DDL 済みの Tx は全走査の表示）。
+        let mut want = strs(&HEADER);
+        want.extend(ENGINE.iter().map(|l| format!("     {l}")));
+        want.push("     ann_plan: plain_scan_engine".to_string());
+        want.push("     scalar_plan: plain_scan".to_string());
+        assert_eq!(ins, want, "{inner}");
+        // 確定済みの世界は索引の使用を表示する（この表示の差だけが DDL 済みの Tx との違い）。
+        let mut want_o = strs(&HEADER);
+        want_o.extend(ENGINE.iter().map(|l| format!("     {l}")));
+        want_o.push(format!("     ann_plan: {oracle_ann}"));
+        want_o.push(format!("     scalar_plan: {oracle_scalar}"));
+        assert_eq!(oins, want_o, "{inner}");
+        // 同じ Tx の素の EXPLAIN SELECT の行は、INSERT の計画の内側の行（5 桁の字下げを除く）と一致する。
+        let inner_lines = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .skip(HEADER.len())
+                .map(|l| l.strip_prefix("     ").unwrap_or(l).to_string())
+                .collect()
+        };
+        assert_eq!(inner_lines(&ins), sel, "{inner}: same-Tx EXPLAIN SELECT");
+        assert_eq!(inner_lines(&oins), osel, "{inner}: oracle EXPLAIN SELECT");
+    }
+    // スカラー索引つきの絞り込み（ベクトル順序なし）は両方の世界で全走査の表示・内側が素の EXPLAIN SELECT と一致する。
+    let plain_inner = "SELECT id FROM docs WHERE kind = 'a'";
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE TABLE w2 (id BIGINT PRIMARY KEY)",
+    );
+    assert_eq!(
+        plan_text(
+            &core,
+            &mut s,
+            &mut txn,
+            &format!("EXPLAIN INSERT INTO sink (id) {plain_inner}")
+        ),
+        Ok(strs(&[
+            "insert",
+            "insert_source: select",
+            "on_conflict: none",
+            "returning: none",
+            "operation_id: none",
+            "-> select",
+            "     scalar_plan: plain_scan",
+            "     access_path: full_scan",
+        ]))
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
