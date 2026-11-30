@@ -843,7 +843,7 @@ fn file_form_insert_after_ddl_changes_nothing_for_other_tenants() {
 }
 
 #[test]
-// tracked: #3533
+// tracked: #3533, #3695
 fn insert_select_with_unwired_inner_forms_after_ddl_is_rejected_with_0a000() {
     // 内側が write txn に結線していない形（`USING PLAN`・matview・ビュー展開）は
     // 固定文言の 0A000 のまま（Tx は Failed。何も書かれない）。

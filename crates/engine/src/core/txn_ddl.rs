@@ -127,7 +127,8 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// 判定も通る形だけ受理する（Issue #3722。2 つの積なので本体より広がらない。許可する形を広げるのは #3695）。
 ///
 /// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
-/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3694）。
+/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed）。`USING PLAN` を伴う `EXPLAIN ANALYZE` は
+/// DDL の有無によらず構文の段で `0A000` になる（`explain-search-engine-exposure.md` の #2054 節）ため、この腕は多重防御。
 /// `dropped` の Tx も同じ `Writer` 経路で受理する（Issue #3721。消えた表・ビューは解析段の重ね見と write txn の読み取りで
 /// `42P01` になる。`EXPLAIN ANALYZE` の内側の DML は実行経路が許可リスト・トリガ判定を再適用する）。
 /// `EXPLAIN`（ANALYZE なし）は計画と世代照合だけで完結するため `USING PLAN` を伴う形も受理する。
@@ -241,7 +242,8 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
 /// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り・`EXPLAIN` 系
-/// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
+/// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）。最上位の `USING PLAN` を伴う `SELECT` は Issue #3743 で受理する
+/// （`INSERT ... SELECT` の内側は #3695 まで拒否）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する。
 /// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
@@ -346,7 +348,7 @@ pub(super) fn check_post_ddl_statement(
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
         // 形（下の `post_ddl_read_allowed`）に限る。再帰 CTE・評価後射影形ビュー・集合返却関数・matview・
-        // ルーチン呼び出し・`USING PLAN` は `0A000` のまま（受け皿は #3533）。`removed` の Tx は #3533 まで `0A000`、
+        // ルーチン呼び出し・内側の `USING PLAN` は `0A000` のまま（受け皿は #3533・#3695）。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
         ParsedSql::InsertSelect(v) => {
             !removed && !schema_changed && post_ddl_read_allowed(session, &v.query)
@@ -389,7 +391,7 @@ pub(super) fn check_post_ddl_statement(
             | Statement::ShowHnswEfSearch
             | Statement::SetHnswScanSetting { .. }
             | Statement::ShowHnswScanSetting(_) => true,
-            read if post_ddl_read_allowed(session, read) => !removed && !schema_changed,
+            read if post_ddl_top_level_read_allowed(session, read) => !removed && !schema_changed,
             _ => false,
         },
         _ => false,
@@ -448,6 +450,17 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
         | Statement::SetOperation(_) => true,
         Statement::ConstSelect(v) => !crate::sql::const_select::calls_routine(v, session.udfs()),
         _ => false,
+    }
+}
+
+/// 最上位の読み取り文用の判定（Issue #3743）。[`post_ddl_read_allowed`] に加え、`USING PLAN` を伴う `SELECT` も
+/// 受理する（実行本体 `run_using_plan_select` が表スキーマ・世代の照合・辞書・行を同じ Tx の write txn から読むため。
+/// 設計記録 explicit-transaction.md の V5）。`INSERT ... SELECT` の内側の `USING PLAN` は結線していないため
+/// 旧判定のまま拒否する（受け皿は #3695）。
+fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Select(v) if v.using_plan().is_some() => true,
+        other => post_ddl_read_allowed(session, other),
     }
 }
 

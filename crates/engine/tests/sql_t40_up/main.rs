@@ -65,6 +65,7 @@ mod sql3741_txn_auto_name_scenarios;
 mod sql3742_common;
 mod sql3742_txn_restart_boundaries;
 mod sql3742_txn_restart_numbering_entries;
+mod sql3743_txn_using_plan;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;
