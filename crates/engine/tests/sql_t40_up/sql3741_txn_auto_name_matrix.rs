@@ -18,7 +18,7 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(super) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
     (
@@ -27,7 +27,7 @@ fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     )
 }
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(super) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
@@ -36,14 +36,14 @@ fn ctx(tenant: &str) -> PolicyContext {
 
 /// 1 文の応答の要約。成功は結果・件数、失敗は `wire_code` と `client_message`（文言まで比較する）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Resp {
+pub(super) enum Resp {
     Rows(String),
     Affected(u64),
     Done(String),
     Err(&'static str, String),
 }
 
-fn summarize(r: Result<SqlOutcome, SqlSurfaceError>) -> Resp {
+pub(super) fn summarize(r: Result<SqlOutcome, SqlSurfaceError>) -> Resp {
     match r {
         Ok(SqlOutcome::Query(q)) => Resp::Rows(format!(
             "{:?}",
@@ -62,7 +62,7 @@ fn summarize(r: Result<SqlOutcome, SqlSurfaceError>) -> Resp {
 
 /// セッションの主体の種類。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(super) enum Kind {
     /// 未束縛の運用者（DDL 権限つき・ACL を検査しない）。
     Operator,
     /// 運用者権限つきの束縛ロール（所有者相当。ACL を飛ばす）。
@@ -75,44 +75,44 @@ enum Kind {
 
 /// Tx を張るセッションの主体。`role` が `Some` なら現在ロールを束縛する（ACL の検査が有効になる）。
 #[derive(Clone, Copy)]
-struct Who {
-    tenant: &'static str,
-    role: Option<u64>,
-    kind: Kind,
+pub(super) struct Who {
+    pub(super) tenant: &'static str,
+    pub(super) role: Option<u64>,
+    pub(super) kind: Kind,
 }
 
-const OPERATOR: Who = Who {
+pub(super) const OPERATOR: Who = Who {
     tenant: "alice",
     role: None,
     kind: Kind::Operator,
 };
 /// 運用者権限つきの束縛ロール `own`（ID 1）。
-const OWN: Who = Who {
+pub(super) const OWN: Who = Who {
     tenant: "alice",
     role: Some(1),
     kind: Kind::BoundDdl,
 };
 /// 初期ロールの全権限（ロール ID 1。DDL 権限なし）。
-const BOOT: Who = Who {
+pub(super) const BOOT: Who = Who {
     tenant: "alice",
     role: Some(1),
     kind: Kind::Bootstrap,
 };
 /// ACL の対象のロール `r`（ID 2。GRANT 済み）。
-const ACL: Who = Who {
+pub(super) const ACL: Who = Who {
     tenant: "alice",
     role: Some(2),
     kind: Kind::AclSubject,
 };
 /// ACL の対象のロール `r3`（ID 3。GRANT なし）。
-const ACL3: Who = Who {
+pub(super) const ACL3: Who = Who {
     tenant: "alice",
     role: Some(3),
     kind: Kind::AclSubject,
 };
-const ALL_WHO: [Who; 5] = [OPERATOR, OWN, BOOT, ACL, ACL3];
+pub(super) const ALL_WHO: [Who; 5] = [OPERATOR, OWN, BOOT, ACL, ACL3];
 
-fn session_of(who: Who) -> SessionState {
+pub(super) fn session_of(who: Who) -> SessionState {
     let mut s = SessionState::default();
     if matches!(who.kind, Kind::Operator | Kind::BoundDdl) {
         s.allow_ddl();
@@ -128,13 +128,13 @@ fn session_of(who: Who) -> SessionState {
 }
 
 /// 自動コミットで 1 文（準備用。失敗は panic）。
-fn auto_as(core: &EngineCore, who: Who, sql: &str) {
+pub(super) fn auto_as(core: &EngineCore, who: Who, sql: &str) {
     core.execute_sql_in_session(&ctx(who.tenant), &mut session_of(who), sql)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
 
 /// 自動コミットで 1 文（応答を要約して返す）。
-fn auto_resp(core: &EngineCore, who: Who, sql: &str) -> Resp {
+pub(super) fn auto_resp(core: &EngineCore, who: Who, sql: &str) -> Resp {
     summarize(core.execute_sql_in_session(&ctx(who.tenant), &mut session_of(who), sql))
 }
 
@@ -142,16 +142,16 @@ fn auto_resp(core: &EngineCore, who: Who, sql: &str) -> Resp {
 /// `sess_pre` は BEGIN の前に同じセッションで自動コミット実行する（セッション内の関数の定義用）。
 /// `ext` が `Some(parse_before)` なら `sql` を拡張クエリの経路（Parse → Bind → Describe → Execute）で流す。
 /// `parse_before` が真なら `pre` の前に Parse する（DDL 前に Parse した文）。
-struct Obs<'a> {
-    who: Who,
-    sess_pre: &'a [&'a str],
-    pre: &'a [&'a str],
-    sql: &'a str,
-    follow: Option<&'a str>,
-    ext: Option<bool>,
+pub(super) struct Obs<'a> {
+    pub(super) who: Who,
+    pub(super) sess_pre: &'a [&'a str],
+    pub(super) pre: &'a [&'a str],
+    pub(super) sql: &'a str,
+    pub(super) follow: Option<&'a str>,
+    pub(super) ext: Option<bool>,
 }
 
-fn obs<'a>(who: Who, pre: &'a [&'a str], sql: &'a str) -> Obs<'a> {
+pub(super) fn obs<'a>(who: Who, pre: &'a [&'a str], sql: &'a str) -> Obs<'a> {
     Obs {
         who,
         sess_pre: &[],
@@ -162,7 +162,7 @@ fn obs<'a>(who: Who, pre: &'a [&'a str], sql: &'a str) -> Obs<'a> {
     }
 }
 
-fn run_obs(core: &EngineCore, o: &Obs<'_>) -> (Resp, Option<Resp>) {
+pub(super) fn run_obs(core: &EngineCore, o: &Obs<'_>) -> (Resp, Option<Resp>) {
     let mut session = session_of(o.who);
     for p in o.sess_pre {
         core.execute_sql_in_session(&ctx(o.who.tenant), &mut session, p)
@@ -213,7 +213,7 @@ fn run_obs(core: &EngineCore, o: &Obs<'_>) -> (Resp, Option<Resp>) {
     (first, second)
 }
 
-fn world(label: &str, setup: &[&str], auto: &[&str]) -> (EngineCore, CleanupGuard) {
+pub(super) fn world(label: &str, setup: &[&str], auto: &[&str]) -> (EngineCore, CleanupGuard) {
     let (core, g) = new_core(label);
     for sql in ["CREATE ROLE own", "CREATE ROLE r", "CREATE ROLE r3"] {
         auto_as(&core, OPERATOR, sql);
@@ -225,7 +225,7 @@ fn world(label: &str, setup: &[&str], auto: &[&str]) -> (EngineCore, CleanupGuar
 }
 
 /// 消す前に確定しておく状態（`GRANT USAGE ON SEQUENCE` と採番値 100 は、取り直した SEQUENCE に効いてはならない旧い権限・値）。
-const SEQ_SETUP: &[&str] = &[
+pub(super) const SEQ_SETUP: &[&str] = &[
     "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT, n SERIAL)",
     "GRANT USAGE ON SEQUENCE t_n_seq TO r",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON t TO r",
@@ -234,7 +234,7 @@ const SEQ_SETUP: &[&str] = &[
     "SELECT setval('t_n_seq', 100)",
 ];
 
-const RETAKE: &[&str] = &[
+pub(super) const RETAKE: &[&str] = &[
     "ALTER TABLE t DROP COLUMN n",
     "ALTER TABLE t ADD COLUMN n SERIAL",
 ];
@@ -282,7 +282,7 @@ const AFTER_DDL: &str = "E0A000:not supported inside an explicit transaction: th
 /// `DROP COLUMN n` → `ADD COLUMN n SERIAL`（同名の `t_n_seq` を取り直す）の後の 4 文の応答の絶対値。
 /// 返すのは（基準世界 = 同じ DDL を自動コミットで先に確定、DDL を積んだ Tx）の各 4 文。基準で通る文を Tx が拒否する
 /// のは fail-closed 側の差（Tx は取り直した表・SEQUENCE への古い ACL・値を引かない）。Tx が基準より広く通る文は無い。
-fn expected(kind: Kind, ext: bool, role: Option<u64>) -> ([&'static str; 4], [&'static str; 4]) {
+fn expected(kind: Kind, ext: bool) -> ([&'static str; 4], [&'static str; 4]) {
     let full = [S_ID, S_INS, S_NEXTVAL, S_SETVAL];
     match (kind, ext) {
         (Kind::Operator | Kind::BoundDdl, false) => (full, full),
@@ -292,20 +292,18 @@ fn expected(kind: Kind, ext: bool, role: Option<u64>) -> ([&'static str; 4], [&'
         // 初期ロールの全権限は基準では所有者相当。Tx では取り直した表の ACL を確定済みカタログから引かず拒否。
         (Kind::Bootstrap, _) => (full, [DENIED; 4]),
         // ACL の対象: 旧 GRANT USAGE は取り直した SEQUENCE に効かない（基準でも 42501）。表の ACL は Tx では引かず拒否。
-        (Kind::AclSubject, _) => {
-            let _ = role;
-            ([S_ID, S_INS, DENIED, DENIED], [DENIED; 4])
-        }
+        (Kind::AclSubject, _) => ([S_ID, S_INS, DENIED, DENIED], [DENIED; 4]),
     }
 }
 
 /// 束縛ロール 4 主体（未束縛の運用者・運用者権限つき・初期ロール・ACL の対象 2 種）× 簡易・拡張 × 4 文を、
 /// 基準世界と DDL を積んだ Tx で絶対値と照合する。旧い GRANT・旧い採番値（100）が取り直した SEQUENCE に効かない。
 #[test]
+// tracked: #3696
 fn drop_column_then_add_serial_matches_the_autocommit_world() {
     for who in ALL_WHO {
         for ext in [None, Some(false)] {
-            let (eb, et) = expected(who.kind, ext.is_some(), who.role);
+            let (eb, et) = expected(who.kind, ext.is_some());
             for (i, q) in CELL_STMTS.iter().enumerate() {
                 assert_eq!(
                     cell(who, ext, false, q),

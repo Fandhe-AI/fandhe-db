@@ -42,6 +42,7 @@ mod sql3720_txn_after_drop_view;
 mod sql3721_txn_explain_after_drop;
 mod sql3741_txn_auto_name_matrix;
 mod sql3741_txn_auto_name_reuse;
+mod sql3741_txn_auto_name_scenarios;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

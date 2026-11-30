@@ -2261,3 +2261,14 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 #### DROP COLUMN の実測
 
 `DROP COLUMN` は `dropped` を立てず、SERIAL・BIGSERIAL・IDENTITY（ALWAYS・BY DEFAULT）の取り直しは受理のまま。受理のまま古い権限・値・定義が通る形は見つからなかった（上の表）。`DROP COLUMN` で消えた索引の名前を `CREATE INDEX` が取り直す形は基準世界と一致。消えた索引の名前を VIEW が取り直す形だけ、Tx 側が `42P01`（基準は行を返す）で厳格側。依存のあるビュー・制約・UNIQUE 付きの `DROP COLUMN` は `2BP01` で消せない。
+
+- 破損を読み飛ばさない理由: 判定入口の SEQUENCE 走査は、無関係な 1 件の定義が破損していても内部エラー（固定文言）で失敗する。破損を読み飛ばすと所有者が分からない SEQUENCE の取り直しの判定が欠落し、厳格側へ倒せなくなる（fail-open）ため、カタログ破損時の fail-closed として受け入れる。
+
+#### 場面別テスト（`sql3741_txn_auto_name_scenarios.rs`）と固定していない範囲
+
+- 越境: alice の取り直し（`DROP VIEW` → SERIAL の表、`DROP COLUMN` → `ADD COLUMN` の SERIAL）の後の応答は、bob・carol（同じキーの行・SCHEMA の同名表）の有無で `to_string()` まで同じ。他テナントの SCHEMA を指す文は誰も持たない世界と同じ `3F000`。COMMIT した alice の UPDATE・DELETE は bob・carol の行に及ばず、未コミットの DDL・新しい表は別セッションから見えない。private・public の行の別は、可視性の列を SQL から設定できないため固定していない（行の値と SCHEMA の表の分離だけを固定）。
+- 巻き戻し: 取り直しの前の SAVEPOINT への `ROLLBACK TO` で旧い名前・SEQUENCE（採番の続き）が戻り、COMMIT の後の autocommit も何もしなかった世界と一致する。戻した後の積み直しは再び `0A000`。ROLLBACK の後の別接続の書き込み・読み取りは Tx を流さなかった世界と一致する。
+- 入口: 厳格側では拡張クエリの Execute・`COPY FROM`・`COPY TO`・`EXPLAIN` が固定文言の `0A000`、Describe だけは受理。暗黙 Tx は取り直しの後の参照で全体が巻き戻り、取り直しだけなら確定する。
+- 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。
+- 読み取り失敗の故障注入: 外から `Err` を起こせる既存の注入点が無い（SEQUENCE の定義表の破損は表を直接書く単体テストでしか作れない）ため、新設していない。超過は単体テスト、中断は掃引で固定した。
+- 束縛ロールの over-rejection（初期ロール・ACL の対象で、基準世界が受理する文を DDL 済みの Tx が `42501`・`0A000` にする差）は `sql3741_txn_auto_name_matrix.rs` で現状を固定し、`tracked: #3696`（束縛ロールのセッションの Tx 内の権限判定を write txn 対応に揃える受入基準）を付けた。
