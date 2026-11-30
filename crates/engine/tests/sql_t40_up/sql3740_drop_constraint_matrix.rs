@@ -365,7 +365,7 @@ pub(crate) fn play(label: &str, sc: &Script, in_tx: bool) -> Run {
                     Ok(_) => Ok(format!("bind {name}")),
                     Err(e) => Err(format!("{}: {e}", e.wire_code())),
                 });
-                portals.push((name, r.map_err(|e| e.to_string())));
+                portals.push((name, r.map_err(|e| format!("{}: {e}", e.wire_code()))));
             }
             Step::CopyIn(sql, data) => {
                 steps.push(copy_in(&core, "alice", &mut session, &mut txn, sql, data))
@@ -379,7 +379,7 @@ pub(crate) fn play(label: &str, sc: &Script, in_tx: bool) -> Run {
                     .expect("portal");
                 match &p.1 {
                     Ok(p) => steps.push(render(execute(&core, "alice", &mut session, &mut txn, p))),
-                    Err(e) => steps.push(Err(format!("unbound: {e}"))),
+                    Err(e) => steps.push(Err(e.clone())),
                 }
             }
         }
@@ -1724,4 +1724,73 @@ fn re_added_constraint_with_the_same_name_governs_later_statements() {
         .map(|(n, d, steps, want)| (n.to_string(), Script::new(d, steps), Some(want)))
         .collect();
     collect_mismatches("sql3740-readd", &cases);
+}
+
+/// 制約の名前を書き込み先に指した文（`reclassify_dropped_index_name` と同じ系統の名前引き）。制約の名前は関係名でも
+/// 索引名でもないため、DROP の前（`control`）も後も `42P01` で、DROP を積んだ世界は DROP を先に確定させた世界と一致する
+/// （`CREATE INDEX` の索引名のような `42809` の補正は要らない。この表は DROP の寄与ではなく、名前引きが無いことの固定）。
+#[test]
+fn writes_to_a_dropped_constraint_index_name_match_oracle() {
+    run_cases(
+        "sql3740-idxname",
+        &[
+            c(
+                "insert into unique name",
+                D_CODE,
+                "INSERT INTO t_code (id) VALUES (1)",
+                "42P01",
+                &[],
+            ),
+            c(
+                "update unique name",
+                D_CODE,
+                "UPDATE t_code SET id = 1",
+                "42P01",
+                &[],
+            ),
+            c(
+                "delete unique name",
+                D_CODE,
+                "DELETE FROM t_code",
+                "42P01",
+                &[],
+            ),
+            c(
+                "truncate unique name",
+                D_CODE,
+                "TRUNCATE t_code",
+                "42P01",
+                &[],
+            ),
+            c(
+                "insert into pk name",
+                D_PK,
+                "INSERT INTO t_pkey (id) VALUES (1)",
+                "42P01",
+                &[],
+            ),
+            c("delete pk name", D_PK, "DELETE FROM t_pkey", "42P01", &[]),
+            c(
+                "control: insert into unique name",
+                D_NONE,
+                "INSERT INTO t_code (id) VALUES (1)",
+                "42P01",
+                &[],
+            ),
+            c(
+                "control: delete pk name",
+                D_NONE,
+                "DELETE FROM t_pkey",
+                "42P01",
+                &[],
+            ),
+            c(
+                "select dropped check name",
+                D_CK,
+                "SELECT id FROM t_ck",
+                "42P01",
+                &[],
+            ),
+        ],
+    );
 }
