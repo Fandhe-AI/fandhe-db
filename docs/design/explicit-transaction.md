@@ -2133,7 +2133,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   （`parse_sql_prepared_for_tenant_in_session`。Describe・`refresh_prepared_in_txn`・Bind の再 Parse はこの Parse の結果か、DROP の前に成功した文の再 Parse）。
   当初は簡易クエリの入口だけに入れていたため、拡張クエリの Parse は `42809` のままだった（codex の指摘）。`EXPLAIN` なしの DML も同じ応答になる。
 - **残す拒否**: DROP の後の `COPY`・`EXPLAIN (VERBOSE)`・`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`・具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN`・
-  `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
+  `USING PLAN` を伴う `SELECT` 本体は #3694、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
 - **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、
   `sql3550`・`sql3551` の拒否固定テストを受理へ更新。
 - **追加テスト（監査後）**: `sql3721` に、`EXPLAIN ANALYZE` の `UPDATE`／`DELETE`／`INSERT`（トリガの無い表の実行・行数・ROLLBACK・COMMIT 後の中身をオラクルと一致、
@@ -2490,3 +2490,26 @@ Issue #3738（親 #3692。SQL-80・TABLE-45 のポインタ）。DDL を積ん�
 - `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713、実機照合は #3698。
 - 束縛ロール: 運用者権限のない束縛ロール（ACL の対象）は DDL の段で `42501` になり DDL 済みの Tx に到達しない（#3737 の実測表と同じ。TRUNCATE の経路で新たに到達する形は無い）。拡張クエリの運用者権限つきの束縛ロールは #3696・#3724。TRUNCATE 専用の束縛ロール表は本 Issue では未測定（後続で #3724 の範囲へ含めるかの判断が要る）。
 - COPY は TRUNCATE に該当しない。
+
+## #3722 の実装記録（DDL 済みの Tx の `EXPLAIN INSERT ... SELECT`。SQL-80・SQL-75 のポインタ。親 #3694）
+
+- **原則**: `INSERT ... SELECT` 本体が DDL 後に受理される（#3548）ので、`EXPLAIN INSERT ... SELECT`・`EXPLAIN ANALYZE INSERT ... SELECT`・`EXPLAIN (FORMAT JSON)` も受理する。
+- **入口の判定**（`txn_ddl.rs` の `explain_allowed_after_ddl`）: 「内側が本体と同じ判定（`post_ddl_read_allowed`）を通る」かつ「`EXPLAIN SELECT` 側の判定（`explain_target_allowed`）を通る」の積。本体より受理範囲が広がらない。許可する形を広げるのは #3695。
+- **読み取り源の切り替え**（`insert_explain_exec.rs` の `insert_select_explain_node`）: `schema_txn` が `Some` のとき、次の 3 か所を共有 write txn から読む。`None`（DDL を積んでいない経路）は従来のまま。
+  - 束縛: `bind_insert_select` に writer を渡す（本体と同じ読み取り源・判定順。`wire_code` が本体と一致する）。
+  - `ON CONFLICT` の形: `dml_table_schema(WriteTarget::InTxn)` でスキーマを得る。
+  - 内側の計画: `execute_explain_in_writer`（世代を鍵にするキャッシュに載せない）。暗黙 `LIMIT` の上限は従来どおり `ExplainLimitsScope` で張る。
+  - 多重防御として置いていた拒否の腕は、writer への切り替えに置き換えて外した。
+- **ANALYZE**: 実行段の `InsertSelect` が `check_post_ddl_statement`・`check_post_ddl_triggers` を再び通るため、書き込みの前にトリガ判定が再適用される（#3692 の拒否は維持）。
+- **「一致」の定義**: DDL を autocommit で確定させた別 DB の Tx の出力・`wire_code` と一致すること。所要時間の行は除く。
+- **残る拒否**: 内側が許可外の形（`USING PLAN`・ルーチン呼び出し・再帰 CTE 等）は `0A000`（#3695）、`removed` の Tx は #3693、`schema_changed`・guarded は #3533。
+- **テスト**: `tests/sql_t40_up/sql3722_txn_explain_insert_select.rs`（差分表・同じ Tx のオブジェクトの解決と本体との一致・拒否・`42P01`・ANALYZE の COMMIT／ROLLBACK・`ROLLBACK TO`・キャッシュに残らないこと・3 テナント）。`sql3550` の拒否固定を受理へ更新し、`sql3551` の簡易／拡張の一致表に点を追加した。
+- **テストの補強**（同じファイルへ追記。期待値は計画の全行・行の内容・SQLSTATE・文言の絶対値）:
+  - ANALYZE のトリガ判定の再適用: `dropped` の Tx は INSERT のトリガを持つ表（`ON CONFLICT DO UPDATE` では UPDATE のトリガだけの表も）で、本体と同じ `0A000`・文言になり、行も監査も残らない（`ROLLBACK TO` で復帰）。トリガなしの表・UPDATE のトリガだけの表への `DO NOTHING` は受理される（対照）。`dropped` でない DDL 済みの Tx は受理されて発火し、計画・行・監査が DDL を確定させた世界と一致する。素の `EXPLAIN` は行もトリガの副作用も残さない。
+  - 本体が拒否する形（ルーチン呼び出し・評価後射影形ビュー・集合返却関数・再帰 CTE）は、`EXPLAIN`・`EXPLAIN ANALYZE`・本体が同じ SQLSTATE・文言で拒否される（`dropped` の Tx も同じ）。集合返却関数・再帰 CTE は構文の段の拒否で DDL の有無に依らない。ルーチン・ビューは DDL を確定させた世界では素の `EXPLAIN` が受理（ルーチン）・`42601`（ビュー）で本体と食い違うため、対照として固定した。
+  - 中断: `EXPLAIN ANALYZE INSERT ... SELECT` を確認点の通過回数 0〜全回数で掃引する（#3737 と同じ形。DDL 済みの Tx・`dropped` の Tx・DDL を確定させた世界、トリガ付きの表とトリガなしの表）。素の `EXPLAIN` は確認点を 1 回も通らないため掃引は置けず、通らないことを固定した。
+  - 越境: 他テナントだけが持つ SCHEMA・表を挿入先・内側で指しても、誰も持たない世界と `3F000` が文言まで一致する。
+  - 内側が HNSW・スカラー索引の形: 同じ Tx の素の `EXPLAIN SELECT` と内側の行が一致し、確定済みの世界とは索引の使用を示す 2 行だけが違う（`Writer` の実行器は全走査のため。#3550 から既存）。差分表に集計（`GROUP BY`）の形を足した。
+  - 既存テストの受理確認（`ROLLBACK TO`・キャッシュ・COMMIT 後・`sql3550`）は、計画の全行と書かれた行の内容へ強めた。
+- **固定していない形**: 別テナントが作った public の表は定義が共有のため、alice からも見える（既存の設計。越境の固定は SCHEMA の表で行った）。素の `EXPLAIN INSERT ... SELECT` の確認点の掃引は、確認点が無いため置いていない。
+- **未実施**: PostgreSQL 17 実機照合（#3698）。
