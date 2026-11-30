@@ -1235,6 +1235,146 @@ mod stride_sites {
             assert!(got.contains("ddl_final"), "{sql}: {got:?}");
         }
     }
+
+    /// Issue #3741: `dropped` の Tx の `CREATE TABLE` は、採番列（SERIAL・IDENTITY）が無ければ取り直し判定の SEQUENCE 走査
+    /// （確認点 `owned_sequence_names_scan`）に入らない（無関係な SEQUENCE 定義の破損・中断の影響を受けない）。採番列があれば
+    /// 従来どおり走査の確認点が発火する（陽性対照）。確認回数 0..N を 1 つずつ発火させ、最初に発火した確認点の名前を集める。
+    #[test]
+    fn create_table_without_sequence_columns_skips_the_reuse_scan() {
+        let (core, _g) = setup("sql3741-skip");
+        let mut session = operator();
+        let mut fired = |pre: &str, sql: &str| -> BTreeSet<&'static str> {
+            let mut names = BTreeSet::new();
+            for n in 0..5000u32 {
+                let mut txn = core.new_session_transaction();
+                for q in ["BEGIN", pre] {
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, q)
+                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                }
+                let _ = take_site_log();
+                let g = install_fire_at_nth_check(n);
+                let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+                drop(g);
+                let log = take_site_log();
+                let completed = match r {
+                    Ok(_) => true,
+                    Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                        if let Some(rec) = log.iter().find(|rec| rec.3) {
+                            names.insert(rec.0);
+                        }
+                        false
+                    }
+                    Err(e) => panic!("{sql}: n={n}: {e:?}"),
+                };
+                core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                    .expect("rollback");
+                if completed {
+                    return names;
+                }
+            }
+            panic!("{sql}: never completed");
+        };
+        core.execute_sql_in_session(
+            &ctx(),
+            &mut operator(),
+            "CREATE VIEW zv AS SELECT id FROM t",
+        )
+        .expect("view");
+        let plain = fired(
+            "DROP VIEW zv",
+            "CREATE TABLE zn (id BIGINT PRIMARY KEY, b TEXT)",
+        );
+        let serial = fired("DROP VIEW zv", "CREATE TABLE zs (n SERIAL PRIMARY KEY)");
+        let identity = fired(
+            "DROP VIEW zv",
+            "CREATE TABLE zi (n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+        );
+        assert!(!plain.contains("owned_sequence_names_scan"), "{plain:?}");
+        assert!(serial.contains("owned_sequence_names_scan"), "{serial:?}");
+        assert!(
+            identity.contains("owned_sequence_names_scan"),
+            "{identity:?}"
+        );
+    }
+
+    /// Issue #3741: `DROP VIEW` を積んだ Tx で、SERIAL の暗黙 SEQUENCE の名前の取り直し判定を含む `CREATE TABLE`・
+    /// `ADD COLUMN` を、確認回数 0..N で 1 つずつ中断する。どの中断も固定の 57014（`QueryCanceled`）で返り（内部エラー
+    /// `XX000` に潰れない）、Tx は `Failed`、取り直しの判定の走査（`owned_sequence_names_scan`）の確認点も発火する。
+    /// 中断した文の SAVEPOINT へ `ROLLBACK TO` すると Tx が復帰し、部分適用（作った表・列・SEQUENCE）が残らない。
+    #[test]
+    fn auto_name_reuse_check_is_interruptible_and_leaves_nothing() {
+        let (core, _g) = setup("sql3741-sweep");
+        let run = |sql: &str| {
+            core.execute_sql_in_session(&ctx(), &mut operator(), sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run("CREATE VIEW zq_n_seq AS SELECT id FROM t");
+        run("CREATE TABLE za (id BIGINT PRIMARY KEY)");
+        run("CREATE VIEW za_n_seq AS SELECT id FROM t");
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "DROP VIEW zq_n_seq",
+                "CREATE TABLE zq (n SERIAL PRIMARY KEY)",
+                "SELECT id FROM zq",
+            ),
+            (
+                "DROP VIEW za_n_seq",
+                "ALTER TABLE za ADD COLUMN n SERIAL",
+                "SELECT n FROM za",
+            ),
+        ];
+        let mut session = operator();
+        let mut fired_names = BTreeSet::new();
+        for (pre, sql, probe) in cases {
+            let mut completed = false;
+            for n in 0..5000u32 {
+                let mut txn = core.new_session_transaction();
+                for q in ["BEGIN", pre, "SAVEPOINT sp"] {
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, q)
+                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                }
+                let _ = take_site_log();
+                let g = install_fire_at_nth_check(n);
+                let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+                drop(g);
+                let log = take_site_log();
+                match r {
+                    Ok(_) => completed = true,
+                    Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                        assert_eq!(txn.status(), TransactionStatus::Failed, "{sql} n={n}");
+                        if let Some(rec) = log.iter().find(|rec| rec.3) {
+                            fired_names.insert(rec.0);
+                        }
+                        core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK TO sp")
+                            .unwrap_or_else(|e| panic!("{sql} n={n}: ROLLBACK TO: {e:?}"));
+                        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{n}");
+                        // 部分適用が無い: 作った表・追加した列は参照できない。
+                        match core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, probe) {
+                            Err(e) => assert!(
+                                ["42P01", "42703"].contains(&e.wire_code()),
+                                "{sql} n={n}: {e:?}"
+                            ),
+                            Ok(_) => {
+                                // `DROP VIEW` の後の厳格な 0A000 を含まず Ok になるのは部分適用が残った場合。
+                                panic!("{sql} n={n}: partial application survived")
+                            }
+                        }
+                    }
+                    Err(e) => panic!("{sql}: n={n}: {e:?}"),
+                }
+                core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                    .expect("rollback");
+                if completed {
+                    break;
+                }
+            }
+            assert!(completed, "{sql}: never completed");
+        }
+        assert!(
+            fired_names.contains("owned_sequence_names_scan"),
+            "{fired_names:?}"
+        );
+    }
 }
 /// 通常の fixture では通らない確認点 8 点（Issue #3627。親: Issue #3552）の固定テスト。
 /// 改名先の孤児行の掃除ループ（`acl_sweep_2`・`owner_sweep_2`・`policy_sweep_2`・`row_security_sweep_2`・

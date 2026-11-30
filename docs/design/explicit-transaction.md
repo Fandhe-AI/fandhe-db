@@ -2173,11 +2173,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **印の規則**: `DROP VIEW` は `DROP TABLE` と同じ `dropped` にした。`IF EXISTS` の no-op は印を立てない。CASCADE が matview を道連れにした形だけ `removed`（`materialized_view_columns` が確定済みカタログを読むため。受け皿 #3693）。
 - **DML・TRUNCATE の分類の読み取り源**: `INSERT`・`UPDATE`・`DELETE`・`INSERT ... SELECT` の書き込み先がビューかの分類と、`TRUNCATE` 等の `42809`／`55000` への読み替えは、確定済みカタログを直接引いていた。`EngineCore::view_definition_overlaid` を介し、重ね見が「消えた」とするビューは「無い」として扱う（`42P01`）。判定は write txn のカタログの有無だけで、行・ACL・トリガ・テナント別の定義に依存しない。`DROP TABLE ... CASCADE` で消えたビューへの DML も同じ修正で `42P01` になる。
 - **同名の再作成の検出範囲**: `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` の明示名（#3549）に加え、`CREATE INDEX` の索引名が確定済みカタログのビューと同名の形を `removed` にする。`DROP INDEX i` → `CREATE INDEX i` は受理のまま。
-- **残す拒否と受け皿**: SERIAL・IDENTITY の暗黙 SEQUENCE や `ADD UNIQUE`／`ADD PRIMARY KEY` の自動名が消えたビューと衝突する形は検出していない（`DROP TABLE` の後と同じ範囲。受け皿 #3693）。CASCADE が matview を消した後は `0A000`（#3693）。EXPLAIN・COPY は #3694・#3721、INSERT トリガのある表は #3692。
+- **残す拒否と受け皿**: SERIAL・IDENTITY の暗黙 SEQUENCE の自動名が消えたビューと衝突する形は #3741 で `removed` にした。`ADD UNIQUE`／`ADD PRIMARY KEY` の自動名は関係の名前空間に載らず衝突しないため据え置き（受け皿 #3693）。CASCADE が matview を消した後は `0A000`（#3693）。EXPLAIN・COPY は #3694・#3721、INSERT トリガのある表は #3692。
 - **PG17 との照合**: 実機での照合は未検証（受け皿 #3698）。
 - テストは `tests/sql_t40_up/sql3720_txn_after_drop_view.rs`（DDL なしの Tx との差分比較・`IF EXISTS`・RESTRICT／CASCADE・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）で固定している。監査後の追加分:
   - `search_path = public, s` の後順位の `s.v` への解決（SELECT・INSERT・UPDATE・DELETE・TRUNCATE。簡易クエリ・DROP の後に Parse した拡張クエリ。基表 `t` が変わらないこと）と、後順位に無いときの `42P01`。
-  - ロール束縛のセッションで、GRANT 済み・未 GRANT・行ポリシー付きの基表のビューの応答が権限の有無で変わらず、自動コミットの世界と文言まで一致し、COMMIT 後の論理ダンプも一致すること。ビュー名の取り直し（表・ビュー・索引・SEQUENCE）は Tx 内で `0A000`、COMMIT 後は旧 GRANT が新オブジェクトに残らないこと。SERIAL の暗黙 SEQUENCE 名・自動索引名と同名のビューはそもそも衝突せず、COMMIT 後の応答が自動コミットと一致すること。
+  - ロール束縛のセッションで、GRANT 済み・未 GRANT・行ポリシー付きの基表のビューの応答が権限の有無で変わらず、自動コミットの世界と文言まで一致し、COMMIT 後の論理ダンプも一致すること。ビュー名の取り直し（表・ビュー・索引・SEQUENCE）は Tx 内で `0A000`、COMMIT 後は旧 GRANT が新オブジェクトに残らないこと。自動索引名と同名のビューはそもそも衝突せず、COMMIT 後の応答が自動コミットと一致すること（SERIAL の暗黙 SEQUENCE 名と同名の形は #3741 で Tx 内 `0A000`）。
   - 権限・行ポリシー・INSTEAD OF トリガを持てるのは SCHEMA 配下のビューだけで、その `DROP VIEW` は Tx 内で固定文言の `0A000`（受け皿 #3533）のため、これらの確定済みの状態は本経路で消えない。
   - 他接続（alice・bob・carol）の読みは、保持中の `DROP VIEW` の間も待たず自テナントの行だけを返すこと。他テナントの SCHEMA の同名ビューの有無が応答に影響しないこと。
   - トリガ本体・関数・カーソル・CASCADE の連鎖（matview を連鎖に含む形は厳格側のまま）。FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ `0A000` で一致する。`CascadedObject` のうち `DROP VIEW` が作るのはビューと matview だけ（外部キーは表の DROP だけ）。
@@ -2213,6 +2213,68 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
   - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
 - 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。
+
+## #3741 の実装記録
+
+同じ Tx で消した関係の名前を、自動命名（暗黙 SEQUENCE）が取り直す形を厳格側（`removed`・後続の非 DDL 文は固定文言の `0A000`）へ倒した（SQL-80・TABLE-24 のポインタ。受け皿は #3693）。
+
+### 自動命名の一覧と扱い
+
+| 作成の形 | 名前 | 関係の名前空間に載るか | 扱い |
+| -------- | ---- | ---------------------- | ---- |
+| `CREATE TABLE` の SERIAL・IDENTITY | `<表>_<列>_seq`（使用中は `seq1`…。SCHEMA 配下は内部キーの接頭辞つき） | 載る（SEQUENCE） | 検出して `removed` |
+| `ADD COLUMN` の SERIAL・IDENTITY（単独・複数アクション） | 同上 | 載る | 検出して `removed`（追加した採番列だけを読む） |
+| `UNIQUE`（`CREATE TABLE`・`ADD UNIQUE`） | `<表>_<列..>_key`（表ごとの制約名の集合で衝突回避） | 載らない | 据え置き（受理） |
+| `PRIMARY KEY` | `<表>_pkey`（導出名。永続化しない） | 載らない | 据え置き（受理） |
+| `EXCLUDE`・名前省略の `CREATE INDEX` | 文法に無い | — | 該当なし |
+
+- 判定: `EngineCore::auto_names_reuse_dropped`。`dropped` の Tx に限り、本体成功後の write txn から表スキーマを読み、採番 DEFAULT の SEQUENCE 名を `reuses_dropped_name`（確定済みカタログの関係名）に照らす。読み取りの失敗は固定文言の内部エラー（fail-closed）。
+- 据え置き: `Storage::relation_name_exists` は SEQUENCE を見ない。確定済み SEQUENCE の DROP は `DROP SEQUENCE` と道連れの `DROP TABLE`（`evict` 非空）が既に `removed`。`DROP COLUMN` は `dropped` を立てず、`DROP COLUMN n, ADD COLUMN n SERIAL` は受理のまま。`DROP INDEX i` → `CREATE INDEX i` も受理のまま。
+- 既存テスト `sql3720_txn_after_drop_view.rs` の SERIAL の行は、後続文 `0A000`・COMMIT 後は自動コミットと一致、に更新した（UNIQUE・PRIMARY KEY の行は受理のまま）。
+- テスト: `sql3741_txn_auto_name_reuse.rs`（消し方 3 種 × SERIAL・IDENTITY ×後続文、`ADD COLUMN`、受理のまま固定する形、SAVEPOINT、ROLLBACK・COMMIT、他テナントの SCHEMA）と `sql80_txn_object_ddl.rs`（psql 形）。判定ヘルパーを常に偽にすると拒否系が失敗することを確認した。
+- 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693、PG17 照合は #3698。
+
+### #3741 の追補（読み取り箇所の一覧・束縛ロールの実測・DROP COLUMN の実測）
+
+#### 判定が通るカタログの読み取り箇所
+
+| 関数 | 読み取り元 | そう読んでよい根拠 |
+| ---- | ---------- | ------------------ |
+| `EngineCore::reuses_dropped_name` | 確定済みカタログの関係名（`Storage::relation_name_exists`） | 消した名前の判定。`dropped` の Tx に限り、確定済みの関係を消して取り直したかを名前の点引きだけで決める。行・テナントのデータに依存しない。失敗は固定文言の内部エラー |
+| `catalog::sequence::owned_sequence_names_in_txn` | 共有 write txn の SEQUENCE 定義表（所有者で絞る） | 同じ Tx の未確定の定義を見るため write txn から読む。SEQUENCE 数が `MAX_SEQUENCES` を超えると黙って切り捨てず `Err`（共有の `owned_sequence_entries_with` の他の呼び出し元は従来どおり）。走査ループの確認点（`owned_sequence_names_scan`）で文の期限・切断を見る |
+| `EngineCore::auto_names_reuse_dropped` | 上の 2 つ | 中断は 57014 のまま返し、それ以外の読み取り失敗は固定文言の内部エラー。どちらも Tx は `Failed` で `ROLLBACK TO` で復帰できる |
+| `added_sequence_columns` | 検証済みの `ALTER TABLE` の構文木 | カタログを読まない（追加した採番列の名前だけを取り出す） |
+
+#### 束縛ロールの実測（`DROP COLUMN n` → `ADD COLUMN n SERIAL` の後。消す前に `GRANT USAGE ON SEQUENCE t_n_seq TO r`・採番値 100）
+
+基準は同じ DDL を自動コミットで先に確定した世界。DDL は常に DDL 権限を持つ `OWN` が同じ Tx に積み、後続文だけを各主体のセッションで同じ Tx に流して比べる（`sql3741_txn_auto_name_matrix.rs`・絶対値で固定）。
+
+| 主体 | 簡易（基準 / Tx） | 拡張（基準 / Tx） |
+| ---- | ----------------- | ----------------- |
+| 未束縛の運用者 | 受理 / 受理（一致） | 受理 / 受理（一致） |
+| 運用者権限つきの束縛ロール | 受理 / 受理（一致） | 受理 / `0A000`（#3551。厳格側） |
+| 初期ロールの全権限 | 受理 / 受理（一致） | 受理 / `0A000`（厳格側） |
+| ACL の対象（旧 GRANT あり・なし） | 表は受理・`nextval`/`setval` は `42501` / 基準と一致 | 同左 / `0A000`（厳格側） |
+
+- 実接続では 1 接続 1 主体のため、DDL 権限のない主体（初期ロール・ACL の対象）は自分で取り直しを積めず、DDL の段で固定文言の `42501`（正しい拒否。`principals_without_ddl_permission_stop_at_the_ddl_stage`）。上の表の Tx の列は、DDL 済みの Tx の後続文の判定をセッションを分けて固定したもの。
+- `tracked: #3696` は表のテストに残る束縛ロールの拡張クエリの `0A000`（#3696 の (b)）を指す。簡易クエリに over-rejection は無い。
+- 旧い `GRANT USAGE` と採番値 100 は、取り直した SEQUENCE に基準世界でも効かない（`nextval`・`setval` は `42501`、値は 1 から）。Tx 側が基準より広く通る文は無く、Tx 側が拒否する差は厳格側に限る。
+- COMMIT の後の応答は基準世界と一致する。1 文の複数アクション（`DROP COLUMN n, ADD COLUMN n SERIAL`）は旧 SEQUENCE が同じ文の中でまだ在るため `t_n_seq` を取らず、両世界とも `t_n_seq` は未定義（`42P01`）。
+
+#### DROP COLUMN の実測
+
+`DROP COLUMN` は `dropped` を立てず、SERIAL・BIGSERIAL・IDENTITY（ALWAYS・BY DEFAULT）の取り直しは受理のまま。受理のまま古い権限・値・定義が通る形は見つからなかった（上の表）。`DROP COLUMN` で消えた索引の名前を `CREATE INDEX` が取り直す形は基準世界と一致。消えた索引の名前を VIEW が取り直す形だけ、Tx 側が `42P01`（基準は行を返す）で厳格側。依存のあるビュー・制約・UNIQUE 付きの `DROP COLUMN` は `2BP01` で消せない。
+
+- 破損を読み飛ばさない理由: 判定入口の SEQUENCE 走査は、無関係な 1 件の定義が破損していても内部エラー（固定文言）で失敗する。破損を読み飛ばすと所有者が分からない SEQUENCE の取り直しの判定が欠落し、厳格側へ倒せなくなる（fail-open）ため、カタログ破損時の fail-closed として受け入れる。
+
+#### 場面別テスト（`sql3741_txn_auto_name_scenarios.rs`）と固定していない範囲
+
+- 越境: alice の取り直し（`DROP VIEW` → SERIAL の表、`DROP COLUMN` → `ADD COLUMN` の SERIAL）の後の応答は、bob・carol（同じキーの行・SCHEMA の同名表）の有無で `to_string()` まで同じ。他テナントの SCHEMA を指す文は誰も持たない世界と同じ `3F000`。COMMIT した alice の UPDATE・DELETE は bob・carol の行に及ばず、未コミットの DDL・新しい表は別セッションから見えない。private・public の行は、可視性を SQL から設定できないため従来方式の表 `lg`（公開 API の `insert_typed_row`）で同じ id 空間に作り、alice の読み取りは自分の行と他テナントの Public 行（RLS-10 の読み取り規則）だけ、書き込みは自分の行だけで、bob・carol の Private・Public の行は書き換わらず消えないことを固定した。
+- 巻き戻し: 取り直しの前の SAVEPOINT への `ROLLBACK TO` で旧い名前・SEQUENCE（採番の続き）が戻り、COMMIT の後の autocommit も何もしなかった世界と一致する。戻した後の積み直しは再び `0A000`。ROLLBACK の後の別接続の書き込み・読み取りは Tx を流さなかった世界と一致する。
+- 入口: 厳格側では拡張クエリの Execute・`COPY FROM`・`COPY TO`・`EXPLAIN` が固定文言の `0A000`、Describe だけは受理。暗黙 Tx は取り直しの後の参照で全体が巻き戻り、取り直しだけなら確定する。
+- 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。制約を消す側は #3740 で `DROP CONSTRAINT` が `removed` を立てなくなったため、RENAME 以外は受理（制約名は関係の名前空間に載らず、基準世界も受理）。
+- 読み取り失敗の故障注入: 外から `Err` を起こせる既存の注入点が無い（SEQUENCE の定義表の破損は表を直接書く単体テストでしか作れない）ため、新設していない。超過は単体テスト、中断は掃引で固定した。
+- 採番列（SERIAL・IDENTITY）の無い `CREATE TABLE` は暗黙 SEQUENCE を作らないため、取り直し判定の SEQUENCE 走査に入らない（無関係な定義の破損・走査中の中断の影響を受けない）。`create_table_without_sequence_columns_skips_the_reuse_scan` が確認点を通らないことと、採番列がある形が通ることを固定する。表名自体の取り直し（`reuses_dropped_name`）は従来どおり常に判定する。
 
 ## #3742 の実装記録（同じ Tx で RESTART した SEQUENCE の採番をトリガ・COPY・`DO` で固定する。SQL-80・SQL-31・TABLE-24 のポインタ。親 #3693。#3702 の続き）
 

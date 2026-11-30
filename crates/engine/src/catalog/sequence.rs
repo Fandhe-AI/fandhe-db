@@ -1310,6 +1310,26 @@ pub(crate) fn owned_sequences_for_tables_in_txn(
     Ok(out)
 }
 
+/// 表 `table` が所有する SEQUENCE の名前を返す（`columns` が `Some` ならその列が所有するものだけ。Issue #3741）。
+/// 所有者は DEFAULT と独立に残るため、同じ `ALTER TABLE` で `DROP DEFAULT`・`SET DEFAULT` された SERIAL 列の
+/// 暗黙 SEQUENCE も拾える。走査は [`MAX_SEQUENCES`] 件を超えると `Err`（黙って切り捨てない）、定義の復号失敗も fail-closed（`Err`）。
+/// 文の期限・切断は走査ループの確認点で見て `CatalogError::Interrupted` を返す。
+pub(crate) fn owned_sequence_names_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    columns: Option<&[&str]>,
+) -> Result<Vec<String>> {
+    let entries = owned_sequence_entries_scan(
+        write_txn,
+        &|o: &SequenceOwner| {
+            o.table == table && columns.is_none_or(|cs| cs.contains(&o.column.as_str()))
+        },
+        Some("owned_sequence_names_scan"),
+        true,
+    )?;
+    Ok(entries.into_iter().map(|(name, _, _)| name).collect())
+}
+
 /// `(tenant, def.id)` の状態行を `{last_value: START, is_called: false}` で書く（`TRUNCATE ...
 /// RESTART IDENTITY` の本体。Issue #1645）。`restart_value`（`ALTER SEQUENCE ... RESTART WITH`
 /// でずれうる）ではなく START へ戻す（PostgreSQL の `ResetSequence` と同じ）。状態行を削除せず
@@ -1946,13 +1966,35 @@ fn owned_sequence_entries_with<S: ReadSource>(
     matches: &impl Fn(&SequenceOwner) -> bool,
     site: Option<&'static str>,
 ) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
+    owned_sequence_entries_scan(write_txn, matches, site, false)
+}
+
+/// [`owned_sequence_entries_with`] の本体。`strict` が真なら [`MAX_SEQUENCES`] を超える SEQUENCE が在るとき
+/// 黙って切り捨てず `CorruptSchema`（fail-closed。Issue #3741 の判定入口 [`owned_sequence_names_in_txn`] が使う。
+/// 作成側が [`MAX_SEQUENCES`] 件で拒否するため通常は到達しない）。偽なら従来どおり先頭 [`MAX_SEQUENCES`] 件で打ち切る。
+fn owned_sequence_entries_scan<S: ReadSource>(
+    write_txn: &S,
+    matches: &impl Fn(&SequenceOwner) -> bool,
+    site: Option<&'static str>,
+    strict: bool,
+) -> Result<Vec<(String, SequenceDef, SequenceOwner)>> {
     let table = match ReadSource::open_table(write_txn, SEQUENCES_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut out = Vec::new();
-    for entry in table.iter()?.take(MAX_SEQUENCES) {
+    let limit = if strict {
+        MAX_SEQUENCES.saturating_add(1)
+    } else {
+        MAX_SEQUENCES
+    };
+    for (seen, entry) in table.iter()?.take(limit).enumerate() {
+        if strict && seen >= MAX_SEQUENCES {
+            return Err(CatalogError::CorruptSchema(
+                "too many sequences".to_string(),
+            ));
+        }
         if let Some(site) = site {
             crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
         }
@@ -3764,5 +3806,36 @@ mod setval_tests {
         .expect("commit");
         assert_eq!(next(&s, "t1", def.id, &def.params), 50);
         assert_eq!(next(&s, "t2", def.id, &def.params), 52);
+    }
+    /// Issue #3741: 判定入口 `owned_sequence_names_in_txn` は [`MAX_SEQUENCES`] 件を超える SEQUENCE を黙って切り捨てず
+    /// `Err` にする（超過の行は作成側の上限検査では作れないため、表へ直接書いて確かめる）。ちょうど上限の件数は成功し、
+    /// 共有の `owned_sequence_entries_with`（他の呼び出し元）は従来どおり先頭 [`MAX_SEQUENCES`] 件で打ち切って成功する。
+    #[test]
+    fn owned_sequence_names_scan_fails_closed_past_the_limit() {
+        let (s, _g) = tmp_storage("seq_names_limit");
+        let fill = |n: usize| {
+            let txn = s.begin_write_txn().expect("txn");
+            {
+                let mut t = txn.open_table(SEQUENCES_TABLE).expect("open");
+                for i in 0..n {
+                    t.insert(
+                        sequence_key(&format!("q{i:06}")),
+                        encode_sequence_def(i as u64 + 1, &params(), 1, None).as_slice(),
+                    )
+                    .expect("insert");
+                }
+            }
+            txn
+        };
+        let txn = fill(MAX_SEQUENCES);
+        let names = owned_sequence_names_in_txn(&txn, "t", None).expect("at the limit");
+        assert!(names.is_empty());
+        drop(txn);
+        let txn = fill(MAX_SEQUENCES + 1);
+        let err = owned_sequence_names_in_txn(&txn, "t", None).expect_err("past the limit");
+        assert!(matches!(err, CatalogError::CorruptSchema(_)), "{err:?}");
+        let shared = owned_sequence_entries_with(&*txn, &|_: &SequenceOwner| true, None)
+            .expect("shared scan keeps truncating");
+        assert!(shared.is_empty());
     }
 }
