@@ -2488,8 +2488,47 @@ Issue #3738（親 #3692。SQL-80・TABLE-45 のポインタ）。DDL を積ん�
 
 - `removed`（名前が消える DDL の後）・SCHEMA の DDL の後の TRUNCATE は `check_post_ddl_statement` で `0A000` のまま（受け皿 #3533・#3700）。
 - `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713、実機照合は #3698。
-- 束縛ロール: 運用者権限のない束縛ロール（ACL の対象）は DDL の段で `42501` になり DDL 済みの Tx に到達しない（#3737 の実測表と同じ。TRUNCATE の経路で新たに到達する形は無い）。拡張クエリの運用者権限つきの束縛ロールは #3696・#3724。TRUNCATE 専用の束縛ロール表は本 Issue では未測定（後続で #3724 の範囲へ含めるかの判断が要る）。
+- 束縛ロール: 下の「束縛ロールの実測表」のとおり測定済み（本節の初版は未測定と書いていた）。DDL を所有者のセッションで積んだ場合は、ACL の対象も DDL 済みの Tx に到達する。自分で DDL を積む形は DDL の段で `42501` になり到達しない。
 - COPY は TRUNCATE に該当しない。
+
+### 追加テスト（受入基準の補強）
+
+- `sql3738_tenant_boundaries.rs`: 3 テナント（alice・bob・carol。SCHEMA の同名の表・従来方式の表の private・public の行〔`insert_typed_row` で作成〕）で、alice の `TRUNCATE`（`CASCADE`・複数表・従来方式の表）が bob・carol の行・定義・トリガに及ばないこと、他テナントの SCHEMA・表を指す拒否（`3F000` `schema does not exist: bs`・`42P01` `undefined table: s.bonly`）が誰も持たない世界・DDL を積まない Tx と一致すること、bob・carol の有無で alice の応答が変わらないこと。未コミットの `TRUNCATE` が同じテナントの別セッション・他テナントから見えず、COMMIT の後にだけ alice の別セッションから見えること（ROLLBACK では現れない）。bob・carol の見え方は、alice の公開行が消える分（従来方式の表）だけが変わる。
+- `sql3738_roles_matrix.rs`: 束縛ロールの表（下記）と、DDL 権限のない主体が自分で DDL を積むと DDL の段で `42501`・後続は `25P02`（簡易）になること。
+- `sql3738_same_txn_forms.rs`: 同じ Tx で足した列（`pt.q`）・足した外部キー（`pt.pid → pr`。`RESTRICT` は `0A000`、`CASCADE` で閉包に加わる）・外した外部キー（`pc.pid → pp`。`RESTRICT` が通る）・作った公開の表（`pn`・`pk → pr`）で、簡易・拡張とも DDL を確定させた世界の Tx と一致すること。巻き戻し（DDL の前の `ROLLBACK TO`・戻した後の積み直し〔ちょうど 1 回分〕・DDL の後の `ROLLBACK TO`・失敗した文の部分適用なし〔`RESTRICT` の拒否・AFTER の本体の `23505`〕。Tx の中と COMMIT・ROLLBACK の後の autocommit の両方）。同じ Tx で足した外部キーを閉包に含む `TRUNCATE` の中断の掃引（確認点 `truncate_closure` を含む）。
+- wire 層（`sql3738_txn_truncate_triggers.rs`）に、psql 形の `ROLLBACK TO`（DDL の前後・積み直し）と、失敗後の `E` → `ROLLBACK TO` → `T` の復帰を追加。
+
+### 束縛ロールの実測表（`TRUNCATE`）
+
+DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（運用者権限つきの束縛ロール）のセッションで積み、後続の `TRUNCATE` だけを各主体で流した。基準は同じ DDL を確定させた世界の Tx。表中の「同」は基準と一致、`0A000*` は固定文言（`not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet`）。`s.t`・`s.par`（`CASCADE` で `s.chi` が加わる）の文トリガが発火する世界。
+
+| 主体 | 簡易 `TRUNCATE s.t` | 簡易 `s.par CASCADE` | 拡張 `s.t` | 拡張 `s.par CASCADE` |
+| ---- | ---- | ---- | ---- | ---- |
+| 運用者（未束縛） | 受理（同） | 受理（同） | 受理（同） | 受理（同） |
+| 運用者権限つきの束縛ロール・初期ロールの全権限（DDL 権限の有無を問わない） | 受理（同） | 受理（同） | `0A000*`（基準は受理） | `0A000*`（基準は受理） |
+| ACL: `s.t` の TRUNCATE と audit の INSERT あり | 受理（同） | `42501`（同。`s.chi` の権限なし） | `0A000*`（基準は受理） | `42501`（同） |
+| ACL: `s.par`・`s.chi` の TRUNCATE と audit の INSERT あり | `42501`（同） | 受理（同） | `42501`（同） | `0A000*`（基準は受理） |
+| ACL: `s.par` のみ | `42501`（同） | `42501`（同） | `42501`（同） | `0A000*`（基準は `42501`） |
+| ACL: `s.t` のみ（audit の INSERT なし） | `42501`（同。本体の書き込み） | `42501`（同） | `0A000*`（基準は `42501`） | `42501`（同） |
+| ACL: 付与後に確定済みの `REVOKE` | `42501`（同） | - | `42501`（同） | - |
+| ACL: 付与なし | `42501`（同） | `42501`（同） | `42501`（同） | `42501`（同） |
+
+- DDL 済みの Tx が基準より広く通る形は無い。固定文言の `0A000*` になるセルのうち 2 セル（ACL の `s.par` のみの拡張 `CASCADE`・ACL の `s.t` のみの拡張 `s.t`）は、基準が `42501` で、SQLSTATE が `42501` から `0A000` に変わる（どちらも拒否のまま。受け皿は #3696）。
+- 簡易クエリの `42501` は文が Tx を `Failed` にし、拡張クエリの `42501` は Parse・Bind の段で止まり Tx の状態を変えない（基準も同じ）。
+- 古い権限・他人の権限では通らない（`REVOKE` の後は拒否。`CASCADE` の閉包の `s.chi` は権限を再判定する）。
+- 注: 所有者が積んだ DDL の後に ACL の主体が TRUNCATE する形は DDL 済みの Tx に到達するが、結果は基準と一致した（Issue の「到達したら止めて報告」に該当するため main へ報告する）。
+
+### 変異確認
+
+- 変異 1: 事前拒否の復活（pre-PR の `check_post_ddl_triggers`〔TRUNCATE の閉包の判定つき〕を戻した）。engine で新規 10 件・既存 8 件（`sql3738_txn_truncate_triggers` 4 件・`sql80_txn_table_ddl` 4 件）が落ち、wire の 5 件すべてが落ちた（同じ Tx の公開の表の形・中断の掃引を足す前に実施。前者は文トリガ `s.t` を含むので同様に落ちる見立てだが再実施していない）。新規の落ちた先: 同じ Tx の形（列追加・外部キー追加・SCHEMA 配下の新表・巻き戻し 4 件）・越境・可視性・束縛ロール表。トリガのない形（外部キーを外す・SCHEMA 配下の子表の `CASCADE`）は事前拒否が働かないので落ちない（想定どおり）。
+- 変異 2: `truncate_closure_in_txn` の確認点 `truncate_closure` を除いた。新規の中断の掃引（同じ Tx の外部キーの閉包）・既存の `cancellation_sweep_during_truncate_after_ddl_...`・`sql3740_...deadline_during_dml_after_drop_constraint...` が落ちた。`dependency.rs` の単体テストは未実行。
+- 補強した各テストは期待値を 1 つ変えて落ちることを確認し、戻した。src は変異のたびに退避した原本へ戻し、PR の元の差分と一致することを確認した。
+
+### 固定できなかった形
+
+- 同じ Tx で足す SCHEMA 配下の表への DDL（`ADD COLUMN`・`ADD CONSTRAINT`・`CREATE TRIGGER`）の後の `TRUNCATE`: DDL 自体が `0A000`（SCHEMA 配下の関係への DDL は未対応）か、トリガ DDL の後が固定文言で、閉包・発火の判定まで届かない。公開の表の DDL と、SCHEMA 配下の表の `CREATE TABLE`（簡易のみ）で代替した。受け皿 #3533・#3713。
+- 同じ Tx で作った SCHEMA 配下の表の拡張クエリの `TRUNCATE`: 固定文言の `0A000`（受け皿 #3533）。
+- 公開の表（SCHEMA なし）にはトリガを付けられない（`triggers on shared public tables are not supported`）ので、同じ Tx で足した列・外部キーの表では、発火ではなく閉包（対象集合・拒否・行の削除）と、同じ文に並べた `s.t` の発火で固定した。
 
 ## #3722 の実装記録（DDL 済みの Tx の `EXPLAIN INSERT ... SELECT`。SQL-80・SQL-75 のポインタ。親 #3694）
 
