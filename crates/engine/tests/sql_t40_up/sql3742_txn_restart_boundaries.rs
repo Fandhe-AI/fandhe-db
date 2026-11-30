@@ -121,7 +121,7 @@ fn other_tenants_rows_and_positions_are_untouched_by_a_restart_txn() {
 }
 
 /// bob が持つ SCHEMA・表・SEQUENCE を指す alice の文は、誰も持たない世界と同じ SQLSTATE・文言で拒否される
-/// （DDL を積んだ Tx と autocommit の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000` に当たる）。
+/// （RESTART を積んだ明示 Tx と、DDL の無い明示 Tx の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000` に当たる）。
 // tracked: #3699
 #[test]
 fn statements_naming_another_tenants_objects_answer_as_if_absent() {

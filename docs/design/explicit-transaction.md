@@ -2217,7 +2217,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 ## #3742 の実装記録（同じ Tx で RESTART した SEQUENCE の採番をトリガ・COPY・`DO` で固定する。SQL-80・SQL-31・TABLE-24 のポインタ。親 #3693。#3702 の続き）
 
 テストと記録だけの変更（production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。`src` の差分は `core.rs::with_search_path_lookup_src` の古くなったコメントの修正だけ）。
-#3702 は直接の `nextval`・`setval`・`DEFAULT nextval` を固定した。ここではトリガ本体・COPY・`DO` の入口を固定する。挙動は調査の結果、すべて #3702 の設計どおりで、食い違いは無かった。
+先行する Issue #3702 は直接の `nextval`・`setval`・`DEFAULT nextval` を固定した。ここではトリガ本体・COPY・`DO` の入口を固定する。挙動は調査の結果、すべて #3702 の設計どおりで、食い違いは無かった。
 
 - **比べ方（2 種類）**: 「世界の比較」は、RESTART を発火と同じ Tx に積む世界 A と、RESTART を autocommit で先に確定して DDL の無い Tx で同じ文を流す世界 B の一致
   （応答・Tx 内の行・COMMIT 後の行・次の値）で、絶対値も併せて固定する。「絶対値のみ」は RESTART 自体を巻き戻す流れ（ROLLBACK・RESTART 前の savepoint への
@@ -2241,7 +2241,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   wire 層での `57014` は固定しない（対応しない。理由: プローブが thread-local で時間依存になるため engine で固定）。
 - **越境（P0）**: bob・carol が同じキーの行・同名の SCHEMA・表・独立の採番位置を持つ世界で、alice の発火・COPY の後に bob・carol の行・採番位置が不変（ROLLBACK）か、
   autocommit RESTART の世界と一致（COMMIT）。bob の SCHEMA のオブジェクトを指す alice の文（`INSERT`・`COPY`・`nextval`・`ALTER SEQUENCE ... RESTART`）は、誰も持たない世界と
-  SQLSTATE・文言が同一（DDL を積んだ Tx と autocommit の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000`）。未コミットの行は同じテナントの別セッション・bob・carol に見えない。
+  SQLSTATE・文言が同一（RESTART を積んだ Tx と、DDL の無い明示 Tx の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000`）。未コミットの行は同じテナントの別セッション・bob・carol に見えない。
 - **テスト**: engine は `sql3742_common.rs`（世界の構築・入口の駆動）・`sql3742_txn_restart_numbering_entries.rs`（採番・巻き戻し・COPY・`DO`）・
   `sql3742_txn_restart_boundaries.rs`（越境・不可視・中断）、wire は `wire_sql3742_txn_restart_copy.rs`（psql 形・`CopyFail`・COPY データの不正・切断・2 接続・拡張 Execute と `DO`）。
 - **変異確認**（コミットしない）: Tx カーソルの分岐を外す（15 件が落ちる）、`rollback_sequence_restarts_to` を無効にする（2 件）、COMMIT 後のメモリ上の現在値の破棄を外す（6 件）で、
