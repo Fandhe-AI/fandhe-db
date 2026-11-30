@@ -6783,12 +6783,7 @@ impl EngineCore {
         let parsed =
             self.parse_tokens_gated_grant_aware(tokens, session, resolver, read_snap, &hits);
         let parsed = path_gate.finish(parsed);
-        let parsed = match parsed {
-            Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType { name }) => {
-                Err(self.reclassify_dropped_index_name(name, probe))
-            }
-            other => other,
-        }?;
+        let parsed = self.reclassify_dropped_index_in_parse(parsed, probe)?;
         if let Some(t) = gate_tokens {
             crate::sql::privilege_gate::read::require_read_privileges(
                 &self.storage,
@@ -6817,6 +6812,23 @@ impl EngineCore {
             )?;
         }
         Ok(parsed)
+    }
+
+    /// 解析結果の `WrongObjectType`（`42809`）に [`Self::reclassify_dropped_index_name`] を適用する共通の 1 か所
+    /// （Issue #3721。簡易クエリの [`Self::parse_tokens_gated`] と拡張クエリの Parse
+    /// （[`Self::parse_sql_prepared_for_tenant_in_session`] の本体）が同じ補正を通る）。`probe` が `None`
+    /// （autocommit・DDL なしの Tx）なら何も変えない。他のエラー・成功はそのまま返す。
+    fn reclassify_dropped_index_in_parse(
+        &self,
+        parsed: Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError>,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+    ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
+        match parsed {
+            Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType { name }) => {
+                Err(self.reclassify_dropped_index_name(name, probe))
+            }
+            other => other,
+        }
     }
 
     /// DDL 済みの Tx で、確定済みの索引名を書き込み系 DML の対象にした解析エラー（`42809`）の種別を補正する
@@ -9732,12 +9744,15 @@ impl EngineCore {
             let _guard = crate::sql::const_expr::defer_param_value_errors(positions);
             crate::datetime::reset_session_time_zone_read();
             let dummy_tokens = Self::normalize_row_count_clauses(dummy_tokens)?;
-            let mut parsed = self.parse_tokens_recorded(
+            let parsed = self.parse_tokens_recorded(
                 dummy_tokens,
                 None,
                 path.and_then(|p| p.path_src).and_then(PathSnap::as_read),
                 &parse_hits,
-            )?;
+            );
+            // 同じ Tx で `DROP INDEX` した名前を DML の対象にした種別違いは、簡易クエリと同じ補正を通す（Issue #3721）。
+            let mut parsed =
+                self.reclassify_dropped_index_in_parse(parsed, path.and_then(|p| p.overlay_probe))?;
             // 解決済みトークンの再 parse は `public.` 修飾の情報を持たない。`$n` を含まない文の
             // 実行は `dummy_parsed` を複製するため、ここで保持して実行時の衝突検査を通す。
             attach_public_qualified(&mut parsed, &public_qualified, create_public);

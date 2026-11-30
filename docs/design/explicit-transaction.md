@@ -2125,9 +2125,12 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   を書き込みの前に再適用するため、トリガ付きの表への実行は `0A000`（受け皿 #3692）。静的な `EXPLAIN INSERT／UPDATE／DELETE` は書き込まず、
   計画もトリガに依存しないためトリガ判定を足さない。
 - **索引名の種別判定**: 解析段の `reclassify_write_to_view_error_for` は確定済みカタログだけを見るため、同じ Tx で DROP した索引名を DML の対象にすると
-  `42809` になり、DROP を確定させた世界（`42P01`）と食い違った。`parse_tokens_gated` が `WrongObjectType` を受けたとき、
+  `42809` になり、DROP を確定させた世界（`42P01`）と食い違った。補正は `reclassify_dropped_index_in_parse` の 1 か所に寄せ、`WrongObjectType` を受けたとき、
   確定済みに索引が在り write txn に索引・ビュー・SEQUENCE のいずれも無い場合だけ `42P01` へ写す（`reclassify_dropped_index_name`。
-  `NonTableProbe::index_presence` の点照会でエラー経路のみ・走査は増やさない。照会の失敗は既存の写像で返す）。`EXPLAIN` なしの DML も同じ応答になる。
+  `NonTableProbe::index_presence` の点照会でエラー経路のみ・走査は増やさない。照会の失敗は既存の写像で返す。点照会の窓口が無い autocommit・DDL なしの Tx は不変）。
+  適用する入口は、簡易クエリの `parse_tokens_gated`（PREPARE・カーソル・トリガ本体・ルーチン本体・`DO` も同じ入口を通る）と、拡張クエリの Parse
+  （`parse_sql_prepared_for_tenant_in_session`。Describe・`refresh_prepared_in_txn`・Bind の再 Parse はこの Parse の結果か、DROP の前に成功した文の再 Parse）。
+  当初は簡易クエリの入口だけに入れていたため、拡張クエリの Parse は `42809` のままだった（codex の指摘）。`EXPLAIN` なしの DML も同じ応答になる。
 - **残す拒否**: DROP の後の `COPY`・`EXPLAIN (VERBOSE)`・`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`・具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN`・
   `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
 - **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、

@@ -1404,3 +1404,209 @@ fn extended_explain_analyze_insert_after_drop_follows_rollback_and_commit() {
         );
     }
 }
+
+/// 索引名を書き込み・EXPLAIN の対象にした文（種別違いの検査用）。
+const INDEX_NAME_STMTS: [&str; 8] = [
+    "INSERT INTO t_uq (id, body) VALUES (1, 'a')",
+    "UPDATE t_uq SET body = 'x' WHERE id = 1",
+    "DELETE FROM t_uq WHERE id = 1",
+    "TRUNCATE t_uq",
+    "EXPLAIN DELETE FROM t_uq WHERE id = 1",
+    "EXPLAIN INSERT INTO t_uq (id, body) VALUES (1, 'a')",
+    "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM t_uq WHERE id = 1",
+    "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) UPDATE t_uq SET body = 'x' WHERE id = 1",
+];
+
+/// 簡易・拡張それぞれの入口で `stmt` を流した結果（Tx が壊れても続けられるよう SAVEPOINT で囲む）。
+fn index_name_outcomes<'a>(
+    core: &'a EngineCore,
+    s: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    stmt: &str,
+) -> (Result<String, String>, Result<String, String>) {
+    simple_ok(core, "alice", s, txn, "SAVEPOINT ix");
+    let a = shown(simple(core, "alice", s, txn, stmt));
+    simple_ok(core, "alice", s, txn, "ROLLBACK TO ix");
+    let b = shown(ext(core, "alice", s, txn, stmt, &[]));
+    simple_ok(core, "alice", s, txn, "ROLLBACK TO ix");
+    (a, b)
+}
+
+/// codex P1（#3734）: `DROP INDEX i` の後に `i` を書き込み・EXPLAIN の対象にした文は、拡張クエリの Parse でも
+/// 簡易クエリと同じ `42P01`（DROP を確定させた世界と一致）になる。確定済みの索引（DROP していない）・
+/// `ROLLBACK TO` で戻った索引・無関係な DDL だけを積んだ Tx は `42809` のまま。
+#[test]
+fn dropped_index_name_has_the_same_error_through_simple_and_extended_parse() {
+    let mk = |label: &str, drop: Option<&str>| {
+        let (core, g) = new_core(label);
+        let mut s = session_for("alice");
+        for sql in [
+            CREATE_T,
+            "CREATE UNIQUE INDEX t_uq ON t (body)",
+            "CREATE SCHEMA s",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        if let Some(d) = drop {
+            core.execute_sql_in_session(&ctx("alice"), &mut s, d)
+                .expect("drop");
+        }
+        (core, g)
+    };
+    let (oracle, _og) = mk("sql3551-ix-oracle", Some("DROP INDEX t_uq"));
+    let (intact, _ig) = mk("sql3551-ix-intact", None);
+    let (core, _g) = mk("sql3551-ix-core", None);
+    let probe_world = |core: &EngineCore| {
+        let mut s = session_for("alice");
+        let mut txn = core.new_session_transaction();
+        simple_ok(core, "alice", &mut s, &mut txn, "BEGIN");
+        let out: Vec<_> = INDEX_NAME_STMTS
+            .iter()
+            .map(|st| index_name_outcomes(core, &mut s, &mut txn, st))
+            .collect();
+        simple_ok(core, "alice", &mut s, &mut txn, "ROLLBACK");
+        out
+    };
+    let want = probe_world(&oracle);
+    let kept = probe_world(&intact);
+    for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+        // 絶対値: オラクルは簡易・拡張とも `42P01`、確定済みの索引は `42809`。
+        for r in [&want[i].0, &want[i].1] {
+            assert!(
+                r.as_ref().is_err_and(|e| e.starts_with("42P01")),
+                "oracle: {st}: {r:?}"
+            );
+        }
+        for r in [&kept[i].0, &kept[i].1] {
+            assert!(
+                r.as_ref().is_err_and(|e| e.starts_with("42809")),
+                "intact: {st}: {r:?}"
+            );
+        }
+    }
+    let mut s = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    // DDL を 1 つ積んだだけ（索引は残る）。
+    simple_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+    );
+    simple_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT before_drop");
+    // DROP の前に Parse した文（索引名は種別違いで Parse 自体が `42809`）。
+    for st in INDEX_NAME_STMTS {
+        let r = shown(parse(&core, &s, &txn, st).map(|_| SqlOutcome::Begin));
+        assert!(
+            r.as_ref().is_err_and(|e| e.starts_with("42809")),
+            "before DROP: {st}: {r:?}"
+        );
+    }
+    for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+        let got = index_name_outcomes(&core, &mut s, &mut txn, st);
+        assert_eq!(got, kept[i].clone(), "unrelated DDL only: {st}");
+    }
+    simple_ok(&core, "alice", &mut s, &mut txn, "DROP INDEX t_uq");
+    for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+        let got = index_name_outcomes(&core, &mut s, &mut txn, st);
+        assert_eq!(got, want[i].clone(), "after DROP INDEX: {st}");
+    }
+    // DROP の前へ戻ると索引が戻り、再び `42809`。
+    simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO before_drop");
+    for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+        let got = index_name_outcomes(&core, &mut s, &mut txn, st);
+        assert_eq!(got, kept[i].clone(), "after ROLLBACK TO: {st}");
+    }
+    // 他のテナント（bob・carol）の応答は alice の未確定の DROP に影響されない。
+    simple_ok(&core, "alice", &mut s, &mut txn, "DROP INDEX t_uq");
+    for tenant in ["bob", "carol"] {
+        let mut os = session_for(tenant);
+        let mut otxn = core.new_session_transaction();
+        simple_ok(&core, tenant, &mut os, &mut otxn, "BEGIN");
+        for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+            simple_ok(&core, tenant, &mut os, &mut otxn, "SAVEPOINT ix");
+            let a = shown(simple(&core, tenant, &mut os, &mut otxn, st));
+            simple_ok(&core, tenant, &mut os, &mut otxn, "ROLLBACK TO ix");
+            assert_eq!(a, kept[i].0, "{tenant}: {st}");
+        }
+        simple_ok(&core, tenant, &mut os, &mut otxn, "ROLLBACK");
+    }
+    simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+}
+
+/// `search_path = public, s` の形: 消えた索引と同名の表が `s` にあれば、簡易・拡張とも DROP 確定後の世界と同じく
+/// その表へ解決され（受理）、無ければ `42P01`。確定済みの索引のままなら `42809`。
+#[test]
+fn dropped_index_name_with_search_path_agrees_between_entries_and_oracle() {
+    for (label, shadow) in [("with", true), ("without", false)] {
+        let mk = |tag: &str, drop: bool| {
+            let (core, g) = new_core(&format!("sql3551-ixsp-{label}-{tag}"));
+            let mut s = session_for("alice");
+            let mut setup = vec![
+                CREATE_T,
+                "CREATE UNIQUE INDEX t_uq ON t (body)",
+                "CREATE SCHEMA s",
+            ];
+            if shadow {
+                setup.push("CREATE TABLE s.t_uq (id BIGINT PRIMARY KEY, body TEXT)");
+            }
+            setup.push("SET search_path TO public, s");
+            for sql in setup {
+                core.execute_sql_in_session(&ctx("alice"), &mut s, sql)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+            if drop {
+                core.execute_sql_in_session(&ctx("alice"), &mut s, "DROP INDEX t_uq")
+                    .expect("drop");
+            }
+            (core, s, g)
+        };
+        let run = |core: &EngineCore, mut s: SessionState, drop_in_tx: bool| {
+            let mut txn = core.new_session_transaction();
+            simple_ok(core, "alice", &mut s, &mut txn, "BEGIN");
+            if drop_in_tx {
+                simple_ok(core, "alice", &mut s, &mut txn, "DROP INDEX t_uq");
+            }
+            let out: Vec<_> = INDEX_NAME_STMTS
+                .iter()
+                .map(|st| index_name_outcomes(core, &mut s, &mut txn, st))
+                .collect();
+            simple_ok(core, "alice", &mut s, &mut txn, "ROLLBACK");
+            out
+        };
+        let (oc, os, _g1) = mk("o", true);
+        let want = run(&oc, os, false);
+        let (cc, cs, _g2) = mk("c", false);
+        let got = run(&cc, cs, true);
+        assert_eq!(got, want, "{label}");
+        for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+            // 簡易と拡張が一致する（絶対値: 無ければ `42P01`）。
+            assert_eq!(got[i].0, got[i].1, "{label}: {st}");
+            if !shadow {
+                assert!(
+                    got[i].0.as_ref().is_err_and(|e| e.starts_with("42P01")),
+                    "{label}: {st}: {:?}",
+                    got[i].0
+                );
+            }
+        }
+        let (ic, is, _g3) = mk("i", false);
+        let kept = run(&ic, is, false);
+        if shadow {
+            // `s` に同名の表があれば、索引は表の解決に現れないので、索引が残っていても同じ表へ解決される。
+            assert_eq!(kept, want, "{label}: intact");
+        } else {
+            for (i, st) in INDEX_NAME_STMTS.iter().enumerate() {
+                assert!(
+                    kept[i].0.as_ref().is_err_and(|e| e.starts_with("42809"))
+                        && kept[i].0 == kept[i].1,
+                    "{label}: intact: {st}: {:?}",
+                    kept[i]
+                );
+            }
+        }
+    }
+}
