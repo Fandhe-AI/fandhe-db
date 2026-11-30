@@ -2287,3 +2287,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 権限: 置換は DDL 権限が要る。ACL の対象・初期ロールの全権限（DDL 権限なし）は置換の段で `42501`。運用者権限・運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限は置換でき、DDL を積んだ Tx と DDL なしの Tx（置換だけ）で結果が一致する（UPDATE・DELETE・INSERT）。
 - テスト: `sql3737_function_replace.rs`。取り消した本体を保持するキャッシュを模した変異（初回に読んだ定義を以後返す）では、`rolled_back_replacement_never_fires_from_another_session_and_commit_publishes_it` と `savepoints_around_replace_and_ddl_restore_each_definition` が失敗する。
 
+### 世代を鍵にするキャッシュの固定（#3737）
+
+- 書き込み txn 由来の読み取りは `ReadSource::snapshot()` が `None` で、`sql::exec` の `execute_statement_with_cache` は先頭でキャッシュ群（`SqlArenaCache`・`SparseIndexCache`・`HnswIndexCache`・`ScalarIndexCache`）を `None` に落とす。`SqlArenaCache` の参照は世代の一致（`built_table_generation == current_generation`）を条件にする。
+- `sql3737_arena_cache_reuse.rs`: 行トリガつきのベクトル表を DDL 済みの Tx で更新・削除し、Tx の中の検索（順位つき）、Tx を持ったままの別セッション・別テナントの検索、ROLLBACK の後に同じ世代を再利用する別の書き込みを COMMIT した後の検索、COMMIT の場合の検索を絶対値で固定する。変異（世代の一致判定を無効にする、書き込み txn 由来の読み取りへキャッシュを渡す）のどちらでも、このテストだけが失敗する（`sql3550`・`sql3551` は落ちない）。HNSW・スカラー索引のキャッシュは opt-in（`--hnsw-scope`）の core が要るため、この固定の対象外（同じ構造的ゲートの下にある）。
+
