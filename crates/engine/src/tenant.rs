@@ -8626,6 +8626,13 @@ pub(crate) fn truncate_tables_unchecked(
                             table,
                             referencing_table,
                         },
+                        // 閉包の走査の確認点での中断（`57014`）は、写像の既定（`XX000`）へ落とさず `TriggerFailed` の
+                        // 透過経路で運ぶ（Issue #3738。部分適用は残らない）。ほかの `CatalogError` の写像は変えない。
+                        crate::catalog::TruncateClosureError::Catalog(
+                            CatalogError::Interrupted(reason),
+                        ) => TenantWriteError::TriggerFailed(SqlSurfaceError::QueryCanceled {
+                            reason,
+                        }),
                         crate::catalog::TruncateClosureError::Catalog(c) => {
                             TenantWriteError::from(c)
                         }
@@ -8690,6 +8697,8 @@ pub(crate) fn truncate_tables_unchecked(
                 // 該当があれば `0A000`。RESTART IDENTITY との組み合わせも `0A000`（副作用ゼロ）。
                 let mut truncate_plans = Vec::with_capacity(all_tables.len());
                 for table in all_tables {
+                    // 表ごとの確認点（旧事前判定が閉包の表ごとに持っていたもの。台帳・行の書き込みより前）。
+                    check_interrupt()?;
                     truncate_plans.push(crate::trigger::plan::plan_truncate(
                         write_txn, tenant, table, triggers,
                     )?);

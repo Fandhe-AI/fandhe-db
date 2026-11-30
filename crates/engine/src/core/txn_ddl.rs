@@ -432,8 +432,10 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     }
 }
 
-/// DDL を積んだ Tx の最上位の `TRUNCATE` と、`dropped` の Tx の `INSERT` が、トリガを発火しうるなら `0A000` で
-/// 拒否する（Issue #3546。残る拒否の受け皿は #3692・#3738）。`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した:
+/// `dropped` の Tx の `INSERT` が、トリガを発火しうるなら `0A000` で拒否する（Issue #3546。残る拒否の受け皿は #3692）。
+/// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
+/// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
+/// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
 /// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
 /// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT` 起点の発火も
 /// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719）。呼び出し元は `execute_in_active_txn_inner`
@@ -451,7 +453,6 @@ pub(super) fn check_post_ddl_triggers(
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
     use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
-    use crate::catalog::DropBehavior;
     if !txn.has_ddl() {
         return Ok(());
     }
@@ -463,13 +464,8 @@ pub(super) fn check_post_ddl_triggers(
         }
     }
     let parsed = parsed.peel_session_route();
-    // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
-    let (targets, op_bits, truncate_cascade): (Vec<String>, u8, bool) = match parsed {
-        ParsedSql::Truncate(t) => (
-            t.table_names.clone(),
-            TriggerEvents::TRUNCATE,
-            t.behavior == DropBehavior::Cascade,
-        ),
+    // (起点の表, 起点のイベント)
+    let (targets, op_bits): (Vec<String>, u8) = match parsed {
         // Issue #3549: 表・索引を DROP した Tx（`dropped`）の `INSERT` は、トリガ本体の名前解決が確定済みカタログで
         // 消した表を引きうるため、INSERT のトリガがあれば拒否する（受け皿は #3533）。`ON CONFLICT DO UPDATE` は
         // UPDATE のトリガも数える（保守的）。`dropped` でない Tx の `INSERT` は main と同じく判定しない。
@@ -481,7 +477,7 @@ pub(super) fn check_post_ddl_triggers(
             ) {
                 bits |= TriggerEvents::UPDATE;
             }
-            (vec![stmt.table_name.clone()], bits, false)
+            (vec![stmt.table_name.clone()], bits)
         }
         // Issue #3548・#3549: `INSERT ... SELECT` も `INSERT ... VALUES` と同じ規則で判定する（`dropped` の Tx に限る。
         // 内側 SELECT の評価はトリガ本体と無関係のため、対象表の INSERT（と `ON CONFLICT DO UPDATE` の UPDATE）だけを数える）。
@@ -493,7 +489,7 @@ pub(super) fn check_post_ddl_triggers(
             ) {
                 bits |= TriggerEvents::UPDATE;
             }
-            (vec![v.table_name.clone()], bits, false)
+            (vec![v.table_name.clone()], bits)
         }
         _ => return Ok(()),
     };
@@ -523,31 +519,6 @@ pub(super) fn check_post_ddl_triggers(
             .map_err(crate::catalog::table_lookup_error)?;
         Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
     };
-    if op_bits == TriggerEvents::TRUNCATE {
-        // 文トリガは対象表（`CASCADE` では外部キーで連鎖して加わる表を含む）ごとに発火する。対象の集合は、実行本体と
-        // 同じ関数（重複除去・上限つき）で求める。`RESTRICT` で指定外の参照元がある場合は、実行本体が自分の規則で拒否する。
-        let behavior = if truncate_cascade {
-            DropBehavior::Cascade
-        } else {
-            DropBehavior::Restrict
-        };
-        let closure = match crate::catalog::truncate_closure_interruptible_in_txn(
-            write_txn, &targets, behavior,
-        ) {
-            Ok(c) => c.tables,
-            Err(crate::catalog::TruncateClosureError::Referenced { .. }) => return Ok(()),
-            Err(crate::catalog::TruncateClosureError::Catalog(e)) => {
-                return Err(crate::catalog::table_lookup_error(e));
-            }
-        };
-        for table in &closure {
-            crate::interrupt::check()?;
-            if has_trigger(table)? {
-                return Err(rejected());
-            }
-        }
-        return Ok(());
-    }
     for table in &targets {
         crate::interrupt::check()?;
         if has_trigger(table)? {

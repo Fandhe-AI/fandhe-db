@@ -2412,3 +2412,43 @@ DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の�
 - `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
 - 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
 - 未実施: PostgreSQL 17 実機照合（#3698）、HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。
+
+## #3738 の実装記録
+
+Issue #3738（親 #3692。SQL-80・TABLE-45 のポインタ）。DDL を積んだ Tx の `TRUNCATE` の事前拒否（#3546）を外し、TRUNCATE の文トリガ（BEFORE・AFTER。`CASCADE` で加わる表を含む）を実行本体の発火に任せた。
+
+### 変更の要点
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）から `TRUNCATE` の腕を削除した。残る事前拒否は `dropped` の Tx の INSERT だけ（受け皿 #3692）。
+- 実行本体 `tenant::truncate_tables_unchecked` は、閉包・トリガの分類・スキーマ・台帳・発火をすべて同じ Tx の write txn から読むため、同じ DDL を autocommit で先に確定させた世界の Tx と同じ結果になる。
+- 中断の確認点の移動: 旧事前判定が閉包の走査（`truncate_closure` と逆参照の走査）と表ごとに持っていた確認点を、実行本体へ移した。
+  - 閉包は確認点つきの 1 つの版（`truncate_closure_in_txn`）にまとめた（中断できない版・`truncate_closure_interruptible_in_txn` は削除）。
+  - `CatalogError::Interrupted` は `TenantWriteError::TriggerFailed(QueryCanceled)`（`57014`）へ写像する。ほかの `CatalogError` の写像は変えない。写像を足さないと `map_write_error` の既定（`XX000`）へ落ちる。
+  - `plan_truncate` のループも表ごとに確認する（台帳・行の書き込みより前なので部分適用は残らない）。
+  - 波及: autocommit・DDL なしの Tx・一時表の TRUNCATE も同じ位置で `57014` になりうる。中断以外の応答は変わらない（#3737 の子表走査の確認点と同じ扱い）。経路で版を分ける案は、確認点を持たない本体が残るため採らなかった。
+
+### 発火経路のカタログ読み取り箇所
+
+| 箇所 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `truncate_closure_in_txn` | write txn | `referencing_foreign_keys_*_in_txn` が同じ Tx の FK 宣言を読む |
+| `RelationPrivilegeRecheck::check_in_txn` | write txn の ACL | 台帳・削除より前。権限の変更の後は guarded（#3713） |
+| `owned_sequences_for_tables_in_txn` | write txn | InTxn の `RESTART IDENTITY`（所有 SEQUENCE あり）は `0A000` |
+| `require_table_schema_write_any_identity` | write txn | 同じ Tx で変えた表のスキーマを見る |
+| `plan_truncate`（`any_triggers_exist`・`list_triggers_in_txn`） | write txn | 同じ Tx のトリガ定義を見る |
+| `ledger::record_in_txn` | write txn | 台帳は書き込み側 |
+| `fire_statement`・`TriggerWriteHandle`（本体の解析・名前解決） | write txn（#3719） | #3737 の表と同じ |
+| `enforce_referencing_rows_in_txn`（FK の事後検査） | write txn | 変更なし |
+
+### テスト
+
+- `sql3738_txn_truncate_triggers.rs`（engine）: DDL を Tx に積んだ世界と確定させた世界の Tx を簡易・拡張の両方で比べて一致させ、絶対値も固定（BEFORE・AFTER、空の表、複数表の列挙、`CASCADE` の子、COMMIT、`ROLLBACK TO`）。残る拒否（`RESTART IDENTITY` とトリガ、`RESTRICT` の参照元）の一致と部分適用なし。3 テナントの越境（bob の行・トリガに触れず、bob の有無で応答が変わらない）。確認点を 0 から全回数まで掃引する中断（`truncate_closure` の確認点を含む）。
+- 既存の `sql80_txn_table_ddl.rs`・`sql3737_boundary_texts.rs` の TRUNCATE の拒否の期待を、発火の期待へ更新した。`sql3740` の中断の掃引の `TRUNCATE t` の確認点数は 4 から 20 へ増えた（閉包の走査の確認点が加わったため）。
+- wire 層（`sql3738_txn_truncate_triggers.rs`）: psql 形のタグ（`TRUNCATE TABLE`）、暗黙 Tx の巻き戻し、拡張クエリ、別テナントからの不可視。
+
+### 見送り・残る拒否
+
+- `removed`（名前が消える DDL の後）・SCHEMA の DDL の後の TRUNCATE は `check_post_ddl_statement` で `0A000` のまま（受け皿 #3533・#3700）。
+- `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713、実機照合は #3698。
+- 束縛ロール: 運用者権限のない束縛ロール（ACL の対象）は DDL の段で `42501` になり DDL 済みの Tx に到達しない（#3737 の実測表と同じ。TRUNCATE の経路で新たに到達する形は無い）。拡張クエリの運用者権限つきの束縛ロールは #3696・#3724。TRUNCATE 専用の束縛ロール表は本 Issue では未測定（後続で #3724 の範囲へ含めるかの判断が要る）。
+- COPY は TRUNCATE に該当しない。

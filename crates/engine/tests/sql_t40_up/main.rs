@@ -50,6 +50,7 @@ mod sql3737_savepoints_and_cancel;
 mod sql3737_sessions_and_roles;
 mod sql3737_txn_update_delete_triggers;
 mod sql3737_walk_interrupt;
+mod sql3738_txn_truncate_triggers;
 mod sql3739_txn_insert_trigger_entries;
 mod sql3740_drop_constraint_boundaries;
 mod sql3740_drop_constraint_matrix;

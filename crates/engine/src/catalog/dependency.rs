@@ -103,30 +103,13 @@ impl From<CatalogError> for TruncateClosureError {
 /// `Restrict` は指定外の参照元が 1 つでもあれば最初の違反（文中の順の表 → 名前順の参照元）で
 /// [`TruncateClosureError::Referenced`]。`Cascade` は参照元を対象へ加えて走査を続ける。
 /// 再帰せずキューで反復し、対象数が [`MAX_LIST_TABLES`] を超えたら `Err`（DoS 対策）。
+///
+/// 各表の逆参照の走査の前と中に間引き付きの中断確認（`57014`。確認点名 `truncate_closure`）を置く（Issue #3738。
+/// 実行本体が DDL 済みの Tx の事前判定を持たなくなり、閉包の走査の確認点を本体へ移した。中断以外の応答は変わらない）。
 pub(crate) fn truncate_closure_in_txn(
     write_txn: &redb::WriteTransaction,
     tables: &[String],
     behavior: super::DropBehavior,
-) -> std::result::Result<TruncateClosure, TruncateClosureError> {
-    truncate_closure_scan_in_txn(write_txn, tables, behavior, false)
-}
-
-/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
-/// DDL 済みの Tx のトリガの事前判定だけが使う。既存の `TRUNCATE` の実行・他の呼び出しは変えない）。
-pub(crate) fn truncate_closure_interruptible_in_txn(
-    write_txn: &redb::WriteTransaction,
-    tables: &[String],
-    behavior: super::DropBehavior,
-) -> std::result::Result<TruncateClosure, TruncateClosureError> {
-    truncate_closure_scan_in_txn(write_txn, tables, behavior, true)
-}
-
-/// 中断確認の有無を切り替える本体（`interruptible` が偽なら従来と完全に同一）。
-fn truncate_closure_scan_in_txn(
-    write_txn: &redb::WriteTransaction,
-    tables: &[String],
-    behavior: super::DropBehavior,
-    interruptible: bool,
 ) -> std::result::Result<TruncateClosure, TruncateClosureError> {
     let mut all: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -139,15 +122,8 @@ fn truncate_closure_scan_in_txn(
     let mut cursor = 0usize;
     while let Some(parent) = all.get(cursor).cloned() {
         cursor += 1;
-        if interruptible {
-            crate::interrupt::check_reason_at("truncate_closure")
-                .map_err(CatalogError::Interrupted)?;
-        }
-        let referencing = if interruptible {
-            super::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?
-        } else {
-            referencing_foreign_keys_in_txn(write_txn, &parent)?
-        };
+        crate::interrupt::check_reason_at("truncate_closure").map_err(CatalogError::Interrupted)?;
+        let referencing = super::referencing_foreign_keys_interruptible_in_txn(write_txn, &parent)?;
         let mut children: Vec<String> = referencing
             .into_iter()
             .map(|(child, _)| child.name)
@@ -1663,10 +1639,10 @@ mod tests {
         assert_eq!(fired_sites().first().copied(), Some("trigger_walk"));
     }
 
-    /// `TRUNCATE` の対象集合: 新しい版だけが走査の確認点で中断し、従来の版は同じスコープでも確認しない。
-    /// `RESTRICT` で参照元が見つかる場合も、走査の前に確認されるので中断が優先される。
+    /// `TRUNCATE` の対象集合: 閉包の走査は確認点（`truncate_closure`）で中断する。`RESTRICT` で参照元が見つかる
+    /// 場合も、走査の前に確認されるので中断が優先される（Issue #3738）。
     #[test]
-    fn truncate_closure_checks_only_in_the_interruptible_variant() {
+    fn truncate_closure_checks_for_interrupt_before_scanning() {
         use super::super::DropBehavior::{Cascade, Restrict};
         let (storage, _g) = open("dep-trunc-interrupt");
         storage.create_table(&parent_table("a")).expect("a");
@@ -1676,15 +1652,7 @@ mod tests {
             let names = vec!["a".to_string()];
             let _ = crate::interrupt::take_site_log();
             let _scope = cancel_on_nth_poll(1);
-            let plain = truncate_closure_in_txn(&txn, &names, behavior);
-            assert!(
-                !matches!(plain, Err(TruncateClosureError::Catalog(_))),
-                "{plain:?}"
-            );
-            assert!(fired_sites().is_empty());
-            let _ = crate::interrupt::take_site_log();
-            let err = truncate_closure_interruptible_in_txn(&txn, &names, behavior)
-                .expect_err("interrupted");
+            let err = truncate_closure_in_txn(&txn, &names, behavior).expect_err("interrupted");
             assert!(
                 matches!(
                     err,

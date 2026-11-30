@@ -1114,12 +1114,11 @@ fn trigger_world_counts<'a>(
     .map(|q| tx_rows(core, session, txn, q))
 }
 
-/// DDL 済みの Tx の UPDATE・DELETE は、行・文トリガ（外部キーの波及先を含む）を発火させ、同じ DDL を自動コミットで
-/// 確定させた世界の Tx と同じ結果・同じ行数になる（Issue #3737 で事前拒否を外した。発火件数は絶対値も固定）。
-/// TRUNCATE 起点・`UPDATE ... FROM`・`DELETE ... USING` は書き込みの前に固定の `0A000` で拒否される（Issue #3546。
-/// 受け皿は #3738・#3691。0 件でも拒否）。`INSERT` 起点は main と同じく通る。拒否された Tx は部分適用を残さない。
+/// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE は、行・文トリガ（外部キーの波及先を含む）を発火させ、同じ DDL を自動コミットで
+/// 確定させた世界の Tx と同じ結果・同じ行数になる（Issue #3737・#3738 で事前拒否を外した。発火件数は絶対値も固定）。
+/// `UPDATE ... FROM`・`DELETE ... USING` は書き込みの前に固定の `0A000` で拒否される（Issue #3546。受け皿は #3691。0 件でも拒否）。`INSERT` 起点は main と同じく通る。拒否された Tx は部分適用を残さない。
 #[test]
-// tracked: #3533, #3738, #3691
+// tracked: #3533, #3691
 fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle() {
     let row = |ev: &str, tbl: &str| {
         format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
@@ -1256,6 +1255,8 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
             | "after-row-delete"
             | "stmt-update-zero-rows"
             | "stmt-delete"
+            | "truncate-stmt"
+            | "truncate-cascade-child"
             | "fk-cascade-delete-child" => Some(1),
             "row-update-zero-rows" => Some(0),
             _ => None,
@@ -1351,11 +1352,11 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
 }
 
 /// 他テナントのトリガは自テナントの判定に影響しない（トリガは自テナントの SCHEMA の表にだけ定義でき、判定は
-/// 自テナントの定義だけを引く）。自テナントのトリガは UPDATE で発火し（Issue #3737）、savepoint 内の TRUNCATE の拒否は
-/// `ROLLBACK TO` で Tx へ復帰できる。
+/// 自テナントの定義だけを引く）。自テナントのトリガは UPDATE・TRUNCATE で発火し（Issue #3737・#3738）、savepoint 内の
+/// TRUNCATE の発火と対象表の削除は `ROLLBACK TO` で戻る。
 #[test]
-// tracked: #3533, #3738
-fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
+// tracked: #3533
+fn trigger_firing_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
     let (core, _guard) = new_core("sql80-trg-reject-tenant");
     trigger_world(&core, &[]);
     // bob が自分のテナントの SCHEMA・表にトリガを張る。alice の表とは別の関係で、alice の UPDATE は通る。
@@ -1425,7 +1426,7 @@ fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint()
         tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit"),
         0
     );
-    // TRUNCATE は事前拒否のまま（受け皿は #3738）。savepoint 内の拒否は ROLLBACK TO で復帰できる。
+    // TRUNCATE も発火し（Issue #3738）、savepoint 内の発火と削除は ROLLBACK TO で戻る。
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     core.execute_sql_in_session(
         &ctx("alice"),
@@ -1442,13 +1443,26 @@ fn trigger_rejection_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint()
         "ALTER TABLE audit ADD COLUMN z INTEGER",
     );
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT sp");
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE s.tt");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "TRUNCATE s.tt"),
-        "0A000"
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit"),
+        1
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM s.tt"),
+        0
+    );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO sp");
     assert_eq!(txn.status(), TransactionStatus::InTransaction);
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit"),
+        0
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM s.tt"),
+        1
+    );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT n FROM audit"), Ok(0));
 }
@@ -1488,10 +1502,10 @@ fn principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction() {
 }
 
 /// 未修飾名の UPDATE・DELETE・TRUNCATE も、`search_path` 解決後の内部キーでトリガを判定する
-/// （解決前の裸の名前でトリガを引き損ねて素通りしない。UPDATE は発火、TRUNCATE は拒否）。
+/// （解決前の裸の名前でトリガを引き損ねて素通りしない。UPDATE・TRUNCATE とも発火）。
 #[test]
-// tracked: #3533, #3738
-fn trigger_rejection_uses_the_search_path_resolved_table() {
+// tracked: #3533
+fn trigger_firing_uses_the_search_path_resolved_table() {
     let (core, _guard) = new_core("sql80-trg-searchpath");
     trigger_world(
         &core,
@@ -1523,7 +1537,7 @@ fn trigger_rejection_uses_the_search_path_resolved_table() {
         1
     );
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    // TRUNCATE の未修飾名は解決後のキーで拒否される（受け皿は #3738）。
+    // TRUNCATE の未修飾名も解決後のキーで発火する（Issue #3738）。
     core.execute_sql_in_session(
         &ctx("alice"),
         &mut session,
@@ -1538,9 +1552,14 @@ fn trigger_rejection_uses_the_search_path_resolved_table() {
         &mut txn,
         "ALTER TABLE audit ADD COLUMN z INTEGER",
     );
+    tx_ok(&core, &mut session, &mut txn, "TRUNCATE tt");
     assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "TRUNCATE tt"),
-        "0A000"
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit"),
+        1
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT n FROM s.tt"),
+        0
     );
 }
 
@@ -1819,11 +1838,14 @@ fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_
     // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE,
     // 文の対象に足す発火するトリガの DDL)。
     // `s.chi` のトリガは UPDATE・TRUNCATE だけなので、`s.tt`・`s.par` の UPDATE・DELETE は成功し、`TRUNCATE s.par CASCADE` は
-    // 子表 `s.chi` の TRUNCATE トリガで固定の `0A000` になる。最後の 4 行は、対象の表（`s.tt`）や波及先（`s.chi`）が発火する
+    // 子表 `s.chi` の TRUNCATE トリガを発火して成功する（Issue #3738）。最後の 4 行は、対象の表（`s.tt`）や波及先（`s.chi`）が発火する
     // 行トリガを持つ UPDATE・DELETE（Issue #3737）で、判定だけでなく本体の実行の途中でも 57014 になり復帰できる。
     let none: &[&str] = &[];
     let tt_u = &["CREATE TRIGGER g3 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"][..];
     let tt_d = &["CREATE TRIGGER g3 AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"][..];
+    let tt_t = &[
+        "CREATE TRIGGER g3 BEFORE TRUNCATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+    ][..];
     let chi_d =
         &["CREATE TRIGGER g3 AFTER DELETE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()"][..];
     for (label, sql, path, expected, extra_triggers) in [
@@ -1845,8 +1867,15 @@ fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_
             "truncate-cascade",
             "TRUNCATE s.par CASCADE",
             false,
-            Some("0A000"),
+            None,
             none,
+        ),
+        (
+            "truncate-fires-statement-trigger",
+            "TRUNCATE s.tt",
+            false,
+            None,
+            tt_t,
         ),
         (
             "unqualified-search-path",
