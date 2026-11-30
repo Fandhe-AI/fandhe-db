@@ -141,6 +141,45 @@ fn truncate_sees_a_foreign_key_dropped_in_the_same_txn() {
     check(&o, "f5", &["Truncate("], &["", "1", ""], &["", "1", ""]);
 }
 
+/// 同じ Tx で作った公開（SCHEMA なし）の表: 新しい表（`pn`）が対象の列挙に入る形と、新しい子表（`pk → pr`）が `CASCADE` の閉包に
+/// 加わる形。簡易・拡張とも基準と一致する（SCHEMA 配下の表を作った Tx の拡張クエリの拒否とは別）。`s.t` の文トリガも発火する。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn truncate_of_public_tables_created_in_the_same_txn() {
+    let o = run(
+        "f6",
+        &[
+            "CREATE TABLE pn (id BIGINT PRIMARY KEY)",
+            "CREATE TABLE pk (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES pr)",
+        ],
+        &PUB,
+        &[
+            "SAVEPOINT sp",
+            "TRUNCATE pr",
+            "ROLLBACK TO sp",
+            "TRUNCATE pn, pr, s.t CASCADE",
+        ],
+        &[
+            ATTR,
+            "SELECT id FROM pk",
+            "SELECT id FROM pr",
+            "SELECT id FROM pn",
+        ],
+    );
+    check(
+        &o,
+        "f6",
+        &[
+            "Savepoint",
+            "0A000: feature not supported: cannot truncate a table referenced in a foreign key constraint: table \"pk\" references \"pr\" [Failed]",
+            "Rollback",
+            "Truncate(TruncateOutcome { cascaded: [\"pk\"] }) [InTransaction]",
+        ],
+        &["g_t,TRUNCATE,NULL,NULL", "", "", ""],
+        &["g_t,TRUNCATE,NULL,NULL", "", "", ""],
+    );
+}
+
 /// 同じ Tx で作った SCHEMA 配下の子表（`s.kid → s.pq`）が閉包に加わる。簡易クエリは基準と一致して `RESTRICT` で `0A000`・`CASCADE` で
 /// 空になる。拡張クエリは、SCHEMA 配下の関係を作った Tx の後続文が固定文言の `0A000` のまま（基準より広く通らず、部分適用なし）。
 // tracked: #3533
@@ -469,4 +508,85 @@ fn failed_truncate_leaves_no_partial_application_and_recovers_with_rollback_to()
     assert_eq!(o.stmts[3], failed);
     assert_eq!(o.in_tx, [NONE, ROWS3, "ROWS []", NO_PUBX]);
     assert_eq!(o.after, o.in_tx);
+}
+
+/// 同じ Tx で外部キーを足した表（`pt.pid → pr`）を閉包に含む `TRUNCATE pr, s.t CASCADE` の中断: 確認点を 0 から全回数まで掃引し、
+/// どこで `57014` にしても Tx は `Failed`・`ROLLBACK TO` で復帰して部分適用（行の削除・発火）が残らない。確認点には閉包の走査
+/// （`truncate_closure`）が含まれ、全回数ぶんなら完了して `pt` が空になる。
+#[test]
+fn cancellation_sweep_over_a_closure_built_from_a_foreign_key_added_in_the_same_txn() {
+    use engine::interrupt::{
+        checks_seen, install_fire_after_checks_counting_immediate, probe_fired_site,
+    };
+    let (core, _g) = new_core("sql3738-closure-sweep");
+    let mut s = ddl_session();
+    for q in SETUP.iter().chain(PUB.iter()) {
+        auto(&core, "alice", &mut s, q);
+    }
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    for q in [
+        "ALTER TABLE pt ADD COLUMN pid BIGINT",
+        "ALTER TABLE pt ADD CONSTRAINT fk_tp FOREIGN KEY (pid) REFERENCES pr",
+        "SAVEPOINT sp",
+    ] {
+        tx_ok(&core, "alice", &mut s, &mut txn, q);
+    }
+    let stmt = "TRUNCATE pr, s.t CASCADE";
+    let probes = [
+        "SELECT id FROM pt ORDER BY id",
+        "SELECT id FROM pr",
+        "SELECT id FROM s.t ORDER BY id",
+        "SELECT tg FROM audit",
+    ];
+    fn state<'a>(
+        core: &'a EngineCore,
+        s: &mut SessionState,
+        txn: &mut SessionTransaction<'a>,
+        probes: &[&str],
+    ) -> Vec<String> {
+        probes
+            .iter()
+            .map(|q| crate::sql3737_common::probe_in_tx(core, s, txn, q))
+            .collect()
+    }
+    let base = state(&core, &mut s, &mut txn, &probes);
+    assert_eq!(base, ["1;2", "1", "1;2;3", ""]);
+    let total = {
+        let g = install_fire_after_checks_counting_immediate(u32::MAX);
+        let r = tx(&core, "alice", &mut s, &mut txn, stmt);
+        let seen = checks_seen();
+        drop(g);
+        assert!(r.is_ok(), "{}", brief(&r));
+        seen
+    };
+    assert_eq!(state(&core, &mut s, &mut txn, &probes), ["", "", "", "g_t"]);
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+    assert!(total > 6, "{total} check points");
+    let mut sites = std::collections::BTreeSet::new();
+    for n in 0..total {
+        let (r, site) = {
+            let _g = install_fire_after_checks_counting_immediate(n);
+            let r = tx(&core, "alice", &mut s, &mut txn, stmt);
+            (r, probe_fired_site())
+        };
+        let e = r.expect_err(&format!("n={n}: must be interrupted"));
+        assert_eq!(e.wire_code(), "57014", "n={n}");
+        sites.insert(site.unwrap_or_else(|| panic!("n={n}: no site")));
+        assert_eq!(txn.status(), TransactionStatus::Failed, "n={n}");
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+        assert_eq!(
+            state(&core, &mut s, &mut txn, &probes),
+            base,
+            "n={n}: partial application"
+        );
+    }
+    assert!(sites.contains("truncate_closure"), "{sites:?}");
+    {
+        let _g = install_fire_after_checks_counting_immediate(total);
+        let r = tx(&core, "alice", &mut s, &mut txn, stmt);
+        assert!(r.is_ok(), "{}", brief(&r));
+    }
+    assert_eq!(state(&core, &mut s, &mut txn, &probes), ["", "", "", "g_t"]);
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
 }
