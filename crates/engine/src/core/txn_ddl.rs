@@ -225,9 +225,10 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する。
-/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
+/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
-/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。
+/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
+/// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
@@ -957,16 +958,16 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`）は、DROP の後と
+                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`）は、DROP の後と
                 // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
                 // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
-                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3533）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
-                // 名前を変えないため `ADD COLUMN` 等と同じく重ね見（`sql::txn_overlay`）で新しいスキーマを見る。
+                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3693）。`ADD CONSTRAINT`・`DROP CONSTRAINT`・
+                // `ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、`ADD COLUMN`
+                // 等と同じく実行・解析とも write txn／重ね見（`sql::txn_overlay`）で新しいスキーマを見る（Issue #3740）。
                 let removes_name = matches!(
                     stmt,
                     crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
                         | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
-                        | crate::sql::allowlist::ValidatedAlterTable::DropConstraint(_)
                 );
                 txn.mark_ddl_done(removes_name, evict);
                 Ok(SqlOutcome::AlterTable(outcome))
