@@ -40,6 +40,7 @@ mod sql3702_txn_restart_numbering;
 mod sql3719_txn_trigger_body_schema;
 mod sql3720_txn_after_drop_view;
 mod sql3721_txn_explain_after_drop;
+mod sql3722_txn_explain_insert_select;
 mod sql3737_arena_cache_reuse;
 mod sql3737_boundary_texts;
 mod sql3737_common;

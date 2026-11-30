@@ -119,17 +119,20 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed` を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。`INSERT ... SELECT` は内側 SELECT の束縛が未結線。独自の read txn を開く）
+/// - `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。独自の read txn を開く）
 /// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
+///
+/// `EXPLAIN INSERT ... SELECT` は、内側が本体と同じ判定（[`post_ddl_read_allowed`]）を通り、かつ `EXPLAIN SELECT` 側の
+/// 判定も通る形だけ受理する（Issue #3722。2 つの積なので本体より広がらない。許可する形を広げるのは #3695）。
 ///
 /// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
 /// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3694）。
 /// `dropped` の Tx も同じ `Writer` 経路で受理する（Issue #3721。消えた表・ビューは解析段の重ね見と write txn の読み取りで
 /// `42P01` になる。`EXPLAIN ANALYZE` の内側の DML は実行経路が許可リスト・トリガ判定を再適用する）。
 /// `EXPLAIN`（ANALYZE なし）は計画と世代照合だけで完結するため `USING PLAN` を伴う形も受理する。
-fn explain_allowed_after_ddl(parsed: &ParsedSql) -> bool {
-    explain_allowed_after_ddl_inner(parsed, false)
+fn explain_allowed_after_ddl(session: &SessionState, parsed: &ParsedSql) -> bool {
+    explain_allowed_after_ddl_inner(session, parsed, false)
 }
 
 fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: bool) -> bool {
@@ -144,18 +147,34 @@ fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: boo
     }
 }
 
-fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
+fn explain_allowed_after_ddl_inner(
+    session: &SessionState,
+    parsed: &ParsedSql,
+    analyze: bool,
+) -> bool {
     use crate::sql::explain_analyze::ExplainAnalyzeDmlTarget;
     use crate::sql::explain_dml::ExplainDml;
     use crate::sql::insert_explain::ExplainInsertTarget;
     let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
     let dml_ok = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
-    let insert_ok = |t: &ExplainInsertTarget| matches!(t, ExplainInsertTarget::Values(_));
+    // Issue #3722: `INSERT ... SELECT` は内側 SELECT が本体と同じ許可判定を通る形だけ受理する。
+    let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
+        ExplainInsertTarget::Values(_) => true,
+        ExplainInsertTarget::Select { insert, inner } => {
+            post_ddl_read_allowed(session, &insert.query)
+                && match inner {
+                    crate::sql::insert_explain::InsertSelectExplainInner::Constant => true,
+                    crate::sql::insert_explain::InsertSelectExplainInner::Target(t) => {
+                        explain_target_allowed(t, analyze)
+                    }
+                }
+        }
+    };
     match parsed {
         ParsedSql::Statement(Statement::Explain(t)) => target_ok(t),
-        ParsedSql::ExplainInsert(t) => insert_ok(t),
+        ParsedSql::ExplainInsert(t) => insert_ok(t, analyze),
         ParsedSql::ExplainDml(d) => dml_ok(d),
-        ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(inner, analyze),
+        ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(session, inner, analyze),
         // `EXPLAIN (VERBOSE)` は `output:` の列導出（Describe）が確定済みカタログを引くため未結線（#3533）。
         ParsedSql::ExplainVerbose(_) => false,
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
@@ -163,7 +182,7 @@ fn explain_allowed_after_ddl_inner(parsed: &ParsedSql, analyze: bool) -> bool {
         // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => dml_ok(d),
-            ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t),
+            ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
         },
         _ => false,
     }
@@ -352,8 +371,8 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::ExplainAnalyzeDml(_) => {
             // Issue #3721: 表・索引を DROP した Tx（`dropped`）も #3550 と同じ `Writer` 経路で受理する。消えた表・ビューは
             // 解析段の重ね見と write txn の読み取りで `42P01`／`42P10`／`42704` になる。`EXPLAIN ANALYZE` の内側の DML は
-            // 実行経路で許可リスト・トリガ判定を再適用する。形の列挙は変えない（残る形の受け皿は #3694・#3722）。
-            !removed && !schema_changed && explain_allowed_after_ddl(parsed)
+            // 実行経路で許可リスト・トリガ判定を再適用する。形の列挙は変えない（残る形の受け皿は #3694）。
+            !removed && !schema_changed && explain_allowed_after_ddl(session, parsed)
         }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }
