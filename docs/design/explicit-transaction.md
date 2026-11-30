@@ -2108,6 +2108,65 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   3 テナント・SCHEMA 配下の同名 SEQUENCE・残す拒否・未修飾名の解決）、`sql3554_txn_extended_after_object_ddl.rs`（DDL 前に Parse した文）、wire の
   `sql80_txn_object_ddl.rs`（psql 形の明示 Tx・暗黙 Tx）。拒否を受理へ変えた既存テスト（`sql3554_txn_object_ddl_forms.rs`・`sql80_txn_object_ddl.rs`）の注記も整理した。
 
+## #3721 の実装記録（DROP の後の `EXPLAIN` の受理。SQL-80・SQL-75・TASK-349 のポインタ。親 #3533。#3549・#3550 の残件）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は未実施（#3698）。
+
+- **原則**: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN`・`EXPLAIN ANALYZE` を、#3550 で結線済みの形（`explain_allowed_after_ddl`）に限って受理する。
+  `check_post_ddl_statement` の EXPLAIN の腕から `!txn.ddl_dropped()` を外しただけで、形の列挙・`removed`・`schema_changed` の拒否は変えない。
+  `dropped` の Tx の読み取り源は常に `Writer`（write txn）で、#3550 と同じ経路を通る。
+- **「計画が一致する」の定義**: 主オラクルは、同じ DROP を autocommit で確定させた別 DB の、DDL を積んでいない Tx の `EXPLAIN`
+  （出力と `wire_code`）。例外（V4）は集計（確定済みでは `visible_bitmap_cache`）・スカラー索引・HNSW を表示しうる形で、`Writer` の実行器は
+  brute-force のため `full_scan`／`plain_scan` を表示する。基準は「DROP を積んでいない DDL 済みの Tx（#3550）と一致」。
+  世代を鍵にするキャッシュには write txn の内容を載せない（確定済みの計画に合わせるための引き込みはしない）。
+- **消えたもの**: 消えた表・CASCADE で消えたビューは解析段の重ね見で `42P01`。消えた一意索引は write txn のスキーマから制約が外れ、
+  `ON CONFLICT (列)` は `42P10`、`ON CONSTRAINT <索引名>` は `42704`。消えた GIN 索引の宣言は表示から消え、`ROLLBACK`・DROP 前への `ROLLBACK TO` で復活する。
+- **トリガ判定**: `EXPLAIN ANALYZE <DML>` は実行経路（`execute_in_active_txn_inner`）が `check_post_ddl_statement`・`check_post_ddl_triggers`
+  を書き込みの前に再適用するため、トリガ付きの表への実行は `0A000`（受け皿 #3692）。静的な `EXPLAIN INSERT／UPDATE／DELETE` は書き込まず、
+  計画もトリガに依存しないためトリガ判定を足さない。
+- **索引名の種別判定**: 解析段の `reclassify_write_to_view_error_for` は確定済みカタログだけを見るため、同じ Tx で DROP した索引名を DML の対象にすると
+  `42809` になり、DROP を確定させた世界（`42P01`）と食い違った。補正は `reclassify_dropped_index_in_parse` の 1 か所に寄せ、`WrongObjectType` を受けたとき、
+  確定済みに索引が在り write txn に索引・ビュー・SEQUENCE のいずれも無い場合だけ `42P01` へ写す（`reclassify_dropped_index_name`。
+  `NonTableProbe::index_presence` の点照会でエラー経路のみ・走査は増やさない。照会の失敗は既存の写像で返す。点照会の窓口が無い autocommit・DDL なしの Tx は不変）。
+  適用する入口は、簡易クエリの `parse_tokens_gated`（PREPARE・カーソル・トリガ本体・ルーチン本体・`DO` も同じ入口を通る）と、拡張クエリの Parse
+  （`parse_sql_prepared_for_tenant_in_session`。Describe・`refresh_prepared_in_txn`・Bind の再 Parse はこの Parse の結果か、DROP の前に成功した文の再 Parse）。
+  当初は簡易クエリの入口だけに入れていたため、拡張クエリの Parse は `42809` のままだった（codex の指摘）。`EXPLAIN` なしの DML も同じ応答になる。
+- **残す拒否**: DROP の後の `COPY`・`EXPLAIN (VERBOSE)`・`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`・具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN`・
+  `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
+- **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、
+  `sql3550`・`sql3551` の拒否固定テストを受理へ更新。
+- **追加テスト（監査後）**: `sql3721` に、`EXPLAIN ANALYZE` の `UPDATE`／`DELETE`／`INSERT`（トリガの無い表の実行・行数・ROLLBACK・COMMIT 後の中身をオラクルと一致、
+  一意索引を DROP した Tx だけ重複が通る）、トリガ付きの表への 3 イベントの `0A000`（実行前。拒否後に表の中身が不変）、`ROLLBACK TO`（DROP の後の savepoint へ
+  戻っても DROP は有効、DROP の前へ戻すと DROP 前の計画・索引・`23505` が見える）、`search_path = public, s` の同名の表・索引（自テナントの SCHEMA に有る／無い、
+  他テナントの SCHEMA に同名が有る／無い core で出力・文言が同一）、索引名の再利用（表で再利用した Tx は `removed` 相当で全 DML が `0A000`、索引で再利用した
+  場合はオラクルと一致）、集計・スカラー索引・GIN・HNSW 宣言の形、他接続（同テナント・他テナント）の `EXPLAIN` を足した。`sql3551` に拡張クエリの再 Parse
+  （DROP の前に Parse した文の Bind／Execute と DROP の後に Parse した文が簡易クエリ・オラクルと一致、`EXPLAIN ANALYZE INSERT` の ROLLBACK／COMMIT）を足した。
+  `sql3550` の `copy_is_rejected_after_drop` は `DROP INDEX`・`DROP TABLE` の両方の後の `COPY`（`TO`・`FROM` とも `0A000`・Tx は `Failed`）を旧テストの範囲へ戻した。
+- **「DDL を積んでいない Tx と一致」の扱い**: 計画の表示が変わる形は 3 種類で、いずれも DROP を積まない DDL 済みの Tx（#3550）と表示まで一致し、
+  オラクル（DROP を確定させた DB）との差は表示（と HNSW の近似）に限った。
+  - 集計（`count`・`sum` 等）: オラクルは `visible_bitmap_cache`、`Writer` の実行器は `full_scan`（`access_path` の 1 行）。結果行・実行行数は一致。
+  - スカラー索引（等価・積集合）・HNSW 宣言を持つ表（`--hnsw-scope declared`）: `ann_plan:`・`scalar_plan:` が `plain_scan_engine`／`plain_scan` になり、
+    `ANALYZE` の `hnsw_index_cache:`・`hnsw_exact_scan:` の 2 行が出ない。その行以外と `actual_rows` は一致。結果行は、HNSW 宣言が残る確定済みの世界の
+    近似結果ではなく、HNSW 宣言も消した世界（厳密な全走査）と一致する（`Writer` の実行器は常に厳密。近似より良い側で、#3550 から既存の V4）。
+  - 非 UNIQUE のスカラー索引を持たない単純な述語（`WHERE grp = 1`）はオラクルでも `plain_scan` で、差はない。
+- **束縛ロールの権限**: DDL 権限を持つセッションは所有者相当で ACL を飛ばす設計のため、DROP を積んだ Tx の `EXPLAIN`・`EXPLAIN ANALYZE`（SELECT・INSERT・UPDATE・DELETE、
+  他ロールの表・列）はオラクルと同じ結果（受理）になる。ACL が効くロール（DDL 権限なし）は DROP 自体が `42501` で `dropped` に到達しないため、「DROP の後の ACL 拒否」は
+  現状の設計では到達できない（その事実を `acl_enforced_role_cannot_reach_the_dropped_state` が固定する）。拒否後の表の中身の不変は、Tx 内の savepoint 巻き戻しでも
+  消えるため「実行前の拒否」の直接の証明ではない。
+- **比較していない形**: `USING PLAN` を伴う `SELECT`・`EXPLAIN (VERBOSE)`・`EXPLAIN INSERT ... SELECT`・`UPDATE ... FROM`／`DELETE ... USING`・`COPY` は拒否のまま（上の受け皿）。
+  `DROP VIEW` の後の `EXPLAIN` は #3720（#3733）の結線で受理され、下の「DROP VIEW の後」で固定した。
+- **DROP VIEW の後（#3720 の結線後）**: 追加で固定した範囲は、消えたビュー（`public.` 修飾も）への `EXPLAIN`・`EXPLAIN ANALYZE`（SELECT・INSERT・UPDATE・DELETE）と実行が
+  DROP 確定後の世界と文言まで一致した `42P01`、`search_path` の後順位に同名の表があればその表の計画・結果、基表の `EXPLAIN`・`EXPLAIN ANALYZE`・実行の一致、
+  CASCADE の連鎖（`42P01`・基表は受理）と matview を道連れにした CASCADE（`removed` のまま基表の `EXPLAIN` も `0A000`。受け皿 #3693）、`ROLLBACK`・DROP の前後の
+  savepoint への `ROLLBACK TO`、DROP の前後に Parse した拡張クエリと簡易クエリの一致、他テナントの SCHEMA の `hidden.v` の有無で応答が同一であること。
+  `view_definition_overlaid`（書き込み先の分類）と `reclassify_dropped_index_name`（索引名の再分類）は、前者が write txn のカタログに無いビュー名を `None` とし、
+  後者は `WrongObjectType` を受けたときだけ働くため、二重に適用されず判定順も衝突しなかった（消えたビュー名は `42P01`、消えた索引名は従来どおり `42P01`）。
+- **生存ビューは閉じたまま**: `DROP VIEW`・`DROP TABLE`・`DROP INDEX` の後、残ったビュー（自動更新可・不可・INSTEAD OF トリガ付きの SCHEMA 配下）への読み取り・
+  `EXPLAIN ANALYZE` を含む書き込みはすべて実行前に `0A000`（ビュー展開は #3550 から既存の拒否）。オラクルが受理する形も `0A000` で閉じ、トリガを素通りして実行される形は無く、
+  COMMIT 後の基表・SCHEMA の表の中身も不変。ビューへの `EXPLAIN INSERT`／`UPDATE`／`DELETE` は DROP の有無によらずオラクルと同じ拒否。
+- **監査**: security-auditor が 09fc1678 を読み取り専用で監査。P0 なし。P1 は比較基準の読み替え（上の「一致」の定義）、P2 は COPY 拒否固定の欠落と
+  `EXPLAIN ANALYZE`・`search_path` のテスト不足で、いずれも上のとおり対応した。
+
 ### #3720 の実装記録（DDL 済みの Tx で DROP VIEW の後の参照を受理する。SQL-80 ポインタ）
 
 - **印の規則**: `DROP VIEW` は `DROP TABLE` と同じ `dropped` にした。`IF EXISTS` の no-op は印を立てない。CASCADE が matview を道連れにした形だけ `removed`（`materialized_view_columns` が確定済みカタログを読むため。受け皿 #3693）。

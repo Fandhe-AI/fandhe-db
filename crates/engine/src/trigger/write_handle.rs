@@ -371,4 +371,8 @@ impl crate::sql::txn_overlay::NonTableProbe for TriggerWriteHandle<'_> {
     ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
         crate::catalog::non_table_relation_presence_with(self.write_txn, tables, key)
     }
+
+    fn index_presence(&self, key: &str) -> crate::catalog::Result<bool> {
+        crate::catalog::index_exists_in_source(self.write_txn, key)
+    }
 }
