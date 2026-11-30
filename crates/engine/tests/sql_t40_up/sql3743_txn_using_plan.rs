@@ -159,6 +159,8 @@ fn in_oracle_tx(w: &World, tenant: &str, sqls: &[&str]) -> Vec<Obs> {
     out
 }
 
+// `EXPLAIN ANALYZE ... USING PLAN` の拒否は意図した仕様（オラクルと一致）。
+// intentional: docs/design/explain-search-engine-exposure.md
 #[test]
 fn using_plan_select_after_ddl_matches_the_committed_ddl_oracle() {
     let queries = [
