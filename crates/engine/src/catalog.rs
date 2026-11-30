@@ -19593,17 +19593,6 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
     sequence::sequence_exists_in(src, key)
 }
 
-/// [`truncate_closure_in_txn`] の、各表の逆参照の走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。DDL 済みの Tx の
-/// トリガの事前判定だけが使う）。本体は `dependency` モジュール。再公開の宣言を増やさず、行番号に依存する検査
-/// （`tests/table_rls/table_generation_bump_coverage.rs`）の対象行を動かさないため、ここに薄い入口として置く。
-pub(crate) fn truncate_closure_interruptible_in_txn(
-    write_txn: &redb::WriteTransaction,
-    tables: &[String],
-    behavior: DropBehavior,
-) -> std::result::Result<dependency::TruncateClosure, TruncateClosureError> {
-    dependency::truncate_closure_interruptible_in_txn(write_txn, tables, behavior)
-}
-
 /// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を
 /// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
 /// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。

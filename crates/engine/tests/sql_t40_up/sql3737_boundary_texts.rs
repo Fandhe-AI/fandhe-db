@@ -272,9 +272,9 @@ fn foreign_schema_objects_look_like_missing_ones() {
     }
 }
 
-/// B4: 子表の文トリガ（波及する DELETE の起点）と TRUNCATE の固定文言は、対象の有無・名前・件数で変わらず、
-/// 名前・件数を含まない（`to_string()` の比較）。
-// tracked: #3533, #3738
+/// B4: 子表の文トリガ（波及する DELETE の起点）と `TRUNCATE ... RESTART IDENTITY`（TRUNCATE トリガあり）の固定文言は、
+/// 対象の有無・名前・件数で変わらず、名前・件数を含まない（`to_string()` の比較。`TRUNCATE` 自体の発火は Issue #3738 で受理）。
+// tracked: #3533
 #[test]
 fn fixed_rejection_texts_do_not_vary_with_the_target() {
     // (表の名前の組, 親の行, 子の行数)
@@ -318,12 +318,12 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
     for t in &child_texts[1..] {
         assert_eq!(t, &child_texts[0]);
     }
-    // TRUNCATE: 行のある・空の・別名の・CASCADE の子の TRUNCATE トリガ。
+    // TRUNCATE ... RESTART IDENTITY: 行のある・空の・別名の・CASCADE 付きの、TRUNCATE トリガを持つ表。
     let mut truncate_texts = Vec::new();
     for (name, rows, stmt_tpl) in [
-        ("tt", 1, "TRUNCATE s.{}"),
-        ("tt_empty_zz", 0, "TRUNCATE s.{}"),
-        ("tt", 1, "TRUNCATE s.{} CASCADE"),
+        ("tt", 1, "TRUNCATE s.{} RESTART IDENTITY"),
+        ("tt_empty_zz", 0, "TRUNCATE s.{} RESTART IDENTITY"),
+        ("tt", 1, "TRUNCATE s.{} RESTART IDENTITY CASCADE"),
     ] {
         let mut extra = vec![
             format!("CREATE TABLE s.{name} (id BIGINT PRIMARY KEY)"),

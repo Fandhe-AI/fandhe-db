@@ -6,7 +6,7 @@
 //! 動かし、文の結果・コマンドタグ・SQLSTATE・文言・監査表の行・対象表の行を比べる（オラクル一致）。発火件数などの
 //! 絶対値も固定する。簡易クエリと拡張クエリ（Parse → Bind → Execute）の両経路で動かす。
 //! `engine` の `execute_sql_in_txn`・`execute_prepared_in_txn`（明示 Tx の production 入口）を使う。
-//! 残る拒否（TRUNCATE 起点・`dropped` の INSERT。受け皿は #3692・#3738）は `sql80_txn_table_ddl.rs` が固定する。
+//! 残る拒否（`dropped` の INSERT。受け皿は #3692。TRUNCATE 起点は #3738 で受理）は `sql80_txn_table_ddl.rs` が固定する。
 
 use std::sync::Arc;
 
