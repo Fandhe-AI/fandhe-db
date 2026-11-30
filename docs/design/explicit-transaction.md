@@ -2269,7 +2269,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 越境: alice の取り直し（`DROP VIEW` → SERIAL の表、`DROP COLUMN` → `ADD COLUMN` の SERIAL）の後の応答は、bob・carol（同じキーの行・SCHEMA の同名表）の有無で `to_string()` まで同じ。他テナントの SCHEMA を指す文は誰も持たない世界と同じ `3F000`。COMMIT した alice の UPDATE・DELETE は bob・carol の行に及ばず、未コミットの DDL・新しい表は別セッションから見えない。private・public の行の別は、可視性の列を SQL から設定できないため固定していない（行の値と SCHEMA の表の分離だけを固定）。
 - 巻き戻し: 取り直しの前の SAVEPOINT への `ROLLBACK TO` で旧い名前・SEQUENCE（採番の続き）が戻り、COMMIT の後の autocommit も何もしなかった世界と一致する。戻した後の積み直しは再び `0A000`。ROLLBACK の後の別接続の書き込み・読み取りは Tx を流さなかった世界と一致する。
 - 入口: 厳格側では拡張クエリの Execute・`COPY FROM`・`COPY TO`・`EXPLAIN` が固定文言の `0A000`、Describe だけは受理。暗黙 Tx は取り直しの後の参照で全体が巻き戻り、取り直しだけなら確定する。
-- 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。
+- 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。制約を消す側は #3740 で `DROP CONSTRAINT` が `removed` を立てなくなったため、RENAME 以外は受理（制約名は関係の名前空間に載らず、基準世界も受理）。
 - 読み取り失敗の故障注入: 外から `Err` を起こせる既存の注入点が無い（SEQUENCE の定義表の破損は表を直接書く単体テストでしか作れない）ため、新設していない。超過は単体テスト、中断は掃引で固定した。
 - 束縛ロールの over-rejection（初期ロール・ACL の対象で、基準世界が受理する文を DDL 済みの Tx が `42501`・`0A000` にする差）は `sql3741_txn_auto_name_matrix.rs` で現状を固定し、`tracked: #3696`（束縛ロールのセッションの Tx 内の権限判定を write txn 対応に揃える受入基準）を付けた。
 
