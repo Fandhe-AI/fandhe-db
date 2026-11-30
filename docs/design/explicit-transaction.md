@@ -780,7 +780,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - `ALTER TABLE` の `ADD CONSTRAINT`（UNIQUE・PRIMARY KEY・CHECK・FOREIGN KEY）・`DROP CONSTRAINT`・`RENAME COLUMN`・`RENAME TO`・`ALTER COLUMN TYPE` の単独形を、明示・暗黙 Tx で受理する。`catalog.rs` の各本体を begin・commit・世代 bump を含まない `*_in_txn` へ切り出し、自動コミット側が同じ本体を呼ぶ（第 2 の実装を作らない）
 - 複数アクションの子: 共有 write txn（明示・暗黙 Tx）の許可リスト（`multi_action_child_in_txn`）は ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT に限り、`DROP EXPRESSION`・制約の追加・削除・型変更を含むと `0A000`（何も適用しない）。`RENAME TO`・`RENAME COLUMN` と他のアクションの混在は、自動コミットと共有 Tx の両方で、構文検証（`into_validated_alter_table`）が `42601` で拒否する。制約の追加・削除・型変更との混在は、自動コミットも `0A000`。自動コミットは `DROP EXPRESSION` を複数アクションの子として受理する（本体は `apply_alter_action_in_txn`）。実行して確認し、`multi_action_alter_with_unsupported_members_is_rejected_by_kind`・`multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit` で固定
 - 既存行の走査・書き換えのループは `interrupt::check_reason` で Tx の期限・切断を検査し、超えたら fail-closed で失敗させる
-- `RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` の後は同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3533）。許可するのは、トランザクション制御（`COMMIT`・`ROLLBACK`・`SAVEPOINT` 系）・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL（`check_post_ddl_statement`）
+- `RENAME TO`・`RENAME COLUMN` の後は同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3693。`DROP CONSTRAINT` は #3740 で受理へ変更）。許可するのは、トランザクション制御（`COMMIT`・`ROLLBACK`・`SAVEPOINT` 系）・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL（`check_post_ddl_statement`）
 - 中断確認: 改名・型変更・制約 DDL の件数に比例するループ（カタログ・台帳・ジョブ・ビュー依存・FK・索引・ポリシー・トリガ・ACL・所有者・SEQUENCE の走査と書き戻し）は、間引き付きの確認（`check_reason_at`。期限と切断の両方を見る）を持つ。段の境目と最終確認は間引きなしの即時確認（`check_now_at`。期限と切断の両方）で、最終確認は中断できる処理の最後に置く。文の原子性と中断の原則: 中断できる処理（redb への書き込み・走査・表世代の更新）と、取り消せない処理（commit_log のフレームへの DDL 印の追加。上限超過の印を含む）を分ける。取り消せない処理は、中断できる処理と最終の即時確認がすべて終わった後に 1 回で一括適用し、適用中は中断しない。中断した文はフレームを一切変えない（中断の後に `rollback_ddl_to` で戻す設計は採らない）。経路ごとの順序: (1) 共有 write txn の制約の追加・削除・列追加などは、本体の後に合流点 `alter_table_in_shared_txn` が、表世代の更新、最終確認 `ddl_final`、対象表の DDL 印の順で行う（自動コミットは `confirm_ddl_then_note` が同じ順）。(2) 表改名・列改名・型変更・SET SCHEMA の共有本体（`rename_table_key_in_txn`・`alter_table_rename_column_in_txn`・`alter_column_type_in_txn`）は、最終確認も DDL 印の記録も持たず、DDL 印の候補（表名の一覧）を返すだけにした。最終確認 `ddl_final` と一括適用（`confirm_ddl_records_then_note` → `apply_ddl_records`）は、入口ごとに最後の書き込みの後で 1 回だけ置く。入口は、列改名・型変更が `finish_alter_with_notes`（対象表の世代更新、最終確認、一括適用。自動コミットの入口と共有 Tx の合流点 `alter_table_in_shared_txn_with_notes` が呼ぶ）、表改名が `alter_table_rename`（自動コミット）・`alter_table_rename_in_txn`（共有 Tx）、SET SCHEMA が `alter_table_set_schema_in_txn`（自動コミット専用。Tx 内は `0A000`）。共有本体の中に最終確認を置かない理由は、本体の呼び出し元が本体の後にも書き込みを続け得るため（SET SCHEMA は表改名の本体の後に、索引宣言・GIN の物理テーブル・所有 SEQUENCE・`DEFAULT nextval` の参照名を付け替える）。段の境目の確認は中断するだけで DDL 印を足さないため本体に残す。依存の数・カタログ全体に比例するループ（FK の参照元・SET SCHEMA の索引宣言と所有 SEQUENCE と他表の DEFAULT・台帳とジョブの書き戻しを含む）は、収集側だけでなく後続の反復・書き戻しの側にも確認点を持つ。表の列数・制約数・索引の列数で抑えられるループと、定数のバッチで抑えられるループだけが、確認点を持たない。最終確認の後に残るのは DDL 印の一括適用だけで、適用中は中断しない。`DROP COLUMN` と `DROP SEQUENCE` は Issue #3647 で同じ構造にそろえた（次の項目）。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`（`install_fire_at_nth_check` が、間引き付きと即時の確認の両方を通過回数に数えて、確認点を 1 つずつ発火させる）
 - 中断確認（DROP COLUMN・DROP SEQUENCE。Issue #3647）: 上の構造に `ALTER TABLE ... DROP COLUMN` と `DROP SEQUENCE` をそろえた（SQL-80・TABLE-19・TABLE-24 のポインタ）。依存・状態行・ACL・索引宣言の走査に間引き付きの確認点を置き、`DROP SEQUENCE` は最後の書き込み（ACL の削除）の後に `drop_sequence_final`（即時）を 1 回だけ置く。`DROP COLUMN` の最終確認は従来の `ddl_final`。共有本体は入口ごとの opt-in で、`DROP TABLE`・`DROP SCHEMA CASCADE`・matview の削除・`ALTER SEQUENCE RENAME` は、本体の途中で DDL 印を足す（または本体の後にも書き込みを続ける）ため中断しない版のまま使い、新しい確認点を通らない。`map_sequence_error` に `Interrupted` の腕を足し、自動コミットの SEQUENCE DDL の中断を `57014` にした（従来は `XX000` に落ちていた）。`remove_relation_revisions_in_txn` は `DROP TABLE` からしか呼ばれず、`DROP TABLE` がループの中で DDL 印を先に足すため対象にしていない。固定テスト: `crates/engine/src/catalog/drop_interrupt_tests.rs`
 - SQLSTATE は自動コミットと同じ写像（23505・23514・23503・22P02・42P07・42701・42704・42703）。テスト: `crates/engine/tests/sql_t40_up/sql3552_txn_alter_constraints.rs`。PostgreSQL 17 実機との突き合わせは本環境に実機が無く未実施（既知の PG の SQLSTATE との一致を根拠とした）
@@ -1771,7 +1771,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TABLE`（SERIAL・IDENTITY・所有 SEQUENCE の `evict` がある、または CASCADE で matview が消える） | `removed`（受け皿 #3533） |
 | `DROP INDEX` | `dropped` |
 | `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
-| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` | `removed`（従来どおり。受け皿 #3533） |
+| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -2272,3 +2272,203 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。
 - 読み取り失敗の故障注入: 外から `Err` を起こせる既存の注入点が無い（SEQUENCE の定義表の破損は表を直接書く単体テストでしか作れない）ため、新設していない。超過は単体テスト、中断は掃引で固定した。
 - 束縛ロールの over-rejection（初期ロール・ACL の対象で、基準世界が受理する文を DDL 済みの Tx が `42501`・`0A000` にする差）は `sql3741_txn_auto_name_matrix.rs` で現状を固定し、`tracked: #3696`（束縛ロールのセッションの Tx 内の権限判定を write txn 対応に揃える受入基準）を付けた。
+
+## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
+
+ポインタ: SQL-80・TABLE-45。親 #3692。`check_post_ddl_triggers` の `UPDATE`・`DELETE` の腕（事前の `0A000`）を外し、実行本体の発火に任せる。
+`TRUNCATE` 起点と `dropped` の Tx の `INSERT` の拒否は残す（受け皿は #3738・#3692）。`UPDATE ... FROM`・`DELETE ... USING` は #3691・#3718。
+
+### 発火経路の読み取り元の棚卸し（UPDATE・DELETE 起点）
+
+| 箇所 | 読み取り元 | 結論 |
+| ---- | ---------- | ---- |
+| 発火の計画（`plan_row_triggers`・`plan_child_row_triggers`）と子表の走査（`walk_referential_children`） | write txn（`list_triggers_in_txn`・`referencing_foreign_keys_in_txn`） | 変更なし。DDL を積んだ Tx のトリガ・外部キーを見る |
+| 対象表のスキーマ（`dml_table_schema`・`TriggerWriteHandle::table_schema`・`relation_schema`・`function_def`） | write txn | 変更なし |
+| 参照アクション（`constraint/referential_triggers.rs`） | write txn | 変更なし |
+| トリガ本体の型解決・`42702`・本体 SQL の解析 | write txn（#3719） | 変更なし。UPDATE・DELETE 起点でも同じ読み口 |
+| `defer_not_null_scope_for_update`（NOT NULL 検査の延期） | 確定済みのトリガ定義 | 変更なし。同じ Tx で DDL を積んだ後も、トリガ定義の変更は guarded（#3713）・SCHEMA 配下の表の変更は Tx 内 `0A000` で閉じており、確定済みと食い違う状態に到達しない。`sql3737` の `not_null_deferral_follows_before_row_triggers_after_ddl` が両世界の一致で固定する |
+| `dropped` の Tx（表・索引・ビューを DROP 済み）の UPDATE・DELETE | write txn | 本体が消えた表を読む形は、DROP を確定させた世界と同じ `42P01`（古い定義で通さない）。`sql3720`・`sql3737` が固定する |
+| オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は DDL の段で `42501` となり DDL 済みの Tx に到達しないため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
+| トリガ本体の SQL の権限判定（`plpgsql_trigger_host` の本体解析 → `parse_tokens_gated`） | 確定済み（`BEGIN` 時点のスナップショットを持たないため最新の確定済みの ACL。名前解決だけ write txn の重ね見） | 変更なし。主体は発火元セッションの写し（`trigger::subject::current`）から作る派生セッションで、束縛ロールなら本体の INSERT などにも権限が要る（`42501`）。所有者相当は引かない。権限の変更は guarded で閉じているので、同じ Tx の中で確定済みと食い違う ACL を読む形に到達しない。`sql3737_sessions_and_roles.rs` の `trigger_body_privilege_check_matches_a_tx_without_ddl` が、DDL を積んだ Tx と DDL を確定させた世界の Tx の一致、付与・取り消しで結果が変わることを固定する |
+| 行ポリシー（`CREATE POLICY ... USING`・`WITH CHECK`）の評価（`sql::row_policy::resolve_row_policy`・`sql::policy_eval::compile_in_txn`） | 行を読むのと同じスナップショット（`ReadSource`。DML の書き込みは write txn） | 変更なし。ポリシー定義の変更（CREATE・ALTER・DROP POLICY）の後は guarded（#3713）で閉じており、DDL を積んだ Tx で読むポリシーは確定済みの定義と一致する。各関数の doc が、ポリシーを行と同じスナップショットから 1 回だけ引くこと、再束縛の失敗・破損を `XX000` で拒否し素通しにしないことを述べる（コードで確認）。本変更の UPDATE・DELETE 経路でこの 2 関数の呼び出しは増減していない |
+
+### 中断の確認点
+
+- 事前判定の子表走査だけが持っていた確認点（`trigger_walk`）を、実行本体の子表走査（`inspect_referential_children`）にも入れた。走査は台帳・行の書き込みより前なので、`57014` でも部分適用は残らない。
+- 中断以外の `CatalogError` の写像は従来のまま（`From<CatalogError>`）。変わるのは、自動コミットの経路でも同じ位置で中断できるようになる点だけ。
+- 分割 DML・未結線の経路（`RejectAny`）は変えない。
+
+### テスト
+
+- `sql3737_txn_update_delete_triggers.rs`: 同じ DDL を Tx に積んだ世界と、自動コミットで確定させた世界の Tx を、簡易・拡張の両経路で比べて一致させ、発火件数は絶対値も固定（BEFORE・AFTER × ROW・STATEMENT × UPDATE・DELETE、0 件の文トリガ、`WHEN`・`UPDATE OF`、NEW の書き換えと `RETURNING`、外部キーの波及先、`EXPLAIN ANALYZE`）。巻き戻し（`ROLLBACK TO`・本体の制約違反 `23505`）、3 テナントの境界、キャンセル（`57014`）、本体が DROP 済みの表を読む形、NOT NULL の延期。
+- `sql80_txn_table_ddl.rs`・`sql3720`・`sql3721`: 事前拒否を前提にしていた期待を、発火する期待（オラクル一致＋絶対値）へ更新。TRUNCATE・`UPDATE ... FROM`・`DELETE ... USING` の拒否は維持。
+- wire 層（`sql3737_txn_update_delete_triggers.rs`）: psql 形の BEGIN → DDL → UPDATE／DELETE → COMMIT／ROLLBACK のコマンドタグ、複数文メッセージの暗黙 Tx の巻き戻し、別テナントからの不可視。
+
+### 見送り・残る拒否
+
+- 同じ Tx で対象の表自身を列変更する・`UPDATE OF` に同じ Tx で足した列・同じ Tx で作った表へのトリガは、SCHEMA 配下の表の ALTER・トリガ DDL の後の制限（Tx 内 `0A000`）で到達しないため組めない（受け皿 #3699・#3713）。
+- 束縛ロール（ACL の対象）は DDL の段で `42501` となり DDL 済みの Tx に到達しない（`sql80_txn_table_ddl.rs` の `principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction`）。拡張クエリの束縛ロールは #3696・#3724。
+- COPY は UPDATE・DELETE に該当しない。
+- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）・実機照合（#3698）。
+
+### 束縛ロールの実測表（#3737）
+
+`sql3737_sessions_and_roles.rs` の `bound_role_matrix_after_ddl_is_pinned` が固定する。各ケースは `BEGIN` → `ALTER TABLE audit ADD COLUMN z INTEGER` →
+対象の表（`s.t`。UPDATE・DELETE の行トリガあり）への `UPDATE`／`DELETE` の順で、`DDL|文|Tx の状態` を示す（トリガ本体は監査表へ INSERT する）。
+
+| 主体 | 簡易クエリ（UPDATE・DELETE） | 拡張クエリ（UPDATE・DELETE） |
+| ---- | ---------------------------- | ---------------------------- |
+| 未束縛の運用者（`allow_ddl`） | ok・`UPDATE 1`／`DELETE 1`・`InTransaction` | 同じ |
+| 運用者権限つきの束縛ロール | ok・`UPDATE 1`／`DELETE 1`・`InTransaction` | ok・`0A000`・`InTransaction`（受け皿 #3696・#3724） |
+| 初期ロールの全権限（DDL 権限なし） | `42501`（DDL の段）・`25P02`・`Failed` | 同じ |
+| 初期ロールの全権限＋運用者権限 | 運用者権限つきの束縛ロールと同じ | 同じ（`0A000`） |
+| ACL の対象（DDL 権限なしの束縛ロール） | `42501`（DDL の段）・`25P02`・`Failed` | `42501`（DDL の段）・`42501`（Parse の ACL 判定）・`Failed` |
+
+- ACL の対象は DDL の段で `42501` になり、DDL 済みの Tx に到達しない（実測。到達できれば作業を止める条件だったが、到達しなかった）。
+- 運用者権限つきの束縛ロールの拡張クエリは、DDL 済みの Tx の拡張クエリ共通の固定文言（`not supported ... after DDL inside a transaction block yet`）で、文の種類・対象を含まない。
+- トリガ本体の権限: ACL の対象（`USAGE` ON SCHEMA・`SELECT`・`UPDATE` を持ち、監査表の `INSERT` を持たない）は DDL なしの Tx で `42501`（`permission denied for relation`）、`INSERT` を付与すると `UPDATE 1`、取り消すと再び `42501`。確定済みの DDL の有無で結果は変わらない。運用者権限の主体は DDL を積んだ Tx と確定させた世界で `UPDATE 1` に一致。
+
+### 追加テストと到達できなかった形（#3737）
+
+- 新規ファイル（`crates/engine/tests/sql_t40_up/`）: `sql3737_firing_semantics.rs`（名前順・BEFORE ROW の取り消し・NEW の書き換えと `RETURNING`・`WHEN`）、`sql3737_savepoints_and_cancel.rs`（途中の行の失敗・確認点を掃引する中断・DDL の前の `ROLLBACK TO`）、`sql3737_sessions_and_roles.rs`（別セッション・他テナントへの不可視、世代の再利用、束縛ロールの表）、`sql3737_fk_ddl_misc.rs`（外部キーの循環・自己参照・`Failed`、本体が読む表の DDL、NOT NULL、Describe・`EXPLAIN ANALYZE`・`USING OPERATION_ID`）、`sql3737_boundary_texts.rs`（3 テナントの行、他テナントの SCHEMA を指す形、残る拒否の固定文言、閉じたままの形）、共有部品 `sql3737_common.rs`。wire 層は拡張クエリ（Parse・Bind・Describe・Execute）の UPDATE・DELETE を追加。
+- 中断のテストは、`InterruptScope` の N 回目の poll と、期限切れのプローブ（`install_fire_after_checks_counting_immediate`）の N 回目の確認で位置を決め、時間に依存しない。poll の総数は行数に依らない（1 行・3 行とも同数）ため、行ループの内側に当たる位置はプローブ側の掃引（3 行の文は 1 行の文より確認点が多い）で確かめる。
+- 到達できない形: `UPDATE OF` に同じ Tx で足した列を指すトリガ（SCHEMA 配下の表への `ALTER TABLE ... ADD COLUMN` が Tx 内 `0A000`、追加前の列を指す `CREATE TRIGGER` は `42703`。受け皿 #3699）。SQL の `INSERT` が作る行は常に private のため、トリガを付けられる SCHEMA 配下の表で public 行を持つ他テナントの行は組めない（同じキーの private 行で固定）。
+
+### 関数の置換（`CREATE [OR REPLACE] FUNCTION`）の扱い（#3737）
+
+実測（`0a23bdc2` の src と、`txn_ddl.rs`・`plan.rs` を `a0d8dbf3` へ一時的に戻した PR 前の src）。
+
+- `CREATE FUNCTION` は `has_ddl` を立てない。置換だけの Tx の UPDATE・DELETE・INSERT は PR の前後とも通り、置換後の本体が発火する。
+- 置換 → DDL（`ALTER TABLE audit ADD COLUMN`）→ UPDATE／DELETE（行・文トリガ・外部キーの波及先）: PR 前は固定文言の `0A000`（表にトリガがある文の事前拒否）、PR 後は受理され、新しい本体だけが発火する（置換と DDL を先に確定させた世界の Tx と一致。古い本体・混在はない）。
+- DDL → 置換: PR の前後とも固定文言の `0A000`（Tx は `Failed`、続く文は `25P02`）。置換 → DDL → 置換も同じ。受け皿 #3533。
+- DROP FUNCTION・CREATE TRIGGER・GRANT・CREATE ROLE の後の UPDATE・DELETE は、置換の有無にかかわらず `0A000`（guarded。#3713）。
+- 読み取り元: 発火時の関数定義は `TriggerWriteHandle::function_def` が発火元の write txn から `get_function_in_txn` で引く。関数定義を保持するキャッシュも世代を鍵にする経路も無く、ROLLBACK・`ROLLBACK TO` で取り消した本体は write txn とともに消える。別セッションの文は確定済みの定義だけを読む。
+- 置換の受理・拒否（引数つきの別シグネチャ・戻り値の型の変更は `42P13`）は autocommit・DDL なしの Tx と同じ。壊れた本体（存在しない表）は置換では通り、発火の時点で `42P01`、Tx は `Failed`。
+- 権限: 置換は DDL 権限が要る。ACL の対象・初期ロールの全権限（DDL 権限なし）は置換の段で `42501`。運用者権限・運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限は置換でき、DDL を積んだ Tx と DDL なしの Tx（置換だけ）で結果が一致する（UPDATE・DELETE・INSERT）。
+- テスト: `sql3737_function_replace.rs`。取り消した本体を保持するキャッシュを模した変異（初回に読んだ定義を以後返す）では、`rolled_back_replacement_never_fires_from_another_session_and_commit_publishes_it` と `savepoints_around_replace_and_ddl_restore_each_definition` が失敗する。
+
+### 世代を鍵にするキャッシュの固定（#3737）
+
+- 書き込み txn 由来の読み取りは `ReadSource::snapshot()` が `None` で、`sql::exec` の `execute_statement_with_cache` は先頭でキャッシュ群（`SqlArenaCache`・`SparseIndexCache`・`HnswIndexCache`・`ScalarIndexCache`）を `None` に落とす。`SqlArenaCache` の参照は世代の一致（`built_table_generation == current_generation`）を条件にする。
+- `sql3737_arena_cache_reuse.rs`: 行トリガつきのベクトル表を DDL 済みの Tx で更新・削除し、Tx の中の検索（順位つき）、Tx を持ったままの別セッション・別テナントの検索、ROLLBACK の後に同じ世代を再利用する別の書き込みを COMMIT した後の検索、COMMIT の場合の検索を絶対値で固定する。変異（世代の一致判定を無効にする、書き込み txn 由来の読み取りへキャッシュを渡す）のどちらでも、このテストだけが失敗する（`sql3550`・`sql3551` は落ちない）。HNSW・スカラー索引のキャッシュは opt-in（`--hnsw-scope`）の core が要るため、この固定の対象外（同じ構造的ゲートの下にある）。
+
+### 子表走査の中断の確認点（#3737）
+
+- 実行本体の子表走査（`walk_referential_children`）は常に中断できる（`trigger_walk`・`referencing_fks_scan`・`referencing_fks_decode`）。autocommit・DDL なしの Tx の同じ文も `57014` になりうるが、中断以外の応答は変えない（`FireRow` の中断以外の失敗は従来の `From<CatalogError>` の写像のまま）。
+- `sql3737_walk_interrupt.rs` が確認点を 0 から全回数まで掃引し、どの位置でも `57014`・Tx は `Failed`・部分適用なし・`ROLLBACK TO` で復帰・全回数で完了、を DDL 済みの Tx（簡易・拡張）・DDL なしの Tx・autocommit で固定する。
+
+## #3739 の実装記録
+
+- ポインタ: SQL-80・TABLE-45（親 #3692）。#3719 が結線した「DDL 済みの Tx の INSERT トリガ本体が write txn の表スキーマを読む」ことを、中断・暗黙 Tx・wire 層の `COPY` の入口で固定した。**実装は変えていない**（`crates/*/src` は無変更。テストのみ）。
+- 受け皿: 拡張クエリの `COPY` の受理は #3723、`UPDATE`・`DELETE`・`TRUNCATE` 起点と `dropped` の Tx の INSERT は #3692・#3737・#3738、定義・権限の変更後は #3713、SCHEMA の DDL 後は #3700。
+
+### 固定した範囲
+
+- テスト:
+  - `crates/engine/tests/sql_t40_up/sql3739_txn_insert_trigger_entries.rs`
+  - `crates/wire-server/tests/wire_sql/wire_sql3739_txn_trigger_copy.rs`
+- 共通の比較: 「DDL を同じ Tx に積む世界（A）」と「同じ DDL を先に autocommit で確定させた世界（B）」を、応答（件数・SQLSTATE・文言）・Tx 内の行の値・Tx の状態で比べ、全ケースに絶対値も持たせる。確認点の通過回数は A と B で異なりうる（重ね見の走査がある）ので比べない。
+- 世界の形: 対象表は SCHEMA 配下の `s.tt`、本体の書き込み先・読み取り元は public の `audit`・`p`（トリガは SCHEMA 配下の表にしか付けられず、本体は SCHEMA 修飾の書き込み先を受けない）。積む DDL は public の表への `ADD COLUMN`・`CREATE TABLE` に限る（SCHEMA 配下の `ALTER` は Tx 内で `0A000`）。
+- 中断（engine のみ）:
+  - 確認点の総当たり: `install_fire_after_checks_counting_immediate(n)` を `n = 0` から動かし、最初に成功する `T(N)` の手前の全 `n` で `57014`・Tx `Failed`・`ROLLBACK TO` 後に行が中断前と同一・確定済みに痕跡なし、を確かめる。プローブは `COPY` では確定の呼び出しだけを囲む（開始前に張ると期限が `feed` に取り込まれ、確定の途中の検証にならない）。
+  - 本体の途中の証明: ループの外の確認点は合計 `T(0)` 以下なので、`T(0) <= n < T(N) - T(0)` の `n` は必ずループの内側。`T(N) > 2 * T(0)` になるループ回数を選び、assert する。その範囲の中央を名指しで固定する。`checks_seen()` では較正しない（`COPY` の確定の内側で期限スロットが戻るため数えが欠ける）。
+  - 利用者キャンセル・切断（`InterruptScope`）: `N = 0` の poll 回数 `P0` を測り、ループ回数を `1024 * (P0 + 4)`、発火を `P0 + 2` 回目にして、必ずループの内側で発火させる。
+  - 期限切れ（`DeadlineScope`、時間待ちなし）: INSERT は文の区間、`COPY` は確定の区間と、開始から張った区間（`feed` が `57014`・何も書かれない）。十分先の期限は期限なしと同じ結果。
+  - 巻き戻し 5 形（`COMMIT`・`ROLLBACK`・DDL の前／後の SAVEPOINT への `ROLLBACK TO`・戻した後の別 DDL の積み直し）を、Tx の中と Tx 後の autocommit の両方で確かめる。積み直しは `audit.c` を足さない形にして、古い DDL が見えれば成功してしまうようにしてある。
+- 暗黙 Tx（engine・wire）: `ALTER ...; INSERT ...` の複数文メッセージが同じ文列の明示 Tx と一致。失敗した形は DDL・行・監査がすべて消え、Tx は `Idle`、次の autocommit の発火が DDL 前の形になる。末尾が `COPY` の形と、その `CopyFail`・重複キーも固定。
+- wire の `COPY`: psql 形の明示 Tx（タグ・`ReadyForQuery` の状態・本体が書いた値）、`CopyFail`（`22000`・`E`・`COMMIT` は `25P02`）、切断（別接続の DDL を同期点にし、sleep を使わない）、接続間の不可視（alice の 2 本目・bob は読み取りと `COPY (SELECT ...) TO STDOUT` と未コミット表への `COPY FROM`〔`42P01`・`CopyInResponse` なし〕だけ。bob の書き込みは alice の終了後）、拡張クエリの `COPY`（DDL 済みの Tx で `0A000`・`E`・トリガは発火せず行も残らない。注記 `tracked: #3723`）。
+- 3 テナント（engine）: alice の応答は、bob・carol が同名の SCHEMA・表・同じキーの行を持つ世界と誰も持たない世界で、中断・暗黙 Tx・`COPY` の各入口で同一。他テナントの SCHEMA の表を本体が `%TYPE`・`%ROWTYPE`・`search_path` 経由の FROM で指す形は不在と同じ `42P01`（alice 自身が持つ陽性対照あり）。従来方式の public 表の Public 行・Private 行（公開 API で同じ id 空間に作る）は、alice の本体の更新・削除で書き換わらず消えない。
+
+### 追補（codex 指摘・不足分の追加）
+
+- 越境の入口: 暗黙 Tx・末尾 `COPY` の入口が `search_path` を引き継いで他テナントの SCHEMA を探すことを、alice 自身が持つ世界（陽性対照。全形・全入口で通る）と、`search_path` を外した世界（`from_bob` が `42P01 undefined table: secret`）の対で固定した。入口ごとの絶対値（最初の確認点だけ `57014`、他は `42P01`。文言は `%TYPE`・`%ROWTYPE` が `relation`、FROM が表名）を持ち、「本体に届いた入口が 1 つでもある」だけの判定は除いた。
+- 他テナントの SCHEMA を指す文: `INSERT INTO hidden.secret`・`COPY hidden.secret FROM STDIN`・`ALTER TABLE hidden.secret ADD COLUMN` を、DDL 済みの明示 Tx・暗黙 Tx（engine・wire）・autocommit（`COPY` を除く）で、誰も持たない世界と SQLSTATE（`3F000`）・文言・Tx の状態が一致、bob の行・定義と alice の DDL が不変であることを固定した。wire は `CopyInResponse` を送らない。陽性対照（alice 自身の SCHEMA）では INSERT・`COPY` は通り、`ALTER` は Tx 内の SCHEMA 配下の DDL として既知の拒否（注記 `tracked: #3533`）。
+- 部分適用: 先行文（発火して成功）→ `SAVEPOINT` → 文の途中で止まる文（本体の途中の中断・2 行目のキー重複・2 行目の本体の書き込みの重複）→ `ROLLBACK TO` の形を、`INSERT` の複数行・`COPY`・1 行 `COPY` で固定した。`Failed` の間は失敗した文の行を読めないため、戻した後に先行文の値だけが残ることを Tx の中・COMMIT 後の別セッション・その後の autocommit の発火で絶対値で確かめる。中断の位置は先行文つきの前置きで測り直す。
+- 確認点の比例: ループの確認点は 1 周あたり一定（`T(N) - T(0)` と `T(2N) - T(N)` がともに `1 周あたり * N`）で、「本体の途中」の範囲の根拠にした。恒真だった通過数の assert は置き換えた。
+- 巻き戻しの追加形: 完全な DDL の積み直し → 発火 → COMMIT → autocommit の発火（engine・wire）。不完全な積み直しの後の autocommit の発火は `42703`（engine・wire）。キャンセル・切断・期限切れ・本体の途中の中断・1 行 `COPY` の後に `ROLLBACK TO` で戻すと同じ文が通り、COMMIT の後の値も絶対値で固定した。
+- wire の越境: bob が同名の SCHEMA・表・同じキーの行を持つ世界と持たない世界で、alice の `COPY` の応答（成功タグ・重複 `23505`・状態）が一致し、bob の行は不変。
+
+### 検証の確認
+
+- 変異確認（コミットしない。確認後に `git diff` で `src` が無変更に戻ったことを確かめた）:
+  - `enter_for_copy_commit` を `Ok(None)` にすると、落とした列・変数との衝突の形の `COPY` で A と B が食い違い、`every_body_shape_agrees_with_committed_ddl_at_every_entry` が落ちる。追加列の形は重ね見が無くても通ったため、この表駆動が `COPY` の網羅の要になる。
+  - 行ループの `interrupt::check`（PL/pgSQL の文・反復の確認点）を外すと、中断の 4 テストが落ちる。
+  - 追補の群（再現: 該当の `src` を編集して `cargo test -p fandhe-db-engine --test sql_t40_up sql3739`・wire は `-p fandhe-db-wire-server --test wire_sql sql3739` を流し、`git checkout -- crates/engine/src` で戻す）:
+    - `plpgsql/interp.rs` の `tick_statement`・`tick_iteration` の末尾 `interrupt::check()` を `Ok(())` にすると、部分適用・中断後の再試行・総当たり・比例の確認など 6 テストが落ちる。
+    - `catalog/namespace.rs` の `schema_id_in_txn` が、自テナントに無い名前を別テナントの SCHEMA から引く（越境を許す）形にすると、他テナントの SCHEMA を指す文・本体の越境の engine のテストと、wire の他テナントの SCHEMA を指す文のテストが落ちる。
+    - wire のデータ不正・積み直し・同名の定義の群は、個別の変異を取っていない（`schema_id_in_txn` を全面的に壊した変異では wire の全テストが落ちる）。
+
+### 見送り・既知の差
+
+- wire での中断の固定: 対応しない（理由: thread-local のプローブがサーバースレッドへ届かず時間依存になるため。engine 側で固定済み）。
+- SAVEPOINT の無い暗黙 Tx: 複数文メッセージに SAVEPOINT は含まれない前提のため該当しない。
+- SCHEMA 配下の表の Public 行: 公開 API で作れないため、従来方式の public 表で固定した。
+- engine で `COPY` の `feed` が失敗した後の Tx の状態遷移は wire 層の責務で、engine では書き込みが残らないことだけを固定した。wire 層は `CopyFail` に加え、データ不正（列不足 `22000`・型不正 `22P02`。2 行目で止まる形を含む）を DDL を先に確定した世界と一致させ、`ReadyForQuery` が `E`・`ROLLBACK` で `I`・DDL と行が残らないこと、`ROLLBACK TO` の後に正しい `COPY` が通ることを固定した。
+
+## #3740 の実装記録
+
+`ALTER TABLE ... DROP CONSTRAINT` の後の参照を受理する（SQL-80 のポインタ。依存・`unsafe`・公開 API・CI 構成の変更なし）。
+
+- 方式: `execute_table_ddl_in_txn_inner` の `AlterTable` の腕で `removes_name` から `DropConstraint` を外した。`removed` も `dropped` も立てず、`ADD CONSTRAINT`・`ADD COLUMN` と同じ plain な DDL 済み Tx として扱う。制約の削除は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、RENAME を拒否する理由は当てはまらない。
+- `dropped` を選ばなかった理由: `dropped` は COPY とトリガつきの表への INSERT を `0A000` にし、入口ごとの受理を満たせない。
+- 実行・解析は write txn／重ね見（`alter_table_in_shared_txn` が表世代を進め、対象表は dirty になる）を読む。`ADD UNIQUE`・`ADD PRIMARY KEY` は `user_uniq` の実表を消して遅延再構築するため、外して足し直しても古い索引を有効と誤認しない（テストで固定）。
+- `DROP CONSTRAINT IF EXISTS`・`CASCADE`・`RESTRICT` は構文段で未対応（`42601`）。no-op の経路は無い。
+- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。`IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601`（構文未対応）で、Tx 内も同じ応答。構文の対応は本 Issue の対象にしない（Tx に固有の拒否ではなく、`IF EXISTS` の no-op の受入基準はオーナー判断で外した）。
+
+### 制約・索引を名前で引く箇所の一覧（着手時の棚卸しと、印の扱い）
+
+印は、どの箇所も立てない（plain な DDL 済み Tx）と決めた。外した制約が表スキーマの制約宣言から消えるだけで、表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変わらないため、名前の入れ替えで古い権限のまま別の行を読む経路（`removed` の根拠）が無い。`dropped` にしない理由は上の方式のとおり。
+
+| 箇所（関数・モジュール） | 読み取り元 | そう読んでよい根拠 | 印・テスト |
+| ------------------------ | ---------- | ------------------ | ---------- |
+| `ON CONFLICT (列)` の推論（`42P10`）・`ON CONSTRAINT 名` の列解決（`sql::parser` の bind） | 解析に渡る表スキーマ（DDL 済み Tx は重ね見 `sql::txn_overlay`／write txn。`alter_table_in_shared_txn` が書いた制約宣言）。〔確認済み: `42P10` の発生箇所は `sql/allowlist.rs:2552`。推論が読む表スキーマの出所（重ね見／write txn）は未確認（テストの結果だけが根拠）〕 | 外した制約は同じ表スキーマから消えており、解析は確定済みの宣言を別に引かない。外した後は `42P10`・`42704`（DROP を先に確定させた世界と一致） | 立てない。`sql3740_drop_constraint_matrix` の制約 × 文の表・足し直し |
+| `reject_index_derived_conflict_constraint`（core.rs） | writer あり: `catalog::unique_index_def_for_table_in_txn`（write txn）。writer なしで重ね見が有効: 固定文言の `0A000`（確定済みを読まない）。それ以外: 確定済み。〔確認済み: `core.rs:22525`（writer あり `core.rs:22539` → `catalog.rs:2229`、writer なしで重ね見が有効な分岐 `core.rs:22543`）〕 | DDL 済み Tx の実行は writer あり。writer なしの重ね見は fail-closed で、古い宣言を読む経路が無い | 立てない。ON CONSTRAINT の行（`42704`）・`EXPLAIN` の行 |
+| `reclassify_dropped_index_name`（core.rs。#3721） | 確定済み `Storage::index_exists` と write txn の非表の関係の点照会。〔確認済み: `core.rs:6839`（確定済みの `index_exists` の点照会。`core.rs:6849` 付近）〕 | 制約の名前は関係名でも索引名でもない（DROP の前から `42P01`）ため補正の対象外。`CREATE INDEX` の索引名だけが対象 | 影響なし。`writes_to_a_dropped_constraint_index_name_match_oracle` |
+| UNIQUE・PK の重複検査（`constraint/unique_index.rs` の `schema_signature`・`marker_matches`） | write txn の `user_uniq` の実表と宣言マーカー。〔確認済み: 関数の存在（`constraint/unique_index.rs:199`・`:234`、`catalog.rs:14359`）のみ。「実表を消して遅延再構築」と署名の更新時点は未確認〕 | マーカーは宣言済み一意キーの構成の署名。制約を外す・足し直すと署名が変わり、古い実表を有効と誤認しない（`ADD UNIQUE` は実表を消して遅延再構築） | 立てない。外した後の重複の受理・足し直しの `23505`・`ROLLBACK` 後の復元 |
+| CHECK の評価 | 同じ表スキーマ。〔確認済み: `constraint.rs:939`（`write_txn` と `schema` を引数に取る）。`schema` を呼び出し側がどこから読むかは未確認〕 | 同上 | 立てない。外した CHECK の受理・残した CHECK の `23514` |
+| FK の子側の存在検査・親側の参照アクション（`catalog` の `referencing_fks_scan`・`referencing_fks_decode`。`constraint.rs`） | write txn の全表スキーマの走査。〔確認済み: 走査が write txn の `CATALOG_TABLE` を開く（`catalog.rs:20804`）、確認点 `catalog.rs:20812`・`:20831`。子側の存在検査（`constraint.rs`）の読み取り元は未確認〕 | 外した FK は走査結果に現れない。走査は間引き付きの確認点を持つ | 立てない。CASCADE・SET NULL・NO ACTION の行。`57014` の掃引（確認点 `referencing_fks_scan`・`referencing_fks_decode`・`ddl_final`）で部分適用なし |
+| 遅延 FK の COMMIT 時検査（`constraint.rs` の `FkCheckMode`・`is_initially_deferred`） | COMMIT 時点の write txn のスキーマ。〔確認済み: `constraint.rs:4123`（write txn からスキーマを読む `constraint.rs:4128`）、呼び出し `sql/transaction.rs:2949`。COMMIT 時に呼ばれるかの文脈は未確認〕 | 外した遅延 FK は検査されず、残した遅延 FK は `23503` で COMMIT が失敗する | 立てない。遅延制約の行 |
+| スカラー・GIN・HNSW の索引宣言と計画 | 索引カタログ（制約ではない索引宣言）。〔未確認（索引カタログの読み取り箇所は読んでいない。テストの結果だけが根拠）〕 | `DROP CONSTRAINT` は索引宣言を変えない。UNIQUE の裏の索引は宣言ではなく `user_uniq` | 影響なし |
+| 世代キーのキャッシュ（`SqlArenaCache`・`ScalarIndexCache`・`VisibleBitmapCache`・`SparseIndexCache`・`PrefilterCache`・`IndexCatalogGateCache`・HNSW） | 確定済みスナップショットだけ。〔確認済み: write txn 側の `snapshot()` は `None`（`storage/read_source.rs:168`・`:237`）。sparse・arena・hnsw・scalar は `sql/exec.rs:1438-1442`、`relation_snapshot` は `sql/relation_snapshot.rs:292`、HNSW ゲートは `core.rs:16380` で、`snapshot()` が `None` ならキャッシュを使わない。`PrefilterCache`・`VisibleBitmapCache`・`IndexCatalogGateCache`・`DictionaryCache` の個別の使用箇所は未確認〕 | DDL 済みの Tx の読み取りは共有 write txn から行い、これらに lookup も insert もしない（`ReadSource::snapshot()` が `None`。V4・P0）。ROLLBACK 後に世代が再利用されても、確定済みの内容からだけ作り直す | 立てない。`rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches` |
+
+「読み取り元」の列の〔確認済み〕はファイル:行（本 PR の head 時点）まで実コードで確かめた範囲、「未確認」は読んでいない範囲。「そう読んでよい根拠」の列は、未確認の部分ではテストの結果に基づく。監査（main 側の security-auditor）で未確認の行を確かめる。
+
+世代の再利用そのものは結合テストから観測できない（`Storage::table_generation` が crate 内限定）。結合テストは「再利用が起きる形」（Tx の ROLLBACK・`ROLLBACK TO` の後に、同じ表へ別の書き込みを COMMIT）で、別接続の一意検査・SELECT・ベクトル検索・件数を、Tx を流さない世界と比べる。再利用の前提を直接固定する単体テストは src の変更になるため追加していない。HNSW の opt-in core での再利用は未固定（既定の core は総当たりの `SqlArenaCache` 経路）。
+
+### 実測で分かったこと
+
+- DROP の前に Parse・Bind した portal を DROP の後に Execute すると、DDL を積んだ Tx に共通の固定文言の `0A000`（portal が DDL の前に束縛された）で拒否され、古い索引・推論で成功しない（fail-closed）。DROP の後に Bind し直した形は、DROP を先に確定させた世界と全文一致する。DROP の前（DDL の開始前）に SAVEPOINT を張って `ROLLBACK TO` で戻した場合に限り、その前に Bind した portal はそのまま使え、制約が再び効く。DDL を積んだ Tx で張った SAVEPOINT へ `ROLLBACK TO` すると版が進み、その前に Bind した portal は同じ固定文言の `0A000` で拒否される（fail-closed。`portal_bound_before_a_savepoint_taken_after_ddl_is_rejected_after_rollback_to`）。DROP を積んだ状態で Bind した portal を `ROLLBACK TO` の後に Execute すると同じ `0A000`（DROP を流さない世界は受理するため過剰な拒否。fail-closed 側）。
+- `BEGIN` の前・DROP の前に Parse だけ済ませ、DROP の後に Bind・Execute する形（ドライバの形）は、DROP を先に確定させた世界と全手・COMMIT・表の中身まで一致する（`ON CONFLICT (列)` は `42P10`、`ON CONSTRAINT` は `42704`、外した制約は効かず残した制約は効く）。Bind は `refresh_prepared_in_txn` が DROP 後のスキーマで解析し直すため、古い推論・古い索引で成功する経路は無い。
+- 束縛ロールの拡張クエリは、解決テナントを束縛した接続（wire-server の handshake と同じ）で、運用者権限つきの束縛ロールが DDL を積んだ Tx に入ると全文が固定文言の `0A000`（受け皿 #3696。DROP を流さない世界は受理するため過剰な拒否で fail-closed 側）。解決テナントを束縛しないテスト用セッションでは `42501` になる別の経路があり、実測表は束縛した形で取り直した。
+- SQL 水準の `PREPARE`・`EXECUTE` は DROP の有無と無関係に構文が受理されない（`42601`）。`FETCH` は DDL を積んだ Tx で固定文言の `0A000`（DROP の前に DECLARE した形も後の形も。受け皿 #3533）。
+- 温めた後の追従: 同じセッションで DROP の前にトリガを 1 回発火させて本体を温め、DROP の後にもう一度発火すると、DROP を先に確定させた世界と一致する（簡易・拡張）。`ROLLBACK TO` の後・ROLLBACK して別の書き込みを COMMIT した後は、DROP を流さない世界と一致し制約が復元している。FK の親側の CASCADE も同じ（`warmed_*` の 3 テスト）。SQL 関数・PL/pgSQL 関数の呼び出しは、DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533。DROP を先に確定させた世界は 2 を返すので過剰な拒否で、古い定義の値は返らない）。
+- 依存するビュー・matview があっても `DROP CONSTRAINT` は拒否されず（autocommit・DDL の無い Tx・DDL を積んだ Tx で同じ応答）、制約へ依存するビューという概念は無い。外した後のビュー・matview の読み取りは、DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533）。`GROUP BY id` で他の列を出す形は、PK の有無・DROP の有無に関わらず集計項目の無い SELECT 句として `42601` で、主キーへの関数従属の判定が無い。
+- 行ポリシーつきの表: ポリシーが隠す行（id 9・n = 9）は、読み取り・件数・UPDATE・DELETE・INSERT・`ON CONFLICT` のどれにも現れない。隠す行と衝突する形は `42501`（USING 式）で、DROP を先に確定させた世界と一致する。
+- 共有の public 表にはトリガを置けない。SCHEMA 配下の表のトリガ本体は、同じ Tx の `t_code` の有無を読む（外せば本体の重複 INSERT は通り、残せば `23505`）。
+- `EXPLAIN ANALYZE` の DML は同じ Tx で実行され、COMMIT で確定する（PostgreSQL と同じ）。
+
+### 束縛ロールの実測表（`sql3740_drop_constraint_boundaries::ROLE_TABLE`）
+
+ロールは `ra`（ID 1・表の所有者）・`rb`（ID 2）・`rc`（ID 3）。接続は解決テナントを束縛する。文は SELECT・重複 INSERT・UPDATE・DELETE・TRUNCATE・`ON CONFLICT (code)`・`SELECT ... WHERE code`（DROP は `t_code`）。拡張クエリは各文を Parse・Bind・Execute した結果。
+
+| 主体 | 入口 | DROP | Tx 内（DROP 済み） | DROP を先に確定 | DROP なし |
+| ---- | ---- | ---- | ------------------ | ---------------- | --------- |
+| 未束縛の運用者 | 簡易・拡張 | 受理 | ok・ok・ok・ok・ok・`42P10`・ok | 同左 | ok・`23505`・ok・ok・ok・ok・ok |
+| 運用者権限つきの束縛ロール `rb` | 簡易 | 受理 | 運用者と同じ | 同左 | 運用者と同じ |
+| 同上 | 拡張 | 受理 | 全文 `0A000`（固定文言。受け皿 #3696） | 運用者と同じ | 運用者と同じ |
+| 初期ロールの全権限 `rc`（DDL 権限なし・所有者ではない） | 簡易・拡張 | `42501` | 簡易は全文 `25P02`・拡張も全文 `25P02` | ok・ok・ok・ok・ok・`42P10`・ok | ok・`23505`・ok・ok・ok・ok・ok |
+| ACL の対象 `rb`（権限なし） | 簡易 | `42501` | 全文 `25P02` | 全文 `42501` | 全文 `42501` |
+| 同上 | 拡張 | `42501` | 全文 `42501` | 全文 `42501` | 全文 `42501` |
+| ACL の対象 `rb`（SELECT のみ付与） | 簡易 | `42501` | 全文 `25P02` | ok・`42501`×5・ok | 同左 |
+| 同上 | 拡張 | `42501` | `25P02`・`42501`×5・`25P02` | ok・`42501`×5・ok | 同左 |
+
+DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の段で `42501` になり、DDL 済みの Tx に到達しない（到達した場合は止めて報告する取り決めだったが、到達しなかった）。権限の判定は DROP を確定させても変わらない（権限なし・SELECT のみ付与で、確定済みの世界と DROP なしの世界が一致）。運用者権限つきの束縛ロールの簡易クエリは所有者相当で ACL を飛ばし、DROP の有無で変わらない。
+
+### テスト
+
+- `sql3740_drop_constraint_matrix.rs`（engine）: 制約 × 文の表（PRIMARY KEY・UNIQUE の列・複合・列制約・CHECK・FOREIGN KEY の CASCADE・SET NULL・NO ACTION・遅延 × SELECT・INSERT・INSERT ... SELECT・UPDATE・DELETE・TRUNCATE・`ON CONFLICT`）を簡易・拡張の両入口で、DROP を先に確定させた世界と全手・COMMIT・表の中身まで一致させる。DROP の前に Bind した portal の拒否、DROP の後に Bind し直した形、`ROLLBACK TO` の復元、`COPY`、`EXPLAIN`・`EXPLAIN ANALYZE`、暗黙 Tx、同名の足し直し。
+- `sql3740_drop_constraint_boundaries.rs`（engine）: 3 テナントの越境、別接続からの未コミットの不可視、巻き戻し 4 形と積み直し、失敗した文の後の `ROLLBACK TO` による復元（文単位の原子性は外から観測できないため対象外）、残る拒否の文言の不変、束縛ロールの実測表、行ポリシー・トリガつきの表、世代キャッシュ、`57014` の確認点の掃引。
+- `sql3740_txn_after_drop_constraint.rs`（engine）: 既存の観点を DROP の寄与が現れる形へ強化（制約名の解決は `ON CONFLICT ON CONSTRAINT`、失敗した DROP の印は DDL 済みの Tx で拒否される `FETCH` の受理、RENAME との併用の文言）。
+- `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
+- 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
+- 未実施: PostgreSQL 17 実機照合（#3698）、HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。

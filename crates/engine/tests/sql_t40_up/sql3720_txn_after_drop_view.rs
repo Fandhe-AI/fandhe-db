@@ -1169,10 +1169,10 @@ fn responses_are_identical_across_tenants_and_blind_to_foreign_schema_objects() 
 // ---------------------------------------------------------------------
 
 /// 消したビューを読むトリガ本体・関数・DECLARE 済みカーソルは、古いビューの行を返さない。拒否は、DDL を積んだ
-/// Tx の既存の許可リストの規則（トリガ付き表の UPDATE／DELETE・ルーチン呼び出し・FETCH は `0A000`）。
+/// Tx の既存の許可リストの規則（ルーチン呼び出し・FETCH は `0A000`）。トリガ付き表の UPDATE／DELETE は自動コミットと一致する（#3737）。
 /// FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ拒否で応答が一致する。
 #[test]
-// tracked: #3692, #3533
+// tracked: #3533
 fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
     let (base, _g1) = acl_world("sql3720-rt-b", "granted", true);
     let (core, _g2) = acl_world("sql3720-rt-t", "granted", false);
@@ -1190,23 +1190,19 @@ fn trigger_bodies_routines_and_cursors_never_read_the_dropped_view() {
         }
     }
     let pre = ["DROP VIEW v"];
-    let trigger_reject = Resp::Err(
-        "0A000",
-        "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet".into(),
-    );
     for sql in [
         "UPDATE s.tt SET body = 'z' WHERE id = 1",
         "DELETE FROM s.tt WHERE id = 1",
     ] {
-        // 自動コミットの世界は本体が消えたビューを読んで `42P01`、Tx は本体を走らせず拒否する。
+        // Issue #3737: 両世界とも本体が消えたビューを読んで `42P01` になる（Tx は古い定義で通さない）。
         assert_eq!(
             run_obs(&base, &obs(OPERATOR, &[], sql)).0,
             undefined_v(),
             "{sql}"
         );
         assert_eq!(
-            run_obs(&core, &obs(OPERATOR, &pre, sql)).0,
-            trigger_reject,
+            run_obs(&core, &obs(OPERATOR, &pre, sql)),
+            run_obs(&base, &obs(OPERATOR, &[], sql)),
             "{sql}"
         );
     }

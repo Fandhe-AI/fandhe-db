@@ -661,11 +661,12 @@ fn explain_analyze_dml_after_drop_rolls_back_like_oracle() {
     assert_ne!(worlds[0].0[3], worlds[0].1);
 }
 
-/// 3a: トリガ付きの表への `EXPLAIN ANALYZE UPDATE`・`DELETE`・`INSERT` は DROP の後は書き込み前に `0A000`
-/// （受け皿は #3692）。拒否の後も表の中身は変わらず、静的な `EXPLAIN` は受理される。
+/// 3a: トリガ付きの表への `EXPLAIN ANALYZE UPDATE`・`DELETE` は、DROP の後でも発火して DROP を確定させた後の Tx と
+/// 同じ結果になる（Issue #3737 で事前拒否を外した）。`INSERT` は DROP の後は書き込み前に `0A000`（受け皿は #3692）。
+/// 拒否の後も表の中身は変わらず、静的な `EXPLAIN` は受理される。
 // tracked: #3692
 #[test]
-fn explain_analyze_dml_on_trigger_table_after_drop_is_rejected_for_every_event() {
+fn explain_analyze_dml_on_trigger_table_after_drop_fires_for_update_delete_and_rejects_insert() {
     for (event, analyze, plain) in [
         (
             "UPDATE",
@@ -712,15 +713,61 @@ fn explain_analyze_dml_on_trigger_table_after_drop_is_rejected_for_every_event()
             "{plain}"
         );
         let got = runm(&core, "alice", &mut s, &mut txn, &analyze);
-        assert!(
-            got.as_ref().is_err_and(|e| e.starts_with("0A000")),
-            "{event}: {got:?}"
+        if event == "INSERT" {
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with("0A000")),
+                "{event}: {got:?}"
+            );
+            assert_eq!(txn.status(), TransactionStatus::Failed);
+            tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
+            tx_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+            assert_eq!(
+                dump(&core, "alice", "SELECT id, body FROM s.tt ORDER BY id"),
+                dump_expected_single_row(),
+                "{event}"
+            );
+            continue;
+        }
+        // オラクル: 同じ DROP を自動コミットで確定させた世界の、DDL なしの Tx の結果と一致する。
+        let (oracle, _go) = seeded(&format!("sql3721-trg-oracle-{event}"));
+        let mut os = ddl_session();
+        for sql in [
+            "CREATE SCHEMA s",
+            "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO s.tt (id, body) VALUES (1, 'x') USING OPERATION_ID 'tgseed'",
+            "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            &format!(
+                "CREATE TRIGGER tg BEFORE {event} ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"
+            ),
+            "DROP TABLE x",
+        ] {
+            auto(&oracle, "alice", &mut os, sql);
+        }
+        let mut otxn = oracle.new_session_transaction();
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
+        let want = runm(&oracle, "alice", &mut os, &mut otxn, &analyze);
+        assert!(got.is_ok(), "{event}: {got:?}");
+        assert_eq!(got, want, "{event}");
+        assert_eq!(
+            runm(
+                &core,
+                "alice",
+                &mut s,
+                &mut txn,
+                "SELECT id, body FROM s.tt ORDER BY id"
+            ),
+            runm(
+                &oracle,
+                "alice",
+                &mut os,
+                &mut otxn,
+                "SELECT id, body FROM s.tt ORDER BY id"
+            ),
+            "{event}"
         );
-        assert_eq!(txn.status(), TransactionStatus::Failed);
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
         tx_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
-        // 拒否した文の効果は表に残らない（Tx 内の savepoint 巻き戻しでも消えるため、実行前に拒否した直接の証明ではなく
-        // 「どの経路でも残らない」ことの確認。実行前の拒否はオラクルの無いトリガ拒否の設計による）。
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
         assert_eq!(
             dump(&core, "alice", "SELECT id, body FROM s.tt ORDER BY id"),
             dump_expected_single_row(),

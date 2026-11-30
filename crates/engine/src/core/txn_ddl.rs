@@ -225,9 +225,10 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する。
-/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
+/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
-/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。
+/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
+/// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
@@ -431,11 +432,12 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     }
 }
 
-/// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
-/// （Issue #3546。残る拒否の受け皿は #3692）。`INSERT` 起点の発火は本体の型解決・衝突検査・名前解決を同じ Tx の
-/// write txn から読む（Issue #3719）が、`UPDATE`・`DELETE`・`TRUNCATE` 起点は外部キーの走査などが重なるため
-/// 事前に拒否する。main が受理している `INSERT` 起点の発火は変えず、
-/// 起点の文の種類（クライアントが出した最上位の文）だけで判定する。
+/// DDL を積んだ Tx の最上位の `TRUNCATE` と、`dropped` の Tx の `INSERT` が、トリガを発火しうるなら `0A000` で
+/// 拒否する（Issue #3546。残る拒否の受け皿は #3692・#3738）。`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した:
+/// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
+/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT` 起点の発火も
+/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719）。呼び出し元は `execute_in_active_txn_inner`
+/// （簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
 ///
 /// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
 /// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
@@ -450,7 +452,6 @@ pub(super) fn check_post_ddl_triggers(
 ) -> Result<(), SqlSurfaceError> {
     use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
     use crate::catalog::DropBehavior;
-    use crate::sql::allowlist::{DeleteStatement, ValidatedUpdateForm};
     if !txn.has_ddl() {
         return Ok(());
     }
@@ -464,20 +465,6 @@ pub(super) fn check_post_ddl_triggers(
     let parsed = parsed.peel_session_route();
     // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
     let (targets, op_bits, truncate_cascade): (Vec<String>, u8, bool) = match parsed {
-        ParsedSql::Update(form) => {
-            let name = match form {
-                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
-                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
-            };
-            (vec![name], TriggerEvents::UPDATE, false)
-        }
-        ParsedSql::Delete(stmt) => {
-            let name = match stmt {
-                DeleteStatement::SingleRow(v) => v.table_name.clone(),
-                DeleteStatement::Predicate(v) => v.table_name().to_string(),
-            };
-            (vec![name], TriggerEvents::DELETE, false)
-        }
         ParsedSql::Truncate(t) => (
             t.table_names.clone(),
             TriggerEvents::TRUNCATE,
@@ -1019,16 +1006,16 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`）は、DROP の後と
+                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`）は、DROP の後と
                 // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
                 // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
-                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3533）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
-                // 名前を変えないため `ADD COLUMN` 等と同じく重ね見（`sql::txn_overlay`）で新しいスキーマを見る。
+                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3693）。`ADD CONSTRAINT`・`DROP CONSTRAINT`・
+                // `ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、`ADD COLUMN`
+                // 等と同じく実行・解析とも write txn／重ね見（`sql::txn_overlay`）で新しいスキーマを見る（Issue #3740）。
                 let removes_name = matches!(
                     stmt,
                     crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
                         | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
-                        | crate::sql::allowlist::ValidatedAlterTable::DropConstraint(_)
                 );
                 // Issue #3741: `ADD COLUMN` の SERIAL・IDENTITY が自動命名した SEQUENCE が消した名前を取り直す形も
                 // 同じく厳格側に倒す。追加した採番列だけを読む（他のアクションでは読み取りを増やさない）。
