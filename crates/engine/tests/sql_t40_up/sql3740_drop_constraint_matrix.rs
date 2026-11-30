@@ -1,0 +1,906 @@
+//! DDL を積んだ明示トランザクションで `ALTER TABLE ... DROP CONSTRAINT` の後に流す文の表駆動検証
+//! （Issue #3740。SQL-80 のポインタ。設計記録: `docs/design/explicit-transaction.md`「#3740 の実装記録」）。
+//!
+//! 各ケースは「同じ DROP CONSTRAINT を autocommit で先に確定させた世界の、DDL を積まない Tx」（オラクル）と
+//! 「DROP を同じ Tx に積んだ世界」を同じ文で流し、結果・コマンドタグ・SQLSTATE・文言・COMMIT 後の表の中身の
+//! 一致を比べる。あわせて絶対値（SQLSTATE）も固定し、両世界が同じ理由で誤る場合も検出する。
+//! 入口は簡易クエリ・拡張クエリ（DROP の前後に Parse・Bind したもの）。ほかの入口・越境・巻き戻し・キャッシュ・
+//! 束縛ロールは `sql3740_drop_constraint_boundaries.rs`。ここの helper は同ファイルから共有する。
+
+use std::sync::Arc;
+
+use engine::core::{EngineCore, ParsedSql, PreparedSql};
+use engine::kernel::CpuScalarProvider;
+use engine::policy::PolicyContext;
+use engine::sql::allowlist::SqlSurfaceError;
+use engine::sql::mode::SessionState;
+use engine::sql::transaction::SessionTransaction;
+use engine::sql::SqlOutcome;
+use engine::storage::{Storage, Visibility};
+
+use crate::temp_db;
+use temp_db::{unique_db_path, CleanupGuard};
+
+pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let storage = Storage::open(&path).expect("open storage");
+    (
+        EngineCore::from_storage(storage, Box::new(CpuScalarProvider)),
+        CleanupGuard(path),
+    )
+}
+
+pub(crate) fn ctx(tenant: &str) -> PolicyContext {
+    PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+pub(crate) fn ddl_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
+/// 解決テナントを束縛したセッション（wire-server の接続と同じ）。
+pub(crate) fn bound_session(tenant: &str) -> SessionState {
+    let mut session = ddl_session();
+    assert!(session.bind_resolution_tenant(tenant));
+    session
+}
+
+/// autocommit で 1 文を流す（準備用。失敗は panic）。
+pub(crate) fn auto(core: &EngineCore, tenant: &str, sql: &str) {
+    core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+/// 結果・エラーの文字列表現。エラーは SQLSTATE と文言（`to_string()`）を併せて返す。
+pub(crate) type Obs = Result<String, String>;
+
+pub(crate) fn render(r: Result<SqlOutcome, SqlSurfaceError>) -> Obs {
+    match r {
+        Ok(SqlOutcome::Query(q)) => Ok(format!("{:?}", q.rows)),
+        Ok(SqlOutcome::Explain(q)) => Ok(format!("{:?}", q.rows)),
+        Ok(other) => Ok(format!("{other:?}")),
+        Err(e) => Err(format!("{}: {e}", e.wire_code())),
+    }
+}
+
+/// SQLSTATE だけを取り出す（`Err("23505: ...")` → `"23505"`、成功は `"ok"`）。
+pub(crate) fn code(o: &Obs) -> &str {
+    match o {
+        Ok(_) => "ok",
+        Err(e) => e.split(':').next().unwrap_or(""),
+    }
+}
+
+pub(crate) fn tx_as<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
+}
+
+pub(crate) fn tx_ok<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    sql: &str,
+) -> SqlOutcome {
+    tx_as(core, tenant, session, txn, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+}
+
+pub(crate) fn text(v: &str) -> Option<Vec<u8>> {
+    Some(v.as_bytes().to_vec())
+}
+
+/// 拡張クエリの portal 相当（準備済み文と束縛済みの文）。
+pub(crate) type Portal = (Arc<PreparedSql>, ParsedSql);
+
+/// Parse → Bind → Describe（wire の拡張クエリと同じ順）。
+pub(crate) fn bind<'a>(
+    core: &'a EngineCore,
+    session: &SessionState,
+    txn: &SessionTransaction<'a>,
+    sql: &str,
+    values: &[Option<Vec<u8>>],
+) -> Result<Portal, SqlSurfaceError> {
+    let prepared =
+        Arc::new(core.parse_sql_prepared_with_declared_in_txn(session, txn, sql, &[])?);
+    let refreshed = core.refresh_prepared_in_txn(session, txn, &prepared)?;
+    let parsed = core.bind_refreshed_in_txn(session, txn, &refreshed, values)?;
+    core.describe_parsed_in_txn(session, txn, &parsed)?;
+    Ok((refreshed, parsed))
+}
+
+pub(crate) fn execute<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    portal: &Portal,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.execute_prepared_in_txn(&ctx(tenant), session, txn, &portal.0, &portal.1)
+}
+
+/// 自動コミットで 1 文を流した結果（別セッション）。
+pub(crate) fn dump(core: &EngineCore, tenant: &str, sql: &str) -> Obs {
+    render(core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql))
+}
+
+/// 基本スキーマ。`par` を `t.pid` が外部キーで参照する。名前つき制約は `t_code`（UNIQUE）・`t_ck`（CHECK）・
+/// `t_fk`（FK・ON DELETE CASCADE）、主キーは `t_pkey`（導出名）。
+pub(crate) const SETUP: [&str; 5] = [
+    "CREATE TABLE par (id BIGINT PRIMARY KEY, k TEXT)",
+    "CREATE TABLE t (id BIGINT PRIMARY KEY, code TEXT, n INTEGER, pid BIGINT)",
+    "ALTER TABLE t ADD CONSTRAINT t_code UNIQUE (code)",
+    "ALTER TABLE t ADD CONSTRAINT t_ck CHECK (n >= 0)",
+    "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (pid) REFERENCES par (id) ON DELETE CASCADE",
+];
+
+pub(crate) const SEED: [&str; 2] = [
+    "INSERT INTO par (id, k) VALUES (1, 'p1'), (2, 'p2') USING OPERATION_ID 'seed-par'",
+    "INSERT INTO t (id, code, n, pid) VALUES (1, 'c1', 1, 1), (2, 'c2', 2, 2) USING OPERATION_ID 'seed-t'",
+];
+
+pub(crate) const DUMPS: [&str; 2] = [
+    "SELECT id, code, n, pid FROM t ORDER BY id",
+    "SELECT id, k FROM par ORDER BY id",
+];
+
+pub(crate) fn seeded(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, guard) = new_core(label);
+    for s in SETUP {
+        auto(&core, "alice", s);
+    }
+    for s in SEED {
+        auto(&core, "alice", s);
+    }
+    (core, guard)
+}
+
+/// 1 文。`values` は `$n` に渡すテキスト値（空なら値なし）。
+#[derive(Clone)]
+pub(crate) struct Stmt {
+    pub sql: &'static str,
+    pub values: &'static [&'static str],
+}
+
+pub(crate) const fn stmt(sql: &'static str) -> Stmt {
+    Stmt { sql, values: &[] }
+}
+
+pub(crate) const fn stmt_v(sql: &'static str, values: &'static [&'static str]) -> Stmt {
+    Stmt { sql, values }
+}
+
+fn values_of(s: &Stmt) -> Vec<Option<Vec<u8>>> {
+    s.values.iter().map(|v| text(v)).collect()
+}
+
+/// 台本の 1 手。`Drop` は DROP を積む位置（Tx の世界ではここで `drops` を流し、オラクルの世界では何もしない）。
+/// `Bind` は名前つきで Parse・Bind・Describe を済ませ、`Exec` は同じ名前の portal を Execute する。
+#[derive(Clone)]
+pub(crate) enum Step {
+    Sql(&'static str),
+    Drop,
+    Bind(&'static str, Stmt),
+    Exec(&'static str),
+}
+
+/// オラクルの作り方。`Committed` は DROP を先に autocommit で確定させる。`NoDrop` は DROP を一切流さない
+/// （`ROLLBACK TO` で DROP を戻した台本の比較基準）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Oracle {
+    Committed,
+    NoDrop,
+}
+
+#[derive(Clone)]
+pub(crate) struct Script {
+    pub setup_extra: &'static [&'static str],
+    pub drops: &'static [&'static str],
+    pub steps: Vec<Step>,
+    pub oracle: Oracle,
+    /// `true` なら末尾で COMMIT する。失敗した Tx の COMMIT は ROLLBACK に化けるため結果は記録する。
+    pub bound: bool,
+}
+
+impl Script {
+    pub(crate) fn new(drops: &'static [&'static str], steps: Vec<Step>) -> Self {
+        Script {
+            setup_extra: &[],
+            drops,
+            steps,
+            oracle: Oracle::Committed,
+            bound: true,
+        }
+    }
+}
+
+/// 台本の観測結果。各手の結果・最後の COMMIT の結果・表の中身。
+#[derive(Debug, PartialEq)]
+pub(crate) struct Run {
+    pub steps: Vec<Obs>,
+    pub commit: Obs,
+    pub dumps: Vec<Obs>,
+}
+
+/// 1 つの世界で台本を流す。`in_tx` が真なら `Step::Drop` の位置で DROP を積む。
+pub(crate) fn play(label: &str, sc: &Script, in_tx: bool) -> Run {
+    let (core, _g) = seeded(label);
+    for s in sc.setup_extra {
+        auto(&core, "alice", s);
+    }
+    if !in_tx && sc.oracle == Oracle::Committed {
+        for d in sc.drops {
+            auto(&core, "alice", d);
+        }
+    }
+    let mut session = if sc.bound {
+        bound_session("alice")
+    } else {
+        ddl_session()
+    };
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let mut portals: Vec<(&'static str, Result<Portal, String>)> = Vec::new();
+    let mut steps = Vec::new();
+    for step in &sc.steps {
+        match step {
+            Step::Sql(sql) => {
+                steps.push(render(tx_as(&core, "alice", &mut session, &mut txn, sql)))
+            }
+            Step::Drop => {
+                if in_tx {
+                    for d in sc.drops {
+                        steps.push(render(tx_as(&core, "alice", &mut session, &mut txn, d)));
+                    }
+                }
+            }
+            Step::Bind(name, st) => {
+                let r = bind(&core, &session, &txn, st.sql, &values_of(st));
+                steps.push(match &r {
+                    Ok(_) => Ok(format!("bind {name}")),
+                    Err(e) => Err(format!("{}: {e}", e.wire_code())),
+                });
+                portals.push((name, r.map_err(|e| e.to_string())));
+            }
+            Step::Exec(name) => {
+                let p = portals
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == name)
+                    .expect("portal");
+                match &p.1 {
+                    Ok(p) => steps.push(render(execute(&core, "alice", &mut session, &mut txn, p))),
+                    Err(e) => steps.push(Err(format!("unbound: {e}"))),
+                }
+            }
+        }
+    }
+    let commit = render(tx_as(&core, "alice", &mut session, &mut txn, "COMMIT"));
+    if commit.is_err() {
+        let _ = tx_as(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    let dumps = DUMPS.iter().map(|d| dump(&core, "alice", d)).collect();
+    Run {
+        steps,
+        commit,
+        dumps,
+    }
+}
+
+/// Tx に DROP を積んだ世界とオラクルを流し、全手の結果・COMMIT・表の中身の一致を確かめて Tx 側を返す。
+pub(crate) fn differential(label: &str, sc: &Script) -> Run {
+    let got = play(&format!("{label}-tx"), sc, true);
+    let want = play(&format!("{label}-or"), sc, false);
+    // Drop の手はオラクルに無いため、手の数がずれる。DROP の応答を除いて比べる。
+    let skip = if sc.drops.is_empty() {
+        0
+    } else {
+        sc.drops.len()
+    };
+    let dropped = sc.steps.iter().filter(|s| matches!(s, Step::Drop)).count() * skip;
+    assert_eq!(got.steps.len(), want.steps.len() + dropped, "{label}");
+    let mut gi = 0;
+    let mut wi = 0;
+    for s in &sc.steps {
+        if matches!(s, Step::Drop) {
+            gi += skip;
+            continue;
+        }
+        assert_eq!(
+            got.steps[gi], want.steps[wi],
+            "{label}: {:?}: step {wi}",
+            sc.drops
+        );
+        gi += 1;
+        wi += 1;
+    }
+    assert_eq!(got.commit, want.commit, "{label}: commit");
+    assert_eq!(got.dumps, want.dumps, "{label}: contents");
+    got
+}
+
+/// 入口 1 手分の台本。`Simple` は簡易、`Ext` は DROP の後に Parse・Bind、`ExtBefore` は DROP の前に Parse・Bind。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Simple,
+    Ext,
+    ExtBefore,
+}
+
+pub(crate) fn single(entry: Entry, st: &Stmt) -> Vec<Step> {
+    match entry {
+        Entry::Simple => vec![Step::Drop, Step::Sql(st.sql)],
+        Entry::Ext => vec![Step::Drop, Step::Bind("p", st.clone()), Step::Exec("p")],
+        Entry::ExtBefore => vec![Step::Bind("p", st.clone()), Step::Drop, Step::Exec("p")],
+    }
+}
+
+// ---- 最優先の確認: DROP の前に Parse・Bind した文を DROP の後に Execute する ----
+
+const UPSERT_CODE: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (code) DO UPDATE SET n = excluded.n";
+const UPSERT_ID: &str =
+    "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET n = excluded.n";
+const INS3: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3)";
+const INS4: &str = "INSERT INTO t (id, code, n, pid) VALUES ($1, $2, $3, $4)";
+const D_CODE: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_code"];
+const D_PK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_pkey"];
+const D_CK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_ck"];
+const D_FK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_fk"];
+
+/// 古い索引・古い推論で成功しないことを見る台本。pre-bound の文の前後に重複行を足す（簡易クエリ）。
+struct Pre {
+    name: &'static str,
+    drops: &'static [&'static str],
+    steps: Vec<Step>,
+    /// Tx 側の各手の SQLSTATE（`ok` は成功。DROP の応答は含めない）。
+    want: Vec<&'static str>,
+}
+
+fn pre_cases() -> Vec<Pre> {
+    use Step::*;
+    vec![
+        Pre {
+            name: "upsert code after unique dropped",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt_v(UPSERT_CODE, &["3", "c1", "9"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "42P10"],
+        },
+        Pre {
+            name: "on constraint t_code after unique dropped",
+            drops: D_CODE,
+            steps: vec![
+                Bind(
+                    "p",
+                    stmt_v(
+                        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT ON CONSTRAINT t_code DO NOTHING",
+                        &["3", "c1", "9"],
+                    ),
+                ),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "42704"],
+        },
+        Pre {
+            name: "plain do nothing after unique dropped inserts the duplicate",
+            drops: D_CODE,
+            steps: vec![
+                Bind(
+                    "p",
+                    stmt_v(
+                        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                        &["3", "c1", "9"],
+                    ),
+                ),
+                Drop,
+                Exec("p"),
+                Sql("SELECT id FROM t WHERE code = 'c1' ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok"],
+        },
+        Pre {
+            name: "unique dropped, duplicate inserted, pre-bound select sees both",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt("SELECT id FROM t WHERE code = 'c1' ORDER BY id")),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)"),
+                Exec("p"),
+            ],
+            want: vec!["ok", "ok", "ok"],
+        },
+        Pre {
+            name: "unique dropped, duplicate inserted, pre-bound update hits both",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt("UPDATE t SET n = 7 WHERE code = 'c1'")),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)"),
+                Exec("p"),
+                Sql("SELECT id, n FROM t ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "unique dropped, duplicate inserted, pre-bound delete hits both",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt("DELETE FROM t WHERE code = 'c1'")),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)"),
+                Exec("p"),
+                Sql("SELECT id FROM t ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "pk dropped, duplicate id inserted, pre-bound point select sees both",
+            drops: D_PK,
+            steps: vec![
+                Bind("p", stmt_v("SELECT code FROM t WHERE id = $1 ORDER BY code", &["1"])),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (1, 'dup', 3)"),
+                Exec("p"),
+            ],
+            want: vec!["ok", "ok", "ok"],
+        },
+        Pre {
+            name: "pk dropped, duplicate id inserted, pre-bound update hits both",
+            drops: D_PK,
+            steps: vec![
+                Bind("p", stmt_v("UPDATE t SET n = 9 WHERE id = $1", &["1"])),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (1, 'dup', 3)"),
+                Exec("p"),
+                Sql("SELECT code, n FROM t WHERE id = 1 ORDER BY code"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "pk dropped, pre-bound delete by id hits both",
+            drops: D_PK,
+            steps: vec![
+                Bind("p", stmt_v("DELETE FROM t WHERE id = $1", &["1"])),
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (1, 'dup', 3)"),
+                Exec("p"),
+                Sql("SELECT id FROM t ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "pk dropped, pre-bound duplicate insert succeeds",
+            drops: D_PK,
+            steps: vec![
+                Bind("p", stmt_v(INS3, &["1", "z", "9"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "ok"],
+        },
+        Pre {
+            name: "pk dropped, upsert on id is 42P10",
+            drops: D_PK,
+            steps: vec![
+                Bind("p", stmt_v(UPSERT_ID, &["1", "z", "9"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "42P10"],
+        },
+        Pre {
+            name: "pk dropped, on constraint t_pkey is 42704",
+            drops: D_PK,
+            steps: vec![
+                Bind(
+                    "p",
+                    stmt_v(
+                        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING",
+                        &["1", "z", "9"],
+                    ),
+                ),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "42704"],
+        },
+        Pre {
+            name: "check dropped, pre-bound violating insert and update succeed",
+            drops: D_CK,
+            steps: vec![
+                Bind("i", stmt_v(INS3, &["3", "c3", "-1"])),
+                Bind("u", stmt_v("UPDATE t SET n = $1 WHERE id = $2", &["-1", "1"])),
+                Drop,
+                Exec("i"),
+                Exec("u"),
+                Sql("SELECT id, n FROM t ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "fk dropped, pre-bound orphan insert and parent delete succeed",
+            drops: D_FK,
+            steps: vec![
+                Bind("i", stmt_v(INS4, &["3", "c3", "3", "99"])),
+                Bind("d", stmt_v("DELETE FROM par WHERE id = $1", &["1"])),
+                Drop,
+                Exec("i"),
+                Exec("d"),
+                Sql("SELECT id, pid FROM t ORDER BY id"),
+            ],
+            want: vec!["ok", "ok", "ok", "ok", "ok"],
+        },
+        Pre {
+            name: "remaining unique still rejects pre-bound duplicate after check dropped",
+            drops: D_CK,
+            steps: vec![
+                Bind("p", stmt_v(INS3, &["3", "c1", "3"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "23505"],
+        },
+        Pre {
+            name: "remaining check still rejects pre-bound insert after unique dropped",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt_v(INS3, &["3", "c3", "-1"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "23514"],
+        },
+        Pre {
+            name: "remaining fk still rejects pre-bound orphan after check dropped",
+            drops: D_CK,
+            steps: vec![
+                Bind("p", stmt_v(INS4, &["3", "c3", "3", "99"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "23503"],
+        },
+        Pre {
+            name: "remaining pk still rejects pre-bound duplicate id after unique dropped",
+            drops: D_CODE,
+            steps: vec![
+                Bind("p", stmt_v(INS3, &["1", "c3", "3"])),
+                Drop,
+                Exec("p"),
+            ],
+            want: vec!["ok", "23505"],
+        },
+    ]
+}
+
+/// DROP を積んだ世界とオラクルの全手を並べ、不一致を集めて一度に報告する。
+fn collect_mismatches(label: &str, cases: &[(String, Script, Option<Vec<&'static str>>)]) {
+    let mut bad = Vec::new();
+    for (i, (name, sc, want)) in cases.iter().enumerate() {
+        let got = play(&format!("{label}-{i}-tx"), sc, true);
+        let orc = play(&format!("{label}-{i}-or"), sc, false);
+        let ndrop = sc.drops.len();
+        let mut gi = 0;
+        let mut wi = 0;
+        let mut got_codes = Vec::new();
+        for s in &sc.steps {
+            if matches!(s, Step::Drop) {
+                gi += ndrop;
+                continue;
+            }
+            if got.steps[gi] != orc.steps[wi] {
+                bad.push(format!(
+                    "{name}: step {wi}: tx={:?} oracle={:?}",
+                    got.steps[gi], orc.steps[wi]
+                ));
+            }
+            got_codes.push(code(&got.steps[gi]).to_string());
+            gi += 1;
+            wi += 1;
+        }
+        if got.commit != orc.commit {
+            bad.push(format!(
+                "{name}: commit tx={:?} oracle={:?}",
+                got.commit, orc.commit
+            ));
+        }
+        if got.dumps != orc.dumps {
+            bad.push(format!(
+                "{name}: dumps tx={:?} oracle={:?}",
+                got.dumps, orc.dumps
+            ));
+        }
+        if let Some(w) = want {
+            if got_codes != *w {
+                bad.push(format!("{name}: codes got={got_codes:?} want={w:?}"));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} mismatches:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// DROP の前に Bind した portal を DDL の後に Execute したときの固定文言（DDL を積んだ Tx に共通の拒否。
+/// 古い計画・古い索引で成功する fail-open を作らない）。
+pub(crate) const PORTAL_GATE: &str = "0A000: not supported inside an explicit transaction: the portal was bound before DDL in this transaction; bind it again";
+
+/// 台本の先頭にある Bind を最初の Drop の後ろへ移す（DROP の後に Parse・Bind し直した形）。
+fn rebind(steps: &[Step]) -> Vec<Step> {
+    let first_drop = steps
+        .iter()
+        .position(|s| matches!(s, Step::Drop))
+        .unwrap_or(0);
+    let mut out = Vec::new();
+    let mut binds = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        match s {
+            Step::Bind(..) if i < first_drop => binds.push(s.clone()),
+            _ => out.push(s.clone()),
+        }
+    }
+    let at = out
+        .iter()
+        .position(|s| matches!(s, Step::Drop))
+        .map_or(0, |p| p + 1);
+    for (k, b) in binds.into_iter().enumerate() {
+        out.insert(at + k, b);
+    }
+    out
+}
+
+fn seed_dumps() -> Vec<Obs> {
+    let (core, _g) = seeded("sql3740-seed-dumps");
+    DUMPS.iter().map(|d| dump(&core, "alice", d)).collect()
+}
+
+/// 最優先: DROP の前に Bind した portal は、DROP の後の Execute で固定文言の `0A000` になり、古い索引・推論で
+/// 成功しない。それまでに成功した手（重複行の挿入）も ROLLBACK で残らず、表の中身は種のまま。
+#[test]
+fn statement_bound_before_drop_constraint_is_rejected_fail_closed_on_execute() {
+    let seed = seed_dumps();
+    let mut bad = Vec::new();
+    for (i, c) in pre_cases().into_iter().enumerate() {
+        let sc = Script::new(c.drops, c.steps);
+        let got = play(&format!("sql3740-gate-{i}"), &sc, true);
+        let mut failed = false;
+        let mut k = 0;
+        for (j, s) in sc.steps.iter().enumerate() {
+            if matches!(s, Step::Drop) {
+                k += sc.drops.len();
+                continue;
+            }
+            let obs = &got.steps[k];
+            k += 1;
+            let want: Obs = if failed {
+                Err("25P02: current transaction is aborted, commands ignored until end of transaction block".into())
+            } else if matches!(s, Step::Exec(_)) {
+                failed = true;
+                Err(PORTAL_GATE.into())
+            } else {
+                match obs {
+                    Ok(_) => obs.clone(),
+                    Err(_) => Err("<unexpected failure>".into()),
+                }
+            };
+            if *obs != want {
+                bad.push(format!("{}: step {j}: got {obs:?}", c.name));
+            }
+        }
+        if got.dumps != seed {
+            bad.push(format!("{}: contents changed: {:?}", c.name, got.dumps));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// DROP の後に Parse・Bind し直した形は、DROP を先に確定させたオラクルと全手一致し、期待の SQLSTATE になる。
+#[test]
+fn statement_rebound_after_drop_constraint_matches_oracle() {
+    let cases: Vec<_> = pre_cases()
+        .into_iter()
+        .map(|c| {
+            (
+                c.name.to_string(),
+                Script::new(c.drops, rebind(&c.steps)),
+                Some(c.want),
+            )
+        })
+        .collect();
+    collect_mismatches("sql3740-rebind", &cases);
+}
+
+fn no_drop(drops: &'static [&'static str], steps: Vec<Step>) -> Script {
+    let mut sc = Script::new(drops, steps);
+    sc.oracle = Oracle::NoDrop;
+    sc
+}
+
+/// 全手の一致（DROP の応答を除く）を `differential` で確かめ、Tx 側の各手の SQLSTATE を返す。
+fn codes_of(label: &str, sc: &Script) -> Vec<String> {
+    let got = differential(label, sc);
+    let mut k = 0;
+    let mut out = Vec::new();
+    for s in &sc.steps {
+        if matches!(s, Step::Drop) {
+            k += sc.drops.len();
+            continue;
+        }
+        out.push(code(&got.steps[k]).to_string());
+        k += 1;
+    }
+    out
+}
+
+/// `SAVEPOINT` → DROP → `ROLLBACK TO` で DROP を戻した後は、DROP を一切流さない世界と全手一致し、制約が再び効く。
+/// DROP の前に Bind した portal はそのまま使え（`23505`）、DROP を戻した後に Bind し直しても同じ。
+#[test]
+fn rollback_to_after_drop_constraint_restores_the_constraint_like_no_drop_oracle() {
+    use Step::*;
+    let dup = stmt_v(INS3, &["3", "c1", "9"]);
+    let ups = stmt_v(UPSERT_CODE, &["3", "c1", "9"]);
+    let on_con = stmt_v(
+        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT ON CONSTRAINT t_code DO NOTHING",
+        &["3", "c1", "9"],
+    );
+    let cases = [
+        (
+            "bound before savepoint, duplicate",
+            vec![
+                Bind("p", dup.clone()),
+                Sql("SAVEPOINT s"),
+                Drop,
+                Sql("ROLLBACK TO s"),
+                Exec("p"),
+            ],
+            vec!["ok", "ok", "ok", "23505"],
+        ),
+        (
+            "bound before savepoint, upsert works again",
+            vec![
+                Bind("p", ups.clone()),
+                Sql("SAVEPOINT s"),
+                Drop,
+                Sql("ROLLBACK TO s"),
+                Exec("p"),
+                Sql("SELECT id, n FROM t ORDER BY id"),
+            ],
+            vec!["ok", "ok", "ok", "ok", "ok"],
+        ),
+        (
+            "bound before savepoint, on constraint resolves again",
+            vec![
+                Bind("p", on_con.clone()),
+                Sql("SAVEPOINT s"),
+                Drop,
+                Sql("ROLLBACK TO s"),
+                Exec("p"),
+            ],
+            vec!["ok", "ok", "ok", "ok"],
+        ),
+        (
+            "rebound after rollback to",
+            vec![
+                Sql("SAVEPOINT s"),
+                Drop,
+                Sql("ROLLBACK TO s"),
+                Bind("p", dup.clone()),
+                Exec("p"),
+            ],
+            vec!["ok", "ok", "ok", "23505"],
+        ),
+        (
+            "simple after rollback to",
+            vec![
+                Sql("SAVEPOINT s"),
+                Drop,
+                Sql("ROLLBACK TO s"),
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)"),
+            ],
+            vec!["ok", "ok", "23505"],
+        ),
+    ];
+    for (i, (name, steps, want)) in cases.into_iter().enumerate() {
+        let got = codes_of(&format!("sql3740-rb-{i}"), &no_drop(D_CODE, steps));
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+/// DROP を積んだ状態で Bind した portal は、`ROLLBACK TO` で DROP を戻した後の Execute で固定文言の `0A000`
+/// になる（DDL を積んだ Tx に共通の拒否。DROP を流さない世界は受理するので、この過剰な拒否は fail-closed 側の差）。
+/// 表の中身には何も残らない。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn portal_bound_under_dropped_state_is_rejected_after_rollback_to() {
+    use Step::*;
+    for (i, (name, st)) in [
+        ("duplicate", stmt_v(INS3, &["3", "c1", "9"])),
+        ("upsert", stmt_v(UPSERT_CODE, &["3", "c1", "9"])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sc = no_drop(
+            D_CODE,
+            vec![
+                Sql("SAVEPOINT s"),
+                Drop,
+                Bind("p", st),
+                Sql("ROLLBACK TO s"),
+                Exec("p"),
+            ],
+        );
+        let got = play(&format!("sql3740-gate-rb-{i}"), &sc, true);
+        assert_eq!(got.steps[4], Err(PORTAL_GATE.to_string()), "{name}");
+        assert_eq!(got.dumps, seed_dumps(), "{name}");
+    }
+}
+
+/// DECLARE 済みカーソルの FETCH は、DROP の前に宣言しても後に宣言しても、DDL を積んだ Tx に共通の固定文言で拒否され、
+/// DROP を積まない世界では受理される。拒否は fail-closed 側で、行は何も返らない。
+// tracked: #3533
+#[test]
+fn cursor_fetch_after_drop_constraint_is_rejected_by_the_ddl_gate() {
+    use Step::*;
+    let gate = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
+    for (i, steps) in [
+        vec![
+            Sql("DECLARE c CURSOR FOR SELECT id FROM t"),
+            Drop,
+            Sql("FETCH ALL FROM c"),
+        ],
+        vec![
+            Drop,
+            Sql("DECLARE c CURSOR FOR SELECT id FROM t"),
+            Sql("FETCH ALL FROM c"),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sc = Script::new(D_CODE, steps);
+        let got = play(&format!("sql3740-cur-{i}-tx"), &sc, true);
+        let orc = play(&format!("sql3740-cur-{i}-or"), &sc, false);
+        assert!(
+            got.steps.contains(&Err(gate.to_string())),
+            "{i}: {:?}",
+            got.steps
+        );
+        assert!(orc.steps.last().is_some_and(|r| r.is_ok()), "{i}");
+        assert_eq!(got.dumps, seed_dumps(), "{i}");
+    }
+}
+
+/// `PREPARE`・`EXECUTE` は DROP の有無と関係なく構文が受理されない（`42601`）。DROP の前後で文言も同じ。
+#[test]
+fn sql_level_prepare_is_not_reachable_with_or_without_drop_constraint() {
+    use Step::*;
+    let sc = Script::new(
+        D_CODE,
+        vec![
+            Sql("PREPARE q AS INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)"),
+            Drop,
+            Sql("EXECUTE q"),
+        ],
+    );
+    let got = play("sql3740-prep-tx", &sc, true);
+    let orc = play("sql3740-prep-or", &sc, false);
+    assert_eq!(code(&got.steps[0]), "42601");
+    assert_eq!(got.steps[0], orc.steps[0]);
+    assert_eq!(got.dumps, seed_dumps());
+}
