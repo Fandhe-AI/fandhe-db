@@ -125,7 +125,17 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                txn.mark_ddl_done(!outcome.skipped, Vec::new());
+                // Issue #3720: `DROP VIEW` は `DROP TABLE` と同じく、重ね見が消えた名前を「無い」とする `dropped` で
+                // 足りる。ただし CASCADE が matview を道連れにした場合は、`materialized_view_columns` が確定済みカタログ
+                // の古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3693）。
+                let strict = outcome
+                    .cascaded
+                    .iter()
+                    .any(|o| matches!(o, crate::catalog::CascadedObject::MaterializedView { .. }));
+                txn.mark_ddl_done(!outcome.skipped && strict, Vec::new());
+                if !outcome.skipped && !strict {
+                    txn.mark_ddl_dropped();
+                }
                 Ok(SqlOutcome::DropView(outcome))
             }
             ParsedSql::CreateSequence(stmt) => {

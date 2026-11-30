@@ -3664,6 +3664,22 @@ fn scalar_index_names_with_expressions(
 }
 
 impl EngineCore {
+    /// 書き込み先がビューかの分類用に、ビュー定義を重ね見対応で引く（Issue #3720）。同じ Tx で `DROP VIEW`・
+    /// `DROP TABLE ... CASCADE` した名前は `None`（= 無い。DDL なしの Tx と同じ `42P01` に揃える）。それ以外は確定済み
+    /// カタログを従来どおり引く。判定は write txn のカタログの有無だけで決まり、行・ACL・トリガ・テナント別の定義に
+    /// 依存しない（受理と拒否の差が他テナントの手がかりにならない）。autocommit・DDL なしの Tx は重ね見が無く不変。
+    fn view_definition_overlaid(
+        &self,
+        name: &str,
+    ) -> crate::catalog::Result<Option<crate::catalog::ViewDef>> {
+        if crate::sql::txn_overlay::overlay_view_absent(&self.storage, name) {
+            return Ok(None);
+        }
+        self.storage.view_definition(name)
+    }
+}
+
+impl EngineCore {
     /// 指定パスの `redb` データベースを開き、既定の検索エンジン
     /// （[`crate::search_engine::default_engine`]）を注入した `EngineCore` を構築する。
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -6573,7 +6589,7 @@ impl EngineCore {
             // 索引名（TASK-206・INDEX-7、Issue #908）もビューと同じくテーブルと
             // relation 名前空間を共有する行を持たないオブジェクトのため、書き込み
             // 系 DML の対象にされた場合は `42809` へ揃える。
-            let wrong_kind = match self.storage.view_definition(name) {
+            let wrong_kind = match self.view_definition_overlaid(name) {
                 Ok(Some(_)) => {
                     if let Some(op) = op {
                         match crate::sql::view_updatable::view_updatability(&self.storage, name) {
@@ -8297,7 +8313,7 @@ impl EngineCore {
             if crate::sql::allowlist::TableLookup::table_exists(&lookup, &stmt.table_name)? {
                 return Ok(ParsedSql::Insert(stmt));
             }
-            if matches!(self.storage.view_definition(&stmt.table_name), Ok(Some(_))) {
+            if matches!(self.view_definition_overlaid(&stmt.table_name), Ok(Some(_))) {
                 let view_stmt = crate::sql::allowlist::ValidatedViewInsert::new(stmt);
                 // 判定・解決の失敗はそのまま返す（fail-closed）。自動更新不可（`55000`）だけは、INSTEAD OF トリガ
                 // （Issue #3193）を持つビューなら書けるため、ここでは拒否せず実行段（`execute_view_insert`）へ
@@ -8432,7 +8448,7 @@ impl EngineCore {
                 }
                 return Ok(ParsedSql::Delete(stmt));
             }
-            if matches!(self.storage.view_definition(&table_name), Ok(Some(_))) {
+            if matches!(self.view_definition_overlaid(&table_name), Ok(Some(_))) {
                 let view_stmt = crate::sql::allowlist::ValidatedViewDelete::new(stmt)
                     .with_where_tail(crate::sql::allowlist::where_tail_tokens(&tokens));
                 // 自動更新不可（`55000`）は INSTEAD OF トリガ（Issue #3193）の可能性があるため実行段へ回す
@@ -8512,7 +8528,7 @@ impl EngineCore {
                 }
                 return Ok(ParsedSql::Update(stmt));
             }
-            if matches!(self.storage.view_definition(&table_name), Ok(Some(_))) {
+            if matches!(self.view_definition_overlaid(&table_name), Ok(Some(_))) {
                 let view_stmt = crate::sql::allowlist::ValidatedViewUpdate::new(stmt)
                     .with_where_tail(crate::sql::allowlist::where_tail_tokens(&tokens));
                 // 自動更新不可（`55000`）は INSTEAD OF トリガ（Issue #3193）の可能性があるため実行段へ回す。
@@ -8999,7 +9015,10 @@ impl EngineCore {
     ) -> Result<ParsedSql, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         if !crate::sql::allowlist::TableLookup::table_exists(lookup, &shape.table_name)? {
-            if matches!(self.storage.view_definition(&shape.table_name), Ok(Some(_))) {
+            if matches!(
+                self.view_definition_overlaid(&shape.table_name),
+                Ok(Some(_))
+            ) {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "INSERT ... SELECT into a view is not supported",
                 ));
