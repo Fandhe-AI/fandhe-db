@@ -7,8 +7,8 @@
 //! 「絶対値のみ」は、RESTART 自体を巻き戻す流れ（ROLLBACK・RESTART 前の savepoint への `ROLLBACK TO`）で、比べる世界が無い。
 //! 入口は簡易 `INSERT`・拡張クエリの Execute・簡易クエリの `COPY FROM STDIN` の全部に掛ける。
 //!
-//! COPY の `DEFAULT nextval` の列の省略は、RESTART の有無によらず `0A000` の既存仕様のまま（受理への変更は #3693 の
-//! オーナー判断待ち）なので、拒否そのものと値を消費しないことを固定し、実際に採番する COPY は移行済み表の `id` 省略
+//! COPY の `DEFAULT nextval` の列の省略は、RESTART の有無によらず（autocommit でも）`0A000` の機能未対応のまま
+//! （受理は #3762）なので、拒否そのものと値を消費しないことを固定し、実際に採番する COPY は移行済み表の `id` 省略
 //! （Issue #1700）とトリガ本体の `nextval` で固定する。`DO` は DDL を積んだ Tx では固定文言の `0A000` のまま（#3533）。
 
 use engine::core::EngineCore;
@@ -456,9 +456,10 @@ fn failed_trigger_body_rolls_back_rows_but_not_the_cursor() {
             "{entry:?}: rows of the failed statement must be gone"
         );
         let next = tx_next(&core, &mut session, &mut txn, "s");
-        assert!(
-            next >= 11,
-            "{entry:?}: the cursor must not go back ({next})"
+        // 1 行目の本体が 10、失敗する 2 行目の本体が 11 を払い出した後なので、次は 12（行ごとに本体が走る BEFORE ROW）。
+        assert_eq!(
+            next, 12,
+            "{entry:?}: the cursor must not go back, and the failed row's value is skipped"
         );
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(audit_ns(&core, &mut ddl_session()), vec![0], "{entry:?}");
@@ -512,9 +513,9 @@ fn item_ids<'a>(
 /// から採番する（世界の比較 + 絶対値）。複数行・1 行の両方。COMMIT 後の続きは 102（1 行は 101）。
 #[test]
 fn migrated_id_copy_numbers_from_the_restarted_sequence() {
-    for (data, expected, next) in [
-        (&b"1\n2\n"[..], vec![3, 10, 100, 101], 102),
-        (&b"1\n"[..], vec![3, 10, 100], 101),
+    for (data, copied, expected, next) in [
+        (&b"1\n2\n"[..], 2u64, vec![3, 10, 100, 101], 102),
+        (&b"1\n"[..], 1u64, vec![3, 10, 100], 101),
     ] {
         let mut observed = Vec::new();
         for restart_in_tx in [true, false] {
@@ -532,7 +533,7 @@ fn migrated_id_copy_numbers_from_the_restarted_sequence() {
                 "COPY items (n) FROM STDIN",
                 data,
             );
-            assert_eq!(n.expect("copy"), expected.len() as u64 - 2);
+            assert_eq!(n.expect("copy"), copied);
             let ids = item_ids(&core, &mut session, &mut txn);
             tx_ok(&core, &mut session, &mut txn, "COMMIT");
             observed.push((ids, auto_next(&core, "alice", "items_id_seq")));
@@ -566,8 +567,8 @@ fn migrated_id_copy_rolled_back_leaves_the_shared_position() {
 }
 
 /// `DEFAULT nextval` の列を省いた COPY は、autocommit・DDL の無い Tx・RESTART 済みの Tx のどれでも同じ SQLSTATE と文言で
-/// 拒否され、値を 1 つも消費しない（次は 13 のまま）。受理への変更は #3693 のオーナー判断待ち。
-// tracked: #3693
+/// 拒否され、値を 1 つも消費しない（次は 13 のまま）。autocommit でも拒否する機能未対応で、受理は #3762。
+// tracked: #3762
 #[test]
 fn copy_omitting_a_default_nextval_column_stays_rejected_and_consumes_nothing() {
     let (core, _g) = world("sql3742-copy-default", Timing::BeforeRow, Body::Explicit);
@@ -681,5 +682,57 @@ fn do_block_in_a_plain_txn_numbers_from_the_shared_position() {
         }
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         assert_eq!(auto_next(&core, "alice", "s"), expected_next);
+    }
+}
+
+/// トリガ本体の式位置の `nextval`・`setval`（`x := nextval`・`SELECT nextval INTO`・`PERFORM nextval`・`PERFORM setval`）は、
+/// RESTART を積んだ Tx でも autocommit でも固定文言の `0A000` で拒否され、採番を消費しない（受理は #3763）。
+// tracked: #3763
+#[test]
+fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
+    const NEXTVAL_TEXT: &str =
+        "feature not supported: nextval and currval are not supported in this context";
+    let bodies = [
+        (
+            "DECLARE x BIGINT; BEGIN x := nextval('s'); RETURN NEW; END",
+            NEXTVAL_TEXT,
+        ),
+        (
+            "DECLARE x BIGINT; BEGIN SELECT nextval('s') INTO x; RETURN NEW; END",
+            NEXTVAL_TEXT,
+        ),
+        ("BEGIN PERFORM nextval('s'); RETURN NEW; END", NEXTVAL_TEXT),
+        (
+            "BEGIN PERFORM setval('s', 50); RETURN NEW; END",
+            "feature not supported: this statement is not supported inside a PL/pgSQL body",
+        ),
+    ];
+    for (body, text) in bodies {
+        for restarted in [false, true] {
+            let (core, _g) = world("sql3742-body-expr", Timing::BeforeRow, Body::Explicit);
+            auto_ok(&core, "alice", "DROP TRIGGER trg ON app.tt");
+            auto_ok(
+                &core,
+                "alice",
+                &format!("CREATE FUNCTION trg2() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$"),
+            );
+            auto_ok(
+                &core,
+                "alice",
+                "CREATE TRIGGER trg2 BEFORE INSERT ON app.tt FOR EACH ROW EXECUTE FUNCTION trg2()",
+            );
+            let (mut session, mut txn) = open_txn(&core, restarted, &["ALTER SEQUENCE s RESTART"]);
+            let err = fire(&core, &mut session, &mut txn, Entry::Insert, &[1])
+                .expect_err("expression nextval in a trigger body");
+            assert_eq!(err.0, "0A000", "{body} restarted={restarted}");
+            assert_eq!(err.1, text, "{body} restarted={restarted}");
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(
+                auto_next(&core, "alice", "s"),
+                13,
+                "{body} restarted={restarted}: the rejection must not consume or move the sequence"
+            );
+            assert_eq!(audit_ns(&core, &mut ddl_session()), Vec::<i64>::new());
+        }
     }
 }

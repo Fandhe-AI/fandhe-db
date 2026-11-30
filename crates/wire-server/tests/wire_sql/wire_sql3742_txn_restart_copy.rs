@@ -71,6 +71,21 @@ fn has_error(msgs: &[(u8, Vec<u8>)], sqlstate: &str) -> bool {
         .any(|(k, b)| *k == b'E' && String::from_utf8_lossy(b).contains(&needle))
 }
 
+/// 最初の `ErrorResponse` の SQLSTATE（`C`）と文言（`M`）。無ければ `None`。
+fn error_of(msgs: &[(u8, Vec<u8>)]) -> Option<(String, String)> {
+    let (_, body) = msgs.iter().find(|(k, _)| *k == b'E')?;
+    let mut code = String::new();
+    let mut text = String::new();
+    for field in body.split(|b| *b == 0) {
+        match field.split_first() {
+            Some((b'C', v)) => code = String::from_utf8_lossy(v).into_owned(),
+            Some((b'M', v)) => text = String::from_utf8_lossy(v).into_owned(),
+            _ => {}
+        }
+    }
+    Some((code, text))
+}
+
 fn tag_of(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
     msgs.iter()
         .find(|(k, _)| *k == b'C')
@@ -197,8 +212,9 @@ fn wire_psql_shape_copy_after_restart_numbers_from_the_start() {
 }
 
 /// `CopyFail`・COPY データの不正・`DEFAULT nextval` の列の省略（`0A000`）は、Tx を失敗状態（`E`）にし、`COMMIT` は何も
-/// 確定せず `25P02` で、ROLLBACK の後の共有の現在値は不変（次は 13）。`0A000` は既存の仕様のまま（受け皿は #3693）。
-// tracked: #3693
+/// 確定せず `25P02` で、ROLLBACK の後の共有の現在値は不変（次は 13）。`DEFAULT nextval` の列の省略は autocommit でも `0A000`
+/// の機能未対応で、受理は #3762。
+// tracked: #3762
 #[test]
 fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     let (addr, _g) = serve();
@@ -213,7 +229,14 @@ fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     assert_eq!(ty, b'G');
     send_length_prefixed_message(&mut s, b'f', b"client abort\0");
     let (m, st) = collect_until_ready(&mut s);
-    assert!(m.iter().any(|(k, _)| *k == b'E'), "CopyFail must error");
+    assert_eq!(
+        error_of(&m),
+        Some((
+            "22000".to_string(),
+            "COPY failed on the client side".to_string()
+        )),
+        "{m:?}"
+    );
     assert_eq!(st, b'E');
     // COMMIT は何も確定せず 25P02 で失敗し、Tx は失敗状態のまま ROLLBACK だけが受理される。
     let (m, st) = run(&mut s, "COMMIT;");
@@ -226,7 +249,15 @@ fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     exec(&mut s, "BEGIN;");
     exec(&mut s, "ALTER SEQUENCE s RESTART;");
     let (m, st) = copy_simple(&mut s, COPY_TT, b"x\tx\n");
-    assert!(m.iter().any(|(k, _)| *k == b'E'), "bad data must error");
+    assert_eq!(
+        error_of(&m),
+        Some((
+            "22P02".to_string(),
+            "invalid text representation: invalid input syntax for integer column \"id\""
+                .to_string()
+        )),
+        "{m:?}"
+    );
     assert_eq!(st, b'E');
     exec(&mut s, "ROLLBACK;");
     assert_eq!(audit_ns(&mut s), Vec::<i64>::new());
@@ -236,7 +267,15 @@ fn wire_failed_copy_after_restart_aborts_the_txn_and_keeps_the_position() {
     exec(&mut s, "BEGIN;");
     exec(&mut s, "ALTER SEQUENCE s RESTART;");
     let (m, st) = copy_simple(&mut s, "COPY cd (id) FROM STDIN;", b"1\n");
-    assert!(has_error(&m, "0A000"), "{m:?}");
+    assert_eq!(
+        error_of(&m),
+        Some((
+            "0A000".to_string(),
+            "feature not supported: nextval and currval are not supported in this context"
+                .to_string()
+        )),
+        "{m:?}"
+    );
     assert_eq!(st, b'E');
     exec(&mut s, "ROLLBACK;");
     assert_eq!(next_val(&mut s), 15);

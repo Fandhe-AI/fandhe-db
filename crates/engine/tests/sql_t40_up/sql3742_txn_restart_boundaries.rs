@@ -121,8 +121,7 @@ fn other_tenants_rows_and_positions_are_untouched_by_a_restart_txn() {
 }
 
 /// bob が持つ SCHEMA・表・SEQUENCE を指す alice の文は、誰も持たない世界と同じ SQLSTATE・文言で拒否される
-/// （RESTART を積んだ明示 Tx と、DDL の無い明示 Tx の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000` に当たる）。
-// tracked: #3699
+/// （RESTART を積んだ明示 Tx と、DDL の無い明示 Tx の両方）。4 文とも `3F000` の固定文言（`schema does not exist: hidden`）。
 #[test]
 fn statements_naming_another_tenants_objects_answer_as_if_absent() {
     let statements: &[(&str, &str)] = &[
@@ -170,12 +169,13 @@ fn statements_naming_another_tenants_objects_answer_as_if_absent() {
             answers[0], answers[1],
             "in_tx={in_tx}: an answer depends on another tenant's objects"
         );
-        for (code, _) in &answers[0] {
-            assert!(
-                ["42P01", "3F000", "0A000", "42704"].contains(code),
-                "in_tx={in_tx}: unexpected code {code}"
-            );
-        }
+        // 4 文とも、bob の SCHEMA の有無によらず固定の `3F000`・文言（bob の存在を示さない）。
+        let absent = ("3F000", "schema does not exist: hidden".to_string());
+        assert_eq!(
+            answers[0],
+            vec![absent; statements.len()],
+            "in_tx={in_tx}: unexpected answers"
+        );
     }
 }
 
@@ -267,6 +267,18 @@ fn copy_commit_with_probe<'e>(
         .map(|o| o.rows_affected)
 }
 
+/// 通過回数 `n` で中断した文が払い出していた値の数を 10（RESTART の START）へ足した、再実行の先頭の採番値。
+/// 確認点の配置（本体 1 回の実行ごとに数回通る）で決まる実測の絶対値で、3 入口で同じ。確認点を増減したら見直す。
+fn start_after_interrupt_at(n: u32) -> i64 {
+    match n {
+        0..=3 => 10,
+        4..=6 => 11,
+        7..=12 => 12,
+        13..=15 => 13,
+        _ => 14,
+    }
+}
+
 /// 期限切れの確認点の通過回数 `n` を 0 から「発火せず成功する最初の `n`」まで掃引する（簡易 INSERT・拡張 Execute・COPY の確定）。
 /// 各 `n` で、部分適用が残らず（`ROLLBACK TO` の後に行なし）、Tx が失敗状態になり、RESTART より後の savepoint へ戻した後の
 /// 同じ文が通り、採番が単調増加で重複せず、ROLLBACK 後の共有の現在値が不変（次は 13）であることを固定する。
@@ -318,18 +330,17 @@ fn deadline_in_trigger_body_and_copy_commit_leaves_no_partial_state() {
                         Vec::<i64>::new(),
                         "{entry:?} n={n}: partial rows must be gone"
                     );
-                    // 同じ文が通る。採番は中断までに払い出した分の続き（位置によるため、RESTART の START 以上で重複しない）。
+                    // 同じ文が通る。採番は中断までに払い出した分の続きで、位置ごとに決まる絶対値（4 値は連続）。
                     assert_eq!(
                         fire(&core, &mut session, &mut txn, entry, &[1, 2]),
                         Ok(2),
                         "{entry:?} n={n}"
                     );
-                    let ns = tx_audit_ns(&core, &mut session, &mut txn);
-                    assert_eq!(ns.len(), 4, "{entry:?} n={n}: {ns:?}");
-                    assert!(ns.iter().all(|v| *v >= 10), "{entry:?} n={n}: {ns:?}");
-                    assert!(
-                        ns.windows(2).all(|w| w[0] < w[1]),
-                        "{entry:?} n={n}: duplicate numbers {ns:?}"
+                    let start = start_after_interrupt_at(n);
+                    assert_eq!(
+                        tx_audit_ns(&core, &mut session, &mut txn),
+                        vec![start, start + 1, start + 2, start + 3],
+                        "{entry:?} n={n}"
                     );
                     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
                 }
@@ -343,31 +354,70 @@ fn deadline_in_trigger_body_and_copy_commit_leaves_no_partial_state() {
     }
 }
 
+/// 中断の確認点を 1024 回以上通る行数（`CHECK_STRIDE` ごとに `poll` が評価されるため、`poll` の 2 回目を文の途中で呼ばせる）。
+const MANY_ROWS: i64 = 600;
+
 /// 利用者の取り消し・クライアント切断の割り込み（`InterruptScope`）でも、中断した文は `57014` で部分適用を残さず、
-/// RESTART より後の savepoint へ戻すと同じ文が通る。
+/// RESTART より後の savepoint へ戻すと同じ文が通る。`poll` は最初の確認点（文の入口）と、その後は `CHECK_STRIDE` 回ごとに
+/// しか呼ばれないため、入口で止める形（`k = 0`: 最初の `poll` で切断）と、行数を多くして 2 回目の `poll`（`k = 1`）を
+/// トリガ本体の実行中に呼ばせる形の 2 つを固定する。後者は、中断した文が既に採番を進めたこと（再実行の先頭が 10 を超える）
+/// で、入口だけで止まっていないことを示す。
 #[test]
 fn client_gone_interrupt_in_trigger_body_leaves_no_partial_state() {
-    let (core, _g) = world("sql3742-interrupt", Timing::BeforeRow, Body::Both);
-    let mut session = bound_session();
-    let mut txn = core.new_session_transaction();
-    tx_ok(&core, &mut session, &mut txn, "BEGIN");
-    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT p");
-    let r = {
-        let _scope = InterruptScope::install(Box::new(|| Some(InterruptReason::ClientGone)));
-        fire(&core, &mut session, &mut txn, Entry::Insert, &[1, 2])
-    };
-    let (code, _) = r.expect_err("an always-on interrupt must stop the statement");
-    assert_eq!(code, "57014");
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO p");
-    assert_eq!(
-        tx_audit_ns(&core, &mut session, &mut txn),
-        Vec::<i64>::new()
-    );
-    assert_eq!(
-        fire(&core, &mut session, &mut txn, Entry::Insert, &[1, 2]),
-        Ok(2)
-    );
-    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    assert_eq!(auto_next(&core, "alice", "s"), 13);
+    for entry in ENTRIES {
+        // 拡張クエリはパラメータ数の上限（64）で 32 行までしか流せず `poll` の 2 回目まで届かないため、入口の停止だけを固定する。
+        let (rows, ks): (i64, &[u32]) = match entry {
+            Entry::Ext => (32, &[0]),
+            _ => (MANY_ROWS, &[0, 1]),
+        };
+        let ids: Vec<i64> = (1..=rows).collect();
+        for &k in ks {
+            let (core, _g) = world("sql3742-interrupt", Timing::BeforeRow, Body::Both);
+            let mut session = bound_session();
+            let mut txn = core.new_session_transaction();
+            tx_ok(&core, &mut session, &mut txn, "BEGIN");
+            tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
+            tx_ok(&core, &mut session, &mut txn, "SAVEPOINT p");
+            let r = {
+                let mut calls = 0u32;
+                let _scope = InterruptScope::install(Box::new(move || {
+                    calls += 1;
+                    (calls > k).then_some(InterruptReason::ClientGone)
+                }));
+                fire(&core, &mut session, &mut txn, entry, &ids)
+            };
+            let (code, msg) = r.expect_err("the interrupt must stop the statement");
+            assert_eq!(code, "57014", "{entry:?} k={k}: {msg}");
+            assert_eq!(
+                tx_err(&core, &mut session, &mut txn, "SELECT 1").wire_code(),
+                "25P02",
+                "{entry:?} k={k}"
+            );
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO p");
+            assert_eq!(
+                tx_audit_ns(&core, &mut session, &mut txn),
+                Vec::<i64>::new(),
+                "{entry:?} k={k}: partial rows must be gone"
+            );
+            assert_eq!(
+                fire(&core, &mut session, &mut txn, entry, &ids),
+                Ok(rows as u64),
+                "{entry:?} k={k}"
+            );
+            let ns = tx_audit_ns(&core, &mut session, &mut txn);
+            let start = *ns.first().expect("rows");
+            assert_eq!(ns.len() as i64, 2 * rows, "{entry:?} k={k}");
+            assert!(
+                ns.windows(2).all(|w| w[1] == w[0] + 1),
+                "{entry:?} k={k}: numbers must be consecutive and unique"
+            );
+            if k == 0 {
+                assert_eq!(start, 10, "{entry:?}: the entry stop consumes nothing");
+            } else {
+                assert!(start > 10, "{entry:?}: no trigger body ran before the stop");
+            }
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            assert_eq!(auto_next(&core, "alice", "s"), 13, "{entry:?} k={k}");
+        }
+    }
 }

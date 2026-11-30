@@ -2228,26 +2228,28 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **意味論（#3702 と同じ。Issue の言い回しとの差）**: RESTART より後の savepoint へ戻しても採番は戻らない（行・状態は戻り、カーソルは続く）。RESTART より前へ戻すと
   RESTART ごと取り消され、RESTART 前の現在値の続きになる。RESTART 前に払い出した値は ROLLBACK でも戻らない。他テナントの採番位置は alice の Tx の途中・ROLLBACK・失敗では
   不変で、COMMIT すると public SEQUENCE の RESTART が全テナントへ効き、START から始まる（既存の決定。RESTART を autocommit で行った世界と一致）。alice が払い出した値は漏れない。
-- **COPY の受入基準の一部は未達（オーナー判断待ち。受け皿 #3693）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
-  `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、受理への変更は
+- **COPY の `DEFAULT nextval` 省略は拒否のまま（受理は #3762）**: `DEFAULT nextval` の列（SERIAL・IDENTITY を含む）を省いた COPY は、Tx・RESTART の有無によらず
+  `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、autocommit でも拒否する機能未対応で、受理への変更は
   `src` の挙動変更になり、このテスト Issue の範囲を超える。代わりに (1) 拒否そのもの（autocommit・DDL の無い Tx・RESTART 済みの Tx で SQLSTATE と文言が同一・値を消費しない）、
   (2) 実際に採番する COPY を、移行済み表の `id` 省略（#1700。同じ Tx の `RESTART WITH 100` の後に 100 から始まる）とトリガ本体の `nextval` で固定した。
 - **`DO`**: DDL を積んだ Tx では固定文言の `0A000`（簡易・拡張の両方）のまま、拒否後は Tx が失敗状態になり採番・行は不変（受け皿 #3533）。DDL の無い Tx の `DO` の採番は変わらない
   （未 RESTART なら共有の現在値から、autocommit で RESTART 済みなら START から。ROLLBACK しても払い出した値は戻らない）。
 - **本体の形の制約**: トリガ本体の `nextval` は `INSERT ... VALUES` の要素か書き込み先の列の `DEFAULT` だけが通る。`:=`・`PERFORM nextval`・`SELECT nextval(..) INTO`・`PERFORM setval` は
-  `0A000`（本体の式位置の `nextval` は未対応の既存の拒否。#3742 の調査で確認。固定はしていない）。
+  `0A000`（`nextval` 系は `nextval and currval are not supported in this context`、`PERFORM setval` は `this statement is not supported inside a PL/pgSQL body`。
+  RESTART の有無によらず同じで採番を消費しない。テストで固定。受理は #3763）。
 - **中断（`57014`）**: 期限切れの確認点の通過回数を 0 から成功する最初の回数まで掃引し（`install_fire_after_checks_counting_immediate`。COPY は確定だけを囲む）、各回で部分適用なし・
-  Tx は失敗状態・RESTART より後の savepoint へ戻すと同じ文が通る・採番は単調増加で重複なし・ROLLBACK 後の共有の現在値が不変、を固定する。`InterruptScope` の切断も同様。
+  Tx は失敗状態・RESTART より後の savepoint へ戻すと同じ文が通る・再実行の採番は通過回数ごとの絶対値（先頭は 0〜3 回で 10、4〜6 回で 11、7〜12 回で 12、13〜15 回で 13、16 回以降は 14。4 値は連続。3 入口で同じ。確認点を増減したら見直す）・ROLLBACK 後の共有の現在値が不変、を固定する。
+  `InterruptScope` の切断は、`poll` が文の入口と `CHECK_STRIDE` 回ごとにしか呼ばれないため、入口で止める形と、600 行の INSERT・COPY で 2 回目の `poll` をトリガ本体の実行中に呼ばせる形（中断した文が採番を進めたことを再実行の先頭で確認）を固定する。拡張クエリはパラメータ上限（64）で 32 行までなので入口の停止だけ。
   wire 層での `57014` は固定しない（対応しない。理由: プローブが thread-local で時間依存になるため engine で固定）。
 - **越境（P0）**: bob・carol が同じキーの行・同名の SCHEMA・表・独立の採番位置を持つ世界で、alice の発火・COPY の後に bob・carol の行・採番位置が不変（ROLLBACK）か、
   autocommit RESTART の世界と一致（COMMIT）。bob の SCHEMA のオブジェクトを指す alice の文（`INSERT`・`COPY`・`nextval`・`ALTER SEQUENCE ... RESTART`）は、誰も持たない世界と
-  SQLSTATE・文言が同一（RESTART を積んだ Tx と、DDL の無い明示 Tx の両方。SCHEMA 配下の SEQUENCE の DDL は #3699 の `0A000`）。未コミットの行は同じテナントの別セッション・bob・carol に見えない。
+  SQLSTATE・文言が同一で、4 文とも `3F000`・`schema does not exist: hidden` の絶対値（RESTART を積んだ Tx と、DDL の無い明示 Tx の両方）。未コミットの行は同じテナントの別セッション・bob・carol に見えない。
 - **テスト**: engine は `sql3742_common.rs`（世界の構築・入口の駆動）・`sql3742_txn_restart_numbering_entries.rs`（採番・巻き戻し・COPY・`DO`）・
   `sql3742_txn_restart_boundaries.rs`（越境・不可視・中断）、wire は `wire_sql3742_txn_restart_copy.rs`（psql 形・`CopyFail`・COPY データの不正・切断・2 接続・拡張 Execute と `DO`）。
 - **変異確認**（コミットしない）: Tx カーソルの分岐を外す（15 件が落ちる）、`rollback_sequence_restarts_to` を無効にする（2 件）、COMMIT 後のメモリ上の現在値の破棄を外す（6 件）で、
   新テストが落ちることを確認した。
 - **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、`DO` の受理は #3533、拡張クエリの COPY は #3723
-  （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3693（オーナー判断待ち）。
+  （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3762、PL/pgSQL 本体の式位置の `nextval`・`setval` の受理は #3763。
 
 ## #3739 の実装記録
 
