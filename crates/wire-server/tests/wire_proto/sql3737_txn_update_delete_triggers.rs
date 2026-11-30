@@ -161,3 +161,139 @@ fn implicit_transaction_rolls_back_fired_triggers_with_the_failing_message() {
         b'I',
     );
 }
+
+// ---- 拡張クエリ（Parse / Bind / Describe / Execute / Sync）----
+
+/// RowDescription（'T'）の本体から列名を取り出す。
+fn row_desc_names(body: &[u8]) -> Vec<String> {
+    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2usize;
+    let mut names = Vec::new();
+    for _ in 0..count {
+        let nul = body[pos..].iter().position(|&b| b == 0).expect("nul");
+        names.push(String::from_utf8_lossy(&body[pos..pos + nul]).into_owned());
+        pos += nul + 1 + 4 + 2 + 4 + 2 + 4 + 2;
+    }
+    names
+}
+
+/// Parse → Bind → Describe（ポータル）→ Execute → Sync を 1 文ぶん行い、
+/// `(Describe の列名。行を返さない文は None, DataRow の数, コマンドタグ)` を返す。`ReadyForQuery` の状態も確認する。
+fn ext_run_describing(stream: &mut TcpStream, sql: &str) -> (Option<Vec<String>>, usize, String) {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(stream, b'D', b"P\0");
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', b"");
+    assert_eq!(read_message(stream).0, b'1', "ParseComplete: {sql}");
+    assert_eq!(read_message(stream).0, b'2', "BindComplete: {sql}");
+    let (kind, body) = read_message(stream);
+    let described = match kind {
+        b'T' => Some(row_desc_names(&body)),
+        b'n' => None,
+        other => panic!("unexpected Describe response {} for {sql}", other as char),
+    };
+    let mut rows = 0;
+    let tag = loop {
+        let (kind, body) = read_message(stream);
+        match kind {
+            b'D' => rows += 1,
+            b'C' => break String::from_utf8_lossy(&body[..body.len() - 1]).into_owned(),
+            other => panic!("unexpected message {} for {sql}", other as char),
+        }
+    };
+    assert_eq!(read_message(stream).0, b'Z');
+    (described, rows, tag)
+}
+
+/// 拡張クエリの Execute が失敗したとき: ParseComplete・BindComplete の後に ErrorResponse、Sync の後の
+/// `ReadyForQuery` の状態を返す。
+fn ext_run_failing(stream: &mut TcpStream, sql: &str, sqlstate: &str) -> u8 {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', b"");
+    assert_eq!(read_message(stream).0, b'1');
+    assert_eq!(read_message(stream).0, b'2');
+    expect_error_response_with_sqlstate(stream, sqlstate);
+    read_ready_for_query_status(stream)
+}
+
+/// 拡張クエリの Execute: DDL の後の UPDATE・DELETE（`RETURNING` つき・なし）が Describe の列名・DataRow 数・タグどおりに
+/// 通ってトリガが発火し、ROLLBACK で痕跡が残らず、COMMIT の後にだけ確定する。
+#[test]
+fn extended_update_and_delete_fire_triggers_after_ddl() {
+    let (core, _guard) = new_core();
+    let (mut alice, mut bob) = connect_two(core);
+    seed(&mut alice);
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut alice,
+        "ALTER TABLE audit ADD COLUMN z INTEGER;",
+        "ALTER TABLE",
+        b'T',
+    );
+    let (d, rows, tag) = ext_run_describing(&mut alice, "UPDATE s.t SET v = 10 RETURNING id, v");
+    assert_eq!(d, Some(vec!["id".to_string(), "v".to_string()]));
+    assert_eq!((rows, tag.as_str()), (2, "UPDATE 2"));
+    let (d, rows, tag) =
+        ext_run_describing(&mut alice, "DELETE FROM s.t WHERE id = 2 RETURNING id");
+    assert_eq!(d, Some(vec!["id".to_string()]));
+    assert_eq!((rows, tag.as_str()), (1, "DELETE 1"));
+    let (d, rows, tag) = ext_run_describing(&mut alice, "UPDATE s.t SET v = 11 WHERE id = 1");
+    assert_eq!((d, rows, tag.as_str()), (None, 0, "UPDATE 1"));
+    // 発火: UPDATE 2 行 + DELETE 1 行 + UPDATE 1 行。
+    assert_eq!(count_rows(&mut alice, "audit"), 4);
+    expect_error(&mut bob, "SELECT id FROM s.t LIMIT 1;", "3F000", b'I');
+    expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 0);
+    assert_eq!(count_rows(&mut alice, "s.t"), 2);
+    // COMMIT: 確定する。
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut alice,
+        "ALTER TABLE audit ADD COLUMN z INTEGER;",
+        "ALTER TABLE",
+        b'T',
+    );
+    let (_, _, tag) = ext_run_describing(&mut alice, "DELETE FROM s.t WHERE id = 1");
+    assert_eq!(tag, "DELETE 1");
+    expect_tag(&mut alice, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 1);
+    assert_eq!(count_rows(&mut alice, "s.t"), 1);
+}
+
+/// 拡張クエリの Execute の失敗（トリガ本体の `23505`）は ErrorResponse の後の `ReadyForQuery` が失敗状態（'E'）で、
+/// 先に発火した行の効果も残らない。ROLLBACK で復帰できる。
+#[test]
+fn extended_failure_in_a_trigger_body_fails_the_transaction_without_residue() {
+    let (core, _guard) = new_core();
+    let (mut alice, _bob) = connect_two(core);
+    seed(&mut alice);
+    for sql in [
+        "CREATE TABLE uq (id BIGINT PRIMARY KEY);",
+        "INSERT INTO uq (id) VALUES (1) USING OPERATION_ID 'uq1';",
+        "CREATE FUNCTION bad() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO uq (id) VALUES (1); RETURN NEW; END $$;",
+        "CREATE TRIGGER g_bad AFTER UPDATE ON s.t FOR EACH ROW WHEN (NEW.id = 2) EXECUTE FUNCTION bad();",
+    ] {
+        send_simple_query(&mut alice, sql);
+        let _ = read_command_complete(&mut alice);
+        assert_eq!(read_ready_for_query_status(&mut alice), b'I', "{sql}");
+    }
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut alice,
+        "ALTER TABLE audit ADD COLUMN z INTEGER;",
+        "ALTER TABLE",
+        b'T',
+    );
+    // id = 1 の g_u が発火した後、id = 2 の g_bad が失敗する。
+    assert_eq!(
+        ext_run_failing(&mut alice, "UPDATE s.t SET v = 20", "23505"),
+        b'E'
+    );
+    expect_error(&mut alice, "SELECT id FROM s.t LIMIT 1;", "25P02", b'E');
+    expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 0);
+    assert_eq!(count_rows(&mut alice, "s.t"), 2);
+}
