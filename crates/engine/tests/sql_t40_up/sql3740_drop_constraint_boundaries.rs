@@ -156,7 +156,7 @@ fn drop_constraint_never_reads_or_writes_other_tenants_rows() {
 }
 
 /// alice が見る文の一覧。bob・carol の行（同じキー・同じ code・alice に無い親行）があっても、結果・文言が変わらない。
-const ALICE_STMTS: [&str; 12] = [
+const ALICE_STMTS: [&str; 15] = [
     "INSERT INTO t (id, code, n) VALUES (3, 'bx', 5)",
     "INSERT INTO t (id, code, n) VALUES (3, 'c1', 5)",
     "INSERT INTO t (id, code, n) VALUES (1, 'z', 5)",
@@ -169,6 +169,10 @@ const ALICE_STMTS: [&str; 12] = [
     "DELETE FROM par WHERE id = 3",
     "UPDATE t SET code = 'cx' WHERE id = 1",
     "TRUNCATE par",
+    // alice 自身の SCHEMA 配下の同名の表（bob も `s.t` を持つ）。読み書きとも alice の行だけが対象。
+    "SELECT id, code FROM s.t ORDER BY id",
+    "INSERT INTO s.t (id, code, n) VALUES (1, 'z', 1)",
+    "UPDATE s.t SET n = 5",
 ];
 
 /// (c) bob・carol の行・SCHEMA の有無で alice の応答（結果・タグ・SQLSTATE・文言）が変わらない。外した UNIQUE・残した
@@ -572,6 +576,55 @@ fn remaining_rejections_do_not_depend_on_the_target() {
             }
         }
     }
+    // RENAME を積んだ（`removed`）Tx の非 DDL 文。alice 自身の表（`t`・`s.t`）は、名前を含まない同一の固定文言。
+    // 他テナントの SCHEMA・誰も持たない SCHEMA を指す文は、SCHEMA の存在の検査が先に働き、どちらも同じ `3F000`
+    // （書いた名前の反映を除いて同一）。他テナントの行・SCHEMA の有無で応答は変わらない。
+    let removed: &[&str] = &[
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+        "ALTER TABLE par RENAME TO par_x",
+    ];
+    let own = ["t", "s.t"];
+    let foreign = ["hidden.t", "vault.t", "nosuch.t", "other.zz"];
+    let all: Vec<&str> = own.iter().chain(foreign.iter()).copied().collect();
+    let (present, _g1) = tenant_world("sql3740-rej-removed-p", Others::Present);
+    let (absent, _g2) = tenant_world("sql3740-rej-removed-a", Others::Absent);
+    for tpl in [
+        "SELECT * FROM {T}",
+        "INSERT INTO {T} (id, code) VALUES (9, 'q')",
+        "UPDATE {T} SET code = 'x'",
+        "DELETE FROM {T}",
+        "TRUNCATE {T}",
+    ] {
+        let sqls: Vec<String> = all.iter().map(|t| tpl.replace("{T}", t)).collect();
+        let refs: Vec<&str> = sqls.iter().map(String::as_str).collect();
+        let with = observe_guarded(&present, removed, &refs);
+        let without = observe_guarded(&absent, removed, &refs);
+        assert_eq!(with, without, "{tpl}: other tenants change the answer");
+        for i in 0..own.len() {
+            assert_eq!(code(&with[i]), "0A000", "{tpl}: {}", all[i]);
+            assert_eq!(
+                with[i], with[0],
+                "{tpl}: own target {} changes the answer",
+                all[i]
+            );
+        }
+        for i in own.len()..all.len() {
+            assert_eq!(code(&with[i]), "3F000", "{tpl}: {}", all[i]);
+            assert_eq!(
+                normalize_target(all[i], &with[i]),
+                normalize_target(all[own.len()], &with[own.len()]),
+                "{tpl}: foreign target {} changes the answer",
+                all[i]
+            );
+        }
+    }
+}
+
+/// 利用者が書いた対象名（SCHEMA 修飾を含む）の反映を伏せた応答。
+fn normalize_target(t: &str, o: &Obs) -> Obs {
+    let schema = t.split('.').next().unwrap_or(t);
+    let f = |v: &String| v.replace(t, "{T}").replace(schema, "{S}");
+    o.as_ref().map(f).map_err(f)
 }
 
 // ---- 束縛ロール（主体 × 入口 × 文） ----
@@ -582,7 +635,7 @@ enum Who {
     Operator,
     /// 運用者権限つきの束縛ロール（`rb`）。
     OperatorRole,
-    /// 初期ロールの全権限（DDL 権限なし）。
+    /// 初期ロールの全権限（DDL 権限なし。表の所有者 `ra` ではない `rc`）。
     Bootstrap,
     /// ACL の対象（権限の付与なし）。
     AclNone,
@@ -600,6 +653,8 @@ const WHOS: [Who; 5] = [
 
 fn who_session(w: Who) -> SessionState {
     let mut s = SessionState::default();
+    // wire-server の handshake と同じく、解決テナントを束縛する（拡張クエリの Parse が SCHEMA 修飾の解決に使う）。
+    assert!(s.bind_resolution_tenant("alice"));
     match w {
         Who::Operator => s.allow_ddl(),
         Who::OperatorRole => {
@@ -607,7 +662,7 @@ fn who_session(w: Who) -> SessionState {
             s.allow_ddl();
         }
         Who::Bootstrap => {
-            s.bind_role_ids(1, 1);
+            s.bind_role_ids(3, 3);
             s.grant_bootstrap_all_privileges();
         }
         Who::AclNone | Who::AclSelect => s.bind_role_ids(2, 2),
@@ -640,7 +695,7 @@ enum Mode {
 fn role_obs(label: &str, who: Who, mode: Mode, ext: bool) -> (Option<Obs>, Vec<Obs>) {
     // ロール `ra`（ID 1）が表の所有者になる（`GRANT` は所有者だけが流せる）。`rb`（ID 2）が束縛ロールの主体。
     let (core, _g) = new_core(label);
-    for sql in ["CREATE ROLE ra", "CREATE ROLE rb"] {
+    for sql in ["CREATE ROLE ra", "CREATE ROLE rb", "CREATE ROLE rc"] {
         auto(&core, "alice", sql);
     }
     let mut owner = SessionState::default();
@@ -708,6 +763,7 @@ fn short(o: &Obs) -> String {
 /// 主体 × 簡易・拡張 × 文の表。運用者権限を持つ主体は DROP を Tx に積め、全文がオラクル（DROP 確定済み）と一致する。
 /// DDL 権限を持たない主体（初期ロール・ACL の対象）は DROP 自体が `42501` で、DDL 済みの状態に到達しない。
 /// ACL の判定（権限なし `42501`・SELECT のみ付与）は DROP を確定させても流さなくても同じ。
+// tracked: #3696
 #[test]
 fn bound_role_principals_by_entry_and_statement() {
     let mut table = Vec::new();
@@ -726,7 +782,13 @@ fn bound_role_principals_by_entry_and_statement() {
                 nod.iter().map(short).collect::<Vec<_>>(),
             ));
             if drop_code == "ok" {
-                if got != orc {
+                if who == Who::OperatorRole && ext {
+                    // 束縛ロールの拡張クエリは DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3696）。DROP を流さない世界は受理する
+                    // ので過剰な拒否（fail-closed 側）で、文言は全文で同一。
+                    if !got.iter().all(|o| code(o) == "0A000" && o == &got[0]) {
+                        bad.push(format!("{tag}: expected the fixed gate: {got:?}"));
+                    }
+                } else if got != orc {
                     bad.push(format!("{tag}: tx differs from the oracle"));
                 }
             } else {
@@ -746,18 +808,19 @@ fn bound_role_principals_by_entry_and_statement() {
 }
 
 /// 実測表（`<主体>-<入口>: drop=<DROP の応答> tx=<各文> oracle=<DROP 確定済み> nodrop=<DROP なし>`）。ACL の対象は
-/// DDL の段で `42501` になり DDL 済みの状態に届かない。束縛ロールの拡張クエリは、DROP の有無に関わらず `42501`。
+/// DDL の段で `42501` になり DDL 済みの状態に届かない。運用者権限つきの束縛ロールの拡張クエリは、DDL を積んだ Tx で固定文言の
+/// `0A000`（受け皿 #3696）。
 const ROLE_TABLE: &str = "\
 Operator-simple: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 Operator-ext: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 OperatorRole-simple: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
-OperatorRole-ext: drop=ok tx=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\n\
+OperatorRole-ext: drop=ok tx=[\"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 Bootstrap-simple: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
-Bootstrap-ext: drop=42501 tx=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\n\
+Bootstrap-ext: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 AclNone-simple: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\n\
 AclNone-ext: drop=42501 tx=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\n\
 AclSelect-simple: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"ok\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"ok\"] nodrop=[\"ok\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"ok\"]\n\
-AclSelect-ext: drop=42501 tx=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\
+AclSelect-ext: drop=42501 tx=[\"25P02\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"25P02\"] oracle=[\"ok\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"ok\"] nodrop=[\"ok\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"ok\"]\
 ";
 
 // ---- 行ポリシー・トリガつきの表 ----
@@ -845,9 +908,8 @@ const TRIGGER_STMTS: [&str; 6] = [
 ];
 
 /// トリガのある表は既存の判定のまま: DROP CONSTRAINT を積んだ Tx の各文の結果は、制約に依存しない文では無関係な DDL
-/// （`CREATE TABLE`）を積んだ Tx と同じ。本体が `t_code` に触れる INSERT は、DROP を確定させた世界と同じか、固定文言の
-/// `0A000`（厳格側。受け皿 #3692）で、古い制約の判定では成功も失敗もしない。
-// tracked: #3692
+/// （`CREATE TABLE`）を積んだ Tx と同じ。本体が `t_code` に触れる INSERT は、DROP を確定させた世界と一致する
+/// （トリガ本体は同じ Tx の制約の状態を読み、古い制約の判定で成功も失敗もしない）。
 #[test]
 fn trigger_table_verdicts_match_a_neutral_ddl_tx() {
     for (name, drops) in [("code", D_CODE), ("check", D_CK)] {
@@ -873,31 +935,23 @@ fn trigger_table_verdicts_match_a_neutral_ddl_tx() {
             &TRIGGER_STMTS,
         );
         let shorts = |v: &[Obs]| v.iter().map(short).collect::<Vec<_>>();
-        eprintln!(
-            "trigger {name}: drop={:?} neutral={:?} oracle={:?}",
-            shorts(&with_drop),
-            shorts(&neutral),
-            shorts(&oracle)
-        );
-        for i in [0, 2, 3, 4, 5] {
-            // 制約の有無に依存しない文は、無関係な DDL を積んだ Tx と同じ。
-            if name == "code" || i != 5 {
-                assert_eq!(with_drop[i], neutral[i], "{name}: {}", TRIGGER_STMTS[i]);
-            }
+        // 制約の有無に依存しない文は、無関係な DDL を積んだ Tx と同じ。
+        for i in [0, 2, 3, 4] {
+            assert_eq!(with_drop[i], neutral[i], "{name}: {}", TRIGGER_STMTS[i]);
         }
-        // 絶対値: トリガ本体は同じ Tx の制約の状態を読む（`t_code` を外せば本体の重複 INSERT は通り、残せば `23505`）。
+        // 全文がオラクル（DROP を先に確定させた世界）と一致する。
+        assert_eq!(with_drop, oracle, "{name}");
+        // 絶対値: 本体の重複 INSERT は `t_code` を外せば通り、残せば `23505`。
         let expected: Vec<&str> = if name == "code" {
             vec!["ok"; 6]
         } else {
             vec!["ok", "23505", "ok", "ok", "ok", "ok"]
         };
         assert_eq!(shorts(&with_drop), expected, "{name}");
-        // 本体が `t_code` に触れる INSERT: オラクルと同じか、固定の厳格側。
-        assert!(
-            with_drop[1] == oracle[1] || code(&with_drop[1]) == "0A000",
-            "{name}: {:?} vs {:?}",
-            with_drop[1],
-            oracle[1]
+        assert_eq!(
+            shorts(&neutral)[1],
+            "23505",
+            "{name}: neutral DDL keeps the constraint"
         );
     }
 }
@@ -1031,65 +1085,86 @@ fn rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches() {
 
 // ---- 中断（57014） ----
 
-/// 確認点の通過回数 `n` を 0 から掃引し、DROP CONSTRAINT 本体で `57014` にしても、`ROLLBACK TO` で復帰でき、部分適用
-/// （索引の刈り込み・カタログの更新）が残らない（制約は効いたまま）。掃引は時計に頼らず、`n` が確認点の総数以上で成功
-/// して終わる。
+/// 確認点の通過回数 `n` を 0 から掃引し、DROP CONSTRAINT 本体（UNIQUE・PRIMARY KEY・CHECK・FOREIGN KEY）で `57014` に
+/// しても、`ROLLBACK TO` で復帰でき、部分適用（索引の刈り込み・カタログの更新）が残らない（制約は効いたまま）。掃引は時計に
+/// 頼らず、`n` が確認点の総数以上で成功して終わる。発火した確認点の名前の集合も固定する。
 #[test]
 fn deadline_during_drop_constraint_leaves_no_partial_application() {
     use engine::interrupt::{install_fire_after_checks_counting_immediate, probe_fired_site};
     let seed = crate::sql3740_drop_constraint_matrix::seed_dumps();
-    let mut sites = Vec::new();
-    let mut fired = 0;
-    for n in 0..400u32 {
-        let (core, _g) = seeded(&format!("sql3740-57014-drop-{n}"));
-        let (mut s, mut t) = begin_as(&core, "alice");
-        tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
-        let (r, site) = {
-            let _p = install_fire_after_checks_counting_immediate(n);
-            let r = render(tx_as(
-                &core,
-                "alice",
-                &mut s,
-                &mut t,
-                "ALTER TABLE t DROP CONSTRAINT t_code",
-            ));
-            (r, probe_fired_site())
-        };
-        match r {
-            Err(_) => {
-                assert_eq!(code(&r), "57014", "n={n}");
-                assert!(site.is_some(), "n={n}");
-                sites.push(site.unwrap_or("?"));
-                fired += 1;
-                tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
-                // 制約は効いたまま（部分適用なし）。
-                let dup = render(tx_as(
-                    &core,
-                    "alice",
-                    &mut s,
-                    &mut t,
-                    "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)",
-                ));
-                assert_eq!(code(&dup), "23505", "n={n}: unique index must be intact");
-                tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
-                tx_ok(&core, "alice", &mut s, &mut t, "COMMIT");
-                let dumps: Vec<Obs> = crate::sql3740_drop_constraint_matrix::DUMPS
-                    .iter()
-                    .map(|d| dump(&core, "alice", d))
-                    .collect();
-                assert_eq!(dumps, seed, "n={n}");
-                // 復帰後に同じ DROP をやり直せる。
-                auto(&core, "alice", "ALTER TABLE t DROP CONSTRAINT t_code");
-                auto(&core, "alice", "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3) USING OPERATION_ID 'after-57014'");
-            }
-            Ok(_) => {
-                assert_eq!(site, None, "n={n}");
-                break;
+    // (外す制約, その制約が効いていることを示す文, 期待する SQLSTATE)
+    let constraints = [
+        (
+            "ALTER TABLE t DROP CONSTRAINT t_code",
+            "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)",
+            "23505",
+        ),
+        (
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+            "INSERT INTO t (id, code, n) VALUES (1, 'z', 3)",
+            "23505",
+        ),
+        (
+            "ALTER TABLE t DROP CONSTRAINT t_ck",
+            "INSERT INTO t (id, code, n) VALUES (3, 'c3', -1)",
+            "23514",
+        ),
+        (
+            "ALTER TABLE t DROP CONSTRAINT t_fk",
+            "INSERT INTO t (id, code, n, pid) VALUES (3, 'c3', 3, 99)",
+            "23503",
+        ),
+    ];
+    let mut all_sites: Vec<&'static str> = Vec::new();
+    for (ci, (drop_sql, probe, probe_code)) in constraints.iter().enumerate() {
+        let mut sites: Vec<&'static str> = Vec::new();
+        for n in 0..400u32 {
+            let (core, _g) = seeded(&format!("sql3740-57014-drop-{ci}-{n}"));
+            let (mut s, mut t) = begin_as(&core, "alice");
+            tx_ok(&core, "alice", &mut s, &mut t, "SAVEPOINT sp");
+            let (r, site) = {
+                let _p = install_fire_after_checks_counting_immediate(n);
+                let r = render(tx_as(&core, "alice", &mut s, &mut t, drop_sql));
+                (r, probe_fired_site())
+            };
+            match r {
+                Err(_) => {
+                    assert_eq!(code(&r), "57014", "{drop_sql}: n={n}");
+                    sites.push(site.expect("a failure needs a fired site"));
+                    tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
+                    // 制約は効いたまま（部分適用なし）。
+                    let r = render(tx_as(&core, "alice", &mut s, &mut t, probe));
+                    assert_eq!(
+                        code(&r),
+                        *probe_code,
+                        "{drop_sql}: n={n}: constraint must be intact"
+                    );
+                    tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp");
+                    tx_ok(&core, "alice", &mut s, &mut t, "COMMIT");
+                    let dumps: Vec<Obs> = crate::sql3740_drop_constraint_matrix::DUMPS
+                        .iter()
+                        .map(|d| dump(&core, "alice", d))
+                        .collect();
+                    assert_eq!(dumps, seed, "{drop_sql}: n={n}");
+                    // 復帰後に同じ DROP をやり直せ、外れる。
+                    auto(&core, "alice", drop_sql);
+                }
+                Ok(_) => {
+                    assert_eq!(site, None, "{drop_sql}: n={n}");
+                    break;
+                }
             }
         }
+        assert!(!sites.is_empty(), "{drop_sql}: no check point on the path");
+        all_sites.extend(sites);
     }
-    assert!(fired >= 1, "no check point on the DROP CONSTRAINT path");
-    eprintln!("drop constraint check sites: {sites:?}");
+    all_sites.sort_unstable();
+    all_sites.dedup();
+    assert!(
+        all_sites.contains(&"ddl_final"),
+        "the final check of the DDL body is on the path: {all_sites:?}"
+    );
+    assert!(all_sites.len() >= 2, "{all_sites:?}");
 }
 
 /// DROP の後の DML（INSERT・INSERT ... SELECT・UPDATE・DELETE・TRUNCATE）の途中で `57014` にしても、`ROLLBACK TO` で
