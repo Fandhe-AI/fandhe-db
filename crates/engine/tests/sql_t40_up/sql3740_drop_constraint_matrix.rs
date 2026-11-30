@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use engine::core::{EngineCore, ParsedSql, PreparedSql};
+use engine::core::{CopyPlan, EngineCore, ParsedSql, PreparedSql};
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -127,6 +127,53 @@ pub(crate) fn execute<'a>(
     core.execute_prepared_in_txn(&ctx(tenant), session, txn, &portal.0, &portal.1)
 }
 
+/// `COPY ... FROM STDIN` を開始 → 投入 → 確定する（wire-server の COPY 入口と同じ呼び出し順）。
+pub(crate) fn copy_in<'e>(
+    core: &'e EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    stmt: &str,
+    data: &[u8],
+) -> Obs {
+    fn run<'e>(
+        core: &'e EngineCore,
+        policy: &PolicyContext,
+        session: &mut SessionState,
+        txn: &mut SessionTransaction<'e>,
+        stmt: &str,
+        data: &[u8],
+    ) -> Result<u64, SqlSurfaceError> {
+        let plan = core.begin_copy_in_txn(policy, session, txn, stmt)?;
+        let CopyPlan::From(mut cs) = plan else {
+            panic!("expected COPY FROM STDIN plan");
+        };
+        cs.feed(data)?;
+        let batch = cs.finish()?;
+        core.commit_copy_in_txn_in_session(policy, session, txn, batch)
+            .map(|o| o.rows_affected)
+    }
+    match run(core, &ctx(tenant), session, txn, stmt, data) {
+        Ok(n) => Ok(format!("copy {n}")),
+        Err(e) => Err(format!("{}: {e}", e.wire_code())),
+    }
+}
+
+/// `COPY ... TO STDOUT`（結果行の Debug 表現）。
+pub(crate) fn copy_out<'e>(
+    core: &'e EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    stmt: &str,
+) -> Obs {
+    match core.begin_copy_in_txn(&ctx(tenant), session, txn, stmt) {
+        Ok(CopyPlan::To(_, result, _)) => Ok(format!("{:?}", result.rows)),
+        Ok(CopyPlan::From(_)) => panic!("expected COPY TO plan"),
+        Err(e) => Err(format!("{}: {e}", e.wire_code())),
+    }
+}
+
 /// 自動コミットで 1 文を流した結果（別セッション）。
 pub(crate) fn dump(core: &EngineCore, tenant: &str, sql: &str) -> Obs {
     render(core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql))
@@ -174,9 +221,17 @@ pub(crate) fn compact(o: &Obs) -> String {
     match o {
         Err(e) => format!("ERR {e}"),
         Ok(s) => {
-            let mut s = s.replace("ResultRow { id: 0, score: 0.0, cells: ", "");
+            let mut s = s.clone();
+            // `ResultRow { id: N, score: X, cells: ` の接頭辞を落とす（ベクトル検索の score は読まない）。
+            while let Some(a) = s.find("ResultRow { id: ") {
+                match s[a..].find("cells: ") {
+                    Some(b) => s.replace_range(a..a + b + "cells: ".len(), ""),
+                    None => break,
+                }
+            }
             for (from, to) in [
                 ("SignedInteger(", ""),
+                ("Integer(", ""),
                 ("Text(\"", ""),
                 ("\")", ""),
                 (")", ""),
@@ -228,6 +283,10 @@ pub(crate) enum Step {
     Drop,
     Bind(&'static str, Stmt),
     Exec(&'static str),
+    /// `COPY ... FROM STDIN` を開始 → 投入 → 確定する。
+    CopyIn(&'static str, &'static [u8]),
+    /// `COPY ... TO STDOUT`。結果行の Debug 表現を返す。
+    CopyOut(&'static str),
 }
 
 /// オラクルの作り方。`Committed` は DROP を先に autocommit で確定させる。`NoDrop` は DROP を一切流さない
@@ -308,6 +367,10 @@ pub(crate) fn play(label: &str, sc: &Script, in_tx: bool) -> Run {
                 });
                 portals.push((name, r.map_err(|e| e.to_string())));
             }
+            Step::CopyIn(sql, data) => {
+                steps.push(copy_in(&core, "alice", &mut session, &mut txn, sql, data))
+            }
+            Step::CopyOut(sql) => steps.push(copy_out(&core, "alice", &mut session, &mut txn, sql)),
             Step::Exec(name) => {
                 let p = portals
                     .iter()
@@ -383,15 +446,15 @@ pub(crate) fn single(entry: Entry, st: &Stmt) -> Vec<Step> {
 
 // ---- 最優先の確認: DROP の前に Parse・Bind した文を DROP の後に Execute する ----
 
-const UPSERT_CODE: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (code) DO UPDATE SET n = excluded.n";
-const UPSERT_ID: &str =
+pub(crate) const UPSERT_CODE: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (code) DO UPDATE SET n = excluded.n";
+pub(crate) const UPSERT_ID: &str =
     "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET n = excluded.n";
-const INS3: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3)";
-const INS4: &str = "INSERT INTO t (id, code, n, pid) VALUES ($1, $2, $3, $4)";
-const D_CODE: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_code"];
-const D_PK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_pkey"];
-const D_CK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_ck"];
-const D_FK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_fk"];
+pub(crate) const INS3: &str = "INSERT INTO t (id, code, n) VALUES ($1, $2, $3)";
+pub(crate) const INS4: &str = "INSERT INTO t (id, code, n, pid) VALUES ($1, $2, $3, $4)";
+pub(crate) const D_CODE: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_code"];
+pub(crate) const D_PK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_pkey"];
+pub(crate) const D_CK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_ck"];
+pub(crate) const D_FK: &[&str] = &["ALTER TABLE t DROP CONSTRAINT t_fk"];
 
 /// 古い索引・古い推論で成功しないことを見る台本。pre-bound の文の前後に重複行を足す（簡易クエリ）。
 struct Pre {
@@ -702,7 +765,7 @@ fn rebind(steps: &[Step]) -> Vec<Step> {
     out
 }
 
-fn seed_dumps() -> Vec<Obs> {
+pub(crate) fn seed_dumps() -> Vec<Obs> {
     let (core, _g) = seeded("sql3740-seed-dumps");
     DUMPS.iter().map(|d| dump(&core, "alice", d)).collect()
 }
@@ -763,7 +826,7 @@ fn statement_rebound_after_drop_constraint_matches_oracle() {
     collect_mismatches("sql3740-rebind", &cases);
 }
 
-fn no_drop(drops: &'static [&'static str], steps: Vec<Step>) -> Script {
+pub(crate) fn no_drop(drops: &'static [&'static str], steps: Vec<Step>) -> Script {
     let mut sc = Script::new(drops, steps);
     sc.oracle = Oracle::NoDrop;
     sc
@@ -945,30 +1008,30 @@ fn sql_level_prepare_is_not_reachable_with_or_without_drop_constraint() {
 
 // ---- 制約 × 文の表（簡易・拡張の両入口。DROP を積んだ世界とオラクルの一致と絶対値の両方を固定する） ----
 
-const D_UAB: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_ab"];
-const D_UV: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_v_key"];
-const D_UPOS: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_pos"];
-const D_KN: &[&str] = &["ALTER TABLE kn DROP CONSTRAINT kn_fk"];
-const D_KA: &[&str] = &["ALTER TABLE ka DROP CONSTRAINT ka_fk"];
-const D_KD: &[&str] = &["ALTER TABLE kd DROP CONSTRAINT kd_fk"];
-const D_KA_KD: &[&str] = &[
+pub(crate) const D_UAB: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_ab"];
+pub(crate) const D_UV: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_v_key"];
+pub(crate) const D_UPOS: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_pos"];
+pub(crate) const D_KN: &[&str] = &["ALTER TABLE kn DROP CONSTRAINT kn_fk"];
+pub(crate) const D_KA: &[&str] = &["ALTER TABLE ka DROP CONSTRAINT ka_fk"];
+pub(crate) const D_KD: &[&str] = &["ALTER TABLE kd DROP CONSTRAINT kd_fk"];
+pub(crate) const D_KA_KD: &[&str] = &[
     "ALTER TABLE ka DROP CONSTRAINT ka_fk",
     "ALTER TABLE kd DROP CONSTRAINT kd_fk",
 ];
-const D_KN_KA_KD: &[&str] = &[
+pub(crate) const D_KN_KA_KD: &[&str] = &[
     "ALTER TABLE kn DROP CONSTRAINT kn_fk",
     "ALTER TABLE ka DROP CONSTRAINT ka_fk",
     "ALTER TABLE kd DROP CONSTRAINT kd_fk",
 ];
-const D_KN_KA: &[&str] = &[
+pub(crate) const D_KN_KA: &[&str] = &[
     "ALTER TABLE kn DROP CONSTRAINT kn_fk",
     "ALTER TABLE ka DROP CONSTRAINT ka_fk",
 ];
-const D_KN_KD: &[&str] = &[
+pub(crate) const D_KN_KD: &[&str] = &[
     "ALTER TABLE kn DROP CONSTRAINT kn_fk",
     "ALTER TABLE kd DROP CONSTRAINT kd_fk",
 ];
-const D_NONE: &[&str] = &[];
+pub(crate) const D_NONE: &[&str] = &[];
 
 /// 表の 1 件。`want` は文の SQLSTATE（`ok` は成功）、`commit` は COMMIT の結果、`after` は COMMIT 後の表の中身
 /// （[`DUMPS`] の添字と [`compact`] 形）。文が失敗するか COMMIT が失敗するなら、表は種のままであることも確かめる。
@@ -1288,4 +1351,377 @@ fn foreign_key_actions_and_deferred_commit_match_oracle() {
             ),
         ],
     );
+}
+
+// ---- 入口: COPY・EXPLAIN・暗黙 Tx ----
+
+/// `COPY FROM STDIN`・`COPY TO STDOUT` は DROP を先に確定させた世界と一致し、外した制約は効かず残る制約は効く。
+/// 途中の行で失敗した COPY は Tx を `Failed` にし、先に成功した文の値だけが残る（`ROLLBACK TO` で戻した後も）。
+#[test]
+fn copy_after_drop_constraint_matches_oracle_and_leaves_no_partial_rows() {
+    use Step::*;
+    let ins = "COPY t (id, code, n) FROM STDIN";
+    let ins4 = "COPY t (id, code, n, pid) FROM STDIN";
+    let cases: Vec<(&str, &'static [&'static str], Vec<Step>, Vec<&str>)> = vec![
+        (
+            "dup code allowed",
+            D_CODE,
+            vec![Drop, CopyIn(ins, b"3\tc1\t9\n")],
+            vec!["ok"],
+        ),
+        (
+            "dup code kept",
+            D_CK,
+            vec![Drop, CopyIn(ins, b"3\tc1\t9\n")],
+            vec!["23505"],
+        ),
+        (
+            "dup id after code dropped",
+            D_CODE,
+            vec![Drop, CopyIn(ins, b"1\tzz\t9\n")],
+            vec!["23505"],
+        ),
+        (
+            "dup id after pk dropped",
+            D_PK,
+            vec![Drop, CopyIn(ins, b"1\tzz\t9\n")],
+            vec!["ok"],
+        ),
+        (
+            "check dropped",
+            D_CK,
+            vec![Drop, CopyIn(ins, b"3\tc3\t-1\n")],
+            vec!["ok"],
+        ),
+        (
+            "check kept",
+            D_CODE,
+            vec![Drop, CopyIn(ins, b"3\tc3\t-1\n")],
+            vec!["23514"],
+        ),
+        (
+            "fk dropped",
+            D_FK,
+            vec![Drop, CopyIn(ins4, b"3\tc3\t3\t99\n")],
+            vec!["ok"],
+        ),
+        (
+            "fk kept",
+            D_CK,
+            vec![Drop, CopyIn(ins4, b"3\tc3\t3\t99\n")],
+            vec!["23503"],
+        ),
+        (
+            "copy out sees the duplicate",
+            D_CODE,
+            vec![
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)"),
+                CopyOut("COPY t TO STDOUT"),
+            ],
+            vec!["ok", "ok"],
+        ),
+        (
+            "copy out",
+            D_PK,
+            vec![Drop, CopyOut("COPY t TO STDOUT")],
+            vec!["ok"],
+        ),
+        (
+            "failing row in the middle keeps nothing of the copy",
+            D_CODE,
+            vec![
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c3', 3)"),
+                Sql("SAVEPOINT g"),
+                CopyIn(ins, b"5\tz5\t5\n6\tz6\t-1\n"),
+                Sql("ROLLBACK TO g"),
+                Sql("SELECT id FROM t ORDER BY id"),
+            ],
+            vec!["ok", "ok", "23514", "ok", "ok"],
+        ),
+        (
+            "duplicate in the middle keeps nothing of the copy",
+            D_CK,
+            vec![
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c3', 3)"),
+                Sql("SAVEPOINT g"),
+                CopyIn(ins, b"5\tz5\t5\n6\tc1\t-1\n"),
+                Sql("ROLLBACK TO g"),
+                Sql("SELECT id FROM t ORDER BY id"),
+            ],
+            vec!["ok", "ok", "23505", "ok", "ok"],
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .into_iter()
+        .map(|(n, d, steps, want)| (n.to_string(), Script::new(d, steps), Some(want)))
+        .collect();
+    collect_mismatches("sql3740-copy", &cases);
+    // 絶対値: 途中で失敗した COPY の行（5）は COMMIT 後に残らず、先に成功した INSERT（3）だけが残る。
+    for (i, (name, sc, _)) in cases.iter().enumerate() {
+        if name.contains("in the middle") {
+            let got = play(&format!("sql3740-copy-abs-{i}"), sc, true);
+            assert_eq!(got.commit, Ok("Commit".to_string()), "{name}");
+            assert_eq!(
+                compact(&got.dumps[0]),
+                "[[1,c1,1,1],[2,c2,2,2],[3,c3,3,Null]]",
+                "{name}"
+            );
+        }
+    }
+}
+
+/// `EXPLAIN`・`EXPLAIN ANALYZE` の形は DROP を先に確定させた世界と一致する（`ANALYZE` は実行して巻き戻す）。
+#[test]
+fn explain_after_drop_constraint_matches_oracle() {
+    let seed_t: &[(usize, &str)] = &[(0, "[[1,c1,1,1],[2,c2,2,2]]")];
+    run_cases(
+        "sql3740-explain",
+        &[
+            c("explain upsert code", D_CODE, "EXPLAIN INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO NOTHING", "42P10", &[]),
+            c("explain on constraint", D_CODE, "EXPLAIN INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT ON CONSTRAINT t_code DO NOTHING", "42704", &[]),
+            c("explain upsert code control", D_CK, "EXPLAIN INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO NOTHING", "ok", seed_t),
+            c("explain upsert id after pk dropped", D_PK, "EXPLAIN INSERT INTO t (id, code, n) VALUES (3, 'c3', 9) ON CONFLICT (id) DO NOTHING", "42P10", &[]),
+            c("explain select", D_CODE, "EXPLAIN SELECT id FROM t WHERE code = 'c1'", "ok", seed_t),
+            c("explain point select", D_PK, "EXPLAIN SELECT id FROM t WHERE id = 1", "ok", seed_t),
+            c("explain update", D_CK, "EXPLAIN UPDATE t SET n = -1 WHERE id = 1", "ok", seed_t),
+            c("explain delete", D_FK, "EXPLAIN DELETE FROM par WHERE id = 1", "ok", seed_t),
+            c("analyze dup code", D_CODE, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)", "ok", &[(0, T_DUP_C1)]),
+            c("analyze dup code kept", D_CK, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)", "23505", &[]),
+            c("analyze check", D_CK, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) UPDATE t SET n = -1 WHERE id = 1", "ok", &[(0, "[[1,c1,-1,1],[2,c2,2,2]]")]),
+            c("analyze check kept", D_CODE, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) UPDATE t SET n = -1 WHERE id = 1", "23514", &[]),
+            c("analyze fk cascade gone", D_FK, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) DELETE FROM par WHERE id = 1", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2]]"), (1, "[[2,p2]]")]),
+            c("analyze upsert", D_CODE, "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO NOTHING", "42P10", &[]),
+        ],
+    );
+}
+
+/// 暗黙 Tx（`BEGIN` を含まない複数文メッセージ）。DROP を同じメッセージに積んだ世界と、DROP を先に確定させた世界の
+/// 全文の結果・COMMIT・表の中身が一致する。途中の文が失敗したらメッセージ全体が戻る（先に成功した文の値も残らない）。
+#[test]
+fn implicit_transaction_after_drop_constraint_matches_oracle() {
+    struct Msg {
+        name: &'static str,
+        drops: &'static [&'static str],
+        stmts: &'static [&'static str],
+        want: &'static [&'static str],
+        after: Option<&'static str>,
+    }
+    let msgs = [
+        Msg {
+            name: "two duplicates",
+            drops: D_CODE,
+            stmts: &[
+                "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)",
+                "INSERT INTO t (id, code, n) VALUES (4, 'c1', 4)",
+            ],
+            want: &["ok", "ok"],
+            after: Some("[[1,c1,1,1],[2,c2,2,2],[3,c1,3,Null],[4,c1,4,Null]]"),
+        },
+        Msg {
+            name: "second statement violates a kept check",
+            drops: D_CODE,
+            stmts: &[
+                "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)",
+                "INSERT INTO t (id, code, n) VALUES (4, 'c4', -1)",
+            ],
+            want: &["ok", "23514"],
+            after: None,
+        },
+        Msg {
+            name: "second statement violates a kept unique",
+            drops: D_CK,
+            stmts: &[
+                "INSERT INTO t (id, code, n) VALUES (3, 'c3', -1)",
+                "INSERT INTO t (id, code, n) VALUES (4, 'c1', 4)",
+            ],
+            want: &["ok", "23505"],
+            after: None,
+        },
+        Msg {
+            name: "upsert is rejected",
+            drops: D_CODE,
+            stmts: &[
+                "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3) ON CONFLICT (code) DO NOTHING",
+            ],
+            want: &["42P10"],
+            after: None,
+        },
+        Msg {
+            name: "truncate then insert",
+            drops: D_PK,
+            stmts: &[
+                "TRUNCATE t",
+                "INSERT INTO t (id, code, n) VALUES (1, 'a', 1), (1, 'b', 2)",
+            ],
+            want: &["ok", "ok"],
+            after: Some("[[1,a,1,Null],[1,b,2,Null]]"),
+        },
+    ];
+    let seed = seed_dumps();
+    for (i, m) in msgs.iter().enumerate() {
+        let mut worlds = Vec::new();
+        for in_tx in [true, false] {
+            let (core, _g) = seeded(&format!("sql3740-implicit-{i}-{in_tx}"));
+            if !in_tx {
+                for d in m.drops {
+                    auto(&core, "alice", d);
+                }
+            }
+            let mut session = bound_session("alice");
+            let mut txn = core.new_session_transaction();
+            core.begin_implicit_transaction(&mut txn, &session)
+                .expect("begin implicit");
+            let mut seen = Vec::new();
+            let all: Vec<&str> = if in_tx {
+                m.drops.iter().chain(m.stmts.iter()).copied().collect()
+            } else {
+                m.stmts.to_vec()
+            };
+            let nd = if in_tx { m.drops.len() } else { 0 };
+            let mut failed = false;
+            for (k, st) in all.iter().enumerate() {
+                let r = render(tx_as(&core, "alice", &mut session, &mut txn, st));
+                if k >= nd {
+                    seen.push(r.clone());
+                }
+                if r.is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            let commit = if failed {
+                Err("rolled back".to_string())
+            } else {
+                txn.commit_implicit(&mut session)
+                    .map(|_| "commit".to_string())
+                    .map_err(|e| format!("{}: {e}", e.wire_code()))
+            };
+            let dumps: Vec<Obs> = DUMPS.iter().map(|d| dump(&core, "alice", d)).collect();
+            worlds.push((seen, commit, dumps));
+        }
+        let (got, want) = (&worlds[0], &worlds[1]);
+        assert_eq!(got, want, "{}", m.name);
+        let codes: Vec<&str> = got.0.iter().map(code).collect();
+        assert_eq!(codes, m.want, "{}", m.name);
+        match m.after {
+            Some(exp) => assert_eq!(compact(&got.2[0]), exp, "{}", m.name),
+            None => assert_eq!(got.2, seed, "{}: nothing of the message remains", m.name),
+        }
+    }
+}
+
+// ---- 足し直し・巻き戻し ----
+
+/// 同名の制約の足し直し: 外した後に同じ名前で作り直すと、以降は新しい制約に従う（正の検証と `23505`・`23514`・
+/// `23503`）。足し直し自体も、外している間に書いた行を検査する。
+#[test]
+fn re_added_constraint_with_the_same_name_governs_later_statements() {
+    use Step::*;
+    const RE_CODE: &[&str] = &[
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+        "ALTER TABLE t ADD CONSTRAINT t_code UNIQUE (n)",
+    ];
+    const RE_CK: &[&str] = &[
+        "ALTER TABLE t DROP CONSTRAINT t_ck",
+        "ALTER TABLE t ADD CONSTRAINT t_ck CHECK (n >= 1)",
+    ];
+    const RE_PK: &[&str] = &[
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+        "ALTER TABLE t DROP CONSTRAINT t_pkey",
+        "ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (code)",
+    ];
+    const RE_FK: &[&str] = &[
+        "ALTER TABLE t DROP CONSTRAINT t_fk",
+        "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (pid) REFERENCES par (id)",
+    ];
+    let cases: Vec<(&str, &'static [&'static str], Vec<Step>, Vec<&str>)> = vec![
+        (
+            "unique moved to n: dup n rejected",
+            RE_CODE,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 1)")],
+            vec!["23505"],
+        ),
+        (
+            "unique moved to n: dup code now allowed",
+            RE_CODE,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)")],
+            vec!["ok"],
+        ),
+        (
+            "unique moved to n: upsert on n resolves",
+            RE_CODE,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'x', 1) ON CONFLICT (n) DO UPDATE SET code = excluded.code")],
+            vec!["ok"],
+        ),
+        (
+            "unique moved to n: upsert on code is 42P10",
+            RE_CODE,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO NOTHING")],
+            vec!["42P10"],
+        ),
+        (
+            "unique moved to n: on constraint resolves the new key",
+            RE_CODE,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'x', 1) ON CONFLICT ON CONSTRAINT t_code DO NOTHING")],
+            vec!["ok"],
+        ),
+        (
+            "check tightened: new bound rejects 0",
+            RE_CK,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'c3', 0)")],
+            vec!["23514"],
+        ),
+        (
+            "check tightened: new bound accepts 1",
+            RE_CK,
+            vec![Drop, Sql("INSERT INTO t (id, code, n) VALUES (3, 'c3', 1)")],
+            vec!["ok"],
+        ),
+        (
+            "unique re-added over duplicates written while dropped",
+            D_NONE,
+            vec![
+                Sql("ALTER TABLE t DROP CONSTRAINT t_code"),
+                Sql("INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)"),
+                Sql("ALTER TABLE t ADD CONSTRAINT t_code UNIQUE (code)"),
+            ],
+            vec!["ok", "ok", "23505"],
+        ),
+        (
+            "pk moved to code: dup id allowed, dup code rejected",
+            RE_PK,
+            vec![
+                Drop,
+                Sql("INSERT INTO t (id, code, n) VALUES (1, 'z', 3)"),
+                Sql("INSERT INTO t (id, code, n) VALUES (9, 'c1', 3)"),
+            ],
+            vec!["ok", "23505"],
+        ),
+        (
+            "fk re-added with no action: parent delete is rejected",
+            RE_FK,
+            vec![Drop, Sql("DELETE FROM par WHERE id = 1")],
+            vec!["23503"],
+        ),
+        (
+            "fk re-added: orphan is rejected",
+            RE_FK,
+            vec![Drop, Sql("INSERT INTO t (id, code, n, pid) VALUES (3, 'c3', 3, 99)")],
+            vec!["23503"],
+        ),
+        (
+            "fk re-added: valid child accepted",
+            RE_FK,
+            vec![Drop, Sql("INSERT INTO t (id, code, n, pid) VALUES (3, 'c3', 3, 2)")],
+            vec!["ok"],
+        ),
+    ];
+    let cases: Vec<_> = cases
+        .into_iter()
+        .map(|(n, d, steps, want)| (n.to_string(), Script::new(d, steps), Some(want)))
+        .collect();
+    collect_mismatches("sql3740-readd", &cases);
 }
