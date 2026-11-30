@@ -2222,5 +2222,55 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 実行・解析は write txn／重ね見（`alter_table_in_shared_txn` が表世代を進め、対象表は dirty になる）を読む。`ADD UNIQUE`・`ADD PRIMARY KEY` は `user_uniq` の実表を消して遅延再構築するため、外して足し直しても古い索引を有効と誤認しない（テストで固定）。
 - `DROP CONSTRAINT IF EXISTS`・`CASCADE`・`RESTRICT` は構文段で未対応（`42601`）。no-op の経路は無い。
 - 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。
-- テスト: engine `sql3740_txn_after_drop_constraint`、既存 `sql3552` の拒否固定を RENAME のみへ更新。
-- 未実施: 計画の wire 層テスト・権限・ポリシー・トリガ・中断・世代キャッシュの個別テスト、PG17 実機照合（#3698）。
+- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。`IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601` で、Tx 内も同じ応答（`tracked: #3693`）。
+
+### 制約・索引を名前で引く箇所の一覧（着手時の棚卸しと、印の扱い）
+
+印は、どの箇所も立てない（plain な DDL 済み Tx）と決めた。外した制約が表スキーマの制約宣言から消えるだけで、表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変わらないため、名前の入れ替えで古い権限のまま別の行を読む経路（`removed` の根拠）が無い。`dropped` にしない理由は上の方式のとおり。
+
+| 箇所（関数・モジュール） | 読み取り元 | そう読んでよい根拠 | 印・テスト |
+| ------------------------ | ---------- | ------------------ | ---------- |
+| `ON CONFLICT (列)` の推論（`42P10`）・`ON CONSTRAINT 名` の列解決（`sql::parser` の bind） | 解析に渡る表スキーマ（DDL 済み Tx は重ね見 `sql::txn_overlay`／write txn。`alter_table_in_shared_txn` が書いた制約宣言） | 外した制約は同じ表スキーマから消えており、解析は確定済みの宣言を別に引かない。外した後は `42P10`・`42704`（DROP を先に確定させた世界と一致） | 立てない。`sql3740_drop_constraint_matrix` の制約 × 文の表・足し直し |
+| `reject_index_derived_conflict_constraint`（core.rs） | writer あり: `catalog::unique_index_def_for_table_in_txn`（write txn）。writer なしで重ね見が有効: 固定文言の `0A000`（確定済みを読まない）。それ以外: 確定済み | DDL 済み Tx の実行は writer あり。writer なしの重ね見は fail-closed で、古い宣言を読む経路が無い | 立てない。ON CONSTRAINT の行（`42704`）・`EXPLAIN` の行 |
+| `reclassify_dropped_index_name`（core.rs。#3721） | 確定済み `Storage::index_exists` と write txn の非表の関係の点照会 | 制約の名前は関係名でも索引名でもない（DROP の前から `42P01`）ため補正の対象外。`CREATE INDEX` の索引名だけが対象 | 影響なし。`writes_to_a_dropped_constraint_index_name_match_oracle` |
+| UNIQUE・PK の重複検査（`constraint/unique_index.rs` の `schema_signature`・`marker_matches`） | write txn の `user_uniq` の実表と宣言マーカー | マーカーは宣言済み一意キーの構成の署名。制約を外す・足し直すと署名が変わり、古い実表を有効と誤認しない（`ADD UNIQUE` は実表を消して遅延再構築） | 立てない。外した後の重複の受理・足し直しの `23505`・`ROLLBACK` 後の復元 |
+| CHECK の評価 | 同じ表スキーマ | 同上 | 立てない。外した CHECK の受理・残した CHECK の `23514` |
+| FK の子側の存在検査・親側の参照アクション（`catalog` の `referencing_fks_scan`・`referencing_fks_decode`。`constraint.rs`） | write txn の全表スキーマの走査 | 外した FK は走査結果に現れない。走査は間引き付きの確認点を持つ | 立てない。CASCADE・SET NULL・NO ACTION の行。`57014` の掃引（確認点 `referencing_fks_scan`・`referencing_fks_decode`・`ddl_final`）で部分適用なし |
+| 遅延 FK の COMMIT 時検査（`constraint.rs` の `FkCheckMode`・`is_initially_deferred`） | COMMIT 時点の write txn のスキーマ | 外した遅延 FK は検査されず、残した遅延 FK は `23503` で COMMIT が失敗する | 立てない。遅延制約の行 |
+| スカラー・GIN・HNSW の索引宣言と計画 | 索引カタログ（制約ではない索引宣言） | `DROP CONSTRAINT` は索引宣言を変えない。UNIQUE の裏の索引は宣言ではなく `user_uniq` | 影響なし |
+| 世代キーのキャッシュ（`SqlArenaCache`・`ScalarIndexCache`・`VisibleBitmapCache`・`SparseIndexCache`・`PrefilterCache`・`IndexCatalogGateCache`・HNSW） | 確定済みスナップショットだけ | DDL 済みの Tx の読み取りは共有 write txn から行い、これらに lookup も insert もしない（`ReadSource::snapshot()` が `None`。V4・P0）。ROLLBACK 後に世代が再利用されても、確定済みの内容からだけ作り直す | 立てない。`rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches` |
+
+表のうち読み取り元の根拠はコード読みの要約を含む。監査（main 側の security-auditor）で各行の読み取り元を再確認する。
+
+世代の再利用そのものは結合テストから観測できない（`Storage::table_generation` が crate 内限定）。結合テストは「再利用が起きる形」（Tx の ROLLBACK・`ROLLBACK TO` の後に、同じ表へ別の書き込みを COMMIT）で、別接続の一意検査・SELECT・ベクトル検索・件数を、Tx を流さない世界と比べる。再利用の前提を直接固定する単体テストは src の変更になるため追加していない。HNSW の opt-in core での再利用は未固定（既定の core は総当たりの `SqlArenaCache` 経路）。
+
+### 実測で分かったこと
+
+- DROP の前に Parse・Bind した portal を DROP の後に Execute すると、DDL を積んだ Tx に共通の固定文言の `0A000`（portal が DDL の前に束縛された）で拒否され、古い索引・推論で成功しない（fail-closed）。DROP の後に Bind し直した形は、DROP を先に確定させた世界と全文一致する。DROP の前に SAVEPOINT を張って `ROLLBACK TO` で戻した場合、その前に Bind した portal はそのまま使え、制約が再び効く。DROP を積んだ状態で Bind した portal を `ROLLBACK TO` の後に Execute すると同じ `0A000`（DROP を流さない世界は受理するため過剰な拒否。fail-closed 側）。
+- 束縛ロールの拡張クエリは、DROP の有無に関わらず（運用者権限つきの束縛ロールも含め）`42501` で、未束縛の運用者だけが受理される。#3696 の前の想定（固定文言の `0A000`）とは違う実測。
+- SQL 水準の `PREPARE`・`EXECUTE` は DROP の有無と無関係に構文が受理されない（`42601`）。`FETCH` は DDL を積んだ Tx で固定文言の `0A000`（DROP の前に DECLARE した形も後の形も。受け皿 #3533）。
+- 共有の public 表にはトリガを置けない。SCHEMA 配下の表のトリガ本体は、同じ Tx の `t_code` の有無を読む（外せば本体の重複 INSERT は通り、残せば `23505`）。
+- `EXPLAIN ANALYZE` の DML は同じ Tx で実行され、COMMIT で確定する（PostgreSQL と同じ）。
+
+### 束縛ロールの実測表（`sql3740_drop_constraint_boundaries::ROLE_TABLE`）
+
+主体は、ロール `ra`（ID 1・表の所有者）・`rb`（ID 2）。文は SELECT・重複 INSERT・UPDATE・DELETE・TRUNCATE・`ON CONFLICT (code)`・`SELECT ... WHERE code`（DROP は `t_code`）。値は簡易クエリ。拡張クエリは主体の行に併記。
+
+| 主体 | DROP | Tx 内（DROP 済み） | DROP を先に確定 | DROP なし |
+| ---- | ---- | ------------------ | ---------------- | --------- |
+| 未束縛の運用者 | 受理 | ok・ok・ok・ok・ok・`42P10`・ok | 同左 | ok・`23505`・ok・ok・ok・ok・ok |
+| 運用者権限つきの束縛ロール | 受理 | 運用者と同じ（拡張クエリは全文 `42501`） | 同左 | 運用者と同じ（拡張クエリは全文 `42501`） |
+| 初期ロールの全権限（DDL 権限なし） | `42501` | 全文 `25P02`（DDL 済みの状態に届かない。拡張クエリは全文 `42501`） | ok・ok・ok・ok・ok・`42P10`・ok | ok・`23505`・ok・ok・ok・ok・ok |
+| ACL の対象（権限なし） | `42501` | 全文 `25P02`（拡張クエリは全文 `42501`） | 全文 `42501` | 全文 `42501` |
+| ACL の対象（SELECT のみ付与） | `42501` | 全文 `25P02`（拡張クエリは全文 `42501`） | ok・`42501`×5・ok | ok・`42501`×5・ok |
+
+ACL の対象は DDL の段で `42501` になり、DDL 済みの Tx に到達しない（到達した場合は止めて報告する取り決めだったが、到達しなかった）。権限の判定は DROP を確定させても変わらない（権限なし・SELECT のみ付与で、確定済みの世界と DROP なしの世界が一致）。
+
+### テスト
+
+- `sql3740_drop_constraint_matrix.rs`（engine）: 制約 × 文の表（PRIMARY KEY・UNIQUE の列・複合・列制約・CHECK・FOREIGN KEY の CASCADE・SET NULL・NO ACTION・遅延 × SELECT・INSERT・INSERT ... SELECT・UPDATE・DELETE・TRUNCATE・`ON CONFLICT`）を簡易・拡張の両入口で、DROP を先に確定させた世界と全手・COMMIT・表の中身まで一致させる。DROP の前に Bind した portal の拒否、DROP の後に Bind し直した形、`ROLLBACK TO` の復元、`COPY`、`EXPLAIN`・`EXPLAIN ANALYZE`、暗黙 Tx、同名の足し直し。
+- `sql3740_drop_constraint_boundaries.rs`（engine）: 3 テナントの越境、別接続からの未コミットの不可視、巻き戻し 4 形と積み直し、失敗した文の部分適用なし、残る拒否の文言の不変、束縛ロールの実測表、行ポリシー・トリガつきの表、世代キャッシュ、`57014` の確認点の掃引。
+- `sql3740_txn_after_drop_constraint.rs`（engine）: 既存の観点を DROP の寄与が現れる形へ強化（制約名の解決は `ON CONFLICT ON CONSTRAINT`、失敗した DROP の印は DDL 済みの Tx で拒否される `FETCH` の受理、RENAME との併用の文言）。
+- `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
+- 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
+- 未実施: PostgreSQL 17 実機照合（#3698）、HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。
