@@ -922,6 +922,52 @@ fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
 
+/// Issue #3695 レビュー指摘: 一時表を持つセッションの DDL 済みの Tx で、一時表を挿入先にした `INSERT ... SELECT` は
+/// 一時側へ振り分けられず Parse で `0A000` に拒否され（永続カタログで束縛されない）、永続表向けの文は
+/// 永続側の包みを外して Describe の列が永続表で決まる（`RETURNING` の列は永続表 `t` の `id`）。
+#[test]
+// tracked: #3533
+fn insert_select_describe_after_ddl_with_a_temp_catalog_never_binds_the_temp_target_persistently() {
+    let (core, _guard) = new_core("sql3695-temp-describe");
+    let mut session = session_for("alice");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TEMP TABLE tt (k BIGINT)",
+    )
+    .expect("temp table");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let rejected = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO tt (k) SELECT k FROM tt RETURNING k",
+    )
+    .expect_err("temp target is rejected");
+    assert_eq!(rejected.wire_code(), "0A000");
+    let prepared = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id) SELECT id FROM t RETURNING id",
+    )
+    .expect("parse");
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .expect("bind");
+    let cols = core
+        .describe_parsed_in_txn(&session, &txn, &parsed)
+        .expect("describe")
+        .expect("returning columns");
+    assert_eq!(cols.len(), 1);
+    assert!(format!("{:?}", cols[0]).contains("id"), "{cols:?}");
+}
+
 /// DROP の後に同名の表を作り直した Tx（`removed`）の拡張クエリは、簡易クエリと同じく `0A000` で拒否する。
 #[test]
 // tracked: #3533

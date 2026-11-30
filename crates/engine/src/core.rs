@@ -13118,8 +13118,15 @@ impl EngineCore {
             && !txn.ddl_removed()
             && !txn.ddl_schema_changed()
         {
-            if let (ParsedSql::InsertSelect(stmt), Some(write_txn)) =
-                (parsed.peel_session_route(), txn.write_txn())
+            // 一時側へ振り分けた文（`!is_persistent()`）は従来経路（`describe_temp_routed`）へ落とす。
+            // 永続側の包みだけを外し、一時表を永続カタログで束縛しない。
+            let persistent_inner = match parsed {
+                ParsedSql::SessionRouted(routed) if routed.is_persistent() => Some(routed.inner()),
+                ParsedSql::SessionRouted(_) => None,
+                other => Some(other),
+            };
+            if let (Some(ParsedSql::InsertSelect(stmt)), Some(write_txn)) =
+                (persistent_inner, txn.write_txn())
             {
                 let bound = self.bind_insert_select(
                     session,
