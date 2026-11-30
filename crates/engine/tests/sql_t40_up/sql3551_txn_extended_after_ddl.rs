@@ -962,31 +962,114 @@ fn extended_statement_after_drop_and_recreate_of_the_same_name_is_rejected() {
 }
 
 /// Describe（Bind の中の `describe_parsed_in_txn`）の `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、
-/// DDL 済みの Tx の重ね見の区間では索引名の判定を write txn で行えないため `0A000`（fail-closed。受け皿 #3533）。
+/// DDL 済みの Tx の重ね見の区間でも索引名の判定を write txn で行い、簡易クエリと同じ結果になる（Issue #3695）。
+/// 主キー制約名は受理され実行まで通る。一意索引名・存在しない名前は簡易クエリと同じ `42704`。
 #[test]
-// tracked: #3533
-fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_is_rejected() {
+fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-on-constraint");
     let mut session = session_for("alice");
-    let mut txn = core.new_session_transaction();
-    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
-    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
-    simple_ok(
+    // 同じ DDL を積んだ新しい Tx を開く（失敗した文の後は ROLLBACK して作り直す）。
+    fn begin_world<'a>(core: &'a EngineCore, session: &mut SessionState) -> SessionTransaction<'a> {
+        let mut txn = core.new_session_transaction();
+        for sql in [
+            "BEGIN",
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE UNIQUE INDEX t_body_uq ON t (body)",
+            "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b') USING OPERATION_ID 'op-oc-seed'",
+        ] {
+            simple_ok(core, "alice", session, &mut txn, sql);
+        }
+        txn
+    }
+    for (name, want) in [
+        ("t_pkey", Ok(())),
+        ("t_body_uq", Err("42704")),
+        ("no_such_constraint", Err("42704")),
+    ] {
+        let sql = format!(
+            "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT {name} DO NOTHING \
+             USING OPERATION_ID 'op-oc-{name}'"
+        );
+        // 簡易クエリ（実行本体が同じ判定を write txn で行う）。
+        let mut txn = begin_world(&core, &mut session);
+        let simple_code = simple(&core, "alice", &mut session, &mut txn, &sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code());
+        assert_eq!(simple_code, want, "simple: {name}");
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        // 拡張クエリ（Bind の中の Describe）も同じ結果。
+        let mut txn = begin_world(&core, &mut session);
+        let prepared = parse(&core, &session, &txn, &sql);
+        let outcome = prepared.and_then(|p| bind(&core, &session, &txn, &p, &[]).map(|_| ()));
+        assert_eq!(outcome.map_err(|e| e.wire_code()), want, "extended: {name}");
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    // 受理された主キー制約名は実行まで通り、2 行が入る。
+    let mut txn = begin_world(&core, &mut session);
+    let inserted = ext_ok(
         &core,
         "alice",
         &mut session,
         &mut txn,
-        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-    );
-    let prepared = parse(
-        &core,
-        &session,
-        &txn,
         "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING \
-         USING OPERATION_ID 'op-oc-1'",
+         USING OPERATION_ID 'op-oc-run'",
+        &[],
     );
-    let outcome = prepared.and_then(|p| bind(&core, &session, &txn, &p, &[]).map(|_| ()));
-    assert_eq!(outcome.map_err(|e| e.wire_code()), Err("0A000"));
+    assert!(matches!(inserted, SqlOutcome::Insert(ref o) if o.rows_affected == 2));
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// DDL 済みの Tx の拡張クエリで、`INSERT ... SELECT` の内側が matview の形は受理され（2 行が入る）、ルーチン呼び出しは
+/// 簡易クエリと同じ `0A000` になる（Issue #3695）。評価後射影形ビューは重ね見のゲートが閉じたまま `0A000`（受け皿 #3533）。
+// tracked: #3533
+#[test]
+fn extended_insert_select_inner_forms_after_ddl_follow_simple_query() {
+    let (core, _guard) = new_core("sql3551-inner-forms");
+    let mut session = session_for("alice");
+    for sql in [
+        CREATE_T,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM u",
+        "CREATE VIEW vw AS SELECT id, body FROM u",
+        "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for (inner, want) in [
+        ("SELECT id, body FROM mv", Ok(2)),
+        ("SELECT one(), 'x'", Err("0A000")),
+        ("SELECT id, body FROM vw", Err("0A000")),
+    ] {
+        let sql = format!("INSERT INTO t (id, body) {inner}");
+        let mut got = Vec::new();
+        for extended in [false, true] {
+            let mut txn = core.new_session_transaction();
+            simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+            simple_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                "ALTER TABLE u ADD COLUMN extra TEXT",
+            );
+            let r = if extended {
+                ext(&core, "alice", &mut session, &mut txn, &sql, &[])
+            } else {
+                simple(&core, "alice", &mut session, &mut txn, &sql)
+            };
+            got.push(match r {
+                Ok(SqlOutcome::Insert(o)) => Ok(o.rows_affected),
+                Ok(other) => panic!("unexpected: {other:?}"),
+                Err(e) => Err(e.wire_code()),
+            });
+            let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        }
+        assert_eq!(got[0], got[1], "{sql}");
+        assert_eq!(got[1], want.map(|n: u64| n as _), "{sql}");
+    }
 }
 
 /// SCHEMA 配下の表 `q1.<name>` を作る（自動コミット）。

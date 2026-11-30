@@ -2399,3 +2399,9 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 **Issue #3740（feat(engine): DDL 済みの Tx で ALTER TABLE ... DROP CONSTRAINT の後の参照を受理する。親 #3533。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3740 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`DROP CONSTRAINT` が `removed` を立てなくなり、後続の非 DDL 文を write txn／重ね見のスキーマで受理する。RENAME との併用は従来どおり `0A000`（#3693）。テストは `sql3740_drop_constraint_matrix.rs`（制約 × 文の表・オラクルとの一致）・`sql3740_drop_constraint_boundaries.rs`（越境・束縛ロール・キャッシュ・中断・巻き戻し）・wire の `sql3740_txn_drop_constraint.rs`。制約を名前で引く箇所の一覧と束縛ロールの実測表は設計記録に残した。
 
 **Issue #3722（feat(engine): DDL 済みの Tx で EXPLAIN INSERT ... SELECT を受理する。親 #3694。SQL-80・SQL-75 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3722 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。入口は「本体と同じ内側の判定」と「`EXPLAIN SELECT` 側の判定」の積で受理し、束縛・`ON CONFLICT` の形・内側の計画を共有 write txn から読む。ANALYZE は書き込み前にトリガ判定を再適用する。テストは `sql3722_txn_explain_insert_select.rs`。
+
+## Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` の内側の形（SQL-80 のポインタ）
+
+- 内側のルーチン呼び出し（本体の段の拒否へそろえる）・matview の葉・`ON CONFLICT ON CONSTRAINT` の Describe を、DDL 済みの Tx で受理（`txn_ddl.rs`・`core.rs`）。結果・SQLSTATE・文言は DDL を確定させた世界の Tx と一致。
+- `USING PLAN`・集合返却関数・再帰 CTE は DDL に依らない拒否で一致済み（`intentional:`）。ビュー経由の内側と同じ Tx で作った matview の名前は未結線のまま（`tracked: #3533`）。設計記録は `docs/design/explicit-transaction.md` の #3695 の節。
+- テスト: `sql3695_txn_insert_select_inner_forms.rs`・`sql3551`・`sql80`・`sql3722` の注記更新。

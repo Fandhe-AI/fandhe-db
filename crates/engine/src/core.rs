@@ -13109,6 +13109,37 @@ impl EngineCore {
             None,
         )?;
         Self::coarse_temp_gate(session, parsed)?;
+        // Issue #3695: DDL 済みの Tx（名前を消す DDL・列を変える DDL・権限系 DDL を積んでいない）の
+        // `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、重ね見の区間では索引名の判定を確定済みカタログで行えず
+        // `0A000` になっていた。実行腕（`insert_select_exec`）と同じく、束縛を共有 write txn から読んで列を公告する
+        // （挿入先スキーマ・内側 SELECT の結果列・索引名の判定が同じ読み取り源になる）。
+        if txn.has_ddl()
+            && !txn.has_guarded_ddl()
+            && !txn.ddl_removed()
+            && !txn.ddl_schema_changed()
+        {
+            if let (ParsedSql::InsertSelect(stmt), Some(write_txn)) =
+                (parsed.peel_session_route(), txn.write_txn())
+            {
+                let bound = self.bind_insert_select(
+                    session,
+                    stmt,
+                    &crate::sql::parser::LiteralSkip::NONE,
+                    &self.result_limits,
+                    Some(write_txn),
+                )?;
+                return match bound.returning {
+                    Some(projection) => {
+                        let schema = table_schema_in(write_txn, &stmt.table_name)?;
+                        Ok(Some(crate::sql::returning::column_meta(
+                            &projection,
+                            &schema,
+                        )?))
+                    }
+                    None => Ok(None),
+                };
+            }
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -13876,6 +13907,18 @@ impl EngineCore {
                     | Statement::SetOperation(_)
                     | Statement::ConstSelect(_),
                 ) => true,
+                // Issue #3695: matview の葉（本文を導出しない）と、集計 SELECT に窓関数をかける経路（本文は集計文）。
+                // 評価後射影形ビュー・具体化 CTE・関数呼び出し FROM・再帰 CTE は従来どおり拒否（fail-closed）。
+                ParsedSql::Statement(Statement::BufferedView(v)) => matches!(
+                    (v.origin, v.body.as_ref()),
+                    (
+                        crate::sql::allowlist::BufferedOrigin::View,
+                        Statement::MaterializedView(_)
+                    ) | (
+                        crate::sql::allowlist::BufferedOrigin::GroupedWindow,
+                        Statement::Aggregate(_)
+                    )
+                ),
                 _ => false,
             };
             if !wired {
@@ -14479,9 +14522,13 @@ impl EngineCore {
             // （本文は実行せずに）導出し、外側の射影だけを適用する。
             ParsedSql::Statement(Statement::BufferedView(validated)) => {
                 Self::check_buffered_outer_limit(validated, limits)?;
-                match snap {
-                    Some(snap) => check_buffered_view_collations(snap, validated)?,
-                    None => check_buffered_view_collations(&self.begin_read_txn()?, validated)?,
+                match (writer, snap) {
+                    // Issue #3695: DDL を積んだ Tx の内側 SELECT は、照合順序の検査も共有 write txn から読む。
+                    (Some(w), _) => check_buffered_view_collations(w, validated)?,
+                    (None, Some(snap)) => check_buffered_view_collations(snap, validated)?,
+                    (None, None) => {
+                        check_buffered_view_collations(&self.begin_read_txn()?, validated)?
+                    }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
                 // 本文は永続化済みで `$n` を含まないため、外側の `$n` 置換に

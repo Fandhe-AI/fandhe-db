@@ -41,7 +41,7 @@
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
-use crate::sql::allowlist::{SqlSurfaceError, Statement};
+use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
 use crate::sql::transaction::SessionTransaction;
@@ -124,7 +124,8 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
 ///
 /// `EXPLAIN INSERT ... SELECT` は、内側が本体と同じ判定（[`post_ddl_read_allowed`]）を通り、かつ `EXPLAIN SELECT` 側の
-/// 判定も通る形だけ受理する（Issue #3722。2 つの積なので本体より広がらない。許可する形を広げるのは #3695）。
+/// 判定も通る形だけ受理する（Issue #3722。2 つの積なので本体より広がらない。内側の形は #3695 で
+/// [`post_ddl_insert_select_inner_allowed`] に広げた）。
 ///
 /// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
 /// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3694）。
@@ -161,7 +162,7 @@ fn explain_allowed_after_ddl_inner(
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Values(_) => true,
         ExplainInsertTarget::Select { insert, inner } => {
-            post_ddl_read_allowed(session, &insert.query)
+            post_ddl_insert_select_inner_allowed(session, &insert.query)
                 && match inner {
                     crate::sql::insert_explain::InsertSelectExplainInner::Constant => true,
                     crate::sql::insert_explain::InsertSelectExplainInner::Target(t) => {
@@ -345,11 +346,12 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
-        // 形（下の `post_ddl_read_allowed`）に限る。再帰 CTE・評価後射影形ビュー・集合返却関数・matview・
-        // ルーチン呼び出し・`USING PLAN` は `0A000` のまま（受け皿は #3533）。`removed` の Tx は #3533 まで `0A000`、
+        // 形（下の `post_ddl_insert_select_inner_allowed`。Issue #3695 でルーチン呼び出し・matview・集計＋窓を足した）に限る。
+        // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3533）。再帰 CTE・
+        // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
         ParsedSql::InsertSelect(v) => {
-            !removed && !schema_changed && post_ddl_read_allowed(session, &v.query)
+            !removed && !schema_changed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
@@ -448,6 +450,30 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
         | Statement::SetOperation(_) => true,
         Statement::ConstSelect(v) => !crate::sql::const_select::calls_routine(v, session.udfs()),
         _ => false,
+    }
+}
+
+/// DDL を積んだ Tx の `INSERT ... SELECT` の内側 SELECT が、本体の段へ進んでよい形か（Issue #3695。SQL-80 のポインタ）。
+/// 最上位の読み取りと共有する [`post_ddl_read_allowed`] に、内側専用の形を足したもの。最上位の読み取りには使わない
+/// （ここで通す形を最上位へ開かない。副作用で開くと範囲外の経路が fail-open になる）。足す形:
+/// - ルーチンを呼ぶ `ConstSelect`: 本体の段（`const_select::run`）が、DDL を積んでいない Tx と同じ `0A000`
+///   （`calling a LANGUAGE sql or plpgsql function is not supported in this context`）で拒否する。束縛は型検査だけで
+///   本体を評価しないため、書き込み・台帳・監査は残らない。ゲートの固定文言ではなく、オラクルと同じ文言にそろえる。
+/// - matview の葉: 実行段（`matview::execute_read`）が write txn 上の実体を、読み手の文脈の行だけで読む。
+///
+/// 列挙した形だけ `true` にし、新しい variant は `false`（fail-closed）に倒す。
+fn post_ddl_insert_select_inner_allowed(session: &SessionState, stmt: &Statement) -> bool {
+    match stmt {
+        Statement::ConstSelect(_) => true,
+        // matview の葉（`origin: View` の本文が `MaterializedView` のもの）と、集計 SELECT に窓関数をかける経路
+        // （`GroupedWindow`。本文が許可する形のとき）。評価後射影形ビュー（本文が `Scan`・`Aggregate` 等）は、解析の段の
+        // 重ね見のゲート（`Storage::view_definition`）が先に拒否するためここへ届かないが、届いても `false` に倒す。
+        Statement::BufferedView(v) => match (v.origin, v.body.as_ref()) {
+            (BufferedOrigin::View, Statement::MaterializedView(_)) => true,
+            (BufferedOrigin::GroupedWindow, body) => post_ddl_read_allowed(session, body),
+            _ => false,
+        },
+        other => post_ddl_read_allowed(session, other),
     }
 }
 
