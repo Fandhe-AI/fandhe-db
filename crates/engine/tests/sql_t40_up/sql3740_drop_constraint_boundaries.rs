@@ -463,8 +463,9 @@ fn rollback_forms_and_restacking_around_drop_constraint() {
     }
 }
 
-/// 失敗した文は Tx を `Failed` にし、途中までの書き込みを残さない。多行 INSERT の途中の行が `23505` でも、先に成功した
-/// 文の値だけが残る（SAVEPOINT で全部戻す形は検出力が無いため使わない）。
+/// 失敗した文は Tx を `Failed` にし、直前に張った SAVEPOINT へ `ROLLBACK TO` で戻すと、先に成功した文（SAVEPOINT の前）の
+/// 値だけが残り、COMMIT の後も同じ。保証するのは SAVEPOINT による復元まで。SAVEPOINT なしで失敗した文の途中の行が残らないこと
+/// （文単位の原子性）は、`Failed` の間は読めず外から観測できないため、このテストでは確かめない。
 #[test]
 fn failed_statement_marks_tx_failed_and_keeps_only_earlier_statements() {
     use engine::sql::transaction::TransactionStatus;

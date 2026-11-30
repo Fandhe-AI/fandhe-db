@@ -2323,7 +2323,7 @@ DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の�
 ### テスト
 
 - `sql3740_drop_constraint_matrix.rs`（engine）: 制約 × 文の表（PRIMARY KEY・UNIQUE の列・複合・列制約・CHECK・FOREIGN KEY の CASCADE・SET NULL・NO ACTION・遅延 × SELECT・INSERT・INSERT ... SELECT・UPDATE・DELETE・TRUNCATE・`ON CONFLICT`）を簡易・拡張の両入口で、DROP を先に確定させた世界と全手・COMMIT・表の中身まで一致させる。DROP の前に Bind した portal の拒否、DROP の後に Bind し直した形、`ROLLBACK TO` の復元、`COPY`、`EXPLAIN`・`EXPLAIN ANALYZE`、暗黙 Tx、同名の足し直し。
-- `sql3740_drop_constraint_boundaries.rs`（engine）: 3 テナントの越境、別接続からの未コミットの不可視、巻き戻し 4 形と積み直し、失敗した文の部分適用なし、残る拒否の文言の不変、束縛ロールの実測表、行ポリシー・トリガつきの表、世代キャッシュ、`57014` の確認点の掃引。
+- `sql3740_drop_constraint_boundaries.rs`（engine）: 3 テナントの越境、別接続からの未コミットの不可視、巻き戻し 4 形と積み直し、失敗した文の後の `ROLLBACK TO` による復元（文単位の原子性は外から観測できないため対象外）、残る拒否の文言の不変、束縛ロールの実測表、行ポリシー・トリガつきの表、世代キャッシュ、`57014` の確認点の掃引。
 - `sql3740_txn_after_drop_constraint.rs`（engine）: 既存の観点を DROP の寄与が現れる形へ強化（制約名の解決は `ON CONFLICT ON CONSTRAINT`、失敗した DROP の印は DDL 済みの Tx で拒否される `FETCH` の受理、RENAME との併用の文言）。
 - `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
 - 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
