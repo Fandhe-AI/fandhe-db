@@ -44,6 +44,7 @@ mod sql3737_boundary_texts;
 mod sql3737_common;
 mod sql3737_firing_semantics;
 mod sql3737_fk_ddl_misc;
+mod sql3737_function_replace;
 mod sql3737_savepoints_and_cancel;
 mod sql3737_sessions_and_roles;
 mod sql3737_txn_update_delete_triggers;

@@ -2274,3 +2274,16 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 中断のテストは、`InterruptScope` の N 回目の poll と、期限切れのプローブ（`install_fire_after_checks_counting_immediate`）の N 回目の確認で位置を決め、時間に依存しない。poll の総数は行数に依らない（1 行・3 行とも同数）ため、行ループの内側に当たる位置はプローブ側の掃引（3 行の文は 1 行の文より確認点が多い）で確かめる。
 - 到達できない形: `UPDATE OF` に同じ Tx で足した列を指すトリガ（SCHEMA 配下の表への `ALTER TABLE ... ADD COLUMN` が Tx 内 `0A000`、追加前の列を指す `CREATE TRIGGER` は `42703`。受け皿 #3699）。SQL の `INSERT` が作る行は常に private のため、トリガを付けられる SCHEMA 配下の表で public 行を持つ他テナントの行は組めない（同じキーの private 行で固定）。
 
+### 関数の置換（`CREATE [OR REPLACE] FUNCTION`）の扱い（#3737）
+
+実測（`0a23bdc2` の src と、`txn_ddl.rs`・`plan.rs` を `a0d8dbf3` へ一時的に戻した PR 前の src）。
+
+- `CREATE FUNCTION` は `has_ddl` を立てない。置換だけの Tx の UPDATE・DELETE・INSERT は PR の前後とも通り、置換後の本体が発火する。
+- 置換 → DDL（`ALTER TABLE audit ADD COLUMN`）→ UPDATE／DELETE（行・文トリガ・外部キーの波及先）: PR 前は固定文言の `0A000`（表にトリガがある文の事前拒否）、PR 後は受理され、新しい本体だけが発火する（置換と DDL を先に確定させた世界の Tx と一致。古い本体・混在はない）。
+- DDL → 置換: PR の前後とも固定文言の `0A000`（Tx は `Failed`、続く文は `25P02`）。置換 → DDL → 置換も同じ。受け皿 #3533。
+- DROP FUNCTION・CREATE TRIGGER・GRANT・CREATE ROLE の後の UPDATE・DELETE は、置換の有無にかかわらず `0A000`（guarded。#3713）。
+- 読み取り元: 発火時の関数定義は `TriggerWriteHandle::function_def` が発火元の write txn から `get_function_in_txn` で引く。関数定義を保持するキャッシュも世代を鍵にする経路も無く、ROLLBACK・`ROLLBACK TO` で取り消した本体は write txn とともに消える。別セッションの文は確定済みの定義だけを読む。
+- 置換の受理・拒否（引数つきの別シグネチャ・戻り値の型の変更は `42P13`）は autocommit・DDL なしの Tx と同じ。壊れた本体（存在しない表）は置換では通り、発火の時点で `42P01`、Tx は `Failed`。
+- 権限: 置換は DDL 権限が要る。ACL の対象・初期ロールの全権限（DDL 権限なし）は置換の段で `42501`。運用者権限・運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限は置換でき、DDL を積んだ Tx と DDL なしの Tx（置換だけ）で結果が一致する（UPDATE・DELETE・INSERT）。
+- テスト: `sql3737_function_replace.rs`。取り消した本体を保持するキャッシュを模した変異（初回に読んだ定義を以後返す）では、`rolled_back_replacement_never_fires_from_another_session_and_commit_publishes_it` と `savepoints_around_replace_and_ddl_restore_each_definition` が失敗する。
+
