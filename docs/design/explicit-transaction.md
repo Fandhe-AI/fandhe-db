@@ -2132,7 +2132,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   （`parse_sql_prepared_for_tenant_in_session`。Describe・`refresh_prepared_in_txn`・Bind の再 Parse はこの Parse の結果か、DROP の前に成功した文の再 Parse）。
   当初は簡易クエリの入口だけに入れていたため、拡張クエリの Parse は `42809` のままだった（codex の指摘）。`EXPLAIN` なしの DML も同じ応答になる。
 - **残す拒否**: DROP の後の `COPY`・`EXPLAIN (VERBOSE)`・`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`・具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN`・
-  `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
+  `USING PLAN` を伴う `SELECT` 本体は #3694、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
 - **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、
   `sql3550`・`sql3551` の拒否固定テストを受理へ更新。
 - **追加テスト（監査後）**: `sql3721` に、`EXPLAIN ANALYZE` の `UPDATE`／`DELETE`／`INSERT`（トリガの無い表の実行・行数・ROLLBACK・COMMIT 後の中身をオラクルと一致、
@@ -2328,3 +2328,18 @@ DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の�
 - `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
 - 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
 - 未実施: PostgreSQL 17 実機照合（#3698）、HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。
+
+## #3722 の実装記録（DDL 済みの Tx の `EXPLAIN INSERT ... SELECT`。SQL-80・SQL-75 のポインタ。親 #3694）
+
+- **原則**: `INSERT ... SELECT` 本体が DDL 後に受理される（#3548）ので、`EXPLAIN INSERT ... SELECT`・`EXPLAIN ANALYZE INSERT ... SELECT`・`EXPLAIN (FORMAT JSON)` も受理する。
+- **入口の判定**（`txn_ddl.rs` の `explain_allowed_after_ddl`）: 「内側が本体と同じ判定（`post_ddl_read_allowed`）を通る」かつ「`EXPLAIN SELECT` 側の判定（`explain_target_allowed`）を通る」の積。本体より受理範囲が広がらない。許可する形を広げるのは #3695。
+- **読み取り源の切り替え**（`insert_explain_exec.rs` の `insert_select_explain_node`）: `schema_txn` が `Some` のとき、次の 3 か所を共有 write txn から読む。`None`（DDL を積んでいない経路）は従来のまま。
+  - 束縛: `bind_insert_select` に writer を渡す（本体と同じ読み取り源・判定順。`wire_code` が本体と一致する）。
+  - `ON CONFLICT` の形: `dml_table_schema(WriteTarget::InTxn)` でスキーマを得る。
+  - 内側の計画: `execute_explain_in_writer`（世代を鍵にするキャッシュに載せない）。暗黙 `LIMIT` の上限は従来どおり `ExplainLimitsScope` で張る。
+  - 多重防御として置いていた拒否の腕は、writer への切り替えに置き換えて外した。
+- **ANALYZE**: 実行段の `InsertSelect` が `check_post_ddl_statement`・`check_post_ddl_triggers` を再び通るため、書き込みの前にトリガ判定が再適用される（#3692 の拒否は維持）。
+- **「一致」の定義**: DDL を autocommit で確定させた別 DB の Tx の出力・`wire_code` と一致すること。所要時間の行は除く。
+- **残る拒否**: 内側が許可外の形（`USING PLAN`・ルーチン呼び出し・再帰 CTE 等）は `0A000`（#3695）、`removed` の Tx は #3693、`schema_changed`・guarded は #3533。
+- **テスト**: `tests/sql_t40_up/sql3722_txn_explain_insert_select.rs`（差分表・同じ Tx のオブジェクトの解決と本体との一致・拒否・`42P01`・ANALYZE の COMMIT／ROLLBACK・`ROLLBACK TO`・キャッシュに残らないこと・3 テナント）。`sql3550` の拒否固定を受理へ更新し、`sql3551` の簡易／拡張の一致表に点を追加した。
+- **未実施**: PostgreSQL 17 実機照合（#3698）。

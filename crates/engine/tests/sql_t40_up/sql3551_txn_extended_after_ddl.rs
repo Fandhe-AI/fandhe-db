@@ -1135,7 +1135,7 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #3693, #3694, #3722
+// tracked: #3693, #3694
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
@@ -1166,6 +1166,18 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
                 Ok(()),
             ),
             ((1, "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1"), Ok(())),
+            (
+                (0, "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u"),
+                Ok(()),
+            ),
+            (
+                (1, "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u"),
+                Err("42P01"),
+            ),
+            (
+                (2, "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM u"),
+                Err("0A000"),
+            ),
             ((1, "EXPLAIN ANALYZE SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (FORMAT JSON) SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),

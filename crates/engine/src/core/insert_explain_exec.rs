@@ -93,16 +93,8 @@ impl EngineCore {
             ExplainInsertTarget::Values(stmt) => {
                 self.insert_values_explain_node(stmt, session.udfs(), schema_txn)?
             }
-            // 内側の SELECT・挿入先の読み取りが確定済みカタログを引くため、DDL を積んだ Tx では未結線
-            // （受け皿は #3533。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
-            ExplainInsertTarget::Select { .. } if schema_txn.is_some() => {
-                return Err(SqlSurfaceError::transaction_feature_not_supported(
-                    "this statement is not supported after DDL inside a transaction block yet",
-                ));
-            }
-            ExplainInsertTarget::Select { insert, inner } => {
-                self.insert_select_explain_node(ctx, session, insert, inner, structured)?
-            }
+            ExplainInsertTarget::Select { insert, inner } => self
+                .insert_select_explain_node(ctx, session, insert, inner, structured, schema_txn)?,
         };
         Ok(SqlOutcome::Explain(node.into_query_result()))
     }
@@ -196,18 +188,27 @@ impl EngineCore {
         insert: &crate::sql::allowlist::ValidatedInsertSelect,
         inner: &InsertSelectExplainInner,
         structured: bool,
+        // Issue #3722: DDL を積んだ Tx は束縛・挿入先スキーマ・内側の計画をすべて共有 write txn から読む
+        // （`INSERT ... SELECT` 本体の #3548 と同じ読み取り源。`None` は確定済みカタログ）。
+        schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<ExplainNode, SqlSurfaceError> {
         self.bind_insert_select(
             session,
             insert,
             &crate::sql::parser::LiteralSkip::NONE,
             &self.result_limits,
-            None,
+            schema_txn,
         )?;
         let conflict = match insert.on_conflict.as_ref() {
             None => None,
             Some(clause) => {
-                let (_read_txn, schema) = self.read_txn_with_schema(&insert.table_name)?;
+                let schema = match schema_txn {
+                    Some(w) => self.dml_table_schema(
+                        &crate::tenant::WriteTarget::InTxn(w),
+                        &insert.table_name,
+                    )?,
+                    None => self.read_txn_with_schema(&insert.table_name)?.1,
+                };
                 let (target, _action) = crate::sql::parser::bind_conflict_clause(clause, &schema)?;
                 Some(conflict_shape(clause, &target))
             }
@@ -222,11 +223,14 @@ impl EngineCore {
                     .implicit_limit
                     .and_then(|n| usize::try_from(n).ok())
                     .map(|n| ExplainLimitsScope::enter(crate::result_limits::ResultLimits::new(n)));
-                let outcome = self.execute_validated_in_session(
-                    ctx,
-                    session,
-                    Statement::Explain((**t).clone()),
-                )?;
+                let outcome = match schema_txn {
+                    Some(w) => self.execute_explain_in_writer(ctx, session, (**t).clone(), w)?,
+                    None => self.execute_validated_in_session(
+                        ctx,
+                        session,
+                        Statement::Explain((**t).clone()),
+                    )?,
+                };
                 let SqlOutcome::Explain(result) = outcome else {
                     return Err(internal());
                 };
