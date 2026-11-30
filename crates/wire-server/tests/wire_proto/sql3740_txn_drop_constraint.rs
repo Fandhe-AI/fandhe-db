@@ -318,3 +318,51 @@ fn extended_portal_bound_before_drop_constraint_is_rejected_at_execute() {
     assert_eq!(count_rows(&mut stream), 2);
     expect_error(&mut stream, DUP, "23505", b'I');
 }
+
+/// ドライバの形: `BEGIN` の前に Parse だけ済ませ、同じ Tx で DROP を積んだ後に Bind・Execute する。外した UNIQUE を前提に
+/// した `ON CONFLICT (code)` は推論先が無く `42P10`（古い推論で成功しない）。重複 INSERT は通る。
+#[test]
+fn extended_statement_parsed_before_begin_is_bound_after_drop_constraint() {
+    let (core, _guard) = new_core();
+    let (mut stream, _addr) = connect(core);
+    seed(&mut stream);
+    ext_parse(
+        &mut stream,
+        "ups",
+        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) ON CONFLICT (code) DO NOTHING",
+    );
+    ext_parse(
+        &mut stream,
+        "ins",
+        "INSERT INTO t (id, code, n) VALUES ($1, $2, $3) USING OPERATION_ID 'pre-3'",
+    );
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t DROP CONSTRAINT t_code;",
+        "ALTER TABLE",
+        b'T',
+    );
+    ext_bind(&mut stream, "", "ins", &["3", "c1", "3"]);
+    assert_eq!(ext_execute_tag(&mut stream, ""), "INSERT 0 1");
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    send_length_prefixed_message(
+        &mut stream,
+        b'B',
+        &bind_with_params("", "ups", &["4", "c1", "4"]),
+    );
+    let (kind, _) = read_message(&mut stream);
+    if kind == b'2' {
+        send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+        expect_error_response_with_sqlstate(&mut stream, "42P10");
+    } else {
+        assert_eq!(kind, b'E', "an error at Bind");
+    }
+    send_sync(&mut stream);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut stream), 2);
+}
