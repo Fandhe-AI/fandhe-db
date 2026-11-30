@@ -311,16 +311,45 @@ fn fire<'a>(
     entry: Entry,
     hook: &Hook,
 ) -> Result<u64, SqlSurfaceError> {
+    fire_variant(core, session, txn, entry, hook, Variant::Plain)
+}
+
+/// 同じ入口で流す入力の違い。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Variant {
+    /// id 1, 2（`CopyOne` は id 2 のみ）。
+    Plain,
+    /// 2 行目（`CopyOne` は唯一の行）が先行文で入れた id 10 と同じキー。文の途中の 23505 で止まる。
+    DupKey,
+}
+
+fn fire_variant<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    entry: Entry,
+    hook: &Hook,
+    variant: Variant,
+) -> Result<u64, SqlSurfaceError> {
     match entry {
         Entry::Values => {
             let _g = hook.install();
-            tx_as(core, "alice", session, txn, VALUES_STMT).map(|o| match o {
+            let stmt = match variant {
+                Variant::Plain => VALUES_STMT,
+                Variant::DupKey => "INSERT INTO s.tt (id, body) VALUES (1, 'x'), (10, 'dup')",
+            };
+            tx_as(core, "alice", session, txn, stmt).map(|o| match o {
                 SqlOutcome::Insert(i) => i.rows_affected,
                 other => panic!("insert outcome: {other:?}"),
             })
         }
         Entry::Copy | Entry::CopyOne => {
-            let batch = copy_batch(core, "alice", session, txn, COPY_STMT, copy_data(entry))?;
+            let data: &[u8] = match (entry, variant) {
+                (Entry::CopyOne, Variant::DupKey) => b"10\tdup\n",
+                (_, Variant::DupKey) => b"1\tx\n10\tdup\n",
+                _ => copy_data(entry),
+            };
+            let batch = copy_batch(core, "alice", session, txn, COPY_STMT, data)?;
             let _g = hook.install();
             copy_commit(core, "alice", session, txn, batch)
         }
@@ -419,7 +448,19 @@ const SWEEP_CAP: u32 = 20_000;
 /// 確認点を 0 から順に起こす。`n < T` は `57014`・Tx `Failed`・痕跡なし、`n = T` で初めて成功する。T を返す。
 /// 中断後は `ROLLBACK TO` で DDL 後（B は BEGIN 直後）の SAVEPOINT へ戻り、行が中断前と同一であることを Tx の中で確かめる。
 /// `n` ごとに Tx を作り直す（Tx の文数・持続時間の上限に当てない）。
-fn sweep(core: &EngineCore, entry: Entry, in_tx: bool, mut on_interrupt: impl FnMut(u32)) -> u32 {
+fn sweep(core: &EngineCore, entry: Entry, in_tx: bool, on_interrupt: impl FnMut(u32)) -> u32 {
+    sweep_with(core, entry, in_tx, &[], on_interrupt)
+}
+
+/// [`sweep`] の前置き付き版。`prefix`（成功する先行文。発火する INSERT など）を DDL の後・SAVEPOINT の前に流す。
+/// 先行文の有無で確認点の数（重ね見の走査）が変わりうるので、前置き付きの Tx で使う `T` は同じ前置きで測る。
+fn sweep_with(
+    core: &EngineCore,
+    entry: Entry,
+    in_tx: bool,
+    prefix: &[&str],
+    mut on_interrupt: impl FnMut(u32),
+) -> u32 {
     for n in 0..SWEEP_CAP {
         let mut session = bound_session("alice");
         let mut txn = core.new_session_transaction();
@@ -428,6 +469,9 @@ fn sweep(core: &EngineCore, entry: Entry, in_tx: bool, mut on_interrupt: impl Fn
             for d in DDL {
                 must(core, &mut session, &mut txn, d);
             }
+        }
+        for p in prefix {
+            must(core, &mut session, &mut txn, p);
         }
         must(core, &mut session, &mut txn, "SAVEPOINT sp");
         let before = snapshot(core, &mut session, &mut txn);
@@ -485,16 +529,23 @@ fn interrupt_at_every_check_point_leaves_nothing() {
                 };
                 let (c0, _g0) = mk("sql3739-sweep0", 0);
                 let (cn, _gn) = mk("sql3739-sweepn", LOOPS);
+                let (c2, _g2) = mk("sql3739-sweep2n", 2 * LOOPS);
                 let t0 = sweep(&c0, entry, in_tx, |_| {});
-                let mut in_loop = 0;
-                let tn = sweep(&cn, entry, in_tx, |n| {
-                    if n >= t0 {
-                        in_loop += 1;
-                    }
-                });
-                let (lo, hi, mid) = in_loop_range(t0, tn);
-                // 本体の途中で発火した確認点が実際にあった（範囲内の n を全て中断として通った）。
-                assert!(in_loop >= (hi - lo) as usize, "{tag} in_tx={in_tx}");
+                let tn = sweep(&cn, entry, in_tx, |_| {});
+                let t2n = sweep(&c2, entry, in_tx, |_| {});
+                let (_, _, mid) = in_loop_range(t0, tn);
+                // 追加の確認点はループの回数に比例する（1 周あたり一定）。比例していれば `T(0) <= n < T(N) - T(0)` の
+                // 区間は本体のループの内側だと言える（ループが確認点を通らなければ T(N) = T(0) になる）。
+                let per_loop = (tn - t0) / LOOPS;
+                assert!(
+                    per_loop >= 1,
+                    "{tag} in_tx={in_tx}: loop must pass check points"
+                );
+                assert_eq!(
+                    (tn - t0, t2n - tn),
+                    (per_loop * LOOPS, per_loop * LOOPS),
+                    "{tag} in_tx={in_tx}: check points grow linearly with the loop count"
+                );
                 // 成功は T で初めて起き、絶対値と一致する。
                 assert_eq!(
                     run_world(&cn, entry, in_tx, &Hook::Fire(tn)),
@@ -646,7 +697,8 @@ fn expired_deadline_during_copy_feed_writes_nothing() {
 /// 巻き戻し 5 形。中断で失敗した INSERT・COPY の確定を起点に、Tx の中と Tx 後の autocommit の両方で、本体が
 /// 読む形（成功か `42703`）と行の値を確かめる。
 /// 1. `COMMIT`（`Failed` のまま）  2. `ROLLBACK`  3. DDL の前の SAVEPOINT へ `ROLLBACK TO`
-/// 4. DDL の後の SAVEPOINT へ `ROLLBACK TO`  5. 戻した後に別の DDL を積み直す（世代の再利用）。
+/// 4. DDL の後の SAVEPOINT へ `ROLLBACK TO`  5. 戻した後に別の DDL（不完全）を積み直す（世代の再利用）
+/// 6. 戻した後に完全な DDL を積み直して発火・COMMIT し、その後の autocommit の発火まで通る。
 #[test]
 fn rollback_forms_for_interrupt_and_copy() {
     const AUTO_FIRE: &str = "INSERT INTO s.tt (id, body) VALUES (9, 'z')";
@@ -658,7 +710,7 @@ fn rollback_forms_for_interrupt_and_copy() {
         let mid = in_loop_range(t0, tn).2;
         let hook = Hook::Fire(mid);
 
-        for form in 1..=5 {
+        for form in 1..=6 {
             let (core, _g) = build("sql3739-form", LOOPS, false);
             let tag = format!("{entry:?} form {form}");
             let mut session = bound_session("alice");
@@ -727,7 +779,7 @@ fn rollback_forms_for_interrupt_and_copy() {
                         "{tag}"
                     );
                 }
-                _ => {
+                5 => {
                     must(&core, &mut session, &mut txn, "ROLLBACK TO before_ddl");
                     // 別の DDL を積み直す。`p.c` だけ足し、`audit.c` は足さない（古い DDL が見えれば成功してしまう）。
                     must(
@@ -745,8 +797,337 @@ fn rollback_forms_for_interrupt_and_copy() {
                     );
                     must(&core, &mut session, &mut txn, "ROLLBACK");
                     assert_pristine(&core, false, &tag);
+                    // 失敗版の積み直しの後も、確定済みは DDL 前の形で autocommit の発火は `42703`。
+                    assert_eq!(peek(&core, AUTO_FIRE), "42703", "{tag}: autocommit after");
+                }
+                _ => {
+                    must(&core, &mut session, &mut txn, "ROLLBACK TO before_ddl");
+                    // 完全な DDL を積み直す。発火して COMMIT でき、確定後の autocommit の発火も DDL 後の形で通る。
+                    for d in DDL {
+                        must(&core, &mut session, &mut txn, d);
+                    }
+                    let n = fire(&core, &mut session, &mut txn, entry, &Hook::None)
+                        .unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+                    assert_eq!(n, expected_ok(entry).result.unwrap(), "{tag}");
+                    assert_eq!(
+                        snapshot(&core, &mut session, &mut txn),
+                        (expected_ok(entry).tt, expected_ok(entry).audit),
+                        "{tag}"
+                    );
+                    must(&core, &mut session, &mut txn, "COMMIT");
+                    assert_eq!(peek(&core, "SELECT c FROM p"), "", "{tag}");
+                    assert_eq!(
+                        peek(&core, "SELECT id, c FROM audit ORDER BY id"),
+                        expected_ok(entry).audit,
+                        "{tag}: committed audit"
+                    );
+                    assert_eq!(peek(&core, AUTO_FIRE), "ok", "{tag}: autocommit after");
+                    assert_eq!(
+                        peek(&core, "SELECT id, c FROM audit WHERE id = 9"),
+                        "[SignedInteger(9), SignedInteger(5)]",
+                        "{tag}: autocommit fire writes the body value"
+                    );
                 }
             }
+        }
+    }
+}
+
+/// 再試行の 1 ケース: 名前・ループ回数・期待する文言・中断の仕掛けの生成。
+type RetryCase<'a> = (&'a str, u32, String, Box<dyn Fn() -> Hook>);
+
+/// 利用者キャンセル・切断・期限切れ・本体の途中の中断・1 行 COPY の確定の中断で失敗した後、DDL の後の SAVEPOINT へ
+/// `ROLLBACK TO` で戻すと、行は空に戻り、同じ文が（中断なしで）通って絶対値が出る。COMMIT の後の autocommit と
+/// その後の発火も絶対値で確かめ、DDL を先に確定させた世界（B）と応答の列が一致する。
+#[test]
+fn an_interrupted_statement_passes_after_rollback_to_the_savepoint() {
+    for entry in ENTRIES {
+        // 本体の外の poll 回数 `P0` と、確認点の中央（本体の途中）を較正する。
+        let (c0, _g0) = build("sql3739-retry-p0", 0, false);
+        let calls = Rc::new(Cell::new(0));
+        run_world(
+            &c0,
+            entry,
+            true,
+            &Hook::Poll {
+                calls: Rc::clone(&calls),
+                at: 0,
+                reason: InterruptReason::UserCancel,
+            },
+        );
+        let p0 = calls.get();
+        assert!(p0 >= 1, "{entry:?}");
+        let (probe_n, _gn) = build("sql3739-retry-n", LOOPS, false);
+        let (probe_0, _gz) = build("sql3739-retry-z", 0, false);
+        let (t0, tn) = (
+            sweep(&probe_0, entry, true, |_| {}),
+            sweep(&probe_n, entry, true, |_| {}),
+        );
+        let mid = in_loop_range(t0, tn).2;
+        let big = 1024 * (p0 + 4);
+
+        let cases: Vec<RetryCase> = vec![
+            (
+                "user_cancel",
+                big,
+                "canceling statement due to user request".to_string(),
+                Box::new(move || Hook::Poll {
+                    calls: Rc::new(Cell::new(0)),
+                    at: p0 + 2,
+                    reason: InterruptReason::UserCancel,
+                }),
+            ),
+            (
+                "client_gone",
+                big,
+                "canceling statement due to user request".to_string(),
+                Box::new(move || Hook::Poll {
+                    calls: Rc::new(Cell::new(0)),
+                    at: p0 + 2,
+                    reason: InterruptReason::ClientGone,
+                }),
+            ),
+            (
+                "expired",
+                LOOPS,
+                TIMEOUT_MSG.to_string(),
+                Box::new(|| Hook::Expired),
+            ),
+            (
+                "probe",
+                LOOPS,
+                TIMEOUT_MSG.to_string(),
+                Box::new(move || Hook::Fire(mid)),
+            ),
+        ];
+        for (name, loops, msg, mk) in cases {
+            let tag = format!("{entry:?} {name}");
+            let mut seen = Vec::new();
+            for in_tx in [true, false] {
+                let (core, _g) = if in_tx {
+                    build("sql3739-retry", loops, false)
+                } else {
+                    build_committed("sql3739-retry", loops, false)
+                };
+                let mut session = bound_session("alice");
+                let mut txn = core.new_session_transaction();
+                must(&core, &mut session, &mut txn, "BEGIN");
+                if in_tx {
+                    for d in DDL {
+                        must(&core, &mut session, &mut txn, d);
+                    }
+                }
+                must(&core, &mut session, &mut txn, "SAVEPOINT after_ddl");
+                let e = fire(&core, &mut session, &mut txn, entry, &mk()).expect_err(&tag);
+                let interrupted = err_obs(&e);
+                assert_eq!(txn.status(), TransactionStatus::Failed, "{tag}");
+                must(&core, &mut session, &mut txn, "ROLLBACK TO after_ddl");
+                let emptied = snapshot(&core, &mut session, &mut txn);
+                let again = fire(&core, &mut session, &mut txn, entry, &Hook::None)
+                    .unwrap_or_else(|e| panic!("{tag}: retry must pass: {e:?}"));
+                let retried = snapshot(&core, &mut session, &mut txn);
+                must(&core, &mut session, &mut txn, "COMMIT");
+                let committed = (
+                    peek(&core, "SELECT id, body FROM s.tt ORDER BY id"),
+                    peek(&core, "SELECT id, c FROM audit ORDER BY id"),
+                );
+                let fired = peek(&core, AUTO_FIRE);
+                seen.push((
+                    interrupted,
+                    emptied,
+                    again,
+                    retried,
+                    committed,
+                    fired,
+                    peek(&core, "SELECT id, c FROM audit WHERE id = 9"),
+                ));
+            }
+            assert_eq!(seen[0], seen[1], "{tag}: A and B must agree");
+            let ok = expected_ok(entry);
+            let want = (
+                ("57014", msg),
+                (String::new(), String::new()),
+                ok.result.clone().expect("ok"),
+                (ok.tt.clone(), ok.audit.clone()),
+                (ok.tt, ok.audit),
+                "ok".to_string(),
+                "[SignedInteger(9), SignedInteger(5)]".to_string(),
+            );
+            let got = &seen[0];
+            assert_eq!(
+                (
+                    (got.0 .0, got.0 .1.clone()),
+                    got.1.clone(),
+                    got.2,
+                    got.3.clone(),
+                    got.4.clone(),
+                    got.5.clone(),
+                    got.6.clone()
+                ),
+                want,
+                "{tag}: absolute"
+            );
+        }
+    }
+}
+
+// ---- 部分適用（文の途中で止まる形） ----
+
+/// 文の途中で止まる原因。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stop {
+    /// 本体の途中（2 行目のループ内）の期限切れ。
+    Interrupt,
+    /// 2 行目（`CopyOne` は唯一の行）が先行文のキーと重複（`23505`）。1 行目は適用済みの位置で止まる。
+    DupKey,
+    /// 2 行目の本体の書き込み（`audit` の同じキー。事前に 1 行置いてある）が `23505`。
+    BodyDup,
+}
+
+const STOPS: [Stop; 3] = [Stop::Interrupt, Stop::DupKey, Stop::BodyDup];
+const PRIOR: &str = "INSERT INTO s.tt (id, body) VALUES (10, 'pre')";
+
+/// 部分適用の検証用の世界。`seed` が真なら `audit` に id 2 の行を DDL の前に置く（`BodyDup` の衝突相手）。
+/// `committed` が真なら DDL を autocommit で確定済み（世界 B）。
+fn partial_world(label: &str, seed: bool, committed: bool) -> (EngineCore, CleanupGuard) {
+    let (core, g) = build(label, LOOPS, false);
+    if seed {
+        setup(
+            &core,
+            "alice",
+            "INSERT INTO audit (id, note) VALUES (2, 'seed')",
+        );
+    }
+    if committed {
+        for d in DDL {
+            setup(&core, "alice", d);
+        }
+    }
+    (core, g)
+}
+
+/// 文の途中で止まる確認点（`Stop::Interrupt`）を、先行文つきの同じ前置きで測って中央を返す。
+fn mid_with_prior(entry: Entry, in_tx: bool) -> u32 {
+    let (c0, _g0) = build_with("sql3739-pmid0", &default_body(0), false);
+    let (cn, _gn) = build("sql3739-pmidn", LOOPS, false);
+    let prefix = [PRIOR];
+    if !in_tx {
+        for c in [&c0, &cn] {
+            for d in DDL {
+                setup(c, "alice", d);
+            }
+        }
+    }
+    let t0 = sweep_with(&c0, entry, in_tx, &prefix, |_| {});
+    let tn = sweep_with(&cn, entry, in_tx, &prefix, |_| {});
+    in_loop_range(t0, tn).2
+}
+
+/// 先行文（発火して成功）の後の SAVEPOINT から、途中で止まる文を流して `ROLLBACK TO` で戻した断面。
+#[derive(Debug, PartialEq, Clone)]
+struct PartialObs {
+    code: &'static str,
+    failed: bool,
+    /// `ROLLBACK TO` の後の Tx 内の行（先行文の値だけが残る）。
+    in_tx: (String, String),
+    /// COMMIT の後に別セッションの autocommit から読んだ行。
+    committed: (String, String),
+    /// COMMIT 後の autocommit の発火の応答と、その後の `audit`。
+    after_fire: (String, String),
+}
+
+fn run_partial(core: &EngineCore, entry: Entry, stop: Stop, in_tx: bool, mid: u32) -> PartialObs {
+    let mut session = bound_session("alice");
+    let mut txn = core.new_session_transaction();
+    must(core, &mut session, &mut txn, "BEGIN");
+    if in_tx {
+        for d in DDL {
+            must(core, &mut session, &mut txn, d);
+        }
+    }
+    must(core, &mut session, &mut txn, PRIOR);
+    must(core, &mut session, &mut txn, "SAVEPOINT sp");
+    let (hook, variant) = match stop {
+        Stop::Interrupt => (Hook::Fire(mid), Variant::Plain),
+        Stop::DupKey => (Hook::None, Variant::DupKey),
+        Stop::BodyDup => (Hook::None, Variant::Plain),
+    };
+    let e = fire_variant(core, &mut session, &mut txn, entry, &hook, variant)
+        .expect_err("the statement must stop");
+    let failed = txn.status() == TransactionStatus::Failed;
+    must(core, &mut session, &mut txn, "ROLLBACK TO sp");
+    let in_tx_rows = (
+        rows_in(
+            core,
+            &mut session,
+            &mut txn,
+            "SELECT id, body FROM s.tt ORDER BY id",
+        ),
+        rows_in(
+            core,
+            &mut session,
+            &mut txn,
+            "SELECT id, c FROM audit ORDER BY id",
+        ),
+    );
+    must(core, &mut session, &mut txn, "COMMIT");
+    let committed = (
+        peek(core, "SELECT id, body FROM s.tt ORDER BY id"),
+        peek(core, "SELECT id, c FROM audit ORDER BY id"),
+    );
+    let fired = peek(core, AUTO_FIRE);
+    PartialObs {
+        code: e.wire_code(),
+        failed,
+        in_tx: in_tx_rows,
+        committed,
+        after_fire: (fired, peek(core, "SELECT id, c FROM audit ORDER BY id")),
+    }
+}
+
+/// 文の途中で止まる形（本体の途中の中断・2 行目の重複・2 行目の本体の書き込みの重複）で、先行する成功文の値だけが残る
+/// ことを、Tx の中（`ROLLBACK TO` の後）・COMMIT の後の別セッション・その後の autocommit の発火のすべてで絶対値で確かめる。
+/// 失敗した文の行は `Failed` の間は読めないため、戻した後の値で部分適用の有無を見る（1 行目が適用済みの位置で止まる形）。
+#[test]
+fn a_statement_stopped_midway_leaves_only_the_prior_statement() {
+    for entry in ENTRIES {
+        for stop in STOPS {
+            let tag = format!("{entry:?} {stop:?}");
+            let mut seen = Vec::new();
+            for in_tx in [true, false] {
+                let mid = if stop == Stop::Interrupt {
+                    mid_with_prior(entry, in_tx)
+                } else {
+                    0
+                };
+                let (core, _g) = partial_world("sql3739-partial", stop == Stop::BodyDup, !in_tx);
+                seen.push(run_partial(&core, entry, stop, in_tx, mid));
+            }
+            assert_eq!(seen[0], seen[1], "{tag}: A and B must agree");
+            let seed_audit = if stop == Stop::BodyDup {
+                "[SignedInteger(2), Null]|"
+            } else {
+                ""
+            };
+            let tt = "[SignedInteger(10), Text(\"pre\")]";
+            let audit = format!("{seed_audit}[SignedInteger(10), SignedInteger(5)]");
+            let code = if stop == Stop::Interrupt {
+                "57014"
+            } else {
+                "23505"
+            };
+            // 後続の autocommit の発火（id 9）は id 順で先行文の行（id 10）の前に並ぶ。
+            let fired_audit = format!(
+                "{seed_audit}[SignedInteger(9), SignedInteger(5)]|[SignedInteger(10), SignedInteger(5)]"
+            );
+            let want = PartialObs {
+                code,
+                failed: true,
+                in_tx: (tt.to_string(), audit.clone()),
+                committed: (tt.to_string(), audit),
+                after_fire: ("ok".to_string(), fired_audit),
+            };
+            assert_eq!(seen[0], want, "{tag}: absolute");
         }
     }
 }
@@ -761,6 +1142,9 @@ fn run_implicit(core: &EngineCore, stmts: &[&str], copy: Option<&[u8]>) -> MsgRe
     run_implicit_with_path(core, None, stmts, copy)
 }
 
+/// 末尾の COPY 文を `COPY_STMT` 以外（他テナントの SCHEMA を指す形など）にできる版。
+type CopyTail<'a> = Option<(&'a str, &'a [u8])>;
+
 /// [`run_implicit`] の初期セッションへ `search_path`（`<sp>, public`）を設定してから流す版。暗黙 Tx の入口でも
 /// 他テナントの SCHEMA を探索させ、越境しないことを確かめるために使う。
 fn run_implicit_with_path(
@@ -768,6 +1152,16 @@ fn run_implicit_with_path(
     search_path: Option<&str>,
     stmts: &[&str],
     copy: Option<&[u8]>,
+) -> MsgResult {
+    run_implicit_tail(core, search_path, stmts, copy.map(|d| (COPY_STMT, d)))
+}
+
+/// 暗黙 Tx の本体。末尾の COPY は文と入力を呼び出し側が決める。
+fn run_implicit_tail(
+    core: &EngineCore,
+    search_path: Option<&str>,
+    stmts: &[&str],
+    copy: CopyTail<'_>,
 ) -> MsgResult {
     let mut session = bound_session("alice");
     if let Some(sp) = search_path {
@@ -793,8 +1187,8 @@ fn run_implicit_with_path(
             return Err(fail(&mut txn, &mut session, e));
         }
     }
-    if let Some(data) = copy {
-        let r = copy_batch(core, "alice", &mut session, &mut txn, COPY_STMT, data)
+    if let Some((stmt, data)) = copy {
+        let r = copy_batch(core, "alice", &mut session, &mut txn, stmt, data)
             .and_then(|b| copy_commit(core, "alice", &mut session, &mut txn, b));
         if let Err(e) = r {
             return Err(fail(&mut txn, &mut session, e));
@@ -1135,54 +1529,69 @@ fn committed_effects_stay_inside_alice() {
     );
 }
 
+/// bob・carol が SCHEMA `hidden`（bob）・`vault`（carol）に表を持つ世界（`present`）、誰も持たない世界（`absent`）、
+/// alice 自身が同形の SCHEMA・表を持つ世界（`own`。陽性対照）を作る。
+fn foreign_world(label: &str, body: &str, kind: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = build_with(label, body, false);
+    let create = |tenant: &str| {
+        setup(&core, tenant, "CREATE SCHEMA hidden");
+        setup(
+            &core,
+            tenant,
+            "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
+        );
+        setup(&core, tenant, "CREATE SCHEMA vault");
+        setup(&core, tenant, "CREATE TABLE vault.keep (y INTEGER)");
+    };
+    match kind {
+        "present" => {
+            // bob は hidden、carol は vault を持つ（互いの SCHEMA は持たない）。
+            setup(&core, "bob", "CREATE SCHEMA hidden");
+            setup(
+                &core,
+                "bob",
+                "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
+            );
+            setup(&core, "carol", "CREATE SCHEMA vault");
+            setup(&core, "carol", "CREATE TABLE vault.keep (y INTEGER)");
+        }
+        "own" => create("alice"),
+        _ => {}
+    }
+    (core, g)
+}
+
+/// 越境の 1 形: 名前・search_path・本体・不在の表の応答（SQLSTATE・文言）。
+type ForeignShape<'a> = (&'a str, Option<&'a str>, &'a str, (&'a str, &'a str));
+
 /// 他テナントの SCHEMA の表を本体が `%TYPE`・`%ROWTYPE`・`search_path` 経由の FROM で指しても、誰も持たない世界と
-/// 応答（SQLSTATE・文言）が同一（`42P01`）。中断・暗黙 Tx・COPY の各入口で確かめる。alice 自身が持つ表なら通る。
+/// 応答（SQLSTATE・文言）が同一（`42P01`）。明示 Tx の INSERT・COPY・1 行 COPY、中断、暗黙 Tx、暗黙 Tx の末尾 COPY の各入口で
+/// 確かめ、入口ごとの絶対値（`57014` か `42P01` と文言）も固定する。陽性対照として、alice 自身が同形の表を持つ世界では
+/// 全形・全入口で通り、`search_path` を外すと（`from_bob`）通らない（暗黙 Tx・末尾 COPY の入口が `search_path` で
+/// SCHEMA を探していることの証明）。
 #[test]
 fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
-    const SHAPES: &[(&str, Option<&str>, &str)] = &[
+    // (名前, search_path, 本体, 不在の表の応答)。
+    let shapes: [ForeignShape; 3] = [
         (
             "type_bob",
             None,
             "DECLARE v hidden.secret.x%TYPE; BEGIN RETURN NEW; END",
+            ("42P01", "undefined table: relation"),
         ),
         (
             "rowtype_carol",
             None,
             "DECLARE r vault.keep%ROWTYPE; BEGIN RETURN NEW; END",
+            ("42P01", "undefined table: relation"),
         ),
         (
             "from_bob",
             Some("hidden"),
             "DECLARE x INTEGER := 1; BEGIN PERFORM 1 FROM secret WHERE x = 1; RETURN NEW; END",
+            ("42P01", "undefined table: secret"),
         ),
     ];
-    let world = |label: &str, body: &str, kind: &str| {
-        let (core, g) = build_with(label, body, false);
-        match kind {
-            "present" => {
-                setup(&core, "bob", "CREATE SCHEMA hidden");
-                setup(
-                    &core,
-                    "bob",
-                    "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
-                );
-                setup(&core, "carol", "CREATE SCHEMA vault");
-                setup(&core, "carol", "CREATE TABLE vault.keep (y INTEGER)");
-            }
-            "own" => {
-                setup(&core, "alice", "CREATE SCHEMA hidden");
-                setup(
-                    &core,
-                    "alice",
-                    "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
-                );
-                setup(&core, "alice", "CREATE SCHEMA vault");
-                setup(&core, "alice", "CREATE TABLE vault.keep (y INTEGER)");
-            }
-            _ => {}
-        }
-        (core, g)
-    };
     let observe = |core: &EngineCore, search_path: Option<&str>| -> Vec<(String, MsgResult)> {
         let mut seen = Vec::new();
         let sp = |session: &mut SessionState| {
@@ -1195,18 +1604,25 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
                 .expect("set search_path");
             }
         };
-        // 中断の総当たり（先頭の一部）。本体に届く前は `57014`、届けば `42P01`（本体の位置では文言も同一）。
+        // 明示 Tx の 3 入口（中断なし）と、確認点の総当たりの先頭の一部。
+        let mut hooks: Vec<(String, Entry, Hook)> = ENTRIES
+            .iter()
+            .map(|e| (format!("{e:?} none"), *e, Hook::None))
+            .collect();
         for n in [0u32, 4, 8, 16, 64] {
+            hooks.push((format!("interrupt {n}"), Entry::Values, Hook::Fire(n)));
+        }
+        for (what, entry, hook) in hooks {
             let mut session = bound_session("alice");
             sp(&mut session);
             let mut txn = core.new_session_transaction();
             must(core, &mut session, &mut txn, "BEGIN");
             must(core, &mut session, &mut txn, "CREATE TABLE q (x INTEGER)");
-            let r = fire(core, &mut session, &mut txn, Entry::Values, &Hook::Fire(n))
+            let r = fire(core, &mut session, &mut txn, entry, &hook)
                 .map(|_| ())
                 .map_err(|e| err_obs(&e));
             must(core, &mut session, &mut txn, "ROLLBACK");
-            seen.push((format!("interrupt {n}"), r));
+            seen.push((what, r));
         }
         // 暗黙 Tx と末尾 COPY。
         seen.push((
@@ -1223,36 +1639,202 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
             run_implicit_with_path(
                 core,
                 search_path,
-                &["CREATE TABLE q (x INTEGER)"],
-                Some(b"1\tx\n"),
+                // 直前の `implicit` が確定する自分の世界でも衝突しないよう、表名とキーを変える。
+                &["CREATE TABLE q2 (x INTEGER)"],
+                Some(b"5\tx\n"),
             ),
         ));
         seen
     };
-    for (name, search_path, body) in SHAPES {
-        let (present, _gp) = world("sql3739-for-present", body, "present");
-        let (absent, _gq) = world("sql3739-for-absent", body, "absent");
-        let a = observe(&present, *search_path);
-        let b = observe(&absent, *search_path);
+    let timeout: MsgResult = Err(("57014", TIMEOUT_MSG.to_string()));
+    for (name, search_path, body, (code, msg)) in shapes {
+        let missing: MsgResult = Err((code, msg.to_string()));
+        let (present, _gp) = foreign_world("sql3739-for-present", body, "present");
+        let (absent, _gq) = foreign_world("sql3739-for-absent", body, "absent");
+        let (own, _go) = foreign_world("sql3739-for-own", body, "own");
+        let a = observe(&present, search_path);
+        let b = observe(&absent, search_path);
         assert_eq!(a, b, "{name}: indistinguishable from a missing table");
-        let reached: Vec<_> = a
-            .iter()
-            .filter(|(_, r)| !matches!(r, Err((c, _)) if *c == "57014"))
-            .collect();
-        assert!(
-            !reached.is_empty(),
-            "{name}: some entry must reach the body"
-        );
-        for (what, r) in reached {
-            assert_eq!(r.as_ref().unwrap_err().0, "42P01", "{name}/{what}");
+        // 入口ごとの絶対値。最初の確認点（`interrupt 0`）だけは本体に届く前に `57014`、それ以外は本体で `42P01`。
+        for (what, r) in &a {
+            let want = if what == "interrupt 0" {
+                &timeout
+            } else {
+                &missing
+            };
+            assert_eq!(r, want, "{name}/{what}");
         }
-        // 陽性対照: alice 自身の同形の表なら通る。
-        if *name == "type_bob" {
-            let (own, _go) = world("sql3739-for-own", body, "own");
-            let r = run_implicit(&own, &["CREATE TABLE q (x INTEGER)", INS], None);
-            assert_eq!(r, Ok(()), "{name}: own table must resolve");
+        assert_eq!(a.len(), 10, "{name}: every entry is observed");
+        // 陽性対照: alice 自身の同形の表なら全入口で通る（`interrupt N` は本体の途中で中断しうるので `57014` も許す）。
+        for (what, r) in observe(&own, search_path) {
+            if what.starts_with("interrupt") {
+                assert!(
+                    r == Ok(()) || r == timeout,
+                    "{name}/{what} (own): {r:?} must pass or time out"
+                );
+            } else {
+                assert_eq!(r, Ok(()), "{name}/{what} (own): own table must resolve");
+            }
+        }
+        // `search_path` を外すと同じ本体が解決できない: 暗黙 Tx・末尾 COPY の入口が `search_path` を引き継ぐ証明。
+        if search_path.is_some() {
+            let no_path = observe(&own, None);
+            for (what, r) in &no_path {
+                let want = if what == "interrupt 0" {
+                    &timeout
+                } else {
+                    &missing
+                };
+                assert_eq!(r, want, "{name}/{what} (own, no search_path)");
+            }
         }
     }
+}
+
+/// 他テナントの SCHEMA を指す文（INSERT・COPY・ALTER TABLE）は、DDL 済みの明示 Tx・暗黙 Tx のどちらでも、誰も持たない
+/// 世界と SQLSTATE・文言・Tx の状態が一致し（`3F000 schema does not exist`）、bob の行・定義は変わらず、alice の
+/// DDL も残らない。alice 自身が持つ世界（陽性対照）では INSERT・COPY は通り、ALTER は既知の拒否（Tx 内の SCHEMA 配下の DDL）。
+// tracked: #3533
+#[test]
+fn statements_naming_a_foreign_schema_look_missing_in_every_entry() {
+    const BOB_ROWS: &str = "[SignedInteger(7), SignedInteger(1)]";
+    let stmts: [(&str, &str, bool); 3] = [
+        (
+            "insert",
+            "INSERT INTO hidden.secret (x, id) VALUES (1, 1)",
+            false,
+        ),
+        (
+            "alter",
+            "ALTER TABLE hidden.secret ADD COLUMN z INTEGER",
+            false,
+        ),
+        ("copy", "COPY hidden.secret (x, id) FROM STDIN", true),
+    ];
+    let world = |kind: &str| {
+        let (core, g) = build_with("sql3739-fstmt", &default_body(0), false);
+        match kind {
+            "present" => {
+                setup(&core, "bob", "CREATE SCHEMA hidden");
+                setup(
+                    &core,
+                    "bob",
+                    "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
+                );
+                setup(
+                    &core,
+                    "bob",
+                    "INSERT INTO hidden.secret (x, id) VALUES (7, 1)",
+                );
+            }
+            "own" => {
+                setup(&core, "alice", "CREATE SCHEMA hidden");
+                setup(
+                    &core,
+                    "alice",
+                    "CREATE TABLE hidden.secret (x INTEGER, id BIGINT)",
+                );
+            }
+            _ => {}
+        }
+        (core, g)
+    };
+    let missing: MsgResult = Err(("3F000", "schema does not exist: hidden".to_string()));
+    // 1 つの入口で流した結果: (応答, 明示 Tx の最終状態。暗黙 Tx は None)。
+    let run = |core: &EngineCore, stmt: &str, is_copy: bool, explicit: bool| {
+        let data: &[u8] = b"1\t1\n";
+        if explicit {
+            let mut session = bound_session("alice");
+            let mut txn = core.new_session_transaction();
+            must(core, &mut session, &mut txn, "BEGIN");
+            for d in DDL {
+                must(core, &mut session, &mut txn, d);
+            }
+            let r = if is_copy {
+                copy_batch(core, "alice", &mut session, &mut txn, stmt, data)
+                    .and_then(|b| copy_commit(core, "alice", &mut session, &mut txn, b))
+                    .map(|_| ())
+            } else {
+                tx_as(core, "alice", &mut session, &mut txn, stmt).map(|_| ())
+            };
+            let status = txn.status();
+            must(core, &mut session, &mut txn, "ROLLBACK");
+            (r.map_err(|e| err_obs(&e)), Some(status))
+        } else {
+            let mut list: Vec<&str> = DDL.to_vec();
+            let r = if is_copy {
+                run_implicit_tail(core, None, &list, Some((stmt, data)))
+            } else {
+                list.push(stmt);
+                run_implicit_tail(core, None, &list, None)
+            };
+            (r, None)
+        }
+    };
+    for (name, stmt, is_copy) in stmts {
+        for explicit in [true, false] {
+            let tag = format!("{name} explicit={explicit}");
+            let (present, _gp) = world("present");
+            let (absent, _ga) = world("absent");
+            let a = run(&present, stmt, is_copy, explicit);
+            let b = run(&absent, stmt, is_copy, explicit);
+            assert_eq!(a, b, "{tag}: indistinguishable from a missing SCHEMA");
+            let status = explicit.then_some(TransactionStatus::Failed);
+            assert_eq!(a, (missing.clone(), status), "{tag}: absolute");
+            // 失敗した文は何も残さない: alice の DDL は消え、bob の行・定義は不変。
+            assert_pristine(&present, false, &tag);
+            assert_eq!(
+                peek_as(&present, "bob", "SELECT x, id FROM hidden.secret"),
+                BOB_ROWS,
+                "{tag}: bob rows"
+            );
+            assert_eq!(
+                peek_as(&present, "bob", "SELECT z FROM hidden.secret"),
+                "42703",
+                "{tag}: bob definition"
+            );
+            // 失敗の後の autocommit の発火は DDL 前の形（`42703`）で、応答も不在の世界と同じ。
+            assert_eq!(peek(&present, AUTO_FIRE), peek(&absent, AUTO_FIRE), "{tag}");
+            assert_eq!(peek(&present, AUTO_FIRE), "42703", "{tag}");
+        }
+        // 自分の autocommit 経路（COPY は autocommit では流せないので除く）。
+        if !is_copy {
+            let (present, _gp) = world("present");
+            let (absent, _ga) = world("absent");
+            let go = |core: &EngineCore| {
+                core.execute_sql_in_session(&ctx("alice"), &mut bound_session("alice"), stmt)
+                    .map(|_| ())
+                    .map_err(|e| err_obs(&e))
+            };
+            assert_eq!(go(&present), go(&absent), "{name}: autocommit");
+            assert_eq!(go(&present), missing, "{name}: autocommit absolute");
+        }
+        // 陽性対照: alice 自身が持つ世界。INSERT・COPY は通って行が入り、ALTER は Tx 内なら既知の拒否・autocommit なら通る。
+        for explicit in [true, false] {
+            let (own, _go) = world("own");
+            let (r, status) = run(&own, stmt, is_copy, explicit);
+            if name == "alter" {
+                let (code, msg) = r.expect_err("schema DDL inside a transaction is rejected");
+                assert_eq!(code, "0A000", "{name} explicit={explicit} (own)");
+                assert!(
+                    msg.contains("DDL on relations inside a schema"),
+                    "{name}: {msg}"
+                );
+                assert_eq!(status.is_some(), explicit);
+            } else {
+                assert_eq!(r, Ok(()), "{name} explicit={explicit} (own)");
+            }
+        }
+    }
+    // 陽性対照（autocommit の ALTER は通る）。
+    let (own, _go) = world("own");
+    own.execute_sql_in_session(
+        &ctx("alice"),
+        &mut bound_session("alice"),
+        "ALTER TABLE hidden.secret ADD COLUMN z INTEGER",
+    )
+    .expect("own alter in autocommit");
+    assert_eq!(peek(&own, "SELECT z FROM hidden.secret"), "");
 }
 
 /// alice の Tx 中の変更（追加列・作った表・行）は、同テナントの別セッション・bob・carol から見えない。COMMIT 後だけ
