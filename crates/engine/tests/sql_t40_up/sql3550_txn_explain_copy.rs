@@ -725,23 +725,40 @@ fn rollback_to_before_drop_restores_explain_and_copy() {
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-/// 受理していない `EXPLAIN` の形（`INSERT ... SELECT`・`UPDATE ... FROM`）は DDL 済みの Tx で `0A000`。
-// tracked: #3533
+/// `EXPLAIN INSERT ... SELECT` は DDL 済みの Tx で受理する（Issue #3722。束縛・内側の計画とも write txn を読む）。
 #[test]
-fn explain_insert_select_after_ddl_is_rejected_with_0a000() {
+fn explain_insert_select_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3550-explain-insert-select");
     let mut session = ddl_session();
     let mut txn = ddl_tx(&core, &mut session);
+    // 計画の全行を絶対値で固定する（受理しただけでは、同じ Tx で作った `t` を解決した計画かどうかが分からない）。
+    let SqlOutcome::Explain(plan) = tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM t",
+    ) else {
+        panic!("EXPLAIN INSERT ... SELECT must return a plan");
+    };
+    let lines: Vec<String> = plan
+        .rows
+        .iter()
+        .map(|row| format!("{:?}", row.cells))
+        .collect();
     assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "EXPLAIN INSERT INTO t (id, body) SELECT id, body FROM t"
-        ),
-        "0A000"
+        lines,
+        [
+            "[Text(\"insert\")]",
+            "[Text(\"insert_source: select\")]",
+            "[Text(\"on_conflict: none\")]",
+            "[Text(\"returning: none\")]",
+            "[Text(\"operation_id: none\")]",
+            "[Text(\"-> select\")]",
+            "[Text(\"     scalar_plan: plain_scan\")]",
+            "[Text(\"     access_path: full_scan\")]",
+        ]
     );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
