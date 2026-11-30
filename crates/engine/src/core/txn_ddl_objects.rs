@@ -16,17 +16,20 @@
 //! 作成・削除・改名（F2）、DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW`・`CREATE OR REPLACE VIEW`・
 //! 要素つき `CREATE SCHEMA`（確定済みカタログで行う事前検査・名前解決が write txn の内容と食い違いうるため。
 //! DDL を積む前なら writer 保持中の確定済みカタログが write txn の起点と一致するため受理する）、
-//! `ALTER SEQUENCE ... RESTART` の後の `nextval`・`setval`（`removed` の門。F1）、matview を含む SCHEMA の
-//! `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・`ALTER SEQUENCE ... RESTART`・
-//! 要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
+//! RESTART の無い `ALTER SEQUENCE`・`RENAME TO` の後の `nextval`・`setval`（`removed` の門。受け皿は #3693）、
+//! matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・
+//! `ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
+//! Issue #3702 で RESTART の後の `nextval`・`setval`・`DEFAULT nextval` も受理した（下の Tx カーソル）。
 //! マテリアライズドビューは `core.rs` の入口が既定の腕（`0A000`）のまま拒否する。
 //!
 //! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。カタログの
 //! 変更だけを Tx に積み、内部 ID の再利用による古いカーソルの引き継ぎは、払い出し時にその ID のカーソルを
 //! 捨てることで防ぐ（`catalog::sequence::create_sequence_in_txn_evicting`）。`RESTART` はカタログ（定義と
-//! 全テナント分の状態行）だけを Tx に積み、メモリ上の現在値は COMMIT 成功の直後・writer permit の保持中に
-//! 捨てる（`SessionTransaction::mark_sequence_restarted`・`commit_active`。autocommit と同じ順序）。
-//! ROLLBACK・`ROLLBACK TO` では何も捨てない。
+//! 全テナント分の状態行）を Tx に積み、同じ Tx の採番は共有メモリ（COMMIT まで古い）を読まず write txn 単位の
+//! Tx カーソル（`storage::txn_sequence`・`storage::commit_log` の frame）で行う。COMMIT は Tx カーソルを状態行へ
+//! 書き戻してから、メモリ上の現在値を成功の直後・writer permit の保持中に捨てる（`commit_active`。autocommit と
+//! 同じ順序）。ROLLBACK・失敗・期限切れ・接続断では frame ごと消え、共有の現在値は変わらない。`ROLLBACK TO` は
+//! 取り消した RESTART の時代だけを捨て、残った時代のカーソルは戻さない。
 
 use super::{EngineCore, ParsedSql};
 use crate::catalog::ViewCheckOption;
@@ -169,24 +172,21 @@ impl EngineCore {
                 }
                 txn.ensure_writer(ctx)?;
                 txn.mark_ddl_started();
-                let restarted_before = txn.restarted_sequences();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, restarted) = crate::sql::ddl::execute_alter_sequence_in_txn(
                     &self.storage,
                     write_txn,
                     ctx.tenant_id(),
                     stmt,
-                    &restarted_before,
                 )?;
-                // RESTART した ID は採番器のメモリ上の現在値が古いまま COMMIT まで残る。COMMIT 成功の直後に
-                // writer permit を保持したまま捨てる（`commit_active`）。ROLLBACK・`ROLLBACK TO` では捨てない。
-                if let Some(id) = restarted {
-                    txn.mark_sequence_restarted(id);
-                }
-                // 後続の `nextval`・`setval` が確定済みカタログの古い定義・名前や、RESTART した ID の古い
-                // メモリ上の現在値を引かないよう、読み取り・INSERT を拒否する（`removed`。この門をゆるめるときは
-                // `restart_sequences` の ID のメモリが古いことに注意。受け皿は #3533 F1）。
-                txn.mark_ddl_done(true, Vec::new());
+                // RESTART した ID は write txn 単位の Tx カーソルで採番する（`storage::commit_log`。Issue #3702）。
+                // 共有メモリの現在値は COMMIT まで古いが、採番は読まない。COMMIT が Tx カーソルを状態行へ書き戻して
+                // からメモリを捨て（`commit_active`）、ROLLBACK・失敗・接続断ではメモリを変えない。
+                // RESTART を含む `ALTER SEQUENCE` は後続の `nextval`・`setval` を閉じない（同じ文のオプションは
+                // write txn の定義へ反映済みで、採番・`setval` の実行本体は定義を write txn から読む）。RESTART の無い形
+                // （オプション変更・`RENAME TO`）は、確定済みカタログの古い定義・名前を後続文が引かないよう閉じる
+                // （`removed`。受け皿は #3693）。
+                txn.mark_ddl_done(restarted.is_none(), Vec::new());
                 Ok(SqlOutcome::AlterSequence(outcome))
             }
             ParsedSql::CreateSchema(stmt) => {

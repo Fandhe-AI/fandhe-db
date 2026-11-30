@@ -325,8 +325,8 @@ fn alter_sequence_options_and_rename_commit_and_rollback() {
     auto_ok(&core, "alice", &insert_next(4, "s2"));
 }
 
-// ALTER SEQUENCE ... RESTART の Tx 内対応（Issue #3554。詳細は sql3554_txn_object_ddl_forms.rs）
-// tracked: #3533
+// ALTER SEQUENCE ... RESTART の Tx 内対応（Issue #3554・#3702。詳細は sql3554_txn_object_ddl_forms.rs・
+// sql3702_txn_restart_numbering.rs）
 #[test]
 fn alter_sequence_restart_commits_and_rollback_keeps_the_position() {
     let (core, _g) = new_core("sql3315-seq-restart");
@@ -339,12 +339,8 @@ fn alter_sequence_restart_commits_and_rollback_keeps_the_position() {
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);
     tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-    // RESTART の後の採番は拒否する（メモリ上の現在値が古いまま。受け皿は #3533）。
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, &insert_next(3, "s")),
-        "0A000"
-    );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    // RESTART の後の採番は Tx カーソルで START（1）から始まる。ROLLBACK では共有の現在値が変わらない。
+    tx_ok(&core, &mut session, &mut txn, &insert_next(3, "s"));
     rollback(&core, &mut session, &mut txn);
     auto_ok(&core, "alice", &insert_next(3, "s"));
 

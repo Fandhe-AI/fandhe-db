@@ -314,10 +314,13 @@ pub(crate) fn overlay_relation(
     })
 }
 
-/// 未修飾名の SEQUENCE の解決が引く `name`（内部キー `#<schema_id>.<name>`）が、write txn の SEQUENCE として在るか
-/// （Issue #3608）。表・ビュー・matview は SEQUENCE ではないため見ない（確定済みカタログ側の `sequence_exists_in` と
-/// 同じ「SEQUENCE のみ」の判定にそろえる）。在るときだけ `Present`、それ以外は `Unknown`（確定済みカタログへ任せる）。
-/// 重ね見が張られた `Storage` に対して `probe` が無ければ固定文言の `0A000`（fail-closed）。
+/// 未修飾名の SEQUENCE の解決が引く `name`（`public` の裸の名前または内部キー `#<schema_id>.<name>`）が、write txn の
+/// SEQUENCE として在るか（Issue #3608・#3702）。表・ビュー・matview は SEQUENCE ではないため見ない（確定済みカタログ側の
+/// `sequence_exists_in` と同じ「SEQUENCE のみ」の判定にそろえる）。重ね見が張られた区間は write txn を正とし、在れば
+/// `Present`、無ければ `DroppedInWriteTxn`（確定済みカタログへ落とさない。同じ Tx で作った `public` の SEQUENCE が先順位の
+/// とき後順位の確定済み SCHEMA の同名 SEQUENCE へ解決しないため、また同じ Tx で消した SEQUENCE が残らないため）。
+/// 重ね見が張られていない区間は `Unknown`。重ね見が張られた `Storage` に対して `probe` が無ければ固定文言の
+/// `0A000`（fail-closed）。
 pub(crate) fn overlay_sequence(
     storage: &Storage,
     name: &str,
@@ -331,7 +334,7 @@ pub(crate) fn overlay_sequence(
     Ok(if presence.sequence {
         OverlayRelation::Present
     } else {
-        OverlayRelation::Unknown
+        OverlayRelation::DroppedInWriteTxn
     })
 }
 

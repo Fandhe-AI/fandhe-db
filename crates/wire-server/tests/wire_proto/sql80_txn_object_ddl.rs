@@ -456,3 +456,144 @@ fn implicit_transaction_object_ddl_forms_are_atomic() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     expect_error(&mut stream, "DROP SCHEMA app;", "3F000", b'I');
 }
+/// 1 行 1 列の結果を返す文を送り、値・コマンドタグ・ReadyForQuery の状態を確かめる。
+fn expect_scalar(stream: &mut std::net::TcpStream, sql: &str, value: &str, tag: &str, status: u8) {
+    send_simple_query(stream, sql);
+    let _columns = read_row_description_with_types(stream);
+    assert_eq!(
+        read_data_row(stream),
+        vec![Some(value.to_string())],
+        "{sql}"
+    );
+    assert_eq!(read_command_complete(stream), tag, "{sql}");
+    assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
+}
+
+/// Issue #3702: psql 形の明示 Tx で、`ALTER SEQUENCE ... RESTART` の後の `nextval`・`setval` が RESTART 後の値を返す。
+/// ROLLBACK では共有の現在値が変わらず、COMMIT では Tx の値の続きになる。
+#[test]
+fn psql_style_restart_then_numbering_commits_and_rolls_back() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE SEQUENCE q START 10;",
+        "CREATE SEQUENCE",
+        b'I',
+    );
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (1, nextval('q')) RETURNING n USING OPERATION_ID 'w-1';",
+        "10",
+        "INSERT 0 1",
+        b'I',
+    );
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER SEQUENCE q RESTART;",
+        "ALTER SEQUENCE",
+        b'T',
+    );
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (2, nextval('q')) RETURNING n USING OPERATION_ID 'w-2';",
+        "10",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_scalar(
+        &mut stream,
+        "SELECT setval('q', 40);",
+        "40",
+        "SELECT 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (3, nextval('q')) RETURNING n USING OPERATION_ID 'w-3';",
+        "11",
+        "INSERT 0 1",
+        b'I',
+    );
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER SEQUENCE q RESTART;",
+        "ALTER SEQUENCE",
+        b'T',
+    );
+    expect_scalar(
+        &mut stream,
+        "SELECT setval('q', 40);",
+        "40",
+        "SELECT 1",
+        b'T',
+    );
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (4, nextval('q')) RETURNING n USING OPERATION_ID 'w-4';",
+        "41",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (5, nextval('q')) RETURNING n USING OPERATION_ID 'w-5';",
+        "42",
+        "INSERT 0 1",
+        b'I',
+    );
+}
+
+/// Issue #3702: 暗黙 Tx（複数文メッセージ）でも RESTART の後の採番が RESTART 後の値で、後続の失敗では全部戻る。
+#[test]
+fn implicit_transaction_restart_then_numbering_is_atomic() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE SEQUENCE q START 10;",
+        "CREATE SEQUENCE",
+        b'I',
+    );
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (1, nextval('q')) RETURNING n USING OPERATION_ID 'i-1';",
+        "10",
+        "INSERT 0 1",
+        b'I',
+    );
+    // 後続の文が失敗すると、RESTART も採番も戻る。
+    send_simple_query(
+        &mut stream,
+        "ALTER SEQUENCE q RESTART; INSERT INTO t (id, n) VALUES (2, nextval('q')) USING OPERATION_ID 'i-2'; DROP SEQUENCE ghost",
+    );
+    assert_eq!(read_command_complete(&mut stream), "ALTER SEQUENCE");
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_scalar(
+        &mut stream,
+        "INSERT INTO t (id, n) VALUES (3, nextval('q')) RETURNING n USING OPERATION_ID 'i-3';",
+        "11",
+        "INSERT 0 1",
+        b'I',
+    );
+}

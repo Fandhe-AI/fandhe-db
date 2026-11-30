@@ -548,7 +548,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // base（main）取り込み（#3549 の `dropped` の追加。+21 行）でさらに移動（旧: 2877）。同上。
     // base（main）再取り込み（#3549・#3548・#3555・#3551 の行追加）でさらに移動（旧: 2898）。同上。
     // Issue #3607（SCHEMA 配下の表の Tx 内 CREATE TABLE の印の追加。+17 行）でさらに移動（旧: 2942）。同上。
-    ("sql/transaction.rs", 2978),
+    ("sql/transaction.rs", 2979),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
@@ -749,20 +749,20 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/namespace.rs", 1036),
     ("catalog/namespace.rs", 1340),
     ("catalog/namespace.rs", 1456),
-    ("catalog/sequence.rs", 2089),
-    ("catalog/sequence.rs", 2107),
-    ("catalog/sequence.rs", 2153),
-    ("catalog/sequence.rs", 2189),
-    ("catalog/sequence.rs", 2210),
-    ("catalog/sequence.rs", 2230),
-    ("catalog/sequence.rs", 2363),
-    ("catalog/sequence.rs", 2911),
-    ("catalog/sequence.rs", 3001),
-    ("catalog/sequence.rs", 3041),
-    ("catalog/sequence.rs", 3094),
-    ("catalog/sequence.rs", 3362),
-    ("catalog/sequence.rs", 3408),
-    ("catalog/sequence.rs", 3675),
+    ("catalog/sequence.rs", 2175),
+    ("catalog/sequence.rs", 2193),
+    ("catalog/sequence.rs", 2239),
+    ("catalog/sequence.rs", 2274),
+    ("catalog/sequence.rs", 2295),
+    ("catalog/sequence.rs", 2315),
+    ("catalog/sequence.rs", 2448),
+    ("catalog/sequence.rs", 2996),
+    ("catalog/sequence.rs", 3086),
+    ("catalog/sequence.rs", 3126),
+    ("catalog/sequence.rs", 3179),
+    ("catalog/sequence.rs", 3447),
+    ("catalog/sequence.rs", 3493),
+    ("catalog/sequence.rs", 3760),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

@@ -118,9 +118,10 @@ fn statement_parsed_before_create_or_replace_view_never_reads_the_old_definition
     );
 }
 
-// tracked: #3533
+/// DDL 前に Parse した文は、RESTART の後の Bind・Execute で RESTART 後の値（Tx カーソル）で採番する
+/// （Issue #3702。共有メモリの古い現在値を読まない）。
 #[test]
-fn statement_parsed_before_alter_sequence_restart_is_not_run_on_stale_state() {
+fn statement_parsed_before_alter_sequence_restart_numbers_from_the_restarted_position() {
     let (core, _g) = new_core("sql3554-ext-restart");
     auto_ok(&core, "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)");
     auto_ok(&core, "CREATE SEQUENCE q");
@@ -134,11 +135,18 @@ fn statement_parsed_before_alter_sequence_restart_is_not_run_on_stale_state() {
         "INSERT INTO t (id, n) VALUES (1, nextval('q')) USING OPERATION_ID 'op-ext-q'",
     );
     tx_ok(&core, &mut s, &mut txn, "ALTER SEQUENCE q RESTART WITH 100");
-    // RESTART の後は採番器のメモリ上の現在値が古いため、実行は拒否（0A000）でなければならない。
-    assert_eq!(
-        bind_execute(&core, &mut s, &mut txn, &prepared).expect_err("must be rejected"),
-        "0A000"
-    );
+    bind_execute(&core, &mut s, &mut txn, &prepared).expect("must be accepted");
+    tx_ok(&core, &mut s, &mut txn, "COMMIT");
+    let r = core
+        .execute_sql(&ctx(), "SELECT n FROM t LIMIT 10")
+        .expect("select");
+    let cells: Vec<String> = r
+        .rows
+        .iter()
+        .map(|row| format!("{:?}", row.cells))
+        .collect();
+    assert_eq!(cells.len(), 1, "{cells:?}");
+    assert!(cells[0].contains("100"), "{cells:?}");
 }
 
 // tracked: #3533

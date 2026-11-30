@@ -314,6 +314,11 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::DropType(_) => !schema_changed,
         other if is_security_ddl(other) => true,
         ParsedSql::Insert(_) => !removed && !schema_changed,
+        // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
+        // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（RESTART の無い
+        // `ALTER SEQUENCE`・`RENAME TO`・`DROP`。受け皿は #3693）と `schema_changed`（#3700）の間だけ拒否する。
+        // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
+        ParsedSql::SequenceFunction(_) => !removed && !schema_changed,
         // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの

@@ -6985,20 +6985,19 @@ impl EngineCore {
             // 削除したビュー・SEQUENCE（`DROP COLUMN` の所有 SEQUENCE を含む）は確定済みカタログに残るため、
             // 走査済みの重ね見に無い関係は確定済みカタログの表だけを引く。
             use crate::sql::txn_overlay::{overlay_relation, overlay_sequence, OverlayRelation};
-            // Issue #3608: SCHEMA 配下の SEQUENCE（内部キー `#<id>.<name>`。Tx 内の `CREATE TABLE` の SERIAL・IDENTITY 列が
-            // 作る暗黙 SEQUENCE）も重ね見で引く。確定済みカタログだけを見ると先順位の SCHEMA の同名 SEQUENCE を飛ばし、
-            // 後順位の `public` 等の同名 SEQUENCE へ誤って解決する（`nextval('t_id_seq')`・`DEFAULT nextval` が別の
-            // SEQUENCE を進める・束縛する）。Tx 内で SCHEMA 配下の SEQUENCE を消す経路は無い（`DROP SEQUENCE`・
-            // `DROP TABLE` の内部キーは `0A000`、`DROP SCHEMA` は後続文を閉じる）ため、Present だけを採用する。
-            // public のキーは従来どおり確定済みカタログだけを引く（Issue #3547 の方針）。
+            // Issue #3608・#3702: SEQUENCE の存在は、重ね見が張られた区間では write txn への点照会を正とする
+            // （SCHEMA 配下の内部キー `#<id>.<name>` も `public` の裸の名前も同じ）。確定済みカタログだけを見ると、
+            // 先順位の関係を飛ばして後順位の同名 SEQUENCE へ誤って解決し、`nextval('t_id_seq')`・`DEFAULT nextval` が
+            // 別の SEQUENCE を進める・束縛する（例: `search_path = public, s` の Tx で public の SERIAL 表を作ったとき、
+            // 確定済みの `s.t_id_seq` へ解決される）。実行側（`setval_in_txn` 等）は write txn を読むため、読み取り源を
+            // そろえる。在れば `Present`、無ければ（同じ Tx で `DROP COLUMN` が消した所有 SEQUENCE を含む）
+            // `DroppedInWriteTxn` として確定済みカタログへ落とさない。
             // Issue #3633: 非表の関係の有無は、解決器が渡した `key` だけを write txn へ点照会する（全走査しない）。
             let overlay = match kind {
                 NameKind::Relation => overlay_relation(&self.storage, key, overlay_probe)?,
                 // 種別付きの重ね見（SEQUENCE のキーだけ）。同名のビュー・matview・Tx 内の表を SEQUENCE の存在と
                 // しない（確定済みカタログの `sequence_exists_in` と同じ判定。Issue #3608 のレビュー指摘）。
-                NameKind::Sequence if key.starts_with('#') => {
-                    overlay_sequence(&self.storage, key, overlay_probe)?
-                }
+                NameKind::Sequence => overlay_sequence(&self.storage, key, overlay_probe)?,
                 _ => OverlayRelation::Unknown,
             };
             if matches!(overlay, OverlayRelation::Present) {
