@@ -2386,6 +2386,8 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 **Issue #3719（feat(engine): DDL 済みの Tx でトリガ本体が参照する表スキーマを write txn から読む。親 #3533。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3719 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。INSERT 起点のトリガ本体の `42702` 検査・`%TYPE`・`%ROWTYPE` を外側の write txn から読み（`TriggerWriteHandle::relation_schema`）、`COPY FROM` の確定の書き込み区間にも重ね見を張った。`DO`・ルーチンの読み取り元と、`UPDATE`・`DELETE`・`TRUNCATE` 起点の事前拒否（受け皿 #3692）は変えない。
 
+**Issue #3742（test(engine): 同じ Tx で RESTART した SEQUENCE の採番をトリガ・COPY・DO で固定する。親 #3693。SQL-80・SQL-31・TABLE-24 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3742 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・挙動の変更なし（`src` の差分は `core.rs` のコメントの修正だけ）。RESTART を同じ Tx に積んだ世界と autocommit で先に確定した世界の一致と絶対値で、トリガ本体（BEFORE/AFTER の ROW・STATEMENT、明示・`DEFAULT` の `nextval`）・COPY・`DO` の採番を簡易・拡張・COPY の全入口で固定し、巻き戻し・失敗・期限切れ・3 テナントの越境・未コミットの不可視・wire の `CopyFail`・切断・2 接続も固定した。COPY の `DEFAULT nextval` の列の省略は既存の `0A000` のままで受理への変更は #3693 のオーナー判断待ち（拒否と値の非消費、移行済み表の `id` 省略・トリガ本体の採番で代替して固定）。
+
 **Issue #3737（feat(engine): DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3737 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の UPDATE・DELETE の腕を外し、トリガ・参照アクションの子表を実行本体の発火に任せた。実行本体の子表走査に中断の確認点を追加。TRUNCATE・`dropped` の INSERT の拒否は維持。
 
 **Issue #3738（feat(engine): DDL 済みの Tx の TRUNCATE のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3738 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の TRUNCATE の腕を外し、閉包・トリガの分類・発火を実行本体に任せた。閉包の走査の中断の確認点を実行本体へ移した（`Interrupted` は `57014` へ写像。autocommit の TRUNCATE にも波及するが中断以外の応答は不変）。`dropped` の INSERT の拒否は維持。
