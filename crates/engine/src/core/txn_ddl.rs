@@ -451,11 +451,12 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     }
 }
 
-/// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
-/// （Issue #3546。残る拒否の受け皿は #3692）。`INSERT` 起点の発火は本体の型解決・衝突検査・名前解決を同じ Tx の
-/// write txn から読む（Issue #3719）が、`UPDATE`・`DELETE`・`TRUNCATE` 起点は外部キーの走査などが重なるため
-/// 事前に拒否する。main が受理している `INSERT` 起点の発火は変えず、
-/// 起点の文の種類（クライアントが出した最上位の文）だけで判定する。
+/// DDL を積んだ Tx の最上位の `TRUNCATE` と、`dropped` の Tx の `INSERT` が、トリガを発火しうるなら `0A000` で
+/// 拒否する（Issue #3546。残る拒否の受け皿は #3692・#3738）。`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した:
+/// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
+/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT` 起点の発火も
+/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719）。呼び出し元は `execute_in_active_txn_inner`
+/// （簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
 ///
 /// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
 /// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
@@ -470,7 +471,6 @@ pub(super) fn check_post_ddl_triggers(
 ) -> Result<(), SqlSurfaceError> {
     use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
     use crate::catalog::DropBehavior;
-    use crate::sql::allowlist::{DeleteStatement, ValidatedUpdateForm};
     if !txn.has_ddl() {
         return Ok(());
     }
@@ -484,20 +484,6 @@ pub(super) fn check_post_ddl_triggers(
     let parsed = parsed.peel_session_route();
     // (起点の表, 起点のイベント, TRUNCATE ... CASCADE か)
     let (targets, op_bits, truncate_cascade): (Vec<String>, u8, bool) = match parsed {
-        ParsedSql::Update(form) => {
-            let name = match form {
-                ValidatedUpdateForm::Single(v) => v.table_name.clone(),
-                ValidatedUpdateForm::Predicate(v) => v.table_name().to_string(),
-            };
-            (vec![name], TriggerEvents::UPDATE, false)
-        }
-        ParsedSql::Delete(stmt) => {
-            let name = match stmt {
-                DeleteStatement::SingleRow(v) => v.table_name.clone(),
-                DeleteStatement::Predicate(v) => v.table_name().to_string(),
-            };
-            (vec![name], TriggerEvents::DELETE, false)
-        }
         ParsedSql::Truncate(t) => (
             t.table_names.clone(),
             TriggerEvents::TRUNCATE,
