@@ -758,7 +758,26 @@ type MsgResult = Result<(), (&'static str, String)>;
 /// 暗黙 Tx で `stmts` を順に実行し、末尾に `copy` があれば `COPY s.tt` を確定する（wire-server の複数文メッセージと
 /// 同じ呼び出し順）。途中で失敗したら暗黙 Tx を破棄してセッションを受信前へ戻す。
 fn run_implicit(core: &EngineCore, stmts: &[&str], copy: Option<&[u8]>) -> MsgResult {
+    run_implicit_with_path(core, None, stmts, copy)
+}
+
+/// [`run_implicit`] の初期セッションへ `search_path`（`<sp>, public`）を設定してから流す版。暗黙 Tx の入口でも
+/// 他テナントの SCHEMA を探索させ、越境しないことを確かめるために使う。
+fn run_implicit_with_path(
+    core: &EngineCore,
+    search_path: Option<&str>,
+    stmts: &[&str],
+    copy: Option<&[u8]>,
+) -> MsgResult {
     let mut session = bound_session("alice");
+    if let Some(sp) = search_path {
+        core.execute_sql_in_session(
+            &ctx("alice"),
+            &mut session,
+            &format!("SET search_path = {sp}, public"),
+        )
+        .expect("set search_path");
+    }
     let before = session.clone();
     let mut txn = core.new_session_transaction();
     let fail =
@@ -1190,16 +1209,23 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
             seen.push((format!("interrupt {n}"), r));
         }
         // 暗黙 Tx と末尾 COPY。
-        let mut session = bound_session("alice");
-        sp(&mut session);
-        let _ = session; // search_path は暗黙 Tx ごとに作るセッションへ別途引き継げないため、未設定の形のみ確かめる。
         seen.push((
             "implicit".into(),
-            run_implicit(core, &["CREATE TABLE q (x INTEGER)", INS], None),
+            run_implicit_with_path(
+                core,
+                search_path,
+                &["CREATE TABLE q (x INTEGER)", INS],
+                None,
+            ),
         ));
         seen.push((
             "implicit_copy".into(),
-            run_implicit(core, &["CREATE TABLE q (x INTEGER)"], Some(b"1\tx\n")),
+            run_implicit_with_path(
+                core,
+                search_path,
+                &["CREATE TABLE q (x INTEGER)"],
+                Some(b"1\tx\n"),
+            ),
         ));
         seen
     };
@@ -1218,9 +1244,6 @@ fn foreign_schema_tables_look_missing_at_interrupt_implicit_and_copy() {
             "{name}: some entry must reach the body"
         );
         for (what, r) in reached {
-            if search_path.is_some() && what.starts_with("implicit") {
-                continue; // search_path を持たない暗黙 Tx は本体の FROM が 3F000/42P01 のどちらでも不在と同一であれば足りる。
-            }
             assert_eq!(r.as_ref().unwrap_err().0, "42P01", "{name}/{what}");
         }
         // 陽性対照: alice 自身の同形の表なら通る。
