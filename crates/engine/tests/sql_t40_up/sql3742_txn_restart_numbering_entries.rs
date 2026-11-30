@@ -727,9 +727,10 @@ fn trigger_body_expression_nextval_and_setval_stay_unsupported() {
             assert_eq!(err.0, "0A000", "{body} restarted={restarted}");
             assert_eq!(err.1, text, "{body} restarted={restarted}");
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+            // 世界 B（`restarted = false`）は RESTART を autocommit で確定済みなので START の 10、世界 A は ROLLBACK で 13。
             assert_eq!(
                 auto_next(&core, "alice", "s"),
-                13,
+                if restarted { 13 } else { 10 },
                 "{body} restarted={restarted}: the rejection must not consume or move the sequence"
             );
             assert_eq!(audit_ns(&core, &mut ddl_session()), Vec::<i64>::new());
