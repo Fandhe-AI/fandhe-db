@@ -83,6 +83,13 @@ fn query_len(out: SqlOutcome) -> usize {
     }
 }
 
+fn fetch_len(out: SqlOutcome) -> usize {
+    match out {
+        SqlOutcome::Fetch(r) => r.rows.len(),
+        other => panic!("expected Fetch, got {other:?}"),
+    }
+}
+
 /// 別セッション（autocommit）の SELECT の行数。`Err` は `wire_code`。
 fn rows(core: &EngineCore, tenant: &str, sql: &str) -> Result<usize, &'static str> {
     match core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), sql) {
@@ -288,8 +295,10 @@ fn re_adding_constraint_detects_duplicates_written_while_dropped() {
 }
 
 /// tracked: #3693
+/// 外した制約の名前は関係として引けない（`42P01`）。`t_ck` は DROP の前から関係ではないため、DROP の寄与を検出できる
+/// UNIQUE の索引名（`t_code`。DROP の前は索引として解決され、DROP の後は DROP を先に確定させた世界と同じ応答になる）も固定する。
 #[test]
-fn dropped_constraint_name_is_not_a_relation_and_if_exists_is_unsupported() {
+fn dropped_constraint_name_is_not_a_relation() {
     let (core, _g) = setup("sql3740-name");
     let (mut s, mut t) = begin(&core);
     tx_ok(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT t_ck");
@@ -298,19 +307,113 @@ fn dropped_constraint_name_is_not_a_relation_and_if_exists_is_unsupported() {
         "42P01"
     );
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    // UNIQUE の索引名: DROP の前・Tx 内の DROP の後・DROP を先に確定させた世界の 3 つの応答を並べる。
+    let probe = "SELECT id FROM t_code";
     let (mut s, mut t) = begin(&core);
+    let before = tx(&core, &mut s, &mut t, probe)
+        .expect_err(probe)
+        .to_string();
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    let (mut s, mut t) = begin(&core);
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+    );
+    let in_tx = tx(&core, &mut s, &mut t, probe)
+        .expect_err(probe)
+        .to_string();
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    let (oracle_core, _g2) = setup("sql3740-name-oracle");
+    auto(
+        &oracle_core,
+        "alice",
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+    );
+    let (mut s, mut t) = begin(&oracle_core);
+    let committed = tx(&oracle_core, &mut s, &mut t, probe)
+        .expect_err(probe)
+        .to_string();
+    tx_ok(&oracle_core, &mut s, &mut t, "ROLLBACK");
     assert_eq!(
-        tx_code(
+        in_tx, committed,
+        "the dropped index name resolves like the committed world"
+    );
+    // 関係としての応答は DROP の前後で変わらない（制約の索引は関係ではない）ため、DROP の寄与は `ON CONFLICT ON CONSTRAINT`
+    // の解決で検出する: DROP の前は受理、DROP の後は DROP を先に確定させた世界と同じ `42704`。
+    let upsert =
+        "INSERT INTO t (id, code, n) VALUES (3, 'c3', 3) ON CONFLICT ON CONSTRAINT t_code DO NOTHING";
+    let (mut s, mut t) = begin(&core);
+    tx_ok(&core, &mut s, &mut t, upsert);
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    let (mut s, mut t) = begin(&core);
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "ALTER TABLE t DROP CONSTRAINT t_code",
+    );
+    let after = tx(&core, &mut s, &mut t, upsert).expect_err(upsert);
+    assert_eq!(after.wire_code(), "42704");
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    let (mut s, mut t) = begin(&oracle_core);
+    let want = tx(&oracle_core, &mut s, &mut t, upsert).expect_err(upsert);
+    assert_eq!(after.to_string(), want.to_string());
+    tx_ok(&oracle_core, &mut s, &mut t, "ROLLBACK");
+    let _ = before;
+}
+
+/// `IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601`（未対応）で、Tx 内も同じ応答になる。
+/// 拒否は印を立てず、Tx は `Failed` になるだけで、`ROLLBACK TO` で DDL の無い状態へ戻れる。
+// tracked: #3693
+#[test]
+fn drop_constraint_if_exists_cascade_restrict_are_rejected_like_autocommit() {
+    let (core, _g) = setup("sql3740-if-exists");
+    for sql in [
+        "ALTER TABLE t DROP CONSTRAINT IF EXISTS nope",
+        "ALTER TABLE t DROP CONSTRAINT IF EXISTS t_ck",
+        "ALTER TABLE t DROP CONSTRAINT t_ck CASCADE",
+        "ALTER TABLE t DROP CONSTRAINT t_ck RESTRICT",
+    ] {
+        let auto_err = core
+            .execute_sql_in_session(&ctx("alice"), &mut ddl_session(), sql)
+            .expect_err(sql)
+            .to_string();
+        let (mut s, mut t) = begin(&core);
+        tx_ok(&core, &mut s, &mut t, "SAVEPOINT s0");
+        let tx_err = tx(&core, &mut s, &mut t, sql).expect_err(sql);
+        assert_eq!(tx_err.wire_code(), "42601", "{sql}");
+        assert_eq!(tx_err.to_string(), auto_err, "{sql}");
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK TO SAVEPOINT s0");
+        // 印を立てていない: DDL 済みの Tx で拒否される FETCH が受理される。
+        tx_ok(
             &core,
             &mut s,
             &mut t,
-            "ALTER TABLE t DROP CONSTRAINT IF EXISTS nope"
-        ),
-        "42601"
-    );
-    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+            "DECLARE c CURSOR FOR SELECT id FROM t",
+        );
+        assert_eq!(
+            fetch_len(tx_ok(&core, &mut s, &mut t, "FETCH ALL FROM c")),
+            2,
+            "{sql}"
+        );
+        tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+        // 制約はそのまま（外れていない）。
+        assert_eq!(
+            auto_code(
+                &core,
+                "alice",
+                "INSERT INTO t (id, code, n) VALUES (9, 'c1', 1) USING OPERATION_ID 'ie-9'"
+            ),
+            "23505",
+            "{sql}"
+        );
+    }
 }
 
+// FETCH は DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533）。印の有無の検出にだけ使う。
+// tracked: #3533
 #[test]
 fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
     let (core, _g) = setup("sql3740-missing");
@@ -325,13 +428,52 @@ fn missing_constraint_failure_leaves_no_ddl_mark_after_rollback_to() {
         query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t")),
         2
     );
+    // 失敗した DROP は DDL の印を残さない: DDL 済みの Tx で拒否される FETCH が受理される（陽性対照は次の Tx）。
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "DECLARE c CURSOR FOR SELECT id FROM t",
+    );
+    assert_eq!(
+        fetch_len(tx_ok(&core, &mut s, &mut t, "FETCH ALL FROM c")),
+        2
+    );
     tx_ok(&core, &mut s, &mut t, "COMMIT");
+    // 陽性対照: 成功した DROP は DDL の印を立てる（同じ FETCH が拒否される）ので、上の受理は印の有無を検出している。
+    let (mut s, mut t) = begin(&core);
+    tx_ok(
+        &core,
+        &mut s,
+        &mut t,
+        "DECLARE c CURSOR FOR SELECT id FROM t",
+    );
+    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT t_ck");
+    assert_eq!(tx_code(&core, &mut s, &mut t, "FETCH ALL FROM c"), "0A000");
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
 
-/// tracked: #3693
+/// DROP CONSTRAINT 単独は Tx を閉じず（後続の文を受理する）、RENAME は閉じる（`0A000`）。併用した Tx の拒否文言は
+/// RENAME 単独と同じで、DROP の寄与はない。RENAME だけを `ROLLBACK TO` で戻せば、残る DROP は閉じない。
+// tracked: #3693
 #[test]
 fn drop_constraint_combined_with_rename_stays_rejected() {
     let (core, _g) = setup("sql3740-rename");
+    // 基準: RENAME 単独の拒否文言。
+    let (mut s, mut t) = begin(&core);
+    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t RENAME TO t2");
+    let alone_err = tx(&core, &mut s, &mut t, "SELECT id FROM t2").expect_err("rename alone");
+    assert_eq!(alone_err.wire_code(), "0A000");
+    let alone = alone_err.to_string();
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
+    // 基準: DROP CONSTRAINT 単独は閉じない。
+    let (mut s, mut t) = begin(&core);
+    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT t_ck");
+    assert_eq!(
+        query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t")),
+        2
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     for ddls in [
         [
             "ALTER TABLE t DROP CONSTRAINT t_ck",
@@ -346,13 +488,26 @@ fn drop_constraint_combined_with_rename_stays_rejected() {
         for d in ddls {
             tx_ok(&core, &mut s, &mut t, d);
         }
+        let err = tx(&core, &mut s, &mut t, "SELECT id FROM t2").expect_err("combined");
+        assert_eq!(err.wire_code(), "0A000", "{ddls:?}");
         assert_eq!(
-            tx_code(&core, &mut s, &mut t, "SELECT id FROM t2"),
-            "0A000",
-            "{ddls:?}"
+            err.to_string(),
+            alone,
+            "{ddls:?}: the wording is the RENAME's alone"
         );
         tx_ok(&core, &mut s, &mut t, "ROLLBACK");
     }
+    // RENAME だけを戻すと、DROP は閉じないので後続の文を受理する。
+    let (mut s, mut t) = begin(&core);
+    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t DROP CONSTRAINT t_ck");
+    tx_ok(&core, &mut s, &mut t, "SAVEPOINT s1");
+    tx_ok(&core, &mut s, &mut t, "ALTER TABLE t RENAME TO t2");
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK TO SAVEPOINT s1");
+    assert_eq!(
+        query_len(tx_ok(&core, &mut s, &mut t, "SELECT id FROM t")),
+        2
+    );
+    tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
 
 #[test]
