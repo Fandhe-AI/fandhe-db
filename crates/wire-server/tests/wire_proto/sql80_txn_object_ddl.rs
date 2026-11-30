@@ -646,3 +646,85 @@ fn psql_style_dropped_name_reused_by_serial_is_strict_and_rolls_back() {
     );
     expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
 }
+
+/// Issue #3741（#3733 から送られた番号なしの wire 層）: psql 形（文末 `;`）の明示 Tx で `DROP VIEW` の後に、消したビューは
+/// `42P01`（Tx は `E`）、基表は受理される。ROLLBACK で旧ビューが戻り、COMMIT ではビューが消える。
+#[test]
+fn psql_style_reference_after_drop_view_matches_autocommit() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE VIEW v AS SELECT id FROM u;",
+        "CREATE VIEW",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP VIEW v;", "DROP VIEW", b'T');
+    expect_scalar(
+        &mut stream,
+        "SELECT COUNT(*) FROM u;",
+        "0",
+        "SELECT 1",
+        b'T',
+    );
+    expect_error(&mut stream, "SELECT id FROM v;", "42P01", b'E');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_scalar(
+        &mut stream,
+        "SELECT COUNT(*) FROM v;",
+        "0",
+        "SELECT 1",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP VIEW v;", "DROP VIEW", b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_error(&mut stream, "SELECT id FROM v;", "42P01", b'I');
+}
+
+/// Issue #3741（同上）: BEGIN を含まない複数文メッセージ（暗黙 Tx）で `DROP VIEW` の後の参照。基表は受理され全体が確定し、
+/// 消したビューの参照は `42P01` で全体が巻き戻る（ビューは残る）。
+#[test]
+fn implicit_transaction_reference_after_drop_view_is_atomic() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE VIEW v AS SELECT id FROM u;",
+        "CREATE VIEW",
+        b'I',
+    );
+    // 失敗: 消したビューの参照で `DROP VIEW` も巻き戻る。
+    send_simple_query(&mut stream, "DROP VIEW v; SELECT id FROM v");
+    assert_eq!(read_command_complete(&mut stream), "DROP VIEW");
+    expect_error_response_with_sqlstate(&mut stream, "42P01");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_scalar(
+        &mut stream,
+        "SELECT COUNT(*) FROM v;",
+        "0",
+        "SELECT 1",
+        b'I',
+    );
+    // 成功: 基表の参照は受理され、DROP VIEW が確定する。
+    send_simple_query(&mut stream, "DROP VIEW v; SELECT COUNT(*) FROM u");
+    assert_eq!(read_command_complete(&mut stream), "DROP VIEW");
+    let _columns = read_row_description_with_types(&mut stream);
+    assert_eq!(read_data_row(&mut stream), vec![Some("0".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    expect_error(&mut stream, "SELECT id FROM v;", "42P01", b'I');
+}
