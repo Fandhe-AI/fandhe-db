@@ -780,7 +780,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - `ALTER TABLE` の `ADD CONSTRAINT`（UNIQUE・PRIMARY KEY・CHECK・FOREIGN KEY）・`DROP CONSTRAINT`・`RENAME COLUMN`・`RENAME TO`・`ALTER COLUMN TYPE` の単独形を、明示・暗黙 Tx で受理する。`catalog.rs` の各本体を begin・commit・世代 bump を含まない `*_in_txn` へ切り出し、自動コミット側が同じ本体を呼ぶ（第 2 の実装を作らない）
 - 複数アクションの子: 共有 write txn（明示・暗黙 Tx）の許可リスト（`multi_action_child_in_txn`）は ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT に限り、`DROP EXPRESSION`・制約の追加・削除・型変更を含むと `0A000`（何も適用しない）。`RENAME TO`・`RENAME COLUMN` と他のアクションの混在は、自動コミットと共有 Tx の両方で、構文検証（`into_validated_alter_table`）が `42601` で拒否する。制約の追加・削除・型変更との混在は、自動コミットも `0A000`。自動コミットは `DROP EXPRESSION` を複数アクションの子として受理する（本体は `apply_alter_action_in_txn`）。実行して確認し、`multi_action_alter_with_unsupported_members_is_rejected_by_kind`・`multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit` で固定
 - 既存行の走査・書き換えのループは `interrupt::check_reason` で Tx の期限・切断を検査し、超えたら fail-closed で失敗させる
-- `RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` の後は同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3533）。許可するのは、トランザクション制御（`COMMIT`・`ROLLBACK`・`SAVEPOINT` 系）・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL（`check_post_ddl_statement`）
+- `RENAME TO`・`RENAME COLUMN` の後は同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3693。`DROP CONSTRAINT` は #3740 で受理へ変更）。許可するのは、トランザクション制御（`COMMIT`・`ROLLBACK`・`SAVEPOINT` 系）・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL（`check_post_ddl_statement`）
 - 中断確認: 改名・型変更・制約 DDL の件数に比例するループ（カタログ・台帳・ジョブ・ビュー依存・FK・索引・ポリシー・トリガ・ACL・所有者・SEQUENCE の走査と書き戻し）は、間引き付きの確認（`check_reason_at`。期限と切断の両方を見る）を持つ。段の境目と最終確認は間引きなしの即時確認（`check_now_at`。期限と切断の両方）で、最終確認は中断できる処理の最後に置く。文の原子性と中断の原則: 中断できる処理（redb への書き込み・走査・表世代の更新）と、取り消せない処理（commit_log のフレームへの DDL 印の追加。上限超過の印を含む）を分ける。取り消せない処理は、中断できる処理と最終の即時確認がすべて終わった後に 1 回で一括適用し、適用中は中断しない。中断した文はフレームを一切変えない（中断の後に `rollback_ddl_to` で戻す設計は採らない）。経路ごとの順序: (1) 共有 write txn の制約の追加・削除・列追加などは、本体の後に合流点 `alter_table_in_shared_txn` が、表世代の更新、最終確認 `ddl_final`、対象表の DDL 印の順で行う（自動コミットは `confirm_ddl_then_note` が同じ順）。(2) 表改名・列改名・型変更・SET SCHEMA の共有本体（`rename_table_key_in_txn`・`alter_table_rename_column_in_txn`・`alter_column_type_in_txn`）は、最終確認も DDL 印の記録も持たず、DDL 印の候補（表名の一覧）を返すだけにした。最終確認 `ddl_final` と一括適用（`confirm_ddl_records_then_note` → `apply_ddl_records`）は、入口ごとに最後の書き込みの後で 1 回だけ置く。入口は、列改名・型変更が `finish_alter_with_notes`（対象表の世代更新、最終確認、一括適用。自動コミットの入口と共有 Tx の合流点 `alter_table_in_shared_txn_with_notes` が呼ぶ）、表改名が `alter_table_rename`（自動コミット）・`alter_table_rename_in_txn`（共有 Tx）、SET SCHEMA が `alter_table_set_schema_in_txn`（自動コミット専用。Tx 内は `0A000`）。共有本体の中に最終確認を置かない理由は、本体の呼び出し元が本体の後にも書き込みを続け得るため（SET SCHEMA は表改名の本体の後に、索引宣言・GIN の物理テーブル・所有 SEQUENCE・`DEFAULT nextval` の参照名を付け替える）。段の境目の確認は中断するだけで DDL 印を足さないため本体に残す。依存の数・カタログ全体に比例するループ（FK の参照元・SET SCHEMA の索引宣言と所有 SEQUENCE と他表の DEFAULT・台帳とジョブの書き戻しを含む）は、収集側だけでなく後続の反復・書き戻しの側にも確認点を持つ。表の列数・制約数・索引の列数で抑えられるループと、定数のバッチで抑えられるループだけが、確認点を持たない。最終確認の後に残るのは DDL 印の一括適用だけで、適用中は中断しない。`DROP COLUMN` と `DROP SEQUENCE` は Issue #3647 で同じ構造にそろえた（次の項目）。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`（`install_fire_at_nth_check` が、間引き付きと即時の確認の両方を通過回数に数えて、確認点を 1 つずつ発火させる）
 - 中断確認（DROP COLUMN・DROP SEQUENCE。Issue #3647）: 上の構造に `ALTER TABLE ... DROP COLUMN` と `DROP SEQUENCE` をそろえた（SQL-80・TABLE-19・TABLE-24 のポインタ）。依存・状態行・ACL・索引宣言の走査に間引き付きの確認点を置き、`DROP SEQUENCE` は最後の書き込み（ACL の削除）の後に `drop_sequence_final`（即時）を 1 回だけ置く。`DROP COLUMN` の最終確認は従来の `ddl_final`。共有本体は入口ごとの opt-in で、`DROP TABLE`・`DROP SCHEMA CASCADE`・matview の削除・`ALTER SEQUENCE RENAME` は、本体の途中で DDL 印を足す（または本体の後にも書き込みを続ける）ため中断しない版のまま使い、新しい確認点を通らない。`map_sequence_error` に `Interrupted` の腕を足し、自動コミットの SEQUENCE DDL の中断を `57014` にした（従来は `XX000` に落ちていた）。`remove_relation_revisions_in_txn` は `DROP TABLE` からしか呼ばれず、`DROP TABLE` がループの中で DDL 印を先に足すため対象にしていない。固定テスト: `crates/engine/src/catalog/drop_interrupt_tests.rs`
 - SQLSTATE は自動コミットと同じ写像（23505・23514・23503・22P02・42P07・42701・42704・42703）。テスト: `crates/engine/tests/sql_t40_up/sql3552_txn_alter_constraints.rs`。PostgreSQL 17 実機との突き合わせは本環境に実機が無く未実施（既知の PG の SQLSTATE との一致を根拠とした）
@@ -1771,7 +1771,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TABLE`（SERIAL・IDENTITY・所有 SEQUENCE の `evict` がある、または CASCADE で matview が消える） | `removed`（受け皿 #3533） |
 | `DROP INDEX` | `dropped` |
 | `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
-| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT` | `removed`（従来どおり。受け皿 #3533） |
+| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -2212,3 +2212,15 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
   - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
 - 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。
+
+## #3740 の実装記録
+
+`ALTER TABLE ... DROP CONSTRAINT` の後の参照を受理する（SQL-80 のポインタ。依存・`unsafe`・公開 API・CI 構成の変更なし）。
+
+- 方式: `execute_table_ddl_in_txn_inner` の `AlterTable` の腕で `removes_name` から `DropConstraint` を外した。`removed` も `dropped` も立てず、`ADD CONSTRAINT`・`ADD COLUMN` と同じ plain な DDL 済み Tx として扱う。制約の削除は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、RENAME を拒否する理由は当てはまらない。
+- `dropped` を選ばなかった理由: `dropped` は COPY とトリガつきの表への INSERT を `0A000` にし、入口ごとの受理を満たせない。
+- 実行・解析は write txn／重ね見（`alter_table_in_shared_txn` が表世代を進め、対象表は dirty になる）を読む。`ADD UNIQUE`・`ADD PRIMARY KEY` は `user_uniq` の実表を消して遅延再構築するため、外して足し直しても古い索引を有効と誤認しない（テストで固定）。
+- `DROP CONSTRAINT IF EXISTS`・`CASCADE`・`RESTRICT` は構文段で未対応（`42601`）。no-op の経路は無い。
+- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。
+- テスト: engine `sql3740_txn_after_drop_constraint`、既存 `sql3552` の拒否固定を RENAME のみへ更新。
+- 未実施: 計画の wire 層テスト・権限・ポリシー・トリガ・中断・世代キャッシュの個別テスト、PG17 実機照合（#3698）。

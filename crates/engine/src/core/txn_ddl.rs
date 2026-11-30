@@ -957,16 +957,16 @@ impl EngineCore {
                     // 全アクションが冪等な no-op（`ADD COLUMN IF NOT EXISTS` の既存列等）は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`・`DROP CONSTRAINT`）は、DROP の後と
+                // 名前が消える・入れ替わりうる形（`RENAME TO`・`RENAME COLUMN`）は、DROP の後と
                 // 同じく後続の非 DDL 文を拒否する。権限ゲート（表・列の ACL）・ビュー展開・`search_path` は確定済み
                 // カタログを名前で読むため、名前の入れ替えで古い ACL のまま別の表・列の行を読む fail-open を
-                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3533）。`ADD CONSTRAINT`・`ALTER COLUMN TYPE` は
-                // 名前を変えないため `ADD COLUMN` 等と同じく重ね見（`sql::txn_overlay`）で新しいスキーマを見る。
+                // 作らない（SQL-80・Issue #3552。結線の受け皿は #3693）。`ADD CONSTRAINT`・`DROP CONSTRAINT`・
+                // `ALTER COLUMN TYPE` は表・列・ビューの名前も ACL・ポリシー・トリガの対応先も変えないため、`ADD COLUMN`
+                // 等と同じく実行・解析とも write txn／重ね見（`sql::txn_overlay`）で新しいスキーマを見る（Issue #3740）。
                 let removes_name = matches!(
                     stmt,
                     crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
                         | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
-                        | crate::sql::allowlist::ValidatedAlterTable::DropConstraint(_)
                 );
                 txn.mark_ddl_done(removes_name, evict);
                 Ok(SqlOutcome::AlterTable(outcome))
