@@ -23,7 +23,7 @@ use engine::storage::{Storage, Visibility};
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
     (
@@ -32,12 +32,12 @@ fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     )
 }
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(crate) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
 
-fn ddl_session_for(tenant: &str) -> SessionState {
+pub(crate) fn ddl_session_for(tenant: &str) -> SessionState {
     let mut s = SessionState::default();
     s.allow_ddl();
     // 拡張クエリの Parse が名前を解決するテナントを束縛する（wire の接続と同じ）。
@@ -45,16 +45,16 @@ fn ddl_session_for(tenant: &str) -> SessionState {
     s
 }
 
-fn ddl_session() -> SessionState {
+pub(crate) fn ddl_session() -> SessionState {
     ddl_session_for("alice")
 }
 
-fn auto(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &str) {
+pub(crate) fn auto(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &str) {
     core.execute_sql_in_session(&ctx(tenant), session, sql)
         .unwrap_or_else(|e| panic!("{tenant}: {sql}: {e:?}"));
 }
 
-fn auto_rows(core: &EngineCore, tenant: &str, sql: &str) -> String {
+pub(crate) fn auto_rows(core: &EngineCore, tenant: &str, sql: &str) -> String {
     match core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), sql) {
         Ok(SqlOutcome::Query(r)) => format!("{:?}", r.rows),
         Ok(other) => panic!("{sql}: expected Query, got {other:?}"),
@@ -62,7 +62,7 @@ fn auto_rows(core: &EngineCore, tenant: &str, sql: &str) -> String {
     }
 }
 
-fn tx<'a>(
+pub(crate) fn tx<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -72,7 +72,7 @@ fn tx<'a>(
     core.execute_sql_in_txn(&ctx(tenant), session, txn, sql)
 }
 
-fn tx_ok<'a>(
+pub(crate) fn tx_ok<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -83,7 +83,7 @@ fn tx_ok<'a>(
 }
 
 /// Parse → Bind → Execute（拡張クエリ。wire と同じ順）。
-fn ext<'a>(
+pub(crate) fn ext<'a>(
     core: &'a EngineCore,
     tenant: &str,
     session: &mut SessionState,
@@ -98,14 +98,14 @@ fn ext<'a>(
     core.execute_prepared_in_txn(&ctx(tenant), session, txn, &refreshed, &parsed)
 }
 
-fn show(r: &Result<SqlOutcome, SqlSurfaceError>) -> String {
+pub(crate) fn show(r: &Result<SqlOutcome, SqlSurfaceError>) -> String {
     match r {
         Ok(o) => format!("{o:?}"),
         Err(e) => format!("{}: {e}", e.wire_code()),
     }
 }
 
-fn probe_rows<'a>(
+pub(crate) fn probe_rows<'a>(
     core: &'a EngineCore,
     session: &mut SessionState,
     txn: &mut SessionTransaction<'a>,
@@ -119,19 +119,19 @@ fn probe_rows<'a>(
 
 /// 文列の観測（文ごとの結果の表示・Tx 内の probe の行数と内容・ROLLBACK の後の確定済みの状態）。
 #[derive(Debug, PartialEq)]
-struct Observed {
-    stmts: Vec<String>,
-    probes: Vec<(usize, String)>,
-    after_rollback: Vec<String>,
+pub(crate) struct Observed {
+    pub(crate) stmts: Vec<String>,
+    pub(crate) probes: Vec<(usize, String)>,
+    pub(crate) after_rollback: Vec<String>,
 }
 
-const PROBES: [&str; 3] = [
+pub(crate) const PROBES: [&str; 3] = [
     "SELECT tg, op, o, n FROM audit ORDER BY tg, op, o, n",
     "SELECT id, v, w FROM s.t ORDER BY id",
     "SELECT id FROM s.chi ORDER BY id",
 ];
 
-const SETUP: [&str; 12] = [
+pub(crate) const SETUP: [&str; 12] = [
     "CREATE SCHEMA s",
     "CREATE TABLE audit (tg TEXT, op TEXT, o INTEGER, n INTEGER)",
     "CREATE TABLE s.t (id BIGINT PRIMARY KEY, v INTEGER, w INTEGER)",
@@ -146,13 +146,13 @@ const SETUP: [&str; 12] = [
     "CREATE FUNCTION recs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, NULL, NULL); RETURN NULL; END $$",
 ];
 
-const PUBLIC_DDL: [&str; 2] = [
+pub(crate) const PUBLIC_DDL: [&str; 2] = [
     "ALTER TABLE audit ADD COLUMN z INTEGER",
     "CREATE TABLE pubx (k INTEGER)",
 ];
 
 /// 世界を組んで文列を流す。`ddl_in_tx` が真なら DDL を Tx に積み、偽なら先に確定させてから Tx を開く。
-fn observe(
+pub(crate) fn observe(
     label: &str,
     ddl_in_tx: bool,
     extended: bool,
@@ -215,7 +215,7 @@ fn observe(
     }
 }
 
-fn trigger(name: &str, when: &str, target: &str, level: &str, func: &str) -> String {
+pub(crate) fn trigger(name: &str, when: &str, target: &str, level: &str, func: &str) -> String {
     format!("CREATE TRIGGER {name} {when} ON {target} FOR EACH {level} EXECUTE FUNCTION {func}()")
 }
 

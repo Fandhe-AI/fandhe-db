@@ -1816,38 +1816,81 @@ fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
 // tracked: #3533
 fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to() {
     use engine::interrupt::{InterruptReason, InterruptScope};
-    // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE)。
+    // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE,
+    // 文の対象に足す発火するトリガの DDL)。
     // `s.chi` のトリガは UPDATE・TRUNCATE だけなので、`s.tt`・`s.par` の UPDATE・DELETE は成功し、`TRUNCATE s.par CASCADE` は
-    // 子表 `s.chi` の TRUNCATE トリガで固定の `0A000` になる。
-    for (label, sql, path, expected) in [
-        ("update", "UPDATE s.tt SET n = 2 WHERE n = 1", false, None),
+    // 子表 `s.chi` の TRUNCATE トリガで固定の `0A000` になる。最後の 4 行は、対象の表（`s.tt`）や波及先（`s.chi`）が発火する
+    // 行トリガを持つ UPDATE・DELETE（Issue #3737）で、判定だけでなく本体の実行の途中でも 57014 になり復帰できる。
+    let none: &[&str] = &[];
+    let tt_u = &["CREATE TRIGGER g3 AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"][..];
+    let tt_d = &["CREATE TRIGGER g3 AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()"][..];
+    let chi_d =
+        &["CREATE TRIGGER g3 AFTER DELETE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()"][..];
+    for (label, sql, path, expected, extra_triggers) in [
+        (
+            "update",
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+            None,
+            none,
+        ),
         (
             "delete-fk-walk",
             "DELETE FROM s.par WHERE id = 1",
             false,
             None,
+            none,
         ),
         (
             "truncate-cascade",
             "TRUNCATE s.par CASCADE",
             false,
             Some("0A000"),
+            none,
         ),
         (
             "unqualified-search-path",
             "UPDATE tt SET n = 2 WHERE n = 1",
             true,
             None,
+            none,
+        ),
+        (
+            "update-fires-row-trigger",
+            "UPDATE s.tt SET n = 2 WHERE n = 1",
+            false,
+            None,
+            tt_u,
+        ),
+        (
+            "delete-fires-after-row-trigger",
+            "DELETE FROM s.tt WHERE n = 1",
+            false,
+            None,
+            tt_d,
+        ),
+        (
+            "delete-cascade-fires-child-row-trigger",
+            "DELETE FROM s.par WHERE id = 1",
+            false,
+            None,
+            chi_d,
+        ),
+        (
+            "unqualified-update-fires-row-trigger",
+            "UPDATE tt SET n = 2 WHERE n = 1",
+            true,
+            None,
+            tt_u,
         ),
     ] {
         let (core, _guard) = new_core(&format!("sql80-trg-cancel-{label}"));
-        trigger_world(
-            &core,
-            &[
-                "CREATE TRIGGER g1 AFTER UPDATE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()",
-                "CREATE TRIGGER g2 AFTER TRUNCATE ON s.chi FOR EACH STATEMENT EXECUTE FUNCTION trg()",
-            ],
-        );
+        let mut triggers = vec![
+            "CREATE TRIGGER g1 AFTER UPDATE ON s.chi FOR EACH ROW EXECUTE FUNCTION trg()",
+            "CREATE TRIGGER g2 AFTER TRUNCATE ON s.chi FOR EACH STATEMENT EXECUTE FUNCTION trg()",
+        ];
+        triggers.extend_from_slice(extra_triggers);
+        trigger_world(&core, &triggers);
         let mut session = ddl_session();
         if path {
             core.execute_sql_in_session(

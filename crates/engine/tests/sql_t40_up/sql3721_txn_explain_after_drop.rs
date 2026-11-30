@@ -666,7 +666,7 @@ fn explain_analyze_dml_after_drop_rolls_back_like_oracle() {
 /// 拒否の後も表の中身は変わらず、静的な `EXPLAIN` は受理される。
 // tracked: #3692
 #[test]
-fn explain_analyze_dml_on_trigger_table_after_drop_is_rejected_for_every_event() {
+fn explain_analyze_dml_on_trigger_table_after_drop_fires_for_update_delete_and_rejects_insert() {
     for (event, analyze, plain) in [
         (
             "UPDATE",
