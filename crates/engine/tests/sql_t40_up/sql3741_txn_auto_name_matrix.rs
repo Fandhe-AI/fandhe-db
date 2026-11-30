@@ -138,81 +138,6 @@ pub(super) fn auto_resp(core: &EngineCore, who: Who, sql: &str) -> Resp {
     summarize(core.execute_sql_in_session(&ctx(who.tenant), &mut session_of(who), sql))
 }
 
-/// 1 つの観測。新しい Tx（BEGIN → `pre` → `sql` →（成功時だけ）`follow` → ROLLBACK）の応答。
-/// `sess_pre` は BEGIN の前に同じセッションで自動コミット実行する（セッション内の関数の定義用）。
-/// `ext` が `Some(parse_before)` なら `sql` を拡張クエリの経路（Parse → Bind → Describe → Execute）で流す。
-/// `parse_before` が真なら `pre` の前に Parse する（DDL 前に Parse した文）。
-pub(super) struct Obs<'a> {
-    pub(super) who: Who,
-    pub(super) sess_pre: &'a [&'a str],
-    pub(super) pre: &'a [&'a str],
-    pub(super) sql: &'a str,
-    pub(super) follow: Option<&'a str>,
-    pub(super) ext: Option<bool>,
-}
-
-pub(super) fn obs<'a>(who: Who, pre: &'a [&'a str], sql: &'a str) -> Obs<'a> {
-    Obs {
-        who,
-        sess_pre: &[],
-        pre,
-        sql,
-        follow: None,
-        ext: None,
-    }
-}
-
-pub(super) fn run_obs(core: &EngineCore, o: &Obs<'_>) -> (Resp, Option<Resp>) {
-    let mut session = session_of(o.who);
-    for p in o.sess_pre {
-        core.execute_sql_in_session(&ctx(o.who.tenant), &mut session, p)
-            .unwrap_or_else(|e| panic!("{p}: {e:?}"));
-    }
-    let mut txn = core.new_session_transaction();
-    let c = ctx(o.who.tenant);
-    assert_eq!(
-        summarize(core.execute_sql_in_txn(&c, &mut session, &mut txn, "BEGIN")),
-        Resp::Done("Begin".to_string())
-    );
-    let parse = |session: &SessionState, txn: &SessionTransaction<'_>| {
-        core.parse_sql_prepared_with_declared_in_txn(session, txn, o.sql, &[])
-            .map(Arc::new)
-    };
-    let mut prepared = match o.ext {
-        Some(true) => Some(parse(&session, &txn)),
-        _ => None,
-    };
-    for p in o.pre {
-        let r = summarize(core.execute_sql_in_txn(&c, &mut session, &mut txn, p));
-        if let Resp::Err(..) = r {
-            let _ = core.execute_sql_in_txn(&c, &mut session, &mut txn, "ROLLBACK");
-            return (r, None);
-        }
-    }
-    if o.ext == Some(false) {
-        prepared = Some(parse(&session, &txn));
-    }
-    let first = match &prepared {
-        None => summarize(core.execute_sql_in_txn(&c, &mut session, &mut txn, o.sql)),
-        Some(Err(e)) => Resp::Err(e.wire_code(), e.client_message()),
-        Some(Ok(p)) => summarize((|| {
-            let refreshed = core.refresh_prepared_in_txn(&session, &txn, p)?;
-            let parsed: ParsedSql = core.bind_refreshed_in_txn(&session, &txn, &refreshed, &[])?;
-            core.describe_parsed_in_txn(&session, &txn, &parsed)?;
-            core.execute_prepared_in_txn(&c, &mut session, &mut txn, &refreshed, &parsed)
-        })()),
-    };
-    let second =
-        match (o.follow, &first) {
-            (Some(f), r) if !matches!(r, Resp::Err(..)) => Some(summarize(
-                core.execute_sql_in_txn(&c, &mut session, &mut txn, f),
-            )),
-            _ => None,
-        };
-    let _ = core.execute_sql_in_txn(&c, &mut session, &mut txn, "ROLLBACK");
-    (first, second)
-}
-
 pub(super) fn world(label: &str, setup: &[&str], auto: &[&str]) -> (EngineCore, CleanupGuard) {
     let (core, g) = new_core(label);
     for sql in ["CREATE ROLE own", "CREATE ROLE r", "CREATE ROLE r3"] {
@@ -322,6 +247,8 @@ const S_ID: &str = r#"R["[(1)]"] / R["[(1), (1)]"]"#;
 const S_INS: &str = r#"Insert / R["[(1), (1)]", "[(2), (2)]"]"#;
 const S_NEXTVAL: &str = r#"Insert / R["[(1), (1)]", "[(3), (2)]"]"#;
 const S_SETVAL: &str = r#"R["[(500)]"] / R["[(1), (1)]"]"#;
+/// DDL 済みの Tx の後続文の固定文言（名前・存在・件数を含まない）。他の #3741 のテストと共有する。
+pub(super) const STRICT_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 const DENIED: &str = "E42501:permission denied";
 const AFTER_DDL: &str = "E0A000:not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
@@ -464,7 +391,6 @@ fn principals_without_ddl_permission_stop_at_the_ddl_stage() {
         let (core, _g) = world("sql3741-ddlstage", SEQ_SETUP, &[]);
         let before = auto_resp(&core, OWN, "SELECT id, n FROM t ORDER BY id");
         let mut s = session_of(who);
-        let c = ctx("alice");
         let mut txn = core.new_session_transaction();
         assert_eq!(
             step(&core, &mut s, &mut txn, "BEGIN"),

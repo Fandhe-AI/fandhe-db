@@ -10,7 +10,9 @@ use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 
-use super::sql3741_txn_auto_name_matrix::{ctx, new_core, session_of, summarize, Resp, OPERATOR};
+use super::sql3741_txn_auto_name_matrix::{
+    ctx, new_core, session_of, summarize, Resp, OPERATOR, STRICT_MSG,
+};
 use crate::temp_db::CleanupGuard;
 
 pub(super) struct Sess<'a> {
@@ -164,7 +166,54 @@ pub(super) fn setup_as(core: &EngineCore, tenant: &'static str, sqls: &[&str]) {
 }
 
 pub(super) fn fixture(label: &str, crowd: bool) -> (EngineCore, CleanupGuard) {
-    let (core, g) = new_core(label);
+    fixture_with(label, crowd, false)
+}
+
+/// `legacy` が真なら、従来方式の表 `lg(v INTEGER)`（疑似列 `id`）へ、公開 API（`insert_typed_row`）で alice・bob・carol の
+/// Public・Private の行を同じ id 空間に入れる（alice: id 1 Public・2 Private、bob: 3 Private・4 Public、
+/// carol: 5 Private・6 Public。値は id × 10 の位取りで alice 10・20、bob 300・400、carol 500・600）。
+pub(super) fn fixture_with(label: &str, crowd: bool, legacy: bool) -> (EngineCore, CleanupGuard) {
+    let (core, g) = if legacy {
+        let path = crate::temp_db::unique_db_path(label);
+        let storage = engine::storage::Storage::open(&path).expect("open storage");
+        storage
+            .create_table(&engine::catalog::TableSchema::new(
+                "lg",
+                vec![engine::catalog::ColumnDef::new(
+                    "v",
+                    engine::catalog::ColumnType::Integer,
+                    true,
+                )],
+            ))
+            .expect("legacy table");
+        use engine::storage::Visibility::{Private, Public};
+        for (tenant, id, vis, v) in [
+            ("alice", 1u64, Public, 10),
+            ("alice", 2, Private, 20),
+            ("bob", 3, Private, 300),
+            ("bob", 4, Public, 400),
+            ("carol", 5, Private, 500),
+            ("carol", 6, Public, 600),
+        ] {
+            engine::tenant::insert_typed_row(
+                &storage,
+                "lg",
+                &ctx(tenant),
+                id,
+                vis,
+                &[engine::row_codec::Value::Integer(v)],
+                &engine::recovery::required_op_id::OperationId::parse(&format!("lg-{id}"))
+                    .expect("op id"),
+            )
+            .expect("insert legacy row");
+        }
+        (
+            EngineCore::from_storage(storage, Box::new(engine::kernel::CpuScalarProvider)),
+            CleanupGuard(path),
+        )
+    } else {
+        new_core(label)
+    };
     setup_as(
         &core,
         "alice",
@@ -190,8 +239,6 @@ pub(super) fn fixture(label: &str, crowd: bool) -> (EngineCore, CleanupGuard) {
     }
     (core, g)
 }
-
-const STRICT_MSG: &str = "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 fn strict() -> Resp {
     Resp::Err("0A000", STRICT_MSG.to_string())
@@ -312,72 +359,117 @@ fn retake_responses_do_not_depend_on_other_tenants() {
     }
 }
 
-/// 越境の書き込み: 取り直しを COMMIT した alice の UPDATE・DELETE は bob・carol の同じキーの行・SCHEMA の表に及ばず、
-/// 未コミットの DDL と新しい表は bob・carol の別セッションから見えない（COMMIT の後にだけ見える）。
+/// 同じ Tx が書いた観測の対象（同じテナントの別 alice・bob・carol の別セッション）。
+fn observers(core: &EngineCore, probe: &str) -> Vec<Resp> {
+    ["alice", "bob", "carol"]
+        .iter()
+        .map(|t| Sess::new(core, t).auto(probe))
+        .collect()
+}
+
+/// 越境の書き込みと可視性: 取り直しの DDL は未コミットの間、同じテナントの別セッション（別 alice）・bob・carol の
+/// どれからも見えず（旧い定義のまま）、COMMIT の後にだけ見える。COMMIT した alice の UPDATE・DELETE は bob・carol の
+/// 同じキーの行・SCHEMA の表に及ばない。ROLLBACK すると他のセッションからは何も変わらない。値は絶対値で固定する。
 #[test]
 fn retake_writes_and_visibility_stay_inside_the_tenant() {
-    for (name, ddl, new_obj_probe) in [
-        ("view-then-serial", VIEW_THEN_SERIAL, "SELECT n FROM x"),
-        ("dropcol-addcol", DROPCOL_ADDCOL, "SELECT n FROM t"),
-    ] {
-        let (core, _g) = fixture("t3741-W", true);
-        let others = |core: &EngineCore, probe: &str| -> Vec<Resp> {
-            ["bob", "carol"]
-                .iter()
-                .map(|t| Sess::new(core, t).auto(probe))
-                .collect()
-        };
-        let mut a = Sess::new(&core, "alice");
-        a.q("BEGIN");
-        for d in ddl {
-            assert!(matches!(a.q(d), Resp::Done(_)), "{name}: {d}");
-        }
-        // 未コミット: 他テナントの別セッションには旧い定義のまま（view-then-serial は旧ビューが読め、新しい表は無い）。
-        if name == "view-then-serial" {
-            assert_eq!(
-                others(&core, "SELECT id FROM x_n_seq"),
-                vec![ids(&[10, 11]); 2],
-                "{name} uncommitted"
-            );
-            assert_eq!(
-                others(&core, new_obj_probe),
-                vec![Resp::Err("42P01", "undefined table: x".into()); 2],
-                "{name} uncommitted"
-            );
-        }
-        let body = "UPDATE u SET body = 'z'";
-        if name == "dropcol-addcol" {
-            assert_eq!(a.q(body), Resp::Affected(2), "{name}");
-            assert_eq!(
-                a.q("DELETE FROM u WHERE id = 11"),
-                Resp::Affected(1),
-                "{name}"
-            );
-            assert_eq!(a.q("COMMIT"), Resp::Done("Commit".into()));
-            assert_eq!(
-                a.auto("SELECT id, body FROM u ORDER BY id"),
-                id_text(&[(10, "z")]),
-                "{name}"
-            );
-        } else {
-            assert_eq!(a.q(body), strict(), "{name}");
-            assert_eq!(a.q("ROLLBACK"), Resp::Done("Rollback".into()));
-        }
-        // bob・carol の行・SCHEMA の表は変わらない。
-        for tenant in ["bob", "carol"] {
-            let mut o = Sess::new(&core, tenant);
-            assert_eq!(
-                o.auto("SELECT id, body FROM u ORDER BY id"),
-                id_text(&[(10, "pub-secret"), (11, "priv-secret")]),
-                "{name} {tenant}"
-            );
-            let schema = if tenant == "bob" { "hidden" } else { "vault" };
-            assert_eq!(
-                o.auto(&format!("SELECT id, body FROM {schema}.u")),
-                id_text(&[(10, "secret")]),
-                "{name} {tenant}"
-            );
-        }
+    let undefined = |n: &str| Resp::Err("42P01", format!("undefined table: {n}"));
+    let no_column = Resp::Err("42703", "column does not exist: extra".into());
+    let none = Resp::Rows("[]".into());
+    // --- `DROP VIEW` → SERIAL の表: 未コミットは旧ビューのまま、ROLLBACK は何も変えず、COMMIT で新しい表だけが見える。
+    let (core, _g) = fixture("t3741-W", true);
+    let mut a = Sess::new(&core, "alice");
+    a.q("BEGIN");
+    for d in VIEW_THEN_SERIAL {
+        assert!(matches!(a.q(d), Resp::Done(_)), "{d}");
+    }
+    assert_eq!(
+        observers(&core, "SELECT id FROM x_n_seq"),
+        vec![ids(&[10, 11]); 3],
+        "uncommitted view"
+    );
+    assert_eq!(
+        observers(&core, "SELECT n FROM x"),
+        vec![undefined("x"); 3],
+        "uncommitted table"
+    );
+    assert_eq!(a.q("UPDATE u SET body = 'z'"), strict());
+    assert_eq!(a.q("ROLLBACK"), Resp::Done("Rollback".into()));
+    assert_eq!(
+        observers(&core, "SELECT id FROM x_n_seq"),
+        vec![ids(&[10, 11]); 3],
+        "after rollback"
+    );
+    assert_eq!(
+        observers(&core, "SELECT n FROM x"),
+        vec![undefined("x"); 3],
+        "after rollback"
+    );
+    let (core, _g) = fixture("t3741-W2", true);
+    let mut a = Sess::new(&core, "alice");
+    a.q("BEGIN");
+    for d in VIEW_THEN_SERIAL {
+        a.q(d);
+    }
+    assert_eq!(a.q("COMMIT"), Resp::Done("Commit".into()));
+    assert_eq!(
+        observers(&core, "SELECT id FROM x_n_seq"),
+        vec![undefined("x_n_seq"); 3],
+        "after commit"
+    );
+    assert_eq!(
+        observers(&core, "SELECT n FROM x"),
+        vec![none.clone(); 3],
+        "after commit"
+    );
+    // --- `DROP COLUMN` → `ADD COLUMN` の SERIAL（と、後続の列追加で旧い定義と区別する）: 未コミットは旧い定義。
+    let (core, _g) = fixture("t3741-W3", true);
+    let mut a = Sess::new(&core, "alice");
+    a.q("BEGIN");
+    for d in DROPCOL_ADDCOL
+        .iter()
+        .chain(&["ALTER TABLE t ADD COLUMN extra INT"])
+    {
+        assert!(matches!(a.q(d), Resp::Done(_)), "{d}");
+    }
+    assert_eq!(
+        observers(&core, "SELECT extra FROM t"),
+        vec![no_column.clone(); 3],
+        "uncommitted column"
+    );
+    assert_eq!(
+        observers(&core, "SELECT id, n FROM t ORDER BY id"),
+        vec![pairs(&[(1, 1)]), none.clone(), none.clone()]
+    );
+    assert_eq!(a.q("UPDATE u SET body = 'z'"), Resp::Affected(2));
+    assert_eq!(a.q("DELETE FROM u WHERE id = 11"), Resp::Affected(1));
+    assert_eq!(a.q("COMMIT"), Resp::Done("Commit".into()));
+    assert_eq!(
+        observers(&core, "SELECT extra FROM t"),
+        vec![
+            Resp::Rows(r#"["[Null]"]"#.into()),
+            none.clone(),
+            none.clone()
+        ],
+        "after commit"
+    );
+    assert_eq!(
+        a.auto("SELECT id, body FROM u ORDER BY id"),
+        id_text(&[(10, "z")])
+    );
+    // bob・carol の行・SCHEMA の表は変わらない。
+    for tenant in ["bob", "carol"] {
+        let mut o = Sess::new(&core, tenant);
+        assert_eq!(
+            o.auto("SELECT id, body FROM u ORDER BY id"),
+            id_text(&[(10, "pub-secret"), (11, "priv-secret")]),
+            "{tenant}"
+        );
+        let schema = if tenant == "bob" { "hidden" } else { "vault" };
+        assert_eq!(
+            o.auto(&format!("SELECT id, body FROM {schema}.u")),
+            id_text(&[(10, "secret")]),
+            "{tenant}"
+        );
     }
 }
 
@@ -760,5 +852,93 @@ fn drop_side_by_retake_side_table() {
                 "{label} DDL-only commit"
             );
         }
+    }
+}
+
+/// 越境の行（Public・Private）: 従来方式の表 `lg` に alice・bob・carol の Public・Private の行が同じ id 空間に在るとき、
+/// 取り直しを積んだ alice の読み取りは自分の行と他テナントの Public 行（RLS-10 の読み取り規則）だけで、bob・carol の Private 行は
+/// 読めない。書き込みは自分の行だけに及び、他テナントの Public・Private の行は書き換わらず消えない（id の指定を含む）。厳格側（`DROP VIEW` → SERIAL）は固定文言の `0A000`、受理される形（`DROP COLUMN` → `ADD COLUMN`）は
+/// 基準世界と同じ。COMMIT した後も bob・carol の行は変わらない。
+#[test]
+// tracked: #3693
+fn retake_does_not_touch_other_tenants_public_and_private_rows() {
+    let probes = [
+        "SELECT id, v FROM lg ORDER BY id",
+        "SELECT v FROM lg WHERE id = 3",
+        "UPDATE lg SET v = 0 WHERE id = 4",
+        "UPDATE lg SET v = 99",
+        "DELETE FROM lg WHERE id = 6",
+        "DELETE FROM lg",
+    ];
+    // 疑似列 `id` の型は `Integer`、`v` は `SignedInteger`。
+    let own = |v: &[(i64, i64)]| {
+        Resp::Rows(format!(
+            "{:?}",
+            v.iter()
+                .map(|(a, b)| format!("[Integer({a}), SignedInteger({b})]"))
+                .collect::<Vec<_>>()
+        ))
+    };
+    let base_expect = [
+        own(&[(1, 10), (2, 20), (4, 400), (6, 600)]),
+        ids(&[]),
+        Resp::Affected(0),
+        Resp::Affected(2),
+        Resp::Affected(0),
+        Resp::Affected(2),
+    ];
+    for (name, ddl, tx_expect) in [
+        ("view-then-serial", VIEW_THEN_SERIAL, vec![strict(); 6]),
+        ("dropcol-addcol", DROPCOL_ADDCOL, base_expect.to_vec()),
+    ] {
+        let (core, _g) = fixture_with("t3741-LG0", true, true);
+        let mut a = Sess::new(&core, "alice");
+        for d in ddl {
+            assert!(matches!(a.auto(d), Resp::Done(_)), "{name}: {d}");
+        }
+        a.q("BEGIN");
+        assert_eq!(a.each(&probes), base_expect, "{name} base");
+        let (core2, _g2) = fixture_with("t3741-LG1", true, true);
+        let mut b = Sess::new(&core2, "alice");
+        b.q("BEGIN");
+        for d in ddl {
+            assert!(matches!(b.q(d), Resp::Done(_)), "{name}: {d}");
+        }
+        assert_eq!(b.each(&probes), tx_expect, "{name} tx");
+        // 書き込みを COMMIT しても bob・carol の行は変わらない（受理される形のみ書ける）。
+        if name == "dropcol-addcol" {
+            assert_eq!(b.q("UPDATE lg SET v = 99"), Resp::Affected(2));
+            assert_eq!(b.q("DELETE FROM lg WHERE id = 1"), Resp::Affected(1));
+            assert_eq!(b.q("COMMIT"), Resp::Done("Commit".into()));
+            assert_eq!(
+                b.auto("SELECT id, v FROM lg ORDER BY id"),
+                own(&[(2, 99), (4, 400), (6, 600)])
+            );
+        } else {
+            assert_eq!(b.q("ROLLBACK"), Resp::Done("Rollback".into()));
+        }
+        // bob・carol の自分の行は変わらず、alice の Private 行（id 2）は見えない。alice の Public 行（id 1）は、
+        // 受理される形で alice が消した後は見えず、そうでなければ他テナントの Public 行として見える。
+        let (bob, carol) = if name == "dropcol-addcol" {
+            (
+                own(&[(3, 300), (4, 400), (6, 600)]),
+                own(&[(4, 400), (5, 500), (6, 600)]),
+            )
+        } else {
+            (
+                own(&[(1, 10), (3, 300), (4, 400), (6, 600)]),
+                own(&[(1, 10), (4, 400), (5, 500), (6, 600)]),
+            )
+        };
+        assert_eq!(
+            Sess::new(&core2, "bob").auto("SELECT id, v FROM lg ORDER BY id"),
+            bob,
+            "{name} bob"
+        );
+        assert_eq!(
+            Sess::new(&core2, "carol").auto("SELECT id, v FROM lg ORDER BY id"),
+            carol,
+            "{name} carol"
+        );
     }
 }

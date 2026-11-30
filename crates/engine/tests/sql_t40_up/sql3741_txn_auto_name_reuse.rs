@@ -15,6 +15,7 @@ use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use super::sql3741_txn_auto_name_matrix::STRICT_MSG;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -46,7 +47,10 @@ fn setup(core: &EngineCore, tenant: &str, sql: &str) {
 /// 応答の要約。成功は件数、失敗は `wire_code` と `client_message`（文言まで比較する）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Resp {
+    /// 件数（SELECT の行数・UPDATE・DELETE の影響行数）。
     Ok(u64),
+    /// 上以外の成功（コマンドの結果の Debug 表記。DDL・INSERT・TRUNCATE のタグ）。
+    Done(String),
     Err(&'static str, String),
 }
 
@@ -58,7 +62,7 @@ fn summarize(r: Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>) -> 
         Ok(SqlOutcome::Update(u)) => Resp::Ok(u.rows_affected),
         Ok(SqlOutcome::Delete(d)) => Resp::Ok(d.rows_affected),
         Ok(SqlOutcome::Returning(r)) => Resp::Ok(r.rows_affected),
-        Ok(_) => Resp::Ok(0),
+        Ok(o) => Resp::Done(format!("{o:?}")),
         Err(e) => Resp::Err(e.wire_code(), e.client_message()),
     }
 }
@@ -78,7 +82,7 @@ fn auto(core: &EngineCore, tenant: &str, sql: &str) -> Resp {
 }
 
 fn is_ok(r: &Resp) -> bool {
-    matches!(r, Resp::Ok(_))
+    matches!(r, Resp::Ok(_) | Resp::Done(_))
 }
 
 fn seed(core: &EngineCore) {
@@ -162,30 +166,10 @@ fn after(
     (rs, f)
 }
 
-/// 拒否の固定文言（名前・件数を含まない）。
-fn strict_msg() -> String {
-    match after(
-        "msg",
-        "view",
-        "x_n_seq",
-        &[],
-        &["CREATE TABLE x (n SERIAL PRIMARY KEY, body TEXT)"],
-        "SELECT id FROM u",
-    )
-    .1
-    {
-        Resp::Err(c, m) => {
-            assert_eq!(c, STRICT);
-            m
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
 #[test]
 // tracked: #3693
 fn create_table_serial_reusing_a_dropped_name_is_strict() {
-    let msg = strict_msg();
+    let msg = STRICT_MSG.to_string();
     assert!(!msg.contains("x_n_seq"), "{msg}");
     for kind in ["view", "table", "index"] {
         for (cname, create) in [
@@ -218,7 +202,7 @@ fn create_table_serial_reusing_a_dropped_name_is_strict() {
 #[test]
 // tracked: #3693
 fn add_column_serial_reusing_a_dropped_name_is_strict() {
-    let msg = strict_msg();
+    let msg = STRICT_MSG.to_string();
     for kind in ["view", "table", "index"] {
         for add in [
             "ALTER TABLE x ADD COLUMN n SERIAL",
@@ -245,7 +229,7 @@ fn add_column_serial_reusing_a_dropped_name_is_strict() {
 #[test]
 // tracked: #3693
 fn add_column_serial_with_default_changed_in_same_statement_is_strict() {
-    let msg = strict_msg();
+    let msg = STRICT_MSG.to_string();
     for kind in ["view", "table", "index"] {
         for add in [
             "ALTER TABLE x ADD COLUMN n SERIAL, ALTER COLUMN n DROP DEFAULT",
@@ -265,59 +249,97 @@ fn add_column_serial_with_default_changed_in_same_statement_is_strict() {
     }
 }
 
+const DROP_VIEW_DONE: &str = "DropView(DropViewOutcome { skipped: false, cascaded: [] })";
+const CREATE_TABLE_DONE: &str = "CreateTable(CreateTableOutcome)";
+const ALTER_UNIQUE_DONE: &str = "AlterTable(AlterTableOutcome { table_name: \"x\", action: AddConstraint { constraint_name: \"x_body_key\" } })";
+const ALTER_ADD_COLUMN_DONE: &str =
+    "AlterTable(AlterTableOutcome { table_name: \"x\", action: AddColumn { column_name: \"n\" } })";
+const DROP_INDEX_DONE: &str = "DropIndex(DropIndexOutcome { skipped: false })";
+const CREATE_INDEX_DONE: &str = "CreateIndex(CreateIndexOutcome)";
+const INSERT_DONE: &str = "Insert(InsertOutcome { rows_affected: 1, incremental: None })";
+const TRUNCATE_DONE: &str = "Truncate(TruncateOutcome { cascaded: [] })";
+
+fn done(s: &str) -> Resp {
+    Resp::Done(s.to_string())
+}
+
+/// 受理のまま通る形の後続文の応答（`FOLLOW` の並びと同じ。最後の `SELECT id FROM x` は新しい表の形で変わる）。
+fn accepted_follow(x: Resp) -> Vec<Resp> {
+    vec![
+        Resp::Ok(2),
+        Resp::Ok(2),
+        done(INSERT_DONE),
+        Resp::Ok(1),
+        Resp::Ok(1),
+        done(TRUNCATE_DONE),
+        x,
+    ]
+}
+
 /// 名前が重ならない SERIAL・IDENTITY、UNIQUE・PRIMARY KEY の自動名が消した名前と一致する形、`dropped` でない
-/// Tx は受理のまま（拒否を広げない）。
+/// Tx は受理のまま（拒否を広げない）。DDL の応答・後続文の行数・タグ・新しい表の SELECT を絶対値で固定する。
 #[test]
 fn non_overlapping_or_non_relation_auto_names_stay_accepted() {
-    let cases: &[(&str, &str, &str, &[&str])] = &[
+    let no_id = Resp::Err("42703", "column does not exist: id".into());
+    // (消す名前, 取り直す DDL, 事前の DDL, DDL 側の期待, 新しい表への `SELECT id FROM x` の期待)
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], Vec<Resp>, Resp);
+    let cases: Vec<Case<'_>> = vec![
         // 名前が重ならない SERIAL・IDENTITY。
         (
-            "view",
             "other_view",
             "CREATE TABLE x (n SERIAL PRIMARY KEY)",
             &[],
+            vec![done(DROP_VIEW_DONE), done(CREATE_TABLE_DONE)],
+            no_id.clone(),
         ),
         (
-            "view",
             "other_view",
             "CREATE TABLE x (n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
             &[],
+            vec![done(DROP_VIEW_DONE), done(CREATE_TABLE_DONE)],
+            no_id,
         ),
         // UNIQUE・PRIMARY KEY の自動名は関係の名前空間に載らない。
         (
-            "view",
             "x_pkey",
             "CREATE TABLE x (id BIGINT PRIMARY KEY)",
             &[],
+            vec![done(DROP_VIEW_DONE), done(CREATE_TABLE_DONE)],
+            Resp::Ok(0),
         ),
-        ("view", "x_id_key", "CREATE TABLE x (id BIGINT UNIQUE)", &[]),
         (
-            "view",
+            "x_id_key",
+            "CREATE TABLE x (id BIGINT UNIQUE)",
+            &[],
+            vec![done(DROP_VIEW_DONE), done(CREATE_TABLE_DONE)],
+            Resp::Ok(0),
+        ),
+        (
             "x_body_key",
             "ALTER TABLE x ADD UNIQUE (body)",
             &["CREATE TABLE x (id BIGINT, body TEXT)"],
+            vec![done(DROP_VIEW_DONE), done(ALTER_UNIQUE_DONE)],
+            Resp::Ok(0),
         ),
         // 採番列を足さない ADD COLUMN。
         (
-            "view",
             "x_n_seq",
             "ALTER TABLE x ADD COLUMN n INT",
             &["CREATE TABLE x (id BIGINT PRIMARY KEY)"],
+            vec![done(DROP_VIEW_DONE), done(ALTER_ADD_COLUMN_DONE)],
+            Resp::Ok(0),
         ),
     ];
-    for (i, (kind, name, create, pre)) in cases.iter().enumerate() {
-        for f in FOLLOW {
-            let (rs, got) = after(&format!("acc-{i}"), kind, name, pre, &[create], f);
-            assert!(rs.iter().all(is_ok), "{create}: {rs:?}");
-            if *f == "SELECT id FROM x" {
-                continue;
-            }
-            assert!(is_ok(&got), "{create} / {f}: {got:?}");
+    for (i, (name, create, pre, ddl_expect, x_expect)) in cases.iter().enumerate() {
+        for (j, f) in FOLLOW.iter().enumerate() {
+            let (rs, got) = after(&format!("acc-{i}"), "view", name, pre, &[create], f);
+            assert_eq!(&rs, ddl_expect, "{create}");
+            assert_eq!(got, accepted_follow(x_expect.clone())[j], "{create} / {f}");
         }
     }
 }
 
-/// `DROP INDEX i` → `CREATE INDEX i` は常に受理。
+/// `DROP INDEX i` → `CREATE INDEX i` は常に受理（DDL の応答と、後続文の行数）。
 #[test]
 fn drop_index_then_create_index_with_same_name_is_accepted() {
     let (core, _g) = new_core("sql3741-idx");
@@ -326,12 +348,12 @@ fn drop_index_then_create_index_with_same_name_is_accepted() {
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     run(&core, &mut session, &mut txn, "BEGIN");
-    for sql in [
-        "DROP INDEX i",
-        "CREATE INDEX i ON t (body)",
-        "SELECT id FROM u",
+    for (sql, want) in [
+        ("DROP INDEX i", done(DROP_INDEX_DONE)),
+        ("CREATE INDEX i ON t (body)", done(CREATE_INDEX_DONE)),
+        ("SELECT id FROM u", Resp::Ok(2)),
     ] {
-        assert!(is_ok(&run(&core, &mut session, &mut txn, sql)), "{sql}");
+        assert_eq!(run(&core, &mut session, &mut txn, sql), want, "{sql}");
     }
     run(&core, &mut session, &mut txn, "ROLLBACK");
 }
@@ -346,12 +368,15 @@ fn live_view_with_candidate_name_is_not_a_reuse() {
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     run(&core, &mut session, &mut txn, "BEGIN");
-    for sql in [
-        "DROP VIEW gone",
-        "CREATE TABLE x (n SERIAL PRIMARY KEY)",
-        "SELECT id FROM u",
+    for (sql, want) in [
+        ("DROP VIEW gone", done(DROP_VIEW_DONE)),
+        (
+            "CREATE TABLE x (n SERIAL PRIMARY KEY)",
+            done(CREATE_TABLE_DONE),
+        ),
+        ("SELECT id FROM u", Resp::Ok(2)),
     ] {
-        assert!(is_ok(&run(&core, &mut session, &mut txn, sql)), "{sql}");
+        assert_eq!(run(&core, &mut session, &mut txn, sql), want, "{sql}");
     }
     run(&core, &mut session, &mut txn, "ROLLBACK");
 }
@@ -364,8 +389,14 @@ fn create_only_transaction_is_accepted() {
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     run(&core, &mut session, &mut txn, "BEGIN");
-    for sql in ["CREATE TABLE x (n SERIAL PRIMARY KEY)", "SELECT id FROM u"] {
-        assert!(is_ok(&run(&core, &mut session, &mut txn, sql)), "{sql}");
+    for (sql, want) in [
+        (
+            "CREATE TABLE x (n SERIAL PRIMARY KEY)",
+            done(CREATE_TABLE_DONE),
+        ),
+        ("SELECT id FROM u", Resp::Ok(2)),
+    ] {
+        assert_eq!(run(&core, &mut session, &mut txn, sql), want, "{sql}");
     }
     run(&core, &mut session, &mut txn, "ROLLBACK");
 }
@@ -467,9 +498,10 @@ fn rollback_keeps_old_view_and_commit_matches_autocommit_world() {
     )));
     // 未コミットの変更は別セッション・他テナントから見えない。
     for tenant in ["alice", "bob", "carol"] {
-        assert!(
-            is_ok(&auto(&core, tenant, "SELECT id FROM x_n_seq")),
-            "{tenant}"
+        assert_eq!(
+            auto(&core, tenant, "SELECT id FROM x_n_seq"),
+            Resp::Ok(2),
+            "{tenant} uncommitted"
         );
     }
     run(&core, &mut session, &mut txn, "ROLLBACK");
@@ -483,27 +515,38 @@ fn rollback_keeps_old_view_and_commit_matches_autocommit_world() {
     // COMMIT。基準は同じ DDL を自動コミットで確定した世界。
     let mut txn = core.new_session_transaction();
     run(&core, &mut session, &mut txn, "BEGIN");
-    for sql in ["DROP VIEW x_n_seq", "CREATE TABLE x (n SERIAL PRIMARY KEY)"] {
-        assert!(is_ok(&run(&core, &mut session, &mut txn, sql)), "{sql}");
+    for (sql, want) in [
+        ("DROP VIEW x_n_seq", done(DROP_VIEW_DONE)),
+        (
+            "CREATE TABLE x (n SERIAL PRIMARY KEY)",
+            done(CREATE_TABLE_DONE),
+        ),
+    ] {
+        assert_eq!(run(&core, &mut session, &mut txn, sql), want, "{sql}");
     }
-    assert!(is_ok(&run(&core, &mut session, &mut txn, "COMMIT")));
+    assert_eq!(run(&core, &mut session, &mut txn, "COMMIT"), done("Commit"));
     let (base, _g2) = new_core("sql3741-commit-base");
     seed(&base);
     make_victim(&base, "view", "x_n_seq");
     setup(&base, "alice", "DROP VIEW x_n_seq");
     setup(&base, "alice", "CREATE TABLE x (n SERIAL PRIMARY KEY)");
     for tenant in ["alice", "bob", "carol"] {
-        for q in [
-            "SELECT id FROM x_n_seq",
-            "SELECT n FROM x",
-            "SELECT id FROM u",
-            "INSERT INTO x (n) VALUES (1) USING OPERATION_ID 'op-x-1'",
+        // COMMIT の後の応答は基準世界と同じで、値は絶対値でも固定する（旧ビューは消え、新しい表は空）。
+        for (q, want) in [
+            (
+                "SELECT id FROM x_n_seq",
+                Resp::Err("42P01", "undefined table: x_n_seq".into()),
+            ),
+            ("SELECT n FROM x", Resp::Ok(0)),
+            ("SELECT id FROM u", Resp::Ok(2)),
+            (
+                "INSERT INTO x (n) VALUES (1) USING OPERATION_ID 'op-x-1'",
+                done(INSERT_DONE),
+            ),
         ] {
-            assert_eq!(
-                auto(&core, tenant, q),
-                auto(&base, tenant, q),
-                "{tenant}: {q}"
-            );
+            let got = auto(&core, tenant, q);
+            assert_eq!(got, auto(&base, tenant, q), "{tenant}: {q}");
+            assert_eq!(got, want, "{tenant}: {q}");
         }
     }
 }
@@ -512,7 +555,7 @@ fn rollback_keeps_old_view_and_commit_matches_autocommit_world() {
 #[test]
 // tracked: #3693
 fn other_tenant_objects_do_not_change_the_verdict() {
-    let msg = strict_msg();
+    let msg = STRICT_MSG.to_string();
     for hidden in [false, true] {
         let (core, _g) = new_core(&format!("sql3741-tenant-{hidden}"));
         seed(&core);
