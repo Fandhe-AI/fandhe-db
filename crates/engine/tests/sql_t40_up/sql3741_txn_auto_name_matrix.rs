@@ -262,14 +262,60 @@ fn short(r: &(Resp, Option<Resp>)) -> String {
     }
 }
 
-/// 1 セル。`in_tx` が真なら DDL を Tx に積み、偽なら自動コミットで先に確定した世界（基準）。
+fn step<'e>(
+    core: &'e EngineCore,
+    s: &mut SessionState,
+    txn: &mut SessionTransaction<'e>,
+    sql: &str,
+) -> Resp {
+    summarize(core.execute_sql_in_txn(&ctx("alice"), s, txn, sql))
+}
+
+/// 1 セル。`in_tx` が真なら DDL を Tx に積み、偽なら自動コミットで先に確定した世界（基準）。DDL は常に DDL 権限を持つ
+/// 束縛ロール（`OWN`）のセッションで流し、後続文だけを `who` のセッションで同じ Tx（`SessionTransaction` はセッションと
+/// 独立）に流す。`who` が DDL 権限を持たない主体でも、DDL 段の拒否ではなく DDL 済みの Tx の後続文の応答を観測できる。
+/// 拡張クエリ（`ext` が `Some`）は `who` のセッションで Parse → refresh → Bind → Describe → Execute する。
 fn cell(who: Who, ext: Option<bool>, in_tx: bool, q: &str) -> String {
     let (core, _g) = world("sql3741-cell", SEQ_SETUP, if in_tx { &[] } else { RETAKE });
-    let pre: &[&str] = if in_tx { RETAKE } else { &[] };
-    let mut o = obs(who, pre, q);
-    o.follow = Some("SELECT id, n FROM t ORDER BY id");
-    o.ext = ext;
-    short(&run_obs(&core, &o))
+    let c = ctx("alice");
+    let mut ddl_session = session_of(OWN);
+    let mut session = session_of(who);
+    let mut txn = core.new_session_transaction();
+    assert_eq!(
+        step(&core, &mut ddl_session, &mut txn, "BEGIN"),
+        Resp::Done("Begin".into())
+    );
+    if in_tx {
+        for d in RETAKE {
+            let r = step(&core, &mut ddl_session, &mut txn, d);
+            assert!(matches!(r, Resp::Done(_)), "DDL stage: {d}: {r:?}");
+        }
+    }
+    let first = if ext.is_some() {
+        summarize((|| {
+            let p = core
+                .parse_sql_prepared_with_declared_in_txn(&session, &txn, q, &[])
+                .map(Arc::new)?;
+            let refreshed = core.refresh_prepared_in_txn(&session, &txn, &p)?;
+            let parsed: ParsedSql = core.bind_refreshed_in_txn(&session, &txn, &refreshed, &[])?;
+            core.describe_parsed_in_txn(&session, &txn, &parsed)?;
+            core.execute_prepared_in_txn(&c, &mut session, &mut txn, &refreshed, &parsed)
+        })())
+    } else {
+        step(&core, &mut session, &mut txn, q)
+    };
+    let follow = if matches!(first, Resp::Err(..)) {
+        None
+    } else {
+        Some(step(
+            &core,
+            &mut ddl_session,
+            &mut txn,
+            "SELECT id, n FROM t ORDER BY id",
+        ))
+    };
+    let _ = step(&core, &mut ddl_session, &mut txn, "ROLLBACK");
+    short(&(first, follow))
 }
 
 const S_ID: &str = r#"R["[(1)]"] / R["[(1), (1)]"]"#;
@@ -280,19 +326,19 @@ const DENIED: &str = "E42501:permission denied";
 const AFTER_DDL: &str = "E0A000:not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
 /// `DROP COLUMN n` → `ADD COLUMN n SERIAL`（同名の `t_n_seq` を取り直す）の後の 4 文の応答の絶対値。
-/// 返すのは（基準世界 = 同じ DDL を自動コミットで先に確定、DDL を積んだ Tx）の各 4 文。基準で通る文を Tx が拒否する
-/// のは fail-closed 側の差（Tx は取り直した表・SEQUENCE への古い ACL・値を引かない）。Tx が基準より広く通る文は無い。
+/// 返すのは（基準世界 = 同じ DDL を自動コミットで先に確定、DDL を積んだ Tx）の各 4 文。DDL は常に `OWN` が積み、
+/// 後続文を `kind` の主体が同じ Tx で流す（`cell`）。簡易クエリは全主体で基準と一致し、旧い `GRANT USAGE` は取り直した
+/// SEQUENCE に効かない（`nextval`・`setval` は基準でも `42501`）。束縛ロールの拡張クエリは DDL 済みの Tx で固定文言の
+/// `0A000`（#3551。厳格側）。Tx が基準より広く通る文は無い。
 fn expected(kind: Kind, ext: bool) -> ([&'static str; 4], [&'static str; 4]) {
     let full = [S_ID, S_INS, S_NEXTVAL, S_SETVAL];
+    let acl = [S_ID, S_INS, DENIED, DENIED];
     match (kind, ext) {
-        (Kind::Operator | Kind::BoundDdl, false) => (full, full),
-        // 束縛ロールの拡張クエリは DDL 済みの Tx で固定文言の 0A000（#3551）。
-        (Kind::BoundDdl, true) => (full, [AFTER_DDL; 4]),
-        (Kind::Operator, true) => (full, full),
-        // 初期ロールの全権限は基準では所有者相当。Tx では取り直した表の ACL を確定済みカタログから引かず拒否。
-        (Kind::Bootstrap, _) => (full, [DENIED; 4]),
-        // ACL の対象: 旧 GRANT USAGE は取り直した SEQUENCE に効かない（基準でも 42501）。表の ACL は Tx では引かず拒否。
-        (Kind::AclSubject, _) => ([S_ID, S_INS, DENIED, DENIED], [DENIED; 4]),
+        (Kind::Operator, _) => (full, full),
+        (Kind::BoundDdl | Kind::Bootstrap, false) => (full, full),
+        (Kind::BoundDdl | Kind::Bootstrap, true) => (full, [AFTER_DDL; 4]),
+        (Kind::AclSubject, false) => (acl, acl),
+        (Kind::AclSubject, true) => (acl, [AFTER_DDL; 4]),
     }
 }
 
@@ -405,5 +451,53 @@ fn committed_retake_matches_the_autocommit_world_for_every_principal() {
         let want = rows(r#"["[SignedInteger(1), SignedInteger(1)]"]"#);
         assert_eq!(committed(form, true, OWN, "SELECT id, n FROM t"), want);
         assert_eq!(committed(form, false, OWN, "SELECT id, n FROM t"), want);
+    }
+}
+
+/// 実接続の形: DDL 権限を持たない主体（初期ロール・ACL の対象）が自分のセッションで取り直しの DDL を積もうとすると、
+/// DDL の段で固定文言の `42501`（Tx は `Failed`）になり、DDL 済みの Tx には到達しない（正しい拒否）。後続文は `25P02`、
+/// ROLLBACK の後は何も残らず、自動コミットでも同じ `42501`。上の表（`cell`）は DDL を `OWN` が積んだ同じ Tx に対する
+/// 後続文の判定を固定するもので、実接続ではこの主体は DDL 済みの Tx に入れない。
+#[test]
+fn principals_without_ddl_permission_stop_at_the_ddl_stage() {
+    for who in [BOOT, ACL, ACL3] {
+        let (core, _g) = world("sql3741-ddlstage", SEQ_SETUP, &[]);
+        let before = auto_resp(&core, OWN, "SELECT id, n FROM t ORDER BY id");
+        let mut s = session_of(who);
+        let c = ctx("alice");
+        let mut txn = core.new_session_transaction();
+        assert_eq!(
+            step(&core, &mut s, &mut txn, "BEGIN"),
+            Resp::Done("Begin".into())
+        );
+        let denied = Resp::Err("42501", "permission denied".into());
+        assert_eq!(
+            step(&core, &mut s, &mut txn, RETAKE[0]),
+            denied,
+            "{:?}",
+            who.kind
+        );
+        assert_eq!(
+            step(&core, &mut s, &mut txn, "SELECT id FROM t"),
+            Resp::Err(
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block"
+                    .into()
+            )
+        );
+        assert_eq!(
+            step(&core, &mut s, &mut txn, "ROLLBACK"),
+            Resp::Done("Rollback".into())
+        );
+        assert_eq!(
+            auto_resp(&core, who, RETAKE[0]),
+            denied,
+            "{:?} autocommit",
+            who.kind
+        );
+        assert_eq!(
+            auto_resp(&core, OWN, "SELECT id, n FROM t ORDER BY id"),
+            before
+        );
     }
 }

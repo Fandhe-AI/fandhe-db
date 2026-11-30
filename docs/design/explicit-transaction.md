@@ -2246,15 +2246,17 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 #### 束縛ロールの実測（`DROP COLUMN n` → `ADD COLUMN n SERIAL` の後。消す前に `GRANT USAGE ON SEQUENCE t_n_seq TO r`・採番値 100）
 
-基準は同じ DDL を自動コミットで先に確定した世界。`sql3741_txn_auto_name_matrix.rs` が絶対値で固定する。
+基準は同じ DDL を自動コミットで先に確定した世界。DDL は常に DDL 権限を持つ `OWN` が同じ Tx に積み、後続文だけを各主体のセッションで同じ Tx に流して比べる（`sql3741_txn_auto_name_matrix.rs`・絶対値で固定）。
 
 | 主体 | 簡易（基準 / Tx） | 拡張（基準 / Tx） |
 | ---- | ----------------- | ----------------- |
 | 未束縛の運用者 | 受理 / 受理（一致） | 受理 / 受理（一致） |
 | 運用者権限つきの束縛ロール | 受理 / 受理（一致） | 受理 / `0A000`（#3551。厳格側） |
-| 初期ロールの全権限 | 受理 / `42501` | 受理 / `42501` |
-| ACL の対象（旧 GRANT あり・なし） | 表は受理・`nextval`/`setval` は `42501` / 全文 `42501` | 同左 |
+| 初期ロールの全権限 | 受理 / 受理（一致） | 受理 / `0A000`（厳格側） |
+| ACL の対象（旧 GRANT あり・なし） | 表は受理・`nextval`/`setval` は `42501` / 基準と一致 | 同左 / `0A000`（厳格側） |
 
+- 実接続では 1 接続 1 主体のため、DDL 権限のない主体（初期ロール・ACL の対象）は自分で取り直しを積めず、DDL の段で固定文言の `42501`（正しい拒否。`principals_without_ddl_permission_stop_at_the_ddl_stage`）。上の表の Tx の列は、DDL 済みの Tx の後続文の判定をセッションを分けて固定したもの。
+- `tracked: #3696` は表のテストに残る束縛ロールの拡張クエリの `0A000`（#3696 の (b)）を指す。簡易クエリに over-rejection は無い。
 - 旧い `GRANT USAGE` と採番値 100 は、取り直した SEQUENCE に基準世界でも効かない（`nextval`・`setval` は `42501`、値は 1 から）。Tx 側が基準より広く通る文は無く、Tx 側が拒否する差は厳格側に限る。
 - COMMIT の後の応答は基準世界と一致する。1 文の複数アクション（`DROP COLUMN n, ADD COLUMN n SERIAL`）は旧 SEQUENCE が同じ文の中でまだ在るため `t_n_seq` を取らず、両世界とも `t_n_seq` は未定義（`42P01`）。
 
@@ -2271,7 +2273,6 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 入口: 厳格側では拡張クエリの Execute・`COPY FROM`・`COPY TO`・`EXPLAIN` が固定文言の `0A000`、Describe だけは受理。暗黙 Tx は取り直しの後の参照で全体が巻き戻り、取り直しだけなら確定する。
 - 消す側 × 取り直す側の表（6 × 10）: DDL の各文の応答は基準世界と同じで、後続文の判定は `drop_side_by_retake_side_table` の `VERDICT` で固定。受理は列名が重ならない形・制約名（関係の名前空間に載らない）・索引名を取り直す索引（DROP INDEX → CREATE INDEX）など。選ばなかった組は、消す側が RENAME の形（常に `removed`。#3552 の既存テストが固定）。制約を消す側は #3740 で `DROP CONSTRAINT` が `removed` を立てなくなったため、RENAME 以外は受理（制約名は関係の名前空間に載らず、基準世界も受理）。
 - 読み取り失敗の故障注入: 外から `Err` を起こせる既存の注入点が無い（SEQUENCE の定義表の破損は表を直接書く単体テストでしか作れない）ため、新設していない。超過は単体テスト、中断は掃引で固定した。
-- 束縛ロールの over-rejection（初期ロール・ACL の対象で、基準世界が受理する文を DDL 済みの Tx が `42501`・`0A000` にする差）は `sql3741_txn_auto_name_matrix.rs` で現状を固定し、`tracked: #3696`（束縛ロールのセッションの Tx 内の権限判定を write txn 対応に揃える受入基準）を付けた。
 
 ## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
 
