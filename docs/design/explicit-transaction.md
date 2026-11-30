@@ -2232,3 +2232,32 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 既存テスト `sql3720_txn_after_drop_view.rs` の SERIAL の行は、後続文 `0A000`・COMMIT 後は自動コミットと一致、に更新した（UNIQUE・PRIMARY KEY の行は受理のまま）。
 - テスト: `sql3741_txn_auto_name_reuse.rs`（消し方 3 種 × SERIAL・IDENTITY ×後続文、`ADD COLUMN`、受理のまま固定する形、SAVEPOINT、ROLLBACK・COMMIT、他テナントの SCHEMA）と `sql80_txn_object_ddl.rs`（psql 形）。判定ヘルパーを常に偽にすると拒否系が失敗することを確認した。
 - 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693、PG17 照合は #3698。
+
+### #3741 の追補（読み取り箇所の一覧・束縛ロールの実測・DROP COLUMN の実測）
+
+#### 判定が通るカタログの読み取り箇所
+
+| 関数 | 読み取り元 | そう読んでよい根拠 |
+| ---- | ---------- | ------------------ |
+| `EngineCore::reuses_dropped_name` | 確定済みカタログの関係名（`Storage::relation_name_exists`） | 消した名前の判定。`dropped` の Tx に限り、確定済みの関係を消して取り直したかを名前の点引きだけで決める。行・テナントのデータに依存しない。失敗は固定文言の内部エラー |
+| `catalog::sequence::owned_sequence_names_in_txn` | 共有 write txn の SEQUENCE 定義表（所有者で絞る） | 同じ Tx の未確定の定義を見るため write txn から読む。SEQUENCE 数が `MAX_SEQUENCES` を超えると黙って切り捨てず `Err`（共有の `owned_sequence_entries_with` の他の呼び出し元は従来どおり）。走査ループの確認点（`owned_sequence_names_scan`）で文の期限・切断を見る |
+| `EngineCore::auto_names_reuse_dropped` | 上の 2 つ | 中断は 57014 のまま返し、それ以外の読み取り失敗は固定文言の内部エラー。どちらも Tx は `Failed` で `ROLLBACK TO` で復帰できる |
+| `added_sequence_columns` | 検証済みの `ALTER TABLE` の構文木 | カタログを読まない（追加した採番列の名前だけを取り出す） |
+
+#### 束縛ロールの実測（`DROP COLUMN n` → `ADD COLUMN n SERIAL` の後。消す前に `GRANT USAGE ON SEQUENCE t_n_seq TO r`・採番値 100）
+
+基準は同じ DDL を自動コミットで先に確定した世界。`sql3741_txn_auto_name_matrix.rs` が絶対値で固定する。
+
+| 主体 | 簡易（基準 / Tx） | 拡張（基準 / Tx） |
+| ---- | ----------------- | ----------------- |
+| 未束縛の運用者 | 受理 / 受理（一致） | 受理 / 受理（一致） |
+| 運用者権限つきの束縛ロール | 受理 / 受理（一致） | 受理 / `0A000`（#3551。厳格側） |
+| 初期ロールの全権限 | 受理 / `42501` | 受理 / `42501` |
+| ACL の対象（旧 GRANT あり・なし） | 表は受理・`nextval`/`setval` は `42501` / 全文 `42501` | 同左 |
+
+- 旧い `GRANT USAGE` と採番値 100 は、取り直した SEQUENCE に基準世界でも効かない（`nextval`・`setval` は `42501`、値は 1 から）。Tx 側が基準より広く通る文は無く、Tx 側が拒否する差は厳格側に限る。
+- COMMIT の後の応答は基準世界と一致する。1 文の複数アクション（`DROP COLUMN n, ADD COLUMN n SERIAL`）は旧 SEQUENCE が同じ文の中でまだ在るため `t_n_seq` を取らず、両世界とも `t_n_seq` は未定義（`42P01`）。
+
+#### DROP COLUMN の実測
+
+`DROP COLUMN` は `dropped` を立てず、SERIAL・BIGSERIAL・IDENTITY（ALWAYS・BY DEFAULT）の取り直しは受理のまま。受理のまま古い権限・値・定義が通る形は見つからなかった（上の表）。`DROP COLUMN` で消えた索引の名前を `CREATE INDEX` が取り直す形は基準世界と一致。消えた索引の名前を VIEW が取り直す形だけ、Tx 側が `42P01`（基準は行を返す）で厳格側。依存のあるビュー・制約・UNIQUE 付きの `DROP COLUMN` は `2BP01` で消せない。
