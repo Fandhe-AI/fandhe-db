@@ -6766,7 +6766,13 @@ impl EngineCore {
         let hits = crate::sql::temp_catalog::RelationHits::default();
         let parsed =
             self.parse_tokens_gated_grant_aware(tokens, session, resolver, read_snap, &hits);
-        let parsed = path_gate.finish(parsed)?;
+        let parsed = path_gate.finish(parsed);
+        let parsed = match parsed {
+            Err(crate::sql::allowlist::SqlSurfaceError::WrongObjectType { name }) => {
+                Err(self.reclassify_dropped_index_name(name, probe))
+            }
+            other => other,
+        }?;
         if let Some(t) = gate_tokens {
             crate::sql::privilege_gate::read::require_read_privileges(
                 &self.storage,
@@ -6795,6 +6801,38 @@ impl EngineCore {
             )?;
         }
         Ok(parsed)
+    }
+
+    /// DDL 済みの Tx で、確定済みの索引名を書き込み系 DML の対象にした解析エラー（`42809`）の種別を補正する
+    /// （Issue #3721）。解析段の `reclassify_write_to_view_error_for` は確定済みカタログだけを見るため、同じ Tx で
+    /// `DROP INDEX` した名前も `42809` になり、DROP を確定させた世界（`42P01`）と食い違う。確定済みに索引が在り、
+    /// write txn には索引も非表の関係も無いときだけ `42P01` へ写す。照会の失敗は既存の写像（中断 `57014`・固定文言の
+    /// 内部エラー）で返し、確定済み側へ倒さない。エラー経路だけの点照会で、走査は増やさない。
+    fn reclassify_dropped_index_name(
+        &self,
+        name: String,
+        probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+    ) -> crate::sql::allowlist::SqlSurfaceError {
+        use crate::sql::allowlist::SqlSurfaceError;
+        let keep = |name: String| SqlSurfaceError::WrongObjectType { name };
+        let Some(probe) = probe else {
+            return keep(name);
+        };
+        match self.storage.index_exists(&name) {
+            Ok(true) => {}
+            Ok(false) => return keep(name),
+            Err(e) => return crate::catalog::table_lookup_error(e),
+        }
+        match probe.index_presence(&name) {
+            Ok(false) => {}
+            Ok(true) => return keep(name),
+            Err(e) => return crate::catalog::table_lookup_error(e),
+        }
+        match probe.non_table_presence(&name) {
+            Ok(p) if !p.view && !p.sequence => SqlSurfaceError::undefined_table(name),
+            Ok(_) => keep(name),
+            Err(e) => crate::catalog::table_lookup_error(e),
+        }
     }
 
     /// 未修飾名の解決用カタログ照会（[`crate::sql::search_path::PathLookup`]）を自テナントに束縛して組み立て、

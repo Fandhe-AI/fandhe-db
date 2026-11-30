@@ -61,9 +61,17 @@ pub(crate) trait NonTableProbe {
         let tables = self.internal_tables()?;
         self.non_table_presence_with(tables, key)
     }
+
+    /// `key` が write txn の索引カタログに在るかの点照会（Issue #3721。DROP 済みの索引名を DML の対象にした解析エラーの
+    /// 種別判定専用。エラー経路だけで呼ぶ）。
+    fn index_presence(&self, key: &str) -> crate::catalog::Result<bool>;
 }
 
 impl NonTableProbe for redb::WriteTransaction {
+    fn index_presence(&self, key: &str) -> crate::catalog::Result<bool> {
+        crate::catalog::index_exists_in_source(self, key)
+    }
+
     fn internal_tables(&self) -> crate::catalog::Result<crate::catalog::InternalTables> {
         crate::catalog::internal_tables_in(self)
     }
@@ -111,6 +119,10 @@ impl NonTableProbe for CachedProbe<'_> {
         key: &str,
     ) -> crate::catalog::Result<crate::catalog::NonTablePresence> {
         self.inner.non_table_presence_with(tables, key)
+    }
+
+    fn index_presence(&self, key: &str) -> crate::catalog::Result<bool> {
+        self.inner.index_presence(key)
     }
 }
 

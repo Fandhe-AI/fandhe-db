@@ -2106,3 +2106,28 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **テスト**: `sql3702_txn_restart_numbering.rs`（上表の全流れ・`DEFAULT nextval`・`currval` のみの書き込み・再オープン・DROP・失敗後の `ROLLBACK TO`・
   3 テナント・SCHEMA 配下の同名 SEQUENCE・残す拒否・未修飾名の解決）、`sql3554_txn_extended_after_object_ddl.rs`（DDL 前に Parse した文）、wire の
   `sql80_txn_object_ddl.rs`（psql 形の明示 Tx・暗黙 Tx）。拒否を受理へ変えた既存テスト（`sql3554_txn_object_ddl_forms.rs`・`sql80_txn_object_ddl.rs`）の注記も整理した。
+
+## #3721 の実装記録（DROP の後の `EXPLAIN` の受理。SQL-80・SQL-75・TASK-349 のポインタ。親 #3533。#3549・#3550 の残件）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は未実施（#3698）。
+
+- **原則**: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN`・`EXPLAIN ANALYZE` を、#3550 で結線済みの形（`explain_allowed_after_ddl`）に限って受理する。
+  `check_post_ddl_statement` の EXPLAIN の腕から `!txn.ddl_dropped()` を外しただけで、形の列挙・`removed`・`schema_changed` の拒否は変えない。
+  `dropped` の Tx の読み取り源は常に `Writer`（write txn）で、#3550 と同じ経路を通る。
+- **「計画が一致する」の定義**: 主オラクルは、同じ DROP を autocommit で確定させた別 DB の、DDL を積んでいない Tx の `EXPLAIN`
+  （出力と `wire_code`）。例外（V4）は集計（確定済みでは `visible_bitmap_cache`）・スカラー索引・HNSW を表示しうる形で、`Writer` の実行器は
+  brute-force のため `full_scan`／`plain_scan` を表示する。基準は「DROP を積んでいない DDL 済みの Tx（#3550）と一致」。
+  世代を鍵にするキャッシュには write txn の内容を載せない（確定済みの計画に合わせるための引き込みはしない）。
+- **消えたもの**: 消えた表・CASCADE で消えたビューは解析段の重ね見で `42P01`。消えた一意索引は write txn のスキーマから制約が外れ、
+  `ON CONFLICT (列)` は `42P10`、`ON CONSTRAINT <索引名>` は `42704`。消えた GIN 索引の宣言は表示から消え、`ROLLBACK`・DROP 前への `ROLLBACK TO` で復活する。
+- **トリガ判定**: `EXPLAIN ANALYZE <DML>` は実行経路（`execute_in_active_txn_inner`）が `check_post_ddl_statement`・`check_post_ddl_triggers`
+  を書き込みの前に再適用するため、トリガ付きの表への実行は `0A000`（受け皿 #3692）。静的な `EXPLAIN INSERT／UPDATE／DELETE` は書き込まず、
+  計画もトリガに依存しないためトリガ判定を足さない。
+- **索引名の種別判定**: 解析段の `reclassify_write_to_view_error_for` は確定済みカタログだけを見るため、同じ Tx で DROP した索引名を DML の対象にすると
+  `42809` になり、DROP を確定させた世界（`42P01`）と食い違った。`parse_tokens_gated` が `WrongObjectType` を受けたとき、
+  確定済みに索引が在り write txn に索引・ビュー・SEQUENCE のいずれも無い場合だけ `42P01` へ写す（`reclassify_dropped_index_name`。
+  `NonTableProbe::index_presence` の点照会でエラー経路のみ・走査は増やさない。照会の失敗は既存の写像で返す）。`EXPLAIN` なしの DML も同じ応答になる。
+- **残す拒否**: DROP の後の `COPY`・`EXPLAIN (VERBOSE)`・`UPDATE ... FROM`／`DELETE ... USING`／`MERGE`・具体化経路・再帰 CTE・CTE 入力 JOIN の `EXPLAIN`・
+  `USING PLAN` を伴う `SELECT` 本体は #3694、`EXPLAIN INSERT ... SELECT` は #3722、拡張クエリの `COPY` は #3696、`removed` の Tx は #3693。
+- **テスト**: `tests/sql_t40_up/sql3721_txn_explain_after_drop.rs`（差分表・`42P01`・GIN・`ON CONFLICT`・索引名・トリガ・`removed`・集計・3 テナント）、
+  `sql3550`・`sql3551` の拒否固定テストを受理へ更新。

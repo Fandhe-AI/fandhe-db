@@ -22,7 +22,7 @@
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
 //! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。結線していない形の受け皿は #3533）。
+//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721 で受理。結線していない形の受け皿は #3694・#3722・#3533）。
 //!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
@@ -124,7 +124,9 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
 ///
 /// `EXPLAIN ANALYZE` は対象を実際に実行するため、DDL 後の素の `SELECT` が拒否される形（`USING PLAN` を伴う検索）は
-/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3533）。
+/// 同じ判定で拒否する（未結線の検索本体を write txn 上で走らせて拒否ゲートを迂回させない。fail-closed。受け皿は #3694）。
+/// `dropped` の Tx も同じ `Writer` 経路で受理する（Issue #3721。消えた表・ビューは解析段の重ね見と write txn の読み取りで
+/// `42P01` になる。`EXPLAIN ANALYZE` の内側の DML は実行経路が許可リスト・トリガ判定を再適用する）。
 /// `EXPLAIN`（ANALYZE なし）は計画と世代照合だけで完結するため `USING PLAN` を伴う形も受理する。
 fn explain_allowed_after_ddl(parsed: &ParsedSql) -> bool {
     explain_allowed_after_ddl_inner(parsed, false)
@@ -346,10 +348,10 @@ pub(super) fn check_post_ddl_statement(
         | ParsedSql::ExplainVerbose(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::ExplainAnalyzeDml(_) => {
-            // Issue #3549 との統合: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN` は、重ね見が消えた表・ビューを
-            // 「無い」とする検証を `EXPLAIN` の本体（索引・GIN 宣言・世代の読み取り）まで結線していないため、
-            // 拒否のままにする（fail-closed。受け皿は #3533）。
-            !removed && !txn.ddl_dropped() && !schema_changed && explain_allowed_after_ddl(parsed)
+            // Issue #3721: 表・索引を DROP した Tx（`dropped`）も #3550 と同じ `Writer` 経路で受理する。消えた表・ビューは
+            // 解析段の重ね見と write txn の読み取りで `42P01`／`42P10`／`42704` になる。`EXPLAIN ANALYZE` の内側の DML は
+            // 実行経路で許可リスト・トリガ判定を再適用する。形の列挙は変えない（残る形の受け皿は #3694・#3722）。
+            !removed && !schema_changed && explain_allowed_after_ddl(parsed)
         }
         ParsedSql::Statement(stmt) => match stmt {
             Statement::SetSearchMode { .. }

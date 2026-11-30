@@ -1133,9 +1133,9 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 
 /// #3550（`EXPLAIN` 系の DDL 済みの Tx の許可）と #3551（拡張クエリの Execute）の統合: 同じ文を簡易クエリと拡張クエリで
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
-/// DROP の後（`dropped`）・`removed` の後も同じ。
+/// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #3533
+// tracked: #3693, #3694, #3722
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
@@ -1160,7 +1160,15 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
             ((0, "EXPLAIN SELECT id FROM t"), Ok(())),
             ((0, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
             ((1, "EXPLAIN SELECT id FROM u"), Err("42P01")),
-            ((1, "EXPLAIN SELECT id FROM t"), Err("0A000")),
+            ((1, "EXPLAIN SELECT id FROM t"), Ok(())),
+            (
+                (1, "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a')"),
+                Ok(()),
+            ),
+            ((1, "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1"), Ok(())),
+            ((1, "EXPLAIN ANALYZE SELECT id FROM t"), Ok(())),
+            ((1, "EXPLAIN (FORMAT JSON) SELECT id FROM t"), Ok(())),
+            ((1, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
             ((2, "EXPLAIN SELECT id FROM t"), Err("0A000")),
         ]);
     for (i, setup) in setups.iter().enumerate() {
