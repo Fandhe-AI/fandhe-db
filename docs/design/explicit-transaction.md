@@ -2221,7 +2221,6 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - `dropped` を選ばなかった理由: `dropped` は COPY とトリガつきの表への INSERT を `0A000` にし、入口ごとの受理を満たせない。
 - 実行・解析は write txn／重ね見（`alter_table_in_shared_txn` が表世代を進め、対象表は dirty になる）を読む。`ADD UNIQUE`・`ADD PRIMARY KEY` は `user_uniq` の実表を消して遅延再構築するため、外して足し直しても古い索引を有効と誤認しない（テストで固定）。
 - `DROP CONSTRAINT IF EXISTS`・`CASCADE`・`RESTRICT` は構文段で未対応（`42601`）。no-op の経路は無い。
-- 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。
 - 残る拒否: RENAME との併用は従来どおり `0A000`（受け皿 #3693）。`IF EXISTS`・`CASCADE`・`RESTRICT` は DDL の無い autocommit でも `42601` で、Tx 内も同じ応答（`tracked: #3693`）。
 
 ### 制約・索引を名前で引く箇所の一覧（着手時の棚卸しと、印の扱い）
@@ -2230,26 +2229,29 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 | 箇所（関数・モジュール） | 読み取り元 | そう読んでよい根拠 | 印・テスト |
 | ------------------------ | ---------- | ------------------ | ---------- |
-| `ON CONFLICT (列)` の推論（`42P10`）・`ON CONSTRAINT 名` の列解決（`sql::parser` の bind） | 解析に渡る表スキーマ（DDL 済み Tx は重ね見 `sql::txn_overlay`／write txn。`alter_table_in_shared_txn` が書いた制約宣言） | 外した制約は同じ表スキーマから消えており、解析は確定済みの宣言を別に引かない。外した後は `42P10`・`42704`（DROP を先に確定させた世界と一致） | 立てない。`sql3740_drop_constraint_matrix` の制約 × 文の表・足し直し |
-| `reject_index_derived_conflict_constraint`（core.rs） | writer あり: `catalog::unique_index_def_for_table_in_txn`（write txn）。writer なしで重ね見が有効: 固定文言の `0A000`（確定済みを読まない）。それ以外: 確定済み | DDL 済み Tx の実行は writer あり。writer なしの重ね見は fail-closed で、古い宣言を読む経路が無い | 立てない。ON CONSTRAINT の行（`42704`）・`EXPLAIN` の行 |
-| `reclassify_dropped_index_name`（core.rs。#3721） | 確定済み `Storage::index_exists` と write txn の非表の関係の点照会 | 制約の名前は関係名でも索引名でもない（DROP の前から `42P01`）ため補正の対象外。`CREATE INDEX` の索引名だけが対象 | 影響なし。`writes_to_a_dropped_constraint_index_name_match_oracle` |
-| UNIQUE・PK の重複検査（`constraint/unique_index.rs` の `schema_signature`・`marker_matches`） | write txn の `user_uniq` の実表と宣言マーカー | マーカーは宣言済み一意キーの構成の署名。制約を外す・足し直すと署名が変わり、古い実表を有効と誤認しない（`ADD UNIQUE` は実表を消して遅延再構築） | 立てない。外した後の重複の受理・足し直しの `23505`・`ROLLBACK` 後の復元 |
-| CHECK の評価 | 同じ表スキーマ | 同上 | 立てない。外した CHECK の受理・残した CHECK の `23514` |
-| FK の子側の存在検査・親側の参照アクション（`catalog` の `referencing_fks_scan`・`referencing_fks_decode`。`constraint.rs`） | write txn の全表スキーマの走査 | 外した FK は走査結果に現れない。走査は間引き付きの確認点を持つ | 立てない。CASCADE・SET NULL・NO ACTION の行。`57014` の掃引（確認点 `referencing_fks_scan`・`referencing_fks_decode`・`ddl_final`）で部分適用なし |
-| 遅延 FK の COMMIT 時検査（`constraint.rs` の `FkCheckMode`・`is_initially_deferred`） | COMMIT 時点の write txn のスキーマ | 外した遅延 FK は検査されず、残した遅延 FK は `23503` で COMMIT が失敗する | 立てない。遅延制約の行 |
-| スカラー・GIN・HNSW の索引宣言と計画 | 索引カタログ（制約ではない索引宣言） | `DROP CONSTRAINT` は索引宣言を変えない。UNIQUE の裏の索引は宣言ではなく `user_uniq` | 影響なし |
-| 世代キーのキャッシュ（`SqlArenaCache`・`ScalarIndexCache`・`VisibleBitmapCache`・`SparseIndexCache`・`PrefilterCache`・`IndexCatalogGateCache`・HNSW） | 確定済みスナップショットだけ | DDL 済みの Tx の読み取りは共有 write txn から行い、これらに lookup も insert もしない（`ReadSource::snapshot()` が `None`。V4・P0）。ROLLBACK 後に世代が再利用されても、確定済みの内容からだけ作り直す | 立てない。`rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches` |
+| `ON CONFLICT (列)` の推論（`42P10`）・`ON CONSTRAINT 名` の列解決（`sql::parser` の bind） | 解析に渡る表スキーマ（DDL 済み Tx は重ね見 `sql::txn_overlay`／write txn。`alter_table_in_shared_txn` が書いた制約宣言）。〔確認済み: `42P10` の発生箇所は `sql/allowlist.rs:2552`。推論が読む表スキーマの出所（重ね見／write txn）は未確認（テストの結果だけが根拠）〕 | 外した制約は同じ表スキーマから消えており、解析は確定済みの宣言を別に引かない。外した後は `42P10`・`42704`（DROP を先に確定させた世界と一致） | 立てない。`sql3740_drop_constraint_matrix` の制約 × 文の表・足し直し |
+| `reject_index_derived_conflict_constraint`（core.rs） | writer あり: `catalog::unique_index_def_for_table_in_txn`（write txn）。writer なしで重ね見が有効: 固定文言の `0A000`（確定済みを読まない）。それ以外: 確定済み。〔確認済み: `core.rs:22525`（writer あり `core.rs:22539` → `catalog.rs:2229`、writer なしで重ね見が有効な分岐 `core.rs:22543`）〕 | DDL 済み Tx の実行は writer あり。writer なしの重ね見は fail-closed で、古い宣言を読む経路が無い | 立てない。ON CONSTRAINT の行（`42704`）・`EXPLAIN` の行 |
+| `reclassify_dropped_index_name`（core.rs。#3721） | 確定済み `Storage::index_exists` と write txn の非表の関係の点照会。〔確認済み: `core.rs:6839`（確定済みの `index_exists` の点照会。`core.rs:6849` 付近）〕 | 制約の名前は関係名でも索引名でもない（DROP の前から `42P01`）ため補正の対象外。`CREATE INDEX` の索引名だけが対象 | 影響なし。`writes_to_a_dropped_constraint_index_name_match_oracle` |
+| UNIQUE・PK の重複検査（`constraint/unique_index.rs` の `schema_signature`・`marker_matches`） | write txn の `user_uniq` の実表と宣言マーカー。〔確認済み: 関数の存在（`constraint/unique_index.rs:199`・`:234`、`catalog.rs:14359`）のみ。「実表を消して遅延再構築」と署名の更新時点は未確認〕 | マーカーは宣言済み一意キーの構成の署名。制約を外す・足し直すと署名が変わり、古い実表を有効と誤認しない（`ADD UNIQUE` は実表を消して遅延再構築） | 立てない。外した後の重複の受理・足し直しの `23505`・`ROLLBACK` 後の復元 |
+| CHECK の評価 | 同じ表スキーマ。〔確認済み: `constraint.rs:939`（`write_txn` と `schema` を引数に取る）。`schema` を呼び出し側がどこから読むかは未確認〕 | 同上 | 立てない。外した CHECK の受理・残した CHECK の `23514` |
+| FK の子側の存在検査・親側の参照アクション（`catalog` の `referencing_fks_scan`・`referencing_fks_decode`。`constraint.rs`） | write txn の全表スキーマの走査。〔確認済み: 走査が write txn の `CATALOG_TABLE` を開く（`catalog.rs:20804`）、確認点 `catalog.rs:20812`・`:20831`。子側の存在検査（`constraint.rs`）の読み取り元は未確認〕 | 外した FK は走査結果に現れない。走査は間引き付きの確認点を持つ | 立てない。CASCADE・SET NULL・NO ACTION の行。`57014` の掃引（確認点 `referencing_fks_scan`・`referencing_fks_decode`・`ddl_final`）で部分適用なし |
+| 遅延 FK の COMMIT 時検査（`constraint.rs` の `FkCheckMode`・`is_initially_deferred`） | COMMIT 時点の write txn のスキーマ。〔確認済み: `constraint.rs:4123`（write txn からスキーマを読む `constraint.rs:4128`）、呼び出し `sql/transaction.rs:2949`。COMMIT 時に呼ばれるかの文脈は未確認〕 | 外した遅延 FK は検査されず、残した遅延 FK は `23503` で COMMIT が失敗する | 立てない。遅延制約の行 |
+| スカラー・GIN・HNSW の索引宣言と計画 | 索引カタログ（制約ではない索引宣言）。〔未確認（索引カタログの読み取り箇所は読んでいない。テストの結果だけが根拠）〕 | `DROP CONSTRAINT` は索引宣言を変えない。UNIQUE の裏の索引は宣言ではなく `user_uniq` | 影響なし |
+| 世代キーのキャッシュ（`SqlArenaCache`・`ScalarIndexCache`・`VisibleBitmapCache`・`SparseIndexCache`・`PrefilterCache`・`IndexCatalogGateCache`・HNSW） | 確定済みスナップショットだけ。〔確認済み: write txn 側の `snapshot()` は `None`（`storage/read_source.rs:168`・`:237`）。sparse・arena・hnsw・scalar は `sql/exec.rs:1438-1442`、`relation_snapshot` は `sql/relation_snapshot.rs:292`、HNSW ゲートは `core.rs:16380` で、`snapshot()` が `None` ならキャッシュを使わない。`PrefilterCache`・`VisibleBitmapCache`・`IndexCatalogGateCache`・`DictionaryCache` の個別の使用箇所は未確認〕 | DDL 済みの Tx の読み取りは共有 write txn から行い、これらに lookup も insert もしない（`ReadSource::snapshot()` が `None`。V4・P0）。ROLLBACK 後に世代が再利用されても、確定済みの内容からだけ作り直す | 立てない。`rolled_back_drop_constraint_leaves_no_state_in_generation_keyed_caches` |
 
-表のうち読み取り元の根拠はコード読みの要約を含む。監査（main 側の security-auditor）で各行の読み取り元を再確認する。
+「読み取り元」の列の〔確認済み〕はファイル:行（本 PR の head 時点）まで実コードで確かめた範囲、「未確認」は読んでいない範囲。「そう読んでよい根拠」の列は、未確認の部分ではテストの結果に基づく。監査（main 側の security-auditor）で未確認の行を確かめる。
 
 世代の再利用そのものは結合テストから観測できない（`Storage::table_generation` が crate 内限定）。結合テストは「再利用が起きる形」（Tx の ROLLBACK・`ROLLBACK TO` の後に、同じ表へ別の書き込みを COMMIT）で、別接続の一意検査・SELECT・ベクトル検索・件数を、Tx を流さない世界と比べる。再利用の前提を直接固定する単体テストは src の変更になるため追加していない。HNSW の opt-in core での再利用は未固定（既定の core は総当たりの `SqlArenaCache` 経路）。
 
 ### 実測で分かったこと
 
-- DROP の前に Parse・Bind した portal を DROP の後に Execute すると、DDL を積んだ Tx に共通の固定文言の `0A000`（portal が DDL の前に束縛された）で拒否され、古い索引・推論で成功しない（fail-closed）。DROP の後に Bind し直した形は、DROP を先に確定させた世界と全文一致する。DROP の前に SAVEPOINT を張って `ROLLBACK TO` で戻した場合、その前に Bind した portal はそのまま使え、制約が再び効く。DROP を積んだ状態で Bind した portal を `ROLLBACK TO` の後に Execute すると同じ `0A000`（DROP を流さない世界は受理するため過剰な拒否。fail-closed 側）。
+- DROP の前に Parse・Bind した portal を DROP の後に Execute すると、DDL を積んだ Tx に共通の固定文言の `0A000`（portal が DDL の前に束縛された）で拒否され、古い索引・推論で成功しない（fail-closed）。DROP の後に Bind し直した形は、DROP を先に確定させた世界と全文一致する。DROP の前（DDL の開始前）に SAVEPOINT を張って `ROLLBACK TO` で戻した場合に限り、その前に Bind した portal はそのまま使え、制約が再び効く。DDL を積んだ Tx で張った SAVEPOINT へ `ROLLBACK TO` すると版が進み、その前に Bind した portal は同じ固定文言の `0A000` で拒否される（fail-closed。`portal_bound_before_a_savepoint_taken_after_ddl_is_rejected_after_rollback_to`）。DROP を積んだ状態で Bind した portal を `ROLLBACK TO` の後に Execute すると同じ `0A000`（DROP を流さない世界は受理するため過剰な拒否。fail-closed 側）。
 - `BEGIN` の前・DROP の前に Parse だけ済ませ、DROP の後に Bind・Execute する形（ドライバの形）は、DROP を先に確定させた世界と全手・COMMIT・表の中身まで一致する（`ON CONFLICT (列)` は `42P10`、`ON CONSTRAINT` は `42704`、外した制約は効かず残した制約は効く）。Bind は `refresh_prepared_in_txn` が DROP 後のスキーマで解析し直すため、古い推論・古い索引で成功する経路は無い。
 - 束縛ロールの拡張クエリは、解決テナントを束縛した接続（wire-server の handshake と同じ）で、運用者権限つきの束縛ロールが DDL を積んだ Tx に入ると全文が固定文言の `0A000`（受け皿 #3696。DROP を流さない世界は受理するため過剰な拒否で fail-closed 側）。解決テナントを束縛しないテスト用セッションでは `42501` になる別の経路があり、実測表は束縛した形で取り直した。
 - SQL 水準の `PREPARE`・`EXECUTE` は DROP の有無と無関係に構文が受理されない（`42601`）。`FETCH` は DDL を積んだ Tx で固定文言の `0A000`（DROP の前に DECLARE した形も後の形も。受け皿 #3533）。
+- 温めた後の追従: 同じセッションで DROP の前にトリガを 1 回発火させて本体を温め、DROP の後にもう一度発火すると、DROP を先に確定させた世界と一致する（簡易・拡張）。`ROLLBACK TO` の後・ROLLBACK して別の書き込みを COMMIT した後は、DROP を流さない世界と一致し制約が復元している。FK の親側の CASCADE も同じ（`warmed_*` の 3 テスト）。SQL 関数・PL/pgSQL 関数の呼び出しは、DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533。DROP を先に確定させた世界は 2 を返すので過剰な拒否で、古い定義の値は返らない）。
+- 依存するビュー・matview があっても `DROP CONSTRAINT` は拒否されず（autocommit・DDL の無い Tx・DDL を積んだ Tx で同じ応答）、制約へ依存するビューという概念は無い。外した後のビュー・matview の読み取りは、DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3533）。`GROUP BY id` で他の列を出す形は、PK の有無・DROP の有無に関わらず集計項目の無い SELECT 句として `42601` で、主キーへの関数従属の判定が無い。
+- 行ポリシーつきの表: ポリシーが隠す行（id 9・n = 9）は、読み取り・件数・UPDATE・DELETE・INSERT・`ON CONFLICT` のどれにも現れない。隠す行と衝突する形は `42501`（USING 式）で、DROP を先に確定させた世界と一致する。
 - 共有の public 表にはトリガを置けない。SCHEMA 配下の表のトリガ本体は、同じ Tx の `t_code` の有無を読む（外せば本体の重複 INSERT は通り、残せば `23505`）。
 - `EXPLAIN ANALYZE` の DML は同じ Tx で実行され、COMMIT で確定する（PostgreSQL と同じ）。
 
