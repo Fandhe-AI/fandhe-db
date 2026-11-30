@@ -132,25 +132,63 @@ pub(crate) fn dump(core: &EngineCore, tenant: &str, sql: &str) -> Obs {
     render(core.execute_sql_in_session(&ctx(tenant), &mut ddl_session(), sql))
 }
 
-/// 基本スキーマ。`par` を `t.pid` が外部キーで参照する。名前つき制約は `t_code`（UNIQUE）・`t_ck`（CHECK）・
-/// `t_fk`（FK・ON DELETE CASCADE）、主キーは `t_pkey`（導出名）。
-pub(crate) const SETUP: [&str; 5] = [
+/// 基本スキーマ。`par` を `t.pid` が外部キー（`t_fk`・ON DELETE CASCADE）で参照する。名前つき制約は `t_code`（UNIQUE）・
+/// `t_ck`（CHECK）、主キーは `t_pkey`（導出名）。`u` は複合 UNIQUE（`u_ab`）・列制約 UNIQUE（導出名 `u_v_key`）・CHECK
+/// （`u_pos`）、`par2` を `kn`（SET NULL）・`ka`（NO ACTION）・`kd`（DEFERRABLE INITIALLY DEFERRED）が参照する。
+pub(crate) const SETUP: [&str; 10] = [
     "CREATE TABLE par (id BIGINT PRIMARY KEY, k TEXT)",
     "CREATE TABLE t (id BIGINT PRIMARY KEY, code TEXT, n INTEGER, pid BIGINT)",
     "ALTER TABLE t ADD CONSTRAINT t_code UNIQUE (code)",
     "ALTER TABLE t ADD CONSTRAINT t_ck CHECK (n >= 0)",
     "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (pid) REFERENCES par (id) ON DELETE CASCADE",
+    "CREATE TABLE u (id BIGINT PRIMARY KEY, a TEXT, b TEXT, v TEXT UNIQUE, CONSTRAINT u_ab UNIQUE (a, b), CONSTRAINT u_pos CHECK (id > 0))",
+    "CREATE TABLE par2 (id BIGINT PRIMARY KEY)",
+    "CREATE TABLE kn (id BIGINT PRIMARY KEY, pid BIGINT, CONSTRAINT kn_fk FOREIGN KEY (pid) REFERENCES par2 (id) ON DELETE SET NULL)",
+    "CREATE TABLE ka (id BIGINT PRIMARY KEY, pid BIGINT, CONSTRAINT ka_fk FOREIGN KEY (pid) REFERENCES par2 (id) ON DELETE NO ACTION)",
+    "CREATE TABLE kd (id BIGINT PRIMARY KEY, pid BIGINT, CONSTRAINT kd_fk FOREIGN KEY (pid) REFERENCES par2 (id) DEFERRABLE INITIALLY DEFERRED)",
 ];
 
-pub(crate) const SEED: [&str; 2] = [
+pub(crate) const SEED: [&str; 7] = [
     "INSERT INTO par (id, k) VALUES (1, 'p1'), (2, 'p2') USING OPERATION_ID 'seed-par'",
     "INSERT INTO t (id, code, n, pid) VALUES (1, 'c1', 1, 1), (2, 'c2', 2, 2) USING OPERATION_ID 'seed-t'",
+    "INSERT INTO u (id, a, b, v) VALUES (1, 'a1', 'b1', 'v1'), (2, 'a2', 'b2', 'v2') USING OPERATION_ID 'seed-u'",
+    "INSERT INTO par2 (id) VALUES (1), (2) USING OPERATION_ID 'seed-par2'",
+    "INSERT INTO kn (id, pid) VALUES (1, 1), (2, 2) USING OPERATION_ID 'seed-kn'",
+    "INSERT INTO ka (id, pid) VALUES (1, 1), (2, 2) USING OPERATION_ID 'seed-ka'",
+    "INSERT INTO kd (id, pid) VALUES (1, 1), (2, 2) USING OPERATION_ID 'seed-kd'",
 ];
 
-pub(crate) const DUMPS: [&str; 2] = [
-    "SELECT id, code, n, pid FROM t ORDER BY id",
+/// COMMIT 後に読む表の中身。添字は 0=t・1=par・2=u・3=kn・4=ka・5=kd・6=par2。
+pub(crate) const DUMPS: [&str; 7] = [
+    "SELECT id, code, n, pid FROM t ORDER BY id, code",
     "SELECT id, k FROM par ORDER BY id",
+    "SELECT id, a, b, v FROM u ORDER BY id",
+    "SELECT id, pid FROM kn ORDER BY id",
+    "SELECT id, pid FROM ka ORDER BY id",
+    "SELECT id, pid FROM kd ORDER BY id",
+    "SELECT id FROM par2 ORDER BY id",
 ];
+
+/// 結果行の Debug 表現を `[[1,c1,1,1],[2,c2,2,2]]` 形へ縮める（絶対値の期待を読める形で書くため）。
+pub(crate) fn compact(o: &Obs) -> String {
+    match o {
+        Err(e) => format!("ERR {e}"),
+        Ok(s) => {
+            let mut s = s.replace("ResultRow { id: 0, score: 0.0, cells: ", "");
+            for (from, to) in [
+                ("SignedInteger(", ""),
+                ("Text(\"", ""),
+                ("\")", ""),
+                (")", ""),
+                (" }", ""),
+                (" ", ""),
+            ] {
+                s = s.replace(from, to);
+            }
+            s
+        }
+    }
+}
 
 pub(crate) fn seeded(label: &str) -> (EngineCore, CleanupGuard) {
     let (core, guard) = new_core(label);
@@ -903,4 +941,351 @@ fn sql_level_prepare_is_not_reachable_with_or_without_drop_constraint() {
     assert_eq!(code(&got.steps[0]), "42601");
     assert_eq!(got.steps[0], orc.steps[0]);
     assert_eq!(got.dumps, seed_dumps());
+}
+
+// ---- 制約 × 文の表（簡易・拡張の両入口。DROP を積んだ世界とオラクルの一致と絶対値の両方を固定する） ----
+
+const D_UAB: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_ab"];
+const D_UV: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_v_key"];
+const D_UPOS: &[&str] = &["ALTER TABLE u DROP CONSTRAINT u_pos"];
+const D_KN: &[&str] = &["ALTER TABLE kn DROP CONSTRAINT kn_fk"];
+const D_KA: &[&str] = &["ALTER TABLE ka DROP CONSTRAINT ka_fk"];
+const D_KD: &[&str] = &["ALTER TABLE kd DROP CONSTRAINT kd_fk"];
+const D_KA_KD: &[&str] = &[
+    "ALTER TABLE ka DROP CONSTRAINT ka_fk",
+    "ALTER TABLE kd DROP CONSTRAINT kd_fk",
+];
+const D_KN_KA_KD: &[&str] = &[
+    "ALTER TABLE kn DROP CONSTRAINT kn_fk",
+    "ALTER TABLE ka DROP CONSTRAINT ka_fk",
+    "ALTER TABLE kd DROP CONSTRAINT kd_fk",
+];
+const D_KN_KA: &[&str] = &[
+    "ALTER TABLE kn DROP CONSTRAINT kn_fk",
+    "ALTER TABLE ka DROP CONSTRAINT ka_fk",
+];
+const D_KN_KD: &[&str] = &[
+    "ALTER TABLE kn DROP CONSTRAINT kn_fk",
+    "ALTER TABLE kd DROP CONSTRAINT kd_fk",
+];
+const D_NONE: &[&str] = &[];
+
+/// 表の 1 件。`want` は文の SQLSTATE（`ok` は成功）、`commit` は COMMIT の結果、`after` は COMMIT 後の表の中身
+/// （[`DUMPS`] の添字と [`compact`] 形）。文が失敗するか COMMIT が失敗するなら、表は種のままであることも確かめる。
+struct Case {
+    name: &'static str,
+    drops: &'static [&'static str],
+    sql: &'static str,
+    want: &'static str,
+    commit: &'static str,
+    after: &'static [(usize, &'static str)],
+}
+
+const fn c(
+    name: &'static str,
+    drops: &'static [&'static str],
+    sql: &'static str,
+    want: &'static str,
+    after: &'static [(usize, &'static str)],
+) -> Case {
+    Case {
+        name,
+        drops,
+        sql,
+        want,
+        commit: "ok",
+        after,
+    }
+}
+
+/// 表を `Entry::Simple`・`Entry::Ext` の両方で、DROP を積んだ世界とオラクルへ流し、不一致を集めて報告する。
+fn run_cases(label: &str, cases: &[Case]) {
+    let seed = seed_dumps();
+    let mut bad = Vec::new();
+    for (i, cs) in cases.iter().enumerate() {
+        for (e, entry) in [Entry::Simple, Entry::Ext].into_iter().enumerate() {
+            let sc = Script::new(cs.drops, single(entry, &stmt(cs.sql)));
+            let got = play(&format!("{label}-{i}-{e}t"), &sc, true);
+            let orc = play(&format!("{label}-{i}-{e}o"), &sc, false);
+            let nd = cs.drops.len();
+            let tag = format!("{} [{entry:?}]: {}", cs.name, cs.sql);
+            if got.steps[..nd].iter().any(|r| r.is_err()) {
+                bad.push(format!("{tag}: drop failed: {:?}", &got.steps[..nd]));
+            }
+            if got.steps[nd..] != orc.steps[..] {
+                bad.push(format!(
+                    "{tag}: result tx={:?} oracle={:?}",
+                    &got.steps[nd..],
+                    orc.steps
+                ));
+            }
+            if got.commit != orc.commit || got.dumps != orc.dumps {
+                bad.push(format!(
+                    "{tag}: commit/contents differ: tx={:?} oracle={:?}",
+                    got.commit, orc.commit
+                ));
+            }
+            let last = got.steps.last().expect("steps");
+            if code(last) != cs.want {
+                bad.push(format!("{tag}: want {} got {last:?}", cs.want));
+                continue;
+            }
+            if cs.want == "ok" && code(&got.commit) != cs.commit {
+                bad.push(format!(
+                    "{tag}: want commit {} got {:?}",
+                    cs.commit, got.commit
+                ));
+            }
+            if cs.want != "ok" || cs.commit != "ok" {
+                if got.dumps != seed {
+                    bad.push(format!("{tag}: failed statement left contents"));
+                }
+                continue;
+            }
+            for (idx, exp) in cs.after {
+                let g = compact(&got.dumps[*idx]);
+                if g != *exp {
+                    bad.push(format!("{tag}: dump {idx} want {exp} got {g}"));
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} mismatches:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+const T_DUP_C1: &str = "[[1,c1,1,1],[2,c2,2,2],[3,c1,9,Null]]";
+
+#[test]
+fn unique_constraint_dropped_matches_oracle_for_every_statement() {
+    run_cases(
+        "sql3740-m-code",
+        &[
+            c("insert dup code", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)", "ok", &[(0, T_DUP_C1)]),
+            c("upsert code", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO UPDATE SET n = excluded.n", "42P10", &[]),
+            c("do nothing code", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO NOTHING", "42P10", &[]),
+            c("on constraint nothing", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT ON CONSTRAINT t_code DO NOTHING", "42704", &[]),
+            c("on constraint update", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT ON CONSTRAINT t_code DO UPDATE SET n = excluded.n", "42704", &[]),
+            c("bare do nothing", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT DO NOTHING", "ok", &[(0, T_DUP_C1)]),
+            c("dup id stays rejected", D_CODE, "INSERT INTO t (id, code, n) VALUES (1, 'x', 9)", "23505", &[]),
+            c("check stays", D_CODE, "INSERT INTO t (id, code, n) VALUES (3, 'x', -1)", "23514", &[]),
+            c("fk stays", D_CODE, "INSERT INTO t (id, code, n, pid) VALUES (3, 'x', 1, 99)", "23503", &[]),
+            c("update to dup code", D_CODE, "UPDATE t SET code = 'c2' WHERE id = 1", "ok", &[(0, "[[1,c2,1,1],[2,c2,2,2]]")]),
+            c("update check stays", D_CODE, "UPDATE t SET n = -1 WHERE id = 1", "23514", &[]),
+            c("delete", D_CODE, "DELETE FROM t WHERE id = 1", "ok", &[(0, "[[2,c2,2,2]]")]),
+            c("select", D_CODE, "SELECT id FROM t WHERE code = 'c1'", "ok", &[]),
+            c("truncate", D_CODE, "TRUNCATE t", "ok", &[(0, "[]")]),
+            c("insert select dup codes", D_CODE, "INSERT INTO t (id, code, n) SELECT id + 10, code, n FROM t", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2],[11,c1,1,Null],[12,c2,2,Null]]")]),
+            c("insert select pk conflict", D_CODE, "INSERT INTO t (id, code, n) SELECT id, code, n FROM t", "23505", &[]),
+            c("upsert id stays", D_CODE, "INSERT INTO t (id, code, n) VALUES (1, 'c1', 9) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "ok", &[(0, "[[1,c1,9,1],[2,c2,2,2]]")]),
+            c("on constraint pkey stays", D_CODE, "INSERT INTO t (id, code, n) VALUES (1, 'zz', 9) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING", "ok", &[]),
+            c("control: no drop upsert code", D_NONE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9) ON CONFLICT (code) DO UPDATE SET n = excluded.n", "ok", &[(0, "[[1,c1,9,1],[2,c2,2,2]]")]),
+            c("control: no drop dup code", D_NONE, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 9)", "23505", &[]),
+        ],
+    );
+}
+
+#[test]
+fn primary_key_dropped_matches_oracle_for_every_statement() {
+    run_cases(
+        "sql3740-m-pk",
+        &[
+            c("insert dup id", D_PK, "INSERT INTO t (id, code, n) VALUES (1, 'z', 9)", "ok", &[(0, "[[1,c1,1,1],[1,z,9,Null],[2,c2,2,2]]")]),
+            c("dup code stays", D_PK, "INSERT INTO t (id, code, n) VALUES (1, 'c1', 9)", "23505", &[]),
+            c("upsert id", D_PK, "INSERT INTO t (id, code, n) VALUES (1, 'z', 9) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "42P10", &[]),
+            c("on constraint pkey", D_PK, "INSERT INTO t (id, code, n) VALUES (1, 'z', 9) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING", "42704", &[]),
+            c("upsert code stays", D_PK, "INSERT INTO t (id, code, n) VALUES (7, 'c1', 9) ON CONFLICT (code) DO UPDATE SET n = excluded.n", "ok", &[(0, "[[1,c1,9,1],[2,c2,2,2]]")]),
+            c("bare do nothing inserts", D_PK, "INSERT INTO t (id, code, n) VALUES (1, 'z', 9) ON CONFLICT DO NOTHING", "ok", &[(0, "[[1,c1,1,1],[1,z,9,Null],[2,c2,2,2]]")]),
+            c("point select", D_PK, "SELECT code FROM t WHERE id = 1", "ok", &[]),
+            c("update by id", D_PK, "UPDATE t SET n = 5 WHERE id = 1", "ok", &[(0, "[[1,c1,5,1],[2,c2,2,2]]")]),
+            c("delete by id", D_PK, "DELETE FROM t WHERE id = 1", "ok", &[(0, "[[2,c2,2,2]]")]),
+            c("insert select dup id", D_PK, "INSERT INTO t (id, code) SELECT id, k FROM par WHERE id = 1", "ok", &[(0, "[[1,c1,1,1],[1,p1,Null,Null],[2,c2,2,2]]")]),
+            c("truncate", D_PK, "TRUNCATE t", "ok", &[(0, "[]")]),
+            c("update id to dup", D_PK, "UPDATE t SET id = 2 WHERE id = 1", "ok", &[(0, "[[2,c1,1,1],[2,c2,2,2]]")]),
+            c("check stays", D_PK, "INSERT INTO t (id, code, n) VALUES (3, 'x', -1)", "23514", &[]),
+            c("fk stays", D_PK, "INSERT INTO t (id, code, n, pid) VALUES (3, 'x', 1, 99)", "23503", &[]),
+            c("control: no drop dup id", D_NONE, "INSERT INTO t (id, code, n) VALUES (1, 'z', 9)", "23505", &[]),
+        ],
+    );
+}
+
+#[test]
+fn check_and_foreign_key_dropped_match_oracle_for_every_statement() {
+    run_cases(
+        "sql3740-m-ckfk",
+        &[
+            c("insert violating check", D_CK, "INSERT INTO t (id, code, n) VALUES (3, 'c3', -1)", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2],[3,c3,-1,Null]]")]),
+            c("update violating check", D_CK, "UPDATE t SET n = -1 WHERE id = 1", "ok", &[(0, "[[1,c1,-1,1],[2,c2,2,2]]")]),
+            c("update all violating check", D_CK, "UPDATE t SET n = -1", "ok", &[(0, "[[1,c1,-1,1],[2,c2,-1,2]]")]),
+            c("dup code stays", D_CK, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)", "23505", &[]),
+            c("dup id stays", D_CK, "INSERT INTO t (id, code, n) VALUES (1, 'c3', 3)", "23505", &[]),
+            c("fk stays", D_CK, "INSERT INTO t (id, code, n, pid) VALUES (3, 'c3', 3, 99)", "23503", &[]),
+            c("insert select violating check", D_CK, "INSERT INTO t (id, code, n) SELECT id + 10, k, id - 5 FROM par", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2],[11,p1,-4,Null],[12,p2,-3,Null]]")]),
+            c("upsert violating check", D_CK, "INSERT INTO t (id, code, n) VALUES (3, 'c1', -9) ON CONFLICT (code) DO UPDATE SET n = excluded.n", "ok", &[(0, "[[1,c1,-9,1],[2,c2,2,2]]")]),
+            c("on constraint check", D_CK, "INSERT INTO t (id, code, n) VALUES (3, 'c3', 3) ON CONFLICT ON CONSTRAINT t_ck DO NOTHING", "42704", &[]),
+            c("control: on constraint check before drop", D_NONE, "INSERT INTO t (id, code, n) VALUES (3, 'c3', 3) ON CONFLICT ON CONSTRAINT t_ck DO NOTHING", "42809", &[]),
+            c("delete", D_CK, "DELETE FROM t WHERE id = 1", "ok", &[(0, "[[2,c2,2,2]]")]),
+            c("truncate", D_CK, "TRUNCATE t", "ok", &[(0, "[]")]),
+            c("control: no drop check", D_NONE, "INSERT INTO t (id, code, n) VALUES (3, 'c3', -1)", "23514", &[]),
+            c("insert orphan", D_FK, "INSERT INTO t (id, code, n, pid) VALUES (3, 'c3', 3, 99)", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2],[3,c3,3,99]]")]),
+            c("delete parent keeps children", D_FK, "DELETE FROM par WHERE id = 1", "ok", &[(1, "[[2,p2]]"), (0, "[[1,c1,1,1],[2,c2,2,2]]")]),
+            c("update child to orphan", D_FK, "UPDATE t SET pid = 99", "ok", &[(0, "[[1,c1,1,99],[2,c2,2,99]]")]),
+            c("update parent key", D_FK, "UPDATE par SET id = 3 WHERE id = 1", "ok", &[(1, "[[2,p2],[3,p1]]")]),
+            c("truncate parent", D_FK, "TRUNCATE par", "ok", &[(1, "[]")]),
+            c("insert select orphan", D_FK, "INSERT INTO t (id, code, pid) SELECT id + 10, k, id + 98 FROM par", "ok", &[(0, "[[1,c1,1,1],[2,c2,2,2],[11,p1,Null,99],[12,p2,Null,100]]")]),
+            c("check stays", D_FK, "INSERT INTO t (id, code, n) VALUES (3, 'c3', -1)", "23514", &[]),
+            c("dup code stays", D_FK, "INSERT INTO t (id, code, n) VALUES (3, 'c1', 3)", "23505", &[]),
+            c("control: cascade delete before drop", D_NONE, "DELETE FROM par WHERE id = 1", "ok", &[(1, "[[2,p2]]"), (0, "[[2,c2,2,2]]")]),
+        ],
+    );
+}
+
+#[test]
+fn composite_and_column_unique_and_table_check_dropped_match_oracle() {
+    run_cases(
+        "sql3740-m-u",
+        &[
+            c("insert dup pair", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3')", "ok", &[(2, "[[1,a1,b1,v1],[2,a2,b2,v2],[3,a1,b1,v3]]")]),
+            c("dup v stays", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v1')", "23505", &[]),
+            c("check stays", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (0, 'a1', 'b1', 'v3')", "23514", &[]),
+            c("upsert pair", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3') ON CONFLICT (a, b) DO NOTHING", "42P10", &[]),
+            c("upsert pair reversed", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3') ON CONFLICT (b, a) DO NOTHING", "42P10", &[]),
+            c("on constraint pair", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3') ON CONFLICT ON CONSTRAINT u_ab DO NOTHING", "42704", &[]),
+            c("upsert v stays", D_UAB, "INSERT INTO u (id, a, b, v) VALUES (9, 'x', 'y', 'v1') ON CONFLICT (v) DO UPDATE SET a = 'z'", "ok", &[(2, "[[1,z,b1,v1],[2,a2,b2,v2]]")]),
+            c("control: dup pair", D_NONE, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3')", "23505", &[]),
+            c("insert dup v", D_UV, "INSERT INTO u (id, a, b, v) VALUES (3, 'a3', 'b3', 'v1')", "ok", &[(2, "[[1,a1,b1,v1],[2,a2,b2,v2],[3,a3,b3,v1]]")]),
+            c("dup pair stays", D_UV, "INSERT INTO u (id, a, b, v) VALUES (3, 'a1', 'b1', 'v3')", "23505", &[]),
+            c("upsert v", D_UV, "INSERT INTO u (id, a, b, v) VALUES (3, 'a3', 'b3', 'v1') ON CONFLICT (v) DO NOTHING", "42P10", &[]),
+            c("on constraint v key", D_UV, "INSERT INTO u (id, a, b, v) VALUES (3, 'a3', 'b3', 'v1') ON CONFLICT ON CONSTRAINT u_v_key DO NOTHING", "42704", &[]),
+            c("upsert pair stays", D_UV, "INSERT INTO u (id, a, b, v) VALUES (9, 'a1', 'b1', 'v9') ON CONFLICT (a, b) DO UPDATE SET v = 'w'", "ok", &[(2, "[[1,a1,b1,w],[2,a2,b2,v2]]")]),
+            c("insert id zero", D_UPOS, "INSERT INTO u (id, a, b, v) VALUES (0, 'a3', 'b3', 'v3')", "ok", &[(2, "[[0,a3,b3,v3],[1,a1,b1,v1],[2,a2,b2,v2]]")]),
+            c("update id negative", D_UPOS, "UPDATE u SET id = -5 WHERE id = 1", "ok", &[(2, "[[-5,a1,b1,v1],[2,a2,b2,v2]]")]),
+            c("dup pk stays", D_UPOS, "INSERT INTO u (id, a, b, v) VALUES (1, 'a3', 'b3', 'v3')", "23505", &[]),
+            c("control: id zero", D_NONE, "INSERT INTO u (id, a, b, v) VALUES (0, 'a3', 'b3', 'v3')", "23514", &[]),
+        ],
+    );
+}
+
+const KN_NULL: &str = "[[1,Null],[2,2]]";
+const K_SEED: &str = "[[1,1],[2,2]]";
+
+#[test]
+fn foreign_key_actions_and_deferred_commit_match_oracle() {
+    let del = "DELETE FROM par2 WHERE id = 1";
+    let upd = "UPDATE par2 SET id = 5 WHERE id = 1";
+    let mut deferred = c(
+        "deferred fk stays, commit fails",
+        D_NONE,
+        "INSERT INTO kd (id, pid) VALUES (3, 99)",
+        "ok",
+        &[],
+    );
+    deferred.commit = "23503";
+    let mut deferred_ka = c(
+        "only ka dropped, deferred kd fails at commit",
+        D_KA,
+        del,
+        "ok",
+        &[],
+    );
+    deferred_ka.commit = "23503";
+    let mut deferred_ka_upd = c(
+        "ka and kn dropped, deferred kd update fails at commit",
+        D_KN_KA,
+        upd,
+        "ok",
+        &[],
+    );
+    deferred_ka_upd.commit = "23503";
+    run_cases(
+        "sql3740-m-fk",
+        &[
+            c("no action blocks delete", D_KD, del, "23503", &[]),
+            c(
+                "no action blocks delete with kn and kd dropped",
+                D_KN_KD,
+                del,
+                "23503",
+                &[],
+            ),
+            deferred_ka,
+            deferred_ka_upd,
+            c(
+                "ka and kd dropped, set null applies",
+                D_KA_KD,
+                del,
+                "ok",
+                &[(6, "[[2]]"), (3, KN_NULL), (4, K_SEED), (5, K_SEED)],
+            ),
+            c(
+                "all dropped, set null does not apply",
+                D_KN_KA_KD,
+                del,
+                "ok",
+                &[(6, "[[2]]"), (3, K_SEED), (4, K_SEED), (5, K_SEED)],
+            ),
+            c(
+                "all dropped, update parent key",
+                D_KN_KA_KD,
+                upd,
+                "ok",
+                &[(6, "[[2],[5]]"), (3, K_SEED)],
+            ),
+            c("ka stays blocks update", D_KN_KD, upd, "23503", &[]),
+            deferred,
+            c(
+                "deferred dropped, orphan commit ok",
+                D_KD,
+                "INSERT INTO kd (id, pid) VALUES (3, 99)",
+                "ok",
+                &[(5, "[[1,1],[2,2],[3,99]]")],
+            ),
+            c(
+                "ka dropped, orphan ok",
+                D_KA,
+                "INSERT INTO ka (id, pid) VALUES (3, 99)",
+                "ok",
+                &[(4, "[[1,1],[2,2],[3,99]]")],
+            ),
+            c(
+                "kn dropped, orphan ok",
+                D_KN,
+                "INSERT INTO kn (id, pid) VALUES (3, 99)",
+                "ok",
+                &[(3, "[[1,1],[2,2],[3,99]]")],
+            ),
+            c(
+                "control: kn orphan before drop",
+                D_NONE,
+                "INSERT INTO kn (id, pid) VALUES (3, 99)",
+                "23503",
+                &[],
+            ),
+            c(
+                "control: ka orphan before drop",
+                D_NONE,
+                "INSERT INTO ka (id, pid) VALUES (3, 99)",
+                "23503",
+                &[],
+            ),
+            c(
+                "kn kept, orphan stays rejected after ka dropped",
+                D_KA,
+                "INSERT INTO kn (id, pid) VALUES (3, 99)",
+                "23503",
+                &[],
+            ),
+            c(
+                "truncate parent after fks dropped",
+                D_KN_KA_KD,
+                "TRUNCATE par2",
+                "ok",
+                &[(6, "[]")],
+            ),
+        ],
+    );
 }

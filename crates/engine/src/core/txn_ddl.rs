@@ -225,9 +225,10 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）（`USING PLAN` を伴う `SELECT`・ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する。
-/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`・`DROP CONSTRAINT`、SEQUENCE・
+/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
-/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。
+/// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
+/// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
 /// `DROP TABLE`・`DROP INDEX` のうち結線済みの形（`dropped`。Issue #3549）と、`DROP VIEW`（matview を道連れに
 /// しない CASCADE を含む。Issue #3720）は閉じず、重ね見が消えた表・ビューを「無い」とする。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、対象の名前・存在を含めない。
