@@ -195,6 +195,8 @@ const DDL: [&str; 2] = [
     "ALTER TABLE audit ADD COLUMN c INTEGER;",
 ];
 const COPY_SQL: &str = "COPY s.tt (id, body) FROM STDIN;";
+/// 確定後の autocommit の発火（トリガ本体が追加列を読めるかの断面）。
+const AUTO_INSERT: &str = "INSERT INTO s.tt (id, body) VALUES (9, 'z');";
 const DATA: &[u8] = b"1\tx\n2\ty\n";
 const TT_OK: [&str; 2] = ["1|x", "2|y"];
 const AUDIT_OK: [&str; 2] = ["1|5", "2|5"];
@@ -429,6 +431,8 @@ fn rollback_to_savepoint_forms() {
         ok(&mut a, "ROLLBACK TO before_ddl;", "ROLLBACK", b'T');
         ok(&mut a, "COMMIT;", "COMMIT", b'I');
         pristine(&mut a, false, "rollback to before ddl");
+        // COMMIT の後の autocommit の発火も DDL 前の形（`42703`）。
+        fails(&mut a, AUTO_INSERT, "42703", b'I');
     }
     // DDL の後の SAVEPOINT。
     {
@@ -481,6 +485,39 @@ fn rollback_to_savepoint_forms() {
         assert_eq!(r.status, b'E');
         ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
         pristine(&mut a, false, "restack");
+        fails(&mut a, AUTO_INSERT, "42703", b'I');
+    }
+    // 戻した後に完全な DDL を積み直す: COPY が通って COMMIT でき、確定後の autocommit の発火も DDL 後の形で通る。
+    {
+        let (addr, _g) = serve();
+        let mut a = connect(addr, "alice");
+        make_world(&mut a, DEFAULT_BODY);
+        ok(&mut a, "BEGIN;", "BEGIN", b'T');
+        ok(&mut a, "SAVEPOINT before_ddl;", "SAVEPOINT", b'T');
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'T');
+        }
+        let r = qc(&mut a, COPY_SQL, Copy::Data(DATA));
+        assert_eq!(r.tags, ["COPY 2"]);
+        ok(&mut a, "ROLLBACK TO before_ddl;", "ROLLBACK", b'T');
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'T');
+        }
+        let r = qc(&mut a, COPY_SQL, Copy::Data(DATA));
+        assert_eq!(
+            (r.tags.as_slice(), r.status),
+            (&["COPY 2".to_string()][..], b'T')
+        );
+        ok(&mut a, "COMMIT;", "COMMIT", b'I');
+        assert_eq!(
+            rows(&mut a, "SELECT id, body FROM s.tt ORDER BY id;"),
+            TT_OK
+        );
+        ok(&mut a, AUTO_INSERT, "INSERT 0 1", b'I');
+        assert_eq!(
+            rows(&mut a, "SELECT id, c FROM audit ORDER BY id;"),
+            ["1|5", "2|5", "9|5"]
+        );
     }
 }
 
@@ -835,4 +872,271 @@ fn extended_copy_after_ddl_is_0a000() {
     assert_eq!(status, b'E');
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
     pristine(&mut a, false, "after extended copy");
+}
+
+// ---- 他テナントの SCHEMA を指す文 ----
+
+/// bob が SCHEMA `hidden`・表 `hidden.secret`・1 行を持つ（`present`）、誰も持たない（`absent`）、alice 自身が持つ
+/// （`own`。陽性対照）世界を作る。
+fn foreign_world(addr: std::net::SocketAddr, a: &mut TcpStream, kind: &str) {
+    let create = |s: &mut TcpStream| {
+        ok(s, "CREATE SCHEMA hidden;", "CREATE SCHEMA", b'I');
+        ok(
+            s,
+            "CREATE TABLE hidden.secret (x INTEGER, id BIGINT);",
+            "CREATE TABLE",
+            b'I',
+        );
+    };
+    match kind {
+        "present" => {
+            let mut b = connect(addr, "bob");
+            create(&mut b);
+            ok(
+                &mut b,
+                "INSERT INTO hidden.secret (x, id) VALUES (7, 1);",
+                "INSERT 0 1",
+                b'I',
+            );
+        }
+        "own" => create(a),
+        _ => {}
+    }
+}
+
+const FOREIGN_STMTS: [(&str, &str); 3] = [
+    ("insert", "INSERT INTO hidden.secret (x, id) VALUES (1, 1);"),
+    ("alter", "ALTER TABLE hidden.secret ADD COLUMN z INTEGER;"),
+    ("copy", "COPY hidden.secret (x, id) FROM STDIN;"),
+];
+
+/// 世界ごとに新しいサーバーで、DDL 済みの文を明示 Tx（`explicit`）か 1 つの複数文メッセージで流した応答（と ROLLBACK）。
+fn foreign_transcript(kind: &str, stmt: &str, is_copy: bool, explicit: bool) -> Vec<Resp> {
+    let (addr, _g) = serve();
+    let mut a = connect(addr, "alice");
+    make_world(&mut a, DEFAULT_BODY);
+    foreign_world(addr, &mut a, kind);
+    // 他テナントの SCHEMA を指す COPY は `CopyInResponse` を送らない。alice 自身の表なら通る。
+    let copy = if kind == "own" {
+        Copy::Data(b"1\t1\n")
+    } else {
+        Copy::Never
+    };
+    let mut t = Vec::new();
+    if explicit {
+        ok(&mut a, "BEGIN;", "BEGIN", b'T');
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'T');
+        }
+        t.push(if is_copy {
+            qc(&mut a, stmt, copy)
+        } else {
+            q(&mut a, stmt)
+        });
+        t.push(q(&mut a, "ROLLBACK;"));
+    } else {
+        let joined = format!("{} {} {stmt}", DDL[0], DDL[1]);
+        t.push(qc(&mut a, &joined, copy));
+    }
+    if kind != "own" {
+        // 失敗した文は何も残さず、bob の行・定義も不変。
+        pristine(&mut a, false, "after foreign statement");
+        fails(&mut a, AUTO_INSERT, "42703", b'I');
+        if kind == "present" {
+            let mut b = connect(addr, "bob");
+            assert_eq!(peek(&mut b, "SELECT x, id FROM hidden.secret;"), "7|1");
+            assert_eq!(peek(&mut b, "SELECT z FROM hidden.secret;"), "42703");
+        }
+    }
+    t
+}
+
+/// 他テナントの SCHEMA を指す INSERT・COPY・ALTER TABLE は、DDL 済みの明示 Tx でも複数文メッセージでも、誰も持たない
+/// 世界と応答（SQLSTATE・文言・`ReadyForQuery` の状態・`CopyInResponse` の有無）が一致する（`3F000`）。alice 自身が
+/// 持つ世界（陽性対照）では INSERT・COPY は通り、ALTER は Tx 内の SCHEMA 配下の DDL として既知の拒否になる。
+// tracked: #3533
+#[test]
+fn statements_naming_a_foreign_schema_look_missing_over_the_wire() {
+    for (name, stmt) in FOREIGN_STMTS {
+        let is_copy = name == "copy";
+        for explicit in [true, false] {
+            let tag = format!("{name} explicit={explicit}");
+            let present = foreign_transcript("present", stmt, is_copy, explicit);
+            let absent = foreign_transcript("absent", stmt, is_copy, explicit);
+            assert_eq!(
+                present, absent,
+                "{tag}: indistinguishable from a missing SCHEMA"
+            );
+            let first = &present[0];
+            assert_eq!(
+                first.err,
+                Some((
+                    "3F000".to_string(),
+                    "schema does not exist: hidden".to_string()
+                )),
+                "{tag}"
+            );
+            assert!(!first.copy_in, "{tag}: no CopyInResponse");
+            assert_eq!(first.status, if explicit { b'E' } else { b'I' }, "{tag}");
+            if explicit {
+                assert_eq!(present[1].tags, ["ROLLBACK"], "{tag}");
+                assert_eq!(present[1].status, b'I', "{tag}");
+            }
+
+            let own = foreign_transcript("own", stmt, is_copy, explicit);
+            let r = &own[0];
+            match name {
+                "alter" => {
+                    let (code, msg) = r.err.clone().expect("rejected inside a transaction");
+                    assert_eq!(code, "0A000", "{tag} (own)");
+                    assert!(msg.contains("DDL on relations inside a schema"), "{msg}");
+                }
+                _ => {
+                    assert_eq!(r.err, None, "{tag} (own)");
+                    assert_eq!(r.copy_in, is_copy, "{tag} (own)");
+                    let want = if is_copy { "COPY 1" } else { "INSERT 0 1" };
+                    assert_eq!(r.tags.last().map(String::as_str), Some(want), "{tag} (own)");
+                    assert_eq!(r.status, if explicit { b'T' } else { b'I' }, "{tag} (own)");
+                }
+            }
+        }
+    }
+}
+
+// ---- データ不正・他テナントの同名の定義 ----
+
+/// DDL 済みの明示 Tx、または DDL を先に確定した世界で `COPY s.tt (...) FROM STDIN;` に `data` を送った応答。
+/// 最後に ROLLBACK し、確定済みの断面（DDL・行・監査）と autocommit の発火の SQLSTATE も記録する。
+fn data_transcript(data: &[u8], in_tx: bool) -> (Vec<Resp>, Vec<String>) {
+    let (addr, _g) = serve();
+    let mut a = connect(addr, "alice");
+    make_world(&mut a, DEFAULT_BODY);
+    if !in_tx {
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'I');
+        }
+    }
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    if in_tx {
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'T');
+        }
+    }
+    let r = qc(&mut a, COPY_SQL, Copy::Data(data));
+    let rollback = q(&mut a, "ROLLBACK;");
+    let after = vec![
+        peek(&mut a, "SELECT c FROM p;"),
+        peek(&mut a, "SELECT id FROM s.tt;"),
+        peek(&mut a, "SELECT id FROM audit;"),
+    ];
+    (vec![r, rollback], after)
+}
+
+/// DDL 済みの Tx の `COPY` に列不足・型不正の行を送ると、DDL を先に確定した世界と同じ SQLSTATE・文言で失敗し、
+/// `ReadyForQuery` は `E`。`ROLLBACK` で `I` に戻り、DDL・行・監査は残らない（1 行目が正しい形も含む）。
+/// `ROLLBACK TO` で戻せば、同じ Tx で正しいデータの `COPY` が通る。
+#[test]
+fn bad_copy_data_after_ddl_is_rejected_like_the_committed_world() {
+    let short = "invalid input: COPY record field count 1 does not match column count 2";
+    let cases: [(&str, &[u8], &str, &str); 3] = [
+        ("short_row", b"1\n", "22000", short),
+        (
+            "bad_type",
+            b"abc\tx\n",
+            "22P02",
+            "invalid text representation: invalid input syntax for integer column \"id\"",
+        ),
+        ("second_row_short", b"1\tx\n2\n", "22000", short),
+    ];
+    for (name, data, want_code, want_msg) in cases {
+        let (a, a_after) = data_transcript(data, true);
+        let (b, b_after) = data_transcript(data, false);
+        assert_eq!(a, b, "{name}: A and B must agree");
+        assert_eq!(
+            a[0].err,
+            Some((want_code.to_string(), want_msg.to_string())),
+            "{name}"
+        );
+        assert!(a[0].copy_in, "{name}");
+        assert_eq!(a[0].status, b'E', "{name}");
+        assert_eq!(a[1].tags, ["ROLLBACK"], "{name}");
+        assert_eq!(a[1].status, b'I', "{name}");
+        // A は DDL ごと消え（`p.c` が無い）、B は確定済みの DDL が残る。どちらも行・監査は無い。
+        assert_eq!(a_after, ["42703", "", ""], "{name}: A after");
+        assert_eq!(b_after, ["", "", ""], "{name}: B after");
+    }
+
+    // 失敗の後に `ROLLBACK TO` で戻せば、同じ Tx で正しい COPY が通る。
+    let (addr, _g) = serve();
+    let mut a = connect(addr, "alice");
+    make_world(&mut a, DEFAULT_BODY);
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    for d in DDL {
+        ok(&mut a, d, "ALTER TABLE", b'T');
+    }
+    ok(&mut a, "SAVEPOINT after_ddl;", "SAVEPOINT", b'T');
+    let r = qc(&mut a, COPY_SQL, Copy::Data(b"1\tx\n2\n"));
+    assert_eq!(r.status, b'E');
+    ok(&mut a, "ROLLBACK TO after_ddl;", "ROLLBACK", b'T');
+    assert!(rows(&mut a, "SELECT id FROM s.tt;").is_empty());
+    let r = qc(&mut a, COPY_SQL, Copy::Data(DATA));
+    assert_eq!(
+        (r.tags.as_slice(), r.status),
+        (&["COPY 2".to_string()][..], b'T')
+    );
+    ok(&mut a, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(
+        rows(&mut a, "SELECT id, c FROM audit ORDER BY id;"),
+        AUDIT_OK
+    );
+}
+
+/// alice の `COPY` の応答は、bob が同名の SCHEMA `s`・表 `s.tt`・同じキーの行を持つ世界と持たない世界で一致する
+/// （タグ・文言・`ReadyForQuery`）。成功（`COPY 2`）と、同じキーの再投入の重複（`23505`）の両方で比べ、bob の行は不変。
+#[test]
+fn copy_response_is_the_same_whether_or_not_bob_has_the_same_names() {
+    let transcript = |bob_has: bool| -> (Vec<Resp>, Vec<String>) {
+        let (addr, _g) = serve();
+        let mut a = connect(addr, "alice");
+        make_world(&mut a, DEFAULT_BODY);
+        let mut b = connect(addr, "bob");
+        if bob_has {
+            ok(&mut b, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+            ok(
+                &mut b,
+                "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT);",
+                "CREATE TABLE",
+                b'I',
+            );
+            ok(
+                &mut b,
+                "INSERT INTO s.tt (id, body) VALUES (1, 'b1'), (2, 'b2');",
+                "INSERT 0 2",
+                b'I',
+            );
+        }
+        ok(&mut a, "BEGIN;", "BEGIN", b'T');
+        for d in DDL {
+            ok(&mut a, d, "ALTER TABLE", b'T');
+        }
+        let mut t = vec![qc(&mut a, COPY_SQL, Copy::Data(DATA))];
+        // 同じキーの再投入（alice 自身の行との重複。bob の行とは無関係に判定される）。
+        t.push(qc(&mut a, COPY_SQL, Copy::Data(b"1\tagain\n")));
+        t.push(q(&mut a, "ROLLBACK;"));
+        (
+            t,
+            vec![peek(&mut b, "SELECT id, body FROM s.tt ORDER BY id;")],
+        )
+    };
+    let (present, bob_present) = transcript(true);
+    let (absent, bob_absent) = transcript(false);
+    assert_eq!(present, absent, "alice must not observe bob's names");
+    assert_eq!(present[0].tags, ["COPY 2"]);
+    assert_eq!(present[0].status, b'T');
+    assert_eq!(present[1].err.as_ref().map(|e| e.0.as_str()), Some("23505"));
+    assert_eq!(present[1].status, b'E');
+    assert_eq!(present[2].status, b'I');
+    // bob の行は不変（持つ世界）、持たない世界では bob に表が見えない。
+    assert_eq!(bob_present, ["1|b1;2|b2"]);
+    assert_eq!(bob_absent, ["3F000"]);
 }
