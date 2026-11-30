@@ -936,16 +936,12 @@ fn retaking_a_dropped_view_name_is_strict_and_leaves_no_old_acl_after_commit() {
     }
 }
 
-/// SERIAL の暗黙 SEQUENCE 名・UNIQUE／PRIMARY KEY の自動索引名が消したビュー名と一致する形。ビューは SEQUENCE・
-/// 索引と別の名前空間のため自動コミットでも衝突せず、Tx でも同じ。COMMIT 後に旧ビューの GRANT が新しい
-/// オブジェクト名の参照に効かない（応答が自動コミットの世界と一致する）。
+/// UNIQUE／PRIMARY KEY の自動索引名が消したビュー名と一致する形。索引名（制約名）は関係の名前空間に載らず
+/// 自動コミットでも衝突しないため、Tx でも受理のまま。COMMIT 後に旧ビューの GRANT が新しいオブジェクト名の
+/// 参照に効かない（応答が自動コミットの世界と一致する）。SERIAL の暗黙 SEQUENCE 名の一致は別（下のテスト）。
 #[test]
-fn view_named_like_an_implicit_sequence_or_index_leaves_no_old_acl() {
+fn view_named_like_an_implicit_index_leaves_no_old_acl() {
     for (vname, table_sql) in [
-        (
-            "sr_id_seq",
-            "CREATE TABLE sr (id SERIAL PRIMARY KEY, body TEXT)",
-        ),
         (
             "ux_pkey",
             "CREATE TABLE ux (id BIGINT PRIMARY KEY, body TEXT)",
@@ -994,6 +990,56 @@ fn view_named_like_an_implicit_sequence_or_index_leaves_no_old_acl() {
             assert_eq!(got, auto_resp(&base, who, &q), "{vname} {:?}", who.role);
             assert_eq!(got, Resp::Err("42P01", format!("undefined table: {vname}")));
         }
+    }
+}
+
+/// SERIAL の暗黙 SEQUENCE 名が消したビュー名と一致する形（Issue #3741）。SEQUENCE はビューと同じ関係の名前空間に
+/// 載るため、Tx では確定済みカタログの旧ビュー定義・ACL が後続文に効かないよう、後続の非 DDL 文は固定文言の
+/// `0A000` にする。後続文なしの COMMIT 後は自動コミットの世界と一致し、旧ビューの GRANT が新しい表の参照に効かない。
+#[test]
+// tracked: #3693
+fn view_named_like_an_implicit_sequence_is_strict_in_the_txn() {
+    let vname = "sr_id_seq";
+    let table_sql = "CREATE TABLE sr (id SERIAL PRIMARY KEY, body TEXT)";
+    let mk = |l: &str| {
+        let (core, g) = acl_world(l, "granted", false);
+        auto_as(
+            &core,
+            OWN,
+            &format!("CREATE VIEW {vname} AS SELECT id, body FROM u"),
+        );
+        auto_as(&core, OWN, &format!("GRANT SELECT, INSERT ON {vname} TO r"));
+        (core, g)
+    };
+    let (base, _g1) = mk("sql3720-sq-base");
+    auto_as(&base, OWN, &format!("DROP VIEW {vname}"));
+    auto_as(&base, OWN, table_sql);
+    let (core, _g2) = mk("sql3720-sq-txn");
+    let drop_sql = format!("DROP VIEW {vname}");
+    let r = txn_script(
+        &core,
+        OWN,
+        &[
+            "BEGIN",
+            &drop_sql,
+            table_sql,
+            "SELECT id FROM u",
+            "ROLLBACK",
+        ],
+    );
+    assert_eq!(
+        r[2],
+        Resp::Done("CreateTable(CreateTableOutcome)".into()),
+        "{vname}"
+    );
+    assert!(matches!(&r[3], Resp::Err("0A000", _)), "{:?}", r[3]);
+    let r = txn_script(&core, OWN, &["BEGIN", &drop_sql, table_sql, "COMMIT"]);
+    assert_eq!(r[3], Resp::Done("Commit".into()), "{vname}");
+    for who in [OWN, RR] {
+        let q = format!("SELECT id FROM {vname}");
+        let got = auto_resp(&core, who, &q);
+        assert_eq!(got, auto_resp(&base, who, &q), "{vname} {:?}", who.role);
+        assert_eq!(got, Resp::Err("42P01", format!("undefined table: {vname}")));
     }
 }
 

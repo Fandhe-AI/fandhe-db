@@ -698,6 +698,27 @@ pub(super) fn check_extended_enforced_after_ddl(
     check_extended_execute_after_ddl(txn, parsed, false)
 }
 
+/// `ALTER TABLE` が追加する SERIAL・IDENTITY 列の名前（単独・複数アクション。Issue #3741）。
+fn added_sequence_columns(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> Vec<&str> {
+    use crate::sql::allowlist::ValidatedAlterTable as V;
+    match stmt {
+        V::AddColumn(a) if a.serial.is_some() || a.identity.is_some() => {
+            vec![a.column_name.as_str()]
+        }
+        V::Multiple(m) => m
+            .actions
+            .iter()
+            .filter_map(|act| match act {
+                V::AddColumn(a) if a.serial.is_some() || a.identity.is_some() => {
+                    Some(a.column_name.as_str())
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl EngineCore {
     /// 関係の作成が、同じ Tx で `DROP` した名前の再利用か（Issue #3549）。`dropped` の Tx に限り、作った関係のキーが
     /// 確定済みカタログに在るか（= 確定済みの関係を消して作り直した）を点引きで判定する。判定はカタログだけで行い、
@@ -713,6 +734,43 @@ impl EngineCore {
         self.storage
             .relation_name_exists(key)
             .map_err(|_| internal())
+    }
+
+    /// `CREATE TABLE`・`ADD COLUMN` が自動命名した暗黙 SEQUENCE（SERIAL・IDENTITY）の名前が、同じ Tx で消した
+    /// 関係の名前の取り直しか（Issue #3741。`reuses_dropped_name` の自動命名版）。`dropped` の Tx に限り、
+    /// 本体成功後の write txn から表スキーマを読み、対象列（`only_columns` が `Some` ならその列だけ）の
+    /// 採番 DEFAULT が指す SEQUENCE 名を確定済みカタログの関係名に照らす。UNIQUE・PRIMARY KEY の自動名は
+    /// 関係の名前空間に載らないため対象外。判定はカタログだけで行い、読み取りの失敗は固定文言の内部エラー（fail-closed）。
+    pub(super) fn auto_names_reuse_dropped(
+        &self,
+        txn: &SessionTransaction<'_>,
+        table_key: &str,
+        only_columns: Option<&[&str]>,
+    ) -> Result<bool, SqlSurfaceError> {
+        if !txn.ddl_dropped() {
+            return Ok(false);
+        }
+        let write_txn = txn.write_txn().ok_or_else(internal)?;
+        // 最終スキーマの DEFAULT ではなく所有者で引く（同じ文の `DROP DEFAULT`・`SET DEFAULT` で DEFAULT が
+        // 消えても暗黙 SEQUENCE は残るため。Issue #3741）。
+        let names = crate::catalog::sequence::owned_sequence_names_in_txn(
+            write_txn,
+            table_key,
+            only_columns,
+        )
+        .map_err(|e| match e {
+            // 中断（文の期限・切断）は内部エラーに潰さず 57014 のまま返す（呼び出し元が Tx を `Failed` にする）。
+            crate::catalog::CatalogError::Interrupted(reason) => {
+                SqlSurfaceError::QueryCanceled { reason }
+            }
+            _ => internal(),
+        })?;
+        for seq in &names {
+            if self.reuses_dropped_name(txn, seq)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 明示・暗黙 Tx の表・索引の DDL を、Tx の共有 write txn へ積む（`execute_in_active_txn_inner` の
@@ -874,7 +932,16 @@ impl EngineCore {
                 )?;
                 // Issue #3549: 同じ Tx で消した名前の再作成は、ポリシー・トリガ・`nextval` などが確定済みカタログを
                 // 名前で引くため厳格側（`removed`）に倒す（受け皿は #3533）。`IF NOT EXISTS` の no-op は対象外。
-                let reused = !existing_noop && self.reuses_dropped_name(txn, &stmt.table_name)?;
+                // Issue #3741: SERIAL・IDENTITY の暗黙 SEQUENCE の自動名も同じ扱い（UNIQUE・PRIMARY KEY の自動名は
+                // 関係の名前空間に載らないため対象外）。
+                // 採番列（SERIAL・IDENTITY）の無い表は暗黙 SEQUENCE を作らないため、SEQUENCE 定義の走査
+                // （無関係な定義の破損・中断の影響を受ける）には入らない。
+                let has_sequence_columns =
+                    !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty();
+                let reused = !existing_noop
+                    && (self.reuses_dropped_name(txn, &stmt.table_name)?
+                        || (has_sequence_columns
+                            && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
                 }
@@ -974,7 +1041,19 @@ impl EngineCore {
                     crate::sql::allowlist::ValidatedAlterTable::RenameTable(_)
                         | crate::sql::allowlist::ValidatedAlterTable::RenameColumn(_)
                 );
-                txn.mark_ddl_done(removes_name, evict);
+                // Issue #3741: `ADD COLUMN` の SERIAL・IDENTITY が自動命名した SEQUENCE が消した名前を取り直す形も
+                // 同じく厳格側に倒す。追加した採番列だけを読む（他のアクションでは読み取りを増やさない）。
+                let auto_reused = if changed {
+                    let added = added_sequence_columns(stmt);
+                    if added.is_empty() {
+                        false
+                    } else {
+                        self.auto_names_reuse_dropped(txn, table_name, Some(&added))?
+                    }
+                } else {
+                    false
+                };
+                txn.mark_ddl_done(removes_name || auto_reused, evict);
                 Ok(SqlOutcome::AlterTable(outcome))
             }
             ParsedSql::CreateIndex(stmt) => {
