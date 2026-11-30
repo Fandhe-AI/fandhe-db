@@ -40,6 +40,7 @@ mod sql3702_txn_restart_numbering;
 mod sql3719_txn_trigger_body_schema;
 mod sql3720_txn_after_drop_view;
 mod sql3721_txn_explain_after_drop;
+mod sql3739_txn_insert_trigger_entries;
 mod sql3740_drop_constraint_boundaries;
 mod sql3740_drop_constraint_matrix;
 mod sql3740_txn_after_drop_constraint;
