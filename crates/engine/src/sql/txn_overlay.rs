@@ -182,9 +182,19 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         sql: &str,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, session, || {
+        Self::enter_with(storage, txn, path_active_of(session), || {
             statement_may_reference_relations(sql)
         })
+    }
+
+    /// COPY FROM の確定（CopyDone 後の書き込み区間。Issue #3719）用の版。確定処理はセッションを受け取らないため、
+    /// `search_path` の状態が分からない前提で安全側（走査が要る側）の真を渡す。`removed`・`dropped` の Tx の COPY は
+    /// 開始時に拒否済みなので、非表の関係の走査は通常起きない。DDL を積んでいない Tx では `None`（挙動不変）。
+    pub(crate) fn enter_for_copy_commit(
+        storage: &Storage,
+        txn: &SessionTransaction<'_>,
+    ) -> Result<Option<Self>, SqlSurfaceError> {
+        Self::enter_with(storage, txn, true, || true)
     }
 
     /// [`Self::enter`] の、SQL テキストを持たない入口用の版（拡張クエリの Bind・Describe・Execute。Issue #3551）。
@@ -196,10 +206,15 @@ impl TxnCatalogOverlayScope {
         session: &SessionState,
         base_tokens: Option<&[crate::sql::lexer::Token]>,
     ) -> Result<Option<Self>, SqlSurfaceError> {
-        Self::enter_with(storage, txn, session, || match base_tokens {
-            Some(tokens) => crate::sql::search_path::may_reference_relations(tokens),
-            None => true,
-        })
+        Self::enter_with(
+            storage,
+            txn,
+            path_active_of(session),
+            || match base_tokens {
+                Some(tokens) => crate::sql::search_path::may_reference_relations(tokens),
+                None => true,
+            },
+        )
     }
 
     /// 重ね見を張る本体。`may_reference_relations` は文が関係を参照しうるか（`view_definition` 用の走査の要否。
@@ -207,7 +222,7 @@ impl TxnCatalogOverlayScope {
     fn enter_with(
         storage: &Storage,
         txn: &SessionTransaction<'_>,
-        session: &SessionState,
+        path_active: bool,
         may_reference_relations: impl FnOnce() -> bool,
     ) -> Result<Option<Self>, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
@@ -230,8 +245,6 @@ impl TxnCatalogOverlayScope {
         // 走りうるセッション）は、消えたビューを `view_definition` が判定できるよう、関係を参照しうる文で非表の関係の
         // キーを読む。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る
         // （受け皿は #3533）。名前解決の存在判定は走査せず、`exists` が [`NonTableProbe`] で点照会する（Issue #3633）。
-        let path_active =
-            session.search_path_may_hold_tenant_schema() || session.search_path_hides_public();
         let may_lose_views = txn.ddl_dropped() || (txn.ddl_removed() && path_active);
         let non_table_scanned = may_lose_views && may_reference_relations();
         let non_table_relations = if non_table_scanned {
@@ -252,6 +265,11 @@ impl TxnCatalogOverlayScope {
         });
         Ok(Some(Self { prev }))
     }
+}
+
+/// セッションの `search_path` が SCHEMA の解決を走らせうるか（非表の関係の走査の要否の判定材料）。
+fn path_active_of(session: &SessionState) -> bool {
+    session.search_path_may_hold_tenant_schema() || session.search_path_hides_public()
 }
 
 impl Drop for TxnCatalogOverlayScope {
