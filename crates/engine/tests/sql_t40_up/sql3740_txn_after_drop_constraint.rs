@@ -287,6 +287,7 @@ fn re_adding_constraint_detects_duplicates_written_while_dropped() {
     tx_ok(&core, &mut s, &mut t, "ROLLBACK");
 }
 
+/// tracked: #3693
 #[test]
 fn dropped_constraint_name_is_not_a_relation_and_if_exists_is_unsupported() {
     let (core, _g) = setup("sql3740-name");
