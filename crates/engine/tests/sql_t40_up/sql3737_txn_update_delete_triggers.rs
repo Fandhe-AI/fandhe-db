@@ -221,6 +221,8 @@ fn trigger(name: &str, when: &str, target: &str, level: &str, func: &str) -> Str
 
 /// 発火の位置（BEFORE・AFTER × ROW・STATEMENT × UPDATE・DELETE）・`WHEN`・`UPDATE OF`・NEW の書き換え・
 /// `RETURNING`・外部キーの波及先が、オラクルと一致し、発火件数（監査表の行数）が絶対値で固定される。
+// 0A000 は「拒否が消えたこと」の否定検査にだけ現れる（拒否の固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn firing_matrix_matches_the_committed_ddl_oracle() {
     // (ラベル, トリガ DDL, 文列, 期待する監査表の行数)
@@ -309,6 +311,8 @@ fn firing_matrix_matches_the_committed_ddl_oracle() {
 }
 
 /// 本体が読む表の DDL（同じ Tx で足した列・作った表）と、本体が消えた表を読む形（両世界とも同じ SQLSTATE）。
+// 0A000 は「拒否が消えたこと」の否定検査にだけ現れる（拒否の固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn trigger_body_reads_tables_changed_in_the_same_txn() {
     let extra = [
@@ -472,6 +476,8 @@ fn tenant_boundary_holds_for_fired_triggers() {
 }
 
 /// `EXPLAIN ANALYZE UPDATE`・`DELETE` も発火し、拡張クエリ・簡易クエリの両方でオラクルと一致する。
+// 0A000 は「拒否が消えたこと」の否定検査にだけ現れる（拒否の固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn explain_analyze_fires_triggers_like_the_oracle() {
     let extra = [
@@ -583,6 +589,8 @@ fn body_reading_a_dropped_table_matches_the_committed_drop() {
 /// NOT NULL 列への `SET c = NULL` を BEFORE ROW トリガが補正する形（NOT NULL 検査の延期。確定済みのトリガ定義を読む
 /// `defer_not_null_scope_for_update`）は、DDL を同じ Tx に積んでも確定させた世界と同じ結果になる。補正するトリガが
 /// 無い・補正しない列では `23502` のまま。
+// 0A000 は「拒否が消えたこと」の否定検査にだけ現れる（拒否の固定ではない）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn not_null_deferral_follows_before_row_triggers_after_ddl() {
     let fix = [
