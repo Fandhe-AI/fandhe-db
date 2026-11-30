@@ -2151,7 +2151,16 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   現状の設計では到達できない（その事実を `acl_enforced_role_cannot_reach_the_dropped_state` が固定する）。拒否後の表の中身の不変は、Tx 内の savepoint 巻き戻しでも
   消えるため「実行前の拒否」の直接の証明ではない。
 - **比較していない形**: `USING PLAN` を伴う `SELECT`・`EXPLAIN (VERBOSE)`・`EXPLAIN INSERT ... SELECT`・`UPDATE ... FROM`／`DELETE ... USING`・`COPY` は拒否のまま（上の受け皿）。
-  `DROP VIEW` の後の `EXPLAIN` は #3720 の後に足す。
+  `DROP VIEW` の後の `EXPLAIN` は #3720（#3733）の結線で受理され、下の「DROP VIEW の後」で固定した。
+- **DROP VIEW の後（#3720 の結線後）**: 追加で固定した範囲は、消えたビュー（`public.` 修飾も）への `EXPLAIN`・`EXPLAIN ANALYZE`（SELECT・INSERT・UPDATE・DELETE）と実行が
+  DROP 確定後の世界と文言まで一致した `42P01`、`search_path` の後順位に同名の表があればその表の計画・結果、基表の `EXPLAIN`・`EXPLAIN ANALYZE`・実行の一致、
+  CASCADE の連鎖（`42P01`・基表は受理）と matview を道連れにした CASCADE（`removed` のまま基表の `EXPLAIN` も `0A000`。受け皿 #3693）、`ROLLBACK`・DROP の前後の
+  savepoint への `ROLLBACK TO`、DROP の前後に Parse した拡張クエリと簡易クエリの一致、他テナントの SCHEMA の `hidden.v` の有無で応答が同一であること。
+  `view_definition_overlaid`（書き込み先の分類）と `reclassify_dropped_index_name`（索引名の再分類）は、前者が write txn のカタログに無いビュー名を `None` とし、
+  後者は `WrongObjectType` を受けたときだけ働くため、二重に適用されず判定順も衝突しなかった（消えたビュー名は `42P01`、消えた索引名は従来どおり `42P01`）。
+- **生存ビューは閉じたまま**: `DROP VIEW`・`DROP TABLE`・`DROP INDEX` の後、残ったビュー（自動更新可・不可・INSTEAD OF トリガ付きの SCHEMA 配下）への読み取り・
+  `EXPLAIN ANALYZE` を含む書き込みはすべて実行前に `0A000`（ビュー展開は #3550 から既存の拒否）。オラクルが受理する形も `0A000` で閉じ、トリガを素通りして実行される形は無く、
+  COMMIT 後の基表・SCHEMA の表の中身も不変。ビューへの `EXPLAIN INSERT`／`UPDATE`／`DELETE` は DROP の有無によらずオラクルと同じ拒否。
 - **監査**: security-auditor が 09fc1678 を読み取り専用で監査。P0 なし。P1 は比較基準の読み替え（上の「一致」の定義）、P2 は COPY 拒否固定の欠落と
   `EXPLAIN ANALYZE`・`search_path` のテスト不足で、いずれも上のとおり対応した。
 

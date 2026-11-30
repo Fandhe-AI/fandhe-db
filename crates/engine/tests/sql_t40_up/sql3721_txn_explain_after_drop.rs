@@ -1520,3 +1520,432 @@ fn scalar_and_hnsw_shapes_match_oracle_results_and_ddl_tx_display() {
         "the oracle must show index plans for at least one shape"
     );
 }
+
+const VIEW_SETUP: [&str; 13] = [
+    "CREATE VIEW va AS SELECT id, body FROM t",
+    "CREATE VIEW vn AS SELECT id, count(*) AS c FROM t GROUP BY id",
+    "CREATE VIEW vb AS SELECT id FROM va",
+    "CREATE SCHEMA s",
+    "CREATE TABLE s.bt (id BIGINT PRIMARY KEY, body TEXT)",
+    "INSERT INTO s.bt (id, body) VALUES (1, 'x') USING OPERATION_ID 'sbt1'",
+    "CREATE VIEW s.vauto AS SELECT id, body FROM s.bt",
+    "CREATE VIEW s.vagg AS SELECT id, count(*) AS c FROM s.bt GROUP BY id",
+    "CREATE FUNCTION f_io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+    "CREATE TRIGGER g_i INSTEAD OF INSERT ON s.vagg FOR EACH ROW EXECUTE FUNCTION f_io()",
+    "CREATE TRIGGER g_u INSTEAD OF UPDATE ON s.vagg FOR EACH ROW EXECUTE FUNCTION f_io()",
+    "CREATE TRIGGER g_d INSTEAD OF DELETE ON s.vagg FOR EACH ROW EXECUTE FUNCTION f_io()",
+    "CREATE TABLE s.dummy (id BIGINT PRIMARY KEY)",
+];
+
+/// `DROP VIEW` の後の、ビューを対象にした `EXPLAIN` 系・実行の全形（SELECT・INSERT・UPDATE・DELETE）。
+fn dropped_view_forms(v: &str, cols: &str, vals: &str, set: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for body in [
+        format!("SELECT id FROM {v}"),
+        format!("INSERT INTO {v} ({cols}) VALUES ({vals}) USING OPERATION_ID 'dv-{v}'"),
+        format!("UPDATE {v} SET {set} WHERE id = 1"),
+        format!("DELETE FROM {v} WHERE id = 1"),
+    ] {
+        out.push(format!("EXPLAIN {body}"));
+        out.push(format!("{ANALYZE} {body}"));
+        out.push(body);
+    }
+    out
+}
+
+/// #3720 × #3721: `DROP VIEW` の後の、消えたビューへの `EXPLAIN`・`EXPLAIN ANALYZE`（SELECT・INSERT・UPDATE・DELETE）と
+/// 実行は、修飾名（`public.`）も含め `42P01` で、DROP を確定させた世界と文言まで一致する。
+#[test]
+fn explain_of_a_dropped_view_is_42p01_like_oracle() {
+    for (label, drop_sql, names) in [("pub", "DROP VIEW vn", &["vn", "public.vn"][..])] {
+        let mut stmts = Vec::new();
+        for n in names {
+            stmts.extend(dropped_view_forms(n, "id, c", "11, 1", "c = 3"));
+        }
+        let got = differential(&Spec {
+            label: &format!("sql3721-dv-{label}"),
+            setup: &VIEW_SETUP,
+            session: &[],
+            drop_sql: &[drop_sql],
+            stmts: stmts.clone(),
+            guard: true,
+            dumps: &["SELECT id, body, grp FROM t ORDER BY id"],
+        });
+        for (i, st) in stmts.iter().enumerate() {
+            assert!(
+                got[i].as_ref().is_err_and(|e| e.starts_with("42P01")),
+                "{label}: {st}: {:?}",
+                got[i]
+            );
+        }
+    }
+}
+
+/// `search_path = public, s` で、消えた public のビューと同名の表が `s` にあると、その表の計画・結果になる（オラクルと一致）。
+/// 同名の表が `s` に無ければ `42P01`。
+#[test]
+fn dropped_view_name_falls_through_to_a_later_search_path_table_like_oracle() {
+    let stmts = strings(&[
+        "EXPLAIN SELECT id FROM vp",
+        "EXPLAIN SELECT id, other FROM vp",
+        "EXPLAIN SELECT body FROM vp",
+        &format!("{ANALYZE} SELECT id FROM vp"),
+        "SELECT id, other FROM vp ORDER BY id",
+        &format!("{ANALYZE} INSERT INTO vp (id, other) VALUES (5, 'o') USING OPERATION_ID 'fp5'"),
+        &format!("{ANALYZE} UPDATE vp SET other = 'q' WHERE id = 1"),
+        &format!("{ANALYZE} DELETE FROM vp WHERE id = 1"),
+        "EXPLAIN SELECT id FROM public.vp",
+    ]);
+    for (name, extra, shadow) in [
+        (
+            "with",
+            &["CREATE TABLE s.vp (id BIGINT PRIMARY KEY, other TEXT)"][..],
+            true,
+        ),
+        ("without", &[][..], false),
+    ] {
+        let mut setup = vec![
+            "CREATE SCHEMA s",
+            "CREATE VIEW vp AS SELECT id, body FROM t",
+        ];
+        setup.extend_from_slice(extra);
+        let got = differential(&Spec {
+            label: &format!("sql3721-fall-{name}"),
+            setup: &setup,
+            session: &["SET search_path TO public, s"],
+            drop_sql: &["DROP VIEW vp"],
+            stmts: stmts.clone(),
+            guard: true,
+            dumps: &["SELECT id FROM t ORDER BY id"],
+        });
+        assert_eq!(got[0].is_ok(), shadow, "{name}: {:?}", got[0]);
+        assert_eq!(
+            got[8].is_ok(),
+            false,
+            "{name}: public.vp must stay gone: {:?}",
+            got[8]
+        );
+        assert!(got[8].as_ref().is_err_and(|e| e.starts_with("42P01")));
+        if !shadow {
+            assert!(
+                got[0].as_ref().is_err_and(|e| e.starts_with("42P01")),
+                "{:?}",
+                got[0]
+            );
+        }
+    }
+}
+
+/// 基表の `EXPLAIN`・`EXPLAIN ANALYZE`・実行は、`DROP VIEW` の後もオラクルと一致する（集計を含まない形）。
+#[test]
+fn base_table_explain_after_drop_view_matches_oracle() {
+    let mut stmts: Vec<String> = FORMS.iter().map(|f| f.to_string()).collect();
+    stmts.extend([
+        format!("{ANALYZE} UPDATE t SET body = 'u' WHERE id = 1"),
+        format!("{ANALYZE} DELETE FROM t WHERE id = 2"),
+        format!(
+            "{ANALYZE} INSERT INTO t (id, body, grp) VALUES (3, 'c', 3) USING OPERATION_ID 'bt3'"
+        ),
+        format!("{ANALYZE} SELECT id FROM t WHERE id = 1"),
+        "SELECT id, body, grp FROM t ORDER BY id".to_string(),
+    ]);
+    let got = differential(&Spec {
+        label: "sql3721-dv-base",
+        setup: &VIEW_SETUP,
+        session: &[],
+        drop_sql: &["DROP VIEW vn"],
+        stmts: stmts.clone(),
+        guard: false,
+        dumps: &["SELECT id, body, grp FROM t ORDER BY id"],
+    });
+    assert!(got.iter().all(|r| r.is_ok()), "{got:?}");
+}
+
+/// `CASCADE` の連鎖（`va` の依存先 `vb` も消える）は `dropped` のまま、両方 `42P01`・基表は受理。matview を道連れにした
+/// CASCADE は `removed` のまま、基表の `EXPLAIN` も `0A000`（受け皿は #3693）。
+// tracked: #3693
+#[test]
+fn drop_view_cascade_chain_and_matview_cascade() {
+    let stmts = strings(&[
+        "EXPLAIN SELECT id FROM va",
+        "EXPLAIN SELECT id FROM vb",
+        &format!("{ANALYZE} SELECT id FROM vb"),
+        "EXPLAIN SELECT id FROM t",
+        &format!("{ANALYZE} SELECT id FROM t"),
+    ]);
+    let got = differential(&Spec {
+        label: "sql3721-dv-cascade",
+        setup: &VIEW_SETUP,
+        session: &[],
+        drop_sql: &["DROP VIEW va CASCADE"],
+        stmts: stmts.clone(),
+        guard: true,
+        dumps: &[],
+    });
+    assert!(
+        got[0].as_ref().is_err_and(|e| e.starts_with("42P01")),
+        "{:?}",
+        got[0]
+    );
+    assert!(
+        got[1].as_ref().is_err_and(|e| e.starts_with("42P01")),
+        "{:?}",
+        got[1]
+    );
+    assert!(
+        got[2].as_ref().is_err_and(|e| e.starts_with("42P01")),
+        "{:?}",
+        got[2]
+    );
+    assert!(got[3].is_ok() && got[4].is_ok(), "{got:?}");
+    // matview を道連れにする形。
+    let mut setup = VIEW_SETUP.to_vec();
+    setup.push("CREATE MATERIALIZED VIEW mv AS SELECT id FROM va");
+    let (got, want, _, _) = differential_raw(&Spec {
+        label: "sql3721-dv-matview",
+        setup: &setup,
+        session: &[],
+        drop_sql: &["DROP VIEW va CASCADE"],
+        stmts: stmts.clone(),
+        guard: true,
+        dumps: &[],
+    });
+    for i in 0..stmts.len() {
+        assert!(
+            got[i].as_ref().is_err_and(|e| e.starts_with("0A000")),
+            "{}: {:?}",
+            stmts[i],
+            got[i]
+        );
+    }
+    assert!(want[3].is_ok() && want[0].is_err(), "oracle: {want:?}");
+}
+
+/// 生存ビュー（自動更新可・不可・INSTEAD OF トリガ付きの SCHEMA 配下のビュー）は、`DROP VIEW`・`DROP TABLE`・
+/// `DROP INDEX` の後、読み取り・書き込み（`EXPLAIN ANALYZE` を含む）とも実行前に閉じる。オラクルが受理する形は
+/// すべて `0A000` で、トリガ付きのビューへの INSERT・UPDATE・DELETE もトリガを素通りして実行されない。
+// tracked: #3533
+#[test]
+fn surviving_views_stay_closed_after_drop_and_never_bypass_triggers() {
+    let mut stmts = Vec::new();
+    for (v, cols, vals, set) in [
+        ("va", "id, body", "11, 'n'", "body = 'z'"),
+        ("vn", "id, c", "11, 1", "c = 3"),
+        ("s.vauto", "id, body", "11, 'n'", "body = 'z'"),
+        ("s.vagg", "id, c", "11, 1", "c = 3"),
+    ] {
+        stmts.extend(dropped_view_forms(v, cols, vals, set));
+    }
+    for drop_sql in ["DROP VIEW vb", "DROP TABLE x", "DROP INDEX t_uni"] {
+        let (got, want, got_dumps, _) = differential_raw(&Spec {
+            label: "sql3721-surv",
+            setup: &VIEW_SETUP,
+            session: &[],
+            drop_sql: &[drop_sql],
+            stmts: stmts.clone(),
+            guard: true,
+            dumps: &[
+                "SELECT id, body FROM s.bt ORDER BY id",
+                "SELECT id, body, grp FROM t ORDER BY id",
+            ],
+        });
+        for (i, st) in stmts.iter().enumerate() {
+            let g = got[i]
+                .as_ref()
+                .err()
+                .unwrap_or_else(|| panic!("{drop_sql}: {st}: executed: {:?}", got[i]));
+            if got[i] != want[i] {
+                assert!(g.starts_with("0A000"), "{drop_sql}: {st}: {g}");
+            }
+            // オラクルが受理する形は、必ず `0A000` で閉じる。
+            if want[i].is_ok() {
+                assert!(g.starts_with("0A000"), "{drop_sql}: {st}: {g}");
+            }
+        }
+        // 何も反映されない（COMMIT 後も初期のまま）。
+        let (core, _g) = seeded("sql3721-surv-base");
+        let mut sess = ddl_session();
+        auto(&core, "alice", &mut sess, SEED_ROWS);
+        for s in VIEW_SETUP {
+            auto(&core, "alice", &mut sess, s);
+        }
+        assert_eq!(
+            got_dumps,
+            vec![
+                dump(&core, "alice", "SELECT id, body FROM s.bt ORDER BY id"),
+                dump(&core, "alice", "SELECT id, body, grp FROM t ORDER BY id"),
+            ],
+            "{drop_sql}"
+        );
+    }
+}
+
+/// `ROLLBACK`・DROP の前後の savepoint への `ROLLBACK TO`: DROP の後へ戻っても DROP は有効（`42P01` のまま・オラクルと一致）、
+/// DROP の前へ戻るとビューが戻る（DROP なしの世界と一致）。ROLLBACK した後の別 Tx も元のまま。
+#[test]
+fn rollback_and_rollback_to_around_drop_view_match_oracles() {
+    let probes = strings(&[
+        "EXPLAIN SELECT id FROM vn",
+        &format!("{ANALYZE} SELECT id FROM vn"),
+        "SELECT id FROM vn",
+        "EXPLAIN SELECT id FROM t",
+        &format!("{ANALYZE} SELECT id FROM t"),
+        &format!(
+            "{ANALYZE} INSERT INTO t (id, body, grp) VALUES (9, 'z', 9) USING OPERATION_ID 'rv9'"
+        ),
+    ]);
+    let oracle = |label: &str, drop_sql: Option<&str>| {
+        let (core, _g) = seeded(label);
+        let mut s = ddl_session();
+        auto(&core, "alice", &mut s, SEED_ROWS);
+        for v in VIEW_SETUP {
+            auto(&core, "alice", &mut s, v);
+        }
+        if let Some(d) = drop_sql {
+            auto(&core, "alice", &mut s, d);
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        let out = probe(&core, &mut s, &mut txn, &probes);
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        out
+    };
+    let dropped = oracle("sql3721-rv-d", Some("DROP VIEW vn"));
+    // DROP の前へ戻した後は、DDL を積んだ（DROP なし）Tx。ビューの読み取りは #3550 から既存の `0A000`（基準はその Tx）。
+    let intact = {
+        let (core, _g) = seeded("sql3721-rv-i");
+        let mut s = ddl_session();
+        auto(&core, "alice", &mut s, SEED_ROWS);
+        for v in VIEW_SETUP {
+            auto(&core, "alice", &mut s, v);
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        tx_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+        );
+        let out = probe(&core, &mut s, &mut txn, &probes);
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        out
+    };
+    assert_ne!(dropped, intact);
+    assert!(
+        intact[0].as_ref().is_err_and(|e| e.starts_with("0A000")),
+        "{:?}",
+        intact[0]
+    );
+    let (core, _g) = seeded("sql3721-rv-core");
+    let mut s = ddl_session();
+    auto(&core, "alice", &mut s, SEED_ROWS);
+    for v in VIEW_SETUP {
+        auto(&core, "alice", &mut s, v);
+    }
+    let mut txn = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "CREATE TABLE w (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT before_drop");
+    tx_ok(&core, "alice", &mut s, &mut txn, "DROP VIEW vn");
+    tx_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT after_drop");
+    assert_eq!(
+        probe(&core, &mut s, &mut txn, &probes),
+        dropped,
+        "after DROP VIEW"
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO after_drop");
+    assert_eq!(
+        probe(&core, &mut s, &mut txn, &probes),
+        dropped,
+        "after ROLLBACK TO after_drop"
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO before_drop");
+    assert_eq!(
+        probe(&core, &mut s, &mut txn, &probes),
+        intact,
+        "after ROLLBACK TO before_drop"
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "DROP VIEW vn");
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    let mut after = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut after, "BEGIN");
+    assert_eq!(
+        probe(&core, &mut s, &mut after, &probes),
+        oracle("sql3721-rv-i2", None),
+        "after ROLLBACK"
+    );
+    tx_ok(&core, "alice", &mut s, &mut after, "ROLLBACK");
+}
+
+/// 3 テナント: 他テナントの SCHEMA `hidden` に同名の表・ビュー（`hidden.v`）がある core と無い core で、alice の
+/// `DROP VIEW` の後の `EXPLAIN` 系の応答（文言まで）が同一。alice 自身に `hidden` が無い形・有る形の両方。
+#[test]
+fn other_tenants_hidden_schema_does_not_change_responses_after_drop_view() {
+    let world = |label: &str, others: bool, own_hidden: bool| {
+        let (core, _g) = seeded(label);
+        let mut s = ddl_session();
+        auto(&core, "alice", &mut s, SEED_ROWS);
+        for v in VIEW_SETUP {
+            auto(&core, "alice", &mut s, v);
+        }
+        if own_hidden {
+            auto(&core, "alice", &mut s, "CREATE SCHEMA hidden");
+            auto(
+                &core,
+                "alice",
+                &mut s,
+                "CREATE TABLE hidden.v (id BIGINT PRIMARY KEY, n TEXT)",
+            );
+        }
+        if others {
+            for tenant in ["bob", "carol"] {
+                let mut os = ddl_session();
+                assert!(os.bind_resolution_tenant(tenant));
+                for sql in [
+                    "CREATE SCHEMA hidden",
+                    "CREATE TABLE hidden.bt (id BIGINT PRIMARY KEY, n TEXT)",
+                    "CREATE VIEW hidden.v AS SELECT id, n FROM hidden.bt",
+                ] {
+                    auto(&core, tenant, &mut os, sql);
+                }
+            }
+        }
+        let mut sess = bound_session();
+        auto(
+            &core,
+            "alice",
+            &mut sess,
+            "SET search_path TO public, hidden",
+        );
+        let mut stmts = strings(&[
+            "EXPLAIN SELECT id FROM hidden.v",
+            "EXPLAIN SELECT id FROM v",
+            "EXPLAIN SELECT id FROM vn",
+            &format!("{ANALYZE} SELECT id FROM vn"),
+            "EXPLAIN SELECT id FROM t",
+        ]);
+        stmts.extend(dropped_view_forms("hidden.v", "id, n", "1, 'a'", "n = 'b'"));
+        play(&core, "alice", &mut sess, &["DROP VIEW vn"], &stmts, true)
+    };
+    for own_hidden in [false, true] {
+        let with = world(&format!("sql3721-hid-w-{own_hidden}"), true, own_hidden);
+        let without = world(&format!("sql3721-hid-n-{own_hidden}"), false, own_hidden);
+        assert_eq!(with, without, "own_hidden={own_hidden}");
+        // 自分に `hidden` が無いなら、`hidden.v` は他テナントの有無によらず「SCHEMA が無い」（`3F000`）。
+        if !own_hidden {
+            assert!(
+                with[0].as_ref().is_err_and(|e| e.starts_with("3F000")),
+                "{:?}",
+                with[0]
+            );
+        }
+    }
+}

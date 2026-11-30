@@ -1263,30 +1263,16 @@ fn shown(r: Result<SqlOutcome, SqlSurfaceError>) -> Result<String, String> {
     }
 }
 
-/// #3721: DROP の前に Parse した `EXPLAIN`、DROP の後に Parse した `EXPLAIN` のどちらも、拡張クエリの Execute は
-/// 簡易クエリと同じ結果（計画・`wire_code`・文言）になり、DROP を確定させた世界とも一致する。消えた表を指す
-/// 文は Bind か Execute で `42P01`。`EXPLAIN ANALYZE INSERT` は同じ Tx に書かれ、ROLLBACK で消える。
-#[test]
-fn explain_through_extended_path_after_drop_matches_simple_and_oracle() {
+/// #3721: 簡易クエリ・DROP の前に Parse した文の Bind／Execute・DROP の後に Parse した文の Execute が、
+/// DROP を確定させた世界の簡易クエリと同じ結果（計画・`wire_code`・文言）になることを `forms` ごとに検査する。
+fn ext_matrix(setup_sql: &[&str], drops: &[&str], forms: &[&str]) {
     let setup = |core: &EngineCore, session: &mut SessionState| {
-        for sql in [
-            CREATE_T,
-            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-            "CREATE UNIQUE INDEX t_uq ON t (body)",
-        ] {
+        for sql in setup_sql {
             core.execute_sql_in_session(&ctx("alice"), session, sql)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         }
     };
-    let forms = [
-        "EXPLAIN SELECT id FROM t",
-        "EXPLAIN SELECT id FROM t WHERE body = 'a'",
-        "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_uq DO NOTHING",
-        "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1",
-        "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM t",
-        "EXPLAIN SELECT id FROM u",
-    ];
-    for drop_sql in ["DROP INDEX t_uq", "DROP TABLE u"] {
+    for drop_sql in drops {
         // オラクル: DROP を確定させた世界の簡易クエリ。
         let (oracle, _og) = new_core("sql3721-ext-oracle");
         let mut os = session_for("alice");
@@ -1325,19 +1311,63 @@ fn explain_through_extended_path_after_drop_matches_simple_and_oracle() {
             let simple_r = shown(simple(&core, "alice", &mut s, &mut txn, f));
             simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
             assert_eq!(simple_r, want[i], "{drop_sql}: simple: {f}");
-            // DROP の前に Parse した文の Bind → Execute（Parse 自体が失敗した文は Parse の拒否を比べる）。
-            let early_r = match &early[i] {
-                Ok(p) => shown(
+            // DROP の前に Parse した文の Bind → Execute。DROP の前の世界で Parse 自体が拒否される形（ビューへの
+            // `EXPLAIN INSERT` 等）は、DROP の後の応答と比べる対象ではないので飛ばす（上の 2 経路が比較済み）。
+            if let Ok(p) = &early[i] {
+                let early_r = shown(
                     bind(&core, &s, &txn, p, &[])
                         .and_then(|portal| execute(&core, "alice", &mut s, &mut txn, &portal)),
-                ),
-                Err(e) => Err(format!("{}: {e}", e.wire_code())),
-            };
-            simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
-            assert_eq!(early_r, want[i], "{drop_sql}: parsed before DROP: {f}");
+                );
+                simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
+                assert_eq!(early_r, want[i], "{drop_sql}: parsed before DROP: {f}");
+            }
         }
         simple_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     }
+}
+
+#[test]
+fn explain_through_extended_path_after_drop_matches_simple_and_oracle() {
+    ext_matrix(
+        &[
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE UNIQUE INDEX t_uq ON t (body)",
+        ],
+        &["DROP INDEX t_uq", "DROP TABLE u"],
+        &[
+            "EXPLAIN SELECT id FROM t",
+            "EXPLAIN SELECT id FROM t WHERE body = 'a'",
+            "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a') ON CONFLICT ON CONSTRAINT t_uq DO NOTHING",
+            "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1",
+            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM t",
+            "EXPLAIN SELECT id FROM u",
+        ],
+    );
+}
+
+/// #3720 × #3721: `DROP VIEW` の後も同じ。消えたビューは `42P01`（DROP の前に Parse した文も Bind／Execute で拒否）、
+/// 基表の `EXPLAIN` は受理され、簡易・拡張・オラクルの 3 者が一致する。
+#[test]
+fn explain_through_extended_path_after_drop_view_matches_simple_and_oracle() {
+    ext_matrix(
+        &[
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE VIEW vw AS SELECT id, body FROM u",
+        ],
+        &["DROP VIEW vw"],
+        &[
+            "EXPLAIN SELECT id FROM vw",
+            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM vw",
+            "EXPLAIN SELECT id FROM public.vw",
+            "EXPLAIN INSERT INTO vw (id, body) VALUES (1, 'a')",
+            "EXPLAIN SELECT id FROM t",
+            "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) SELECT id FROM t",
+            "EXPLAIN INSERT INTO t (id, body) VALUES (1, 'a')",
+            "EXPLAIN UPDATE t SET body = 'x' WHERE id = 1",
+        ],
+    );
 }
 
 /// #3721: 拡張クエリの `EXPLAIN ANALYZE INSERT` は DROP を積んだ Tx に書かれ、ROLLBACK で消え、COMMIT で残る。
