@@ -430,8 +430,9 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
 }
 
 /// DDL を積んだ Tx の最上位の `UPDATE`・`DELETE`・`TRUNCATE` が、行・文トリガを発火しうるなら `0A000` で拒否する
-/// （Issue #3546。受け皿は #3533）。トリガ本体の名前解決・型解決・衝突検査は確定済みカタログを読むため、
-/// 同じ Tx の DDL（`ADD COLUMN`・表の作成）と食い違いうる。main が受理している `INSERT` 起点の発火は変えず、
+/// （Issue #3546。残る拒否の受け皿は #3692）。`INSERT` 起点の発火は本体の型解決・衝突検査・名前解決を同じ Tx の
+/// write txn から読む（Issue #3719）が、`UPDATE`・`DELETE`・`TRUNCATE` 起点は外部キーの走査などが重なるため
+/// 事前に拒否する。main が受理している `INSERT` 起点の発火は変えず、
 /// 起点の文の種類（クライアントが出した最上位の文）だけで判定する。
 ///
 /// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで

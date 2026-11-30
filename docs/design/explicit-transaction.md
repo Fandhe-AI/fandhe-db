@@ -2123,3 +2123,33 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - トリガ本体・関数・カーソル・CASCADE の連鎖（matview を連鎖に含む形は厳格側のまま）。FROM 付きの SELECT の選択リスト・WHERE の関数呼び出しは、自動コミットでも同じ `0A000` で一致する。`CascadedObject` のうち `DROP VIEW` が作るのはビューと matview だけ（外部キーは表の DROP だけ）。
 - **残す差（未起票）**: DROP の前に Parse した `TRUNCATE v` は、DROP の後の Execute で `42P01`（または後順位の同名の表への解決）ではなく `42809` を返す。古いビューの行には触れない過剰な拒否で、他の文（SELECT・INSERT・UPDATE・DELETE）は一致する。受け皿の Issue は起票の承認待ち。
 - **監査**: security-auditor が head 4af36f25 を読み取り専用で監査。P0 なし。P1 は search_path の後順位・ACL 等・他接続からの不可視のテスト不足で追加済み、P2（コメント・`sibling_key` の Err）は修正済み。
+
+## #3719 の実装記録（DDL 済みの Tx でトリガ本体が参照する表スキーマを write txn から読む）
+
+ポインタ: SQL-80・TABLE-45。親 #3533。`UPDATE`・`DELETE`・`TRUNCATE` 起点と `dropped` 後の `INSERT` の事前拒否（`check_post_ddl_triggers`）は変えない（受け皿 #3692）。
+
+### 確定済みカタログを読んでいた箇所の棚卸し
+
+| 箇所 | 読み取り元 | 扱い |
+| ---- | ---------- | ---- |
+| `42702` 検査（`CorePlHost::check_conflicts`）・`%TYPE`・`%ROWTYPE`（`typed_relation_schema`） | 確定済みカタログ | 変更。共通の読み口 `CorePlHost::relation_schema` を新設し、トリガ発火文脈（`HostTxn::Trigger`）は `TriggerWriteHandle::relation_schema`（外側の write txn。読み取り専用）、`DO`・ルーチン（`HostTxn::Session`）は従来どおり確定済みを読む |
+| 本体の SQL の解析（`parse_tokens_gated` の表の解決） | 重ね見があれば write txn 相当、無ければ確定済み | 簡易クエリ・拡張 Execute は区間全体に張り済み。`COPY FROM` の確定（`commit_copy_in_txn_unscrubbed`）は張っていなかったため、`TxnCatalogOverlayScope::enter_for_copy_commit` で書き込み区間に張る（本体が同じ Tx の表へ書く COPY が `42P01` になる再現あり） |
+| `table_schema`・`function_def`・`with_read_source`・`run_write`・`run_delete` | write txn | 変更なし |
+| 定義時の `WHEN`・`defer_not_null_scope_for_update`・USAGE・権限ゲート・ACL | 確定済み | 変更なし。定義・ACL の変更後は guarded（#3713）、SCHEMA の DDL 後は #3700 が閉じている |
+| `invoke_trigger_function_in_txn`（Session 版。本番未使用） | 確定済み | 変更なし |
+
+### 方式と不変条件
+
+- 読み口はトリガ本体に限る。`DO`・ルーチンの読み取り元は変えない（DDL 後の `DO` は従来どおり拒否）。
+- `TriggerWriteHandle::relation_schema` は既存の `with_read_source` と `get_table_schema_in_txn` を共有し、raw な write txn を公開しない。`snapshot()` は `None` のままで、世代を鍵にするキャッシュへ載らない。
+- 不在・形式不正は区別のない `None`。中断・破損・I/O は `table_lookup_error` の固定文言で伝播し、確定済みカタログへ落とさない（fail-closed）。
+- 読むキーはテナント束縛の解決器を通ったものだけ。他テナントの SCHEMA の表は不在と同じ応答（`sql3719_txn_trigger_body_schema.rs` が固定）。
+- テスト（`sql3719_txn_trigger_body_schema.rs`）:
+  - 表駆動: 同じ DDL を autocommit で先に済ませた世界と同じ Tx に積んだ世界を、簡易 `INSERT`・`COPY FROM STDIN`・拡張 Execute（解決テナントを束縛した接続）で比べて一致させ、各ケースに絶対値（成功の件数か SQLSTATE）も持たせる。
+  - 発火位置: AFTER ROW・BEFORE/AFTER STATEMENT・`WHEN` 付き・`INSERT ... SELECT`・`ON CONFLICT DO UPDATE`（衝突の有無）を、代表 3 ケースで autocommit 先行の世界と一致させる（`INSERT ... SELECT`・`ON CONFLICT` は `COPY` の対象外）。
+  - 巻き戻し: `ROLLBACK`・`COMMIT` の後の autocommit の発火、`ROLLBACK TO`（DDL の前・後の SAVEPOINT、戻した後の積み直し）で本体が読む形。
+  - 越境: alice・bob・carol で、他テナントの SCHEMA の表を `%TYPE`・`%ROWTYPE`・本体 SQL の FROM（`search_path` 経由）で指しても、誰も持たない世界と SQLSTATE・文言が同一（全入口）。alice の Tx で作った表（SCHEMA 配下は COMMIT 後も、public は ROLLBACK 後）が bob の別セッションの本体から見えない。
+  - `DO`・ルーチン: DDL を積んだ Tx では従来どおり `0A000`（受け皿 #3533）、DDL の無い Tx では確定済みを読む対照。
+  - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
+  - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
+- 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。

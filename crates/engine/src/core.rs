@@ -20455,17 +20455,27 @@ impl EngineCore {
                 // 持たない）。取得失敗（`55P03`。期限が先なら `57014`）も下の `Err` 腕で `fail()` を通す。
                 let result = match batch.deadline.check().and_then(|()| txn.ensure_writer(ctx)) {
                     Err(e) => Err(e),
-                    Ok(()) => match txn.write_txn() {
-                        Some(write_txn) => self.commit_copy_in_with_target(
-                            crate::tenant::WriteTarget::InTxn(write_txn),
-                            ctx,
-                            batch,
-                            triggers,
-                        ),
-                        None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
-                            detail: "internal error".to_string(),
-                        }),
-                    },
+                    Ok(()) => {
+                        match crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_copy_commit(
+                            &self.storage,
+                            txn,
+                        ) {
+                            // 同じ Tx の DDL 済みの表の形を、トリガ本体の解析・実行へ見せる（Issue #3719）。
+                            // 区間は確定処理の終わりまで（この腕の式の評価中）。
+                            Err(e) => Err(e),
+                            Ok(_overlay) => match txn.write_txn() {
+                                Some(write_txn) => self.commit_copy_in_with_target(
+                                    crate::tenant::WriteTarget::InTxn(write_txn),
+                                    ctx,
+                                    batch,
+                                    triggers,
+                                ),
+                                None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                                    detail: "internal error".to_string(),
+                                }),
+                            },
+                        }
+                    }
                 };
                 match result {
                     Ok(outcome) => {

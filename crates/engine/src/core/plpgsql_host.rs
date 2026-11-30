@@ -541,7 +541,9 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
             let Some(Token::Ident(rel)) = work.get(p.index) else {
                 continue;
             };
-            let Ok(schema) = self.core.storage.get_table_schema(rel) else {
+            // トリガ本体は外側の write txn から読む（同じ Tx の DDL を取り込む。Issue #3719）。読み取りの
+            // 失敗（中断・破損）は握りつぶさず伝播する。不在は従来どおり飛ばす。
+            let Some(schema) = self.relation_schema(rel)? else {
                 continue;
             };
             let clash = names.iter().any(|n| {
@@ -847,10 +849,18 @@ impl<'a, 'e> CorePlHost<'a, 'e> {
         let Some(Token::Ident(key)) = toks.get(3) else {
             return Err(not_found());
         };
-        self.core
-            .storage
-            .get_table_schema(key)
-            .map_err(|_| not_found())
+        self.relation_schema(key)?.ok_or_else(not_found)
+    }
+
+    /// 解決済みの関係キーのスキーマを引く（`42702` 検査・`%TYPE`・`%ROWTYPE` の共通の読み口。Issue #3719）。
+    /// トリガ発火文脈は外側の write txn（同じ Tx の DDL 済みの形）から読み、それ以外（関数・`DO`）は従来どおり
+    /// 確定済みカタログを読む（DDL 後の `DO`・ルーチンは別途拒否される。読み取り元は変えない）。
+    /// 不在と、確定済みカタログの読み取り失敗は区別のない `None`（従来挙動）。
+    fn relation_schema(&self, key: &str) -> Result<Option<TableSchema>, SqlSurfaceError> {
+        match &self.txn {
+            HostTxn::Trigger(b) => b.handle.relation_schema(key),
+            HostTxn::Session(_) => Ok(self.core.storage.get_table_schema(key).ok()),
+        }
     }
 }
 /// 語（`IS`・`NOT` 等）の一致（大文字小文字を区別しない）。

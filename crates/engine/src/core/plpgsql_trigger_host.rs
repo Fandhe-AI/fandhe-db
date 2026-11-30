@@ -516,7 +516,8 @@ impl CorePlHost<'_, '_> {
             let _scopes = session_time_zone_scope(self.session);
             let _body_parse = BodyParseScope::enter();
             let resolver = self.core.schema_resolver_for(self.ctx, self.session);
-            // 発火文脈には `BEGIN` 時点のスナップショットが無い。確定済みのカタログで解析する。
+            // 発火文脈には `BEGIN` 時点のスナップショットが無い。解析中の表の解決は、外側の文が張った重ね見（同じ Tx の
+            // DDL 済みの形。Issue #3719）があればそれを、無ければ確定済みのカタログを読む。
             self.core.parse_tokens_gated(
                 tokens,
                 self.session,
