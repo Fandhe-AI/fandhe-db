@@ -158,3 +158,71 @@ fn extended_truncate_fires_statement_triggers_after_ddl() {
     assert_eq!(count_rows(&mut alice, "audit"), 0);
     assert_eq!(count_rows(&mut alice, "s.t"), 2);
 }
+
+/// 巻き戻し（psql 形）: DDL の前の `SAVEPOINT` への `ROLLBACK TO` は DDL（`audit.z`）とともに `TRUNCATE`（行・発火）を戻し、
+/// 同じ DDL を積み直せる（戻っていなければ「既にある」で失敗する）。DDL の後の `SAVEPOINT` への `ROLLBACK TO` は
+/// `TRUNCATE` だけを戻す。いずれも COMMIT の後に 1 回分だけ確定する。
+#[test]
+fn rollback_to_savepoints_around_ddl_undoes_the_truncate_over_the_wire() {
+    let (core, _guard) = new_core();
+    let (mut alice, _bob) = connect_two(core);
+    seed(&mut alice);
+    // DDL の前の SAVEPOINT。
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut alice, "SAVEPOINT sp;", "SAVEPOINT", b'T');
+    expect_tag(&mut alice, ADD_Z, "ALTER TABLE", b'T');
+    expect_tag(&mut alice, "TRUNCATE s.t;", "TRUNCATE TABLE", b'T');
+    assert_eq!(count_rows(&mut alice, "audit"), 2);
+    expect_tag(&mut alice, "ROLLBACK TO sp;", "ROLLBACK", b'T');
+    assert_eq!(count_rows(&mut alice, "audit"), 0);
+    assert_eq!(count_rows(&mut alice, "s.t"), 2);
+    // 戻した後の積み直し（`z` が戻っていなければここで失敗する）。
+    expect_tag(&mut alice, ADD_Z, "ALTER TABLE", b'T');
+    expect_tag(&mut alice, "TRUNCATE s.t;", "TRUNCATE TABLE", b'T');
+    expect_tag(&mut alice, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 2);
+    assert_eq!(count_rows(&mut alice, "s.t"), 0);
+    // DDL の後の SAVEPOINT（`z` は確定済みなので、この Tx の DDL は別の列にする）。
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut alice,
+        "ALTER TABLE audit ADD COLUMN y INTEGER;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(&mut alice, "SAVEPOINT sp;", "SAVEPOINT", b'T');
+    expect_tag(
+        &mut alice,
+        "INSERT INTO s.t (id, v) VALUES (5, 5) USING OPERATION_ID 'w5';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(&mut alice, "TRUNCATE s.t;", "TRUNCATE TABLE", b'T');
+    assert_eq!(count_rows(&mut alice, "audit"), 4);
+    expect_tag(&mut alice, "ROLLBACK TO sp;", "ROLLBACK", b'T');
+    assert_eq!(count_rows(&mut alice, "audit"), 2);
+    assert_eq!(count_rows(&mut alice, "s.t"), 0);
+    expect_tag(&mut alice, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 2);
+}
+
+/// 失敗した `TRUNCATE`（存在しない表）は psql 形の Tx を `E`（失敗）にし、後続は `25P02`。`ROLLBACK TO` で `T` へ復帰し、
+/// 部分適用（発火の記録・行の削除）を残さず、続く `TRUNCATE` は 1 回分だけ通る。
+#[test]
+fn failed_truncate_after_ddl_recovers_with_rollback_to_over_the_wire() {
+    let (core, _guard) = new_core();
+    let (mut alice, _bob) = connect_two(core);
+    seed(&mut alice);
+    expect_tag(&mut alice, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut alice, ADD_Z, "ALTER TABLE", b'T');
+    expect_tag(&mut alice, "SAVEPOINT sp;", "SAVEPOINT", b'T');
+    expect_error(&mut alice, "TRUNCATE s.t, s.missing;", "42P01", b'E');
+    expect_error(&mut alice, "TRUNCATE s.t;", "25P02", b'E');
+    expect_tag(&mut alice, "ROLLBACK TO sp;", "ROLLBACK", b'T');
+    assert_eq!(count_rows(&mut alice, "audit"), 0);
+    assert_eq!(count_rows(&mut alice, "s.t"), 2);
+    expect_tag(&mut alice, "TRUNCATE s.t;", "TRUNCATE TABLE", b'T');
+    expect_tag(&mut alice, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut alice, "audit"), 2);
+    assert_eq!(count_rows(&mut alice, "s.t"), 0);
+}
