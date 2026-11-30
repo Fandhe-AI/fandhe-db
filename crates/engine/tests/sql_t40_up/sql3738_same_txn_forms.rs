@@ -182,7 +182,7 @@ fn truncate_of_public_tables_created_in_the_same_txn() {
 
 /// 同じ Tx で作った SCHEMA 配下の子表（`s.kid → s.pq`）が閉包に加わる。簡易クエリは基準と一致して `RESTRICT` で `0A000`・`CASCADE` で
 /// 空になる。拡張クエリは、SCHEMA 配下の関係を作った Tx の後続文が固定文言の `0A000` のまま（基準より広く通らず、部分適用なし）。
-// tracked: #3533
+// tracked: #3700
 #[test]
 fn truncate_sees_a_schema_child_created_in_the_same_txn() {
     let extra = [
@@ -231,7 +231,7 @@ fn truncate_sees_a_schema_child_created_in_the_same_txn() {
 
 /// 同じ Tx で作った SCHEMA 配下の表自身が対象の `TRUNCATE s.n, s.t`（`s.t` の文トリガが発火）。簡易クエリは基準と一致。拡張クエリは
 /// 前項と同じ固定文言の `0A000`。
-// tracked: #3533
+// tracked: #3700
 #[test]
 fn truncate_of_a_schema_table_created_in_the_same_txn() {
     let o = run(

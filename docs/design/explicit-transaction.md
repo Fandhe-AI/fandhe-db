@@ -2526,8 +2526,8 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
 
 ### 固定できなかった形
 
-- 同じ Tx で足す SCHEMA 配下の表への DDL（`ADD COLUMN`・`ADD CONSTRAINT`・`CREATE TRIGGER`）の後の `TRUNCATE`: DDL 自体が `0A000`（SCHEMA 配下の関係への DDL は未対応）か、トリガ DDL の後が固定文言で、閉包・発火の判定まで届かない。公開の表の DDL と、SCHEMA 配下の表の `CREATE TABLE`（簡易のみ）で代替した。受け皿 #3533・#3713。
-- 同じ Tx で作った SCHEMA 配下の表の拡張クエリの `TRUNCATE`: 固定文言の `0A000`（受け皿 #3533）。
+- 同じ Tx で足す SCHEMA 配下の表への DDL（`ADD COLUMN`・`ADD CONSTRAINT`・`CREATE TRIGGER`）の後の `TRUNCATE`: DDL 自体が `0A000`（SCHEMA 配下の関係への DDL は未対応）か、トリガ DDL の後が固定文言で、閉包・発火の判定まで届かない。公開の表の DDL と、SCHEMA 配下の表の `CREATE TABLE`（簡易のみ）で代替した。受け皿 #3747（SCHEMA 配下の `ALTER TABLE`）・#3713（トリガ DDL の後）。
+- 同じ Tx で作った SCHEMA 配下の表の拡張クエリの `TRUNCATE`: 固定文言の `0A000`（受け皿 #3700）。
 - 公開の表（SCHEMA なし）にはトリガを付けられない（`triggers on shared public tables are not supported`）ので、同じ Tx で足した列・外部キーの表では、発火ではなく閉包（対象集合・拒否・行の削除）と、同じ文に並べた `s.t` の発火で固定した。
 
 ## #3722 の実装記録（DDL 済みの Tx の `EXPLAIN INSERT ... SELECT`。SQL-80・SQL-75 のポインタ。親 #3694）
