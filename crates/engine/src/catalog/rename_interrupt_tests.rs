@@ -1236,6 +1236,67 @@ mod stride_sites {
         }
     }
 
+    /// Issue #3741: `dropped` の Tx の `CREATE TABLE` は、採番列（SERIAL・IDENTITY）が無ければ取り直し判定の SEQUENCE 走査
+    /// （確認点 `owned_sequence_names_scan`）に入らない（無関係な SEQUENCE 定義の破損・中断の影響を受けない）。採番列があれば
+    /// 従来どおり走査の確認点が発火する（陽性対照）。確認回数 0..N を 1 つずつ発火させ、最初に発火した確認点の名前を集める。
+    #[test]
+    fn create_table_without_sequence_columns_skips_the_reuse_scan() {
+        let (core, _g) = setup("sql3741-skip");
+        let mut session = operator();
+        let mut fired = |pre: &str, sql: &str| -> BTreeSet<&'static str> {
+            let mut names = BTreeSet::new();
+            for n in 0..5000u32 {
+                let mut txn = core.new_session_transaction();
+                for q in ["BEGIN", pre] {
+                    core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, q)
+                        .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+                }
+                let _ = take_site_log();
+                let g = install_fire_at_nth_check(n);
+                let r = core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, sql);
+                drop(g);
+                let log = take_site_log();
+                let completed = match r {
+                    Ok(_) => true,
+                    Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                        if let Some(rec) = log.iter().find(|rec| rec.3) {
+                            names.insert(rec.0);
+                        }
+                        false
+                    }
+                    Err(e) => panic!("{sql}: n={n}: {e:?}"),
+                };
+                core.execute_sql_in_txn(&ctx(), &mut session, &mut txn, "ROLLBACK")
+                    .expect("rollback");
+                if completed {
+                    return names;
+                }
+            }
+            panic!("{sql}: never completed");
+        };
+        core.execute_sql_in_session(
+            &ctx(),
+            &mut operator(),
+            "CREATE VIEW zv AS SELECT id FROM t",
+        )
+        .expect("view");
+        let plain = fired(
+            "DROP VIEW zv",
+            "CREATE TABLE zn (id BIGINT PRIMARY KEY, b TEXT)",
+        );
+        let serial = fired("DROP VIEW zv", "CREATE TABLE zs (n SERIAL PRIMARY KEY)");
+        let identity = fired(
+            "DROP VIEW zv",
+            "CREATE TABLE zi (n BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+        );
+        assert!(!plain.contains("owned_sequence_names_scan"), "{plain:?}");
+        assert!(serial.contains("owned_sequence_names_scan"), "{serial:?}");
+        assert!(
+            identity.contains("owned_sequence_names_scan"),
+            "{identity:?}"
+        );
+    }
+
     /// Issue #3741: `DROP VIEW` を積んだ Tx で、SERIAL の暗黙 SEQUENCE の名前の取り直し判定を含む `CREATE TABLE`・
     /// `ADD COLUMN` を、確認回数 0..N で 1 つずつ中断する。どの中断も固定の 57014（`QueryCanceled`）で返り（内部エラー
     /// `XX000` に潰れない）、Tx は `Failed`、取り直しの判定の走査（`owned_sequence_names_scan`）の確認点も発火する。

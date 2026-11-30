@@ -915,9 +915,14 @@ impl EngineCore {
                 // 名前で引くため厳格側（`removed`）に倒す（受け皿は #3533）。`IF NOT EXISTS` の no-op は対象外。
                 // Issue #3741: SERIAL・IDENTITY の暗黙 SEQUENCE の自動名も同じ扱い（UNIQUE・PRIMARY KEY の自動名は
                 // 関係の名前空間に載らないため対象外）。
+                // 採番列（SERIAL・IDENTITY）の無い表は暗黙 SEQUENCE を作らないため、SEQUENCE 定義の走査
+                // （無関係な定義の破損・中断の影響を受ける）には入らない。
+                let has_sequence_columns =
+                    !stmt.serial_columns.is_empty() || !stmt.identity_columns.is_empty();
                 let reused = !existing_noop
                     && (self.reuses_dropped_name(txn, &stmt.table_name)?
-                        || self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?);
+                        || (has_sequence_columns
+                            && self.auto_names_reuse_dropped(txn, &stmt.table_name, None)?));
                 if in_schema && !existing_noop {
                     txn.mark_schema_relation_created();
                 }

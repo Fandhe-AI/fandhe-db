@@ -2511,3 +2511,5 @@ DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の�
 - `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
 - 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
 - 未実施: PostgreSQL 17 実機照合（#3698）、HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。
+
+- 採番列（SERIAL・IDENTITY）の無い `CREATE TABLE` は暗黙 SEQUENCE を作らないため、取り直し判定の SEQUENCE 走査に入らない（無関係な定義の破損・走査中の中断の影響を受けない）。`create_table_without_sequence_columns_skips_the_reuse_scan` が確認点を通らないことと、採番列がある形が通ることを固定する。表名自体の取り直し（`reuses_dropped_name`）は従来どおり常に判定する。
