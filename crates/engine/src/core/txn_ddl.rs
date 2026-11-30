@@ -745,18 +745,17 @@ impl EngineCore {
             return Ok(false);
         }
         let write_txn = txn.write_txn().ok_or_else(internal)?;
-        let schema = crate::catalog::get_table_schema_in_txn_impl(write_txn, table_key, false)
-            .map_err(|_| internal())?;
-        for col in &schema.columns {
-            if let Some(only) = only_columns {
-                if !only.contains(&col.name.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(seq) = col.default_expr.as_ref().and_then(|d| d.sequence_name()) {
-                if self.reuses_dropped_name(txn, seq)? {
-                    return Ok(true);
-                }
+        // 最終スキーマの DEFAULT ではなく所有者で引く（同じ文の `DROP DEFAULT`・`SET DEFAULT` で DEFAULT が
+        // 消えても暗黙 SEQUENCE は残るため。Issue #3741）。
+        let names = crate::catalog::sequence::owned_sequence_names_in_txn(
+            write_txn,
+            table_key,
+            only_columns,
+        )
+        .map_err(|_| internal())?;
+        for seq in &names {
+            if self.reuses_dropped_name(txn, seq)? {
+                return Ok(true);
             }
         }
         Ok(false)

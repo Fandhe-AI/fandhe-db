@@ -1310,6 +1310,24 @@ pub(crate) fn owned_sequences_for_tables_in_txn(
     Ok(out)
 }
 
+/// 表 `table` が所有する SEQUENCE の名前を返す（`columns` が `Some` ならその列が所有するものだけ。Issue #3741）。
+/// 所有者は DEFAULT と独立に残るため、同じ `ALTER TABLE` で `DROP DEFAULT`・`SET DEFAULT` された SERIAL 列の
+/// 暗黙 SEQUENCE も拾える。走査は [`MAX_SEQUENCES`] 件で打ち切り、定義の復号失敗は fail-closed（`Err`）。
+pub(crate) fn owned_sequence_names_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table: &str,
+    columns: Option<&[&str]>,
+) -> Result<Vec<String>> {
+    let entries = owned_sequence_entries_with(
+        write_txn,
+        &|o: &SequenceOwner| {
+            o.table == table && columns.is_none_or(|cs| cs.contains(&o.column.as_str()))
+        },
+        Some("owned_sequence_names_scan"),
+    )?;
+    Ok(entries.into_iter().map(|(name, _, _)| name).collect())
+}
+
 /// `(tenant, def.id)` の状態行を `{last_value: START, is_called: false}` で書く（`TRUNCATE ...
 /// RESTART IDENTITY` の本体。Issue #1645）。`restart_value`（`ALTER SEQUENCE ... RESTART WITH`
 /// でずれうる）ではなく START へ戻す（PostgreSQL の `ResetSequence` と同じ）。状態行を削除せず

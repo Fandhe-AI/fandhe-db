@@ -240,6 +240,31 @@ fn add_column_serial_reusing_a_dropped_name_is_strict() {
     }
 }
 
+/// 同じ `ALTER TABLE` で DEFAULT が消える・差し替わる複数アクション（`DROP DEFAULT`・`SET DEFAULT`）でも、
+/// 暗黙 SEQUENCE は残るため名前の取り直しを検出する（所有者で引く）。
+#[test]
+// tracked: #3693
+fn add_column_serial_with_default_changed_in_same_statement_is_strict() {
+    let msg = strict_msg();
+    for kind in ["view", "table", "index"] {
+        for add in [
+            "ALTER TABLE x ADD COLUMN n SERIAL, ALTER COLUMN n DROP DEFAULT",
+            "ALTER TABLE x ADD COLUMN n SERIAL, ALTER COLUMN n SET DEFAULT 1",
+        ] {
+            let (rs, got) = after(
+                &format!("acd-{kind}"),
+                kind,
+                "x_n_seq",
+                &["CREATE TABLE x (id BIGINT PRIMARY KEY)"],
+                &[add],
+                "SELECT id FROM u",
+            );
+            assert!(rs.iter().all(is_ok), "{kind} {add}: {rs:?}");
+            assert_eq!(got, Resp::Err(STRICT, msg.clone()), "{kind} {add}");
+        }
+    }
+}
+
 /// 名前が重ならない SERIAL・IDENTITY、UNIQUE・PRIMARY KEY の自動名が消した名前と一致する形、`dropped` でない
 /// Tx は受理のまま（拒否を広げない）。
 #[test]
