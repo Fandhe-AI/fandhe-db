@@ -597,3 +597,52 @@ fn implicit_transaction_restart_then_numbering_is_atomic() {
         b'I',
     );
 }
+
+/// Issue #3741: psql 形の明示 Tx で、消したビュー名を SERIAL の暗黙 SEQUENCE が取り直すと後続の文は `0A000`
+/// （Tx は `E`）になり、ROLLBACK で旧ビューが戻る。取り直しだけの Tx は COMMIT で確定する。
+#[test]
+// tracked: #3693
+fn psql_style_dropped_name_reused_by_serial_is_strict_and_rolls_back() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE VIEW x_n_seq AS SELECT id FROM u;",
+        "CREATE VIEW",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP VIEW x_n_seq;", "DROP VIEW", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE x (n SERIAL PRIMARY KEY);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_error(&mut stream, "SELECT id FROM u;", "0A000", b'E');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    // ROLLBACK 後は旧ビューが読め、新しい表は無い。
+    expect_scalar(
+        &mut stream,
+        "SELECT COUNT(*) FROM x_n_seq;",
+        "0",
+        "SELECT 1",
+        b'I',
+    );
+    expect_error(&mut stream, "SELECT n FROM x;", "42P01", b'I');
+    // 取り直しだけ（DROP を積まない）の Tx は COMMIT で確定する。
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE y (n SERIAL PRIMARY KEY);",
+        "CREATE TABLE",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+}
