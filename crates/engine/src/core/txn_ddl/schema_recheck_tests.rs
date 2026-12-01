@@ -178,6 +178,7 @@ fn non_schema_key_is_an_internal_error() {
 
 /// txn の `DROP INDEX` の SCHEMA 生存確認の写像は、不在（`TableNotFound`）だけを `42704` 側（`UndefinedObject`）にし、
 /// カタログ読み取り失敗等は不在扱いにしない（`IF EXISTS` が成功扱いにならない。Issue #3725）。
+// intentional: docs/design/rejection-pin-annotation.md
 #[test]
 fn drop_index_recheck_maps_only_missing_schema_to_undefined_object() {
     use crate::catalog::CatalogError;
