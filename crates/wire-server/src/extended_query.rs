@@ -2626,7 +2626,15 @@ fn execute_portal<'e, S: WireStream>(
             }
             // Bind 時に解決した宛先が現在の `search_path`・カタログでも同じ関係を指すかを照合する
             // （同じ世代のまま path 前方に同名の関係が作られた場合の化けを拒否。Issue #3197）。
-            if let Err(e) = engine.arm_copy_target(session, txn, &parsed) {
+            // DDL 済みの Tx では、portal が Bind 時に解決した準備済み文の版を現在の Tx の版と照合して受理する
+            // （簡易クエリと同じ範囲。Issue #3723）。
+            let prepared_for_copy = state
+                .portals
+                .get(portal_name)
+                .and_then(|portal| portal.prepared_snapshot.clone());
+            if let Err(e) =
+                engine.arm_copy_target(session, txn, &parsed, prepared_for_copy.as_deref())
+            {
                 txn.fail();
                 return Err(HandlerError::Sql(e));
             }

@@ -834,11 +834,58 @@ fn uncommitted_effects_are_invisible_to_other_connections() {
     );
 }
 
-/// 拡張クエリ（Parse・Bind・Execute）の COPY は DDL 済みの Tx で `0A000`（`CopyInResponse` を送らない）。Tx は失敗状態
-/// （`E`）になり、トリガは発火せず行も残らない（受け皿は #3723）。
-// tracked: #3723
+/// 拡張クエリ（Parse・Bind・Execute・Sync）で 1 文を流し、`ReadyForQuery` までの応答を返す（Issue #3723）。
+fn qx(s: &mut TcpStream, sql: &str, copy: Copy<'_>) -> Resp {
+    send_length_prefixed_message(s, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(s, b'B', &bind_body("", ""));
+    send_length_prefixed_message(s, b'E', &execute_body("", 0));
+    send_length_prefixed_message(s, b'S', b"");
+    let mut r = Resp::default();
+    loop {
+        let (kind, body) = read_message(s);
+        match kind {
+            b'D' => r.rows.push(data_row(&body)),
+            b'C' => {
+                r.tags
+                    .push(String::from_utf8_lossy(&body[..body.len() - 1]).to_string());
+                if r.copy_in {
+                    // copy-in 中に届いた最初の Sync は無視されるため、完了後にもう 1 つ送る。
+                    send_length_prefixed_message(s, b'S', b"");
+                }
+            }
+            b'E' => {
+                r.err.get_or_insert_with(|| error_fields(&body));
+            }
+            b'G' => {
+                r.copy_in = true;
+                match copy {
+                    Copy::Never => panic!("CopyInResponse must not be sent"),
+                    Copy::Data(d) => {
+                        send_length_prefixed_message(s, b'd', d);
+                        send_length_prefixed_message(s, b'c', b"");
+                    }
+                    Copy::Fail(d, reason) => {
+                        send_length_prefixed_message(s, b'd', d);
+                        let mut b = reason.as_bytes().to_vec();
+                        b.push(0);
+                        send_length_prefixed_message(s, b'f', &b);
+                    }
+                }
+            }
+            b'Z' => {
+                r.status = *body.last().expect("status");
+                return r;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 拡張クエリ（Parse・Bind・Execute）の COPY も DDL 済みの Tx で受理し、簡易クエリと応答の列が一致する（Issue #3723。
+/// 旧: `0A000`）。トリガは発火し、本体が書いた値・COMMIT 後の行は簡易クエリと同じ。
 #[test]
-fn extended_copy_after_ddl_is_0a000() {
+fn extended_copy_after_ddl_matches_the_simple_query() {
+    let simple = transcript(&SHAPES[0], true, true);
     let (addr, _g) = serve();
     let mut a = connect(addr, "alice");
     make_world(&mut a, DEFAULT_BODY);
@@ -846,32 +893,21 @@ fn extended_copy_after_ddl_is_0a000() {
     for d in DDL {
         ok(&mut a, d, "ALTER TABLE", b'T');
     }
-    send_length_prefixed_message(
-        &mut a,
-        b'P',
-        &parse_body("", "COPY s.tt (id, body) FROM STDIN", 0),
+    let copy = qx(&mut a, "COPY s.tt (id, body) FROM STDIN", Copy::Data(DATA));
+    assert_eq!(copy, simple[0], "extended COPY must match the simple query");
+    assert!(copy.copy_in);
+    assert_eq!(copy.tags, ["COPY 2"]);
+    assert_eq!(copy.status, b'T');
+    assert_eq!(
+        rows(&mut a, "SELECT id, body FROM s.tt ORDER BY id;"),
+        TT_OK
     );
-    send_length_prefixed_message(&mut a, b'B', &bind_body("", ""));
-    send_length_prefixed_message(&mut a, b'E', &execute_body("", 0));
-    send_length_prefixed_message(&mut a, b'S', b"");
-    let mut codes = Vec::new();
-    let status;
-    loop {
-        let (kind, body) = read_message(&mut a);
-        match kind {
-            b'G' => panic!("CopyInResponse must not be sent after DDL on the extended path"),
-            b'E' => codes.push(error_fields(&body).0),
-            b'Z' => {
-                status = body[0];
-                break;
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(codes, ["0A000"]);
-    assert_eq!(status, b'E');
+    assert_eq!(
+        rows(&mut a, "SELECT id, c FROM audit ORDER BY id;"),
+        AUDIT_OK
+    );
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
-    pristine(&mut a, false, "after extended copy");
+    pristine(&mut a, false, "after extended copy rollback");
 }
 
 // ---- 他テナントの SCHEMA を指す文 ----

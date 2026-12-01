@@ -1843,7 +1843,7 @@ fn extended_copy_start_uses_the_verified_target_not_a_table_created_after_the_ch
         .bind_prepared_in_session(&s, &copy, &[])
         .expect("extended COPY binds");
     let mut txn = core.new_session_transaction();
-    core.arm_copy_target(&mut s, &txn, &bound)
+    core.arm_copy_target(&mut s, &txn, &bound, Some(&copy))
         .expect("target unchanged");
     ok(&core, &mut s, "CREATE TABLE q2.t (id BIGINT PRIMARY KEY)");
     for id in [30, 31, 32] {
