@@ -98,7 +98,8 @@ if [ -z "${engine_bundles}" ] || [ -z "${wire_bundles}" ]; then
     exit 1
 fi
 # --test <名前> はワークスペース全体から名前で選ぶため、2 つの package で名前が重なると両方が選ばれる
-if [ -n "$(printf '%s\n%s\n' "${engine_bundles}" "${wire_bundles}" | LC_ALL=C sort | uniq -d)" ]; then
+dup="$(printf '%s\n%s\n' "${engine_bundles}" "${wire_bundles}" | LC_ALL=C sort | uniq -d)"
+if [ -n "${dup}" ]; then
     echo "error: bundle names overlap between ${ENGINE_PKG} and ${WIRE_PKG}" >&2
     exit 1
 fi

@@ -523,7 +523,9 @@ jobs:
           echo "::warning::cargo cache miss (rust-ci ${CACHE_KIND} key ${KEY_PREFIX}*)." \
             "The key format of Fandhe-AI/actions rust-base-ci.yml may have changed; building from scratch."
       - name: Run test-bundles shard
-        run: make test-bundles SHARD=${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: make test-bundles SHARD="${SHARD}"
 
   # test-bundles（集約。必須チェック）: 3 つの shard がすべて success のときだけ成功する。
   # `if: always()` で、shard が失敗・cancel・skip されても必ず動いて失敗を報告する（skipped にして
