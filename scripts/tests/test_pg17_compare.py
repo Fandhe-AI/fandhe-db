@@ -58,15 +58,14 @@ class _ScriptedConn:
 
 class RunRecordTest(unittest.TestCase):
     def test_one_sided_commands_stay_out_of_comparison_record(self):
-        text = "Q SELECT 1\n@pg\nQ CREATE TABLE only_pg(a int)\n@pg\nP s1 SELECT 2\nQ SELECT 3\n"
+        text = "Q SELECT 1\n@pg\nQ CREATE TABLE only_pg(a int)\n@pg\nQ SELECT 2\nQ SELECT 3\n"
         out, diag = io.StringIO(), io.StringIO()
         pc.run(_ScriptedConn(), pc.parse_scenario(text, "pg"), out, diag)
         self.assertIn("-- Q SELECT 1", out.getvalue())
         self.assertIn("-- Q SELECT 3", out.getvalue())
         self.assertNotIn("only_pg", out.getvalue())
-        self.assertNotIn("P s1", out.getvalue())
         self.assertIn("-- Q CREATE TABLE only_pg(a int)", diag.getvalue())
-        self.assertIn("-- P s1 SELECT 2", diag.getvalue())
+        self.assertIn("-- Q SELECT 2", diag.getvalue())
 
     def test_both_sides_record_identically_when_only_common_commands_remain(self):
         text = "Q SELECT 1\n@pg\nQ SELECT 9\nQ SELECT 3\n"
@@ -78,20 +77,31 @@ class RunRecordTest(unittest.TestCase):
         self.assertEqual(outs["pg"], outs["fandhe"])
         self.assertIn("-- Q SELECT 3", outs["pg"])
 
-    def test_one_sided_extended_after_sync_keeps_common_record_equal(self):
-        text = "P a SELECT 1\nS\n@pg\nP b SELECT 2\nQ SELECT 3\n"
-        outs = {}
-        for target in ("pg", "fandhe"):
-            out = io.StringIO()
-            pc.run(_ScriptedConn(), pc.parse_scenario(text, target), out, io.StringIO())
-            outs[target] = out.getvalue()
-        self.assertEqual(outs["pg"], outs["fandhe"])
-        self.assertNotIn("P b", outs["pg"])
+    def test_one_sided_q_bang_stays_out_of_comparison_record(self):
+        text = "@fandhe\nQ! EXPLAIN SELECT 1\nQ SELECT 2\n"
+        out, diag = io.StringIO(), io.StringIO()
+        pc.run(_ScriptedConn(), pc.parse_scenario(text, "fandhe"), out, diag)
+        self.assertNotIn("EXPLAIN", out.getvalue())
+        self.assertIn("-- Q! EXPLAIN SELECT 1", diag.getvalue())
 
-    def test_one_sided_extended_in_pending_batch_is_rejected(self):
-        text = "P a SELECT 1\n@pg\nP b SELECT 2\nS\n"
-        with self.assertRaises(pc.ScenarioError):
-            pc.run(_ScriptedConn(), pc.parse_scenario(text, "pg"), io.StringIO(), io.StringIO())
+    def test_one_sided_q_in_pending_extended_batch_is_rejected(self):
+        for one in ("Q SELECT 9", "Q! SELECT 9"):
+            text = "P a SELECT 1\n@pg\n%s\nS\n" % one
+            for target in ("pg", "fandhe"):
+                with self.assertRaises(pc.ScenarioError):
+                    pc.parse_scenario(text, target)
+
+    def test_one_sided_q_after_sync_is_allowed(self):
+        text = "P a SELECT 1\nS\n@pg\nQ SELECT 9\nQ SELECT 3\n"
+        out = io.StringIO()
+        pc.run(_ScriptedConn(), pc.parse_scenario(text, "pg"), out, io.StringIO())
+        self.assertNotIn("SELECT 9", out.getvalue())
+
+    def test_one_sided_s_and_extended_are_rejected_on_both_targets(self):
+        for line in ("S", "P a SELECT 1", "B p a", "D S a", "E p", "C S a"):
+            for target in ("pg", "fandhe"):
+                with self.assertRaises(pc.ScenarioError):
+                    pc.parse_scenario("@pg\n%s\nQ SELECT 1\n" % line, target)
 
 
 class FrameTest(unittest.TestCase):

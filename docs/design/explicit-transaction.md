@@ -2077,10 +2077,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   （INSERT・`id` 省略 COPY・トリガ本体・拡張クエリ・`DEFAULT nextval`）へ効く。ROLLBACK・失敗・期限切れ・接続断では frame ごと消え、
   共有の現在値は変わらない。スレッドローカルの `SequenceScope` に載せる案は、UPDATE・COPY を起点とするトリガ本体などスコープを張らない入口で
   漏れるため採らなかった。frame が無い write txn（一時ストレージ）では RESTART を固定文言の `0A000` で拒否する（fail-closed）。
-- **意味論**（PostgreSQL 17 の既知の挙動に基づく表。実機で照合した範囲は、RESTART 単体の後の `nextval`・`ROLLBACK`・`COMMIT` を
-  `INSERT` の採番などで観測できた形に限る。RESTART と `SAVEPOINT` の組み合わせ（下の表の `SAVEPOINT` を含む行）は照合していない。
-  `serial_identity.scn`・`isolated_forms.scn` は、最初の `SELECT nextval(...)` が本実装で拒否されて後続が中断状態になるため照合できておらず、
-  `SELECT nextval(...)` を受理した後に照合し直す。受け皿は #3798。結果は「PG17 との差（Issue #3698）」節）:
+- **意味論**（PostgreSQL 17 の既知の挙動に基づく表。RESTART 後の採番は実機で照合できていない。
+  `scripts/pg17_compare/txn_ddl/serial_identity.scn`・`isolated_forms.scn` は RESTART の前後で `SELECT nextval(...)` を観測する
+  シナリオだが、最初の `SELECT nextval(...)` が本実装で拒否されて後続が中断状態になるため比較にならない。
+  RESTART の後に `INSERT` で採番する命令を持つシナリオは無く、RESTART と `SAVEPOINT` の組み合わせも照合していない。
+  `SELECT nextval(...)` を受理した後に照合し直す。受け皿は #3798。「PG17 との差（Issue #3698）」節も参照）:
 
   | 流れ | 結果 |
   | ---- | ---- |
