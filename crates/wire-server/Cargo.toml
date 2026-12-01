@@ -70,3 +70,29 @@ test = false
 name = "ingest_wire_profile_bench"
 harness = false
 test = false
+
+# 束ね先（`tests/<束ね先>/main.rs`）の結合テストは `test = false` で `cargo test` の既定の選択から外し、
+# CI の rust-ci の test（`cargo test --workspace --all-features`）とは別の `test-bundles` ジョブで
+# `--test <名前>` で名指しして流す（PR の CI の待ち時間の短縮。.claude/rules/github-actions.md
+# 「rust-ci の cargo test から外す結合テスト（束ね先）」）。手元の `make test`・`make lint` は束ね先を含めて
+# 全体を流す。束ね先を足したら同じ形の `[[test]]` を足す（`scripts/test_bundles.sh` が束ね先と `test = false` の
+# 不一致を検査し、どちらかが欠けると CI が失敗する）。path は自動検出（`tests/<名前>/main.rs`）に任せる
+[[test]]
+name = "http_nosql"
+test = false
+
+[[test]]
+name = "tls_auth"
+test = false
+
+[[test]]
+name = "wire_cli"
+test = false
+
+[[test]]
+name = "wire_proto"
+test = false
+
+[[test]]
+name = "wire_sql"
+test = false
