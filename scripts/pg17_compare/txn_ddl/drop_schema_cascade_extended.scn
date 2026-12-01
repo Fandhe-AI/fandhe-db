@@ -1,0 +1,27 @@
+# DDL より前に Parse した拡張クエリの文が、DROP SCHEMA CASCADE で消えた表を指す形（項目 2）。
+Q CREATE SCHEMA s
+Q CREATE TABLE s.t (id int PRIMARY KEY, v int)
+Q INSERT INTO s.t VALUES (1, 10)
+Q BEGIN
+P sel SELECT id, v FROM s.t ORDER BY id LIMIT 5
+P ins INSERT INTO s.t (id, v) VALUES (2, 20)
+S
+Q DROP SCHEMA s CASCADE
+B p1 sel
+E p1
+S
+B p2 ins
+E p2
+S
+Q SELECT id FROM s.t ORDER BY id LIMIT 5
+Q ROLLBACK
+B p3 sel
+E p3
+S
+Q BEGIN
+Q DROP SCHEMA s CASCADE
+Q COMMIT
+B p4 sel
+E p4
+S
+Q SELECT 1

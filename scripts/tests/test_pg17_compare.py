@@ -1,0 +1,143 @@
+"""scripts/pg17_compare.py（Issue #3698 の PG17 照合ドライバ）の単体テスト。
+
+ネットワーク・docker を使わず、シナリオ解析・メッセージ枠・応答の正規化・受信検証だけを確かめる。
+`make scripts-test` から走る。
+"""
+
+import importlib.util
+import pathlib
+import struct
+import unittest
+import unittest.mock
+
+_SPEC = importlib.util.spec_from_file_location(
+    "pg17_compare", pathlib.Path(__file__).resolve().parent.parent / "pg17_compare.py"
+)
+pc = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(pc)
+
+
+class ParseScenarioTest(unittest.TestCase):
+    def test_comments_and_blank_lines_are_skipped(self):
+        cmds = pc.parse_scenario("# c\n\nQ SELECT 1\nS\n", "pg")
+        self.assertEqual(cmds, [("Q", "SELECT 1"), ("S", "")])
+
+    def test_target_directive_applies_to_next_line_only(self):
+        text = "@pg\nQ SELECT 1\n@fandhe\nQ SELECT 2\nQ SELECT 3\n"
+        self.assertEqual(pc.parse_scenario(text, "pg"), [("Q", "SELECT 1"), ("Q", "SELECT 3")])
+        self.assertEqual(pc.parse_scenario(text, "fandhe"), [("Q", "SELECT 2"), ("Q", "SELECT 3")])
+
+    def test_unknown_directive_is_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("X nope\n", "pg")
+
+    def test_missing_arguments_are_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("Q\n", "pg")
+
+    def test_dangling_or_consecutive_target_directives_are_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("@pg\n", "pg")
+        with self.assertRaises(pc.ScenarioError):
+            pc.parse_scenario("@pg\n@fandhe\nQ SELECT 1\n", "pg")
+
+
+class FrameTest(unittest.TestCase):
+    def test_frame_length_includes_itself(self):
+        self.assertEqual(pc.frame(b"S", b""), b"S\x00\x00\x00\x04")
+
+    def test_parse_message(self):
+        msg = pc.build_ext("P", "s1 SELECT 1")
+        self.assertEqual(msg[:1], b"P")
+        self.assertEqual(struct.unpack("!I", msg[1:5])[0], len(msg) - 1)
+        self.assertIn(b"s1\x00SELECT 1\x00", msg)
+
+    def test_bind_null_param(self):
+        msg = pc.build_ext("B", "p s \\N 5")
+        self.assertIn(struct.pack("!i", -1), msg)
+        self.assertIn(struct.pack("!i", 1) + b"5", msg)
+
+    def test_invalid_extended_arguments_are_rejected(self):
+        with self.assertRaises(pc.ScenarioError):
+            pc.build_ext("D", "X name")
+        with self.assertRaises(pc.ScenarioError):
+            pc.build_ext("E", "p abc")
+        with self.assertRaises(pc.ScenarioError):
+            pc.build_ext("B", "onlyportal")
+
+
+class NormalizeTest(unittest.TestCase):
+    def test_error_sqlstate(self):
+        payload = b"SERROR\x00C42P01\x00Mmsg\x00\x00"
+        self.assertEqual(pc.error_sqlstate(payload), "42P01")
+        self.assertEqual(pc.error_sqlstate(b"Mmsg\x00\x00"), "?????")
+
+    def test_escape_value(self):
+        self.assertEqual(pc.escape_value(None), "\\N")
+        self.assertEqual(pc.escape_value("a\tb\nc\\"), "a\\tb\\nc\\\\")
+
+    def test_data_row_and_null(self):
+        payload = struct.pack("!H", 2) + struct.pack("!i", 1) + b"x" + struct.pack("!i", -1)
+        self.assertEqual(pc.parse_data_row(payload), ["x", None])
+
+    def test_truncated_data_row_is_rejected(self):
+        payload = struct.pack("!H", 1) + struct.pack("!i", 50) + b"x"
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_data_row(payload)
+
+    def test_row_description(self):
+        field = b"id\x00" + struct.pack("!IHIhih", 0, 0, 23, 4, -1, 0)
+        payload = struct.pack("!H", 1) + field
+        self.assertEqual(pc.parse_row_description(payload), ["id:23"])
+
+    def test_param_description_bounds(self):
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_param_description(struct.pack("!H", 3) + struct.pack("!I", 23))
+
+
+class _FakeSock:
+    def __init__(self, data):
+        self.data = data
+
+    def recv(self, n):
+        chunk, self.data = self.data[:n], self.data[n:]
+        return chunk
+
+
+def _conn_with(data):
+    conn = pc.Conn.__new__(pc.Conn)
+    conn.sock = _FakeSock(data)
+    return conn
+
+
+class ReceiveValidationTest(unittest.TestCase):
+    def test_negative_or_too_small_length_is_rejected(self):
+        with self.assertRaises(pc.ProtocolError):
+            _conn_with(b"Z" + struct.pack("!I", 3)).read_msg()
+
+    def test_oversized_length_is_rejected(self):
+        with self.assertRaises(pc.ProtocolError):
+            _conn_with(b"D" + struct.pack("!I", pc.MAX_MSG_LEN + 5)).read_msg()
+
+    def test_unknown_message_type_aborts_record(self):
+        data = b"?" + struct.pack("!I", 4)
+        with self.assertRaises(pc.ProtocolError):
+            _conn_with(data).collect_until_ready(False)
+
+    def test_ready_for_query_state_is_recorded(self):
+        data = b"C" + struct.pack("!I", 4 + 7) + b"BEGIN\x00\x00"[:7]
+        data += b"Z" + struct.pack("!I", 5) + b"T"
+        self.assertEqual(_conn_with(data).collect_until_ready(False), ["TAG BEGIN", "RFQ T"])
+
+    def test_unsupported_auth_fails_closed(self):
+        data = b"R" + struct.pack("!I", 8) + struct.pack("!I", 10)
+        fake = _FakeSock(data)
+        fake.settimeout = lambda _t: None
+        fake.sendall = lambda _d: None
+        with unittest.mock.patch.object(pc.socket, "create_connection", return_value=fake):
+            with self.assertRaises(pc.ProtocolError):
+                pc.Conn("127.0.0.1", 1, "u", "d", "pw")
+
+
+if __name__ == "__main__":
+    unittest.main()
