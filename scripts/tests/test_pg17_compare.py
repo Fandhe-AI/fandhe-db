@@ -191,6 +191,10 @@ class _FakeSock:
         return chunk
 
 
+def _msg(ty, body):
+    return ty + struct.pack("!I", len(body) + 4) + body
+
+
 def _conn_with(data):
     conn = pc.Conn.__new__(pc.Conn)
     conn.sock = _FakeSock(data)
@@ -228,3 +232,32 @@ class ReceiveValidationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuietValidationTest(unittest.TestCase):
+    """Q! でも応答の検証は行い、記録への出力だけを省くことを固定する。"""
+
+    ZREADY = _msg(b"Z", b"I")
+
+    def test_quiet_still_rejects_malformed_data_row(self):
+        for body in (
+            struct.pack("!H", 1) + struct.pack("!i", 1) + b"x" + b"\0",  # 余剰バイト
+            struct.pack("!H", 1) + struct.pack("!i", 1) + b"\xff",  # 不正な UTF-8
+            struct.pack("!H", 1) + struct.pack("!i", -2),  # 不正な長さ
+        ):
+            with self.assertRaises(pc.ProtocolError):
+                _conn_with(_msg(b"D", body) + self.ZREADY).collect_until_ready(True)
+
+    def test_quiet_still_rejects_malformed_row_description(self):
+        field = b"id\x00" + struct.pack("!IHIhih", 0, 0, 23, 4, -1, 0)
+        with self.assertRaises(pc.ProtocolError):
+            _conn_with(_msg(b"T", struct.pack("!H", 1) + field + b"\0") + self.ZREADY).collect_until_ready(True)
+
+    def test_quiet_omits_valid_rows_and_columns(self):
+        field = b"id\x00" + struct.pack("!IHIhih", 0, 0, 23, 4, -1, 0)
+        data = (
+            _msg(b"T", struct.pack("!H", 1) + field)
+            + _msg(b"D", struct.pack("!H", 1) + struct.pack("!i", 1) + b"x")
+            + self.ZREADY
+        )
+        self.assertEqual(_conn_with(data).collect_until_ready(True), ["RFQ I"])

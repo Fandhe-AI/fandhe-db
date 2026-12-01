@@ -227,12 +227,15 @@ class Conn:
                 return lines
             if ty in (b"N", b"S", b"K"):
                 continue
+            # quiet でも解析・検証は常に行い（不正な応答で照合を通過させない）、記録への出力だけを省く
             if ty == b"T":
+                cols = parse_row_description(p)
                 if not quiet:
-                    lines.append("COLS " + ",".join(parse_row_description(p)))
+                    lines.append("COLS " + ",".join(cols))
             elif ty == b"D":
+                row = parse_data_row(p)
                 if not quiet:
-                    lines.append("ROW " + "\t".join(escape_value(v) for v in parse_data_row(p)))
+                    lines.append("ROW " + "\t".join(escape_value(v) for v in row))
             elif ty == b"C":
                 lines.append("TAG " + p.rstrip(b"\0").decode(errors="replace"))
             elif ty == b"I":
