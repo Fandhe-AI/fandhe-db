@@ -380,7 +380,7 @@ fn explain_verbose_after_ddl_is_rejected_with_0a000() {
 /// `EXPLAIN ANALYZE ... USING PLAN` は DDL の有無によらず構文の段で固定文言の `0A000` になる
 /// （LLM・embedder の I/O を伴うため fail-closed。#2054）。DDL 済みの Tx でも、同じ DDL を先に確定させた世界の Tx
 /// と SQLSTATE・文言が一致する。素の `SELECT ... USING PLAN` は Issue #3743 で受理へ移り、`0A000` にならない
-/// （プランナー未注入の core では別の分類で失敗する。受理後の結果は `sql3743_txn_using_plan.rs`）。
+/// （VECTOR 列を持たない表なので別の分類で失敗する。受理後の結果は `sql3743_matrix.rs`）。
 // intentional: docs/design/explain-search-engine-exposure.md
 #[test]
 fn explain_analyze_using_plan_after_ddl_matches_the_committed_oracle_rejection() {
@@ -392,6 +392,10 @@ fn explain_analyze_using_plan_after_ddl_matches_the_committed_oracle_rejection()
     let mut txn = ddl_tx(&core, &mut session);
     let err = tx_as(&core, "alice", &mut session, &mut txn, &analyze).expect_err("analyze");
     assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(
+        err.to_string(),
+        "feature not supported: EXPLAIN ANALYZE is not supported with USING PLAN"
+    );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 
@@ -407,11 +411,20 @@ fn explain_analyze_using_plan_after_ddl_matches_the_committed_oracle_rejection()
     assert_eq!(err.to_string(), oerr.to_string());
     assert_eq!(err.wire_code(), oerr.wire_code());
 
-    // 素の SELECT は受理側へ移った（`0A000` ではない）。
+    // 素の SELECT は受理側へ移った（`0A000` ではなく、VECTOR 列を持たない表への検索は束縛前検証の `22000`）。
+    // 受理後の結果は `sql3743_matrix.rs`。DDL を積んでいない Tx の SQLSTATE・文言と一致する。
     let mut txn = ddl_tx(&core, &mut session);
     let plain_err = tx_as(&core, "alice", &mut session, &mut txn, plain).expect_err("no planner");
-    assert_ne!(plain_err.wire_code(), "0A000");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    let mut otxn = oracle.new_session_transaction();
+    begin(&oracle, &mut osession, &mut otxn);
+    let oplain = tx_as(&oracle, "alice", &mut osession, &mut otxn, plain).expect_err("oracle");
+    assert_eq!(plain_err.wire_code(), "22000");
+    assert_eq!(
+        plain_err.to_string(),
+        "invalid input: table has no VECTOR column"
+    );
+    assert_eq!(plain_err.to_string(), oplain.to_string());
 }
 
 /// DDL 済みの Tx の `EXPLAIN ANALYZE <DML>` は同じ Tx で実際に実行し、ROLLBACK で巻き戻る。
