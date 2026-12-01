@@ -90,6 +90,7 @@ mod sql40_object_owner;
 mod sql40_schema_grant;
 mod sql40_sequence_function_grant;
 mod sql80_txn_matview_ddl;
+mod sql80_txn_matview_dml_midstate;
 mod sql80_txn_matview_generation_reuse;
 mod sql80_txn_security_ddl;
 mod table15_hnsw_invalidation;
