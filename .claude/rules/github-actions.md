@@ -10,6 +10,8 @@ paths:
 
 ワークフロー数・ジョブ数・実行時間（課金分数）を増やさず、必須チェックを壊さない。
 CI は PR ごとに走るため、遅いジョブはそのまま開発速度の低下になる。
+ただし PR の待ち時間（最長のジョブ）を縮めるための並列化は、ジョブ数・課金分数が増えても優先する
+（オーナー判断 2026-11-30。例: 下の「rust-ci の cargo test から外す結合テスト」）。
 `lefthook` と重複する検査の扱いは [git-hooks](./git-hooks.md) を参照する（CI 側が正）。
 
 ## runner 方針
@@ -38,9 +40,40 @@ branch protection（classic）は未設定。主なジョブ名:
 | 外部 | `Cursor Bugbot` |
 
 - **ジョブ名（reusable は `<呼び出しジョブ ID> / <内部ジョブ名>`）を変えると必須チェックが pending のままマージ不能になる**。
-  改名・削除・追加は ruleset 側の更新が必要なため、PR 本文に「ユーザー判断事項」として明記する（ruleset は Claude が変更しない）
+  改名・削除・追加は ruleset 側の更新が必要なため、PR 本文に「ユーザー判断事項」として明記する（ruleset は Claude が変更しない。
+  例外は、ユーザー（オーナー）がチェック名を明示して承認した必須チェック名の**追加**だけ。その名前の check が main の push の run で
+  一度成功してから、ruleset を GET して保存 → 変更 → PUT 前の差分が `required_status_checks` への指定名 1 件の追加だけで
+  それ以外（`enforcement`・`conditions`・ほかの rules・ほかの必須チェック）が変わらないことを確かめて PUT → GET し直して同じ差分であること・
+  `strict` が false のまま・bypass が 0 件のままを確かめる。削除・改名は Claude が行わない）
 - 集約ジョブ（`lint-docs-complete`・`rust-base-ci-complete`）は reusable 側にある。新しい reusable を呼ぶ場合は集約ジョブを必須に加える
 - 条件付きジョブが `skipped` になる場合、GitHub は必須チェックを満たしたものとして扱う。逆に **reusable workflow を呼ぶジョブ自体を `if:` で skipped にすると、内部ジョブの必須チェック名が報告されず pending になる**ため、`rust-ci`・`lint-docs` の呼び出しには `if:` を付けない
+
+### rust-ci の cargo test から外す結合テスト（束ね先）
+
+reusable の rust-ci の test ジョブのコマンド（`cargo test --workspace --all-features`）は共有側（Fandhe-AI/actions）で固定されている。
+本リポの中だけで PR の待ち時間を縮めるため、engine・wire-server の束ね先（`crates/<crate>/tests/<束ね先>/main.rs`。
+README「engine の結合テストの束ね方と個別実行」・「wire-server の結合テストの束ね方と個別実行」）の結合テストは、
+次の条件をすべて満たす形に限り rust-ci の既定の選択から外し、`ci.yml` の別ジョブで流してよい（検査の弱体化には当たらない。
+オーナー判断 2026-12-01）。
+
+- 外し方は、その crate の `Cargo.toml` の `[[test]]` に `test = false` を付けることだけ。`cargo test` が既定で選ばなくなる。
+  単体テスト（lib・bin）・doc test・束ね先でない結合テスト・example は rust-ci に残す
+- 外した target は、必須チェックの集約ジョブを持つ専用ジョブ（`test-bundles`。shard ジョブの名前は必須にしない）で
+  `--workspace --all-features` のまま `--test <名前>` で名指しして流す。`-p` で crate を選ばない（依存の feature の解決が変わり、
+  rust-ci と別の構成を検査することになるため）
+- 集約ジョブは `needs` + `if: always()` で、shard のジョブの `needs.<id>.result` が `success` のときだけ成功する
+  （skipped・cancelled・failure は失敗。`change-log-oracle` と同じ形）。集約・shard のどちらにも `if:`・変更パスによる省略を付けない
+  （外した target はこのジョブだけが検査するため、どの PR でも必ず流す）
+- `test = false` の target は `cargo clippy --all-targets` の対象からも外れるため、同じ集約の clippy の shard で
+  `cargo clippy --workspace --all-features --test <名前>… -- -D warnings` を流して補う
+- 振り分けは `scripts/` のスクリプトが `cargo metadata --no-deps` から毎回作り、手書きの一覧を持たない。
+  「束ね先であること」と「`test = false` であること」が target ごとに一致しない、shard が空、などのときは
+  何も流さずに失敗する（fail-closed。束ね先を足して `test = false` を付け忘れた・単独の target に誤って付けた、を CI で止める）
+- `test = false` を付けるのは、集約ジョブの名前が ruleset の必須に入った後にする（付けた時点から、外した target は
+  その集約ジョブだけが検査するため）。先に外す側のジョブだけを足し、rust-ci と重複して流す期間を挟む。
+  `test = false` を付ける PR の本文には、集約ジョブの名前が ruleset の必須に入っていることの確認結果
+  （`gh api repos/Fandhe-AI/fandhe-db/rulesets/<id>` の `required_status_checks` の該当行）を載せる
+- `make test`・`make lint`（`make ci`）は手元で外した target も含めて全体を流す
 
 ## 発火条件の方針
 
@@ -77,7 +110,7 @@ branch protection（classic）は未設定。主なジョブ名:
    ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。分割は target 単位にし、
    全 target がちょうど 1 つの shard に入ることを実行前に検査する（`scripts/change_log_oracle.sh`）。逆に、セットアップ（checkout・toolchain）が実行時間を支配する小さなジョブは統合を検討する
 5. チェックの中身は `Makefile`/`scripts/` の共通コマンド（`make <target>`）を呼ぶ。CI 独自にロジックを書かない（[makefile](./makefile.md)）。`ci` ターゲットとの対応も保つ
-6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たない（例外は rust-ci の test のキャッシュを restore だけする `change-log-oracle-shard`。下の「キャッシュ方針」）ため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
+6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たない（例外は rust-ci の test・clippy のキャッシュを restore だけする `change-log-oracle-shard`・`test-bundles-shard`。下の「キャッシュ方針」）ため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
 7. lefthook と同じ検査を CI にも置くのは可（CI が正）。逆にフックへ重い検査を足さない
 8. 追加後に `actionlint` と `yamllint` を通し、PR 上の実測所要時間を PR 本文に記載する
 
@@ -120,6 +153,11 @@ gh run view <run-id> --json jobs --jq '.jobs[] | "\(.name)\t\((.completedAt|from
   キーは共有側の test の key / restore-keys の形式（`fandhe-db-<OS>-test-v5-<rustc の版>-<Cargo.lock のハッシュ>`）を `ci.yml` に写しており、
   共有側が形式を変えると cache miss になるだけで検査は変わらない（miss は `::warning::` で知らせる）。共有側の test のキーを変える PR が
   入ったら（`v5` の bump・prefix・rustc の版の作り方）、`ci.yml` の `change-log-oracle-shard` の key・restore-keys・rustc の版の step を同じ形に直す
+- 例外: `test-bundles-shard`（上の「rust-ci の cargo test から外す結合テスト」の各 shard）も同じ理由で、test の shard は rust-ci の test の
+  キャッシュを、clippy の shard は rust-ci の clippy のキャッシュ（`fandhe-db-<OS>-clippy-v5-<rustc の版>-<Cargo.lock のハッシュ>`）を
+  `actions/cache/restore` で**読むだけ**にする（`--workspace --all-features` のまま target を選ぶので依存の成果物は rust-ci と一致する。保存しない。
+  読むのは rust-ci が main の push で保存したキャッシュで、PR・fork の run からは保存されない）。
+  共有側の test・clippy のキーを変える PR が入ったら、`change-log-oracle-shard` と同じく key・restore-keys・rustc の版の step を同じ形に直す
 - キー設計・restore-keys・保存前 prune は**共有側で決まる**。本リポの `ci.yml` から変えられるのは `cache`（`true`）・
   `cache-key-prefix`（`fandhe-db`）・`cache-save` だけ。キーや保存条件を変えたいときは、本リポに独自の `actions/cache` を足さず共有側へ PR を出す
   （上の `change-log-oracle-shard` の restore は共有側のキーを読むだけで、キーも保存条件も変えない）
