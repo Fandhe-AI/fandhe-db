@@ -617,7 +617,7 @@ fn extended_path_keeps_the_tenant_boundary_after_ddl() {
 /// 束縛ロールのセッションは、DDL 済みの Tx の拡張クエリを固定文言の 0A000 で拒否する（fail-closed。
 /// ACL の判定が確定済みカタログを引くため。簡易クエリは別途受理する）。
 #[test]
-// tracked: #3533
+// tracked: #3696
 fn bound_role_extended_statement_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql3551-bound-role");
     let c = ctx("alice");
