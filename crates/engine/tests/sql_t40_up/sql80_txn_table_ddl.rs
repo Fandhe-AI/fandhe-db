@@ -1175,9 +1175,10 @@ fn trigger_world_counts<'a>(
 
 /// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE は、行・文トリガ（外部キーの波及先を含む）を発火させ、同じ DDL を自動コミットで
 /// 確定させた世界の Tx と同じ結果・同じ行数になる（Issue #3737・#3738 で事前拒否を外した。発火件数は絶対値も固定）。
-/// `UPDATE ... FROM`・`DELETE ... USING` は書き込みの前に固定の `0A000` で拒否される（Issue #3546。受け皿は #3691。0 件でも拒否）。`INSERT` 起点は main と同じく通る。拒否された Tx は部分適用を残さない。
+/// `UPDATE ... FROM` は Issue #3718 で実表の形を受理したが UPDATE のトリガの発火は受理せず（受け皿は #3692）、`DELETE ... USING` は
+/// 未受理（受け皿は #3735）で、いずれも書き込みの前に固定の `0A000` で拒否される（0 件でも拒否）。`INSERT` 起点は main と同じく通る。拒否された Tx は部分適用を残さない。
 #[test]
-// tracked: #3533, #3691
+// tracked: #3533, #3692, #3735
 fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle() {
     let row = |ev: &str, tbl: &str| {
         format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
@@ -1252,7 +1253,8 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
             "DELETE FROM s.par WHERE id = 1",
             false,
         ),
-        // 独自の read txn を開く形は、トリガの有無によらず DDL 後の既存の規則で `0A000`（受け皿は #3533）。
+        // `UPDATE ... FROM` は Issue #3718 で受理したが、UPDATE のトリガの発火は受理しておらず書き込みの前に `0A000`
+        // （受け皿は #3692）。トリガの無い形の受理は `sql3718_txn_update_from.rs` が固定する。
         (
             "update-from",
             row("AFTER UPDATE", "tt"),
@@ -2993,9 +2995,10 @@ fn dml_rolled_back_after_ddl_does_not_leak_stale_state() {
 }
 
 #[test]
-// tracked: #3533
+// tracked: #3735
 fn dml_forms_still_rejected_after_ddl() {
-    // 独自の read txn を開く形は固定文言の 0A000 のまま（fail-closed）。
+    // `UPDATE ... FROM`（実表のみ）は Issue #3718 で受理した（束縛・実行とも共有 write txn のスキーマを読む）。
+    // `DELETE ... USING` は独自の read txn を開く形のため固定文言の 0A000 のまま（fail-closed。受け皿は #3735）。
     let (core, _guard) = new_core("sql80-dml-still-rejected");
     let mut session = ddl_session();
     core.execute_sql_in_session(&ctx("alice"), &mut session, CREATE_T)
@@ -3006,10 +3009,11 @@ fn dml_forms_still_rejected_after_ddl() {
         "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
     )
     .expect("create u");
-    // tracked: #3533
-    for sql in [
-        "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
-        "DELETE FROM t USING u WHERE t.id = u.id",
+    // (文, 受理されるか)。受理される形は 0 件の更新（`UPDATE 0`）で、DDL を積んでいない Tx と同じタグになる。
+    // tracked: #3735
+    for (sql, accepted) in [
+        ("UPDATE t SET body = u.body FROM u WHERE t.id = u.id", true),
+        ("DELETE FROM t USING u WHERE t.id = u.id", false),
     ] {
         let mut txn = core.new_session_transaction();
         begin(&core, &mut session, &mut txn);
@@ -3019,11 +3023,19 @@ fn dml_forms_still_rejected_after_ddl() {
             &mut txn,
             "ALTER TABLE t ADD COLUMN extra TEXT",
         );
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
+        if accepted {
+            assert_eq!(
+                tx_ok(&core, &mut session, &mut txn, sql),
+                SqlOutcome::Update(engine::sql::exec::UpdateOutcome { rows_affected: 0 }),
+                "{sql}"
+            );
+        } else {
+            assert_eq!(
+                tx_code(&core, &mut session, &mut txn, sql),
+                "0A000",
+                "{sql}"
+            );
+        }
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }

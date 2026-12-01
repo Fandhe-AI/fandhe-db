@@ -283,8 +283,10 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// 他の形は従来どおり（拒否を増やすだけで受理の範囲は広げない）。engine の `describe_parsed_in_txn_unscrubbed`・
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
 ///
-/// 申し送り（受け皿 #3691）: 許可リストが 4 形を受理するとここは `Ok` を返し、確定済みカタログからの導出へ戻る。
-/// #3691 はこのゲートを重ね見での導出（`insert_select_writer_target` と同じ型）へ置き換えること。
+/// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
+/// Issue #3718 で `UPDATE ... FROM` の簡易クエリを受理したため、その形は [`check_simple_query_only_after_ddl`] で
+/// 拒否したまま閉じる（Describe の受理は #3697）。残る 3 形を受理するときは、このゲートを重ね見での導出
+/// （`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -293,7 +295,44 @@ pub(super) fn check_post_ddl_describe(
     if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
         return Ok(());
     }
-    check_post_ddl_statement(session, txn, parsed)
+    check_post_ddl_statement(session, txn, parsed)?;
+    check_simple_query_only_after_ddl(session, txn, parsed)
+}
+
+/// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
+/// （Issue #3718。SQL-80 のポインタ）。現在は `UPDATE ... FROM` だけ。実行本体は共有 write txn からスキーマを
+/// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
+/// 解決できない。受け皿は #3697。
+fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
+    matches!(parsed.peel_session_route(), ParsedSql::UpdateFrom(_))
+}
+
+/// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
+/// 先に [`check_post_ddl_statement`] を通すため、SCHEMA・guarded・removed の文言は簡易クエリと同じ。通った場合も
+/// 固定文言の `0A000` を返す（文言は文の種類だけで、名前・存在を含めない）。許可リストを開くと拡張クエリも
+/// 一緒に開いてしまうため、受理の追加と同じコミットで本ゲートを Describe（[`check_post_ddl_describe`]）と
+/// Execute・COPY の portal（[`check_prepared_portal_after_ddl`]）へ結線する（fail-open にしない。P0）。
+/// DDL を積んでいない Tx・対象外の形では何もしない。
+fn check_simple_query_only_after_ddl(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    if !txn.has_ddl() || !simple_query_only_after_ddl_form(parsed) {
+        return Ok(());
+    }
+    check_post_ddl_statement(session, txn, parsed)?;
+    Err(SqlSurfaceError::transaction_feature_not_supported(
+        "this statement is not supported after DDL inside a transaction block yet",
+    ))
+}
+
+/// `UPDATE ... FROM` の source がすべて実表か（Issue #3718）。ビュー source は評価後の述語の畳み込みが確定済み
+/// カタログのビュー定義に依るため、DDL 済みの Tx では受理しない（構文の段の重ね見のゲートとの多重防御）。
+fn update_from_sources_are_tables(v: &crate::sql::allowlist::ValidatedUpdateFrom) -> bool {
+    v.sources
+        .iter()
+        .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
 }
 
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
@@ -323,6 +362,9 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3315: SCHEMA の DDL を積んだ後は、後続文の `search_path` の解決が確定済みカタログを読むため、
     // SCHEMA の DDL・`SET`/`SHOW` 以外を拒否する（暫定。受け皿は #3311）。
     let schema_changed = txn.ddl_schema_changed();
+    // Issue #3718: 一時表の経路（非永続の振り分け）の `UPDATE ... FROM` は一時コアで実行するため受理しない。
+    // 包みを外す前に判別する（外した後は永続表の文と区別できない）。
+    let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
     // SQL-80・Issue #3316: 権限・ポリシー・ロール・トリガ・関数削除の DDL を積んだ Tx は、権限ゲート・ポリシー
@@ -414,11 +456,19 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
-        // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、`UPDATE ... FROM`・
-        // `DELETE ... USING`・`MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。
-        // 受け皿は #3533）は下の `_ => false` で拒否したまま。
+        // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、`DELETE ... USING`・
+        // `MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
+        // `_ => false` で拒否したまま。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
             !removed && !schema_changed
+        }
+        // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
+        // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
+        // 一時表の経路は拒否のまま（受け皿は #3691）。UPDATE トリガの発火は受理しておらず、書き込みの前に
+        // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリは `check_simple_query_only_after_ddl` が閉じる
+        // （受け皿は #3697）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
+        ParsedSql::UpdateFrom(v) => {
+            !removed && !schema_changed && !temp_routed && update_from_sources_are_tables(v)
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
         // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
@@ -545,7 +595,8 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// `dropped` の Tx の `INSERT` が、トリガを発火しうるなら `0A000` で拒否する（Issue #3546。残る拒否の受け皿は #3692）。
+/// `dropped` の Tx の `INSERT` と、DDL 済みの Tx の `UPDATE ... FROM`（Issue #3718）が、トリガを発火しうるなら
+/// `0A000` で拒否する（Issue #3546。残る拒否の受け皿は #3692）。
 /// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
 /// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
 /// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
@@ -604,6 +655,10 @@ pub(super) fn check_post_ddl_triggers(
             }
             (vec![v.table_name.clone()], bits)
         }
+        // Issue #3718: `UPDATE ... FROM` は UPDATE のトリガの発火を受理していない（受け皿は #3692）ため、`dropped` に
+        // 依らず DDL 済みのすべての Tx で、対象表と外部キーの参照アクションで波及する子表に UPDATE のトリガがあれば
+        // 書き込みの前に拒否する。素の `UPDATE`（#3737）と違い、結合実行器の発火は本 Issue で検証していない。
+        ParsedSql::UpdateFrom(v) => (vec![v.target_table().to_string()], TriggerEvents::UPDATE),
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -775,7 +830,21 @@ pub(super) fn check_extended_enforced_after_ddl(
 /// - SCHEMA 配下の関係を作った Tx（Issue #3607。Bind が確定済みカタログで名前を再解決するため）。
 ///
 /// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
+///
+/// 上の判定を通った portal にも、簡易クエリ専用の形（`UPDATE ... FROM`。[`check_simple_query_only_after_ddl`]。
+/// Issue #3718）の拒否を最後に適用する。
 pub(super) fn check_prepared_portal_after_ddl(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    prepared: Option<&super::PreparedSql>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    check_prepared_portal_after_ddl_inner(session, txn, prepared, parsed)?;
+    check_simple_query_only_after_ddl(session, txn, parsed)
+}
+
+/// [`check_prepared_portal_after_ddl`] の版・ACL・SCHEMA 配下の関係の判定本体。
+fn check_prepared_portal_after_ddl_inner(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
     prepared: Option<&super::PreparedSql>,
