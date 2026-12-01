@@ -436,3 +436,89 @@ fn describe_rejection_does_not_leak_other_tenants() {
         }
     }
 }
+
+/// 同じ Tx の DDL で参照先の表を消す・改名したあと、DDL 前に Parse した 4 形の再 Parse は `42P01` で失敗する。
+/// このとき Describe(S)・Bind 側・簡易クエリの Execute・「同じ DDL を先に確定した世界」の Execute が
+/// 全て同じ `42P01`（存在しない表。表名は自テナントの識別子のみ）で一致し、ゲートの `0A000` に化けないことを固定する
+/// （再 Parse の失敗はゲートより前に返るが、Execute も同じ解決失敗を返すため食い違わない。Issue #3717）。
+#[test]
+fn describe_after_reparse_failure_matches_execute() {
+    // (表を消す・改名する DDL, 文, 期待する表名)
+    let cases: &[(&str, &str, &str)] = &[
+        ("DROP TABLE u", FORMS[0], "u"),
+        ("DROP TABLE u", FORMS[3], "u"),
+        ("DROP TABLE u", FORMS[4], "u"),
+        ("DROP TABLE t", FORMS[6], "t"),
+        ("DROP TABLE t", FORMS[7], "t"),
+        ("ALTER TABLE u RENAME TO u2", FORMS[2], "u"),
+        ("ALTER TABLE u RENAME TO u2", FORMS[5], "u"),
+    ];
+    for (ddl, sql, name) in cases {
+        let (core, _g) = new_core("sql3717-reparse");
+        setup(&core, "alice");
+        let want = format!("undefined table: {name}");
+        // 同じ Tx の簡易クエリ。
+        let oracle = {
+            let mut s = session_for("alice");
+            let mut t = core.new_session_transaction();
+            simple_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+            simple_ok(&core, "alice", &mut s, &mut t, ddl);
+            coded(simple(&core, "alice", &mut s, &mut t, sql))
+        };
+        assert_eq!(
+            oracle.clone().unwrap_err(),
+            ("42P01", want.clone()),
+            "{ddl} / {sql}"
+        );
+        // DDL 前に Parse した文の拡張クエリ（Describe(S)・Bind 側）。
+        let mut s = session_for("alice");
+        let mut t = core.new_session_transaction();
+        simple_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+        let prepared = parse(&core, &s, &t, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        simple_ok(&core, "alice", &mut s, &mut t, ddl);
+        let results = extended_results(&core, &mut s, &mut t, &prepared);
+        assert_eq!(results.len(), 2, "{ddl} / {sql}");
+        for r in results {
+            assert_eq!(r.unwrap_err(), ("42P01", want.clone()), "{ddl} / {sql}");
+        }
+        // Tx は失敗状態にならず（Describe は読み取り）、続けて DDL を積める。
+        simple_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "CREATE TABLE after_fail (id BIGINT PRIMARY KEY)",
+        );
+        // 「同じ DDL を先に確定した世界」: DDL を commit してから別の DDL を積んだ Tx の Execute・Describe も同じ。
+        let (core2, _g2) = new_core("sql3717-reparse-committed");
+        setup(&core2, "alice");
+        let mut s = session_for("alice");
+        let mut t = core2.new_session_transaction();
+        for q in [
+            "BEGIN",
+            ddl,
+            "COMMIT",
+            "BEGIN",
+            "CREATE TABLE n (id BIGINT PRIMARY KEY)",
+        ] {
+            simple_ok(&core2, "alice", &mut s, &mut t, q);
+        }
+        assert_eq!(
+            coded(simple(&core2, "alice", &mut s, &mut t, sql)).unwrap_err(),
+            ("42P01", want.clone()),
+            "{ddl} / {sql} (committed)"
+        );
+        match parse(&core2, &s, &t, sql) {
+            Ok(p) => assert_eq!(
+                coded(core2.describe_prepared_in_txn(&s, &t, &p)).unwrap_err(),
+                ("42P01", want.clone()),
+                "{ddl} / {sql} (committed, Describe)"
+            ),
+            Err(e) => assert_eq!(
+                coded::<()>(Err(e)).unwrap_err(),
+                ("42P01", want.clone()),
+                "{ddl} / {sql} (committed, Parse)"
+            ),
+        }
+    }
+}
