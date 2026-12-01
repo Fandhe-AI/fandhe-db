@@ -7100,6 +7100,16 @@ impl EngineCore {
                 NameKind::Sequence => overlay_sequence(&self.storage, key, overlay_probe)?,
                 _ => OverlayRelation::Unknown,
             };
+            // Issue #3725: 索引名の存在は、重ね見が張られた区間では write txn への点照会を正とする（SCHEMA 配下の
+            // 内部キーも `public` の裸の名前も同じ）。確定済みカタログへ落とすと、同じ Tx で作った・消した索引を
+            // 取り違えて別の SCHEMA の同名の索引を消す。
+            if kind == NameKind::Index {
+                if let Some(present) =
+                    crate::sql::txn_overlay::overlay_index(&self.storage, key, overlay_probe)?
+                {
+                    return Ok(present);
+                }
+            }
             if matches!(overlay, OverlayRelation::Present) {
                 return Ok(true);
             }

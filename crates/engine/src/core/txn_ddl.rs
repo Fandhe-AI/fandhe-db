@@ -53,9 +53,9 @@ fn internal() -> SqlSurfaceError {
     }
 }
 
-/// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か。`CREATE TABLE`（Issue #3607）以外の SCHEMA 配下の
-/// DDL（`DROP`・`ALTER`・索引）は、後続の文の `search_path` の解決が確定済みカタログを読むため DDL 後に別の表へ
-/// 解決されうる。結線（#3533）までは `0A000`。
+/// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か。`CREATE TABLE`（Issue #3607）・索引 DDL（Issue #3725）以外の
+/// SCHEMA 配下の DDL（`DROP TABLE`・`ALTER`）は、後続の文の `search_path` の解決が確定済みカタログを読むため
+/// DDL 後に別の表へ解決されうる。結線（#3533）までは `0A000`。
 fn is_schema_key(name: &str) -> bool {
     name.starts_with('#')
 }
@@ -111,6 +111,32 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
     SqlSurfaceError::transaction_feature_not_supported(
         "DDL on relations inside a schema is not supported inside a transaction block yet",
     )
+}
+
+/// [`EngineCore::recheck_schema_target_in_write_txn`] への要求（Issue #3725）。呼び出し元の DDL 種別ごとに、必要な
+/// SCHEMA の権限と、SCHEMA 不在の SQLSTATE への写像を渡す。
+pub(super) struct SchemaTargetRecheck {
+    /// USAGE に加えて CREATE を要求するか（作成系の表・型は真。索引 DDL は USAGE のみで偽）。
+    pub(super) require_create: bool,
+    /// SCHEMA の不在（`ensure_key_schema_alive_in_txn` の失敗）を、autocommit の本体と同じ SQLSTATE へ写す関数。
+    pub(super) missing: fn(crate::catalog::CatalogError) -> SqlSurfaceError,
+}
+
+/// txn の `DROP INDEX`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #3725）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` にし、呼び出し元が `IF EXISTS` の no-op 成功か `42704` に
+/// 振り分ける。カタログの読み取り・ストレージの失敗やキャンセルは不在扱いにせず、既存の
+/// [`crate::sql::ddl::map_drop_index_error`] のエラー契約（内部エラー・キャンセル等）のまま伝播する（fail-closed）。
+fn map_drop_index_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_index_error(other),
+    }
 }
 
 /// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
@@ -895,8 +921,7 @@ impl EngineCore {
 
     /// SCHEMA 配下の関係の作成先を、Tx の共有 write txn 上で判定し直す（Issue #3607。`require_creation_target` は
     /// 確定済みカタログを読むため、同じ Tx の `GRANT`・`REVOKE` や別セッションの確定を見落とす）。
-    /// 順序は生存確認（不在は autocommit の本体と同じ写像）→ USAGE → CREATE。ACL は自テナントの行だけを引く。
-    /// 失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
+    /// [`Self::recheck_schema_target_in_write_txn`] に USAGE と CREATE を要求し、不在を作成系の写像にした薄い包み。
     pub(super) fn recheck_schema_creation_in_write_txn(
         &self,
         ctx: &PolicyContext,
@@ -904,12 +929,37 @@ impl EngineCore {
         write_txn: &redb::WriteTransaction,
         relation_key: &str,
     ) -> Result<(), SqlSurfaceError> {
+        self.recheck_schema_target_in_write_txn(
+            ctx,
+            session,
+            write_txn,
+            relation_key,
+            SchemaTargetRecheck {
+                require_create: true,
+                missing: crate::sql::ddl::map_create_table_catalog_error,
+            },
+        )
+    }
+
+    /// SCHEMA 配下の関係を対象にする DDL の SCHEMA の生存・権限を、Tx の共有 write txn 上で判定し直す共通関数
+    /// （Issue #3725。作成系〔表・型〕と索引 DDL が共有する）。順序は生存確認（不在は `req.missing` の写像）→ USAGE →
+    /// （`req.require_create` のときだけ）CREATE。ACL は自テナントの行だけを引く。権限を持たない束縛ロールは `42501`。
+    /// 所有者ゲートは持たない（autocommit の表・型・索引 DDL も DDL 権限だけを要求し、所有者要件を足すと権限を
+    /// 縮める・広げるため）。失敗は DDL の印を立てる前に返るため、`ROLLBACK TO` で戻れる。
+    pub(super) fn recheck_schema_target_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        relation_key: &str,
+        req: SchemaTargetRecheck,
+    ) -> Result<(), SqlSurfaceError> {
         use crate::catalog::namespace::RelationKey;
         let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(relation_key) else {
             return Err(internal());
         };
         crate::catalog::namespace::ensure_key_schema_alive_in_txn(write_txn, relation_key)
-            .map_err(crate::sql::ddl::map_create_table_catalog_error)?;
+            .map_err(req.missing)?;
         let lookup = |role: u64| {
             crate::catalog::privilege::schema_privileges_in_txn(
                 write_txn,
@@ -920,7 +970,10 @@ impl EngineCore {
             .map_err(crate::catalog::table_lookup_error)
         };
         crate::sql::schema_privilege::check_schema_usage(session, &lookup)?;
-        crate::sql::schema_privilege::check_schema_create(session, &lookup)
+        if req.require_create {
+            crate::sql::schema_privilege::check_schema_create(session, &lookup)?;
+        }
+        Ok(())
     }
 
     /// `CREATE TABLE` の ENUM 列の型が属する SCHEMA の USAGE を、Tx の共有 write txn 上で判定し直す
@@ -1161,11 +1214,28 @@ impl EngineCore {
                         pending,
                     ));
                 }
-                if is_schema_key(stmt.table()) || is_schema_key(stmt.name()) {
-                    return Err(schema_scoped_ddl_unsupported());
+                // 索引名は構文上修飾できないため `#` で始まらない（始まれば解決器の不整合として fail-closed）。
+                if is_schema_key(stmt.name()) {
+                    return Err(internal());
                 }
+                // Issue #3725: 対象表が SCHEMA 配下（`s.t`、または `search_path` で解決された未修飾名）の索引 DDL。
+                let in_schema = is_schema_key(stmt.table());
                 txn.ensure_writer(ctx)?;
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
+                // writer 取得後に、SCHEMA の生存と USAGE を write txn 上で判定し直す（同じ Tx の REVOKE・BEGIN 以降に
+                // 確定した別セッションの変更を反映する。確定済みカタログを読む解決時の判定は古い）。
+                if in_schema {
+                    self.recheck_schema_target_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        stmt.table(),
+                        SchemaTargetRecheck {
+                            require_create: false,
+                            missing: crate::sql::ddl::map_create_index_error,
+                        },
+                    )?;
+                }
                 // 同名の relation が既にある場合は構築（走査）に入る前に結果が決まる（`IF NOT EXISTS` の
                 // no-op 成功・名前衝突のエラー）。既存行の走査（一意・式・述語つき・GIN）は走査ループの
                 // 確認点が Tx の残り時間で打ち切る（Issue #3314）。
@@ -1193,15 +1263,49 @@ impl EngineCore {
                         .map_err(|_| internal())?
                         .is_some()
                 };
+                // Issue #3725: SCHEMA 配下の関係名（`#<id>.<i>`）を作ったため、拡張クエリの Bind の再解決の穴を塞ぐ
+                // 印を立てる（`CREATE TABLE` と同じ。`IF NOT EXISTS` の no-op は対象外）。
+                if in_schema && !(name_taken && stmt.if_not_exists()) {
+                    txn.mark_schema_relation_created();
+                }
                 txn.mark_ddl_done(reused_view_name, Vec::new());
                 Ok(SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
                 require_ddl(session, DdlStatementKind::DropIndex)?;
-                if is_schema_key(stmt.name()) {
-                    return Err(schema_scoped_ddl_unsupported());
-                }
+                // Issue #3725: SCHEMA 配下の索引（`s.i`、または `search_path` で解決された未修飾名）。
+                let in_schema = is_schema_key(stmt.name());
                 txn.ensure_writer(ctx)?;
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    // writer 取得後に SCHEMA の生存と USAGE を write txn 上で判定し直す。SCHEMA が既に無いときは
+                    // 本体の不在判定と同じく `IF EXISTS` なら no-op 成功、そうでなければ `42704`。
+                    match self.recheck_schema_target_in_write_txn(
+                        ctx,
+                        session,
+                        write_txn,
+                        stmt.name(),
+                        SchemaTargetRecheck {
+                            require_create: false,
+                            missing: map_drop_index_schema_recheck_error,
+                        },
+                    ) {
+                        Ok(()) => {}
+                        Err(SqlSurfaceError::UndefinedObject { .. }) if stmt.if_exists() => {
+                            return Ok(SqlOutcome::DropIndex(crate::sql::ddl::DropIndexOutcome {
+                                skipped: true,
+                            }));
+                        }
+                        Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                            return Err(crate::sql::ddl::map_drop_index_error(
+                                crate::catalog::CatalogError::IndexNotFound(
+                                    stmt.name().to_string(),
+                                ),
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let outcome = crate::sql::ddl::execute_drop_index_in_txn(write_txn, stmt)?;
@@ -1210,9 +1314,15 @@ impl EngineCore {
                 }
                 // Issue #3549: 索引は ACL・ポリシー・トリガを持たず、実行の読み取り源は writer のため `dropped`
                 // （許可リストは閉じない）。
-                txn.mark_ddl_done(false, Vec::new());
-                if !outcome.skipped() {
-                    txn.mark_ddl_dropped();
+                // Issue #3725: SCHEMA 配下の索引の DROP は後続文の受理の拡大（#3693・#3700）に踏み込まず、閉じる側
+                // （`removed`）に倒す。
+                if in_schema && !outcome.skipped() {
+                    txn.mark_ddl_done(true, Vec::new());
+                } else {
+                    txn.mark_ddl_done(false, Vec::new());
+                    if !outcome.skipped() {
+                        txn.mark_ddl_dropped();
+                    }
                 }
                 Ok(SqlOutcome::DropIndex(outcome))
             }
@@ -1239,3 +1349,7 @@ impl EngineCore {
         }
     }
 }
+
+// SCHEMA 配下の DDL の再判定（Issue #3725）の単体テスト。
+#[cfg(test)]
+mod schema_recheck_tests;
