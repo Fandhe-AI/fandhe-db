@@ -32,7 +32,7 @@ branch protection（classic）は未設定。主なジョブ名:
 
 | 区分 | 必須チェック名 |
 | ---- | -------------- |
-| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名は必須にしない）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
+| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名は必須にしない）・`test-bundles`（下の「rust-ci の cargo test から外す結合テスト」。3 つの shard ジョブ `test-bundles (engine)`・`(wire-server)`・`(clippy)` の集約。shard のジョブ名は必須にしない。ruleset への追加は main で成功してから）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
 | `ci.yml` の reusable（lint-docs） | `lint-docs / markdownlint`・`lint-docs / yamllint`・`lint-docs / editorconfig-checker`・`lint-docs / commitlint`・`lint-docs / lint-docs-complete`（集約） |
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
 | `ai-review.yml` | `skip-guard`・`codex / preflight`・`codex / review`・`codex / post_feedback` |
@@ -66,7 +66,7 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   （外した target はこのジョブだけが検査するため、どの PR でも必ず流す）
 - `test = false` の target は `cargo clippy --all-targets` の対象からも外れるため、同じ集約の clippy の shard で
   `cargo clippy --workspace --all-features --test <名前>… -- -D warnings` を流して補う
-- 振り分けは `scripts/` のスクリプトが `cargo metadata --no-deps` から毎回作り、手書きの一覧を持たない。
+- 振り分けは `scripts/` のスクリプト（`scripts/test_bundles.sh`。`make test-bundles SHARD=<shard>`）が `cargo metadata --no-deps` から毎回作り、手書きの一覧を持たない。
   「束ね先であること」と「`test = false` であること」が target ごとに一致しない、shard が空、などのときは
   何も流さずに失敗する（fail-closed。束ね先を足して `test = false` を付け忘れた・単独の target に誤って付けた、を CI で止める）
 - `test = false` を付けるのは、集約ジョブの名前が ruleset の必須に入った後にする（付けた時点から、外した target は
