@@ -767,7 +767,7 @@ fn short(o: &Obs) -> String {
 /// 主体 × 簡易・拡張 × 文の表。運用者権限を持つ主体は DROP を Tx に積め、全文がオラクル（DROP 確定済み）と一致する。
 /// DDL 権限を持たない主体（初期ロール・ACL の対象）は DROP 自体が `42501` で、DDL 済みの状態に到達しない。
 /// ACL の判定（権限なし `42501`・SELECT のみ付与）は DROP を確定させても流さなくても同じ。
-// tracked: #3696
+/// 運用者権限つきの束縛ロールの拡張クエリも、DDL を積んだ Tx で基準（DROP 確定済み）と一致して受理する（Issue #3744）。
 #[test]
 fn bound_role_principals_by_entry_and_statement() {
     let mut table = Vec::new();
@@ -786,13 +786,7 @@ fn bound_role_principals_by_entry_and_statement() {
                 nod.iter().map(short).collect::<Vec<_>>(),
             ));
             if drop_code == "ok" {
-                if who == Who::OperatorRole && ext {
-                    // 束縛ロールの拡張クエリは DDL を積んだ Tx で固定文言の `0A000`（受け皿 #3696）。DROP を流さない世界は受理する
-                    // ので過剰な拒否（fail-closed 側）で、文言は全文で同一。
-                    if !got.iter().all(|o| code(o) == "0A000" && o == &got[0]) {
-                        bad.push(format!("{tag}: expected the fixed gate: {got:?}"));
-                    }
-                } else if got != orc {
+                if got != orc {
                     bad.push(format!("{tag}: tx differs from the oracle"));
                 }
             } else {
@@ -811,13 +805,13 @@ fn bound_role_principals_by_entry_and_statement() {
 }
 
 /// 実測表（`<主体>-<入口>: drop=<DROP の応答> tx=<各文> oracle=<DROP 確定済み> nodrop=<DROP なし>`）。ACL の対象は
-/// DDL の段で `42501` になり DDL 済みの状態に届かない。運用者権限つきの束縛ロールの拡張クエリは、DDL を積んだ Tx で固定文言の
-/// `0A000`（受け皿 #3696）。
+/// DDL の段で `42501` になり DDL 済みの状態に届かない。運用者権限つきの束縛ロールの拡張クエリは、DDL を積んだ Tx で
+/// 基準（DROP 確定済み）と一致する（Issue #3744）。
 const ROLE_TABLE: &str = "\
 Operator-simple: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 Operator-ext: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 OperatorRole-simple: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
-OperatorRole-ext: drop=ok tx=[\"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\", \"0A000\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
+OperatorRole-ext: drop=ok tx=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 Bootstrap-simple: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 Bootstrap-ext: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"ok\", \"ok\", \"ok\", \"ok\", \"ok\", \"42P10\", \"ok\"] nodrop=[\"ok\", \"23505\", \"ok\", \"ok\", \"ok\", \"ok\", \"ok\"]\n\
 AclNone-simple: drop=42501 tx=[\"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\", \"25P02\"] oracle=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"] nodrop=[\"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\", \"42501\"]\n\

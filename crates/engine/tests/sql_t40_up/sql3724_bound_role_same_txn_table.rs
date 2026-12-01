@@ -173,7 +173,7 @@ fn base_cell(core: &EngineCore, who: Who, extended: bool, follower: &str) -> Str
 const BEGIN_OK: &str = "ok Begin [InTransaction]";
 const CREATED: &str = "ok CreateTable [InTransaction]";
 const SEEDED: &str = "ok Insert [InTransaction]";
-/// 拡張クエリの束縛ロールが DDL 済みの Tx で受ける固定文言（名前・存在・件数を含まない。基準より広く通らない）。
+/// DDL 済みの Tx で固定文言になる `0A000`（名前・存在・件数を含まない。基準より広く通らない）。
 const A0: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [InTransaction]";
 /// DDL 権限の無い主体の `CREATE TABLE`（簡易・拡張とも Tx は `Failed`）。
 const NO_DDL: &str = "42501: permission denied [Failed]";
@@ -210,16 +210,6 @@ fn all_ok(name: &str, with_create: bool) -> String {
     join(v)
 }
 
-/// 作成の段だけ通り、行の投入と後続文が `A0`（拡張クエリの束縛ロール）になる期待。
-fn created_then_a0(name: &str) -> String {
-    let mut v = vec![BEGIN_OK.to_string(), CREATED.to_string()];
-    if seeds(name) {
-        v.push(A0.to_string());
-    }
-    v.push(A0.to_string());
-    join(v)
-}
-
 /// 作成の段が拒否され、後続の各段が `rest` になる期待。
 fn denied_then(name: &str, extended: bool) -> String {
     let rest = if extended { UNDEFINED } else { ABORTED };
@@ -233,9 +223,8 @@ fn denied_then(name: &str, extended: bool) -> String {
 
 /// 自分で DDL を積む形・運用者相当の主体（運用者・運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限。
 /// `SET ROLE` を `BEGIN` の前に流しても所有者相当のまま）。簡易クエリは全段を受理し、基準（表を確定させた世界）と一致する。
-/// 拡張クエリの束縛ロールは作成の段だけ通り、その後は固定文言の `0A000`（基準は受理なので、基準より厳しい側の拒否。
-/// 受理への書き換えは #3744）。未束縛の運用者は拡張クエリでも受理する。
-// tracked: #3696
+/// 拡張クエリも全段を受理し、簡易クエリ・基準と一致する（Issue #3744。ACL の照会が要らない主体は DDL 済みの Tx の
+/// 拡張クエリを拒否しない）。
 #[test]
 fn self_stacked_owner_equivalent_principals_follow_the_simple_oracle() {
     let (core, _g) = world("sql3724-self-owner");
@@ -260,13 +249,9 @@ fn self_stacked_owner_equivalent_principals_follow_the_simple_oracle() {
                     "{who:?} base simple {name}"
                 );
                 let extended = self_cell(&core, who, set_role, true, sql);
-                let want = if who == Who::Operator {
-                    all_ok(name, true)
-                } else {
-                    created_then_a0(name)
-                };
                 assert_eq!(
-                    extended, want,
+                    extended,
+                    all_ok(name, true),
                     "{who:?} set_role={set_role} extended {name}"
                 );
                 // 基準は拡張クエリでも全段受理（Tx に DDL が無い束縛ロールは通る）。
@@ -303,10 +288,11 @@ fn self_stacked_principals_without_ddl_permission_stop_at_the_create_stage() {
     }
 }
 
-/// セッションを分けた形（テスト上の形）。運用者相当の主体は簡易クエリで受理し、拡張クエリの束縛ロールは固定文言の
-/// `0A000`。ACL の対象は付与が無く、同じ Tx の表は確定済みのカタログに無いので `42P01`（簡易は `Failed`、拡張は Tx を
+/// セッションを分けた形（テスト上の形）。運用者相当の主体は簡易クエリ・拡張クエリとも受理する（Issue #3744）。
+/// ACL の対象は付与が無く、同じ Tx の表は確定済みのカタログに無いので `42P01`（簡易は `Failed`、拡張は Tx を
 /// 保つ）で、成功する経路は無い。基準（確定済みの表）では存在する表への `42501` になり、表が見えない分だけ厳しい側。
-// tracked: #3696
+/// この Tx で作った表への ACL の対象の受理は #3713 の範囲（`42P01` のまま）。
+// tracked: #3713
 #[test]
 fn split_sessions_pin_owner_equivalent_and_acl_subjects() {
     let (core, _g) = world("sql3724-split");
@@ -323,11 +309,7 @@ fn split_sessions_pin_owner_equivalent_and_acl_subjects() {
             }
             let mut want_ext = want_simple.clone();
             want_simple.push(follow_ok(name).to_string());
-            want_ext.push(if who == Who::Operator {
-                follow_ok(name).to_string()
-            } else {
-                A0.to_string()
-            });
+            want_ext.push(follow_ok(name).to_string());
             assert_eq!(
                 split_cell(&core, who, false, sql),
                 join(want_simple),

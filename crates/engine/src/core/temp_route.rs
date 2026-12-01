@@ -1199,7 +1199,8 @@ impl EngineCore {
             declared,
             crate::sql::txn_overlay::probe_of(txn),
         )?;
-        // 束縛ロールの ACL 判定は確定済みカタログを引く（Issue #3551・D7。受け皿は #3533）。
+        // ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の ACL 判定は確定済みカタログを引く
+        // （Issue #3551・D7・#3744。受け皿は #3713）。
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         if matches!(prepared.route, PreparedRoute::Plain) {
             prepared.catalog_view = txn.catalog_view();

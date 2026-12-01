@@ -7492,8 +7492,8 @@ impl EngineCore {
     }
 
     /// [`Self::refresh_prepared_in_txn`] の本体（重ね見は呼び出し元が張る）。読み取り元の選択と Tx の版の照合を行う。
-    /// DDL 済みの Tx で、束縛ロールの ACL 判定が確定済みカタログを引く文は固定文言の `0A000`（Issue #3551・D7。
-    /// 受け皿は #3533）。
+    /// DDL 済みの Tx で、ACL の照会が要る主体（運用者権限・初期ロールの全権限を持たない束縛ロール）の文は固定文言の
+    /// `0A000`（Issue #3551・D7・#3744。受け皿は #3713）。
     pub(crate) fn refresh_prepared_for_txn(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -7898,8 +7898,8 @@ impl EngineCore {
     /// - `prepared` の版が現在の Tx の版と一致する: 簡易クエリと同じ受理範囲で実行する。DDL 済みの Tx の
     ///   重ね見（write txn 上の表スキーマ）を実行区間に張り、受理の判定は `execute_in_active_txn_inner` の
     ///   `check_post_ddl_statement`・`check_post_ddl_triggers` が簡易クエリと同じ関数で行う。
-    /// - 版が食い違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）portal、または DDL 済みの Tx で束縛ロールの
-    ///   ACL 判定が確定済みカタログを引く文: DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000` で Tx を失敗にする
+    /// - 版が食い違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）portal、または DDL 済みの Tx で ACL の照会が要る主体の
+    ///   文（#3744。運用者権限つきの束縛ロールは対象外）: DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000` で Tx を失敗にする
     ///   （古いスキーマで束縛した文を黙って実行しない。fail-closed）。
     fn execute_prepared_in_txn_unscrubbed<'e>(
         &'e self,

@@ -619,11 +619,10 @@ fn extended_path_keeps_the_tenant_boundary_after_ddl() {
     simple_ok(&core, "alice", &mut a2, &mut t2, "ROLLBACK");
 }
 
-/// 束縛ロールのセッションは、DDL 済みの Tx の拡張クエリを固定文言の 0A000 で拒否する（fail-closed。
-/// ACL の判定が確定済みカタログを引くため。簡易クエリは別途受理する）。
+/// 運用者権限つきの束縛ロールは ACL を引かない所有者相当なので、DDL 済みの Tx の拡張クエリを受理する
+/// （Issue #3744。結果は簡易クエリと同じ。網羅は `sql3744_owner_equivalent_extended_after_ddl`）。
 #[test]
-// tracked: #3696
-fn bound_role_extended_statement_after_ddl_is_rejected() {
+fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3551-bound-role");
     let c = ctx("alice");
     let mut op = session_for("alice");
@@ -642,7 +641,7 @@ fn bound_role_extended_statement_after_ddl_is_rejected() {
         &mut txn,
         "CREATE TABLE tb (n INTEGER, m INTEGER)",
     );
-    let err = ext(
+    let out = ext(
         &core,
         "alice",
         &mut s,
@@ -650,7 +649,50 @@ fn bound_role_extended_statement_after_ddl_is_rejected() {
         "INSERT INTO tb (n, m) VALUES (1, 1) USING OPERATION_ID 'op-bound-1'",
         &[],
     )
-    .expect_err("bound role extended statement after DDL");
+    .expect("owner-equivalent extended statement after DDL");
+    assert!(matches!(out, SqlOutcome::Insert(_)), "{out:?}");
+}
+
+/// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）は、DDL 済みの Tx の拡張クエリを
+/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。受け皿 #3713）。
+#[test]
+// tracked: #3713
+fn acl_subject_extended_statement_after_ddl_is_rejected() {
+    let (core, _guard) = new_core("sql3551-acl-subject");
+    let c = ctx("alice");
+    let mut op = session_for("alice");
+    for q in ["CREATE ROLE own", "CREATE ROLE sub"] {
+        core.execute_sql_in_session(&c, &mut op, q).expect("role");
+    }
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    assert!(owner.bind_resolution_tenant("alice"));
+    owner.allow_ddl();
+    for q in ["CREATE TABLE tc (n INTEGER)", "GRANT SELECT ON tc TO sub"] {
+        core.execute_sql_in_session(&c, &mut owner, q)
+            .expect("committed table and grant");
+    }
+    let mut subject = SessionState::default();
+    subject.bind_role_ids(2, 2);
+    assert!(subject.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut owner, &mut txn, "BEGIN");
+    simple_ok(
+        &core,
+        "alice",
+        &mut owner,
+        &mut txn,
+        "CREATE TABLE tb (n INTEGER)",
+    );
+    let err = ext(
+        &core,
+        "alice",
+        &mut subject,
+        &mut txn,
+        "SELECT n FROM tc",
+        &[],
+    )
+    .expect_err("ACL subject extended statement after DDL");
     assert_eq!(err.wire_code(), "0A000");
 }
 

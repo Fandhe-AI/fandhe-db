@@ -420,33 +420,67 @@ fn extended_copy_after_drop_is_still_rejected() {
     );
 }
 
-/// 束縛ロールの拡張クエリは、ACL 判定が確定済みカタログを引くため拒否のまま。
-// tracked: #3696
+/// 運用者権限つきの束縛ロールは ACL を引かない所有者相当なので、拡張クエリの `COPY` を DDL 済みの Tx で受理する
+/// （Issue #3744。件数と読み戻しは簡易クエリと一致し、宛先は束縛ロールでも変わらない）。
 #[test]
-fn extended_copy_with_a_bound_role_after_ddl_is_still_rejected() {
-    let (core, _guard) = new_core("sql3723-bound-role");
+fn extended_copy_with_an_owner_equivalent_bound_role_after_ddl_is_accepted() {
+    for extended in [false, true] {
+        let (core, _guard) = new_core("sql3723-bound-role");
+        let c = ctx("alice");
+        let mut op = session_for("alice");
+        core.execute_sql_in_session(&c, &mut op, "CREATE ROLE own")
+            .expect("role");
+        core.execute_sql_in_session(&c, &mut op, CREATE_T)
+            .expect("table");
+        let mut s = SessionState::default();
+        s.bind_role_ids(1, 1);
+        assert!(s.bind_resolution_tenant("alice"));
+        s.allow_ddl();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut s, &mut txn);
+        tx_ok(
+            &core,
+            &mut s,
+            &mut txn,
+            "CREATE TABLE tb (n INTEGER, m INTEGER)",
+        );
+        let n = if extended {
+            ext_from(&core, &mut s, &mut txn, COPY_T, b"1\ta\n")
+        } else {
+            simple_from(&core, &mut s, &mut txn, COPY_T, b"1\ta\n")
+        };
+        assert_eq!(n.expect("owner-equivalent COPY"), 1, "extended={extended}");
+        tx_ok(&core, &mut s, &mut txn, "COMMIT");
+        assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Ok(1));
+    }
+}
+
+/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（受け皿 #3713）。
+// tracked: #3713
+#[test]
+fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
+    let (core, _guard) = new_core("sql3723-acl-subject");
     let c = ctx("alice");
     let mut op = session_for("alice");
-    core.execute_sql_in_session(&c, &mut op, "CREATE ROLE own")
-        .expect("role");
-    core.execute_sql_in_session(&c, &mut op, CREATE_T)
-        .expect("table");
-    let mut s = SessionState::default();
-    s.bind_role_ids(1, 1);
-    assert!(s.bind_resolution_tenant("alice"));
-    s.allow_ddl();
+    for q in ["CREATE ROLE own", "CREATE ROLE sub"] {
+        core.execute_sql_in_session(&c, &mut op, q).expect("role");
+    }
+    let mut owner = SessionState::default();
+    owner.bind_role_ids(1, 1);
+    assert!(owner.bind_resolution_tenant("alice"));
+    owner.allow_ddl();
+    for q in [CREATE_T, "GRANT INSERT ON t TO sub"] {
+        core.execute_sql_in_session(&c, &mut owner, q)
+            .expect("table and grant");
+    }
+    let mut subject = SessionState::default();
+    subject.bind_role_ids(2, 2);
+    assert!(subject.bind_resolution_tenant("alice"));
     let mut txn = core.new_session_transaction();
-    begin(&core, &mut s, &mut txn);
-    tx_ok(
-        &core,
-        &mut s,
-        &mut txn,
-        "CREATE TABLE tb (n INTEGER, m INTEGER)",
-    );
-    let r = ext_from(&core, &mut s, &mut txn, COPY_T, b"1\ta\n");
-    let e = r.expect_err("bound role");
+    begin(&core, &mut owner, &mut txn);
+    tx_ok(&core, &mut owner, &mut txn, "CREATE TABLE tb (n INTEGER)");
+    let e = ext_from(&core, &mut subject, &mut txn, COPY_T, b"1\ta\n").expect_err("ACL subject");
     assert_eq!(e.wire_code(), "0A000");
-    // 拒否は Bind 時の束縛ロールの判定で起きる（wire-server は Bind の失敗で Tx を中断状態へ倒す）。
 }
 
 /// 準備済み文を持たない portal は、DDL 済みの Tx では拒否する（fail-closed）。

@@ -2422,6 +2422,10 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 **Issue #3726（refactor(engine): Tx の `schema_changed` の印を「追加のみ」と「削除・改名」に分ける。親 #3700。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3726 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`TxnDdlState` の印を `schema_added`（要素なしの `CREATE SCHEMA`）と `schema_reshaped`（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`）に分け、読み手はすべて両方の和（`ddl_schema_changed()`）を見る。受理・拒否の範囲は不変で、どちらも `ROLLBACK TO` で戻さない。テスト: `crates/engine/tests/sql_t40_up/sql3726_txn_schema_marks.rs`・`transaction.rs` の単体テスト。
 
+**Issue #3744（feat(engine): 運用者権限つきの束縛ロールの拡張クエリを DDL 済みの Tx で受理する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3744 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の拡張クエリの拒否条件を `needs_acl_lookup`（ACL の照会が要る主体）へ狭め、運用者権限つきの束縛ロール・初期ロールの全権限の拡張クエリ（`COPY` の portal を含む）を簡易クエリ・基準と一致して受理するようにした。ACL の対象・guarded・SCHEMA 配下の関係・Bind の後に DDL が入った portal は固定文言の `0A000` のまま。
+
+- テスト: `sql3744_owner_equivalent_extended_after_ddl.rs`（wire と同じ順の 4 段・越境・巻き戻し）、`wire_sql3744_owner_equivalent_extended_after_ddl.rs`（生バイト）、`txn_ddl.rs` の主体分類の単体テスト。既存の拒否固定は受理（基準と一致）または `tracked: #3713` へ更新した。
+
 **Issue #3745（test(engine): ALTER COLUMN TYPE で `$n` の推論型が変わる文と、列が消えた INSERT の現状を固定する。親 #3697。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3745 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。位置 × 型 × 宣言の有無、結果列の型が変わる文、消えた列を指す INSERT・UPDATE、COMMIT の後の autocommit、巻き戻しの形、3 テナントの越境を、拒否の段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定した。COMMIT の後の autocommit での INTEGER→BIGINT の拡幅の INSERT だけは現状の受理として固定した。
 
 - テスト: engine は `sql3745_common.rs`・`sql3745_param_type_matrix.rs`・`sql3745_scenarios.rs`・`sql3745_tenants.rs`、wire-server は `sql3745_txn_param_type_change.rs`。`sql3551_txn_extended_after_ddl.rs` の 2 テストの注記を `tracked: #3697` へ付け替えた。

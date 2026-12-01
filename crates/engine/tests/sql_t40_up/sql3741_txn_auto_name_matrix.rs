@@ -255,15 +255,16 @@ const AFTER_DDL: &str = "E0A000:not supported inside an explicit transaction: th
 /// `DROP COLUMN n` → `ADD COLUMN n SERIAL`（同名の `t_n_seq` を取り直す）の後の 4 文の応答の絶対値。
 /// 返すのは（基準世界 = 同じ DDL を自動コミットで先に確定、DDL を積んだ Tx）の各 4 文。DDL は常に `OWN` が積み、
 /// 後続文を `kind` の主体が同じ Tx で流す（`cell`）。簡易クエリは全主体で基準と一致し、旧い `GRANT USAGE` は取り直した
-/// SEQUENCE に効かない（`nextval`・`setval` は基準でも `42501`）。束縛ロールの拡張クエリは DDL 済みの Tx で固定文言の
-/// `0A000`（#3551。厳格側）。Tx が基準より広く通る文は無い。
+/// SEQUENCE に効かない（`nextval`・`setval` は基準でも `42501`）。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の
+/// `0A000`（#3551。厳格側。受け皿 #3713）。運用者権限・初期ロールの全権限の主体は拡張クエリも基準と一致する
+/// （Issue #3744）。Tx が基準より広く通る文は無い。
 fn expected(kind: Kind, ext: bool) -> ([&'static str; 4], [&'static str; 4]) {
     let full = [S_ID, S_INS, S_NEXTVAL, S_SETVAL];
     let acl = [S_ID, S_INS, DENIED, DENIED];
     match (kind, ext) {
         (Kind::Operator, _) => (full, full),
         (Kind::BoundDdl | Kind::Bootstrap, false) => (full, full),
-        (Kind::BoundDdl | Kind::Bootstrap, true) => (full, [AFTER_DDL; 4]),
+        (Kind::BoundDdl | Kind::Bootstrap, true) => (full, full),
         (Kind::AclSubject, false) => (acl, acl),
         (Kind::AclSubject, true) => (acl, [AFTER_DDL; 4]),
     }
@@ -272,7 +273,7 @@ fn expected(kind: Kind, ext: bool) -> ([&'static str; 4], [&'static str; 4]) {
 /// 束縛ロール 4 主体（未束縛の運用者・運用者権限つき・初期ロール・ACL の対象 2 種）× 簡易・拡張 × 4 文を、
 /// 基準世界と DDL を積んだ Tx で絶対値と照合する。旧い GRANT・旧い採番値（100）が取り直した SEQUENCE に効かない。
 #[test]
-// tracked: #3696
+// tracked: #3713
 fn drop_column_then_add_serial_matches_the_autocommit_world() {
     for who in ALL_WHO {
         for ext in [None, Some(false)] {
