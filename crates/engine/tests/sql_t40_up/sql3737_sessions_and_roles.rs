@@ -352,8 +352,8 @@ fn code_of(r: &Result<engine::sql::SqlOutcome, engine::sql::allowlist::SqlSurfac
 
 /// A8: 主体ごとの BEGIN → DDL → UPDATE／DELETE の結果表（簡易・拡張）。`ddl|文|Tx の状態` で固定する。
 /// ACL の対象・初期ロールの全権限（DDL 権限なし）は DDL の段で `42501` となり、DDL 済みの Tx に到達しない。
-/// 運用者権限つきの束縛ロールの拡張クエリは、固定文言の `0A000`（DDL 済みの Tx の拡張クエリの束縛ロールは未受理）。
-// tracked: #3696
+/// 運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限は所有者相当で、拡張クエリも簡易クエリと同じ結果を受理する
+/// （Issue #3744）。
 #[test]
 fn bound_role_matrix_after_ddl_is_pinned() {
     let table: [(Who, [&str; 4]); 5] = [
@@ -372,8 +372,8 @@ fn bound_role_matrix_after_ddl_is_pinned() {
             [
                 "ok|UPDATE 1|InTransaction",
                 "ok|DELETE 1|InTransaction",
-                "ok|0A000|InTransaction",
-                "ok|0A000|InTransaction",
+                "ok|UPDATE 1|InTransaction",
+                "ok|DELETE 1|InTransaction",
             ],
         ),
         (
@@ -390,8 +390,8 @@ fn bound_role_matrix_after_ddl_is_pinned() {
             [
                 "ok|UPDATE 1|InTransaction",
                 "ok|DELETE 1|InTransaction",
-                "ok|0A000|InTransaction",
-                "ok|0A000|InTransaction",
+                "ok|UPDATE 1|InTransaction",
+                "ok|DELETE 1|InTransaction",
             ],
         ),
         (

@@ -130,10 +130,11 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
         (Who::Operator, false, OK, OK),
         (Who::Operator, true, OK, OK),
     ];
-    // 束縛ロール（運用者権限つき・初期ロールの全権限・その両方）: 簡易は受理、拡張は DDL 済みの Tx で固定文言。
+    // 束縛ロール（運用者権限つき・初期ロールの全権限・その両方）は所有者相当で、簡易・拡張とも基準と一致して受理する
+    // （Issue #3744）。
     for who in [Who::RoleDdl, Who::Bootstrap, Who::BootstrapDdl] {
         v.push((who, false, OK, OK));
-        v.push((who, true, OK, A0));
+        v.push((who, true, OK, OK));
     }
     use Grant::*;
     v.extend([
@@ -149,9 +150,9 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str)> {
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ `SELECT ... USING PLAN`（主体）の結果表（簡易・拡張）。基準（同じ DDL を確定させた
 /// 世界の Tx）と DDL を積んだ Tx の両方を絶対値で固定する。権限は確定済みの `REVOKE` の後に古い権限で通らず、権限の無い主体は
-/// DDL の有無によらず同じ `42501`。拡張クエリの束縛ロールは、#3696（拡張クエリの束縛ロールの結線）のマージ前は DDL 済みの Tx で
-/// 固定文言の `0A000` で、どの権限でも基準より広く通らない。
-// tracked: #3696
+/// DDL の有無によらず同じ `42501`。ACL の対象の拡張クエリは DDL 済みの Tx で固定文言の `0A000` で、どの権限でも
+/// 基準より広く通らない（受け皿 #3713）。
+// tracked: #3713
 #[test]
 fn bound_role_matrix_after_ddl_is_pinned_per_principal_and_entry() {
     for (who, extended, base, ddl) in table() {
