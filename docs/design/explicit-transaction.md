@@ -2063,7 +2063,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   復帰不可（`fail_for`）。
 - **残る走査**: `TableLookup::view_definition` は writer を受け取れないため、`dropped`（または `removed` かつ `search_path` 解決が走りうる）
   Tx の、関係を参照しうる文だけは非表のキーを走査する（消えたビューの判定用）。準備済み文の入口は `search_path` 書き換え前の
-  トークン列（`PreparedSql::base_tokens`）で要否を字句判定する。受け皿は #3533。
+  トークン列（`PreparedSql::base_tokens`）で要否を字句判定する。受け皿は #3533。この走査の内部表 3 つの存在確認は
+  #3706 で `list_tables` 1 回に共有した（キーの反復だけが残る。理由は「#3706 の実装記録」）。
 - **テナント境界**: 照会するキーは `(tenant, 名前)` に束縛した解決器が作ったものだけ。エラー文言に名前・キーを含めない。
 - **テスト（#3705）**: 窓口なしの `0A000` は `crates/engine/src/core/txn_overlay_probe_tests.rs`（`core` の子モジュール。重ね見が `EngineCore.storage` のアドレスで照合されるため）、他テナントの同名 SCHEMA 配下の VIEW・SEQUENCE の不可視は同ファイルと `tests/sql_t40_up/sql3705_txn_probe_tenant_invisibility.rs`（双子の世界の完全一致）で固定する。
 
@@ -3080,3 +3081,30 @@ Issue #3728 で用意した write txn の読み取り元（`check_create_view_co
 DDL を積んだ Tx は writer を排他的に保持するため他者は commit できず、write txn は最新の確定状態に同じ Tx の変更を重ねたものに等しい。検査はカタログだけを読み、行・ACL・テナント別の状態を読まない。
 
 束縛ロール: 本変更は `require_ddl`・`require_creation_target` の順と writer 取得後の再判定を変えず、権限の無い主体を受理へ広げない。主体ごとの結果の表（簡易・拡張）の固定は未実施で、ACL の対象が DDL 済みの Tx の事前検査へ届く場合の扱いは要判断（受け皿は #3713）。
+
+## #3706 の実装記録（Tx 内の名前解決の残る内部表の走査・存在確認を共有する）
+
+親 #3533。SQL-80 のポインタ。#3633・#3673 が対象外とした 3 経路。挙動・SQLSTATE は変えない（内部の存在確認の回数だけを減らす）。
+依存・`unsafe`・公開 API・CI 構成の変更なし。共有するキャッシュはすべて 1 回の名前解決・1 回の enter の呼び出しのローカルで、
+Tx・セッション・文の実行段へ持ち上げない（書き込みを挟むと無い表を「在る」と誤認し、読み取り専用ハンドルの open が表を作りうるため）。
+
+| 経路 | 変更前の `list_tables` | 変更後 | 共有の仕方 |
+| ---- | ---------------------- | ------ | ---------- |
+| (a) 重ね見の非表のキーの走査（enter） | 3 回（表ごとの `open_table`） | 1 回 | `catalog::non_table_relation_keys_split_in_txn` が `internal_tables_in` 1 回で 3 表の有無を決め、在る表だけ読み取り専用で開く |
+| (b) 修飾名の SCHEMA 解決（Parse の `Writer`） | 修飾名の数 N に比例（N=1 で 1、N=32 で 32。search_path が SCHEMA を含む文では 2 と 33） | 定数（N によらず 1。search_path つきも N によらず同数） | Parse ローカルの `TableExistenceCache` を、修飾名の解決と `with_search_path_lookup_src_cached` で共有 |
+| (c) ENUM 内部表の存在確認 | 文内の `Cell` が 2 系統（名前解決と DDL の事前検査・型解決） | `TableExistenceCache` に一本化 | `exists_with_site` が確認点（`table_listing_enum`）の有無を呼び出しごとに指定する |
+
+- **共有しない部分と理由**
+  - (a) のキーの反復そのもの: `TableLookup::view_definition` は writer を受け取れない。スレッドローカルに借用を持たせる案は
+    `unsafe` と寿命の問題があり #3633 で退けた。ビュー本体が入れ子で別のビューを指すと、文のトークンだけでは引かれる名前の集合を決められない。
+  - (a) の `InternalTables` を同じ文の `CachedProbe` へ渡す案: enter の後、実行段（トリガ本体・PL/pgSQL ホストの名前解決）が write txn へ
+    書き込んだ後にも名前解決が走るため、寿命の条件を満たせない。拡張クエリの Parse・Bind・Describe・Execute をまたぐ共有も、メッセージの間に
+    他の文が write txn を変えうるため採らない。
+  - (b) の `ResolvedTokens::resolve_in_txn`: 総称関数で関数内では共有できない。本番の呼び出し元も無い（結線は #3340）ので、
+    doc comment に「共有 write txn から呼ぶ側が `ExistenceCachedWriteTxn` で包む」契約を書き、包んだ場合に N によらず 1 回であることを
+    単体テストで固定した。#3340 の結線時にこの契約を守ることは、#3340 の受入基準への追記が要る（要対応事項）。
+  - (c) の名前解決（確認点なし）と DDL の事前検査・型解決（`table_listing_enum` あり）のキャッシュ: 共有すると後で走る DDL 側の確認点が
+    発火せず、中断の確認点の一覧（`catalog/rename_interrupt_tests.rs`）が変わる。名前解決から事前検査の間に書き込みを挟みうる点でも
+    寿命の条件を満たせない。
+- **テスト**: `core/txn_name_resolution_share_tests.rs`（新設。回数・総称版との集合の一致・中断の確認点・表を作らないこと・確定済みスナップショットとの
+  結果の一致）。`rename_interrupt_tests.rs` は引数の型だけ差し替え、アサーションは不変。

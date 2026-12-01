@@ -188,6 +188,39 @@ fn write_txn_table_exists(
 #[derive(Default)]
 pub(crate) struct TableExistenceCache(std::cell::RefCell<Vec<(String, bool)>>);
 
+impl TableExistenceCache {
+    fn lookup(&self, name: &str) -> Option<bool> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+
+    fn store(&self, name: &str, exists: bool) {
+        self.0.borrow_mut().push((name.to_string(), exists));
+    }
+
+    /// 物理表 `name` の存在を、確認済みならキャッシュから、未確認なら `list_tables` の走査 1 回で答える
+    /// （Issue #3706。SQL-80 のポインタ）。`site` が `Some` なら走査の反復ごとに中断の確認点を通す
+    /// （共有 write txn の型解決 `Storage::get_enum_type_in_shared_txn` が `table_listing_enum` を保つため）。
+    /// 確認点つきと確認点なしの呼び出しは、同じキャッシュを共有してはならない（先に確認点なしで答えを入れると、
+    /// 後続の確認点つきの呼び出しで確認点が発火せず、中断の確認点の一覧が変わる）。呼び出し元は別のキャッシュを使う。
+    pub(crate) fn exists_with_site(
+        &self,
+        txn: &redb::WriteTransaction,
+        name: &str,
+        site: Option<&'static str>,
+    ) -> Result<bool, crate::storage::table_listing::TableListingError> {
+        if let Some(v) = self.lookup(name) {
+            return Ok(v);
+        }
+        let v = crate::storage::table_listing::redb_table_exists(txn, name, site)?;
+        self.store(name, v);
+        Ok(v)
+    }
+}
+
 /// 共有 write txn の読み取り源で、内部表の存在確認（`list_tables` の全件走査）を
 /// [`TableExistenceCache`] で共有するもの（Issue #3673。SQL-80 のポインタ）。
 /// 呼び出し元は `core::EngineCore::with_search_path_lookup_src` の `Writer` の SCHEMA の ID・USAGE の解決で、
@@ -209,11 +242,11 @@ impl<'w, 'c> ExistenceCachedWriteTxn<'w, 'c> {
     }
 
     fn exists(&self, name: &str) -> Result<bool, TableError> {
-        if let Some((_, v)) = self.cache.0.borrow().iter().find(|(n, _)| n == name) {
-            return Ok(*v);
+        if let Some(v) = self.cache.lookup(name) {
+            return Ok(v);
         }
         let v = write_txn_table_exists(self.txn, name)?;
-        self.cache.0.borrow_mut().push((name.to_string(), v));
+        self.cache.store(name, v);
         Ok(v)
     }
 }

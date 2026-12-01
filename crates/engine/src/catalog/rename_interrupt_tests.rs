@@ -746,7 +746,7 @@ fn enum_type_resolution_listing_fires_its_named_site() {
         .create_enum_type("other", vec!["a".to_string()])
         .expect("type");
     let txn = storage.begin_write_txn().expect("begin");
-    let exists = std::cell::Cell::new(None);
+    let exists = crate::storage::read_source::TableExistenceCache::default();
     let _ = take_site_log();
     let g = install_fire_at_nth_check(0);
     let r = Storage::get_enum_type_in_shared_txn(&txn, &exists, "mood");

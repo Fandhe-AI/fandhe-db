@@ -17634,30 +17634,26 @@ impl Storage {
     /// 列型解決が、同じ Tx で作った型・`DROP` した型を確定済みカタログ越しに見誤らないために使う。
     /// 検証順・エラー型は [`Self::get_enum_type`] と同じ（キー検証 → 引き）。
     ///
-    /// 内部表の存在確認（`list_tables` の走査）は呼び出し側の 1 文ごとの共有キャッシュ `table_exists`
-    /// （未確認は `None`）で 1 回に抑える。副作用なしの参照のため、`open_table_logged` は使わない
-    /// （内部表が未作成だと空表を作り、ENUM 未使用 DB の Tx 内 `CREATE TABLE` でも COMMIT で永続化されるため）。
+    /// 内部表の存在確認（`list_tables` の走査）は呼び出し側の 1 文ごとの共有キャッシュ `table_existence`
+    /// （Issue #3706。[`crate::storage::read_source::TableExistenceCache`]）で 1 回に抑える。副作用なしの参照のため、
+    /// `open_table_logged` は使わない（内部表が未作成だと空表を作り、ENUM 未使用 DB の Tx 内 `CREATE TABLE` でも
+    /// COMMIT で永続化されるため）。確認点 `table_listing_enum` は保つので、DDL の事前検査・型解決が使うキャッシュは
+    /// 名前解決のキャッシュ（確認点なし）と共有しない。
     pub(crate) fn get_enum_type_in_shared_txn(
         write_txn: &redb::WriteTransaction,
-        table_exists: &std::cell::Cell<Option<bool>>,
+        table_existence: &crate::storage::read_source::TableExistenceCache,
         name: &str,
     ) -> Result<Arc<EnumTypeDef>> {
         use redb::TableHandle;
         validate_relation_key(name)?;
-        let exists = match table_exists.get() {
-            Some(v) => v,
-            None => {
-                // 型の解決は `ALTER COLUMN TYPE` の目標型の解決も通るため、列挙中に確認する（Issue #3552）。
-                let v = crate::storage::table_listing::redb_table_exists(
-                    write_txn,
-                    ENUM_TYPES_TABLE.name(),
-                    Some("table_listing_enum"),
-                )
-                .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
-                table_exists.set(Some(v));
-                v
-            }
-        };
+        // 型の解決は `ALTER COLUMN TYPE` の目標型の解決も通るため、列挙中に確認する（Issue #3552）。
+        let exists = table_existence
+            .exists_with_site(
+                write_txn,
+                ENUM_TYPES_TABLE.name(),
+                Some("table_listing_enum"),
+            )
+            .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
         if !exists {
             return Err(CatalogError::TypeNotFound(name.to_string()));
         }
@@ -19643,6 +19639,7 @@ pub(crate) fn non_table_relation_keys_in<R: crate::storage::read_source::ReadSou
 
 /// [`non_table_relation_keys_in`] を、ビュー・matview のキーと SEQUENCE のキーに分けて返す（Issue #3608。
 /// SEQUENCE の未修飾名解決が、同名のビュー・matview を SEQUENCE と取り違えないための種別付き走査）。
+#[cfg(test)]
 pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::ReadSource>(
     src: &R,
 ) -> Result<(
@@ -19690,6 +19687,65 @@ pub(crate) fn non_table_relation_keys_split_in<R: crate::storage::read_source::R
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(e) => return Err(e.into()),
+    }
+    Ok((keys, sequences))
+}
+
+/// [`non_table_relation_keys_split_in`] の write txn 専用版（Issue #3706。SQL-80 のポインタ）。
+/// 3 つの内部表（VIEWS・MATERIALIZED_VIEWS・SEQUENCES）の存在確認を [`internal_tables_in`] の `list_tables` 1 回に
+/// まとめ、在る表だけを読み取り専用ハンドルで開いて反復する（`ReadSource::open_table` は表ごとに全件走査するため 3 回になる）。
+/// 呼び出し元は `sql::txn_overlay::TxnCatalogOverlayScope::enter_with`。返す集合・件数の上限・中断の確認点
+/// （`non_table_keys_views`・`non_table_keys_sequences`）・エラーは総称版と同じ。欠落表は作らない。
+pub(crate) fn non_table_relation_keys_split_in_txn(
+    write_txn: &redb::WriteTransaction,
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    let tables = internal_tables_in(write_txn)?;
+    let mut keys = std::collections::HashSet::new();
+    let mut sequences = std::collections::HashSet::new();
+    for (present, def) in [
+        (tables.has_views, VIEWS_TABLE),
+        (tables.has_matviews, materialized::MATERIALIZED_VIEWS_TABLE),
+    ] {
+        if !present {
+            continue;
+        }
+        let table = crate::storage::read_source::open_existing_table_read_only(write_txn, def)?;
+        let mut count = 0usize;
+        for entry in table.iter()? {
+            count += 1;
+            if count > MAX_LIST_TABLES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many views: exceeds {MAX_LIST_TABLES}"
+                )));
+            }
+            crate::interrupt::check_reason_at("non_table_keys_views")
+                .map_err(CatalogError::Interrupted)?;
+            let (key, _value) = entry?;
+            keys.insert(key.value().to_string());
+        }
+    }
+    if tables.has_sequences {
+        let table = crate::storage::read_source::open_existing_table_read_only(
+            write_txn,
+            sequence::SEQUENCES_TABLE,
+        )?;
+        let mut count = 0usize;
+        for entry in table.iter()? {
+            count += 1;
+            if count > sequence::MAX_SEQUENCES {
+                return Err(CatalogError::Invalid(format!(
+                    "too many sequences: exceeds {}",
+                    sequence::MAX_SEQUENCES
+                )));
+            }
+            crate::interrupt::check_reason_at("non_table_keys_sequences")
+                .map_err(CatalogError::Interrupted)?;
+            let (key, _value) = entry?;
+            sequences.insert(sequence::sequence_entry_name(key.value()));
+        }
     }
     Ok((keys, sequences))
 }
@@ -20698,40 +20754,6 @@ pub(crate) fn enum_type_exists_in<R: crate::storage::read_source::ReadSource>(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let found = table.get(key)?.is_some();
-    Ok(found)
-}
-
-/// 共有 write txn で ENUM 型の内部キー `key` が在るかを引く（Issue #3620。[`enum_type_exists_in`] の write txn 版）。
-/// `core::EngineCore::with_search_path_lookup_src` が候補ごとに呼ぶ。内部表の存在確認（`list_tables` の走査）は
-/// 1 回の名前解決の中でだけ共有するキャッシュ `table_exists`（未確認は `None`）で 1 回に抑える。名前解決の間は
-/// 書き込みが起きないため共有できる。Tx・セッションへ持ち上げてはならない（`CREATE TYPE`・`DROP TYPE`・
-/// `ROLLBACK TO` で答えが変わる）。表が無ければ開かずに偽を返し、表を作らない（読み取り専用ハンドルで副作用なし）。
-/// 従来の経路に中断の確認点が無いため `site` は `None` にし、挙動（中断点の一覧）を変えない。
-pub(crate) fn enum_type_exists_in_shared_txn(
-    write_txn: &redb::WriteTransaction,
-    table_exists: &std::cell::Cell<Option<bool>>,
-    key: &str,
-) -> Result<bool> {
-    use redb::TableHandle;
-    let exists = match table_exists.get() {
-        Some(v) => v,
-        None => {
-            let v = crate::storage::table_listing::redb_table_exists(
-                write_txn,
-                ENUM_TYPES_TABLE.name(),
-                None,
-            )
-            .map_err(crate::storage::table_listing::TableListingError::into_catalog)?;
-            table_exists.set(Some(v));
-            v
-        }
-    };
-    if !exists {
-        return Ok(false);
-    }
-    let table =
-        crate::storage::read_source::open_existing_table_read_only(write_txn, ENUM_TYPES_TABLE)?;
     let found = table.get(key)?.is_some();
     Ok(found)
 }
