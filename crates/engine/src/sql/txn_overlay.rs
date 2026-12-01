@@ -243,12 +243,12 @@ impl TxnCatalogOverlayScope {
         }
         // Issue #3549: ビュー・matview が write txn から消えうる Tx（`dropped`、または `removed` かつ `search_path` の解決が
         // 走りうるセッション）は、消えたビューを `view_definition` が判定できるよう、関係を参照しうる文で非表の関係の
-        // キーを読む。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る
-        // （受け皿は #3533）。名前解決の存在判定は走査せず、`exists` が [`NonTableProbe`] で点照会する（Issue #3633）。
+        // キーを読む。`view_definition` は writer を受け取れないため点照会にできず、キーの反復だけが残る
+        // （受け皿は #3533）。内部表 3 つの存在確認は `list_tables` 1 回に共有する（Issue #3706）。名前解決の存在判定は走査せず、`exists` が [`NonTableProbe`] で点照会する（Issue #3633）。
         let may_lose_views = txn.ddl_dropped() || (txn.ddl_removed() && path_active);
         let non_table_scanned = may_lose_views && may_reference_relations();
         let non_table_relations = if non_table_scanned {
-            let (mut rels, seqs) = crate::catalog::non_table_relation_keys_split_in(write_txn)
+            let (mut rels, seqs) = crate::catalog::non_table_relation_keys_split_in_txn(write_txn)
                 .map_err(crate::catalog::table_lookup_error)?;
             rels.extend(seqs);
             rels

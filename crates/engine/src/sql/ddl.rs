@@ -135,7 +135,7 @@ pub(crate) enum EnumTypeSource<'a> {
     /// 共有 write txn と、1 文内で共有する「ENUM 型の内部表が在るか」のキャッシュ（走査を 1 回にする）。
     WriteTxn(
         &'a redb::WriteTransaction,
-        &'a std::cell::Cell<Option<bool>>,
+        &'a crate::storage::read_source::TableExistenceCache,
     ),
 }
 
@@ -406,7 +406,7 @@ pub(crate) fn precheck_create_table_in_txn(
 ) -> Result<PrecheckedCreateTable, SqlSurfaceError> {
     crate::sql::schema_dependency::check_create_table(validated)?;
     // ENUM 型は共有 write txn から解決する（同じ Tx で作った型を使える。Issue #3547）。
-    let enum_table_exists = std::cell::Cell::new(None);
+    let enum_table_exists = crate::storage::read_source::TableExistenceCache::default();
     let schema = build_table_schema_with(
         Some(EnumTypeSource::WriteTxn(write_txn, &enum_table_exists)),
         validated,
@@ -3356,7 +3356,7 @@ fn resolve_column_type(
     }
     // ENUM 型の解決元。共有 write txn 上の型変更は write txn から引く（同じ Tx で作った型・DROP した型を
     // 見誤らない。Issue #3552）。それ以外は確定済みカタログ。
-    let enum_exists_cache = std::cell::Cell::new(None);
+    let enum_exists_cache = crate::storage::read_source::TableExistenceCache::default();
     let enum_source = match write_txn {
         Some(txn) => EnumTypeSource::WriteTxn(txn, &enum_exists_cache),
         None => EnumTypeSource::Committed(storage),

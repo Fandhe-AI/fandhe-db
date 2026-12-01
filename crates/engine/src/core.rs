@@ -142,6 +142,9 @@ mod txn_enum_path_lookup_tests;
 // Tx 内の search_path の SCHEMA 解決（sid・usage）で内部表の存在確認を共有する（SQL-80・Issue #3673）。
 #[cfg(test)]
 mod txn_schema_path_lookup_tests;
+// Tx 内の名前解決の残る内部表の走査・存在確認（重ね見のキー走査・修飾名の SCHEMA・ENUM）の共有（SQL-80・Issue #3706）。
+#[cfg(test)]
+mod txn_name_resolution_share_tests;
 // COPY と HTTP（NoSQL）表層の bound 書き込み入口の権限検査（SQL-40・Issue #1969）。
 #[cfg(test)]
 mod copy_privilege_tests;
@@ -6939,6 +6942,33 @@ impl EngineCore {
             &crate::sql::search_path::PathLookup<'_>,
         ) -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
     ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
+        let table_existence = crate::storage::read_source::TableExistenceCache::default();
+        self.with_search_path_lookup_src_cached(
+            tenant,
+            session,
+            src,
+            overlay_probe,
+            &table_existence,
+            f,
+        )
+    }
+
+    /// [`Self::with_search_path_lookup_src`] の、内部表の存在確認のキャッシュ（`table_existence`）を呼び出し側が渡す版
+    /// （Issue #3706）。同じ Parse の中の修飾名の SCHEMA 解決（`parse_sql_prepared_for_tenant_impl` の `Writer`）と
+    /// 共有して SCHEMAS 表の存在確認を 1 回にするために使う。`Writer` の SCHEMA の ID・USAGE・ENUM 型が引く内部表
+    /// （SCHEMAS・ACL・OWNERS・ENUM）の存在確認をこのキャッシュで共有する。寿命・前提は `ExistenceCachedWriteTxn` を参照
+    /// （渡すキャッシュの寿命の間に write txn へ書き込みを挟まないこと。Tx・セッション・文の実行段へ持ち上げない）。
+    pub(crate) fn with_search_path_lookup_src_cached<T>(
+        &self,
+        tenant: &str,
+        session: &crate::sql::mode::SessionState,
+        src: Option<PathSnap<'_>>,
+        overlay_probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
+        table_existence: &crate::storage::read_source::TableExistenceCache,
+        f: impl FnOnce(
+            &crate::sql::search_path::PathLookup<'_>,
+        ) -> Result<T, crate::sql::allowlist::SqlSurfaceError>,
+    ) -> Result<T, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::search_path::NameKind;
         // 内部表の存在確認（一覧の走査）はこの呼び出しの最初の点照会で 1 回だけ行い、全候補キーで共有する（Issue #3633）。
         let cached_probe = overlay_probe.map(crate::sql::txn_overlay::CachedProbe::new);
@@ -6946,12 +6976,6 @@ impl EngineCore {
             .as_ref()
             .map(|c| c as &dyn crate::sql::txn_overlay::NonTableProbe);
         let lazy: std::cell::RefCell<Option<redb::ReadTransaction>> = std::cell::RefCell::new(None);
-        // ENUM 内部表の存在確認の 1 回の名前解決内キャッシュ（Issue #3620）。この呼び出しの中でだけ共有する
-        // （Tx・セッションへ持ち上げない。同じ Tx の `CREATE TYPE`・`DROP TYPE`・`ROLLBACK TO` で答えが変わる）。
-        let enum_table_exists: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
-        // `Writer` の SCHEMA の ID・USAGE が引く内部表（SCHEMAS・ACL・OWNERS）の存在確認の同キャッシュ（Issue #3673）。
-        // search_path の要素数に比例した `list_tables` の全件走査を避ける。寿命・前提は `ExistenceCachedWriteTxn` を参照。
-        let table_existence = crate::storage::read_source::TableExistenceCache::default();
         // 存在判定・SCHEMA の ID・USAGE の 3 つとも同じ読み取り源（`src`、無ければ文ごとの lazy txn）で
         // 引く。混在させると BEGIN 後の RENAME・DROP SCHEMA・REVOKE で SCHEMA を飛ばし public の別表を返す。
         let with_snap =
@@ -7000,7 +7024,7 @@ impl EngineCore {
                     PathSnap::Writer(w) => sid(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
-                            &table_existence,
+                            table_existence,
                         ),
                         tenant,
                         name,
@@ -7014,7 +7038,7 @@ impl EngineCore {
                     PathSnap::Writer(w) => usage(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
-                            &table_existence,
+                            table_existence,
                         ),
                         session,
                         tenant,
@@ -7037,7 +7061,7 @@ impl EngineCore {
                     PathSnap::Writer(w) => sid(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
-                            &table_existence,
+                            table_existence,
                         ),
                         tenant,
                         name,
@@ -7051,7 +7075,7 @@ impl EngineCore {
                     PathSnap::Writer(w) => usage(
                         &crate::storage::read_source::ExistenceCachedWriteTxn::new(
                             w,
-                            &table_existence,
+                            table_existence,
                         ),
                         session,
                         tenant,
@@ -7138,9 +7162,13 @@ impl EngineCore {
             match src {
                 Some(PathSnap::Writer(_)) if !matches!(kind, NameKind::Type) => {}
                 Some(PathSnap::Writer(w)) => {
-                    return crate::catalog::enum_type_exists_in_shared_txn(
-                        w,
-                        &enum_table_exists,
+                    // 従来の経路に中断の確認点が無いため確認点は付けず（`ExistenceCachedWriteTxn` は確認点なし）、
+                    // ENUM・SCHEMAS・ACL・OWNERS の存在確認を 1 つのキャッシュに一本化する（Issue #3706）。
+                    return crate::catalog::enum_type_exists_in(
+                        &crate::storage::read_source::ExistenceCachedWriteTxn::new(
+                            w,
+                            table_existence,
+                        ),
                         key,
                     )
                     .map_err(crate::catalog::table_lookup_error);
@@ -9536,15 +9564,20 @@ impl EngineCore {
         // 明示 Tx の再 Parse（`read_snap` あり）は、`BEGIN` 時点のスナップショットで SCHEMA を解決する
         // （live の最新カタログで引くと、BEGIN 後の RENAME・DROP SCHEMA と食い違う。Issue #3197）。
         let probe_src = path.as_ref().and_then(|p| p.path_src);
+        // 修飾名の SCHEMA 解決（`Writer`）と、続く `search_path` の解決で、SCHEMAS 等の内部表の存在確認を 1 回に
+        // 共有するこの Parse ローカルのキャッシュ（Issue #3706）。Parse の間に write txn への書き込みは無い。
+        let table_existence = crate::storage::read_source::TableExistenceCache::default();
         let probe = |schema: &str| match (tenant, probe_src) {
             (Some(t), Some(PathSnap::Read(snap))) => {
                 crate::catalog::namespace::schema_id_in_txn(snap, t, schema)
                     .map_err(crate::catalog::table_lookup_error)
             }
-            (Some(t), Some(PathSnap::Writer(w))) => {
-                crate::catalog::namespace::schema_id_in_txn(w, t, schema)
-                    .map_err(crate::catalog::table_lookup_error)
-            }
+            (Some(t), Some(PathSnap::Writer(w))) => crate::catalog::namespace::schema_id_in_txn(
+                &crate::storage::read_source::ExistenceCachedWriteTxn::new(w, &table_existence),
+                t,
+                schema,
+            )
+            .map_err(crate::catalog::table_lookup_error),
             (Some(t), None) => self
                 .storage
                 .schema_id(t, schema)
@@ -9570,11 +9603,12 @@ impl EngineCore {
                 if p.session.search_path_may_hold_tenant_schema()
                     || p.session.search_path_hides_public()
                 {
-                    let resolution = self.with_search_path_lookup_src(
+                    let resolution = self.with_search_path_lookup_src_cached(
                         t,
                         p.session,
                         p.path_src,
                         p.overlay_probe,
+                        &table_existence,
                         |lookup| {
                             // `public.` で明示修飾された作成名は作成先を `search_path` で決めない。
                             if create_public {

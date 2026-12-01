@@ -538,6 +538,11 @@ impl ResolvedTokens {
     /// `src` からだけカタログを読む（`src` とは別に読む解決器を渡す口は無い。宣言時の単一の読み取り源。ADR D4）。解決した
     /// SCHEMA（`Some(id)`）には、`EngineCore::schema_resolver_for` と同じ順序（自テナント内の解決 → `USAGE` の検査）で `src` の
     /// ACL を使って `USAGE` を検査するので、集合に入った SCHEMA は `USAGE` を確かめ済みになる。
+    ///
+    /// 共有 write txn（`redb::WriteTransaction`）から呼ぶ場合は、呼び出し側がこの 1 回の呼び出しのローカルな
+    /// `TableExistenceCache` を作り、`ExistenceCachedWriteTxn` で包んで `src` に渡す契約（Issue #3706）。素の write txn を渡すと
+    /// 修飾名ごとに SCHEMAS 表の存在確認（`list_tables` の全件走査）が走り、修飾名の数に比例する。本関数は総称関数のため
+    /// 関数内では共有できない。キャッシュの寿命の間に write txn へ書き込みを挟まないこと。
     // 結線は #3340（`DECLARE` が宣言時の名前解決でこの入口を呼ぶ）。それまでは単体テストだけが呼ぶ。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_in_txn<R: crate::storage::read_source::ReadSource>(
