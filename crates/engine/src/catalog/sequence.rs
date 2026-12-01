@@ -959,13 +959,8 @@ fn column_default_references_sequence(default: &ColumnDefault, name: &str) -> bo
 }
 
 /// SEQUENCE `name` を DEFAULT に使う列が 1 つでもあるか（2BP01 判定）。表数は
-/// [`MAX_LIST_TABLES`] で打ち切られる（`list_tables_in_txn` の上限）。確認点は置かない
-/// （`ALTER SEQUENCE RENAME` の本体が呼ぶ。中断する版は [`sequence_has_dependents_with`]）。
-fn sequence_has_dependents_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<bool> {
-    sequence_has_dependents_with(write_txn, name, false)
-}
-
-/// [`sequence_has_dependents_in_txn`] の本体。`interruptible` が真なら、所有者の走査・表の一覧・表ごとの
+/// [`MAX_LIST_TABLES`] で打ち切られる（`list_tables_in_txn` の上限）。
+/// `interruptible` が真なら、所有者の走査・表の一覧・表ごとの
 /// スキーマ復号の各ループで間引き付きの確認点（`seq_dependents_*`）が文の期限・切断検出を確認し、中断なら
 /// commit 前の `CatalogError::Interrupted` を返す（Issue #3647。依存の数に比例するため。`DROP SEQUENCE`・
 /// `DROP COLUMN` の所有 SEQUENCE の削除が使う）。他の入口は偽で従来どおり中断しない。
@@ -1812,6 +1807,30 @@ pub(crate) fn rename_sequence_in_txn(
     old: &str,
     new: &str,
 ) -> Result<()> {
+    rename_sequence_with(write_txn, old, new, false)
+}
+
+/// 共有 write txn（明示・暗黙 Tx）の `ALTER SEQUENCE ... RENAME TO` の入口（Issue #3707）。依存確認の走査で
+/// 間引き付きの確認点（`seq_dependents_*`）が文の期限・切断検出を確認し、最後の書き込み（キーの付け替え）の後に
+/// 間引きなしの最終確認（`rename_sequence_final`）を 1 回だけ置く。中断は commit 前の
+/// `CatalogError::Interrupted`（Tx は Failed。何も残らない）。自動コミットの [`Storage::rename_sequence`] は
+/// 従来どおり中断しない版を使う（挙動不変）。この文は commit_log のフレームへ DDL 印を記録しない（従来どおり）。
+pub(crate) fn rename_sequence_checked_in_txn(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    rename_sequence_with(write_txn, old, new, true)?;
+    crate::interrupt::check_now_at("rename_sequence_final").map_err(CatalogError::Interrupted)
+}
+
+/// [`rename_sequence_in_txn`] の本体。`interruptible` の意味は [`rename_sequence_checked_in_txn`] を参照。
+fn rename_sequence_with(
+    write_txn: &redb::WriteTransaction,
+    old: &str,
+    new: &str,
+    interruptible: bool,
+) -> Result<()> {
     validate_relation_key(old)?;
     validate_relation_key(new)?;
     let bytes = load_sequence_bytes_in_txn(write_txn, old)?;
@@ -1825,7 +1844,7 @@ pub(crate) fn rename_sequence_in_txn(
     {
         return Err(CatalogError::TableAlreadyExists(new.to_string()));
     }
-    if sequence_has_dependents_in_txn(write_txn, old)? {
+    if sequence_has_dependents_with(write_txn, old, interruptible)? {
         return Err(CatalogError::DependentObjectsStillExist(old.to_string()));
     }
     {
@@ -1840,10 +1859,19 @@ pub(crate) fn rename_sequence_in_txn(
 /// `DROP SCHEMA ... CASCADE`〔TABLE-27・Issue #1717〕が共有する本体）。無ければ `TableNotFound`、
 /// `DEFAULT nextval` で参照する列が残っていれば `DependentObjectsStillExist`。戻り値の内部 ID は、
 /// commit 成功後にメモリ上の現在値を [`SequenceAllocator::evict`] で捨てるために呼び出し側が使う。
-/// 確認点は置かない（`DROP SCHEMA CASCADE` は本体の後にも書き込みを続けるため。単独の `DROP SEQUENCE` は
-/// [`drop_sequence_checked_in_txn`]）。
+/// 確認点は置かない（自動コミットの `DROP SCHEMA CASCADE` 用。単独の `DROP SEQUENCE` は
+/// [`drop_sequence_checked_in_txn`]、Tx 内の `DROP SCHEMA CASCADE` は [`drop_sequence_interruptible_in_txn`]）。
 pub(crate) fn drop_sequence_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<u64> {
     drop_sequence_with(write_txn, name, false)
+}
+
+/// [`drop_sequence_in_txn`] の中断確認つき版で、最終確認を置かないもの（Issue #3707。`DROP SCHEMA ... CASCADE` が
+/// 残りの SEQUENCE を消すループから呼ぶ。最終確認は呼び出し側の入口が自分の最後の書き込みの後に 1 回だけ置く）。
+pub(crate) fn drop_sequence_interruptible_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<u64> {
+    drop_sequence_with(write_txn, name, true)
 }
 
 /// 単独の `DROP SEQUENCE` の本体（[`Storage::drop_sequence`] と Tx 内の `sql::ddl::execute_drop_sequence_in_txn`
@@ -1892,7 +1920,7 @@ fn drop_sequence_with(
 /// [`MAX_SEQUENCES`] 件で打ち切り、定義の復号失敗は `CorruptSchema`。返り値の内部 ID は、commit 成功後に
 /// メモリ上の現在値を [`SequenceAllocator::evict`] で捨てるために呼び出し側へ返す（内部 ID は
 /// 再利用しないので、捨て損ねても別 SEQUENCE の値には化けない）。
-/// 確認点は置かない（`DROP TABLE` はループの中で DDL 印を足すため中断すると印が残る。`DROP COLUMN` は
+/// 確認点は置かない（自動コミット・一時表の `DROP TABLE` 用。`DROP COLUMN` と Tx 内の `DROP TABLE` は
 /// [`drop_owned_sequences_interruptible_in_txn`]）。
 pub(crate) fn drop_owned_sequences_in_txn(
     write_txn: &redb::WriteTransaction,

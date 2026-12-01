@@ -1,8 +1,10 @@
-//! `ALTER TABLE DROP COLUMN` と `DROP SEQUENCE` の中断確認点の固定テスト（Issue #3647）。
+//! `ALTER TABLE DROP COLUMN` と `DROP SEQUENCE` の中断確認点の固定テスト（Issue #3647）と、共有 write txn の
+//! `DROP TABLE`・`DROP SCHEMA ... CASCADE`・`ALTER SEQUENCE ... RENAME`（連鎖削除する matview を含む）の
+//! 中断確認点の固定テスト（Issue #3707）。
 //! `rename_interrupt_tests` と同じ手法で、依存の数・カタログ全体・全テナント分の行に比例するループの確認点が
-//! 期限切れ・切断を検出すること、最後の書き込みの後に最終確認が 1 回だけあること、中断した文が何も残さないことを
-//! 固定する。あわせて、同じ共有本体を通る他の DROP 経路（`DROP TABLE`・`DROP SCHEMA CASCADE`・
-//! `ALTER SEQUENCE RENAME`）が新しい確認点を通らないこと（中断した文が DDL 印を残す退行の防止）を固定する。
+//! 期限切れ・切断を検出すること、最後の書き込みの後に最終確認が 1 回だけあること、中断した文が何も残さない
+//! （commit_log のフレームの DDL 印も含む）ことを固定する。あわせて、自動コミット・一時表の DROP 経路が
+//! 確認点を 1 つも通らないこと（挙動不変）を固定する。
 
 use super::*;
 use crate::core::EngineCore;
@@ -16,19 +18,29 @@ use crate::storage::Visibility;
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use std::collections::BTreeSet;
 
-/// 今回足した確認点の名前（他の DROP 経路がこれを通ってはならない）。
-const NEW_SITES: &[&str] = &[
-    "drop_seq_owned_scan",
-    "drop_seq_owned_deps",
-    "drop_seq_owned_remove",
-    "seq_dependents_owned",
-    "seq_dependents_list",
-    "seq_dependents_scan",
-    "sequence_state_sweep_1",
-    "sequence_state_sweep_2",
-    "index_defs_retain_scan",
-    "index_defs_retain_remove",
-    "index_defs_retain_gin",
+/// 自動コミット・一時表の DROP 経路が通ってはならない確認点の名前（の接頭辞）。DROP COLUMN・DROP SEQUENCE（Issue #3647）と
+/// 共有 write txn の DROP TABLE・DROP SCHEMA CASCADE・RENAME（Issue #3707）が足した確認点と、それらが呼ぶ共有の掃除の確認点。
+const TXN_ONLY_SITE_PREFIXES: &[&str] = &[
+    "cascade_",
+    "matview_meta",
+    "matview_index_defs",
+    "drop_table_",
+    "drop_deps_",
+    "drop_closure_",
+    "schema_",
+    "rename_sequence_final",
+    "ddl_final",
+    "acl_sweep",
+    "owner_sweep",
+    "policy_sweep",
+    "row_security_sweep",
+    "trigger_sweep",
+    "rowid_scan",
+    "key_index_scan",
+    "seq_dependents",
+    "drop_seq_owned",
+    "sequence_state_sweep",
+    "index_defs_retain",
     "drop_sequence_final",
 ];
 
@@ -240,7 +252,18 @@ fn autocommit_drop_sequence_fires_as_query_canceled_and_leaves_nothing() {
 fn assert_last_check_is_final_after_all_writes(
     label: &str,
     final_site: &str,
-    run: impl Fn(&redb::WriteTransaction) -> Result<()>,
+    run: impl Fn(&Storage, &redb::WriteTransaction) -> Result<()>,
+    applied: impl Fn(&redb::WriteTransaction) -> bool,
+) {
+    assert_last_check_is_final_in(label, setup, final_site, run, applied);
+}
+
+/// [`assert_last_check_is_final_after_all_writes`] の fixture 差し替え版。
+fn assert_last_check_is_final_in(
+    label: &str,
+    setup: fn(&str) -> (EngineCore, CleanupGuard),
+    final_site: &str,
+    run: impl Fn(&Storage, &redb::WriteTransaction) -> Result<()>,
     applied: impl Fn(&redb::WriteTransaction) -> bool,
 ) {
     use std::cell::Cell;
@@ -256,7 +279,7 @@ fn assert_last_check_is_final_after_all_writes(
         }));
         let txn = storage.begin_write_txn().expect("begin");
         let _ = take_site_log();
-        run(&txn).expect("calibration run");
+        run(storage, &txn).expect("calibration run");
         let log: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
         assert_eq!(
             log.iter().filter(|n| **n == final_site).count(),
@@ -276,7 +299,7 @@ fn assert_last_check_is_final_after_all_writes(
     let txn = storage.begin_write_txn().expect("begin");
     let mark_before = crate::storage::commit_log::ddl_mark(&txn);
     let _ = take_site_log();
-    let err = run(&txn).expect_err("the final check detects the disconnect");
+    let err = run(storage, &txn).expect_err("the final check detects the disconnect");
     assert!(
         matches!(err, CatalogError::Interrupted(InterruptReason::ClientGone)),
         "{label}: {err:?}"
@@ -326,14 +349,14 @@ fn last_check_is_after_the_last_write_for_drop_column() {
     assert_last_check_is_final_after_all_writes(
         "last-col",
         "ddl_final",
-        |txn| drop_column_entry(txn, "d"),
+        |_, txn| drop_column_entry(txn, "d"),
         |txn| column_gone(txn, "d"),
     );
     // SERIAL 列は所有 SEQUENCE の削除が最後の書き込みになる。
     assert_last_check_is_final_after_all_writes(
         "last-serial",
         "ddl_final",
-        |txn| drop_column_entry(txn, "n"),
+        |_, txn| drop_column_entry(txn, "n"),
         |txn| column_gone(txn, "n") && !sequence::sequence_exists_in_txn(txn, "t_n_seq").unwrap(),
     );
 }
@@ -343,30 +366,686 @@ fn last_check_is_after_the_last_write_for_drop_sequence() {
     assert_last_check_is_final_after_all_writes(
         "last-seq",
         "drop_sequence_final",
-        |txn| sequence::drop_sequence_checked_in_txn(txn, "s").map(|_| ()),
+        |_, txn| sequence::drop_sequence_checked_in_txn(txn, "s").map(|_| ()),
         |txn| !sequence::sequence_exists_in_txn(txn, "s").unwrap(),
     );
 }
 
-/// 共有本体を通る他の DROP 経路は、新しい確認点を通らない（中断した文が DDL 印を残さないため）。
+// ---------------------------------------------------------------------------------------------------------------
+// Issue #3707: 共有 write txn の `DROP TABLE`・`DROP SCHEMA ... CASCADE`・`ALTER SEQUENCE ... RENAME`。
+// 共有本体は DDL 印（`note_ddl`。取り消せない）を記録せず候補を返し、各入口が最後の書き込みの後に最終確認 →
+// 一括記録を 1 回だけ行う。走査・掃除のループには確認点があり、中断した文はフレームを一切変えない。
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `DROP TABLE`（RESTRICT・CASCADE）・`DROP SCHEMA ... CASCADE`・`ALTER SEQUENCE ... RENAME` の対象を、2 テナント分の
+/// 行・ACL・台帳・索引・ポリシーとともに持つ fixture。表 `t` は掃除対象の全種（SERIAL・キー索引・通常索引・GIN・
+/// ポリシー・列 ACL・台帳）を持ち依存は無い（RESTRICT で消せる）。表 `p` は FK 子表 `ch`・ビュー `v`・matview `mv` を
+/// 連鎖削除の対象として持つ。SCHEMA `sc` は表・ビュー・SEQUENCE・ENUM 型・関数・トリガを持つ。
+fn setup_drop(label: &str) -> (EngineCore, CleanupGuard) {
+    let path = unique_db_path(label);
+    let guard = CleanupGuard(path.clone());
+    let core = EngineCore::from_storage(
+        Storage::open(&path).expect("open storage"),
+        Box::new(CpuScalarProvider),
+    );
+    let run = |tenant: &str, sql: &str| {
+        core.execute_sql_in_session(&ctx(tenant), &mut operator(), sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    };
+    run("tenant-a", "CREATE ROLE bob");
+    run(
+        "tenant-a",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n SERIAL, d INT, j JSONB)",
+    );
+    run("tenant-a", "CREATE INDEX t_d_idx ON t (d)");
+    run("tenant-a", "CREATE INDEX t_j_idx ON t USING gin (j)");
+    run("tenant-a", "GRANT SELECT (d) ON t TO bob");
+    run(
+        "tenant-a",
+        "INSERT INTO t (id, d) VALUES (1, 1) USING OPERATION_ID 'op-t-a'",
+    );
+    run(
+        "tenant-b",
+        "INSERT INTO t (id, d) VALUES (1, 1) USING OPERATION_ID 'op-t-b'",
+    );
+    run("tenant-a", "ALTER TABLE t ENABLE ROW LEVEL SECURITY");
+    run("tenant-a", "CREATE POLICY p ON t FOR SELECT USING (id > 0)");
+    run("tenant-a", "CREATE TABLE p (id BIGINT PRIMARY KEY, d INT)");
+    run(
+        "tenant-a",
+        "CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)",
+    );
+    run("tenant-a", "CREATE VIEW v AS SELECT id FROM p");
+    run(
+        "tenant-a",
+        "CREATE MATERIALIZED VIEW mv AS SELECT d FROM p WITH NO DATA",
+    );
+    run("tenant-a", "GRANT SELECT ON p TO bob");
+    for name in ["o1", "o2", "o3"] {
+        run(
+            "tenant-a",
+            &format!("CREATE TABLE {name} (id BIGINT PRIMARY KEY, v INT)"),
+        );
+    }
+    run("tenant-a", "CREATE SEQUENCE s");
+    run("tenant-a", "CREATE SCHEMA sc");
+    run("tenant-a", "CREATE SEQUENCE sc.q");
+    run("tenant-a", "CREATE TYPE sc.mood AS ENUM ('a', 'b')");
+    run(
+        "tenant-a",
+        "CREATE TABLE sc.k (id BIGINT PRIMARY KEY, m SERIAL, z INT)",
+    );
+    run("tenant-a", "CREATE INDEX k_z ON sc.k (z)");
+    run("tenant-a", "CREATE VIEW sc.kv AS SELECT id FROM sc.k");
+    run(
+        "tenant-a",
+        "CREATE MATERIALIZED VIEW sc.kmv AS SELECT z FROM sc.k WITH NO DATA",
+    );
+    run(
+        "tenant-a",
+        "CREATE FUNCTION sc.trg() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$",
+    );
+    run(
+        "tenant-a",
+        "CREATE TRIGGER kt BEFORE INSERT ON sc.k FOR EACH ROW EXECUTE FUNCTION sc.trg()",
+    );
+    (core, guard)
+}
+
+/// `setup_drop` の対象がすべて残っている（中断した文が何も残さなかった）ことを確かめる。
+fn drop_fixture_survives(core: &EngineCore) {
+    let txn = core.storage_for_test().begin_write_txn().expect("begin");
+    for table in ["t", "p", "ch", "o1", "o2", "o3"] {
+        assert!(table_exists_in_txn(&txn, table).expect("table"), "{table}");
+    }
+    assert!(view_exists_in_txn(&txn, "v").expect("view"));
+    assert!(materialized_view_exists_in_txn(&txn, "mv").expect("matview"));
+    assert!(sequence::sequence_exists_in_txn(&txn, "t_n_seq").expect("seq"));
+    assert!(sequence::sequence_exists_in_txn(&txn, "s").expect("seq"));
+    let id = namespace::schema_id_in_txn(&*txn, "tenant-a", "sc")
+        .expect("schema")
+        .expect("schema sc survives");
+    let objects = namespace::enumerate_schema_objects_in_txn(&*txn, id).expect("objects");
+    assert_eq!(objects.tables.len(), 1);
+    assert_eq!(objects.views.len(), 1);
+    assert_eq!(objects.matviews.len(), 1);
+    assert_eq!(objects.sequences.len(), 2, "q and the owned k.m sequence");
+    assert_eq!(objects.enum_types.len(), 1);
+}
+
+/// 共有本体を直接呼び、プローブの発火位置 n を 0 から 1 つずつ進める。各 n で、文の前に別の表の DDL 印 `zz_pre` を
+/// 積んでおき、中断したら commit_log のフレームが `zz_pre` だけのまま（印も水位も不変）であることと、txn を破棄した
+/// 後に fixture が何も失っていないことを確かめる。最初に発火した名前付き確認点の集合と、成功した回のフレームの
+/// DDL 表の一覧（昇順）を返す。
+fn storage_sites_leaving_no_mark(
+    core: &EngineCore,
+    run: impl Fn(&Storage, &redb::WriteTransaction) -> Result<()>,
+) -> (BTreeSet<&'static str>, Vec<String>) {
+    let storage = core.storage_for_test();
+    let mut fired_names = BTreeSet::new();
+    for n in 0..5000u32 {
+        let txn = storage.begin_write_txn().expect("begin");
+        crate::storage::commit_log::note_ddl(&txn, "zz_pre");
+        let mark = crate::storage::commit_log::ddl_mark(&txn);
+        let _ = take_site_log();
+        let g = install_fire_at_nth_check(n);
+        let r = run(storage, &txn);
+        drop(g);
+        let log = take_site_log();
+        match r {
+            Ok(()) => {
+                let mut tables =
+                    crate::storage::commit_log::ddl_tables_for_test(&txn).expect("frame");
+                tables.sort();
+                return (fired_names, tables);
+            }
+            Err(CatalogError::Interrupted(_)) => {
+                if let Some(rec) = log.iter().find(|rec| rec.3) {
+                    fired_names.insert(rec.0);
+                }
+                assert_eq!(
+                    crate::storage::commit_log::ddl_tables_for_test(&txn),
+                    Some(vec!["zz_pre".to_string()]),
+                    "n={n}: the frame holds only the preexisting mark"
+                );
+                assert_eq!(crate::storage::commit_log::ddl_mark(&txn), mark, "n={n}");
+                drop(txn);
+                drop_fixture_survives(core);
+            }
+            Err(e) => panic!("probe n={n}: {e:?}"),
+        }
+    }
+    panic!("the statement never completed within 5000 checks");
+}
+
+fn drop_tables_entry(
+    names: &[&str],
+    behavior: DropBehavior,
+) -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<()> {
+    let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+    move |storage, txn| {
+        storage
+            .drop_tables_in_shared_txn(txn, &names, false, behavior)
+            .map(|_| ())
+    }
+}
+
+fn drop_schema_entry(
+    matviews: namespace::MatviewCascade,
+) -> impl Fn(&Storage, &redb::WriteTransaction) -> Result<()> {
+    move |storage, txn| {
+        let r = storage.drop_schema_cascade_gated_in_txn(
+            txn,
+            "tenant-a",
+            "sc",
+            false,
+            privilege::owner::OwnerGate::Skip,
+            namespace::CascadeMode {
+                matviews,
+                interruptible: true,
+            },
+        )?;
+        assert!(matches!(r, namespace::DropSchemaCascade::Dropped { .. }));
+        Ok(())
+    }
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|n| (*n).to_string()).collect()
+}
+
 #[test]
-fn other_drop_paths_do_not_pass_the_new_sites() {
-    let (core, _g) = setup("other-paths");
+fn drop_table_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop("drop-table-sites");
+    let (fired, marks) =
+        storage_sites_leaving_no_mark(&core, drop_tables_entry(&["t"], DropBehavior::Restrict));
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "acl_sweep_2",
+            "ddl_final",
+            "drop_deps_catalog",
+            "drop_deps_fk",
+            "drop_deps_views",
+            "drop_seq_owned_deps",
+            "drop_seq_owned_remove",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_gin",
+            "drop_table_index_defs_remove",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "ledger_write_1",
+            "ledger_write_2",
+            "matview_scan_1",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "policy_sweep_2",
+            "row_security_sweep_1",
+            "row_security_sweep_2",
+            "rowid_scan_1",
+            "rowid_scan_2",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+            "sequence_state_sweep_1",
+            "sequence_state_sweep_2",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+        ])
+    );
+    // 成功時の DDL 印の集合は従来と同じ（対象表だけ。事前の印を含む）。
+    assert_eq!(marks, names(&["t", "zz_pre"]));
+}
+
+#[test]
+fn drop_table_cascade_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop("drop-table-cascade-sites");
+    let (fired, marks) =
+        storage_sites_leaving_no_mark(&core, drop_tables_entry(&["p"], DropBehavior::Cascade));
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "acl_sweep_2",
+            "cascade_apply",
+            "cascade_fk_children",
+            "ddl_final",
+            "drop_closure_load",
+            "drop_closure_walk",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "matview_index_defs_scan",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "row_security_sweep_1",
+            "rowid_scan_1",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+        ])
+    );
+    // 連鎖削除したビュー・matview・FK を外した子表と、対象表が DDL 印の候補になる。
+    assert_eq!(marks, names(&["ch", "mv", "p", "v", "zz_pre"]));
+}
+
+#[test]
+fn drop_several_tables_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop("drop-tables-sites");
+    let (fired, marks) = storage_sites_leaving_no_mark(
+        &core,
+        drop_tables_entry(&["o1", "o2", "o3"], DropBehavior::Restrict),
+    );
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "ddl_final",
+            "drop_deps_catalog",
+            "drop_deps_fk",
+            "drop_deps_views",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "matview_scan_1",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "row_security_sweep_1",
+            "rowid_scan_1",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+        ])
+    );
+    assert_eq!(marks, names(&["o1", "o2", "o3", "zz_pre"]));
+}
+
+#[test]
+// 通らないもの: `schema_trigger_*`（`public` の表のトリガは未対応で、配下の関数を実行する外側のトリガを作れない）、
+// `schema_index_defs_remove`・`_gin`（配下の索引宣言は表の削除で先に消える）、`cascade_*`（外部の依存が無い）。
+fn drop_schema_cascade_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop("drop-schema-sites");
+    // Tx からは matview があると止まる（`Reject`）ため、本体の matview ループの確認点はストレージ層で `Drop` を
+    // 直接呼んで固定する。
+    let (fired, marks) =
+        storage_sites_leaving_no_mark(&core, drop_schema_entry(namespace::MatviewCascade::Drop));
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "ddl_final",
+            "drop_closure_load",
+            "drop_closure_walk",
+            "drop_seq_owned_deps",
+            "drop_seq_owned_remove",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_remove",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "matview_index_defs_scan",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "row_security_sweep_1",
+            "rowid_scan_1",
+            "schema_drop_matviews",
+            "schema_drop_sequences",
+            "schema_drop_views",
+            "schema_enum_scan",
+            "schema_function_remove",
+            "schema_function_scan",
+            "schema_index_defs_scan",
+            "schema_objects_scan",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+            "sequence_state_sweep_1",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+            "trigger_sweep_2",
+        ])
+    );
+    assert!(marks.contains(&"zz_pre".to_string()), "{marks:?}");
+    // 配下の表・ビュー・matview が DDL 印の候補になる（SEQUENCE・ENUM 型・関数は印を持たない）。
+    assert_eq!(marks.len(), 4, "{marks:?}");
+}
+
+#[test]
+fn rename_sequence_checkpoints_each_fire_and_leave_no_mark() {
+    let (core, _g) = setup_drop("rename-seq-sites");
+    let (fired, marks) = storage_sites_leaving_no_mark(&core, |_, txn| {
+        sequence::rename_sequence_checked_in_txn(txn, "s", "s2")
+    });
+    assert_eq!(
+        fired,
+        set(&[
+            "rename_sequence_final",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+        ])
+    );
+    // この文は DDL 印を記録しない（従来どおり）。
+    assert_eq!(marks, names(&["zz_pre"]));
+}
+
+fn txn_sites(sql: &str) -> BTreeSet<&'static str> {
+    let (core, _g) = setup_drop("sql-sites");
+    first_fired_sites(&core, sql, drop_fixture_survives)
+}
+
+#[test]
+fn drop_table_in_txn_fires_as_query_canceled_and_leaves_nothing() {
+    let fired = txn_sites("DROP TABLE t");
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "acl_sweep_2",
+            "ddl_final",
+            "drop_deps_catalog",
+            "drop_deps_fk",
+            "drop_deps_views",
+            "drop_seq_owned_deps",
+            "drop_seq_owned_remove",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_gin",
+            "drop_table_index_defs_remove",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "ledger_write_1",
+            "ledger_write_2",
+            "matview_scan_1",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "policy_sweep_2",
+            "row_security_sweep_1",
+            "row_security_sweep_2",
+            "rowid_scan_1",
+            "rowid_scan_2",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+            "sequence_state_sweep_1",
+            "sequence_state_sweep_2",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+        ])
+    );
+}
+
+#[test]
+fn drop_table_cascade_in_txn_fires_as_query_canceled_and_leaves_nothing() {
+    let fired = txn_sites("DROP TABLE p CASCADE");
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "acl_sweep_2",
+            "cascade_apply",
+            "cascade_fk_children",
+            "ddl_final",
+            "drop_closure_load",
+            "drop_closure_walk",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "matview_index_defs_scan",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "row_security_sweep_1",
+            "rowid_scan_1",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+        ])
+    );
+}
+
+#[test]
+fn drop_schema_cascade_in_txn_fires_as_query_canceled_and_leaves_nothing() {
+    // fixture の SCHEMA は matview を持つため Tx では `0A000` で止まる。matview の無い SCHEMA で確かめる。
+    let (core, _g) = setup_drop("sql-schema-sites");
+    core.execute_sql_in_session(
+        &ctx("tenant-a"),
+        &mut operator(),
+        "DROP MATERIALIZED VIEW sc.kmv",
+    )
+    .expect("drop matview");
+    let fired = first_fired_sites(&core, "DROP SCHEMA sc CASCADE", |core| {
+        let txn = core.storage_for_test().begin_write_txn().expect("begin");
+        assert!(namespace::schema_id_in_txn(&*txn, "tenant-a", "sc")
+            .expect("schema")
+            .is_some());
+    });
+    assert_eq!(
+        fired,
+        set(&[
+            "acl_sweep_1",
+            "ddl_final",
+            "drop_closure_load",
+            "drop_closure_walk",
+            "drop_seq_owned_deps",
+            "drop_seq_owned_remove",
+            "drop_seq_owned_scan",
+            "drop_table_each",
+            "drop_table_fn_deps",
+            "drop_table_index_defs_remove",
+            "drop_table_index_defs_scan",
+            "drop_table_resolve",
+            "drop_table_revision_listing",
+            "ledger_scan_1",
+            "ledger_scan_2",
+            "owner_sweep_1",
+            "owner_sweep_2",
+            "policy_sweep_1",
+            "row_security_sweep_1",
+            "rowid_scan_1",
+            "schema_drop_sequences",
+            "schema_drop_views",
+            "schema_enum_scan",
+            "schema_function_remove",
+            "schema_function_scan",
+            "schema_index_defs_scan",
+            "schema_objects_scan",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+            "sequence_state_sweep_1",
+            "table_listing_job",
+            "table_listing_ledger",
+            "table_listing_rowid",
+            "trigger_sweep_1",
+            "trigger_sweep_2",
+        ])
+    );
+}
+
+#[test]
+fn alter_sequence_rename_in_txn_fires_as_query_canceled_and_leaves_nothing() {
+    let fired = txn_sites("ALTER SEQUENCE s RENAME TO s2");
+    assert_eq!(
+        fired,
+        set(&[
+            "rename_sequence_final",
+            "seq_dependents_list",
+            "seq_dependents_owned",
+            "seq_dependents_scan",
+        ])
+    );
+}
+
+#[test]
+fn last_check_is_after_the_last_write_for_drop_table_schema_and_rename() {
+    assert_last_check_is_final_in(
+        "last-drop-table",
+        setup_drop,
+        "ddl_final",
+        |storage, txn| {
+            storage
+                .drop_tables_in_shared_txn(txn, &names(&["t"]), false, DropBehavior::Restrict)
+                .map(|_| ())
+        },
+        |txn| {
+            !table_exists_in_txn(txn, "t").unwrap()
+                && !sequence::sequence_exists_in_txn(txn, "t_n_seq").unwrap()
+        },
+    );
+    assert_last_check_is_final_in(
+        "last-drop-cascade",
+        setup_drop,
+        "ddl_final",
+        |storage, txn| {
+            storage
+                .drop_tables_in_shared_txn(txn, &names(&["p"]), false, DropBehavior::Cascade)
+                .map(|_| ())
+        },
+        |txn| {
+            !table_exists_in_txn(txn, "p").unwrap()
+                && !view_exists_in_txn(txn, "v").unwrap()
+                && !materialized_view_exists_in_txn(txn, "mv").unwrap()
+        },
+    );
+    assert_last_check_is_final_in(
+        "last-drop-schema",
+        setup_drop,
+        "ddl_final",
+        |storage, txn| drop_schema_entry(namespace::MatviewCascade::Drop)(storage, txn),
+        |txn| {
+            namespace::schema_id_in_txn(txn, "tenant-a", "sc")
+                .unwrap()
+                .is_none()
+        },
+    );
+    assert_last_check_is_final_in(
+        "last-rename-seq",
+        setup_drop,
+        "rename_sequence_final",
+        |_, txn| sequence::rename_sequence_checked_in_txn(txn, "s", "s2"),
+        |txn| {
+            sequence::sequence_exists_in_txn(txn, "s2").unwrap()
+                && !sequence::sequence_exists_in_txn(txn, "s").unwrap()
+        },
+    );
+}
+
+/// 自動コミット・一時表の DROP 経路と、対象外の Tx 内 `DROP VIEW ... CASCADE` は、確認点を 1 つも通らない
+/// （挙動不変。中断できない版のまま）。成功時の結果は従来どおり。
+#[test]
+fn autocommit_drop_paths_pass_no_checkpoint() {
+    let (core, _g) = setup_drop("autocommit-paths");
     let run = |sql: &str| {
         let _ = take_site_log();
         core.execute_sql_in_session(&ctx("tenant-a"), &mut operator(), sql)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let names: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
-        for site in NEW_SITES {
-            assert!(!names.contains(site), "{sql}: passed {site}: {names:?}");
+        let passed: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+        for site in &passed {
+            assert!(
+                !TXN_ONLY_SITE_PREFIXES.iter().any(|p| site.starts_with(p)),
+                "{sql}: passed {site}: {passed:?}"
+            );
         }
     };
-    run("CREATE SEQUENCE s2");
-    run("ALTER SEQUENCE s2 RENAME TO s3");
-    run("CREATE SCHEMA sc");
-    run("CREATE SEQUENCE sc.q");
-    run("CREATE TABLE sc.k (id BIGINT PRIMARY KEY, m SERIAL, z INT)");
-    run("CREATE INDEX k_z ON sc.k (z)");
-    run("DROP SCHEMA sc CASCADE");
+    run("ALTER SEQUENCE s RENAME TO s3");
     run("DROP TABLE t");
+    run("DROP TABLE p CASCADE");
+    run("DROP TABLE o1, o2");
+    run("CREATE MATERIALIZED VIEW mv2 AS SELECT v FROM o3 WITH NO DATA");
+    run("DROP MATERIALIZED VIEW mv2");
+    run("DROP SCHEMA sc CASCADE");
+}
+
+#[test]
+fn drop_view_cascade_in_txn_passes_no_new_checkpoint() {
+    let (core, _g) = setup_drop("drop-view-txn");
+    let mut session = operator();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&ctx("tenant-a"), &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let _ = take_site_log();
+    core.execute_sql_in_txn(
+        &ctx("tenant-a"),
+        &mut session,
+        &mut txn,
+        "DROP VIEW v CASCADE",
+    )
+    .expect("drop view");
+    let passed: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+    for site in &passed {
+        assert!(
+            !TXN_ONLY_SITE_PREFIXES.iter().any(|p| site.starts_with(p)),
+            "passed {site}: {passed:?}"
+        );
+    }
+    core.execute_sql_in_txn(&ctx("tenant-a"), &mut session, &mut txn, "ROLLBACK")
+        .expect("rollback");
+}
+
+/// 一時表の `ON COMMIT` 等が使う `drop_tables_in_txn` は確認点を 1 つも通らず、DDL 印は従来どおり記録する（挙動不変）。
+#[test]
+fn drop_tables_in_txn_for_temp_tables_passes_no_checkpoint() {
+    let (core, _g) = setup_drop("temp-path");
+    let storage = core.storage_for_test();
+    let txn = storage.begin_write_txn().expect("begin");
+    let _ = take_site_log();
+    let report = storage
+        .drop_tables_in_txn(&txn, &names(&["o3"]), false, DropBehavior::Restrict)
+        .expect("drop");
+    assert_eq!(report.dropped, 1);
+    let passed: Vec<&str> = take_site_log().iter().map(|r| r.0).collect();
+    for site in &passed {
+        assert!(
+            !TXN_ONLY_SITE_PREFIXES.iter().any(|p| site.starts_with(p)),
+            "passed {site}: {passed:?}"
+        );
+    }
+    assert_eq!(
+        crate::storage::commit_log::ddl_tables_for_test(&txn),
+        Some(names(&["o3"]))
+    );
 }

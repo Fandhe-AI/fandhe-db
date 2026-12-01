@@ -519,5 +519,5 @@ Tx 内の設計と判定順は [explicit-transaction.md](explicit-transaction.md
 
 - `DROP SEQUENCE`（自動コミット `Storage::drop_sequence`・Tx 内 `execute_drop_sequence_in_txn`）は、本体 `drop_sequence_checked_in_txn` を呼ぶ。依存確認（所有者の走査・表の一覧・表ごとの DEFAULT 参照）・全テナント分の状態行・ACL の走査で、間引き付きの確認点が文の期限・切断を確認する。最後の書き込みの後に `drop_sequence_final`（即時）を 1 回だけ置く。
 - 状態行の削除は、中断する版だけ `retain` の代わりに上限つき（256 件）のバッチ収集とカーソルで行う（`retain` の closure の中から中断できないため）。
-- `DROP SCHEMA CASCADE`・`ALTER SEQUENCE RENAME`・`DROP TABLE` の所有 SEQUENCE の削除は、従来の中断しない版のまま（新しい確認点を通らない）。
+- `DROP SCHEMA CASCADE`・`ALTER SEQUENCE RENAME`・`DROP TABLE` の所有 SEQUENCE の削除は、#3647 の時点では従来の中断しない版のままだった。Issue #3707 で、共有 write txn（Tx）の入口だけ中断する版（`drop_sequence_interruptible_in_txn`・`rename_sequence_checked_in_txn`・`drop_owned_sequences_interruptible_in_txn`）を使うようにした。自動コミットは従来どおり中断しない版（確認点を通らない）。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3707 の実装記録」。
 - 中断は `CatalogError::Interrupted` で、`map_sequence_error` が `57014` へ写す（Tx の持続時間超過は Tx 側の写像で `54000`）。

@@ -459,18 +459,10 @@ fn collect_table_keys<R: ReadSource>(
 /// 1 バッチの件数。
 const SWEEP_BATCH: usize = 256;
 
-/// 表 `table_key` の全テナント分のポリシーを削除する（`DROP TABLE`・`DROP SCHEMA ... CASCADE` の表削除
-/// から同じ write txn で呼ぶ。同名の表を再作成しても旧定義が復活しないようにする）。表が無ければ何もしない。
-pub(crate) fn remove_policies_for_table_in_txn(
-    write_txn: &redb::WriteTransaction,
-    table_key: &str,
-) -> Result<()> {
-    remove_policies_for_table_with(write_txn, table_key, false)
-}
-
-/// [`remove_policies_for_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
-/// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
-fn remove_policies_for_table_with(
+/// 表 `table_key` の全テナント分のポリシーを削除する（`DROP TABLE` の表削除から同じ write txn で呼ぶ。同名の表を再作成しても
+/// 旧定義が復活しないようにする）。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を確認する（Issue #3552・#3707。
+/// 共有 write txn の改名・`DROP TABLE` が使う。自動コミットの `DROP TABLE` は偽で従来どおり中断しない）。
+pub(crate) fn remove_policies_for_table_with(
     write_txn: &redb::WriteTransaction,
     table_key: &str,
     interruptible: bool,

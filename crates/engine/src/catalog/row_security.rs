@@ -187,18 +187,10 @@ fn collect_table_keys<R: ReadSource>(
     Ok(out)
 }
 
-/// 表 `table_key` の全テナント分の状態を削除する（`DROP TABLE`・`DROP SCHEMA ... CASCADE` の表削除から
-/// 同じ write txn で呼ぶ。同名の表を再作成しても旧状態が復活しないようにする）。表が無ければ何もしない。
-pub(crate) fn remove_row_security_for_table_in_txn(
-    write_txn: &redb::WriteTransaction,
-    table_key: &str,
-) -> Result<()> {
-    remove_row_security_for_table_with(write_txn, table_key, false)
-}
-
-/// [`remove_row_security_for_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
-/// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
-fn remove_row_security_for_table_with(
+/// 表 `table_key` の全テナント分の行セキュリティ有効化状態を削除する（`DROP TABLE` の表削除から同じ write txn で呼ぶ）。
+/// `interruptible` が真ならバッチ・行ごとに文の期限・切断検出を確認する（Issue #3552・#3707。共有 write txn の改名・
+/// `DROP TABLE` が使う。自動コミットの `DROP TABLE` は偽で従来どおり中断しない）。
+pub(crate) fn remove_row_security_for_table_with(
     write_txn: &redb::WriteTransaction,
     table_key: &str,
     interruptible: bool,

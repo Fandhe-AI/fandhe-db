@@ -88,7 +88,7 @@ pub(crate) fn remove_relation_revisions_in_txn<'a>(
 }
 
 /// [`remove_relation_revisions_in_txn`] の本体。`site` が `Some` なら物理表の列挙中に確認する。
-fn remove_relation_revisions_with<'a>(
+pub(crate) fn remove_relation_revisions_with<'a>(
     write_txn: &redb::WriteTransaction,
     keys: impl IntoIterator<Item = &'a str>,
     site: Option<&'static str>,

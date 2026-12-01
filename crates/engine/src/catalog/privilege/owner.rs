@@ -267,7 +267,7 @@ pub(crate) fn remove_relation_owners_in_txn(
 
 /// [`remove_relation_owners_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
 /// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
-fn remove_relation_owners_with(
+pub(crate) fn remove_relation_owners_with(
     write_txn: &redb::WriteTransaction,
     relation_key: &str,
     interruptible: bool,
