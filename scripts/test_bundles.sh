@@ -55,7 +55,7 @@ fi
 # 導入段階（.claude/rules/github-actions.md「rust-ci の cargo test から外す結合テスト（束ね先）」）。
 # 0: 束ね先は rust-ci と本スクリプトの両方で流す（test = false を付けない）。1: 束ね先は test = false で rust-ci から外す。
 # 1 にするのは、集約ジョブ test-bundles が ruleset の必須に入った後で、束ね先に test = false を付ける PR と同時に行う
-BUNDLES_TEST_FALSE=0
+BUNDLES_TEST_FALSE=1
 
 ENGINE_PKG=fandhe-db-engine
 WIRE_PKG=fandhe-db-wire-server

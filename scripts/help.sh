@@ -52,11 +52,13 @@ cat <<'EOF'
       cargo fmt --check（整形差分の検出）
       $ cargo fmt --all --check
   lint
-      cargo clippy -D warnings
+      cargo clippy -D warnings（束ね先の結合テストを含む）
       $ cargo clippy --workspace --all-targets --all-features -- -D warnings
+      $ scripts/test_bundles.sh clippy
   test
-      cargo test（workspace 全体）
+      cargo test（workspace 全体。束ね先の結合テストを含む）
       $ cargo test --workspace --all-features
+      $ scripts/test_bundles.sh all
   test-default-build
       既定ビルド（fault-injection・wasm-udf・cross-encoder 無効）専用の回帰テスト
       $ scripts/test_default_build.sh
@@ -164,7 +166,9 @@ cat <<'EOF'
       $ scripts/lint_docs.sh commits
       $ cargo fmt --all --check
       $ cargo clippy --workspace --all-targets --all-features -- -D warnings
+      $ scripts/test_bundles.sh clippy
       $ cargo test --workspace --all-features
+      $ scripts/test_bundles.sh all
       $ scripts/test_default_build.sh
       $ scripts/crash_test_backup_restore.sh
       $ scripts/crash_test_pitr.sh
