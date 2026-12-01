@@ -940,3 +940,34 @@ fn extended_copy_into_a_table_created_in_the_tx_stays_within_the_tenant() {
     assert_eq!(read_rows(&core, "bob", "SELECT id FROM t"), Ok(0));
     assert_eq!(read_rows(&core, "carol", "SELECT id FROM t"), Ok(0));
 }
+
+/// DDL の後に Bind した `COPY` の portal は、文の失敗で Tx が `Failed` になった後の Execute でも、
+/// 簡易クエリと同じ `25P02`（固定文言）を返す。版の食い違いの `0A000`（bind it again）へ化けない
+/// （`arm_copy_target` が Tx の失敗を版の判定より先に見る。fail-closed のまま）。
+#[test]
+fn extended_copy_portal_in_a_failed_tx_returns_25p02_not_stale_portal() {
+    let (core, _guard) = new_core("sql3723-failed-portal");
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    let portal = bind_copy(&core, &session, &txn, COPY_T).expect("bind after DDL");
+    let failed = core
+        .execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "SELECT id FROM nope")
+        .expect_err("statement must fail");
+    assert_eq!(failed.wire_code(), "42P01");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+
+    let simple = core
+        .begin_copy_in_txn(&ctx("alice"), &session, &mut txn, COPY_T)
+        .err()
+        .expect("simple COPY in a failed tx");
+    let extended = exec_from(&core, &mut session, &mut txn, &portal, COPY_T, b"1\ta\n")
+        .expect_err("extended COPY in a failed tx");
+    assert_eq!(simple.wire_code(), "25P02");
+    assert_eq!(extended.wire_code(), "25P02");
+    assert_eq!(extended.to_string(), simple.to_string());
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
+}

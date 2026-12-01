@@ -1756,7 +1756,10 @@ impl EngineCore {
         // 関係の作成）の後に、簡易クエリと同じ範囲（`check_post_ddl_copy`）だけ受理する。準備済み文を持たない portal は
         // DDL 済みの Tx では拒否する（fail-closed）。呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
         let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
-        if is_copy {
+        // 失敗した Tx では判定を省く（`execute_prepared_in_txn_unscrubbed` と同じ順序）。`Failed` では `catalog_view()` が
+        // 空になり Bind 時の版が食い違って見えるため、通すと `25P02` ではなく `0A000`（bind it again）へ化ける。省いても
+        // 受理はせず、後段の `begin_copy*` が `Failed` を簡易クエリと同じ `25P02` で拒否する。
+        if is_copy && txn.status() != crate::sql::transaction::TransactionStatus::Failed {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
             super::txn_ddl::check_post_ddl_copy(txn)?;
         }
