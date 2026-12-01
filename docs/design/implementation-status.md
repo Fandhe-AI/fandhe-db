@@ -2438,4 +2438,8 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 - テスト: `core/view_precheck_source_tests.rs`（新設）。
 
+## Issue #3750 DDL を積んだ Tx の列別名つき・CHECK OPTION つき CREATE VIEW
+
+SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `CreateView` の腕が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn の上の事前検査を行って受理する。本文がビューを指す形は固定文言の `0A000`（#3693）。設計記録は `explicit-transaction.md`「#3750 の実装記録」。テスト: `sql_t40_up/sql3750_txn_create_view_precheck.rs`（オラクル比較の表駆動・COMMIT 後の効き目・巻き戻し・拒否の固定・3 テナント）、`view_precheck_source_tests.rs`・`sql80_txn_object_ddl.rs` の更新。依存・`unsafe`・公開 API・CI 構成の変更なし。
+
 **Issue #3704（test(engine): Tx 内の matview の ROLLBACK 後の世代の再利用の固定を残りの形と wire 層へ広げる。親 #3533。SQL-80・TABLE-42・TASK-349 のポインタ。設計記録: [explicit-transaction.md](explicit-transaction.md) の V4）**: テストと記録だけの変更（production コード・依存・`unsafe`・公開 API・CI 構成の変更なし）。#3634 の固定を次の形へ広げた。(a) Tx 内の INSERT の後の CREATE の ROLLBACK（基底表と matview の世代がどちらも戻る。`ROLLBACK TO` の変形を含む）、(b) 集計形（行全体で照合）、(c) 別テナントを含む注入構成。この構成では Tx 内の CREATE が固定の `42501` で拒否され matview の世代は進まないため、基底表の世代と、確定済み matview への Tx 内の索引 DDL の ROLLBACK 後の再利用で固定した、(d) wire 層の拡張クエリ（Parse・Describe(S/P)・Bind・Execute。Idle・DDL を積まない Tx・`ROLLBACK TO`・暗黙 Tx・名前付き文・集計形）、(e) matview を積んだ Tx と DDL を積まない Tx の DML（INSERT・UPDATE・DELETE・TRUNCATE）の途中状態の比較。テスト: `core/txn_matview_ddl/generation_reuse_tests.rs`・`table_rls/sql80_txn_matview_generation_reuse.rs`・`table_rls/sql80_txn_matview_dml_midstate.rs`（新設）・`wire_proto/sql80_txn_matview_generation_reuse.rs`（新設）。REFRESH の ROLLBACK 後の形は Tx 内の REFRESH の受理後に足す（受け皿 #3703）。
