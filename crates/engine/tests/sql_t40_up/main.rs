@@ -43,6 +43,7 @@ mod sql3720_txn_after_drop_view;
 mod sql3721_txn_explain_after_drop;
 mod sql3722_txn_explain_insert_select;
 mod sql3724_bound_role_same_txn_table;
+mod sql3726_txn_schema_marks;
 mod sql3737_arena_cache_reuse;
 mod sql3737_boundary_texts;
 mod sql3737_common;
