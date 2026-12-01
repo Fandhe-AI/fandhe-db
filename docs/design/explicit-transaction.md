@@ -2118,7 +2118,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 ## #3721 の実装記録（DROP の後の `EXPLAIN` の受理。SQL-80・SQL-75・TASK-349 のポインタ。親 #3533。#3549・#3550 の残件）
 
-依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は RESTART 後の採番を含めて未照合（`SELECT nextval(...)` を本実装が拒否するため。受け皿 #3798。照合した範囲は「PG17 との差（Issue #3698）」節）。
+依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は、DROP の後の `EXPLAIN`・`EXPLAIN INSERT ... SELECT` の受理か否かと SQLSTATE を `scripts/pg17_compare/txn_ddl/explain_after_ddl.scn` で照合済み（計画の本文は比べない。結果は「PG17 との差（Issue #3698）」節）。
 
 - **原則**: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN`・`EXPLAIN ANALYZE` を、#3550 で結線済みの形（`explain_allowed_after_ddl`）に限って受理する。
   `check_post_ddl_statement` の EXPLAIN の腕から `!txn.ddl_dropped()` を外しただけで、形の列挙・`removed`・`schema_changed` の拒否は変えない。
