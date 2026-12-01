@@ -78,6 +78,7 @@ mod sql3743_rejections;
 mod sql3743_rewind;
 mod sql3743_roles;
 mod sql3743_tenants;
+mod sql3744_owner_equivalent_extended_after_ddl;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

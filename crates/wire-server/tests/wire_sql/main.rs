@@ -80,6 +80,7 @@ mod wire_sql33_cosine_order;
 mod wire_sql3723_txn_extended_copy;
 mod wire_sql3739_txn_trigger_copy;
 mod wire_sql3742_txn_restart_copy;
+mod wire_sql3744_owner_equivalent_extended_after_ddl;
 mod wire_sql42_aggregate_arith_types;
 mod wire_sql42_projection_alias;
 mod wire_sql42_projection_expr_types;
