@@ -1,0 +1,196 @@
+//! DDL を積んだ明示 Tx で、`MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE の Describe(S)・Bind が
+//! Execute と同じ `0A000` で拒否されること（Issue #3717。SQL-80 のポインタ。設計記録:
+//! `docs/design/explicit-transaction.md` V7）を、生バイトの wire クライアント越しに固定する結合テスト。
+//! 拒否された拡張クエリの段は ErrorResponse の後に Sync で `ReadyForQuery`（`E`）へ戻り、RowDescription は送られない。
+//! DDL を積んでいない Tx では従来どおり RowDescription を返す。
+
+use crate::common;
+use crate::temp_db;
+
+use std::sync::Arc;
+
+use engine::core::EngineCore;
+use engine::kernel::CpuScalarProvider;
+use engine::storage::Storage;
+
+use common::*;
+
+const FORMS: &[&str] = &[
+    "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body RETURNING t.id",
+    "UPDATE t SET body = u.body FROM u WHERE t.id = u.id RETURNING t.id",
+    "DELETE FROM t USING u WHERE t.id = u.id",
+    "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d",
+];
+
+fn connect() -> (std::net::TcpStream, temp_db::CleanupGuard) {
+    let path = temp_db::unique_db_path("sql3717-describe-wire");
+    let guard = temp_db::CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = Arc::new(EngineCore::from_storage(
+        storage,
+        Box::new(CpuScalarProvider),
+    ));
+    let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice"]);
+    (
+        authenticate_to_ready_for_query(addr, "alice", "correct-horse"),
+        guard,
+    )
+}
+
+fn expect_tag(stream: &mut std::net::TcpStream, sql: &str, tag: &str, status: u8) {
+    send_simple_query(stream, sql);
+    assert_eq!(read_command_complete(stream), tag, "{sql}");
+    assert_eq!(read_ready_for_query_status(stream), status, "{sql}");
+}
+
+fn send_sync(stream: &mut std::net::TcpStream) {
+    send_length_prefixed_message(stream, b'S', b"");
+}
+
+fn ext_parse(stream: &mut std::net::TcpStream, statement: &str, sql: &str) {
+    send_length_prefixed_message(stream, b'P', &parse_body(statement, sql, 0));
+    let (kind, body) = read_message(stream);
+    assert_eq!(
+        kind,
+        b'1',
+        "ParseComplete for {sql}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+fn send_describe_statement(stream: &mut std::net::TcpStream, statement: &str) {
+    let mut body = vec![b'S'];
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    send_length_prefixed_message(stream, b'D', &body);
+}
+
+fn send_bind(stream: &mut std::net::TcpStream, statement: &str) {
+    let mut body = Vec::new();
+    body.push(0);
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&0i16.to_be_bytes());
+    send_length_prefixed_message(stream, b'B', &body);
+}
+
+/// 表 `t`・`u` を作り、`BEGIN` して `ALTER TABLE`（DDL）を積む。
+fn begin_with_ddl(stream: &mut std::net::TcpStream) {
+    expect_tag(
+        stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+}
+
+// tracked: #3691
+#[test]
+fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
+    for sql in FORMS {
+        let (mut stream, _guard) = connect();
+        begin_with_ddl(&mut stream);
+        ext_parse(&mut stream, "s", sql);
+        send_describe_statement(&mut stream, "s");
+        send_sync(&mut stream);
+        // RowDescription（'T'）や ParameterDescription は送られず、ErrorResponse だけが返る。
+        expect_error_response_with_sqlstate(&mut stream, "0A000");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    }
+}
+
+// tracked: #3691
+#[test]
+fn bind_of_rejected_forms_is_0a000_after_ddl() {
+    for sql in FORMS {
+        let (mut stream, _guard) = connect();
+        begin_with_ddl(&mut stream);
+        ext_parse(&mut stream, "s", sql);
+        send_bind(&mut stream, "s");
+        send_sync(&mut stream);
+        expect_error_response_with_sqlstate(&mut stream, "0A000");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    }
+}
+
+// tracked: #3691
+#[test]
+fn simple_query_gives_the_same_sqlstate_after_ddl() {
+    for sql in FORMS {
+        let (mut stream, _guard) = connect();
+        begin_with_ddl(&mut stream);
+        send_simple_query(&mut stream, &format!("{sql};"));
+        expect_error_response_with_sqlstate(&mut stream, "0A000");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
+        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    }
+}
+
+/// 同じ Tx で足した列（`extra`）を使う形。確定済みカタログでは引けない列でも、Describe(S)・Bind は `0A000`。
+const TX_LOCAL_FORM: &str =
+    "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id RETURNING t.extra";
+
+// tracked: #3691
+#[test]
+fn describe_and_bind_of_form_using_tx_local_column_are_0a000_after_ddl() {
+    for describe in [true, false] {
+        let (mut stream, _guard) = connect();
+        begin_with_ddl(&mut stream);
+        ext_parse(&mut stream, "s", TX_LOCAL_FORM);
+        if describe {
+            send_describe_statement(&mut stream, "s");
+        } else {
+            send_bind(&mut stream, "s");
+        }
+        send_sync(&mut stream);
+        expect_error_response_with_sqlstate(&mut stream, "0A000");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    }
+}
+
+/// 対照: DDL を積んでいない Tx では、`RETURNING` つきの形は従来どおり RowDescription を返す。
+#[test]
+fn describe_statement_still_returns_columns_without_ddl() {
+    let (mut stream, _guard) = connect();
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    ext_parse(&mut stream, "s", FORMS[1]);
+    send_describe_statement(&mut stream, "s");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b't', "ParameterDescription");
+    let columns = read_row_description(&mut stream);
+    assert_eq!(columns, vec!["id".to_string()]);
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+}
