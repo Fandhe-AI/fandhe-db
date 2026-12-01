@@ -754,8 +754,8 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   拡張クエリの Execute は、準備済み文の版の刻印が現在の Tx の版と一致する文を簡易クエリと同じ受理範囲で実行する
   （`execute_prepared_in_txn`。V7。Issue #3551）。刻印を持たない生の `ParsedSql`・版が食い違う portal・束縛ロールのセッションは、
   DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする（`execute_parsed_in_txn_unscrubbed` の安全弁。V7）。拡張クエリの `COPY` は
-  Execute の入口（`arm_copy_target`）が `0A000`（#3550。Bind 時に確定済みカタログで宛先を解決するため。受け皿は #3533）。
-  簡易クエリの `COPY` は `begin_copy_in_txn` が受理する。
+  Execute の入口（`arm_copy_target`）が Bind 時の版を照合し、一致する portal を簡易クエリと同じ範囲で受理する（#3723。
+  #3550 では一律 `0A000` だった）。簡易クエリの `COPY` は `begin_copy_in_txn` が受理する。
 - 確定済みカタログを読む解析の表スキーマの引き当て（`impl TableLookup for Storage`・INSERT の
   `InsertSchemaLookup`）は、Tx が変更した表（dirty）の write txn 上のスキーマを文の区間だけ重ねて見る
   （`sql::txn_overlay`。スレッドローカルの RAII。重ねるのは張った `Storage` だけで、一時表用の別 `Storage`
@@ -2419,7 +2419,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 期限切れ（`DeadlineScope`、時間待ちなし）: INSERT は文の区間、`COPY` は確定の区間と、開始から張った区間（`feed` が `57014`・何も書かれない）。十分先の期限は期限なしと同じ結果。
   - 巻き戻し 5 形（`COMMIT`・`ROLLBACK`・DDL の前／後の SAVEPOINT への `ROLLBACK TO`・戻した後の別 DDL の積み直し）を、Tx の中と Tx 後の autocommit の両方で確かめる。積み直しは `audit.c` を足さない形にして、古い DDL が見えれば成功してしまうようにしてある。
 - 暗黙 Tx（engine・wire）: `ALTER ...; INSERT ...` の複数文メッセージが同じ文列の明示 Tx と一致。失敗した形は DDL・行・監査がすべて消え、Tx は `Idle`、次の autocommit の発火が DDL 前の形になる。末尾が `COPY` の形と、その `CopyFail`・重複キーも固定。
-- wire の `COPY`: psql 形の明示 Tx（タグ・`ReadyForQuery` の状態・本体が書いた値）、`CopyFail`（`22000`・`E`・`COMMIT` は `25P02`）、切断（別接続の DDL を同期点にし、sleep を使わない）、接続間の不可視（alice の 2 本目・bob は読み取りと `COPY (SELECT ...) TO STDOUT` と未コミット表への `COPY FROM`〔`42P01`・`CopyInResponse` なし〕だけ。bob の書き込みは alice の終了後）、拡張クエリの `COPY`（DDL 済みの Tx で `0A000`・`E`・トリガは発火せず行も残らない。注記 `tracked: #3723`）。
+- wire の `COPY`: psql 形の明示 Tx（タグ・`ReadyForQuery` の状態・本体が書いた値）、`CopyFail`（`22000`・`E`・`COMMIT` は `25P02`）、切断（別接続の DDL を同期点にし、sleep を使わない）、接続間の不可視（alice の 2 本目・bob は読み取りと `COPY (SELECT ...) TO STDOUT` と未コミット表への `COPY FROM`〔`42P01`・`CopyInResponse` なし〕だけ。bob の書き込みは alice の終了後）、拡張クエリの `COPY`（#3723 で受理へ更新。簡易クエリと応答の列が一致し、トリガも発火する）。
 - 3 テナント（engine）: alice の応答は、bob・carol が同名の SCHEMA・表・同じキーの行を持つ世界と誰も持たない世界で、中断・暗黙 Tx・`COPY` の各入口で同一。他テナントの SCHEMA の表を本体が `%TYPE`・`%ROWTYPE`・`search_path` 経由の FROM で指す形は不在と同じ `42P01`（alice 自身が持つ陽性対照あり）。従来方式の public 表の Public 行・Private 行（公開 API で同じ id 空間に作る）は、alice の本体の更新・削除で書き換わらず消えない。
 
 ### 追補（codex 指摘・不足分の追加）
@@ -2688,6 +2688,22 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
   `sql3550_txn_explain_copy.rs` の `EXPLAIN ANALYZE ... USING PLAN` は基準の世界と一致する拒否として固定（`intentional:`）。
 - **キャッシュの固定範囲**: `DictionaryCache`・疎索引（arena を含む）・`relation_snapshot` を介して ROLLBACK 後の世代の再利用で別セッションの結果に漏れないことを固定した。
   プランのキャッシュはエンジンに存在せず、HNSW は非ハイブリッドの kNN だけが使う（`USING PLAN` は常にハイブリッド）ため、この経路では独立に固定できない。世代番号そのものの再利用は公開 API から観測できないため、結果・プロンプトの一致で固定している。
+
+## #3723 の実装記録（DDL 済みの Tx の拡張クエリの `COPY`。SQL-80 のポインタ。WIRE-17・WIRE-20・WIRE-21 は関連。親 #3696）
+
+- **変更の要点**: 拡張クエリの `COPY` の入口 `EngineCore::arm_copy_target` が、DDL 済みの Tx でも portal の版を照合して受理する。#3550 は `check_post_ddl_copy(txn, true)` で一律 `0A000` にしていた。
+- **ゲートの構成**（`arm_copy_target`。引数に Bind 時の準備済み文 `Option<&PreparedSql>` を足した。wire-server の `COPY` 分岐が `portal.prepared_snapshot` を渡す）:
+  1. `txn_ddl::check_prepared_portal_after_ddl`: 通常の文の入口（`execute_prepared_in_txn_unscrubbed`）の判定を切り出した共有関数。版の食い違い（Bind の後の DDL・`ROLLBACK TO`・DDL の前の Bind）・束縛ロールの ACL 判定・SCHEMA 配下の関係を作った Tx（#3607）のどれかなら `0A000`。準備済み文を持たない portal は、DDL 済みの Tx では食い違い扱い（fail-closed）。文言は #3551 の 3 種のまま。
+  2. `txn_ddl::check_post_ddl_copy`（`extended` 引数を撤去）: `guarded`・`schema_changed`・`removed`・`dropped` の Tx は簡易クエリと同じく拒否。
+  3. 宛先の照合 `require_copy_target_current` を、DDL 済みの Tx では重ね見の区間の中で行う（Bind 時の記録と読み取り源をそろえるため）。
+- **同じ宛先になる根拠**: DDL 済みの Tx の Execute は、Bind 時の記録（pin）を捨てて重ね見の下で元 SQL を再解決する（`begin_copy_in_txn_unscrubbed`。既存の挙動）。ゲートを通った portal では再解決の結果が Bind 時と同じになる。
+  版が一致する（Bind の後にこの Tx の DDL・`ROLLBACK TO` が無い）・DDL 済みの Tx は writer を保持するため他の接続の確定でカタログが変わらない（#3743 の記録と同じ論拠）・`search_path` と一時カタログの世代は wire 側の `require_session_current` が照合済み。
+  Bind の後に `search_path` の先順位へ同名の表を作ると、版の不一致（加えて SCHEMA 配下の作成の印）で `0A000` になり、別の表へ書かない。
+- **残る拒否と受け皿**: `guarded` は #3713、`schema_changed`・SCHEMA 配下の関係の作成は #3700、`removed` は #3693、`dropped` は #3694、束縛ロール・一時表の経路は #3696。
+- **重ね見の区間の変異確認**: 区間を外しても、本リポのテストの形では結果が変わらなかった（宛先の再計算が非表の照会経路〔`probe_of`〕を通るため）。Bind 時の読み取り源と同じにそろえる多重防御として残す。
+  版の食い違いの判定を外すと `0A000` の portal テスト（Bind 後の DDL・`ROLLBACK TO`・DDL 前の Bind・準備済み文なし）と #3551 の既存テストが落ちる。SCHEMA 配下の関係の判定を外すと同形のテストが落ちる。`check_post_ddl_copy` と束縛ロールの判定は `begin_copy_in_txn_unscrubbed`・Bind 段の判定と二重になっているため、入口単独の外しは観測されない。
+- **テスト**: engine `sql3723_txn_extended_copy.rs`（簡易クエリとの一致の行列〔索引・列の追加・同じ Tx で作った表・一意索引の重複 × COMMIT・ROLLBACK〕・従来どおりの拒否・版の食い違う portal・同名の表の後作成・陽性対照・`search_path` 越しの宛先・他テナント）。
+  wire `wire_sql3723_txn_extended_copy.rs`（応答の列の一致・`CopyFail`・拒否・名前付き portal の版の食い違い・他テナントの存在を漏らさない）。既存の拒否固定を受理へ更新: `sql3550_txn_explain_copy.rs`（wire）・`wire_sql3739_txn_trigger_copy.rs`（トリガの発火が簡易クエリと一致）。
 
 ## #3725 の実装記録（Tx 内の SCHEMA 配下の索引 DDL と、write txn での SCHEMA 再判定の共通化。SQL-80・TABLE-27・TASK-349 のポインタ。親 #3699。#3607 の続き）
 

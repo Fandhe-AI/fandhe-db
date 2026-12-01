@@ -77,6 +77,7 @@ mod wire_sql26_simple_case;
 mod wire_sql29_scalar_subquery;
 mod wire_sql29_set_operation_order_by;
 mod wire_sql33_cosine_order;
+mod wire_sql3723_txn_extended_copy;
 mod wire_sql3739_txn_trigger_copy;
 mod wire_sql3742_txn_restart_copy;
 mod wire_sql42_aggregate_arith_types;

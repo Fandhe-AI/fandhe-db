@@ -1749,13 +1749,37 @@ impl EngineCore {
         session: &mut SessionState,
         txn: &crate::sql::transaction::SessionTransaction<'_>,
         parsed: &ParsedSql,
+        prepared: Option<&super::PreparedSql>,
     ) -> Result<(), SqlSurfaceError> {
-        // Issue #3550（受け皿は #3533）: 拡張クエリの Execute 経由の `COPY` は、Bind 時に確定済みカタログで解決した
-        // 宛先を使うため、DDL を積んだ Tx では `0A000`（簡易クエリの `COPY` は `begin_copy_in_txn_unscrubbed` が受理する）。
-        // 呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
-        if matches!(parsed.peel_session_route(), ParsedSql::Copy(_)) {
-            super::txn_ddl::check_post_ddl_copy(txn, true)?;
+        // Issue #3723（SQL-80 のポインタ。簡易クエリは #3550）: DDL を積んだ Tx の拡張クエリの `COPY` は、portal の
+        // Bind 時の版（`prepared`）を現在の Tx の版と照合し、通常の文と同じゲート（版の食い違い・束縛ロール・SCHEMA 配下の
+        // 関係の作成）の後に、簡易クエリと同じ範囲（`check_post_ddl_copy`）だけ受理する。準備済み文を持たない portal は
+        // DDL 済みの Tx では拒否する（fail-closed）。呼び出し元（`extended_query::execute_portal`）は失敗を Tx の中断として扱う。
+        let is_copy = matches!(parsed.peel_session_route(), ParsedSql::Copy(_));
+        // 失敗した Tx の `COPY` は、版・宛先の照合・pin の設定を含めて判定を丸ごと省く（`execute_prepared_in_txn_unscrubbed`
+        // と同じ順序）。`Failed` では `catalog_view()` が空・`has_ddl()` が偽になり、Bind 時の版や宛先が確定済みカタログとの
+        // 比較で食い違って見え、`25P02` より先に `0A000`・`42P01` が返ってしまう。省いても受理はせず（pin を置かない）、
+        // 後段の `begin_copy*` が `Failed` を簡易クエリと同じ `25P02` で拒否する（fail-closed）。
+        if is_copy && txn.status() == crate::sql::transaction::TransactionStatus::Failed {
+            session.clear_copy_target_pin();
+            return Ok(());
         }
+        if is_copy {
+            super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
+            super::txn_ddl::check_post_ddl_copy(txn)?;
+        }
+        // 宛先の再計算は、Bind 時の記録と同じ読み取り源（DDL 済みの Tx では write txn 上の重ね見）で行う。重ね見の無い
+        // 区間で引くと、同じ Tx で作った表が見えず Bind 時と食い違う（偽の `0A000`・`42P01`）。張れなければ拒否する。
+        let _overlay = if is_copy && txn.has_ddl() {
+            crate::sql::txn_overlay::TxnCatalogOverlayScope::enter_for_prepared(
+                &self.storage,
+                txn,
+                session,
+                prepared.and_then(|p| p.base_tokens()),
+            )?
+        } else {
+            None
+        };
         self.require_copy_target_current(session, txn, parsed)?;
         session.clear_copy_target_pin();
         if let ParsedSql::SessionRouted(routed) = parsed {

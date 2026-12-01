@@ -7912,35 +7912,14 @@ impl EngineCore {
                 return Err(e);
             }
         }
-        let stale = prepared.catalog_view != txn.catalog_view();
-        let enforced = txn_ddl::check_extended_enforced_after_ddl(session, txn, parsed);
-        if txn.status() != crate::sql::transaction::TransactionStatus::Failed
-            // Issue #3607: SCHEMA 配下の関係を作った Tx は、版が一致する portal・ACL 非検査のセッションでも
-            // 拡張クエリの Bind が確定済みカタログで名前を再解決するため、常に同じ判定を通す（fail-closed）。
-            && (stale || enforced.is_err() || txn.ddl_schema_relations_created())
-        {
-            if let Err(e) = txn_ddl::check_extended_execute_after_ddl(txn, parsed, true) {
+        // 版の食い違い・束縛ロール・SCHEMA 配下の関係の作成の判定は、`COPY` の portal（`arm_copy_target`）と
+        // 共有する（Issue #3723）。失敗した Tx では判定を省く（`25P02` を先に返す）。
+        if txn.status() != crate::sql::transaction::TransactionStatus::Failed {
+            if let Err(e) =
+                txn_ddl::check_prepared_portal_after_ddl(session, txn, Some(prepared), parsed)
+            {
                 txn.fail();
-                return Err(
-                    if stale
-                        && !matches!(
-                            prepared.route,
-                            crate::core::temp_route::PreparedRoute::Plain
-                        )
-                    {
-                        // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
-                        // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。受け皿 #3533）。
-                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                        "statements using temporary tables are not supported after DDL inside a transaction block yet",
-                    )
-                    } else if stale {
-                        crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                            "the portal was bound before DDL in this transaction; bind it again",
-                        )
-                    } else {
-                        e
-                    },
-                );
+                return Err(e);
             }
         }
         // DDL 済みの Tx の重ね見を実行区間に張る（ビュー展開・`ON CONFLICT ON CONSTRAINT`・ファイル形 `INSERT` の
@@ -20326,9 +20305,9 @@ impl EngineCore {
             TransactionStatus::InTransaction => {
                 // SQL-80・Issue #3550（受け皿は #3533）: DDL を積んだ Tx の `COPY` は、許可リストと同じ条件
                 // （`txn_ddl::check_post_ddl_copy`）を満たす簡易クエリの形だけ受理する。権限・ポリシー等の DDL や
-                // SCHEMA の DDL・DROP の後、拡張クエリの Execute 経由は `0A000`（Tx は失敗状態。名前・存在を含めない）。
-                // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が先に同じ判定（`extended = true`）で拒否する。
-                if let Err(e) = txn_ddl::check_post_ddl_copy(txn, false) {
+                // SCHEMA の DDL・DROP の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
+                // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
+                if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
                     txn.fail();
                     return Err(e);
                 }

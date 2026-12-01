@@ -43,6 +43,7 @@ mod sql3719_txn_trigger_body_schema;
 mod sql3720_txn_after_drop_view;
 mod sql3721_txn_explain_after_drop;
 mod sql3722_txn_explain_insert_select;
+mod sql3723_txn_extended_copy;
 mod sql3724_bound_role_same_txn_table;
 mod sql3725_txn_schema_index;
 mod sql3726_txn_schema_marks;
