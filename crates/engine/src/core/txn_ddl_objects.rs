@@ -92,8 +92,9 @@ impl EngineCore {
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 if needs_catalog_precheck {
                     self.check_create_view_column_aliases(session, stmt)?;
-                    crate::sql::view_check::check_declaration(
+                    crate::sql::view_check::check_declaration_src(
                         &self.storage,
+                        None,
                         stmt.name(),
                         crate::catalog::ViewDef {
                             base_relation: stmt.base_relation().to_string(),
@@ -389,8 +390,9 @@ impl EngineCore {
                 crate::catalog::CatalogError::ViewReferenceCycle(stmt.name().to_string()),
             ));
         }
-        crate::sql::view_check::check_declaration(
+        crate::sql::view_check::check_declaration_src(
             &self.storage,
+            None,
             stmt.name(),
             crate::catalog::ViewDef {
                 base_relation: stmt.base_relation().to_string(),

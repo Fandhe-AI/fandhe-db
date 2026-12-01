@@ -2992,3 +2992,15 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
 - **テナント境界**: FROM 側の走査は従来どおり `PolicyContext`（RLS の暗黙適用）で行う。3 テナントで、他テナントの結合相手・行・存在・エラー文言が見えないことを固定した。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3718_txn_update_from.rs`（受理の行列 16 種のオラクル一致・行の更新の実効・COMMIT／ROLLBACK／SAVEPOINT・世代の再利用・トリガ・残る拒否・拡張クエリ・3 テナント・束縛ロール）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケットの簡易クエリの受理・複数文メッセージ）。更新した固定: `sql80_txn_table_ddl.rs`（`dml_forms_still_rejected_after_ddl`・トリガ行列）・`sql3551_txn_extended_after_ddl.rs`（簡易は受理・拡張は `0A000` の 2 列）・`sql3717_txn_describe_rejected_forms.rs`。
 - **対象外**: PG17 実機の照合シナリオへの `UPDATE ... FROM` の追加（受け皿 #3533）。
+
+## #3728 の実装記録（VIEW の事前検査を write txn の読み取り元でも行えるようにする。SQL-80 のポインタ。親 #3701）
+
+挙動を変えないリファクタ。Tx 内で受理する範囲は広げない。後続（#3750 の列別名・CHECK OPTION、#3701 配下の `CREATE OR REPLACE VIEW`）が DDL 済みの Tx で受理するための土台である。
+
+- **対象の事前検査**: `CREATE VIEW` の列別名の突合（`check_create_view_column_aliases`）、`WITH CHECK OPTION` の宣言検査（`view_check::check_declaration`）、`CREATE OR REPLACE VIEW` の計画（`plan_replace_view`。旧定義・自己参照と循環の `42P17`・参照スキーマの指紋・旧新の出力列の互換 `42P16`）。従来は確定済みカタログ（呼び出しごとに開く read txn）だけを読んだ。
+- **D1 読み取り元の渡し方**: `writer: Option<&redb::WriteTransaction>` で渡す（`describe_parsed_in_session_src` と同じ規約）。`None` は確定済みカタログ、`Some(w)` は共有 write txn。入口は `check_create_view_column_aliases_src`・`view_check::check_declaration_src`・`plan_replace_view_src`。従来の入口は `None` を渡す包みで、結果は同じ。
+- **D2 本番の呼び出し元はすべて `None`**: 自動コミットの腕・Tx の `CreateView` の腕・`execute_create_or_replace_view_in_txn` の前の計画（DDL を積む前の Tx を含む）。理由は、`writer = Some` の Describe が未結線の形（評価後射影形ビュー・`USING PLAN`・再帰 CTE・集合返却関数など）を `0A000` にするため。DDL 前の Tx を write txn へ切り替えると、今受理している形が拒否へ変わる。`0A000` の門（`has_ddl`・`has_function_ddl`）と固定文言はそのまま残す。write txn の経路を通るのは単体テスト（`core/view_precheck_source_tests.rs`）だけで、後続が DDL を積んだ後の腕から `Some(w)` を渡す。
+- **D3 write txn 側の照会は読み取り専用**: `catalog::view_definition_in`・`view_body_reaches_self_in`・`replace_view_fingerprint_in`（`ReadSource` で総称化。`Storage` の既存メソッドはこれへ委ねる包み）、`ViewWriteSnapshot::over(w)`、`get_table_schema_in_txn`。`ReadSource::open_table` は表を作らず、`snapshot()` が `None` のため世代キャッシュにも載らない。指紋の計算本体は置換時の write txn 内と同じ `replace_fingerprint`（第 2 実装なし）。
+- **D4 write txn の経路が見ないもの（後続への申し送り）**: (a) 同じ Tx で作った関数（`has_function_ddl`。UDF はセッションのレジストリを使う）。(b) 確定済みカタログに頼る `TableLookup for Storage` の、DDL 済みの Tx のビュー読みを `0A000` にする門。`ViewWriteSnapshot` はこの門を持たず write txn のビュー定義をそのまま返す。同じ Tx のビューを本文が参照する形を受理してよいかは #3750 が決める（#3693 と関連）。
+- **テスト**: `core/view_precheck_source_tests.rs`。write txn と確定済みで差が出る形（足した列・Tx で作った表・Statement 形の本文・更新できない基底への CHECK OPTION・旧定義・循環・指紋の照合）、DDL を積んでいない Tx での両読み取り元の同値、DDL 後の `0A000` と文言の固定、3 テナント（alice・bob・carol）で他テナントの行・SCHEMA・オブジェクトの有無が結果・文言を変えないこと。検査はカタログだけを読み行を読まない。
+- **対象外**: Tx 内の受理は #3750 と #3701 の子。

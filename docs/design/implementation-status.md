@@ -2429,3 +2429,7 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 **Issue #3718（feat(engine): DDL 済みの Tx で UPDATE ... FROM を受理する（実表・簡易クエリのみ）。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3718 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の `UPDATE ... FROM`（対象・FROM 側とも実表）を簡易クエリで受理する。束縛のスキーマ読み取りだけを共有 write txn へ切り替え（実行器は元から write txn を読む）、許可リスト・UPDATE トリガの事前拒否・拡張クエリの閉鎖（`check_simple_query_only_after_ddl`）を同じコミットで入れた。結果・タグ・SQLSTATE は DDL を先に確定させた世界と一致する。トリガの発火（#3692）・拡張クエリ（#3697）・ビュー source・一時表・removed／SCHEMA／guarded の Tx・EXPLAIN は `0A000` のまま。
 
 - テスト: `sql3718_txn_update_from.rs`（新設）。`sql80_txn_table_ddl.rs`・`sql3551_txn_extended_after_ddl.rs`・`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の UPDATE FROM の行を受理（簡易）・拒否（拡張）へ更新した。
+
+**Issue #3728（refactor(engine): VIEW の事前検査を write txn の読み取り元でも行えるようにする。親 #3701。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3728 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。挙動も変えない（自動コミットと Tx の結果・SQLSTATE・文言は従来どおり。DDL 後の列別名・CHECK OPTION・`OR REPLACE` は固定文言の `0A000` のまま）。列別名の突合・`WITH CHECK OPTION` の宣言検査・`CREATE OR REPLACE VIEW` の計画に `writer: Option<&WriteTransaction>` の読み取り元を足し、`catalog` に `ReadSource` 総称の `view_definition_in`・`view_body_reaches_self_in`・`replace_view_fingerprint_in` を置いた。本番の呼び出し元はすべて `None`（確定済みカタログ）。
+
+- テスト: `core/view_precheck_source_tests.rs`（新設）。
