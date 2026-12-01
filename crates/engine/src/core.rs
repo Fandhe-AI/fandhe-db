@@ -7265,7 +7265,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(session, prepared, path_src, probe, None)
+        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None)
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -7280,6 +7280,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
+        insert_select_writer: Option<&redb::WriteTransaction>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -7371,17 +7372,43 @@ impl EngineCore {
             return Err(Self::refresh_incompatible());
         }
         // 旧側は Parse 時に保存した公告済みの結果列。新側は BEGIN 時点（無ければ最新）のカタログで導出する。
-        let Some(old_columns) = stamp.columns.as_ref() else {
-            return Err(Self::refresh_incompatible());
+        // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列も共有 write txn から導く（Describe と同じ読み取り源）。
+        let derived = match (&reparsed.dummy_parsed, insert_select_writer) {
+            (ParsedSql::InsertSelect(stmt), Some(w)) => self.describe_insert_select_writer(
+                session,
+                stmt,
+                &reparsed.literal_skip,
+                &self.result_limits,
+                w,
+            ),
+            _ => self.describe_parsed_in_session_snap(
+                session,
+                &reparsed.dummy_parsed,
+                &reparsed.literal_skip,
+                &reparsed.where_equality_dummy_flags,
+                &self.result_limits,
+                read_snap,
+            ),
         };
-        let new_columns = match self.describe_parsed_in_session_snap(
-            session,
-            &reparsed.dummy_parsed,
-            &reparsed.literal_skip,
-            &reparsed.where_equality_dummy_flags,
-            &self.result_limits,
-            read_snap,
-        ) {
+        // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、Parse の入口が共有 write txn から基準の列を刻印へ保存する
+        // （`parse_sql_prepared_with_declared_in_txn_unscrubbed`）。それでも基準が無い文（Parse 時に束縛できなかった・
+        // write txn を使えない区間で Parse した）は、結果列を持たない文（`RETURNING` 無し）に限り、列の変化が
+        // 起こり得ないので基準なしで通す。`RETURNING` つきは固定文言の `0A000`（fail-closed）。ただし再検証エラーを
+        // 返す場合（`view_stale`）はそのエラーを返す。
+        let none_baseline: Option<Vec<crate::sql::exec::ColumnMeta>> = None;
+        let old_columns = match stamp.columns.as_ref() {
+            Some(c) => c,
+            None if insert_select_writer.is_some()
+                && matches!(reparsed.dummy_parsed, ParsedSql::InsertSelect(_))
+                && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
+            {
+                // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
+                // SQLSTATE のまま返る（基準を持たない準備済み文で固定文言の `0A000` に化けない）。
+                &none_baseline
+            }
+            None => return Err(Self::refresh_incompatible()),
+        };
+        let new_columns = match derived {
             Ok(columns) => columns,
             // 同じ Tx の DDL で参照先が変わった文の再検証エラー（`42703` 等）は、PostgreSQL の再計画と同じく
             // そのまま返す（Issue #3551）。それ以外の再解決は従来どおり固定文言の `0A000`。
@@ -7464,7 +7491,72 @@ impl EngineCore {
             path_src,
             crate::sql::txn_overlay::probe_of(txn),
             Some(txn.catalog_view()),
+            Self::insert_select_writer(txn),
         )
+    }
+
+    /// Issue #3695: DDL 済みの Tx のうち、`INSERT ... SELECT` の束縛を共有 write txn から読んでよい状態
+    /// （名前を消す DDL・列を変える DDL・権限系 DDL を積んでいない）なら write txn を返す。Describe・Bind の
+    /// 再解決・公告列の導出が、実行腕（`insert_select_exec`）と同じ読み取り源にそろえるために使う。
+    fn insert_select_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Option<&'t redb::WriteTransaction> {
+        if txn.has_ddl()
+            && !txn.has_guarded_ddl()
+            && !txn.ddl_removed()
+            && !txn.ddl_schema_changed()
+        {
+            txn.write_txn()
+        } else {
+            None
+        }
+    }
+
+    /// Issue #3695: Describe の 2 経路（Bind 側の `describe_parsed_in_txn_unscrubbed`・Describe(S) 側の
+    /// `describe_prepared_in_txn_observed`）が共有する、write txn から束縛する `INSERT ... SELECT` の取り出し。
+    /// [`Self::insert_select_writer`] が write txn を返す Tx で、永続側の文（`SessionRouted` の永続側の包みは外す）が
+    /// `INSERT ... SELECT` のときだけ `Some`。一時側へ振り分けた文（`!is_persistent()`）は `None`
+    /// （従来経路の `describe_temp_routed` へ落とす。一時表を永続カタログで束縛しない）。
+    fn insert_select_writer_target<'t, 'p>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &'p ParsedSql,
+    ) -> Option<(
+        &'p crate::sql::allowlist::ValidatedInsertSelect,
+        &'t redb::WriteTransaction,
+    )> {
+        let write_txn = Self::insert_select_writer(txn)?;
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::InsertSelect(stmt) => Some((stmt, write_txn)),
+            _ => None,
+        }
+    }
+
+    /// Issue #3695: `INSERT ... SELECT` を共有 write txn から束縛し、`RETURNING` の列メタ（無ければ `None`）を返す。
+    fn describe_insert_select_writer(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedInsertSelect,
+        skip: &crate::sql::parser::LiteralSkip,
+        limits: &crate::result_limits::ResultLimits,
+        write_txn: &redb::WriteTransaction,
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
+    {
+        let bound = self.bind_insert_select(session, stmt, skip, limits, Some(write_txn))?;
+        match bound.returning {
+            Some(projection) => {
+                let schema = table_schema_in(write_txn, &stmt.table_name)?;
+                Ok(Some(crate::sql::returning::column_meta(
+                    &projection,
+                    &schema,
+                )?))
+            }
+            None => Ok(None),
+        }
     }
 
     /// 共有 write txn を未修飾の型名の解決に使う文か（`CREATE TABLE` の列型・`DROP TYPE`・`ALTER TABLE` の
@@ -13142,6 +13234,19 @@ impl EngineCore {
             None,
         )?;
         Self::coarse_temp_gate(session, parsed)?;
+        // Issue #3695: DDL 済みの Tx（名前を消す DDL・列を変える DDL・権限系 DDL を積んでいない）の
+        // `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、重ね見の区間では索引名の判定を確定済みカタログで行えず
+        // `0A000` になっていた。実行腕（`insert_select_exec`）と同じく、束縛を共有 write txn から読んで列を公告する
+        // （挿入先スキーマ・内側 SELECT の結果列・索引名の判定が同じ読み取り源になる）。
+        if let Some((stmt, write_txn)) = Self::insert_select_writer_target(txn, parsed) {
+            return self.describe_insert_select_writer(
+                session,
+                stmt,
+                &crate::sql::parser::LiteralSkip::NONE,
+                &self.result_limits,
+                write_txn,
+            );
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -13273,6 +13378,7 @@ impl EngineCore {
                 path_src,
                 crate::sql::txn_overlay::probe_of(txn),
                 Some(txn.catalog_view()),
+                Self::insert_select_writer(txn),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);
@@ -13319,6 +13425,17 @@ impl EngineCore {
                 _ => None,
             };
             let parsed = reparsed.as_ref().unwrap_or(&prepared.dummy_parsed);
+            // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列を共有 write txn から導く
+            // （`describe_parsed_in_txn_unscrubbed` と同じ。`ON CONFLICT ON CONSTRAINT` の索引名判定を含む）。
+            if let Some((stmt, w)) = Self::insert_select_writer_target(txn, parsed) {
+                return self.describe_insert_select_writer(
+                    session,
+                    stmt,
+                    &prepared.literal_skip,
+                    &self.result_limits,
+                    w,
+                );
+            }
             self.describe_parsed_in_session_src(
                 session,
                 parsed,
@@ -13909,6 +14026,18 @@ impl EngineCore {
                     | Statement::SetOperation(_)
                     | Statement::ConstSelect(_),
                 ) => true,
+                // Issue #3695: matview の葉（本文を導出しない）と、集計 SELECT に窓関数をかける経路（本文は集計文）。
+                // 評価後射影形ビュー・具体化 CTE・関数呼び出し FROM・再帰 CTE は従来どおり拒否（fail-closed）。
+                ParsedSql::Statement(Statement::BufferedView(v)) => matches!(
+                    (v.origin, v.body.as_ref()),
+                    (
+                        crate::sql::allowlist::BufferedOrigin::View,
+                        Statement::MaterializedView(_)
+                    ) | (
+                        crate::sql::allowlist::BufferedOrigin::GroupedWindow,
+                        Statement::Aggregate(_)
+                    )
+                ),
                 _ => false,
             };
             if !wired {
@@ -14512,14 +14641,24 @@ impl EngineCore {
             // （本文は実行せずに）導出し、外側の射影だけを適用する。
             ParsedSql::Statement(Statement::BufferedView(validated)) => {
                 Self::check_buffered_outer_limit(validated, limits)?;
-                match snap {
-                    Some(snap) => check_buffered_view_collations(snap, validated)?,
-                    None => check_buffered_view_collations(&self.begin_read_txn()?, validated)?,
+                match (writer, snap) {
+                    // Issue #3695: DDL を積んだ Tx の内側 SELECT は、照合順序の検査も共有 write txn から読む。
+                    (Some(w), _) => check_buffered_view_collations(w, validated)?,
+                    (None, Some(snap)) => check_buffered_view_collations(snap, validated)?,
+                    (None, None) => {
+                        check_buffered_view_collations(&self.begin_read_txn()?, validated)?
+                    }
                 }
                 let body_parsed = ParsedSql::Statement((*validated.body).clone());
                 // 本文は永続化済みで `$n` を含まないため、外側の `$n` 置換に
                 // 位置対応するダミーフラグは渡さない（本文の ENUM 検証を省略しない）。
-                let body_columns = self.describe_parsed_in_session_snap(
+                // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
+                // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
+                let body_writer = match validated.origin {
+                    crate::sql::allowlist::BufferedOrigin::GroupedWindow => writer,
+                    _ => None,
+                };
+                let body_columns = self.describe_parsed_in_session_src(
                     session,
                     &body_parsed,
                     skip_vector_literal_validation,
@@ -14536,6 +14675,8 @@ impl EngineCore {
                         }
                     },
                     snap,
+                    None,
+                    body_writer,
                 )?;
                 match body_columns {
                     Some(cols) => {

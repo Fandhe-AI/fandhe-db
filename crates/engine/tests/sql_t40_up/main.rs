@@ -36,6 +36,7 @@ mod sql3551_txn_extended_after_ddl;
 mod sql3552_txn_alter_constraints;
 mod sql3554_txn_extended_after_object_ddl;
 mod sql3554_txn_object_ddl_forms;
+mod sql3695_txn_insert_select_inner_forms;
 mod sql3702_txn_restart_numbering;
 mod sql3719_txn_trigger_body_schema;
 mod sql3720_txn_after_drop_view;
