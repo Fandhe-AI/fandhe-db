@@ -2718,7 +2718,7 @@ PG17_KEEP_OUT=/path/to/dir scripts/pg17_compare.sh <シナリオ>   # 両側の�
 
 - (a) 既存の open の受け皿 Issue へ割り当てる。
 - (b) 意図的な差として理由つきで記録する。
-- (c) どちらにも当たらないものは「要起票」と書く（起票はユーザー承認後。本記録の時点では未起票）。
+- (c) どちらにも当たらないものは新しく起票した Issue へ割り当てる（ユーザー承認のうえ #3797〜#3800 を起票した）。
 
 ### 結果
 
@@ -2732,7 +2732,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | 確定済みの型で `CREATE TABLE`・`ADD COLUMN`（空表・行のある表）の語彙外 DEFAULT | `22P02` | 同 | 一致 |
 | 語彙内の DEFAULT・語彙外の `INSERT` | 成功・`22P02` | 同 | 一致 |
 | 同じ Tx で作った SCHEMA の中への `CREATE TYPE s.mood AS ENUM` | 成功 | `3F000` | (a) #3699・#3700 |
-| ENUM 列の結果列の型 OID | 型固有の OID | `25`（text） | (c) 要起票（ENUM 列の結果列の型 OID） |
+| ENUM 列の結果列の型 OID | 型固有の OID | `25`（text） | (c) #3797（ENUM 列の結果列の型 OID） |
 
 #### 系統 2: `DROP SCHEMA ... CASCADE` の後の拡張クエリ
 
@@ -2783,8 +2783,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | IDENTITY ALWAYS への明示値（`428C9`）・BY DEFAULT への明示値と採番 | 一致 | 同 | 一致 |
 | 表を作った後の `SAVEPOINT` へ戻る `ROLLBACK TO` の後の採番・`IF NOT EXISTS`・不正なオプション | 一致 | 同 | 一致 |
 | `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY` の既存行への埋め戻し | 直前の `serial` の拒否に続く中断状態に隠れ、照合できなかった | — | 未照合（受け皿 #3711・#3712） |
-| 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) 要起票（既存行のある表への `ADD COLUMN serial`。受け皿を探したが無い） |
-| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) 要起票（Tx 内および自動コミットの `SELECT nextval(...)` の形。受け皿を探したが無い） |
+| 既存行のある表への `ADD COLUMN ... serial` | 成功 | `42601` | (c) #3800（既存行のある表への `ADD COLUMN serial`） |
+| Tx 内の `SELECT nextval('seq')`（`CREATE SEQUENCE` の後・`ALTER SEQUENCE RESTART` の後・`setval` の後） | 成功（`5`・`100`・`500`） | `0A000` | (c) #3798（Tx 内および自動コミットの `SELECT nextval(...)` の形） |
 | `ROLLBACK` の後の `ALTER SEQUENCE RESTART` の取り消し、`COMMIT` の後の `nextval` | `5`・`100` | `0A000`（`SELECT nextval(...)` の形が通らないため観測できない） | 上の行に同じ |
 
 #### 後続の記録（#3546・#3548・#3549・#3554・#3720・#3721・#3722・#3695）
@@ -2797,21 +2797,21 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | `CREATE VIEW` を同じ Tx で読む | 成功 | `42P01` | (a) #3769 |
 | `CREATE OR REPLACE VIEW` の列の削除 | `42P16` | `0A000` | (a) #3701 |
 | `DROP` の後の `EXPLAIN`・`EXPLAIN INSERT ... SELECT`（受理か否かと SQLSTATE） | 一致 | 同 | 一致 |
-| `INSERT ... SELECT` の内側の集合返却関数（`generate_series`） | 成功 | `42601` | (c) 要起票（内側の集合返却関数。受け皿を探したが無い） |
+| `INSERT ... SELECT` の内側の集合返却関数（`generate_series`） | 成功 | `42601` | (c) #3799（内側の集合返却関数） |
 | `INSERT ... SELECT` の内側の再帰 CTE | 成功 | `0A000` | (a) #3533（内側の形の拡張。専用の Issue は無い） |
-| `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 組み込み関数は同。`CREATE VIEW ... AS SELECT id + 300 AS id` は `42601` | (c) 要起票（式つき列のビュー定義） |
+| `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 組み込み関数は同。`CREATE VIEW ... AS SELECT id + 300 AS id` は `42601` | (c) #3799（式つき列のビュー定義） |
 | Tx 内の `CREATE MATERIALIZED VIEW` を同じ Tx で読む | 成功 | `42P01` | (a) #3769 |
 
-### 要起票の一覧（ユーザー承認待ち）
+### 新しく起票した受け皿
 
-自動運転のため Issue の起票・他 Issue の本文の編集は行っていない。
+照合時点で受け皿の無かった差は、ユーザー承認のうえ次のとおり起票した。
 
-1. ENUM 列の結果列の型 OID（本実装は `25`）
-2. `SELECT nextval('seq')` の形（Tx 内・自動コミットともに `0A000`。ただし他の形の採番は通る）
-3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）
-4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）
+1. ENUM 列の結果列の型 OID（本実装は `25`）: #3797
+2. `SELECT nextval('seq')` の形（Tx 内・自動コミットともに `0A000`。ただし他の形の採番は通る）: #3798
+3. `INSERT ... SELECT` の内側の集合返却関数（`42601`）・式つき列のビュー定義（`42601`）: #3799
+4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
-（2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、起票の前に最小の再現を確かめる。）
+（2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
 
 ## #3726 の実装記録（Tx の SCHEMA の DDL の印を「追加のみ」と「削除・改名」に分ける。SQL-80 のポインタ。親 #3700）
 
