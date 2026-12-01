@@ -677,7 +677,7 @@ fn partitioned_dml_through_extended_path_after_ddl_is_25001() {
 
 /// 取り消した・削除した列を指す INSERT は、Parse 時点の検証をすり抜けても Execute で必ず失敗し、行を書かない。
 #[test]
-// tracked: #3533
+// tracked: #3697
 fn insert_naming_a_rolled_back_or_dropped_column_fails_and_writes_nothing() {
     for rollback_to in [true, false] {
         let (core, _guard) = new_core("sql3551-missing-column");
@@ -772,7 +772,7 @@ fn statement_parsed_before_unique_index_is_checked_against_the_new_index() {
 
 /// `ALTER COLUMN TYPE` で `$n` の推論型が変わる文は、再 Parse の照合で `0A000`（fail-closed。PG17 は再計画できる差）。
 #[test]
-// tracked: #3533
+// tracked: #3697
 fn statement_whose_parameter_type_changed_by_alter_column_type_is_rejected() {
     let (core, _guard) = new_core("sql3551-alter-type");
     let mut session = session_for("alice");
