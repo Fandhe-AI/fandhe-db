@@ -243,7 +243,7 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた
 /// `INSERT ... VALUES`・`INSERT ... SELECT`（内側が読み取りの許可形のとき。Issue #3548）・読み取り・`EXPLAIN` 系
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）。最上位の `USING PLAN` を伴う `SELECT` は Issue #3743 で受理する
-/// （`INSERT ... SELECT` の内側は #3695 まで拒否）。（ルーチン呼び出し・
+/// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する。
 /// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
@@ -348,7 +348,7 @@ pub(super) fn check_post_ddl_statement(
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
         // 形（下の `post_ddl_read_allowed`）に限る。再帰 CTE・評価後射影形ビュー・集合返却関数・matview・
-        // ルーチン呼び出し・内側の `USING PLAN` は `0A000` のまま（受け皿は #3533・#3695）。`removed` の Tx は #3533 まで `0A000`、
+        // ルーチン呼び出し・内側の `USING PLAN` は autocommit と同じ意図的な `0A000` のまま（`docs/design/insert-select.md`。ほかの形の受け皿は #3533）。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
         ParsedSql::InsertSelect(v) => {
             !removed && !schema_changed && post_ddl_read_allowed(session, &v.query)
@@ -456,7 +456,7 @@ fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
 /// 最上位の読み取り文用の判定（Issue #3743）。[`post_ddl_read_allowed`] に加え、`USING PLAN` を伴う `SELECT` も
 /// 受理する（実行本体 `run_using_plan_select` が表スキーマ・世代の照合・辞書・行を同じ Tx の write txn から読むため。
 /// 設計記録 explicit-transaction.md の V5）。`INSERT ... SELECT` の内側の `USING PLAN` は結線していないため
-/// 旧判定のまま拒否する（受け皿は #3695）。
+/// 旧判定のまま拒否する（autocommit と同じ意図的な拒否。`docs/design/insert-select.md`）。
 fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) if v.using_plan().is_some() => true,

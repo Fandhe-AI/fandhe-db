@@ -157,3 +157,24 @@ fn alices_ddl_tx_writes_stay_invisible_until_commit_and_never_touch_other_tenant
     assert_eq!(before("bob"), bob0);
     assert_eq!(before("carol"), carol0);
 }
+
+/// (c) 計画の表示: `EXPLAIN ... USING PLAN` の出力（検索語・モード・エンジン・計画の各行）は、bob・carol の行・定義の有無で変わらず、
+/// 他テナントの語彙・件数を含まない。DDL を積んだ alice の Tx で、基準（誰も持たない世界）と全行一致する。
+#[test]
+fn explain_display_is_independent_of_other_tenants_rows() {
+    let with = tenants_world("sql3743t-e-with", true);
+    let without = tenants_world("sql3743t-e-without", false);
+    let q = "EXPLAIN SELECT path FROM files USING PLAN('find alpha') LIMIT 10";
+    let want = "EXPLAIN [search_terms[0]: alpha;path_hint: (none);kind_hint: (none);mode: recall;mode_source: default;engine: (custom_provider);ann_plan: unknown_custom_provider;scalar_plan: plain_scan] [InTransaction]";
+    for entry in [Entry::Simple, Entry::Ext, Entry::Implicit] {
+        let (a, pa) = alice_view(&with, entry, q);
+        let (b, pb) = alice_view(&without, entry, q);
+        assert_eq!(a, b, "{entry:?}");
+        assert_eq!(a, want, "{entry:?}");
+        assert_eq!(pa, pb, "{entry:?}: planner input");
+        for foreign in ["bobsecret", "carolsecret"] {
+            assert!(!a.contains(foreign), "{entry:?}");
+            assert!(pa.iter().all(|p| !p.contains(foreign)), "{entry:?}");
+        }
+    }
+}

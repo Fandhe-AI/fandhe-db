@@ -69,7 +69,7 @@ fn run_world(label: &str, ddl_in_tx: bool) -> (String, String, TransactionStatus
         Box::new(CpuScalarProvider),
     )
     .with_transaction_limits(TransactionLimits {
-        max_duration: Duration::from_millis(300),
+        max_duration: Duration::from_secs(3),
         max_statements: 1_000,
     })
     .with_query_planner(Box::new(Counting(calls.clone())))
@@ -89,7 +89,7 @@ fn run_world(label: &str, ddl_in_tx: bool) -> (String, String, TransactionStatus
         SqlOutcome::Query(q) => format!("rows={}", q.rows.len()),
         other => panic!("{other:?}"),
     };
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_secs(6));
     let over = go(&core, &mut s, &mut t, SELECT).expect_err("over the duration limit");
     let status = t.status();
     let _ = go(&core, &mut s, &mut t, "ROLLBACK");

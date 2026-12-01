@@ -38,44 +38,59 @@ fn base_world(label: &str) -> World {
     w
 }
 
-const NAMELESS: [(&str, &str); 3] = [
-    (
-        "CREATE SCHEMA ss",
-        "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]",
-    ),
-    (
-        "ALTER TABLE other RENAME TO other2",
-        "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]",
-    ),
-    (
-        "GRANT SELECT ON other TO rr",
-        "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]",
-    ),
-];
+const SCHEMA_CLOSED: (&str, &str) = (
+    "CREATE SCHEMA ss",
+    "0A000: not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet [Failed]",
+);
+const REMOVED_CLOSED: (&str, &str) = (
+    "ALTER TABLE other RENAME TO other2",
+    "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet [Failed]",
+);
+const GUARDED_CLOSED: (&str, &str) = (
+    "GRANT SELECT ON other TO rr",
+    "0A000: not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet [Failed]",
+);
 
-/// `schema_changed`（SCHEMA の DDL）・`removed`（名前が消える DDL）・`guarded`（権限・ポリシー・ロール・トリガの DDL）の Tx の
-/// `USING PLAN` の `SELECT` は、従来どおり固定文言の `0A000`（Tx は `Failed`）。文言は対象の名前・存在・件数を含まず、
-/// 別の既存の表を対象にしても `to_string()` が一致する。存在しない表は（従来どおり）構文の段の `42P01` が先に返る。
-#[test]
-fn closed_tx_states_keep_the_fixed_rejection_text_regardless_of_the_target() {
-    for (ddl, want) in NAMELESS {
-        let mut seen = Vec::new();
-        for target in ["files", "files_b"] {
-            let w = base_world(&format!("sql3743rj-{target}-{}", ddl.len()));
-            let q = format!("SELECT path FROM {target} USING PLAN('find alpha') LIMIT 5");
-            let got = run_in_tx(&w, &[ddl], &q);
-            assert_eq!(got, want, "{ddl} {target}");
-            assert!(
-                !got.contains(target),
-                "{ddl} {target}: the text names the target"
-            );
-            seen.push(got);
-        }
-        assert_eq!(seen[0], seen[1], "{ddl}");
-        let w = base_world(&format!("sql3743rj-nope-{}", ddl.len()));
-        let got = run_in_tx(&w, &[ddl], "SELECT path FROM nope USING PLAN('x') LIMIT 5");
-        assert_eq!(got, "42P01: undefined table: nope [Failed]", "{ddl}");
+/// 閉じた Tx の状態（DDL `ddl` の後）の `USING PLAN` の `SELECT` は固定文言 `want`（Tx は `Failed`）。文言は対象の名前・存在・件数を
+/// 含まず、別の既存の表を対象にしても `to_string()` が一致する。存在しない表は（従来どおり）構文の段の `42P01` が先に返る。
+fn assert_fixed_rejection((ddl, want): (&str, &str)) {
+    let mut seen = Vec::new();
+    for target in ["files", "files_b"] {
+        let w = base_world(&format!("sql3743rj-{target}-{}", ddl.len()));
+        let q = format!("SELECT path FROM {target} USING PLAN('find alpha') LIMIT 5");
+        let got = run_in_tx(&w, &[ddl], &q);
+        assert_eq!(got, want, "{ddl} {target}");
+        assert!(
+            !got.contains(target),
+            "{ddl} {target}: the text names the target"
+        );
+        seen.push(got);
     }
+    assert_eq!(seen[0], seen[1], "{ddl}");
+    let w = base_world(&format!("sql3743rj-nope-{}", ddl.len()));
+    let got = run_in_tx(&w, &[ddl], "SELECT path FROM nope USING PLAN('x') LIMIT 5");
+    assert_eq!(got, "42P01: undefined table: nope [Failed]", "{ddl}");
+}
+
+/// `schema_changed`（SCHEMA の DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
+// tracked: #3700
+#[test]
+fn schema_changed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
+    assert_fixed_rejection(SCHEMA_CLOSED);
+}
+
+/// `removed`（名前が消える DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
+// tracked: #3693
+#[test]
+fn removed_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
+    assert_fixed_rejection(REMOVED_CLOSED);
+}
+
+/// `guarded`（権限・ポリシー・ロール・トリガの DDL）の Tx の `USING PLAN` は従来どおり固定文言の拒否。
+// tracked: #3713
+#[test]
+fn guarded_tx_keeps_the_fixed_rejection_text_regardless_of_the_target() {
+    assert_fixed_rejection(GUARDED_CLOSED);
 }
 
 /// `INSERT ... SELECT` の内側の `USING PLAN` は、DDL の有無によらず autocommit でも同じ `0A000`（LLM・embedder の I/O を

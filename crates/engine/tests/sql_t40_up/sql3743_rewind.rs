@@ -16,8 +16,13 @@ fn ins(path: &str, body: &str, op: &str) -> String {
     format!("INSERT INTO files (path, body) VALUES ('{path}', '{body}') USING OPERATION_ID '{op}'")
 }
 
-/// 世界ごとの文列の観測。各文を `<簡約表示> [<Tx の状態>]` で並べる。
-fn trace(w: &World, s: &mut SessionState, steps: &[String]) -> Vec<String> {
+/// `steps` を流した後に `end`（`COMMIT`／`ROLLBACK`）で Tx を閉じ、閉じた後の autocommit（alice）を返す。
+fn trace_end(
+    w: &World,
+    s: &mut SessionState,
+    steps: &[String],
+    end: &str,
+) -> (Vec<String>, String) {
     let mut t = w.core.new_session_transaction();
     ok(&w.core, "alice", s, &mut t, "BEGIN");
     let mut out = Vec::new();
@@ -25,7 +30,8 @@ fn trace(w: &World, s: &mut SessionState, steps: &[String]) -> Vec<String> {
         let r = run(&w.core, "alice", s, &mut t, sql);
         out.push(format!("{} [{:?}]", shown(&r), t.status()));
     }
-    out
+    ok(&w.core, "alice", s, &mut t, end);
+    (out, autocommit(w, "alice", SELECT))
 }
 
 fn autocommit(w: &World, tenant: &str, sql: &str) -> String {
@@ -122,6 +128,8 @@ fn savepoint_after_ddl_rewinds_to_the_same_state_as_the_committed_ddl_oracle() {
             assert_eq!(after_a.0, "SELECT 1 [b.md]");
             assert_eq!(after_a.0, after_b.0);
             assert_eq!(after_a.1, after_b.1);
+            // 別テナントは alice の行を見ない（表の定義は public で共有されるが行は alice のもの）。
+            assert_eq!(after_a.1, "SELECT 0 []");
         } else {
             assert_eq!(after_a.0, "42P01: undefined table: files");
             assert_eq!(after_a.1, "42P01: undefined table: files");
@@ -135,57 +143,79 @@ fn savepoint_after_ddl_rewinds_to_the_same_state_as_the_committed_ddl_oracle() {
 #[test]
 fn savepoint_before_ddl_rewinds_to_the_old_definition_and_restacking_matches_the_oracle() {
     for end in ["COMMIT", "ROLLBACK"] {
+        let restack = [
+            "SAVEPOINT sp".to_string(),
+            CREATE.to_string(),
+            ins("a.md", "alpha alpha", "o1"),
+            SELECT.to_string(),
+            "ROLLBACK TO sp".to_string(),
+            // 古い定義: 表が無い。
+            SELECT.to_string(),
+            "ROLLBACK TO sp".to_string(),
+            // 積み直し。
+            CREATE.to_string(),
+            ins("b.md", "alpha", "o2"),
+            SELECT.to_string(),
+        ];
         let wa = world(&format!("sql3743s-a-{end}"));
-        let mut sa = operator("alice");
-        let a = trace(
-            &wa,
-            &mut sa,
-            &[
-                "SAVEPOINT sp".to_string(),
-                CREATE.to_string(),
-                ins("a.md", "alpha alpha", "o1"),
-                SELECT.to_string(),
-                "ROLLBACK TO sp".to_string(),
-                // 古い定義: 表が無い。
-                SELECT.to_string(),
-                "ROLLBACK TO sp".to_string(),
-                // 積み直し。
-                CREATE.to_string(),
-                ins("b.md", "alpha", "o2"),
-                SELECT.to_string(),
-            ],
-        );
-        // 終端は同じ Tx を持たないので別に流す（trace は Tx を閉じない: 上の Tx はここで捨てる）。
-        drop(sa);
+        let (a, a_after) = trace_end(&wa, &mut operator("alice"), &restack, end);
 
         // 古い定義の基準: DDL を一度も流さない世界。
         let wn = world(&format!("sql3743s-n-{end}"));
-        let mut sn = operator("alice");
-        let n = trace(
+        let (n, n_after) = trace_end(
             &wn,
-            &mut sn,
-            &["SAVEPOINT sp".to_string(), SELECT.to_string()],
+            &mut operator("alice"),
+            &[
+                "SAVEPOINT sp".to_string(),
+                SELECT.to_string(),
+                "ROLLBACK TO sp".to_string(),
+            ],
+            end,
         );
         // 積み直しの基準: DDL を先に確定させた世界。
         let wb = world(&format!("sql3743s-b-{end}"));
         let mut sb = operator("alice");
         auto(&wb, "alice", &mut sb, CREATE);
-        let b = trace(
+        let (b, b_after) = trace_end(
             &wb,
             &mut sb,
             &[ins("b.md", "alpha", "o2"), SELECT.to_string()],
+            end,
         );
 
-        assert_eq!(
-            a[5],
-            "42P01: undefined table: files [Failed]".to_string(),
-            "{end}"
-        );
+        assert_eq!(a[5], "42P01: undefined table: files [Failed]", "{end}");
         assert_eq!(a[5], n[1], "{end}: old definition");
         assert_eq!(a[3], "SELECT 1 [a.md] [InTransaction]", "{end}");
         assert_eq!(a[6], "Rollback [InTransaction]", "{end}");
         assert_eq!(a[9], b[1], "{end}: restacked");
         assert_eq!(a[9], "SELECT 1 [b.md] [InTransaction]", "{end}");
+        // 積み直した後の終端: COMMIT は基準（DDL を確定させた世界）と同じ、ROLLBACK は DDL を一度も流さない世界と同じ。
+        if end == "COMMIT" {
+            assert_eq!(a_after, b_after);
+            assert_eq!(a_after, "SELECT 1 [b.md]");
+        } else {
+            assert_eq!(a_after, n_after);
+            assert_eq!(a_after, "42P01: undefined table: files");
+        }
+
+        // 積み直さずに終端: どちらでも表も行も残らず、DDL を一度も流さない世界と同じ。
+        let wr = world(&format!("sql3743s-r-{end}"));
+        let (_, r_after) = trace_end(
+            &wr,
+            &mut operator("alice"),
+            &[
+                "SAVEPOINT sp".to_string(),
+                CREATE.to_string(),
+                ins("a.md", "alpha", "o1"),
+                "ROLLBACK TO sp".to_string(),
+            ],
+            end,
+        );
+        assert_eq!(r_after, n_after, "{end}: no restack");
+        assert_eq!(
+            r_after, "42P01: undefined table: files",
+            "{end}: no restack"
+        );
     }
 }
 
