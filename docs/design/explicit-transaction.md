@@ -2626,13 +2626,45 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
 - **読み取り源の切り替え**: `read_only_in_active_txn` の `Writer` の腕が `has_ddl` のとき `execute_validated_with_dict_catalog(.., catalog_in_writer = true)` を呼び、
   `run_using_plan_select` の `catalog_txn` に write txn を渡す。NoSQL・autocommit・DDL なしの dirty Tx は `None`（従来どおり）。世代照合は
   `check_using_plan_generation`（不一致は固定文言の `Internal`）を両経路で共有する。
-- **カタログ読み取り箇所**: スキーマ・世代は `catalog_txn` から、辞書は `dictionary_from_write_txn`（#1353 から。可視行のみ・ポリシー適用表は拒否）、行は `run_select_plan` に
-  write txn を渡す（`ReadSource::snapshot()` が `None` のためキャッシュを構造的に使わない）。保持している writer が世代を進めうるのは自分だけで、前後の世代は一致する。
+- **カタログ読み取り箇所**（監査用の一覧。DDL を積んだ Tx＝`has_ddl` の `USING PLAN` の `SELECT` が通る箇所）:
+
+  | 関数 | 読み取り元 | そう読んでよい根拠 |
+  | ---- | ---------- | ------------------ |
+  | `post_ddl_top_level_read_allowed`（`txn_ddl.rs`） | 読まない（文の形の分類だけ） | 最上位の `USING PLAN` の `SELECT` だけを許可し、`INSERT ... SELECT` の内側・`removed`・`schema_changed`・`guarded` は旧判定のまま拒否する。権限・ポリシーの判定は後段の読み取りゲートが行う |
+  | `read_only_in_active_txn`（`core.rs`）の `read_source()` | Tx の状態 | `has_ddl` が真なら `TxnReadSource::Writer` しか返さない（`!ddl.started && dirty なし` のときだけ `Committed`）。`BeginSnapshot` は writer 未取得のときだけで、DDL は writer を要するため到達しない（`has_ddl` と writer 未取得は両立しない）。DDL を積んだだけで書き込みの無い Tx も `Writer` になることをテストで固定 |
+  | `execute_validated_with_dict_catalog`（`catalog_in_writer = true`） | write txn（`dict_txn`） | `has_ddl` のときだけ真。NoSQL・autocommit・DDL なしの dirty Tx は偽で従来どおり |
+  | `run_using_plan_select` の事前照合（`table_schema_in`・`using_plan_generation_in`） | write txn | 同じ Tx で作った表・足した列を見るため。writer を保持しているので世代を進めうるのは自分だけ |
+  | `plan_using_plan_expansion` → `dictionary_from_write_txn` | write txn | 可視行（RLS 適用後）だけから辞書を作る。ポリシーの適用表は `reject_if_policies_apply(write_txn)` で拒否（`XX000`・固定文言。`DictionaryCache` には載せない） |
+  | `run_using_plan_select` の事後照合（`table_schema_in`・`check_using_plan_generation`） | write txn | 事前と同じ読み取り源。不一致は固定文言の `Internal`（autocommit と共有する関数。DDL 済みの Tx は writer 保持で割り込めず起こせない。autocommit 側でフックにより固定） |
+  | `run_select_plan`（行の読み） | write txn | `ReadSource::snapshot()` が `None` のため疎索引・arena・scalar・HNSW・`relation_snapshot` の世代キーのキャッシュを構造的に使わない |
+
 - **writer を保持したままの LLM 呼び出し**: #1353 の dirty Tx と同じ既存経路。LLM 呼び出し中は中断の確認点が無いため、`statement_timeout`・Tx の持続時間上限・LLM 呼び出しの上限は
   呼び出しの後の最初の確認点で効く。
 - **`EXPLAIN ANALYZE ... USING PLAN`**: DDL の有無によらず構文の段で固定文言の `0A000`（LLM・embedder の I/O を伴うため。`explain-search-engine-exposure.md` の #2054 節）。
   DDL 済みの Tx もオラクルと一致するこの拒否のまま残す。受理へ広げるのは #2054 の設計判断の変更で、本 Issue の範囲外（オーナー判断待ち）。
   `explain_target_allowed` の `analyze` 腕は多重防御として残す。
 - **束縛ロール・拡張クエリ**: 権限ゲートは既存のまま（緩める変更なし）。拡張クエリの束縛ロールは #3696、実測表の確定は #3724。
-- **テスト**: `sql3743_txn_using_plan.rs`（オラクル一致・プラン失敗で `Failed`・テナント越境とプロンプト・内側 `USING PLAN` の拒否）。`sql3550_txn_explain_copy.rs` の
-  `EXPLAIN ANALYZE ... USING PLAN` はオラクル一致の拒否として固定（`intentional:`）。
+- **束縛ロールの実測**（着手時。#3724 は未マージ）。DDL は所有者（運用者権限つきの束縛ロール）が積み、後続の `SELECT ... USING PLAN` だけを各主体が流す。
+  基準（同じ DDL を確定させた世界の Tx）と DDL を積んだ Tx は、簡易クエリで全主体一致する。拡張クエリは束縛ロールだけ DDL 済みの Tx で固定文言の `0A000`（#3696 まで。基準より広く通らない）。
+
+  | 主体 | 簡易クエリ（基準 = DDL 済み） | 拡張クエリ 基準 | 拡張クエリ DDL 済み |
+  | ---- | ---------------------------- | --------------- | ------------------- |
+  | 未束縛の運用者 | 行を返す | 行を返す | 行を返す |
+  | 運用者権限つきの束縛ロール | 行を返す | 行を返す | `0A000`（Tx は保たれる） |
+  | 初期ロールの全権限（DDL 権限なし） | 行を返す | 行を返す | `0A000` |
+  | 初期ロールの全権限＋運用者権限 | 行を返す | 行を返す | `0A000` |
+  | ACL の対象（`SELECT` 付与済み） | 行を返す | 行を返す | `0A000` |
+  | ACL の対象（付与なし） | `42501`（Tx `Failed`） | `42501`（Bind の段。Tx は保たれる） | 基準と同じ `42501` |
+  | ACL の対象（付与後に確定済みの `REVOKE`） | `42501` | `42501` | 基準と同じ `42501`（古い権限で通らない） |
+
+  ACL の対象が自分で DDL を流すと DDL の段で `42501` になり、DDL 済みの Tx へは到達しない（停止条件には該当しない）。
+- **`INSERT ... SELECT` の内側の `USING PLAN`**: DDL を積んでいない autocommit でも固定文言の `0A000`（`insert-select.md`）。DDL 済みの Tx も基準の世界と一致する
+  意図的な拒否として固定した（`intentional:` 注記。#3695 の方針）。
+- **世代の食い違い**: 共有関数の固定文言（`XX000`）は autocommit で LLM のフックから書き込んで固定した。DDL 済みの Tx は writer を保持しているため割り込めず、構造的に起こせない。
+- **テスト**: `sql3743_matrix.rs`（CREATE TABLE・ALTER TABLE・CREATE INDEX の後の表駆動。入口は簡易・拡張・暗黙 Tx・`EXPLAIN`・`EXPLAIN ANALYZE`。プラン失敗 7 種・ポリシー適用表・DDL だけの Tx・世代の食い違い）・
+  `sql3743_rewind.rs`（COMMIT・ROLLBACK・DDL の前後の `ROLLBACK TO`・積み直しと、ROLLBACK 後の世代の再利用でキャッシュ・プロンプトに漏れないこと）・
+  `sql3743_tenants.rs`（alice・bob・carol の越境）・`sql3743_roles.rs`（束縛ロールの表）・`sql3743_rejections.rs`（残る拒否の固定文言）・
+  `sql3743_cancel.rs`（確認点・poll・期限切れの中断と文数の上限）・`tests/sql3743_txn_duration.rs`（持続時間の上限。実時間のため単独）。
+  `sql3550_txn_explain_copy.rs` の `EXPLAIN ANALYZE ... USING PLAN` は基準の世界と一致する拒否として固定（`intentional:`）。
+- **キャッシュの固定範囲**: `DictionaryCache`・疎索引（arena を含む）・`relation_snapshot` を介して ROLLBACK 後の世代の再利用で別セッションの結果に漏れないことを固定した。
+  プランのキャッシュはエンジンに存在せず、HNSW は非ハイブリッドの kNN だけが使う（`USING PLAN` は常にハイブリッド）ため、この経路では独立に固定できない。世代番号そのものの再利用は公開 API から観測できないため、結果・プロンプトの一致で固定している。
