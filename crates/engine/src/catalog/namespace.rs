@@ -107,6 +107,16 @@ pub(crate) enum MatviewCascade {
     Reject,
 }
 
+/// [`Storage::drop_schema_cascade_gated_in_txn`] の実行形態（matview の扱いと、走査・掃除の中断確認の有無。Issue #3707）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CascadeMode {
+    /// 配下・依存の matview の扱い。
+    pub(crate) matviews: MatviewCascade,
+    /// 真なら走査・掃除のループで文の期限・切断を確認し、DDL 印の記録の直前に最終確認を置く（共有 write txn）。
+    /// 偽は従来どおり中断しない（自動コミット）。
+    pub(crate) interruptible: bool,
+}
+
 /// [`Storage::drop_schema_cascade_gated_in_txn`] の結果。
 #[derive(Debug)]
 pub(crate) enum DropSchemaCascade {
@@ -470,6 +480,16 @@ pub(crate) fn enumerate_schema_objects_in_txn<R: ReadSource>(
     src: &R,
     schema_id: u64,
 ) -> Result<SchemaObjects> {
+    enumerate_schema_objects_with(src, schema_id, None)
+}
+
+/// [`enumerate_schema_objects_in_txn`] の本体。`site` が `Some` なら SEQUENCE の走査ループで、その名前の確認点が
+/// 文の期限・切断検出を確認する（Issue #3707。共有 write txn の `DROP SCHEMA ... CASCADE` が使う。他は `None`）。
+fn enumerate_schema_objects_with<R: ReadSource>(
+    src: &R,
+    schema_id: u64,
+    site: Option<&'static str>,
+) -> Result<SchemaObjects> {
     let start = RelationKey::schema_prefix(schema_id);
     let end = RelationKey::schema_prefix_end(schema_id);
     let mut objects = SchemaObjects {
@@ -489,6 +509,9 @@ pub(crate) fn enumerate_schema_objects_in_txn<R: ReadSource>(
     match src.open_table(super::sequence::SEQUENCES_TABLE) {
         Ok(seqs) => {
             for entry in seqs.range((seq_key.as_str(), "")..)? {
+                if let Some(site) = site {
+                    crate::interrupt::check_reason_at(site).map_err(CatalogError::Interrupted)?;
+                }
                 let (k, _) = entry?;
                 let (schema, name) = k.value();
                 if schema != seq_key {
@@ -850,7 +873,10 @@ impl Storage {
             name,
             if_exists,
             gate,
-            MatviewCascade::Drop,
+            CascadeMode {
+                matviews: MatviewCascade::Drop,
+                interruptible: false,
+            },
         )? {
             DropSchemaCascade::NotFoundSkipped => return Ok(DropSchemaResult::NotFoundSkipped),
             DropSchemaCascade::Dropped { sequence_ids } => sequence_ids,
@@ -880,6 +906,13 @@ impl Storage {
     /// [`DropSchemaCascade::MatviewBlocked`] を返す（Tx 内の matview の DROP は未対応。受け皿は #3555）。
     /// 所有者・権限の検査（`42501`）はその判定より前に行うため、権限の無い主体へ matview の有無を返さない。
     /// 世代キャッシュは lookup も insert もしない（write txn から読んだ内容を載せない。V4）。
+    ///
+    /// commit_log のフレームへの DDL 印（`note_ddl`。取り消せない）は、本体の途中では記録せず候補として集め、
+    /// 自分の最後の書き込み（所有者行の削除）の後に 1 回だけ記録する（Issue #3707）。`interruptible` が真
+    /// （共有 write txn の `DROP SCHEMA ... CASCADE`）なら、配下の走査・連鎖削除・表の削除・SEQUENCE・ENUM 型・
+    /// 索引宣言・トリガ・関数の掃除の各ループで間引き付きの確認点が文の期限・切断検出を確認し、記録の直前に
+    /// 間引きなしの最終確認（`ddl_final`）を 1 回だけ置く。中断は commit 前の `CatalogError::Interrupted`
+    /// （Tx は Failed・フレームは不変）。偽（自動コミット）は従来どおり中断せず、確認なしで記録する。
     pub(crate) fn drop_schema_cascade_gated_in_txn(
         &self,
         write_txn: &redb::WriteTransaction,
@@ -887,8 +920,12 @@ impl Storage {
         name: &str,
         if_exists: bool,
         gate: OwnerGate,
-        matviews: MatviewCascade,
+        mode: CascadeMode,
     ) -> Result<DropSchemaCascade> {
+        let CascadeMode {
+            matviews,
+            interruptible,
+        } = mode;
         validate_tenant_id(tenant_id)?;
         validate_identifier(name)?;
         if is_builtin_schema_name(name) {
@@ -902,7 +939,11 @@ impl Storage {
             };
         };
         gate.check(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
-        let objects = enumerate_schema_objects_in_txn(write_txn, id)?;
+        let objects = if interruptible {
+            enumerate_schema_objects_with(write_txn, id, Some("schema_objects_scan"))?
+        } else {
+            enumerate_schema_objects_in_txn(write_txn, id)?
+        };
         if gate != OwnerGate::Skip
             && (!objects.tables.is_empty()
                 || !objects.views.is_empty()
@@ -937,8 +978,13 @@ impl Storage {
                     .map(|m| super::dependency::DropTarget::MaterializedView(m.clone())),
             )
             .collect();
+        let mut ddl_notes: Vec<String> = Vec::new();
         if !roots.is_empty() {
-            let closure = super::dependency::enumerate_drop_dependents_in_txn(write_txn, &roots)?;
+            let closure = super::dependency::enumerate_drop_dependents_with(
+                write_txn,
+                &roots,
+                interruptible,
+            )?;
             if closure.conservative {
                 return Err(CatalogError::DependentObjectsStillExist(name.to_string()));
             }
@@ -952,48 +998,83 @@ impl Storage {
             {
                 return Ok(DropSchemaCascade::MatviewBlocked);
             }
-            super::apply_cascaded_objects_in_txn(write_txn, closure.objects)?;
+            let (_, cascade_notes) =
+                super::apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;
+            ddl_notes.extend(cascade_notes);
         }
         // (2) 配下の matview（キー昇順。実体・索引宣言・ACL・所有者まで同じ txn。Issue #3287）→ ビュー。
         for mv in &objects.matviews {
-            super::materialized::drop_materialized_view_in_txn(write_txn, mv)?;
-            crate::storage::commit_log::note_ddl(write_txn, mv);
+            if interruptible {
+                crate::interrupt::check_reason_at("schema_drop_matviews")
+                    .map_err(CatalogError::Interrupted)?;
+            }
+            super::materialized::drop_materialized_view_with(write_txn, mv, interruptible)?;
+            ddl_notes.push(mv.clone());
             super::bump_table_generation_in_txn(write_txn, mv)?;
         }
         for view in &objects.views {
-            super::drop_view_in_txn(write_txn, view)?;
+            if interruptible {
+                crate::interrupt::check_reason_at("schema_drop_views")
+                    .map_err(CatalogError::Interrupted)?;
+            }
+            super::drop_view_in_txn(write_txn, view, &mut ddl_notes)?;
         }
         // (3) 配下の表（所有 SEQUENCE も道連れ）。
         let mut dropped_sequence_ids: Vec<u64> = Vec::new();
         if !objects.tables.is_empty() {
-            let (_, ids) = self.drop_tables_collecting_sequences(
+            let outcome = self.drop_tables_collecting_sequences(
                 write_txn,
                 &objects.tables,
                 false,
                 super::DropBehavior::Cascade,
+                interruptible,
             )?;
-            dropped_sequence_ids.extend(ids);
+            dropped_sequence_ids.extend(outcome.sequence_ids);
+            ddl_notes.extend(outcome.ddl_notes);
         }
         // (4) 残りの SEQUENCE（表に所有されていないもの）。
         for seq in &objects.sequences {
+            if interruptible {
+                crate::interrupt::check_reason_at("schema_drop_sequences")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             if super::sequence::sequence_exists_in_txn(write_txn, seq)? {
-                dropped_sequence_ids.push(super::sequence::drop_sequence_in_txn(write_txn, seq)?);
+                let seq_id = if interruptible {
+                    super::sequence::drop_sequence_interruptible_in_txn(write_txn, seq)?
+                } else {
+                    super::sequence::drop_sequence_in_txn(write_txn, seq)?
+                };
+                dropped_sequence_ids.push(seq_id);
             }
         }
         // (4b) 配下の ENUM 型（Issue #3288）。配下の表を落とした後の `CATALOG_TABLE` を 1 回だけ走査し、
         // 配下の型を参照する列（配列要素を含む）が SCHEMA の外に残っていれば、型を消さず txn ごと破棄する
         // （fail-closed。列の型が宙に浮くため）。残っていなければ型を内部キーの昇順で消す。
         if !objects.enum_types.is_empty() {
-            super::drop_schema_enum_types_in_txn(write_txn, &objects.enum_types)?;
+            super::drop_schema_enum_types_in_txn(write_txn, &objects.enum_types, interruptible)?;
         }
         // 配下に残った索引宣言（表を失った孤児。通常は無い）も消す。
         let prefix = RelationKey::schema_prefix(id);
-        super::retain_index_defs_in_txn(write_txn, |def| !def.name.starts_with(&prefix))?;
+        super::retain_index_defs_with(
+            write_txn,
+            |def| !def.name.starts_with(&prefix),
+            interruptible.then_some(super::SCHEMA_DROP_RETAIN_SITES),
+        )?;
         // TRIGGER（#1722）: 配下の関数を実行するトリガ（`public` 表のものを含む）を、関数を消す前に
         // 同じ txn で消す（消えた関数を参照する孤児定義を作らない。自テナントの定義に限る）。
-        super::trigger::remove_triggers_with_function_prefix_in_txn(write_txn, tenant_id, &prefix)?;
+        super::trigger::remove_triggers_with_function_prefix_with(
+            write_txn,
+            tenant_id,
+            &prefix,
+            interruptible,
+        )?;
         // UDF（#1920）: 配下の関数行も同じ txn で消す（自テナント・自 SCHEMA の接頭辞に限る）。
-        super::function::remove_functions_with_prefix_in_txn(write_txn, tenant_id, &prefix)?;
+        super::function::remove_functions_with_prefix_with(
+            write_txn,
+            tenant_id,
+            &prefix,
+            interruptible,
+        )?;
         // (5) SCHEMA 行。
         {
             let mut table = write_txn.open_table_logged(SCHEMAS_TABLE)?;
@@ -1004,6 +1085,13 @@ impl Storage {
         // この SCHEMA 向けの既定権限（`ALTER DEFAULT PRIVILEGES ... IN SCHEMA`）も同じ txn で消す（#2237）。
         super::privilege::default_acl::remove_schema_default_acl_in_txn(write_txn, tenant_id, id)?;
         remove_owner_in_txn(write_txn, tenant_id, &PrivilegeObject::Schema(id))?;
+        // 最後の書き込みの後に DDL 印を 1 回だけ記録する（Issue #3707）。共有 write txn は記録の直前に
+        // 間引きなしの最終確認を置き、中断した文がフレームに印を残さないようにする。
+        if interruptible {
+            super::confirm_ddl_records_then_note(write_txn, &ddl_notes)?;
+        } else {
+            super::apply_ddl_records(write_txn, &ddl_notes);
+        }
         Ok(DropSchemaCascade::Dropped {
             sequence_ids: dropped_sequence_ids,
         })
@@ -1773,7 +1861,7 @@ mod tests {
         let before = dump_non_schema_state(&s);
         {
             let txn = s.begin_write_txn().expect("txn");
-            let r = super::super::drop_schema_enum_types_in_txn(&txn, &["mood".to_string()]);
+            let r = super::super::drop_schema_enum_types_in_txn(&txn, &["mood".to_string()], false);
             assert!(matches!(
                 r,
                 Err(CatalogError::DependentObjectsStillExist(_))

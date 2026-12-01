@@ -2520,25 +2520,9 @@ pub(crate) fn materialized_view_exists_in_txn(
     }
 }
 
-/// [`INDEX_CATALOG_TABLE`] の全エントリのうち `keep` が `false` を返す宣言を同一
-/// write txn 内で削除する（[`Storage::drop_tables`] と
-/// [`delete_indexes_referencing_column_in_txn`] の共通本体。呼び出し元は
-/// `Storage::drop_tables`・`Storage::alter_table_drop_column`）。索引カタログ未作成は
-/// 何もせず `Ok(())`（[`bump_index_catalog_generation_in_txn`] も呼ばない。宣言が
-/// 1 件も無い状態からは何も変わらないため）。走査件数は [`MAX_INDEX_COUNT`] で
-/// 打ち切る（fail-closed）。実際に 1 件でも削除した場合は
-/// [`bump_index_catalog_generation_in_txn`] を進める（Issue #1154。
-/// [`IndexCatalogGateCache`] が `drop_table`・`alter_table_drop_column` による
-/// HNSW 宣言の消滅を取りこぼさないようにするため）。
-fn retain_index_defs_in_txn(
-    write_txn: &redb::WriteTransaction,
-    keep: impl FnMut(&IndexDef) -> bool,
-) -> Result<()> {
-    retain_index_defs_with(write_txn, keep, None)
-}
-
 /// [`retain_index_defs_with`] の確認点の名前の組（走査・削除・GIN の物理表の削除）。
-/// `DROP COLUMN` 専用（Issue #3647）。
+/// `DROP COLUMN`（Issue #3647）と、共有 write txn の `DROP TABLE`・`DROP SCHEMA ... CASCADE`・matview の削除
+/// （Issue #3707）が、入口ごとの名前の組を渡す。
 #[derive(Clone, Copy)]
 struct RetainSites {
     scan: &'static str,
@@ -2553,10 +2537,42 @@ const DROP_COLUMN_RETAIN_SITES: RetainSites = RetainSites {
     gin: "index_defs_retain_gin",
 };
 
-/// [`retain_index_defs_in_txn`] の本体。`sites` が `Some` なら 3 つのループで間引き付きの確認点により
-/// 文の期限・切断検出を確認し、中断なら commit 前の `CatalogError::Interrupted` を返す（呼び出し側が txn を
-/// 破棄する。Issue #3647。`DROP COLUMN` が使う）。`DROP TABLE`・`DROP SCHEMA`・matview の削除は、本体の途中で
-/// DDL 印（`note_ddl`）を足すため `None` で従来どおり中断しない（中断した文に印が残るのを避ける）。
+/// matview の削除（共有 write txn の連鎖削除。Issue #3707）が索引宣言を消すときの確認点。
+const MATVIEW_DROP_RETAIN_SITES: RetainSites = RetainSites {
+    scan: "matview_index_defs_scan",
+    remove: "matview_index_defs_remove",
+    gin: "matview_index_defs_gin",
+};
+
+/// 共有 write txn の `DROP TABLE` が索引宣言を消すときの確認点（Issue #3707）。
+const DROP_TABLE_RETAIN_SITES: RetainSites = RetainSites {
+    scan: "drop_table_index_defs_scan",
+    remove: "drop_table_index_defs_remove",
+    gin: "drop_table_index_defs_gin",
+};
+
+/// 共有 write txn の `DROP SCHEMA ... CASCADE` が配下の索引宣言を消すときの確認点（Issue #3707）。
+const SCHEMA_DROP_RETAIN_SITES: RetainSites = RetainSites {
+    scan: "schema_index_defs_scan",
+    remove: "schema_index_defs_remove",
+    gin: "schema_index_defs_gin",
+};
+
+/// [`INDEX_CATALOG_TABLE`] の全エントリのうち `keep` が `false` を返す宣言を同一
+/// write txn 内で削除する（[`Storage::drop_tables`] と
+/// [`delete_indexes_referencing_column_in_txn`] の共通本体。呼び出し元は
+/// `Storage::drop_tables`・`Storage::alter_table_drop_column`）。索引カタログ未作成は
+/// 何もせず `Ok(())`（[`bump_index_catalog_generation_in_txn`] も呼ばない。宣言が
+/// 1 件も無い状態からは何も変わらないため）。走査件数は [`MAX_INDEX_COUNT`] で
+/// 打ち切る（fail-closed）。実際に 1 件でも削除した場合は
+/// [`bump_index_catalog_generation_in_txn`] を進める（Issue #1154。
+/// [`IndexCatalogGateCache`] が `drop_table`・`alter_table_drop_column` による
+/// HNSW 宣言の消滅を取りこぼさないようにするため）。
+///
+/// `sites` が `Some` なら 3 つのループで間引き付きの確認点により文の期限・切断検出を確認し、中断なら commit 前の
+/// `CatalogError::Interrupted` を返す（呼び出し側が txn を破棄する。Issue #3647・#3707。`DROP COLUMN` と、共有 write txn
+/// の `DROP TABLE`・`DROP SCHEMA ... CASCADE`・matview の削除が、入口ごとの名前の組を渡す）。自動コミットの経路は
+/// `None` で従来どおり中断しない。
 fn retain_index_defs_with(
     write_txn: &redb::WriteTransaction,
     mut keep: impl FnMut(&IndexDef) -> bool,
@@ -6577,6 +6593,15 @@ pub struct DropTablesReport {
     pub cascaded: Vec<CascadedObject>,
 }
 
+/// [`Storage::drop_tables_collecting_sequences`] の結果（Issue #3707）。報告・道連れに削除した所有 SEQUENCE の
+/// 内部 ID に加え、DDL 印（`note_ddl`）の候補を返す。印の記録は本体では行わず、各入口が最後の書き込みの後に行う。
+pub(crate) struct DropTablesOutcome {
+    pub(crate) report: DropTablesReport,
+    pub(crate) sequence_ids: Vec<u64>,
+    /// DDL 印の候補（表名の一覧。重複は [`apply_ddl_records`] が除く）。
+    pub(crate) ddl_notes: Vec<String>,
+}
+
 impl CascadedObject {
     /// 列挙層の依存オブジェクトから変換する。ENUM 型の列依存は本 Issue の CASCADE 対象外
     /// （`DROP TYPE ... CASCADE` は未対応）のため、現れたらカタログ破損として fail-closed。
@@ -6608,9 +6633,14 @@ impl CascadedObject {
 /// （[`referencing_foreign_keys_in_txn`] と同じ。見落とすと fail-open）。
 /// RESTRICT 判定（従来契約の `DependentViewsExist`／`DependentObjectsStillExist`）に使う。
 /// CASCADE の適用対象は列挙層（`dependency`）が決める（Issue #1641）。
+///
+/// `interruptible` が真（共有 write txn の `DROP TABLE`。Issue #3707）なら、ビューの走査（`drop_deps_views`）・
+/// カタログの走査（`drop_deps_catalog`）・候補の decode（`drop_deps_fk`）で間引き付きの確認点が文の期限・切断検出を
+/// 確認する。偽は従来どおり中断しない。
 fn drop_targets_with_dependents_in_txn(
     write_txn: &redb::WriteTransaction,
     targets: &[&str],
+    interruptible: bool,
 ) -> Result<(
     std::collections::HashSet<String>,
     std::collections::HashSet<String>,
@@ -6621,6 +6651,10 @@ fn drop_targets_with_dependents_in_txn(
     match write_txn.open_table_logged(VIEWS_TABLE) {
         Ok(views_table) => {
             for (scanned, entry) in views_table.iter()?.enumerate() {
+                if interruptible {
+                    crate::interrupt::check_reason_at("drop_deps_views")
+                        .map_err(CatalogError::Interrupted)?;
+                }
                 if scanned >= MAX_VIEWS {
                     return Err(CatalogError::ViewLimitExceeded(
                         "too many views".to_string(),
@@ -6660,6 +6694,10 @@ fn drop_targets_with_dependents_in_txn(
         };
         let mut candidates = Vec::new();
         for entry in table.iter()? {
+            if interruptible {
+                crate::interrupt::check_reason_at("drop_deps_catalog")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             let (key, value) = entry?;
             // 削除対象の子は依存に数えないため decode 不要。
             if target_set.contains(key.value()) {
@@ -6679,6 +6717,9 @@ fn drop_targets_with_dependents_in_txn(
     };
     let mut fk_dependent: HashSet<String> = HashSet::new();
     for (name, bytes) in candidates {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_deps_fk").map_err(CatalogError::Interrupted)?;
+        }
         let mut resolve = |type_name: &str| get_enum_type_in_write_txn(write_txn, type_name);
         let schema = decode_schema_with_resolver(&name, &bytes, &mut resolve)?;
         for fk in &schema.foreign_keys {
@@ -6694,22 +6735,32 @@ fn drop_targets_with_dependents_in_txn(
 /// 内で削除する（TABLE-37 (3)、Issue #1641）。FK を外した参照元の表は世代を 1 回だけ bump
 /// する（`USING PLAN` の世代照合の失効契約）。呼び出し元（[`Storage::drop_tables`]・
 /// [`Storage::drop_view_with_behavior`]）が単一 commit するため、途中失敗は txn ごと破棄され
-/// 何も適用されない。戻り値は適用した内容（NOTICE 相当の報告用）。
+/// 何も適用されない。戻り値は適用した内容（NOTICE 相当の報告用）と、DDL 印の候補（表名の一覧）。
+///
+/// DDL 印（`note_ddl`。取り消せない）は記録せず候補を返す（Issue #3707）。呼び出し元が、自分の最後の書き込みの
+/// 後に [`confirm_ddl_records_then_note`]（Tx）または [`apply_ddl_records`]（自動コミット）で 1 回だけ記録する。
+/// `interruptible` が真（共有 write txn の `DROP TABLE ... CASCADE`・`DROP SCHEMA ... CASCADE`）のときだけ、
+/// 連鎖削除のループで文の期限・切断検出を確認する。偽は従来どおり中断しない。
 fn apply_cascaded_objects_in_txn(
     write_txn: &redb::WriteTransaction,
     objects: Vec<dependency::DependentObject>,
-) -> Result<Vec<CascadedObject>> {
+    interruptible: bool,
+) -> Result<(Vec<CascadedObject>, Vec<String>)> {
     let mut applied = Vec::with_capacity(objects.len());
+    let mut notes: Vec<String> = Vec::new();
     let mut fk_children: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for obj in objects {
+        if interruptible {
+            crate::interrupt::check_reason_at("cascade_apply")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let obj = CascadedObject::from_dependent(obj)?;
         match &obj {
-            CascadedObject::View { name } => drop_view_in_txn(write_txn, name)?,
+            CascadedObject::View { name } => drop_view_in_txn(write_txn, name, &mut notes)?,
             // 実体・索引宣言・世代の掃除まで同一 txn で行う（Issue #1667）。
             CascadedObject::MaterializedView { name } => {
-                materialized::drop_materialized_view_in_txn(write_txn, name)?;
-                // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-                crate::storage::commit_log::note_ddl(write_txn, name);
+                materialized::drop_materialized_view_with(write_txn, name, interruptible)?;
+                notes.push(name.clone());
                 bump_table_generation_in_txn(write_txn, name)?;
             }
             CascadedObject::ForeignKey { table, constraint } => {
@@ -6720,11 +6771,14 @@ fn apply_cascaded_objects_in_txn(
         applied.push(obj);
     }
     for child in &fk_children {
-        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(write_txn, child);
+        if interruptible {
+            crate::interrupt::check_reason_at("cascade_fk_children")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        notes.push(child.clone());
         bump_table_generation_in_txn(write_txn, child)?;
     }
-    Ok(applied)
+    Ok((applied, notes))
 }
 
 /// SQL 標準形の関数本体（`RETURN`・`BEGIN ATOMIC`。Issue #2219）が参照している relation（表・ビュー・
@@ -6745,7 +6799,14 @@ pub(crate) fn reject_relation_with_function_dependents_in_txn(
 /// ビュー定義を `VIEWS_TABLE` から削除する（無ければ `ViewNotFound`）。ビューは行ストア・
 /// 世代を持たないため bump しない（[`Storage::drop_view`] と同じ）。標準形の関数が参照するビューは
 /// 削除できない（`2BP01`。Issue #2219。CASCADE の連鎖削除の適用も同じ入口を通る）。
-fn drop_view_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()> {
+///
+/// commit_log のフレームへの DDL 印（`note_ddl`）は記録せず、候補として `notes` へ積む（Issue #3707）。
+/// 呼び出し元が自分の最後の書き込みの後に [`apply_ddl_records`] などで記録する。確認点は置かない。
+fn drop_view_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    notes: &mut Vec<String>,
+) -> Result<()> {
     reject_relation_with_function_dependents_in_txn(write_txn, name)?;
     let mut views_table = write_txn.open_table_logged(VIEWS_TABLE)?;
     if views_table.remove(name)?.is_none() {
@@ -6759,8 +6820,9 @@ fn drop_view_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()
     // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。残置すると同名の表・ビューの再作成で
     // 旧定義が復活する。
     trigger::remove_triggers_for_table_in_txn(write_txn, name)?;
-    // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
-    crate::storage::commit_log::note_ddl(write_txn, name);
+    // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する
+    // （記録そのものは呼び出し元が最後にまとめる）。
+    notes.push(name.to_string());
     Ok(())
 }
 
@@ -14161,12 +14223,23 @@ impl Storage {
         behavior: DropBehavior,
     ) -> Result<DropTablesReport> {
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        let (report, dropped_sequence_ids) =
-            self.drop_tables_collecting_sequences(&write_txn, table_names, if_exists, behavior)?;
+        let DropTablesOutcome {
+            report,
+            sequence_ids: dropped_sequence_ids,
+            ddl_notes,
+        } = self.drop_tables_collecting_sequences(
+            &write_txn,
+            table_names,
+            if_exists,
+            behavior,
+            false,
+        )?;
         if report.dropped == 0 {
             // 副作用ゼロ（世代も不変）。txn は commit せず破棄する。
             return Ok(report);
         }
+        // 自動コミットは中断しない（確認点を通らない）。書き込みをすべて終えた後に DDL 印を 1 回だけ記録する。
+        apply_ddl_records(&write_txn, &ddl_notes);
         // 所有 SEQUENCE（SERIAL 等。TABLE-24・Issue #1694）のメモリ上の現在値は、commit 成功後に
         // writer permit を保持したまま捨てる（`drop_sequence` と同じ。commit 失敗時は何も変えない）。
         let allocator = self.sequence_allocator();
@@ -14191,7 +14264,20 @@ impl Storage {
         if_exists: bool,
         behavior: DropBehavior,
     ) -> Result<(DropTablesReport, Vec<u64>)> {
-        self.drop_tables_collecting_sequences(write_txn, table_names, if_exists, behavior)
+        // 共有 write txn では、走査・掃除のループに確認点を置き（Issue #3707）、本体が返した DDL 印の候補は
+        // 自分の最後の書き込みの後に最終確認 → 一括適用を 1 回だけ行う（中断した文はフレームを変えない）。
+        // `dropped == 0`（全件 skip）は何も書いていないため、最終確認も印も置かない。
+        let outcome = self.drop_tables_collecting_sequences(
+            write_txn,
+            table_names,
+            if_exists,
+            behavior,
+            true,
+        )?;
+        if outcome.report.dropped > 0 {
+            confirm_ddl_records_then_note(write_txn, &outcome.ddl_notes)?;
+        }
+        Ok((outcome.report, outcome.sequence_ids))
     }
 
     /// [`Self::drop_tables`] の write txn 内本体（begin・commit を含まない）。呼び出し側が commit
@@ -14207,19 +14293,35 @@ impl Storage {
         if_exists: bool,
         behavior: DropBehavior,
     ) -> Result<DropTablesReport> {
-        self.drop_tables_collecting_sequences(write_txn, table_names, if_exists, behavior)
-            .map(|(report, _)| report)
+        // 一時表の `ON COMMIT` 等の呼び出し元は中断しない（挙動不変）。DDL 印は書き込みの後に 1 回だけ記録する。
+        let outcome = self.drop_tables_collecting_sequences(
+            write_txn,
+            table_names,
+            if_exists,
+            behavior,
+            false,
+        )?;
+        apply_ddl_records(write_txn, &outcome.ddl_notes);
+        Ok(outcome.report)
     }
 
     /// [`Self::drop_tables_in_txn`] の実体。削除した表が所有していた SEQUENCE の内部 ID も返す
     /// （commit 成功後に [`sequence::SequenceAllocator::evict`] するため。Issue #1694）。
-    fn drop_tables_collecting_sequences(
+    ///
+    /// commit_log のフレームへの DDL 印（`note_ddl`。取り消せない）は本体では記録せず、候補（表名の一覧）を
+    /// [`DropTablesOutcome::ddl_notes`] で返す（Issue #3707）。各入口が、自分の最後の書き込みの後に
+    /// [`confirm_ddl_records_then_note`]（共有 write txn）または [`apply_ddl_records`]（自動コミット・一時表）で
+    /// 1 回だけ記録する。`interruptible` が真なら、解決・依存確認・連鎖削除・表ごとの掃除・索引宣言・所有 SEQUENCE の
+    /// 各ループで間引き付きの確認点が文の期限・切断検出を確認し、中断なら commit 前の
+    /// `CatalogError::Interrupted` を返す（呼び出し側が txn を破棄する）。偽は従来どおり中断しない。
+    pub(crate) fn drop_tables_collecting_sequences(
         &self,
         write_txn: &redb::WriteTransaction,
         table_names: &[String],
         if_exists: bool,
         behavior: DropBehavior,
-    ) -> Result<(DropTablesReport, Vec<u64>)> {
+        interruptible: bool,
+    ) -> Result<DropTablesOutcome> {
         let mut targets: Vec<&str> = Vec::new();
         for name in table_names {
             validate_relation_key(name)?;
@@ -14231,6 +14333,10 @@ impl Storage {
         let mut existing: Vec<&str> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         for &name in &targets {
+            if interruptible {
+                crate::interrupt::check_reason_at("drop_table_resolve")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             match write_txn.open_table_logged(VIEWS_TABLE) {
                 Ok(views_table) => {
                     if views_table.get(name)?.is_some() {
@@ -14268,34 +14374,44 @@ impl Storage {
         }
         if existing.is_empty() {
             // 副作用ゼロ（世代も不変）。txn は commit せず破棄する。
-            return Ok((
-                DropTablesReport {
+            return Ok(DropTablesOutcome {
+                report: DropTablesReport {
                     dropped: 0,
                     skipped,
                     cascaded: Vec::new(),
                 },
-                Vec::new(),
-            ));
+                sequence_ids: Vec::new(),
+                ddl_notes: Vec::new(),
+            });
         }
         // 標準形の関数本体が参照する表は削除できない（`2BP01`。RESTRICT・CASCADE とも。Issue #2219）。
         for name in &existing {
+            if interruptible {
+                crate::interrupt::check_reason_at("drop_table_fn_deps")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             reject_relation_with_function_dependents_in_txn(write_txn, name)?;
         }
         let mut cascaded: Vec<CascadedObject> = Vec::new();
+        let mut ddl_notes: Vec<String> = Vec::new();
         match behavior {
             DropBehavior::Restrict => {
                 // matview の参照元になっている表は削除しない（TABLE-42 (5)、Issue #1667。
                 // CASCADE では列挙層が依存 matview を連鎖削除する）。
                 for name in &existing {
-                    if !materialized::materialized_views_referencing_in_txn(write_txn, name)?
-                        .is_empty()
+                    if !materialized::materialized_views_referencing_with(
+                        write_txn,
+                        name,
+                        interruptible,
+                    )?
+                    .is_empty()
                     {
                         return Err(CatalogError::DependentViewsExist((*name).to_string()));
                     }
                 }
                 // Phase 2: 依存（TABLE-15・TABLE-17・TABLE-18、Issue #907・#909）。
                 let (view_dependent, fk_dependent) =
-                    drop_targets_with_dependents_in_txn(write_txn, &existing)?;
+                    drop_targets_with_dependents_in_txn(write_txn, &existing, interruptible)?;
                 if let Some(name) = existing.iter().find(|n| view_dependent.contains(**n)) {
                     return Err(CatalogError::DependentViewsExist((*name).to_string()));
                 }
@@ -14311,17 +14427,30 @@ impl Storage {
                     .iter()
                     .map(|n| dependency::DropTarget::Table((*n).to_string()))
                     .collect();
-                let closure = dependency::enumerate_drop_dependents_in_txn(write_txn, &roots)?;
+                let closure =
+                    dependency::enumerate_drop_dependents_with(write_txn, &roots, interruptible)?;
                 if closure.conservative {
                     // 依存を正確に検証できないまま不可逆な連鎖削除をしない（fail-closed）。
                     let first = existing.first().copied().unwrap_or_default();
                     return Err(CatalogError::DependentObjectsStillExist(first.to_string()));
                 }
-                cascaded = apply_cascaded_objects_in_txn(write_txn, closure.objects)?;
+                let (applied, cascade_notes) =
+                    apply_cascaded_objects_in_txn(write_txn, closure.objects, interruptible)?;
+                cascaded = applied;
+                ddl_notes.extend(cascade_notes);
             }
         }
         // Phase 3: 削除。
+        let interrupt_or_storage =
+            |e: std::result::Result<StorageError, crate::interrupt::InterruptReason>| match e {
+                Ok(storage) => convert_storage_error(storage),
+                Err(reason) => CatalogError::Interrupted(reason),
+            };
         for &name in &existing {
+            if interruptible {
+                crate::interrupt::check_reason_at("drop_table_each")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             {
                 let mut table = write_txn.open_table_logged(CATALOG_TABLE)?;
                 if table.remove(name)?.is_none() {
@@ -14335,50 +14464,72 @@ impl Storage {
             // 新テーブルの行と突き合わされる。
             write_txn.delete_table_logged(user_uniq_table_def(&user_uniq_table_name(name)))?;
             // 台帳・分割実行ジョブ表（Issue #226・#1127）は同名再作成での引き継ぎ防止。
-            crate::recovery::ledger::delete_table_in_txn(write_txn, name)
-                .map_err(convert_storage_error)?;
-            crate::recovery::partitioned_job::delete_table_in_txn(write_txn, name)
-                .map_err(convert_storage_error)?;
+            // 全テナントの記録を走査するため、共有 write txn では中断確認つきの版を使う（Issue #3707）。
+            if interruptible {
+                crate::recovery::ledger::delete_table_in_txn_interruptible(write_txn, name)
+                    .map_err(interrupt_or_storage)?;
+                crate::recovery::partitioned_job::delete_table_in_txn_interruptible(
+                    write_txn, name,
+                )
+                .map_err(interrupt_or_storage)?;
+            } else {
+                crate::recovery::ledger::delete_table_in_txn(write_txn, name)
+                    .map_err(convert_storage_error)?;
+                crate::recovery::partitioned_job::delete_table_in_txn(write_txn, name)
+                    .map_err(convert_storage_error)?;
+            }
             // rowid 採番状態（TABLE-23・Issue #2193）。残置すると同名再作成が旧状態を引き継ぐ。
-            rowid_alloc::delete_table_in_txn(write_txn, name)?;
+            rowid_alloc::delete_table_with(write_txn, name, interruptible)?;
             // TRIGGER 定義（全テナント分。TABLE-45・Issue #1722）。残置すると同名再作成で旧定義が復活する。
-            trigger::remove_triggers_for_table_in_txn(write_txn, name)?;
+            trigger::remove_triggers_for_table_with(write_txn, name, interruptible)?;
             // 行セキュリティポリシー（全テナント分。RLS-13・Issue #2274）。同名再作成で旧定義を復活させない。
-            policy::remove_policies_for_table_in_txn(write_txn, name)?;
+            policy::remove_policies_for_table_with(write_txn, name, interruptible)?;
             // 行セキュリティ有効化状態（全テナント分。RLS-13・Issue #2275）。残置すると同名再作成で旧状態が復活する。
-            row_security::remove_row_security_for_table_in_txn(write_txn, name)?;
+            row_security::remove_row_security_for_table_with(write_txn, name, interruptible)?;
             // 権限（ACL。全テナント分。SQL-40・Issue #1961）。残置すると同名再作成で旧付与が復活する（fail-open）。
-            privilege::remove_relation_acl_in_txn(write_txn, name)?;
-            privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
+            privilege::remove_relation_acl_with(write_txn, name, interruptible)?;
+            privilege::owner::remove_relation_owners_with(write_txn, name, interruptible)?;
             // 永続キー索引（Issue #1071）。残置すると参照整合性検査が fail-open になりうる。
-            crate::key_index::drop_indexes_for_table_in_txn(write_txn, name)?;
-            // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
-            crate::storage::commit_log::note_ddl(write_txn, name);
+            crate::key_index::drop_indexes_for_table_with(write_txn, name, interruptible)?;
+            // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する
+            // （記録そのものは入口が最終確認の後に 1 回だけ行う。Issue #3707）。
+            ddl_notes.push(name.to_string());
             bump_table_generation_in_txn(write_txn, name)?;
         }
         // 定義の版（Issue #3581）は版の表の存在確認を 1 回に束ねて全対象ぶんを消す。
-        relation_revision::remove_relation_revisions_in_txn(write_txn, existing.iter().copied())?;
+        relation_revision::remove_relation_revisions_with(
+            write_txn,
+            existing.iter().copied(),
+            interruptible.then_some("drop_table_revision_listing"),
+        )?;
         // 索引宣言（TASK-206・INDEX-7、Issue #908）は 1 回にまとめる（カタログ世代の bump も 1 回）。
-        retain_index_defs_in_txn(write_txn, |def| !existing.contains(&def.table.as_str()))?;
+        retain_index_defs_with(
+            write_txn,
+            |def| !existing.contains(&def.table.as_str()),
+            interruptible.then_some(DROP_TABLE_RETAIN_SITES),
+        )?;
         // 削除した表が所有する SEQUENCE（SERIAL 等）を同じ txn で道連れにする（TABLE-24・
         // Issue #1694）。表の行は上で消えているため、削除対象外の表の DEFAULT が参照している場合
         // だけ `DependentObjectsStillExist`（`2BP01`。RESTRICT・CASCADE とも。DEFAULT は連鎖削除しない）。
-        let dropped_sequence_ids =
-            sequence::drop_owned_sequences_in_txn(write_txn, &[], |owner| {
-                existing.contains(&owner.table.as_str())
-            })?;
+        let owned = |owner: &sequence::SequenceOwner| existing.contains(&owner.table.as_str());
+        let dropped_sequence_ids = if interruptible {
+            sequence::drop_owned_sequences_interruptible_in_txn(write_txn, &[], owned)?
+        } else {
+            sequence::drop_owned_sequences_in_txn(write_txn, &[], owned)?
+        };
         // TABLE-15・Issue #1363: 全削除済み・commit 前の同期点（feature 限定。既定ビルドでは消える）。
         #[cfg(feature = "test-sync-points")]
         self.sync_point(crate::test_sync::SyncPoint::DropTableBeforeCommit);
         let dropped = existing.len();
-        Ok((
-            DropTablesReport {
+        Ok(DropTablesOutcome {
+            report: DropTablesReport {
                 dropped,
                 skipped,
                 cascaded,
             },
-            dropped_sequence_ids,
-        ))
+            sequence_ids: dropped_sequence_ids,
+            ddl_notes,
+        })
     }
 
     /// 既存テーブルへ列を末尾追記する（TABLE-5）。既存行のバイト列には一切触れない
@@ -17989,7 +18140,7 @@ impl Storage {
                 // INSTEAD OF トリガ定義（全テナント分。TABLE-45・Issue #3193）。
                 trigger::remove_triggers_for_table_in_txn(write_txn, name)?;
                 // commit 記録（SQL-38・Issue #2404）: ビュー定義の変更は表世代を進めないため DDL として記録する。
-                crate::storage::commit_log::note_ddl(write_txn, name);
+                apply_ddl_records(write_txn, &[name.to_string()]);
                 Vec::new()
             }
             DropBehavior::Cascade => {
@@ -18000,8 +18151,12 @@ impl Storage {
                 if closure.conservative {
                     return Err(CatalogError::DependentViewsExist(name.to_string()));
                 }
-                let cascaded = apply_cascaded_objects_in_txn(write_txn, closure.objects)?;
-                drop_view_in_txn(write_txn, name)?;
+                // `DROP VIEW` の連鎖削除は中断しない（対象外。確認点の追加は別途）。書き込みをすべて終えた後に
+                // DDL 印を 1 回だけ記録する。
+                let (cascaded, mut notes) =
+                    apply_cascaded_objects_in_txn(write_txn, closure.objects, false)?;
+                drop_view_in_txn(write_txn, name, &mut notes)?;
+                apply_ddl_records(write_txn, &notes);
                 cascaded
             }
         };
@@ -20715,12 +20870,18 @@ fn dependent_tables_with(
 pub(super) fn drop_schema_enum_types_in_txn(
     write_txn: &redb::WriteTransaction,
     types: &[String],
+    interruptible: bool,
 ) -> Result<()> {
     let set: std::collections::HashSet<&str> = types.iter().map(String::as_str).collect();
     // 読み取り専用オープン（欠落時に空のカタログ表を作らない）。
     match crate::storage::read_source::ReadSource::open_table(write_txn, CATALOG_TABLE) {
         Ok(table) => {
             for entry in table.iter()? {
+                // 共有 write txn の `DROP SCHEMA ... CASCADE` だけが、全テナント分のカタログ走査で確認する（Issue #3707）。
+                if interruptible {
+                    crate::interrupt::check_reason_at("schema_enum_scan")
+                        .map_err(CatalogError::Interrupted)?;
+                }
                 let (key, value) = entry?;
                 if catalog_value_references_any_enum_type(
                     value.value(),

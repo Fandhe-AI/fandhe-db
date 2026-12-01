@@ -612,7 +612,7 @@ pub(crate) fn remove_relation_acl_in_txn(
 
 /// [`remove_relation_acl_in_txn`] の本体。`interruptible` が真なら走査・適用で中断を確認する
 /// （改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
-fn remove_relation_acl_with(
+pub(crate) fn remove_relation_acl_with(
     write_txn: &redb::WriteTransaction,
     relation_key: &str,
     interruptible: bool,

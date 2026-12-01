@@ -864,6 +864,9 @@ fn map_drop_table_error(e: CatalogError) -> SqlSurfaceError {
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
         },
+        // 共有 write txn（Tx）の `DROP TABLE` の走査・最終確認が文の期限・切断を検出した（Issue #3707）。
+        // 固定文言の `57014` で、対象名・他テナントの情報は含めない。自動コミットは確認点を通らず到達しない。
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         // それ以外（redb バックエンド障害・カタログ破損・世代カウンタ枯渇等）は
         // サーバー側の内部事象として `XX000` へ丸める（`Storage::drop_table` の
         // ドキュメントが一覧する他の `CatalogError` variant はいずれもこの
@@ -4943,6 +4946,9 @@ pub(crate) fn map_schema_error(e: CatalogError, internal_detail: &str) -> SqlSur
         CatalogError::CommitFootprintUnrecordable => SqlSurfaceError::PayloadTooLarge {
             detail: "commit footprint limit exceeded".to_string(),
         },
+        // Tx 内の `DROP SCHEMA ... CASCADE` の走査・最終確認が文の期限・切断を検出した（Issue #3707）。
+        // 固定文言の `57014` で、名前・他テナントの情報は含めない。
+        CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         _ => SqlSurfaceError::Internal {
             detail: internal_detail.to_string(),
         },
@@ -5218,7 +5224,7 @@ pub(crate) fn execute_alter_sequence_in_txn(
             }
         }
         AlterSequenceAction::Rename { new_name } => {
-            crate::catalog::sequence::rename_sequence_in_txn(
+            crate::catalog::sequence::rename_sequence_checked_in_txn(
                 write_txn,
                 validated.name(),
                 // 改名先は同じ SCHEMA に置く（TABLE-27・Issue #1717）。
@@ -5322,7 +5328,9 @@ pub(crate) fn execute_drop_schema_in_txn(
     validated: &ValidatedDropSchema,
     gate: OwnerGate,
 ) -> Result<TxnDropSchema, SqlSurfaceError> {
-    use crate::catalog::namespace::{DropSchemaCascade, DropSchemaResult, MatviewCascade};
+    use crate::catalog::namespace::{
+        CascadeMode, DropSchemaCascade, DropSchemaResult, MatviewCascade,
+    };
     if validated.cascade {
         return match storage
             .drop_schema_cascade_gated_in_txn(
@@ -5331,7 +5339,11 @@ pub(crate) fn execute_drop_schema_in_txn(
                 validated.name(),
                 validated.if_exists,
                 gate,
-                MatviewCascade::Reject,
+                // 共有 write txn の走査・掃除は文の期限・切断を確認する（Issue #3707）。
+                CascadeMode {
+                    matviews: MatviewCascade::Reject,
+                    interruptible: true,
+                },
             )
             .map_err(|e| map_schema_error(e, "DROP SCHEMA failed"))?
         {

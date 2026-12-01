@@ -36,11 +36,11 @@ use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefiniti
 
 use super::{
     bump_table_generation_in_txn, decode_index_def, decode_schema_with_resolver, encode_schema,
-    is_declarable_scalar_index_type, retain_index_defs_in_txn, validate_identifier,
-    validate_index_columns, validate_relation_key, CascadedObject, CatalogError, ColumnDef,
-    ColumnType, DropBehavior, IndexDef, IndexKind, Result, Storage, TableSchema,
-    INDEX_CATALOG_TABLE, MAX_COLUMN_COUNT, MAX_IDENTIFIER_LEN, MAX_INDEX_COUNT, MAX_LIST_TABLES,
-    MAX_UNIQUE_CONSTRAINTS, MAX_VIEW_BODY_BYTES,
+    is_declarable_scalar_index_type, validate_identifier, validate_index_columns,
+    validate_relation_key, CascadedObject, CatalogError, ColumnDef, ColumnType, DropBehavior,
+    IndexDef, IndexKind, Result, Storage, TableSchema, INDEX_CATALOG_TABLE, MAX_COLUMN_COUNT,
+    MAX_IDENTIFIER_LEN, MAX_INDEX_COUNT, MAX_LIST_TABLES, MAX_UNIQUE_CONSTRAINTS,
+    MAX_VIEW_BODY_BYTES,
 };
 use crate::policy::PolicyContext;
 use crate::result_limits::MAX_RESULT_ROWS_HARD_CAP;
@@ -561,6 +561,17 @@ fn store_populated_in_txn(
 
 /// matview `name` のメタ（全文脈ぶん）を削除する。表が未作成なら何もしない。
 fn delete_all_meta_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Result<()> {
+    delete_all_meta_with(write_txn, name, false)
+}
+
+/// [`delete_all_meta_in_txn`] の本体。`interruptible` が真なら収集・削除の各ループで間引き付きの確認点
+/// （`matview_meta_scan`・`matview_meta_remove`）が文の期限・切断検出を確認する（Issue #3707。
+/// 全テナント分の文脈数に比例するため。共有 write txn の連鎖削除が使う）。
+fn delete_all_meta_with(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
+) -> Result<()> {
     let mut table = match write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
@@ -568,6 +579,10 @@ fn delete_all_meta_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Res
     };
     let mut keys: Vec<Vec<u8>> = Vec::new();
     for entry in table.range::<(&str, &[u8])>((name, &[][..])..)? {
+        if interruptible {
+            crate::interrupt::check_reason_at("matview_meta_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (key, _) = entry?;
         let (n, ctx) = key.value();
         if n != name {
@@ -579,6 +594,10 @@ fn delete_all_meta_in_txn(write_txn: &redb::WriteTransaction, name: &str) -> Res
         keys.push(ctx.to_vec());
     }
     for ctx in &keys {
+        if interruptible {
+            crate::interrupt::check_reason_at("matview_meta_remove")
+                .map_err(CatalogError::Interrupted)?;
+        }
         table.remove((name, ctx.as_slice()))?;
     }
     Ok(())
@@ -1453,6 +1472,8 @@ impl Storage {
             });
         }
         let mut cascaded: Vec<CascadedObject> = Vec::new();
+        // DDL 印の候補（Issue #3707）。連鎖削除分と対象の matview を、最後にまとめて記録する。
+        let mut notes: Vec<String> = Vec::new();
         match behavior {
             DropBehavior::Restrict => {
                 for &name in &existing {
@@ -1473,15 +1494,20 @@ impl Storage {
                     let first = existing.first().copied().unwrap_or_default();
                     return Err(CatalogError::DependentViewsExist(first.to_string()));
                 }
-                cascaded = super::apply_cascaded_objects_in_txn(&write_txn, closure.objects)?;
+                let (applied, cascade_notes) =
+                    super::apply_cascaded_objects_in_txn(&write_txn, closure.objects, false)?;
+                cascaded = applied;
+                notes.extend(cascade_notes);
             }
         }
         for &name in &existing {
             drop_materialized_view_in_txn(&write_txn, name)?;
-            // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
-            crate::storage::commit_log::note_ddl(&write_txn, name);
+            notes.push(name.to_string());
             bump_table_generation_in_txn(&write_txn, name)?;
         }
+        // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
+        // 書き込みをすべて終えた後に 1 回だけ記録する（Issue #3707。自動コミットは従来どおり中断しない）。
+        super::apply_ddl_records(&write_txn, &notes);
         let dropped = existing.len();
         crate::recovery::commit_boundary::commit(write_txn)
             .map_err(super::convert_storage_error)?;
@@ -1507,11 +1533,23 @@ pub(crate) struct DropMaterializedViewsReport {
 /// matview 1 件を同一 write txn 内で削除する: 定義・全文脈のメタ・行表・索引宣言を消す。
 /// 表単位の世代（`bump_table_generation_in_txn`）は呼び出し元が commit と同じ txn で進める。行表を残すと同名で作り直したときに旧データが復活し（Issue #179 の教訓）、索引
 /// 宣言を残すと同名の再作成が古い宣言を引き継ぐため、必ず同じ txn で消す。依存の判定と commit は
-/// 呼び出し元（[`Storage::drop_materialized_views`]・CASCADE の適用側
-/// `apply_cascaded_objects_in_txn`）が行う。定義が無ければ `ViewNotFound`。
+/// 呼び出し元（[`Storage::drop_materialized_views`]）が行う。定義が無ければ `ViewNotFound`。
+/// DDL 印・確認点は持たない（自動コミット用。連鎖削除の適用側は [`drop_materialized_view_with`]）。
 pub(crate) fn drop_materialized_view_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
+) -> Result<()> {
+    drop_materialized_view_with(write_txn, name, false)
+}
+
+/// [`drop_materialized_view_in_txn`] の本体。`interruptible` が真なら、全テナント分のメタの収集・削除、
+/// 索引宣言の走査、ACL・所有者の掃除で間引き付きの確認点が文の期限・切断検出を確認し、中断なら commit 前の
+/// `CatalogError::Interrupted` を返す（Issue #3707。共有 write txn の `DROP TABLE ... CASCADE` の連鎖削除が使う）。
+/// DDL 印（`note_ddl`）は本体では記録しない（呼び出し元が候補として集め、最後の確認の後に 1 回だけ記録する）。
+pub(crate) fn drop_materialized_view_with(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
 ) -> Result<()> {
     // 標準形の関数本体が参照する matview は削除できない（`2BP01`。Issue #2219）。
     super::reject_relation_with_function_dependents_in_txn(write_txn, name)?;
@@ -1522,12 +1560,16 @@ pub(crate) fn drop_materialized_view_in_txn(
         }
     }
     super::relation_revision::remove_relation_revision_in_txn(write_txn, name)?;
-    delete_all_meta_in_txn(write_txn, name)?;
+    delete_all_meta_with(write_txn, name, interruptible)?;
     delete_rows_table_in_txn(write_txn, name)?;
-    retain_index_defs_in_txn(write_txn, |def| def.table != name)?;
+    super::retain_index_defs_with(
+        write_txn,
+        |def| def.table != name,
+        interruptible.then_some(super::MATVIEW_DROP_RETAIN_SITES),
+    )?;
     // matview の権限（ACL。全テナント分。SQL-40・Issue #1961）。同名再作成へ旧付与を引き継がせない。
-    super::privilege::remove_relation_acl_in_txn(write_txn, name)?;
-    super::privilege::owner::remove_relation_owners_in_txn(write_txn, name)?;
+    super::privilege::remove_relation_acl_with(write_txn, name, interruptible)?;
+    super::privilege::owner::remove_relation_owners_with(write_txn, name, interruptible)?;
     Ok(())
 }
 

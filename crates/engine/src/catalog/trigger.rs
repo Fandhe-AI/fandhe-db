@@ -537,7 +537,7 @@ pub(crate) fn remove_triggers_for_table_in_txn(
 
 /// [`remove_triggers_for_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を
 /// 確認する（Issue #3552。改名の掃除用。`DROP` 系は偽で従来どおり中断しない）。
-fn remove_triggers_for_table_with(
+pub(crate) fn remove_triggers_for_table_with(
     write_txn: &redb::WriteTransaction,
     table_key: &str,
     interruptible: bool,
@@ -616,10 +616,16 @@ pub(crate) fn triggers_referencing_function_in_txn<R: ReadSource>(
 /// `scope` の関数のうちキーが `prefix`（`#<id>.`）で始まるものを実行するトリガをすべて削除する
 /// （`DROP SCHEMA ... CASCADE` が配下の関数を消す直前に呼ぶ。`public` 表のトリガが消えた関数を参照する
 /// 孤児を作らない）。
-pub(crate) fn remove_triggers_with_function_prefix_in_txn(
+///
+/// `interruptible` が真なら、全テナント分のトリガ表の走査と
+/// 削除で間引き付きの確認点（`schema_trigger_scan`・`schema_trigger_remove`）が文の期限・切断検出を確認し、
+/// 中断なら commit 前の `CatalogError::Interrupted` を返す（Issue #3707。共有 write txn の
+/// `DROP SCHEMA ... CASCADE` が使う）。偽は従来どおり中断しない。
+pub(crate) fn remove_triggers_with_function_prefix_with(
     write_txn: &redb::WriteTransaction,
     scope: &str,
     prefix: &str,
+    interruptible: bool,
 ) -> Result<()> {
     loop {
         let mut targets: Vec<(String, String)> = Vec::new();
@@ -630,6 +636,10 @@ pub(crate) fn remove_triggers_with_function_prefix_in_txn(
                 Err(e) => return Err(e.into()),
             };
             for entry in table.iter()? {
+                if interruptible {
+                    crate::interrupt::check_reason_at("schema_trigger_scan")
+                        .map_err(crate::catalog::CatalogError::Interrupted)?;
+                }
                 let (k, v) = entry?;
                 let (t, s, name) = k.value();
                 if s != scope {
@@ -651,6 +661,10 @@ pub(crate) fn remove_triggers_with_function_prefix_in_txn(
         }
         let mut table = write_txn.open_table_logged(TRIGGERS_TABLE)?;
         for (t, name) in &targets {
+            if interruptible {
+                crate::interrupt::check_reason_at("schema_trigger_remove")
+                    .map_err(crate::catalog::CatalogError::Interrupted)?;
+            }
             table.remove((t.as_str(), scope, name.as_str()))?;
         }
     }

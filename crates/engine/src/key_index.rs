@@ -557,20 +557,10 @@ pub(crate) fn clear_tenant_in_txn(
     Ok(delta)
 }
 
-/// [`crate::catalog::Storage::drop_table`] が同一 write txn から呼ぶ。対象
-/// テーブルが維持する索引（順引き・逆引き・登録簿エントリ）をすべて削除する
-/// （`catalog.rs::delete_indexes_for_table_in_txn` と同じ「テーブルのライフ
-/// サイクルに追随して掃除する」設計判断。残置すると同名テーブルの再作成後に
-/// 旧テナント・旧スキーマ由来のキーが混入し、fail-open な誤判定を招く）。
-pub(crate) fn drop_indexes_for_table_in_txn(
-    write_txn: &redb::WriteTransaction,
-    table: &str,
-) -> Result<(), CatalogError> {
-    drop_indexes_for_table_with(write_txn, table, false)
-}
-
-/// [`drop_indexes_for_table_in_txn`] の本体。`interruptible` が真なら全テナント分の登録簿エントリの
-/// 走査・削除で文の期限・切断検出を確認する（Issue #3552。`RENAME TO` が使う。`DROP TABLE` は偽）。
+/// 対象テーブルが維持する索引（順引き・逆引き・登録簿エントリ）をすべて削除する（`DROP TABLE` が同一 write txn から呼ぶ。
+/// 残置すると同名テーブルの再作成後に旧キーが混入し fail-open になる）。`interruptible` が真なら全テナント分の登録簿
+/// エントリの走査・削除で文の期限・切断検出を確認する（Issue #3552・#3707。共有 write txn の `RENAME TO`・`DROP TABLE` が使う。
+/// 自動コミットの `DROP TABLE` は偽）。
 pub(crate) fn drop_indexes_for_table_with(
     write_txn: &redb::WriteTransaction,
     table: &str,

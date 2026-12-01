@@ -112,13 +112,14 @@ fn max_existing_rowid(
 
 /// `table` の全テナント分の採番状態を削除する（`DROP TABLE` と同一 txn。同名再作成が古い
 /// 状態を引き継ぐ fail-open を防ぐ）。状態表が未作成なら何もしない（表を作らない）。
+#[cfg(test)]
 pub(crate) fn delete_table_in_txn(write_txn: &redb::WriteTransaction, table: &str) -> Result<()> {
     delete_table_with(write_txn, table, false)
 }
 
 /// [`delete_table_in_txn`] の本体。`interruptible` が真ならバッチ・行ごとに文の期限・切断検出を確認する
 /// （Issue #3552。改名の掃除用。`DROP TABLE` など復旧・再生を含む呼び出し元は偽で従来どおり中断しない）。
-fn delete_table_with(
+pub(crate) fn delete_table_with(
     write_txn: &redb::WriteTransaction,
     table: &str,
     interruptible: bool,

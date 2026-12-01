@@ -217,13 +217,25 @@ pub(crate) fn enumerate_drop_dependents_in_txn(
     write_txn: &redb::WriteTransaction,
     targets: &[DropTarget],
 ) -> Result<DependencyClosure> {
+    enumerate_drop_dependents_with(write_txn, targets, false)
+}
+
+/// [`enumerate_drop_dependents_in_txn`] の本体。`interruptible` が真なら、ビューの読み込み（`drop_closure_load`）と
+/// 走査の各ノード（`drop_closure_walk`。ノードごとにカタログ全体を走査するため）で文の期限・切断検出を確認し、
+/// 中断なら `CatalogError::Interrupted` を返す（Issue #3707。共有 write txn の `DROP TABLE ... CASCADE`・
+/// `DROP SCHEMA ... CASCADE` が使う。他の入口は偽で従来どおり中断しない）。
+pub(crate) fn enumerate_drop_dependents_with(
+    write_txn: &redb::WriteTransaction,
+    targets: &[DropTarget],
+    interruptible: bool,
+) -> Result<DependencyClosure> {
     let roots: BTreeSet<DropTarget> = targets.iter().cloned().collect();
     for root in &roots {
         require_root_exists(write_txn, root)?;
     }
     let mut walker = Walker {
         write_txn,
-        views: load_views(write_txn)?,
+        views: load_views(write_txn, interruptible)?,
         root_tables: roots
             .iter()
             .filter_map(|t| match t {
@@ -256,6 +268,10 @@ pub(crate) fn enumerate_drop_dependents_in_txn(
     // `on_stack` 検査を通らないため、根を経由する循環（v1→v2→v1）はこの辺集合で最後に検出する。
     let mut hard_view_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for root in roots {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_closure_walk")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let node = DependencyNode::Target(root);
         let children = walker.children(&node)?;
         let mut stack = vec![Frame {
@@ -309,6 +325,10 @@ pub(crate) fn enumerate_drop_dependents_in_txn(
                 }
                 visited.insert(child.obj.clone());
                 on_stack.insert(child.obj);
+                if interruptible {
+                    crate::interrupt::check_reason_at("drop_closure_walk")
+                        .map_err(CatalogError::Interrupted)?;
+                }
                 let grandchildren = walker.children(&child_node)?;
                 stack.push(Frame {
                     node: child_node,
@@ -434,13 +454,20 @@ fn require_root_exists(write_txn: &redb::WriteTransaction, root: &DropTarget) ->
 
 /// 全ビュー定義を名前順に 1 回だけ読む（以降の走査で表ハンドルを保持しないため。
 /// 件数は [`MAX_VIEWS`] で頭打ちにし、超過は `Err`）。
-fn load_views(write_txn: &redb::WriteTransaction) -> Result<Vec<(String, ViewDef)>> {
+fn load_views(
+    write_txn: &redb::WriteTransaction,
+    interruptible: bool,
+) -> Result<Vec<(String, ViewDef)>> {
     // VIEWS_TABLE 欠落は「ビュー無し」（既存 DROP 経路と同じ扱い。空テーブルを作らない）。
     let Some(table) = open_existing(write_txn, VIEWS_TABLE)? else {
         return Ok(Vec::new());
     };
     let mut views = Vec::new();
     for entry in table.iter()? {
+        if interruptible {
+            crate::interrupt::check_reason_at("drop_closure_load")
+                .map_err(CatalogError::Interrupted)?;
+        }
         let (key, value) = entry?;
         if views.len() >= MAX_VIEWS {
             return Err(CatalogError::ViewLimitExceeded(

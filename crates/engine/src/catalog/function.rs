@@ -1058,10 +1058,23 @@ pub(crate) fn functions_in_schema_exist_in_txn<R: ReadSource>(
 
 /// SCHEMA 接頭辞配下の `scope` の関数をすべて削除する（`DROP SCHEMA ... CASCADE` 用。削除は単一の
 /// [`remove_function_in_txn`] を経由する）。件数は [`MAX_FUNCTIONS`] で打ち切り、超えたら `CorruptSchema`。
+#[cfg(test)]
 pub(crate) fn remove_functions_with_prefix_in_txn(
     write_txn: &redb::WriteTransaction,
     scope: &str,
     prefix: &str,
+) -> Result<()> {
+    remove_functions_with_prefix_with(write_txn, scope, prefix, false)
+}
+
+/// [`remove_functions_with_prefix_in_txn`] の本体。`interruptible` が真なら、範囲の走査と関数ごとの削除で
+/// 間引き付きの確認点（`schema_function_scan`・`schema_function_remove`）が文の期限・切断検出を確認し、中断なら
+/// commit 前の `CatalogError::Interrupted` を返す（Issue #3707。共有 write txn の `DROP SCHEMA ... CASCADE` が使う）。
+pub(crate) fn remove_functions_with_prefix_with(
+    write_txn: &redb::WriteTransaction,
+    scope: &str,
+    prefix: &str,
+    interruptible: bool,
 ) -> Result<()> {
     let mut targets: Vec<(String, String)> = Vec::new();
     {
@@ -1071,6 +1084,10 @@ pub(crate) fn remove_functions_with_prefix_in_txn(
             Err(e) => return Err(e.into()),
         };
         for entry in table.range((scope, prefix, "")..)? {
+            if interruptible {
+                crate::interrupt::check_reason_at("schema_function_scan")
+                    .map_err(CatalogError::Interrupted)?;
+            }
             let (k, _) = entry?;
             let (s, key, sig) = k.value();
             if s != scope || !key.starts_with(prefix) {
@@ -1083,6 +1100,10 @@ pub(crate) fn remove_functions_with_prefix_in_txn(
         }
     }
     for (key, sig) in targets {
+        if interruptible {
+            crate::interrupt::check_reason_at("schema_function_remove")
+                .map_err(CatalogError::Interrupted)?;
+        }
         remove_function_in_txn(write_txn, scope, &key, &sig)?;
     }
     Ok(())
