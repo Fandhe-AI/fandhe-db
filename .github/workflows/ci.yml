@@ -446,6 +446,109 @@ jobs:
           fi
 
   # --------------------------------------------------
+  # test-bundles（rust-ci の cargo test から外す束ね先の結合テスト）
+  # --------------------------------------------------
+  # rust-ci（reusable workflow）の test ジョブは共有側で `cargo test --workspace --all-features` に固定されており、
+  # PR の CI の最長だった（ビルド約 12〜15 分 + 実行約 9 分）。engine・wire-server の束ね先
+  # （`crates/<crate>/tests/<束ね先>/main.rs`）の結合テストは、ビルド・実行とも重いため、本ジョブで
+  # rust-ci と並列に流す（`make test-bundles SHARD=<shard>`。振り分けと fail-closed の検査は scripts/test_bundles.sh 冒頭）。
+  # 条件と手順は .claude/rules/github-actions.md「rust-ci の cargo test から外す結合テスト（束ね先）」:
+  # `--workspace --all-features` のまま `--test <名前>` で名指しし（`-p` を使わない）、`test = false` で外した target の
+  # clippy を clippy の shard で補う。必須チェックの名前 `test-bundles` は下の集約ジョブが持ち、shard のジョブ名
+  # （`test-bundles (engine)` など）は必須にしない。どの PR でも必ず流す（`if:` を付けない）。
+  #
+  # cargo キャッシュ: `change-log-oracle-shard` と同じく、rust-ci が main の push で保存したキャッシュを restore だけする
+  # （test の shard は test のキー、clippy の shard は clippy のキー。保存しない）。キーの形式は共有側
+  # （Fandhe-AI/actions の rust-base-ci.yml の Restore cargo cache）を写したもので、形式が変わると cache miss で
+  # cold ビルドになるだけで検査は変わらない（miss は警告で知らせる。.claude/rules/github-actions.md「キャッシュ方針」）。
+  test-bundles-shard:
+    name: test-bundles (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      # 1 つが落ちても、ほかの結果を最後まで出す（集約ジョブが全部の結果で判定する）
+      fail-fast: false
+      matrix:
+        include:
+          - shard: engine
+            cache-kind: test
+          - shard: wire-server
+            cache-kind: test
+          - shard: clippy
+            cache-kind: clippy
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+      # 共有側の「rustc の版を取得（cache key 用）」と同じ規則で key 用の文字列を作り（例: 1.100.0-0ef1bc386059）、
+      # 共有側の key の Cargo.lock のハッシュより前の部分（例: fandhe-db-Linux-test-v5-1.100.0-0ef1bc386059-）を出す
+      - name: Get rustc version (cache key)
+        id: rustc
+        env:
+          CACHE_KIND: ${{ matrix.cache-kind }}
+        run: |
+          set -euo pipefail
+          info="$(rustc -vV)"
+          printf '%s\n' "${info}"
+          release="$(printf '%s\n' "${info}" | awk '/^release:/{print $2}')"
+          commit="$(printf '%s\n' "${info}" | awk '/^commit-hash:/{print substr($2,1,12)}')"
+          hash="${release:-unknown}-${commit:-unknown}"
+          if ! printf '%s' "${hash}" | grep -qE '^[A-Za-z0-9._-]+$'; then
+            hash=unknown
+          fi
+          echo "key-prefix=fandhe-db-${RUNNER_OS}-${CACHE_KIND}-v5-${hash}-" >> "${GITHUB_OUTPUT}"
+      # restore のみ（actions/cache/save は置かない）。prefix は ci.yml の rust-ci の cache-key-prefix と同じ値
+      - name: Restore cargo cache (rust-ci ${{ matrix.cache-kind }}, restore only)
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.rustc.outputs.key-prefix }}${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ steps.rustc.outputs.key-prefix }}
+      # miss は失敗にしない（cold ビルドになるだけ）。共有側のキー形式の変更に気づけるよう警告を出す
+      - name: Report cargo cache miss
+        if: steps.cargo-cache.outputs.cache-matched-key == ''
+        env:
+          KEY_PREFIX: ${{ steps.rustc.outputs.key-prefix }}
+          CACHE_KIND: ${{ matrix.cache-kind }}
+        run: |
+          echo "::warning::cargo cache miss (rust-ci ${CACHE_KIND} key ${KEY_PREFIX}*)." \
+            "The key format of Fandhe-AI/actions rust-base-ci.yml may have changed; building from scratch."
+      - name: Run test-bundles shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: make test-bundles SHARD="${SHARD}"
+
+  # test-bundles（集約。必須チェック）: 3 つの shard がすべて success のときだけ成功する。
+  # `if: always()` で、shard が失敗・cancel・skip されても必ず動いて失敗を報告する（skipped にして
+  # 必須チェックを満たしたことにしない）。matrix の needs の result は、全 shard が success のときだけ success
+  test-bundles:
+    needs: test-bundles-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check test-bundles shards
+        env:
+          RESULT: ${{ needs.test-bundles-shard.result }}
+        run: |
+          echo "test-bundles-shard: ${RESULT}"
+          if [ "${RESULT}" != "success" ]; then
+            echo "::error::test-bundles shards did not all succeed (${RESULT})"
+            exit 1
+          fi
+
+  # --------------------------------------------------
   # core-api-check（コア API シグネチャ差分検知。TASK-125・対象ビヘイビア CORE-1）
   # --------------------------------------------------
   # プロトコル層（wire-server 等）の追加・変更がコア API（VectorCore/SearchProvider）の
