@@ -148,6 +148,25 @@ class NormalizeTest(unittest.TestCase):
             with self.assertRaises(pc.ProtocolError):
                 pc.parse_data_row(payload)
 
+    def test_trailing_bytes_are_rejected(self):
+        row = struct.pack("!H", 1) + struct.pack("!i", 1) + b"x" + b"\0"
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_data_row(row)
+        field = b"id\x00" + struct.pack("!IHIhih", 0, 0, 23, 4, -1, 0)
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_row_description(struct.pack("!H", 1) + field + b"\0")
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_param_description(struct.pack("!H", 1) + struct.pack("!I", 23) + b"\0")
+
+    def test_invalid_utf8_is_rejected_and_replacement_char_is_kept(self):
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_data_row(struct.pack("!H", 1) + struct.pack("!i", 1) + b"\xff")
+        ok = pc.parse_data_row(struct.pack("!H", 1) + struct.pack("!i", 3) + "\ufffd".encode())
+        self.assertEqual(ok, ["\ufffd"])
+        field = b"\xff\x00" + struct.pack("!IHIhih", 0, 0, 23, 4, -1, 0)
+        with self.assertRaises(pc.ProtocolError):
+            pc.parse_row_description(struct.pack("!H", 1) + field)
+
     def test_truncated_data_row_is_rejected(self):
         payload = struct.pack("!H", 1) + struct.pack("!i", 50) + b"x"
         with self.assertRaises(pc.ProtocolError):

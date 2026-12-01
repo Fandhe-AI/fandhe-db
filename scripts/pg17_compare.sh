@@ -111,6 +111,25 @@ pg_admin() {
     docker exec "${CONTAINER}" psql -U postgres -v ON_ERROR_STOP=1 -qAt -c "$1" >/dev/null
 }
 
+# 失敗したケースの調査材料を残す。wire-server ログの末尾を標準エラーへ出し、PG17_KEEP_OUT 指定時は
+# 途中までの記録とサーバーログをコピーする。パスワードは環境変数経由でのみ渡しログ・記録に出ないため、そのまま扱える
+keep_failure() {
+    local name="$1"
+    local log="${WORKDIR}/server-${name}.log"
+    if [ -s "${log}" ]; then
+        echo "--- wire-server log (tail) for ${name}" >&2
+        tail -n 40 "${log}" >&2 || true
+    fi
+    if [ -n "${PG17_KEEP_OUT:-}" ]; then
+        mkdir -p "${PG17_KEEP_OUT}" || return 0
+        local f
+        for f in "${WORKDIR}/${name}.pg.txt" "${WORKDIR}/${name}.fd.txt" "${log}"; do
+            [ -e "${f}" ] && cp "${f}" "${PG17_KEEP_OUT}/$(basename "${f}").failed" 2>/dev/null
+        done
+    fi
+    return 0
+}
+
 # 1 件を PG・wire-server の順に流して diff する。戻り値 0 一致、1 差あり、2 実行失敗
 run_case() {
     local scn="$1" name="$2"
@@ -118,7 +137,8 @@ run_case() {
     local dbname="cmp_${name//[^a-z0-9_]/_}_${RANDOM}"
     pg_admin "CREATE DATABASE ${dbname} TEMPLATE template0" || return 2
     PW_PG="${PW_PG}" python3 -I "${DRIVER}" --port "${PG_PORT}" --user postgres --dbname "${dbname}" \
-        --scenario "${scn}" --target pg --password-env PW_PG >"${out_pg}" || return 2
+        --scenario "${scn}" --target pg --password-env PW_PG >"${out_pg}" \
+        || { keep_failure "${name}"; return 2; }
 
     local dbdir="${WORKDIR}/db-${name}" log="${WORKDIR}/server-${name}.log"
     mkdir -p "${dbdir}" || return 2
@@ -142,7 +162,7 @@ run_case() {
     kill "${server_pid}" 2>/dev/null || true
     wait "${server_pid}" 2>/dev/null || true
     server_pid=""
-    [ "${rc}" -eq 0 ] || return 2
+    [ "${rc}" -eq 0 ] || { keep_failure "${name}"; return 2; }
 
     if [ -n "${PG17_KEEP_OUT:-}" ]; then
         # run_case は '|| rc=$?' の左辺で呼ばれ errexit が効かないため、失敗を明示的に 2 へ伝播する

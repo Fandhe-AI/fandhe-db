@@ -104,6 +104,14 @@ def error_sqlstate(payload):
     return "?????"
 
 
+def decode_strict(raw, what):
+    """UTF-8 として厳密に復号する。不正なバイト列は U+FFFD と同じ記録になり差を隠すため ProtocolError。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProtocolError("invalid UTF-8 in %s" % what)
+
+
 def parse_row_description(payload):
     """RowDescription を `列名:型OID` の列へ。長さは検証する。"""
     if len(payload) < 2:
@@ -115,10 +123,12 @@ def parse_row_description(payload):
         end = payload.find(b"\0", off)
         if end < 0 or end + 19 > len(payload):
             raise ProtocolError("bad RowDescription")
-        name = payload[off:end].decode(errors="replace")
+        name = decode_strict(payload[off:end], "RowDescription")
         (type_oid,) = struct.unpack("!I", payload[end + 7 : end + 11])
         out.append("%s:%d" % (name, type_oid))
         off = end + 19
+    if off != len(payload):
+        raise ProtocolError("trailing bytes in RowDescription")
     return out
 
 
@@ -142,8 +152,10 @@ def parse_data_row(payload):
             raise ProtocolError("bad DataRow length %d" % ln)
         if off + ln > len(payload):
             raise ProtocolError("bad DataRow length")
-        row.append(payload[off : off + ln].decode(errors="replace"))
+        row.append(decode_strict(payload[off : off + ln], "DataRow"))
         off += ln
+    if off != len(payload):
+        raise ProtocolError("trailing bytes in DataRow")
     return row
 
 
@@ -152,8 +164,8 @@ def parse_param_description(payload):
     if len(payload) < 2:
         raise ProtocolError("short ParameterDescription")
     (n,) = struct.unpack("!H", payload[:2])
-    if len(payload) < 2 + 4 * n:
-        raise ProtocolError("bad ParameterDescription")
+    if len(payload) != 2 + 4 * n:
+        raise ProtocolError("bad ParameterDescription length")
     return [str(struct.unpack("!I", payload[2 + 4 * i : 6 + 4 * i])[0]) for i in range(n)]
 
 
