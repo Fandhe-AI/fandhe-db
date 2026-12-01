@@ -108,6 +108,9 @@ cat <<'EOF'
   change-log-oracle-shard
       変更ログのオラクル試験の分割実行（SHARD=1|2。CI 用）
       $ scripts/change_log_oracle.sh --shard <1|2> [--list]
+  test-bundles
+      束ね先の結合テストの分割実行（SHARD=engine|wire-server|clippy。CI 用）
+      $ scripts/test_bundles.sh <engine|wire-server|clippy|all> [--list]
   crash-test-gin-index
       GIN 相当索引の crash 耐性回帰テスト
       $ scripts/crash_test_gin_index.sh
