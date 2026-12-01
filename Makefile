@@ -81,14 +81,19 @@ fmt: ## cargo fmt --all で整形する
 fmt-check: ## cargo fmt --check（整形差分の検出）
 	cargo fmt --all --check
 
-# cargo clippy -D warnings（lint ゲート）
+# cargo clippy -D warnings（lint ゲート）。束ね先の結合テスト（[[test]] の test = false）は --all-targets から外れるため、
+# 2 行目（scripts/test_bundles.sh clippy）で名指しして検査する（CI は rust-ci の clippy と test-bundles (clippy)）
 .PHONY: lint
-lint: ## cargo clippy -D warnings
+lint: ## cargo clippy -D warnings（束ね先の結合テストを含む）
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	scripts/test_bundles.sh clippy
 
+# cargo test（workspace 全体）。束ね先の結合テスト（[[test]] の test = false）は既定の選択から外れるため、
+# 2 行目（scripts/test_bundles.sh all）で名指しして流す（CI は rust-ci の test と test-bundles (engine)・(wire-server)）
 .PHONY: test
-test: ## cargo test（workspace 全体）
+test: ## cargo test（workspace 全体。束ね先の結合テストを含む）
 	cargo test --workspace --all-features
+	scripts/test_bundles.sh all
 
 # 既定ビルド（feature fault-injection 無効）専用の回帰テストを実行する（Issue #710・#715・#1926。make test は --all-features のため対象外のテストをピンポイント実行）
 .PHONY: test-default-build
@@ -174,6 +179,13 @@ change-log-oracle: ## 変更ログのオラクル試験（結合テストを強�
 .PHONY: change-log-oracle-shard
 change-log-oracle-shard: ## 変更ログのオラクル試験の分割実行（SHARD=1|2。CI 用）
 	scripts/change_log_oracle.sh --shard "$(SHARD)"
+
+# engine・wire-server の束ね先（tests/<束ね先>/main.rs）の結合テストを rust-ci の cargo test とは別に流す
+# （SHARD=engine|wire-server|clippy。ci.yml の test-bundles-shard ジョブが呼ぶ。scripts/test_bundles.sh を実行）。
+# 振り分けと fail-closed の検査はスクリプト冒頭。`ci` には含めない（test・lint が 2 行目で束ね先を含めて全体を流す）
+.PHONY: test-bundles
+test-bundles: ## 束ね先の結合テストの分割実行（SHARD=engine|wire-server|clippy。CI 用）
+	scripts/test_bundles.sh "$(SHARD)"
 
 # GIN 相当索引の crash 耐性回帰テスト（Issue #2209・INDEX-8 ポインタ。scripts/crash_test_gin_index.sh を実行）
 .PHONY: crash-test-gin-index

@@ -9,7 +9,7 @@
 # Makefile の tmp-leak-check ターゲット・CI の tmp-leak-check ジョブから呼ばれる。
 #
 # 使い方: scripts/check_tmp_leak.sh        # 代表テストのサブセット
-#         FULL=1 scripts/check_tmp_leak.sh # cargo test --workspace --all-features 全体
+#         FULL=1 scripts/check_tmp_leak.sh # cargo test --workspace --all-features 全体（束ね先の結合テストを含む）
 
 set -euo pipefail
 
@@ -48,8 +48,19 @@ ENGINE_TEST_ARGS=(--test "${ENGINE_TEST_BIN}")
 # 既定モードでは計測で実行するテストバイナリ（上記一覧と lib のユニットテスト）だけを
 # ビルドし、実行しない数百本の結合テストまでビルドしない。下の計測実行と同じ
 # パッケージ・feature 指定のため、計測時に再ビルド（＝ TMPDIR への一時ファイル）は起きない。
+# FULL=1 の束ね先（[[test]] の test = false で既定の選択から外した結合テスト）。名前は scripts/test_bundles.sh が
+# cargo metadata から作る（make test と同じ範囲にする）
+BUNDLE_TEST_ARGS=()
+if [ "${FULL:-0}" = "1" ]; then
+  bundles="$("$(dirname "${BASH_SOURCE[0]}")/test_bundles.sh" all --list)"
+  while IFS= read -r name; do
+    BUNDLE_TEST_ARGS+=(--test "${name}")
+  done <<<"${bundles}"
+fi
+
 if [ "${FULL:-0}" = "1" ]; then
   cargo test --workspace --all-features --no-run
+  cargo test --workspace --all-features "${BUNDLE_TEST_ARGS[@]}" --no-run
 else
   cargo test -p fandhe-db-wire-server --lib "${WIRE_TEST_ARGS[@]}" --no-run
   cargo test -p fandhe-db-engine --lib "${ENGINE_TEST_ARGS[@]}" --no-run
@@ -60,6 +71,7 @@ trap 'rm -rf "${LEAK_DIR}"' EXIT
 
 if [ "${FULL:-0}" = "1" ]; then
   TMPDIR="${LEAK_DIR}" cargo test --workspace --all-features
+  TMPDIR="${LEAK_DIR}" cargo test --workspace --all-features "${BUNDLE_TEST_ARGS[@]}"
 else
   TMPDIR="${LEAK_DIR}" cargo test -p fandhe-db-wire-server "${WIRE_TEST_ARGS[@]}"
   TMPDIR="${LEAK_DIR}" cargo test -p fandhe-db-wire-server --lib "${WIRE_LIB_FILTER}"
