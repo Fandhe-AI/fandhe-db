@@ -36,7 +36,7 @@ INSERT INTO <表> (<列>[, ...]) <query> [RETURNING ...] [USING OPERATION_ID '<i
 ### 3. 内側 SELECT の検証
 
 - 検証は SELECT 経路と同じ `validate_sql_tokens_with_subquery_ctx_limits`（一時カタログ・ビューの解決込み）
-- 受理する文種は読み取りのみ。`EXPLAIN`・`SET`・`SHOW`・`CREATE FUNCTION` は `42601`、`USING PLAN`（LLM I/O を起こす）は `0A000`
+- 受理する文種は読み取りのみ。`EXPLAIN`・`SET`・`SHOW`・`CREATE FUNCTION` は `42601`、`USING PLAN`（LLM I/O を起こす）は `0A000`。DDL を積んだ明示 Tx でも同じ固定文言で拒否し、DDL を積んでいない Tx と SQLSTATE・文言が一致する意図的な拒否（Issue #3695・#3743）
 - 挿入先がビューなら `0A000`、表でもビューでもなければ既存の書き込み文と同じ `42P01`／`42809`
 - 一時表が関与する文は `is_routable` が偽のため、既存の `0A000` 経路に落ちる
 - 拡張クエリで `$n` を含む形は Parse 段で `0A000`

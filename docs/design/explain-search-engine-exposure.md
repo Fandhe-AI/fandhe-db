@@ -631,7 +631,7 @@ INSERT は #2051 が担当する。`EXPLAIN ... PARTITIONED` は従来の出力�
   省略は真（`ANALYZE` 時）。`TIMING` の真は `ANALYZE` を要する（`22023`）。`ANALYZE` なしの `SUMMARY` の真は `0A000`。
 - **対象**: 本 DB が `EXPLAIN` できる SELECT（単一表の検索・集計・広域取得、JOIN、集合演算、CTE〔再帰・具体化を含む〕、
   派生表、WHERE の部分クエリ）。DML の ANALYZE は次節（#2055）。`USING PLAN` を伴う
-  検索（LLM・embedder の I/O を伴う）、一時表を参照する文、`VERBOSE`・`FORMAT JSON` との併用、`$n` を含む文
+  検索（LLM・embedder の I/O を伴うため、構文段で固定文言の SQLSTATE `0A000` の意図的な拒否。DDL を積んだ明示 Tx でも同じ）、一時表を参照する文、`VERBOSE`・`FORMAT JSON` との併用、`$n` を含む文
   （拡張クエリの Parse は `42601`）は fail-closed で拒否する。セッション無しの入口は従来どおり `42601`。
 - **出力の語彙（安定契約）**: 根の段の属性行の末尾（最初の子の段の直前）に `actual_rows: <n>`（RLS 適用後の可視行・
   LIMIT／OFFSET 適用後）、`actual_loops: 1`、`TIMING` が真なら `actual_total_time_ms: <x.xxx>`。計画の最後に `SUMMARY`

@@ -2936,6 +2936,35 @@ fn allocated_table(lookup: &impl crate::sql::allowlist::TableLookup, name: &str)
     crate::sql::allowlist::TableLookup::table_is_allocated(lookup, name).unwrap_or(false)
 }
 
+/// `USING PLAN` の `SELECT` が計画開始時・I/O 完了後に読む対象表の世代（Issue #3743）。確定済みスナップショットと
+/// DDL を積んだ Tx の write txn で読み取り源だけが違い、エラー分類は共有する。
+fn using_plan_generation_in(
+    read_txn: &impl crate::storage::read_source::ReadSource,
+    table: &str,
+) -> Result<u64, crate::sql::allowlist::SqlSurfaceError> {
+    crate::catalog::table_generation_in_txn(read_txn, table).map_err(|e| {
+        crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: format!("failed to read table generation: {e}"),
+        }
+    })
+}
+
+/// 計画開始時と I/O 完了後の世代が違えば stale な計画として固定文言の `Internal` で拒否する（fail-closed。
+/// 他テナント・他クエリの書き込み有無を漏らさない）。
+fn check_using_plan_generation(
+    planning: u64,
+    current: u64,
+) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+    if current != planning {
+        return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+            detail: "table generation changed during USING PLAN query \
+                     expansion; rejecting stale plan"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// `read_txn`（確定済みスナップショットまたは明示トランザクションの書き込み
 /// トランザクション。[`crate::storage::read_source::ReadSource`]）から `table_name` の
 /// スキーマを取得する（[`EngineCore::read_txn_with_schema`] とエラー分類を共有する
@@ -13046,6 +13075,10 @@ impl EngineCore {
             TxnReadSource::Writer(w) => w,
         };
         match stmt {
+            // Issue #3743（V5）: DDL を積んだ Tx の `USING PLAN` の `SELECT` は、表スキーマ・世代の照合も write txn から読む。
+            Statement::Select(ref v) if v.using_plan().is_some() && txn.has_ddl() => {
+                self.execute_validated_with_dict_catalog(ctx, session, stmt, Some(write_txn), true)
+            }
             Statement::Select(ref v) if v.using_plan().is_some() => {
                 self.execute_validated_with_dict(ctx, session, stmt, Some(write_txn))
             }
@@ -15099,6 +15132,20 @@ impl EngineCore {
         stmt: crate::sql::allowlist::Statement,
         dict_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        self.execute_validated_with_dict_catalog(ctx, session, stmt, dict_txn, false)
+    }
+
+    /// [`Self::execute_validated_with_dict`] の実体。`catalog_in_writer` が真のとき（DDL を積んだ Tx の
+    /// `USING PLAN` の `SELECT`。Issue #3743・V5）、`dict_txn` の write txn から表スキーマ・世代も読む
+    /// （同じ Tx で作った表・足した列を見る）。偽は従来どおり確定済みスナップショットから読む。
+    fn execute_validated_with_dict_catalog(
+        &self,
+        ctx: &PolicyContext,
+        session: &mut crate::sql::mode::SessionState,
+        stmt: crate::sql::allowlist::Statement,
+        dict_txn: Option<&redb::WriteTransaction>,
+        catalog_in_writer: bool,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // Issue #2185: 検証済み文の直接実行（`execute_sql` 等）でも `jsonb_path_*` の束縛が
         // 起動時の評価上限を使えるようにする（`execute_parsed_in_session` 等と同じ RAII）。
         let _jsonpath_limits_scope =
@@ -15432,6 +15479,7 @@ impl EngineCore {
                         validated.search_mode(),
                         validated.limit(),
                         dict_txn,
+                        if catalog_in_writer { dict_txn } else { None },
                         |schema, udfs| {
                             crate::sql::using_plan::pre_check_bindable(&validated, schema, udfs)
                                 .map(|_| ())
@@ -16659,6 +16707,8 @@ impl EngineCore {
         mode_literal: Option<&str>,
         limit: u32,
         dict_txn: Option<&redb::WriteTransaction>,
+        // Issue #3743（V5）: `Some` のとき表スキーマ・世代の照合を前後とも write txn から読む（DDL を積んだ Tx）。
+        catalog_txn: Option<&redb::WriteTransaction>,
         pre_check: Pre,
         bind: Bind,
     ) -> Result<crate::sql::exec::QueryResult, crate::sql::allowlist::SqlSurfaceError>
@@ -16685,14 +16735,17 @@ impl EngineCore {
         // ここで記録する（対象テーブル限定化の理由は
         // [`Self::plan_using_plan_expansion`] 呼び出し元の既存ドキュメント
         // 〔`docs/design/table-generation-rejection-granularity.md`〕参照）。
-        let (pre_check_schema, planning_generation) = {
-            let (pre_check_txn, schema) = self.read_txn_with_schema(table)?;
-            let generation = crate::catalog::table_generation_in_txn(&pre_check_txn, table)
-                .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
-                    detail: format!("failed to read table generation: {e}"),
-                })?;
-            drop(pre_check_txn);
-            (schema, generation)
+        let (pre_check_schema, planning_generation) = match catalog_txn {
+            Some(w) => {
+                let schema = table_schema_in(w, table)?;
+                (schema, using_plan_generation_in(w, table)?)
+            }
+            None => {
+                let (pre_check_txn, schema) = self.read_txn_with_schema(table)?;
+                let generation = using_plan_generation_in(&pre_check_txn, table)?;
+                drop(pre_check_txn);
+                (schema, generation)
+            }
         };
 
         // 呼び出し元提供のスキーマ依存事前束縛検証（`USING MODE` リテラル・
@@ -16724,21 +16777,28 @@ impl EngineCore {
 
         let planned =
             self.plan_using_plan_expansion(ctx, session, table, query_mode, question, dict_txn)?;
-        let (read_txn, schema) = self.read_txn_with_schema(table)?;
-
-        // I/O 完了後の世代照合（対象テーブル限定化の理由は上記・
-        // [`Self::plan_using_plan_expansion`] 呼び出し元の既存ドキュメント参照）。
-        let current_generation = crate::catalog::table_generation_in_txn(&read_txn, table)
-            .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: format!("failed to read table generation: {e}"),
-            })?;
-        if current_generation != planning_generation {
-            return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
-                detail: "table generation changed during USING PLAN query \
-                         expansion; rejecting stale plan"
-                    .to_string(),
-            });
-        }
+        // 事後も事前と同じ読み取り源から読む（DDL を積んだ Tx は write txn。保持している writer が世代を
+        // 進めうるのは自分だけで、`planning_generation` と一致する）。
+        let (read_txn, schema) = match catalog_txn {
+            Some(w) => {
+                let schema = table_schema_in(w, table)?;
+                check_using_plan_generation(
+                    planning_generation,
+                    using_plan_generation_in(w, table)?,
+                )?;
+                (None, schema)
+            }
+            None => {
+                let (read_txn, schema) = self.read_txn_with_schema(table)?;
+                // I/O 完了後の世代照合（対象テーブル限定化の理由は上記・
+                // [`Self::plan_using_plan_expansion`] 呼び出し元の既存ドキュメント参照）。
+                check_using_plan_generation(
+                    planning_generation,
+                    using_plan_generation_in(&read_txn, table)?,
+                )?;
+                (Some(read_txn), schema)
+            }
+        };
 
         // I/O 完了後の最新スキーマにも辞書必須列の検証を再適用する（多層防御。
         // 理由は上記呼び出し元の既存ドキュメント参照）。
@@ -16757,13 +16817,19 @@ impl EngineCore {
                 &bound,
                 session.hnsw_search_settings(),
             ),
-            None => self.run_select_plan(
-                &read_txn,
-                ctx,
-                &schema,
-                &bound,
-                session.hnsw_search_settings(),
-            ),
+            None => match read_txn {
+                Some(read_txn) => self.run_select_plan(
+                    &read_txn,
+                    ctx,
+                    &schema,
+                    &bound,
+                    session.hnsw_search_settings(),
+                ),
+                // `catalog_txn` が `Some` なら `dict_txn` も `Some`（呼び出し元の契約）。到達しない防御（fail-closed）。
+                None => Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                    detail: "USING PLAN catalog source without write transaction".to_string(),
+                }),
+            },
         }
     }
 
@@ -16933,6 +16999,7 @@ impl EngineCore {
             question,
             mode_literal,
             limit,
+            None,
             None,
             |schema, udfs| {
                 // `VECTOR` 列の存在は LLM 展開・再埋め込み（高コスト I/O）より
