@@ -233,6 +233,7 @@ fn rebinding_the_same_prepared_statement_is_accepted() {
 }
 
 /// Bind の後に同じ Tx で DDL が入った portal は、従来どおり固定文言の `0A000`（Bind し直すと受理）。
+// tracked: #3697
 #[test]
 fn portal_bound_before_ddl_is_rejected_until_bound_again() {
     for who in WHOS {
@@ -320,6 +321,7 @@ fn commit_rollback_and_rollback_to_follow_the_oracle() {
 }
 
 /// 拒否が残る形（SCHEMA 配下の関係を作った Tx）は、所有者相当の主体の拡張クエリでも固定文言の `0A000`。
+// tracked: #3700
 #[test]
 fn schema_relations_stay_rejected_for_extended_queries() {
     for who in WHOS {
