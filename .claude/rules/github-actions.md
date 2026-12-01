@@ -32,7 +32,7 @@ branch protection（classic）は未設定。主なジョブ名:
 
 | 区分 | 必須チェック名 |
 | ---- | -------------- |
-| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名は必須にしない）・`test-bundles`（下の「rust-ci の cargo test から外す結合テスト」。3 つの shard ジョブ `test-bundles (engine)`・`(wire-server)`・`(clippy)` の集約。shard のジョブ名は必須にしない。ruleset への追加は main で成功してから）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
+| `ci.yml` の独立ジョブ | `test-default-build`・`crash-test`（Issue #2157 のバックアップ復元の段は前提ターゲットとして同ジョブで実行。新規ジョブなし）・`crash-test-interrupt`・`crash-test-cross-table`・`crash-test-unique-index`・`crash-test-partitioned-dml`・`crash-test-temp-table`・`crash-test-view-write`・`crash-test-sequence`・`crash-test-gin-index`・`change-log-oracle`（2 つの shard ジョブ `change-log-oracle (shard 1)`・`(shard 2)` の集約。shard のジョブ名も必須。autoMerge の G0 が client-only チェックの不在を求めるため、2026-12-01 にオーナー承認で追加）・`test-bundles`（下の「rust-ci の cargo test から外す結合テスト」。3 つの shard ジョブ `test-bundles (engine)`・`(wire-server)`・`(clippy)` の集約。shard のジョブ名も必須。同じ理由で 2026-12-01 にオーナー承認で追加）・`tmp-leak-check`・`core-api-check`・`sort-determinism-check`・`rejection-pin-check`・`scripts-test`・`simd-codegen-check`・`cross-check` |
 | `ci.yml` の reusable（lint-docs） | `lint-docs / markdownlint`・`lint-docs / yamllint`・`lint-docs / editorconfig-checker`・`lint-docs / commitlint`・`lint-docs / lint-docs-complete`（集約） |
 | `ci.yml` の reusable（rust-ci） | `rust-ci / cargo fmt --check`・`rust-ci / cargo clippy`・`rust-ci / cargo test`・`rust-ci / cargo deny check`・`rust-ci / rust-base-ci-complete`（集約） |
 | `ai-review.yml` | `skip-guard`・`codex / preflight`・`codex / review`・`codex / post_feedback` |
@@ -58,7 +58,7 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
 
 - 外し方は、その crate の `Cargo.toml` の `[[test]]` に `test = false` を付けることだけ。`cargo test` が既定で選ばなくなる。
   単体テスト（lib・bin）・doc test・束ね先でない結合テスト・example は rust-ci に残す
-- 外した target は、必須チェックの集約ジョブを持つ専用ジョブ（`test-bundles`。shard ジョブの名前は必須にしない）で
+- 外した target は、必須チェックの集約ジョブを持つ専用ジョブ（`test-bundles`。shard ジョブの名前も必須チェックに入っている）で
   `--workspace --all-features` のまま `--test <名前>` で名指しして流す。`-p` で crate を選ばない（依存の feature の解決が変わり、
   rust-ci と別の構成を検査することになるため）
 - 集約ジョブは `needs` + `if: always()` で、shard のジョブの `needs.<id>.result` が `success` のときだけ成功する
@@ -109,7 +109,7 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
 3. 独立ジョブ（生の steps）は `permissions: contents: read`・`timeout-minutes`・SHA 固定の `actions/checkout`（`fetch-depth` は既定の 1 のまま。ただし `rejection-pin-check` は `origin/main` との merge-base を取るため `fetch-depth: 0`。submodule は取得しない）にする
 4. 不要な `needs` を作らない（独立ジョブは並列）。ジョブを matrix で分割するときは、`strategy.fail-fast: false` にし、
    既存の必須チェック名を持つ集約ジョブ（`needs` + `if: always()` で、`needs.<id>.result` が `success` のときだけ成功）を置いて
-   ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。分割は target 単位にし、
+   ruleset を変えずに済ませる（例: `change-log-oracle-shard` と集約の `change-log-oracle`）。ただし shard（matrix）のジョブ名も autoMerge の G0 のため必須に入っているので、shard の増減・改名で matrix の値を変えると必須チェックが pending のままマージ不能になり、ruleset の更新が要る。shard の名前を必須に足すときは上の「必須チェックと集約ジョブ」の手順（main の push で成功してから 1 件ずつ追加）に従う。分割は target 単位にし、
    全 target がちょうど 1 つの shard に入ることを実行前に検査する（`scripts/change_log_oracle.sh`）。逆に、セットアップ（checkout・toolchain）が実行時間を支配する小さなジョブは統合を検討する
 5. チェックの中身は `Makefile`/`scripts/` の共通コマンド（`make <target>`）を呼ぶ。CI 独自にロジックを書かない（[makefile](./makefile.md)）。`ci` ターゲットとの対応も保つ
 6. cargo ビルドを伴うジョブは `CARGO_INCREMENTAL=0`（`ci.yml` は workflow の `env:`）。reusable の rust-ci は `cache: true` で cargo キャッシュを使う。独立ジョブはキャッシュを持たない（例外は rust-ci の test・clippy のキャッシュを restore だけする `change-log-oracle-shard`・`test-bundles-shard`。下の「キャッシュ方針」）ため、重いビルドを足す前に reusable 側（Fandhe-AI/actions）への取り込みを検討する
