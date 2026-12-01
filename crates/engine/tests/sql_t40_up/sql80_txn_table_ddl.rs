@@ -842,12 +842,11 @@ fn file_form_insert_after_ddl_changes_nothing_for_other_tenants() {
     );
 }
 
+/// 内側が `USING PLAN` の形は構文の段で `0A000`（DDL の有無に依らず autocommit も同じ。Tx は Failed で何も書かれない）。
+// intentional: docs/design/insert-select.md, docs/design/explicit-transaction.md
 #[test]
-// tracked: #3533
-fn insert_select_with_unwired_inner_forms_after_ddl_is_rejected_with_0a000() {
-    // 内側が write txn に結線していない形（`USING PLAN`・matview・ビュー展開）は
-    // 固定文言の 0A000 のまま（Tx は Failed。何も書かれない）。
-    let (core, _guard) = new_core("sql80-ins-sel-unwired");
+fn insert_select_with_using_plan_inner_after_ddl_is_rejected_with_0a000() {
+    let (core, _guard) = new_core("sql80-ins-sel-using-plan");
     let mut session = ddl_session();
     seed_source_t(&core, &mut session);
     core.execute_sql_in_session(
@@ -856,31 +855,91 @@ fn insert_select_with_unwired_inner_forms_after_ddl_is_rejected_with_0a000() {
         "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
     )
     .expect("create u");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let sql = "INSERT INTO u (id, body) SELECT id, body FROM t USING PLAN('x')";
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+}
+
+/// 内側が matview の形は DDL 済みの Tx で受理され（Issue #3695）、2 行が入る。
+#[test]
+fn insert_select_from_matview_after_ddl_is_accepted() {
+    let (core, _guard) = new_core("sql80-ins-sel-matview");
+    let mut session = ddl_session();
+    seed_source_t(&core, &mut session);
     for ddl in [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM t",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+            .expect("setup");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) SELECT id, body FROM mv",
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+}
+
+/// 内側がビュー（単純形）の形は、解析の段の重ね見のゲートが閉じたまま `0A000`（Tx は Failed で何も書かれない。
+/// オラクルは受理。受け皿は #3769）。
+// tracked: #3769
+#[test]
+fn insert_select_from_view_after_ddl_is_rejected_with_0a000() {
+    let (core, _guard) = new_core("sql80-ins-sel-view");
+    let mut session = ddl_session();
+    seed_source_t(&core, &mut session);
+    for ddl in [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE VIEW vw AS SELECT id, body FROM t",
     ] {
         core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
-            .expect("create view");
+            .expect("setup");
     }
-    for sql in [
-        "INSERT INTO u (id, body) SELECT id, body FROM t USING PLAN('x')",
-        "INSERT INTO u (id, body) SELECT id, body FROM mv",
-        "INSERT INTO u (id, body) SELECT id, body FROM vw",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(
-            &core,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE t ADD COLUMN extra TEXT",
-        );
-        let code = tx_code(&core, &mut session, &mut txn, sql);
-        assert_eq!(code, "0A000", "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed);
-        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let sql = "INSERT INTO u (id, body) SELECT id, body FROM vw";
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
 }
 

@@ -1203,6 +1203,27 @@ impl EngineCore {
         super::txn_ddl::check_extended_enforced_after_ddl(session, txn, &prepared.dummy_parsed)?;
         if matches!(prepared.route, PreparedRoute::Plain) {
             prepared.catalog_view = txn.catalog_view();
+            // Issue #3695: DDL 済みの Tx の重ね見の区間で Parse した `INSERT ... SELECT` は、Parse の入口が write txn を
+            // 持たず公告列（`RETURNING` の列メタ）を導けない。基準が無いと、後続の DDL で版が古くなった後の再解決が
+            // 固定文言の `0A000` になる（列は変わっていなくても）。ここで Describe と同じ読み取り源（共有 write txn）から
+            // 基準を保存する。導けない（束縛エラー等）ときは基準なしのまま（再解決側が fail-closed に倒す）。
+            if let Some((stmt, write_txn)) =
+                Self::insert_select_writer_target(txn, &prepared.dummy_parsed)
+            {
+                if let Some(stamp) = prepared.path_stamp.as_mut() {
+                    if stamp.columns.is_none() {
+                        stamp.columns = self
+                            .describe_insert_select_writer(
+                                session,
+                                stmt,
+                                &prepared.literal_skip,
+                                &self.result_limits,
+                                write_txn,
+                            )
+                            .ok();
+                    }
+                }
+            }
         }
         Ok(prepared)
     }

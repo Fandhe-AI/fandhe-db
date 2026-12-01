@@ -295,8 +295,9 @@ fn explain_insert_select_sees_objects_created_in_the_same_tx() {
     }
 }
 
-/// 内側が許可されていない形は `0A000` のまま（Tx は `Failed`）。
-// tracked: #3695
+/// 内側が `USING PLAN` の形は `0A000` のまま（Tx は `Failed`）。構文の段の拒否で、DDL の有無に依らず autocommit も同じ
+/// （`docs/design/insert-select.md`。DDL 済みの Tx は DDL なしの Tx と一致させる。`explicit-transaction.md` の #3695 の節）。
+// intentional: docs/design/insert-select.md, docs/design/explicit-transaction.md
 #[test]
 fn explain_insert_select_with_unsupported_inner_stays_rejected() {
     let (core, _g) = seeded("sql3722-rej");
@@ -540,10 +541,6 @@ fn other_tenants_do_not_affect_explain_insert_select_after_ddl() {
 
 /// `dropped` の Tx のトリガ判定の拒否（`INSERT` のトリガを持つ表への `INSERT ... SELECT` 本体と同じ文言）。
 const TRIGGER_GATE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
-/// 入口の許可リストの拒否（内側が許可外の形）。
-const SHAPE_GATE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
-/// DDL 済みの Tx でビューを読む形の拒否。
-const VIEW_GATE: &str = "0A000: not supported inside an explicit transaction: reading a view after DDL inside a transaction block is not supported yet";
 
 const AUDIT_FN: &str = "CREATE FUNCTION trg_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, n) VALUES (TG_NAME, TG_OP, NEW.id); RETURN NEW; END $$";
 
@@ -789,12 +786,12 @@ fn explain_analyze_insert_select_on_ddl_tx_fires_triggers_like_the_oracle() {
     }
 }
 
-/// 本体が拒否する形（ルーチン呼び出し・評価後射影形ビュー・集合返却関数・再帰 CTE）は、DDL 済みの Tx で
-/// `EXPLAIN`・`EXPLAIN ANALYZE`・本体の 3 つが同じ SQLSTATE・文言で拒否され（`dropped` の Tx も同じ）、Tx は `Failed`、
-/// 行も監査も書かれない。ルーチン・ビューは DDL を確定させた世界では素の `EXPLAIN` が受理・本体の拒否と食い違うため、
-/// 対照として固定する（許可する形を広げるのは #3695）。集合返却関数（`42601`）と再帰 CTE（`0A000`）は構文の段の
-/// 拒否で DDL の有無に依らないが、#3695 が対象に挙げているため同じ注記にまとめる。
-// tracked: #3695
+/// 本体が拒否する形（集合返却関数・再帰 CTE）は、DDL 済みの Tx で `EXPLAIN`・`EXPLAIN ANALYZE`・本体の 3 つが同じ
+/// SQLSTATE・文言で拒否され（`dropped` の Tx も同じ）、Tx は `Failed`、行も監査も書かれない。どちらも構文の段の拒否で
+/// DDL の有無に依らない（Issue #3695 で、DDL 済みの Tx が DDL なしの Tx と一致することを確かめた）。ルーチン呼び出しは
+/// #3695 でオラクルと同じ文言になり、評価後射影形ビューは `sql3695_txn_insert_select_inner_forms.rs` が固定する。
+/// 対照として、DDL を確定させた世界の Tx のルーチン・ビューの結果も固定する。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn explain_insert_select_shapes_the_body_rejects_are_rejected_with_the_same_message() {
     const RECURSIVE: &str = "0A000: feature not supported: WITH RECURSIVE is supported only in a top-level SELECT statement";
@@ -803,8 +800,6 @@ fn explain_insert_select_shapes_the_body_rejects_are_rejected_with_the_same_mess
     const VIEW_EXPLAIN: &str = "42601: unsupported SQL syntax: EXPLAIN is not supported for a view with an aggregate/LIMIT body";
     // (内側, DDL 済みの Tx での拒否)
     let shapes = [
-        ("(id, body) SELECT one(), 'x'", SHAPE_GATE),
-        ("(id, body) SELECT id, body FROM vv", VIEW_GATE),
         ("(id) SELECT * FROM sf()", SRF),
         (
             "(id) WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",

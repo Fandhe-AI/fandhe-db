@@ -18,6 +18,7 @@ use engine::sql::transaction::{SessionTransaction, TransactionStatus};
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
+use crate::sql3737_common::probe_in_tx;
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -922,6 +923,152 @@ fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
 
+/// Issue #3695 レビュー指摘: 一時表を持つセッションの DDL 済みの Tx で、一時表を挿入先にした `INSERT ... SELECT` は
+/// 一時側へ振り分けられず Parse で `0A000` に拒否され（永続カタログで束縛されない）、永続表向けの文は
+/// 永続側の包みを外して Describe の列が永続表で決まる（`RETURNING` の列は永続表 `t` の `id`）。
+/// 一時表の挿入先の `0A000` は DDL に依らず、autocommit・DDL を積んでいない Tx も同じ SQLSTATE・文言
+/// （`docs/design/insert-select.md` の「3. 内側 SELECT の検証」）。
+// intentional: docs/design/insert-select.md
+#[test]
+fn insert_select_describe_after_ddl_with_a_temp_catalog_never_binds_the_temp_target_persistently() {
+    let (core, _guard) = new_core("sql3695-temp-describe");
+    let mut session = session_for("alice");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TEMP TABLE tt (k BIGINT)",
+    )
+    .expect("temp table");
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    let rejected = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO tt (k) SELECT k FROM tt RETURNING k",
+    )
+    .expect_err("temp target is rejected");
+    assert_eq!(rejected.wire_code(), "0A000");
+    let want = "feature not supported: this statement is not supported on temporary tables";
+    assert_eq!(rejected.to_string(), want);
+    // 比較対象: autocommit と、DDL を積んでいない Tx の Parse・簡易クエリも同じ拒否。
+    let temp_sql = "INSERT INTO tt (k) SELECT k FROM tt RETURNING k";
+    let auto = core
+        .execute_sql_in_session(&ctx("alice"), &mut session, temp_sql)
+        .expect_err("autocommit rejects");
+    assert_eq!(
+        (auto.wire_code(), auto.to_string()),
+        ("0A000", want.to_string())
+    );
+    let mut plain = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut plain, "BEGIN");
+    let plain_parse = parse(&core, &session, &plain, temp_sql).expect_err("plain tx parse");
+    assert_eq!(
+        (plain_parse.wire_code(), plain_parse.to_string()),
+        ("0A000", want.to_string())
+    );
+    let plain_simple =
+        simple(&core, "alice", &mut session, &mut plain, temp_sql).expect_err("plain tx");
+    assert_eq!(
+        (plain_simple.wire_code(), plain_simple.to_string()),
+        ("0A000", want.to_string())
+    );
+    simple_ok(&core, "alice", &mut session, &mut plain, "ROLLBACK");
+    let prepared = parse(
+        &core,
+        &session,
+        &txn,
+        "INSERT INTO t (id) SELECT id FROM t RETURNING id",
+    )
+    .expect("parse");
+    let refreshed = core
+        .refresh_prepared_in_txn(&session, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core
+        .bind_refreshed_in_txn(&session, &txn, &refreshed, &[])
+        .expect("bind");
+    let cols = core
+        .describe_parsed_in_txn(&session, &txn, &parsed)
+        .expect("describe")
+        .expect("returning columns");
+    assert_eq!(cols.len(), 1);
+    assert!(format!("{:?}", cols[0]).contains("id"), "{cols:?}");
+}
+
+/// Parse 時に保存した基準列が、巻き戻された定義のまま通らない（fail-closed）。重ね見の区間で DDL を積んで `RETURNING *` つきの
+/// `INSERT ... SELECT` を Parse し、DDL の前の SAVEPOINT へ `ROLLBACK TO` してから Describe(S)・Bind する（Issue #3695）。
+/// - 列を足した `ADD COLUMN` の巻き戻し: 準備済み文の公告列（3 列）と現在の列（2 列）が違うため、PostgreSQL の
+///   `cached plan must not change result type` と同じ固定文言の `0A000`。古い 3 列で行を返さない。簡易クエリは今の 2 列で通る。
+/// - 同じ Tx で作った表への挿入の巻き戻し: 表が無いので、Describe(S)・Bind・簡易クエリとも `42P01`。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
+    const CACHED_PLAN: &str =
+        "0A000: feature not supported: cached plan must not change result type or parameter types; re-prepare the statement";
+    let cases: [(&str, &str, &str, bool); 2] = [
+        (
+            "ALTER TABLE t ADD COLUMN extra TEXT",
+            "t",
+            CACHED_PLAN,
+            true,
+        ),
+        (
+            "CREATE TABLE n (id BIGINT PRIMARY KEY, body TEXT, extra TEXT)",
+            "n",
+            "42P01: undefined table: n",
+            false,
+        ),
+    ];
+    for (k, (ddl, table, want_extended, simple_ok_expected)) in cases.into_iter().enumerate() {
+        let (core, _guard) = new_core(&format!("sql3551-baseline-{k}"));
+        let mut session = session_for("alice");
+        for q in [
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, q)
+                .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        let sql = format!("INSERT INTO {table} (id, body) SELECT id, body FROM u RETURNING *");
+        let mut txn = core.new_session_transaction();
+        for q in ["BEGIN", "SAVEPOINT sp", ddl] {
+            simple_ok(&core, "alice", &mut session, &mut txn, q);
+        }
+        let prepared = parse(&core, &session, &txn, &sql).expect("parse in the overlay section");
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK TO sp");
+        let described = core.describe_prepared_in_txn(&session, &txn, &prepared);
+        assert_eq!(
+            described
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", e.wire_code())),
+            Err(want_extended.to_string()),
+            "describe(S): {ddl}"
+        );
+        let bound = bind(&core, &session, &txn, &prepared, &[]);
+        assert_eq!(
+            bound
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", e.wire_code())),
+            Err(want_extended.to_string()),
+            "bind: {ddl}"
+        );
+        // 簡易クエリ（今の定義で実行する）。
+        let simple_result = simple(&core, "alice", &mut session, &mut txn, &sql);
+        if simple_ok_expected {
+            let text = outcome_text(&simple_result);
+            assert!(text.contains(ON_CONSTRAINT_ID_BODY), "{text}");
+            assert!(!text.contains("extra"), "{text}");
+        } else {
+            assert_eq!(outcome_text(&simple_result), want_extended);
+        }
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+}
+
 /// DROP の後に同名の表を作り直した Tx（`removed`）の拡張クエリは、簡易クエリと同じく `0A000` で拒否する。
 #[test]
 // tracked: #3533
@@ -962,31 +1109,414 @@ fn extended_statement_after_drop_and_recreate_of_the_same_name_is_rejected() {
 }
 
 /// Describe（Bind の中の `describe_parsed_in_txn`）の `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、
-/// DDL 済みの Tx の重ね見の区間では索引名の判定を write txn で行えないため `0A000`（fail-closed。受け皿 #3533）。
+/// DDL 済みの Tx の重ね見の区間でも索引名の判定を write txn で行い、簡易クエリと同じ結果になる（Issue #3695）。
+/// 主キー制約名は受理され実行まで通る。一意索引名・存在しない名前は簡易クエリと同じ `42704`。
 #[test]
-// tracked: #3533
-fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_is_rejected() {
+fn describe_of_insert_select_on_conflict_on_constraint_after_ddl_follows_simple_query() {
     let (core, _guard) = new_core("sql3551-on-constraint");
     let mut session = session_for("alice");
-    let mut txn = core.new_session_transaction();
-    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
-    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
-    simple_ok(
+    // 同じ DDL を積んだ新しい Tx を開く（失敗した文の後は ROLLBACK して作り直す）。
+    fn begin_world<'a>(core: &'a EngineCore, session: &mut SessionState) -> SessionTransaction<'a> {
+        let mut txn = core.new_session_transaction();
+        for sql in [
+            "BEGIN",
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "CREATE UNIQUE INDEX t_body_uq ON t (body)",
+            "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b') USING OPERATION_ID 'op-oc-seed'",
+        ] {
+            simple_ok(core, "alice", session, &mut txn, sql);
+        }
+        txn
+    }
+    for (name, want) in [
+        ("t_pkey", Ok(())),
+        ("t_body_uq", Err("42704")),
+        ("no_such_constraint", Err("42704")),
+    ] {
+        let sql = format!(
+            "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT {name} DO NOTHING \
+             USING OPERATION_ID 'op-oc-{name}'"
+        );
+        // 簡易クエリ（実行本体が同じ判定を write txn で行う）。
+        let mut txn = begin_world(&core, &mut session);
+        let simple_code = simple(&core, "alice", &mut session, &mut txn, &sql)
+            .map(|_| ())
+            .map_err(|e| e.wire_code());
+        assert_eq!(simple_code, want, "simple: {name}");
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        // 拡張クエリ（Bind の中の Describe）も同じ結果。
+        let mut txn = begin_world(&core, &mut session);
+        let prepared = parse(&core, &session, &txn, &sql);
+        let outcome = prepared.and_then(|p| bind(&core, &session, &txn, &p, &[]).map(|_| ()));
+        assert_eq!(outcome.map_err(|e| e.wire_code()), want, "extended: {name}");
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    // 受理された主キー制約名は実行まで通り、2 行が入る。
+    let mut txn = begin_world(&core, &mut session);
+    let inserted = ext_ok(
         &core,
         "alice",
         &mut session,
         &mut txn,
-        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-    );
-    let prepared = parse(
-        &core,
-        &session,
-        &txn,
         "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING \
-         USING OPERATION_ID 'op-oc-1'",
+         USING OPERATION_ID 'op-oc-run'",
+        &[],
     );
-    let outcome = prepared.and_then(|p| bind(&core, &session, &txn, &p, &[]).map(|_| ()));
-    assert_eq!(outcome.map_err(|e| e.wire_code()), Err("0A000"));
+    assert!(matches!(inserted, SqlOutcome::Insert(ref o) if o.rows_affected == 2));
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// `ON CONFLICT ON CONSTRAINT` の検証用の世界（DDL 済みの Tx。`t`・`u`・一意索引 `t_body_uq`・`u` の 2 行）を作る。
+fn on_constraint_world<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+) -> SessionTransaction<'a> {
+    let mut txn = core.new_session_transaction();
+    for sql in [
+        "BEGIN",
+        CREATE_T,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        "CREATE UNIQUE INDEX t_body_uq ON t (body)",
+        "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+    ] {
+        simple_ok(core, "alice", session, &mut txn, sql);
+    }
+    txn
+}
+
+/// 結果の簡約表示（`{:?}`。列メタ・行を含む）。
+fn outcome_text(r: &Result<SqlOutcome, SqlSurfaceError>) -> String {
+    match r {
+        Ok(o) => format!("{o:?}"),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    }
+}
+
+const ON_CONSTRAINT_ID_BODY: &str =
+    "[Scalar { name: \"id\", ty: BigInt }, Scalar { name: \"body\", ty: Text }]";
+
+/// Parse を DDL より前（重ね見の区間）に行った `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` も、後続の DDL の後の
+/// Describe(S)（`describe_prepared_in_txn`）と Bind（再解決・公告列の照合）が write txn で索引名を判定し、受理される
+/// （Issue #3695）。`RETURNING` なしは列を持たず（`None`）、挿入は 2 行で、簡易クエリと結果が一致する。
+/// `RETURNING` つきは Parse 時に write txn から基準の列を保存するため、版が古くなった後の再解決でも通る。
+#[test]
+fn parse_before_ddl_then_describe_and_bind_of_on_constraint_insert_select_is_accepted() {
+    let (core, _guard) = new_core("sql3551-on-constraint-late");
+    let mut session = session_for("alice");
+    for (returning, want_cols) in [
+        ("", "None".to_string()),
+        (
+            " RETURNING id, body",
+            format!("Some({ON_CONSTRAINT_ID_BODY})"),
+        ),
+    ] {
+        let sql = format!(
+            "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING{returning}"
+        );
+        // 簡易クエリ（基準）。
+        let mut txn = on_constraint_world(&core, &mut session);
+        let want = simple(&core, "alice", &mut session, &mut txn, &sql);
+        assert!(want.is_ok(), "simple: {}", outcome_text(&want));
+        let want = outcome_text(&want);
+        assert_eq!(
+            probe_in_tx(
+                &core,
+                &mut session,
+                &mut txn,
+                "SELECT id, body FROM t ORDER BY id"
+            ),
+            "1,a;2,b"
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        // 拡張クエリ: Parse の後にもう 1 つ DDL を挟んで、準備済み文の版を古くする。
+        let mut txn = on_constraint_world(&core, &mut session);
+        let prepared = parse(&core, &session, &txn, &sql).expect("parse");
+        simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "CREATE TABLE z (id BIGINT PRIMARY KEY)",
+        );
+        let described = core
+            .describe_prepared_in_txn(&session, &txn, &prepared)
+            .expect("describe(S) after ddl");
+        assert_eq!(format!("{described:?}"), want_cols, "describe(S): {sql}");
+        let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind after ddl");
+        let bound = core
+            .describe_parsed_in_txn(&session, &txn, &portal.1)
+            .expect("describe(bound)");
+        assert_eq!(format!("{bound:?}"), want_cols, "describe(bound): {sql}");
+        let outcome = execute(&core, "alice", &mut session, &mut txn, &portal);
+        assert_eq!(outcome_text(&outcome), want, "extended vs simple: {sql}");
+        assert_eq!(
+            probe_in_tx(
+                &core,
+                &mut session,
+                &mut txn,
+                "SELECT id, body FROM t ORDER BY id"
+            ),
+            "1,a;2,b"
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    // 一意索引名・存在しない名前は、Parse の後に DDL を挟んだ Describe(S)・Bind も簡易クエリと同じ `42704`。
+    for name in ["t_body_uq", "no_such_constraint"] {
+        let sql = format!(
+            "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT {name} DO NOTHING RETURNING id"
+        );
+        let mut txn = on_constraint_world(&core, &mut session);
+        let want = simple(&core, "alice", &mut session, &mut txn, &sql);
+        assert_eq!(
+            outcome_text(&want).split(':').next(),
+            Some("42704"),
+            "simple: {name}"
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        let mut txn = on_constraint_world(&core, &mut session);
+        // Parse は受理される（Parse 時の列の導出が失敗した文は基準を持たない）。基準なしの再解決でも、再検証エラーは
+        // 固定文言の `0A000` に化けず、簡易クエリと同じ `42704`（`refresh_prepared_src_view` の `view_stale` の緩和）。
+        let prepared = parse(&core, &session, &txn, &sql).expect("parse is accepted");
+        simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "CREATE TABLE z (id BIGINT PRIMARY KEY)",
+        );
+        let d = core.describe_prepared_in_txn(&session, &txn, &prepared);
+        assert_eq!(
+            d.as_ref().err().map(|e| e.wire_code()),
+            Some("42704"),
+            "describe(S): {name}"
+        );
+        let b = bind(&core, &session, &txn, &prepared, &[]);
+        assert_eq!(
+            b.err().map(|e| e.wire_code()),
+            Some("42704"),
+            "bind: {name}"
+        );
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+}
+
+/// 一時カタログを持つセッションでも、永続表向けの `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` の Describe(S)
+/// （`describe_prepared_in_txn`）と Bind 後の Describe は、同じ write txn の束縛（`insert_select_writer_target`）で
+/// 受理され、列・結果が簡易クエリと一致する（Issue #3695。永続側の包み〔`SessionRouted`〕を外す処理を 2 経路で共有する）。
+#[test]
+fn describe_of_on_constraint_insert_select_with_a_temp_catalog_matches_simple_query() {
+    let (core, _guard) = new_core("sql3551-on-constraint-temp");
+    let mut session = session_for("alice");
+    core.execute_sql_in_session(
+        &ctx("alice"),
+        &mut session,
+        "CREATE TEMP TABLE tt (k BIGINT)",
+    )
+    .expect("temp table");
+    let sql = "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING RETURNING id, body";
+    let mut txn = on_constraint_world(&core, &mut session);
+    let want = simple(&core, "alice", &mut session, &mut txn, sql);
+    assert!(want.is_ok(), "simple: {}", outcome_text(&want));
+    let want = outcome_text(&want);
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    for parse_late in [false, true] {
+        let mut txn = on_constraint_world(&core, &mut session);
+        let mut prepared = parse(&core, &session, &txn, sql).expect("parse");
+        if parse_late {
+            simple_ok(
+                &core,
+                "alice",
+                &mut session,
+                &mut txn,
+                "CREATE TABLE z (id BIGINT PRIMARY KEY)",
+            );
+            prepared = parse(&core, &session, &txn, sql).expect("parse after ddl");
+        }
+        let want_cols = format!("Some({ON_CONSTRAINT_ID_BODY})");
+        let described = core
+            .describe_prepared_in_txn(&session, &txn, &prepared)
+            .expect("describe(S)");
+        assert_eq!(
+            format!("{described:?}"),
+            want_cols,
+            "describe(S) late={parse_late}"
+        );
+        let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind");
+        let bound = core
+            .describe_parsed_in_txn(&session, &txn, &portal.1)
+            .expect("describe(bound)");
+        assert_eq!(
+            format!("{bound:?}"),
+            want_cols,
+            "describe(bound) late={parse_late}"
+        );
+        let outcome = execute(&core, "alice", &mut session, &mut txn, &portal);
+        assert_eq!(outcome_text(&outcome), want, "late={parse_late}");
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
+    // 一意索引名は、Describe(S) も Bind 後の Describe も `42704`（一時カタログの有無で変わらない）。
+    let sql = "INSERT INTO t (id, body) SELECT id, body FROM u ON CONFLICT ON CONSTRAINT t_body_uq DO NOTHING RETURNING id";
+    let mut txn = on_constraint_world(&core, &mut session);
+    let prepared = parse(&core, &session, &txn, sql).expect("parse");
+    let d = core.describe_prepared_in_txn(&session, &txn, &prepared);
+    assert_eq!(d.err().map(|e| e.wire_code()), Some("42704"));
+    let b = bind(&core, &session, &txn, &prepared, &[]);
+    assert_eq!(b.err().map(|e| e.wire_code()), Some("42704"));
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 同じ Tx で作った表・追加した列を対象にした、窓関数つき（内側が集計）の `INSERT ... SELECT` の Describe は、
+/// 集計の本体も write txn で束縛する（確定済みカタログに無い表・列を見失わない。Issue #3695）。
+/// Describe(S)・Bind 後の Describe の列メタ（`SUM(COUNT(*)) OVER ()` の型を含む）・挿入した行・結果が、簡易クエリと一致する。
+/// `describe_parsed_in_session_src` の writer ゲート（`wired`）から `GroupedWindow` の腕を外すと、簡易クエリも
+/// Describe も固定文言で拒否されて落ちる（実測）。`BufferedView` の腕が内側の集計文へ writer を渡す処理（`body_writer`）は、
+/// 重ね見（`describe_schema_overlaid`）が同じ表・列を引くため、この形では観測できない（外しても結果が変わらない防御の層）。
+#[test]
+fn grouped_window_insert_select_after_ddl_sees_tx_local_tables_and_columns() {
+    let (core, _guard) = new_core("sql3551-grouped-window");
+    let mut session = session_for("alice");
+    fn world<'a>(core: &'a EngineCore, session: &mut SessionState) -> SessionTransaction<'a> {
+        let mut txn = core.new_session_transaction();
+        for sql in [
+            "BEGIN",
+            "CREATE TABLE g (id BIGINT PRIMARY KEY, k BIGINT)",
+            "CREATE TABLE o (k BIGINT, c BIGINT, s BIGINT)",
+            "ALTER TABLE g ADD COLUMN extra BIGINT",
+            "INSERT INTO g (id, k, extra) VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7)",
+        ] {
+            simple_ok(core, "alice", session, &mut txn, sql);
+        }
+        txn
+    }
+    let sql = "INSERT INTO o (k, c, s) SELECT extra, COUNT(*), SUM(COUNT(*)) OVER () FROM g GROUP BY extra \
+               RETURNING k, c, s";
+    // 簡易クエリ（基準）。
+    let mut txn = world(&core, &mut session);
+    let want = simple(&core, "alice", &mut session, &mut txn, sql);
+    let want_rows = probe_in_tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "SELECT k, c, s FROM o ORDER BY k",
+    );
+    assert_eq!(want_rows, "5,1,3;6,1,3;7,1,3");
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    let want = outcome_text(&want);
+    assert!(want.starts_with("Returning("), "{want}");
+    // 拡張クエリ（Describe(S)・Bind・Execute）。
+    let mut txn = world(&core, &mut session);
+    let prepared = parse(&core, &session, &txn, sql).expect("parse");
+    let described = core
+        .describe_prepared_in_txn(&session, &txn, &prepared)
+        .expect("describe(S)");
+    let portal = bind(&core, &session, &txn, &prepared, &[]).expect("bind");
+    let bound = core
+        .describe_parsed_in_txn(&session, &txn, &portal.1)
+        .expect("describe(bound)");
+    assert_eq!(described, bound);
+    let cols = format!("{described:?}");
+    assert_eq!(
+        cols, GROUPED_WINDOW_COLS,
+        "SUM(COUNT(*)) OVER () の列メタを含む完全一致"
+    );
+    let outcome = execute(&core, "alice", &mut session, &mut txn, &portal);
+    assert_eq!(outcome_text(&outcome), want);
+    assert_eq!(
+        probe_in_tx(
+            &core,
+            &mut session,
+            &mut txn,
+            "SELECT k, c, s FROM o ORDER BY k"
+        ),
+        "5,1,3;6,1,3;7,1,3"
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+const GROUPED_WINDOW_COLS: &str = "Some([Scalar { name: \"k\", ty: BigInt }, Scalar { name: \"c\", ty: BigInt }, Scalar { name: \"s\", ty: BigInt }])";
+
+/// DDL 済みの Tx の拡張クエリで、`INSERT ... SELECT` の内側が matview の形は受理され（2 行が入る）、ルーチン呼び出しは
+/// 簡易クエリと同じ `0A000`（本体の段の拒否。DDL を先に確定させた世界と同じ。Issue #3695）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn extended_insert_select_inner_forms_after_ddl_follow_simple_query() {
+    let (core, _guard) = new_core("sql3551-inner-forms");
+    let mut session = session_for("alice");
+    for sql in [
+        CREATE_T,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM u",
+        "CREATE FUNCTION one() RETURNS BIGINT LANGUAGE sql AS $$ SELECT 1 $$",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let want_all: [(&str, Result<u64, &str>); 2] = [
+        ("SELECT id, body FROM mv", Ok(2)),
+        ("SELECT one(), 'x'", Err("0A000")),
+    ];
+    for (inner, want) in want_all {
+        let sql = format!("INSERT INTO t (id, body) {inner}");
+        let got = inner_form_results(&core, &mut session, &sql);
+        assert_eq!(got[0], got[1], "{sql}");
+        assert_eq!(got[1], want, "{sql}");
+    }
+}
+
+/// 評価後射影形でない単純形ビュー経由の内側は、DDL 済みの Tx の拡張クエリも簡易クエリも、解析の段の重ね見のゲートが
+/// 閉じたまま `0A000`（拒否だけを固定する。オラクルは受理。受け皿 #3769）。
+// tracked: #3769
+#[test]
+fn extended_insert_select_view_inner_after_ddl_stays_rejected_like_simple_query() {
+    let (core, _guard) = new_core("sql3551-inner-view");
+    let mut session = session_for("alice");
+    for sql in [
+        CREATE_T,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+        "CREATE VIEW vw AS SELECT id, body FROM u",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let sql = "INSERT INTO t (id, body) SELECT id, body FROM vw";
+    let got = inner_form_results(&core, &mut session, sql);
+    assert_eq!(got[0], Err("0A000"), "simple");
+    assert_eq!(got[1], Err("0A000"), "extended");
+}
+
+/// `ALTER TABLE u ADD COLUMN` を積んだ Tx で `sql` を簡易クエリ・拡張クエリの順に流した、挿入行数または `wire_code`。
+fn inner_form_results(
+    core: &EngineCore,
+    session: &mut SessionState,
+    sql: &str,
+) -> Vec<Result<u64, &'static str>> {
+    let mut got = Vec::new();
+    for extended in [false, true] {
+        let mut txn = core.new_session_transaction();
+        simple_ok(core, "alice", session, &mut txn, "BEGIN");
+        simple_ok(
+            core,
+            "alice",
+            session,
+            &mut txn,
+            "ALTER TABLE u ADD COLUMN extra TEXT",
+        );
+        let r = if extended {
+            ext(core, "alice", session, &mut txn, sql, &[])
+        } else {
+            simple(core, "alice", session, &mut txn, sql)
+        };
+        got.push(match r {
+            Ok(SqlOutcome::Insert(o)) => Ok(o.rows_affected),
+            Ok(other) => panic!("unexpected: {other:?}"),
+            Err(e) => Err(e.wire_code()),
+        });
+        let _ = simple(core, "alice", session, &mut txn, "ROLLBACK");
+    }
+    got
 }
 
 /// SCHEMA 配下の表 `q1.<name>` を作る（自動コミット）。
