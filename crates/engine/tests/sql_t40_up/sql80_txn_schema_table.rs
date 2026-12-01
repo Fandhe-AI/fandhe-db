@@ -372,7 +372,6 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
     );
     auto_ok(&core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
     for sql in [
-        "CREATE INDEX t_body_i ON t (body)",
         "ALTER TABLE t ADD COLUMN extra TEXT",
         "DROP TABLE t",
         "GRANT SELECT ON t TO PUBLIC",
@@ -402,6 +401,13 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "SET search_path TO s, public",
     );
     tx_ok(&core, &mut session, &mut txn, CREATE_ST);
+    // Issue #3725: 索引 DDL は受理し、`s.t` に付いて `public.t` には付かない（`ALTER`・`DROP TABLE`・`GRANT` は拒否のまま）。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body_i ON t (body)",
+    );
     tx_ok(
         &core,
         &mut session,
@@ -428,7 +434,13 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(ids_of(&core, "public.t"), vec![100]);
     assert_eq!(ids_of(&core, "s.t"), vec![2]);
-    // public の表に列・索引の変化は無い。
+    // public の表に索引の変化は無い（同名で作れる）が、`s.t` には付いている（同名は衝突する）。
+    auto_ok(&core, "CREATE INDEX t_body_i ON public.t (body)");
+    assert_eq!(
+        auto_code(&core, "alice", "CREATE INDEX t_body_i ON s.t (body)"),
+        "42P07"
+    );
+    // public の表に列の変化は無い。
     assert_eq!(
         auto_code(&core, "alice", "SELECT extra FROM public.t"),
         "42703"

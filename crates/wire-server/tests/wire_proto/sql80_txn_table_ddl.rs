@@ -1061,6 +1061,62 @@ fn implicit_transaction_message_with_a_schema_table_commits_as_a_whole() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     assert_eq!(count_rows(&mut stream, "s.a"), 1);
 }
+/// SCHEMA 配下の表への `CREATE [UNIQUE] INDEX`・`DROP INDEX` を、psql 形（文末 `;`）の `BEGIN`／`SAVEPOINT`／
+/// `ROLLBACK TO`／`COMMIT` で通す（Issue #3725）。COMMIT で確定した一意索引は強制され、ROLLBACK した索引は残らない。
+#[test]
+fn psql_style_index_ddl_inside_a_schema_commits_and_rolls_back() {
+    let (core, _guard) = new_core();
+    let mut stream = connect(core);
+    expect_tag(&mut stream, "CREATE SCHEMA s;", "CREATE SCHEMA", b'I');
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE s.t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "SAVEPOINT a;", "SAVEPOINT", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE INDEX tmp_i ON s.t (body);",
+        "CREATE INDEX",
+        b'T',
+    );
+    expect_tag(&mut stream, "ROLLBACK TO a;", "ROLLBACK", b'T');
+    expect_tag(
+        &mut stream,
+        "CREATE UNIQUE INDEX u ON s.t (body);",
+        "CREATE INDEX",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    expect_tag(
+        &mut stream,
+        "INSERT INTO s.t (id, body) VALUES (1, 'x');",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_error(
+        &mut stream,
+        "INSERT INTO s.t (id, body) VALUES (2, 'x');",
+        "23505",
+        b'I',
+    );
+    // ROLLBACK TO で消した名前は作り直せ、確定した一意索引の名前は衝突する。
+    expect_tag(
+        &mut stream,
+        "CREATE INDEX tmp_i ON s.t (body);",
+        "CREATE INDEX",
+        b'I',
+    );
+    expect_error(&mut stream, "CREATE INDEX u ON s.t (body);", "42P07", b'I');
+
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(&mut stream, "DROP INDEX s.u;", "DROP INDEX", b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "CREATE INDEX u ON s.t (body);", "42P07", b'I');
+}
+
 /// SCHEMA 配下の ENUM 型の `CREATE TYPE` と、それを列型に使う `CREATE TABLE` を、psql 形（文末 `;`）の
 /// `BEGIN`／`COMMIT` と `ROLLBACK` で通す（Issue #3609）。COMMIT で型も表も確定し、ROLLBACK では残らない。
 #[test]

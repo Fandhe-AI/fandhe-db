@@ -62,8 +62,8 @@ pub(crate) trait NonTableProbe {
         self.non_table_presence_with(tables, key)
     }
 
-    /// `key` が write txn の索引カタログに在るかの点照会（Issue #3721。DROP 済みの索引名を DML の対象にした解析エラーの
-    /// 種別判定専用。エラー経路だけで呼ぶ）。
+    /// `key` が write txn の索引カタログに在るかの点照会（Issue #3721 のエラー経路の種別判定と、Issue #3725 の
+    /// 未修飾の索引名の解決〔[`overlay_index`]〕が使う。呼ぶのは解決器が渡した 1 キーだけで、全走査しない）。
     fn index_presence(&self, key: &str) -> crate::catalog::Result<bool>;
 }
 
@@ -366,6 +366,24 @@ pub(crate) fn overlay_sequence(
     } else {
         OverlayRelation::DroppedInWriteTxn
     })
+}
+
+/// 未修飾の索引名の解決が引く `name`（`public` の裸の名前または内部キー `#<schema_id>.<name>`）が、write txn の索引として
+/// 在るか（Issue #3725）。重ね見が張られた区間（DDL を積んだ Tx）は write txn を正とする。確定済みカタログだけを見ると、
+/// 同じ Tx で作った SCHEMA 配下の索引を飛ばして `public` の同名の索引へ解決し、逆順の `search_path` では同じ Tx で作った
+/// `public` の索引を飛ばして確定済みの SCHEMA 側の索引へ解決して、別の索引を消す。重ね見が張られていない区間は `None`
+/// （呼び出し元は確定済みカタログを読む）。重ね見が張られた `Storage` に対して `probe` が無ければ固定文言の `0A000`
+/// （fail-closed）。
+pub(crate) fn overlay_index(
+    storage: &Storage,
+    name: &str,
+    probe: Option<&dyn NonTableProbe>,
+) -> Result<Option<bool>, SqlSurfaceError> {
+    if !overlay_active(storage) {
+        return Ok(None);
+    }
+    let probe = probe.ok_or_else(probe_unavailable)?;
+    probe.index_presence(name).map(Some).map_err(probe_failed)
 }
 
 /// 確定済みカタログに在るビュー `name` が、同じ Tx で削除済みか（Issue #3549。`TableLookup::view_definition` が使う）。
