@@ -693,7 +693,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - **束縛ロールのセッション**（`object_privileges_enforced`）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。受け皿は #3696。受理は #3744。実測は #3724）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
   - **キャッシュ（V4）**: 重ね見の下の Parse・Describe・Bind は、簡易クエリの Parse と同じ関数（`TableLookup for Storage`）を通る。Describe の列導出（`describe_schema_overlaid`）と `$n` の型推論（`infer_param_types` の `schema_of`）は重ね見を優先する。実行本体が使う `read_txn_with_schema` は変えない（確定済みスナップショットの行と write txn のスキーマを混ぜない）。`describe_parsed_in_session_src`・`bind_prepared_snap` に、世代を鍵にするキャッシュ（`DictionaryCache`・`relation_snapshot`・HNSW）への参照が無いことをコードで確認した。
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
-  - **残件（Describe と Execute の食い違い。受け皿は #3533）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe すると、結果列の導出が確定済みのカタログを読む。Execute は許可リスト（`check_post_ddl_statement`）で `0A000` にするため素通りはしないが、Describe の結果と Execute の束縛は食い違いうる。
+  - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691。
   - **エラーの scrub**: 拡張クエリの公開入口（Parse・Bind・再検査・同一性の取得）は、返すエラーを解決テナントで scrub してから返す（`scrub_for_session`。内部キー `#<id>.<name>` を `<schema>.<name>` へ戻す。二重に scrub しても結果は変わらない）。Describe・Execute・refresh は従来から出口で scrub する。
   - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3533。`sql3551_txn_extended_after_ddl.rs` が固定する）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測した（再計画しない形は `0A000`、PG17 は再計画または `42703`・`55006`）
 
@@ -2818,6 +2818,21 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
 （2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
+
+## #3717 の実装記録（DDL 済みの Tx の 4 形の Describe の拒否。SQL-80 のポインタ。親 #3697）
+
+- **原則**: `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE（`RETURNING` の有無を問わない）の Describe を、DDL 済みの Tx では Execute と同じ判定関数（`check_post_ddl_statement`）で拒否する。SQLSTATE（`0A000`）と固定文言を共有し、判定を 2 か所に持たない。受理の範囲は広げない（受理は #3691）。
+- **ゲート**: `txn_ddl::check_post_ddl_describe`（4 形に限り Execute の判定へ委ねる。他の形・DDL 済みでない Tx・autocommit は従来どおり）。置く位置は 3 か所で、いずれも名前解決の後・列の導出と権限の再検査の前（簡易クエリの Parse → 許可リストと同じ順）。
+  - `describe_parsed_in_txn_unscrubbed`（Bind 側の Describe と Describe(S) の使い回し）: `coarse_temp_gate` の直後。
+  - `describe_prepared_in_txn_observed`（Describe(S)）: `check_prepared_for_session` の直後。
+  - `refresh_prepared_src_view`（版が古い文の再 Parse の直後・列の導出の前。引数 `describe_gate`）: 4 形が束縛エラー（`42703` 等）や基準列の不一致に化けず、簡易クエリと同じ `0A000` になる。Tx 外の呼び出し元は `None` を渡す。
+- **各段の結果**（4 形・DDL 済みの Tx）: Parse は従来どおり成功（基準列は `.ok()` で保存。利用者からは観測できない）→ Describe(S)・Bind は `0A000`（wire では ErrorResponse の後 Sync で `ReadyForQuery` `E`）→ Execute を engine から直接呼んでも `0A000`。
+- **一時表の経路**: 包みは `peel_session_route` で外して判定する。拡張クエリの Execute は一時表の経路だと版の不一致の文言になる既存の差があるが、SQLSTATE の `0A000` は一致する。
+- **#3691 への申し送り**: 許可リストが 4 形を受理すると `check_post_ddl_describe` は `Ok` を返し、確定済みカタログからの導出へ戻る。#3691 はこのゲートを重ね見での導出（`insert_select_writer_target` と同じ型）へ置き換えること。`tracked: #3691` の固定テストが赤になって気づける。
+- **テナント境界**: 返す文言は固定で、名前・存在・テナントを含まない。他テナントが作った表を対象にしても簡易クエリ・拡張クエリで同じ文言（`sql3717` のテスト）。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・同じ Tx で足した列や作った表を使う形 12 種・Parse が失敗する行の SQLSTATE と文言の一致・存在しない表・他テナントの行を入れたうえでのテナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
+- **ゲート位置の確認**: 同じ Tx で足した列・作った表を参照する形でも、簡易クエリの Execute と拡張クエリの全入口は `(0A000, 固定文言)` で一致した。束縛の前へゲートを移す必要はなく、src は変えていない。
+- **対象外**: `LockingSelect`・ビュー経由の DML・`DO` など他の形の Describe と Execute の食い違い（受け皿 #3533・#3691）。PostgreSQL 17 の実機での照合は #3698。
 
 ## #3724 の実装記録（束縛ロールが同じ Tx で作った表へ触れる経路の現状固定。SQL-80 のポインタ。親 #3696）
 
