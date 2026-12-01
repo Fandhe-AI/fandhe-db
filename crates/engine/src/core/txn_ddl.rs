@@ -347,7 +347,7 @@ pub(super) fn check_post_ddl_statement(
         // CONSTRAINT` の索引名の判定）も実行（挿入先スキーマ・内側 SELECT の評価）も共有 write txn を読むため、
         // 同じ Tx で作った表・追加した列・索引を解決できる。内側の文は、write txn を読み取り源に結線した読み取りの
         // 形（下の `post_ddl_insert_select_inner_allowed`。Issue #3695 でルーチン呼び出し・matview・集計＋窓を足した）に限る。
-        // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3533）。再帰 CTE・
+        // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3769）。再帰 CTE・
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
         // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
         ParsedSql::InsertSelect(v) => {

@@ -7361,16 +7361,20 @@ impl EngineCore {
                 read_snap,
             ),
         };
-        // Issue #3695: DDL 済みの Tx の重ね見の区間で Parse した `INSERT ... SELECT` は、Parse 時点の公告列を導けず
-        // （write txn を渡せない）基準を持たない。結果列を持たない文（`RETURNING` 無し）に限り、列の変化が
-        // 起こり得ないので基準なしで通す。`RETURNING` つきは従来どおり固定文言の `0A000`（fail-closed）。
+        // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、Parse の入口が共有 write txn から基準の列を刻印へ保存する
+        // （`parse_sql_prepared_with_declared_in_txn_unscrubbed`）。それでも基準が無い文（Parse 時に束縛できなかった・
+        // write txn を使えない区間で Parse した）は、結果列を持たない文（`RETURNING` 無し）に限り、列の変化が
+        // 起こり得ないので基準なしで通す。`RETURNING` つきは固定文言の `0A000`（fail-closed）。ただし再検証エラーを
+        // 返す場合（`view_stale`）はそのエラーを返す。
         let none_baseline: Option<Vec<crate::sql::exec::ColumnMeta>> = None;
         let old_columns = match stamp.columns.as_ref() {
             Some(c) => c,
             None if insert_select_writer.is_some()
                 && matches!(reparsed.dummy_parsed, ParsedSql::InsertSelect(_))
-                && matches!(derived, Ok(None)) =>
+                && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
+                // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
+                // SQLSTATE のまま返る（基準を持たない準備済み文で固定文言の `0A000` に化けない）。
                 &none_baseline
             }
             None => return Err(Self::refresh_incompatible()),
@@ -7476,6 +7480,30 @@ impl EngineCore {
             txn.write_txn()
         } else {
             None
+        }
+    }
+
+    /// Issue #3695: Describe の 2 経路（Bind 側の `describe_parsed_in_txn_unscrubbed`・Describe(S) 側の
+    /// `describe_prepared_in_txn_observed`）が共有する、write txn から束縛する `INSERT ... SELECT` の取り出し。
+    /// [`Self::insert_select_writer`] が write txn を返す Tx で、永続側の文（`SessionRouted` の永続側の包みは外す）が
+    /// `INSERT ... SELECT` のときだけ `Some`。一時側へ振り分けた文（`!is_persistent()`）は `None`
+    /// （従来経路の `describe_temp_routed` へ落とす。一時表を永続カタログで束縛しない）。
+    fn insert_select_writer_target<'t, 'p>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &'p ParsedSql,
+    ) -> Option<(
+        &'p crate::sql::allowlist::ValidatedInsertSelect,
+        &'t redb::WriteTransaction,
+    )> {
+        let write_txn = Self::insert_select_writer(txn)?;
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::InsertSelect(stmt) => Some((stmt, write_txn)),
+            _ => None,
         }
     }
 
@@ -13177,25 +13205,14 @@ impl EngineCore {
         // `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、重ね見の区間では索引名の判定を確定済みカタログで行えず
         // `0A000` になっていた。実行腕（`insert_select_exec`）と同じく、束縛を共有 write txn から読んで列を公告する
         // （挿入先スキーマ・内側 SELECT の結果列・索引名の判定が同じ読み取り源になる）。
-        if Self::insert_select_writer(txn).is_some() {
-            // 一時側へ振り分けた文（`!is_persistent()`）は従来経路（`describe_temp_routed`）へ落とす。
-            // 永続側の包みだけを外し、一時表を永続カタログで束縛しない。
-            let persistent_inner = match parsed {
-                ParsedSql::SessionRouted(routed) if routed.is_persistent() => Some(routed.inner()),
-                ParsedSql::SessionRouted(_) => None,
-                other => Some(other),
-            };
-            if let (Some(ParsedSql::InsertSelect(stmt)), Some(write_txn)) =
-                (persistent_inner, txn.write_txn())
-            {
-                return self.describe_insert_select_writer(
-                    session,
-                    stmt,
-                    &crate::sql::parser::LiteralSkip::NONE,
-                    &self.result_limits,
-                    write_txn,
-                );
-            }
+        if let Some((stmt, write_txn)) = Self::insert_select_writer_target(txn, parsed) {
+            return self.describe_insert_select_writer(
+                session,
+                stmt,
+                &crate::sql::parser::LiteralSkip::NONE,
+                &self.result_limits,
+                write_txn,
+            );
         }
         self.describe_parsed_in_session_snap(
             session,
@@ -13377,9 +13394,7 @@ impl EngineCore {
             let parsed = reparsed.as_ref().unwrap_or(&prepared.dummy_parsed);
             // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列を共有 write txn から導く
             // （`describe_parsed_in_txn_unscrubbed` と同じ。`ON CONFLICT ON CONSTRAINT` の索引名判定を含む）。
-            if let (ParsedSql::InsertSelect(stmt), Some(w)) =
-                (parsed, Self::insert_select_writer(txn))
-            {
+            if let Some((stmt, w)) = Self::insert_select_writer_target(txn, parsed) {
                 return self.describe_insert_select_writer(
                     session,
                     stmt,

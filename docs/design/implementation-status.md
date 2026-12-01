@@ -2403,5 +2403,5 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 ## Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` の内側の形（SQL-80 のポインタ）
 
 - 内側のルーチン呼び出し（本体の段の拒否へそろえる）・matview の葉・`ON CONFLICT ON CONSTRAINT` の Describe を、DDL 済みの Tx で受理（`txn_ddl.rs`・`core.rs`）。結果・SQLSTATE・文言は DDL を確定させた世界の Tx と一致。
-- `USING PLAN`・集合返却関数・再帰 CTE は DDL に依らない拒否で一致済み（`intentional:`）。ビュー経由の内側と同じ Tx で作った matview の名前は未結線のまま（`tracked: #3533`）。設計記録は `docs/design/explicit-transaction.md` の #3695 の節。
+- `USING PLAN`・集合返却関数・再帰 CTE は DDL に依らない拒否で一致済み（`intentional:`）。ビュー経由の内側と同じ Tx で作った matview・ビューの名前解決は未結線のまま #3769 へ切り出した（`tracked: #3769`）。親は #3533。設計記録は `docs/design/explicit-transaction.md` の #3695 の節。
 - テスト: `sql3695_txn_insert_select_inner_forms.rs`・`sql3551`・`sql80`・`sql3722` の注記更新。

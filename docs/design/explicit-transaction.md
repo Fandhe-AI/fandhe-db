@@ -2615,18 +2615,19 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
 - **固定していない形**: 別テナントが作った public の表は定義が共有のため、alice からも見える（既存の設計。越境の固定は SCHEMA の表で行った）。素の `EXPLAIN INSERT ... SELECT` の確認点の掃引は、確認点が無いため置いていない。
 - **未実施**: PostgreSQL 17 実機照合（#3698）。
 
-## #3695 の実装記録（DDL 済みの Tx の `INSERT ... SELECT` の内側が許可リスト外だった形。SQL-80 のポインタ。親 #3694）
+## #3695 の実装記録（DDL 済みの Tx の `INSERT ... SELECT` の内側が許可リスト外だった形。SQL-80 のポインタ。親 #3533）
 
 - **原則**: 内側 SELECT の各形の結果・SQLSTATE・文言を、同じ DDL を autocommit で先に確定させた世界の Tx（オラクル）とそろえる。
 - **判定**（`txn_ddl.rs` の `post_ddl_insert_select_inner_allowed`）: 最上位の読み取りと共有する `post_ddl_read_allowed` に内側専用の形を足した。最上位の読み取りには使わない（最上位のビュー・matview・集計＋窓の読みは閉じたまま）。`INSERT ... SELECT` の本体と `EXPLAIN INSERT ... SELECT` の両方がこの判定を使う。
   - ルーチンを呼ぶ `ConstSelect`: ゲートの固定文言ではなく、本体の段（`const_select::run`）がオラクルと同じ文言（`calling a LANGUAGE sql or plpgsql function is not supported in this context`）で拒否する。素の `EXPLAIN` は束縛だけで受理される（オラクルと同じ）。
   - matview の葉（`origin: View` で本文が `MaterializedView`）: 実行は既存の `BufferedView` の腕が write txn 上で行い、`matview::execute_read` が読み手の文脈の実体だけを読む。
-  - 集計 SELECT に窓関数をかける経路（`GroupedWindow`）: 本文が許可する形のときだけ受理する。現在の構文では挿入先の列へ値を割り当てる形を組めず、結合テストでは固定できていない。
+  - 集計 SELECT に窓関数をかける経路（`GroupedWindow`）: 本文が許可する形のときだけ受理する。`sql3551` の `grouped_window_insert_select_after_ddl_sees_tx_local_tables_and_columns` が、Describe の列メタ・挿入した行・簡易クエリとの一致で固定する（Describe の writer ゲート `wired` から `GroupedWindow` の腕を外すと落ちる。`BufferedView` の腕の `body_writer` は重ね見が同じ表・列を引くため、この形では外しても結果が変わらず観測できない防御の層）。
   - 列挙した形だけを `true` にし、新しい variant は `false`（fail-closed）に倒す。
 - **Describe**: `describe_parsed_in_session_src` の writer ゲートに matview の葉と `GroupedWindow` を足し、`BufferedView` の腕は照合順序の検査と本文の列導出に writer を通す。`describe_parsed_in_txn_unscrubbed` は、DDL を積んだ Tx（`removed`・`schema_changed`・guarded でない）の `INSERT ... SELECT` を `bind_insert_select(writer = write txn)` で束縛する。これで `ON CONFLICT ON CONSTRAINT` の Describe が重ね見の区間でも通り、簡易クエリと同じ結果になる（主キー制約名は受理、一意索引名・存在しない名前は `42704`）。`reject_index_derived_conflict_constraint` の重ね見での `0A000` は防御の層として残す。
-- **DDL に依らない拒否**（形・SQLSTATE が DDL の有無で変わらず、DDL 済みの Tx は DDL なしの Tx と一致する。SQL-80 の結線の対象外）: 内側の `USING PLAN`（`0A000`。`insert-select.md` が設計として記録）、FROM の集合返却関数（`42601`）、再帰 CTE（`0A000`）。autocommit の挙動を変えるかどうかは別の設計判断で、本件では変えない。
-- **結線しなかった形（受け皿 #3533）**:
+- **DDL に依らない拒否**（形・SQLSTATE が DDL の有無で変わらず、DDL 済みの Tx は DDL なしの Tx と一致する。SQL-80 の結線の対象外）: 内側の `USING PLAN`（`0A000`。`insert-select.md` が設計として記録）、FROM の集合返却関数（`42601`）、再帰 CTE（`0A000`）。autocommit でも同じ拒否のため、DDL 済みの Tx は比較対象の世界（DDL を先に確定させた世界の Tx）と同じ拒否（SQLSTATE・文言）を `intentional:` で固定する（autocommit の挙動を変えるかどうかは別の設計判断で、本件では変えない）。
+- **結線しなかった形（受け皿 #3769。Issue #3695 の受入基準の改訂で切り出した）**:
   - 評価後射影形ビュー・単純形ビュー経由の内側: 解析の段の `Storage::view_definition` の重ね見のゲート（固定文言 `reading a view after DDL ...`）が全文種で共有されており、最上位の読み取り・DML・COPY・DECLARE が範囲外のまま開くため外していない。内側の解析だけを write txn に向ける案（`ViewWriteSnapshot` を `SessionRelationLookup` に渡す）は、解析の入口から検証・再 Parse の経路まで引数を通す変更で範囲が大きく、権限判定が確定済みの ACL を読む点の確認も要るため見送った。
   - 同じ Tx で作った matview・ビューの名前: 解析の段が確定済みカタログから引くため `42P01`（オラクルは受理）。
-- **テスト**: `tests/sql_t40_up/sql3695_txn_insert_select_inner_forms.rs`（形 × DDL の種類〔`ALTER TABLE ADD COLUMN`・`CREATE TABLE`・`DROP TABLE`〕× 本体・`EXPLAIN`・`EXPLAIN ANALYZE` を、オラクルとの一致と絶対値で固定。部分適用なし・別テナントの実体が混ざらないこと）と、`sql3551` の拡張クエリの固定。拒否の注記は、DDL に依らない拒否を `intentional:`、結線しなかった形を `tracked: #3533` にした。
+- **テスト**: `tests/sql_t40_up/sql3695_txn_insert_select_inner_forms.rs`（形 × DDL の種類〔`ALTER TABLE ADD COLUMN`・`CREATE TABLE`・`DROP TABLE`〕× 本体・`EXPLAIN`・`EXPLAIN ANALYZE` を、オラクルとの一致と絶対値で固定。部分適用なし・別テナントの実体が混ざらないこと）と、`sql3551` の拡張クエリの固定。拒否の注記は、DDL に依らない拒否（`USING PLAN`・集合返却関数・再帰 CTE）を `intentional:`、結線しなかったビュー系を `tracked: #3769` にした。`sql3551` には、一時カタログを持つセッションの Describe(S)・Bind、`RETURNING` つき `ON CONFLICT ON CONSTRAINT`、`GroupedWindow` の Describe の固定も足した。Describe の 2 経路（Bind 側・Describe(S) 側）は `insert_select_writer_target` で永続側の取り出し（`SessionRouted` の永続側の包みを外し、一時側の文は従来経路へ）を共有する。一時表に触れる `INSERT ... SELECT` は Parse の入口が `0A000` で拒否するため、一時側の文がこの取り出しへ届くことは無く、`None` の腕は防御の層である。
+- **Parse 時の基準列の保存**（レビュー指摘への追加の src 変更）: DDL 済みの Tx の重ね見の区間で Parse した `INSERT ... SELECT` は、Parse の入口が write txn を持たず公告列を導けなかった。そのため後続の DDL で版が古くなった後の再解決（Describe(S)・Bind）が、列が変わらなくても固定文言の `0A000` になっていた（`RETURNING` つきの `ON CONFLICT ON CONSTRAINT` を含む）。`parse_sql_prepared_with_declared_in_txn_unscrubbed` が、Describe と同じ読み取り源（共有 write txn）から基準の列を刻印へ保存する。導けない文（束縛エラー等）は基準なしのままで、再解決が `RETURNING` なしなら通し、`RETURNING` つきは固定文言の `0A000` に倒す。ただし再検証エラー（`42704` 等）を返す場合は、基準の有無に依らず簡易クエリと同じ SQLSTATE をそのまま返す（`refresh_prepared_src_view`）。
 - **未実施**: 確認点の掃引（`57014`）・権限の主体別の表・PostgreSQL 17 実機照合（#3698）・拡張クエリの portal の再計画（#3697）。トリガ本体の読み取り元は #3692。

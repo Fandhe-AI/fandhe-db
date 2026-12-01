@@ -874,56 +874,72 @@ fn insert_select_with_using_plan_inner_after_ddl_is_rejected_with_0a000() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
 }
 
-/// 内側が matview の形は DDL 済みの Tx で受理され（Issue #3695）、2 行が入る。ビュー展開は解析の段の重ね見のゲートが
-/// 閉じたまま `0A000`（Tx は Failed で何も書かれない。受け皿は #3533）。
-// tracked: #3533
+/// 内側が matview の形は DDL 済みの Tx で受理され（Issue #3695）、2 行が入る。
 #[test]
-fn insert_select_from_matview_after_ddl_is_accepted_and_view_is_rejected_with_0a000() {
-    let (core, _guard) = new_core("sql80-ins-sel-views");
+fn insert_select_from_matview_after_ddl_is_accepted() {
+    let (core, _guard) = new_core("sql80-ins-sel-matview");
     let mut session = ddl_session();
     seed_source_t(&core, &mut session);
-    core.execute_sql_in_session(
-        &ctx("alice"),
-        &mut session,
-        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
-    )
-    .expect("create u");
     for ddl in [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE MATERIALIZED VIEW mv AS SELECT id, body FROM t",
+    ] {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
+            .expect("setup");
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO u (id, body) SELECT id, body FROM mv",
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
+        2
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
+}
+
+/// 内側がビュー（単純形）の形は、解析の段の重ね見のゲートが閉じたまま `0A000`（Tx は Failed で何も書かれない。
+/// オラクルは受理。受け皿は #3769）。
+// tracked: #3769
+#[test]
+fn insert_select_from_view_after_ddl_is_rejected_with_0a000() {
+    let (core, _guard) = new_core("sql80-ins-sel-view");
+    let mut session = ddl_session();
+    seed_source_t(&core, &mut session);
+    for ddl in [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE VIEW vw AS SELECT id, body FROM t",
     ] {
         core.execute_sql_in_session(&ctx("alice"), &mut session, ddl)
-            .expect("create view");
+            .expect("setup");
     }
-    for (sql, accepted) in [
-        ("INSERT INTO u (id, body) SELECT id, body FROM mv", true),
-        ("INSERT INTO u (id, body) SELECT id, body FROM vw", false),
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(
-            &core,
-            &mut session,
-            &mut txn,
-            "ALTER TABLE t ADD COLUMN extra TEXT",
-        );
-        if accepted {
-            tx_ok(&core, &mut session, &mut txn, sql);
-            assert_eq!(
-                tx_rows(&core, &mut session, &mut txn, "SELECT id FROM u"),
-                2
-            );
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        } else {
-            assert_eq!(
-                tx_code(&core, &mut session, &mut txn, sql),
-                "0A000",
-                "{sql}"
-            );
-            assert_eq!(txn.status(), TransactionStatus::Failed);
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-        }
-    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let sql = "INSERT INTO u (id, body) SELECT id, body FROM vw";
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM u"), Ok(0));
 }
 
