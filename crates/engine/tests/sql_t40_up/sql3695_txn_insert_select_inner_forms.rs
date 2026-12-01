@@ -180,7 +180,13 @@ fn inner_forms_after_ddl_match_the_committed_ddl_oracle() {
                 let want_oracle = verdict(&oracle, &mut os, &mut otxn, sql);
                 assert_eq!(got, want_oracle, "{ddl}: {sql}");
                 if *want == "explain" {
+                    // 受理される EXPLAIN は、計画の中身（挿入ノードと内側が SELECT であること）まで固定する。
                     assert!(got.starts_with("explain["), "{ddl}: {sql}: {got}");
+                    assert!(got.contains(r#"Text("insert")"#), "{ddl}: {sql}: {got}");
+                    assert!(
+                        got.contains(r#"Text("insert_source: select")"#),
+                        "{ddl}: {sql}: {got}"
+                    );
                 } else {
                     assert_eq!(&got, want, "{ddl}: {sql}");
                 }
@@ -364,5 +370,90 @@ fn rollback_to_a_savepoint_before_ddl_switches_the_view_gate_back_and_forth() {
     );
     assert_eq!(verdict(&core, &mut s, &mut txn, sql), VIEW_GATE);
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(probe_auto(&core, "alice", "SELECT id FROM t"), "");
+}
+
+/// 計画の行（所要時間の行は除く。`verdict` の表示と同じ形）。
+const INSERT_SELECT_PLAN: &str = r#"[Text("insert")]|[Text("insert_source: select")]|[Text("on_conflict: none")]|[Text("returning: none")]|[Text("operation_id: none")]"#;
+const SCAN_TAIL: &str = r#"[Text("-> select")]|[Text("     scalar_plan: plain_scan")]|[Text("     access_path: full_scan")]"#;
+
+/// 許可される内側（表の読み取り）の `EXPLAIN`・`EXPLAIN ANALYZE` は、DDL 済みの Tx でオラクルと一致し、計画の全行を
+/// 絶対値で固定する（挿入ノード・内側が SELECT・走査の種類。`ANALYZE` は実行行数・ループ数の行を含む）。
+#[test]
+fn explain_of_a_table_inner_after_ddl_has_the_expected_plan() {
+    let ddl = "ALTER TABLE u ADD COLUMN extra TEXT";
+    let (core, _g, mut s) = world("sql3695-plan", None);
+    let (oracle, _og, mut os) = world("sql3695-plan-oracle", Some(ddl));
+    for (pre, want) in [
+        (
+            "EXPLAIN",
+            format!("explain[{INSERT_SELECT_PLAN}|{SCAN_TAIL}]"),
+        ),
+        (
+            "EXPLAIN ANALYZE",
+            format!(
+                r#"explain[{INSERT_SELECT_PLAN}|[Text("actual_rows: 0")]|[Text("actual_loops: 1")]|{SCAN_TAIL}]"#
+            ),
+        ),
+    ] {
+        let sql = format!("{pre} INSERT INTO t (id, body) SELECT id, body FROM u");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        tx_ok(&core, "alice", &mut s, &mut txn, ddl);
+        let got = verdict(&core, &mut s, &mut txn, &sql);
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        let mut otxn = oracle.new_session_transaction();
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
+        let want_oracle = verdict(&oracle, &mut os, &mut otxn, &sql);
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
+        assert_eq!(got, want_oracle, "{sql}");
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
+/// ビュー経由の内側の `EXPLAIN`・`EXPLAIN ANALYZE` も、DDL 済みの Tx では本体と同じ固定文言の拒否（解析の段の重ね見の
+/// ゲート。受け皿 #3769）。オラクルの結果は絶対値で対照する: 単純形ビューは計画を返し、`ORDER BY ... LIMIT` つきの
+/// ビューは `42601`。
+// tracked: #3769
+#[test]
+fn view_inner_explain_forms_after_ddl_stay_rejected_while_the_oracle_follows_its_own_rule() {
+    let ddl = "ALTER TABLE u ADD COLUMN extra TEXT";
+    let (core, _g, mut s) = world("sql3695-vexp", None);
+    let (oracle, _og, mut os) = world("sql3695-vexp-oracle", Some(ddl));
+    let plain = |analyze: bool| {
+        let actual = if analyze {
+            r#"|[Text("actual_rows: 0")]|[Text("actual_loops: 1")]"#
+        } else {
+            ""
+        };
+        format!("explain[{}{actual}|{SCAN_TAIL}]", INSERT_SELECT_PLAN)
+    };
+    for (view, analyze, want_oracle) in [
+        ("vw", false, plain(false)),
+        ("vw", true, plain(true)),
+        ("vv", false, MV_EXPLAIN.to_string()),
+        ("vv", true, MV_EXPLAIN.to_string()),
+    ] {
+        let pre = if analyze {
+            "EXPLAIN ANALYZE"
+        } else {
+            "EXPLAIN"
+        };
+        let sql = format!("{pre} INSERT INTO t (id, body) SELECT id, body FROM {view}");
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        tx_ok(&core, "alice", &mut s, &mut txn, ddl);
+        assert_eq!(verdict(&core, &mut s, &mut txn, &sql), VIEW_GATE, "{sql}");
+        assert_eq!(txn.status(), TransactionStatus::Failed);
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        let mut otxn = oracle.new_session_transaction();
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "BEGIN");
+        assert_eq!(
+            verdict(&oracle, &mut os, &mut otxn, &sql),
+            want_oracle,
+            "oracle: {sql}"
+        );
+        tx_ok(&oracle, "alice", &mut os, &mut otxn, "ROLLBACK");
+    }
     assert_eq!(probe_auto(&core, "alice", "SELECT id FROM t"), "");
 }

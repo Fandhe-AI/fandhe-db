@@ -1743,6 +1743,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **許可リスト**: `check_post_ddl_statement` に `INSERT ... SELECT` の腕を足した。内側の文の種類は `post_ddl_read_allowed` で判定し、最上位の
   読み取りの判定と共有する。内側が再帰 CTE・評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN` のときは従来どおり `0A000`
   （受け皿は #3533）。SCHEMA の DDL の後の扱いは変えない。`dropped` の Tx（#3549）の `INSERT ... SELECT` は受理し、トリガ判定（`check_post_ddl_triggers`）は `INSERT ... VALUES` と同じく対象表の INSERT（`ON CONFLICT DO UPDATE` は UPDATE も）を数える（#3549 マージ後の統合時に追加）。
+  （履歴の記録。#3695 でルーチン呼び出し・matview・集計＋窓を受理に変え、`USING PLAN`・集合返却関数・再帰 CTE は DDL に依らない拒否として固定した。評価後射影形ビュー・単純形ビューは #3769。「#3695 の実装記録」）
 - **`ON CONFLICT ON CONSTRAINT`**: `reject_index_derived_conflict_constraint` が読み取り源（共有 write txn または確定済み）を受ける。write txn の
   索引カタログを引く既存の `unique_index_def_for_table_in_txn` を共有する（`ALTER TABLE DROP CONSTRAINT` と同じ判定）。`CREATE UNIQUE INDEX` 由来の
   名前と存在しない名前は `42704`、同じ Tx で作った制約名（`CREATE TABLE` の PK・`CONSTRAINT .. UNIQUE`・`ALTER TABLE ADD CONSTRAINT`）は受理する。

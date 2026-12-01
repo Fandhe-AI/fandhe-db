@@ -926,8 +926,10 @@ fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
 /// Issue #3695 レビュー指摘: 一時表を持つセッションの DDL 済みの Tx で、一時表を挿入先にした `INSERT ... SELECT` は
 /// 一時側へ振り分けられず Parse で `0A000` に拒否され（永続カタログで束縛されない）、永続表向けの文は
 /// 永続側の包みを外して Describe の列が永続表で決まる（`RETURNING` の列は永続表 `t` の `id`）。
+/// 一時表の挿入先の `0A000` は DDL に依らず、autocommit・DDL を積んでいない Tx も同じ SQLSTATE・文言
+/// （`docs/design/insert-select.md` の「3. 内側 SELECT の検証」）。
+// intentional: docs/design/insert-select.md
 #[test]
-// tracked: #3533
 fn insert_select_describe_after_ddl_with_a_temp_catalog_never_binds_the_temp_target_persistently() {
     let (core, _guard) = new_core("sql3695-temp-describe");
     let mut session = session_for("alice");
@@ -948,6 +950,31 @@ fn insert_select_describe_after_ddl_with_a_temp_catalog_never_binds_the_temp_tar
     )
     .expect_err("temp target is rejected");
     assert_eq!(rejected.wire_code(), "0A000");
+    let want = "feature not supported: this statement is not supported on temporary tables";
+    assert_eq!(rejected.to_string(), want);
+    // 比較対象: autocommit と、DDL を積んでいない Tx の Parse・簡易クエリも同じ拒否。
+    let temp_sql = "INSERT INTO tt (k) SELECT k FROM tt RETURNING k";
+    let auto = core
+        .execute_sql_in_session(&ctx("alice"), &mut session, temp_sql)
+        .expect_err("autocommit rejects");
+    assert_eq!(
+        (auto.wire_code(), auto.to_string()),
+        ("0A000", want.to_string())
+    );
+    let mut plain = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut plain, "BEGIN");
+    let plain_parse = parse(&core, &session, &plain, temp_sql).expect_err("plain tx parse");
+    assert_eq!(
+        (plain_parse.wire_code(), plain_parse.to_string()),
+        ("0A000", want.to_string())
+    );
+    let plain_simple =
+        simple(&core, "alice", &mut session, &mut plain, temp_sql).expect_err("plain tx");
+    assert_eq!(
+        (plain_simple.wire_code(), plain_simple.to_string()),
+        ("0A000", want.to_string())
+    );
+    simple_ok(&core, "alice", &mut session, &mut plain, "ROLLBACK");
     let prepared = parse(
         &core,
         &session,
@@ -967,6 +994,79 @@ fn insert_select_describe_after_ddl_with_a_temp_catalog_never_binds_the_temp_tar
         .expect("returning columns");
     assert_eq!(cols.len(), 1);
     assert!(format!("{:?}", cols[0]).contains("id"), "{cols:?}");
+}
+
+/// Parse 時に保存した基準列が、巻き戻された定義のまま通らない（fail-closed）。重ね見の区間で DDL を積んで `RETURNING *` つきの
+/// `INSERT ... SELECT` を Parse し、DDL の前の SAVEPOINT へ `ROLLBACK TO` してから Describe(S)・Bind する（Issue #3695）。
+/// - 列を足した `ADD COLUMN` の巻き戻し: 準備済み文の公告列（3 列）と現在の列（2 列）が違うため、PostgreSQL の
+///   `cached plan must not change result type` と同じ固定文言の `0A000`。古い 3 列で行を返さない。簡易クエリは今の 2 列で通る。
+/// - 同じ Tx で作った表への挿入の巻き戻し: 表が無いので、Describe(S)・Bind・簡易クエリとも `42P01`。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn parse_time_baseline_columns_do_not_outlive_a_rolled_back_definition() {
+    const CACHED_PLAN: &str =
+        "0A000: feature not supported: cached plan must not change result type or parameter types; re-prepare the statement";
+    let cases: [(&str, &str, &str, bool); 2] = [
+        (
+            "ALTER TABLE t ADD COLUMN extra TEXT",
+            "t",
+            CACHED_PLAN,
+            true,
+        ),
+        (
+            "CREATE TABLE n (id BIGINT PRIMARY KEY, body TEXT, extra TEXT)",
+            "n",
+            "42P01: undefined table: n",
+            false,
+        ),
+    ];
+    for (k, (ddl, table, want_extended, simple_ok_expected)) in cases.into_iter().enumerate() {
+        let (core, _guard) = new_core(&format!("sql3551-baseline-{k}"));
+        let mut session = session_for("alice");
+        for q in [
+            CREATE_T,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO u (id, body) VALUES (1, 'a'), (2, 'b')",
+        ] {
+            core.execute_sql_in_session(&ctx("alice"), &mut session, q)
+                .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        let sql = format!("INSERT INTO {table} (id, body) SELECT id, body FROM u RETURNING *");
+        let mut txn = core.new_session_transaction();
+        for q in ["BEGIN", "SAVEPOINT sp", ddl] {
+            simple_ok(&core, "alice", &mut session, &mut txn, q);
+        }
+        let prepared = parse(&core, &session, &txn, &sql).expect("parse in the overlay section");
+        simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK TO sp");
+        let described = core.describe_prepared_in_txn(&session, &txn, &prepared);
+        assert_eq!(
+            described
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", e.wire_code())),
+            Err(want_extended.to_string()),
+            "describe(S): {ddl}"
+        );
+        let bound = bind(&core, &session, &txn, &prepared, &[]);
+        assert_eq!(
+            bound
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| format!("{}: {e}", e.wire_code())),
+            Err(want_extended.to_string()),
+            "bind: {ddl}"
+        );
+        // 簡易クエリ（今の定義で実行する）。
+        let simple_result = simple(&core, "alice", &mut session, &mut txn, &sql);
+        if simple_ok_expected {
+            let text = outcome_text(&simple_result);
+            assert!(text.contains(ON_CONSTRAINT_ID_BODY), "{text}");
+            assert!(!text.contains("extra"), "{text}");
+        } else {
+            assert_eq!(outcome_text(&simple_result), want_extended);
+        }
+        let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    }
 }
 
 /// DROP の後に同名の表を作り直した Tx（`removed`）の拡張クエリは、簡易クエリと同じく `0A000` で拒否する。
@@ -1175,29 +1275,28 @@ fn parse_before_ddl_then_describe_and_bind_of_on_constraint_insert_select_is_acc
         );
         simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
         let mut txn = on_constraint_world(&core, &mut session);
-        let prepared = parse(&core, &session, &txn, &sql);
-        // Parse の入口が既に拒否するか、Describe(S)・Bind が拒否するか。どの段でも `42704`。
-        let code = match prepared {
-            Err(e) => e.wire_code(),
-            Ok(p) => {
-                simple_ok(
-                    &core,
-                    "alice",
-                    &mut session,
-                    &mut txn,
-                    "CREATE TABLE z (id BIGINT PRIMARY KEY)",
-                );
-                let d = core.describe_prepared_in_txn(&session, &txn, &p);
-                let b = bind(&core, &session, &txn, &p, &[]);
-                assert_eq!(
-                    d.as_ref().err().map(|e| e.wire_code()),
-                    Some("42704"),
-                    "describe(S): {name}"
-                );
-                b.err().map(|e| e.wire_code()).unwrap_or("accepted")
-            }
-        };
-        assert_eq!(code, "42704", "extended: {name}");
+        // Parse は受理される（Parse 時の列の導出が失敗した文は基準を持たない）。基準なしの再解決でも、再検証エラーは
+        // 固定文言の `0A000` に化けず、簡易クエリと同じ `42704`（`refresh_prepared_src_view` の `view_stale` の緩和）。
+        let prepared = parse(&core, &session, &txn, &sql).expect("parse is accepted");
+        simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "CREATE TABLE z (id BIGINT PRIMARY KEY)",
+        );
+        let d = core.describe_prepared_in_txn(&session, &txn, &prepared);
+        assert_eq!(
+            d.as_ref().err().map(|e| e.wire_code()),
+            Some("42704"),
+            "describe(S): {name}"
+        );
+        let b = bind(&core, &session, &txn, &prepared, &[]);
+        assert_eq!(
+            b.err().map(|e| e.wire_code()),
+            Some("42704"),
+            "bind: {name}"
+        );
         simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     }
 }
