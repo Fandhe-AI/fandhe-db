@@ -122,6 +122,23 @@ pub(super) struct SchemaTargetRecheck {
     pub(super) missing: fn(crate::catalog::CatalogError) -> SqlSurfaceError,
 }
 
+/// txn の `DROP INDEX`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #3725）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` にし、呼び出し元が `IF EXISTS` の no-op 成功か `42704` に
+/// 振り分ける。カタログの読み取り・ストレージの失敗やキャンセルは不在扱いにせず、既存の
+/// [`crate::sql::ddl::map_drop_index_error`] のエラー契約（内部エラー・キャンセル等）のまま伝播する（fail-closed）。
+fn map_drop_index_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_index_error(other),
+    }
+}
+
 /// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
 ///
 /// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
@@ -1192,9 +1209,7 @@ impl EngineCore {
                         stmt.name(),
                         SchemaTargetRecheck {
                             require_create: false,
-                            missing: |_| SqlSurfaceError::UndefinedObject {
-                                name: String::new(),
-                            },
+                            missing: map_drop_index_schema_recheck_error,
                         },
                     ) {
                         Ok(()) => {}

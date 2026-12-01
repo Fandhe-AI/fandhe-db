@@ -336,6 +336,7 @@ fn if_exists_noops_do_not_close_the_transaction() {
 }
 
 /// 閉じる側の印: SCHEMA 配下の `DROP INDEX` の後の非 DDL 文は `0A000`（`removed`）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn drop_index_closes_later_statements() {
     let (core, _g) = new_core("sql3725-marks");
