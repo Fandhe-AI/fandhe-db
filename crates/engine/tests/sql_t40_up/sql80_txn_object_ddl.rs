@@ -654,8 +654,8 @@ fn view_over_a_table_created_in_the_same_txn_commits_atomically() {
     assert_eq!(auto_code(&core, "alice", "SELECT id FROM u"), "42P01");
 }
 
-// CREATE OR REPLACE VIEW は DDL を積む前なら受理する（Issue #3554）。DDL 後の列別名／CHECK OPTION・OR REPLACE は拒否。
-// tracked: #3533
+// CREATE OR REPLACE VIEW は DDL を積む前なら受理する（Issue #3554）。DDL 後の OR REPLACE は拒否のまま。
+// tracked: #3701
 #[test]
 fn view_forms_after_ddl_are_rejected_fail_closed() {
     let (core, _g) = new_core("sql3315-view-unsupported");
@@ -672,21 +672,48 @@ fn view_forms_after_ddl_are_rejected_fail_closed() {
     );
     rollback(&core, &mut session, &mut txn);
 
-    for sql in [
-        "CREATE VIEW v2 (a, b) AS SELECT id, n FROM t",
-        "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t",
-    ] {
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, sql),
-            "0A000",
-            "{sql}"
-        );
-        rollback(&core, &mut session, &mut txn);
-    }
+    let sql = "CREATE OR REPLACE VIEW v AS SELECT id, n FROM t";
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, sql),
+        "0A000",
+        "{sql}"
+    );
+    rollback(&core, &mut session, &mut txn);
     assert_eq!(auto_code(&core, "alice", "DROP SEQUENCE zz"), "42P01");
+}
+
+// DDL を積んだ後の列別名つき CREATE VIEW は共有 write txn の上で事前検査して受理する（Issue #3750）。
+#[test]
+fn view_with_column_aliases_after_ddl_is_accepted() {
+    let (core, _g) = new_core("sql3750-view-aliases-after-ddl");
+    let mut session = ddl_session();
+    auto_ok(&core, "alice", CREATE_T);
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE VIEW v2 (a, b) AS SELECT id, n FROM t",
+    );
+    rollback(&core, &mut session, &mut txn);
+    assert_eq!(auto_code(&core, "alice", "SELECT a FROM v2"), "42P01");
+
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "CREATE SEQUENCE zz");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE VIEW v2 (a, b) AS SELECT id, n FROM t",
+    );
+    commit(&core, &mut session, &mut txn);
+    auto_ok(&core, "alice", "SELECT a, b FROM v2");
 }
 
 #[test]

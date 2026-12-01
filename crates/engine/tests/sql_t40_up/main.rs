@@ -85,6 +85,7 @@ mod sql3745_common;
 mod sql3745_param_type_matrix;
 mod sql3745_scenarios;
 mod sql3745_tenants;
+mod sql3750_txn_create_view_precheck;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

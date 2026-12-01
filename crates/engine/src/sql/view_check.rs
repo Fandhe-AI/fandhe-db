@@ -223,8 +223,8 @@ pub(crate) fn check_declaration(
 
 /// [`check_declaration`] の読み取り元を選べる入口（Issue #3728・SQL-80）。`writer` が `None` なら
 /// 従来どおり確定済みカタログ、`Some(w)` なら共有 write txn から基表・ビューを引く。write txn 側は
-/// 読み取り専用の `ReadSource` 経由だけで、表を作らず世代キャッシュにも載せない。本番の呼び出し元は
-/// 現状すべて `None`（Tx 内の受理は #3750 が `Some` を渡して行う）。
+/// 読み取り専用の `ReadSource` 経由だけで、表を作らず世代キャッシュにも載せない。本番の呼び出し元のうち、
+/// DDL を積んだ Tx の `CREATE VIEW`（`core/txn_ddl_objects.rs`。Issue #3750）が `Some` を渡し、それ以外は `None`。
 pub(crate) fn check_declaration_src(
     storage: &crate::storage::Storage,
     writer: Option<&redb::WriteTransaction>,

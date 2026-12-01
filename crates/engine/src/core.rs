@@ -13534,7 +13534,7 @@ impl EngineCore {
     }
 
     /// [`Self::plan_replace_view`] の読み取り元を選べる本体（Issue #3728・SQL-80）。`writer` が `None` なら
-    /// 確定済みカタログ（本番の呼び出し元はすべてこちら）、`Some(w)` なら旧定義・循環・指紋・出力列の
+    /// 確定済みカタログ（本番の呼び出し元はすべてこちら。#3750 後も `None` のみ）、`Some(w)` なら旧定義・循環・指紋・出力列の
     /// 導出を共有 write txn から行う。Tx 内の受理（`CREATE OR REPLACE VIEW` を DDL の後に通す）は #3701 の
     /// 子が `Some` を渡して行う。
     pub(super) fn plan_replace_view_src(
@@ -13779,11 +13779,11 @@ impl EngineCore {
     }
 
     /// [`Self::check_create_view_column_aliases`] の読み取り元を選べる本体（Issue #3728・SQL-80）。
-    /// `writer` が `None` なら確定済みカタログ（従来の経路。本番の呼び出し元はすべてこちら）、`Some(w)` なら
+    /// `writer` が `None` なら確定済みカタログ（従来の経路。DDL を積んでいない Tx と autocommit）、`Some(w)` なら
     /// 基表・ビューの解決と本文の Describe を共有 write txn から行う（読み取り専用の `ReadSource` 経由。
     /// 世代キャッシュには載せない）。write txn 側では、Describe が未結線の文の形を `0A000` で拒否する
     /// 既存の規則（`describe_parsed_in_session_src`）に従うため、古い確定済みの内容で検査を通さない。
-    /// Tx 内の受理は #3750 が `Some` を渡して行う。
+    /// DDL を積んだ Tx の `CREATE VIEW` の腕が `Some` を渡して受理する（Issue #3750）。
     fn check_create_view_column_aliases_src(
         &self,
         session: &crate::sql::mode::SessionState,

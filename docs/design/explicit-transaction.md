@@ -3055,3 +3055,28 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
 - **D4 write txn の経路が見ないもの（後続への申し送り）**: (a) 同じ Tx で作った関数（`has_function_ddl`。UDF はセッションのレジストリを使う）。(b) 確定済みカタログに頼る `TableLookup for Storage` の、DDL 済みの Tx のビュー読みを `0A000` にする門。`ViewWriteSnapshot` はこの門を持たず write txn のビュー定義をそのまま返す。同じ Tx のビューを本文が参照する形を受理してよいかは #3750 が決める（#3693 と関連）。
 - **テスト**: `core/view_precheck_source_tests.rs`。write txn と確定済みで差が出る形（足した列・Tx で作った表・Statement 形の本文・更新できない基底への CHECK OPTION・旧定義・循環・指紋の照合）、DDL を積んでいない Tx での両読み取り元の同値、DDL 後の `0A000` と文言の固定、3 テナント（alice・bob・carol）で他テナントの行・SCHEMA・オブジェクトの有無が結果・文言を変えないこと。検査はカタログだけを読み行を読まない。
 - **対象外**: Tx 内の受理は #3750 と #3701 の子。
+
+## #3750 の実装記録（DDL を積んだ Tx の列別名つき・`WITH CHECK OPTION` つき `CREATE VIEW`。SQL-80・TABLE-41・TABLE-43 のポインタ。親 #3701）
+
+Issue #3728 で用意した write txn の読み取り元（`check_create_view_column_aliases_src`・`view_check::check_declaration_src`）に、DDL を積んだ Tx の `CREATE VIEW` が `Some(w)` を渡して受理する。
+
+- **D1 受理の条件**: 列別名・CHECK OPTION のどちらかを持つ `CREATE VIEW` について、writer を取る前に、関数の DDL（`has_function_ddl`）・権限等の DDL（`guarded`）・`removed`・SCHEMA の DDL の後を従来の固定文言の `0A000` で拒否する（受け皿は #3713・#3693）。DDL を積んでいない Tx は従来どおり確定済みカタログ（`None`）で検査する。それ以外の DDL 済みの Tx（`dropped` を含む）は、writer を取り作成先を再判定した後に write txn の上で検査し、失敗は `mark_ddl_started` の前に返る（`ROLLBACK TO` で復帰できる）。
+- **D2 本文がビューを指す形**: 本文の relation（`view_body_relations` と基表）が write txn 上でビューまたは matview なら固定文言の `0A000`（受け皿は #3693）。確定済みカタログの `TableLookup` が持つ「DDL 済みの Tx のビュー読み」の門と結果をそろえ、ビュー展開が確定済みカタログへ落ちる経路を残さない。判定はカタログの有無だけで決まる。
+- **D3 残る拒否**: 関数・guarded・`removed` の後、本文がビューを指す形、Describe が未結線の本文（#3533）、`CREATE OR REPLACE VIEW`（#3701）。文言は対象の有無・名前に依存しない。
+- **観測**: 列が DROP された基表への別名は、オラクル（DDL を確定した世界）と同じ結果になる（テストはオラクルとの一致で固定）。
+
+カタログの読み取り箇所:
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `require_creation_target`（writer の取得後に再判定） | 既存どおり | 判定順を変えない |
+| `check_view_body` | 字句だけ | カタログを読まない |
+| `body_reads_a_view_in_txn` | write txn（`view_definition_in`・`materialized_view_definition_in`） | 最新の確定状態＋同じ Tx の変更 |
+| `view_body_output_names` | write txn（`ViewWriteSnapshot`・Describe の writer） | 同上。Describe 未結線の形は `0A000` |
+| `check_declaration_src` | write txn（`ViewWriteSnapshot`・`get_table_schema_in_txn`） | 同上 |
+| `create_view_in_txn` | write txn | 作成本体 |
+| `list_triggers` | 経路に無い | `view_check`・`view_updatable` から呼ばれない |
+
+DDL を積んだ Tx は writer を排他的に保持するため他者は commit できず、write txn は最新の確定状態に同じ Tx の変更を重ねたものに等しい。検査はカタログだけを読み、行・ACL・テナント別の状態を読まない。
+
+束縛ロール: 本変更は `require_ddl`・`require_creation_target` の順と writer 取得後の再判定を変えず、権限の無い主体を受理へ広げない。主体ごとの結果の表（簡易・拡張）の固定は未実施で、ACL の対象が DDL 済みの Tx の事前検査へ届く場合の扱いは要判断（受け皿は #3713）。

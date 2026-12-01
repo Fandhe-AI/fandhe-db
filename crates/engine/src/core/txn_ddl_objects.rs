@@ -13,9 +13,12 @@
 //! writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。本体が失敗した Tx は `Failed` になる。
 //!
 //! 未対応の形（fail-closed の `0A000`。受け皿は #3533・#3555）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
-//! 作成・削除・改名（F2）、DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW`・`CREATE OR REPLACE VIEW`・
-//! 要素つき `CREATE SCHEMA`（確定済みカタログで行う事前検査・名前解決が write txn の内容と食い違いうるため。
-//! DDL を積む前なら writer 保持中の確定済みカタログが write txn の起点と一致するため受理する）、
+//! 作成・削除・改名（F2）、`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA` の一部の形
+//! （確定済みカタログで行う事前検査・名前解決が write txn の内容と食い違いうるため。DDL を積む前なら
+//! writer 保持中の確定済みカタログが write txn の起点と一致するため受理する）、
+//! DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW` は Issue #3750 で write txn の上の事前検査で
+//! 受理した（関数・権限等の DDL・`removed`・SCHEMA の DDL の後、および本文がビューを指す形は固定文言の `0A000`。
+//! 受け皿は #3713・#3693）、
 //! RESTART の無い `ALTER SEQUENCE`・`RENAME TO` の後の `nextval`・`setval`（`removed` の門。受け皿は #3693）、
 //! matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・
 //! `ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
@@ -45,6 +48,37 @@ fn internal() -> SqlSurfaceError {
     SqlSurfaceError::Internal {
         detail: "internal error".to_string(),
     }
+}
+
+/// DDL を積んだ Tx の `CREATE VIEW`（列別名・CHECK OPTION つき）の本文が、共有 write txn 上でビューまたは
+/// マテリアライズドビューを指すか（Issue #3750・SQL-80。呼び出し元は `CreateView` の腕だけ）。
+/// 指すなら腕は固定文言の `0A000` で拒否する（ビューの展開は Tx 内で未結線。受け皿は #3693）。判定は
+/// カタログの有無だけで決まり、行・ACL・テナント別の状態を読まない。本文を検証できないときは拒否側に倒す。
+fn body_reads_a_view_in_txn(
+    w: &redb::WriteTransaction,
+    stmt: &crate::sql::allowlist::ValidatedCreateView,
+) -> Result<bool, SqlSurfaceError> {
+    let mut relations = crate::catalog::view_body_relations(stmt.body_sql()).map_err(|_| {
+        SqlSurfaceError::Internal {
+            detail: "invalid view definition".to_string(),
+        }
+    })?;
+    relations.push(stmt.base_relation().to_string());
+    for rel in &relations {
+        let is_view = crate::catalog::view_definition_in(w, rel)
+            .map_err(|_| internal())?
+            .is_some();
+        if is_view {
+            return Ok(true);
+        }
+        let is_matview = crate::storage::Storage::materialized_view_definition_in(w, rel)
+            .map_err(|_| internal())?
+            .is_some();
+        if is_matview {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 内部キー（`#<id>.<name>`）で表す SCHEMA 配下の関係か（`txn_ddl.rs` の同名の判定と同じ規則）。
@@ -81,9 +115,17 @@ impl EngineCore {
                 }
                 let needs_catalog_precheck = !stmt.column_aliases().is_empty()
                     || !matches!(stmt.check_option(), ViewCheckOption::None);
-                // 列別名の突合・`WITH CHECK OPTION` の宣言検査は確定済みカタログを読む。DDL を積む前なら
-                // writer 保持中の write txn の起点と一致するが、積んだ後は食い違いうるため拒否する。
-                if needs_catalog_precheck && (txn.has_ddl() || txn.has_function_ddl()) {
+                // 列別名の突合・`WITH CHECK OPTION` の宣言検査はカタログを読む（Issue #3750・SQL-80）。DDL を
+                // 積む前（`!has_ddl`）は writer 保持中の確定済みカタログが write txn の起点と一致するため従来どおり
+                // 確定済みカタログで行い、積んだ後は共有 write txn の上で行う（下の `precheck_writer`）。
+                // write txn の Describe から見えない・名前の結線が未対応の状態（関数・権限等の guarded・`removed`・
+                // SCHEMA の DDL）を積んだ Tx は、確定済みの古い内容で通さず writer を取る前に固定文言で拒否する。
+                if needs_catalog_precheck
+                    && (txn.has_function_ddl()
+                        || txn.has_guarded_ddl()
+                        || txn.ddl_removed()
+                        || txn.ddl_schema_changed())
+                {
                     return Err(SqlSurfaceError::transaction_feature_not_supported(
                         "CREATE VIEW with column aliases or CHECK OPTION is not supported after DDL inside a transaction block yet",
                     ));
@@ -91,10 +133,24 @@ impl EngineCore {
                 txn.ensure_writer(ctx)?;
                 self.require_creation_target(ctx, session, stmt.public_qualified, stmt.name())?;
                 if needs_catalog_precheck {
-                    self.check_create_view_column_aliases(session, stmt)?;
+                    let after_ddl = txn.has_ddl();
+                    // 借用はこのブロックで閉じ、検査の失敗は印を立てる前に返す（`ROLLBACK TO` で復帰できる）。
+                    let precheck_writer = if after_ddl {
+                        Some(txn.write_txn().ok_or_else(internal)?)
+                    } else {
+                        None
+                    };
+                    if let Some(w) = precheck_writer {
+                        if body_reads_a_view_in_txn(w, stmt)? {
+                            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                                "CREATE VIEW with column aliases or CHECK OPTION over a view is not supported after DDL inside a transaction block yet",
+                            ));
+                        }
+                    }
+                    self.check_create_view_column_aliases_src(session, stmt, precheck_writer)?;
                     crate::sql::view_check::check_declaration_src(
                         &self.storage,
-                        None,
+                        precheck_writer,
                         stmt.name(),
                         crate::catalog::ViewDef {
                             base_relation: stmt.base_relation().to_string(),
