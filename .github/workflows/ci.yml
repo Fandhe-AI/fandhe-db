@@ -368,8 +368,9 @@ jobs:
   # 分割: 1 段目のテストの実行が約 11 分あり、CI のクリティカルパスだったため、engine の結合テストの target 単位で
   # 2 つの shard（matrix）に分けて並列に流す（`make change-log-oracle-shard SHARD=<n>`。和は `make change-log-oracle`
   # と同じ）。分け方と「全 target がちょうど 1 つの shard に入る」検査は scripts/change_log_oracle.sh 冒頭
-  # （満たさなければ何も流さずに失敗する）。必須チェックの名前 `change-log-oracle` は下の集約ジョブが持つため、
-  # ruleset は変えない。shard のジョブ名（`change-log-oracle (shard N)`）は必須チェックにしない。
+  # （満たさなければ何も流さずに失敗する）。必須チェックの名前 `change-log-oracle` は下の集約ジョブが持つ。
+  # shard のジョブ名（`change-log-oracle (shard N)`）も必須チェックに入っている（autoMerge の G0 のため。2026-12-01 にオーナー承認で追加）。
+  # matrix の値を変える（shard の増減・改名）と必須チェックが pending のままマージ不能になるため、ruleset の更新が要る。
   change-log-oracle-shard:
     name: change-log-oracle (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -455,7 +456,8 @@ jobs:
   # 条件と手順は .claude/rules/github-actions.md「rust-ci の cargo test から外す結合テスト（束ね先）」:
   # `--workspace --all-features` のまま `--test <名前>` で名指しし（`-p` を使わない）、`test = false` で外した target の
   # clippy を clippy の shard で補う。必須チェックの名前 `test-bundles` は下の集約ジョブが持ち、shard のジョブ名
-  # （`test-bundles (engine)` など）は必須にしない。どの PR でも必ず流す（`if:` を付けない）。
+  # （`test-bundles (engine)` など）も必須チェックに入っている（autoMerge の G0 のため。2026-12-01 にオーナー承認で追加。
+  # matrix の値を変えると ruleset の更新が要る）。どの PR でも必ず流す（`if:` を付けない）。
   #
   # cargo キャッシュ: `change-log-oracle-shard` と同じく、rust-ci が main の push で保存したキャッシュを restore だけする
   # （test の shard は test のキー、clippy の shard は clippy のキー。保存しない）。キーの形式は共有側
