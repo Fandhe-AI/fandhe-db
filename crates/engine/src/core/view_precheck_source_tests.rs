@@ -184,6 +184,7 @@ fn column_aliases_describe_a_statement_body_over_the_write_txn() {
 
 /// CHECK OPTION の宣言: 述語は write txn の基表スキーマで束縛され、基底が Tx で作った更新できない形なら
 /// 拒否する（確定済みでは基底が無く、作成段に任せて通る）。
+// tracked: #3701
 #[test]
 fn check_option_declaration_reads_the_write_txn() {
     let (core, _g) = new_core("view-src-check-option");
@@ -370,8 +371,7 @@ fn both_sources_agree_when_no_ddl_was_stacked() {
 /// DDL の後の列別名つき・CHECK OPTION つき `CREATE VIEW` と `CREATE OR REPLACE VIEW` は、従来どおり固定文言の
 /// `0A000`（本 Issue は読み取り元を選べる形にするだけで、Tx 内の受理は広げない）。`CREATE SEQUENCE` と
 /// `CREATE FUNCTION`（`has_function_ddl`）のどちらを積んだ後も同じで、拒否した Tx は ROLLBACK で痕跡を残さない。
-// tracked: #3750
-// tracked: #3701
+// tracked: #3750, #3701
 #[test]
 fn forms_after_ddl_are_still_rejected_with_a_fixed_message() {
     let (core, _g) = new_core("view-src-rejection-pin");
