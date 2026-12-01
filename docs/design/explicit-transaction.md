@@ -2698,5 +2698,6 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
 - **一時表の経路**: 包みは `peel_session_route` で外して判定する。拡張クエリの Execute は一時表の経路だと版の不一致の文言になる既存の差があるが、SQLSTATE の `0A000` は一致する。
 - **#3691 への申し送り**: 許可リストが 4 形を受理すると `check_post_ddl_describe` は `Ok` を返し、確定済みカタログからの導出へ戻る。#3691 はこのゲートを重ね見での導出（`insert_select_writer_target` と同じ型）へ置き換えること。`tracked: #3691` の固定テストが赤になって気づける。
 - **テナント境界**: 返す文言は固定で、名前・存在・テナントを含まない。他テナントが作った表を対象にしても簡易クエリ・拡張クエリで同じ文言（`sql3717` のテスト）。
-- **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・テナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・同じ Tx で足した列や作った表を使う形 12 種・Parse が失敗する行の SQLSTATE と文言の一致・存在しない表・他テナントの行を入れたうえでのテナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
+- **ゲート位置の確認**: 同じ Tx で足した列・作った表を参照する形でも、簡易クエリの Execute と拡張クエリの全入口は `(0A000, 固定文言)` で一致した。束縛の前へゲートを移す必要はなく、src は変えていない。
 - **対象外**: `LockingSelect`・ビュー経由の DML・`DO` など他の形の Describe と Execute の食い違い（受け皿 #3533・#3691）。PostgreSQL 17 の実機での照合は #3698。

@@ -144,6 +144,29 @@ fn simple_query_gives_the_same_sqlstate_after_ddl() {
     }
 }
 
+/// 同じ Tx で足した列（`extra`）を使う形。確定済みカタログでは引けない列でも、Describe(S)・Bind は `0A000`。
+const TX_LOCAL_FORM: &str =
+    "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id RETURNING t.extra";
+
+// tracked: #3691
+#[test]
+fn describe_and_bind_of_form_using_tx_local_column_are_0a000_after_ddl() {
+    for describe in [true, false] {
+        let (mut stream, _guard) = connect();
+        begin_with_ddl(&mut stream);
+        ext_parse(&mut stream, "s", TX_LOCAL_FORM);
+        if describe {
+            send_describe_statement(&mut stream, "s");
+        } else {
+            send_bind(&mut stream, "s");
+        }
+        send_sync(&mut stream);
+        expect_error_response_with_sqlstate(&mut stream, "0A000");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'E');
+        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    }
+}
+
 /// 対照: DDL を積んでいない Tx では、`RETURNING` つきの形は従来どおり RowDescription を返す。
 #[test]
 fn describe_statement_still_returns_columns_without_ddl() {
