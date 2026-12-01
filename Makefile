@@ -175,6 +175,13 @@ change-log-oracle: ## 変更ログのオラクル試験（結合テストを強�
 change-log-oracle-shard: ## 変更ログのオラクル試験の分割実行（SHARD=1|2。CI 用）
 	scripts/change_log_oracle.sh --shard "$(SHARD)"
 
+# engine・wire-server の束ね先（tests/<束ね先>/main.rs）の結合テストを rust-ci の cargo test とは別に流す
+# （SHARD=engine|wire-server|clippy。ci.yml の test-bundles-shard ジョブが呼ぶ。scripts/test_bundles.sh を実行）。
+# 振り分けと fail-closed の検査はスクリプト冒頭。`ci` には含めない（test・lint が束ね先を含めて全体を流す）
+.PHONY: test-bundles
+test-bundles: ## 束ね先の結合テストの分割実行（SHARD=engine|wire-server|clippy。CI 用）
+	scripts/test_bundles.sh "$(SHARD)"
+
 # GIN 相当索引の crash 耐性回帰テスト（Issue #2209・INDEX-8 ポインタ。scripts/crash_test_gin_index.sh を実行）
 .PHONY: crash-test-gin-index
 crash-test-gin-index: ## GIN 相当索引の crash 耐性回帰テスト
