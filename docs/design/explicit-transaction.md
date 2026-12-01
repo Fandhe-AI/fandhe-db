@@ -862,7 +862,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `evict_sequences` で行う。`DROP`・`ALTER`・RENAME の後の読み取り・INSERT は、確定済みカタログの古い定義・名前を
   引かないよう `removed` で拒否する
 - **SCHEMA の DDL の後の文**: 後続文の `search_path` の解決と作成先の選択は確定済みカタログを読むため、SCHEMA を
-  作成・削除・改名した後は SCHEMA の DDL・`SET`/`SHOW` 以外を `0A000` にする（`TxnDdlState::schema_changed`。`ROLLBACK TO` でも
+  作成・削除・改名した後は SCHEMA の DDL・`SET`/`SHOW` 以外を `0A000` にする（`TxnDdlState` の 2 つの印 `schema_added`・`schema_reshaped` の和。#3726。`ROLLBACK TO` でも
   戻さない安全側の印）。SCHEMA の内部 ID も ROLLBACK で再利用されうるが、SCHEMA 配下の関係は未結線で、SCHEMA の DDL
   の後は他の文を拒否するため、SCHEMA ID を鍵にするメモリ上のキャッシュは Tx 内で埋まらない
 - VIEW: 列別名・`WITH CHECK OPTION` の事前検査は確定済みカタログを読むため、DDL を積む前の Tx（writer 保持中で
@@ -2701,3 +2701,38 @@ DDL（`ALTER TABLE audit ADD COLUMN z`・`CREATE TABLE pubx`）は所有者（�
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3717_txn_describe_rejected_forms.rs`（DDL 5 種 × 8 文の行列で簡易クエリの Execute と各入口を比較・DDL の前に Parse した文・`$n` つき・DDL なしの対照・同じ Tx で足した列や作った表を使う形 12 種・Parse が失敗する行の SQLSTATE と文言の一致・存在しない表・他テナントの行を入れたうえでのテナント）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケット）。
 - **ゲート位置の確認**: 同じ Tx で足した列・作った表を参照する形でも、簡易クエリの Execute と拡張クエリの全入口は `(0A000, 固定文言)` で一致した。束縛の前へゲートを移す必要はなく、src は変えていない。
 - **対象外**: `LockingSelect`・ビュー経由の DML・`DO` など他の形の Describe と Execute の食い違い（受け皿 #3533・#3691）。PostgreSQL 17 の実機での照合は #3698。
+
+## #3726 の実装記録（Tx の SCHEMA の DDL の印を「追加のみ」と「削除・改名」に分ける。SQL-80 のポインタ。親 #3700）
+
+- **目的**: #3748（空の SCHEMA を足しただけの Tx の SELECT・DML 等を受理）と #3749（`CREATE SCHEMA` 直後の `CREATE TABLE`・`CREATE TYPE`）の前段。
+  「空の SCHEMA を足しただけ」と「名前が消える・変わる、または SCHEMA 配下に関係を作る」Tx を区別できるようにする。**受理・拒否の範囲は変えない**
+- **印**（`TxnDdlState`。どちらも単調に立ち、`WriteMarks`・`DdlMarkSnapshot` に入れず `ROLLBACK TO` でも戻さない）:
+  - `schema_added`: 要素なしの `CREATE SCHEMA` で SCHEMA を新しく作った。
+  - `schema_reshaped`: `DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`・要素つきの `CREATE SCHEMA`。
+- **要素つき作成を厳格側に入れる理由**: SCHEMA の追加でもあるが、配下の関係・ビュー・SEQUENCE を作るので「空の SCHEMA」ではない。#3748 は空であることを前提に緩めるため、
+  誤って緩めない向きに倒した。
+- **`schema_changed` の呼称**: 他の節の `schema_changed` は、2 つの印の和（`SessionTransaction::ddl_schema_changed()`）を指す総称として残す。
+- **印を立てる箇所**（条件・位置は変えていない。本体成功後・no-op と `MatviewBlocked` では立てない）:
+
+  | 箇所 | 文 | 印 |
+  | ---- | -- | -- |
+  | `txn_ddl_objects.rs` の `CreateSchema` | `CREATE SCHEMA s`（`created` のときだけ） | `schema_added` |
+  | `schema_elements.rs` の `execute_create_schema_with_elements_in_txn` | `CREATE SCHEMA s CREATE ...` | `schema_reshaped` |
+  | `txn_ddl_objects.rs` の `DropSchema`（`Dropped` のときだけ） | `DROP SCHEMA` | `schema_reshaped` |
+  | `txn_ddl_objects.rs` の `AlterSchema` | `ALTER SCHEMA ... RENAME TO` | `schema_reshaped` |
+
+- **印を読む箇所**（本 Issue ではすべて和を見る。後続で変わる見込みを併記）:
+
+  | # | 読み手 | 用途 | 見る印 | 後続 |
+  | - | ------ | ---- | ------ | ---- |
+  | R1 | `txn_ddl.rs` `check_post_ddl_statement` | 簡易クエリ・照合済み準備文の許可リストの早期拒否 | 和 | #3748 で追加のみのとき SELECT・DML・EXPLAIN 等を開く |
+  | R2 | `txn_ddl.rs` `check_post_ddl_copy` | `COPY` 開始の可否 | 和 | #3748 |
+  | R3 | `txn_ddl.rs` `check_extended_execute_after_ddl` | 拡張クエリの版が無い・食い違う文の安全弁 | 和 | #3748 |
+  | R4 | `core.rs` `insert_select_writer` | `INSERT ... SELECT` の Describe・Bind を write txn から読むか | 和 | #3748 |
+  | R5 | `core.rs` `writer_path_src` | 拡張クエリの未修飾名の解決元に write txn を使うか | 和 | #3749 |
+  | R6 | `core.rs` `execute_sql_in_txn_unscrubbed` の `path_src` の選択 | 簡易クエリの同上 | 和 | #3749 |
+
+- **`ROLLBACK TO` で戻さない理由**: 取り消した SCHEMA の DDL の後に古いカタログで後続文を通す fail-open になりうる。戻さない側に倒すと、後続文の拒否が増えるだけ。
+- **整理しなかったもの**: `check_post_ddl_statement`・`check_extended_execute_after_ddl` の早期拒否の後にある冗長な `!schema_changed` の腕は、#3748 で印ごとの判定に組み替えるときに扱う。
+- **固定したテスト**: `sql3726_txn_schema_marks.rs`（3 パターン × 3 種の形。savepoint を DDL の前後に置く形・積み直す形で、`ROLLBACK TO` の後も固定文言の `0A000` が残ること。対照・Tx をまたがないこと）と、
+  `transaction.rs` の単体テスト（`schema_marks_survive_rollback_to` ほか）。要素つき作成を `schema_added` に分類しても和を見る限り観測できないため、分類そのものは単体では固定していない（#3748 が緩める際に固定する）。

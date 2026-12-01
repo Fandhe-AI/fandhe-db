@@ -155,7 +155,9 @@ impl EngineCore {
             crate::catalog::bump_table_generation_in_txn(write_txn, table)
                 .map_err(|e| crate::sql::ddl::map_schema_error(e, "CREATE SCHEMA failed"))?;
         }
-        txn.mark_schema_changed();
+        // 要素つき作成は SCHEMA の追加だが配下の関係・ビュー・SEQUENCE も作るため、空の SCHEMA の追加（`schema_added`）
+        // ではなく削除・改名側に入れる（Issue #3726。#3748 は空の SCHEMA を前提に緩めるため厳格側に倒す）。
+        txn.mark_schema_reshaped();
         txn.mark_ddl_done(false, Vec::new());
         Ok(CreateSchemaOutcome {})
     }
