@@ -459,35 +459,40 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
     execute(&core, "alice", &mut session, &mut txn, &portal).expect("execute after commit");
 }
 
-/// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が一致し、期待値のとおりになる。
+/// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が期待値のとおりになる（2 列の期待値。
+/// 大半の文は両列が同じ。`UPDATE ... FROM` は簡易クエリだけ受理し、拡張クエリは固定文言の `0A000`。Issue #3718。
+/// 拡張クエリの受理は #3697）。
 #[test]
-// tracked: #3533
+// tracked: #3533, #3697
 fn extended_and_simple_paths_agree_after_ddl() {
-    // (文, 期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
-    let statements: [(&str, Result<(), &str>); 13] = [
-        (
+    // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
+    type Expect<'a> = Result<(), &'a str>;
+    let same = |sql: &'static str, e: Expect<'static>| (sql, e, e);
+    let statements: [(&str, Expect, Expect); 13] = [
+        same(
             "INSERT INTO t (id, body) VALUES (5, 'e') USING OPERATION_ID 'op-diff-5'",
             Ok(()),
         ),
-        ("SELECT id, body FROM t ORDER BY id", Ok(())),
-        ("SELECT count(*) FROM t", Ok(())),
-        ("UPDATE t SET body = 'u' WHERE id = 1", Ok(())),
-        ("DELETE FROM t WHERE id = 1", Ok(())),
-        ("TRUNCATE t", Ok(())),
-        ("SHOW TimeZone", Ok(())),
-        ("CREATE INDEX t_body_i ON t (body)", Ok(())),
+        same("SELECT id, body FROM t ORDER BY id", Ok(())),
+        same("SELECT count(*) FROM t", Ok(())),
+        same("UPDATE t SET body = 'u' WHERE id = 1", Ok(())),
+        same("DELETE FROM t WHERE id = 1", Ok(())),
+        same("TRUNCATE t", Ok(())),
+        same("SHOW TimeZone", Ok(())),
+        same("CREATE INDEX t_body_i ON t (body)", Ok(())),
         // `EXPLAIN` は #3550 で結線した形だけ受理する（簡易クエリと同じ）。
-        ("EXPLAIN SELECT id FROM t", Ok(())),
+        same("EXPLAIN SELECT id FROM t", Ok(())),
         // 拒否される形（簡易クエリと同じ SQLSTATE）。`EXPLAIN (VERBOSE)` は未結線（受け皿 #3533）。
-        ("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
+        same("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
         (
             "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
+            Ok(()),
             Err("0A000"),
         ),
-        ("SELECT id FROM no_such_table", Err("42P01")),
-        ("SELECT no_such_column FROM t", Err("42703")),
+        same("SELECT id FROM no_such_table", Err("42P01")),
+        same("SELECT no_such_column FROM t", Err("42703")),
     ];
-    for (sql, expected) in statements {
+    for (sql, expected_simple, expected_ext) in statements {
         let (core, _guard) = new_core("sql3551-diff");
         let mut s1 = session_for("alice");
         let mut t1 = core.new_session_transaction();
@@ -519,8 +524,8 @@ fn extended_and_simple_paths_agree_after_ddl() {
             views.push(code(r));
             let _ = simple(&core, "alice", &mut s, &mut t, "ROLLBACK");
         }
-        assert_eq!(views[0], expected, "simple: {sql}");
-        assert_eq!(views[1], expected, "extended: {sql}");
+        assert_eq!(views[0], expected_simple, "simple: {sql}");
+        assert_eq!(views[1], expected_ext, "extended: {sql}");
     }
 }
 

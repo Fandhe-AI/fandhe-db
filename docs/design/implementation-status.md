@@ -2425,3 +2425,7 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 **Issue #3744（feat(engine): 運用者権限つきの束縛ロールの拡張クエリを DDL 済みの Tx で受理する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3744 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の拡張クエリの拒否条件を `needs_acl_lookup`（ACL の照会が要る主体）へ狭め、運用者権限つきの束縛ロール・初期ロールの全権限の拡張クエリ（`COPY` の portal を含む）を簡易クエリ・基準と一致して受理するようにした。ACL の対象・guarded・SCHEMA 配下の関係・Bind の後に DDL が入った portal は固定文言の `0A000` のまま。
 
 - テスト: `sql3744_owner_equivalent_extended_after_ddl.rs`（wire と同じ順の 4 段・越境・巻き戻し）、`wire_sql3744_owner_equivalent_extended_after_ddl.rs`（生バイト）、`txn_ddl.rs` の主体分類の単体テスト。既存の拒否固定は受理（基準と一致）または `tracked: #3713` へ更新した。
+
+**Issue #3718（feat(engine): DDL 済みの Tx で UPDATE ... FROM を受理する（実表・簡易クエリのみ）。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3718 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の `UPDATE ... FROM`（対象・FROM 側とも実表）を簡易クエリで受理する。束縛のスキーマ読み取りだけを共有 write txn へ切り替え（実行器は元から write txn を読む）、許可リスト・UPDATE トリガの事前拒否・拡張クエリの閉鎖（`check_simple_query_only_after_ddl`）を同じコミットで入れた。結果・タグ・SQLSTATE は DDL を先に確定させた世界と一致する。トリガの発火（#3692）・拡張クエリ（#3697）・ビュー source・一時表・removed／SCHEMA／guarded の Tx・EXPLAIN は `0A000` のまま。
+
+- テスト: `sql3718_txn_update_from.rs`（新設）。`sql80_txn_table_ddl.rs`・`sql3551_txn_extended_after_ddl.rs`・`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の UPDATE FROM の行を受理（簡易）・拒否（拡張）へ更新した。

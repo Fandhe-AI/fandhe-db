@@ -14,6 +14,9 @@
 //! テナント境界（P0）: 行の走査・RLS 適用は実行器の契約に従い、本モジュールは RLS を迂回する経路を
 //! 作らない。エラー文言には入力された名前と固定文言だけを含め、他テナントの情報を含めない。
 //!
+//! スキーマの読み取り元（Issue #3718）: 通常は確定済みスナップショット。DDL を積んだ明示 Tx の `UPDATE ... FROM` の
+//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。Describe・EXPLAIN・一時コア・`DELETE ... USING` は従来のまま）。
+//!
 //! 呼び出し元: `core.rs` の明示トランザクション腕・Describe 腕の `ParsedSql::UpdateFrom`／`DeleteUsing`。
 
 use super::dml_join_exec::JoinedDmlOutcome;
@@ -63,6 +66,74 @@ pub(super) fn is_joined_explain_analyze(parsed: &super::ParsedSql) -> bool {
     )
 }
 
+/// 対象表と FROM／USING 側の表の物理名を並べる（先頭が対象表。ビュー source は基底表。Issue #3292）。
+/// スキーマの引き当て（[`dml_from_schemas_in`]）が読む表名の列で、長さは `MAX_TABLE_REFS` で抑える。
+fn dml_from_schema_names(
+    target: &str,
+    others: &[crate::sql::relation::TableRef],
+    sources: &[DmlFromSource],
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(
+        others
+            .len()
+            .saturating_add(1)
+            .min(crate::sql::relation::MAX_TABLE_REFS),
+    );
+    names.push(target.to_string());
+    names.extend(
+        others
+            .iter()
+            .enumerate()
+            .map(|(i, r)| physical_source_name(sources, i, r)),
+    );
+    names
+}
+
+/// `i` 番目の source の物理表名。ビュー source は基底表のスキーマを引く（スキーマは射影せず、束縛スコープだけを
+/// 狭める。Issue #3292）。
+fn physical_source_name(
+    sources: &[DmlFromSource],
+    i: usize,
+    r: &crate::sql::relation::TableRef,
+) -> String {
+    match sources.get(i) {
+        Some(DmlFromSource::View(v)) => v.base_table.clone(),
+        _ => r.table().to_string(),
+    }
+}
+
+/// 読み取り源 `src` から対象表と FROM／USING 側の表のスキーマを引く（Issue #3718。SQL-80 のポインタ）。
+///
+/// 読み取り源は呼び出し元が決める。通常は確定済みスナップショットの read txn（[`EngineCore::dml_from_schemas`]）。
+/// DDL を積んだ明示 Tx の実行（[`EngineCore::execute_update_from_in_txn`]）は共有 write txn を渡し、同じ Tx で
+/// 作った表・足した列を束縛と実行器で同じスキーマとして見る（実行器は write txn から再読込して照合するため、
+/// 確定済みスナップショットで束縛すると食い違う）。write txn の `snapshot()` は `None` のため世代キーの
+/// キャッシュには載らない。
+fn dml_from_schemas_in(
+    src: &impl crate::storage::read_source::ReadSource,
+    names: &[String],
+    target: &str,
+    others: &[crate::sql::relation::TableRef],
+    sources: &[DmlFromSource],
+) -> Result<(TableSchema, Vec<TableSchema>), SqlSurfaceError> {
+    let schemas = super::table_schemas_in(src, names)?;
+    let internal = || SqlSurfaceError::Internal {
+        detail: "internal error".to_string(),
+    };
+    // 自己結合（同じ表を別名で複数回参照）は取得を 1 回にまとめているため、複製して並べる。
+    let target_schema = schemas.get(target).cloned().ok_or_else(internal)?;
+    let mut other_schemas = Vec::with_capacity(others.len());
+    for (i, r) in others.iter().enumerate() {
+        other_schemas.push(
+            schemas
+                .get(&physical_source_name(sources, i, r))
+                .cloned()
+                .ok_or_else(internal)?,
+        );
+    }
+    Ok((target_schema, other_schemas))
+}
+
 impl EngineCore {
     /// 対象表と FROM／USING 側の表のスキーマを同一スナップショットから取得する。使った読み取り
     /// トランザクションも返す（`EXPLAIN` が索引宣言を同じスナップショットで読むため。Issue #3293）。
@@ -72,31 +143,10 @@ impl EngineCore {
         others: &[crate::sql::relation::TableRef],
         sources: &[DmlFromSource],
     ) -> Result<(redb::ReadTransaction, TableSchema, Vec<TableSchema>), SqlSurfaceError> {
-        // ビュー source は基底表のスキーマを引く（スキーマは射影せず、束縛スコープだけを狭める。Issue #3292）。
-        let physical = |i: usize, r: &crate::sql::relation::TableRef| -> String {
-            match sources.get(i) {
-                Some(DmlFromSource::View(v)) => v.base_table.clone(),
-                _ => r.table().to_string(),
-            }
-        };
-        let mut names: Vec<String> = Vec::with_capacity(
-            others
-                .len()
-                .saturating_add(1)
-                .min(crate::sql::relation::MAX_TABLE_REFS),
-        );
-        names.push(target.to_string());
-        names.extend(others.iter().enumerate().map(|(i, r)| physical(i, r)));
-        let (read_txn, schemas) = self.read_txn_with_schemas(&names)?;
-        let internal = || SqlSurfaceError::Internal {
-            detail: "internal error".to_string(),
-        };
-        // 自己結合（同じ表を別名で複数回参照）は取得を 1 回にまとめているため、複製して並べる。
-        let target_schema = schemas.get(target).cloned().ok_or_else(internal)?;
-        let mut other_schemas = Vec::with_capacity(others.len());
-        for (i, r) in others.iter().enumerate() {
-            other_schemas.push(schemas.get(&physical(i, r)).cloned().ok_or_else(internal)?);
-        }
+        let names = dml_from_schema_names(target, others, sources);
+        let read_txn = self.begin_read_txn()?;
+        let (target_schema, other_schemas) =
+            dml_from_schemas_in(&read_txn, &names, target, others, sources)?;
         Ok((read_txn, target_schema, other_schemas))
     }
 
@@ -182,6 +232,28 @@ impl EngineCore {
         Ok((plan, read_txn))
     }
 
+    /// [`Self::plan_update_from_stmt`] の、共有 write txn からスキーマを読む版（Issue #3718）。DDL を積んだ明示 Tx
+    /// 専用で、同じ Tx で作った表・足した列を束縛できる。束縛・変換の中身は共通。
+    fn plan_update_from_stmt_in_writer(
+        write_txn: &redb::WriteTransaction,
+        stmt: &ValidatedUpdateFrom,
+        udfs: &UdfRegistry,
+    ) -> Result<JoinedDmlPlan, SqlSurfaceError> {
+        let names = dml_from_schema_names(stmt.target_table(), &stmt.from, &stmt.sources);
+        let (target, others) = dml_from_schemas_in(
+            write_txn,
+            &names,
+            stmt.target_table(),
+            &stmt.from,
+            &stmt.sources,
+        )?;
+        let refs: Vec<&TableSchema> = others.iter().collect();
+        let bound = crate::sql::dml_from::bind_update_from_with_udfs(stmt, &target, &refs, udfs)?;
+        let mut plan = crate::sql::join::dml_plan::plan_update_from(&bound, &target, &refs, udfs)?;
+        apply_view_source(&mut plan, &stmt.sources, udfs, &[])?;
+        Ok(plan)
+    }
+
     /// `DELETE ... USING` を束縛し、結合 DML の実行入力へ変換する（Issue #3201）。
     pub(super) fn plan_delete_using_stmt(
         &self,
@@ -217,7 +289,16 @@ impl EngineCore {
         txn: &mut SessionTransaction<'_>,
         stmt: &ValidatedUpdateFrom,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let plan = self.plan_update_from_stmt(stmt, session.udfs())?;
+        // Issue #3718: DDL を積んだ Tx は共有 write txn（writer 保持済み）からスキーマを読む。積んでいない Tx は従来どおり
+        // 確定済みスナップショットで束縛してから writer を取る（束縛エラーと `55P03` の優先順位を変えない）。
+        let plan = if txn.has_ddl() {
+            let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+            Self::plan_update_from_stmt_in_writer(write_txn, stmt, session.udfs())?
+        } else {
+            self.plan_update_from_stmt(stmt, session.udfs())?
+        };
         let out = self.run_joined_in_txn(
             ctx,
             session,
