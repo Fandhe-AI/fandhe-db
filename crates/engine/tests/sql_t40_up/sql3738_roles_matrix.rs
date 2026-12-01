@@ -191,7 +191,7 @@ fn cell(who: Who, extended: bool, in_tx: bool, sql: &str) -> String {
 
 const OK_T: &str = "TRUNCATE|InTransaction|tg_t|";
 const OK_C: &str = "TRUNCATE|InTransaction|tg_c|1;2;3";
-/// 拡張クエリの束縛ロールは DDL 済みの Tx で固定文言（名前・存在・件数を含まない）。基準より広く通らない。
+/// ACL の対象の拡張クエリが DDL 済みの Tx で受ける固定文言（名前・存在・件数を含まない）。基準より広く通らない。
 const A0: &str = "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet|InTransaction||1;2;3";
 /// 簡易クエリの権限拒否（文が `Failed` にする）。
 const D_S: &str = "42501|permission denied for relation|Failed|-|-";
@@ -212,9 +212,10 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str, &'static str)> {
     ] {
         // 運用者（未束縛）: 簡易・拡張とも受理。
         v.push((Who::Operator, ext, stmt, ok, ok));
-        // 束縛ロール（運用者権限つき・初期ロールの全権限・その両方）: 簡易は受理、拡張は DDL 済みの Tx で固定文言。
+        // 束縛ロール（運用者権限つき・初期ロールの全権限・その両方）は所有者相当で、簡易・拡張とも基準と一致して受理する
+        // （Issue #3744）。
         for who in [Who::RoleDdl, Who::Bootstrap, Who::BootstrapDdl] {
-            v.push((who, ext, stmt, ok, if ext { A0 } else { ok }));
+            v.push((who, ext, stmt, ok, ok));
         }
     }
     let acl = |g| Who::Acl(g);
@@ -248,8 +249,8 @@ fn table() -> Vec<(Who, bool, &'static str, &'static str, &'static str)> {
 
 /// 主体ごとの `BEGIN` → DDL（所有者）→ `TRUNCATE`（主体）の結果表（簡易・拡張）。基準（同じ DDL を確定させた世界の Tx）と
 /// DDL を積んだ Tx の両方を絶対値で固定する。権限の再判定は `CASCADE` の閉包の全表に及び、確定済みの `REVOKE` の後に古い権限で
-/// 通らない。DDL 済みの Tx の方が基準より広く通る形は無い（束縛ロールの拡張クエリは固定文言の `0A000`）。
-// tracked: #3696
+/// 通らない。DDL 済みの Tx の方が基準より広く通る形は無い（ACL の対象の拡張クエリは固定文言の `0A000`。受け皿 #3713）。
+// tracked: #3713
 #[test]
 fn bound_role_matrix_for_truncate_after_ddl_is_pinned() {
     let mut bad = Vec::new();

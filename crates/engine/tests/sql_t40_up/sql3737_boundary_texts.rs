@@ -355,7 +355,7 @@ fn fixed_rejection_texts_do_not_vary_with_the_target() {
 
 /// B6: トリガ・権限・ロールの定義の変更の後（#3713）と SCHEMA の DDL の後（#3700）は、UPDATE・DELETE が従来どおり
 /// 固定文言の `0A000` で閉じたまま。拒否された Tx は `ROLLBACK` の後に何も残らない。
-// tracked: #3696, #3700, #3713
+// tracked: #3700, #3713
 #[test]
 fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
     let schema_text = "0A000|not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
@@ -408,12 +408,6 @@ fn statements_after_trigger_privilege_role_and_schema_ddl_stay_closed() {
                     tx(&core, "alice", &mut s, &mut txn, stmt)
                 };
                 let got = verdict(&r);
-                // 束縛ロールの拡張クエリは、DDL の種類より前に拡張クエリ共通の拒否（受け皿 #3696）で止まる。
-                let want = if who_bound && extended {
-                    "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
-                } else {
-                    want
-                };
                 assert_eq!(got, want, "{label} extended={extended}: {stmt}");
                 let _ = tx(&core, "alice", &mut s, &mut txn, "ROLLBACK");
                 assert_eq!(

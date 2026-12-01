@@ -79,6 +79,7 @@ mod sql3743_rejections;
 mod sql3743_rewind;
 mod sql3743_roles;
 mod sql3743_tenants;
+mod sql3744_owner_equivalent_extended_after_ddl;
 mod sql3745_common;
 mod sql3745_param_type_matrix;
 mod sql3745_scenarios;

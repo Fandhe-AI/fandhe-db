@@ -37,13 +37,13 @@
 //! 拡張クエリ（Issue #3551。V7）: Parse・Bind・Describe・Execute も同じ重ね見の下で行い、準備済み文は Tx の表・索引の
 //! 見え方の版（`SessionTransaction::catalog_view`）を刻む。版が現在と一致する文の受理範囲は簡易クエリと同じ
 //! [`check_post_ddl_statement`] が決め、本モジュールの [`check_extended_execute_after_ddl`] は照合の根拠を持たない文
-//! （生の `ParsedSql`・版が食い違う portal・束縛ロールの ACL 判定）を拒否する安全弁として残る。
+//! （生の `ParsedSql`・版が食い違う portal・ACL の照会が要る主体）を拒否する安全弁として残る。
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
 use crate::sql::allowlist::{BufferedOrigin, SqlSurfaceError, Statement};
 use crate::sql::mode::SessionState;
-use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
+use crate::sql::privilege_gate::{require_ddl, DdlStatementKind, Principal};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
 
@@ -713,7 +713,7 @@ pub(super) fn check_post_ddl_triggers(
 /// DDL を積んだ Tx で、刻印（Tx の版）を持たない文・版が食い違う文を実行してよいか判定する安全弁
 /// （SQL-80・Issue #3313。V7。Issue #3551 で受理範囲を狭めた）。公開入口 `execute_parsed_in_txn` が渡す生の
 /// [`ParsedSql`]（照合の根拠を持たない文）と、Bind の後に同じ Tx で DDL・`ROLLBACK TO` を挟んだ portal、DDL 済みの
-/// Tx で束縛ロールの ACL 判定が確定済みカタログを引く文は、同じ Tx で変更した表のスキーマと食い違いうるため、
+/// Tx で ACL の照会が要る主体の文（Issue #3744）は、同じ Tx で変更した表のスキーマと食い違いうるため、
 /// DDL・Tx 制御・`SET`/`SHOW` だけを許す。照合できた文（Tx の版が現在と一致する準備済み文）は本関数を通らず、
 /// `check_post_ddl_statement` が簡易クエリと同じ受理範囲で判定する。
 ///
@@ -803,16 +803,24 @@ pub(super) fn check_extended_execute_after_ddl(
     }
 }
 
-/// DDL を積んだ Tx で、束縛ロール（ACL を検査するセッション）の拡張クエリが確定済みカタログの ACL・同一性の
-/// 照会を引く文を拒否する（Issue #3551・D7。受け皿は #3533）。同じ Tx で作った表・変えたスキーマを確定済み
-/// カタログの権限判定が知らず、古い判定で通す経路を作らない（fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。
-/// 運用者権限だけのセッション・ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
+/// 拡張クエリが DDL 済みの Tx で ACL の照会を要する主体か（Issue #3744。判定を 1 か所に寄せる）。
+/// [`Principal::needs_acl_lookup`]（束縛済みで所有者相当でない）と同じ軸で、現在のセッションから毎回導く
+/// （`SET ROLE` の後の主体を反映する。初期ロールの全権限は `SET ROLE` の後に所有者相当から外れる）。
+fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
+    Principal::from_session(session).needs_acl_lookup()
+}
+
+/// DDL を積んだ Tx で、ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）の拡張クエリが
+/// 確定済みカタログの ACL を引く文を拒否する（Issue #3551・D7・#3744。ACL の対象の受理は #3713、その他の受け皿は #3533）。
+/// 同じ Tx で作った表・変えたスキーマを確定済みカタログの権限判定が知らず、古い判定で通す経路を作らない
+/// （fail-closed）。DDL・Tx 制御・`SET`/`SHOW` は通す。所有者相当の主体（権限ゲートが ACL を引かない）・
+/// ACL を検査しないセッション・DDL を積んでいない Tx では何もしない。
 pub(super) fn check_extended_enforced_after_ddl(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    if !txn.has_ddl() || !session.object_privileges_enforced() {
+    if !txn.has_ddl() || !extended_after_ddl_needs_acl(session) {
         return Ok(());
     }
     check_extended_execute_after_ddl(txn, parsed, false)
@@ -826,7 +834,7 @@ pub(super) fn check_extended_enforced_after_ddl(
 /// 次のいずれかなら、`check_extended_execute_after_ddl`（DDL・Tx 制御・`SET`/`SHOW` 以外を拒否）へ通す。
 /// - 版の食い違い: Bind 時の Tx の版が現在と違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）。準備済み文を
 ///   持たない portal（`prepared` が `None`）は、DDL 済みの Tx では食い違いとみなす（fail-closed）。
-/// - 束縛ロールの ACL 判定が確定済みカタログを引く文（[`check_extended_enforced_after_ddl`]）。
+/// - ACL の照会が要る主体の文（[`check_extended_enforced_after_ddl`]。運用者権限つきの主体は対象外。Issue #3744）。
 /// - SCHEMA 配下の関係を作った Tx（Issue #3607。Bind が確定済みカタログで名前を再解決するため）。
 ///
 /// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
@@ -1422,3 +1430,48 @@ impl EngineCore {
 // SCHEMA 配下の DDL の再判定（Issue #3725）の単体テスト。
 #[cfg(test)]
 mod schema_recheck_tests;
+
+/// DDL 済みの Tx の拡張クエリが ACL の照会を要する主体の分類（Issue #3744。SQL-80 のポインタ）の単体テスト。
+#[cfg(test)]
+mod needs_acl_tests {
+    use super::extended_after_ddl_needs_acl;
+    use crate::sql::mode::SessionState;
+
+    fn bound(ddl: bool, bootstrap: bool, current: u64, session: u64) -> SessionState {
+        let mut s = SessionState::default();
+        if ddl {
+            s.allow_ddl();
+        }
+        if bootstrap {
+            s.grant_bootstrap_all_privileges();
+        }
+        s.bind_role_ids(current, session);
+        s
+    }
+
+    #[test]
+    fn unbound_principals_are_not_gated() {
+        let mut s = SessionState::default();
+        assert!(!extended_after_ddl_needs_acl(&s));
+        s.allow_ddl();
+        assert!(!extended_after_ddl_needs_acl(&s));
+    }
+
+    #[test]
+    fn owner_equivalent_bound_principals_are_not_gated() {
+        // 運用者権限つき・初期ロールの全権限・両方。運用者権限は SET ROLE の後も外れない。
+        assert!(!extended_after_ddl_needs_acl(&bound(true, false, 7, 7)));
+        assert!(!extended_after_ddl_needs_acl(&bound(true, false, 8, 7)));
+        assert!(!extended_after_ddl_needs_acl(&bound(false, true, 7, 7)));
+        assert!(!extended_after_ddl_needs_acl(&bound(true, true, 7, 7)));
+    }
+
+    #[test]
+    fn acl_subjects_and_set_role_after_bootstrap_are_gated() {
+        assert!(extended_after_ddl_needs_acl(&bound(false, false, 7, 7)));
+        // 初期ロールの全権限は SET ROLE の後に所有者相当から外れる。
+        assert!(extended_after_ddl_needs_acl(&bound(false, true, 8, 7)));
+        // Some(0)（PUBLIC の予約値）は拒否側に倒れる。
+        assert!(extended_after_ddl_needs_acl(&bound(false, false, 0, 0)));
+    }
+}
