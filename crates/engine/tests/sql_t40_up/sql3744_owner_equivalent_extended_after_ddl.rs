@@ -895,13 +895,16 @@ fn acl_world(label: &str, target: Target) -> (EngineCore, crate::temp_db::Cleanu
     (core, g, name.to_string())
 }
 
+/// `acl_subject_stays_rejected_with_a_fixed_message` が文ごと・段ごとに集める、世界ごとの `to_string()` の記録。
+type AclDump = Vec<(usize, Stage, Vec<(Target, String)>)>;
+
 /// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（受け皿 #3713）。
 /// Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、対象が付与済み・
 /// 付与なし（・Parse は存在しない）の世界の `to_string()` が完全一致すること、文言が固定であることを確かめる。
 // tracked: #3713
 #[test]
 fn acl_subject_stays_rejected_with_a_fixed_message() {
-    let mut dump: Vec<(usize, Stage, Vec<(Target, String)>)> = Vec::new();
+    let mut dump: AclDump = Vec::new();
     for (si, _) in acl_statements("tc").iter().enumerate() {
         for stage in STAGES {
             let mut seen: Vec<(Target, String)> = Vec::new();
