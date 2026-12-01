@@ -2437,3 +2437,7 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 **Issue #3728（refactor(engine): VIEW の事前検査を write txn の読み取り元でも行えるようにする。親 #3701。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3728 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。挙動も変えない（自動コミットと Tx の結果・SQLSTATE・文言は従来どおり。DDL 後の列別名・CHECK OPTION・`OR REPLACE` は固定文言の `0A000` のまま）。列別名の突合・`WITH CHECK OPTION` の宣言検査・`CREATE OR REPLACE VIEW` の計画に `writer: Option<&WriteTransaction>` の読み取り元を足し、`catalog` に `ReadSource` 総称の `view_definition_in`・`view_body_reaches_self_in`・`replace_view_fingerprint_in` を置いた。本番の呼び出し元はすべて `None`（確定済みカタログ）。
 
 - テスト: `core/view_precheck_source_tests.rs`（新設）。
+
+## Issue #3750 DDL を積んだ Tx の列別名つき・CHECK OPTION つき CREATE VIEW
+
+SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `CreateView` の腕が、DDL を積んだ Tx（関数・権限等・`removed`・SCHEMA の DDL を除く）で write txn の上の事前検査を行って受理する。本文がビューを指す形は固定文言の `0A000`（#3693）。設計記録は `explicit-transaction.md`「#3750 の実装記録」。テスト: `sql_t40_up/sql3750_txn_create_view_precheck.rs`（オラクル比較の表駆動・COMMIT 後の効き目・巻き戻し・拒否の固定・3 テナント）、`view_precheck_source_tests.rs`・`sql80_txn_object_ddl.rs` の更新。依存・`unsafe`・公開 API・CI 構成の変更なし。
