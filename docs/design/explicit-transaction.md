@@ -2239,7 +2239,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 据え置き: `Storage::relation_name_exists` は SEQUENCE を見ない。確定済み SEQUENCE の DROP は `DROP SEQUENCE` と道連れの `DROP TABLE`（`evict` 非空）が既に `removed`。`DROP COLUMN` は `dropped` を立てず、`DROP COLUMN n, ADD COLUMN n SERIAL` は受理のまま。`DROP INDEX i` → `CREATE INDEX i` も受理のまま。
 - 既存テスト `sql3720_txn_after_drop_view.rs` の SERIAL の行は、後続文 `0A000`・COMMIT 後は自動コミットと一致、に更新した（UNIQUE・PRIMARY KEY の行は受理のまま）。
 - テスト: `sql3741_txn_auto_name_reuse.rs`（消し方 3 種 × SERIAL・IDENTITY ×後続文、`ADD COLUMN`、受理のまま固定する形、SAVEPOINT、ROLLBACK・COMMIT、他テナントの SCHEMA）と `sql80_txn_object_ddl.rs`（psql 形）。判定ヘルパーを常に偽にすると拒否系が失敗することを確認した。
-- 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693。自動命名と消えた関係名の衝突の形（#3741）は PG17 実機で未照合（該当するシナリオが無い）。
+- 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693。自動命名と消えた関係名の衝突の形（#3741）は PG17 実機で未照合（該当するシナリオが無い。追加照合の受け皿は #3533）。
 
 ### #3741 の追補（読み取り箇所の一覧・束縛ロールの実測・DROP COLUMN の実測）
 
@@ -2356,7 +2356,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 同じ Tx で対象の表自身を列変更する・`UPDATE OF` に同じ Tx で足した列・同じ Tx で作った表へのトリガは、SCHEMA 配下の表の ALTER・トリガ DDL の後の制限（Tx 内 `0A000`）で到達しないため組めない（受け皿 #3699・#3713）。
 - 束縛ロール（ACL の対象）は DDL の段で `42501` となり DDL 済みの Tx に到達しない（`sql80_txn_table_ddl.rs` の `principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction`）。拡張クエリの束縛ロールは #3696（実測は「#3724 の実装記録」）。
 - COPY は UPDATE・DELETE に該当しない。
-- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）。PG17 実機照合は未照合（トリガ・`CREATE FUNCTION` を含むシナリオが `scripts/pg17_compare/txn_ddl` に無い）。
+- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）。PG17 実機照合は未照合（トリガ・`CREATE FUNCTION` を含むシナリオが `scripts/pg17_compare/txn_ddl` に無い。追加照合の受け皿は #3533）。
 
 ### 束縛ロールの実測表（#3737）
 
@@ -2557,7 +2557,7 @@ Issue #3738（親 #3692。SQL-80・TABLE-45 のポインタ）。DDL を積ん�
 ### 見送り・残る拒否
 
 - `removed`（名前が消える DDL の後）・SCHEMA の DDL の後の TRUNCATE は `check_post_ddl_statement` で `0A000` のまま（受け皿 #3533・#3700）。
-- `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713。PG17 実機照合は、TRUNCATE の基本形（タグ）だけ照合済みで、TRUNCATE トリガの発火は未照合（トリガを含むシナリオが無い）。
+- `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713。PG17 実機照合は、TRUNCATE の基本形（タグ）だけ照合済みで、TRUNCATE トリガの発火は未照合（トリガを含むシナリオが無い。追加照合の受け皿は #3533）。
 - 束縛ロール: 下の「束縛ロールの実測表」のとおり測定済み（本節の初版は未測定と書いていた）。DDL を所有者のセッションで積んだ場合は、ACL の対象も DDL 済みの Tx に到達する。自分で DDL を積む形は DDL の段で `42501` になり到達しない。
 - COPY は TRUNCATE に該当しない。
 
