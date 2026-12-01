@@ -142,8 +142,8 @@ fn self_cell(
     join(parts)
 }
 
-/// セッションを分けた 1 セル。所有者が表の作成と行の投入（と任意の `GRANT`）を積み、主体が後続文を流す。
-fn split_cell(core: &EngineCore, who: Who, extended: bool, follower: &str, grant: bool) -> String {
+/// セッションを分けた 1 セル。所有者が表の作成と行の投入を積み、主体が後続文を流す。
+fn split_cell(core: &EngineCore, who: Who, extended: bool, follower: &str) -> String {
     let mut owner = principal(Who::RoleDdl);
     let mut subject = principal(who);
     let mut t = core.new_session_transaction();
@@ -151,15 +151,6 @@ fn split_cell(core: &EngineCore, who: Who, extended: bool, follower: &str, grant
     parts.push(step(core, &mut owner, &mut t, false, CREATE_T));
     if follower != INS {
         parts.push(step(core, &mut owner, &mut t, false, INS));
-    }
-    if grant {
-        parts.push(step(
-            core,
-            &mut owner,
-            &mut t,
-            false,
-            "GRANT SELECT ON tb TO rb",
-        ));
     }
     parts.push(step(core, &mut subject, &mut t, extended, follower));
     let _ = tx(core, "alice", &mut owner, &mut t, "ROLLBACK");
@@ -338,12 +329,12 @@ fn split_sessions_pin_owner_equivalent_and_acl_subjects() {
                 A0.to_string()
             });
             assert_eq!(
-                split_cell(&core, who, false, sql, false),
+                split_cell(&core, who, false, sql),
                 join(want_simple),
                 "{who:?} simple {name}"
             );
             assert_eq!(
-                split_cell(&core, who, true, sql, false),
+                split_cell(&core, who, true, sql),
                 join(want_ext),
                 "{who:?} extended {name}"
             );
@@ -355,7 +346,7 @@ fn split_sessions_pin_owner_equivalent_and_acl_subjects() {
             }
             want.push(format!("42P01: undefined table: tb [{status}]"));
             assert_eq!(
-                split_cell(&core, Who::Acl, extended, sql, false),
+                split_cell(&core, Who::Acl, extended, sql),
                 join(want),
                 "Acl ext={extended} {name}"
             );
