@@ -841,6 +841,27 @@ fn extended_execute_gate_rejects_update_from_after_ddl() {
     }
 }
 
+/// `SELECT id, body, extra2, extra3 FROM t ORDER BY id` の期待する出力（`show` の表示）を行の列から組み立てる。
+fn want_t(rows: &[(i64, &str, Option<&str>, Option<&str>)]) -> String {
+    let text = |v: &str| format!("Text(\"{v}\")");
+    let opt = |v: &Option<&str>| v.map_or("Null".to_string(), text);
+    let cells: Vec<String> = rows
+        .iter()
+        .map(|(id, body, e2, e3)| {
+            format!(
+                "ResultRow {{ id: 0, score: 0.0, cells: [SignedInteger({id}), {}, {}, {}] }}",
+                text(body),
+                opt(e2),
+                opt(e3)
+            )
+        })
+        .collect();
+    format!(
+        "Query(QueryResult {{ columns: [Scalar {{ name: \"id\", ty: BigInt }}, Scalar {{ name: \"body\", ty: Text }}, Scalar {{ name: \"extra2\", ty: Text }}, Scalar {{ name: \"extra3\", ty: Text }}], rows: [{}] }})",
+        cells.join(", ")
+    )
+}
+
 // 3 テナント: DDL 済みの Tx の UPDATE ... FROM は自テナントの行だけを対象・結合相手にする。
 #[test]
 fn three_tenants_do_not_cross_through_update_from() {
@@ -849,19 +870,32 @@ fn three_tenants_do_not_cross_through_update_from() {
     for sql in [
         "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT)",
+        "CREATE TABLE sh (id BIGINT PRIMARY KEY, body TEXT)",
         "CREATE TABLE bob_only (id BIGINT PRIMARY KEY)",
     ] {
         auto_ok(&core, "alice", &mut owner, sql);
     }
-    // (テナント, 表, id, 値)。結合相手 `u` は alice に id=1 だけ、bob に id=2 の行がある。
+    // (テナント, 表, id, 値)。alice の `t` の id（11・12）と結合キーが衝突する行を、bob・carol の `u`・`sh` にも置く。
+    // alice が自分の `u`・`sh` だけを使えば id=11 の 1 件だけが更新され、他テナントの行が混ざれば 2 件目（id=12）も
+    // 更新される（値も他テナントのものになる）ため、結果が必ず異なる。
     let rows = [
-        ("alice", "t", 11, "at1"),
-        ("alice", "t", 12, "at2"),
-        ("alice", "u", 11, "au1"),
-        ("bob", "t", 21, "bt1"),
-        ("bob", "u", 12, "bob-u-secret"),
-        ("carol", "t", 31, "ct1"),
-        ("carol", "u", 31, "carol-u-secret"),
+        ("alice", "t", 11, "at11"),
+        ("alice", "t", 12, "at12"),
+        ("alice", "u", 11, "au11"),
+        ("alice", "sh", 11, "as11"),
+        ("bob", "t", 11, "bt11"),
+        ("bob", "t", 21, "bt21"),
+        ("bob", "u", 11, "bob-u-11"),
+        ("bob", "u", 12, "bob-u-12"),
+        ("bob", "sh", 11, "bob-sh-11"),
+        ("bob", "sh", 12, "bob-sh-12"),
+        ("carol", "t", 12, "ct12"),
+        ("carol", "t", 31, "ct31"),
+        ("carol", "u", 11, "carol-u-11"),
+        ("carol", "u", 12, "carol-u-12"),
+        ("carol", "u", 31, "carol-u-31"),
+        ("carol", "sh", 12, "carol-sh-12"),
+        ("carol", "sh", 31, "carol-sh-31"),
     ];
     for (i, (tenant, table, id, body)) in rows.iter().enumerate() {
         let mut s = ddl_session();
@@ -891,7 +925,7 @@ fn three_tenants_do_not_cross_through_update_from() {
         &mut txn,
         "ALTER TABLE t ADD COLUMN extra TEXT",
     );
-    // 結合相手に bob の `u`（id=12）が見えるなら 2 件になる。
+    // 結合相手に bob・carol の `u`（id=11・12）が見えるなら 2 件以上になる。
     let o = run_ok(
         &core,
         "alice",
@@ -903,8 +937,8 @@ fn three_tenants_do_not_cross_through_update_from() {
         SqlOutcome::Returning(r) => {
             assert_eq!(r.rows_affected, 1);
             let dump = format!("{:?}", r.result.rows);
-            assert!(dump.contains("au1"), "{dump}");
-            for secret in ["bob-u-secret", "carol-u-secret"] {
+            assert!(dump.contains("au11"), "{dump}");
+            for secret in ["bob-u-", "carol-u-"] {
                 assert!(!dump.contains(secret), "{dump}");
             }
         }
@@ -935,33 +969,57 @@ fn three_tenants_do_not_cross_through_update_from() {
     // 確定後の更新も alice の行だけに及ぶ。
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(
-        &core,
-        "alice",
-        &mut s,
-        &mut txn,
+    for sql in [
         "ALTER TABLE t ADD COLUMN extra2 TEXT",
-    );
-    run_ok(
+        "ALTER TABLE t ADD COLUMN extra3 TEXT",
+    ] {
+        run_ok(&core, "alice", &mut s, &mut txn, sql);
+    }
+    // 自分の行数（`u`・`sh` とも alice は id=11 の 1 件だけが結合する）で件数を絶対値固定する。
+    let o = run_ok(
         &core,
         "alice",
         &mut s,
         &mut txn,
         "UPDATE t SET extra2 = u.body FROM u WHERE t.id = u.id",
     );
+    assert_eq!(affected(o), 1);
+    // 共有の公開表 `sh` を FROM 側に置いても、結合に使われるのは alice の行だけ。
+    let o = run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "UPDATE t SET extra3 = sh.body FROM sh WHERE t.id = sh.id",
+    );
+    assert_eq!(affected(o), 1);
     run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
-    for (tenant, want, absent) in [
-        ("alice", "au1", "bob-u-secret"),
-        ("bob", "bt1", "au1"),
-        ("carol", "ct1", "au1"),
+    // 各テナントの `t` 全体を絶対値で固定する（alice は id=11 だけ更新・id=12 は NULL のまま、bob・carol は不変）。
+    for (tenant, want) in [
+        (
+            "alice",
+            want_t(&[
+                (11, "at11", Some("au11"), Some("as11")),
+                (12, "at12", None, None),
+            ]),
+        ),
+        (
+            "bob",
+            want_t(&[(11, "bt11", None, None), (21, "bt21", None, None)]),
+        ),
+        (
+            "carol",
+            want_t(&[(12, "ct12", None, None), (31, "ct31", None, None)]),
+        ),
     ] {
         let mut other = ddl_session();
-        let dump = auto(&core, tenant, &mut other, "SELECT id, body, extra2 FROM t");
-        assert!(dump.contains(want) || tenant == "alice", "{tenant}: {dump}");
-        assert!(
-            !dump.contains(absent) || tenant == "alice",
-            "{tenant}: {dump}"
+        let dump = auto(
+            &core,
+            tenant,
+            &mut other,
+            "SELECT id, body, extra2, extra3 FROM t ORDER BY id",
         );
+        assert_eq!(dump, want, "{tenant}");
     }
     let mut b = ddl_session();
     let dump = auto(&core, "bob", &mut b, "SELECT id FROM bob_only");
