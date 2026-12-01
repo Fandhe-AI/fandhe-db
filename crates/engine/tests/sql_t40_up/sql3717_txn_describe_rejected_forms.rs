@@ -3,7 +3,9 @@
 //! `docs/design/explicit-transaction.md` V7・#3717 の実装記録）を、拡張クエリの各入口（Describe(S)・Bind 側の
 //! Describe・Execute）ごとに固定する結合テスト。簡易クエリの Execute をオラクルにする。
 //!
-//! 受理の範囲は広げない（4 形の受理は #3691）。DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
+//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの Execute を受理した。拡張クエリの各入口は固定文言の `0A000` の
+//! まま閉じる（受け皿は #3697）ため、その形の期待は簡易クエリ（受理）と拡張クエリ（拒否）で分かれる。残る 3 形の受理は #3691。
+//! DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
 
 use std::sync::Arc;
 
@@ -109,6 +111,31 @@ const DDLS: &[(&str, &str)] = &[
 
 type Coded = Result<(), (&'static str, String)>;
 
+/// `UPDATE ... FROM` の形か（Issue #3718。データ変更 CTE・MERGE・DELETE ... USING は含まない）。
+fn is_update_from(sql: &str) -> bool {
+    sql.starts_with("UPDATE ") && sql.contains(" FROM ")
+}
+
+/// 簡易クエリの Execute が受理される組か（Issue #3718）。`UPDATE ... FROM` は、SCHEMA の DDL（`SCHEMA_MSG`）と
+/// 名前が消える DDL（`DROP SEQUENCE`。`removed`）を除き受理する。
+fn simple_accepts(ddl: &str, sql: &str) -> bool {
+    is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("DROP SEQUENCE"))
+}
+
+/// 簡易クエリの結果（オラクル）を検査し、拡張クエリの各入口が返すべき結果を返す。受理される組
+/// （[`simple_accepts`]）の拡張クエリは固定文言の `0A000`、それ以外は簡易クエリと同じ結果。
+fn extended_expectation(ddl: &str, sql: &str, oracle: &Coded, message: &str) -> Coded {
+    if simple_accepts(ddl, sql) {
+        assert_eq!(oracle, &Ok(()), "{ddl} / {sql}: simple query is accepted");
+        Err(("0A000", GENERIC.to_string()))
+    } else {
+        let (c, m) = oracle.clone().expect_err(&format!("{ddl} / {sql}"));
+        assert_eq!(c, "0A000", "{ddl} / {sql}");
+        assert_eq!(m.as_str(), message, "{ddl} / {sql}");
+        oracle.clone()
+    }
+}
+
 fn parse<'a>(
     core: &'a EngineCore,
     session: &SessionState,
@@ -153,7 +180,7 @@ fn extended_results<'a>(
     out
 }
 
-// tracked: #3691, #3533
+// tracked: #3691, #3697, #3533
 #[test]
 fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     for (ddl, message) in DDLS {
@@ -168,9 +195,7 @@ fn describe_is_rejected_like_execute_after_every_ddl_kind() {
                 simple_ok(&core, "alice", &mut s, &mut t, ddl);
                 coded(simple(&core, "alice", &mut s, &mut t, sql))
             };
-            let (c, m) = oracle.clone().expect_err(&format!("{ddl} / {sql}"));
-            assert_eq!(c, "0A000", "{ddl} / {sql}");
-            assert_eq!(m.as_str(), *message, "{ddl} / {sql}");
+            let expected = extended_expectation(ddl, sql, &oracle, message);
             // 拡張クエリ: DDL の後に Parse した文（版が現在と一致する）。
             let mut s = session_for("alice");
             let mut t = core.new_session_transaction();
@@ -181,13 +206,13 @@ fn describe_is_rejected_like_execute_after_every_ddl_kind() {
                     let results = extended_results(&core, &mut s, &mut t, &prepared);
                     assert!(!results.is_empty(), "{ddl} / {sql} (Parse after DDL)");
                     for r in results {
-                        assert_eq!(r, oracle, "{ddl} / {sql} (Parse after DDL)");
+                        assert_eq!(r, expected, "{ddl} / {sql} (Parse after DDL)");
                     }
                 }
-                // Parse 自体が拒否される場合も、簡易クエリの Execute と同じ SQLSTATE・文言であること。
+                // Parse 自体が拒否される場合も、期待と同じ SQLSTATE・文言であること。
                 Err(e) => assert_eq!(
                     coded::<()>(Err(e)),
-                    oracle,
+                    expected,
                     "{ddl} / {sql} (Parse after DDL rejected)"
                 ),
             }
@@ -198,13 +223,13 @@ fn describe_is_rejected_like_execute_after_every_ddl_kind() {
             let prepared = parse(&core, &s, &t, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             simple_ok(&core, "alice", &mut s, &mut t, ddl);
             for r in extended_results(&core, &mut s, &mut t, &prepared) {
-                assert_eq!(r, oracle, "{ddl} / {sql} (Parse before DDL)");
+                assert_eq!(r, expected, "{ddl} / {sql} (Parse before DDL)");
             }
         }
     }
 }
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn describe_of_param_forms_is_rejected_after_ddl() {
     for sql in PARAM_FORMS {
@@ -227,7 +252,8 @@ fn describe_of_param_forms_is_rejected_after_ddl() {
 }
 
 /// 同じ Tx で足した列・作った表を参照する形（確定済みカタログでは引けない名前を含む）。
-/// (DDL, 文)。簡易クエリの Execute と拡張クエリの全入口が `(0A000, GENERIC)` で一致すること。
+/// (DDL, 文)。拡張クエリの全入口が `(0A000, GENERIC)` になり、簡易クエリの Execute は `UPDATE ... FROM` だけ受理される
+/// （Issue #3718。他の形は `(0A000, GENERIC)` で一致）。
 const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     (
         "ALTER TABLE t ADD COLUMN extra TEXT",
@@ -279,7 +305,7 @@ const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     ),
 ];
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn describe_is_rejected_for_forms_using_tx_local_columns_and_tables() {
     for (ddl, sql) in TX_LOCAL_FORMS {
@@ -292,8 +318,7 @@ fn describe_is_rejected_for_forms_using_tx_local_columns_and_tables() {
             simple_ok(&core, "alice", &mut s, &mut t, ddl);
             coded(simple(&core, "alice", &mut s, &mut t, sql))
         };
-        let (c, m) = oracle.clone().expect_err(&format!("{ddl} / {sql}"));
-        assert_eq!((c, m.as_str()), ("0A000", GENERIC), "{ddl} / {sql}");
+        let expected = extended_expectation(ddl, sql, &oracle, GENERIC);
         let mut s = session_for("alice");
         let mut t = core.new_session_transaction();
         simple_ok(&core, "alice", &mut s, &mut t, "BEGIN");
@@ -303,10 +328,10 @@ fn describe_is_rejected_for_forms_using_tx_local_columns_and_tables() {
                 let results = extended_results(&core, &mut s, &mut t, &prepared);
                 assert!(!results.is_empty(), "{ddl} / {sql}");
                 for r in results {
-                    assert_eq!(r, oracle, "{ddl} / {sql}");
+                    assert_eq!(r, expected, "{ddl} / {sql}");
                 }
             }
-            Err(e) => assert_eq!(coded::<()>(Err(e)), oracle, "{ddl} / {sql} (Parse)"),
+            Err(e) => assert_eq!(coded::<()>(Err(e)), expected, "{ddl} / {sql} (Parse)"),
         }
     }
 }
@@ -354,7 +379,7 @@ fn begin_ddl(core: &EngineCore) -> (SessionState, SessionTransaction<'_>) {
     (s, t)
 }
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn describe_rejection_does_not_leak_other_tenants() {
     let (core, _g) = new_core("sql3717-tenants");
@@ -382,11 +407,10 @@ fn describe_rejection_does_not_leak_other_tenants() {
     for needle in ["alice", "bob", "carol", "bob_only"] {
         assert!(!m.contains(needle), "{m}");
     }
-    // 他テナントが作った表を対象にしても、簡易クエリの Execute と Describe(S) が同じ固定文言（存在を示さない）。
-    for sql in [
-        "DELETE FROM bob_only USING u WHERE bob_only.id = u.id RETURNING bob_only.id",
-        "UPDATE bob_only SET id = 1 FROM u WHERE bob_only.id = u.id RETURNING bob_only.id",
-    ] {
+    // 他テナントが作った表を対象にしても、`DELETE ... USING` は簡易クエリの Execute と Describe(S) が同じ固定文言
+    // （存在を示さない）。
+    {
+        let sql = "DELETE FROM bob_only USING u WHERE bob_only.id = u.id RETURNING bob_only.id";
         // 書き込み Tx は同時に 1 つだけなので、1 つずつ閉じる。
         let a = {
             let (mut s1, mut t1) = begin_ddl(&core);
@@ -402,6 +426,28 @@ fn describe_rejection_does_not_leak_other_tenants() {
         assert_eq!(a, b, "{sql}");
         let (code, msg) = a.unwrap_err();
         assert_eq!((code, msg.as_str()), ("0A000", GENERIC), "{sql}");
+    }
+    // `UPDATE ... FROM`（Issue #3718）: 簡易クエリは受理されるが、他テナントの行は見えず 0 行・0 件で、
+    // 他テナントの行は変わらない。Describe(S) は固定文言（表名・テナント名を含まない）。
+    {
+        let sql =
+            "UPDATE bob_only SET id = 1 FROM u WHERE bob_only.id = u.id RETURNING bob_only.id";
+        let (mut s1, mut t1) = begin_ddl(&core);
+        match simple(&core, "alice", &mut s1, &mut t1, sql).expect("simple accepts") {
+            SqlOutcome::Returning(r) => {
+                assert_eq!(r.rows_affected, 0, "{sql}");
+                assert!(r.result.rows.is_empty(), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+        let _ = simple(&core, "alice", &mut s1, &mut t1, "ROLLBACK");
+        let (s2, t2) = begin_ddl(&core);
+        let prepared = parse(&core, &s2, &t2, sql).expect("parse");
+        let (code, msg) = coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)).unwrap_err();
+        assert_eq!((code, msg.as_str()), ("0A000", GENERIC), "{sql}");
+        for needle in ["alice", "bob", "carol", "bob_only"] {
+            assert!(!msg.contains(needle), "{msg}");
+        }
     }
     // 存在しない表: 簡易クエリの Execute と Describe(S) が同じ SQLSTATE・文言で、他テナントの名前を含まない。
     {
@@ -431,7 +477,13 @@ fn describe_rejection_does_not_leak_other_tenants() {
             .execute_sql_in_session(&ctx(tenant), &mut sx, &format!("SELECT id FROM {table}"))
             .expect("select")
         {
-            SqlOutcome::Query(q) => assert_eq!(q.rows.len(), 1, "{tenant}"),
+            SqlOutcome::Query(q) => {
+                assert_eq!(q.rows.len(), 1, "{tenant}");
+                assert!(
+                    format!("{:?}", q.rows).contains("777"),
+                    "{tenant}: row unchanged"
+                );
+            }
             other => panic!("{other:?}"),
         }
     }
