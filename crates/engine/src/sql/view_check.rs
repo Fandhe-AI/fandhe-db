@@ -156,13 +156,13 @@ pub(crate) fn check_declarable(
 /// 宣言先のビュー `name`（まだカタログに無い、または `OR REPLACE` で置換前）を新定義 `def` で
 /// 上書きして見せる [`TableLookup`] ラッパー。新定義を連鎖の解決（`resolve_from`）と更新可能性の
 /// 判定（`view_updatability`）に通すために使い、第 2 の判定器・解決器を作らない。
-struct NewViewLookup<'a> {
-    inner: &'a crate::storage::Storage,
+struct NewViewLookup<'a, L: TableLookup> {
+    inner: &'a L,
     name: &'a str,
     def: crate::catalog::ViewDef,
 }
 
-impl TableLookup for NewViewLookup<'_> {
+impl<L: TableLookup> TableLookup for NewViewLookup<'_, L> {
     fn table_exists(&self, name: &str) -> Result<bool, SqlSurfaceError> {
         TableLookup::table_exists(self.inner, name)
     }
@@ -218,6 +218,37 @@ pub(crate) fn check_declaration(
     name: &str,
     def: crate::catalog::ViewDef,
 ) -> Result<(), SqlSurfaceError> {
+    check_declaration_with(storage, &|t| storage.get_table_schema(t), name, def)
+}
+
+/// [`check_declaration`] の読み取り元を選べる入口（Issue #3728・SQL-80）。`writer` が `None` なら
+/// 従来どおり確定済みカタログ、`Some(w)` なら共有 write txn から基表・ビューを引く。write txn 側は
+/// 読み取り専用の `ReadSource` 経由だけで、表を作らず世代キャッシュにも載せない。本番の呼び出し元は
+/// 現状すべて `None`（Tx 内の受理は #3750 が `Some` を渡して行う）。
+pub(crate) fn check_declaration_src(
+    storage: &crate::storage::Storage,
+    writer: Option<&redb::WriteTransaction>,
+    name: &str,
+    def: crate::catalog::ViewDef,
+) -> Result<(), SqlSurfaceError> {
+    match writer {
+        None => check_declaration(storage, name, def),
+        Some(w) => check_declaration_with(
+            &crate::catalog::ViewWriteSnapshot::over(w),
+            &|t| crate::catalog::get_table_schema_in_txn(w, t),
+            name,
+            def,
+        ),
+    }
+}
+
+/// 検査の本体。照会は `storage`（ビュー・表・matview の [`TableLookup`]）と `schema_of`（基表スキーマ）だけから行う。
+fn check_declaration_with<L: TableLookup>(
+    storage: &L,
+    schema_of: &dyn Fn(&str) -> crate::catalog::Result<crate::catalog::TableSchema>,
+    name: &str,
+    def: crate::catalog::ViewDef,
+) -> Result<(), SqlSurfaceError> {
     use crate::catalog::ViewCheckOption;
     use crate::sql::view::{resolve_from, Resolved};
     use crate::sql::view_updatable::{view_updatability, ViewUpdatability};
@@ -255,7 +286,7 @@ pub(crate) fn check_declaration(
             detail: "invalid view definition".to_string(),
         });
     };
-    let schema = storage.get_table_schema(&base_table).map_err(|e| match e {
+    let schema = schema_of(&base_table).map_err(|e| match e {
         crate::catalog::CatalogError::TableNotFound(missing) => {
             SqlSurfaceError::UndefinedTable { name: missing }
         }

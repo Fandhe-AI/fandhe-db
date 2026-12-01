@@ -116,6 +116,9 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
+#[cfg(test)]
+mod view_precheck_source_tests;
 // commit 記録（SQL-38・Issue #2404）。
 #[cfg(test)]
 mod commit_log_tests;
@@ -11228,8 +11231,9 @@ impl EngineCore {
                         crate::catalog::CatalogError::ViewReferenceCycle(stmt.name().to_string()),
                     ));
                 }
-                crate::sql::view_check::check_declaration(
+                crate::sql::view_check::check_declaration_src(
                     &self.storage,
+                    None,
                     stmt.name(),
                     crate::catalog::ViewDef {
                         base_relation: stmt.base_relation().to_string(),
@@ -13523,22 +13527,42 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<ReplaceViewPlan, crate::sql::allowlist::SqlSurfaceError> {
+        self.plan_replace_view_src(session, stmt, None)
+    }
+
+    /// [`Self::plan_replace_view`] の読み取り元を選べる本体（Issue #3728・SQL-80）。`writer` が `None` なら
+    /// 確定済みカタログ（本番の呼び出し元はすべてこちら）、`Some(w)` なら旧定義・循環・指紋・出力列の
+    /// 導出を共有 write txn から行う。Tx 内の受理（`CREATE OR REPLACE VIEW` を DDL の後に通す）は #3701 の
+    /// 子が `Some` を渡して行う。
+    pub(super) fn plan_replace_view_src(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<ReplaceViewPlan, crate::sql::allowlist::SqlSurfaceError> {
         use crate::catalog::CatalogError;
         use crate::sql::allowlist::SqlSurfaceError;
-        let old =
-            self.storage
-                .view_definition(stmt.name())
-                .map_err(|_| SqlSurfaceError::Internal {
-                    detail: "CREATE VIEW failed".to_string(),
-                })?;
+        let to_internal = |_| SqlSurfaceError::Internal {
+            detail: "CREATE VIEW failed".to_string(),
+        };
+        let old = match writer {
+            None => self.storage.view_definition(stmt.name()),
+            Some(w) => crate::catalog::view_definition_in(w, stmt.name()),
+        }
+        .map_err(to_internal)?;
         let mut fingerprint = None;
         let mut appends_columns = false;
         if let Some(old) = &old {
             // 自己参照・循環（`42P17`）は列互換性（`42P16`）より先に判定する。
-            let reaches_self = self
-                .storage
-                .view_body_reaches_self(stmt.name(), stmt.body_sql())
-                .map_err(crate::sql::ddl::map_replace_view_error)?;
+            let reaches_self = match writer {
+                None => self
+                    .storage
+                    .view_body_reaches_self(stmt.name(), stmt.body_sql()),
+                Some(w) => {
+                    crate::catalog::view_body_reaches_self_in(w, stmt.name(), stmt.body_sql())
+                }
+            }
+            .map_err(crate::sql::ddl::map_replace_view_error)?;
             if reaches_self {
                 return Err(crate::sql::ddl::map_replace_view_error(
                     CatalogError::ViewReferenceCycle(stmt.name().to_string()),
@@ -13547,18 +13571,50 @@ impl EngineCore {
             // 互換性検査が前提にする参照スキーマの指紋は、列の導出より前に取る。
             // 置換時に同一 write txn 内の指紋と照合し、検査後の参照先変更を検出する。
             fingerprint = Some(
-                self.storage
-                    .replace_view_fingerprint(
+                match writer {
+                    None => self.storage.replace_view_fingerprint(
                         stmt.name(),
                         stmt.base_relation(),
                         stmt.body_sql(),
                         Some(old),
-                    )
-                    .map_err(crate::sql::ddl::map_replace_view_error)?,
+                    ),
+                    Some(w) => crate::catalog::replace_view_fingerprint_in(
+                        w,
+                        stmt.name(),
+                        stmt.base_relation(),
+                        stmt.body_sql(),
+                        Some(old),
+                    ),
+                }
+                .map_err(crate::sql::ddl::map_replace_view_error)?,
             );
-            let old_cols = self.view_output_columns(session, &old.body_sql, &old.column_aliases)?;
-            let new_cols =
-                self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?;
+            let (old_cols, new_cols) = match writer {
+                None => (
+                    self.view_output_columns(session, &old.body_sql, &old.column_aliases)?,
+                    self.view_output_columns(session, stmt.body_sql(), stmt.column_aliases())?,
+                ),
+                Some(w) => {
+                    let lookup = crate::catalog::ViewWriteSnapshot::over(w);
+                    (
+                        self.view_output_columns_with(
+                            &lookup,
+                            session,
+                            &old.body_sql,
+                            &old.column_aliases,
+                            None,
+                            Some(w),
+                        )?,
+                        self.view_output_columns_with(
+                            &lookup,
+                            session,
+                            stmt.body_sql(),
+                            stmt.column_aliases(),
+                            None,
+                            Some(w),
+                        )?,
+                    )
+                }
+            };
             crate::sql::view_replace::check_replace_compatible(&old_cols, &new_cols)?;
             // 互換検査通過後の列数増は末尾追加。依存ビューの `*` 展開への影響を
             // カタログ層（同一 write txn）が保守的に検査する（Issue #1661）。
@@ -13604,6 +13660,7 @@ impl EngineCore {
                 body_sql,
                 column_aliases,
                 snap,
+                None,
             ),
             None => self.view_output_columns_with(
                 &self.storage,
@@ -13611,10 +13668,13 @@ impl EngineCore {
                 body_sql,
                 column_aliases,
                 None,
+                None,
             ),
         }
     }
 
+    /// [`Self::view_output_columns_in`] の本体。`writer` が `Some` のときは、Describe も共有 write txn から
+    /// 行う（Issue #3728。呼び出し元は `lookup` に同じ write txn を読む [`ViewWriteSnapshot`] を渡す）。
     fn view_output_columns_with(
         &self,
         lookup: &impl crate::sql::allowlist::TableLookup,
@@ -13622,6 +13682,7 @@ impl EngineCore {
         body_sql: &str,
         column_aliases: &[String],
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::view_replace::ViewColumn>, crate::sql::allowlist::SqlSurfaceError>
     {
         use crate::sql::allowlist::SqlSurfaceError;
@@ -13654,13 +13715,15 @@ impl EngineCore {
             }
         };
         let metas = self
-            .describe_parsed_in_session_snap(
+            .describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement(statement),
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &crate::result_limits::ResultLimits::default(),
                 snap,
+                None,
+                writer,
             )?
             .ok_or_else(invalid_body)?;
         let mut columns: Vec<ViewColumn> = metas
@@ -13709,45 +13772,34 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         stmt: &crate::sql::allowlist::ValidatedCreateView,
     ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
+        self.check_create_view_column_aliases_src(session, stmt, None)
+    }
+
+    /// [`Self::check_create_view_column_aliases`] の読み取り元を選べる本体（Issue #3728・SQL-80）。
+    /// `writer` が `None` なら確定済みカタログ（従来の経路。本番の呼び出し元はすべてこちら）、`Some(w)` なら
+    /// 基表・ビューの解決と本文の Describe を共有 write txn から行う（読み取り専用の `ReadSource` 経由。
+    /// 世代キャッシュには載せない）。write txn 側では、Describe が未結線の文の形を `0A000` で拒否する
+    /// 既存の規則（`describe_parsed_in_session_src`）に従うため、古い確定済みの内容で検査を通さない。
+    /// Tx 内の受理は #3750 が `Some` を渡して行う。
+    fn check_create_view_column_aliases_src(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
-        use crate::sql::exec::ColumnMeta;
         let aliases = stmt.column_aliases();
         if aliases.is_empty() {
             return Ok(());
         }
-        let invalid_body = || SqlSurfaceError::Internal {
-            detail: "invalid view definition".to_string(),
-        };
-        let tokens = crate::sql::lexer::tokenize_stored_view_body(stmt.body_sql())
-            .map_err(|_| invalid_body())?;
-        let kind = crate::sql::allowlist::classify_view_body(
-            &tokens,
-            &self.storage,
-            crate::sql::allowlist::ViewBodyCheck::Resolved,
-        )?;
-        let names: Vec<String> = match crate::sql::view::body_output(&self.storage, kind)? {
-            crate::sql::view::BodyOutput::Names(names) => names,
-            crate::sql::view::BodyOutput::Statement(body) => {
-                let metas = self
-                    .describe_parsed_in_session_impl(
-                        session,
-                        &ParsedSql::Statement(*body),
-                        &crate::sql::parser::LiteralSkip::NONE,
-                        &[],
-                        &crate::result_limits::ResultLimits::default(),
-                    )?
-                    .ok_or_else(invalid_body)?;
-                metas
-                    .into_iter()
-                    .map(|m| match m {
-                        ColumnMeta::Id => "id".to_string(),
-                        ColumnMeta::AliasedId { name }
-                        | ColumnMeta::Scalar { name, .. }
-                        | ColumnMeta::Computed { name, .. }
-                        | ColumnMeta::Record { name, .. } => name,
-                    })
-                    .collect()
-            }
+        let names = match writer {
+            None => self.view_body_output_names(session, stmt, &self.storage, None)?,
+            Some(w) => self.view_body_output_names(
+                session,
+                stmt,
+                &crate::catalog::ViewWriteSnapshot::over(w),
+                Some(w),
+            )?,
         };
         if aliases.len() > names.len() {
             return Err(SqlSurfaceError::unsupported(
@@ -13765,6 +13817,56 @@ impl EngineCore {
             }
         }
         Ok(())
+    }
+
+    /// 列別名の突合が使う、ビュー本文の出力列名の導出（`lookup` で本文を分類し、Statement 形は
+    /// `writer`（`None` は確定済み）の読み取り元で Describe する）。
+    fn view_body_output_names(
+        &self,
+        session: &crate::sql::mode::SessionState,
+        stmt: &crate::sql::allowlist::ValidatedCreateView,
+        lookup: &impl crate::sql::allowlist::TableLookup,
+        writer: Option<&redb::WriteTransaction>,
+    ) -> Result<Vec<String>, crate::sql::allowlist::SqlSurfaceError> {
+        use crate::sql::allowlist::SqlSurfaceError;
+        use crate::sql::exec::ColumnMeta;
+        let invalid_body = || SqlSurfaceError::Internal {
+            detail: "invalid view definition".to_string(),
+        };
+        let tokens = crate::sql::lexer::tokenize_stored_view_body(stmt.body_sql())
+            .map_err(|_| invalid_body())?;
+        let kind = crate::sql::allowlist::classify_view_body(
+            &tokens,
+            lookup,
+            crate::sql::allowlist::ViewBodyCheck::Resolved,
+        )?;
+        Ok(match crate::sql::view::body_output(lookup, kind)? {
+            crate::sql::view::BodyOutput::Names(names) => names,
+            crate::sql::view::BodyOutput::Statement(body) => {
+                let metas = self
+                    .describe_parsed_in_session_src(
+                        session,
+                        &ParsedSql::Statement(*body),
+                        &crate::sql::parser::LiteralSkip::NONE,
+                        &[],
+                        &crate::result_limits::ResultLimits::default(),
+                        None,
+                        None,
+                        writer,
+                    )?
+                    .ok_or_else(invalid_body)?;
+                metas
+                    .into_iter()
+                    .map(|m| match m {
+                        ColumnMeta::Id => "id".to_string(),
+                        ColumnMeta::AliasedId { name }
+                        | ColumnMeta::Scalar { name, .. }
+                        | ColumnMeta::Computed { name, .. }
+                        | ColumnMeta::Record { name, .. } => name,
+                    })
+                    .collect()
+            }
+        })
     }
 
     /// 再帰 CTE（SQL-35・Issue #1870）の静的検証と結果列の導出（行は読まない）。アンカー項の結果列を

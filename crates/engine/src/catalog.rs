@@ -6793,6 +6793,76 @@ fn drop_foreign_key_in_txn(
     Ok(())
 }
 
+/// 読み取り源 `src`（確定済みスナップショットまたは共有 write txn。Issue #3728）から
+/// ビュー定義を取得する。[`Storage::view_definition`] の本体で、`VIEWS_TABLE` が未作成なら
+/// `Ok(None)`（「ビューとしては見つからない」だけを表す fail-closed な戻り値）。
+/// `ReadSource::open_table` は読み取り専用で、write txn でも表を作らず、世代キャッシュにも載せない。
+pub(crate) fn view_definition_in(
+    src: &impl crate::storage::read_source::ReadSource,
+    name: &str,
+) -> Result<Option<ViewDef>> {
+    let table = match src.open_table(VIEWS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = table.get(name)?;
+    match found {
+        Some(guard) => Ok(Some(decode_view_def(guard.value())?)),
+        None => Ok(None),
+    }
+}
+
+/// 読み取り源 `src` から見て、新本文 `body_sql` がビュー `name` 自身へ到達するか
+/// （[`Storage::view_body_reaches_self`] の本体。Issue #3728）。
+pub(crate) fn view_body_reaches_self_in(
+    src: &impl crate::storage::read_source::ReadSource,
+    name: &str,
+    body_sql: &str,
+) -> Result<bool> {
+    let shape = view_body_shape(body_sql)?;
+    let views_table = match src.open_table(VIEWS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    view_body_reaches_in_txn(&views_table, &shape.relations, name)
+}
+
+/// 読み取り源 `src` から `CREATE OR REPLACE VIEW` の参照スキーマの指紋を計算する
+/// （[`Storage::replace_view_fingerprint`] の本体。Issue #3728）。指紋の材料は置換時の
+/// write txn 内の計算と同じ [`replace_fingerprint`]（第 2 実装を作らない）。
+pub(crate) fn replace_view_fingerprint_in(
+    src: &impl crate::storage::read_source::ReadSource,
+    name: &str,
+    base_relation: &str,
+    body_sql: &str,
+    old: Option<&ViewDef>,
+) -> Result<Vec<u8>> {
+    let starts = replace_fingerprint_starts(name, base_relation, body_sql, old)?;
+    let catalog_table = match src.open_table(CATALOG_TABLE) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let views_table = match src.open_table(VIEWS_TABLE) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    replace_fingerprint(
+        starts,
+        &|n| match &catalog_table {
+            Some(t) => Ok(t.get(n)?.map(|g| g.value().to_vec())),
+            None => Ok(None),
+        },
+        &|n| match &views_table {
+            Some(t) => Ok(t.get(n)?.map(|g| g.value().to_vec())),
+            None => Ok(None),
+        },
+    )
+}
+
 /// `CREATE OR REPLACE VIEW`（Issue #1660）の互換性検査が前提にした参照スキーマの指紋を作る。
 /// `starts` からビューの参照を推移的に辿り、到達した relation ごとに「テーブル定義またはビュー
 /// 定義の格納バイト列（不存在は印のみ）」を名前順に連結する。検査時（read）と置換時（同一 write
@@ -18786,29 +18856,8 @@ impl Storage {
         body_sql: &str,
         old: Option<&ViewDef>,
     ) -> Result<Vec<u8>> {
-        let starts = replace_fingerprint_starts(name, base_relation, body_sql, old)?;
         let read_txn = self.db().begin_read()?;
-        let catalog_table = match read_txn.open_table(CATALOG_TABLE) {
-            Ok(t) => Some(t),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
-        let views_table = match read_txn.open_table(VIEWS_TABLE) {
-            Ok(t) => Some(t),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
-        };
-        replace_fingerprint(
-            starts,
-            &|n| match &catalog_table {
-                Some(t) => Ok(t.get(n)?.map(|g| g.value().to_vec())),
-                None => Ok(None),
-            },
-            &|n| match &views_table {
-                Some(t) => Ok(t.get(n)?.map(|g| g.value().to_vec())),
-                None => Ok(None),
-            },
-        )
+        replace_view_fingerprint_in(&read_txn, name, base_relation, body_sql, old)
     }
 
     /// ビューへの書き込み（`INSERT INTO <view>`。TABLE-43・Issue #1671）の書き換え時点で、ビュー連鎖の
@@ -18884,14 +18933,8 @@ impl Storage {
     /// 判定して `42P17` を優先させるための読み取り版で、置換時の write txn 内の検査とは別に
     /// 二重に行う（最終的な権威は write txn 側）。
     pub(crate) fn view_body_reaches_self(&self, name: &str, body_sql: &str) -> Result<bool> {
-        let shape = view_body_shape(body_sql)?;
         let read_txn = self.db().begin_read()?;
-        let views_table = match read_txn.open_table(VIEWS_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        view_body_reaches_in_txn(&views_table, &shape.relations, name)
+        view_body_reaches_self_in(&read_txn, name, body_sql)
     }
 
     /// ビュー定義をスナップショット読み取りで取得する（[`TableLookup::
@@ -18901,15 +18944,7 @@ impl Storage {
     /// テーブルとしての存在確認を別途行う）。
     pub fn view_definition(&self, name: &str) -> Result<Option<ViewDef>> {
         let read_txn = self.db().begin_read()?;
-        let table = match read_txn.open_table(VIEWS_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(name)? {
-            Some(guard) => Ok(Some(decode_view_def(guard.value())?)),
-            None => Ok(None),
-        }
+        view_definition_in(&read_txn, name)
     }
 
     /// テーブル定義を読み出す（スナップショット読み取り）。存在しない場合は
