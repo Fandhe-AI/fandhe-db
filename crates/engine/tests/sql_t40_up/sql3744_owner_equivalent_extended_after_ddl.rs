@@ -13,8 +13,10 @@ use engine::sql::mode::SessionState;
 use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 
-use crate::sql3737_common::{probe_auto, rows_text};
-use crate::sql3737_txn_update_delete_triggers::{auto, ctx, ddl_session, new_core, tx};
+use crate::sql3737_common::rows_text;
+use crate::sql3737_txn_update_delete_triggers::{
+    auto, ctx, ddl_session, ddl_session_for, new_core, tx,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Who {
@@ -29,7 +31,13 @@ const WHOS: [Who; 2] = [Who::RoleDdl, Who::BootstrapDdl];
 fn principal(who: Who, tenant: &str) -> SessionState {
     let mut s = SessionState::default();
     assert!(s.bind_resolution_tenant(tenant));
-    s.bind_role_ids(1, 1);
+    // ロール ID はカタログ全体で一意に採番される（`world`・`shared_world` が alice・bob・carol の順に `ra` を作る）。
+    let id = match tenant {
+        "bob" => 2,
+        "carol" => 3,
+        _ => 1,
+    };
+    s.bind_role_ids(id, id);
     s.allow_ddl();
     if matches!(who, Who::BootstrapDdl) {
         s.grant_bootstrap_all_privileges();
@@ -274,7 +282,361 @@ fn portal_bound_before_ddl_is_rejected_until_bound_again() {
     }
 }
 
+/// Tx の外（別セッションの autocommit）で文を流した結果の簡約表示（成功は件数・行、失敗は `<SQLSTATE>: <文言>`）。
+fn obs(core: &EngineCore, tenant: &str, sql: &str) -> String {
+    let r = core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), sql);
+    match &r {
+        Ok(SqlOutcome::Query(q)) => format!("ok SELECT {} [{}]", q.rows.len(), rows_text(q)),
+        Ok(other) => format!("ok {other:?}"),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    }
+}
+
+/// alice・bob・carol がそれぞれ `ra`（ID 1）を持ち、共有の公開表 `other (n, m)` に同じキー `n = 1` の行を別の値で持つ世界。
+/// bob は `n = 2`、carol は `n = 3` の行も持つ（他テナントの行が alice の文で動かないことを行全体で固定するため）。
+fn shared_world(label: &str) -> (EngineCore, crate::temp_db::CleanupGuard) {
+    let (core, g) = world(label);
+    for tenant in ["bob", "carol"] {
+        let mut op = ddl_session_for(tenant);
+        auto(&core, tenant, &mut op, "CREATE ROLE ra");
+    }
+    let mut a = ddl_session();
+    auto(
+        &core,
+        "alice",
+        &mut a,
+        "CREATE TABLE other (n INTEGER, m INTEGER)",
+    );
+    for (tenant, n, m) in [
+        ("alice", 1, 10),
+        ("bob", 1, 20),
+        ("bob", 2, 21),
+        ("carol", 1, 30),
+        ("carol", 3, 31),
+    ] {
+        let mut s = ddl_session_for(tenant);
+        auto(
+            &core,
+            tenant,
+            &mut s,
+            &format!(
+                "INSERT INTO other (n, m) VALUES ({n}, {m}) USING OPERATION_ID 'op-{tenant}-{n}'"
+            ),
+        );
+    }
+    (core, g)
+}
+
+const OTHER_ROWS: &str = "SELECT n, m FROM other ORDER BY n";
+
+/// 越境（書き込み）: alice の拡張クエリ（と簡易クエリ）の UPDATE・DELETE・TRUNCATE が共有の公開表へ流れても、bob・carol の
+/// 行は行全体で不変。同じキー `n = 1` の行を 3 人が持つ配置で、alice の SELECT は自分の行だけを返す。
+#[test]
+fn writes_never_touch_other_tenants_rows() {
+    // (名前, 文, 文の結果, Tx 内の alice の見え方, COMMIT 後の alice の見え方)
+    let cases = [
+        (
+            "update",
+            "UPDATE other SET m = 99 WHERE n = 1",
+            "ok UPDATE 1 [InTransaction]",
+            "ok SELECT 1 [1,99] [InTransaction]",
+            "ok SELECT 1 [1,99]",
+        ),
+        (
+            "update-bobs-key",
+            "UPDATE other SET m = 99 WHERE n = 2",
+            "ok UPDATE 0 [InTransaction]",
+            "ok SELECT 1 [1,10] [InTransaction]",
+            "ok SELECT 1 [1,10]",
+        ),
+        (
+            "delete",
+            "DELETE FROM other WHERE n = 1",
+            "ok DELETE 1 [InTransaction]",
+            "ok SELECT 0 [] [InTransaction]",
+            "ok SELECT 0 []",
+        ),
+        (
+            "delete-carols-key",
+            "DELETE FROM other WHERE n = 3",
+            "ok DELETE 0 [InTransaction]",
+            "ok SELECT 1 [1,10] [InTransaction]",
+            "ok SELECT 1 [1,10]",
+        ),
+        (
+            "truncate",
+            "TRUNCATE other",
+            "ok Truncate [InTransaction]",
+            "ok SELECT 0 [] [InTransaction]",
+            "ok SELECT 0 []",
+        ),
+    ];
+    for who in WHOS {
+        for path in [Path::Ext, Path::Simple] {
+            for (name, sql, want_stmt, want_in_tx, want_after) in cases {
+                let (core, _g) = shared_world(&format!("sql3744-write-{name}-{who:?}-{path:?}"));
+                let mut s = principal(who, "alice");
+                let mut t = core.new_session_transaction();
+                let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+                tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
+                let case = format!("{name} {who:?} {path:?}");
+                // 同じキーを 3 人が持つ。alice の SELECT は自分の行だけ。
+                assert_eq!(
+                    run_step(&core, &mut s, &mut t, path, OTHER_ROWS),
+                    "ok SELECT 1 [1,10] [InTransaction]",
+                    "{case}"
+                );
+                assert_eq!(
+                    run_step(&core, &mut s, &mut t, path, sql),
+                    want_stmt,
+                    "{case}"
+                );
+                assert_eq!(
+                    run_step(&core, &mut s, &mut t, path, OTHER_ROWS),
+                    want_in_tx,
+                    "{case}"
+                );
+                tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
+                assert_eq!(obs(&core, "alice", OTHER_ROWS), want_after, "{case}");
+                // bob・carol の行は行全体で不変。
+                assert_eq!(
+                    obs(&core, "bob", OTHER_ROWS),
+                    "ok SELECT 2 [1,20;2,21]",
+                    "{case}"
+                );
+                assert_eq!(
+                    obs(&core, "carol", OTHER_ROWS),
+                    "ok SELECT 2 [1,30;3,31]",
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// 越境（SCHEMA の同名の表）: alice と bob が同名の SCHEMA・表 `sc.x` を別の値で持ち、carol は持たない。DDL 済みの Tx の
+/// 拡張クエリは、各人が自分の `sc.x` だけを読み、carol の `sc.x` は誰も持たない世界と同じ SQLSTATE・文言になる。
+#[test]
+fn same_named_schema_tables_resolve_per_tenant() {
+    let (core, _g) = shared_world("sql3744-same-schema");
+    for (tenant, v) in [("alice", 1), ("bob", 2)] {
+        let mut s = ddl_session_for(tenant);
+        auto(&core, tenant, &mut s, "CREATE SCHEMA sc");
+        auto(&core, tenant, &mut s, "CREATE TABLE sc.x (n INTEGER)");
+        auto(
+            &core,
+            tenant,
+            &mut s,
+            &format!("INSERT INTO sc.x (n) VALUES ({v}) USING OPERATION_ID 'op-sc-{tenant}'"),
+        );
+    }
+    let mut seen = Vec::new();
+    for tenant in ["alice", "bob", "carol"] {
+        let mut s = principal(Who::RoleDdl, tenant);
+        let mut t = core.new_session_transaction();
+        let _ = tx(&core, tenant, &mut s, &mut t, "BEGIN");
+        // 表の名前は他テナントの DDL と衝突しないよう、テナントごとに作る（共有の公開表）。
+        tx(
+            &core,
+            tenant,
+            &mut s,
+            &mut t,
+            &format!("CREATE TABLE tb_{tenant} (n INTEGER)"),
+        )
+        .expect("ddl");
+        seen.push(
+            match wire_ext(&core, tenant, &mut s, &mut t, "SELECT n FROM sc.x", 1) {
+                Ok(SqlOutcome::Query(q)) => {
+                    format!("ok SELECT {} [{}]", q.rows.len(), rows_text(&q))
+                }
+                Ok(other) => panic!("{tenant}: {other:?}"),
+                Err(e) => format!("{}: {e}", e.wire_code()),
+            },
+        );
+        let _ = tx(&core, tenant, &mut s, &mut t, "ROLLBACK");
+    }
+    let nobody = nobody_schema_error("sql3744-same-schema-nobody", "SELECT n FROM sc.x");
+    assert_eq!(seen[0], "ok SELECT 1 [1]");
+    assert_eq!(seen[1], "ok SELECT 1 [2]");
+    assert_eq!(seen[2], nobody);
+    assert_eq!(nobody, "3F000: schema does not exist: sc");
+}
+
+/// 誰も持たない世界で、DDL 済みの Tx の拡張クエリが `bs.t` を指したときの `<SQLSTATE>: <文言>`。
+fn nobody_schema_error(label: &str, sql: &str) -> String {
+    let (core, _g) = shared_world(label);
+    let mut s = principal(Who::RoleDdl, "alice");
+    let mut t = core.new_session_transaction();
+    let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+    tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
+    match wire_ext(&core, "alice", &mut s, &mut t, sql, 1) {
+        Ok(o) => panic!("nobody world must reject: {o:?}"),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    }
+}
+
+/// 越境（他テナントの SCHEMA を指す文）: bob・carol が `bs.t` を持つ世界の alice の応答は、誰も持たない世界と完全一致する
+/// （SQLSTATE・`to_string()` の文言）。値も 1 つに固定する。簡易クエリ・基準（DDL を先に確定させた世界）とも一致する。
+#[test]
+fn other_tenants_schema_response_equals_the_nobody_world() {
+    let nobody = nobody_schema_error("sql3744-nobody-a", "SELECT n FROM bs.t");
+    assert_eq!(nobody, "3F000: schema does not exist: bs");
+    for who in WHOS {
+        let (core, _g) = shared_world(&format!("sql3744-bs-{who:?}"));
+        for tenant in ["bob", "carol"] {
+            let mut s = ddl_session_for(tenant);
+            auto(&core, tenant, &mut s, "CREATE SCHEMA bs");
+            auto(&core, tenant, &mut s, "CREATE TABLE bs.t (n INTEGER)");
+            auto(
+                &core,
+                tenant,
+                &mut s,
+                &format!("INSERT INTO bs.t (n) VALUES (9) USING OPERATION_ID 'op-bs-{tenant}'"),
+            );
+        }
+        let mut s = principal(who, "alice");
+        let mut t = core.new_session_transaction();
+        let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+        tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
+        let ext = match wire_ext(&core, "alice", &mut s, &mut t, "SELECT n FROM bs.t", 1) {
+            Ok(o) => panic!("{who:?}: {o:?}"),
+            Err(e) => format!("{}: {e}", e.wire_code()),
+        };
+        assert_eq!(ext, nobody, "{who:?}");
+        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        // 基準: DDL を先に確定させた世界の、DDL を積んでいない Tx。
+        let mut maker = principal(who, "alice");
+        auto(&core, "alice", &mut maker, CT);
+        let mut t = core.new_session_transaction();
+        let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+        let base = match wire_ext(&core, "alice", &mut s, &mut t, "SELECT n FROM bs.t", 1) {
+            Ok(o) => panic!("{who:?}: {o:?}"),
+            Err(e) => format!("{}: {e}", e.wire_code()),
+        };
+        assert_eq!(base, nobody, "{who:?} oracle");
+        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        // 簡易クエリ（DDL 済みの Tx）の対照。
+        let mut t = core.new_session_transaction();
+        let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+        tx(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "CREATE TABLE tb2 (n INTEGER)",
+        )
+        .expect("ddl");
+        let simple = match tx(&core, "alice", &mut s, &mut t, "SELECT n FROM bs.t") {
+            Ok(o) => panic!("{who:?}: {o:?}"),
+            Err(e) => format!("{}: {e}", e.wire_code()),
+        };
+        assert_eq!(simple, nobody, "{who:?} simple");
+        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+    }
+}
+
+/// 未コミットの可視性: Tx で作った表・追加した列・挿入した行は、同じテナントの別セッションにも別テナントにも見えない。
+/// COMMIT の後は同じテナントの別セッションに見え、他テナントには表の定義だけが見えて行は見えない（行はテナント分離のまま）。
+#[test]
+fn uncommitted_changes_are_invisible_until_commit() {
+    for who in WHOS {
+        for path in [Path::Ext, Path::Simple] {
+            let (core, _g) = shared_world(&format!("sql3744-vis-{who:?}-{path:?}"));
+            let mut s = principal(who, "alice");
+            let mut t = core.new_session_transaction();
+            let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+            tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
+            tx(
+                &core,
+                "alice",
+                &mut s,
+                &mut t,
+                "ALTER TABLE other ADD COLUMN k INTEGER",
+            )
+            .expect("ddl2");
+            let case = format!("{who:?} {path:?}");
+            assert_eq!(
+                run_step(&core, &mut s, &mut t, path, INS),
+                "ok Insert [InTransaction]",
+                "{case}"
+            );
+            assert_eq!(
+                run_step(
+                    &core,
+                    &mut s,
+                    &mut t,
+                    path,
+                    "UPDATE other SET k = 5 WHERE n = 1"
+                ),
+                "ok UPDATE 1 [InTransaction]",
+                "{case}"
+            );
+            assert_eq!(
+                run_step(&core, &mut s, &mut t, path, "SELECT n, m, k FROM other"),
+                "ok SELECT 1 [1,10,5] [InTransaction]",
+                "{case}"
+            );
+            // 未コミット: alice の別セッション・bob・carol のどれからも新しい表・列は見えず、既存の行は元のまま。
+            for tenant in ["alice", "bob", "carol"] {
+                assert_eq!(
+                    obs(&core, tenant, "SELECT n FROM tb"),
+                    "42P01: undefined table: tb",
+                    "{case} {tenant}"
+                );
+                assert_eq!(
+                    obs(&core, tenant, "SELECT k FROM other"),
+                    "42703: column does not exist: k",
+                    "{case} {tenant}"
+                );
+            }
+            assert_eq!(
+                obs(&core, "alice", OTHER_ROWS),
+                "ok SELECT 1 [1,10]",
+                "{case}"
+            );
+            assert_eq!(
+                obs(&core, "bob", OTHER_ROWS),
+                "ok SELECT 2 [1,20;2,21]",
+                "{case}"
+            );
+            assert_eq!(
+                obs(&core, "carol", OTHER_ROWS),
+                "ok SELECT 2 [1,30;3,31]",
+                "{case}"
+            );
+            tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
+            // COMMIT の後: alice の別セッションにだけ行が見える。
+            assert_eq!(
+                obs(&core, "alice", "SELECT n, m FROM tb"),
+                "ok SELECT 1 [1,1]",
+                "{case}"
+            );
+            assert_eq!(
+                obs(&core, "alice", "SELECT k FROM other"),
+                "ok SELECT 1 [5]",
+                "{case}"
+            );
+            for (tenant, rows) in [
+                ("bob", "ok SELECT 2 [NULL;NULL]"),
+                ("carol", "ok SELECT 2 [NULL;NULL]"),
+            ] {
+                assert_eq!(
+                    obs(&core, tenant, "SELECT n FROM tb"),
+                    "ok SELECT 0 []",
+                    "{case} {tenant}"
+                );
+                assert_eq!(
+                    obs(&core, tenant, "SELECT k FROM other ORDER BY n"),
+                    rows,
+                    "{case} {tenant}"
+                );
+            }
+        }
+    }
+}
+
 /// 巻き戻し: COMMIT で残り、ROLLBACK・DDL の前の SAVEPOINT への `ROLLBACK TO` で消え、戻した後に積み直せる。
+/// DDL の後の SAVEPOINT への `ROLLBACK TO` は、その後に積んだ変更（追加した列と行）だけを消す。
 #[test]
 fn commit_rollback_and_rollback_to_follow_the_oracle() {
     for who in WHOS {
@@ -290,8 +652,8 @@ fn commit_rollback_and_rollback_to_follow_the_oracle() {
         );
         tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
         assert_eq!(
-            probe_auto(&core, "alice", "SELECT n FROM tb"),
-            "1",
+            obs(&core, "alice", "SELECT n FROM tb"),
+            "ok SELECT 1 [1]",
             "{who:?}"
         );
 
@@ -307,16 +669,88 @@ fn commit_rollback_and_rollback_to_follow_the_oracle() {
             "ok Insert [InTransaction]"
         );
         tx(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp").expect("rollback to");
-        let gone = run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM tb");
-        assert!(gone.starts_with("42P01"), "{who:?}: {gone}");
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM tb"),
+            "42P01: undefined table: tb [InTransaction]",
+            "{who:?}"
+        );
         tx(&core, "alice", &mut s, &mut t, CT).expect("ddl again");
         assert_eq!(
             run_step(&core, &mut s, &mut t, Path::Ext, INS),
             "ok Insert [InTransaction]"
         );
         tx(&core, "alice", &mut s, &mut t, "ROLLBACK").expect("rollback");
-        let after = probe_auto(&core, "alice", "SELECT n FROM tb");
-        assert!(after.starts_with("probe failed"), "{who:?}: {after}");
+        assert_eq!(
+            obs(&core, "alice", "SELECT n FROM tb"),
+            "42P01: undefined table: tb",
+            "{who:?}"
+        );
+
+        // ROLLBACK TO（DDL の後の SAVEPOINT）: 表は残り、その後に追加した列と挿入した行だけが消える。
+        let (core, _g) = world(&format!("sql3744-rewind-after-{who:?}"));
+        let mut s = principal(who, "alice");
+        let mut t = core.new_session_transaction();
+        let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
+        tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
+        tx(&core, "alice", &mut s, &mut t, "SAVEPOINT sp").expect("sp");
+        tx(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "ALTER TABLE tb ADD COLUMN k INTEGER",
+        )
+        .expect("ddl2");
+        assert_eq!(
+            run_step(
+                &core,
+                &mut s,
+                &mut t,
+                Path::Ext,
+                "INSERT INTO tb (n, m, k) VALUES (1, 1, 7) USING OPERATION_ID 'op-3744-k'"
+            ),
+            "ok Insert [InTransaction]"
+        );
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, "SELECT k FROM tb"),
+            "ok SELECT 1 [7] [InTransaction]"
+        );
+        tx(&core, "alice", &mut s, &mut t, "ROLLBACK TO sp").expect("rollback to");
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, "SELECT k FROM tb"),
+            "42703: column does not exist: k [InTransaction]",
+            "{who:?}"
+        );
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM tb"),
+            "ok SELECT 0 [] [InTransaction]",
+            "{who:?}"
+        );
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, INS),
+            "ok Insert [InTransaction]",
+            "{who:?}"
+        );
+        // 戻した後の積み直し: 追加した列を作り直して、拡張クエリが新しい列へ通る。
+        tx(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            "ALTER TABLE tb ADD COLUMN k INTEGER",
+        )
+        .expect("ddl3");
+        assert_eq!(
+            run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n, k FROM tb"),
+            "ok SELECT 1 [1,NULL] [InTransaction]",
+            "{who:?}"
+        );
+        tx(&core, "alice", &mut s, &mut t, "COMMIT").expect("commit");
+        assert_eq!(
+            obs(&core, "alice", "SELECT n, m, k FROM tb"),
+            "ok SELECT 1 [1,1,NULL]",
+            "{who:?}"
+        );
     }
 }
 
@@ -346,88 +780,185 @@ fn schema_relations_stay_rejected_for_extended_queries() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Parse,
+    DescribeStatement,
+    Bind,
+    DescribePortal,
+    Execute,
+}
+
+const STAGES: [Stage; 5] = [
+    Stage::Parse,
+    Stage::DescribeStatement,
+    Stage::Bind,
+    Stage::DescribePortal,
+    Stage::Execute,
+];
+
+/// 対象の表 `t` を指す、ACL の対象への拒否の形（SELECT・INSERT・UPDATE・COPY）。
+fn acl_statements(t: &str) -> [String; 4] {
+    [
+        format!("SELECT n FROM {t}"),
+        format!("INSERT INTO {t} (n) VALUES (1) USING OPERATION_ID 'op-acl-{t}'"),
+        format!("UPDATE {t} SET n = 2 WHERE n = 1"),
+        format!("COPY {t} (n) FROM STDIN"),
+    ]
+}
+
+/// 所有者相当の `owner` で前の段を通し、`stage` の段だけ ACL の対象 `subject` で流して、その段の結果を `<SQLSTATE>|<文言>`
+/// （成功なら `ok`）にする。ACL の対象は DDL 済みの Tx の Parse で拒否されるため、後段へは所有者の準備済み文で届かせる。
+fn acl_stage<'a>(
+    core: &'a EngineCore,
+    owner: &mut SessionState,
+    subject: &mut SessionState,
+    t: &mut SessionTransaction<'a>,
+    sql: &str,
+    stage: Stage,
+) -> String {
+    use std::sync::Arc;
+    let fmt = |e: SqlSurfaceError| format!("{}|{e}", e.wire_code());
+    if matches!(stage, Stage::Parse) {
+        return match core.parse_sql_prepared_with_declared_in_txn(subject, t, sql, &[]) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => fmt(e),
+        };
+    }
+    let prepared = match core.parse_sql_prepared_with_declared_in_txn(owner, t, sql, &[]) {
+        Ok(p) => Arc::new(p),
+        Err(e) => return format!("owner parse: {}", fmt(e)),
+    };
+    if matches!(stage, Stage::DescribeStatement) {
+        return match core.describe_prepared_in_txn(subject, t, &prepared) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => fmt(e),
+        };
+    }
+    if matches!(stage, Stage::Bind) {
+        let r = core
+            .refresh_prepared_in_txn(subject, t, &prepared)
+            .and_then(|r| core.bind_refreshed_in_txn(subject, t, &r, &[]));
+        return match r {
+            Ok(_) => "ok".to_string(),
+            Err(e) => fmt(e),
+        };
+    }
+    let refreshed = core
+        .refresh_prepared_in_txn(owner, t, &prepared)
+        .expect("owner refresh");
+    let parsed = match core.bind_refreshed_in_txn(owner, t, &refreshed, &[]) {
+        Ok(p) => p,
+        Err(e) => return format!("owner bind: {}", fmt(e)),
+    };
+    if matches!(stage, Stage::DescribePortal) {
+        return match core.describe_parsed_in_txn(subject, t, &parsed) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => fmt(e),
+        };
+    }
+    match core.execute_prepared_in_txn(&ctx("alice"), subject, t, &refreshed, &parsed) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => fmt(e),
+    }
+}
+
+/// 対象の表の状態（ACL の対象 `rb` に付与済み・存在するが付与なし・存在しない）。
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Granted,
+    Ungranted,
+    Absent,
+}
+
+fn acl_world(label: &str, target: Target) -> (EngineCore, crate::temp_db::CleanupGuard, String) {
+    let (core, g) = world(label);
+    let mut owner = principal(Who::RoleDdl, "alice");
+    auto(&core, "alice", &mut owner, "CREATE ROLE rb");
+    let name = match target {
+        Target::Granted => {
+            auto(&core, "alice", &mut owner, "CREATE TABLE tc (n INTEGER)");
+            auto(
+                &core,
+                "alice",
+                &mut owner,
+                "GRANT SELECT, INSERT, UPDATE ON tc TO rb",
+            );
+            "tc"
+        }
+        Target::Ungranted => {
+            auto(&core, "alice", &mut owner, "CREATE TABLE tc (n INTEGER)");
+            "tc"
+        }
+        Target::Absent => "tc",
+    };
+    (core, g, name.to_string())
+}
+
 /// ACL の対象（束縛済みで所有者相当でない）は DDL 済みの Tx の拡張クエリが固定文言の `0A000`（受け皿 #3713）。
-/// 文言に対象の名前を含まない。
+/// Parse・Describe(S)・Bind・Describe(P)・Execute の各段と SELECT・INSERT・UPDATE・COPY の形を表駆動で流し、対象が付与済み・
+/// 付与なし（・Parse は存在しない）の世界の `to_string()` が完全一致すること、文言が固定であることを確かめる。
 // tracked: #3713
 #[test]
 fn acl_subject_stays_rejected_with_a_fixed_message() {
-    let (core, _g) = world("sql3744-acl");
-    let mut owner = principal(Who::RoleDdl, "alice");
-    auto(&core, "alice", &mut owner, "CREATE ROLE rb");
-    auto(&core, "alice", &mut owner, "CREATE TABLE tc (n INTEGER)");
-    auto(&core, "alice", &mut owner, "GRANT SELECT ON tc TO rb");
-    let mut subject = SessionState::default();
-    assert!(subject.bind_resolution_tenant("alice"));
-    subject.bind_role_ids(2, 2);
-    let mut t = core.new_session_transaction();
-    let _ = tx(&core, "alice", &mut owner, &mut t, "BEGIN");
-    tx(&core, "alice", &mut owner, &mut t, CT).expect("ddl");
-    let r = wire_ext(&core, "alice", &mut subject, &mut t, "SELECT n FROM tc", 1);
-    let _ = tx(&core, "alice", &mut owner, &mut t, "ROLLBACK");
-    let e = r.expect_err("ACL subject");
-    assert_eq!(e.wire_code(), "0A000");
-    assert!(!e.to_string().contains("tc"), "{e}");
-}
-
-/// 越境: alice の Tx 内の拡張クエリは bob・carol の行・SCHEMA の定義の有無で応答が変わらず（他テナントの SCHEMA を
-/// 指す文は誰も持たない世界と同じ SQLSTATE・文言）、未コミットの表は他セッション・他テナントから見えず、COMMIT の後は
-/// alice の別セッションにだけ見える。
-#[test]
-fn other_tenants_never_change_or_see_the_responses() {
-    let mut seen = Vec::new();
-    for others in [false, true] {
-        let (core, _g) = world(&format!("sql3744-tenants-{others}"));
-        let mut shared = ddl_session();
-        auto(
-            &core,
-            "alice",
-            &mut shared,
-            "CREATE TABLE other (n INTEGER)",
-        );
-        if others {
-            for (tenant, n) in [("bob", 9), ("carol", 8)] {
-                let mut op = SessionState::default();
-                op.allow_ddl();
-                assert!(op.bind_resolution_tenant(tenant));
-                auto(
-                    &core,
-                    tenant,
-                    &mut op,
-                    &format!("INSERT INTO other (n) VALUES ({n}) USING OPERATION_ID 'op-{tenant}'"),
-                );
+    let mut dump: Vec<(usize, Stage, Vec<(Target, String)>)> = Vec::new();
+    for (si, _) in acl_statements("tc").iter().enumerate() {
+        for stage in STAGES {
+            let mut seen: Vec<(Target, String)> = Vec::new();
+            for target in [Target::Granted, Target::Ungranted, Target::Absent] {
+                if !matches!(stage, Stage::Parse) && matches!(target, Target::Absent) {
+                    continue;
+                }
+                let (core, _g, name) =
+                    acl_world(&format!("sql3744-acl-{si}-{stage:?}-{target:?}"), target);
+                let sql = acl_statements(&name)[si].clone();
+                let mut owner = principal(Who::RoleDdl, "alice");
+                let mut subject = SessionState::default();
+                assert!(subject.bind_resolution_tenant("alice"));
+                subject.bind_role_ids(2, 2);
+                let mut t = core.new_session_transaction();
+                let _ = tx(&core, "alice", &mut owner, &mut t, "BEGIN");
+                tx(&core, "alice", &mut owner, &mut t, CT).expect("ddl");
+                let r = acl_stage(&core, &mut owner, &mut subject, &mut t, &sql, stage);
+                let _ = tx(&core, "alice", &mut owner, &mut t, "ROLLBACK");
+                if matches!(stage, Stage::Parse) && !matches!(target, Target::Granted) {
+                    // 基準: DDL を積まない Tx の Parse も同じ SQLSTATE・文言（DDL 済みの Tx が判定を変えない）。
+                    let mut t2 = core.new_session_transaction();
+                    let _ = tx(&core, "alice", &mut owner, &mut t2, "BEGIN");
+                    let base = acl_stage(&core, &mut owner, &mut subject, &mut t2, &sql, stage);
+                    let _ = tx(&core, "alice", &mut owner, &mut t2, "ROLLBACK");
+                    assert_eq!(base, r, "stmt {si} {target:?} oracle");
+                }
+                seen.push((target, r));
             }
-            let mut bob = SessionState::default();
-            bob.allow_ddl();
-            assert!(bob.bind_resolution_tenant("bob"));
-            auto(&core, "bob", &mut bob, "CREATE SCHEMA bs");
-            auto(&core, "bob", &mut bob, "CREATE TABLE bs.t (n INTEGER)");
+            dump.push((si, stage, seen));
         }
-        let mut s = principal(Who::RoleDdl, "alice");
-        let mut t = core.new_session_transaction();
-        let _ = tx(&core, "alice", &mut s, &mut t, "BEGIN");
-        tx(&core, "alice", &mut s, &mut t, CT).expect("ddl");
-        let a = run_step(&core, &mut s, &mut t, Path::Ext, INS);
-        let b = run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM other");
-        let c = run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM tb");
-        let hidden = probe_auto(&core, "alice", "SELECT n FROM tb");
-        let d = run_step(&core, &mut s, &mut t, Path::Ext, "SELECT n FROM bs.t");
-        assert!(d.starts_with("3F000") || d.starts_with("42P01"), "{d}");
-        if others {
-            assert_eq!(probe_auto(&core, "bob", "SELECT n FROM other"), "9");
-        }
-        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
-        seen.push(format!(
-            "{a} / {b} / {c} / {d} / {}",
-            hidden.starts_with("probe failed")
-        ));
     }
-    assert_eq!(seen[0], seen[1], "other tenants changed alice's responses");
-    assert!(
-        seen[0].starts_with(
-            "ok Insert [InTransaction] / ok SELECT 0 [] [InTransaction] / ok SELECT 1 [1]"
-        ),
-        "{}",
-        seen[0]
-    );
-    assert!(seen[0].ends_with("/ true"), "{}", seen[0]);
+    let denied = "0A000|not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
+    for (k, (stmt, stage, seen)) in dump.iter().enumerate() {
+        let want: Vec<(Target, &str)> = match stage {
+            // Parse は ACL → 解決の順で判定するため、付与なし・存在しないは DDL を積まない Tx と同じ `42501`・`42P01`。
+            // 付与済み（ACL を通る）だけが固定文言の `0A000`。
+            Stage::Parse => vec![
+                (Target::Granted, denied),
+                (Target::Ungranted, "42501|permission denied for relation"),
+                (Target::Absent, "42P01|undefined table: tc"),
+            ],
+            // Describe(Portal) は Bind が作った portal の列情報だけを返す段で、拒否の関門は Parse・Bind・Execute。
+            Stage::DescribePortal => vec![(Target::Granted, "ok"), (Target::Ungranted, "ok")],
+            _ => vec![(Target::Granted, denied), (Target::Ungranted, denied)],
+        };
+        assert_eq!(seen.len(), want.len(), "{k}");
+        for ((t, got), (wt, w)) in seen.iter().zip(want) {
+            assert_eq!(
+                (format!("{t:?}"), got.as_str()),
+                (format!("{wt:?}"), w),
+                "stmt {stmt} {stage:?}"
+            );
+        }
+        // 固定文言に対象の名前（`tc`）を含まない。
+        if seen.iter().any(|(_, g)| g == denied) {
+            assert!(!denied.contains("tc"));
+        }
+    }
 }

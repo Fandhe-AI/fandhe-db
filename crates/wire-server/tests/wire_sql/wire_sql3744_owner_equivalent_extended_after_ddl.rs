@@ -193,6 +193,10 @@ fn ok(s: &mut TcpStream, sql: &str, tag: &str) {
 fn created_table_statements_match_the_simple_query_over_the_wire() {
     let (addr, _g) = serve("wire-sql3744-created", &[]);
     let mut s = connect(addr, "alice");
+    // Tx の外の観測者（同じテナントの別セッション・別テナント）。
+    let mut other_session = connect(addr, "alice");
+    let mut bob = connect(addr, "bob");
+    let mut carol = connect(addr, "carol");
     ok(&mut s, "BEGIN", "BEGIN");
     ok(
         &mut s,
@@ -219,13 +223,29 @@ fn created_table_statements_match_the_simple_query_over_the_wire() {
     );
     let after = bind_shape(&mut s, sel);
     assert_eq!(after.rows, ["1,2"]);
+    // 未コミットの間は、同じテナントの別セッションにも別テナントにも表そのものが見えない（固定の SQLSTATE・文言）。
+    let undefined = Some(("42P01".to_string(), "undefined table: tb".to_string()));
+    for (who, conn) in [
+        ("alice-other", &mut other_session),
+        ("bob", &mut bob),
+        ("carol", &mut carol),
+    ] {
+        let r = simple(conn, sel);
+        assert_eq!(r.err, undefined, "{who} must not see the uncommitted table");
+        assert_eq!(r.rows, Vec::<String>::new(), "{who}");
+        assert_eq!(r.status, b'I', "{who}");
+    }
     ok(&mut s, "COMMIT", "COMMIT");
-    // COMMIT の後は別接続の同じテナントにだけ見える。
-    let mut other_session = connect(addr, "alice");
-    assert_eq!(simple(&mut other_session, sel).rows, ["1,2"]);
-    let mut bob = connect(addr, "bob");
-    let bobs = simple(&mut bob, sel);
-    assert_eq!(bobs.rows, Vec::<String>::new());
+    // COMMIT の後は別接続の同じテナントにだけ行が見える。他テナントには表の定義だけが見え、行は見えない。
+    let committed = simple(&mut other_session, sel);
+    assert_eq!(committed.rows, ["1,2"]);
+    assert_eq!(committed.tags, ["SELECT 1"]);
+    for (who, conn) in [("bob", &mut bob), ("carol", &mut carol)] {
+        let r = simple(conn, sel);
+        assert_eq!(r.err, None, "{who}");
+        assert_eq!(r.rows, Vec::<String>::new(), "{who}");
+        assert_eq!(r.tags, ["SELECT 0"], "{who}");
+    }
 }
 
 /// 同じ Tx で DROP した表は `42P01`。拡張クエリの応答は簡易クエリ（別の Tx で同じ文を流した応答）と同じ SQLSTATE・文言。
@@ -264,8 +284,12 @@ fn other_tenants_schema_does_not_change_alices_responses() {
         ok(&mut s, "BEGIN", "BEGIN");
         ok(&mut s, "CREATE TABLE tb (n INTEGER)", "CREATE TABLE");
         let r = bind_shape(&mut s, "SELECT n FROM bs.t");
-        assert!(r.err.is_some(), "{r:?}");
         seen.push(r);
     }
+    // 誰も持たない世界と bob が持つ世界で応答が完全に一致し、SQLSTATE・文言も固定する。
     assert_eq!(seen[0], seen[1]);
+    assert_eq!(
+        seen[0].err,
+        Some(("3F000".to_string(), "schema does not exist: bs".to_string()))
+    );
 }
