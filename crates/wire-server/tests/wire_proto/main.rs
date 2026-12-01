@@ -14,6 +14,7 @@ mod rls11_read_your_writes;
 mod sql31_trailing_semicolon;
 mod sql3550_txn_explain_copy;
 mod sql3610_txn_serial_identity;
+mod sql3717_txn_describe_rejected_forms;
 mod sql3737_txn_update_delete_triggers;
 mod sql3738_txn_truncate_triggers;
 mod sql3740_txn_drop_constraint;
