@@ -4,7 +4,7 @@
 //! `dropped` の Tx の `EXPLAIN` は、DROP を autocommit で確定させた別 DB の（DDL を積んでいない）Tx と
 //! 出力・`wire_code` が一致すること、消えた表は `42P01`、`removed` の Tx は `0A000` のままであること、
 //! ROLLBACK・`ROLLBACK TO` で巻き戻ること、他テナントの存在・行が計画に現れないことを固定する。
-//! PostgreSQL 17 との実機照合は未実施（#3698）。
+//! PostgreSQL 17 との実機照合は docs/design/explicit-transaction.md の「PG17 との差（Issue #3698）」節に記録した。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
