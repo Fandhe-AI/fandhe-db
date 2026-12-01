@@ -103,12 +103,12 @@ PG_PORT="$(docker port "${CONTAINER}" 5432/tcp | head -1 | sed 's/.*://')"
 
 echo "image:   ${PG17_IMAGE}"
 echo "digest:  $(docker image inspect --format '{{.Id}}' "${PG17_IMAGE}")"
-echo "version: $(docker exec "${CONTAINER}" psql -U postgres -h 127.0.0.1 -At -c 'select version()')"
+echo "version: $(docker exec "${CONTAINER}" psql -U postgres -At -c 'select version()')"
 echo "commit:  $(git -C "${ROOT_DIR}" rev-parse HEAD)"
 
-# 管理用接続でシナリオ用 DB を作る（名前は [a-z0-9_] のみ）
+# 管理用接続でシナリオ用 DB を作る（コンテナ内の Unix ソケット経由。公式イメージは 127.0.0.1 に認証規則があるため TCP は使わない）（名前は [a-z0-9_] のみ）
 pg_admin() {
-    docker exec "${CONTAINER}" psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -qAt -c "$1" >/dev/null
+    docker exec "${CONTAINER}" psql -U postgres -v ON_ERROR_STOP=1 -qAt -c "$1" >/dev/null
 }
 
 # 1 件を PG・wire-server の順に流して diff する。戻り値 0 一致、1 差あり、2 実行失敗
