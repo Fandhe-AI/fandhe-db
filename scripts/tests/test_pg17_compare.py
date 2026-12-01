@@ -142,6 +142,12 @@ class NormalizeTest(unittest.TestCase):
         payload = struct.pack("!H", 2) + struct.pack("!i", 1) + b"x" + struct.pack("!i", -1)
         self.assertEqual(pc.parse_data_row(payload), ["x", None])
 
+    def test_data_row_negative_length_other_than_minus_one_is_rejected(self):
+        for ln in (-2, -100, -(2**31)):
+            payload = struct.pack("!H", 1) + struct.pack("!i", ln)
+            with self.assertRaises(pc.ProtocolError):
+                pc.parse_data_row(payload)
+
     def test_truncated_data_row_is_rejected(self):
         payload = struct.pack("!H", 1) + struct.pack("!i", 50) + b"x"
         with self.assertRaises(pc.ProtocolError):

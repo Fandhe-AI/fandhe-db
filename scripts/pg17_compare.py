@@ -134,9 +134,12 @@ def parse_data_row(payload):
             raise ProtocolError("bad DataRow")
         (ln,) = struct.unpack("!i", payload[off : off + 4])
         off += 4
-        if ln < 0:
+        if ln == -1:
             row.append(None)
             continue
+        if ln < 0:
+            # -1 だけが NULL。それ以外の負値は不正な長さとして記録を打ち切る（fail-closed）
+            raise ProtocolError("bad DataRow length %d" % ln)
         if off + ln > len(payload):
             raise ProtocolError("bad DataRow length")
         row.append(payload[off : off + ln].decode(errors="replace"))
