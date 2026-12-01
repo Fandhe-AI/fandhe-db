@@ -2410,4 +2410,8 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 **Issue #3723（feat(engine): DDL 済みの Tx の拡張クエリの COPY を受理する。親 #3696。SQL-80 のポインタ。WIRE-17・WIRE-20・WIRE-21 は関連。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3723 の実装記録」）**: 依存・`unsafe`・CI 構成の変更なし。公開メソッド `EngineCore::arm_copy_target` に Bind 時の準備済み文 `Option<&PreparedSql>` の引数を追加した（`scripts/check_core_api.sh` の対象外）。拡張クエリの `COPY` を、通常の文の入口と共有するゲート（版の照合・束縛ロール・SCHEMA 配下の関係の作成）と `check_post_ddl_copy` の後に、簡易クエリと同じ範囲で受理する。`guarded`・`schema_changed`・`removed`・`dropped`・束縛ロール・一時表の経路は拒否のまま（受け皿は #3713・#3700・#3693・#3694・#3696）。テスト: engine `sql3723_txn_extended_copy.rs`・wire `wire_sql3723_txn_extended_copy.rs`・既存の拒否固定の受理への更新（`sql3550`・`wire_sql3739`）。
 
+**Issue #3724（test(engine): 束縛ロールが同じ Tx で作った表へ触れる経路の現状を固定する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3724 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。主体（運用者・運用者権限つきの束縛ロール・初期ロールの全権限・その両方・ACL の対象）× 経路（簡易・拡張）× 操作の実測を絶対値で固定した。自分で DDL を積む形では所有者相当だけが表を作れ、簡易は受理、拡張は固定文言の `0A000`（#3696）。ACL の対象は作成の段で `42501`、セッションを分けた形でも同じ Tx の表は `42P01` で成功する経路は無い。
+
+- テスト: `sql3724_bound_role_same_txn_table.rs`。`sql3551_txn_extended_after_ddl.rs` の束縛ロールの拒否の注記を `tracked: #3696` へ付け替えた。
+
 **Issue #3726（refactor(engine): Tx の `schema_changed` の印を「追加のみ」と「削除・改名」に分ける。親 #3700。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3726 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`TxnDdlState` の印を `schema_added`（要素なしの `CREATE SCHEMA`）と `schema_reshaped`（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`）に分け、読み手はすべて両方の和（`ddl_schema_changed()`）を見る。受理・拒否の範囲は不変で、どちらも `ROLLBACK TO` で戻さない。テスト: `crates/engine/tests/sql_t40_up/sql3726_txn_schema_marks.rs`・`transaction.rs` の単体テスト。
