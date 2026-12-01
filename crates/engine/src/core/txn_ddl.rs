@@ -22,7 +22,7 @@
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
 //! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721 で受理。結線していない形の受け皿は #3694・#3722・#3533）。
+//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721、拡張クエリの `COPY` は #3723 で受理。結線していない形の受け皿は #3694・#3722・#3533）。
 //!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
@@ -472,12 +472,10 @@ pub(super) fn check_post_ddl_statement(
 /// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・表や索引を DROP していない
 /// 〔`removed` と `dropped` の両方〕）に
 /// 限る。権限・ポリシーは確定済みカタログから読まれるため、guarded の後に開けると fail-open になる（P0）。
-/// 拡張クエリの Execute 経由（`extended`）は、Bind 時に確定済みカタログで解決した宛先を使うため拒否する
-/// （受け皿は #3533）。DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
-pub(super) fn check_post_ddl_copy(
-    txn: &SessionTransaction<'_>,
-    extended: bool,
-) -> Result<(), SqlSurfaceError> {
+/// 拡張クエリの Execute 経由は、入口の `EngineCore::arm_copy_target` が [`check_prepared_portal_after_ddl`]
+/// （版の照合・SCHEMA 配下の関係の作成・束縛ロール）を通した portal だけがここへ来る（Issue #3723）。
+/// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
+pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
     }
@@ -486,7 +484,7 @@ pub(super) fn check_post_ddl_copy(
     }
     // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`check_post_ddl_triggers` の対象外のため
     // INSERT のトリガ判定を通らない。`COPY` の宛先解決も消えた名前を結線していないため拒否する（受け皿は #3533）。
-    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_dropped() || extended {
+    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_dropped() {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "this statement is not supported after DDL inside a transaction block yet",
         ));
@@ -763,6 +761,55 @@ pub(super) fn check_extended_enforced_after_ddl(
         return Ok(());
     }
     check_extended_execute_after_ddl(txn, parsed, false)
+}
+
+/// 拡張クエリの Execute の入口が、Bind 時に解決した準備済み文を持つ portal を DDL 済みの Tx で実行してよいか
+/// 判定する共通ゲート（Issue #3551・#3723。SQL-80 のポインタ）。`EngineCore::execute_prepared_in_txn_unscrubbed`
+/// （通常の文）と `EngineCore::arm_copy_target`（wire-server が横取りする `COPY` の portal）が同じ判定を共有する
+/// （判定を 2 か所に持たない）。
+///
+/// 次のいずれかなら、`check_extended_execute_after_ddl`（DDL・Tx 制御・`SET`/`SHOW` 以外を拒否）へ通す。
+/// - 版の食い違い: Bind 時の Tx の版が現在と違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）。準備済み文を
+///   持たない portal（`prepared` が `None`）は、DDL 済みの Tx では食い違いとみなす（fail-closed）。
+/// - 束縛ロールの ACL 判定が確定済みカタログを引く文（[`check_extended_enforced_after_ddl`]）。
+/// - SCHEMA 配下の関係を作った Tx（Issue #3607。Bind が確定済みカタログで名前を再解決するため）。
+///
+/// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
+pub(super) fn check_prepared_portal_after_ddl(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    prepared: Option<&super::PreparedSql>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    let stale = match prepared {
+        Some(p) => p.catalog_view != txn.catalog_view(),
+        None => txn.has_ddl(),
+    };
+    let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
+    if !(stale || enforced.is_err() || txn.ddl_schema_relations_created()) {
+        return Ok(());
+    }
+    match check_extended_execute_after_ddl(txn, parsed, true) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(
+            if stale
+                && prepared
+                    .is_some_and(|p| !matches!(p.route, super::temp_route::PreparedRoute::Plain))
+            {
+                // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
+                // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。受け皿 #3533）。
+                SqlSurfaceError::transaction_feature_not_supported(
+                    "statements using temporary tables are not supported after DDL inside a transaction block yet",
+                )
+            } else if stale {
+                SqlSurfaceError::transaction_feature_not_supported(
+                    "the portal was bound before DDL in this transaction; bind it again",
+                )
+            } else {
+                e
+            },
+        ),
+    }
 }
 
 /// `ALTER TABLE` が追加する SERIAL・IDENTITY 列の名前（単独・複数アクション。Issue #3741）。

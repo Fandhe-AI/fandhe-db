@@ -4,8 +4,8 @@
 //!
 //! psql の `BEGIN; CREATE TABLE ...; COPY t FROM STDIN` の形（簡易クエリ）が通り、COMMIT・ROLLBACK 後の行数が
 //! 期待どおりになる。複数文メッセージの暗黙トランザクションでは COPY の失敗で表ごと消える（WIRE-20）。
-//! 拡張クエリ（Parse・Bind・Execute）の COPY は、同じ Tx で作った表への Parse・Bind が通っても、DDL 済みの Tx では
-//! `0A000`（Execute の入口 `arm_copy_target` が拒否する。受け皿は #3533）。
+//! 拡張クエリ（Parse・Bind・Execute）の COPY も、DDL 済みの Tx で簡易クエリと同じ範囲を受理する
+//! （Execute の入口 `arm_copy_target` が Bind 時の版を照合する。Issue #3723）。
 
 use crate::common;
 use crate::temp_db;
@@ -202,15 +202,37 @@ fn copy_to_stdout_after_ddl_returns_uncommitted_rows() {
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
 }
 
-/// 拡張クエリ（Parse・Bind・Execute）の COPY は DDL 済みの Tx で `0A000`（CopyInResponse を送らない）。
-// tracked: #3533
+/// 拡張クエリ（Parse・Bind・Execute・Sync）で `COPY ... FROM STDIN` を流し、データを送って完了タグと
+/// `ReadyForQuery` の状態を返す（Issue #3723）。copy-in 中に届いた最初の Sync は無視されるため、完了後にもう 1 つ送る。
+fn extended_copy_in(stream: &mut TcpStream, sql: &str, data: &[u8]) -> (String, u8) {
+    send_length_prefixed_message(stream, b'P', &parse_body("", sql, 0));
+    send_length_prefixed_message(stream, b'B', &bind_body("", ""));
+    send_length_prefixed_message(stream, b'E', &execute_body("", 0));
+    send_length_prefixed_message(stream, b'S', b"");
+    let (kind, _) = read_message(stream);
+    assert_eq!(kind, b'1', "ParseComplete");
+    let (kind, _) = read_message(stream);
+    assert_eq!(kind, b'2', "BindComplete");
+    let (kind, body) = read_message(stream);
+    assert_eq!(
+        kind,
+        b'G',
+        "expected CopyInResponse: {}",
+        String::from_utf8_lossy(&body)
+    );
+    send_length_prefixed_message(stream, b'd', data);
+    send_length_prefixed_message(stream, b'c', b"");
+    let tag = read_command_complete(stream);
+    send_length_prefixed_message(stream, b'S', b"");
+    (tag, read_ready_for_query_status(stream))
+}
+
+/// 拡張クエリ（Parse・Bind・Execute）の COPY は、DDL 済みの Tx でも簡易クエリと同じ結果で受理する
+/// （Issue #3723。確定済みの表への索引追加の後。COMMIT 後に行が残る）。
 #[test]
-fn extended_query_copy_after_ddl_is_rejected_with_0a000() {
+fn extended_query_copy_after_ddl_is_accepted() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
-    // 確定済みの表に対して DDL（索引）を積んだ Tx で確かめる。同じ Tx で作った表への COPY も、Parse・Bind は
-    // 重ね見で通る（#3551）が、Execute の入口（`arm_copy_target`）が同じく `0A000` にする
-    // （下の `extended_query_copy_into_a_table_created_in_the_tx_is_rejected_with_0a000`。受け皿は #3533）。
     expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'I');
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(
@@ -219,77 +241,33 @@ fn extended_query_copy_after_ddl_is_rejected_with_0a000() {
         "CREATE INDEX",
         b'T',
     );
-    send_length_prefixed_message(
+    let (tag, status) = extended_copy_in(
         &mut stream,
-        b'P',
-        &parse_body(
-            "",
-            "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3550-6'",
-            0,
-        ),
+        "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3550-6'",
+        b"1\ta\n2\tb\n",
     );
-    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
-    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
-    send_length_prefixed_message(&mut stream, b'S', b"");
-    let mut saw_0a000 = false;
-    let status;
-    loop {
-        let (kind, body) = read_message(&mut stream);
-        match kind {
-            b'G' => panic!("CopyInResponse must not be sent after DDL on the extended path"),
-            b'E' => {
-                saw_0a000 |= String::from_utf8_lossy(&body).contains("0A000");
-            }
-            b'Z' => {
-                status = body[0];
-                break;
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_0a000, "expected a 0A000 error");
-    assert_eq!(status, b'E', "the transaction must be failed");
-    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(tag, "COPY 2");
+    assert_eq!(status, b'T');
+    assert_eq!(count_rows(&mut stream, "t"), 2);
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut stream, "t"), 2);
 }
 
-/// 同じ Tx で作った表への拡張クエリの COPY も `0A000`（#3551 で Parse・Bind は通るが、Execute の入口が拒否する。
-/// CopyInResponse を送らない）。
-// tracked: #3533
+/// 同じ Tx で作った表への拡張クエリの COPY も受理する（Issue #3723。ROLLBACK で表ごと消える）。
 #[test]
-fn extended_query_copy_into_a_table_created_in_the_tx_is_rejected_with_0a000() {
+fn extended_query_copy_into_a_table_created_in_the_tx_is_accepted() {
     let (core, _guard) = new_core();
     let mut stream = connect(core);
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
     expect_tag(&mut stream, CREATE_T, "CREATE TABLE", b'T');
-    send_length_prefixed_message(
+    let (tag, status) = extended_copy_in(
         &mut stream,
-        b'P',
-        &parse_body(
-            "",
-            "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3551-1'",
-            0,
-        ),
+        "COPY t (id, body) FROM STDIN USING OPERATION_ID 'w3551-1'",
+        b"1\ta\n",
     );
-    send_length_prefixed_message(&mut stream, b'B', &bind_body("", ""));
-    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
-    send_length_prefixed_message(&mut stream, b'S', b"");
-    let mut saw_0a000 = false;
-    let status;
-    loop {
-        let (kind, body) = read_message(&mut stream);
-        match kind {
-            b'G' => panic!("CopyInResponse must not be sent after DDL on the extended path"),
-            b'E' => {
-                saw_0a000 |= String::from_utf8_lossy(&body).contains("0A000");
-            }
-            b'Z' => {
-                status = body[0];
-                break;
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_0a000, "expected a 0A000 error");
-    assert_eq!(status, b'E', "the transaction must be failed");
+    assert_eq!(tag, "COPY 1");
+    assert_eq!(status, b'T');
+    assert_eq!(count_rows(&mut stream, "t"), 1);
     expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    expect_error(&mut stream, "SELECT id FROM t LIMIT 1;", "42P01", b'I');
 }
