@@ -695,7 +695,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
   - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691（`UPDATE ... FROM` の簡易クエリは #3718 で受理し、Describe は `check_simple_query_only_after_ddl` で閉じたまま。受け皿は #3697）。
   - **エラーの scrub**: 拡張クエリの公開入口（Parse・Bind・再検査・同一性の取得）は、返すエラーを解決テナントで scrub してから返す（`scrub_for_session`。内部キー `#<id>.<name>` を `<schema>.<name>` へ戻す。二重に scrub しても結果は変わらない）。Describe・Execute・refresh は従来から出口で scrub する。
-  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3533。`sql3551_txn_extended_after_ddl.rs` が固定する）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測した（再計画しない形は `0A000`、PG17 は再計画または `42703`・`55006`）
+  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3697。`sql3551_txn_extended_after_ddl.rs` が固定し、段ごとの現状は「#3745 の実装記録」の表にある）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測した（再計画しない形は `0A000`、PG17 は再計画または `42703`・`55006`）
 
 ### writer の取得
 
@@ -2985,6 +2985,36 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 - **巻き戻し**: COMMIT、ROLLBACK、DDL の前・後の SAVEPOINT への `ROLLBACK TO`（後の場合は追加した列と行だけが消え `42703` になる）、戻した後の積み直しを、Tx の中と Tx の後の autocommit（絶対値）で固定した。
 - **既存の拒否固定の更新**: 所有者相当の主体のセルを受理（基準と一致）へ書き換え、ACL の対象の拒否は `tracked: #3713` に付け替えた（`sql3551`・`sql3723`・`sql3724`・`sql3737_*`・`sql3738_roles_matrix`・`sql3740_drop_constraint_boundaries`・`sql3741_txn_auto_name_matrix`・`sql3743_roles`）。#3724 の節の「受理への書き換えは #3744」は本節で完了した。
 - **受け皿**: ACL の対象の受理は #3713、一時表の経路・再 Parse の入力を持たない文は #3696、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
+
+## #3745 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文と、列が消えた INSERT・UPDATE の現状固定。SQL-80 のポインタ。親 #3697）
+
+production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7）で、列の型が変わった・列が消えた文が、別の型として黙って通る経路も行を書く経路も持たないことを、段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定した。再計画して通す実装は #3697 が担う。
+
+- **段と Tx の状態**: engine で Tx を `Failed` にするのは Execute の失敗だけで、Parse・Bind・Describe の拒否では `InTransaction` のまま。wire-server は拡張クエリのエラーの後に Sync で `Failed` に落とし、ReadyForQuery は `E` になる。engine の観測と wire の観測を 2 層で固定した（`sql3745_txn_param_type_change.rs`）。
+- **段ごとの現状**（Describe(S)・Bind はどちらも再 Parse の照合を受け、同じ拒否になる。Execute へは進まず、行は書かれない。同じ文の簡易クエリと、再 Parse・再 Bind の対照は新しい型で通る）。
+
+| 形 | 宣言 | Describe(S)・Bind | Execute | PG17 |
+| -- | ---- | ----------------- | ------- | ---- |
+| INTEGER→BIGINT の INSERT・UPDATE・WHERE・ON CONFLICT（`col + $n`） | なし・旧型 | 固定文言の `0A000` | 進まない | INSERT は再計画して受理（#3698 の系統 3）。他の位置は未照合（受け皿 #3697） |
+| TEXT→BIGINT の INSERT・UPDATE・WHERE | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
+| TEXT→BIGINT の INSERT・UPDATE・WHERE | `Text` 宣言 | 型の食い違いの `42804`（INSERT・UPDATE）・`42883`（WHERE）。文言に名前を含まない | 進まない | 未照合（受け皿 #3697） |
+| BIGINT→TEXT の INSERT・UPDATE | なし・旧型 | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
+| BIGINT→TEXT の WHERE | `Int8` 宣言 | `42883`（`text and bigint`） | 進まない | 未照合（受け皿 #3697） |
+| BIGINT→TEXT の ON CONFLICT（`col + $n`） | なし・旧型 | `42883`（`+` が使えない列型） | 進まない | 未照合（受け皿 #3697） |
+| 結果列の型が変わる `SELECT`・`SELECT *`・`RETURNING` | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697）。Describe の引数 OID は Parse 時の型のままという実測は #3698 の系統 3 |
+| 型の変わらない列だけを読む文 | なし | 受理 | 実行される | 未照合（受け皿 #3697） |
+| 消えた列（`DROP COLUMN`・列を足した後の `ROLLBACK TO`）を指す INSERT・UPDATE | なし・`Text` 宣言 | 固定文言の `0A000` | 進まない | `DROP COLUMN` の後の INSERT は `42703`（#3698 の系統 3）。`ROLLBACK TO` は未照合（受け皿 #3697） |
+| 同名の列を BIGINT で足し直した INSERT・UPDATE | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
+| 同上 | `Text` 宣言 | `42804` | 進まない | 未照合（受け皿 #3697） |
+| COMMIT の後の autocommit（版が `None`）で、DDL より前に Parse した INSERT | なし・旧型 | 受理 | INTEGER→BIGINT は受理されて行を書く。BIGINT→TEXT は `22000`、TEXT→BIGINT は `22P02`、列の削除は `42703`。いずれも行を書かない | 再計画して受理される見込み。未照合（受け皿 #3697） |
+
+- **COMMIT の後の拡幅の受理**: 列が INTEGER から BIGINT へ拡がる INSERT だけは、COMMIT の後の autocommit で古い公告型のまま Execute が受理し、行を書く。既存の挙動を固定したもので、意図的な差としては記録しない（PG17 の再計画・暗黙の型変換と同じ結果になる見込み）。この形以外に、別の型として受理される経路や行を書く経路は観測されなかった。
+- **`$n` を置けない位置**: `RETURNING` 句の式の `$n`、TEXT 列への `ON CONFLICT ... SET col = col + $n` は Parse の段（ALTER の前）で `42601`・`42883` になる。ALTER の後の再 Parse の照合には届かない。
+- **巻き戻し**: DDL より前の SAVEPOINT への `ROLLBACK TO` は列型が戻り、Parse 時の型で通る。DDL より後の SAVEPOINT への `ROLLBACK TO`・戻した後の積み直しは拒否のまま。ROLLBACK の後の autocommit は ALTER が取り消されているので受理され、行を書く。Execute の失敗（重複キー）は Tx を `Failed` にし、`ROLLBACK TO` で戻した Tx に行・列の型の部分適用が残らない。
+- **テナント境界**: alice の文は bob・carol の同じキーの行を読み書きしない。他テナントの SCHEMA `s` を指す文は、誰も `s` を持たない世界と同じ `3F000` と文言になる。bob・carol の行・SCHEMA の有無で alice の観測（段・文言・状態・行）は変わらない。
+- **拒否の文言**: 再 Parse の照合の拒否は固定文言で、表名・列名・SCHEMA 名・値・件数を含まない。対象の有無で文言は変わらない（`to_string()` の完全一致で固定）。
+- **固定したテスト**: engine は `sql3745_param_type_matrix.rs`（位置 × 型 × 宣言の 30 セル）・`sql3745_scenarios.rs`（結果列・消えた列・COMMIT の後の autocommit・巻き戻し・`Failed` の後の `ROLLBACK TO`）・`sql3745_tenants.rs`、共有部品は `sql3745_common.rs`。wire-server は `sql3745_txn_param_type_change.rs`。`sql3551_txn_extended_after_ddl.rs` の 2 テストの注記は `tracked: #3697` へ付け替えた。
+- **未照合の PG17**: 上の表のうち、#3698 の系統 3 で実測した形（Tx 内の `ALTER COLUMN TYPE` の後の INSERT の Describe と Bind・Execute、`DROP COLUMN` の後の INSERT）以外は PG17 の実機で照合していない。照合は `scripts/pg17_compare.sh` の形を足して #3697 で行う。ENUM を列型にする `ALTER COLUMN TYPE` は対象外（#3714）。
 
 ## #3718 の実装記録（DDL 済みの Tx の `UPDATE ... FROM`。実表・簡易クエリのみ。SQL-80 のポインタ。親 #3691）
 

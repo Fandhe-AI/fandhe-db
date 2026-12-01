@@ -2426,6 +2426,10 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 - テスト: `sql3744_owner_equivalent_extended_after_ddl.rs`（wire と同じ順の 4 段・越境・巻き戻し）、`wire_sql3744_owner_equivalent_extended_after_ddl.rs`（生バイト）、`txn_ddl.rs` の主体分類の単体テスト。既存の拒否固定は受理（基準と一致）または `tracked: #3713` へ更新した。
 
+**Issue #3745（test(engine): ALTER COLUMN TYPE で `$n` の推論型が変わる文と、列が消えた INSERT の現状を固定する。親 #3697。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3745 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。位置 × 型 × 宣言の有無、結果列の型が変わる文、消えた列を指す INSERT・UPDATE、COMMIT の後の autocommit、巻き戻しの形、3 テナントの越境を、拒否の段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定した。COMMIT の後の autocommit での INTEGER→BIGINT の拡幅の INSERT だけは現状の受理として固定した。
+
+- テスト: engine は `sql3745_common.rs`・`sql3745_param_type_matrix.rs`・`sql3745_scenarios.rs`・`sql3745_tenants.rs`、wire-server は `sql3745_txn_param_type_change.rs`。`sql3551_txn_extended_after_ddl.rs` の 2 テストの注記を `tracked: #3697` へ付け替えた。
+
 **Issue #3718（feat(engine): DDL 済みの Tx で UPDATE ... FROM を受理する（実表・簡易クエリのみ）。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3718 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の `UPDATE ... FROM`（対象・FROM 側とも実表）を簡易クエリで受理する。束縛のスキーマ読み取りだけを共有 write txn へ切り替え（実行器は元から write txn を読む）、許可リスト・UPDATE トリガの事前拒否・拡張クエリの閉鎖（`check_simple_query_only_after_ddl`）を同じコミットで入れた。結果・タグ・SQLSTATE は DDL を先に確定させた世界と一致する。トリガの発火（#3692）・拡張クエリ（#3697）・ビュー source・一時表・removed／SCHEMA／guarded の Tx・EXPLAIN は `0A000` のまま。
 
 - テスト: `sql3718_txn_update_from.rs`（新設）。`sql80_txn_table_ddl.rs`・`sql3551_txn_extended_after_ddl.rs`・`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の UPDATE FROM の行を受理（簡易）・拒否（拡張）へ更新した。
