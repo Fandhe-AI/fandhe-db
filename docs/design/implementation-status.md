@@ -2408,4 +2408,8 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 **Issue #3743（feat(engine): DDL 済みの Tx で USING PLAN を伴う SELECT を受理する。親 #3533。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3743 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。最上位の `SELECT ... USING PLAN` を受理し、スキーマ・世代照合・辞書・行を同じ Tx の write txn から読む（`run_using_plan_select` の `catalog_txn`）。`EXPLAIN ANALYZE ... USING PLAN` は全文脈で構文の段の `0A000` のまま。`INSERT ... SELECT` の内側の `USING PLAN` は autocommit と同じ意図的な `0A000`（`insert-select.md`）。テスト: `crates/engine/tests/sql_t40_up/sql3743_{matrix,rewind,tenants,roles,rejections,cancel}.rs`・`crates/engine/tests/sql3743_txn_duration.rs`（束縛ロールの実測表は設計記録の「#3743 の実装記録」）。
 
+**Issue #3724（test(engine): 束縛ロールが同じ Tx で作った表へ触れる経路の現状を固定する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3724 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。主体（運用者・運用者権限つきの束縛ロール・初期ロールの全権限・その両方・ACL の対象）× 経路（簡易・拡張）× 操作の実測を絶対値で固定した。自分で DDL を積む形では所有者相当だけが表を作れ、簡易は受理、拡張は固定文言の `0A000`（#3696）。ACL の対象は作成の段で `42501`、セッションを分けた形でも同じ Tx の表は `42P01` で成功する経路は無い。
+
+- テスト: `sql3724_bound_role_same_txn_table.rs`。`sql3551_txn_extended_after_ddl.rs` の束縛ロールの拒否の注記を `tracked: #3696` へ付け替えた。
+
 **Issue #3726（refactor(engine): Tx の `schema_changed` の印を「追加のみ」と「削除・改名」に分ける。親 #3700。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3726 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`TxnDdlState` の印を `schema_added`（要素なしの `CREATE SCHEMA`）と `schema_reshaped`（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`）に分け、読み手はすべて両方の和（`ddl_schema_changed()`）を見る。受理・拒否の範囲は不変で、どちらも `ROLLBACK TO` で戻さない。テスト: `crates/engine/tests/sql_t40_up/sql3726_txn_schema_marks.rs`・`transaction.rs` の単体テスト。
