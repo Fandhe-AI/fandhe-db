@@ -3,8 +3,8 @@
 //! Issue #3702。設計記録: `docs/design/explicit-transaction.md`「#3702 の実装記録」）の結合テスト。
 //!
 //! RESTART した SEQUENCE の採番は共有メモリのカーソルを読まず、write txn 単位の Tx カーソルで行う。ROLLBACK では
-//! 共有の現在値が変わらず、COMMIT では Tx カーソルの値が永続の状態行へ反映される。PG17 実機との照合は未検証
-//! （受け皿は #3698）。
+//! 共有の現在値が変わらず、COMMIT では Tx カーソルの値が永続の状態行へ反映される。PG17 実機との照合結果は
+//! docs/design/explicit-transaction.md の「PG17 との差（Issue #3698）」節にある。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;

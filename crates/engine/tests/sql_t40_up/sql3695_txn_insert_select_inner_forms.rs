@@ -6,7 +6,7 @@
 //! 作った matview を読めること、他テナントの matview の実体が混ざらないこと、失敗した文が部分適用を残さないことを固定する。
 //! ビュー経由・同じ Tx で作った matview の名前解決は、解析の段の重ね見のゲートが閉じたまま（受け皿 #3769）であることを固定する。
 //! `USING PLAN`・集合返却関数・再帰 CTE は autocommit でも同じ拒否で、DDL 済みの Tx が比較対象の世界と一致することを固定する。
-//! PostgreSQL 17 との実機照合は未実施（#3698）。
+//! PostgreSQL 17 との実機照合は docs/design/explicit-transaction.md の「PG17 との差（Issue #3698）」節に記録した。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;

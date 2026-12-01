@@ -9,7 +9,7 @@
 //! 発火してオラクルと一致）、本体が拒否する形（ルーチン呼び出し・評価後射影形ビュー・集合返却関数・再帰 CTE）の
 //! `wire_code`・文言が本体と一致すること、確認点の掃引による中断（`57014`）、他テナントだけが持つ対象が
 //! 誰も持たない世界と区別できないことを、計画・状態の絶対値で固定する。
-//! PostgreSQL 17 との実機照合は未実施（#3698）。
+//! PostgreSQL 17 との実機照合は docs/design/explicit-transaction.md の「PG17 との差（Issue #3698）」節に記録した。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;

@@ -1,0 +1,12 @@
+# Tx 内で作った ENUM 型に語彙外の DEFAULT を付ける形（Issue #3698 の項目 1）。
+Q BEGIN
+Q CREATE TYPE mood AS ENUM ('happy', 'sad')
+Q CREATE TABLE t1 (id int PRIMARY KEY, m mood DEFAULT 'angry')
+Q ROLLBACK
+Q BEGIN
+Q CREATE TYPE mood AS ENUM ('happy', 'sad')
+Q CREATE TABLE t2 (id int PRIMARY KEY, m mood DEFAULT 'happy')
+Q INSERT INTO t2 (id) VALUES (1)
+Q INSERT INTO t2 (id, m) VALUES (2, 'angry')
+Q ROLLBACK
+Q SELECT 1
