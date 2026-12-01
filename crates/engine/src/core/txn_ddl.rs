@@ -143,7 +143,7 @@ fn map_drop_index_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSu
 ///
 /// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
-/// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed` を別に要求する。結線していない形は
+/// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
 /// - `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。独自の read txn を開く）
 /// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
