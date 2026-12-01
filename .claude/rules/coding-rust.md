@@ -3,7 +3,7 @@
 ## ツールチェーン
 
 - `rust-toolchain.toml`（stable・rustfmt・clippy）を単一真実源とする
-- `cargo fmt`・`cargo clippy --workspace --all-targets -- -D warnings` を通してからコミットする
+- `cargo fmt`・`cargo clippy --workspace --all-targets -- -D warnings`（束ね先の結合テストを含めるには `make lint`）を通してからコミットする
 
 ## エラーハンドリング
 
@@ -30,6 +30,7 @@
 - テストの skip・ignore・アサーション弱体化で CI を通さない
 - engine の結合テストは `tests/<束ね先>/main.rs` で少数のバイナリへ束ねている。プロセス共有状態・環境変数・時間計測・fault-injection に依存するテストは束ねず `tests/` 直下に単独で置く（基準と個別実行方法は README「engine の結合テストの束ね方と個別実行」）
 - wire-server の結合テストも同様に `tests/<束ね先>/main.rs` へ束ねている。サーバーはポート 0・一意な一時ディレクトリで独立させ、固定ポート・固定パス・環境変数・`current_exe` 再起動・時間計測に依存するテストは束ねない（基準と個別実行方法は README「wire-server の結合テストの束ね方と個別実行」）
+- 束ね先は `Cargo.toml` の `[[test]]` で `test = false` にし、CI の `test-bundles` ジョブで流す（`cargo test --workspace` の既定の選択には入らない。手元の全体は `make test`）。束ね先を新しく作ったら同じ形の `[[test]]` を足す（[github-actions](./github-actions.md)「rust-ci の cargo test から外す結合テスト（束ね先）」）
 
 ## コメント
 

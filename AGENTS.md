@@ -79,6 +79,12 @@ Fandhe-AI/actions の reusable workflow を `@latest` で呼び出す wrapper）
   使う**（組織方針。`@latest` への統一・SHA pin の除去を指摘しない）。
   public リポジトリのため runner は GitHub ホステッドを既定とし、self-hosted の使用は
   ai-review の codex / review ジョブ（組織承認済み例外）に限る。
+  **束ね先の結合テストを rust-ci の `cargo test` から外して別ジョブで流す変更は、弱体化に当たらない**（オーナー判断
+  2026-12-01。PR の待ち時間の短縮のため）。ただし `.claude/rules/github-actions.md`「rust-ci の cargo test から外す
+  結合テスト（束ね先）」の条件（外し方は `[[test]]` の `test = false` だけ・`--workspace --all-features` のまま名指しで流す・
+  集約ジョブは全 shard の success を要求し `if:` で省かない・clippy の補い・束ね先と `test = false` の一致の fail-closed な検査・
+  必須に入れてから外す・`make test`／`make lint` は全体）を
+  外れるもの（例: 単独の結合テストや lib を外す、一致の検査や clippy の補いを省く、集約ジョブを必須から外す）は従来どおり指摘する。
   **`main-red-notify.yml` の `notify`・`notify-detect-features` ジョブの権限も例外**とする（オーナー判断 2026-11-28。
   組織の CI 方針 Fandhe-AI/actions#227 の「main の CI が赤なら Issue で知らせる」）。
   `workflow_run` で起動する別 workflow（`main-red-notify.yml`）の中の `notify` ジョブ（`ci.yml` の `CI` を監視）と
