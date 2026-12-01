@@ -239,6 +239,37 @@ fn enum_column_type_schema_ids(stmt: &crate::sql::allowlist::ValidatedCreateTabl
     ids
 }
 
+/// Describe が確定済みカタログから結果列を導いてしまう 4 形か（Issue #3717。SQL-80 のポインタ）。
+/// 一時カタログ・`search_path` の振り分けの包みは中身で判定する。
+fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
+    matches!(
+        parsed.peel_session_route(),
+        ParsedSql::Merge(_)
+            | ParsedSql::UpdateFrom(_)
+            | ParsedSql::DeleteUsing(_)
+            | ParsedSql::DataModifyingCte(_)
+    )
+}
+
+/// DDL 済みの Tx の Describe の入口（Issue #3717。SQL-80 のポインタ）。`MERGE`・`UPDATE ... FROM`・
+/// `DELETE ... USING`・データ変更 CTE に限り、Execute と同じ [`check_post_ddl_statement`] で判定し、
+/// SQLSTATE（`0A000`）と固定文言を共有する（拒否される文の列を公告しない。fail-closed）。
+/// 他の形は従来どおり（拒否を増やすだけで受理の範囲は広げない）。engine の `describe_parsed_in_txn_unscrubbed`・
+/// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
+///
+/// 申し送り（受け皿 #3691）: 許可リストが 4 形を受理するとここは `Ok` を返し、確定済みカタログからの導出へ戻る。
+/// #3691 はこのゲートを重ね見での導出（`insert_select_writer_target` と同じ型）へ置き換えること。
+pub(super) fn check_post_ddl_describe(
+    session: &SessionState,
+    txn: &SessionTransaction<'_>,
+    parsed: &ParsedSql,
+) -> Result<(), SqlSurfaceError> {
+    if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
+        return Ok(());
+    }
+    check_post_ddl_statement(session, txn, parsed)
+}
+
 /// DDL を積んだ Tx に対し、`parsed` を実行してよいか判定する（暫定の許可リスト。受け皿は #3311。V1・V5・V7）。
 ///
 /// 許可するのは、本モジュールが受理する DDL・Tx 制御・セッション変数の `SET`/`SHOW`・結線を済ませた

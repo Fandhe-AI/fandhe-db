@@ -3358,6 +3358,11 @@ impl<'a> PathSnap<'a> {
     }
 }
 
+/// [`EngineCore::refresh_prepared_src_view`] が再 Parse した文へ適用する Describe のゲート（Issue #3717）。
+/// DDL 済みの Tx の入口だけが `txn_ddl::check_post_ddl_describe` を渡し、Tx 外は `None`。
+type DescribeGate<'a> =
+    dyn Fn(&ParsedSql) -> Result<(), crate::sql::allowlist::SqlSurfaceError> + 'a;
+
 /// 準備済み文に刻む `search_path` の解決情報（Issue #3197）。[`EngineCore::refresh_prepared_in_txn`] が
 /// 使う。保持量は SQL テキストとトークン列 1 組分で、wire 層の文あたり・セッションあたりの上限が抑える。
 #[derive(Debug, Clone)]
@@ -7265,7 +7270,7 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
-        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None)
+        self.refresh_prepared_src_view(session, prepared, path_src, probe, None, None, None)
     }
 
     /// [`Self::refresh_prepared_src`] の Tx の版の照合つき版（Issue #3551）。`current_view` が `Some(v)` の入口
@@ -7273,6 +7278,7 @@ impl EngineCore {
     /// `search_path` の判定に関わらず再 Parse する（同じ Tx の DDL・`ROLLBACK TO`・COMMIT で表のスキーマが変わりうる）。
     /// 呼び出し元が DDL 済みの Tx の重ね見（[`crate::sql::txn_overlay::TxnCatalogOverlayScope`]）を張っていること。
     /// 再 Parse の入力（刻印）を持たない文は照合できないため `0A000`（fail-closed）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_prepared_src_view(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -7281,6 +7287,7 @@ impl EngineCore {
         probe: Option<&dyn crate::sql::txn_overlay::NonTableProbe>,
         current_view: Option<Option<crate::sql::transaction::TxnCatalogView>>,
         insert_select_writer: Option<&redb::WriteTransaction>,
+        describe_gate: Option<&DescribeGate<'_>>,
     ) -> Result<Option<PreparedSql>, crate::sql::allowlist::SqlSurfaceError> {
         let read_snap = path_src.and_then(PathSnap::as_read);
         let view_stale = current_view.is_some_and(|v| prepared.catalog_view != v);
@@ -7370,6 +7377,11 @@ impl EngineCore {
             || reparsed.param_types != prepared.param_types
         {
             return Err(Self::refresh_incompatible());
+        }
+        // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の Describe が拒否する 4 形は、再 Parse した文の列を
+        // 確定済みカタログから導く前に Execute と同じ `0A000` にする（束縛エラーに化けさせない）。
+        if let Some(gate) = describe_gate {
+            gate(&reparsed.dummy_parsed)?;
         }
         // 旧側は Parse 時に保存した公告済みの結果列。新側は BEGIN 時点（無ければ最新）のカタログで導出する。
         // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、公告列も共有 write txn から導く（Describe と同じ読み取り源）。
@@ -7492,6 +7504,7 @@ impl EngineCore {
             crate::sql::txn_overlay::probe_of(txn),
             Some(txn.catalog_view()),
             Self::insert_select_writer(txn),
+            Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
         )
     }
 
@@ -13234,6 +13247,9 @@ impl EngineCore {
             None,
         )?;
         Self::coarse_temp_gate(session, parsed)?;
+        // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の 4 形（MERGE・UPDATE ... FROM・DELETE ... USING・
+        // データ変更 CTE）は、確定済みカタログから列を導かず Execute と同じ `0A000` にする（Bind・Describe(S) の使い回し）。
+        txn_ddl::check_post_ddl_describe(session, txn, parsed)?;
         // Issue #3695: DDL 済みの Tx（名前を消す DDL・列を変える DDL・権限系 DDL を積んでいない）の
         // `INSERT ... SELECT ... ON CONFLICT ON CONSTRAINT` は、重ね見の区間では索引名の判定を確定済みカタログで行えず
         // `0A000` になっていた。実行腕（`insert_select_exec`）と同じく、束縛を共有 write txn から読んで列を公告する
@@ -13379,10 +13395,13 @@ impl EngineCore {
                 crate::sql::txn_overlay::probe_of(txn),
                 Some(txn.catalog_view()),
                 Self::insert_select_writer(txn),
+                Some(&|p: &ParsedSql| txn_ddl::check_post_ddl_describe(session, txn, p)),
             )?;
             let prepared = refreshed.as_ref().unwrap_or(prepared);
             observe(prepared);
             Self::check_prepared_for_session(session, prepared)?;
+            // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の 4 形の Describe(S) は Execute と同じ `0A000`。
+            txn_ddl::check_post_ddl_describe(session, txn, &prepared.dummy_parsed)?;
             // `BEGIN` 時点で判定するときは、最新の確定済み状態でも同じ順（生存 → USAGE → 表の権限）で判定し、
             // 両方の時点で満たすときだけ通す（Issue #3561。列は `BEGIN` 時点から導く）。
             let extra_own;
