@@ -709,6 +709,221 @@ fn extended_copy_naming_another_tenants_table_looks_missing() {
     );
 }
 
+/// 行の中身（`ORDER BY` 済みの SELECT）。`Err` は `wire_code`。
+fn read_cells(core: &EngineCore, tenant: &str, sql: &str) -> Result<String, &'static str> {
+    match core.execute_sql_in_session(&ctx(tenant), &mut SessionState::default(), sql) {
+        Ok(SqlOutcome::Query(result)) => Ok(format!("{:?}", result.rows)),
+        Ok(other) => panic!("expected Query, got {other:?}"),
+        Err(e) => Err(e.wire_code()),
+    }
+}
+
+/// bob（SCHEMA `bsch` の `secret_b`）・carol（SCHEMA `csch` の `secret_c`）が 1 行ずつ持つ世界を作る。
+fn seed_other_schemas(core: &EngineCore) {
+    for (tenant, schema, table) in [("bob", "bsch", "secret_b"), ("carol", "csch", "secret_c")] {
+        let mut s = session_for(tenant);
+        auto(core, tenant, &mut s, &format!("CREATE SCHEMA {schema}"));
+        auto(
+            core,
+            tenant,
+            &mut s,
+            &format!("CREATE TABLE {schema}.{table} (x INTEGER, id BIGINT)"),
+        );
+        auto(
+            core,
+            tenant,
+            &mut s,
+            &format!("INSERT INTO {schema}.{table} VALUES (7, 7)"),
+        );
+    }
+}
+
+/// bob・carol の SCHEMA 配下の表の行が 1 行（`[7, 7]`）のまま変わらない。
+fn assert_other_schemas_untouched(core: &EngineCore, ctxt: &str) {
+    for (tenant, qualified) in [("bob", "bsch.secret_b"), ("carol", "csch.secret_c")] {
+        let sql = format!("SELECT x, id FROM {qualified}");
+        assert_eq!(read_rows(core, tenant, &sql), Ok(1), "{ctxt}: {qualified}");
+        // alice からは SCHEMA ごと存在しない。
+        assert_eq!(
+            read_rows(core, "alice", &sql),
+            Err("3F000"),
+            "{ctxt}: {qualified}"
+        );
+    }
+}
+
+/// 3 テナントの越境（SCHEMA 修飾）。bob・carol の SCHEMA 配下の表を `schema.table` で指す alice の DDL 済みの Tx の
+/// 拡張クエリの `COPY` は `3F000` で、誰も持たない世界・DDL を先に確定させた autocommit の世界の応答と一致し、
+/// bob・carol の表の行は変わらない。
+#[test]
+fn extended_copy_naming_other_tenants_schema_qualified_is_3f000() {
+    for qualified in ["bsch.secret_b", "csch.secret_c"] {
+        let sql = format!("COPY {qualified} (x, id) FROM STDIN USING OPERATION_ID 'c3723-q'");
+        let mut transcripts = Vec::new();
+        for world in 0..3 {
+            let (core, _guard) = new_core(&format!("sql3723-qual-{world}"));
+            if world != 1 {
+                seed_other_schemas(&core);
+            }
+            let mut session = session_for("alice");
+            if world == 2 {
+                auto(&core, "alice", &mut session, CREATE_T);
+                let r = core.begin_copy(&ctx("alice"), &session, &sql).map(|_| 0u64);
+                transcripts.push((text(r), String::new()));
+            } else {
+                let mut txn = core.new_session_transaction();
+                begin(&core, &mut session, &mut txn);
+                tx_ok(&core, &mut session, &mut txn, CREATE_T);
+                let r = ext_from(&core, &mut session, &mut txn, &sql, b"1\t2\n");
+                transcripts.push((text(r), format!("{:?}", txn.status())));
+            }
+            if world != 1 {
+                assert_other_schemas_untouched(&core, &format!("{qualified} world {world}"));
+            }
+        }
+        assert!(
+            transcripts[0].0.starts_with("3F000:"),
+            "{qualified}: {:?}",
+            transcripts[0]
+        );
+        assert_eq!(
+            transcripts[0], transcripts[1],
+            "{qualified}: bob/carol leak"
+        );
+        assert_eq!(
+            transcripts[0].0, transcripts[2].0,
+            "{qualified}: autocommit"
+        );
+    }
+}
+
+/// 3 テナントの越境（search_path）。alice が `search_path` を他テナントの SCHEMA 名にして、修飾なしの表名を指す
+/// DDL 済みの Tx の拡張クエリの `COPY` は `42P01`。誰も持たない世界・autocommit の世界と応答が一致し、
+/// bob・carol の SCHEMA 配下の表の行は変わらない。
+#[test]
+fn extended_copy_through_another_tenants_search_path_is_42p01() {
+    for (schema, table) in [("bsch", "secret_b"), ("csch", "secret_c")] {
+        let sql = format!("COPY {table} (x, id) FROM STDIN USING OPERATION_ID 'c3723-sp'");
+        let mut transcripts = Vec::new();
+        for world in 0..3 {
+            let (core, _guard) = new_core(&format!("sql3723-sp-{world}"));
+            if world != 1 {
+                seed_other_schemas(&core);
+            }
+            let mut session = session_for("alice");
+            let set = core.execute_sql_in_session(
+                &ctx("alice"),
+                &mut session,
+                &format!("SET search_path TO {schema}"),
+            );
+            let set_code = set.map(|_| ()).map_err(|e| e.wire_code());
+            if world == 2 {
+                auto(
+                    &core,
+                    "alice",
+                    &mut session,
+                    "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
+                );
+                let r = core.begin_copy(&ctx("alice"), &session, &sql).map(|_| 0u64);
+                transcripts.push((format!("{set_code:?}"), text(r), String::new()));
+            } else {
+                let mut txn = core.new_session_transaction();
+                begin(&core, &mut session, &mut txn);
+                tx_ok(
+                    &core,
+                    &mut session,
+                    &mut txn,
+                    "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
+                );
+                let r = ext_from(&core, &mut session, &mut txn, &sql, b"1\t2\n");
+                transcripts.push((
+                    format!("{set_code:?}"),
+                    text(r),
+                    format!("{:?}", txn.status()),
+                ));
+            }
+            if world != 1 {
+                assert_other_schemas_untouched(&core, &format!("{schema} world {world}"));
+            }
+        }
+        assert!(
+            transcripts[0].1.starts_with("42P01:"),
+            "{schema}: {:?}",
+            transcripts[0]
+        );
+        assert_eq!(transcripts[0], transcripts[1], "{schema}: bob/carol leak");
+        assert_eq!(transcripts[0].1, transcripts[2].1, "{schema}: autocommit");
+    }
+}
+
+/// 共有 public 表（bob の `pub_b`・carol の `pub_c`）への alice の DDL 済みの Tx の拡張クエリの `COPY` は受理される
+/// （表は全テナント共有・行だけがテナント単位）。alice の行は alice にだけ見え、bob・carol から見た各表の件数・内容は
+/// COPY の前後で変わらない。
+#[test]
+fn extended_copy_into_a_shared_public_table_keeps_rows_per_tenant() {
+    let (core, _guard) = new_core("sql3723-shared");
+    for (tenant, table, v) in [("bob", "pub_b", 100), ("carol", "pub_c", 200)] {
+        let mut s = session_for(tenant);
+        auto(
+            &core,
+            tenant,
+            &mut s,
+            &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, body TEXT)"),
+        );
+        auto(
+            &core,
+            tenant,
+            &mut s,
+            &format!("INSERT INTO {table} VALUES ({v}, 'mine')"),
+        );
+    }
+    let snapshot = |core: &EngineCore| {
+        let mut out = Vec::new();
+        for tenant in ["bob", "carol"] {
+            for table in ["pub_b", "pub_c"] {
+                out.push(read_cells(
+                    core,
+                    tenant,
+                    &format!("SELECT id, body FROM {table} ORDER BY id"),
+                ));
+            }
+        }
+        out
+    };
+    let before = snapshot(&core);
+    assert_eq!(before[0].as_ref().map(|c| c.contains("100")), Ok(true));
+    assert_eq!(
+        before[1],
+        read_cells(&core, "bob", "SELECT id, body FROM pub_c ORDER BY id")
+    );
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM pub_b"), Ok(1));
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM pub_c"), Ok(0));
+    assert_eq!(read_rows(&core, "carol", "SELECT id FROM pub_b"), Ok(0));
+    assert_eq!(read_rows(&core, "carol", "SELECT id FROM pub_c"), Ok(1));
+
+    let mut session = session_for("alice");
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, CREATE_T);
+    for (table, ids) in [("pub_b", (1, 2)), ("pub_c", (3, 4))] {
+        let sql =
+            format!("COPY {table} (id, body) FROM STDIN USING OPERATION_ID 'c3723-sh-{table}'");
+        let data = format!("{}\ta\n{}\tb\n", ids.0, ids.1);
+        let n = ext_from(&core, &mut session, &mut txn, &sql, data.as_bytes()).expect("COPY");
+        assert_eq!(n, 2, "{table}");
+    }
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+
+    // alice の行は alice にだけ見える。bob・carol の見え方は不変。
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM pub_b"), Ok(2));
+    assert_eq!(read_rows(&core, "alice", "SELECT id FROM pub_c"), Ok(2));
+    assert_eq!(snapshot(&core), before);
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM pub_b"), Ok(1));
+    assert_eq!(read_rows(&core, "bob", "SELECT id FROM pub_c"), Ok(0));
+    assert_eq!(read_rows(&core, "carol", "SELECT id FROM pub_b"), Ok(0));
+    assert_eq!(read_rows(&core, "carol", "SELECT id FROM pub_c"), Ok(1));
+}
+
 /// alice が Tx で作った表への拡張クエリの `COPY` は alice の行だけを書き、bob・carol からは行が見えない。
 #[test]
 fn extended_copy_into_a_table_created_in_the_tx_stays_within_the_tenant() {

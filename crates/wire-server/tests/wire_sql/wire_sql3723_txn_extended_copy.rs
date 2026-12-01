@@ -31,8 +31,9 @@ fn serve(label: &str) -> (std::net::SocketAddr, temp_db::CleanupGuard) {
     let users_path = write_user_store_file(&[
         ("alice", "tenant-a", "pw-alice"),
         ("bob", "tenant-b", "pw-bob"),
+        ("carol", "tenant-c", "pw-carol"),
     ]);
-    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice", "bob"]);
+    let addr = spawn_server_with_engine_ddl_users(&users_path, core, &["alice", "bob", "carol"]);
     (addr, guard)
 }
 
@@ -361,5 +362,222 @@ fn extended_copy_naming_another_tenants_table_looks_missing_over_the_wire() {
         transcripts[0], transcripts[1],
         "response must not depend on bob"
     );
-    assert!(transcripts[0].err.is_some());
+    let (code, _) = transcripts[0].err.clone().expect("rejected");
+    assert_eq!(code, "3F000");
+}
+
+/// 行の中身（`D` の本文を連結した文字列）。`Err` は SQLSTATE。
+fn cells(s: &mut TcpStream, sql: &str) -> Result<Vec<String>, String> {
+    send_simple_query(s, sql);
+    let mut rows = Vec::new();
+    let mut err = None;
+    loop {
+        let (kind, body) = read_message(s);
+        match kind {
+            b'D' => rows.push(String::from_utf8_lossy(&body).to_string()),
+            b'E' => err = Some(error_fields(&body).0),
+            b'Z' => return err.map_or(Ok(rows), Err),
+            _ => {}
+        }
+    }
+}
+
+/// bob（SCHEMA `bsch` の `secret_b`）・carol（SCHEMA `csch` の `secret_c`）が 1 行ずつ持つ世界を作る。
+fn seed_other_schemas(addr: std::net::SocketAddr) {
+    for (user, schema, table) in [("bob", "bsch", "secret_b"), ("carol", "csch", "secret_c")] {
+        let mut c = connect(addr, user);
+        ok(
+            &mut c,
+            &format!("CREATE SCHEMA {schema};"),
+            "CREATE SCHEMA",
+            b'I',
+        );
+        ok(
+            &mut c,
+            &format!("CREATE TABLE {schema}.{table} (x INTEGER, id BIGINT);"),
+            "CREATE TABLE",
+            b'I',
+        );
+        ok(
+            &mut c,
+            &format!("INSERT INTO {schema}.{table} VALUES (7, 7);"),
+            "INSERT 0 1",
+            b'I',
+        );
+    }
+}
+
+/// bob・carol の SCHEMA 配下の表が 1 行のまま変わらず、alice からは SCHEMA ごと存在しない（`3F000`）。
+fn assert_other_schemas_untouched(addr: std::net::SocketAddr, a: &mut TcpStream, label: &str) {
+    for (user, qualified) in [("bob", "bsch.secret_b"), ("carol", "csch.secret_c")] {
+        let mut c = connect(addr, user);
+        let sql = format!("SELECT x, id FROM {qualified}");
+        assert_eq!(
+            cells(&mut c, &sql).map(|r| r.len()),
+            Ok(1),
+            "{label}: {qualified}"
+        );
+        assert_eq!(
+            cells(a, &sql),
+            Err("3F000".to_string()),
+            "{label}: {qualified}"
+        );
+    }
+}
+
+/// 3 テナントの越境（SCHEMA 修飾）。他テナントの SCHEMA 配下の表を `schema.table` で指す alice の DDL 済みの Tx の
+/// 拡張クエリの `COPY` は `3F000`（`CopyInResponse` なし）で、誰も持たない世界・autocommit の世界と応答が一致し、
+/// bob・carol の表の行は変わらない。
+#[test]
+fn extended_copy_naming_other_tenants_schema_qualified_is_3f000_over_the_wire() {
+    for qualified in ["bsch.secret_b", "csch.secret_c"] {
+        let sql = format!("COPY {qualified} (x, id) FROM STDIN USING OPERATION_ID 'w3723-q'");
+        let mut transcripts = Vec::new();
+        for world in 0..3 {
+            let (addr, _g) = serve(&format!("wire-sql3723-qual-{world}"));
+            if world != 1 {
+                seed_other_schemas(addr);
+            }
+            let mut a = connect(addr, "alice");
+            if world == 2 {
+                ok(&mut a, CREATE_T, "CREATE TABLE", b'I');
+            } else {
+                ok(&mut a, "BEGIN;", "BEGIN", b'T');
+                ok(&mut a, CREATE_T, "CREATE TABLE", b'T');
+            }
+            let r = extended(&mut a, &sql, None);
+            assert!(!r.copy_in, "{qualified}: world {world}");
+            let (code, _) = r.err.clone().expect("rejected");
+            assert_eq!(code, "3F000", "{qualified}: world {world}");
+            if world != 2 {
+                assert_eq!(r.status, b'E', "{qualified}: world {world}");
+            }
+            transcripts.push((r.err.clone(), r.tags.clone(), r.copy_in));
+            if world != 1 {
+                if world != 2 {
+                    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+                }
+                assert_other_schemas_untouched(addr, &mut a, qualified);
+            }
+        }
+        assert_eq!(
+            transcripts[0], transcripts[1],
+            "{qualified}: bob/carol leak"
+        );
+        assert_eq!(transcripts[0], transcripts[2], "{qualified}: autocommit");
+    }
+}
+
+/// 3 テナントの越境（search_path）。alice が `search_path` を他テナントの SCHEMA 名にして、修飾なしの表名を指す
+/// DDL 済みの Tx の拡張クエリの `COPY` は `42P01`。誰も持たない世界・autocommit の世界と応答が一致し、
+/// bob・carol の SCHEMA 配下の表の行は変わらない。
+#[test]
+fn extended_copy_through_another_tenants_search_path_is_42p01_over_the_wire() {
+    for (schema, table) in [("bsch", "secret_b"), ("csch", "secret_c")] {
+        let sql = format!("COPY {table} (x, id) FROM STDIN USING OPERATION_ID 'w3723-sp'");
+        let mut transcripts = Vec::new();
+        for world in 0..3 {
+            let (addr, _g) = serve(&format!("wire-sql3723-sp-{world}"));
+            if world != 1 {
+                seed_other_schemas(addr);
+            }
+            let mut a = connect(addr, "alice");
+            let set = simple(&mut a, &format!("SET search_path TO {schema};"), None);
+            if world == 2 {
+                ok(
+                    &mut a,
+                    "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT);",
+                    "CREATE TABLE",
+                    b'I',
+                );
+            } else {
+                ok(&mut a, "BEGIN;", "BEGIN", b'T');
+                ok(
+                    &mut a,
+                    "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT);",
+                    "CREATE TABLE",
+                    b'T',
+                );
+            }
+            let r = extended(&mut a, &sql, None);
+            assert!(!r.copy_in, "{schema}: world {world}");
+            let (code, _) = r.err.clone().expect("rejected");
+            assert_eq!(code, "42P01", "{schema}: world {world}");
+            if world != 2 {
+                assert_eq!(r.status, b'E', "{schema}: world {world}");
+            }
+            transcripts.push((
+                set.err.clone(),
+                set.tags.clone(),
+                r.err.clone(),
+                r.tags.clone(),
+            ));
+            if world != 1 {
+                if world != 2 {
+                    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+                }
+                assert_other_schemas_untouched(addr, &mut a, schema);
+            }
+        }
+        assert_eq!(transcripts[0], transcripts[1], "{schema}: bob/carol leak");
+        assert_eq!(transcripts[0], transcripts[2], "{schema}: autocommit");
+    }
+}
+
+/// 共有 public 表（bob の `pub_b`・carol の `pub_c`）への alice の DDL 済みの Tx の拡張クエリの `COPY` は受理される
+/// （表は全テナント共有・行だけがテナント単位）。alice の行は alice にだけ見え、bob・carol から見た各表の件数・内容は
+/// COPY の前後で変わらない。
+#[test]
+fn extended_copy_into_a_shared_public_table_keeps_rows_per_tenant_over_the_wire() {
+    let (addr, _g) = serve("wire-sql3723-shared");
+    let mut b = connect(addr, "bob");
+    let mut c = connect(addr, "carol");
+    for (s, table, v) in [(&mut b, "pub_b", 100), (&mut c, "pub_c", 200)] {
+        ok(
+            s,
+            &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, body TEXT);"),
+            "CREATE TABLE",
+            b'I',
+        );
+        ok(
+            s,
+            &format!("INSERT INTO {table} VALUES ({v}, 'mine');"),
+            "INSERT 0 1",
+            b'I',
+        );
+    }
+    let snapshot = |b: &mut TcpStream, c: &mut TcpStream| {
+        let q = |t: &str| format!("SELECT id, body FROM {t} ORDER BY id;");
+        vec![
+            cells(b, &q("pub_b")),
+            cells(b, &q("pub_c")),
+            cells(c, &q("pub_b")),
+            cells(c, &q("pub_c")),
+        ]
+    };
+    let before = snapshot(&mut b, &mut c);
+    let lens: Vec<usize> = before
+        .iter()
+        .map(|r| r.as_ref().expect("rows").len())
+        .collect();
+    assert_eq!(lens, [1, 0, 0, 1]);
+
+    let mut a = connect(addr, "alice");
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    ok(&mut a, CREATE_T, "CREATE TABLE", b'T');
+    for (table, data) in [
+        ("pub_b", &b"1\ta\n2\tb\n"[..]),
+        ("pub_c", &b"3\ta\n4\tb\n"[..]),
+    ] {
+        let sql =
+            format!("COPY {table} (id, body) FROM STDIN USING OPERATION_ID 'w3723-sh-{table}'");
+        let r = extended(&mut a, &sql, Some(data));
+        assert_eq!(r.err, None, "{table}");
+        assert_eq!(r.tags, ["COPY 2"], "{table}");
+        assert_eq!(r.status, b'T', "{table}");
+    }
+    ok(&mut a, "COMMIT;", "COMMIT", b'I');
+    assert_eq!(count_rows(&mut a, "pub_b"), Ok(2));
+    assert_eq!(count_rows(&mut a, "pub_c"), Ok(2));
+    assert_eq!(snapshot(&mut b, &mut c), before);
 }
