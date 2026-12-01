@@ -170,8 +170,20 @@ impl ReadSource for redb::WriteTransaction {
     }
 }
 
-/// write txn に物理表 `name` が在るか（`list_tables` の全件走査。中断の確認点は従来どおり無い）。
-/// [`ReadSource`] の `WriteTransaction` 実装と [`ExistenceCachedWriteTxn`] が共有する存在確認の本体。
+/// write txn に物理表 `name` が在るか（`list_tables` の全件走査。**中断の確認点は意図的に置かない**）。
+/// [`ReadSource`] の `WriteTransaction` 実装と [`ExistenceCachedWriteTxn`] が共有する存在確認の本体で、
+/// DML・COMMIT・トリガ本体・Tx 内の読み取りが共有する（Issue #3708。SQL-80 のポインタ）。
+///
+/// 確認点を置かない理由（設計記録: `docs/design/explicit-transaction.md` の「#3708 の判断」）:
+/// - redb の `list_tables` は表名の木を全件読んで `Vec` を作ってから返すため、反復側に確認点を置いても
+///   中断できるのは比較の部分だけで、主なコストは中断できない。
+/// - [`ReadSource::open_table`] の `TableError` に中断を表す値が無く、`TableDoesNotExist` へ偽装すると
+///   「無い」と読まれて fail-open になる。trait の型を変えると約 190 の境界へ波及する。
+/// - 共有の経路に確認点を足すと、取り消せない処理（DDL 印・commit の準備）の後ろにも確認点が入り、
+///   間引きカウンタ（thread-local）の位置も DML でずれる。
+///
+/// 中断できる入口は、この trait の外で `table_listing::redb_table_exists(.., Some(site))` と
+/// [`open_existing_table_read_only`] を opt-in で使う。
 fn write_txn_table_exists(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -364,6 +376,71 @@ mod tests {
         }
         write_txn.commit().expect("commit");
 
+        let read_txn = db.begin_read().expect("begin read");
+        assert!(matches!(
+            read_txn.open_table(OTHER),
+            Err(TableError::TableDoesNotExist(_))
+        ));
+    }
+
+    /// 共有の存在確認は中断の確認点を通らない（Issue #3708。DML・COMMIT・トリガが共有する経路の挙動不変の固定）。
+    /// 期限切れのプローブ・切断のスコープが入っていても `open_table` は成功し、確認点の通過記録も poll も無い。
+    /// 1 回の呼び出しの `list_tables` の走査は 1 回で、無い表を作らず、txn を破棄すると何も残らない。
+    #[test]
+    fn write_txn_open_table_has_no_interrupt_checkpoint() {
+        use crate::interrupt::{self, InterruptReason, InterruptScope};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (db, _guard) = open_db("read-source-no-checkpoint");
+        {
+            let txn = db.begin_write().expect("begin");
+            {
+                let mut t = txn.open_table(PROBE).expect("open");
+                t.insert("a", 1).expect("insert");
+            }
+            txn.commit().expect("commit");
+        }
+
+        let write_txn = db.begin_write().expect("begin write");
+        let _ = interrupt::take_site_log();
+
+        // 期限切れのプローブ（0 回通過で発火）が入った状態。
+        {
+            let _probe = interrupt::install_fire_at_nth_check(0);
+            let before = crate::storage::table_listing::write_txn_list_tables_count();
+            assert_eq!(read_value(&write_txn, "a"), Some(1));
+            assert_eq!(
+                crate::storage::table_listing::write_txn_list_tables_count() - before,
+                1
+            );
+            assert!(matches!(
+                ReadSource::open_table(&write_txn, OTHER),
+                Err(TableError::TableDoesNotExist(_))
+            ));
+        }
+        // 切断を返す poll が入った状態（poll が呼ばれないこと）。
+        let polls = Rc::new(Cell::new(0u32));
+        {
+            let polls2 = Rc::clone(&polls);
+            let _scope = InterruptScope::install(Box::new(move || {
+                polls2.set(polls2.get() + 1);
+                Some(InterruptReason::ClientGone)
+            }));
+            assert_eq!(read_value(&write_txn, "a"), Some(1));
+            let cache = TableExistenceCache::default();
+            let cached = ExistenceCachedWriteTxn::new(&write_txn, &cache);
+            assert_eq!(read_value(&cached, "a"), Some(1));
+            assert!(matches!(
+                ReadSource::open_table(&cached, OTHER),
+                Err(TableError::TableDoesNotExist(_))
+            ));
+        }
+        assert_eq!(polls.get(), 0, "ReadSource::open_table must not poll");
+        assert!(interrupt::take_site_log().is_empty());
+
+        // txn を破棄すると、無い表は作られていない。
+        drop(write_txn);
         let read_txn = db.begin_read().expect("begin read");
         assert!(matches!(
             read_txn.open_table(OTHER),
