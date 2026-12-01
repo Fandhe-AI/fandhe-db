@@ -1,0 +1,199 @@
+//! SCHEMA 配下の DDL の再判定（`EngineCore::recheck_schema_target_in_write_txn`。Issue #3725・SQL-80 のポインタ。
+//! 設計記録: `docs/design/explicit-transaction.md`「#3725 の実装記録」）の単体テスト。
+//!
+//! 結合テストでは、DDL 権限のあるセッションは所有者相当で SCHEMA の ACL を引かないため、「同じ Tx の REVOKE の後に
+//! 古い権限で通らない」ことを SQL 経由では観測できない。ここでは束縛ロールを持ち所有者相当でないセッションと、
+//! REVOKE・GRANT を積んだ共有 write txn を共通関数へ直接渡して固定する。
+
+use super::SchemaTargetRecheck;
+use crate::catalog::role::{RoleAttributes, RoleDef};
+use crate::core::EngineCore;
+use crate::kernel::CpuScalarProvider;
+use crate::policy::PolicyContext;
+use crate::sql::mode::SessionState;
+use crate::storage::{Storage, Visibility};
+use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
+
+fn ctx() -> PolicyContext {
+    PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+        .expect("valid tenant")
+}
+
+fn mk_role(core: &EngineCore, name: &str) -> u64 {
+    core.storage
+        .create_role(
+            "t1",
+            &RoleDef {
+                id: 0,
+                name: name.to_string(),
+                attributes: RoleAttributes::default(),
+                connection_limit: -1,
+                valid_until: None,
+                scram_verifier: Vec::new(),
+                legacy_phc: Vec::new(),
+            },
+        )
+        .expect("role")
+}
+
+fn bound(id: u64, owner: bool) -> SessionState {
+    let mut s = SessionState::default();
+    s.bind_role_ids(id, id);
+    if owner {
+        s.allow_ddl();
+    }
+    s
+}
+
+/// 所有者相当（SCHEMA `s` を作る）と非所有者 `alice` を用意し、所有者・`alice` のセッションと SCHEMA の ID を返す。
+fn fixture(tag: &str) -> (EngineCore, CleanupGuard, SessionState, SessionState, u64) {
+    let path = unique_db_path(tag);
+    let guard = CleanupGuard(path.clone());
+    let storage = Storage::open(&path).expect("open storage");
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let owner = mk_role(&core, "owner_r");
+    let alice = mk_role(&core, "alice");
+    let mut o = bound(owner, true);
+    core.execute_sql_in_session(&ctx(), &mut o, "CREATE SCHEMA s")
+        .expect("create schema");
+    let id = core
+        .storage
+        .schema_id("t1", "s")
+        .expect("id")
+        .expect("some");
+    (core, guard, o, bound(alice, false), id)
+}
+
+fn not_found(_: crate::catalog::CatalogError) -> crate::sql::allowlist::SqlSurfaceError {
+    crate::sql::allowlist::SqlSurfaceError::UndefinedObject {
+        name: "missing".to_string(),
+    }
+}
+
+fn usage_only() -> SchemaTargetRecheck {
+    SchemaTargetRecheck {
+        require_create: false,
+        missing: not_found,
+    }
+}
+
+fn usage_and_create() -> SchemaTargetRecheck {
+    SchemaTargetRecheck {
+        require_create: true,
+        missing: not_found,
+    }
+}
+
+fn exec<'e>(
+    core: &'e EngineCore,
+    s: &mut SessionState,
+    txn: &mut crate::sql::transaction::SessionTransaction<'e>,
+    sql: &str,
+) {
+    core.execute_sql_in_txn(&ctx(), s, txn, sql)
+        .unwrap_or_else(|e| panic!("{sql}: {} {e}", e.wire_code()));
+}
+
+fn recheck(
+    core: &EngineCore,
+    session: &SessionState,
+    txn: &crate::sql::transaction::SessionTransaction<'_>,
+    key: &str,
+    req: SchemaTargetRecheck,
+) -> Result<(), &'static str> {
+    let w = txn.write_txn().expect("writer");
+    core.recheck_schema_target_in_write_txn(&ctx(), session, w, key, req)
+        .map_err(|e| e.wire_code())
+}
+
+/// 確定済みでは USAGE が有るが、同じ Tx の REVOKE の後は古い権限で通らない（`42501`）。
+#[test]
+fn revoke_in_the_same_transaction_is_honored() {
+    let (core, _g, mut o, a, id) = fixture("recheck-revoke");
+    core.execute_sql_in_session(&ctx(), &mut o, "GRANT USAGE ON SCHEMA s TO alice")
+        .expect("grant");
+    let key = format!("#{id}.i");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(
+        &core,
+        &mut o,
+        &mut txn,
+        "REVOKE USAGE ON SCHEMA s FROM alice",
+    );
+    assert_eq!(recheck(&core, &a, &txn, &key, usage_only()), Err("42501"));
+}
+
+/// 確定済みでは USAGE が無いが、同じ Tx の GRANT の後は通る。
+#[test]
+fn grant_in_the_same_transaction_is_honored() {
+    let (core, _g, mut o, a, id) = fixture("recheck-grant");
+    let key = format!("#{id}.i");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(recheck(&core, &a, &txn, &key, usage_only()), Ok(()));
+}
+
+/// 索引 DDL（USAGE のみ）は CREATE の欠如で落ちず、作成系（USAGE と CREATE）は落ちる。
+#[test]
+fn create_bit_is_required_only_when_asked() {
+    let (core, _g, mut o, a, id) = fixture("recheck-bits");
+    let key = format!("#{id}.i");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(recheck(&core, &a, &txn, &key, usage_only()), Ok(()));
+    assert_eq!(
+        recheck(&core, &a, &txn, &key, usage_and_create()),
+        Err("42501")
+    );
+    exec(&core, &mut o, &mut txn, "GRANT CREATE ON SCHEMA s TO alice");
+    assert_eq!(recheck(&core, &a, &txn, &key, usage_and_create()), Ok(()));
+}
+
+/// SCHEMA を同じ Tx で消した後は、権限の判定より前に不在の写像で返る（権限の有無が存在オラクルにならない）。
+#[test]
+fn dropped_schema_is_mapped_before_the_privilege_check() {
+    let (core, _g, mut o, a, id) = fixture("recheck-dropped");
+    let key = format!("#{id}.i");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "DROP SCHEMA s");
+    assert_eq!(recheck(&core, &a, &txn, &key, usage_only()), Err("42704"));
+}
+
+/// 内部キーでない名前は fail-closed（内部エラー）。
+#[test]
+fn non_schema_key_is_an_internal_error() {
+    let (core, _g, mut o, a, _id) = fixture("recheck-badkey");
+    let mut txn = core.new_session_transaction();
+    exec(&core, &mut o, &mut txn, "BEGIN");
+    exec(&core, &mut o, &mut txn, "GRANT USAGE ON SCHEMA s TO alice");
+    assert_eq!(
+        recheck(&core, &a, &txn, "plain", usage_only()),
+        Err("XX000")
+    );
+}
+
+/// txn の `DROP INDEX` の SCHEMA 生存確認の写像は、不在（`TableNotFound`）だけを `42704` 側（`UndefinedObject`）にし、
+/// カタログ読み取り失敗等は不在扱いにしない（`IF EXISTS` が成功扱いにならない。Issue #3725）。
+// intentional: docs/design/rejection-pin-annotation.md
+#[test]
+fn drop_index_recheck_maps_only_missing_schema_to_undefined_object() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    let map = super::map_drop_index_schema_recheck_error;
+    assert!(matches!(
+        map(CatalogError::TableNotFound("#1.i".to_string())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    assert!(matches!(
+        map(CatalogError::Invalid("x".to_string())),
+        SqlSurfaceError::UnsupportedSyntax { .. }
+    ));
+    assert!(matches!(
+        map(CatalogError::WriteLockTimeout),
+        e if !matches!(e, SqlSurfaceError::UndefinedObject { .. })
+    ));
+}

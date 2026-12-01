@@ -4574,7 +4574,7 @@ pub(crate) fn execute_drop_index_in_txn(
 /// 列不存在 `42703`、種別と列型の不整合 `0A000`、照合を持てない列への `COLLATE` `42804`、
 /// 件数上限 `54000`）。エラー文言に
 /// テナント・行内容・redb 内部詳細は含めない（security.md P0）。
-fn map_create_index_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_create_index_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::Interrupted(reason) => SqlSurfaceError::QueryCanceled { reason },
         CatalogError::IndexAlreadyExists(name) => SqlSurfaceError::DuplicateTable { name },
@@ -4612,7 +4612,7 @@ fn map_create_index_error(e: CatalogError) -> SqlSurfaceError {
 
 /// `Storage::drop_index` の [`CatalogError`] を SQL 表層の契約へ写像する
 /// （ERR-6: 索引不存在 `42704`、テーブル・ビュー名を指定 `42809`）。
-fn map_drop_index_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_drop_index_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         CatalogError::IndexNotFound(name) => SqlSurfaceError::UndefinedObject { name },
         CatalogError::WrongObjectKind(name) => SqlSurfaceError::WrongObjectType { name },

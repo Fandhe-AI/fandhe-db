@@ -58,7 +58,7 @@ Issue（#2399〜#2405・#2408〜#2413）が拠り所にする設計記録で、�
   （読み取りスナップショット）だけを開く。
 - writer は最初の書き込み文で取得する。書き込み文は DML（INSERT・UPDATE・DELETE・
   TRUNCATE・UPSERT・ファイル形 INSERT・COPY FROM）、ロック句、`LOCK TABLE`。
-- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（SCHEMA 配下の `CREATE TABLE` 以外・一時表など）と他種別の DDL は、これまでどおり writer を取得する前に `0A000` で拒否する（SERIAL/IDENTITY 列を持つ `CREATE TABLE` は #3553 で受理に変えた。「Tx 内の SERIAL・IDENTITY 列」節）（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
+- トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・`CREATE INDEX`・`DROP INDEX`）は、権限・作成先の判定の後、writer を取得して共有 write txn へ積む（改訂 #3313）。未対応の形（SCHEMA 配下の `CREATE TABLE`・索引 DDL〔#3725 で受理〕以外・一時表など）と他種別の DDL は、これまでどおり writer を取得する前に `0A000` で拒否する（SERIAL/IDENTITY 列を持つ `CREATE TABLE` は #3553 で受理に変えた。「Tx 内の SERIAL・IDENTITY 列」節）（「明示トランザクション内の DDL の方式」節の「#3313 の実装記録」）
 - 読み取りだけのトランザクションは writer を一度も取得しないため、他セッションの
   書き込みを待たせない。
 - 暗黙のトランザクション（WIRE-16）は対象外。従来どおり開始時に取得する（#2401）。
@@ -2818,6 +2818,18 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 4. 既存行のある表への `ADD COLUMN ... serial`（`42601`）: #3800
 
 （2〜4 は、照合に使った形が本実装で未対応なだけの可能性があり、各 Issue の着手前に最小の再現を確かめる。）
+
+## #3725 の実装記録（Tx 内の SCHEMA 配下の索引 DDL と、write txn での SCHEMA 再判定の共通化。SQL-80・TABLE-27・TASK-349 のポインタ。親 #3699。#3607 の続き）
+
+- 受理する形: SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）への `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` と、SCHEMA 配下の索引の `DROP INDEX [IF EXISTS]`。表・索引ともにこれまで `0A000`（`schema_scoped_ddl_unsupported`）だった。DROP TABLE・ALTER TABLE・VIEW・SEQUENCE・DROP TYPE・SET SCHEMA は #3699 の後続の子の範囲で、従来の `0A000` のまま。
+- 判定順: DDL 権限（`42501`）→ writer の取得 → 共通再判定（SCHEMA の生存 → USAGE）→ 名前衝突の判定 → DDL 印 → 本体。再判定の失敗は印の前に返るため、`ROLLBACK TO` で戻れる。
+- 共通関数: `EngineCore::recheck_schema_target_in_write_txn`（`core/txn_ddl.rs`）。要求は `SchemaTargetRecheck`（CREATE ビットを要るか、不在の写像）。`recheck_schema_creation_in_write_txn`（`CREATE TABLE`・`CREATE TYPE`）は USAGE と CREATE、不在は表作成の写像を渡す薄い包みにして挙動を変えない。索引 DDL は USAGE のみ、不在は `42P01`（CREATE）または `42704`・`IF EXISTS` なら no-op（DROP）。所有者ゲートは持たない（autocommit の索引 DDL も DDL 権限だけを要求し、足すと権限を縮める）。ACL は自テナントの行だけを引く。
+- 名前解決の修正（P0）: 従来 `DropIndex` の腕の `0A000` が隠していた穴を塞いだ。`with_search_path_lookup_src` の存在判定が索引名を確定済みカタログで引くと、同じ Tx で作った `s.i` を飛ばして `public.i` を消す（`search_path = s, public`）、逆順では同じ Tx で作った `public.i` を飛ばして確定済みの `s.i` を消す。DDL 済みの Tx（重ね見が張られた区間）では、索引名の存在を write txn への点照会（`txn_overlay::overlay_index`。`NonTableProbe::index_presence`）で決める。窓口が無いまま重ね見が張られた経路は固定文言の `0A000`（fail-closed。関係・SEQUENCE と同じ）。
+- 印: SCHEMA 配下の `CREATE INDEX` の成功は `schema_relations_created` を立て（拡張クエリの Bind の再解決の穴を塞ぐ。`IF NOT EXISTS` の no-op は対象外）、SCHEMA 配下の `DROP INDEX` の成功は `removed` に倒して後続の非 DDL 文を閉じる（後続文の受理の拡大は #3693・#3700 の範囲）。public の `DROP INDEX` は従来どおり `dropped`。
+- 一意索引の既存行の検査: SCHEMA 配下の表のキーはテナント固有の SCHEMA ID を含み、解決器は自テナントでしか ID を引かないため、他テナントの行は対象に入らない。`23505` の文言は固定（値・テナント・件数・内部キーを含まない）。
+- REVOKE の結合テストの限界: DDL 権限のあるセッションは所有者相当で SCHEMA の ACL を引かないため、同じ Tx の REVOKE の後に索引 DDL が `42501` になることは SQL 経由で観測できない（#3609 と同じ既知の穴）。束縛ロールを持つ非所有者のセッションと、REVOKE・GRANT を積んだ write txn を共通関数へ直接渡す単体テストで固定した（`core/txn_ddl/schema_recheck_tests.rs`）。
+- テスト: `crates/engine/tests/sql_t40_up/sql3725_txn_schema_index.rs`（matrix・名前解決の両方向・一意索引・`IF [NOT] EXISTS`・印・SCHEMA の消失・再オープン・3 テナントの有る世界と無い世界の差分・他テナントの SCHEMA 参照が不在と同一）、`core/txn_ddl/schema_recheck_tests.rs`、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（psql 形）。`sql80_txn_schema_table.rs` の拒否の固定から `CREATE INDEX` を外し、受理の検査へ移した。変異確認として、索引名の存在判定を確定済みカタログへ戻すと名前解決の 2 テストが失敗することを確かめた。
+- 残る拒否と受け皿: SCHEMA 配下のほかの DDL は #3699 の後続の子。後続文の受理の拡大は #3693・#3700。
 
 ## #3717 の実装記録（DDL 済みの Tx の 4 形の Describe の拒否。SQL-80 のポインタ。親 #3697）
 
