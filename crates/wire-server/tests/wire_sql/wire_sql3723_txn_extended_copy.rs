@@ -616,3 +616,45 @@ fn extended_copy_portal_in_a_failed_tx_returns_25p02_over_the_wire() {
     ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
     assert_eq!(count_rows(&mut a, "t"), Err("42P01".to_string()));
 }
+
+/// `search_path = q2, public` で同じ Tx に `public.t` を作って `COPY t` を Bind した後に Tx が `E` になっても、
+/// Execute は `25P02`・固定文言（簡易クエリと一致）で、`CopyInResponse` を送らず、行は残らない。
+#[test]
+fn extended_copy_portal_in_a_failed_tx_with_a_search_path_returns_25p02_over_the_wire() {
+    let (addr, _g) = serve("wire-sql3723-failed-path");
+    let mut a = connect(addr, "alice");
+    ok(&mut a, "CREATE SCHEMA q2;", "CREATE SCHEMA", b'I');
+    ok(&mut a, "SET search_path TO q2, public;", "SET", b'I');
+    ok(&mut a, "BEGIN;", "BEGIN", b'T');
+    ok(
+        &mut a,
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'T',
+    );
+    send_length_prefixed_message(&mut a, b'P', &parse_body("", COPY_FROM, 0));
+    send_length_prefixed_message(&mut a, b'B', &bind_body("p1", ""));
+    send_length_prefixed_message(&mut a, b'S', b"");
+    let r = read_resp(&mut a, None, true);
+    assert_eq!(r.err, None);
+    assert_eq!(r.status, b'T');
+    let failed = simple(&mut a, "SELECT id FROM nope;", None);
+    assert_eq!(failed.err.map(|e| e.0), Some("42P01".to_string()));
+    assert_eq!(failed.status, b'E');
+
+    let simple_copy = simple(&mut a, COPY_FROM, None);
+    send_length_prefixed_message(&mut a, b'E', &execute_body("p1", 0));
+    send_length_prefixed_message(&mut a, b'S', b"");
+    let r = read_resp(&mut a, None, true);
+    let (code, msg) = r.err.clone().expect("failed tx");
+    assert_eq!(code, "25P02");
+    assert_eq!(
+        msg,
+        "current transaction is aborted, commands ignored until end of transaction block"
+    );
+    assert_eq!(simple_copy.err, r.err);
+    assert!(!r.copy_in);
+    assert_eq!(r.status, b'E');
+    ok(&mut a, "ROLLBACK;", "ROLLBACK", b'I');
+    assert_eq!(count_rows(&mut a, "public.t"), Err("42P01".to_string()));
+}

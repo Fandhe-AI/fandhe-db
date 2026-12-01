@@ -958,10 +958,9 @@ fn extended_copy_portal_in_a_failed_tx_returns_25p02_not_stale_portal() {
     assert_eq!(failed.wire_code(), "42P01");
     assert_eq!(txn.status(), TransactionStatus::Failed);
 
-    let simple = core
-        .begin_copy_in_txn(&ctx("alice"), &session, &mut txn, COPY_T)
-        .err()
-        .expect("simple COPY in a failed tx");
+    let Err(simple) = core.begin_copy_in_txn(&ctx("alice"), &session, &mut txn, COPY_T) else {
+        panic!("simple COPY in a failed tx must be rejected");
+    };
     let extended = exec_from(&core, &mut session, &mut txn, &portal, COPY_T, b"1\ta\n")
         .expect_err("extended COPY in a failed tx");
     assert_eq!(simple.wire_code(), "25P02");
@@ -970,4 +969,55 @@ fn extended_copy_portal_in_a_failed_tx_returns_25p02_not_stale_portal() {
     assert_eq!(txn.status(), TransactionStatus::Failed);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
+}
+
+/// `search_path = q2, public` で同じ Tx に `public.t` を作って `COPY t` を Bind し、文の失敗で Tx を `Failed` にした後の
+/// Execute は、宛先の照合より先に簡易クエリと同じ `25P02`（固定文言）を返す（`0A000`・`42P01` へ化けない）。受理せず、
+/// 行は残らず、Tx は `Failed` のまま。
+#[test]
+fn extended_copy_portal_in_a_failed_tx_with_a_search_path_returns_25p02() {
+    let (core, _guard) = new_core("sql3723-failed-path");
+    let mut session = session_for("alice");
+    auto(&core, "alice", &mut session, "CREATE SCHEMA q2");
+    auto(
+        &core,
+        "alice",
+        &mut session,
+        "SET search_path TO q2, public",
+    );
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    let portal = bind_copy(&core, &session, &txn, COPY_T).expect("bind after DDL");
+    let failed = core
+        .execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, "SELECT id FROM nope")
+        .expect_err("statement must fail");
+    assert_eq!(failed.wire_code(), "42P01");
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+
+    let Err(simple) = core.begin_copy_in_txn(&ctx("alice"), &session, &mut txn, COPY_T) else {
+        panic!("simple COPY in a failed tx must be rejected");
+    };
+    let extended = exec_from(&core, &mut session, &mut txn, &portal, COPY_T, b"1\ta\n")
+        .expect_err("extended COPY in a failed tx");
+    assert_eq!(simple.wire_code(), "25P02");
+    assert_eq!(extended.wire_code(), "25P02");
+    assert_eq!(extended.to_string(), simple.to_string());
+    assert!(
+        extended.to_string().contains(
+            "current transaction is aborted, commands ignored until end of transaction block"
+        ),
+        "{extended}"
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT id FROM public.t"),
+        Err("42P01")
+    );
 }
