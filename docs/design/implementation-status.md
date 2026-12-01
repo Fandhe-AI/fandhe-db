@@ -2421,3 +2421,7 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 - テスト: `sql3724_bound_role_same_txn_table.rs`。`sql3551_txn_extended_after_ddl.rs` の束縛ロールの拒否の注記を `tracked: #3696` へ付け替えた。
 
 **Issue #3726（refactor(engine): Tx の `schema_changed` の印を「追加のみ」と「削除・改名」に分ける。親 #3700。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3726 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`TxnDdlState` の印を `schema_added`（要素なしの `CREATE SCHEMA`）と `schema_reshaped`（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`・要素つき `CREATE SCHEMA`）に分け、読み手はすべて両方の和（`ddl_schema_changed()`）を見る。受理・拒否の範囲は不変で、どちらも `ROLLBACK TO` で戻さない。テスト: `crates/engine/tests/sql_t40_up/sql3726_txn_schema_marks.rs`・`transaction.rs` の単体テスト。
+
+**Issue #3744（feat(engine): 運用者権限つきの束縛ロールの拡張クエリを DDL 済みの Tx で受理する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3744 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。DDL 済みの Tx の拡張クエリの拒否条件を `needs_acl_lookup`（ACL の照会が要る主体）へ狭め、運用者権限つきの束縛ロール・初期ロールの全権限の拡張クエリ（`COPY` の portal を含む）を簡易クエリ・基準と一致して受理するようにした。ACL の対象・guarded・SCHEMA 配下の関係・Bind の後に DDL が入った portal は固定文言の `0A000` のまま。
+
+- テスト: `sql3744_owner_equivalent_extended_after_ddl.rs`（wire と同じ順の 4 段・越境・巻き戻し）、`wire_sql3744_owner_equivalent_extended_after_ddl.rs`（生バイト）、`txn_ddl.rs` の主体分類の単体テスト。既存の拒否固定は受理（基準と一致）または `tracked: #3713` へ更新した。

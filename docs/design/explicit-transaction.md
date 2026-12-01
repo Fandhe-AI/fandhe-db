@@ -690,7 +690,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - **再 Parse と照合**: 準備済み文の版が現在の版と違えば、`search_path` の判定とは別に元の SQL を再 Parse する。`$n` の個数・型、結果列が Parse 時に公告した内容と違えば `0A000`（PG17 の `cached plan must not change result type` に当たる）。再 Parse の検証エラー（`42703` 等）はそのまま返す。再 Parse の入力を持たない文（解決テナント未束縛のセッションの Parse）は照合できないため `0A000`。照合できた文には現在の版を刻む。`ROLLBACK`・`ROLLBACK TO`・COMMIT で版が `None` へ戻ったときも、窓の中で Parse した文は同じ規則で再 Parse する。
   - **Execute**: 準備済み文の版が現在と一致すれば、受理の範囲は簡易クエリと同じ関数（`check_post_ddl_statement`・`check_post_ddl_triggers`）が決める。一致しない portal（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）は、DDL・Tx 制御・`SET`/`SHOW` 以外を固定文言の `0A000`（`the portal was bound before DDL in this transaction; bind it again`）で拒否し、Tx を `Failed` にする。分割実行の `25001` は先に返す。
   - **安全弁（intentional）**: 版の刻印を持たない生の `ParsedSql`（公開入口 `execute_parsed_in_txn` が受け取る文）は、DDL 済みの Tx では DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする。照合の根拠が無い文を通さない（fail-closed）。
-  - **束縛ロールのセッション**（`object_privileges_enforced`）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。受け皿は #3696。受理は #3744。実測は #3724）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
+  - **束縛ロールのセッション**（#3744 で、所有者相当を除く ACL の照会が要る主体〔`needs_acl_lookup`〕に狭めた）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。受け皿は #3713。実測は #3724・#3744）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
   - **キャッシュ（V4）**: 重ね見の下の Parse・Describe・Bind は、簡易クエリの Parse と同じ関数（`TableLookup for Storage`）を通る。Describe の列導出（`describe_schema_overlaid`）と `$n` の型推論（`infer_param_types` の `schema_of`）は重ね見を優先する。実行本体が使う `read_txn_with_schema` は変えない（確定済みスナップショットの行と write txn のスキーマを混ぜない）。`describe_parsed_in_session_src`・`bind_prepared_snap` に、世代を鍵にするキャッシュ（`DictionaryCache`・`relation_snapshot`・HNSW）への参照が無いことをコードで確認した。
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
   - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691。
@@ -2896,7 +2896,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 - **PR #3594 の対象外 7 との関係**: 対象外 7 の「運用者権限のセッションだけが表を作れ、ACL 照会の対象外なので DML は成功する」は、
   自分で DDL を積む形の簡易クエリにあたり、実測と一致する。旧想定（ACL の対象が同じ Tx の表へ触れる場合の `42501`）は
   セッションを分けた形でしか起こらない。対象にした形が違い、矛盾しない。
-- **残る拒否と受け皿**: 拡張クエリの束縛ロール（`0A000`）は #3696、受理は #3744。DDL の後の `SET ROLE` は #3533。
+- **残る拒否と受け皿**: 拡張クエリの ACL の対象（`0A000`）は #3713（運用者権限つきの束縛ロールは #3744 で受理）。DDL の後の `SET ROLE` は #3533。
   `sql3551_txn_extended_after_ddl.rs` の `bound_role_extended_statement_after_ddl_is_rejected` の注記を `tracked: #3533` から `tracked: #3696` に付け替えた（本体は変えない）。
 - **PG17 との照合**: 未実施（受け皿 #3698）。
 - **テスト**: `sql3724_bound_role_same_txn_table.rs`（5 本。自分で積む形の運用者相当・DDL 権限なし、セッションを分けた形、基準の ACL の対象、DDL の後の `SET ROLE`）。
@@ -2935,3 +2935,33 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 - **整理しなかったもの**: `check_post_ddl_statement`・`check_extended_execute_after_ddl` の早期拒否の後にある冗長な `!schema_changed` の腕は、#3748 で印ごとの判定に組み替えるときに扱う。
 - **固定したテスト**: `sql3726_txn_schema_marks.rs`（3 パターン × 3 種の形。savepoint を DDL の前後に置く形・積み直す形で、`ROLLBACK TO` の後も固定文言の `0A000` が残ること。対照・Tx をまたがないこと）と、
   `transaction.rs` の単体テスト（`schema_marks_survive_rollback_to` ほか）。要素つき作成を `schema_added` に分類しても和を見る限り観測できないため、分類そのものは単体では固定していない（#3748 が緩める際に固定する）。
+
+## #3744 の実装記録（運用者権限つきの束縛ロールの拡張クエリを DDL 済みの Tx で受理する。SQL-80 のポインタ。親 #3696）
+
+- **変更**: DDL 済みの Tx の拡張クエリを拒否する条件を、`object_privileges_enforced()`（現在ロールが束縛済み）から `Principal::needs_acl_lookup()`（束縛済みで所有者相当でない）へ狭めた。判定は `txn_ddl.rs` の `extended_after_ddl_needs_acl` 1 か所に寄せ、各段で現在のセッションから導く（Parse と Execute の間の `SET ROLE` を反映する）。呼び出し元（Parse・Bind・Describe(S)・Execute・`COPY` の portal）は共通ゲート `check_extended_enforced_after_ddl` を呼ぶだけで、判定を複製していない。
+- **主体の分類**（`txn_ddl.rs` の単体テスト `needs_acl_tests` で固定）:
+
+  | 主体 | 拡張クエリ（DDL 済みの Tx） |
+  | ---- | -------------------------- |
+  | 未束縛（運用者権限の有無を問わない） | 受理 |
+  | 運用者権限つきの束縛ロール（`SET ROLE` の後も） | 受理 |
+  | 初期ロールの全権限（現在ロール = セッションのロール） | 受理 |
+  | 初期ロールの全権限で `SET ROLE` の後 | 拒否（`0A000`。受け皿 #3713） |
+  | ACL の対象 | 拒否（`0A000`。受け皿 #3713） |
+  | 現在ロール ID が 0 | 拒否（fail-closed） |
+
+- **監査表（カタログの読み取り箇所。所有者相当の主体で新たに通る経路）**:
+
+  | 関数 | 入口 | 主体 | 読み取り元 | そう読んでよい根拠 |
+  | ---- | ---- | ---- | ---------- | ------------------ |
+  | `parse_tokens_gated`（`require_read_privileges`・`require_write_privileges`） | Parse | 所有者相当 | 読まない | `!needs_acl_lookup` で早期 return |
+  | `require_prepared_read_privileges_acl`・`copy.rs` の権限判定 | Parse・Bind・Describe・COPY | 所有者相当 | 読まない | 同上 |
+  | `recheck_prepared_schema_usage_snap`・`recheck_prepared_read_privileges_in_txn` | Bind・Execute 前 | 所有者相当 | 読まない（スナップショットは開くが判定は早期 return） | `acl_checked_principal` が `None` |
+  | `prepared_relation_identity_in_txn`・`check_prepared_relation_identity` | Bind・Execute 前 | 束縛済みの所有者相当 | 確定済みカタログ（DDL 済みの Tx では最新の確定済み） | Bind 前後と Execute 前で同じ読み取り元を引くので一致する。DDL 済みの Tx は writer を保持し、その間は別セッションが確定できず確定済みが動かない。同じ Tx で作った表は `Missing` として材料に入るだけでエラーにならない。Bind の後に DDL が入った portal は Tx の版の照合が先に拒否する |
+  | wire-server `extended_query.rs` の再検証 3 箇所 | Bind・Execute | 所有者相当 | 上記の関数を呼ぶだけ | 検査が増える側。所有者相当ではカタログ判定が早期 return する |
+
+- **実測**（`sql3744_owner_equivalent_extended_after_ddl.rs`・`wire_sql3744_owner_equivalent_extended_after_ddl.rs`）: 運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限で、同じ Tx で作った表・追加した列への INSERT・UPDATE・DELETE・TRUNCATE・SELECT が、拡張クエリの 4 段（wire と同じ順）・再 Bind・簡易クエリ・基準（同じ DDL を autocommit で確定させた世界）で一致する。DROP した表は `42P01`。誤拒否（`42P01`・同一性の不一致・陳腐化）は出なかったため、`prepared_relation_identity_in_txn` は変えていない。
+- **残る拒否**: Bind の後に DDL・`ROLLBACK TO` が入った portal（`the portal was bound before DDL ...; bind it again`。失敗した Execute は Tx を `Failed` にする。Bind し直せば受理）、guarded・`schema_changed`・`removed`・SCHEMA 配下の関係を作った Tx、ACL の対象。固定文言で、対象の名前・存在・件数を含まない。
+- **越境・可視性**: 3 テナントの同名の表・SCHEMA の有無で alice の応答は変わらず、未コミットの変更は別セッション・別テナントから見えない（COMMIT の後に同じテナントの別セッションにだけ見える）。
+- **既存の拒否固定の更新**: 所有者相当の主体のセルを受理（基準と一致）へ書き換え、ACL の対象の拒否は `tracked: #3713` に付け替えた（`sql3551`・`sql3723`・`sql3724`・`sql3737_*`・`sql3738_roles_matrix`・`sql3740_drop_constraint_boundaries`・`sql3741_txn_auto_name_matrix`・`sql3743_roles`）。#3724 の節の「受理への書き換えは #3744」は本節で完了した。
+- **受け皿**: ACL の対象の受理は #3713、一時表の経路・再 Parse の入力を持たない文は #3696、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
