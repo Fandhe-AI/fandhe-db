@@ -5,6 +5,7 @@
 """
 
 import importlib.util
+import io
 import pathlib
 import struct
 import unittest
@@ -20,12 +21,12 @@ _SPEC.loader.exec_module(pc)
 class ParseScenarioTest(unittest.TestCase):
     def test_comments_and_blank_lines_are_skipped(self):
         cmds = pc.parse_scenario("# c\n\nQ SELECT 1\nS\n", "pg")
-        self.assertEqual(cmds, [("Q", "SELECT 1"), ("S", "")])
+        self.assertEqual(cmds, [("Q", "SELECT 1", False), ("S", "", False)])
 
     def test_target_directive_applies_to_next_line_only(self):
         text = "@pg\nQ SELECT 1\n@fandhe\nQ SELECT 2\nQ SELECT 3\n"
-        self.assertEqual(pc.parse_scenario(text, "pg"), [("Q", "SELECT 1"), ("Q", "SELECT 3")])
-        self.assertEqual(pc.parse_scenario(text, "fandhe"), [("Q", "SELECT 2"), ("Q", "SELECT 3")])
+        self.assertEqual(pc.parse_scenario(text, "pg"), [("Q", "SELECT 1", True), ("Q", "SELECT 3", False)])
+        self.assertEqual(pc.parse_scenario(text, "fandhe"), [("Q", "SELECT 2", True), ("Q", "SELECT 3", False)])
 
     def test_unknown_directive_is_rejected(self):
         with self.assertRaises(pc.ScenarioError):
@@ -40,6 +41,57 @@ class ParseScenarioTest(unittest.TestCase):
             pc.parse_scenario("@pg\n", "pg")
         with self.assertRaises(pc.ScenarioError):
             pc.parse_scenario("@pg\n@fandhe\nQ SELECT 1\n", "pg")
+
+
+class _ScriptedConn:
+    """run の記録先の検証用。送信を溜め、応答は固定の記録行（タグと RFQ）で返す。"""
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def collect_until_ready(self, quiet):
+        return ["TAG OK", "RFQ I"]
+
+
+class RunRecordTest(unittest.TestCase):
+    def test_one_sided_commands_stay_out_of_comparison_record(self):
+        text = "Q SELECT 1\n@pg\nQ CREATE TABLE only_pg(a int)\n@pg\nP s1 SELECT 2\nQ SELECT 3\n"
+        out, diag = io.StringIO(), io.StringIO()
+        pc.run(_ScriptedConn(), pc.parse_scenario(text, "pg"), out, diag)
+        self.assertIn("-- Q SELECT 1", out.getvalue())
+        self.assertIn("-- Q SELECT 3", out.getvalue())
+        self.assertNotIn("only_pg", out.getvalue())
+        self.assertNotIn("P s1", out.getvalue())
+        self.assertIn("-- Q CREATE TABLE only_pg(a int)", diag.getvalue())
+        self.assertIn("-- P s1 SELECT 2", diag.getvalue())
+
+    def test_both_sides_record_identically_when_only_common_commands_remain(self):
+        text = "Q SELECT 1\n@pg\nQ SELECT 9\nQ SELECT 3\n"
+        outs = {}
+        for target in ("pg", "fandhe"):
+            out = io.StringIO()
+            pc.run(_ScriptedConn(), pc.parse_scenario(text, target), out, io.StringIO())
+            outs[target] = out.getvalue()
+        self.assertEqual(outs["pg"], outs["fandhe"])
+        self.assertIn("-- Q SELECT 3", outs["pg"])
+
+    def test_one_sided_extended_after_sync_keeps_common_record_equal(self):
+        text = "P a SELECT 1\nS\n@pg\nP b SELECT 2\nQ SELECT 3\n"
+        outs = {}
+        for target in ("pg", "fandhe"):
+            out = io.StringIO()
+            pc.run(_ScriptedConn(), pc.parse_scenario(text, target), out, io.StringIO())
+            outs[target] = out.getvalue()
+        self.assertEqual(outs["pg"], outs["fandhe"])
+        self.assertNotIn("P b", outs["pg"])
+
+    def test_one_sided_extended_in_pending_batch_is_rejected(self):
+        text = "P a SELECT 1\n@pg\nP b SELECT 2\nS\n"
+        with self.assertRaises(pc.ScenarioError):
+            pc.run(_ScriptedConn(), pc.parse_scenario(text, "pg"), io.StringIO(), io.StringIO())
 
 
 class FrameTest(unittest.TestCase):

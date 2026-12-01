@@ -14,7 +14,10 @@ Describe の引数 OID と列名・型 OID だけで、エラー文言は出さ�
 - `P <stmt> <sql>` / `B <portal> <stmt> [params...]` / `D S|P <name>` / `E <portal> [maxrows]` /
   `C S|P <name>`: 拡張クエリのメッセージ。`S`（Sync）まで送らず溜め、応答は Sync で読んで出す。
   param の `\\N` は NULL。ファイル末尾に溜まりが残れば Sync を自動で足す。
-- `@pg` / `@fandhe`: 次の 1 行をそのターゲットだけで実行する（他方では飛ばす）。
+- `@pg` / `@fandhe`: 次の 1 行をそのターゲットだけで実行する（他方では飛ばす）。片側だけの準備なので、
+  その SQL・応答は比較用の記録（標準出力）に出さず、`--diag` で指定した診断用ファイルにだけ書く。
+  片側の拡張命令（P/B/D/E/C）は単独で Sync まで流す。共通の命令が Sync 待ちで溜まっている最中に置くと、
+  両側で Sync の位置がずれて記録が食い違うため、シナリオの誤りとして拒否する（`S` の直後に置く）。
 
 受信は untrusted として扱う: メッセージ長に上限を設け（負値・過小値は拒否）、受信にタイムアウトを
 かけ、未知のメッセージ種別・未対応の認証方式では記録を打ち切って非 0 で終了する（fail-closed）。
@@ -23,6 +26,7 @@ Describe の引数 OID と列名・型 OID だけで、エラー文言は出さ�
 """
 
 import argparse
+import io
 import os
 import socket
 import struct
@@ -46,7 +50,9 @@ def frame(tag, body):
 
 
 def parse_scenario(text, target):
-    """シナリオ本文を `(命令, 引数文字列)` のリストへ解析する。`@pg`/`@fandhe` を target で振り分ける。"""
+    """シナリオ本文を `(命令, 引数文字列, 片側のみか)` のリストへ解析する。`@pg`/`@fandhe` を target で振り分ける。
+
+    片側のみ（`@pg`/`@fandhe` で選ばれた行）の命令は第 3 要素が True で、`run` が比較用の記録から外す。"""
     cmds = []
     only = None
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -64,9 +70,10 @@ def parse_scenario(text, target):
         if head not in ("S", "E") and not rest.strip():
             raise ScenarioError("line %d: directive %s needs arguments" % (lineno, head))
         keep = only is None or only == target
+        one_sided = only is not None
         only = None
         if keep:
-            cmds.append((head, rest.strip()))
+            cmds.append((head, rest.strip(), one_sided))
     if only is not None:
         raise ScenarioError("dangling target directive at end of file")
     return cmds
@@ -262,28 +269,37 @@ def build_ext(cmd, args):
     raise ScenarioError("unsupported extended command %s" % cmd)
 
 
-def run(conn, cmds, out):
-    """命令列を流して記録を out へ書く。"""
+def run(conn, cmds, out, diag=None):
+    """命令列を流して比較用の記録を out へ書く。片側のみの命令の記録は diag（None なら捨てる）へ書く。"""
     pending = False
+    sink = diag if diag is not None else io.StringIO()
 
-    def sync():
+    def sync(dst=out):
         nonlocal pending
         conn.send(frame(b"S", b""))
-        out.write("== SYNC\n")
+        dst.write("== SYNC\n")
         for ln in conn.collect_until_ready(False):
-            out.write(ln + "\n")
+            dst.write(ln + "\n")
         pending = False
 
-    for cmd, args in cmds:
+    for cmd, args, one_sided in cmds:
+        dst = sink if one_sided else out
         if cmd in ("Q", "Q!"):
             if pending:
                 sync()
-            out.write("-- %s %s\n" % (cmd, args))
+            dst.write("-- %s %s\n" % (cmd, args))
             conn.send(frame(b"Q", cstr(args)))
             for ln in conn.collect_until_ready(cmd == "Q!"):
-                out.write(ln + "\n")
+                dst.write(ln + "\n")
         elif cmd == "S":
             sync()
+        elif one_sided:
+            # 応答を共通の Sync の記録へ混ぜず、両側の Sync 位置もそろえるため、溜まりがある間は拒否する
+            if pending:
+                raise ScenarioError("one-sided extended command %s while a common batch is pending" % cmd)
+            dst.write("-- %s %s\n" % (cmd, args))
+            conn.send(build_ext(cmd, args))
+            sync(dst)
         else:
             out.write("-- %s %s\n" % (cmd, args))
             conn.send(build_ext(cmd, args))
@@ -302,6 +318,7 @@ def main(argv):
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--target", choices=("pg", "fandhe"), required=True)
     ap.add_argument("--password-env", default="")
+    ap.add_argument("--diag", default="", help="片側のみの命令の記録の保存先（任意。比較には使わない）")
     a = ap.parse_args(argv)
     password = os.environ.get(a.password_env, "") if a.password_env else ""
     try:
@@ -316,7 +333,11 @@ def main(argv):
         print("ERROR: connect: %s" % e, file=sys.stderr)
         return 2
     try:
-        run(conn, cmds, sys.stdout)
+        if a.diag:
+            with open(a.diag, "w", encoding="utf-8") as diag:
+                run(conn, cmds, sys.stdout, diag)
+        else:
+            run(conn, cmds, sys.stdout)
     except ScenarioError as e:
         print("ERROR: scenario: %s" % e, file=sys.stderr)
         return 2
