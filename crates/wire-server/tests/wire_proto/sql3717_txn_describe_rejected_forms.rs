@@ -3,6 +3,8 @@
 //! `docs/design/explicit-transaction.md` V7）を、生バイトの wire クライアント越しに固定する結合テスト。
 //! 拒否された拡張クエリの段は ErrorResponse の後に Sync で `ReadyForQuery`（`E`）へ戻り、RowDescription は送られない。
 //! DDL を積んでいない Tx では従来どおり RowDescription を返す。
+//!
+//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を受理した。Describe(S)・Bind は拒否のまま（受け皿は #3697）。
 
 use crate::common;
 use crate::temp_db;
@@ -100,7 +102,7 @@ fn begin_with_ddl(stream: &mut std::net::TcpStream) {
     );
 }
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -116,7 +118,7 @@ fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     }
 }
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn bind_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -134,7 +136,8 @@ fn bind_of_rejected_forms_is_0a000_after_ddl() {
 // tracked: #3691
 #[test]
 fn simple_query_gives_the_same_sqlstate_after_ddl() {
-    for sql in FORMS {
+    // `UPDATE ... FROM`（FORMS[1]）は簡易クエリでは受理される（下の `simple_update_from_is_accepted_after_ddl`）。
+    for sql in FORMS.iter().filter(|s| !s.starts_with("UPDATE ")) {
         let (mut stream, _guard) = connect();
         begin_with_ddl(&mut stream);
         send_simple_query(&mut stream, &format!("{sql};"));
@@ -144,11 +147,72 @@ fn simple_query_gives_the_same_sqlstate_after_ddl() {
     }
 }
 
+// 簡易クエリの `UPDATE ... FROM` は、DDL 済みの Tx（同じ Tx で足した列を使う形）で受理される（Issue #3718）。
+// `RETURNING` つきは RowDescription・DataRow・`UPDATE n`、なしは `UPDATE n` だけを返し、Tx は `T` のまま。
+#[test]
+fn simple_update_from_is_accepted_after_ddl() {
+    let (mut stream, _guard) = connect();
+    begin_with_ddl(&mut stream);
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-t1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-u1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id;",
+        "UPDATE 1",
+        b'T',
+    );
+    send_simple_query(
+        &mut stream,
+        "UPDATE t SET extra = u.body || '!' FROM u WHERE t.id = u.id RETURNING t.extra;",
+    );
+    assert_eq!(read_row_description(&mut stream), vec!["extra".to_string()]);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "DataRow");
+    assert_eq!(read_command_complete(&mut stream), "UPDATE 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+}
+
+// 複数文の簡易クエリ（暗黙 Tx）でも、同じメッセージ内で足した列を使う `UPDATE ... FROM` が受理される。
+#[test]
+fn multi_statement_message_accepts_update_from_after_ddl() {
+    let (mut stream, _guard) = connect();
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    send_simple_query(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT; UPDATE t SET extra = u.body FROM u WHERE t.id = u.id;",
+    );
+    assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
+    assert_eq!(read_command_complete(&mut stream), "UPDATE 0");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
 /// 同じ Tx で足した列（`extra`）を使う形。確定済みカタログでは引けない列でも、Describe(S)・Bind は `0A000`。
 const TX_LOCAL_FORM: &str =
     "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id RETURNING t.extra";
 
-// tracked: #3691
+// tracked: #3691, #3697
 #[test]
 fn describe_and_bind_of_form_using_tx_local_column_are_0a000_after_ddl() {
     for describe in [true, false] {
