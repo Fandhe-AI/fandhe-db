@@ -16,6 +16,9 @@
 # 実行前に次を確かめ、満たさなければ何も流さずに失敗する（fail-closed）:
 #   - engine・wire-server のどちらにも束ね先が 1 つ以上ある
 #   - 束ね先が engine・wire-server 以外の package に無い（どの shard にも入らない target を作らない）
+#   - 束ね先の `test` フラグが下の BUNDLES_TEST_FALSE（導入段階）と一致する。0 の間（`test-bundles` が ruleset の必須に
+#     入るまでの重複期間）はどの束ね先にも `test = false` を付けない、1 にした後はすべての束ね先に付ける
+#     （付け忘れると rust-ci にも流れて分割の効果が無くなり、先に付けると必須でないジョブだけが検査する期間ができる）
 #   - 束ね先でない結合テストに `test = false` が付いていない（rust-ci からも本スクリプトからも漏れる target を作らない）
 # `--list` は確かめた後に shard の target 名を出して終わる（cargo は流さない）。
 #
@@ -49,6 +52,11 @@ if [ "$#" -eq 2 ]; then
     list_only=1
 fi
 
+# 導入段階（.claude/rules/github-actions.md「rust-ci の cargo test から外す結合テスト（束ね先）」）。
+# 0: 束ね先は rust-ci と本スクリプトの両方で流す（test = false を付けない）。1: 束ね先は test = false で rust-ci から外す。
+# 1 にするのは、集約ジョブ test-bundles が ruleset の必須に入った後で、束ね先に test = false を付ける PR と同時に行う
+BUNDLES_TEST_FALSE=0
+
 ENGINE_PKG=fandhe-db-engine
 WIRE_PKG=fandhe-db-wire-server
 
@@ -70,6 +78,19 @@ if ! targets="$(printf '%s' "${metadata}" | jq -r '
         (.test | tostring)]
     | @tsv')"; then
     echo "error: failed to list the integration test targets" >&2
+    exit 1
+fi
+
+# 束ね先の test フラグが導入段階と一致する（BUNDLES_TEST_FALSE=1 なら test = false、0 なら test = true）
+if [ "${BUNDLES_TEST_FALSE}" = 1 ]; then
+    want=false
+else
+    want=true
+fi
+mismatch="$(printf '%s\n' "${targets}" | awk -F'\t' -v w="${want}" '$3 == "bundle" && $4 != w { print $1 "/" $2 }')"
+if [ -n "${mismatch}" ]; then
+    echo "error: bundled integration tests must have test = ${want} in this phase (BUNDLES_TEST_FALSE=${BUNDLES_TEST_FALSE}):" \
+        "${mismatch//$'\n'/ }" >&2
     exit 1
 fi
 

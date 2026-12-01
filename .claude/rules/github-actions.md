@@ -71,6 +71,8 @@ README「engine の結合テストの束ね方と個別実行」・「wire-serve
   何も流さずに失敗する（fail-closed。束ね先を足して `test = false` を付け忘れた・単独の target に誤って付けた、を CI で止める）
 - `test = false` を付けるのは、集約ジョブの名前が ruleset の必須に入った後にする（付けた時点から、外した target は
   その集約ジョブだけが検査するため）。先に外す側のジョブだけを足し、rust-ci と重複して流す期間を挟む。
+  重複期間か外した後かは `scripts/test_bundles.sh` の段階の定数（`BUNDLES_TEST_FALSE`）で明示し、段階と `test` フラグが
+  一致しない束ね先があれば失敗する（重複期間に先に外す・外した後に付け忘れる、のどちらも止める）。
   `test = false` を付ける PR の本文には、集約ジョブの名前が ruleset の必須に入っていることの確認結果
   （`gh api repos/Fandhe-AI/fandhe-db/rulesets/<id>` の `required_status_checks` の該当行）を載せる
 - `make test`・`make lint`（`make ci`）は手元で外した target も含めて全体を流す
