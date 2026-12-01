@@ -247,10 +247,52 @@ fn matrix_matches_the_oracle_after_commit() {
         let (tc, _g1, t) = target(&format!("sql3750-c-t{i}"), setups, stmt, true);
         let (oc, _g2, o) = oracle(&format!("sql3750-c-o{i}"), setups, stmt, true);
         assert_eq!(t, o, "{name}");
-        // COMMIT の後に定義が効く: ビューを SELECT でき、結果がオラクルと同じになる。
-        let a = auto_obs(&tc, "alice", "SELECT * FROM v");
-        let b = auto_obs(&oc, "alice", "SELECT * FROM v");
+        // COMMIT の後に定義が効く: 識別可能な行を基表へ入れ、ビューを SELECT でき、
+        // 列情報と行がオラクルと同じになる（成功を要求する。エラー同士の一致では通さない）。
+        for core in [&tc, &oc] {
+            seed_rows(core);
+        }
+        if *name == "alias over dropped column" {
+            // 既存契約: 作成後に基表の列が落ちていたビューの参照は UndefinedColumn（42703）。
+            for core in [&tc, &oc] {
+                match core.execute_sql_in_session(
+                    &ctx("alice"),
+                    &mut ddl_session(),
+                    "SELECT * FROM v",
+                ) {
+                    Err(e) => assert_eq!(e.wire_code(), "42703", "{name}"),
+                    other => panic!("{name}: expected 42703: {other:?}"),
+                }
+            }
+            continue;
+        }
+        let a = select_view(&tc, name);
+        let b = select_view(&oc, name);
         assert_eq!(a, b, "{name}: select after commit");
+        assert!(!a.rows.is_empty(), "{name}: seeded rows must be visible");
+    }
+}
+
+/// 基表へ識別可能な行を入れる。ケースごとに存在する列・表が違うため、入らない文は無視する
+/// （同じ文を両世界へ流すので、入る・入らないの差はオラクルとの比較で検出される）。
+fn seed_rows(core: &EngineCore) {
+    for sql in [
+        "INSERT INTO t (id, n) VALUES (11, 110), (22, 220)",
+        "INSERT INTO t (id) VALUES (11), (22)",
+        "UPDATE t SET z = 5 WHERE id = 11",
+        "UPDATE t SET z = 6 WHERE id = 22",
+        "INSERT INTO u (id, m) VALUES (31, 310)",
+        "INSERT INTO w (id, k) VALUES (41, 410)",
+    ] {
+        let _ = core.execute_sql_in_session(&ctx("alice"), &mut ddl_session(), sql);
+    }
+}
+
+/// COMMIT 後のビューを SELECT する。成功を要求し、列情報と行をそのまま返す。
+fn select_view(core: &EngineCore, name: &str) -> engine::sql::exec::QueryResult {
+    match core.execute_sql_in_session(&ctx("alice"), &mut ddl_session(), "SELECT * FROM v") {
+        Ok(SqlOutcome::Query(q)) => q,
+        other => panic!("{name}: SELECT * FROM v must succeed: {other:?}"),
     }
 }
 
