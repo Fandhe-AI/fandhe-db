@@ -551,6 +551,17 @@ fn other_tenants_objects_never_change_alices_responses() {
     let with = run(true);
     let without = run(false);
     assert_eq!(with, without);
+    // 比較だけでは両方の世界が同じ向きに誤っても通るため、絶対値（Ok・SQLSTATE・固定文言・Tx 状態）も固定する。
+    // 他テナントの重複行（bob・carol の `dup`）は一意索引の判定に混ざらず、`23505` にならない。
+    // 2 本目の Tx は `DROP INDEX s.missing` の `42704` で中断状態になり、後続は `25P02`。
+    let expected = [
+        "CREATE UNIQUE INDEX u ON s.t (body) => ok",
+        "CREATE INDEX u ON s.t (body) => 42P07 relation already exists: s.u",
+        "DROP INDEX s.missing => 42704 index does not exist: s.missing",
+        "CREATE UNIQUE INDEX v ON t (body) => 25P02 current transaction is aborted, commands ignored until end of transaction block",
+        "DROP INDEX i => 25P02 current transaction is aborted, commands ignored until end of transaction block",
+    ];
+    assert_eq!(with, expected);
     for line in &with {
         assert!(!line.contains('#'), "{line}");
     }
@@ -585,5 +596,12 @@ fn cross_tenant_schema_reference_looks_like_a_missing_schema() {
     );
     auto_ok_as(&core, "alice", "CREATE INDEX i ON s.t (body)");
     let (core2, _g2) = new_core("sql3725-cross-none");
-    assert_eq!(probe(&core), probe(&core2));
+    let expected = [
+        "CREATE INDEX i ON s.t (body) => 3F000 schema does not exist: s",
+        "DROP INDEX s.i => 3F000 schema does not exist: s",
+        "DROP INDEX IF EXISTS s.i => 3F000 schema does not exist: s",
+    ];
+    // 比較に加え、SCHEMA 不在の世界の絶対値（3F000 と固定文言。他テナントの存在を示す応答でない）を固定する。
+    assert_eq!(probe(&core2), expected);
+    assert_eq!(probe(&core), expected);
 }
