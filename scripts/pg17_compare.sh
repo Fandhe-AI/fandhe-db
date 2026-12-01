@@ -116,12 +116,12 @@ run_case() {
     local scn="$1" name="$2"
     local out_pg="${WORKDIR}/${name}.pg.txt" out_fd="${WORKDIR}/${name}.fd.txt"
     local dbname="cmp_${name//[^a-z0-9_]/_}_${RANDOM}"
-    pg_admin "CREATE DATABASE ${dbname} TEMPLATE template0"
+    pg_admin "CREATE DATABASE ${dbname} TEMPLATE template0" || return 2
     PW_PG="${PW_PG}" python3 -I "${DRIVER}" --port "${PG_PORT}" --user postgres --dbname "${dbname}" \
         --scenario "${scn}" --target pg --password-env PW_PG >"${out_pg}" || return 2
 
     local dbdir="${WORKDIR}/db-${name}" log="${WORKDIR}/server-${name}.log"
-    mkdir -p "${dbdir}"
+    mkdir -p "${dbdir}" || return 2
     "${BIN}" --users "${USERS_FILE}" --db "${dbdir}/data" --bind 127.0.0.1:0 \
         --ddl-allowed-users "${USER_NAME}" >"${log}" 2>&1 &
     server_pid=$!
@@ -145,14 +145,19 @@ run_case() {
     [ "${rc}" -eq 0 ] || return 2
 
     if [ -n "${PG17_KEEP_OUT:-}" ]; then
-        mkdir -p "${PG17_KEEP_OUT}"
-        cp "${out_pg}" "${PG17_KEEP_OUT}/${name}.pg.txt"
-        cp "${out_fd}" "${PG17_KEEP_OUT}/${name}.fandhe.txt"
+        # run_case は '|| rc=$?' の左辺で呼ばれ errexit が効かないため、失敗を明示的に 2 へ伝播する
+        mkdir -p "${PG17_KEEP_OUT}" || return 2
+        cp "${out_pg}" "${PG17_KEEP_OUT}/${name}.pg.txt" || return 2
+        cp "${out_fd}" "${PG17_KEEP_OUT}/${name}.fandhe.txt" || return 2
     fi
-    if diff -u "${out_pg}" "${out_fd}" >"${WORKDIR}/${name}.diff"; then
-        return 0
-    fi
-    return 1
+    # diff は 0 一致・1 差あり・2 以上は実行失敗（読み取り失敗等）。実行失敗を DIFF として数えない
+    local drc=0
+    diff -u "${out_pg}" "${out_fd}" >"${WORKDIR}/${name}.diff" || drc=$?
+    case "${drc}" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 mapfile -t FILES < <(
@@ -165,8 +170,11 @@ mapfile -t FILES < <(
 same=0
 diffs=0
 errs=0
+idx=0
 for f in "${FILES[@]}"; do
-    name="$(basename "${f}" .scn)"
+    # 同名の .scn や同一ファイルの重複指定でも DB ディレクトリ・ログ・記録名が衝突しないよう、連番を付ける
+    idx=$((idx + 1))
+    name="$(printf '%03d' "${idx}")_$(basename "${f}" .scn)"
     rc=0
     run_case "${f}" "${name}" || rc=$?
     case "${rc}" in
