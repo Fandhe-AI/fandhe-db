@@ -229,7 +229,7 @@ impl EngineCore {
                     owner,
                 )?;
                 if created {
-                    txn.mark_schema_changed();
+                    txn.mark_schema_added();
                 } else {
                     // `IF NOT EXISTS` で既存の no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
@@ -255,7 +255,7 @@ impl EngineCore {
                         sequence_ids,
                         functions_touched,
                     } => {
-                        txn.mark_schema_changed();
+                        txn.mark_schema_reshaped();
                         if functions_touched {
                             // CASCADE が配下の関数行を消すため、COMMIT 成功後に UDF カタログの世代を進める。
                             txn.mark_function_written(ctx.tenant_id());
@@ -292,7 +292,7 @@ impl EngineCore {
                     stmt,
                     decision.owner_gate(),
                 )?;
-                txn.mark_schema_changed();
+                txn.mark_schema_reshaped();
                 txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::AlterSchema(outcome))
             }
