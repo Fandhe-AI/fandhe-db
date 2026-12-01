@@ -96,12 +96,66 @@ def escape_value(value):
     return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 
 
+def parse_error_fields(payload, what):
+    """ErrorResponse・NoticeResponse の本体を `{種別: 値}` へ。`(種別 1 バイト + NUL 終端文字列)` の繰り返しと
+    末尾の終端 0 バイトに完全一致しなければ ProtocolError。"""
+    fields = {}
+    off = 0
+    while True:
+        if off >= len(payload):
+            raise ProtocolError("unterminated %s" % what)
+        kind = payload[off : off + 1]
+        off += 1
+        if kind == b"\0":
+            break
+        end = payload.find(b"\0", off)
+        if end < 0:
+            raise ProtocolError("unterminated field in %s" % what)
+        fields[kind] = decode_strict(payload[off:end], what)
+        off = end + 1
+    if off != len(payload):
+        raise ProtocolError("trailing bytes in %s" % what)
+    return fields
+
+
 def error_sqlstate(payload):
-    """ErrorResponse のフィールド列から `C`（SQLSTATE）を取り出す。無ければ `?????`。"""
-    for field in payload.split(b"\0"):
-        if field[:1] == b"C":
-            return field[1:].decode(errors="replace")
-    return "?????"
+    """ErrorResponse の `C`（SQLSTATE）を取り出す。形が不正なら ProtocolError、`C` が無ければ `?????`。"""
+    return parse_error_fields(payload, "ErrorResponse").get(b"C", "?????")
+
+
+def parse_ready_for_query(payload):
+    """ReadyForQuery の Tx 状態。長さ 1 で I/T/E のいずれかだけを許す。"""
+    if len(payload) != 1 or payload not in (b"I", b"T", b"E"):
+        raise ProtocolError("bad ReadyForQuery")
+    return payload.decode()
+
+
+def parse_command_complete(payload):
+    """CommandComplete のタグ。NUL はちょうど 1 つで末尾にあること。"""
+    if not payload.endswith(b"\0") or b"\0" in payload[:-1]:
+        raise ProtocolError("bad CommandComplete terminator")
+    return decode_strict(payload[:-1], "CommandComplete")
+
+
+def expect_empty(payload, what):
+    """本来空のペイロードのメッセージ。余剰バイトは ProtocolError。"""
+    if payload:
+        raise ProtocolError("unexpected payload in %s" % what)
+
+
+def check_parameter_status(payload):
+    """ParameterStatus は NUL 終端の文字列 2 つちょうど。"""
+    parts = payload.split(b"\0")
+    if len(parts) != 3 or parts[2] != b"":
+        raise ProtocolError("bad ParameterStatus")
+    for part in parts[:2]:
+        decode_strict(part, "ParameterStatus")
+
+
+def check_backend_key_data(payload):
+    """BackendKeyData は PID とキーの 4 バイト整数 2 つ（8 バイト）ちょうど。"""
+    if len(payload) != 8:
+        raise ProtocolError("bad BackendKeyData")
 
 
 def decode_strict(raw, what):
@@ -184,6 +238,8 @@ class Conn:
                 if len(payload) < 4:
                     raise ProtocolError("short Authentication")
                 (code,) = struct.unpack("!I", payload[:4])
+                if code in (0, 3) and len(payload) != 4:
+                    raise ProtocolError("bad Authentication length")
                 if code == 3:
                     pw = password.encode() + b"\0"
                     self.sock.sendall(frame(b"p", pw))
@@ -192,9 +248,14 @@ class Conn:
             elif ty == b"E":
                 raise ProtocolError("authentication failed (%s)" % error_sqlstate(payload))
             elif ty == b"Z":
+                parse_ready_for_query(payload)
                 return
-            elif ty in (b"S", b"K", b"N"):
-                continue
+            elif ty == b"S":
+                check_parameter_status(payload)
+            elif ty == b"K":
+                check_backend_key_data(payload)
+            elif ty == b"N":
+                parse_error_fields(payload, "NoticeResponse")
             else:
                 raise ProtocolError("unexpected message %r during startup" % ty)
 
@@ -223,9 +284,18 @@ class Conn:
         while True:
             ty, p = self.read_msg()
             if ty == b"Z":
-                lines.append("RFQ %s" % p[:1].decode(errors="replace"))
+                lines.append("RFQ %s" % parse_ready_for_query(p))
                 return lines
-            if ty in (b"N", b"S", b"K"):
+            # 受信した全メッセージ種別について、宣言された形と完全に一致しなければ ProtocolError（fail-closed）。
+            # NoticeResponse・ParameterStatus・BackendKeyData は記録しないが形は検証する
+            if ty == b"N":
+                parse_error_fields(p, "NoticeResponse")
+                continue
+            if ty == b"S":
+                check_parameter_status(p)
+                continue
+            if ty == b"K":
+                check_backend_key_data(p)
                 continue
             # quiet でも解析・検証は常に行い（不正な応答で照合を通過させない）、記録への出力だけを省く
             if ty == b"T":
@@ -237,20 +307,26 @@ class Conn:
                 if not quiet:
                     lines.append("ROW " + "\t".join(escape_value(v) for v in row))
             elif ty == b"C":
-                lines.append("TAG " + p.rstrip(b"\0").decode(errors="replace"))
+                lines.append("TAG " + parse_command_complete(p))
             elif ty == b"I":
+                expect_empty(p, "EmptyQueryResponse")
                 lines.append("TAG (empty)")
             elif ty == b"E":
                 lines.append("ERR " + error_sqlstate(p))
             elif ty == b"1":
+                expect_empty(p, "ParseComplete")
                 lines.append("PARSE_OK")
             elif ty == b"2":
+                expect_empty(p, "BindComplete")
                 lines.append("BIND_OK")
             elif ty == b"3":
+                expect_empty(p, "CloseComplete")
                 lines.append("CLOSE_OK")
             elif ty == b"n":
+                expect_empty(p, "NoData")
                 lines.append("NODATA")
             elif ty == b"s":
+                expect_empty(p, "PortalSuspended")
                 lines.append("SUSPENDED")
             elif ty == b"t":
                 lines.append("PARAMS " + ",".join(parse_param_description(p)))

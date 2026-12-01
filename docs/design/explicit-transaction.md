@@ -917,7 +917,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **未対応として `0A000` を維持**: DDL を積んだ後の `CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（#3533）、SCHEMA 配下の関係の DDL（#3533）、
   matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）（RESTART の後の `nextval`・`setval` は #3702 で受理した）
 - **public SEQUENCE の RESTART は全テナントの状態行を消す**（autocommit の既存の決定。`sequence-namespace-and-ledger.md` §9.2。Tx 内でも同じ。ROLLBACK では全テナントが不変）。人の確認事項として残す
-- **PostgreSQL 17 との照合**: 実機との突き合わせは「PG17 との差（Issue #3698）」節で実施した。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
+- **PostgreSQL 17 との照合**: 実機で照合した形は `CREATE OR REPLACE VIEW` の列の削除（`42P16`）に限る。`ALTER SEQUENCE` の transactional と `nextval` の非 transactional、自己参照の `42P17` は未照合（`SELECT nextval(...)` は #3798）。結果は「PG17 との差（Issue #3698）」節。根拠は PostgreSQL 17 の既知の挙動（`ALTER SEQUENCE` は transactional で `nextval` は非 transactional、
   `CREATE OR REPLACE VIEW` の列の削除・型変更・改名は `42P16`、自己参照は `42P17`）。
 - **#3551 との統合（拡張クエリ）**: 4 つの形はいずれも `mark_ddl_started` を通り、`restore_ddl_started`（no-op の `DROP SCHEMA IF EXISTS` を含む）
   と `ROLLBACK TO` の復元でも `TxnCatalogView` の `view_epoch` は進むだけで戻らない。DDL の前に Parse した準備済み文は版の不一致で再 Parse され、
@@ -2118,7 +2118,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 ## #3721 の実装記録（DROP の後の `EXPLAIN` の受理。SQL-80・SQL-75・TASK-349 のポインタ。親 #3533。#3549・#3550 の残件）
 
-依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は「PG17 との差（Issue #3698）」節で実施した。
+依存・`unsafe`・公開 API・CI 構成の変更なし。PostgreSQL 17 の実機照合は RESTART 後の採番を含めて未照合（`SELECT nextval(...)` を本実装が拒否するため。受け皿 #3798。照合した範囲は「PG17 との差（Issue #3698）」節）。
 
 - **原則**: 表・索引を DROP した Tx（`dropped`）の `EXPLAIN`・`EXPLAIN ANALYZE` を、#3550 で結線済みの形（`explain_allowed_after_ddl`）に限って受理する。
   `check_post_ddl_statement` の EXPLAIN の腕から `!txn.ddl_dropped()` を外しただけで、形の列挙・`removed`・`schema_changed` の拒否は変えない。
@@ -2239,7 +2239,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 据え置き: `Storage::relation_name_exists` は SEQUENCE を見ない。確定済み SEQUENCE の DROP は `DROP SEQUENCE` と道連れの `DROP TABLE`（`evict` 非空）が既に `removed`。`DROP COLUMN` は `dropped` を立てず、`DROP COLUMN n, ADD COLUMN n SERIAL` は受理のまま。`DROP INDEX i` → `CREATE INDEX i` も受理のまま。
 - 既存テスト `sql3720_txn_after_drop_view.rs` の SERIAL の行は、後続文 `0A000`・COMMIT 後は自動コミットと一致、に更新した（UNIQUE・PRIMARY KEY の行は受理のまま）。
 - テスト: `sql3741_txn_auto_name_reuse.rs`（消し方 3 種 × SERIAL・IDENTITY ×後続文、`ADD COLUMN`、受理のまま固定する形、SAVEPOINT、ROLLBACK・COMMIT、他テナントの SCHEMA）と `sql80_txn_object_ddl.rs`（psql 形）。判定ヘルパーを常に偽にすると拒否系が失敗することを確認した。
-- 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693。PG17 照合は「PG17 との差（Issue #3698）」節で実施した。
+- 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693。自動命名と消えた関係名の衝突の形（#3741）は PG17 実機で未照合（該当するシナリオが無い）。
 
 ### #3741 の追補（読み取り箇所の一覧・束縛ロールの実測・DROP COLUMN の実測）
 
@@ -2356,7 +2356,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - 同じ Tx で対象の表自身を列変更する・`UPDATE OF` に同じ Tx で足した列・同じ Tx で作った表へのトリガは、SCHEMA 配下の表の ALTER・トリガ DDL の後の制限（Tx 内 `0A000`）で到達しないため組めない（受け皿 #3699・#3713）。
 - 束縛ロール（ACL の対象）は DDL の段で `42501` となり DDL 済みの Tx に到達しない（`sql80_txn_table_ddl.rs` の `principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction`）。拡張クエリの束縛ロールは #3696（実測は「#3724 の実装記録」）。
 - COPY は UPDATE・DELETE に該当しない。
-- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）。PG17 実機照合は「PG17 との差（Issue #3698）」節で実施済み。
+- 残る拒否: TRUNCATE（#3738）・`dropped` の INSERT（#3692）・guarded（#3713）・SCHEMA の DDL 後（#3700）。PG17 実機照合は未照合（トリガ・`CREATE FUNCTION` を含むシナリオが `scripts/pg17_compare/txn_ddl` に無い）。
 
 ### 束縛ロールの実測表（#3737）
 
@@ -2518,6 +2518,7 @@ DDL 権限を持たない主体（初期ロール・ACL の対象）は DDL の�
 - `sql3740_txn_after_drop_constraint.rs`（engine）: 既存の観点を DROP の寄与が現れる形へ強化（制約名の解決は `ON CONFLICT ON CONSTRAINT`、失敗した DROP の印は DDL 済みの Tx で拒否される `FETCH` の受理、RENAME との併用の文言）。
 - `wire_proto/sql3740_txn_drop_constraint.rs`（wire-server）: 文末 `;` の明示 Tx（psql 形）・暗黙 Tx・拡張クエリ。
 - 既存 `sql3552` の拒否固定は RENAME のみへ更新済み。
+- PG17 実機照合: `DROP CONSTRAINT` の後の `INSERT`・`COMMIT` の基本形だけ照合済み（「PG17 との差（Issue #3698）」節の系統 4）。
 - 未実施: HNSW の opt-in core での世代の再利用、`DROP NOT NULL`（制約ではなく列の属性。本 Issue の対象外）。
 
 ## #3738 の実装記録
@@ -2556,7 +2557,7 @@ Issue #3738（親 #3692。SQL-80・TABLE-45 のポインタ）。DDL を積ん�
 ### 見送り・残る拒否
 
 - `removed`（名前が消える DDL の後）・SCHEMA の DDL の後の TRUNCATE は `check_post_ddl_statement` で `0A000` のまま（受け皿 #3533・#3700）。
-- `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713、実機照合は「PG17 との差（Issue #3698）」節。
+- `dropped` の INSERT は #3692、トリガ定義の変更の後は #3713。PG17 実機照合は、TRUNCATE の基本形（タグ）だけ照合済みで、TRUNCATE トリガの発火は未照合（トリガを含むシナリオが無い）。
 - 束縛ロール: 下の「束縛ロールの実測表」のとおり測定済み（本節の初版は未測定と書いていた）。DDL を所有者のセッションで積んだ場合は、ACL の対象も DDL 済みの Tx に到達する。自分で DDL を積む形は DDL の段で `42501` になり到達しない。
 - COPY は TRUNCATE に該当しない。
 

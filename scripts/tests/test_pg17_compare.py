@@ -216,7 +216,7 @@ class ReceiveValidationTest(unittest.TestCase):
             _conn_with(data).collect_until_ready(False)
 
     def test_ready_for_query_state_is_recorded(self):
-        data = b"C" + struct.pack("!I", 4 + 7) + b"BEGIN\x00\x00"[:7]
+        data = b"C" + struct.pack("!I", 4 + 6) + b"BEGIN\x00"[:6]
         data += b"Z" + struct.pack("!I", 5) + b"T"
         self.assertEqual(_conn_with(data).collect_until_ready(False), ["TAG BEGIN", "RFQ T"])
 
@@ -228,10 +228,6 @@ class ReceiveValidationTest(unittest.TestCase):
         with unittest.mock.patch.object(pc.socket, "create_connection", return_value=fake):
             with self.assertRaises(pc.ProtocolError):
                 pc.Conn("127.0.0.1", 1, "u", "d", "pw")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class QuietValidationTest(unittest.TestCase):
@@ -261,3 +257,62 @@ class QuietValidationTest(unittest.TestCase):
             + self.ZREADY
         )
         self.assertEqual(_conn_with(data).collect_until_ready(True), ["RFQ I"])
+
+
+class StrictMessageShapeTest(unittest.TestCase):
+    """受信する全メッセージ種別について、宣言された形と完全に一致しないものを拒否する。"""
+
+    READY = _msg(b"Z", b"I")
+
+    def _collect(self, ty, body):
+        return _conn_with(_msg(ty, body) + self.READY).collect_until_ready(False)
+
+    def test_ready_for_query_shape(self):
+        for body in (b"", b"IX", b"X", b"i"):
+            with self.assertRaises(pc.ProtocolError):
+                _conn_with(_msg(b"Z", body)).collect_until_ready(False)
+        for st in (b"I", b"T", b"E"):
+            self.assertEqual(_conn_with(_msg(b"Z", st)).collect_until_ready(False), ["RFQ " + st.decode()])
+
+    def test_command_complete_terminator(self):
+        for body in (b"BEGIN", b"BEGIN\0\0", b"BE\0GIN\0", b"\0\0", b""):
+            with self.assertRaises(pc.ProtocolError):
+                self._collect(b"C", body)
+        self.assertEqual(self._collect(b"C", b"INSERT 0 1\0"), ["TAG INSERT 0 1", "RFQ I"])
+        with self.assertRaises(pc.ProtocolError):
+            self._collect(b"C", b"\xff\0")
+
+    def test_empty_payload_messages_reject_extra_bytes(self):
+        for ty in (b"I", b"1", b"2", b"3", b"n", b"s"):
+            self.assertEqual(len(self._collect(ty, b"")), 2)
+            with self.assertRaises(pc.ProtocolError):
+                self._collect(ty, b"x")
+
+    def test_error_and_notice_shape(self):
+        good = b"C42P01\0Mmsg\0\0"
+        self.assertEqual(self._collect(b"E", good), ["ERR 42P01", "RFQ I"])
+        self.assertEqual(self._collect(b"N", good), ["RFQ I"])
+        for ty in (b"E", b"N"):
+            for body in (b"C42P01\0", b"C42P01\0\0x", b"C42P01", b"", b"C\xff\0\0"):
+                with self.assertRaises(pc.ProtocolError):
+                    self._collect(ty, body)
+
+    def test_parameter_status_and_backend_key_data_shape(self):
+        self.assertEqual(self._collect(b"S", b"a\0b\0"), ["RFQ I"])
+        self.assertEqual(self._collect(b"K", struct.pack("!II", 1, 2)), ["RFQ I"])
+        for body in (b"a\0b", b"a\0b\0\0", b"a\0", b""):
+            with self.assertRaises(pc.ProtocolError):
+                self._collect(b"S", body)
+        for body in (b"", struct.pack("!I", 1), struct.pack("!III", 1, 2, 3)):
+            with self.assertRaises(pc.ProtocolError):
+                self._collect(b"K", body)
+
+    def test_parameter_description_length_must_match(self):
+        with self.assertRaises(pc.ProtocolError):
+            self._collect(b"t", struct.pack("!H", 1))
+        with self.assertRaises(pc.ProtocolError):
+            self._collect(b"t", struct.pack("!H", 0) + b"\0")
+
+
+if __name__ == "__main__":
+    unittest.main()
