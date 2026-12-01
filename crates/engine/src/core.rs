@@ -145,6 +145,9 @@ mod txn_schema_path_lookup_tests;
 // Tx 内の名前解決の残る内部表の走査・存在確認（重ね見のキー走査・修飾名の SCHEMA・ENUM）の共有（SQL-80・Issue #3706）。
 #[cfg(test)]
 mod txn_name_resolution_share_tests;
+// DDL 済みの Tx の点照会の窓口なしの fail-closed とテナント境界（SQL-80・Issue #3705）。
+#[cfg(test)]
+mod txn_overlay_probe_tests;
 // COPY と HTTP（NoSQL）表層の bound 書き込み入口の権限検査（SQL-40・Issue #1969）。
 #[cfg(test)]
 mod copy_privilege_tests;

@@ -2066,6 +2066,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   トークン列（`PreparedSql::base_tokens`）で要否を字句判定する。受け皿は #3533。この走査の内部表 3 つの存在確認は
   #3706 で `list_tables` 1 回に共有した（キーの反復だけが残る。理由は「#3706 の実装記録」）。
 - **テナント境界**: 照会するキーは `(tenant, 名前)` に束縛した解決器が作ったものだけ。エラー文言に名前・キーを含めない。
+- **テスト（#3705）**: 窓口なしの `0A000` は `crates/engine/src/core/txn_overlay_probe_tests.rs`（`core` の子モジュール。重ね見が `EngineCore.storage` のアドレスで照合されるため）、他テナントの同名 SCHEMA 配下の VIEW・SEQUENCE の不可視は同ファイルと `tests/sql_t40_up/sql3705_txn_probe_tenant_invisibility.rs`（双子の世界の完全一致）で固定する。
 
 ## #3702 の実装記録（Tx 内の `ALTER SEQUENCE ... RESTART` の後の採番と、public の SERIAL 作成後の未修飾 SEQUENCE の解決。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3533。#3554・#3608 の残件）
 
