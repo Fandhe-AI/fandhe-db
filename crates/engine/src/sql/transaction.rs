@@ -606,11 +606,19 @@ struct TxnDdlState {
     /// 削除した SEQUENCE）。内部 ID は ROLLBACK で再利用されうるが、払い出しのたびにその ID のカーソルを
     /// 捨てる（`catalog::sequence::create_sequence_in_txn_evicting`）ため、commit の後に捨てても害はない。
     evict_sequences: Vec<u64>,
-    /// SCHEMA を作成・削除・改名したか（Issue #3315）。後続の文の `search_path` の解決と作成先の選択は
-    /// 確定済みカタログを読むため、同じ Tx の後続文が別の SCHEMA に解決されうる。立てた後は SCHEMA の DDL・
-    /// セッション変数の `SET`/`SHOW` 以外を `0A000` にする（暫定。受け皿は #3311）。`ROLLBACK TO` でも戻さない
-    /// （安全側。後続文の拒否が増えるだけで部分的な DDL を通す経路は作らない）。
-    schema_changed: bool,
+    /// 要素なしの `CREATE SCHEMA` で空の SCHEMA を新しく足したか（Issue #3726。#3315 の `schema_changed` の片割れ）。
+    /// 後続文の `search_path` の解決と作成先の選択は確定済みカタログを読むため、立てた後は 2 つの印の和
+    /// （[`SessionTransaction::ddl_schema_changed`]）で SCHEMA の DDL・セッション変数の `SET`/`SHOW` 以外を
+    /// `0A000` にする（暫定。受け皿は #3311・#3748）。空の SCHEMA の追加は既存の関係の解決を変えないため、
+    /// 後続で緩める対象はこちらだけ。`ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけで
+    /// 部分的な DDL を通す経路は作らない。`WriteMarks`・`DdlMarkSnapshot` にも入れない）。
+    schema_added: bool,
+    /// SCHEMA を削除・改名したか、または要素つきの `CREATE SCHEMA` を積んだか（Issue #3726）。名前が消える・変わる、
+    /// または SCHEMA 配下に関係・ビュー・SEQUENCE が作られるため、後続文の名前解決が食い違いうる。要素つき作成は
+    /// SCHEMA の追加でもあるが配下の関係を作るので、空の SCHEMA を前提に緩める後続（#3748）の対象に入れないよう
+    /// こちらへ分類する。立てた後の拒否の範囲は `schema_added` と同じ（和で判定）。`schema_added` とは独立に
+    /// 単調に立ち、`ROLLBACK TO` でも戻さない。
+    schema_reshaped: bool,
     /// Tx 内の表・索引の見え方（カタログの版）を表す単調増加の番号（Issue #3551）。DDL を積み始めるたびと
     /// `ROLLBACK TO` のたびに進める。`WriteMarks` には含めず、`ROLLBACK TO` で値を戻さない（戻すと、取り消した
     /// DDL の後に Parse した準備済み文が「現在の版」と一致してしまう）。進める回数は Tx の文数の上限で抑えられ
@@ -619,7 +627,7 @@ struct TxnDdlState {
     /// この Tx で SCHEMA 配下の関係（内部キー `#<id>.<name>`）を作ったか（Issue #3607）。拡張クエリの Bind での
     /// 名前の再解決は同じ Tx の重ね見を見ないため、未修飾名が `public` の同名の表へ解決されうる。立てた後の
     /// 拡張 Execute は Tx 制御・セッション変数の `SET`/`SHOW` 以外を `0A000` にする（fail-closed。受け皿は #3533）。
-    /// `schema_changed` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
+    /// `schema_added`・`schema_reshaped` と同じく `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_relations_created: bool,
     /// この Tx で SCHEMA 配下の ENUM 型（内部キー `#<id>.<name>`）を作ったか（Issue #3609）。`CREATE TABLE` と
     /// `DROP TYPE` の未修飾の型名は共有 write txn で `search_path` を引くが、`ALTER TABLE` の `ADD COLUMN`・
@@ -2224,16 +2232,35 @@ impl<'e> SessionTransaction<'e> {
         }
     }
 
-    /// SCHEMA の DDL を積んだ印を立てる（[`TxnDdlState::schema_changed`]。Issue #3315）。
-    pub(crate) fn mark_schema_changed(&mut self) {
+    /// 空の SCHEMA を足した印を立てる（[`TxnDdlState::schema_added`]。Issue #3726）。
+    pub(crate) fn mark_schema_added(&mut self) {
         if let TxnState::Active(active) = &mut self.state {
-            active.ddl.schema_changed = true;
+            active.ddl.schema_added = true;
         }
     }
 
-    /// この Tx が SCHEMA の DDL を積んだか（[`TxnDdlState::schema_changed`]）。`Active` 以外では `false`。
+    /// SCHEMA の削除・改名・要素つき作成の印を立てる（[`TxnDdlState::schema_reshaped`]。Issue #3726）。
+    pub(crate) fn mark_schema_reshaped(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_reshaped = true;
+        }
+    }
+
+    /// 空の SCHEMA を足したか（[`TxnDdlState::schema_added`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_added(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_added)
+    }
+
+    /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_reshaped(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_reshaped)
+    }
+
+    /// この Tx が SCHEMA の DDL を積んだか。2 つの印（`schema_added`・`schema_reshaped`）の和（Issue #3315・#3726）。
+    /// 読み手がどちらを見るかは `docs/design/explicit-transaction.md` の「#3726 の実装記録」の表に従い、
+    /// 現状はすべて和を見る。
     pub(crate) fn ddl_schema_changed(&self) -> bool {
-        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_changed)
+        self.ddl_schema_added() || self.ddl_schema_reshaped()
     }
 
     /// SCHEMA 配下の関係を作った印を立てる（[`TxnDdlState::schema_relations_created`]。Issue #3607）。
@@ -4291,5 +4318,83 @@ mod tests {
         assert!(is_rollback_statement("ABORT;"));
         assert!(is_allowed_while_failed("ROLLBACK TO s1;"));
         assert!(!is_rollback_statement("COMMIT;"));
+    }
+
+    /// Issue #3726: SCHEMA の DDL の印（`schema_added`・`schema_reshaped`）の立て方。`added` を立てる関数・
+    /// `reshaped` を立てる関数を引数で受け、印ごとに同じ検査を回す。
+    type SchemaMarkCase = (
+        &'static str,
+        fn(&mut SessionTransaction<'_>),
+        fn(&SessionTransaction<'_>) -> (bool, bool),
+    );
+
+    fn schema_mark_cases() -> [SchemaMarkCase; 2] {
+        [
+            (
+                "added",
+                |t| t.mark_schema_added(),
+                |t| (t.ddl_schema_added(), t.ddl_schema_reshaped()),
+            ),
+            (
+                "reshaped",
+                |t| t.mark_schema_reshaped(),
+                |t| (t.ddl_schema_reshaped(), t.ddl_schema_added()),
+            ),
+        ]
+    }
+
+    /// 立てた印は `ROLLBACK TO` で戻らない（savepoint が印の前でも後でも）。もう片方の印は立たない。
+    #[test]
+    fn schema_marks_survive_rollback_to() {
+        for (name, mark, read) in schema_mark_cases() {
+            for savepoint_after_mark in [false, true] {
+                let (storage, _guard) = open_test_storage("schema-mark-rollback-to");
+                let (mut txn, _s) = explicit_txn(&storage);
+                let mut ss = SessionState::default();
+                if savepoint_after_mark {
+                    mark(&mut txn);
+                    txn.savepoint("a", &ss).unwrap();
+                } else {
+                    txn.savepoint("a", &ss).unwrap();
+                    mark(&mut txn);
+                }
+                txn.rollback_to_savepoint("a", &mut ss).unwrap();
+                assert_eq!(read(&txn), (true, false), "{name} {savepoint_after_mark}");
+                assert!(txn.ddl_schema_changed(), "{name} {savepoint_after_mark}");
+            }
+        }
+    }
+
+    /// 2 つの印は独立で、互いを打ち消さず、no-op の巻き戻し（`restore_ddl_started`）でも消えない。
+    #[test]
+    fn schema_marks_are_independent_and_monotonic() {
+        let (storage, _guard) = open_test_storage("schema-mark-independent");
+        let (mut txn, _s) = explicit_txn(&storage);
+        assert!(!txn.ddl_schema_changed());
+        txn.mark_schema_added();
+        txn.mark_schema_reshaped();
+        let snap = txn.mark_ddl_started();
+        txn.restore_ddl_started(snap);
+        assert!(txn.ddl_schema_added());
+        assert!(txn.ddl_schema_reshaped());
+        assert!(txn.ddl_schema_changed());
+    }
+
+    /// 印は `ActiveTxn` と寿命を共にし、COMMIT・ROLLBACK の後の次の Tx には持ち越されない。
+    #[test]
+    fn schema_marks_clear_with_the_transaction() {
+        for (name, mark, _read) in schema_mark_cases() {
+            let (storage, _guard) = open_test_storage("schema-mark-lifetime");
+            let (mut txn, mut session) = explicit_txn(&storage);
+            mark(&mut txn);
+            assert!(txn.ddl_schema_changed(), "{name}");
+            txn.rollback(&mut session).unwrap();
+            assert!(!txn.ddl_schema_changed(), "{name} after rollback");
+            txn.begin(&storage, &session).unwrap();
+            assert!(!txn.ddl_schema_changed(), "{name} fresh txn");
+            mark(&mut txn);
+            txn.commit(&mut session).unwrap();
+            assert!(!txn.ddl_schema_changed(), "{name} after commit");
+        }
     }
 }
