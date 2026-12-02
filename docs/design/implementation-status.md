@@ -2465,3 +2465,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3746（feat(engine): Tx 内の SCHEMA 配下の DROP TABLE を受理する。親 #3699。SQL-80・TABLE-27 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3746 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`DropTable` の腕が、SCHEMA の生存と USAGE を write txn 上で判定し直して（#3725 の共通関数）受理する。成功したら常に `removed` と新しい印 `schema_relations_dropped`（`ROLLBACK TO` で戻す）を立て、未修飾名が `public` の同名の表へ解決される後続文を全入口で固定文言の `0A000` に閉じる。matview を道連れにする `CASCADE` は印の前に固定文言の `0A000` で拒否する（#3632・#3703）。所有者は autocommit に合わせ、DDL 権限と USAGE の再判定で満たす。
 
 - テスト: `sql3746_matrix.rs`・`sql3746_boundaries.rs`・`sql3746_common.rs`（新設）、`schema_recheck_tests.rs`（単体を追記）、`wire_proto/sql80_txn_table_ddl.rs`（追記）。`sql80_txn_schema_table.rs` の `DROP TABLE t` を受理へ更新し、残る拒否の注記を `tracked: #3699` に付け替えた。`table_generation_bump_coverage.rs` の許可リストの行番号を更新。
+
+**Issue #3736（feat(engine): DDL 済みの Tx で MERGE を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3736 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。対象・元とも実表の簡易クエリの `MERGE` を、共有 write txn から束縛して受理する（`bind_merge_stmt_in_writer`）。許可リスト・WHEN 句のイベントに応じたトリガの事前拒否・簡易クエリ専用ゲートを同じコミットで結線し、ビュー・部分クエリ・拡張クエリ・`EXPLAIN` は固定文言の `0A000` のまま。
+
+- テスト: `sql3736_txn_merge.rs`（新設）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の MERGE の行を受理（簡易）・拒否（拡張）へ更新し、wire に受理テスト 2 本を追加。

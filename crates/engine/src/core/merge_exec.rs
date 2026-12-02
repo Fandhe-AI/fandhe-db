@@ -45,6 +45,10 @@
 //! 全区間と AFTER STATEMENT の後に文全体で 1 エントリだけ記録する（区間ごとの記録は抑止。ビュー対象は
 //! `for_view_write` のドメイン）。INSTEAD OF トリガを持つビューは固定文言の `0A000` で文全体を拒否する（対応しない）。
 //!
+//! DDL 済みの明示 Tx（Issue #3736。SQL-80 のポインタ）: 束縛は共有 write txn から読み（[`EngineCore::bind_merge_stmt_in_writer`]）、
+//! 対象・元がどちらも実表の簡易クエリだけを通す。ビュー・部分クエリは固定文言の `0A000`、トリガは
+//! `txn_ddl::check_post_ddl_triggers` が書き込みの前に拒否する。設計記録は `docs/design/explicit-transaction.md`。
+//!
 //! 呼び出し元: `core.rs` の `ParsedSql::Merge` の腕（autocommit は暗黙 Tx 経由で明示 Tx と同じ腕・Describe）。
 
 use super::EngineCore;
@@ -109,6 +113,15 @@ fn merge_trigger_events(stmt: &ValidatedMerge) -> Vec<u8> {
         }
     }
     events
+}
+
+/// `MERGE` の WHEN 句に現れた操作の種類のイベントビットの和（DO NOTHING は足さない。Issue #3736）。
+/// DDL 済みの Tx の事前拒否（`txn_ddl::check_post_ddl_triggers`）が、対象表と外部キーの参照アクションで波及する
+/// 子表のトリガを数えるときに使う。判定を [`merge_trigger_events`] と 2 か所に持たないための共有口。
+pub(super) fn merge_trigger_event_bits(stmt: &ValidatedMerge) -> u8 {
+    merge_trigger_events(stmt)
+        .iter()
+        .fold(0u8, |acc, b| acc | *b)
 }
 
 /// INSTEAD OF トリガを持つビューを対象にした `MERGE` を拒否する固定文言（対応しない。設計記録 D14・§11）。
@@ -378,6 +391,62 @@ impl EngineCore {
         Ok(TableSchema::new(alias, defs).with_row_identity(RowIdentity::Allocated))
     }
 
+    /// [`Self::bind_merge_stmt_with_schemas`] の、共有 write txn からスキーマを読む版（Issue #3736。SQL-80 のポインタ）。
+    /// DDL を積んだ明示 Tx 専用で、同じ Tx で作った表・足した列を束縛できる（実行器は write txn から再読込して
+    /// 照合するため、確定済みスナップショットで束縛すると食い違う）。対象・元がどちらも実表の形だけを通し、
+    /// ビュー・部分クエリは固定文言の `0A000` で拒否する（INSTEAD OF の照会・ビューの指紋・部分クエリの Describe は
+    /// 確定済みカタログを読むため到達させない。fail-closed）。束縛規則は `bind_merge` を共有する。write txn の
+    /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
+    fn bind_merge_stmt_in_writer(
+        write_txn: &redb::WriteTransaction,
+        stmt: &ValidatedMerge,
+        udfs: &UdfRegistry,
+    ) -> Result<(BoundMerge, MergeBindSchemas), SqlSurfaceError> {
+        let unsupported = || {
+            SqlSurfaceError::transaction_feature_not_supported(
+                "this statement is not supported after DDL inside a transaction block yet",
+            )
+        };
+        let snap = crate::catalog::ViewWriteSnapshot::over(write_txn);
+        let schema_of = |name: &str| -> Result<TableSchema, SqlSurfaceError> {
+            snap.table_schema(name)
+                .map_err(crate::catalog::table_lookup_error)
+        };
+        let target_name = stmt.target.table();
+        if !matches!(resolve_from(&snap, target_name)?, Resolved::Table) {
+            return Err(unsupported());
+        }
+        let source_name = match &stmt.source {
+            MergeSource::Table(rel) => rel.table(),
+            MergeSource::Subquery { .. } => return Err(unsupported()),
+        };
+        if !matches!(resolve_from(&snap, source_name)?, Resolved::Table) {
+            return Err(unsupported());
+        }
+        let target_schema = schema_of(target_name)?;
+        let source_schema = schema_of(source_name)?;
+        let bound = bind_merge(
+            stmt,
+            &MergeBindInput {
+                target_schema: &target_schema,
+                target_view: None,
+                source_schema: &source_schema,
+                source_visible: None,
+                dummy_flags: &[],
+            },
+            udfs,
+        )?;
+        Ok((
+            bound,
+            MergeBindSchemas {
+                target_schema,
+                source_schema,
+                source_view: None,
+                target_view: None,
+            },
+        ))
+    }
+
     /// `MERGE`（`WHEN MATCHED`・`NOT MATCHED BY SOURCE`・`NOT MATCHED [BY TARGET]`）を共有 write txn 上で実行する（autocommit は暗黙 Tx 経由で同じ腕に入る）。
     /// 手順は先頭の `//!` を参照。失敗時は呼び出し元が明示 Tx を `Failed` へ遷移させる（他の失敗文と同じ契約）。
     /// 書いた表（対象表・トリガが書いた表）へ `mark_written` する（漏れると COMMIT が write txn を破棄し、
@@ -390,7 +459,14 @@ impl EngineCore {
         stmt: &ValidatedMerge,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         // 1. 束縛。writer 取得前は `BEGIN` 時点のスナップショットで束縛し、Describe と読み取り源をそろえる。
-        let (bound, schemas) = {
+        // Issue #3736: DDL を積んだ Tx は writer を保持済みなので、共有 write txn から束縛する（同じ Tx で作った表・
+        // 足した列を見る。実表どうしの形だけ）。借用はブロック内で閉じ、後段の `ensure_writer`（`&mut`）の前に解放する。
+        let (bound, schemas) = if txn.has_ddl() {
+            let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+            Self::bind_merge_stmt_in_writer(write_txn, stmt, session.udfs())?
+        } else {
             let snap = Self::describe_snapshot(txn)?;
             self.bind_merge_stmt_with_schemas(session, stmt, session.udfs(), &[], snap)?
         };
