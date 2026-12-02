@@ -7,8 +7,6 @@
 //!   self（`kernel::dot`）・usearch（`MetricKind::IP`）へ同じ正規化済み入力を渡す（内積最大化と
 //!   コサイン類似度最大化が一致し、数値を単純比較できる）。ゼロベクトルは fail-closed で中断する。
 //! - 実行経路: `make bench-hnsw-compare` からの手動専用で、`GITHUB_ACTIONS` 下は拒否する。
-//!   `[[bench]] hnsw_compare_bench` は `required-features = ["contrast-bench"]`（C++ FFI を含む
-//! - 実行経路: `make bench-hnsw-compare` からの手動専用で、`GITHUB_ACTIONS` 下は拒否する。
 //!   `[[bench]]` は `required-features = ["contrast-bench"]`（C++ FFI を含む対照エンジン依存を
 //!   他ベンチの failure domain から分離する）。
 //!   usearch 側は `Index::new` → `reserve_capacity_and_threads` → 並列 `add` までを含める
