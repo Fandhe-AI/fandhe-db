@@ -84,11 +84,10 @@ fn insert_row(
     qty: Option<i32>,
     op: &str,
 ) {
-    // 明示 `NULL` リテラルは INSERT VALUES の文法として受理されないため
-    // （`bind_set_assignments`〔UPDATE SET〕専用。Issue #889 レビュー指摘・
-    // PR #1014）、`None` の列は列リストごと省略する（`datetime_column.rs`
-    // の `insert_sql_without_day_at` と同じ方式。未指定の nullable 列は
-    // 既定で NULL になる）。
+    // 明示 `NULL` リテラルは INSERT VALUES の文法として受理されない
+    // （`bind_set_assignments`〔UPDATE SET〕専用）ため、`None` の列は列リストごと
+    // 省略する（`datetime_column.rs` の `insert_sql_without_day_at` と同じ方式。
+    // 未指定の nullable 列は既定で NULL になる）。
     let mut columns = vec!["id", "embedding", "lang"];
     let mut values = vec![
         id.to_string(),
@@ -626,8 +625,7 @@ fn rls_isolates_typed_compare_predicate_results_across_tenants() {
 // タグ）を経由した述語つき UPDATE/DELETE でも、既存の Equality 経由の
 // 台帳照合（TASK-101・RECOVER-10 の重複拒否契約を包含する RECOVER-11）と
 // 同じく「同一内容の再送は 23505」「内容不一致は 22023」に収束することを
-// 固定する（Issue #891 レビュー指摘。`sql_predicate_dml_exec.rs` の
-// Equality 版テストと同じ流儀）。
+// 固定する（`sql_predicate_dml_exec.rs` の Equality 版テストと同じ流儀）。
 
 #[test]
 fn predicate_update_typed_compare_resend_same_content_is_duplicate() {

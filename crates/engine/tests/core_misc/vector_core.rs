@@ -2,7 +2,7 @@
 //! 対象ビヘイビア: CORE-1（プロトコル非依存のコア API）・CORE-2（テナント境界の
 //! 単一照合パス）・CORE-13（実行バックエンド provider 注入）。境界系（次元・k 検証）も含む。
 //!
-//! シード手法（codex P0-2・Issue #137 対応）: `EngineCore` はテナント境界を迂回する
+//! シード手法: `EngineCore` はテナント境界を迂回する
 //! 生ハンドルへの経路（旧 `storage()` アクセサ・`test-support` feature）を公開しない
 //! （`crates/engine/src/core.rs` のドキュメント参照）。そのため本ファイルのテストは、
 //! `engine::storage::Storage::open` で直接開いた `Storage` にテーブル作成・行投入を
@@ -153,7 +153,7 @@ fn core1_two_protocol_adapters_agree_via_object_safe_trait() {
 /// 検索完了後に再度開いた `Storage` から直接行を読み直してテナントを再計算する
 /// （CORE-2）。`redb` はプロセス内で同一ファイルへの多重 `Database` を許容しないため、
 /// 呼び出し元は本関数を呼ぶ前に検証対象の `EngineCore`（`Storage` を内部所有する）を
-/// drop 済みにしておくこと（codex P0-2・Issue #137 対応: `EngineCore` から生 `Storage`
+/// drop 済みにしておくこと（`EngineCore` から生 `Storage`
 /// を取り出す経路は公開しないため、独立検証はパスを再オープンする形にする）。
 fn assert_no_cross_tenant_leak(
     path: &Path,
@@ -277,7 +277,7 @@ fn core2_get_row_does_not_distinguish_invisible_from_missing() {
     assert!(matches!(missing_row, Err(CoreError::NotFound)));
 }
 
-// レビュー指摘対応（Medium・Issue #32）: `get_row` はテーブル不存在・行不存在のみを
+// `get_row` はテーブル不存在・行不存在のみを
 // `CoreError::NotFound` に丸め込み、それ以外（デコード不正等のデータ破損）は
 // `CoreError::Catalog` としてそのまま伝播しなければならない。`Storage`/`EngineCore` の
 // 公開 API では意図的な破損データを作れないため、`tests/persistence.rs` と同じ手法で
@@ -352,7 +352,7 @@ impl SearchProvider for CapturingProvider {
     }
 }
 
-// レビュー指摘対応（codex P0-1・Issue #137）: `EngineCore::search` が provider へ
+// `EngineCore::search` が provider へ
 // 渡す `SearchInput` に、他テナントの不可視行の id・ベクトルが一切含まれないこと
 // （＝可視行だけへ絞り込んだ縮約ビューであること）を、provider 側の観測で検証する。
 // dim=2・tenant-a の可視行が 1 件のみのデータセットに対し、`ids` が他テナント
@@ -420,7 +420,7 @@ fn search_projects_input_to_visible_rows_only_before_calling_provider() {
     );
 }
 
-/// negative test 用のダミー provider（codex P0/P1・Issue #137）: モードごとに Top-k
+/// negative test 用のダミー provider: モードごとに Top-k
 /// 契約（可視集合所属・件数 <= k・id 一意性・スコア有限性・スコア降順＋同点 id 昇順）へ
 /// 個別に違反する `SearchHit` 列を返す。`EngineCore::search` のコア側検証が各違反を
 /// 個別に検出して拒否できることを確認する。
@@ -552,7 +552,7 @@ fn provider_returning_a_hit_absent_from_the_dataset_is_rejected() {
     );
 }
 
-// レビュー指摘対応（codex P1・Issue #137）: provider が要求件数 k を超える hit を返した
+// provider が要求件数 k を超える hit を返した
 // 場合、他の契約（id・スコア・順序）が正しくても拒否されること。
 #[test]
 fn provider_returning_more_hits_than_k_is_rejected() {
@@ -575,7 +575,7 @@ fn provider_returning_more_hits_than_k_is_rejected() {
     );
 }
 
-// レビュー指摘対応（codex P1・Issue #137）: provider が同一 id を複数件返した場合、
+// provider が同一 id を複数件返した場合、
 // 拒否されること（id の一意性契約）。
 #[test]
 fn provider_returning_a_duplicate_id_is_rejected() {
@@ -598,7 +598,7 @@ fn provider_returning_a_duplicate_id_is_rejected() {
     );
 }
 
-// レビュー指摘対応（codex P1・Issue #137）: provider が非有限（NaN）スコアを返した
+// provider が非有限（NaN）スコアを返した
 // 場合、拒否されること（スコア有限性契約）。
 #[test]
 fn provider_returning_a_non_finite_score_is_rejected() {
@@ -621,7 +621,7 @@ fn provider_returning_a_non_finite_score_is_rejected() {
     );
 }
 
-// レビュー指摘対応（codex P1・Issue #137）: provider がスコア降順・同点 id 昇順の
+// provider がスコア降順・同点 id 昇順の
 // 契約に違反する順序で返した場合、拒否されること。
 #[test]
 fn provider_returning_hits_out_of_score_order_is_rejected() {
@@ -782,7 +782,7 @@ fn boundary_k_zero_and_k_over_limit_are_rejected() {
     ));
 }
 
-// レビュー指摘対応（Medium 1・Issue #32）: query の次元不一致は
+// query の次元不一致は
 // `VectorArena::build`（対象テーブル全行のデコード・確保）へ進む前に、カタログ照会
 // だけで早期拒否されなければならない。これを直接計測せずに検証するため、対象テーブルへ
 // `redb` を直接操作してデコード不能な破損行を仕込んでおく。もし早期拒否が働かず
@@ -838,8 +838,8 @@ fn dim_mismatch_is_rejected_before_scanning_table_rows() {
     );
 }
 
-// レビュー指摘対応（Cursor Bugbot Medium・Issue #32 #137）: 正しい次元だが非有限
-// （NaN・Inf）の要素を含む query も、`dim_mismatch_is_rejected_before_scanning_table_rows`
+// 正しい次元だが非有限（NaN・Inf）の要素を含む query も、
+// `dim_mismatch_is_rejected_before_scanning_table_rows`
 // と同じ手法（破損行を仕込んだテーブル）で `VectorArena::build` へ進む前に早期拒否
 // されなければならない。早期拒否が働かず全行走査してしまえば、この破損行のデコードで
 // 別種のエラー（`CoreError::Arena`）になるはずで、期待どおり
@@ -887,7 +887,7 @@ fn non_finite_query_is_rejected_before_scanning_table_rows() {
     );
 }
 
-// レビュー指摘対応（Medium 2・Issue #32）: `search`・`get_row` はいずれもテーブル不存在を
+// `search`・`get_row` はいずれもテーブル不存在を
 // `CoreError::NotFound` へ丸め込み、他テナントの存在情報を漏らさない契約で統一する
 // （security.md「アクセス制御の不備」）。
 #[test]
@@ -907,7 +907,7 @@ fn search_and_get_row_agree_on_not_found_for_missing_table() {
     assert!(matches!(get_row_err, CoreError::NotFound));
 }
 
-// レビュー指摘対応（Low・Issue #32）。`ctx` が `Public` のみ許可（既定コンストラクタ）の
+// `ctx` が `Public` のみ許可（既定コンストラクタ）の
 // 場合、同一テナントの `Visibility::Private` 行は `search` 結果から除外されること
 // （CORE-2: 可視性ラベル評価が正しく `search` 経路を通っていることの統合テスト）。
 #[test]
