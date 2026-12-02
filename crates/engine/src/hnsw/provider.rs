@@ -1,52 +1,37 @@
-//! HNSW を `kernel.rs::SearchProvider` として結線するアダプタ（Issue #407・
-//! `search_engine.rs::SearchEngineKind::Hnsw` の構築先。ADR
-//! `docs/design/ann-index-adoption.md` B 案の Phase 3 分解タスク #404〜#413 のうち、
-//! 「エンジン選択の opt-in 経路」を担う）。
+//! HNSW を `kernel.rs::SearchProvider` として結線するアダプタ
+//! （`search_engine.rs::SearchEngineKind::Hnsw` の構築先。ADR `docs/design/ann-index-adoption.md`
+//! B 案の「エンジン選択の opt-in 経路」を担う）。
 //!
-//! # 本タスク時点の契約: 全件 brute-force フォールバック
+//! # 契約: 全件 brute-force フォールバック
 //!
-//! [`HnswSearchProvider`] は本 Issue 時点では `hnsw.rs::HnswIndex` を構築・保持
-//! **しない**。`SearchProvider::search` は常に
-//! [`crate::parallel_search::ParallelSearchProvider`] へ委譲する。
+//! [`HnswSearchProvider`] は `hnsw.rs::HnswIndex` を構築・保持**しない**。
+//! `SearchProvider::search` は常に [`crate::parallel_search::ParallelSearchProvider`] へ委譲する。
 //!
-//! 理由: `kernel.rs::SearchInput` は「呼び出しごとに集合が変わりうる可視行の縮約
-//! ビュー」（RLS フィルタ・テーブル更新のたびに変わる）であり、`HnswIndex` は
-//! 構築時点のスナップショットしか探索できない。索引済み集合と `SearchInput` の
-//! 差分を安全に判定するには世代整合キャッシュが要る（`sql::sparse_cache::
-//! SparseIndexCache`〔Issue #357〕・`sql::arena_cache::SqlArenaCache`〔Issue #363〕と
-//! 同型の設計）。差分判定なしに索引だけを探索すると、索引構築後に追加された行・
-//! 不可視化された行を検索結果へ混入・欠落させる（テナント境界・RLS 可視性契約を
-//! 壊す）ため、[`SearchProvider`] の実装としての本 provider・[`SearchInput`] を
-//! 直接受ける経路は安全側に倒して「索引済み集合は常に空」＝全件フォールバックの
-//! ままにする。
+//! 理由: `kernel.rs::SearchInput` は呼び出しごとに集合が変わりうる可視行の縮約ビュー
+//! （RLS フィルタ・テーブル更新で変わる）で、`HnswIndex` は構築時点のスナップショットしか
+//! 探索できない。差分判定なしに索引だけを探索すると、追加行・不可視化された行が結果へ混入・
+//! 欠落し、テナント境界・RLS 可視性契約を壊す。そのため [`SearchInput`] を直接受ける本経路は
+//! 「索引済み集合は常に空」＝全件フォールバックのままにする。
 //!
-//! # #408 が接続した索引経路の seam
+//! # 索引経路の seam
 //!
-//! 世代整合キャッシュ・索引探索・Top-k マージは Issue #408 で接続済みだが、
-//! **本 provider（`SearchProvider::search`）の外側**として接続する（下記参照）。
-//! `SearchProvider` trait 自体・本 provider の `search` 実装は無変更のまま：
+//! 索引経路は本 provider の**外側**にあり、`SearchProvider` trait と本 provider の `search` は
+//! 変えない。
 //!
-//! 1. 世代整合キャッシュは `sql::hnsw_cache::HnswIndexCache`（`(table, ctx)` ×
-//!    テーブル単位世代キー）として本 provider の外側（`sql::exec::
-//!    execute_statement_with_cache` から `core.rs::EngineCore::hnsw_state` 経由）に
-//!    実装した。SQL 表層のフィルタなし `Ranking::Distance` クエリに限る適用条件。
-//! 2. 索引側の探索は [`HnswIndex::search`](crate::hnsw::HnswIndex::search) を
-//!    `HnswIndex::search(query, k, self.effective_ef(k), scratch)` の形で呼び、
+//! 1. 世代整合キャッシュは `sql::hnsw_cache::HnswIndexCache`（`(table, ctx)` × テーブル単位
+//!    世代キー。`core.rs::EngineCore::hnsw_state` 経由）。適用はフィルタなし
+//!    `Ranking::Distance` クエリに限る。
+//! 2. 索引探索は `HnswIndex::search(query, k, self.effective_ef(k), scratch)`。
 //!    [`HnswSearchScratch`](crate::hnsw::HnswSearchScratch) は呼び出しスレッドごとに
-//!    `thread_local!` で所有する（`hnsw.rs` モジュールドキュメント「ベクトルの
-//!    所有方針」・`docs/design/hnsw-search.md` の申し送りどおり）。untrusted な
-//!    `k` の上限保証は [`HnswSearchProvider::effective_ef`] ではなく
-//!    `HnswIndex::search` 自身の `k > MAX_EF` fail-closed 検証が担う
-//!    （[`HnswSearchProvider::effective_ef`] のドキュメンテーションコメント参照。
-//!    codex-review P2 指摘・Issue #407 追記）。
-//! 3. 索引側 hit と brute-force 側（未索引分）hit の Top-k マージは、
-//!    `kernel.rs::TopKSelector` と同じ順序規約（スコア `total_cmp` 降順・同点 id
-//!    昇順）を保った `sort_by`（安定ソート）で行う（`sort_unstable` 系は
-//!    `scripts/check_sort_determinism.sh` が禁止する）。
+//!    `thread_local!` で所有する。untrusted な `k` の上限保証は
+//!    [`HnswSearchProvider::effective_ef`] ではなく `HnswIndex::search` 自身の
+//!    `k > MAX_EF` fail-closed 検証が担う。
+//! 3. 索引側 hit と未索引分の brute-force hit の Top-k マージは、`kernel.rs::TopKSelector` と
+//!    同じ順序規約（スコア `total_cmp` 降順・同点 id 昇順）の安定 `sort_by` で行う
+//!    （`sort_unstable` 系は `scripts/check_sort_determinism.sh` が禁止）。
 //!
-//! Rust API（`VectorCore::search`）・フィルタ付きクエリ・hybrid クエリは
-//! `sql::hnsw_cache` を経由せず、本 provider の全件フォールバックのまま
-//! （詳細・段階化の理由は `docs/design/hnsw-generation-cache.md` 参照）。
+//! Rust API（`VectorCore::search`）・フィルタ付き・hybrid クエリは `sql::hnsw_cache` を経由せず
+//! 全件フォールバックのまま（`docs/design/hnsw-generation-cache.md` 参照）。
 
 use crate::hnsw::{HnswParams, ResidentPrecision, ValidatedHnswParams, MAX_EF};
 use crate::kernel::{CandidateHit, KernelError, SearchInput, SearchProvider, SubsetSearchInput};
@@ -103,10 +88,8 @@ pub struct HnswSessionSearch {
 /// [`Self::new`] は [`ValidatedHnswParams`] のみを受け取る。`ValidatedHnswParams` は
 /// private フィールドで [`ValidatedHnswParams::new`]（[`HnswParams::validate`] を必ず
 /// 経由する）以外の経路では構築できないため、不正値を保持した provider は型として
-/// 存在しえない（codex-review P1 指摘・Issue #407・PR #433 追記。実行時エラー分類の
-/// 流用・偽装ではなく型システムで到達不能にする設計）。`crate::hnsw` が公開モジュール
-/// （`lib.rs::pub mod hnsw`）で本構造体へ直接到達できても、検証済み値なしには
-/// 構築できない点は変わらない。
+/// 存在しえない。`crate::hnsw` が公開モジュールで本構造体へ直接到達できても、
+/// 検証済み値なしには構築できない。
 #[derive(Debug, Clone, Copy)]
 pub struct HnswSearchProvider {
     params: ValidatedHnswParams,
@@ -232,24 +215,15 @@ impl HnswSearchProvider {
     /// `k` 件の Top-k を得るために `HnswIndex::search` の `ef` 引数へ渡す値を返す
     /// （`self.params.ef_search.max(k).min(MAX_EF)`）。
     ///
-    /// **戻り値は `k` に依存する**（例: 構築時 `ef_search=32` で `k=64` を渡すと
-    /// `64` を返す。codex-review P2 指摘・Issue #407 追記で「戻り値は `k` に
-    /// 一切影響されない」という誤記載を訂正した）。ただし本メソッドが行うのは
-    /// 「`k` との `max` を取ったうえで [`MAX_EF`] へクランプする」ことだけで、
-    /// **引数 `k` 自体を書き換えて `HnswIndex::search` へ渡すわけではない**
-    /// （`k` はそのまま呼び出し元から `HnswIndex::search` の `k` 引数へ渡る）。
-    /// `HnswIndex::search` 自身も内部で同じ `ef.max(k)` を計算するため
-    /// （`hnsw.rs::HnswIndex::search` の実装）、本メソッドの戻り値をそのまま
-    /// `ef` として渡しても渡さなくても実効 `ef` は同じ値に揃う。本メソッドの
-    /// 主な役割は `ef_search`（構築時パラメータ、またはセッションの `hnsw.ef_search`
-    /// 上書き。後者は利用者が指定するが SQL 構文段で 1..=1000 を検証済み）を
-    /// [`MAX_EF`] 内へ収めることにある。`.min(MAX_EF)` が最後の上限。
+    /// 戻り値は `k` に依存する（例: 構築時 `ef_search=32` で `k=64` なら `64`）。`k` 自体は
+    /// 書き換えず、呼び出し元がそのまま `HnswIndex::search` の `k` へ渡す。`HnswIndex::search`
+    /// も内部で `ef.max(k)` を計算するため、本メソッドの値を渡しても実効 `ef` は同じになる。
+    /// 主な役割は `ef_search`（構築時パラメータ、またはセッションの `hnsw.ef_search` 上書き。
+    /// 後者は SQL 構文段で 1..=1000 を検証済み）を [`MAX_EF`] 内へ収めること。
     ///
-    /// untrusted な `k`（wire 経由で到達しうる `SearchInput::k`）に対する実際の
-    /// 上限保証は本メソッドではなく、`HnswIndex::search` 自身の検証が担う
-    /// （`ef.max(k)` を計算する**前**に `k > MAX_EF` を fail-closed で
-    /// `Err(HnswError::InvalidParams)` として拒否する。#408 がこのメソッドを
-    /// 呼ぶ契約。モジュールドキュメント「seam」節 2. 参照）。
+    /// untrusted な `k`（wire 経由の `SearchInput::k`）の上限保証は本メソッドではなく
+    /// `HnswIndex::search` が担う（`ef.max(k)` の**前**に `k > MAX_EF` を
+    /// `Err(HnswError::InvalidParams)` で拒否する）。
     pub fn effective_ef(&self, k: usize) -> usize {
         self.session_ef_search
             .unwrap_or(self.params.ef_search)

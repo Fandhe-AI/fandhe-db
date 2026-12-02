@@ -1,109 +1,46 @@
-//! CPU 命令セットの実行時検出（TASK-156・対象ビヘイビア: CORE-14）。
+//! CPU 命令セットの実行時検出（TASK-156・CORE-14）。
 //!
-//! `dispatch.rs`（TASK-155・CORE-11, CORE-12）の決定表は、それまで
-//! `detect_current_isa()`（コンパイル時 `cfg(target_arch)` のみに基づく保守的な
-//! 下限検出。x86_64 は常に `Scalar`）を ISA 入力にしていた。本モジュールは
-//! `std::arch::is_x86_feature_detected!` / `is_aarch64_feature_detected!` による
-//! 実際の CPUID/HWCAP 照会へ置き換え、その検出結果を「SIMD カーネルを呼んでよい
-//! 証明」として型（sealed トークン）に閉じ込める。
+//! `is_x86_feature_detected!` / `is_aarch64_feature_detected!` による CPUID/HWCAP の照会結果を、
+//! 「SIMD カーネルを呼んでよい証明」として sealed トークンに閉じ込める。
+//! `dispatch.rs::detect_current_isa()` と `kernel.rs::dot` は [`current`] へ委譲する。
 //!
 //! # sealed トークンと `unsafe` の最小化
 //!
-//! [`NeonToken`]／[`Avx2FmaToken`]／[`Avx512Token`] はフィールド private・
-//! `pub(crate)` の `try_new` からしか値を作れない（crate 外は当然、crate 内の
-//! 他モジュールも「対応 feature を実行時確認した」という証明なしに値を持てない）。
-//! [`SimdKernel::dot`] 内で SIMD カーネルを呼ぶ 3 箇所（NEON・AVX2+FMA・AVX-512）
-//! だけが `unsafe` ブロックであり、トークンの所持そのものが SAFETY 根拠になる
+//! [`NeonToken`]／[`Avx2FmaToken`]／[`Avx512Token`] はフィールド private・`pub(crate)` の
+//! `try_new` からしか作れず、対応 feature の実行時確認なしには crate 内でも持てない。
+//! SIMD カーネルを呼ぶ `unsafe` ブロックはトークン所持が SAFETY 根拠
 //! （各所の `// SAFETY:` 参照）。NEON は aarch64 の baseline feature
-//! （アーキテクチャ仕様上必ず対応）だが、`#[target_feature(enable = "neon")]` fn の
-//! 呼び出しはコンパイラの安全性検査上 `unsafe` を要求するため（`make check-cross`
-//! でのクロスコンパイル確認時に判明）、他 2 ISA と同じ `unsafe` 呼び出し形にして
-//! いる。
+//! だが、`#[target_feature(enable = "neon")]` fn の呼び出しはコンパイラが `unsafe` を要求するため、
+//! 他 ISA と同じ呼び出し形にしている。
+//! サブモジュール（[`x86_block4`]・[`neon_block4`]）のカーネル本体は safe fn で、`unsafe` 呼び出しは
+//! 本モジュールのディスパッチ箇所だけに置く（ADR `docs/design/simd-intrinsics-adoption.md` 決定 1。
+//! 個数・配置は `tests/isa.rs` が検査する）。
 //!
 //! # CORE-12 との整合: 上書き機構の不存在
 //!
-//! `dispatch.rs` モジュールドキュメントの「CORE-12」節と同じ方針で、環境変数・
-//! 設定ファイル・feature flag による検出結果の上書き機構は一切設けない
-//! （`tests/isa.rs::isa_source_has_no_external_override_entry_points` が
-//! ソース走査で不在を検査する）。未検証の ISA 指定で `unsafe` カーネルを強制
-//! 起動させる攻撃面を、機構の不存在によって構造的に排除する。
+//! 環境変数・設定ファイル・feature flag による検出結果の上書き機構は設けない
+//! （`tests/isa.rs::isa_source_has_no_external_override_entry_points` がソース走査で検査）。
+//! 未検証の ISA 指定で `unsafe` カーネルを強制起動させる攻撃面を、機構の不存在で排除する。
 //!
-//! # dim 閾値ディスパッチ（Issue #365 の条件付き再訪・Issue #517/#518）
+//! # dim 閾値ディスパッチ
 //!
-//! [`dot_lanes`] の複数アキュムレータ化（ACC=4）は Issue #365
-//! （`docs/design/dot-kernel-multi-accumulator.md`）の実測で、cache 常駐の
-//! dim100/128 は悪化する一方 dim768/1536 は改善することが分かっている。本モジュールは
-//! その知見を踏まえ、[`DOT_MULTI_ACC_MIN_DIM`]（=768）以上の入力長でのみ
-//! [`dot_lanes_multi_acc`] へ分岐し、それ未満は既存 [`dot_lanes`] を**ビット同一の
-//! まま**通す（`dot_neon`／`dot_avx2_fma`／`dot_avx512` の各 `#[target_feature]` fn
-//! 内で分岐する。分岐そのものは新規 `unsafe` を要さない純粋な長さ判定）。
-//! dim<768 の経路・[`dot_lanes`] 本体は本変更で一切変更しない。dim>=768 は演算順が
-//! 変わるため丸め誤差が変化しうるが、`kernel::dot` を共有する全 provider
-//! （`CpuScalarProvider`・`ParallelSearchProvider`・バッチ経路・RLS 事前フィルタ）は
-//! 同一 ISA・同一 dim で同一の分岐結果・同一の演算順を共有するため、provider 間の
-//! Top-k 整合という既存設計意図は保たれる。[`SimdKernel::dot_block4`]
-//! （`ParallelSearchProvider`・`parallel_search.rs::search_range` が呼ぶ行ブロック
-//! カーネル）の intrinsics 本体は `dot_lanes_multi_acc` へ対応させていないため、
-//! [`SimdKernel::dot_block4_impl`] は dim>=[`DOT_MULTI_ACC_MIN_DIM`] を
-//! 「4 行の長さが不揃いなときの縮退経路」（1 行版 `dot_impl` を 4 回呼ぶ）へ
-//! 意図的に合流させ、`dot_block4` 経由の呼び出しにも多アキュムレータ化の効果を
-//! 波及させつつ 1 行版とのビット同一契約を維持する（新規 intrinsics カーネルは
-//! 追加しない）。tail 処理方式の切り替え
-//! （`PADDED_TAIL`。Issue #528）は [`dot_lanes_multi_acc`] にも貫通させ、
-//! [`reduce_lanes`] を経由することで dim>=768 でも [`SimdKernel::dot_with_scalar_tail`]／
-//! [`SimdKernel::dot_with_padded_tail`] の契約を dim<768 と同一の形で維持する
-//! （手書きの逐次和で tail を再実装しない）。実測に基づく閾値の確定・チップ別実測は
-//! 別 Issue（#519）の担当（`docs/design/dot-kernel-multi-accumulator.md`
-//! 「Issue #518 追記」節参照）。
+//! [`DOT_MULTI_ACC_MIN_DIM`]（=768）以上の入力長でのみ [`dot_lanes_multi_acc`]（複数アキュムレータ。
+//! 実測は `docs/design/dot-kernel-multi-accumulator.md`）へ分岐し、未満は [`dot_lanes`] を
+//! ビット同一のまま通す（分岐は各 `#[target_feature]` fn 内の純粋な長さ判定で、新規 `unsafe` を要さない）。
+//! dim>=768 は演算順が変わるが、`kernel::dot` を共有する全 provider は同一 ISA・同一 dim で同一の
+//! 分岐結果・演算順を共有するため、provider 間の Top-k 整合は保たれる。
+//! [`SimdKernel::dot_block4_impl`] は dim>=768 を「4 行の長さが不揃いなときの縮退経路」
+//! （1 行版 `dot_impl` を 4 回）へ合流させ、1 行版とのビット同一契約を保つ。
 //!
-//! # 呼び出し文脈
+//! # tail 方式・行ブロック・L2
 //!
-//! - `dispatch.rs::detect_current_isa()` は本モジュールの [`current`] へ委譲する
-//!   （決定表の `SimdWidth` と実際に実行されるカーネルが同一の検出結果から
-//!   導かれる構造にする）。
-//! - `kernel.rs::dot`（`pub(crate)`。`CpuScalarProvider`・`parallel_search.rs`・
-//!   `batch_search.rs`・`rls.rs` が共有する唯一の内積実装）は本モジュールの
-//!   [`current`]`().dot(..)` へ委譲する。
-//!
-//! # tail 処理方式の切り替え（TASK-156・CORE-14。Issue #528）
-//!
-//! [`dot_lanes`] の端数（`as_chunks` で割り切れない末尾要素）は、現行のスカラー
-//! 逐次和（`dot_with_scalar_tail` 相当）と、零埋め固定長バッファへ詰めてから
-//! レーン数ぶんの積和を取る「分岐なし tail」（`dot_with_padded_tail` 相当）の
-//! 2 方式を `const PADDED_TAIL: bool` ジェネリックで切り替えられる構造にしている。
-//! [`SimdKernel::dot`]（既定経路）は `DEFAULT_PADDED_TAIL`（現状 `false`）に固定して
-//! おり、production の挙動は本 Issue で変更しない。両方式は
-//! [`SimdKernel::dot_with_scalar_tail`]／[`SimdKernel::dot_with_padded_tail`] として
-//! テスト・ベンチ向けに公開する（`hybrid::sparse_refetch_observed` と同じ、生産経路と
-//! 検証経路が同一実装を共有するための hook という位置付け）。採否・既定切替の判断は
-//! Issue #529 が担う（詳細・機械検証・不採用形は
-//! `docs/design/dot-kernel-branchless-tail.md` 参照。spec 本文は転記しない）。
-//! `unsafe` ブロックの個数（3 個）は本変更でも増減しない
-//! （`tests/isa.rs::unsafe_is_confined_to_isa_module_with_safety_comments`）。
-//!
-//! # 行ブロック（4 行）カーネル（TASK-156・CORE-14。Issue #510）
-//!
-//! [`SimdKernel::dot_block4`] は 4 行 × 1 クエリの内積を、行間でクエリの
-//! ロードを 1 回に共有しつつ 1 行版 `dot` とビット同一に計算する（呼び出し元は
-//! `parallel_search.rs::search_range`）。x86_64（AVX2+FMA・AVX-512F）の
-//! intrinsics カーネル本体は新設サブモジュール [`x86_block4`] へ分離し、
-//! `unsafe` は本モジュールのトークンディスパッチ箇所（2 箇所）のみに限定する
-//! （ADR `docs/design/simd-intrinsics-adoption.md` 決定 1）。これにより
-//! `unsafe` ブロックの総数は 3 → 5 になる（詳細・生成コード検査で判明した
-//! 問題と対処は `docs/design/dot-kernel-row-block.md` 参照。spec 本文は
-//! 転記しない）。aarch64（NEON）版は新設サブモジュール [`neon_block4`] へ同じ方針
-//! （intrinsics カーネル本体は `unsafe` を持たない safe fn）で分離し、
-//! `dot_block4_impl` の Neon 分岐（1 箇所）から `unsafe` 呼び出しする
-//! （Issue #511・TASK-156・CORE-14）。x86_64 の 2 箇所と合わせて、行ブロック
-//! カーネルのディスパッチによる `unsafe` は計 3 箇所になる。
-//!
-//! # L2 二乗距離カーネル（Issue #1983・SQL-33）
-//!
-//! [`SimdKernel::l2_sq`]／[`SimdKernel::l2_sq_block4`] の aarch64 NEON 本体は
-//! [`neon_block4`] に置き、ディスパッチの `unsafe` を Neon 分岐に各 1 箇所（計 2 箇所）
-//! 加える。x86_64（Issue #1982）は AVX2+FMA・AVX-512F 本体を [`x86_block4`] に置き、
-//! 両 ISA × 2 関数の計 4 箇所に `unsafe` ディスパッチを加える。`unsafe` ブロックの
-//! 総数は x86_64 で 23 → 27 になる（`tests/isa.rs` が検査）。
+//! - tail: [`dot_lanes`] の端数処理は `const PADDED_TAIL: bool` でスカラー逐次和と零埋め固定長の
+//!   分岐なし方式を切り替える。[`SimdKernel::dot`] は `DEFAULT_PADDED_TAIL`（現状 `false`）固定で、
+//!   両方式はテスト・ベンチ向けに [`SimdKernel::dot_with_scalar_tail`]／
+//!   [`SimdKernel::dot_with_padded_tail`] として公開する（`docs/design/dot-kernel-branchless-tail.md`）。
+//! - 行ブロック・L2: [`SimdKernel::dot_block4`]（4 行 × 1 クエリ。1 行版 `dot` とビット同一。
+//!   `docs/design/dot-kernel-row-block.md`）と [`SimdKernel::l2_sq`]／[`SimdKernel::l2_sq_block4`] の本体は
+//!   [`x86_block4`]（AVX2+FMA・AVX-512F）と [`neon_block4`]（NEON）に置く。
 
 use std::sync::OnceLock;
 
@@ -1265,34 +1202,25 @@ fn dot_f16_neon_fp16(a_bits: &[u16], b: &[f32]) -> f32 {
     lane_sum + rem_sum
 }
 
-/// dim 閾値ディスパッチ（Issue #517/#518）で選ばれる、複数アキュムレータ
-/// （`DOT_ACCUMULATORS` 本）版の内積本体。[`dot_lanes`] と同じ「ISA 別カーネルの
-/// 共通本体」だが、`WIDE`（`= LANES * DOT_ACCUMULATORS`）個ずつの平坦アキュムレータを
-/// 独立に回すことで FMA レイテンシを隠蔽する（`docs/design/
-/// dot-kernel-multi-accumulator.md`「設計: 2 段構造」節の採用形をそのまま実装）。
-/// `generic_const_exprs` が unstable のため `WIDE` は呼び出し側
-/// （`dot_neon`／`dot_avx2_fma`／`dot_avx512`）が計算して渡し、ここでは inline const
-/// で整合のみを固定する。
+/// dim 閾値ディスパッチで選ばれる、複数アキュムレータ（`DOT_ACCUMULATORS` 本）版の内積本体。
+/// [`dot_lanes`] と同じ ISA 別カーネルの共通本体で、`WIDE`（`= LANES * DOT_ACCUMULATORS`）個ずつの
+/// アキュムレータを独立に回して FMA レイテンシを隠蔽する
+/// （`docs/design/dot-kernel-multi-accumulator.md`「設計: 2 段構造」節）。
+/// `generic_const_exprs` が unstable のため `WIDE` は呼び出し側（`dot_neon`／`dot_avx2_fma`／
+/// `dot_avx512`）が計算して渡し、ここでは inline const で整合のみを固定する。
 ///
-/// `#[inline(always)]` にする（`dot_lanes` の `#[inline]` とは意図的に強度を変える）
-/// 理由: `#[target_feature]` を付けた呼び出し元 fn の内側で確実にインライン化
-/// させないと、この関数が out-of-line なシンボルとしてコンパイルされ
-/// `#[target_feature]` の恩恵（AVX2+FMA・AVX-512 命令の生成）を失う。
-///
-/// 縮約は `dot_lanes` と同じ「固定順・逐次和」（`wide` の和 → `narrow` の和 →
-/// 端数和、の順で加算する。段階的な畳み込みは使わない）。`wide` は
-/// `[[f32; LANES]; DOT_ACCUMULATORS]` で持ち、`WIDE` チャンクを `LANES` 単位へ
-/// `as_chunks` で分けてアキュムレータごとに FMA する（要素ごとの演算順は平坦配列版と
-/// 同一）。平坦 `[f32; WIDE]` だと rustc 1.99 の LLVM が 1 要素ずれた SLP を選び
-/// ループ毎にレーン挿入が出るため、ベクトル境界を型で固定している。末尾の逐次和の前に
-/// `black_box` を挟むのも同じ理由（逐次スカラー和がアキュムレータをスカラー化・
-/// 再ベクトル化する誘因になるのを断ち、ループ内は `fmla v.4s` のみにする。
-/// ループ脱出時に 1 回だけ作用し、値は変えない）。
-/// 添字アクセス（`[]` による単一要素アクセス）は使わず `zip`／イテレータのみで書く
-/// （.claude/rules/coding-rust.md）。`narrow` の縮約と端数（`a_rem`／`b_rem`）の
-/// 処理は [`dot_lanes`] と同じ [`reduce_lanes`] を経由させ、`PADDED_TAIL`
-/// （Issue #528 の tail 方式切り替え）を dim>=[`DOT_MULTI_ACC_MIN_DIM`] でも
-/// [`dot_lanes`] と同一の契約で維持する（手書きの逐次和には戻さない）。
+/// - `#[inline(always)]`: `#[target_feature]` 付きの呼び出し元 fn の内側で確実にインライン化
+///   しないと out-of-line のシンボルになり、AVX2+FMA・AVX-512 命令の生成を失う
+///   （`dot_lanes` の `#[inline]` より意図的に強い）。
+/// - 縮約: `dot_lanes` と同じ固定順・逐次和（`wide` → `narrow` → 端数の順。段階的な畳み込みは
+///   使わない）。`wide` は `[[f32; LANES]; DOT_ACCUMULATORS]` で持ち、`as_chunks` で `LANES` 単位に
+///   分けてアキュムレータごとに FMA する（要素ごとの演算順は平坦配列版と同一）。平坦
+///   `[f32; WIDE]` だと rustc 1.99 の LLVM が 1 要素ずれた SLP を選びループ毎にレーン挿入が出る
+///   ため、ベクトル境界を型で固定する。末尾の逐次和の前の `black_box` も同じ理由
+///   （アキュムレータのスカラー化・再ベクトル化を断つ。値は変えない）。
+/// - 添字アクセスは使わず `zip`／イテレータのみで書く（.claude/rules/coding-rust.md）。
+/// - `narrow` の縮約と端数（`a_rem`／`b_rem`）は [`dot_lanes`] と同じ [`reduce_lanes`] を経由させ、
+///   `PADDED_TAIL` の契約を dim>=[`DOT_MULTI_ACC_MIN_DIM`] でも [`dot_lanes`] と同一に保つ。
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline(always)]
 fn dot_lanes_multi_acc<const LANES: usize, const WIDE: usize, const PADDED_TAIL: bool>(

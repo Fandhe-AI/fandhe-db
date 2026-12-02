@@ -72,35 +72,21 @@ pub fn take_pending_sync_lsn() -> Option<u64> {
 /// commit 成功から wire 層の応答確定までの区間全体を覆う RAII ガード
 /// （RECOVER-5。[`PostCommitPanicGuard`] より広い区間を守る）。
 ///
-/// `wire-server::simple_query::execute_and_respond` が 1 クエリの処理開始時に
-/// 生成し、応答をすべて書き終えるまで所有する契約。現在の唯一の呼び出し元は
-/// ネストせず 1 クエリにつき 1 個のみ生成するが、
-/// 本型は `pub`（wire-server から呼ばれる）で将来の呼び出し元がこの契約を破って
-/// ネストして生成する可能性を構造的に排除できない。そのため、ネストしても
-/// 外側の保護区間が壊れない「非所有」設計にしている（codex-review P1 再指摘・
-/// PR #246 #discussion_r3873683862 対応。「想定していない」だけでは構造的保証に
-/// ならないという指摘に対し、ネストされても安全な構造そのもので応える）。
+/// `wire-server::simple_query::execute_and_respond` が 1 クエリの処理開始時に生成し、応答を
+/// すべて書き終えるまで所有する契約（1 クエリにつき 1 個）。`pub` のため将来の呼び出し元が
+/// ネストして生成する可能性を排除できず、ネストしても外側の保護区間が壊れない「非所有」設計にする。
 ///
-/// - 生成時、スレッドに既にアクティブなガード（[`ACTIVE_RESPONSE_BOUNDARY_GENERATION`]
-///   が非 0）が存在しなければ、新しい世代番号を採番して「境界を所有する」ガードと
-///   なる（`owned_generation = Some(generation)`）。既にアクティブなガードが存在
-///   する場合（＝ネストして生成された内側のガード）は境界を所有せず
-///   （`owned_generation = None`）、[`ACTIVE_RESPONSE_BOUNDARY_GENERATION`] を
-///   一切書き換えない。これにより外側ガードの世代がスレッドローカルへ残り続け、
-///   [`commit_and_finish`] が内側の区間内で commit してもその世代（＝外側の世代）
-///   が [`COMMIT_PENDING_RESPONSE`] へ記録される。
-/// - `owned_generation == None`（非所有＝内側ガード）の drop は何もしない
-///   （abort 判定もスレッドローカルの書き換えも行わない）。外側ガードの保護
-///   区間・pending フラグを一切触らないため、内側ガードの生成・commit・
-///   正常 drop のいずれの組み合わせでも外側の保護は失われない。
-/// - `owned_generation == Some(generation)`（所有＝外側 or 単独ガード）の drop
-///   は、記録されている pending 世代が自分自身の世代と一致する場合のみクリアし
-///   「commit 成功後まだ応答未確定」と判定する。一致しない場合は pending を
-///   一切変更しない（他ガードの記録を誤って消さない）。
+/// - 生成時、スレッドにアクティブなガード（[`ACTIVE_RESPONSE_BOUNDARY_GENERATION`] が非 0）が
+///   無ければ新しい世代番号を採番して境界を所有する（`owned_generation = Some(generation)`）。
+///   既にあれば（ネストした内側）境界を所有せず（`None`）、[`ACTIVE_RESPONSE_BOUNDARY_GENERATION`]
+///   を書き換えない。内側の区間で [`commit_and_finish`] が commit しても外側の世代が
+///   [`COMMIT_PENDING_RESPONSE`] へ記録される。
+/// - `None`（内側）の drop は何もしない。外側の保護区間・pending フラグに触れない。
+/// - `Some(generation)`（外側 or 単独）の drop は、pending 世代が自身の世代と一致する場合のみ
+///   クリアし「commit 成功後まだ応答未確定」と判定する。一致しなければ pending を変更しない。
 ///
-/// `must_use` 属性は束縛忘れ（`let _ = ResponseBoundaryGuard::new();` 等で即座に
-/// drop され保護区間が消える）をコンパイル時の warning として検出するための注記。
-/// 実際に使う際は名前付きの変数（例: `let _response_boundary = ...;`）で応答確定
+/// `must_use` は束縛忘れ（`let _ = ResponseBoundaryGuard::new();` で即 drop され保護区間が消える）
+/// を warning で検出するため。名前付きの変数（例: `let _response_boundary = ...;`）で応答確定
 /// まで保持すること。
 #[must_use]
 pub struct ResponseBoundaryGuard {
@@ -255,27 +241,19 @@ pub(crate) fn should_abort(armed: bool, panicking: bool) -> bool {
     armed && panicking
 }
 
-/// このスレッドが現在「commit 成功後・応答未確定」の区間にあるかを読み取り専用で
-/// 照会する（TASK-97、対象ビヘイビア: RECOVER-6）。[`panic_hook`](crate::recovery::
-/// panic_hook) が panic フック内から呼び、緊急応答（wire-server 側が ERR-5 に
-/// 従い `D`（detail）フィールドへ `state=may_be_committed` を載せた
-/// ErrorResponse。ポインタ: TASK-153・ERR-5）を送出してよい状況かどうかの
-/// 判定材料の一つに使う。
+/// このスレッドが現在「commit 成功後・応答未確定」の区間にあるかを読み取り専用で照会する
+/// （TASK-97、対象ビヘイビア: RECOVER-6）。[`panic_hook`](crate::recovery::panic_hook) が
+/// panic フック内から呼び、緊急応答（ERR-5 に従い `D` フィールドへ `state=may_be_committed` を
+/// 載せた ErrorResponse。TASK-153）を送出してよい状況かの判定材料の一つに使う。
 ///
-/// [`COMMIT_PENDING_RESPONSE`] をクリアしない・書き換えない（既存の
-/// [`ResponseBoundaryGuard`] の世代管理・abort 判定ロジックには一切影響しない）。
-/// 返り値は世代番号そのもの（`Some` なら pending 中）。他スレッド・他接続の値が
-/// 混入しない（thread-local）のは前提どおりだが、**同一スレッド内で複数世代の
-/// 混同が起こり得る**点に注意 ―― 本モジュールの `commit` は `crate::tenant`・
-/// `crate::txn` 経由の書き込みだけでなく `crate::storage::Storage::put`/`put_batch`・
-/// `crate::catalog` の DDL からも直接呼ばれる（モジュール冒頭コメント参照）。
-/// `execute_sql_in_session` の呼び出し区間中にそれらの経路が commit した場合、
-/// その commit の世代がここに現れうるが、それは緊急応答チャネルに登録された
-/// バイト列が指す commit と同一とは限らない。呼び出し元（panic フック）は
-/// この返り値を単独で「送信してよい」根拠にせず、
-/// [`current_response_boundary_generation`] と突き合わせて一致した場合のみ
-/// 送信する契約（[`crate::recovery::panic_hook::emergency_send_decision`]
-/// 参照）。
+/// [`COMMIT_PENDING_RESPONSE`] は書き換えず、[`ResponseBoundaryGuard`] の世代管理・abort 判定に
+/// も影響しない。返り値は世代番号そのもの（`Some` なら pending 中）。thread-local なので他
+/// スレッド・他接続の値は混入しないが、**同一スレッド内で複数世代が混同し得る**: 本モジュールの
+/// `commit` は `crate::tenant`・`crate::txn` に限らず `Storage::put`/`put_batch`・`crate::catalog`
+/// の DDL からも呼ばれ、`execute_sql_in_session` 区間中のそれらの commit の世代もここに現れる。
+/// それは緊急応答チャネルに登録されたバイト列が指す commit と同一とは限らないため、呼び出し元は
+/// 返り値を単独で送信根拠にせず、[`current_response_boundary_generation`] と一致した場合のみ
+/// 送信する（[`crate::recovery::panic_hook::emergency_send_decision`] 参照）。
 pub(crate) fn active_commit_pending_generation() -> Option<u64> {
     COMMIT_PENDING_RESPONSE.with(|f| f.get())
 }
@@ -373,39 +351,26 @@ pub(crate) fn commit_and_finish<T>(
     )
 }
 
-/// [`commit_and_finish`] の実装本体。`prepare_fn`・`commit_fn` を差し替え可能に
-/// しているのはテスト専用（production は常に [`crate::storage::
-/// prepare_generation_bump`]・[`crate::storage::commit_prepared_write_txn`] を
-/// 渡す）。この 2 引数への分割自体が、`write_txn.commit()` という 1 回の呼び出しを
-/// 境に durable 判定の可否が変わるという事実に対応している。
+/// [`commit_and_finish`] の実装本体。`prepare_fn`・`commit_fn` の差し替えはテスト専用
+/// （production は [`crate::storage::prepare_generation_bump`]・
+/// [`crate::storage::commit_prepared_write_txn`] を渡す）。`write_txn.commit()` の 1 回を境に
+/// durable 判定の可否が変わるため、2 引数に分けている。
 ///
-/// - `prepare_fn` は `write_txn.commit()` を呼ぶ**前**の準備段階を表す。まだ
-///   commit していないため、`Err` を返しても durable write は確定的に発生して
-///   いない ―― 通常のエラー応答として呼び出し元へ返してよい（ガードの arm も
-///   pending の記録も行わない）。
-/// - `commit_fn` は `write_txn.commit()` そのものを表す。ここから先は
-///   [`PostCommitPanicGuard`] を arm し、そのスレッドにアクティブな
-///   [`ResponseBoundaryGuard`] が存在する場合はその世代番号を
-///   [`COMMIT_PENDING_RESPONSE`] へ記録してから呼び出す（codex-review P1
-///   再指摘・PR #246 対応。`write_txn.commit()` を呼んでから戻るまでの間に
-///   panic した場合、redb が内部で durable write を終えているか否かは呼び出し
-///   元からは判別できない。fail-closed の方針に従い、この曖昧な区間も commit
-///   成功後と同じ扱いで保護区間に含める）。
-///   - `commit_fn` が `Err` を返した場合も、redb バックエンドの commit 呼び出し
-///     自体が返す `Err` は「durable write が発生しなかった」ことを意味しない
-///     （I/O・同期エラーでは新旧どちらの状態が永続化されたか呼び出し元からは
-///     判別できない。codex-review P1 再指摘・PR #246 対応）。そのため通常の
-///     エラー応答は返さず、`std::process::abort()` して結果不確定のまま
-///     成功・失敗いずれの応答も送出させない（panic 時の
-///     [`PostCommitPanicGuard`]・[`ResponseBoundaryGuard`] と同じ fail-closed
-///     方針。`abort()` はプロセスを直ちに終了させ Drop を走らせないため、
-///     この分岐でガード・pending フラグの後始末は行わない＝行っても無意味）。
-///   - `commit_fn` が `Ok` を返した場合はガードを armed のまま `post_commit` を
-///     実行し、正常に完了できたら disarm してから `(value, post_commit の結果)`
-///     を返す（`post_commit` 内で panic した場合は `PostCommitPanicGuard` の
-///     Drop が abort する。`post_commit` 完了後・呼び出し元が応答を確定するまで
-///     の区間は `COMMIT_PENDING_RESPONSE` を経由して [`ResponseBoundaryGuard`]
-///     が引き続き保護する）。
+/// - `prepare_fn`: commit を呼ぶ**前**の準備段階。`Err` でも durable write は確定的に発生して
+///   いないので、通常のエラー応答として返してよい（ガードの arm も pending の記録も行わない）。
+/// - `commit_fn`: `write_txn.commit()` そのもの。以降は [`PostCommitPanicGuard`] を arm し、
+///   アクティブな [`ResponseBoundaryGuard`] があればその世代を [`COMMIT_PENDING_RESPONSE`] へ
+///   記録してから呼ぶ。commit の呼び出し中に panic した場合、redb が durable write を終えたか
+///   呼び出し元からは判別できないため、この曖昧な区間も commit 成功後と同じ保護区間に含める
+///   （fail-closed）。
+///   - `Err` を返しても「durable write が発生しなかった」とは限らない（I/O・同期エラーでは
+///     新旧どちらが永続化されたか不明）。そのため通常のエラー応答は返さず
+///     `std::process::abort()` し、成功・失敗いずれの応答も送出させない。abort は Drop を
+///     走らせないので、ガード・pending フラグの後始末はしない。
+///   - `Ok` ならガードを armed のまま `post_commit` を実行し、正常完了したら disarm して
+///     `(value, post_commit の結果)` を返す（`post_commit` 内の panic は
+///     `PostCommitPanicGuard` の Drop が abort する。その後、呼び出し元が応答を確定するまでは
+///     [`ResponseBoundaryGuard`] が保護する）。
 fn commit_and_finish_with<T>(
     write_txn: redb::WriteTransaction,
     value: T,
@@ -601,15 +566,12 @@ mod tests {
             .expect("committed row must remain visible after reopen");
     }
 
-    // --- RECOVER-5 再指摘（PR #246 #discussion_r3870845012）の回帰テスト ---
+    // --- RECOVER-5 stale フラグの回帰テスト ---
     // `ResponseBoundaryGuard` の外側（＝ アクティブなガードなし）で commit した
-    // stale なフラグを、後続クエリのガードが誤って自分の commit と関連付けて
-    // abort しないこと。世代番号の紐付けにより、このケースは in-process で
-    // 「abort しない」ことを検証できる（`catch_unwind` 内でガードが drop され、
-    // `std::thread::panicking()` は true になるが、pending 世代がこのガードの
-    // 世代と一致しないため abort 判定は false のまま）。旧実装（無条件フラグ）
-    // では stale フラグが誤ってこのガードの commit と誤認され、テストプロセス
-    // ごと SIGABRT していた。
+    // stale なフラグを、後続クエリのガードが自分の commit と関連付けて abort しないこと。
+    // 世代番号の紐付けにより in-process で検証できる（`catch_unwind` 内でガードが drop され
+    // `std::thread::panicking()` は true になるが、pending 世代がこのガードの世代と
+    // 一致しないため abort 判定は false のまま）。
 
     #[test]
     fn commit_outside_any_guard_does_not_arm_a_later_unrelated_guard_panic() {
@@ -658,12 +620,10 @@ mod tests {
             .expect("committed row must remain visible after reopen");
     }
 
-    // --- codex-review P1 再指摘（PR #246 #discussion_r3873683862）の回帰テスト ---
+    // --- ネストしたガードの回帰テスト ---
     // 外側ガード配下で commit した後にネストして内側ガードを生成・正常 drop しても、
     // 外側の pending フラグ（COMMIT_PENDING_RESPONSE）が消去されないこと
     // （非所有設計により内側の drop はスレッドローカル状態に一切触れない）。
-    // 旧実装（drop 時に世代を問わず無条件で `replace(None)`）では、この内側の
-    // 正常 drop だけで外側の保護区間が消去されてしまっていた。
 
     #[test]
     fn nested_guard_normal_drop_does_not_clear_outer_pending_flag() {
@@ -815,9 +775,9 @@ mod tests {
             // 終了コード・シグナルのみを検証し stderr の内容を読まないため、pipe のまま
             // 放置すると panic hook の出力（backtrace 等。`RUST_BACKTRACE` 有効時に
             // 顕著）で OS のパイプバッファが埋まり、子が `abort()` 前に write でブロック
-            // して親が下記 30 秒タイムアウトで誤って失敗しうる（flaky の温床。
-            // cursor[bot] レビュー指摘対応・PR #246）。親側は try_wait のみをポーリング
-            // し pipe を能動的に読まない設計のため、そもそも pipe せず捨てるのが最小修正。
+            // して親が下記 30 秒タイムアウトで誤って失敗しうる（flaky の温床）。
+            // 親側は try_wait のみをポーリングし pipe を能動的に読まない設計のため、
+            // pipe せず捨てる。
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn child process");
@@ -875,7 +835,7 @@ mod tests {
             .expect("committed row must remain visible after subprocess abort");
     }
 
-    // --- codex-review P1 再指摘（PR #246）の回帰テスト ---
+    // --- prepare_fn の Err の回帰テスト ---
     // prepare_fn（write_txn.commit() より前の準備段階）の Err は、まだ commit を
     // 呼んでいないため durable write が確定的に発生していない。ガードの arm も
     // pending の記録も一切行わずに通常の Err として伝播すること。
@@ -920,7 +880,7 @@ mod tests {
         drop(outer);
     }
 
-    // --- codex-review P1 再指摘（PR #246）の end-to-end 回帰テスト ---
+    // --- commit 呼び出し中の panic の end-to-end 回帰テスト ---
     // `write_txn.commit()` 呼び出しから戻るまでの間（redb が durable write
     // を終えたかどうか呼び出し元から判別できない曖昧な区間）に panic した場合も、
     // 「commit 成功後の panic」と同じ扱いで abort すること。実際の redb 呼び出し内部
@@ -1015,8 +975,7 @@ mod tests {
         }
     }
 
-    // --- codex-review P1 再指摘（PR #246・結果不明な backend commit エラー）の
-    // end-to-end 回帰テスト ---
+    // --- 結果不明な backend commit エラーの end-to-end 回帰テスト ---
     // `commit_fn`（= `write_txn.commit()` 呼び出しそのもの）が `Err` を返した場合、
     // その `Err` は「durable write が発生しなかった」ことを保証しない（I/O・同期
     // エラーでは新旧どちらの状態が永続化されたか判別できない）。そのため通常の
@@ -1117,8 +1076,7 @@ mod tests {
     // --- RECOVER-5 拡張区間: commit_and_finish が正常 return（disarm 済み）した
     // 後、`ResponseBoundaryGuard` がまだ生存している区間（＝ wire 層が応答を組み立て・
     // 送信する区間の模擬）で panic しても abort すること。
-    // codex-review P1・PR #246 指摘（`commit_and_finish` の disarm 直後から応答確定
-    // までが未保護だった点）の回帰テスト。
+    // `commit_and_finish` の disarm 直後から応答確定までの区間も保護されることの回帰テスト。
     const CHILD_DB_ENV_RESPONSE_BOUNDARY: &str =
         "ENGINE_COMMIT_BOUNDARY_RESPONSE_BOUNDARY_PANIC_CHILD_DB";
 
@@ -1154,9 +1112,8 @@ mod tests {
                     .expect("child: commit_and_finish must succeed");
             assert_eq!(post_commit_result, PostCommitResult::Ok);
 
-            // `commit_and_finish` は既に disarm 済みで正常 return している
-            // （旧実装ならここから先は無保護）。`_response_boundary` はまだ
-            // 生存中のため、ここで panic しても abort するはずである。
+            // `commit_and_finish` は既に disarm 済みで正常 return している。
+            // `_response_boundary` はまだ生存中のため、ここで panic しても abort するはずである。
             panic!("injected panic in the wire-layer response-assembly window (post commit_and_finish)");
         }
 
@@ -1225,8 +1182,7 @@ mod tests {
             .expect("committed row must remain visible after subprocess abort");
     }
 
-    // --- codex-review P1 再指摘（PR #246 #discussion_r3873683862）の end-to-end
-    // 回帰テスト ---
+    // --- ネストしたガードの end-to-end 回帰テスト ---
     // 外側ガード配下で commit した後、ネストして内側ガードを生成・commit を伴わず
     // 正常 drop してから、外側ガードの保護区間内で panic した場合に abort する
     // こと（内側ガードの生成・正常 drop が外側の保護を消し去らないことの
@@ -1262,8 +1218,7 @@ mod tests {
             commit(write_txn).expect("child: outer commit must succeed");
 
             {
-                // ネストして生成された内側ガード。commit を伴わず正常 drop する
-                // （旧実装ではこの drop だけで外側の pending フラグが消えていた）。
+                // ネストして生成された内側ガード。commit を伴わず正常 drop する。
                 let _inner = ResponseBoundaryGuard::new();
             }
 

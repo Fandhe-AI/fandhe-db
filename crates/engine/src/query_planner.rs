@@ -1,49 +1,23 @@
 //! LLM クエリプランニング（TASK-110、対象ビヘイビア: PLAN-1。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-110・`docs/spec/04-behavior/query-planning.md`
-//! PLAN-1）。
+//! `docs/spec/05-tasks.md` TASK-110・`docs/spec/04-behavior/query-planning.md` PLAN-1）。
 //!
-//! 責務境界: 常駐 LLM プロセス（Ollama 等）に対する**純粋なクエリ展開クライアント層**を
-//! 提供する。`storage`/`catalog`/`policy` へは一切結線しない（`dictionary.rs`・
-//! `chunking.rs` と同じ流儀）。辞書的情報源（TASK-109・`dictionary.rs`）から得た
-//! `Arc<Dictionary>` を固定接頭辞コンテキストへレンダリングし、質問文と連結した
-//! プロンプトを [`LlmClient`] へ渡し、その応答を厳格に検証済みの [`QueryExpansion`]
-//! へパースするところまでを本モジュールの責務とする。辞書スナップショット
-//! （`dictionary_snapshot`。テナント境界の担保はここが担う）との結線・
-//! `EngineCore` への注入点は `core.rs::EngineCore::with_query_planner` /
-//! `core.rs::EngineCore::plan_query` の管轄（本モジュールへは持ち込まない）。
+//! 常駐 LLM プロセス（Ollama 等）に対する**純粋なクエリ展開クライアント層**。`storage`/`catalog`/
+//! `policy` へは結線しない。辞書スナップショット（`Arc<Dictionary>`。テナント境界の担保は
+//! `dictionary_snapshot` 側）を固定接頭辞コンテキストにして質問文と連結し、[`LlmClient`] の
+//! 応答を検証済みの [`QueryExpansion`] へパースするまでを担う。`EngineCore` への注入は
+//! `core.rs::EngineCore::with_query_planner` / `plan_query` の管轄。依存は追加せず、HTTP/1.1
+//! クライアント（`TcpStream`・`Content-Length`／chunked）とリクエスト用の文字列エスケープは自作し、
+//! 応答パースは共有の [`crate::json`] を使う。`QueryExpansion::mode_hint` は `sql::mode::SearchMode`
+//! への一方向の依存（`sql::mode` 側は本モジュールを知らない）。
 //!
-//! 依存は追加しない（dependency-policy.md）。HTTP クライアントは
-//! `std::net::TcpStream` 上に POST・`Content-Length`／chunked 応答対応の最小限の
-//! HTTP/1.1 クライアントを自作する（本リポが pg wire v3 を自作している方針と整合。
-//! 汎用 HTTP クライアント化はしない）。JSON はリクエスト組み立て用の文字列エスケープを
-//! 本モジュール内に閉じて自作する一方、応答パース用の最小 JSON パーサは共有モジュール
-//! [`crate::json`] を利用する（Issue #731 で移設。TASK-172・NOSQL-8 の将来コンシューマ
-//! と共有するため）。
-//!
-//! `crate::sql::mode::SearchMode` への依存（TASK-164・PLAN-11）: `QueryExpansion::mode_hint`
-//! の型として使う新しい結合。モジュール外部（LLM プロセス・SQL 表層）への結線は
-//! 増やさない `Copy` な 2 値 enum の参照に閉じており、循環依存や責務の逆流は生じない
-//! （`sql::mode` 側は本モジュールを知らない一方向の依存）。
-//!
-//! fail-closed の判断根拠（security.md「不安全な設計」対応）:
-//! - LLM 出力（untrusted）は [`QueryExpansion`] として型付き・上限検証を通過したものだけを
-//!   返す。プロンプトインジェクションで LLM が異常出力しても、影響は検証済みの検索語・
-//!   ソフトヒントに閉じ、SQL・プラン文字列へ未検証のまま連結される経路を持たない
-//!   （ハードフィルタ化しない。呼び出し元がハードフィルタへ昇格させないことは
-//!   TASK-111 側の設計判断）。
-//! - 未知フィールドは無視するが、`search_terms`・`path_hint`・`kind_hint` の型不一致・
-//!   欠落・上限超過は [`PlanError::InvalidResponse`] として応答全体を拒否する
-//!   （切り詰めではなく拒否。不完全な展開結果を正常応答として黙って返さない）。
-//!   **`mode` フィールドのみこの契約の例外**（TASK-164・PLAN-11）。扱いの詳細は
-//!   [`QueryExpansion::mode_hint`] のドキュメント、fail-safe の解決契約は spec の
-//!   ビヘイビア定義〔PLAN-11〕を参照。
-//! - 接続先は既定でループバック（`127.0.0.1`）のみとし、untrusted 入力から
-//!   ホスト・URL を組み立てる経路を持たない（SSRF 対策）。
-//! - `PlanError`・ログ出力にプロンプト本文・LLM 応答本文を含めない（`embedding.rs`
-//!   の `EmbedError` と同じ P0 方針）。
-//!
-//! `wire_code`（ERR-2）への接続は SQL 表層（`USING PLAN` 展開。TASK-77）が
-//! `PlanError` を写像する段になった時点の管轄とし、本モジュールでは行わない。
+//! fail-closed の判断根拠（security.md「不安全な設計」）:
+//! - LLM 出力（untrusted）は型付き・上限検証を通過した [`QueryExpansion`] だけを返す。影響は
+//!   検証済みの検索語・ソフトヒントに閉じ、SQL・プラン文字列へ未検証で連結する経路を持たない。
+//! - 未知フィールドは無視するが、`search_terms`・`path_hint`・`kind_hint` の型不一致・欠落・
+//!   上限超過は [`PlanError::InvalidResponse`] で応答全体を拒否する（切り詰めない）。
+//!   **`mode` のみ例外**（PLAN-11。[`QueryExpansion::mode_hint`] 参照）。
+//! - 接続先は既定でループバック（`127.0.0.1`）のみ。untrusted 入力からホスト・URL を組み立てない（SSRF）。
+//! - `PlanError`・ログにプロンプト本文・LLM 応答本文を含めない（`embedding.rs` の `EmbedError` と同方針）。
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -69,9 +43,8 @@ pub enum PlanError {
     ResponseTooLarge,
     /// 組み立てたプロンプトが [`MAX_PROMPT_BYTES`] を超えた。
     PromptTooLarge,
-    /// 名前解決先がループバック以外だった（SSRF 対策の fail-closed 拒否。
-    /// codex-review PR #252 P0 指摘）。テナント固有情報を含むプロンプトを
-    /// ループバック以外の宛先へ送信しうる構成を許さない。
+    /// 名前解決先がループバック以外だった（SSRF 対策の fail-closed 拒否）。
+    /// テナント固有情報を含むプロンプトをループバック以外へ送信しうる構成を許さない。
     UnsafeTarget,
 }
 
@@ -380,8 +353,7 @@ pub fn reembed_expansion(
     // 非有限値（`NaN`/`±Inf`）を検索経路へ渡す前に拒否する。増分索引の
     // 埋め込み経路（`incremental.rs`）が同じ検証を行っており、この
     // 再埋め込み経路だけ検証を欠くと後続の密ベクトル検索スコア・順位が
-    // 不定になる（codex-review P1・Cursor Bugbot 指摘・PR #259。
-    // coding-rust.md「エラー契約は fail-closed とする」）。
+    // 不定になる（coding-rust.md「エラー契約は fail-closed とする」）。
     if vector.iter().any(|x| !x.is_finite()) {
         return Err(crate::embedding::EmbedError::InvalidResponse);
     }
@@ -492,9 +464,8 @@ pub fn parse_expansion(response: &str) -> Result<QueryExpansion, PlanError> {
                     return Err(PlanError::InvalidResponse);
                 }
                 // path_hint/kind_hint と同じく、untrusted な LLM 出力を fail-closed に
-                // 検証する（codex-review PR #252 P2 指摘対応）。改行・NUL 等の制御文字を
-                // 含む検索語は、後続で SQL/プラン文字列へ連結される経路（coding-rust.md
-                // 「untrusted 入力の扱い」）に持ち込ませない。
+                // 検証する。改行・NUL 等の制御文字を含む検索語は、後続で SQL/プラン文字列へ
+                // 連結される経路（coding-rust.md「untrusted 入力の扱い」）に持ち込ませない。
                 if s.chars().any(|c| c.is_control()) {
                     return Err(PlanError::InvalidResponse);
                 }
@@ -583,9 +554,8 @@ impl From<JsonError> for PlanError {
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 /// `Transfer-Encoding: chunked` デコード中にストリームから読み取る総バイト数
 /// （デコード後データだけでなく、チャンクサイズ行・CRLF 等のオーバーヘッドも含む）の
-/// 上限。デコード後データは [`MAX_RESPONSE_BYTES`] で頭打ちにしているが、1 バイトずつの
-/// 極小チャンクを大量に返す応答ではチャンクメタデータのオーバーヘッドだけが際限なく
-/// 蓄積しうる（codex-review PR #252 P1 指摘）。オーバーヘッドを含む受信総量そのものに
+/// 上限。デコード後データは [`MAX_RESPONSE_BYTES`] で頭打ちだが、極小チャンクを大量に返す
+/// 応答ではメタデータのオーバーヘッドだけが際限なく蓄積しうるため、受信総量そのものに
 /// 独立した上限を設けて無制限アロケーションを防ぐ（AGENTS.md 入力検証方針）。
 const MAX_CHUNKED_TOTAL_BYTES: usize = MAX_RESPONSE_BYTES * 8;
 
@@ -595,10 +565,9 @@ const MAX_CHUNKED_TOTAL_BYTES: usize = MAX_RESPONSE_BYTES * 8;
 /// （ループバック・標準ポート）または [`Self::with_host`]／[`Self::with_port`]
 /// 経由でのみ設定できる。フィールドを直接代入可能にすると、テナント固有情報
 /// （辞書スナップショット由来のファイルパス・シンボル名等）を含むプロンプトの
-/// 送信先を呼び出し元が任意の値へ設定できてしまう（codex-review PR #252 P0
-/// 指摘）。ただし本当の安全弁は接続直前に [`resolve_socket_addrs`] の結果を
-/// 検証する `is_loopback` チェック（[`http_post_json`]）であり、本構造体の
-/// private 化はその契約を破りにくくする補助的な防御である。
+/// 送信先を呼び出し元が任意の値へ設定できてしまう。ただし本当の安全弁は接続直前に
+/// [`resolve_socket_addrs`] の結果を検証する `is_loopback` チェック（[`http_post_json`]）で、
+/// 本構造体の private 化はその契約を破りにくくする補助的な防御である。
 #[derive(Debug, Clone)]
 pub struct OllamaConfig {
     /// 接続先ホスト。既定はループバック（[`DEFAULT_OLLAMA_HOST`]）。untrusted 入力から
@@ -764,10 +733,9 @@ fn is_success_status_line(line: &str) -> bool {
 /// `resolve_socket_addrs` は DNS 解決に締切を渡せないため別スレッドで実行し
 /// `recv_timeout` で待ち合わせるが、名前解決が長時間停止する環境で `plan_query`
 /// が繰り返されると、タイムアウト済みでも解決完了（またはプロセス終了）まで
-/// 存在し続けるスレッドが無制限に蓄積し、メモリ・スレッド上限を枯渇させうる
-/// （codex-review PR #252 P2 指摘）。同時未完了数をこの上限で有界化し、上限
-/// 到達時は新規スレッドを生成せず fail-closed に拒否する。[`try_reserve_slot`]
-/// は `fetch_add` による楽観的な判定のため、複数呼び出しが同時に枠を確保しようと
+/// 存在し続けるスレッドが無制限に蓄積し、メモリ・スレッド上限を枯渇させうる。
+/// 同時未完了数をこの上限で有界化し、上限到達時は新規スレッドを生成せず fail-closed に
+/// 拒否する。[`try_reserve_slot`] は `fetch_add` による楽観的な判定のため、複数呼び出しが同時に枠を確保しようと
 /// した場合、上限を一時的に超えて観測されうる（超過分は即座に `fetch_sub` で
 /// 取り消されるため、蓄積自体は有界のまま保たれるソフトな上限）。
 const MAX_OUTSTANDING_NAME_RESOLUTIONS: usize = 64;
@@ -799,20 +767,17 @@ fn release_slot(counter: &AtomicUsize) {
 /// `config.host()`／`config.port()` を名前解決する（`(host, port)` タプル形式の
 /// `ToSocketAddrs` を使い、`format!("{host}:{port}")` によるアドレス文字列組み立てを
 /// 避ける。IPv6 リテラル（例: `::1`）は `format!` だと `::1:11434` のような曖昧な
-/// 文字列になり `to_socket_addrs()` が解釈に失敗するため、`codex-review` PR #252 P1
-/// 指摘に従いタプル形式へ変更した）。
+/// 文字列になり `to_socket_addrs()` が解釈に失敗するため）。
 ///
 /// 名前解決自体は `connect_timeout` の対象外（同期 DNS 呼び出しには締切を渡せない）
-/// ため、別スレッドで実行して `mpsc::Receiver::recv_timeout` で待ち合わせる
-/// （codex-review PR #252 P2 指摘）。締切超過時は呼び出し元へ即座に
-/// [`PlanError::Timeout`] を返すが、バックグラウンドスレッドは解決が完了するか
+/// ため、別スレッドで実行して `mpsc::Receiver::recv_timeout` で待ち合わせる。締切超過時は
+/// 呼び出し元へ即座に [`PlanError::Timeout`] を返すが、バックグラウンドスレッドは解決が完了するか
 /// プロセス終了まで存在し続けうる（std に解決処理を中断する手段がないための
 /// 既知の制約。呼び出し元がブロックされ続けることだけは防ぐ）。
 ///
 /// `host` が IP リテラル（IPv4/IPv6）の場合は DNS 解決そのものが不要なため、
-/// スレッドを起こさずその場で `SocketAddr` を構築する（codex-review PR #252 P2
-/// 指摘: スレッド生成自体を主要経路で避ける短絡）。本 PR で接続先はループバックへ
-/// 制限済み（[`OllamaConfig::with_host`] 参照）のため、実運用上のホストはほぼ常に
+/// スレッドを起こさずその場で `SocketAddr` を構築する。接続先はループバックへ制限
+/// （[`OllamaConfig::with_host`] 参照）されているため、実運用上のホストはほぼ常に
 /// この分岐を通り、以降のスレッド生成・上限判定は事実上使われない。ホスト名
 /// （DNS 名）の場合のみ [`MAX_OUTSTANDING_NAME_RESOLUTIONS`] による同時未完了数の
 /// 上限判定を経てスレッドを生成する。
@@ -863,10 +828,10 @@ fn resolve_socket_addrs(
 }
 
 /// `Host:` ヘッダの値（authority-form）を組み立てる。`host` が IPv6 リテラル
-/// （`:` を含む）の場合は RFC 3986 に従い `[...]` で囲む（Cursor Bugbot PR #252
-/// 指摘）。ポート番号は HTTP の既定ポート（80）以外では省略できない（RFC 9110
+/// （`:` を含む）の場合は RFC 3986 に従い `[...]` で囲む。ポート番号は HTTP の既定ポート
+/// （80）以外では省略できない（RFC 9110
 /// §7.2。省略すると受信側がデフォルトポート＝80 宛と誤解釈しうる）ため、`port`
-/// が 80 以外の場合は `:port` を付与する（codex-review PR #252 P2 指摘）。
+/// が 80 以外の場合は `:port` を付与する。
 /// `http_post_json` からのみ呼ばれる。`host` はホスト名／IPv4／IPv6 リテラルの
 /// いずれも保持しうる契約（[`resolve_socket_addrs`] のドキュメント参照）。
 fn format_host_header(host: &str, port: u16) -> String {
@@ -892,7 +857,7 @@ fn http_post_json(config: &OllamaConfig, path: &str, body: &str) -> Result<Vec<u
     let addrs = resolve_socket_addrs(config, deadline)?;
 
     // 名前解決結果が 1 件でもループバック外を含む場合は接続前に fail-closed で
-    // 拒否する（codex-review PR #252 P0 指摘）。`OllamaConfig` は公開フィールドの
+    // 拒否する。`OllamaConfig` は公開フィールドの
     // 直接代入を禁止しているが、設定ミスや将来の呼び出し元がテナント固有情報
     // （辞書スナップショット由来のプロンプト）を外部ホストへ送信してしまう経路を
     // 構造的に塞ぐため、実際の安全弁はここに置く。エラーメッセージへ解決先の
@@ -902,8 +867,8 @@ fn http_post_json(config: &OllamaConfig, path: &str, body: &str) -> Result<Vec<u
     }
 
     // 名前解決で複数候補（IPv4/IPv6 混在含む）が返る場合、先頭 1 件のみを試すと
-    // その 1 件が到達不能なだけで常に Unavailable になりうる（codex-review PR #252
-    // P1 指摘）。締切内で候補を順に試し、最後に観測したエラーを返す。
+    // その 1 件が到達不能なだけで常に Unavailable になりうる。
+    // 締切内で候補を順に試し、最後に観測したエラーを返す。
     let mut stream: Option<TcpStream> = None;
     let mut last_err = PlanError::Unavailable;
     for sock_addr in &addrs {
@@ -957,8 +922,7 @@ fn read_http_response_body(stream: &mut TcpStream) -> Result<Vec<u8>, PlanError>
             // 運んできた場合、`buf.len()` が `MAX_HTTP_HEADER_BYTES` 未満のまま
             // 見つかることがある（下方の読み取り量制限だけでは、区切り発見時点の
             // 総量チェックを兼ねられない）。区切り発見のたびに実ヘッダ長
-            // （`end`）そのものを上限と照合し、超過分は fail-closed に拒否する
-            // （codex-review PR #252 P1 指摘）。
+            // （`end`）そのものを上限と照合し、超過分は fail-closed に拒否する。
             if end > MAX_HTTP_HEADER_BYTES {
                 return Err(PlanError::InvalidResponse);
             }
@@ -1059,7 +1023,7 @@ fn read_fixed_length_body(
 /// 4095 バイト一時的に超過しうる（返り値としては次の反復で確実に拒否されるが、
 /// 一時的な超過アロケーション自体は避けたい）。ヘッダ読み取りループ（本ファイル
 /// 該当箇所）と同様に、残り許容量までに読み取り量を制限し、超過分を一度も
-/// `body` へ取り込まないようにする（codex-review PR #252 P1 指摘）。
+/// `body` へ取り込まないようにする。
 fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<Vec<u8>, PlanError> {
     let mut read_buf = [0u8; 4096];
     loop {
@@ -1068,8 +1032,8 @@ fn read_until_eof_bounded(stream: &mut TcpStream, mut body: Vec<u8>) -> Result<V
             // ResponseTooLarge とすると、同じちょうど MAX_RESPONSE_BYTES の
             // 応答が Content-Length 経由（read_fixed_length_body。`len >
             // MAX_RESPONSE_BYTES` のみを拒否＝ちょうどは受理）では受理される
-            // のに対し、転送形式によって境界契約が食い違う（codex-review PR
-            // #252 P1 指摘）。追加 1 バイトだけ固定長バッファへ probe し、
+            // のに対し、転送形式によって境界契約が食い違う。追加 1 バイトだけ
+            // 固定長バッファへ probe し、
             // 相手が既に接続を閉じていれば（`n == 0`）「ちょうど上限」の
             // 正当な応答として受理し、まだデータがあれば（`n > 0`）「超過」
             // として拒否する。この分岐に到達する時点で `body.len() <
@@ -1149,8 +1113,8 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
             // トレーラセクション（0 件以上のトレーラ行 + 終端の空行）を読み進める。
             // トレーラ行自体の内容はデコード結果に影響しないため読み捨てるが、
             // 空行（終端）に到達するまでの形式検証はスキップしない
-            // （codex-review PR #252 P1 指摘対応: zero chunk を即成功として
-            // 受理すると、終端形式が壊れた不正な HTTP 応答も無検証で受理してしまう）。
+            // （zero chunk を即成功として受理すると、終端形式が壊れた不正な HTTP 応答も
+            // 無検証で受理してしまうため）。
             loop {
                 let line_end = loop {
                     if let Some(rel) = find_subslice(&buf[pos..], b"\r\n") {
@@ -1199,9 +1163,7 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
         // 存在に依存せず境界計算自体を安全にしておくため、`checked_add` で
         // 検証済みの `chunk_end` を一度だけ計算し、以降の全使用箇所
         // （while 条件・`buf.get` 範囲・次反復の `pos` 更新）でこの値のみを
-        // 用いる（codex-review PR #252 P0 指摘対応。到達不能である旨は確認済み
-        // だが、将来のリファクタで前段チェックの順序が変わっても安全なように
-        // 独立した防御として維持する）。
+        // 用いる（前段チェックの順序が将来変わっても安全なよう、独立した防御として維持する）。
         let chunk_end = data_end.checked_add(2).ok_or(PlanError::ResponseTooLarge)?;
         while buf.len() < chunk_end {
             if buf.len().saturating_sub(pos) > MAX_RESPONSE_BYTES + MAX_HTTP_HEADER_BYTES {
@@ -1223,8 +1185,7 @@ fn dechunk_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, Pla
         // `buf.len() >= chunk_end` が成立している（境界はループの不変条件で保証済み）。
         // チャンクデータ直後の 2 バイトは仕様上 CRLF でなければならない。ここを
         // 検証せずに読み飛ばすと、境界がずれた不正な chunked 応答（例: 宣言した
-        // `size` とデータ実体が食い違う応答）を無検証で受理してしまう
-        // （codex-review PR #252 P1 指摘対応。fail-closed 契約）。
+        // `size` とデータ実体が食い違う応答）を無検証で受理してしまう（fail-closed 契約）。
         if buf.get(data_end..chunk_end) != Some(b"\r\n") {
             return Err(PlanError::InvalidResponse);
         }
@@ -1527,9 +1488,8 @@ mod tests {
 
     #[test]
     fn parse_expansion_rejects_control_char_in_search_term() {
-        // 回帰テスト（codex-review PR #252 P2 指摘対応）: path_hint/kind_hint と同様に
-        // search_terms も untrusted な LLM 出力であり、改行等の制御文字を含む検索語を
-        // 無検証で受理してはならない。
+        // path_hint/kind_hint と同様に search_terms も untrusted な LLM 出力であり、
+        // 改行等の制御文字を含む検索語を無検証で受理してはならない。
         let response = r#"{"search_terms": ["a\nb"], "path_hint": null, "kind_hint": null}"#;
         assert_eq!(
             parse_expansion(response).unwrap_err(),
@@ -1683,12 +1643,12 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: `Content-Length` も
+    // `Content-Length` も
     // `Transfer-Encoding: chunked` も無い応答（EOF まで読み取る経路。
     // `read_until_eof_bounded`）で、本文が `MAX_RESPONSE_BYTES` を 1 バイト超えた
     // 場合に `ResponseTooLarge` を返すことを確認する（`Content-Length` 経由の
     // `ollama_client_rejects_oversized_response` は同経路をカバーしないため、
-    // 独立した回帰として追加する）。
+    // 独立して確認する）。
     #[test]
     fn ollama_client_rejects_oversized_response_on_eof_path() {
         let addr = spawn_stub_server(|_req| {
@@ -1705,7 +1665,7 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: EOF 読み取り経路
+    // EOF 読み取り経路
     // （`Content-Length` も `chunked` も無い応答）で、本文がちょうど
     // `MAX_RESPONSE_BYTES` の場合は受理されることを確認する。`Content-Length`
     // 経由（`read_fixed_length_body`）はちょうど `MAX_RESPONSE_BYTES` を既に
@@ -1736,7 +1696,7 @@ mod tests {
         assert_eq!(text.len(), pad_len);
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: ヘッダ区切り（`\r\n\r\n`）が
+    // ヘッダ区切り（`\r\n\r\n`）が
     // 1 回の `read` で `MAX_HTTP_HEADER_BYTES` の閾値をまたいで見つかった場合、
     // 区切り発見を理由にサイズ検査より先に受理してしまわないことを確認する。
     // サーバー側で書き込みを 2 回に分け、間に短いスリープを挟むことで、
@@ -1866,14 +1826,11 @@ mod tests {
 
     #[test]
     fn ollama_client_connects_via_ipv6_literal_host() {
-        // codex-review PR #252 P1 指摘の回帰確認: `config.host()` に IPv6 リテラル
-        // （`::1`）を設定した場合、`format!("{host}:{port}")` による
-        // アドレス文字列組み立て（`::1:PORT` は不正な文字列になる）ではなく
-        // `(host, port)` タプル形式の `ToSocketAddrs` を使うことで正しく接続できる
-        // ことを確認する。あわせて Cursor Bugbot PR #252 指摘の回帰確認として、
-        // 送信された `Host:` ヘッダが `[::1]:PORT`（RFC 3986 の角括弧付き、かつ
-        // 非既定ポート付き。codex-review PR #252 P2 指摘）形式になっていることを
-        // スタブ側で受信した生リクエストから検証する。
+        // `config.host()` に IPv6 リテラル（`::1`）を設定した場合、`format!("{host}:{port}")`
+        // （`::1:PORT` は不正な文字列になる）ではなく `(host, port)` タプル形式の
+        // `ToSocketAddrs` を使うことで正しく接続できることを確認する。あわせて、送信された
+        // `Host:` ヘッダが `[::1]:PORT`（RFC 3986 の角括弧付き・非既定ポート付き）形式に
+        // なっていることをスタブ側で受信した生リクエストから検証する。
         let listener = TcpListener::bind("[::1]:0").expect("bind ipv6 stub listener");
         let addr = listener.local_addr().expect("local addr");
         let (header_tx, header_rx) = mpsc::channel::<String>();
@@ -1929,7 +1886,7 @@ mod tests {
 
     #[test]
     fn ollama_config_rejects_non_loopback_ip_literal_at_construction() {
-        // codex-review PR #252 P0 指摘の回帰確認: `with_host` に IP リテラルの
+        // `with_host` に IP リテラルの
         // 非ループバックアドレス（ここでは TEST-NET-1 の予約アドレス
         // `192.0.2.1`。RFC 5737）を渡した場合、構築時点で `UnsafeTarget` として
         // fail-closed に拒否されることを確認する。テナント固有情報を含む
@@ -1982,7 +1939,7 @@ mod tests {
         assert!(expansion.search_terms.is_empty());
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: `dechunk_body` はデコード後
+    // `dechunk_body` はデコード後
     // データを `MAX_RESPONSE_BYTES` で頭打ちにしているが、1 バイトの極小チャンクを
     // チャンク拡張パラメータ（`;` 以降のジャンク文字列）で水増しして大量に送る
     // 応答では、デコード後データはごく小さいままチャンクメタデータの
@@ -2013,7 +1970,7 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: チャンクデータ直後の 2 バイトが
+    // チャンクデータ直後の 2 バイトが
     // 実際には CRLF でない不正な chunked 応答を、境界がずれたまま無検証で受理しない
     // ことを確認する。
     #[test]
@@ -2032,7 +1989,7 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review PR #252 P1 指摘対応）: size 0 のチャンク（終端）の後が
+    // size 0 のチャンク（終端）の後が
     // 空行（トレーラなし終端）ではなく不正な内容の場合に無検証で成功しないことを確認する。
     #[test]
     fn ollama_client_rejects_malformed_zero_chunk_terminator() {
@@ -2057,7 +2014,7 @@ mod tests {
         assert!(body.contains("\\\"quoted\\\""));
     }
 
-    // 回帰テスト（codex-review PR #252 P2 指摘対応）: `format_host_header` の
+    // `format_host_header` の
     // authority-form 組み立てを、IPv4／ホスト名／IPv6・既定ポート（80）省略／
     // 非既定ポート付与の各組み合わせで直接検証する。
     #[test]
@@ -2085,7 +2042,7 @@ mod tests {
         assert_eq!(format_host_header("::1", 80), "[::1]");
     }
 
-    // 回帰テスト（codex-review PR #252 P2 指摘対応）: `host` が IP リテラル
+    // `host` が IP リテラル
     // （IPv4/IPv6）の場合、`resolve_socket_addrs` はバックグラウンドスレッドを
     // 起こさずその場で解決する。締切をすでに経過した値（`Instant::now()`。
     // スレッド＋`recv_timeout` 経路を通っていれば `Timeout` になるはずの締切）
@@ -2127,7 +2084,7 @@ mod tests {
         );
     }
 
-    // 回帰テスト（codex-review PR #252 P2 指摘対応）: 同時未完了スレッド数の
+    // 同時未完了スレッド数の
     // 上限判定（`try_reserve_slot`）を、グローバル `static` ではなくテスト専用の
     // 独立した `AtomicUsize` に対して検証する。グローバル `static` を直接
     // 書き換えるテストは、並行実行される他テストの名前解決スレッド生成と

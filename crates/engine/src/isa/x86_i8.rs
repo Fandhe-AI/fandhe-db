@@ -1,26 +1,19 @@
-//! x86_64 整数 i8×i8 dot カーネル本体（Issue #522・親 #520・前提 #521。
-//! ポインタ: TASK-132・TASK-156・CORE-16）。
+//! x86_64 整数 i8×i8 dot カーネル本体（TASK-132・TASK-156・CORE-16）。
 //!
-//! 呼び出し文脈: `isa.rs::I8Kernel::dot_i8` の 3 箇所（AVX-512 VNNI・
-//! AVX-VNNI（256bit）・AVX2 i16 widen フォールバック）からのみ `unsafe` 呼び
-//! 出しされる（ADR `docs/design/simd-intrinsics-adoption.md` 決定 1: `unsafe`
-//! は `isa.rs` のトークンディスパッチ箇所以外に持ち込まない。本モジュール
-//! 自体は `unsafe` を一切含まない safe fn のみで構成する。`tests/isa.rs::
-//! unsafe_is_confined_to_isa_module_with_safety_comments` が機械検証する）。
+//! 呼び出し文脈: `isa.rs::I8Kernel::dot_i8` の 3 箇所（AVX-512 VNNI・AVX-VNNI（256bit）・AVX2 i16
+//! widen フォールバック）からだけ `unsafe` 呼び出しされる（ADR `docs/design/simd-intrinsics-adoption.md`
+//! 決定 1: `unsafe` は `isa.rs` のトークンディスパッチ箇所以外に持ち込まない。本モジュールは safe fn
+//! のみで、`tests/isa.rs::unsafe_is_confined_to_isa_module_with_safety_comments` が機械検証する）。
 //!
-//! 3 カーネルはいずれも `crate::sq8::Sq8QueryCodes`（`hnsw.rs::
-//! PreparedI8Source` が保持）由来の `signed`／`shifted` オペランドと
-//! ノード側格納コード（`i8`）から、`i32` の内積（wrapping 加算）を求める。
-//! VNNI 系（u8×s8→i32 の `vpdpbusd`）は符号なしシフト済み `shifted`
-//! （`u_d = qq_d + 128`）を使い、呼び出し元（`isa.rs::I8Kernel::dot_i8`）が
-//! `row_sum`（`Σ code_d`）を使って `acc − 128*row_sum` へ復元する。i16 widen
-//! フォールバック（`vpmaddwd`）は符号付き `signed` をそのまま使うため復元は
-//! 不要（呼び出し元が `row_sum` を無視する）。
+//! 3 カーネルとも `crate::sq8::Sq8QueryCodes`（`hnsw.rs::PreparedI8Source` が保持）由来の
+//! `signed`／`shifted` オペランドとノード側格納コード（`i8`）から `i32` の内積（wrapping 加算）を求める。
+//! - VNNI 系（u8×s8→i32 の `vpdpbusd`）は符号なしシフト済み `shifted`（`u_d = qq_d + 128`）を使い、
+//!   呼び出し元が `row_sum`（`Σ code_d`）で `acc − 128*row_sum` へ復元する。
+//! - i16 widen フォールバック（`vpmaddwd`）は符号付き `signed` をそのまま使うため復元は不要
+//!   （呼び出し元が `row_sum` を無視する）。
 //!
-//! 端数（`as_chunks` で割り切れない末尾要素）はいずれもスカラー wrapping
-//! 和で処理する（整数演算のため、tail 方式の違い（Issue #528 の f32 版
-//! `PADDED_TAIL`）はビット同一性に影響しない——`i32` 加算は結合律が完全に
-//! 成立する）。
+//! 端数（`as_chunks` で割り切れない末尾要素）はスカラー wrapping 和で処理する。`i32` 加算は結合律が
+//! 完全に成立するため、tail 方式（f32 版の `PADDED_TAIL`）の違いはビット同一性に影響しない。
 
 use std::arch::x86_64::*;
 

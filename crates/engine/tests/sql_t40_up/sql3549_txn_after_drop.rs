@@ -661,6 +661,7 @@ fn fk_children_of_a_cascaded_parent_stay_writable() {
 /// 厳格側へ倒す形（後続の参照を結線していない。受け皿 #3533）は `0A000` のまま、ROLLBACK で痕跡が残らない。
 #[test]
 // tracked: #3533, #3784
+// intentional: docs/design/explicit-transaction.md
 fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     let (core, _guard) = new_core("sql3549-strict");
     seed(&core);

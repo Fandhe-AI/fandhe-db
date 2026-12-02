@@ -1,24 +1,14 @@
-//! 最小 JSON パーサ（依存追加なし・共有モジュール）。
+//! 最小 JSON パーサ（依存追加なし・共有モジュール）。TASK-172・NOSQL-8（`docs/spec/05-tasks.md`
+//! TASK-172）の NoSQL 表層と `query_planner` が共有する汎用パーサで、特定のコンシューマに依存しない。
 //!
-//! 元は `query_planner.rs` が Ollama `/api/generate` 応答パース専用として自作していた
-//! パーサを、Issue #731 で共有モジュールへ移設したもの（挙動不変）。TASK-172・
-//! NOSQL-8（spec ポインタ。`docs/spec/05-tasks.md` TASK-172）の NoSQL 表層が別途 JSON
-//! パースを必要とする見込みのため、`query_planner` 固有のコンシューマに依存しない
-//! 汎用パーサとして切り出している。
-//!
-//! 責務境界: untrusted なテキストを [`JsonValue`] へパースするところまでが責務で、
-//! 意味的な検証（フィールドの型・件数・長さの上限等）は呼び出し元が行う
-//! （`query_planner.rs::parse_expansion` が検索語件数・長さの意味的上限を独立に
-//! 検証する例を参照）。エラーは常に単一の不透明な [`JsonError`] のみを返し、
-//! 失敗理由（バイト位置等）を外部に漏らさない（fail-closed。security.md 準拠）。
-//!
-//! Issue #732（TASK-172・NOSQL-8 ポインタ）で、オブジェクトの重複キー拒否・数値
-//! リテラルの RFC 8259 準拠の厳格化を行った（先頭ゼロ・小数部/指数部の数字欠落等
-//! を拒否）。[`JsonError`] は [`crate::error_format::ClassifiedError`] を実装し、
-//! `wire_code()` で `42601`（`UnsupportedSqlSyntax`）を返す。
-//!
-//! Issue #2183（TABLE-25 ポインタ）で SQL/JSON path の字句・構文解析器を子モジュール
-//! [`jsonpath`] として追加した（`#>` 用の [`JsonPath`] とは別物）。
+//! 責務境界: untrusted なテキストを [`JsonValue`] へパースするところまで。意味的な検証（フィールドの
+//! 型・件数・長さの上限等）は呼び出し元が行う（例: `query_planner.rs::parse_expansion`）。
+//! - オブジェクトの重複キーを拒否し、数値リテラルは RFC 8259 に厳格に従う（先頭ゼロ・小数部/指数部の
+//!   数字欠落等を拒否）。
+//! - エラーは常に単一の不透明な [`JsonError`] で、失敗理由（バイト位置等）を外部に漏らさない
+//!   （fail-closed。security.md 準拠）。[`JsonError`] は [`crate::error_format::ClassifiedError`] を
+//!   実装し、`wire_code()` で `42601`（`UnsupportedSqlSyntax`）を返す。
+//! - 子モジュール [`jsonpath`] は SQL/JSON path の字句・構文解析器（`#>` 用の [`JsonPath`] とは別物）。
 
 pub mod jsonpath;
 
@@ -82,13 +72,13 @@ pub enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
-/// JSON 数値リテラルの分類済み表現（Issue #823・PR #823 レビュー指摘対応）。
+/// JSON 数値リテラルの分類済み表現。
 ///
 /// `f64` 単一表現では 2^53 を超える整数が桁落ちし、`insert.rs` の `id`
 /// 疑似列のような「精度を落とさず整数として受理するか判定したい」呼び出し元が
-/// 丸め後の値でしか判定できなかった（例: `9007199254740993` が最近傍の
+/// 丸め後の値でしか判定できない（例: `9007199254740993` が最近傍の
 /// 偶数である `9007199254740992` へ丸められ、上限検査を通過して別の行 id へ
-/// 書き込まれ得た）。構文上「小数点・指数部を含まない整数リテラル」かどうかは
+/// 書き込まれ得る）。構文上「小数点・指数部を含まない整数リテラル」かどうかは
 /// パース時点のテキストでのみ判定できるため、[`JsonParser::parse_number`] が
 /// 精度を失う `f64` 変換の**前**に整数／小数を分類し、整数は `u64`／`i64` の
 /// 無損失表現で保持する（オーバーフロー時のみ `Float` へ縮退。RFC 8259 上は
@@ -104,8 +94,7 @@ pub enum JsonNumber {
     /// 小数点・指数部を含む、または整数として `u64`／`i64` に収まらない
     /// リテラル。`f64` 変換（丸めを伴いうる）で保持する。
     ///
-    /// `text`（パース時点の生リテラル文字列）を併せて保持する（Issue #771
-    /// レビュー指摘対応）。`value` だけを経由して `f32` を得ると
+    /// `text`（パース時点の生リテラル文字列）を併せて保持する。`value` だけを経由して `f32` を得ると
     /// `str -> f64 -> f32` の 2 回丸めになり、SQL 表層 `sql::parser::
     /// parse_vector_literal` の `str -> f32` 単一丸めと異なる結果になりうる
     /// （例: `"1.0000000596046448"` は `f64` 丸めで厳密に表現可能な値へ
@@ -125,7 +114,7 @@ impl JsonNumber {
     /// 復元する: SQL 表層の `parse_vector_literal` は `-0` を `-0.0` として保持し
     /// `content_hash::push_vector` は符号ビットを含めてハッシュするため、
     /// 正のゼロへ潰すと表層横断の `operation_id` 再送判定（同一内容 `23505`／
-    /// 内容不一致 `22023`）が食い違う（PR #823 codex-review 指摘）。
+    /// 内容不一致 `22023`）が食い違う。
     pub fn as_f64(&self) -> f64 {
         match *self {
             JsonNumber::PosInt(n) => n as f64,
@@ -144,7 +133,7 @@ impl JsonNumber {
         }
     }
 
-    /// 全 variant を `f32` へ変換する（Issue #771 レビュー指摘対応。SQL 表層
+    /// 全 variant を `f32` へ変換する（SQL 表層
     /// `sql::parser::parse_vector_literal` の各要素と同一の丸め結果を保証する
     /// ための唯一の実装）。整数 variant は `f64` を経由せず直接キャストする
     /// （整数から `f32` への丸めは単一丸めであり、10 進整数テキストを直接
@@ -342,10 +331,9 @@ impl<'a> JsonParser<'a> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
         // 呼び出しのたびに `out.chars().count()` で文字列全体を再走査すると
-        // エスケープを多く含む入力で O(n^2) になる（未認証入力が到達し得る
-        // 経路で DoS になり得るため P0。codex-review PR #813 指摘）。
-        // 1 文字（またはバイト列片）を追加するたびに増分カウントし、
-        // 全体再走査を行わない O(n) 方式へ変更する。
+        // エスケープを多く含む入力で O(n^2) になり、未認証入力が到達し得る
+        // 経路で DoS になり得る。1 文字（またはバイト列片）を追加するたびに
+        // 増分カウントし、全体再走査を行わない O(n) 方式にする。
         let mut char_count: usize = 0;
         loop {
             let b = self.bump().ok_or(JsonError)?;
@@ -375,8 +363,7 @@ impl<'a> JsonParser<'a> {
                                 if !(0xdc00..=0xdfff).contains(&low) {
                                     // 低位サロゲートが続かない = 孤立した高位サロゲート。
                                     // 破損文字列を U+FFFD へ丸めて正常応答として返すと
-                                    // fail-closed 方針に反するため拒否する
-                                    // （codex-review PR #252 P2 指摘）。
+                                    // fail-closed 方針に反するため拒否する。
                                     return Err(JsonError);
                                 }
                                 let scalar = 0x10000u32
@@ -548,8 +535,8 @@ impl<'a> JsonParser<'a> {
         if is_integer_literal {
             // 小数点・指数部を含まない整数リテラル。`f64` へ変換する前に
             // `u64`／`i64` へのパースを試み、範囲内なら無損失表現で保持する
-            // （PR #823 レビュー指摘: 2^53 を超える整数が `f64` の丸めで
-            // 別の整数へエイリアスし、`id` 上限検査等をすり抜ける問題への対応）。
+            // （2^53 を超える整数が `f64` の丸めで別の整数へエイリアスし、
+            // `id` 上限検査等をすり抜けるのを防ぐ）。
             // オーバーフローのみ `Float` へフォールバックする（RFC 8259 上は
             // 有効な数値のため受理自体は継続する）。
             if negative {
@@ -2391,7 +2378,7 @@ mod tests {
         assert_eq!(value, JsonValue::String("AB".to_string()));
     }
 
-    // 回帰テスト（codex-review PR #252 P2 指摘対応）: 正規のサロゲートペアは
+    // 回帰テスト: 正規のサロゲートペアは
     // 補助平面のコードポイント 1 個へ復号され、孤立サロゲート（相方を伴わない
     // 高位・低位サロゲート）は破損文字列を U+FFFD へ丸めて返さず fail-closed に
     // 拒否する。
@@ -2552,7 +2539,7 @@ mod tests {
         assert_eq!(JsonNumber::NegInt(-5).as_f64(), -5.0);
     }
 
-    // `as_f32` の表層横断一貫性（Issue #771 レビュー指摘対応）: `str -> f64 ->
+    // `as_f32` の表層横断一貫性: `str -> f64 ->
     // f32` の 2 回丸めではなく、保持した生リテラル文字列を SQL 表層と同一の
     // `str -> f32` 単一丸めで変換することを固定する。
     #[test]

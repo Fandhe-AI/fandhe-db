@@ -1,32 +1,26 @@
-//! SQL/JSON path（`jsonpath`）の評価器（Issue #2184・TABLE-25 ポインタ）。
+//! SQL/JSON path（`jsonpath`）の評価器（TABLE-25）。
 //!
 //! 責務境界: 解析済みの [`SqlJsonPath`]（[`super::parse_jsonpath`] の成功値）を jsonb 値
-//! （[`JsonValue`]）へ適用し、結果の項目列・存在判定・真偽判定を返すところまで。SQL 表層
-//! への配線（`jsonpath` 型の入出力・`jsonb_path_*`〔Issue #2185〕・`@?`／`@@`〔#2186〕・
-//! `JSON_EXISTS` 等〔#2187〕）は呼び出し側の後続 Issue が担い、本モジュールは engine 内の
-//! Rust API [`jsonpath_query`]・[`jsonpath_exists`]・[`jsonpath_match`] だけを公開する。
-//! 評価器は渡された値だけを読む純関数で、ストレージ・カタログ・テナント情報に触れない。
-//!
+//! （[`JsonValue`]）へ適用し、項目列・存在判定・真偽判定を返すところまで（Rust API
+//! [`jsonpath_query`]・[`jsonpath_exists`]・[`jsonpath_match`]。SQL 表層への配線は呼び出し側）。
+//! 渡された値だけを読む純関数で、ストレージ・カタログ・テナント情報に触れない。
 //! 意味論は PostgreSQL 17 の `jsonpath_exec.c` に合わせる（実装は自前）。
 //!
-//! - **lax／strict**: lax は配列の自動展開（アクセサ・フィルタ・多くの項目メソッド・比較の
-//!   両辺）と非配列の単一要素配列扱いを行い、構造エラー（キー欠落・型違いのアクセサ・添字
-//!   範囲外）を抑止して空列にする。strict は構造エラーを `2203x` 系で送出する。
+//! - **lax／strict**: lax は配列の自動展開（アクセサ・フィルタ・多くの項目メソッド・比較の両辺）と
+//!   非配列の単一要素配列扱いを行い、構造エラー（キー欠落・型違いのアクセサ・添字範囲外）を
+//!   抑止して空列にする。strict は構造エラーを `2203x` 系で送出する。
 //! - **エラーの 3 層**: (a) lax は構造エラーだけを抑止（算術の非数値・0 除算は lax でも送出）。
-//!   (b) `silent` は抑止可能な評価エラー全般を抑止する。(c) 述語（比較・`starts with`・
-//!   `exists`）のオペランド内のエラーは両モードとも unknown になる。**抑止不可**: 上限超過
-//!   `54000`・未定義変数 `42704`・`vars` が非オブジェクト `22023`・未対応機能 `0A000`
-//!   （fail-closed）。
-//! - **フィルタ**: 述語内のエラーは unknown になる。フィルタは true のみ通過し、
-//!   `is unknown`・`!`・`&&`・`||` は Kleene 論理。
-//! - **上限**（fail-closed）: 評価ステップ数と再帰深さを [`JsonPathLimits`] で制限し、超過は
-//!   `54000`。評価器が新たに作る値（`.keyvalue()`）は `MAX_JSON_DEPTH` を、項目列は
-//!   [`MAX_SEQUENCE_ITEMS`] を検査する。`.**` の JSON 走査は再帰でなく明示スタックで行う。
+//!   (b) `silent` は抑止可能な評価エラー全般を抑止する。(c) 述語（比較・`starts with`・`exists`）の
+//!   オペランド内のエラーは両モードとも unknown になる。**抑止不可**: 上限超過 `54000`・未定義変数
+//!   `42704`・`vars` が非オブジェクト `22023`・未対応機能 `0A000`（fail-closed）。
+//! - **フィルタ**: true のみ通過。`is unknown`・`!`・`&&`・`||` は Kleene 論理。
+//! - **上限**（fail-closed）: 評価ステップ数と再帰深さを [`JsonPathLimits`] で制限し、超過は `54000`。
+//!   `.keyvalue()` が作る値は `MAX_JSON_DEPTH`、項目列は [`MAX_SEQUENCE_ITEMS`] を検査する。
+//!   `.**` の JSON 走査は再帰でなく明示スタックで行う。
 //!
-//! 意図的な差分（`docs/design/json-expr-type-mapping.md` に記録）: 数値演算は `i128`／
-//! `scale <= 38` に収まる範囲（超過は `22003`）、`.keyvalue()` の `id`、datetime 系メソッドは
-//! `0A000`（`like_regex` は Issue #2677 で配線済み。正規表現の意味差は `docs/design/regex-matcher.md`）、文字列比較はバイト順、エラー文言は固定の英語文で PostgreSQL と
-//! 一致させない（入力の断片を含めない）。
+//! 意図的な差分（`docs/design/json-expr-type-mapping.md`。`like_regex` は `docs/design/regex-matcher.md`）:
+//! 数値演算は `i128`／`scale <= 38` に収まる範囲（超過は `22003`）、`.keyvalue()` の `id`、
+//! datetime 系メソッドは `0A000`、文字列比較はバイト順、エラー文言は固定の英語文（入力の断片を含めない）。
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
