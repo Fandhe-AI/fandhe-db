@@ -662,9 +662,12 @@ fn owner_equivalent_bound_role_extended_statement_after_ddl_is_accepted() {
 }
 
 /// ACL の照会が要る主体（束縛済みで運用者権限・初期ロールの全権限を持たない）は、DDL 済みの Tx の拡張クエリを
-/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。受け皿 #3713）。
+/// 固定文言の 0A000 で拒否する（fail-closed。ACL の判定が確定済みカタログを引くため。意図的な拒否。Issue #3818）。
+/// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない（接続ごとに Tx が別）。
+/// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
 #[test]
-// tracked: #3713
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3818 の実装記録」
 fn acl_subject_extended_statement_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql3551-acl-subject");
     let c = ctx("alice");
@@ -702,6 +705,10 @@ fn acl_subject_extended_statement_after_ddl_is_rejected() {
     )
     .expect_err("ACL subject extended statement after DDL");
     assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(
+        err.to_string(),
+        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
+    );
 }
 
 /// 分割実行の `25001` は、DDL 後の判定より先に返す（拡張クエリの Execute でも）。

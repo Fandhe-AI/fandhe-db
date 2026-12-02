@@ -455,8 +455,11 @@ fn extended_copy_with_an_owner_equivalent_bound_role_after_ddl_is_accepted() {
     }
 }
 
-/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（受け皿 #3713）。
-// tracked: #3713
+/// ACL の照会が要る主体の拡張クエリの `COPY` は、DDL 済みの Tx では拒否のまま（意図的な拒否。Issue #3818）。
+/// 所有者が DDL を積み、主体が同じ `SessionTransaction` で流す形はテスト上の形で、実接続では起きない。
+/// 実接続で ACL の対象が DDL 済みの Tx に到達する形は `sql3818_acl_subject_ddl_reachability` が固定する。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3818 の実装記録」
 #[test]
 fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
     let (core, _guard) = new_core("sql3723-acl-subject");
@@ -481,6 +484,10 @@ fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
     tx_ok(&core, &mut owner, &mut txn, "CREATE TABLE tb (n INTEGER)");
     let e = ext_from(&core, &mut subject, &mut txn, COPY_T, b"1\ta\n").expect_err("ACL subject");
     assert_eq!(e.wire_code(), "0A000");
+    assert_eq!(
+        e.to_string(),
+        "not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet"
+    );
 }
 
 /// 準備済み文を持たない portal は、DDL 済みの Tx では拒否する（fail-closed）。

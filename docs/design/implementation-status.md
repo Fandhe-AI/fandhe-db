@@ -2470,6 +2470,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 
 - テスト: `sql3551_txn_extended_after_ddl.rs`（解決テナント未束縛の Parse の専用テストを新設、一時表の経路の対照を追記）、`sql3723_txn_extended_copy.rs`（固定文言を追記）。
 
+**Issue #3818（docs(engine): ACL の対象の主体の拡張クエリの拒否を意図的な拒否として記録し、DDL の種別ごとの到達性を固定する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3818 の実装記録」）**: docs とテストと記録コメントだけの変更。production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。ACL の対象の DDL 済みの Tx の拡張クエリの `0A000` を `tracked: #3713` から `intentional:` へ切り替え（3 テスト）、DDL の種別ごとの到達性（所有者なら通る種別・束縛ロールで通る権限の変更は到達する）を実測して固定した。
+
+- テスト: `sql3818_acl_subject_ddl_reachability.rs`（新設）、`sql3551_txn_extended_after_ddl.rs`・`sql3723_txn_extended_copy.rs`（固定文言を追記）、`sql3744_owner_equivalent_extended_after_ddl.rs`（`wire_ext` を共有）。
+
 **Issue #3736（feat(engine): DDL 済みの Tx で MERGE を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3736 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。対象・元とも実表の簡易クエリの `MERGE` を、共有 write txn から束縛して受理する（`bind_merge_stmt_in_writer`）。許可リスト・WHEN 句のイベントに応じたトリガの事前拒否・簡易クエリ専用ゲートを同じコミットで結線し、ビュー・部分クエリ・拡張クエリ・`EXPLAIN` は固定文言の `0A000` のまま。
 
 - テスト: `sql3736_txn_merge.rs`（新設）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の MERGE の行を受理（簡易）・拒否（拡張）へ更新し、wire に受理テスト 2 本を追加。
