@@ -1,29 +1,22 @@
 //! ロール・メンバーシップ・ログイン名対応表のカタログのスキーマと保存形式、および Storage 水準の読み書き
-//! （SQL-39 のポインタ、Issue #1961。設計記録: `docs/design/role-privilege-model.md` の D1・D5・D12）。
+//! （SQL-39。設計記録: `docs/design/role-privilege-model.md` の D1・D5・D12）。
 //!
-//! 役割: 後続の `CREATE ROLE`（#1962）・`GRANT`（#1965）・権限検査ゲート（#1966）・認証（#2233・#1971）・
-//! ブートストラップ（#2238）が読み書きする、ロール関連の永続化層だけを担う。本ファイルは認証・認可の判定を
-//! しない（wire-server は無変更で、`--users` だけで認証が決まる従来の挙動は変わらない）。ロールの依存検査・
-//! メンバーシップの循環検出・ADMIN 判定は `role::graph`・`role::membership_apply`（Issue #2232）の責務で、本ファイルの
-//! 書き込みは生の書き込みである。
+//! 役割: ロール関連の永続化層だけを担い、認証・認可の判定はしない。ロールの依存検査・メンバーシップの循環検出・
+//! ADMIN 判定は `role::graph`・`role::membership_apply` の責務で、本ファイルの書き込みは生の書き込みである。
 //!
-//! 表（すべて最初の書き込みまで作らない遅延作成。読み取りの `TableDoesNotExist` は 0 件と扱う。旧 DB は
-//! 表が無いことがそのまま「空のカタログ」になる。ADR D12）:
+//! 表（最初の書き込みまで作らない遅延作成。読み取りの `TableDoesNotExist` は 0 件で、旧 DB は「空のカタログ」）:
 //! - [`ROLES_TABLE`]: `(tenant_id, role_name)` → ロール blob
 //! - [`ROLE_ID_COUNTER_TABLE`]: ロール内部 ID の採番カウンタ（1 始まり・再利用しない）
 //! - [`ROLE_MEMBERSHIPS_TABLE`]: `(tenant_id, member_id, granted_role_id)` → オプション blob（版 2 で付与者を持つ）
-//! - [`ROLE_LOGIN_NAMES_TABLE`]: 符号化済みログイン識別子 → ログイン対応 blob（認証前にテナントを解決する
-//!   ためのサーバー全体の表。ADR D1。ADR の「新しい表 3 つ」の記述とは別に 4 表目として定義する）
+//! - [`ROLE_LOGIN_NAMES_TABLE`]: 符号化済みログイン識別子 → ログイン対応 blob（認証前にテナントを解決するサーバー全体の表）
 //!
-//! テナント境界: ログイン名対応表以外の表はキーの先頭が `tenant_id` で、他テナントの行は構造上引けない。
-//! 不在と「他テナントにしか無い」は同じ結果（`Ok(None)` または同じ固定文言）にする（ADR D10）。
+//! テナント境界・ID 0: ログイン名対応表以外の表はキーの先頭が `tenant_id` で、他テナントの行は構造上引けない。不在と
+//! 「他テナントにしか無い」は同じ結果（`Ok(None)` または同じ固定文言）にする。ロール blob の内部 ID・メンバーシップの
+//! キーの ID では 0 を破損として拒否し、0 を PUBLIC の予約 ID として受理するのは ACL の `grantee_id` だけである。
 //!
-//! ID 0 の扱い: ロール blob の内部 ID・メンバーシップのキーの ID では 0 を破損として拒否する。0 を PUBLIC の
-//! 予約 ID として受理するのは ACL の `grantee_id`（`catalog::privilege`）だけである。
-//!
-//! fail-closed: 未知の版・タグ、予約ビットが 0 以外、切断、末尾の余り、上限超過、キーと値の不整合は固定文言の
-//! `CorruptSchema` とし、検証子・tenant_id・blob の断片をエラーに含めない。一覧・有無の判定でも破損した行を
-//! 読み飛ばさず全体を `Err` にする（破損を「空」と取り違えて許可側へ倒さない）。
+//! fail-closed: 未知の版・タグ、予約ビット、切断、末尾の余り、上限超過、キーと値の不整合は固定文言の `CorruptSchema` とし、
+//! 検証子・tenant_id・blob の断片を含めない。一覧・有無の判定でも破損した行を読み飛ばさず全体を `Err` にする
+//! （破損を「空」と取り違えて許可側へ倒さない）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};

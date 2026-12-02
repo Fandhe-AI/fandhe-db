@@ -1,22 +1,19 @@
-//! オブジェクト所有者のカタログ（SQL-40・RLS-12 のポインタ、Issue #2236。設計記録:
-//! `docs/design/role-privilege-model.md` §14）。
+//! オブジェクト所有者のカタログ（SQL-40・RLS-12。設計記録: `docs/design/role-privilege-model.md` §14）。
 //!
 //! 役割: 表・ビュー・matview・SCHEMA・関数の所有者ロールを永続化し、所有者判定の唯一の関数
 //! [`is_owner_in_txn`] を提供する。ACL（`privilege.rs`）と同じ対象表現（[`PrivilegeObject`]）と
-//! 同じライフサイクル規則（DROP・改名の同一 write txn で掃除する）を使う。権限検査の呼び出し元は
-//! `sql::privilege_gate` の所有者判定、`catalog::privilege::apply`（GRANT／REVOKE の所有者相当）、
-//! `sql::schema_privilege`（SCHEMA の USAGE・CREATE）、`sql::owner_ddl`（`OWNER TO`）。
+//! ライフサイクル規則（DROP・改名の同一 write txn で掃除する）を使う。
 //!
 //! キー設計: [`OWNERS_TABLE`] は `(object_kind, object_key, tenant_id)` → blob（版 1・owner_id u64 LE）。
 //! `object_kind`・`object_key` は ACL と同じ規則（relation は relation キー、SCHEMA・関数は内部 ID の
 //! 10 進正規形）。relation は全テナント共有カタログにあるため、所有者はテナントごとの行にする。
-//! `tenant_id` を末尾に置くのは、relation の DROP・改名で全テナント分の行を範囲走査だけで掃除する
-//! ため（ACL のような全件走査を避ける）。読み書きは常に 3 成分の完全一致で、テナントを跨いで引く
-//! 経路は持たない（一覧が必要な [`owner_references_role_in_txn`] は走査しつつテナントで絞る）。
+//! `tenant_id` を末尾に置くのは、relation の DROP・改名で全テナント分の行を範囲走査だけで掃除するため。
+//! 読み書きは常に 3 成分の完全一致で、テナントを跨いで引く経路は持たない
+//! （一覧が必要な [`owner_references_role_in_txn`] は走査しつつテナントで絞る）。
 //!
-//! 既存データの不変: [`OWNERS_TABLE`] は最初の書き込みまで作らない（遅延作成。読み取りの
-//! `TableDoesNotExist` は「所有者なし」）。所有者行の無いオブジェクトはどのロールの所有にもならず、
-//! 所有者として振る舞えるのは `--ddl-allowed-users` の運用者だけ（拒否側。ADR O5）。
+//! 遅延作成: [`OWNERS_TABLE`] は最初の書き込みまで作らない（読み取りの `TableDoesNotExist` は「所有者なし」）。
+//! 所有者行の無いオブジェクトはどのロールの所有にもならず、所有者として振る舞えるのは
+//! `--ddl-allowed-users` の運用者だけ（拒否側）。
 //!
 //! fail-closed: 未知の版・owner 0・切断・末尾の余りは固定文言の `CorruptSchema`。エラーに blob の断片・
 //! tenant_id を含めない。

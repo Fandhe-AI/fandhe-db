@@ -193,7 +193,7 @@ fn has_independent_admin(
 /// `role` への ADMIN の行を失った主体の集合 `seeds` について、その主体が付けた付与のうち ADMIN の根拠を
 /// 失ったものを解決する（RESTRICT は `2BP01`、CASCADE は連鎖して削除）。別の経路で ADMIN を保てる主体の付与は
 /// 残す。1 文が複数のメンバーの ADMIN を同時に落とす場合も、文全体の直接変更を反映した後に集合ごと 1 回で
-/// 評価するため、メンバーの並び順で結果が変わらない（Codex 指摘の順序依存の解消）。
+/// 評価するため、メンバーの並び順で結果が変わらない。
 fn resolve_dependents(
     w: &redb::WriteTransaction,
     tenant: &str,

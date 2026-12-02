@@ -1,21 +1,19 @@
-//! 行セキュリティポリシーのカタログのスキーマと保存形式、および Storage 水準の読み書き（RLS-13・
-//! Issue #2274。設計記録: `docs/design/row-security-policy-composition.md`）。
+//! 行セキュリティポリシーのカタログのスキーマと保存形式、および Storage 水準の読み書き（RLS-13。設計記録:
+//! `docs/design/row-security-policy-composition.md`）。
 //!
-//! 役割: `CREATE POLICY`／`ALTER POLICY`／`DROP POLICY`（`sql::policy_ddl`）が読み書きする定義の永続化層を
-//! 担う。ポリシーを読み書きの経路へ適用する側（USING・WITH CHECK の評価。後続 Issue）は本ファイルの
-//! `list_policies` で対象表の定義を引く想定で、本ファイル自体は行の可視性に影響しない。表のライフサイクル
-//! 操作（`catalog.rs`）は同じ write txn の中で本ファイルの `*_in_txn` を呼び、孤児定義を作らない。
+//! 役割: `CREATE POLICY`／`ALTER POLICY`／`DROP POLICY`（`sql::policy_ddl`）が読み書きする定義の永続化層。
+//! ポリシーの適用（USING・WITH CHECK の評価）側は `list_policies` で対象表の定義を引き、本ファイル自体は行の
+//! 可視性に影響しない。表のライフサイクル操作（`catalog.rs`）は同じ write txn の中で本ファイルの `*_in_txn` を
+//! 呼び、孤児定義を作らない。
 //!
 //! キー設計: `(table_key, scope, policy_name)`。`scope` は検証済みの `tenant_id`。表キーを先頭に置くのは、
 //! 表の DROP・RENAME が全テナント分の定義を前方一致の範囲走査だけで処理するため（共有 `public` 表には複数
 //! テナントのポリシーがありうる）。テナント境界は全 API が `scope` を必須引数に取り、範囲走査も `scope` を
 //! 必ず突き合わせることで守る（`catalog::trigger` と同じ型）。
 //!
-//! 所有者: ロール・所有者の機構が未実装の間、DDL を実行できる主体の判定は `sql::ddl::require_ddl_permission`
-//! に一本化する。blob には所有者の予約バイト（常に 0）だけを置き、判定は持たない。
-//!
-//! 既存データの不変: [`POLICIES_TABLE`]／[`POLICY_ID_COUNTER_TABLE`] は最初の書き込みまで作らない（遅延作成。
-//! 読み取りは `TableDoesNotExist` を 0 件と扱う）。
+//! 所有者・遅延作成: DDL を実行できる主体の判定は `sql::ddl::require_ddl_permission` に一本化し、blob には所有者の
+//! 予約バイト（常に 0）だけを置く。[`POLICIES_TABLE`]／[`POLICY_ID_COUNTER_TABLE`] は最初の書き込みまで作らない
+//! （読み取りは `TableDoesNotExist` を 0 件と扱う）。
 //!
 //! fail-closed: 未知の版・タグ、予約バイトが 0 以外、切断、末尾の余り、上限超過、キーと値の不整合は固定文言の
 //! `CorruptSchema` とし、blob の断片・tenant_id・式本文をエラーに含めない。

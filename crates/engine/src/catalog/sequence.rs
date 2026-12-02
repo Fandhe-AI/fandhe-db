@@ -1,31 +1,23 @@
-//! SEQUENCE のカタログ定義と採番状態の格納土台（TABLE-24・TABLE-27 のポインタ・
-//! Issue #1688。親: #1686。設計記録: `docs/design/sequence-namespace-and-ledger.md`）。
+//! SEQUENCE のカタログ定義と採番状態の格納土台（TABLE-24・TABLE-27。設計記録:
+//! `docs/design/sequence-namespace-and-ledger.md`）。
 //!
-//! 役割: SEQUENCE の定義を専用カタログ表 [`SEQUENCES_TABLE`] へ永続化し、`CREATE SEQUENCE`／
-//! `DROP SEQUENCE`（`sql::ddl` が呼ぶ）の Storage 水準の実体を提供する。SEQUENCE は表・ビュー・
-//! 索引・matview と同じ relation 名前空間に属するため、衝突・種別の判定は呼び出し元
-//! （`catalog.rs` の各 DDL・[`super::materialized`]）が [`sequence_exists_in_txn`] を併記する。
+//! 役割: SEQUENCE の定義を専用カタログ表 [`SEQUENCES_TABLE`] へ永続化し、`CREATE SEQUENCE`／`DROP SEQUENCE`
+//! （`sql::ddl` が呼ぶ）の Storage 水準の実体を提供する。表・ビュー・索引・matview と同じ relation 名前空間に属するため、
+//! 衝突・種別の判定は呼び出し元（`catalog.rs` の各 DDL・[`super::materialized`]）が [`sequence_exists_in_txn`] を併記する。
 //!
-//! テナント境界（P0）: 定義は表・ビュー・ENUM 型と同じく全テナント共有カタログに置く
-//! （#1711 の SCHEMA 導入までは単一の `public`。設計記録 D3）。一方、採番状態は
-//! [`SEQUENCE_STATE_TABLE`] のキー先頭を `tenant_id` にして構造的にテナント単位へ分ける
-//! （値の払い出し経路は Issue #1690 の [`SequenceAllocator`]。DROP は全テナント分を削除する）。
-//! 内部 ID は単調増加で再利用しないため、同名で作り直した SEQUENCE が過去の状態行を拾うことは
-//! ない。
+//! テナント境界（P0）: 定義は全テナント共有カタログに置く。採番状態は [`SEQUENCE_STATE_TABLE`] のキー先頭を `tenant_id` に
+//! して構造的にテナント単位へ分ける（DROP は全テナント分を削除）。内部 ID は再利用しないため、同名で作り直した SEQUENCE が
+//! 過去の状態行を拾うことはない。
 //!
-//! 採番（TABLE-24・Issue #1690）: [`SequenceAllocator`] がプロセス内の現在値を持ち、書き込み txn の
-//! 中で払い出して同じ txn の [`SEQUENCE_STATE_TABLE`] へ現在値を書く。ROLLBACK は永続値だけを
-//! 戻しメモリ上の現在値は戻さないため、同一プロセスで同じ値を再び払い出さない（欠番は許容。
-//! PostgreSQL と同じ）。明示トランザクションは単一ライタを保持するので、commit 済みの行に入った値は
-//! 必ず同じ txn が永続化した現在値で覆われる。ROLLBACK 後のクラッシュでの再払い出しを補強 txn で
-//! 防ぐ設計とクラッシュ注入による検証は #1692 の範囲。
+//! 採番: [`SequenceAllocator`] がプロセス内の現在値を持ち、書き込み txn の中で払い出して同じ txn の
+//! [`SEQUENCE_STATE_TABLE`] へ現在値を書く。ROLLBACK は永続値だけを戻しメモリ上の現在値は戻さないため、同一プロセスで
+//! 同じ値を再び払い出さない（欠番は許容。PostgreSQL と同じ）。明示トランザクションは単一ライタを保持するので、commit 済みの
+//! 行に入った値は必ず同じ txn が永続化した現在値で覆われる。
 //!
-//! ALTER SEQUENCE（Issue #1689）: [`Storage::alter_sequence`]／[`Storage::rename_sequence`] が
-//! 定義の上書き・RESTART（全テナントの状態行の削除）・RENAME（定義キーの付け替えのみ）を行う。
-//! 状態行を持たないテナントの初期値は定義 blob の `restart_value`（版 2 で追加）が担う。
+//! ALTER SEQUENCE: [`Storage::alter_sequence`]／[`Storage::rename_sequence`] が定義の上書き・RESTART（全テナントの状態行の
+//! 削除）・RENAME（定義キーの付け替えのみ）を行う。状態行を持たないテナントの初期値は定義 blob の `restart_value` が担う。
 //!
-//! fail-closed: 定義 blob の未知の版・未知のタグ・長さ不一致・範囲不変条件の違反は
-//! `CorruptSchema` とし、decode で黙って補正しない。
+//! fail-closed: 定義 blob の未知の版・未知のタグ・長さ不一致・範囲不変条件の違反は `CorruptSchema` とし、黙って補正しない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
