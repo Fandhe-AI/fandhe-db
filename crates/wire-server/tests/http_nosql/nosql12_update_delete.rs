@@ -1,28 +1,22 @@
-//! `POST /v1/query`（`op: "update"`／`op: "delete"`）の契約全体
-//! （`where`／`filter` 排他判定・`operation_id` 必須化・台帳照合による
-//! 再送判定・SQL 表層とのパリティ・TABLE-12・RLS-9 秘匿）を production
-//! ルータ経由（生バイトクライアント）で固定する層 A 結合テスト（Issue #876・
-//! TASK-186。対象ビヘイビア: `docs/spec/04-behavior/nosql-surface.md`
-//! NOSQL-6・NOSQL-12・`docs/spec/04-behavior/sql-surface.md` SQL-17・
-//! SQL-18・`docs/spec/04-behavior/recovery.md` RECOVER-1・RECOVER-10・
-//! `docs/spec/04-behavior/data-model.md` TABLE-12・
-//! `docs/spec/04-behavior/rls.md` RLS-9）。
+//! `POST /v1/query`（`op: "update"`／`op: "delete"`）の契約全体（`where`／`filter`
+//! 排他判定・`operation_id` 必須化・台帳照合による再送判定・SQL 表層とのパリティ・
+//! TABLE-12・RLS-9 秘匿）を production ルータ経由（生バイトクライアント）で固定する
+//! 層 A 結合テスト（TASK-186。対象ビヘイビア: `docs/spec/04-behavior/` の
+//! nosql-surface.md NOSQL-6・NOSQL-12、sql-surface.md SQL-17・SQL-18、recovery.md
+//! RECOVER-1・RECOVER-10、data-model.md TABLE-12、rls.md RLS-9）。
 //!
 //! ## 役割分担（重複再検証をしない）
 //!
-//! - `crates/wire-server/src/http/query/update.rs`・`delete.rs`・
-//!   `dml_target.rs` 内の unit tests: `map_set_assignments`・
-//!   `bind_target_form` の境界を検証済み。本ファイルはルータ・HTTP
-//!   フレーミングを経由した **wire 越し** の観測に徹する。
-//! - `crates/wire-server/tests/nosql9_op_allowlist.rs`・
-//!   `nosql1_op_vocabulary.rs`: `filter: []`（空配列）が `42601` になること・
-//!   `where` 形が実行結線済みで基本的な成功／`23502` 経路を固定済み。
-//!   本ファイルはそれらと重複せず、述語形（`filter` 非空。Issue #1062）の
-//!   台帳照合（`23505`／`22023`）・SQL↔NoSQL パリティ・RLS-9 秘匿に集中する。
+//! - `crates/wire-server/src/http/query/update.rs`・`delete.rs`・`dml_target.rs` 内の
+//!   unit tests: `map_set_assignments`・`bind_target_form` の境界。本ファイルはルータ・
+//!   HTTP フレーミングを経由した **wire 越し** の観測に徹する。
+//! - `crates/wire-server/tests/nosql9_op_allowlist.rs`・`nosql1_op_vocabulary.rs`:
+//!   `filter: []`（空配列）が `42601` になること・`where` 形の基本的な成功／`23502`
+//!   経路。本ファイルは述語形（`filter` 非空）の台帳照合（`23505`／`22023`）・
+//!   SQL↔NoSQL パリティ・RLS-9 秘匿に集中する。
 //! - `crates/engine/tests/sql_update_delete_session_public_api.rs`:
-//!   `EngineCore::execute_bound_update_in_session`／
-//!   `execute_bound_delete_in_session` が SQL 表層と同一の実行器・台帳
-//!   キー空間へ到達することの確定オラクル。
+//!   `EngineCore::execute_bound_update_in_session`／`execute_bound_delete_in_session`
+//!   が SQL 表層と同一の実行器・台帳キー空間へ到達することの確定オラクル。
 
 use crate::common;
 use crate::http_common;
@@ -856,8 +850,8 @@ fn update_and_delete_reject_explain_true_with_42601() {
     }
 }
 
-// --- J: 複数列 SET の宣言順は content_hash に影響しない（Issue #876
-//        レビュー指摘の是正。docs/design/nosql-update-delete-mapping.md
+// --- J: 複数列 SET の宣言順は content_hash に影響しない
+//        （docs/design/nosql-update-delete-mapping.md
 //        「複数列 SET の宣言順と content_hash」節参照） -------------------
 
 #[test]

@@ -1,16 +1,14 @@
 //! NoSQL 表層（`POST /v1/query`）の型付き JSON 束縛（NUMERIC・BOOLEAN・DATE・
 //! TIMESTAMP・UUID・ARRAY）について、(a) HTTP `insert` から HTTP `scan` までの
 //! 往復と (b) `aggregate` の結果が、同一 `Arc<EngineCore>` 上の SQL テキスト
-//! 実行と**バイト単位で一致**することを固定する層 A 結合テスト（Issue #1203。
-//! ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-17・NOSQL-3〜7・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-13〜15・
-//! `docs/spec/04-behavior/rls.md` RLS-11・`docs/spec/05-tasks.md` TASK-195）。
+//! 実行と**バイト単位で一致**することを固定する層 A 結合テスト（ポインタ:
+//! `docs/spec/04-behavior/` の nosql-surface.md NOSQL-17・NOSQL-3〜7、
+//! sql-surface.md SQL-13〜15、rls.md RLS-11、`docs/spec/05-tasks.md` TASK-195）。
 //!
 //! 役割分担: `typed_json.rs` の単体テストは JSON 種別と列型の対応判定を、
 //! `wire_integer_bigint_column.rs`・`wire_float_columns.rs` は INTEGER・BIGINT・
 //! REAL の往復を、`nosql4_5_aggregate_wire_parity.rs` は旧来型（TEXT・id）の
-//! 集計パリティをそれぞれ固定する。本ファイルは Issue #896 で広がった新型
-//! 側の往復と集計パリティだけを扱う。
+//! 集計パリティをそれぞれ固定する。本ファイルは新型側の往復と集計パリティだけを扱う。
 //!
 //! オラクル方針: 主たる保証は SQL 表層とのバイト一致（`response::encode` を
 //! 通した JSON 本文）とし、固定値は表層に依らない正規化規則（UUID の小文字化・

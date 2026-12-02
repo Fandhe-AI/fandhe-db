@@ -1,40 +1,23 @@
-//! `POST /v1/query`（`op: scan`。NOSQL-3・SQL-15。Issue #766）が、pg wire
-//! 経由の広域取得テスト `wire_scan.rs`（Issue #454・SQL-15）と**同一の
-//! seed**に対して同じ**行集合**（順序は比較しない）を返し、`limit` に
-//! よる早期終了・RLS 暗黙適用が NoSQL 表層越しにも成立することを検証する
-//! 層 A 結合テスト（Issue #767。対象ビヘイビア TASK-176・NOSQL-3・SQL-15。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-176・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-3・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-15）。
+//! `POST /v1/query`（`op: scan`。NOSQL-3・SQL-15）が、pg wire 経由の広域取得テスト
+//! `wire_scan.rs` と**同一の seed**に対して同じ**行集合**（順序は比較しない）を返し、
+//! `limit` による早期終了・RLS 暗黙適用が成立することを検証する層 A 結合テスト
+//! （対象ビヘイビア TASK-176・NOSQL-3・SQL-15。ポインタ: `docs/spec/04-behavior/` の
+//! nosql-surface.md・sql-surface.md）。受理・拒否契約は `nosql3_scan_mapping.rs` が
+//! 固定しているため再検証せず、`wire_scan.rs::new_core_scan_docs` の seed を複製して
+//! (a) SQL テキスト実行（`response::encode` 経由）との行集合パリティ、(b) 早期終了
+//! （`limit < 可視行数` で `rows.len() == row_count == limit`）、(c) 他テナントの
+//! Private 行が 0 件であることの 3 点を確認する。
 //!
-//! `nosql3_scan_mapping.rs` との役割分担: 同ファイルは独自の小さな seed で
-//! 受理・拒否契約（`42601` 系・`explain`・identifier 検査・`limit` 境界）を
-//! 広く固定している。本ファイルはそれらを再検証せず、代わりに
-//! `wire_scan.rs::new_core_scan_docs` の seed を**そのまま複製**し、
-//! (a) 同一 `Arc<EngineCore>` 上の SQL テキスト実行（`response::encode`
-//! 経由の JSON 本文）との行集合パリティ、(b) 早期終了（`limit < 可視行数`
-//! で `rows.len() == row_count == limit`）、(c) RLS 暗黙適用（他テナントの
-//! Private 行が 0 件）の 3 点を確認する。
+//! 早期終了の観測境界: wire 越しに走査打ち切りは直接観測できないため、
+//! `rows.len() == row_count == limit` で間接観測する。走査が途中で止まることは
+//! `crates/engine/src/sql/scan.rs` の単体テストが、順序の決定性は
+//! `crates/engine/tests/sql_scan.rs` が担う（SQL-15 は順序保証を持たない）。
 //!
-//! 早期終了の観測境界: wire 越しには走査打ち切りそのもの（走査件数カウンタ
-//! 等）を直接観測する手段が無いため、本ファイルは `limit < 可視行数` の
-//! とき `rows.len() == row_count == limit` となることで契約を間接観測する。
-//! 「走査が実際に途中で止まる」ことの確定オラクルは
-//! `crates/engine/src/sql/scan.rs::early_termination_stops_scanning_once_limit_rows_are_collected`
-//! （engine 側単体テスト）が担う。順序の決定性（同一要求を繰り返しても
-//! 同一順序になること）は `crates/engine/tests/sql_scan.rs::
-//! scan_result_order_is_deterministic_across_repeated_calls` が担うため、
-//! 本ファイルでは主張しない（SQL-15 は順序保証を持たない契約のため）。
-//!
-//! RLS 注意: `wire_scan.rs` の seed は tenant-a **自身**が Private 行
-//! （id=11, lang="xx"）を持つ。wire ログインが導出する `PolicyContext` は
-//! `Public` ＋ 自テナント `Private`（RLS-11・TASK-195・read-your-writes。
-//! `crate::auth::verify` 参照）であるため、SQL オラクルも
-//! `with_visibilities(tenant, [Public, Private])` で実行する
-//! （`PolicyContext::new`（Public のみ）を使うと tenant-a のオラクルだけ
-//! id=11 を欠き NoSQL 応答〔Private 行を含む〕と食い違う）。
-//! `self_check_tenants_see_wire_scoped_row_set_via_wire_and_oracle`
-//! が最初にこの整合を自己検査する。
+//! RLS 注意: seed では tenant-a **自身**が Private 行（id=11, lang="xx"）を持ち、wire
+//! ログインの `PolicyContext` は `Public` ＋ 自テナント `Private`（RLS-11・TASK-195）の
+//! ため、SQL オラクルも `with_visibilities(tenant, [Public, Private])` で実行する
+//! （`PolicyContext::new` では id=11 を欠き食い違う）。
+//! `self_check_tenants_see_wire_scoped_row_set_via_wire_and_oracle` が最初に整合を検査する。
 
 use crate::common;
 use crate::http_common;

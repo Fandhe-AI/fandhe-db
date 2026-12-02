@@ -1,47 +1,23 @@
-//! ERR-4 分類境界 (a)〜(f) の全類型について、`wire_code` と HTTP ステータス
-//! の射影（[`wire_server::http::status::http_status`]）が実要求から誘発した
-//! 応答と一致することを 1 類型 1 テストで網羅検証する層 A 結合テスト
-//! （Issue #775・TASK-180。対象ビヘイビア ERR-4。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-180・`docs/spec/04-behavior/error-format.md`
-//! ERR-4）。関連: HTTP-2/3/11/12（TASK-173）・HTTP-4〜8（TASK-174）・
-//! NOSQL-1〜9（TASK-175〜179）・ERR-5（TASK-153）。
+//! ERR-4 分類境界 (a)〜(f) の全類型について、`wire_code` と HTTP ステータスの射影
+//! （[`wire_server::http::status::http_status`]）が実要求から誘発した応答と一致する
+//! ことを 1 類型 1 テストで検証する層 A 結合テスト（TASK-180。ポインタ:
+//! `docs/spec/04-behavior/error-format.md` ERR-4。関連: HTTP-2/3/11/12・HTTP-4〜8・
+//! NOSQL-1〜9・ERR-5）。「実要求で誘発 → `wire_code` と HTTP ステータスの組が射影表
+//! （`status.rs::EXPECTED` と同値の [`EXPECTED_STATUS`]）と一致」を 1 箇所に集約し、
+//! 新規 `wire_code` が増えていないことを
+//! [`err4_projection_table_is_closed_over_all_error_classes`] で固定する。
 //!
-//! 個々の類型はこれまで各 Issue の層 A テスト（`http2_framing.rs`・
-//! `http11_limits.rs`・`http4_session*.rs`・`nosql2_search.rs` 等）に散在し、
-//! 一部は `wire_code` のみを検証し HTTP ステータスまでは検証していなかった。
-//! 本ファイルは「実要求で誘発 → `wire_code` と HTTP ステータスの組が射影表
-//! （`status.rs::EXPECTED` と同値の [`EXPECTED_STATUS`]）と一致」を 1 箇所に
-//! 集約し、あわせて「新規 `wire_code` が増えていない」ことを
-//! [`err4_projection_table_is_closed_over_all_error_classes`] で機械的に
-//! 固定する。production コードは変更しない（テスト専任）。
-//!
-//! 到達不能類型（`P0002`・`34000`・`42701`）の扱い（`42501` は DDL 実行権限の不足と、
-//! 行セキュリティポリシーの `WITH CHECK` 違反〔RLS-13・Issue #2280。`rls13_nosql_policy.rs`〕で
-//! 実要求から到達する）: NoSQL 表層は
-//! テナントをセッション（`SessionPrincipal::policy_context()`）からのみ
-//! 導出し、クライアント自己申告の `tenant_id` 相当値は JSON／ヘッダ／パス
-//! いずれの位置でも `42601` で先に拒否する（`gate.rs`・
-//! `session/middleware.rs`・`router.rs`）ため、`ForbiddenTenantMismatch`
-//! （`42501`）を実要求から誘発する経路が構造的に存在しない。`RowNotFound`
-//! （`P0002`）に対応する op（更新・削除系）も NoSQL 表層の許可リストに無い。
-//! `InvalidCursorName`（`34000`。WIRE-15・TASK-218）はカーソル
-//! （`DECLARE`／`FETCH`／`CLOSE`）専用の分類で、NoSQL 表層の `op` 許可
-//! リストにカーソル操作が無いため実要求からは到達しない。`DuplicateColumn`
-//! （`42701`。`ALTER TABLE ADD COLUMN` の列名重複。TASK-202・SQL-23・
-//! Issue #900）に対応する `op` も NoSQL 表層の許可リストに無い（DDL は
-//! NoSQL 表層の対象外）。これらはテナント境界の検査を緩める・バイパスする
-//! production 経路を新設せず（`.claude/rules/security.md` P0）、production
-//! の応答エンコーダ（`http::response::encode_error`。ルータ・各 op ハンドラ
-//! が実際に使う関数）を通したバイト列を実応答と同じパーサ
-//! （`http_common::parse_single_response`）で解析し、射影のみを検証する
-//! （[`err4_f_unreachable_classes_project_via_production_encoder`]）。
-//!
-//! `data` キー付き `XX000`（緊急応答。`RECOVER-5` (3)・ERR-5 ポインタ）も
-//! 同様に実要求からは到達不能: `http::response::encode_error_may_be_committed`
-//! を呼び出す production 経路が `http/` 配下に存在せず、commit 後 panic は
-//! RECOVER-5 の既存ガードが abort に倒すため（`http_insert_response_boundary.rs`
-//! で検証済み）。通常応答が `data` キーを含まないことは
-//! [`assert_projected`] が全テストで機械的に固定する。
+//! 到達不能類型: NoSQL 表層はテナントをセッションからのみ導出し、自己申告の
+//! `tenant_id` 相当値は JSON／ヘッダ／パスのどこでも `42601` で先に拒否する
+//! （`gate.rs`・`session/middleware.rs`・`router.rs`）ため `ForbiddenTenantMismatch`
+//! （`42501`）は誘発できない。`P0002`（更新・削除系 op）・`34000`（カーソル）・
+//! `42701`（DDL）に対応する op も許可リストに無い。これらは production の応答
+//! エンコーダ（`http::response::encode_error`）を通したバイト列を実応答と同じ
+//! パーサ（`http_common::parse_single_response`）で解析し、射影だけを検証する
+//! （[`err4_f_unreachable_classes_project_via_production_encoder`]。テナント境界を
+//! 緩める production 経路は新設しない: `.claude/rules/security.md` P0）。
+//! `data` キー付き `XX000`（緊急応答。RECOVER-5 (3)）も到達不能で、通常応答が `data`
+//! キーを含まないことは [`assert_projected`] が固定する。
 
 use crate::common;
 // SQL 表層の `CREATE TABLE` は暗黙の `id` を持たない採番方式の表を作る（TABLE-23・Issue #2199）。
@@ -183,8 +159,7 @@ fn new_core_with_foreign_key() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
 /// `new_core_with_foreign_key` と同じ流儀で SQL 表層からテーブルを作る。
 /// 宣言済みテーブルへの NoSQL `insert` は engine の単一検査点
 /// （`constraint::enforce_row_constraints_in_txn`）を通るため、CHECK 違反
-/// （`23514`）・CHECK の式評価エラー（オーナー判断 2026-09-28・Issue #1075）の
-/// いずれも実要求から到達可能になる。
+/// （`23514`）・CHECK の式評価エラーのいずれも実要求から到達可能になる。
 fn new_core_with_check_constraint() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("err4-http-projection-check");
     let guard = temp_db::CleanupGuard(path.clone());
@@ -687,17 +662,13 @@ fn err4_b_schema_violation_projects_42601_to_400() {
 
 // --- (c) op 語彙外 → 0A000／501 ---------------------------------------------
 //
-// 「語彙内だが未対応」の従来サブケース（aggregate の explain: true）は
-// NOSQL-10（Issue #765）の実装完了により `42601` へ写像されるようになり
-// 本クラスの例として成立しなくなったため撤去した（base ブランチ取り込みに
-// 伴う意味論変化。PR #832）。同じ理由で `delete` op も本クラスの fixture
-// から外した（Issue #875・NOSQL-12 で語彙へ加わったため、この fixture は
-// もう語彙外の例にならない。`engine` 未接続時の `update`／`delete` を含む
-// 全 op プレースホルダー応答は `crates/wire-server/src/http/query/gate.rs`
-// の単体テスト（`valid_scan_reaches_placeholder_response_when_engine_is_not_connected`
-// 等）で、`update`／`delete` の `engine` 接続済みでも placeholder に留まる
-// 契約は `valid_update_and_delete_reach_placeholder_even_when_engine_is_connected`
-// で別途固定済み）。
+// 語彙内の op（`aggregate` の `explain: true` は NOSQL-10 で `42601`、`delete` は
+// NOSQL-12 で語彙入り）はこのクラスの例にならない。`engine` 未接続時の
+// `update`／`delete` を含む全 op プレースホルダー応答は
+// `crates/wire-server/src/http/query/gate.rs` の単体テスト
+// （`valid_scan_reaches_placeholder_response_when_engine_is_not_connected` 等）で、
+// `update`／`delete` が `engine` 接続済みでも placeholder に留まる契約は
+// `valid_update_and_delete_reach_placeholder_even_when_engine_is_connected` で固定済み。
 
 #[test]
 fn err4_c_unsupported_op_projects_0a000_to_501() {
@@ -1451,13 +1422,13 @@ fn err4_f_referential_action_limit_reachable_via_nosql_delete() {
     assert_eq!(row_count, 20, "zero side effects: all 20 rows must remain");
 }
 
-/// オーナー判断（2026-09-28・Issue #1075、ERR-6・SQL-26・TABLE-16 ポインタ）:
 /// `CHECK` の式評価エラー（0 除算等）は NoSQL `insert` op からも `XX000`（500）
-/// ではなく通常の式評価と同じ `22012`（0 除算・400。Issue #1163）として到達可能であることを固定する
-/// （`engine::sql::check_constraint::CompiledChecks::enforce` →
+/// ではなく通常の式評価と同じ `22012`（0 除算・400）として到達可能であることを
+/// 固定する（ERR-6・SQL-26・TABLE-16 ポインタ）。経路は
+/// `engine::sql::check_constraint::CompiledChecks::enforce` →
 /// `TenantWriteError::CheckEvaluationFailed` → `EngineCore::
-/// execute_bound_insert_in_session` → `InsertError::Exec(SqlSurfaceError)` の
-/// 経路。値・テナントを含まない固定文言のまま）。
+/// execute_bound_insert_in_session` → `InsertError::Exec(SqlSurfaceError)`
+/// で、値・テナントを含まない固定文言のまま。
 #[test]
 fn err4_check_evaluation_failed_reachable_via_nosql_insert_projects_22012_not_xx000() {
     let (core, _guard) = new_core_with_check_constraint();

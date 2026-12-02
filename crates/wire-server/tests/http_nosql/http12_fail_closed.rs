@@ -1,34 +1,22 @@
-//! NoSQL 表層（`--surface nosql`）の複数接続結合テスト（Issue #749・
-//! TASK-173／HTTP-12。関連: `tests/wire_framing.rs` の WIRE-10 相当テスト
-//! （SQL wire 版）の HTTP 版）。
+//! NoSQL 表層（`--surface nosql`）の複数接続結合テスト（TASK-173／HTTP-12。関連:
+//! `tests/wire_framing.rs` の WIRE-10 相当テスト〔SQL wire 版〕の HTTP 版）。
 //!
-//! `http::conn::handle_connection_with`（Issue #747・PR #810）は不正フレーム
-//! でも応答を書いてから未読データを有界に読み捨ててクローズする
-//! （lingering close）。本ファイルは
-//! [`wire_server::http::listener::accept_loop_with_limiter`]（`PlaceholderRouter`
-//! 固定。フレーミング層専用のテストヘルパーであり production ルータ経由
-//! ではない。モジュール doc「フレーミング層テスト用」節参照）を経由し、
-//! 1 本の接続（A）が 3 種の不正フレームのいずれかを送っている最中・直後でも、
-//! 別の接続（B）が正常形の要求を完了できることを固定する。
+//! `http::conn::handle_connection_with` は不正フレームでも応答を書いてから未読
+//! データを有界に読み捨ててクローズする（lingering close）。本ファイルは
+//! [`wire_server::http::listener::accept_loop_with_limiter`]（フレーミング層専用の
+//! `PlaceholderRouter` 固定。production ルータ経由ではない）を経由し、1 本の接続（A）が
+//! 3 種の不正フレームのいずれかを送っている最中・直後でも、別の接続（B）が正常形の
+//! 要求を完了できることを固定する。
 //!
-//! ## 「B が成功」の定義（観測境界）
+//! 「B が成功」の定義（観測境界）: [`wire_server::http::conn::PlaceholderRouter`]
+//! （全パス `08P01` 固定）を意図的に使い続けるため（production ルータ経由の同型検証は
+//! `tests/nosql1_endpoint_routing.rs` が担う）、全段を読み切りルータへ到達した証跡として
+//! `message == "unknown request target"` を完全受信し、最終 read が `Ok(0)`
+//! （クリーンな EOF）で終わることを成功とする。production ルータでも `/v1/session`・
+//! `/v1/session/close`・`/v1/query` 以外の未知パスは同じバイト列の `08P01` のため成立する。
 //!
-//! 本ファイルは [`wire_server::http::conn::PlaceholderRouter`]（全パス
-//! `08P01` 固定）を意図的に使い続ける（production ルータ経由の同型検証は
-//! `tests/nosql1_endpoint_routing.rs`〔Issue #758〕が担う）。そのため
-//! ここでの「B が成功」は「要求行・ヘッダ・本文の全段を読み切りルータへ
-//! 到達した証跡として `message == "unknown request target"` を完全受信し、
-//! 最終 read が `Ok(0)`（クリーンな EOF）で終わること」で定義する。
-//! production ルータでは `/v1/session`・`/v1/session/close`・`/v1/query`
-//! 以外の未知パスも同じく `08P01`（`ROUTER_PLACEHOLDER_MESSAGE` と同一
-//! バイト列）のままであり、本ファイルの前提はそのまま成立する
-//! （Issue #758 実装記録参照）。
-//!
-//! ## EOF 判定規約
-//!
-//! `ConnectionReset`／`BrokenPipe` は「読み捨てずに RST した」失敗として
-//! 扱い、`Ok(0)` のみを合格とする（弱体化しない。`tests/http_limits.rs` と
-//! 同じ `assert_eof` 方針）。
+//! EOF 判定規約: `ConnectionReset`／`BrokenPipe` は「読み捨てずに RST した」失敗として
+//! 扱い、`Ok(0)` のみを合格とする（`tests/http_limits.rs` と同じ `assert_eof` 方針）。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -300,21 +288,11 @@ fn http12_content_length_shortfall_in_flight_does_not_block_other_connection() {
 /// こと）を確認する。A の送信直後に B を完了させ、その後 A を読む
 /// （逐次ではない到達順序）。
 ///
-/// ゴミバイト列の長さを `read_head` の内部バッファ長（`HEAD_BUF_LEN`＝
-/// `HEAD_BUF_LEN_FOR_TEST`）より確実に大きくしている（数バイトの
-/// マージンではなく 1 バッファ分丸ごと超過させる）。`read_head` は
-/// 要求行が `Malformed` と判定でき次第ループを抜けるが、判定前の
-/// `stream.read` 呼び出し自体は「バッファの空き全体」を読み取り範囲として
-/// 渡すため、ゴミが `HEAD_BUF_LEN_FOR_TEST` 以下だと最初の 1 回の read で
-/// カーネル受信バッファの中身をすべて読み切ってしまい得る（実装は正しい
-/// まま、未読データが 1 バイトも残らない）。その場合 drain-and-close の
-/// 読み捨てループは空ソケットを待つだけになり、drain 処理自体を省略・
-/// 破損させる回帰が起きてもこのテストは変わらず pass してしまう
-/// （検出力が無い）。ゴミを `HEAD_BUF_LEN_FOR_TEST` 超過長にすることで、
-/// `read_head` 側の read がどれだけ多くのバイトを一括で読めても
-/// バッファ容量（`HEAD_BUF_LEN_FOR_TEST`）を超えては読めない以上、
-/// 超過分は構造的にカーネル受信バッファに残り続け、drain が実際に
-/// 未読バイトを読み捨てる経路を毎回確実に踏む。
+/// ゴミは `read_head` の内部バッファ長（`HEAD_BUF_LEN_FOR_TEST`）より 1 バッファ
+/// 分超過させる。以下だと最初の read がカーネル受信バッファを読み切り得て未読
+/// データが残らず、drain が空ソケットを待つだけになり、drain を省略・破損させる
+/// 回帰を検出できない。超過分は構造的に受信バッファへ残るため、drain が未読
+/// バイトを読み捨てる経路を毎回踏む。
 #[test]
 fn http12_malformed_request_line_with_pending_bytes_still_delivers_response() {
     let (addr, limiter) = spawn_http_server(4, Duration::from_secs(10));
