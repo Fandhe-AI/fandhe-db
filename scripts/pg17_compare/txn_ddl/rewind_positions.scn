@@ -1,0 +1,84 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: ALTER COLUMN TYPE の後に ROLLBACK TO・ROLLBACK で戻した位置での拡張クエリ。
+# #3745 の rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it・failed_execute_marks_the_tx_failed_and_rollback_to_leaves_no_partial_state と
+# #3551 の rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window に対応する。
+Q CREATE TABLE t (id bigint PRIMARY KEY, ni integer)
+Q INSERT INTO t VALUES (1, 1)
+# --- (1) DDL より前の SAVEPOINT へ戻る
+Q BEGIN
+P r1 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q SAVEPOINT sp
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q ROLLBACK TO sp
+B r1p r1 2 2
+E r1p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- (2) DDL より後の SAVEPOINT へ戻る
+Q BEGIN
+P r2 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q SAVEPOINT sp
+Q ROLLBACK TO sp
+B r2p r2 3 3
+E r2p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- (3) 戻した後に積み直す
+Q BEGIN
+P r3 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q SAVEPOINT sp
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q ROLLBACK TO sp
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B r3p r3 4 4
+E r3p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- (4) ROLLBACK の後の autocommit
+P r4 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q ROLLBACK
+B r4p r4 5 5
+E r4p
+S
+Q SELECT id, ni FROM t ORDER BY id
+# --- (5) Execute の失敗（重複キー）から ROLLBACK TO で復帰し部分適用が残らない
+Q BEGIN
+P r5 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q SAVEPOINT sp
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B r5p r5 1 9
+E r5p
+S
+Q ROLLBACK TO sp
+Q SELECT id, ni FROM t ORDER BY id
+Q COMMIT
+# --- (6) Parse を DDL の窓で行い ROLLBACK・ROLLBACK TO の後に Bind・Execute
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+P r6 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q ROLLBACK
+B r6p r6 6 6
+E r6p
+S
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+P r7 INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q ROLLBACK TO sp
+B r7p r7 7 7
+E r7p
+S
+Q ROLLBACK
+Q SELECT id, ni FROM t ORDER BY id

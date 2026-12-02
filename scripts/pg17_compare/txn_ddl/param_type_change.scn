@@ -1,0 +1,351 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: ALTER COLUMN TYPE の後に流す拡張クエリの引数型の再推論（位置 4 種 × 列 3 種）。
+# #3745 の sql3745_param_type_matrix.rs に対応する。1 形 1 Tx で、Describe(S) の観測と Bind・Execute の観測を別 Tx にする。
+# 各形の DDL 前の D S の PARAMS は、宣言型つき Parse の期待値に宣言なしの PG 応答を使えるかの判断材料。
+# RETURNING 句の $n は本実装が Parse の段で 42601 になる既知の差なので入れない。
+Q CREATE TABLE t (id bigint PRIMARY KEY, ni integer, st text, bt bigint)
+Q INSERT INTO t (id) VALUES (1)
+# --- ni / insert_values
+Q BEGIN
+P ni_insert_values_d INSERT INTO t (id, ni) VALUES ($1, $2)
+D S ni_insert_values_d
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ni_insert_values_d
+S
+Q ROLLBACK
+Q BEGIN
+P ni_insert_values_e INSERT INTO t (id, ni) VALUES ($1, $2)
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ni_insert_values_p ni_insert_values_e 2 5
+E ni_insert_values_p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q INSERT INTO t (id, ni) VALUES (2, 5)
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- ni / update_set
+Q BEGIN
+P ni_update_set_d UPDATE t SET ni = $1 WHERE id = $2
+D S ni_update_set_d
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ni_update_set_d
+S
+Q ROLLBACK
+Q BEGIN
+P ni_update_set_e UPDATE t SET ni = $1 WHERE id = $2
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ni_update_set_p ni_update_set_e 5 1
+E ni_update_set_p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q UPDATE t SET ni = 5 WHERE id = 1
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- ni / where
+Q BEGIN
+P ni_where_d SELECT id FROM t WHERE ni = $1
+D S ni_where_d
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ni_where_d
+S
+Q ROLLBACK
+Q BEGIN
+P ni_where_e SELECT id FROM t WHERE ni = $1
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ni_where_p ni_where_e 5
+E ni_where_p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q SELECT id FROM t WHERE ni = 5
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- ni / on_conflict
+Q BEGIN
+P ni_on_conflict_d INSERT INTO t (id, ni) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET ni = t.ni + $2
+D S ni_on_conflict_d
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ni_on_conflict_d
+S
+Q ROLLBACK
+Q BEGIN
+P ni_on_conflict_e INSERT INTO t (id, ni) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET ni = t.ni + $2
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ni_on_conflict_p ni_on_conflict_e 1 5
+E ni_on_conflict_p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q INSERT INTO t (id, ni) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET ni = t.ni + 5
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- ni / on_conflict_unq
+Q BEGIN
+P ni_on_conflict_unq_d INSERT INTO t (id, ni) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET ni = ni + $2
+D S ni_on_conflict_unq_d
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ni_on_conflict_unq_d
+S
+Q ROLLBACK
+Q BEGIN
+P ni_on_conflict_unq_e INSERT INTO t (id, ni) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET ni = ni + $2
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ni_on_conflict_unq_p ni_on_conflict_unq_e 1 5
+E ni_on_conflict_unq_p
+S
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+Q INSERT INTO t (id, ni) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET ni = ni + 5
+Q SELECT id, ni FROM t ORDER BY id
+Q ROLLBACK
+# --- st / insert_values
+Q BEGIN
+P st_insert_values_d INSERT INTO t (id, st) VALUES ($1, $2)
+D S st_insert_values_d
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+D S st_insert_values_d
+S
+Q ROLLBACK
+Q BEGIN
+P st_insert_values_e INSERT INTO t (id, st) VALUES ($1, $2)
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+B st_insert_values_p st_insert_values_e 2 5
+E st_insert_values_p
+S
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+Q INSERT INTO t (id, st) VALUES (2, 5)
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+# --- st / update_set
+Q BEGIN
+P st_update_set_d UPDATE t SET st = $1 WHERE id = $2
+D S st_update_set_d
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+D S st_update_set_d
+S
+Q ROLLBACK
+Q BEGIN
+P st_update_set_e UPDATE t SET st = $1 WHERE id = $2
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+B st_update_set_p st_update_set_e 5 1
+E st_update_set_p
+S
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+Q UPDATE t SET st = 5 WHERE id = 1
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+# --- st / where
+Q BEGIN
+P st_where_d SELECT id FROM t WHERE st = $1
+D S st_where_d
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+D S st_where_d
+S
+Q ROLLBACK
+Q BEGIN
+P st_where_e SELECT id FROM t WHERE st = $1
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+B st_where_p st_where_e 5
+E st_where_p
+S
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+Q SELECT id FROM t WHERE st = 5
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+# --- st / on_conflict
+Q BEGIN
+P st_on_conflict_d INSERT INTO t (id, st) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET st = t.st + $2
+D S st_on_conflict_d
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+D S st_on_conflict_d
+S
+Q ROLLBACK
+Q BEGIN
+P st_on_conflict_e INSERT INTO t (id, st) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET st = t.st + $2
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+B st_on_conflict_p st_on_conflict_e 1 5
+E st_on_conflict_p
+S
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+Q INSERT INTO t (id, st) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET st = t.st + 5
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+# --- st / on_conflict_unq
+Q BEGIN
+P st_on_conflict_unq_d INSERT INTO t (id, st) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET st = st + $2
+D S st_on_conflict_unq_d
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+D S st_on_conflict_unq_d
+S
+Q ROLLBACK
+Q BEGIN
+P st_on_conflict_unq_e INSERT INTO t (id, st) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET st = st + $2
+S
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+B st_on_conflict_unq_p st_on_conflict_unq_e 1 5
+E st_on_conflict_unq_p
+S
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN st TYPE bigint USING st::bigint
+Q INSERT INTO t (id, st) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET st = st + 5
+Q SELECT id, st FROM t ORDER BY id
+Q ROLLBACK
+# --- bt / insert_values
+Q BEGIN
+P bt_insert_values_d INSERT INTO t (id, bt) VALUES ($1, $2)
+D S bt_insert_values_d
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+D S bt_insert_values_d
+S
+Q ROLLBACK
+Q BEGIN
+P bt_insert_values_e INSERT INTO t (id, bt) VALUES ($1, $2)
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+B bt_insert_values_p bt_insert_values_e 2 5
+E bt_insert_values_p
+S
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+Q INSERT INTO t (id, bt) VALUES (2, 5)
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+# --- bt / update_set
+Q BEGIN
+P bt_update_set_d UPDATE t SET bt = $1 WHERE id = $2
+D S bt_update_set_d
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+D S bt_update_set_d
+S
+Q ROLLBACK
+Q BEGIN
+P bt_update_set_e UPDATE t SET bt = $1 WHERE id = $2
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+B bt_update_set_p bt_update_set_e 5 1
+E bt_update_set_p
+S
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+Q UPDATE t SET bt = 5 WHERE id = 1
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+# --- bt / where
+Q BEGIN
+P bt_where_d SELECT id FROM t WHERE bt = $1
+D S bt_where_d
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+D S bt_where_d
+S
+Q ROLLBACK
+Q BEGIN
+P bt_where_e SELECT id FROM t WHERE bt = $1
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+B bt_where_p bt_where_e 5
+E bt_where_p
+S
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+Q SELECT id FROM t WHERE bt = 5
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+# --- bt / on_conflict
+Q BEGIN
+P bt_on_conflict_d INSERT INTO t (id, bt) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET bt = t.bt + $2
+D S bt_on_conflict_d
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+D S bt_on_conflict_d
+S
+Q ROLLBACK
+Q BEGIN
+P bt_on_conflict_e INSERT INTO t (id, bt) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET bt = t.bt + $2
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+B bt_on_conflict_p bt_on_conflict_e 1 5
+E bt_on_conflict_p
+S
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+Q INSERT INTO t (id, bt) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET bt = t.bt + 5
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+# --- bt / on_conflict_unq
+Q BEGIN
+P bt_on_conflict_unq_d INSERT INTO t (id, bt) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET bt = bt + $2
+D S bt_on_conflict_unq_d
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+D S bt_on_conflict_unq_d
+S
+Q ROLLBACK
+Q BEGIN
+P bt_on_conflict_unq_e INSERT INTO t (id, bt) VALUES ($1, NULL) ON CONFLICT (id) DO UPDATE SET bt = bt + $2
+S
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+B bt_on_conflict_unq_p bt_on_conflict_unq_e 1 5
+E bt_on_conflict_unq_p
+S
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t ALTER COLUMN bt TYPE text
+Q INSERT INTO t (id, bt) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET bt = bt + 5
+Q SELECT id, bt FROM t ORDER BY id
+Q ROLLBACK
