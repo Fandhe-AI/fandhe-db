@@ -4,7 +4,8 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`DROP TABLE`・`DROP INDEX` の後に、
 //! 残っている表への読み取り・DML が通ること、消した表・ビュー・索引の参照が DDL を積まない Tx の DROP 後と同じ
 //! SQLSTATE になること、COMMIT・ROLLBACK の後の状態、3 テナントで越境しないことを固定する。結線していない形
-//! （SEQUENCE・matview を道連れにした DROP、同名の再作成、INSERT トリガのある表）は固定文言の `0A000` のまま。
+//! （SEQUENCE・matview を道連れにした DROP、同名の再作成）は固定文言の `0A000` のまま。`INSERT ... VALUES` の
+//! トリガ発火は Issue #3770 で事前拒否を外した（`sql3770_txn_dropped_insert_triggers`）。
 
 use engine::core::EngineCore;
 use engine::embedding::HashingEmbedder;
@@ -676,22 +677,6 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
         "alice",
         "CREATE TABLE sq (id SERIAL PRIMARY KEY, body TEXT)",
     );
-    setup(
-        &core,
-        "alice",
-        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
-    );
-    setup(&core, "alice", "CREATE SCHEMA s");
-    setup(
-        &core,
-        "alice",
-        "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT)",
-    );
-    setup(
-        &core,
-        "alice",
-        "CREATE TRIGGER tt BEFORE INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
-    );
     let mut session = ddl_session();
     // ルーチン（セッション内の関数）は呼び出すセッションで定義する。
     core.execute_sql_in_session(
@@ -738,20 +723,6 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     assert_eq!(
         tx_rows(&core, "alice", &mut session, &mut txn, "SELECT id FROM u"),
         2
-    );
-    tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
-    // INSERT トリガのある表への INSERT。
-    begin(&core, "alice", &mut session, &mut txn);
-    tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
-    assert_eq!(
-        tx_code(
-            &core,
-            "alice",
-            &mut session,
-            &mut txn,
-            "INSERT INTO s.tt (id, body) VALUES (1, 'x') USING OPERATION_ID 'op-tt-1'"
-        ),
-        "0A000"
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     // ルーチン呼び出しを含む SELECT は拒否のまま（DROP の有無に関わらず DDL 後の既存の規則）。
