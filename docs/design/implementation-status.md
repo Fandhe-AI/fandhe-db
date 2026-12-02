@@ -2523,6 +2523,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
 
+**Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 本体 `create_table_as_body` は呼び出し元の write txn を受け取り begin・commit をしない。autocommit の包みが writer の取得と commit（効果が `Nothing` 以外で 1 回）を担う。write txn は 1 つだけ開く（旧 `record_ctas_noop` の 2 本目をやめた）。
+- 名前の衝突（`42P07`）は write txn 上で確定する（V3。`catalog::relation_name_exists_in`）。autocommit の判定順・SQLSTATE・台帳の照合順・確認点は不変。Tx 内の CTAS は引き続き `0A000`（受け皿 #3856・#3859・#3860・#3861）。
+
 ## Issue #3824（feat(engine): DDL 済みの Tx で消えた列を指す INSERT・UPDATE の SQLSTATE を PG17 の実測に揃える。SQL-80 のポインタ。親 #3697）
 
 - 決定: 再 Parse の照合が `$n` の型の食い違いを見つけたとき（Tx の版が食い違う場合に限る）、消えた列は名前を含まない固定文言の `42703`（`SqlSurfaceError::PreparedColumnVanished`）、Parse 時の型で再解析した結果が型の食い違いなら `42804`・`42883` を返す。それ以外は従来の `0A000`。拒否の地点は変えず受理は広げない。実装は `crates/engine/src/core/refresh_param_diag.rs`

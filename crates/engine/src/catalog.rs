@@ -19910,6 +19910,16 @@ pub(crate) fn index_exists_in_source<R: crate::storage::read_source::ReadSource>
     }
 }
 
+/// `name` が表・ビュー・matview・索引のいずれかとして登録済みかを読み取り源で判定する。
+/// [`Storage::relation_name_exists`] と同じ 4 種を見る（SEQUENCE は含まない）。`CREATE TABLE ... AS` の
+/// write txn 上の名前確定（SQL-52・V3）が使う。write txn に対しても表を作らず、確認点も持たない。
+pub(crate) fn relation_name_exists_in<R: crate::storage::read_source::ReadSource>(
+    src: &R,
+    name: &str,
+) -> Result<bool> {
+    Ok(relation_exists_in_source(src, name)? || index_exists_in_source(src, name)?)
+}
+
 /// [`Storage::get_table_schema`]・[`crate::arena::VectorArena::build`]（TASK-87、
 /// 対象ビヘイビア: TABLE-8）が共有するトランザクションスコープの実装本体。
 /// `pub(crate)` で公開し、`arena.rs` が単一の `read_txn` 上でスキーマ取得と
