@@ -244,8 +244,13 @@ fn name_checks_follow_the_write_txn() {
     .unwrap_err();
     assert_eq!(err.wire_code(), "42P07");
     tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
+}
 
-    // 同じ Tx で DROP した名前の再作成は成功し、`removed` の印で以降の非 DDL 文は閉じる。
+/// 同じ Tx で DROP した名前の再作成は成功し、`removed` の印で以降の非 DDL 文は閉じる。
+#[test]
+// tracked: #3693
+fn recreating_a_dropped_name_marks_removed() {
+    let (core, _g) = world("sql3860-recreate");
     auto_ok(&core, "alice", "CREATE TABLE gone_t (n INTEGER)");
     let mut s = ddl_session();
     let mut t = core.new_session_transaction();
