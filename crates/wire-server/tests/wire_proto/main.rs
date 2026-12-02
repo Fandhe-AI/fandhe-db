@@ -19,6 +19,7 @@ mod sql3737_txn_update_delete_triggers;
 mod sql3738_txn_truncate_triggers;
 mod sql3740_txn_drop_constraint;
 mod sql3745_txn_param_type_change;
+mod sql3770_txn_dropped_insert_triggers;
 mod sql38_set_transaction;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;

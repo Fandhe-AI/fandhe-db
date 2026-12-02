@@ -514,7 +514,7 @@ pub(super) fn check_post_ddl_statement(
         // 形（下の `post_ddl_insert_select_inner_allowed`。Issue #3695 でルーチン呼び出し・matview・集計＋窓を足した）に限る。
         // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3769）。再帰 CTE・
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
-        // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `INSERT ... VALUES` と同じ規則で行う。
+        // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `dropped` の Tx に限り行う（#3771 で撤去予定）。
         ParsedSql::InsertSelect(v) => {
             !removed && !schema_changed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
@@ -612,8 +612,8 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`check_post_ddl_triggers` の対象外のため
-    // INSERT のトリガ判定を通らない。`COPY` の宛先解決も消えた名前を結線していないため拒否する（受け皿は #3533）。
+    // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`COPY` の宛先解決も消えた名前を
+    // 結線しておらず、INSERT のトリガ判定（`check_post_ddl_triggers`）の対象外のため拒否する（受け皿は #3773）。
     if txn.ddl_schema_changed()
         || txn.ddl_removed()
         || txn.ddl_dropped()
@@ -679,14 +679,15 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// `dropped` の Tx の `INSERT` と、DDL 済みの Tx の `UPDATE ... FROM`（Issue #3718）が、トリガを発火しうるなら
-/// `0A000` で拒否する（Issue #3546。残る拒否の受け皿は #3692）。
+/// `dropped` の Tx の `INSERT ... SELECT`（受け皿は #3771）と、DDL 済みの Tx の `UPDATE ... FROM`（#3718）・
+/// `DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、トリガを発火しうるなら `0A000` で拒否する
+/// （Issue #3546）。`INSERT ... VALUES` 起点は Issue #3770 で事前拒否を外した。
 /// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
 /// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
 /// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
 /// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
-/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT` 起点の発火も
-/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719）。呼び出し元は `execute_in_active_txn_inner`
+/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT ... VALUES` 起点の発火も
+/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719・#3770）。呼び出し元は `execute_in_active_txn_inner`
 /// （簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
 ///
 /// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
@@ -714,21 +715,10 @@ pub(super) fn check_post_ddl_triggers(
     let parsed = parsed.peel_session_route();
     // (起点の表, 起点のイベント)
     let (targets, op_bits): (Vec<String>, u8) = match parsed {
-        // Issue #3549: 表・索引を DROP した Tx（`dropped`）の `INSERT` は、トリガ本体の名前解決が確定済みカタログで
-        // 消した表を引きうるため、INSERT のトリガがあれば拒否する（受け皿は #3533）。`ON CONFLICT DO UPDATE` は
-        // UPDATE のトリガも数える（保守的）。`dropped` でない Tx の `INSERT` は main と同じく判定しない。
-        ParsedSql::Insert(stmt) if txn.ddl_dropped() => {
-            let mut bits = TriggerEvents::INSERT;
-            if matches!(
-                stmt.on_conflict.as_ref().map(|c| &c.action),
-                Some(crate::sql::allowlist::OnConflictAction::DoUpdate { .. })
-            ) {
-                bits |= TriggerEvents::UPDATE;
-            }
-            (vec![stmt.table_name.clone()], bits)
-        }
-        // Issue #3548・#3549: `INSERT ... SELECT` も `INSERT ... VALUES` と同じ規則で判定する（`dropped` の Tx に限る。
-        // 内側 SELECT の評価はトリガ本体と無関係のため、対象表の INSERT（と `ON CONFLICT DO UPDATE` の UPDATE）だけを数える）。
+        // Issue #3770: `dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE` を含む）は事前拒否せず、実行本体の
+        // 発火に任せる。トリガの計画・本体の名前解決は write txn を読み（#3719）、確定させた世界と同じ結果になる。
+        // Issue #3548・#3549: `INSERT ... SELECT` は `dropped` の Tx に限り、対象表の INSERT（と `ON CONFLICT DO UPDATE`
+        // の UPDATE）のトリガを数えて拒否する（`INSERT ... VALUES` は #3770 で実行本体の発火へ移した。撤去は #3771）。
         ParsedSql::InsertSelect(v) if txn.ddl_dropped() => {
             let mut bits = TriggerEvents::INSERT;
             if matches!(

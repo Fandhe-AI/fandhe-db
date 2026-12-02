@@ -2473,3 +2473,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3736（feat(engine): DDL 済みの Tx で MERGE を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3736 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。対象・元とも実表の簡易クエリの `MERGE` を、共有 write txn から束縛して受理する（`bind_merge_stmt_in_writer`）。許可リスト・WHEN 句のイベントに応じたトリガの事前拒否・簡易クエリ専用ゲートを同じコミットで結線し、ビュー・部分クエリ・拡張クエリ・`EXPLAIN` は固定文言の `0A000` のまま。
 
 - テスト: `sql3736_txn_merge.rs`（新設）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の MERGE の行を受理（簡易）・拒否（拡張）へ更新し、wire に受理テスト 2 本を追加。
+
+**Issue #3770（feat(engine): DDL 済みの Tx で dropped の後の INSERT ... VALUES のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3770 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の `Insert` の腕を外し、`dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）を実行本体の発火に任せる。`INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕は残す。
+
+- テスト: `sql3770_txn_dropped_insert_triggers.rs`（engine・wire-server。新設）。`sql3549_txn_after_drop.rs`・`sql3721_txn_explain_after_drop.rs` を受理へ更新。
