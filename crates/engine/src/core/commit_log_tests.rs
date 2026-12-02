@@ -591,3 +591,166 @@ fn repeated_write_txns_are_never_rejected_by_a_reused_frame_address() {
         crate::recovery::commit_boundary::commit(w).expect("a normal commit must not be rejected");
     }
 }
+// --- ROLLBACK TO と commit 記録の足跡・上限超過（Issue #3709） -----------------------------------
+
+/// 上限 `max_per_commit` つきの core。表 `ca`・`cb` に加え、DDL 用の `c0`〜`c9` を持つ。
+fn rollback_core(tag: &str, max_per_commit: usize) -> (EngineCore, CleanupGuard) {
+    let limits = Limits {
+        max_per_commit,
+        ..Limits::default()
+    };
+    let (core, guard) = new_core_with(tag, Some(limits));
+    for i in 0..10 {
+        core.storage
+            .create_table(&schema(&format!("c{i}")))
+            .expect("create table");
+    }
+    (core, guard)
+}
+
+/// `steps` を 1 つの明示 Tx で流し、最初に失敗した文とその wire_code を返す（すべて成功なら `None`）。
+fn run_steps(core: &EngineCore, tenant: &str, steps: &[String]) -> Option<(String, &'static str)> {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    let mut txn = core.new_session_transaction();
+    steps.iter().find_map(|sql| {
+        core.execute_sql_in_txn(&ctx(tenant), &mut session, &mut txn, sql)
+            .err()
+            .map(|e| (sql.clone(), e.wire_code()))
+    })
+}
+
+fn alter_all() -> Vec<String> {
+    alter_range(0, 10, "extra")
+}
+
+fn alter_range(from: usize, to: usize, col: &str) -> Vec<String> {
+    (from..to)
+        .map(|i| format!("ALTER TABLE c{i} ADD COLUMN {col} TEXT"))
+        .collect()
+}
+
+/// `INSERT`（savepoint の前の書き込み）→ `mid` → COMMIT の手順。
+fn steps_with(mid: &[String]) -> Vec<String> {
+    let mut steps = vec!["BEGIN".to_string(), insert("ca", 1, "op-before")];
+    steps.extend(mid.iter().cloned());
+    steps.push("COMMIT".to_string());
+    steps
+}
+
+fn savepoint_then(stmts: Vec<String>, rollback: bool) -> Vec<String> {
+    let mut v = vec!["SAVEPOINT s".to_string()];
+    v.extend(stmts);
+    if rollback {
+        v.push("ROLLBACK TO s".to_string());
+    }
+    v
+}
+
+/// 参照手順（`ROLLBACK TO` 区間なし）が通る最小の上限 `M0`。
+fn minimal_per_commit(reference: &[String]) -> usize {
+    (1..=64)
+        .find(|&m| {
+            let (core, _g) = rollback_core("clog-rb-probe", m);
+            run_steps(&core, "tenant-a", reference).is_none()
+        })
+        .expect("a limit that fits the reference")
+}
+
+fn outcome(tag: &str, m: usize, steps: &[String]) -> Option<(String, &'static str)> {
+    let (core, _g) = rollback_core(tag, m);
+    run_steps(&core, "tenant-a", steps)
+}
+
+fn refused() -> Option<(String, &'static str)> {
+    Some(("COMMIT".to_string(), "54000"))
+}
+
+/// Issue #3709: savepoint より後の DDL で `max_per_commit` を超えても、`ROLLBACK TO` で下りて COMMIT が通る。
+/// 境界は `M0`（参照が通る最小）で通り `M0 - 1` で `54000`。取り消さずに残す手順は `M0` で `54000`。
+#[test]
+fn rollback_to_releases_the_per_commit_overflow_of_the_undone_ddl() {
+    let reference = steps_with(&[]);
+    let m0 = minimal_per_commit(&reference);
+    assert!(m0 >= 2, "m0={m0}");
+    let with_rollback = steps_with(&savepoint_then(alter_all(), true));
+    let without_rollback = steps_with(&savepoint_then(alter_all(), false));
+    assert_eq!(
+        outcome("clog-rb-kept", m0, &without_rollback),
+        refused(),
+        "the fixture must overflow without ROLLBACK TO"
+    );
+    assert_eq!(outcome("clog-rb-at", m0, &with_rollback), None);
+    assert_eq!(outcome("clog-rb-below", m0 - 1, &with_rollback), refused());
+}
+
+/// 戻した後に上限ちょうどまで足すと通り、1 つ超えると `54000`。
+#[test]
+fn rollback_to_then_adding_up_to_the_per_commit_limit_fits_and_one_more_is_refused() {
+    let after = |n: usize| -> Vec<String> {
+        let mut mid = savepoint_then(alter_all(), true);
+        mid.extend(alter_range(0, n, "again"));
+        steps_with(&mid)
+    };
+    let m1 = minimal_per_commit(&steps_with(&alter_range(0, 1, "again")));
+    assert_eq!(outcome("clog-rb-exact", m1, &after(1)), None);
+    assert_eq!(outcome("clog-rb-exact-over", m1, &after(2)), refused());
+}
+
+/// savepoint より前に上限を超えた Tx は、`ROLLBACK TO` の後も COMMIT が `54000`。
+#[test]
+fn rollback_to_keeps_a_per_commit_overflow_raised_before_the_savepoint() {
+    let mut mid = alter_all();
+    mid.extend(savepoint_then(
+        vec!["ALTER TABLE cb ADD COLUMN x TEXT".into()],
+        true,
+    ));
+    assert_eq!(outcome("clog-rb-before", 3, &steps_with(&mid)), refused());
+}
+
+/// 並行 Tx B が `cb` を読んでから A が COMMIT し、B が別表へ書いたときの B の結果（`Err` は wire_code）。
+fn concurrent_reader_of_cb(
+    tag: &str,
+    max_per_commit: usize,
+    steps: &[String],
+) -> Result<(), &'static str> {
+    let (core, _g) = rollback_core(tag, max_per_commit);
+    let mut session_b = SessionState::default();
+    let mut txn_b = core.new_session_transaction();
+    for sql in ["BEGIN", "SELECT n FROM cb"] {
+        core.execute_sql_in_txn(&ctx("tenant-b"), &mut session_b, &mut txn_b, sql)
+            .expect("b reads");
+    }
+    assert_eq!(run_steps(&core, "tenant-a", steps), None);
+    core.execute_sql_in_txn(
+        &ctx("tenant-b"),
+        &mut session_b,
+        &mut txn_b,
+        &insert("ca", 9, "b-w"),
+    )
+    .map(|_| ())
+    .map_err(|e| e.wire_code())
+}
+
+/// 上限を超えても前の DDL 印は残り、`ROLLBACK TO` の後に並行 Tx が競合（`40001`）を受ける。
+#[test]
+fn rollback_to_after_the_overflow_keeps_the_ddl_before_the_savepoint_as_a_conflict() {
+    let before_ddl = vec!["ALTER TABLE cb ADD COLUMN kept TEXT".to_string()];
+    let m0 = minimal_per_commit(&steps_with(&before_ddl));
+    let mut mid = before_ddl;
+    mid.extend(savepoint_then(alter_all(), true));
+    assert_eq!(
+        concurrent_reader_of_cb("clog-rb-conflict", m0, &steps_with(&mid)),
+        Err("40001")
+    );
+}
+
+/// 取り消した書き込み（savepoint より後の行の足跡）は競合に載らない。
+#[test]
+fn rollback_to_removes_the_row_footprint_of_the_undone_write() {
+    let mid = savepoint_then(vec![insert("cb", 5, "undone")], true);
+    assert_eq!(
+        concurrent_reader_of_cb("clog-rb-rows", 1000, &steps_with(&mid)),
+        Ok(())
+    );
+}

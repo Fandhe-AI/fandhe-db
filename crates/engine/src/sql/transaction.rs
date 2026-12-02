@@ -1502,14 +1502,14 @@ impl<'e> SessionTransaction<'e> {
                 .map_or(0, crate::storage::commit_log::sequence_restart_mark),
             // writer が無ければ frame も無く、後から取得される writer の足跡は全部 savepoint より後
             // （水位 0 へ戻すのが正しい）。
-            change_log_events: active
+            change_log: active
                 .writer
                 .as_deref()
-                .map_or(0, crate::storage::change_log::event_mark),
-            commit_log_ddl_marks: active
+                .map_or_else(Default::default, crate::storage::change_log::capture_mark),
+            commit_log: active
                 .writer
                 .as_deref()
-                .map_or(0, crate::storage::commit_log::ddl_mark),
+                .map_or_else(Default::default, crate::storage::commit_log::footprint_mark),
         }
     }
 
@@ -1659,12 +1659,12 @@ impl<'e> SessionTransaction<'e> {
     ///
     /// `operation_id` の Tx 内登録は水位まで戻す（Issue #1944）。
     ///
-    /// commit 記録の足跡のうち、変更ログの表イベントと DDL 印は savepoint 時点の水位へ戻す
-    /// （Issue #3622。取り消した DDL が COMMIT の全行記録・競合判定に残らない）。
+    /// 変更ログ（表イベント・書いたキー・キー数/キー量/イベント数の上限超過）と commit 記録の足跡（表の要素・行の足跡・
+    /// DDL 印・`max_per_commit` の超過）は savepoint 時点の水位へ戻す（Issue #3622・#3709。取り消した DDL・書き込みが
+    /// COMMIT の記録・競合判定に残らず、取り消した文の分で COMMIT が `54000` にならない）。savepoint より前に超過
+    /// していた Tx、ロック汚染・公開表の満杯・足跡を取れない書き込みは戻さない（fail-closed）。
     ///
-    /// 戻さないもの: commit 記録の行の足跡（巻き戻した行の足跡が
-    /// 残り、他の明示 Tx が余分に `40001` を受けうる安全側の過剰。偽陰性は生まない）、
-    /// 変更ログの書いたキー（上位集合でよい）、採番状態（`SequenceAllocator`・`currval`。PostgreSQL と同じく非トランザクショナルで、
+    /// 戻さないもの: 変更ログの `rolled_back`（上位集合）、採番状態（`SequenceAllocator`・`currval`。PostgreSQL と同じく非トランザクショナルで、
     /// 全体 `ROLLBACK` と同じ扱い）。
     pub fn rollback_to_savepoint(
         &mut self,
@@ -1850,12 +1850,13 @@ impl<'e> SessionTransaction<'e> {
         // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
         active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
-        // commit 記録の足跡（変更ログの表イベントと DDL 印）も savepoint 時点へ戻す（Issue #3622）。
-        // 基底への復元と差分の再適用（`table_image::apply` の表削除は `Dropped` を積まない）の後に行い、
-        // savepoint より前の DDL の足跡だけが水位までで残る。
+        // 変更ログ（表イベント・キー・上限超過）と commit 記録の足跡（要素・DDL 印・上限超過）も savepoint 時点へ
+        // 戻す（Issue #3622・#3709）。基底への復元と差分の再適用の後に、成功した場合だけ 1 回行う。
+        // 前提: この復元の中（`table_image::apply`）は捕捉つきの書き込み（キーを積む書き込み）をせず、
+        // `Dropped` も積まない。積むと、水位の適用がその分のキーを捨てすぎる。
         if let Some(writer) = active.writer.as_deref() {
-            crate::storage::change_log::rollback_events_to(writer, marks.change_log_events);
-            crate::storage::commit_log::rollback_ddl_to(writer, marks.commit_log_ddl_marks);
+            crate::storage::change_log::rollback_capture_to(writer, marks.change_log);
+            crate::storage::commit_log::rollback_footprint_to(writer, marks.commit_log);
             // 取り消した RESTART の時代を捨てる。残った時代のカーソルは戻さない（Issue #3702）。
             crate::storage::commit_log::rollback_sequence_restarts_to(
                 writer,

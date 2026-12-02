@@ -429,16 +429,40 @@ impl Drop for SnapshotRegistration {
 // 書き込みトランザクション単位の frame（行の足跡の収集）
 // ---------------------------------------------------------------------------
 
+/// 足跡へ「新しく立った」ものの取り消しの記録（Issue #3625・#3709）。`ROLLBACK TO` が水位より後の分を逆順に
+/// 取り消して足跡を savepoint 時点へ戻すための仕訳。要素数を増やすもの（表・Public・Private）と DDL 印だけを積む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Undo {
+    /// 表の要素の新規作成（要素 +1）。
+    Table(Box<str>),
+    /// 表の Public 行の足跡が false から true に変わった（要素 +1）。
+    Public(Box<str>),
+    /// 表の Private 行の足跡にテナントが加わった（要素 +1）。
+    Private(Box<str>, Box<str>),
+    /// DDL 印が false から true に変わった（要素数は変えない）。
+    Ddl(Box<str>),
+}
+
+/// `SAVEPOINT` が控える足跡の水位（Issue #3709）。`WriteMarks` が持ち、[`rollback_footprint_to`] が戻す。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FootprintMark {
+    /// 取り消しの記録の長さ。
+    len: usize,
+    /// savepoint の時点で 1 commit の上限を超えていたか（戻しても下ろさない）。
+    overflowed: bool,
+}
+
 #[derive(Default)]
 struct FrameState {
     tables: HashMap<Box<str>, TableFootprint>,
-    /// DDL 印が false から true に変わった表の順（`ROLLBACK TO` が水位まで戻す。Issue #3625）。
-    /// 印は単調に立つだけなので、各表は高々 1 回だけ現れる。
-    ddl_order: Vec<Box<str>>,
+    /// 新しく立った足跡・DDL 印の取り消しの記録（`ROLLBACK TO` が水位まで逆順に取り消す。Issue #3625・#3709）。
+    /// 長さは要素数＋DDL 印の数以下で、上限超過の後は積まないため約 2×(上限+1) で止まる。
+    undo: Vec<Undo>,
     elements: usize,
-    /// 1 commit の上限を超えた。
+    /// 1 commit の上限を超えた。上限超過では積んだ足跡を捨てない（上限内に収まっており、`ROLLBACK TO` が
+    /// savepoint 時点へ戻したとき前の足跡が残っている必要があるため。Issue #3709）。
     overflow: bool,
-    /// 足跡を取れない書き込み（ヘッダを読めない行など）があった。
+    /// 足跡を取れない書き込み（ヘッダを読めない行など）があった。`ROLLBACK TO` でも戻さない。
     unrecordable: bool,
     /// `ALTER SEQUENCE ... RESTART` した SEQUENCE の Tx 専用カーソル（Issue #3702）。足跡の上限・競合判定とは
     /// 無関係で、`check_overflow` も捨てない。
@@ -465,15 +489,19 @@ impl Frame {
     fn entry_mut<'a>(
         st: &'a mut FrameState,
         table: &str,
-    ) -> Option<(&'a mut TableFootprint, &'a mut usize)> {
+    ) -> Option<(&'a mut TableFootprint, &'a mut usize, &'a mut Vec<Undo>)> {
         if !st.tables.contains_key(table) {
             st.tables.insert(table.into(), TableFootprint::default());
             st.elements = st.elements.saturating_add(1);
+            st.undo.push(Undo::Table(table.into()));
         }
         let FrameState {
-            tables, elements, ..
+            tables,
+            elements,
+            undo,
+            ..
         } = st;
-        tables.get_mut(table).map(|t| (t, elements))
+        tables.get_mut(table).map(|t| (t, elements, undo))
     }
 
     fn touch(&self, table: &str) {
@@ -492,18 +520,20 @@ impl Frame {
         if st.overflow {
             return;
         }
-        if let Some((fp, elements)) = Self::entry_mut(&mut st, &table) {
+        if let Some((fp, elements, undo)) = Self::entry_mut(&mut st, &table) {
             match visibility {
                 Visibility::Public => {
                     if !fp.public {
                         fp.public = true;
                         *elements = elements.saturating_add(1);
+                        undo.push(Undo::Public(table.as_ref().into()));
                     }
                 }
                 Visibility::Private => {
                     if !fp.private_tenants.contains(tenant) {
                         fp.private_tenants.insert(tenant.into());
                         *elements = elements.saturating_add(1);
+                        undo.push(Undo::Private(table.as_ref().into(), tenant.into()));
                     }
                 }
             }
@@ -517,47 +547,68 @@ impl Frame {
         if st.overflow {
             return;
         }
-        let mut newly = false;
-        if let Some((fp, _)) = Self::entry_mut(&mut st, &table) {
-            newly = !fp.ddl;
-            fp.ddl = true;
-        }
-        if newly {
-            st.ddl_order.push(table.as_ref().into());
+        if let Some((fp, _, undo)) = Self::entry_mut(&mut st, &table) {
+            if !fp.ddl {
+                fp.ddl = true;
+                undo.push(Undo::Ddl(table.as_ref().into()));
+            }
         }
         self.check_overflow(&mut st);
     }
 
-    /// 現在の DDL 印の水位（新しく立った印の個数）。
-    fn ddl_mark(&self) -> usize {
-        self.lock().ddl_order.len()
+    /// 現在の足跡の水位（取り消しの記録の長さと、上限超過済みか）。
+    fn footprint_mark(&self) -> FootprintMark {
+        let st = self.lock();
+        FootprintMark {
+            len: st.undo.len(),
+            overflowed: st.overflow,
+        }
     }
 
-    /// `mark` より後に新しく立った DDL 印だけを外す。印を外した表の行の足跡・表の要素
-    /// （written な表の結線）は残す（安全側。偽陰性を生まない）。
-    fn rollback_ddl_to(&self, mark: usize) {
+    /// `mark` より後に足した足跡（表・Public・Private の要素と DDL 印）を逆順にすべて取り消し、足跡を
+    /// savepoint 時点へ戻す（Issue #3709）。取り消した書き込みは redb の復元で確定しないため、足跡から外しても
+    /// 並行 Tx の偽陰性は生まない。上限超過は savepoint 時点で超過していなければ下ろす。`unrecordable` は戻さない。
+    fn rollback_footprint_to(&self, mark: FootprintMark) {
         let mut st = self.lock();
-        if st.ddl_order.len() <= mark {
-            return;
-        }
-        let undone: Vec<Box<str>> = st.ddl_order.drain(mark..).collect();
-        for name in undone {
-            if let Some(fp) = st.tables.get_mut(&name) {
-                fp.ddl = false;
+        while st.undo.len() > mark.len {
+            let Some(entry) = st.undo.pop() else { break };
+            match entry {
+                Undo::Ddl(name) => {
+                    if let Some(fp) = st.tables.get_mut(&name) {
+                        fp.ddl = false;
+                    }
+                }
+                Undo::Public(name) => {
+                    if let Some(fp) = st.tables.get_mut(&name) {
+                        fp.public = false;
+                    }
+                    st.elements = st.elements.saturating_sub(1);
+                }
+                Undo::Private(name, tenant) => {
+                    if let Some(fp) = st.tables.get_mut(&name) {
+                        fp.private_tenants.remove(&tenant);
+                    }
+                    st.elements = st.elements.saturating_sub(1);
+                }
+                Undo::Table(name) => {
+                    st.tables.remove(&name);
+                    st.elements = st.elements.saturating_sub(1);
+                }
             }
         }
+        // 下ろすのは「savepoint 時点で超過しておらず、戻した後の要素数が上限内」のときだけ（fail-closed）。
+        st.overflow = st.overflow && (mark.overflowed || st.elements > self.max_per_commit);
     }
 
     fn mark_unrecordable(&self) {
         self.lock().unrecordable = true;
     }
 
+    /// 上限を超えたら印を立て、以降は積まない。積んだ足跡は捨てない（上限内に収まっており、メモリの上限は
+    /// 変わらない。`ROLLBACK TO` が戻すため。commit は `overflow` を先に見て拒否する）。
     fn check_overflow(&self, st: &mut FrameState) {
         if st.elements > self.max_per_commit {
             st.overflow = true;
-            // 以降は積まない。メモリを無制限に使わないよう既に積んだ分も捨てる。
-            st.tables.clear();
-            st.ddl_order.clear();
         }
     }
 }
@@ -683,17 +734,17 @@ pub(crate) fn ddl_tables_for_test(write_txn: &redb::WriteTransaction) -> Option<
     Some(tables)
 }
 
-/// 現在の DDL 印の水位。frame が無い write トランザクションでは 0（`SAVEPOINT` が
-/// `WriteMarks` へ控え、[`rollback_ddl_to`] が戻す。Issue #3625）。
-pub(crate) fn ddl_mark(write_txn: &redb::WriteTransaction) -> usize {
-    frame_for(write_txn).map_or(0, |f| f.ddl_mark())
+/// 現在の足跡の水位。frame が無い write トランザクションでは default（`SAVEPOINT` が `WriteMarks` へ控え、
+/// [`rollback_footprint_to`] が戻す。Issue #3625・#3709）。
+pub(crate) fn footprint_mark(write_txn: &redb::WriteTransaction) -> FootprintMark {
+    frame_for(write_txn).map_or_else(FootprintMark::default, |f| f.footprint_mark())
 }
 
-/// `ROLLBACK TO` が呼ぶ。`mark` より後に立った DDL 印を外し、取り消した DDL を `CommitSession::prepare` の
-/// 記録（他の Tx の競合判定）へ載せない。savepoint より前の印は残す。
-pub(crate) fn rollback_ddl_to(write_txn: &redb::WriteTransaction, mark: usize) {
+/// `ROLLBACK TO` が呼ぶ。`mark` より後に足した足跡・DDL 印・上限超過を取り消し、取り消した書き込みを
+/// `CommitSession::prepare` の記録（他の Tx の競合判定）へ載せない。savepoint より前の足跡は残す。
+pub(crate) fn rollback_footprint_to(write_txn: &redb::WriteTransaction, mark: FootprintMark) {
     if let Some(frame) = frame_for(write_txn) {
-        frame.rollback_ddl_to(mark);
+        frame.rollback_footprint_to(mark);
     }
 }
 
@@ -909,36 +960,106 @@ mod tests {
         }
     }
 
-    /// Issue #3625: DDL 印の水位への戻し。savepoint より前の印は残り、同じ表に前後で印があっても前の分は
-    /// 外れない。行の足跡と表の要素は残る（結線漏れにしない）。同じ水位への複数回の戻しも冪等。
+    fn frame_with_limit(max_per_commit: usize) -> Frame {
+        Frame {
+            state: Mutex::new(FrameState::default()),
+            max_per_commit,
+        }
+    }
+
+    /// 足跡の観測用の写し（表名 → (public, private_tenants, ddl)）と要素数。
+    type FootprintView = Vec<(String, bool, Vec<String>, bool)>;
+
+    fn snapshot(f: &Frame) -> (FootprintView, usize) {
+        let st = f.lock();
+        let mut v: Vec<_> = st
+            .tables
+            .iter()
+            .map(|(n, fp)| {
+                (
+                    n.to_string(),
+                    fp.public,
+                    fp.private_tenants.iter().map(|t| t.to_string()).collect(),
+                    fp.ddl,
+                )
+            })
+            .collect();
+        v.sort();
+        (v, st.elements)
+    }
+
+    /// Issue #3625・#3709: 足跡の水位への戻し。savepoint より前の足跡・DDL 印は残り、同じ表に前後で印があっても
+    /// 前の分は外れない。後で足した表の要素・行の足跡・印はすべて外れる。同じ水位への複数回の戻しも冪等。
     #[test]
-    fn rollback_ddl_to_clears_only_marks_raised_after_the_mark() {
+    fn rollback_footprint_to_restores_the_footprint_at_the_mark() {
         let f = frame();
         f.add_ddl("Before");
         f.add_row("both", "t1", Visibility::Private);
         f.add_ddl("both");
-        let mark = f.ddl_mark();
-        assert_eq!(mark, 2);
+        let mark = f.footprint_mark();
+        let at_mark = snapshot(&f);
         f.add_ddl("before");
         f.add_ddl("BOTH");
+        f.add_row("both", "t2", Visibility::Private);
+        f.add_row("both", "t3", Visibility::Public);
         f.add_ddl("after");
         f.add_row("after", "t1", Visibility::Private);
-        assert_eq!(f.ddl_mark(), 3);
+        f.touch("touched");
+        assert_ne!(snapshot(&f), at_mark);
         for _ in 0..2 {
-            f.rollback_ddl_to(mark);
-            let st = f.lock();
-            assert!(st.tables["before"].ddl);
-            assert!(st.tables["both"].ddl);
-            assert!(!st.tables["after"].ddl);
-            assert!(st.tables["after"].private_tenants.contains("t1"));
-            assert_eq!(st.ddl_order.len(), mark);
+            f.rollback_footprint_to(mark);
+            assert_eq!(snapshot(&f), at_mark);
+            assert_eq!(f.footprint_mark(), mark);
         }
-        // 戻した後に再び立てた印は、また水位より後として数える。
+        // 戻した後に再び足した分は、また水位より後として数える。
         f.add_ddl("after");
         assert!(f.lock().tables["after"].ddl);
-        assert_eq!(f.ddl_mark(), 3);
-        f.rollback_ddl_to(0);
-        assert!(f.lock().tables.values().all(|fp| !fp.ddl));
+        f.rollback_footprint_to(mark);
+        assert_eq!(snapshot(&f), at_mark);
+        f.rollback_footprint_to(FootprintMark::default());
+        assert_eq!(snapshot(&f), (Vec::new(), 0));
+    }
+
+    /// Issue #3709: 水位の後の上限超過は下り、境界（上限ちょうどは通り、1 つ超えると超過）が戻した後も保たれる。
+    #[test]
+    fn rollback_footprint_to_lowers_an_overflow_raised_after_the_mark() {
+        let f = frame_with_limit(4);
+        f.add_row("t", "a", Visibility::Private); // 表 1 + Private 1
+        let mark = f.footprint_mark();
+        for i in 0..10 {
+            f.add_row("u", &format!("x{i}"), Visibility::Private);
+        }
+        assert!(f.lock().overflow);
+        f.rollback_footprint_to(mark);
+        assert!(!f.lock().overflow);
+        assert_eq!(f.lock().elements, 2);
+        // 上限ちょうど（4）まで足せる。
+        f.add_row("t", "b", Visibility::Private);
+        f.add_row("t", "c", Visibility::Private);
+        assert!(!f.lock().overflow);
+        assert_eq!(f.lock().elements, 4);
+        // 1 つ超えると超過。
+        f.add_row("t", "d", Visibility::Private);
+        assert!(f.lock().overflow);
+    }
+
+    /// Issue #3709: savepoint の時点で超過済みの Tx は、戻しても超過のまま。`unrecordable` も戻さない。
+    #[test]
+    fn rollback_footprint_to_keeps_overflow_and_unrecordable_from_before_the_mark() {
+        let f = frame_with_limit(2);
+        for i in 0..5 {
+            f.add_row("t", &format!("x{i}"), Visibility::Private);
+        }
+        let mark = f.footprint_mark();
+        assert!(mark.overflowed);
+        f.rollback_footprint_to(mark);
+        assert!(f.lock().overflow);
+        let g = frame();
+        let mark = g.footprint_mark();
+        g.add_row("t", "a", Visibility::Private);
+        g.mark_unrecordable();
+        g.rollback_footprint_to(mark);
+        assert!(g.lock().unrecordable);
     }
 
     fn armed(limits: Limits, g: u64) -> Arc<CommitLog> {
@@ -1127,7 +1248,8 @@ mod tests {
         }
         let st = frame.lock();
         assert!(st.overflow);
-        assert!(st.tables.is_empty());
+        // 上限超過でも積んだ足跡は捨てない（`ROLLBACK TO` が戻すため。以降は積まないので上限で止まる）。
+        assert_eq!(st.elements, 9);
     }
 
     /// `Public` 行の判定がテナントに依存しないことの固定。足跡を `Public` 1 要素へ畳む根拠が

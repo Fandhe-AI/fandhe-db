@@ -257,7 +257,7 @@ fn assert_final_check_detects_client_gone_with(
     if preexisting {
         crate::storage::commit_log::note_ddl(&txn, "zz_pre");
     }
-    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let mark_before = crate::storage::commit_log::footprint_mark(&txn);
     let generation_before = table_generation_in_txn(&*txn, "t").expect("generation");
     let _ = take_site_log();
     let err = run(&txn).expect_err("the final check detects the disconnect");
@@ -286,7 +286,7 @@ fn assert_final_check_detects_client_gone_with(
         "{label}: the frame is unchanged"
     );
     assert_eq!(
-        crate::storage::commit_log::ddl_mark(&txn),
+        crate::storage::commit_log::footprint_mark(&txn),
         mark_before,
         "{label}: the DDL mark is unchanged"
     );
@@ -302,7 +302,7 @@ fn assert_final_check_detects_client_gone_with(
 }
 
 /// 中断した改名・列改名は、文の前から在る DDL の記録（savepoint より前の足跡）を含め、commit_log のフレームを
-/// 一切変えない（中断してから `rollback_ddl_to` で戻す設計ではなく、取り消せない記録を最終確認の後まで積まない
+/// 一切変えない（中断してから `rollback_footprint_to` で戻す設計ではなく、取り消せない記録を最終確認の後まで積まない
 /// 構造で保証する）。
 #[test]
 fn interrupted_rename_leaves_a_preexisting_frame_untouched() {
@@ -416,7 +416,7 @@ fn assert_last_check_is_final_after_all_writes(
         (c.get() == total).then_some(InterruptReason::ClientGone)
     }));
     let txn = storage.begin_write_txn().expect("begin");
-    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let mark_before = crate::storage::commit_log::footprint_mark(&txn);
     let _ = take_site_log();
     let err = run(&txn).expect_err("the final check detects the disconnect");
     assert!(
@@ -442,7 +442,10 @@ fn assert_last_check_is_final_after_all_writes(
         Some(Vec::new()),
         "{label}: the frame is unchanged"
     );
-    assert_eq!(crate::storage::commit_log::ddl_mark(&txn), mark_before);
+    assert_eq!(
+        crate::storage::commit_log::footprint_mark(&txn),
+        mark_before
+    );
 }
 
 #[test]

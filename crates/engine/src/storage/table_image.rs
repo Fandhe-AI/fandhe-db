@@ -32,7 +32,7 @@
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use redb::{
@@ -234,7 +234,8 @@ pub(crate) enum ReadMode<'a> {
     /// [`Self::Keys`] と同じだが、現在値が無いキーのうち基底（`ReadTransaction`。Tx 開始時の確定状態）にも
     /// 無いものは no-op の remove なので `removes` へ積まず、ペイロードにも課金しない（変更ログの
     /// `ROLLBACK TO` 後に残る、取り消した INSERT のキー用）。基底の読み取りの失敗・型の不一致は `Err`（拒否側）。
-    KeysSince(&'a BTreeSet<Vec<u8>>, &'a ReadTransaction),
+    /// 値は変更ログの frame がキーを最初に積んだ通番で、読み取りでは使わない（キーの昇順の走査だけ）。
+    KeysSince(&'a BTreeMap<Vec<u8>, u64>, &'a ReadTransaction),
 }
 
 /// 1 テーブル分の after-image。`shape` は [`SHAPES`] の添字。
@@ -292,7 +293,12 @@ fn read_table<K: Key + 'static, V: Value + 'static>(
                 upserts.push((kb.to_vec(), vb.to_vec()));
             }
         }
-        ReadMode::Keys(keys) | ReadMode::KeysSince(keys, _) => {
+        ReadMode::Keys(_) | ReadMode::KeysSince(..) => {
+            let keys: Box<dyn Iterator<Item = &Vec<u8>> + '_> = match mode {
+                ReadMode::Keys(keys) => Box::new(keys.iter()),
+                ReadMode::KeysSince(keys, _) => Box::new(keys.keys()),
+                ReadMode::All => Box::new(std::iter::empty()),
+            };
             // 基底の同じ表（型の組）。表が無ければ基底にキーは無い。
             let base_table = match mode {
                 ReadMode::KeysSince(_, base) => {
