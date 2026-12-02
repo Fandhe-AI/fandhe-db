@@ -4,7 +4,7 @@
 //! Describe・Execute）ごとに固定する結合テスト。簡易クエリの Execute をオラクルにする。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの Execute を受理した。拡張クエリの各入口は固定文言の `0A000` の
-//! まま閉じる（受け皿は #3697）ため、その形の期待は簡易クエリ（受理）と拡張クエリ（拒否）で分かれる。残る 3 形の受理は #3691。
+//! まま閉じる（受け皿は #3691（#3827））ため、その形の期待は簡易クエリ（受理）と拡張クエリ（拒否）で分かれる。残る 3 形の受理は #3691。
 //! DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
 
 use std::sync::Arc;
@@ -183,7 +183,7 @@ fn extended_results<'a>(
     out
 }
 
-// tracked: #3691, #3697, #3533, #3782
+// tracked: #3691, #3533, #3782
 #[test]
 fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     for (ddl, message) in DDLS {
@@ -232,7 +232,7 @@ fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     }
 }
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn describe_of_param_forms_is_rejected_after_ddl() {
     for sql in PARAM_FORMS {
@@ -308,7 +308,7 @@ const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     ),
 ];
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn describe_is_rejected_for_forms_using_tx_local_columns_and_tables() {
     for (ddl, sql) in TX_LOCAL_FORMS {
@@ -382,7 +382,7 @@ fn begin_ddl(core: &EngineCore) -> (SessionState, SessionTransaction<'_>) {
     (s, t)
 }
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn describe_rejection_does_not_leak_other_tenants() {
     let (core, _g) = new_core("sql3717-tenants");

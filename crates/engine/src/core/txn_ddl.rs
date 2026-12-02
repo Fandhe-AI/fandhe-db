@@ -982,6 +982,7 @@ fn check_prepared_portal_after_ddl_inner(
                     "statements using temporary tables are not supported after DDL inside a transaction block yet",
                 )
             } else if stale {
+                // Bind 済み portal は再計画せず拒否する（PG17 も再計画しない。意図的な差。`docs/design/explicit-transaction.md` の「#3822 の実装記録」）。
                 SqlSurfaceError::transaction_feature_not_supported(
                     "the portal was bound before DDL in this transaction; bind it again",
                 )

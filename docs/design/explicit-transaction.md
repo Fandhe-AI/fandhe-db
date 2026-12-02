@@ -695,7 +695,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
   - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691（`UPDATE ... FROM` の簡易クエリは #3718 で受理し、Describe は `check_simple_query_only_after_ddl` で閉じたまま。受け皿は #3697）。
   - **エラーの scrub**: 拡張クエリの公開入口（Parse・Bind・再検査・同一性の取得）は、返すエラーを解決テナントで scrub してから返す（`scrub_for_session`。内部キー `#<id>.<name>` を `<schema>.<name>` へ戻す。二重に scrub しても結果は変わらない）。Describe・Execute・refresh は従来から出口で scrub する。
-  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3697。`sql3551_txn_extended_after_ddl.rs` が固定し、段ごとの現状は「#3745 の実装記録」の表にある）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測し、位置・型・列の消え方・portal の形を #3815 で広げた（再計画しない形は `0A000`、PG17 は再計画または `42703`・`42804`・`42883`・`55006`・`34000`。形ごとの表は同節の「後続の記録（#3815）」）
+  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3697。`sql3551_txn_extended_after_ddl.rs` が固定し、段ごとの現状は「#3745 の実装記録」の表にある）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 も再計画せず、DDL の段で `55006`、`ROLLBACK TO` の後の Execute は `34000`。差は意図的。「#3822 の実装記録」）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測し、位置・型・列の消え方・portal の形を #3815 で広げた（再計画しない形は `0A000`、PG17 は再計画または `42703`・`42804`・`42883`・`55006`・`34000`。形ごとの表は同節の「後続の記録（#3815）」）
 
 ### writer の取得
 
@@ -2768,8 +2768,8 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | `DROP COLUMN` の後に Bind・Execute した `SELECT *` の文 | `0A000` | 同 | 一致 |
 | `DROP COLUMN` の後に、消えた列を指す `INSERT` を Bind・Execute | `42703` | `0A000` | (a) #3697 |
 | `CREATE INDEX` の後に Bind・Execute した `SELECT *` の文 | 成功 | `0A000` | (a) #3697 |
-| Bind した名前つき portal がある状態での `ALTER TABLE`（ADD COLUMN・ALTER TYPE） | `55006`（利用中の表への DDL） | 成功（後の Execute が `0A000`） | (a) #3697 |
-| `SAVEPOINT` 後に Bind した portal がある状態での `ALTER TABLE` | `55006`。`ROLLBACK TO` 後の Execute は `34000` | 成功。`ROLLBACK TO` 後の Execute は行を返す | (a) #3697 |
+| Bind した名前つき portal がある状態での `ALTER TABLE`（ADD COLUMN・ALTER TYPE） | `55006`（利用中の表への DDL） | 成功（後の Execute が `0A000`） | (b)（#3822） |
+| `SAVEPOINT` 後に Bind した portal がある状態での `ALTER TABLE` | `55006`。`ROLLBACK TO` 後の Execute は `34000` | 成功。`ROLLBACK TO` 後の Execute は行を返す | (b)（#3822） |
 | 別 Tx で `ADD COLUMN` を `COMMIT` した後に、先に Parse した `SELECT *` の文を Bind・Execute | `0A000`（結果型の変更） | 成功（列が増えた結果を返す） | (a) #3697 |
 | 確定済みの表の `ADD COLUMN`・`ROLLBACK TO` の後の Bind（portal 無し） | 成功 | 同 | 一致 |
 
@@ -2880,7 +2880,7 @@ PG17 の観測の要点:
 | 戻した後に再び DDL を積んだ後 | 受理 | `0A000` | (a) #3823 |
 | `ROLLBACK` の後の autocommit | 受理（列は INTEGER のまま） | 同 | 一致 |
 | Execute の失敗（重複キー）の後に `ROLLBACK TO` | Bind は成功し Execute が `23505`。`ROLLBACK TO` の後に部分適用は無い | `0A000`（Execute に届かない）。`ROLLBACK TO` の後に部分適用は無い | 失敗の種類だけの差。(a) #3823 |
-| Parse を DDL の窓で行い、`ROLLBACK`・`ROLLBACK TO` の後に Bind・Execute | 受理（`INSERT 0 1`。行は書かれる） | `0A000`（行は書かれない） | (a) #3822（P1。`ROLLBACK` で戻す形） |
+| Parse を DDL の窓で行い、`ROLLBACK`・`ROLLBACK TO` の後に Bind・Execute | 受理（`INSERT 0 1`。行は書かれる） | `0A000`（行は書かれない） | (a) #3697（Bind 済み portal ではなく、Bind の段の再 Parse の照合の形なので #3822 の対象外。#3823 の `rewind_shapes_*` と近い形で、#3823 で吸収されうる） |
 
 ##### `autocommit_after_commit`: COMMIT の後の autocommit（Parse の位置は BEGIN の前・後）
 
@@ -2910,17 +2910,17 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
 
 | 形 | PG17 | 本実装 | 扱い |
 | -- | ---- | ------ | ---- |
-| (a) SELECT の portal を Bind した後の `ADD COLUMN`・`ALTER COLUMN TYPE`・`DROP COLUMN`・`CREATE INDEX` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。後の Execute が `0A000` | (a) #3822 |
-| (b) INSERT の portal（未 Execute）を Bind した後の DDL | DDL は成功（`55006` にならない）。`ADD COLUMN`・`ALTER COLUMN TYPE` とも Execute が `42804` | DDL は成功。Execute が `0A000` | (a) #3822 |
-| (c) UPDATE の portal（未 Execute）を Bind した後の DDL | DDL は成功。Execute は `ADD COLUMN` で `UPDATE 1`、`ALTER COLUMN TYPE` で `42804` | DDL は成功。Execute が `0A000` | (a) #3822 |
-| (d) `E pX 1` で途中まで読んだ（PortalSuspended の）SELECT の portal の後の `ADD COLUMN` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。続きの行を返す | (a) #3822 |
-| (e) SELECT の portal を Bind した後の、別の表 `o` への `ADD COLUMN` | DDL は成功。Execute は全行を返す | DDL は成功。Execute が `0A000` | (a) #3822 |
-| (g) `SAVEPOINT` の後に Bind した portal を、DDL なしの `ROLLBACK TO` の後に Execute | `34000` | 全行を返す | (a) #3822 |
-| (h) `SAVEPOINT` の前に Bind した portal。savepoint の中の DDL の後に `ROLLBACK TO` して Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は全行を返す | DDL は成功。`ROLLBACK TO` の後の Execute は全行を返す | DDL の段だけの差。(a) #3822 |
-| (i) `SAVEPOINT` → Bind → DDL → `ROLLBACK TO` → Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は `34000` | DDL は成功。Execute は全行を返す | (a) #3822 |
+| (a) SELECT の portal を Bind した後の `ADD COLUMN`・`ALTER COLUMN TYPE`・`DROP COLUMN`・`CREATE INDEX` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。後の Execute が `0A000` | (b) 意図的な差（「#3822 の実装記録」）。PG17 は DDL の段で拒否し、本実装は Execute で拒否する |
+| (b) INSERT の portal（未 Execute）を Bind した後の DDL | DDL は成功（`55006` にならない）。`ADD COLUMN`・`ALTER COLUMN TYPE` とも Execute が `42804` | DDL は成功。Execute が `0A000` | (b) 意図的な差（「#3822 の実装記録」）。本実装が厳しい側 |
+| (c) UPDATE の portal（未 Execute）を Bind した後の DDL | DDL は成功。Execute は `ADD COLUMN` で `UPDATE 1`、`ALTER COLUMN TYPE` で `42804` | DDL は成功。Execute が `0A000` | (b) 意図的な差（「#3822 の実装記録」）。本実装が厳しい側 |
+| (d) `E pX 1` で途中まで読んだ（PortalSuspended の）SELECT の portal の後の `ADD COLUMN` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。続きの行を返す | (b) 意図的な差（「#3822 の実装記録」）。本実装が寛容な側 |
+| (e) SELECT の portal を Bind した後の、別の表 `o` への `ADD COLUMN` | DDL は成功。Execute は全行を返す | DDL は成功。Execute が `0A000` | (b) 意図的な差（「#3822 の実装記録」）。本実装が厳しい側 |
+| (g) `SAVEPOINT` の後に Bind した portal を、DDL なしの `ROLLBACK TO` の後に Execute | `34000` | 全行を返す | (b) 意図的な差（「#3822 の実装記録」）。本実装が寛容な側 |
+| (h) `SAVEPOINT` の前に Bind した portal。savepoint の中の DDL の後に `ROLLBACK TO` して Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は全行を返す | DDL は成功。`ROLLBACK TO` の後の Execute は全行を返す | DDL の段だけの差。(b) 意図的な差（「#3822 の実装記録」） |
+| (i) `SAVEPOINT` → Bind → DDL → `ROLLBACK TO` → Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は `34000` | DDL は成功。Execute は全行を返す | (b) 意図的な差（「#3822 の実装記録」）。本実装が寛容な側 |
 
 - (a)・(i) は、#3698 の系統 3 の「Bind した名前つき portal がある状態での `ALTER TABLE`」と「`SAVEPOINT` 後に Bind した portal がある状態での `ALTER TABLE`」の行と同じ値だった。系統 3 の表は直していない。
-- 名前なしの portal は、ドライバの `B` が portal 名を必須とするため表せず、照合しなかった（受け皿 #3822 の着手時に、必要ならドライバへ足す）。
+- 名前なしの portal は、ドライバの `B` が portal 名を必須とするため表せず、照合しなかった。#3822 でもドライバは変えない（扱いは「#3822 の実装記録」の「名前なしの portal」）。
 - 本実装が PG17 より寛容な (g)・(i) の Execute と (d) の続きの読み出しは、同じ portal が元の Bind の時点の計画で返す行で、テナント境界・権限には影響しない。
 
 ### 新しく起票した受け皿
@@ -3088,7 +3088,7 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
   DDL 済みの Tx の拡張クエリからは到達しないので、本 Issue の変更の影響を受けない（確定済みの表を `read_txn_with_schema` で引くだけ）。
 
 - **実測**（`sql3744_owner_equivalent_extended_after_ddl.rs`・`wire_sql3744_owner_equivalent_extended_after_ddl.rs`）: 運用者権限つきの束縛ロール・初期ロールの全権限＋運用者権限で、同じ Tx で作った表・追加した列への INSERT・UPDATE・DELETE・TRUNCATE・SELECT が、拡張クエリの 4 段（wire と同じ順）・再 Bind・簡易クエリ・基準（同じ DDL を autocommit で確定させた世界）で一致する。DROP した表は `42P01`。誤拒否（`42P01`・同一性の不一致・陳腐化）は出なかったため、`prepared_relation_identity_in_txn` は変えていない。
-- **残る拒否**: Bind の後に DDL・`ROLLBACK TO` が入った portal（`the portal was bound before DDL ...; bind it again`。失敗した Execute は Tx を `Failed` にする。Bind し直せば受理）、guarded・`schema_changed`・`removed`・SCHEMA 配下の関係を作った Tx、ACL の対象。固定文言で、対象の名前・存在・件数を含まない。
+- **残る拒否**: Bind の後に DDL・`ROLLBACK TO` が入った portal（`the portal was bound before DDL ...; bind it again`。失敗した Execute は Tx を `Failed` にする。Bind し直せば受理。意図的な差。「#3822 の実装記録」）、guarded・`schema_changed`・`removed`・SCHEMA 配下の関係を作った Tx、ACL の対象。固定文言で、対象の名前・存在・件数を含まない。
 - **越境・可視性（固定した範囲）**: alice・bob・carol の 3 テナントで次を絶対値で固定した（`sql3744_owner_equivalent_extended_after_ddl.rs`）。
   - 書き込み: 同じキー `n = 1` を 3 人が共有の公開表に持つ配置で、alice の拡張クエリ・簡易クエリの UPDATE・DELETE・TRUNCATE（自分の行・他テナントのキー）が流れても、bob・carol の行は COMMIT の後に行全体で不変。alice の SELECT は自分の行だけを返す。SQL の INSERT が作る行は private だけなので、private・public の公開範囲を分けた行の配置は NoSQL 経路の範囲で、本節では固定していない。
   - SCHEMA の同名の表: alice・bob が同名の SCHEMA・表 `sc.x` を別の値で持ち、各自が自分の値だけを読む。carol（持たない）は、誰も持たない世界と同じ `3F000`・文言（`schema does not exist: sc`）。
@@ -3443,6 +3443,37 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
   - `acl_subject_reaches_ddl_through_owner_and_grant_kinds_and_stays_rejected`（到達する種別。`tracked: #3713, #3700` と `intentional:`。所有者相当の対照・付与の無い世界・基準つき）
 - **対象外**: ACL の対象の拡張クエリの受理・ACL 判定の write txn 対応は #3713 の範囲。`tracked: #3713` のまま残す他のテスト（`sql3724_bound_role_same_txn_table.rs`・`sql3744_acl_change_between_parse_and_execute.rs`・`sql3738_roles_matrix.rs`・`sql3743_roles.rs`・wire の `wire_sql3723_txn_extended_copy.rs`）は `guarded` 等の拒否と混在しうるため切り替えない
 - **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。`txn_ddl.rs` の `check_extended_enforced_after_ddl` の doc コメントの参照先だけを書き換えた
+
+## #3822 の実装記録（Bind の後に DDL・`ROLLBACK TO` が入った portal の Execute の拒否を意図的な差として記録する。SQL-80 のポインタ。親 #3697）
+
+- **決定**: Bind の時点と Execute の時点で Tx のカタログの版が食い違う portal は、固定文言の `0A000`（`the portal was bound before DDL in this transaction; bind it again`）で拒否する。拒否は Tx を `Failed` にし、部分適用は残さない。DDL を積んだ Tx でも、Bind し直せば受理する。再計画（Execute の時点での再 Parse）は実装しない。#3827 の「#3822 の決定」はこの文を指す。判定は `crates/engine/src/core/txn_ddl.rs` の `check_prepared_portal_after_ddl_inner`
+- **根拠**
+  - PG17 も Bind 済み portal を Execute で透過に再計画しない。利用中の表への DDL は DDL の段で `55006`、savepoint の中で Bind した portal は `ROLLBACK TO` の後に `34000`（#3815 の実測）。再計画しない点は本実装と同じ方針である
+  - wire-server の `Portal` は、束縛済みの `ParsedSql` と準備済み文のスナップショット（`prepared_snapshot`）・束縛済みバイト数（`bound_bytes`）を持ち、生の Bind 値を持たない。Execute の時点で再計画するには、wire 側に Bind 値の保持と上限管理（`MAX_BOUND_PARAM_BYTES_PER_SESSION` 系）を足す必要があり、規模が大きい
+- **形ごとの差**（PG17 の値は「後続の記録（#3815）」の `bound_portal` 表。記号も同じ）
+
+| 形 | PG17 | 本実装 | どちらが寛容か | 扱い |
+| -- | ---- | ------ | -------------- | ---- |
+| (a) SELECT の portal を Bind した後の DDL | DDL が `55006`。後の Execute は `25P02` | DDL は成功。Execute が `0A000` | 同じく拒否。段だけが違う | 意図的。古い portal を実行しない |
+| (b) INSERT の portal（未 Execute）の後の DDL | DDL は成功。Execute は `42804` | Execute が `0A000` | 本実装の方が厳しい | 意図的（過剰拒否側） |
+| (c) UPDATE の portal（未 Execute）の後の DDL | `ADD COLUMN` は `UPDATE 1`、`ALTER COLUMN TYPE` は `42804` | Execute が `0A000` | 本実装の方が厳しい | 意図的（過剰拒否側） |
+| (e) 別の表への `ADD COLUMN` の後の Execute | 全行を返す | `0A000` | 本実装の方が厳しい | 意図的（過剰拒否側。版は表ごとでなく Tx のカタログ全体で見る） |
+| (d) `E pX 1` で途中まで読んだ SELECT の portal の後の `ADD COLUMN` | DDL が `55006` | DDL は成功。続きの行を返す | 本実装の方が寛容 | 意図的。返すのは最初の Execute の時点で計算済みの行（`PortalState::Suspended` の `PortalRows`）で、続きの読み出しは版の照合を通らない。新しい計画は実行しない |
+| (g) `SAVEPOINT` の後に Bind した portal を、DDL なしの `ROLLBACK TO` の後に Execute | `34000` | 全行を返す | 本実装の方が寛容 | 意図的。版が一致する portal の行を返す |
+| (h) `SAVEPOINT` の前に Bind。savepoint の中の DDL の後に `ROLLBACK TO` して Execute | DDL が `55006`。Execute は全行 | DDL は成功。Execute は全行 | DDL の段だけの差 | 意図的。版が戻れば一致する |
+| (i) `SAVEPOINT` → Bind → DDL → `ROLLBACK TO` → Execute | DDL が `55006`。Execute は `34000` | Execute は全行を返す | 本実装の方が寛容 | 意図的。版が一致する portal の行を返す |
+
+- 寛容側の (d)・(g)・(h)・(i) が返すのは、同じテナント・同じ権限で Bind した portal が元の Bind の時点の計画で返す行である。テナント境界・権限の判定には影響しない
+- 厳しい側の (a)〜(c)・(e) は fail-closed で、受理すべきものを拒否しうるが、誤った結果は返さない。固定文言は表名・列名・SCHEMA 名・値を含まない
+- **COPY の portal**: `arm_copy_target` も同じ判定を共有する。`sql3723_txn_extended_copy.rs` が 3 形（Bind の後に DDL が入った portal・`ROLLBACK TO` が入った portal・DDL の前に Bind した portal）を `0A000` で固定し、宛先に行は残らない。wire 越しの同じ形は `wire_sql3723_txn_extended_copy.rs`
+- **同名の表を後から作る形**: Bind の後に `search_path` の先順位の SCHEMA へ同名の表ができても、別の表へ書かず `0A000`。fail-closed の安全弁で、「Bind し直せば通る」とは限らない（SCHEMA 配下の関係を作った Tx の門 `ddl_schema_relations_created` が別に効く）。`extended_copy_never_writes_to_a_same_named_table_created_after_bind` が固定する
+- **名前なしの portal**: 照合しない。本実装の判定は portal 名に依らず、版だけを見る。PG17 は名前なしの portal を次の Parse・Bind や簡易クエリで破棄する。ドライバ（`scripts/pg17_compare.py`）は変えない
+- **対応しない案**（採るならオーナー判断で別 Issue）: DDL の段で `55006` を返す案、`ROLLBACK TO` で savepoint の中の portal を破棄して `34000` にする案
+- **注記の切り替え**
+  - `tracked:` → `intentional: docs/design/explicit-transaction.md`: `sql3551_txn_extended_after_ddl.rs` の `portal_bound_before_ddl_is_rejected_at_execute`・`rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window`、`sql3744_owner_equivalent_extended_after_ddl.rs` の `portal_bound_before_ddl_is_rejected_until_bound_again`、`sql3723_txn_extended_copy.rs` の `extended_copy_portal_bound_at_another_version_is_rejected`・`extended_copy_never_writes_to_a_same_named_table_created_after_bind`、wire-server の `wire_sql3723_txn_extended_copy.rs` の `extended_copy_portal_bound_before_more_ddl_is_rejected_over_the_wire`（受入基準の列挙外だが、engine の同じ形を wire 越しに固定するテスト）
+  - `#3697` → `#3691`（受け皿の親の付け替え。子は #3827・#3828・#3829）: sql3718・sql3735・sql3717（engine・wire）の拡張クエリの受理待ちの注記と、sql3551 の `extended_and_simple_paths_agree_after_ddl`
+  - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK`・`ROLLBACK TO` の後に Bind・Execute」の行は、Bind 済み portal ではなく再 Parse の照合の形なので、受け皿を #3822 から #3697 へ付け替えた
+- **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。`txn_ddl.rs` のコメントの参照先を足しただけ
 
 ## #3770 の実装記録（`dropped` の Tx の `INSERT ... VALUES` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
 

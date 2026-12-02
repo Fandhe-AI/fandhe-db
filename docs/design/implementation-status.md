@@ -2515,3 +2515,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - シナリオ: `scripts/pg17_compare/txn_ddl/` に `param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal` の 7 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
 - 結果: 簡易クエリの `UPDATE ... FROM` と結果列の型が変わる文の Bind・Execute、型の変わらない列を読む文、`ROLLBACK`・DDL より前への `ROLLBACK TO` は一致。`ALTER COLUMN TYPE`・列の削除・`ROLLBACK TO`・Bind 済み portal・`UPDATE ... FROM` の拡張クエリは、PG17 が再計画して受理または `42703`・`42804`・`42883`・`55006`・`34000`、本実装は `0A000`（portal は DDL を通し Execute が `0A000` または行を返す）。`55006`・`34000` は #3698 の系統 3 と同じ値で、旧表は直していない。
 - 受け皿: Bind 済み portal #3822、型変更の再解析 #3823、消えた列 #3824、`UPDATE ... FROM` の拡張クエリ #3827。`ON CONFLICT` の修飾あり・なしの差と `RETURNING` の `$n` は #3697。
+
+**Issue #3822（docs(engine): Bind の後に DDL・`ROLLBACK TO` が入った portal の Execute の拒否を意図的な差として記録する。親 #3697。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3822 の実装記録」）**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。docs・テストの注記・コメントだけの変更。
+
+- 決定: Bind 済み portal の版の食い違いは固定文言の `0A000` で拒否する（再計画しない。PG17 も再計画せず `55006`・`34000`）。形ごとの差（厳しい側 (a)〜(c)・(e)、寛容な側 (d)・(g)・(i)）を設計記録の表に記録した。
+- 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
+- `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
+- 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
