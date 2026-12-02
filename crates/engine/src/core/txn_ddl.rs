@@ -22,7 +22,7 @@
 //! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
 //!
 //! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721、拡張クエリの `COPY` は #3723 で受理。結線していない形の受け皿は #3694・#3722・#3533）。
+//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721、拡張クエリの `COPY` は #3723、DROP の後の簡易クエリの `COPY FROM` は #3773 で受理。結線していない形（DROP の後の `COPY TO` は #3774、拡張クエリの `dropped` は親 #3694）の受け皿は #3694・#3722・#3533）。
 //!
 //! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
 //! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
@@ -402,7 +402,7 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// （Issue #3550。結線済みの形だけ。[`explain_allowed_after_ddl`]）。最上位の `USING PLAN` を伴う `SELECT` は Issue #3743 で受理する
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
-/// [`check_post_ddl_copy`] が同じ条件で判定する。
+/// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの `FROM` に限り受理。Issue #3773。`TO` は #3774）。
 /// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
@@ -594,30 +594,45 @@ pub(super) fn check_post_ddl_statement(
     }
 }
 
+/// [`check_post_ddl_copy`] の呼び出し入口と `COPY` の方向（Issue #3773）。`dropped` の Tx を開けるのは
+/// 簡易クエリの `COPY ... FROM` だけにするため、入口が自分で方向を申告する。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PostDdlCopyEntry {
+    /// 拡張クエリの Execute（`EngineCore::arm_copy_target`）。`dropped` は従来どおり拒否する（受け皿は親 #3694）。
+    Extended,
+    /// 簡易クエリの開始（`EngineCore::begin_copy_in_txn_unscrubbed`）。`from_stdin` は字句上 `COPY ... FROM` と
+    /// 肯定的に確定できたときだけ真（偽なら `dropped` は拒否のまま。`COPY TO` の受け皿は #3774）。
+    Begin { from_stdin: bool },
+}
+
 /// DDL を積んだ Tx で `COPY` を開始してよいか判定する（Issue #3550。SQL-80・WIRE-17・WIRE-20 のポインタ。
 /// 受け皿は #3533）。`COPY` は [`check_post_ddl_statement`] の許可リストを通らない入口
 /// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
 ///
 /// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
-/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・表や索引を DROP していない
-/// 〔`removed` と `dropped` の両方〕）に
-/// 限る。権限・ポリシーは確定済みカタログから読まれるため、guarded の後に開けると fail-open になる（P0）。
+/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・`removed`〔所有 SEQUENCE
+/// 等を道連れにした DROP・名前の再利用〕でない）に限る。権限・ポリシーは確定済みカタログから読まれるため、
+/// guarded の後に開けると fail-open になる（P0）。
+/// `dropped`（表・索引・ビューの DROP）は Issue #3773 で簡易クエリの `COPY FROM` に限り受理する（トリガは実行本体の
+/// 重ね見の下で発火する。#3770 と同じ規則）。`COPY TO` は #3774、拡張クエリは親 #3694 が受け皿で、拒否のまま。
 /// 拡張クエリの Execute 経由は、入口の `EngineCore::arm_copy_target` が [`check_prepared_portal_after_ddl`]
 /// （版の照合・SCHEMA 配下の関係の作成・束縛ロール）を通した portal だけがここへ来る（Issue #3723）。
 /// DDL を積んでいない Tx では何もしない。文言は文の種類だけで、名前・存在を含めない。
-pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), SqlSurfaceError> {
+pub(super) fn check_post_ddl_copy(
+    txn: &SessionTransaction<'_>,
+    entry: PostDdlCopyEntry,
+) -> Result<(), SqlSurfaceError> {
     if !txn.has_ddl() {
         return Ok(());
     }
     if txn.has_guarded_ddl() {
         return Err(after_guarded_ddl_unsupported());
     }
-    // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`COPY` の宛先解決も消えた名前を
-    // 結線しておらず、INSERT のトリガの発火も未結線のため拒否する（受け皿は #3773）。
+    let dropped_open = matches!(entry, PostDdlCopyEntry::Begin { from_stdin: true });
     if txn.ddl_schema_changed()
         || txn.ddl_removed()
-        || txn.ddl_dropped()
         || txn.ddl_schema_relations_dropped()
+        || (txn.ddl_dropped() && !dropped_open)
     {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "this statement is not supported after DDL inside a transaction block yet",

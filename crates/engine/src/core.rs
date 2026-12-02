@@ -20445,9 +20445,16 @@ impl EngineCore {
             TransactionStatus::InTransaction => {
                 // SQL-80・Issue #3550（受け皿は #3533）: DDL を積んだ Tx の `COPY` は、許可リストと同じ条件
                 // （`txn_ddl::check_post_ddl_copy`）を満たす簡易クエリの形だけ受理する。権限・ポリシー等の DDL や
-                // SCHEMA の DDL・DROP の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
+                // SCHEMA の DDL・`removed` の DROP の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
+                // `dropped` の DROP の後は Issue #3773 で `COPY FROM` に限り受理する（`COPY TO` は #3774 まで `0A000`）。
+                // 方向は字句列から肯定的に確定できたときだけ FROM と見なす（否定形は修飾名で fail-open になる）。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
-                if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
+                // 拡張クエリの `dropped` はそこで先に拒否され、ここへ来ない（arm から begin の間に DDL は入らない）。
+                let from_stdin = crate::sql::allowlist::is_copy_from_stdin_form(sql);
+                if let Err(e) = txn_ddl::check_post_ddl_copy(
+                    txn,
+                    txn_ddl::PostDdlCopyEntry::Begin { from_stdin },
+                ) {
                     txn.fail();
                     return Err(e);
                 }
@@ -20470,6 +20477,13 @@ impl EngineCore {
                 let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {
                     txn.fail_for(e);
+                }
+                // 多重防御（Issue #3773）: 字句判定の誤りで `COPY TO` が通っても、`dropped` の Tx では結果を返さない。
+                if result.is_ok() && !from_stdin && txn.ddl_dropped() {
+                    txn.fail();
+                    return Err(crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement is not supported after DDL inside a transaction block yet",
+                    ));
                 }
                 result
             }

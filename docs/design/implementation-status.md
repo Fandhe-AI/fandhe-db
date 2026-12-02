@@ -2482,6 +2482,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 
 - テスト: `sql3770_txn_dropped_insert_triggers.rs`（engine・wire-server。新設）。`sql3549_txn_after_drop.rs`・`sql3721_txn_explain_after_drop.rs` を受理へ更新。
 
+**Issue #3773（feat(engine): DDL 済みの Tx で dropped の後の COPY FROM STDIN を受理する（簡易クエリ）。親 #3694。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3773 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_copy` が入口と方向を受け取り、`dropped` の Tx を簡易クエリの `COPY ... FROM`（字句列の肯定判定）に限り開ける。`COPY TO`（#3774）・拡張クエリ・`removed`・SCHEMA の DDL の後は固定文言の `0A000` のまま。
+
+- テスト: `sql3773_txn_dropped_copy_from.rs`（engine・wire-server。新設）と `is_copy_from_stdin_form` の単体テスト。`sql3550_txn_explain_copy.rs` の拒否固定を仕分け（`COPY TO` は `tracked: #3774`、`COPY FROM` は受理）。
+
 **Issue #3771（feat(engine): DDL 済みの Tx で dropped の後の INSERT ... SELECT のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3771 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の `InsertSelect` の腕を外した。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕は発火が未検証のため残し、関数の撤去は #3692 に回す。
 
 - テスト: `sql3771_txn_dropped_insert_select_triggers.rs`（新設）。`sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs` を発火へ更新。

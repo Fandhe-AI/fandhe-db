@@ -127,6 +127,39 @@ pub(crate) const PROBE_SET: [&str; 3] = [
     "SELECT id FROM s.chi ORDER BY id",
 ];
 
+/// 簡易クエリの `COPY ... FROM STDIN` を開始→投入→確定まで流し、簡約表示（`COPY <n>`・`<SQLSTATE>: <文言>`）を返す
+/// （Issue #3773）。`stmt_and_data` は 1 行目が文、2 行目以降が `CopyData` の本文。wire と同じく、失敗した COPY は
+/// Tx を `Failed` にする（`txn.fail()`。`Active` 以外では何もしない）。
+pub(crate) fn copy_in<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    stmt_and_data: &str,
+) -> String {
+    let (stmt, data) = stmt_and_data
+        .split_once('\n')
+        .unwrap_or((stmt_and_data, ""));
+    let policy = ctx(tenant);
+    let r = (|| -> Result<u64, SqlSurfaceError> {
+        let plan = core.begin_copy_in_txn(&policy, session, txn, stmt)?;
+        let engine::core::CopyPlan::From(mut cs) = plan else {
+            panic!("expected COPY FROM STDIN plan: {stmt}");
+        };
+        cs.feed(data.as_bytes())?;
+        let batch = cs.finish()?;
+        core.commit_copy_in_txn_in_session(&policy, session, txn, batch)
+            .map(|o| o.rows_affected)
+    })();
+    match r {
+        Ok(n) => format!("COPY {n}"),
+        Err(e) => {
+            txn.fail();
+            format!("{}: {e}", e.wire_code())
+        }
+    }
+}
+
 /// 世界を組んで `stmts` を順に流す（失敗しても続ける。失敗後の `ROLLBACK TO` で復帰する形のため）。`extended` は
 /// 拡張クエリ（Parse → Bind → Describe → Execute）で流す。`end` は `ROLLBACK` か `COMMIT`。
 #[allow(clippy::too_many_arguments)]
@@ -163,6 +196,13 @@ pub(crate) fn run_script_ddl(
         let control = sql.starts_with("SAVEPOINT")
             || sql.starts_with("ROLLBACK")
             || sql.starts_with("RELEASE");
+        // `COPY ... FROM STDIN\n<データ>` の形の文は、簡易クエリの COPY として流す（Issue #3773。拡張クエリでは流さない）。
+        if sql.starts_with("COPY ") {
+            assert!(!extended, "COPY statements run as simple queries only");
+            let shown = copy_in(&core, "alice", &mut session, &mut txn, sql);
+            out.push(format!("{shown} [{:?}]", txn.status()));
+            continue;
+        }
         let r = if extended && !control {
             ext(&core, "alice", &mut session, &mut txn, sql)
         } else {

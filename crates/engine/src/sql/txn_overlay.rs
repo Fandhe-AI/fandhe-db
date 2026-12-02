@@ -188,8 +188,10 @@ impl TxnCatalogOverlayScope {
     }
 
     /// COPY FROM の確定（CopyDone 後の書き込み区間。Issue #3719）用の版。確定処理はセッションを受け取らないため、
-    /// `search_path` の状態が分からない前提で安全側（走査が要る側）の真を渡す。`removed`・`dropped` の Tx の COPY は
-    /// 開始時に拒否済みなので、非表の関係の走査は通常起きない。DDL を積んでいない Tx では `None`（挙動不変）。
+    /// `search_path` の状態が分からない前提で安全側（走査が要る側）の真を渡す。`removed` の Tx の COPY は
+    /// 開始時に拒否済み。`dropped` の Tx の `COPY FROM` は Issue #3773 で受理するため、`may_lose_views` が真になり、
+    /// commit 区間ごとに非表の関係のキーの走査が 1 回走る（応答は変わらず、差は走査コストと中断の確認点の数だけ）。
+    /// DDL を積んでいない Tx では `None`（挙動不変）。
     pub(crate) fn enter_for_copy_commit(
         storage: &Storage,
         txn: &SessionTransaction<'_>,
