@@ -1,61 +1,22 @@
-//! `op: search` の JSON クエリオブジェクトを `engine::sql::parser::
-//! BoundStatement` へ束縛するモジュール（Issue #763・TASK-175。対象
-//! ビヘイビア NOSQL-2・NOSQL-7・SQL-1〜5・SQL-12。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-175・`docs/spec/04-behavior/nosql-surface.md`
-//! NOSQL-2・`docs/spec/04-behavior/sql-surface.md` SQL-1〜5・SQL-12）。
+//! `op: search` の JSON クエリオブジェクトを `engine::sql::parser::BoundStatement` へ束縛するモジュール
+//! （NOSQL-2・NOSQL-7・SQL-1〜5・SQL-12。ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-2）。
 //!
-//! 責務境界: [`super::gate`] が認証済み要求（`SEARCH_SCHEMA` による形の検証
-//! 済み [`super::schema::Validated`]）を得たあと呼び出す入口が [`bind_search`]。
-//! SQL 表層の検索 `SELECT` が `sql::parser::bind_in_session` で得るのと
-//! **同一形の `BoundStatement`** を、SQL テキストを一切生成せず
-//! `BoundStatement::new` で直接構築する（第 2 の実行器を作らない方針。
-//! `filter.rs`（Issue #761）が `declarative_filter::bind_all` を共有するのと
-//! 同じ判断）。投影列解決・ベクトル値検証・本文列規約・`LIMIT` 範囲・
-//! `mode` 解決は `engine::sql::parser`／`engine::sql::mode` の既存公開関数へ
-//! 委譲し、束縛規則を wire-server 側に複製しない。
+//! 責務境界: [`super::gate`] が `SEARCH_SCHEMA` で形を検証済みの [`super::schema::Validated`] を渡す入口が
+//! [`bind_search`]。SQL 表層の検索 `SELECT` が得るのと同一形の `BoundStatement` を、SQL テキストを生成せず
+//! `BoundStatement::new` で直接構築する。投影列解決・ベクトル値検証・`LIMIT` 範囲・`mode` 解決は
+//! `engine::sql::parser`／`engine::sql::mode` の既存公開関数へ委譲し、束縛規則を複製しない。
 //!
-//! `vector` 検索の距離意味: `metric`（Issue #2243・NOSQL-2・SQL-33 (7)）は
-//! `"cosine"`｜`"l2"`｜`"ip"`｜`"l1"` を SQL の `<=>`／`<->`／`<#>`／`<+>` と同じ距離
-//! （昇順・同点 id 昇順。ゼロノルム行の NaN は末尾）へ写す。省略時は対象表の HNSW 宣言の
-//! opclass に従い（宣言なし・opt-in なしは cosine。解決は engine の
-//! `IndexMetricDefault`）、索引の opclass と合わないときの厳密全走査への縮退は engine の
-//! ゲートが SQL と同じ規則で行う。L2／L1 の実行は SQL 表層と同じ入口の `0A000` ゲートを通る
-//! （現時点で SQL と同じく未対応）。`metric` は `plan`・`hybrid` と併用できない（`42601`）。
-//!
-//! `highlight: {column, options?}`（SEARCH-14・Issue #3056）は、`hybrid.text` を検索語として SQL の
-//! `ts_headline(<column>, '<text>'[, '<options>']) AS highlight` と**同じ束縛結果**を投影の末尾
-//! （`explain_score` の 3 列の後）へ足す。束縛は engine の
-//! `sql::udf_call::bind_ts_headline_projection` へ委譲し、オプション語彙（`22023`）・出力上限
-//! （`54000`）・列型検査（`42804`）を SQL と共有する。CLI で下げた上限は `EngineCore::
-//! headline_limits()` を明示引数で渡す（bound 検索入口は束縛スコープを張らないため）。`hybrid` が無い
-//! 検索（検索語の出どころが無い）・`plan` 併用・`highlight` 列名の衝突は `42601`。出力は HTML
-//! エスケープしない（SQL と同じ。表示側の責務）。
-//!
-//! `vector`／`plan` は排他（SQL の `ORDER BY`／`USING PLAN` が構文上
-//! 相互排他なのと対応）。`plan` 指定は LLM 展開（`EngineCore` の private
-//! フィールド `embedder`／`query_planner` 経由の I/O）が必要なため、本
-//! モジュールでは束縛可能な部品（投影・フィルタ・`limit`・未解決 `mode`・
-//! 原質問）を [`PlanSearch`] として返すに留める。`BoundStatement` までの
-//! 完成・実行は [`execute`]／[`handle`] が [`EngineCore::
-//! execute_bound_search_in_session`]（`vector` 指定）・[`EngineCore::
-//! execute_bound_plan_search_in_session`]（`plan` 指定。TASK-186・
-//! NOSQL-2・Issue #764）へ委譲する（第 2 の実行器を作らない設計。
-//! `docs/design/bound-plan-session-entry.md` 参照）。
-//!
-//! RLS はサーバー側の `PolicyContext` 暗黙適用のみで、クライアントは述語を
-//! 書けない（`security.md` P0「テナント境界」）。[`bind_search`] は
-//! `PolicyContext` を一切受け取らず、`BoundStatement::new` の
-//! `rls_predicate_present` は常に `false` で構築する。`vector`／`plan` いずれ
-//! でも RLS 暗黙適用は [`EngineCore`] 側（`execute_statement_with_cache` の
-//! `ImplicitRlsHook`。RLS-7）が担い、本モジュールはテナント判定を一切行わ
-//! ない。
-//!
-//! `explain: true` の要求は通常 [`super::gate::handle`] が [`execute`] より
-//! 前に [`super::explain::execute`] へ振り分ける（`vector` 指定は Issue
-//! #948・NOSQL-16・SQL-27、`plan` 指定は NOSQL-10・Issue #765）。[`execute`]
-//! 内の [`SearchError::ExplainRequiresPlan`]／[`SearchError::
-//! ExplainNotSupported`] 拒否は、ゲートを迂回して直接呼ばれた場合に備える
-//! 多層防御としてのみ残る（黙って無視して fail-open にしない）。
+//! - `metric`（SQL-33 (7)）: `"cosine"`｜`"l2"`｜`"ip"`｜`"l1"` を SQL の `<=>`／`<->`／`<#>`／`<+>` と同じ距離へ写す。
+//!   省略時は HNSW 宣言の opclass に従う（engine の `IndexMetricDefault`）。L2／L1 の実行は SQL 表層と同じ `0A000` ゲート。`plan`・`hybrid` との併用は `42601`。
+//! - `highlight: {column, options?}`（SEARCH-14）: `hybrid.text` を検索語とする SQL の `ts_headline` と同じ束縛結果を
+//!   投影末尾へ足す（engine の `bind_ts_headline_projection` へ委譲し、`22023`・`54000`・`42804` を共有）。
+//!   `hybrid` 無し・`plan` 併用・列名衝突は `42601`。出力は HTML エスケープしない（表示側の責務）。
+//! - `vector`／`plan` は排他。`plan` は LLM 展開の I/O が要るため、ここでは束縛可能な部品を [`PlanSearch`] として返すに留め、
+//!   完成・実行は [`execute`]／[`handle`] が `EngineCore` の bound 検索入口へ委譲する（`docs/design/bound-plan-session-entry.md`）。
+//! - RLS はサーバー側の `PolicyContext` 暗黙適用のみ（`security.md` P0）。[`bind_search`] は `PolicyContext` を受け取らず
+//!   `rls_predicate_present` は常に `false`。暗黙適用は [`EngineCore`] 側（RLS-7）が担い、本モジュールはテナント判定をしない。
+//! - `explain: true` は通常 gate が [`execute`] より前に [`super::explain::execute`] へ振り分ける。[`execute`] 内の
+//!   [`SearchError::ExplainRequiresPlan`]／[`SearchError::ExplainNotSupported`] 拒否はゲート迂回時の多層防御。
 
 use std::time::SystemTime;
 
@@ -878,23 +839,11 @@ pub fn execute(
     let vector_present = validated.optional_array("vector")?.is_some();
     let plan_present = validated.optional_str("plan")?.is_some();
 
-    // `vector`・`plan` の両方指定はスキーマ解決（テーブルの存在確認）を
-    // 一切要さない、要求本文自身が抱える構造的な契約違反であるため、他の
-    // どの検証よりも先にここで確定させる（codex-review P1 指摘・PR #827）。
-    // 修正前は下の `plan_present` 分岐内でローカルに行う
-    // `validate_using_plan_question`・`mode` 解析（いずれも engine 呼び出し
-    // 前のローカル処理）が、`bind_search` の排他判定（engine 呼び出し内の
-    // closure 経由。テーブル解決後に実行される）より手前に位置していたため、
-    // `vector` も同時に指定された要求では排他違反（`42601`）より先に
-    // `plan` の長さ超過（`54000`）や `mode` の解析失敗（`22000`）が
-    // 返ってしまっていた——つまり修正前もこの組合せでは「テーブル解決が
-    // 排他判定に先行する」優先順位は元々保証されていなかった（ローカル
-    // 検証が先に確定するため）。本行はこの構造をそのまま踏襲し、両方指定
-    // という契約違反自体をテーブル解決より前に確定させる。未知テーブル単体
-    // （`vector`／`plan` のどちらか一方だけを指定）に対する `42P01` 優先
-    // （`undefined_table_rejects_with_42p01_before_exclusivity_check`）は
-    // この判定が `vector_present && plan_present` のときにしか発火しない
-    // ため変わらない。
+    // `vector`・`plan` の両方指定はスキーマ解決（テーブルの存在確認）を要さない、
+    // 要求本文自身の構造的な契約違反なので、他のどの検証よりも先に確定させる。
+    // どちらか一方だけの指定での未知テーブルは、この判定が両方指定のときにしか
+    // 発火しないため `42P01` が優先される
+    // （`undefined_table_rejects_with_42p01_before_exclusivity_check`）。
     if vector_present && plan_present {
         return Err(SearchError::VectorAndPlanBothPresent);
     }
@@ -935,15 +884,11 @@ pub fn execute(
         // 防御としてここでも一度通し、範囲外を engine 呼び出し前に拒否する。
         // `bind_search`〔schema 依存の束縛〕側でも同じ検証が再度行われる）。
         validate_search_limit_with(limit_raw, &engine.result_limits())?;
-        // `mode` の識別子形状検査・`SearchMode::parse_literal` はここでは
-        // 行わない（cursor[bot] 指摘対応・PR #827）。以前はここで先に解析
-        // していたため、テーブル未存在＋ `mode` 値不正の要求で `42P01` より
-        // 先に `22000` が確定してしまっていた（`vector` 指定検索は
-        // `bind_search` が同じ解析をテーブル解決後〔`execute_bound_search_
-        // in_session` の `read_txn_with_schema` 後〕に行うため、この問題が
-        // 無かった）。生リテラルをそのまま渡し、
-        // `EngineCore::run_using_plan_select` がテーブル解決後に初めて
-        // 解析することで `vector` 指定検索と同一の fail-closed 順序を保つ。
+        // `mode` の識別子形状検査・`SearchMode::parse_literal` はここでは行わない。
+        // 先に解析すると、テーブル未存在＋ `mode` 値不正の要求で `42P01` より先に
+        // `22000` が確定してしまう（`vector` 指定検索は `bind_search` がテーブル解決後に
+        // 解析する）。生リテラルを渡し、`EngineCore::run_using_plan_select` が
+        // テーブル解決後に解析することで `vector` 指定検索と同一の fail-closed 順序を保つ。
         let mode_literal = validated.optional_str("mode")?;
         let result = engine.execute_bound_plan_search_in_session(
             ctx,
@@ -1109,7 +1054,7 @@ mod tests {
         assert_eq!(stmt.evaluation_order(), EvaluationOrder::DEFAULT);
     }
 
-    // 表層横断の丸め一貫性（Issue #771 レビュー指摘対応）: `vector` 要素の
+    // 表層横断の丸め一貫性: `vector` 要素の
     // JSON 数値リテラルは SQL 表層 `parse_vector_literal`（`str -> f32` 単一
     // 丸め）と同一のビットパターンへ変換される。`1.0000000596046448` は
     // `str -> f64 -> f32` の 2 回丸め経路だと `1.0` になる値
@@ -1176,9 +1121,8 @@ mod tests {
         assert_eq!(err.wire_code(), "42601");
     }
 
-    /// `VECTOR` 列を持たないテーブル（広域取得専用。SQL-15・Issue #454）の
-    /// 束縛。`plan` 経路の `VECTOR` 列存在チェック（Issue #763 PR #820
-    /// Bugbot 指摘）を単体で検証するための fixture。
+    /// `VECTOR` 列を持たないテーブル（広域取得専用。SQL-15）の束縛。
+    /// `plan` 経路の `VECTOR` 列存在チェックを単体で検証するための fixture。
     fn scan_only_schema() -> TableSchema {
         TableSchema::new(
             "notes",

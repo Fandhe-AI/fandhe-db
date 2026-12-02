@@ -1,46 +1,23 @@
 //! `POST /v1/query` の受理語彙を許可リストとして表現するモジュール
-//! （Issue #759・TASK-179。`update`／`delete` 追加は Issue #875・NOSQL-12。
-//! `create_table`／`alter_table`／`drop_table`（DDL 3 op）追加は Issue #910・
-//! NOSQL-13・TASK-207。対象ビヘイビア NOSQL-1・NOSQL-9・NOSQL-12・NOSQL-13。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-179・TASK-207・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-1・NOSQL-9・NOSQL-12・
-//! NOSQL-13）。
+//! （対象ビヘイビア NOSQL-1・NOSQL-9・NOSQL-12・NOSQL-13。ポインタ:
+//! `docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! `create_index`／`drop_index` は Issue #2108（NOSQL-19）で語彙へ加わり、[`super::ddl`] が
-//! SQL 表層の `CREATE INDEX`／`DROP INDEX` と同一の実行器へ写像する。
+//! 責務境界: [`super::schema::extract_op`] が取り出した `op` 文字列を、[`Op::parse`] により
+//! **完全一致（大文字小文字・trim の読み替えなし）** でこの 14 値のいずれかへ分類する。
+//! これ以外の値（UDF 呼び出し・トランザクション制御・`create_view`／`drop_view`・表記揺れを
+//! すべて含む）は [`UnsupportedOp`] として `ErrorClass::FeatureNotSupported`（`0A000`）へ
+//! fail-closed に写像する。判定は SQL 表層の許可リスト検証（`engine::sql::allowlist`・SQL-8）と
+//! 同じ設計原則（許可リスト方式。「既知の未対応名」を列挙する拒否リストにしない）に従う。
 //!
-//! `upsert` は Issue #2086（NOSQL-1・NOSQL-21）で語彙へ加わり、Issue #2087 で実行を結線した。
+//! - DDL 系（`create_table`／`alter_table`／`drop_table`／`create_index`／`drop_index`）は
+//!   [`super::ddl`] が SQL 表層の DDL と**同一の実行器**
+//!   （`engine::core::EngineCore::execute_parsed_in_session`）へ JSON をトークン列へ写像して
+//!   到達させる（第 2 の DDL 実行器・第 2 の権限判定を作らない）。`create_table` の `check`
+//!   制約は `0A000` のまま据え置く（`super::ddl` モジュール doc 参照）。
+//! - 分割実行 DML の `show_partitioned_dml`／`cancel_partitioned_dml` の実行は [`super::partitioned`]。
 //!
-//! 分割実行 DML の `show_partitioned_dml`／`cancel_partitioned_dml` は Issue #1130
-//! （NOSQL-12・RECOVER-11）で語彙へ加わった（実行は [`super::partitioned`]）。
-//!
-//! 責務境界: [`super::schema::extract_op`] が取り出した `op` 文字列を、
-//! [`Op::parse`] により **完全一致（大文字小文字・trim の読み替えなし）**
-//! でこの 14 値のいずれかへ分類する。これ以外の値（UDF 呼び出し・
-//! トランザクション制御・`create_view`／`drop_view`
-//! （NOSQL-13 の対象外。`create_index`／`drop_index` は Issue #2108 で語彙へ加わった）・表記揺れをすべて含む）は
-//! [`UnsupportedOp`] として `ErrorClass::FeatureNotSupported`（`0A000`）へ
-//! fail-closed に写像する。この判定は SQL 表層の許可リスト検証
-//! （`engine::sql::allowlist`・SQL-8）と同じ設計原則（許可リスト方式。
-//! 「既知の未対応名」を列挙する拒否リストにしない）に従う。
-//!
-//! `update`／`delete` は語彙へ加わり許可リストを通過し、`where`（単一行・
-//! `id` 完全一致形）は Issue #876（TASK-186・NOSQL-6・NOSQL-12）で束縛・
-//! 実行結線済み。`filter`（述語形）は実行器未接続（Issue #871 の担当）の
-//! ため [`super::gate::handle`] の当該アーム内部で `0A000`／501 のまま
-//! 拒否する（実行器なしで成功を偽装しない）。
-//!
-//! `create_table`／`alter_table`／`drop_table`（Issue #910）は
-//! [`super::ddl`] が SQL 表層の DDL と**同一の実行器**
-//! （`engine::core::EngineCore::execute_parsed_in_session`）へ、JSON を
-//! トークン列へ写像したうえで到達させる（第 2 の DDL 実行器・第 2 の権限
-//! 判定を作らない設計）。`alter_table` は `add_column`／`drop_column`
-//! （Issue #1167）を実行し、`create_table` の `check` 制約は
-//! `0A000` のまま据え置く（`super::ddl` モジュール doc 参照）。
-//!
-//! [`super::schema::schema_for`] はこのモジュールの表引き（[`Op::schema`]）
-//! へ委譲し、`op` 名 → [`super::schema::ObjectSchema`] の対応表を単一情報源
-//! として保つ。
+//! [`super::schema::schema_for`] は [`Op::schema`] の表引きへ委譲し、`op` 名 →
+//! [`super::schema::ObjectSchema`] の対応表を単一情報源として保つ。
 
 use engine::error_format::{ClassifiedError, ErrorClass};
 

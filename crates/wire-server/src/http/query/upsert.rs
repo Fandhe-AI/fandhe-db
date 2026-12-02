@@ -1,35 +1,23 @@
-//! `POST /v1/query` の `upsert` op を SQL 表層の `INSERT ... ON CONFLICT`（SQL-20・SQL-49）と
-//! 同じ束縛関数・同じ実行器へ写像するモジュール（Issue #2087・NOSQL-21 ポインタ。親 #2085。
-//! ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-21）。
+//! `POST /v1/query` の `upsert` op を SQL 表層の `INSERT ... ON CONFLICT`（SQL-20・SQL-49）と同じ束縛関数・
+//! 同じ実行器へ写像するモジュール（NOSQL-21。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! 呼び出し文脈: `gate.rs` の `Op::Upsert` アーム（engine 接続済み時）が [`handle`] を呼び、
-//! [`execute`] が `EngineCore::execute_bound_upsert_in_session` へ委譲する。束縛 closure の中で
-//! `engine::sql::parser::bind_insert_form`（SQL 表層と同一の束縛関数。文内の id 重複・対象キー重複・
-//! 衝突対象の解決〔`42P10`〕・`SET` 列の検査はすべてここに委ねる）を呼び、実行は engine の
-//! `sql::exec::execute_upsert_in`（SQL 表層と同一の実行器）が行う。SQL テキストを一切生成せず、
-//! 第 2 の実行器・独自の衝突判定は作らない。
+//! 呼び出し文脈: `gate.rs` の `Op::Upsert` アーム（engine 接続済み時）が [`handle`] を呼び、[`execute`] が
+//! `EngineCore::execute_bound_upsert_in_session` へ委譲する。束縛は `engine::sql::parser::bind_insert_form`
+//! （文内の id 重複・対象キー重複・衝突対象の解決〔`42P10`〕・`SET` 列の検査）、実行は engine の
+//! `sql::exec::execute_upsert_in` が担い、SQL テキストの生成も独自の衝突判定もしない。
 //!
-//! 責務境界と判断（自動運転で確定した安全側の解釈。nosql-api.md の本格記述は Issue #2088 の担当）:
+//! 責務境界と判断（安全側の解釈）:
+//! - `rows[*]` は `insert` と同じ写像（[`super::insert::row_literals`]）。列リストは全行共有のため、**全行のキー集合
+//!   （`id` を含む）の一致**を要求する（不一致は固定文言の `22000`）。行ごとの個別束縛は文内の重複検出を迂回するため採らない。
+//! - `on_conflict.do` は `"nothing"`／`"update"` の完全一致のみ（それ以外は `42601`）。`"nothing"` に `set` は付けられず
+//!   （`42601`）、`"update"` の `set` は `EXCLUDED.<col>` で更新する列名の配列（空配列は `42601`）。
+//! - `"update"` で `set` を省略すると「`rows` のキー集合 − `on_conflict.columns` − 疑似列 `id`」を更新する（表の全列は
+//!   採らない。要求に無い列を既定値／NULL で上書きしないため。結果が空なら `42601`）。`returning` は付けられない（`42601`）。
 //!
-//! - `rows[*]` は `insert` と同じ写像（[`super::insert::row_literals`]）で列値へ変換する。
-//!   `ValidatedInsert` の列リストは全行共有のため、**全行のキー集合（`id` を含む）が一致すること**を
-//!   要求する（不一致は固定文言の `22000`）。行ごとに個別束縛する方式は、文内の重複検出を
-//!   迂回するため採らない。
-//! - `on_conflict.do` は `"nothing"`／`"update"` の完全一致のみ受理する（それ以外は `42601`）。
-//!   `"nothing"` に `set` は付けられず（`42601`）、`"update"` の `set` は各列を `EXCLUDED.<col>` で更新する
-//!   列名の配列（空配列は `42601`）。
-//! - `"update"` で `set` を省略した場合は「`rows` のキー集合 − `on_conflict.columns` − 疑似列 `id`」を
-//!   `EXCLUDED` で更新する。表の全列は採らない（要求に含まれない列を既定値／NULL で上書きする
-//!   破壊的な解釈を避けるため）。結果が空なら `42601`。列順は `rows` のキー順で決定的。
-//! - `returning` は付けられない（スキーマ外キーとして `42601`。NOSQL-22 は対象外）。
-//!
-//! テナントは `principal` からのみ導出し、JSON から読む経路を持たない（`security.md` P0）。
-//! 衝突判定は engine のテナント名前空間のキーで行われるため、他テナントの行との衝突は
-//! 観測できない（RLS-9）。列名・`do` の値等の未信頼な値はエラー文言へ埋め込まない（固定文言のみ）。
-//!
-//! `operation_id` の供給・省略・台帳照合は `insert` と同一（HTTP-14・RECOVER-1・RECOVER-11）。
-//! 応答は `{"upserted":<n>[,"operation_id":"<escaped>"]}`（`n` は SQL の `INSERT 0 n` と同じ値で、
-//! 挿入件数＋更新件数。`DO NOTHING` で飛ばした行は数えない）。
+//! テナントは `principal` からのみ導出する（`security.md` P0）。衝突判定は engine のテナント名前空間のキーで行うため
+//! 他テナントの行との衝突は観測できず（RLS-9）、未信頼な値はエラー文言へ埋め込まない（固定文言のみ）。
+//! `operation_id` の供給・省略・台帳照合は `insert` と同一。応答は `{"upserted":<n>[,"operation_id":"<escaped>"]}`
+//! （`n` は挿入＋更新件数で、`DO NOTHING` で飛ばした行は数えない）。
 
 use std::fmt::Write as _;
 

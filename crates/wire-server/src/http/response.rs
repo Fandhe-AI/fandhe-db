@@ -1,45 +1,23 @@
-//! ステータスコード＋JSON 本文 → HTTP/1.1 応答バイト列への組み立て（NoSQL 表層。
-//! Issue #746。対象ビヘイビア HTTP-2・HTTP-3・ERR-4・ERR-5。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-173・`docs/spec/04-behavior/http-transport.md`
-//! HTTP-2・HTTP-3）。
+//! ステータスコード＋JSON 本文 → HTTP/1.1 応答バイト列への組み立て（NoSQL 表層。HTTP-2・HTTP-3・ERR-4・ERR-5。
+//! ポインタ: `docs/spec/04-behavior/http-transport.md` HTTP-2・HTTP-3）。
 //!
-//! 責務境界: [`crate::http::status`]（`ErrorClass` → HTTP ステータスの射影）・
-//! [`crate::http::error_body`]（`ErrorClass` → JSON エラー本文）の合成先として、
-//! 「ステータス行＋固定ヘッダ（`Content-Type`／`Content-Length`／
-//! `Connection: close`）＋空行＋本文」という RFC 9112 準拠のバイト列を組み立てる
-//! だけの純関数を提供する。ソケット I/O・未読データの読み捨て・接続クローズは
-//! 呼び出し元（後続 Issue #747 の接続ハンドラ）の責務であり、本モジュールは
-//! `Vec<u8>` を返すところまでに閉じる（`crate::result_encoder`・
-//! `crate::error_response` と同じ方針）。
+//! 責務境界: [`crate::http::status`]・[`crate::http::error_body`] の合成先として、ステータス行＋固定ヘッダ
+//! （`Content-Type`／`Content-Length`／`Connection: close`）＋空行＋本文という RFC 9112 準拠のバイト列を組み立てるだけの
+//! 純関数。ソケット I/O・未読データの読み捨て・接続クローズは呼び出し元（接続ハンドラ）の責務で、`Vec<u8>` を返すところまでに閉じる。
 //!
-//! NoSQL 表層は「1 応答＝1 TCP 接続」（keep-alive 非対応）の転送路であるため、
-//! `Connection: close` を常に固定で付ける。`Date` ヘッダは RFC 9110 §6.6.1 で
-//! 時計を持つ origin server の 2xx/3xx/4xx 応答に MUST（必須）と規定されている
-//! ため常に付与する（PR #809 レビュー対応。従前の実装コメントは SHOULD と誤記
-//! していた）。決定的出力の方針は「時刻を呼び出し元から受け取る」ことで維持する
-//! ——本モジュール自身は `SystemTime::now()` を参照せず、[`encode`]・
-//! [`encode_ok`]・[`encode_error`]・[`encode_error_may_be_committed`] はいずれも
-//! `now: SystemTime` を引数に取り、同じ `now` を渡せば常に同じバイト列を返す
-//! （[`crate::http::date::format_http_date`] へ委譲する純粋な変換のみ）。
-//! `SystemTime::now()` の呼び出しは接続ハンドラ（後続 Issue #747）の責務。
+//! 「1 応答＝1 TCP 接続」（keep-alive 非対応）のため `Connection: close` を常に付ける。`Date` ヘッダは RFC 9110 §6.6.1 で
+//! 時計を持つ origin server の 2xx/3xx/4xx 応答に MUST のため常に付与する。決定的出力のため時刻は呼び出し元から受け取り
+//! （本モジュールは `SystemTime::now()` を参照しない）、[`encode`]・[`encode_ok`]・[`encode_error`]・
+//! [`encode_error_may_be_committed`] は同じ `now` なら同じバイト列を返す（[`crate::http::date::format_http_date`] へ委譲）。
 //!
-//! `Content-Length` は本文の **バイト長**（`body.len()`）。`body` は `&str`（型で
-//! UTF-8 を保証）だが、それが妥当な JSON であることの保証は呼び出し元の契約
-//! （`error_body::encode`／`error_body::encode_may_be_committed` の出力、または
-//! 後続 Issue の成功本文シリアライザ）に委ね、本モジュールでは検証しない。
+//! `Content-Length` は本文の**バイト長**（`body.len()`）。`body` が妥当な JSON であることは呼び出し元の契約で、検証しない。
+//! `message` 引数の契約は [`crate::http::error_body`] と同一: 固定の英語文言、または `engine::error_format::WireError` 由来の値のみを
+//! 渡す（他テナントのデータ・存在情報・内部詳細を含めない。`.claude/rules/security.md` P0）。
 //!
-//! `message` 引数の契約は [`crate::http::error_body`] と同一: 呼び出し元は固定の
-//! 英語文言、または `engine::error_format::WireError` 由来の値のみを渡すこと
-//! （他テナントのデータ・存在情報・内部詳細を含めない。`.claude/rules/security.md`
-//! P0）。
-//!
-//! `401` 応答には RFC 9110 §11.6.1 が要求する認証チャレンジ（`WWW-Authenticate`）
-//! を必ず 1 つ以上付与する（PR #809 レビュー対応）。本表層の認証方式は
-//! `Authorization: Bearer <token>`（`crate::http::session`）のみのため、
-//! `WWW-Authenticate: Bearer` を固定で用いる。`ErrorClass::AuthRequired`／
-//! `AuthInvalid` の 2 分類のみが `http_status` で `401` に写像される
-//! （`http::status` の網羅テーブルで固定済み）ため、[`encode_known`] は
-//! ステータスコードが `401` かどうかだけを見て判定すれば分類を問わず正しい。
+//! `401` 応答には RFC 9110 §11.6.1 の認証チャレンジ（`WWW-Authenticate`）を必ず付ける。認証方式は `Authorization: Bearer <token>`
+//! （`crate::http::session`）のみのため `WWW-Authenticate: Bearer` を固定で用いる。`http_status` が `401` に写像するのは
+//! `AuthRequired`／`AuthInvalid` のみ（`http::status` の網羅テーブルで固定済み）なので、[`encode_known`] はステータスコードが
+//! `401` かだけで判定すれば分類を問わず正しい。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

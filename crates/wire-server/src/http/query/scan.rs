@@ -1,75 +1,23 @@
-//! `POST /v1/query` の `scan` op を `engine::sql::parser::BoundScan` へ束縛し
-//! `EngineCore::execute_bound_scan_in_session` で実行する写像本体（Issue #766・
-//! TASK-176・対象ビヘイビア NOSQL-3。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-176・`docs/spec/04-behavior/nosql-surface.md` NOSQL-3・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-15）。
+//! `POST /v1/query` の `scan` op を `engine::sql::parser::BoundScan` へ束縛し `EngineCore::execute_bound_scan_in_session`
+//! で実行する写像本体（NOSQL-3。ポインタ: `docs/spec/04-behavior/nosql-surface.md`・`sql-surface.md` SQL-15）。
 //!
-//! 呼び出し文脈: [`super::gate::handle`] が op 許可リスト判定（[`super::op`]）・
-//! スキーマ検証（[`super::schema::SCAN_SCHEMA`]）を通過させた
-//! [`super::schema::Validated`] を [`handle`] へ渡す。テナント文脈は
-//! [`crate::http::session::middleware::SessionPrincipal::policy_context`] の
-//! みから導出し、本モジュールはヘッダ・JSON からテナントを読む経路を持たない。
+//! 呼び出し文脈: [`super::gate::handle`] が op 許可リスト判定・スキーマ検証
+//! （[`super::schema::SCAN_SCHEMA`]）を通した [`super::schema::Validated`] を [`handle`] へ渡す。
+//! テナント文脈は [`crate::http::session::middleware::SessionPrincipal::policy_context`] のみから
+//! 導出し、ヘッダ・JSON から読む経路を持たない。
 //!
-//! 実行意味論は SQL 表層の bare 広域取得形（`SELECT ... [WHERE ...] LIMIT n`。
-//! SQL-15・`docs/design/wide-retrieval-scan.md`）と同一——順序保証なし・
-//! `limit` 件到達で早期終了・取得モード非適用——であり、第 2 の実行器は作らない
-//! （[`engine::core::EngineCore::execute_bound_scan_in_session`] へ束縛済み
-//! [`engine::sql::parser::BoundScan`] を渡すのみ。TASK-186・NOSQL-3。
-//! `docs/design/bound-plan-session-entry.md` 参照）。
+//! 実行意味論は SQL 表層の bare 広域取得形（SQL-15・`docs/design/wide-retrieval-scan.md`）と同一
+//! （順序保証なし・`limit` 件到達で早期終了）で、第 2 の実行器は作らない。`vector`／`plan`／`mode`／
+//! `hybrid` は `SCAN_SCHEMA` が宣言しないため未知キーとして `42601`。`explain: true` は gate が
+//! [`execute`] より前に [`explain`] へ振り分け、[`execute`] 内の [`ScanError::ExplainNotSupported`]
+//! 拒否はゲート迂回時の多層防御。両者は [`PreparedScan::prepare`]／[`PreparedScan::bind`] を共有する。
 //!
-//! `vector`／`plan`／`mode`／`hybrid` の付与は [`super::schema::SCAN_SCHEMA`]
-//! が宣言しないフィールドのため、スキーマ検証（[`super::gate::handle`] 手順 4）
-//! の未知キー判定で本モジュールへ到達する前に `42601` へ落ちる（個別の除外
-//! ロジックをここに持たない）。`explain: true` の要求は [`super::gate::handle`]
-//! が本モジュールの実行アーム（[`execute`]）より前に [`explain`]（Issue #948・
-//! NOSQL-16・SQL-27）へ振り分ける。[`execute`] 内の [`ScanError::
-//! ExplainNotSupported`] 拒否は、ゲートを迂回して直接呼ばれた場合に備える
-//! 多層防御としてのみ残す（通常はゲートの振り分けにより到達しない）。
-//!
-//! `sort`（Issue #946・NOSQL-15・SQL-25 (a)・TASK-224）を指定すると
-//! 決定的な順序（SQL 表層のスカラー `ORDER BY` と同一の並び・NULL 位置・
-//! 同点解決規約）になる。省略時は従来どおり順序保証がない（NOSQL-3・
-//! SQL-15）。`search` の距離順位付けとの相互排他は [`super::schema::
-//! SEARCH_SCHEMA`] が `sort` を宣言しないことで、スキーマの未知キー一般則
-//! （`42601`）だけで成立する（`aggregate` の `sort` は Issue #1198 で別途
-//! 受理）。[`build_sort`] が
-//! JSON `sort[].dir`（`"asc"`／`"desc"`）の語彙検査・識別子形状検査を行い、
-//! [`engine::sql::parser::BoundScan::with_order_by`]（engine と SQL 表層の
-//! `ORDER BY` 束縛を共有する入口）へ列名解決・上限判定・型検査（未知列・
-//! `VECTOR` 列は `22000`、上限超過は `54000`）を委譲する——第 2 の実行器・
-//! 第 2 の並べ替え実装は持たない。
-//!
-//! `after`（Issue #2094・NOSQL-23・TASK-253）を付けた要求はキーセットモードで、
-//! [`engine::core::EngineCore::execute_bound_scan_page_in_session`] が返す次位置を
-//! [`super::cursor`] で封緘して `next_cursor` として返す。カーソルはテナント・認証主体・表・
-//! `sort` に束縛され、`offset` との併用は `42601`、開封失敗は理由を区別しない `22000`。
-//! `after` の無い要求は従来経路のまま（応答に `next_cursor` を付けない）。封緘鍵は
-//! [`crate::http::router::Router`] が持ち、[`super::gate::handle`] 経由で渡される。
-//!
-//! 応答は `score` を一切含まない: `Projection::All`（`columns` 省略時）は
-//! `schema.columns` の実列と（疑似列 `id` を持つ表では）疑似列 `id` のみを列挙し（`bind_projection` の
-//! 既存契約）、`hybrid`／スカラー `ORDER BY`（`sort` 指定時を含む）を経由
-//! しない広域取得には合成スコア列が構造上存在しない。
-//!
-//! [`execute`]・[`explain`] は、`table`／`limit`／`offset`／`columns`／
-//! `filter`／`sort` のスキーマ非依存な検証・写像（[`PreparedScan::prepare`]）
-//! とスキーマ依存の束縛（[`PreparedScan::bind`]）を共有する（Issue #948）。
-//! 同じ binder を通ることで、`42P01`（未知テーブル）・`22000`（未知列等）の
-//! エラー分類が `explain` の有無で変わらない。
-//!
-//! `offset`（Issue #947・NOSQL-15・TASK-224）は SQL 表層の広域取得
-//! `LIMIT n OFFSET m`（SQL-25 (b)）と同一の実行計画へ写像する
-//! （[`BoundScan::with_offset`]。第 2 の実行器は作らない、という本モジュール
-//! 冒頭の方針を `offset` にも適用する）。`sort`（NOSQL-15。Issue #946）未指定
-//! 時の `offset` は物理走査順の上で適用され、値による意味的な順序ではない
-//! （同一スナップショット内では決定的だが、ページ取得の合間に書き込みが
-//! あると重複・欠落が起こりうる。詳細は
-//! `docs/design/sql-offset-paging.md` の「`ORDER BY` なし `OFFSET` の
-//! 意味論」節を参照）。`sort` 指定時は `ORDER BY` 適用後の順序に対して
-//! `offset` が適用される（[`BoundScan::with_order_by`] を先に適用し、続けて
-//! [`BoundScan::with_offset`] を適用する束縛順序に対応）。`aggregate` op の
-//! `sort`／`offset` は `super::aggregate`（Issue #1198）が担い、`sort` の要素
-//! パースのみ [`parse_sort_items`] を共有する。
+//! - `sort`: 指定時は SQL 表層のスカラー `ORDER BY` と同一の並び・NULL 位置・同点解決で決定的になる。
+//!   [`build_sort`] が `dir` と識別子形状を検査し、未知列・`VECTOR` 列（`22000`）・上限超過（`54000`）は
+//!   [`engine::sql::parser::BoundScan::with_order_by`] へ委譲する。`aggregate` は要素パースのみ [`parse_sort_items`] を共有する。
+//! - `offset`: `LIMIT n OFFSET m`（SQL-25 (b)）と同一の計画。`sort` 未指定時は物理走査順の上で適用され、書き込みがあるとページ間で重複・欠落しうる。
+//! - `after`: キーセットモード。次位置を [`super::cursor`] で封緘して `next_cursor` に返す。カーソルはテナント・認証主体・表・`sort` に束縛され、`offset` 併用は `42601`、開封失敗は理由を区別しない `22000`。
+//! - 応答は `score` を含まない（広域取得に合成スコア列は無く、`columns` 省略時は実列と疑似列 `id` のみ）。
 
 use std::time::SystemTime;
 
