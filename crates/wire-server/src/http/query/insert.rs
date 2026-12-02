@@ -1,54 +1,21 @@
-//! `POST /v1/query` の `insert` op を SQL 表層の `INSERT ... USING OPERATION_ID`
-//! （SQL-10）と同じ engine 書き込み契約へ写像するモジュール（Issue #771・
-//! TASK-178・対象ビヘイビア NOSQL-6。ポインタ: `docs/spec/05-tasks.md` TASK-178・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-6）。
+//! `POST /v1/query` の `insert` op を SQL 表層の `INSERT ... USING OPERATION_ID`（SQL-10）と同じ engine 書き込み契約へ写像する
+//! （ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-6）。
 //!
-//! 責務境界: [`super::schema::INSERT_SCHEMA`] が形（必須キー・型）を検証済みの
-//! JSON オブジェクトから `table`／`rows`／`operation_id` を取り出し、
-//! [`bind_rows`] が行ごとに [`super::typed_json::map_json_to_literal`]
-//! （NOSQL-17。Issue #896。JSON 値 → `InsertLiteral` の型別写像）で列値を
-//! `engine::sql::allowlist::ValidatedInsert`（1 行分）へ組み立て、
-//! `engine::sql::parser::bind_insert_identity`（`bind_insert` と同じ束縛契約に、移行済み表の
-//! `id` キー省略の受理〔TABLE-24・Issue #1700。採番は engine〕を足した公開束縛
-//! 関数。整数のオーバーフロー・`NUMERIC` の桁あふれ・`DATE`／`TIMESTAMP` の
-//! 暦上妥当性・`UUID` の文法等はすべてここへ委譲する）で `BoundInsert` へ
-//! 束縛する。[`execute`] がその結果を
-//! `engine::core::EngineCore::execute_bound_insert_in_session`（Issue #728 と同型の
-//! セッション対応エントリ）へ委譲する。SQL テキストを一切生成せず、第 2 の実行器も
-//! 作らない（`filter.rs`・`docs/design/scalar-index-mask-search.md` と同じ設計方針）。
+//! - 束縛: [`super::schema::INSERT_SCHEMA`] 検証済みの `table`／`rows`／`operation_id` から、[`bind_rows`] が行ごとに
+//!   [`super::typed_json::map_json_to_literal`]（NOSQL-17）で列値を `ValidatedInsert` へ組み立て、`engine::sql::parser::bind_insert_identity`
+//!   （`bind_insert` と同じ束縛契約に、移行済み表の `id` キー省略の受理〔TABLE-24。採番は engine〕を足したもの）で `BoundInsert` に束縛する。
+//!   整数のオーバーフロー・`NUMERIC` の桁あふれ・`DATE`／`TIMESTAMP` の暦上妥当性・`UUID` の文法等の検証はここへ委譲する。
+//! - 実行: [`execute`] が `EngineCore::execute_bound_insert_in_session` へ委譲する（INDEX-4 の 4 上限は同入口が 1 要求の `rows` 行数で判定する）。
+//!   SQL テキストは生成せず、第 2 の実行器も作らない。`table` は兄弟 op と同じ識別子形状検査（[`super::ident::check_identifier`]）を engine へ渡す前に適用する（`42601`）。
 //!
-//! テナントは `principal`（[`crate::http::session::middleware::SessionPrincipal`]。
-//! 唯一の入口）からのみ導出し、JSON からテナント相当の値を読む経路をシグネチャ上
-//! 持たない（`security.md` P0）。可視性は engine 側 [`engine::sql::exec::execute_insert_batch`]
-//! が常に `Private` 固定で書き込む（SQL-10 `execute_insert` と同じ fail-closed 判断）。
+//! テナントは `principal`（[`crate::http::session::middleware::SessionPrincipal`]。唯一の入口）からのみ導出し、JSON からテナント相当の値を
+//! 読む経路を持たない（`security.md` P0）。可視性は engine 側 [`engine::sql::exec::execute_insert_batch`] が常に `Private` 固定で書き込む。
 //!
-//! `operation_id` の欠落・`null`・空文字はいずれも「省略」として扱い、wire 層では拒否しない。
-//! 省略の可否は engine の `LedgerMode`（単一の真実源）が判定し、既定（任意）では台帳に
-//! 記録しない通常の書き込みとして成功し（応答本文に `operation_id` キーを含めない）、
-//! `--require-operation-id`（必須）では `23502` になる（Issue #2203・RECOVER-1・NOSQL-6
-//! ポインタ）。 同一 `operation_id` への再送は台帳照合
-//! （TASK-101・RECOVER-10）により内容一致なら `23505`・不一致なら `22023` へ収束する
-//! （`execute_insert_batch`・`insert_typed_rows_unchecked` のドキュメント参照）。
-//! INDEX-4 の 4 上限（バッチ相当の判定を「1 要求の `rows` 行数」に読み替えたもの）は
-//! `EngineCore::execute_bound_insert_in_session` が判定する。
-//!
-//! `table` は兄弟 op（`search`／`scan`／`aggregate`）と同じ識別子形状検査
-//! （[`super::ident::check_identifier`]）を engine へ渡す前に適用する（`42601`。
-//! Cursor Bugbot 指摘・PR #823）。
-//!
-//! [`execute`] は成功時 [`InsertSuccess`] を返し、[`handle`] が
-//! [`encode_success_body`]（`{"inserted":<n>[,"operation_id":"<escaped>"]}`（`operation_id` は指定時のみ）。
-//! キー順固定・空白なしのコンパクト形）を経由して `gate.rs` の `Op::Insert`
-//! アームへディスパッチ可能な応答バイト列へ写像する（Issue #772・TASK-178。
-//! `scan::handle`／`aggregate::handle` と同一シグネチャ形）。`operation_id` は
-//! クライアント要求から検証済みの値をそのまま echo するため
-//! [`crate::http::error_body::escape_json_string_into`] を通し（`"`／`\` の
-//! 混入がありうる。制御文字は `OperationId::parse` が既に拒否済みだが
-//! 多層防御として統一する）、`InsertOutcome::incremental` は行形では常に
-//! `None`（ファイル形専用フィールド）のため成功本文へ含めない。
-//!
-//! 対象外: `EXPLAIN` フィールド（NOSQL-10・#765）・全契約の層 A テスト群
-//! （SQL 経由との seed 一致を含む・#773）。
+//! `operation_id` の欠落・`null`・空文字は「省略」で、wire 層では拒否せず可否は engine の `LedgerMode` が判定する（任意なら台帳に記録しない通常の書き込みで
+//! 応答に `operation_id` を含めず、必須なら `23502`）。同一 `operation_id` の再送は台帳照合（RECOVER-10）で内容一致なら `23505`・不一致なら `22023`。
+//! 成功本文は [`encode_success_body`] の `{"inserted":<n>[,"operation_id":"<escaped>"]}`（キー順固定）。`operation_id` は要求値を echo するため
+//! [`crate::http::error_body::escape_json_string_into`] を通す（制御文字は `OperationId::parse` が拒否済みだが多層防御）。
+//! `InsertOutcome::incremental` は行形では常に `None` のため含めない。
 
 use std::fmt::Write as _;
 
@@ -90,13 +57,9 @@ pub enum InsertError {
     /// `rows` の形（`schema.rs` の意味的検証を通過した後の、行要素単位の検証）が
     /// 不正。`SchemaError` は untrusted な値・キー名を保持しない固定文言。
     Shape(SchemaError),
-    /// `table` が識別子として意味を持ちうる形状（[`super::ident::check_identifier`]）
-    /// を満たさない。兄弟 op（`search`／`scan`／`aggregate`）と同じ検査を `table` を
-    /// `EngineCore::execute_bound_insert_in_session` へ渡す前に適用する（`42601`）。
-    /// この検査がないと、NUL 等の制御文字を含む `table` 文字列が engine 側の
-    /// `validate_identifier`（`22000`／`42P01`／`XX000` のいずれかに丸められる）まで
-    /// 素通りし、兄弟 op と異なる `wire_code` として露出しうる（Cursor Bugbot 指摘・
-    /// PR #823）。
+    /// `table` が識別子形状（[`super::ident::check_identifier`]）を満たさない（`42601`）。兄弟 op（`search`／`scan`／`aggregate`）と
+    /// 同じ検査を engine へ渡す前に適用する。無いと NUL 等の制御文字を含む `table` が engine 側の `validate_identifier`
+    /// （`22000`／`42P01`／`XX000` に丸められる）まで素通りし、兄弟 op と異なる `wire_code` で露出しうる。
     InvalidIdentifier,
     /// `engine::sql::parser::bind_insert` への束縛時のエラー（未知列・型不一致・
     /// 次元不一致・非 nullable 列の欠落・整数のオーバーフロー・`NUMERIC` の
@@ -204,13 +167,8 @@ pub(super) fn row_literals(
     // 精度を持たせるための判定であり、`u64` 全域を許容範囲とする（SQL 表層との
     // パリティ。`sql::parser::bind_insert` 参照）。
     //
-    // 以前は `JsonValue::Number(f64)` の丸め後の値を `fract() == 0.0` 等で
-    // 事後判定していたが、`f64` 変換自体が精度を失うため
-    // `9007199254740993`（2^53+1）のような safe range 境界直上の整数が
-    // 最近傍の偶数 `9007199254740992` へ丸められ、上限検査をすり抜けて
-    // 別の行 id へ書き込まれ得た（PR #823 レビュー指摘）。`JsonNumber` は
-    // [`engine::json::JsonParser::parse_number`] が `f64` へ変換する前に
-    // 整数リテラルを分類するため、この丸めが発生しない。
+    // `JsonNumber` は [`engine::json::JsonParser::parse_number`] が `f64` へ変換する前に整数リテラルを分類するため、
+    // `9007199254740993`（2^53+1）のような safe range 直上の整数が丸められて別の行 id へ書き込まれることはない。
     //
     // `NegInt`（負の整数）・`Float`（小数点／指数部を含むリテラル。整数値に
     // 丸められる小数——例: `1.0`——を含む）はいずれも `id` として拒否する
@@ -431,13 +389,8 @@ fn execute_with(
             InsertError::Bind(err) | InsertError::Exec(err) => err,
             // `bind_rows`（`bind_row` を行ごとに呼ぶ）は列キーの識別子形状検査
             // （`ident::check_identifier`。NUL・制御文字・63 文字上限等）を
-            // 行うため `InsertError::InvalidIdentifier` を実際に構築しうる
-            // （Cursor Bugbot 指摘。かつては「本関数冒頭の `table` 検査でしか
-            // 構築されない」という誤った前提で `Internal`〔`XX000`〕へ丸めて
-            // いたため、不正な列キーを含む insert が `42601` ではなく内部
-            // エラー相当のコードで返っていた）。`Shape` は `schema.rs` の
-            // 意味的検証専用で `bind_rows` からは構築されないため、`Internal`
-            // への丸め込みを維持する。
+            // 行うため `InsertError::InvalidIdentifier` を構築しうる。`Shape` は `schema.rs` の
+            // 意味的検証専用で `bind_rows` からは構築されないため、`Internal` への丸め込みを維持する。
             InsertError::InvalidIdentifier => SqlSurfaceError::UnsupportedSyntax {
                 detail: "invalid identifier".to_string(),
             },
@@ -629,13 +582,8 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    /// Issue #896 レビュー指摘（PR #1038）: `insert` op が `VECTOR` 列を
-    /// `InsertLiteral::String`（`[f1,f2,...]` 形のテキストリテラル）経由で
-    /// `engine::sql::parser::bind_insert` へ渡していたため、テキスト表現が
-    /// 64 KiB（`MAX_VECTOR_LITERAL_BYTES`）を超える宣言次元の妥当なベクトルが
-    /// `54000` で誤って拒否されていた。`InsertLiteral::Vector`（JSON 配列 →
-    /// `f32` の直接構築。テキスト長上限を経由しない）への変更後は、
-    /// スキーマ上合法な高次元ベクトルが JSON 配列の要素数上限の範囲内であれば
+    /// `insert` op は `VECTOR` 列を `InsertLiteral::Vector`（JSON 配列 → `f32` の直接構築。テキスト長上限を経由しない）で渡す。
+    /// テキスト表現が 64 KiB（`MAX_VECTOR_LITERAL_BYTES`）を超える宣言次元の妥当なベクトルも、JSON 配列の要素数上限の範囲内なら
     /// 受理されることを固定する。
     #[test]
     fn bind_rows_accepts_high_dimension_vector_exceeding_text_literal_length_limit() {
@@ -657,8 +605,8 @@ mod tests {
             embedding_json.push_str("0.1");
         }
         embedding_json.push(']');
-        // テキスト表現が旧経路の 64 KiB 上限（`MAX_VECTOR_LITERAL_BYTES`）を
-        // 超えることを確認する（超えなければ本テストは修正前の退行を検出できない）。
+        // テキスト表現が 64 KiB 上限（`MAX_VECTOR_LITERAL_BYTES`）を超えることを確認する
+        // （超えなければ本テストは退行を検出できない）。
         assert!(embedding_json.len() > 64 * 1024);
 
         let body = format!(r#"[{{"id":1,"embedding":{embedding_json}}}]"#);
@@ -686,12 +634,10 @@ mod tests {
     }
 
     #[test]
-    // Issue #904 レビュー指摘: 非 nullable `VECTOR` 列（`schema()` の
-    // `embedding`）を省略した INSERT が SQL 表層（`execute_insert_sql` 経由の
-    // `crates/engine/tests/sql_create_table.rs::create_table_succeeds_with_vector_and_text_columns`）
-    // と同じ `23502`（`NotNullViolation`）を返すことを固定する。`VECTOR` 列は
-    // `fill_omitted_columns` を経由しない専用ループ（上記）で判定されるため、
-    // SQL 表層とパリティが崩れやすい箇所として個別に検証する。
+    // 非 nullable `VECTOR` 列（`schema()` の `embedding`）を省略した INSERT が SQL 表層
+    // （`crates/engine/tests/sql_create_table.rs::create_table_succeeds_with_vector_and_text_columns`）と同じ `23502`
+    // （`NotNullViolation`）を返すことを固定する。`VECTOR` 列は `fill_omitted_columns` を経由しない専用ループで
+    // 判定され、SQL 表層とのパリティが崩れやすいため個別に検証する。
     fn bind_rows_rejects_omitted_non_nullable_vector_column() {
         let items = rows_from(r#"[{"id":1,"lang":"ja"}]"#);
         let err = bind_rows(&items, "docs", None, &schema()).expect_err("must reject");
@@ -699,25 +645,20 @@ mod tests {
     }
 
     #[test]
-    // Issue #904 レビュー指摘: 上のコメントは「明示 `null`・値の丸ごと省略の
-    // いずれも同じ「値が提供されていない」拒否になる」と述べる。
-    // `bind_rows_rejects_explicit_null_vector_column` は nullable スキーマ
-    // （`22000`）のみを固定していたため、非 nullable スキーマ（`schema()`）
-    // に対する明示 `null` も同じ `23502` になることを併せて固定する。
+    // 明示 `null` と値の丸ごと省略は、いずれも「値が提供されていない」拒否になる。
+    // nullable スキーマの明示 `null` は `bind_rows_rejects_explicit_null_vector_column` が `22000` で固定するため、
+    // 非 nullable スキーマ（`schema()`）の明示 `null` が省略と同じ `23502` になることを固定する。
     fn bind_rows_rejects_explicit_null_on_non_nullable_vector_column() {
         let items = rows_from(r#"[{"id":1,"embedding":null,"lang":"ja"}]"#);
         let err = bind_rows(&items, "docs", None, &schema()).expect_err("must reject");
         assert_eq!(err.wire_code(), "23502");
     }
 
-    // id 精度（PR #823 レビュー指摘対応）: `JsonNumber::PosInt` は `f64` へ丸める
-    // 前の整数リテラルをそのまま `u64` として保持するため、2^53 を超える整数でも
-    // 別の値へエイリアスせず正確に束縛されることを固定する。
+    // id 精度: `JsonNumber::PosInt` は `f64` へ丸める前の整数リテラルをそのまま `u64` として保持するため、
+    // 2^53 を超える整数でも別の値へエイリアスせず正確に束縛されることを固定する。
     #[test]
     fn bind_rows_preserves_id_precision_beyond_f64_safe_integer_range() {
-        // 2^53 + 1。旧実装（`f64` の丸め後に safe range 上限で判定）では
-        // 最近傍の偶数 `9007199254740992`（2^53）へ丸められて上限検査を通過し、
-        // 別の id の行として束縛され得た。
+        // 2^53 + 1。`f64` へ丸めると最近傍の偶数 `9007199254740992`（2^53）になり、別の id の行として束縛され得る値。
         let items = rows_from(r#"[{"id":9007199254740993,"embedding":[1,0,0,0],"lang":"ja"}]"#);
         let bounds = bind_rows(&items, "docs", None, &schema()).expect("bind ok");
         assert_eq!(bounds.len(), 1);
@@ -997,12 +938,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // Cursor Bugbot 指摘（PR #823）: `table` が識別子形状検査
-    // （`ident::check_identifier`）を通らずに engine へ渡ると、NUL 等の制御文字を
-    // 含む値が `22000`／`42P01`／`XX000` のいずれかへ丸められ、兄弟 op（`search`／
-    // `scan`／`aggregate`）と異なる `wire_code` として露出しうる。JSON 文字列は
-    // `\u0000` エスケープ経由で NUL を表現できるため、この経路で `42601` が
-    // 返ることを固定する。
+    // `table` が識別子形状検査（`ident::check_identifier`）を通らずに engine へ渡ると、NUL 等の制御文字を含む値が
+    // `22000`／`42P01`／`XX000` のいずれかへ丸められ、兄弟 op（`search`／`scan`／`aggregate`）と異なる `wire_code` で
+    // 露出しうる。JSON 文字列は `\u0000` エスケープで NUL を表現できるため、この経路で `42601` が返ることを固定する。
     #[test]
     fn execute_rejects_table_name_containing_nul_as_invalid_identifier() {
         let (core, path) = open_core();
@@ -1018,12 +956,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // 列名（`id` 以外の JSON キー）に NUL を含む場合、`ident::check_identifier`
-    // が engine へ渡す前に `42601` で拒否する（`execute_rejects_table_name_
-    // containing_nul_as_invalid_identifier` と同じ判断を `rows[*]` のキーへも
-    // 適用する。Issue #896 で `bind_row` が列ごとに `ident::check_identifier`
-    // を呼ぶよう変更した結果——旧実装はこの検査を持たず、NUL を含む列名は
-    // engine 側の「未知列」判定〔`22000`〕まで素通りしていた）。
+    // 列名（`id` 以外の JSON キー）に NUL を含む場合、`bind_row` が列ごとに行う `ident::check_identifier` が engine へ渡す前に
+    // `42601` で拒否する（無いと engine 側の「未知列」判定〔`22000`〕まで素通りする。`table` と同じ判断を `rows[*]` のキーへ適用）。
     #[test]
     fn bind_rows_rejects_column_key_containing_nul_as_invalid_identifier() {
         let items = rows_from(r#"[{"id":1,"embedding":[1,0,0,0],"lang\u0000":"x"}]"#);
@@ -1031,12 +965,9 @@ mod tests {
         assert_eq!(err.wire_code(), "42601");
     }
 
-    /// `bind_rows_rejects_column_key_containing_nul_as_invalid_identifier` は
-    /// `bind_rows` を直接呼ぶ単体テストであり、`execute` の束縛 closure が
-    /// `InsertError::InvalidIdentifier` を `SqlSurfaceError::Internal`
-    /// （`XX000`）へ丸め込んでいたバグ（Cursor Bugbot 指摘）は検出できて
-    /// いなかった。本テストは本番経路（`execute`）を実際に通し、`42601` の
-    /// まま到達することを固定する。
+    /// `bind_rows_rejects_column_key_containing_nul_as_invalid_identifier` は `bind_rows` を直接呼ぶ単体テストで、
+    /// `execute` の束縛 closure が `InsertError::InvalidIdentifier` を `SqlSurfaceError::Internal`（`XX000`）へ
+    /// 丸めていないことは検出できない。本テストは本番経路（`execute`）を通し、`42601` のまま到達することを固定する。
     #[test]
     fn execute_rejects_column_key_containing_nul_as_invalid_identifier() {
         let (core, path) = open_core();
@@ -1176,19 +1107,13 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    // 表層横断の content_hash 一貫性（Issue #771 レビュー指摘対応）: SQL 表層
-    // `execute_sql_in_session`（`sql::parser::parse_vector_literal`。`str -> f32`
-    // 単一丸め）と NoSQL 表層 `execute`（`bind_row`。かつては
-    // `JsonNumber::as_f64() as f32` の `str -> f64 -> f32` 2 回丸めだった）は
-    // 同一のベクトルリテラル文字列を異なる丸めで `f32` へ変換しうるため、
-    // 同一テナント・同一テーブル・同一 `id`・同一 `operation_id` で表層を跨いで
-    // 再送しても `content_hash`（`recovery::content_hash::push_vector`）が
-    // 一致せず「同一内容の再送」（`23505`）ではなく「内容不一致」（`22023`）と
-    // 誤判定されうる。`1.0000000596046448` は 2 回丸め経路だと `1.0` になる一方
-    // 単一丸め（`str -> f32` 直接パース）では異なるビットパターンになる値
-    // （`json.rs::as_f32_matches_direct_str_parse_and_differs_from_f64_roundtrip`
-    // と同じ数値）を使い、SQL → NoSQL・NoSQL → SQL の双方向で `23505` になる
-    // ことを固定する。
+    // 表層横断の content_hash 一貫性: SQL 表層 `execute_sql_in_session`（`sql::parser::parse_vector_literal`。
+    // `str -> f32` 単一丸め）と NoSQL 表層 `execute`（`bind_row`）は、同一のベクトルリテラル文字列を同じ丸めで
+    // `f32` に変換しなければならない。丸めが異なると、表層を跨いだ同一内容の再送が `content_hash`
+    // （`recovery::content_hash::push_vector`）不一致で `22023` と誤判定される（本来は `23505`）。
+    // `1.0000000596046448` は `str -> f64 -> f32` の 2 回丸めだと `1.0`、単一丸めでは異なるビットパターンになる値
+    // （`json.rs::as_f32_matches_direct_str_parse_and_differs_from_f64_roundtrip` と同じ数値）で、
+    // SQL → NoSQL・NoSQL → SQL の双方向で `23505` になることを固定する。
     const DOUBLE_ROUNDING_LITERAL: &str = "1.0000000596046448";
 
     #[test]

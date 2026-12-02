@@ -1,87 +1,23 @@
-//! `POST /v1/query` の認証後ゲート本体（Issue #754・TASK-175。対象ビヘイビア
-//! HTTP-5・HTTP-6・HTTP-7・NOSQL-1〜NOSQL-10。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-175・`docs/spec/04-behavior/nosql-surface.md`）。
+//! `POST /v1/query` の認証後ゲート本体（HTTP-5〜7・NOSQL-1〜10。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）。
+//! [`crate::http::router::Router`] が [`crate::http::session::middleware::authenticate`] を通した要求
+//! （[`crate::http::session::middleware::SessionPrincipal`]）にだけ [`handle`] を呼ぶ。テナントは `principal` のみから導出する。
+//! 手順（fail-closed。順序は契約の一部）:
+//! 1. [`crate::http::session::middleware::reject_tenant_headers`]（`tenant_id` 相当ヘッダの拒否。`42601`）
+//! 2. 本文検証（`body_as_utf8` → `parse_json` → `schema::extract_op`。`42601`）
+//! 3. [`crate::http::query::op::classify_op`]: `op` 名を閉じた語彙の許可リストで分類する。DDL・UDF 呼び出し・トランザクション制御を含む語彙外は `0A000`。
+//! 4. `Op::schema().validate(...)`: 必須欠落・未知キー・型不一致は `42601`（`tenant_id` の JSON 自己申告・`HINT ORDER`／`SET search_mode` 相当は未知キーで拒否）。
+//!    3 を 4 より前に行うので、語彙外の `op` にスキーマ検証由来の情報は先に返らない。
+//! 5. `Idempotency-Key`（HTTP-14。[`crate::http::idempotency_key::extract_idempotency_key`]）: 重複は `08P01`、不正値と `insert`／`update`／`delete` 以外への付与は `42601`。検証済みの値を書き込み op へ渡し、本文 `operation_id` との一致は [`super::operation_id_source`] が検査する。
+//!    **5b.** `returning`（NOSQL-22。[`super::returning`]）: 値の不正と分割実行（`mode`／`chunk`）との併用は `42601`。妥当な指定は検証済みの投影として手順 6 へ渡る。
+//!    **5c.** スコープ検査（HTTP-15。[`scope_targets`]・[`crate::http::session::scope::SessionScope::check`]）: スコープ外の op・表・書き込み（`read_only`）は `42501` の固定文言。
+//!    カタログ・engine に触れる最初の処理（採番方式の表の事前判定）より前に置く。後ろだと表が採番方式なら `0A000`・存在しなければ `42501` と分かれて表の存在が漏れる。
+//!    形の不正（`42601`）は公開済みの情報でテナント・カタログに依存しないので `42501` より先に返す。5・5b・5c は engine を呼ばず副作用が無い。
+//! 6. `op` と `engine`（`Router::with_engine` 経由でのみ `Some`）の組で各 op（`scan`・`aggregate`・`search`・`insert`・`update`・`delete`・`upsert`）の `handle` へ委譲する。`explain: true` の `search`／`scan`／`aggregate` は通常実行より先に
+//!    [`super::explain::handle`]・[`crate::http::query::scan::handle_explain`]・[`super::aggregate::handle_explain`] が判定する。分割実行の `show`／`cancel` は
+//!    [`super::partitioned::handle_show`]／[`super::partitioned::handle_cancel`]、`mode`／`chunk` 修飾は `update`／`delete` の `handle` 内で処理する。
+//!    `update`／`delete` は `where`（単一行 `id`）・`filter`（述語形。`filter: []` は `42601`）を実行する。`engine` 未接続時はすべて [`PLACEHOLDER_MESSAGE`] へ落ちる。
 //!
-//! 呼び出し文脈: [`crate::http::router::Router`] が
-//! [`crate::http::session::middleware::authenticate`] を通過させた要求
-//! （[`crate::http::session::middleware::SessionPrincipal`]）に対してのみ
-//! [`handle`] を呼ぶ。本モジュールはヘッダ・JSON からテナントを読む経路を
-//! シグネチャ上持たない（`principal` が唯一のテナント文脈の入口）。
-//!
-//! ## 手順（fail-closed。順序は契約の一部）
-//!
-//! 1. [`crate::http::session::middleware::reject_tenant_headers`]（`tenant_id`
-//!    相当ヘッダの拒否。`42601`）
-//! 2. 本文検証: [`crate::http::body::body_as_utf8`] → `engine::json::
-//!    parse_json` → [`crate::http::query::schema::extract_op`]（本文の構文・
-//!    `op` フィールドの形の検証。`42601`）
-//! 3. [`crate::http::query::op::classify_op`]（`op` 名を閉じた語彙 6 値へ
-//!    分類する許可リスト。DDL・UDF 呼び出し・トランザクション制御を含む
-//!    語彙外はすべて `0A000`。Issue #759・TASK-179・NOSQL-1・NOSQL-9。
-//!    `update`／`delete` の追加は Issue #875・NOSQL-12）
-//! 4. `Op::schema().validate(...)`（必須欠落・未知キー・型不一致 →
-//!    `42601`。`tenant_id` の JSON 自己申告・`HINT ORDER`／
-//!    `SET search_mode` 相当フィールドはここで未知キーとして拒否される）
-//! 5. `Idempotency-Key` ヘッダの解決（Issue #2064・HTTP-14。
-//!    [`crate::http::idempotency_key::extract_idempotency_key`]。重複は `08P01`、不正値は
-//!    `42601`。`insert`／`update`／`delete` 以外の op に付いていれば `42601` で拒否する。
-//!    engine 呼び出しより前に返るため副作用は無い）。書き込み op へは検証済みの値を渡し、
-//!    本文の `operation_id` との一致検査は [`super::operation_id_source`] が行う
-//!    **5b.** `returning` の検査（Issue #2090・NOSQL-22。[`super::returning`]）。値の不正と
-//!    分割実行（`mode`／`chunk`）との併用は `42601`。妥当な指定は検証済みの投影として手順 6 の
-//!    `insert`／`update`／`delete` へ渡り、engine の RETURNING 付き入口で実行される
-//!    （Issue #2091）。`42601` は engine 呼び出しより前に決まり、engine 未接続でも同じ順序。
-//!    この手順自体は engine を呼ばないため副作用は無い
-//!    **5c.** セッションのスコープ検査（Issue #2101・HTTP-15。[`scope_targets`]・
-//!    [`crate::http::session::scope::SessionScope::check`]）。スコープ外の op・表・書き込み
-//!    （`read_only`）は `42501` の固定文言で拒否する。カタログ・engine に触れる最初の処理
-//!    （下の採番方式の表の事前判定）より前に置く。後ろに置くと、スコープ外の表が採番方式なら
-//!    `0A000`・存在しなければ `42501` と応答が分かれて表の存在が漏れるため、順序は契約の一部。
-//!    形の不正（`42601`）は公開済みの情報でテナント・カタログに依存しないので `42501` より先に返す。
-//!    engine は呼ばないため副作用は無く、engine 未接続でも同じ順序で効く
-//! 6. `op` と `engine`（接続済み `EngineCore`。`Router::new` 経由では
-//!    `None`・`Router::with_engine` 経由でのみ `Some`）の組でディスパッチ
-//!    する。`(Op::Search, Some(engine))` かつ `explain: true` は
-//!    [`super::explain::handle`]（`search` 本体〔`vector`・`plan` いずれも〕
-//!    を実行せず `QUERY PLAN` を返す。`vector` は Issue #948・NOSQL-16・
-//!    SQL-27、`plan` は TASK-186・NOSQL-10・Issue #765）、
-//!    `(Op::Scan, Some(engine))` かつ `explain: true` は
-//!    [`crate::http::query::scan::handle_explain`]（Issue #948）、
-//!    `(Op::Aggregate, Some(engine))` かつ `explain: true` は
-//!    [`super::aggregate::handle_explain`]（Issue #948）が、いずれも通常
-//!    実行より必ず先に判定される。`explain` なしの `(Op::Scan, Some(engine))`
-//!    は [`crate::http::query::scan::handle`]（TASK-186・NOSQL-3・
-//!    Issue #766）、`(Op::Aggregate, Some(engine))` は [`super::aggregate::
-//!    handle`]（Issue #768・TASK-177・NOSQL-4）、`explain` なしの
-//!    `(Op::Search, Some(engine))` は [`super::search::handle`]（TASK-186・
-//!    NOSQL-2・Issue #764）、
-//!    `(Op::Insert, Some(engine))` は [`super::insert::handle`]（Issue
-//!    #772・TASK-178・NOSQL-6）へ、`(Op::Update, Some(engine))` は
-//!    [`super::update::handle`]（Issue #876・#1062・TASK-186・NOSQL-6・
-//!    NOSQL-12）へ、`(Op::Delete, Some(engine))` は
-//!    [`super::delete::handle`]（Issue #876・#1062・TASK-186・NOSQL-6・
-//!    NOSQL-12）へそれぞれ束縛・実行を委譲する。`update`／`delete` は
-//!    `where`（単一行 `id` 指定形）・`filter`（述語形。TASK-192・
-//!    Issue #1062 で実行結線済み）のいずれも実行する（`filter: []` の
-//!    空配列は `42601`。`super::dml_target::DmlTargetError::EmptyFilter`）。
-//!    `engine` 未接続時の `Op::Scan`／`Op::Aggregate`／`Op::Insert`／
-//!    `Op::Search`／`Op::Update`／`Op::Delete` はすべて
-//!    [`PLACEHOLDER_MESSAGE`] へ落ちる。分割実行 DML（Issue #1130・NOSQL-12・
-//!    RECOVER-11）は、`update`／`delete` の修飾（`mode`／`chunk`）が各 `handle`
-//!    内部で engine の分割実行入口へ、`(Op::ShowPartitionedDml, Some(engine))`・
-//!    `(Op::CancelPartitionedDml, Some(engine))` が [`super::partitioned::handle_show`]・
-//!    [`super::partitioned::handle_cancel`] へ委譲する
-//!    `upsert`（Issue #2086・#2087・NOSQL-1・NOSQL-21）は `(Op::Upsert, Some(engine))` が
-//!    [`super::upsert::handle`]（SQL 表層の UPSERT と同じ束縛関数・実行器）へ委譲し、
-//!    `engine` 未接続時は [`PLACEHOLDER_MESSAGE`] へ落ちる
-//!
-//! 手順 3（op 許可リスト）は手順 4（スキーマ検証）より前に行う。語彙外の
-//! `op` にスキーマ検証由来の情報（未知キー等）が先に返ることはない
-//! （fail-closed の判定順序も契約の一部）。
-//!
-//! 応答本文・ログにテナント ID・トークンを含めない
-//! （`.claude/rules/security.md`「エラー・ログ経由で他テナントのデータ・
-//! 存在情報を漏らさない」）。
+//! 応答本文・ログにテナント ID・トークンを含めない（`.claude/rules/security.md`）。
 
 use std::time::SystemTime;
 
