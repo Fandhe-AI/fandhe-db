@@ -363,10 +363,11 @@ impl EngineCore {
     /// ビュー・部分クエリは固定文言の `0A000` で拒否する（INSTEAD OF の照会・ビューの指紋・部分クエリの Describe は
     /// 確定済みカタログを読むため到達させない。fail-closed）。束縛規則は `bind_merge` を共有する。write txn の
     /// `snapshot()` は `None` のため世代キーのキャッシュには載らない。
-    fn bind_merge_stmt_in_writer(
+    pub(super) fn bind_merge_stmt_in_writer(
         write_txn: &redb::WriteTransaction,
         stmt: &ValidatedMerge,
         udfs: &UdfRegistry,
+        dummy_flags: &[bool],
     ) -> Result<(BoundMerge, MergeBindSchemas), SqlSurfaceError> {
         let unsupported = || {
             SqlSurfaceError::transaction_feature_not_supported(
@@ -398,7 +399,7 @@ impl EngineCore {
                 target_view: None,
                 source_schema: &source_schema,
                 source_visible: None,
-                dummy_flags: &[],
+                dummy_flags,
             },
             udfs,
         )?;
@@ -411,6 +412,22 @@ impl EngineCore {
                 target_view: None,
             },
         ))
+    }
+
+    /// Issue #3829: DDL 済みの Tx の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決）が、`MERGE` の結果列を
+    /// 共有 write txn から導く。Execute の束縛（[`Self::bind_merge_stmt_in_writer`]）と同じ入口を通すので、束縛規則・
+    /// ビューと部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。`dummy_flags` は Describe の
+    /// `$n` ダミー値フラグ。`RETURNING` なしは `None`。
+    pub(super) fn describe_merge_writer(
+        write_txn: &redb::WriteTransaction,
+        stmt: &ValidatedMerge,
+        udfs: &UdfRegistry,
+        dummy_flags: &[bool],
+    ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, SqlSurfaceError> {
+        let (bound, _) = Self::bind_merge_stmt_in_writer(write_txn, stmt, udfs, dummy_flags)?;
+        Ok(bound
+            .returning()
+            .map(crate::sql::dml_from_returning::column_meta))
     }
 
     /// `MERGE`（`WHEN MATCHED`・`NOT MATCHED BY SOURCE`・`NOT MATCHED [BY TARGET]`）を共有 write txn 上で実行する（autocommit は暗黙 Tx 経由で同じ腕に入る）。
@@ -431,7 +448,7 @@ impl EngineCore {
             let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-            Self::bind_merge_stmt_in_writer(write_txn, stmt, session.udfs())?
+            Self::bind_merge_stmt_in_writer(write_txn, stmt, session.udfs(), &[])?
         } else {
             let snap = Self::describe_snapshot(txn)?;
             self.bind_merge_stmt_with_schemas(session, stmt, session.udfs(), &[], snap)?

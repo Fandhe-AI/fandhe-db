@@ -3732,6 +3732,23 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
 - **対象外**: #3828・#3829（`DELETE ... USING`・`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。
 
+## #3829 の実装記録（DDL 済みの Tx の `MERGE` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: 受理の追加とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。許可リストの判定（`check_post_ddl_statement`）は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `MERGE` の Describe・Bind の再解決・公告列の導出は、Execute と同じ `bind_merge_stmt_in_writer`（共有 write txn から束縛）を `describe_merge_writer`（`core/merge_exec.rs`）経由で使う。重ね見（表スキーマだけ）では、同じ Tx で作った・DROP したビューの判定（`resolve_from`）やビューの指紋が Execute と食い違うため採らない。束縛規則・ビューと部分クエリの拒否文言・読み取り元が Describe と Execute で一致する。差は `$n` のダミー値フラグだけ（`bind_merge_stmt_in_writer` の引数）。
+- **結線**: `core.rs` の `describe_merge_in_txn_writer` を Describe(P)（`describe_parsed_in_txn_unscrubbed`）・Describe(S)（`describe_prepared_in_txn_observed`）から、`merge_writer_target` を再解決の公告列（`refresh_prepared_src_view`）から呼ぶ。Parse 時の基準列（`temp_route.rs`）は、writer 導出の結果で上書きする（汎用の刻印は確定済みカタログで成功しうるため、残すと後の再解決が誤って「cached plan」の `0A000` になる）。`RETURNING` 無しは基準なしで通す。
+- **fail-closed**: DDL 済みの Tx の永続 `MERGE` で writer が無い（`removed`・`schema_changed`・`guarded`）場合は、確定済みカタログの束縛へ落とさず固定文言の `0A000`。`check_post_ddl_statement` が `MERGE` を受理する状態は、すべて writer を返す状態（`has_ddl && !guarded && !removed && !schema_changed`）に含まれる。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）から `Merge` を外した。`DeleteUsing` は残す（#3828）。
+- **DDL の前に Parse した文**: #3827 と同じ。`RETURNING` つきで基準が無い文は固定文言の `0A000`（再 Prepare を促す。PG17 は受理）。意図的な厳しい側の差として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー対象・ビュー元・部分クエリ元・一時表（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。#3736 の記録の「同じコミットで閉じた 3 か所」のうち 3.（拡張クエリの拒否）は、本件で解除した。
+- **トリガ**（受け皿 #3692）: Describe(S)・Bind・Describe(P) は列を返し、Execute は書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする。
+- **テナント**: 他テナントの行は見えず・書き換わらず、存在しない表名は他テナントの定義の有無に依らず同じ `42P01`・同じ文言（3 テナントの結合テストで固定）。
+- **カタログ読み取り箇所**: #3736 の表の「到達しない経路」だった Describe の確定済みカタログでの `bind_merge_stmt` は、DDL 済みの Tx では writer 導出に置き換わった。確定済みカタログの束縛は DDL を積んでいない Tx・autocommit 専用。
+- テスト: `sql3736_txn_merge.rs`（拡張クエリの行列をオラクルと一致で固定、列の一致、`$n`、トリガ、残る拒否、portal の直接 Execute、COMMIT・ROLLBACK・`ROLLBACK TO`、3 テナント）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`MERGE` を受理側へ）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3828（`DELETE ... USING` の拡張クエリ）、#3691、#3692、#3533、#3694。
+
 ## #3853 の実装記録（DROP INDEX の後の `ON CONFLICT (列)` の索引推論。SQL-49・SQL-80 のポインタ。親 #3729）
 
 ### 推論の読み取り源（実測と棚卸し）

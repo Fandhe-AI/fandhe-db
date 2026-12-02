@@ -1,10 +1,11 @@
 //! DDL を積んだ明示 Tx の `MERGE`（対象・元とも実表の簡易クエリ）の結合テスト
-//! （Issue #3736。SQL-80 のポインタ。設計記録: `docs/design/explicit-transaction.md` の #3736 の実装記録）。
+//! （Issue #3736・#3829。SQL-80 のポインタ。設計記録: `docs/design/explicit-transaction.md` の #3736・#3829 の実装記録）。
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN・
-//! 拡張クエリ）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
+//! 事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は
+//! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
+//! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
 
 use std::sync::Arc;
 
@@ -89,6 +90,7 @@ fn auto_ok(core: &EngineCore, tenant: &str, session: &mut SessionState, sql: &st
 fn affected(o: SqlOutcome) -> u64 {
     match o {
         SqlOutcome::Returning(r) => r.rows_affected,
+        SqlOutcome::Merge(m) => m.rows_affected,
         other => panic!("expected a DML outcome, got {other:?}"),
     }
 }
@@ -150,6 +152,92 @@ fn observe(case: &Case, committed_ddl: bool) -> Vec<String> {
     out.push(auto(&core, "alice", &mut session, case.stmts[0]));
     out
 }
+
+/// 準備済み文の Parse（DDL 済みの Tx の入口。拡張クエリの Parse）。
+fn parse<'a>(
+    core: &'a EngineCore,
+    session: &SessionState,
+    txn: &SessionTransaction<'a>,
+    sql: &str,
+) -> Result<Arc<PreparedSql>, SqlSurfaceError> {
+    core.parse_sql_prepared_with_declared_in_txn(session, txn, sql, &[])
+        .map(Arc::new)
+}
+
+/// 拡張クエリの全入口（Describe(S) → 再解決 → Bind → Describe(P) → Execute）を通して実行する。
+fn ext_exec<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    ext_exec_with(core, "alice", session, txn, prepared, &[])
+}
+
+fn ext_exec_with<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+    values: &[Option<Vec<u8>>],
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.describe_prepared_in_txn(session, txn, prepared)?;
+    let r = core.refresh_prepared_in_txn(session, txn, prepared)?;
+    let parsed = core.bind_refreshed_in_txn(session, txn, &r, values)?;
+    core.describe_parsed_in_txn(session, txn, &parsed)?;
+    core.execute_prepared_in_txn(&ctx(tenant), session, txn, &r, &parsed)
+}
+
+/// [`observe`] の拡張クエリ版。`case.stmts[0]` だけを拡張クエリで流す。`parse_before_ddl` が真なら DDL の前に
+/// Parse する（版が古くなる）。
+fn observe_ext(case: &Case, parse_before_ddl: bool) -> Vec<String> {
+    let (core, _guard) = new_core(&format!("sql3736x-{}-{parse_before_ddl}", case.label));
+    seed(&core);
+    let mut session = ddl_session();
+    // 拡張クエリの再解決は解決テナントの束縛（実接続では必ず束縛される）を前提にする。
+    assert!(session.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let before = if parse_before_ddl {
+        parse(&core, &session, &txn, case.stmts[0]).ok()
+    } else {
+        None
+    };
+    run_ok(&core, "alice", &mut session, &mut txn, case.ddl);
+    let mut out = Vec::new();
+    let n_pre = case.pre.len();
+    for (i, sql) in case
+        .pre
+        .iter()
+        .chain(case.stmts)
+        .chain(case.reads)
+        .enumerate()
+    {
+        let r = if i == n_pre {
+            let prepared = match before.clone() {
+                Some(p) => Ok(p),
+                None => parse(&core, &session, &txn, sql),
+            };
+            prepared.and_then(|p| ext_exec(&core, &mut session, &mut txn, &p))
+        } else {
+            run(&core, "alice", &mut session, &mut txn, sql)
+        };
+        out.push(show(r));
+    }
+    if out.iter().any(|r| r.starts_with("ERR")) {
+        return out;
+    }
+    out.push(show(run(&core, "alice", &mut session, &mut txn, "COMMIT")));
+    for sql in case.reads {
+        out.push(auto(&core, "alice", &mut session, sql));
+    }
+    out.push(auto(&core, "alice", &mut session, case.stmts[0]));
+    out
+}
+
+const CACHED_PLAN_MSG: &str =
+    "cached plan must not change result type or parameter types; re-prepare the statement";
 
 const READ_T: &str = "SELECT id, body FROM t ORDER BY id";
 const ADD_EXTRA: &str = "ALTER TABLE t ADD COLUMN extra TEXT";
@@ -332,6 +420,36 @@ fn merge_after_ddl_matches_the_committed_ddl_oracle() {
             ),
         }
     }
+}
+
+// Issue #3829: 拡張クエリ（Parse・Describe・Bind・Execute）も同じオラクルと一致する。DDL の前に Parse した
+// `RETURNING` つきで基準列が無い文だけは、固定文言の `0A000`（意図的に厳しい側の差。PG17 は受理）を許す。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn extended_merge_after_ddl_matches_the_committed_ddl_oracle() {
+    let mut cached_plan_rejections = 0;
+    for case in CASES {
+        let oracle = observe(case, true);
+        for parse_before_ddl in [false, true] {
+            let world = observe_ext(case, parse_before_ddl);
+            if world != oracle {
+                let first = &world[case.pre.len()];
+                assert!(
+                    parse_before_ddl
+                        && case.stmts[0].contains("RETURNING")
+                        && first.starts_with("ERR 0A000:")
+                        && first.contains(CACHED_PLAN_MSG),
+                    "{} (parse_before_ddl={parse_before_ddl}): {world:?} vs {oracle:?}",
+                    case.label
+                );
+                cached_plan_rejections += 1;
+            }
+        }
+    }
+    assert_eq!(
+        cached_plan_rejections, 1,
+        "intentional cached plan rejections"
+    );
 }
 
 fn count(core: &EngineCore, s: &mut SessionState, sql: &str) -> usize {
@@ -613,7 +731,7 @@ fn triggers_for_events_in_when_clauses_reject_before_any_write() {
     }
 }
 
-// tracked: #3691, #3697, #3694, #3533, #3713, #3782
+// tracked: #3691, #3694, #3533, #3713, #3782
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -709,29 +827,6 @@ fn forms_that_stay_rejected_after_ddl() {
     }
 }
 
-// tracked: #3697
-#[test]
-fn extended_describe_rejects_merge_after_ddl_while_simple_query_accepts() {
-    let (core, _g) = new_core("sql3736-extended");
-    seed(&core);
-    let mut s = ddl_session();
-    let mut txn = core.new_session_transaction();
-    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-    let sql = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = u.body RETURNING t.id";
-    let prepared: Arc<PreparedSql> = Arc::new(
-        core.parse_sql_prepared_with_declared_in_txn(&s, &txn, sql, &[])
-            .expect("parse"),
-    );
-    let e = core
-        .describe_prepared_in_txn(&s, &txn, &prepared)
-        .expect_err("describe rejected");
-    assert_eq!((e.wire_code(), e.to_string().as_str()), ("0A000", GENERIC));
-    let o = run_ok(&core, "alice", &mut s, &mut txn, sql);
-    assert_eq!(affected(o), 2);
-    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-}
-
 // 他テナントの行は触らず、他テナントの定義・行の有無で alice の応答が変わらない。
 #[test]
 fn three_tenants_do_not_cross_through_merge() {
@@ -797,4 +892,385 @@ fn three_tenants_do_not_cross_through_merge() {
     assert_eq!(results[0], results[2]);
     assert_eq!(results[1], results[3]);
     assert!(results[1].starts_with("ERR 42P01"), "{}", results[1]);
+}
+/// DDL（`ADD COLUMN extra`）を積んだ Tx と、準備済み文を作る。`parse_before_ddl` が真なら DDL の前に Parse する。
+fn ddl_tx_with_prepared<'a>(
+    core: &'a EngineCore,
+    sql: &str,
+    parse_before_ddl: bool,
+) -> (SessionState, SessionTransaction<'a>, Arc<PreparedSql>) {
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(core, "alice", &mut s, &mut txn, "BEGIN");
+    let before = if parse_before_ddl {
+        Some(parse(core, &s, &txn, sql).expect("parse"))
+    } else {
+        None
+    };
+    run_ok(core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let prepared = before.unwrap_or_else(|| parse(core, &s, &txn, sql).expect("parse"));
+    (s, txn, prepared)
+}
+
+// Issue #3829: Describe(S)・Describe(P) の列が Execute の `QueryResult.columns` と一致する（`merge_action()` を含む）。
+#[test]
+fn extended_describe_columns_match_execute_columns() {
+    let sqls = [
+        "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = u.body RETURNING t.id, t.extra",
+        "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = 'x' RETURNING merge_action(), t.*",
+    ];
+    for sql in sqls {
+        let (core, _g) = new_core("sql3736-cols");
+        seed(&core);
+        let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+        let ds = core
+            .describe_prepared_in_txn(&s, &txn, &prepared)
+            .expect("describe(S)")
+            .expect("columns");
+        let r = core
+            .refresh_prepared_in_txn(&s, &txn, &prepared)
+            .expect("refresh");
+        let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+        let dp = core
+            .describe_parsed_in_txn(&s, &txn, &parsed)
+            .expect("describe(P)")
+            .expect("columns");
+        assert_eq!(ds, dp, "{sql}");
+        match core
+            .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
+            .expect("execute")
+        {
+            SqlOutcome::Returning(q) => assert_eq!(q.result.columns, ds, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+        run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    }
+}
+
+// Issue #3829: 同じ Tx で足した列に対する `$n`（SET・INSERT の値・`USING OPERATION_ID`）を拡張クエリで受理する。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn extended_merge_binds_parameters_for_added_columns() {
+    let sql = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = $1 \
+               WHEN NOT MATCHED THEN INSERT (id, body, extra) VALUES (u.id, u.body, $2) \
+               RETURNING t.id, t.extra USING OPERATION_ID $3";
+    for parse_before_ddl in [false, true] {
+        let (core, _g) = new_core(&format!("sql3736-params-{parse_before_ddl}"));
+        seed(&core);
+        let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, parse_before_ddl);
+        let values = [
+            Some(b"v1".to_vec()),
+            Some(b"v2".to_vec()),
+            Some(b"op-ext-1".to_vec()),
+        ];
+        match ext_exec_with(&core, "alice", &mut s, &mut txn, &prepared, &values) {
+            Ok(o) => assert_eq!(affected(o), 2, "parse_before_ddl={parse_before_ddl}"),
+            // DDL の前に Parse した `RETURNING` つきは基準列が無く、固定文言の `0A000`（意図的に厳しい側の差）。
+            Err(e) => {
+                assert!(parse_before_ddl, "{e}");
+                assert_eq!(e.wire_code(), "0A000");
+                continue;
+            }
+        }
+        run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+        let dump = rows_dump(&core, "alice", &mut s, "SELECT extra FROM t ORDER BY id");
+        assert!(dump.contains("v1"), "{dump}");
+        // 台帳: 同じ operation_id を別の文で再利用すると、記録済みの内容との不一致（`22023`）になる。
+        let again = auto(
+            &core,
+            "alice",
+            &mut s,
+            "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE USING OPERATION_ID 'op-ext-1'",
+        );
+        assert!(again.starts_with("ERR 22023"), "{again}");
+    }
+}
+
+// Issue #3829: 拡張クエリでも残る拒否の形は固定文言の `0A000` で、書き込みは起きない（Parse が先に拒否してもよい）。
+// tracked: #3691, #3533, #3713, #3782
+#[test]
+fn extended_forms_that_stay_rejected_after_ddl() {
+    let mg = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE";
+    // (ラベル, 先に作るもの, Tx 内の DDL, 文)
+    let cases: &[(&str, &[&str], &str, &str)] = &[
+        (
+            "view-target",
+            &["CREATE VIEW v AS SELECT id, body FROM t"],
+            ADD_EXTRA,
+            "MERGE INTO v USING u ON v.id = u.id WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "view-source",
+            &["CREATE VIEW v AS SELECT id, body FROM u"],
+            ADD_EXTRA,
+            "MERGE INTO t USING v ON t.id = v.id WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "subquery-source",
+            &[],
+            ADD_EXTRA,
+            "MERGE INTO t USING (SELECT id, body FROM u) AS q ON t.id = q.id WHEN MATCHED THEN DELETE",
+        ),
+        (
+            "removed",
+            &["CREATE SEQUENCE q"],
+            "ALTER SEQUENCE q RENAME TO q2",
+            mg,
+        ),
+        ("schema-changed", &[], "CREATE SCHEMA s1", mg),
+        ("guarded", &[], "CREATE ROLE rx", mg),
+    ];
+    for (label, setup, ddl, sql) in cases {
+        for parse_before_ddl in [false, true] {
+            let (core, _g) = new_core(&format!("sql3736-xrej-{label}-{parse_before_ddl}"));
+            seed(&core);
+            let mut s = ddl_session();
+            assert!(s.bind_resolution_tenant("alice"));
+            for q in *setup {
+                auto_ok(&core, "alice", &mut s, q);
+            }
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            let before = if parse_before_ddl {
+                parse(&core, &s, &txn, sql).ok()
+            } else {
+                None
+            };
+            run_ok(&core, "alice", &mut s, &mut txn, ddl);
+            let prepared = match before {
+                Some(p) => Ok(p),
+                None => parse(&core, &s, &txn, sql),
+            };
+            let e = prepared
+                .and_then(|p| ext_exec(&core, &mut s, &mut txn, &p))
+                .expect_err(label);
+            assert_eq!(e.wire_code(), "0A000", "{label}: {e}");
+            for needle in ["alice", "bob", "carol", "extra"] {
+                assert!(!e.to_string().contains(needle), "{label}: {e}");
+            }
+            let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 3, "{label}");
+        }
+    }
+}
+
+// Issue #3829: トリガのある表は、Describe・Bind は列を返し、Execute だけが書き込みの前に拒否する（Tx は Failed）。
+// tracked: #3692
+#[test]
+fn extended_merge_on_trigger_table_is_rejected_only_at_execute() {
+    let (core, _g) = new_core("sql3736-xtrg");
+    seed(&core);
+    trigger_world(
+        &core,
+        "",
+        "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+    );
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let sql = "MERGE INTO s.tt AS x USING u ON x.id = u.id WHEN MATCHED THEN DELETE RETURNING x.id";
+    let prepared = parse(&core, &s, &txn, sql).expect("parse");
+    assert!(core
+        .describe_prepared_in_txn(&s, &txn, &prepared)
+        .expect("describe(S)")
+        .is_some());
+    let r = core
+        .refresh_prepared_in_txn(&s, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+    assert!(core
+        .describe_parsed_in_txn(&s, &txn, &parsed)
+        .expect("describe(P)")
+        .is_some());
+    let e = core
+        .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
+        .expect_err("trigger rejected at execute");
+    assert_eq!(
+        format!("ERR {}: {e}", e.wire_code()),
+        format!("ERR 0A000: {TRIGGER_MSG}")
+    );
+    assert_eq!(txn.status(), TransactionStatus::Failed);
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), 1);
+    assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), 0);
+}
+
+// Issue #3829: Bind し直さない portal の直接 Execute。DDL の後に Parse した文は受理し、DDL の前に Parse・Bind した
+// 文は版の食い違いで `0A000`（#3822 の意図的な差）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn portal_direct_execute_after_ddl() {
+    let sql = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = u.body";
+    let (core, _g) = new_core("sql3736-portal");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+    let r = core
+        .refresh_prepared_in_txn(&s, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+    let o = core
+        .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
+        .expect("direct execute");
+    assert_eq!(affected(o), 2);
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+
+    // DDL の前に Bind した portal は、DDL の後の直接 Execute で版が食い違う。
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    let p0 = parse(
+        &core,
+        &s,
+        &txn,
+        "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
+    )
+    .expect("parse");
+    let r0 = core
+        .refresh_prepared_in_txn(&s, &txn, &p0)
+        .expect("refresh");
+    let parsed0 = core
+        .bind_refreshed_in_txn(&s, &txn, &r0, &[])
+        .expect("bind");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let e = core
+        .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r0, &parsed0)
+        .expect_err("stale portal");
+    assert_eq!(e.wire_code(), "0A000", "{e}");
+    let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 3);
+}
+
+// Issue #3829: 拡張クエリの MERGE の後の COMMIT（公開）・ROLLBACK（DDL ごと取り消し）・`ROLLBACK TO`（MERGE だけ取り消し）。
+#[test]
+fn extended_merge_with_transaction_control() {
+    let sql = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = u.body";
+    // COMMIT
+    let (core, _g) = new_core("sql3736-xcommit");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+    assert_eq!(
+        affected(ext_exec(&core, &mut s, &mut txn, &prepared).expect("execute")),
+        2
+    );
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    let dump = rows_dump(&core, "alice", &mut s, "SELECT extra FROM t ORDER BY id");
+    assert!(dump.contains("ua") && dump.contains("ub"), "{dump}");
+    // ROLLBACK（DDL ごと）
+    let (core, _g) = new_core("sql3736-xrollback");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+    ext_exec(&core, &mut s, &mut txn, &prepared).expect("execute");
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    assert!(auto(&core, "alice", &mut s, "SELECT extra FROM t").starts_with("ERR 42703"));
+    // SAVEPOINT -> MERGE -> ROLLBACK TO（MERGE だけ取り消し、DDL は残る）
+    let (core, _g) = new_core("sql3736-xsavepoint");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+    run_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT sp");
+    ext_exec(&core, &mut s, &mut txn, &prepared).expect("execute");
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+    assert_eq!(
+        count_in_tx(
+            &core,
+            &mut s,
+            &mut txn,
+            "SELECT id FROM t WHERE extra IS NOT NULL"
+        ),
+        0
+    );
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    assert_eq!(count(&core, &mut s, "SELECT extra FROM t"), 3);
+}
+
+// Issue #3829: 3 テナントの越境の試行。他テナントの行・表の有無で alice の拡張クエリの結果・文言が変わらず、
+// 他テナントの行は書き換わらない。
+#[test]
+fn three_tenants_do_not_cross_through_extended_merge() {
+    let mut results = Vec::new();
+    for with_others in [false, true] {
+        let (core, _g) = new_core(&format!("sql3736-xtenants-{with_others}"));
+        seed(&core);
+        let mut b = ddl_session();
+        if with_others {
+            for tenant in ["bob", "carol"] {
+                for sql in [
+                    "INSERT INTO t (id, body) VALUES (1, 'x') USING OPERATION_ID 'o-t1'",
+                    "INSERT INTO u (id, body) VALUES (1, 'x') USING OPERATION_ID 'o-u1'",
+                ] {
+                    auto_ok(&core, tenant, &mut b, sql);
+                }
+                let own = format!("CREATE TABLE only_{tenant} (id BIGINT PRIMARY KEY)");
+                auto_ok(&core, tenant, &mut b, &own);
+                let row = format!(
+                    "INSERT INTO only_{tenant} (id) VALUES (777) USING OPERATION_ID 'o-own'"
+                );
+                auto_ok(&core, tenant, &mut b, &row);
+            }
+        }
+        let sql = "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = 'A' \
+                   WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING t.id";
+        let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, sql, false);
+        let r = show(ext_exec(&core, &mut s, &mut txn, &prepared));
+        assert!(!r.starts_with("ERR"), "{r}");
+        results.push(r);
+        run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+        if with_others {
+            for tenant in ["bob", "carol"] {
+                let dump = rows_dump(&core, tenant, &mut b, "SELECT id, body FROM t ORDER BY id");
+                assert!(
+                    dump.contains('x') && !dump.contains('A'),
+                    "{tenant}: {dump}"
+                );
+            }
+        }
+        // 他テナントの表名を指す拡張クエリ: 他テナントの行は見えず 0 件で、他テナントの行は変わらない。
+        if with_others {
+            let sql = "MERGE INTO only_bob USING u ON only_bob.id = u.id WHEN MATCHED THEN DELETE";
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            run_ok(
+                &core,
+                "alice",
+                &mut s,
+                &mut txn,
+                "ALTER TABLE t ADD COLUMN e1 TEXT",
+            );
+            let p = parse(&core, &s, &txn, sql).expect("parse");
+            assert_eq!(
+                affected(ext_exec(&core, &mut s, &mut txn, &p).expect("accepted")),
+                0
+            );
+            run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+            let dump = rows_dump(&core, "bob", &mut b, "SELECT id FROM only_bob");
+            assert!(dump.contains("777"), "{dump}");
+        }
+        // 存在しない表を指す拡張クエリは、他テナントの定義・行の有無に依らない。
+        for name in ["nope"] {
+            let sql =
+                format!("MERGE INTO {name} USING u ON {name}.id = u.id WHEN MATCHED THEN DELETE");
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            run_ok(
+                &core,
+                "alice",
+                &mut s,
+                &mut txn,
+                "ALTER TABLE t ADD COLUMN e2 TEXT",
+            );
+            let r = match parse(&core, &s, &txn, &sql) {
+                Ok(p) => show(ext_exec(&core, &mut s, &mut txn, &p)),
+                Err(e) => format!("ERR {}: {e}", e.wire_code()),
+            };
+            let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            assert!(r.starts_with("ERR 42P01"), "{r}");
+            assert!(!r.contains("carol"), "{r}");
+            results.push(r);
+        }
+    }
+    assert_eq!(results[0], results[2]);
+    assert_eq!(results[1], results[3]);
 }
