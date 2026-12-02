@@ -4,7 +4,8 @@
 //! 拒否された拡張クエリの段は ErrorResponse の後に Sync で `ReadyForQuery`（`E`）へ戻り、RowDescription は送られない。
 //! DDL を積んでいない Tx では従来どおり RowDescription を返す。
 //!
-//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を受理した。Describe(S)・Bind は拒否のまま（受け皿は #3691（#3827））。
+//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を、Issue #3827 で拡張クエリ（Describe・Bind・Execute）も受理した
+//! （下の `extended_update_from_is_accepted_after_ddl`）。残る 3 形の Describe(S)・Bind は拒否のまま（受け皿は #3691）。
 
 use crate::common;
 use crate::temp_db;
@@ -19,7 +20,6 @@ use common::*;
 
 const FORMS: &[&str] = &[
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body RETURNING t.id",
-    "UPDATE t SET body = u.body FROM u WHERE t.id = u.id RETURNING t.id",
     "DELETE FROM t USING u WHERE t.id = u.id",
     "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d",
 ];
@@ -313,27 +313,177 @@ fn multi_statement_message_accepts_merge_after_ddl() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
-/// 同じ Tx で足した列（`extra`）を使う形。確定済みカタログでは引けない列でも、Describe(S)・Bind は `0A000`。
+/// 同じ Tx で足した列（`extra`）を使う `UPDATE ... FROM`。Issue #3827 で拡張クエリの全入口が受理する。
 const TX_LOCAL_FORM: &str =
     "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id RETURNING t.extra";
 
-// tracked: #3691
+fn send_describe_portal(stream: &mut std::net::TcpStream, portal: &str) {
+    let mut body = vec![b'P'];
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    send_length_prefixed_message(stream, b'D', &body);
+}
+
+fn send_execute_portal(stream: &mut std::net::TcpStream, portal: &str) {
+    let mut body = Vec::new();
+    body.extend_from_slice(portal.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i32.to_be_bytes());
+    send_length_prefixed_message(stream, b'E', &body);
+}
+
+/// 表 `t`・`u` に行を入れ、`begin_with_ddl` の後の Tx（`T`）で使える状態にする。
+fn seed_rows_in_tx(stream: &mut std::net::TcpStream) {
+    expect_tag(
+        stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-xt1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-xu1';",
+        "INSERT 0 1",
+        b'T',
+    );
+}
+
+// Issue #3827: DDL 済みの Tx の `UPDATE ... FROM` は拡張クエリ（Parse → Describe(S) → Bind → Describe(P) → Execute）も受理する。
+// DDL の後に Parse した文・DDL の前に Parse した文の両方で、同じ Tx で足した列を公告し、更新は COMMIT で公開される。
 #[test]
-fn describe_and_bind_of_form_using_tx_local_column_are_0a000_after_ddl() {
-    for describe in [true, false] {
+fn extended_update_from_is_accepted_after_ddl() {
+    for parse_before_ddl in [false, true] {
         let (mut stream, _guard) = connect();
-        begin_with_ddl(&mut stream);
-        ext_parse(&mut stream, "s", TX_LOCAL_FORM);
-        if describe {
-            send_describe_statement(&mut stream, "s");
+        expect_tag(
+            &mut stream,
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE",
+            b'I',
+        );
+        expect_tag(
+            &mut stream,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE",
+            b'I',
+        );
+        expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+        // DDL の前に Parse できるのは、足す列を指さない文だけ（列は DDL の後に解決される）。
+        let sql = if parse_before_ddl {
+            "UPDATE t SET body = u.body FROM u WHERE t.id = u.id RETURNING t.id"
         } else {
-            send_bind(&mut stream, "s");
+            TX_LOCAL_FORM
+        };
+        if parse_before_ddl {
+            ext_parse(&mut stream, "s", sql);
         }
+        expect_tag(
+            &mut stream,
+            "ALTER TABLE t ADD COLUMN extra TEXT;",
+            "ALTER TABLE",
+            b'T',
+        );
+        seed_rows_in_tx(&mut stream);
+        if !parse_before_ddl {
+            ext_parse(&mut stream, "s", sql);
+        }
+        send_describe_statement(&mut stream, "s");
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", "s"));
+        send_describe_portal(&mut stream, "");
+        send_execute_portal(&mut stream, "");
         send_sync(&mut stream);
-        expect_error_response_with_sqlstate(&mut stream, "0A000");
-        assert_eq!(read_ready_for_query_status(&mut stream), b'E');
-        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b't', "ParameterDescription");
+        let expected = if parse_before_ddl { "id" } else { "extra" };
+        assert_eq!(
+            read_row_description(&mut stream),
+            vec![expected.to_string()],
+            "describe(S) parse_before_ddl={parse_before_ddl}"
+        );
+        let (kind, body) = read_message(&mut stream);
+        assert_eq!(
+            kind,
+            b'2',
+            "BindComplete: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            read_row_description(&mut stream),
+            vec![expected.to_string()],
+            "describe(P) parse_before_ddl={parse_before_ddl}"
+        );
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'D', "DataRow");
+        assert_eq!(read_command_complete(&mut stream), "UPDATE 1");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+        expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+        send_simple_query(&mut stream, "SELECT id, body, extra FROM t;");
+        assert_eq!(
+            read_row_description(&mut stream),
+            vec!["id".to_string(), "body".to_string(), "extra".to_string()]
+        );
+        let row = read_data_row(&mut stream);
+        // 更新された列（DDL の前に Parse した文は body、DDL の後に Parse した文は同じ Tx で足した extra）が公開される。
+        let idx = if parse_before_ddl { 1 } else { 2 };
+        assert_eq!(row.get(idx), Some(&Some("ua".to_string())), "{row:?}");
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I');
     }
+}
+
+// Issue #3827: ROLLBACK では拡張クエリの更新も DDL も残らない。
+#[test]
+fn extended_update_from_is_rolled_back_with_the_transaction() {
+    let (mut stream, _guard) = connect();
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-rb-t';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-rb-u';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    ext_parse(
+        &mut stream,
+        "s",
+        "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
+    );
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", "s"));
+    send_execute_portal(&mut stream, "");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2', "BindComplete");
+    assert_eq!(read_command_complete(&mut stream), "UPDATE 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    send_simple_query(&mut stream, "SELECT body FROM t;");
+    assert_eq!(read_row_description(&mut stream), vec!["body".to_string()]);
+    let row = read_data_row(&mut stream);
+    assert_eq!(row.first(), Some(&Some("a".to_string())), "{row:?}");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
 /// 対照: DDL を積んでいない Tx では、`RETURNING` つきの形は従来どおり RowDescription を返す。
@@ -353,7 +503,11 @@ fn describe_statement_still_returns_columns_without_ddl() {
         b'I',
     );
     expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
-    ext_parse(&mut stream, "s", FORMS[1]);
+    ext_parse(
+        &mut stream,
+        "s",
+        "UPDATE t SET body = u.body FROM u WHERE t.id = u.id RETURNING t.id",
+    );
     send_describe_statement(&mut stream, "s");
     send_sync(&mut stream);
     let (kind, _) = read_message(&mut stream);
