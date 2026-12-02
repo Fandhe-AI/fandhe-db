@@ -2522,3 +2522,9 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+## Issue #3853: DROP INDEX の後の `ON CONFLICT (列)` の索引推論（SQL-49・SQL-80 のポインタ。親 #3729）
+
+- 決定: 推論が読むスキーマは全経路で共有 write txn（重ね見を含む）で、確定済みカタログを読む経路は無いことを実測・棚卸しで確かめた。`src` は変更しない。詳細は `docs/design/explicit-transaction.md`「#3853 の実装記録」。
+- テスト: `sql3853_txn_on_conflict_after_drop_index`（オラクル比較・残る裁定役・取り直し・SAVEPOINT・3 テナント）。`sql3549_txn_after_drop` の同名テストを `42P10` に絞り `tracked: #3533` を外した。
+- PG17 照合: `drop_index_on_conflict.scn`。簡易クエリは一致、拡張クエリは Bind と Execute の段の差（DDL に依らない）を記録した。

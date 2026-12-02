@@ -495,10 +495,9 @@ fn tx_code_after_commit(core: &EngineCore) -> &'static str {
 }
 
 #[test]
-// tracked: #3533
-fn on_conflict_after_dropping_the_arbiter_index_is_never_silently_accepted() {
-    // 裁定役の一意索引を消した後の `ON CONFLICT (col)`。PG は `42P10`。確定済みの索引カタログで推論して
-    // 消した索引を使う fail-open にならないこと（受理するなら重複は 23505 ではなく挿入される）を固定する。
+fn on_conflict_after_dropping_the_arbiter_index_is_42p10() {
+    // 裁定役の一意索引を消した後の `ON CONFLICT (col)` は PG と同じ `42P10`（推論は write txn の写しで行う。
+    // 詳細・網羅は sql3853_txn_on_conflict_after_drop_index）。
     let (core, _guard) = new_core("sql3549-arbiter");
     setup(
         &core,
@@ -529,14 +528,7 @@ fn on_conflict_after_dropping_the_arbiter_index_is_never_silently_accepted() {
         &mut txn,
         "INSERT INTO t (id, body) VALUES (2, 'x') ON CONFLICT (body) DO NOTHING USING OPERATION_ID 'op-arb'",
     );
-    match r {
-        Err(e) => assert!(
-            ["42P10", "0A000"].contains(&e.wire_code()),
-            "unexpected code {}",
-            e.wire_code()
-        ),
-        Ok(_) => panic!("ON CONFLICT on a dropped arbiter index must not be accepted"),
-    }
+    assert_eq!(r.expect_err("dropped arbiter").wire_code(), "42P10");
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
 }
 
