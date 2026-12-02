@@ -2,7 +2,9 @@
 //!
 //! 構文検証は `sql::allowlist`、出力列から列定義を導く純粋関数は `sql::ctas` が担い、本モジュールは
 //! `execute_parsed_in_session_inner` の `CreateTableAs` 腕（DDL 権限ゲート・作成先判定の通過後）から呼ばれ、
-//! それらを **1 つの write txn** に束ねる。`USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
+//! それらを **1 つの write txn** に束ねる。実行本体（`create_table_as_body`）は呼び出し元の write txn を受け取り
+//! begin も commit もしない。autocommit の包み（`execute_create_table_as`）が writer の取得と commit を担う（Issue #3851）。
+//! `USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
 //! 前）を行い、記録は表の作成と同じ commit に入れる。台帳必須モード（`Ledgered`）で `operation_id` 無しの
 //! `WITH DATA` は `23502` で拒否する（fail-closed）。
 //!
@@ -29,6 +31,17 @@ use crate::sql::SqlOutcome;
 use crate::storage::Storage;
 use crate::tenant::WriteTarget;
 
+/// 本体が write txn に書いた内容。包みの commit 要否と、将来の Tx 側の DDL 印の判断に使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CtasTxnEffect {
+    /// 表を作った（DDL の記録と世代 bump 済み）。
+    Created,
+    /// 既存の表への no-op で、台帳だけを書いた。
+    LedgerOnly,
+    /// 何も書いていない（commit 不要）。
+    Nothing,
+}
+
 impl EngineCore {
     /// `statement` の出力列と任意の列名リストから CTAS の列定義を導く。
     pub(crate) fn ctas_output_column_defs(
@@ -52,14 +65,16 @@ impl EngineCore {
         crate::sql::ctas::derive_ctas_column_defs(&outputs, column_names)
     }
 
-    /// `CREATE TABLE ... AS` の実行本体（SQL-52・Issue #1678・#1679）。呼び出し元の腕が DDL 権限ゲートと
-    /// 作成先判定（`require_creation_target`）を通過済みであることが前提。
+    /// `CREATE TABLE ... AS` の autocommit の包み（SQL-52・Issue #1678・#1679・#3851）。呼び出し元の腕が
+    /// DDL 権限ゲートと作成先判定（`require_creation_target`）を通過済みであることが前提。
+    ///
+    /// 書き込みゲート（write txn）の取得前の判定と、本体 [`Self::create_table_as_body`] の呼び出し、
+    /// 効果に応じた commit（1 回だけ）を担う。write txn はどの経路でもちょうど 1 つだけ開く。
     ///
     /// 判定順（決定的）: 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は
     /// `22023`）→ 同名の関係の有無（`IF NOT EXISTS` は no-op、無指定は `42P07`）→ 内側の問い合わせの
-    /// 実カタログ検証 → 台帳必須モードの `WITH DATA` `23502` → 書き込みゲート取得 → write txn 内の
-    /// 台帳再照合 → 出力列・列定義の導出と検査 → 表の作成 → （`WITH DATA`）評価・上限検査（入力側 →
-    /// 書き込み側）・投入 → 台帳記録（経路ごとにちょうど 1 回）→ 世代 bump → commit（1 回だけ）。
+    /// 実カタログ検証 → 台帳必須モードの `WITH DATA` `23502` → 書き込みゲート取得 → 本体。
+    /// 名前の早期判定は最適化で、最終判定（`42P07`）は本体が write txn 上で確定する（V3）。
     pub(super) fn execute_create_table_as(
         &self,
         ctx: &PolicyContext,
@@ -68,11 +83,6 @@ impl EngineCore {
     ) -> Result<CreateTableAsOutcome, SqlSurfaceError> {
         let internal = || SqlSurfaceError::Internal {
             detail: "internal error".to_string(),
-        };
-        let skipped = CreateTableAsOutcome {
-            skipped: true,
-            populated: false,
-            rows: None,
         };
         let operation_id = stmt.operation_id();
         // 台帳の照合は表の重複判定より前に行う（再送は `42P07` ではなく `23505`／`22023`）。
@@ -86,51 +96,27 @@ impl EngineCore {
                 &stmt.statement_hash,
             )?;
         }
-        // 早期の名前衝突判定（高価な検証・評価の前に抜ける）。最終判定は下の write txn が担う。
+        // 早期の名前衝突判定（高価な検証・評価の前に抜ける）。最終判定は write txn 上（本体）が担う。
         let exists = self
             .storage
             .relation_name_exists(stmt.table_name())
             .map_err(|_| internal())?;
         if exists {
-            if !stmt.if_not_exists() {
-                // `operation_id` 指定時は、事前照合から名前判定までの間に別 writer が同じ文を commit した
-                // 場合でも契約（再送は `23505`／別文は `22023`）を保つため、書き込みゲートの中で台帳を
-                // 再照合してから `42P07` を確定する。
-                if operation_id.is_some() {
-                    let write_txn = self
-                        .storage
-                        .begin_write_txn()
-                        .map_err(crate::catalog::convert_storage_error)
-                        .map_err(map_create_table_catalog_error)?;
-                    crate::sql::exec::precheck_insert_select_ledger(
-                        &WriteTarget::InTxn(&write_txn),
-                        ctx,
-                        stmt.table_name(),
-                        operation_id,
-                        self.ledger_mode,
-                        &stmt.statement_hash,
-                    )?;
-                    // ゲート待ちの間に並行 DROP で関係が消えていた場合は、存在しない名前へ `42P07` を
-                    // 返さず再試行可能なエラーにする（再送すれば通常の作成になる）。
-                    let still_exists = self
-                        .storage
-                        .relation_name_exists(stmt.table_name())
-                        .map_err(|_| internal())?;
-                    if !still_exists {
-                        return Err(SqlSurfaceError::Internal {
-                            detail: "CREATE TABLE AS target changed concurrently; retry"
-                                .to_string(),
-                        });
-                    }
-                }
-                return Err(SqlSurfaceError::duplicate_table(
-                    stmt.table_name().to_string(),
-                ));
-            }
             if operation_id.is_none() {
-                return Ok(skipped);
+                if !stmt.if_not_exists() {
+                    return Err(SqlSurfaceError::duplicate_table(
+                        stmt.table_name().to_string(),
+                    ));
+                }
+                return Ok(Self::ctas_skipped());
             }
-            return self.record_ctas_noop(ctx, stmt, skipped);
+            // `operation_id` 指定時は、事前照合から名前判定までの間に別 writer が同じ文を commit した
+            // 場合でも契約（再送は `23505`／別文は `22023`）を保つため、書き込みゲートの中で台帳を
+            // 再照合してから確定する。
+            let write_txn = self.begin_ctas_write_txn()?;
+            let (outcome, effect) =
+                self.ctas_existing_target_in_txn(&write_txn, ctx, stmt, true)?;
+            return Self::finish_ctas_txn(write_txn, outcome, effect);
         }
         // 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。
         let query = crate::sql::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
@@ -150,15 +136,68 @@ impl EngineCore {
 
         // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
         // ため、write txn 開始時点のスナップショットと一致する。
-        let write_txn = self
-            .storage
+        let write_txn = self.begin_ctas_write_txn()?;
+        let (outcome, effect) = self.create_table_as_body(&write_txn, ctx, session, stmt, query)?;
+        Self::finish_ctas_txn(write_txn, outcome, effect)
+    }
+
+    /// 何も書かずに終わる（`IF NOT EXISTS` の no-op）ときの結果。
+    fn ctas_skipped() -> CreateTableAsOutcome {
+        CreateTableAsOutcome {
+            skipped: true,
+            populated: false,
+            rows: None,
+        }
+    }
+
+    /// 包みが書き込みゲートを取る（失敗は CTAS のカタログ系エラー写像へ）。
+    fn begin_ctas_write_txn(&self) -> Result<crate::storage::GatedWriteTxn, SqlSurfaceError> {
+        self.storage
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
+            .map_err(map_create_table_catalog_error)
+    }
+
+    /// 本体の効果に応じて commit（1 回だけ）か破棄を行う。`Nothing` は何も書いていないため commit せず破棄する。
+    fn finish_ctas_txn(
+        write_txn: crate::storage::GatedWriteTxn,
+        outcome: CreateTableAsOutcome,
+        effect: CtasTxnEffect,
+    ) -> Result<CreateTableAsOutcome, SqlSurfaceError> {
+        if effect == CtasTxnEffect::Nothing {
+            drop(write_txn);
+            return Ok(outcome);
+        }
+        crate::recovery::commit_boundary::commit(write_txn)
+            .map_err(crate::catalog::convert_storage_error)
             .map_err(map_create_table_catalog_error)?;
+        Ok(outcome)
+    }
+
+    /// CTAS の実行本体（SQL-52・Issue #3851）。呼び出し元の `write_txn` 上で動き、begin も commit もしない。
+    /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、将来の明示 Tx 側は共有 write txn を渡す。
+    ///
+    /// 呼び出し前提: 書き込みゲートを保持した write txn で、`query` は実カタログで検証済み。
+    /// `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、同じ Tx で関係の DDL を
+    /// 積む前にだけ呼ぶこと（付け替えは Tx 側の Issue の範囲）。
+    ///
+    /// 順序: write txn 内の台帳再照合 → 列定義の導出と検査 → write txn 上の名前の確定（V3。既存なら
+    /// [`Self::ctas_existing_target_in_txn`] へ）→ 表の作成 → （`WITH DATA`）評価・投入 → `note_ddl`・世代 bump
+    /// （commit の直前に置く契約）。戻り値の効果で commit の要否を呼び出し元へ伝える。失敗した作成の txn は
+    /// commit しない（呼び出し元が破棄する）。
+    pub(super) fn create_table_as_body(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        ctx: &PolicyContext,
+        session: &mut SessionState,
+        stmt: &ValidatedCreateTableAs,
+        query: Statement,
+    ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
+        let operation_id = stmt.operation_id();
         // ゲート待ちの間に同じ文が先に commit した場合（TOCTOU）も `42P07` ではなく `23505` にする。
         if operation_id.is_some() {
             crate::sql::exec::precheck_insert_select_ledger(
-                &WriteTarget::InTxn(&write_txn),
+                &WriteTarget::InTxn(write_txn),
                 ctx,
                 stmt.table_name(),
                 operation_id,
@@ -192,18 +231,27 @@ impl EngineCore {
             ));
         }
         // 作った表は列の照合順序を引き継がないため、非バイト順照合の列を持つ表を読む問い合わせは拒否する。
-        self.check_matview_body_collations(&*write_txn, &query)?;
+        self.check_matview_body_collations(write_txn, &query)?;
 
-        match Storage::create_table_in_write_txn(&write_txn, &schema) {
+        // write txn 上の名前の確定（V3）。早期判定を通った後に別 writer が作った場合もここで拾う。
+        let name_taken = crate::catalog::relation_name_exists_in(write_txn, stmt.table_name())
+            .map_err(|_| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+        if name_taken {
+            return self.ctas_existing_target_in_txn(write_txn, ctx, stmt, false);
+        }
+
+        match Storage::create_table_in_write_txn(write_txn, &schema) {
             Ok(()) => {}
+            // 名前判定の対象外（SEQUENCE 名など）との衝突に限って来る最終の防波堤。
             Err(crate::catalog::CatalogError::TableAlreadyExists(_)) if stmt.if_not_exists() => {
-                // ゲート待ちの間に別の writer が作った場合。台帳は上の再照合で未記録と確認済みのため、
-                // `operation_id` 指定時は no-op でも記録する。
-                drop(write_txn);
                 return if operation_id.is_some() {
-                    self.record_ctas_noop(ctx, stmt, skipped)
+                    Err(SqlSurfaceError::Internal {
+                        detail: "CREATE TABLE AS target changed concurrently; retry".to_string(),
+                    })
                 } else {
-                    Ok(skipped)
+                    Ok((Self::ctas_skipped(), CtasTxnEffect::Nothing))
                 };
             }
             Err(e) => return Err(map_create_table_catalog_error(e)),
@@ -211,11 +259,11 @@ impl EngineCore {
 
         let mut inserted: Option<u64> = None;
         if stmt.with_data() {
-            inserted = Some(self.populate_ctas_table(ctx, session, &write_txn, stmt, query)?);
+            inserted = Some(self.populate_ctas_table(ctx, session, write_txn, stmt, query)?);
         } else if operation_id.is_some() {
             // 行を書かない経路は台帳だけを記録する（再送が二重作成にならないように）。
             crate::sql::exec::record_insert_select_ledger_only(
-                WriteTarget::InTxn(&write_txn),
+                WriteTarget::InTxn(write_txn),
                 ctx,
                 stmt.table_name(),
                 operation_id,
@@ -227,60 +275,69 @@ impl EngineCore {
 
         // 表の作成の世代 bump は commit の直前に行う（`commit_boundary::commit` の悉皆検査の契約）。
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
-        crate::storage::commit_log::note_ddl(&write_txn, stmt.table_name());
-        crate::catalog::bump_table_generation_in_txn(&write_txn, stmt.table_name())
+        crate::storage::commit_log::note_ddl(write_txn, stmt.table_name());
+        crate::catalog::bump_table_generation_in_txn(write_txn, stmt.table_name())
             .map_err(map_create_table_catalog_error)?;
-        crate::recovery::commit_boundary::commit(write_txn)
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_create_table_catalog_error)?;
-        Ok(CreateTableAsOutcome {
-            skipped: false,
-            populated: stmt.with_data(),
-            rows: inserted,
-        })
+        Ok((
+            CreateTableAsOutcome {
+                skipped: false,
+                populated: stmt.with_data(),
+                rows: inserted,
+            },
+            CtasTxnEffect::Created,
+        ))
     }
 
-    /// `IF NOT EXISTS` ＋ `operation_id` 指定で既存の関係があり no-op になる場合に、台帳だけを記録する。
-    /// 「適用済み」とした `operation_id` を後の再送（例: DROP の後）が別の内容で作り直す事故を防ぐ
-    /// （`INSERT ... SELECT` の 0 行記録と同じ方針）。write txn 内で台帳を再照合し、関係が並行 DROP で
-    /// 消えていれば fail-closed で拒否する（再送すれば通常の作成になる）。
-    fn record_ctas_noop(
+    /// 作成先の名前が既にある場合の確定（`42P07`・no-op・台帳だけの記録）。begin も commit もしない。
+    /// 包み（早期判定で在り `operation_id` 指定時）と本体（write txn 上の確定）から呼ばれる。
+    ///
+    /// `recheck_ledger` は write txn 内の台帳再照合の要否（本体からは照合済みのため偽）。並行 DROP で名前が
+    /// 消えていれば fail-closed で再試行可能なエラーにする。`IF NOT EXISTS` ＋ `operation_id` で対象が表なら
+    /// 台帳だけを記録し（`LedgerOnly`）、ビュー・索引は記録しない（台帳の寿命は表の DROP にのみ紐づくため）。
+    fn ctas_existing_target_in_txn(
         &self,
+        write_txn: &redb::WriteTransaction,
         ctx: &PolicyContext,
         stmt: &ValidatedCreateTableAs,
-        skipped: CreateTableAsOutcome,
-    ) -> Result<CreateTableAsOutcome, SqlSurfaceError> {
-        let write_txn = self
-            .storage
-            .begin_write_txn()
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_create_table_catalog_error)?;
-        crate::sql::exec::precheck_insert_select_ledger(
-            &WriteTarget::InTxn(&write_txn),
-            ctx,
-            stmt.table_name(),
-            stmt.operation_id(),
-            self.ledger_mode,
-            &stmt.statement_hash,
-        )?;
+        recheck_ledger: bool,
+    ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
+        let operation_id = stmt.operation_id();
+        if recheck_ledger && operation_id.is_some() {
+            crate::sql::exec::precheck_insert_select_ledger(
+                &WriteTarget::InTxn(write_txn),
+                ctx,
+                stmt.table_name(),
+                operation_id,
+                self.ledger_mode,
+                &stmt.statement_hash,
+            )?;
+        }
         // 書き込みゲートを保持している間は他の writer が commit できないため、この確認は txn と一致する。
-        let still_exists = self
-            .storage
-            .relation_name_exists(stmt.table_name())
+        let still_exists = crate::catalog::relation_name_exists_in(write_txn, stmt.table_name())
             .map_err(|_| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-        if !still_exists {
-            // 並行 DROP で消えた。fail-closed で拒否する（クライアントの再送で通常の作成になる）。
+        if !still_exists && operation_id.is_some() {
+            // 並行 DROP で消えた。クライアントの再送で通常の作成になる。
             return Err(SqlSurfaceError::Internal {
                 detail: "CREATE TABLE AS target changed concurrently; retry".to_string(),
             });
         }
+        if !stmt.if_not_exists() {
+            return Err(SqlSurfaceError::duplicate_table(
+                stmt.table_name().to_string(),
+            ));
+        }
+        if operation_id.is_none() {
+            return Ok((Self::ctas_skipped(), CtasTxnEffect::Nothing));
+        }
         // 表以外（ビュー・索引）への no-op は台帳を記録しない。DROP VIEW 等は台帳を削除しないため、
-        // 記録すると DROP 後の再送が対象不在のまま `23505` になる（台帳の寿命は表の DROP にのみ紐づく）。
-        match self.storage.get_table_schema(stmt.table_name()) {
+        // 記録すると DROP 後の再送が対象不在のまま `23505` になる。
+        match crate::catalog::get_table_schema_in_txn(write_txn, stmt.table_name()) {
             Ok(_) => {}
-            Err(crate::catalog::CatalogError::TableNotFound(_)) => return Ok(skipped),
+            Err(crate::catalog::CatalogError::TableNotFound(_)) => {
+                return Ok((Self::ctas_skipped(), CtasTxnEffect::Nothing));
+            }
             Err(_) => {
                 return Err(SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
@@ -288,18 +345,15 @@ impl EngineCore {
             }
         }
         crate::sql::exec::record_insert_select_ledger_only(
-            WriteTarget::InTxn(&write_txn),
+            WriteTarget::InTxn(write_txn),
             ctx,
             stmt.table_name(),
-            stmt.operation_id(),
+            operation_id,
             self.ledger_mode,
             &stmt.statement_hash,
             crate::tenant::LedgerOnlyTriggers::Skip,
         )?;
-        crate::recovery::commit_boundary::commit(write_txn)
-            .map_err(crate::catalog::convert_storage_error)
-            .map_err(map_create_table_catalog_error)?;
-        Ok(skipped)
+        Ok((Self::ctas_skipped(), CtasTxnEffect::LedgerOnly))
     }
 
     /// CTAS の入力側行数上限（SQL-52 (2)・SQL-34。`--max-result-rows` 由来）。算出は
@@ -532,5 +586,100 @@ mod tests {
         let v = ctas_validated_create_table("dst".to_string(), false, false, d);
         let err = build_table_schema(None, &v, &SchemaLimits::default()).unwrap_err();
         assert_eq!(err.wire_code(), "0A000");
+    }
+
+    fn ctas_stmt(sql: &str) -> ValidatedCreateTableAs {
+        let tokens = crate::sql::lexer::tokenize(sql).expect("tokenize");
+        crate::sql::allowlist::validate_create_table_as_tokens(&tokens).expect("valid ctas")
+    }
+
+    fn run_body(
+        core: &EngineCore,
+        txn: &redb::WriteTransaction,
+        stmt: &ValidatedCreateTableAs,
+    ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("tenant");
+        let query = crate::sql::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
+            &stmt.query_tokens,
+            &core.storage,
+            0,
+            core.nesting_limits,
+        )
+        .expect("query");
+        let mut session = SessionState::default();
+        core.create_table_as_body(txn, &ctx, &mut session, stmt, query)
+    }
+
+    /// 本体は begin も commit もしない（Issue #3851）。呼び出し元が破棄すれば表も台帳も残らない。
+    #[test]
+    fn body_leaves_commit_to_the_caller_and_drop_discards_everything() {
+        let (_g, core) = fixture("ctas-body-drop");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        let stmt = ctas_stmt(
+            "CREATE TABLE dst AS SELECT a FROM src LIMIT 10 WITH NO DATA USING OPERATION_ID 'op-1'",
+        );
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let (_, effect) = run_body(&core, &txn, &stmt).expect("body");
+        assert_eq!(effect, CtasTxnEffect::Created);
+        drop(txn);
+        assert!(!core.storage.relation_name_exists("dst").unwrap());
+        // 台帳も残っていないため、同じ operation_id で作成に成功する。
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("tenant");
+        let mut session = SessionState::default();
+        let out = core
+            .execute_create_table_as(&ctx, &mut session, &stmt)
+            .expect("retry");
+        assert!(!out.skipped);
+        assert!(core.storage.relation_name_exists("dst").unwrap());
+    }
+
+    /// 呼び出し元が commit すると、表と行が残る。
+    #[test]
+    fn body_changes_become_visible_when_the_caller_commits() {
+        let (_g, core) = fixture("ctas-body-commit");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        ddl(&core, "INSERT INTO src (a) VALUES (1)");
+        let stmt = ctas_stmt("CREATE TABLE dst AS SELECT a FROM src LIMIT 10");
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let (out, effect) = run_body(&core, &txn, &stmt).expect("body");
+        assert_eq!(effect, CtasTxnEffect::Created);
+        assert_eq!(out.rows, Some(1));
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+        assert!(core.storage.relation_name_exists("dst").unwrap());
+    }
+
+    /// 既存の名前は write txn 上で確定する（V3）。無指定は `42P07`、`IF NOT EXISTS` は何も書かない。
+    #[test]
+    fn body_confirms_existing_name_on_the_write_txn() {
+        let (_g, core) = fixture("ctas-body-exists");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        let dup = ctas_stmt("CREATE TABLE src AS SELECT a FROM src LIMIT 10");
+        let txn = core.storage.begin_write_txn().expect("txn");
+        assert_eq!(
+            run_body(&core, &txn, &dup).unwrap_err().wire_code(),
+            "42P07"
+        );
+        drop(txn);
+        let noop = ctas_stmt("CREATE TABLE IF NOT EXISTS src AS SELECT a FROM src LIMIT 10");
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let (out, effect) = run_body(&core, &txn, &noop).expect("noop");
+        assert!(out.skipped);
+        assert_eq!(effect, CtasTxnEffect::Nothing);
+    }
+
+    /// `IF NOT EXISTS` ＋ `operation_id` で既存の表なら台帳だけを書く（`LedgerOnly`）。
+    #[test]
+    fn existing_target_with_operation_id_writes_ledger_only() {
+        let (_g, core) = fixture("ctas-body-ledger");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        let stmt = ctas_stmt(
+            "CREATE TABLE IF NOT EXISTS src AS SELECT a FROM src LIMIT 10 USING OPERATION_ID 'op-2'",
+        );
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let (out, effect) = run_body(&core, &txn, &stmt).expect("noop");
+        assert!(out.skipped);
+        assert_eq!(effect, CtasTxnEffect::LedgerOnly);
     }
 }
