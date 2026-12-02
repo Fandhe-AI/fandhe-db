@@ -1770,8 +1770,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 
 | DDL | 印 |
 | --- | --- |
-| `DROP TABLE`（SEQUENCE・matview を道連れにしない） | `dropped` |
-| `DROP TABLE`（SERIAL・IDENTITY・所有 SEQUENCE の `evict` がある、または CASCADE で matview が消える） | `removed`（受け皿 #3533） |
+| `DROP TABLE`（matview を道連れにしない。SERIAL・IDENTITY の所有 SEQUENCE の道連れを含む。#3780） | `dropped` |
+| `DROP TABLE`（CASCADE で matview が消える） | `removed`（受け皿 #3786） |
 | `DROP INDEX` | `dropped` |
 | `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
 | `DROP SEQUENCE`（#3779） | `dropped`（`ddl_evict` を積む。同名の再作成は厳格側） |
@@ -2235,7 +2235,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `EXCLUDE`・名前省略の `CREATE INDEX` | 文法に無い | — | 該当なし |
 
 - 判定: `EngineCore::auto_names_reuse_dropped`。`dropped` の Tx に限り、本体成功後の write txn から表スキーマを読み、採番 DEFAULT の SEQUENCE 名を `reuses_dropped_name`（確定済みカタログの関係名）に照らす。読み取りの失敗は固定文言の内部エラー（fail-closed）。
-- 据え置き: `Storage::relation_name_exists` は SEQUENCE を見ない。確定済み SEQUENCE の DROP は `DROP SEQUENCE` と道連れの `DROP TABLE`（`evict` 非空）が既に `removed`。`DROP COLUMN` は `dropped` を立てず、`DROP COLUMN n, ADD COLUMN n SERIAL` は受理のまま。`DROP INDEX i` → `CREATE INDEX i` も受理のまま。
+- 据え置き: `Storage::relation_name_exists` は SEQUENCE を見ない。確定済み SEQUENCE の DROP は `DROP SEQUENCE` が `removed`（所有 SEQUENCE を道連れにする `DROP TABLE` は #3780 で `dropped` に変わった。matview を道連れにする CASCADE は `removed` のまま）。`DROP COLUMN` は `dropped` を立てず、`DROP COLUMN n, ADD COLUMN n SERIAL` は受理のまま。`DROP INDEX i` → `CREATE INDEX i` も受理のまま。
 - 既存テスト `sql3720_txn_after_drop_view.rs` の SERIAL の行は、後続文 `0A000`・COMMIT 後は自動コミットと一致、に更新した（UNIQUE・PRIMARY KEY の行は受理のまま）。
 - テスト: `sql3741_txn_auto_name_reuse.rs`（消し方 3 種 × SERIAL・IDENTITY ×後続文、`ADD COLUMN`、受理のまま固定する形、SAVEPOINT、ROLLBACK・COMMIT、他テナントの SCHEMA）と `sql80_txn_object_ddl.rs`（psql 形）。判定ヘルパーを常に偽にすると拒否系が失敗することを確認した。
 - 未実施（受け皿）: 束縛ロール・拡張クエリの主体別の実測表は #3696 の子で扱う。再作成名の参照の受理は #3693。自動命名と消えた関係名の衝突の形（#3741）は PG17 実機で未照合（該当するシナリオが無い。追加照合の受け皿は #3533）。
@@ -3348,7 +3348,7 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 
 - **変更**: `txn_ddl::check_post_ddl_copy` が入口と方向（`PostDdlCopyEntry`）を受け取る。`dropped`（表・索引・ビューの DROP）の Tx を開けるのは、簡易クエリの開始（`begin_copy_in_txn_unscrubbed`）で字句列から `COPY <名前> [(<列>)] FROM` と肯定的に確定できたときだけ。トリガは #3770 と同じ規則で、commit 時の実行本体（`commit_copy_in_txn_in_session` → `enter_for_copy_commit` の重ね見の下）で発火する。
 - **ゲートの分割**: (1) 入口の肯定判定 `is_copy_from_stdin_form`（未解決の字句列。修飾名は `QualifiedIdent` のまま読む。字句解析の失敗・`COPY (` の問い合わせ形・未知の形は偽）。解決済みの字句列を前提とする `is_copy_to_statement` の否定では、修飾名の `COPY ... TO` が通る（fail-open）ため使わない。(2) 拡張クエリは `arm_copy_target` が `Extended` を渡し、`dropped` は従来どおり `0A000`（受け皿は親 #3694）。(3) 多重防御として、開始が `from_stdin` でないのに `dropped` の Tx で通った場合は結果を返さず固定文言の `0A000` にする。
-- **残した拒否**: `dropped` の `COPY ... TO` は #3774 で受理（方向の字句判定 `is_copy_from_stdin_form` はそこで撤去）。拡張クエリの `dropped`（#3694）・`removed`（所有 SEQUENCE・matview を道連れにした DROP。#3787）・SCHEMA 配下の DROP（#3700）・権限等の guarded（#3713）は、固定文言の `0A000` のまま（名前・存在を含めない）。
+- **残した拒否**: `dropped` の `COPY ... TO` は #3774 で受理（方向の字句判定 `is_copy_from_stdin_form` はそこで撤去）。拡張クエリの `dropped`（#3694）・`removed`（matview を道連れにした DROP。#3787。所有 SEQUENCE の道連れは #3780 で `dropped`）・SCHEMA 配下の DROP（#3700）・権限等の guarded（#3713）は、固定文言の `0A000` のまま（名前・存在を含めない）。
 - **実測**: `dropped` の Tx の `COPY FROM` は、DDL を先に確定させた世界のオラクルと、件数・SQLSTATE・Tx の状態・終端後の行が一致する。消えた表・ビューへの `COPY FROM` は `42P01`。`search_path = public, s` で `public.t` を DROP した後の `COPY t` は、オラクルと同じく後順位の `s.t` へ解決する（同じ Tx で作った `public.t` へ書く場合は `s.t` は不変）。一時表への `COPY FROM` は `dropped` でない DDL 済みの Tx と同じ経路を通る（専用のテストは未実装）。
 - **走査コスト**: `enter_for_copy_commit` は `path_active = true` の定数のまま。`dropped` の Tx では `may_lose_views` が真になり、commit 区間ごとに非表の関係のキーの走査が 1 回走る。応答は変わらず、差は走査コストと中断の確認点の数だけ。
 - **テナント境界・権限**: guarded・SCHEMA の DDL の拒否は変えない。他テナントの SCHEMA を指す `COPY` の SQLSTATE・文言は、誰も持たない世界と一致する。未コミットの行・監査行は別テナントに見えない。
@@ -3435,3 +3435,18 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **残す拒否**: `RENAME TO`（#3782）、同名の再作成（#3784）、DDL の前に Bind した portal（#3697）。
 - テスト: `sql3779_txn_after_sequence_ddl.rs`（新設。比較対象の世界との一致・巻き戻し・`lastval`・再作成の拒否・3 テナント）。`sql3702`・`sql3717`・`sql3718`・`sql3735`・`sql3736`・`sql3741`・`sql3772` の拒否の代表を仕分けた。
 - **対象外**: #3782（RENAME）・#3780（道連れ DROP TABLE）・#3784（同名の再作成）・#3699（SCHEMA 配下）・#3763・#3762・#3697・#3694。中断（`57014`）・wire の psql 形の固定は未着手。
+
+## #3780 の実装記録（SERIAL・IDENTITY の所有 SEQUENCE を道連れにする `DROP TABLE` の後の参照。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3693）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **印の変更**（`core/txn_ddl.rs` の `DropTable` の腕）: 厳格側（`removed`）にする条件から「`evict` が空でない（所有 SEQUENCE の道連れ）」を外し、CASCADE が matview を道連れにした形だけにした。
+  `public` の表の DROP は、所有 SEQUENCE の有無によらず `dropped` を立てる（`evict` は従来どおり commit 成功後に採番器を捨てる。ROLLBACK・`ROLLBACK TO` では現在値を変えない）。
+  `dropped` にする理由は #3779 と同じで、`reuses_dropped_name`・`auto_names_reuse_dropped` が `dropped` を前提にするため。印を立てないと `CREATE SEQUENCE sq_id_seq`・`CREATE TABLE sq (id SERIAL)` が開く。
+- **`OWNED BY`**: `CREATE SEQUENCE`・`ALTER SEQUENCE` とも `0A000` で未受理のため、所有 SEQUENCE は SERIAL・IDENTITY の暗黙 SEQUENCE だけ。
+- **読み取り箇所**: 新しい読み取りは足していない。#3779 の表（`overlay_sequence`・`assign_sequence_values`・`nextval_recorded`・`setval_in_txn`・`sequence_fn::lastval`・`reuses_dropped_name`・`auto_names_reuse_dropped`・`sequence_name_exists`・`insert_select_writer`・`check_post_ddl_describe`・`check_post_ddl_copy`・`check_extended_copy_after_drop`・`may_lose_views`）と同じ経路を通り、`commit_active` の `evict` の後始末は不変。
+- **別表の DEFAULT が参照する場合**: RESTRICT・CASCADE とも `2BP01`（DDL の失敗。Tx は `Failed`、部分適用なし、`ROLLBACK TO` で復帰）。autocommit の DROP と同じ。PG17 は CASCADE で DEFAULT を外すが、この差は既存の挙動で本件では変えない。
+- **残す拒否**（固定文言の `0A000`）: matview を道連れにする CASCADE（#3786）、SCHEMA 配下の対象を含む DROP（#3693・#3700）、同名の再作成（#3784）、自動名の取り直し（#3785）、DDL の前に Parse・Bind した portal（#3697）、拡張クエリの `COPY`（#3694）。
+- **変異確認**: 厳格側の条件へ `!evict.is_empty()` を戻すと比較対象の世界との一致テストが落ちる（フリップ時に既存の 3 件が落ちたことでも確認）。
+- テスト: `sql3780_txn_drop_owned_sequence.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・依存 DEFAULT の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断から `ROLLBACK TO` で復帰し積み直す）。`sql3549`・`sql3773`・`sql3774` の拒否の代表を `ALTER TABLE ... RENAME TO`（#3782）等へ仕分けた。
+- **対象外**: #3786（matview の CASCADE）・#3693・#3700（SCHEMA 配下）・#3784・#3785（再作成）・#3697・#3694・#3763・#3787。PG17 の実機照合は行わない。

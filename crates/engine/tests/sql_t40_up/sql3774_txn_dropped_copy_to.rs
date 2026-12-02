@@ -594,13 +594,13 @@ fn recover<'a>(
 const REJECT: &str =
     "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
-/// `removed`（SEQUENCE を道連れにした DROP）・SCHEMA 配下の DROP・SCHEMA の DDL の後の `COPY TO` は固定文言の `0A000` で
+/// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP・SCHEMA の DDL の後の `COPY TO` は固定文言の `0A000` で
 /// `Failed`。文言は対象の表が有る場合と無い場合で一致する（名前・存在を含めない）。
-// tracked: #3787, #3700
+// tracked: #3782, #3700
 #[test]
 fn removed_and_schema_ddl_stay_rejected_with_fixed_text() {
     let scenarios: [&[&str]; 3] = [
-        &["DROP TABLE sq"],
+        &["ALTER TABLE sq RENAME TO sq2"],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"],
         &["CREATE SCHEMA s2"],
     ];

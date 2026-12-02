@@ -4,7 +4,7 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`DROP TABLE`・`DROP INDEX` の後に、
 //! 残っている表への読み取り・DML が通ること、消した表・ビュー・索引の参照が DDL を積まない Tx の DROP 後と同じ
 //! SQLSTATE になること、COMMIT・ROLLBACK の後の状態、3 テナントで越境しないことを固定する。結線していない形
-//! （SEQUENCE・matview を道連れにした DROP、同名の再作成）は固定文言の `0A000` のまま。`INSERT ... VALUES` の
+//! （matview を道連れにした DROP、同名の再作成）は固定文言の `0A000` のまま。`INSERT ... VALUES` の
 //! トリガ発火は Issue #3770 で事前拒否を外した（`sql3770_txn_dropped_insert_triggers`）。
 
 use engine::core::EngineCore;
@@ -668,7 +668,7 @@ fn fk_children_of_a_cascaded_parent_stay_writable() {
 
 /// 厳格側へ倒す形（後続の参照を結線していない。受け皿 #3533）は `0A000` のまま、ROLLBACK で痕跡が残らない。
 #[test]
-// tracked: #3533
+// tracked: #3533, #3784
 fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     let (core, _guard) = new_core("sql3549-strict");
     seed(&core);
@@ -686,12 +686,13 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     )
     .expect("create rf");
     let mut txn = core.new_session_transaction();
-    // SERIAL 列の表（SEQUENCE を道連れ）の DROP の後。
+    // SERIAL 列の表（所有 SEQUENCE を道連れ）の DROP の後は、Issue #3780 で `dropped` となり受理する
+    // （詳細は `sql3780_txn_drop_owned_sequence.rs`）。
     begin(&core, "alice", &mut session, &mut txn);
     tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE sq");
     assert_eq!(
-        tx_code(&core, "alice", &mut session, &mut txn, "SELECT id FROM u"),
-        "0A000"
+        tx_rows(&core, "alice", &mut session, &mut txn, "SELECT id FROM u"),
+        2
     );
     tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
     // DROP の後の同名の再作成（表・ビュー・SEQUENCE）。

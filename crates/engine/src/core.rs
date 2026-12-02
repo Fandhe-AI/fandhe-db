@@ -20445,7 +20445,7 @@ impl EngineCore {
             TransactionStatus::InTransaction => {
                 // SQL-80・Issue #3550（受け皿は #3533）: DDL を積んだ Tx の `COPY` は、許可リストと同じ条件
                 // （`txn_ddl::check_post_ddl_copy`）を満たす簡易クエリの形だけ受理する。権限・ポリシー等の DDL や
-                // SCHEMA の DDL・`removed` の DROP の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
+                // SCHEMA の DDL・`removed` の DROP（matview の道連れ等）の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
                 // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
                 // 拡張クエリの `dropped` は入口の `arm_copy_target`（`check_extended_copy_after_drop`）が先に拒否する（arm から begin の間に DDL は入らない）。
