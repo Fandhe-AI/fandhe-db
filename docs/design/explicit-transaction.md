@@ -3347,6 +3347,7 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **テナント境界・権限**: guarded・SCHEMA の DDL の拒否は変えない。他テナントの SCHEMA を指す `COPY` の SQLSTATE・文言は、誰も持たない世界と一致する。未コミットの行・監査行は別テナントに見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3773_txn_dropped_copy_from.rs`（3 種の DROP × トリガ 4 形 × `USING OPERATION_ID` の有無、既定値・CHECK・生成列、同 Tx の再送、消えた表・ビュー、`search_path`、失敗と `ROLLBACK TO` からの復帰、巻き戻しの各形、同 Tx で作った表へ書くトリガ本体、3 テナント、拒否の固定）と単体テスト `is_copy_from_stdin_form`、`crates/wire-server/tests/wire_proto/sql3773_txn_dropped_copy_from.rs`（psql 形の COMMIT・ROLLBACK、`CopyFail`、切断、暗黙 Tx の原子性、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs` の拒否固定を `COPY TO`（#3774）と `COPY FROM`（受理）に仕分けた。`sql3737_common` に `COPY` を流す `copy_in` を足した。
 - **対象外**: 中断（`57014`）の確認点の掃引・世代キャッシュの ROLLBACK 後再利用・束縛ロールの行列・一時表の `COPY FROM` の専用テスト・拡張クエリの `dropped` の受理は本 PR では未実装（受け皿は親 #3694）。
+
 ## #3771 の実装記録（`dropped` の Tx の `INSERT ... SELECT` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
 
 - **目的**: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）は、対象表に INSERT（`DO UPDATE` なら UPDATE も）のトリガがあると `check_post_ddl_triggers` が書き込みの前に固定文言の `0A000` で拒否していた。この腕を外し、実行本体の発火に任せる。
