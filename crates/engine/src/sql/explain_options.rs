@@ -1,25 +1,19 @@
 //! `EXPLAIN ( <オプション> [, ...] ) <文>` の括弧付きオプションの構文解釈と意味検証
-//! （SQL-76 (1) のポインタ。Issue #2058。設計記録は `docs/design/explain-search-engine-exposure.md`）。
+//! （SQL-76 (1)。設計記録は `docs/design/explain-search-engine-exposure.md`）。
 //!
-//! 役割分担:
+//! - 構文段 [`extract`] はリストの形だけを見て本文を `EXPLAIN <文>` に組み直す。意味段
+//!   [`RawExplainOptions::resolve`] は名前・値の検証、後の指定を勝たせる畳み込み、未実装のゲートを担う。
+//! - 呼び出し元は `core::EngineCore::parse_tokens_in`（行数制限句の正規化の後に [`extract`] を 1 回だけ呼び、
+//!   内側の文の検証が通った後に [`RawExplainOptions::resolve`] を呼ぶ）と `sql::params`（Prepare 経路で
+//!   [`has_option_list`] により `$n` との併用を拒否する）。`fetch_clause::normalize_statement_tokens` には
+//!   置かない（PL/pgSQL・ビュー本文・入れ子へ黙って効くのを避ける）。
+//! - 前置形 `EXPLAIN ANALYZE [VERBOSE] <文>`・`EXPLAIN VERBOSE <文>`（PostgreSQL の旧構文。`ANALYSE` も可）も
+//!   構文段で括弧形へ正規化する。セッション無しの入口（`execute_sql` 系）は `parse_tokens_in` を通らないため、
+//!   括弧形・前置形はどちらも許可リストの `42601` になる。
 //!
-//! - 本モジュールは [`extract`]（構文段。リストの形だけを見て本文を `EXPLAIN <文>` に組み直す）と
-//!   [`RawExplainOptions::resolve`]（意味段。名前・値の検証、後の指定を勝たせる畳み込み、未実装の
-//!   ゲート）を担う。実行計画の組み立て・表示は `sql::explain` 系の担当で、本モジュールは触れない。
-//! - 呼び出し元は `core::EngineCore::parse_tokens_in`（`row_lock::extract_row_locking` と同じ型で、
-//!   行数制限句の正規化の後に [`extract`] を 1 回だけ呼び、内側の文の検証が通った後に
-//!   [`RawExplainOptions::resolve`] を呼ぶ）と `sql::params`（Prepare 経路で [`has_option_list`] により
-//!   `$n` との併用を拒否する）。`fetch_clause::normalize_statement_tokens` には置かない
-//!   （PL/pgSQL・ビュー本文・入れ子へ黙って効くのを避ける）。
-//! - 前置形 `EXPLAIN ANALYZE [VERBOSE] <文>`・`EXPLAIN VERBOSE <文>`（Issue #2054）も構文段で括弧形の
-//!   オプション列へ正規化する（PostgreSQL の旧構文。`ANALYSE` の綴りも可）。
-//! - セッション無しの入口（`execute_sql` 系）は `parse_tokens_in` を通らないため、従来どおり
-//!   `EXPLAIN` の直後が `(` の形・前置形は許可リストの `42601` になる。
-//!
-//! 受け渡し先: 受理した [`ExplainOptions`] のうち `ANALYZE`（Issue #2054）は `core::parse_tokens_in` が
-//! `ParsedSql::ExplainAnalyze` に運ぶ。`FORMAT JSON`（#2059）は同関数が `ParsedSql::ExplainJson` で包む。
-//! `COSTS` は推定値を出さないため出力を変えない。`VERBOSE`（#2060）は `ParsedSql::ExplainVerbose` に運ぶ
-//! （`ANALYZE` との併用は `0A000`）。`FORMAT JSON` と `ANALYZE`／`VERBOSE` の併用・`ANALYZE` なしの
+//! 受け渡し先: `ANALYZE` は `core::parse_tokens_in` が `ParsedSql::ExplainAnalyze` に、`FORMAT JSON` は
+//! `ParsedSql::ExplainJson` に、`VERBOSE` は `ParsedSql::ExplainVerbose` に運ぶ（`ANALYZE` との併用は `0A000`）。
+//! `COSTS` は推定値を出さないため出力を変えない。`FORMAT JSON` と `ANALYZE`／`VERBOSE` の併用・`ANALYZE` なしの
 //! `SUMMARY` は未実装で `0A000` のゲートに掛け、文を実行しない（黙って無視する fail-open を作らない）。
 //!
 //! untrusted な入力を扱うため、添字アクセス・`unwrap`・`expect` を使わず `get` で走査する。確保量は
