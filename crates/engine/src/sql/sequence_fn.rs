@@ -161,6 +161,7 @@ pub(crate) fn execute_autocommit(
             f,
             |id| storage.sequence_id_exists(id),
             |id, role| storage.sequence_privileges(tenant_id, id, &[role]),
+            true,
         ),
     }
 }
@@ -218,6 +219,9 @@ pub(crate) fn execute_in_txn(
                         &[role],
                     )
                 },
+                // Tx 内の不在は未コミットの DROP のことがある。履歴を消すと ROLLBACK で SEQUENCE が戻っても
+                // 戻らないため、ここでは捨てない（COMMIT 後は世代の回収と次回の確認が捨てる。Issue #3779）。
+                false,
             )?;
             Ok((r, false))
         }
@@ -234,6 +238,7 @@ fn lastval(
     f: &ValidatedSequenceFunction,
     exists: impl FnOnce(u64) -> Result<bool, CatalogError>,
     privileges: impl Fn(u64, u64) -> Result<u16, CatalogError>,
+    forget_missing: bool,
 ) -> Result<QueryResult, SqlSurfaceError> {
     let handle = session.sequences_handle();
     let target = {
@@ -250,10 +255,12 @@ fn lastval(
     };
     let alive = exists(id).map_err(|e| crate::sql::ddl::map_sequence_error(e, "lastval failed"))?;
     if !alive {
-        handle
-            .lock()
-            .map_err(|_| internal("sequence session state unavailable"))?
-            .forget(tenant_id, id);
+        if forget_missing {
+            handle
+                .lock()
+                .map_err(|_| internal("sequence session state unavailable"))?
+                .forget(tenant_id, id);
+        }
         return Err(SqlSurfaceError::LastvalNotYetDefined);
     }
     // 権限検査は対象が決まり存在が確認された後（USAGE か SELECT。Issue #2235）。読み取り失敗は拒否側。

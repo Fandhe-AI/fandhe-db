@@ -757,14 +757,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog/sequence.rs", 2344),
     ("catalog/sequence.rs", 2365),
     ("catalog/sequence.rs", 2385),
-    ("catalog/sequence.rs", 2518),
-    ("catalog/sequence.rs", 3066),
-    ("catalog/sequence.rs", 3156),
-    ("catalog/sequence.rs", 3196),
-    ("catalog/sequence.rs", 3249),
-    ("catalog/sequence.rs", 3517),
-    ("catalog/sequence.rs", 3563),
-    ("catalog/sequence.rs", 3830),
+    ("catalog/sequence.rs", 2526),
+    ("catalog/sequence.rs", 3074),
+    ("catalog/sequence.rs", 3164),
+    ("catalog/sequence.rs", 3204),
+    ("catalog/sequence.rs", 3257),
+    ("catalog/sequence.rs", 3525),
+    ("catalog/sequence.rs", 3571),
+    ("catalog/sequence.rs", 3838),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを

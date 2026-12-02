@@ -403,7 +403,7 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリは `check_extended_copy_after_drop` が拒否）。
-/// 後続の参照を結線していない形の DDL（`removed`。`DROP SEQUENCE`・`RENAME`、SEQUENCE・
+/// 後続の参照を結線していない形の DDL（`removed`。`RENAME`〔SEQUENCE の `RENAME TO` は #3782〕、SEQUENCE・
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
@@ -504,8 +504,9 @@ pub(super) fn check_post_ddl_statement(
         other if is_security_ddl(other) => true,
         ParsedSql::Insert(_) => !removed && !schema_changed,
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
-        // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（RESTART の無い
-        // `ALTER SEQUENCE`・`RENAME TO`・`DROP`。受け皿は #3693）と `schema_changed`（#3700）の間だけ拒否する。
+        // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SEQUENCE の
+        // `RENAME TO`〔受け皿は #3782〕・他の `RENAME`・`DROP TYPE`。受け皿は #3693）。`DROP SEQUENCE`・RESTART の無いオプション変更は
+        // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（#3700）の間だけ拒否する。
         // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
         ParsedSql::SequenceFunction(_) => !removed && !schema_changed,
         // Issue #3548: `INSERT ... SELECT` は、束縛（挿入先スキーマ・内側 SELECT の結果列・`ON CONFLICT ON
@@ -1024,8 +1025,17 @@ impl EngineCore {
         if !txn.ddl_dropped() {
             return Ok(false);
         }
-        self.storage
+        // SEQUENCE は `relation_name_exists` の名前空間に含まれないため別に引く（`DROP SEQUENCE` を `dropped`
+        // で受理する Issue #3779 の取り直しの検出）。
+        let exists = self
+            .storage
             .relation_name_exists(key)
+            .map_err(|_| internal())?;
+        if exists {
+            return Ok(true);
+        }
+        self.storage
+            .sequence_name_exists(key)
             .map_err(|_| internal())
     }
 
@@ -1520,6 +1530,11 @@ impl EngineCore {
                         .view_definition(&key)
                         .map_err(|_| internal())?
                         .is_some()
+                        // Issue #3779: 同じ Tx で `DROP SEQUENCE` した名前の取り直しも厳格側に倒す（受け皿は #3784）。
+                        || self
+                            .storage
+                            .sequence_name_exists(&key)
+                            .map_err(|_| internal())?
                 };
                 // Issue #3725: SCHEMA 配下の関係名（`#<id>.<i>`）を作ったため、拡張クエリの Bind の再解決の穴を塞ぐ
                 // 印を立てる（`CREATE TABLE` と同じ。`IF NOT EXISTS` の no-op は対象外）。

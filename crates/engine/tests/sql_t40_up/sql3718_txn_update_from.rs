@@ -637,7 +637,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3697, #3694, #3533
+// tracked: #3691, #3697, #3694, #3533, #3782
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
     // (ラベル, 自動コミットで先に作るもの, Tx 内の DDL, 文, 期待する文言。None は SQLSTATE `0A000` のみ確認)
@@ -659,7 +659,7 @@ fn forms_that_stay_rejected_after_ddl() {
         (
             "removed",
             &[],
-            "DROP SEQUENCE q",
+            "ALTER SEQUENCE q RENAME TO q2",
             "UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
             Some(GENERIC),
         ),

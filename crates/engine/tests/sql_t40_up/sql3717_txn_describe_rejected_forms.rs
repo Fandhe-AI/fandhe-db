@@ -106,7 +106,7 @@ const DDLS: &[(&str, &str)] = &[
     ("CREATE TABLE n (id BIGINT PRIMARY KEY)", GENERIC),
     ("DROP TABLE x", GENERIC),
     ("CREATE SCHEMA s1", SCHEMA_MSG),
-    ("DROP SEQUENCE q", GENERIC),
+    ("ALTER SEQUENCE q RENAME TO q2", GENERIC),
 ];
 
 type Coded = Result<(), (&'static str, String)>;
@@ -120,9 +120,9 @@ fn is_update_from(sql: &str) -> bool {
 }
 
 /// 簡易クエリの Execute が受理される組か（Issue #3718）。`UPDATE ... FROM` は、SCHEMA の DDL（`SCHEMA_MSG`）と
-/// 名前が消える DDL（`DROP SEQUENCE`。`removed`）を除き受理する。
+/// 名前が変わる DDL（`ALTER SEQUENCE ... RENAME TO`。`removed`）を除き受理する。
 fn simple_accepts(ddl: &str, sql: &str) -> bool {
-    is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("DROP SEQUENCE"))
+    is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
 
 /// 簡易クエリの結果（オラクル）を検査し、拡張クエリの各入口が返すべき結果を返す。受理される組
@@ -183,7 +183,7 @@ fn extended_results<'a>(
     out
 }
 
-// tracked: #3691, #3697, #3533
+// tracked: #3691, #3697, #3533, #3782
 #[test]
 fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     for (ddl, message) in DDLS {

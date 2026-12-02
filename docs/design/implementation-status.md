@@ -2497,3 +2497,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3774（feat(engine): DDL 済みの Tx で dropped の後の COPY ... TO STDOUT を受理する（簡易クエリ）。親 #3694。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3774 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_copy` から `dropped` を撤去し（入口・方向の引数と `is_copy_from_stdin_form`・実行後の多重防御も撤去）、簡易クエリの `COPY TO` を write txn の重ね見で受理する。拡張クエリの `dropped` は `arm_copy_target` の `check_extended_copy_after_drop` で従来どおり固定文言の `0A000`。`removed`・SCHEMA の DDL・guarded の後も不変。
 
 - テスト: `sql3774_txn_dropped_copy_to.rs`（engine・wire-server。新設）。`sql3550_txn_explain_copy.rs`・`sql3773_txn_dropped_copy_from.rs` の `tracked: #3774` を受理側へ更新。
+
+**Issue #3779（feat(engine): DDL 済みの Tx で DROP SEQUENCE と RESTART なし・RENAME なしの ALTER SEQUENCE の後の参照を受理する。親 #3693。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3779 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`DROP SEQUENCE` を `dropped`、RENAME 以外の `ALTER SEQUENCE` を印なしにし、SEQUENCE 名の取り直しの検出（`sequence_name_exists`）と Tx 内の `lastval` の履歴保持を足した。
+
+- テスト: `sql3779_txn_after_sequence_ddl.rs`（新設）。既存の拒否固定は `ALTER SEQUENCE ... RENAME TO`（`tracked: #3782`）へ仕分け。

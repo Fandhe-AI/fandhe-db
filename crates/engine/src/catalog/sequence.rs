@@ -2397,6 +2397,14 @@ impl Storage {
         sequence_id_exists_in(&read_txn, id)
     }
 
+    /// 名前（裸の名前または内部キー）の SEQUENCE が確定済みカタログに在るかをスナップショット読み取りで返す
+    /// （Issue #3779。`relation_name_exists` は SEQUENCE を含まないため、同じ Tx で `DROP SEQUENCE` した名前の
+    /// 取り直しの検出〔`core/txn_ddl.rs::reuses_dropped_name`〕が補う）。
+    pub(crate) fn sequence_name_exists(&self, name: &str) -> Result<bool> {
+        let read_txn = self.db().begin_read()?;
+        sequence_exists_in(&read_txn, name)
+    }
+
     /// 定義をスナップショット読み取りで取得する（`(id, params)`。無ければ `None`）。
     #[cfg_attr(not(test), allow(dead_code))] // #1690 が使う。
     pub(crate) fn sequence_definition(&self, name: &str) -> Result<Option<(u64, SequenceParams)>> {

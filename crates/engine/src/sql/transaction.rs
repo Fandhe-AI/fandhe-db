@@ -583,13 +583,13 @@ struct TxnDdlState {
     /// （差分は redb の実内容から取るので部分的な書き込みも時点へ戻る。印も `WriteMarks` の水位で戻る。
     /// Issue #3317）。
     started: bool,
-    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（`DROP SEQUENCE`・
-    /// `ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN`、SEQUENCE・matview を
+    /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（`ALTER SEQUENCE ... RENAME TO`・
+    /// `DROP TYPE`・`RENAME TO`・`RENAME COLUMN`、SEQUENCE・matview を
     /// 道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、同じ Tx で消した名前の再作成）を積んだか。確定済みカタログで行う後続文の
     /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
     /// （暫定。受け皿は #3533）。
     removed: bool,
-    /// 表・索引・ビューを DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
+    /// 表・索引・ビュー・SEQUENCE（Issue #3779）を DROP し、後続の参照を結線済みの形（Issue #3549・#3720）で積んだか。`removed` と違い許可リストは
     /// 閉じず、解析は重ね見（`sql::txn_overlay`）が消えた表・ビューを「無い」とする。同名の再作成・INSERT トリガは
     /// 本印の間だけ厳格側（`removed`・`0A000`）へ倒す。
     dropped: bool,

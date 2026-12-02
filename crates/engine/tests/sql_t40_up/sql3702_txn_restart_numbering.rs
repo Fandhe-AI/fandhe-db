@@ -499,32 +499,49 @@ fn failed_statement_then_rollback_to_keeps_numbering_consistent() {
 // 残す拒否
 // ---------------------------------------------------------------------------
 
-/// RESTART の前後に RESTART の無い `ALTER SEQUENCE`・`RENAME TO` を積んだ Tx の採番は `0A000` のまま。
-// tracked: #3693
+/// RESTART の後に `RENAME TO` を積んだ Tx の採番は `0A000` のまま（確定済みカタログの古い名前を引かないための `removed`）。
+// tracked: #3782
 #[test]
-fn numbering_after_non_restart_alter_stays_rejected() {
-    for ddl in [
-        "ALTER SEQUENCE s INCREMENT BY 2",
+fn numbering_after_rename_stays_rejected() {
+    let (core, _g) = seq_core("sql3702-gate");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
         "ALTER SEQUENCE s RENAME TO s2",
-    ] {
-        let (core, _g) = seq_core("sql3702-gate");
-        let mut session = ddl_session();
-        let mut txn = core.new_session_transaction();
-        begin(&core, &mut session, &mut txn);
-        tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
-        tx_ok(&core, &mut session, &mut txn, ddl);
-        let seq = if ddl.contains("RENAME") { "s2" } else { "s" };
-        assert_eq!(
-            tx_code(&core, &mut session, &mut txn, &probe_insert("p", seq)),
-            "0A000",
-            "{ddl}"
-        );
-    }
+    );
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, &probe_insert("p", "s2")),
+        "0A000"
+    );
 }
 
-// tracked: #3693
+/// RESTART の後に RESTART の無いオプション変更を積んだ Tx の採番は受理され、Tx カーソルが新しい増分で進む（Issue #3779）。
 #[test]
-fn setval_after_non_restart_alter_stays_rejected() {
+fn numbering_after_restart_then_increment_is_accepted() {
+    let (core, _g) = seq_core("sql3702-gate-incr");
+    let mut session = ddl_session();
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    tx_ok(&core, &mut session, &mut txn, "ALTER SEQUENCE s RESTART");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER SEQUENCE s INCREMENT BY 2",
+    );
+    let first = tx_next_into(&core, &mut session, &mut txn, "p", "s");
+    let second = tx_next_into(&core, &mut session, &mut txn, "p", "s");
+    assert_eq!(second - first, 2);
+}
+
+/// RESTART の無いオプション変更の後の `setval` は受理される（Issue #3779）。
+#[test]
+fn setval_after_non_restart_alter_is_accepted() {
     let (core, _g) = seq_core("sql3702-gate-setval");
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
@@ -535,10 +552,8 @@ fn setval_after_non_restart_alter_stays_rejected() {
         &mut txn,
         "ALTER SEQUENCE s INCREMENT BY 2",
     );
-    assert_eq!(
-        tx_code(&core, &mut session, &mut txn, "SELECT setval('s', 50)"),
-        "0A000"
-    );
+    assert_eq!(tx_int(&core, &mut session, &mut txn, "setval('s', 50)"), 50);
+    assert_eq!(tx_next_into(&core, &mut session, &mut txn, "p", "s"), 52);
 }
 
 // ---------------------------------------------------------------------------
