@@ -1,39 +1,22 @@
-//! テスト専用の一時 DB パス／一時ディレクトリ払い出しヘルパー（Issue #173）。
-//!
-//! 背景: 従来は `unique_db_path` / `CleanupGuard` / `TempDir` / `tempdir()` が
-//! `storage.rs`・`catalog.rs`・`arena.rs`・`tenant.rs`・`core.rs`・`rls.rs`（unit test）と
-//! 16 本の結合テスト（`tests/*.rs`）にほぼ同一のまま複製されていた。`rls.rs` の
-//! `DatabaseAlreadyOpen` フレーク対策（`SEQ` 通番の追加）が他コピーへ波及しなかった
-//! ことが実際の障害として観測されたため、本ファイルへ一本化する。
+//! テスト専用の一時 DB パス／一時ディレクトリ払い出しヘルパー。
 //!
 //! 呼び出し文脈:
-//! - engine クレート内の unit test（`storage.rs` 等）からは
-//!   `crate::test_util::temp_db::{...}` として `mod`（`lib.rs` の `#[cfg(test)] mod test_util`）
-//!   経由で参照する
-//! - 結合テスト（`tests/*.rs`）からは `#[path = "../src/test_util/temp_db.rs"] mod temp_db;`
-//!   で同一ソースを取り込む（`tests/power_loss.rs`・`tests/bench_accept.rs` と同じ方式）。
-//!   この取り込み方式では `crate::` はテストバイナリ自身を指してしまうため、本ファイルは
-//!   意図的に `std` のみに依存し `crate::` を一切参照しない（dependency-policy 準拠、
-//!   外部依存なし）
+//! - engine クレート内の unit test からは `crate::test_util::temp_db::{...}`（`lib.rs` の
+//!   `#[cfg(test)] mod test_util`）経由で参照する
+//! - 結合テスト（`tests/*.rs`）からは `#[path = "../src/test_util/temp_db.rs"] mod temp_db;` で
+//!   同一ソースを取り込む。この方式では `crate::` がテストバイナリ自身を指すため、本ファイルは
+//!   意図的に `std` のみに依存し `crate::` を参照しない（dependency-policy 準拠、外部依存なし）
 //!
-//! 追加 API: `unique_temp_path(label, suffix)` は `.redb` 以外（marker／signal ファイル）用。
+//! API: `unique_db_path(label)` / `CleanupGuard(path)` / `TempDir::new(label)` / `TempDir::path()` /
+//! `TempDir::db_path()` / `tempdir()`、`.redb` 以外（marker／signal ファイル）用の
+//! `unique_temp_path(label, suffix)`。呼び出しサイト 100 箇所超が依存するためシグネチャを保つ。
 //!
-//! 契約: 呼び出し側 API（`unique_db_path(label)` / `CleanupGuard(path)` /
-//! `TempDir::new(label)` / `TempDir::path()` / `TempDir::db_path()` / `tempdir()`）は
-//! 従来の複製版とシグネチャ互換を維持し、既存の 100 箇所超の呼び出しサイトを
-//! 変更せずに済むようにする。
+//! 診断: 衝突やクリーンアップ失敗が疑われる場合は
+//! `TMPDIR=$(mktemp -d) cargo test -p fandhe-db-engine -- --test-threads=1 --nocapture` で再現する。
+//! 生成失敗時は panic メッセージに、削除失敗時は `eprintln!` に [`describe_temp_dir_state`] の出力が含まれる。
 //!
-//! 再現・診断手順: 衝突やクリーンアップ失敗が疑われる場合は
-//! `TMPDIR=$(mktemp -d) cargo test -p fandhe-db-engine -- --test-threads=1 --nocapture` で
-//! 一時ディレクトリを固定・並列度を落として再現を試みる。生成失敗時は panic
-//! メッセージに、削除失敗時は `eprintln!` に [`describe_temp_dir_state`] の出力
-//! （実体パス・書込可否・残骸件数）が含まれる。
-//!
-//! Windows 向け注意: 開いたままの redb ファイル・ディレクトリは削除できないため、
-//! 呼び出し側では `CleanupGuard` / `TempDir` を `Storage`（またはそれを保持する値）より
-//! *先に* 宣言する（`Drop` は宣言の逆順に実行されるため、先に宣言したガードは
-//! `Storage` の後に drop され、ファイルハンドルが閉じてから削除が走る。既存呼び出し
-//! サイトの慣行と一致させる）。
+//! Windows: 開いたままの redb ファイル・ディレクトリは削除できないため、呼び出し側は `CleanupGuard` /
+//! `TempDir` を `Storage`（を保持する値）より先に宣言する（`Drop` は宣言の逆順で、ファイルハンドルが閉じてから削除が走る）。
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -142,14 +125,13 @@ pub fn unique_temp_path(label: &str, suffix: &str) -> PathBuf {
 }
 
 /// プロセス寿命のバックグラウンドスレッド（accept ループ等）へ `EngineCore` を move
-/// するテスト用に、DB ファイルを open 直後に unlink する（Issue #1303）。
+/// するテスト用に、DB ファイルを open 直後に unlink する。
 ///
-/// そうしたスレッドはプロセス終了まで生き続けるため `CleanupGuard` を結び付けられず、
-/// 実行のたびに一時ファイルが残置していた。unix ではオープン済みファイルを unlink しても
-/// ハンドル経由の読み書きは継続でき、実体は最後の close（プロセス終了）で解放される
-/// （`Storage` は open 後にパスを再利用しないこと前提）。非 unix（Windows）では開いたままの
-/// ファイルを削除できないため従来通り残置する（文書化された例外）。削除失敗はテストを
-/// 失敗させず `eprintln!` のみ（他テナント情報・秘密情報を含まない）。
+/// そうしたスレッドはプロセス終了まで生き続け `CleanupGuard` を結び付けられない。unix では
+/// オープン済みファイルを unlink してもハンドル経由の読み書きは継続でき、実体は最後の close
+/// （プロセス終了）で解放される（`Storage` は open 後にパスを再利用しないこと前提）。非 unix
+/// （Windows）では開いたままのファイルを削除できないため残置する。削除失敗はテストを失敗
+/// させず `eprintln!` のみ（他テナント情報・秘密情報を含まない）。
 pub fn unlink_open_db_file(path: &Path) {
     #[cfg(unix)]
     if let Err(e) = std::fs::remove_file(path) {
