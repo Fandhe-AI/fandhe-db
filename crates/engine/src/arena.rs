@@ -1,37 +1,23 @@
 //! コールドスタート・ベクトルアリーナ（TASK-87、対象ビヘイビア: TABLE-8。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-87・`docs/spec/04-behavior/data-model.md`
-//! TABLE-8）。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-87・`docs/spec/04-behavior/data-model.md` TABLE-8）。
 //!
-//! 責務境界: `storage.rs` はクエリの都度 `redb` から行を読み直してデコードする経路
-//! （[`crate::storage::Storage::get`]・[`crate::storage::Storage::scan`] 等）しか
-//! 提供しない。本モジュールは、単一の読み取りスナップショットから一度だけ全行を
-//! 連続 `Vec<f32>` バッファへデコードし、以降の参照はそのバッファ上のスライスで
-//! 完結させる「コールドスタート時の一括ロード」経路を追加する。検索カーネル本体
-//! （スコアリング・top-k・SIMD/GPU 経路）は後続タスクの管轄であり、本モジュールは
-//! 「一度デコードした連続バッファの提供」までを責務境界とする。
+//! 単一の読み取りスナップショットから一度だけ全行を連続 `Vec<f32>` バッファへデコードし、
+//! 以降の参照はそのバッファ上のスライスで完結させる「コールドスタート時の一括ロード」経路を
+//! 提供する（`storage.rs` はクエリの都度 `redb` から読み直す経路のみ）。検索カーネル本体
+//! （スコアリング・top-k・SIMD/GPU）は範囲外。
 //!
-//! テーブル帰属: `catalog.rs` のテーブルスコープ行 API（TASK-146、対象ビヘイビア:
-//! EXT-1, EXT-2）が、テーブルごとに独立した動的 redb テーブル
-//! （[`crate::catalog::user_rows_table_name`] が指す `user_rows/{table_name}`）へ行を
-//! 分離して永続化する。[`VectorArena::build`] はこの対象テーブル専用のテーブルだけを
-//! 走査するため、他テーブルの行が次元一致だけで混入することはない
-//! （かつてのスコープ外事項だった「行への永続的なテーブル識別子」の欠如は解消済み）。
-//! カタログ・行テーブルの両方を単一の `redb::ReadTransaction` 上で扱うことで、
-//! スキーマ取得と行走査の間に他テーブルの並行書き込みが挟まる TOCTOU も避ける。
+//! テーブル帰属: `catalog.rs` のテーブルスコープ行 API（TASK-146、EXT-1, EXT-2）がテーブルごとに
+//! 独立した動的 redb テーブル（[`crate::catalog::user_rows_table_name`]）へ行を分離して永続化する。
+//! [`VectorArena::build`] は対象テーブル専用のテーブルだけを走査するため、他テーブルの行が次元一致
+//! だけで混入しない。カタログと行テーブルを単一の `redb::ReadTransaction` で扱い、スキーマ取得と
+//! 行走査の間の並行書き込み（TOCTOU）も避ける。`VectorArena` はクレート外（統合テスト含む）から
+//! 構築・参照できる `pub` API。
 //!
-//! [`VectorArena::build`] は `pub` な公開エントリポイントであり、後続の検索カーネル
-//! （TASK-133 以降）がコールドスタート時に呼び出す想定の API である。検索カーネル本体は
-//! 本モジュールのスコープ外だが、`VectorArena` 自体はクレート外の呼び出し元
-//! （`crates/engine/tests/arena.rs` 等の統合テストを含む）から構築・参照できる。
-//!
-//! RLS との関係: `tenant_id`・`visibility` はデータとして同居保持し、
-//! [`VectorArena::build_filtered`] は呼び出し元が渡す述語（`predicate`）の実行結果に
-//! 従って行を格納するかどうかを分岐するだけで、可視性判定ロジックそのもの
-//! （テナント一致判定・許可ラベル評価）は持たない。判定ロジックは
-//! `core.rs::EngineCore::search` が [`crate::policy::PolicyContext::is_visible`]
-//! （単一照合パス）から構築した述語として渡す（CORE-2 の判定ロジック集約を維持する。
-//! codex P2・Issue #137 対応で構築時フィルタ経路を追加。詳細は
-//! [`VectorArena::build_filtered`] のドキュメント参照）。
+//! RLS: `tenant_id`・`visibility` はデータとして同居保持する。[`VectorArena::build_filtered`] は
+//! 呼び出し元の述語（`predicate`）の結果で行を格納するか分岐するだけで、可視性判定ロジックは持たない。
+//! 判定は `core.rs::EngineCore::search` が [`crate::policy::PolicyContext::is_visible`]
+//! （単一照合パス）から構築した述語として渡す（CORE-2 の判定ロジック集約を維持。
+//! 詳細は [`VectorArena::build_filtered`]）。
 
 use redb::{ReadableDatabase, ReadableTable};
 
@@ -50,7 +36,7 @@ use crate::storage::{Storage, StorageError, Visibility};
 ///
 /// 第 6 引数 `response_arena_bytes_in_use` は、呼び出し元（`build_filtered_with_rows_
 /// and_limits_in_txn_capturing` 本体）がこの時点までにクエリ応答用アリーナ
-/// （`buffers`）へ確保済みの見積もりバイト量（Issue #379 codex-review P1 対応）。
+/// （`buffers`）へ確保済みの見積もりバイト量。
 /// `SqlArenaCaptureBuilder::push` はこの値を自身の採取済みバイト量と合算し、単一の
 /// ピークメモリ予算（`max_bytes`）で判定する。クエリ本体と採取データを別枠の上限で
 /// 並行構築すると、選択性の高い `WHERE` で応答用アリーナが小さくても RLS 通過行
@@ -63,8 +49,8 @@ pub(crate) const MAX_ARENA_ROWS: usize = 1_000_000;
 
 /// アリーナが確保してよい総バイト量の上限。`vectors: Vec<f32>` だけでなく、
 /// 同時に確保する `ids`・`tenant_ids`・`visibilities` の見積もりバイト量も合算した
-/// 総量として扱う（[`check_capacity`] 参照。codex レビュー指摘対応: 一部バッファのみを
-/// 上限対象にすると、他バッファの確保が上限検証をすり抜けて OOM を招き得るため）。
+/// 総量として扱う（[`check_capacity`] 参照。一部バッファのみを上限対象にすると、
+/// 他バッファの確保が上限検証をすり抜けて OOM を招き得るため）。
 /// `MAX_ARENA_ROWS` だけでは次元数が大きい場合に依然として巨大確保になり得るため、
 /// 行数とバイト量の両方で上限を課す（`storage.rs` の `MAX_SCAN_TOTAL_BYTES` と同方針）。
 /// `pub(crate)`: [`MAX_ARENA_ROWS`] と同じ理由で `rls.rs::SearchTimeFilter` が参照する。
@@ -192,27 +178,17 @@ pub type Result<T> = std::result::Result<T, ArenaError>;
 /// 確保すべき `vectors: Vec<f32>` の要素数（`row_count * dim`）を返す（呼び出し元は
 /// 現在のところ値そのものは使わず、検証だけに使う）。
 ///
-/// `build_filtered` は本関数を、`predicate` を通過した（＝実際にアリーナへ格納する）
-/// 可視行数を `row_count` として、可視行を 1 件追加するたびに呼ぶ（codex 指摘・
-/// Issue #137 対応: テーブル全行数を上限判定に使うと、対象テナントの可視行が少なくても
-/// 他テナントの不可視行を含む総数次第で検索が失敗し、テナント間で可用性が干渉するため。
-/// [`VectorArena::build_filtered`] のドキュメント参照）。
-///
-/// `max_bytes` は `vectors` だけでなく、同時に確保する `ids: Vec<u64>`・
-/// `tenant_ids: Vec<String>`・`visibilities: Vec<Visibility>` の見積もりバイト量も
-/// 合算した総量として扱う（codex レビュー指摘対応: `vectors` のみを上限対象にすると、
-/// 最大 1M 行分の他バッファの確保が上限検証をすり抜け、`Vec::with_capacity` の
-/// 確保失敗時 abort（OOM abort）を招き得るため）。`tenant_ids` の 1 要素あたりは
-/// `String` 構造体自体のスタック分に加え、ヒープ上の文字列バイト列を最悪ケース
-/// （[`crate::storage::MAX_TENANT_ID_LEN`]）で見積もる。
-///
-/// 上限値（`max_rows`・`max_bytes`）を引数として受け取る形に切り出しているのは、
-/// `MAX_ARENA_ROWS`・`MAX_ARENA_TOTAL_BYTES` が private 定数であり、境界値検証
-/// （ちょうど上限・上限+1 等）を本ファイル内の `#[cfg(test)]` モジュールから
-/// 直接パラメータ化して再現するため。
-/// `pub(crate)`: `rls.rs::SearchTimeFilter`（TASK-134、ストリーミング走査）が可視行の
-/// 論理データ量上限を本モジュールと同じ判定ロジックで検査するために再利用する
-/// （容量上限の重複実装を避ける）。
+/// - 呼び出し: `build_filtered` は、`predicate` を通過した（実際に格納する）可視行数を
+///   `row_count` として、可視行を 1 件追加するたびに呼ぶ。テーブル全行数で判定すると、他テナントの
+///   不可視行の総数次第で対象テナントの検索が失敗し、テナント間で可用性が干渉するため。
+/// - 予算: `max_bytes` は `vectors` に加え `ids`・`tenant_ids`・`visibilities` の見積もりも合算した
+///   総量（一部のみを対象にすると、最大 1M 行分の他バッファが上限をすり抜けて OOM abort を招く）。
+///   `tenant_ids` の 1 要素は `String` 本体に加え、ヒープ上の文字列を最悪ケース
+///   （[`crate::storage::MAX_TENANT_ID_LEN`]）で見積もる。
+/// - 引数: 上限値を引数に切り出しているのは、境界値（ちょうど上限・上限+1 等）を
+///   `#[cfg(test)]` からパラメータ化して再現するため。
+/// - 公開範囲: `pub(crate)`。`rls.rs::SearchTimeFilter`（TASK-134）が同じ判定ロジックで
+///   可視行の論理データ量上限を検査するために再利用する。
 pub(crate) fn check_capacity(
     row_count: usize,
     dim: u32,
@@ -233,10 +209,9 @@ pub(crate) fn check_capacity(
 }
 
 /// `row_count` 行分の `vectors`/`ids`/`tenant_ids`/`visibilities` の見積もりバイト量
-/// （[`check_capacity`] の本体から切り出した純粋計算部分。Issue #379 codex-review P1
-/// 対応: `sql::exec.rs` のキャッシュ採取経路が、クエリ応答用アリーナ（本関数と同じ式で
-/// 見積もる）と採取用アリーナ（[`SqlArenaCaptureBuilder`]）を合算した単一のピーク
-/// メモリ予算で上限判定できるよう、両者が同じ見積もり式を共有する）。
+/// （[`check_capacity`] の本体から切り出した純粋計算部分。`sql::exec.rs` のキャッシュ採取経路が、
+/// クエリ応答用アリーナと採取用アリーナ（[`SqlArenaCaptureBuilder`]）を合算した単一のピーク
+/// メモリ予算で判定できるよう、両者が同じ見積もり式を共有する）。
 fn estimate_row_bytes(row_count: usize, dim: u32) -> Result<usize> {
     let total_floats = row_count
         .checked_mul(dim as usize)
@@ -280,12 +255,10 @@ fn per_row_aux_bytes() -> Option<usize> {
 /// （英語。プログラム出力文字列）。
 ///
 /// `try_reserve`（amortized 成長。実装が将来の追加分を見越して多めに確保しうる）ではなく
-/// `try_reserve_exact`（要求量ちょうどだけ確保する厳密版）を使う（codex P1 指摘・
-/// Issue #137 対応: `try_reserve` は要求量より多く確保しうるため、`check_capacity` が
-/// 検証した論理必要量を超える実確保が起こり得る。[`GrowableArenaBuffers::ensure_capacity`]
-/// が amortized 成長そのものを「行数換算の capacity 目標」として自前で管理し、
-/// その目標値自体を `check_capacity` で検証してから本関数でちょうど確保することで、
-/// 実確保総量が上限を超えないことを保証する）。
+/// `try_reserve_exact`（要求量ちょうどだけ確保する厳密版）を使う（`try_reserve` は要求量より
+/// 多く確保しうるため、`check_capacity` の検証量を超える実確保が起こり得る。
+/// [`GrowableArenaBuffers::ensure_capacity`] が capacity 目標を自前で管理し、その目標値を
+/// `check_capacity` で検証してから本関数でちょうど確保することで、実確保総量が上限を超えない）。
 fn try_reserve_exact<T>(buf: &mut Vec<T>, additional: usize, what: &str) -> Result<()> {
     buf.try_reserve_exact(additional)
         .map_err(|e| ArenaError::AllocationFailed(format!("failed to reserve {what}: {e}")))
@@ -293,7 +266,7 @@ fn try_reserve_exact<T>(buf: &mut Vec<T>, additional: usize, what: &str) -> Resu
 
 /// [`VectorArena::build_filtered_with_limits`] が可視行を蓄積する 4 本のバッファ
 /// （`vectors`/`ids`/`tenant_ids`/`visibilities`）と、それらの「行数換算の capacity」を
-/// まとめて管理する内部ヘルパー（codex P1 指摘・Issue #137 対応）。
+/// まとめて管理する内部ヘルパー。
 ///
 /// `Vec::try_reserve`（amortized 成長）は要求量より多く確保しうるため、
 /// `check_capacity` が検証した論理必要量（行を追加するたびの `visible_row_count`）
@@ -362,8 +335,8 @@ impl GrowableArenaBuffers {
         let new_row_capacity = match check_capacity(candidate, dim_u32, max_rows, max_bytes) {
             Ok(_) => candidate,
             // amortized な先読み確保が上限を超えるなら、先読みを諦めて「今必要な分
-            // だけちょうど」へ縮退する（`try_reserve_exact` へ切り替える。codex P1
-            // 対応）。`target_row_count` は呼び出し元が既に `check_capacity` で
+            // だけちょうど」へ縮退する（`try_reserve_exact` へ切り替える）。
+            // `target_row_count` は呼び出し元が既に `check_capacity` で
             // 検証済みの値なので、この再検証は必ず成功するはずだが、呼び出し元との
             // 不整合（バグ）があった場合に備えて `?` で fail-closed に伝播する。
             Err(ArenaError::CapacityExceeded) => {
@@ -536,14 +509,13 @@ impl SqlArenaCaptureBuilder {
     /// 一度でも遷移すると [`Self::push`] は即座に no-op へ縮退するため、以降の
     /// 呼び出しは安価だが、呼び出し元が本メソッドで早期に検知して残り行の
     /// デコード自体を打ち切ることで、無駄なデコード・確保コストを避けられる
-    /// （`sql::aggregate::capture_scalar_index_snapshot` が使用。Issue #475
-    /// codex-review P2 対応）。
+    /// （`sql::aggregate::capture_scalar_index_snapshot` が使用）。
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
 
     /// RLS 通過行を 1 件追加する。型ドキュメント参照。
-    /// `external_bytes_in_use`（Issue #379 codex-review P1 対応）: 同一クエリで並行
+    /// `external_bytes_in_use`: 同一クエリで並行
     /// 構築中のクエリ応答用アリーナが既に確保済みの見積もりバイト量（[`RlsCaptureFn`]
     /// ドキュメント参照）。本メソッドは自身の採取済みバイト量（embedding 相当＋
     /// metadata）とこの値を合算した単一のピーク予算で `max_bytes` を判定する。
@@ -575,8 +547,7 @@ impl SqlArenaCaptureBuilder {
             self.failed = true;
             return;
         }
-        // 単一のピークメモリ予算判定（Issue #379 codex-review P1 対応。上記
-        // ドキュメント参照）。自身（採取用アリーナの embedding 相当＋metadata）と
+        // 単一のピークメモリ予算判定（上記ドキュメント参照）。自身（採取用アリーナの embedding 相当＋metadata）と
         // `external_bytes_in_use`（応答用アリーナ）を合算した総量で `max_bytes` を
         // 判定することで、選択性の高い `WHERE` で応答用アリーナが小さくても採取用
         // アリーナが単独で `max_bytes` まで膨らむ「実質 3 倍のピークメモリ」を防ぐ。
@@ -612,8 +583,8 @@ impl SqlArenaCaptureBuilder {
         }
         owned_metadata.extend_from_slice(metadata);
         // `tenant_id.to_string()`（infallible。確保失敗時 OOM abort）の代わりに
-        // `try_reserve_exact` で事前確保してから複製する（Issue #379 codex-review P1
-        // 対応: 本型は soft-fail 契約〔型ドキュメント参照〕であり、確保失敗は
+        // `try_reserve_exact` で事前確保してから複製する
+        // （本型は soft-fail 契約〔型ドキュメント参照〕であり、確保失敗は
         // `failed` へ遷移させるだけでプロセスを止めてはならない）。
         let mut owned_tenant_id = String::new();
         if owned_tenant_id.try_reserve_exact(tenant_id.len()).is_err() {
@@ -762,88 +733,45 @@ pub struct VectorArena {
 }
 
 impl VectorArena {
-    /// `storage` の現時点のスナップショットから、カタログ上のテーブル `table_name`
-    /// を対象としたアリーナを構築する公開エントリポイント（対象ビヘイビア: TABLE-8）。
+    /// `storage` の現時点のスナップショットから、カタログ上のテーブル `table_name` を対象とした
+    /// アリーナを構築する公開エントリポイント（対象ビヘイビア: TABLE-8）。
     ///
-    /// 呼び出し文脈: 後続の検索カーネル（TASK-133 以降）が、コールドスタート時
-    /// （プロセス起動直後・対象テーブルの初回クエリ時等）に本関数を呼び、以降のクエリは
-    /// 返された [`VectorArena`] 上のスライスを参照する想定の公開 API である。検索カーネル
-    /// 本体（スコアリング・top-k 選定）は本モジュールのスコープ外で、本関数は
-    /// 「一度デコードした連続バッファを返す」までを責務とする。
-    ///
-    /// `expected_dim` はカタログ（[`Storage::get_table_schema`] →
-    /// [`crate::catalog::TableSchema::vector_dim`]）から取得し、呼び出し元からは受け取らない
-    /// （呼び出し元が渡す次元値をテーブル識別の代用にすると、同一次元の別テーブルが
-    /// 混入しても検出できないため）。
-    ///
-    /// 走査対象は `table_name` に対応する行テーブル
-    /// （[`crate::catalog::user_rows_table_name`] が指す `user_rows/{table_name}`。
-    /// TASK-146・EXT-1/EXT-2）のみで、他テーブルの行は保存先そのものが分離されている
-    /// ため次元一致だけで混入することはない（対象ビヘイビア: TABLE-8）。
-    ///
-    /// 単一の `storage.db().begin_read()` 上でカタログのスキーマ取得・対象テーブルの行走査を
-    /// 行う（[`crate::storage::Storage::scan_page`]・[`crate::storage::Storage::scan_table_page`]
-    /// は呼び出しごとに別トランザクションを開くためページ間のスナップショット一貫性がなく、
-    /// アリーナ構築には使えない）。アロケーション前に行数・総バイト量の上限を検証してから
-    /// 確保する（無制限 `Vec::with_capacity` 禁止。.claude/rules/coding-rust.md）。
-    ///
-    /// 対象テーブルがカタログに存在しない場合・`VECTOR` 列を持たない場合は
-    /// `Err`（テーブル未作成の空アリーナという特別扱いはしない。カタログに登録されて
-    /// いて 1 行も書き込まれていない場合のみ空アリーナとして成功する）。次元不一致の
-    /// 行を検出した場合はスキップせず `Err(ArenaError::DimMismatch)` を返す
-    /// （部分的なアリーナを返さない fail-closed な判断。通常この分岐へは到達しない。
-    /// `insert_row_into_table`/`insert_rows_into_table` が挿入時に次元検証済みのため、
-    /// 事後にスキーマ・行データが手で書き換えられた場合の防御として残す）。
+    /// - 呼び出し文脈: 後続の検索カーネル（TASK-133 以降）がコールドスタート時に呼び、以降のクエリは
+    ///   返された [`VectorArena`] 上のスライスを参照する。本関数は連続バッファを返すまでを責務とする。
+    /// - 次元: `expected_dim` はカタログ（[`Storage::get_table_schema`] →
+    ///   [`crate::catalog::TableSchema::vector_dim`]）から取得し、呼び出し元から受け取らない
+    ///   （渡された次元をテーブル識別の代用にすると、同一次元の別テーブルの混入を検出できない）。
+    /// - 走査: 対象は `table_name` の行テーブル（[`crate::catalog::user_rows_table_name`]。
+    ///   TASK-146・EXT-1/EXT-2）のみ。単一の `storage.db().begin_read()` 上でスキーマ取得と行走査を
+    ///   行う（[`crate::storage::Storage::scan_page`]・[`crate::storage::Storage::scan_table_page`] は
+    ///   呼び出しごとに別トランザクションでページ間の一貫性がなく使えない）。
+    /// - 上限: アロケーション前に行数・総バイト量を検証する（.claude/rules/coding-rust.md）。
+    /// - エラー: テーブル未登録・`VECTOR` 列なしは `Err`（登録済みで 1 行も無い場合のみ空アリーナで成功）。
+    ///   次元不一致の行はスキップせず `Err(ArenaError::DimMismatch)`（fail-closed。挿入時に次元検証済みの
+    ///   ため通常は到達せず、事後にスキーマ・行データが書き換えられた場合の防御）。
     pub fn build(storage: &Storage, table_name: &str) -> Result<Self> {
         Self::build_filtered(storage, table_name, |_, _| true)
     }
 
-    /// [`Self::build`] の構築時フィルタ付き版（codex P2・Issue #137 対応）。
-    /// `predicate(tenant_id, visibility)` が `false` を返す行は、decode 直後に
-    /// 破棄してアリーナへ格納しない（`vectors`/`ids`/`tenant_ids`/`visibilities` の
-    /// いずれにも追加しない）。
+    /// [`Self::build`] の構築時フィルタ付き版。`predicate(tenant_id, visibility)` が `false` の行は
+    /// decode 直後に破棄し、アリーナ（`vectors`/`ids`/`tenant_ids`/`visibilities`）へ格納しない。
     ///
-    /// 呼び出し文脈: `core.rs::EngineCore::search` が
-    /// `|tenant, visibility| ctx.is_visible(tenant, visibility)` をそのまま渡すことで、
-    /// `PolicyContext` の下で不可視な行（他テナント行を含む）をそもそもアリーナへ確保
-    /// しない「構築時フィルタ」を実現する。以前は [`Self::build`] が対象テーブル全行の
-    /// アリーナを構築してから、`core.rs` 側が可視行だけの別バッファへ改めて確保・
-    /// 全コピーしていたため、1 検索あたりのピークメモリが最大で 2 倍（全行アリーナ ＋
-    /// 可視行コピー）になっていた。`predicate` を構築ループへ渡す設計にすることで、
-    /// 可視縮約ビューを単一確保・コピーなしで得られるようにする。
-    ///
-    /// アロケーション前の上限検証（[`check_capacity`]）は「`predicate` を通過した行
-    /// （＝実際にアリーナへ格納する行）」に対して、行を追加するたびに逐次行う
-    /// （codex 指摘・Issue #137 対応: 以前はテーブル全行数（`table.len()`）を上限判定に
-    /// 使っていたため、対象テナントの可視行が少なくても、他テナントの不可視行を含む
-    /// テーブル全体の行数・バイト量が [`MAX_ARENA_ROWS`]・[`MAX_ARENA_TOTAL_BYTES`] を
-    /// 超えると検索そのものが `CapacityExceeded` で失敗し、他テナントのデータ量が
-    /// 対象テナントの検索可用性へ干渉していた。可視行基準に変えることで、この干渉を
-    /// なくす）。事前の全行分一括予約もしない。可視行 1 件を追加するたびに
-    /// `Vec::try_reserve`（amortized 成長。`Vec::with_capacity`/`push` の内部確保のように
-    /// 失敗時 abort しない）で少しずつ確保する。
-    ///
-    /// 可視性判定（`predicate` 適用）は、embedding のデコード・次元検証より **前** に行う
-    /// （codex P0 指摘・Issue #137 対応）。行ごとにまず
-    /// [`crate::storage::decode_row_tenant_and_visibility`] で `tenant_id`・`visibility`
-    /// だけを安全に取得し（embedding・metadata へは触れない）、`predicate` が `false`
-    /// （＝呼び出し元から不可視）を返した行は、embedding のデコード・次元検証を一切
-    /// 行わずスキップする。以前は次元不一致検証を `predicate` 適用より前に行っていたため、
-    /// 他テナントの不可視行が破損しているだけで対象テナントの検索全体が失敗していた
-    /// （他テナントの状態による可用性干渉であり、`ArenaError::DimMismatch` のエラー経由で
-    /// 「他テナントの行が破損している」という存在情報を漏らすことにもなっていた。
-    /// security.md「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」）。
-    ///
-    /// 可視行（`predicate` が `true` を返した行）は、従来どおり embedding を含む完全
-    /// デコード・次元検証を行い、破損・次元不一致は fail-closed に `Err` を返す
-    /// （部分的なアリーナを返さない。`Self::build`・従来の全件検証と同じ挙動）。
-    ///
-    /// 不可視行の破損検出自体は、本関数の責務外（管理・整合性検査など別経路の責務。
-    /// spec 側のタスクに対応する場合は当該 TASK-nn を参照。本関数のスコープではない）。
-    /// 一方、行バイト列のヘッダ部（バージョン・`tenant_len`・`tenant_id`・`visibility`）
-    /// 自体が破損していて可視性を判定できない場合は、その行を「不可視だからスキップ」と
-    /// 判断できないため、[`Self::build`] と同じ fail-closed な方針で `Err` を返す
-    /// （`decode_row_tenant_and_visibility` のドキュメント参照）。
+    /// - 呼び出し文脈: `core.rs::EngineCore::search` が `|tenant, visibility| ctx.is_visible(tenant,
+    ///   visibility)` を渡し、不可視な行（他テナント行を含む）を確保しない。全行アリーナと可視行コピーの
+    ///   二重確保（ピークメモリ 2 倍）を避ける。
+    /// - 上限: [`check_capacity`] は `predicate` を通過した行に対し、追加のたびに逐次行う。
+    ///   テーブル全行数で判定すると、他テナントの行数が [`MAX_ARENA_ROWS`]・[`MAX_ARENA_TOTAL_BYTES`]
+    ///   を超えただけで対象テナントの検索が `CapacityExceeded` になる（可用性干渉）。全行分の一括予約は
+    ///   せず、可視行 1 件ごとに `Vec::try_reserve`（失敗時 abort しない）で少しずつ確保する。
+    /// - 判定順序: `predicate` は embedding のデコード・次元検証より前に行う。
+    ///   [`crate::storage::decode_row_tenant_and_visibility`] で `tenant_id`・`visibility` だけを取得し、
+    ///   `false` の行はデコード・次元検証せずスキップする。後だと、他テナントの不可視行が破損して
+    ///   いるだけで検索全体が失敗し、`ArenaError::DimMismatch` 経由で存在情報も漏れる
+    ///   （security.md「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」）。
+    /// - エラー: 可視行は完全デコード・次元検証を行い、破損・次元不一致は fail-closed に `Err`。
+    ///   不可視行の破損検出は本関数の責務外。ただし行ヘッダ（バージョン・`tenant_len`・`tenant_id`・
+    ///   `visibility`）自体が破損して可視性を判定できない行は、スキップせず同じく `Err`
+    ///   （`decode_row_tenant_and_visibility` 参照）。
     pub fn build_filtered<F>(storage: &Storage, table_name: &str, predicate: F) -> Result<Self>
     where
         F: FnMut(&str, Visibility) -> bool,
@@ -962,7 +890,7 @@ impl VectorArena {
     }
 
     /// [`Self::build_filtered_with_rows`] の、呼び出し元が管理する既存 `read_txn` を
-    /// 受け取る版（TASK-75、対象ビヘイビア: SQL-2。Issue #56 レビュー指摘対応・codex P1）。
+    /// 受け取る版（TASK-75、対象ビヘイビア: SQL-2。Issue #56）。
     ///
     /// 呼び出し文脈: `sql::exec::execute_statement_in_txn` が、`core.rs::EngineCore::
     /// execute_sql` で `catalog::get_table_schema_in_txn` によりスキーマを取得したのと
@@ -1230,27 +1158,19 @@ impl VectorArena {
 
     /// [`Self::build_from_cached_rls_rows_subset`] の**複製しない**版（Issue #654）。
     ///
-    /// 新規 `VectorArena` を構築せず、`source_arena`（キャッシュ済みスナップショットの
-    /// `VectorArena`。呼び出し元が借用したまま保持し続ける）に対して
-    /// [`Self::build_from_cached_rls_rows_subset`] と全く同じ検証・`on_visible_row`
-    /// 適用を行ったうえで、通過した行の**元スロット番号**（`source_arena`／
-    /// `metadata` に対する添字）だけを狭義昇順の `Vec<u32>` として返す。
+    /// 新規 `VectorArena` を構築せず、`source_arena`（キャッシュ済みスナップショット。呼び出し元が
+    /// 借用し続ける）に対して [`Self::build_from_cached_rls_rows_subset`] と同じ検証・
+    /// `on_visible_row` 適用を行い、通過した行の**元スロット番号**（`source_arena`／`metadata` の添字）
+    /// だけを狭義昇順の `Vec<u32>` で返す。
     ///
-    /// `on_visible_row` の第 1 引数（出力側の連番）は
-    /// [`Self::build_from_cached_rls_rows_subset`] と同一の意味・同一の値になる
-    /// （両関数とも [`push_visible_row`] が管理する同じカウンタから払い出すため。
-    /// `sql::exec` の `candidate_columns`（出力側連番で添字づけられる）契約は
-    /// そのまま満たされる）。索引は候補行を「絞る」ことしかできず「通す」ことは
-    /// できないため、`on_visible_row` を省略せず候補ごとに引き続き呼ぶ。
-    ///
-    /// 返す `Vec<u32>` は「`source_arena`／`metadata` の添字のうち、`on_visible_row`
-    /// を通過したものだけを昇順に残した部分列」であり、`source_slots` が全スロット
-    /// （`0..metadata.len()`）の場合は「可視かつ `on_visible_row` を通過した行の
-    /// スロット番号を昇順に列挙したもの」になる。呼び出し元（`sql::exec`）はこの
-    /// 戻り値を [`crate::kernel::SubsetSearchInput::slots`] へそのまま渡し、
-    /// `source_arena.vectors()`／`source_arena.ids()`／`source_arena.tenant_id()` を
-    /// 直接借用したまま探索する（新規アリーナへの embedding・id・tenant_id
-    /// （`String` 複製）が発生しない）。
+    /// - `on_visible_row` の第 1 引数（出力側の連番）は [`Self::build_from_cached_rls_rows_subset`] と
+    ///   同一の値（両者とも [`push_visible_row`] の同じカウンタから払い出す。`sql::exec` の
+    ///   `candidate_columns` 契約を満たす）。索引は候補を絞るだけで通せないため、候補ごとに必ず呼ぶ。
+    /// - 戻り値: `on_visible_row` を通過した添字を昇順に残した部分列。`source_slots` が全スロット
+    ///   （`0..metadata.len()`）なら、可視かつ通過した行のスロット番号の昇順列挙になる。
+    ///   呼び出し元（`sql::exec`）は [`crate::kernel::SubsetSearchInput::slots`] へそのまま渡し、
+    ///   `source_arena` の `vectors()`／`ids()`／`tenant_id()` を借用したまま探索する
+    ///   （embedding・id・tenant_id の複製が発生しない）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn filter_cached_rls_rows_subset<G>(
         expected_dim: u32,
@@ -1317,16 +1237,16 @@ impl VectorArena {
 
     /// [`Self::build_filtered_with_limits`] の行フック付き版。呼び出し元が管理する
     /// `read_txn` 上で実行する実装本体（[`Self::build_filtered_with_rows_and_limits`]・
-    /// `sql::exec::execute_statement_in_txn`（TASK-75・Issue #56 レビュー指摘対応）が
+    /// `sql::exec::execute_statement_in_txn`（TASK-75・Issue #56）が
     /// 共有する）。
     ///
     /// スキーマ取得（[`validated_vector_dim_in_txn`]）・対象テーブルの行走査を、
     /// 呼び出し元から渡された**同一** `read_txn`（同一スナップショット）上で行う。
     /// 呼び出し元がスキーマを別トランザクションで取得してから本関数へ渡した場合、
     /// スキーマ取得後・走査前に対象テーブルへの並行 DDL（`alter_table_add_column` 等）が
-    /// 挟まるとスナップショットの一貫性が保証できない（codex P1 指摘・Issue #56:
-    /// `sql::parser::bind` が束縛したスキーマ世代と、本関数が走査する行データの
-    /// スキーマ世代が食い違い、新設列の欠落や `row_codec` デコード失敗を招き得た）。
+    /// 挟まるとスナップショットの一貫性が保証できない（`sql::parser::bind` が束縛した
+    /// スキーマ世代と走査する行データのスキーマ世代が食い違い、新設列の欠落や
+    /// `row_codec` デコード失敗を招き得る）。
     /// 本関数自身はどのトランザクションでスキーマを取得したかを検証しない
     /// （契約は「呼び出し元が bind に使ったスキーマと同一の `read_txn` を渡すこと」。
     /// `core.rs::EngineCore::execute_sql` のドキュメント参照）。
@@ -1461,13 +1381,12 @@ impl VectorArena {
             // まず tenant_id・visibility だけを安全に取得する（embedding・metadata の
             // デコードは行わない）。ヘッダ部自体が壊れていて可視性を判定できない場合は
             // 「不可視だからスキップ」と判断できないため fail-closed に伝播する
-            // （`decode_row_tenant_and_visibility` のドキュメント参照。codex P0 対応・
-            // Issue #137）。
+            // （`decode_row_tenant_and_visibility` のドキュメント参照）。
             // `tenant_id` は `buf` を借用した `&str`（ヒープアロケーションなし。Issue #174）。
             let (tenant_id, visibility) =
                 crate::storage::decode_row_tenant_and_visibility(buf).map_err(ArenaError::from)?;
 
-            // 構築時フィルタ（codex P0/P2 対応）: `predicate` が `false` を返す行（呼び出し元
+            // 構築時フィルタ: `predicate` が `false` を返す行（呼び出し元
             // から不可視）は、embedding のデコード・次元検証を一切行わずここで打ち切る。
             // 不可視行の embedding が破損していても、対象テナントの検索を失敗させない
             // （他テナントの状態による可用性干渉・エラー経由の存在情報漏えいを避ける）。
@@ -1478,17 +1397,12 @@ impl VectorArena {
 
             // 可視行・常に: 複合キー側の `key_tenant` とヘッダ側 `tenant_id` の
             // 不一致（内部バグ・raw redb 書き込みによる異常）を fail-closed に拒否する
-            // （対象ビヘイビア: TABLE-12。`sql/aggregate.rs` の走査ループと同一パターン。
-            // PR #563 codex-review P0 対応: この検査を欠いたまま
-            // `sql::exec::decode_deferred_scalars_from_redb` の遅延投影再取得が
-            // `arena.tenant_id(slot)`（ヘッダ側）をキーに `(tenant, id)` で
-            // 再取得すると、物理キーとヘッダの tenant が不一致に壊れた行では
-            // 再取得後の `verify_row_key_tenant` がヘッダ側 tenant 同士の一致
-            // としてすり抜け、本来無関係な別テナントの物理行を re-fetch して
-            // しまう恐れがあった。ここで不一致行をアリーナへ一切格納しないことで、
-            // アリーナに載る全スロットは物理キー・ヘッダ双方の tenant が一致
-            // することを不変条件として保証し、後続の再取得キーが指す物理行は
-            // 常に走査時と同一であることを保証する）。
+            // （対象ビヘイビア: TABLE-12。`sql/aggregate.rs` の走査ループと同一パターン）。
+            // 検査しないと、`sql::exec::decode_deferred_scalars_from_redb` の遅延投影再取得が
+            // `arena.tenant_id(slot)`（ヘッダ側）をキーに再取得した際、`verify_row_key_tenant` が
+            // ヘッダ側 tenant 同士の一致としてすり抜け、無関係な別テナントの物理行を
+            // re-fetch しうる。不一致行を格納しないことで、アリーナの全スロットは物理キー・
+            // ヘッダ双方の tenant が一致し、再取得キーが指す物理行は常に走査時と同一になる。
             crate::storage::verify_row_key_tenant(key_tenant, tenant_id)
                 .map_err(ArenaError::from)?;
 
@@ -1564,8 +1478,7 @@ impl VectorArena {
                 // クエリ応答用アリーナ（`buffers`）がこの時点までに確保済みの
                 // 見積もりバイト量。`visible_row_count`（SCALAR 段を通過し既に
                 // `buffers` へ push 済みの行数）を [`estimate_row_bytes`] と同じ式に
-                // 通す（Issue #379 codex-review P1 対応。[`RlsCaptureFn`] ドキュメント
-                // 参照）。見積もり自体が失敗する（オーバーフロー等）場合は
+                // 通す（[`RlsCaptureFn`] ドキュメント参照）。見積もり自体が失敗する（オーバーフロー等）場合は
                 // fail-closed に `max_bytes` そのものを渡し、採取側の予算を実質 0 へ
                 // 倒す（採取を諦めるだけでクエリ応答自体は継続する）。
                 let response_arena_bytes_in_use =
@@ -1761,7 +1674,7 @@ impl VectorArena {
     /// （`vectors`・`ids`・`visibilities`・`tenant_ids` は要素数ではなく
     /// `Vec::capacity()` を使う。`len()` ベースだと amortized 成長で確保済みの
     /// 未使用 capacity 分を見逃し、総量上限の判定が実際の確保量を過小評価する
-    /// ため（codex-review P1 対応・PR #191）。`tenant_ids: Vec<String>` は
+    /// ため。`tenant_ids: Vec<String>` は
     /// 各要素 `String` の内部確保分（`capacity()`）に加え、`Vec<String>` 自体の
     /// backing allocation（`String` 構造体 1 個分のサイズ × capacity）も計上する。
     /// 構造体自体のスタックサイズ・アロケータのオーバーヘッド（malloc ヘッダ等）は
@@ -2073,8 +1986,7 @@ mod tests {
         assert_eq!(metadata, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
-    // `SqlArenaCaptureBuilder::push` の `external_bytes_in_use`（Issue #379
-    // codex-review P1 対応）: 採取用アリーナ自身は `max_bytes` 未満でも、呼び出し元
+    // `SqlArenaCaptureBuilder::push` の `external_bytes_in_use`: 採取用アリーナ自身は `max_bytes` 未満でも、呼び出し元
     // （クエリ応答用アリーナ）が既に確保済みの見積もりバイト量と合算した総量が
     // `max_bytes` を超えれば採取を断念する（単一のピークメモリ予算。型・`push` の
     // ドキュメント参照）。応答用アリーナと採取用アリーナがそれぞれ独立に `max_bytes`
@@ -2166,11 +2078,10 @@ mod tests {
         ));
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P1 対応）。`vectors`（f32 埋め込みバッファ）の
-    // バイト量だけでは上限に収まっていても、`ids`・`tenant_ids`・`visibilities` の
-    // 見積もりバイト量を合算すると上限を超える場合に拒否すること
-    // （codex 指摘: 一部バッファのみを上限検証の対象にすると、他バッファの確保が
-    // 検証をすり抜けて OOM abort を招き得るため）。
+    // 対象ビヘイビア: TABLE-8。`vectors`（f32 埋め込みバッファ）のバイト量だけでは
+    // 上限に収まっていても、`ids`・`tenant_ids`・`visibilities` の見積もりバイト量を
+    // 合算すると上限を超える場合に拒否すること
+    // （一部バッファのみを検証対象にすると、他バッファの確保が検証をすり抜けて OOM abort を招き得るため）。
     #[test]
     fn capacity_check_rejects_when_aux_buffers_push_total_over_limit() {
         let row_count = 10usize;
@@ -2192,11 +2103,10 @@ mod tests {
     }
 
     // 対象ビヘイビア: security.md「不安全な設計｜無制限リソース確保（DoS）」
-    // （codex-review P1 対応・PR #191）。`approx_heap_bytes` は `Vec::len()` ではなく
-    // `Vec::capacity()` ベースで課金しなければならない。amortized 成長で確保済みの
-    // 未使用 capacity（`len() < capacity()`）を意図的に作り、len ベースの旧計算より
-    // 大きい値が返ることを確認する（旧実装は未使用 capacity を無視し、実確保量を
-    // 過小評価していた＝本テストは退行防止）。
+    // `approx_heap_bytes` は `Vec::len()` ではなく `Vec::capacity()` ベースで課金しなければ
+    // ならない。amortized 成長で確保済みの未使用 capacity（`len() < capacity()`）を意図的に作り、
+    // len ベースの計算より大きい値が返ることを確認する（未使用 capacity を無視すると実確保量を
+    // 過小評価する）。
     #[test]
     fn approx_heap_bytes_charges_unused_vec_capacity_not_just_len() {
         let mut vectors = Vec::with_capacity(64);
@@ -2220,7 +2130,7 @@ mod tests {
             null_slots: Vec::new(),
         };
 
-        // len ベースだった旧実装が返していたはずの値（要素数のみ）。
+        // len ベースで計算した場合の値（要素数のみ）。
         let len_based = arena.vectors.len() * std::mem::size_of::<f32>()
             + arena.ids.len() * std::mem::size_of::<u64>()
             + arena.visibilities.len() * std::mem::size_of::<Visibility>()
@@ -2237,7 +2147,7 @@ mod tests {
         assert!(actual >= arena.tenant_ids.capacity() * std::mem::size_of::<String>());
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P1 対応）。`check_capacity` の上限検証を素通りする
+    // 対象ビヘイビア: TABLE-8。`check_capacity` の上限検証を素通りする
     // ほど巨大な予約要求（`isize::MAX` バイト超）に対して、`try_reserve_exact` が
     // `Vec::with_capacity`/`Vec::push` のように abort せず `Err(ArenaError::AllocationFailed)`
     // を返すことを検証する。`isize::MAX` 超のレイアウトは Rust のアロケーション API 契約上
@@ -2268,7 +2178,7 @@ mod tests {
         use crate::storage::{RowInput, Visibility};
         // `table.len()`（本テスト専用の検証用途）にのみ必要なトレイト。`build_filtered`
         // はもうテーブル全行数を使わないため、モジュール先頭の `use` からは外した
-        // （codex 指摘・Issue #137 対応。上記 `check_capacity` のドキュメント参照）。
+        // （上記 `check_capacity` のドキュメント参照）。
         use redb::ReadableTableMetadata;
 
         let path = unique_db_path("toctou");
@@ -2328,7 +2238,7 @@ mod tests {
         drop(read_txn);
     }
 
-    // 対象ビヘイビア: SQL-2（Issue #56 レビュー指摘対応・codex P1）。
+    // 対象ビヘイビア: SQL-2（Issue #56）。
     // `core.rs::EngineCore::execute_sql` は `catalog::get_table_schema_in_txn` で
     // スキーマを取得した `read_txn` を、そのまま `VectorArena::build_filtered_with_rows_in_txn`
     // へ渡す契約になった。本テストは、その契約どおり同一 `read_txn` を渡す限り、
@@ -2381,7 +2291,7 @@ mod tests {
         assert_eq!(bound_schema.columns.len(), 2);
 
         // `read_txn` 確立後に列追加 DDL がコミットされ、さらに新スキーマ前提の行が
-        // 挿入される（レビュー指摘が懸念した並行 DDL の再現）。
+        // 挿入される（並行 DDL の再現）。
         storage
             .alter_table_add_column("docs", ColumnDef::new("tag", ColumnType::Text, true))
             .expect("alter table add column");
@@ -2645,7 +2555,7 @@ mod tests {
         ));
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P1 対応）。複数テーブルが共存する状態で、
+    // 対象ビヘイビア: TABLE-8。複数テーブルが共存する状態で、
     // 対象テーブル以外に書き込まれた行（次元が一致する行を含む）が混入しないこと、
     // かつ対象テーブルの行はすべて取得できることを検証する。行はテーブルごとに
     // 分離された動的 redb テーブル（`user_rows/{table_name}`）へ永続化されるため、
@@ -2714,7 +2624,7 @@ mod tests {
         assert_eq!(arena_b.vector(1), Some([8.0, 8.0, 8.0, 8.0].as_slice()));
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P2 対応・Issue #137）。`build_filtered` の
+    // 対象ビヘイビア: TABLE-8。`build_filtered` の
     // `predicate` が `false` を返す行は、そもそもアリーナへ格納されない（`ids`・
     // `vectors`・`tenant_ids`・`visibilities` のいずれにも現れない）ことを検証する。
     // `build`（`predicate` 常に `true`）と同じデータセットに対して行うことで、
@@ -2818,13 +2728,11 @@ mod tests {
         write_txn.commit().expect("commit mismatched-dim row");
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P0 対応・Issue #137）。`predicate` が `false` を
-    // 返す（＝不可視な）行は、embedding の次元不一致検証を一切行わずスキップされる
-    // こと（＝データ破損があっても `Err` にならず、そもそも走査結果から除外される
-    // だけであること）を検証する。以前は不可視行でも次元不一致検出が先に走り、
-    // 他テナントの破損状態だけで対象テナントの検索全体が失敗していた（他テナントの
-    // 状態による可用性干渉。`build_filtered_still_detects_dimension_mismatch_in_rows_excluded_by_the_predicate`
-    // という逆方向の契約を検証していた旧テストを、この新契約へ反転更新したもの）。
+    // 対象ビヘイビア: TABLE-8。`predicate` が `false` を返す（＝不可視な）行は、
+    // embedding の次元不一致検証を一切行わずスキップされること（＝データ破損があっても
+    // `Err` にならず、走査結果から除外されるだけであること）を検証する。不可視行の
+    // 次元不一致検出が先に走ると、他テナントの破損状態だけで対象テナントの検索全体が
+    // 失敗する（他テナントの状態による可用性干渉）。
     #[test]
     fn build_filtered_skips_dimension_mismatched_rows_excluded_by_the_predicate_instead_of_failing()
     {
@@ -3006,7 +2914,7 @@ mod tests {
         assert_eq!(seen_empty, 2);
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P0 対応・Issue #137）。他テナント（不可視）の破損行
+    // 対象ビヘイビア: TABLE-8。他テナント（不可視）の破損行
     // （次元不一致）が存在していても、対象テナントの可視行が正常であれば検索
     // （`build_filtered`）が成功し、可視行だけを返すことを検証する。他テナントの
     // データ破損状態が対象テナントの検索可用性へ干渉しないことの直接的な確認。
@@ -3043,7 +2951,7 @@ mod tests {
         assert_eq!(arena.tenant_id(0), Some("tenant-a"));
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P0 対応・Issue #137）。行バイト列のヘッダ部
+    // 対象ビヘイビア: TABLE-8。行バイト列のヘッダ部
     // （バージョン・`tenant_len`・`tenant_id`・`visibility`）自体が破損していて
     // 可視性を判定できない場合は、`predicate` が全行を不可視と判定するとしても
     // `Err` を維持すること（fail-closed）。ヘッダが読めない時点では「不可視だから
@@ -3084,16 +2992,14 @@ mod tests {
         );
     }
 
-    // 対象ビヘイビア: TABLE-12（PR #563 codex-review P0 対応）。物理キー側
-    // `tenant_id` とヘッダ側 `tenant_id` が意図的にずれた行（内部バグ・raw redb
-    // 書き込みによる異常を想定）は、ヘッダ側が `Public` で可視と判定されても
-    // アリーナへ格納せず fail-closed に拒否すること。この検査を欠いたまま
-    // アリーナへ格納すると、`arena.tenant_id(slot)`（ヘッダ側の値）をキーに行を
-    // 再取得する `sql::exec::decode_deferred_scalars_from_redb` の遅延投影経路が、
-    // 元の走査対象とは異なる物理行（ここでは本物の `(tenant-b, 1)`）を re-fetch
-    // してしまい、無関係な別テナントの `Private` 本文が漏えいする恐れがあった
-    // （`sql/aggregate.rs::key_tenant_header_tenant_mismatch_is_rejected_fail_closed`
-    // と同じ観点の検査を `arena.rs` の走査ループへも追加する回帰）。
+    // 対象ビヘイビア: TABLE-12。物理キー側 `tenant_id` とヘッダ側 `tenant_id` が意図的に
+    // ずれた行（内部バグ・raw redb 書き込みによる異常を想定）は、ヘッダ側が `Public` で
+    // 可視と判定されてもアリーナへ格納せず fail-closed に拒否すること。格納すると、
+    // `arena.tenant_id(slot)`（ヘッダ側の値）をキーに行を再取得する
+    // `sql::exec::decode_deferred_scalars_from_redb` の遅延投影経路が、元の走査対象とは異なる
+    // 物理行（ここでは本物の `(tenant-b, 1)`）を re-fetch し、無関係な別テナントの
+    // `Private` 本文が漏えいする恐れがある
+    // （`sql/aggregate.rs::key_tenant_header_tenant_mismatch_is_rejected_fail_closed` と同じ観点）。
     #[test]
     fn build_filtered_rejects_row_whose_key_tenant_and_header_tenant_mismatch() {
         let path = unique_db_path("key-header-tenant-mismatch");
@@ -3138,7 +3044,7 @@ mod tests {
         );
     }
 
-    // 対象ビヘイビア: TABLE-8（codex 指摘対応・Issue #137）。他テナントの不可視行が
+    // 対象ビヘイビア: TABLE-8。他テナントの不可視行が
     // 大量にあっても、対象テナントの可視行数が上限内であれば検索
     // （`VectorArena::build_filtered`）が `CapacityExceeded` にならないことを検証する。
     // 本番の上限定数（`MAX_ARENA_ROWS` = 1,000,000・`MAX_ARENA_TOTAL_BYTES` = 1 GiB）で
@@ -3258,7 +3164,7 @@ mod tests {
     // の (2-b) は `SearchProvider::search`（アリーナ構築が完了した後の検索段）だけを
     // 失敗させており、`VectorArena::build_filtered_with_rows_in_txn` 自体（索引の
     // 再構築処理そのもの）が途中失敗するケースは公開 API 経由では注入できない
-    // （codex-review P1 指摘。同ファイル冒頭コメント参照）。本テストはその欠落を、
+    // （同ファイル冒頭コメント参照）。本テストはその欠落を、
     // 既に境界値検証用に確立済みの `build_filtered_with_limits`（本 `#[cfg(test)]`
     // モジュール内から小さい `max_rows` を渡す手法。上のテスト参照）を使って埋める:
     // 「可視行数が上限を超える」という、実データのみで到達可能な条件で再構築処理を
@@ -3336,7 +3242,7 @@ mod tests {
         }
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P1 対応・Issue #137）。`GrowableArenaBuffers` の
+    // 対象ビヘイビア: TABLE-8。`GrowableArenaBuffers` の
     // amortized 成長（capacity を倍々に増やす）が、実際に確保する capacity ベースの
     // 総バイト量を `max_bytes` の範囲内に収め続けることを検証する
     // （`Vec::try_reserve` を素朴に使うと要求量より多く確保しうるため、この検証なしでは
@@ -3466,11 +3372,10 @@ mod tests {
         assert_eq!(arena_after.len(), 2);
     }
 
-    // 対象ビヘイビア: TABLE-8（codex P1 対応）。旧 `Storage::put`/`Storage::scan` 系の
-    // 平坦な行ストア（`storage.rs::ROWS_TABLE`）へ書き込まれた行は、テーブルスコープ行
-    // API（`insert_row_into_table` 等）が使う `user_rows/{table_name}` とは別の redb
-    // テーブルであるため、対象テーブルのアリーナには一切混入しないことを検証する
-    // （以前の実装は「行への永続的なテーブル識別子」が無く、この分離を保証できなかった）。
+    // 対象ビヘイビア: TABLE-8。`Storage::put`/`Storage::scan` 系の平坦な行ストア
+    // （`storage.rs::ROWS_TABLE`）へ書き込まれた行は、テーブルスコープ行 API
+    // （`insert_row_into_table` 等）が使う `user_rows/{table_name}` とは別の redb
+    // テーブルであるため、対象テーブルのアリーナには一切混入しないことを検証する。
     #[test]
     fn build_does_not_mix_in_rows_from_the_flat_legacy_row_store() {
         use crate::storage::RowInput as FlatRowInput;
@@ -3515,33 +3420,22 @@ mod tests {
         assert_eq!(arena.vector(0), Some([5.0, 6.0, 7.0, 8.0].as_slice()));
     }
 
-    // 以下、旧 `tests/arena_perf.rs`（統合テスト）からの移設分。「コールドスタート時に
-    // 一度だけアリーナを構築し、以降の検索はアリーナ上のスライスを参照する経路」が
-    // 「クエリの都度 `Storage::scan_table_page` でページングしながら読み直してデコードする
-    // 経路」より十分速いことを CI で検出可能にする（`tests/incremental_write_perf.rs`
-    // （TASK-143）と同一の計測方針: ウォームアップ 1 回を除外・複数ラウンドの中央値比較・
-    // 判定閾値は本テスト固有の計測パラメータで spec の実測比そのものは転記しない）。
+    // 「コールドスタート時に一度だけアリーナを構築し、以降の検索はアリーナ上のスライスを
+    // 参照する経路」が「クエリの都度 `Storage::scan_table_page` でページングして読み直し・
+    // デコードする経路」より十分速いことを CI で検出する（`tests/incremental_write_perf.rs`
+    // （TASK-143）と同一の計測方針: ウォームアップ 1 回を除外・複数ラウンドの中央値比較。
+    // 判定閾値は本テスト固有で、spec の実測比は転記しない）。
     //
-    // 規模の選定: `Storage::scan_table_page` は 1 ページあたり総バイト量
-    // `MAX_SCAN_PAGE_BYTES`（16MiB）超で次ページへ打ち切る（`storage.rs` 参照）。
-    // 本テストの行数・次元は、その上限に対して十分な余裕を残し、かつ debug ビルドでも
-    // CI 実行時間が長くなりすぎないよう小さく抑えている
-    // （ROWS × DIM × 4 バイト ≈ 2.6 MiB で 1 ページに収まる）。
+    // 規模: `scan_table_page` は 1 ページ総バイト量 `MAX_SCAN_PAGE_BYTES`（16MiB）超で
+    // 打ち切る（`storage.rs`）。行数・次元はその上限に十分な余裕を残し、debug ビルドでも
+    // CI 時間が伸びない大きさに抑える（ROWS × DIM × 4 バイト ≈ 2.6 MiB で 1 ページに収まる）。
     //
-    // 計測対象の設計（Issue #171・フレーキー解消）: 両経路の消費者を「全行のベクトル
-    // スライスへアクセスし軽量なチェックサムを積算するだけ」に絞り、内積等の
-    // スコアリングは計測から外す。スコアリングコストは両経路に等しく乗る共通項であり、
-    // それが全体時間に占める割合（=比率を 1 に近づける希釈度合い）は CPU 特性・
-    // ビルド最適化・I/O 特性によって環境ごとに変わるため、ラウンド数や中央値では
-    // 解消できない環境依存の下限を生む。TABLE-8 が検証したい性質は「一度デコードした
-    // 連続バッファの提供によりクエリごとの再読込・再デコードを不要にする」ことに
-    // 限られ、スコアリングは検索カーネル（`kernel.rs` / `parallel_search.rs`）の管轄で
-    // アリーナの性質ではないため、計測対象から除外して問題ない。
-    //
-    // あわせて、両経路が「同一量のデータを処理している」ことを処理量カウンタ
-    // （走査行数・チェックサム一致）で決定的に検証する。実時間比較だけでは
-    // コンパイラ最適化による消去や比較条件のずれを見逃しうるため、これらは
-    // 負荷に依存しない不変条件として毎ラウンド確認する。
+    // 計測対象: 両経路の消費者は「全行のベクトルスライスへアクセスし軽量なチェックサムを
+    // 積算するだけ」にし、スコアリングは計測から外す。スコアリングは両経路に等しく乗る共通項で、
+    // 比率を 1 に近づける希釈度合いが環境ごとに変わるため。TABLE-8 が検証するのは「一度デコードした
+    // 連続バッファの提供で再読込・再デコードを不要にする」ことだけで、スコアリングは検索カーネル
+    // （`kernel.rs` / `parallel_search.rs`）の管轄。あわせて走査行数・チェックサム一致で、
+    // 両経路が同一量のデータを処理していることを毎ラウンド決定的に検証する。
     mod perf {
         use super::*;
         use std::time::Instant;
@@ -3560,14 +3454,10 @@ mod tests {
         const QUERY_COUNT: usize = 40;
 
         /// ノイズ対策として、複数ラウンド計測しラウンドごとの比率（`t_arena / t_rescan`）の
-        /// 中央値を判定に使う回数（codex-review P2 指摘対応・PR #158: 旧版は両経路
-        /// それぞれ独立に最小値（best-of-N）を取ってから比率を計算していたが、これは
-        /// 「アリーナ経路がたまたま速かったラウンド」と「都度読み直し経路がたまたま
-        /// 遅かったラウンド」が別ラウンドでも組み合わさってしまい、実際には一度も
-        /// 両立していない好条件同士を比較することで、持続的な性能回帰を過小評価しうる。
-        /// 同一ラウンド内でペアの比率を取ってから中央値を選ぶことで、ランナーノイズへの
-        /// 頑健性（少数ラウンドの外れ値には引きずられない）を保ちつつ、大半のラウンドで
-        /// 一貫して悪化する回帰は検出できるようにする）。
+        /// 中央値を判定に使う回数。両経路の最小値を別ラウンドから取って比べると、実際には
+        /// 一度も両立していない好条件同士の比較になり、持続的な性能回帰を過小評価しうる。
+        /// 同一ラウンド内のペアで比率を取ってから中央値を選ぶことで、少数ラウンドの外れ値に
+        /// 引きずられず、大半のラウンドで一貫して悪化する回帰は検出できる。
         const MEASUREMENT_ROUNDS: usize = 7;
 
         /// 判定閾値の分母（アリーナ経路は都度読み直し経路の `1 / RATIO_THRESHOLD_DENOM`
@@ -3734,8 +3624,7 @@ mod tests {
                 );
 
                 // 比率は同一ラウンド内のペアで計算する（`MEASUREMENT_ROUNDS`
-                // ドキュメンテーションコメント参照。異なるラウンドの最小値同士を
-                // 比較しない）。
+                // ドキュメンテーションコメント参照）。
                 round_ratios.push(
                     t_arena_round.as_secs_f64() / t_rescan_round.as_secs_f64().max(f64::EPSILON),
                 );
