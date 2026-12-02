@@ -2522,3 +2522,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+**Issue #3854（docs(design): DDL 済みの Tx の DO・ルーチン呼び出しの拒否を意図的な拒否として記録し注記を付け替える。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3854 の実装記録」）**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。docs・テストの注記・コメントだけの変更。
+
+- 決定: DDL を積んだ Tx の `DO` と最上位のルーチン呼び出しは `0A000` で拒否する（意図的な拒否。fail-closed）。最上位の `CALL` 文は解析経路が無く、本節の判定経路ではない（コード読みで確認。実測は未実施）。
+- 注記: `intentional:` へ付け替えたテストは 4 本（engine 3・wire 1）。`DO`・ルーチンの形を含む混合のテスト 5 本（sql3720・sql3718・sql3735・sql3736・sql3549）には `intentional:` を足し、ほかの形の `tracked:` は残した。
+- 付け替え: `sql80_txn_table_ddl.rs` の WHERE のルーチン呼び出しの注記を #3857、予約語の注記を #3729 へ。
+- 対象外: CTAS の 4 本は #3856、`ON CONFLICT` は #3853、WHERE のルーチン呼び出しの受理は #3857、カーソルの `FETCH` は #3533、`DO` の中の DDL は別の決定。
