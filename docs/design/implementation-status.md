@@ -2493,3 +2493,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3772（test(engine): DDL 済みの Tx のトリガ本体・参照アクションが読むカタログを棚卸しして固定し、残る拒否の注記を仕分ける。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3772 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・src の変更なし。棚卸しの結果、トリガ本体が読む列・表・ビュー・SEQUENCE・ENUM 型・関数は、起点 4 種 × 本体 9 形 × `dropped` の有無で比較対象の世界と一致（食い違いなし）。生きているビュー等の拒否は #3769・#3779・#3693 を受け皿に固定した。
 
 - テスト: `sql3772_body_catalog_reads.rs`・`sql3772_tenants_rewind_cancel.rs`・`sql3772_common.rs`（新設。越境・巻き戻し・中断を含む）。`sql80_txn_table_ddl.rs` のトリガ系テストを受理側と拒否側に分け、`tracked: #3533` を `tracked: #3692`・`intentional:`・注記なしへ仕分け（`sql3737_fk_ddl_misc`・`sql3737_boundary_texts`・`sql3719` の注記も付け替え）。
+
+**Issue #3774（feat(engine): DDL 済みの Tx で dropped の後の COPY ... TO STDOUT を受理する（簡易クエリ）。親 #3694。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3774 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_copy` から `dropped` を撤去し（入口・方向の引数と `is_copy_from_stdin_form`・実行後の多重防御も撤去）、簡易クエリの `COPY TO` を write txn の重ね見で受理する。拡張クエリの `dropped` は `arm_copy_target` の `check_extended_copy_after_drop` で従来どおり固定文言の `0A000`。`removed`・SCHEMA の DDL・guarded の後も不変。
+
+- テスト: `sql3774_txn_dropped_copy_to.rs`（engine・wire-server。新設）。`sql3550_txn_explain_copy.rs`・`sql3773_txn_dropped_copy_from.rs` の `tracked: #3774` を受理側へ更新。

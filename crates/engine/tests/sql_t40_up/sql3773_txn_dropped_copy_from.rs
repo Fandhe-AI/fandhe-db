@@ -3,11 +3,11 @@
 //!
 //! 同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）をオラクルとし、各文の件数・SQLSTATE・Tx の状態・
 //! 終端後の確定済みの状態の一致を確かめる（`sql3737_common::run_script_ddl` が `COPY` を流せる）。あわせて絶対値も固定する。
-//! `COPY ... TO`（#3774）・拡張クエリの `COPY`（親 #3694）・`removed`・SCHEMA の DDL の後は拒否のままで、本ファイルの
+//! `COPY ... TO`（Issue #3774 で受理）・拡張クエリの `COPY`（親 #3694）・`removed`・SCHEMA の DDL の後は拒否のままで、本ファイルの
 //! 末尾で拒否を固定する。設計記録: `docs/design/explicit-transaction.md`「#3773 の実装記録」。
 
 use crate::sql3737_common::{copy_in, probe_auto, run_script_ddl, with_world, Ddl, Run, PROBE_SET};
-use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx, tx_ok, SETUP};
+use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx_ok, SETUP};
 use engine::sql::transaction::TransactionStatus;
 
 const RECINS: &str = "CREATE FUNCTION recins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, NULL, NEW.v); RETURN NEW; END $$";
@@ -437,32 +437,22 @@ fn uncommitted_rows_are_invisible_and_tenants_are_isolated() {
 const REJECT: &str =
     "0A000: not supported inside an explicit transaction: this statement is not supported after DDL inside a transaction block yet";
 
-/// `dropped` × `COPY ... TO`（未修飾・`public.` 修飾・SCHEMA 修飾・問い合わせ形）は従来どおり固定文言の `0A000`。
-// tracked: #3774
+/// `dropped` × `COPY ... TO`（未修飾・`public.` 修飾・SCHEMA 修飾・問い合わせ形）は Issue #3774 で受理する
+/// （詳細と比較対象との一致は `sql3774_txn_dropped_copy_to.rs`）。ここでは入口が拒否しないことだけを固定する。
 #[test]
-fn copy_to_after_drop_is_still_rejected() {
-    for form in [
-        "COPY dw TO STDOUT",
-        "COPY public.dw TO STDOUT",
-        "COPY s.t TO STDOUT",
-        "COPY s.t (id) TO STDOUT",
-        "COPY (SELECT k FROM dw) TO STDOUT",
+fn copy_to_after_drop_is_accepted() {
+    for (form, want) in [
+        ("COPY dw TO STDOUT", "COPY 0 "),
+        ("COPY public.dw TO STDOUT", "COPY 0 "),
+        ("COPY s.t TO STDOUT", "COPY 3 "),
+        ("COPY s.t (id) TO STDOUT", "COPY 3 "),
+        ("COPY (SELECT k FROM dw) TO STDOUT", "COPY 0 "),
     ] {
         with_world("copyto", Ddl::Never, &DROP_PREP, |core, session, txn| {
             tx_ok(core, "alice", session, txn, "DROP TABLE dx");
-            let r = tx(core, "alice", session, txn, "SELECT 1");
-            assert!(r.is_ok());
-            let plan = core.begin_copy_in_txn(
-                &crate::sql3737_txn_update_delete_triggers::ctx("alice"),
-                session,
-                txn,
-                form,
-            );
-            let e = plan
-                .err()
-                .unwrap_or_else(|| panic!("{form}: must be rejected"));
-            assert_eq!(format!("{}: {e}", e.wire_code()), REJECT, "{form}");
-            assert_eq!(txn.status(), TransactionStatus::Failed, "{form}");
+            let shown = copy_in(core, "alice", session, txn, form);
+            assert!(shown.starts_with(want), "{form}: {shown}");
+            assert_eq!(txn.status(), TransactionStatus::InTransaction, "{form}");
         });
     }
 }

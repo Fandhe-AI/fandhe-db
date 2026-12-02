@@ -20446,15 +20446,10 @@ impl EngineCore {
                 // SQL-80・Issue #3550（受け皿は #3533）: DDL を積んだ Tx の `COPY` は、許可リストと同じ条件
                 // （`txn_ddl::check_post_ddl_copy`）を満たす簡易クエリの形だけ受理する。権限・ポリシー等の DDL や
                 // SCHEMA の DDL・`removed` の DROP の後は `0A000`（Tx は失敗状態。名前・存在を含めない）。
-                // `dropped` の DROP の後は Issue #3773 で `COPY FROM` に限り受理する（`COPY TO` は #3774 まで `0A000`）。
-                // 方向は字句列から肯定的に確定できたときだけ FROM と見なす（否定形は修飾名で fail-open になる）。
+                // `dropped` の DROP の後は Issue #3773（`COPY FROM`）・#3774（`COPY TO`）で受理する。
                 // 拡張クエリの Execute 経由は、入口の `arm_copy_target` が版の照合を済ませてからここへ来る（Issue #3723）。
-                // 拡張クエリの `dropped` はそこで先に拒否され、ここへ来ない（arm から begin の間に DDL は入らない）。
-                let from_stdin = crate::sql::allowlist::is_copy_from_stdin_form(sql);
-                if let Err(e) = txn_ddl::check_post_ddl_copy(
-                    txn,
-                    txn_ddl::PostDdlCopyEntry::Begin { from_stdin },
-                ) {
+                // 拡張クエリの `dropped` は入口の `arm_copy_target`（`check_extended_copy_after_drop`）が先に拒否する（arm から begin の間に DDL は入らない）。
+                if let Err(e) = txn_ddl::check_post_ddl_copy(txn) {
                     txn.fail();
                     return Err(e);
                 }
@@ -20477,13 +20472,6 @@ impl EngineCore {
                 let result = self.begin_copy_active(ctx, session, txn, sql, pin);
                 if let Err(e) = &result {
                     txn.fail_for(e);
-                }
-                // 多重防御（Issue #3773）: 字句判定の誤りで `COPY TO` が通っても、`dropped` の Tx では結果を返さない。
-                if result.is_ok() && !from_stdin && txn.ddl_dropped() {
-                    txn.fail();
-                    return Err(crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-                        "this statement is not supported after DDL inside a transaction block yet",
-                    ));
                 }
                 result
             }
@@ -20641,6 +20629,13 @@ impl EngineCore {
                         &crate::catalog::ViewWriteSnapshot::over(w),
                         self.ledger_mode,
                     )
+                }
+                // DDL を積んだ Tx は常に writer を持つ（`read_source` の不変条件）。到達しないが、確定済みカタログを
+                // 読むと DROP 済みの表が見える fail-open になるため、`COPY FROM` 側と対称に fail-closed にする（Issue #3774）。
+                crate::sql::transaction::TxnReadSource::Committed if txn.has_ddl() => {
+                    Err(crate::sql::allowlist::SqlSurfaceError::Internal {
+                        detail: "internal error".to_string(),
+                    })
                 }
                 crate::sql::transaction::TxnReadSource::Committed => {
                     crate::sql::allowlist::validate_copy_tokens(

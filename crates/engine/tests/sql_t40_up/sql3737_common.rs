@@ -127,7 +127,7 @@ pub(crate) const PROBE_SET: [&str; 3] = [
     "SELECT id FROM s.chi ORDER BY id",
 ];
 
-/// 簡易クエリの `COPY ... FROM STDIN` を開始→投入→確定まで流し、簡約表示（`COPY <n>`・`<SQLSTATE>: <文言>`）を返す
+/// 簡易クエリの `COPY ... FROM STDIN` を開始→投入→確定まで（`COPY ... TO STDOUT` は開始で実体化された結果の簡約表示まで）流し、簡約表示（`COPY <n>`・`<SQLSTATE>: <文言>`）を返す
 /// （Issue #3773）。`stmt_and_data` は 1 行目が文、2 行目以降が `CopyData` の本文。wire と同じく、失敗した COPY は
 /// Tx を `Failed` にする（`txn.fail()`。`Active` 以外では何もしない）。
 pub(crate) fn copy_in<'a>(
@@ -141,18 +141,25 @@ pub(crate) fn copy_in<'a>(
         .split_once('\n')
         .unwrap_or((stmt_and_data, ""));
     let policy = ctx(tenant);
-    let r = (|| -> Result<u64, SqlSurfaceError> {
+    let r = (|| -> Result<String, SqlSurfaceError> {
         let plan = core.begin_copy_in_txn(&policy, session, txn, stmt)?;
-        let engine::core::CopyPlan::From(mut cs) = plan else {
-            panic!("expected COPY FROM STDIN plan: {stmt}");
-        };
-        cs.feed(data.as_bytes())?;
-        let batch = cs.finish()?;
-        core.commit_copy_in_txn_in_session(&policy, session, txn, batch)
-            .map(|o| o.rows_affected)
+        match plan {
+            engine::core::CopyPlan::From(mut cs) => {
+                cs.feed(data.as_bytes())?;
+                let batch = cs.finish()?;
+                core.commit_copy_in_txn_in_session(&policy, session, txn, batch)
+                    .map(|o| format!("COPY {}", o.rows_affected))
+            }
+            // `COPY ... TO STDOUT`（Issue #3774）。件数・形式・オプションと、走査順の行を簡約表示にする。
+            engine::core::CopyPlan::To(format, result, options) => Ok(format!(
+                "COPY {} {format:?} {options:?} [{}]",
+                result.rows.len(),
+                rows_text(&result)
+            )),
+        }
     })();
     match r {
-        Ok(n) => format!("COPY {n}"),
+        Ok(shown) => shown,
         Err(e) => {
             txn.fail();
             format!("{}: {e}", e.wire_code())

@@ -627,7 +627,7 @@ fn explain_is_accepted_after_drop() {
     )
     .expect("seed index");
     for drop_sql in ["DROP INDEX t_idx", "DROP TABLE u"] {
-        for follow in &DROPPED_FOLLOWS[..3] {
+        for follow in &DROPPED_FOLLOWS {
             let mut txn = core.new_session_transaction();
             begin(&core, &mut session, &mut txn);
             tx_ok(&core, &mut session, &mut txn, drop_sql);
@@ -643,10 +643,9 @@ fn explain_is_accepted_after_drop() {
     }
 }
 
-/// 統合（#3549 × #3550）: `dropped` の Tx では `COPY ... TO` は `0A000` で Tx は `Failed`（受け皿は #3774）。
-// tracked: #3774
+/// 統合（#3549 × #3550）: `dropped` の Tx では `COPY ... TO`（簡易クエリ）を受理し、Tx は `InTransaction` のまま（Issue #3774）。
 #[test]
-fn copy_to_is_rejected_after_drop() {
+fn copy_to_is_accepted_after_drop() {
     let (core, _guard) = new_core("sql3550-copy-to-after-drop");
     let mut session = ddl_session();
     for ddl in [CREATE_T, "CREATE TABLE u (id BIGINT PRIMARY KEY)"] {
@@ -664,8 +663,8 @@ fn copy_to_is_rejected_after_drop() {
         begin(&core, &mut session, &mut txn);
         tx_ok(&core, &mut session, &mut txn, drop_sql);
         let code = follow_code(&core, &mut session, &mut txn, "COPY t TO STDOUT");
-        assert_eq!(code, "0A000", "{drop_sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed, "{drop_sql}");
+        assert_eq!(code, "ok", "{drop_sql}");
+        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{drop_sql}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }
@@ -697,9 +696,7 @@ fn copy_from_is_accepted_after_drop() {
 }
 
 /// 表そのものを `DROP TABLE` した Tx では、その表への `EXPLAIN` は解析段で `42P01`（重ね見が消えた表を「無い」とする。
-/// PG と同じで、他テナントの存在情報は含まない）、`COPY FROM` も宛先解決で `42P01`（Issue #3773）、`COPY TO` は入口の許可判定で
-/// `0A000`（受け皿は #3774）。消えた表は読まれない。
-// tracked: #3774
+/// PG と同じで、他テナントの存在情報は含まない）、`COPY FROM`（Issue #3773）・`COPY TO`（Issue #3774）も宛先解決で `42P01`。消えた表は読まれない。
 #[test]
 fn explain_and_copy_on_the_dropped_table_itself_never_read_it() {
     let (core, _guard) = new_core("sql3550-after-drop-self");
@@ -711,21 +708,15 @@ fn explain_and_copy_on_the_dropped_table_itself_never_read_it() {
         begin(&core, &mut session, &mut txn);
         tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
         let code = follow_code(&core, &mut session, &mut txn, follow);
-        // `COPY TO` は入口の許可判定が先に `0A000`、`EXPLAIN`・`COPY FROM` は解決段が `42P01`。どちらも消えた表は読まない。
-        let expect = if follow.starts_with("COPY") && follow.contains("TO STDOUT") {
-            "0A000"
-        } else {
-            "42P01"
-        };
-        assert_eq!(code, expect, "{follow}");
+        // `EXPLAIN`・`COPY FROM`・`COPY TO` はいずれも解決段が `42P01`。消えた表は読まない。
+        assert_eq!(code, "42P01", "{follow}");
         assert_eq!(txn.status(), TransactionStatus::Failed, "{follow}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     }
 }
 
 /// DROP の前に切った savepoint へ `ROLLBACK TO` すると `dropped` が戻り、`EXPLAIN`・`COPY` がまた受理される。
-/// DROP の後に切った savepoint へ戻っても `dropped` のままで、`EXPLAIN`・`COPY FROM` は受理・`COPY TO` は `0A000`（#3774）。
-// tracked: #3774
+/// DROP の後に切った savepoint へ戻っても `dropped` のままで、`EXPLAIN`・`COPY FROM`・`COPY TO` を受理する（#3773・#3774）。
 #[test]
 fn rollback_to_before_drop_restores_explain_and_copy() {
     let (core, _guard) = new_core("sql3550-drop-savepoint");
@@ -757,8 +748,9 @@ fn rollback_to_before_drop_restores_explain_and_copy() {
     );
     assert_eq!(
         follow_code(&core, &mut session, &mut txn, "COPY t TO STDOUT"),
-        "0A000"
+        "ok"
     );
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO after_drop");
     assert_eq!(
         follow_code(&core, &mut session, &mut txn, "COPY t FROM STDIN"),
