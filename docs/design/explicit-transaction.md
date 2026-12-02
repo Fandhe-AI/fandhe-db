@@ -3620,3 +3620,27 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
+
+## #3852 の確認記録（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出し。SQL-80 のポインタ。親 #3729）
+
+production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **問い**: 親 #3729 の判断（UPDATE・DELETE の WHERE のルーチン呼び出しは、#3695 の `INSERT ... SELECT` と同じ手順が使えると確かめてから実装する。実装は #3857）の前提を確かめる。
+- **結論は (c)「DDL に依らない拒否」**: Issue が置いた前提（autocommit が WHERE で関数を呼べる）が成り立たない。autocommit でも `WHERE f(n) > 0` は `0A000`（`calling a LANGUAGE sql or plpgsql function is not supported in this context`）で拒否され、本体は起動しない。DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx も同じ SQLSTATE・文言で拒否する（PL/pgSQL 関数・SQL 関数の両方、UPDATE・DELETE の両方で実測）。このため Issue の (a)（本体の読み取り源を共有 write txn へ向けられる）・(b)（確定済みの権限・ポリシーとの境界が崩れうる）のどちらにも当てはまらない。
+- **拒否する層**: 束縛器（`sql::udf_call` の束縛での `get_routine`）。`check_post_ddl_statement` は `removed`・`schema_changed` でない `ParsedSql::Update`・`ParsedSql::Delete` を通すので、DDL 後のゲートは関与しない。`plpgsql-subset.md` D5 の呼び出し位置の表（表を読む文の `WHERE` は `0A000`）と一致する。
+- **`INSERT ... SELECT` の内側**: `post_ddl_insert_select_inner_allowed` は `ConstSelect` を通し、本体の段（`const_select::run`）が autocommit と同じ文言で拒否する（#3695）。UPDATE・DELETE の WHERE はこの手順の対象外の位置で、同じ拒否に既にそろっている。
+
+| 呼び出し経路 | DDL なしの Tx の読み取り元 | DDL 済みの Tx でゲートが通すか | 本体に届くか | 備考 |
+| ---- | ---- | ---- | ---- | ---- |
+| 最上位の `SELECT f()`（`execute_const_select_routines` → `RoutineCallHost::invoke`） | 確定済みカタログ（`HostTxn::Session`） | 通す（意図的な拒否は #3854 の範囲） | 呼び出し位置としては届く | 本体の読み取り（`CorePlHost::relation_schema` の `storage.get_table_schema` 等）は確定済み |
+| `FROM f()`（`execute_function_scan` → `run_set_routine_active`） | 同上 | 同上 | 同上 | 同上 |
+| `INSERT ... SELECT` の内側 | write txn（`insert_select_writer`） | 通す | 届かない（`const_select::run` が拒否） | #3695 |
+| UPDATE・DELETE の WHERE | 該当なし | 通す | 届かない（束縛器が拒否） | 4 世界で同一の拒否。本記録 |
+| トリガ本体からの呼び出し | write txn（`HostTxn::Trigger`） | 該当なし | 派生セッションの UDF 登録が空で `42883` | #3772 の記録 |
+| `DO` | 確定済みカタログ | #3854 の範囲 | 該当なし | #3729・#3854 |
+
+- **位置を広げる場合の見通し**: 本体を実際に起動する経路は `HostTxn::Session` で確定済みカタログ（`relation_schema`・`typed_relation_schema`・`resolve_type`・関数の解決と ACL の判定元）を読む。DDL 済みの Tx の UPDATE・DELETE の WHERE へ広げるなら (b) と同じ境界の問題が出る。#3719 のトリガ本体と同じ形の write txn の読み口と、関数・表の権限・ポリシーの判定元の確認が要る。呼び出し位置の拡大は autocommit を含む `plpgsql-subset.md` D5 の設計事項である。
+- **#3857 には着手しない**: #3857 の受入基準（オラクルと同じ結果で受理する）は、呼び出し位置を autocommit も含めて広げない限り満たせない。扱いはオーナー判断で、#3729 へ選択肢 (i) #3857 を「オラクルと同じ拒否にそろえ `intentional:` へ付け替える」へ改める、(ii) #3857 を閉じ DDL に依らない拒否として記録する、(iii) 呼び出し位置の拡大を D5 の別の設計 Issue として扱う、を報告する。
+- **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・拒否後の行が変わらないこと・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
+- **PG17 との差**: PG17 は UPDATE・DELETE の WHERE で SQL・PL/pgSQL 関数を呼べる（どの世界でも受理）。本実装は D5 により `0A000` で、DDL に依らない差である。実機照合は未実測（PG17 の既定の挙動からの見込み）。
+- **対象外**: 既存の固定の注記の付け替えと #3857 の改訂・close は、オーナーの判断の後に行う。受け皿は #3729。

@@ -2522,3 +2522,9 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+## Issue #3852（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出しに #3695 の手順が使えるかの確認。SQL-80 のポインタ。親 #3729）
+
+- 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。
+- テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
+- production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。

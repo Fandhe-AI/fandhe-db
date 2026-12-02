@@ -1136,6 +1136,86 @@ fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     }
 }
 
+/// UPDATE・DELETE の WHERE にあるルーチン呼び出しの拒否が、DDL に依らず autocommit・DDL なしの Tx・同じ DDL を確定させた
+/// 世界の Tx・DDL 済みの Tx の 4 世界で同じ SQLSTATE・文言になり、本体が起動せず行も変わらないことを固定する
+/// （Issue #3852・SQL-80 のポインタ。親 #3729 の「#3695 の `INSERT ... SELECT` と同じ手順が使えるか」の確認）。
+/// 拒否する層は束縛器（`sql::udf_call` の `get_routine`）で、DDL 後のゲート（`check_post_ddl_statement`）は UPDATE・DELETE を
+/// 通す。対照として、許可された呼び出し位置（`FROM` の無い `SELECT f(1)`）は DDL なしの Tx で受理される。
+/// 設計記録は `docs/design/explicit-transaction.md` の「#3852 の確認記録」。
+#[test]
+// tracked: #3729
+fn routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl() {
+    const REJECT: &str = "0A000: feature not supported: calling a LANGUAGE sql or plpgsql function is not supported in this context";
+    let msg = |r: Result<SqlOutcome, SqlSurfaceError>| match r {
+        Ok(o) => format!("ok:{o:?}"),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    };
+    let fns = [
+        "CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$ DECLARE extra INTEGER := 1; x INTEGER; BEGIN SELECT n INTO x FROM docs WHERE n >= extra; RETURN a; END $$",
+        "CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1 $$",
+    ];
+    let ddl = "ALTER TABLE docs ADD COLUMN extra INTEGER";
+    for func in fns {
+        for sql in [
+            "UPDATE docs SET m = 2 WHERE f(n) > 0",
+            "DELETE FROM docs WHERE f(n) > 0",
+        ] {
+            let (core, _guard) = new_core("sql80-fn-where-worlds");
+            let c = ctx("alice");
+            let mut session = ddl_session();
+            for q in [
+                "CREATE TABLE docs (n INTEGER, m INTEGER)",
+                "INSERT INTO docs (n, m) VALUES (1, 1) USING OPERATION_ID 'op-w-1'",
+                func,
+            ] {
+                core.execute_sql_in_session(&c, &mut session, q)
+                    .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            }
+            // autocommit
+            let mut auto = session.clone();
+            let auto_sig = msg(core.execute_sql_in_session(&c, &mut auto, sql));
+            // DDL なしの Tx
+            let tx_sig = |ddl_in_tx: Option<&str>, core: &EngineCore| {
+                let mut s = session.clone();
+                let mut txn = core.new_session_transaction();
+                begin(core, &mut s, &mut txn);
+                if let Some(d) = ddl_in_tx {
+                    tx_ok(core, &mut s, &mut txn, d);
+                }
+                let r = msg(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql));
+                let _ = core.execute_sql_in_txn(&c, &mut s, &mut txn, "ROLLBACK");
+                let rows = read_rows(core, "alice", "SELECT n FROM docs").expect("rows");
+                (r, rows)
+            };
+            let (plain, plain_rows) = tx_sig(None, &core);
+            let (in_tx, in_tx_rows) = tx_sig(Some(ddl), &core);
+            // オラクル: 同じ DDL を autocommit で確定させた世界の Tx
+            core.execute_sql_in_session(&c, &mut ddl_session(), ddl)
+                .expect("oracle ddl");
+            let (oracle, oracle_rows) = tx_sig(None, &core);
+            assert_eq!(auto_sig, REJECT, "{sql}");
+            assert_eq!(plain, auto_sig, "{sql}");
+            assert_eq!(oracle, auto_sig, "{sql}");
+            assert_eq!(in_tx, auto_sig, "{sql}");
+            assert_eq!([plain_rows, in_tx_rows, oracle_rows], [1, 1, 1], "{sql}");
+        }
+    }
+    // 対照: 許可された呼び出し位置は DDL なしの Tx で受理される。
+    let (core, _guard) = new_core("sql80-fn-where-control");
+    let c = ctx("alice");
+    let mut session = ddl_session();
+    for q in [
+        "CREATE TABLE docs (n INTEGER, m INTEGER)",
+        "CREATE FUNCTION f(a INTEGER) RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1 $$",
+    ] {
+        core.execute_sql_in_session(&c, &mut session, q)
+            .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    assert_eq!(tx_rows(&core, &mut session, &mut txn, "SELECT f(1)"), 1);
+}
+
 /// トリガの発火を調べるテスト用の世界: 表 `tt`・`audit`・外部キーの親子 `par`/`chi` と、`audit` へ 1 行入れる
 /// トリガ関数 `trg()`。`trigger_ddls` の `CREATE TRIGGER` を積む（運用者権限・自テナント alice）。
 fn trigger_world(core: &EngineCore, trigger_ddls: &[&str]) {
