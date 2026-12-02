@@ -204,20 +204,16 @@ pub fn parse_query_f16_exact(raw: Option<&str>) -> Result<bool, GpuScalingError>
     }
 }
 
-/// `BENCH_GPU_SCALING_SHADER_AB`（Issue #540・codex-review P2 指摘対応
-/// 〔PR #611〕）: 既存の [`parse_query_f16_exact`] opt-in は before/after で
-/// クエリ集合そのものを変える（未丸め＝unpack 版縮退／丸め済み＝f16 算術版
-/// 選択）ため、"unpack 版 vs f16 算術版" の比較が「シェーダの違い」と
-/// 「クエリの違い」の 2 要因を同時に動かす交絡を含んでいた
-/// （`docs/design/gpu-batch-f16-arith.md` §8.3 参照）。本 opt-in を有効化すると
-/// `gpu_scaling_bench.rs`（`bench-internals` feature 必須）が同一の f16 厳密
-/// 往復済みクエリに対し `GpuBatchBackend::batch_search_with_options_for_tests`
-/// （[`engine::gpu_batch::GpuSearchTestOptions::dot_shader`]）で S0 シェーダ選択を
-/// `Unpack`／`F16Arith` へ交互に強制し、クエリを固定したままシェーダ単体の
-/// 効果を計測する（`gpu_scaling_shader_ab:` 行）。[`parse_query_f16_exact`] の
-/// opt-in と同時に有効化する契約（`gpu_scaling_bench.rs` 側が fail-closed に
-/// 強制する。クエリが f16 厳密往復可能でなければ `F16Arith` 強制は
-/// `select_dot_shader` の条件 5 で必ず拒否されるため）。未設定・空文字列は無効。
+/// `BENCH_GPU_SCALING_SHADER_AB`: [`parse_query_f16_exact`] の opt-in はクエリ集合そのもの
+/// を変える（未丸め＝unpack 版縮退／丸め済み＝f16 算術版選択）ため、"unpack 版 vs f16 算術版"
+/// の比較で「シェーダの違い」と「クエリの違い」が交絡する（`docs/design/gpu-batch-f16-arith.md`
+/// §8.3）。有効化すると `gpu_scaling_bench.rs`（`bench-internals` feature 必須）が同一の f16
+/// 厳密往復済みクエリに対し `GpuBatchBackend::batch_search_with_options_for_tests`
+/// （[`engine::gpu_batch::GpuSearchTestOptions::dot_shader`]）で S0 シェーダを
+/// `Unpack`／`F16Arith` へ交互に強制し、シェーダ単体の効果を計測する
+/// （`gpu_scaling_shader_ab:` 行）。[`parse_query_f16_exact`] の opt-in と同時に有効化する契約
+/// （`gpu_scaling_bench.rs` 側が fail-closed に強制する。クエリが f16 厳密往復可能でなければ
+/// `F16Arith` 強制は `select_dot_shader` の条件 5 で必ず拒否される）。未設定・空文字列は無効。
 pub fn parse_shader_ab(raw: Option<&str>) -> Result<bool, GpuScalingError> {
     match raw.map(str::trim) {
         None | Some("") => Ok(false),
@@ -337,11 +333,9 @@ pub fn format_unavailable_line(
 /// `candidate` が `baseline` より短い場合は欠落件数を、同一 id の重複返却は
 /// その重複件数を、境界スコアより高い baseline の id が `candidate` に無い場合は
 /// その件数を、`candidate` が `baseline` より長い場合はその超過件数を、それぞれ
-/// 不一致に加算する（同点による置換は境界上の結果に限る。件数超過は境界同点の
-/// 水増しであっても Top-k の契約〔`baseline.len()` 件を超えない〕に反するため
-/// 許容しない。codex-review P2 指摘: 超過分のみでは
-/// `baseline=[(1,3),(2,2),(3,1)]`・`candidate=baseline + [(4,1)]` が不一致 0 に
-/// なっていた）。
+/// 不一致に加算する（同点による置換は境界上の結果に限る。件数超過は境界同点の水増しでも
+/// Top-k の契約〔`baseline.len()` 件を超えない〕に反するため許容しない。超過分のみでは
+/// `baseline=[(1,3),(2,2),(3,1)]`・`candidate=baseline + [(4,1)]` が不一致 0 になる）。
 pub fn count_boundary_tolerant_mismatches(
     baseline: &[(u64, f32)],
     candidate: &[(u64, f32)],
@@ -378,11 +372,9 @@ pub fn count_boundary_tolerant_mismatches(
     // 側面から数えている（空の候補では両方が計上される）ため、二重計上せず大きい方を
     // 採る。
     //
-    // `candidate` が `baseline` より長い場合の超過件数。境界同点の水増しは
-    // `extra`（スコアが境界未満）でも `duplicates` でも捕捉できないため独立に
-    // 加算するが、超過分のうち既に `extra`・`duplicates` として数えた件数は
-    // 差し引く（Bugbot 指摘: 境界未満の余分な 1 件が `extra` と `excess` で
-    // 二重計上されていた）。
+    // `candidate` が `baseline` より長い場合の超過件数。境界同点の水増しは `extra`
+    // （スコアが境界未満）でも `duplicates` でも捕捉できないため独立に加算するが、
+    // 超過分のうち既に `extra`・`duplicates` として数えた件数は差し引く（二重計上しない）。
     let excess = candidate
         .len()
         .saturating_sub(baseline.len())

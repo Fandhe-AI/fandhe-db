@@ -1,29 +1,20 @@
-//! KNN 経路の段別内訳プロファイル（Issue #362。段別内訳の記録先は
-//! `docs/design/knn-stage-profile.md`。SQL 表層経由 KNN のレイテンシ内訳
-//! （redb 走査・ヘッダデコード・f32 デコード・arena 構築・距離計算・Top-k 選出）を
-//! 実測するためのハーネス。`knn_profile_bench.rs`（時間依存の実測入口）と
-//! `tests/knn_profile_accept.rs`（時間非依存の回帰）の双方から `#[path]` で
-//! 取り込まれる共有ソース（`harness/mod.rs` 冒頭コメントと同じ取り込み方針）。
+//! KNN 経路の段別内訳プロファイル（Issue #362。記録先は `docs/design/knn-stage-profile.md`）。
+//! SQL 表層経由 KNN のレイテンシ内訳（redb 走査・ヘッダデコード・f32 デコード・arena 構築・
+//! 距離計算・Top-k 選出）を実測するハーネス。`knn_profile_bench.rs`（時間依存の実測入口）と
+//! `tests/knn_profile_accept.rs`（時間非依存の回帰）の双方が `#[path]` で取り込む共有ソース
+//! （`harness/mod.rs` と同じ取り込み方針）。
 //!
-//! # 行バイト列レイアウトのベンチ内再実装（ドリフト対策）
-//!
-//! [`decode_row_reimpl`] は `crates/engine/src/storage.rs` の行フォーマット v2
+//! 行バイト列レイアウトのベンチ内再実装（ドリフト対策）: [`decode_row_reimpl`] は
+//! `crates/engine/src/storage.rs` の行フォーマット v2
 //! （`[version u8][tenant_len u16 LE][tenant][visibility u8][dim u32 LE]
-//! [f32 * dim LE][metadata_len u32 LE][metadata]`）を、`storage.rs` の内部 API
-//! （`pub(crate)`）を使わずに再実装したものである。S2/S3 段（ヘッダデコード・f32
-//! デコード）の内訳を、ベンチが独立コンパイル単位（`cargo bench` バイナリ）から
-//! 直接測るための唯一の手段（本体クレートの `pub(crate)` API はベンチから呼べない。
-//! `docs/design/knn-stage-profile.md`「前提調査の要点」節参照）。
-//!
-//! 再実装は将来 `storage.rs` 側のレイアウトが変わった場合に静かに誤測定へ陥る
-//! （ドリフト）リスクを持つ。これを検出するため、`tests/knn_profile_accept.rs` が
-//! 本関数の出力を `engine::storage::Storage::scan()`（pub API・正本のフル
-//! デコード）の結果と突き合わせ、`make ci` の回帰対象にする（`.claude/rules/
-//! coding-rust.md`「untrusted 入力の扱い」に準じ、長さフィールドは上限検証してから
-//! アロケーションに使い、`checked_*` 演算のみを使う）。
-//!
-//! `std` のみに依存する（`harness` の他モジュールと同じ理由。`engine::` を
-//! 参照しない）。
+//! [f32 * dim LE][metadata_len u32 LE][metadata]`）を、`pub(crate)` の内部 API を使わずに
+//! 再実装したもの。独立コンパイル単位のベンチから S2/S3 段（ヘッダデコード・f32 デコード）を
+//! 直接測る唯一の手段（`docs/design/knn-stage-profile.md`「前提調査の要点」節）。
+//! `storage.rs` のレイアウトが変わると静かに誤測定になるため、`tests/knn_profile_accept.rs` が
+//! 出力を `engine::storage::Storage::scan()`（pub API・正本のフルデコード）の結果と突き合わせ、
+//! `make ci` の回帰対象にする。長さフィールドは上限検証してからアロケーションに使い、
+//! `checked_*` 演算のみを使う（`.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。
+//! `std` のみに依存し、`engine::` は参照しない。
 
 use std::fmt;
 use std::time::Duration;
@@ -37,9 +28,8 @@ use std::time::Duration;
 pub const MAX_REIMPL_DIM: u32 = 1_000_000;
 pub const MAX_REIMPL_METADATA_LEN: u32 = 64 * 1024 * 1024;
 
-/// `storage.rs::MAX_TENANT_ID_LEN`（256）と同値の、ベンチ内デコード再実装側の
-/// 独立コピー（codex-review 指摘 #2・PR #378。正本は空 tenant_id・上限超過を
-/// 拒否する検証契約を持つため、再実装側でも同じ契約を再現する）。
+/// `storage.rs::MAX_TENANT_ID_LEN`（256）と同値の、ベンチ内デコード再実装側の独立コピー
+/// （正本は空 tenant_id・上限超過を拒否するため、再実装側でも同じ契約を再現する）。
 pub const MAX_REIMPL_TENANT_ID_LEN: u16 = 256;
 
 /// 本モジュールのエラー型（`harness` 全体の `stats::BenchError` とは責務が異なる。
@@ -90,11 +80,10 @@ pub fn refuse_under_github_actions(under_github_actions: bool) -> Result<(), Knn
     Ok(())
 }
 
-/// [`decode_row_reimpl`] の結果（ヘッダ＋metadata 長。embedding は呼び出し元が
-/// 渡した `out_embedding` スクラッチへデコード済みのため、この構造体は所有化
-/// しない。`tenant_id` も `buf` を借用した `&str` で、`storage.rs::decode_row_header`
-/// と同じくヒープアロケーションを伴わない（codex-review 指摘 #1・PR #378。
-/// 計測対象の段〔S2/S3〕へ再実装固有の確保・コピーを混入させないため）。
+/// [`decode_row_reimpl`] の結果（ヘッダ＋metadata 長）。embedding は呼び出し元が渡した
+/// `out_embedding` スクラッチへデコード済みのため所有化しない。`tenant_id` も `buf` を借用した
+/// `&str` で、`storage.rs::decode_row_header` と同じくヒープアロケーションを伴わない
+/// （計測対象の段〔S2/S3〕へ再実装固有の確保・コピーを混入させないため）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReimplDecodedRow<'a> {
     pub tenant_id: &'a str,
@@ -107,9 +96,8 @@ pub struct ReimplDecodedRow<'a> {
 }
 
 /// `storage.rs::Visibility::from_byte` 相当の検証（モジュール冒頭コメント参照）。
-/// 未知のバイト値は `storage.rs` と同じく `Public` へ黙殺フォールバックせず
-/// `Err` で拒否する（fail-closed。codex-review 指摘 #2・PR #378: 再実装が正本の
-/// 検証契約〔未知 visibility の拒否〕を再現していなかったドリフトの是正）。
+/// 未知のバイト値は `Public` へ黙殺フォールバックせず `Err` で拒否する（fail-closed。
+/// `storage.rs` の検証契約と同じ）。
 fn decode_visibility_byte_reimpl(byte: u8) -> Result<bool, KnnProfileError> {
     match byte {
         1 => Ok(true),
@@ -167,8 +155,7 @@ pub fn decode_header_reimpl(buf: &[u8]) -> Result<(&str, bool, usize), KnnProfil
         ));
     }
     // `storage.rs::decode_row_header` と同じく `buf` を借用した `&str` を返す
-    // （`.to_string()` を行わない。codex-review 指摘 #1・PR #378: S2 段〔ヘッダ
-    // デコード〕の計測へ再実装固有のヒープ確保を混入させないため）。
+    // （`.to_string()` を行わない。S2 段〔ヘッダデコード〕へ再実装固有のヒープ確保を混入させない）。
     let tenant_id = std::str::from_utf8(tenant_bytes)
         .map_err(|_| KnnProfileError::Codec("tenant_id is not valid UTF-8".to_string()))?;
     offset = tenant_end;
@@ -252,20 +239,17 @@ pub fn decode_row_reimpl<'a>(
             "row buffer truncated at metadata".to_string(),
         ));
     }
-    // `storage.rs::decode_row_embedding_and_metadata_into` と同じく、宣言された
-    // metadata 長がバッファ終端と一致することを検証する（末尾 garbage の拒否。
-    // codex-review 指摘 #2・PR #378: 再実装がこの検証を欠いていたドリフトの是正）。
+    // `storage.rs::decode_row_embedding_and_metadata_into` と同じく、宣言された metadata 長が
+    // バッファ終端と一致することを検証する（末尾 garbage の拒否）。
     if metadata_end != buf.len() {
         return Err(KnnProfileError::Codec(
             "row buffer has trailing bytes beyond declared metadata length".to_string(),
         ));
     }
 
-    // `out_embedding` は呼び出し元が使い回すスクラッチであり、この構造体は
-    // embedding を所有化しない（モジュール冒頭コメント・`ReimplDecodedRow` の
-    // ドキュメンテーションコメント参照。codex-review 指摘 #1・Bugbot 指摘・
-    // PR #378: 計測対象の S3 段〔f32 デコード〕へ再実装固有の `Vec` 確保・
-    // コピーを混入させないため）。
+    // `out_embedding` は呼び出し元が使い回すスクラッチで、この構造体は embedding を所有化
+    // しない（計測対象の S3 段〔f32 デコード〕へ再実装固有の `Vec` 確保・コピーを混入させない。
+    // モジュール冒頭コメント・`ReimplDecodedRow` の doc 参照）。
     Ok(ReimplDecodedRow {
         tenant_id,
         is_public,
@@ -433,18 +417,14 @@ pub fn render_index_memory_line(
     )
 }
 
-/// `knn_engine`（`BenchEngine::token()` の文字列）が HNSW 索引の非 vacuous
-/// 検証（`hnsw_index_cache_stats()` の builds/hits・Subset 系カウンタ・
-/// `builds_delta` 契約検査等）の対象かどうかを判定する（Issue #516・codex P1
-/// 指摘対応）。`hnsw` と `hnsw_f16` はいずれも `sql::hnsw_cache::
-/// HnswIndexCacheStats`（精度非依存の単一型）を返す設計のため、この判定は
-/// 精度に関わらず同一の検証ロジックへ流す——`hnsw_f16` だけを見逃すと
-/// `knn_profile_bench.rs` の S0-hot 非 vacuous チェック・可視比率スイープの
-/// warm-up／`builds_delta`／Subset 系カウンタ検証がすべて省略され、
-/// `observed=n/a (brute_force engine)` という実体と異なるラベルが出力される
-/// （既存防御の弱体化。本モジュールは `super::bench_engine` を参照しない契約
-/// のため、呼び出し元がトークン文字列で渡す。`resident_label_for_token` と
-/// 同じ設計）。
+/// `knn_engine`（`BenchEngine::token()` の文字列）が HNSW 索引の非 vacuous 検証
+/// （`hnsw_index_cache_stats()` の builds/hits・Subset 系カウンタ・`builds_delta` 契約検査等）
+/// の対象かどうかを判定する。`hnsw` と `hnsw_f16` はいずれも `sql::hnsw_cache::
+/// HnswIndexCacheStats`（精度非依存の単一型）を返すため、精度に関わらず同一の検証へ流す。
+/// 見逃すと S0-hot の非 vacuous チェック・可視比率スイープの検証が省略され、
+/// `observed=n/a (brute_force engine)` という実体と異なるラベルが出る。本モジュールは
+/// `super::bench_engine` を参照しないため、呼び出し元がトークン文字列で渡す
+/// （`resident_label_for_token` と同じ設計）。
 pub fn requires_hnsw_stats_check(engine_token: &str) -> bool {
     matches!(engine_token, "hnsw" | "hnsw_f16" | "hnsw_i8")
 }

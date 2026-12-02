@@ -745,10 +745,9 @@ pub struct MetricSeries {
     pub min: f64,
     pub median: f64,
     pub max: f64,
-    /// `(max - min) / min * 100`（`docs/design/benchmark-judgement-policy.md`
-    /// §4 の参照区間帯の式と同名で記録する）。`min` が 0 の場合はゼロ除算で
-    /// 算出不能なため `None`（ばらつきが実際に 0 な `Some(0.0)` とは区別する。
-    /// codex-review 指摘: PR #560）。
+    /// `(max - min) / min * 100`（`docs/design/benchmark-judgement-policy.md` §4 の
+    /// 参照区間帯の式と同名）。`min` が 0 の場合はゼロ除算で算出不能なため `None`
+    /// （ばらつきが実際に 0 の `Some(0.0)` とは区別する）。
     pub reference_band_pct: Option<f64>,
 }
 

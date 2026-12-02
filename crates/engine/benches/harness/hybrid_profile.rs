@@ -1,55 +1,27 @@
-//! hybrid_rrf クエリ内訳プロファイル計測の時間非依存ヘルパ（Issue #356・親 Issue
-//! #355。ポインタ: `docs/spec/04-behavior/search.md` SEARCH-1, SEARCH-3）。
+//! hybrid_rrf クエリ内訳プロファイル計測の時間非依存ヘルパ（Issue #356。
+//! `docs/spec/04-behavior/search.md` SEARCH-1, SEARCH-3）。
 //!
-//! `benches/hybrid_profile_bench.rs`（実測。時間依存・`make ci` 対象外）が使う
-//! 決定的コーパス生成・`SparseIndex::build`（`sparse.rs::with_params`）の内部段の
-//! 複製関数・SQL 文字列組み立てを提供する。`tests/hybrid_profile_accept.rs` が
-//! `#[path]` で本モジュールを取り込み、実測タイマー・実ストレージに依存しない
-//! 契約のみを `cargo test`（`make ci` 対象）で検証する
-//! （`harness/hybrid_latency.rs`・`tests/hybrid_latency_accept.rs` と同一パターン）。
+//! `benches/hybrid_profile_bench.rs`（実測。時間依存・`make ci` 対象外）が使う決定的コーパス
+//! 生成・`SparseIndex::build`（`sparse.rs::with_params`）の内部段の複製関数・SQL 文字列組み立てを
+//! 提供する。`tests/hybrid_profile_accept.rs` が `#[path]` で取り込み、実測タイマー・実
+//! ストレージに依存しない契約のみを `make ci` で検証する（`harness/hybrid_latency.rs` と同パターン）。
 //!
-//! # 実測値の比較可能性についての重要な注意
+//! - 実測値の比較可能性: コーパス（`generate_corpus`）は feature_bench の複製ではなく Issue #356
+//!   本文の行数・次元に合わせた新規構成のため、本ベンチの実測 ms は Issue #355 の記録値と直接
+//!   比較できない。必要なのは絶対値の再現ではなく「どの段が支配的か」の相対的な内訳で、その
+//!   目的には足りる（`hybrid_profile_bench.rs` 冒頭・`docs/design/hybrid-rrf-latency-breakdown.md`）。
+//! - スコープ: 境界同点グループ再取得ループの寄与は `harness/hybrid_latency.rs`
+//!   （`docs/design/hybrid-refetch-latency.md`）で測定済みのため再実装しない。分解対象は
+//!   (1) SQL 表層 hybrid_rrf 対 dense KNN の対照、(2) 本文 String 収集、(3) `SparseIndex::build`
+//!   全体、(4) build 内部の tokenize / term_freq / doc_freq 3 段。
+//! - 単一テナント・Public のみ: 切り分けたいのは RLS 境界ではなく段別コストのため、既定
+//!   （可視率 1/1）では単一テナント・全行 Public に単純化する（`sql_c1_bench.rs` と同方針）。
+//!   可視行数と投入行数が一致するので、SQL 段と直接 API 段のコーパスの整合を `SELECT COUNT(*)`
+//!   なしで保証できる。`BENCH_HYBRID_PROFILE_VISIBLE_RATIO` が `1/1` 超のときは、非可視分を同一
+//!   テナント内 `Visibility::Private` として投入し、両者は一致しなくなる
+//!   （`hybrid_profile_bench.rs` 内のコメント参照）。
 //!
-//! Issue #355 は「feature_bench（25,000 行）実測で hybrid_rrf p50 288.6ms」と
-//! 記録しているが、その計測に使われたとされる `crates/engine/examples/
-//! feature_bench.rs` はコミット `f749af6`（本ブランチの分岐元）時点のリポジトリ
-//! 履歴に一度も存在しない（`git log --all --diff-filter=A -- 'crates/engine/
-//! examples/*'` で確認済み。おそらく一時的なローカルスクリプトで計測され、
-//! コミットされなかった）。そのため本モジュール・`hybrid_profile_bench.rs` の
-//! コーパス（`generate_corpus`）は feature_bench の複製ではなく、Issue #356 本文の
-//! 記述（行数・次元）にのみ合わせて新規に組み立てる。**したがって本ベンチの
-//! 実測 ms は Issue #355 の 288ms と直接比較可能ではない**（コーパス内容・
-//! 実行環境が異なるため）。本 Issue が実際に必要とするのは絶対値の再現ではなく
-//! 「どの段が支配的か」という相対的な内訳の分解能であり、その目的には十分に
-//! 応えられる（`hybrid_profile_bench.rs` 冒頭コメント・ADR
-//! `docs/design/hybrid-rrf-latency-breakdown.md` 参照）。
-//!
-//! # スコープ（Issue #356 計画のレビューによる絞り込み）
-//!
-//! 境界同点グループ再取得ループの寄与は Issue #324（`harness/hybrid_latency.rs`・
-//! `docs/design/hybrid-refetch-latency.md`）で既に測定済み・構造的に不変と
-//! 確認済みのため、本モジュールでは再取得ループの統計収集を再実装しない。
-//! 本モジュールが分解するのは (1) SQL 表層 hybrid_rrf 対 dense KNN の対照、
-//! (2) 本文 String 収集、(3) `SparseIndex::build` 全体、(4) build 内部の
-//! tokenize / term_freq / doc_freq 3 段、の 4 点である。
-//!
-//! # 単一テナント・Public のみに単純化
-//!
-//! Issue #355 の feature_bench 記述は tenant-a/tenant-b の 2 テナント構成だが、
-//! 本 Issue が切り分けたいのは RLS 境界ではなく hybrid_rrf 内部の段別コストで
-//! あるため、既定（可視率 1/1）では単一テナント・全行 Public に単純化する
-//! （`sql_c1_bench.rs` と同じ単純化方針）。この既定では可視行数と投入行数が
-//! 一致するため、SQL 段のコーパスと直接 API 段のコーパスの整合を
-//! `SELECT COUNT(*)` の突き合わせなしに構造的に保証できる。Issue #547 で
-//! `BENCH_HYBRID_PROFILE_VISIBLE_RATIO` が `1/1` 超を指定した場合は、
-//! 非可視分を同一テナント内 `Visibility::Private` として投入する経路が
-//! 追加されており、可視行数と投入行数は一致しなくなる（詳細は
-//! `hybrid_profile_bench.rs` 内のコメント参照）。
-//!
-//! # 暗号用途禁止
-//!
-//! [`super::rng::DeterministicRng`] を経由するため非暗号 PRNG である
-//! （`rng.rs` モジュールドキュメント参照）。ベンチ入力生成専用。
+//! 暗号用途禁止: [`super::rng::DeterministicRng`] 経由の非暗号 PRNG で、ベンチ入力生成専用。
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -57,12 +29,10 @@ use std::env::VarError;
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-// Issue #387 PR #416 codex-review P2 指摘対応（2 巡目）: `sparse_refetch_observed`
-// は非既定 feature `bench-internals` 限定公開（`hybrid.rs` 参照）のため、
-// これに依存する関数（`sparse_refetch_schedule`）だけを同 feature の背後に置き、
-// `RrfConfig`（同関数内でのみ使う）の import もそこに限定する。モジュール本体は
-// 既定 feature でもコンパイルする（`mod.rs` の `pub mod hybrid_profile;` コメント
-// 参照）。
+// `sparse_refetch_observed` は非既定 feature `bench-internals` 限定公開（`hybrid.rs` 参照）の
+// ため、これに依存する関数（`sparse_refetch_schedule`）だけを同 feature の背後に置き、
+// `RrfConfig`（同関数内でのみ使う）の import もそこに限定する。モジュール本体は既定 feature
+// でもコンパイルする（`mod.rs` の `pub mod hybrid_profile;` コメント参照）。
 use engine::catalog::TableSchema;
 #[cfg(feature = "bench-internals")]
 use engine::hybrid::{sparse_refetch_observed, RrfConfig};
@@ -653,26 +623,21 @@ pub fn render_baseline_bucket_line(
 }
 
 // =============================================================================
-// Issue #660: SQL 表層固定コスト（B1-B4）の再分解（S0〜S8）
+// SQL 表層固定コスト（B1-B4）の再分解（S0〜S8）
 // =============================================================================
 //
-// 親 Issue #652・ルート #649。`sql/exec.rs` の hybrid `Ranking::Hybrid` 分岐は
-// `cache_fast_path_eligible = filters_empty && !is_hybrid`（hybrid は常に対象外）
-// のため、疎索引キャッシュ（`SparseIndexCache`）がヒットしていても可視全行に
-// ついて `VectorArena::build_from_cached_rls_rows` の行ループ
-// （`push_visible_row`＋`on_visible_row` の構造検証）を再実行する。以下は
-// その行ループの構成要素を複製した「時間非依存」関数群であり、
-// `hybrid_profile_bench.rs` が計測タイマーで包んで S4〜S7 として実測する。
+// `sql/exec.rs` の hybrid `Ranking::Hybrid` 分岐は `cache_fast_path_eligible =
+// filters_empty && !is_hybrid`（hybrid は常に対象外）のため、疎索引キャッシュがヒットしても
+// 可視全行について `VectorArena::build_from_cached_rls_rows` の行ループ
+// （`push_visible_row`＋`on_visible_row` の構造検証）を再実行する。以下はその行ループの
+// 構成要素を複製した時間非依存関数群で、`hybrid_profile_bench.rs` が計測タイマーで包んで
+// S4〜S7 として実測する。
 //
-// # 複製近似の限界（下限であって上限ではない）
-//
-// これらの複製は `sql/exec.rs::on_visible_row`／`VectorArena::push_visible_row`
-// の該当ロジックを手動転記した近似であり、production 経路が追加で行う
-// `try_accumulate_budget` の予算検証・`debug_assert!`・`try_reserve_exact` の
-// 成長パターン差（`Vec::push` の償却確保と挙動が異なりうる）は複製しない。
-// そのため実測値は production 経路のコストの**下限**として読み、production
-// との差は `unexplained_hybrid`（`hybrid_only - (S4+S5)`）として上限（ceiling）
-// のみ報告する（`hybrid_profile_bench.rs` の帰属表参照）。
+// 複製は `sql/exec.rs::on_visible_row`／`VectorArena::push_visible_row` の該当ロジックを手動
+// 転記した近似で、`try_accumulate_budget` の予算検証・`debug_assert!`・`try_reserve_exact` の
+// 成長パターン差は複製しない。実測値は production 経路のコストの**下限**として読み、
+// 差は `unexplained_hybrid`（`hybrid_only - (S4+S5)`）として上限（ceiling）のみ報告する
+// （`hybrid_profile_bench.rs` の帰属表参照）。
 
 /// S4 複製: `on_visible_row` の構造検証部（`row_codec::scan_scalar_columns` を
 /// 可視行ぶん繰り返す）。処理した行数を返す（呼び出し元の非 vacuous 検証・
@@ -712,10 +677,8 @@ pub fn rowcopy_replica(ids: &[u64], vectors: &[f32], dim: usize, tenant_id: &str
     debug_assert_eq!(out_ids.len(), ids.len());
     debug_assert_eq!(out_tenants.len(), ids.len());
     debug_assert_eq!(out_visibilities.len(), ids.len());
-    // 確保したバッファは計測対象の副作用そのものであり、呼び出し元へは処理件数
-    // のみ返す（`collect_body_strings` と方針は同じだが、バッファ自体を返さない
-    // ため drop 前に `black_box` を通し最適化による構築省略を防ぐ。Issue #660
-    // codex-review 指摘）。
+    // 確保したバッファは計測対象の副作用そのもので、呼び出し元へは処理件数のみ返す。
+    // バッファ自体を返さないため drop 前に `black_box` を通し、最適化による構築省略を防ぐ。
     black_box(&out_ids);
     black_box(&out_vectors);
     black_box(&out_tenants);
@@ -735,8 +698,7 @@ pub fn slotmap_replica(ids: &[u64]) -> usize {
         *counts.entry(id).or_insert(0) += 1;
     }
     debug_assert!(counts.len() <= ids.len());
-    // `slot_ids`／`counts` は drop 前に `black_box` を通し、最適化による構築
-    // 省略を防ぐ（Issue #660 codex-review 指摘）。
+    // `slot_ids`／`counts` は drop 前に `black_box` を通し、最適化による構築省略を防ぐ。
     black_box(&slot_ids);
     black_box(&counts);
     slot_ids.len()
@@ -750,8 +712,7 @@ pub fn bodyclone_replica(bodies: &[String]) -> usize {
     for body in bodies {
         candidate_columns.push(vec![Value::Text(body.clone())]);
     }
-    // drop 前に `black_box` を通し、最適化による複製省略を防ぐ
-    // （Issue #660 codex-review 指摘）。
+    // drop 前に `black_box` を通し、最適化による複製省略を防ぐ。
     black_box(&candidate_columns);
     candidate_columns.len()
 }
@@ -1321,20 +1282,15 @@ pub struct RefetchSchedule {
 
 /// 疎側の再取得スケジュールを、production の疎側再取得ループ実装そのもの
 /// （`hybrid.rs::sparse_refetch_loop`。テスト・ベンチ向け公開フック
-/// [`engine::hybrid::sparse_refetch_observed`] 経由）を呼んで**実際に観測する**
-/// （Issue #387 PR #416 codex-review P1 指摘対応）。
+/// [`engine::hybrid::sparse_refetch_observed`] 経由）を呼んで**実際に観測する**。
 ///
-/// 以前は境界同点判定（`hybrid.rs::resolve_boundary_tie_group`）をこのモジュール
-/// 側で複製・予測しており、production の分岐・定数が変わっても複製が追随せず
-/// 誤った基線を実測値として報告しうる構造だった。`sparse_refetch_observed` は
-/// production と同一のコードパスを実行して実際に呼ばれた `fetch_k` の列を返す
-/// ため、本関数はそれをそのまま [`RefetchSchedule`] へ写すだけであり、判定ロジック
-/// の予測・複製は行わない（[`boundary_tie_decision`]・[`TieDecision`] は密側
-/// [`dense_refetch_schedule`] の忠実性検証でのみ引き続き使う）。
+/// `sparse_refetch_observed` は production と同一のコードパスを実行して実際に呼ばれた
+/// `fetch_k` の列を返すため、本関数はそれを [`RefetchSchedule`] へ写すだけで、判定ロジックの
+/// 予測・複製は行わない（[`boundary_tie_decision`]・[`TieDecision`] は密側
+/// [`dense_refetch_schedule`] の忠実性検証でのみ使う）。
 ///
-/// [`sparse_refetch_observed`] が非既定 feature `bench-internals` 限定公開
-/// のため、本関数も同 feature の背後に置く（Issue #387 PR #416 codex-review
-/// P2 指摘対応・2 巡目）。
+/// [`sparse_refetch_observed`] が非既定 feature `bench-internals` 限定公開のため、本関数も
+/// 同 feature の背後に置く。
 #[cfg(feature = "bench-internals")]
 pub fn sparse_refetch_schedule(
     index: &SparseIndex,
@@ -1492,19 +1448,12 @@ pub fn render_sparse_refetch_line(query_idx: usize, schedule: &RefetchSchedule) 
     )
 }
 
-/// 疎側再取得の要約行を描画する。`estimated_cumulative_mixed_median_us` は
-/// 呼び出し元（`hybrid_profile_bench.rs::main`）が
-/// `search_within_fetch_k=<k>` 段（各 `fetch_k` を全クエリで round-robin
-/// 測定した**全クエリ混合集団**の実測中央値。クエリ別の実測値ではない）を、
-/// 最も再取得回数が多いクエリのスケジュールに沿って合算した**推定値**
-/// （Issue #387 PR #416 codex-review P1 指摘対応。以前は
-/// `cumulative_median_us`・「実測中央値」「最悪ケース」と表記しており、混合
-/// 集団の中央値をクエリ別の実測累積コストであるかのように扱っていた）。
-/// クエリ別の真の累積コストが必要な場合は各 `(query, fetch_k)` を個別に
-/// 測定する必要があるが、本ベンチはその代わりに全クエリ混合中央値による
-/// 推定を採用している（`fetch_k` ごとの実測が `fetch_k` によらずほぼ一定
-/// （`docs/design/hybrid-rrf-latency-breakdown.md` 参照）であれば、この
-/// 推定とクエリ別実測の乖離は小さいと考えられるが未検証）。
+/// 疎側再取得の要約行を描画する。`estimated_cumulative_mixed_median_us` は呼び出し元
+/// （`hybrid_profile_bench.rs::main`）が `search_within_fetch_k=<k>` 段（各 `fetch_k` を全クエリで
+/// round-robin 測定した**全クエリ混合集団**の実測中央値。クエリ別の実測値ではない）を、
+/// 最も再取得回数が多いクエリのスケジュールに沿って合算した**推定値**。クエリ別の真の累積
+/// コストには各 `(query, fetch_k)` の個別測定が要る。`fetch_k` ごとの実測がほぼ一定
+/// （`docs/design/hybrid-rrf-latency-breakdown.md` 参照）なら乖離は小さいと考えられるが未検証。
 pub fn render_sparse_refetch_summary_line(
     summary: &SparseRefetchSummary,
     estimated_cumulative_mixed_median_us: u128,

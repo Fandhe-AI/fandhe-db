@@ -24,26 +24,19 @@ use super::rng::DeterministicRng;
 /// `harness/hybrid_latency.rs::MAX_CORPUS_DOCS_GUARD` と同一方針）。
 pub const MAX_CORPUS_ROWS_GUARD: usize = 200_000;
 
-/// [`generate_corpus`] が許容する 1 行あたりの次元数（`dim`）の安全上限。`dim` は
-/// 呼び出し元の引数でそれ自体に上限が無いため、[`MAX_CORPUS_ELEMENTS_GUARD`]
-/// （`rows * dim` の総量）とは独立に単独でも検証する。本ベンチが使う最大次元
-/// （`dot_kernel_bench.rs::DIMS` の 1536）に対し約 10 倍の余裕を持たせた値
-/// （codex-review 指摘: `rows * dim` の乗算結果だけを見るガードでは、
-/// `rows` が小さいまま `dim` だけ巨大にする入力を単独では弾けなかった）。
+/// [`generate_corpus`] が許容する 1 行あたりの次元数（`dim`）の安全上限。`dim` は呼び出し元の
+/// 引数で上限が無く、`rows` が小さいまま `dim` だけ巨大な入力を [`MAX_CORPUS_ELEMENTS_GUARD`]
+/// （積の検証）では弾けないため単独でも検証する。本ベンチの最大次元（`dot_kernel_bench.rs::DIMS`
+/// の 1536）に対し約 10 倍の余裕を持たせた値。
 pub const MAX_DIM_GUARD: usize = 16_384;
 
-/// [`generate_corpus`] が許容する総要素数（`rows * dim`）の安全上限。`rows` は
-/// [`MAX_CORPUS_ROWS_GUARD`]、`dim` は [`MAX_DIM_GUARD`] でそれぞれ個別に上限
-/// 検証しているが、両者を掛け合わせた総量そのものにも歯止めを掛けるため、
-/// 乗算結果を `Vec::with_capacity` へ渡す前に総要素数として別途上限を課す
-/// （coding-rust.md「無制限確保禁止」。乗算は `checked_mul` を使い、
-/// オーバーフロー時に `saturating_mul` のような巨大値への丸めで
-/// `Vec::with_capacity` が OOM/abort する経路を作らない）。値は本ベンチの実
-/// ワークロード（`ARENA_SCALE_ROWS` の 25,000 行 × 最大次元 1536 ≈ 3,840 万要素・
-/// 約 147 MiB）に対し約 1.75 倍の余裕を持たせた現実的な固定上限
-/// （67,108,864 要素・f32 換算で約 256 MiB）とする（codex-review 指摘:
-/// 旧値 `MAX_CORPUS_ROWS_GUARD * 65_536` ≈ 131 億要素・約 52 GiB は
-/// `Vec::with_capacity` がプロセスを終了させ得る非現実的な値だった）。
+/// [`generate_corpus`] が許容する総要素数（`rows * dim`）の安全上限。`rows`・`dim` を
+/// それぞれ [`MAX_CORPUS_ROWS_GUARD`]・[`MAX_DIM_GUARD`] で検証したうえで、両者の積にも
+/// 歯止めを掛ける（coding-rust.md「無制限確保禁止」。乗算は `checked_mul` を使い、
+/// オーバーフロー時に巨大値への丸めで `Vec::with_capacity` が OOM/abort する経路を作らない）。
+/// 値は本ベンチの実ワークロード（`ARENA_SCALE_ROWS` の 25,000 行 × 最大次元 1536 ≈ 3,840 万
+/// 要素・約 147 MiB）に対し約 1.75 倍の余裕を持たせた固定上限（67,108,864 要素・f32 換算で
+/// 約 256 MiB）。
 pub const MAX_CORPUS_ELEMENTS_GUARD: usize = 64 * 1024 * 1024;
 
 /// 本モジュールのエラー型。
