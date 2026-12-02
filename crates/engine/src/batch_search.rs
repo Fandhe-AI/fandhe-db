@@ -1570,7 +1570,7 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         // これで fail-closed 性が弱まらないのは、`is_visible(t, v)` が真になるのが
         // (a) `t == q.ctx.tenant_id()`（バッチのテナント集合に属する行）か、
         // (b) `v == Visibility::Public` かつ `q.ctx` が `Public` を許可、のいずれかだけで、
-        // バッチ外テナントの行は構造的に弾かれるため。
+        // バッチ外テナントの行も (b) の `Public` 許可時を除き弾かれるため（(b) はテナント境界の例外として許容）。
         let mut hits: Vec<SearchHit> = Vec::new();
         try_reserve_exact(&mut hits, candidates.len(), "batch resolved hits")?;
         for hit in &candidates {
