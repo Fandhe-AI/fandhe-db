@@ -1706,7 +1706,7 @@ mod tests {
         );
     }
 
-    /// Issue #2881 のレビュー指摘: 型なし小数リテラルの精度検査は評価される分岐だけに適用し、
+    /// 型なし小数リテラルの精度検査は評価される分岐だけに適用し、
     /// 指数表記は十進のまま厳密に判定し、NULLIF の引数も検査する。
     #[test]
     fn untyped_decimal_leaf_check_respects_reachability_exponent_and_nullif() {

@@ -1,28 +1,16 @@
 //! `CREATE TABLE` の `CHECK` 制約（TABLE-16・TASK-204、Issue #906）の意味論検証・
 //! 正規化レンダリング・書き込み時コンパイル/評価を担う。
 //!
-//! 責務境界: 構文段（`sql::allowlist::Parser::parse_check_clause`）が組み立てた
-//! [`ParsedCheck`] を受け取り、`sql::parser::bind_check_predicates`（`sql::parser::
-//! bind_where_predicates` と束縛経路を共有する CHECK 専用の薄いラッパー。
-//! Issue #1075・TABLE-16 ポインタ）へそのまま委譲して意味論検証する（第 2 の
-//! 評価器を作らない。CLAUDE.md「委譲方針」）。CHECK 固有の追加検証は「参照可能な
-//! 要素の絞り込み」（`visible()`・セッション UDF・WASM UDF・未知関数の拒否）と
-//! 「正規化レンダリングの往復一致」のみ。
-//!
-//! `CompiledChecks` は書き込み時の単一検査点 `constraint::enforce_row_constraints_in_txn`
-//! （`tenant.rs` の全書き込み関数が行の書き込み後・commit 前に呼ぶ。明示
-//! トランザクション中の書き込みも同じ検査点を通る）が呼ぶ実行時コンパイル・評価
-//! 本体で、`row_codec::scan_scalar_columns_masked`（参照列のデコード）と
-//! `sql::where_tree::BoundConjunction::eval_three_valued`（述語木の Kleene 三値評価。
-//! 葉は WHERE と共有する `MetadataFilter::eval`・`ExprProgram::eval`。Issue #3242）で
-//! 評価する。違反は FALSE のときだけで、UNKNOWN は合格とする。
-//!
-//! `CHECK` の式比較（`WherePredicate::Expression`）で参照できるのは疑似列
-//! `id`・`VECTOR` 列（`vec_norm`/`vec_sum`/`vec_div` 経由）・INTEGER/BIGINT/
-//! REAL/DOUBLE 列（Issue #1075・TABLE-16 ポインタ。Issue #1183 で
-//! `WHERE`／投影と共通の束縛へ統合済み）。
-//! TEXT/BOOLEAN/DATE/NUMERIC 等の他の列型は引き続き拒否される。NULL・非有限値・
-//! 精度の評価規則は `docs/design/sql-check-constraint.md` 参照。
+//! - 検証: 構文段が組み立てた [`ParsedCheck`] を `sql::parser::bind_check_predicates`
+//!   （WHERE と束縛経路を共有する CHECK 専用ラッパー）へ委譲する（第 2 の評価器は
+//!   作らない）。CHECK 固有の検証は参照可能な要素の絞り込み（`visible()`・セッション
+//!   UDF・WASM UDF・未知関数の拒否）と正規化レンダリングの往復一致のみ。
+//! - 評価: `CompiledChecks` が書き込み時の単一検査点
+//!   `constraint::enforce_row_constraints_in_txn`（明示トランザクション中も同じ）から
+//!   呼ばれ、述語木を Kleene 三値で評価する。違反は FALSE のときだけで UNKNOWN は合格。
+//! - 式比較で参照できるのは疑似列 `id`・`VECTOR` 列（`vec_norm`/`vec_sum`/`vec_div`
+//!   経由）・INTEGER/BIGINT/REAL/DOUBLE 列。TEXT/BOOLEAN/DATE/NUMERIC 等は拒否される。
+//!   NULL・非有限値・精度の評価規則は `docs/design/sql-check-constraint.md` 参照。
 
 use crate::catalog::{CheckConstraint, TableSchema};
 use crate::declarative_filter::MetadataFilter;
@@ -257,28 +245,16 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
             kind.operator(),
             render_expr(rhs)
         ),
-        // codex-review（Cursor Bugbot）P1 指摘対応: `POSITION` は組み込み関数の
-        // 中で唯一カンマ区切りではない SQL 標準特殊構文（`POSITION(needle IN
-        // haystack)`）を持つ（`sql::allowlist::Parser::parse_function_call_expr`
-        // 参照。`args` は評価順どおり `[haystack, needle]` の順で格納される一方、
-        // 構文はカンマ形 `POSITION(a, b)` を明示的に `42601` で拒否する）。他の
-        // 組み込み関数（`LOWER`／`UPPER`／`LENGTH`／`SUBSTR`／`CONCAT`／`TRIM`／
-        // `REPLACE`）はいずれも構文段でカンマ区切りの通常の関数呼び出し形のみを
-        // 受理するため下の汎用腕でそのまま往復するが、`POSITION` だけは汎用の
-        // カンマ形で出力すると永続化された CHECK 定義が再パースできず
-        // `CREATE TABLE` 自体が失敗する（`validate_and_build` の往復検証が
-        // fail-closed に拒否するため、サイレントな破損ではなく作成失敗という
-        // 形で顕在化する）。
+        // `POSITION` だけは SQL 標準の特殊構文 `POSITION(needle IN haystack)` を持つ
+        // （`args` は `[haystack, needle]` の順。構文段はカンマ形を `42601` で拒否する）。
+        // 汎用のカンマ形で出すと再パースできず、`validate_and_build` の往復検証が
+        // fail-closed に拒否して `CREATE TABLE` が失敗する。他の組み込み関数は下の汎用腕で往復する。
         Expr::Call { name, args } if name.eq_ignore_ascii_case("position") => match args.as_slice()
         {
             [haystack, needle] => {
-                // `name` をそのまま使う（`eq_ignore_ascii_case` で判定している
-                // ため、大文字小文字は元のテキストの綴りのまま。他の組み込み
-                // 関数の汎用腕〔`format!("{name}(...)")`〕と同じ「呼び出し元の
-                // 綴りをそのまま往復させる」契約に揃える。ここでリテラル
-                // `"POSITION"` に固定すると、元の綴りが `"position"` 等だった
-                // 場合に再パース結果の `name` フィールドが一致せず往復が
-                // 壊れる）。
+                // 元の綴りのまま往復させるため `name` をそのまま使う（リテラル
+                // `"POSITION"` に固定すると、綴りが `"position"` 等のとき再パース結果の
+                // `name` が一致せず往復が壊れる）。
                 format!(
                     "{name}({} IN {})",
                     render_expr(needle),
@@ -1507,8 +1483,8 @@ impl CompiledChecks {
                 }
                 // UNKNOWN は PG 互換で合格（TABLE-16・SQL-26 ポインタ）。
                 Ok(Truth::True | Truth::Unknown) => {}
-                // オーナー判断（2026-09-28・Issue #1075）: 0 除算・`BIGINT` 精度超過等の
-                // 式評価エラーは 23514 へ丸めず元の `wire_code` のまま透過する。
+                // 0 除算・`BIGINT` 精度超過等の式評価エラーは 23514 へ丸めず元の
+                // `wire_code` のまま透過する。
                 // 評価器の不変条件違反は `Internal`（XX000）で fail-closed。
                 Err(e) => return Err(TenantWriteError::CheckEvaluationFailed(e)),
             }
@@ -1925,7 +1901,7 @@ mod tests {
         assert_eq!(err.wire_code(), "42601");
     }
 
-    /// 回帰（PR レビュー指摘 Low）: 自動命名の制約と、その自動生成名と同名の
+    /// 自動命名の制約と、その自動生成名と同名の
     /// 明示 `CONSTRAINT` の宣言順を入れ替えても、結果（明示名はそのまま・
     /// 自動生成名は明示名を避けて接尾辞付き）が一致する。
     #[test]
@@ -2002,8 +1978,7 @@ mod tests {
         );
         let schema = schema_of(&v);
         let checks = validate_and_build(&schema, &v.checks).expect("must validate");
-        // 回帰（PR #1055 codex P1）: 式述語が参照する `VECTOR` 列も依存列として
-        // 記録する（旧実装は宣言的フィルタの列しか集めず空だった）。
+        // 式述語が参照する `VECTOR` 列も依存列として記録する。
         assert_eq!(checks[0].columns, vec!["embedding".to_string()]);
         assert_eq!(checks[0].predicate_sql, "vec_norm(embedding) < 100");
     }
@@ -2191,10 +2166,9 @@ mod tests {
 
     /// `BIGINT` 列の値が `2^53` を超える場合、`f64` へ黙って丸めず
     /// `CheckEvaluationFailed` で fail-closed に拒否する（設計 D-2・D-4）。
-    /// オーナー判断（2026-09-28・Issue #1075）で `XX000` 固定ではなく通常の式評価
-    /// （`sql::udf_call::numeric_scalar_from_ref`）と同じ分類となり、オーナー判断
-    /// （2026-10-02・Issue #1336・TABLE-16）で `22003`
-    /// （`SqlSurfaceError::NumericOutOfRange`）へ是正された。
+    /// `wire_code` は `XX000` 固定ではなく通常の式評価
+    /// （`sql::udf_call::numeric_scalar_from_ref`）と同じ `22003`
+    /// （`SqlSurfaceError::NumericOutOfRange`）になる。
     #[test]
     fn compiled_checks_enforce_bigint_value_exceeding_exact_range_fails_closed() {
         let v = parse_create_table("CREATE TABLE docs (n BIGINT CHECK (n > 0))");
@@ -2218,9 +2192,8 @@ mod tests {
     }
 
     /// 0 除算は違反（`23514`）にも通過にも丸めず `CheckEvaluationFailed` で
-    /// fail-closed に拒否する（設計 D-4）。オーナー判断（2026-09-28・
-    /// Issue #1075）: `wire_code` は `XX000` 固定ではなく、通常の式評価
-    /// （`sql::udf_call::apply_scalar_op`）と同じ `22000`
+    /// fail-closed に拒否する（設計 D-4）。`wire_code` は `XX000` 固定ではなく、
+    /// 通常の式評価（`sql::udf_call::apply_scalar_op`）と同じ `22000`
     /// （`SqlSurfaceError::InvalidInput`）になる（PostgreSQL と同様、CHECK
     /// 評価中のエラーは制約違反ではなく式評価エラーとして返す）。
     #[test]
@@ -2498,15 +2471,10 @@ mod tests {
         assert_eq!(reparsed.len(), 1);
     }
 
-    /// codex-review（Cursor Bugbot）P1 指摘の回帰テスト: 文字列スカラー関数群
-    /// （Issue #919・SQL-26）8 種すべてについて `render_expr` が生成するテキストが
-    /// 再パースで同じ木へ戻ることを固定する。`POSITION` は組み込み関数の中で
-    /// 唯一カンマ区切りでない特殊構文（`POSITION(needle IN haystack)`）を持つため
-    /// （`sql::allowlist::Parser` はカンマ形 `POSITION(a, b)` を `42601` で拒否する）、
-    /// 汎用のカンマ形レンダリングでは往復できず `CREATE TABLE` 自体が失敗して
-    /// いた（`render_expr` の `POSITION` 専用腕を参照）。他の 7 関数は構文段が
-    /// 通常のカンマ区切り関数呼び出し形のみを受理するため、この単体テストで
-    /// 既に往復が保証されていることも合わせて固定する。
+    /// 文字列スカラー関数群（SQL-26）8 種すべてについて `render_expr` が生成する
+    /// テキストが再パースで同じ木へ戻ることを固定する。`POSITION` だけは特殊構文
+    /// `POSITION(needle IN haystack)` を持つ（カンマ形は `42601` で拒否される）ため、
+    /// `render_expr` の専用腕で往復させる。他の 7 関数は汎用のカンマ形で往復する。
     #[test]
     fn render_expr_round_trips_all_string_scalar_functions_through_reparse() {
         use crate::sql::allowlist::{parse_check_predicate_text, WherePredicate};
