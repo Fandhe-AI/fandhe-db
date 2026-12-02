@@ -484,7 +484,10 @@ fn extended_copy_with_an_acl_subject_after_ddl_is_still_rejected() {
 }
 
 /// 準備済み文を持たない portal は、DDL 済みの Tx では拒否する（fail-closed）。
-// tracked: #3533
+/// 意図的な拒否（Issue #3817）。wire-server では `Parsed` の portal は常に準備済み文を持ち、`Empty` は `COPY` にならないため
+/// 到達せず、engine の公開 API へ `None` を直接渡す経路でだけ起きる。文言は表名・存在を含まない固定文言。
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3817 の実装記録」の (2)
 #[test]
 fn extended_copy_without_a_prepared_snapshot_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql3723-no-snapshot");
@@ -511,6 +514,10 @@ fn extended_copy_without_a_prepared_snapshot_after_ddl_is_rejected() {
         panic!("a portal without a prepared snapshot must be rejected");
     };
     assert_eq!(err.wire_code(), "0A000");
+    assert_eq!(
+        err.to_string(),
+        "not supported inside an explicit transaction: the portal was bound before DDL in this transaction; bind it again"
+    );
     assert_eq!(txn.status(), TransactionStatus::Failed);
 }
 

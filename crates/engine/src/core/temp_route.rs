@@ -1166,7 +1166,7 @@ impl EngineCore {
     /// Bind・Execute が現在の版と照合する（食い違えば再 Parse して公告済みの内容と照合する）。
     /// DDL を積んでいない Tx・自動コミットでは従来の入口と同じ（版は `None`）。一時表の経路の文は版を刻まない
     /// （版は常に `None`）。そのため DDL 済みの Tx の Execute は、版の不一致として DDL・Tx 制御・`SET`/`SHOW` 以外を
-    /// `0A000` で拒否する（一時表の文が永続表も参照しうるため受理しない fail-closed。受け皿 #3533）。
+    /// `0A000` で拒否する（一時表の文が永続表も参照しうるため受理しない fail-closed。意図的な拒否。`docs/design/explicit-transaction.md` の「#3817 の実装記録」）。
     pub fn parse_sql_prepared_with_declared_in_txn(
         &self,
         session: &SessionState,

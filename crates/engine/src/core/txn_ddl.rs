@@ -970,7 +970,7 @@ fn check_prepared_portal_after_ddl_inner(
                     .is_some_and(|p| !matches!(p.route, super::temp_route::PreparedRoute::Plain))
             {
                 // 一時表の経路の文は版を刻まない（版は常に `None`）ため、DDL 済みの Tx では再 Bind しても
-                // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。受け皿 #3533）。
+                // 版が一致しない。一時表の文が永続表も参照しうるので受理せず拒否する（fail-closed。意図的な拒否。`docs/design/explicit-transaction.md` の「#3817 の実装記録」）。
                 SqlSurfaceError::transaction_feature_not_supported(
                     "statements using temporary tables are not supported after DDL inside a transaction block yet",
                 )
