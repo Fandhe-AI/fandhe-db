@@ -252,6 +252,40 @@ fn controls_keep_the_existing_rejection_and_acceptance() {
     );
 }
 
+/// 共有 `$1` が 2 つの整数列を参照して 1 つの列へ統合されている文で、片方の列だけを別の型種別へ変えても、列は在るので
+/// 消失（固定文言の `42703`）とは診断せず、従来の `0A000` のまま拒否する（統合失敗による `Text` への倒れを消失と誤認しない）。
+// tracked: #3697
+#[test]
+fn shared_param_over_two_columns_is_not_reported_as_vanished() {
+    let (core, _g) = new_core("sql3824-shared");
+    auto_ok(
+        &core,
+        "alice",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    let mut s = operator("alice");
+    let mut t = core.new_session_transaction();
+    tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+    let shared = parse(
+        &core,
+        &s,
+        &t,
+        "UPDATE u SET a = $1, b = $1 WHERE id = 1 USING OPERATION_ID 'sh1'",
+        &[],
+    )
+    .expect("parse");
+    tx_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        "ALTER TABLE u ALTER COLUMN b TYPE TEXT",
+    );
+    let a = observe(&core, "alice", &mut s, &mut t, &shared, &texts(&["5"]));
+    assert_eq!(a, Ext::of(RI, RI, "skipped", "InTransaction"));
+    let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+}
+
 /// 3 テナント。bob・carol が同名の表・列・行・SCHEMA を持つ世界と何も持たない世界で、alice の観測（段・文言・状態・行）が
 /// 完全に一致し、他テナントの行は書き換わらない。
 fn alice_view(core: &EngineCore) -> Vec<String> {

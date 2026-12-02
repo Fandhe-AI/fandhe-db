@@ -5,7 +5,7 @@
 //! 呼び出し元は `refresh_prepared_src_view` の `param_types` 食い違いの分岐だけで、Bind・Describe(S) が通る。
 //! ここは拒否を別の拒否へ置き換えるだけで、受理は一切広げない（fail-closed）。判定順は次のとおり。
 //!
-//! 1. Parse 時に列へ解決していた `$n` が再 Parse で列に解決できなくなった（列が消えた）なら、名前を含まない
+//! 1. Parse 時に列へ解決していた `$n` が再 Parse で列に解決できなくなった（列を引けない出現がある）なら、名前を含まない
 //!    固定文言の `42703`（[`SqlSurfaceError::PreparedColumnVanished`]）。
 //! 2. Parse 時の型を宣言として再 Parse し直し、返ったエラーが型の食い違い（`42804`・`42883`）ならそれを返す。
 //! 3. それ以外（再 Parse が成功する・許可リスト外のエラー・宣言へ写せない型）は従来どおり `0A000`。
@@ -21,11 +21,18 @@ use crate::sql::params::{DeclaredParamType, PreparedParamType};
 use crate::sql::txn_overlay::NonTableProbe;
 
 /// 列に解決していたスロットが、再 Parse で列に解決できなくなった（`Text`・`Declared`・`VectorText` へ倒れた）か。
+/// 倒れたスロットが列を引けなかった出現を持つ（`new_unresolved`）ときだけ「消えた」と認める。共有 `$n` の型の統合失敗
+/// （列は在るが種別が割れた）でも `Text` へ倒れるため、型の変化だけでは消失と推定しない。
 /// 件数が違う場合は判定しない（`false`）。
-pub(super) fn vanished_param_column(old: &[PreparedParamType], new: &[PreparedParamType]) -> bool {
+pub(super) fn vanished_param_column(
+    old: &[PreparedParamType],
+    new: &[PreparedParamType],
+    new_unresolved: &[bool],
+) -> bool {
     old.len() == new.len()
-        && old.iter().zip(new).any(|(o, n)| {
-            matches!(o, PreparedParamType::Column(ColumnMeta::Scalar { .. }))
+        && old.len() == new_unresolved.len()
+        && old.iter().zip(new).zip(new_unresolved).any(|((o, n), u)| {
+            *u && matches!(o, PreparedParamType::Column(ColumnMeta::Scalar { .. }))
                 && !matches!(n, PreparedParamType::Column(_))
         })
 }
@@ -89,12 +96,13 @@ impl EngineCore {
         session: &SessionState,
         prepared: &PreparedSql,
         new_types: &[PreparedParamType],
+        new_unresolved: &[bool],
         source_sql: &str,
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn NonTableProbe>,
         fallback: SqlSurfaceError,
     ) -> SqlSurfaceError {
-        if vanished_param_column(&prepared.param_types, new_types) {
+        if vanished_param_column(&prepared.param_types, new_types, new_unresolved) {
             return SqlSurfaceError::PreparedColumnVanished;
         }
         if prepared.param_types.len() != prepared.declared.len() {
@@ -136,34 +144,51 @@ mod tests {
     }
 
     #[test]
-    fn vanished_when_a_scalar_column_slot_falls_back() {
+    fn vanished_when_a_scalar_column_slot_falls_back_with_an_unresolved_occurrence() {
         let old = [
             PreparedParamType::Column(ColumnMeta::Id),
             scalar(ColumnType::Text),
         ];
+        let hit = [false, true];
         assert!(vanished_param_column(
             &old,
             &[
                 PreparedParamType::Column(ColumnMeta::Id),
                 PreparedParamType::Text
-            ]
+            ],
+            &hit
         ));
         assert!(vanished_param_column(
             &old,
             &[
                 PreparedParamType::Column(ColumnMeta::Id),
                 PreparedParamType::Declared(DeclaredParamType::Text)
-            ]
+            ],
+            &hit
         ));
-        // 列のまま（型だけ変わった）・件数違い・`id` だけの変化は「消えた」ではない。
+        // 列を引けない出現が無い（共有 `$n` の統合失敗）・列のまま・件数違いは「消えた」ではない。
         assert!(!vanished_param_column(
             &old,
-            &[PreparedParamType::Text, scalar(ColumnType::BigInt)]
+            &[
+                PreparedParamType::Column(ColumnMeta::Id),
+                PreparedParamType::Text
+            ],
+            &[false, false]
         ));
-        assert!(!vanished_param_column(&old, &[PreparedParamType::Text]));
+        assert!(!vanished_param_column(
+            &old,
+            &[PreparedParamType::Text, scalar(ColumnType::BigInt)],
+            &[true, true]
+        ));
+        assert!(!vanished_param_column(
+            &old,
+            &[PreparedParamType::Text],
+            &[true]
+        ));
         assert!(!vanished_param_column(
             &[PreparedParamType::Text],
-            &[PreparedParamType::VectorText]
+            &[PreparedParamType::VectorText],
+            &[true]
         ));
     }
 

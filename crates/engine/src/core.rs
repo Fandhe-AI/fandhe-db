@@ -3195,6 +3195,7 @@ type InferredParams = (
     Vec<crate::sql::params::PreparedParamType>,
     Vec<crate::sql::param_coerce::ParamCheck>,
     Vec<RowDummyCandidate>,
+    Vec<bool>,
 );
 
 /// [`EngineCore::parse_sql_prepared`] の結果（Issue #935・WIRE-12・TASK-217）。
@@ -3247,6 +3248,10 @@ pub struct PreparedSql {
     /// `$n` ごとの型公告（`param_types().len() == param_count`。WIRE-12）。
     /// Parse 時点のカタログ（スキーマ）だけから導出し、行には触れない。
     param_types: Vec<crate::sql::params::PreparedParamType>,
+    /// `$n` ごとに、列を引けなかった出現（列の消失など）が 1 つでもあったか（`param_types` と同じ長さ）。
+    /// 共有 `$n` の型の統合失敗（列は在る）と列の消失を、再 Parse の照合の診断で見分けるために持つ
+    /// （`core/refresh_param_diag.rs`。Issue #3824）。
+    param_unresolved: Vec<bool>,
     /// Parse で宣言された型 OID から写した `$n` ごとの宣言型（`declared.len() ==
     /// param_count`。未宣言・0・unknown・持たない型は `None`。Issue #2436・WIRE-24 ポインタ）。
     /// 推論型（`param_types`）を上書きせず並べて保持する（変換可否の判定が両方を見るため）。
@@ -7325,6 +7330,7 @@ impl EngineCore {
                     session,
                     prepared,
                     &reparsed.param_types,
+                    &reparsed.param_unresolved,
                     &stamp.source_sql,
                     path_src,
                     probe,
@@ -9699,6 +9705,7 @@ impl EngineCore {
                 where_equality_dummy_flags: Vec::new(),
                 dummy_overrides: Vec::new(),
                 param_types: Vec::new(),
+                param_unresolved: Vec::new(),
                 declared: Vec::new(),
                 typed_positions: crate::sql::params::TypedPositions::default(),
                 session_tz_dependent: false,
@@ -9752,12 +9759,13 @@ impl EngineCore {
         // 式内 `$n`（`1 + $1` 等）は文字列ダミーでは定数畳み込み／束縛の型検査に落ちるため、
         // 推論を parse より前に置く。推論不能（`42P18`）のときだけ、構文エラー（`42601`）を
         // 先に返す（PostgreSQL と同じ優先順位）ため文字列ダミーで parse を試す。
-        let (param_types, param_checks, row_dummies) = match self.infer_param_types(
-            &tokens,
-            param_count,
-            declared,
-            path.and_then(|p| p.path_src).and_then(PathSnap::as_read),
-        ) {
+        let (param_types, param_checks, row_dummies, param_unresolved) = match self
+            .infer_param_types(
+                &tokens,
+                param_count,
+                declared,
+                path.and_then(|p| p.path_src).and_then(PathSnap::as_read),
+            ) {
             Ok(inferred) => inferred,
             Err(e @ crate::sql::allowlist::SqlSurfaceError::IndeterminateDatatype { .. }) => {
                 // 文字列ダミーの定数畳み込みで型エラーになっても途中終了しないよう、
@@ -9881,6 +9889,7 @@ impl EngineCore {
             where_equality_dummy_flags,
             dummy_overrides,
             param_types,
+            param_unresolved,
             declared: (0..usize::from(param_count))
                 .map(|i| declared.get(i).copied().flatten())
                 .collect(),
@@ -10137,6 +10146,7 @@ impl EngineCore {
         }
 
         let mut out: Vec<PreparedParamType> = Vec::with_capacity(usize::from(param_count));
+        let mut unresolved_flags: Vec<bool> = Vec::with_capacity(usize::from(param_count));
         // Issue #2437: 宣言型の変換可否判定の入力（出現ごとの位置種別と文脈の型）。
         let mut checks: Vec<ParamCheck> = Vec::new();
         for (idx, positions) in crate::sql::params::infer_param_positions(tokens, param_count)
@@ -10144,6 +10154,7 @@ impl EngineCore {
             .enumerate()
         {
             let mut resolved: Vec<PreparedParamType> = Vec::new();
+            let mut slot_unresolved = false;
             let param_no = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
             // Issue #2430・#2431・SQL-78: `SELECT`／`UPDATE`／`DELETE` の `WHERE` の `$n op $m` の出現（型を決められない）。
             let mut where_indeterminate = false;
@@ -10281,6 +10292,7 @@ impl EngineCore {
                         });
                     }
                 }
+                slot_unresolved |= resolved_ty.is_none();
                 resolved.push(resolved_ty.unwrap_or(PreparedParamType::Text));
             }
             // 式内の出現。推論不能の出現は無視し、全出現が推論不能のときだけ `42P18`。
@@ -10297,7 +10309,10 @@ impl EngineCore {
                         }
                         resolved.push(t.clone());
                     }
-                    ParamInference::Unresolved => resolved.push(PreparedParamType::Text),
+                    ParamInference::Unresolved => {
+                        slot_unresolved = true;
+                        resolved.push(PreparedParamType::Text);
+                    }
                     ParamInference::Indeterminate => expr_indeterminate = true,
                 }
             }
@@ -10315,6 +10330,7 @@ impl EngineCore {
                         });
                     }
                     out.push(PreparedParamType::Declared(d));
+                    unresolved_flags.push(slot_unresolved);
                     continue;
                 }
             }
@@ -10322,6 +10338,7 @@ impl EngineCore {
                 let param = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
                 return Err(SqlSurfaceError::IndeterminateDatatype { param });
             }
+            unresolved_flags.push(slot_unresolved);
             out.push(match resolved.split_first() {
                 None => PreparedParamType::Text,
                 Some((first, rest)) => {
@@ -10381,7 +10398,7 @@ impl EngineCore {
             }
         }
         row_dummies.sort_by_key(|(i, _, _)| *i);
-        Ok((out, checks, row_dummies))
+        Ok((out, checks, row_dummies, unresolved_flags))
     }
 
     /// Bind（拡張クエリプロトコルの 'B' 種別。Issue #935・WIRE-12・TASK-217）:
