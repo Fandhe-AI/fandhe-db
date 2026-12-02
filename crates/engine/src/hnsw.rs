@@ -1,86 +1,22 @@
-//! HNSW（Hierarchical Navigable Small World）グラフの構築（TASK-132・対象ビヘイビア:
-//! CORE-9・CORE-10。ポインタ: `docs/design/ann-index-adoption.md`「実装ガイド（B 案）」節）。
+//! HNSW（Hierarchical Navigable Small World）グラフの構築と ef-探索 top-k 検索（CORE-9・CORE-10。
+//! ポインタ: `docs/design/ann-index-adoption.md`「実装ガイド（B 案）」節）。範囲はグラフ構築・
+//! [`HnswIndex::search`]・並列構築・`SearchEngineKind::Hnsw` の結線（[`provider`]）で、
+//! 世代整合キャッシュ・RLS 統合・永続化は範囲外。
 //!
-//! 本モジュールの範囲は**グラフ構築（Algorithm 1〜4 相当）＋ ef-探索 top-k 検索
-//! （Algorithm 5 相当。[`HnswIndex::search`]。#405 で追加）＋ 並列構築（#406）＋
-//! `search_engine.rs` への `SearchEngineKind::Hnsw` 結線（[`provider`] サブモジュール、
-//! #407）**。世代整合キャッシュ・RLS 統合・永続化はいずれも別タスク（#408〜#409）の
-//! 担当であり、本モジュールは触れない（`provider` は本タスク時点、索引を保持せず
-//! 全件 brute-force フォールバックする——詳細は `provider` モジュールドキュメント
-//! 参照）。ADR（`docs/design/ann-index-adoption.md`）の「非契約的な実装詳細」区分に
-//! 基づき、spec 側の確定を待たずに着手している。
-//!
-//! # ベクトルの所有方針（codex-review PR #430 P1 指摘への対応で変更）
-//!
-//! [`HnswIndex::build`] は `&[f32]`（`arena.rs::VectorArena` 等が所有する
-//! row-major 連続バッファ）を借用してグラフ（隣接リスト・レベル・
-//! エントリポイント）を構築するが、構築完了時にその内容を `Arc<[f32]>`
-//! として 1 回だけコピーし [`HnswIndex`] 自身に**所有**させる。
-//! [`HnswIndex::search`] はもはや `vectors` を引数に取らず、常にこの
-//! 内部スナップショットを参照する——旧設計（呼び出し元がビルド後も
-//! バッファを所有し続け、`search` へ毎回 `&[f32]` で貸し出す）では、
-//! 呼び出し元が構築後にバッファを書き換える・行順を入れ替える・別の
-//! バッファへ差し替えるといった事故を `search` 側が検出できるかは
-//! 長さ照合とサンプリングに依存し、サンプリング対象外の位置への
-//! 書き換えは正常入力として静かに受理されグラフと `vectors` の対応が
-//! 崩れたまま誤った top-k を返しかねなかった（初出時の対応:
-//! サンプリング・フィンガープリント照合。指摘: そのサンプリング自体が
-//! 検出漏れの余地を残す）。`HnswIndex` が唯一の正本を所有する設計へ
-//! 変更したことで、`search` に「別バッファが渡される」という入力の
-//! クラス自体が存在しなくなり、照合ロジックなしに構造的に防げる。
-//!
-//! この設計変更により `build` 呼び出し 1 回あたり `n * dim * 4` バイトの
-//! 追加コピーが恒久的に発生する（768 次元 × 100 万行で 3 GB 級。旧設計が
-//! 避けていたコスト）。トレードオフとして受け入れた判断であり、#408 の
-//! 世代整合キャッシュ・#406 の並列構築で `VectorArena` 側が最初から
-//! `Arc<[f32]>` を持つ構成に変えられれば、このコピーは `Arc::clone`
-//! （参照カウントの増分のみ）に縮退できる——`arena.rs::VectorArena` は
-//! 本 Issue 時点で `vectors: Vec<f32>` のまま（`Arc` 化していない）ため、
-//! この縮退は #408 側の設計課題として申し送る。
-//!
-//! # 距離カーネル
-//!
-//! 距離（類似度）計算はすべて `hnsw/metric.rs` の [`HnswMetric`]（Issue #1997）
-//! 経由で呼ぶ。variant は内積（負の内積 <#> も再利用）・L2・Cosine・L1 で、内積は `kernel::dot`（`isa.rs` の実行時検出
-//! SIMD カーネルへの委譲経路）と同一の結果を返す。L2 は `-l2_sq`、Cosine は構築時に正規化したコピーとの内積。
-//! スコアは「大きいほど近い」（`kernel.rs::CandidateHit` と同じ規約。cosine
-//! 距離は呼び出し元が正規化済みベクトルを渡すことで内積に一致させる既存契約を
-//! 踏襲する）。将来の距離系 metric は距離の符号反転値を返し、この規約を保つ。
-//! ヒューリスティックの `d(e, q) < d(e, r)` は本モジュール内では metric の
-//! スコアで `score(e, q) > score(e, r)` と読み替える（内積なら `dot` の比較）。
-//!
-//! brute-force 側のコサイン距離は `kernel::cosine_top_k`（Issue #1987）にある。
-//! HNSW は Issue #1998 で内積・L2・Cosine に、Issue #1999 で L1 と負の内積（内積グラフの再利用）に対応した（親 #1996）。
-//!
-//! # 順序規約
-//!
-//! 候補ヒープの同点タイブレークは `kernel.rs::MinHeapItem` と同じ「スコア
-//! `total_cmp` 降順・同点は id（ノード番号）昇順」を踏襲する。`f32` は全順序を
-//! 持たないため `total_cmp` を使い、非有限値は構築入力の段で拒否する
-//! （[`HnswError::NonFiniteVector`]）ため探索段では常に有限値のみを比較する。
-//! ソートは安定ソート（`sort_by`）のみを使う（`sort_unstable_by` 系は
-//! `scripts/check_sort_determinism.sh` が禁止する）。入力ベクトルが有限
-//! （`NonFiniteVector` 検証済み）でも、有限な大きな `f32` 同士の積・総和は
-//! オーバーフロー（`Inf`）や `NaN` になり得るため、`dot` の呼び出し直後にも
-//! 結果が有限か検証し、非有限なら `HnswError::NonFiniteScore` として拒否する
-//! （codex-review #423 P1 指摘）。
-//!
-//! # レベル割当の決定性・非暗号 PRNG
-//!
-//! `assign_level` は本モジュール専用の xorshift64*（`benches/harness/rng.rs::
-//! DeterministicRng` と同アルゴリズム。`src/` からは bench harness を参照できない
-//! ため小さく複製する）を `seed` で初期化し、同一 `seed`・同一入力なら
-//! 完全に同一のグラフを構築する。**非暗号 PRNG であり、鍵・トークン等の
-//! セキュリティ用途に転用してはならない**（OWASP A02）。
-//!
-//! # 上限・untrusted 入力の扱い（coding-rust.md・security.md）
-//!
-//! `dim`・`vectors.len()` の整合、[`MAX_HNSW_NODES`]・[`MAX_LEVEL`] による上限、
-//! `HnswParams::validate` による `m`・`ef_construction`・`ef_search` の上限
-//! （[`MAX_M`]・[`MAX_EF`]）を構築前に検証する。オフセット計算は `checked_*`、
-//! ノード id 変換は `u32::try_from` を使い、スライス添字は `get()` のみで
-//! `unwrap`／`expect`／`[]` を使わない。`unsafe` は使わない。環境変数・feature flag
-//! による経路上書きは設けない（CORE-12 踏襲）。
+//! - ベクトルの所有方針: [`HnswIndex::build`] は借用した `&[f32]` からグラフを構築し、完了時に内容を
+//!   `Arc<[f32]>` へ 1 回コピーして自身が所有する。`search` は常にこの内部スナップショットのみを参照する
+//!   ため、構築後に呼び出し元がバッファを書き換えても結果は崩れない。代償は `n * dim * 4` バイトの恒久コピー。
+//! - 距離: [`HnswMetric`]（`hnsw/metric.rs`。内積・負の内積・L2・Cosine・L1）経由。L2 は `-l2_sq`、Cosine は
+//!   構築時に正規化したコピーとの内積。スコアは「大きいほど近い」（`kernel.rs::CandidateHit` と同じ規約）で、
+//!   `d(e, q) < d(e, r)` は `score(e, q) > score(e, r)` と読み替える。
+//! - 順序: 同点は `kernel.rs::MinHeapItem` と同じ「スコア `total_cmp` 降順・id 昇順」。ソートは安定ソートのみ
+//!   （`scripts/check_sort_determinism.sh` が `sort_unstable_by` 系を禁止）。有限入力でも積・総和は `Inf`／`NaN` に
+//!   なり得るため、`dot` 直後に有限性を検証し非有限なら `HnswError::NonFiniteScore` で拒否する。
+//! - 決定性: `assign_level` は xorshift64*（`benches/harness/rng.rs::DeterministicRng` の複製）で、同一 `seed`・
+//!   同一入力なら同一グラフ。**非暗号 PRNG でありセキュリティ用途に転用してはならない**（OWASP A02）。
+//! - 上限（untrusted 入力）: `dim`・`vectors.len()` の整合と [`MAX_HNSW_NODES`]・[`MAX_LEVEL`]・[`MAX_M`]・
+//!   [`MAX_EF`]（`HnswParams::validate`）を構築前に検証する。オフセットは `checked_*`、ノード id は `u32::try_from`、
+//!   添字は `get()` のみで、`unwrap`／`expect`／`[]`／`unsafe` と環境変数・feature flag による経路上書きは使わない（CORE-12 踏襲）。
 
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::fmt;
@@ -264,7 +200,7 @@ pub struct HnswWorkerStats {
     /// `link_lock_blocked` に数えた取得（`try_read`／`try_write` が
     /// `WouldBlock` を返しブロックする取得へ落ちた場合）のみ、実際に
     /// ロックが取れるまで `Instant` で計測した待ち時間の累積
-    /// （codex-review P2 指摘・PR #445: ロック競合が頭打ちの主要因かどうかを
+    /// （ロック競合が頭打ちの主要因かどうかを
     /// `busy` に対する割合で判定できるようにする。観測版
     /// `build_parallel_graph_observed` 限定の計装であり、成功する
     /// `try_read`／`try_write` 経路には追加の `Instant::now()` 呼び出しを
@@ -319,14 +255,11 @@ impl fmt::Display for Ratio {
 /// 既定値（`M=16`／`ef_construction=100`／`ef_search=64`）は ADR 起票 Issue #403
 /// に記載の本リポ採用値（非規範的な実装既定値。spec 側の確定値ではない）。
 ///
-/// `#[non_exhaustive]` は付与しない（codex-review P1 指摘・Issue #409・PR #435）:
-/// 既に公開済みの本構造体へ後付けで `#[non_exhaustive]` を付けると、外部クレートが
-/// 既存フィールドで構築する構造体リテラル（構造体更新構文を使わないもの含む）が
-/// コンパイル不能になり、それ自体が破壊的変更になる（`docs/design/
-/// error-enum-non-exhaustive-policy.md` と同じ判断）。可視カーディナリティ切替の
-/// 閾値比（Issue #409）は本構造体へフィールド追加せず、検証済みラッパー
-/// [`ValidatedHnswParams`] の private フィールド（`full_scan_ratio`）として持たせる
-/// ことで、本構造体の公開フィールド集合は変更しない。
+/// `#[non_exhaustive]` は付与しない: 公開済みの本構造体へ後付けすると、外部クレートが既存フィールドで
+/// 構築する構造体リテラル（構造体更新構文を使わないもの含む）がコンパイル不能になり、それ自体が
+/// 破壊的変更になる（`docs/design/error-enum-non-exhaustive-policy.md` と同じ判断）。可視カーディナリティ
+/// 切替の閾値比は本構造体へフィールド追加せず、検証済みラッパー [`ValidatedHnswParams`] の
+/// private フィールド（`full_scan_ratio`）として持たせ、公開フィールド集合を変えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HnswParams {
     /// 挿入後に各ノードが層 1 以上で保持する隣接数の目安（層 0 は `2*m` まで許容する。
@@ -407,25 +340,19 @@ impl HnswParams {
     }
 }
 
-/// [`HnswParams::validate`] を通過済みであることを型で保証するラッパー
-/// （codex-review P1 指摘・Issue #407・PR #433 追記）。
+/// [`HnswParams::validate`] を通過済みであることを型で保証するラッパー。
 ///
-/// フィールドは private のため、[`Self::new`]（[`HnswParams::validate`] を必ず経由する）
-/// 以外の経路では構築できない。`crate::search_engine::SearchEngineKind::Hnsw` の
-/// payload をこの型にすることで、不正な `HnswParams` を保持した `SearchEngineKind`・
-/// [`crate::hnsw::provider::HnswSearchProvider`] がそもそも型として存在しえなくなる
-/// （実行時エラー分類の流用・偽装ではなく、型システムで到達不能にする）。
+/// フィールドは private のため、[`Self::new`]（[`HnswParams::validate`] を必ず経由する）以外の経路では
+/// 構築できない。`crate::search_engine::SearchEngineKind::Hnsw` の payload をこの型にすることで、不正な
+/// `HnswParams` を保持した `SearchEngineKind`・[`crate::hnsw::provider::HnswSearchProvider`] が型として
+/// 存在しえなくなる（実行時エラー分類の流用・偽装ではなく、型システムで到達不能にする）。
 ///
-/// 可視カーディナリティ切替の閾値比 `full_scan_ratio`（Issue #409。既定 1/10。
-/// `sql::hnsw_cache::HnswIndexCache` が「可視候補数 ÷ 索引ノード数」の比が
-/// この値未満なら plain scan、以上ならマスク付き ANN 探索を選ぶ判定に使う）は
-/// 本ラッパーの private フィールドとして持つ（codex-review P1 指摘・Issue #409・
-/// PR #435 是正）。[`HnswParams`] へ直接フィールド追加すると、既に公開済みの
-/// 同構造体を使う外部クレートの構造体リテラルを破壊する（`#[non_exhaustive]`
-/// 後付けも同様に破壊的。`docs/design/error-enum-non-exhaustive-policy.md` と
-/// 同じ判断）ため、`ValidatedHnswParams` は元々 [`Self::new`] 経由でしか構築
-/// できない private フィールドの型であることを利用し、フィールド追加を非破壊に
-/// 収める。
+/// 可視カーディナリティ切替の閾値比 `full_scan_ratio`（既定 1/10。`sql::hnsw_cache::HnswIndexCache` が
+/// 「可視候補数 ÷ 索引ノード数」の比がこの値未満なら plain scan、以上ならマスク付き ANN 探索を選ぶ判定に
+/// 使う）は本ラッパーの private フィールドとして持つ。[`HnswParams`] へ直接フィールド追加すると、公開済みの
+/// 同構造体を使う外部クレートの構造体リテラルを破壊する（`#[non_exhaustive]` 後付けも同様。
+/// `docs/design/error-enum-non-exhaustive-policy.md` と同じ判断）ため、構築が [`Self::new`] 経由に限られる
+/// 本型へのフィールド追加で非破壊に収める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidatedHnswParams {
     params: HnswParams,
@@ -564,8 +491,7 @@ impl ValidatedHnswParams {
 
     /// `full_scan_ratio` だけを差し替えたコピーを返す。`ratio.denominator == 0`・
     /// `ratio.numerator > ratio.denominator` は [`HnswError::InvalidParams`] として
-    /// 拒否する（元 `HnswParams::validate` が担っていた検証をここへ移設。
-    /// Issue #409・codex-review P1 是正・PR #435）。
+    /// 拒否する（`HnswParams::validate` が担っていた検証をここで行う）。
     pub fn with_full_scan_ratio(mut self, ratio: Ratio) -> Result<Self, HnswError> {
         if ratio.denominator == 0 {
             return Err(HnswError::InvalidParams {
@@ -925,11 +851,10 @@ impl Adjacency for GraphBuilder {
     }
 }
 
-/// 構築済み HNSW グラフ。`build` 完了時に渡された `vectors` の内容を
-/// `Arc<[f32]>` として所有する（モジュール冒頭「ベクトルの所有方針」節・
-/// codex-review PR #430 P1 指摘対応）。`search` は呼び出し元からベクトルを
-/// 受け取らず、常にこの不変スナップショットのみを参照するため、長さ・
-/// 内容が食い違うバッファが渡されるという事故のクラス自体が存在しない。
+/// 構築済み HNSW グラフ。`build` 完了時に渡された `vectors` の内容を `Arc<[f32]>` として所有する
+/// （モジュール冒頭「ベクトルの所有方針」節）。`search` は呼び出し元からベクトルを受け取らず、
+/// 常にこの不変スナップショットのみを参照するため、長さ・内容が食い違うバッファが渡される事故の
+/// クラス自体が存在しない。
 #[derive(Debug)]
 pub struct HnswIndex {
     /// 距離（類似度）種別（Issue #1997。内積・L2・Cosine。`GraphBuilder` から引き継ぐ）。
@@ -1098,15 +1023,12 @@ fn node_vector_i8(vectors: &[i8], dim: usize, node: u32) -> Result<&[i8], HnswEr
     })
 }
 
-/// `search_layer` が呼び出しをまたいで再利用する visited 集合（世代カウンタ
-/// 方式）。挿入ごとに新規の `Vec<bool>` を割り当てて毎回ゼロ初期化すると、
-/// `build` は各挿入で少なくとも層 0 の `search_layer` を 1 回呼ぶため
-/// Σ_{i=1..N} O(i) = O(N^2) の初期化コストが積み上がる（codex-review #423
-/// P1 指摘）。本構造体は `epoch` 配列を挿入間で使い回し、リセットを
-/// カウンタのインクリメントだけの O(1) にすることでこれを避ける。
-/// `current` は `u64` とし、`build` 1 回あたりの呼び出し回数
-/// （高々 `N * (MAX_LEVEL+1)` 程度）に対して十分な余裕を持たせ、桁あふれ
-/// 処理そのものを不要にする（到達しない分岐を残さない）。
+/// `search_layer` が呼び出しをまたいで再利用する visited 集合（世代カウンタ方式）。挿入ごとに
+/// `Vec<bool>` を割り当てゼロ初期化すると、各挿入で少なくとも層 0 の `search_layer` を呼ぶ `build` は
+/// Σ_{i=1..N} O(i) = O(N^2) の初期化コストを負う。本構造体は `epoch` 配列を挿入間で使い回し、
+/// リセットをカウンタのインクリメントだけの O(1) にする。
+/// `current` は `u64` とし、`build` 1 回あたりの呼び出し回数（高々 `N * (MAX_LEVEL+1)` 程度）に対して
+/// 十分な余裕を持たせ、桁あふれ処理そのものを不要にする（到達しない分岐を残さない）。
 #[derive(Debug, Default)]
 pub(crate) struct VisitedScratch {
     epoch: Vec<u64>,
@@ -1316,13 +1238,10 @@ pub(crate) enum VisitedKind {
 pub struct NodeMask {
     words: Vec<u64>,
     len: usize,
-    /// 設定済みビット数（Issue #497）。`set` の増分でのみ更新する O(1)
-    /// カウンタ。`set` 以外に `words` を書き換える経路が無いことを前提に
-    /// 同期を保つ（`NodeMask` に unset API は存在しない）。旧実装は
-    /// `count_ones()` 呼び出しのたびに `words` を全語走査しており、これは
-    /// 避けたいビットマップ visited の `reset` と同じ O(N/64) オーダーで、
-    /// 「可視候補数で visited 実装を切り替える」判定にそのまま使うと自己
-    /// 矛盾になる（`docs/design/hnsw-search.md`「visited 集合の切替」節）。
+    /// 設定済みビット数。`set` の増分でのみ更新する O(1) カウンタで、`set` 以外に `words` を
+    /// 書き換える経路が無いことを前提に同期を保つ（`NodeMask` に unset API は存在しない）。
+    /// `count_ones()` ごとの全語走査は O(N/64) で、避けたいビットマップ visited の `reset` と同オーダーのため、
+    /// 「可視候補数で visited 実装を切り替える」判定には使えない（`docs/design/hnsw-search.md`「visited 集合の切替」節）。
     ones: usize,
 }
 
@@ -1467,63 +1386,23 @@ fn max_degree_for(params: &HnswParams, level: usize) -> usize {
 }
 
 impl GraphBuilder {
-    /// 全ノード挿入後の決定的な後始末パス。`insert_node`／`shrink_links` の
-    /// `protect` 引数（呼び出し時点のみの保護）だけでは、後続ノードの挿入が
-    /// 同じ近傍を再度枝刈りして到達不能ノードを生む残差ケースを閉じきれない
-    /// （`docs/design/hnsw-graph-construction.md`「逆方向リンクの到達性保証」
-    /// 節参照）。各層でエントリポイントから BFS
-    /// し、到達できないノードが残っていれば、その層の到達済み集合中で最も
-    /// 近い（`dot` が最大の）ノードへ双方向リンクを追加して修復する。
+    /// 全ノード挿入後の決定的な後始末パス。`insert_node`／`shrink_links` の `protect`（呼び出し
+    /// 時点のみの保護）では閉じきれない到達不能ノードの残差を、各層でエントリポイントから BFS して修復する
+    /// （`docs/design/hnsw-graph-construction.md`「逆方向リンクの到達性保証」節）。未到達ノードは、
+    /// その層の到達済み集合中で最も近い（`dot` が最大の）ノードへ双方向リンクを張って直す。
     ///
-    /// # 2 フェーズ構成（計算量の上限。codex-review #423 P1 指摘）
+    /// 2 フェーズ構成で計算量を抑える。
+    /// - フェーズ 1: 未到達ノードを 1 ノードずつ `shrink_links`・`protect` つきで修復し、毎回 BFS を
+    ///   やり直す（バッチ適用は無関係なノードの唯一の経路を壊し得るため）。反復回数は入力規模に
+    ///   依存しない絶対上限 [`PRECISE_REPAIR_CAP`] で打ち切る（計算量 DoS 対策）。
+    /// - フェーズ 2: 残る未到達ノードを id 昇順の片方向チェーン（`entry -> remaining[0] -> ...`）で
+    ///   連結し、`connect` 直後に `shrink_links` を掛ける。各ノードの増分次数は高々 1 のため
+    ///   1 ノード O(`max_degree`)・全体 O(remaining.len()) で次数上限も保てる。entry への
+    ///   `shrink_links` が既存リンクを 1 本落とし得る点はフェーズ 1 と同じ性質。
     ///
-    /// 検証の過程で、`shrink_links` によるヒューリスティック再選択を修復
-    /// バッチとして複数ノードへ一括適用すると、ある未到達ノードを直すための
-    /// 枝刈りが**無関係な別の**既存ノードの唯一の到達経路を巻き込んで壊し、
-    /// 新たな到達不能ノードを生む whack-a-mole が起こり得ることが分かった。
-    /// そのためフェーズ 1 は 1 ノードずつ確定的に修復し、直後に BFS を
-    /// やり直して次の未到達ノード（新たに生まれたものを含む）を選ぶ
-    /// ワークリスト方式を取る（`shrink_links`・`protect` つきで次数上限を
-    /// 維持する厳密な修復）。この「全体 BFS ＋ 到達済み全ノードとの `dot`
-    /// 計算」を伴う反復は、旧実装では上限を `member_count` の定数倍として
-    /// おり、残差の多い入力（重複ベクトルが多い adversarial な入力等）では
-    /// 反復回数・1 反復あたりのコストの双方が入力規模に比例して膨らみ、
-    /// 少なくとも O(N^2) 相当となって `MAX_HNSW_NODES`（100 万）まで受理
-    /// する構築 API 全体を計算量 DoS にさらしていた。フェーズ 1 の反復回数は
-    /// 入力規模に依存しない小さな絶対上限 [`PRECISE_REPAIR_CAP`] に固定し、
-    /// それを超えて残る未到達ノードはフェーズ 2 が閉じる。
-    ///
-    /// フェーズ 2 は残存ノードを id 昇順の**片方向チェーン**（`entry ->
-    /// remaining[0] -> remaining[1] -> ...`）として連結するだけで残りを
-    /// 閉じる。旧実装（全残存ノードをエントリポイントへ直結）は
-    /// (1) `connect` の重複検査（`Vec::contains`）を経てエントリポイントの
-    /// 隣接リストが残存ノード数に比例して伸び続け二次関数的コストになる
-    /// （Bugbot 指摘）、(2) `shrink_links` を一切呼ばないため次数が
-    /// `max_degree` を大幅に超え得る（codex-review #423 P1 指摘）、という
-    /// 2 つの問題を持っていた。チェーン方式では各ノードが新たに得る次数は
-    /// 高々 1（チェーンの「出発点」役を一度だけ務める）なので、
-    /// `connect` 直後に `shrink_links` を掛けても 1 ノードあたり
-    /// O(`max_degree`) に収まり、全体で O(remaining.len()) を保ったまま
-    /// 次数上限も維持できる。`shrink_links` は「次数が上限を超えていれば
-    /// `protect` を強制的に残しつつヒューリスティックで上限内へ再選択し、
-    /// 超えていなければ何もしない」契約（同関数のドキュメンテーション
-    /// コメント参照）を持つため、チェーンの起点を entry の現在の次数に
-    /// 関わらず常に選べる（"余裕があるか" を事前に走査する必要がなく、
-    /// 失敗しうる分岐も生まれない）。entry への `shrink_links` 適用が
-    /// entry の既存リンクを 1 本犠牲にし得る点は、フェーズ 1 が到達済み
-    /// 任意ノードへ毎回同じ `shrink_links` を適用しているのと同じ性質の
-    /// リスクであり、新たに導入するものではない。フェーズ 1 の上限を
-    /// 入力非依存の定数に保つことで、層あたりの
-    /// 総コストは O(`PRECISE_REPAIR_CAP` * N + N) に収まり、`MAX_LEVEL` も
-    /// 定数上限（32）であるため `HnswIndex::build` 全体では入力規模に対し
-    /// ほぼ線形（N log N 契約の範囲内）に収まる。
-    /// `threads` は最近傍探索フェーズ（下記 [`repair_reachability_inner`]
-    /// (Self::repair_reachability_inner) 「Issue #449」節）の並列度上限。
-    /// 呼び出し元（`build_inner`・`parallel_build::freeze`）が
-    /// [`HnswIndex::build_with_threads`] 等から引き継いだ構築スレッド数を
-    /// そのまま渡す契約（`WorkerBudgetGuard` の追加取得は行わない——下記
-    /// [`repair_reachability_inner`](Self::repair_reachability_inner)
-    /// 「Issue #449」節の「予算引き継ぎ方針」参照）。
+    /// 層あたりの総コストは O(`PRECISE_REPAIR_CAP` * N + N)、`MAX_LEVEL` は定数上限（32）。
+    /// `threads` は最近傍探索フェーズ（[`repair_reachability_inner`](Self::repair_reachability_inner)）の
+    /// 並列度上限。呼び出し元が構築スレッド数をそのまま渡す契約で、`WorkerBudgetGuard` の追加取得はしない。
     fn repair_reachability(
         &mut self,
         dim: usize,
@@ -1551,130 +1430,25 @@ impl GraphBuilder {
         self.repair_reachability_inner::<true>(dim, vectors, threads)
     }
 
-    /// 全ノード挿入後の決定的な後始末パス。`insert_node`／`shrink_links` の
-    /// `protect` 引数（呼び出し時点のみの保護）だけでは、後続ノードの挿入が
-    /// 同じ近傍を再度枝刈りして到達不能ノードを生む残差ケースを閉じきれない
-    /// （`docs/design/hnsw-graph-construction.md`「逆方向リンクの到達性保証」
-    /// 節参照）。各層でエントリポイントから BFS
-    /// し、到達できないノードが残っていれば、その層の到達済み集合中で最も
-    /// 近い（`dot` が最大の）ノードへ双方向リンクを追加して修復する。
+    /// 全ノード挿入後の到達性修復の本体。契約・2 フェーズ構成・計算量の上限は
+    /// [`repair_reachability`](Self::repair_reachability) と同じ（`docs/design/hnsw-graph-construction.md`
+    /// 「逆方向リンクの到達性保証」節）。
     ///
-    /// # 2 フェーズ構成（計算量の上限。codex-review #423 P1 指摘）
-    ///
-    /// 検証の過程で、`shrink_links` によるヒューリスティック再選択を修復
-    /// バッチとして複数ノードへ一括適用すると、ある未到達ノードを直すための
-    /// 枝刈りが**無関係な別の**既存ノードの唯一の到達経路を巻き込んで壊し、
-    /// 新たな到達不能ノードを生む whack-a-mole が起こり得ることが分かった。
-    /// そのためフェーズ 1 は 1 ノードずつ確定的に修復し、直後に BFS を
-    /// やり直して次の未到達ノード（新たに生まれたものを含む）を選ぶ
-    /// ワークリスト方式を取る（`shrink_links`・`protect` つきで次数上限を
-    /// 維持する厳密な修復）。この「全体 BFS ＋ 到達済み全ノードとの `dot`
-    /// 計算」を伴う反復は、旧実装では上限を `member_count` の定数倍として
-    /// おり、残差の多い入力（重複ベクトルが多い adversarial な入力等）では
-    /// 反復回数・1 反復あたりのコストの双方が入力規模に比例して膨らみ、
-    /// 少なくとも O(N^2) 相当となって `MAX_HNSW_NODES`（100 万）まで受理
-    /// する構築 API 全体を計算量 DoS にさらしていた。フェーズ 1 の反復回数は
-    /// 入力規模に依存しない小さな絶対上限 [`PRECISE_REPAIR_CAP`] に固定し、
-    /// それを超えて残る未到達ノードはフェーズ 2 が閉じる。
-    ///
-    /// フェーズ 2 は残存ノードを id 昇順の**片方向チェーン**（`entry ->
-    /// remaining[0] -> remaining[1] -> ...`）として連結するだけで残りを
-    /// 閉じる。旧実装（全残存ノードをエントリポイントへ直結）は
-    /// (1) `connect` の重複検査（`Vec::contains`）を経てエントリポイントの
-    /// 隣接リストが残存ノード数に比例して伸び続け二次関数的コストになる
-    /// （Bugbot 指摘）、(2) `shrink_links` を一切呼ばないため次数が
-    /// `max_degree` を大幅に超え得る（codex-review #423 P1 指摘）、という
-    /// 2 つの問題を持っていた。チェーン方式では各ノードが新たに得る次数は
-    /// 高々 1（チェーンの「出発点」役を一度だけ務める）なので、
-    /// `connect` 直後に `shrink_links` を掛けても 1 ノードあたり
-    /// O(`max_degree`) に収まり、全体で O(remaining.len()) を保ったまま
-    /// 次数上限も維持できる。`shrink_links` は「次数が上限を超えていれば
-    /// `protect` を強制的に残しつつヒューリスティックで上限内へ再選択し、
-    /// 超えていなければ何もしない」契約（同関数のドキュメンテーション
-    /// コメント参照）を持つため、チェーンの起点を entry の現在の次数に
-    /// 関わらず常に選べる（"余裕があるか" を事前に走査する必要がなく、
-    /// 失敗しうる分岐も生まれない）。entry への `shrink_links` 適用が
-    /// entry の既存リンクを 1 本犠牲にし得る点は、フェーズ 1 が到達済み
-    /// 任意ノードへ毎回同じ `shrink_links` を適用しているのと同じ性質の
-    /// リスクであり、新たに導入するものではない。フェーズ 1 の上限を
-    /// 入力非依存の定数に保つことで、層あたりの
-    /// 総コストは O(`PRECISE_REPAIR_CAP` * N + N) に収まり、`MAX_LEVEL` も
-    /// 定数上限（32）であるため `HnswIndex::build` 全体では入力規模に対し
-    /// ほぼ線形（N log N 契約の範囲内）に収まる。
-    ///
-    /// # 観測分離（`OBSERVE`。Issue #447）
-    ///
-    /// `OBSERVE` を `const` ジェネリックにすることで、`OBSERVE=false`
-    /// （[`repair_reachability`](Self::repair_reachability) 経由。`build`・
-    /// `build_with_threads`・`parallel_build::freeze` が使う非観測経路）では
-    /// 単相化によって計測分岐・`Instant::now()`・カウンタ更新のコードが
-    /// 一切残らない（PR #445 の `BuildGraph::observe` 分岐と同じ方針）。
-    /// `OBSERVE=true`（[`repair_reachability_observed`]
-    /// (Self::repair_reachability_observed) 経由）でのみ [`HnswRepairStats`]
-    /// を採取する。グラフ操作の順序・比較・タイブレークは `OBSERVE` の値に
-    /// 関わらず完全に同一（観測が挙動へ影響しない）。
-    /// 入力非依存の定数に保つことで、層あたりの
-    /// 総コストは O(`PRECISE_REPAIR_CAP` * N + N) に収まり、`MAX_LEVEL` も
-    /// 定数上限（32）であるため `HnswIndex::build` 全体では入力規模に対し
-    /// ほぼ線形（N log N 契約の範囲内）に収まる。
-    ///
-    /// # 観測分離（`OBSERVE`。Issue #447）
-    ///
-    /// `OBSERVE` を `const` ジェネリックにすることで、`OBSERVE=false`
-    /// （[`repair_reachability`](Self::repair_reachability) 経由。`build`・
-    /// `build_with_threads`・`parallel_build::freeze` が使う非観測経路）では
-    /// 単相化によって計測分岐・`Instant::now()`・カウンタ更新のコードが
-    /// 一切残らない（PR #445 の `BuildGraph::observe` 分岐と同じ方針）。
-    /// `OBSERVE=true`（[`repair_reachability_observed`]
-    /// (Self::repair_reachability_observed) 経由）でのみ [`HnswRepairStats`]
-    /// を採取する。グラフ操作の順序・比較・タイブレークは `OBSERVE` の値に
-    /// 関わらず完全に同一（観測が挙動へ影響しない）。
-    ///
-    /// # 探索の並列化（`threads`。Issue #449）
-    ///
-    /// フェーズ 1 の各反復が行う「到達済み集合内の最近傍探索」（`dot` を
-    /// 到達済みノード数だけ計算する読み取り専用の走査）を、`threads` を
-    /// 上限に [`nearest_reachable`] へ分割・並列実行させる。修復先の決定
-    /// （`connect`／`shrink_links` の可変更新）自体は本メソッドが逐次のまま
-    /// 適用するため、`&mut self` の借用規則を破らずに済む（探索＝不変借用の
-    /// 読み取り専用ヘルパ、結線＝可変借用の逐次適用、という 2 相構成）。
-    ///
-    /// 並列度は [`repair_workers_for`] が
-    /// `crate::parallel_search::thread_count_for`（検索側の並列度決定と同一
-    /// 関数）を経由して決める——`threads==1`（`build`・`build_with_threads`
-    /// の縮退経路）では常に 1 に縮退し、[`nearest_reachable`] はワーカーを
-    /// 一切起動しない逐次経路のみを通る。`WorkerBudgetGuard`
-    /// （`parallel_search.rs`）の追加取得はここでは行わない——呼び出し元
-    /// （`HnswIndex::build_parallel`／`build_parallel_with_precision`）が
-    /// 構築全体（並列挿入フェーズを含む）にわたって保持済みの予算を
-    /// `threads` としてそのまま引き継ぐ契約であり、二重に予算を計上しない
-    /// ため（`build_with_threads`〔明示スレッド数指定〕の並列挿入フェーズも
-    /// 同様に追加取得なしで `threads` 本を起動する既存契約に揃えた）。
-    ///
-    /// 探索フェーズの比較・タイブレークはモジュール冒頭「順序規約」（スコア
-    /// `total_cmp` 降順・同点は id 昇順）に従い、この規約は全順序を成す
-    /// （[`better_repair_candidate`] 参照）。全順序であることから、到達済み
-    /// 集合をどう分割し・各ワーカーの局所最良をどの順序で縮約しても、
-    /// 最終的に選ばれる修復先ノードは分割・縮約の順序に依存せず一意に
-    /// 定まる——`threads` の値によらず本メソッドが返すグラフはビット同一
-    /// になる（`docs/design/rrf-tie-break-determinism.md`「維持すべき不変
-    /// 条件」と同方針。`crates/engine/src/hnsw.rs` 内 `#[cfg(test)] mod tests`
-    /// の `repair_reachability_inner` 完全一致テストで機械検証する）。
-    ///
-    /// # 冗長な BFS の省略（Issue #449）
-    ///
-    /// フェーズ 1 の各反復は必ず BFS（[`bfs_reachable_mask`]）から始まる。
-    /// フェーズ 1 が「未到達ノードが見つからず `break`」で終わった場合、
-    /// その `break` 直前に計算した BFS 結果はグラフを一切変更していない
-    /// 状態のまま得られたものであり、フェーズ 2 が使う到達集合と完全に
-    /// 一致する（フェーズ 1・フェーズ 2 とも同じ `entry` から同じグラフに
-    /// 対して BFS するため）。よってこの場合はフェーズ 2 の BFS を再実行
-    /// せず、フェーズ 1 最終反復の結果をそのまま使い回す。逆に、フェーズ 1
-    /// が反復回数の上限まで完走した場合は最終反復で必ず結線（`connect`／
-    /// `shrink_links`）が起きているため、フェーズ 2 は BFS を再実行して
-    /// グラフの最新状態を反映する（`mutated_since_bfs` フラグで判定）。
-    /// グラフの出力自体はこの省略の前後で変わらない（省略するのは「変更が
-    /// 無いと分かっている再計算」のみ）。
+    /// - `OBSERVE`: `const` ジェネリック。`false`（`repair_reachability` 経由の非観測経路）では単相化により
+    ///   計測分岐・`Instant::now()`・カウンタ更新が残らず、`true`（[`repair_reachability_observed`]
+    ///   (Self::repair_reachability_observed) 経由）でだけ [`HnswRepairStats`] を採取する。
+    ///   グラフ操作の順序・比較・タイブレークは `OBSERVE` によらず同一。
+    /// - `threads`: フェーズ 1 の「到達済み集合内の最近傍探索」（読み取り専用の `dot` 走査）を
+    ///   [`nearest_reachable`] へ分割・並列実行する上限。並列度は [`repair_workers_for`]
+    ///   （検索側と同じ `crate::parallel_search::thread_count_for`）が決め、`threads==1` では逐次経路のみを通る。
+    ///   `WorkerBudgetGuard` は追加取得せず、呼び出し元が構築全体で保持済みの予算を引き継ぐ（二重計上しない）。
+    ///   修復先の結線（`connect`／`shrink_links`）は本メソッドが逐次適用する（`&mut self` の借用規則を守る）。
+    /// - 決定性: 比較・タイブレークはモジュール冒頭「順序規約」（スコア `total_cmp` 降順・同点は id 昇順）に
+    ///   従い全順序を成す（[`better_repair_candidate`]）。分割・縮約の順序によらず修復先は一意で、
+    ///   `threads` の値によらずグラフはビット同一（`repair_reachability_inner` 完全一致テストで検証）。
+    /// - BFS の再利用: フェーズ 1 が「未到達なし」で終わった場合、直前の BFS 結果はフェーズ 2 の到達集合と
+    ///   一致するので再実行しない。反復上限まで完走した場合は最終反復で結線済みのため再実行する
+    ///   （`mutated_since_bfs` で判定）。出力は変わらない。
     fn repair_reachability_inner<const OBSERVE: bool>(
         &mut self,
         dim: usize,
@@ -2048,30 +1822,21 @@ impl GraphBuilder {
         }
     }
 
-    /// `node` の層 `level` における隣接数が次数上限を超えていれば、その隣接集合
-    /// 全体へヒューリスティック近傍選択を再適用して上限内へ縮退させる
-    /// （Algorithm 1 の「次数上限超過時の再選択」段）。
+    /// `node` の層 `level` における隣接数が次数上限を超えていれば、その隣接集合全体へ
+    /// ヒューリスティック近傍選択を再適用して上限内へ縮退させる（Algorithm 1 の「次数上限超過時の再選択」段）。
     ///
-    /// `protect` は、この呼び出し直前に `insert_node` が `node <-> protect` へ
-    /// 張ったばかりの逆方向リンク先（新規挿入ノード自身）。ヒューリスティックが
-    /// `protect` を枝刈りしてしまうと、新規ノードへの唯一の入口だった逆方向
-    /// リンクが失われ、エントリポイントからの到達路が残らないまま孤立し得る
-    /// （挿入ノードは自身の外向きリンクは持つが、探索はエントリポイントから
-    /// 既存ノードの隣接リストを辿って到達するため入方向のリンクが要る）。
-    /// ヒューリスティック選択後に `protect` が漏れて
-    /// いれば、選択済み集合中で最もスコアが低い（＝末尾の）要素と差し替えて
-    /// 強制的に残す。
+    /// `protect` は、この呼び出し直前に `insert_node` が `node <-> protect` へ張ったばかりの逆方向
+    /// リンク先（新規挿入ノード自身）。枝刈りされると新規ノードへの唯一の入口が失われ、エントリポイント
+    /// からの到達路が残らないまま孤立し得る（探索は既存ノードの隣接リストを辿るため入方向のリンクが要る）。
+    /// ヒューリスティック選択後に `protect` が漏れていれば、選択済み集合中で最もスコアが低い（＝末尾の）
+    /// 要素と差し替えて強制的に残す。
     ///
-    /// この保証は「`protect` の挿入時点で選ばれた各近傍が `protect` への逆方向
-    /// リンクを保持する」ことのみを担保する insertion-time の不変条件であり、
-    /// 後続の別ノード挿入がこれらの近傍を再度 `shrink_links` する際に `protect`
-    /// が漏れる余地までは塞がない（グローバルな到達性の恒久保証ではない）。
-    /// 全ノード挿入後に残るその残差ケースは `HnswIndex::build` 末尾の
-    /// [`Self::repair_reachability`] が閉じる（この関数自体は呼ばない。
-    /// 呼ぶと、他の未到達ノードを直すための枝刈りが無関係な第三のノードの
-    /// 唯一の到達経路を巻き込んで壊す whack-a-mole が起こり得るため）。
-    /// 詳細は `docs/design/hnsw-graph-construction.md`
-    /// 「逆方向リンクの到達性保証」節参照。
+    /// この保証は「`protect` の挿入時点で選ばれた各近傍が `protect` への逆方向リンクを保持する」ことのみを
+    /// 担保する insertion-time の不変条件で、後続の別ノード挿入がこれらの近傍を再度 `shrink_links` する際に
+    /// `protect` が漏れる余地は塞がない（グローバルな到達性の恒久保証ではない）。その残差は全ノード挿入後に
+    /// `HnswIndex::build` 末尾の [`Self::repair_reachability`] が閉じる。本関数自体でその修復を行わないのは、
+    /// 他の未到達ノードを直す枝刈りが無関係な第三のノードの唯一の到達経路を壊す whack-a-mole を避けるため
+    /// （詳細は `docs/design/hnsw-graph-construction.md`「逆方向リンクの到達性保証」節）。
     fn shrink_links(
         &mut self,
         node: u32,
@@ -2279,9 +2044,8 @@ impl HnswIndex {
         let n = validate_build_input(&params, dim, vectors)?;
 
         // `vectors` の不変スナップショットを取り、以降 `search` はこれのみを
-        // 参照する（モジュール冒頭「ベクトルの所有方針」節・codex-review PR
-        // #430 P1 指摘対応。呼び出し元が構築後に借用元バッファを書き換えても
-        // この Arc の中身は変化しない）。
+        // 参照する（モジュール冒頭「ベクトルの所有方針」節。呼び出し元が構築後に
+        // 借用元バッファを書き換えてもこの Arc の中身は変化しない）。
         let owned_vectors: Arc<[f32]> = Arc::from(vectors);
         let mut builder = GraphBuilder {
             metric,
@@ -2404,29 +2168,22 @@ impl HnswIndex {
         })
     }
 
-    /// [`build`](Self::build) と同じグラフを、要素単位ロック（ノードごとの
-    /// `RwLock`）とエントリポイント更新のみの排他で並列構築する（Issue #406・
-    /// 親 #402。pgvector `hnswbuild.c` のロック粒度設計・qdrant の逐次
-    /// プレフィックス方式を参考にした。手法名のみ参照でコード転記はしない）。
+    /// [`build`](Self::build) と同じグラフを、要素単位ロック（ノードごとの `RwLock`）とエントリポイント
+    /// 更新のみの排他で並列構築する（pgvector `hnswbuild.c` のロック粒度設計・qdrant の逐次プレフィックス
+    /// 方式を参考にした。手法名のみ参照でコード転記はしない）。
     ///
-    /// `threads == 1` または `n <= `[`SEQUENTIAL_PREFIX_NODES`] の場合は
-    /// [`build`](Self::build) と完全に同一のグラフを返す（内部実装は
-    /// `parallel_build::build_parallel_graph` に委譲せず [`build`](Self::build)
-    /// をそのまま呼ぶ）。`threads >= 2` かつ `n > `[`SEQUENTIAL_PREFIX_NODES`]
-    /// の場合、先頭 [`SEQUENTIAL_PREFIX_NODES`] 件は逐次挿入し、残りを
-    /// `AtomicUsize` によるワークスティール方式で並列挿入する——挿入順が
-    /// 非決定的になるため、構築されるグラフの**形状**は同一 `seed` でも
-    /// run-to-run で変わり得る（レベル割当は並列フェーズ開始前に `seed` から
-    /// 逐次確定するため不変。[`HnswIndex::search`] の決定性契約「同一索引・
-    /// 同一クエリで再現」自体は不変。詳細は `docs/design/hnsw-parallel-build.md`
-    /// 参照）。
+    /// `threads == 1` または `n <= `[`SEQUENTIAL_PREFIX_NODES`] の場合は [`build`](Self::build) を
+    /// そのまま呼び、完全に同一のグラフを返す。`threads >= 2` かつ `n > `[`SEQUENTIAL_PREFIX_NODES`] では
+    /// 先頭 [`SEQUENTIAL_PREFIX_NODES`] 件を逐次挿入し、残りを `AtomicUsize` によるワークスティール方式で
+    /// 並列挿入する。挿入順が非決定的になるため、グラフの**形状**は同一 `seed` でも run-to-run で変わり得る
+    /// （レベル割当は並列フェーズ開始前に `seed` から逐次確定するため不変。[`HnswIndex::search`] の
+    /// 決定性契約「同一索引・同一クエリで再現」も不変。詳細は `docs/design/hnsw-parallel-build.md`）。
     ///
     /// # エラー
     ///
-    /// `threads == 0` または `threads > `[`MAX_BUILD_THREADS`] は
-    /// [`HnswError::InvalidParams`]。構築ワーカーの panic・ロック poison は
-    /// [`HnswError::WorkerPanicked`]（fail-closed。部分的に結線された索引を
-    /// `Ok` で返さない）。
+    /// `threads == 0` または `threads > `[`MAX_BUILD_THREADS`] は [`HnswError::InvalidParams`]。
+    /// 構築ワーカーの panic・ロック poison は [`HnswError::WorkerPanicked`]
+    /// （fail-closed。部分的に結線された索引を `Ok` で返さない）。
     pub fn build_with_threads(
         params: HnswParams,
         dim: u32,
@@ -2508,47 +2265,26 @@ impl HnswIndex {
         )
     }
 
-    /// [`build_with_threads`](Self::build_with_threads) と同一アルゴリズム・
-    /// 同一エラー契約を共有しつつ、段別の壁時間・ワーカー統計
-    /// （[`HnswBuildProfile`]）を合わせて返す観測版（Issue #406 追記:
-    /// 8→12 スレッド頭打ち要因の切り分け計測。`docs/design/
-    /// hnsw-parallel-build.md` 参照）。
+    /// [`build_with_threads`](Self::build_with_threads) と同一アルゴリズム・同一エラー契約を共有しつつ、
+    /// 段別の壁時間・ワーカー統計（[`HnswBuildProfile`]）を合わせて返す観測版（8→12 スレッド頭打ち要因の
+    /// 切り分け計測用。`docs/design/hnsw-parallel-build.md` 参照）。
     ///
-    /// `threads == 1` または `n <= `[`SEQUENTIAL_PREFIX_NODES`] の縮退経路
-    /// （[`build`](Self::build) をそのまま呼ぶ）に限り
-    /// [`build_with_threads`](Self::build_with_threads) と完全に同一のグラフを
-    /// 返す。`threads >= 2` かつ `n > `[`SEQUENTIAL_PREFIX_NODES`] の並列経路は
-    /// ワークスティールに依存するため、[`build_with_threads`]
-    /// (Self::build_with_threads) と同様グラフの**形状**が run-to-run で
-    /// 変わり得る（この非決定性自体は観測の有無に関わらない
-    /// `build_with_threads` 既存の契約。モジュール `parallel_build` 冒頭
-    /// 「決定性の範囲」節参照）。
+    /// `threads == 1` または `n <= `[`SEQUENTIAL_PREFIX_NODES`] の縮退経路（[`build`](Self::build) を
+    /// そのまま呼ぶ）に限り、[`build_with_threads`](Self::build_with_threads) と完全に同一のグラフを返す。
+    /// 並列経路はワークスティールに依存し、グラフの**形状**が run-to-run で変わり得る
+    /// （観測の有無によらない既存の契約。`parallel_build` 冒頭「決定性の範囲」節）。
     ///
-    /// 呼び出し先（`parallel_build::build_parallel_graph_observed`）は
-    /// `build_parallel_graph` と別の実装だが、ノード挿入・凍結・修復の
-    /// アルゴリズム本体（`insert_node_locked`・`assemble_graph`・
-    /// `repair_reachability`）は完全に共有する関数をそのまま呼ぶ。ただし
-    /// 段別計測のため `BuildGraph` のノードロック取得を `try_read`/
-    /// `try_write` → block の二段化にする計装を追加しており、この計装は
-    /// 観測版（`observe=true`）のみに閉じ、非観測版
-    /// （[`build_with_threads`](Self::build_with_threads) が使う
-    /// `observe=false`）には一切波及しない（`parallel_build::BuildGraph::
-    /// observe` 参照。レビュー指摘 P1-A）。したがって
-    /// `build_with_threads_one_matches_sequential_build_exactly` 等の既存
-    /// 完全一致テストは非観測版のみを対象にするため無変更のまま green だが、
-    /// 「ロック取得順序・待ち時間まで非観測版と厳密に同一」であることは
-    /// 主張しない（グラフの構築結果・poison 判定は同一）。
-    ///
-    /// `threads == 1` または `n <= `[`SEQUENTIAL_PREFIX_NODES`] の縮退経路
-    /// （[`build`](Self::build) を呼ぶ）では、計測できる段の区切りが
-    /// 存在しないため所要時間の全量を `sequential_prefix` へ積み、
-    /// `workers` は空のままにする（縮退の事実がプロファイルから分かる）。
+    /// ノード挿入・凍結・修復の本体（`insert_node_locked`・`assemble_graph`・`repair_reachability`）は
+    /// `build_parallel_graph` と共有する。段別計測のため `BuildGraph` のノードロック取得を
+    /// `try_read`/`try_write` → block の二段化にする計装を持つが、観測版（`observe=true`）に閉じて
+    /// 非観測版には波及しない（`parallel_build::BuildGraph::observe` 参照）。構築結果・poison 判定は同一で、
+    /// ロック取得順序・待ち時間まで同一とは主張しない。縮退経路では計測できる段の区切りが無いため
+    /// 所要時間の全量を `sequential_prefix` へ積み、`workers` は空のままにする。
     ///
     /// # エラー
     ///
-    /// [`build_with_threads`](Self::build_with_threads) と同一（`threads` の
-    /// 範囲外は [`HnswError::InvalidParams`]、ワーカー panic・ロック poison は
-    /// [`HnswError::WorkerPanicked`]）。
+    /// [`build_with_threads`](Self::build_with_threads) と同一（`threads` の範囲外は
+    /// [`HnswError::InvalidParams`]、ワーカー panic・ロック poison は [`HnswError::WorkerPanicked`]）。
     pub fn build_with_threads_observed(
         params: HnswParams,
         dim: u32,
@@ -2594,27 +2330,17 @@ impl HnswIndex {
     }
 
     /// [`build_with_threads`](Self::build_with_threads) のスレッド数を
-    /// [`crate::parallel_search::ParallelSearchProvider`] と同じ決定方法
-    /// （`thread_count_for` による行数依存の並列度算出・プロセス全体の
-    /// `WorkerBudgetGuard` による同時実行間の調停）で自動的に決める（Issue
-    /// #406 要件 5。#407／#408 の既定結線先はこちら）。決定された並列度が
-    /// 1 以下、またはグローバル予算を確保できなかった場合は
-    /// [`build`](Self::build)（逐次・完全決定的）へ縮退する（`ParallelSearchProvider`
-    /// と同じ「並列度を落とすだけで失敗させない」縮退規則）。
+    /// [`crate::parallel_search::ParallelSearchProvider`] と同じ決定方法（`thread_count_for` による
+    /// 行数依存の並列度算出・プロセス全体の `WorkerBudgetGuard` による同時実行間の調停）で自動的に
+    /// 決める。決定された並列度が 1 以下、またはグローバル予算を確保できなかった場合は
+    /// [`build`](Self::build)（逐次・完全決定的）へ縮退する（並列度を落とすだけで失敗させない）。
     ///
-    /// `thread_count_for` は検索側の `MIN_ROWS_PER_THREAD`（1,024）を
-    /// 1 スレッドあたりの担当行数の下限として使う（`available_parallelism`
-    /// と `row_count / MIN_ROWS_PER_THREAD` の小さい方）ため、実質的な並列化
-    /// 閾値は `MIN_ROWS_PER_THREAD * 2`（2,048。`available_parallelism >= 2`
-    /// の環境で `desired >= 2` になる最小の `n`）であり、本メソッドが別途
-    /// 課す [`SEQUENTIAL_PREFIX_NODES`]（256）より大きい。したがって
-    /// `n` が 257..2047 の範囲では [`build_with_threads`](Self::
-    /// build_with_threads) に明示的なスレッド数を渡せば並列化されるが、
-    /// 本メソッドは検索側の閾値をそのまま流用する設計判断により逐次へ
-    /// 縮退する（構築 1 ノードあたりのコストは検索 1 クエリの `dot` 計算
-    /// より大幅に重いため、この閾値が構築にとって保守的すぎる可能性は
-    /// 残るが、#407／#408 が実運用で結線する際に単一の決定方法を共有する
-    /// 利点を優先した。見直しが必要になれば構築専用の閾値を別途持たせる）。
+    /// `thread_count_for` は検索側の `MIN_ROWS_PER_THREAD`（1,024）を 1 スレッドあたりの担当行数の
+    /// 下限に使うため、実質的な並列化閾値は `MIN_ROWS_PER_THREAD * 2`（2,048）で、
+    /// [`SEQUENTIAL_PREFIX_NODES`]（256）より大きい。したがって `n` が 257..2047 では
+    /// [`build_with_threads`](Self::build_with_threads) に明示的なスレッド数を渡せば並列化されるが、
+    /// 本メソッドは検索側の閾値を流用する設計判断により逐次へ縮退する（構築は検索 1 クエリより重く
+    /// 閾値が保守的すぎる可能性はあるが、単一の決定方法の共有を優先する。必要なら構築専用の閾値を持たせる）。
     pub fn build_parallel(
         params: HnswParams,
         dim: u32,
@@ -2693,51 +2419,25 @@ impl HnswIndex {
         result
     }
 
-    /// [`Self::greedy_descend`] のマスク付き版（Issue #431・codex-review P0
-    /// 是正）。構築経路（`insert_node`）はマスクを持たないため引き続き
-    /// `greedy_descend` を直接使い、本関数は探索経路（[`Self::search_masked`]）
-    /// 専用とする。
+    /// [`Self::greedy_descend`] のマスク付き版。構築経路（`insert_node`）はマスクを持たず
+    /// `greedy_descend` を直接使い、本関数は探索経路（[`Self::search_masked`]）専用。
     ///
-    /// `mask` が `Some` の場合、`mask` が受理しないノードのスコアは一切計算
-    /// しない（`self.score` を呼ばない＝当該ノードのベクトルへ触れない）。
-    /// `start` 自身が非受理なら降下を行わず `Ok(None)` を返す（呼び出し元は
-    /// この層より下へ安全に進められる `nearest` を持たないため、探索全体を
-    /// 打ち切る——`sql::hnsw_cache::search_with_overlay` の `masked_short` 経由で
-    /// plain scan へ縮退する）。`start` が受理される場合は隣接ノードのうち
-    /// 受理されるものだけを候補として貪欲降下する（非受理ノードは経路上の
-    /// 中継点としても使わない）。
-    ///
-    /// `mask` が `None` の場合は常に受理したとみなし、`greedy_descend` と同じ
-    /// 計算列（呼び出し順序込み）を辿るため、[`Self::search_masked`] が
-    /// `mask: None` で呼んだときに [`Self::search`] とビット同一の結果を返す
-    /// 契約（`crate::hnsw::tests::search_masked_none_matches_search`）を崩さない。
-    ///
-    /// `hop == HopMode::TwoHop` かつ `mask` が `Some` のときに限り、非受理の
-    /// 隣接ノードを 1 段だけ橋渡しの中継点として使い、その先（2-hop 先）の
-    /// 受理ノードもこの層の降下候補に含める（Issue #680）。低可視比率
-    /// （マスクが疎）の TwoHop 経路では上位層のノード数が層 0 の約 `1/M`
-    /// しかなく、受理隣接がほぼ無いまま降下が早期停止し層 0 の探索起点が
-    /// entry point 付近に固定されてしまう問題（Issue #674 Phase 2 の実測・
-    /// `docs/design/hnsw-rls-cardinality-switch.md`「Issue #680」節）への
-    /// 対処。橋渡しノード自身・非受理の 2-hop ノードは一切スコア計算しない
-    /// （I1 不変。§`bridge_expand` と同じ「不適合ノードのリンクのみを中継点
-    /// として使う」規約）。`hop == HopMode::OneHop` または `mask == None` の
-    /// ときはこの分岐に入らず、既存ループとバイト単位で同一の計算列を辿る
-    /// （`search_masked_two_hop_matches_search_when_mask_is_none`・
-    /// `search_masked_none_matches_search` のビット同一契約を維持）。
-    ///
-    /// `descent_bridges` には、この呼び出し全体（複数層の降下ループを含まず、
-    /// 1 回の `greedy_descend_masked` 呼び出し分）で受理・比較した 2-hop
-    /// ノードの延べ数を加算する（診断用。層 0 の `bridge_expand` が数える
-    /// `acorn_expansions` とは別カウンタとして扱う——Issue #681 が
-    /// `acorn_expansions` の意味〔層 0 受理件数〕を閾値判定に使う前提を崩さない
-    /// ため）。
-    ///
-    /// 停止性: 降下ループは `current_best` の厳密な改善でのみ継続するため、
-    /// 橋渡し降下を加えても有限性は変わらない（同じ橋渡しノードを別反復で
-    /// 再走査しうるが、visited を持たない従来の降下ループ自体がそうであり、
-    /// 反復回数はグラフの次数上限で有界）。1 反復あたりの追加コストは高々
-    /// `M_level` 本の非受理隣接 × `M_level` 本の 2-hop 隣接。
+    /// - `mask` が `Some` の場合、受理しないノードのスコアは計算しない（ベクトルへ触れない）。`start` 自身が
+    ///   非受理なら降下せず `Ok(None)` を返す（この層より下へ進める `nearest` が無いため探索全体を打ち切り、
+    ///   `sql::hnsw_cache::search_with_overlay` の `masked_short` 経由で plain scan へ縮退する）。`start` が
+    ///   受理されるなら受理される隣接ノードだけを候補に貪欲降下する（非受理ノードは中継点にも使わない）。
+    /// - `mask` が `None` の場合は常に受理とみなし、`greedy_descend` と同じ計算列（呼び出し順序込み）を
+    ///   辿る（`crate::hnsw::tests::search_masked_none_matches_search` のビット同一契約）。
+    /// - `hop == HopMode::TwoHop` かつ `mask` が `Some` のときに限り、非受理の隣接ノードを 1 段だけ橋渡しの
+    ///   中継点とし、その先（2-hop 先）の受理ノードも降下候補に含める。低可視比率では上位層のノード数が
+    ///   層 0 の約 `1/M` で、降下が早期停止して探索起点が entry point 付近に固定されるため
+    ///   （`docs/design/hnsw-rls-cardinality-switch.md`「Issue #680」節）。橋渡しノード自身・非受理の 2-hop
+    ///   ノードはスコア計算しない（I1 不変）。`OneHop` または `mask == None` ではこの分岐に入らず、既存ループと
+    ///   バイト単位で同一の計算列を辿る（`search_masked_two_hop_matches_search_when_mask_is_none`）。
+    /// - `descent_bridges` には、この呼び出し 1 回で受理・比較した 2-hop ノードの延べ数を加算する（診断用。
+    ///   閾値判定に使う `acorn_expansions`〔層 0 受理件数〕とは別カウンタ）。
+    /// - 停止性: 降下ループは `current_best` の厳密な改善でのみ継続するため橋渡しを加えても有限で、反復回数は
+    ///   次数上限で有界。1 反復あたりの追加コストは高々 `M_level` 本の非受理隣接 × `M_level` 本の 2-hop 隣接。
     #[allow(clippy::too_many_arguments)]
     fn greedy_descend_masked(
         &self,
@@ -2805,8 +2505,8 @@ impl HnswIndex {
     }
 
     /// [`Self::search_masked`] 用: 固定 entry point（[`Self::entry_point`]）が
-    /// `mask` に非受理のときの代替探索起点選択（codex-review P2 指摘対応。
-    /// `search_masked` ドキュメンテーションコメント参照）。全ノードを 1 度だけ
+    /// `mask` に非受理のときの代替探索起点選択（`search_masked`
+    /// ドキュメンテーションコメント参照）。全ノードを 1 度だけ
     /// 線形走査し、`mask` が受理するノードのうちレベル最大のもの（同点は id
     /// 最小。決定性を保つため）を返す。受理ノードが 1 つも無ければ `None`。
     ///
@@ -2837,15 +2537,15 @@ impl HnswIndex {
     }
 
     /// [`Self::search_masked`]・[`Self::is_mask_fully_reachable`] が共有する
-    /// 探索起点選択（codex-review P2 指摘対応・PR #435 で分離）。固定
+    /// 探索起点選択。固定
     /// entry point（[`Self::entry_point`]）が `mask` に受理されていればそれを、
     /// されていなければ [`Self::find_alternate_entry`] が選ぶ代替起点を返す。
     /// 受理ノードが 1 つも無ければ `None`。
     ///
     /// 到達可能性の検査（`is_mask_fully_reachable`）と実探索
     /// （`search_masked`）が異なる起点を使うと、検査が「探索が実際に使う
-    /// 起点」とは無関係な結果を返しかねない（Cursor Bugbot High 指摘・
-    /// PR #435）。本関数を両者から呼ぶことで起点選択を構造的に一致させる。
+    /// 起点」とは無関係な結果を返しかねない。
+    /// 本関数を両者から呼ぶことで起点選択を構造的に一致させる。
     fn search_entry_for_mask(&self, mask: &NodeMask) -> Option<u32> {
         match self.entry_point {
             Some(e) if mask.get(e) => Some(e),
@@ -2854,44 +2554,24 @@ impl HnswIndex {
         }
     }
 
-    /// マスクの受理ノード全体が、[`Self::search_entry_for_mask`] が選ぶ単一
-    /// entry point からの誘導部分グラフ（層 0 の隣接リストのみを辿る。
-    /// ベクトルへのアクセス・スコア計算は一切行わない）から到達可能かどうかを
-    /// 判定する（codex-review P2 指摘対応・PR #435）。
+    /// マスクの受理ノード全体が、[`Self::search_entry_for_mask`] が選ぶ単一 entry point からの誘導
+    /// 部分グラフ（層 0 の隣接リストのみを辿る。ベクトルへのアクセス・スコア計算はしない）から
+    /// 到達可能かを判定する。マスクが複数の連結成分に分かれていると、単一 entry point からの探索は
+    /// entry 側の成分にしか届かず、`search_masked` の件数検査（`sql::hnsw_cache::search_with_overlay` の
+    /// `masked_short`）だけでは「別成分のより近い受理ノードを探索していない」ケースを検出できない。
     ///
-    /// マスクが複数の連結成分に分かれている場合、単一 entry point からの
-    /// 探索は entry 側の成分にしか到達できず、`search_masked` の件数検査
-    /// （`sql::hnsw_cache::search_with_overlay` の `masked_short`）だけでは
-    /// 「別成分により近い受理ノードを一度も探索していない」ケースを
-    /// 検出できない。本関数はその分断の有無を判定する。
-    ///
-    /// **クエリ毎には呼ばない契約**（Cursor Bugbot High 指摘・PR #435:
-    /// 旧実装は `search_masked` からクエリ毎に層 0 の全受理ノード BFS を
-    /// 呼んでおり、サブ線形探索の前に必ず O(V+E) の全域探索が発生していた）。
-    /// 呼び出し元（`sql::hnsw_cache::Overlay::compute`）はマスクが変わる
-    /// たび（世代が進むたび）1 回だけ本関数を呼び、結果を `Overlay` へ
-    /// キャッシュする——`Overlay::compute` はマスク自体の構築で既に
-    /// O(N) を要するため、本関数を追加で 1 回呼んでも漸近コストは増えない。
-    ///
-    /// 辿るのは実探索（[`Self::search_layer`]／[`Self::greedy_descend_masked`]）
-    /// と同じ規約——非受理ノードは訪問済みにするのみで、その先の隣接ノードへ
-    /// は一切辿らない（Issue #431 是正・`search_masked_does_not_traverse_
-    /// through_a_rejected_bridge_node` で固定した契約と同じ）——に限定し、
-    /// 実探索が構造的に到達できないノードを「到達可能」と誤判定しないように
-    /// する。
-    ///
-    /// **本関数が検査に使う起点は、[`Self::search_masked`] が層 0 探索の
-    /// 初期候補集合へ必ず含める起点と同一でなければならない**（codex-review
-    /// P1 指摘対応・PR #435）。層 0 の隣接は枝刈りで有向になり得るため、
-    /// クエリ依存の貪欲降下が着地した別ノードだけを起点に層 0 探索を始めると、
-    /// 本関数が「到達可能」と判定した成分へ実探索が構造的に届かない場合が
-    /// ある。両者が同じ起点を層 0 探索へ持ち込む限り、本関数が真を返す
-    /// マスクについて `search_masked` が受理ノード全件へ到達できることが
-    /// 保証される。
-    // production 経路は `sql::hnsw_cache` が `is_mask_fully_reachable_with` を
-    // 直接呼ぶ（`TraversalRegime::hop()` を明示的に渡す単一情報源。Issue #501）
-    // ため、`OneHop` 専用の本ラッパーはテストからのみ参照される
-    // （`select_neighbors_heuristic` と同じ方針で `#[cfg(test)]` にする）。
+    /// - クエリ毎には呼ばない契約: クエリ毎の全受理ノード BFS はサブ線形探索の前に O(V+E) を要する。
+    ///   呼び出し元（`sql::hnsw_cache::Overlay::compute`）はマスクが変わるたび 1 回だけ呼び、結果を
+    ///   `Overlay` にキャッシュする（マスク構築が既に O(N) のため漸近コストは増えない）。
+    /// - 辿り方は実探索（[`Self::search_layer`]／[`Self::greedy_descend_masked`]）と同じ規約に限定する。
+    ///   非受理ノードは訪問済みにするのみで先の隣接へは辿らない
+    ///   （`search_masked_does_not_traverse_through_a_rejected_bridge_node` で固定した契約）。
+    /// - **検査に使う起点は、[`Self::search_masked`] が層 0 探索の初期候補へ必ず含める起点と同一でなければ
+    ///   ならない**。層 0 の隣接は枝刈りで有向になり得るため、貪欲降下の着地ノードだけを起点にすると、
+    ///   本関数が「到達可能」と判定した成分へ実探索が届かない場合がある。
+    // production 経路は `sql::hnsw_cache` が `is_mask_fully_reachable_with` を直接呼ぶ
+    // （`TraversalRegime::hop()` を明示的に渡す単一情報源）ため、`OneHop` 専用の本ラッパーは
+    // テストからのみ参照される（`select_neighbors_heuristic` と同じ方針で `#[cfg(test)]` にする）。
     #[cfg(test)]
     pub(crate) fn is_mask_fully_reachable(&self, mask: &NodeMask) -> bool {
         self.is_mask_fully_reachable_with(mask, HopMode::OneHop)
@@ -2999,42 +2679,26 @@ impl HnswIndex {
         count
     }
 
-    /// `search_layer`（Algorithm 2）。層 `level` 上で `entry_points` から出発し、
-    /// 幅 `ef` の貪欲拡張探索を行い、`dot` 降順（同点は id 昇順）に並んだ最大 `ef`
-    /// 件の候補を返す。`pub(crate)` にして #405（探索 API）が `ef_search` で再利用
-    /// できるようにする。
+    /// `search_layer`（Algorithm 2）。層 `level` 上で `entry_points` から出発し、幅 `ef` の貪欲拡張
+    /// 探索を行い、`dot` 降順（同点は id 昇順）に並んだ最大 `ef` 件の候補を返す。`pub(crate)` で
+    /// 探索 API（`ef_search`）からも再利用される。
     ///
-    /// `visited` は呼び出し元（`insert_node`／`build` あるいはテスト）が
-    /// 全呼び出しをまたいで所有する visited 集合（[`VisitedSet`]）。挿入ごとに
-    /// 新規の `Vec<bool>` を確保しゼロ初期化していた旧実装は、`build` が
-    /// 挿入ごとに少なくとも層 0 で本関数を呼ぶため合計 O(N^2) の初期化コスト
-    /// になっていた（codex-review #423 P1 指摘）。構築経路は世代カウンタ方式の
-    /// [`VisitedScratch`]、探索経路（#405・[`HnswIndex::search`]）はビットマップ
-    /// 方式の [`VisitedBitmap`] を渡し、両者は `V: VisitedSet` のジェネリック
-    /// パラメータとして本関数に共有される。各呼び出しの先頭で `reset` するだけ
-    /// でよい契約は変わらない。
-    /// `accept`（Issue #409。`sql::hnsw_cache::search_with_overlay` のマスク付き
-    /// 探索から渡される）が `Some` の場合、`accept` が受理しないノードは候補ヒープ
-    /// （`candidates`）へも一切積まない——訪問済みマークは付けるが、スコア計算
-    /// （`self.score`。索引ノードのベクトルへのアクセスを伴う）自体を行わず、
-    /// その隣接ノードへの探索も一切行わない（Issue #431・codex-review P0 是正。
-    /// 旧実装は結果ヒープのみをマスクし候補ヒープは全ノードへ拡張していたため、
-    /// 非受理ノード（削除・不可視化・キー変更で失効したノード）が探索経路
-    /// （打ち切り判定の基準となる `results` の充足・以降の隣接探索）へ影響して
-    /// いた。`docs/design/ann-index-adoption.md`「RLS／フィルタとの相互作用と
-    /// 折衷案」節が定める「非可視ノードを探索経路として通過させる設計は不採用」
-    /// という P0 安全条件に反していたため、`accept` を候補ヒープの受理判定にも
-    /// 適用する形へ統一した）。`None`（既存の呼び出し元。`search`・構築経路）では
-    /// 常に受理したのと同じ振る舞いになり、`search_layer` はビット同一の結果を
-    /// 返す（`crate::hnsw::tests::search_masked_none_matches_search` 参照）。
-    /// このマスクはテナント境界そのものではなく、クエリ時点の候補集合（アリーナ）
-    /// と索引ノードの差分を表す装置だが、上記の是正後は非受理ノードのベクトルへ
-    /// 一切触れない（実テナント境界は索引構築入力・呼び出し元の
-    /// `provider_result_is_valid`・`RlsSafetyNet` の多層防御が担う。
-    /// `sql::hnsw_cache` モジュールドキュメント参照）。
-    // production 経路は `search_masked_with_hop` が `search_layer_with_hop` を
-    // 直接呼ぶ（Issue #501）ため、`OneHop`・`PipelinePrefetch` 固定の本ラッパー
-    // はテストからのみ参照される（`is_mask_fully_reachable` と同じ方針）。
+    /// `visited` は呼び出し元（`insert_node`／`build` あるいはテスト）が全呼び出しをまたいで所有する
+    /// visited 集合（[`VisitedSet`]）。挿入ごとの確保・ゼロ初期化は合計 O(N^2) になるため、構築経路は
+    /// 世代カウンタ方式の [`VisitedScratch`]、探索経路（[`HnswIndex::search`]）はビットマップ方式の
+    /// [`VisitedBitmap`] を渡し、各呼び出しの先頭で `reset` するだけでよい契約とする。
+    ///
+    /// `accept`（`sql::hnsw_cache::search_with_overlay` のマスク付き探索から渡される）が `Some` の場合、
+    /// 受理しないノード（削除・不可視化・キー変更で失効したノード）は訪問済みマークだけ付け、候補ヒープへ
+    /// 積まず、スコア計算（ベクトルへのアクセスを伴う）も隣接ノードへの探索も行わない
+    /// （`docs/design/ann-index-adoption.md`「RLS／フィルタとの相互作用と折衷案」節の P0 安全条件）。
+    /// `None`（`search`・構築経路）は常に受理と同じ振る舞いでビット同一の結果を返す
+    /// （`crate::hnsw::tests::search_masked_none_matches_search`）。このマスクはテナント境界そのものでは
+    /// なく、実テナント境界は索引構築入力・呼び出し元の `provider_result_is_valid`・`RlsSafetyNet` の
+    /// 多層防御が担う（`sql::hnsw_cache` モジュールドキュメント参照）。
+    // production 経路は `search_masked_with_hop` が `search_layer_with_hop` を直接呼ぶため、
+    // `OneHop`・`PipelinePrefetch` 固定の本ラッパーはテストからのみ参照される
+    // （`is_mask_fully_reachable` と同じ方針）。
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // visited・accept 追加で 9 引数。既存の precision.rs・arena.rs と同じ方針で許容する。
     pub(crate) fn search_layer<V: VisitedSet>(
@@ -3372,31 +3036,19 @@ impl HnswIndex {
                 // （影響はグラフ近傍構造の再利用判定のみ）。
                 for (&c, &scale) in candidate.iter().zip(params.scales().iter()) {
                     let limit = f64::from(scale) * 127.0;
-                    // `scale` は fit_dim_params が f64 で算出したスケールを
-                    // f32 へ丸めた値（真値よりわずかに小さくなり得る）。
-                    // limit（127 倍した表現域上限）もその丸め誤差ぶん真の
-                    // 最大絶対値を下回ることがあり（例: fit 時最大絶対値が
-                    // ちょうど 1.0 のとき limit ≈ 0.9999999963）、未変更の
-                    // 極値行を誤って「範囲外＝changed」と判定し不要な
-                    // 再構築を招く（PR #617 codex-review P2・Cursor Bugbot
-                    // 指摘）。f32 の 1 ULP 相当（`f32::EPSILON`）の相対
-                    // 許容誤差を加えて吸収する。範囲検査は近傍構造の再利用
-                    // 判定のみに使われ最終スコアは常に f32 で再計算される
-                    // ため、この許容誤差の拡大が結果の正しさに影響しない。
+                    // `scale` は f64 算出値を f32 へ丸めたため真値よりわずかに小さくなり得て、limit
+                    // （127 倍した表現域上限）も丸め誤差ぶん真の最大絶対値を下回り得る（例: fit 時最大絶対値が
+                    // ちょうど 1.0 のとき limit ≈ 0.9999999963）。未変更の極値行を「範囲外＝changed」と
+                    // 誤判定して不要な再構築を招くため、f32 の 1 ULP 相当（`f32::EPSILON`）の相対許容誤差を
+                    // 加えて吸収する。範囲検査は近傍構造の再利用判定のみに使われ、最終スコアは常に f32 で
+                    // 再計算されるため、許容誤差の拡大は結果の正しさに影響しない。
                     //
-                    // ただし相対許容誤差だけでは subnormal 域の scale
-                    // （例: 次元の最大絶対値が `f32::from_bits(190)` 程度の
-                    // 極小値で `fit_dim_params` が `scale = f32::from_bits(1)`
-                    // を返す場合）を吸収できない。subnormal 域では f32 の
-                    // 刻み幅（ULP）が値に比例せず `f32::MIN_POSITIVE` 未満の
-                    // 固定の絶対ステップになるため、`limit.abs() * EPSILON`
-                    // が実際の丸め誤差より小さくなり、未変更ベクトルが
-                    // `Some(false)`（不一致）と誤判定されうる（PR #617
-                    // codex-review P2 指摘）。scale 自体の 1 ULP 分の絶対
-                    // ステップ（`f32::next_up` との差。subnormal 域でも
-                    // ビット単位で正しく求まる）を 127 倍した絶対許容誤差を
-                    // フロアとして追加で持たせ、相対許容誤差とのより大きい方を
-                    // 採る。
+                    // subnormal 域の scale（例: 次元の最大絶対値が `f32::from_bits(190)` 程度で
+                    // `scale = f32::from_bits(1)`）では ULP が値に比例せず固定の絶対ステップになり、
+                    // `limit.abs() * EPSILON` が実際の丸め誤差より小さくなって未変更ベクトルが
+                    // `Some(false)` と誤判定され得る。そこで scale 自体の 1 ULP 分の絶対ステップ
+                    // （`f32::next_up` との差。subnormal 域でも正しく求まる）を 127 倍した値を
+                    // フロアとして持ち、相対許容誤差との大きい方を採る。
                     let scale_ulp = f64::from(scale.next_up()) - f64::from(scale);
                     let tol = (limit.abs() * f64::from(f32::EPSILON)).max(scale_ulp * 127.0);
                     if f64::from(c).abs() > limit + tol {
@@ -3455,38 +3107,26 @@ impl HnswIndex {
         max_degree_for(&self.params, level)
     }
 
-    /// ef-探索 top-k 検索（Malkov & Yashunin 2016 Algorithm 5 相当。TASK-132・
-    /// CORE-9・CORE-10。#405 の担当範囲）。上位層を `ef=1` の
-    /// [`greedy_descend`](Self::greedy_descend) で降下したのち、層 0 を幅
-    /// `ef.max(k)` で [`search_layer`](Self::search_layer) によりビーム探索し、
-    /// 上位 `k` 件を返す。結果は `kernel.rs::CandidateHit` と同じ順序規約
-    /// （スコア降順・同点は id 昇順）で、`id` は内部スナップショット
-    /// （`self.vectors`）上のノード番号（0 始まり）を `u64` 化したもの。
+    /// ef-探索 top-k 検索（Malkov & Yashunin 2016 Algorithm 5 相当。CORE-9・CORE-10）。
+    /// 上位層を `ef=1` の [`greedy_descend`](Self::greedy_descend) で降下したのち、層 0 を幅
+    /// `ef.max(k)` で [`search_layer`](Self::search_layer) によりビーム探索し、上位 `k` 件を返す。
+    /// 結果は `kernel.rs::CandidateHit` と同じ順序規約（スコア降順・同点は id 昇順）で、`id` は
+    /// 内部スナップショット（`self.vectors`）上のノード番号（0 始まり）を `u64` 化したもの。
     ///
-    /// ベクトル本体は引数で受け取らず、[`build`](Self::build) 時に取得した
-    /// 内部スナップショット（`self.vectors`。row-major 連続バッファ、
-    /// `self.vectors.len() == self.len() * dim`。モジュール冒頭「ベクトルの
-    /// 所有方針」節）のみを参照する。`scratch` は クエリをまたいで呼び出し元が
-    /// 再利用する [`HnswSearchScratch`]。
-    ///
-    /// 決定性の保証範囲は「同一索引・同一クエリ・任意のスクラッチ状態で
-    /// 結果が再現する」までであり、総当たり経路（`kernel.rs`）が持つ境界
-    /// 同点グループの完全化までは保証しない（spec 側の規範化は #405 の
-    /// 担当外。詳細は `docs/design/hnsw-search.md` 参照）。
+    /// ベクトル本体は引数に取らず、`build` 時の内部スナップショット（`self.vectors`。row-major、
+    /// `self.vectors.len() == self.len() * dim`。モジュール冒頭「ベクトルの所有方針」節）のみを参照する。
+    /// `scratch` はクエリをまたいで呼び出し元が再利用する [`HnswSearchScratch`]。決定性の保証範囲は
+    /// 「同一索引・同一クエリ・任意のスクラッチ状態で結果が再現する」まで（総当たり経路 `kernel.rs` が
+    /// 持つ境界同点グループの完全化は保証しない。詳細は `docs/design/hnsw-search.md`）。
     ///
     /// # エラー
     ///
-    /// 検証順序は次のとおり（すべて fail-closed）: クエリ次元不一致
-    /// （[`HnswError::QueryDimMismatch`]）→ クエリの非有限値
-    /// （[`HnswError::NonFiniteQuery`]。`kernel.rs::KernelError::NonFiniteQuery`
-    /// と同じ理由で `total_cmp` の順序に委ねず事前拒否する）→ `ef`／`k` の
-    /// 上限超過（[`HnswError::InvalidParams`]。`MAX_EF` を上限に流用し、
-    /// untrusted な呼び出し元が無制限の候補集合を要求できないようにする）。
-    /// `k == 0` または空索引は空の `Ok(Vec::new())` を返す。ベクトル本体は
-    /// `build` 時に取得した内部スナップショット（`self.vectors`）を使うため、
-    /// 呼び出し元がベクトル集合を渡す経路が存在せず、長さ・内容の不一致
-    /// エラーはそもそも構造的に発生しない（モジュール冒頭「ベクトルの
-    /// 所有方針」節・codex-review PR #430 P1 指摘対応）。
+    /// 検証順序は次のとおり（すべて fail-closed）: クエリ次元不一致（[`HnswError::QueryDimMismatch`]）
+    /// → クエリの非有限値（[`HnswError::NonFiniteQuery`]。`kernel.rs::KernelError::NonFiniteQuery`
+    /// と同じ理由で `total_cmp` の順序に委ねず事前拒否する）→ `ef`／`k` の上限超過
+    /// （[`HnswError::InvalidParams`]。`MAX_EF` を上限に流用し、untrusted な呼び出し元が無制限の
+    /// 候補集合を要求できないようにする）。`k == 0` または空索引は空の `Ok(Vec::new())` を返す。
+    /// 呼び出し元がベクトル集合を渡す経路は無く、長さ・内容の不一致エラーは構造的に発生しない。
     pub fn search(
         &self,
         query: &[f32],
@@ -3497,56 +3137,26 @@ impl HnswIndex {
         self.search_masked(query, k, ef, None, scratch)
     }
 
-    /// [`Self::search`] のマスク付き版（Issue #409。Issue #431・codex-review P0
-    /// 是正で上位層の貪欲降下も含めマスクを一貫適用する形へ変更。さらに
-    /// codex-review P2 指摘対応で固定 entry point 自体が非受理の場合の代替
-    /// 探索起点選択を追加）。`mask` が `Some` の場合、上位層の貪欲降下
-    /// （[`Self::greedy_descend_masked`]）・層 0 のビーム探索
-    /// （[`Self::search_layer`]）のいずれも `mask` を候補マスクとして渡し、
-    /// `mask` が受理しないノード（削除・不可視化・キー変更で失効したノード）は
-    /// 探索経路のどの段階でも一切スコア計算・探索の起点として使わない
-    /// （`docs/design/ann-index-adoption.md`「RLS／フィルタとの相互作用と折衷案」
-    /// 節の P0 安全条件）。
+    /// [`Self::search`] のマスク付き版。`mask` が `Some` の場合、上位層の貪欲降下（[`Self::greedy_descend_masked`]）と
+    /// 層 0 のビーム探索（[`Self::search_layer`]）の双方へ `mask` を渡し、受理しないノード（削除・不可視化・キー変更で
+    /// 失効したノード）は探索のどの段階でもスコア計算・起点に使わない（`docs/design/ann-index-adoption.md`
+    /// 「RLS／フィルタとの相互作用と折衷案」節の P0 安全条件）。`None` は [`Self::search`] とビット同一
+    /// （`crate::hnsw::tests::search_masked_none_matches_search`）。
     ///
-    /// 固定 entry point（[`Self::entry_point`]）自体が `mask` に非受理の場合、
-    /// 直ちに空集合へ縮退せず、[`Self::search_entry_for_mask`] で受理ノードの
-    /// 中から代替探索起点（受理ノードのうちレベル最大・同点は id 最小）を選び、
-    /// その代替起点が存在する最上層から通常どおり降下する（可視カーディナリティ
-    /// が `full_scan_ratio` 以上で ANN 経路を選ぶ設計—Issue #409—と整合させる
-    /// ため、entry point 1 点の非受理だけで索引全体が次の再構築まで無効化される
-    /// 事故を避ける）。受理ノードが 1 つも無い場合のみ空の結果を返し
-    /// （`Ok(Vec::new())`）、呼び出し元（`sql::hnsw_cache::search_with_overlay`）
-    /// が `masked_short` として plain scan へ縮退する。
-    ///
-    /// マスクが複数の連結成分に分かれ、選んだ探索起点の成分だけでは受理ノード
-    /// を覆い切れない場合の検出は本関数の責務ではない
-    /// （Cursor Bugbot High 指摘・PR #435: クエリ毎に層 0 の全受理ノード BFS を
-    /// 行うとサブ線形探索の前に必ず O(V+E) が発生し ANN の目的を損なう）。
-    /// 呼び出し元（`sql::hnsw_cache::Overlay::compute`）が世代（マスク）が
-    /// 変わるたび 1 回だけ [`Self::is_mask_fully_reachable`] を呼び、分断が
-    /// あれば本関数自体を呼ばず plain scan へ縮退する契約になっている
-    /// （`docs/design/hnsw-rls-cardinality-switch.md`「masked_short」節）。
-    ///
-    /// 層 0 探索の初期候補には、[`Self::search_entry_for_mask`] が選び
-    /// [`Self::is_mask_fully_reachable`] が到達可能性を検査した起点
-    /// （`checked_entry`）を、クエリ依存の多層貪欲降下が着地したノード
-    /// （`nearest`）と併せて必ず含める（codex-review P1 指摘対応・
-    /// PR #435）。層 0 の隣接は枝刈りで有向になり得るため、降下後ノード
-    /// だけを初期候補にすると、検査済み起点からは到達できていた成分へ
-    /// 降下後ノードからは辿り着けない場合があり、`is_mask_fully_reachable`
-    /// が「分断なし」と判定したマスクでも一部の受理ノード（別成分のより
-    /// 近い候補を含む）を取りこぼしかねない。両者が異なる場合のみ 2 起点を
-    /// 渡すため、`mask` が `None`（`checked_entry == nearest == entry`）
-    /// のときは従来どおり単一起点のままで下記のビット同一契約を崩さない。
-    ///
-    /// `None` の場合は [`Self::search`] とビット同一の結果を返す
-    /// （`crate::hnsw::tests::search_masked_none_matches_search` で機械検証）。
+    /// - 起点: 固定 entry point が非受理でも空集合へ縮退せず、[`Self::search_entry_for_mask`] が選ぶ代替起点
+    ///   （受理ノードのうちレベル最大・同点は id 最小）の最上層から降下する。受理ノードが無い場合のみ
+    ///   `Ok(Vec::new())` を返し、呼び出し元（`sql::hnsw_cache::search_with_overlay`）が `masked_short` として plain scan へ縮退する。
+    /// - 分断検出は責務外（クエリ毎の全受理ノード BFS は ANN の目的を損なう）。呼び出し元
+    ///   （`sql::hnsw_cache::Overlay::compute`）が世代ごとに 1 回 [`Self::is_mask_fully_reachable`] を呼び、
+    ///   分断があれば本関数を呼ばず plain scan へ縮退する契約（`docs/design/hnsw-rls-cardinality-switch.md`）。
+    /// - 初期候補: 層 0 探索には、到達可能性を検査した起点（`checked_entry`）を貪欲降下の着地ノード（`nearest`）と
+    ///   併せて必ず含める。層 0 の隣接は枝刈りで有向になり得るため、降下後ノードだけでは検査済みの成分へ
+    ///   辿り着けず受理ノードを取りこぼし得る。`mask == None` は単一起点のまま。
     ///
     /// # エラー
     ///
-    /// [`Self::search`] と同じ検証順序に加え、`mask.len() != self.len()`
-    /// （索引のノード数と不一致）は [`HnswError::InvalidParams`] として拒否する
-    /// （fail-closed。呼び出し元が古い索引世代のマスクを渡す事故を検出する）。
+    /// [`Self::search`] と同じ検証順序に加え、`mask.len() != self.len()` は [`HnswError::InvalidParams`]
+    /// として拒否する（fail-closed。古い索引世代のマスクを渡す事故を検出する）。
     pub fn search_masked(
         &self,
         query: &[f32],
@@ -3558,28 +3168,22 @@ impl HnswIndex {
         self.search_masked_with(query, k, ef, mask, DEFAULT_SPARSE_VISITED_MAX, scratch)
     }
 
-    /// [`Self::search_masked`] の visited 集合切替版（Issue #497）。マスク付き
-    /// 探索（`mask == Some(_)`）の可視候補数（`mask.count_ones()`。Issue #497で
-    /// O(1) 化済み）が `sparse_visited_max` 未満のとき、層 0 のビーム探索で
-    /// [`VisitedBitmap`] の代わりに [`VisitedSparse`]（`HashSet<u32>`）を使う。
-    /// `mask == None` のときは `sparse_visited_max` の値に関わらず常に
-    /// [`VisitedBitmap`] を使う（[`Self::search`] とのビット同一契約を無条件に
-    /// 維持する。`search_masked_none_matches_search` が固定）。
+    /// [`Self::search_masked`] の visited 集合切替版。マスク付き探索（`mask == Some(_)`）の可視候補数
+    /// （`mask.count_ones()`。O(1)）が `sparse_visited_max` 未満のとき、層 0 のビーム探索で
+    /// [`VisitedBitmap`] の代わりに [`VisitedSparse`]（`HashSet<u32>`）を使う。`mask == None` は
+    /// `sparse_visited_max` によらず常に [`VisitedBitmap`] を使い、[`Self::search`] とのビット同一契約を
+    /// 維持する（`search_masked_none_matches_search` が固定）。
     ///
-    /// [`Self::search_masked`] は `sparse_visited_max` に既定値
-    /// （[`DEFAULT_SPARSE_VISITED_MAX`] = 0。常に dense）を渡して本関数へ委譲する
-    /// 薄いラッパー。呼び出し元（`sql::hnsw_cache::search_with_overlay`）は
+    /// [`Self::search_masked`] は `sparse_visited_max` に既定値（[`DEFAULT_SPARSE_VISITED_MAX`] = 0。
+    /// 常に dense）を渡して委譲する薄いラッパー。呼び出し元（`sql::hnsw_cache::search_with_overlay`）は
     /// `ValidatedHnswParams::sparse_visited_max`（構築時 opt-in）をそのまま渡す。
     ///
-    /// 選ばれた visited 実装は `scratch.last_visited_kind()`
-    /// （[`VisitedKind`]。診断用）で観測できる。層 0 探索まで到達しない早期
-    /// `return` 経路（`k == 0`・空索引・受理ノードなし等）では `None` のまま
-    /// 残す。
+    /// 選ばれた visited 実装は `scratch.last_visited_kind()`（[`VisitedKind`]。診断用）で観測できる。
+    /// 層 0 探索まで到達しない早期 `return` 経路（`k == 0`・空索引・受理ノードなし等）では `None` のまま。
     ///
     /// # エラー
     ///
-    /// 検証順序・戻り値の契約は [`Self::search_masked`] と同一（本関数へ委譲
-    /// するだけで検証ロジック自体は変更していない）。
+    /// 検証順序・戻り値の契約は [`Self::search_masked`] と同一（本関数は委譲するだけ）。
     pub fn search_masked_with(
         &self,
         query: &[f32],
@@ -3697,16 +3301,15 @@ impl HnswIndex {
         };
 
         // 固定 entry point が非受理なら、受理ノードの中から代替探索起点を選ぶ
-        // （codex-review P2 指摘対応。§本関数ドキュメンテーションコメント参照）。
+        // （§本関数ドキュメンテーションコメント参照）。
         // `search_entry_for_mask` は [`Self::is_mask_fully_reachable`] と同じ
-        // 起点選択を共有する（検査と探索で起点を一致させる。Cursor Bugbot
-        // High 指摘・PR #435）。代替起点は自身が存在する最上層
+        // 起点選択を共有する（検査と探索で起点を一致させる）。代替起点は自身が存在する最上層
         // （`alt_level <= top_level`。全ノードは層 0..=自身の level に存在
         // するため）までしか降下できないので、以降の降下ループの上限も
         // それに合わせて縮める。
         // `checked_entry` は `is_mask_fully_reachable` が到達可能性を検査した
-        // のと同じ起点（`search_entry_for_mask` の戻り値）を保持する
-        // （codex-review P1 指摘対応・PR #435）。`nearest` はこの後の多層
+        // のと同じ起点（`search_entry_for_mask` の戻り値）を保持する。
+        // `nearest` はこの後の多層
         // 貪欲降下でクエリ依存の別ノードへ移動するため、両者は一致すると
         // 限らない。層 0 の隣接は枝刈りで有向になり得るので、降下後ノード
         // だけを層 0 探索の初期候補にすると、検査済み起点からは到達できて
@@ -3847,40 +3450,26 @@ impl HnswIndex {
     }
 }
 
-/// クエリ単位で保持する再開型層 0 探索状態（Issue #505・親 #503／#458／#455。
-/// pgvector `hnswscan.c` 型の「破棄候補を保持し、次ラウンドで自己昇格＋候補
-/// 復帰して層 0 探索を再開する」方式。`docs/design/hnsw-hybrid-iterative-scan.md`
-/// 「Phase B 再検討（Issue #504）」節の契約に従う独立実装——[`search_layer_in`]
-/// 本体は不変・複製しない設計は見送り、TwoHop・[`bridge_expand`] との相互作用
-/// を切り離すため `HopMode::OneHop` 限定で層 0 探索の要点のみを再実装した
-/// （見送り理由・同値性の根拠は `docs/design/hnsw-hybrid-iterative-scan.md`
-/// 「実装記録（Issue #505）」節参照）。
+/// クエリ単位で保持する再開型層 0 探索状態（pgvector `hnswscan.c` 型: 破棄候補を保持し、次ラウンドで
+/// 自己昇格＋候補復帰して層 0 探索を再開する。`docs/design/hnsw-hybrid-iterative-scan.md`
+/// 「Phase B 再検討」節の契約に従う独立実装）。[`search_layer_in`] 本体は変えず、TwoHop・
+/// [`bridge_expand`] との相互作用を切り離すため `HopMode::OneHop` 限定で層 0 探索の要点のみを
+/// 再実装している（同値性の根拠は同文書「実装記録」節）。
 ///
-/// hybrid 密側再取得ループ（`hybrid.rs::hybrid_search_boosted` の
-/// `dense_fetch_k` 倍増）は同一クエリを `ef`／`k` を大きくしながら複数ラウンド
-/// 呼び直す。素朴な実装（[`HnswIndex::search_masked_with_hop`] を毎ラウンド
-/// 呼び直す）はラウンドごとに visited をリセットし層 0 ビーム探索をゼロから
-/// やり直すため、全ラウンド合計の隣接走査が Σ_r visited_r になり得る。本状態は
-/// `candidates`（未展開候補）／`results`（現在の top-`ef_eff`）／`discarded`
-/// （非受理・`results` 追い出しで一度捨てたノード）／`expanded`（隣接走査
-/// 済み）／`in_candidates`（現在 `candidates` に積まれているか）／
-/// `visited`（発見済みか）を呼び出し元（`sql::hnsw_hybrid::HnswDenseProvider`）
-/// がクエリの寿命だけ保持することで、全ラウンド合計の隣接走査を高々索引
-/// ノード数まで押さえる。
+/// hybrid 密側再取得ループ（`hybrid.rs::hybrid_search_boosted` の `dense_fetch_k` 倍増）は同一
+/// クエリを `ef`／`k` を大きくしながら複数ラウンド呼び直す。毎ラウンド
+/// [`HnswIndex::search_masked_with_hop`] を呼ぶと visited のリセットで層 0 を最初からやり直し、
+/// 隣接走査の合計が Σ_r visited_r になり得る。本状態（`candidates`／`results`／`discarded`／
+/// `expanded`／`in_candidates`／`visited`）を呼び出し元（`sql::hnsw_hybrid::HnswDenseProvider`）が
+/// クエリの寿命だけ保持し、合計の隣接走査を高々索引ノード数に抑える。
 ///
 /// # 決定性・正しさの保証範囲
 ///
-/// ラウンド 1（[`HnswIndex::search_masked_resumable_start`] 単体）は
-/// [`HnswIndex::search_masked_with_hop`]（`HopMode::OneHop`）とビット同一
-/// （停止条件を「pop 直後判定」から「pop 前の peek 判定」へ移すのみで、
-/// 単発実行の `results` 出力には影響しない——停止条件が成立する場合、元の
-/// 実装も pop した候補をそのまま捨てて `break` するだけで、その候補は
-/// どのみち `results`・`candidates` へ一切反映されないため）。
-/// `candidates` が尽きた時点（exhaustive。以後のラウンドで候補復帰しても
-/// 新規発見が増えない）の結果はブルートフォース対照と厳密一致する。
-/// 非 exhaustive な途中ラウンド（`ef` 依存の `worst_ok` 判定を経る）は
-/// 再実行型と一致を保証しない（本モジュールの契約はここまで。性能上の
-/// 採否・前後比較は Issue #506 の担当）。
+/// - ラウンド 1（[`HnswIndex::search_masked_resumable_start`] 単体）は
+///   [`HnswIndex::search_masked_with_hop`]（`HopMode::OneHop`）とビット同一（停止条件が pop 直後判定
+///   から peek 判定へ移るだけで、pop した候補はどのみち `results`・`candidates` に反映されない）。
+/// - `candidates` が尽きた時点（exhaustive）の結果はブルートフォース対照と厳密一致する。
+/// - 非 exhaustive な途中ラウンド（`ef` 依存の `worst_ok` 判定を経る）は再実行型との一致を保証しない。
 #[derive(Debug)]
 pub(crate) struct ResumableMaskedSearch {
     /// 未展開の候補（最大要素＝次に展開すべきノードが `peek` で分かる
@@ -3914,14 +3503,11 @@ pub(crate) struct ResumableMaskedSearch {
     node_count: usize,
     /// 状態構築時点のマスク長（マスク無しは `None`）。
     mask_len: Option<usize>,
-    /// テスト専用の実展開回数ログ（codex-review P2 指摘対応・PR #619）。
-    /// `expanded`（[`VisitedBitmap`]）はビットフラグのため「一度でも
-    /// 立ったか」しか分からず、同一ノードが `candidates` から複数回 pop
-    /// され複数回展開される二重展開バグを検出できない。`resumable_run` が
-    /// ノードを実際に展開する（`mark_visited` が `Some(false)` を返した）
-    /// たびに node id を push し、テストが出現回数を数えて「各ノード高々
-    /// 1 回」を実カウンタで検証する。production の探索結果・計算量には
-    /// 影響しない（cfg(test) 限定）。
+    /// テスト専用の実展開回数ログ。`expanded`（[`VisitedBitmap`]）はビットフラグで「一度でも
+    /// 立ったか」しか分からず、同一ノードが複数回展開される二重展開バグを検出できない。
+    /// `resumable_run` がノードを実際に展開する（`mark_visited` が `Some(false)`）たびに
+    /// node id を push し、テストが出現回数を数えて「各ノード高々 1 回」を検証する。
+    /// production の結果・計算量には影響しない（cfg(test) 限定）。
     #[cfg(test)]
     expansion_log: Vec<u32>,
 }
@@ -4024,7 +3610,7 @@ impl HnswIndex {
         // PreparedI8Source`）。準備を怠り `self.vectors`（`NodeVectors::score`）
         // を直接使うと、I8 索引で本経路（resumable）だけが
         // `search_masked_with_hop` と異なる（毎回デクォンタイズする）ビームを
-        // 辿り、ラウンド 1 のビット同一契約が崩れうる（Cursor Bugbot 指摘）。
+        // 辿り、ラウンド 1 のビット同一契約が崩れうる。
         // F32／F16 常駐、または `prepare_query` の失敗時は既存の
         // `NodeVectors::score`（`&self.vectors`）をそのまま使う。
         let prepared_i8;
@@ -4182,8 +3768,7 @@ impl HnswIndex {
         // （設計 doc「候補復帰」節）。discarded 限定にすると、直前まで
         // discarded で未展開だったノードが今回の自己昇格で results へ
         // 昇格した場合に候補復帰の対象から漏れ、そのノードの隣接が
-        // 一切展開されないまま探索が停止しうる（codex-review・Cursor
-        // Bugbot 指摘。PR #619）。push は merged 各要素の内容自体は
+        // 一切展開されないまま探索が停止しうる。push は merged 各要素の内容自体は
         // 変えない——results／discarded どちらに残った要素も最終出力
         // （自己昇格の対象）としては引き続き有効なままで、単に「今回も
         // 隣接探索の起点として再考する」候補に追加で加わるだけ。
@@ -4196,10 +3781,9 @@ impl HnswIndex {
             state.in_candidates.mark_visited(idx);
         }
 
-        // I8 常駐（Issue #522）: `search_masked_resumable_start` と同様、
-        // この呼び出し 1 回につき 1 回だけクエリを二重量子化して隣接探索
-        // 全体で共有する（Cursor Bugbot 指摘。§`search_masked_resumable_start`
-        // ドキュメンテーションコメント参照）。
+        // I8 常駐: `search_masked_resumable_start` と同様、この呼び出し 1 回につき
+        // 1 回だけクエリを二重量子化して隣接探索全体で共有する
+        // （§`search_masked_resumable_start` ドキュメンテーションコメント参照）。
         let prepared_i8;
         let source: &dyn NodeSource = if let NodeVectors::I8 {
             codes,
@@ -4350,32 +3934,22 @@ fn resumable_snapshot(state: &ResumableMaskedSearch, k: usize) -> Vec<crate::ker
         .collect()
 }
 
-/// TwoHop（ACORN-1）経路限定の実効 `ef` 底上げ（Issue #680）。
+/// TwoHop（ACORN-1）経路限定の実効 `ef` 底上げ。
 ///
-/// 低可視比率（マスクが疎）の TwoHop 経路では、[`bridge_expand`] の橋渡し
-/// 展開で 1 クエリあたり多数の遠方候補（非受理ノードの 2-hop 先）が幅 `ef`
-/// のビームへ流入し、`results` ヒープが遠方候補で埋まって早期打ち切りを
-/// 誘発する（Issue #674 Phase 2 の実測）。可視比率が低いほど（＝橋渡しで
-/// 混入する遠方候補の割合が高いほど）`ef` を大きく底上げすることで、真に
-/// 近い受理ノードがヒープから押し出される事故を緩和する。
+/// 低可視比率（マスクが疎）の TwoHop 経路では [`bridge_expand`] の橋渡し展開で遠方候補が幅 `ef` の
+/// ビームへ流入し、`results` ヒープが埋まって早期打ち切りを誘発する。可視比率が低いほど `ef` を
+/// 大きく底上げし、真に近い受理ノードの押し出しを緩和する。TwoHop 判定は持たない純粋関数で、
+/// 呼び出し元が `hop`・`mask` に応じて本関数か `ef.max(k)` を選ぶ。
 ///
-/// - `base = ef.max(k)`（既存の `ef_eff` 計算と同じ。呼び出し元は `hop`・
-///   `mask` に応じてこの関数を呼ぶか `ef.max(k)` をそのまま使うかを切り替える
-///   ——本関数自体は TwoHop 判定を持たない純粋関数）。
-/// - `visible == 0` は呼び出し元で到達不能（`is_mask_fully_reachable_with`
-///   が false）となり `search_masked_with_hop` 自体が空集合を返す経路のため
-///   実質到達しないが、ゼロ除算を避け `base` をそのまま返す（防御的）。
-/// - `scale = node_count.div_ceil(visible)`（可視比率の逆数の切り上げ）を
-///   `1..=ACORN_EF_SCALE_MAX` へクランプする——`--hnsw-full-scan-ratio`
-///   （Issue #657）で可視比率の下限が既定域から外れた呼び出しでも `ef_eff`
-///   が無制限に膨らまないための安全弁。
-/// - 最終結果は `MAX_EF` でもクランプする（呼び出し元の `ef`・`k` は既に
-///   `MAX_EF` 以下と検証済みだが、乗算後の値がそれを超えないことをここでも
-///   保証する。二重の安全弁）。
-/// - `saturating_mul`／`div_ceil` を使い、untrusted な `node_count`・
-///   `visible`（wire 経由の SCALAR フィルタ選択率に依存）に対しても整数
-///   オーバーフローを未定義動作にしない（`coding-rust.md`「untrusted 入力の
-///   扱い」）。
+/// - `base = ef.max(k)`（既存の `ef_eff` 計算と同じ）。
+/// - `visible == 0` は呼び出し元で到達不能（`is_mask_fully_reachable_with` が false）となり実質
+///   到達しないが、ゼロ除算を避け `base` をそのまま返す（防御的）。
+/// - `scale = node_count.div_ceil(visible)`（可視比率の逆数の切り上げ）を `1..=ACORN_EF_SCALE_MAX`
+///   へクランプする。可視比率の下限が既定域から外れても `ef_eff` が無制限に膨らまないための安全弁。
+/// - 結果は `MAX_EF` でもクランプする（呼び出し元の `ef`・`k` は検証済みだが、乗算後の値も超えない
+///   ことを二重に保証する）。
+/// - `saturating_mul`／`div_ceil` により、untrusted な `node_count`・`visible`（wire 経由の SCALAR
+///   フィルタ選択率に依存）でも整数オーバーフローしない（`coding-rust.md`「untrusted 入力の扱い」）。
 pub(crate) fn two_hop_effective_ef(
     ef: usize,
     k: usize,
@@ -4390,29 +3964,23 @@ pub(crate) fn two_hop_effective_ef(
     base.saturating_mul(scale).min(MAX_EF)
 }
 
-/// TwoHop（ACORN-1）探索 1 回の橋渡し展開件数 `expansions`（層 0
-/// [`bridge_expand`] の受理件数）が可視ノード数 `visible` に対する上限比
-/// `ratio` を超えたかを判定する純粋関数（Issue #681・親 #674）。
+/// TwoHop（ACORN-1）探索 1 回の橋渡し展開件数 `expansions`（層 0 [`bridge_expand`] の受理件数）が
+/// 可視ノード数 `visible` に対する上限比 `ratio` を超えたかを判定する純粋関数。
 ///
-/// `sql::hnsw_cache::search_with_overlay` が TwoHop 完走直後（事後）に
-/// `true` を返された場合、その ANN 結果を捨てて plain scan（既存の縮退経路。
-/// `full_scan_with_arena`）へ fail-closed に切り替える——探索コストは
-/// 既に払っているが、展開過多による Recall 低下（Issue #674 Phase 2 の
-/// 実測）より結果の正しさを優先する。
+/// `sql::hnsw_cache::search_with_overlay` は TwoHop 完走直後に `true` を返されたら、その ANN 結果を
+/// 捨てて plain scan（`full_scan_with_arena`）へ fail-closed に切り替える（探索コストは払済みでも、
+/// 展開過多による Recall 低下より結果の正しさを優先する）。
 ///
-/// - `expansions * ratio.denominator > visible * ratio.numerator`
-///   （`below_full_scan_ratio` と同じ整数交差乗算の比較方式に揃える）。
-/// - `u64::checked_mul` を使い、untrusted な `expansions`／`visible`
-///   （wire 経由の SCALAR フィルタ選択率・クエリ内容に依存し得る）に対して
-///   整数オーバーフローを未定義動作にしない。オーバーフロー時は縮退側
-///   （`true`）へ fail-closed に倒す（`coding-rust.md`「untrusted 入力の扱い」）。
-/// - `visible == 0` は呼び出し元（`Overlay::compute` の分断検査）で通常
-///   到達不能だが、防御的に `expansions > 0` なら縮退側（`true`）へ倒す
-///   （ゼロ除算を避けつつ fail-closed の方向を保つ）。
-/// - 層 0 の `bridge_expand` は各 2-hop ノードを高々 1 回しか
-///   `visited.mark_visited` を通さない（`bridge_expand` ドキュメンテーション
-///   コメント「停止性」節）ため `expansions <= visible` が構造的に成立する。
-///   したがって `ratio = 1/1` は構造的に発火不能（常に `false`）。
+/// - 判定: `expansions * ratio.denominator > visible * ratio.numerator`（`below_full_scan_ratio` と
+///   同じ整数交差乗算）。
+/// - `u64::checked_mul` を使い、untrusted な `expansions`／`visible`（wire 経由の SCALAR フィルタ
+///   選択率・クエリ内容に依存し得る）でも整数オーバーフローしない。オーバーフロー時は縮退側（`true`）
+///   へ fail-closed に倒す（`coding-rust.md`「untrusted 入力の扱い」）。
+/// - `visible == 0` は通常到達不能（`Overlay::compute` の分断検査）だが、防御的に `expansions > 0` なら
+///   `true`（ゼロ除算を避けつつ fail-closed を保つ）。
+/// - 層 0 の `bridge_expand` は各 2-hop ノードを高々 1 回しか `visited.mark_visited` へ通さない
+///   （同関数「停止性」の項）ため `expansions <= visible` が構造的に成立し、`ratio = 1/1` は
+///   発火不能（常に `false`）。
 pub(crate) fn acorn_expansions_exceed(expansions: u64, visible: usize, ratio: Ratio) -> bool {
     if visible == 0 {
         return expansions > 0;
@@ -4426,58 +3994,23 @@ pub(crate) fn acorn_expansions_exceed(expansions: u64, visible: usize, ratio: Ra
     }
 }
 
-/// [`HnswIndex::search_layer_with`]／[`GraphBuilder::search_layer`] が
-/// 共有する `search_layer`（Algorithm 2）の本体（Issue #494。凍結後の
-/// [`csr::CsrGraph`]・構築中の [`GraphBuilder`] のどちらの隣接表現からも
-/// 呼べるよう [`Adjacency`] でジェネリック化した自由関数）。層 `level` 上で
-/// `entry_points` から出発し、幅 `ef` の貪欲拡張探索を行い、`dot` 降順
-/// （同点は id 昇順）に並んだ最大 `ef` 件の候補を返す。
+/// 非受理（不適合）1-hop ノード `bridge` の隣接リストを 1 段だけ中継点として辿り、未訪問かつ
+/// 受理の 2-hop ノードを `on_accepted` へ渡す（ACORN-1）。呼び出し元は [`search_layer_in`]
+/// （ビーム探索）と [`HnswIndex::accepted_reachable_count`]（BFS 到達可能性検査）で、双方が同一
+/// 実装を共有して「非受理ノードに出会ったときの規則」をビット同一に保つ
+/// （`docs/design/hnsw-rls-cardinality-switch.md`「Issue #501」節「同期」参照。規則がずれると
+/// 偽の分断判定か偽の到達可能判定〔recall バグ〕を招く）。
 ///
-/// `visited` は呼び出し元（`insert_node`／`build` あるいはテスト）が全
-/// 呼び出しをまたいで所有する visited 集合（[`VisitedSet`]）。構築経路は
-/// 世代カウンタ方式の [`VisitedScratch`]、探索経路（[`HnswIndex::search`]）は
-/// ビットマップ方式の [`VisitedBitmap`] を渡す。`accept`（Issue #409）が
-/// `Some` の場合、受理しないノードは候補ヒープへも一切積まない——訪問済み
-/// マークは付けるが、スコア計算（索引ノードのベクトルへのアクセスを伴う）
-/// 自体を行わず、その隣接ノードへの探索も一切行わない（Issue #431・
-/// codex-review P0 是正。`docs/design/ann-index-adoption.md`「RLS／
-/// フィルタとの相互作用と折衷案」節の P0 安全条件）。`None` の場合は常に
-/// 受理したのと同じ振る舞いになる（`search_masked_none_matches_search` 参照）。
-/// 非受理（不適合）1-hop ノード `bridge` の隣接リストを 1 段だけ中継点として
-/// 辿り、未訪問かつ受理の 2-hop ノードを `on_accepted` へ渡す（ACORN-1・
-/// Issue #501。呼び出し元は [`search_layer_in`]（ビーム探索）・
-/// [`HnswIndex::accepted_reachable_count`]（BFS 到達可能性検査）の 2 者で、
-/// 双方が同一実装を共有することで「非受理ノードに出会ったときの規則」を
-/// ビット同一に保つ（`docs/design/hnsw-rls-cardinality-switch.md`
-/// 「Issue #501」節「同期」参照。BFS と探索が異なる規則を実装すると、
-/// 偽の分断判定（2-hop が発火しない）か偽の到達可能判定（recall バグ）の
-/// どちらかを招く）。
-///
-/// # 停止性（R2・DoS ガード）
-///
-/// `bridge` は呼び出し元が「1-hop 非受理として初めて visited へ記録した
-/// 直後」にのみ渡す契約（`bridge` 自身は既に visited 済み）。本関数はその
-/// `bridge` の隣接リストを読むだけで、2-hop 先が非受理の場合は visited を
-/// 一切付けない（別の 1-hop 経路から改めて中継点として使えるようにする
-/// ためだが、その別経路が `bridge_expand` を呼ぶのは「その 2-hop ノード
-/// 自身が誰かの 1-hop 非受理隣接として初めて visited されたとき」のみ——
-/// つまり本関数が呼ばれる回数はクエリ全体で「1-hop 非受理として visited
-/// された回数」以下に構造的に有界であり、各ノードは高々 1 回しか
-/// `visited.mark_visited` を通過しない。したがって隣接リスト読み取りの
-/// 総量はマスクの有無によらず `O(N・M0)`（`N`＝索引ノード数・`M0`＝層 0 の
-/// 最大次数）で有界（`docs/design/hnsw-rls-cardinality-switch.md`
-/// 「Issue #501」節「停止性」参照。明示的な訪問予算上限は設けない）。
-///
-/// # I1（ベクトル非参照）不変
-///
-/// 非受理ノード（`bridge` 自身・2-hop 先が非受理の場合）のベクトルには
-/// 一切アクセスしない——`vectors.score` を呼ぶのは `on_accepted` へ渡す
-/// 受理済み 2-hop ノードのみ（呼び出し元がスコア計算を担う。本関数自体は
-/// スコア計算を行わない）。
-///
-/// 戻り値は `on_accepted` へ渡した（受理・候補化した）2-hop ノード数
-/// （統計用。`HnswSearchScratch::last_acorn_expansions`・
-/// `sql::hnsw_cache::HnswIndexCacheStats::acorn_expansions` が使う）。
+/// - 停止性（DoS ガード）: `bridge` は呼び出し元が「1-hop 非受理として初めて visited へ記録した
+///   直後」にのみ渡す契約。2-hop 先が非受理なら visited を付けず別経路から再び中継点にできるが、
+///   本関数の呼び出し回数は「1-hop 非受理として visited された回数」以下に有界で、各ノードは
+///   高々 1 回しか `visited.mark_visited` を通らない。よって隣接リスト読み取りの総量はマスクの
+///   有無によらず `O(N・M0)`（`N`＝索引ノード数・`M0`＝層 0 の最大次数）で有界
+///   （明示的な訪問予算上限は設けない。同文書「停止性」節）。
+/// - I1（ベクトル非参照）: 非受理ノードのベクトルには一切アクセスしない。スコア計算は呼び出し元が
+///   `on_accepted` に渡された受理済み 2-hop ノードに対してのみ行い、本関数は行わない。
+/// - 戻り値: `on_accepted` へ渡した 2-hop ノード数（統計用。`HnswSearchScratch::last_acorn_expansions`・
+///   `sql::hnsw_cache::HnswIndexCacheStats::acorn_expansions` が使う）。
 fn bridge_expand<A: Adjacency, V: VisitedSet>(
     graph: &A,
     level: usize,
@@ -4510,6 +4043,17 @@ fn bridge_expand<A: Adjacency, V: VisitedSet>(
     Ok(expanded)
 }
 
+/// [`HnswIndex::search_layer_with`]／[`GraphBuilder::search_layer`] が共有する `search_layer`
+/// （Algorithm 2）の本体。凍結後の [`csr::CsrGraph`]・構築中の [`GraphBuilder`] のどちらからも
+/// 呼べるよう [`Adjacency`] でジェネリック化している。層 `level` 上で `entry_points` から出発し、
+/// 幅 `ef` の貪欲拡張探索で `dot` 降順（同点は id 昇順）の最大 `ef` 件の候補を返す。
+///
+/// `visited` は呼び出し元が全呼び出しをまたいで所有する [`VisitedSet`]（構築経路は世代カウンタ方式の
+/// [`VisitedScratch`]、探索経路 [`HnswIndex::search`] はビットマップ方式の [`VisitedBitmap`]）。
+/// `accept` が `Some` の場合、非受理ノードは訪問済みマークだけ付け、候補ヒープへ積まず、
+/// ベクトルへアクセスするスコア計算も隣接ノードへの探索も行わない
+/// （`docs/design/ann-index-adoption.md`「RLS／フィルタとの相互作用と折衷案」節の P0 安全条件）。
+/// `None` は常に受理と同じ振る舞い（`search_masked_none_matches_search` 参照）。
 #[allow(clippy::too_many_arguments)]
 fn search_layer_in<
     V: VisitedSet,
@@ -4955,30 +4499,18 @@ fn select_neighbors_heuristic_free(
     Ok(selected.into_iter().map(|s| s.node).collect())
 }
 
-/// [`HnswIndex::shrink_links`] と並列構築の `BuildGraph::shrink_links` の
-/// 双方から共有される、縮退の計算のみを行う純粋関数（読み書き分離）。
-/// `current_links` の要素数が `limit` 以下かつ `protect` を含む（または
-/// `node == protect`）なら `Ok(None)`（変更不要）。それ以外は
-/// `Ok(Some(new_links))` を返す。`protect` を強制的に残す契約・順序規約は
-/// [`HnswIndex::shrink_links`] のドキュメンテーションコメント参照。
-/// 呼び出し元（逐次経路は `&mut self.nodes` への 2 回のアクセス、並列
-/// 経路は 1 回の書き込みロック内）が書き戻しを担う。
+/// [`HnswIndex::shrink_links`] と並列構築の `BuildGraph::shrink_links` の双方から共有される、
+/// 縮退の計算のみを行う純粋関数（読み書き分離）。
+/// `current_links` の要素数が `limit` 以下かつ `protect` を含む（または `node == protect`）なら
+/// `Ok(None)`（変更不要）、それ以外は `Ok(Some(new_links))` を返す。`protect` を強制的に残す契約・
+/// 順序規約は [`HnswIndex::shrink_links`] のドキュメンテーションコメント参照。書き戻しは
+/// 呼び出し元（逐次経路は `&mut self.nodes` への 2 回のアクセス、並列経路は 1 回の書き込みロック内）が担う。
 ///
-/// PR #431 codex-review（Cursor Bugbot）Medium 指摘の修正: 並列構築
-/// （`BuildGraph::shrink_links`）では `connect(node, protect, level)` と
-/// この関数を呼ぶ `shrink_links(node, level, protect)` が別々のロック
-/// 獲得（[`BuildGraph::connect`]・[`BuildGraph::shrink_links`]）であるため、
-/// その間に別ワーカーが同じ `node` へ異なる `protect` で `shrink_links` を
-/// 実行し、こちらの `protect` を `current_links` から先に落とすレースが
-/// 起こり得る。旧実装は「`protect` は `current_links`（延いては `scored`）
-/// に必ず含まれる」という、逐次構築（`HnswIndex::insert_node`。同一スレッド
-/// 内で `connect` 直後に `shrink_links` が走り割り込みが無い）でのみ成立する
-/// 前提に依存しており、`protect` を明示的に `push` した直後に
-/// `scored`（`current_links` 由来。`protect` を含まない場合がある）で
-/// 再フィルタしてしまい `push` した `protect` を再び落としていた。
-/// 本実装は `protect` が `current_links` に無い場合も `node_vector`
-/// から直接そのスコアを算出し、`protect` を含む完全なスコア表
-/// （`all_scored`）で再フィルタすることで、`protect` が最終的な
+/// 並列構築では `connect` と `shrink_links` が別々のロック獲得（[`BuildGraph::connect`]・
+/// [`BuildGraph::shrink_links`]）であり、その間に別ワーカーが同じ `node` へ異なる `protect` で
+/// `shrink_links` を実行し、こちらの `protect` を `current_links` から落とすレースが起こり得る。
+/// そのため `protect` が `current_links` に無くても `node_vector` から直接スコアを算出し、
+/// `protect` を含む完全なスコア表（`all_scored`）で再フィルタして、`protect` が最終的な
 /// 結果集合（`limit` 件以内）に必ず残ることを保証する。
 fn compute_shrink(
     metric: HnswMetric,
@@ -5682,26 +5214,18 @@ mod tests {
         );
     }
 
-    /// Issue #431（codex-review P0 是正）の回帰テスト: 非受理（stale・不可視）
-    /// ノードが探索経路の中継点として使われず、そのノード経由でしか到達
-    /// できない受理ノードは結果に現れないことを確認する。
+    /// 回帰テスト: 非受理（stale・不可視）ノードが探索経路の中継点として使われず、
+    /// そのノード経由でしか到達できない受理ノードは結果に現れないことを確認する。
     ///
-    /// `node0 -> node1 -> node2` の一本道（`node0`・`node2` 間に直接リンクは
-    /// 張らない）を作り、`node1` を非受理としてマスクする。マスクなし
-    /// （`None`）では `node1` を中継して最良スコアの `node2` を発見できるが、
-    /// マスクありでは `node1` が候補ヒープへ一切積まれなくなったため
-    /// （§`search_layer` ドキュメンテーションコメント参照）`node2` へは
-    /// 到達できず、`node0` 単体の部分結果を返す。
+    /// `node0 -> node1 -> node2` の一本道（`node0`・`node2` 間に直接リンクは張らない）で
+    /// `node1` を非受理としてマスクする。マスクなし（`None`）では `node1` を中継して最良
+    /// スコアの `node2` を発見できるが、マスクありでは `node1` が候補ヒープへ積まれないため
+    /// （§`search_layer` ドキュメンテーションコメント参照）`node0` 単体の部分結果を返す。
     ///
-    /// このマスクは「`node0` と `node2` の 2 つの連結成分に分断されている」
-    /// 状態でもあり、`node0` だけを完全な top-k として返すと `node0` より
-    /// 真に近い `node2`（マスク受理済み）を一切探索しないまま結果を確定して
-    /// しまう recall バグになる——その分断検出は本関数の責務ではなく、
-    /// 呼び出し元（`sql::hnsw_cache::Overlay::compute`）が世代毎に 1 回
-    /// [`HnswIndex::is_mask_fully_reachable`] を呼んで検出し、`search_masked`
-    /// 自体を呼ばず plain scan へ縮退する契約になっている（クエリ毎の全域
-    /// BFS を避けるため。Cursor Bugbot High 指摘・PR #435）。同じグラフで
-    /// `is_mask_fully_reachable` が分断を検出することは
+    /// このマスクは `node0` と `node2` の 2 連結成分への分断でもあるが、その検出は本関数の
+    /// 責務ではない。呼び出し元（`sql::hnsw_cache::Overlay::compute`）が世代毎に 1 回
+    /// [`HnswIndex::is_mask_fully_reachable`] で検出し、`search_masked` を呼ばず plain scan へ
+    /// 縮退する（クエリ毎の全域 BFS を避けるため）。同じグラフで分断を検出することは
     /// `is_mask_fully_reachable_detects_unreachable_component_even_when_
     /// reachable_component_satisfies_k` で固定する。
     #[test]
@@ -6940,10 +6464,9 @@ mod tests {
                 mask.set(node as u32);
             }
         }
-        // Issue #431 是正により、探索経路（貪欲降下・ビーム探索の候補展開）は
-        // マスク外ノードを一切通過しなくなった。エントリポイント自身が非受理でも
-        // 代替探索起点選択（codex-review P2 指摘対応・§`search_masked` ドキュメン
-        // テーションコメント参照）により空集合へは縮退しなくなったため、本テスト
+        // 探索経路（貪欲降下・ビーム探索の候補展開）はマスク外ノードを一切通過しない。
+        // エントリポイント自身が非受理でも代替探索起点選択（§`search_masked`
+        // ドキュメンテーションコメント参照）により空集合へは縮退しないため、本テスト
         // ではエントリポイントを意図的に mask から外したまま「受理ノードの
         // 部分集合が返る」性質を検証する（代替起点選択の直接的な検証は
         // `search_masked_falls_back_to_alternate_entry_when_fixed_entry_masked_out`）。
@@ -6986,12 +6509,10 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// codex-review P2 指摘対応（§`search_masked` ドキュメンテーションコメント
-    /// 「固定 entry point 自体が `mask` に非受理の場合」節）: 固定 entry point
-    /// だけをマスク外にし、他の受理ノードは十分に残す（密度 99%）。旧実装では
-    /// entry point の非受理だけで貪欲降下の起点を持てず直ちに空集合を返して
-    /// いたが、代替探索起点選択（[`HnswIndex::find_alternate_entry`]）により
-    /// 受理ノードから探索できることを確認する。
+    /// （§`search_masked` ドキュメンテーションコメント「固定 entry point 自体が `mask` に
+    /// 非受理の場合」節）: 固定 entry point だけをマスク外にし、他の受理ノードは十分に
+    /// 残す（密度 99%）。entry point の非受理だけでは空集合にならず、代替探索起点選択
+    /// （[`HnswIndex::find_alternate_entry`]）により受理ノードから探索できることを確認する。
     #[test]
     fn search_masked_falls_back_to_alternate_entry_when_fixed_entry_masked_out() {
         let dim = 8usize;
@@ -7040,7 +6561,7 @@ mod tests {
 
     /// [`HnswIndex::search_entry_for_mask`] を [`HnswIndex::search_masked`]（探索）
     /// と [`HnswIndex::is_mask_fully_reachable`]（分断検査）の双方が共有して
-    /// いることの回帰テスト（Cursor Bugbot High 指摘・PR #435）。固定 entry
+    /// いることの回帰テスト。固定 entry
     /// point（`node0`）を非受理にし、代替起点として選ばれるはずの `node1` を
     /// 起点とする一本道 `node1 -> node2 -> node3`（全て受理）だけをマスクに
     /// 含める。もし検査側が代替起点選択を共有せず誤って `node0`（非受理）
@@ -7107,7 +6628,7 @@ mod tests {
         );
     }
 
-    /// codex-review P1 指摘の中核シナリオ（PR #435）: 到達可能性を検査した
+    /// 中核シナリオ: 到達可能性を検査した
     /// 起点（[`HnswIndex::search_entry_for_mask`] が選ぶ `node0`）と、クエリ
     /// 依存の多層貪欲降下が層 0 探索へ渡す起点（`node2`）が異なり、かつ層 0
     /// の隣接が有向（`node0 -> {node1, node2}` だが `node2` に出辺なし）な
@@ -7186,8 +6707,7 @@ mod tests {
         );
     }
 
-    /// codex-review P2 指摘の中核シナリオ（PR #435。呼び出し元側の分断検査へ
-    /// 移設した際に overlay 時判定のテストへ書き換え）: マスクが複数の連結
+    /// 中核シナリオ（呼び出し元側の分断検査。overlay 時判定のテスト）: マスクが複数の連結
     /// 成分に分かれ、かつ **entry 側の成分だけで結果件数 `k` を満たして
     /// しまう**場合（`search_masked_does_not_traverse_through_a_rejected_
     /// bridge_node` のケースは `k` が成分サイズを上回り件数検査でも検出
@@ -7291,14 +6811,11 @@ mod tests {
         assert!(matches!(err, HnswError::InvalidParams { .. }));
     }
 
-    /// codex-review PR #430 P1 指摘への対応で `HnswIndex` は `build` 時の
-    /// `vectors` を `Arc<[f32]>` として所有するよう変更した（モジュール冒頭
+    /// `HnswIndex` は `build` 時の `vectors` を `Arc<[f32]>` として所有する（モジュール冒頭
     /// 「ベクトルの所有方針」節）。呼び出し元が `build` に渡した元のバッファ
-    /// （`Vec<f32>`）を構築後に書き換えても、`search` は build 時点で取得した
+    /// （`Vec<f32>`）を構築後に書き換えても、`search` は build 時点の
     /// 不変スナップショットのみを参照するため一切影響を受けないことを固定する
-    /// ——旧設計（`search` へ毎回 `&[f32]` を渡す方式）ではサンプリング対象外
-    /// の書き換えが静かに受理され得たが、この設計では「別バッファが search に
-    /// 渡される」という入力のクラス自体が存在しない。
+    /// （「別バッファが search に渡される」という入力のクラス自体が存在しない）。
     #[test]
     fn search_is_unaffected_by_mutations_to_the_caller_owned_build_buffer() {
         let dim = 8usize;
@@ -7327,7 +6844,7 @@ mod tests {
         );
     }
 
-    /// PR #431 codex-review（Cursor Bugbot）Medium 指摘の回帰: `protect` が
+    /// 回帰: `protect` が
     /// `current_links` に含まれない状態（並列構築で他ワーカーが先に
     /// `protect` への逆方向リンクを縮退させてしまうレース。`compute_shrink`
     /// のドキュメンテーションコメント参照）でも、`compute_shrink` の結果
@@ -7727,8 +7244,7 @@ mod tests {
     }
 
     /// T-I3b: `node_matches` の範囲検査が subnormal スケールでも未変更
-    /// ベクトルを誤って不一致と判定しないことを固定する（PR #617
-    /// codex-review P2 指摘）。ある次元の最大絶対値が `f32::from_bits(190)`
+    /// ベクトルを誤って不一致と判定しないことを固定する。ある次元の最大絶対値が `f32::from_bits(190)`
     /// 程度の極小値（subnormal）のとき `fit_dim_params` が
     /// `scale = f32::from_bits(1)`（f32 の最小正 subnormal）を受理しうる。
     /// subnormal 域では f32 の刻み幅（ULP）が値に比例せず固定の絶対ステップに
@@ -7771,8 +7287,7 @@ mod tests {
     /// ため実際には縮退せず I8 のまま build が成功することを確認するのみで、
     /// 縮退分岐そのものは踏まない（縮退分岐を実際に踏む検証は直後の
     /// `i8_precision_falls_back_to_f32_when_scale_underflows` が担う。
-    /// PR #617 codex-review P2 指摘: 本テストのみでは縮退分岐の壊れを
-    /// 検出できない）。
+    /// 本テストのみでは縮退分岐の壊れを検出できない）。
     #[test]
     fn i8_precision_falls_back_to_f32_when_fit_or_encode_fails() {
         let dim = 4usize;
@@ -7797,8 +7312,8 @@ mod tests {
     /// 入力（次元 0 を非零・かつ f64→f32 丸めでスケールが 0.0 へ
     /// アンダーフローする極小の定数値へ揃えたもの）を `I8` 指定で build
     /// すると、`freeze_from` が実際に `F32` 常駐へ縮退し（D6 と同型）、
-    /// `search` はそのまま成功することを固定する（PR #617 codex-review P2
-    /// 指摘対応。上の T-I4 は有限コーパスのみで縮退分岐を一度も踏まないため、
+    /// `search` はそのまま成功することを固定する（上の T-I4 は
+    /// 有限コーパスのみで縮退分岐を一度も踏まないため、
     /// 本テストで縮退分岐が壊れていないことを直接検証する）。
     #[test]
     fn i8_precision_falls_back_to_f32_when_scale_underflows() {
@@ -8213,18 +7728,14 @@ mod tests {
         }
     }
 
-    /// I8 常駐（Issue #522）で再開型経路が `search_masked_with_hop` と
-    /// 異なるビームを辿らないことを固定する（Cursor Bugbot 指摘・PR #619
-    /// レビュー）。再開型経路（`search_masked_resumable_start`／
-    /// `search_masked_resume`）がクエリの二重量子化
-    /// （`hnsw::i8_query::PreparedI8Source`）を使わず `NodeVectors::score`
-    /// の毎回デクォンタイズ経路のままだと、I8 索引でだけ両経路のスコア・
-    /// 展開順が食い違い、ラウンド 1 の出力がビット同一でなくなり得た
-    /// （ラウンド 1 のビット同一は `F32` 版と同じく契約——
-    /// `resumable_start_matches_search_masked_bit_identical` 参照。
-    /// 2 ラウンド目以降の厳密一致は本フィクスチャでの実測固定であり、
-    /// 一般契約として保証されるのは「ラウンド 1」と「exhaustive 終了時」の
-    /// みである。§`docs/design/hnsw-hybrid-iterative-scan.md`「決定性契約」節）。
+    /// I8 常駐で再開型経路が `search_masked_with_hop` と異なるビームを辿らないことを固定する。
+    /// 再開型経路（`search_masked_resumable_start`／`search_masked_resume`）がクエリの
+    /// 二重量子化（`hnsw::i8_query::PreparedI8Source`）を使わず `NodeVectors::score` の
+    /// 毎回デクォンタイズ経路のままだと、I8 索引でだけスコア・展開順が食い違い、
+    /// ラウンド 1 の出力がビット同一でなくなる。ビット同一が契約なのはラウンド 1
+    /// （`resumable_start_matches_search_masked_bit_identical`）と exhaustive 終了時のみで、
+    /// 2 ラウンド目以降の厳密一致は本フィクスチャでの実測固定
+    /// （`docs/design/hnsw-hybrid-iterative-scan.md`「決定性契約」節）。
     #[test]
     fn resumable_i8_precision_matches_search_masked_with_hop_bit_identical_across_rounds() {
         let dim = 8usize;
@@ -8358,8 +7869,7 @@ mod tests {
     }
 
     /// 設計 doc の星型反例（起点 1 点にのみ全葉が接続するグラフ）で「候補復帰
-    /// のみで自己昇格しない」誤実装を検出する回帰テスト（codex-review PR #589
-    /// 指摘対応。§計画「6.1」参照）。
+    /// のみで自己昇格しない」誤実装を検出する回帰テスト（§計画「6.1」参照）。
     #[test]
     fn resume_star_graph_promotes_discarded_every_round() {
         let dim = 4usize;
@@ -8393,13 +7903,10 @@ mod tests {
         }
         let index = index_from_nodes(HnswParams::default(), dim as u32, nodes, Some(0), vectors);
 
-        // k・ef を段階的に増やす（codex-review P2 指摘対応・PR #619）。
-        // `ef_eff = ef.max(k)` のため、最終ラウンドと同じ k=8 を初回から
-        // 使うと ef_eff が初回から常に 8 となり、discarded に落ちた葉が
-        // 一度も生じないまま test が green になり得る（自己昇格からの
-        // 復帰欠落という退行を検出できない）。k・ef の双方を小さい値から
-        // 段階的に引き上げることで、各ラウンドで新たに discarded から
-        // results へ自己昇格するノードが実際に発生する状態を作る。
+        // k・ef を小さい値から段階的に増やす。`ef_eff = ef.max(k)` のため、最終ラウンドと
+        // 同じ k=8 を初回から使うと discarded に落ちる葉が一度も生じず、自己昇格からの
+        // 復帰欠落を検出できない。各ラウンドで discarded から results へ自己昇格する
+        // ノードが実際に発生する状態を作る。
         let (mut hits, mut state) = index
             .search_masked_resumable_start(&query, 2, 2, None, HopMode::OneHop)
             .unwrap();
@@ -8461,7 +7968,7 @@ mod tests {
         );
         // ビットフラグ（`expanded`）は「一度でも立ったか」しか分からず、
         // 同一ノードが `candidates` へ 2 回 push され 2 回展開される二重
-        // 展開バグを検出できない（codex-review P2 指摘対応・PR #619）。
+        // 展開バグを検出できない。
         // `expansion_log`（テスト専用の実カウンタ）で「各ノードの実展開
         // 回数」を直接検証し、「各ノード展開は高々 1 回」を実質的に固定する。
         let mut expansion_counts: std::collections::HashMap<u32, usize> =
