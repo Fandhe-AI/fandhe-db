@@ -1,37 +1,23 @@
-//! バッチ検索の実 GPU バックエンド（TASK-128〜130・対象ビヘイビア: CORE-6, 8,
-//! 16。ポインタ: Issue #178）。
+//! バッチ検索の実 GPU バックエンド（TASK-128〜130・対象ビヘイビア: CORE-6, 8, 16。ポインタ: Issue #178）。
 //!
-//! `batch_fallback.rs::BatchBackend` の公開差し替え点へ差し込む実装で、
-//! `wgpu`（=30.0.1・依存追加はオーナー承認済み〔2026-08-26〕。`crates/engine/Cargo.toml`
-//! コメント参照）を通じて Vulkan/Metal/DX12 の compute パイプラインを扱う。
-//! `batch_search.rs::ResidentMatrix`（f16 2 要素/u32 パック常駐行列）が保持する
-//! `packed()` バッファを GPU の STORAGE バッファへアップロードし、行 × クエリの
-//! 内積計算だけを GPU 側で行う。
+//! `batch_fallback.rs::BatchBackend` の公開差し替え点へ差し込む実装。`wgpu`（=30.0.1。`crates/engine/Cargo.toml`
+//! コメント参照）経由の compute パイプラインで、`batch_search.rs::ResidentMatrix`（f16 2 要素/u32 パック常駐行列）
+//! の `packed()` を STORAGE バッファへアップロードし、行 × クエリの内積計算だけを GPU 側で行う。
 //!
 //! # 責務境界（`batch_fallback.rs`・`batch_search.rs` との分担）
 //!
-//! - テナント境界・可視性判定は本モジュールも
-//!   `policy.rs::PolicyContext::is_visible` の単一照合パスを使う（CORE-2 と
-//!   同じ判定関数。独自のテナント文字列比較は行わない）
-//! - 本バックエンドが返す結果は [`crate::batch_fallback::BatchBackend`] の
-//!   契約（doc 参照）を満たすことを目指すが、`FallbackBatchEngine::
-//!   revalidate_primary_hits` が独立に再検証するため、本モジュールが唯一の
-//!   防御線ではない（codex-review P0 指摘対応の設計を踏襲）
-//! - 計算量 DoS 対策は `batch_search.rs::compute_tenant_work`（`rows × queries
-//!   × dim` の checked 演算）を CPU 経路と共有し、`batch_search` 冒頭で
-//!   dispatch 前に `queries.len()` を乗じた総量を [`MAX_BATCH_WORK`] と照合
-//!   する。GPU 経路はテナント別に走査を分けないため「常駐行列の全行数」を
-//!   単一テナント分の行数として扱い、`run_batch_search` のテナント別合算と
-//!   同じかより厳しい側に倒れる保守的な上界にする（クエリごとの
-//!   `gather_reachable_rows` 内の単発チェックはこの総量ガードの後段に
-//!   残す防御的な二重チェックであり、唯一の防御線ではない）
+//! - テナント境界・可視性判定は `policy.rs::PolicyContext::is_visible` の単一照合パスを使う（独自比較はしない）。
+//! - 結果は [`crate::batch_fallback::BatchBackend`] の契約を満たすが、`FallbackBatchEngine::
+//!   revalidate_primary_hits` が独立に再検証するため、本モジュールが唯一の防御線ではない。
+//! - 計算量 DoS 対策は `batch_search.rs::compute_tenant_work`（`rows × queries × dim` の checked 演算）を
+//!   CPU 経路と共有し、dispatch 前に `queries.len()` を乗じた総量を [`MAX_BATCH_WORK`] と照合する。GPU 経路は
+//!   テナント別に走査を分けないため常駐行列の全行数を単一テナント分として扱い、`run_batch_search` の
+//!   テナント別合算と同じかより厳しい側に倒す。`gather_reachable_rows` 内の単発チェックは二重チェックにすぎない。
 //!
 //! # panic を作らない設計
 //!
-//! `unwrap`/`expect`/添字アクセスは使わない。バッファサイズは `checked_*` で
-//! 導出し、wgpu のエラー・デバイスロスト・ポーリング失敗はすべて
-//! [`crate::batch_fallback::BatchBackendError`] へ写像して `Result` で返す
-//! （coding-rust.md「ライブラリコードでは panic させない」）。
+//! `unwrap`/`expect`/添字アクセスは使わず、バッファサイズは `checked_*` で導出する。wgpu のエラー・デバイスロスト・
+//! ポーリング失敗はすべて [`crate::batch_fallback::BatchBackendError`] へ写像して `Result` で返す。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -84,8 +70,7 @@ pub enum GpuBatchMetric {
 const GPU_SCORE_BUFFER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const GPU_WORKGROUP_SIZE: u32 = 256;
 
-/// 1 dispatch にタイル化できる最大クエリ本数（Issue #532: 1 dispatch = 1
-/// クエリだった旧構造を、1 dispatch = 複数クエリへ変更する核となる定数）。
+/// 1 dispatch にタイル化できる最大クエリ本数（Issue #532。1 dispatch = 複数クエリの核となる定数）。
 /// [`DOT_SHADER_WGSL`]/[`DOT_SHADER_F32_WGSL`] のレジスタ配列
 /// `acc: array<f32, QUERY_TILE_MAX>` のサイズと一致していなければならない
 /// （`tests::dot_shader_wgsl_query_tile_max_matches_host_constant` で機械検証）。
@@ -94,18 +79,9 @@ const GPU_WORKGROUP_SIZE: u32 = 256;
 const GPU_QUERY_TILE_MAX: usize = 16;
 
 /// [`select_dot_shader`] の保守的なオーバーフロー margin 計算にのみ残る
-/// 旧定数（PR #591 レビュー P1 指摘対応・2 巡目で用途が変わった）。
-///
-/// 元は f16 算術版シェーダが `vec2<f16>` レジスタ `acc2` を f32
-/// アキュムレータへフラッシュするまでの積算回数で、WGSL 側にも同名の
-/// 定数が宣言されていた。しかし `1` 固定にしても「単一の積そのものが
-/// f16 の分解能へ丸められる」桁落ちは防げないと判明したため
-/// （[`DOT_SHADER_F16_ARITH_WGSL`] doc 参照）、本 PR の 2 巡目修正で
-/// シェーダ本体は積和を f32 へ拡張後に行う設計へ変更し、`acc2`／
-/// フラッシュ機構・WGSL 側の同名定数は撤去した。この Rust 側定数だけは
-/// [`F16_ARITH_PARTIAL_SUM_LIMIT`] とのオーバーフロー margin 計算式
-/// （既存テストが数値ごと固定）を変えないため値 `1` のまま残しており、
-/// 実質的には乗算しても値を変えない定数（`* 1`）に縮退している。
+/// シェーダ本体は積和を f32 へ拡張後に行う（[`DOT_SHADER_F16_ARITH_WGSL`] doc 参照）ため
+/// f16 アキュムレータのフラッシュ間隔は存在しない。[`F16_ARITH_PARTIAL_SUM_LIMIT`] との
+/// overflow margin 計算式（既存テストが数値ごと固定）を保つため、乗算しても値を変えない `1` で残す。
 const GPU_F16_ACC_BLOCK: u32 = 1;
 
 /// f16 の有限最大値（IEEE 754 half-precision）。[`select_dot_shader`] が
@@ -123,10 +99,9 @@ const F16_ARITH_PARTIAL_SUM_LIMIT: f32 = 32768.0;
 
 /// f16（IEEE 754 half-precision）の最小正 subnormal（2^-24）。この値未満の
 /// 絶対値を持つ非ゼロ有限成分は [`crate::batch_search::pack_f16x2`] で
-/// 厳密にゼロへ丸められ情報が失われる（PR #591 レビュー P1 指摘対応）。
-/// 既存のオーバーフローガード（上限のみ）はこの種のアンダーフローを
-/// 検知できず、有効な小さい値が f16 変換で消えて正解行がスコア差から
-/// 脱落しうるため、[`select_dot_shader`] は該当時に unpack 版へ縮退する。
+/// 厳密にゼロへ丸められ情報が失われる。オーバーフローガード（上限のみ）はこの種の
+/// アンダーフローを検知できず、有効な小さい値が消えて正解行がスコア差から脱落しうるため、
+/// [`select_dot_shader`] は該当時に unpack 版へ縮退する。
 const F16_MIN_POSITIVE_SUBNORMAL: f32 = 5.960_464_5e-8;
 
 /// workgroup 内部分 Top-k シェーダ（[`DOT_SHADER_TOPK_WGSL`]/
@@ -139,14 +114,11 @@ const F16_MIN_POSITIVE_SUBNORMAL: f32 = 5.960_464_5e-8;
 /// [`select_readback_mode`] が全量 readback へ縮退させる。
 const GPU_TOPK_OUT_MAX: u32 = 256;
 
-/// GPU の submit 完了・readback・error scope 完了を待つ上限時間
-/// （codex/Bugbot 指摘対応: `PollType::wait_indefinitely()` と終了条件のない
-/// ループは、Metal 等でコマンド完了通知が停止した場合に永久に戻らず、
-/// 「GPU 実行時エラーは `BatchBackendError` を返して CPU 縮退（CORE-8）へ倒す」
-/// という設計契約を破る）。期限超過は `DeviceLost` として返し、
-/// `FallbackBatchEngine` が CPU-SIMD 経路へ縮退できるようにする。値は
-/// spec 由来の閾値ではなく、正常な dispatch が十分収まる範囲で「実質ハング」を
-/// 打ち切るための防御的上限。
+/// GPU の submit 完了・readback・error scope 完了を待つ上限時間。
+/// `PollType::wait_indefinitely()` や終了条件のないループは、Metal 等で完了通知が停止すると
+/// 永久に戻らず「GPU 実行時エラーは `BatchBackendError` で CPU 縮退（CORE-8）」の契約を破る。
+/// 期限超過は `DeviceLost` として返し、`FallbackBatchEngine` が CPU-SIMD 経路へ縮退できるようにする。
+/// 値は spec 由来ではなく、正常な dispatch が収まる範囲で「実質ハング」を打ち切る防御的上限。
 const GPU_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 1 回の `device.poll` でブロックしてよい最大時間。`GPU_POLL_DEADLINE` に
@@ -156,30 +128,22 @@ const GPU_POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(100
 /// （実機実測値は 65535）。取得できた実際の limits がこれを下回る場合はその値を使う。
 const MAX_WORKGROUPS_PER_DIMENSION_FALLBACK: u32 = 65535;
 
-/// WGSL: 常駐行列の 1 行（f16 2 要素/u32 パック。`batch_search.rs::pack_f16x2`
-/// と同一表現）と、1 dispatch にタイル化した最大 [`GPU_QUERY_TILE_MAX`] 本の
-/// クエリベクトルの内積を計算する（Issue #532: 1 dispatch = 1 クエリだった
-/// 旧構造を、1 dispatch = 複数クエリへ変更。CORE-6・8・16 ポインタ）。
-/// `unpack2x16float` は WGSL コア機能（`shader-f16` 拡張は不要）で、
+/// WGSL: 常駐行列の 1 行（f16 2 要素/u32 パック。`batch_search.rs::pack_f16x2` と同一表現）と、
+/// 1 dispatch にタイル化した最大 [`GPU_QUERY_TILE_MAX`] 本のクエリベクトルの内積を計算する
+/// （CORE-6・8・16 ポインタ）。`unpack2x16float` は WGSL コア機能（`shader-f16` 拡張は不要）で、
 /// `batch_search.rs::unpack_f16x2` と同じビット解釈をとる。
 ///
-/// 各スレッド（行 1 つを担当）は `packed_rows` の当該行を 1 回だけ読み、
-/// レジスタ配列 `acc`（要素数 `QUERY_TILE_MAX`。共有メモリは使わない設計上の
-/// 簡略化。§9 申し送り）へタイル内の全クエリ分を同時に積算する。これにより
-/// 常駐行列の HBM トラフィックはクエリ本数に比例せず、行 1 回読みをタイル幅
-/// 分のクエリで償却する（親 Issue #531 の目的である「行列トラフィックの
-/// Q 倍削減」の核）。
+/// 各スレッド（行 1 つを担当）は `packed_rows` の当該行を 1 回だけ読み、レジスタ配列 `acc`
+/// （要素数 `QUERY_TILE_MAX`。共有メモリは使わない）へタイル内の全クエリ分を同時に積算する。
+/// 常駐行列のトラフィックはクエリ本数に比例せず、行 1 回読みをタイル幅分のクエリで償却する。
 ///
-/// `params.row_stride` は「1 行あたりの `packed_rows` 要素数」（= `dim.div_ceil(2)`）、
-/// `params.query_stride` は「1 クエリあたりの `query` 配列要素数」
-/// （= `row_stride * 2`。f32 換算でパディング込み）を表す。`params.query_count`
-/// は本 dispatch が実際に処理するクエリ本数（`<= QUERY_TILE_MAX`）で、
-/// ホスト側（[`dispatch_dot_products`]）が保証し、シェーダ側でも `min` で
-/// クランプする（fail-closed。ホスト・シェーダ二重の範囲外アクセス防止）。
-/// [`DOT_SHADER_F32_WGSL`]（Issue #234・CORE-16 対照経路）と bind group
-/// layout（バインディング構成・各エントリの型）を共用するため `Params` の形は
-/// 揃えてあるが、`row_stride`/`query_stride` の意味はシェーダごとに異なる
-/// （本シェーダでは「u32 パック要素数」、f32 版では「f32 要素数 = dim」）。
+/// - `params.row_stride`: 1 行あたりの `packed_rows` 要素数（= `dim.div_ceil(2)`）。
+/// - `params.query_stride`: 1 クエリあたりの `query` 配列要素数（= `row_stride * 2`。パディング込み）。
+/// - `params.query_count`: 本 dispatch が処理するクエリ本数（`<= QUERY_TILE_MAX`）。ホスト側
+///   （[`dispatch_dot_products`]）が保証し、シェーダ側でも `min` でクランプする（fail-closed の二重防御）。
+///
+/// [`DOT_SHADER_F32_WGSL`]（CORE-16 対照経路）と bind group layout を共用するため `Params` の形は揃えてあるが、
+/// `row_stride`/`query_stride` の意味は異なる（本シェーダは u32 パック要素数、f32 版は f32 要素数 = dim）。
 const DOT_SHADER_WGSL: &str = r#"
 const QUERY_TILE_MAX: u32 = 16u;
 const METRIC_DOT: u32 = 0u;
@@ -395,42 +359,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// WGSL: `SHADER_F16` 対応アダプタ向けの f16 算術版（Issue #539・親 #538。
-/// 対象ビヘイビア: CORE-6, 8, 16 ポインタ）。[`DOT_SHADER_WGSL`] と行データ
-/// （常駐 f16 2 要素/u32 パック）は完全に同一で、`enable f16;`（WGSL 拡張。
-/// `Features::SHADER_F16` 要求時のみ有効）を使い `vec2<f16>` のまま
-/// ストレージバッファから読む（帯域幅の削減がこのシェーダの目的）。
-/// クエリ側もホスト（[`encode_query_bytes`]）が `batch_search.rs::pack_f16x2`
-/// と同じ表現で `vec2<f16>` パックしてアップロードする
+/// WGSL: `SHADER_F16` 対応アダプタ向けの f16 算術版（Issue #539。CORE-6, 8, 16 ポインタ）。
+/// 行データ（常駐 f16 2 要素/u32 パック）は [`DOT_SHADER_WGSL`] と同一で、`enable f16;`
+/// （`Features::SHADER_F16` 要求時のみ有効）により `vec2<f16>` のままストレージバッファから読む
+/// （帯域幅の削減が目的）。クエリ側もホスト（[`encode_query_bytes`]）が `batch_search.rs::pack_f16x2` と
+/// 同じ表現で `vec2<f16>` パックしてアップロードする
 /// （[`QueryEncoding::F16Packed`]）。
 ///
-/// **積和そのものは f32 で行う**（PR #591 レビュー P1 指摘対応・2 巡目）。
-/// 旧実装は読み出した `vec2<f16>` のまま `fma` を実行しネイティブ半精度の
-/// 積和を使っていたが、[`GPU_F16_ACC_BLOCK`] を `1` にして複数項の f16
-/// 加算を無くしても、**単一の積そのものが f16 の分解能（仮数部 10 bit）へ
-/// 丸められる**問題は残っていた（反例: `query=[128.125,128]`・
-/// `row_a=[128.125,-128.25]`・`row_b=[0,2^-14]` は全成分が f16 で厳密表現
-/// でき既存のオーバーフロー・アンダーフローガードもすべて通過するが、
-/// `128.125 * 128.125 = 16416.015625` がその区間の分解能〔16〕で
-/// `16416` へ丸められ、`row_a` の真のスコア差〔`0.015625`〕がまるごと
-/// 消えて `row_b` に順位が入れ替わる）。この丸めは「f16 領域での複数項の
-/// 加算」ではなく「1 回の乗算の結果を f16 として保持すること」自体が原因
-/// のため、フラッシュ頻度（`GPU_F16_ACC_BLOCK`）をどう調整しても解消しない。
-/// 本シェーダは `vec2<f32>(row_pair)`/`vec2<f32>(qv)` で読み出し直後に
-/// f32 へ拡張してから乗算・加算する（[`DOT_SHADER_WGSL`] の
-/// `unpack2x16float` 版と同じ演算順）ことでこの丸めを構造的に無くす。
-/// f16→f32 の拡張は常に厳密（情報の追加消失は無い）なため、クエリの
-/// 各成分が f16 へ厳密往復可能な場合（[`select_dot_shader`] の
+/// **積和そのものは f32 で行う**。読み出した `vec2<f16>` のまま `fma` すると、複数項の f16 加算を無くしても
+/// **単一の積が f16 の分解能（仮数部 10 bit）へ丸められる**。例: `query=[128.125,128]`・
+/// `row_a=[128.125,-128.25]`・`row_b=[0,2^-14]` は全成分が f16 で厳密表現でき各ガードを通るが、
+/// `128.125 * 128.125 = 16416.015625` が分解能 16 で `16416` に丸められ、`row_a` の真のスコア差
+/// `0.015625` が消えて `row_b` と順位が入れ替わる。そのため `vec2<f32>(row_pair)`/`vec2<f32>(qv)` で
+/// 読み出し直後に f32 へ拡張してから乗算・加算する（[`DOT_SHADER_WGSL`] の `unpack2x16float` 版と同じ演算順）。
+/// f16→f32 の拡張は常に厳密なため、クエリの各成分が f16 へ厳密往復可能な場合（[`select_dot_shader`] の
 /// 精度ガード）は [`DOT_SHADER_WGSL`] とビット同一になる。
 ///
-/// クエリ成分自体が f16 パック時に丸められる別リスク（PR #591 レビュー
-/// P1 指摘・2 巡目のもう一方）は本シェーダの外側、[`select_dot_shader`]
-/// の精度ガードで防ぐ（クエリが f16 へ厳密往復できない場合は
-/// [`DOT_SHADER_WGSL`] へ縮退しクエリを f32 のまま送る）。
-///
-/// [`DOT_SHADER_TOPK_F16_ARITH_WGSL`]（`topk_dot_shader!` 経由）の S0 と
-/// 演算順を完全に一致させてあり、全量 readback／部分 Top-k いずれの経路でも
-/// 同一のスコアになる（`tests/gpu_batch.rs` のビット同一検証対象）。
+/// クエリ成分自体が f16 パック時に丸められるリスクは本シェーダの外側、[`select_dot_shader`] の精度ガードで防ぐ
+/// （厳密往復できない場合は [`DOT_SHADER_WGSL`] へ縮退しクエリを f32 のまま送る）。
+/// [`DOT_SHADER_TOPK_F16_ARITH_WGSL`]（`topk_dot_shader!` 経由）の S0 と演算順が一致し、全量 readback／
+/// 部分 Top-k いずれの経路でも同一スコアになる（`tests/gpu_batch.rs` がビット同一を検証）。
 const DOT_SHADER_F16_ARITH_WGSL: &str = r#"
 enable f16;
 
@@ -507,21 +455,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// Top-k 選出（S1・出力）はマクロ本体に 1 度だけ書かれた同一リテラルを
 /// 両方の呼び出しが共有する（`docs/design/gpu-batch-topk.md` 決定 1・3）。
 /// `concat!` はリテラルトークンしか受け付けないため（`const` 経由の断片は
-/// 渡せない）、可変部分だけを `:literal` マクロ引数として渡す構成にしている。
+/// 渡せない）、可変部分だけを `:literal` マクロ引数として渡す。
 ///
-/// # 実装スコープの申し送り（決定 1 からの意図的な縮小）
+/// # subgroup shuffle 段を持たない理由
 ///
-/// ADR 決定 1 は「候補 B」（`SUBGROUP` 有効時に subgroup shuffle 段を使い、
-/// 無効時は共有メモリ＋バリアのみで同じ比較網を実行する）を採用としたが、
-/// 本実装は**共有メモリ＋バリアのみ（候補 A 相当）に統一**している。理由:
-/// naga 30.0.1 はバリアの一様性も subgroup builtin の一様性も検証しない
-/// （ADR §1.3 実測）ため、`use_subgroup` の分岐先で `li` の取り違え等が
-/// 起きてもコンパイル時・CI では検知できず、実機デバッグでしか発覚しない
-/// リスクがある。本 Issue の主目的（readback 量をクエリ本数×行数比例から
-/// 「ワークグループ数 × k_out」比例へ削減する）は共有メモリのみの構成でも
-/// 達成できるため、正しさの検証可能性を優先しこちらを採用した。
-/// subgroup shuffle 段の追加最適化は別途検討する（README/ADR・PR 本文へ
-/// 申し送り）。
+/// ADR 決定 1 の「候補 B」（`SUBGROUP` 有効時は subgroup shuffle 段）ではなく、**共有メモリ＋バリアのみ
+/// （候補 A 相当）に統一**している。naga 30.0.1 はバリアの一様性も subgroup builtin の一様性も検証しない
+/// （ADR §1.3 実測）ため、`use_subgroup` の分岐先で `li` の取り違え等が起きてもコンパイル時・CI では
+/// 検知できない。readback 量を「ワークグループ数 × k_out」比例へ削減する目的は共有メモリのみでも達成でき
+/// るため、正しさの検証可能性を優先する。subgroup shuffle 段の追加最適化は別途検討する。
 macro_rules! topk_dot_shader {
     ($prelude:literal, $row_binding:literal, $query_binding:literal, $row_read_loop:literal) => {
         concat!(
@@ -796,10 +738,8 @@ const DOT_SHADER_TOPK_F32_WGSL: &str = topk_dot_shader!(
 /// workgroup 内部分 Top-k シェーダ（f16 算術版・Issue #539。
 /// [`GpuContext::f16_arith_pipelines`] が保持し、`SHADER_F16` 対応アダプタで
 /// [`select_dot_shader`] が [`GpuDotShaderKind::F16Arith`] を選んだ場合に使う）。
-/// S0 は [`DOT_SHADER_F16_ARITH_WGSL`] の演算順（f16 で保持した行・クエリを
-/// 読み出し直後に f32 へ拡張してから乗算・加算する。PR #591 レビュー P1
-/// 指摘対応・2 巡目で f16 のまま積を計算する設計から変更。[`DOT_SHADER_F16_ARITH_WGSL`]
-/// doc 参照）と完全に同一（全量 readback／部分 Top-k のビット同一契約の根拠）。
+/// S0 は [`DOT_SHADER_F16_ARITH_WGSL`] の演算順（f16 で保持した行・クエリを読み出し直後に f32 へ
+/// 拡張してから乗算・加算する）と完全に同一（全量 readback／部分 Top-k のビット同一契約の根拠）。
 const DOT_SHADER_TOPK_F16_ARITH_WGSL: &str = topk_dot_shader!(
     "enable f16;\n",
     "\n@group(0) @binding(1) var<storage, read> packed_rows: array<vec2<f16>>;\n",
@@ -835,10 +775,9 @@ struct GpuParams {
     row_stride: u32,
     row_count: u32,
     /// 本 dispatch が処理するクエリ本数（`<= GPU_QUERY_TILE_MAX`。Issue #532）。
-    /// 旧 `_pad0` を転用（bind group layout・`GpuParams` のバイト長は不変）。
     query_count: u32,
     /// 1 クエリあたりの `query` 配列要素数（f16 経路: `row_stride * 2`、
-    /// f32 対照経路: `row_stride` と同値の `dim`）。旧 `_pad1` を転用。
+    /// f32 対照経路: `row_stride` と同値の `dim`）。
     query_stride: u32,
     /// スコア規約の uniform コード（[`shader_metric_code`]。Issue #2003）。
     /// WGSL `Params`（[`DOT_SHADER_WGSL`]・[`DOT_SHADER_F32_WGSL`]）はオフセット 16 に
@@ -882,7 +821,6 @@ struct GpuTopKParams {
     /// `min` でクランプする二重防御）。
     k_out: u32,
     /// スコア規約の uniform コード（[`shader_metric_code`]。オフセット 20。Issue #2003）。
-    /// 旧 `pad0` を転用（バイト長 32 は不変）。
     metric: u32,
 }
 
@@ -984,24 +922,15 @@ enum QueryEncoding {
 }
 
 /// 常駐行列（f16 2 要素/u32 パック。[`crate::batch_search::pack_f16x2`]）の
-/// 有限成分のみの絶対値最大を走査する（Issue #539・[`select_dot_shader`] の
-/// `row_max_abs` 引数を作る）。非有限成分（f16 パック時の飽和で ±Inf 化した
-/// 値）は unpack 版でも必ず非有限スコアとして除外される値のため、
-/// オーバーフローガードの母数から除外してよい（`select_dot_shader` doc
-/// 参照）。行列が空、または全成分が非有限の場合は `0.0`（安全側 = ガードが
-/// 通りやすい方向ではなく、`query_max_abs` 側の独立チェックで overflow は
-/// 別途防がれる）を返す。
+/// 有限成分のみの絶対値最大を走査する（[`select_dot_shader`] の `row_max_abs` 引数を作る）。
+/// 非有限成分（f16 パック時の飽和で ±Inf 化した値）は unpack 版でも非有限スコアとして除外される値の
+/// ため、オーバーフローガードの母数から除外してよい。行列が空、または全成分が非有限の場合は `0.0`
+/// を返す（overflow は `query_max_abs` 側の独立チェックが防ぐ）。
 ///
-/// 本関数は常駐行列（既に `pack_f16x2` で f16 量子化済みのバイト列）を
-/// 走査するため、「非ゼロの元の値が f16 変換でゼロへ丸められたか」を
-/// ここで検知することはできない（丸め後の値しか観測できず、丸め前が
-/// 真にゼロだった行との区別がつかない）。この量子化は `Unpack`/`F16Arith`
-/// いずれのシェーダを選んでも常駐行列の読み出し元（`self.row_buffer`）が
-/// 共通のため両経路で等しく発生する既存の制約であり、[`select_dot_shader`]
-/// の shader 選択が新たに追加するリスクではない（PR #591 レビュー P1
-/// 指摘対応の検討過程で確認。アンダーフロー検知が意味を持つのは、
-/// `F16Arith` 選択時にのみ追加で f16 量子化されるクエリ側
-/// [`max_abs_finite_from_queries_subset`] のみ）。
+/// 常駐行列は既に f16 量子化済みなので、元の非ゼロ値がゼロへ丸められたかはここでは検知できない。
+/// この量子化は `Unpack`/`F16Arith` どちらでも共通（読み出し元 `self.row_buffer` が同一）で、shader
+/// 選択が新たに追加するリスクではない。アンダーフロー検知が意味を持つのは `F16Arith` 選択時にのみ
+/// f16 量子化されるクエリ側（[`max_abs_finite_from_queries_subset`]）だけである。
 fn max_abs_finite_from_packed(packed: &[u32]) -> f32 {
     let mut max_abs: f32 = 0.0;
     for &word in packed {
@@ -1016,23 +945,14 @@ fn max_abs_finite_from_packed(packed: &[u32]) -> f32 {
     max_abs
 }
 
-/// [`max_abs_finite_from_queries_subset`] の走査結果（Issue #539・#591 P1 レビュー
-/// 指摘対応）。`max_abs` は既存のオーバーフローガードの母数、
-/// `has_subnormal_underflow` は「非ゼロ有限成分のうち
-/// [`F16_MIN_POSITIVE_SUBNORMAL`] 未満で `pack_f16x2` により厳密にゼロへ
-/// 丸められる値が存在するか」を表す。後者が真の場合、オーバーフローが
-/// 起きなくても有効な小さいクエリ成分が f16 変換で消え去り、正解行が
-/// スコア差から脱落しうるため、[`select_dot_shader`] は f16 算術版を
-/// 選ばない（クエリは `Unpack` 選択時は f32 のまま送るため、この量子化は
-/// `F16Arith` を選んだ場合にのみ新たに生じる。[`max_abs_finite_from_packed`]
-/// doc 参照）。
+/// [`max_abs_finite_from_queries_subset`] の走査結果。`max_abs` はオーバーフローガードの母数、
+/// `has_subnormal_underflow` は「非ゼロ有限成分のうち [`F16_MIN_POSITIVE_SUBNORMAL`] 未満で
+/// `pack_f16x2` により厳密にゼロへ丸められる値があるか」。真なら有効な小さいクエリ成分が f16 変換で
+/// 消え正解行が脱落しうるため、[`select_dot_shader`] は f16 算術版を選ばない（クエリは `Unpack`
+/// 選択時は f32 のまま送るため、この量子化は `F16Arith` 選択時にのみ生じる）。
 ///
-/// `has_precision_loss`（PR #591 レビュー P1 指摘対応・2 巡目）は
-/// [`f16_round_trip_exact`] doc 参照。`has_subnormal_underflow` が示す
-/// 「ゼロへ丸められる」ケースはこの一般化された丸め検知の特殊例だが、
-/// 既存テスト・呼び出し元との互換のため独立フィールドとして残す
-/// （両方が真になりうる。`select_dot_shader` はどちらか一方でも真なら
-/// 拒否する）。
+/// `has_precision_loss` は [`f16_round_trip_exact`] doc 参照。ゼロ丸めはこの一般化された丸め検知の
+/// 特殊例だが独立フィールドとして残し、`select_dot_shader` はどちらか一方でも真なら拒否する。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct QueryAmplitudeStats {
     max_abs: f32,
@@ -1041,21 +961,16 @@ struct QueryAmplitudeStats {
 }
 
 /// クエリ成分 1 個が f16 へパック・アンパックしても完全に元の値へ戻るか
-/// を判定する（PR #591 レビュー P1 指摘対応・2 巡目）。
+/// を判定する。
 ///
-/// [`select_dot_shader`] の既存ガード（振幅上限・非正規化アンダーフロー）
-/// はいずれも「値の大きさ」だけを見ており、その範囲内でも f16 の仮数部
-/// 10 bit では表現できない値が丸められる一般のケースを検知できない
-/// （反例: `query=[2048.5,2048]`・`row_a=[1,-1]`・`row_b=[0,2^-13]` は
-/// いずれのガードも通過するが、`2048.5` が最近接偶数丸めで `2048` へ
-/// 変わり `row_a` の真のスコア〔`0.5`〕が `0` になって `row_b`
-/// 〔`0.25`〕に順位が入れ替わる。この丸めはクエリを f16 へエンコードする
-/// 時点で発生するため、シェーダ側の算術精度をどう変えても救えない）。
-/// 本関数は実際のエンコード（[`encode_query_bytes`]）と同じ
-/// [`crate::batch_search::pack_f16x2`]/[`crate::batch_search::unpack_f16x2`]
-/// で判定するため、ガードとエンコードの丸め規則が乖離しない。非有限値は
-/// 呼び出し元（[`max_abs_finite_from_query_iter`]）が別途フィルタ済みの
-/// 前提で、常に「往復可能」として扱う。
+/// [`select_dot_shader`] の振幅上限・非正規化アンダーフローのガードは値の大きさだけを見るため、その範囲内でも
+/// f16 の仮数部 10 bit で表現できない値が丸められるケースを検知できない。例: `query=[2048.5,2048]`・
+/// `row_a=[1,-1]`・`row_b=[0,2^-13]` は両ガードを通るが、`2048.5` が `2048` へ丸められ `row_a` の真のスコア
+/// `0.5` が `0` になって `row_b`（`0.25`）と順位が入れ替わる。この丸めはクエリの f16 エンコード時点で
+/// 起きるため、シェーダの算術精度では救えない。実際のエンコード（[`encode_query_bytes`]）と同じ
+/// [`crate::batch_search::pack_f16x2`]/[`crate::batch_search::unpack_f16x2`] で判定し、ガードとエンコードの
+/// 丸め規則を乖離させない。非有限値は呼び出し元（[`max_abs_finite_from_query_iter`]）がフィルタ済みの前提で、
+/// 常に「往復可能」として扱う。
 fn f16_round_trip_exact(v: f32) -> bool {
     if !v.is_finite() {
         return true;
@@ -1065,15 +980,11 @@ fn f16_round_trip_exact(v: f32) -> bool {
 }
 
 /// クエリバッチ（f32・パック前）の有限成分のみの絶対値最大・アンダーフロー・
-/// 丸め有無を走査する（Issue #539・[`select_dot_shader`] の
-/// `query_max_abs`/`query_has_subnormal_underflow`/`query_has_precision_loss`
-/// 引数を作る）。`f16` へパックした時点での飽和（±Inf 化）を判定する独立
-/// ガード（`query_max_abs > F16_MAX_FINITE`）の母数となるため、f32 の値
-/// そのまま（f16 丸め前）で走査する（`select_dot_shader` doc 参照）。
-/// 呼び出し元はバッチ全体ではなく [`group_queries_by_ctx`] が返す 1
-/// グループ分の index 列（[`max_abs_finite_from_queries_subset`]）を渡し、
-/// シェーダ選択の母数を `PolicyContext` グループ単位に分離する
-/// （PR #591 レビュー P0 指摘対応）。
+/// 丸め有無を走査する（[`select_dot_shader`] の `query_max_abs`/`query_has_subnormal_underflow`/
+/// `query_has_precision_loss` 引数を作る）。f16 パック時の飽和（±Inf 化）を判定する独立ガード
+/// （`query_max_abs > F16_MAX_FINITE`）の母数となるため、f16 丸め前の f32 値で走査する。
+/// 呼び出し元はバッチ全体ではなく [`group_queries_by_ctx`] が返す 1 グループ分の index 列を渡し、
+/// シェーダ選択の母数を `PolicyContext` グループ単位に分離する。
 fn max_abs_finite_from_queries_subset(
     queries: &[BatchQuery<'_>],
     indices: &[usize],
@@ -1112,39 +1023,23 @@ fn max_abs_finite_from_query_iter<'a>(
 /// [`GpuDotShaderKind`] を GPU デバイス非依存の純関数として決める
 /// （`select_readback_mode` と同型。単体テストの対象）。
 ///
-/// f16 算術版は行・クエリを `vec2<f16>` のまま常駐・転送する（積和自体は
-/// f32 へ拡張してから行う。[`DOT_SHADER_F16_ARITH_WGSL`] doc 参照）ため、
-/// 次のいずれかが崩れると unpack 版との等価性（受け入れ条件の核心）が
-/// 壊れる:
+/// f16 算術版は行・クエリを `vec2<f16>` のまま常駐・転送する（積和は f32 へ拡張して行う。
+/// [`DOT_SHADER_F16_ARITH_WGSL`] doc 参照）。次のいずれかが崩れると unpack 版との等価性が壊れるため、
+/// 全て満たすときだけ f16 算術版を選ぶ:
 ///
-/// - `f16_arith_available`: アダプタが `SHADER_F16` に対応し、かつ
-///   f16 算術版パイプラインの生成に成功していること
+/// - `f16_arith_available`: アダプタが `SHADER_F16` に対応し、f16 算術版パイプラインの生成に成功している
 ///   （[`GpuContext::f16_arith_pipelines`] が `Some`）
-/// - `row_max_abs`/`query_max_abs` がいずれも有限であること（非有限は
-///   別途 unpack 版でも非有限スコアとして除外される値のため、ここでは
-///   「ガード計算自体が意味を持つか」だけを見る）
-/// - `query_max_abs <= F16_MAX_FINITE`（65504）: クエリ成分が f16 へ
-///   パックされた時点で ±Inf へ飽和すると、unpack 版（f32 のまま計算）
-///   では有限のスコアになる行が f16 算術版だけ除外されてしまう
-///   （`row_max_abs` の値に関わらず崩れる独立した条件のため、積の判定
-///   より先に単独でチェックする）
-/// - `row_max_abs * query_max_abs * GPU_F16_ACC_BLOCK <=
-///   F16_ARITH_PARTIAL_SUM_LIMIT`: 保守的なオーバーフロー上界判定
-///   （[`GPU_F16_ACC_BLOCK`] doc 参照。積和自体は f32 で行うため必須では
-///   ないが、既存の安全マージンとして維持する）
-/// - `query_has_subnormal_underflow` が偽であること（PR #591 レビュー P1
-///   指摘対応）: 上限のみを見る上記オーバーフローガードは、有効な非ゼロ
-///   小成分が [`F16_MIN_POSITIVE_SUBNORMAL`] 未満で f16 へ厳密にゼロ丸め
-///   されるアンダーフローを検知できない
-/// - `query_has_precision_loss` が偽であること（PR #591 レビュー P1
-///   指摘対応・2 巡目。[`f16_round_trip_exact`] doc 参照）:
-///   振幅上限・アンダーフローの範囲内でも、f16 の仮数部 10 bit では
-///   表現できない値は丸められる。この丸めはクエリを f16 へエンコードする
-///   時点で発生し、積和を f32 で行っても取り戻せないため独立に検知する。
-///   クエリは `F16Arith` 選択時のみ f16 パックされる（`Unpack` 選択時は
-///   f32 のまま送る）ため、上記 2 つのガードと同様にクエリ側にのみ新たに
-///   生じるリスクである（常駐行列側は両シェーダ共通で既に f16 量子化済み
-///   のため対象外。[`max_abs_finite_from_packed`] doc 参照）
+/// - `row_max_abs`/`query_max_abs` がいずれも有限（非有限は unpack 版でも除外される値なので、ここでは
+///   ガード計算自体が意味を持つかだけを見る）
+/// - `query_max_abs <= F16_MAX_FINITE`（65504）: f16 パック時に ±Inf へ飽和すると、unpack 版では有限の
+///   スコアになる行が f16 算術版だけ除外される。`row_max_abs` に関わらず崩れるため積の判定より先に単独で見る
+/// - `row_max_abs * query_max_abs * GPU_F16_ACC_BLOCK <= F16_ARITH_PARTIAL_SUM_LIMIT`: 保守的な
+///   オーバーフロー上界（[`GPU_F16_ACC_BLOCK`] doc 参照。積和は f32 なので必須ではなく安全マージン）
+/// - `query_has_subnormal_underflow` が偽: 有効な非ゼロ小成分が [`F16_MIN_POSITIVE_SUBNORMAL`] 未満で
+///   ゼロ丸めされるアンダーフローは、上限のみを見るガードでは検知できない
+/// - `query_has_precision_loss` が偽（[`f16_round_trip_exact`] doc 参照）: 仮数部 10 bit で表現できない値の
+///   丸めはクエリの f16 エンコード時点で起き、積和を f32 にしても戻らない。クエリは `F16Arith` 選択時のみ
+///   f16 パックされるためクエリ側だけのリスクで、常駐行列側は両シェーダ共通で量子化済みのため対象外
 fn select_dot_shader(
     f16_arith_available: bool,
     row_max_abs: f32,
@@ -1234,7 +1129,7 @@ fn encode_query_bytes(
             let mut out = Vec::new();
             try_reserve_bytes(&mut out, (values.len() / 2).saturating_mul(4))?;
             // `chunks_exact(2)` は常に長さ 2 のスライスを返す契約だが、
-            // clippy `chunks_exact_to_as_chunks` 指摘対応で `as_chunks::<2>()`
+            // clippy `chunks_exact_to_as_chunks` に従い `as_chunks::<2>()`
             // （配列の固定長ぶんだけ添字アクセス無しで分配可能）へ置き換える。
             let (chunks, _remainder) = values.as_chunks::<2>();
             for &[a, b] in chunks {
@@ -1479,7 +1374,7 @@ fn global_context() -> &'static Result<GpuContext, String> {
 ///
 /// [`GpuContext`] がプロセス単位で 1 つなのに対し [`GpuBatchBackend`] は
 /// 複数インスタンス存在しうるため、直列化はインスタンス単位ではなくプロセス単位で
-/// 行う（codex P1 指摘対応）。poisoning は無視する（保護対象は `()` のみで、
+/// 行う。poisoning は無視する（保護対象は `()` のみで、
 /// panic により壊れる不変条件を持たないため。`batch_search.rs::row_buffer_pool`
 /// と同じ方針）。
 fn gpu_dispatch_lock() -> &'static Mutex<()> {
@@ -1584,8 +1479,7 @@ fn init_gpu_context() -> Result<GpuContext, String> {
     // （wgpu の既定動作）。engine はライブラリクレートであり panic させない
     // 契約（coding-rust.md）のため、独自ハンドラで `uncaptured_error` ラッチへ
     // 記録するだけに置き換える。ラッチは次回以降の `batch_search` 冒頭で
-    // 参照され、GPU 経路を使わず CPU 縮退（CORE-8）へ倒すための入力になる
-    // （codex/Bugbot P1 指摘対応: scope 外の wgpu 操作が panic しうる問題）。
+    // 参照され、GPU 経路を使わず CPU 縮退（CORE-8）へ倒すための入力になる。
     let uncaptured_error = std::sync::Arc::new(AtomicBool::new(false));
     let uncaptured_error_flag = uncaptured_error.clone();
     device.on_uncaptured_error(std::sync::Arc::new(move |_e: wgpu::Error| {
@@ -1593,8 +1487,7 @@ fn init_gpu_context() -> Result<GpuContext, String> {
     }));
 
     // シェーダ・レイアウト・パイプライン生成も error scope の内側で行う
-    // （codex P1 指摘対応: scope 外の生成失敗は uncaptured error 扱いになり、
-    // 上記ハンドラ導入前は panic しえた。ここで捕捉して `Err` へ写像する）。
+    // （scope 外の生成失敗は uncaptured error 扱いになるため、ここで捕捉して `Err` へ写像する）。
     let init_validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let init_oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
@@ -1797,8 +1690,8 @@ fn f32_contrast_pipeline() -> Result<&'static ContrastPipelines, String> {
     static PIPELINE: OnceLock<Result<ContrastPipelines, String>> = OnceLock::new();
     let ctx = global_context().as_ref().map_err(String::clone)?;
     let result = PIPELINE.get_or_init(|| {
-        // 生成は本番 dispatch と同じプロセス単位ロックの下で行う（codex P1
-        // 指摘対応と同方針: 共有 `wgpu::Device` への操作を並行させない）。
+        // 生成は本番 dispatch と同じプロセス単位ロックの下で行う
+        // （共有 `wgpu::Device` への操作を並行させない）。
         let _guard = gpu_dispatch_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1911,9 +1804,8 @@ fn pollster_free_block_on<F: std::future::Future>(fut: F) -> Result<F::Output, (
             Poll::Ready(v) => return Ok(v),
             Poll::Pending => {
                 // deadline 超過は「adapter 列挙・デバイス要求が応答しない」異常と
-                // みなして打ち切る（codex P1 指摘対応: 終了条件のない自己ポーリングは
-                // ドライバ無応答環境で `try_new` を永久停止させ、`InitFailed` を返して
-                // CPU-SIMD へ縮退する CORE-8 の契約を満たせない）。
+                // みなして打ち切る（終了条件のない自己ポーリングはドライバ無応答環境で
+                // `try_new` を永久停止させ、`InitFailed` で CPU-SIMD へ縮退する CORE-8 の契約を破る）。
                 if std::time::Instant::now() >= deadline {
                     return Err(());
                 }
@@ -1924,9 +1816,8 @@ fn pollster_free_block_on<F: std::future::Future>(fut: F) -> Result<F::Output, (
 }
 
 /// `device.poll` を駆動しながら future を完了させる同期化ヘルパー
-/// （codex/Bugbot P1 指摘対応: `push_error_scope`/`pop` の future は
-/// デバイスをポーリングするまで `Pending` のままになりうるため、
-/// [`pollster_free_block_on`] の自己ポーリングだけでは進行せずハングする）。
+/// （`push_error_scope`/`pop` の future はデバイスをポーリングするまで `Pending` のままに
+/// なりうるため、[`pollster_free_block_on`] の自己ポーリングだけでは進行せずハングする）。
 /// ポーリング自体が失敗した場合はデバイス異常として `Err(())` を返し、
 /// 呼び出し元がデバイスロスト・初期化失敗として写像する。
 fn block_on_with_device_poll<F: std::future::Future>(
@@ -1948,8 +1839,7 @@ fn block_on_with_device_poll<F: std::future::Future>(
         if device.poll(wgpu::PollType::Poll).is_err() {
             return Err(());
         }
-        // deadline 超過は「完了通知が来ない」異常として打ち切る
-        // （codex/Bugbot 指摘対応: 終了条件のないループはハングになる）。
+        // deadline 超過は「完了通知が来ない」異常として打ち切る（終了条件のないループはハングになる）。
         if std::time::Instant::now() >= deadline {
             return Err(());
         }
@@ -1962,8 +1852,7 @@ fn block_on_with_device_poll<F: std::future::Future>(
 ///
 /// 計算量超過（`WorkBudgetExceeded`）の判定は主防御線
 /// [`check_reachable_batch_work`] が `BatchSearchError` を直接返すため、本 enum は
-/// 確保失敗のみを表す（旧 `WorkBudgetExceeded` バリアントは、到達不能だった
-/// `gather_reachable_rows` 内の全行課金チェックとともに削除した）。
+/// 確保失敗のみを表す。
 #[derive(Debug, Clone, PartialEq)]
 enum GpuInputError {
     CapacityExceeded,
@@ -2003,16 +1892,12 @@ pub struct GpuBatchBackend {
     /// `stats()` 経由で読む）。インスタンス単位（`GpuContext` のようなプロセス
     /// 共有ではない）で、このバックエンドが処理した dispatch のみを数える。
     stats: std::sync::Arc<GpuBatchStats>,
-    /// 常駐行ごとの有限成分のみの絶対値最大（Issue #539・PR #591 レビュー
-    /// P2 指摘対応）。`try_new` で 1 回だけ全行を走査して確定させ、以降の
-    /// `batch_search` 呼び出しでは `PolicyContext` ごとの可視行 index
-    /// （[`gather_reachable_rows`]）に対する単純な配列参照 + 最大値集約
-    /// （[`max_abs_finite_from_precomputed_rows`]）だけで S0 シェーダ選択の
-    /// 母数を求める。各要素は対応する行自身の f16 常駐データのみに由来し
-    /// 他行・他テナントの値を含まないため、行内容と同じ扱いでキャッシュして
-    /// よい（可視性の判定は従来どおり `gather_reachable_rows`/
-    /// `PolicyContext::is_visible` が担う。本フィールドはテナント境界を
-    /// 判定しない）。
+    /// 常駐行ごとの有限成分のみの絶対値最大。`try_new` で 1 回だけ全行を走査して確定させ、
+    /// `batch_search` では `PolicyContext` ごとの可視行 index（[`gather_reachable_rows`]）への
+    /// 配列参照 + 最大値集約（[`max_abs_finite_from_precomputed_rows`]）だけで S0 シェーダ選択の
+    /// 母数を求める。各要素は対応する行自身の f16 常駐データのみに由来し他行・他テナントの値を
+    /// 含まないため、行内容と同じ扱いでキャッシュしてよい（可視性の判定は
+    /// `gather_reachable_rows`/`PolicyContext::is_visible` が担い、本フィールドはテナント境界を判定しない）。
     row_max_abs: Vec<f32>,
 }
 
@@ -2052,14 +1937,13 @@ impl GpuBatchBackend {
         }
 
         // 常駐行列バッファの確保・アップロードも error scope の内側で行い、
-        // 失敗を `InitFailed`（＝CPU 縮退）へ写像する（codex P1 指摘対応）。
+        // 失敗を `InitFailed`（＝CPU 縮退）へ写像する。
         // `batch_search` の dispatch と同じグローバルロックで保護し、共有 Device
-        // への操作が並行しないようにする（codex P1 指摘対応）。
+        // への操作が並行しないようにする。
         let _guard = gpu_dispatch_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // ステージング確保は scope の外で先に済ませる（`dispatch_dot_products`
-        // と同じ理由。codex P1 指摘対応）。
+        // ステージング確保は scope の外で先に済ませる（`dispatch_dot_products` と同じ理由）。
         let packed_staging = bytes_of_u32_slice(matrix.packed())?;
         let validation_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let oom_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -2092,17 +1976,12 @@ impl GpuBatchBackend {
             ));
         }
 
-        // f16 算術版の選択可否ガード（Issue #539・[`select_dot_shader`]）に
-        // 使う「行の有限成分のみの絶対値最大」は行ごとに独立な値（他行・
-        // 他テナントの値に依存しない）なので、ここで 1 回だけ全行を走査して
-        // 確定させる（PR #591 レビュー P2 指摘対応: 以前は `batch_search`
-        // 呼び出しのたびに可視行を unpack し直していたため、GPU dispatch 前に
-        // プロセス共有ロック保持中で O(可視行数 × 次元数) の CPU 処理が
-        // 発生していた）。可視行の集計（＝どの `PolicyContext` から見えるか）
-        // は依然として `batch_search` 呼び出しごとに [`gather_reachable_rows`]
-        // で求め、他テナントの不可視行の値が集約へ混ざらないようにする
-        // （PR #591 レビュー P0 指摘対応。[`max_abs_finite_from_precomputed_rows`]
-        // 参照）。
+        // [`select_dot_shader`] に使う「行の有限成分のみの絶対値最大」は行ごとに独立な値
+        // （他行・他テナントの値に依存しない）なので、ここで 1 回だけ全行を走査して確定させる
+        // （`batch_search` ごとに unpack し直すと、dispatch 前のプロセス共有ロック保持中に
+        // O(可視行数 × 次元数) の CPU 処理が発生する）。可視行の集計（どの `PolicyContext` から
+        // 見えるか）は `batch_search` ごとに [`gather_reachable_rows`] で求め、他テナントの
+        // 不可視行の値が集約へ混ざらないようにする（[`max_abs_finite_from_precomputed_rows`] 参照）。
         let dim_half = matrix.dim().div_ceil(2);
         let row_count = matrix.row_count();
         let mut row_max_abs: Vec<f32> = Vec::new();
@@ -2167,10 +2046,9 @@ fn bytes_of_f32_slice(values: &[f32]) -> Result<Vec<u8>, BatchBackendError> {
 }
 
 /// ステージング用バイト列・`f32` 列のフォールブル確保ヘルパー
-/// （Cursor Bugbot / codex P1 指摘対応: `Vec::with_capacity` は確保失敗時に
-/// プロセスを abort するため、常駐行列・チャンク単位の数 MiB 級コピーでは使わない。
-/// 失敗は [`BatchBackendError::KernelLaunchFailed`] として返し、`FallbackBatchEngine`
-/// の CPU 縮退（CORE-8）が働く経路に載せる）。
+/// （`Vec::with_capacity` は確保失敗時にプロセスを abort するため、常駐行列・チャンク単位の
+/// 数 MiB 級コピーでは使わない。失敗は [`BatchBackendError::KernelLaunchFailed`] として返し、
+/// `FallbackBatchEngine` の CPU 縮退（CORE-8）が働く経路に載せる）。
 fn try_reserve_bytes(buf: &mut Vec<u8>, additional: usize) -> Result<(), BatchBackendError> {
     buf.try_reserve_exact(additional).map_err(|_| {
         BatchBackendError::KernelLaunchFailed("staging buffer allocation failed".to_string())
@@ -2218,8 +2096,7 @@ impl GpuBatchBackend {
     /// 既定の公開経路（trait 実装）は常に [`GPU_SCORE_BUFFER_BUDGET_BYTES`]
     /// を使う。テスト・ベンチ専用に小さい予算を注入して行チャンク分割を
     /// 強制する経路（[`Self::batch_search_with_row_budget_for_tests`]）と
-    /// 実装を共有するための分離（Issue #532 codex-review P2 指摘対応:
-    /// 端数を含む複数行チャンクを実 GPU dispatch 経由で検証できるようにする）。
+    /// 実装を共有するための分離（端数を含む複数行チャンクを実 GPU dispatch 経由で検証できるようにする）。
     fn batch_search_with_budget(
         &self,
         queries: &[BatchQuery<'_>],
@@ -2252,7 +2129,7 @@ impl GpuBatchBackend {
         }
         // error scope 外で発生した wgpu エラーが記録されていれば、GPU 経路を
         // 信頼せず backend エラーとして返す（`FallbackBatchEngine` が CPU 縮退へ
-        // 倒す。codex/Bugbot P1 指摘対応の一部）。
+        // 倒す）。
         if self.uncaptured_error.load(Ordering::SeqCst) {
             return Err(BatchExecError::Backend(
                 BatchBackendError::KernelLaunchFailed(
@@ -2285,11 +2162,9 @@ impl GpuBatchBackend {
             queries
         };
 
-        // dispatch 前の総量ガード（Issue #178 レビュー指摘対応: GPU 経路が
-        // `queries.len()` を乗じていなかった DoS 増幅の修正と、その後の
-        // codex/Bugbot P1 指摘対応: 全行 × 全クエリの直積で課金すると CPU 経路の
-        // テナント別合算では予算内の要求まで `Input` エラー〔＝CPU 縮退しない〕で
-        // 恒久的に拒否してしまうため、クエリごとの実到達行数で課金する）。
+        // dispatch 前の総量ガード。`queries.len()` を乗じた総量で DoS 増幅を防ぐ。全行 × 全クエリの
+        // 直積で課金すると CPU 経路のテナント別合算では予算内の要求まで `Input` エラー
+        // 〔＝CPU 縮退しない〕で恒久的に拒否してしまうため、クエリごとの実到達行数で課金する。
         check_reachable_batch_work(&self.matrix, queries).map_err(BatchExecError::Input)?;
 
         let ctx = match global_context() {
@@ -2304,7 +2179,7 @@ impl GpuBatchBackend {
         // `GpuContext`（`wgpu::Device`）はプロセス共有の `OnceLock` であり、
         // `GpuBatchBackend` インスタンスは複数存在しうる。したがって直列化は
         // インスタンス単位ではなくプロセス単位で行う必要がある
-        // （codex P1 指摘対応: インスタンス単位の Mutex では、別インスタンスが
+        // （インスタンス単位の Mutex では、別インスタンスが
         // 同じ Device へ並行に `push_error_scope`/`pop` を発行しうる。wgpu 30 の
         // error scope スタックは `std` feature 有効時 thread-local であるため
         // 本実装でスタックが交錯することは無いが、`device.poll` の駆動と
@@ -2319,10 +2194,10 @@ impl GpuBatchBackend {
         let dim_half = dim.div_ceil(2);
         let query_stride = dim_half.saturating_mul(2);
 
-        // S0 シェーダ選択（Issue #539）は `run_tiled_batch_search` が
+        // S0 シェーダ選択は `run_tiled_batch_search` が
         // `group_queries_by_ctx` で分けた `PolicyContext` グループごとに
-        // 独立して行う（PR #591 レビュー P0 指摘対応）。ここでは選択に
-        // 必要な材料（GPU コンテキスト・行バッファ・事前計算済み行振幅
+        // 独立して行う。ここでは選択に必要な材料
+        // （GPU コンテキスト・行バッファ・事前計算済み行振幅
         // [`Self::row_max_abs`]）を束ねるだけで、`row_max_abs`/`query_stats`
         // の実際の集約・`select_dot_shader` 呼び出しは
         // [`AdaptiveShaderSelector::resolve`] がグループ単位に行う。
@@ -2355,9 +2230,8 @@ impl GpuBatchBackend {
     /// スコアバッファ予算を注入し、`GPU_SCORE_BUFFER_BUDGET_BYTES`（既定
     /// 32MiB）では通常のデバイス上で発生しない行チャンク分割（端数を含む
     /// 複数行チャンク）を実 GPU dispatch 経由で強制的に発生させる
-    /// （Issue #532 codex-review P2 指摘対応。`plan_query_tile` の単体テストは
-    /// 分割境界の算出だけを検証しており、実際の dispatch・readback・
-    /// `TopKSelector` への累積までは通していなかった）。非既定 feature
+    /// （`plan_query_tile` の単体テストは分割境界の算出だけを検証するため、dispatch・readback・
+    /// `TopKSelector` への累積までを通す）。非既定 feature
     /// `bench-internals` でのみ公開する（`hybrid.rs::sparse_refetch_observed`
     /// と同パターン。既定ビルド・`wire-server` からは到達不能で、テナント
     /// 境界・RLS 迂回 API は一切露出しない——`budget_bytes` は dispatch を
@@ -2448,7 +2322,7 @@ struct RunTiledBatchSearchOptions<'a> {
 }
 
 /// [`run_tiled_batch_search`] が `PolicyContext` グループごとに使う dispatch
-/// target の決め方（Issue #539・PR #591 レビュー P0 指摘対応）。
+/// target の決め方（Issue #539）。
 ///
 /// - `Fixed`: [`GpuF32ContrastBackend`]（CORE-16 対照経路。f16 算術版の対象外
 ///   で常に f32 常駐固定）が使う。全グループで同一の target をそのまま使う
@@ -2461,7 +2335,7 @@ enum TargetStrategy<'a> {
 }
 
 /// [`TargetStrategy::Adaptive`] が保持する、S0 シェーダ選択に必要な材料
-/// （Issue #539・PR #591 レビュー P0・P2 指摘対応）。`row_buffer`・
+/// （Issue #539）。`row_buffer`・
 /// `bind_group_layout`・`row_stride` は `GpuBatchBackend` の常駐形式
 /// （f16 パック常駐）に固定の値で、シェーダ選択の結果（`pipeline`・
 /// `topk_pipeline`・`query_encoding`）だけがグループごとに変わる。
@@ -2472,8 +2346,7 @@ struct AdaptiveShaderSelector<'a> {
     row_stride: u32,
     /// [`GpuBatchBackend::row_max_abs`]（行ごとに事前計算済みの有限成分
     /// 絶対値最大）への参照。グループの可視行 index（`reachable`）に対する
-    /// 単純な配列参照 + 最大値集約だけで済み、行データを再度 unpack しない
-    /// （P2 指摘対応）。
+    /// 単純な配列参照 + 最大値集約だけで済み、行データを再度 unpack しない。
     row_max_abs: &'a [f32],
     forced_dot_shader: Option<GpuDotShaderKind>,
     stats: &'a GpuBatchStats,
@@ -2484,8 +2357,7 @@ struct AdaptiveShaderSelector<'a> {
 impl<'a> AdaptiveShaderSelector<'a> {
     /// 1 グループ（同一 `PolicyContext` のクエリ集合）向けに
     /// [`select_dot_shader`] を呼び、対応する [`DotDispatchTarget`] を返す
-    /// （PR #591 レビュー P0 指摘対応: `row_max_abs`/`query_stats` の母数を
-    /// このグループの可視行・クエリだけに限定する）。
+    /// （`row_max_abs`/`query_stats` の母数をこのグループの可視行・クエリだけに限定する）。
     fn resolve(
         &self,
         queries: &[BatchQuery<'_>],
@@ -2612,9 +2484,7 @@ fn run_tiled_batch_search(
         let reachable = gather_reachable_rows(matrix, group_ctx)
             .map_err(|e| BatchExecError::Input(e.into_batch_search_error()))?;
 
-        // S0 シェーダ選択（Issue #539）。グループ（同一 `PolicyContext`）
-        // 単位で解決する（PR #591 レビュー P0 指摘対応。`TargetStrategy` doc
-        // 参照）。
+        // S0 シェーダ選択。グループ（同一 `PolicyContext`）単位で解決する（`TargetStrategy` doc 参照）。
         let target = match strategy {
             TargetStrategy::Fixed(t) => *t,
             TargetStrategy::Adaptive(selector) => selector.resolve(queries, group, &reachable)?,
@@ -2838,7 +2708,7 @@ fn run_tiled_batch_search(
 ///
 /// [`GpuBatchBackend::batch_search`] の最終段だが、GPU デバイスに触れないため
 /// GPU 非搭載環境（CI）でも単体テストできるよう独立関数として切り出している
-/// （`tests` モジュール参照。Issue #178 レビュー指摘対応）。
+/// （`tests` モジュール参照）。
 ///
 /// 解決は CPU 経路（`batch_search.rs::run_batch_search` の「選出後の独立再検証」）
 /// と同一の `resolve_batch_slot` + `PolicyContext::is_visible`（CORE-2 の単一照合
@@ -3043,7 +2913,7 @@ impl GpuF32ContrastBackend {
 
 impl GpuF32ContrastBackend {
     /// [`GpuBatchBackend::batch_search_with_budget_and_mode`] の f32 対照
-    /// 経路版（Issue #536・PR #578 codex 指摘対応）。`batch_search`（trait
+    /// 経路版（Issue #536）。`batch_search`（trait
     /// 実装。既定 budget・既定の readback 方式選択）と
     /// [`Self::batch_search_with_options_for_tests`]（テスト・ベンチ専用に
     /// budget・`force_full_readback` を注入する経路）の両方から呼ばれる
@@ -3136,7 +3006,7 @@ impl GpuF32ContrastBackend {
         )
     }
 
-    /// **テスト・ベンチ専用**（Issue #536・PR #578 codex 指摘対応）。
+    /// **テスト・ベンチ専用**（Issue #536）。
     /// [`GpuBatchBackend::batch_search_with_options_for_tests`] の f32
     /// 対照経路版で、「常に全量 readback 経路を使う」強制フラグを注入し、
     /// f32 対照経路でも既定経路と強制全量 readback 経路の結果が実 GPU
@@ -3184,7 +3054,7 @@ struct QueryTilePlan {
 /// `budget_bytes`（[`GPU_SCORE_BUFFER_BUDGET_BYTES`] ポインタ）に収まり、かつ
 /// dispatch のワークグループ数が adapter の
 /// `max_workgroups_per_dimension` 内に収まるように決める（`width == 1` の
-/// 場合、旧 `gpu_chunk_row_capacity` と同一の値になることを単体テストで固定）。
+/// 場合、既定予算・上限 65,535 では `chunk_rows` が `budget_bytes / 8` になることを単体テストで固定）。
 fn plan_query_tile(
     group_len: usize,
     budget_bytes: usize,
@@ -3225,10 +3095,9 @@ fn group_queries_by_ctx(queries: &[BatchQuery<'_>]) -> Vec<Vec<usize>> {
 /// そのテナントのクエリ数 × dim」を合算して [`MAX_BATCH_WORK`] と照合する。
 /// GPU 経路も同じ基準に揃えるため、クエリごとに実際に走査する行
 /// （`PolicyContext::is_visible` を満たす行）の数だけを課金する
-/// （codex/Bugbot P1 指摘対応: 以前は「常駐行列の全行数 × 全クエリ数 × dim」の
-/// 直積で課金していたため、複数テナントが混在すると CPU 経路では予算内の要求まで
-/// 超過扱いになり、しかも超過は `BatchExecError::Input` として
-/// `FallbackBatchEngine` の CPU 縮退対象外＝恒久的な失敗になっていた）。
+/// （全行数 × 全クエリ数 × dim の直積で課金すると、複数テナント混在時に CPU 経路では予算内の要求まで
+/// 超過扱いになり、超過は `BatchExecError::Input` として `FallbackBatchEngine` の CPU 縮退対象外＝
+/// 恒久的な失敗になる）。
 ///
 /// 事前走査のコストは `rows × queries` 回の可視性判定のみ（dim を乗じない）で、
 /// CPU 経路が本走査で行う判定回数と同じオーダーに収まる。
@@ -3282,16 +3151,12 @@ fn check_batch_work_from_visible_counts(
 ///
 /// 計算量ガードの主防御線は呼び出し元 [`GpuBatchBackend::batch_search`] 冒頭の
 /// [`check_reachable_batch_work`]（クエリごとの実到達行数を合算した総量）である。
-/// 本関数は計算量ガードを持たない。以前は常駐行列の全 `row_count × dim` を
-/// 課金する後段チェックを置いていたが、(a) 他テナント行を多く含む行列では当該
-/// クエリの可視行が少なくても `WorkBudgetExceeded` になり、`BatchExecError::Input`
-/// のため CPU 縮退もせず有効な要求を恒久的に拒否する（codex P1 指摘）、
-/// (b) そもそも `MAX_BATCH_ROWS × MAX_BATCH_DIM`（8,192,000,000）は
-/// [`MAX_BATCH_WORK`]（10,000,000,000）未満なので、1 クエリ分の課金がこの上限を
-/// 超えることは構造的にありえず到達不能なコードだった（Cursor Bugbot 指摘:
-/// この形のチェックは回帰を検知できない）、の 2 点により削除した。
-/// 総量ガードは主防御線 [`check_reachable_batch_work`]（クエリ件数をまたいで
-/// 合算するため実際に到達しうる）が単独で担う。
+/// 本関数は計算量ガードを持たない。常駐行列の全 `row_count × dim` を課金する後段チェックは、
+/// (a) 他テナント行を多く含む行列では可視行が少なくても `WorkBudgetExceeded`（`BatchExecError::Input`
+/// のため CPU 縮退もせず有効な要求を恒久拒否）になり、(b) `MAX_BATCH_ROWS × MAX_BATCH_DIM`
+/// （8,192,000,000）は [`MAX_BATCH_WORK`]（10,000,000,000）未満なので 1 クエリ分の課金が上限を超える
+/// ことは構造的になく到達不能（回帰を検知できない）のため置かない。総量ガードはクエリ件数をまたいで
+/// 合算する [`check_reachable_batch_work`] が単独で担う。
 fn gather_reachable_rows(
     matrix: &crate::batch_search::ResidentMatrix,
     ctx: &PolicyContext,
@@ -3325,22 +3190,14 @@ fn gather_reachable_rows(
 
 /// 1 つの `PolicyContext` グループ（[`group_queries_by_ctx`] が返す 1 要素）
 /// が可視な常駐行だけを母数に、行ごとに事前計算済みの有限成分絶対値最大
-/// （[`GpuBatchBackend::row_max_abs`]）を集約する（PR #591 レビュー P0・P2
-/// 指摘対応）。
+/// （[`GpuBatchBackend::row_max_abs`]）を集約する。
 ///
-/// P0: `reachable`（呼び出し元がグループごとに 1 回だけ求めた
-/// [`gather_reachable_rows`] の結果）はそのグループの `PolicyContext` から
-/// 可視な行のみを含む。以前は全グループの可視行集合の和を単一の
-/// `max_abs` へ縮約していたため、複数 `PolicyContext` が混在するバッチでは
-/// あるテナントから不可視な行の振幅が、その行を含まないグループの
-/// シェーダ選択・返却スコアの数値精度にまで波及していた（グループ間の情報
-/// 干渉）。本関数はグループ単体の可視行だけを走査するため、シェーダ選択は
-/// 呼び出し元がグループごとに独立して行える。
-///
-/// P2: 各行の絶対値最大は行自身の内容にのみ依存する定数のため、
-/// `try_new` で 1 回だけ計算済みの `row_max_abs` から単純な配列参照 +
-/// 最大値集約を行うだけで済み、`batch_search` 呼び出しのたびに行データを
-/// unpack し直す必要が無い。
+/// `reachable`（呼び出し元がグループごとに 1 回だけ求めた [`gather_reachable_rows`] の結果）は
+/// そのグループの `PolicyContext` から可視な行のみを含む。全グループの可視行の和を単一の `max_abs` へ
+/// 縮約すると、不可視な行の振幅が他グループのシェーダ選択・スコア精度へ波及する（グループ間の情報干渉）ため、
+/// グループ単体の可視行だけを走査して選択を独立に行えるようにする。各行の絶対値最大は行自身の内容にのみ
+/// 依存する定数で、`try_new` で計算済みの `row_max_abs` を配列参照 + 最大値集約するだけで済み、行データを
+/// 再度 unpack しない。
 fn max_abs_finite_from_precomputed_rows(row_max_abs: &[f32], reachable: &[u32]) -> f32 {
     let mut max_abs: f32 = 0.0;
     for &row_idx in reachable {
@@ -3431,7 +3288,7 @@ fn dispatch_dot_products(
     };
 
     // ステージング用バイト列（ホスト側の確保）は error scope を push する**前**に
-    // すべて用意する（codex P1 指摘対応: scope の内側で `?` により早期 return すると
+    // すべて用意する（scope の内側で `?` により早期 return すると
     // pop が明示的に実行されない。`ErrorScopeGuard::drop` が自動 pop するため
     // スタックが壊れることはないが、「push した scope はこの関数内で必ず明示的に
     // pop する」という読み手に分かりやすい不変条件を保つ。GPU に触れない確保処理を
@@ -3441,8 +3298,7 @@ fn dispatch_dot_products(
     let query_bytes = encode_query_bytes(queries_concat, target.query_encoding)?;
 
     // バッファ・bind group の生成もすべて error scope の内側で行う
-    // （codex/Bugbot P1 指摘対応: 以前は encoder 直前で push していたため、
-    // 生成失敗が scope 外の uncaptured error になり panic しえた）。
+    // （scope 外の生成失敗は uncaptured error になり panic しうるため）。
     let validation_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let oom_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
@@ -3536,8 +3392,8 @@ fn dispatch_dot_products(
 
     // LIFO で pop する（後に push した OutOfMemory スコープを先に pop する）。
     // `pop()` の future はデバイスがポーリングされるまで `Pending` のままに
-    // なりうるため、待機中も `device.poll` を駆動する（codex/Bugbot P1 指摘対応:
-    // 自己ポーリングのみだと後続の readback ポーリングへ到達できずハングする）。
+    // なりうるため、待機中も `device.poll` を駆動する
+    // （自己ポーリングのみだと後続の readback ポーリングへ到達できずハングする）。
     let poll_failed =
         || BatchBackendError::DeviceLost("device poll failed or timed out".to_string());
     let oom_err =
@@ -3580,8 +3436,8 @@ fn wait_and_read_buffer(
     });
 
     // 無期限待機（`PollType::wait_indefinitely()`）は使わず、有限タイムアウトの
-    // `Wait` を deadline まで繰り返す（codex/Bugbot 指摘対応: Metal 等で完了通知が
-    // 止まると無期限待機はそのまま戻らず、CPU 縮退〔CORE-8〕へ移れない）。
+    // `Wait` を deadline まで繰り返す（Metal 等で完了通知が止まると無期限待機は
+    // 戻らず、CPU 縮退〔CORE-8〕へ移れない）。
     // `PollError::Timeout` は「まだ完了していない」だけなのでループを継続し、
     // deadline 超過時に `DeviceLost` として返す。
     let deadline = std::time::Instant::now() + GPU_POLL_DEADLINE;
@@ -3643,7 +3499,7 @@ fn wait_and_read_buffer(
         let view = slice.get_mapped_range().map_err(|e| {
             BatchBackendError::TransferFailed(format!("get_mapped_range failed: {e}"))
         })?;
-        // codex 指摘対応（PR #578）: `view.to_vec()` はマップ領域と同サイズの
+        // `view.to_vec()` はマップ領域と同サイズの
         // ヒープ確保に失敗すると abort し、CORE-8 の CPU 縮退（呼び出し元が
         // `Err` を受け取って `FallbackBatchEngine` へ移る経路）へ戻れない。
         // `try_reserve_bytes` でフォールブルに確保してから `copy_from_slice`
@@ -3900,10 +3756,8 @@ mod tests {
             DOT_SHADER_F16_ARITH_WGSL.contains(&tile_max),
             "f16 arith shader must declare {tile_max}"
         );
-        // `F16_ACC_BLOCK`（f16 レジスタのフラッシュ機構）は PR #591 レビュー
-        // P1 指摘対応・2 巡目で撤去済み（積和を f32 へ拡張後に行う設計へ
-        // 変更したため不要。`DOT_SHADER_F16_ARITH_WGSL` doc 参照）。両
-        // シェーダとも f16 のまま乗算しないことを固定する。
+        // `F16_ACC_BLOCK`（f16 レジスタのフラッシュ機構）は積和を f32 へ拡張後に行う設計のため
+        // 存在しない（`DOT_SHADER_F16_ARITH_WGSL` doc 参照）。両シェーダとも f16 のまま乗算しないことを固定する。
         assert!(
             !DOT_SHADER_F16_ARITH_WGSL.contains("F16_ACC_BLOCK"),
             "f16 arith shader must not retain the removed F16_ACC_BLOCK flush mechanism"
@@ -3970,7 +3824,7 @@ mod tests {
 
     #[test]
     fn select_dot_shader_rejects_query_amplitude_above_f16_max_independently_of_row_max_abs() {
-        // advisor 指摘（点 4）: `query_max_abs` が f16 の有限最大値を超える
+        // `query_max_abs` が f16 の有限最大値を超える
         // 場合、`row_max_abs` が 0（全成分 0 の行）であっても採用してはならない
         // （0 * ±Inf は f16 でも f32 でも NaN になり一見一致するように見えるが、
         // クエリ成分が f16 パック時に飽和する分岐そのものを閉じるための独立
@@ -4012,8 +3866,7 @@ mod tests {
 
     #[test]
     fn select_dot_shader_rejects_query_subnormal_underflow_even_when_overflow_guard_passes() {
-        // PR #591 レビュー P1 指摘対応: オーバーフローガードだけを見た既存挙動
-        // では、クエリ側に f16 変換でゼロへ丸められる有効な小成分があっても
+        // オーバーフローガードだけでは、クエリ側に f16 変換でゼロへ丸められる有効な小成分があっても
         // f16 算術版を採用してしまい、正解行がスコア差から脱落しうる
         // （行側は両シェーダ共通で既に f16 量子化済みのためチェック対象外。
         // `max_abs_finite_from_packed` doc 参照）。
@@ -4026,8 +3879,7 @@ mod tests {
     #[test]
     fn select_dot_shader_rejects_query_precision_loss_even_when_overflow_and_underflow_guards_pass()
     {
-        // PR #591 レビュー P1 指摘対応・2 巡目: 振幅上限・非正規化アンダー
-        // フローのいずれのガードも通過する値でも、f16 の仮数部 10 bit で
+        // 振幅上限・非正規化アンダーフローのいずれのガードも通過する値でも、f16 の仮数部 10 bit で
         // 表現できない値は丸められうる（`f16_round_trip_exact` doc 参照）。
         assert_eq!(
             select_dot_shader(true, 1.0, 1.0, false, true),
@@ -4037,15 +3889,12 @@ mod tests {
 
     #[test]
     fn f16_round_trip_exact_accepts_representable_values_and_rejects_the_review_counterexample() {
-        // `query=[128.125,128]`（PR #591 レビュー・積の丸め反例）はいずれも
-        // f16 で厳密表現できる（往復可能）。この反例は積そのものの丸め
-        // （シェーダ側の f32 拡張で解消）が原因であり、クエリ成分自体は
-        // 往復可能なことを確認しておく（`f16_round_trip_exact` が過検知
-        // しないことの固定）。
+        // `query=[128.125,128]`（積の丸め反例）はいずれも f16 で厳密表現できる（往復可能）。
+        // この反例は積そのものの丸め（シェーダ側の f32 拡張で解消）が原因であり、クエリ成分自体は
+        // 往復可能なことを確認しておく（`f16_round_trip_exact` が過検知しないことの固定）。
         assert!(f16_round_trip_exact(128.125));
         assert!(f16_round_trip_exact(128.0));
-        // `query=[2048.5,2048]`（PR #591 レビュー・クエリ量子化反例）は
-        // `2048.5` が f16 で厳密表現できず往復不可能。
+        // `query=[2048.5,2048]`（クエリ量子化の反例）は `2048.5` が f16 で厳密表現できず往復不可能。
         assert!(!f16_round_trip_exact(2048.5));
         assert!(f16_round_trip_exact(2048.0));
         // 境界・特殊値。
@@ -4060,8 +3909,7 @@ mod tests {
 
     #[test]
     fn max_abs_finite_from_queries_detects_precision_loss_on_review_counterexample() {
-        // PR #591 レビュー P1 指摘対応・2 巡目の反例そのもの
-        // （`query=[2048.5,2048]`）を固定する。
+        // クエリ量子化の反例そのもの（`query=[2048.5,2048]`）を固定する。
         let query = [2048.5f32, 2048.0];
         let c = PolicyContext::new("tenant-a").expect("valid tenant id");
         let queries = [BatchQuery {
@@ -4077,12 +3925,10 @@ mod tests {
         );
     }
 
-    /// PR #591 レビュー P1 指摘（2 巡目）の反例を GPU デバイスなしで
-    /// 再現する: `select_dot_shader` の全ガードを通過する query/row の
-    /// 組でも、積そのものを f16 として保持すると（旧実装）丸めが起き
-    /// 真値と異なるスコアになる（反例: `query=[128.125,128]`・
-    /// `row_a=[128.125,-128.25]`・`row_b=[0,2^-14]`）。修正後
-    /// （積和を f32 で行う設計）は真値と一致する。
+    /// 積の丸め反例を GPU デバイスなしで再現する: `select_dot_shader` の全ガードを通過する
+    /// query/row の組でも、積そのものを f16 として保持すると丸めが起き真値と異なるスコアになる
+    /// （反例: `query=[128.125,128]`・`row_a=[128.125,-128.25]`・`row_b=[0,2^-14]`）。
+    /// 積和を f32 で行う現行設計は真値と一致する。
     #[test]
     fn f16_arith_single_product_rounding_bug_pr591_p1_round2_reproduction_and_fix() {
         let query = [128.125f32, 128.0];
@@ -4096,10 +3942,9 @@ mod tests {
             "真値では row_a が k=1 の正解であるべき"
         );
 
-        // 旧実装（`GPU_F16_ACC_BLOCK == 1` の f16 積算シミュレーション）は
-        // この反例で row_a のスコアを 0 へ潰し、row_b に順位が入れ替わる
-        // ことを固定する（回帰の記録。撤去済みのシェーダ設計を指すが、
-        // 積を f16 のまま保持すると必ずこうなることの証拠として残す）。
+        // 積を f16 のまま保持するシミュレーション（`GPU_F16_ACC_BLOCK == 1`）はこの反例で
+        // row_a のスコアを 0 へ潰し、row_b に順位が入れ替わることを固定する
+        // （f32 拡張が必要な理由の証拠として残す）。
         let old_score_a = simulate_f16_arith_dot(&row_a, &query, GPU_F16_ACC_BLOCK);
         let old_score_b = simulate_f16_arith_dot(&row_b, &query, GPU_F16_ACC_BLOCK);
         assert_eq!(
@@ -4111,7 +3956,7 @@ mod tests {
             "旧実装では row_b に順位が入れ替わるはず（P1 指摘・2 巡目の再現）"
         );
 
-        // 修正後（積和を f32 で行う。DOT_SHADER_F16_ARITH_WGSL doc 参照）は
+        // 積和を f32 で行う現行設計（DOT_SHADER_F16_ARITH_WGSL doc 参照）は
         // 真値と一致し、row_a が正しく上位に来る。
         let fixed_score_a = simulate_f16_arith_dot_fixed(&row_a, &query);
         let fixed_score_b = simulate_f16_arith_dot_fixed(&row_b, &query);
@@ -4140,8 +3985,7 @@ mod tests {
         // 4 要素 → 2 個の u32（各 4 byte）= 8 byte。
         assert_eq!(encoded.len(), 8);
         let mut roundtrip = Vec::new();
-        // clippy `chunks_exact_to_as_chunks` 指摘対応（gpu_batch.rs 本体側と
-        // 同方針）。
+        // clippy `chunks_exact_to_as_chunks` に従う（gpu_batch.rs 本体側と同方針）。
         let (chunks, _remainder) = encoded.as_chunks::<4>();
         for &bytes in chunks {
             let word = u32::from_ne_bytes(bytes);
@@ -4204,9 +4048,8 @@ mod tests {
 
     #[test]
     fn plan_query_tile_single_query_matches_legacy_chunk_row_capacity() {
-        // width == 1（旧「1 dispatch = 1 クエリ」相当）のとき、旧
-        // `gpu_chunk_row_capacity` と同じ `chunk_rows`（32 MiB / 8 bytes/行）
-        // になることを固定し、単一クエリ経路の挙動が退行していないことを示す。
+        // width == 1（1 dispatch = 1 クエリ相当）のとき、`chunk_rows` が
+        // 32 MiB / 8 bytes/行になることを固定し、単一クエリ経路の挙動が退行していないことを示す。
         let plan = plan_query_tile(1, GPU_SCORE_BUFFER_BUDGET_BYTES, 65_535);
         assert_eq!(plan.width, 1);
         assert_eq!(plan.chunk_rows, GPU_SCORE_BUFFER_BUDGET_BYTES / 8);
@@ -4329,11 +4172,9 @@ mod tests {
             .is_empty());
     }
 
-    // 回帰テスト（Issue #178 レビュー指摘対応）: GPU 経路は以前
-    // `gather_reachable_rows` 内で `rows * dim`（1 クエリ分）しか見積もらず
-    // クエリ件数を乗じていなかったため、単発クエリでは予算内でもクエリ件数が
-    // 多いバッチで総計算量が `MAX_BATCH_WORK` を大幅に超過しうる DoS 増幅の
-    // 穴があった。判定本体（GPU デバイス非依存）を直接呼んで検証する。
+    // 回帰テスト: 1 クエリ分の `rows * dim` しか見積もらず、クエリ件数を乗じないと、
+    // 単発クエリでは予算内でもクエリ件数が多いバッチで総計算量が `MAX_BATCH_WORK` を
+    // 大幅に超過しうる（DoS 増幅）。判定本体（GPU デバイス非依存）を直接呼んで検証する。
     #[test]
     fn batch_work_budget_accumulates_across_queries() {
         let rows = 2_000_000usize;
@@ -4357,7 +4198,7 @@ mod tests {
         }
     }
 
-    // 回帰テスト（codex/Bugbot P1 指摘対応）: 課金対象はクエリごとの実到達行数で
+    // 回帰テスト: 課金対象はクエリごとの実到達行数で
     // あり「常駐行列の全行数 × 全クエリ数」の直積ではない。テナント分離により
     // 各クエリが常駐行列の一部しか走査しない構成では、直積課金だと超過扱いに
     // なる要求が受理されることを確認する（超過は `Input` エラーとして CPU 縮退の
@@ -4371,7 +4212,7 @@ mod tests {
         let reachable_per_query = total_rows / queries;
         let dim = 768usize;
 
-        // 直積課金（旧実装）: 全行 × 全クエリ × dim は予算を大きく超える。
+        // 直積課金（全行 × 全クエリ × dim）は予算を大きく超える。
         let cartesian = total_rows.saturating_mul(queries).saturating_mul(dim);
         assert!(
             cartesian > MAX_BATCH_WORK,
@@ -4491,8 +4332,7 @@ mod tests {
 
     /// テスト専用ヘルパ: [`DOT_SHADER_F16_ARITH_WGSL`] の演算順（vec2<f16>
     /// レーンごとの `fma` 累積 → `acc_block` 件ごとに f32 アキュムレータへ
-    /// フラッシュ）を CPU 上で再現する（PR #591 レビュー P1 指摘対応の
-    /// 回帰テスト用。実 GPU dispatch を経由せず、ホストの `unsafe` なし
+    /// フラッシュ）を CPU 上で再現する（回帰テスト用。実 GPU dispatch を経由せず、ホストの `unsafe` なし
     /// 純関数のみで検証する）。行・クエリは奇数長でも 0 埋めして扱う。
     fn simulate_f16_arith_dot(row: &[f32], query: &[f32], acc_block: u32) -> f32 {
         let padded_len = row.len().max(query.len()).next_multiple_of(2);
@@ -4536,10 +4376,9 @@ mod tests {
         acc
     }
 
-    /// テスト専用ヘルパ: 修正後の [`DOT_SHADER_F16_ARITH_WGSL`] の演算順
+    /// テスト専用ヘルパ: [`DOT_SHADER_F16_ARITH_WGSL`] の演算順
     /// （読み出し直後に f32 へ拡張してから乗算・加算する。積を f16 として
-    /// 保持しない）を CPU 上で再現する（PR #591 レビュー P1 指摘対応・
-    /// 2 巡目の回帰テスト用）。`row`/`query` は「既に f16 表現された」
+    /// 保持しない）を CPU 上で再現する（回帰テスト用）。`row`/`query` は「既に f16 表現された」
     /// 前提の値（呼び出し元がテストで f16 表現可能な値を選ぶ）を渡す想定
     /// で、本関数自体は追加の丸めを行わない（[`dot_f32`] と数式上は同一だが、
     /// シェーダの読み出し順・vec2 単位の加算順を明示するため独立関数として
@@ -4563,26 +4402,19 @@ mod tests {
 
     #[test]
     fn f16_arith_precision_bug_pr591_p1_is_fixed_by_acc_block_1() {
-        // PR #591 レビュー P1 指摘（1 巡目）の反例をそのまま再現する:
-        // query の f16 で厳密表現できる成分が row と積算される過程で、
-        // 複数項を f16 のまま加算するとオーバーフローガードを通過して
-        // いても桁落ちが起き、
+        // query の f16 で厳密表現できる成分が row と積算される過程で、複数項を f16 のまま加算すると
+        // オーバーフローガードを通過していても桁落ちが起き、k=1 の正解行が入れ替わりうる
+        // （`GPU_F16_ACC_BLOCK` doc 参照）。
         //
-        // 注記: 本テストが固定する「ブロック幅 1」は複数項の f16 加算を
-        // 無くすが、単一の積そのものを f16 として保持する丸め（PR #591
-        // レビュー P1 指摘・2 巡目。
-        // `f16_arith_single_product_rounding_bug_pr591_p1_round2_reproduction_and_fix`
-        // 参照）までは解消しない。実際の production シェーダは積和を
-        // f32 で行う設計（`DOT_SHADER_F16_ARITH_WGSL` doc 参照）へ変更
-        // 済みのため、本テストが再現する `simulate_f16_arith_dot` は
-        // 撤去済みの旧シェーダ設計の記録用シミュレーションである。
-        // k=1 の正解行が入れ替わりうる（`GPU_F16_ACC_BLOCK` doc 参照）。
+        // 注記: 「ブロック幅 1」は複数項の f16 加算を無くすが、単一の積そのものを f16 として保持する
+        // 丸め（`f16_arith_single_product_rounding_bug_pr591_p1_round2_reproduction_and_fix` 参照）
+        // までは解消しない。production シェーダは積和を f32 で行う設計
+        // （`DOT_SHADER_F16_ARITH_WGSL` doc 参照）のため、`simulate_f16_arith_dot` は記録用シミュレーションである。
         let query = [2048.0f32, 0.0, 1.0, 0.0, -2048.0];
         let row = [1.0f32, 0.0, 1.0, 0.0, 1.0];
         let true_dot = 1.0f32; // 2048*1 + 1*1 + (-2048)*1
 
-        // 旧実装（`GPU_F16_ACC_BLOCK == 8`）が指摘どおり誤ったスコアを返す
-        // ことを固定する（回帰の記録。本 Issue 以降は到達しない設定値）。
+        // ブロック幅 8 では誤ったスコアを返すことを固定する（記録用。production では到達しない設定値）。
         let old_block_score = simulate_f16_arith_dot(&row, &query, 8);
         assert_eq!(
             old_block_score, 0.0,
@@ -4607,7 +4439,7 @@ mod tests {
     }
 
     /// テスト専用ヘルパ: [`GpuBatchBackend::try_new`] の `row_max_abs`
-    /// 事前計算（P2 指摘対応）を GPU デバイスなしで再現する。
+    /// 事前計算を GPU デバイスなしで再現する。
     fn precompute_row_max_abs(matrix: &crate::batch_search::ResidentMatrix) -> Vec<f32> {
         let dim_half = matrix.dim().div_ceil(2);
         (0..matrix.row_count())
@@ -4622,7 +4454,7 @@ mod tests {
 
     #[test]
     fn max_abs_finite_from_precomputed_rows_excludes_other_tenant_invisible_rows() {
-        // PR #591 レビュー P0 指摘対応: テナント "a" の可視行は 1.0 のみだが、
+        // テナント "a" の可視行は 1.0 のみだが、
         // テナント "b" の（"a" からは不可視な）Private 行に極端な大きさの
         // 成分（65504）を仕込む。母数が常駐行列全体のままなら
         // `max_abs` が 65504 になってしまい、テナント "a" 視点のシェーダ
@@ -4653,8 +4485,7 @@ mod tests {
     #[test]
     fn max_abs_finite_from_precomputed_rows_is_scoped_to_a_single_group_even_when_batch_has_multiple_contexts(
     ) {
-        // PR #591 レビュー P0 指摘対応（再発防止）: 同一バッチに複数
-        // `PolicyContext` が混在する場合でも、あるグループの母数計算に
+        // 同一バッチに複数 `PolicyContext` が混在する場合でも、あるグループの母数計算に
         // 「そのグループの reachable」だけを渡せば他グループの可視行は
         // 一切混入しない。テナント "b" の行を Private にし "a" からは
         // 不可視にしたうえで、"a" 視点の `reachable` を渡した場合の結果が
@@ -4685,8 +4516,7 @@ mod tests {
 
     #[test]
     fn select_dot_shader_decision_is_independent_per_policy_context_group_in_a_mixed_batch() {
-        // PR #591 レビュー P0 指摘対応（再発防止・エンドツーエンド）: 1 バッチに
-        // 2 つの `PolicyContext`（テナント "a"・"b"）を含み、"a" は
+        // エンドツーエンド: 1 バッチに 2 つの `PolicyContext`（テナント "a"・"b"）を含み、"a" は
         // オーバーフローガードを満たす小振幅のみ、"b" は単独ではガードを
         // 超える巨大振幅を持つ。テナント "b" の行は Private にし "a" からは
         // 不可視にする（RLS 相当のテナント境界）。母数を `PolicyContext`
@@ -4768,7 +4598,7 @@ mod tests {
         }
     }
 
-    /// 同一 `(tenant_id, id)` 契約の検証用フィクスチャ（Issue #178 レビュー指摘対応）。
+    /// 同一 `(tenant_id, id)` 契約の検証用フィクスチャ。
     /// スロット 0 = `("tenant-a", 99, Public)`・スロット 1 = `("tenant-b", 1, Public)` と、
     /// 「スロット昇順」と「行 id 昇順」が逆順になる配置にする。行は本番経路では
     /// `(tenant_id, id)` 順で常駐行列へ渡される（`batch_search.rs::BatchHit` の
@@ -4964,7 +4794,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(resolved, vec![("tenant-a", 99), ("tenant-b", 1)]);
 
-        // 旧実装（行 id 順）の出力を模したバックエンド: 再検証で拒否される
+        // 行 id 順の出力を模したバックエンド: 再検証で拒否される
         // ことを確認し、上のテストが順序契約を実際に守っていることを裏付ける。
         let engine_row_id_order = FallbackBatchEngine::build(
             &ids,
@@ -5000,9 +4830,8 @@ mod tests {
     // （他テナントの `Private` 行を走査対象に含めないこと）を、他テナント行を
     // 多数含む行列で確認する。計算量ガードは本関数ではなく主防御線
     // `check_reachable_batch_work` が担うため、ここでは可視性フィルタのみを検証する
-    // （Cursor Bugbot 指摘対応: 旧テストは「全行課金なら予算超過」と述べていたが、
-    // `MAX_BATCH_ROWS × MAX_BATCH_DIM` < `MAX_BATCH_WORK` のため全行課金でも
-    // 超過しえず、主張していた回帰を検知できなかった）。
+    // （`MAX_BATCH_ROWS × MAX_BATCH_DIM` < `MAX_BATCH_WORK` のため全行課金でも超過しえず、
+    // 計算量ガードの回帰はここでは検知できない）。
     #[test]
     fn gather_reachable_rows_collects_only_visible_rows_in_a_crowded_matrix() {
         let dim = 2usize;
