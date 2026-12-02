@@ -148,6 +148,8 @@ fn surviving_arbiters_still_infer() {
     assert_eq!(run(&core, "alice", &mut s, &mut txn, gone), Err("42P10"));
     ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    // ROLLBACK で索引が戻っているため、DROP INDEX を取り直した状態（42P10 を起こす文は挟まない）で確認する。
+    ok(&core, "alice", &mut s, &mut txn, "DROP INDEX t_body_u");
     for clause in ["(id)", "(grp)"] {
         let sql = format!(
             "INSERT INTO t (id, body, grp) VALUES (1, 'x', 1) ON CONFLICT {clause} DO UPDATE SET body = 'x' RETURNING id"
