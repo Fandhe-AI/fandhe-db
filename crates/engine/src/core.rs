@@ -26703,8 +26703,9 @@ mod tests {
         assert_eq!(err.wire_code(), "42P01");
     }
 
-    // `reject_unsupported_predicate_dml_forms` の許可範囲（述語形 DML の SQL
-    // パリティ）を固定する。許可形は受理し、それ以外はすべて `42601` で拒否する。
+    // codex-review P2 指摘対応（PR #1121）・Issue #1356: `reject_unsupported_predicate_dml_forms`
+    // の許可範囲（述語形 DML の SQL パリティ）を固定する。許可形は受理し、それ以外は
+    // すべて `42601` で拒否する。
     #[test]
     fn reject_unsupported_predicate_dml_forms_allows_only_the_documented_variants() {
         use crate::sql::allowlist::{CompareOp, WherePredicate};
