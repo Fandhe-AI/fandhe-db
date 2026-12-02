@@ -3,7 +3,8 @@
 //!
 //! 同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）をオラクルとし、簡易・拡張クエリの結果・
 //! コマンドタグ・SQLSTATE・Tx 内の観測・終端後の確定済みの状態の一致を `sql3737_common::assert_oracle_ddl` で固定する。
-//! あわせて監査表の行を絶対値でも固定する。`INSERT ... SELECT`（#3771）・`UPDATE ... FROM`・`DELETE ... USING`・
+//! あわせて監査表の行を絶対値でも固定する。本体が別のトリガ付き表へ INSERT する連鎖形（オラクルと同じ `0A000` 拒否）と、
+//! `ON CONFLICT DO UPDATE` が外部キーの参照アクションで子表へ波及し子表のトリガが発火する形も固定する。`INSERT ... SELECT`（#3771）・`UPDATE ... FROM`・`DELETE ... USING`・
 //! `MERGE`（#3692）・`COPY`（#3773）の拒否は別 Issue の受け皿のままで、本ファイルの対象外。
 
 use crate::sql3737_common::{assert_oracle_ddl, probe_auto, Run, PROBE_SET};
@@ -195,4 +196,52 @@ fn uncommitted_rows_are_invisible_to_other_tenants() {
     assert_eq!(probe_auto(&core, "alice", "SELECT tg FROM audit"), "tb");
     assert_eq!(probe_auto(&core, "bob", "SELECT tg FROM audit"), "");
     assert_eq!(probe_auto(&core, "carol", "SELECT tg FROM audit"), "");
+}
+
+/// 本体が別のトリガ付き表へ INSERT する連鎖形（`s.t` の AFTER INSERT → `s.tc` への INSERT）。エンジンはトリガ付き表への
+/// 本体内 INSERT を `0A000` で拒否する。`dropped` の Tx でも DROP 確定済みの世界と同じ拒否になり、部分適用が残らない。
+#[test]
+fn chained_insert_into_triggered_table_matches_oracle_rejection() {
+    let setup = [
+        "CREATE TABLE s.tc (id BIGINT PRIMARY KEY, v INTEGER)",
+        // 本体 SQL は SCHEMA 修飾名を受理しないため、search_path 経由で `tc` を指す。
+        "SET search_path = s, public",
+        "CREATE FUNCTION fwd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO tc (id, v) VALUES (NEW.id, NEW.v); RETURN NEW; END $$",
+        "CREATE FUNCTION rec2() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, NULL, NEW.v); RETURN NEW; END $$",
+        "CREATE TRIGGER c1 AFTER INSERT ON s.t FOR EACH ROW EXECUTE FUNCTION fwd()",
+        "CREATE TRIGGER c2 AFTER INSERT ON s.tc FOR EACH ROW EXECUTE FUNCTION rec2()",
+    ];
+    for (i, drop) in DROPS.iter().enumerate() {
+        let got = run(
+            &format!("ch{i}"),
+            drop,
+            &setup,
+            &["INSERT INTO s.t (id, v, w) VALUES (80, 8, 8), (81, 9, 9) USING OPERATION_ID 'ch1'"],
+            "COMMIT",
+        );
+        // 拒否は DROP 確定済みの世界と同一（assert_oracle_ddl で確認済み）。Tx は Failed になり、監査行・本表の行は増えない。
+        assert!(got.stmts[0].starts_with("0A000"), "{got:?}");
+        assert_eq!(got.after[0], "", "{got:?}");
+        assert_eq!(got.after[1], "1,1,10;2,2,20;3,3,30", "{got:?}");
+    }
+}
+
+/// `ON CONFLICT DO UPDATE` の UPDATE が外部キーの `ON UPDATE CASCADE` で子表へ波及し、子表のトリガが発火する。
+#[test]
+fn do_update_cascades_to_child_table_trigger() {
+    let setup = [
+        "CREATE FUNCTION recc() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, OLD.pid, NEW.pid); RETURN NEW; END $$",
+        "CREATE TRIGGER cu AFTER UPDATE ON s.chi FOR EACH ROW EXECUTE FUNCTION recc()",
+    ];
+    for (i, drop) in DROPS.iter().enumerate() {
+        let got = run(
+            &format!("fk{i}"),
+            drop,
+            &setup,
+            &["INSERT INTO s.par (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 9 USING OPERATION_ID 'fk1'"],
+            "COMMIT",
+        );
+        // 子表の UPDATE トリガが 1 行分（pid 1 → 9）発火する。
+        assert!(got.after[0].contains("cu,UPDATE,1,9"), "{}", got.after[0]);
+    }
 }
