@@ -3,28 +3,21 @@
 //! `docs/spec/05-tasks.md` TASK-210・`docs/spec/04-behavior/sql-surface.md`
 //! SQL-26。Issue #920）。
 //!
-//! 責務境界: 本モジュールは `crate::datetime`（`DATE`／`TIMESTAMP` の内部表現・
-//! 暦計算の単一情報源）の上に構築する純粋関数のみを提供し、`sql::udf_call`
-//! （束縛・評価・型検査）から呼ばれる。field／unit の文字列解決
-//! （[`DatePartField::from_name`]・[`DateTruncUnit::from_name`]）は
-//! `sql::udf_call::bind_call` が束縛時に一度だけ行い、行ループでは払い出し済みの
-//! enum のみを扱う（行ごとの文字列比較を避ける設計。§2-4 参照）。
+//! `crate::datetime`（内部表現・暦計算の単一情報源）の上に構築する純粋関数のみを提供し、
+//! `sql::udf_call`（束縛・評価・型検査）から呼ばれる。field／unit の文字列解決
+//! （[`DatePartField::from_name`]・[`DateTruncUnit::from_name`]）は束縛時に一度だけ行い、
+//! 行ループでは enum のみを扱う（§2-4 参照）。
 //!
-//! `TIMESTAMP`／`TIMESTAMPTZ` と `INTERVAL` の加減算・差分は `crate::sql::interval_arith`（TABLE-34。
-//! Issue #1581）が担い、本モジュールは `DATE ± n` の日数算術だけを持つ。
+//! - `TIMESTAMP`／`TIMESTAMPTZ` と `INTERVAL` の加減算・差分は `crate::sql::interval_arith`
+//!   （TABLE-34）が担い、本モジュールは `DATE ± n` の日数算術だけを持つ。
+//! - `TIME` 入力（Issue #1570）は [`time_part`]。暦計算は日付境界へ折り返す（`24:00:00` が
+//!   hour=0 になる）ため流用せず、0 時起点のマイクロ秒をそのまま分解する。
+//! - `INTERVAL` 入力（Issue #1582・TABLE-34）は [`interval_part`]／[`interval_trunc`]。分解は
+//!   PostgreSQL の `interval2itm` と同じく時間を日へ繰り上げず（`'36 hours'` は day 0・
+//!   hour 36）、符号付き整数除算は 0 方向への切り捨て（`div_euclid` は流用しない）。
 //!
-//! `TIME` 入力（Issue #1570）は [`time_part`] が担う。`date_part` は暦計算で日付境界へ
-//! 折り返す（`24:00:00` が hour=0 になる）ため流用せず、0 時起点のマイクロ秒をそのまま分解する。
-//!
-//! `INTERVAL` 入力（Issue #1582・TABLE-34）は [`interval_part`]／[`interval_trunc`] が担う。
-//! 分解は PostgreSQL の `interval2itm` と同じく時間を日へ繰り上げず（`'36 hours'` は day 0・
-//! hour 36）、符号付き整数除算は 0 方向への切り捨て（暦計算の `div_euclid` は流用しない）。
-//!
-//! 意味論は PostgreSQL 互換（`date_part`／`EXTRACT`／`date_trunc` の公開済み
-//! 挙動）に合わせるが、以下は既知の差分として `docs/design/
-//! datetime-scalar-functions.md`（ADR）に記録する: `TIMESTAMPTZ` 非対応・
-//! `DATE` 入力の暗黙昇格・`EXTRACT` の既定列名差分等。spec 本文は転記せず
-//! TASK-210・SQL-26 のポインタのみを付す。
+//! 意味論は PostgreSQL 互換だが、`TIMESTAMPTZ` 非対応・`DATE` 入力の暗黙昇格・`EXTRACT` の
+//! 既定列名差分等は既知の差分として `docs/design/datetime-scalar-functions.md`（ADR）に記録する。
 
 use crate::datetime::{
     civil_from_days, days_from_civil, validate_interval, Interval, MICROS_PER_DAY,
@@ -595,21 +588,11 @@ fn validate_and_narrow_date_arithmetic_operand(n: f64) -> Result<i32, SqlSurface
 /// 実際の加減算は `i64` の広い範囲で行ってから `i32`／`DATE` 受理範囲を検証
 /// する（[`date_add_days`]・[`date_sub_days`] の前段）。
 ///
-/// codex 指摘対応（PR #1120）: 当初は「`n` を先に符号反転してから `i32` の
-/// `checked_add`／`checked_sub` で計算し、桁あふれを `22003`
-/// （[`SqlSurfaceError::numeric_out_of_range`]、オペランド範囲外の意味）に
-/// 写像する」実装だったが、これには 2 つの契約違反があった:
-/// (a) `n == i32::MIN` の符号反転自体が `i32` の範囲をオーバーフローし、
-/// 妥当な `n` が「オペランド範囲外」として誤検出される。
-/// (b) `n` は妥当（`i32` 範囲内）で `days` も妥当（`DATE` 受理範囲内）でも、
-/// 両者の和・差が `i32` の全域（`DATE` の受理範囲よりはるかに広い）を
-/// 超えうる。この場合の正しい分類は「オペランドが無効」ではなく「計算結果が
-/// `DATE` の受理範囲外」（`22008`）であり、`docs/design/
-/// datetime-scalar-functions.md` の型規約が定める 2 分類
-/// （`n` 自体が無効なら `22003`、結果が無効なら `22008`）と食い違う。
-/// `i64` で計算し、`i32` へ収まるか否かに関わらず「`DATE` として有効か」の
-/// 単一の判定（[`crate::datetime::validate_date_days`]）だけで結果の可否を
-/// 決めることで、この 2 分類を正しく再現する。
+/// 分類は `docs/design/datetime-scalar-functions.md` の型規約どおり、`n` 自体が無効なら
+/// `22003`（[`SqlSurfaceError::numeric_out_of_range`]）、結果が無効なら `22008`。
+/// `n == i32::MIN` でも符号反転がオーバーフローしないよう `sign` を掛けて `i64` で計算し、
+/// 結果の可否は「`DATE` として有効か」の単一の判定
+/// （[`crate::datetime::validate_date_days`]）だけで決める。
 fn date_add_or_sub_days(days: i32, n: f64, sign: i64) -> Result<i32, SqlSurfaceError> {
     let n_i32 = validate_and_narrow_date_arithmetic_operand(n)?;
     // `i32::MIN` を含むすべての `i32` 値・`sign`（`±1`）は `i64` へ無損失に
@@ -635,13 +618,8 @@ pub(crate) fn date_add_days(days: i32, n: f64) -> Result<i32, SqlSurfaceError> {
 /// `DATE - n`（`n` は日数のスカラー）。エラー分類は [`date_add_days`] と同じ
 /// （`42804`／`22003`／`22008`）。
 ///
-/// Cursor Bugbot 指摘対応（PR #1120）: `n` を先に符号反転してから
-/// `date_add_days` へ委譲する実装だと、`n == i32::MIN`
-/// （`-2147483648`。これ自体は妥当な `i32` 値）の符号反転が `i32` の範囲を
-/// オーバーフローし（`-i32::MIN == 2147483648 > i32::MAX`）、妥当な `n` が
-/// 「`i32` 範囲外」という誤ったエラー（`22003`）で拒否されてしまっていた。
-/// `date_add_or_sub_days`（`sign = -1`）で `n` 自身を符号反転前に検証し、
-/// 実際の減算は `i64` の広い範囲で行うことでこの境界値を正しく扱う。
+/// `n == i32::MIN`（妥当な `i32` 値）は符号反転が `i32` をオーバーフローするため、
+/// `n` を符号反転せず `date_add_or_sub_days`（`sign = -1`）で検証し、減算は `i64` で行う。
 pub(crate) fn date_sub_days(days: i32, n: f64) -> Result<i32, SqlSurfaceError> {
     date_add_or_sub_days(days, n, -1)
 }
@@ -835,7 +813,7 @@ mod tests {
         );
     }
 
-    /// codex 指摘対応（PR #1120）: `n == i32::MIN` の符号反転オーバーフローで
+    /// `n == i32::MIN` の符号反転オーバーフローで
     /// 妥当な `n` を誤って「範囲外」（`NumericOutOfRange`）扱いしないことを
     /// 固定する（`date_sub_days` のドキュメンテーションコメント参照）。
     #[test]
@@ -844,9 +822,7 @@ mod tests {
         // 減算結果（`days - i32::MIN` = `days + 2147483648`）はちょうど `i32`
         // の範囲には収まるが `DATE` の受理範囲を大きく超えるため
         // `DatetimeFieldOverflow`（`22008`）になるべきで、`NumericOutOfRange`
-        // （`22003`、オペランド自体が無効という意味）になってはならない
-        // （旧実装は符号反転自体が `i32` をオーバーフローし `base` に関わらず
-        // 常に `NumericOutOfRange` になっていた）。
+        // （`22003`、オペランド自体が無効という意味）になってはならない。
         let base = crate::datetime::DATE_MIN_DAYS;
         let err = date_sub_days(base, f64::from(i32::MIN)).unwrap_err();
         assert!(matches!(err, SqlSurfaceError::DatetimeFieldOverflow { .. }));
@@ -866,13 +842,10 @@ mod tests {
         );
     }
 
-    /// codex 指摘対応（PR #1120）: `n` 自体は `i32` 範囲内でも、`days + n` が
-    /// `i32` の全域（`DATE` の受理範囲よりはるかに広い）を超える場合、拒否
-    /// 理由は「オペランドが範囲外」（`22003`）ではなく「計算結果が `DATE` の
-    /// 受理範囲外」（`22008`）であるべき（`docs/design/
-    /// datetime-scalar-functions.md` の型規約が定める 2 分類と一致させる）。
-    /// 旧実装は `i32::checked_add` の桁あふれを `22003` に写像していたため、
-    /// この分類が食い違っていた。
+    /// `n` 自体は `i32` 範囲内でも、`days + n` が `i32` の全域（`DATE` の受理範囲より
+    /// はるかに広い）を超える場合、拒否理由は「オペランドが範囲外」（`22003`）ではなく
+    /// 「計算結果が `DATE` の受理範囲外」（`22008`）になる
+    /// （`docs/design/datetime-scalar-functions.md` の型規約の 2 分類）。
     #[test]
     fn date_add_days_result_overflowing_i32_is_datetime_field_overflow_not_numeric_out_of_range() {
         let near_max = crate::datetime::DATE_MAX_DAYS;

@@ -2523,6 +2523,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
 
+## Issue #3853: DROP INDEX の後の `ON CONFLICT (列)` の索引推論（SQL-49・SQL-80 のポインタ。親 #3729）
+
+- 決定: 推論が読むスキーマは全経路で共有 write txn（重ね見を含む）で、確定済みカタログを読む経路は無いことを実測・棚卸しで確かめた。`src` は変更しない。詳細は `docs/design/explicit-transaction.md`「#3853 の実装記録」。
+- テスト: `sql3853_txn_on_conflict_after_drop_index`（オラクル比較・残る裁定役・取り直し・SAVEPOINT・3 テナント）。`sql3549_txn_after_drop` の同名テストを `42P10` に絞り `tracked: #3533` を外した。
+- PG17 照合: `drop_index_on_conflict.scn`。簡易クエリは一致、拡張クエリは Bind と Execute の段の差（DDL に依らない）を記録した。
+
 ## Issue #3852（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出しに #3695 の手順が使えるかの確認。SQL-80 のポインタ。親 #3729）
 
 - 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。

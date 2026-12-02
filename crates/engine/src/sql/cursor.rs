@@ -1,24 +1,18 @@
 //! カーソル（`DECLARE`/`FETCH`/`MOVE`/`CLOSE`。WIRE-15・TASK-218・WIRE-27）の構文受理と
 //! セッション内保持状態を提供する。
 //!
-//! 責務境界: `DECLARE <name> [SCROLL | NO SCROLL | INSENSITIVE | ASENSITIVE]... CURSOR
-//! [WITHOUT HOLD] FOR <SELECT>` の内側 SELECT（集計
-//! `SELECT`〔SQL-13・SQL-14〕・広域取得 `SELECT`〔SQL-15〕・JOIN〔CTE 入力を含む〕・集合演算に限る）の
-//! 構造検証は既存の [`crate::sql::allowlist::validate_cursor_query_tokens`] へそのまま委譲する
-//! （第 2 のパーサを作らない設計）。本モジュールは
-//! (1) `DECLARE`/`FETCH`/`MOVE`/`CLOSE` 自体の規範形トークン検証（`FETCH`/`MOVE` は向きの文法を共有）、
-//! (2) カーソル名の識別子検証、
-//! (3) 確定済み [`crate::sql::exec::QueryResult`] を保持・払い出す
-//! [`CursorRegistry`]、の 3 点を担う。
+//! 内側 SELECT（集計・広域取得・JOIN〔CTE 入力を含む〕・集合演算に限る）の構造検証は
+//! [`crate::sql::allowlist::validate_cursor_query_tokens`] へ委譲する（第 2 のパーサを作らない）。
+//! 本モジュールは (1) `DECLARE`/`FETCH`/`MOVE`/`CLOSE` 自体の規範形トークン検証
+//! （`FETCH`/`MOVE` は向きの文法を共有）、(2) カーソル名の識別子検証、(3) 確定済み
+//! [`crate::sql::exec::QueryResult`] を保持・払い出す [`CursorRegistry`] を担う。
 //!
-//! カーソルの実体は `DECLARE` 実行時点で内側 SELECT を 1 回だけ実行して
-//! 確定させた行集合であり（INSENSITIVE。以降の自トランザクションの書き込みで
-//! 内容が変わらない）、`FETCH` は 0〜N+1 の位置（`CursorPosition`）を動かして行を払い出すだけで
-//! 検索本体を再実行しない。カーソルの寿命はトランザクションの寿命に一致し、
-//! [`crate::sql::transaction::ActiveTxn`] に埋め込まれるため、`COMMIT`／
-//! `ROLLBACK`／`fail`／期限切れ／接続断のいずれでも自動的に消える（`Drop`
-//! に委ねる。漏れる経路を持たない）。詳細な判断記録は
-//! `docs/design/sql-cursor.md` 参照。
+//! カーソルの実体は `DECLARE` 時点で内側 SELECT を 1 回だけ実行した行集合（INSENSITIVE。
+//! 以降の自トランザクションの書き込みで変わらない）で、`FETCH` は位置（`CursorPosition`）を
+//! 動かして払い出すだけで再実行しない。寿命はトランザクションと一致し
+//! （[`crate::sql::transaction::ActiveTxn`] に埋め込まれ、`COMMIT`／`ROLLBACK`／`fail`／
+//! 期限切れ／接続断で `Drop` により消える）、漏れる経路を持たない。
+//! 判断記録は `docs/design/sql-cursor.md` 参照。
 
 use crate::sql::allowlist::{SqlSurfaceError, Statement, TableLookup};
 use crate::sql::exec::{Cell, QueryResult};
@@ -92,9 +86,8 @@ pub enum CursorStatement {
         /// [`AlwaysExistsLookup`] による構造検証のみを通したもの）。実カタログ
         /// との照合——テーブル存在確認・ビュー展開（TABLE-18・SQL-23）——は
         /// `Active` なトランザクション内で [`validate_declare_inner`] を実
-        /// カタログに対して再実行する時点まで遅延する（PR #1049 レビュー指摘
-        /// codex P1 対応: 構造検証段の結果を保持すると、ビュー名がテーブル名と
-        /// して残り実行時に `UndefinedTable` になるため）。
+        /// カタログに対して再実行する時点まで遅延する（構造検証段の結果を保持すると、
+        /// ビュー名がテーブル名として残り実行時に `UndefinedTable` になるため）。
         query: Vec<Token>,
         /// `SCROLL`／`NO SCROLL` 指定（指定なしは [`CursorScroll::NoScroll`]）。
         scroll: CursorScroll,
@@ -346,18 +339,13 @@ impl TableLookup for AlwaysExistsLookup {
 /// ない・トランザクション外では常に `25P01`（[`SqlSurfaceError::
 /// NoActiveSqlTransaction`]）を返すべき契約（`core.rs::execute_parsed_in_session`
 /// の `Cursor` 分岐参照）であるため、`parse_tokens` の時点でカタログへ
-/// 問い合わせてしまうと、存在しないテーブルを指す `DECLARE` がトランザクション
-/// 外でも `25P01` ではなく `UndefinedTable` を返してしまう（wire_code の
-/// 互換性契約違反。PR #1049 レビュー指摘 P1 対応）。`DropTable`／
-/// `CreateTable`（`sql::allowlist::validate_drop_table_tokens`／
-/// `validate_create_table_tokens`）と同じ「構造検証はカタログを一切参照
-/// しない・カタログ照会は実行本体が担う」設計を踏襲し、[`AlwaysExistsLookup`]
-/// で内側 SELECT の構造検証だけを行う。実カタログとの照合（テーブル存在
-/// 確認・ビュー展開・列解決）は `Active` なトランザクション内で内側 SELECT を
-/// 実際に実行する時点まで遅延する（`core.rs::EngineCore::
-/// execute_cursor_in_active_txn` が [`validate_declare_inner`] を実カタログ
-/// に対して再実行し、続く `execute_cursor_inner_query` →
-/// `read_txn_with_schema`／`bind_scan`／`bind_aggregate` が列を解決する）。
+/// 問い合わせると、存在しないテーブルを指す `DECLARE` がトランザクション
+/// 外でも `UndefinedTable` を返してしまう（wire_code の互換性契約違反）。
+/// そこで `DropTable`／`CreateTable` と同じく構造検証はカタログを参照せず、
+/// [`AlwaysExistsLookup`] で内側 SELECT の構造検証だけを行う。実カタログとの照合
+/// （テーブル存在確認・ビュー展開・列解決）は `Active` なトランザクション内で
+/// `core.rs::EngineCore::execute_cursor_in_active_txn` が
+/// [`validate_declare_inner`] を再実行する時点まで遅延する。
 pub(crate) fn validate_declare_tokens_structure_only(
     tokens: &[Token],
     limits: crate::nesting_limits::NestingLimits,
@@ -367,25 +355,20 @@ pub(crate) fn validate_declare_tokens_structure_only(
 
 /// `FETCH [ <direction> ] [ FROM | IN ] <name>`（Issue #3173・#3174・#3335・WIRE-15・WIRE-27 (1)）。
 ///
-/// `<direction>` は `NEXT`・`PRIOR`・`FIRST`・`LAST`・`ABSOLUTE <n>`・`RELATIVE <n>`・
-/// `<n>`・`ALL`・`FORWARD [<n> | ALL]`・`BACKWARD [<n> | ALL]`（`<n>` は符号付き整数）。
-/// 向きの省略は `NEXT`、件数なしの `FORWARD` は `NEXT`、件数なしの `BACKWARD` は `PRIOR` と同じ。
-/// `IN` は `FROM` の別名。負の件数は向きを反転する。件数 0 は現在の行の再取得
-/// （[`FetchDirection::Current`]）。行数として扱う件数（`<n>`・`FORWARD <n>`・`BACKWARD <n>`）は
-/// 絶対値を `validate_search_limit_with` に通し、上限設定との整合を 1 経路に揃える（0 を除く）。
-/// `ABSOLUTE`／`RELATIVE` の数値は位置であり返す行は高々 1 行のため行数上限は適用せず、
-/// `u32` に収まらない値のみ `42601`。
-///
-/// `FROM`／`IN` は任意（Issue #3556）。残りが 1 トークンだけの形は名前のみで `NEXT` と同じ
-/// （単独の向き語もカーソル名）。区切り語を省いた位置では `IN`・`ALL` は名前にならない。`FORWARD`／`BACKWARD` の直後に
-/// 名前が来る形は件数なしとして読む。`PRIOR 1` のような余剰な件数・符号の重複などは `42601` で
-/// fail-closed に拒否する（未知の形を前方向へ読み替える fail-open 経路を作らない）。
-/// この関数自体は区切り語が必須の従来の文法で読む。区切り語を省いた形は、引用付き識別子を含まない場合に限り、
-/// 入口が字句解析の直後に [`insert_omitted_delimiter`] で `FROM` を補ってから渡す（引用付き識別子を含む文・
-/// PL/pgSQL の動的文字列は従来どおり区切り語必須）。区切り語の直後の名前位置では `in` もカーソル名に
-/// なる（既存の `FETCH FROM in` の互換維持。PG17 は `42601` で意図した差）。
-/// `$n`（拡張クエリのパラメータ）は `sql::params::validate_param_positions` が
-/// 先頭トークンで判定し fail-closed に拒否する。
+/// - 向き: `NEXT`・`PRIOR`・`FIRST`・`LAST`・`ABSOLUTE <n>`・`RELATIVE <n>`・`<n>`・`ALL`・
+///   `FORWARD [<n> | ALL]`・`BACKWARD [<n> | ALL]`（`<n>` は符号付き整数）。省略と件数なしの
+///   `FORWARD` は `NEXT`、件数なしの `BACKWARD` は `PRIOR`。負の件数は向きを反転し、件数 0 は
+///   現在の行の再取得（[`FetchDirection::Current`]）。
+/// - 件数の上限: 行数として扱う件数（`<n>`・`FORWARD <n>`・`BACKWARD <n>`）は絶対値を
+///   `validate_search_limit_with` に通す（0 を除く）。`ABSOLUTE`／`RELATIVE` は位置で行数上限は
+///   適用せず、`u32` に収まらない値のみ `42601`。
+/// - 区切り語: `FROM`／`IN` は任意（Issue #3556）。この関数自体は区切り語必須の文法で読み、
+///   省いた形は、引用付き識別子を含まない場合に限り入口が [`insert_omitted_delimiter`] で
+///   `FROM` を補ってから渡す（PL/pgSQL の動的文字列は従来どおり必須）。省いた位置では
+///   `IN`・`ALL` は名前にならず、残り 1 トークンだけの形は名前のみで `NEXT` と同じ。
+///   区切り語の直後の名前位置では `in` もカーソル名になる（PG17 は `42601` で意図した差）。
+/// - 拒否: `PRIOR 1` のような余剰な件数・符号の重複などは `42601` で fail-closed
+///   （未知の形を前方向へ読み替えない）。`$n` は `sql::params::validate_param_positions` が拒否する。
 ///
 /// 先頭トークンが `FETCH`（大小無視）であることは呼び出し元
 /// （`core.rs::parse_tokens`）が確認済みの前提。
@@ -1012,9 +995,8 @@ struct OpenCursor {
     bytes: usize,
     /// この `DECLARE` インスタンス固有の識別子（[`CursorRegistry::next_id`]
     /// から払い出す単調増加値）。`CLOSE` 後に同じ名前で再 `DECLARE` した
-    /// 別インスタンスと区別するために使う（PR #1049 レビュー指摘対応。
-    /// `docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節
-    /// 参照）。
+    /// 別インスタンスと区別するために使う
+    /// （`docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節参照）。
     id: u64,
 }
 
@@ -1067,8 +1049,7 @@ impl CursorRegistry {
 
     /// セッションのカーソル合計バイト上限（[`MAX_CURSOR_BYTES_PER_SESSION`]）から
     /// 既存カーソルの保持量を差し引いた残容量（`DECLARE` の内側 SELECT の生成
-    /// 予算。`core.rs::EngineCore::execute_cursor_in_active_txn` が実行前に呼ぶ。
-    /// PR #1049 レビュー指摘 codex P1 対応）。
+    /// 予算。`core.rs::EngineCore::execute_cursor_in_active_txn` が実行前に呼ぶ）。
     pub(crate) fn remaining_bytes(&self) -> usize {
         MAX_CURSOR_BYTES_PER_SESSION.saturating_sub(self.total_bytes)
     }
@@ -1165,7 +1146,7 @@ impl CursorRegistry {
     /// `Failed` へ遷移（または切断で破棄）し、本レジストリごとカーソルが消える
     /// ためで、行を飛ばした位置から次の `FETCH` が再開する経路は存在しない
     /// （`wire-server::extended_query::execute_portal`・`simple_query` の応答失敗
-    /// 経路・`handshake::post_auth_loop` 参照。PR #1049 レビュー指摘 codex P1）。
+    /// 経路・`handshake::post_auth_loop` 参照）。
     pub(crate) fn fetch(
         &mut self,
         name: &str,
@@ -1207,8 +1188,7 @@ impl CursorRegistry {
     /// 識別子を返す（読み取り専用アクセサ。取得位置には一切触れない）。
     /// wire-server 拡張クエリの portal が、`FETCH` 実行時に束縛したカーソルが
     /// その後 `CLOSE`／再 `DECLARE` されていないか突き合わせるために使う
-    /// （PR #1049 レビュー指摘対応。[`crate::sql::transaction::
-    /// SessionTransaction::cursor_id`] 参照）。
+    /// （[`crate::sql::transaction::SessionTransaction::cursor_id`] 参照）。
     pub(crate) fn cursor_id(&self, name: &str) -> Option<u64> {
         self.cursors.get(name).map(|c| c.id)
     }
@@ -1594,7 +1574,7 @@ mod tests {
             ("FETCH FORWARD 2 c", Forward(Rows(2))),
             ("FETCH BACKWARD ALL c", Backward(All)),
             ("FETCH FROM next", Forward(Rows(1))),
-            // 区切り語の後ろでは従来どおり `in` もカーソル名（Issue #3556 レビュー指摘）。
+            // 区切り語の後ろでは従来どおり `in` もカーソル名。
             ("FETCH FROM in", Forward(Rows(1))),
             ("FETCH IN in", Forward(Rows(1))),
             ("FETCH NEXT FROM in", Forward(Rows(1))),
@@ -1814,9 +1794,8 @@ mod tests {
     }
 
     /// `CLOSE` 後に同名で再 `DECLARE` すると、`cursor_id` は必ず前のインスタンス
-    /// と異なる値になる（単調増加。PR #1049 レビュー指摘対応: wire-server
-    /// 拡張クエリの portal 束縛検証が名前だけでなくこの識別子で「別インスタンス」
-    /// を判別できることの前提）。
+    /// と異なる値になる（単調増加。wire-server 拡張クエリの portal 束縛検証が
+    /// 名前だけでなくこの識別子で「別インスタンス」を判別できることの前提）。
     #[test]
     fn cursor_id_is_monotonic_across_close_and_redeclare_with_same_name() {
         let mut registry = CursorRegistry::new();

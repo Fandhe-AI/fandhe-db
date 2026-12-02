@@ -1,31 +1,23 @@
 //! `SELECT DISTINCT`・`COUNT(DISTINCT <expr>)`（SQL-25 (c)・TASK-209）が共有する
 //! 正準キー化・予算管理。呼び出し元は 2 経路:
 //!
-//! - `sql::allowlist::validate_sql_tokens` が `SELECT DISTINCT` を
-//!   `sql::group_by`（既存の `GROUP BY` 実行器）へ脱糖する経路（`GROUP BY` と
-//!   同じ [`crate::sql::group_by::ResultBudget`] を継承するため、本モジュールの
+//! - `sql::allowlist::validate_sql_tokens` が `SELECT DISTINCT` を `sql::group_by` へ脱糖する
+//!   経路（`GROUP BY` と同じ [`crate::sql::group_by::ResultBudget`] を継承するため、本モジュールの
 //!   予算は対象外）。
-//! - `sql::aggregate`／`sql::group_by` の `Accumulator::CountDistinct` が
-//!   `COUNT(DISTINCT <expr>)` の中間状態（クエリ全体で 1 つ）として使う
-//!   [`DistinctBudget`]。
+//! - `sql::aggregate`／`sql::group_by` の `Accumulator::CountDistinct` が `COUNT(DISTINCT <expr>)` の
+//!   中間状態（クエリ全体で 1 つ）として使う [`DistinctBudget`]。
 //!
-//! キーの数値正準化（`-0.0` を `+0.0` へ、NaN を単一表現へ正規化）は
-//! [`crate::constraint::push_canonical_component`]（UNIQUE／FOREIGN KEY の
-//! 正準キー）と役割は異なる。1 つの `CountDistinct` アキュムレータは束縛時に
-//! 決まった単一の入力型（`AggregateInput`）しか観測しないため、
-//! `push_canonical_component` のような「複数コンポーネントを連結する際の境界
-//! 曖昧性」は生じず（`sql::aggregate::Accumulator::observe_distinct` は型タグ・
-//! 長さ接頭辞を付けない生の正準バイト列をそのままキーにする）、本モジュールは
-//! その正準化プリミティブ（`canon_f64`）と予算管理（[`DistinctBudget`]）のみを
-//! 提供する。
+//! キーの数値正準化（`-0.0` を `+0.0` へ、NaN を単一表現へ）は
+//! [`crate::constraint::push_canonical_component`]（UNIQUE／FOREIGN KEY の正準キー）と役割が異なる。
+//! 1 つの `CountDistinct` は束縛時に決まった単一の入力型しか観測せず、複数コンポーネント連結の
+//! 境界曖昧性は生じないため、型タグ・長さ接頭辞を付けない生の正準バイト列をキーにする。
+//! 本モジュールは正準化プリミティブ（`canon_f64`）と予算管理（[`DistinctBudget`]）のみを提供する。
 //!
-//! `SELECT DISTINCT ON (...)`（Issue #3260。SQL-25 のポインタ）の構文判定
-//! （[`is_distinct_on_head`]）と `ORDER BY` 先頭一致の検証
-//! （[`check_distinct_on_order_prefix`]）もここに置く。呼び出し元は
-//! `sql::allowlist::validate_select_statement` の DISTINCT ON gate だけ。行を返す実行段（Issue #3261）の
-//! ために、実効ソートキーとグループ前置長の組み立て（[`distinct_on_effective_order`]）と、先頭一致を
-//! 拒否する直前の未知列判定（[`first_unknown_column`]）もここに置く。実行（グループ代表行の保持）は
-//! `sql::scan` の経路 (B) が担う。
+//! `SELECT DISTINCT ON (...)`（Issue #3260。SQL-25 のポインタ）の構文判定（[`is_distinct_on_head`]）・
+//! `ORDER BY` 先頭一致の検証（[`check_distinct_on_order_prefix`]）・実効ソートキーとグループ前置長の
+//! 組み立て（[`distinct_on_effective_order`]、Issue #3261）・先頭一致を拒否する直前の未知列判定
+//! （[`first_unknown_column`]）もここに置く。呼び出し元は `sql::allowlist::validate_select_statement`
+//! の DISTINCT ON gate だけで、グループ代表行の保持は `sql::scan` の経路 (B) が担う。
 
 use crate::sql::allowlist::{
     Projection, ScalarOrderKey, ScanOrderKey, SelectItem, SqlSurfaceError,

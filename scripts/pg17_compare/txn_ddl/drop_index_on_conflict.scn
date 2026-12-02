@@ -1,0 +1,75 @@
+# DROP INDEX の後の ON CONFLICT (列) の索引推論（#3853。親 #3729）。挿入値は既存行の body 'x' と重複させる。
+Q CREATE TABLE t (id int PRIMARY KEY, body text, grp int UNIQUE)
+Q CREATE UNIQUE INDEX t_body_u ON t (body)
+Q INSERT INTO t VALUES (1, 'x', 1)
+Q BEGIN
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+Q ROLLBACK
+Q BEGIN
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO UPDATE SET grp = EXCLUDED.grp
+Q ROLLBACK
+Q BEGIN
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING RETURNING id
+Q ROLLBACK
+Q BEGIN
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) SELECT 2, 'x', 9 ON CONFLICT (body) DO NOTHING
+Q ROLLBACK
+Q BEGIN
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT DO NOTHING
+Q INSERT INTO t (id, body, grp) VALUES (1, 'z', 9) ON CONFLICT (id) DO NOTHING
+Q INSERT INTO t (id, body, grp) VALUES (1, 'z', 1) ON CONFLICT (grp) DO NOTHING
+Q ROLLBACK
+# 同名・同列の取り直しと同じ Tx で作った索引は裁定役になる。
+Q BEGIN
+Q DROP INDEX t_body_u
+Q CREATE UNIQUE INDEX t_body_u ON t (body)
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+Q ROLLBACK
+Q BEGIN
+Q CREATE TABLE n (id int PRIMARY KEY, k int)
+Q CREATE UNIQUE INDEX n_k ON n (k)
+Q INSERT INTO n VALUES (1, 1)
+Q INSERT INTO n VALUES (2, 1) ON CONFLICT (k) DO NOTHING
+Q DROP INDEX n_k
+Q INSERT INTO n VALUES (2, 1) ON CONFLICT (k) DO NOTHING
+Q ROLLBACK
+# SAVEPOINT: ROLLBACK TO で裁定役が戻る。
+Q BEGIN
+Q SAVEPOINT a
+Q DROP INDEX t_body_u
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+Q ROLLBACK TO a
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+Q ROLLBACK
+# 拡張クエリ: DROP の後に Parse する形。
+Q BEGIN
+Q DROP INDEX t_body_u
+P s1 INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+D S s1
+B p1 s1
+E p1
+S
+Q ROLLBACK
+# 拡張クエリ: DROP の前に Parse した文を DROP の後に実行する形。
+P s2 INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+S
+Q BEGIN
+Q DROP INDEX t_body_u
+D S s2
+B p2 s2
+E p2
+S
+Q ROLLBACK
+# autocommit の対照: DROP を確定させた後。
+Q DROP INDEX t_body_u
+P s3 INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
+D S s3
+B p3 s3
+E p3
+S
+Q INSERT INTO t (id, body, grp) VALUES (2, 'x', 9) ON CONFLICT (body) DO NOTHING
