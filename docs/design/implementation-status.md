@@ -2477,3 +2477,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3770（feat(engine): DDL 済みの Tx で dropped の後の INSERT ... VALUES のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3770 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の `Insert` の腕を外し、`dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）を実行本体の発火に任せる。`INSERT ... SELECT`・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕は残す。
 
 - テスト: `sql3770_txn_dropped_insert_triggers.rs`（engine・wire-server。新設）。`sql3549_txn_after_drop.rs`・`sql3721_txn_explain_after_drop.rs` を受理へ更新。
+
+**Issue #3771（feat(engine): DDL 済みの Tx で dropped の後の INSERT ... SELECT のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3771 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の `InsertSelect` の腕を外した。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕は発火が未検証のため残し、関数の撤去は #3692 に回す。
+
+- テスト: `sql3771_txn_dropped_insert_select_triggers.rs`（新設）。`sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs` を発火へ更新。
