@@ -35,10 +35,9 @@ pub const MAX_BATCH_DIM: usize = 8_192;
 
 /// [`ResidentMatrix::build`] が確保してよい総バイト量の上限。`packed: Vec<u32>` に
 /// 加え、同時に確保する `ids: Vec<u64>`・`tenant_ids: Vec<String>` の見積もりバイト量も
-/// 合算した総量として扱う（`arena.rs::MAX_ARENA_TOTAL_BYTES`/`check_capacity` と同方針。
-/// codex レビュー指摘対応: `MAX_BATCH_ROWS`・`MAX_BATCH_DIM` を独立にしか検証しないと、
-/// 両方が上限値の場合に `packed` 単体で約 16.4GB の単一確保が発生し得るため、行数と
-/// バイト量の両方で上限を課す）。
+/// 合算した総量として扱う（`arena.rs::MAX_ARENA_TOTAL_BYTES`/`check_capacity` と同方針）。
+/// `MAX_BATCH_ROWS`・`MAX_BATCH_DIM` が両方上限だと `packed` 単体で約 16.4GB の単一確保が
+/// 発生し得るため、行数とバイト量の両方で上限を課す。
 pub const MAX_BATCH_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 
 /// `BatchQuery::k` の許容上限（防御的上限）。`core.rs::MAX_SEARCH_K` と同じ値を
@@ -48,27 +47,21 @@ pub const MAX_BATCH_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 /// 使わないよう明示的に拒否する。
 pub const MAX_BATCH_K: usize = 10_000;
 
-/// バッチ全体で許容する `sum(k)`（各クエリの `k` の総和）の上限（防御的上限。
-/// codex P1 指摘対応）。クエリごとの `k` は [`MAX_BATCH_K`] で個別に上限を
-/// 課しているが、[`MAX_BATCH_QUERIES`] × `MAX_BATCH_K`（最大 4,096 万）まで
-/// 積が達しうる。`TopKSelector` は 1 クエリあたり最終的に高々 `k` 個の要素を
-/// 保持する（`kernel.rs::TopKSelector::push` 参照）ため、全選出器が保持しうる
-/// 要素数の総和はバッチ全体の `sum(k)` で抑えられる。1 個の常駐行列が持つ
-/// 行数を超える数の hit を選出しても意味がない（[`MAX_BATCH_ROWS`] 行しか
-/// 実データが存在しない）ため、`sum(k)` の上限を [`MAX_BATCH_ROWS`] と
-/// 同じ桁に揃える。
+/// バッチ全体で許容する `sum(k)`（各クエリの `k` の総和）の上限（防御的上限）。
+/// クエリごとの `k` は [`MAX_BATCH_K`] で個別に制限するが、[`MAX_BATCH_QUERIES`] ×
+/// `MAX_BATCH_K`（最大 4,096 万）まで積が達しうる。`TopKSelector` は 1 クエリあたり
+/// 高々 `k` 個を保持する（`kernel.rs::TopKSelector::push`）ため、保持総数は `sum(k)` で
+/// 抑えられる。実データは [`MAX_BATCH_ROWS`] 行までなので、上限を同じ桁に揃える。
 pub const MAX_BATCH_TOTAL_K: usize = MAX_BATCH_ROWS;
 
 /// [`DynamicWindowAggregator`] が確保してよい総バイト量の上限（防御的上限。
-/// `ResidentMatrix::build` の [`MAX_BATCH_TOTAL_BYTES`] と同じ 1 GiB の
-/// 桁感覚。codex P1 指摘対応: 以前は `DynamicWindowAggregator::push` が
-/// 件数・次元・総容量を検証せず、内部 `Vec<Vec<f32>>` を無制限に成長
-/// させていた）。
+/// `ResidentMatrix::build` の [`MAX_BATCH_TOTAL_BYTES`] と同じ 1 GiB の桁感覚。
+/// `DynamicWindowAggregator::push` が内部 `Vec<Vec<f32>>` を無制限に成長させないための上限）。
 pub const MAX_BATCH_AGGREGATOR_TOTAL_BYTES: usize = 1024 * 1024 * 1024;
 
 /// `BatchEngine::batch_search` 1 回の走査で許容する総積和演算数
-/// （`rows × queries × dim` の概算値）の上限（防御的上限。codex P1 指摘対応:
-/// 計算量 DoS 対策）。行数（[`MAX_BATCH_ROWS`]=100 万）・クエリ数
+/// （`rows × queries × dim` の概算値）の上限（防御的上限。計算量 DoS 対策）。
+/// 行数（[`MAX_BATCH_ROWS`]=100 万）・クエリ数
 /// （[`MAX_BATCH_QUERIES`]=4,096）・次元（[`MAX_BATCH_DIM`]=8,192）は
 /// それぞれ独立に上限検証済みでも、積の理論上限は約 3.35 × 10^13 に達する。
 /// `sum(k)` 上限（[`MAX_BATCH_TOTAL_K`]）を満たしていても、`MAX_BATCH_TOTAL_BYTES`
@@ -142,43 +135,33 @@ pub enum BatchSearchError {
     ArenaLengthMismatch,
     /// 常駐行列構築時、**同一テナント内**で `id` に重複があった（対象ビヘイビア:
     /// TABLE-12・RLS-9）。行 `id` の一意性スコープはテナント内に閉じているため、
-    /// 異なるテナントが同じ `id` を持つことは正当な入力であり拒否しない
-    /// （codex レビュー指摘対応の当初実装は `id` 単独の重複を拒否していたが、
-    /// PR #205 で `(tenant_id, id)` 複合キーの重複判定へ改めた）。重複行そのものの
-    /// id は他テナントの存在情報を漏らしうるためエラーには含めない。
+    /// 異なるテナントが同じ `id` を持つことは正当な入力であり拒否する対象ではなく、
+    /// `(tenant_id, id)` 複合キーで重複を判定する。重複行の id は他テナントの
+    /// 存在情報を漏らしうるためエラーには含めない。
     DuplicateRowId,
     /// 常駐行列構築時、`tenant_ids` の要素が [`crate::storage::MAX_TENANT_ID_LEN`]
-    /// を超過した（Cursor Bugbot 指摘対応: 容量チェックが `MAX_TENANT_ID_LEN` で
-    /// 予算計上する一方、実際の各要素長を検証せずに `clone` していたため、想定を
-    /// 超える長さの文字列で予算超過が起こり得た）。実際の文字列は他テナントの
+    /// を超過した（容量チェックは `MAX_TENANT_ID_LEN` で予算計上するため、各要素長を
+    /// 検証しないと予算超過が起こり得る）。実際の文字列は他テナントの
     /// 存在情報を漏らしうるため含めない。
     TenantIdTooLong { len: usize, max: usize },
     /// クエリの `k` が [`MAX_BATCH_K`] を超過した、または 0。
     InvalidK { k: usize, max: usize },
-    /// バッチ全体の `sum(k)` が [`MAX_BATCH_TOTAL_K`] を超過した（codex P1
-    /// 指摘対応: クエリ数・`k` を個別に上限検証するだけでは積が無制限になり、
-    /// 通常のヒープ確保（`kernel.rs::TopKSelector` 内部の `BinaryHeap`）で
-    /// 数千万要素規模の成長が起こり得た）。
+    /// バッチ全体の `sum(k)` が [`MAX_BATCH_TOTAL_K`] を超過した（クエリ数・`k` の
+    /// 個別検証だけでは `kernel.rs::TopKSelector` の `BinaryHeap` が数千万要素規模に成長し得る）。
     TotalKExceeded { total_k: usize, max: usize },
     /// `DynamicWindowAggregator::push` に渡されたクエリの次元が、同じ窓に
-    /// 先に積まれたクエリの次元と一致しない（codex P1 指摘対応）。
-    /// `DimMismatch`（常駐行列に対するクエリ次元不一致）と意図的に区別する:
-    /// 呼び出し元（wire-server 等）がエラーを一括処理する場合でも、
-    /// 「クエリがテーブルの次元に合わない」のか「同じ窓の他クエリと次元が
-    /// 揃っていない」のかを区別できるようにするため（`wire_code` 契約上、
-    /// 別条件として扱いうる）。
+    /// 先に積まれたクエリの次元と一致しない。
+    /// `DimMismatch`（常駐行列に対するクエリ次元不一致）とは意図的に区別する
+    /// （呼び出し元が「テーブルの次元に合わない」のか「同じ窓の他クエリと揃っていない」のかを
+    /// 区別できるようにするため。`wire_code` 契約上も別条件になりうる）。
     WindowDimMismatch { expected: usize, found: usize },
     /// バッチ検索の総積和演算数（`rows × queries × dim`）が [`MAX_BATCH_WORK`]
-    /// を超過した（codex P1 指摘対応: 計算量 DoS 対策。走査開始前に
-    /// fail-closed で拒否する）。
+    /// を超過した（計算量 DoS 対策。走査開始前に fail-closed で拒否する）。
     WorkBudgetExceeded { work: usize, max: usize },
     /// `check_capacity` 相当のアロケーション前上限検証を通過した後、実際の
-    /// `try_reserve_exact` がメモリ不足で失敗した（Cursor Bugbot 指摘対応:
-    /// `ResidentMatrix::build` は上限検証後も `HashSet::with_capacity`・
-    /// `Vec::with_capacity`・`to_vec()`（失敗時に abort する内部確保）を
-    /// 使っていたため、`arena.rs::ArenaError::AllocationFailed` と同じ方針で
-    /// フォールブルな確保へ置き換えた。security.md「不安全な設計｜無制限
-    /// リソース確保（DoS）」対応。メッセージはプログラム出力文字列のため英語）。
+    /// `try_reserve_exact` がメモリ不足で失敗した（`arena.rs::ArenaError::AllocationFailed`
+    /// と同方針で、abort する確保ではなくフォールブルな確保を使う。security.md
+    /// 「不安全な設計｜無制限リソース確保（DoS）」。メッセージはプログラム出力文字列のため英語）。
     AllocationFailed(String),
     /// バッチ内の結果が、選出後に独立再検証したクエリ別可視集合と食い違った
     /// （テナント混入の疑い。`core.rs::CoreError::ProviderResultRejected` と同じ
@@ -373,23 +356,15 @@ pub(crate) fn compute_tenant_work(
 }
 
 /// `BatchEngine::batch_search` の走査開始前に総積和演算数を見積もり、
-/// [`MAX_BATCH_WORK`] 超過を fail-closed に拒否する（codex P1 指摘対応:
-/// 計算量 DoS 対策）。
+/// [`MAX_BATCH_WORK`] 超過を fail-closed に拒否する（計算量 DoS 対策）。
 ///
-/// `per_tenant` はテナントごとの `(行数, クエリ数)` ペア（バッチのテナント
-/// 集合と 1 対 1 対応する想定）。単純に「全一致行数 × 全クエリ数」で課金
-/// すると、複数テナントが混在するバッチで過大計上になる（codex P1 指摘対応:
-/// 実際の走査は行ごとに `PolicyContext::is_visible` を満たすクエリとしか
-/// 積和しないため、実コストはテナントごとの `行数 × クエリ数` の総和で
-/// あり、`(全行数) × (全クエリ数)` はテナント間の組み合わせも含む厳密な
-/// 上位互換ではあるが不必要に過大 — 例: tenant-a/b が各 1,000 行・各 1,000
-/// クエリの場合、実コストは `1,000 * 1,000 + 1,000 * 1,000` だが、
-/// `(全行数) × (全クエリ数)` は `2,000 * 2,000` と 2 倍に見積もる）。
-/// テナントごとの積を [`compute_tenant_work`] で個別に checked 演算し、
-/// 総和も checked 演算で合算する（積・和のどちらのオーバーフローも
-/// [`MAX_BATCH_WORK`] 超過とみなす）。実データ（常駐行列・クエリ列）を
-/// 確保せずに境界値を直接検証できるよう独立関数へ切り出す
-/// （`arena.rs::check_capacity` と同じテスト容易性の考え方）。
+/// `per_tenant` はテナントごとの `(行数, クエリ数)` ペア（バッチのテナント集合と 1 対 1）。
+/// 「全一致行数 × 全クエリ数」で課金すると複数テナント混在で過大計上になる。実際の走査は
+/// 行ごとに `PolicyContext::is_visible` を満たすクエリとしか積和しないため、実コストは
+/// テナントごとの `行数 × クエリ数` の総和（例: tenant-a/b が各 1,000 行・各 1,000 クエリなら
+/// 実コストの 2 倍を見積もってしまう）。積を [`compute_tenant_work`]、総和を checked 演算で
+/// 求め、いずれのオーバーフローも [`MAX_BATCH_WORK`] 超過とみなす。実データを確保せず
+/// 境界値を直接検証できるよう独立関数にしている。
 fn compute_batch_work(
     per_tenant: impl IntoIterator<Item = (usize, usize)>,
     dim: usize,
@@ -511,9 +486,8 @@ pub struct ResidentMatrix {
     /// 単一照合パスに渡すため、呼び出し元が構築時に確定させる）。
     tenant_ids: Vec<String>,
     /// 可視性ラベル。`tenant_ids[i]` と対で `PolicyContext::is_visible` の
-    /// 単一照合パスへ渡す（codex P0 指摘対応: `BatchEngine::batch_search`
-    /// はテナント文字列の等価比較だけでなく、この可視性ラベルも合わせて
-    /// `PolicyContext::is_visible` で判定する）。
+    /// 単一照合パスへ渡す（`BatchEngine::batch_search` はテナント文字列の等価比較ではなく
+    /// この可視性ラベルも合わせて `PolicyContext::is_visible` で判定する）。
     visibilities: Vec<Visibility>,
     dim: usize,
     /// `ids.len() * dim.div_ceil(2)` 要素のパック済み行列（行優先）。
@@ -526,46 +500,26 @@ pub struct ResidentMatrix {
 }
 
 impl ResidentMatrix {
-    /// 可視性フィルタ済みの行集合から常駐行列を構築する（CORE-16 ポインタ）。`ids` /
-    /// `tenant_ids` / `visibilities` / `vectors`（`ids.len() * dim` 要素、
-    /// f32・行優先）の長さが整合しない場合は [`BatchSearchError::ArenaLengthMismatch`]。
-    /// 次元・行数の上限検証はアロケーション前に行う（untrusted な行数・次元を
-    /// そのまま `Vec::with_capacity` へ渡さない。coding-rust.md 準拠）。
+    /// 可視性フィルタ済みの行集合から常駐行列を構築する（CORE-16 ポインタ）。
     ///
-    /// `visibilities[i]` は `tenant_ids[i]` と対応する行 `i` の可視性ラベルで、
-    /// `BatchEngine::batch_search` が `PolicyContext::is_visible` の単一
-    /// 照合パスへ渡す（codex P0 指摘対応）。
+    /// - 前提: `ids` / `tenant_ids` / `visibilities` / `vectors`（`ids.len() * dim` 要素、
+    ///   f32・行優先）の長さが整合すること。不整合は [`BatchSearchError::ArenaLengthMismatch`]。
+    ///   `visibilities[i]` は `BatchEngine::batch_search` が `PolicyContext::is_visible` へ渡す。
+    /// - 上限: 次元・行数はアロケーション前に検証する（coding-rust.md 準拠）。
     ///
-    /// # 事前条件: 行の並び順（結果の同点タイブレークに直結する）
+    /// # 事前条件: 行の並び順
     ///
-    /// 本メソッドは渡された行を**並べ替えず**、順序の検証も行わない。行 `i` は
-    /// そのままスロット `i` になる。[`BatchHit`] の同点タイブレークは選出段の
-    /// 候補識別子（＝スロット番号）昇順であるため、結果順序は呼び出し元が渡す
-    /// 行の並びで決まる。
+    /// 行は並べ替えず順序も検証しない（行 `i` がスロット `i`）。同点タイブレークはスロット番号昇順なので、
+    /// 結果順序は呼び出し元の並びで決まる。公開ドキュメント（`docs/design/rrf-tie-break-determinism.md`）
+    /// の `(tenant_id, id)` 昇順を満たすには、`Storage` の行キー順（TABLE-12）でスキャンした結果を
+    /// そのまま渡すこと（再ソートはコスト増のため呼び出し元の責務）。満たさない並びでも結果は決定的。
     ///
-    /// 公開ドキュメント（README「検索結果順序」・`docs/design/
-    /// rrf-tie-break-determinism.md`）が述べる `(tenant_id, id)` 昇順
-    /// （単一テナント内では id 昇順）を満たすには、呼び出し元が
-    /// `(tenant_id, id)` キーの昇順で行を渡す必要がある。これは `Storage` の
-    /// 行キー順（`(tenant_id, id)`。TABLE-12）でスキャンした結果をそのまま
-    /// 渡せば自然に満たされる事前条件であり、本メソッドで再ソートすると
-    /// 一括インデクシング経路のコストが増えるため呼び出し元の責務としている
-    /// （codex-review P1 指摘対応で明文化）。事前条件を満たさない並びを渡した
-    /// 場合も結果は決定的（スロット昇順）だが、`(tenant_id, id)` 昇順には
-    /// ならない。
+    /// # 信頼境界
     ///
-    /// # 信頼境界（P0 レビュー対応で明文化）
-    ///
-    /// `tenant_ids` / `visibilities` は本メソッドの引数としては未認証の値である。
-    /// `PolicyContext` によるテナント境界の強制は `batch_search` 側の
-    /// クエリ入力（`BatchQuery::ctx`）にのみ適用され、本メソッドはその
-    /// 判定対象となる行メタデータの出所までは検証できない。呼び出し元
-    /// （wire-server から到達しない、engine 内部の一括インデクシング経路）は
-    /// `core.rs::VectorCore::search` が `VectorArena::build_filtered` で
-    /// 行うのと同様に、`Storage` から読み出した実テナント ID・可視性を
-    /// そのまま渡す責務を負う。本メソッドは wire プロトコル入力からの
-    /// 直接呼び出し先ではないため、untrusted なユーザー入力が
-    /// `tenant_ids`/`visibilities` に混入しない前提で設計されている。
+    /// `tenant_ids` / `visibilities` は未認証の値で、出所は本メソッドでは検証できない。
+    /// `PolicyContext` の強制は `BatchQuery::ctx` にのみ掛かる。呼び出し元（wire-server から
+    /// 到達しない engine 内部の一括インデクシング経路）は、`core.rs::VectorCore::search` と
+    /// 同様に `Storage` 由来の実テナント ID・可視性をそのまま渡す責務を負う。
     pub fn build(
         ids: &[u64],
         tenant_ids: &[String],
@@ -685,11 +639,9 @@ impl ResidentMatrix {
         // 常駐行列のスロット番号を候補識別子にして `(tenant_id, id)` へ解決する
         // 方式（`resolve_batch_slot` 参照）へ改めたため、id 単独の重複を拒否する
         // 必要はなく、同一テナント内の重複だけを拒否すれば選出後再検証の一意性
-        // 前提（スロット → 行が 1 対 1）は保たれる（PR #205: 旧実装は id 単独の
-        // 重複を拒否しており、他テナントが同じ id を持つだけで正当な入力を誤って
-        // 拒否していた）。
+        // 前提（スロット → 行が 1 対 1）は保たれる。
         // `HashSet::with_capacity` は失敗時に abort するため使わず、
-        // `try_reserve`（フォールブル）で確保する（Cursor Bugbot 指摘対応）。
+        // `try_reserve`（フォールブル）で確保する。
         let mut seen_row_keys: std::collections::HashSet<(&str, u64)> =
             std::collections::HashSet::new();
         seen_row_keys.try_reserve(ids.len()).map_err(|e| {
@@ -701,12 +653,10 @@ impl ResidentMatrix {
             }
         }
 
-        // `tenant_ids` の各要素長を検証する（Cursor Bugbot 指摘対応: 上の容量
-        // チェックは `per_row_aux_bytes` を `MAX_TENANT_ID_LEN` で見積もって
-        // いるが、実際の要素長を検証せずに `tenant_ids.to_vec()` していたため、
-        // 見積もりを超える長さの文字列が混入すると総確保量が
-        // `MAX_BATCH_TOTAL_BYTES` の予算を超過し得た）。`storage.rs::encode_row`
-        // の tenant_id 長検証と同じ上限を fail-closed で適用する。
+        // `tenant_ids` の各要素長を検証する。上の容量チェックは `per_row_aux_bytes` を
+        // `MAX_TENANT_ID_LEN` で見積もるため、実長が超過すると総確保量が
+        // `MAX_BATCH_TOTAL_BYTES` を超え得る。`storage.rs::encode_row` と同じ上限を
+        // fail-closed で適用する。
         for tenant in tenant_ids {
             let len = tenant.len();
             if len > crate::storage::MAX_TENANT_ID_LEN as usize {
@@ -720,8 +670,7 @@ impl ResidentMatrix {
         // 以降の 3 本のバッファはいずれも `check_capacity` 相当の上限検証を
         // 通過済みの量だけを `try_reserve_exact`（フォールブル・要求量ちょうど）で
         // 確保する。`Vec::with_capacity`・`to_vec()` は失敗時に abort するため
-        // 使わない（Cursor Bugbot 指摘対応。`arena.rs::try_reserve_exact` と
-        // 同方針）。
+        // 使わない（`arena.rs::try_reserve_exact` と同方針）。
         let mut packed: Vec<u32> = Vec::new();
         try_reserve_exact(&mut packed, packed_len, "packed")?;
         // Cosine のときだけ 1 行分の正規化 scratch を使う（容量は検証済みの `dim` 分）。
@@ -757,10 +706,8 @@ impl ResidentMatrix {
         // をフォールブルに確保したうえで、各要素の実体（ヒープ上の文字列
         // バイト列）も `String::clone`（abort-on-OOM）ではなく
         // `try_reserve_exact` + `push_str` でフォールブルに構築する
-        // （codex P1 指摘対応: 各要素は `MAX_TENANT_ID_LEN` で上限検証済みの
-        // 小さい固定長だが、最大 `MAX_BATCH_ROWS`（100 万）回 `clone` が
-        // 呼ばれるため、ホスト側のメモリ不足時に `Result` 契約を経ずに
-        // abort しうる経路として残さない）。
+        // （各要素は `MAX_TENANT_ID_LEN` で検証済みだが最大 `MAX_BATCH_ROWS` 回 `clone`
+        // されるため、メモリ不足時に `Result` 契約を経ず abort する経路を残さない）。
         let mut owned_tenant_ids: Vec<String> = Vec::new();
         try_reserve_exact(&mut owned_tenant_ids, tenant_ids.len(), "tenant_ids")?;
         for tenant in tenant_ids {
@@ -821,7 +768,7 @@ impl ResidentMatrix {
     /// （積和計算専用。格納表現自体は f32 のまま別途保持する呼び出し元の責務で
     /// あり、本メソッドはバッチスコア計算のためだけに使う）。バッファを
     /// 呼び出し元が使い回すことで、`BatchEngine::batch_search` がクエリ数
-    /// 分だけ同一行を毎回ヒープ確保し直す（codex レビュー指摘対応）のを避ける。
+    /// 分だけ同一行を毎回ヒープ確保し直すのを避ける。
     ///
     /// `pub(crate)`（Issue #542）: `gpu_batch::packed_i8::GpuI8BatchBackend`
     /// が i8 パック常駐の構築入力・候補生成後の f32 再スコア（真値は f16
@@ -859,10 +806,8 @@ pub fn should_aggregate_into_batch(pending_after_pop: bool) -> bool {
 
 /// 動的窓での集約バッファ。[`should_aggregate_into_batch`] が `true` を返した
 /// キュー取り出し文脈でのみ使う想定。件数・次元・総バイト量は [`Self::push`]
-/// 自身が検証する（codex P1 指摘対応: 以前は公開 API である `push` が無検証で
-/// 内部 `Vec` を無制限に成長させており、呼び出し側の自己規律のみに依存していた。
-/// 呼び出し側のキュー実装がバグっていても本構造体単体で fail-closed に上限を
-/// 保証する）。
+/// 自身が検証する（公開 API の `push` が呼び出し側の自己規律に依存せず、
+/// 呼び出し側のキュー実装がバグっていても本構造体単体で fail-closed に上限を保証する）。
 #[derive(Debug, Default)]
 pub struct DynamicWindowAggregator {
     queries: Vec<Vec<f32>>,
@@ -993,15 +938,12 @@ impl DynamicWindowAggregator {
 // ---------------------------------------------------------------------
 
 /// クエリ 1 件分のバッチ入力。可視性判定は `core.rs::VectorCore::search` と
-/// 同じ [`PolicyContext::is_visible`] の単一照合パスへ委譲する（codex P0
-/// 指摘対応: 以前は `tenant_id: &str` を公開フィールドで直接受け取っており、
-/// 呼び出し元が任意の文字列を指定するだけで他テナントの行を検索できて
-/// しまっていた。本モジュールが独自にテナント文字列を比較する経路は作らず、
-/// `PolicyContext` をテナント境界判定の唯一の正当な入力経路とする engine
-/// 全体の既定パターン（`policy.rs` モジュール冒頭コメント・CORE-2 ポインタ）に揃える。
-/// `PolicyContext` は空文字列・長さ超過のテナント ID を構築時に拒否する
-/// （`policy.rs::PolicyContext::new`）ため、本構造体はテナント ID の検証を
-/// 重複して行わない）。
+/// 同じ [`PolicyContext::is_visible`] の単一照合パスへ委譲する。呼び出し元が任意の
+/// テナント文字列を指定して他テナントの行を検索できないよう、本モジュールは独自に
+/// テナント文字列を比較せず、`PolicyContext` をテナント境界判定の唯一の入力経路とする
+/// （`policy.rs` 冒頭 doc・CORE-2 ポインタ）。`PolicyContext` は空文字列・長さ超過の
+/// テナント ID を構築時に拒否する（`policy.rs::PolicyContext::new`）ため、ここでは
+/// テナント ID を再検証しない。
 pub struct BatchQuery<'a> {
     pub vector: &'a [f32],
     pub k: usize,
@@ -1012,8 +954,7 @@ pub struct BatchQuery<'a> {
 ///
 /// 対象ビヘイビア: TABLE-12・RLS-9。要素はテナント修飾済みの [`SearchHit`]
 /// であり、`(tenant_id, id)` で行を一意に解決できる契約（`core.rs::
-/// VectorCore::search` の戻り値と同一契約。PR #205 で `CandidateHit` から
-/// 変更した破壊的変更）。同点タイブレークは選出段の候補識別子（常駐行列の
+/// VectorCore::search` の戻り値と同一契約）。同点タイブレークは選出段の候補識別子（常駐行列の
 /// 行スロット番号）の昇順であり、行ストアから構築する場合（#178）は
 /// `(tenant_id, id)` キー順で行を渡す前提のため実質 `(tenant_id, id)` 昇順、
 /// 単一テナント内では従来どおり `id` 昇順になる（`docs/design/
@@ -1081,8 +1022,8 @@ impl BatchRowSource for ResidentMatrix {
 }
 
 /// 候補識別子（常駐行列のスロット番号）を `(tenant_id, id, visibility)` へ解決する
-/// （対象ビヘイビア: TABLE-12・RLS-9。`core.rs::resolve_slot_hits` と同じ考え方。
-/// PR #205）。`run_batch_search`（選出後の独立再検証）と `batch_fallback.rs::
+/// （対象ビヘイビア: TABLE-12・RLS-9。`core.rs::resolve_slot_hits` と同じ考え方）。
+/// `run_batch_search`（選出後の独立再検証）と `batch_fallback.rs::
 /// revalidate_primary_hits`（untrusted primary backend 出力の再検証用マップ構築）
 /// の両方から共用し、解決ロジックの二重管理を防ぐ。
 ///
@@ -1122,39 +1063,21 @@ impl BatchEngine {
         Self { matrix }
     }
 
-    /// バッチ検索を実行する（CORE-6・CORE-7 ポインタ）。クエリごとに次元・非有限値・`k` を
-    /// 検証したうえで、常駐行列の中からクエリの [`PolicyContext::is_visible`]
-    /// を満たす行だけを候補として選出する（Top-k 選出段でのクエリ別可視行
-    /// マスク。codex P0 指摘対応: テナント文字列の等価比較ではなく
-    /// `PolicyContext::is_visible` の単一照合パスを使う）。選出後、結果 id を
-    /// 独立に再計算した (tenant, visibility) 集合と突き合わせ、逸脱があれば
-    /// 結果を一切返さず [`BatchSearchError::TenantMaskViolation`] を返す
-    /// （`core.rs::EngineCore` と同じ二重防御。fail-closed）。
+    /// バッチ検索を実行する（CORE-6・CORE-7 ポインタ）。
     ///
-    /// 行列走査はクエリ外側ではなく行外側でループする（codex レビュー指摘対応:
-    /// 旧実装はクエリループの内側で行を毎回 f16→f32 デコードしており、
-    /// クエリ数×行数×dim のデコード・ヒープ確保が発生していた）。行 1 件を
-    /// 1 回だけデコードし、その行のテナントに属するクエリ集合だけへ使い回す
-    /// （Cursor Medium 指摘対応: 以前は内側ループがバッチの全クエリを舐めて
-    /// `PolicyContext::is_visible` でテナント一致を都度判定しており、work
-    /// budget をテナント別に精緻化しても実 wall-clock コストは
-    /// O(matching_rows * queries.len()) のままだった。事前にテナントごとの
-    /// クエリ index 一覧（`tenant_query_indices`）を作り、行のテナントに
-    /// 対応する index だけを走査することで、内側ループの反復回数が
-    /// テナント別課金と一致する）。選出結果の各クエリ内順序（スコア降順・
-    /// 同点 id 昇順）は `TopKSelector` が保証するため、走査順序の変更による
-    /// 結果の変化はない。
-    ///
-    /// 走査開始前に総積和演算数を [`MAX_BATCH_WORK`] と照合する（codex P1
-    /// 指摘対応: 計算量 DoS 対策。`sum(k)` の上限（[`MAX_BATCH_TOTAL_K`]）を
-    /// 満たしていても、走査対象の行を最大クエリ数で走査させられてしまうため、
-    /// 独立に上限を課す）。課金はテナントごとの `行数 × クエリ数 × dim` の
-    /// 総和で行う（Cursor Medium 指摘対応: 常駐行列の全行数を課金すると、
-    /// バッチがごく一部のテナントしか触れない場合でも過大に見積もる。
-    /// codex P1 追加指摘対応: 「全一致行数 × 全クエリ数」も、複数テナントが
-    /// 混在するバッチでは実際に走査しないテナント間の組み合わせまで課金
-    /// してしまい過大計上になる。[`compute_batch_work`] のドキュメンテーション
-    /// コメント参照）。
+    /// - 検証・マスク: クエリごとに次元・非有限値・`k` を検証し、常駐行列のうちクエリの
+    ///   [`PolicyContext::is_visible`] を満たす行だけを候補に選出する（テナント文字列の
+    ///   等価比較ではなく単一照合パス）。選出後、結果 id を独立に再計算した
+    ///   (tenant, visibility) 集合と突き合わせ、逸脱があれば結果を一切返さず
+    ///   [`BatchSearchError::TenantMaskViolation`]（`core.rs::EngineCore` と同じ二重防御。fail-closed）。
+    /// - 走査: 行外側でループし、行 1 件を 1 回だけ f16→f32 デコードして、その行のテナントに
+    ///   属するクエリ集合（`tenant_query_indices`）だけへ使い回す。内側ループの反復回数が
+    ///   テナント別課金と一致する。各クエリ内の順序（スコア降順・同点 id 昇順）は
+    ///   `TopKSelector` が保証する。
+    /// - 計算量ガード: 走査開始前に総積和演算数を [`MAX_BATCH_WORK`] と照合する
+    ///   （計算量 DoS 対策。`sum(k)` の上限を満たしても最大クエリ数で走査させられるため独立に課す）。
+    ///   課金はテナントごとの `行数 × クエリ数 × dim` の総和（全行数や「全一致行数 × 全クエリ数」
+    ///   だと過大計上になる。[`compute_batch_work`] 参照）。
     pub fn batch_search(
         &self,
         queries: &[BatchQuery<'_>],
@@ -1164,21 +1087,15 @@ impl BatchEngine {
 }
 
 /// クエリ列の入力検証（次元・非有限値・`k`・バッチ件数・`sum(k)`）。
-/// [`run_batch_search`] の走査本体（テナントマスク・計算量ガード・選出）とは
-/// 独立した関数として切り出す（TASK-129・CORE-8 レビュー起因の P1 指摘
-/// 対応・PR #152）。`batch_fallback.rs::FallbackBatchEngine::batch_search` は
-/// 公開差し替え点である `BatchBackend`（primary。実 GPU/外部実装に差し替え
-/// 可能）を呼び出す前に本関数を先行適用する。走査ロジックの内部（
-/// `run_batch_search`）だけで検証すると、primary 実装が入力検証を行わず
-/// 不正入力に対して `BatchExecError::Backend`（実行時エラー）を返した場合、
-/// 検証前に primary へ処理が渡ってしまい、不正入力 1 件で `runtime_latched`
-/// が恒久固定され、以降の正当な検索まで CPU 縮退経路へ固定されてしまう
-/// （可用性バグ。入力検証エラーとバックエンド実行エラーを峻別するという
-/// 本モジュール群の設計方針にも反する）。
+/// [`run_batch_search`] の走査本体とは独立した関数にしてある。
+/// `batch_fallback.rs::FallbackBatchEngine::batch_search` は公開差し替え点の `BatchBackend`
+/// （primary）を呼ぶ前に本関数を先行適用する。走査内部だけで検証すると、入力検証を行わない
+/// primary が不正入力に `BatchExecError::Backend` を返し、不正入力 1 件で `runtime_latched` が
+/// 恒久固定されて以降の検索まで CPU 縮退に固定される（可用性バグ。入力エラーと実行エラーを
+/// 峻別する方針にも反する）。
 ///
-/// 次元不一致・非有限値・`k` 範囲外は単一クエリだけを見て安価に判定できる
-/// 入力エラーであり、走査コストと無関係に最優先で報告する（`core.rs::search`
-/// と同じ方針。次元不一致のクライアントに計算量エラーを返さない）。
+/// 次元不一致・非有限値・`k` 範囲外は単一クエリだけで安価に判定できる入力エラーで、走査コストと
+/// 無関係に最優先で報告する（`core.rs::search` と同方針）。
 pub(crate) fn validate_batch_queries(
     dim: usize,
     queries: &[BatchQuery<'_>],
@@ -1256,11 +1173,9 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     source: &S,
     queries: &[BatchQuery<'_>],
 ) -> Result<Vec<BatchHit>, BatchSearchError> {
-    // 事前検証パス（1 巡目）: [`validate_batch_queries`] を参照。単独関数を
-    // 通しても本関数単体で呼ばれた場合（`BatchEngine::batch_search`・CPU
-    // 縮退経路の `run_batch_search` 直接呼び出し）の検証は従来どおり保たれる
-    // （`FallbackBatchEngine::batch_search` からの先行呼び出しと合わせて
-    // 二重に実行されるが、入力に対する冪等な検証であり結果は変わらない）。
+    // 事前検証パス（1 巡目）: [`validate_batch_queries`] を参照。本関数が直接呼ばれる
+    // 経路（`BatchEngine::batch_search`・CPU 縮退経路）でも検証を保つ。
+    // `FallbackBatchEngine::batch_search` の先行呼び出しと二重になるが冪等で結果は変わらない。
     let metric = source.metric();
     validate_batch_queries(source.dim(), queries)?;
 
@@ -1283,8 +1198,8 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     // O(1) で参照できるようにする。バッチのクエリ件数は [`MAX_BATCH_QUERIES`]
     // で上限検証済みのため、集合サイズもそれに従う）。`ctx.tenant_id()` は
     // `PolicyContext` の検証済みアクセサであり、呼び出し元が別途指定できる
-    // 生の文字列ではない（codex P0 指摘対応）。`HashSet::with_capacity`
-    // ではなく `try_reserve`（フォールブル）で確保する（codex P1 指摘対応）。
+    // 生の文字列ではない。`HashSet::with_capacity` ではなく
+    // `try_reserve`（フォールブル）で確保する。
     // 計算量ガード（下記）より前に構築する: ガードが課金すべき行数は
     // 常駐行列の全行ではなく、このバッチのテナント集合に一致する行数
     // だからである。
@@ -1296,10 +1211,8 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         batch_tenants.insert(q.ctx.tenant_id());
     }
 
-    // テナントごとのクエリ件数（codex P1 指摘対応: 計算量ガードを
-    // テナント単位で精緻化するため。集合サイズはバッチのテナント集合と
-    // 同じ上限に従うため `try_reserve` の予約量は `batch_tenants.len()`
-    // で十分）。
+    // テナントごとのクエリ件数（計算量ガードをテナント単位で課金するため。
+    // 予約量は `batch_tenants.len()` で十分）。
     let mut tenant_query_counts: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
     tenant_query_counts
@@ -1334,9 +1247,8 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     // [`MAX_BATCH_ROWS`] 以下に制限済みのため、ここでの全件走査も既存の
     // `tenant_row_counts` 数え上げと同じ計算量クラスに収まる。
     //
-    // `tenant_public_row_counts` は codex P1 指摘対応（二重課金バグ修正）:
-    // バッチテナントに属する `Public` 行についても、テナント別の内訳を
-    // 別途持つ。下記の追加積和項でこの内訳が必要になる。
+    // `tenant_public_row_counts`: バッチテナントに属する `Public` 行のテナント別内訳
+    // （下記の追加積和項で二重課金を避けるために必要）。
     let mut extra_public_row_count: usize = 0;
     let mut tenant_public_row_counts: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
@@ -1368,8 +1280,7 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     // 行テナントとして渡しても許可集合の判定だけが漏れなく取れる（新規の
     // `PolicyContext` API を増やさず、単一照合パス `is_visible` のみを使う）。
     //
-    // `tenant_public_grant_query_counts` は codex P1 指摘対応: テナント別の
-    // 内訳（下記の二重課金回避に使う）。
+    // `tenant_public_grant_query_counts`: テナント別の内訳（下記の二重課金回避に使う）。
     let mut public_grant_query_count: usize = 0;
     let mut tenant_public_grant_query_counts: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
@@ -1390,14 +1301,11 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         }
     }
 
-    // 走査開始前の計算量ガード（codex P1 指摘対応・Cursor Medium 指摘対応・
-    // codex P1 追加指摘対応・TASK-89 追加指摘対応）。個別クエリの入力エラー
-    // （次元不一致・非有限値・k 範囲外）を上の 1 巡目で先に確定させた上で、
-    // 実際に走査されるテナントごとの (行数, クエリ数) の積を合算した総積和
-    // 演算数を走査（選出器確保・行デコード）開始前に確定的に拒否する。「全
-    // 一致行数 × 全クエリ数」で一括課金すると、複数テナントが混在する
-    // バッチでは実コストより過大に見積もり、正当な入力を誤って拒否しうる
-    // （`compute_batch_work` のドキュメンテーションコメント参照）。
+    // 走査開始前の計算量ガード（TASK-89）。個別クエリの入力エラーは上の 1 巡目で
+    // 先に確定させたうえで、実際に走査されるテナントごとの (行数, クエリ数) の積を
+    // 合算した総積和演算数を、選出器確保・行デコードの前に拒否する。「全一致行数 ×
+    // 全クエリ数」の一括課金は複数テナント混在で過大見積もりになり、正当な入力を
+    // 誤拒否しうる（`compute_batch_work` 参照）。
     let work_pairs = batch_tenants.iter().map(|&tenant| {
         let rows = tenant_row_counts.get(tenant).copied().unwrap_or(0);
         let tenant_queries = tenant_query_counts.get(tenant).copied().unwrap_or(0);
@@ -1415,8 +1323,7 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     // 側は他テナントのものだけに絞る。下記の候補集合構築のコメント参照）。
     // ここで単純に「データセット全体の `Public` 行数 × `Public` 許可クエリ数」
     // を加算すると、この同一テナント分が二重に計上され、実コストが
-    // `MAX_BATCH_WORK` 以下の正当なバッチを誤って拒否しうる（codex P1
-    // 指摘対応）。
+    // `MAX_BATCH_WORK` 以下の正当なバッチを誤って拒否しうる。
     //
     // そのため、テナントごとの `Public` 行には「他テナントの `Public`
     // 許可クエリ数」（`public_grant_query_count` から自テナント分の
@@ -1450,7 +1357,7 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         )?;
     }
     // `checked_add` のオーバーフローと、加算成功後の `MAX_BATCH_WORK` 超過を
-    // 区別して報告する（codex P1 指摘対応）。公開エラー契約上 `work` は
+    // 区別して報告する。公開エラー契約上 `work` は
     // 「実際の総積和演算数」であるべきで、加算に成功した場合はその実値を
     // 返す。`usize::MAX` は `checked_add` が実際にオーバーフローした場合
     // （＝真の総和が `usize` で表現不能）にのみ用いる。
@@ -1467,14 +1374,11 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         });
     }
 
-    // 事前検証パス（2 巡目）: `sum(k)` の上限検証を通過した後、選出器
-    // コンテナ（`Vec<TopKSelector>`）をフォールブルに確保し、各選出器の
-    // 内部ヒープも `q.k`（バッチ全体で `sum(k) <= MAX_BATCH_TOTAL_K` を
-    // 検証済み）分だけフォールブルに予約する（codex P1 指摘対応:
-    // `Vec::with_capacity` も `TopKSelector::push` 内部の `BinaryHeap::push`
-    // による amortized 成長も失敗時に abort するため使わない。
-    // `try_reserve_exact` は `ResidentMatrix::build` 用に定義済みの
-    // 共通ヘルパーを再利用する）。
+    // 事前検証パス（2 巡目）: `sum(k)` の上限検証を通過した後、選出器コンテナ
+    // （`Vec<TopKSelector>`）と各選出器の内部ヒープ（`q.k` 分。`sum(k) <=
+    // MAX_BATCH_TOTAL_K` 検証済み）をフォールブルに予約する。`Vec::with_capacity` も
+    // `BinaryHeap::push` の amortized 成長も失敗時に abort するため使わない
+    // （`try_reserve_exact` は `ResidentMatrix::build` と共通のヘルパー）。
     let mut selectors: Vec<TopKSelector> = Vec::new();
     try_reserve_exact(&mut selectors, queries.len(), "selectors")?;
     for q in queries {
@@ -1485,15 +1389,10 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         selectors.push(selector);
     }
 
-    // テナントごとのクエリ index 一覧（Cursor Medium 指摘対応: work budget は
-    // テナント別 `行数 × クエリ数 × dim` へ精緻化済みだが、実走査が依然
-    // 「デコード済み各行 × バッチの全クエリ」を舐めて `is_visible` を判定する
-    // O(matching_rows * queries.len()) のネストループのままだと、課金と
-    // 実 wall-clock コストが乖離する。行外側ループが「その行のテナントに
-    // 属するクエリ集合」だけを走査できるよう、事前にテナント → クエリ index
-    // の一覧を構築する。各 `Vec<usize>` の容量は `tenant_query_counts` で
-    // 既に数えたテナントごとのクエリ件数ちょうどに `try_reserve_exact` で
-    // 予約するため、後続の `push` が amortized 成長で abort することはない）。
+    // テナントごとのクエリ index 一覧。課金（テナント別 `行数 × クエリ数 × dim`）と実走査
+    // コストを一致させるため、行外側ループが「その行のテナントに属するクエリ集合」だけを
+    // 走査できるよう事前に構築する。各 `Vec<usize>` は `tenant_query_counts` の件数ちょうどを
+    // `try_reserve_exact` で予約し、後続の `push` が abort しないようにする。
     let mut tenant_query_indices: std::collections::HashMap<&str, Vec<usize>> =
         std::collections::HashMap::new();
     tenant_query_indices
@@ -1534,27 +1433,15 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         }
     }
 
-    // 行外側ループ: 行 1 件につき 1 回だけデコードし、その行に到達しうる
-    // クエリ集合だけを走査する（Cursor Medium 指摘対応: 以前はクエリ側を
-    // バッチ全体で舐める O(matching_rows * queries.len()) のネストループに
-    // なっており、work budget をテナント別に精緻化しても実 wall-clock
-    // コストは一致しなかった。`tenant_query_indices` で行のテナントに属する
-    // クエリ index だけへ絞ることで、内側ループの反復回数がテナント別課金と
-    // 一致する）。TASK-89（TABLE-9）対応で、`Public` 行は同一テナントの
-    // クエリ集合に加え `public_grant_query_indices`（他テナントの `Public`
-    // 許可クエリ）にも到達しうるため、デコード要否の判定はどちらかの候補
-    // 集合が非空であることを見る（`row_is_reachable`）。`row_buf` は
-    // `Vec::with_capacity`（abort-on-OOM）ではなく `try_reserve_exact` で
-    // フォールブルに確保する（codex P1 指摘対応）。
-    // TASK-157（対象ビヘイビア: CORE-15）: 行デコード用スクラッチバッファは
-    // プロセス共有のサイズクラス別プール（`buffer_pool.rs`）から取得する。
-    // `run_batch_search` は `BatchEngine::batch_search`（GPU 参照実装）・
-    // `FallbackBatchEngine`（CPU 縮退経路）の双方から呼ばれる共通パイプラインで
-    // あるため、繰り返し呼び出される実運用でアロケータ呼び出しが呼び出し回数に
-    // 比例して増え続けるのを避ける（プールが空・容量不足の場合はフォールブルな
-    // 新規確保にフォールバックするため、プール自体は最適化であり正当性には
-    // 影響しない）。次元は本モジュールが既に検証済みの [`MAX_BATCH_DIM`] を
-    // 上限として渡す（本モジュール独自の追加上限は新設しない）。
+    // 行外側ループ: 行 1 件につき 1 回だけデコードし、その行に到達しうるクエリ集合だけを
+    // 走査する。`tenant_query_indices` で行のテナントに属するクエリ index に絞るため、
+    // 内側ループの反復回数がテナント別課金と一致する。`Public` 行（TASK-89・TABLE-9）は
+    // 他テナントの `Public` 許可クエリ（`public_grant_query_indices`）にも到達しうるので、
+    // デコード要否はどちらかの候補集合が非空かで判定する（`row_is_reachable`）。
+    // TASK-157（CORE-15）: 行デコード用スクラッチバッファはプロセス共有のサイズクラス別
+    // プール（`buffer_pool.rs`）から取得し、呼び出し回数に比例したアロケータ呼び出しを避ける
+    // （プールが空・容量不足ならフォールブルに新規確保するため、正当性には影響しない）。
+    // 次元は検証済みの [`MAX_BATCH_DIM`] を上限として渡す。
     let mut row_buf = row_buffer_pool()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1628,13 +1515,10 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
             let (Some(q), Some(selector)) = (queries.get(qi), selectors.get_mut(qi)) else {
                 continue;
             };
-            // (1) 選出前のマスク: `PolicyContext::is_visible` を満たす
-            // 行だけを候補にする（codex P0 指摘対応: テナント文字列の
-            // 等価比較だけでなく可視性ラベルも判定する。同一テナント側の
-            // 候補はテナント一致が `tenant_query_indices` の絞り込みで
-            // 保証済みだが、`Public` 許可の他テナント候補はテナントが
-            // 異なるため、ここでの `is_visible` 呼び出しが可視性・テナント
-            // 双方の最終判定を担う）。
+            // (1) 選出前のマスク: `PolicyContext::is_visible` を満たす行だけを候補にする
+            // （テナント文字列の等価比較ではなく可視性ラベルも判定する）。同一テナント側は
+            // `tenant_query_indices` でテナント一致が保証済みだが、`Public` 許可の他テナント候補は
+            // テナントが異なるため、ここでの `is_visible` が可視性・テナント双方の最終判定を担う。
             if !q.ctx.is_visible(row_tenant, row_visibility) {
                 continue;
             }
@@ -1668,7 +1552,7 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
     }
 
     // `out` も `Vec::with_capacity`（abort-on-OOM）ではなく
-    // `try_reserve_exact` でフォールブルに確保する（codex P1 指摘対応）。
+    // `try_reserve_exact` でフォールブルに確保する。
     let mut out: Vec<BatchHit> = Vec::new();
     try_reserve_exact(&mut out, queries.len(), "batch results")?;
     for (q, selector) in queries.iter().zip(selectors) {
@@ -1682,17 +1566,11 @@ pub(crate) fn run_batch_search<S: BatchRowSource>(
         // （fail-closed）。`String` 確保はここ（高々 `k` 件）でのみ発生し、
         // 行外側ループのホットパスには入らない。
         //
-        // 旧実装は `id_to_tenant` の登録対象を「バッチのテナントに属する行」
-        // または「`Public` 許可クエリがある場合の `Public` 行」に絞っていたが
-        // （バッチ外テナントの id が hit に混入した場合を確実にマップ不在に
-        // する追加のフィルタ）、本実装は `resolve_batch_slot` で常駐行列の
-        // 任意の行を解決したうえで `is_visible` のみを判定する。この単純化が
-        // fail-closed 性を弱めないのは、`is_visible(t, v)` が真になるのは
-        // (a) `t == q.ctx.tenant_id()`（＝バッチのテナント集合に属する）か、
-        // (b) `v == Visibility::Public` かつ `q.ctx` が `Public` を許可
-        // （＝「`Public` 許可クエリがある場合の `Public` 行」）のいずれか
-        // だけであり、旧フィルタの受理条件を `is_visible` の判定が構造的に
-        // 包含するため（旧フィルタが弾いていた行は `is_visible` も必ず偽になる）。
+        // `resolve_batch_slot` は常駐行列の任意の行を解決し、`is_visible` だけで判定する。
+        // これで fail-closed 性が弱まらないのは、`is_visible(t, v)` が真になるのが
+        // (a) `t == q.ctx.tenant_id()`（バッチのテナント集合に属する行）か、
+        // (b) `v == Visibility::Public` かつ `q.ctx` が `Public` を許可、のいずれかだけで、
+        // バッチ外テナントの行も (b) の `Public` 許可時を除き弾かれるため（(b) はテナント境界の例外として許容）。
         let mut hits: Vec<SearchHit> = Vec::new();
         try_reserve_exact(&mut hits, candidates.len(), "batch resolved hits")?;
         for hit in &candidates {
@@ -1749,7 +1627,7 @@ mod tests {
         assert!(inf_b.is_infinite() && inf_b < 0.0);
     }
 
-    // CORE-16 ポインタ・codex レビュー指摘対応: サブノーマル f16 の復元値を厳密一致で検証する
+    // CORE-16 ポインタ: サブノーマル f16 の復元値を厳密一致で検証する
     // （`f16_roundtrip_preserves_reasonable_precision` の絶対誤差 `< 0.01` 判定では
     // サブノーマル域の値が 2^13 倍ずれても誤差が閾値未満に収まり検出できない）。
     // ここではビット列を直接与えて `unpack_f16x2` の公開契約どおり
@@ -1780,11 +1658,9 @@ mod tests {
         assert_eq!(v, -(1.0f32 / 16_777_216.0));
     }
 
-    // codex レビュー指摘対応: `pack_f16x2`（`f32_to_f16_bits`）がサブノーマル域
-    // （`exp <= 0`）を一律 0 へフラッシュしていたバグの回帰テスト。サブノーマル
-    // f16 として厳密表現可能な値（k * 2^-24）は pack→unpack で厳密に一致する
-    // ことを確認する（`unpack_f16x2` は既にサブノーマルへ対応済みのため、この
-    // 往復テストで初めて `f32_to_f16_bits` 側のサブノーマル生成経路も検証できる）。
+    // `pack_f16x2`（`f32_to_f16_bits`）がサブノーマル域（`exp <= 0`）を 0 へフラッシュせず、
+    // サブノーマル f16 として厳密表現可能な値（k * 2^-24）が pack→unpack で厳密に一致する
+    // ことを確認する（`f32_to_f16_bits` 側のサブノーマル生成経路の検証）。
     #[test]
     fn f16_pack_roundtrips_exact_subnormal_values() {
         // 最小の正のサブノーマル: 1 * 2^-24。
@@ -1804,8 +1680,7 @@ mod tests {
     }
 
     // 境界値: サブノーマル域での round-to-nearest-even 丸めを検証する
-    // （flush-to-zero を仕様として残さない、という codex レビュー指摘対応の
-    // 判断が実際に効いていることを確認する）。
+    // （flush-to-zero を仕様として残さない判断が実際に効いていることを確認する）。
     #[test]
     fn f16_pack_rounds_subnormal_boundary_values_to_nearest_even() {
         // 0 と最小サブノーマル (2^-24) のちょうど中間 (2^-25) は round-to-even で
@@ -1875,7 +1750,7 @@ mod tests {
         assert!(agg.is_empty());
     }
 
-    // codex P1 指摘対応: `push` は件数上限（`MAX_BATCH_QUERIES`）を超えると
+    // `push` は件数上限（`MAX_BATCH_QUERIES`）を超えると
     // 内部 `Vec` を無制限に成長させず fail-closed に拒否する。
     #[test]
     fn aggregator_push_rejects_over_max_queries() {
@@ -1893,7 +1768,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: 次元は 1 件目の `push` で確定し、以降の `push` は
+    // 次元は 1 件目の `push` で確定し、以降の `push` は
     // 同一次元しか受け付けない（次元混在バッチを拒否する）。
     #[test]
     fn aggregator_push_rejects_dimension_mismatch_after_first_push() {
@@ -1909,7 +1784,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: 次元 0 のクエリは受け付けない（`MAX_BATCH_DIM` と
+    // 次元 0 のクエリは受け付けない（`MAX_BATCH_DIM` と
     // 同じ検証を `ResidentMatrix::build` と揃える）。
     #[test]
     fn aggregator_push_rejects_zero_dim() {
@@ -1924,7 +1799,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: `drain` は次元の確定状態もリセットするため、次の窓は
+    // `drain` は次元の確定状態もリセットするため、次の窓は
     // 別次元のバッチを受け付けられる。
     #[test]
     fn aggregator_drain_resets_dimension_for_next_window() {
@@ -1936,7 +1811,7 @@ mod tests {
         assert_eq!(agg.len(), 1);
     }
 
-    // Cursor Bugbot 指摘対応: 上限検証済みの量を超えて `try_reserve_exact` が
+    // 上限検証済みの量を超えて `try_reserve_exact` が
     // 実際にメモリ不足になった場合、`Vec::with_capacity`/`push` のように abort
     // せず `Err(BatchSearchError::AllocationFailed)` を返すことを検証する
     // （`arena.rs` の同種テストと同方針）。`isize::MAX` 超のレイアウトは Rust の
@@ -1968,8 +1843,8 @@ mod tests {
     fn resident_matrix_rejects_combined_capacity_even_when_rows_and_dim_are_individually_within_limits(
     ) {
         // MAX_BATCH_ROWS・MAX_BATCH_DIM をそれぞれ単独では超えないが、組み合わせた
-        // 総確保バイト量が MAX_BATCH_TOTAL_BYTES を超えるケース（codex レビュー指摘:
-        // 独立検証だけでは packed 単体で約 16.4GB の単一確保が発生し得る）。
+        // 総確保バイト量が MAX_BATCH_TOTAL_BYTES を超えるケース
+        // （独立検証だけでは packed 単体で約 16.4GB の単一確保が発生し得る）。
         // 容量チェックは `vectors.len()` の整合性検証より前に実行されるため、
         // 巨大な `vectors` バッファを実際に確保しなくても本エラーへ到達できる
         // （`ids`/`tenant_ids` は実データが必要だが、MAX_BATCH_ROWS 行でも
@@ -2015,7 +1890,7 @@ mod tests {
         assert_eq!(err, BatchSearchError::DuplicateRowId);
     }
 
-    // 対象ビヘイビア: TABLE-12・RLS-9（PR #205）。行 `id` の一意性スコープは
+    // 対象ビヘイビア: TABLE-12・RLS-9。行 `id` の一意性スコープは
     // テナント内に閉じているため、異なるテナントが同じ `id` を持つ入力は正当で
     // あり `DuplicateRowId` にならない。
     #[test]
@@ -2106,9 +1981,8 @@ mod tests {
         ));
     }
 
-    // Cursor Bugbot 指摘対応: 容量チェックは `MAX_TENANT_ID_LEN` で予算計上する
-    // だけで、実際の各 `tenant_ids` 要素長を検証していなかった。上限超過の
-    // tenant_id を含む入力を fail-closed で拒否することを確認する。
+    // 容量チェックは `MAX_TENANT_ID_LEN` で予算計上するため、実際の各 `tenant_ids` 要素長も
+    // 検証する必要がある。上限超過の tenant_id を含む入力を fail-closed で拒否することを確認する。
     #[test]
     fn resident_matrix_rejects_oversized_tenant_id() {
         let ids = [1u64];
@@ -2126,10 +2000,9 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: `tenant_ids` の各要素を `String::clone`（abort-on-OOM）
-    // ではなく `try_reserve_exact` + `push_str` でフォールブルに構築するよう
-    // 変更したため、マルチバイト UTF-8（バイト長と文字数が異なる）を含む
-    // tenant_id でも内容が過不足なく複製されることを回帰確認する。内部
+    // `tenant_ids` の各要素は `String::clone`（abort-on-OOM）ではなく
+    // `try_reserve_exact` + `push_str` でフォールブルに構築するため、マルチバイト UTF-8
+    // （バイト長と文字数が異なる）を含む tenant_id でも内容が過不足なく複製されることを確認する。内部
     // フィールドは非公開のため、`batch_search` のテナント一致マスクを
     // 経由した機能的な等価性チェックで検証する（1 バイトでも欠落・破損
     // すれば文字列比較が食い違い、該当行が誤ってマスクされるかクエリ側
@@ -2202,9 +2075,9 @@ mod tests {
 
     // CORE-7 ポインタ・テナント境界（P0）: 混在テナントバッチで混入 0 件。
     // 検査は実装（`batch_search` 内のマスク）から独立に、返却 id → tenant を
-    // 再計算して確認する（実装と検査器の経路分離）。codex P0 指摘対応:
-    // `BatchQuery` はもはや呼び出し元が指定する生の `tenant_id: &str` を
-    // 持たない（型定義から削除済み）。テナント境界は `ctx`（`PolicyContext`）
+    // 再計算して確認する（実装と検査器の経路分離）。
+    // `BatchQuery` は呼び出し元が指定する生の `tenant_id: &str` を持たない。
+    // テナント境界は `ctx`（`PolicyContext`）
     // 経由でのみ engine 側が決定するため、本テストは「`tenant-a` の
     // `PolicyContext` を渡すクエリが、行列に同居する `tenant-b` の行へは
     // 構造的に到達できない」ことを検証する。`Private` フィクスチャで検証する
@@ -2272,7 +2145,7 @@ mod tests {
         assert_eq!(returned_ids, all_ids);
     }
 
-    // codex P0 指摘対応の回帰テスト: `PolicyContext` は他テナントの `tenant_id`
+    // `PolicyContext` は他テナントの `tenant_id`
     // を偽装する経路を提供しない。`tenant-a` の `PolicyContext` で発行した
     // クエリが `tenant-b` の行を一切返さないことを、バッチ内に両テナントの
     // クエリが混在する状況でも確認する（`tenant-b` 側のクエリも同時に検証し、
@@ -2316,7 +2189,7 @@ mod tests {
         }
     }
 
-    // 対象ビヘイビア: TABLE-12・RLS-9（PR #205）。行 `id` の一意性スコープは
+    // 対象ビヘイビア: TABLE-12・RLS-9。行 `id` の一意性スコープは
     // テナント内に閉じているため、異なるテナントが同じ `id`（ここでは `1`）を
     // 持つ `Private` フィクスチャで、`tenant-a` のクエリが自テナントの行
     // `(tenant-a, 1)` だけを返し、`tenant-b` の同 `id` 行が混入しないことを
@@ -2344,7 +2217,7 @@ mod tests {
         assert_eq!(results[0].hits[0].id, 1);
     }
 
-    // 対象ビヘイビア: TABLE-12・RLS-9（PR #205）。`Public` 行で `tenant-a`・
+    // 対象ビヘイビア: TABLE-12・RLS-9。`Public` 行で `tenant-a`・
     // `tenant-b` が同じ `id`（`1`）を共有する場合、`PolicyContext::new`
     // （`Public` のみ許可）のクエリからは両テナントの行が別ヒットとして返り、
     // 各ヒットの `tenant_id` が正しく行の所属を示すことを確認する。
@@ -2375,7 +2248,7 @@ mod tests {
         assert!(returned.contains(&("tenant-b", 1)));
     }
 
-    // codex P0 指摘対応: `Visibility::Private` の行は、`PolicyContext::new`
+    // `Visibility::Private` の行は、`PolicyContext::new`
     // （既定・最小権限で `Public` のみ許可）では不可視のままであることを
     // 確認する（`policy.rs::private_requires_explicit_grant` と同じ CORE-2 ポインタの
     // 既定方針を `batch_search` 経路でも維持する）。
@@ -2419,7 +2292,7 @@ mod tests {
         assert!(ids_with_grant.contains(&2));
     }
 
-    // codex レビュー指摘対応（行外側ループへの構造変更）: 複数クエリが異なる
+    // 行外側ループ構造で、複数クエリが異なる
     // テナントを持つバッチで、選出器とクエリの対応がずれていないことを検証する
     // （行外側ループ・選出器の事前生成・共有 `row_buf` の組み合わせで、選出器の
     // 取り違えが起きうる構造のため）。テナント間の行が結果に混ざらないことも
@@ -2459,7 +2332,7 @@ mod tests {
         }
     }
 
-    // codex レビュー指摘対応: 同一テナント・異なるベクトルの複数クエリが、
+    // 同一テナント・異なるベクトルの複数クエリが、
     // 共有される行デコード（`row_buf`）を経由してもクエリごとに正しいスコアで
     // 選出されることを検証する（`k` もクエリごとに異なる値を与え、事前生成した
     // 選出器がクエリと 1:1 で対応することも確認する）。
@@ -2498,7 +2371,7 @@ mod tests {
         // マスクを経由せず「全行を無条件に候補にする」経路を直接模した結果集合
         // （実装コードのマスク段を使わず、テストがここで意図的に違反を作る）。
         // 候補識別子は本体コードと同じくスロット番号（対象ビヘイビア:
-        // TABLE-12・RLS-9。PR #205）。
+        // TABLE-12・RLS-9）。
         let simulated_unmasked_hits = [
             CandidateHit { id: 0, score: 1.0 }, // slot 0 = (tenant-a, 1): 正当
             CandidateHit { id: 2, score: 1.0 }, // slot 2 = (tenant-b, 3): 混入（検出されるべき）
@@ -2557,8 +2430,7 @@ mod tests {
         assert_eq!(err, BatchSearchError::NonFiniteQuery { query_index: 0 });
     }
 
-    // codex レビュー指摘対応: 行外側ループへの構造変更後もクエリ間で選出器が
-    // 独立に保たれることを踏まえ、`k` の防御的上限を検証する（`kernel.rs::
+    // 行外側ループでもクエリ間で選出器が独立に保たれることを踏まえ、`k` の防御的上限を検証する（`kernel.rs::
     // TopKSelector` 自体は `k` を検証しないため、本モジュールが未検証の巨大な
     // `k` をそのまま複数選出器へ使わないことを確認する）。
     #[test]
@@ -2596,7 +2468,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: `sum(k)` がちょうど [`MAX_BATCH_TOTAL_K`] に等しい
+    // `sum(k)` がちょうど [`MAX_BATCH_TOTAL_K`] に等しい
     // 境界（超過ではない）は許可されることを確認する。この確認がないと
     // `batch_search_rejects_total_k_over_limit`（超過側のみ検証）だけでは
     // 比較演算子の off-by-one（`>` を `>=` に取り違える等）を検出できない。
@@ -2622,9 +2494,9 @@ mod tests {
         assert_eq!(results.len(), query_count);
     }
 
-    // codex P1 指摘対応: 各クエリの `k` は個別に [`MAX_BATCH_K`] 以内でも、
+    // 各クエリの `k` は個別に [`MAX_BATCH_K`] 以内でも、
     // バッチ全体の `sum(k)` が [`MAX_BATCH_TOTAL_K`] を超える場合は
-    // fail-closed に拒否する（個別上限のみでは積が無制限になり得たため）。
+    // fail-closed に拒否する（個別上限のみでは積が無制限になり得るため）。
     #[test]
     fn batch_search_rejects_total_k_over_limit() {
         let matrix = build_two_tenant_matrix();
@@ -2675,7 +2547,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: `sum(k)` の上限を満たしていても、行数×クエリ数×次元の
+    // `sum(k)` の上限を満たしていても、行数×クエリ数×次元の
     // 積（計算量）が [`MAX_BATCH_WORK`] を超える場合は走査開始前に fail-closed
     // で拒否する（rows=1,000・dim=8,192 は `MAX_BATCH_TOTAL_BYTES` の 1 GiB
     // 予算内で現実的に構築できる小さな行列だが、`MAX_BATCH_QUERIES` 件の
@@ -2695,7 +2567,7 @@ mod tests {
         }
     }
 
-    // codex P1 指摘対応: `rows × queries × dim` がちょうど [`MAX_BATCH_WORK`]
+    // `rows × queries × dim` がちょうど [`MAX_BATCH_WORK`]
     // に等しい境界（超過ではない）は許可されることを確認する（off-by-one の
     // 検出用。過大側のみのテストでは `>` と `>=` の取り違えを検出できない）。
     #[test]
@@ -2709,7 +2581,7 @@ mod tests {
         assert_eq!(work, MAX_BATCH_WORK);
     }
 
-    // codex P1 指摘対応: `compute_batch_work` の積が `usize` をオーバーフロー
+    // `compute_batch_work` の積が `usize` をオーバーフロー
     // する巨大な入力でも panic せず `WorkBudgetExceeded` を返すことを確認する
     // （coding-rust.md「整数演算は checked_*/saturating_* を使う」準拠）。
     #[test]
@@ -2724,7 +2596,7 @@ mod tests {
         );
     }
 
-    // codex P1 指摘対応: テナントごとの積の合算（総和）自体が `usize` を
+    // テナントごとの積の合算（総和）自体が `usize` を
     // オーバーフローする場合も panic せず `WorkBudgetExceeded` を返すことを
     // 確認する（`compute_tenant_work` 単体の overflow 検出だけでは
     // `compute_batch_work` 内の合算 `checked_add` の回帰を検出できないため）。
@@ -2745,12 +2617,11 @@ mod tests {
         );
     }
 
-    // codex P1 追加指摘対応: レビューで指摘された具体例（tenant-a/b が各
-    // 1,000 行、バッチ全体で合計 1,000 クエリ（tenant-a/b に 500 件ずつ）、
-    // dim=8,192）を直接検証する。「全一致行数（2,000）× 全クエリ数
-    // （1,000）」で一括課金すると 2,000 * 1,000 * 8,192 ≈ 1.6384 × 10^10 で
-    // `MAX_BATCH_WORK`（10^10）を超過し、正当な入力を誤って拒否してしまう
-    // （＝今回のバグ）。テナントごとの正しい課金
+    // 具体例（tenant-a/b が各 1,000 行、バッチ全体で合計 1,000 クエリ
+    // （tenant-a/b に 500 件ずつ）、dim=8,192）を直接検証する。
+    // 「全一致行数（2,000）× 全クエリ数（1,000）」で一括課金すると
+    // 2,000 * 1,000 * 8,192 ≈ 1.6384 × 10^10 で `MAX_BATCH_WORK`（10^10）を
+    // 超過し、正当な入力を誤って拒否してしまう。テナントごとの正しい課金
     // `1,000 * 500 * 8,192 + 1,000 * 500 * 8,192` = 8.192 × 10^9 は
     // `MAX_BATCH_WORK` の範囲内であり、受理されるべきことを確認する。
     #[test]
@@ -2771,7 +2642,7 @@ mod tests {
         assert!(work <= MAX_BATCH_WORK);
     }
 
-    // codex P1 指摘対応: `batch_search` 経由でも計算量ガードが実際に効くことを
+    // `batch_search` 経由でも計算量ガードが実際に効くことを
     // 確認する（小さな行列 + 最大クエリ数 + 最大次元の組み合わせで、実データを
     // 現実的なサイズに保ったまま `MAX_BATCH_WORK` 超過を再現する）。
     #[test]
@@ -2807,7 +2678,7 @@ mod tests {
         }
     }
 
-    // Cursor Medium 指摘対応: 計算量ガードの課金対象は常駐行列の全行数ではなく、
+    // 計算量ガードの課金対象は常駐行列の全行数ではなく、
     // バッチのテナント集合に実際に一致する行数（＝走査時に実際にデコードされる
     // 行数）でなければならない。tenant-a を 10 行・tenant-b を 990 行持つ
     // 常駐行列（全 1,000 行）に対し、tenant-a だけを最大クエリ数で検索する
@@ -2901,7 +2772,7 @@ mod tests {
         // MAX_BATCH_WORK（1e10）を超過する（400 * 4096 * 8192 =
         // 13,421,772,800）。tenant-a 自身の `Public` 行は同一テナントの
         // クエリとの組が `tenant_work` に既に含まれるため、追加積和項からは
-        // 除外される（codex P1 指摘対応: 二重課金回避）。
+        // 除外される（二重課金回避）。
         let matrix = build_tenant_a_and_foreign_public_matrix(400);
         let engine = BatchEngine::new(matrix);
 
@@ -2921,7 +2792,7 @@ mod tests {
         match err {
             BatchSearchError::WorkBudgetExceeded { work, max } => {
                 assert_eq!(max, MAX_BATCH_WORK);
-                // codex P1 指摘対応: `checked_add` 自体はオーバーフローしていない
+                // `checked_add` 自体はオーバーフローしていない
                 // （通常の予算超過）ため、`work` には実際の総積和演算数
                 // （33,554,432 + 13,421,772,800）を返す。`usize::MAX` は
                 // `checked_add` が真にオーバーフローした場合専用のセンチネル。
@@ -2970,7 +2841,7 @@ mod tests {
         }
     }
 
-    // codex レビュー追加指摘対応: 次元不一致という軽量に判定できる入力エラーは
+    // 次元不一致という軽量に判定できる入力エラーは
     // `compute_batch_work` の計算量ガードより先に報告されるべき（core.rs::search
     // と同じ「安価で具体的なエラーを優先する」方針）。work budget 超過を
     // 引き起こす規模のクエリ列に次元不一致クエリを混ぜても、返るのは
@@ -3059,7 +2930,7 @@ mod tests {
     // ピーク有界性テストと同じ計算式）が一括投入経路の合計予算の fail-closed 既定値
     // （`incremental::MAX_INDEX_TOTAL_BYTES`）以下であること。
     //
-    // 注意（Issue #170 codex-review 指摘対応）: このテストが固定するのはプール単体の
+    // 注意: このテストが固定するのはプール単体の
     // ピーク上限が一括投入経路の予算と同程度の桁に収まる、という **独立上限としての
     // 桁感**のみである。プールは一括投入経路を直接使わないが（モジュール冒頭コメント
     // 参照）、両経路は同一プロセス内で同時に確保され得るため、プロセス全体の実ピーク

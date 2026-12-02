@@ -1,63 +1,22 @@
-//! GPU バックエンドの初期化失敗・実行時エラーに対する CPU-SIMD 縮退機構
-//! （TASK-129・対象ビヘイビア: CORE-8）。
+//! GPU バックエンドの初期化失敗・実行時エラーに対する CPU-SIMD 縮退機構（TASK-129・CORE-8）。
 //!
-//! `batch_search.rs::BatchEngine`（f16 パック常駐行列を走査する GPU 経路の CPU
-//! 参照実装。TASK-128 ポインタ）を primary バックエンドとして [`BatchBackend`] に
-//! 適合させ（[`GpuReferenceBackend`]）、初期化失敗・実行時エラー（デバイス
-//! ロスト・カーネル起動失敗・転送失敗）の双方で [`FallbackBatchEngine`] が
-//! f32 原本を保持する CPU 縮退経路（`kernel.rs::dot` + `kernel.rs::TopKSelector`。
-//! CORE-3 と同一カーネル）へ panic なしに切り替える。走査・マスク・二重防御
-//! ロジックは `batch_search.rs::run_batch_search`（行ソース抽象
-//! `batch_search.rs::BatchRowSource`）を GPU 参照実装と共有するため、「縮退経路
-//! だけ検査が緩い」という構造的な欠落を作らない。共有の結果、縮退後の Top-k は
-//! CPU-SIMD 経路（`kernel.rs::CpuScalarProvider` と同じ選出規約）と構成的に
-//! 一致する。
+//! `batch_search.rs::BatchEngine`（f16 パック常駐行列の GPU 参照実装）を primary として
+//! [`BatchBackend`] に適合させ（[`GpuReferenceBackend`]）、初期化失敗・実行時エラー
+//! （デバイスロスト・カーネル起動失敗・転送失敗）で [`FallbackBatchEngine`] が f32 原本を
+//! 持つ CPU 縮退経路（`kernel.rs::dot` + `TopKSelector`）へ panic なしに切り替える。
+//! 走査・マスク・二重防御は `batch_search.rs::run_batch_search` を共有し、縮退経路だけ検査が緩くならない。
 //!
-//! 本モジュールが担うのは「選択後の実行時 fail-safe」（primary 失敗→CPU 縮退）であり、
-//! 「実行前の経路選択」自体は `dispatch.rs::select_execution_path`（TASK-155・
-//! CORE-11, 12）が担う。両者は排他ではなく直列（決定表→実行→縮退）の責務分担に
-//! なる設計であり、[`FallbackBatchEngine::batch_search`] は冒頭で
-//! `select_execution_path` を呼んで primary（GPU）を試みるか CPU 縮退経路へ直行するか
-//! を決めてから実行する（配線済み）。
+//! 本モジュールは実行時の fail-safe（primary 失敗→CPU 縮退）を担い、実行前の経路選択は
+//! `dispatch.rs::select_execution_path`（CORE-11, 12）が担う。[`FallbackBatchEngine::batch_search`]
+//! は冒頭でこれを呼ぶ。`DispatchInput::for_batch` は `pending_after_pop` によらず常に
+//! バッチ扱い（CORE-6, 7, 8）なので `false` を渡し、primary の可否は `self.primary` が
+//! `Available` かどうかで決まる。
 //!
-//! # 実配線: `pending_after_pop`（動的窓判定）をバッチ経路の判断へ持ち込まない
-//!
-//! `select_execution_path` の `pending_after_pop` 入力（動的窓判定用）を供給する
-//! キュー層は存在しない（`batch_search.rs::should_aggregate_into_batch`／
-//! `DynamicWindowAggregator` は現状 `dispatch.rs` とテストからのみ呼ばれる）。当初
-//! `pending_after_pop: false` 固定で単発クエリ（`batch_size == 1`）を毎回 CPU-SIMD
-//! 直行にする配線を試作したが、`revalidate_primary_hits`・恒久故障ラッチ等の primary
-//! 実行経路を単発クエリのバッチで検証しているテスト群が primary 未呼び出しのため
-//! red になることを実測で確認した（本モジュールの呼び出しは既に集約済みのバッチ
-//! であり、`batch_size == 1` であっても「単発クエリの動的窓判定」を適用すべき対象
-//! ではない、という誤りが原因）。
-//!
-//! この誤りは `dispatch.rs::select_execution_path` 側で解消した:
-//! `DispatchInput::for_batch` 経由（本モジュールが使うコンストラクタ）の入力は
-//! 件数・`pending_after_pop` によらず常にバッチ扱いになる（CORE-6, 7, 8。
-//! `for_single_query` 経由の入力だけが動的窓判定の対象になる）。これにより本
-//! メソッドは `pending_after_pop: false` を渡すだけでよく（実際、`for_batch` は
-//! この値を判断に使わない）、primary の呼び出し可否は「`self.primary` が
-//! `Available` かどうか」だけで決まるという従来の挙動を、決定表を経由しながら
-//! そのまま維持する。
-//!
-//! [`BatchBackend`] は将来の実 GPU/外部実装が差し込まれる公開差し替え点であり、
-//! `Ok` を返した場合でも [`FallbackBatchEngine`] はその内容を無条件に信頼しない
-//! （codex-review P0 指摘対応・PR #152）。primary が成功を返しても、
-//! [`FallbackBatchEngine`] が構築時から保持する信頼済み CPU 常駐行列を基準に
-//! `FallbackBatchEngine::revalidate_primary_hits` が独立に再検証し（結果件数・
-//! 各クエリの `k`・id の存在・可視性・重複なし・スコア有限性・順序）、違反が
-//! あれば結果を一切返さず `Err` で fail-closed に拒否する。
-//!
-//! # データ所有権・二重常駐について
-//!
-//! CORE-16 ポインタの方針（CPU 経路は f32 のまま維持）を満たすため、CPU 縮退
-//! 用の行列は primary（GPU 参照実装の f16 パック常駐行列）とは独立に f32 原本を
-//! 保持する（[`FallbackBatchEngine::build`] が両方を構築する）。これは常駐
-//! コーパスの二重確保を意味するが、f16 パック行列（`ResidentMatrix::build` が
-//! `batch_search.rs::MAX_BATCH_TOTAL_BYTES` で検証）と f32 縮退行列
-//! （[`FallbackBatchEngine::build`] が同じ `MAX_BATCH_TOTAL_BYTES` 予算で
-//! 独立に検証）のどちらも無制限確保にはならない設計とする。
+//! [`BatchBackend`] は実 GPU/外部実装の差し替え点で、`Ok` の内容も無条件には信頼しない。
+//! `FallbackBatchEngine::revalidate_primary_hits` が構築時保持の信頼済み CPU 常駐行列を
+//! 基準に独立再検証し、違反があれば結果を返さず `Err` で fail-closed に拒否する。
+//! CPU 縮退用の f32 原本行列は primary の f16 パック行列と独立に持つ（二重常駐。CORE-16）。
+//! 両者とも `MAX_BATCH_TOTAL_BYTES` で独立に検証し、無制限確保にならない。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -140,52 +99,26 @@ impl fmt::Display for BatchExecError {
 
 impl std::error::Error for BatchExecError {}
 
-/// バッチ検索の実行バックエンド窓口（CORE-8 ポインタ）。object-safe
-/// （`&self` メソッドのみ・ジェネリクスなし）を維持し、[`FallbackBatchEngine`]
-/// が `Box<dyn BatchBackend>` として保持できることを前提にする。エラー注入
-/// テストは本体へテスト専用の公開 API・feature を追加せず、本 trait を
-/// テストコード側で実装したモックを差し込むことで実現する（test-support
-/// feature 撤廃（Issue #137 対応）の方針を踏襲）。
+/// バッチ検索の実行バックエンド窓口（CORE-8 ポインタ）。object-safe（`&self` メソッドのみ・
+/// ジェネリクスなし）で、[`FallbackBatchEngine`] が `Box<dyn BatchBackend>` として保持する。
 ///
-/// # 公開差し替え点としての契約（codex-review P0 指摘対応・PR #152）
+/// # 公開差し替え点としての契約
 ///
-/// 本 trait は将来の実 GPU/外部実装が差し込まれる公開点であり、
-/// [`FallbackBatchEngine`] は実装が誠実であることを前提にしない。`Ok` を
-/// 返す場合、実装は以下を満たすことが期待される契約とする（満たさなくても
-/// 型としては受理されるが、[`FallbackBatchEngine::batch_search`] が
-/// `Self::revalidate_primary_hits` で独立に再検証し、違反があれば結果を
-/// 一切返さず `Err` を返す）:
-/// - `Vec<BatchHit>` の長さが `queries.len()` と一致する
-/// - 各クエリの `hits.len()` が対応する `BatchQuery::k` 以下
-/// - 各 `SearchHit` の `(tenant_id, id)` はそのバックエンドが走査対象とした常駐
-///   行列に実在する行のものであり、かつ対応するクエリの
-///   `BatchQuery::ctx.is_visible(..)` を満たす（対象ビヘイビア: TABLE-12・
-///   RLS-9。行 `id` の一意性スコープはテナント内に閉じているため、`id` 単独
-///   ではなく `(tenant_id, id)` の組で実在性を判定する）
-/// - 各 `SearchHit::score` は有限値
-/// - 同一クエリ内で `(tenant_id, id)` が重複しない
-/// - スコア降順・同点は常駐行列の行順（`batch_search.rs::run_batch_search` が
-///   実際に返す順序と同じ契約。`kernel.rs::TopKSelector::into_sorted_vec` の
-///   識別子昇順タイブレークが常駐行列のスロット番号で行われるため）。ここで
-///   言う「行順」は [`FallbackBatchEngine::build`] に渡された `ids`/
-///   `tenant_ids`/`vectors` 配列の並び（＝本実装が独立再検証で使う
-///   `self.cpu` のスロット番号）であり、`BatchBackend` 実装が内部で保持する
-///   任意の順序ではない。実装が内部で行を並べ替える場合、その並べ替えを
-///   考慮せずスコア降順・元の行順で同点タイブレークした結果を返す必要がある
-///   （そうしないと (4) の順序検証で正当な結果が `PrimaryResultRejected` に
-///   なる）
+/// 実装が誠実とは仮定しない。`Ok` を返す実装は次を満たすこと。違反は
+/// [`FallbackBatchEngine::batch_search`] が `Self::revalidate_primary_hits` で検出し `Err` にする。
+/// - `Vec<BatchHit>` の長さは `queries.len()` に一致し、各 `hits.len()` は `BatchQuery::k` 以下
+/// - 各 `SearchHit` の `(tenant_id, id)` は走査対象の常駐行列に実在し、クエリの
+///   `BatchQuery::ctx.is_visible(..)` を満たす（TABLE-12・RLS-9。`id` の一意性は
+///   テナント内に閉じるため組で判定）
+/// - `SearchHit::score` は有限値で、同一クエリ内で `(tenant_id, id)` は重複しない
+/// - スコア降順・同点は常駐行列の行順（[`FallbackBatchEngine::build`] に渡された並び＝
+///   `self.cpu` のスロット番号）。内部で行を並べ替える実装は元の行順でタイブレークすること
 ///
-/// 逆に、[`FallbackBatchEngine`] 経由で呼ばれる実装は `queries` を自前で
-/// 再検証する必要はない: [`FallbackBatchEngine::batch_search`] は
-/// `batch_search.rs::validate_batch_queries`（次元一致・非有限値なし・
-/// `k` が範囲内・バッチ件数上限内・`sum(k)` が上限内）を本 trait の呼び出し
-/// より前に適用する（TASK-129・CORE-8 レビュー起因の P1 指摘対応・PR #152）。
-/// この順序は可用性のための契約でもある: もし実装が独自の入力検証を行い、
-/// 不正入力に対して `BatchExecError::Backend`（実行時エラー）を返すと、
-/// `FallbackBatchEngine` はそれを「デバイスの恒久故障」と誤認して以降の
-/// 全呼び出しを CPU 縮退へ固定してしまう。入力検証エラーは常に
-/// `BatchExecError::Input` として返し、`BatchExecError::Backend` は実際の
-/// バックエンド実行障害（デバイスロスト等）専用に使うこと。
+/// `queries` の再検証は実装側で不要（[`FallbackBatchEngine::batch_search`] が
+/// `batch_search.rs::validate_batch_queries` を先に適用する）。不正入力に
+/// `BatchExecError::Backend` を返すと「デバイスの恒久故障」と誤認され以降 CPU 縮退に
+/// 固定されるため、入力検証エラーは常に `BatchExecError::Input` とし、`Backend` は
+/// 実際の実行障害（デバイスロスト等）専用にすること。
 pub trait BatchBackend: Send + Sync {
     fn batch_search(&self, queries: &[BatchQuery<'_>]) -> Result<Vec<BatchHit>, BatchExecError>;
 
@@ -445,8 +378,8 @@ impl FallbackBatchEngine {
         //
         // `CpuFallbackMatrix` は f32 ベクトル本体だけでなく `ids`/`tenant_ids`/
         // `visibilities` も独立に複製して保持する（下部の `owned_*` 構築）ため、
-        // 容量予算はベクトル本体（f32_bytes）と aux バイト（Cursor Bugbot 指摘
-        // 対応: `ids`/`tenant_ids`/`visibilities` の複製分）の両方を合算した
+        // 容量予算はベクトル本体（f32_bytes）と aux バイト
+        // （`ids`/`tenant_ids`/`visibilities` の複製分）の両方を合算した
         // 総量で検証する。aux 側の見積もりは `ResidentMatrix::build` の
         // `per_row_aux_bytes`（`batch_search.rs`）と同じ式（`u64` + `String` +
         // `MAX_TENANT_ID_LEN` + `Visibility` のサイズ）を用い、二重管理を避ける。
@@ -649,7 +582,7 @@ impl FallbackBatchEngine {
     /// 失敗した場合（GPU 非搭載・ドライバ不整合等）は panic せず縮退イベントを
     /// 1 件通知して CPU 専用モードで構築が成立する（[`Self::build`] の契約と
     /// 同じ。CORE-8: 初期化失敗からの縮退）。`wgpu` 依存はオーナー承認済み
-    /// （2026-08-26。`crates/engine/Cargo.toml` コメント参照）。
+    /// （`crates/engine/Cargo.toml` コメント参照）。
     pub fn build_with_gpu(
         ids: &[u64],
         tenant_ids: &[String],
@@ -695,45 +628,20 @@ impl FallbackBatchEngine {
         )
     }
 
-    /// primary バックエンド（[`BatchBackend`]）が返した成功結果を、
-    /// `FallbackBatchEngine` が構築時から保持する信頼済み CPU 常駐行列
-    /// （`self.cpu`。`Storage` 由来の実データであり untrusted ではない。
-    /// [`Self::build`] のドキュメンテーションコメント「信頼境界」参照）を
-    /// 基準に独立再検証する（codex-review P0 指摘対応・PR #152）。
+    /// primary が返した成功結果を、構築時から保持する信頼済み CPU 常駐行列（`self.cpu`。
+    /// `Storage` 由来で untrusted ではない。[`Self::build`] の「信頼境界」参照）を基準に
+    /// 独立再検証する。
     ///
-    /// `BatchBackend` は object-safe な公開差し替え点であり、将来の実
-    /// GPU/外部実装が結果件数・`k`・id の存在・可視性を満たさない
-    /// `Vec<BatchHit>` を返しうる。`run_batch_search`（`batch_search.rs`）が
-    /// 自身の `TopKSelector` の出力を再検証する既存ロジック（本ファイル
-    /// 冒頭 import の `run_batch_search` が呼ぶ末尾チェック）は、選出器が
-    /// 構造的に保証済みの性質（件数上限・重複なし・有限値・順序）を前提に
-    /// id/tenant の可視性だけを見ており、`GpuReferenceBackend`
-    /// （`run_batch_search` を内部で通る現状唯一の実装）には十分だが、
-    /// 任意の `BatchBackend` 実装には不十分である。そのため本メソッドは
-    /// `core.rs::CoreError::ProviderResultRejected` と同じ「untrusted provider
-    /// 出力を信頼済み集合と突き合わせて検証し、1 件でも違反すれば結果を
-    /// 一切返さない」設計を踏襲し、構造契約（クエリ数との整合・件数上限・
-    /// id 重複なし・スコア有限性・スコア降順/同点 id 昇順）と id/tenant/
-    /// 可視性の両方を検証する。
-    ///
-    /// 検証コストは呼び出しごとに O(matching_rows + sum(hits)) 増える
-    /// （`id_to_tenant` の構築が主要因）。これは「バックエンドを信頼しない」
-    /// ことの対価であり、無条件で `Ok(hits)` を返す旧実装より高コストだが、
-    /// テナント境界（security.md P0）を優先する。
-    ///
-    /// 違反を検知した場合、CPU 縮退への再実行・`runtime_latched` のラッチ・
-    /// `FallbackObserver` への通知のいずれも行わず `Err` をそのまま返す
-    /// （`BatchExecError::Input`/`TenantMaskViolation` の扱いと同じ方針。
-    /// モジュール冒頭の [`FallbackBatchEngine`] ドキュメンテーションコメント
-    /// 「入力検証エラーは縮退させず fail-closed に `Err` をそのまま返す」を
-    /// 適用する）。理由: `runtime_latched` は「GPU デバイスの恒久故障」を
-    /// 表すためのラッチであり（[`FallbackBatchEngine`] のフィールドコメント
-    /// 参照）、結果契約違反はデバイス故障とは異なる種類の異常である。もし
-    /// ここでラッチすると、2 回目以降の呼び出しは CPU 縮退経由で `Ok` を
-    /// 返すようになり、検知したテナント混入・構造違反の兆候を暗黙に
-    /// 消してしまう（fail-open 化。security.md「fail-closed を維持する」に
-    /// 反する）。呼び出しのたびに検証し、違反があれば毎回 `Err` を返す方が
-    /// 安全側である。
+    /// - 前提: [`BatchBackend`] は公開差し替え点で任意の `Vec<BatchHit>` を返しうる。
+    ///   `run_batch_search` の末尾チェックは id/tenant の可視性しか見ず、任意実装には不十分。
+    /// - 検証: `core.rs::CoreError::ProviderResultRejected` と同じ設計で、構造契約（クエリ数との
+    ///   整合・件数上限・id 重複なし・スコア有限性・順序）と id/tenant/可視性を信頼済み集合と
+    ///   突き合わせ、1 件でも違反すれば結果を一切返さない。
+    /// - コスト: 呼び出しごとに O(matching_rows + sum(hits))。テナント境界（security.md P0）を優先する。
+    /// - エラー: 違反時は CPU 縮退への再実行・`runtime_latched` のラッチ・observer 通知をせず `Err`
+    ///   をそのまま返す。ラッチは「デバイスの恒久故障」用で、結果契約違反は別種の異常。ラッチすると
+    ///   2 回目以降は CPU 縮退経由で `Ok` を返し、検知したテナント混入の兆候を消す
+    ///   （fail-open。security.md「fail-closed を維持する」）。
     fn revalidate_primary_hits(
         &self,
         queries: &[BatchQuery<'_>],
@@ -882,66 +790,36 @@ impl FallbackBatchEngine {
 
     /// バッチ検索を実行する（CORE-8 ポインタ）。
     ///
-    /// primary（[`BatchBackend`]。公開差し替え点で将来の実 GPU/外部実装に
-    /// 差し替え可能）・CPU 縮退経路のいずれを呼ぶよりも先に、共有の入力検証
-    /// [`crate::batch_search::validate_batch_queries`] を適用する（TASK-129・
-    /// CORE-8 レビュー起因の P1 指摘対応・PR #152）。この順序が重要な理由:
-    /// 検証前に primary へ処理を渡すと、入力検証を行わない実装が不正入力
-    /// （次元不一致・非有限値・`k` 範囲外・バッチ件数超過等）に対して
-    /// `BatchExecError::Backend`（実行時エラー）を返しうる。これを検知すると
-    /// 下記の実行時エラー処理が `runtime_latched` を恒久ラッチしてしまい、
-    /// 悪意ある/バグのある単一の不正入力だけで以降の正当な検索まで CPU
-    /// 縮退経路へ固定される可用性バグになる。先行検証により、不正入力は
-    /// primary 呼び出し・ラッチ更新・observer 通知のいずれも発生させずに
-    /// `Err` を返す。
-    ///
-    /// 先行検証を通過した後、primary が利用可能かつ実行時ラッチ未発火なら
-    /// primary を実行し、[`BatchExecError::Backend`]（実行時エラー）の場合
-    /// のみ CPU 縮退経路へ再実行しつつ `runtime_latched` をラッチする（初回
-    /// 検知時のみ observer へ通知。以降は primary を再試行せず直接 CPU 経路
-    /// へ進む。「無制限の stderr 出力・primary への無駄な再試行コストを防ぐ」
-    /// という CORE-8 レビュー起因の要件）。[`BatchExecError::Input`]（primary
-    /// 自身が返す入力エラー。上記の先行検証とは別に、primary 固有の検証
-    /// ロジックが返しうる `BatchSearchError`）は縮退させず `Err` をそのまま
-    /// 返す（TenantMaskViolation を含め、縮退イベントを発生させない）。primary
-    /// が初期化失敗済み（[`PrimarySlot::Unavailable`]）の場合は最初から CPU
-    /// 経路を使う（追加の縮退イベントは発生させない。構築時に既に 1 件
-    /// 通知済みのため）。primary が成功を返した場合も、その結果をそのまま
-    /// 信頼せず [`Self::revalidate_primary_hits`] で独立再検証する
-    /// （codex-review P0 指摘対応・PR #152）。違反時は CPU 縮退へ再実行せず
-    /// `Err` をそのまま返す（同メソッドのドキュメンテーションコメント参照）。
+    /// - 先行検証: primary・CPU 縮退のどちらよりも先に
+    ///   [`crate::batch_search::validate_batch_queries`] を適用する。検証前に primary へ渡すと、
+    ///   不正入力に `BatchExecError::Backend` を返す実装が `runtime_latched` を恒久ラッチさせ、
+    ///   単一の不正入力で以降の正当な検索まで CPU 縮退に固定される（可用性バグ）。
+    ///   不正入力は primary 呼び出し・ラッチ更新・observer 通知なしで `Err`。
+    /// - primary 実行: 利用可能かつ未ラッチなら primary を実行する。[`BatchExecError::Backend`]
+    ///   のみ CPU 縮退へ再実行して `runtime_latched` をラッチする（observer 通知は初回のみ。
+    ///   以降は primary を再試行しない）。[`BatchExecError::Input`]（TenantMaskViolation を含む）は
+    ///   縮退せず `Err` を返す。[`PrimarySlot::Unavailable`] は最初から CPU 経路を使う
+    ///   （構築時に通知済みのため追加通知なし）。
+    /// - 成功結果: primary が `Ok` でも [`Self::revalidate_primary_hits`] で再検証し、
+    ///   違反時は縮退せず `Err` を返す。
     pub fn batch_search(
         &self,
         queries: &[BatchQuery<'_>],
     ) -> Result<Vec<BatchHit>, BatchSearchError> {
         use std::sync::atomic::Ordering;
 
-        // primary・CPU 縮退のどちらへも処理を渡す前に、入力自体の妥当性を
-        // 確定させる（本メソッドのドキュメンテーションコメント「先行検証」
-        // 参照）。`self.cpu.dim` は [`Self::build`] が `ResidentMatrix::build`
-        // （primary 用）と `CpuFallbackMatrix`（CPU 縮退用）の双方へ同じ
-        // `dim` 引数を渡して構築するため、両経路で共通の値として使える。
-        // これは `backend_factory`（[`Self::build`] の引数）が受け取った
-        // `ResidentMatrix` をそのまま primary の走査対象として使う、という
-        // 暗黙の契約に依存する: `backend_factory` が別の次元を持つ行列で
-        // primary を構築した場合、本チェックはその primary にとって正しい
-        // 検証にならない（現状の唯一の実装 [`GpuReferenceBackend::new`] は
-        // 渡された `ResidentMatrix` をそのまま使うためこの契約を満たす）。
+        // primary・CPU 縮退のどちらへも渡す前に入力の妥当性を確定させる（本メソッド doc
+        // 「先行検証」）。`self.cpu.dim` は [`Self::build`] が両経路へ同じ `dim` で構築するため
+        // 共通に使える。`backend_factory` が受け取った `ResidentMatrix` をそのまま primary の
+        // 走査対象にする暗黙の契約に依存し、別次元の行列で構築した primary には正しい検証に
+        // ならない（唯一の実装 [`GpuReferenceBackend::new`] は満たす）。
         validate_batch_queries_for_metric(self.cpu.dim, self.cpu.metric, queries)?;
 
-        // 空バッチ（`queries.is_empty()`）を先行検証直後に確定的に扱う（Cursor Bugbot
-        // Medium 指摘対応・PR #158）。`validate_batch_queries` は件数 0 を有効な入力
-        // として受理する（走査すべき行が単に存在しないだけであり、`batch_search.rs`
-        // 全体の契約として空バッチはエラーではない）一方、`DispatchInput::for_batch`
-        // は `batch_size == 0` を不正入力として拒否する（決定表が確定させるべき経路が
-        // 存在しないため。`dispatch.rs` の fail-closed な検証方針）。この 2 つの
-        // 契約差を先行検証の直後で吸収せずに `runtime_latched` の後段まで進めると、
-        // 空バッチの成否が「これまでに primary が実行時失敗して縮退済みか」という
-        // 無関係な状態に依存してしまう（ラッチ済みなら `run_batch_search` へ直行して
-        // 成功、未ラッチなら後段の `DispatchInput::for_batch` が `InvalidBatchSize` を
-        // 返し失敗、という同一入力に対する非決定的な挙動）。ここで確定させることで、
-        // 空バッチは常に成功（空の結果）となり、`dispatch` の経路選択自体を
-        // 呼び出さない（選択すべき経路が存在しないため）。
+        // 空バッチは先行検証の直後に確定させ、常に空の結果で成功させる。
+        // `validate_batch_queries` は件数 0 を受理するが、`DispatchInput::for_batch` は
+        // `batch_size == 0` を拒否する。この差を残すと、空バッチの成否がラッチ済みか
+        // （`run_batch_search` へ直行して成功）未ラッチか（`InvalidBatchSize`）という
+        // 無関係な状態に依存するため、経路選択を呼ばずにここで返す。
         if queries.is_empty() {
             return Ok(Vec::new());
         }
@@ -950,16 +828,11 @@ impl FallbackBatchEngine {
             return run_batch_search(&self.cpu, queries);
         }
 
-        // 実行経路の決定（TASK-155・対象ビヘイビア: CORE-11, CORE-12）。primary が構築
-        // 成功している（[`PrimarySlot::Available`]）場合のみ、その backend への参照を
-        // witness として [`GpuCapability::proven`] へ渡す（codex-review P1 指摘対応・
-        // PR #158: `proven` は検証済み backend への参照を提示できない限り呼べないため、
-        // 未検証の GPU capability を `dispatch` へ持ち込む経路は構造的にない。CORE-12）。
-        // バッチ経路は件数によらず常にバッチ扱いになる決定表の性質（`dispatch.rs`
-        // モジュールドキュメント参照）により、`self.primary` が `Available` なら常に
-        // primary を試みる・`Unavailable` なら常に CPU 縮退経路を使うという、以下の
-        // 分岐が従来持っていた挙動をそのまま維持する（旧: 本 `match` 自体が経路選択を
-        // 担っていたが、経路選択の判断自体は `select_execution_path` へ委譲した）。
+        // 実行経路の決定（TASK-155・CORE-11, CORE-12）。primary が構築成功
+        // （[`PrimarySlot::Available`]）の場合のみ、その backend 参照を witness として
+        // [`GpuCapability::proven`] へ渡す（未検証の GPU capability を `dispatch` へ
+        // 持ち込む経路は構造的にない。CORE-12）。バッチ経路は常にバッチ扱いなので
+        // （`dispatch.rs` 冒頭 doc）、`Available` なら primary を試み、`Unavailable` なら CPU 縮退。
         let gpu = match &self.primary {
             PrimarySlot::Available(backend) => Some(GpuCapability::proven(backend.as_ref())),
             PrimarySlot::Unavailable => None,
@@ -974,16 +847,9 @@ impl FallbackBatchEngine {
         match (&self.primary, use_primary) {
             (PrimarySlot::Available(backend), true) => match backend.batch_search(queries) {
                 Ok(hits) => {
-                    // primary バックエンドは公開差し替え点（[`BatchBackend`]）であり、
-                    // 将来の実 GPU/外部実装が任意の `Vec<BatchHit>` を返しうる
-                    // （codex-review P0 指摘対応・PR #152）。`GpuReferenceBackend`
-                    // （現状唯一の実装）は内部で `run_batch_search` を通るため
-                    // 自己無矛盾だが、`BatchBackend` トレイト自体はそれを保証しない。
-                    // ここで信頼済み CPU 常駐行列（`self.cpu`）を基準に、
-                    // `core.rs::CoreError::ProviderResultRejected` と同じ
-                    // 「untrusted provider 出力を独立に再検証する」設計で
-                    // 成功結果も無条件で信頼しない（詳細は
-                    // `Self::revalidate_primary_hits` 参照）。
+                    // primary は公開差し替え点（[`BatchBackend`]）で任意の `Vec<BatchHit>` を
+                    // 返しうる。信頼済み CPU 常駐行列（`self.cpu`）を基準に成功結果も
+                    // 独立再検証する（`Self::revalidate_primary_hits`）。
                     self.revalidate_primary_hits(queries, &hits)?;
                     Ok(hits)
                 }
@@ -1147,15 +1013,11 @@ mod tests {
         assert!(matches!(err, BatchSearchError::CapacityExceeded { .. }));
     }
 
-    // Cursor Bugbot 指摘対応（PR #152）: `FallbackBatchEngine::build` の容量検証が
-    // f32 ベクトル本体（`f32_bytes`）のみで、`ids`/`tenant_ids`/`visibilities` の
-    // 複製分（aux バイト。`CpuFallbackMatrix` が独立に保持する）が計上されて
-    // いなかった欠落の回帰テスト。本テストは f32 ベクトル本体だけなら
-    // `MAX_BATCH_TOTAL_BYTES`（1 GiB）に収まるが、aux バイトを加算すると
-    // 超過する境界（rows=1,000,000 [`MAX_BATCH_ROWS`] ・dim=200: f32_bytes は
-    // 約 0.75 GiB・aux_bytes は約 0.27 GiB・合算で約 1.01 GiB）を選び、
-    // aux バイトを計上しない実装では見逃されていた `CapacityExceeded` を
-    // 拾えることを固定する。
+    // `FallbackBatchEngine::build` の容量検証が、f32 ベクトル本体（`f32_bytes`）に加えて
+    // `ids`/`tenant_ids`/`visibilities` の複製分（aux バイト）も計上することの確認。
+    // f32 本体だけなら `MAX_BATCH_TOTAL_BYTES`（1 GiB）に収まるが aux を足すと超過する境界
+    // （rows=1,000,000 [`MAX_BATCH_ROWS`]・dim=200: f32_bytes 約 0.75 GiB・aux_bytes
+    // 約 0.27 GiB・合算で約 1.01 GiB）で `CapacityExceeded` になることを固定する。
     #[test]
     fn build_rejects_fallback_matrix_capacity_over_limit_due_to_aux_bytes_alone() {
         let dim = 200usize;
@@ -1879,8 +1741,7 @@ mod tests {
         );
     }
 
-    // --- codex-review P0 指摘対応（PR #152）: primary バックエンド成功結果の
-    // 独立再検証（`revalidate_primary_hits`）の回帰テスト群。
+    // --- primary バックエンド成功結果の独立再検証（`revalidate_primary_hits`）のテスト群。
     //
     // `BatchBackend` は公開差し替え点であり、将来の実 GPU/外部実装が任意の
     // `Vec<BatchHit>` を返しうる。以下のテストは `Ok` を返しつつ結果契約に

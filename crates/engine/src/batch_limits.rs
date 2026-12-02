@@ -1,36 +1,19 @@
 //! 一括投入（複数ファイルをまとめたバッチ）に対する処理量ガード。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-122・`docs/spec/04-behavior/indexing.md`
-//! INDEX-4。本モジュールが定義する上限の分類・数値・判定順序は本リポ独自の
-//! 実装上の上限であり、spec 側契約の構造をそのまま転記したものではない
-//! （spec-confidentiality.md 準拠。数値の出典は下記 [`BatchLimits`] のドキュメント
-//! 参照）。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-122・`docs/spec/04-behavior/indexing.md` INDEX-4。
+//! 上限の分類・数値・判定順序は本リポ独自の実装上のもので、spec 契約の転記ではない
+//! （spec-confidentiality.md 準拠。数値の出典は [`BatchLimits`]）。
 //!
-//! `chunking::MAX_INPUT_BYTES`・`incremental::MAX_CHUNKS_PER_FILE`・
-//! `incremental::MAX_INDEX_TOTAL_BYTES` はいずれもファイル 1 件分（TASK-120）の
-//! 上限であり、複数ファイル合計に対する上限を持たない。本モジュールは
-//! [`BatchLimits`] の各フィールドとして、バッチ全体に対する処理量ガードを追加する。
-//!
+//! ファイル 1 件分の上限（`chunking::MAX_INPUT_BYTES` 等）に加え、バッチ全体の上限を持つ。
 //! ①はファイル形の一括投入にだけ掛かり、複数行 `VALUES`・UPSERT・NoSQL `rows[]`・
-//! `COPY FROM` には掛からない（Issue #3308・#3309）。行の形の行数の実効上限は
-//! `--max-insert-rows`（指定時）と ④（`max_batch_chunks`。1 行 = 1 チャンク）の小さい方で、
-//! SQL 文長・トークン数・1 メッセージの上限も別に効く（Issue #3310）。COPY の ③ は
-//! デコード前の CopyData 累計で数える。
+//! `COPY FROM` には掛からない（Issue #3308）。行の形の実効上限は `--max-insert-rows` と
+//! ④（1 行 = 1 チャンク）の小さい方。COPY の ③ はデコード前の CopyData 累計で数える。
 //!
-//! 各上限の判定タイミングは [`validate_batch_shape`]・[`validate_chunk_total`]・
-//! [`validate_raw_sql_len`] の各関数ドキュメント、および呼び出し元
-//! `core::EngineCore::execute_insert_sql_batch`・`incremental::index_file_batch` の
-//! コメントを参照。いずれの超過も副作用ゼロ（redb・インメモリ索引・
-//! `operation_id` 台帳とも変更なし）で `54000`（`PAYLOAD_TOO_LARGE`。ERR-2・
-//! TASK-152）として拒否する。
-//!
-//! wire 層の 1 メッセージ 1 MiB 上限（WIRE-4、`wire-server/src/limits.rs`）は
-//! transport 層の別防御であり、本モジュールの代替にはならない（engine 側の
-//! ローカル API 経由の一括投入にも本ガードが独立して適用される）。
-//!
-//! 判定関数はいずれも純粋関数で、本文・パスの複製や追加確保を行わない
-//! （長さ情報のみで判定する。coding-rust.md「不安全な設計 / DoS」対応）。
-//! 累算はすべて `checked_add` を用い、オーバーフローは拒否側へ倒す
-//! （coding-rust.md「整数演算は checked_*／saturating_* を使う」）。
+//! 判定タイミングは [`validate_batch_shape`]・[`validate_chunk_total`]・
+//! [`validate_raw_sql_len`] の doc を参照。超過はいずれも副作用ゼロ（redb・索引・
+//! `operation_id` 台帳とも不変）で `54000`（`PAYLOAD_TOO_LARGE`。ERR-2）として拒否する。
+//! wire 層の 1 メッセージ上限（WIRE-4）は別防御で、本ガードの代替にならない。
+//! 判定関数は純粋関数で長さ情報のみを使い（複製・追加確保なし。coding-rust.md「不安全な設計 / DoS」）、
+//! 累算は `checked_add` でオーバーフローを拒否側へ倒す。
 
 /// 一括投入 4 上限の設定値。既定値は [`Default`] 実装を参照。
 ///
@@ -195,10 +178,8 @@ pub enum BatchLimitsError {
     TooManyChunks { total: usize, max: usize },
     /// 解析前ガード（[`validate_raw_sql_len`]）: 1 文の生 SQL テキスト長が
     /// [`raw_sql_len_budget`] を超過。`index` はバッチ内の 0 起点インデックス。
-    /// codex-review 指摘・PR #242 対応（②の判定は束縛後の decode 済み本文長にしか
-    /// 効かず、束縛（`lexer::tokenize`・`bind_insert_form` の文字列複製）自体が
-    /// 入力サイズに比例した処理を先に行ってしまうための、束縛より前の粗い早期
-    /// リジェクト）。
+    /// ②は束縛後のデコード済み本文長にしか効かないため、束縛（`lexer::tokenize`・
+    /// `bind_insert_form`）より前に粗く早期リジェクトする。
     SqlTextTooLarge {
         index: usize,
         len: usize,
@@ -343,14 +324,10 @@ pub(crate) fn validate_chunk_total(
 /// テーブル名・列リスト・`USING OPERATION_ID '<id>'` 句等、本文・パス以外の
 /// 構文分の余裕）。
 ///
-/// 呼び出し元は 1 文単位の予算算出に `decoded_max` として
-/// [`BatchLimits::max_batch_total_bytes`] を渡す（[`BatchLimits::max_file_body_bytes`]
-/// ではない）。後段の正式な形状判定（[`validate_batch_shape`]）は `body` に②の
-/// 個別上限を課す一方、`path` には個別上限を課さず `path.len() + body.len()` が
-/// ③（バッチ合計上限）以内であれば 1 文として受理する。したがって 1 文が正当に
-/// 取り得るデコード後の最大長（`path.len() + body.len()` の理論上限）は③であり、
-/// ②を基礎にすると path が大きく body が小さい正当な入力を束縛前に誤って拒否する
-/// （PR #242 レビュー対応）。
+/// 呼び出し元は `decoded_max` に [`BatchLimits::max_batch_total_bytes`] を渡す
+/// （[`BatchLimits::max_file_body_bytes`] ではない）。[`validate_batch_shape`] は
+/// `path` に個別上限を課さず `path.len() + body.len()` が③以内なら受理するため、
+/// ②を基礎にすると path が大きく body が小さい正当な入力を束縛前に誤って拒否する。
 const RAW_SQL_OVERHEAD_BYTES: usize = 4096;
 
 /// [`RAW_SQL_OVERHEAD_BYTES`] のドキュメント参照。1 文単位の予算算出に使う
@@ -362,23 +339,13 @@ fn raw_sql_len_budget(decoded_max: usize) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// バッチ累計側の予算算出（codex-review P1 指摘・PR #242 対応）。
+/// バッチ累計側の予算。各文が独立に持つ構文オーバーヘッド（[`RAW_SQL_OVERHEAD_BYTES`]）を
+/// 文数分含める（1 回分だと正当な多文バッチを解析前に誤って `54000` で拒否する）。
 ///
-/// `running_raw_total` はバッチ内の複数文の生 SQL テキスト長を合算した値であり、
-/// 各文にはそれぞれ独立した `INSERT INTO`・テーブル名・列リスト・
-/// `USING OPERATION_ID '<id>'` 等の構文オーバーヘッド（[`RAW_SQL_OVERHEAD_BYTES`]）
-/// が存在する。[`raw_sql_len_budget`] のように構文オーバーヘッドを 1 回しか
-/// 加算しないと、デコード後の `path + body` 合計が③以内・各本文が②以内という
-/// 後段契約を満たす正当な多文バッチでも、文数分のオーバーヘッドの分だけ解析前に
-/// 誤って `54000` へ拒否されうる。呼び出し元がバッチ内で許容する最大文数
-/// （`max_files_per_batch`。①の上限であり、本関数呼び出し時点では束縛ループの
-/// 前段で既に `sqls.len() <= max_files_per_batch` を検証済み）を渡し、
-/// オーバーヘッドをその文数分だけ含める。乗算・加算はいずれも `saturating_*`／
-/// `checked_*` を用い、オーバーフロー時は `usize::MAX`（＝実質無制限）へ倒す
-/// （拒否側ではなく緩める方向への飽和だが、`max_files_per_batch` はサーバー側
-/// 構成値であり untrusted な単一リクエスト入力からは到達しない。加えて
-/// `decoded_max` 自体の 2 倍加算により実運用上限では発生しない想定。
-/// [`raw_sql_len_budget`] と同じ設計方針）。
+/// - 前提: `max_files_per_batch` は呼び出し側が `sqls.len()` に対して検証済みの上限。
+/// - 戻り値: `2 * decoded_max + max_files_per_batch * overhead`。
+/// - オーバーフロー: `usize::MAX`（実質無制限）へ倒す。緩める向きだが、
+///   `max_files_per_batch` はサーバー側構成値で untrusted な単一リクエストからは届かない。
 fn batch_raw_sql_len_budget(decoded_max: usize, max_files_per_batch: usize) -> usize {
     let overhead = max_files_per_batch.saturating_mul(RAW_SQL_OVERHEAD_BYTES);
     decoded_max
@@ -387,27 +354,16 @@ fn batch_raw_sql_len_budget(decoded_max: usize, max_files_per_batch: usize) -> u
         .unwrap_or(usize::MAX)
 }
 
-/// 束縛（`sql::allowlist::validate_insert` の `lexer::tokenize`・
-/// `sql::parser::bind_insert_form` の `path`/`body` 文字列複製）より前に、1 文の
-/// 生 SQL テキスト長とバッチ内の累計テキスト長を判定する（解析前の粗い早期
-/// リジェクト。codex-review 指摘・PR #242 対応）。
+/// 束縛（`lexer::tokenize`・`bind_insert_form` の文字列複製）より前に、1 文の生 SQL
+/// テキスト長とバッチ累計を判定する粗い早期リジェクト。
 ///
-/// ②③（[`validate_batch_shape`]）はデコード後の `path`/`body` 長にしか作用せず、
-/// 束縛処理自体（構文木の構築・文字列複製）は入力サイズに比例した処理を
-/// 判定より前に必ず行ってしまう。本関数は束縛前に呼ぶことで、極端に巨大な単一
-/// SQL 文（③の実効上限からは通常あり得ない生テキスト長）に対する束縛処理
-/// そのものを回避する。デコード後の実際の長さに対する正確な判定は
-/// [`validate_batch_shape`]（束縛後、`incremental::index_file_batch` 呼び出し前の
-/// 最終防衛線）が引き続き担い、本関数の予算判定に代わるものではない
-/// （[`raw_sql_len_budget`] が示す通り本関数の予算は 2 倍 + 余裕を持たせた
-/// 保守的な上限であり、正確な上限判定ではない）。1 文単位の予算は
-/// [`BatchLimits::max_batch_total_bytes`] を基礎に算出する（`path` に個別上限が
-/// ないため。[`RAW_SQL_OVERHEAD_BYTES`] のドキュメント参照）。
-///
-/// `running_raw_total` は呼び出し元がこれまでの生テキスト長を `checked_add` で
-/// 累算した値。戻り値は今回の `sql_len` を加算した新しい累計（呼び出し元は次回
-/// 呼び出しへそのまま渡す）。本文・パス自体は受け取らず、長さ情報のみで判定する
-/// （複製・追加確保を行わない。`validate_batch_shape` と同じ設計）。
+/// - 役割: ②③（[`validate_batch_shape`]）はデコード後の長さにしか効かず、束縛自体が入力
+///   サイズに比例した処理を行うため、極端に巨大な単一文の束縛を回避する。正確な判定は
+///   束縛後の [`validate_batch_shape`] が最終防衛線として担う。
+/// - 予算: 1 文は [`BatchLimits::max_batch_total_bytes`] 基礎（`path` に個別上限がない）。
+///   2 倍 + 余裕の保守的な上限（[`raw_sql_len_budget`]）。
+/// - 引数・戻り値: `running_raw_total` は呼び出し元がこれまで累算した値。今回の `sql_len` を
+///   加算した新しい累計を返す。長さ情報のみで判定し、複製・追加確保を行わない。
 pub(crate) fn validate_raw_sql_len(
     index: usize,
     sql_len: usize,
@@ -426,9 +382,8 @@ pub(crate) fn validate_raw_sql_len(
     }
 
     // バッチ累計側の予算は文数分の構文オーバーヘッドを含める
-    // （batch_raw_sql_len_budget ドキュメント参照。codex-review P1 指摘・PR #242
-    // 対応）。`limits.max_files_per_batch` は呼び出し元 `execute_insert_sql_batch`
-    // が本関数呼び出しループの前段で `sqls.len()` に対してすでに検証済みの上限。
+    // （batch_raw_sql_len_budget ドキュメント参照）。`limits.max_files_per_batch` は
+    // 呼び出し元 `execute_insert_sql_batch` が `sqls.len()` に対して検証済みの上限。
     let batch_budget =
         batch_raw_sql_len_budget(limits.max_batch_total_bytes, limits.max_files_per_batch);
     let new_total =
@@ -723,17 +678,14 @@ mod tests {
 
     #[test]
     fn raw_sql_len_batch_budget_includes_per_statement_overhead() {
-        // codex P1 追加指摘の回帰テスト（PR #242）: バッチ累計予算に文数分の
-        // 構文オーバーヘッドを含めない旧実装なら、後段契約（②③）を満たす
-        // 正当な多文バッチでも framing 分だけ解析前に拒否されうる。
+        // バッチ累計予算が文数分の構文オーバーヘッドを含むことの確認。
         // limits() は max_files_per_batch=4・max_batch_total_bytes=30。
-        // 旧実装の batch_budget = 2*30 + 4096 = 4156（文数分のオーバーヘッドを
-        // 見込んでいないため、2 文分弱の長さしか積めない）。
+        // オーバーヘッドを 1 回分しか見込まない予算（2*30 + 4096 = 4156）だと
+        // 2 文分弱しか積めない。
         let l = limits();
         let old_wrong_batch_budget = raw_sql_len_budget(l.max_batch_total_bytes);
-        // 各文は per-file 予算内（十分小さい）だが、4 文合計では旧実装の
-        // batch_budget を超え、4 文分の framing を見込んだ新しい batch_budget
-        // でなければ受理できない生テキスト長を積む。
+        // 各文は per-file 予算内だが、4 文合計は 1 回分予算を超え、4 文分の予算でのみ
+        // 受理できる生テキスト長を積む。
         let per_statement_len = old_wrong_batch_budget / 2;
         let mut running = 0usize;
         for index in 0..l.max_files_per_batch {
@@ -751,11 +703,9 @@ mod tests {
 
     #[test]
     fn raw_sql_len_accepts_large_path_small_body_within_batch_total() {
-        // codex P1・Cursor Bugbot 対応の回帰テスト: path が本文上限よりはるかに
-        // 大きく body が小さい正当な入力（後段の正式契約では path に個別上限が
-        // なく、path.len() + body.len() <= max_batch_total_bytes であれば
-        // validate_batch_shape を通過する）が、max_file_body_bytes だけを基礎に
-        // した事前予算では誤って拒否されていたことの回帰テスト（PR #242 対応）。
+        // path が本文上限よりはるかに大きく body が小さい正当な入力
+        // （path.len() + body.len() <= max_batch_total_bytes なら validate_batch_shape を
+        // 通過する）が、max_file_body_bytes 基礎の予算では誤拒否される場合の確認。
         let l = BatchLimits {
             max_files_per_batch: 4,
             max_file_body_bytes: 100,
@@ -763,8 +713,8 @@ mod tests {
             max_batch_chunks: 5,
         };
         let old_wrong_budget = raw_sql_len_budget(l.max_file_body_bytes);
-        // path 分の余裕を含む生 SQL 長。旧実装（body 基礎の予算）なら拒否される
-        // 大きさだが、path + body は合計上限（③）を満たす正当な入力である。
+        // path 分の余裕を含む生 SQL 長。body 基礎の予算なら拒否される大きさだが、
+        // path + body は合計上限（③）を満たす正当な入力である。
         let sql_len = old_wrong_budget + 1;
         assert!(validate_raw_sql_len(0, sql_len, 0, &l).is_ok());
     }
