@@ -1,64 +1,28 @@
 //! 検索エンジンの選択・構築レイヤ（TASK-131・対象ビヘイビア: CORE-9）。
 //!
 //! `core.rs` の [`crate::core::EngineCore::open`] から呼ばれ、`Box<dyn SearchProvider>`
-//! （`kernel.rs::SearchProvider`、CORE-13）を構築して返す。CORE-9 が指す「総当たり実装を
-//! 差し替え可能なインターフェース越しに呼び出す」という差し替え点は、独立の trait 階層を
-//! 新設せず CORE-13 の provider 注入機構（`SearchProvider` trait・TASK-124 実装済み）へ
-//! 一本化する。将来の ANN 実装は本モジュールの [`SearchEngineKind`] に選択肢を追加し、
-//! 新しい `SearchProvider` 実装を返す分岐を [`build`] に加えるだけで、`core.rs` 側の
-//! コア API（`EngineCore`／`VectorCore`）を変更せずに追加できる。
+//! （`kernel.rs::SearchProvider`、CORE-13）を構築して返す。差し替え点は新しい trait 階層を
+//! 作らず CORE-13 の provider 注入へ一本化し、新しい ANN 実装は [`SearchEngineKind`] と
+//! [`build`] の分岐を足すだけで追加できる。選択はコード上の明示指定のみで、環境変数・設定
+//! ファイルによる実行時の経路上書きは設けない（CORE-12）。実行経路の判定は
+//! `dispatch.rs::select_execution_path` が担い、CPU 実装の provider は `CpuSimd` の場合だけ
+//! 実行される（`Gpu` は fail-closed に拒否）。
 //!
-//! エンジンの選択はコード上の明示指定（[`SearchEngineKind`] の値）のみで決まる。
-//! 環境変数・設定ファイルによる実行時の経路上書き機構は設けない（`kernel.rs` に明記の
-//! 方針を踏襲。CORE-12）。CPU-SIMD／GPU の実行経路自体を決める決定表は
-//! `dispatch.rs::select_execution_path`（TASK-155・CORE-11, 12）が担う。本モジュールが
-//! 構築する provider（[`SearchEngineKind`]）はいずれも CPU 実装のため、
-//! `core.rs::EngineCore::search` は provider を実行する前に `select_execution_path` を
-//! 呼び、`ExecutionPath::CpuSimd` の場合だけ本モジュールの provider を実行する
-//! （`ExecutionPath::Gpu` は fail-closed に拒否する。詳細は `core.rs::EngineCore::search`
-//! の実装、`dispatch.rs` モジュールドキュメント参照）。SIMD 幅ごとに異なる provider を
-//! 構築する配線（[`SearchEngineKind`] への variant 追加を伴う）は TASK-156・CORE-14 の
-//! 管轄。
+//! # ANN（HNSW）の opt-in 結線（ADR `docs/design/ann-index-adoption.md` B 案）
 //!
-//! # ANN（HNSW）の opt-in 結線（Issue #407・ADR `docs/design/ann-index-adoption.md` B 案）
+//! [`SearchEngineKind::Hnsw`] は `EngineCore::open_with_engine`／`from_storage_with_engine` を
+//! 明示的に呼んだ場合だけ選ばれ、[`default_kind`]／[`default_engine`]（既定は
+//! [`SearchEngineKind::ParallelBruteForce`]）には影響しない。`HnswSearchProvider` は索引を持たず
+//! 常に全件フォールバックし、世代整合キャッシュは provider の外側（`sql::hnsw_cache`）で
+//! SQL 表層のフィルタなし `Ranking::Distance` にだけ接続される。
 //!
-//! [`SearchEngineKind::Hnsw`] は #404〜#406 で実装した `hnsw.rs::HnswIndex` を選ぶ
-//! variant で、`core.rs::EngineCore::open_with_engine`／`from_storage_with_engine`
-//! （本 Issue で追加）を明示的に呼んだ場合のみ選択される opt-in 経路であり、
-//! [`default_kind`]／[`default_engine`]（既定は不変。[`SearchEngineKind::ParallelBruteForce`]）
-//! には影響しない。テーブル単位カタログ属性・wire-server CLI からの露出は対象外
-//! （ADR「判断確定後のスコープ外」節、および本 Issue のスコープ外事項）。
+//! ## 不正な `HnswParams` を型で到達不能にする
 //!
-//! [`hnsw::provider::HnswSearchProvider`](crate::hnsw::provider::HnswSearchProvider)
-//! 自体（`SearchProvider::search` の実装）は本 Issue 時点のまま索引を構築・保持
-//! せず、常に `ParallelSearchProvider` へ全件フォールバックする。索引済み集合と
-//! `SearchInput` の差分を判定する世代整合キャッシュは、provider の外側
-//! （`sql::hnsw_cache::HnswIndexCache`）として Issue #408 で SQL 表層の
-//! フィルタなし `Ranking::Distance` クエリに限り接続済み（詳細は
-//! `hnsw/provider.rs` モジュールドキュメント・`docs/design/
-//! hnsw-generation-cache.md` 参照。Rust API・フィルタ付き・hybrid クエリは
-//! 引き続き本 provider の全件フォールバックのみ）。
-//!
-//! ## 不正な `HnswParams` を型で到達不能にする（codex-review P1 指摘・Issue #407・PR #433 追記）
-//!
-//! [`SearchEngineKind::Hnsw`] は `HnswParams` ではなく
-//! [`crate::hnsw::ValidatedHnswParams`] を保持する。`ValidatedHnswParams` は
-//! フィールドが private で、[`crate::hnsw::HnswParams::validate`] を必ず経由する
-//! [`crate::hnsw::ValidatedHnswParams::new`] 以外の経路では構築できない。そのため
-//! 不正な `HnswParams` を保持した `SearchEngineKind::Hnsw`・
-//! [`crate::hnsw::provider::HnswSearchProvider`]・`EngineCore` はそもそも型として
-//! 存在しえず、[`build`] は常に成功する infallible な関数になる。
-//!
-//! untrusted な `HnswParams`（設定値・外部入力）から `SearchEngineKind::Hnsw` を
-//! 得たい呼び出し元は、検証が必要になる唯一の入口である [`hnsw_kind`] を使う。
-//! [`hnsw_kind`] が返す [`SearchEngineError`] が「構築できなかった」ことを表現する
-//! 唯一のエラー型であり、検証を通過した後の [`build`]・
-//! `core.rs::EngineCore::open_with_engine`／`from_storage_with_engine` は
-//! （`Storage::open` 等 Hnsw 検証と無関係な失敗要因を除き）到達不能な `Err` を
-//! 抱えない。以前検討した「黙って既定エンジンへ縮退する」「`KernelError::
-//! WorkerPanicked` を設定エラー用に転用する」はいずれも fail-open・エラー分類の
-//! 偽装にあたるため採らない（判断の経緯は `docs/design/hnsw-search-engine-wiring.md`
-//! 参照。本コメントには経緯を再掲しない）。
+//! [`SearchEngineKind::Hnsw`] は検証済みの [`crate::hnsw::ValidatedHnswParams`]（構築は
+//! `HnswParams::validate` を通る `new` のみ）を保持するため、不正値を持つ `Hnsw`・provider・
+//! `EngineCore` は型として存在せず [`build`] は infallible。untrusted な `HnswParams` からの
+//! 入口は [`hnsw_kind`] のみで、その [`SearchEngineError`] だけが構築失敗を表す。既定エンジンへ
+//! の黙った縮退や `KernelError::WorkerPanicked` の転用は fail-open・分類の偽装のため採らない。
 
 use crate::hnsw::provider::HnswSearchProvider;
 use crate::hnsw::{HnswParams, ValidatedHnswParams};
@@ -90,16 +54,12 @@ pub enum SearchEngineKind {
 /// 未検証 `HnswParams` から `SearchEngineKind`／`SearchProvider` を構築しようとして
 /// 失敗した理由。
 ///
-/// TASK-152・ERR-2 の分類リストへの新規登録・`wire_code()` の公開は行わない
-/// （codex-review P1 指摘・Issue #407 追記）: 本 variant を SQLSTATE 風コードで
-/// 表すなら `22023` が字面上は近いが、その値は既存分類
-/// `error_format::ErrorClass::OperationIdContentMismatch`（TASK-101・RECOVER-10）が
-/// 既に占有しており、流用すると ERR-2 の「分類 ⇔ `wire_code` 一意対応」契約
-/// （`error_format.rs::wire_codes_are_pairwise_distinct`）が保証する一意性の外側で
-/// コードが衝突する。本 Issue は wire／SQL 表層への露出を持たない
-/// （モジュールドキュメント「ANN（HNSW）の opt-in 結線」節）ため、正式な
-/// `ErrorClass` 登録・`wire_code()` の追加は spec 側のビヘイビア ID 確定後の
-/// 別タスクへ申し送る（`docs/design/hnsw-search-engine-wiring.md` 参照）。
+/// TASK-152・ERR-2 の分類リストへの登録・`wire_code()` の公開は行わない。字面上近い
+/// `22023` は既存分類 `error_format::ErrorClass::OperationIdContentMismatch`
+/// （TASK-101・RECOVER-10）が占有しており、流用すると ERR-2 の「分類 ⇔ `wire_code`
+/// 一意対応」契約（`error_format.rs::wire_codes_are_pairwise_distinct`）が崩れる。
+/// wire／SQL 表層への露出は無く、正式登録は spec 側のビヘイビア ID 確定後の別タスク
+/// （`docs/design/hnsw-search-engine-wiring.md` 参照）。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchEngineError {
@@ -119,9 +79,8 @@ impl fmt::Display for SearchEngineError {
 
 impl std::error::Error for SearchEngineError {
     /// 内包する [`crate::hnsw::HnswError`] をエラーチェーンへ接続する
-    /// （codex-review 指摘・PR #433 追記。`core.rs::OpenWithEngineError::source` と
-    /// 同じ方針。空の `impl Error` のままだと `HnswError` の詳細情報が
-    /// `std::error::Error::source()` チェーン越しには辿れず失われるため）。
+    /// （`core.rs::OpenWithEngineError::source` と同じ方針。接続しないと詳細が
+    /// `source()` チェーン越しに辿れず失われる）。
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             SearchEngineError::InvalidHnswParams(e) => Some(e),
@@ -163,8 +122,7 @@ impl fmt::Display for SearchEngineKind {
     }
 }
 
-/// 未検証の `HnswParams` から検証済み `SearchEngineKind::Hnsw` を構築する唯一の入口
-/// （codex-review P1 指摘・Issue #407・PR #433 追記）。
+/// 未検証の `HnswParams` から検証済み `SearchEngineKind::Hnsw` を構築する唯一の入口。
 ///
 /// `params` が [`HnswParams::validate`] を拒否する値の場合は [`SearchEngineError`] を
 /// 返し、通過した場合のみ [`SearchEngineKind::Hnsw`] を返す。untrusted な
@@ -199,8 +157,7 @@ pub fn build(kind: SearchEngineKind) -> Box<dyn SearchProvider> {
 }
 
 /// HNSW opt-in（[`SearchEngineKind::Hnsw`]）時に HNSW 経路を使うテーブルの
-/// 範囲（Issue #1065・オーナー判断 2026-09-28。`docs/design/
-/// index-declaration-effects.md`「HNSW（テーブル単位）」）。
+/// 範囲（`docs/design/index-declaration-effects.md`「HNSW（テーブル単位）」）。
 ///
 /// `crate::core::EngineCore::with_hnsw_scope` で設定し、`wire-server` の起動時
 /// CLI フラグ `--hnsw-scope`（プロセス全体・1 回限り）から到達する。HNSW
@@ -264,9 +221,8 @@ mod tests {
         assert!(hnsw_kind(HnswParams::default()).is_ok());
     }
 
-    // `hnsw_kind` が唯一の検証入口であることの回帰（codex-review P1 指摘・Issue #407・
-    // PR #433 追記）。不正な `HnswParams` は `SearchEngineKind::Hnsw` へすら
-    // 到達できず、`hnsw_kind` の時点で拒否される。
+    // `hnsw_kind` が唯一の検証入口であることの回帰。不正な `HnswParams` は
+    // `SearchEngineKind::Hnsw` へ到達できず、`hnsw_kind` の時点で拒否される。
     #[test]
     fn hnsw_kind_rejects_invalid_params() {
         let invalid = HnswParams {
@@ -286,10 +242,8 @@ mod tests {
         let _provider: Box<dyn SearchProvider> = build(kind);
     }
 
-    // `SearchEngineError::source()` が内包 `HnswError` を返すことの固定
-    // （Cursor Bugbot Low 指摘・PR #433 追記。空の `impl Error` により `source()` が
-    // 常に `None` を返し、`OpenWithEngineError::source()`（`core.rs`）から
-    // `InvalidHnswParams` 経由で `HnswError` の詳細まで辿れなかった不備の回帰防止）。
+    // `SearchEngineError::source()` が内包 `HnswError` を返すことの固定。`None` だと
+    // `OpenWithEngineError::source()`（`core.rs`）から `HnswError` の詳細まで辿れない。
     #[test]
     fn search_engine_error_source_returns_hnsw_error() {
         use std::error::Error as _;
