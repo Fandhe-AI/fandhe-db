@@ -1,92 +1,32 @@
-//! ウィンドウ関数（`ROW_NUMBER`/`RANK`/`DENSE_RANK` と `OVER` 付き集計。SQL-30・
-//! TASK-214、Issue #930）の実行本体。広域取得（[`crate::sql::scan`]）の投影に
-//! `<func>(...) OVER (PARTITION BY ... ORDER BY ...)` を加えたもので、
-//! `sql::scan::execute_scan_with_budget` から `bound.windows()` が空でない場合に
-//! dispatch される（`sql::scan` モジュール本体への変更を dispatch 1 行に留める
-//! ことで、他 PR との衝突を最小化する設計判断）。
+//! ウィンドウ関数（`ROW_NUMBER`/`RANK`/`DENSE_RANK` と `OVER` 付き集計。SQL-30・TASK-214）の
+//! 実行本体。`sql::scan::execute_scan_with_budget` が `bound.windows()` 非空の
+//! [`crate::sql::parser::BoundScan`] を dispatch し、次の 2 段階で実行する。
 //!
-//! 責務境界: [`crate::sql::parser::bind_scan_with_dummy_flags`] が返す
-//! [`crate::sql::parser::BoundScan`]（`windows` が非空）を受け取り、2 段階で
-//! 実行する。
+//! 1. **materialize 段**（[`materialize_rows`]）: 対象テーブルを 1 回、`LIMIT` による早期終了
+//!    なし（結果行数上限 `result_cap` の超過確定時のみ `54000` で中断）で走査し、可視かつ
+//!    `WHERE` を満たす行**全体**のウィンドウ項目ごとのキー・集計引数の値を集める。RLS 適用順序
+//!    （ヘッダのみで可視性判定 → TABLE-12 のキー/ヘッダ tenant 整合検査 → 必要範囲のみのデコード →
+//!    SCALAR 段〔`WHERE`〕→ 可視性の再適用）は `sql::scan`／`sql::aggregate` の走査ループと同一
+//!    （`.claude/rules/security.md`「テナント境界（P0）」）。不可視行・`WHERE` 不一致行は母集合に
+//!    一切現れない（RLS-7・RLS-8）。
+//! 2. **投影段**（[`build_result`]）: ウィンドウ以外の投影・`LIMIT`／`OFFSET` は、`windows` 空の
+//!    [`BoundScan`] 複製を同じ `read_txn` で [`crate::sql::scan::execute_scan`] へ渡して既存の
+//!    実行器を再利用する（第 2 の実行器を作らない。物理走査順は materialize 段と一致する）。
+//!    ウィンドウ列は [`crate::sql::allowlist::WindowSelectItem::position`] に基づき元の SELECT
+//!    リスト位置へ差し込む。
 //!
-//! 1. **materialize 段**（[`materialize_rows`]）: 対象テーブルを 1 回、`LIMIT` に
-//!    よる早期終了なし（結果行数上限 `result_cap` の超過確定時のみ `54000` で中断。
-//!    Issue #1797）で走査し、可視かつ `WHERE` を満たす行**全体**について
-//!    ウィンドウ項目ごとの `PARTITION BY`／`ORDER BY` キー・集計引数の値を集める。
-//!    RLS 適用順序（ヘッダのみで可視性判定 → TABLE-12 のキー/ヘッダ tenant 整合
-//!    検査 → 必要範囲のみのデコード → SCALAR 段〔`WHERE`〕→ 可視性の再適用）は
-//!    `sql::scan`／`sql::aggregate` の走査ループと同一の規約を踏襲する
-//!    （`.claude/rules/security.md`「テナント境界（P0）」）。不可視行・`WHERE`
-//!    不一致行はウィンドウ計算の母集合に一切現れない（RLS-7・RLS-8 のウィンドウ
-//!    版）。
-//! 2. **投影段**（[`build_result`]）: ウィンドウ以外の投影・`LIMIT`／`OFFSET` の
-//!    適用は、同じ `WHERE`・`limit`・`offset` を持つ `windows` 空の [`BoundScan`]
-//!    複製を [`crate::sql::scan::execute_scan`] へそのまま渡すことで、既存の
-//!    実行器（RLS 適用順序・早期終了・結果バイト予算どれも同一）をそのまま再利用
-//!    する（第 2 の実行器を作らない）。同じ `read_txn`（同一スナップショット）で
-//!    呼ぶため、物理走査順は materialize 段と一致する。ウィンドウ列は
-//!    [`crate::sql::allowlist::WindowSelectItem::position`] に基づいて元の
-//!    SELECT リスト位置へ差し込む。
+//! 集計の数値計算は [`crate::sql::aggregate::Accumulator`] を再利用する（引数は裸の列・`*`・式。
+//! 観測は [`observe_window_row`]・[`eval_window_expr_input`]。`FILTER (WHERE ...)` の偽・NULL の行は
+//! その項目の累積器の入力からだけ除く〔[`observe_window_row_at`]〕）。文全体のスカラー `ORDER BY` は
+//! [`compute_output_order`] が base scan と同一の比較器で出力順を決め、投影段が順列で対応付ける。
+//! `LAG`／`LEAD`・`first_value` 系・`ROWS`／`RANGE`／`GROUPS` フレームの評価規則は
+//! [`evaluate_offset_partition`]・[`evaluate_value_frame_partition`]・[`resolve_frames`] 等の doc を参照
+//! （順位関数と `LAG`／`LEAD` はフレームを無視する。PostgreSQL と同じ）。
 //!
-//! 集計の数値計算（`SUM`/`AVG`/`MIN`/`MAX` の NULL 契約・桁あふれ検査・NUMERIC の
-//! scale 保持）は [`crate::sql::aggregate::Accumulator`] を再利用し、集計 SELECT
-//! （`sql::aggregate`）と同一の規約を共有する（第 2 の集計実装を作らない）。
-//! ウィンドウ項目の集計引数は裸の列参照・`*`・式（Issue #1895）を受理する。列参照は
-//! `Accumulator::observe` が要求する借用形（`scanned: &[Option<row_codec::ScalarRef>]`・
-//! `vector: &RowVector`）へ、materialize 段で owned 化した値を観測のたびにその場で最小限の
-//! 借用形へ組み立て直して渡す（[`observe_window_row`]）。式（`ScalarExpr`／`TypedExpr`）は
-//! materialize 段で FILTER 通過後の行についてだけ評価して owned 化し
-//! （[`eval_window_expr_input`]）、観測では `Accumulator::observe_value` へ評価済みの値を渡す。
-//!
-//! 文全体のスカラー `ORDER BY`（Issue #1189）は、materialize 段で並べ替えキーを
-//! 集め、[`compute_output_order`] が base scan と同一の比較器で出力順（順列）を
-//! 決め、投影段がその順列で base scan の出力行とウィンドウ値を対応付ける。
-//!
-//! `LAG`／`LEAD`（SQL-64 (1)・Issue #1881）は、materialize 段が行ごとに「参照先になったとき
-//! 返す値」「現在行で評価したオフセット」「現在行で評価した既定値」（[`OffsetRowValues`]）を
-//! 集め、評価段（[`evaluate_offset_partition`]）がパーティション内の並び（`ORDER BY`→`id`→
-//! `seq`）の上でオフセット先の行を引く。peer・フレームには依存しない。PostgreSQL の
-//! 評価規則（オフセットは全行で評価・値は参照先の行で評価・既定値はパーティション外のときだけ
-//! 現在行で評価）に合わせるため、値と既定値の評価エラー（`22xxx`）は保持して使用時に返す。
-//! 母集合は他のウィンドウ関数と同じ（RLS・`WHERE` を通った行のみ）で、不可視行は参照先に
-//! ならない。
-//!
-//! `ROWS` フレーム（SQL-64 (2)・Issue #1889）は、実行開始時（行を引く前）に
-//! [`resolve_frames`] がオフセット式を評価して解決済みフレーム（[`ResolvedRowsFrame`]）にし、
-//! 集計だけが [`evaluate_rows_frame_partition`] で行ごとのフレーム（`EXCLUDE` 込み）を評価する。
-//! 順位関数と `LAG`／`LEAD` はフレームを無視する（PostgreSQL と同じ）が、`LAG`／`LEAD` は
-//! オフセットの NULL／負を検査する。位置範囲の計算（[`rows_frame_bounds`]）はモード非依存の
-//! 形で、first_value 等（#1883）や RANGE／GROUPS（#1890／#1891）が再利用する。
-//!
-//! `RANGE` フレーム（SQL-64 (2)・Issue #1890）は、同じく [`resolve_frames`] が型付きのオフセット
-//! （[`RangeOffset`]。束縛段が `ORDER BY` キー型との照合と強制変換を済ませている）を解決し、
-//! 集計だけが [`evaluate_range_frame_partition`] で評価する。境界位置は [`range_frame_bounds`] が
-//! peer グループと、非 NULL 区間上の二分探索（PostgreSQL の `in_range` 判定の移植）で求める。
-//! 負・NaN のオフセット（`22013`）は PostgreSQL と同じく非 NULL キーの行で境界を求める時点まで遅延する。
-//!
-//! `GROUPS` フレーム（SQL-64 (2)・Issue #1891）は `ROWS` と同じく [`resolve_frames`] がオフセットを
-//! 解決・検査（検査時点も `ROWS` と同じ）し、集計だけが [`evaluate_groups_frame_partition`] で評価する。
-//! オフセットは peer グループ数で、境界は [`groups_frame_bounds`] が前進のみの 2 本のカーソル
-//! （[`GroupCursor`]）で求める。グループ境界の配列は確保しないため状態予算は変わらない。
-//!
-//! `first_value`／`last_value`／`nth_value`（SQL-64 (3)・Issue #1883）は、`LAG`／`LEAD` と同じ
-//! 引数経路（[`OffsetRowValues`]。`nth_value` の `n` はオフセット欄）で参照先の値を集め、評価段
-//! （[`evaluate_value_frame_partition`]）が行ごとのフレーム（既定は `RANGE BETWEEN UNBOUNDED
-//! PRECEDING AND CURRENT ROW`。明示の `ROWS`／`RANGE`／`GROUPS`・`EXCLUDE` も評価する）から
-//! `EXCLUDE` 対象を除いた先頭・末尾・n 番目の行を [`pick_in_frame`] で O(1) に引く。境界の計算は
-//! 集計と同じ [`rows_frame_bounds`]／[`groups_frame_bounds`]／[`range_frame_bounds`] を再利用する。
-//!
-//! 対象外（`42601`／`54000`／`0A000` で fail-closed に拒否。allowlist・parser 側で既に拒否
-//! 済みの形も含む）:
-//! 名前付きウィンドウ・関数内 `DISTINCT`・
-//! ベクトル順位付け（`ORDER BY embedding <=> ...`）／`USING PLAN` との併用・
-//! ウィンドウ別名による文全体の `ORDER BY`。なおトップレベルの `GROUP BY`／集計 SELECT との
-//! 併用は本モジュールの対象外で、`sql::allowlist::grouped_window` が評価後射影形の
-//! `BufferedView` として扱う（Issue #1898）。
-//!
-//! 集計の `FILTER (WHERE ...)`（Issue #1894）は行ごと項目ごとの判定結果（`filter_pass`）を
-//! materialize 段で持ち、偽・NULL の行をその項目の累積器の入力からだけ除く
-//! （[`observe_window_row_at`]）。パーティション・peer・フレーム位置・出力行には影響しない。
+//! 対象外（`42601`／`54000`／`0A000` で fail-closed に拒否）: 名前付きウィンドウ・関数内 `DISTINCT`・
+//! ベクトル順位付け／`USING PLAN` との併用・ウィンドウ別名による文全体の `ORDER BY`。トップレベルの
+//! `GROUP BY`／集計 SELECT との併用は `sql::allowlist::grouped_window` が評価後射影形の
+//! `BufferedView` として扱う。
 
 use crate::catalog::{self, ColumnType, TableSchema};
 use crate::declarative_filter;
@@ -182,7 +122,7 @@ fn try_accumulate_window_result_budget(
 /// 新規パーティション追加前に [`MAX_WINDOW_PARTITIONS`] 上限を検査する
 /// （受入基準 2）。`cap` を引数化しているのは、実データを大量投入せずに
 /// 上限判定ロジックそのものを単体テストできるようにするため（本体は常に
-/// [`MAX_WINDOW_PARTITIONS`] を渡す。PR #930 最終レビュー指摘 2）。
+/// [`MAX_WINDOW_PARTITIONS`] を渡す）。
 fn check_new_partition_capacity(
     existing_partition_count: usize,
     cap: usize,
@@ -952,7 +892,7 @@ pub(crate) fn execute_window_scan(
 /// [`execute_window_scan`] の本体。`state_cap` を引数化しているのは、
 /// 評価段（[`evaluate_window_item`]）の確保も materialize 段と同じ予算で有界に
 /// なっていることを、実データを大量投入せず小さい cap で単体テストできるように
-/// するため（PR #930 レビュー指摘 3）。
+/// するため。
 fn execute_window_scan_with_caps(
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
@@ -971,10 +911,10 @@ fn execute_window_scan_with_caps(
 
     // ウィンドウ項目ごとに独立してパーティション分割・安定ソート・peer 評価を行い、
     // `materialized` と同じ添字（走査順）で引ける `Vec<Cell>` を作る（他テナントの
-    // 可視 Public 行と衝突しうる `id` をキーにしない。security.md P0「テナント境界」
-    // レビュー指摘対応。§モジュールドキュメント参照）。評価段の確保
+    // 可視 Public 行と衝突しうる `id` をキーにしない。security.md P0「テナント境界」。
+    // §モジュールドキュメント参照）。評価段の確保
     // （`partitions`・結果ベクタ）も materialize 段と同じ `state_bytes`／`state_cap`
-    // へ計上を続ける（レビュー指摘 3）。
+    // へ計上を続ける。
     let mut window_values: Vec<Vec<Cell>> = Vec::with_capacity(bound.windows().len());
     for (item_index, item) in bound.windows().iter().enumerate() {
         window_values.push(evaluate_window_item(
@@ -1058,15 +998,13 @@ fn compute_output_order(
     Ok(Some(order))
 }
 
-/// 対象テーブルを 1 回、`LIMIT` による早期終了なし（`result_cap` 超過確定時のみ `54000` で中断。
-/// Issue #1797）で走査し、可視かつ `WHERE` を
-/// 満たす行**全体**について [`MaterializedRow`] を集める（§モジュールドキュメント
-/// 「materialize 段」参照）。`state_cap` は [`MAX_WINDOW_STATE_BYTES`] 相当の上限
-/// （本体は常にその定数を渡す。単体テストが小さい cap を注入できるよう引数化した。
-/// PR #930 レビュー指摘対応）。戻り値の `usize` は最終累計バイト数で、評価段
-/// （[`evaluate_window_item`]）が同じ予算を続けて計上できるよう呼び出し元へ返す
-/// （materialize 段だけでなく評価段の確保も同一の [`MAX_WINDOW_STATE_BYTES`]
-/// 予算で有界にする。レビュー指摘 3）。
+/// `LIMIT` による早期終了なし（`result_cap` 超過確定時のみ `54000` で中断）で
+/// 対象テーブルを 1 回走査し、可視かつ `WHERE` を満たす行**全体**について
+/// [`MaterializedRow`] を集める（§モジュールドキュメント「materialize 段」参照）。
+/// `state_cap` は [`MAX_WINDOW_STATE_BYTES`] 相当の上限（本体は常にその定数を渡す。
+/// 単体テストが小さい cap を注入できるよう引数化した）。戻り値の `usize` は最終累計
+/// バイト数で、評価段（[`evaluate_window_item`]）が同じ予算を続けて計上できるよう
+/// 呼び出し元へ返す（評価段の確保も同一の [`MAX_WINDOW_STATE_BYTES`] 予算で有界にする）。
 fn materialize_rows(
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
@@ -2165,7 +2103,7 @@ fn window_input_value_bytes(value: &WindowInputValue) -> usize {
 /// 評価段（[`evaluate_partition`]）が peer グループごとに複製する [`Cell`] 1 つの
 /// 概算メモリコスト（[`MAX_WINDOW_STATE_BYTES`] 予算計上用。上記 2 関数と同方針）。
 /// `MIN`/`MAX(<TEXT 列>)` は `Cell::Text` を保持しうるため文字列長も計上する
-/// （`resolve_aggregate_input` が TEXT を `MIN`/`MAX` に受理する。レビュー指摘）。
+/// （`resolve_aggregate_input` が TEXT を `MIN`/`MAX` に受理する）。
 fn window_cell_state_bytes(cell: &Cell) -> usize {
     let base = std::mem::size_of::<Cell>();
     match cell {
@@ -2290,10 +2228,10 @@ fn cmp_window_key_value(a: &WindowKeyValue, b: &WindowKeyValue) -> std::cmp::Ord
 /// ウィンドウ項目 1 つ（`bound.windows()[item_index]`）を評価し、`materialized` と
 /// 同じ添字（走査順）で引ける `Vec<Cell>` を返す（SQL-30・TASK-214）。他テナントの
 /// 可視 Public 行と衝突しうる `id` をキーにした写像にしないのは、`materialize_rows`
-/// の物理走査順で行を一意に区別するため（レビュー指摘対応。`build_result` 側の
-/// コメント参照）。`state_bytes`／`state_cap` は materialize 段から引き継いだ
+/// の物理走査順で行を一意に区別するため（`build_result` 側のコメント参照）。
+/// `state_bytes`／`state_cap` は materialize 段から引き継いだ
 /// [`MAX_WINDOW_STATE_BYTES`] 予算で、本関数が新たに確保する `partitions` マップ・
-/// 結果ベクタもここへ計上する（レビュー指摘 3）。
+/// 結果ベクタもここへ計上する。
 fn evaluate_window_item(
     item: &BoundWindowItem,
     item_index: usize,
@@ -2307,7 +2245,7 @@ fn evaluate_window_item(
         let bytes = partition_key_bytes(&row.partition_keys[item_index]);
         // `partitions` の `Vec<u8>` キー・`Vec<usize>` 値本体（行ごとに 1
         // `usize` を追加）の確保も他の materialize 段の確保と同じ予算で
-        // 有界にする（レビュー指摘 3。キー本体は同一パーティションの 2 行目
+        // 有界にする（キー本体は同一パーティションの 2 行目
         // 以降は再利用されるが、安全側に倒して行ごとに計上する）。
         *state_bytes = try_accumulate_state_budget(
             *state_bytes,
@@ -2317,7 +2255,7 @@ fn evaluate_window_item(
         partitions.entry(bytes).or_default().push(row_idx);
     }
 
-    // 結果ベクタ本体の確保も同じ予算へ計上する（レビュー指摘 3）。
+    // 結果ベクタ本体の確保も同じ予算へ計上する。
     *state_bytes = try_accumulate_state_budget(
         *state_bytes,
         materialized
@@ -2755,9 +2693,7 @@ fn evaluate_partition(
 
         // 集計関数（`Count`/`Sum`/`Avg`/`Min`/`Max`）の値は peer グループ内の
         // 全行で同一（`acc` は peer グループ単位でしか変化しない累積器のため）。
-        // 以前は行ごとに `acc.clone().finish()` を呼んでいたが、peer グループに
-        // つき 1 回だけ計算し `Cell::clone()` で配るよう変更（挙動不変・
-        // レビュー指摘対応。PR #930 最終レビュー指摘 3）。順位関数
+        // peer グループにつき 1 回だけ `finish` を計算し `Cell::clone()` で配る。順位関数
         // （`RowNumber`/`Rank`/`DenseRank`）は行ごとに値が変わるため対象外。
         let aggregate_cell: Option<Cell> = match item.func {
             WindowFunc::RowNumber
@@ -2815,8 +2751,8 @@ fn evaluate_partition(
             };
             // `MIN`/`MAX(<TEXT 列>)` は複製した `String` を保持しうるため
             // （`resolve_aggregate_input` は TEXT を MIN/MAX に受理する）、行ごとの
-            // 複製値も materialize 段と同じ状態予算へ計上する（レビュー指摘:
-            // 評価段の確保が `MAX_WINDOW_STATE_BYTES` から漏れていた）。
+            // 複製値も materialize 段と同じ状態予算へ計上する（評価段の確保も
+            // `MAX_WINDOW_STATE_BYTES` で有界にするため）。
             *state_bytes = try_accumulate_state_budget(
                 *state_bytes,
                 window_cell_state_bytes(&cell),
@@ -3909,10 +3845,9 @@ fn resolve_output_index(order: Option<&[usize]>, pos: usize) -> Option<usize> {
 /// 数える」点で同一の意味論。`sql::scan` の該当コメント参照）。この不変条件を前提に
 /// `bound.offset()` から始まる添字で `base_result` の n 番目の出力行を
 /// `materialized[offset + n]` と対応付ける。他テナントの可視 `Public` 行と
-/// 衝突しうる `id` を対応付けキーに使わない（P1 レビュー指摘対応。以前は
-/// `id -> Cell` の `HashMap` で対応付けており、異なるテナントの可視行が同じ
-/// `id` を持つと後勝ちで値が上書きされ、順位・集計値が誤った行に付く欠陥が
-/// あった）。`id` の一致は defense-in-depth として引き続き検証する。
+/// 衝突しうる `id` を対応付けキーに使わない（`id -> Cell` の `HashMap` では、異なる
+/// テナントの可視行が同じ `id` を持つと後勝ちで値が上書きされ、順位・集計値が誤った行に
+/// 付く）。`id` の一致は defense-in-depth として検証する。
 fn build_result(
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
@@ -3930,14 +3865,13 @@ fn build_result(
     let limit = bound.limit();
     let output_end = materialized.len().min(offset.saturating_add(limit));
 
-    // レビュー指摘対応: `execute_scan_with_budget`（`base_result`）の
-    // `max_result_bytes` はウィンドウ以外の投影列のみを計上し、後から差し込む
-    // ウィンドウ列の `Cell` 構造体・可変長データ（`MIN`/`MAX(<TEXT 列>)` の
-    // `Cell::Text`）を計上しないため、その分だけ結果サイズ上限を超えられて
-    // しまっていた。出力候補行数（`offset..output_end`）に対して発生しうる
-    // ウィンドウ列のバイト数を先に見積り、同じ `max_result_bytes` 予算から
-    // 差し引いた残りを `base_result` へ渡すことで、投影列とウィンドウ列を
-    // 合わせた合計が常に `max_result_bytes` 以内になるようにする。
+    // `execute_scan_with_budget`（`base_result`）の `max_result_bytes` はウィンドウ以外の
+    // 投影列のみを計上し、後から差し込むウィンドウ列の `Cell` 構造体・可変長データ
+    // （`MIN`/`MAX(<TEXT 列>)` の `Cell::Text`）を計上しないため、そのままでは結果サイズ
+    // 上限を超えうる。出力候補行数（`offset..output_end`）に対して発生しうるウィンドウ列の
+    // バイト数を先に見積り、同じ `max_result_bytes` 予算から差し引いた残りを `base_result` へ
+    // 渡すことで、投影列とウィンドウ列を合わせた合計が常に `max_result_bytes` 以内になる
+    // ようにする。
     let mut window_bytes: usize = 0;
     if offset < output_end {
         let row_count = output_end - offset;
@@ -4045,7 +3979,7 @@ fn build_result(
         // と `execute_scan_with_budget` は独立実装であるため、将来のドリフトで
         // 行集合が食い違った場合に静かに誤った行へウィンドウ値を付けてしまわない
         // よう `id` の一致も確認する（他テナントの可視 `Public` 行と衝突しうる
-        // `id` 自体を対応付けキーにはしない。P1 レビュー指摘対応）。
+        // `id` 自体を対応付けキーにはしない）。
         // 採番方式の表（TABLE-23）は基底走査の `id` が `0` にマスク済みで生 rowid と比較できない
         // ため、この `id` 突合は従来方式の表に限る（`base_row.id` はマスク後、`mat_row.id` は生値）。
         if !schema.is_allocated() && mat_row.id != base_row.id {
@@ -4095,7 +4029,7 @@ mod limit_tests {
     //! [`MAX_WINDOW_PARTITIONS`]／[`MAX_WINDOW_ROWS`]／[`MAX_WINDOW_FRAME_ROWS`]／
     //! [`MAX_WINDOW_STATE_BYTES`] の実行時超過が `54000`
     //! （[`SqlSurfaceError::payload_too_large`]）で fail-closed に拒否されることの
-    //! 単体テスト（PR #930 最終レビュー指摘 2）。`MAX_WINDOW_ROWS`／
+    //! 単体テスト。`MAX_WINDOW_ROWS`／
     //! `MAX_WINDOW_FRAME_ROWS` は実装既定値が 100 万行と大きく、実データでの
     //! 結合テストは重すぎるため、判定ロジックを切り出した
     //! [`check_new_partition_capacity`]／[`check_partition_row_count`]／
@@ -4155,8 +4089,7 @@ mod limit_tests {
 }
 #[cfg(test)]
 mod budget_regression_tests {
-    //! `execute_window_scan`（`pub(crate)`）を低レベル API で直接呼ぶ回帰テスト
-    //! （PR #930 2 回目レビュー指摘 2・3）。`sql::scan::
+    //! `execute_window_scan`（`pub(crate)`）を低レベル API で直接呼ぶ回帰テスト。`sql::scan::
     //! execute_scan_with_budget_honors_caller_supplied_cap`／`sql::aggregate::
     //! execute_aggregate_with_cache_honors_caller_supplied_result_byte_budget_
     //! for_text_min_max` と同じ検証形（既定に近い予算では成功・呼び出し元が
@@ -4356,11 +4289,11 @@ mod budget_regression_tests {
         }
     }
 
-    /// レビュー指摘 2 の回帰: `execute_window_scan` の `max_result_bytes` は
-    /// 従来ウィンドウ以外の投影列（本テストでは疑似列 `id` のみ）しか計上せず、
-    /// 後から差し込む `MIN(<TEXT 列>)` の `Cell::Text` を無視していた。十分に
-    /// 長い `body` 値では、「`id` 単体なら収まるが `MIN(body)` を足すと収まらない」
-    /// 予算で `54000` になることを固定する（`AggregateFunc` を経由しない点以外は
+    /// 回帰: `execute_window_scan` の `max_result_bytes` は、ウィンドウ以外の投影列
+    /// （本テストでは疑似列 `id` のみ）だけでなく後から差し込む `MIN(<TEXT 列>)` の
+    /// `Cell::Text` も計上する。十分に長い `body` 値で、「`id` 単体なら収まるが
+    /// `MIN(body)` を足すと収まらない」予算では `54000` になることを固定する
+    /// （`AggregateFunc` を経由しない点以外は
     /// `execute_aggregate_with_cache_honors_caller_supplied_result_byte_budget_
     /// for_text_min_max` と同じ検証形）。
     #[test]
@@ -4389,11 +4322,11 @@ mod budget_regression_tests {
         assert_eq!(err.wire_code(), "54000");
     }
 
-    /// レビュー指摘 3 の回帰: `MAX_WINDOW_STATE_BYTES` は materialize 段だけを
-    /// 計上し、評価段（`evaluate_window_item`／`evaluate_partition`）が確保する
-    /// `partitions` マップ・結果ベクタ・複製した `Cell` を計上していなかった。
-    /// materialize 段だけでちょうど収まる `state_cap`（評価段の余地がゼロ）を
-    /// 注入すると、評価段の確保で `54000` になることを固定する。
+    /// 回帰: `MAX_WINDOW_STATE_BYTES` は materialize 段だけでなく、評価段
+    /// （`evaluate_window_item`／`evaluate_partition`）が確保する `partitions` マップ・
+    /// 結果ベクタ・複製した `Cell` も計上する。materialize 段だけでちょうど収まる
+    /// `state_cap`（評価段の余地がゼロ）を注入すると、評価段の確保で `54000` になることを
+    /// 固定する。
     #[test]
     fn evaluation_stage_allocations_are_charged_against_state_budget() {
         let path = unique_db_path("window-state-budget-eval");

@@ -1,42 +1,33 @@
-//! 増分バックアップの出力・連鎖検証・適用（Issue #2168・ポインタ: RECOVER-13・RECOVER-14。設計は
-//! `docs/design/change-log-pitr.md` の D7）。
-//!
-//! # 役割と責務境界
+//! 増分バックアップの出力・連鎖検証・適用（RECOVER-13・RECOVER-14。設計は `docs/design/change-log-pitr.md` の D7）。
 //!
 //! - **出力**（[`Storage::export_incremental`](crate::storage::Storage::export_incremental)・
 //!   [`ReadOnlyStorage::export_incremental`](crate::storage::ReadOnlyStorage::export_incremental)）:
-//!   直前のベース（フルバックアップ、または前回の増分）が終わった commit 番号（LSN）の次から、DB の現在の
-//!   最新までのログ区間を、アーカイブのセグメント形式（D6）の **1 ファイル**として書き出す。ベースの終点は
-//!   セグメントの途中に落ちうるため、アーカイブの既存セグメントは流用せず、`change_log` 表から終点の次ちょうどで
-//!   切り直す。1 ファイルにするのは、トレーラ（全体チェックサム）の存在がそのまま「欠けなく書き切れた」ことの
-//!   証拠になるため（複数ファイルだと末尾側の欠落を受け側が検出できない）。書き出しは逐次で、区間の大きさに
-//!   メモリが依存しない
-//! - **連鎖検証**: ベースの [`ChainPoint`]（DB 識別子・timeline・終点 LSN）と、出力元の DB 識別子・timeline が
-//!   一致し、増分の先頭 LSN がベースの終点の次であること。切れていれば専用のエラー（[`IncrementalError`]）で
-//!   fail-closed に拒否する。適用側（[`apply_incremental_segments`]）も同じ検査を、ベースの DB と増分の
-//!   セグメントの間、および増分同士の間で行う
-//! - **適用**: ベースの DB ファイル（呼び出し側が用意した複製）へ、増分のセグメントを LSN 順に再生する。
-//!   参照実装は `oracle::apply_record`・`oracle::replay`。本ファイルは redb の実表へ適用する本番版で、
-//!   #2169 の PITR（指定 LSN・時刻での停止。`pitr`）が同じ再生器を共有できるよう、セグメント列の再生を
-//!   1 関数（`replay_segments`）にまとめている（`pitr` が解決した停止 LSN を渡す）
+//!   直前のベース（フルバックアップ、または前回の増分）が終わった LSN の次から DB の現在の最新までのログ区間を、
+//!   アーカイブのセグメント形式（D6）の **1 ファイル**として書き出す。ベースの終点はセグメントの途中に落ちうるため、
+//!   既存セグメントは流用せず `change_log` 表から終点の次ちょうどで切り直す。1 ファイルにするのは、トレーラ
+//!   （全体チェックサム）の存在が「欠けなく書き切れた」証拠になるため（複数ファイルだと末尾側の欠落を受け側が
+//!   検出できない）。書き出しは逐次で、メモリは区間の大きさに依存しない
+//! - **連鎖検証**: ベースの [`ChainPoint`]（DB 識別子・timeline・終点 LSN）と出力元の DB 識別子・timeline が一致し、
+//!   増分の先頭 LSN がベースの終点の次であること。切れていれば [`IncrementalError`] で fail-closed に拒否する。
+//!   適用側（[`apply_incremental_segments`]）も同じ検査を、ベースと増分の間、および増分同士の間で行う
+//! - **適用**: ベースの DB ファイル（呼び出し側が用意した複製）へ、増分のセグメントを LSN 順に再生する。参照実装は
+//!   `oracle::apply_record`・`oracle::replay`。`pitr` と同じ再生器を共有するため、再生は `replay_segments` にまとめる
 //!
-//! 呼び出し元は wire-server の `backup-incremental`（`--db`）・`backup_socket`（稼働中。#3098）・`restore --incremental`（`incremental_opt`・
-//! `restore_opt`）。出力先・複製の公開手順（一時名 → fsync → `hard_link`）は呼び出し側と engine の
-//! `archive::publish_with` が担う。復元後の世代番号の進行（RECOVER-17・#2446）はここでは行わない。
+//! 呼び出し元は wire-server の `backup-incremental`（`--db`）・`backup_socket`（稼働中）・`restore --incremental`。
+//! 出力先・複製の公開手順（一時名 → fsync → `hard_link`）は呼び出し側と `archive::publish_with` が担い、
+//! 復元後の世代番号の進行（RECOVER-17）はここでは行わない。
 //!
 //! # fail-closed
 //!
 //! - 出力は既存のファイルを上書きしない（`hard_link` の `EEXIST`）。他者が書けるディレクトリへは書かない
-//!   （#2167 の `InsecureDirectory` と同じ検査）
-//! - 適用は、全セグメントの検証（ヘッダ・レコード・全体のチェックサム、LSN の連続、同一 DB・timeline）を
-//!   DB に触れる前に済ませ、再生中も各レコードの `prev_lsn == 直前に適用した LSN` とストレージ形式の版数を検査し、
-//!   終了時に世代がセグメントの末尾 LSN に達していなければ失敗にする。チェックサムは改ざん検出ではなく
-//!   破損検出なので、レコードが `change_log`／`change_log_meta`（記録範囲の例外）を指す場合は拒否する
-//! - レコードのキー・値のバイト列は、shape の型に合うかを適用前に検証する（`table_image::apply_change`。redb の
-//!   `from_bytes` は不正な入力で panic するため）。不正は `BadRecord`。適用側のメモリは 1 レコード（上限
-//!   `max_payload_bytes`）の数倍になりうる（出力側は 1 レコード分）
-//! - 適用先の `change_log` 表へ同じレコードを追記し、適用後の DB が最新の DB と同じ連続性
-//!   （最後のレコードの LSN == 世代）を保つ。再有効化の連続性検査（D8）が拒否しない
+//! - 適用は、全セグメントの検証（ヘッダ・レコード・全体のチェックサム、LSN の連続、同一 DB・timeline）を DB に触れる前に
+//!   済ませ、再生中も各レコードの `prev_lsn == 直前に適用した LSN` とストレージ形式の版数を検査し、終了時に世代が
+//!   セグメントの末尾 LSN に達していなければ失敗にする。チェックサムは破損検出であり改ざん検出ではないため、
+//!   レコードが `change_log`／`change_log_meta`（記録範囲の例外）を指す場合は拒否する
+//! - レコードのキー・値は shape の型に合うかを適用前に検証する（`table_image::apply_change`。redb の `from_bytes` は
+//!   不正な入力で panic するため）。不正は `BadRecord`。適用側のメモリは 1 レコード（上限 `max_payload_bytes`）の数倍になりうる
+//! - 適用先の `change_log` 表へ同じレコードを追記し、適用後の DB が最新の DB と同じ連続性（最後のレコードの LSN ==
+//!   世代）を保つ。再有効化の連続性検査（D8）が拒否しない
 //! - エラーの `Display` は固定の英語文言で、パス・表名・LSN・件数を含めない
 
 use std::collections::BTreeSet;

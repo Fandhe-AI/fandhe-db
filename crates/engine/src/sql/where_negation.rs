@@ -1,16 +1,13 @@
-//! WHERE 述語ツリーの否定を構文段で葉まで押し下げる純関数群（SQL-24・TASK-208 の
-//! ポインタ。Issue #1184）。
+//! WHERE 述語ツリーの否定を構文段で葉まで押し下げる純関数群（SQL-24・TASK-208）。
 //!
-//! 役割: `sql::allowlist::Parser` が `NOT ( ... )` や数値リテラルの `NOT IN`／
-//! `NOT BETWEEN` を受理する際に呼ぶ。束縛段・実行経路（`sql::where_tree` の
-//! 二値評価器を含む）は AST の形を変えずに済むよう、`WherePredicate` に新しい
-//! variant を足さず既存の variant だけで否定を表現する。
+//! `sql::allowlist::Parser` が `NOT ( ... )` や数値リテラルの `NOT IN`／`NOT BETWEEN` を
+//! 受理する際に呼ぶ。`WherePredicate` に新 variant を足さず既存の variant だけで否定を表し、
+//! 束縛段・実行経路（`sql::where_tree` の二値評価器を含む）の AST を変えない。
 //!
-//! 設計の要点（fail-closed）: `sql::where_tree::BoundOrGroup::matches` 等の二値評価器は
-//! UNKNOWN を false として扱うため、`Or`／AND 群の**上**に `Not` を置くと NULL 行で
-//! UNKNOWN が真へ反転し fail-open になる。そこで De Morgan の法則（Kleene 三値論理でも
-//! 厳密に成立する）で否定を葉まで押し下げ、葉の否定だけを既存の `WherePredicate::Not`
-//! （宣言的フィルタの三値評価）または演算子の反転で表現する。
+//! fail-closed: 二値評価器（`sql::where_tree::BoundOrGroup::matches` 等）は UNKNOWN を false と
+//! 扱うため、`Or`／AND 群の**上**に `Not` を置くと NULL 行で UNKNOWN が真へ反転し fail-open に
+//! なる。De Morgan の法則（Kleene 三値論理でも厳密に成立）で否定を葉まで押し下げ、葉の否定は
+//! 既存の `WherePredicate::Not`（宣言的フィルタの三値評価）か演算子の反転で表す。
 //!
 //! 否定表:
 //!
@@ -25,17 +22,17 @@
 //! | 宣言的な葉 | `Not(leaf)` |
 //! | `Expression(a > b)` 等 | 演算子反転（`>`↔`<=`、`<`↔`>=`） |
 //! | `Expression(a = b)` | `Or([a < b], [a > b])`（`BinOp` に `<>` が無いため。`a <> b` もこの形へ脱糖） |
-//! | `Expression(x op ANY\|ALL (a))` | 量化子を反転し演算子を否定（TABLE-35・Issue #1603） |
-//! | `Expression(a IS [NOT] DISTINCT FROM b)` | `negated` を反転（結果が NULL にならず厳密に同値。SQL-54・Issue #1783） |
-//! | `Expression(a ~ b)` 等の正規表現マッチ | `negated` を反転（左辺・パターンが NULL なら否定の有無に関わらず NULL のため三値論理でも同値。SQL-55・Issue #1787） |
+//! | `Expression(x op ANY\|ALL (a))` | 量化子を反転し演算子を否定（TABLE-35） |
+//! | `Expression(a IS [NOT] DISTINCT FROM b)` | `negated` を反転（結果が NULL にならず厳密に同値。SQL-54） |
+//! | `Expression(a ~ b)` 等の正規表現マッチ | `negated` を反転（左辺・パターンが NULL なら否定の有無に関わらず NULL のため同値。SQL-55） |
 //! | `visible()` | `42601`（RLS-7: 否定越しに RLS 述語を扱わせない） |
-//! | `IN (SELECT)`／`EXISTS` | `Not(..)`（解決段 `sql::subquery` が NULL 規則込みで否定形を評価する。Issue #1191） |
-//! | `(a, b) <op> (c, d)`（行値比較。Issue #3255） | 演算子反転（`<`↔`>=`・`<=`↔`>`・`=`↔`<>`。結果は最初の非等価／NULL 成分で決まるため三値論理でも同値） |
-//! | `<col> <op> (SELECT)` | 演算子反転（`=`↔`<>`・`<`↔`>=`・`>`↔`<=`。Issue #1191） |
+//! | `IN (SELECT)`／`EXISTS` | `Not(..)`（解決段 `sql::subquery` が NULL 規則込みで否定形を評価する） |
+//! | `(a, b) <op> (c, d)`（行値比較） | 演算子反転（`<`↔`>=`・`<=`↔`>`・`=`↔`<>`。最初の非等価／NULL 成分で決まるため同値） |
+//! | `<col> <op> (SELECT)` | 演算子反転（`=`↔`<>`・`<`↔`>=`・`>`↔`<=`） |
 //!
-//! 演算子反転の根拠: 束縛段の比較は同型（数値×数値・TEXT×TEXT・DATE/TIMESTAMP 系）
-//! でのみ成立し、値は全順序を持つ（非有限の REAL/DOUBLE は束縛・評価で拒否される）。
-//! NULL が絡む場合は反転前後とも UNKNOWN になるので三値論理でも同値。
+//! 演算子反転の根拠: 束縛段の比較は同型（数値×数値・TEXT×TEXT・DATE/TIMESTAMP 系）でのみ
+//! 成立し、値は全順序を持つ（非有限の REAL/DOUBLE は束縛・評価で拒否される）。NULL が絡む
+//! 場合は反転前後とも UNKNOWN になるので三値論理でも同値。
 
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
 use crate::sql::udf_call::{BinOp, Expr};

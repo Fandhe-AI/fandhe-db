@@ -1,34 +1,24 @@
-//! `sql::aggregate::execute_aggregate`（`GROUP BY` なし・`WHERE` なし・
-//! `DecodeTier::Fast` の単一行集計、TASK-166・SQL-13）専用の可視行テーブル世代
-//! 整合キャッシュ（Issue #478）。
+//! `sql::aggregate::execute_aggregate`（`GROUP BY` なし・`WHERE` なし・`DecodeTier::Fast` の
+//! 単一行集計、TASK-166・SQL-13）専用の可視行テーブル世代整合キャッシュ。
 //!
-//! [`crate::sql::arena_cache::SqlArenaCache`]（Issue #363）と同型の fail-closed
-//! 契約（`lookup`/`insert` の非対称・失効源泉はテーブル単位世代
-//! `catalog::table_generation_in_txn`）を踏襲するが、保持する内容は行本体
-//! （embedding・metadata）ではなく「可視行の `id` を物理走査順に並べた列」だけ
-//! （[`VisibleSnapshot`]）。`DecodeTier::Fast` が要求するのは `COUNT(*)`・
-//! `COUNT(id)`・`SUM`/`AVG`/`MIN`/`MAX(id)` のみであり、可視性・TABLE-12 の
-//! キー/ヘッダ tenant 整合検査さえ済んでいれば embedding・metadata は一切不要
-//! なため（`sql::aggregate::DecodeTier::Fast` のドキュメント参照）、ヒット時は
-//! `user_rows/{table}` を **一切開かずに** `visible_ids` を反復して集計できる。
+//! [`crate::sql::arena_cache::SqlArenaCache`] と同型の fail-closed 契約（`lookup`/`insert` の
+//! 非対称・失効源泉はテーブル単位世代 `catalog::table_generation_in_txn`）を踏襲するが、保持
+//! するのは行本体ではなく「可視行の `id` を物理走査順に並べた列」だけ（[`VisibleSnapshot`]）。
+//! `DecodeTier::Fast` が要求するのは `COUNT(*)`・`COUNT(id)`・`SUM`/`AVG`/`MIN`/`MAX(id)` のみで、
+//! 可視性と TABLE-12 のキー/ヘッダ tenant 整合検査が済んでいれば embedding・metadata は不要。
+//! ヒット時は `user_rows/{table}` を **一切開かずに** `visible_ids` を反復して集計できる。
 //!
-//! **構築時検査**: [`VisibleSnapshotBuilder`] は走査したすべての物理行について
-//! ヘッダデコード（`storage::decode_row_header`）→ `PolicyContext::is_visible` →
-//! 可視行のみ `storage::verify_row_key_tenant`（TABLE-12）を行った上でのみ `id` を
-//! 記録する。呼び出し元（`sql::aggregate::execute_aggregate`）は `DecodeTier::Fast`
-//! であっても PR #369 の契約により dim・metadata の構造検証
-//! （`storage::decode_row_dim_and_metadata_borrowed`）を毎行実施しているため、
-//! ミス時にこのキャッシュを構築するコストは実質ゼロ（同じ走査へ相乗りするだけ）。
-//! いずれかの検査が失敗した行に到達した場合は構築を中止し（`None` を返し）、
-//! 呼び出し元は従来どおりのエラーでクエリ自体を失敗させる（キャッシュへは
-//! 登録しない）。
+//! **構築時検査**: [`VisibleSnapshotBuilder`] は走査した全物理行についてヘッダデコード
+//! （`storage::decode_row_header`）→ `PolicyContext::is_visible` → 可視行のみ
+//! `storage::verify_row_key_tenant`（TABLE-12）を行った上でのみ `id` を記録する。
+//! いずれかの検査が失敗した行に到達したら構築を中止し（`None`）、呼び出し元は従来どおりの
+//! エラーでクエリ自体を失敗させる（キャッシュへは登録しない）。
 //!
-//! **信頼基盤（ヒット時に構造検証を省略できる根拠）**: `SqlArenaCache` のヒット
-//! 経路が「同一テーブル世代内は行バイト列が不変」という前提でデコードを丸ごと
-//! 省略しているのと同じ前提に立つ。世代は `catalog::bump_table_generation_in_txn`
-//! が対象テーブルへのすべての書き込み経路で必ず進める契約（機械強制:
-//! `tests/table_generation_bump_coverage.rs`）であり、世代が一致する限り
-//! 構築時に検証済みの可視 `id` 集合はそのまま有効。
+//! **信頼基盤（ヒット時に構造検証を省略できる根拠）**: `SqlArenaCache` のヒット経路と同じく
+//! 「同一テーブル世代内は行バイト列が不変」という前提に立つ。世代は
+//! `catalog::bump_table_generation_in_txn` が対象テーブルへの全書き込み経路で必ず進める契約
+//! （機械強制: `tests/table_generation_bump_coverage.rs`）で、世代が一致する限り構築時に
+//! 検証済みの可視 `id` 集合はそのまま有効。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -109,10 +99,8 @@ pub(crate) struct VisibleSnapshotBuilder {
     visible_ids: Vec<u64>,
     overflowed: bool,
     /// 容量上限。production 経路は常に `MAX_VISIBLE_SNAPSHOT_ROWS`
-    /// （`arena::MAX_ARENA_ROWS` と共有）だが、テストでは
-    /// `with_capacity_for_test` で小さい値を注入し、実際に上限超過させて
-    /// `finish` が `None` を返す契約を検証できるようにする（codex-review 指摘対応。
-    /// 100 万件を投入する非現実的なテストを避けつつ契約を実測する）。
+    /// （`arena::MAX_ARENA_ROWS` と共有）だが、テストでは `with_capacity_for_test` で
+    /// 小さい値を注入し、実際に上限超過させて `finish` が `None` を返す契約を検証する。
     capacity: usize,
 }
 
@@ -125,10 +113,9 @@ impl VisibleSnapshotBuilder {
         }
     }
 
-    /// テスト専用: 容量上限を注入したビルダーを構築する。`mark_visible`／
-    /// `finish` の容量超過契約（DoS 対策のフォールバック）を、
-    /// `MAX_VISIBLE_SNAPSHOT_ROWS`（100 万件）そのものを投入せずに検証するため
-    /// のフック（codex-review 指摘対応）。
+    /// テスト専用: 容量上限を注入したビルダーを構築する。`mark_visible`／`finish` の
+    /// 容量超過契約（DoS 対策のフォールバック）を、`MAX_VISIBLE_SNAPSHOT_ROWS`
+    /// （100 万件）そのものを投入せずに検証するためのフック。
     #[cfg(test)]
     fn with_capacity_for_test(capacity: usize) -> Self {
         Self {
@@ -483,11 +470,10 @@ mod tests {
 
     #[test]
     fn builder_over_capacity_yields_no_snapshot() {
-        // 容量上限を注入したビルダー（`with_capacity_for_test`）で実際に
-        // 上限超過させ、`finish` が `None` を返す契約（DoS 対策・容量超過時は
-        // 非登録でフォールバックする）を実測する。production の容量
-        // （`MAX_VISIBLE_SNAPSHOT_ROWS` = `arena::MAX_ARENA_ROWS`）そのものを
-        // 投入する非現実的なテストは避ける（codex-review 指摘対応）。
+        // 容量上限を注入したビルダー（`with_capacity_for_test`）で実際に上限超過させ、
+        // `finish` が `None` を返す契約（DoS 対策・容量超過時は非登録でフォールバックする）
+        // を実測する。production の容量（`MAX_VISIBLE_SNAPSHOT_ROWS` = `arena::MAX_ARENA_ROWS`）
+        // そのものを投入する非現実的なテストは避ける。
         let c = ctx("tenant-a");
         let mut builder = VisibleSnapshotBuilder::with_capacity_for_test(10);
         for id in 0..11u64 {

@@ -1,24 +1,16 @@
-//! 明示トランザクション（SQL-31・TASK-221）と autocommit 書き込みの間で
-//! `redb` の単一ライタ（`TABLE-3`）を安全に共有するための待機付きゲート。
+//! 明示トランザクション（SQL-31）と autocommit 書き込みの間で `redb` の単一ライタ（`TABLE-3`）を安全に共有するための
+//! 待機付きゲート。
 //!
-//! `redb::WriteTransaction` は待機上限を持たない `Database::begin_write` でしか
-//! 得られない。明示トランザクションが最初の書き込み文（Issue #2400。`BEGIN` では
-//! 取得しない）から `COMMIT`/`ROLLBACK` までライタを占有すると、autocommit 書き込みが無期限に止まってしまう。本モジュールは
-//! 「ライタを握る前に必ずこのゲートを通す」という choke point を追加し、
-//! autocommit（[`crate::storage::Storage::begin_write_txn`]）・明示トランザクション
-//! （[`crate::storage::Storage::begin_explicit_write_txn`]）のどちらも、ゲートを
-//! 待機上限つきで取得したうえで、`redb` の書き込みトランザクションが commit／abort
-//! されるまで [`WriterPermit`] を保持する（[`crate::storage::GatedWriteTxn`] が
-//! 両者を同じ寿命で束ねる）。
-//!
-//! 以前は autocommit が `redb` のライタを得た直後にゲートを手放していたため、
-//! autocommit の書き込みがライタを持っている間に別セッションがゲートを取得すると、
-//! `redb::Database::begin_write` の中で待機上限なしに止まっていた（PR #1041
-//! レビュー指摘）。現在は「ゲートを保持していること」と「`redb` のライタを
-//! 保持していること」が常に一致するため、ライタ待ちはすべてゲートの待機上限
-//! （`55P03`）で打ち切られる。ゲートは 1 段しかなく `redb` のライタへの経路は
-//! ゲート経由だけなので、待機の循環（デッドロック）は生じない。同一スレッドからの
-//! 再取得は待たずに [`GateError::HeldByCurrentThread`] で拒否する。
+//! `redb::WriteTransaction` は待機上限を持たない `Database::begin_write` でしか得られない。明示トランザクションが
+//! 最初の書き込み文（`BEGIN` では取得しない）から `COMMIT`/`ROLLBACK` までライタを占有すると、autocommit 書き込みが
+//! 無期限に止まる。そこで「ライタを握る前に必ずこのゲートを通す」choke point を置き、autocommit
+//! （[`crate::storage::Storage::begin_write_txn`]）・明示トランザクション
+//! （[`crate::storage::Storage::begin_explicit_write_txn`]）のどちらも、ゲートを待機上限つきで取得したうえで、
+//! `redb` の書き込みトランザクションが commit／abort されるまで [`WriterPermit`] を保持する
+//! （[`crate::storage::GatedWriteTxn`] が両者を同じ寿命で束ねる）。「ゲートを保持していること」と「`redb` の
+//! ライタを保持していること」が常に一致するため、ライタ待ちはすべてゲートの待機上限（`55P03`）で打ち切られる。
+//! ゲートは 1 段しかなく `redb` のライタへの経路はゲート経由だけなので、待機の循環（デッドロック）は生じない。
+//! 同一スレッドからの再取得は待たずに [`GateError::HeldByCurrentThread`] で拒否する。
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
