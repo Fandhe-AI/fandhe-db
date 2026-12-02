@@ -1,35 +1,23 @@
-//! テーブル単位 `operation_id` 台帳（TASK-93、対象ビヘイビア: RECOVER-2。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-93・`docs/spec/04-behavior/recovery.md` RECOVER-2・
-//! `docs/spec/04-behavior/error-format.md` ERR-2・`docs/spec/04-behavior/sql-surface.md`
-//! SQL-10）。
+//! テーブル単位 `operation_id` 台帳（RECOVER-2。ポインタ: `docs/spec/04-behavior/recovery.md`・
+//! `error-format.md` ERR-2・`sql-surface.md` SQL-10）。
 //!
-//! `recovery::required_op_id`（TASK-92・RECOVER-1）が「`operation_id` を必須とするか」
-//! を判定するのに対し、本モジュールは検証済みの [`crate::recovery::required_op_id::OperationId`]
-//! を**テナント内・テーブル単位**で永続化する側を担う。台帳への追記は行の書き込み・
-//! 更新・削除と**同一の `redb::WriteTransaction` 内**で行い、commit で両方が反映され、
-//! 失敗（トランザクション drop）で両方が破棄される（原子性）。呼び出し元は
-//! `crate::tenant::*_unchecked`（テナント境界付き書き込みガード API の内部実体）で、
-//! `record_in_txn` を「スキーマ取得 → 台帳追記 → 行書き込み/削除 → commit」の順に
-//! 呼ぶ（`tenant.rs` モジュールドキュメント参照）。
+//! `recovery::required_op_id` が `operation_id` の要否を判定するのに対し、本モジュールは検証済みの
+//! [`crate::recovery::required_op_id::OperationId`] を**テナント内・テーブル単位**で永続化する。
+//! 台帳への追記は行の書き込み・更新・削除と**同一の `redb::WriteTransaction` 内**で行い、
+//! commit で両方が反映され、drop で両方が破棄される（原子性）。呼び出し元は
+//! `crate::tenant::*_unchecked` で、`record_in_txn` を「スキーマ取得 → 台帳追記 → 行書き込み/削除
+//! → commit」の順に呼ぶ（`tenant.rs` 参照）。
 //!
-//! 内容照合ハッシュ（TASK-101、対象ビヘイビア: RECOVER-10。[`crate::recovery::content_hash`]
-//! 参照）を台帳値フォーマット v2 として追加済み。同一 `operation_id`・同一テーブルへの
-//! 再送時に、ハッシュが一致すれば「同一内容の再送」（呼び出し元が `23505` へ写像。
-//! TASK-94・RECOVER-3 の重複拒否契約を包含する）、不一致であれば「内容の異なる誤用」
-//! （呼び出し元が `22023` へ写像）を [`LedgerRecordError`] で返す。並行書き込みの
-//! 原子性は呼び出し元が同一 `redb::WriteTransaction` 内で本関数を呼ぶことで担保する
-//! （本モジュールは「既存エントリを上書きしない（keep-first）」ことを引き続き
-//! 恒久契約として担保する）。
+//! 台帳値フォーマット v2 は内容照合ハッシュ（RECOVER-10。[`crate::recovery::content_hash`]）を持つ。
+//! 同一 `operation_id`・同一テーブルへの再送は、ハッシュ一致なら「同一内容の再送」（呼び出し元が
+//! `23505` へ写像）、不一致なら「内容の異なる誤用」（`22023`）として [`LedgerRecordError`] で返す。
+//! 既存エントリを上書きしない（keep-first）ことは恒久契約。
 //!
-//! 行識別子との関係（Issue #2196。ポインタ: TABLE-23 (4)・RECOVER-2）: 台帳のキー・値
-//! （v1／v2／v3）は行識別子（rowid・`id` 列値）を一切保持しない。行識別の互換は内容照合
-//! ハッシュの材料側（[`crate::recovery::content_hash`] の「行識別の材料」節）で担保し、
-//! 行ストアの物理キーを rowid へ分離しても台帳の値フォーマット・キー構成は変えない
-//! （旧エントリの読み取り互換は `recovery::table23_ledger_compat_tests` で固定）。
+//! 台帳のキー・値（v1／v2／v3）は行識別子（rowid・`id` 列値）を保持しない。行識別の互換は
+//! content_hash 側の「行識別の材料」節で担保し、行ストアの物理キーが変わっても台帳の形式は
+//! 変えない（旧エントリの読み取り互換は `recovery::table23_ledger_compat_tests` で固定。TABLE-23 (4)）。
 //!
-//! TASK-98（対象ビヘイビア: RECOVER-7）で [`LAST_OP_TABLE`] を追加した（ポインタ:
-//! `docs/spec/05-tasks.md` TASK-98・`docs/spec/04-behavior/recovery.md` RECOVER-7。
-//! 契約の詳細は spec 参照）。
+//! [`LAST_OP_TABLE`]（RECOVER-7）の契約の詳細は `docs/spec/04-behavior/recovery.md` 参照。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::ops::Bound;
@@ -122,7 +110,7 @@ fn encode_last_op(op_id: &OperationId) -> Vec<u8> {
 }
 
 /// [`decode_last_op`] の拒否理由（fail-closed の判定結果を運用者向け診断に残すための
-/// 区分。テナント・テーブル名・値の内容は一切保持しない・Low・codex-review 指摘対応）。
+/// 区分。テナント・テーブル名・値の内容は一切保持しない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastOpDecodeError {
     /// バージョンバイトが未知（空値・[`LAST_OP_FORMAT_VERSION_V1`] 以外）。
@@ -163,9 +151,8 @@ enum StoredEntry {
 }
 
 /// [`delete_table_in_txn`] が 1 回の走査・削除で `keys_to_remove` に保持するキー数の
-/// 上限（Issue #226 レビュー対応・codex-review 指摘）。長期利用テーブルの
-/// `DROP TABLE` でも台帳サイズに比例した無制限メモリを一度に要求しないよう、
-/// 対象キーが尽きるまでこの件数単位で繰り返し走査・削除する。
+/// 上限。長期利用テーブルの `DROP TABLE` でも台帳サイズに比例した無制限メモリを
+/// 一度に要求しないよう、対象キーが尽きるまでこの件数単位で繰り返し走査・削除する。
 const DELETE_BATCH_SIZE: usize = 1024;
 
 /// 未知の台帳値フォーマットを検出したときのエラー（fail-closed）。テナント・テーブル・
@@ -341,32 +328,23 @@ pub(crate) fn record_in_txn(
     record_in_txn_accepting(write_txn, tenant_id, table, ledger, content_hash, &[])
 }
 
-/// [`record_in_txn`] の一般化版（Issue #876 レビュー指摘の是正）。
+/// [`record_in_txn`] の一般化版。
 ///
-/// ハッシュ入力の正規化方式を変更した操作（例: `for_update_columns` の列順を
-/// 宣言順からスキーマ列順へ変更した `tenant::update_row_columns_unchecked`）は、
-/// 変更前のコードが記録した台帳エントリのハッシュと、変更後のコードが計算する
-/// 正規ハッシュが食い違いうる。`legacy_hashes` にはそうした「正規化方式の変更前に
-/// 実際に記録されえたハッシュ」の候補を渡す。既存エントリが `content_hash`
-/// （新方式・以降の記録にも使う正準ハッシュ）と一致しなくても `legacy_hashes` の
-/// いずれかと一致すれば同一内容の再送（`Duplicate`）とみなす。`legacy_hashes` は
-/// 判定にのみ使い、新規記録・上書きには常に `content_hash`（正準ハッシュ）を使う
-/// （keep-first 契約は変えない。「新方式のハッシュを計算できる場合は必ずそれを
-/// 保存する」という不変条件を保ち、正規化方式の変遷を後続の呼び出しへ持ち越さない）。
+/// ハッシュ入力の正規化方式を変更した操作（例: `for_update_columns` の列順を宣言順から
+/// スキーマ列順へ変更したもの）では、変更前に記録されたハッシュと正準ハッシュが食い違いうる。
+/// `legacy_hashes` に「変更前に実際に記録されえたハッシュ」を渡すと、既存エントリが
+/// `content_hash` と不一致でもいずれかと一致すれば同一内容の再送（`Duplicate`）とみなす。
+/// `legacy_hashes` は判定にのみ使い、新規記録には常に `content_hash` を使う（keep-first 不変）。
 ///
-/// 注意（Issue #1525）: 新旧レイアウトが一部の入力で同一バイト列になる変更
-/// （`for_update_columns` の NULL 列込み化）には `legacy_hashes` を使えない。旧 hash を
-/// 受理すると「NULL を含まない文で記録済みの `operation_id` に NULL 入りの別内容を再送
-/// しても `23505`」になり、変更が塞いだ衝突が再発する（fail-open）ため、その変更では
-/// 旧エントリの再送を `22023` に倒す側（fail-closed）を採る。
+/// 注意: 新旧レイアウトが一部の入力で同一バイト列になる変更（`for_update_columns` の NULL 列
+/// 込み化）には使えない。旧 hash を受理すると、NULL を含まない文で記録済みの `operation_id`
+/// に NULL 入りの別内容を再送しても `23505` になる（fail-open）ため、`22023` に倒す。
 ///
-/// 台帳エントリが無い場合、分割実行ジョブ表（Issue #1127・
-/// [`crate::recovery::partitioned_job`]）も引く。同じ `operation_id` のジョブが
-/// 実行中・中断・取り消し済み（`Running`／`Cancelled`）なら内容不一致
-/// （[`LedgerRecordError::ContentMismatch`]・`22023`）として拒否する（commit 済み確定の
-/// 根拠にしない。ADR `docs/design/partitioned-dml.md` §6）。`Completed` なのに台帳
-/// エントリが無いのは不変条件違反なので [`LedgerRecordError::Corrupted`]（`XX000`）。
-/// [`LedgerWrite::Disabled`] はジョブ表にも触れない（テーブルも作らない）。
+/// 台帳エントリが無い場合は分割実行ジョブ表（[`crate::recovery::partitioned_job`]）も引く。
+/// 同じ `operation_id` のジョブが `Running`／`Cancelled` なら内容不一致
+/// （[`LedgerRecordError::ContentMismatch`]・`22023`。commit 済み確定の根拠にしない。
+/// ADR `docs/design/partitioned-dml.md` §6）、`Completed` なのに台帳エントリが無ければ不変条件違反
+/// （[`LedgerRecordError::Corrupted`]・`XX000`）。[`LedgerWrite::Disabled`] はジョブ表にも触れない。
 pub(crate) fn record_in_txn_accepting(
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
@@ -596,37 +574,21 @@ fn record_core(
 }
 
 /// `DROP TABLE` 相当の DDL（[`crate::catalog::Storage::drop_table`]）と**同一の
-/// `redb::WriteTransaction`** 内で呼び出し、指定テーブル名に属する台帳エントリを
-/// 全テナント分まとめて削除する（Issue #226 レビュー対応・PR #226）。
+/// `redb::WriteTransaction`** 内で呼び、指定テーブル名の台帳エントリを全テナント分まとめて削除する。
 ///
-/// 背景: 台帳キーは `(tenant_id, table_name, operation_id)` のみでテーブルの世代を
-/// 持たない。`drop_table` が台帳へ触れないまま同名テーブルを再作成すると、
-/// 新しい（空の）テーブルに対して旧テーブルの `operation_id` が
-/// [`contains_in_read_txn`] 経由で「記録済み」と誤判定され、正当な書き込みが
-/// 拒否される事故につながる。`drop_table` は物理行ストア（`user_rows/{table}`）を
-/// 削除する際、既にテナント横断で不可逆削除する設計（本ファイル冒頭コメント参照）
-/// のため、台帳エントリもテナントを問わず同名分をまとめて削除して整合させる。
+/// 台帳キーは `(tenant_id, table_name, operation_id)` でテーブルの世代を持たない。削除しないと、
+/// 同名で再作成した空テーブルに旧テーブルの `operation_id` が [`contains_in_read_txn`] で
+/// 「記録済み」と誤判定され、正当な書き込みが拒否される。物理行ストアもテナント横断で削除する
+/// 設計のため、台帳も同様にテナントを問わず削除して整合させる。
 ///
-/// 台帳テーブル自体が未作成（一度も `Record` されていない DB、または
-/// [`LedgerWrite::Disabled`] のみで運用してきた構成）の場合は no-op で `Ok(())` を
-/// 返す（`contains_in_read_txn` と同じ「テーブル不在をエラーにしない」方針）。
+/// 台帳テーブル自体が未作成（一度も `Record` されていない、または [`LedgerWrite::Disabled`] のみの
+/// 構成）なら no-op で `Ok(())`。`WriteTransaction::open_table` は不在時に**自動作成**するため、
+/// `LedgerWrite::Disabled` の「台帳テーブルを作らない」契約を守るよう `list_tables` で
+/// 存在確認してから `open_table` する。
 ///
-/// `redb::WriteTransaction::open_table` はテーブル不在時に**自動作成**してしまう
-/// （`ReadTransaction::open_table` と異なり `TableError::TableDoesNotExist` を返さ
-/// ない）ため、直接 `open_table` を呼んで結果を分岐する実装では no-op 分岐が到達
-/// 不能になり、`LedgerWrite::Disabled` が前提とする「台帳テーブルを作らない」契約を
-/// 破って空テーブルを commit してしまう（Issue #226 レビュー対応・Cursor Bugbot
-/// 指摘）。そのため `list_tables` で存在確認してから `open_table` する。
-///
-/// キー先頭が `tenant_id` のため `table_name` 単独の range 走査はできず、台帳全体の
-/// 走査は避けられない。ただし 1 回の走査・削除で保持するキー集合は
-/// [`DELETE_BATCH_SIZE`] 件までに有界化する（長期利用テーブルの `DROP TABLE` で
-/// 台帳サイズに比例した無制限メモリを一度に要求しないようにするため。Issue #226
-/// レビュー対応・codex-review 指摘。行データそのものへはアクセスしない）。
-///
-/// 走査は毎回先頭からやり直すのではなく、直前に処理したキーの**次**から
-/// `range` を再開する（前方一方向）。再開点より手前のキーは「対象外（走査済みで
-/// 残す）」か「対象（削除済み）」のいずれかで再訪の必要がないため、台帳全体で
+/// キー先頭が `tenant_id` のため `table_name` 単独の range 走査はできず、台帳全体の走査は避けられない。
+/// 1 回の走査・削除で保持するキー集合は [`DELETE_BATCH_SIZE`] 件までに有界化し（行データには
+/// アクセスしない）、走査は直前に処理したキーの**次**から再開する（前方一方向）。台帳全体で
 /// 線形 1 パスに収まり、バッチ化による二次オーダー化を避けられる。
 pub(crate) fn delete_table_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -1027,8 +989,7 @@ pub enum LastOperationLookup {
     /// 台帳を持たない構成（[`LedgerWrite::Disabled`]）のため照会できない。
     NoLedger,
     /// 正確な最終 `operation_id` を復元できないため `NotFound`（真の未記録）へ
-    /// 丸めず fail-closed に区別する区分（TASK-98・RECOVER-7、codex-review P1
-    /// 指摘対応）。
+    /// 丸めず fail-closed に区別する区分（RECOVER-7）。
     Unavailable,
 }
 
@@ -1046,8 +1007,7 @@ pub(crate) enum LastOperationRaw {
 }
 
 /// `op_ledger` に `(tenant_id, table)` の記録が 1 件でも存在するかを確認する
-/// （TASK-98、対象ビヘイビア: RECOVER-7・codex-review P1 指摘対応。契約の詳細は
-/// spec 参照）。[`last_operation_in_read_txn`] が [`LastOperationRaw::LegacyLedgerWithoutLastOp`]
+/// （RECOVER-7。契約の詳細は spec 参照）。[`last_operation_in_read_txn`] が [`LastOperationRaw::LegacyLedgerWithoutLastOp`]
 /// を判定するために使う。
 ///
 /// `op_ledger` のキーは `(tenant_id, table_name, operation_id)` の辞書順のため、
@@ -1077,10 +1037,9 @@ fn op_ledger_has_entry_for(
 }
 
 /// `read_txn` 内で `(tenant_id, table)` の最終 commit 済み `operation_id` を照会する
-/// （TASK-98、対象ビヘイビア: RECOVER-7。契約の詳細は spec 参照）。`last_op` に
-/// テーブル不在・記録なしのいずれでも、[`op_ledger_has_entry_for`] を用いて
-/// `NotFound` を確定する前に [`LastOperationRaw::LegacyLedgerWithoutLastOp`] 判定を
-/// 経る（codex-review P1 指摘対応）。未知フォーマットバージョン・不正 UTF-8・不正な
+/// （RECOVER-7。契約の詳細は spec 参照）。`last_op` にテーブル不在・記録なしのいずれでも、
+/// [`op_ledger_has_entry_for`] を用いて `NotFound` を確定する前に
+/// [`LastOperationRaw::LegacyLedgerWithoutLastOp`] 判定を経る。未知フォーマットバージョン・不正 UTF-8・不正な
 /// `operation_id` はいずれも fail-closed に拒否する（[`decode_last_op`]）。
 ///
 /// 呼び出し元（[`crate::tenant::last_operation`]）が `tenant_id` をサーバー側導出値に
@@ -1377,8 +1336,8 @@ mod tests {
     }
 
     // (f) delete_table_in_txn は指定テーブル名分を全テナントから削除し、他テーブル名の
-    // エントリには触れない（Issue #226 レビュー対応: drop→同名再作成での旧台帳
-    // エントリ引き継ぎ防止）。
+    // エントリには触れない（drop→同名再作成での旧台帳エントリ
+    // 引き継ぎ防止）。
     #[test]
     fn delete_table_in_txn_removes_all_tenants_for_table_only() {
         let path = unique_db_path("ledger-f");
@@ -1460,7 +1419,7 @@ mod tests {
 
     // (h) delete_table_in_txn は台帳テーブル未作成の DB に対して呼んでも op_ledger
     // テーブル自体を作成しない（LedgerWrite::Disabled が前提とする「台帳を作らない」
-    // 契約を守る。Issue #226 レビュー対応・Cursor Bugbot 指摘の回帰テスト）。
+    // 契約を守る）。
     #[test]
     fn delete_table_in_txn_does_not_create_ledger_table_as_side_effect() {
         let path = unique_db_path("ledger-h");
@@ -1486,9 +1445,8 @@ mod tests {
     }
 
     // (i) DELETE_BATCH_SIZE を超える件数の対象エントリでも、バッチ分割走査が
-    // 打ち切られずに全件削除され、他テーブル名のエントリは残る（Issue #226
-    // レビュー対応・codex-review 指摘のメモリ有界化に伴う複数バッチ経路の回帰
-    // テスト。テナントを跨いだ削除である契約も同時に確認する）。
+    // 打ち切られずに全件削除され、他テーブル名のエントリは残る（複数バッチ経路の
+    // 回帰テスト。テナントを跨いだ削除である契約も同時に確認する）。
     #[test]
     fn delete_table_in_txn_removes_entries_across_multiple_batches() {
         let path = unique_db_path("ledger-i");
@@ -1775,7 +1733,7 @@ mod tests {
 
     // (A6-c) UTF-8 としては妥当だが OperationId::parse が拒否する値（ここでは空文字列）
     // も fail-closed。A6/A6-b とは異なる診断メッセージになることを確認する
-    // （codex-review 指摘対応・3 つの拒否理由を単一メッセージへ丸めない）。
+    // （3 つの拒否理由を単一メッセージへ丸めない）。
     #[test]
     fn last_operation_invalid_operation_id_is_rejected_fail_closed() {
         let path = unique_db_path("last-op-a6c");
@@ -1887,7 +1845,7 @@ mod tests {
         assert!(!table_names.iter().any(|name| name == LAST_OP_TABLE.name()));
     }
 
-    // --- codex-review P1 指摘対応: `last_op` 導入前 DB の照会 --------------------
+    // --- `last_op` 導入前 DB の照会 --------------------
 
     // (A8) `last_op` テーブルが未作成のまま `op_ledger` にのみ記録がある
     // （`last_op` 導入〔TASK-98〕前に書かれた DB を模す）場合、`NotFound`

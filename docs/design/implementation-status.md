@@ -2529,6 +2529,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql3853_txn_on_conflict_after_drop_index`（オラクル比較・残る裁定役・取り直し・SAVEPOINT・3 テナント）。`sql3549_txn_after_drop` の同名テストを `42P10` に絞り `tracked: #3533` を外した。
 - PG17 照合: `drop_index_on_conflict.scn`。簡易クエリは一致、拡張クエリは Bind と Execute の段の差（DDL に依らない）を記録した。
 
+## Issue #3852（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出しに #3695 の手順が使えるかの確認。SQL-80 のポインタ。親 #3729）
+
+- 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。
+- テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
+- production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
+
 **Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 - 本体 `create_table_as_body` は呼び出し元の write txn を受け取り begin・commit をしない。autocommit の包みが writer の取得と commit（効果が `Nothing` 以外で 1 回）を担う。write txn は 1 つだけ開く（旧 `record_ctas_noop` の 2 本目をやめた）。

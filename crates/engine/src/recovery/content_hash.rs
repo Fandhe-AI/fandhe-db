@@ -1,75 +1,23 @@
-//! 台帳エントリの内容照合ハッシュ（TASK-101、対象ビヘイビア: RECOVER-10。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-101・`docs/spec/04-behavior/recovery.md` RECOVER-10）。
+//! 台帳エントリの内容照合ハッシュ（RECOVER-10。ポインタ: `docs/spec/04-behavior/recovery.md`）。
 //!
-//! `recovery::ledger`（TASK-93・RECOVER-2）の台帳は複合キー（テナント・テーブル・
-//! `operation_id`）のみを保持し、書き込み内容そのものは照合できない。過去に commit
-//! 済みの `operation_id` が**内容の異なる**書き込みへ誤って再利用された場合、
-//! 再送ベースの回復確認（RECOVER-7 系）が誤判定する余地がある。本モジュールは
-//! クライアント要求由来の内容のみから決定的な [`ContentHash`] を構成し、
-//! `ledger::record_in_txn` が「同一 `operation_id`・同一内容の再送（`23505`）」と
-//! 「同一 `operation_id`・内容不一致の誤用（`22023`）」を区別できるようにする。
+//! クライアント要求由来の内容だけから決定的な [`ContentHash`] を構成し、`ledger::record_in_txn` が
+//! 「同一内容の再送（`23505`）」と「内容不一致の誤用（`22023`）」を区別できるようにする。SHA-256 は
+//! 依存追加（`.claude/rules/dependency-policy.md`）を避け、安全 Rust で実装する（`unsafe` 不使用）。
 //!
-//! Issue #1752（SQL-53 (5)・RECOVER-11）: サブクエリつき述語形 UPDATE／DELETE は内側トークン列
-//! （構文形）だけを材料にし、内側の評価結果は材料にしない（`push_dml_where_predicate`）。
+//! ## 正規化の方針
+//! - 材料はクライアント要求由来の内容のみ。DB の現在状態（既存行の有無・削除対象集合等）に依存する
+//!   値を含めない（同一要求の再送が常に同一ハッシュになる前提）。サブクエリつき述語形 UPDATE／DELETE は
+//!   内側トークン列（構文形）だけを材料にし、内側の評価結果は含めない（`push_dml_where_predicate`）。
+//! - 連結曖昧性（`"ab"+"c"` と `"a"+"bc"`）を排すため、[`HashInputBuilder`] は可変長フィールドへ長さ
+//!   プレフィクス（4 バイト LE）を付け、先頭にドメイン分離タグ＋操作種別タグ（1 バイト）を置く。
+//! - 複数行を 1 ハッシュへ連結する [`for_typed_insert_batch`] は、列データが次の行の固定長フィールドへ
+//!   「はみ出して」再解釈され得るため行ごとの列数プレフィクスを付ける。1 ハッシュ = 1 行の操作は対象外。
+//! - [`push_dml_assignments`] は `VECTOR(dim)` 列の判定にスキーマの列型を読むが、`VECTOR` 列の型は
+//!   変更できない（`ProtectedColumn`）ので同一要求は同一ハッシュを保つ。
 //!
-//! 依存追加なし: 本タスクは自動運転で実行されユーザー承認を得られないため、
-//! 依存追加（`.claude/rules/dependency-policy.md`）を避ける安全側の判断として
-//! SHA-256 をこのモジュール内で安全 Rust により自作実装する（`unsafe` 不使用）。
-//! FIPS 180-4 の公開テストベクタで正当性を機械検証する（下部 `tests` モジュール）。
-//!
-//! ## 正規化（canonical 化）の方針
-//!
-//! ハッシュ入力は**クライアント要求由来の内容のみ**から構成し、DB の現在状態
-//! （既存行の有無・削除対象集合等）に依存する値を含めない。これにより、同一の
-//! クライアント要求が再送された場合は常に同一ハッシュへ決定的に写像される
-//! （再送検知の前提条件）。
-//!
-//! ## 行識別の材料（Issue #2196。ポインタ: TABLE-23・RECOVER-10）
-//!
-//! `id: u64` を取る `for_*`（`for_insert_encoded`・`for_insert_batch_encoded`・
-//! `for_typed_insert*`・`for_typed_upsert*`・`for_update_encoded`・`for_update_columns*`・
-//! `for_delete`）の `id` は**要求由来の行識別値（従来方式では `id` 列＝主キー値）**であり、
-//! 行ストアの物理 rowid（[`crate::storage::rowid::RowId`]）は決して材料にしない。サーバー側の
-//! 採番値を混ぜると同一要求の再送で別ハッシュになり `23505` が `22023` に化けるため、上の
-//! 「DB 状態由来の値を含めない」の帰結である。シグネチャが `u64` のままなのは意図的で
-//! （`RowId` は `u64` へ暗黙変換できない）、出力バイト列は移行前後で不変
-//! （golden: `id_based_hash_layouts_are_golden_across_rowid_migration` ほか）。
-//! 述語形（`for_*_where*`）は行識別子を持たない構文形のため影響を受けない。
-//!
-//! 連結曖昧性（例: `"ab"+"c"` と `"a"+"bc"` が同一バイト列になる事故）を構造的に
-//! 排除するため、[`HashInputBuilder`] はすべての可変長フィールドへ長さプレフィクス
-//! （4 バイト LE）を付けてから連結する。先頭にドメイン分離タグ（固定文字列）＋
-//! 操作種別タグ（1 バイト）を置き、他コンテキストでの SHA-256 利用や操作種別間の
-//! 衝突を避ける。
-//!
-//! 長さプレフィクスだけでは**複数行を 1 ハッシュへ連結する**操作（[`for_typed_insert_batch`]）
-//! の行境界までは一意に定まらない（ある行の列データが次の行の固定長フィールドへ
-//! 「はみ出して」再解釈され得る。codex-review P1 指摘・PR #823）。1 ハッシュ = 1 行
-//! （列データが常に入力全体の末尾）の操作（[`for_typed_insert`]・
-//! [`for_replace_by_text_key`]）はこの曖昧性の対象外のため、対応は
-//! [`for_typed_insert_batch`] のドキュメント（行ごとの列数プレフィクス）に限定する。
-//!
-//! 呼び出し元は `crate::tenant::*_unchecked`（6 箇所。TASK-93 の台帳追記と同一の
-//! write トランザクション内でハッシュ計算済みの値を渡す設計）。各操作種別の入力
-//! レイアウトは対応する `for_*` 関数のコメントを参照。
-//!
-//! Issue #1061: [`push_dml_assignments`] は述語形 `UPDATE` の `SET` 割当を
-//! ハッシュする際、対象列がスキーマ上 `VECTOR(dim)` かどうかを `TableSchema`
-//! から読む（`VECTOR` 列への `String` 割当をタグ 5・f32 LE 列へ正準化する
-//! ため）。これは「列型」への依存であり、先例は [`for_typed_insert`] の
-//! スキーマ列順依存（`ALTER TABLE ADD COLUMN` を挟んでも列名基準で解決する
-//! ため不変。PR #248）と同じ性質——列の**型**は `ALTER TABLE MODIFY COLUMN`
-//! でも `VECTOR` 列については変更できない（`ProtectedColumn` で拒否。
-//! `docs/design/alter-table-drop-modify-column.md` D3）ため、この依存も
-//! 「同一クライアント要求は常に同一ハッシュ」という不変条件を壊さない。
-//!
-//! `encode_row` を経由する操作種別（挿入・バッチ挿入・更新）は、呼び出し元が
-//! **1 回だけ** `encode_row` した結果（`&[u8]`）を受け取る `for_*_encoded` 系を
-//! production から呼ぶ（Issue #397。encoded バイト列は台帳ハッシュと redb 書き込みの
-//! 双方で共有され、以前存在した「ハッシュ計算用と書き込み用でそれぞれ 1 回ずつ、
-//! 合計 2 回 `encode_row` する」二重実行を排除する）。`RowInput` を受けて内部で
-//! `encode_row` する旧形（`for_insert`／`for_insert_batch`／`for_update`）は
-//! `#[cfg(test)]` の参照実装として残し、`for_*_encoded` との等価性テストにのみ使う。
+//! ## 行識別の材料（TABLE-23）
+//! `id: u64` を取る `for_*` の `id` は**要求由来の行識別値**で、行ストアの物理 rowid
+//! （[`crate::storage::rowid::RowId`]）は材料にしない（採番値を混ぜると再送で `23505` が `22023` に化ける）。
 
 use crate::crypto::sha256::Sha256;
 use crate::row_codec::Value;
@@ -220,16 +168,14 @@ enum OpTag {
 /// 長さプレフィクス付きフィールド連結でハッシュ入力を組み立てるビルダー
 /// （本モジュールドキュメントの「正規化の方針」参照）。
 ///
-/// Issue #399: 内部を `Vec<u8>`（バッチ全体を一度連結し、`finish` でさらに
-/// パディング用に全体を複製する二重コピー構造）から [`Sha256`] のストリーミング
-/// 更新へ置換した。各 `push_*` は `Sha256::update` を直接呼ぶため、バッチ全体
-/// （数百 KB 規模）を保持する中間バッファは存在しない。出力（ダイジェスト）は
-/// 旧実装（`#[cfg(test)] sha256_reference`）と等価であることをテストで機械検証する。
+/// 内部は [`Sha256`] のストリーミング更新で、各 `push_*` が `Sha256::update` を直接呼ぶため
+/// バッチ全体（数百 KB 規模）を保持する中間バッファは持たない。出力は一括処理版の参照実装
+/// （`#[cfg(test)]`）とダイジェストが等価であることをテストで検証する。
 struct HashInputBuilder(Sha256, bool);
 
 impl HashInputBuilder {
     /// 直列化した式がセッション TimeZone に依存しうる（`TIMESTAMPTZ` リテラル・`timezone()`）と
-    /// 印を付ける（`push_dml_expr` が呼ぶ。分割実行の TZ 混入判定が読む。Issue #1576）。
+    /// 印を付ける（`push_dml_expr` が呼ぶ。分割実行の TZ 混入判定が読む）。
     fn mark_tz_dependent(&mut self) {
         self.1 = true;
     }
@@ -276,15 +222,11 @@ impl HashInputBuilder {
     }
 }
 
-/// [`HashInputBuilder`] の参照実装（Issue #399 以前の一括処理版。バッチ全体を
-/// `Vec<u8>` へ都度 `extend_from_slice` で連結し、`finish` で [`sha256_reference`]
-/// （パディングのため全体をもう一度複製する二重コピー構造）を 1 回呼ぶ）。
-/// `#[cfg(test)]`。本番経路は経由しない（理由は [`for_insert`] 参照）。同じ
-/// `push_bytes`／`push_u64` 呼び出しパターンを共有する [`for_insert_batch_encoded_reference`]
-/// から、production の [`HashInputBuilder`]（ストリーミング版）と同一のフィールド
-/// 境界（行ごとに `push_u64` 1 回＋ `push_bytes` 1 回）で A/B 計測できるようにする
-/// （codex-review 指摘・PR #419: 単一の巨大バッファへの 1 回 `update` 呼び出しでは
-/// 本番経路〔行・フィールド単位の多数回 `update`〕を再現しない）。
+/// [`HashInputBuilder`] の一括処理版の参照実装（バッチ全体を `Vec<u8>` へ連結し、`finish` で
+/// `sha256_reference` を 1 回呼ぶ）。`#[cfg(test)]`。本番経路は経由しない（理由は [`for_insert`] 参照）。
+/// [`for_insert_batch_encoded_reference`] が、production と同一のフィールド境界（行ごとに
+/// `push_u64` 1 回＋`push_bytes` 1 回）で A/B 計測できるよう同じ呼び出しパターンを共有する
+/// （単一の巨大バッファへの 1 回 `update` では行・フィールド単位の多数回 `update` を再現しない）。
 #[cfg(test)]
 struct HashInputBuilderReference(Vec<u8>);
 
@@ -782,21 +724,15 @@ fn push_vector(b: &mut HashInputBuilder, vector: &[f32]) -> Result<(), StorageEr
 }
 
 /// スキーマの非 `VECTOR` 列（列名, 値）ペア列から、`Value::Null` の列を除外して
-/// 列名＋値の順に連結する（TASK-101・RECOVER-10 追加修正。cursor bugbot 指摘・
-/// PR #248: `sql::parser::bind_insert`/`bind_file_insert` は列値配列を
-/// `schema.columns.len()` 幅・位置インデックス基準で構築するため、間に
-/// `ALTER TABLE ADD COLUMN`（常に nullable。`catalog::alter_table_add_column`
-/// 参照）が挟まると同一クライアント要求の再送でも配列幅・各列の位置がずれ、
-/// 位置ベースでハッシュ化すると内容一致のはずの再送が不一致
-/// （`OperationIdContentMismatch`・`22023`）に誤判定されてしまう）。
+/// 列名＋値の順に連結する。`sql::parser::bind_insert`/`bind_file_insert` は列値配列を
+/// `schema.columns.len()` 幅・位置基準で構築するため、間に `ALTER TABLE ADD COLUMN`
+/// （常に nullable）が挟まると同一要求の再送でも各列の位置がずれ、位置ベースのハッシュでは
+/// 内容一致の再送が不一致（`OperationIdContentMismatch`・`22023`）に誤判定される。
 ///
-/// 列の**位置ではなく名前**で連結することで、新規追加列（クライアントの元の
-/// 文には現れない → 束縛時は常に `Value::Null` で埋まる）を素通しで除外し、
-/// 既存列だけの並びをスキーマ変更前後で不変に保つ。クライアントが既存の
-/// nullable 列へ明示的に `NULL` を送った場合と、その列がまだスキーマに存在
-/// しなかった場合とで同一ハッシュになるが、いずれも永続化される行の内容
-/// （`row_codec::encode_scalar_columns` が書く当該列のプレゼンスバイト）は
-/// 同一であり、内容一致判定の観点で区別する必要はない。
+/// 位置ではなく**名前**で連結することで、新規追加列（束縛時は常に `Value::Null`）を除外し、
+/// 既存列だけの並びをスキーマ変更前後で不変に保つ。既存 nullable 列への明示的 `NULL` と
+/// 「その列がまだ無かった」場合は同一ハッシュになるが、永続化される行の内容
+/// （`row_codec::encode_scalar_columns` が書くプレゼンスバイト）は同一なので区別不要。
 fn push_named_scalar_columns(
     b: &mut HashInputBuilder,
     columns: &[(&str, &Value)],
@@ -811,13 +747,10 @@ fn push_named_scalar_columns(
     Ok(())
 }
 
-/// `insert_row_unchecked` 用（TASK-101 対象経路 1）。入力: `(id, encoded_row)`。
+/// `insert_row_unchecked` 用。入力: `(id, encoded_row)`。
 /// `encoded_row` は [`crate::storage::encode_row`] の出力（`tenant_id`・`visibility`・
-/// `embedding`・`metadata` を含む正準表現）を**呼び出し元が 1 回だけ計算した結果**
-/// （Issue #397。以前は本関数が内部で `encode_row` し、呼び出し元が redb 書き込み用に
-/// 同じ行をもう一度 `encode_row` していた二重実行を、呼び出し元が事前エンコードした
-/// 結果をここと redb 書き込みの双方で共有する形に変更した。ハッシュ入力バイト列の
-/// レイアウトは変更前と完全一致する）。
+/// `embedding`・`metadata` を含む正準表現）を**呼び出し元が 1 回だけ計算した結果**で、
+/// ハッシュと redb 書き込みの双方で共有する（`encode_row` の二重実行を避ける）。
 pub(crate) fn for_insert_encoded(id: u64, encoded_row: &[u8]) -> Result<ContentHash, StorageError> {
     let mut b = HashInputBuilder::new(OpTag::Insert);
     b.push_u64(id);
@@ -825,20 +758,18 @@ pub(crate) fn for_insert_encoded(id: u64, encoded_row: &[u8]) -> Result<ContentH
     Ok(b.finish())
 }
 
-/// [`for_insert_encoded`] の参照実装（`RowInput` から内部で `encode_row` する旧形。
-/// production からは呼ばれず、`for_insert_encoded` との等価性テストのみに使うため
-/// `#[cfg(test)]`。Issue #353 が `sql/udf_call::eval` を同様の位置づけで残置した
-/// 運用に倣う）。
+/// [`for_insert_encoded`] の参照実装（`RowInput` から内部で `encode_row` する形）。
+/// production からは呼ばれず、等価性テストのみに使うため `#[cfg(test)]`。
 #[cfg(test)]
 pub(crate) fn for_insert(id: u64, row: &RowInput<'_>) -> Result<ContentHash, StorageError> {
     let encoded = encode_row(row)?;
     for_insert_encoded(id, &encoded)
 }
 
-/// `insert_rows_unchecked` 用（TASK-101 対象経路 2）。バッチ全体で 1 ハッシュ。
+/// `insert_rows_unchecked` 用。バッチ全体で 1 ハッシュ。
 /// 入力: 要求記載順の `(id, encoded_row)` 列（順序も入力に含める。並び替えた同一集合の
 /// 再送を意図的に区別する設計）。`encoded_row` は呼び出し元が事前に 1 回だけ
-/// `encode_row` した結果（[`for_insert_encoded`] と同じ理由。Issue #397）。
+/// `encode_row` した結果（[`for_insert_encoded`] と同じ理由）。
 pub(crate) fn for_insert_batch_encoded(rows: &[(u64, &[u8])]) -> Result<ContentHash, StorageError> {
     let count = u32::try_from(rows.len())
         .map_err(|_| StorageError::Codec("content hash batch too large".to_string()))?;
@@ -867,10 +798,9 @@ pub(crate) fn for_insert_batch(rows: &[(u64, RowInput<'_>)]) -> Result<ContentHa
 }
 
 /// [`for_insert_batch_encoded`] と同一のフィールド境界（行ごとに `push_u64` 1 回＋
-/// `push_bytes` 1 回）を、[`HashInputBuilderReference`]（Issue #399 以前の一括処理版）
-/// で計算する A/B 計測専用の参照実装。`#[cfg(test)]`。`encoded_row` は呼び出し元が
-/// 用意した `&[u8]` をそのまま受け取り、production の `for_insert_batch_encoded` と
-/// 引数・呼び出しパターンを完全に揃える（codex-review 指摘・PR #419）。
+/// `push_bytes` 1 回）を、[`HashInputBuilderReference`]（一括処理版）で計算する A/B 計測専用の
+/// 参照実装。`#[cfg(test)]`。`encoded_row` は呼び出し元が用意した `&[u8]` をそのまま受け取り、
+/// production の `for_insert_batch_encoded` と引数・呼び出しパターンを揃える。
 #[cfg(test)]
 fn for_insert_batch_encoded_reference(rows: &[(u64, &[u8])]) -> Result<ContentHash, StorageError> {
     let count = u32::try_from(rows.len())
@@ -884,26 +814,19 @@ fn for_insert_batch_encoded_reference(rows: &[(u64, &[u8])]) -> Result<ContentHa
     Ok(b.finish())
 }
 
-/// `insert_typed_row_unchecked` 用（TASK-101 対象経路 3）。入力: `id`・`visibility`・
-/// `VECTOR` 列の埋め込み・非 `VECTOR` 列の（列名, 値）ペア列（`Value::Null` は
-/// [`push_named_scalar_columns`] が除外する）。操作種別タグは [`OpTag::Insert`] を
-/// 共有する（行形 `INSERT` と宣言的 `INSERT` は同じ「新規挿入」操作であり、経路の
-/// 違いでハッシュ空間を分ける必要がない）。
+/// `insert_typed_row_unchecked` 用。入力: `id`・`visibility`・`VECTOR` 列の埋め込み・非 `VECTOR`
+/// 列の（列名, 値）ペア列（`Value::Null` は [`push_named_scalar_columns`] が除外する）。操作種別
+/// タグは [`OpTag::Insert`] を共有する（行形と宣言的 `INSERT` は同じ「新規挿入」で、経路の違いで
+/// ハッシュ空間を分けない）。
 ///
-/// [`for_insert`] と異なり `storage::encode_row`（`schema.columns.len()` 幅の
-/// `row_codec::encode_scalar_columns` 出力を `metadata` に含む正準表現）を経由
-/// **しない**（cursor bugbot 指摘・PR #248。[`push_named_scalar_columns`]
-/// ドキュメント参照）。呼び出し元 `tenant::insert_typed_row_unchecked` は
-/// `values`（`sql::parser::bind_insert` が現在のスキーマ幅で構築した配列）から
-/// 列名付きペアを組み立てて渡す。
+/// [`for_insert`] と異なり `storage::encode_row` を経由**しない**（理由は
+/// [`push_named_scalar_columns`] 参照）。呼び出し元 `tenant::insert_typed_row_unchecked` は
+/// `values`（`sql::parser::bind_insert` が現在のスキーマ幅で構築した配列）から列名付きペアを
+/// 組み立てて渡す。
 ///
-/// `visibility` はハッシュ入力に明示的に含める（codex-review P1・cursor bugbot
-/// 指摘・PR #248: `insert_typed_row_unchecked` が実際に永続化する行には
-/// `visibility` が含まれるが、旧実装では `id`・embedding・非 `VECTOR` 列しか
-/// ハッシュへ渡していなかった。そのため同一 `(tenant, table, operation_id)` で
-/// 内容は同一のまま `visibility` だけを変えた再送が、内容不一致の `22023` では
-/// なく内容一致の `23505` と誤判定されてしまう。`for_replace_by_text_key` と
-/// 同様に [`crate::storage::Visibility::to_byte`] で 1 バイトへ写像して連結する）。
+/// `visibility` はハッシュ入力に明示的に含める（[`crate::storage::Visibility::to_byte`] で 1 バイト
+/// へ写像。`for_replace_by_text_key` と同様）。含めないと、内容が同一で `visibility` だけが違う
+/// 再送が内容不一致の `22023` ではなく `23505` と誤判定される（永続化される行は `visibility` を持つ）。
 pub(crate) fn for_typed_insert(
     id: u64,
     visibility: Visibility,
@@ -1003,33 +926,20 @@ pub(crate) type TypedInsertIdentityExprBatchRow<'a> =
 /// タプルの並びそのもの。`tenant.rs` からも参照する）。
 pub(crate) type TypedInsertBatchRow<'a> = (u64, Visibility, &'a [f32], &'a [(&'a str, &'a Value)]);
 
-/// `insert_typed_rows_unchecked` 用（Issue #771・TASK-178・NOSQL-6。TASK-101・
-/// RECOVER-10 の型付き挿入経路をバッチへ拡張したもの）。1 つの `operation_id` が
-/// 要求記載順の複数行をまとめて覆う点は [`OpTag::InsertBatch`]（[`for_insert_batch_encoded`]
-/// と共有するタグ。「新規挿入をバッチでまとめて行う」操作として同じ操作種別に
-/// 属する）で表す。入力: 要求記載順の `(id, visibility, embedding, 非 VECTOR 列の
-/// 列名付きペア列)`。各行のハッシュ材料は [`for_typed_insert`] と同一の組み立て
-/// （`push_u64(id)` → `push_u8(visibility)` → [`push_vector`] → 列数プレフィクス →
-/// [`push_named_scalar_columns`]）を行ごとに連結する（列名ベース・PR #248 の教訓を
-/// 踏襲。`ALTER TABLE ADD COLUMN` を挟んだ再送でも列幅がずれない）。並び替えた
-/// 同一集合の再送は意図的に区別する（[`for_insert_batch_encoded`] と同じ設計。
-/// 件数プレフィクスに続けて行ごとのフィールドを連結する）。
+/// `insert_typed_rows_unchecked` 用（NOSQL-6。型付き挿入経路のバッチ版）。1 つの `operation_id` が
+/// 要求記載順の複数行を覆う点は [`OpTag::InsertBatch`]（[`for_insert_batch_encoded`] と共有）で表す。
+/// 入力: 要求記載順の `(id, visibility, embedding, 非 VECTOR 列の列名付きペア列)`。各行の材料は
+/// [`for_typed_insert`] と同一（`push_u64(id)` → `push_u8(visibility)` → [`push_vector`] →
+/// 列数プレフィクス → [`push_named_scalar_columns`]）で、列名ベースのため `ALTER TABLE ADD COLUMN` を
+/// 挟んだ再送でも列幅がずれない。並び替えた同一集合の再送は意図的に区別する（件数プレフィクスに
+/// 続けて行ごとのフィールドを連結する）。
 ///
-/// 行境界の曖昧性回避（codex-review P1 指摘・PR #823）: [`push_named_scalar_columns`]
-/// は 1 行分の列を「列数を明示しない、末尾まで連結するだけ」の形式で書く。
-/// [`for_typed_insert`]／[`for_replace_by_text_key`] のように 1 ハッシュ = 1 行
-/// （列データが常に入力全体の末尾）ならこれで一意に復元できるが、本関数は複数行を
-/// 1 ハッシュへ連結するため、ある行の列データが**次の行**の `id`／`visibility`／
-/// `embedding` 長さへ「はみ出して」再解釈されても、`push_bytes` の長さプレフィクス
-/// 契約自体は内部的に自己無矛盾なまま別の行分割として復元できてしまい、異なる
-/// 行数・列配置を持つ 2 つのバッチが同一バイト列（同一ハッシュ）に還元されうる
-/// （回帰テスト `for_typed_insert_batch_rejects_row_boundary_reinterpretation`
-/// 参照）。この曖昧性は行ごとの列**数**を明示すれば解消するため、
-/// [`push_named_scalar_columns`] 自体（[`for_typed_insert`]／[`for_replace_by_text_key`]
-/// も共有する既存レイアウト）は変更せず、本関数（Issue #771 で新設された
-/// バッチ入力レイアウトのみ）に列数プレフィクス（`Value::Null` 除外後の非 NULL 列数。
-/// `push_named_scalar_columns` が実際に書き込む列数と一致させる）を追加する形で
-/// 閉じる。
+/// 行境界の曖昧性回避: [`push_named_scalar_columns`] は列数を明示せず末尾まで連結するだけなので、
+/// 複数行を 1 ハッシュへ連結すると、ある行の列データが**次の行**の `id`／`visibility`／`embedding`
+/// 長さへ「はみ出して」再解釈され、行数・列配置の異なる 2 つのバッチが同一ハッシュに還元されうる
+/// （回帰テスト `for_typed_insert_batch_rejects_row_boundary_reinterpretation`）。そこで
+/// [`push_named_scalar_columns`] 自体（[`for_typed_insert`]／[`for_replace_by_text_key`] と共有する
+/// レイアウト）は変えず、本関数だけが行ごとの非 NULL 列数プレフィクス（実際に書く列数と一致）を加える。
 pub(crate) fn for_typed_insert_batch(
     rows: &[TypedInsertBatchRow<'_>],
 ) -> Result<ContentHash, StorageError> {
@@ -1231,36 +1141,26 @@ fn push_upsert_header(
     Ok(())
 }
 
-/// `tenant::upsert_typed_rows_unchecked` 用（SQL-20・TASK-193、Issue #872）。
-/// `INSERT ... ON CONFLICT (id) DO NOTHING | DO UPDATE SET ...` を単一の
-/// 「新規挿入かもしれないし更新かもしれない」操作として、[`OpTag::Upsert`]
-/// タグの下でハッシュ化する（[`OpTag::Insert`]／[`OpTag::Update`] のいずれとも
-/// 共有しない専用タグ。同一 `VALUES` でも plain `INSERT`／`DO NOTHING`／
-/// `DO UPDATE`／`SET` 内容差は必ず異なるハッシュになる——衝突分岐そのものを
-/// 先頭で `push_u8` してから行データを連結するため）。
+/// `tenant::upsert_typed_rows_unchecked` 用（SQL-20）。`INSERT ... ON CONFLICT (id) DO NOTHING |
+/// DO UPDATE SET ...` を単一の「新規挿入かもしれないし更新かもしれない」操作として、専用タグ
+/// [`OpTag::Upsert`]（[`OpTag::Insert`]／[`OpTag::Update`] と共有しない）の下でハッシュ化する。
+/// 衝突分岐を先頭で `push_u8` してから行データを連結するため、同一 `VALUES` でも plain `INSERT`・
+/// `DO NOTHING`・`DO UPDATE`・`SET` 内容差は必ず別ハッシュになる。
 ///
-/// 入力レイアウト: `push_u8(action_tag)`（`(id)` 対象: `0` = DO NOTHING、
-/// `1` = DO UPDATE。UNIQUE 対象〔Issue #1074〕: `2` = DO NOTHING、
-/// `3` = DO UPDATE——`(id)` 対象と同一 `VALUES`／同一 action でも異なる
-/// ハッシュになることを action tag の時点で保証する）→ UNIQUE 対象のみ
-/// `push_raw(target_column_count)` に続けて対象列名を解決した制約の宣言順で
-/// `push_bytes(column_name)`（`(a,b)` と `(b,a)` は同じ制約に解決されるため
-/// 同一の並びになり、同一ハッシュになる） → DO UPDATE のみ
-/// `push_raw(assignment_count)` に続けて各割当を宣言順で
-/// `push_bytes(target_column_name)` → `push_u8(value_kind)`（`0` = `EXCLUDED`、
-/// `1` = リテラル）→ `EXCLUDED` なら `push_bytes(src_column_name)`、リテラル
-/// なら [`push_value`] → その後は [`for_typed_insert_batch`] と**完全に同一**の
-/// 行データレイアウト（件数プレフィクス＋行ごとの `(id, visibility, embedding,
-/// 列数プレフィクス, 列名付きスカラー列)`）を連結する。単一行 UPSERT も
-/// `rows.len() == 1` としてこのレイアウトを使う（`for_typed_insert` へは
-/// 委譲しない——plain `INSERT` と同一 `operation_id` での UPSERT 再送を
-/// `OpTag` の違いで機械的に内容不一致〔`22023`〕として検出させるため）。
-/// 行境界の曖昧性回避（[`for_typed_insert_batch`] ドキュメント参照）は行数
-/// プレフィクスを持つ本レイアウトにもそのまま適用される。
+/// 入力レイアウト:
+/// - `push_u8(action_tag)`: `(id)` 対象は `0` = DO NOTHING・`1` = DO UPDATE、UNIQUE 対象は
+///   `2` = DO NOTHING・`3` = DO UPDATE（同一 `VALUES`／action でも対象の違いを tag で区別する）。
+/// - UNIQUE 対象のみ: `push_raw(target_column_count)` と、解決した制約の宣言順の
+///   `push_bytes(column_name)`（`(a,b)` と `(b,a)` は同じ制約に解決され同一ハッシュ）。
+/// - DO UPDATE のみ: `push_raw(assignment_count)` と、各割当を宣言順に
+///   `push_bytes(target_column_name)` → `push_u8(value_kind)`（`0` = `EXCLUDED`・`1` = リテラル）→
+///   `EXCLUDED` なら `push_bytes(src_column_name)`、リテラルなら [`push_value`]。
+/// - 行データ: [`for_typed_insert_batch`] と**完全に同一**のレイアウト（行境界の曖昧性回避も同じ）。
+///   単一行も `rows.len() == 1` でこれを使い、`for_typed_insert` へは委譲しない（plain `INSERT` と
+///   同一 `operation_id` の UPSERT 再送を `OpTag` の違いで `22023` として検出するため）。
 ///
-/// `target` が [`UpsertHashTarget::RowId`] の場合、出力バイト列は本 Issue
-/// （#1074）導入前と**完全に同一**（golden テストで固定。`for_typed_upsert_
-/// row_id_layout_is_stable` 参照）。
+/// `target` が [`UpsertHashTarget::RowId`] の出力バイト列は従来と**完全に同一**
+/// （golden: `for_typed_upsert_row_id_layout_is_stable`）。
 pub(crate) fn for_typed_upsert(
     target: &UpsertHashTarget<'_>,
     action: &UpsertHashAction<'_>,
@@ -1713,48 +1613,26 @@ pub(crate) fn for_delete(id: u64) -> ContentHash {
     b.finish()
 }
 
-/// `tenant::update_row_columns_unchecked` 用（Issue #865・SQL-17・TASK-191。
-/// 部分更新 `UPDATE <table> SET <col> = <lit>[, ...] WHERE id = <n>` の実行結線が
-/// 使う専用ハッシュ。既存の [`for_update_encoded`]（`update_row_unchecked` が使う
-/// 全行置換 API 向け。マージ後の行全体を対象）とは意図的に別 [`OpTag`] を持たせる
-/// （ドメイン分離。同一 `operation_id` を全行置換 UPDATE と部分更新 UPDATE の
-/// 双方で使い回した場合に、内容が実質同じでも異なる操作として `22023` へ倒す）。
+/// `tenant::update_row_columns_unchecked` 用（SQL-17）。部分更新
+/// `UPDATE <table> SET <col> = <lit>[, ...] WHERE id = <n>` の専用ハッシュ。全行置換 API 向けの
+/// [`for_update_encoded`] とは別 [`OpTag`]（両者で同一 `operation_id` を使い回した再送は `22023`）。
 ///
-/// 入力はクライアント要求由来の内容のみ（DB の現在状態＝マージ後の行内容には
-/// 依存しない。本モジュールドキュメント「正規化の方針」参照）: `id` と、SET 句に
-/// 書かれた（列名, 値）ペア列を**呼び出し元が渡した順のまま**（本関数自身は
-/// 並べ替えない）連結する。列の位置ではなく名前で連結する理由は
-/// [`push_named_scalar_columns`] と共有する（`ALTER TABLE ADD COLUMN` 耐性）。
+/// 入力はクライアント要求由来の内容のみ: `id` と、SET 句の（列名, 値）ペア列を**渡された順のまま**
+/// （並べ替えない）連結する。列名で連結する理由は [`push_named_scalar_columns`] と共通。SET 句の
+/// 全列数（NULL 列を含む）を先頭にプレフィクスするため、列挙順・列数とも一意に復元できる。
 ///
-/// `Value::Null` 列の扱い（Issue #1525・SQL-41・RECOVER-10）: INSERT 系と異なり
-/// UPDATE の SET では「列を書かない＝値を保持」と「`SET col = NULL`＝値を消す」で
-/// 意味が違うため、NULL 列も列数プレフィクスと本体（列名＋タグ 0）の双方に含める。
-/// これにより `SET a='x', b=NULL` と `SET a='x'`、`SET b=NULL` と `SET b='NULL'`
-/// （Text タグ 1）がそれぞれ別 hash になり、同一 `operation_id` での内容違い再送を
-/// `23505`（適用済み）と誤判定せず `22023` へ倒す（fail-closed）。NULL を含まない
-/// 入力のバイト列は変更前と完全に同一（golden テストで固定）。
+/// `Value::Null` 列（SQL-41）: SET では「列を書かない＝値を保持」と「`SET col = NULL`＝値を消す」で
+/// 意味が違うため、NULL 列も列数プレフィクスと本体（列名＋タグ 0）に含める。`SET a='x', b=NULL` と
+/// `SET a='x'`、`SET b=NULL` と `SET b='NULL'`（Text タグ 1）は別 hash になり、内容違いの再送を
+/// `23505` と誤判定せず `22023` へ倒す（fail-closed）。NULL を含まない入力のバイト列は従来と同一（golden）。
 ///
-/// 旧レイアウト（NULL 除外）で記録済みの台帳エントリ（NoSQL `update` の JSON `null`
-/// 経由でのみ生成されうる）に対して `legacy_hashes` は**意図して使わない**。NULL を
-/// 含まない入力では新旧レイアウトが同一バイト列のため、旧 hash を受理すると
-/// 「`SET a='x'` で記録済みの operation_id に `SET a='x', b=NULL` を再送すると
-/// `23505`」という本 Issue が塞ぐ衝突そのものが再発する。アップグレード前に記録された
-/// NULL 入り NoSQL update の再送は `22023` になる（fail-closed・クライアントに可視）。
+/// NULL 除外の旧レイアウトで記録済みのエントリに `legacy_hashes` は**意図して使わない**。NULL を含まない
+/// 入力では新旧が同一バイト列のため、旧 hash を受理すると `SET a='x'` で記録済みの operation_id への
+/// `SET a='x', b=NULL` の再送が `23505` になり、塞いだ衝突が再発する（NULL 入り NoSQL update の再送は `22023`）。
 ///
-/// 呼び出し元 `tenant::update_row_columns_unchecked` は表層をまたいだ再送の
-/// 判定を安定させるため、以降の台帳記録・照合にはスキーマの列 index 順へ
-/// 正規化した列スライスを渡す（`for_typed_insert` がスキーマ列順を渡す既存契約と
-/// 同じ考え方。Issue #876 レビュー指摘）。加えて、この正規化を導入する**前**に
-/// 台帳へ記録されたエントリ（SET 句の宣言順のままハッシュ計算されている）とも
-/// 照合できるよう、宣言順のまま呼び出した本関数の結果を `legacy_hash` として
-/// `ledger::record_in_txn_accepting` へ渡す（互換性の詳細は呼び出し元のコメント
-/// 参照）。本関数自体はどちらの用途で呼ばれても同じ「渡された順のまま連結する」
-/// 契約のままであり、`for_update_columns_differs_by_declared_order` で固定した
-/// 単体契約は変えていない。
-///
-/// 行境界の曖昧性回避（[`for_typed_insert_batch`] と同じ理由）: 本関数は 1 回の
-/// 呼び出しで 1 行分の SET 句しか扱わないが、SET 句の列**数**（NULL 列を含む全列数）を
-/// 先頭にプレフィクスすることで、列挙順・列数のいずれについても一意に復元できる。
+/// 呼び出し元は台帳の記録・照合にスキーマ列 index 順へ正規化した列スライスを渡し、正規化前の宣言順の
+/// エントリとは宣言順の結果を `legacy_hash` として `ledger::record_in_txn_accepting` へ渡して照合する。
+/// 本関数自体は常に「渡された順のまま連結する」（`for_update_columns_differs_by_declared_order` で固定）。
 pub(crate) fn for_update_columns(
     id: u64,
     columns: &[(&str, &Value)],
@@ -1821,34 +1699,11 @@ pub(crate) fn for_update_columns_with_exprs(
     Ok(b.finish())
 }
 
-/// `replace_typed_rows_by_text_key`（ファイル形 `INSERT` の置換経路）用（TASK-101
-/// 対象経路 6）。入力: `(key_column, key_value, visibility, path, body,
-/// template_columns)`。削除対象集合・採番される id 等の DB 状態由来の値に加え、
-/// **チャンク化・埋め込み結果（`replace_typed_rows_by_text_key` へ渡る
-/// 派生済み行データ）も含めない**（codex-review P1 指摘・PR #248。`chunking`
-/// 設定や `Embedder` の応答は同一のクライアント要求に対しても実行時に変わり得る
-/// ため、これらをハッシュへ含めると再送の内容一致判定が偽陰性
-/// （`OperationIdContentMismatch` の誤検出）を起こす。ハッシュ入力は
-/// クライアントが `INSERT` 文で実際に送った値
-/// （`path`・`body`・その他の Text 列値＝`template_columns`。`path`/`body`/VECTOR
-/// 列は `sql::parser::bind_file_insert` により `template_columns` 由来の
-/// `template_values` 中で常に `Value::Null` に正規化済みのため、`path`/`body` は
-/// 別引数として明示的に渡す）のみから決定的に構成する。本モジュールドキュメント
-/// 「正規化の方針」参照。
-///
-/// `template_values`（`schema.columns.len()` 幅・位置インデックス基準の配列）を
-/// 直接ハッシュしない（cursor bugbot 指摘・PR #248。[`push_named_scalar_columns`]
-/// ドキュメント参照: `ALTER TABLE ADD COLUMN` を挟むと同一クライアント要求の
-/// 再送でも配列幅・位置がずれる）。呼び出し元 `tenant::replace_typed_rows_by_text_key`
-/// が現在のスキーマから（列名, 値）ペアへ変換して渡す。
-/// `truncate_tables_unchecked`（SQL-22。`TRUNCATE TABLE <table> USING
-/// OPERATION_ID '<id>'`）用。入力: なし（台帳キー自体が `(tenant, table,
-/// operation_id)` でテーブル名を既に一意に識別しており、TRUNCATE 要求は
-/// クライアント由来の可変フィールドをテーブル名以外に持たないため、他の
-/// `for_*` と異なり本体に何も追記しない。同一 `operation_id` への TRUNCATE
-/// 再送は常に内容一致となり `23505`（`DuplicateOperationId`）に収束する
-/// （`22023` は構造的に到達不能だが、他操作と同じハッシュ機構を再利用することで
-/// 台帳照合の実装を一貫させる）。
+/// `truncate_tables_unchecked`（SQL-22。`TRUNCATE TABLE <table> USING OPERATION_ID '<id>'`）用。
+/// 入力: なし。台帳キー自体が `(tenant, table, operation_id)` でテーブル名を一意に識別し、
+/// TRUNCATE 要求はテーブル名以外に可変フィールドを持たないため、本体に何も追記しない。
+/// 同一 `operation_id` への再送は常に内容一致で `23505`（`DuplicateOperationId`）に収束する
+/// （`22023` は到達不能だが、他操作と同じハッシュ機構を使い台帳照合の実装を一貫させる）。
 pub(crate) fn for_truncate() -> ContentHash {
     HashInputBuilder::new(OpTag::Truncate).finish()
 }
@@ -1908,6 +1763,18 @@ pub(crate) fn for_truncate_tables_restart_identity(
     Ok(b.finish())
 }
 
+/// `replace_typed_rows_by_text_key`（ファイル形 `INSERT` の置換経路）用。入力:
+/// `(key_column, key_value, visibility, path, body, template_columns)`。DB 状態由来の値（削除対象集合・
+/// 採番される id 等）に加え、**チャンク化・埋め込み結果（派生済み行データ）も含めない**。`chunking` 設定や
+/// `Embedder` の応答は同一要求でも実行時に変わり得るため、含めると再送の内容一致判定が偽陰性
+/// （`OperationIdContentMismatch` の誤検出）を起こす。ハッシュ入力はクライアントが `INSERT` 文で実際に送った値
+/// （`path`・`body`・その他の Text 列値＝`template_columns`）だけから決定的に構成する。`path`/`body`/VECTOR 列は
+/// `sql::parser::bind_file_insert` により `template_values` 中で常に `Value::Null` へ正規化済みのため、
+/// `path`/`body` は別引数で渡す。
+///
+/// `template_values`（`schema.columns.len()` 幅・位置基準の配列）は直接ハッシュしない（理由は
+/// [`push_named_scalar_columns`]）。呼び出し元 `tenant::replace_typed_rows_by_text_key` が現在のスキーマから
+/// （列名, 値）ペアへ変換して渡す。
 pub(crate) fn for_replace_by_text_key(
     key_column: &str,
     key_value: &str,
@@ -1936,46 +1803,25 @@ fn dml_hash_field_too_large() -> crate::sql::allowlist::SqlSurfaceError {
     crate::sql::allowlist::SqlSurfaceError::payload_too_large("content hash field too large")
 }
 
-/// 述語つき `UPDATE ... WHERE`（SQL-19・TASK-192、Issue #871・対象ビヘイビア:
-/// RECOVER-11）の内容照合ハッシュ。ADR `docs/design/multi-row-dml-operation-id.md`
-/// （Issue #868）§4 のレイアウトをそのまま実装する。
+/// 述語つき `UPDATE ... WHERE`（SQL-19・RECOVER-11）の内容照合ハッシュ。レイアウトは
+/// ADR `docs/design/multi-row-dml-operation-id.md` §4。
 ///
-/// 他の `for_*` と異なり、本関数（および [`for_delete_where`]）は
-/// `sql::allowlist::WherePredicate`・`sql::udf_call::UdfRegistry` を直接受け取る
-/// （ADR §4.2 が提案するシグネチャをそのまま採用）。`WHERE` の構文形（束縛前）を
-/// ハッシュ源にする契約（ADR §4.4「構文段 AST を直接ハッシュする理由」）上、
-/// `recovery` モジュールが `sql` モジュールへ依存する形になるが、`sql` は既に
-/// `recovery`（`content_hash`・`ledger`・`required_op_id`）へ依存しているため、
-/// 同一クレート内のモジュール参照としてはどちらの向きも許容される（Rust が
-/// 禁止するのはクレート単位の循環のみ）。
+/// 他の `for_*` と異なり、本関数（と [`for_delete_where`]）は `sql::allowlist::WherePredicate`・
+/// `sql::udf_call::UdfRegistry` を直接受け取る（`WHERE` の構文形〔束縛前〕をハッシュ源にする契約。
+/// ADR §4.4）。
 ///
-/// 入力: `table`（テーブル名）・`assignments`（`SET` 句の宣言順 `(列名, リテラル)`
-/// 対応。`ValidatedPredicateUpdate::assignments()` が保持する順序そのまま）・
-/// `where_predicates`（`WHERE` 句の宣言順。同じく並べ替えない）・`udf_registry`
-/// （呼び出し元セッションの `UdfRegistry`。`WHERE` 式中の `Call` を解決するために
-/// 使う。ADR §4.4.1）。
+/// 入力: `table`・`assignments`・`where_predicates`（いずれも宣言順で並べ替えない）・`udf_registry`
+/// （呼び出し元セッションの `UdfRegistry`。`WHERE` 式中の `Call` の解決に使う。ADR §4.4.1）。
 ///
-/// **計算位置（ADR §5.1 からの意図的な変更）**: ADR は `bind_update_form`／
-/// `bind_predicate_delete` の内部で計算し束縛済み型（`BoundPredicateUpdate`／
-/// `BoundPredicateDelete`）へ保持させることを推奨するが、これらの型の
-/// コンストラクタ（`pub fn new`／`pub(crate) fn new`）は既に固定された引数
-/// （束縛済み `MetadataFilter`／`BoundExpr`）を取り、生の `WherePredicate`／
-/// `UdfRegistry` を経由しない別入口（NoSQL 表層直接構築、Issue #876）を将来
-/// 持つ設計であるため、これらの型へ `content_hash` フィールドを追加すると
-/// `new` の契約が割れる。本実装は `core.rs::EngineCore`（`Validated*` 形と
-/// `session.udfs()` の両方を持つ唯一の呼び出し元）が束縛の直前に 1 回だけ
-/// 呼び出し、`sql::exec::execute_predicate_update`／`execute_predicate_delete`
-/// へ `&ContentHash` として渡す（詳細は `docs/design/predicate-dml-exec.md`
-/// 参照）。
+/// 計算位置: ADR §5.1 の推奨（`bind_*` 内で計算し束縛済み型へ保持）は採らない。それらの型の
+/// コンストラクタは束縛済みの引数を取り、生の `WherePredicate`／`UdfRegistry` を経由しない別入口
+/// （NoSQL 表層直接構築）を持つ設計のため、`content_hash` フィールドを足すと契約が割れる。
+/// `core.rs::EngineCore` が束縛の直前に 1 回だけ呼び、`&ContentHash` として実行へ渡す
+/// （`docs/design/predicate-dml-exec.md`）。
 ///
-/// **エラー型（ADR §4.2 からの意図的な変更）**: ADR は `StorageError` を返す
-/// シグネチャを示すが、本実装は `sql::allowlist::SqlSurfaceError` を直接返す。
-/// WASM UDF 呼び出しの拒否（ADR §4.4.1「WASM UDF は本節の対象外」）は
-/// `wire_code` を伴う SQL 表層のエラーであり、`StorageError` には対応する
-/// variant が存在しない。ADR は ERR-2 分類として `0A000` を挙げているが、
-/// `sql::allowlist::SqlSurfaceError` には `0A000` を返す variant が存在しない
-/// （`grep -n '"0A000"' crates/engine/src/sql/allowlist.rs` で不在を確認済み。
-/// `0A000` は NoSQL 表層の op 許可リスト専用）ため、本実装は
+/// エラー型: `StorageError` ではなく `sql::allowlist::SqlSurfaceError` を直接返す。WASM UDF 呼び出しの
+/// 拒否（ADR §4.4.1）は `wire_code` を伴う SQL 表層のエラーで、`StorageError` に対応する variant が
+/// ない。`SqlSurfaceError` に `0A000` の variant はない（`0A000` は NoSQL 表層の op 許可リスト専用）ため、
 /// `SqlSurfaceError::unsupported`（許可形状外・`42601`）へ写像する。
 pub(crate) fn for_update_where(
     table: &str,
@@ -2032,8 +1878,7 @@ fn cast_target_is_timestamptz_array(ty: &crate::sql::cast::CastType) -> bool {
 }
 
 /// 分割実行（再開で別接続から同一 operation_id が再送される）の内容照合へ、セッション TimeZone を
-/// 含める。再開時に別の TimeZone で残りの行へ別の条件・値を適用しないための fail-closed
-/// （Issue #1575・#1576 レビュー指摘）。含めるのは TZ に依存しうる文だけ: 表が `TIMESTAMPTZ` 列を持つ、
+/// 含める。再開時に別の TimeZone で残りの行へ別の条件・値を適用しないための fail-closed。含めるのは TZ に依存しうる文だけ: 表が `TIMESTAMPTZ` 列を持つ、
 /// または式に `TIMESTAMPTZ` リテラル・`timezone()` がある（TIMESTAMP 列との混在比較や代入変換も
 /// 暗黙にセッション TZ を使うため、列を持たない表でも対象）。UTC では入力を変えず、TimeZone
 /// 導入前に永続化された中断ジョブの再送（同一 SQL・同一 operation_id・UTC）の互換を保つ。
@@ -2313,24 +2158,19 @@ fn push_dml_assignments(
                 b.push_u8(3);
                 b.push_u8(u8::from(*v));
             }
-            // `InsertLiteral::Null`（Issue #889 レビュー指摘・PR #1014。
-            // `bind_set_assignments` が nullable 列向けに追加した SQL `NULL`
+            // `InsertLiteral::Null`（`bind_set_assignments` が nullable 列向けに持つ SQL `NULL`
             // 表現）。述語つき `UPDATE ... WHERE`・分割実行（本関数の呼び出し元）は
-            // Issue #1524（SQL-41）で `SET col = NULL` が SQL 表層から到達するため、
-            // NULL を区別する決定的なタグ 4 を割り当てる。
+            // `SET col = NULL` が SQL 表層から到達する（SQL-41）ため、NULL を区別する
+            // 決定的なタグ 4 を割り当てる。
             InsertLiteral::Null => {
                 b.push_u8(4);
             }
-            // `InsertLiteral::Vector`（Issue #896 レビュー指摘・PR #1038。
-            // NoSQL 表層 `insert`／`update` op の `insert.rs`／`update.rs::
-            // map_set_assignments` が JSON 配列から直接構築する variant）。
-            // 述語つき `UPDATE ... WHERE`（本関数の呼び出し元）の `SET` は
-            // NoSQL 表層の `filter` 形からは現状到達しないが（`update.rs` の
-            // `map_set_assignments` は `where`〔単一行 `id` 完全一致形〕専用）、
-            // `filter` 結線（#871 系）後は同じタグ 5 で到達しうる。
-            // Issue #1061: 上の `InsertLiteral::String` 分岐が `VECTOR` 列を
-            // `Canonical` モードで同じタグ 5・[`push_vector`] レイアウトへ
-            // 正規化しているため、SQL 表層 `'[1,2,3]'` と NoSQL 表層
+            // `InsertLiteral::Vector`（NoSQL 表層 `insert`／`update` op が JSON 配列から直接
+            // 構築する variant）。述語つき `UPDATE ... WHERE`（本関数の呼び出し元）の `SET` は
+            // NoSQL 表層の `filter` 形からは現状到達しないが（`update.rs::map_set_assignments` は
+            // `where`〔単一行 `id` 完全一致形〕専用）、`filter` 結線後は同じタグ 5 で到達しうる。
+            // 上の `InsertLiteral::String` 分岐が `VECTOR` 列を `Canonical` モードで同じタグ 5・
+            // [`push_vector`] レイアウトへ正規化しているため、SQL 表層 `'[1,2,3]'` と NoSQL 表層
             // `[1,2,3]` は表層を跨いでも同一 `content_hash` になる。
             InsertLiteral::Vector(values) => {
                 b.push_u8(5);
@@ -3173,13 +3013,10 @@ fn push_dml_expr(
             push_dml_expr(b, lhs, params)?;
             push_dml_expr(b, pattern, params)?;
         }
-        // タグ 10（対象ビヘイビア: SQL-26。Issue #920。ADR §4.4 タグ表に追記）。
-        // `DATE`／`TIMESTAMP` を型バイト（0/1）で区別してから内部表現（LE）を
-        // 連結する。同じ暦日を表す `DATE '2024-01-01'` と
-        // `TIMESTAMP '2024-01-01 00:00:00'` を型バイトで区別しないと、日付だけが
-        // 異なる DML と衝突しないことは保証できても、型違いの 2 リテラルが
-        // 同じハッシュになってしまう（RECOVER-10 の要件: 内容が異なる DML は
-        // 異なるハッシュを持つ）。
+        // タグ 10（SQL-26。ADR §4.4 タグ表）。`DATE`／`TIMESTAMP` を型バイト（0/1）で
+        // 区別してから内部表現（LE）を連結する。同じ暦日を表す `DATE '2024-01-01'` と
+        // `TIMESTAMP '2024-01-01 00:00:00'` を区別しないと、型違いの 2 リテラルが
+        // 同じハッシュになる（RECOVER-10: 内容が異なる DML は異なるハッシュを持つ）。
         Expr::DateLiteral(days) => {
             b.push_u8(10);
             b.push_u8(0);
@@ -3344,7 +3181,7 @@ fn push_dml_expr(
             b.push_bytes(ty.to_sql().as_bytes())
                 .map_err(|_| dml_hash_field_too_large())?;
             // `CAST(... AS timestamptz[])` は offset なしの要素をセッション TimeZone で解釈するため、
-            // 対象表の列型に依らず TZ 依存と印を付ける（Issue #3233 レビュー指摘）。
+            // 対象表の列型に依らず TZ 依存と印を付ける。
             if cast_target_is_timestamptz_array(ty) {
                 b.mark_tz_dependent();
             }
@@ -4364,9 +4201,9 @@ mod tests {
     }
 
     // チャンク化・埋め込みの結果（行データそのもの）が変わっても、クライアント
-    // 要求（path/body/template_values）が同一なら同一ハッシュ（P1 修正のピン留め:
-    // codex-review 指摘・PR #248。`chunking` 設定や `Embedder` の応答差でハッシュが
-    // 変わると、同一要求の再送が `OperationIdContentMismatch` に誤判定される）。
+    // 要求（path/body/template_values）が同一なら同一ハッシュ（`chunking` 設定や
+    // `Embedder` の応答差でハッシュが変わると、同一要求の再送が
+    // `OperationIdContentMismatch` に誤判定される）。
     #[test]
     fn for_replace_by_text_key_is_independent_of_chunking_and_embedding_output() {
         let lang = Value::Text("en".to_string());
@@ -4392,8 +4229,7 @@ mod tests {
         assert_eq!(h1, h2);
     }
 
-    // cursor bugbot 指摘・PR #248 のピン留め: `ALTER TABLE ADD COLUMN`（常に
-    // nullable）で新規列が追加されても、それに触れていないクライアント要求の
+    // `ALTER TABLE ADD COLUMN`（常に nullable）で新規列が追加されても、それに触れていないクライアント要求の
     // 再送ハッシュは不変（新規列は Value::Null として渡り、
     // push_named_scalar_columns が素通しで除外するため）。
     #[test]
@@ -4588,9 +4424,8 @@ mod tests {
         assert_ne!(h_int, h_big);
     }
 
-    // codex-review P1・cursor bugbot 指摘（PR #248）の回帰固定: visibility のみが
-    // 異なる再送は、内容一致（23505）ではなく内容不一致（22023）として区別できな
-    // ければならない（RECOVER-10 の内容照合契約）。
+    // visibility のみが異なる再送は、内容一致（23505）ではなく内容不一致（22023）として
+    // 区別できなければならない（RECOVER-10 の内容照合契約）。
     #[test]
     fn for_typed_insert_differs_by_visibility() {
         let embedding = [1.0_f32, 2.0, 3.0];
@@ -4733,7 +4568,7 @@ mod tests {
         assert_eq!(h_before, h_after);
     }
 
-    // codex-review P1 指摘（PR #823）の回帰固定: 行境界を示す列数プレフィクスが
+    // 回帰固定: 行境界を示す列数プレフィクスが
     // 無いと、ある行の列データが「次の行」の `id`／`visibility`／`embedding` 長さへ
     // 意図的にはみ出す形で再解釈でき、実際には異なる行 id 集合へ書き込む 2 つの
     // バッチが同一バイト列（同一ハッシュ）へ還元されてしまう。
@@ -4840,9 +4675,9 @@ mod tests {
         assert_eq!(h_new, h_ref);
     }
 
-    // [`for_insert_batch_encoded_reference`]（Issue #399 以前の一括処理版・A/B 計測
-    // 専用）が production の [`for_insert_batch_encoded`]（ストリーミング版）と
-    // 同一ダイジェストを返すことをピン留めする（codex-review 指摘・PR #419）。
+    // [`for_insert_batch_encoded_reference`]（一括処理版・A/B 計測専用）が production の
+    // [`for_insert_batch_encoded`]（ストリーミング版）と同一ダイジェストを返すことを
+    // ピン留めする。
     #[test]
     fn for_insert_batch_encoded_reference_matches_streaming() {
         let encoded_a: Vec<u8> = (0..300u32).map(|i| (i % 256) as u8).collect();
@@ -5199,12 +5034,11 @@ mod tests {
     // recovery::content_hash::tests::sha256_streaming_vs_reference_manual_timing
     // -- --ignored --nocapture` で実行する。
     //
-    // codex-review 指摘（PR #419）: 従来はここで事前構築済みの 500KB 単一バッファへ
-    // `update`/一括ハッシュを 1 回だけ呼んでおり、本番経路（`HashInputBuilder` が
-    // 行・フィールド単位で `push_u64`／`push_bytes` を多数回呼ぶ）を再現していなかった。
-    // 本版は `for_insert_batch_encoded`（本番。ストリーミング）と
-    // `for_insert_batch_encoded_reference`（旧・一括処理版。同じ行・フィールド境界を
-    // 共有する `#[cfg(test)]` 参照実装）を、同一の 1,000 行入力へ通す形で比較する。
+    // 単一バッファへの 1 回の `update` では本番経路（`HashInputBuilder` が行・フィールド単位で
+    // `push_u64`／`push_bytes` を多数回呼ぶ）を再現しない。そのため
+    // `for_insert_batch_encoded`（本番。ストリーミング）と `for_insert_batch_encoded_reference`
+    // （一括処理版。同じ行・フィールド境界を共有する `#[cfg(test)]` 参照実装）を、
+    // 同一の 1,000 行入力へ通して比較する。
     #[test]
     #[ignore = "手動計測専用（CI 非配線。--ignored --nocapture で明示実行する）"]
     fn sha256_streaming_vs_reference_manual_timing() {
@@ -6155,7 +5989,7 @@ mod tests {
     /// 定義時点で必ず小文字へ正規化する（`sql::udf_call::define_function` の
     /// `normalized_params`）ため、`push_dml_where_predicates` の UDF 定義
     /// セクション自体が大文字小文字を畳み込む必要性を検証できていなかった
-    /// （codex-review P1 指摘。`define_function` を経由しない場合でも定義
+    /// （`define_function` を経由しない場合でも定義
     /// セクションの直列化自体が大文字小文字を畳み込む契約であることを、正規化を
     /// 経由しない [`crate::sql::udf_call::insert_raw_definition_for_test`] で
     /// 直接ピン留めする）。
@@ -6733,7 +6567,7 @@ mod tests {
         assert_ne!(h1, h4, "differing scale must not collapse to the same hash");
     }
 
-    /// Issue #1544（codex P1）: SET 右辺の `n / 2` と `n / 2.0` は束縛段で整数除算と
+    /// SET 右辺の `n / 2` と `n / 2.0` は束縛段で整数除算と
     /// 倍精度除算に分かれるため、content hash も区別する（同一なら再送扱いになる）。
     #[test]
     fn update_set_expr_hash_distinguishes_integer_and_decimal_literal() {
@@ -6750,7 +6584,7 @@ mod tests {
         assert_eq!(hash(&div("2")), hash(&div("2")));
     }
 
-    /// Issue #1430（codex P1）: f64 で往復できる数値リテラル（小数・指数表記・先頭ドット
+    /// f64 で往復できる数値リテラル（小数・指数表記・先頭ドット
     /// 形を含む）は従来どおりタグ 1＋f64 ビット列で直列化され、既存の台帳ハッシュを変えない。
     /// f64 で往復できない十進値（`1` と `1.0000000000000001` 等）と 2^53 超の整数は
     /// タグ 11＋正規化十進文字列になり、互いに区別される。
@@ -6796,7 +6630,7 @@ mod tests {
     }
 
     /// TIMESTAMPTZ 列を持つテーブルの分割実行 UPDATE は、セッション TimeZone が違えば
-    /// 別ハッシュ（再開時の別解釈を内容不一致にする。Issue #1575 レビュー指摘）。持たない
+    /// 別ハッシュ（再開時の別解釈を内容不一致にする）。持たない
     /// テーブルでは TimeZone に依らず同一。
     #[test]
     fn partitioned_update_hash_includes_session_time_zone_only_for_timestamptz_tables() {
@@ -6835,7 +6669,7 @@ mod tests {
     }
 
     /// TIMESTAMPTZ 列を持たない表でも、`CAST(... AS timestamptz[])` を含む分割実行 UPDATE の
-    /// SET 式はセッション TimeZone が違えば別ハッシュ（Issue #3233 レビュー指摘）。
+    /// SET 式はセッション TimeZone が違えば別ハッシュ。
     #[test]
     fn partitioned_update_hash_includes_time_zone_for_timestamptz_array_cast() {
         use crate::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -6871,7 +6705,7 @@ mod tests {
     }
 
     /// TIMESTAMP 列のみの表でも、3 引数 `date_trunc` を含む分割実行 UPDATE は
-    /// セッション TimeZone が違えば別ハッシュ（Issue #1576 レビュー指摘）。
+    /// セッション TimeZone が違えば別ハッシュ。
     #[test]
     fn partitioned_update_hash_includes_time_zone_for_three_arg_date_trunc() {
         use crate::catalog::{ColumnDef, ColumnType, TableSchema};
