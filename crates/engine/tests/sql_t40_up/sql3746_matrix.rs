@@ -210,6 +210,39 @@ fn cascade_reaching_a_matview_is_rejected_without_writes() {
     assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
 }
 
+/// matview の事前拒否が対象解決の誤りを隠さない: 不在（`IF EXISTS` なし）は `42P01`、種別違い（ビュー）は `42809` を
+/// autocommit と同じ SQLSTATE で返す。`IF EXISTS` の不在は読み飛ばし、matview の道連れだけが `0A000` になる。
+#[test]
+fn cascade_precheck_keeps_name_resolution_errors() {
+    let (core, _g) = new_core("sql3746-matview-resolve");
+    prepare(&core);
+    auto_ok(&core, "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t");
+    auto_ok(&core, "CREATE VIEW s.v AS SELECT id FROM s.u");
+    for sql in [
+        "DROP TABLE s.nosuch, s.t CASCADE",
+        "DROP TABLE s.v, s.t CASCADE",
+        "DROP TABLE s.t, s.nosuch CASCADE",
+    ] {
+        let base = shown(&auto_as(&core, "alice", sql));
+        assert!(
+            base.starts_with("42P01") || base.starts_with("42809"),
+            "{sql}: {base}"
+        );
+        let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+        let r = tx(&core, &mut session, &mut txn, sql);
+        assert_eq!(shown(&r), base, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    let r = tx(
+        &core,
+        &mut session,
+        &mut txn,
+        "DROP TABLE IF EXISTS s.nosuch, s.t CASCADE",
+    );
+    assert_eq!(shown(&r), format!("0A000: {MSG_MATVIEW}"));
+}
+
 /// 同じ Tx で作った SCHEMA 配下の表も DROP でき、COMMIT 後には何も残らない。
 #[test]
 fn table_created_in_the_same_transaction_can_be_dropped() {

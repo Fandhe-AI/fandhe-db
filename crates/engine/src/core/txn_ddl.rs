@@ -1193,7 +1193,11 @@ impl EngineCore {
         if stmt.behavior == crate::catalog::DropBehavior::Cascade
             && self
                 .storage
-                .drop_tables_cascade_reaches_matview_in_txn(write_txn, &stmt.table_names)
+                .drop_tables_cascade_reaches_matview_in_txn(
+                    write_txn,
+                    &stmt.table_names,
+                    stmt.if_exists,
+                )
                 .map_err(crate::sql::ddl::map_drop_table_error)?
         {
             return Err(SqlSurfaceError::transaction_feature_not_supported(

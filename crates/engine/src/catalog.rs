@@ -19783,13 +19783,16 @@ impl Storage {
     /// `DROP TABLE ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #3746）。
     /// Tx 内の SCHEMA 配下の `DROP TABLE` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
     /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れは #3632・#3703 が未決のため先取りしない）。
-    /// 実在する表だけを根にし（不在・種別違いは本体の判定に任せる）、本体と同じ `enumerate_drop_dependents_with`
-    /// （中断確認つき）で閉包を取る。依存を正確に検証できない（`conservative`）ときは本体が `2BP01` にするため偽を返す。
-    /// 列挙の失敗は呼び出し元が本体と同じ写像で伝える。何も書かない。
+    /// 対象の解決は本体（`drop_tables_collecting_sequences` の Phase 1）と同じ順序・同じ誤りで行い、
+    /// 種別違いは `WrongObjectKind`（`42809`）、`IF EXISTS` なしの不在は `TableNotFound`（`42P01`）で返す
+    /// （matview の事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在だけを読み飛ばす。
+    /// 閉包は本体と同じ `enumerate_drop_dependents_with`（中断確認つき）で取る。依存を正確に検証できない
+    /// （`conservative`）ときは本体が `2BP01` にするため偽を返す。列挙の失敗は呼び出し元が本体と同じ写像で伝える。何も書かない。
     pub(crate) fn drop_tables_cascade_reaches_matview_in_txn(
         &self,
         write_txn: &redb::WriteTransaction,
         table_names: &[String],
+        if_exists: bool,
     ) -> Result<bool> {
         let mut roots: Vec<dependency::DropTarget> = Vec::new();
         for name in table_names {
@@ -19798,9 +19801,14 @@ impl Storage {
                 || index_name_exists_in_txn(write_txn, name)?
                 || materialized_view_exists_in_txn(write_txn, name)?
                 || sequence::sequence_exists_in_txn(write_txn, name)?
-                || !table_exists_in_txn(write_txn, name)?
             {
-                continue;
+                return Err(CatalogError::WrongObjectKind(name.clone()));
+            }
+            if !table_exists_in_txn(write_txn, name)? {
+                if if_exists {
+                    continue;
+                }
+                return Err(CatalogError::TableNotFound(name.clone()));
             }
             let root = dependency::DropTarget::Table(name.clone());
             if !roots.contains(&root) {
