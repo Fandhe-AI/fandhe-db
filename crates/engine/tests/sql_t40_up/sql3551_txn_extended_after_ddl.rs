@@ -742,7 +742,6 @@ fn partitioned_dml_through_extended_path_after_ddl_is_25001() {
 
 /// 取り消した・削除した列を指す INSERT は、Parse 時点の検証をすり抜けても Execute で必ず失敗し、行を書かない。
 #[test]
-// tracked: #3697
 fn insert_naming_a_rolled_back_or_dropped_column_fails_and_writes_nothing() {
     for rollback_to in [true, false] {
         let (core, _guard) = new_core("sql3551-missing-column");
@@ -789,9 +788,14 @@ fn insert_naming_a_rolled_back_or_dropped_column_fails_and_writes_nothing() {
         let result = bind(&core, &session, &txn, &insert, &[text("1"), text("x")])
             .and_then(|portal| execute(&core, "alice", &mut session, &mut txn, &portal));
         let err = result.expect_err("the column no longer exists");
-        // 列が消えると `$n` の推論型が `Text` へ倒れ、公告済みの型と食い違うため再 Parse の照合で 0A000
-        // （PG17 は 42703。いずれも拒否で、行は書かない）。
-        assert_eq!(err.wire_code(), "0A000", "rollback_to={rollback_to}");
+        // 列が消えると `$n` の推論型が列から外れるため、再 Parse の照合が PG17 と同じ `42703` で拒否する
+        // （Issue #3824。固定文言で列名・表名は含まない。行は書かない）。
+        assert_eq!(err.wire_code(), "42703", "rollback_to={rollback_to}");
+        assert_eq!(
+            err.to_string(),
+            "column referenced by the prepared statement no longer exists; re-prepare the statement",
+            "rollback_to={rollback_to}"
+        );
         let _ = simple(&core, "alice", &mut session, &mut txn, "ROLLBACK");
         assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
     }

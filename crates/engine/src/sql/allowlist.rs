@@ -1477,6 +1477,11 @@ pub enum SqlSurfaceError {
     /// 返す）。ERR-6: `42703`。`FROM` なしでは参照可能な表が無く全識別子が一律に
     /// 未定義のため存在情報を示さないが、識別子名は応答へ含めない固定文言とする。
     ColumnReferenceWithoutFrom,
+    /// 準備済み文が参照していた列が、同じ Tx の DDL（`DROP COLUMN`・列を足した後の `ROLLBACK TO` 等）で
+    /// 消えた（Issue #3824・SQL-80 のポインタ。再 Parse の照合 `refresh_prepared_src_view` が返す）。
+    /// ERR-6: `42703`。PostgreSQL の再計画が返す `42703` に揃えつつ、列名・表名・SCHEMA 名は応答へ含めない
+    /// 固定文言とする（他テナントの存在情報を漏らさない）。
+    PreparedColumnVanished,
     /// `CHECK` 制約（TABLE-16・TASK-204、Issue #906）が宣言する述語を、書き込もう
     /// とした行の値が満たさない。ERR-6: `23514`。
     /// [`crate::tenant::TenantWriteError::CheckViolation`] の写像。制約名のみを
@@ -2242,7 +2247,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedWindow { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedColumn { .. }
-            | SqlSurfaceError::ColumnReferenceWithoutFrom => ErrorClass::UndefinedColumn,
+            | SqlSurfaceError::ColumnReferenceWithoutFrom
+            | SqlSurfaceError::PreparedColumnVanished => ErrorClass::UndefinedColumn,
             SqlSurfaceError::CheckViolation { .. } => ErrorClass::CheckViolation,
             SqlSurfaceError::WithCheckOptionViolation => ErrorClass::WithCheckOptionViolation,
             SqlSurfaceError::ForeignKeyViolation => ErrorClass::ForeignKeyViolation,
@@ -2694,6 +2700,13 @@ impl std::fmt::Display for SqlSurfaceError {
                 write!(
                     f,
                     "column references are not allowed in a SELECT without FROM"
+                )
+            }
+            // 名前を補間しない固定文言（Issue #3824）。
+            SqlSurfaceError::PreparedColumnVanished => {
+                write!(
+                    f,
+                    "column referenced by the prepared statement no longer exists; re-prepare the statement"
                 )
             }
             // 制約名のみを含む固定文言（行の値・id・テナントは含めない。

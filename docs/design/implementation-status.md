@@ -2529,6 +2529,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
 - production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
 
+## Issue #3824（feat(engine): DDL 済みの Tx で消えた列を指す INSERT・UPDATE の SQLSTATE を PG17 の実測に揃える。SQL-80 のポインタ。親 #3697）
+
+- 決定: 再 Parse の照合が `$n` の型の食い違いを見つけたとき（Tx の版が食い違う場合に限る）、消えた列は名前を含まない固定文言の `42703`（`SqlSurfaceError::PreparedColumnVanished`）、Parse 時の型で再解析した結果が型の食い違いなら `42804`・`42883` を返す。それ以外は従来の `0A000`。拒否の地点は変えず受理は広げない。実装は `crates/engine/src/core/refresh_param_diag.rs`
+- 意図的な差として記録: Describe(S) は Bind と同じ拒否（PG17 は成功）、COMMIT の後の autocommit の `DROP COLUMN` は Execute で `42703`（PG17 は Bind）。理由は `docs/design/explicit-transaction.md` の「#3824 の実装記録」
+- テスト: engine は `sql3824_vanished_column.rs`（4 形 × INSERT・UPDATE × 宣言の有無、`ROLLBACK TO` の復帰、対照、3 テナント）、`sql3745_*`・`sql3551` の期待値と注記を更新。wire-server は `sql3745_txn_param_type_change.rs` に Tx の中の `42703`・`42804` と `E` からの復帰を追加
+- 波及: `sql3745_param_type_matrix.rs` の 4 セル（宣言なしの TEXT→BIGINT の INSERT・UPDATE・WHERE、BIGINT→TEXT の WHERE）も PG17 の SQLSTATE へ変わった（受理は増えない）。受理は #3823
+- 変えていないもの: 依存・`unsafe`・CI 構成（公開 API は `SqlSurfaceError` に variant を 1 つ追加）
+
 **Issue #3855（docs(design): 引用符つきの予約語の表名（null・user など）の PostgreSQL 17 との差を実機で確かめて記録する。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「PG17 との差」節の「後続の記録（#3855）」）**: 依存・`unsafe`・公開 API・CI 構成・production コード・ドライバ・テストの変更なし。
 
 - シナリオ: `scripts/pg17_compare/txn_ddl/` に `quoted_reserved_` の 8 名前（`true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`）と対照 `control` の 9 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
