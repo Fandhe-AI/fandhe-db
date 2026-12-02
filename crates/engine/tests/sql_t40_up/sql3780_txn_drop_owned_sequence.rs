@@ -229,12 +229,12 @@ fn follow_ups_match_the_committed_oracle() {
             tx_ok(&core, &mut s, &mut txn, ddl);
             let got = reduce(tx(&core, &mut s, &mut txn, &q));
             assert_eq!(got, want, "{ddl} / {q}");
-            if !got.starts_with("0A000") {
+            if !got.contains("after DDL inside a transaction block") {
                 accepted += 1;
             }
         }
     }
-    // 固定文言の `0A000` で閉じていない（受理側へ倒れている）。
+    // 固定文言の拒否で閉じていない（受理側へ倒れている）。
     assert!(accepted > DDLS.len() * 20, "accepted={accepted}");
 }
 
