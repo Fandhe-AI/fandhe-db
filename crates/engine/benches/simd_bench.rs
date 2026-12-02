@@ -1,76 +1,23 @@
-//! 性能・Recall 受け入れ基準の回帰ベンチ（TASK-127。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-127・対象ビヘイビア CORE-3, CORE-4, SEARCH-4）。CORE-5（対照エンジン比較）は
-//! `contrast_bench.rs`（同じく TASK-127・Issue #176）が独立バイナリとして判定する
-//! （failure domain 分離。同ファイル冒頭コメント参照）。
+//! 性能・Recall 受け入れ基準の回帰ベンチ（TASK-127。`docs/spec/05-tasks.md`・CORE-3, CORE-4,
+//! SEARCH-4）。CORE-5 は failure domain 分離のため `contrast_bench.rs` が独立して判定する。
 //!
-//! 実測対象は `ParallelSearchProvider`（TASK-126・スレッド並列）が `kernel::dot` 経由で
-//! 呼び出す TASK-156（CORE-14・Issue #109・PR #202）の実行時検出 SIMD カーネル
-//! （AVX2+FMA・AVX-512・NEON。`isa::current().dot` へ委譲）であり、スレッド並列化と
-//! SIMD 化の双方が乗った実測になる（`parallel_search.rs`・`isa.rs` モジュール冒頭の
-//! コメント参照）。ファイル名は当初 `simd_bench.rs` だったが、PR #143（TASK-127）
-//! 導入時点では SIMD カーネルが未実装だったため実態に合わせて `parallel_bench.rs` へ
-//! 改名していた。TASK-156 で SIMD カーネルが入ったことを受け、本 Issue（#177）で
-//! `simd_bench.rs` へ戻し、検出 ISA の記録・CORE-4 参照の真のスカラー逐次和への
-//! 差し替えを行う（詳細は各セクション参照）。
+//! 実測対象は `ParallelSearchProvider`（スレッド並列）が `kernel::dot` 経由で呼ぶ実行時検出
+//! SIMD カーネル。基準未達なら非ゼロ終了する回帰ゲートで、`bench.yml` から実行する
+//! （時間依存の値を混ぜないため `make ci` の対象外）。
 //!
-//! `parallel_smoke.rs`（TASK-126 の手動計測スモーク）と異なり、本ベンチは数値基準との
-//! 突き合わせまで行い、基準未達なら非ゼロ終了する回帰ゲートとして機能する
-//! （`harness/accept.rs` の判定ヘルパを利用）。`.github/workflows/bench.yml`
-//! （週次 schedule + workflow_dispatch による実行）から実行される想定で、`make ci` の
-//! 対象にはしない（時間依存の測定値を CI アサーションへ混ぜない既存方針。
-//! `parallel_smoke.rs` と同一）。
+//! - ISA: 検出 ISA を [`EnvReport`] へ記録する。[`engine::isa::DetectedIsa::Scalar`] の環境は
+//!   SIMD 経路が測定不能として fail-closed で非ゼロ終了する（ISA を上書きする手段は設けない）。
+//! - CORE-3・SEARCH-4: p95 が上限以下（[`max_p95_from_env`]）。出力行に検出 ISA を併記する。
+//! - CORE-4: 実測対象と `harness::scalar_reference::top_k_ids_scalar`（真のスカラー逐次和の
+//!   総当たり）の Top-k 一致率が下限以上（[`min_recall_from_env`]）。`CpuScalarProvider` も
+//!   SIMD カーネルを使うため、参照には使わない。
+//! - 診断 A/B（[`harness::ab::run_ab`]）: SIMD+並列経路と単一スレッドのスカラー参照の比。Top-k
+//!   選出等の差も乗るため SIMD 単独の効果ではない。合否に数えず、専用の小さい件数
+//!   （`DIAG_AB_ROW_COUNT`）と下限の反復回数で実行する（`bench.yml` のタイムアウト対策）。
 //!
-//! - 冒頭で検出 ISA を [`EnvReport`] へ記録する（`sql_c1_bench.rs` と同一パターン）。
-//!   `isa::current().isa()` が [`engine::isa::DetectedIsa::Scalar`] を返す環境
-//!   （SIMD 拡張なし）では SIMD 経路が測定不能＝判定不能として fail-closed で
-//!   非ゼロ終了する（GitHub ホステッド x86_64 runner は AVX2+FMA 以上・aarch64 は
-//!   常に NEON を検出するため実運用で恒常 red にはならない。ISA を上書きする
-//!   環境変数・フラグは意図的に設けない——`isa.rs`「CORE-12 との整合」節参照）。
-//! - CORE-3・SEARCH-4: p95 レイテンシが上限以下であること（[`max_p95_from_env`]）。
-//!   出力行に検出 ISA を併記する。
-//! - CORE-4: `ParallelSearchProvider`（SIMD+並列・実測対象）と
-//!   `harness::scalar_reference::top_k_ids_scalar`（`engine::isa::dot_scalar` による
-//!   真のスカラー逐次和の総当たり参照）の Top-k 一致率が下限以上であること
-//!   （[`min_recall_from_env`]）。旧実装は参照に `CpuScalarProvider` を使っていたが、
-//!   同 provider も TASK-156 以降 `kernel::dot` 経由で SIMD カーネルを使うため
-//!   「SIMD+並列 vs SIMD+逐次」（スレッド分割の整合確認。`tests/parallel_search.rs`
-//!   側で別途担保済み）にしかならず、SIMD 演算順序（レーン分割・FMA）による丸め差を
-//!   含む「SIMD 経路 vs 真のスカラー逐次和」という CORE-4 本来の判定になっていな
-//!   かった（`harness::scalar_reference` モジュール冒頭コメント参照）。
-//! - CORE-5（対照エンジン接続）は本ファイルでは判定しない。`contrast_bench.rs` が
-//!   `contrast-bench` feature 限定の独立バイナリとして実測・判定する（Issue #176。
-//!   対照エンジン側の C++ FFI ビルド障害を CORE-3/CORE-4 のゲートへ波及させない
-//!   failure domain 分離。同ファイル冒頭コメント参照）。
-//! - 診断 A/B（[`harness::ab::run_ab`]）: `ParallelSearchProvider`（SIMD+並列）と
-//!   単一スレッドの真のスカラー参照（総当たり）を比較する。**この比較は SIMD 単独の
-//!   効果を分離したものではない**（codex-review 指摘対応）。A 側はスレッド並列化・
-//!   `TopKSelector`（`kernel.rs`）を経由し、B 側は単一スレッド・独立実装の
-//!   Top-k 選出（`harness::scalar_reference`）を経由するため、`median_ratio` には
-//!   SIMD カーネル差に加えて並列化効果・Top-k 選出アルゴリズム差・割り当て/ソート量の
-//!   差も乗る。ここで可視化しているのは「エンドツーエンドの SIMD 並列経路 vs
-//!   スカラー参照経路」の実測比であり、内積カーネルのみを差し替えた SIMD 単独効果の
-//!   測定ではない点に注意する。合否には数えない（`sql_c1_bench.rs::diagnostic_ab`
-//!   と同型）。CORE-3/CORE-4 とは別に `DIAG_AB_ROW_COUNT`（小さい専用件数）・
-//!   プロトコル下限ちょうどの反復回数（warmup 20 回・計測 20 回）を使う
-//!   （Issue #177 codex-review 指摘: `ROW_COUNT` 全件・warmup 20 回＋計測 50 回を
-//!   合否に数えない診断でも流用すると、B 側の逐次内積＋全件 `sort_by` が
-//!   `.github/workflows/bench.yml` の `timeout-minutes: 30` を圧迫し得たため）。
-//!
-//! 数値基準（p95 上限・Recall 下限）・測定条件は spec（TASK-127）が SSOT。本ファイルには
-//! 数値そのものをハードコードせず、実行時に環境変数（`BENCH_MAX_P95_MS`・
-//! `BENCH_MIN_RECALL`）から注入する（`.claude/rules/spec-confidentiality.md`:
-//! spec 本文・数値基準を public 資産へ転記しない。`harness/accept.rs` の判定関数が
-//! 閾値を引数で受け取る設計と整合させる）。値は `.github/workflows/bench.yml` が
-//! リポジトリの Actions variables（`vars.*`）から渡す想定。未設定・不正値の場合は
-//! fail-closed で非ゼロ終了する（本ファイルにデフォルト値を持たない）。
-//!
-//! 標準出力には pass/fail・非数値の状態のみを記録し、注入された閾値・実測値（median・
-//! p95・recall_min・診断 A/B の a_median/b_median/median_ratio）は出力しない（本
-//! workflow は public リポの Actions ログとして残るため。実測値からも数値基準を
-//! 逆算されうる。Issue #277。`contrast_bench.rs`（CORE-5・Issue #224）と同方針。
-//! `.claude/rules/spec-confidentiality.md`）。実測値がローカルで必要な場合は
-//! `--verbose`（[`verbose_requested`]）で opt-in できるが、`GITHUB_ACTIONS` 環境下では
-//! public ログ混入防止のため fail-closed で拒否する（[`running_under_github_actions`]）。
+//! 基準は `BENCH_MAX_P95_MS`・`BENCH_MIN_RECALL` から注入し、未設定・不正値は fail-closed。出力は
+//! pass/fail と非数値の状態のみ（実測値から基準が逆算されうるため。`.claude/rules/spec-confidentiality.md`）。
+//! 実測値は `--verbose`（[`verbose_requested`]）で opt-in でき、`GITHUB_ACTIONS` 下では拒否する。
 
 // `harness` は `benches/measurement.rs`・`benches/parallel_smoke.rs` と同様、独立した
 // コンパイル単位（cargo bench バイナリ）から取り込まれる共有ソース。本ファイルが
@@ -106,37 +53,19 @@ const TOP_K: usize = 20;
 /// 本数自体は本ベンチ独自の実装選択で spec 由来の値ではない）。
 const RECALL_QUERY_COUNT: usize = 20;
 
-/// 診断 A/B（合否に数えない `run_ab` 計測）専用の行数（Issue #177 codex-review
-/// 指摘対応）。CORE-3/CORE-4 は `ROW_COUNT`（100,000 件）の全件を判定根拠として
-/// 使う必要があるため変更しないが、診断 A/B は合否に数えない参考値であり、B 側
-/// （`top_k_ids_scalar`）が `ROW_COUNT` 全件の逐次内積＋`sort_by` を warmup 20 回＋
-/// 計測 50 回（`DIAG_AB_CONFIG` 参照）実行すると、GitHub ホステッド runner・
-/// `.github/workflows/bench.yml` の `timeout-minutes: 30` 制約下で恒常的な
-/// タイムアウト要因になり得た（約 54 億要素分の逐次演算＋70 回の O(n log n) ソート）。
-/// 診断が示したいのは「SIMD 並列経路 vs スカラー参照経路」の比率であり、比率の
-/// 意味は行数に依存しないため、CORE-3/CORE-4 用データセットとは別に小さい専用
-/// データセットを生成して用いる。
+/// 診断 A/B（合否に数えない `run_ab` 計測）専用の行数。
 ///
-/// ただし縮小しすぎると A 側（`ParallelSearchProvider`）が実際にはスレッド分割
-/// されず、ログの `end_to_end_simd_parallel_path` ラベルと実態（シングルスレッド
-/// SIMD パス）が食い違う（Cursor Bugbot 指摘・PR #222）。`parallel_search.rs`
-/// `thread_count_for` はスレッド数を `row_count / MIN_ROWS_PER_THREAD`
-/// （`parallel_search.rs` 内 `MIN_ROWS_PER_THREAD = 1024`）でクランプするため、
-/// 少なくとも 2 スレッドに分割されるには行数が `MIN_ROWS_PER_THREAD` の 2 倍
-/// （2,048）以上必要。旧値 2,000 はこれを下回っており（`MIN_ROWS_PER_THREAD`
-/// × 1 未満）常にシングルスレッド経路だった。`MIN_ROWS_PER_THREAD` の 4 倍
-/// （実分割後も 1 スレッドあたり `MIN_ROWS_PER_THREAD` を十分上回る）を確保
-/// しつつ、タイムアウト回避の目的（行数を小さく保つ）は維持する値として選定した。
+/// CORE-3/CORE-4 は `ROW_COUNT` 全件を判定根拠にするが、診断は比率だけが目的で、B 側
+/// （`top_k_ids_scalar`）が全件の逐次内積＋`sort_by` を warmup+計測 70 回行うと
+/// `bench.yml` の `timeout-minutes: 30` を圧迫するため、小さい専用データセットを使う。
 ///
-/// ただし `thread_count_for` は行数だけでなく実行時の
-/// `std::thread::available_parallelism()` にもスレッド数を制限される
-/// （`parallel_search.rs` 参照）。並列度 1 の runner・コンテナ（CPU 制限環境）や
-/// ローカル環境では、この行数条件を満たしていても A 側が単一スレッドのままに
-/// なり得る（codex-review 指摘・Issue #177／PR #222）。行数だけで「2 スレッド
-/// 以上に分割される」と決め打たず、`engine::parallel_search::expected_thread_count`
-/// で実行時に見込みスレッド数を取得し、2 未満ならログラベルを
-/// `end_to_end_simd_single_thread_path_vs_scalar_reference_path` へ切り替えて
-/// 実態と食い違わせない（`main` 関数内 `diag_label` 参照）。
+/// 縮小しすぎると A 側がスレッド分割されず、ラベル `end_to_end_simd_parallel_path` と実態が
+/// 食い違う。`parallel_search.rs::thread_count_for` は `row_count / MIN_ROWS_PER_THREAD`
+/// （1024）でクランプするため 2 スレッド以上には 2,048 行以上が要る。その 4 倍を選ぶ。
+/// ただしスレッド数は `available_parallelism()` にも制限されるため、実際の見込みは
+/// `engine::parallel_search::expected_thread_count` で取得し、2 未満ならラベルを
+/// `end_to_end_simd_single_thread_path_vs_scalar_reference_path` へ切り替える
+/// （`main` の `diag_label`）。
 const DIAG_AB_ROW_COUNT: usize = 4_096;
 
 /// `BENCH_MAX_P95_MS` 環境変数（ミリ秒・整数）を読み取り、CORE-3・SEARCH-4 の
@@ -285,16 +214,10 @@ fn main() {
     }
 
     // --- CORE-4: ParallelSearchProvider（SIMD+並列） vs 真のスカラー逐次和の Top-k 一致率 ---
-    // 参照実装は `harness::scalar_reference::top_k_ids_scalar`（`engine::isa::dot_scalar`
-    // による総当たり）を使う。旧実装は `CpuScalarProvider` を参照にしていたが、同
-    // provider も TASK-156（CORE-14）以降 `kernel::dot` 経由で SIMD カーネルを使うため
-    // 「SIMD+並列 vs SIMD+逐次」（スレッド分割の整合確認）にしかならなかった
-    // （`tests/parallel_search.rs::multi_thread_path_matches_scalar_reference_at_scale`
-    // 等が別途 `make ci` で担保）。本判定は SIMD レーン分割・FMA による丸め差を含む
-    // 「SIMD 経路 vs 真のスカラー逐次和」の比較であり、近似 ANN provider 導入前でも
-    // SIMD 経路の正しさゲートとして機能する（spec ポインタ: TASK-127 CORE-4）。
-    // クエリ間の平均ではなく worst-query（最小値）で判定する
-    // （`harness::accept::worst_recall` のドキュメント参照）。
+    // 参照は `harness::scalar_reference::top_k_ids_scalar`（`engine::isa::dot_scalar` による
+    // 総当たり）。`CpuScalarProvider` も `kernel::dot` 経由で SIMD を使うため参照にならない。
+    // SIMD レーン分割・FMA の丸め差を含む「SIMD 経路 vs 真のスカラー逐次和」の比較で、
+    // クエリ間の平均ではなく worst-query（最小値）で判定する（`harness::accept::worst_recall`）。
     let mut recalls = Vec::with_capacity(RECALL_QUERY_COUNT);
     for _ in 0..RECALL_QUERY_COUNT {
         let query = rng.next_vector(DIM);
@@ -334,21 +257,13 @@ fn main() {
     // （モジュール冒頭コメント参照）。
 
     // --- 診断 A/B: ParallelSearchProvider（SIMD+並列） vs 単一スレッド真のスカラー参照 ---
-    // 合否には数えない（`sql_c1_bench.rs::diagnostic_ab` と同型）。**SIMD 単独効果の
-    // 測定ではない**（モジュール冒頭コメント参照。codex-review 指摘対応）: A 側は
-    // 並列化・`TopKSelector` を経由し、B 側は単一スレッド・独立実装の Top-k 選出を
-    // 経由するため、`median_ratio` には並列化効果・Top-k 選出アルゴリズム差・
-    // 割り当て/ソート量の差も乗る。ここで可視化するのは「エンドツーエンドの SIMD
-    // 並列経路 vs スカラー参照経路」の実測比である。
+    // 合否には数えない（`sql_c1_bench.rs::diagnostic_ab` と同型）。**SIMD 単独効果の測定ではない**
+    // （モジュール冒頭コメント参照）。`median_ratio` には並列化効果・Top-k 選出差も乗る。
     //
-    // CORE-3/CORE-4 と同じ `ids`/`vectors`（`ROW_COUNT` 件）・`config`（warmup 20 回・
-    // 計測 50 回）を流用すると、B 側の `top_k_ids_scalar` が呼び出しのたびに
-    // `ROW_COUNT × DIM` 要素の逐次内積と `ROW_COUNT` 件全体の `sort_by` を行うため、
-    // 合否に数えない診断のためだけに大きな計算コストが warmup+計測の 70 回分
-    // 乗ってしまう（`.github/workflows/bench.yml` の `timeout-minutes: 30` を
-    // 圧迫し得る。Issue #177 codex-review 指摘）。診断が示したいのは比率であって
-    // 絶対値ではないため、専用の小さいデータセット（`DIAG_AB_ROW_COUNT` 件）と
-    // プロトコル下限ちょうどの反復回数（warmup 20 回・計測 20 回）で行う。
+    // CORE-3/CORE-4 と同じ `ROW_COUNT` 件・warmup 20 回＋計測 50 回を流用すると、B 側の
+    // `top_k_ids_scalar`（逐次内積＋全件 `sort_by`）が `bench.yml` の `timeout-minutes: 30` を
+    // 圧迫し得る。診断が示したいのは比率なので、専用の小さいデータセット
+    // （`DIAG_AB_ROW_COUNT` 件）とプロトコル下限ちょうどの反復回数（warmup 20 回・計測 20 回）で行う。
     let mut diag_ids: Vec<u64> = Vec::with_capacity(DIAG_AB_ROW_COUNT);
     let mut diag_vectors = Vec::with_capacity(DIAG_AB_ROW_COUNT * DIM);
     for i in 0..DIAG_AB_ROW_COUNT {
@@ -358,15 +273,9 @@ fn main() {
     let diag_config = MeasurementConfig::new(20, 20, 1).expect("protocol minimums satisfied");
     let ab_query = rng.next_vector(DIM);
 
-    // A 側が実際に複数スレッドへ分割されるかは `DIAG_AB_ROW_COUNT` だけでなく
-    // 実行環境の `std::thread::available_parallelism()` にも依存する
-    // （`parallel_search.rs::thread_count_for`）。並列度 1 の runner・コンテナ
-    // （CPU 制限環境）では `DIAG_AB_ROW_COUNT` をいくら増やしても A 側は単一
-    // スレッドのままになり、常に "parallel_path" とラベル付けすると診断値の
-    // 意味を誤認させる（codex-review 指摘・Issue #177／PR #222）。
-    // `engine::parallel_search::expected_thread_count` で実際に使われる見込みの
-    // スレッド数を事前取得し、ラベル・出力へ実測反映する（2 未満なら
-    // 「並列」を名乗らない）。
+    // A 側が複数スレッドへ分割されるかは行数だけでなく実行環境の並列度
+    // （`parallel_search.rs::thread_count_for`）にも依存する。見込みスレッド数
+    // （`expected_thread_count`）を事前取得し、2 未満なら「並列」を名乗らずラベルを実態に合わせる。
     let diag_expected_threads = engine::parallel_search::expected_thread_count(DIAG_AB_ROW_COUNT);
     let diag_label = if diag_expected_threads >= 2 {
         "end_to_end_simd_parallel_path_vs_scalar_reference_path"

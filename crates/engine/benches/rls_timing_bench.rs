@@ -1,33 +1,23 @@
-//! 衝突有無で応答時間分布を比較するベンチハーネス（Issue #2079。親 #2078。
-//! ポインタ: `docs/spec/04-behavior/` RLS-9・RLS-10）。
+//! 衝突有無で応答時間分布を比較するベンチハーネス（Issue #2079・`docs/spec/04-behavior/` RLS-9・RLS-10）。
 //!
 //! 他テナントにだけ UNIQUE 値・FK 親がある状態（flooded）と、どこにも無い状態（baseline）で、
 //! 同一の書き込み文（UNIQUE 違反・FK 親不在・正常）を繰り返し実行し、応答時間の生サンプルと
 //! p50／p95／p99 を JSON で出力する。応答内容の不変性は `tests/rls10_write_constraint_paths.rs`
-//! の T4 が固定しており、本ベンチはその対象外だったレイテンシ分布の計測入口である。
-//! seed は同テストと同じ方式（従来方式の表 DDL → `insert_typed_row` → テンプレート DB の
-//! ファイル複製）を流用する。
+//! の T4 が固定しており、本ベンチはレイテンシ分布の計測入口である。seed は同テストと同じ方式
+//! （表 DDL → `insert_typed_row` → テンプレート DB のファイル複製）を流用する。
 //!
-//! # 責務の境界
+//! - 判定: 分位点差の判定（`harness::rls_timing::judge_rows`。基準は
+//!   `docs/design/rls-timing-bench.md`）を標準出力へ記録し、pass／fail は終了コードに反映しない
+//!   （共有環境の値は採否の根拠にしない）。事前検査の失敗・2 arm の応答不一致（RLS-10 の
+//!   応答面の違反）・計測中の期待外応答は非 0 終了で、`bench-rls-timing`（verdict 非ゲート）は
+//!   この失敗だけで red になる。
+//! - 再判定: `BENCH_RLS_TIMING_REJUDGE=<raw.json のパス>` で計測せず再判定する（`GITHUB_ACTIONS` 下は拒否）。
+//! - fail-closed: 計測前に各形状を baseline／flooded の使い捨て複製で 1 回ずつ実行し、期待どおりの
+//!   応答・2 arm の応答（`wire_code`・`client_message`・影響行数）の一致・flooded にだけ他テナント行が
+//!   実在することを物理走査で確かめる。1 件でも外れたら非 0 終了する。
 //!
-//! Issue #2080 で、分位点差の判定（`harness::rls_timing::judge_rows`。基準は
-//! `docs/design/rls-timing-bench.md`）を標準出力へ記録するようにした。判定結果（pass／fail）は
-//! **終了コードに反映しない**（共有環境の値は採否の根拠にしない。
-//! `docs/design/benchmark-judgement-policy.md` §5）。一方、事前検査の失敗・2 arm の応答不一致
-//! （RLS-10 の応答面の違反）・計測中の期待外応答は従来どおり非 0 終了で、`bench.yml` の
-//! `bench-rls-timing` ジョブ（verdict 非ゲート）はこの失敗だけで red になる。
-//!
-//! 計測せず `raw.json` だけから再判定する入口として `BENCH_RLS_TIMING_REJUDGE=<raw.json のパス>`
-//! を持つ（docs の数値を生 JSON から再現するため。`GITHUB_ACTIONS` 下では拒否する）。
-//!
-//! # 安全策（fail-closed）
-//!
-//! 計測前に各形状を baseline／flooded の使い捨て複製で 1 回ずつ実行し、期待どおりの応答であること、
-//! 2 arm の応答（`wire_code`・`client_message`・影響行数）が一致すること、flooded に他テナント行が
-//! 実在し baseline には無いことを物理走査で確かめる。1 件でも外れたら非 0 終了する。
-//!
-//! 使い方は `make bench-rls-timing`（env と出力の詳細は `docs/design/rls-timing-bench.md`）。
-//! 時間非依存のロジックは `harness::rls_timing` にあり `tests/rls_timing_accept.rs` が検証する。
+//! `make bench-rls-timing`（env・出力の詳細は `docs/design/rls-timing-bench.md`）。
+//! 時間非依存のロジックは `harness::rls_timing`（`tests/rls_timing_accept.rs` が検証）。
 
 #[allow(dead_code)]
 mod harness;
