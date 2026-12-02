@@ -57,7 +57,7 @@ fn insert_select_fires_all_trigger_kinds_after_each_drop() {
                 "COMMIT",
             );
             let want_audit = if j < 2 { 2 } else { 1 };
-            assert_eq!(got.after[0].split(';').count(), want_audit, "{label}");
+            assert_eq!(rows(&got.after[0]), want_audit, "{label}");
         }
     }
 }
@@ -72,7 +72,7 @@ fn zero_row_insert_select_fires_statement_trigger_once() {
         &["INSERT INTO s.t (id, v, w) SELECT id, v, w FROM src WHERE id > 1000 USING OPERATION_ID 'z1'"],
         "COMMIT",
     );
-    assert_eq!(got.after[0].split(';').count(), 1, "{}", got.after[0]);
+    assert_eq!(rows(&got.after[0]), 1, "{}", got.after[0]);
 }
 
 /// `ON CONFLICT DO UPDATE`: 衝突行（id=1）は INSERT・UPDATE のトリガ、非衝突行（id=20）は INSERT のトリガだけが発火する。
@@ -90,7 +90,7 @@ fn on_conflict_do_update_select_fires_insert_and_update_triggers() {
             &["INSERT INTO s.t (id, v, w) SELECT id, v, w FROM src WHERE id IN (1, 20) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v USING OPERATION_ID 'cu1'"],
             "COMMIT",
         );
-        assert_eq!(got.after[0].split(';').count(), 3, "{}", got.after[0]);
+        assert_eq!(rows(&got.after[0]), 3, "{}", got.after[0]);
         assert!(got.after[0].contains("tu,UPDATE,1,50"), "{}", got.after[0]);
     }
 }
@@ -132,7 +132,7 @@ fn rollback_and_savepoint_leave_no_trace() {
         ],
         "COMMIT",
     );
-    assert_eq!(got.after[0].split(';').count(), 1, "{}", got.after[0]);
+    assert_eq!(rows(&got.after[0]), 1, "{}", got.after[0]);
 }
 
 /// 失敗した文（主キー重複。DROP 済みの表の読み取りの `42P01` は sql3549 が固定する）は Tx を `Failed` にし、部分適用を残さない。
@@ -200,5 +200,14 @@ fn do_update_select_cascades_to_child_table_trigger() {
             "COMMIT",
         );
         assert!(got.after[0].contains("cu,UPDATE,1,9"), "{}", got.after[0]);
+    }
+}
+
+/// audit 文字列の行数。空文字列は 0 行として数える（split で数えると空でも 1 になり発火漏れを隠すため）。
+fn rows(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.split(';').count()
     }
 }
