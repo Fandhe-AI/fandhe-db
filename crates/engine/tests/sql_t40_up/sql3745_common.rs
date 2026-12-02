@@ -22,6 +22,10 @@ use crate::temp_db::{unique_db_path, CleanupGuard};
 pub(crate) const REFRESH_INCOMPATIBLE: &str =
     "0A000: feature not supported: cached plan must not change result type or parameter types; re-prepare the statement";
 
+/// 準備済み文が参照していた列が消えたときの固定文言（`42703` と一体。Issue #3824）。列名・表名・SCHEMA 名を含まない。
+pub(crate) const VANISHED_COLUMN: &str =
+    "42703: column referenced by the prepared statement no longer exists; re-prepare the statement";
+
 pub(crate) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
