@@ -1,0 +1,120 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: Bind 済み portal の Execute の再確認（DDL 後の 55006、ROLLBACK TO 後の 34000）。
+# #3698 の系統 3 の実測表の再確認と、DML の portal・読みかけの portal・別の表への DDL の追加。名前つき portal は Tx の終了で消える。
+# 名前なし portal はドライバ（B は portal 名を必須とする）では表せないため省く。
+Q CREATE TABLE t (id int PRIMARY KEY, v int)
+Q INSERT INTO t VALUES (1, 10), (2, 20)
+Q CREATE TABLE o (id int)
+P bsel SELECT * FROM t ORDER BY id
+P bins INSERT INTO t VALUES ($1, $2)
+P bupd UPDATE t SET v = $1 WHERE id = $2
+S
+# --- (a) SELECT portal / ALTER TABLE t ADD COLUMN x int
+Q BEGIN
+B pa0 bsel
+S
+Q ALTER TABLE t ADD COLUMN x int
+E pa0
+S
+Q ROLLBACK
+# --- (a) SELECT portal / ALTER TABLE t ALTER COLUMN v TYPE bigint
+Q BEGIN
+B pa1 bsel
+S
+Q ALTER TABLE t ALTER COLUMN v TYPE bigint
+E pa1
+S
+Q ROLLBACK
+# --- (a) SELECT portal / ALTER TABLE t DROP COLUMN v
+Q BEGIN
+B pa2 bsel
+S
+Q ALTER TABLE t DROP COLUMN v
+E pa2
+S
+Q ROLLBACK
+# --- (a) SELECT portal / CREATE INDEX t_v ON t (v)
+Q BEGIN
+B pa3 bsel
+S
+Q CREATE INDEX t_v ON t (v)
+E pa3
+S
+Q ROLLBACK
+# --- (b) INSERT portal / ALTER TABLE t ADD COLUMN x int
+Q BEGIN
+B pb4 bins 3 30
+S
+Q ALTER TABLE t ADD COLUMN x int
+E pb4
+S
+Q ROLLBACK
+# --- (c) UPDATE portal / ALTER TABLE t ADD COLUMN x int
+Q BEGIN
+B pc5 bupd 99 1
+S
+Q ALTER TABLE t ADD COLUMN x int
+E pc5
+S
+Q ROLLBACK
+# --- (b) INSERT portal / ALTER TABLE t ALTER COLUMN v TYPE bigint
+Q BEGIN
+B pb6 bins 3 30
+S
+Q ALTER TABLE t ALTER COLUMN v TYPE bigint
+E pb6
+S
+Q ROLLBACK
+# --- (c) UPDATE portal / ALTER TABLE t ALTER COLUMN v TYPE bigint
+Q BEGIN
+B pc7 bupd 99 1
+S
+Q ALTER TABLE t ALTER COLUMN v TYPE bigint
+E pc7
+S
+Q ROLLBACK
+# --- (d) 読みかけ portal / ADD COLUMN
+Q BEGIN
+B pd bsel
+E pd 1
+S
+Q ALTER TABLE t ADD COLUMN x int
+E pd
+S
+Q ROLLBACK
+# --- (e) 別の表への DDL
+Q BEGIN
+B pe bsel
+S
+Q ALTER TABLE o ADD COLUMN x int
+E pe
+S
+Q ROLLBACK
+# --- (g) SAVEPOINT の後に Bind した portal、DDL なしで ROLLBACK TO → Execute
+Q BEGIN
+Q SAVEPOINT sp
+B pg bsel
+S
+Q ROLLBACK TO sp
+E pg
+S
+Q ROLLBACK
+# --- (h) SAVEPOINT の前に Bind した portal、savepoint の中で DDL → ROLLBACK TO → Execute
+Q BEGIN
+B ph bsel
+S
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN x int
+Q ROLLBACK TO sp
+E ph
+S
+Q ROLLBACK
+# --- (i) SAVEPOINT → Bind → DDL → ROLLBACK TO → Execute
+Q BEGIN
+Q SAVEPOINT sp
+B pi bsel
+S
+Q ALTER TABLE t ADD COLUMN x int
+Q ROLLBACK TO sp
+E pi
+S
+Q ROLLBACK

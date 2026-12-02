@@ -1,0 +1,122 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: DDL を COMMIT した後の autocommit で流す拡張クエリ（型変更 3 種・列削除 × Parse の位置 2 種）。
+# #3745 の AFTER_COMMIT 4 種に対応する。形ごとに専用の表 a1〜a8 を使う（COMMIT した DDL が他の形へ影響しないように）。
+# --- ni / Parse before_begin
+Q CREATE TABLE a1 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a1 (id) VALUES (1)
+P a1s INSERT INTO a1 (id, ni) VALUES ($1, $2)
+D S a1s
+S
+Q BEGIN
+Q ALTER TABLE a1 ALTER COLUMN ni TYPE bigint
+Q COMMIT
+D S a1s
+S
+B a1p a1s 2 5
+E a1p
+S
+Q SELECT id, ni FROM a1 ORDER BY id
+# --- ni / Parse after_begin
+Q CREATE TABLE a2 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a2 (id) VALUES (1)
+Q BEGIN
+P a2s INSERT INTO a2 (id, ni) VALUES ($1, $2)
+D S a2s
+S
+Q ALTER TABLE a2 ALTER COLUMN ni TYPE bigint
+Q COMMIT
+D S a2s
+S
+B a2p a2s 2 5
+E a2p
+S
+Q SELECT id, ni FROM a2 ORDER BY id
+# --- bt / Parse before_begin
+Q CREATE TABLE a3 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a3 (id) VALUES (1)
+P a3s INSERT INTO a3 (id, bt) VALUES ($1, $2)
+D S a3s
+S
+Q BEGIN
+Q ALTER TABLE a3 ALTER COLUMN bt TYPE text
+Q COMMIT
+D S a3s
+S
+B a3p a3s 2 5
+E a3p
+S
+Q SELECT id, bt FROM a3 ORDER BY id
+# --- bt / Parse after_begin
+Q CREATE TABLE a4 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a4 (id) VALUES (1)
+Q BEGIN
+P a4s INSERT INTO a4 (id, bt) VALUES ($1, $2)
+D S a4s
+S
+Q ALTER TABLE a4 ALTER COLUMN bt TYPE text
+Q COMMIT
+D S a4s
+S
+B a4p a4s 2 5
+E a4p
+S
+Q SELECT id, bt FROM a4 ORDER BY id
+# --- st / Parse before_begin
+Q CREATE TABLE a5 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a5 (id) VALUES (1)
+P a5s INSERT INTO a5 (id, st) VALUES ($1, $2)
+D S a5s
+S
+Q BEGIN
+Q ALTER TABLE a5 ALTER COLUMN st TYPE bigint USING st::bigint
+Q COMMIT
+D S a5s
+S
+B a5p a5s 2 abc
+E a5p
+S
+Q SELECT id, st FROM a5 ORDER BY id
+# --- st / Parse after_begin
+Q CREATE TABLE a6 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a6 (id) VALUES (1)
+Q BEGIN
+P a6s INSERT INTO a6 (id, st) VALUES ($1, $2)
+D S a6s
+S
+Q ALTER TABLE a6 ALTER COLUMN st TYPE bigint USING st::bigint
+Q COMMIT
+D S a6s
+S
+B a6p a6s 2 abc
+E a6p
+S
+Q SELECT id, st FROM a6 ORDER BY id
+# --- drop / Parse before_begin
+Q CREATE TABLE a7 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a7 (id) VALUES (1)
+P a7s INSERT INTO a7 (id, k) VALUES ($1, $2)
+D S a7s
+S
+Q BEGIN
+Q ALTER TABLE a7 DROP COLUMN k
+Q COMMIT
+D S a7s
+S
+B a7p a7s 2 x
+E a7p
+S
+Q SELECT id, k FROM a7 ORDER BY id
+# --- drop / Parse after_begin
+Q CREATE TABLE a8 (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO a8 (id) VALUES (1)
+Q BEGIN
+P a8s INSERT INTO a8 (id, k) VALUES ($1, $2)
+D S a8s
+S
+Q ALTER TABLE a8 DROP COLUMN k
+Q COMMIT
+D S a8s
+S
+B a8p a8s 2 x
+E a8p
+S
+Q SELECT id, k FROM a8 ORDER BY id

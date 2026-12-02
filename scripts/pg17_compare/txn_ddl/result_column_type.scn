@@ -1,0 +1,100 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: ALTER COLUMN TYPE の後の結果列の型（COLS）の再解決。
+# #3745 の sql3745_scenarios.rs の結果列の形に対応する。結果列の型が変わる文と、変わらない列だけを読む文を並べる。
+Q CREATE TABLE t (id bigint PRIMARY KEY, ni integer, st text, bt bigint)
+Q INSERT INTO t (id) VALUES (1)
+# --- sel_ni
+Q BEGIN
+P sel_ni_d SELECT ni FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S sel_ni_d
+S
+Q ROLLBACK
+Q BEGIN
+P sel_ni_e SELECT ni FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B sel_ni_p sel_ni_e
+E sel_ni_p
+S
+Q ROLLBACK
+# --- sel_star
+Q BEGIN
+P sel_star_d SELECT * FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S sel_star_d
+S
+Q ROLLBACK
+Q BEGIN
+P sel_star_e SELECT * FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B sel_star_p sel_star_e
+E sel_star_p
+S
+Q ROLLBACK
+# --- ins_ret_ni
+Q BEGIN
+P ins_ret_ni_d INSERT INTO t (id, ni) VALUES ($1, $2) RETURNING ni
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ins_ret_ni_d
+S
+Q ROLLBACK
+Q BEGIN
+P ins_ret_ni_e INSERT INTO t (id, ni) VALUES ($1, $2) RETURNING ni
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ins_ret_ni_p ins_ret_ni_e 2 5
+E ins_ret_ni_p
+S
+Q ROLLBACK
+# --- upd_ret_ni
+Q BEGIN
+P upd_ret_ni_d UPDATE t SET st = $1 WHERE id = $2 RETURNING ni
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S upd_ret_ni_d
+S
+Q ROLLBACK
+Q BEGIN
+P upd_ret_ni_e UPDATE t SET st = $1 WHERE id = $2 RETURNING ni
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B upd_ret_ni_p upd_ret_ni_e x 1
+E upd_ret_ni_p
+S
+Q ROLLBACK
+# --- sel_id_st
+Q BEGIN
+P sel_id_st_d SELECT id, st FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S sel_id_st_d
+S
+Q ROLLBACK
+Q BEGIN
+P sel_id_st_e SELECT id, st FROM t
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B sel_id_st_p sel_id_st_e
+E sel_id_st_p
+S
+Q ROLLBACK
+# --- ins_ret_id
+Q BEGIN
+P ins_ret_id_d INSERT INTO t (id, st) VALUES ($1, $2) RETURNING id
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+D S ins_ret_id_d
+S
+Q ROLLBACK
+Q BEGIN
+P ins_ret_id_e INSERT INTO t (id, st) VALUES ($1, $2) RETURNING id
+S
+Q ALTER TABLE t ALTER COLUMN ni TYPE bigint
+B ins_ret_id_p ins_ret_id_e 2 x
+E ins_ret_id_p
+S
+Q ROLLBACK

@@ -2509,3 +2509,9 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3781（feat(engine): DDL 済みの Tx で DROP TYPE（ENUM）の後の参照を受理する。親 #3693。SQL-80・SQL-23 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3781 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`public` の `DROP TYPE` の `removed` をやめ、印なし（`CREATE TYPE` と同じ）にした（SCHEMA 配下・`RENAME TO`・matview の CASCADE は不変）。
 
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設）、`drop_interrupt_tests.rs`（中断からの復帰）。`sql3772_body_catalog_reads.rs` の `removed` の代表を `RENAME TO`（`tracked: #3782`）へ仕分け。
+
+**Issue #3815（test(engine): 型変更・列削除・Bind 済み portal の拡張クエリの PG17 照合シナリオを追加して実測する。親 #3697。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「PG17 との差」節の「後続の記録（#3815）」）**: 依存・`unsafe`・公開 API・CI 構成・production コード・ドライバ（`scripts/pg17_compare.py`）の変更なし。
+
+- シナリオ: `scripts/pg17_compare/txn_ddl/` に `param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal` の 7 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
+- 結果: 簡易クエリの `UPDATE ... FROM` と結果列の型が変わる文の Bind・Execute、型の変わらない列を読む文、`ROLLBACK`・DDL より前への `ROLLBACK TO` は一致。`ALTER COLUMN TYPE`・列の削除・`ROLLBACK TO`・Bind 済み portal・`UPDATE ... FROM` の拡張クエリは、PG17 が再計画して受理または `42703`・`42804`・`42883`・`55006`・`34000`、本実装は `0A000`（portal は DDL を通し Execute が `0A000` または行を返す）。`55006`・`34000` は #3698 の系統 3 と同じ値で、旧表は直していない。
+- 受け皿: Bind 済み portal #3822、型変更の再解析 #3823、消えた列 #3824、`UPDATE ... FROM` の拡張クエリ #3827。`ON CONFLICT` の修飾あり・なしの差と `RETURNING` の `$n` は #3697。

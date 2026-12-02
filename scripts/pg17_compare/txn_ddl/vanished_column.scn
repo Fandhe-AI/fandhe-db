@@ -1,0 +1,208 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: 消えた列を指す INSERT・UPDATE の拡張クエリ（DROP COLUMN・足し直し・ROLLBACK TO の巻き戻し）。
+# #3745 の sql3745_scenarios.rs の VANISH 4 種に対応する。簡易クエリの対照（simple_query_and_reparse_naming_a_vanished_column_fail_with_42703）を含む。
+Q CREATE TABLE t (id bigint PRIMARY KEY, ni integer, st text, bt bigint, k text)
+Q INSERT INTO t (id) VALUES (1)
+# --- drop_ins
+Q BEGIN
+P drop_ins_d INSERT INTO t (id, k) VALUES ($1, $2)
+S
+Q ALTER TABLE t DROP COLUMN k
+D S drop_ins_d
+S
+Q ROLLBACK
+Q BEGIN
+P drop_ins_e INSERT INTO t (id, k) VALUES ($1, $2)
+S
+Q ALTER TABLE t DROP COLUMN k
+B drop_ins_p drop_ins_e 2 x
+E drop_ins_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t DROP COLUMN k
+Q INSERT INTO t (id, k) VALUES (2, 'x')
+Q ROLLBACK
+# --- drop_upd
+Q BEGIN
+P drop_upd_d UPDATE t SET k = $1 WHERE id = $2
+S
+Q ALTER TABLE t DROP COLUMN k
+D S drop_upd_d
+S
+Q ROLLBACK
+Q BEGIN
+P drop_upd_e UPDATE t SET k = $1 WHERE id = $2
+S
+Q ALTER TABLE t DROP COLUMN k
+B drop_upd_p drop_upd_e x 1
+E drop_upd_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t DROP COLUMN k
+Q UPDATE t SET k = 'x' WHERE id = 1
+Q ROLLBACK
+# --- drop_readd_ins
+Q BEGIN
+P drop_readd_ins_d INSERT INTO t (id, k) VALUES ($1, $2)
+S
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+D S drop_readd_ins_d
+S
+Q ROLLBACK
+Q BEGIN
+P drop_readd_ins_e INSERT INTO t (id, k) VALUES ($1, $2)
+S
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+B drop_readd_ins_p drop_readd_ins_e 2 x
+E drop_readd_ins_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+Q INSERT INTO t (id, k) VALUES (2, 'x')
+Q ROLLBACK
+# --- drop_readd_upd
+Q BEGIN
+P drop_readd_upd_d UPDATE t SET k = $1 WHERE id = $2
+S
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+D S drop_readd_upd_d
+S
+Q ROLLBACK
+Q BEGIN
+P drop_readd_upd_e UPDATE t SET k = $1 WHERE id = $2
+S
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+B drop_readd_upd_p drop_readd_upd_e x 1
+E drop_readd_upd_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE t DROP COLUMN k
+Q ALTER TABLE t ADD COLUMN k bigint
+Q UPDATE t SET k = 'x' WHERE id = 1
+Q ROLLBACK
+# --- rollback_to_ins
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_ins_d INSERT INTO t (id, c) VALUES ($1, $2)
+S
+Q ROLLBACK TO sp
+D S rollback_to_ins_d
+S
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_ins_e INSERT INTO t (id, c) VALUES ($1, $2)
+S
+Q ROLLBACK TO sp
+B rollback_to_ins_p rollback_to_ins_e 2 x
+E rollback_to_ins_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+Q ROLLBACK TO sp
+Q INSERT INTO t (id, c) VALUES (2, 'x')
+Q ROLLBACK
+# --- rollback_to_upd
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_upd_d UPDATE t SET c = $1 WHERE id = $2
+S
+Q ROLLBACK TO sp
+D S rollback_to_upd_d
+S
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_upd_e UPDATE t SET c = $1 WHERE id = $2
+S
+Q ROLLBACK TO sp
+B rollback_to_upd_p rollback_to_upd_e x 1
+E rollback_to_upd_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+Q ROLLBACK TO sp
+Q UPDATE t SET c = 'x' WHERE id = 1
+Q ROLLBACK
+# --- rollback_to_readd_ins
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_readd_ins_d INSERT INTO t (id, c) VALUES ($1, $2)
+S
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+D S rollback_to_readd_ins_d
+S
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_readd_ins_e INSERT INTO t (id, c) VALUES ($1, $2)
+S
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+B rollback_to_readd_ins_p rollback_to_readd_ins_e 2 x
+E rollback_to_readd_ins_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+Q INSERT INTO t (id, c) VALUES (2, 'x')
+Q ROLLBACK
+# --- rollback_to_readd_upd
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_readd_upd_d UPDATE t SET c = $1 WHERE id = $2
+S
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+D S rollback_to_readd_upd_d
+S
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+P rollback_to_readd_upd_e UPDATE t SET c = $1 WHERE id = $2
+S
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+B rollback_to_readd_upd_p rollback_to_readd_upd_e x 1
+E rollback_to_readd_upd_p
+S
+Q SELECT * FROM t ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q SAVEPOINT sp
+Q ALTER TABLE t ADD COLUMN c text
+Q ROLLBACK TO sp
+Q ALTER TABLE t ADD COLUMN c bigint
+Q UPDATE t SET c = 'x' WHERE id = 1
+Q ROLLBACK

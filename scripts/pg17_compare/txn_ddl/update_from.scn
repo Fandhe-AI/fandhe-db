@@ -1,0 +1,69 @@
+# Issue #3815（SQL-80 のポインタ。親 #3697）: DDL 済みの Tx の UPDATE ... FROM（簡易クエリと拡張クエリ）。
+# #3718 の実装記録の対象外（PG17 実機の照合シナリオへの UPDATE ... FROM の追加）に対応する。
+Q CREATE TABLE u (id int PRIMARY KEY, v int)
+Q CREATE TABLE src (id int PRIMARY KEY, w int)
+Q INSERT INTO u VALUES (1, 10), (2, 20)
+Q INSERT INTO src VALUES (1, 100), (2, 200)
+# --- 簡易クエリ: Tx 内で作った表を FROM に
+Q BEGIN
+Q CREATE TABLE s2 (id int PRIMARY KEY, w int)
+Q INSERT INTO s2 VALUES (1, 111)
+Q UPDATE u SET v = s2.w FROM s2 WHERE u.id = s2.id
+Q SELECT id, v FROM u ORDER BY id
+Q ROLLBACK
+# --- 簡易クエリ: Tx 内で ADD COLUMN した列を参照
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+Q UPDATE u SET v = src.w2 FROM src WHERE u.id = src.id
+Q SELECT id, v FROM u ORDER BY id
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+Q UPDATE u SET v = src.w2 FROM src WHERE u.id = src.id RETURNING u.id, u.v
+Q ROLLBACK
+# --- 拡張クエリ: DDL の後に Parse
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+P uf1 UPDATE u SET v = $1 FROM src WHERE u.id = src.id AND src.id = $2
+D S uf1
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+P uf2 UPDATE u SET v = $1 FROM src WHERE u.id = src.id AND src.id = $2
+B uf2p uf2 7 1
+E uf2p
+S
+Q SELECT id, v FROM u ORDER BY id
+Q ROLLBACK
+# --- 拡張クエリ: DDL の前に Parse
+P uf3 UPDATE u SET v = $1 FROM src WHERE u.id = src.id AND src.id = $2
+S
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+D S uf3
+S
+Q ROLLBACK
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+B uf3p uf3 7 1
+E uf3p
+S
+Q SELECT id, v FROM u ORDER BY id
+Q ROLLBACK
+# --- 拡張クエリ: RETURNING つき
+Q BEGIN
+Q ALTER TABLE src ADD COLUMN w2 int DEFAULT 9
+P uf4 UPDATE u SET v = src.w2 FROM src WHERE u.id = src.id AND src.id = $1 RETURNING u.id, u.v
+B uf4p uf4 1
+E uf4p
+S
+Q ROLLBACK
+# --- 対照: DDL の無い Tx での同じ拡張クエリ
+Q BEGIN
+P uf5 UPDATE u SET v = $1 FROM src WHERE u.id = src.id AND src.id = $2
+B uf5p uf5 7 1
+E uf5p
+S
+Q SELECT id, v FROM u ORDER BY id
+Q ROLLBACK
