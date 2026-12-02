@@ -499,6 +499,11 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::InsertSelect(v) => {
             !removed && !schema_changed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
+        // Issue #3860: `CREATE TABLE ... AS` は、出力列の導出・ENUM の解決・内側の評価・名前の確認とも共有 write txn を読む
+        // （`core/txn_ctas.rs`）。内側の形は構文段の後でしか分からないため、形のゲート（`check_post_ddl_ctas_inner`）は
+        // 入口が重ね見の区間で検証した後に掛ける。`removed` と `schema_changed` は閉じたまま（`guarded` は上の分岐）。
+        // 一時表の CTAS は構文段で拒否済みだが、振り分けの包みが付いた形も多重防御として閉じる。
+        ParsedSql::CreateTableAs(_) => !removed && !schema_changed && !temp_routed,
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
@@ -662,6 +667,31 @@ fn post_ddl_insert_select_inner_allowed(session: &SessionState, stmt: &Statement
             _ => false,
         },
         other => post_ddl_read_allowed(session, other),
+    }
+}
+
+/// DDL を積んだ Tx の CTAS の内側の問い合わせが、本体の段へ進んでよい形か（Issue #3860）。`INSERT ... SELECT` の内側
+/// （[`post_ddl_insert_select_inner_allowed`]）と判定を共有し、2 か所に持たない。違いは 1 つだけで、ルーチンを呼ぶ
+/// `ConstSelect` は拒否する（CTAS の投入は `INSERT ... SELECT` の本体段と別の経路で評価するため、本体段の拒否に
+/// 頼れない。DDL を積んだ Tx ではルーチンを呼ばない決定〔#3854〕に沿う）。文言は固定で、対象の名前・存在を含めない。
+/// 入口（`core/txn_ctas.rs`）が内側の検証の後・DDL の印の前に呼ぶ。
+pub(super) fn check_post_ddl_ctas_inner(
+    session: &SessionState,
+    stmt: &Statement,
+) -> Result<(), SqlSurfaceError> {
+    let allowed = match stmt {
+        Statement::ConstSelect(v) => {
+            !crate::sql::const_select::calls_routine(v, session.udfs())
+                && post_ddl_insert_select_inner_allowed(session, stmt)
+        }
+        other => post_ddl_insert_select_inner_allowed(session, other),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after DDL inside a transaction block yet",
+        ))
     }
 }
 
@@ -885,7 +915,7 @@ pub(super) fn check_extended_execute_after_ddl(
 /// 拡張クエリが DDL 済みの Tx で ACL の照会を要する主体か（Issue #3744。判定を 1 か所に寄せる）。
 /// [`Principal::needs_acl_lookup`]（束縛済みで所有者相当でない）と同じ軸で、現在のセッションから毎回導く
 /// （`SET ROLE` の後の主体を反映する。初期ロールの全権限は `SET ROLE` の後に所有者相当から外れる）。
-fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
+pub(super) fn extended_after_ddl_needs_acl(session: &SessionState) -> bool {
     Principal::from_session(session).needs_acl_lookup()
 }
 
