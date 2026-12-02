@@ -1,26 +1,21 @@
-//! `CAST` の値変換（Issue #1591・#1592・SQL-47 のポインタ）。
+//! `CAST` の値変換（SQL-47）。
 //!
-//! 責務境界: 束縛段（`sql::cast::bind_cast`）が規則表から [`CastFn`]（Copy な変換記述子）を
-//! 組み立てて `BuiltinFn::Cast` に載せ、評価段（`sql::udf_call::apply_builtin`）が
-//! [`apply_cast`] を呼ぶ。型なし文字列リテラルの束縛（`bind_string_literal_as`）も同じ
-//! 入力関数を束縛時に 1 度呼んで形式不正・範囲外を早期に報告する（第 2 の文法を作らない）。
+//! 役割: 束縛段（`sql::cast::bind_cast`）が規則表から [`CastFn`]（Copy な変換記述子）を組み立てて
+//! `BuiltinFn::Cast` に載せ、評価段（`sql::udf_call::apply_builtin`）が [`apply_cast`] を呼ぶ。型なし文字列
+//! リテラルの束縛（`bind_string_literal_as`）も同じ入力関数を束縛時に 1 度呼び、形式不正・範囲外を早期に報告する。
 //!
-//! 変換は 2 系統に分かれる。数値 6 型・BOOLEAN・文字列 3 型どうし（Issue #1591）は
-//! [`convert_basic`]、日付時刻・JSON・UUID・BYTEA・配列が絡むもの（Issue #1592）は
-//! [`apply_cast_ext`] が担う（jsonb → 数値・BOOLEAN は抽出した値を [`convert_basic`] へ流して
-//! 丸め・範囲検査を共有する）。
+//! 変換は 2 系統: 数値 6 型・BOOLEAN・文字列 3 型どうしは [`convert_basic`]、日付時刻・JSON・UUID・BYTEA・配列が
+//! 絡むものは [`apply_cast_ext`]（jsonb → 数値・BOOLEAN は抽出値を [`convert_basic`] へ流して丸め・範囲検査を共有）。
 //!
 //! 規則の拠り所は `docs/design/cast-conversion-rules.md`（PostgreSQL 17 の公開挙動）。
 //! - 整数への変換: 浮動小数は偶数丸め、numeric は 0 から遠い側への四捨五入の後に範囲検査（`22003`）。
-//! - 文字列からの変換: 形式不正は `22P02`、範囲外は `22003`。本エンジンが値として持たない
-//!   `NaN`／`Infinity` 入力は `0A000`（fail-closed。`22P02` にもしない）。
-//! - 日付時刻: 形式不正は `22007`、範囲外は `22008`／`22015`。timestamptz が絡む変換と文字列化は
-//!   評価時のセッション `TimeZone` に従う。
-//! - 式評価は整数も f64 で運ぶため、|v| > 2^53 の int8 は丸めずに `22003` で拒否する
-//!   （PostgreSQL との既知の差分。設計書に記録）。
+//! - 文字列からの変換: 形式不正は `22P02`、範囲外は `22003`。値として持たない `NaN`／`Infinity` 入力は
+//!   `0A000`（fail-closed）。
+//! - 日付時刻: 形式不正は `22007`、範囲外は `22008`／`22015`。timestamptz が絡む変換と文字列化は評価時の
+//!   セッション `TimeZone` に従う。
+//! - 式評価は整数も f64 で運ぶため、|v| > 2^53 の int8 は丸めずに `22003` で拒否する（PostgreSQL との既知の差分）。
 //!
-//! エラー文言は固定語彙＋呼び出し元が与えた値（先頭 [`ECHO_LIMIT`] 文字まで）に限り、
-//! 他テナントの値・存在情報を含めない（CAST は RLS を通過した可視行の値にだけ作用する）。
+//! エラー文言は固定語彙＋呼び出し元が与えた値（先頭 [`ECHO_LIMIT`] 文字まで）に限り、他テナントの値・存在情報を含めない。
 
 use std::borrow::Cow;
 

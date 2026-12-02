@@ -1,35 +1,21 @@
-//! `GRANT`／`REVOKE` の構文検証（SQL-40、Issue #1965。設計記録: `docs/design/role-privilege-model.md` §8）。
+//! `GRANT`／`REVOKE` の構文検証（設計記録: `docs/design/role-privilege-model.md` §8）。
 //!
-//! 役割: トークン列から権限・対象・付与先・オプションの構造だけを取り出す。カタログは一切照会しない
-//! （`policy` と同じ設計。ロール・表・列の存在と付与権限の判定は `sql::grant_ddl` が権限ゲートの後で
-//! 行う）。呼び出し元は `core.rs` の `parse_sql` 内の分岐だけ。
+//! 役割: トークン列から権限・対象・付与先・オプションの構造だけを取り出す。カタログは照会しない
+//! （ロール・表・列の存在と付与権限の判定は権限ゲートの後で `sql::grant_ddl` が行う）。
+//! 呼び出し元は `core.rs` の `parse_sql` 内の分岐だけ。
 //!
 //! 受理する形:
-//! - 権限形: `GRANT <権限>[, ...] ON [TABLE] <表>[, ...] TO <付与先>[, ...] [WITH GRANT OPTION]`・
-//!   `REVOKE [GRANT OPTION FOR] <権限>[, ...] ON [TABLE] <表>[, ...] FROM <付与先>[, ...]
-//!   [CASCADE|RESTRICT]`。権限は表の `SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`REFERENCES`・
-//!   `TRIGGER`・`MAINTAIN` と `ALL [PRIVILEGES]`、列リスト `<権限> (列, ...)`。
-//! - ロール形: `GRANT <ロール>[, ...] TO <付与先>[, ...] [WITH {ADMIN|INHERIT|SET} {OPTION|TRUE|FALSE}[, ...]]`・
-//!   `REVOKE [{ADMIN|INHERIT|SET} OPTION FOR] <ロール>[, ...] FROM <付与先>[, ...] [CASCADE|RESTRICT]`。
-//!   構造化だけを行い、実行（メンバーシップの保存・循環拒否・継承）は #2232 で実装済み（`sql::grant_ddl`）。
+//! - 権限形: 表の権限（`SELECT`・`INSERT`・`UPDATE`・`DELETE`・`TRUNCATE`・`REFERENCES`・`TRIGGER`・
+//!   `MAINTAIN`・`ALL [PRIVILEGES]`、列リスト付き可）を `ON [TABLE] <表>` に対して付与・剥奪する。
+//! - ロール形: `GRANT <ロール> TO <付与先> [WITH {ADMIN|INHERIT|SET} {OPTION|TRUE|FALSE}]` と対応する `REVOKE`。
+//! - SCHEMA 形: `ON SCHEMA <名>` と `ON ALL TABLES IN SCHEMA <名>`。組み込み SCHEMA 名は `0A000`。
+//! - SEQUENCE／FUNCTION 形: `ON SEQUENCE <名>`・`ON FUNCTION <名>[(<型>, ...)]`。名前は
+//!   `sql::relation_name` が解決済みの内部キーで受け取る。
 //!
-//! - SCHEMA 形（Issue #2234）: `GRANT|REVOKE {USAGE|CREATE|ALL [PRIVILEGES]}[, ...] ON SCHEMA <名>[, ...]`
-//!   と `GRANT|REVOKE <表の権限>[, ...] ON ALL TABLES IN SCHEMA <名>[, ...]`。SCHEMA 名は裸の識別子で、
-//!   組み込み名（`public`・`pg_catalog`・`information_schema`・`pg_temp`）は構文段の `0A000`。
-//!
-//! - SEQUENCE／FUNCTION 形（Issue #2235）: `GRANT|REVOKE {USAGE|SELECT|UPDATE|ALL [PRIVILEGES]}[, ...]
-//!   ON SEQUENCE <名>[, ...]` と `GRANT|REVOKE {EXECUTE|ALL [PRIVILEGES]} ON FUNCTION <名>[(<型>, ...)][, ...]`。
-//!   名前は `sql::relation_name` が SCHEMA 修飾を解決済みの内部キーで受け取る（SEQUENCE は relation キー、
-//!   関数は関数キー）。型の並びは `DROP FUNCTION` と共有のヘルパーで読む。
-//!
-//! `ALTER DEFAULT PRIVILEGES`（Issue #2237）の構文検証は子モジュール `default_privileges` が担う。
-//!
-//! 構文段で拒否する形: 句の欠落・重複・順序違い・未知の権限語・空の列リスト・末尾の余り（`42601`）、
-//! 対象の種別に許されない権限・PUBLIC への `WITH GRANT OPTION`（`0LP01`）、範囲外の対象種別
-//! （`ALL SEQUENCES／FUNCTIONS IN SCHEMA`・`PROCEDURE`・`ROUTINE`・`DATABASE` 等）・組み込み SCHEMA 名・
-//! `GRANTED BY`・解決されずに残った修飾名（`0A000`。状態に依存しない拒否のため存在オラクルにならない）。
-//!
-//! 列挙の件数は [`MAX_GRANT_LIST_LEN`] で検証してから確保する（無制限確保の防止）。
+//! `ALTER DEFAULT PRIVILEGES` は子モジュール `default_privileges` が担う。
+//! 構文段の拒否: 句の欠落・重複・未知の権限語・空の列リスト・末尾の余りは `42601`、対象に許されない
+//! 権限・PUBLIC への `WITH GRANT OPTION` は `0LP01`、範囲外の対象種別・`GRANTED BY`・未解決の修飾名は
+//! `0A000`（状態に依存しないため存在オラクルにならない）。列挙の件数は [`MAX_GRANT_LIST_LEN`] で検証してから確保する。
 
 use super::*;
 use crate::catalog::privilege::{
