@@ -2216,7 +2216,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 発火位置: AFTER ROW・BEFORE/AFTER STATEMENT・`WHEN` 付き・`INSERT ... SELECT`・`ON CONFLICT DO UPDATE`（衝突の有無）を、代表 3 ケースで autocommit 先行の世界と一致させる（`INSERT ... SELECT`・`ON CONFLICT` は `COPY` の対象外）。
   - 巻き戻し: `ROLLBACK`・`COMMIT` の後の autocommit の発火、`ROLLBACK TO`（DDL の前・後の SAVEPOINT、戻した後の積み直し）で本体が読む形。
   - 越境: alice・bob・carol で、他テナントの SCHEMA の表を `%TYPE`・`%ROWTYPE`・本体 SQL の FROM（`search_path` 経由）で指しても、誰も持たない世界と SQLSTATE・文言が同一（全入口）。alice の Tx で作った表（SCHEMA 配下は COMMIT 後も、public は ROLLBACK 後）が bob の別セッションの本体から見えない。
-  - `DO`・ルーチン: DDL を積んだ Tx では従来どおり `0A000`（受け皿 #3533）、DDL の無い Tx では確定済みを読む対照。
+  - `DO`・ルーチン: DDL を積んだ Tx では意図的な拒否の `0A000`（「#3854 の実装記録」）、DDL の無い Tx では確定済みを読む対照。
   - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
   - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
 - 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。
@@ -2301,7 +2301,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、autocommit でも拒否する機能未対応で、受理への変更は
   `src` の挙動変更になり、このテスト Issue の範囲を超える。代わりに (1) 拒否そのもの（autocommit・DDL の無い Tx・RESTART 済みの Tx で SQLSTATE と文言が同一・値を消費しない）、
   (2) 実際に採番する COPY を、移行済み表の `id` 省略（#1700。同じ Tx の `RESTART WITH 100` の後に 100 から始まる）とトリガ本体の `nextval` で固定した。
-- **`DO`**: DDL を積んだ Tx では固定文言の `0A000`（簡易・拡張の両方）のまま、拒否後は Tx が失敗状態になり採番・行は不変（受け皿 #3533）。DDL の無い Tx の `DO` の採番は変わらない
+- **`DO`**: DDL を積んだ Tx では固定文言の `0A000`（簡易・拡張の両方）のまま（意図的な拒否。「#3854 の実装記録」）、拒否後は Tx が失敗状態になり採番・行は不変。DDL の無い Tx の `DO` の採番は変わらない
   （未 RESTART なら共有の現在値から、autocommit で RESTART 済みなら START から。ROLLBACK しても払い出した値は戻らない）。
 - **本体の形の制約**: トリガ本体の `nextval` は `INSERT ... VALUES` の要素か書き込み先の列の `DEFAULT` だけが通る。`:=`・`PERFORM nextval`・`SELECT nextval(..) INTO`・`PERFORM setval` は
   `0A000`（`nextval` 系は `nextval and currval are not supported in this context`、`PERFORM setval` は `this statement is not supported inside a PL/pgSQL body`。
@@ -2317,7 +2317,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `sql3742_txn_restart_boundaries.rs`（越境・不可視・中断）、wire は `wire_sql3742_txn_restart_copy.rs`（psql 形・`CopyFail`・COPY データの不正・切断・2 接続・拡張 Execute と `DO`）。
 - **変異確認**（コミットしない）: Tx カーソルの分岐を外す（15 件が落ちる）、`rollback_sequence_restarts_to` を無効にする（2 件）、COMMIT 後のメモリ上の現在値の破棄を外す（6 件）で、
   新テストが落ちることを確認した。
-- **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、`DO` の受理は #3533、拡張クエリの COPY は #3723
+- **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、DDL を積んだ Tx の `DO` は意図的な拒否（「#3854 の実装記録」）、拡張クエリの COPY は #3723
   （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3762、PL/pgSQL 本体の式位置の `nextval`・`setval` の受理は #3763。
 
 ## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
