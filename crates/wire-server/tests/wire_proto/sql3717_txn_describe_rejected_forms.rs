@@ -136,8 +136,11 @@ fn bind_of_rejected_forms_is_0a000_after_ddl() {
 // tracked: #3691
 #[test]
 fn simple_query_gives_the_same_sqlstate_after_ddl() {
-    // `UPDATE ... FROM`（FORMS[1]）は簡易クエリでは受理される（下の `simple_update_from_is_accepted_after_ddl`）。
-    for sql in FORMS.iter().filter(|s| !s.starts_with("UPDATE ")) {
+    // `UPDATE ... FROM`・`DELETE ... USING`（Issue #3735）は簡易クエリでは受理される（下の `simple_*_is_accepted_after_ddl`）。
+    for sql in FORMS
+        .iter()
+        .filter(|s| !s.starts_with("UPDATE ") && !s.starts_with("DELETE "))
+    {
         let (mut stream, _guard) = connect();
         begin_with_ddl(&mut stream);
         send_simple_query(&mut stream, &format!("{sql};"));
@@ -205,6 +208,60 @@ fn multi_statement_message_accepts_update_from_after_ddl() {
     );
     assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
     assert_eq!(read_command_complete(&mut stream), "UPDATE 0");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
+// 簡易クエリの `DELETE ... USING` も DDL 済みの Tx で受理される（Issue #3735）。足した列を WHERE・`RETURNING` で使う。
+#[test]
+fn simple_delete_using_is_accepted_after_ddl() {
+    let (mut stream, _guard) = connect();
+    begin_with_ddl(&mut stream);
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-dt1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-du1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    send_simple_query(
+        &mut stream,
+        "DELETE FROM t USING u WHERE t.id = u.id AND t.extra IS NULL RETURNING t.extra;",
+    );
+    assert_eq!(read_row_description(&mut stream), vec!["extra".to_string()]);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "DataRow");
+    assert_eq!(read_command_complete(&mut stream), "DELETE 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(
+        &mut stream,
+        "DELETE FROM t USING u WHERE t.id = u.id;",
+        "DELETE 0",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+}
+
+// 複数文の簡易クエリ（暗黙 Tx）でも、同じメッセージ内の DDL の後の `DELETE ... USING` が受理される。
+#[test]
+fn multi_statement_message_accepts_delete_using_after_ddl() {
+    let (mut stream, _guard) = connect();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+    ] {
+        expect_tag(&mut stream, sql, "CREATE TABLE", b'I');
+    }
+    send_simple_query(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT; DELETE FROM t USING u WHERE t.id = u.id AND t.extra IS NULL;",
+    );
+    assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
+    assert_eq!(read_command_complete(&mut stream), "DELETE 0");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 

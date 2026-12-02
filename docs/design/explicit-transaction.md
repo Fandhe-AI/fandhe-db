@@ -3022,7 +3022,7 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
   - 許可リストの `UpdateFrom` の腕。
   - `check_post_ddl_triggers` の `UpdateFrom`: `dropped` に依らずすべての DDL 済みの Tx で、対象表と外部キーの参照アクション（`ON UPDATE CASCADE`・`SET NULL`・`SET DEFAULT`）で波及する子表に UPDATE のトリガがあれば、書き込みの前に固定文言の `0A000`（行数・行の内容に依らず 0 件でも拒否。カタログだけで判定）。素の `UPDATE`（#3737）と違い、結合実行器でのトリガ発火は受理していない（受け皿は #3692）。
   - 拡張クエリ: `check_simple_query_only_after_ddl` が Describe（`check_post_ddl_describe`）と Execute・COPY の portal の共通ゲート（`check_prepared_portal_after_ddl`）で `UPDATE ... FROM` を固定文言の `0A000` に閉じる（先に `check_post_ddl_statement` を通すため、SCHEMA・guarded・removed の文言は簡易クエリと同じ）。受け皿は #3697。
-- **残る拒否と受け皿**: 対象表・波及先に UPDATE トリガ（#3692）、拡張クエリの Describe・Bind・Execute（#3697）、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311）、`EXPLAIN [ANALYZE] UPDATE ... FROM`（#3777・#3694）、`DELETE ... USING`（#3735）、`MERGE`（#3736）。
+- **残る拒否と受け皿**: 対象表・波及先に UPDATE トリガ（#3692）、拡張クエリの Describe・Bind・Execute（#3697）、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311）、`EXPLAIN [ANALYZE] UPDATE ... FROM`（#3777・#3694）、`MERGE`（#3736）。`DELETE ... USING` は #3735 で受理した（下の #3735 の実装記録）。
 - **カタログ読み取り箇所の確認**（受入基準の「実行本体が確定済みカタログを読まないこと」）:
 
   | 関数・経路 | 読み取り元 | 根拠 |
@@ -3155,3 +3155,27 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
   （`rollback_to_releases_the_*`・`rollback_to_keeps_*`・`rollback_to_nested_*`・`rollback_to_recovers_*` ほか。参照手順が通る最小の上限 `M0` で通り `M0 - 1` で `54000`、
   取り消さない手順は `M0` で `54000`）、commit 記録の単体は `storage/commit_log.rs`（`rollback_footprint_to_*`）、SQL 経路は `core/commit_log_tests.rs`（`rollback_to_*`）
 - **対象外**: 変更ログのレコード形式の変更（形式は変えない）
+
+## #3735 の実装記録（DDL 済みの Tx の `DELETE ... USING`。実表・簡易クエリのみ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: #3718 の `UPDATE ... FROM` と同じ。対象表も USING 側もすべて実表の `DELETE ... USING` を、DDL 済みの Tx の簡易クエリ（複数文メッセージの暗黙 Tx を含む）で受理する。結果・タグ・SQLSTATE・文言・事後の状態は、同じ DDL を自動コミットで先に確定させた世界の DDL なしの Tx（オラクル）と一致する。
+- **読み取り元の切り替え**: `execute_delete_using_in_txn` は `txn.has_ddl()` のときだけ共有 write txn から束縛する（`plan_delete_using_stmt_in_writer`。`dml_from_schemas_in` を共用）。write txn が無ければ固定文言の `Internal`（fail-closed）。DDL を積んでいない Tx は従来どおり確定済みスナップショットで束縛する。
+- **受理条件**: `!removed && !schema_changed`、一時表の経路でない、すべての source が実表（`dml_sources_are_tables`。`UPDATE ... FROM` と共用）。
+- **同じコミットで閉じる 3 か所**:
+  - 許可リストの `DeleteUsing` の腕。
+  - `check_post_ddl_triggers` の `DeleteUsing`（DELETE のビット）: 対象表の DELETE トリガ、外部キーの CASCADE で波及する子表の DELETE トリガ、SET NULL・SET DEFAULT で波及する子表の UPDATE トリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否）。結合実行器でのトリガ発火は受理していない（受け皿は #3692）。
+  - 拡張クエリ: `simple_query_only_after_ddl_form` に `DeleteUsing` を足し、Describe と Execute・COPY の portal を固定文言の `0A000` に閉じる（受け皿は #3697）。
+- **残る拒否と受け皿**: トリガ（#3692）、拡張クエリ（#3697）、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded`（#3533・#3311）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3694）、`MERGE`（#3736）。
+- **カタログ読み取り箇所**:
+
+  | 関数・経路 | 読み取り元 | 根拠 |
+  | ---------- | ---------- | ---- |
+  | 束縛・変換（`plan_delete_using_stmt_in_writer`） | 共有 write txn | 本 Issue で切り替え |
+  | source の照合・走査・削除（`execute_joined_dml_with_limits`） | 共有 write txn（`WriteTarget::InTxn`） | #3718 と同じ実行器で、read txn を直接開かない |
+  | 台帳の事前照合・記録 | 共有 write txn | `USING OPERATION_ID` の再送を結合テストで固定 |
+  | トリガの判定（`check_post_ddl_triggers`） | 共有 write txn | カタログだけで判定 |
+
+- **入れ子の入口**: `DO` 内の `DELETE ... USING`・`EXPLAIN [ANALYZE] DELETE ... USING` は `0A000` のまま。
+- **テナント境界**: USING 側の走査は従来どおり `PolicyContext`（RLS の暗黙適用）。他テナントの同じキーの行は削除されず、他テナントの定義の有無で応答が変わらない。
+- **SQLSTATE の実測**: WHERE の部分クエリ・派生表は DDL の有無に依らず構文の段で拒否される（DDL なしの Tx と同じ。本 Issue は構文の段を変えない）。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3735_txn_delete_using.rs`（オラクル一致の行列・実効・SAVEPOINT・トリガ・残る拒否・拡張クエリ・3 テナント）、`crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（簡易クエリの受理・複数文メッセージ）。更新した固定: `sql80_txn_table_ddl.rs`・`sql3717_txn_describe_rejected_forms.rs`（engine）。

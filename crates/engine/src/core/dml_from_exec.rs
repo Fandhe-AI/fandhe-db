@@ -105,7 +105,7 @@ fn physical_source_name(
 /// 読み取り源 `src` から対象表と FROM／USING 側の表のスキーマを引く（Issue #3718。SQL-80 のポインタ）。
 ///
 /// 読み取り源は呼び出し元が決める。通常は確定済みスナップショットの read txn（[`EngineCore::dml_from_schemas`]）。
-/// DDL を積んだ明示 Tx の実行（[`EngineCore::execute_update_from_in_txn`]）は共有 write txn を渡し、同じ Tx で
+/// DDL を積んだ明示 Tx の実行（[`EngineCore::execute_update_from_in_txn`]・[`EngineCore::execute_delete_using_in_txn`]）は共有 write txn を渡し、同じ Tx で
 /// 作った表・足した列を束縛と実行器で同じスキーマとして見る（実行器は write txn から再読込して照合するため、
 /// 確定済みスナップショットで束縛すると食い違う）。write txn の `snapshot()` は `None` のため世代キーの
 /// キャッシュには載らない。
@@ -254,6 +254,28 @@ impl EngineCore {
         Ok(plan)
     }
 
+    /// [`Self::plan_delete_using_stmt`] の、共有 write txn からスキーマを読む版（Issue #3735）。DDL を積んだ明示 Tx
+    /// 専用で、同じ Tx で作った表・足した列を束縛できる。束縛・変換の中身は共通。
+    fn plan_delete_using_stmt_in_writer(
+        write_txn: &redb::WriteTransaction,
+        stmt: &ValidatedDeleteUsing,
+        udfs: &UdfRegistry,
+    ) -> Result<JoinedDmlPlan, SqlSurfaceError> {
+        let names = dml_from_schema_names(stmt.target_table(), &stmt.using, &stmt.sources);
+        let (target, others) = dml_from_schemas_in(
+            write_txn,
+            &names,
+            stmt.target_table(),
+            &stmt.using,
+            &stmt.sources,
+        )?;
+        let refs: Vec<&TableSchema> = others.iter().collect();
+        let bound = crate::sql::dml_from::bind_delete_using_with_udfs(stmt, &target, &refs, udfs)?;
+        let mut plan = crate::sql::join::dml_plan::plan_delete_using(&bound, &target, &refs, udfs)?;
+        apply_view_source(&mut plan, &stmt.sources, udfs, &[])?;
+        Ok(plan)
+    }
+
     /// `DELETE ... USING` を束縛し、結合 DML の実行入力へ変換する（Issue #3201）。
     pub(super) fn plan_delete_using_stmt(
         &self,
@@ -323,7 +345,15 @@ impl EngineCore {
         txn: &mut SessionTransaction<'_>,
         stmt: &ValidatedDeleteUsing,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
-        let plan = self.plan_delete_using_stmt(stmt, session.udfs())?;
+        // Issue #3735: `UPDATE ... FROM` と同じく、DDL を積んだ Tx は共有 write txn からスキーマを読んで束縛する。
+        let plan = if txn.has_ddl() {
+            let write_txn = txn.write_txn().ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+            Self::plan_delete_using_stmt_in_writer(write_txn, stmt, session.udfs())?
+        } else {
+            self.plan_delete_using_stmt(stmt, session.udfs())?
+        };
         let out = self.run_joined_in_txn(
             ctx,
             session,
