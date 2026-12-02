@@ -1,14 +1,12 @@
 //! `UPDATE ... FROM`／`DELETE ... USING` の束縛（SQL-53 (b)、Issue #1754。親 #1753）。
 //!
-//! 責務境界: 構文は `sql::allowlist`（[`ValidatedUpdateFrom`]・[`ValidatedDeleteUsing`]）が保証し、
-//! 本モジュールは対象表と FROM／USING 側の表を 1 つの [`BindingScope`] にまとめて、`WHERE` と
-//! `SET` 右辺の列参照を解決・型検証する純関数だけを持つ。カタログ照会・行の読み取り・RLS・
-//! 台帳には一切触れない（スキーマは呼び出し元が渡す）。結合の実行・影響行数上限は #1755、
-//! 全参照への RLS 適用は #1756、台帳の content_hash は #1757（構文段で算出済み）が担う。
-//! `RETURNING` の列解決は `sql::dml_from_returning` へ委譲して同じスコープで束縛する（Issue #3204）。
-//!
-//! 呼び出し元: `core/dml_from_exec.rs`（autocommit・明示トランザクション・Describe の各腕）と、
-//! 束縛結果を `JoinedDmlPlan` へ変換する `sql::join::dml_plan`（Issue #3201）。
+//! 構文は `sql::allowlist`（[`ValidatedUpdateFrom`]・[`ValidatedDeleteUsing`]）が保証し、本モジュールは
+//! 対象表と FROM／USING 側の表を 1 つの [`BindingScope`] にまとめて、`WHERE` と `SET` 右辺の
+//! 列参照を解決・型検証する純関数だけを持つ。カタログ照会・行の読み取り・RLS・台帳には触れない
+//! （スキーマは呼び出し元が渡す）。`RETURNING` の列解決は `sql::dml_from_returning` へ委譲して
+//! 同じスコープで束縛する（Issue #3204）。結合の実行と影響行数上限は #1755、全参照への RLS 適用は
+//! #1756 が担う。呼び出し元: `core/dml_from_exec.rs` と、束縛結果を `JoinedDmlPlan` へ変換する
+//! `sql::join::dml_plan`（Issue #3201）。
 //!
 //! 列解決の契約（`BindingScope::resolve` と同じ）:
 //! - 修飾子が公開名（別名があれば別名）に一致しない → `42P01`（カタログを引かないので存在オラクルに
@@ -16,12 +14,10 @@
 //! - 非修飾で 2 表以上に該当 → `42702`
 //! - 未知の列 → `42703`（FROM 句の表・SET 対象とも。SET 対象列の重複は `22000`）
 //!
-//! SET 右辺の式（Issue #3296）: 構文段が列参照を予約接頭辞つきのプレースホルダ識別子
-//! （[`SET_REF_PREFIX`]）へ置き換えて `(式, 元の参照)` で渡す。本モジュールが各参照を同じスコープで
-//! 解決し、対象表の列だけなら元の列名へ戻して従来の式束縛へ、FROM 側を含むなら
-//! [`BoundUpdateFrom::set_joined_exprs`] として変換器（`sql::join::dml_plan`）へ渡す。
-//!
-//! SET 左辺は対象表の列だけを指す（疑似列 `id`・`tenant_id`・`visibility` への代入は `42601`）。
+//! SET 右辺の式（Issue #3296）: 構文段が列参照をプレースホルダ識別子（[`SET_REF_PREFIX`]）へ
+//! 置き換えて `(式, 元の参照)` で渡す。同じスコープで解決し、対象表の列だけなら元の列名へ戻して
+//! 従来の式束縛へ、FROM 側を含むなら [`BoundUpdateFrom::set_joined_exprs`] として渡す。
+//! SET 左辺は対象表の列だけ（疑似列 `id`・`tenant_id`・`visibility` への代入は `42601`）。
 
 use std::collections::HashSet;
 

@@ -1,24 +1,17 @@
 //! SQL 型名の許可リスト構造解析（TASK-202・SQL-23。Issue #900。
 //! `ALTER TABLE ADD COLUMN`・`ALTER COLUMN TYPE`（Issue #1167）が呼び出し元）。
 //!
-//! `sql::allowlist::Parser` の内部状態（`tokens`／`pos`）には触れず、トークン
-//! スライスと読み取り位置（`&mut usize`）だけを引数に取る独立実装とする。
-//! `allowlist::Parser` の各種 `expect_*` ヘルパーはすべて `allowlist.rs` の
-//! private メソッドであり、別モジュールからは呼べないため、型名解析に必要な
-//! 最小限のトークン走査だけをここへ複製する（`allowlist::split_parenthesized`
-//! と同じ「呼び出し元パーサー種別に依存しない自己完結の走査」方針）。
+//! `sql::allowlist::Parser` の内部状態には触れず、トークンスライスと読み取り位置
+//! （`&mut usize`）だけを引数に取る自己完結の実装とする（`allowlist::Parser` の
+//! `expect_*` は private で別モジュールから呼べないため、最小限の走査だけを複製する）。
 //!
-//! `catalog::ColumnType` へは変換しない。ENUM 型名（未知の識別子）の存在確認・
-//! 語彙解決は実行段（`sql::ddl::execute_alter_table_add_column`）が
-//! `Storage::get_enum_type` で行う契約とし、本モジュールは構文木
-//! （[`SqlColumnTypeName`]）を返すところまでに責務を限定する。
-//!
-//! `NUMERIC`/`DECIMAL` の精度・位取りの範囲検証（`1 <= precision <= 38`・
-//! `scale <= precision`）はここでは行わない——`catalog::alter_table_add_column`
-//! が内部で呼ぶ `validate_column`（`catalog.rs` の非公開検証関数）に一本化
-//! されており、二重実装を避けるためここでは構文上の形（`u8` として妥当な
-//! 非負整数か）だけを検証する。範囲外の値は実行段で `CatalogError::Invalid`
-//! （`sql::ddl` が `42601` へ写像）として拒否される。
+//! - `catalog::ColumnType` へは変換せず、構文木（[`SqlColumnTypeName`]）を返すまでに限る。
+//!   ENUM 型名（未知の識別子）の存在確認・語彙解決は実行段
+//!   （`sql::ddl::execute_alter_table_add_column`）が `Storage::get_enum_type` で行う。
+//! - `NUMERIC`/`DECIMAL` の精度・位取りの範囲検証（`1 <= precision <= 38`・
+//!   `scale <= precision`）はここでは行わず、構文上の形（`u8` として妥当な非負整数か）
+//!   だけを検証する。範囲は `catalog` の `validate_column` に一本化されており、範囲外は
+//!   実行段で `CatalogError::Invalid`（`sql::ddl` が `42601` へ写像）として拒否される。
 
 use super::allowlist::SqlSurfaceError;
 use super::lexer::Token;
