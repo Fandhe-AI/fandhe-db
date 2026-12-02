@@ -49,8 +49,7 @@ pub enum EmbedError {
     /// （coding-rust.md「長さフィールドは上限検証してからアロケーションに使う」対応）。
     TooManyInputs { len: usize, max: usize },
     /// 構築時に指定された次元が受理範囲（`1..=`[`MAX_EMBEDDER_DIM`]）外だった
-    /// （codex-review P1 指摘・PR #221。無検証の巨大次元で infallible な確保を
-    /// 行わないため、構築を `Result` にして境界で弾く）。
+    /// （無検証の巨大次元で infallible な確保を行わないため、構築を `Result` にして境界で弾く）。
     InvalidDim { dim: u32, max: u32 },
     /// ベクトル確保に失敗した（メモリ逼迫）。`vec![]` の infallible 確保による
     /// abort を避け、`try_reserve_exact` の失敗をエラーとして返す。
@@ -106,8 +105,7 @@ impl HashingEmbedder {
     ///
     /// 範囲外を `Result` で拒否する（`embed_batch` が入力ごとに `dim` 要素を確保する
     /// ため、未検証の巨大次元を受け付けると `Result` を返す API でありながら確保失敗が
-    /// abort になる。codex-review P1 指摘・PR #221。coding-rust.md「長さフィールドは
-    /// 上限検証してからアロケーションに使う」）。
+    /// abort になる。coding-rust.md「長さフィールドは上限検証してからアロケーションに使う」）。
     pub fn new(dim: u32) -> Result<Self, EmbedError> {
         if dim == 0 || dim > MAX_EMBEDDER_DIM {
             return Err(EmbedError::InvalidDim {
@@ -236,7 +234,7 @@ mod tests {
         );
     }
 
-    // codex-review P1 指摘・PR #221: 未検証の次元で infallible な巨大確保をしない。
+    // 未検証の次元で infallible な巨大確保をしない。
     #[test]
     fn new_rejects_zero_and_over_max_dim() {
         assert_eq!(

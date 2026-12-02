@@ -164,9 +164,8 @@ fn before_row_null_skips_the_row() {
 }
 
 // INSERT トリガー（BEFORE／AFTER ROW）のある表でも nullable VECTOR の省略・明示 NULL を受理する
-// （トリガーの有無で NULL 保存契約が変わらないこと。PR #2963 レビュー指摘。もとは
-// `tests/sql_named/table26_nullable_vector_storage.rs`。共有 public 表のトリガが作れなくなった
-// Issue #3361 で、本番の invoker を注入できるここへ移した）。
+// （トリガーの有無で NULL 保存契約が変わらないこと。共有 public 表にはトリガが作れないため、
+// 本番の invoker を注入できるここに置く）。
 #[test]
 fn nullable_vector_accepted_on_trigger_tables() {
     let (core, _g) = core_with("trginv-nullable-vec", LedgerMode::Optional);
@@ -742,7 +741,7 @@ fn body_writes_are_checked_against_the_firing_role() {
 }
 
 // 外側が DELETE でも、本体の INSERT は通常の INSERT と同じく採番文脈（`nextval`）と既定時刻の文脈
-// （VALUES の `now()`）を持つ（PR #3369 レビュー指摘）。
+// （VALUES の `now()`）を持つ。
 #[test]
 fn body_insert_has_sequence_and_clock_scopes_when_outer_is_delete() {
     let (core, _g) = core_with("trginv-scopes", LedgerMode::Optional);
@@ -769,7 +768,7 @@ fn body_insert_has_sequence_and_clock_scopes_when_outer_is_delete() {
 }
 
 // 外側が DELETE（時刻の文脈なし）でも、本体の `now()` は VALUES だけでなく代入・`FROM` なしの
-// `SELECT` でも同じく受理される（PR #3369 レビュー指摘。式スコープの時刻もフォールバックで張る）。
+// `SELECT` でも同じく受理される（式スコープの時刻もフォールバックで張る）。
 #[test]
 fn body_now_outside_values_is_accepted_when_outer_is_delete() {
     let (core, _g) = core_with("trginv-now-forms", LedgerMode::Optional);
@@ -820,7 +819,7 @@ fn in_txn_then_now(core: &EngineCore, stmts: &[&str]) -> Cell {
     now
 }
 
-// Issue #3184（レビュー指摘）: `TRUNCATE` の文トリガ本体の `now()` は明示 Tx の `BEGIN` 時刻と一致する。
+// `TRUNCATE` の文トリガ本体の `now()` は明示 Tx の `BEGIN` 時刻と一致する。
 #[test]
 fn truncate_trigger_shares_explicit_txn_start_time() {
     let (core, _g) = core_with("trginv-trunc-clock", LedgerMode::Optional);
@@ -844,7 +843,7 @@ fn truncate_trigger_shares_explicit_txn_start_time() {
     assert_eq!(r[0][0], now, "trigger now() must equal the BEGIN time");
 }
 
-// Issue #3184（レビュー指摘）: 1 本体内の複数 `INSERT` は同じ `now()` を共有し、`DELETE` 起点でも `BEGIN` 時刻になる。
+// 1 本体内の複数 `INSERT` は同じ `now()` を共有し、`DELETE` 起点でも `BEGIN` 時刻になる。
 #[test]
 fn delete_trigger_inserts_share_one_time_in_explicit_txn() {
     let (core, _g) = core_with("trginv-del-clock", LedgerMode::Optional);

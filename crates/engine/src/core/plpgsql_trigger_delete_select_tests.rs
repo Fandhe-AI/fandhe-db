@@ -560,7 +560,7 @@ fn body_select_through_a_simple_view_reads_the_base_table() {
     assert_eq!(ints(&core, "t1", "SELECT n FROM s.tt"), vec![2]);
 }
 
-// P0（Cursor Bugbot 指摘）: 本体の `DELETE` が参照アクションで波及させた表（孫以降を含む）も書いた表として
+// P0: 本体の `DELETE` が参照アクションで波及させた表（孫以降を含む）も書いた表として
 // 記録され、連鎖先を親とする遅延 FK が autocommit は文末、明示 Tx は COMMIT で `23503` になる。
 #[test]
 fn body_delete_cascade_target_is_checked_by_deferred_foreign_keys() {
@@ -610,7 +610,7 @@ fn body_delete_cascade_target_is_checked_by_deferred_foreign_keys() {
     assert_eq!(ints(&core, "t1", "SELECT k FROM gc"), vec![10]);
 }
 
-// codex・Bugbot 指摘の回帰: 同じ子表へ SET NULL の FK が先に、CASCADE の FK が後に到達しても、CASCADE 側の孫表
+// 同じ子表へ SET NULL の FK が先に、CASCADE の FK が後に到達しても、CASCADE 側の孫表
 // （遅延 FK の子）が書いた表として記録され、COMMIT 時（autocommit は文末）に `23503` になる。
 #[test]
 fn set_null_then_cascade_on_same_child_still_records_grandchild() {
@@ -687,7 +687,7 @@ fn delete_cascade_reaches_grandchild() {
     assert_eq!(got, vec!["child", "gchild"]);
 }
 
-// Cursor Bugbot 指摘の回帰: `SET NULL` は子行を更新するだけで削除しないので、更新された列を参照しない孫表の
+// `SET NULL` は子行を更新するだけで削除しないので、更新された列を参照しない孫表の
 // `ON DELETE` は発火しない（`sg` は `sc.k` を参照し、更新される列は `sc.pid`）。
 #[test]
 fn delete_through_set_null_does_not_reach_grandchild() {
@@ -704,8 +704,8 @@ fn delete_through_set_null_does_not_reach_grandchild() {
     assert_eq!(got, vec!["sc"]);
 }
 
-// codex・Bugbot 指摘の回帰: 同じ子表へ SET NULL の FK が先に、CASCADE の FK が後に到達しても、CASCADE 側の孫表が
-// 探索される（SET NULL で訪問済みにした表を CASCADE で再探索しない欠陥の再発防止）。
+// 同じ子表へ SET NULL の FK が先に、CASCADE の FK が後に到達しても、CASCADE 側の孫表が
+// 探索される（SET NULL で訪問済みにした表を CASCADE で再探索しない）。
 #[test]
 fn set_null_then_cascade_on_same_child_still_reaches_grandchild() {
     let (core, _g) = core_with("trgdel-reach-setnull-cascade", LedgerMode::Optional);
@@ -721,7 +721,7 @@ fn set_null_then_cascade_on_same_child_still_reaches_grandchild() {
     assert_eq!(got, vec!["xc", "xg"]);
 }
 
-// codex 指摘の回帰: SET NULL・SET DEFAULT で子のキー列が変わると、そのキーを参照する孫の ON UPDATE の参照アクションが
+// SET NULL・SET DEFAULT で子のキー列が変わると、そのキーを参照する孫の ON UPDATE の参照アクションが
 // 波及する。`NO ACTION` の孫は波及しない。
 #[test]
 fn delete_through_set_default_reaches_on_update_chain() {

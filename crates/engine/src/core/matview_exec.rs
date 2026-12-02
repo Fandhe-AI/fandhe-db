@@ -1,24 +1,20 @@
-//! `CREATE MATERIALIZED VIEW` の実行本体（TABLE-42 (2)(3)・Issue #1664。親: #1662）。
+//! `CREATE MATERIALIZED VIEW`（TABLE-42 (2)(3)）と `REFRESH MATERIALIZED VIEW`（TABLE-42 (1)(3)(4)）の
+//! 実行本体。
 //!
-//! 本モジュールは `REFRESH MATERIALIZED VIEW`（TABLE-42 (1)(3)(4)・Issue #1665）の実行本体も担う。
-//! `CREATE` と同じ骨格（writer gate を保持した 1 つの write txn で、旧実体の消去・全文脈の再評価・
-//! 書き込みを行い、commit は 1 回だけ）で、失敗時は txn 破棄により旧実体と定義が丸ごと残る。
-//!
-//! 責務境界: 構文検証は `sql::allowlist`（`ValidatedCreateMaterializedView`）、カタログと文脈単位の
-//! 実体ストアは `catalog::materialized`（Issue #1663）、列の確定とセル変換は `sql::matview` が担う。
-//! 本モジュールは `core.rs` の `execute_parsed_in_session_inner` の `CreateMaterializedView` 腕
-//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** の中で束ねる。
+//! 構文検証は `sql::allowlist`、カタログと文脈単位の実体ストアは `catalog::materialized`、列の確定とセル変換は
+//! `sql::matview` が担い、本モジュールは `execute_parsed_in_session_inner` の `CreateMaterializedView` 腕
+//! （DDL 権限ゲート通過後）から呼ばれ、それらを **1 つの write txn** に束ねる。REFRESH も同じ骨格で、
+//! 旧実体の消去・全文脈の再評価・書き込みを 1 つの write txn で行い、失敗時は txn 破棄により旧実体と定義が残る。
 //!
 //! 原子性: 書き込みゲート（単一ライタ）を取った write txn を読み取り源（`ReadSource`）としても使い、
-//! (1) 本文の出力列の確定、(2) 全文脈の本文評価、(3) 定義と全文脈の実体の書き込み、を同一の
-//! スナップショット上で行う。評価で失敗（行数超過・変換失敗・文脈数超過）しても commit 前に txn を
-//! 破棄するため、定義も実体も残らない。クラッシュ後は「作成前」か「作成後」のどちらかだけが見える。
+//! (1) 本文の出力列の確定、(2) 全文脈の本文評価、(3) 定義と全文脈の実体の書き込み、を同一スナップショット上で
+//! 行う。評価で失敗（行数超過・変換失敗・文脈数超過）しても commit 前に txn を破棄するため、定義も実体も残らない。
 //!
-//! テナント境界（P0）: 各文脈の実体は、その文脈の `PolicyContext` で既存の実行経路（RLS の暗黙適用）を
-//! 通して評価する。実体化対象の文脈は認証構成から導出した集合（未設定なら作成セッションの文脈のみ）
-//! で、クライアントの申告値は使わない。成功応答の行数は作成セッション自身の文脈ぶんだけで、他文脈の
-//! 件数は合算しない。評価中は書き込みゲートを保持するため他の writer を待たせるが、文脈ごとの行数上限
-//! （`--max-result-rows`）と文脈数上限（`MAX_MATVIEW_CONTEXTS`）で有界にする。
+//! テナント境界（P0）: 各文脈の実体は、その文脈の `PolicyContext` で既存の実行経路（RLS の暗黙適用）を通して
+//! 評価する。実体化対象の文脈は認証構成から導出した集合（未設定なら作成セッションの文脈のみ）で、クライアントの
+//! 申告値は使わない。成功応答の行数は作成セッション自身の文脈ぶんだけで、他文脈の件数は合算しない。
+//! 評価中は書き込みゲートを保持するため、文脈ごとの行数上限（`--max-result-rows`）と文脈数上限
+//! （`MAX_MATVIEW_CONTEXTS`）で有界にする。
 
 use super::EngineCore;
 use crate::catalog::materialized::{

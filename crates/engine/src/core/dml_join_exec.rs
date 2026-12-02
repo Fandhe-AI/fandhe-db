@@ -1,28 +1,20 @@
-//! 結合形 `UPDATE ... FROM`／`DELETE ... USING` の実行入口（SQL-53 (b)・RLS-10・RECOVER-11。
-//! Issue #1755。親: #1753）。
+//! 結合形 `UPDATE ... FROM`／`DELETE ... USING` の実行入口（SQL-53 (b)・RLS-10・RECOVER-11）。
 //!
-//! 責務境界: 束縛済みの実行入力（[`JoinedDmlPlan`]。Issue #1754 の束縛器が生成する契約型）を受け取り、
-//! 書き込みトランザクション内で FROM／USING 側を走査して結合の probe を用意し、既存の述語形 DML の
-//! 書き込み経路（`tenant::update_rows_joined_unchecked`／`delete_rows_where_unchecked`）へ渡す。
-//! 結合・一意化・上限の本体は `sql::join::dml`、書き込み・制約検査・世代 bump は `tenant` が担い、
-//! 本モジュールはゲート（`WriteTarget`・台帳・未対応形）と結果・エラーの写像だけを持つ。
-//!
-//! 結線状況: SQL 入口（`core/dml_from_exec.rs`。Issue #3202）が autocommit の暗黙 Tx・明示 Tx の両方から本入口を
-//! 呼び、台帳（`operation_id`）も Issue #3203 で SQL 経路から渡される。
-//! `RETURNING`（Issue #3204）は、計画（[`JoinedDmlPlan::returning`]）が `Some` のとき本入口が
-//! probe の走査結果と一致記録から収集コールバックを組み立てて書き込み経路へ渡し、返却行を
-//! [`JoinedDmlOutcome::returning_rows`] で返す。
+//! 束縛済みの実行入力（[`JoinedDmlPlan`]）を受け取り、write txn 内で FROM／USING 側を走査して結合の probe を
+//! 用意し、述語形 DML の書き込み経路（`tenant::update_rows_joined_unchecked`／`delete_rows_where_unchecked`）へ
+//! 渡す。結合・一意化・上限は `sql::join::dml`、書き込み・制約検査・世代 bump は `tenant` が担い、本モジュールは
+//! ゲート（`WriteTarget`・台帳・未対応形）と結果・エラーの写像だけを持つ。計画（[`JoinedDmlPlan::returning`]）が
+//! `Some` なら収集コールバックを組み立てて渡し、返却行を [`JoinedDmlOutcome::returning_rows`] で返す。
 //!
 //! テナント境界（P0）: 対象側は既存の候補列挙（テナントのキー範囲に閉じた走査・所有かつ可視）だけ、
 //! FROM／USING 側は書き込むセッションの `PolicyContext`（RLS 暗黙適用）で走査する。エラー文言に
 //! 表名・テナント・行 id・他テナントの件数を含めない。
 //!
-//! fail-closed: `WriteTarget::InTxn` 以外・未対応の形は固定文言の `0A000` で
-//! 拒否する。上限超過（`54000`）やエラーは write txn を commit しないため副作用ゼロ。
-//! 呼び出し元（#1754 の dispatch）の責務: 書き込み後に `SessionTransaction::mark_written`
-//! （テナント・対象表）で書き込みを記録する（commit 時の遅延 FK 検査・commit 境界に必要）。
+//! fail-closed: `WriteTarget::InTxn` 以外・未対応の形は固定文言の `0A000` で拒否する。上限超過（`54000`）や
+//! エラーは write txn を commit しないため副作用ゼロ。呼び出し元の責務: 書き込み後に
+//! `SessionTransaction::mark_written`（テナント・対象表）で書き込みを記録する（commit 時の遅延 FK 検査に必要）。
 //!
-//! 台帳（Issue #1757・RECOVER-10/11・SQL-53 (5)）: 呼び出し元が構文段で算出した正規化文ハッシュ
+//! 台帳（RECOVER-10/11・SQL-53 (5)）: 呼び出し元が構文段で算出した正規化文ハッシュ
 //! （`ValidatedUpdateFrom::statement_hash`／`ValidatedDeleteUsing::statement_hash`。結合結果は材料外）を
 //! 受け取り、FROM／USING 側の走査より**前**に台帳を事前照合する（再送は結果・上限・データ変化に
 //! 左右されず `23505`、別文への `operation_id` 再利用は `22023`）。確定記録は書き込み本体が同じ txn で行う。

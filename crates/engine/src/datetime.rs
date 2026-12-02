@@ -932,7 +932,7 @@ std::thread_local! {
     static ZONE_ARGUMENT_CACHE: std::cell::RefCell<Option<(String, SessionTimeZone)>> =
         const { std::cell::RefCell::new(None) };
     /// 現在スレッドでセッション TimeZone が読まれたか（拡張クエリの Parse が、パラメータの無い
-    /// 文でも Bind 時の再 parse を要するか判定するための印。Issue #1576 レビュー指摘）。
+    /// 文でも Bind 時の再 parse を要するか判定するための印）。
     static SESSION_TZ_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

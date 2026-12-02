@@ -1,65 +1,23 @@
 //! 検索カーネルの実行経路選択ディスパッチ決定表（TASK-155・対象ビヘイビア: CORE-11, CORE-12）。
 //!
-//! `kernel.rs`（CORE-13 の provider 差し替え点）・`search_engine.rs`（CORE-9 の既定
-//! provider 選択）・`batch_search.rs`（CORE-6, CORE-7 のバッチ実行エンジン）・
-//! `batch_fallback.rs`（CORE-8 の GPU→CPU 縮退）は、それぞれ「入力 → 実行経路」の
-//! 判断を個別に持ちうる構造だった。本モジュールはその判断を [`select_execution_path`]
-//! という副作用なしの純関数へ 1 箇所に集約し、決定表として一意に定義する
-//! （CORE-11）。呼び出し元（`core.rs::EngineCore::open` や `batch_search.rs` の
-//! バッチ実行経路）は、実行前にここへ入力を渡して経路を確定してから、
-//! 対応する provider・エンジンを構築・実行する想定である。
+//! `kernel.rs`・`search_engine.rs`・`batch_search.rs`・`batch_fallback.rs` に分散しうる「入力 → 実行経路」の判断を、
+//! 副作用なしの純関数 [`select_execution_path`] へ 1 箇所に集約する（CORE-11）。呼び出し元は実行前にここへ入力を
+//! 渡して経路を確定してから、対応する provider・エンジンを構築・実行する。
 //!
-//! # 実配線（単発クエリ経路・バッチ経路）
-//!
-//! `kernel.rs` が提供する provider は現状 `CpuScalarProvider`／`ParallelSearchProvider`
-//! （スレッド構成の違いのみで、ISA 別の SIMD 幅を持つ別実装ではない）に限られるため、
-//! [`ExecutionPath::CpuSimd { width }`] の `width` は「決定表が確定させた実行幅の
-//! ラベル」であり、`width` ごとに異なる provider を切り替える先はまだ存在しない
-//! （SIMD 幅別 provider の実装は TASK-156・CORE-14 の管轄）。それでも
-//! `core.rs::EngineCore::search` は毎回 `select_execution_path` を呼び、戻り値が
-//! `CpuSimd` の場合だけ既存 provider を実行し、`Gpu` の場合は
-//! `CoreError::GpuPathUnavailable` を返して fail-closed に拒否する
-//! （単発クエリ経路は [`GpuCapability`] を保持しないため `Gpu` は理論上到達しない
-//! 分岐だが、決定表が返しうる全 variant を網羅させることで、将来 GPU capability を
-//! 単発クエリ経路へ持ち込む変更が発生した際にコンパイルエラーで気付ける）。
-//!
-//! `dim` の検証上限の不一致（旧: 本モジュールの `batch_search::MAX_BATCH_DIM` 固定 vs.
-//! 単発クエリ経路の `storage::MAX_EMBEDDING_DIM`）は、[`DispatchInput`] の
-//! コンストラクタ（[`DispatchInput::for_single_query`]／[`DispatchInput::for_batch`]）を
-//! 呼び出し元の文脈で分け、それぞれ適切な上限を内部に持たせることで解消した
-//! （`DimLimit` 参照。単発クエリ用コンストラクタは常に `storage::MAX_EMBEDDING_DIM`、
-//! バッチ用は `batch_search::MAX_BATCH_DIM` を使う）。
-//!
-//! `batch_fallback.rs::FallbackBatchEngine::batch_search` は `select_execution_path` の
-//! 戻り値で primary（GPU）／CPU 縮退のどちらを試みるかを決める（旧来の
-//! `match &self.primary { Available => .., Unavailable => .. }` という独自分岐を
-//! 置き換えた。詳細は `batch_fallback.rs` のモジュールドキュメント参照）。primary が
-//! 実際に構築成功した場合にのみ得られる [`GpuCapability`]（sealed トークン）を渡すため、
-//! 未検証の GPU capability を経路選択へ持ち込む余地がない（CORE-12）。
-//!
-//! `batch_search.rs::should_aggregate_into_batch`（動的窓集約の判定）は本モジュールが
-//! 呼び出す既存の純関数であり、二重に判定ロジックを持たない（同モジュールの
-//! ドキュメンテーションコメントに明記の契約）。`batch_fallback.rs` が実装する
-//! GPU 失敗時の実行時縮退（primary 失敗→CPU、CORE-8）はこの決定表の対象外である。
-//! 本モジュールが担うのは「実行前の経路選択」であり、`batch_fallback` が担うのは
-//! 「選択後の実行時 fail-safe」という責務分担を維持する。
+//! 実配線: [`ExecutionPath::CpuSimd { width }`] の `width` は決定表が確定させた実行幅のラベル（`width` ごとの
+//! provider 切り替えは TASK-156・CORE-14 の管轄）。`core.rs::EngineCore::search` は `CpuSimd` なら既存 provider を
+//! 実行し、`Gpu` なら `CoreError::GpuPathUnavailable` で fail-closed に拒否する。
+//! `dim` の上限は [`DispatchInput::for_single_query`]（`storage::MAX_EMBEDDING_DIM`）と [`DispatchInput::for_batch`]
+//! （`batch_search::MAX_BATCH_DIM`）が内部に持つ。`FallbackBatchEngine::batch_search` は戻り値で primary（GPU）／
+//! CPU 縮退を決める。GPU 失敗時の実行時縮退（CORE-8）は対象外。
 //!
 //! # CORE-12: 外部入力による経路上書き機構の不存在
 //!
-//! 本モジュールは経路選択を外部から上書きする引数・設定構造体・feature flag・
-//! 環境変数読み取りを一切設けない。これは実装漏れの防止策ではなく、そもそも
-//! そのような入力経路をコード上に作らないという設計方針そのものである
-//! （未検証の ISA・バックエンド指定で `unsafe` カーネルを強制起動させる攻撃面を、
-//! 機構の不存在によって構造的に排除する）。デバッグ用の経路可視化（`EXPLAIN` 等）が
-//! 必要になった場合も、本モジュールへ書き込み経路を追加するのではなく、
-//! wire/SQL 表層側で [`select_execution_path`] の戻り値を読み取り専用に
-//! 表示する形の後続タスクとして検討する。
-//!
-//! ISA の完全な実行時検出（`is_x86_feature_detected!` 等による CPUID/HWCAP 照会）は
-//! TASK-156（対象ビヘイビア: CORE-14）が `isa.rs` に実装した。[`detect_current_isa`]
-//! はその検出結果（`isa::current().isa()`）へ委譲する薄いラッパーであり、
-//! 本モジュール自身は CPU 機能照会のロジックを持たない（fail-closed: 検出失敗時は
-//! `isa.rs` 側が `Scalar` へ倒す。詳細は `isa.rs` モジュールドキュメント参照）。
+//! 経路選択を外部から上書きする引数・設定構造体・feature flag・環境変数読み取りを一切設けない。未検証の ISA・
+//! バックエンド指定で `unsafe` カーネルを強制起動させる攻撃面を、機構の不存在によって構造的に排除する。経路の可視化
+//! が要る場合も、本モジュールへ書き込み経路を足さず、wire/SQL 表層で [`select_execution_path`] の戻り値を読み取り専用に
+//! 表示する。ISA の実行時検出は `isa.rs` が担い、[`detect_current_isa`] はその薄いラッパー
+//! （検出失敗時は `isa.rs` 側が `Scalar` へ倒す fail-closed）。
 
 use crate::batch_search::{should_aggregate_into_batch, MAX_BATCH_DIM, MAX_BATCH_QUERIES};
 
@@ -76,9 +34,8 @@ pub use crate::isa::DetectedIsa;
 /// 1 回だけ検出しキャッシュする）の写像を返すだけの薄いラッパーで、本モジュール
 /// 自身は検出ロジックを持たない。呼び出し元が任意の [`DetectedIsa`] を偽装
 /// できないよう、[`DispatchInput::for_single_query`]／[`DispatchInput::for_batch`]
-/// は `isa` を引数に取らず、内部でこの関数の戻り値のみを使う（codex-review P1
-/// 指摘対応・PR #158。`isa` フィールド自体も private のため、呼び出し元が別の値を
-/// 混入させる経路は構造的に存在しない）。
+/// は `isa` を引数に取らず、内部でこの関数の戻り値のみを使う（`isa` フィールド
+/// 自体も private のため、呼び出し元が別の値を混入させる経路は構造的に存在しない）。
 pub fn detect_current_isa() -> DetectedIsa {
     crate::isa::current().isa()
 }
@@ -88,14 +45,9 @@ pub fn detect_current_isa() -> DetectedIsa {
 ///
 /// コンストラクタ [`GpuCapability::proven`] は「検証済み GPU backend の参照
 /// （`&dyn` [`crate::batch_fallback::BatchBackend`]）を提示できること」を型で
-/// 要求する（codex-review P1 指摘対応・PR #158: 従来は単なる `pub(crate)` の
-/// 引数なし関数だったため、backend を構築していない crate 内の任意モジュールからも
-/// `GpuCapability::proven()` を呼べてしまい、CORE-12 の「未検証 capability を経路
-/// 選択へ持ち込めない」契約を型で保証できていなかった。witness 引数を要求する
-/// ことで、検証済み backend の所有・借用と capability の構築を分離不能にする。
-/// `dispatch` と `batch_fallback` はモジュール階層上の祖先関係にないため
-/// `pub(in ...)` によるモジュール限定は表現できず、この witness 引数方式で
-/// 同等以上の保証（「値を持っている」ことそのものが証明になる）を型で与える）。
+/// 要求する。witness 引数により、backend を構築していない crate 内の任意モジュールが
+/// capability を作れず、CORE-12 の「未検証 capability を経路選択へ持ち込めない」契約を型で
+/// 保証する（`dispatch` と `batch_fallback` は祖先関係にないため `pub(in ...)` では表現できない）。
 /// 現状唯一の生成元は `batch_fallback.rs::FallbackBatchEngine::build` が primary
 /// backend の構築に成功した経路のみである。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +57,8 @@ impl GpuCapability {
     /// 呼び出し元が実際に構築成功した GPU backend（`&dyn` [`crate::batch_fallback::
     /// BatchBackend`]）を提示した場合にのみ呼べる。`pub(crate)` だが、検証済み
     /// backend への参照を渡せない限り値を作れないため、未検証の capability を経路
-    /// 選択へ持ち込む経路は構造的にない（CORE-12。codex-review P1 指摘対応・
-    /// PR #158）。`_verified_backend` は値そのものを使わない（存在の証明としてのみ
-    /// 使う witness 引数）。
+    /// 選択へ持ち込む経路は構造的にない（CORE-12）。`_verified_backend` は値そのものを
+    /// 使わない（存在の証明としてのみ使う witness 引数）。
     pub(crate) fn proven(_verified_backend: &dyn crate::batch_fallback::BatchBackend) -> Self {
         GpuCapability(())
     }
@@ -143,9 +94,8 @@ pub enum ExecutionPath {
     Gpu,
 }
 
-/// [`DispatchInput`] の `dim` 検証に使う上限の文脈（単発クエリ経路とバッチ経路で
-/// 異なる。旧: 両経路とも `batch_search::MAX_BATCH_DIM` へ固定していたための不一致を
-/// コンストラクタ分離で解消した。モジュールドキュメント「実配線」の項参照）。
+/// [`DispatchInput`] の `dim` 検証に使う上限の文脈（単発クエリ経路とバッチ経路で異なり、
+/// コンストラクタごとに固定する。モジュールドキュメント「実配線」の項参照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DimLimit {
     /// `core.rs::EngineCore::search`（単発クエリ経路）用。`storage::MAX_EMBEDDING_DIM`。
@@ -171,10 +121,9 @@ pub const SINGLE_QUERY_MAX_DIM: usize = crate::storage::MAX_EMBEDDING_DIM as usi
 /// [`select_execution_path`] への入力。すべて値渡しで、参照透過性（同一入力→同一出力）を
 /// 保つ（グローバル状態・環境変数・ファイル・時刻を一切参照しない。CORE-12）。
 ///
-/// フィールドはすべて private（codex-review P1 指摘対応: `gpu_available`／`isa` が
-/// public field だと任意の呼び出し元が未検証の ISA・GPU capability を直接構築できて
-/// しまい、CORE-12 の「未検証指定による経路上書きを構造的に排除する」契約と矛盾する
-/// ため）。構築は [`Self::for_single_query`]／[`Self::for_batch`] の 2 コンストラクタ
+/// フィールドはすべて private（public field だと任意の呼び出し元が未検証の ISA・GPU
+/// capability を直接構築でき、CORE-12 の「未検証指定による経路上書きを構造的に排除する」
+/// 契約と矛盾するため）。構築は [`Self::for_single_query`]／[`Self::for_batch`] の 2 コンストラクタ
 /// のみを経由し、`gpu`（[`GpuCapability`]。`pub(crate)` コンストラクタのみが値を持てる
 /// sealed トークン）・`dim` の検証上限（[`DimLimit`]）は各コンストラクタが文脈に応じて
 /// 固定する。
@@ -208,12 +157,8 @@ impl DispatchInput {
     /// 構築結果自体を持ちえず、これは実装漏れではなく設計上の制約である。
     ///
     /// `isa` は引数に取らず、本コンストラクタが内部で [`detect_current_isa`] を呼んで
-    /// 固定する（codex-review P1 指摘対応・PR #158: 旧版は `isa` を呼び出し元から
-    /// 引数で受け取っており、`DispatchInput` のフィールドを private 化していても
-    /// crate 外から任意の未検証 [`DetectedIsa`]（例: 実機で対応していない
-    /// `Avx512`）を経路選択へ持ち込めてしまっていた。CORE-12 の「未検証指定による
-    /// 経路上書きを構造的に排除する」契約は、`isa` を外部入力として受け取らないこと
-    /// でのみ型で保証できる）。
+    /// 固定する（引数で受けると crate 外から実機で未対応の [`DetectedIsa`] を経路選択へ
+    /// 持ち込めてしまう。CORE-12 の契約は `isa` を外部入力にしないことでのみ型で保証できる）。
     ///
     /// `dim` は 0、または `storage::MAX_EMBEDDING_DIM` 超過で `Err`（fail-closed）。
     pub fn for_single_query(dim: usize, pending_after_pop: bool) -> Result<Self, DispatchError> {
@@ -234,7 +179,7 @@ impl DispatchInput {
     /// 待機キューを持たないため `pending_after_pop` は常に `false` として扱う。
     ///
     /// `isa` は [`Self::for_single_query`] と同じ理由で引数に取らず、内部で
-    /// [`detect_current_isa`] を呼んで固定する（codex-review P1 指摘対応・PR #158）。
+    /// [`detect_current_isa`] を呼んで固定する。
     ///
     /// `dim` は 0、または `batch_search::MAX_BATCH_DIM` 超過で `Err`（fail-closed）。
     pub fn for_batch(
@@ -397,10 +342,9 @@ mod tests {
     /// `isa` を任意の [`DetectedIsa`] へ差し替えた [`DispatchInput`] を組み立てる
     /// テスト専用ヘルパー。`isa` フィールドは private だが、`mod tests` は
     /// `dispatch` モジュールの子であるため struct-update 構文でアクセスできる
-    /// （codex-review P1 指摘対応・PR #158: 公開 `for_single_query`／`for_batch` は
-    /// もはや `isa` を引数に取らず内部で [`detect_current_isa`] を呼んで固定するため、
-    /// ISA ごとの決定表網羅走査は crate 内 unit テストでのみ、この struct-update
-    /// 経由で行う。`GpuCapability` を仮に付与する既存パターンと同じ考え方）。
+    /// （公開 `for_single_query`／`for_batch` は `isa` を引数に取らず内部で
+    /// [`detect_current_isa`] を呼んで固定するため、ISA ごとの決定表網羅走査は crate 内
+    /// unit テストでのみ、この struct-update 経由で行う）。
     fn with_isa(input: DispatchInput, isa: DetectedIsa) -> DispatchInput {
         DispatchInput { isa, ..input }
     }

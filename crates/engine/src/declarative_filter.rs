@@ -1,33 +1,22 @@
 //! 宣言的メタデータフィルタ API（TASK-147・EXT-3。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-147・`docs/spec/04-behavior/extensions.md` EXT-3）。
 //!
-//! 責務境界: メタデータ列（`TEXT` 列）に対する**等価**・**前方一致**・
-//! **`LIKE` 一般形**（中間一致・後方一致・`_` 1 文字ワイルドカード。SQL-24・
-//! TASK-208、Issue #914）のフィルタを、任意の列名に対して宣言
-//! （[`DeclarativeFilter`]）・スキーマへ束縛（[`bind`]/[`bind_all`]）・評価
-//! （[`MetadataFilter::matches`]/[`matches_all`]）する。`LIKE` の一般形は
-//! 二次索引が対応せず plain scan へ縮退する（`sql::scalar_plan`・
-//! `sql::scalar_index` 参照）。
+//! メタデータ列（`TEXT` 列）に対する**等価**・**前方一致**・**`LIKE` 一般形**（中間一致・後方一致・`_`。SQL-24・
+//! TASK-208）のフィルタを、宣言（[`DeclarativeFilter`]）・スキーマへの束縛（[`bind`]/[`bind_all`]）・評価
+//! （[`MetadataFilter::matches`]/[`matches_all`]）する。`LIKE` の一般形は二次索引が対応せず plain scan へ縮退する
+//! （`sql::scalar_plan`・`sql::scalar_index` 参照）。
 //!
-//! 呼び出し文脈: `sql::allowlist::parse_where` が構文（`<col> = '<literal>'`・
-//! `<col> LIKE '<prefix>%'`・`<col> (< | > | <= | >=) '<literal>'`）を
-//! 許可リスト判定し、`sql::parser::bind_where_predicates` が本モジュールの
-//! [`DeclarativeFilter`]・[`bind_all`] へ委譲してスキーマ照合済みの
-//! [`MetadataFilter`] 列を得る。`sql::exec::execute_statement` の SCALAR 段
-//! （RLS 事前フィルタを通過した可視行に対する事前適用・`HINT ORDER` で DISTANCE
-//! 先行時の事後適用の両方）が [`matches_all`] を呼んで評価する（SQL-2 の等価条件の
-//! 実装例を汎用化したもの）。
+//! 呼び出し文脈: `sql::allowlist::parse_where` が構文を許可リスト判定し、`sql::parser::bind_where_predicates` が
+//! 本モジュールの [`DeclarativeFilter`]・[`bind_all`] へ委譲してスキーマ照合済みの [`MetadataFilter`] 列を得る。
+//! `sql::exec::execute_statement` の SCALAR 段（RLS 事前フィルタを通過した可視行への事前適用・`HINT ORDER` で
+//! DISTANCE 先行時の事後適用）が [`matches_all`] を呼んで評価する。
 //!
-//! `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID`／`BYTEA` 列の範囲比較
-//! （[`FilterOp::TypedCompare`]。TABLE-13・TASK-199、Issue #891）は、算術を
-//! 持たない非数値型のみを対象にした宣言的経路（レーン B）として本モジュールへ
-//! 追加した。INTEGER/BIGINT/REAL/DOUBLE 列を算術式・関数引数の中で使う経路
-//! （レーン A）は式評価系（`sql::udf_call`・`sql::expr_program`）が担い、
-//! 本モジュールの対象外のまま。
+//! `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID`／`BYTEA` 列の範囲比較（[`FilterOp::TypedCompare`]。TABLE-13・TASK-199）は、
+//! 算術を持たない非数値型のみを対象にした宣言的経路。INTEGER/BIGINT/REAL/DOUBLE 列を算術式・関数引数の中で使う経路は
+//! 式評価系（`sql::udf_call`・`sql::expr_program`）が担い、本モジュールの対象外。
 //!
-//! `unwrap`/`expect`/添字アクセス `[]` を使わず `get()`・`strip_suffix`・`checked_*`
-//! で untrusted なパターン文字列・列インデックスを扱う（`.claude/rules/coding-rust.md`
-//! 「untrusted 入力の扱い」）。
+//! `unwrap`/`expect`/添字アクセス `[]` を使わず `get()`・`strip_suffix`・`checked_*` で untrusted なパターン文字列・
+//! 列インデックスを扱う（`.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。
 
 use crate::catalog::{ColumnType, TableSchema};
 use crate::numeric::Decimal;
@@ -589,7 +578,7 @@ impl DeclarativeFilter {
 
     /// `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID`／`BYTEA` 列の範囲比較フィルタを
     /// 文字列リテラル形（`col > '2024-01-01'` 等）で宣言する（TABLE-13・
-    /// TASK-199、Issue #891）。列型に応じた解析は [`Self::bind`] 時に行う。
+    /// TASK-199）。列型に応じた解析は [`Self::bind`] 時に行う。
     pub fn compare(column: impl Into<String>, op: CompareOp, value: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -722,9 +711,9 @@ impl DeclarativeFilter {
 
     /// [`Self::bind`] の内部実装。`skip_enum_label_validation` が `true` の
     /// ときに限り、ENUM 列の等価フィルタで語彙照合（`EnumTypeDef::
-    /// validate_label`）を省略する。Prepared Describe（`$n` 由来のダミー値。
-    /// PR #1012・Cursor Bugbot 指摘対応）専用の縮退経路であり、公開 API
-    /// [`Self::bind`]／[`bind_all`] は常に `false`（従来どおり全値検証）を渡す
+    /// validate_label`）を省略する。Prepared Describe（`$n` 由来のダミー値）
+    /// 専用の縮退経路であり、公開 API
+    /// [`Self::bind`]／[`bind_all`] は常に `false`（全値検証）を渡す
     /// （`sql::parser::bind_where_predicates` の `dummy_equality_flags` 経由の
     /// み `true` になりうる。詳細は同関数のドキュメント参照）。列型検査・
     /// リテラル長上限・空 prefix 拒否など値に依存しない構造検証は
@@ -815,9 +804,8 @@ fn bind_filter_op(
                     // `skip_enum_label_validation` が `true` の場合、この値は
                     // `sql::params::substitute_dummy` が生成した固定ダミー
                     // 文字列であり、実際にどのラベルが束縛されるかは Bind
-                    // まで未確定（PR #1012 Cursor Bugbot 指摘: ここで通常どおり
-                    // 語彙照合すると、`WHERE enum_col = $n` を含む文の Describe
-                    // が実リテラルの有無に関わらず常に `22P02` になってしまう）。
+                    // まで未確定（ここで通常どおり語彙照合すると、`WHERE enum_col = $n`
+                    // を含む文の Describe が常に `22P02` になってしまう）。
                     if !skip_enum_label_validation && def.validate_label(value).is_err() {
                         return Err(SqlSurfaceError::invalid_text_representation(format!(
                             "column {column_name:?} (enum {:?}) does not accept label {value:?}",
@@ -1307,8 +1295,8 @@ fn bind_typed_compare_literal(
             // 長さが約 2 倍に膨らむため、`MAX_TEXT_FIELD_LEN`（復号後基準の
             // `MAX_BYTEA_FIELD_LEN` と同値）をテキスト長へそのまま適用すると
             // insert/update で受理できる復号後約 2〜4 MiB の値が eq/範囲比較
-            // フィルタでは `54000` になり書き込みと検索の許容範囲が食い違う
-            // （Issue #896・PR #1038 レビュー指摘）。`bind_bytea_literal`
+            // フィルタでは `54000` になり書き込みと検索の許容範囲が食い違う。
+            // `bind_bytea_literal`
             // （`bytea::parse_hex_text`）自身が確保前に復号後長で
             // `MAX_BYTEA_FIELD_LEN` 超過を判定し `TooLong` を返すため、ここでの
             // 事前検査は不要かつ有害。
@@ -1816,8 +1804,7 @@ pub fn bind_all(
     Ok(bound)
 }
 
-/// [`bind_all`] の Prepared Describe 専用版（PR #1012 Cursor Bugbot 指摘対応。
-/// Issue #935・WIRE-12・TASK-217）。`filters[i]` を束縛する際、
+/// [`bind_all`] の Prepared Describe 専用版（WIRE-12・TASK-217）。`filters[i]` を束縛する際、
 /// `skip_enum_label_validation[i]`（範囲外は `false` 扱い）が `true` の場合に
 /// 限り ENUM 列の等価フィルタの語彙照合を省略する。呼び出し元
 /// （`sql::parser::bind_where_predicates`）は、`sql::params::
@@ -1977,9 +1964,9 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // PR #1012 Cursor Bugbot 指摘の回帰: `bind_all_for_describe` は
+    // `bind_all_for_describe` は
     // `skip_enum_label_validation[i]` が `true` の位置に限り ENUM 列の等価
-    // フィルタの語彙照合を省略し、それ以外（範囲外含む）は従来どおり
+    // フィルタの語彙照合を省略し、それ以外（範囲外含む）は
     // `bind`（`bind_impl(.., false)`）と同一の検証を行う。
     #[test]
     fn bind_all_for_describe_skips_enum_validation_only_at_flagged_positions() {
@@ -2096,12 +2083,10 @@ mod tests {
 
     #[test]
     fn in_list_rejects_over_limit_element_count_before_allocating() {
-        // PR #1118 codex-review P1 指摘: `check_predicate_limits`
-        // （`sql::declarative_predicate`）は葉の総数しか数えず、`in_list` の
-        // 要素数自体は検査しないため、SQL テキスト（`sql::allowlist::
-        // parse_in_list_body`）を経由しない engine 公開 API の直接呼び出しでは
-        // `MAX_IN_LIST_ITEMS` 超の `IN` が無検査で束縛され得た。`bind`（本モジュール
-        // 側の唯一の共通防御点）がこの上限を検査することを確認する。
+        // `check_predicate_limits`（`sql::declarative_predicate`）は葉の総数しか数えず、
+        // `in_list` の要素数自体は検査しないため、SQL テキストを経由しない engine 公開 API
+        // の直接呼び出しでは `MAX_IN_LIST_ITEMS` 超の `IN` が無検査で束縛され得る。`bind`
+        // （本モジュール側の唯一の共通防御点）がこの上限を検査することを確認する。
         let values = (0..=MAX_IN_LIST_ITEMS)
             .map(|i| i.to_string())
             .collect::<Vec<_>>();
@@ -2257,10 +2242,9 @@ mod tests {
     #[test]
     fn typed_compare_bytea_eq_accepts_decoded_length_up_to_insert_limit() {
         // 復号後 `MAX_BYTEA_FIELD_LEN`（4 MiB）ちょうどの値は insert/update と
-        // 同じ実効上限で `eq` フィルタも受理できることを固定する（PR #1038
-        // レビュー指摘の回帰防止。是正前は hex テキスト長〔約 8 MiB〕を
-        // `MAX_TEXT_FIELD_LEN`〔4 MiB〕で検査していたため、復号後 約 2 MiB
-        // 超で誤って `54000` になっていた）。
+        // 同じ実効上限で `eq` フィルタも受理できることを固定する（hex テキスト長
+        // 〔約 8 MiB〕を `MAX_TEXT_FIELD_LEN`〔4 MiB〕で検査すると、復号後 約 2 MiB
+        // 超で誤って `54000` になる）。
         let schema = typed_compare_schema();
         let hex_body = "ab".repeat(crate::bytea::MAX_BYTEA_FIELD_LEN as usize);
         let literal = format!("\\x{hex_body}");

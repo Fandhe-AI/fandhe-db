@@ -1,28 +1,23 @@
 //! PL/pgSQL 本体の SQL を呼び出し元と同じ Tx・同じ RLS で実行する core 側の `PlHost` 実装
-//! （Issue #2226・SQL-68。設計は `docs/design/plpgsql-subset.md` D3・D5・D6・D8）。
+//! （SQL-68。設計は `docs/design/plpgsql-subset.md` D3・D5・D6・D8）。
 //!
-//! `plpgsql::interp` は制御フローだけを持ち、SQL・式の評価は [`PlHost`] へ委ねる。本モジュールの
-//! [`CorePlHost`] がその実体で、変数・`USING` の値を型付きトークンへ置換し（`plpgsql::subst`。SQL
-//! テキストへは戻さない）、既存の許可リスト解析（`parse_tokens_gated`）と実行本体
-//! （`execute_in_active_txn`）へそのまま渡す。第 2 の SQL 実行器は作らない。この経路により、
-//! `mark_written`・未 commit の変更の読み取り・`--max-result-rows`・DML の影響行数上限・RLS-7 の暗黙
+//! `plpgsql::interp` は制御フローだけを持ち、SQL・式の評価は [`PlHost`] へ委ねる。[`CorePlHost`] がその実体で、
+//! 変数・`USING` の値を型付きトークンへ置換し（`plpgsql::subst`。SQL テキストへは戻さない）、既存の許可リスト
+//! 解析（`parse_tokens_gated`）と実行本体（`execute_in_active_txn`）へそのまま渡す（第 2 の SQL 実行器は作らない）。
+//! このため `mark_written`・未 commit の変更の読み取り・`--max-result-rows`・DML の影響行数上限・RLS-7 の暗黙
 //! 述語が呼び出し元の文と同一に効く。テナントの文脈を切り替える API は持たない（`ctx` は借用のまま）。
 //!
-//! 入口は [`EngineCore::run_plpgsql_in_txn`]（既に開いている Tx に参加する）と
-//! [`EngineCore::run_plpgsql_autocommit`]（Tx が無ければ暗黙 Tx を開き、成功で commit・失敗で abort
-//! する）。関数の呼び出し位置は [`EngineCore::run_routine_active`]（Issue #2218。`core::routine_call`
-//! が式の畳み込みから呼ぶ）、`DO` は #2228、トリガ関数は発火文脈用のバックエンド（`HostTxn::Trigger`。Issue #3184）が担う。
+//! 入口は [`EngineCore::run_plpgsql_in_txn`]（開いている Tx に参加）と [`EngineCore::run_plpgsql_autocommit`]
+//! （Tx が無ければ暗黙 Tx を開き、成功で commit・失敗で abort）。関数の呼び出し位置は [`EngineCore::run_routine_active`]。
 //!
-//! 再入の不変条件（ADR D5）: 入口は、外側の実行器が同じ write txn の表ハンドルを開いていない時点
-//! からだけ呼ぶこと（同じ表を二重に開くと `TableAlreadyOpen`）。外側の対象行・可視行は呼び出しの前に
-//! 確定させる。本体の各文は `check_and_register_statement` を呼ばない（外側の 1 文の一部であり、文数は
+//! 再入の不変条件（ADR D5）: 入口は、外側の実行器が同じ write txn の表ハンドルを開いていない時点からだけ
+//! 呼ぶこと（同じ表を二重に開くと `TableAlreadyOpen`）。外側の対象行・可視行は呼び出しの前に確定させる。
+//! 本体の各文は `check_and_register_statement` を呼ばない（外側の 1 文の一部であり、文数は
 //! `--max-plpgsql-statements` が抑える。operation_id も持たず、台帳は外側の文の単位で 1 つ）。
 //!
-//! fail-closed: 解析・実行のエラーは固定文言のまま返し、明示 Tx は `Failed`（後続は `25P02`）にする。
-//! 本体で許す文は DML と `SELECT` 系だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・
-//! `PARTITIONED` は `0A000`。`Ledgered` 構成では本体の書き込みを `23502` で拒否する（外側の
-//! operation_id を本体の実行器へ引き継ぐ配線は、呼び出し位置が operation_id を持つ `INSERT ... VALUES`
-//! 等へ広がる時に入れる。#2218 の呼び出し位置は `SELECT` で operation_id を持たない）。
+//! fail-closed: 解析・実行のエラーは固定文言のまま返し、明示 Tx は `Failed`（後続は `25P02`）にする。本体で許す文は
+//! DML と `SELECT` 系だけで、DDL・Tx 制御・`SET`・`COPY`・`USING OPERATION_ID`・`PARTITIONED` は `0A000`。
+//! `Ledgered` 構成では本体の書き込みを `23502` で拒否する。
 
 use std::collections::HashSet;
 
