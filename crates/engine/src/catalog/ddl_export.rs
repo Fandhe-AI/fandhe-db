@@ -1,34 +1,22 @@
-//! カタログから DDL 文を再生成して書き出す（論理ダンプのスキーマ側。RECOVER-16 (1)・Issue #2160。
-//! ポインタ: `docs/spec/04-behavior/recovery.md` の RECOVER-16、設計メモ: `docs/design/logical-dump.md`）。
+//! カタログから DDL 文を再生成して書き出す（論理ダンプのスキーマ側。`docs/spec/04-behavior/recovery.md`
+//! RECOVER-16、設計メモ: `docs/design/logical-dump.md`）。
 //!
-//! 責務境界: 一貫した読み取りスナップショット 1 つの上でカタログを走査し、オブジェクトを依存順の
-//! DDL 文として 1 文ずつシンクへ渡す（[`Storage::export_schema_ddl`]）。データ行の書き出し（#2161）と
-//! CLI（#2162）は本モジュールの外にあり、`PreData` → データ → `PostData` の順に組み合わせて使う。
-//! 書き出した文は本リポの SQL 表層（`EngineCore::execute_sql_in_session`）がそのまま受理する形に限る。
+//! 一貫した読み取りスナップショット上でカタログを走査し、オブジェクトを依存順の DDL 文として
+//! 1 文ずつシンクへ渡す（[`Storage::export_schema_ddl`]）。書き出す文は SQL 表層
+//! （`EngineCore::execute_sql_in_session`）がそのまま受理する形に限る。データ行の書き出しは範囲外。
 //!
-//! # 出力の区分（[`DdlSection`]）
-//!
-//! - `PreData`: スキーマ・ロール・ENUM・SEQUENCE・表（列・既定値・PRIMARY KEY・UNIQUE・CHECK）・VIEW・
-//!   マテリアライズド VIEW（`WITH NO DATA`）・関数
+//! - `PreData`（[`DdlSection`]）: スキーマ・ロール・ENUM・SEQUENCE・表・VIEW・マテリアライズド VIEW
+//!   （`WITH NO DATA`）・関数
 //! - `PostData`: 外部キー・索引・トリガ・行セキュリティ・ポリシー・SEQUENCE の現在値、最後にロール・権限の
-//!   復元指示（メンバーシップ・所有者・ACL・既定権限・初期権限。SQL ではない。Issue #3096）。論理ダンプ
-//!   （`Storage::export_logical_dump`）だけは末尾に実体の再計算（`REFRESH MATERIALIZED VIEW`）を足す
+//!   復元指示（SQL ではない）。論理ダンプだけは末尾に実体の再計算を足す。制約等はデータ流し込みを
+//!   阻害するため `pg_dump` と同じくデータの後ろに置く
 //!
-//! データを入れる前に制約・トリガ・ポリシーが効くとデータの流し込み自体が阻害されるため、`pg_dump` と同じく
-//! それらはデータの後ろ（`PostData`）に置く。
+//! テナント（P0）: 表・ビュー・索引・ENUM・SEQUENCE の定義は共有（`public`）、SCHEMA・ロール・関数・トリガ・
+//! ポリシー・行セキュリティ・権限・SEQUENCE の現在値はテナントごと（[`SchemaDdlScope`] が取る）。
+//! 他テナントの SCHEMA 配下の relation は存在を示す出力・エラーを作らず黙って対象外にする。
 //!
-//! # テナントの扱い（P0）
-//!
-//! 表・ビュー・索引・ENUM・SEQUENCE の定義は DB 全体で共有（`public`）される一方、SCHEMA・ロール・関数・
-//! トリガ・ポリシー・行セキュリティ・権限・SEQUENCE の現在値はテナントごとに持つ（キーの先頭が
-//! テナント）。そのため [`SchemaDdlScope`] は「共有分を出すか」と「どのテナント分を出すか」を取る。
-//! 他テナントの SCHEMA 配下の relation は存在を示す出力・エラーを一切作らず、黙って対象外にする。
-//!
-//! # 書き出せないものは失敗させる（fail-closed）
-//!
-//! DDL へ戻す手段が無い種別・属性は省かず、[`SchemaDdlError::Unsupported`] で全体を失敗させる。
-//! エラー文言は固定文字列で、オブジェクト名・テナント名・内部 ID を含めない。未知の redb 表
-//! （どの種別にも分類されていないカタログ表）も同様に失敗させる（[`classify_redb_table`]）。
+//! fail-closed: DDL へ戻す手段が無い種別・属性、未知の redb 表（[`classify_redb_table`]）は省かず
+//! [`SchemaDdlError::Unsupported`] で全体を失敗させる。エラー文言は固定で、名前・テナント名・内部 ID を含めない。
 
 mod access;
 mod data;

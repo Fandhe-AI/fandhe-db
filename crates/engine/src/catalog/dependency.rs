@@ -1,39 +1,23 @@
-//! DROP の依存オブジェクト列挙層（TABLE-37 のポインタ・Issue #1640。親: #1638）。
+//! DROP の依存オブジェクト列挙層（TABLE-37 のポインタ）。
 //!
-//! 役割: DROP 文の対象（[`DropTarget`]。複数指定可）に依存するオブジェクトを、名前つきで・
-//! 推移的に・決定的な順序で列挙する（[`enumerate_drop_dependents_in_txn`]）。従来の依存検査は
-//! 種別ごと（`Storage::drop_table`・`drop_view`・`drop_index` の一意索引分岐・`drop_enum_type`）
-//! に散在し「1 件でも依存があれば `2BP01`」という真偽しか返せなかった。本層は #1641
-//! （CASCADE の適用は Issue #1641 で `drop_tables`・`drop_view_with_behavior` に結線済み）と #1639（複数指定の原子実行）が共通に使う前段で、
-//! **列挙のみ**を担う。削除の適用・`2BP01` の判定切り替え・NOTICE 送出・SQL 構文は持たない
-//! （既存の DROP／ALTER の挙動は変えない）。
+//! 役割: DROP 文の対象（[`DropTarget`]。複数指定可）に依存するオブジェクトを、名前つきで・推移的に・
+//! 決定的な順序で列挙する（[`enumerate_drop_dependents_in_txn`]）。**列挙のみ**を担い、削除の適用・
+//! `2BP01` の判定・NOTICE 送出・SQL 構文は持たない。
 //!
-//! 呼び出し元の想定: `Storage::drop_*` と同じ write txn 内で呼び（TOCTOU 回避）、読み取りのみ
-//! 行う。カタログ表（`CATALOG_TABLE`／`VIEWS_TABLE`／`INDEX_CATALOG_TABLE`／`ENUM_TYPES_TABLE`）
-//! だけを読み、`user_rows/*` など行ストアには触れないため、他テナントの行の有無は結果に
-//! 影響しない（`TRUNCATE` の対象閉包 [`truncate_closure_in_txn`]、Issue #1644 も同じ読み取り専用契約）。返す名前は内部判断用で、エラー文言や wire へ出すかどうかは呼び出し元（#1641）が決める。
+//! 呼び出し元の想定: `Storage::drop_*` と同じ write txn 内で呼び（TOCTOU 回避）、読み取りのみ行う。
+//! カタログ表（`CATALOG_TABLE`／`VIEWS_TABLE`／`INDEX_CATALOG_TABLE`／`ENUM_TYPES_TABLE`）だけを読み、
+//! 行ストアには触れないため他テナントの行の有無は結果に影響しない（[`truncate_closure_in_txn`] も同じ）。
+//! 返す名前は内部判断用で、エラー文言や wire へ出すかどうかは呼び出し元が決める。
 //!
-//! 依存に数えないもの: 表に付随するオブジェクト（その表自身の索引・PK・UNIQUE・CHECK・
-//! 自己参照を含む自分が持つ FK）は表と一緒に消える付随物であり、依存ではない
-//! （PostgreSQL の挙動に合わせる。本層は付随する索引名を別途返さない。必要なら呼び出し元が
-//! `INDEX_CATALOG_TABLE` から表名で引く）。
+//! 依存に数えない: 表に付随するオブジェクト（自身の索引・PK・UNIQUE・CHECK・自己参照を含む自分が持つ FK）。
+//! 根集合の除外: 依存先が同じ文で DROP する対象（根集合）なら列挙結果に入れない。ただし辺
+//! （`(依存される側, Target(根))`）は残す（削除順の入力 `edges` を不完全にしないため）。
 //!
-//! 根集合の除外: 依存先が同じ文で DROP する対象（根集合）に含まれるなら、列挙結果に入れない
-//! （参照元の表ごと消える FK、同時に消えるビュー、同時に消える表の列）。ただし辺
-//! （`(依存される側, Target(根))`）は残す。残るオブジェクトが根に依存される関係を失うと、
-//! 削除順の入力として使う `edges` が不完全になるため。
-//!
-//! 走査: 再帰せず明示スタックと訪問済み集合で反復する（深い連鎖でスタックを消費しない）。
-//! 子は名前順、出力は帰りがけ順で「依存する側が先」。ビューの循環は構造上作れない
-//! （`create_view` が拒否する）ため、検出した場合はカタログ破損として
-//! [`CatalogError::CorruptSchema`]。走査量は上限で頭打ちにし、超過・decode 失敗は `Err`
-//! （fail-closed）。判定を列単位で正確にできない要素（本文を再検証できないビュー、評価後射影形
-//! ビュー）は依存に加えたうえで [`DependencyClosure::conservative`] を立てる（黙って省かない）。
-//!
-//! UDF 参照: 現状は辺が構造的に存在しない。UDF はセッション単位で永続化されず
-//! （`sql::udf_call::UdfRegistry`）、永続オブジェクト（ビュー本文・CHECK・索引）は作成時に
-//! 非組み込み呼び出しを拒否するため、永続オブジェクトが UDF に依存することがない。永続関数
-//! （SQL-66〜68 のポインタ）を導入する際に、ここへ辺を追加する。
+//! 走査: 明示スタックと訪問済み集合で反復し、子は名前順、出力は帰りがけ順（依存する側が先）。
+//! ビューの循環はカタログ破損として [`CatalogError::CorruptSchema`]。走査量は上限で頭打ちにし、超過・
+//! decode 失敗は `Err`（fail-closed）。列単位で判定できない要素は依存に加えて
+//! [`DependencyClosure::conservative`] を立てる（黙って省かない）。UDF 参照の辺は現状存在しない
+//! （永続オブジェクトは作成時に非組み込み呼び出しを拒否する）。永続関数の導入時にここへ追加する。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1516,7 +1500,7 @@ mod tests {
     }
 
     /// 名前解決の呼び出し内で共有する窓口（`CachedProbe`）は、内部表が未作成でも候補キーの数によらず
-    /// `list_tables` の走査を 1 回に抑える（Issue #3633 のレビュー指摘）。
+    /// `list_tables` の走査を 1 回に抑える。
     #[test]
     fn cached_probe_lists_internal_tables_once_regardless_of_key_count() {
         use crate::sql::txn_overlay::{CachedProbe, NonTableProbe};

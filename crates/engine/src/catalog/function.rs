@@ -1,27 +1,23 @@
 //! UDF（ユーザー定義関数）カタログのスキーマと保存形式、および Storage 水準の読み書き
-//! （SQL-66 のポインタ・TABLE-27・RLS-12・TASK-309 の関連。Issue #1919。親: #1918。設計記録:
-//! `docs/design/udf-catalog.md`）。
+//! （SQL-66 のポインタ・TABLE-27・RLS-12・TASK-309 の関連。設計記録: `docs/design/udf-catalog.md`）。
 //!
-//! 役割: 現状セッション単位の `sql::udf_call::UdfRegistry` にしか無い関数定義を redb へ永続化する
-//! ための土台（テーブル定義・定義 blob の版付き符号化・crate 内部の保存／読み出し API）を担う。
-//! `CREATE FUNCTION`／`DROP FUNCTION` からの書き込み（#1920）は `sql::udf_ddl` が呼んで結線済み。
-//! セッション開始時のロード（#1921）、上限と権限の設定（#1922）は後続 Issue が結線する（読み出し API の
-//! 一部は当面テストからのみ呼ばれるため、該当項目に個別に `dead_code` を許可している）。
+//! 役割: セッション単位の `sql::udf_call::UdfRegistry` にしか無い関数定義を redb へ永続化する土台
+//! （テーブル定義・定義 blob の版付き符号化・crate 内部の保存／読み出し API）。書き込みは
+//! `CREATE FUNCTION`／`DROP FUNCTION`（`sql::udf_ddl`）が呼ぶ。
 //!
-//! 既存データの不変: [`FUNCTIONS_TABLE`]／[`FUNCTION_ID_COUNTER_TABLE`] は最初の書き込みまで作らない
-//! （遅延作成。読み取りは `TableDoesNotExist` を 0 件と扱う）ため、UDF を使わない DB や本変更より
-//! 前の DB のファイル構成・既存カタログの値は変わらない。
+//! 遅延作成: [`FUNCTIONS_TABLE`]／[`FUNCTION_ID_COUNTER_TABLE`] は最初の書き込みまで作らず、
+//! 読み取りは `TableDoesNotExist` を 0 件と扱う（UDF を使わない DB のファイル構成は変わらない）。
 //!
-//! テナント境界（P0）: キーの先頭を `scope`（本 Issue では検証済みの `tenant_id` のみ）にし、他
-//! テナントの定義を構造上引けないようにする。存在しない名前と他テナントにしか無い名前は同じ経路・
-//! 同じ結果になる。エラー文言は固定で、blob の断片・tenant_id・本体の原文を含めない。
+//! テナント境界（P0）: キーの先頭を `scope`（検証済みの `tenant_id`）にし、他テナントの定義を構造上
+//! 引けないようにする。存在しない名前と他テナントにしか無い名前は同じ経路・同じ結果になる。
+//! エラー文言は固定で、blob の断片・tenant_id・本体の原文を含めない。
 //!
-//! 標準形の本体（Issue #2219）: `FunctionDef::standard_body` と、参照先への依存辺
-//! （`catalog::function_dependency`）を持つ。辺は作成・置換と同じ write txn で検証・記録し、
-//! 関数の削除で掃除する。参照先関数の `DROP` は依存元があれば `CASCADE` でも `2BP01`。
+//! 標準形の本体: `FunctionDef::standard_body` と、参照先への依存辺（`catalog::function_dependency`）を持つ。
+//! 辺は作成・置換と同じ write txn で検証・記録し、関数の削除で掃除する。参照先関数の `DROP` は
+//! 依存元があれば `CASCADE` でも `2BP01`。
 //!
-//! fail-closed: 未知の版・タグ・flag ビット、切断、末尾の余り、上限超過、キーと値のシグネチャ
-//! 不一致は `CorruptSchema` とし、decode で黙って補正・既定化しない。
+//! fail-closed: 未知の版・タグ・flag ビット、切断、末尾の余り、上限超過、キーと値のシグネチャ不一致は
+//! `CorruptSchema` とし、decode で黙って補正・既定化しない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};

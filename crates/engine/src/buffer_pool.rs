@@ -1,49 +1,21 @@
 //! バッチ経路（`batch_search.rs`・`batch_fallback.rs`）の中間バッファを、サイズクラス別の
-//! フリーリスト・総量上限・グローバル LRU 自動破棄で管理するバッファプール（TASK-157
-//! ポインタ: `docs/spec/05-tasks.md` TASK-157、対象ビヘイビア:
-//! `docs/spec/04-behavior/core-engine.md` CORE-15）。
+//! フリーリスト・総量上限・グローバル LRU 自動破棄で管理するバッファプール
+//! （`docs/spec/05-tasks.md` TASK-157、`docs/spec/04-behavior/core-engine.md` CORE-15）。
 //!
-//! `batch_search.rs::run_batch_search` は呼び出しのたびに 1 行分の f32 デコード先
-//! （`row_buf`）を確保・破棄していた。バッチ検索・一括インデクシングは同一プロセス内で
-//! 繰り返し呼ばれるため、本モジュールはそのスクラッチバッファをプールへ返却・再取得する
-//! 経路を提供し、呼び出し回数に比例してアロケータ呼び出しが増え続けるのを避ける
-//! （縮退経路 `batch_fallback.rs::FallbackBatchEngine` は `run_batch_search` を内部で
-//! 呼ぶため、本プールの効果を構造的に共有する）。
+//! `batch_search.rs::run_batch_search` の 1 行分の f32 デコード先（`row_buf`）を
+//! 呼び出しごとに確保・破棄せず、プールへ返却・再取得してアロケータ呼び出しを抑える。
 //!
-//! サイズクラスは 2 のべき乗刻み（[`size_class_for`]）。総量上限は [`BufferPool::new`] が
-//! 受け取る `quota_bytes`（呼び出し元が構築時に決める設定値であり、環境変数・接続
-//! パラメータ等の外部入力からは到達できない。CORE-12 と同じ「上書き機構自体を設けない」
-//! 方針を踏襲する）。超過解放時はクラスを問わず解放時刻が最も古いバッファから破棄する
-//! （グローバル LRU）。要求サイズの上限は呼び出し元が渡す `max_elems`（`batch_search.rs::
-//! MAX_BATCH_DIM` 等、既存の検証済み上限）で、これを超える要求はアロケーション前に `Err`
-//! で拒否する（本モジュール自身は独自の絶対上限を新設しない）。
+//! - サイズクラス: 2 のべき乗刻み（[`size_class_for`]）。
+//! - 総量上限: [`BufferPool::new`] の `quota_bytes`。呼び出し元が構築時に決める設定値で、
+//!   環境変数・接続パラメータ等の外部入力からは到達できない（上書き機構を設けない）。
+//!   超過解放時はクラスを問わず解放時刻が最も古いバッファから破棄する。
+//! - 要求サイズ上限: 呼び出し元が渡す検証済みの `max_elems`（`MAX_BATCH_DIM` 等）。超える
+//!   要求はアロケーション前に `Err` で拒否する（独自の絶対上限は持たない）。
 //!
-//! `indexing.md` INDEX-4（一括投入の処理量上限）は `batch_limits.rs`（TASK-122）が
-//! ファイル形 `INSERT` の一括投入経路に対して実装済み。一括投入経路自体は本プールを
-//! 直接使わず（プールの利用箇所は `batch_search.rs::run_batch_search` のみ）、経路も
-//! 異なるため、本モジュールは `batch_limits.rs` の上限値へ依存しない設計を維持する。
-//! Issue #170（TASK-157 の宿題事項）でこの前提を次の 3 点として整合検証済み
-//! （検証は `batch_search.rs` の `#[cfg(test)]` に配置。環境変数で注入可能な
-//! `batch_limits.rs` の実行時値ではなく、fail-closed 既定のフォールバック定数に対して
-//! 行う）:
-//! (a) バッチ経路で到達しうる最大サイズクラス 1 個分（[`class_bytes`]・[`size_class_for`]
-//! を `batch_search.rs::MAX_BATCH_DIM` へ適用した値）が本プールの総量上限
-//! （`batch_search.rs::ROW_BUFFER_POOL_QUOTA_BYTES`）以下で、プールが「格納せず
-//! 即破棄」に縮退しないこと。
-//! (b) プールのピーク理論上限（総量上限＋最大クラス 1 個分）が一括投入経路の合計予算の
-//! fail-closed 既定値（`incremental::MAX_INDEX_TOTAL_BYTES`）以下という、独立上限として
-//! 同程度の桁に収まること。両経路は同一プロセス内で同時に確保され得るため、これは
-//! プロセス全体の実ピーク使用量（概ね `incremental_usage + pool_peak`）を共通予算内に
-//! 収める保証ではない（両経路の合計を上限と比較する共有予算制御は存在しない。詳細は
-//! `batch_search.rs::ROW_BUFFER_POOL_QUOTA_BYTES` のコメントと
-//! `tests::pool_quota_stays_within_batch_limits_budget` を参照）。
-//! (c) 一括投入経路が正当に生成しうる次元（`storage::MAX_EMBEDDING_DIM` まで）のうち
-//! `MAX_BATCH_DIM` 超のものは、本プールの [`BufferPool::acquire`] がアロケーション前に
-//! 拒否すること（`MAX_BATCH_DIM < MAX_EMBEDDING_DIM` の大小関係を前提とする）。
-//! GPU 転送ステージング用途は `gpu_batch.rs`（TASK-128〜130）が実 GPU（`wgpu`）実行を
-//! 接続済みだが、同モジュールは本プールを利用しない（本プールの利用箇所は前段落の通り
-//! `batch_search.rs::run_batch_search` のみ）ため、依然として対象を持たない
-//! （`batch_search.rs` モジュール冒頭コメント参照）。
+//! 一括投入経路（`batch_limits.rs`）は本プールを使わず、上限値にも依存しない。プールの
+//! ピーク上限（総量上限＋最大クラス 1 個分）と一括投入経路の予算は別々の上限で、合算を
+//! 共通予算に収める制御は無い（`tests::pool_quota_stays_within_batch_limits_budget`）。
+//! GPU 転送ステージング用途（`gpu_batch.rs`）は本プールを利用しない。
 
 use std::collections::VecDeque;
 
@@ -135,27 +107,21 @@ pub(crate) struct PooledBuffer {
     class_elems: usize,
 }
 
-/// バッチ経路の中間バッファ（f32 スクラッチバッファ）用サイズクラス別プール
-/// （TASK-157・CORE-15 ポインタ）。呼び出し元（`batch_search.rs::run_batch_search`）が
-/// `acquire` → 使用 → `release` の順で明示的に貸し借りする（`Drop` によるハンドル自動返却は
-/// 実装しない。coding-rust.md の `unsafe` 原則禁止方針の下で最小構成に留め、返却漏れは
-/// 「プールへ戻らず通常どおり `Vec` として解放される」だけで安全側に縮退するため）。
+/// バッチ経路の中間バッファ（f32 スクラッチバッファ）用サイズクラス別プール。
+/// 呼び出し元（`batch_search.rs::run_batch_search`）が `acquire` → 使用 → `release` の順で
+/// 明示的に貸し借りする。`Drop` による自動返却は実装しない（`unsafe` を使わない最小構成。
+/// 返却漏れは通常の `Vec` として解放されるだけで安全側に縮退する）。
 ///
 /// # テナント越え残存データ防止（P0）
 ///
-/// [`Self::acquire`] は返すバッファの `0..len` 範囲（呼び出し元が安全な `Vec` API で
-/// 観測できる全範囲）を必ず `0.0` で埋めてから返す（直前にどのテナントのデータを
-/// 保持していたバッファを再利用した場合でも、前テナントの値が読み取れない）。
-/// [`Self::release`] 側でも保持前にバッファ全体をゼロクリアする（二重防御。
-/// `batch_search.rs` の「選出前マスク＋選出後独立再検証」と同じ思想）。
+/// [`Self::acquire`] は返すバッファの `0..len` 範囲を必ず `0.0` で埋める（再利用した
+/// バッファが直前に別テナントのデータを保持していても読み取れない）。[`Self::release`] も
+/// 保持前にバッファ全体をゼロクリアする（二重防御）。
 ///
 /// # ピーク計測（`outstanding_bytes`）
 ///
-/// アイドル保持中のバッファ（`retained_bytes`）だけでなく、`acquire` 済みで
-/// まだ `release` されていない貸出中バッファも `outstanding_bytes` として計上し、
+/// アイドル保持中（`retained_bytes`）に加え、貸出中の分を `outstanding_bytes` として計上し、
 /// [`Self::peak_retained_bytes`]（テスト専用）は両者の合計の最大値を報告する。
-/// `retained_bytes` だけを見ると、貸出中バッファの分だけ実際の総保持量を
-/// 過小評価してしまう。
 pub(crate) struct BufferPool {
     quota_bytes: usize,
     retained_bytes: usize,
