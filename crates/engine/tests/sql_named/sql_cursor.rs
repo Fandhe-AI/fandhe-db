@@ -212,7 +212,7 @@ fn cursor_statements_outside_transaction_are_rejected() {
     assert_eq!(err.wire_code(), "34000");
 }
 
-/// (b') PR #1049 レビュー指摘（P1）の回帰: トランザクション外の `DECLARE` は、
+/// (b') トランザクション外の `DECLARE` は、
 /// 内側 SELECT が存在しないテーブルを指していても `25P01`
 /// （[`engine::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction`]）を
 /// 返す——`UndefinedTable`（テーブル存在確認）がトランザクション状態の判定
@@ -239,7 +239,7 @@ fn declare_outside_transaction_against_missing_table_is_25p01_not_undefined_tabl
     assert_eq!(err.wire_code(), "25P01");
 }
 
-/// (b'') PR #1049 レビュー指摘（P1）の回帰・拡張クエリプロトコル経路:
+/// (b'') 拡張クエリプロトコル経路:
 /// [`EngineCore::parse_sql_prepared`]（Parse。`$n` を含まない SQL は
 /// [`EngineCore::parse_sql`] と完全に同一の構造検証結果を返す契約）は、
 /// `DECLARE` の内側 SELECT が存在しないテーブルを指していてもカタログへは
@@ -546,7 +546,7 @@ fn cursor_becomes_unusable_after_transaction_duration_limit() {
     assert_eq!(txn.status(), TransactionStatus::Failed);
 }
 
-// --- ビュー越しのカーソル（PR #1049 レビュー指摘 codex P1 の回帰防止） -------
+// --- ビュー越しのカーソル -------------------------------------------------
 //
 // `DECLARE` の構文解析段はカタログを参照しない構造検証のみ（トランザクション外
 // `25P01` 契約のため）で、`Active` 内の実行時に内側 SELECT を実カタログで
@@ -759,7 +759,7 @@ fn declare_over_view_after_writing_its_base_table_sees_the_uncommitted_row() {
         .expect("rollback");
 }
 
-// --- 既存カーソル保持量を差し引いた生成予算（PR #1049 レビュー指摘 codex P1） ----
+// --- 既存カーソル保持量を差し引いた生成予算 -------------------------------
 
 /// 1 行あたり約 3 MiB の `TEXT` を持つ 3 行（計約 9 MiB）を投入した `EngineCore`。
 fn new_large_text_core() -> (EngineCore, std::path::PathBuf) {
@@ -840,7 +840,7 @@ fn second_declare_uses_remaining_session_budget_during_generation() {
         .expect("rollback 2");
 }
 
-// --- Failed 中の FETCH の Describe（PR #1049 レビュー指摘 Cursor Bugbot Low） -----
+// --- Failed 中の FETCH の Describe -----------------------------------------
 
 /// `Failed` なトランザクションでの `FETCH` の Describe（拡張クエリの Bind／
 /// Describe が使う `describe_parsed_in_txn`）は、Execute と同じく `25P02` を返す

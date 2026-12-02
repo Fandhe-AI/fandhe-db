@@ -536,9 +536,9 @@ fn reserved_column_names_are_rejected_with_42601() {
     ));
 }
 
-/// 対象テーブルの存在確認は型名解決より先に行う（PR #1052 codex P1 指摘の
-/// 回帰テスト）。存在しないテーブルへの要求は、型名が未登録 ENUM・`VECTOR`・
-/// 構文上は妥当なスカラー型のいずれであっても一律 `42P01` になる。
+/// 対象テーブルの存在確認は型名解決より先に行う。存在しないテーブルへの要求は、
+/// 型名が未登録 ENUM・`VECTOR`・構文上は妥当なスカラー型のいずれであっても
+/// 一律 `42P01` になる。
 #[test]
 fn undefined_table_takes_precedence_over_type_name_resolution() {
     let (core, path) = new_core_with_table();

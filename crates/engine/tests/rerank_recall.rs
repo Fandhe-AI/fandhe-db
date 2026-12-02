@@ -1,67 +1,23 @@
 //! TASK-108（対象ビヘイビア: SEARCH-7。ポインタ: `docs/spec/05-tasks.md` TASK-108・
-//! `docs/spec/04-behavior/search.md`）。リランキング層（TASK-107・`crates/engine/src/
-//! rerank.rs`）が最終 Recall@20 を改善するかどうかを実測する効果測定回帰テスト。
+//! `docs/spec/04-behavior/search.md`）。リランキング層（`crates/engine/src/rerank.rs`）が
+//! 最終 Recall@20 を改善するかを実測する回帰テスト。`hybrid_recall.rs` の決定的合成
+//! コーパス・QA セット・[`RecallResult`] 相当（理論上限 `ceil` を分母）・2 層構成を複製・
+//! 踏襲し、production API のみを使う（暫定リランカー・合成コーパスによる暫定測定）。
 //!
-//! `crates/engine/tests/hybrid_recall.rs`（TASK-104）の決定的合成コーパス生成
-//! （自前 xorshift64*・外部クレート不使用）・QA セット・[`RecallResult`] 相当
-//! （理論上限 `ceil` を分母とする到達率）・2 層構成（PR CI と閾値ゲートの分離）を
-//! そのまま複製・踏襲する（`cjk_tokenizer_impact.rs` → `hybrid_recall.rs` と同じ
-//! 「複製・踏襲」方式）。production コード（`crates/engine/src/`）は原則変更しない
-//! 契約だが、Issue #310 対応（[`LexicalOverlapReranker`] の既定重みを字句一致優先
-//! から fused 優位へ変更。理由: 等重み既定では字句一致優先による正解脱落が実測され、
-//! `after_hits20 >= baseline_hits20` の非劣化アサーションが red だった）・
-//! Issue #330 対応（[`LexicalOverlapReranker`] の `rank_lexical` 同点規約を位置順位
-//! から `rank_fused` と同じ GroupEnd へ統一。理由: 大規模段 improvement@20 が字句
-//! 信号の構造的上限に対して未達だった）はオーナー判断による例外で、本ファイルの
-//! 固定値アサーションも実測値へ合わせて更新している。
+//! - baseline: `hybrid_search`（`RrfConfig::default()`・pool_depth 200）のプール先頭 20 件の
+//!   Recall@20。after: 同じプールを [`RerankCandidate`] へ変換し `rerank_candidates(
+//!   &LexicalOverlapReranker::default(), …, final_k=20)` した出力の Recall@20。
+//! - 補助計測: プール自体の Recall@100・@200（正解がプール外か引き上げ不足かの切り分け）。
 //!
-//! **比較対象**（いずれも production API のみを使用。BM25/RRF/リランキングの
-//! 再実装は行わない）:
-//! - baseline（リランキングなし）: `hybrid::hybrid_search`（`RrfConfig::default()`・
-//!   pool_depth 200）で候補プール 200 件を 1 回取得し、その先頭 20 件の Recall@20
-//! - after（リランキングあり）: 同じ候補プール 200 件を [`RerankCandidate`] へ変換し、
-//!   `rerank_candidates(&LexicalOverlapReranker::default(), …, final_k=20)`
-//!   （`RerankConfig::default()`）の出力の Recall@20
-//! - 補助計測（原因分析用）: 候補プール自体の Recall@100・Recall@200（プール深さの
-//!   活用状況を見る。プールの中に正解があるのにリランキングが上位 20 件へ引き上げ
-//!   られていないのか、そもそもプールに入っていないのかを切り分ける）
-//!
-//! 2 層構成（PR CI と閾値ゲートの分離。`hybrid_recall.rs` と同方針）:
-//! - 層 A（`#[test]`・常時 `cargo test` 対象）: baseline/after の hits20 と改善量を
-//!   固定値アサーションで回帰トラッキングし、「after が baseline を下回らない」
-//!   ことも独立にアサートする。spec の数値基準は使わないため public 資産に閾値を
-//!   持ち込まない（`.claude/rules/spec-confidentiality.md`）
-//! - 層 B（`#[ignore]`・`make rerank-regression` 経由）: spec 由来の Recall 下限
-//!   （`RERANK_RECALL_MIN_R20_LARGE`＝リランキング後の最終 Recall@20 の絶対下限）
-//!   と実測値を比較し、あわせて非劣化（`after_hits20 >= baseline_hits20`）を
-//!   ブロッキング条件とする閾値ゲート。改善幅（[`RerankRecallResult::
-//!   improvement_ratio`]＝候補プール上限に対する相対比率
-//!   `(after − baseline) / (pool_ceiling_hits20 − baseline_hits20)`）は
-//!   SEARCH-7 改訂（2026-08-31・fandhe-db-spec#8）により実コーパス評価まで
-//!   informational（非ブロッキング）へ降格した——Issue #330・#333・#337 で
-//!   字句一致方式・クロスエンコーダ方式の 2 方式 × 2 fixture の全実測が
-//!   improvement_ratio 0.222・0 で下限未達であり、原因が合成 fixture 側の
-//!   構造要因（キーワード抽選による正解集合・表層語の偶発重複・人工的語彙密度。
-//!   `docs/design/rerank-recall-regression.md`「SEARCH-7 改訂（2026-08-31）」節
-//!   参照）と判明したため。`after_recall@20` 等の閾値近傍の実測値は
-//!   `RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下では拒否。Issue #303）の opt-in 時に
-//!   限りログ出力する一方、informational な `improvement_ratio`（判定に使わない
-//!   実測値。閾値そのものは含まない）は `verbose`／`GITHUB_ACTIONS` の有無に
-//!   かかわらず常時ログ出力する（codex-review P1・PR #340。通常 CI 実行から
-//!   実測値が一切記録できなくなっていた抜けを塞ぐ）。`RERANK_RECALL_
-//!   REQUIRE_THRESHOLDS=1`（`recall.yml` の Run step からのみ注入）で
-//!   `RERANK_RECALL_MIN_R20_LARGE` の未設定を fail-closed にする strict モードを
-//!   持つ（`hybrid_recall.rs::resolve_gate_threshold` と同型。`after_recall@20` の
-//!   ログには対象名と pass/fail のみを出力する〔`resolve_verbose`・
-//!   `verbose_requested_from_env`・`render_gate_line`〕）
-//!
-//! 既知の制約（スコープ外・フォローアップ）:
-//! - 同梱リランカー（[`LexicalOverlapReranker`]）は方式確定までの暫定実装
-//!   （クロスエンコーダ等の本命方式は依存承認制・オーナー選定待ち）であり、本測定は
-//!   暫定構成の効果測定にとどまる（`docs/design/rerank-recall-regression.md` 参照）
-//! - 合成コーパスによる暫定測定であり、実コーパスでの評価は未了
-//!   （`hybrid_recall.rs` と同種の制約）
-//! - `VectorCore` trait への統合・SQL 表層統合は後続タスクの管轄
+//! 層 A（`#[test]`）: hits20 と改善量を固定値で回帰トラッキングし、`after >= baseline` を独立に
+//! アサートする。spec の数値基準は使わず、public 資産に閾値を持ち込まない
+//! （`.claude/rules/spec-confidentiality.md`）。層 B（`#[ignore]`・`make rerank-regression`）:
+//! `RERANK_RECALL_MIN_R20_LARGE`（最終 Recall@20 の絶対下限）と非劣化をブロッキング条件とし、
+//! `RERANK_RECALL_REQUIRE_THRESHOLDS=1` で未設定を fail-closed にする。改善幅
+//! [`RerankRecallResult::improvement_ratio`] は合成 fixture の構造要因のため実コーパス評価まで
+//! informational で、閾値を含まないので常時ログ出力する
+//! （`docs/design/rerank-recall-regression.md`「SEARCH-7 改訂」節）。`after_recall@20` は
+//! `RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下は拒否）の opt-in 時のみ出力する。
 
 use engine::hybrid::{hybrid_search, RrfConfig};
 use engine::kernel::SearchInput;
@@ -378,15 +334,11 @@ impl RerankRecallResult {
             .saturating_sub(self.baseline_hits20)
     }
 
-    /// baseline からの改善幅を、絶対差（after − baseline）ではなく候補プール上限に
-    /// 対する相対比率 `(after − baseline) / (pool_ceiling_hits20 − baseline_hits20)`
-    /// として表したもの（Issue #330・SEARCH-7 改訂）。改善余地（分母）がコーパス
-    /// 全体理論上限 `ceil20` の 1%（`< 0.01 × ceil20`）未満の場合は、構造的にほぼ
-    /// 改善不可能な状況であり相対比率の分母が 0 に近づき不安定になるため `None` を
-    /// 返す（fail-closed の分母 0 対策を兼ねる）。この値は SEARCH-7 改訂
-    /// （2026-08-31・fandhe-db-spec#8）により実コーパス評価まで informational
-    /// （非ブロッキング。層 B ゲートの判定には使わない）。層 A・層 B いずれも実測値の
-    /// ログ出力にのみ使う。
+    /// baseline からの改善幅を、候補プール上限に対する相対比率
+    /// `(after − baseline) / (pool_ceiling_hits20 − baseline_hits20)` で表したもの。
+    /// 改善余地（分母）が `ceil20` の 1%（`< 0.01 × ceil20`）未満なら分母が 0 に近づき不安定
+    /// なため `None`（分母 0 対策を兼ねる）。実コーパス評価まで informational（非ブロッキング）
+    /// で、層 B ゲートの判定には使わず実測値のログ出力にのみ使う。
     fn improvement_ratio(&self) -> Option<f64> {
         let headroom = self.improvement_headroom();
         if (headroom as f64) < 0.01 * self.ceil20 as f64 {
@@ -738,29 +690,12 @@ fn rerank_recall_large_scale_regression() {
         "候補プール内でリランキングが到達しうる Recall@20 上限（pool_ceiling_hits20）が変化した"
     );
 
-    // SEARCH-7 契約メモ: `after_hits20 >= baseline_hits20`（リランキング層が
-    // Recall を悪化させていないことの独立検証）。境界同点グループ完全化の
-    // フォールバックを位置ベースの部分採用から観測範囲の全保持へ変更した
-    // Issue #320 codex-review P1 指摘対応適用後、この非劣化アサーションが一時
-    // 破れていた（本フィクスチャでは baseline 387 > after 383）。原因は
-    // `rank_fused`（Issue #320 で `TieRank::GroupEnd` へ揃え済み）の不整合では
-    // なく、`LexicalOverlapReranker` の等重み既定（fused_weight = lexical_weight
-    // = 1.0）で字句一致順位の寄与が融合順位の寄与を上回り、字句一致トークンが
-    // 脱落した正解文書が字句一致した decoy に逆転されたことによる。Issue #310
-    // 対応で既定重みを `fused_weight:lexical_weight = 3.0:1.0`（fused 優位）へ
-    // 変更し、この非劣化を回復した（after 388 ≥ baseline 387）。
-    //
-    // Issue #330（大規模段 improvement@20 ゲート未達の是正）対応: `rank_lexical`
-    // の同点規約を位置順位から `rank_fused` と同じ GroupEnd へ統一し、字句信号の
-    // 構造的上限（`docs/design/rerank-recall-regression.md`「Issue #330」節参照）
-    // まで改善幅を引き上げた（after 389 ≥ baseline 387。採用比率の実測は同節参照）。
-    //
-    // 同 Issue #330（fandhe-db-spec#7 改訂・SEARCH-7）でゲート側の基準を絶対差
-    // （after − baseline）から候補プール上限に対する相対比率
-    // （[`RerankRecallResult::improvement_ratio`]。分母 `pool_ceiling_hits20 −
-    // baseline_hits20` が構造的な改善余地を表す）へ再定義した。字句信号の構造的
-    // 上限に達している本フィクスチャでは
-    // `improvement_ratio() = (389 − 387) / (396 − 387) = 2 / 9 ≈ 0.222`。
+    // SEARCH-7 契約: `after_hits20 >= baseline_hits20`（リランキング層が Recall を悪化
+    // させていないことの独立検証）。`LexicalOverlapReranker` の既定重みは
+    // `fused_weight:lexical_weight = 3.0:1.0`（fused 優位）で、等重みだと字句一致が脱落
+    // した正解が字句一致した decoy に逆転される。`rank_lexical` の同点規約は `rank_fused` と
+    // 同じ GroupEnd。本フィクスチャの `improvement_ratio() = (389 − 387) / (396 − 387)
+    // = 2 / 9 ≈ 0.222`（字句信号の構造的上限。`docs/design/rerank-recall-regression.md`）。
     assert!(
         r.after_hits20 >= r.baseline_hits20,
         "リランキング層（LexicalOverlapReranker）が baseline（リランキングなし）の Recall@20 を悪化させた"
@@ -773,15 +708,9 @@ fn rerank_recall_large_scale_regression() {
 mod improvement_ratio_tests {
     use super::RerankRecallResult;
 
-    /// テスト用の [`RerankRecallResult`] を直接構築するヘルパ（`measure_rerank_recall`
-    /// を経由せず、`improvement_ratio` の境界条件を単体で固定する。PR #332
-    /// codex-review P2 対応・Issue #330: 層 A の固定値回帰テスト
-    /// （`rerank_recall_large_scale_regression`）が通る通常経路〔`Some(2/9)`〕以外の
-    /// `headroom == 0`・1% 境界の直前/直後の組み合わせが未検証だった指摘への対応
-    /// （`improvement_ratio` は SEARCH-7 改訂・2026-08-31 以降 informational だが、
-    /// 実測値ログとして計算し続けるためこの単体テストは維持する）。他フィールド
-    /// （`total_correct`/`pool_hits100`/`pool_hits200`/`ceil100`/`ceil200`）は
-    /// `improvement_ratio` の計算に使われないためダミー値で固定する。
+    /// テスト用の [`RerankRecallResult`] を直接構築するヘルパ（`measure_rerank_recall` を
+    /// 経由せず、`improvement_ratio` の境界条件〔`headroom == 0`・1% 境界の直前/直後〕を
+    /// 単体で固定する）。計算に使われない他フィールドはダミー値で固定する。
     fn result_with(
         baseline_hits20: usize,
         after_hits20: usize,
@@ -1037,25 +966,17 @@ mod verbose_gate_tests {
 /// TASK-108（SEARCH-7）層 B: 大規模段のリランキング後の最終 Recall@20 が
 /// `RERANK_RECALL_MIN_R20_LARGE`（絶対下限）以上、かつ非劣化
 /// （`after_hits20 >= baseline_hits20`）を保つことを確認する閾値ゲート。
-/// baseline からの改善幅（[`RerankRecallResult::improvement_ratio`]）は
-/// SEARCH-7 改訂（2026-08-31・fandhe-db-spec#8）により実コーパス評価まで
-/// informational（非ブロッキング）へ降格した——2 方式（字句一致・クロス
-/// エンコーダ）× 2 fixture の全実測が下限未達で、原因が合成 fixture 側の構造要因と
-/// 判明したため（`docs/design/rerank-recall-regression.md`「SEARCH-7 改訂
-/// （2026-08-31）」節参照）。実測比率はログにのみ出力し、pass/fail の判定には
-/// 使わない。契約は `hybrid_recall.rs::hybrid_recall_large_scale_threshold_gate`
-/// と同型（未設定かつ非 strict の場合はコーパス生成前に早期 return して成功終了
-/// する。strict モードでは [`resolve_gate_threshold`] が未設定を検出した時点で
-/// fail-closed になる）。`after_recall@20` の実測値は注入された閾値の近傍情報を
-/// 含むため `RECALL_VERBOSE=1` opt-in 時のみ追加出力する（Issue #303・
-/// [`render_gate_line`] 参照。秘匿境界は閾値そのものであり、常時出力する導出入力の
-/// hits 件数は層 A の公開固定アサート値〔spec-confidentiality のオーナー判断
-/// 2026-08-29 により公開可〕と同一で新規情報を含まない——verbose ゲートは
-/// `hybrid_recall.rs` と揃えたログ最小化方針であって機密境界ではない）。一方 informational な `improvement_ratio`（判定に
-/// 使わない実測値）は閾値を含まないため、`verbose`／`GITHUB_ACTIONS` の有無に
-/// かかわらず常時出力する（codex-review P1・PR #340。`GITHUB_ACTIONS` 下では
-/// `RECALL_VERBOSE=1` が fail-closed に拒否され、通常 CI 実行から実測値を一切
-/// 記録できなくなっていた抜けを塞ぐ）。
+///
+/// - 改善幅（[`RerankRecallResult::improvement_ratio`]）は実コーパス評価まで informational
+///   （非ブロッキング）で、合成 fixture 側の構造要因のため判定に使わない
+///   （`docs/design/rerank-recall-regression.md`「SEARCH-7 改訂」節）。閾値を含まないので
+///   `verbose`／`GITHUB_ACTIONS` に関わらず常時ログ出力する。
+/// - 契約は `hybrid_recall.rs::hybrid_recall_large_scale_threshold_gate` と同型（未設定かつ
+///   非 strict ならコーパス生成前に成功終了し、strict では [`resolve_gate_threshold`] が
+///   未設定で fail-closed）。
+/// - `after_recall@20` は閾値の近傍情報を含むため `RECALL_VERBOSE=1` の opt-in 時のみ出力
+///   する（[`render_gate_line`]）。常時出力する hits 件数は層 A の公開固定値と同一で新規情報
+///   を含まない。
 #[test]
 #[ignore = "spec 閾値（Actions variables 由来）が必要なため既定では実行しない。make rerank-regression で実行する"]
 fn rerank_recall_large_scale_threshold_gate() {
@@ -1113,13 +1034,9 @@ fn rerank_recall_large_scale_threshold_gate() {
         "rerank_recall_large_scale_threshold_gate: non_degraded (after_hits20 >= baseline_hits20) pass={non_degraded}"
     );
 
-    // 改善幅は informational（非ブロッキング。SEARCH-7 改訂 2026-08-31・
-    // fandhe-db-spec#8）。判定に使わない実測値のため `verbose`／`GITHUB_ACTIONS` の
-    // 有無にかかわらず常時出力する（閾値近傍の詳細出力を絞る `render_gate_line` の
-    // verbose ゲートとは別扱い。codex-review P1・PR #340: informational な
-    // improvement_ratio の実測値が通常 CI 実行〔`GITHUB_ACTIONS` 下で
-    // `RECALL_VERBOSE=1` は fail-closed に拒否される〕から一切記録されなくなる
-    // 抜けを塞ぐ。閾値そのもの〔`RERANK_RECALL_MIN_*`〕は引き続き出力しない）。
+    // 改善幅は informational（非ブロッキング。SEARCH-7 改訂）。判定に使わない実測値で
+    // 閾値を含まないため、`verbose`／`GITHUB_ACTIONS` の有無にかかわらず常時出力する
+    // （`GITHUB_ACTIONS` 下では `RECALL_VERBOSE=1` が拒否されるため）。
     println!(
         "rerank_recall_large_scale_threshold_gate: improvement_ratio@20 inputs (informational, non-blocking since SEARCH-7 rev 2026-08-31) baseline_hits20={} after_hits20={} pool_ceiling_hits20={}",
         r.baseline_hits20, r.after_hits20, r.pool_ceiling_hits20

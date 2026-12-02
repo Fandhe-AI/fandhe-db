@@ -2,12 +2,9 @@
 //! 〔検討中〕・TASK-204、Issue #904）の結合テスト。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-204・`docs/design/not-null-default.md`。
 //!
-//! Issue #904 レビュー指摘（Medium）: 変更・追加された既存テストは「非
-//! nullable 列省略」系の `wire_code` 期待値の書き換え・フィクスチャの
-//! `ColumnDef::new` 移行のみで、`DEFAULT` 補完そのもの（構文成功・実際の
-//! 適用値・カタログ v5 の永続化往復・型不一致／`VECTOR` 禁止／重複宣言／
-//! 長さ上限超過の各エラー経路・`ALTER TABLE ADD COLUMN` の拒否）を検証する
-//! 新規テストが存在しなかった。本ファイルはその欠落を埋める。
+//! 本ファイルは `DEFAULT` 補完そのもの（構文成功・実際の適用値・カタログ v5 の永続化往復・
+//! 型不一致／`VECTOR` 禁止／重複宣言／長さ上限超過の各エラー経路・`ALTER TABLE ADD COLUMN`
+//! の拒否）を検証する。
 //!
 //! `sql_create_table.rs`（TASK-85・SQL-23）・`sql_upsert.rs` と同じ流儀
 //! （実 `Storage` ＋ `CpuScalarProvider`、`unique_db_path`／`CleanupGuard`）。

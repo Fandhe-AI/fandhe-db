@@ -1,6 +1,5 @@
 //! カーソルの向き（`FETCH`）・`MOVE` と NO SCROLL の境界を PostgreSQL 17 の実測と突き合わせる結合テスト
-//! （Issue #3337）。
-//! ポインタ: `docs/spec/04-behavior/wire-protocol.md` WIRE-27 (1)(2)・WIRE-15、
+//! （Issue #3337）。ポインタ: `docs/spec/04-behavior/wire-protocol.md` WIRE-27 (1)(2)・WIRE-15、
 //! `docs/spec/04-behavior/sql-surface.md` SQL-69 (5)、`docs/spec/05-tasks.md` TASK-346。
 //!
 //! - `tests/data/cursor_directions_pg17.tsv`: 位置（先頭の前・1・3・5・末尾の後）× 向き × SCROLL／NO SCROLL
@@ -9,14 +8,13 @@
 //!   （`rows:<ids>`／`move:<n>`／`err:<SQLSTATE>`）・`probe`（実行後の位置の復元用。SCROLL は
 //!   `FETCH RELATIVE 0` と続く `FETCH NEXT` の id、NO SCROLL は `FETCH NEXT` の id。`-` は 0 行。
 //!   エラー時は `n/a`）。
-//! - 再採取の手順（採取スクリプトはリポに置かない）:
-//!   1. `docker run --rm -d --name cur -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17`
-//!   2. `create table t(id int); insert into t select generate_series(1,5);`
-//!   3. ケースごとに新しい `BEGIN` → `DECLARE c {SCROLL|NO SCROLL} CURSOR FOR SELECT id FROM t ORDER BY id`
-//!      → 開始位置 → 対象文 → プローブ → `ROLLBACK` を `psql -X -At`（`\set VERBOSITY sqlstate`）で流し、
-//!      標準出力と標準エラーを分けて記録する（エラーを savepoint で回復して後続を流さない）。
-//! - 曖昧な形（単独の向き語・名前だけ・`IN`／`ALL` の位置など）は `AMBIGUOUS_FORMS_PG17`（PostgreSQL
-//!   17.12・Debian 17.12-1.pgdg13+1 実測）で照合する。再採取は同じ手順でコンテナ名を一意にし、ポートを公開しない。
+//! - 再採取の手順（採取スクリプトはリポに置かない）: `postgres:17` を `docker run --rm -d`
+//!   （`POSTGRES_HOST_AUTH_METHOD=trust`・ポートは公開しない）で起動し、`t(id int)` に 1..5 を入れ、
+//!   ケースごとに新しい `BEGIN` → `DECLARE c {SCROLL|NO SCROLL} CURSOR FOR SELECT id FROM t ORDER BY id`
+//!   → 開始位置 → 対象文 → プローブ → `ROLLBACK` を `psql -X -At`（`\set VERBOSITY sqlstate`）で流し、
+//!   標準出力と標準エラーを分けて記録する（エラーを savepoint で回復して後続を流さない）。
+//! - 曖昧な形（単独の向き語・名前だけ・`IN`／`ALL` の位置など）は `AMBIGUOUS_FORMS_PG17`
+//!   （PostgreSQL 17.12 実測）で照合する。
 //! - PG の「指定なし」カーソルは計画次第で後ろ向きを許すため TSV に載せない。本実装は指定なしを
 //!   NO SCROLL と同じに扱う（意図した差。`docs/design/sql-cursor.md`）。
 //! - テナント越境は 3 テナントで固定する（他テナントの行が行・件数・位置・`wire_code` に影響しない）。

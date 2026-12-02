@@ -190,10 +190,9 @@ fn explain_reports_search_terms_and_hints_and_mode() {
             "kind_hint: fn".to_string(),
             "mode: recall".to_string(),
             "mode_source: default".to_string(),
-            // Issue #411: `EngineCore::from_storage`（provider を直接注入・
-            // `kind` 不明）経由のため `engine: (custom_provider)`。codex-review
-            // P1 指摘対応（PR #437）: 実行方式を判別できないため `ann_plan:` も
-            // `unknown_custom_provider`。
+            // `EngineCore::from_storage`（provider を直接注入・`kind` 不明）経由の
+            // ため `engine: (custom_provider)`。実行方式を判別できないため
+            // `ann_plan:` も `unknown_custom_provider`。
             "engine: (custom_provider)".to_string(),
             "ann_plan: unknown_custom_provider".to_string(),
             "scalar_plan: plain_scan".to_string(),
@@ -539,9 +538,8 @@ fn explain_rejects_invalid_using_mode_before_invoking_query_planner() {
 
 #[test]
 fn explain_rejects_unknown_projection_column_before_invoking_query_planner() {
-    // codex-review P1・Cursor Bugbot 指摘（PR #267）の判別テスト:
-    // `EXPLAIN` 経路も `Statement::Select` の `USING PLAN` 経路（PR #266・
-    // `sql_using_plan.rs::using_plan_rejects_unknown_projection_column_before_invoking_query_planner`）
+    // `EXPLAIN` 経路も `Statement::Select` の `USING PLAN` 経路
+    // （`sql_using_plan.rs::using_plan_rejects_unknown_projection_column_before_invoking_query_planner`）
     // と同じく、投影列の束縛（`sql::parser::bind_projection`、`22000`）を
     // I/O 前の `pre_check_schema` で検証すべき。未知列は構文上は受理されるが
     // 束縛不能で必ず拒否される。
@@ -598,7 +596,6 @@ fn explain_rejects_unknown_where_column_before_invoking_query_planner() {
 
 #[test]
 fn explain_rejects_unregistered_udf_call_before_invoking_query_planner() {
-    // codex-review P1・Cursor Bugbot 指摘（PR #267）の判別テスト:
     // 投影列・`WHERE` 述語内の未登録 UDF 呼び出し（`sql::udf_call`、`22000`）も
     // `EXPLAIN` 経路で I/O 前に拒否されるべき（`pre_check_bindable` が
     // `session.udfs()` を渡して同じ検証を再利用する）。
@@ -679,9 +676,8 @@ fn seeded_hnsw_core(path: &std::path::Path) -> EngineCore {
 fn explain_reports_custom_provider_engine_and_unknown_custom_provider_ann_plan() {
     // `EngineCore::from_storage`（provider 直接注入・`kind` 不明）は
     // `search_engine_kind() == None` となり `engine: (custom_provider)` を返す。
-    // codex-review P1 指摘対応（PR #437）: 実際に ANN か brute-force かを
-    // `EngineCore` 側から判別できないため、`ann_plan:` も
-    // `unknown_custom_provider`（`plain_scan_engine` へ丸めない）。
+    // 実際に ANN か brute-force かを `EngineCore` 側から判別できないため、
+    // `ann_plan:` も `unknown_custom_provider`（`plain_scan_engine` へ丸めない）。
     let path = unique_db_path("sql-explain-engine-custom-provider");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
