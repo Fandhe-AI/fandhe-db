@@ -2522,3 +2522,9 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+**Issue #3850（docs(design): matview の実体化の実行境界（実行者への同期応答と他文脈の実体化の分離）の設計記録を起草する。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md)）**: docs だけの変更。production・テスト・依存・`unsafe`・公開 API・CI 構成は無変更。
+
+- ステータス: Proposed（オーナーの承認は #3632 で行う。実装 Issue は承認後に起票）。
+- 内容: 現状の整理、同期応答と別の境界の分離、非観測の契約、旧実体の掃除、Tx 内の経路の棚卸し、受理を広げる順序、#3730 案 A との整合、未決事項、実装 Issue の分割案。
+- spec の確認: TABLE-42 を確認した。食い違いの可能性は 1 項目（実体化の時点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
