@@ -80,8 +80,7 @@ pub(crate) const LINGER_DRAIN_MAX_BYTES: usize = 64 * 1024;
 /// 拒否応答の書き込みを担う関数への依存を注入で切るための trait。
 /// `handshake::write_error_response_io` を実体として渡す。`sqlstate: &str` ではなく
 /// `ErrorClass` を受け取ることで、送出経路が `crate::error_response::encode` の
-/// severity/SQLSTATE 一元化・NUL 拒否を必ず経由する（codex-review P1 指摘対応・
-/// PR #258）。
+/// severity/SQLSTATE 一元化・NUL 拒否を必ず経由する。
 type WriteErrorResponseFn<S> = fn(&mut S, engine::error_format::ErrorClass, &str) -> io::Result<()>;
 
 /// 未対応メッセージへの応答（SQLSTATE 0A000 + 分類ごとの固定英語メッセージ）と、

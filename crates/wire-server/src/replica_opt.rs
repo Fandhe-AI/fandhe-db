@@ -1,25 +1,22 @@
-//! `wire-server replica` サブコマンドの引数解釈と資格情報ファイルの読み込み（Issue #2174・親 #2171・
-//! RECOVER-15 ポインタ。方式の記録は `docs/design/replication-streaming.md`）。
-//!
-//! 責務境界: untrusted な CLI 文字列・資格情報ファイルを検証済みの [`ReplicaOptions`] に変換する
-//! ところまで。接続・受信・適用のループは [`crate::replica`] が担い、`main.rs::run_replica` が DB を開く前に
-//! [`parse`] を呼ぶ（不正値は接続へ進まず起動拒否にする）。
+//! `wire-server replica` サブコマンドの引数解釈と資格情報ファイルの読み込み（Issue #2174。方式は
+//! `docs/design/replication-streaming.md`）。untrusted な CLI 文字列・資格情報ファイルを検証済みの
+//! [`ReplicaOptions`] に変換するところまでを担う。接続・受信・適用は [`crate::replica`] が担い、
+//! `main.rs::run_replica` が DB を開く前に [`parse`] を呼ぶ（不正値は接続へ進まず起動拒否にする）。
 //!
 //! - `--db <path>`: レプリカの DB ファイル（`backup` で作ったベースのコピー。**既に存在すること**。
 //!   存在しない場合に空の DB を新規作成しない）
 //! - `--primary <ip:port>`: プライマリのレプリケーション endpoint（`--replication-bind` のアドレス）。
 //!   `--primary-tls-cert` なしではループバックのみで、非ループバックの平文は fail-closed に起動拒否する
-//! - `--primary-tls-cert <pem>`（Issue #2177・RECOVER-15 (3)・WIRE-9 ポインタ）: プライマリの TLS 証明書
-//!   （プライマリの `--replication-tls-cert` と同じファイルを配る）。指定すると TLS 1.3 で接続し、提示された
-//!   証明書がこのピンと完全一致することを確かめてから資格情報を送る（CA チェーン・ホスト名の検証はしない）。
-//!   ループバックでも TLS を使う。起動時に読み込み、不正・期限切れ・Ed25519 でない証明書は起動拒否
+//! - `--primary-tls-cert <pem>`: プライマリの TLS 証明書（プライマリの `--replication-tls-cert` と同じ
+//!   ファイル）。指定すると TLS 1.3 で接続し（ループバックでも）、提示された証明書がこのピンと完全一致
+//!   することを確かめてから資格情報を送る（CA チェーン・ホスト名の検証はしない）。不正・期限切れ・
+//!   Ed25519 でない証明書は起動拒否
 //! - `--credentials <file>`: `role:password` の 1 行。パスワードは CLI 引数に置かない。ファイルが
 //!   group／other から読める権限なら拒否する
-//! - `--max-backoff-secs <n>`: 再接続のバックオフの上限（秒。既定 30）
-//! - `--batch-records <n>`・`--batch-bytes <n>`: 1 回に適用するレコード数・バイト数の上限
+//! - `--max-backoff-secs <n>`（再接続のバックオフ上限・秒。既定 30）・`--batch-records <n>`・`--batch-bytes <n>`
 //!
 //! 重複指定・不正値・未知のフラグは起動拒否で、エラー文は固定の英語（値・パス・資格情報を含まない）。
-//! `--bind`・`--replication-bind`・`--change-log` はこのサブコマンドでは受け付けない（未知のフラグとして拒否）。
+//! `--bind`・`--replication-bind`・`--change-log` は未知のフラグとして拒否する。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
