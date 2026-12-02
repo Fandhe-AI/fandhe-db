@@ -1,66 +1,28 @@
-//! 広域取得（ソートなしのフィルタ取得。`SELECT ... [WHERE ...] LIMIT n`）の実行本体
-//! （Issue #454）。本 DB の「正解を含むデータ群を広く返し、丸ごと LLM へ渡す」設計
-//! 思想を SQL 表層で直接表現する経路で、ランキング段（`ORDER BY`／`USING PLAN`）・
-//! 取得モード（`recall`／`precision`）のいずれも持たない。
+//! 広域取得（ソートなしのフィルタ取得。`SELECT ... [WHERE ...] LIMIT n`）の実行本体（Issue #454。契約の
+//! 詳細は `docs/design/wide-retrieval-scan.md`・SQL-15）。ランキング段・取得モードは持たない。
 //!
-//! 責務境界: [`crate::sql::parser::bind_scan`] が返す [`crate::sql::parser::BoundScan`]
-//! を受け取り、対象テーブルの行テーブル（`user_rows/{table}`）を可視かつ `WHERE` を
-//! 満たす行が `LIMIT` 件集まった時点で走査を打ち切る早期終了付きで走査し、単一の
-//! [`crate::sql::exec::QueryResult`] を組み立てる。`core.rs::EngineCore::
-//! execute_sql_in_session` の `Statement::Scan` アームから呼ばれるほか、`bind_scan`・
-//! `execute_scan`・`BoundScan` は TASK-186（NOSQL-3）で公開 API へ昇格しており、
-//! engine クレート外からも直接呼べる（[`crate::sql`] モジュールドキュメント参照）。
+//! [`crate::sql::parser::BoundScan`] を受け取り、行テーブル（`user_rows/{table}`）を可視かつ `WHERE` を
+//! 満たす行が `LIMIT` 件集まった時点で打ち切る早期終了付きで走査し、[`crate::sql::exec::QueryResult`] を
+//! 組み立てる。`core.rs` の `Statement::Scan` アームから呼ばれるほか、`bind_scan`・`execute_scan`・
+//! `BoundScan` は公開 API で engine クレート外からも呼べる。行走査・デコード段階選択（[`DecodeTier`]）・
+//! RLS 適用順序（デコード前のヘッダ判定 → TABLE-12 のキー/ヘッダ tenant 整合検査 → 必要範囲のみのデコード
+//! → SCALAR 段（`WHERE`）→ 可視性の再適用）は `sql::aggregate` と同一の規約を踏襲する
+//! （`.claude/rules/security.md`「テナント境界（P0）」）。`order_by` が空の場合の順序は物理走査順
+//! （`(tenant_id, id)` 昇順）で、意味的順序は持たない。
 //!
-//! [`crate::sql::aggregate::execute_aggregate`] と同じ理由で
-//! [`crate::arena::VectorArena`]（既存の検索 SELECT 実行経路）は使わない: アリーナは
-//! スキーマに `VECTOR` 列が必須で可視行の embedding を全件バッファへ確保するため、
-//! `VECTOR` 列を持たないテーブルの広域取得や大規模テーブルの `id`/`TEXT` 列のみの
-//! 取得には過剰（メモリ）かつ非対応。行走査・デコード段階選択（[`DecodeTier`]）・
-//! RLS 適用順序（デコード前のヘッダ判定 → TABLE-12 のキー/ヘッダ tenant 整合検査 →
-//! 必要範囲のみのデコード → SCALAR 段（`WHERE`）→ 可視性の再適用）は
-//! `sql::aggregate` の走査ループと同一の規約を踏襲する（`.claude/rules/security.md`
-//! 「テナント境界（P0）」）。
-//!
-//! 契約の詳細（`LIMIT` の意味・順序保証の有無・取得モードとの無関係性）は
-//! `docs/design/wide-retrieval-scan.md`（spec ビヘイビア ID は SQL-15・TASK-170 として
-//! 付与済み〔fandhe-db-spec#12〕。確定化は TASK-170 が担う。本モジュールは本リポの
-//! 実装既定値として動作する）参照。`bound.order_by` が空の場合、順序は同一
-//! スナップショット内の redb 行テーブルの物理走査順（`(tenant_id, id)` 昇順）であり、
-//! `ORDER BY` 相当の意味的順序を持たない。
-//!
-//! **スカラー列 `ORDER BY`**（Issue #915・SQL-25・TASK-209。`docs/design/
-//! scalar-order-by-scan.md` 参照）: `bound.order_by` が非空の場合は 2 経路のいずれかで
-//! 決定的な順序を返す。(A) 先頭キーが疑似列 `id` かつ `ctx` が他テナントの `Public` 行を
-//! 可視としない場合は、自テナントのパーティション（`(tenant, 0)..=(tenant, MAX)`）を
-//! 直接範囲走査し `LIMIT` 件で打ち切る（`id` はテナント内で一意なため後続キーは
-//! 無関係）。(B) それ以外は 2 パス（1 パス目で候補の並べ替えキー・`(tenant_id, id)` を
-//! 容量 `limit` の `BinaryHeap` に保持し予算超過時は最悪要素を追い出す。2 パス目で
-//! 勝者のみを同じスナップショットから再取得し投影する）。両経路とも RLS 適用順序
-//! （デコード前のヘッダ判定 → TABLE-12 → 必要範囲のみのデコード → `WHERE` → 可視性の
-//! 再適用）は順序なし経路と同一（[`with_visible_row`] に共通化）。
-//!
-//! **PK 点検索**（Issue #2198。`docs/design/primary-key-point-lookup.md`）: 順序なしの経路で宣言
-//! PRIMARY KEY の全構成列がリテラル等価なら、全行走査の代わりに永続一意索引の点検索で候補を絞る
-//! （[`crate::sql::pk_point`]）。候補も全走査と同じ [`with_visible_row`] を通るため、出力は全走査と同一。
-//!
-//! **GIN 候補探査**（INDEX-8、Issue #2208。`docs/design/gin-jsonb-index.md` §9）: 順序なしの経路で PK 点検索に
-//! ならず、jsonb 列への包含・キー存在・jsonpath 演算子が AND 連言にあり、その列に GIN 相当索引が宣言されて
-//! いれば、全行走査の代わりにポスティングで候補を絞る（[`crate::sql::gin_scan`]）。候補は PK 点検索と同様に
-//! 全走査と同じ [`with_visible_row`]（WHERE 全体の再評価を含む）を通るため、出力は全走査と同一。
-//!
-//! **`SELECT DISTINCT ON`**（Issue #3261・SQL-25 のポインタ。`docs/design/select-distinct-on.md`）:
-//! `bound.distinct_on = Some(k)` の文は必ず経路 (B) を通り、`BinaryHeap` の代わりにグループ代表行の
-//! 整列済み `Vec`（先頭 `k` キーが等しい行を 1 グループとし、全順序で最初の行だけを残す）を保持する。
-//! 重複排除は `OFFSET`／`LIMIT` より前に行い、保持するのはグループ数（`limit + offset` 以下）で
-//! 入力行数ではない。候補判定は [`with_visible_row`] の内側（RLS・`WHERE` 通過後）だけで行うため、
-//! 不可視行は代表行の選択・グループ数・`54000` の成否のいずれにも現れない。
-//!
-//! `OFFSET`（Issue #916・SQL-25 (b)・TASK-209。詳細は
-//! `docs/design/sql-offset-paging.md`）は「可視かつ `WHERE` 一致」の行のみを対象に
-//! 読み飛ばす。RLS 判定・`WHERE` 評価が確定した後でのみ計数するため、不可視行は
-//! 読み飛ばし数にも結果にも現れず、ページ境界の出方から他テナント行の存在・件数を
-//! 推測できない。読み飛ばした行は投影・`cells` 確保・byte 予算計上のいずれも行わない
-//! （深いページングでもメモリは O(`limit`) を保つ）。
+//! - **スカラー列 `ORDER BY`**（SQL-25。`docs/design/scalar-order-by-scan.md`）: (A) 先頭キーが疑似列 `id`
+//!   かつ他テナントの `Public` 行が不可視なら自テナントのパーティションを直接範囲走査して `LIMIT` 件で
+//!   打ち切る。(B) それ以外は 2 パス（キー保持の `BinaryHeap` → 勝者のみ再取得して投影）。RLS 適用順序は
+//!   順序なし経路と同一（[`with_visible_row`] に共通化）。
+//! - **PK 点検索**・**GIN 候補探査**（`docs/design/primary-key-point-lookup.md`・`gin-jsonb-index.md` §9）:
+//!   順序なしの経路で候補を絞る（[`crate::sql::pk_point`]・[`crate::sql::gin_scan`]）。候補も
+//!   [`with_visible_row`]（`WHERE` 全体の再評価を含む）を通るため、出力は全走査と同一。
+//! - **`SELECT DISTINCT ON`**（`docs/design/select-distinct-on.md`）: 必ず経路 (B) を通る。候補判定は
+//!   [`with_visible_row`] の内側（RLS・`WHERE` 通過後）だけで行うため、不可視行は代表行・グループ数・
+//!   `54000` の成否に現れない。
+//! - **`OFFSET`**（`docs/design/sql-offset-paging.md`）: 「可視かつ `WHERE` 一致」の行のみを読み飛ばす。
+//!   RLS・`WHERE` 確定後にだけ計数するため、ページ境界から他テナント行の存在・件数を推測できない。
+//!   読み飛ばした行は投影・`cells` 確保・byte 予算計上を行わない（メモリは O(`limit`)）。
 
 use crate::catalog::{self, ColumnType, TableSchema};
 use crate::declarative_filter;
@@ -131,11 +93,9 @@ fn try_accumulate_budget(current: usize, add: usize, cap: usize) -> Result<usize
     Ok(next)
 }
 
-/// `Computed` 列（式）が返した所有済みベクトルを累計予算へ計上する
-/// （codex-review P1 指摘対応: `Computed` 列のベクトル結果は `try_clone_embedding_for_budget`
-/// を通らないため、対策なしでは `VECTOR` 列直接投影と異なり `MAX_SCAN_RESULT_BYTES` を
-/// 迂回して無制限にメモリを蓄積できてしまう。`vec_div`/`vec_mul` 等 embedding と同じ
-/// 次元のベクトルを返す組み込み関数の結果を対象とする）。
+/// `Computed` 列（式）が返した所有済みベクトルを累計予算へ計上する（`try_clone_embedding_for_budget` を
+/// 通らないため、これが無いと `VECTOR` 列直接投影と異なり `MAX_SCAN_RESULT_BYTES` を迂回して無制限に
+/// メモリを蓄積できる。`vec_div`/`vec_mul` 等 embedding と同じ次元のベクトルを返す組み込み関数の結果が対象）。
 fn try_accumulate_vector_budget(
     vector: Vec<f32>,
     budget: &mut usize,
@@ -189,9 +149,8 @@ fn try_alloc_array_for_budget(
     budget: &mut usize,
     cap: usize,
 ) -> Result<crate::row_codec::ArrayValue, SqlSurfaceError> {
-    // 要素本文（`payload_bytes`。TEXT 要素の実体を含む）に加え、`Vec<String>`
-    // の構造体分（`String` 1 個あたり）も計上する（`sql::exec` の同名ヘルパーと
-    // 同じ理由。Issue #888 レビュー指摘対応）。
+    // 要素本文（`payload_bytes`。TEXT 要素の実体を含む）に加え、`Vec<String>` の構造体分
+    // （`String` 1 個あたり）も計上する（`sql::exec` の同名ヘルパーと同じ理由）。
     let approx_bytes = array_ref
         .payload_bytes()
         .saturating_add((array_ref.count() as usize).saturating_mul(std::mem::size_of::<String>()));
@@ -504,12 +463,10 @@ fn compare_prefix_entries(
     Ordering::Equal
 }
 
-/// `refs`（複製前の候補キー集合）が確保すれば占めるであろう [`heap_entry_bytes`]
-/// を、複製せず借用長だけから見積もる（Issue #915 追加是正: Cursor Bugbot
-/// 指摘「複数 TEXT キーの合計長を見ずに 1 キーずつしか予算照合しない」への
-/// 対応。`heap_entry_bytes` と同じ計算式を、実際に複製する前に借用長だけで
-/// 再現する。両者の対応は `heap_entry_bytes_matches_predicted_heap_entry_bytes`
-/// で固定する）。
+/// `refs`（複製前の候補キー集合）が確保すれば占めるであろう [`heap_entry_bytes`] を、複製せず借用長
+/// だけから見積もる（複数 TEXT キーの合計長を見ずに 1 キーずつしか予算照合しない抜け穴を避ける）。
+/// `heap_entry_bytes` と同じ計算式を借用長だけで再現し、両者の対応は
+/// `heap_entry_bytes_matches_predicted_heap_entry_bytes` で固定する。
 fn predicted_heap_entry_bytes(refs: &[Option<ScalarKeyRef<'_>>], tenant_id_len: usize) -> usize {
     let mut bytes = std::mem::size_of::<HeapEntry>();
     bytes = bytes.saturating_add(
@@ -545,29 +502,19 @@ pub fn execute_scan(
     execute_scan_with_budget(read_txn, ctx, schema, bound, MAX_SCAN_RESULT_BYTES)
 }
 
-/// [`execute_scan`] の本体（PR #1049 レビュー指摘 P1 対応。`sql::cursor::
-/// CursorStatement::Declare` の内側 SELECT 実行専用の入口として
-/// `core.rs::EngineCore` から直接呼ばれる）。
+/// RLS 判定・TABLE-12 整合検査・デコード・`WHERE` を 1 行分適用してから `build` へ渡す共通ヘルパー
+/// （`execute_scan_with_budget` の 3 経路——順序なし・経路 (A) `id` 早期打ち切り・経路 (B) 上位 N 件
+/// 2 パスのパス 2——が同じ RLS 適用順序〔security.md P0〕を共有する）。`build` は可視かつ `WHERE` を
+/// 満たす行に対してのみ呼ばれ、その戻り値を `Some` へ包んで返す。可視でない・`WHERE` を満たさない行は
+/// `Ok(None)`（呼び出し元は「打ち切りではなくスキップ」として扱う）。`build` は投影段の組み立て
+/// （[`build_projected_cells`]）・ORDER BY キー抽出（[`extract_order_value_ref`]）のいずれにも使う。
 ///
-/// `max_result_bytes` は行生成中の累積バイト予算の上限（[`try_accumulate_budget`]
-/// 等へそのまま渡す）。[`execute_scan`] は既定値（[`MAX_SCAN_RESULT_BYTES`]＝
-/// 1 GiB）を渡すだけの薄いラッパーだが、`DECLARE` の内側 SELECT は
-/// [`crate::sql::cursor::CursorRegistry`] の遥かに小さい byte 予算
-/// （[`crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`]＝16 MiB）でしか
-/// 保持できないにも関わらず、[`execute_scan`] の既定予算のまま実行すると
-/// カーソル登録時（`CursorRegistry::declare`）の判定より先に最大 1 GiB もの
-/// 結果を確定させてしまう（ネットワーク入力によるメモリ確保量の増幅。
-/// security.md「不安全な設計」対応）。`core.rs` の `DECLARE` 実行経路はこの
-/// 本体を `MAX_CURSOR_BYTES_PER_SESSION` で直接呼び、行生成中に打ち切る。
-/// RLS 判定・TABLE-12 整合検査・デコード・`WHERE` を 1 行分適用してから
-/// `build` へ渡す共通ヘルパー（Issue #915: `execute_scan_with_budget` の
-/// 3 経路——順序なし・経路 (A) `id` 早期打ち切り・経路 (B) 上位 N 件 2 パスの
-/// パス 2——が同じ RLS 適用順序〔security.md P0〕を共有するために抽出した）。
-/// `build` は可視かつ `WHERE` を満たす行に対してのみ呼ばれ、その戻り値を
-/// `Some` へ包んで返す。可視でない・`WHERE` を満たさない行は `Ok(None)`
-/// （呼び出し元は「打ち切りではなくスキップ」として扱う）。`build` は投影段の
-/// 組み立て（[`build_projected_cells`]）・ORDER BY キー抽出
-/// （[`extract_order_value_ref`]）のいずれの用途にも使う。
+/// 予算の補足: [`execute_scan`] の本体 `execute_scan_with_budget` の `max_result_bytes` は行生成中の
+/// 累積バイト予算の上限（[`try_accumulate_budget`] 等へ渡す）。`DECLARE` の内側 SELECT は
+/// [`crate::sql::cursor::CursorRegistry`] の小さい予算（[`crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`]
+/// ＝16 MiB）でしか保持できないため、`core.rs` の `DECLARE` 実行経路は既定予算（[`MAX_SCAN_RESULT_BYTES`]
+/// ＝1 GiB）ではなくこの予算で直接呼び、カーソル登録（`CursorRegistry::declare`）の判定より先に最大 1 GiB の
+/// 結果を確定させるメモリ増幅（security.md「不安全な設計」）を避ける。
 #[allow(clippy::too_many_arguments)]
 fn with_visible_row<T>(
     buf: &[u8],
@@ -655,18 +602,13 @@ fn with_visible_row<T>(
     }
     for (expr, program) in bound.expr_filters.iter().zip(&bound.expr_filter_programs) {
         let references_embedding = udf_call::references_embedding(expr);
-        // `dim == 0`（`VECTOR` 列が NULL）の行を式が実際に評価すると空
-        // スライスを実データと区別できず `vec_norm` 等が `0.0` を返し
-        // 本来 NULL のはずの比較が意図せずマッチしてしまう（Cursor Bugbot
-        // 指摘）。この判定は `program.eval` 自身（`ExprStep::PushVector`。
-        // `sql::expr_program` 参照）が embedding スライスの空判定で行う
-        // ため、ここでは行を無条件除外しない（codex-review P1 指摘対応・
-        // Issue #921: `references_embedding` は式木全体を静的に走査するため、
-        // `CASE` の選ばれない分岐に embedding 参照があるだけの行まで誤って
-        // 除外していた。実際に選択された枝が embedding を参照する場合に
-        // のみ `eval` が `ExprValue::Null` を返し、下記の NULL 処理
-        // 〔SQL の NULL 比較は unknown → `WHERE` では偽と同義〕で除外
-        // される）。
+        // `dim == 0`（`VECTOR` 列が NULL）の行を式が実際に評価すると空スライスを実データと区別できず
+        // `vec_norm` 等が `0.0` を返し、本来 NULL のはずの比較が意図せずマッチしてしまう。この判定は
+        // `program.eval` 自身（`ExprStep::PushVector`。`sql::expr_program` 参照）が embedding スライスの
+        // 空判定で行うため、ここでは行を無条件除外しない（`references_embedding` は式木全体を静的に
+        // 走査するので、`CASE` の選ばれない分岐に embedding 参照があるだけの行まで誤って除外する。
+        // 実際に選択された枝が embedding を参照する場合のみ `eval` が `ExprValue::Null` を返し、下記の
+        // NULL 処理〔SQL の NULL 比較は unknown → `WHERE` では偽と同義〕で除外される）。
         let embedding: &[f32] =
             if references_embedding {
                 match tier {
@@ -811,13 +753,10 @@ fn build_projected_cells(
                         detail: "computed projection program missing at evaluation time"
                             .to_string(),
                     })?;
-                // `dim == 0`（`VECTOR` 列が NULL）の行を式が実際に参照する
-                // 場合の NULL 伝播は `program.eval` 自身（`ExprStep::
-                // PushVector` の空スライス判定。`sql::expr_program`
-                // 参照）が行う（codex-review P1 指摘対応・Issue #921: 静的な
-                // 式木走査（`references_embedding`）による事前判定は `CASE`
-                // の選ばれない分岐に embedding 参照があるだけの行まで誤って
-                // NULL 化していたため撤去し、評価時点の判定へ一本化した）。
+                // `dim == 0`（`VECTOR` 列が NULL）の行を式が実際に参照する場合の NULL 伝播は
+                // `program.eval` 自身（`ExprStep::PushVector` の空スライス判定。`sql::expr_program`
+                // 参照）が行う（静的な式木走査〔`references_embedding`〕による事前判定は、`CASE` の
+                // 選ばれない分岐に embedding 参照があるだけの行まで NULL 化してしまうため使わない）。
                 let embedding_for_eval: &[f32] = if tier == DecodeTier::Embedding {
                     embedding
                 } else {
@@ -1104,12 +1043,9 @@ pub(crate) fn computed_value_to_cell(
     Ok(match value {
         ExprValue::Scalar(v) => crate::sql::exec::scalar_cell_for(v, result_ty)?,
         ExprValue::Vector(v) => {
-            // codex-review P1 指摘対応: `Computed` 列のベクトル
-            // 結果も `VECTOR` 列直接投影と同じ累計予算
-            // （`MAX_SCAN_RESULT_BYTES`）へ計上する。所有化
-            // （`into_owned_vector`）自体は `try_reserve_exact`
-            // 経由で単発の確保失敗には強いが、累計を見ないと
-            // 行数分の蓄積で予算を回避できてしまうため。
+            // `Computed` 列のベクトル結果も `VECTOR` 列直接投影と同じ累計予算（`MAX_SCAN_RESULT_BYTES`）へ
+            // 計上する。所有化（`into_owned_vector`）は `try_reserve_exact` で単発の確保失敗には強いが、
+            // 累計を見ないと行数分の蓄積で予算を回避できてしまうため。
             let owned = udf_call::into_owned_vector(v)?;
             Cell::Vector(try_accumulate_vector_budget(
                 owned,
@@ -1229,19 +1165,16 @@ impl PartialOrd for HeapEntry {
     }
 }
 
-/// `entry` が保持するバイト量の概算（TEXT キーの所有バイト・`tenant_id`・
-/// `keys` 配列自体のヒープ確保量（容量ベース）・構造体分。予算計上・解放の
-/// 対称な単位として使う（Issue #915・codex-review PR #1096 P1 是正:
-/// `keys: Vec<Option<OrderValue>>` の配列容量が未計上だと、複数キー・大きい
-/// `LIMIT + OFFSET` で配列本体が `max_result_bytes` の外側に蓄積し得た）。
+/// `entry` が保持するバイト量の概算（TEXT キーの所有バイト・`tenant_id`・`keys` 配列自体のヒープ
+/// 確保量（容量ベース）・構造体分。予算計上・解放の対称な単位として使う。`keys` の配列容量を計上
+/// しないと、複数キー・大きい `LIMIT + OFFSET` で配列本体が `max_result_bytes` の外側に蓄積し得る）。
 fn heap_entry_bytes(entry: &HeapEntry) -> usize {
     heap_entry_keys_bytes(entry).saturating_add(heap_entry_fixed_bytes(entry))
 }
 
-/// [`heap_entry_bytes`] のうち `keys`（並べ替えキー配列。TEXT 実体を含む）分
-/// だけを切り出したもの（codex-review PR #1096 追加是正: パス 2 で投影に不要な
-/// `keys` を先行して実際に破棄し、その分だけ先に予算を解放するために分離した。
-/// `keys` 配列自体のヒープ確保量（容量ベース）と TEXT 実体を計上する）。
+/// [`heap_entry_bytes`] のうち `keys`（並べ替えキー配列。TEXT 実体を含む）分だけを切り出したもの
+/// （パス 2 で投影に不要な `keys` を先行して破棄し、その分だけ先に予算を解放するために分離。配列自体の
+/// ヒープ確保量〔容量ベース〕と TEXT 実体を計上する）。
 fn heap_entry_keys_bytes(entry: &HeapEntry) -> usize {
     let mut bytes = entry
         .keys
@@ -1540,16 +1473,11 @@ fn execute_scan_with_budget_inner(
     // `cap + 1` 件目を投影・保持する前に `54000` で中断するための計数。
     let mut emitted: usize = 0;
 
-    // codex-review P1 指摘対応: `cells`（`Vec<Cell>`）・`rows`（`Vec<ResultRow>`）
-    // 双方の確保量を累計予算へ計上する。テキスト・ベクトルの実体バイトのみを
-    // 計上する従来の `try_alloc_text_for_budget`／`try_clone_embedding_for_budget`
-    // は、`id` 等実体バイトを消費しない列だけを大量に並べた投影（例:
-    // `SELECT id, id, ..., id LIMIT 10000`）では `byte_budget` が 0 のまま
-    // `rows.len() * bound.projection.len()` 個の `Cell` と `rows.len()` 個の
-    // `ResultRow` を確保できてしまい、`MAX_SCAN_RESULT_BYTES` を迂回してメモリ
-    // 枯渇を招く（`sql/exec.rs` の `row_struct_bytes` と同じ意図。構造体
-    // アロケーション自体を見逃さない）。`ResultRow` 自体は `cells` を除いても
-    // `id`/`score`/`Vec<Cell>` のヘッダ分の固定サイズを持つため、1 行あたりの
+    // `cells`（`Vec<Cell>`）・`rows`（`Vec<ResultRow>`）双方の確保量を累計予算へ計上する。テキスト・
+    // ベクトルの実体バイトのみの計上では、`id` 等実体バイトを消費しない列だけを大量に並べた投影
+    // （例: `SELECT id, id, ..., id LIMIT 10000`）で `byte_budget` が 0 のまま `Cell`／`ResultRow` を
+    // 確保でき、`MAX_SCAN_RESULT_BYTES` を迂回してメモリ枯渇を招く（`sql/exec.rs` の
+    // `row_struct_bytes` と同じ意図）。`ResultRow` 自体も固定サイズのヘッダ分を持つため、1 行あたりの
     // 構造体確保量として `cells` 分とまとめて計上する。
     let cell_struct_bytes = bound
         .projection
@@ -1583,14 +1511,10 @@ fn execute_scan_with_budget_inner(
                 &mut embedding_scratch,
                 &mut where_expr_scratch,
                 |dim, scanned, embedding| {
-                    // PR #1096 レビュー指摘 P1（codex-review・cursor Bugbot 双方が
-                    // 独立検出）対応: 順序保証なし経路では物理走査順がそのまま
-                    // 出力順（本モジュールドキュメント「順序」節）のため、`skipped`
-                    // 判定を投影・`byte_budget` 加算より前に確定させる。ここで
-                    // `None` を返す行は「スキップされる行」であり、大きな
-                    // `TEXT`/`VECTOR` を含んでいても投影・予算計上を一切行わない
-                    // （既存の「スキップ行は投影・予算計上しない」契約。逆順にすると
-                    // OFFSET が大きいだけで不要に `54000` を返す回帰になる）。
+                    // 順序保証なし経路では物理走査順がそのまま出力順のため、`skipped` 判定を投影・
+                    // `byte_budget` 加算より前に確定させる。ここで `None` を返す行は「スキップされる行」で、
+                    // 大きな `TEXT`/`VECTOR` を含んでいても投影・予算計上を行わない（逆順にすると OFFSET
+                    // が大きいだけで不要に `54000` を返す）。
                     if skipped < bound.offset {
                         skipped += 1;
                         return Ok(None);
@@ -1766,12 +1690,9 @@ fn execute_scan_with_budget_inner(
                             last_keys = Some(owned);
                         }
                     }
-                    // PR #1096 レビュー指摘 P1（codex-review・cursor Bugbot 双方が
-                    // 独立検出）対応: 経路 (A) は物理走査順が疑似列 `id` による
-                    // ソート確定順と一致するため、`skipped` 判定を投影・
-                    // `byte_budget` 加算より前に確定させる（unordered 経路と同じ
-                    // 理由。スキップされる行の大きな `TEXT`/`VECTOR` で不要に
-                    // `54000` を返す回帰を避ける）。
+                    // 経路 (A) は物理走査順が疑似列 `id` によるソート確定順と一致するため、`skipped` 判定を
+                    // 投影・`byte_budget` 加算より前に確定させる（スキップされる行の大きな `TEXT`/`VECTOR`
+                    // で不要に `54000` を返さない）。
                     if skipped < bound.offset {
                         skipped += 1;
                         return Ok(None);
@@ -1922,18 +1843,14 @@ fn execute_scan_with_budget_inner(
                 let (k, v) = entry.map_err(storage_internal)?;
                 let (key_tenant, id) = k.value();
                 let buf = v.value();
-                // codex-review PR #1096 追加是正（P1 2 件・Cursor Bugbot 1 件の統合
-                // 是正）: 複製（`scalar_key_ref_to_owned`）はこの build クロージャの
-                // 「最後」でのみ行う。まず `extract_order_value_ref` で全キーを
-                // 借用のまま取り出し、(1) ヒープが満杯なら複製前に
-                // `compare_candidate_ref_to_entry` で現在の最悪候補と比較し、
-                // 採用されない（`Ordering::Less` でない）候補は一切複製・確保せず
-                // `Ok(None)` で抜ける（上位候補にならない大きな TEXT キーの行が
-                // クエリ全体を不要に拒否するのを防ぐ）。(2) 採用される・またはヒープに
-                // まだ空きがある場合のみ、全キー合計長・`keys` 配列容量・候補保持量を
-                // 単一の [`predicted_heap_entry_bytes`] で確保前に照合する
-                // （複数 TEXT キーの合計長を見ずに 1 キーずつしか照合しない旧実装の
-                // 抜け穴を解消）。
+                // 複製（`scalar_key_ref_to_owned`）はこの build クロージャの「最後」でのみ行う。まず
+                // `extract_order_value_ref` で全キーを借用のまま取り出し、(1) ヒープが満杯なら複製前に
+                // `compare_candidate_ref_to_entry` で現在の最悪候補と比較し、採用されない
+                // （`Ordering::Less` でない）候補は複製・確保せず `Ok(None)` で抜ける（上位候補にならない
+                // 大きな TEXT キーの行がクエリ全体を不要に拒否するのを防ぐ）。(2) 採用される・またはヒープに
+                // 空きがある場合のみ、全キー合計長・`keys` 配列容量・候補保持量を単一の
+                // [`predicted_heap_entry_bytes`] で確保前に照合する（複数 TEXT キーの合計長を 1 キーずつしか
+                // 見ない抜け穴を作らない）。
                 let decision = with_visible_row(
                     buf,
                     key_tenant,
@@ -2117,16 +2034,11 @@ fn execute_scan_with_budget_inner(
                                 // 現在の最悪候補以上（採用されない）。複製せずスキップ。
                                 return Ok(None);
                             }
-                            // codex-review PR #1096 追加是正（最新ラウンド）: 採用が
-                            // 決まった時点では最悪候補（`worst`）はまだヒープ内に
-                            // 残っており（`heap.pop()` は複製・push が終わった後で
-                            // 呼ぶ）実メモリ上も生存し続けている。複製前の見積り
-                            // （`predicted`）は、この一時的な同時保持（`worst` を
-                            // 含む現在の `heap_budget` 全体 + 新候補）を基準に照合
-                            // する（`worst` を先に差し引いた残り予算と照合すると、
-                            // 複製〜実際の追い出しまでの間、実際の同時保持量が
-                            // 計上額を超えうる。「計上額 ≥ 実際の同時保持量」を
-                            // 常に保つ不変条件）。
+                            // 採用が決まった時点では最悪候補（`worst`）はまだヒープ内に残っており
+                            // （`heap.pop()` は複製・push の後）実メモリ上も生存している。複製前の見積り
+                            // （`predicted`）は、この一時的な同時保持（`worst` を含む現在の `heap_budget`
+                            // 全体 + 新候補）を基準に照合する（`worst` を先に差し引くと、複製〜追い出しの間に
+                            // 実際の同時保持量が計上額を超えうる。「計上額 ≥ 実際の同時保持量」を保つ）。
                             let predicted = predicted_heap_entry_bytes(&refs, key_tenant.len());
                             try_accumulate_budget(heap_budget, predicted, max_result_bytes)?;
                         } else {
@@ -2230,15 +2142,11 @@ fn execute_scan_with_budget_inner(
                     heap_budget = try_accumulate_budget(heap_budget, bytes, max_result_bytes)?;
                     heap.push(candidate);
                 } else {
-                    // codex-review PR #1096 追加是正（最新ラウンド）: 新候補を先に
-                    // 計上・push してから最悪候補を追い出す（追い出し中は新旧
-                    // 両方が実際にヒープ内へ同時に存在するため、計上額はこの
-                    // 一時的な合計を下回ってはならない。閉包内の
-                    // `try_accumulate_budget(heap_budget, predicted, ...)` と
-                    // 対称）。追い出した候補（`popped`）は明示的に `drop` して
-                    // 実際に破棄したことを確定させてから、その分だけ解放する
-                    // （解放が実際の破棄より先に起きないことを保証する。
-                    // 「計上額 ≥ 実際の同時保持量」の不変条件）。
+                    // 新候補を先に計上・push してから最悪候補を追い出す（追い出し中は新旧両方が実際に
+                    // ヒープ内へ同時に存在するため、計上額はこの一時的な合計を下回ってはならない。閉包内の
+                    // `try_accumulate_budget(heap_budget, predicted, ...)` と対称）。追い出した候補
+                    // （`popped`）は明示的に `drop` して実際の破棄を確定させてから、その分だけ解放する
+                    // （「計上額 ≥ 実際の同時保持量」の不変条件）。
                     let bytes = heap_entry_bytes(&candidate);
                     heap_budget = try_accumulate_budget(heap_budget, bytes, max_result_bytes)?;
                     heap.push(candidate);
@@ -2273,49 +2181,24 @@ fn execute_scan_with_budget_inner(
             heap.push(extra);
         }
 
-        // codex-review PR #1096 P1 是正: パス 1 のヒープ候補（`heap_budget`）と
-        // パス 2 の投影結果（`byte_budget`）を別々の予算カウンタで `max_result_bytes`
-        // 上限判定していたため、両者を同時に保持する実メモリ量が単独の上限判定を
-        // すり抜けて `max_result_bytes` の 2 倍近くまで達し得た（`DECLARE CURSOR` の
-        // 小さい予算指定でメモリ予算を実質迂回できる経路）。`heap.into_sorted_vec()`
-        // が返す全候補はパス 2 の投影完了までヒープ内で保持され続けるため
-        // （各要素は消費時に初めて破棄される）、パス 2 開始時点で候補が占める
-        // 実メモリは `heap_budget` 分そのまま残っている。ここで `byte_budget` を
-        // `heap_budget` から引き継ぐことで、候補・結果を跨いだ単一の共通予算
-        // カウンタとして扱い、以降の `try_accumulate_budget` 呼び出しが両者の
-        // 合計を `max_result_bytes` 以下に fail-closed で制限する。
+        // パス 1 のヒープ候補（`heap_budget`）とパス 2 の投影結果（`byte_budget`）を別カウンタで
+        // `max_result_bytes` 判定すると、同時保持量が単独判定をすり抜けて上限の 2 倍近くに達し得る。
+        // 候補はパス 2 の投影完了までヒープ内に残るため、`byte_budget` を `heap_budget` から引き継いで
+        // 候補・結果を跨ぐ単一の共通予算とし、以降の `try_accumulate_budget` が合計を fail-closed で制限する。
         byte_budget = heap_budget;
 
-        // Issue #916・SQL-25 (b)・TASK-209: 経路 (B) の `OFFSET` は
-        // `docs/design/sql-offset-paging.md`「ORDER BY なし OFFSET の意味論」節が
-        // 申し送る #915 統合事項（ソート確定後にスキップする契約）を、上のパス 1
-        // でのヒープ容量を `bound.limit + bound.offset` へ広げることで満たす
-        // （`heap.len() < ...` の判定を参照）。ここでは `heap.into_sorted_vec()`
-        // が返す確定済み順序の先頭から `bound.offset` 件を読み飛ばす（不可視行・
-        // WHERE 不一致行は既に候補から除外済みのため、ここで数えても他テナントの
-        // 存在・件数は漏えいしない）。
+        // 経路 (B) の `OFFSET`（SQL-25 (b)。`docs/design/sql-offset-paging.md`）は、パス 1 のヒープ容量を
+        // `bound.limit + bound.offset` へ広げ、`heap.into_sorted_vec()` の確定済み順序の先頭から
+        // `bound.offset` 件を読み飛ばして満たす（不可視行・WHERE 不一致行は候補から除外済みのため、
+        // 数えても他テナントの存在・件数は漏えいしない）。
         //
-        // codex-review PR #1096 追加是正: `OFFSET` で読み飛ばす候補は投影されない
-        // ため `byte_budget` へ加算されないが、`winner` 自体はここで破棄される
-        // まで、パス 1 が計上した分のメモリを実際に保持していた。この解放を
-        // 怠ると、読み飛ばし対象に大きな TEXT キーが集中する入力で、以降の
-        // 残り行の投影が実際の保持量より小さい `byte_budget` のまま
-        // `max_result_bytes` を実質迂回できた（line 1369 の
-        // `byte_budget = heap_budget` 引き継ぎと対称に、破棄のたびに同じ
-        // [`heap_entry_bytes`] で計上分を戻す）。この解放は下の
-        // `build_visible_row` クロージャが `byte_budget` を排他的に借用する
-        // 「前」に完了させる必要があるため（クロージャは存続期間中ずっと
-        // 借用を保持し、途中で直接代入できない）、読み飛ばし専用のループを
-        // クロージャ定義より前に独立させている。
-        //
-        // codex-review PR #1096 追加是正（最新ラウンド）: 「計上額 ≥ 実際の
-        // 同時保持量」を常に保つため、バイト数は `winner` を実際に `drop`
-        // した**後**に解放する（先に解放すると、まだ実メモリ上に残っている
-        // `winner` を計上から除外したことになり、瞬間的に計上額が実際の
-        // 保持量を下回りうる）。加算と解放が対称であることを保証するため
-        // `saturating_sub` ではなく `checked_sub` を使い、対応が崩れていれば
-        // fail-closed に `Internal` へ落とす（過小申告のまま静かに処理を
-        // 続けない）。
+        // 読み飛ばす候補は投影されず `byte_budget` へ加算されないが、`winner` は破棄されるまでパス 1 の
+        // 計上分のメモリを保持する。破棄のたびに同じ [`heap_entry_bytes`] で計上分を戻さないと、読み飛ばし
+        // 対象に大きな TEXT キーが集中する入力で `max_result_bytes` を実質迂回できる。解放は「計上額 ≥
+        // 実際の同時保持量」を保つため `winner` を `drop` した**後**に行い、`saturating_sub` ではなく
+        // `checked_sub` で対応が崩れていれば fail-closed に `Internal` へ落とす。解放は下の
+        // `build_visible_row` クロージャが `byte_budget` を借用する前に完了させる必要があるため、読み飛ばし
+        // 専用ループをクロージャ定義より前に置いている。
         let mut sorted = if distinct_k.is_some() {
             std::mem::take(&mut groups)
         } else {
@@ -2352,13 +2235,10 @@ fn execute_scan_with_budget_inner(
         // `Ord` の昇順。`(tenant_id, id)` が一意な全順序のため安定性は
         // 問題にならない）、同じ read txn 内で勝者のみを再取得し投影する
         // （`sort_unstable_*` を使わない。`make sort-determinism-check`）。
-        // codex-review PR #1096 追加是正（最新ラウンド）: `with_visible_row`
-        // 呼び出しをループの外へ括り出さず反復ごとにインラインで行う。
-        // 括り出したクロージャが `byte_budget` を排他的に可変借用し続けると
-        // （元の設計）、`keys` の解放（下記）を投影より前の任意の位置で
-        // 直接代入できなくなるため（借用チェッカーに拒否される）、反復ごとに
-        // 独立した一時クロージャとして渡す形へ変更した（パス 1 の候補判定
-        // クロージャと同型。Issue #915）。
+        // `with_visible_row` の呼び出しはループの外へ括り出さず反復ごとにインラインで行う。括り出した
+        // クロージャが `byte_budget` を排他的に可変借用し続けると、`keys` の解放（下記）を投影より前の
+        // 任意の位置で直接代入できなくなるため、反復ごとに独立した一時クロージャとして渡す
+        // （パス 1 の候補判定クロージャと同型）。
         let winner_count = sorted_winners.len();
         let mut next_keys: Option<Vec<Option<OrderValue>>> = None;
         let mut next_tenant: Option<String> = None;
@@ -2375,12 +2255,9 @@ fn execute_scan_with_budget_inner(
             };
             let buf = guard.value();
 
-            // codex-review PR #1096 追加是正（最新ラウンド）: 投影は再デコード
-            // した `scanned`／`embedding` のみを使い、`winner.keys`（並べ替え
-            // 用に複製した TEXT 等）は不要。投影セルの確保より前に `keys` を
-            // 実際に破棄してから、その分だけ予算を解放する（実際の破棄が
-            // 解放より先に完了することを保証する。「計上額 ≥ 実際の同時
-            // 保持量」の不変条件。大きな TEXT キーが `DECLARE CURSOR` の
+            // 投影は再デコードした `scanned`／`embedding` のみを使い、`winner.keys`（並べ替え用に複製した
+            // TEXT 等）は不要。投影セルの確保より前に `keys` を実際に破棄してから、その分だけ予算を
+            // 解放する（「計上額 ≥ 実際の同時保持量」の不変条件。大きな TEXT キーが `DECLARE CURSOR` の
             // 小さい `max_result_bytes` を一時的に超える余地を残さない）。
             let keys_bytes = heap_entry_keys_bytes(&winner);
             let owned_keys = std::mem::take(&mut winner.keys);
@@ -2494,8 +2371,7 @@ mod tests {
 
     /// 検証専用: `encode_row`（低レベル API）で直接行を書き込む。TABLE-5 が想定する
     /// 「既存行が対象列を未設定のまま持つ」状態を、公開 INSERT 経路を経由せず直接
-    /// 再現する（`sql::aggregate` モジュール内テストの `write_row_direct` と同型。
-    /// PR #229 codex-review 指摘対応の踏襲）。
+    /// 再現する（`sql::aggregate` モジュール内テストの `write_row_direct` と同型）。
     fn write_row_direct(
         storage: &Storage,
         table_name: &str,
