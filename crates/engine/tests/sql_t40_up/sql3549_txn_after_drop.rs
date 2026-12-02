@@ -4,7 +4,7 @@
 //! `EngineCore::execute_sql_in_txn`（明示 Tx の production 入口）で、`DROP TABLE`・`DROP INDEX` の後に、
 //! 残っている表への読み取り・DML が通ること、消した表・ビュー・索引の参照が DDL を積まない Tx の DROP 後と同じ
 //! SQLSTATE になること、COMMIT・ROLLBACK の後の状態、3 テナントで越境しないことを固定する。結線していない形
-//! （SEQUENCE・matview を道連れにした DROP、同名の再作成）は固定文言の `0A000` のまま。`INSERT ... VALUES` の
+//! （matview を道連れにした DROP、同名の再作成）は固定文言の `0A000` のまま。`INSERT ... VALUES` の
 //! トリガ発火は Issue #3770 で事前拒否を外した（`sql3770_txn_dropped_insert_triggers`）。
 
 use engine::core::EngineCore;
