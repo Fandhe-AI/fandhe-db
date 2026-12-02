@@ -1,31 +1,21 @@
-//! 集計の行ループ（可視行ごとの `observe`）の p95 計測ベンチ（Issue #1490。親 #1486・
-//! 是正は #1487〜#1489・設計記録は #1491。ポインタ: `docs/spec/04-behavior/sql-surface.md` SQL-25）。
+//! 集計の行ループ（可視行ごとの `observe`）の p95 計測ベンチ（Issue #1490。設計は
+//! `docs/design/aggregate-loop-bench.md`、仕様は `docs/spec/04-behavior/sql-surface.md` SQL-25）。
 //!
-//! 2026-10 の crossdb 再計測で集計系フェーズだけが退行したが、engine 単体の計測が無く
-//! 約 3 週間気づけなかった。本ベンチは 25,000 行 fixture に対し `COUNT(*)`（agg_count）・
-//! `COUNT/SUM/AVG/MIN/MAX`（agg_multi）・`COUNT(DISTINCT)` を `execute_sql_in_session`
-//! （SQL 表層）経由で測り、`relational_p95_bench` と同じ計測プロトコル・出力形式で出す。
-//! 既存の `relational_p95_bench` は GitHub Actions 上の起動を拒否する契約のため変更せず、
-//! 本ベンチを別バイナリとして足した（理由は `docs/design/aggregate-loop-bench.md`）。
+//! 25,000 行 fixture に対し `COUNT(*)`（agg_count）・`COUNT/SUM/AVG/MIN/MAX`（agg_multi）・
+//! `COUNT(DISTINCT)` を `execute_sql_in_session`（SQL 表層）経由で測り、`relational_p95_bench`
+//! と同じ計測プロトコル・出力形式で出す。GitHub Actions 上の起動を拒否する契約の
+//! `relational_p95_bench` は変更せず、別バイナリにしている。
 //!
-//! # 出力規約
+//! - 出力: 参考値であり、終了コードに性能の良し悪しを反映しない（非 0 は事前検査の失敗と
+//!   計測中の期待外応答だけ）。共有 runner の値は spec 閾値の確定判定に使えないため閾値行は
+//!   常に「未評価」。縮小規模（`BENCH_AGGREGATE_LOOP_ROWS`）は `scale=reduced` と自己ラベルする。
+//! - 安全策: fixture に他テナントの Private 行を混ぜ、計測前に各 arm を自・他テナント文脈で
+//!   1 回ずつ実行し、結果が独立に導いた期待値と一致すること（越境があれば COUNT・MAX・
+//!   DISTINCT が変わる）と `EXPLAIN` の `access_path:` が行ループであることを検査する。違反は
+//!   非 0 終了。出力にテナント ID・行の値・SQL 全文は含めない。
 //!
-//! 参考値であり、終了コードに性能の良し悪しを反映しない（非 0 になるのは事前検査の失敗と
-//! 計測中の期待外応答だけ）。`.github/workflows/bench.yml` の `bench-aggregate-loop`
-//! （workflow_dispatch・週次 schedule）から実行する。共有 runner の値は spec 閾値の確定判定に
-//! 使えないため閾値行は常に「未評価」。縮小規模（`BENCH_AGGREGATE_LOOP_ROWS`）は
-//! `scale=reduced` と自己ラベルされる。
-//!
-//! # 安全策
-//!
-//! fixture には必ず他テナントの Private 行（`lang` が自テナント語彙の外）を混ぜ、計測前に
-//! 各 arm を自テナント文脈・他テナント文脈で 1 回ずつ実行して、結果が fixture から独立に導いた
-//! 期待値と一致すること（越境があれば COUNT・MAX・DISTINCT が変わる）と、`EXPLAIN` の
-//! `access_path:` が想定どおり（行ループを測っていること）を検査する。違反は非 0 終了。
-//! 出力にテナント ID・行の値・SQL 全文は含めない。
-//!
-//! 使い方は `make bench-aggregate-loop`。時間非依存の判定ロジックは `harness::aggregate_loop`
-//! にあり `tests/relational_p95_accept.rs` が `make ci` で検証する。
+//! 実行は `make bench-aggregate-loop`。判定ロジックは `harness::aggregate_loop` にあり
+//! `tests/relational_p95_accept.rs` が `make ci` で検証する。
 
 #[allow(dead_code)]
 mod harness;

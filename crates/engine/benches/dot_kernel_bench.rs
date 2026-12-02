@@ -1,71 +1,40 @@
-//! `isa.rs` dot カーネルの複数アキュムレータ化（Issue #365。前提: Issue #362・
-//! `docs/design/knn-stage-profile.md`「`dot_lanes` の実アセンブリ確認」節）の
-//! マイクロベンチ実測入口。`docs/design/dot-kernel-multi-accumulator.md` の
-//! 交互実行手順（ベースライン/候補バイナリを別々にビルドし、本バイナリの出力を
-//! 比較する）から使う。単一ビルド内での自己 A/B（旧カーネルの複製）は行わない
-//! （`unsafe` を増やさないため。同 ADR「不採用形」節参照）。
+//! `isa.rs` dot カーネルの複数アキュムレータ化（Issue #365）のマイクロベンチ実測入口。
+//! `docs/design/dot-kernel-multi-accumulator.md` の交互実行手順（ベースライン/候補バイナリを
+//! 別々にビルドし、本バイナリの出力を比較する）から使う。単一ビルド内の自己 A/B（旧カーネルの
+//! 複製）は `unsafe` を増やさないため行わない（同 ADR「不採用形」節）。
 //!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
+//! `.github/workflows/*` には実行経路を置かず（`make bench-dot-kernel` 専用）、
+//! `harness::dot_kernel::refuse_under_github_actions` で defense-in-depth の拒否を行う。
 //!
-//! `.github/workflows/*` には本ベンチの実行経路を置かない（`make bench-dot-kernel`
-//! からの手動実行専用）。`harness::dot_kernel::refuse_under_github_actions` で
-//! defense-in-depth の拒否を行う（`hybrid_latency_bench.rs` 等と同一方針）。
+//! - 既定の測定: `dims = [100, 128, 384, 768, 1536]` × `WorkingSet::{CacheResident, ArenaScale}`
+//!   ごとに、`engine::isa::current().dot` を `#[inline(never)]` の `dot_wrapper` 越しに全行へ
+//!   適用して総和する（`dot_wrapper` は `objdump` 確認の入口を兼ねる）。各 dim で
+//!   `dot_scalar` との許容差検証を行い、不一致なら実測値を出さず非ゼロ終了する（fail-closed）。
+//!   最後に診断 A/B（`current().dot` vs `dot_scalar`。情報提供で合否に数えない）を出す。
+//!   `isa::current().isa()` が `Scalar` の環境は SIMD 経路を測定できないため、
+//!   `simd_bench.rs` と同じく非ゼロ終了する。
+//! - opt-in（未設定・`0` では既定経路の出力・所要時間は不変）:
+//!   - `BENCH_DOT_KERNEL_BLOCK_AB=1`（Issue #512）: `SimdKernel::dot_block4`
+//!     （`docs/design/dot-kernel-row-block.md`）の前後比較。A（1 行版 `dot`）・B（4 行組
+//!     `dot_block4`）を [`run_ab`] で交互実行し、`harness::dot_block` のビット同一検証
+//!     （fail-closed）後に計測する。記録先は `dot-kernel-multi-accumulator.md`
+//!     「行間再利用（Issue #512）」節。
+//!   - `BENCH_DOT_KERNEL_TAIL_AB=1`（Issue #529）: dim ∈ [`harness::dot_kernel::TAIL_AB_DIMS`]
+//!     で `dot_with_scalar_tail`（現行）vs `dot_with_padded_tail`（分岐なし tail）を交互計測し、
+//!     production 経路 `SimdKernel::dot` を参照区間として併せて測る。両実装は
+//!     `dot-kernel-branchless-tail.md` の契約でビット同一のため、`check_bit_identical` で
+//!     全行検証してから計測する（不一致は fail-closed）。
+//!   - `BENCH_DOT_KERNEL_L2_AB=1`（Issue #1984）: (working_set × `DIMS`) ごとに `dot`（A）と
+//!     `l2_sq`（B）を交互計測し、`dot_kernel: l2_ab ...` 行（ratio = L2 / dot）を出す。計測前に
+//!     全行で `l2_sq_scalar` との許容差照合を行い、不一致は fail-closed。代表点（dim 768・cache
+//!     常駐）の `l2_sq_scalar` 対比は `dot_kernel: l2_diagnostic_ab` に出す。x86_64 の記録値は
+//!     x86 SIMD 本体の着地前（scalar 委譲時点）のもので目標状態ではなく、再計測を要する。
+//!     記録先は `dot-kernel-multi-accumulator.md`「Issue #1984 追記」節。
 //!
-//! # 測定対象・出力
-//!
-//! `dims = [100, 128, 384, 768, 1536]` × `WorkingSet::{CacheResident, ArenaScale}`
-//! の組み合わせごとに、`engine::isa::current().dot` を `#[inline(never)]` の
-//! `dot_wrapper` 越しに全行へ適用して総和するワークロードを計測する
-//! （`dot_wrapper` は `objdump` での逆アセンブル確認の入口も兼ねる。
-//! `docs/design/dot-kernel-multi-accumulator.md`「実アセンブリ確認」節参照）。
-//! 各 dim で `engine::isa::dot_scalar` との許容差検証を行い、不一致なら実測値を
-//! 出力せず非ゼロ終了する（fail-closed）。最後に診断 A/B（`current().dot` vs
-//! `dot_scalar`。SIMD 実効倍率の情報提供・合否に数えない）を出力する。
-//!
-//! `isa::current().isa()` が `Scalar`（SIMD 拡張なし）の環境では SIMD 経路が
-//! 測定不能なため、`simd_bench.rs` と同じ方針で非ゼロ終了する。
-//!
-//! # block4 A/B（Issue #512・opt-in）
-//!
-//! `isa.rs::SimdKernel::dot_block4`（Issue #510・#511。`docs/design/
-//! dot-kernel-row-block.md`）の前後比較・採否記録（Issue #512）向けに、
-//! `BENCH_DOT_KERNEL_BLOCK_AB=1` を設定したときのみ追加で計測する opt-in
-//! セクションを末尾に持つ（未設定・`0` の既定経路の出力・所要時間は不変）。
-//! 単一バイナリ内で A（1 行版 `dot` を全行へ適用）・B（4 行組へ
-//! `dot_block4` を適用）を [`run_ab`] で交互実行し、`harness::dot_block` の
-//! ビット同一検証（fail-closed）を経てから計測する。`docs/design/
-//! dot-kernel-multi-accumulator.md`「行間再利用（Issue #512）」節が前後比較の
-//! 記録先。
-//!
-//! # tail A/B（Issue #529・opt-in）
-//!
-//! `BENCH_DOT_KERNEL_TAIL_AB=1` を設定すると、上記の既定測定に加えて
-//! dim ∈ [`harness::dot_kernel::TAIL_AB_DIMS`]（端数長の異なる境界: 100・129・768）
-//! で `SimdKernel::dot_with_scalar_tail`（現行）vs `dot_with_padded_tail`
-//! （Issue #528 の分岐なし tail）を `run_ab` で交互計測し、同一セッションで
-//! production 経路 `SimdKernel::dot`（`isa::current().dot`）を参照区間として
-//! 併せて計測する。両実装は `docs/design/dot-kernel-branchless-tail.md` の
-//! 契約によりビット同一のはずであり、`check_bit_identical` で全行検証してから
-//! 計測に入る（不一致は実測値を出さず fail-closed で拒否）。
-//!
-//! # L2 A/B（Issue #1984・opt-in）
-//!
-//! `BENCH_DOT_KERNEL_L2_AB=1` を設定すると、(working_set × `DIMS`) ごとに
-//! `isa::current().dot`（A）と `isa::current().l2_sq`（B）を `run_ab` で交互計測し、
-//! `dot_kernel: l2_ab ...` 行（ratio = L2 / dot）を出力する。計測前に全行で
-//! `l2_sq_scalar` との許容差照合を行い、不一致は fail-closed で非ゼロ終了する。
-//! 代表点（dim 768・cache 常駐）の `l2_sq_scalar` 対比は情報提供行
-//! `dot_kernel: l2_diagnostic_ab` として出す。x86_64 の記録値は #1982（x86 SIMD 本体）
-//! 着地前に取得した scalar 委譲時点のもので、目標状態ではない（再計測要）。
-//! 記録先は `docs/design/dot-kernel-multi-accumulator.md`「Issue #1984 追記」節
-//! （SQL-33 ポインタ）。未設定・`0` では既定経路の出力・所要時間は不変。
-//!
-//! 採否判断は `docs/design/benchmark-judgement-policy.md` の交互 N≥5・
-//! per-run 生データ・min-of-N＋median 併記・固定 ±5% と参照区間実測の
-//! 2 種ノイズ帯に従う（本ベンチ 1 プロセスの実行＝1 run。N≥5 は呼び出し側が
-//! 複数回プロセスを起動して集計する）。共有 QEMU 環境（本開発環境）での実測は
-//! 同 doc §5 のとおり参考値・採否根拠にしない
-//! （`DEFAULT_PADDED_TAIL`〔`isa.rs`〕の反転はこのベンチが直接行わない）。
+//! 採否判断は `docs/design/benchmark-judgement-policy.md` に従う（交互 N≥5・per-run 生データ・
+//! min-of-N＋median 併記・固定 ±5% と参照区間実測の 2 種ノイズ帯。本ベンチ 1 プロセス = 1 run で、
+//! N≥5 は呼び出し側が複数回起動して集計する）。共有 QEMU 環境の実測は同 doc §5 のとおり
+//! 参考値で採否根拠にしない。
 
 #[allow(dead_code)]
 mod harness;
@@ -114,11 +83,10 @@ fn measure_stage(label: &str, working_set: WorkingSet, dim: usize) -> Result<(us
         WorkingSet::ArenaScale => 1,
     };
 
-    // 各行を個別にスカラー参照と突き合わせる（計測ループへ入る前の fail-closed
-    // 検証）。行ごとの誤差を総和してから比較すると複数行の正負誤差が相殺されて
-    // 個々の行の誤計算を見逃しうる（codex-review 指摘）ため、`dot_wrapper` の
-    // 各行結果を対応する `dot_scalar` 結果と 1 行ずつ照合し、最初の不一致で
-    // 即座に拒否する。
+    // 各行を個別にスカラー参照と突き合わせる（計測ループへ入る前の fail-closed 検証）。
+    // 行ごとの誤差を総和してから比較すると正負の誤差が相殺されて個々の行の誤計算を
+    // 見逃しうるため、`dot_wrapper` の各行結果を `dot_scalar` と 1 行ずつ照合し、
+    // 最初の不一致で即座に拒否する。
     for (row_idx, chunk) in corpus.chunks_exact(dim).enumerate() {
         let expected = isa::dot_scalar(chunk, &query);
         let actual = dot_wrapper(chunk, &query);
@@ -328,11 +296,9 @@ fn measure_block_ab_stage(working_set: WorkingSet, dim: usize) -> Result<(), Str
         )
     );
 
-    // 参照区間（1 行版 dot の反復走査。block4 A/B の対象外）を同一プロセス内で
-    // 追加計測する。A/B 側の 2 クロージャと同じ `repeat` 回のコーパス走査に
-    // 揃える（Cursor Bugbot 指摘。以前は `CACHE_RESIDENT_REPEAT` を反映せず
-    // cache_resident でもコーパスを 1 周しか走査しておらず、200 回反復する
-    // A/B 側とはタイマー粒度・ノイズの取り方が非対称だった）。
+    // 参照区間（1 行版 dot の反復走査。block4 A/B の対象外）を同一プロセス内で追加計測する。
+    // A/B 側の 2 クロージャと同じ `repeat` 回のコーパス走査に揃え、タイマー粒度・ノイズの
+    // 取り方を対称にする。
     //
     // ここで出力するのは (1) 本プロセス内の反復間ノイズ帯（`band`。情報提供の
     // 参考値に留める）と (2) 本プロセスの参照区間代表値（`ref_median_ms`）の
@@ -644,11 +610,9 @@ fn main() {
         std::process::exit(1);
     }
 
-    // 診断 A/B: SIMD 実効倍率の情報提供（合否に数えない。`simd_bench.rs::
-    // diagnostic_ab` と同型の位置付け）。診断のセットアップ失敗・計測失敗は
-    // 診断自体をスキップするのみで、後続の block4 A/B・tail A/B（いずれも
-    // opt-in）実行を妨げない（Cursor Bugbot 指摘。旧実装は診断の早期 `return`
-    // が main 全体を終了させ、opt-in 計測が指定時でも実行されなかった）。
+    // 診断 A/B: SIMD 実効倍率の情報提供（合否に数えない。`simd_bench.rs::diagnostic_ab` と
+    // 同型）。セットアップ・計測の失敗は診断だけをスキップし、後続の opt-in 計測
+    // （block4 A/B・tail A/B）を妨げない（早期 `return` で main を終えない）。
     if let Err(e) = run_diagnostic_ab() {
         eprintln!("dot_kernel_bench: diagnostic ab skipped: {e}");
     }
