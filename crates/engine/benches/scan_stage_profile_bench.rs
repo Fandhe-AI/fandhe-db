@@ -1,61 +1,23 @@
-//! `docs/design/crossdb-bench.md` で self が最劣後する 3 フェーズ（`agg_count`・
-//! `rls_isolation`・`vector_knn_where`）の段別内訳プロファイル（Issue #464。
-//! 親 Issue #456・ルート Issue #455）。
-//!
-//! production コード（`crates/engine/src/`）は無変更のテスト・ベンチ・docs 専任
-//! タスク。段の定義・測定設計・fail-closed 整合性検証は
-//! `benches/harness/scan_stage_profile.rs` 冒頭コメント・
+//! `docs/design/crossdb-bench.md` で self が最劣後する 3 フェーズ（`agg_count`・`rls_isolation`・
+//! `vector_knn_where`）の段別内訳プロファイル（Issue #464。親 Issue #456）。production は無変更。
+//! 段の定義・測定設計・fail-closed 整合性検証は `benches/harness/scan_stage_profile.rs` 冒頭と
 //! `docs/design/scan-stage-profile.md` を正本とする。
 //!
-//! # コーパス（crossdb モデルの再現）
-//!
-//! tenant-a `TENANT_A_ROWS`（既定 23,000）行 `Visibility::Public`・tenant-b
-//! `TENANT_B_ROWS`（既定 2,000）行 `Visibility::Private`（`BENCH_SCAN_PROFILE_SCALE`
-//! で両方とも倍率適用）。`PolicyContext::new(tenant)`（`Visibility::Public` のみ
-//! 許可）で `agg_count`（ctx=tenant-a）・`rls_isolation`（ctx=tenant-b）を測ると、
-//! いずれも可視集合はテナント横断の Public 行（tenant-a の全行）のみになり、
-//! 同一走査・同一 `COUNT(*)` を返す（`docs/design/crossdb-bench.md` の実測
-//! 3,547µs/3,552µs の近さと整合）。`lang` 列の割当（`harness::scan_stage_profile::
-//! lang_for_id`）は `BENCH_SCAN_PROFILE_SELECTIVITY=1/<N>`（既定 `1/5`・`ja` ≒ 20%）
-//! で選択率を変えられる（Issue #653。crossdb fixture の実選択率 33% で計測する
-//! 場合は `1/3` を指定する）。既定値は導入前の `LANGS[(id) % 5]` 輪番とビット同一。
-//!
-//! # SCALAR 事前フィルタ付き DISTANCE の索引経路内訳（Issue #653）
-//!
-//! `sql/exec.rs::execute_statement_with_cache` は `WHERE lang = '<value>'` を
-//! `ScalarIndex::resolve_candidates`（Issue #474）による候補削減へ結線する。
-//! 本ベンチは同一クエリを 2 アーム（[`ProfileArm::Index`]／[`ProfileArm::Plain`]。
-//! 後者は `AND vec_norm(embedding) > 0` を付け加え `classify_scalar_plan` を `PlainScan` へ意図的に
-//! 縮退させた、Issue #474 以前相当の形状）で e2e 計測し、`scalar_index_cache_stats()`
-//! の増分で索引経路の発火有無を非 vacuous に確認する（索引アームは
-//! `index_scans` が正に増分し `plain_scan_fallbacks` は不変、plain アームは
-//! `classify_scalar_plan` が `PlainScan` を返す形状のため索引を消費する分岐
-//! そのものへ入らず両カウンタとも不変のまま——`FallbackNoIndex`／
-//! `FallbackSelectivity`〔索引対応述語だが lookup/resolve に失敗〕とは異なる
-//! ことに注意）。さらに索引経路の内訳を I1〜I3（[`ProfileArm::Index`]
-//! のみ）として計測する:
-//!
-//! | 段 | 内容 |
-//! | --- | --- |
-//! | I1 `index_candidate_resolve` | 値→候補スロット辞書からの `\"ja\"` lookup ＋ 複製（`ScalarIndex::candidates_for` 相当の pub API 再実装） |
-//! | I2a `candidate_predicate` | I1 の候補のみへ `scan_scalar_columns` ＋ `lang = 'ja'` 判定（`build_from_cached_rls_rows_subset` の再適用契約に対応） |
-//! | I2b `candidate_mask_build` | I2a と同じ述語適用で「一致した元スロット番号」のマスク（`Vec<u32>`）だけを構築する（`filter_cached_rls_rows_subset` 相当。#654 適用後の index アームは複製を経由しないため embedding／id／tenant_id／visibility のいずれも複製しない） |
-//! | I3 `provider_search` | I2b のマスクを複製せず借用したままの `arena.vectors()` へ渡す `SearchProvider::search_subset`（距離計算＋Top-k。#654 相当） |
-//!
-//! SQL 表層固定コストは `e2e(index) − (I1 + I2b + I3)` の残差として算出する
-//! （逆転時は測定ノイズとして `n/a` 表示）。I2b・I3 は #654 適用後の index
-//! アームが実際に通る `filter_cached_rls_rows_subset` → `search_subset`
-//! （複製なし・借用のみ）の処理を再実装したものであり、#654 以前相当の
-//! 複製経路（`build_from_cached_rls_rows_subset`）は測定しない（codex-review
-//! P1 指摘・PR #663。旧版は e2e(index) が実際には経由しない複製コストを
-//! I2b/I3 へ混入させており、残差の算出契約と実装経路が不整合だった）。
-//! 詳細・実測結果は `docs/design/filtered-distance-stage-profile.md` を参照。
-//!
-//! # 出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線
-//! しない。`GITHUB_ACTIONS` 環境下では起動直後に fail-closed で拒否する。
-//! `make bench-scan-stage-profile`（Makefile）から実行する。
+//! - コーパス（crossdb モデルの再現）: tenant-a `TENANT_A_ROWS`（既定 23,000）行 Public・tenant-b
+//!   `TENANT_B_ROWS`（既定 2,000）行 Private（`BENCH_SCAN_PROFILE_SCALE` で倍率）。`PolicyContext::new`
+//!   は Public のみ許可するため、`agg_count`（ctx=tenant-a）と `rls_isolation`（ctx=tenant-b）は可視集合も
+//!   `COUNT(*)` も同一になる。`lang` 列の選択率は `BENCH_SCAN_PROFILE_SELECTIVITY=1/<N>`（既定 `1/5`。
+//!   crossdb fixture の実選択率 33% なら `1/3`）で変える（`harness::scan_stage_profile::lang_for_id`）。
+//! - SCALAR 事前フィルタ付き DISTANCE の索引経路（Issue #653）: `WHERE lang = '<value>'` は
+//!   `ScalarIndex::resolve_candidates` による候補削減へ結線される。同一クエリを 2 アーム
+//!   （[`ProfileArm::Index`]／[`ProfileArm::Plain`]。後者は `AND vec_norm(embedding) > 0` で `PlainScan`
+//!   へ意図的に縮退）で e2e 計測し、`scalar_index_cache_stats()` の増分で索引経路の発火を非 vacuous に
+//!   確認する（索引アームは `index_scans` が増分し `plain_scan_fallbacks` は不変、plain アームは両方不変）。
+//!   索引アームの内訳は I1 `index_candidate_resolve`（候補スロット辞書の lookup ＋ 複製）・I2a
+//!   `candidate_predicate`（候補のみへの述語適用）・I2b `candidate_mask_build`（一致スロットのマスクのみ構築。
+//!   複製しない）・I3 `provider_search`（マスクを借用した `search_subset`）。SQL 表層固定コストは
+//!   `e2e(index) − (I1 + I2b + I3)` の残差（逆転時は `n/a`）。詳細は `docs/design/filtered-distance-stage-profile.md`。
+//! - 出力: 情報提供専用で CI へ配線せず、`GITHUB_ACTIONS` 下は fail-closed で拒否する。`make bench-scan-stage-profile`。
 
 #[allow(dead_code)]
 mod harness;
@@ -141,11 +103,9 @@ struct RoundResultA {
     visible_rows: usize,
 }
 
-/// A1（生 `redb` per-entry 走査のみ）の計測対象本体。`#[inline(never)]` により
-/// 呼び出し元（`measure_a_series` のラウンドループ）へのインライン化を止め、
-/// ループ本体のコード配置がラウンドループ側の変更（例: 前後の A0c ブロック追加）
-/// に引きずられて動くことを防ぐ（Issue #635。配置アーティファクトを完全に
-/// 無くす保証はなく、Step 2 の摂動テストで効果を確認したうえで採用している）。
+/// A1（生 `redb` per-entry 走査のみ）の計測対象本体。`#[inline(never)]` により呼び出し元
+/// （`measure_a_series` のラウンドループ）へのインライン化を止め、ループ本体のコード配置が
+/// ラウンドループ側の変更に引きずられて動くことを防ぐ（配置アーティファクトを完全に無くす保証はない）。
 #[inline(never)]
 fn stage_a1_scan(db: &Database) -> (usize, u64) {
     let read_txn = db.begin_read().expect("begin read txn");
@@ -460,12 +420,8 @@ fn main() {
     println!(
         "scan_stage_profile_bench: rows={total_physical_rows} dim={DIM} rounds={rounds} scale={scale} selectivity=1/{selectivity_denominator} (tenant_a={tenant_a_rows} public, tenant_b={tenant_b_rows} private)"
     );
-    // Issue #677 追記行（既存の summarizer 正規表現は上記行のみを見るため
-    // 後方互換）。`BENCH_SCAN_PROFILE_ENGINE` 未設定（既定 `brute_force`）時は
-    // この行自体を出力しないことで、既定出力（本関数の println 列全体）を
-    // #677 導入前とビット同一のまま維持する（codex-review P2 指摘・PR #688:
-    // 無条件 println! だと `scan_default_brute.log` のように既定実行でも
-    // 新規行が増え、「既定出力はビット同一」という互換性説明と矛盾していた）。
+    // 追加行（既存の summarizer 正規表現は上記行のみを見るため後方互換）。`BENCH_SCAN_PROFILE_ENGINE`
+    // 未設定（既定 `brute_force`）時はこの行自体を出力せず、既定実行の出力へ新規行を増やさない。
     if scan_engine != harness::bench_engine::BenchEngine::BruteForce {
         println!(
             "scan_stage_profile_bench: engine={} full_scan_ratio={}",
@@ -569,14 +525,10 @@ fn main() {
         fail_closed("captured metadata count does not match arena row count");
     }
 
-    // 計測外で `lang = 'ja'` の期待一致件数を求める（W2 の整合性検証に使う）。
-    // `expected_match_ids` は W1/W2 で実際に測定するコード経路（`scan_scalar_columns`
-    // ＋`matches_lang_filter`）を一切通さず、シード時に確定している「id → lang」の
-    // 対応規則（`LANGS[(id as usize) % LANGS.len()]`。上記シードループ参照）から
-    // 直接導出する。`scan_scalar_columns`／`matches_lang_filter` 自体に退行が
-    // 混入した場合でも、同じロジックで期待値を作ってしまうと W2 の整合性検証が
-    // 常に一致してしまい検出できない（P2 指摘・codex-review）ため、検証対象の
-    // ロジックから独立した根拠が必要。
+    // 計測外で `lang = 'ja'` の期待一致件数を求める（W2 の整合性検証に使う）。`expected_match_ids` は
+    // W1/W2 が測定する経路（`scan_scalar_columns`＋`matches_lang_filter`）を通さず、シード時に確定している
+    // 「id → lang」の対応規則（`LANGS[(id as usize) % LANGS.len()]`）から直接導出する。同じロジックで
+    // 期待値を作ると退行が混入しても常に一致し、W2 の整合性検証で検出できないため。
     let filters = vec![build_lang_filter(&schema, "lang", TARGET_LANG)
         .expect("build_lang_filter must succeed for well-formed schema")];
     let expected_match_ids: Vec<u64> = captured_ids
@@ -768,7 +720,7 @@ fn main() {
         vector_literal(&query)
     );
     // plain アーム（Issue #653）: `AND vec_norm(embedding) > 0` により `classify_scalar_plan` を
-    // `PlainScan` へ縮退させ、Issue #474 以前相当の全可視行走査経路を測る。
+    // `PlainScan` へ縮退させ、索引を使わない全可視行走査経路を測る。
     let sql_where_plain = format!(
         "SELECT id FROM {TABLE} {} ORDER BY embedding <#> '{}' LIMIT {TOP_K}",
         where_clause_for_arm(ProfileArm::Plain, "lang", TARGET_LANG),
@@ -794,17 +746,11 @@ fn main() {
         Vec::with_capacity(config.measured_iterations() as usize);
     let mut w0_cold_last_ids: Option<Vec<u64>> = None;
     for _ in 0..config.measured_iterations() {
-        // 計測区間は `execute_sql` のみ（`Storage::open`／`EngineCore` 構築は
-        // 含まない）。`docs/design/scan-stage-profile.md`「W0-cold − W0-hot で
-        // `SqlArenaCache` の寄与を示す」という既存の解釈は、W0-hot（同一
-        // `EngineCore` を使い回す `execute_sql` のみの区間）との差分が
-        // `SqlArenaCache` のヒット/ミスにのみ帰属することを前提にしている。
-        // ここに `Storage::open`／`EngineCore` 構築コストを含めると DB 起動
-        // コストが混入し前提が崩れるため、この区間には含めない（PR #586
-        // codex-review・Cursor Bugbot 指摘。Issue #479 で新設した `A0c-cold`
-        // は `VisibleBitmapCache` のミス経路を測る別目的の測定点であり、
-        // `Storage::open` を含めて測る設計は `A0c-cold` 側だけの事情。
-        // W0-cold をそれに合わせて変更する必要はない）。
+        // 計測区間は `execute_sql` のみ（`Storage::open`／`EngineCore` 構築は含まない）。
+        // `docs/design/scan-stage-profile.md` の「W0-cold − W0-hot で `SqlArenaCache` の寄与を示す」
+        // 解釈は、差分が `SqlArenaCache` のヒット/ミスにのみ帰属することを前提にするため、DB 起動
+        // コストを混入させない（`A0c-cold` は `VisibleBitmapCache` のミス経路を測る別目的で、
+        // `Storage::open` を含めて測る設計）。
         let cold_storage = Storage::open(&path).expect("reopen storage for W0-cold measurement");
         let cold_core = EngineCore::from_storage(cold_storage, search_engine::default_engine());
         let start = Instant::now();
@@ -851,10 +797,9 @@ fn main() {
     // 相乗りしたスナップショット構築を含む）を、before（キャッシュ非搭載）と
     // after（本キャッシュ搭載）の交互実測で比較できるようにするための対照値
     // （before では常に全行走査、after では構築コストを含むミス経路）。
-    // `Storage::open`／`EngineCore` 構築コストを計測区間に含めるのは A0c
-    // 自身の設計判断であり、W0-cold（`execute_sql` のみを計測。上記コメント
-    // 参照）とは意図的に異なる区間を採る（PR #586 codex-review・Cursor
-    // Bugbot 指摘。`docs/design/visible-bitmap-cache-verification.md` 参照）。
+    // `Storage::open`／`EngineCore` 構築コストを計測区間に含めるのは A0c 自身の設計判断であり、
+    // W0-cold（`execute_sql` のみを計測。上記コメント参照）とは意図的に異なる区間を採る
+    // （`docs/design/visible-bitmap-cache-verification.md` 参照）。
     // W0c の生 DB ハンドルは既に drop 済みだが、W0-hot/A0a/A0b 用の
     // `core`（同一 DB を開いたまま保持する）はまだ開いていないため、ここで
     // `Storage::open` の二重オープン（`DatabaseAlreadyOpen`）を避けられる。
@@ -910,11 +855,9 @@ fn main() {
     let core = EngineCore::from_storage(storage, search_engine::default_engine());
 
     // --- 索引アーム／plain アーム／I 系列（Issue #653）: ラウンド輪番。--------------
-    // A/W 系列と同じプロトコル（ラウンドごとに独立した `run()` 呼び出しを行い、
-    // ラウンド横断で min-of-R／median-of-R・per-round 生データを得る）へ揃える
-    // （codex-review P1 指摘・PR #663。旧実装はここを一度だけ計測しており、
-    // per-round 生データ・min-of-R が得られず `benchmark-judgement-policy.md`
-    // §3 の交互 N≥5 ペア・生データ必須の規約に反していた）。
+    // A/W 系列と同じプロトコル（ラウンドごとに独立した `run()` 呼び出しで、ラウンド横断の
+    // min-of-R／median-of-R・per-round 生データを得る。`benchmark-judgement-policy.md` §3 の
+    // 交互 N≥5 ペア・生データ必須の規約）へ揃える。
     let lang_col_index = schema
         .columns
         .iter()
@@ -955,21 +898,17 @@ fn main() {
     let mut i2a_rounds: Vec<Duration> = Vec::with_capacity(rounds as usize);
     let mut i2b_rounds: Vec<Duration> = Vec::with_capacity(rounds as usize);
     let mut i3_rounds: Vec<Duration> = Vec::with_capacity(rounds as usize);
-    // 索引アーム・plain アームの `scalar_index_cache_stats()` 増分は非 vacuous
-    // 性の確認を毎ラウンド fail-closed に行った上で、最終出力にはラウンド 0 の
-    // 値を代表値として使う（カウンタはラウンドをまたいで単調増加するため、
-    // 後続ラウンドの delta も同じ符号・非ゼロ性を持つ。実測値そのものは
-    // ラウンドごとに変わりうるが、非 vacuous 性の結論には影響しない）。
+    // 索引アーム・plain アームの `scalar_index_cache_stats()` 増分は、非 vacuous 性を毎ラウンド
+    // fail-closed に確認した上で、最終出力にはラウンド 0 の値を代表値として使う（カウンタは単調増加で、
+    // 後続ラウンドの delta も同じ符号・非ゼロ性を持つ）。
     let mut index_scans_delta = 0u64;
     let mut index_plain_fallbacks_delta = 0u64;
     let mut index_builds_delta = 0u64;
     let mut index_arena_hits_delta = 0u64;
     let mut plain_scans_delta = 0u64;
     let mut plain_fallbacks_delta = 0u64;
-    // `index_mask_scans`（`sql/exec.rs` の `filter_cached_rls_rows_subset` →
-    // `search_subset` 経路。#654）の増分を非 vacuous に確認する（codex-review
-    // P1 指摘・PR #663。I2b/I3 が再実装するのはこの経路であり、e2e(index) が
-    // 実際にここを通っていることを本カウンタで裏取りする）。
+    // `index_mask_scans`（`sql/exec.rs` の `filter_cached_rls_rows_subset` → `search_subset` 経路。#654）の
+    // 増分を非 vacuous に確認する（I2b/I3 が再実装するのはこの経路で、e2e(index) が通っていることの裏取り）。
     let mut index_mask_scans_delta = 0u64;
 
     for round in 0..rounds {
@@ -995,10 +934,9 @@ fn main() {
                 w0_hot_result.rows.len()
             ));
         }
-        // cold 側と同じ「返却 id が lang='ja' の可視集合に含まれる」検証を hot 側にも
-        // 課す。cache ヒット経路（`SqlArenaCache`／`sql/hnsw_cache.rs` 等）はここでしか
-        // 通過せず、キャッシュヒット時にフィルタが未適用のまま別の行が返っても件数
-        // だけの確認では検出できない（P2 指摘）。
+        // cold 側と同じ「返却 id が lang='ja' の可視集合に含まれる」検証を hot 側にも課す。cache ヒット経路
+        // （`SqlArenaCache`／`sql/hnsw_cache.rs` 等）はここでしか通らず、フィルタ未適用のまま別の行が
+        // 返っても件数だけの確認では検出できない。
         let w0_hot_ids: Vec<u64> = w0_hot_result
             .rows
             .iter()
@@ -1041,12 +979,10 @@ fn main() {
                 "round {round}: index arm unexpectedly fell back to plain scan (plain_scan_fallbacks delta={round_index_plain_fallbacks_delta})"
             ));
         }
-        // `index_mask_scans` は「候補削減が発火し、かつ複製を経ずマスクだけを
-        // 構築した」（#654）ことの直接証跡。本ベンチの `Ranking::Distance`・
-        // 非 hybrid・HNSW opt-in 無し構成では、候補削減が発火した
-        // （`round_index_scans_delta > 0`）ラウンドは必ずこの分岐へ入るため、
-        // 増分 0 は I2b/I3 が再実装している実装経路（#654 相当）を e2e(index)
-        // が実際には通っていないことを意味する（codex-review P1 指摘・PR #663）。
+        // `index_mask_scans` は「候補削減が発火し、かつ複製を経ずマスクだけを構築した」ことの直接証跡。
+        // 本構成（`Ranking::Distance`・非 hybrid・HNSW opt-in 無し）では候補削減が発火した
+        // （`round_index_scans_delta > 0`）ラウンドは必ずこの分岐へ入るため、増分 0 は I2b/I3 が
+        // 再実装している経路を e2e(index) が通っていないことを意味する。
         if round_index_mask_scans_delta == 0 {
             fail_closed(format!(
                 "round {round}: index arm did not take the #654 mask path (index_mask_scans delta=0; I2b/I3 reimplement filter_cached_rls_rows_subset -> search_subset, but e2e(index) did not exercise it this round)"
@@ -1141,12 +1077,9 @@ fn main() {
         // 候補削減を pub API（`scan_scalar_columns`／`declarative_filter::matches_all`／
         // `ParallelSearchProvider::search`）で再実装し、I1〜I3 を計測する。
         let i1 = run(&config, || {
-            // `ScalarIndex::candidates_for` は lookup ＋ 複製ののち
-            // `sort_unstable` でスロット昇順契約を満たす（`sql/scalar_index.rs`
-            // 参照）。本ベンチの辞書は挿入順が既に昇順のため通常は no-op ソート
-            // だが、production と同じ型（`Vec<u32>`）・同じコードパス（lookup →
-            // 複製 → 整列）を踏むことを優先する（P2 指摘。旧実装は `Vec<usize>`
-            // かつ整列を欠いていた）。
+            // `ScalarIndex::candidates_for` は lookup ＋ 複製ののち `sort_unstable` でスロット昇順契約を
+            // 満たす（`sql/scalar_index.rs`）。本ベンチの辞書は挿入順が既に昇順で通常は no-op ソートだが、
+            // production と同じ型（`Vec<u32>`）・同じコードパス（lookup → 複製 → 整列）を踏むことを優先する。
             let mut v: Vec<u32> = lang_candidates
                 .get(TARGET_LANG)
                 .cloned()
@@ -1178,21 +1111,13 @@ fn main() {
         .expect("measurement must satisfy protocol minimums");
         i2a_rounds.push(i2a.summary.median);
 
-        // I2b: `VectorArena::filter_cached_rls_rows_subset`（`pub(crate)` のため
-        // ベンチから直接呼べない）相当の再実装（codex-review P1 指摘・PR #663）。
-        // 現行 HEAD は #654 適用済みで、index アームの温まった経路
-        // （`sql/exec.rs::execute_statement_with_cache` の `!is_hybrid &&
-        // !hnsw_subset_eligible` 分岐）は `VectorArena::build_from_cached_rls_rows_subset`
-        // による embedding／id／tenant_id／visibility の複製ではなく、
-        // `filter_cached_rls_rows_subset` によるキャッシュ済みスナップショットの
-        // `VectorArena` 借用のまま候補述語を再適用し「一致した元スロット番号」の
-        // マスク（`Vec<u32>`。狭義昇順）だけを構築する経路を通る（本ベンチの
-        // `Ranking::Distance`・非 hybrid・HNSW opt-in 無し構成では常にこの分岐。
-        // §モジュールドキュメント「SCALAR 事前フィルタ付き DISTANCE の索引経路
-        // 内訳」参照）。P1 修正前の実装は旧経路（#654 以前相当）の複製コストを
-        // 計測しており、e2e(index) が実際には経由しない処理量を I2b/I3 へ
-        // 混入させ、残差（SQL 表層固定コスト）の算出契約と実装経路が不整合
-        // だった。以降は複製を一切行わず、マスク（`Vec<u32>`）構築のみを測る。
+        // I2b: `VectorArena::filter_cached_rls_rows_subset`（`pub(crate)` のためベンチから直接呼べない）
+        // 相当の再実装。index アームの温まった経路（`sql/exec.rs::execute_statement_with_cache` の
+        // `!is_hybrid && !hnsw_subset_eligible` 分岐）は、`build_from_cached_rls_rows_subset` による
+        // embedding／id／tenant_id／visibility の複製ではなく、キャッシュ済みスナップショットを借用した
+        // まま候補述語を再適用し、「一致した元スロット番号」のマスク（`Vec<u32>`。狭義昇順）だけを構築する
+        // （本ベンチの `Ranking::Distance`・非 hybrid・HNSW opt-in 無し構成では常にこの分岐）。
+        // 複製を測ると e2e(index) が経由しない処理量が I2b/I3 へ混入するため、マスク構築のみを測る。
         let i2b = run(&config, || {
             let mut kept: Vec<u32> = Vec::new();
             for &idx in &i1_candidates {
@@ -1445,14 +1370,9 @@ fn main() {
         "e2e(rls_isolation/A0b, ctx=tenant-b): median={:.3}ms",
         a0b.summary.median.as_secs_f64() * 1e3
     );
-    // A0c-cold は `rounds`（A1〜A5・W1〜W4・R_dot が使う「ラウンド」概念）の
-    // 系列ではなく、`config.measured_iterations()`（本ベンチでは 20）個の
-    // 生サンプルを直接集計している（`MeasurementConfig::new` 呼び出し・上の
-    // `for _ in 0..config.measured_iterations()` ループ参照）。他系列の
-    // 「min-of-R」（R = ラウンド数。既定 `BENCH_SCAN_PROFILE_ROUNDS`）と表記を
-    // 揃えると集計対象が異なるにもかかわらず同じ略記になり誤解を招くため
-    // （PR #586 codex-review 指摘）、ここでは実際のサンプル数を明記した
-    // 「sample minimum (N=<count>)」表記を用いる。
+    // A0c-cold は `rounds` の系列ではなく、`config.measured_iterations()`（本ベンチでは 20）個の
+    // 生サンプルを直接集計している。他系列の「min-of-R」（R = ラウンド数）と同じ略記では集計対象の
+    // 違いが紛れるため、実際のサンプル数を明記した「sample minimum (N=<count>)」表記を用いる。
     println!(
         "e2e(agg_count/A0c-cold, ctx=tenant-a, includes Storage::open): median={:.3}ms (sample minimum, N={}: {:.3}ms)",
         a0c_summary.median.as_secs_f64() * 1e3,
@@ -1526,18 +1446,12 @@ fn main() {
         "e2e(vector_knn/W0-nowhere, cache fast path): median={:.3}ms",
         w0_nowhere.summary.median.as_secs_f64() * 1e3
     );
-    // 注意: `W0-nowhere` は可視行全体（tenant_a_rows 件）を候補集合として
-    // dense 探索するのに対し、`W0-hot` は `lang='ja'` 一致行（約 20%）のみを
-    // 候補集合とする。したがってこの raw diff には「SQL 表層内の WHERE 上乗せ」
-    // だけでなく、dense 探索（距離計算・Top-k 選出）の候補集合サイズが異なる
-    // ことによる処理量差も混入する（W3/W4 が示すとおり候補集合が小さいほど
-    // 距離計算・Top-k コストは減る側に働くため、この raw diff を「WHERE 上乗せ」
-    // として単純に W3（W1・W2 を含む累積値。W1+W2+W3 のような加算は W1 分の
-    // scalar_scan コストを二重計上するため行わない）との比較・残差の帰属に
-    // 使うことはできない。候補集合を揃えた比較は W 系列〔`W1`〜`W4`、いずれも一致行のみを対象〕・`R_dot`
-    // （全可視行対象の参照区間）側で行う。P2 指摘・詳細は
-    // `docs/design/scan-stage-profile.md`「W0-hot と W0-nowhere の候補集合差」
-    // 節を参照）。
+    // 注意: `W0-nowhere` は可視行全体（tenant_a_rows 件）を候補集合として dense 探索するのに対し、
+    // `W0-hot` は `lang='ja'` 一致行（約 20%）のみを候補集合とする。この raw diff には「SQL 表層内の
+    // WHERE 上乗せ」だけでなく候補集合サイズの違いによる処理量差も混入するため、W3（W1・W2 を含む
+    // 累積値。W1+W2+W3 の加算は W1 分を二重計上する）との比較や残差の帰属には使えない。候補集合を
+    // 揃えた比較は W 系列〔`W1`〜`W4`〕・`R_dot`（全可視行対象の参照区間）側で行う
+    // （詳細は `docs/design/scan-stage-profile.md`「W0-hot と W0-nowhere の候補集合差」節）。
     let where_overhead_diff = index_med.checked_sub(w0_nowhere.summary.median);
     match where_overhead_diff {
         Some(d) => println!(
@@ -1566,9 +1480,8 @@ fn main() {
             index_arena_hits_delta,
         )
     );
-    // `index_mask_scans` 増分（#654 の複製なしマスク経路。codex-review P1
-    // 指摘・PR #663）。I2b/I3 が再実装している実装経路を e2e(index) が
-    // 実際に消費していることの非 vacuous な裏取り。
+    // `index_mask_scans` 増分（#654 の複製なしマスク経路）。I2b/I3 が再実装している経路を
+    // e2e(index) が実際に消費していることの非 vacuous な裏取り。
     println!("index_mask_scans_delta={index_mask_scans_delta}");
     println!(
         "{}",
@@ -1591,19 +1504,11 @@ fn main() {
         plain_med.as_secs_f64() * 1e3,
         plain_min.as_secs_f64() * 1e3
     );
-    // 注意（P1 指摘・PR #663）: `plain` アームの `AND vec_norm(embedding) > 0` は
-    // `sql/expr_program.rs`（Issue #353）の定数畳み込み対象ではない——
-    // `embedding` は行ごとに異なる値を持つ列参照のため、`vec_norm` の評価は
-    // 「行に依存しないスカラー算術・比較部分式」という定数畳み込みの適用条件を
-    // 満たさず、`matches_all` 評価のたびに候補行数 × dim 相当の実ベクトル演算
-    // （L2 ノルム計算）が発生する（`docs/design/filtered-distance-stage-profile.md`
-    // の旧記述「定数畳み込み済みステップ 1 個/行」は誤りだった）。したがって
-    // 以下の `arm_ratio` は「`ScalarIndex` 候補削減の効果」と「plain アームのみに
-    // 追加された `vec_norm` 実計算コスト」の 2 効果を混同した値であり、
-    // `ScalarIndex` 単体の寄与を切り出した数値としては使えない（`plain` アーム
-    // 側に一方的な上乗せがあるぶん、この比率は索引効果を過大に見せる方向へ
-    // 偏る）。索引経路の内訳自体（I 系列）は plain アームを経由しないため
-    // この混同の影響を受けない。
+    // 注意: `plain` アームの `AND vec_norm(embedding) > 0` は `sql/expr_program.rs`（Issue #353）の
+    // 定数畳み込み対象ではない（`embedding` は行ごとに異なる列参照）。`matches_all` の評価のたびに
+    // 候補行数 × dim 相当の L2 ノルム計算が発生するため、以下の `arm_ratio` は「`ScalarIndex` 候補削減の効果」と
+    // 「plain アームのみの `vec_norm` 実計算コスト」を混同した値で、索引効果を過大に見せる方向に偏る。
+    // 索引経路の内訳（I 系列）は plain アームを経由しないため影響を受けない。
     match stage_diff_ns_per_row(index_med, plain_med, visible_rows, "index", "plain") {
         Ok(_) => {
             let ratio_pct = step_ratio_pct(index_med, plain_med).unwrap_or(0.0);
@@ -1652,11 +1557,9 @@ fn main() {
             ),
         }
     }
-    // SQL 表層固定コスト（残差）= e2e(index) − (I1 + I2b + I3)。I2b（マスク
-    // 構築。#654 相当）は I2a（述語判定のみ）と同じ候補集合を独立に再走査する
-    // ため I2a を含む累積値ではない（I2a はマスク非構築の対照値として別出しの
-    // まま維持し、加算対象には含めない。codex-review P1 指摘・PR #663で
-    // I2b/I3 を #654 適用後の実装経路〔複製なし〕へ揃えたことに伴う整理）。
+    // SQL 表層固定コスト（残差）= e2e(index) − (I1 + I2b + I3)。I2b（マスク構築）は I2a（述語判定のみ）と
+    // 同じ候補集合を独立に再走査するため I2a を含む累積値ではなく、I2a はマスク非構築の対照値として
+    // 別出しのまま加算対象に含めない。
     let index_path_sum = i1_med
         .checked_add(i2b_med)
         .and_then(|d| d.checked_add(i3_med));
@@ -1841,11 +1744,8 @@ fn main() {
             "hnsw",
         ) {
             Ok(_) => {
-                // stage_diff_ns_per_row(index_med, hnsw_med, ...) が Ok ⇒
-                // hnsw_med >= index_med（hnsw アームが同等以上に遅い）。
-                // ラベル「index->hnsw」と揃うよう from=index_med/to=hnsw_med で
-                // 比率を計算する（codex-review・Cursor Bugbot 指摘: 引数順が
-                // ラベルと逆で符号・表示が反転していた）。
+                // `stage_diff_ns_per_row(index_med, hnsw_med, ...)` が Ok ⇒ hnsw_med >= index_med。
+                // ラベル「index->hnsw」と揃うよう from=index_med/to=hnsw_med で比率を計算する。
                 let ratio_pct = step_ratio_pct(index_med, hnsw_med).unwrap_or(0.0);
                 println!(
                     "arm_ratio(index->hnsw,k={TOP_K}): ratio={ratio_pct:.2}% (brute_force ScalarIndex-mask arm〔Issue #654〕vs hnsw arm〔Issue #676〕on the same WHERE+DISTANCE query; hnsw arm is slower or equal this round)"

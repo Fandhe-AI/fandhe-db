@@ -1,94 +1,23 @@
-//! KNN 経路の段別内訳プロファイル（Issue #362。親 Issue #361「ベクトル検索・
-//! ストレージレイアウト最適化」Phase 5 の起点タスク）。
+//! KNN 経路の段別内訳プロファイル（Issue #362。親 Issue #361 Phase 5）。SQL 表層経由の KNN
+//! （`SELECT id FROM docs ORDER BY embedding <=> '<vec>' LIMIT 10`・25,000 行・dim128）のどの段が支配的かを
+//! 実測する。`sql_c1_bench.rs` が p95 を単一の数値で測るのに対し内訳を分離する（`docs/design/knn-stage-profile.md`）。
 //!
-//! SQL 表層経由の KNN（`SELECT id FROM docs ORDER BY embedding <=> '<vec>' LIMIT 10`。
-//! 25,000 行・dim128）のレイテンシについて、どの段が支配的かを段別に実測する。
-//! `sql_c1_bench.rs`（TASK-83）は SQL 表層全体の p95 を単一の数値として測るのに対し、
-//! 本ベンチは redb 走査・ヘッダデコード・f32 デコード・arena 構築・距離計算・Top-k
-//! 選出の内訳を分離する（`docs/design/knn-stage-profile.md` 参照）。
+//! 段: S0-cold（`execute_sql` 経由の SQL 表層 KNN e2e）／S0-hot（同一 `EngineCore` の繰り返し。キャッシュ
+//! ヒット時のオーバーヘッド）／S0'（`SELECT COUNT(*)`。`SqlArenaCache` の対象外）／S1（生 redb の per-entry
+//! 走査）／S2（S1＋ヘッダデコード）／S3（S2＋f32 デコード）／S4（`VectorArena::build_filtered`）／
+//! S5（距離計算＋Top-k。`ParallelSearchProvider`、対照に `CpuScalarProvider`）／S5'（距離計算のみ）。
 //!
-//! # 計測条件（受け入れ条件 2）
+//! S0 の cold/hot 分離: SQL 表層の `VectorArena` は `SqlArenaCache`（`sql/arena_cache.rs`）を経由し、
+//! 同一 `EngineCore` で繰り返すと初回以降ヒットして「毎クエリ候補行を再デコードする e2e コスト」を
+//! S0 が表さない。invalidate 相当の公開 API は無く DML はデータを変えるため、S0-cold は各サンプルの
+//! 計測区間の外で新規 `Storage::open` + `EngineCore::from_storage` を作って空キャッシュから測る
+//! （`protocol::run` 系は setup を計測区間の外に置けないため独自のループ）。
 //!
-//! - SQL 表層経路（S0/S0'）は `PrefilterCache`（`core.rs`。`EngineCore::search`
-//!   専用・Rust API 直呼び用）を経由しない。ただし `sql::exec::execute_statement`
-//!   の `VectorArena` はテーブル単位世代整合キャッシュ（`sql/arena_cache.rs::
-//!   SqlArenaCache`。Issue #363）を経由するため、「クエリ毎に候補行を redb から
-//!   再デコードする e2e コスト」は S0-cold（毎サンプル新規 `EngineCore` で
-//!   `SqlArenaCache` を空の状態から測る）でのみ表れる。S0-hot は同一
-//!   `EngineCore` を使い回し `SqlArenaCache` ヒット時のオーバーヘッドを測る
-//!   （下記「`SqlArenaCache` と S0 の cold/hot 分離」節参照）。
-//! - 既定 provider は `ParallelSearchProvider`（`search_engine::default_engine()`）。
-//!   対照として単線 `CpuScalarProvider` も測定する。
-//!
-//! # 段別分解の測定設計
-//!
-//! DB ファイルを一度構築したのち、フェーズごとに開き直して測定する
-//! （`crates/engine/tests/persistence.rs` と同じ「一度 drop してから生 `redb::Database`
-//! を再オープンする」手順）。
-//!
-//! | 段 | 内容 |
-//! | --- | --- |
-//! | S0-cold | `EngineCore::execute_sql` 経由の SQL 表層 KNN（e2e。サンプルごとに
-//! 新規 `Storage::open` + `EngineCore::from_storage` で `SqlArenaCache`〔Issue #363〕
-//! を空の状態から測る。下記「`SqlArenaCache` と S0 の cold/hot 分離」節参照） |
-//! | S0-hot | S0-cold と同じクエリを単一 `EngineCore` へ 40 回以上繰り返し、初回
-//! 以降は `SqlArenaCache` がヒットする状態（キャッシュヒット時のオーバーヘッド） |
-//! | S0' | `SELECT COUNT(*) FROM docs`（走査＋ヘッダ＋RLS の SQL 経由クロスチェック。
-//! 集計クエリのため `SqlArenaCache`〔`VectorArena` 専用〕の対象外） |
-//! | S1 | 生 `redb::Database` 再オープンでの per-entry 走査のみ |
-//! | S2 | S1 ＋ ヘッダデコード（`harness::knn_profile::decode_header_reimpl`） |
-//! | S3 | S2 ＋ f32 デコード（`harness::knn_profile::decode_row_reimpl`） |
-//! | S4 | `VectorArena::build_filtered`（pub API。クエリ毎再構築の実コスト） |
-//! | S5 | 距離計算＋Top-k（`ParallelSearchProvider`・`CpuScalarProvider`） |
-//! | S5' | 距離計算のみ（`isa::current().dot` を全行へ適用して総和。Top-k なし） |
-//!
-//! ## `SqlArenaCache` と S0 の cold/hot 分離
-//!
-//! Issue #363 で SQL 表層 `SELECT`（`USING PLAN` 展開経由を含む）の `VectorArena` が
-//! テーブル単位世代整合キャッシュ（`sql/arena_cache.rs::SqlArenaCache`）を経由する
-//! ようになったため、同一 `EngineCore` へ同一クエリを繰り返すだけでは初回以降
-//! ほぼ全呼び出しがキャッシュヒットになり、「クエリ毎に候補行を redb から
-//! 再デコードする e2e コスト」を S0 が表さなくなる（codex-review P1-1 指摘・
-//! PR #378）。`SqlArenaCache`／`EngineCore` に既存の invalidate/clear 相当の
-//! 公開 API は無く、世代を進めるダミー DML はコーパスのデータを変えてしまうため
-//! 使わない。代わりに S0-cold は、warmup・計測フェーズの各サンプルごとに計測
-//! 区間の外側（`Instant::now()` の前）で新規 `Storage::open` + `EngineCore::
-//! from_storage` を構築し、常に空の `SqlArenaCache` から `execute_sql` を計測する
-//! （`harness::protocol::run`/`run_bounded_retain` は setup を計測区間の外側に
-//! 置けない〔クロージャ 1 本に setup と計測を束ねる契約〕ため、本段のみ独自の
-//! warmup/計測ループを持ち `harness::stats::summarize` で統計手順を揃える）。
-//! S0-hot は従来どおり単一 `EngineCore` を使い回し、キャッシュヒット時の
-//! オーバーヘッドを別段として測る。
-//!
-//! 整合性検証（fail-closed）: S1〜S3 の走査行数が一致すること、S3 のデコード結果を
-//! `Storage::scan()`（pub API・完全デコード）の結果と突き合わせて一致すること
-//! （`tests/knn_profile_accept.rs` が同じ突き合わせを時間非依存の回帰として持つ。
-//! 本ベンチは実データ規模での 1 回限りのクロスチェックを行う）、S0-cold・S0-hot
-//! それぞれの結果行数が `TOP_K` に一致すること、S0' の `COUNT(*)` が計測外の
-//! 再実行で `TOTAL_ROWS` と一致することを実行時にアサートする。不一致ならベンチは
-//! エラー終了し測定値を出力しない。
-//!
-//! # `dot_lanes` の実アセンブリ確認（受け入れ条件 3）
-//!
-//! [`dot_wrapper`] は `engine::isa::current().dot(a, b)` を呼ぶだけの
-//! `#[inline(never)]` の薄いラッパーで、production コードは無変更のまま
-//! `cargo bench --bench knn_profile_bench -p fandhe-db-engine --no-run` でビルドしたバイナリを
-//! `objdump -d` で逆アセンブルする手動手順の入口にする（`docs/design/
-//! knn-stage-profile.md`「`dot_lanes` の実アセンブリ確認」節に手順・結果を記録する）。
-//!
-//! # CI・出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線しない
-//! （`bench-hybrid` と同方針）。`GITHUB_ACTIONS` 環境下では起動直後に fail-closed で
-//! 拒否する（[`harness::knn_profile::refuse_under_github_actions`]）。`make
-//! bench-knn-profile`（Makefile）から実行する。判定ロジック自体（時間非依存）は
-//! `harness::knn_profile` にあり `tests/knn_profile_accept.rs` で `make ci` 側から
-//! 回帰検証する。
-//!
-//! 既定 dim128（`harness::bench_engine::DEFAULT_BENCH_DIM`）。`BENCH_KNN_PROFILE_DIM`
-//! （正整数・上限 `harness::bench_engine::MAX_BENCH_DIM`。Issue #466）で上書きできる。
-//! dim=768／1536 が Issue #365 で採否の判別変数と判明したため、S0〜S5' すべての
-//! 段が同じベクトル次元数で測れるようにする。
+//! 整合性検証（fail-closed。不一致ならエラー終了し測定値を出力しない）: S1〜S3 の走査行数の一致、
+//! S3 のデコード結果と `Storage::scan()` の突き合わせ、S0-cold／S0-hot の結果行数 = `TOP_K`、
+//! S0' の `COUNT(*)` = `TOTAL_ROWS`。[`dot_wrapper`]（`#[inline(never)]`）は `dot_lanes` の実アセンブリ
+//! 確認（`objdump -d`）の入口。情報提供専用で CI へ配線せず `GITHUB_ACTIONS` 下は拒否する。
+//! `make bench-knn-profile` から実行し、dim は `BENCH_KNN_PROFILE_DIM` で上書きできる。
 
 #[allow(dead_code)]
 mod harness;
@@ -211,13 +140,10 @@ fn build_core_for(
     }
 }
 
-/// 段間差分（[`stage_diff_ns_per_row`]）の結果を出力する。S1〜S4・S5prime-S5_scalar
-/// はいずれも段ごとに独立した `run` 呼び出し（別トランザクション・別 warmup/
-/// サンプル列）による中央値どうしの比較であり、測定ノイズにより逆転しうる
-/// （`Err(KnnProfileError::NonMonotonicStages)`）。この逆転は行数不一致・レイアウト
-/// ドリフト等の整合性検証（`fail_closed` で維持）とは性質が異なるため、ベンチを
-/// 失敗させず「未確定（n/a）」として出力を継続する（codex-review P2-2 指摘・
-/// PR #378）。
+/// 段間差分（[`stage_diff_ns_per_row`]）の結果を出力する。S1〜S4・S5prime-S5_scalar は段ごとに
+/// 独立した `run`（別トランザクション・別 warmup/サンプル列）による中央値どうしの比較であり、
+/// 測定ノイズで逆転しうる（`Err(KnnProfileError::NonMonotonicStages)`）。整合性検証
+/// （`fail_closed`）とは性質が異なるため、ベンチを失敗させず「未確定（n/a）」として出力を継続する。
 fn print_stage_diff_or_unconfirmed(from: &str, to: &str, diff: Result<f64, KnnProfileError>) {
     match diff {
         Ok(value) => println!("{}", render_diff_line(from, to, value)),
@@ -460,10 +386,8 @@ fn main() {
             remaining -= batch_len;
         }
     }
-    // 投入件数の検証は `debug_assert!` ではなく明示チェックにする。ベンチは
-    // release ビルドで動かすため `debug_assert!` は既定でコンパイルから除去され、
-    // 検査が事実上無効化される（codex-review 指摘・PR #378）。投入済みベクトルを
-    // 別バッファへ複製して件数検証する必要はない（`next_id` の到達値で足りる）。
+    // 投入件数の検証は `debug_assert!` ではなく明示チェックにする（ベンチは release ビルドで動き、
+    // `debug_assert!` は除去される）。`next_id` の到達値で足りるため、ベクトルの複製は不要。
     if next_id as usize != TOTAL_ROWS {
         fail_closed(format!(
             "seeded row count mismatch: expected {TOTAL_ROWS}, got {next_id}"
@@ -479,16 +403,11 @@ fn main() {
     let query = rng.next_vector(dim);
 
     // --- S4/S5/S5': pub API（`&storage` 使用）。--------------------------------
-    // S4 は「arena 構築の実コスト」のみを対象とする。`harness::protocol::run` は
-    // 戻り値を `black_box` 通過後、計測区間の内側で drop する契約
-    // （`protocol.rs` モジュールコメント・Issue #302）のため、クロージャが
-    // `VectorArena`（ヒープ確保を伴う）をそのまま返すと解放コストが構築コストへ
-    // 混入する（codex-review 指摘・PR #378）。`run_bounded_retain`
-    // （`retain_capacity = 0`）を使い、`elapsed()` 取得後・計測区間の外側で
-    // 毎回即座に drop することで、同時に生存する `VectorArena` を常に 0 件に
-    // 保ちつつ解放コストも計測区間から除く（codex-review 指摘・PR #378 追記。
-    // `mem::replace` によるリングバッファ入れ替えは入れ替え自体が計測区間の内側で
-    // 発生していたため、解放コスト除外の要求を満たしていなかった）。
+    // S4 は「arena 構築の実コスト」のみを対象とする。`harness::protocol::run` は戻り値を
+    // 計測区間の内側で drop する契約のため、`VectorArena`（ヒープ確保を伴う）を返すと解放コストが
+    // 構築コストへ混入する。`run_bounded_retain`（`retain_capacity = 0`）で `elapsed()` 取得後・
+    // 計測区間の外側で毎回即座に drop し、解放コストを計測区間から除く
+    // （`mem::replace` による入れ替えは計測区間の内側で起きるため使わない）。
     let (s4, _retained) = run_bounded_retain(&config, 0, || {
         VectorArena::build_filtered(&storage, TABLE, |tenant, visibility| {
             policy_ctx.is_visible(tenant, visibility)
@@ -549,28 +468,17 @@ fn main() {
     })
     .expect("measurement must satisfy protocol minimums");
 
-    // 検索ループの追加コスト分離は S5_scalar − S5' を用いる（S5_parallel − S5' は
-    // 使わない）。`ParallelSearchProvider::search` はワーカースレッド生成・行範囲
-    // 分割・部分 Top-k・結果マージ・入力検証を含み、`s5_prime`（呼び出し元スレッド
-    // で `dot_wrapper` を逐次実行するのみ）との差分には並列化コストが混在して
-    // しまう（codex-review 指摘・PR #378）。`s5_scalar`（`CpuScalarProvider`）は
-    // `s5_prime` と同じ単線・逐次走査条件のため、並列化コストは混在しない。ただし
-    // `CpuScalarProvider::search` は Top-k 選出（`BinaryHeap` 部分ソート）のほかにも
-    // 次元検証・クエリの有限値検査・行ごとの範囲取得（境界チェック付き slice）・
-    // スコアの有限値検査・候補構築を行うため、この差分は「Top-k 選出のみ」の
-    // コストではなく「Top-k を含む検索ループ全体の追加コスト」である
-    // （codex-review 指摘・PR #378）。
+    // 検索ループの追加コスト分離は S5_scalar − S5' を用いる（S5_parallel − S5' は使わない）。
+    // `ParallelSearchProvider::search` はワーカー生成・行範囲分割・部分 Top-k・マージ・入力検証を
+    // 含み、`s5_prime`（呼び出し元スレッドで逐次実行）との差分に並列化コストが混在する。
+    // `s5_scalar`（`CpuScalarProvider`）は同じ単線・逐次走査条件のため混在しない。ただしこの差分は
+    // 「Top-k 選出のみ」ではなく、次元検証・有限値検査・境界チェック付き slice・候補構築を含む
+    // 「検索ループ全体の追加コスト」である。
     //
-    // `s5_prime` と `s5_scalar` は入れ子ではなく独立に計測した別経路であるため、
-    // 差分が理論上非負である保証はない（`s5_scalar` 側にのみ `#[inline(never)]`
-    // 呼び出しオーバーヘッドが乗らない等の要因で、僅差は測定ノイズにより逆転し
-    // 得る。cursor 指摘・PR #378）。よってこの差分のみ非致命扱いとし、負の
-    // 差分が出ても `fail_closed` でベンチ全体を中断せず、以降の S0/S1〜S4 の
-    // 計測を継続する（S1〜S4 等の入れ子な累積段の非単調性チェックは従来どおり
-    // fail-closed を維持する）。出力自体も他の段と同様、全計測・整合性検証が
-    // 完了してからまとめて行う（codex-review 指摘・PR #378。fail-closed 契約に
-    // 反して整合性検証前に測定値を出力しないため、ここでは結果を変数へ保持する
-    // のみで println! しない）。
+    // `s5_prime` と `s5_scalar` は独立に計測した別経路のため、差分が非負である保証はない
+    // （僅差は測定ノイズで逆転しうる）。よってこの差分のみ非致命扱いとし、負でも `fail_closed` で
+    // 中断せず S0/S1〜S4 の計測を継続する（入れ子な累積段 S1〜S4 の非単調性も同様に非致命）。
+    // 出力は fail-closed 契約のため全計測・整合性検証の後にまとめて行い、ここでは結果を変数へ保持するだけ。
     let s5prime_vs_scalar_diff = stage_diff_ns_per_row(
         s5_prime.summary.median,
         s5_scalar.summary.median,
@@ -583,11 +491,9 @@ fn main() {
     let sql = c1_statement(TABLE, COLUMN, &literal, TOP_K)
         .expect("well-formed C1 statement from validated identifiers");
 
-    // `storage`（S4/S5 で使い終えた元ハンドル）を明示的に drop し、redb のファイル
-    // ロックを解放する。redb は書き込み可能ハンドルを同時に複数開けない契約
-    // （`redb::DatabaseError::DatabaseAlreadyOpen`）のため、直後の S0-cold 測定が
-    // 毎回開く一時ハンドルと同時生存させられない（P1-1 是正・PR #378
-    // codex-review 指摘）。
+    // `storage`（S4/S5 で使い終えた元ハンドル）を明示的に drop し、redb のファイルロックを解放する。
+    // 書き込み可能ハンドルは同時に複数開けない契約（`redb::DatabaseError::DatabaseAlreadyOpen`）のため、
+    // 直後の S0-cold 測定が毎回開く一時ハンドルと同時生存させられない。
     drop(storage);
 
     // --- S0-cold: SqlArenaCache を毎回空の状態から測る e2e 計測。----------------
@@ -654,12 +560,9 @@ fn main() {
         ));
     }
 
-    // 非 vacuous 確認（Issue #413。`feature_bench.rs` と同じ原則）。hnsw／
-    // hnsw_f16 opt-in 時は S0-hot 測定後に索引が実際に構築・使用されたことを
-    // 固定し、満たさなければ `fail_closed` する（Issue #516 codex P1 指摘対応。
-    // hnsw_f16 でも `HnswIndexCache` は `hnsw` と同一の
-    // `sql::hnsw_cache::HnswIndexCacheStats` を返す設計のため、検証ロジック
-    // 自体は精度非依存で共有できる）。brute_force では統計を出力しない
+    // 非 vacuous 確認（Issue #413。`feature_bench.rs` と同じ原則）。hnsw／hnsw_f16 opt-in 時は
+    // S0-hot 測定後に索引が実際に構築・使用されたことを固定し、満たさなければ `fail_closed` する
+    // （検証ロジックは精度非依存で共有）。brute_force では統計を出力しない
     // （`hnsw_index_cache_stats()` は常に全欄 0）。
     if requires_hnsw_stats_check(knn_engine.token()) {
         let s = core.hnsw_index_cache_stats();
@@ -681,10 +584,9 @@ fn main() {
             .expect("execute_sql must succeed for COUNT(*) query")
     })
     .expect("measurement must satisfy protocol minimums");
-    // S0-hot の TOP_K 検証（上記）と同様、計測クロージャの戻り値は `black_box` へ
-    // 渡すだけで中身を検証しない。SQL 経路が誤った件数を返しても計測は成功して
-    // しまうため、計測外で COUNT(*) を再実行し値を TOTAL_ROWS と突き合わせる
-    // （codex-review 指摘・PR #378。fail-closed）。
+    // S0-hot の TOP_K 検証（上記）と同様、計測クロージャの戻り値は中身を検証しない。SQL 経路が
+    // 誤った件数を返しても計測は成功するため、計測外で COUNT(*) を再実行して TOTAL_ROWS と突き合わせる
+    // （fail-closed）。
     let count_result = core
         .execute_sql(&policy_ctx, &count_sql)
         .expect("execute_sql must succeed for COUNT(*) query");
@@ -713,18 +615,13 @@ fn main() {
     let db = Database::open(&path).expect("reopen raw database for S1-S3");
 
     // S1: per-entry 走査のみ（`black_box` は harness::protocol::run が内包する）。
-    // 段間差分（S2 - S1 等）を正しく「ヘッダデコード等の追加コストのみ」に
-    // 保つため、S1 のループ本体は S2/S3 と同じ「行数を数えるだけ」に揃える
-    // （バイト数集計等 S1 固有の処理を追加しない。S1 ⊆ S2 ⊆ S3 の入れ子を
-    // 崩すと差分が歪む。codex-review 指摘・PR #378）。
+    // S2 - S1 等の段間差分を追加コストのみに保つため、S1 のループ本体は S2/S3 と同じ
+    // 「行数を数えるだけ」に揃える（S1 ⊆ S2 ⊆ S3 の入れ子を崩すと差分が歪む）。
     //
     // S1〜S3 は全段で「同じ型（u64）の累積器へ、行あたり同じ回数（2 回）だけ
-    // `std::hint::black_box` 経由で `wrapping_add` する」という同形・同量の
-    // 観測処理を持つ（S1 は行データを読まないため加算対象は定数、S2 はヘッダ
-    // 由来値、S3 は f32 由来値のビット列。観測処理自体の演算コストを全段で
-    // 揃えることで、S2−S1／S3−S2 の差分にヘッダデコード・f32 デコード以外の
-    // コスト〔checksum 演算の非対称性〕が混入しないようにする。
-    // codex-review P2-1 指摘・PR #378）。
+    // `std::hint::black_box` 経由で `wrapping_add` する」同形・同量の観測処理を持つ
+    // （S1 は定数、S2 はヘッダ由来値、S3 は f32 由来値のビット列）。checksum 演算の
+    // 非対称性が S2−S1／S3−S2 の差分へ混入しないようにするため。
     let s1 = run(&config, || {
         let read_txn = db.begin_read().expect("begin read txn");
         let table = read_txn.open_table(ROW_TABLE).expect("open row table");
@@ -749,16 +646,11 @@ fn main() {
         table.iter().expect("iter row table").count()
     };
 
-    // S2: S1 ＋ ヘッダデコード。ヘッダデコード結果（`tenant_id`・`is_public`）は
-    // 単に破棄せず、行数と組み合わせた値依存の checksum へ混入して返す（`tenant_id`
-    // の長さ・`is_public` フラグはいずれもデコード結果に実際に依存する軽量な値の
-    // ため、release 最適化でヘッダデコード自体が未観測として除去されるのを防ぐ。
-    // codex-review P1-2 指摘・PR #378。S3 と同種の是正）。
-    //
-    // S1 と同形の観測処理（上記「S1〜S3 は全段で…」コメント参照）: 行あたり
-    // 常に 2 回、`black_box` 経由で `u64` 累積器へ加算する。分岐（`if is_public`）
-    // による加算回数の増減を避けるため、`is_public` は `bool as u64`（0/1）へ
-    // 変換してから無条件に加算する（codex-review P2-1 指摘・PR #378）。
+    // S2: S1 ＋ ヘッダデコード。デコード結果（`tenant_id` の長さ・`is_public`）は破棄せず
+    // 値依存の checksum へ混入して返す（最適化でヘッダデコードが未観測として除去されるのを防ぐ）。
+    // S1 と同形の観測処理（上記「S1〜S3 は全段で…」参照）として行あたり常に 2 回、`black_box` 経由で
+    // `u64` 累積器へ加算する。加算回数が分岐で増減しないよう `is_public` は `bool as u64` へ
+    // 変換してから無条件に加算する。
     let s2 = run(&config, || {
         let read_txn = db.begin_read().expect("begin read txn");
         let table = read_txn.open_table(ROW_TABLE).expect("open row table");
@@ -790,19 +682,12 @@ fn main() {
         stage_diff_ns_per_row(s1.summary.median, s2.summary.median, TOTAL_ROWS, "S1", "S2");
 
     // S3: S2 ＋ f32 デコード。スクラッチバッファはループ間で使い回す
-    // （`storage.rs::decode_row_embedding_and_metadata_into` と同じ設計を
-    // 再実装側でも踏襲する。モジュール冒頭コメント参照）。デコード結果
-    // （`scratch`）は行数のみのカウントへ捨てず、先頭・末尾要素を checksum へ
-    // 加算して返す。`_decoded`（`ReimplDecodedRow`）自体は embedding を保持しない
-    // 借用参照のみのため checksum の元にならず、`scratch`（f32 デコードの実出力）
-    // を直接使う必要がある（release 最適化で f32 デコード自体が未観測として
-    // 除去されるのを防ぐ。codex-review P1-2 指摘・PR #378）。
-    //
-    // S1/S2 と同形の観測処理（上記「S1〜S3 は全段で…」コメント参照）: 行あたり
-    // 常に 2 回、`black_box` 経由で `u64` 累積器へ加算する。S1/S2 と型を揃える
-    // ため、f32 由来値は `f32::to_bits`（ビット列の再解釈。丸め等の追加浮動小数点
-    // 演算を持ち込まない）で `u32` へ変換したうえで `u64` へ拡張する
-    // （codex-review P2-1 指摘・PR #378）。
+    // （`storage.rs::decode_row_embedding_and_metadata_into` と同じ設計）。デコード結果
+    // （`scratch`）は先頭・末尾要素を checksum へ加算して返す（`_decoded` は embedding を
+    // 保持しない借用参照のみで checksum の元にならない。f32 デコード自体が未観測として
+    // 最適化で除去されるのを防ぐ）。S1/S2 と同形の観測処理（上記「S1〜S3 は全段で…」参照）として
+    // 行あたり常に 2 回、`black_box` 経由で `u64` 累積器へ加算し、f32 由来値は `f32::to_bits`
+    // （追加の浮動小数点演算を持ち込まない）で `u32` へ変換してから `u64` へ拡張する。
     let mut scratch: Vec<f32> = Vec::with_capacity(dim);
     let s3 = run(&config, || {
         let read_txn = db.begin_read().expect("begin read txn");
@@ -842,9 +727,8 @@ fn main() {
             let _decoded = decode_row_reimpl(v.value(), &mut s3_scratch).expect("row decode");
             if cross_check_sample.is_none() {
                 let (_tenant, id) = k.value();
-                // クロスチェック用の 1 件のみ計測外で所有化する（`decoded` は
-                // embedding を持たないスクラッチ参照のみを返す設計に変更済み。
-                // モジュール冒頭コメント参照。codex-review 指摘 #1・PR #378）。
+                // クロスチェック用の 1 件のみ計測外で所有化する（`decoded` は embedding を持たない
+                // スクラッチ参照のみを返す設計。モジュール冒頭コメント参照）。
                 cross_check_sample = Some((id, s3_scratch.clone()));
             }
             s3_rows += 1;
@@ -855,20 +739,14 @@ fn main() {
     let diff_s3_s4 = stage_diff_ns_per_row(s3.summary.median, s4_median, TOTAL_ROWS, "S3", "S4");
 
     // --- 残差: S0-cold -（S4 + S5） -----------------------------------------------
-    // S0-hot はキャッシュヒット時のオーバーヘッドを測る別段のため、段別分解・残差の
-    // 基準には使わない（S0-cold が「クエリ毎に候補行を再デコードする e2e コスト」を
-    // 表す段。モジュール冒頭コメント「`SqlArenaCache` と S0 の cold/hot 分離」節
-    // 参照。P1-1 是正・PR #378 codex-review 指摘）。
+    // S0-hot はキャッシュヒット時のオーバーヘッドを測る別段のため、段別分解・残差の基準には使わない
+    // （S0-cold が「クエリ毎に候補行を再デコードする e2e コスト」を表す）。
     let s4_plus_s5 = s4_median.saturating_add(s5_parallel.summary.median);
     let residual = s0_cold_summary.median.saturating_sub(s4_plus_s5);
 
     // --- 整合性検証（fail-closed） ---------------------------------------------
-    // モジュール冒頭コメントの契約（「不一致ならベンチはエラー終了し測定値を
-    // 出力しない」）どおり、S1〜S4・S0-cold/S0-hot/S0' の全測定・全差分計算を終えた
-    // この時点で全チェックを完了させ、以降で初めて結果を出力する（codex-review 指摘・
-    // PR #378: 従来は各段の println! を測定直後に行っていたため、後段の
-    // 整合性チェック〔行数不一致・レイアウトドリフト〕で fail_closed する場合でも
-    // 失敗前に出力済みの測定値が有効な結果として残ってしまっていた）。
+    // モジュール冒頭の契約（不一致ならエラー終了し測定値を出力しない）のため、全測定・全差分計算を
+    // 終えたこの時点で全チェックを完了させ、以降で初めて結果を出力する。
     if let Err(e) =
         assert_scan_row_counts_match(&[("S1", s1_rows), ("S2", s2_rows), ("S3", s3_rows)])
     {
@@ -908,15 +786,9 @@ fn main() {
             );
         }
     }
-    // S1〜S4 の段間差分は、各段が入れ子（S1 ⊆ S2 ⊆ S3 ⊆ S4）の処理を行う設計では
-    // あるものの、実測は段ごとに独立した `run` 呼び出し（別トランザクション・別
-    // warmup/サンプル列）であり、中央値どうしの比較である以上は測定ノイズにより
-    // 逆転しうる（S5prime-S5_scalar と同じ理由。上記コメント参照。codex-review
-    // P2-2 指摘・PR #378: 独立計測である事実を見落として fail_closed していた
-    // ため、以前は測定ノイズだけでベンチ全体が失敗しえた）。よってこれらの差分は
-    // 整合性検証（行数不一致・レイアウトドリフト等。fail-closed を維持）とは
-    // 区別し、非致命扱いとする。逆転した場合は該当差分のみ「未確定」として出力し、
-    // 他の測定値はそのまま出力を継続する。
+    // S1〜S4 の段間差分は、段ごとに独立した `run`（別トランザクション・別 warmup/サンプル列）の
+    // 中央値どうしの比較のため、測定ノイズで逆転しうる（S5prime-S5_scalar と同じ）。
+    // 整合性検証（fail-closed）とは区別して非致命とし、逆転した差分のみ「未確定」と出力して継続する。
 
     // --- 出力: 全測定・全整合性検証を完了したここまでの間、測定値は一切
     // println! していない（fail-closed 契約。上記「整合性検証」節参照）。以降は
@@ -1355,11 +1227,8 @@ fn run_visible_ratio_sweep(
             "COUNT(*) value mismatch: expected {total_rows}, got {count_value}"
         ));
     }
-    // `builds_delta` 契約違反（Subset 形状が索引を再構築した）は、後続の
-    // S0_hot_* median/raw 出力より前に検査する（Cursor Bugbot 指摘。契約
-    // 違反時に測定値だけがログへ書かれ、失敗理由が読み取れなくなることを
-    // 防ぐ。`observed_arm_label` 分類・他カウンタの出力は builds_delta が
-    // 健全であることを前提にしてよいため、この検査だけを前倒しする）。
+    // `builds_delta` 契約違反（Subset 形状が索引を再構築した）は、後続の S0_hot_* median/raw 出力より
+    // 前に検査する（契約違反時に測定値だけがログへ書かれ、失敗理由が読み取れなくなるのを防ぐ）。
     if requires_hnsw_stats_check(knn_engine.token()) {
         let builds_delta = stats_after_subset
             .builds
@@ -1471,12 +1340,9 @@ fn run_visible_ratio_sweep(
         let acorn_expansions_delta = stats_after_subset
             .acorn_expansions
             .saturating_sub(stats_before_subset.acorn_expansions);
-        // `BENCH_KNN_PROFILE_ENGINE=hnsw|hnsw_f16` では 4 カウンタ全 0 は
-        // 「このクエリが Subset 系のいずれの経路も通らなかった」ことを意味し、
-        // brute_force エンジンの `n/a` とは区別すべき vacuous な計測である
-        // （Cursor Bugbot 指摘。ラベルだけ `n/a (brute_force engine)` と出力
-        // されるとスイープが誤って green のまま通過してしまう。Issue #516
-        // codex P1 指摘対応で hnsw_f16 にもこの検証を適用した）。
+        // `BENCH_KNN_PROFILE_ENGINE=hnsw|hnsw_f16` では 4 カウンタ全 0 は「Subset 系のいずれの経路も
+        // 通らなかった」vacuous な計測で、brute_force の `n/a` と区別する（ラベルだけ
+        // `n/a (brute_force engine)` と出ると、スイープが誤って green のまま通過する）。
         if subset_searches_delta == 0
             && plain_scans_delta == 0
             && mask_splits_graph_delta == 0
