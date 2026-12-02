@@ -1,24 +1,20 @@
 //! `EXPLAIN ANALYZE <SELECT>` の運搬型・実行文への写像・計画への実測値の併記
-//! （SQL-76 (2)(3) のポインタ。Issue #2054。設計記録は `docs/design/explain-search-engine-exposure.md`）。
+//! （SQL-76 (2)(3)。設計記録は `docs/design/explain-search-engine-exposure.md`）。
 //!
-//! 役割分担:
-//!
-//! - [`ExplainAnalyzeSelect`] は `core::ParsedSql::ExplainAnalyze` が保持する検証済みの値で、静的な計画の
-//!   対象（[`ExplainTarget`]）と `TIMING`／`SUMMARY` の解決結果を運ぶ。構築は `core::parse_tokens_in`
-//!   （オプション解決の後）だけが行う。
-//! - [`executable_statement`] は計画の対象から「同じ本文を `EXPLAIN` なしで検証したときの文」を再構成する。
+//! - [`ExplainAnalyzeSelect`] — `core::ParsedSql::ExplainAnalyze` が保持する検証済みの値。静的な計画の対象
+//!   （[`ExplainTarget`]）と `TIMING`／`SUMMARY` の解決結果を運ぶ。構築は `core::parse_tokens_in` だけが行う。
+//! - [`executable_statement`] — 計画の対象から「同じ本文を `EXPLAIN` なしで検証したときの文」を再構成する。
 //!   計画と実行の文がずれないことは単体テストと結合テストで固定する。
-//! - [`annotate`] は描画済みの静的な計画（`QUERY PLAN` 1 列）へ、実行結果の行数と経過時間を併記する。
-//!   呼び出し元は `core/explain_analyze_exec.rs`（計画の生成と文の実行を担う）。
+//! - [`annotate`] — 描画済みの静的な計画（`QUERY PLAN` 1 列）へ実行結果の行数と経過時間を併記する
+//!   （呼び出し元は `core/explain_analyze_exec.rs`）。
 //!
-//! DML（Issue #2055）: [`ExplainAnalyzeDml`] は書き込み文を実際に実行する。PostgreSQL と同じく自動では
-//! 巻き戻さない（autocommit では commit・台帳記録が残り、巻き戻すなら利用者が `BEGIN`／`ROLLBACK` で囲む）。
+//! DML: [`ExplainAnalyzeDml`] は書き込み文を実際に実行する。PostgreSQL と同じく自動では巻き戻さない
+//! （autocommit では commit・台帳記録が残る。巻き戻すなら利用者が `BEGIN`／`ROLLBACK` で囲む）。
 //! 根の段の `actual_rows` は文がクライアントへ返したはずの行数（`RETURNING` の可視行。無ければ 0）で、
 //! 変更行数（`rows_affected`）は出さない。
-//!
-//! テナント境界（SQL-76 (3)）: 併記する `actual_rows` は通常の SELECT の実行器が返した結果の行数
-//! （RLS を暗黙適用した後の可視行・LIMIT／OFFSET 適用後）に限る。走査した行数・フィルタで除いた行数・
-//! 推定値・他テナントを含む件数は出さない。経過時間は壁時計の値で、`TIMING OFF` で抑止できる。
+//! テナント境界: `actual_rows` は通常の SELECT の実行器が返した行数（RLS 適用後の可視行・LIMIT／OFFSET
+//! 適用後）に限る。走査行数・フィルタで除いた行数・推定値・他テナントを含む件数は出さない。
+//! 経過時間は壁時計の値で、`TIMING OFF` で抑止できる。
 //!
 //! 出力の語彙（安定契約）: 根の段の属性行の末尾に `actual_rows`／`actual_loops`／（`TIMING` が真なら）
 //! `actual_total_time_ms`、計画の最後に（`SUMMARY` が真なら）`planning_time_ms`／`execution_time_ms`。

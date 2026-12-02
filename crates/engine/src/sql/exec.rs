@@ -1,40 +1,23 @@
-//! SQL 表層の実行計画層（TASK-75・TASK-76、対象ビヘイビア: SQL-1, SQL-2, SQL-3, SQL-4,
-//! SQL-7。ポインタ: `docs/spec/05-tasks.md` TASK-75・TASK-76・
-//! `docs/spec/04-behavior/sql-surface.md`・`docs/spec/04-behavior/rls.md` RLS-5）。
+//! SQL 表層の実行計画層（SQL-1, SQL-2, SQL-3, SQL-4, SQL-7。ポインタ: `docs/spec/04-behavior/sql-surface.md`・
+//! `docs/spec/04-behavior/rls.md` RLS-5）。
 //!
-//! 責務境界: [`parser::bind`](crate::sql::parser::bind) が返す [`BoundStatement`] を、
-//! 既定順序 **RLS → SCALAR → DISTANCE**、または `HINT ORDER(...)` が指定した順序
-//! （[`crate::sql::plan::EvaluationOrder`]）で実行する。順序が実効を持つのは
-//! SCALAR と DISTANCE の相対位置のみ（[`crate::sql::plan::ExecutionPlan`] 参照）:
-//! SCALAR が先なら候補構築時に等価条件を事前適用し（従来どおり正確に `limit` 件）、
-//! DISTANCE が先なら DISTANCE 段の後で等価条件を事後適用する（`limit` 未満になり
-//! 得る。under-fetch の救済（オーバーサンプル等）は本モジュールの管轄外）。
+//! [`parser::bind`](crate::sql::parser::bind) が返す [`BoundStatement`] を既定順序 **RLS → SCALAR → DISTANCE**、
+//! または `HINT ORDER(...)` の順序（[`crate::sql::plan::EvaluationOrder`]）で実行する。順序が効くのは SCALAR と
+//! DISTANCE の相対位置のみ（[`crate::sql::plan::ExecutionPlan`] 参照）。SCALAR 先なら候補構築時に等価条件を
+//! 事前適用し（正確に `limit` 件）、DISTANCE 先なら DISTANCE 段の後で事後適用する（`limit` 未満になり得る）。
+//! RLS は `HINT ORDER` と `WHERE` 句の `visible()` 呼び出し（[`BoundStatement::rls_predicate_present`]）の有無に
+//! **関係なく**、候補構築時の暗黙事前フィルタ（`VectorArena::build_filtered_with_rows_in_txn` の `predicate`。
+//! SQL-3・RLS-7・RLS-8。述語は [`crate::rls::ImplicitRlsHook`] 経由）を必ず経由する。これが唯一の実効的な防御で、
+//! RLS 段を後段に置いても外れない（security.md P0）。[`crate::rls::RlsSafetyNet`]（RLS-5）も最終結果へ無条件に
+//! 適用するが、同じ `arena` 由来のラベルで再判定するため現状は不可視行を追加で落とさない（構築元が将来広がった
+//! 場合の defense-in-depth。独立した 2 つの検査ではない。詳細は `plan.rs`）。通過済みの `hits` は
+//! [`crate::rls::RlsVerifiedHits`]（witness 型）としてのみ投影段へ渡り、生の `Vec<(u64, f64)>` から投影へ
+//! 到達する経路は型として存在しない。
 //!
-//! RLS は **`HINT ORDER` の内容に関係なく**、唯一の実効的な防御である候補構築時の
-//! 暗黙事前フィルタ（`VectorArena::build_filtered_with_rows_in_txn` の `predicate`。
-//! `WHERE` 句の `visible()` 呼び出し（[`BoundStatement::rls_predicate_present`]）の
-//! 有無に**関係なく**無条件に適用する。SQL-3・RLS-7・RLS-8）を必ず経由する。この
-//! 事前フィルタの述語は RLS の暗黙適用フック（[`crate::rls::ImplicitRlsHook`]）
-//! 経由で取得する（TASK-137・RLS-6, RLS-7）。加えて
-//! [`crate::rls::RlsSafetyNet`]（TASK-136・RLS-5）を最終結果へ無条件に適用するが、
-//! この安全網は事前フィルタと同じ `arena`（既に `ctx.is_visible` を通過済みの候補
-//! 集合）由来のラベルで再判定するため、現状の実行経路では不可視行を追加で落とす
-//! ことはない。無効化できない構造にしてあるのは、候補集合の構築元が将来広がった
-//! 場合の defense-in-depth としてで、「独立した 2 つの検査が効いている」という
-//! 意味ではない（詳細は `plan.rs` のモジュールドキュメント参照）。`HINT ORDER` で
-//! RLS 段を後段に置いても、事前フィルタの適用そのものは外れない（security.md P0
-//! 「テナント分離の検査を外す/緩める/バイパス経路を作らない」）。安全網通過済みの
-//! `hits` は [`crate::rls::RlsVerifiedHits`]（witness 型）としてのみ投影段へ渡り、
-//! 生の `Vec<(u64, f64)>` から投影へ到達する経路は型として存在しない。
-//!
-//! リランク段（Issue #2142・SEARCH-15。`sql::rerank_stage`）は、`EngineCore::with_rerank` で
-//! 有効化された起動時設定のときだけ、`Ranking::Hybrid`（recall モード）の文について、
-//! 事後 SCALAR フィルタと PRECISION ゲートの後・`RlsSafetyNet::apply` の前で窓内の候補を
-//! 並べ替える。off では段自体を通らず、従来の段構成と結果は変わらない。
-//!
-//! `core.rs::EngineCore::execute_sql`（TASK-75 で追加する固有メソッド。`VectorCore`
-//! trait は不変）からのみ呼ばれる想定で、`Storage`・`SearchProvider`・`PolicyContext`
-//! を束ねる。
+//! リランク段（SEARCH-15。`sql::rerank_stage`）は `EngineCore::with_rerank` で有効化されたときだけ、
+//! `Ranking::Hybrid`（recall モード）で事後 SCALAR フィルタと PRECISION ゲートの後・`RlsSafetyNet::apply` の前に
+//! 窓内の候補を並べ替える。off では段自体を通らず結果は変わらない。
+//! `core.rs::EngineCore::execute_sql` からのみ呼ばれる想定で、`Storage`・`SearchProvider`・`PolicyContext` を束ねる。
 
 use std::collections::{HashMap, HashSet};
 
@@ -64,22 +47,15 @@ use crate::sql::udf_call;
 use crate::storage::rowid::hit_id_for_response;
 use crate::storage::StorageError;
 
-/// `candidate_columns`（RLS/SCALAR 段を通過した可視行のうち、投影で実際に使う
-/// スカラー列だけを保持するキャッシュ）が累計で保持してよいバイト数の上限
-/// （Issue #56 レビュー指摘対応・codex P1: 1 フィールド最大 4 MiB（`row_codec::MAX_TEXT_FIELD_LEN`）
-/// × 候補最大 `arena::MAX_ARENA_ROWS`（100 万行）の組み合わせでは、投影に不要な列まで
-/// 複製・保持すると巨大確保に至り得る。`on_visible_row` は投影で使う列のみを保持し、
-/// かつ保持前にこの累計上限をアロケーション前に検証する。上限判定の主体は
-/// テキスト実体（`Value::Text` の複製バイト数）であり、これが本対応の中心。
-/// 加えて、行ごとに必ず確保される `Vec<Value>` 自体の構造体サイズ
-/// （`schema.columns.len() * size_of::<Value>()`）も加算する。列数が少ない
-/// スキーマでは `MAX_ARENA_ROWS`（100 万行）分でも本上限には遠く及ばないため、
-/// この構造体分の加算は「投影列を一切持たない `SELECT id ...` かつ列数が多い
-/// スキーマ」の残余リスクを塞ぐ副次的な安全網であり、主たる歯止めではない。
-/// `arena::MAX_ARENA_TOTAL_BYTES`
-/// と同一の 1 GiB を採用する（256 MiB 等より小さい値にすると、候補行数が多いが
-/// 1 行あたりは小さいテーブルへの `LIMIT` 付き正当なクエリを不必要に拒否しうるため、
-/// 密ベクタ側の総量上限と同じ桁数に揃えて過度に厳しくしない）。
+/// `candidate_columns`（RLS/SCALAR 段を通過した可視行のうち、投影で実際に使うスカラー列だけを保持する
+/// キャッシュ）が累計で保持してよいバイト数の上限。1 フィールド最大 4 MiB（`row_codec::MAX_TEXT_FIELD_LEN`）
+/// × 候補最大 `arena::MAX_ARENA_ROWS`（100 万行）では、投影に不要な列まで複製・保持すると巨大確保に至り得る。
+/// `on_visible_row` は投影で使う列のみを保持し、保持前（アロケーション前）にこの累計上限を検証する。上限判定の
+/// 主体はテキスト実体（`Value::Text` の複製バイト数）。加えて行ごとに必ず確保される `Vec<Value>` 自体の
+/// 構造体サイズ（`schema.columns.len() * size_of::<Value>()`）も加算する。これは「投影列を一切持たない
+/// `SELECT id ...` かつ列数が多いスキーマ」の残余リスクを塞ぐ副次的な安全網で、主たる歯止めではない。
+/// `arena::MAX_ARENA_TOTAL_BYTES` と同一の 1 GiB を採用する（より小さい値にすると、候補行数が多いが 1 行あたりは
+/// 小さいテーブルへの `LIMIT` 付き正当なクエリを不必要に拒否しうるため、密ベクタ側の総量上限と同じ桁に揃える）。
 const MAX_CANDIDATE_SCALAR_BYTES: usize = crate::arena::MAX_ARENA_TOTAL_BYTES;
 
 /// `current` に `add` を加えた累計が `cap` を超えないことを検証してから返す
@@ -101,8 +77,8 @@ fn try_accumulate_budget(current: usize, add: usize, cap: usize) -> Result<usize
 /// DISTANCE 段の取得件数 `k_eff` は `MAX_SEARCH_K` へクランプされ、可視集合全体を
 /// 対象にした「WHERE を満たす候補の完全な順位列」を構築できなくなる（`MAX_SEARCH_K`
 /// 件目より後ろに僅差の Top-2 相当が存在しても取得できず、`precision::apply_gate`
-/// が「Top-2 不在＝マージン成立」と誤判定する fail-open 経路になる。codex-review
-/// 指摘・PRRT_kwDOUAKASM6cPLHE）。呼び出し元は `true` の場合、DISTANCE 検索自体を
+/// が「Top-2 不在＝マージン成立」と誤判定する fail-open 経路になる）。
+/// 呼び出し元は `true` の場合、DISTANCE 検索自体を
 /// 実行せず空集合（fail-closed の通常応答）へ倒す。
 fn precision_completeness_unbounded(
     is_precision: bool,
@@ -113,9 +89,8 @@ fn precision_completeness_unbounded(
 }
 
 /// `on_visible_row`（RLS/SCALAR 段の行フック）専用の、借用 `&str` から `String` への
-/// 選択的複製ヘルパー（Issue #56 レビュー指摘対応・codex P1: `decode_scalar_columns`
-/// の全列無条件確保を廃し、`row_codec::scan_scalar_columns` の borrow 結果から実際に
-/// 必要な列だけを複製する設計へ切り替えた本対応の中心）。累計バイト量
+/// 選択的複製ヘルパー（`row_codec::scan_scalar_columns` の borrow 結果から実際に必要な列だけを複製し、
+/// 全列の無条件確保はしない）。累計バイト量
 /// （`budget`）を `cap` 超過なら**確保前**に `ArenaError::CapacityExceeded` として拒否し
 /// （行単位の上限は `on_visible_row` 側で行構造体分を別途計上する）、確保自体も
 /// `String::try_reserve_exact` を使うことで、論理サイズが上限内でもホスト側メモリが
@@ -146,8 +121,8 @@ fn try_alloc_array_for_budget(
     cap: usize,
 ) -> Result<Value, ArenaError> {
     // 要素本文（`payload_bytes`。TEXT 要素の実体を含む）に加え、`Vec<String>`
-    // の構造体分（`String` 1 個あたり）も計上する（Issue #888 レビュー指摘:
-    // 要素数のみでは可変長 TEXT 要素の実バイト量を捉えられない）。
+    // の構造体分（`String` 1 個あたり）も計上する（要素数のみでは可変長 TEXT 要素の実バイト量を
+    // 捉えられない）。
     let approx_bytes = array_ref
         .payload_bytes()
         .saturating_add((array_ref.count() as usize).saturating_mul(std::mem::size_of::<String>()));
@@ -533,7 +508,7 @@ impl TruncateOutcome {
 /// `rows_affected` は一致した自テナント所有かつ可視の行の件数をそのまま表す（同じく
 /// 他テナント行・不可視行は候補にすら含まれない）。呼び出し元
 /// `core.rs::EngineCore::dml_limits.max_affected_rows`（`Option<NonZeroUsize>`。
-/// Issue #997 オーナー判断の改訂〔2026-09-27〕で既定 `None`＝上限なしへ変更）が
+/// 既定 `None`＝上限なし）が
 /// `Some(limit)` の場合は `0..=limit.get()`、`None` の場合は
 /// `crate::tenant::MAX_SCANNED_ROWS`（総走査行数上限）が資源上限として働く。
 ///
@@ -671,30 +646,22 @@ fn expr_eval_error_to_arena(e: SqlSurfaceError) -> ArenaError {
     }
 }
 
-/// `candidate_columns[slot]`（`on_visible_row` が `needed_column_indices` に
-/// 含まれる列だけ実値を保持し、それ以外は `Value::Null` で埋めた `Vec<Value>`）
-/// から、DISTANCE 段の後（`sql::exec::execute_statement_with_cache` の
-/// SCALAR 事後フィルタ）で `row_codec::ScalarRef` へ再構成する（TASK-208・
-/// Issue #912/#913、codex-review 指摘対応）。
+/// `candidate_columns[slot]`（`on_visible_row` が `needed_column_indices` に含まれる列だけ実値を保持し、
+/// それ以外は `Value::Null` で埋めた `Vec<Value>`）から、DISTANCE 段の後（`execute_statement_with_cache` の
+/// SCALAR 事後フィルタ）で `row_codec::ScalarRef` を再構成する。
 ///
-/// **前提（呼び出し元が保証する不変条件）**: `values` の各要素は
-/// `needed_column_indices` に含まれる列のみが `on_visible_row` の生の
-/// `scan_scalar_columns` 結果をそのまま複製した値で、それ以外は
-/// `Value::Null`（投影・フィルタのいずれにも不要な列。実 NULL とは限らない）
-/// である。本関数は `needed_column_indices` に含まれない列へは呼ばれない
-/// 契約（呼び出し元が `bound.or_filters`／`bound.expr_filter_programs` が
-/// 参照する列だけを対象にする）ため、`Value::Null` は常に「実 NULL」と解釈して
-/// 安全（`is_null` 判定・SCALAR 事後フィルタの唯一の消費者である宣言的フィルタ
-/// ・式述語の双方がこの契約を前提にする）。
-///
-/// `Value::Integer`／`BigInt` は主要な `codex-review` 指摘の対象（`IS NULL` の
-/// fail-open）で、実値をそのまま `Some(ScalarRef::Integer/BigInt)` へ写す
-/// （`None` へ丸めない）。`Value::Array` は正準ペイロード（`array_payload_scratch`
-/// が行ごとに組み立てたスクラッチ）への借用から本物の `ArrayRef` を再構成する
-/// （Issue #1193: 配列等価述語〔`FilterOp::ArrayEquals`／`InArray`〕が内容を読むため、
-/// 空プレースホルダで「非 NULL」だけを表す従来方式は fail-open になる）。
-/// `Value::Vector` は `scan_scalar_columns` が常に `None` を返す列（実体は
-/// `arena` 経由）のため到達しない契約だが、防御的に `None` へ倒す。
+/// - 前提（呼び出し元が保証）: `values` のうち `needed_column_indices` に含まれる列だけが `on_visible_row` の
+///   生の `scan_scalar_columns` 結果の複製で、それ以外は `Value::Null`（投影・フィルタに不要な列。実 NULL とは
+///   限らない）。本関数は `needed_column_indices` に含まれない列へは呼ばれない契約（`bound.or_filters`／
+///   `bound.expr_filter_programs` が参照する列だけを対象にする）ため、`Value::Null` は常に「実 NULL」と
+///   解釈して安全（SCALAR 事後フィルタの消費者である宣言的フィルタ・式述語の双方がこの契約を前提にする）。
+/// - `Value::Integer`／`BigInt`: 実値をそのまま `Some(ScalarRef::Integer/BigInt)` へ写す（`None` へ丸めると
+///   `IS NULL` が非 NULL 値に一致する fail-open になる）。
+/// - `Value::Array`: 正準ペイロード（`array_payload_scratch` が行ごとに組み立てたスクラッチ）への借用から
+///   本物の `ArrayRef` を再構成する（配列等価述語〔`FilterOp::ArrayEquals`／`InArray`〕が内容を読むため、空
+///   プレースホルダで「非 NULL」だけを表すと fail-open になる）。
+/// - `Value::Vector`: `scan_scalar_columns` が常に `None` を返す列（実体は `arena` 経由）で到達しない契約だが、
+///   防御的に `None` へ倒す。
 fn candidate_value_to_scalar_ref<'a>(
     value: &'a Value,
     array_payload: Option<&'a [u8]>,
@@ -969,29 +936,23 @@ fn rescore_cosine(
     Ok(scored.into_iter().map(|h| (h.id, h.distance)).collect())
 }
 
-/// HYBRID の密側を `<=>`（コサイン距離）で順位付けするための [`SearchProvider`] アダプタ
-/// （Issue #1991・SQL-33。`hybrid::hybrid_search`／`rrf_fuse` は「スコア降順」の `CandidateHit` を
-/// 前提にするため、距離昇順の結果をその形へ写す）。
+/// HYBRID の密側を `<=>`（コサイン距離）で順位付けするための [`SearchProvider`] アダプタ（SQL-33）。
+/// `hybrid::hybrid_search`／`rrf_fuse` は「スコア降順」の `CandidateHit` を前提にするため、距離昇順の結果を
+/// その形へ写す。`sql::exec` の `Ranking::Hybrid` 分岐だけが使う crate 内部の型で、行の可視性は呼び出し元が
+/// 絞り込み済みの入力に従う。
 ///
-/// `search` は内側 provider の `search_cosine` を呼び、NaN 距離（ゼロノルム行。末尾にしか来ない）を
-/// 除いたうえで `score = (1 - distance) as f32` に写し、`cmp_score_desc_then_tie` で再整列する
-/// （f32 への丸めで同点が増えても `rrf_fuse` の順序検証を通すため）。NaN を除くのは `rrf_fuse` が
-/// 非有限スコアを拒否し、ゼロノルム行が 1 件あるだけで hybrid 全体が失敗するのを避けるため
-/// （RRF は順位ベースで、末尾の NaN 行を除いた影響は小さい）。`sql::exec` の `Ranking::Hybrid`
-/// 分岐だけが使う crate 内部の型で、行の可視性は呼び出し元が絞り込み済みの入力に従う。
-///
-/// Issue #2043・TABLE-26: `dense_slots` が `Some` のとき（arena が NULL の VECTOR 行を含む）、密側は
-/// NULL 行を除いた候補スロットだけを走査する（疎側の `input.ids` は全スロットのまま呼び出し元が
-/// 持つため、NULL 行は疎側の候補に残る）。`input` が当該 arena のバッファ（`ids` が恒等スロット列で
-/// `vectors.len() == ids.len() * dim`）でなければ、黙って全体を走査せず `KernelError` で拒否する。
-///
-/// Issue #3217: `row_norms_sq` はスナップショット常駐のノルム²（`snapshot_norms_for_full_scan` が
-/// 位置対応を確認した場合のみ `Some`）。`dense_slots: None` の全走査でだけ使い、長さが `ids` と
-/// 不一致なら kernel 側が C1 へ縮退する。
-///
-/// ノルム² の計算は構築時ではなく `search` の全走査経路（`dense_slots: None`）に入った時点まで
-/// 遅延する（`norms`。HNSW 選択時・`dense_slots` の部分集合経路では adapter が使われない／ノルムを
-/// 使わないため、O(n·dim) の走査コストを払わない）。
+/// - `search`: 内側 provider の `search_cosine` を呼び、NaN 距離（ゼロノルム行。末尾にしか来ない）を除いて
+///   `score = (1 - distance) as f32` に写し、`cmp_score_desc_then_tie` で再整列する（f32 への丸めで同点が
+///   増えても `rrf_fuse` の順序検証を通すため）。NaN を除くのは、`rrf_fuse` が非有限スコアを拒否し、ゼロノルム行が
+///   1 件あるだけで hybrid 全体が失敗するのを避けるため（RRF は順位ベースで、末尾の NaN 行を除く影響は小さい）。
+/// - `dense_slots`（TABLE-26）: `Some`（arena が NULL の VECTOR 行を含む）なら、密側は NULL 行を除いた候補
+///   スロットだけを走査する（疎側の `input.ids` は全スロットのまま呼び出し元が持つ）。`input` が当該 arena の
+///   バッファ（`ids` が恒等スロット列で `vectors.len() == ids.len() * dim`）でなければ、黙って全体を走査せず
+///   `KernelError` で拒否する。
+/// - `row_norms_sq`: スナップショット常駐のノルム²（`snapshot_norms_for_full_scan` が位置対応を確認した場合のみ
+///   `Some`）。`dense_slots: None` の全走査でだけ使い、長さが `ids` と不一致なら kernel 側が C1 へ縮退する。
+///   ノルム²の計算は構築時ではなく `search` の全走査経路に入った時点まで遅延する（HNSW 選択時・部分集合経路では
+///   adapter が使われない／ノルムを使わないため O(n·dim) の走査コストを払わない）。
 struct CosineDenseAdapter<'a> {
     inner: &'a dyn SearchProvider,
     dense_slots: Option<&'a [u32]>,
@@ -1109,7 +1070,7 @@ fn map_kernel_error(_e: KernelError) -> SqlSurfaceError {
 
 /// 投影段（`VECTOR` 列を返す `SELECT *`・明示投影）で、候補選択と同一スナップショット
 /// の `embedding`（`arena` が保持するバッファのスライス）を応答行用に複製する
-/// （Issue #56 レビュー指摘対応・codex P1: `catalog::validate_schema` は 1 テーブルに
+/// （`catalog::validate_schema` は 1 テーブルに
 /// つき `VECTOR` 列を高々 1 本しか許さず、`hits.len()` は候補集合（`arena`。既に
 /// `arena::MAX_ARENA_TOTAL_BYTES` で総量検査済み）の部分集合であるため、この複製の
 /// 論理上限は arena 自体の容量検査で既に閉じている。残る懸念は `Vec::to_vec`
@@ -1197,9 +1158,7 @@ pub(crate) fn expand_int8vec(values: &[i8]) -> Result<Vec<f32>, SqlSurfaceError>
 /// 側は [`MAX_CANDIDATE_SCALAR_BYTES`] で累計バイト量を検証済みだが、`String::clone`
 /// （内部で `String::with_capacity` 相当を使い、確保失敗時に abort する）を素朴に
 /// 使うと、その論理上限内であってもホスト側のメモリが実際に不足した場合に
-/// プロセスを OOM abort させ得る（Issue #56 レビュー指摘対応・codex P1:
-/// `decode_scalar_columns`／`candidate_columns` の複製に関する指摘と同根の問題が
-/// 応答構築側にも残っていたための追加対応。[`try_clone_embedding`] と同方針で
+/// プロセスを OOM abort させ得る（[`try_clone_embedding`] と同方針で
 /// `try_reserve_exact` を使い、失敗を abort ではなく `Err`（fail-closed に
 /// `PayloadTooLarge`）へ変換する）。
 fn try_clone_text(text: &str) -> Result<String, SqlSurfaceError> {
@@ -1295,66 +1254,27 @@ fn ensure_distance_kind_executable(bound: &BoundStatement) -> Result<(), SqlSurf
     }
 }
 
-/// [`BoundStatement`] を実行する（TASK-75 の公開 API）。`read_txn`・`schema` は
-/// 呼び出し元（`core.rs::EngineCore::execute_sql`）が単一の read トランザクション上で
-/// `catalog::get_table_schema_in_txn` により取得し、`sql::parser::bind` へ渡したのと
-/// 同一のものを渡す契約とする（Issue #56 レビュー指摘対応・codex P1: スキーマ取得
-/// （`bind` 用）と候補走査（[`VectorArena::build_filtered_with_rows_in_txn`]）が別
-/// read トランザクションに分かれていると、その間に並行 DDL（`alter_table_add_column`
-/// 等）がコミットされた場合、`bind` が束縛した旧スキーマで新スナップショットの行を
-/// 走査することになり、新設列の欠落や `row_codec` デコード失敗（スキーマ世代不一致）
-/// が生じ得た。同一 `read_txn` を型で強制することで、スキーマ取得・bind・候補走査を
-/// 単一スナップショットへ閉じ込める）。
+/// [`BoundStatement`] を実行する。`read_txn`・`schema` は呼び出し元（`core.rs::EngineCore::execute_sql`）が
+/// 単一の read トランザクション上で取得し、`sql::parser::bind` へ渡したのと同一のものを渡す契約とする。
+/// 取得・bind・候補走査（[`VectorArena::build_filtered_with_rows_in_txn`]）が別トランザクションだと、並行 DDL で
+/// 旧スキーマのまま新スナップショットの行を走査し、列の欠落やデコード失敗が生じ得るため単一スナップショットに閉じ込める。
 ///
-/// `sparse_cache`（Issue #357・[`crate::sql::sparse_cache::SparseIndexCache`]）は
-/// hybrid ランキング（[`Ranking::Hybrid`]）かつ `bound.metadata_filters`・
-/// `bound.expr_filters` がともに空のクエリに限り経由する（詳細は
-/// `sql/sparse_cache.rs` モジュールドキュメントの「適用条件」参照）。それ以外の
-/// クエリ（DISTANCE 専用・フィルタ付き hybrid）は本関数内で一切参照しない。
-/// `None` を渡した場合はキャッシュを一切経由せず、常に新規構築する（下記
-/// [`execute_statement`] 参照）。
+/// - `sparse_cache`（[`crate::sql::sparse_cache::SparseIndexCache`]）: hybrid（[`Ranking::Hybrid`]）でフィルタ
+///   （`bound.metadata_filters`・`bound.expr_filters`）がともに空のときだけ経由する。`None` なら常に新規構築する。
+/// - `arena_cache`（[`crate::sql::arena_cache::SqlArenaCache`]）: `Some` なら RLS 段アリーナ・行 metadata を
+///   同一テーブル世代内で再利用し、`None` なら毎回 redb を走査する。内部の `storage` は `read_txn` と同一テーブルを
+///   対象とする契約を呼び出し元が保証する。SCALAR 段（`on_visible_row`）は常に毎回実行し、キャッシュするのは
+///   RLS 段通過後の埋め込み・metadata のみ。
+/// - `hnsw_cache`（[`crate::sql::hnsw_cache::HnswIndexCache`]）: 適用条件は `sql/hnsw_cache.rs`。`None` なら全件探索。
+/// - `text_query_limits`（SEARCH-12）は `HYBRID` の検索語の項数・前方一致展開数の上限、`text_analysis`
+///   （SEARCH-16）は疎索引の構築に固定するテキスト処理設定（`SparseCacheAccess` には載せない）。
 ///
-/// `arena_cache`（Issue #363・[`crate::sql::arena_cache::SqlArenaCache`]）が
-/// `Some` の場合、候補構築（`VectorArena` の RLS 段アリーナ・行 metadata）を同一
-/// テーブル世代内で再利用する。`None`（[`execute_statement`] からの呼び出し・
-/// テスト等）の場合は従来どおり毎回 redb を走査する。`arena_cache` 内の `storage`
-/// 参照は「クエリ実行に使う `read_txn` と同一テーブルを対象とする」契約を呼び出し
-/// 元が保証する（`SqlArenaCache::lookup` は `read_txn` 自身からテーブル世代を読む
-/// ため、呼び出し元が異なるテーブルの `read_txn` を渡す誤りを構造的に防げない点は
-/// `bound.table` との一致を前提にする既存の契約と同じ）。ヒット時・ミス時いずれも、
-/// SCALAR 段（`on_visible_row`。`WHERE`・hybrid 疎コーパス蓄積・投影用スカラー列
-/// 保持）はクエリごとに毎回このまま実行する（キャッシュするのは RLS 段まで通過した
-/// 行の埋め込み・metadata のみ。モジュールドキュメント「RLS → SCALAR →
-/// DISTANCE」の責務境界は変えない）。
-///
-/// crate 内部専用（`pub(crate)`）。[`crate::sql::sparse_cache::SparseCacheAccess`]・
-/// [`crate::sql::arena_cache::ArenaCacheAccess`] が属するモジュールはいずれも
-/// `pub(crate)` であり、両型は crate 外から構築不能（AGENTS.md「公開 API・エラー
-/// 契約の互換性（P1）」）。公開 API としては下記の [`execute_statement`]（従来
-/// シグネチャを維持し両方に `None` を渡す薄いラッパー）のみを経由させ、この拡張版は
-/// `core.rs::EngineCore::execute_validated_in_session` の `Statement::Select`
-/// アーム（`USING PLAN` 展開経由を含む）からの crate 内呼び出し専用とする。
-///
-/// `hnsw_cache`（Issue #408・[`crate::sql::hnsw_cache::HnswIndexCache`]）は
-/// `Ranking::Distance` かつ `bound.metadata_filters`・`bound.expr_filters` がともに
-/// 空のクエリに限り経由する（詳細は `sql/hnsw_cache.rs` モジュールドキュメントの
-/// 「適用条件」参照）。それ以外のクエリ（hybrid・フィルタ付き DISTANCE）は本関数内で
-/// 一切参照しない。`None` を渡した場合はキャッシュを一切経由せず、常に全件
-/// brute-force で探索する（下記 [`execute_statement`] 参照）。
-///
-/// `text_query_limits`（Issue #2116・SEARCH-12 のポインタ）は `HYBRID` の検索語をクエリ構文として
-/// 評価するときの項数・前方一致展開数の上限。`EngineCore::run_select_plan` が `--` 起動設定の値を渡す。
-///
-/// `text_analysis`（Issue #2130・SEARCH-16 のポインタ）は疎索引の構築に固定するテキスト処理
-/// 設定（ストップワード・同義語）。`SparseCacheAccess` には載せない: 書き込みトランザクション由来の
-/// 読み取りでは疎キャッシュが `None` に落ちるが、設定はその経路でも効かせる必要があるため。
-///
-/// `sparse_cache`・`arena_cache`・`hnsw_cache` の 3 引数を追加した結果
+/// `pub(crate)` 専用: `SparseCacheAccess`・`ArenaCacheAccess` は crate 外から構築不能で、公開 API は両方に `None` を渡す
+/// 薄いラッパー [`execute_statement`] のみ（AGENTS.md「公開 API・エラー契約の互換性（P1）」）。この拡張版は
+/// `core.rs::EngineCore::execute_validated_in_session` の `Statement::Select` アーム（`USING PLAN` 展開経由を含む）
+/// からの呼び出し専用。キャッシュ 3 引数の追加で
 /// `clippy::too_many_arguments` の閾値（7）を超える。3 キャッシュアクセス束は意味の
-/// 異なる独立したオプションパラメータであり、1 つの構造体へまとめると「呼ばれない
-/// 方にも常に `None` を明示する」契約が読み取りにくくなるため、`pub(crate)` 専用の
-/// 内部関数としてここで許容する（公開 API である [`execute_statement`] は従来どおり
-/// 6 引数のまま）。
+/// 異なる独立したオプションで、まとめると「呼ばれない方にも `None` を明示する」契約が読みにくくなるため許容する。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_statement_with_cache(
     read_txn: &impl crate::storage::read_source::ReadSource,
@@ -1499,54 +1419,24 @@ pub(crate) fn execute_statement_with_cache_observed(
     // なる（security.md「不安全な設計」対応）。
     let filters_empty = !row_filters_present;
     let sparse_cache_eligible = sparse_cache.is_some() && is_hybrid && filters_empty;
-    // Issue #408: `HnswIndexCache` の適用条件は `Ranking::Distance`（hybrid でない）
-    // かつフィルタなし。`sparse_cache_eligible` の hybrid 版と対称の条件（`sql/
-    // hnsw_cache.rs` モジュールドキュメント「適用条件」参照）。`hnsw_cache` が
-    // `None`（`execute_statement` 経由・フィルタ付き DISTANCE）の場合は経由しない。
-    // Issue #408 追記（Bugbot High 指摘）: `precision` モードは対象外とする。
-    // `precision::apply_gate`（本ファイル下部）は DISTANCE 段が返す近似 Top-2 の
-    // マージンで確信度ゲートを評価するため、ANN（HNSW）の近似近傍を渡すと真の
-    // 最近傍を取りこぼしてマージンを過大評価し、SEARCH-9 が要求する「確信度不足
-    // 時は空集合の fail-closed 応答」を満たせない可能性がある
-    // （TASK-162・SEARCH-9）。`precision` では従来どおり厳密 brute-force 経路
-    // （`hnsw_full_visible_eligible`／`hnsw_subset_eligible` いずれも `false`
-    // の分岐）でゲートを評価する。
-    //
-    // Issue #409: 上記フィルタなし DISTANCE（`FullVisible` 形状）に加え、
-    // SCALAR 事前フィルタ付き DISTANCE（`Subset` 形状。`!filters_empty &&
-    // plan.scalar_prefilter`）も候補マスク付き ANN 経路へ載せる
-    // （`sql::hnsw_cache::search_subset_or_fallback`）。DISTANCE 先行・SCALAR
-    // 事後フィルタ（`!plan.scalar_prefilter`）の場合はフィルタの有無に関わらず
-    // アリーナが可視全集合のままであり（`on_visible_row` が等価条件を判定せず
-    // 素通しする。上のコメント「DISTANCE 先行時」参照）、`FullVisible` の不変
-    // 条件（索引済みベースの `IndexedBase::build` 入力と一致するアリーナ）を
-    // そのまま満たすため `filters_empty` を要求しない。逆に `!filters_empty &&
-    // plan.scalar_prefilter` はアリーナが WHERE 適用後の**真部分集合**になり、
-    // `FullVisible` の索引済みベースをそのまま探索対象にはできないため
-    // `Subset` 形状（per-query 写像・キャッシュ非登録）へ回す
-    // （`sql::hnsw_cache` モジュールドキュメント「適用条件」・
-    // `docs/design/hnsw-rls-cardinality-switch.md` 参照）。
-    // Issue #411: 判定本体は `sql::hnsw_cache::classify_ann_plan` に集約した
-    // （`EXPLAIN` の `ann_plan:` 行が同じ関数を呼ぶ単一情報源。上記コメント
-    // 「Issue #408」「Issue #409」の適用条件そのものは不変）。ここでは
-    // `AnnShapeInput` を組み立てて分類し、`is_hybrid` で 4 boolean へ振り分ける
-    // だけに簡素化する。
-    // Issue #1065: `hnsw_enabled` は起動時 opt-in（`hnsw_cache.is_some()`）に
-    // 加え、テーブル単位の適格性ゲート（`catalog::hnsw_targeted_in_txn`。
-    // `HnswScope::All` は全テーブル・`Declared` は `USING hnsw` 宣言テーブルのみ）
-    // も満たす必要がある。ゲートは他テーブルの宣言に影響されず、索引カタログを
-    // 読み取れない場合は fail-closed に `false`（厳密 brute-force）へ倒す。ここで無効化すれば DISTANCE/hybrid
-    // の 4 boolean すべて・`HnswIndexCache` 照会（適格性判定より後段）にも
-    // 波及し、ゲート対象外では `HnswIndexCache` へ一切照会・構築されない
-    // （stale 使用の経路が無い）。カタログ全件検証の結果は `hnsw_cache`
-    // （`Some` の場合のみ `HnswCacheAccess::index_gate_cache` 経由）を通じて
-    // `EngineCore::index_catalog_gate_cache` を共有し、クエリのたびに再走査
-    // しない（codex-review P2 対応・PR #1124）。`hnsw_cache` が `None`（起動時
-    // opt-in なし）の場合はカタログに一切触れない。
-    // Issue #1979: ゲートは索引の距離種別（opclass）と問い合わせの距離種別も照合する 3 状態
-    // （`catalog::hnsw_gate_in_txn`）。`Targeted` だけが HNSW を有効にし、`MetricMismatch` は
-    // 下の `ann_plan_for_direction` で `PlainScanOpclassMismatch` へ上書きして厳密全走査に倒す
-    // （HNSW の 4 boolean は `ann_plan` から導くので、自動で brute-force へ落ちる）。
+    // `HnswIndexCache` は `Ranking::Distance`（hybrid でない）で適用する（`sql/hnsw_cache.rs`「適用条件」参照）。
+    // `hnsw_cache` が `None`（`execute_statement` 経由）なら経由せず、カタログにも触れない。
+    // `precision` モードは対象外: `precision::apply_gate` は DISTANCE 段の近似 Top-2 のマージンで確信度を評価する
+    // ため、ANN の近似近傍では真の最近傍を取りこぼしてマージンを過大評価し、SEARCH-9 が要求する「確信度不足時は
+    // 空集合の fail-closed 応答」を満たせない可能性がある。`precision` は厳密 brute-force 経路で評価する。
+    // 形状: フィルタなし DISTANCE は `FullVisible`。SCALAR 事前フィルタ付き（`!filters_empty && plan.scalar_prefilter`）は
+    // アリーナが WHERE 適用後の**真部分集合**になるため `Subset`（per-query 写像・キャッシュ非登録。
+    // `sql::hnsw_cache::search_subset_or_fallback`）へ回す。DISTANCE 先行・SCALAR 事後フィルタ
+    // （`!plan.scalar_prefilter`）はアリーナが可視全集合のままなので `filters_empty` を要求せず `FullVisible`
+    // （`docs/design/hnsw-rls-cardinality-switch.md` 参照）。
+    // 判定本体は `sql::hnsw_cache::classify_ann_plan`（`EXPLAIN` の `ann_plan:` 行も呼ぶ単一情報源）で、ここでは
+    // `AnnShapeInput` を組み立てて `is_hybrid` で 4 boolean へ振り分ける。
+    // `hnsw_enabled` は起動時 opt-in（`hnsw_cache.is_some()`）に加え、テーブル単位の適格性ゲート
+    // （`catalog::hnsw_targeted_in_txn`。`All` は全テーブル・`Declared` は `USING hnsw` 宣言テーブルのみ）を満たす必要が
+    // ある。索引カタログを読めない場合は fail-closed に `false`（厳密 brute-force）へ倒し、対象外では
+    // `HnswIndexCache` へ照会・構築しない。検証結果は `index_gate_cache` 経由で共有しクエリごとに再走査しない。
+    // ゲートは距離種別（opclass）も照合する 3 状態（`catalog::hnsw_gate_in_txn`）で、`Targeted` だけが HNSW を有効にする。
+    // `MetricMismatch` は下の `ann_plan_for_direction` で `PlainScanOpclassMismatch` へ上書きし厳密全走査に倒す。
     let hnsw_gate = match hnsw_cache.as_ref() {
         Some(access) => match read_txn.snapshot() {
             Some(snapshot) => crate::catalog::hnsw_gate_in_txn(
@@ -1589,7 +1479,6 @@ pub(crate) fn execute_statement_with_cache_observed(
             crate::sql::hnsw_cache::ann_shape_with_row_policy(
                 crate::sql::hnsw_cache::AnnShapeInput {
                     hnsw_enabled,
-                    // Issue #411 追記（codex-review P1 指摘・PR #437）:
                     // `sql::exec` の 4 boolean は `AnnPlan::UnknownCustomProvider` と
                     // `AnnPlan::PlainScanEngine` のどちらであっても等しく `false`
                     // （いずれも `HnswFullVisible`／`HnswSubset` ではない）ため、この
@@ -1659,51 +1548,34 @@ pub(crate) fn execute_statement_with_cache_observed(
     // 構築の途中で無制限に近いメモリを確保してから拒否することになる）。
     let mut sparse_bytes: usize = 0;
 
-    // RLS → SCALAR 段（`on_visible_row`）で候補選択に使ったのと同一の read
-    // トランザクション由来のデコード済みスカラー列を、投影段でそのまま再利用する
-    // ために保持する（Issue #56 レビュー指摘対応・codex P1 / Bugbot Medium:
-    // 以前は投影段で `storage.get_row_from_table` により id ごとに**別スナップショット**
-    // を再取得しており、可視性のみ再検証してスカラー WHERE 条件は再検証していなかった
-    // ため、候補選択後に行が更新されるとスカラー条件不一致の値や候補選択時と異なる
-    // embedding を旧 score と組み合わせて返し得た。ここで候補構築時の行データを
-    // 保持して投影に流用することで、SQL 実行全体を単一スナップショット
-    // （`VectorArena::build_filtered_with_rows` が開く read トランザクション）に
-    // 閉じ込め、再取得によるスナップショット不一致の窓をなくす）。
+    // RLS → SCALAR 段（`on_visible_row`）で候補選択に使ったのと同一の read トランザクション由来のデコード済み
+    // スカラー列を、投影段でそのまま再利用するために保持する。投影段で id ごとに**別スナップショット**を再取得すると、
+    // 候補選択後に行が更新された場合にスカラー条件不一致の値や選択時と異なる embedding を旧 score と組み合わせて
+    // 返し得る。候補構築時の行データを流用して SQL 実行全体を単一スナップショット
+    // （`VectorArena::build_filtered_with_rows` が開く read トランザクション）に閉じ込める。
     //
-    // 対応づけのキーは行 `id` ではなく**アリーナのスロット番号**
-    // （`VectorArena::build_filtered_with_rows_in_txn` が `on_visible_row` の第 1 引数で
-    // 渡す値。`arena.ids()` 等の添字と一致する）。行 `id` の一意性スコープはテナント内に
-    // 閉じている（対象ビヘイビア: TABLE-12）ため、1 つの可視集合に同じ `id` の行が
-    // 複数含まれうる（自テナント行と他テナントの `Public` 行）。`id` をキーにすると
-    // embedding（アリーナ由来）とスカラー列（本表由来）が別テナントの行から混ざる
-    // （Bugbot High 指摘）。スロット番号は `(tenant_id, id)` の行と 1 対 1 に対応するため、
-    // 混線が構造的に起こらない。`Vec` の添字がスロット番号そのものであることは
-    // `on_visible_row` が `true` を返した行だけが順番に push される契約で担保する。
+    // 対応づけのキーは行 `id` ではなく**アリーナのスロット番号**（`build_filtered_with_rows_in_txn` が
+    // `on_visible_row` の第 1 引数で渡す値。`arena.ids()` 等の添字と一致する）。行 `id` の一意性スコープは
+    // テナント内（TABLE-12）なので、1 つの可視集合に同じ `id` の行が複数含まれうる（自テナント行と他テナントの
+    // `Public` 行）。`id` をキーにすると embedding とスカラー列が別テナントの行から混ざる。スロット番号は
+    // `(tenant_id, id)` の行と 1 対 1 なので混線が構造的に起こらない。`Vec` の添字がスロット番号そのものである
+    // ことは、`on_visible_row` が `true` を返した行だけが順番に push される契約で担保する。
     let mut candidate_columns: Vec<Vec<Value>> = Vec::new();
 
-    // DISTANCE 先行（`!plan.scalar_prefilter`）の SCALAR 事後フィルタが読む
-    // 判定結果（SQL-24・TASK-208 是正）。`candidate_columns`（`Value`）を
-    // DISTANCE 段の後で `row_codec::ScalarRef` へ逆変換すると、`Value::Integer`／
-    // `BigInt`／`Array`（IN/BETWEEN 等 TEXT 前提の他フィルタでは未対応のため
-    // 従来 `None` へ倒していた）が実 NULL（`Value::Null` の逆変換結果も `None`）と
-    // 区別できなくなる。`IsNull`/`IsNotNull`（本 Issue で追加。VECTOR 以外の
-    // 全列型を許容する）はこの `None` を「NULL」と解釈するため、非 NULL の
-    // INTEGER/BIGINT/ARRAY 列が `IS NULL` に誤って一致する fail-open が生じる
-    // （codex-review 実機再現）。ここでは逆変換を経由せず、`on_visible_row` が
-    // 生の `row_codec::ScalarRef`（`scan_scalar_columns` 由来。実 NULL と
-    // 型不一致を区別できる）を直接見ている時点で判定結果だけを記録し、DISTANCE
-    // 段の後でその真偽値を引くだけにする（`candidate_columns` と 1 対 1、push 順も
-    // 同一。SCALAR 先行時は既に事前判定済みのため常に `true` を積む）。
+    // DISTANCE 先行（`!plan.scalar_prefilter`）の SCALAR 事後フィルタが読む判定結果（SQL-24）。
+    // `candidate_columns`（`Value`）を DISTANCE 段の後で `row_codec::ScalarRef` へ逆変換すると、
+    // `Value::Integer`／`BigInt`／`Array` が実 NULL（`Value::Null` の逆変換結果も `None`）と区別できなくなる。
+    // `IsNull`/`IsNotNull` はこの `None` を「NULL」と解釈するため、非 NULL の INTEGER/BIGINT/ARRAY 列が
+    // `IS NULL` に誤って一致する fail-open が生じる。そこで逆変換を経由せず、`on_visible_row` が生の
+    // `row_codec::ScalarRef`（`scan_scalar_columns` 由来。実 NULL と型不一致を区別できる）を直接見ている時点で
+    // 判定結果だけを記録し、DISTANCE 段の後でその真偽値を引くだけにする（`candidate_columns` と 1 対 1、push 順も
+    // 同一。SCALAR 先行時は事前判定済みのため常に `true` を積む）。
     let mut postfilter_verdicts: Vec<bool> = Vec::new();
 
-    // TASK-208・Issue #912/#913、codex-review 指摘対応（Issue #913 マージ後の
-    // レビュー是正）: `bound.or_filters` が式述語を 1 つでも含む場合、その式述語
-    // （ゼロ除算等でエラーを返しうる）を `on_visible_row` で全可視行に対して
-    // 前倒し評価すると、DISTANCE 段で選ばれない（Top-k 外の）行のエラーまで
-    // クエリ全体の失敗として伝播してしまう（従来の DISTANCE 先行時の評価順序・
-    // エラー契約からの回帰）。式述語を含まない OR 群は宣言的述語のみで完結し
-    // エラーを返し得ないため、これまでどおり `on_visible_row` で確定させて
-    // よい（`bound.or_filters` は束縛時に固定されクエリ全体で不変のため、
+    // `bound.or_filters` が式述語を 1 つでも含む場合、その式述語（ゼロ除算等でエラーを返しうる）を
+    // `on_visible_row` で全可視行に前倒し評価すると、DISTANCE 段で選ばれない（Top-k 外の）行のエラーまで
+    // クエリ全体の失敗として伝播する。式述語を含まない OR 群は宣言的述語のみで完結しエラーを返し得ないため
+    // `on_visible_row` で確定させてよい（`bound.or_filters` は束縛時に固定されクエリ全体で不変のため、
     // ループの外で 1 回だけ判定すれば足りる）。
     let or_filters_have_expr = bound
         .or_filters
@@ -1714,7 +1586,7 @@ pub(crate) fn execute_statement_with_cache_observed(
     // `scan_scalar_columns` が常に `None` を返すだけ（実体は `arena` から引く）ため
     // 対象外。この集合に含まれない列は `on_visible_row` で借用のまま素通りし、
     // `String` として複製・保持しない（[`MAX_CANDIDATE_SCALAR_BYTES`] のドキュメント
-    // 参照。投影に不要な列まで全候補分複製・保持する P1 指摘への対応）。
+    // 参照。投影に不要な列まで全候補分複製・保持しないための絞り込み）。
     // DISTANCE 先行時（`!plan.scalar_prefilter`）は SCALAR 条件を DISTANCE 段の後で
     // 事後適用するため、`metadata_filters`（TASK-147・EXT-3。等価・前方一致）が
     // 参照する列も候補構築時に保持しておく必要がある（TASK-76・SQL-7）。SCALAR
@@ -1766,29 +1638,17 @@ pub(crate) fn execute_statement_with_cache_observed(
         }
     }
 
-    // Issue #453（SQL-1・SQL-3。ポインタ: `docs/spec/04-behavior/sql-surface.md`
-    // SQL-1・SQL-3、`docs/design/crossdb-bench.md`「self の投影コスト切り分け」節）:
-    // `WHERE`（メタデータフィルタ・式述語）も hybrid（疎コーパス蓄積に本文列を
-    // 要する）も絡まないクエリでスカラー列を投影する場合に限り、`on_visible_row`
-    // での毎行 `scan_scalar_columns`（構造検証＋`Text` 列の `String` 複製）を
-    // 省略し、`RlsSafetyNet::apply` 通過後の Top-k（またはそれ以下）の行だけへ
-    // 遅延させる（下記 `project_rows` の `ScalarSource::Deferred` 参照）。この
-    // 3 条件が成り立つ場合、SCALAR 段は `HINT ORDER` の内容に関係なく事前・事後
-    // いずれの等価条件判定も持たない恒等写像になるため、遅延しても既存の実行順序
-    // 契約（モジュールドキュメント「RLS → SCALAR → DISTANCE」）を変えない。
-    //
-    // Issue #660 の改善候補 P2: 「hybrid でない」条件を
-    // 「hybrid なら疎索引キャッシュヒット時のみ」へ緩和する。hybrid が
-    // 遅延対象外だったのは `on_visible_row` が疎コーパス（本文 `TEXT` 列）の
-    // 蓄積のために必ず行を走査する必要があったためで、`SparseIndexCache`
-    // （Issue #357）がヒットしていれば（`skip_sparse_accumulation`）その蓄積は
-    // 行われず SCALAR 段は恒等写像になる。この場合の投影列デコードは
-    // Top-k 確定後（`ScalarSource::Deferred`）へ安全に遅らせられる
-    // （hybrid の Top-k スロット番号はアリーナ＝スナップショットのスロット
-    // 番号そのものであり、`DeferredScalars::Snapshot` の添字と一致する）。
-    // 書き込みトランザクション由来（自トランザクションの未 commit 変更を読む経路。
-    // Issue #1179）では投影の遅延（確定済みスナップショットの再オープン）を使わず、
-    // 候補構築時に投影列を保持する既存の eager 経路へ倒す。
+    // `WHERE`（メタデータフィルタ・式述語）も hybrid（疎コーパス蓄積に本文列を要する）も絡まないクエリで
+    // スカラー列を投影する場合に限り、`on_visible_row` での毎行 `scan_scalar_columns`（構造検証＋`Text` 列の
+    // `String` 複製）を省略し、`RlsSafetyNet::apply` 通過後の Top-k（またはそれ以下）の行だけへ遅延させる
+    // （下記 `project_rows` の `ScalarSource::Deferred` 参照。SQL-1・SQL-3、`docs/design/crossdb-bench.md`）。
+    // この条件では SCALAR 段は `HINT ORDER` に関係なく事前・事後いずれの等価条件判定も持たない恒等写像なので、
+    // 遅延しても実行順序の契約（モジュールドキュメント「RLS → SCALAR → DISTANCE」）を変えない。
+    // hybrid でも疎索引キャッシュがヒットした場合（`skip_sparse_accumulation`）は疎コーパスの蓄積が行われず
+    // 恒等写像になるため遅延できる（Top-k スロット番号はアリーナ＝スナップショットのスロット番号そのもので、
+    // `DeferredScalars::Snapshot` の添字と一致する）。
+    // 書き込みトランザクション由来（自トランザクションの未 commit 変更を読む経路）では投影の遅延
+    // （確定済みスナップショットの再オープン）を使わず、候補構築時に投影列を保持する eager 経路へ倒す。
     let defer_projection = read_txn.snapshot().is_some()
         && !row_filters_present
         && (!is_hybrid || skip_sparse_accumulation)
@@ -1804,14 +1664,10 @@ pub(crate) fn execute_statement_with_cache_observed(
         .len()
         .saturating_mul(std::mem::size_of::<Value>());
 
-    // Issue #353・PR #373 codex-review 指摘対応: `ExprProgram::eval` の明示
-    // スタック。`on_visible_row`（下記クロージャ）は行ごとに異なる late-bound
-    // ライフタイムで `embedding` を受け取るが、[`crate::sql::expr_program::StackValue`]
-    // は借用を保持しないため `embedding` のライフタイムに紐付かない。そのため
-    // このクロージャの外（行ループの外）で 1 回だけ確保し、`&mut` 捕獲で
-    // 行ごとに使い回せる（以前は `ExprValue<'a>` を直接積んでおり、クロージャ
-    // 境界を越える借用の衝突（E0521）を避けるためクロージャ本体のローカルとして
-    // 毎呼び出し新規確保していた）。
+    // `ExprProgram::eval` の明示スタック。`on_visible_row`（下記クロージャ）は行ごとに異なる late-bound
+    // ライフタイムで `embedding` を受け取るが、[`crate::sql::expr_program::StackValue`] は借用を保持しないため
+    // `embedding` のライフタイムに紐付かない。そのためクロージャの外（行ループの外）で 1 回だけ確保し、
+    // `&mut` 捕獲で行ごとに使い回せる。
     let mut expr_scratch: Vec<crate::sql::expr_program::StackValue> = Vec::new();
     // TASK-208・Issue #912: `WHERE` の OR 群評価（`BoundOrGroup::matches`）用の
     // スクラッチバッファ。`expr_scratch` と同じ理由で行ループの外に 1 回だけ
@@ -1843,15 +1699,11 @@ pub(crate) fn execute_statement_with_cache_observed(
             postfilter_verdicts.push(true);
             return Ok(true);
         }
-        // Issue #56 レビュー指摘対応・codex P1: 旧実装は `decode_scalar_columns` で
-        // 全 `Text` 列を無条件に `to_string()` 確保してから、投影に不要な列を
-        // 捨てていた。最大長 `Text` 列を多数持つスキーマでは `SELECT id` のような
-        // 値を保持しないクエリでも 1 行分の巨大な一時確保が先に発生し得た
-        // （security.md「不安全な設計｜無制限リソース確保（DoS）」）。
-        // `scan_scalar_columns` は構造検証のみを行い `Text` 値を `metadata` 借用の
-        // `&str` として返すため、ここではヒープ確保が一切発生しない。フィルタ条件
-        // の突合も借用のまま行い、投影・hybrid 本文として実際に必要な列だけを
-        // 下のループで選択的に複製する。
+        // 全 `Text` 列を無条件に確保すると、最大長 `Text` 列を多数持つスキーマでは `SELECT id` のような値を
+        // 保持しないクエリでも 1 行分の巨大な一時確保が先に発生し得る（security.md「不安全な設計｜無制限
+        // リソース確保（DoS）」）。`scan_scalar_columns` は構造検証のみを行い `Text` 値を `metadata` 借用の
+        // `&str` として返すため、ここではヒープ確保が発生しない。フィルタ条件の突合も借用のまま行い、
+        // 投影・hybrid 本文として実際に必要な列だけを下のループで選択的に複製する。
         let scanned = row_codec::scan_scalar_columns(schema, metadata)
             .map_err(|e| ArenaError::Storage(StorageError::Codec(e.to_string())))?;
         // RLS-13（Issue #2279）: 利用者ポリシー段。テナント境界（RLS 段）の内側・利用者の `WHERE`
@@ -1873,36 +1725,23 @@ pub(crate) fn execute_statement_with_cache_observed(
                 return Ok(false);
             }
         }
-        // Issue #919・SQL-26: `scan_scalar_columns`（マスクなし）は全列を
-        // デコードするため、マスク外＝実 NULL の取り違えは生じない。
-        // DISTANCE 先行時（`!plan.scalar_prefilter`）の SCALAR 事後フィルタ判定を
-        // ここで（生の `scanned: Vec<Option<ScalarRef>>` に対して）確定させ、
-        // `postfilter_verdicts` へ記録する。DISTANCE 段の後で `Value` から
-        // `ScalarRef` へ逆変換して判定し直すと実 NULL と型不一致（INTEGER・
-        // BIGINT・ARRAY 列）が区別できなくなる（上記 `postfilter_verdicts`
-        // 宣言のコメント参照）ため、区別可能なこの時点で 1 回だけ評価する。
-        // SCALAR 先行時は下の早期 return が担保する（到達すれば常に一致済み）。
-        // TASK-208・Issue #912/#913: DISTANCE 先行時は OR 群（`bound.or_filters`）の
-        // 宣言的（メタデータ）部分も、同じ生の `scanned`（`row_codec::ScalarRef`）に
-        // 対してここで判定する。`needed_column_indices`（上記）が OR 群参照列を
-        // 含むため必要な値は必ず保持済み。
+        // `scan_scalar_columns`（マスクなし）は全列をデコードするため、マスク外＝実 NULL の取り違えは生じない。
+        // DISTANCE 先行時（`!plan.scalar_prefilter`）の SCALAR 事後フィルタ判定は、ここで（生の
+        // `scanned: Vec<Option<ScalarRef>>` に対して）確定し `postfilter_verdicts` へ記録する。DISTANCE 段の後で
+        // `Value` から `ScalarRef` へ逆変換すると実 NULL と型不一致（INTEGER・BIGINT・ARRAY 列）が区別できなく
+        // なるため、区別可能なこの時点で 1 回だけ評価する。SCALAR 先行時は下の早期 return が担保する。
+        // DISTANCE 先行時は OR 群（`bound.or_filters`）の宣言的（メタデータ）部分も同じ `scanned` に対して
+        // ここで判定する（`needed_column_indices` が OR 群参照列を含むため必要な値は保持済み）。
         //
-        // 式述語を含む OR 群（`or_filters_have_expr`）は、式述語自体の評価
-        // （ゼロ除算等でエラーを返しうる）を DISTANCE 段の後、実際に Top-k として
-        // 選ばれた行に限って行う（codex-review 指摘対応: 式評価を全可視行へ
-        // 前倒しすると、Top-k 外の行のエラーまでクエリ全体の失敗にしてしまう）。
-        // ここでは判定結果を（`postfilter_verdicts` 以外に）一切保持せず、宣言的
-        // 部分だけで「式述語の値に関わらず不一致」と確定できる行
-        // （`OrGroupMetadataVerdict::is_definitely_false`）だけを、この場限りの
-        // 一時的な木（`&scanned` を借用するだけで `candidate_columns` とは独立）
-        // で判定し安全に除外する（式を一切評価しないため）。DISTANCE 段の後の
-        // 最終判定（式述語を含む場合）は `candidate_columns`（`Value`。`Value::Text`
-        // 以外の型も含め、`needed_column_indices` に含まれる列は取り違えなく
-        // 保持される）から `scanned` 相当を再構成し、既存の `BoundOrGroup::matches`
-        // をそのまま再利用する（第 2 の評価器・行ごとの無制限な判定結果保持を
-        // 作らない。codex-review 指摘対応: `Vec<OrGroupMetadataVerdict>` を
-        // スロットごとに保持すると、最大可視行数〔100 万〕× OR 群の分岐数分の
-        // メモリをアリーナのバイト予算とは別に無制限に消費してしまう）。
+        // 式述語を含む OR 群（`or_filters_have_expr`）は、式述語自体の評価（ゼロ除算等でエラーを返しうる）を
+        // DISTANCE 段の後、実際に Top-k として選ばれた行に限って行う（全可視行へ前倒しすると、Top-k 外の行の
+        // エラーまでクエリ全体の失敗にしてしまう）。ここでは宣言的部分だけで「式述語の値に関わらず不一致」と
+        // 確定できる行（`OrGroupMetadataVerdict::is_definitely_false`）だけを、この場限りの一時的な木
+        // （`&scanned` を借用するだけで `candidate_columns` とは独立）で判定して除外する（式は評価しない）。
+        // DISTANCE 段の後の最終判定（式述語を含む場合）は `candidate_columns` から `scanned` 相当を再構成し、
+        // 既存の `BoundOrGroup::matches` を再利用する。判定結果を行ごとに保持しないのは、
+        // `Vec<OrGroupMetadataVerdict>` をスロットごとに持つと最大可視行数〔100 万〕× OR 群の分岐数分のメモリを
+        // アリーナのバイト予算とは別に無制限に消費するため。
         let scalar_postfilter_matched = if plan.scalar_prefilter {
             true
         } else {
@@ -1997,7 +1836,7 @@ pub(crate) fn execute_statement_with_cache_observed(
                     // 疎コーパスの文書 id もスロット番号（`DocId = u64`）にする。
                     // 行 `id` を使うと、同一 `id` の可視行が 2 テナント分あるときに
                     // `SparseIndex::build` が `DuplicateDocId` で失敗し、ハイブリッド
-                    // SQL 全体が落ちる（Bugbot Medium 指摘。対象ビヘイビア: TABLE-12）。
+                    // SQL 全体が落ちる（対象ビヘイビア: TABLE-12）。
                     let doc_id = u64::try_from(slot).map_err(|_| ArenaError::CapacityExceeded)?;
                     sparse_docs.push((doc_id, owned));
                 }
@@ -2160,46 +1999,20 @@ pub(crate) fn execute_statement_with_cache_observed(
         Ok(true)
     };
 
-    // キャッシュヒット時、SCALAR 段（`on_visible_row`）が全行を無条件に通過させる
-    // だけ（＝恒等写像）であると静的に判定できる場合、行単位ループ自体
-    // （`push_visible_row` の `tenant_id.to_string()` 複製・`GrowableArenaBuffers`
-    // への再構築）を丸ごと省略し、キャッシュ済みスナップショットの `VectorArena` を
-    // 直接借用する（Issue #363 追補: `build_from_cached_rls_rows` 経由の複製でも
-    // redb 走査・デコードは避けられるが、行数が多いテーブルではこの per-row
-    // コピー自体が支配的コストになることが実測〔`make bench-c1` 相当〕で判明した）。
-    // 3 条件がすべて成り立つ場合のみ SCALAR 段が恒等写像になる（`on_visible_row`
-    // の実装〔本関数冒頭〕参照）: (a) メタデータフィルタなし (b) 式述語なし
-    // (c) hybrid でない（疎コーパス蓄積が不要）。この場合 `HINT ORDER` の内容
-    // （`plan.scalar_prefilter`）によらず結果は変わらない（SCALAR 段が空判定で
-    // ある以上、先行でも後行でも同じ）。
-    //
-    // Issue #453 以前は「投影が候補スカラー列を一切参照しない
-    // （`needed_column_indices` が空）」も 4 つ目の条件だった。投影列を参照する
-    // クエリはこの高速経路から外れ、`SELECT id ...`（Issue #314）以外は毎回
-    // `build_from_cached_rls_rows` 経由の全行再構築を経ていた。`defer_projection`
-    // （投影で参照するスカラー列のデコード自体を Top-k 確定後へ遅延する。上記
-    // ドキュメント参照）の導入により、投影列の有無は SCALAR 段の恒等写像性に
-    // 影響しなくなった（`defer_projection` が真のとき `on_visible_row` は
-    // `needed_column_indices` の中身に関係なく空 `Vec` を積むだけの早期リターンに
-    // なる）ため、この条件は不要になり撤去した。
-    //
-    // Issue #660 の改善候補 P1: (c) の「hybrid でない」は、hybrid が
-    // `on_visible_row` で疎コーパス（本文 `TEXT` 列）を蓄積する必要があることに
-    // 由来する条件だった。`SparseIndexCache`（Issue #357）がヒットした場合
-    // （`skip_sparse_accumulation`）はその蓄積自体が省略される
-    // （`on_visible_row` 本体の `if is_hybrid && !skip_sparse_accumulation`）ため、
-    // hybrid でも SCALAR 段は恒等写像になり高速経路へ載せられる。ヒットした
-    // 疎索引の `DocId` は構築時のスロット番号であり、高速経路が借用する
-    // スナップショットのスロット番号と同一（同一 `(table, ctx)` × 同一テーブル
-    // 世代のキャッシュキーで揃う。複製経路でも `build_from_cached_rls_rows` は
-    // 全行を順に通すためスロット写像は恒等）。`skip_sparse_accumulation` が偽
-    // （疎キャッシュミス・`sparse_cache` 非配線）の場合は従来どおり複製経路。
-    //
-    // 投影が候補スカラー列を参照する場合（`needed_column_indices` が非空）は
-    // `defer_projection`（Issue #453・P2 で hybrid へも拡張）が Top-k 確定後の
-    // 遅延デコードを担うため、高速経路側に追加条件は要らない
-    // （`defer_projection` と本条件はいずれも同じ「SCALAR 段が恒等写像」を
-    // 判定しており、hybrid 時の `skip_sparse_accumulation` 要求も共通）。
+    // キャッシュヒット時、SCALAR 段（`on_visible_row`）が全行を無条件に通過させるだけ（恒等写像）と静的に
+    // 判定できる場合、行単位ループ自体（`push_visible_row` の `tenant_id.to_string()` 複製・
+    // `GrowableArenaBuffers` への再構築）を丸ごと省略し、キャッシュ済みスナップショットの `VectorArena` を
+    // 直接借用する（行数が多いテーブルでは per-row コピーが支配的コストになる）。
+    // 恒等写像になる条件: (a) メタデータフィルタなし (b) 式述語なし (c) hybrid でない、または
+    // `skip_sparse_accumulation`（`SparseIndexCache` がヒットし疎コーパスの蓄積自体を省略する場合）。
+    // このとき `HINT ORDER`（`plan.scalar_prefilter`）によらず結果は変わらない。
+    // (c) の例外では、ヒットした疎索引の `DocId` が構築時のスロット番号で、借用するスナップショットの
+    // スロット番号と一致する（同一 `(table, ctx)` × 同一テーブル世代のキャッシュキー。複製経路でも
+    // `build_from_cached_rls_rows` は全行を順に通すためスロット写像は恒等）。`skip_sparse_accumulation` が
+    // 偽（疎キャッシュミス・`sparse_cache` 非配線）なら複製経路。
+    // 投影が候補スカラー列を参照するか（`needed_column_indices` の中身）は条件に含めない:
+    // `defer_projection`（Top-k 確定後に遅延デコードする）が真のとき `on_visible_row` は空 `Vec` を積むだけで、
+    // 恒等写像性に影響しないため。
     let cache_fast_path_eligible = !row_filters_present && (!is_hybrid || skip_sparse_accumulation);
 
     // Issue #474: SCALAR 事前フィルタの索引対応述語形状の静的判定
@@ -2503,33 +2316,24 @@ pub(crate) fn execute_statement_with_cache_observed(
                     // を使う。
                     if let Some(slots) = index_candidate_slots.take() {
                         if !is_hybrid {
-                            // Issue #660 系（Step 4）: 索引の候補集合を一致集合と
-                            // して信頼し、候補スロットへの `on_visible_row` 再適用
-                            // （masked decode ＋ `matches_all` ＋ 式述語評価）を
-                            // 省く。信頼してよい不変条件は
-                            // `sql::aggregate::count_star_only` のドキュメント
-                            // （1〜3）と同型で、DISTANCE 経路では次をすべて満たす
-                            // 場合に限る:
+                            // 索引の候補集合を一致集合として信頼し、候補スロットへの `on_visible_row` 再適用
+                            // （masked decode ＋ `matches_all` ＋ 式述語評価）を省く。信頼してよい不変条件は
+                            // `sql::aggregate::count_star_only` のドキュメント（1〜3）と同型で、DISTANCE 経路では
+                            // 次をすべて満たす場合に限る:
                             //
-                            // 1. `WHERE` が索引で完全被覆されている——この分岐は
-                            //    `scalar_plan_kind != PlainScan`（残余述語ゼロが
-                            //    `sql::scalar_plan` の契約により静的に保証される）
-                            //    かつ `resolve_candidates` が `Use` を返した場合
-                            //    にしか到達しない。
-                            // 2. 索引↔スナップショット同一性ガード（行数・構築
-                            //    世代の一致）を通過している（直上の分岐で検査済み）。
-                            // 3. hybrid でない（疎コーパスの `DocId` 割当が絡まない）
-                            //    かつ HNSW `Subset` 形状でない——後者は ANN 探索へ
-                            //    進む場合に `candidate_columns` をスロット写像
-                            //    （`ScalarSource::EagerSubset`）で引く既存契約
-                            //    （Issue #676）があり、本 Step の対象外として
-                            //    従来どおり再適用経路を通す。
+                            // 1. `WHERE` が索引で完全被覆されている——この分岐は `scalar_plan_kind != PlainScan`
+                            //    （残余述語ゼロが `sql::scalar_plan` の契約により静的に保証される）かつ
+                            //    `resolve_candidates` が `Use` を返した場合にしか到達しない。
+                            // 2. 索引↔スナップショット同一性ガード（行数・構築世代の一致）を通過している
+                            //    （直上の分岐で検査済み）。
+                            // 3. hybrid でなく（疎コーパスの `DocId` 割当が絡まない）、HNSW `Subset` 形状でもない
+                            //    （後者は `candidate_columns` をスロット写像〔`ScalarSource::EagerSubset`〕で
+                            //    引く既存契約があるため、従来どおり再適用経路を通す）。
                             //
-                            // 崩れた場合は下の従来経路（`filter_cached_rls_rows_
-                            // subset` による候補行への `on_visible_row` 再適用）へ
-                            // 落ちるだけで、クエリの正しさ・テナント境界は不変。
+                            // 崩れた場合は下の従来経路（`filter_cached_rls_rows_subset` による候補行への
+                            // `on_visible_row` 再適用）へ落ちるだけで、クエリの正しさ・テナント境界は不変。
                             // 部分索引由来の候補（`candidates_exact == false`）は上位集合なので、
-                            // 信頼マスクではなく `on_visible_row` 再適用経路を必ず通す（Issue #1656）。
+                            // 信頼マスクではなく `on_visible_row` 再適用経路を必ず通す。
                             let kept =
                                 if !hnsw_subset_eligible && candidates_exact && !policy_present {
                                     if let Some(scalar_access) = scalar_cache.as_ref() {
@@ -2627,11 +2431,9 @@ pub(crate) fn execute_statement_with_cache_observed(
                 // `MAX_ARENA_TOTAL_BYTES` を渡すが、クエリ本体（応答用アリーナ）と
                 // 独立した別枠の予算ではない。`SqlArenaCaptureBuilder::push` へ渡す
                 // `external_bytes_in_use`（応答用アリーナの現在使用量）と合算した
-                // 単一のピーク予算として扱われる（Issue #379 codex-review P1 対応。
-                // 型・`push` のドキュメント参照。以前は応答用アリーナ・採取用
-                // embedding・採取用 metadata がそれぞれ独立に `MAX_ARENA_TOTAL_BYTES`
-                // まで確保でき、単一クエリのピークメモリが最大で約 3 倍〔付随バッファ
-                // 除く〕に膨らみ得た）。
+                // 単一のピーク予算として扱われる（型・`push` のドキュメント参照。独立した予算にすると
+                // 応答用アリーナ・採取用 embedding・採取用 metadata がそれぞれ `MAX_ARENA_TOTAL_BYTES`
+                // まで確保でき、単一クエリのピークメモリが約 3 倍に膨らみ得る）。
                 let mut capture = crate::arena::SqlArenaCaptureBuilder::new(
                     expected_dim,
                     crate::arena::MAX_ARENA_ROWS,
@@ -2773,7 +2575,7 @@ pub(crate) fn execute_statement_with_cache_observed(
     // 行 `id` の一意性スコープはテナント内（対象ビヘイビア: TABLE-12）であり、1 つの
     // 可視集合に同じ `id` の行が複数含まれうるため、`id` のままでは
     // (a) provider 結果の重複検証、(b) RRF 融合の結合キー、(c) 投影段の行同定 の
-    // いずれもが別テナントの行を取り違えうる（Bugbot High/Medium 指摘）。スロット番号は
+    // いずれもが別テナントの行を取り違えうる。スロット番号は
     // 可視集合内で一意かつ `(tenant_id, id)` の行と 1 対 1 に対応するため、これらの
     // 契約が構造的に回復する。クライアントへ返す `ResultRow.id` は投影段で
     // `arena.ids()[slot]`（本来の行 id）へ戻す。
@@ -2868,8 +2670,8 @@ pub(crate) fn execute_statement_with_cache_observed(
     // 結果「Top-2 が最初から存在しなかった」のか「取得件数不足で Top-2 を
     // 取りこぼしただけ」なのかを区別できない。後者を前者と誤認すると
     // `precision::apply_gate` が「Top-2 不在＝マージン条件成立」と誤判定し、
-    // 本来は僅差で拒否すべき候補を通す fail-open 経路になる（codex-review・
-    // Bugbot 指摘。SEARCH-9 は確信度不足時の fail-closed を要求する）。この
+    // 本来は僅差で拒否すべき候補を通す fail-open 経路になる（SEARCH-9 は
+    // 確信度不足時の fail-closed を要求する）。この
     // 経路のみ可視集合全体（`arena.ids().len()`。`ImplicitRlsHook` で RLS 済み）
     // を取得し、事後フィルタ後の残存件数が「WHERE を満たす候補の完全な順位列」
     // になるようにする。`core::MAX_SEARCH_K` でクランプする（下記 `const _` で
@@ -2935,7 +2737,7 @@ pub(crate) fn execute_statement_with_cache_observed(
     // `MAX_SEARCH_K` 件目より後ろに WHERE を満たす僅差の Top-2 相当が存在しても
     // 取得できず、SCALAR 事後フィルタ後に「Top-2 を取りこぼしただけ」なのか
     // 「Top-2 が最初から存在しない」のかを再び区別できなくなる（直上のコメントが
-    // 解消しようとした fail-open の再発。codex-review 指摘・PRRT_kwDOUAKASM6cPLHE）。
+    // 解消しようとした fail-open の再発）。
     // 「WHERE を満たす候補の完全な順位列を取得できる」という本経路の前提が崩れる
     // 以上、DISTANCE 検索自体を実行せず空集合へ倒す（`crate::precision` モジュール
     // ドキュメントが定める「確信度が判定できない＝空集合の通常応答」という既存の
@@ -2964,7 +2766,7 @@ pub(crate) fn execute_statement_with_cache_observed(
         // 明示スタック（`on_visible_row` とは別ループのため個別に確保。行数分
         // 使い回す）。
         let mut expr_scratch: Vec<crate::sql::expr_program::StackValue> = Vec::new();
-        // TASK-208・Issue #912/#913（codex-review 指摘対応）: `or_filters_have_expr`
+        // `or_filters_have_expr`
         // の場合に `BoundOrGroup::matches` が使うスクラッチ（`on_visible_row`
         // の `or_scratch` と同じ理由で個別に確保。行数分使い回す）。
         let mut or_scratch: Vec<crate::sql::expr_program::StackValue> = Vec::new();
@@ -2989,12 +2791,10 @@ pub(crate) fn execute_statement_with_cache_observed(
             // OR 群参照列を保持済みの生 `scanned` に対して判定済みのため、ここでは
             // `expr_filter_programs`（embedding・行 `id` を要する式述語）のみを
             // 事後適用すればよい。式述語を含む OR 群（`or_filters_have_expr`）は
-            // 式述語自体の評価をここで初めて行う（codex-review 指摘対応: Top-k
-            // として選ばれた行だけに限定することで、選ばれない行のゼロ除算等の
-            // エラーがクエリ全体を失敗させないようにする）。
+            // 式述語自体の評価をここで初めて行う（Top-k として選ばれた行だけに
+            // 限定することで、選ばれない行のゼロ除算等のエラーがクエリ全体を失敗させないようにする）。
             if !bound.expr_filter_programs.is_empty() || or_filters_have_expr {
-                // Issue #919・SQL-26、TASK-208・Issue #912/#913（codex-review
-                // 指摘対応）: `needed_column_indices`（本関数入口）が
+                // SQL-26: `needed_column_indices`（本関数入口）が
                 // `expr_filters`／OR 群の参照列を候補構築時に含め済みのため、
                 // `candidate_columns[slot]`（`Value`）から `scan_scalar_columns`
                 // 相当（`row_codec::ScalarRef`）を安全に再構成できる
@@ -4045,15 +3845,11 @@ pub(crate) fn execute_statement_with_cache_observed(
     Ok(QueryResult { columns, rows })
 }
 
-/// [`BoundStatement`] を実行する（TASK-75 の公開 API）。従来の 6 引数シグネチャを
-/// 維持する薄いラッパー（Issue #357・#363 レビュー指摘対応・AGENTS.md「公開 API・
-/// エラー契約の互換性（P1）」: [`execute_statement_with_cache`] へ
-/// `SparseCacheAccess`・`ArenaCacheAccess` を追加した際、両型が属する
-/// `sql::sparse_cache`／`sql::arena_cache` モジュールがいずれも `pub(crate)` の
-/// ため crate 外から構築不能になり、本関数を呼べなくなる破壊的変更を招いていた。
-/// 本ラッパーは両方に `None` を渡し、それぞれのキャッシュ最適化を経由しない
-/// 従来どおりの新規構築のみの経路として動作する）。crate 内部のキャッシュ経路
-/// （`core.rs`）は [`execute_statement_with_cache`] を直接呼ぶ。
+/// [`BoundStatement`] を実行する公開 API。6 引数のシグネチャを維持する薄いラッパー（AGENTS.md「公開 API・
+/// エラー契約の互換性（P1）」: [`execute_statement_with_cache`] が受け取る `SparseCacheAccess`・
+/// `ArenaCacheAccess` は `pub(crate)` モジュールの型で crate 外から構築できないため、本ラッパーが両方に `None` を
+/// 渡し、キャッシュを経由しない新規構築のみの経路として動作する）。crate 内部のキャッシュ経路（`core.rs`）は
+/// [`execute_statement_with_cache`] を直接呼ぶ。
 pub fn execute_statement(
     read_txn: &impl crate::storage::read_source::ReadSource,
     provider: &dyn SearchProvider,
@@ -4083,27 +3879,19 @@ pub fn execute_statement(
     )
 }
 
-/// 投影段（TASK-136・RLS-5）が参照するスカラー列の取得元（Issue #453・#654）。
+/// 投影段（RLS-5）が参照するスカラー列の取得元。
 ///
-/// `Eager` は従来どおり `on_visible_row` が全可視行分あらかじめ複製しておいた
-/// [`Value`] を参照するだけ（`WHERE`・式述語・hybrid のいずれかが絡むクエリ）。
-/// `columns` は「出力側の連番」（`push_visible_row`／`filter_cached_rls_rows_subset`
-/// が管理するカウンタ）で添字づけられており、`arena` が候補選択済みの縮約
-/// アリーナ（＝スロット番号が出力側連番とそのまま一致する）である場合にのみ、
-/// [`project_rows`] の `slot`（`hits` の第 1 要素＝アリーナのスロット番号）を
-/// 直接 `columns.get(slot)` の添字として使える。
-///
-/// `EagerSubset` は Issue #654 のマスク経路専用: `arena` がキャッシュ済み
-/// スナップショットの `VectorArena` を複製せず借用したままのため、`slot`
-/// （＝スナップショットの元スロット番号）と `columns` の添字（出力側連番）が
-/// 一致しない。`kept_slots`（`filter_cached_rls_rows_subset` の戻り値。狭義昇順）
-/// に対する `slot` の位置（`binary_search`）を出力側連番として使い、
-/// `columns.get(その位置)` を引く。
-///
-/// `Deferred` は SCALAR 段の走査・複製そのものを省略しており、`project_rows` の
-/// 行ループが `RlsSafetyNet::apply` 通過後の Top-k 行に限って必要列だけを都度
-/// デコードする（`defer_projection` のドキュメント参照。`sql::exec` モジュール
-/// 冒頭）。
+/// - `Eager`: `on_visible_row` が全可視行分あらかじめ複製しておいた [`Value`] を参照するだけ
+///   （`WHERE`・式述語・hybrid のいずれかが絡むクエリ）。`columns` は出力側の連番
+///   （`push_visible_row`／`filter_cached_rls_rows_subset` が管理するカウンタ）で添字づけられ、`arena` が
+///   候補選択済みの縮約アリーナ（スロット番号が出力側連番と一致）である場合にだけ、[`project_rows`] の
+///   `slot` を直接 `columns.get(slot)` の添字に使える。
+/// - `EagerSubset`: マスク経路専用。`arena` がキャッシュ済みスナップショットの `VectorArena` を借用したままの
+///   ため `slot`（元スロット番号）と `columns` の添字（出力側連番）が一致しない。`kept_slots`
+///   （`filter_cached_rls_rows_subset` の戻り値。狭義昇順）に対する `slot` の位置（`binary_search`）を
+///   出力側連番として `columns.get(その位置)` を引く。
+/// - `Deferred`: SCALAR 段の走査・複製を省略し、`project_rows` の行ループが `RlsSafetyNet::apply` 通過後の
+///   Top-k 行に限って必要列だけを都度デコードする（`defer_projection` 参照）。
 enum ScalarSource<'a> {
     Eager(&'a [Vec<Value>]),
     EagerSubset {
@@ -4396,7 +4184,7 @@ fn project_rows(
         // ヒットの第 1 要素はアリーナのスロット番号（`execute_statement` の
         // `slot_ids` 参照）。embedding・スカラー列・行 `id` の 3 者すべてを同じ
         // スロットから引くため、同一 `id` の別テナント行が混ざる余地がない
-        // （対象ビヘイビア: TABLE-12。Bugbot High 指摘への対応）。
+        // （対象ビヘイビア: TABLE-12）。
         let slot = usize::try_from(slot_id).map_err(|_| SqlSurfaceError::Internal {
             detail: "candidate slot index out of range".to_string(),
         })?;
@@ -5145,8 +4933,7 @@ fn project_rows(
     Ok(rows)
 }
 
-/// **ベンチ計測専用**（非既定 feature `bench-internals`。Issue #660・PR #668
-/// codex-review 指摘対応）。[`project_rows`] のうち `ProjectedColumn::Id` のみを
+/// **ベンチ計測専用**（非既定 feature `bench-internals`）。[`project_rows`] のうち `ProjectedColumn::Id` のみを
 /// 対象とした投影経路——スロット番号から行 `id` への解決・[`ResultRow`]／
 /// [`Cell`] の構築——を、`RlsSafetyNet::apply` 通過後の hits に対して
 /// 単体で再現する。`crates/engine/benches/hybrid_profile_bench.rs` の S8
@@ -5187,82 +4974,26 @@ pub fn project_id_only_rows(
     Ok(rows)
 }
 
-/// [`crate::sql::parser::BoundInsert`] を実行する（SQL-10、TASK-80。TASK-186・
-/// NOSQL-6 の前提として Issue #730 で公開 API へ昇格。`BoundScan`／`BoundAggregate`
-/// と同じ「同作法」で `execute_scan`／`execute_aggregate` に続く）。`core.rs::
-/// EngineCore::execute_insert_sql` からもクレート外からも呼べる（`execute_statement`
-/// と対称の役割）。
+/// [`crate::sql::parser::BoundInsert`] を実行する（SQL-10）。`EngineCore::execute_insert_sql` からもクレート外からも
+/// 呼べる公開 API。
 ///
-/// **公開してよい根拠**（ファイル形 [`execute_file_insert`] が `pub(crate)` に
-/// 閉じられている〔codex-review P1 指摘・PR #221〕のとの対比）: `operation_id`
-/// 必須化ガード（TASK-92・RECOVER-1）は本関数の**内部**で
-/// `ledger_mode.resolve(bound.operation_id.as_ref())` として適用される
-/// （呼び出し元の `sql::allowlist::validate_insert` に依存しない。下記
-/// ドキュメント参照）。`execute_file_insert` はこのガードを関数外
-/// （`sql::allowlist::validate_insert`）に依存する設計のため `pub(crate)` の
-/// まま維持する（`BoundFileInsert` を直接構築してガードを迂回できてしまうため。
-/// 対象外）。可視性は常に `Visibility::Private` に固定し、テナントは
-/// `ctx.tenant_id()` からのみ導出される（`BoundInsert` にテナント・可視性
-/// フィールドは存在しない）。重複検出は呼び出し元テナントの名前空間内に閉じる
-/// （TABLE-12・RLS-9。存在オラクルにならない）。`ledger_mode` に
-/// [`crate::recovery::required_op_id::LedgerMode::CompareOnlyWithoutLedger`]
-/// を渡す構成は本 Issue で新規に開いたバイパスではない
-/// （`core.rs::EngineCore::with_ledger_mode` で既にクレート外から選択可能）。
-/// `batch_limits.rs`（INDEX-4）のバッチ上限は本関数（単行 API）では適用しない
-/// （上限判定は呼び出し元の責務）。
-///
-/// 行の書き込みはガードなし実体 [`crate::tenant::insert_typed_row_unchecked`]（`pub(crate)`）
-/// へ委譲する（TASK-95・TABLE-12・RLS-9）。ガード（`operation_id` 必須化）は
-/// `crate::tenant::insert_typed_row` のような呼び出し先ではなく本関数自身が
-/// `ledger_mode.resolve(..)` で適用する（下記ドキュメント参照。TASK-92・
-/// RECOVER-1・codex-review P1 指摘・PR #217）ため、ガード付き公開版
-/// `crate::tenant::insert_typed_row` は経由しない。SQL 表層経由（`core.rs`）
-/// では `sql::allowlist::validate_insert` の事前検査が同じ判定を本関数の
-/// 呼び出し前に重ねて行うため、本関数内の判定は SQL 表層にとっては冗長な
-/// 多層防御になるが、engine クレート外の呼び出し元（Issue #730）にとっては
-/// これが**唯一**のガードである。`catalog.rs` の生の挿入 API は `pub(crate)` かつ
-/// テナント名前空間の指定を呼び出し元任せにするため、SQL 表層からは使わない
-/// （ガードを迂回できる書き込み入口を増やさない。security.md P0）。テナントは
-/// `ctx.tenant_id()` からサーバー側で導出され（クライアントが列リストへテナント
-/// 相当の値を指定しても無視される）、可視性は常に `Visibility::Private` に固定する
-/// （`PolicyContext::is_visible` は `Public` 行を他テナントへも可視とするため、
-/// 既定 `Public` は越境露出になる。fail-closed に `Private` を採用する）。
-///
-/// 単一の write トランザクションで完結し、既存 `id` への黙った上書きは行わない。
-/// 重複検出のスコープは**呼び出し元テナントの名前空間内**に閉じる（行ストアの物理
-/// キーが `(tenant_id, id)` であるため。TABLE-12・RLS-9）。したがって:
-///
-/// - 同一テナント内の `id` 重複は [`SqlSurfaceError::IdConflict`]（`23505`）
-/// - 同一 `(tenant_id, table, operation_id)` への 2 回目以降の書き込みは
-///   [`SqlSurfaceError::DuplicateOperationId`]（`23505`。TASK-94・対象ビヘイビア:
-///   RECOVER-3）。台帳追記が行書き込みより先に同一 write トランザクション内で行われる
-///   ため（`tenant.rs` モジュールドキュメント参照）、同一文の再送はこちらが先に検出する
-/// - 他テナントが同じ `id`／`operation_id` を保持していても本経路は成功する
-///   （応答・実行経路のいずれも他テナントの存在で分岐しないため、存在オラクルに
-///   ならない）
-///
-/// `23505` は行キー `(tenant_id, id)` の衝突と `operation_id` の重複という 2 つの
-/// 別原因を共有し、`code` ラベルで区別する（`error_format.rs` の
-/// `ErrorClass::UniqueViolation`・`ErrorClass::DuplicateOperationId` 参照）。
-/// 内容不一致検出（同一 `operation_id`・異なる内容）は TASK-101、対象ビヘイビア:
-/// RECOVER-10 の管轄で未提供。
-///
-/// `ledger_mode` は呼び出し元が保持する構成をそのまま受け取り、
-/// `ledger_mode.resolve(bound.operation_id.as_ref())` で
-/// [`crate::recovery::ledger::LedgerWrite`] へ変換したうえで
-/// [`crate::tenant::insert_typed_row_unchecked`] へ渡す（TASK-93、対象ビヘイビア:
-/// RECOVER-2。台帳への追記が行書き込みと同一 write トランザクションで行われる点は
-/// `tenant.rs` モジュールドキュメント参照）。この `resolve` 呼び出しが
-/// `bound.operation_id` の必須化（TASK-92・RECOVER-1）そのものであり、
-/// `LedgerMode::Ledgered`（`--require-operation-id`）で `None` を渡すと `resolve` が `Err` を返し
-/// [`SqlSurfaceError::MissingOperationId`]（`23502`）へ写像される——SQL 表層
-/// 経由（`core.rs`）では `sql::allowlist::validate_insert` の事前検査が同じ
-/// 判定を本関数の呼び出し前に既に行っているため通常は到達しないが、
-/// engine クレート外の呼び出し元（Issue #730）にとってはこの経路が
-/// **唯一到達可能な** fail-closed ガードである（`execute_insert_rejects_
-/// missing_operation_id_under_ledgered` で固定）。
-/// `LedgerMode::CompareOnlyWithoutLedger` では `None` でも `resolve` は
-/// `LedgerWrite::Disabled` を返して成功し、台帳へは触れない。
+/// - 公開してよい根拠: `operation_id` 必須化ガード（RECOVER-1）を本関数の**内部**で
+///   `ledger_mode.resolve(bound.operation_id.as_ref())` として適用し、`sql::allowlist::validate_insert` に
+///   依存しない（クレート外の呼び出し元にはこれが**唯一**の fail-closed ガード。
+///   `execute_insert_rejects_missing_operation_id_under_ledgered` で固定）。ガードを関数外に依存する
+///   [`execute_file_insert`] は直接構築でガードを迂回されうるため `pub(crate)` のまま。
+/// - 書き込み: ガードなし実体 [`crate::tenant::insert_typed_row_unchecked`] へ委譲する。`catalog.rs` の生の
+///   挿入 API はテナント名前空間の指定を呼び出し元任せにするため使わない（security.md P0）。テナントは
+///   `ctx.tenant_id()` からのみ導出し、可視性は常に `Visibility::Private` に固定する（`Public` は越境露出になる）。
+/// - 重複検出: 単一の write トランザクションで完結し、既存 `id` へ黙って上書きしない。スコープは呼び出し元
+///   テナントの名前空間内（TABLE-12・RLS-9）で、他テナントの存在で分岐しない。
+///   同一テナント内の `id` 重複は [`SqlSurfaceError::IdConflict`]、同一 `(tenant_id, table, operation_id)` への
+///   2 回目以降は [`SqlSurfaceError::DuplicateOperationId`]（いずれも `23505`。`code` ラベルで区別する。RECOVER-3）。
+///   台帳追記が行書き込みより先なので、同一文の再送は後者が先に検出される。
+/// - `ledger_mode`: `resolve` で [`crate::recovery::ledger::LedgerWrite`] へ変換して渡す（RECOVER-2。台帳追記は
+///   行書き込みと同一トランザクション）。`LedgerMode::Ledgered`（`--require-operation-id`）で `None` なら `Err` を
+///   [`SqlSurfaceError::MissingOperationId`]（`23502`）へ写像する。`CompareOnlyWithoutLedger` は `None` でも
+///   成功し台帳へ触れない。バッチ上限（INDEX-4。`batch_limits.rs`）は単行 API では適用せず呼び出し元の責務。
 pub fn execute_insert(
     storage: &crate::storage::Storage,
     ctx: &PolicyContext,
@@ -5273,9 +5004,8 @@ pub fn execute_insert(
 }
 
 /// [`execute_insert`] の実体（`pub(crate)`）。`expected_schema` を追加で受け取る点
-/// のみが異なる（codex-review P1 指摘・PR #823）。[`execute_insert`] 自身は
-/// Issue #730 で公開 API へ昇格済みのため、シグネチャ変更（`check_core_api.sh`
-/// スナップショット更新）を避けてこの内部版へ切り出した。呼び出し元は
+/// のみが異なる。[`execute_insert`] は公開 API で、シグネチャ変更（`check_core_api.sh`
+/// スナップショット更新）を避けるためこの内部版へ切り出している。呼び出し元は
 /// [`execute_insert`]（`None` を渡す既存動作）と、`Some(&schema)` を渡す
 /// [`execute_insert_batch_with_schema`]（`bounds.len() == 1` の委譲先）・
 /// `core::EngineCore::execute_bound_insert_in_session`（束縛時スキーマと
@@ -5425,37 +5155,23 @@ pub(crate) fn execute_truncate_in(
     Ok(TruncateOutcome { cascaded })
 }
 
-/// SQL 表層 `DELETE FROM <table> WHERE id = <n> USING OPERATION_ID '<id>'`
-/// （SQL-18、TASK-191、#867）の実行入口。`bound`（`sql::parser::bind_delete`
-/// 束縛済み）の `operation_id` を `ledger_mode` で台帳書き込み指示へ解決してから
-/// [`crate::tenant::delete_row_ledgered_unchecked`] へ委譲する（[`execute_insert`]・
-/// [`execute_truncate`] と同じ設計）。
+/// SQL 表層 `DELETE FROM <table> WHERE id = <n> USING OPERATION_ID '<id>'`（SQL-18）の実行入口。
+/// `bound`（`sql::parser::bind_delete` 束縛済み）の `operation_id` を `ledger_mode` で台帳書き込み指示へ
+/// 解決してから [`crate::tenant::delete_row_ledgered_unchecked`] へ委譲する
+/// （[`execute_insert`]・[`execute_truncate`] と同じ設計）。
 ///
-/// **0 行成功への写像（RLS-9・RLS-10）**: `delete_row_ledgered_unchecked` は
-/// 「対象行が不存在」と「対象行が存在するが他テナント所有または自テナント所有だが
-/// 不可視（Issue #1253）」を区別せず
-/// [`crate::tenant::DeleteRowOutcome::NotFound`] を返す契約（`tenant.rs`
-/// ドキュメント参照）。本関数はこれを `Ok(DeleteOutcome { rows_affected: 0 })`
-/// へ写像する。他テナント保持 id・未存在 id のいずれでも成否・件数・
-/// `wire_code`・文言・副作用が完全に同一になるため、これらのケースを応答から
-/// 区別できない。
-///
-/// **台帳記録（`NotFound` を含む。codex-review P1 指摘・PR #983 対応）**:
-/// `delete_row_ledgered_unchecked` は `NotFound` の場合でも台帳への tentative
-/// 追記を同一トランザクションで commit する（テーブル世代は進行させない）。
-/// これにより、0 行成功として応答した `operation_id` を後から実在する `id`
-/// （新規 INSERT 後）へ再送しても、台帳照合（TASK-101・RECOVER-10）が
-/// `DuplicateOperationId`（`23505`）／`OperationIdContentMismatch`（`22023`）
-/// のいずれかとして検出し、意図しない実削除を防ぐ（`docs/design/
-/// sql-delete-single-row.md` 参照。旧実装は `delete_row_unchecked` を流用し
-/// `NotFound` で台帳を commit しなかったため、この再送安全性違反があった）。
-///
-/// `LedgerMode::Ledgered`（`--require-operation-id`）で `operation_id` が `None` の場合は
-/// `resolve` が
-/// `Err` を返し [`SqlSurfaceError::MissingOperationId`]（`23502`）へ写像される——
-/// SQL 表層経由（`core.rs`）では `sql::allowlist::validate_delete` の事前検査が
-/// 同じ判定を本関数の呼び出し前に既に行っているため通常は到達しないが、
-/// `execute_insert`／`execute_truncate` と同じく本関数単体でも fail-closed を保つ。
+/// - 0 行成功への写像（RLS-9・RLS-10）: `delete_row_ledgered_unchecked` は「対象行が不存在」と「他テナント
+///   所有または自テナント所有だが不可視」を区別せず [`crate::tenant::DeleteRowOutcome::NotFound`] を返す
+///   契約（`tenant.rs` 参照）。本関数はこれを `Ok(DeleteOutcome { rows_affected: 0 })` へ写像する。他テナント
+///   保持 id・未存在 id のいずれでも成否・件数・`wire_code`・文言・副作用が同一になり、応答から区別できない。
+/// - 台帳記録（`NotFound` を含む）: `NotFound` でも台帳への tentative 追記を同一トランザクションで commit する
+///   （テーブル世代は進行させない）。0 行成功として応答した `operation_id` を後から実在する `id` へ再送しても、
+///   台帳照合（RECOVER-10）が `DuplicateOperationId`（`23505`）／`OperationIdContentMismatch`（`22023`）として
+///   検出し、意図しない実削除を防ぐ（`docs/design/sql-delete-single-row.md` 参照）。
+/// - エラー: `LedgerMode::Ledgered`（`--require-operation-id`）で `operation_id` が `None` なら `resolve` が `Err`
+///   を返し [`SqlSurfaceError::MissingOperationId`]（`23502`）へ写像される。SQL 表層経由（`core.rs`）では
+///   `sql::allowlist::validate_delete` が呼び出し前に同じ判定を行うため通常は到達しないが、本関数単体でも
+///   fail-closed を保つ。
 pub fn execute_delete(
     storage: &crate::storage::Storage,
     ctx: &PolicyContext,
@@ -5577,36 +5293,23 @@ fn returning_collector<'a>(
     }
 }
 
-/// `RETURNING` 句（Issue #873・SQL-21）付き単一行 `DELETE`（SQL-18・TASK-191。
-/// 述語形 `DELETE` の `RETURNING` は Issue #1182 で
-/// [`execute_predicate_delete_returning`] へ結線済み）の実行入口。[`execute_delete`] と同じ
-/// `tenant::delete_row_ledgered_capturing_unchecked` を `capture: Some(schema)`
-/// で呼び、削除**前**の行内容を `crate::tenant::CapturedRow`（クレート内部型）
-/// として捕捉する。
+/// `RETURNING` 句（SQL-21）付き単一行 `DELETE`（SQL-18）の実行入口。[`execute_delete`] と同じ
+/// `tenant::delete_row_ledgered_capturing_unchecked` を `capture: Some(schema)` で呼び、削除**前**の行内容を
+/// `crate::tenant::CapturedRow`（クレート内部型）として捕捉する。述語形 `DELETE` の `RETURNING` は
+/// [`execute_predicate_delete_returning`] が担う。
 ///
-/// **RLS 再判定（多層防御）**: 捕捉行は書き込み経路（テナント名前空間キー
-/// `(tenant_id, id)`・TABLE-12）由来のため通常は `ctx` から可視だが、
-/// `ctx.is_visible(row_tenant, row_visibility)`（RLS-7・RLS-8 と同じ判定）を
-/// 再適用し、不可視の場合は `result.rows` を空にする——`rows_affected` は
-/// 実際に削除した件数のまま変えない（[`ReturningOutcome`] のドキュメント
-/// 参照）。`schema` は呼び出し元が束縛した時点のスキーマで、`tenant.rs` の
-/// TOCTOU 対策（束縛後・削除実行前のスキーマ変更検出）に使われる。
-///
-/// **投影は commit 前・同一トランザクション内で行う（codex-review P1 指摘・
-/// PR #991 対応）**: [`execute_insert_returning`] は書き込み予定値
-/// （`bounds[*].values`）が呼び出し前から既知なので `column_meta`・
-/// `project_row` を書き込みより先に呼べるが、DELETE の場合は捕捉行の実体
-/// （`CapturedRow::values`）が `tenant::delete_row_ledgered_capturing_unchecked`
-/// の write トランザクション内でしか得られない。そこで `project_row`
-/// （文字列・ベクトルの `try_reserve_exact` 失敗や結果容量超過で失敗しうる）
-/// は `project` コールバックとして渡し、`tenant::delete_row_impl` に
-/// **commit の前**に呼ばせる（`tenant.rs` の `project` ドキュメント参照）。
-/// これにより、投影の失敗は `write_txn` の abort（行削除・台帳追記ともに
-/// 破棄）を伴うため、「DELETE は失敗応答なのに行は既に永続化されている」と
-/// いう commit 成功境界違反が起きない——旧実装は commit 後に `project_row` を
-/// 呼んでいたため、この違反が起こり得た。`column_meta` 自体は `projection`・
-/// `schema` のみに依存する純粋な計算（redb I/O を伴わない）であり、書き込み
-/// より前に呼んでも同じ理由で安全なため従来どおり先に呼ぶ。
+/// - RLS 再判定（多層防御）: 捕捉行は書き込み経路（テナント名前空間キー `(tenant_id, id)`・TABLE-12）由来の
+///   ため通常は `ctx` から可視だが、`ctx.is_visible(row_tenant, row_visibility)`（RLS-7・RLS-8 と同じ判定）を
+///   再適用し、不可視なら `result.rows` を空にする。`rows_affected` は実際に削除した件数のまま変えない
+///   （[`ReturningOutcome`] 参照）。`schema` は束縛時点のスキーマで、`tenant.rs` の TOCTOU 対策（束縛後・削除
+///   実行前のスキーマ変更検出）に使われる。
+/// - 投影は commit 前・同一トランザクション内で行う: 捕捉行の実体（`CapturedRow::values`）は
+///   `tenant::delete_row_ledgered_capturing_unchecked` の write トランザクション内でしか得られない。
+///   そこで `project_row`（文字列・ベクトルの `try_reserve_exact` 失敗や結果容量超過で失敗しうる）を
+///   `project` コールバックとして渡し、`tenant::delete_row_impl` に **commit の前**に呼ばせる。投影の失敗は
+///   `write_txn` の abort（行削除・台帳追記ともに破棄）を伴うため、「DELETE は失敗応答なのに行は永続化済み」
+///   という commit 成功境界違反が起きない。`column_meta` は `projection`・`schema` のみに依存する純粋な計算
+///   （redb I/O なし）なので書き込みより前に呼んでも安全。
 pub fn execute_delete_returning(
     storage: &crate::storage::Storage,
     ctx: &PolicyContext,
@@ -5671,10 +5374,9 @@ pub(crate) fn execute_delete_returning_in(
         triggers,
     )
     // [`execute_delete`]（RETURNING なし）と同じ `"delete"` 語彙で写像する
-    // （Cursor Bugbot Low 指摘・PR #991）。本関数は DELETE の実行であり、
-    // `map_insert_write_error`（固定文言 `"insert"`）を使うと束縛後のスキーマ
-    // 変更・捕捉行デコード失敗・ストレージエラー等の一般的な書き込み失敗で
-    // 「insert rejected」という誤った操作名がクライアントへ返っていた。
+    // 本関数は DELETE の実行であり、`map_insert_write_error`（固定文言 `"insert"`）を使うと一般的な
+    // 書き込み失敗（束縛後のスキーマ変更・捕捉行デコード失敗・ストレージエラー等）で「insert rejected」という
+    // 誤った操作名がクライアントへ返る。
     .map_err(|e| map_write_error(e, "delete"))?;
 
     let rows_affected = match outcome {
@@ -5915,8 +5617,7 @@ pub(crate) fn map_write_error(
         TenantWriteError::CheckViolation { constraint } => {
             SqlSurfaceError::check_violation(constraint)
         }
-        // オーナー判断（2026-09-28・Issue #1075、ERR-6・SQL-26・TABLE-16
-        // ポインタ）: `XX000` へ丸めず、`CompiledChecks::enforce`（通常の式
+        // ERR-6・SQL-26・TABLE-16: `XX000` へ丸めず、`CompiledChecks::enforce`（通常の式
         // 評価と共有する `ExprProgram`）が返した `SqlSurfaceError` をそのまま
         // 透過する。`inner` は既に `sql::allowlist::SqlSurfaceError` のため
         // 変換不要（`tenant::TenantWriteError::CheckEvaluationFailed` のドキュ
@@ -5959,7 +5660,7 @@ pub(crate) fn map_write_error(
         // 別セッションの自動コミット INSERT/UPDATE/DELETE/TRUNCATE が待機タイムアウト
         // した（`55P03`）。`_` 節（`XX000`）へ丸めると、クライアントがリトライ可能な
         // ロック競合とサーバー内部エラーを判別できなくなる。`catalog::table_lookup_error`・
-        // `tenant::ClassifiedError` と同じ写像先（codex-review 指摘）。
+        // `tenant::ClassifiedError` と同じ写像先。
         TenantWriteError::WriteLockTimeout => crate::interrupt::lock_wait_error(),
         // ビュー経由の INSERT（TABLE-43・Issue #1671）で、書き換え後にビュー連鎖・基表スキーマが変わった
         // （通常は core の再試行が吸収する。上限到達時は `CREATE OR REPLACE VIEW` と同じ `55P03`）。
@@ -5974,8 +5675,8 @@ pub(crate) fn map_write_error(
             SqlSurfaceError::payload_too_large("RETURNING result exceeds capacity")
         }
         // 述語つき UPDATE/DELETE の候補列挙（`tenant::enumerate_dml_candidates`）が
-        // 総走査行数上限（`tenant::MAX_SCANNED_ROWS`）に達した（codex-review P1
-        // 指摘・Issue #871）。`_` 節（`XX000`）へ丸めると、一致件数上限超過
+        // 総走査行数上限（`tenant::MAX_SCANNED_ROWS`）に達した。
+        // `_` 節（`XX000`）へ丸めると、一致件数上限超過
         // （`PredicateDmlOutcome::LimitExceeded` 由来の `54000`）と別コードに
         // なってしまい、クライアントが同種の「上限超過」を判別できなくなる。
         TenantWriteError::TooManyRowsScanned { .. } => {
@@ -6029,7 +5730,7 @@ pub(crate) fn map_write_error(
         // 存在情報を漏らさない」）。`TenantWriteError::LedgerCorrupted`（`op_ledger` の
         // 未知フォーマット・バックエンド障害）はここに含めない: 台帳破損は送信された
         // 行データとは無関係のサーバー内部事象であり、クライアントの行を「不正」と
-        // 誤認させると誤った再試行を誘発する（Cursor Bugbot 指摘・PR #226）。下の
+        // 誤認させると誤った再試行を誘発する。下の
         // `_` 節（`XX000`）へ委ねる。
         // 行識別方式が未対応の表（TABLE-23・Issue #2193）は固定文言の `0A000`。入力不正ではない。
         TenantWriteError::Catalog(e) if crate::catalog::is_row_identity_unsupported(&e) => {
@@ -6051,7 +5752,7 @@ pub(crate) fn map_write_error(
         }
         // それ以外（redb バックエンド障害・commit 失敗・カタログ破損・認可失敗・
         // 台帳破損等）はサーバー側の内部事象として `XX000` へ写像する
-        // （codex-review P0/P1 指摘・PR #189: バックエンド障害を入力不正として返すと
+        // （バックエンド障害を入力不正として返すと
         // 再試行・障害判定を誤らせる。また `TenantWriteError` の `Display`/`Debug` は
         // 原因を秘匿する契約のため、detail には原因を一切展開せず固定文言に留める）。
         _ => SqlSurfaceError::Internal {
@@ -6060,37 +5761,26 @@ pub(crate) fn map_write_error(
     }
 }
 
-/// 述語つき `DELETE FROM <table> WHERE ... USING OPERATION_ID '<id>'`
-/// （SQL-19・TASK-192、Issue #871）の実行本体。唯一の到達経路は
-/// `core.rs::EngineCore` の `DELETE` 分岐（述語形。
-/// `EngineCore::execute_predicate_delete_form`）。`pub(crate)`（`execute_file_insert`
-/// と同じ理由でクレート外へ公開しない）。
+/// 述語つき `DELETE FROM <table> WHERE ... USING OPERATION_ID '<id>'`（SQL-19）の実行本体で、
+/// [`execute_predicate_delete`] の明示トランザクション（SQL-31）対応版。唯一の到達経路は `core.rs::EngineCore` の
+/// `DELETE` 分岐（`EngineCore::execute_predicate_delete_form`）。`pub(crate)`（`execute_file_insert` と同じ理由で
+/// クレート外へ公開しない）。
 ///
-/// `content_hash_value` は呼び出し元（`core.rs`）が束縛の直前に
-/// `recovery::content_hash::for_delete_where` で 1 回だけ計算した値を渡す
-/// （計算位置の詳細は `docs/design/predicate-dml-exec.md` 参照）。`schema` は
-/// 呼び出し元が既に取得済みのスキーマ（`bind_predicate_delete` と同一のもの）を
-/// 渡し、`tenant::delete_rows_where_unchecked` の `expected_schema` 照合へ
-/// 引き継ぐ（並行 `ALTER TABLE` 検知。`upsert_typed_rows_unchecked` と同じ判断）。
-///
-/// `WHERE` 述語の評価は `sql/scan.rs::execute_scan` の走査ループと同一の意味論
-/// （`declarative_filter::matches_all` → 各 `expr_filters` を `ExprProgram::eval`。
-/// `dim == 0`（`VECTOR` 列が NULL）の行を式が実際に参照する場合は `eval` 自身が
-/// `ExprValue::Null` を返し非該当扱いになる。第 2 の述語評価器を作らない）を、
-/// 候補行列挙のクロージャとして `tenant::delete_rows_where_unchecked` へ注入する。
-///
-/// `max_affected_rows` は呼び出し元（`core.rs::execute_predicate_delete_form`）が
-/// `EngineCore::dml_limits.max_affected_rows` から渡す 1 文あたり影響行数上限
-/// （Issue #997・オーナー判断の改訂〔2026-09-27〕。`None`＝上限なし・既定。
-/// `Some(limit)`＝`wire-server` の `--max-dml-affected-rows` で明示指定した値。
-/// プロセス全体で起動時に 1 回だけ設定する契約——`execute_predicate_update` と
-/// 同じ上限判定 API [`crate::sql::parser::check_dml_affected_rows_with_limit`]
-/// を共有する）。
-/// [`execute_predicate_delete`] の本体（明示トランザクション対応版。SQL-31・TASK-221、Issue #1179）。
-/// `target` が `InTxn` の場合は呼び出し元（`core::EngineCore::execute_in_active_txn`）が
-/// 保持する共有 `redb::WriteTransaction` へ書き込み、commit は行わない
-/// （`COMMIT`／`ROLLBACK` 文が一括で行う）。`Autocommit` は [`execute_predicate_delete`] と
-/// ビット同一の挙動を保つ。
+/// - `target`: `InTxn` なら呼び出し元（`core::EngineCore::execute_in_active_txn`）が保持する共有
+///   `redb::WriteTransaction` へ書き込み、commit しない（`COMMIT`／`ROLLBACK` 文が一括で行う）。
+///   `Autocommit` は [`execute_predicate_delete`] とビット同一の挙動。
+/// - `content_hash_value`: 呼び出し元（`core.rs`）が束縛の直前に `recovery::content_hash::for_delete_where` で
+///   1 回だけ計算した値（`docs/design/predicate-dml-exec.md` 参照）。
+/// - `schema`: 呼び出し元が取得済みのスキーマ（`bind_predicate_delete` と同一）。
+///   `tenant::delete_rows_where_unchecked` の `expected_schema` 照合へ引き継ぎ、並行 `ALTER TABLE` を検知する。
+/// - `WHERE` 述語の評価: `sql/scan.rs::execute_scan` の走査ループと同一の意味論（`declarative_filter::matches_all`
+///   → 各 `expr_filters` を `ExprProgram::eval`。第 2 の述語評価器を作らない）で、候補行列挙のクロージャとして
+///   `tenant::delete_rows_where_unchecked` へ注入する。`dim == 0`（`VECTOR` 列が NULL）の行を式が参照する
+///   場合は `eval` 自身が `ExprValue::Null` を返し非該当になる。
+/// - `max_affected_rows`: 呼び出し元が `EngineCore::dml_limits.max_affected_rows` から渡す 1 文あたり影響行数上限。
+///   `None`＝上限なし・既定、`Some(limit)`＝`wire-server` の `--max-dml-affected-rows` で明示指定した値
+///   （プロセス起動時に 1 回だけ設定する契約）。判定 API [`crate::sql::parser::check_dml_affected_rows_with_limit`]
+///   は `execute_predicate_update` と共有する。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_predicate_delete_in(
     target: crate::tenant::WriteTarget<'_>,
@@ -6208,9 +5898,8 @@ pub(crate) fn run_where_predicate<R>(
                 let references_embedding = udf_call::references_embedding(expr);
                 // `dim == 0`（`VECTOR` 列が NULL）の行の NULL 伝播は `program.eval`
                 // 自身（`ExprStep::PushVector` の空スライス判定。`sql::expr_program`
-                // 参照）が行う（codex-review P1 指摘対応: 静的な式木走査による事前
-                // 除外は `CASE` の選ばれない分岐に embedding 参照があるだけの行まで
-                // 誤って除外していたため撤去し、評価時点の判定へ一本化した）。
+                // 参照）が行う（静的な式木走査による事前除外は `CASE` の選ばれない分岐に embedding
+                // 参照があるだけの行まで誤って除外するため行わず、評価時点の判定へ一本化している）。
                 let embedding: &[f32] = if references_embedding {
                     candidate.embedding
                 } else {
@@ -6661,33 +6350,24 @@ pub(crate) fn execute_predicate_update_partitioned(
     }
 }
 
-/// NoSQL 表層（`wire-server::http::query::insert`。Issue #771・TASK-178・NOSQL-6）
-/// の `insert` op が `rows` 配列全体を 1 つの `operation_id` に対応づけて書き込む
-/// ための複数行版。SQL-10 の [`execute_insert`]（1 呼び出し = 1 台帳エントリ）とは
-/// 異なり、`bounds` 全体を単一の write トランザクション・単一の台帳エントリへ
-/// まとめる（`crate::tenant::insert_typed_rows_unchecked`／
-/// `crate::recovery::content_hash::for_typed_insert_batch` のドキュメント参照）。
+/// NoSQL 表層（`wire-server::http::query::insert`。NOSQL-6）の `insert` op が `rows` 配列全体を 1 つの
+/// `operation_id` に対応づけて書き込むための複数行版。[`execute_insert`]（1 呼び出し = 1 台帳エントリ）と
+/// 異なり、`bounds` 全体を単一の write トランザクション・単一の台帳エントリへまとめる
+/// （`crate::tenant::insert_typed_rows_unchecked`／`crate::recovery::content_hash::for_typed_insert_batch` 参照）。
 ///
-/// `bounds` は呼び出し元（wire-server）が JSON `rows[*]` を `BoundInsert` へ
-/// 束縛した結果。以下を呼び出し元の責務としてではなく、ここで検証する
-/// （engine クレート外から `BoundInsert` を直接構築してガード・整合性検査を
+/// `bounds` は呼び出し元（wire-server）が JSON `rows[*]` を `BoundInsert` へ束縛した結果。次の検証は
+/// 呼び出し元の責務にせずここで行う（engine クレート外から `BoundInsert` を直接構築してガード・整合性検査を
 /// 迂回できる経路を作らないため。`execute_insert` と同じ設計判断）:
 ///
-/// - `bounds` が空 → `22000`（`insert_typed_rows_unchecked` 自体は空バッチを
-///   `Ok(())` で受理するが、`rows: []` は NoSQL 表層の意味論として拒否する。
+/// - `bounds` が空 → `22000`（`rows: []` は NoSQL 表層の意味論として拒否する。
 ///   `core.rs::execute_bound_insert_in_session` の判定順序ドキュメント参照）
-/// - 全要素の `table`・`operation_id` が一致しない → `22000`（fail-closed。
-///   1 要求 = 1 テーブル・1 `operation_id` という契約を守る）
+/// - 全要素の `table`・`operation_id` が一致しない → `22000`（fail-closed。1 要求 = 1 テーブル・1 `operation_id`）
 ///
-/// `operation_id` 必須化ガード（TASK-92・RECOVER-1）は本関数が自己完結して
-/// 適用する（`bounds[0].operation_id` を代表値として使う。上記の一致検証により
-/// 全要素で同一であることが保証されている）。`bounds.len() == 1` は
-/// [`execute_insert`] へ委譲し、単行の NoSQL insert が SQL-10 単行 INSERT と
-/// 同一の台帳ハッシュ空間に属するようにする（表層を跨いだ再送も同じ
-/// `(tenant, table, operation_id)` キーで判定される）。
-///
-/// 可視性は [`execute_insert`] と同じく常に [`crate::storage::Visibility::Private`]
-/// に固定する（`Public` 既定は越境露出になるため。上記ドキュメント参照）。
+/// `operation_id` 必須化ガード（RECOVER-1）は本関数が自己完結して適用する（上記の一致検証により全要素で
+/// 同一の `bounds[0].operation_id` を代表値に使う）。`bounds.len() == 1` は [`execute_insert`] へ委譲し、
+/// 単行の NoSQL insert が SQL-10 単行 INSERT と同一の台帳ハッシュ空間（`(tenant, table, operation_id)` キー）に
+/// 属するようにする。可視性は [`execute_insert`] と同じく常に [`crate::storage::Visibility::Private`] に固定する
+/// （`Public` 既定は越境露出になるため）。
 pub fn execute_insert_batch(
     storage: &crate::storage::Storage,
     ctx: &PolicyContext,
@@ -6698,9 +6378,8 @@ pub fn execute_insert_batch(
 }
 
 /// [`execute_insert_batch`] の実体（`pub(crate)`）。`expected_schema` を追加で
-/// 受け取る点のみが異なる（codex-review P1 指摘・PR #823。[`execute_insert_with_schema`]
-/// のドキュメント参照。[`execute_insert_batch`] 自身は Issue #771 で公開 API へ
-/// 昇格済みのためシグネチャは変更しない）。呼び出し元は
+/// 受け取る点のみが異なる（[`execute_insert_with_schema`]
+/// のドキュメント参照。[`execute_insert_batch`] は公開 API のためシグネチャは変更しない）。呼び出し元は
 /// `core::EngineCore::execute_bound_insert_in_session`（NoSQL 表層 `rows[]`・
 /// NOSQL-6・TASK-178）と `core::EngineCore::execute_insert_form` の `RowBatch`
 /// 分岐（SQL 表層の複数行 `VALUES`・SQL-16・TASK-190・Issue #863）の 2 箇所
@@ -7048,7 +6727,7 @@ pub(crate) fn execute_insert_returning_in(
     // `None`（該当トリガがあれば `0A000`）。
     triggers: Option<&crate::trigger::TriggerRuntime>,
 ) -> Result<ReturningOutcome, SqlSurfaceError> {
-    // codex-review Low 指摘（PR #873）対応: `column_meta`・`project_row` は
+    // `column_meta`・`project_row` は
     // いずれも `bounds`（呼び出し元が既に束縛済みの書き込み予定値）・
     // `projection`・`schema`・`ctx` のみに依存する純粋な計算（redb I/O を
     // 伴わない）であり、`returning_bug`／`54000`（バイト予算超過）以外では
@@ -7058,8 +6737,7 @@ pub(crate) fn execute_insert_returning_in(
     // 実体が write トランザクション内でしか得られないため `project_row` を
     // 書き込みより前には呼べず、`tenant::delete_row_impl` の `project`
     // コールバックとして commit の**前**（トランザクション内）に呼ばせる、
-    // 同じ目的の別経路を使う。codex-review P1 指摘・PR #991 対応。
-    // ドキュメント参照）。
+    // 同じ目的の別経路を使う。ドキュメント参照）。
     let columns = crate::sql::returning::column_meta(returning, schema)?;
     // 挿入行の可視性は書き込み側（`execute_insert_batch_with_schema_in` が渡す
     // `Visibility::Private`）と同じ値で判定する。不可視なら書き込み**前**に `XX000`
@@ -7244,35 +6922,21 @@ pub(crate) fn execute_insert_returning_in(
 }
 
 /// SQL 表層 `INSERT INTO <table> (...) VALUES (...)[, ...] ON CONFLICT (id)
-/// DO NOTHING | DO UPDATE SET ... USING OPERATION_ID '<id>'`（SQL-20、
-/// TASK-193、Issue #872）の実行入口。`bound`（`sql::parser::bind_insert_form`
-/// の `Upsert` 分岐が束縛済み）を `crate::tenant::upsert_typed_rows_unchecked`
-/// へ委譲する（[`execute_insert`]・[`execute_insert_batch`] と同じ設計）。
+/// DO NOTHING | DO UPDATE SET ... USING OPERATION_ID '<id>'`（SQL-20）の実行入口。`bound`
+/// （`sql::parser::bind_insert_form` の `Upsert` 分岐が束縛済み）を
+/// `crate::tenant::upsert_typed_rows_unchecked` へ委譲する（[`execute_insert`]・
+/// [`execute_insert_batch`] と同じ設計）。
 ///
-/// **衝突判定スコープ・応答意味論**: `docs/design/sql-upsert.md` 参照。行 `id`
-/// 衝突は本構文では常に `DO NOTHING`／`DO UPDATE` のいずれかへ分岐し、行制約
-/// 由来の [`SqlSurfaceError::IdConflict`]（`23505`）は構造的に到達しない
-/// （テナント名前空間化された物理キー内の衝突は必ずこの経路で処理される）。
-/// `InsertOutcome::rows_affected` は「新規挿入した行数＋更新した行数」（全行
-/// `DO NOTHING` で衝突した場合は `0`）。
-///
-/// `ledger_mode` の解決・`operation_id` 必須化ガード（TASK-92・RECOVER-1）は
-/// [`execute_insert`] と同じ契約。
-///
-/// `bound_schema` は `bound`（`BoundUpsert`）の列インデックス（`DO UPDATE SET`
-/// の対象列・`EXCLUDED` 参照列を含む）を解決した時点のスキーマを**必須**で
-/// 受け取る（`Option` ではない。codex-review P1 指摘・PR #990。
-/// [`execute_insert_with_schema`]・[`execute_insert_batch_with_schema`] は
-/// `Option<&TableSchema>`（`None` を許す `pub` 経由路が存在するが、それらは
-/// Issue #730・#823 で既に確定した既存契約であり本 PR の対象外）だが、
-/// `execute_upsert` は本 PR（Issue #872）で新設される唯一の公開入口であり
-/// 後方互換の制約が無いため、スキーマ照合を省略できる経路をそもそも作らない
-/// 設計にする。これが無いと、束縛後・書き込み前に同名テーブルが `DROP`・
-/// 再作成され列の宣言順・型が入れ替わった場合、`DO UPDATE SET` の列インデックス
-/// が別の列を指したまま `crate::tenant::upsert_typed_rows_unchecked` へ渡り、
-/// 意図しない列を更新し得る（TOCTOU）。呼び出し元は必ず「束縛直前に取得した
-/// スキーマ」を渡すこと（`core::EngineCore::execute_insert_sql` の唯一の
-/// 呼び出し元を参照）。
+/// - 衝突判定スコープ・応答意味論: `docs/design/sql-upsert.md` 参照。行 `id` 衝突は常に `DO NOTHING`／
+///   `DO UPDATE` のいずれかへ分岐し、[`SqlSurfaceError::IdConflict`]（`23505`）は構造的に到達しない。
+///   `InsertOutcome::rows_affected` は「新規挿入した行数＋更新した行数」（全行 `DO NOTHING` で衝突した
+///   場合は `0`）。
+/// - `ledger_mode` の解決・`operation_id` 必須化ガード（RECOVER-1）は [`execute_insert`] と同じ契約。
+/// - `bound_schema`: `bound` の列インデックス（`DO UPDATE SET` の対象列・`EXCLUDED` 参照列を含む）を
+///   解決した時点のスキーマを**必須**で受け取る（`Option` ではない）。スキーマ照合を省略できる経路を
+///   作らないのは、束縛後・書き込み前に同名テーブルが `DROP`・再作成されて列の宣言順・型が入れ替わると、
+///   列インデックスが別の列を指したまま意図しない列を更新し得る（TOCTOU）ため。呼び出し元は必ず
+///   「束縛直前に取得したスキーマ」を渡すこと（唯一の呼び出し元は `core::EngineCore::execute_insert_sql`）。
 pub fn execute_upsert(
     storage: &crate::storage::Storage,
     ctx: &PolicyContext,
@@ -7528,27 +7192,20 @@ fn execute_upsert_inner(
         })
 }
 
-/// ファイル形 `INSERT`（TASK-120・対象ビヘイビア: INDEX-1, INDEX-2）を実行する。
-/// `sql::parser::bind_insert_form` が判別した `BoundFileInsert` を受け取り、
-/// `incremental::index_file` へ委譲する。`embedder` が未設定（`None`）の場合は
-/// fail-closed に拒否する（意味のないベクトルが黙って索引化される fail-open を
-/// 防ぐ。`core.rs::EngineCore` モジュールドキュメント参照）。
+/// ファイル形 `INSERT`（INDEX-1, INDEX-2）を実行する。`sql::parser::bind_insert_form` が判別した
+/// `BoundFileInsert` を受け取り、`incremental::index_file` へ委譲する。`embedder` が未設定（`None`）の
+/// 場合は fail-closed に拒否する（意味のないベクトルが黙って索引化されるのを防ぐ）。
 ///
-/// `IncrementalError` → `SqlSurfaceError` の写像をここに集約する（他の SQL 表層
-/// エラー写像と同じ「呼び出し元の型で fail-closed に丸める」方針。security.md
-/// 「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」対応）。
-/// 可視性: `operation_id` 必須化ガード（TASK-92・RECOVER-1）は呼び出し元
-/// `core::EngineCore::execute_insert_sql` が `sql::allowlist::validate_insert` 経由で
-/// 適用済みであり、本関数自体はガードを持たない。クレート外へ公開すると
-/// `BoundFileInsert` を直接構築してガードを迂回できるため `pub(crate)` に閉じる
-/// （codex-review P1 指摘・PR #221。security.md P0）。行形 `INSERT`
-/// （[`execute_insert`]）はガードを関数内部で自己完結して適用するため
-/// Issue #730 で公開 API へ昇格した対比がある（本関数は対象外のまま）。
-/// 明示トランザクション対応（Issue #1353・SQL-31・TASK-221）: `target` が `InTxn` の場合、
-/// 置換書き込みは呼び出し元（`sql::transaction`）が保持する共有 write トランザクションへ行い
-/// commit しない。チャンク化段階のスキーマ（ベクトル次元）は `InTxn` なら同じ共有 write トランザクションから
-/// 読む（Issue #3548・SQL-80: 同じ Tx の `ALTER TABLE` 等の DDL を反映する。確定済みカタログは読まない）。
-/// `storage` は `Autocommit` のチャンク化段階のスキーマ取得用で、`Autocommit` は従来どおり 1 文 1 トランザクション。
+/// - エラー: `IncrementalError` → `SqlSurfaceError` の写像をここに集約し、呼び出し元の型で fail-closed に
+///   丸める（エラー経由で他テナントのデータ・存在情報を漏らさない。security.md）。
+/// - 可視性: `operation_id` 必須化ガード（RECOVER-1）は呼び出し元 `core::EngineCore::execute_insert_sql` が
+///   `sql::allowlist::validate_insert` 経由で適用済みで、本関数はガードを持たない。クレート外へ公開すると
+///   `BoundFileInsert` を直接構築してガードを迂回できるため `pub(crate)` に閉じる（security.md P0）。
+///   行形 `INSERT`（[`execute_insert`]）はガードを関数内部で適用するため公開 API である。
+/// - トランザクション: `target` が `InTxn` なら置換書き込みは呼び出し元（`sql::transaction`）が保持する
+///   共有 write トランザクションへ行い commit しない。チャンク化段階のスキーマ（ベクトル次元）も同じ
+///   トランザクションから読む（SQL-80。同じ Tx の DDL を反映する。確定済みカタログは読まない）。
+///   `storage` は `Autocommit` のスキーマ取得用で、`Autocommit` は 1 文 1 トランザクション。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_file_insert(
     target: crate::tenant::WriteTarget<'_>,
@@ -7611,7 +7268,7 @@ fn map_incremental_error(e: crate::incremental::IncrementalError) -> SqlSurfaceE
     match e {
         IncrementalError::ChunkingTooLarge(detail) => SqlSurfaceError::payload_too_large(detail),
         // サーバー構成の誤り・メモリ逼迫はクライアント入力起因の `54000` ではなく
-        // 内部失敗 `XX000` として返す（Cursor Bugbot 指摘・PR #221）。
+        // 内部失敗 `XX000` として返す。
         IncrementalError::Internal(detail) => SqlSurfaceError::Internal {
             detail: detail.to_string(),
         },
@@ -7674,8 +7331,7 @@ fn map_incremental_error(e: crate::incremental::IncrementalError) -> SqlSurfaceE
         IncrementalError::Write(TenantWriteError::CheckViolation { constraint }) => {
             SqlSurfaceError::check_violation(constraint)
         }
-        // オーナー判断（2026-09-28・Issue #1075、ERR-6・SQL-26・TABLE-16
-        // ポインタ）: 行形 INSERT（[`map_write_error`]）と同じく、ファイル形
+        // ERR-6・SQL-26・TABLE-16: 行形 INSERT（[`map_write_error`]）と同じく、ファイル形
         // INSERT でも通常の式評価と同じ `SqlSurfaceError` をそのまま透過する
         // （`_` 節の `XX000` へ丸めない）。
         IncrementalError::Write(TenantWriteError::CheckEvaluationFailed(inner)) => inner,
@@ -7936,7 +7592,7 @@ mod tests {
         assert!(run(vec![dh(1, 0.2)]).is_ok());
     }
 
-    /// Issue #3217 レビュー指摘: ノルム² は adapter 構築では計算せず、全走査経路に入った時点で
+    /// ノルム² は adapter 構築では計算せず、全走査経路に入った時点で
     /// 初めて計算する（構築のみ・`dense_slots` 部分集合経路では計算しない）。
     #[test]
     fn cosine_dense_adapter_computes_norms_lazily_only_on_full_scan() {
@@ -8088,8 +7744,7 @@ mod tests {
         }
     }
 
-    // Issue #56 レビュー指摘対応・codex P1 の 2 件（`decode_scalar_columns` の
-    // 無制限保持・`embedding.to_vec()` の abort し得る確保）に対する境界値テスト。
+    // 全列の無制限保持・`embedding.to_vec()` の abort し得る確保に対する境界値テスト。
     // 本体（`execute_statement`）を通した巨大データでの再現は非現実的なため、
     // 上限判定を担う純粋関数を直接検証する（`arena.rs`・`sparse.rs` の
     // 境界値テストと同方針）。
@@ -8100,9 +7755,8 @@ mod tests {
     }
 
     /// [`try_alloc_array_for_budget`] は要素数だけでなく TEXT 要素の実体
-    /// バイト量（`ArrayRef::payload_bytes`）を予算に計上する（Issue #888
-    /// レビュー指摘対応: `count * size_of::<String>()` のみでは大きな TEXT
-    /// 要素を持つ配列の実バイト量を過小評価し、予算検証を迂回できてしまう）。
+    /// バイト量（`ArrayRef::payload_bytes`）を予算に計上する（`count * size_of::<String>()` のみでは
+    /// 大きな TEXT 要素を持つ配列の実バイト量を過小評価し、予算検証を迂回できてしまう）。
     #[test]
     fn try_alloc_array_for_budget_counts_text_element_payload_bytes() {
         let schema = crate::catalog::TableSchema::new(
@@ -8155,20 +7809,20 @@ mod tests {
         ));
     }
 
-    // codex-review 指摘（PRRT_kwDOUAKASM6cPLHE）の回帰テスト: `!scalar_prefilter`
+    // 回帰テスト: `!scalar_prefilter`
     // の precision 経路で可視集合が `core::MAX_SEARCH_K` を超えるかどうかの判定
     // （`k_eff` クランプにより完全な順位列を構築できなくなる境界）。本体
     // （`execute_statement`）を `MAX_SEARCH_K` 超の巨大データで再現するのは
     // 非現実的なため、上限判定を担う純粋関数を直接検証する（`try_accumulate_budget`
     // と同方針）。
 
-    // codex-review P1・Bugbot 指摘（PR #991）の回帰テスト: DELETE RETURNING が
+    // 回帰テスト: DELETE RETURNING が
     // 削除直前の既存行を捕捉する際のデコード失敗（`tenant::TenantWriteError::
     // CapturedRowDecodeFailed`）は、送信されたクライアント入力の不正ではなく
     // サーバー内部事象のため、`22000`（`insert rejected: invalid row`）ではなく
-    // `XX000`（内部事象）へ写像されなければならない。旧実装は
-    // `TenantWriteError::Storage`/`Catalog(Invalid)` を共用していたため
-    // `map_insert_write_error` の `22000` アームに誤って丸め込まれていた。
+    // `XX000`（内部事象）へ写像されなければならない
+    // （`TenantWriteError::Storage`/`Catalog(Invalid)` 用の `map_insert_write_error` の `22000` アームへ
+    // 丸め込まない）。
     #[test]
     fn map_insert_write_error_maps_captured_row_decode_failed_to_internal_not_invalid_input() {
         let mapped =
@@ -8251,7 +7905,7 @@ mod tests {
         assert!(cloned.is_empty());
     }
 
-    // codex-review P1 指摘（PR #823）の回帰テスト: `execute_insert_batch_with_schema`／
+    // 回帰テスト: `execute_insert_batch_with_schema`／
     // `execute_insert_with_schema`（`core::EngineCore::execute_bound_insert_in_session`
     // の実書き込み経路。`tenant::insert_typed_row_unchecked`／
     // `insert_typed_rows_unchecked` のドキュメント参照）が、`expected_schema` に
@@ -8409,7 +8063,7 @@ mod tests {
             assert_eq!(err.wire_code(), "22000");
         }
 
-        // codex-review P1 指摘（PR #990・Issue #872）の回帰テスト: `execute_upsert`
+        // 回帰テスト: `execute_upsert`
         // は `bound_schema` を必須引数（`Option` ではない）として要求し、
         // `DO UPDATE SET` の対象列インデックスを解決した束縛時点のスキーマと、
         // write トランザクション内で再取得した実際のスキーマとの不一致を検出する。
