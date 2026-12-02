@@ -19779,6 +19779,48 @@ pub(crate) fn relation_or_sequence_exists_in<R: crate::storage::read_source::Rea
     sequence::sequence_exists_in(src, key)
 }
 
+impl Storage {
+    /// `DROP TABLE ... CASCADE` の依存の閉包に matview が入るかを共有 write txn 上で読み取る（Issue #3746）。
+    /// Tx 内の SCHEMA 配下の `DROP TABLE` が、matview を道連れにする形を何も書く前に拒否するための読み取り専用の窓口
+    /// （`txn_ddl.rs` の `DropTable` の腕が呼ぶ。matview の道連れは #3632・#3703 が未決のため先取りしない）。
+    /// 実在する表だけを根にし（不在・種別違いは本体の判定に任せる）、本体と同じ `enumerate_drop_dependents_with`
+    /// （中断確認つき）で閉包を取る。依存を正確に検証できない（`conservative`）ときは本体が `2BP01` にするため偽を返す。
+    /// 列挙の失敗は呼び出し元が本体と同じ写像で伝える。何も書かない。
+    pub(crate) fn drop_tables_cascade_reaches_matview_in_txn(
+        &self,
+        write_txn: &redb::WriteTransaction,
+        table_names: &[String],
+    ) -> Result<bool> {
+        let mut roots: Vec<dependency::DropTarget> = Vec::new();
+        for name in table_names {
+            validate_relation_key(name)?;
+            if view_exists_in_txn(write_txn, name)?
+                || index_name_exists_in_txn(write_txn, name)?
+                || materialized_view_exists_in_txn(write_txn, name)?
+                || sequence::sequence_exists_in_txn(write_txn, name)?
+                || !table_exists_in_txn(write_txn, name)?
+            {
+                continue;
+            }
+            let root = dependency::DropTarget::Table(name.clone());
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        if roots.is_empty() {
+            return Ok(false);
+        }
+        let closure = dependency::enumerate_drop_dependents_with(write_txn, &roots, true)?;
+        if closure.conservative {
+            return Ok(false);
+        }
+        Ok(closure
+            .objects
+            .iter()
+            .any(|o| matches!(o, dependency::DependentObject::MaterializedView { .. })))
+    }
+}
+
 /// 読み取り源にあるビュー・matview・SEQUENCE のキー（裸の名前または内部キー `#<schema_id>.<name>`）を
 /// 列挙する（Issue #3546。`sql::txn_overlay` が DDL を積んだ Tx の write txn から、確定済みカタログに
 /// まだ無い非表の関係を名前解決へ見せるために使う。表は重ね見のスキーマが別に担う）。

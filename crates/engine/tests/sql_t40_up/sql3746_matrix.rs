@@ -1,0 +1,461 @@
+//! 明示トランザクション内の SCHEMA 配下の `DROP TABLE`（SQL-80・TABLE-27 のポインタ、Issue #3746。設計記録:
+//! `docs/design/explicit-transaction.md`「#3746 の実装記録」）の結合テスト（形・解決・巻き戻し・所有 SEQUENCE）。
+//!
+//! 基準は autocommit の同じ文（結果の表示と、COMMIT 後の各表の状態）。後続文の解決（P0: `search_path = s, public` で
+//! `s.t` を消した後に未修飾の `t` が `public.t` へ流れない）は全入口（簡易・拡張・Parse 済みの再利用）で固定する。
+
+use crate::sql3746_common::*;
+
+const SQL_AFTER: &str = "0A000";
+const MSG_AFTER: &str = "not supported inside an explicit transaction: this statement is not supported after dropping a table inside a schema in a transaction block yet";
+const MSG_MATVIEW: &str = "not supported inside an explicit transaction: DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet";
+
+/// SCHEMA `s`（`t`・`u`）と public（`p`・`t`）。行は `s.t`=[1,2]・`s.u`=[1]・`public.p`=[7]・`public.t`=[100]。
+fn prepare(core: &engine::core::EngineCore) {
+    auto_ok(core, "CREATE SCHEMA s");
+    auto_ok(core, CREATE_ST);
+    auto_ok(core, "CREATE TABLE s.u (id BIGINT PRIMARY KEY, body TEXT)");
+    auto_ok(
+        core,
+        "CREATE TABLE public.p (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    auto_ok(
+        core,
+        "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
+    );
+    auto_ok(core, "INSERT INTO s.t (id, body) VALUES (1, 'a'), (2, 'b')");
+    auto_ok(core, "INSERT INTO s.u (id, body) VALUES (1, 'a')");
+    auto_ok(core, "INSERT INTO public.p (id, body) VALUES (7, 'p')");
+    auto_ok(core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
+}
+
+/// 各表の COMMIT 後の状態（行の id か SQLSTATE）。
+fn states(core: &engine::core::EngineCore) -> String {
+    ["s.t", "s.u", "public.p", "public.t"]
+        .iter()
+        .map(|t| format!("{t}={:?}", ids_of(core, "alice", t)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 形の表: 1 表・複数・public 混在・`IF EXISTS`（全部不在・一部不在）・不在・不在の SCHEMA。結果と COMMIT 後の状態が
+/// autocommit と一致し、絶対値（先頭に挙げた期待）とも一致する。
+#[test]
+fn forms_match_autocommit_and_absolute_values() {
+    let forms: [(&str, &str, &str); 8] = [
+        (
+            "DROP TABLE s.t",
+            "ok DROP TABLE skipped=false",
+            "s.t=Err(\"42P01\") s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE s.t, s.u",
+            "ok DROP TABLE skipped=false",
+            "s.t=Err(\"42P01\") s.u=Err(\"42P01\") public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE s.t, public.p",
+            "ok DROP TABLE skipped=false",
+            "s.t=Err(\"42P01\") s.u=Ok([1]) public.p=Err(\"42P01\") public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE IF EXISTS s.nosuch",
+            "ok DROP TABLE skipped=true",
+            "s.t=Ok([1, 2]) s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE IF EXISTS s.t, s.nosuch",
+            "ok DROP TABLE skipped=false",
+            "s.t=Err(\"42P01\") s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE s.nosuch",
+            "",
+            "s.t=Ok([1, 2]) s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE nosuch.t",
+            "",
+            "s.t=Ok([1, 2]) s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+        (
+            "DROP TABLE IF EXISTS nosuch.t",
+            "",
+            "s.t=Ok([1, 2]) s.u=Ok([1]) public.p=Ok([7]) public.t=Ok([100])",
+        ),
+    ];
+    for (sql, abs_result, abs_state) in forms {
+        let (base, _g1) = new_core("sql3746-form-base");
+        prepare(&base);
+        let r_base = shown(&auto_as(&base, "alice", sql));
+        let s_base = states(&base);
+
+        let (core, _g2) = new_core("sql3746-form-tx");
+        prepare(&core);
+        let (mut session, mut txn) = begin_session(&core, None);
+        let r = tx(&core, &mut session, &mut txn, sql);
+        let ok = r.is_ok();
+        let r_tx = shown(&r);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            if ok { "COMMIT" } else { "ROLLBACK" },
+        );
+        let s_tx = states(&core);
+        assert_eq!(r_tx, r_base, "{sql}: result");
+        assert_eq!(s_tx, s_base, "{sql}: state");
+        if !abs_result.is_empty() {
+            assert_eq!(r_tx, abs_result, "{sql}: absolute result");
+        } else {
+            assert!(!ok, "{sql}: absolute rejection");
+        }
+        assert_eq!(s_tx, abs_state, "{sql}: absolute state");
+    }
+}
+
+/// 全部 skip の `IF EXISTS` は何も変えないため後続文を閉じない（印を立てない）。
+#[test]
+fn if_exists_all_skipped_keeps_the_transaction_open() {
+    let (core, _g) = new_core("sql3746-skip");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "DROP TABLE IF EXISTS s.nosuch",
+    );
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+}
+
+/// RESTRICT は依存（ビュー・外部キー）で `2BP01`、CASCADE は連鎖して消える。autocommit と一致する。
+#[test]
+fn restrict_and_cascade_match_autocommit() {
+    for setup in [
+        "CREATE VIEW s.v AS SELECT id FROM s.t",
+        "CREATE TABLE s.c (id BIGINT PRIMARY KEY, p BIGINT REFERENCES s.t (id))",
+    ] {
+        for sql in [
+            "DROP TABLE s.t",
+            "DROP TABLE s.t RESTRICT",
+            "DROP TABLE s.t CASCADE",
+        ] {
+            let probe = |core: &engine::core::EngineCore| {
+                format!(
+                    "{} {:?} {:?}",
+                    states(core),
+                    ids_of(core, "alice", "s.v").is_ok(),
+                    ids_of(core, "alice", "s.c").is_ok()
+                )
+            };
+            let (base, _g1) = new_core("sql3746-dep-base");
+            prepare(&base);
+            auto_ok(&base, setup);
+            let r_base = shown(&auto_as(&base, "alice", sql));
+            let s_base = probe(&base);
+
+            let (core, _g2) = new_core("sql3746-dep-tx");
+            prepare(&core);
+            auto_ok(&core, setup);
+            let (mut session, mut txn) = begin_session(&core, None);
+            let r = tx(&core, &mut session, &mut txn, sql);
+            let ok = r.is_ok();
+            let r_tx = shown(&r);
+            tx_ok(
+                &core,
+                &mut session,
+                &mut txn,
+                if ok { "COMMIT" } else { "ROLLBACK" },
+            );
+            assert_eq!(r_tx, r_base, "{setup} / {sql}");
+            assert_eq!(probe(&core), s_base, "{setup} / {sql}");
+            if sql.ends_with("CASCADE") {
+                assert!(ok, "{setup} / {sql}: cascade succeeds");
+                assert_eq!(ids_of(&core, "alice", "s.t"), Err("42P01".to_string()));
+            } else {
+                assert!(r_tx.starts_with("2BP01"), "{setup} / {sql}: {r_tx}");
+                assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+            }
+        }
+    }
+}
+
+/// matview を道連れにする CASCADE は固定文言の `0A000`（名前を含まない）。何も書かず、`ROLLBACK TO` で復帰できる。
+/// RESTRICT は autocommit と同じ `2BP01`。受け皿は #3632・#3703。
+// tracked: #3703
+#[test]
+fn cascade_reaching_a_matview_is_rejected_without_writes() {
+    let (core, _g) = new_core("sql3746-matview");
+    prepare(&core);
+    auto_ok(&core, "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t");
+    let restrict_base = shown(&auto_as(&core, "alice", "DROP TABLE s.t"));
+    assert!(restrict_base.starts_with("2BP01"), "{restrict_base}");
+
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    let r = tx(&core, &mut session, &mut txn, "DROP TABLE s.t CASCADE");
+    assert_eq!(shown(&r), format!("0A000: {MSG_MATVIEW}"));
+    assert_eq!(
+        txn.status(),
+        engine::sql::transaction::TransactionStatus::Failed
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    // 印を立てる前に返ったため、後続文は閉じていない（表は残り読める）。
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    let r = tx(&core, &mut session, &mut txn, "DROP TABLE s.t");
+    assert_eq!(shown(&r), restrict_base);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+}
+
+/// 同じ Tx で作った SCHEMA 配下の表も DROP でき、COMMIT 後には何も残らない。
+#[test]
+fn table_created_in_the_same_transaction_can_be_dropped() {
+    let (core, _g) = new_core("sql3746-same-txn");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, None);
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "CREATE TABLE s.n (id BIGINT PRIMARY KEY)",
+    );
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO s.n (id) VALUES (5)",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.n");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s.n"), Err("42P01".to_string()));
+}
+
+/// 後続文の入口: DROP の後の未修飾の文は `public.t` に触れず、固定文言の `0A000`。
+fn dropped_txn(
+    core: &engine::core::EngineCore,
+) -> (
+    engine::sql::mode::SessionState,
+    engine::sql::transaction::SessionTransaction<'_>,
+) {
+    let (mut session, mut txn) = begin_session(core, Some("s, public"));
+    tx_ok(core, &mut session, &mut txn, "DROP TABLE t");
+    (session, txn)
+}
+
+const AFTER_STATEMENTS: [&str; 14] = [
+    "SELECT id FROM t",
+    "SELECT id FROM public.t",
+    "INSERT INTO t (id, body) VALUES (5, 'x')",
+    "UPDATE t SET body = 'z'",
+    "DELETE FROM t",
+    "TRUNCATE t",
+    "ALTER TABLE t ADD COLUMN extra TEXT",
+    "CREATE INDEX i ON t (body)",
+    "GRANT SELECT ON t TO PUBLIC",
+    "DROP TABLE t",
+    "EXPLAIN SELECT id FROM t",
+    "CREATE TABLE t2 (id BIGINT PRIMARY KEY)",
+    "SELECT 1",
+    "CREATE SCHEMA s2",
+];
+
+/// P0: `search_path = s, public` で `s.t` を消した後の未修飾の `t` は `public.t` へ解決されず、後続の文は
+/// 簡易クエリ・拡張クエリの全入口で同じ固定文言の `0A000`。`public.t` は変わらない。
+#[test]
+fn later_statements_are_closed_and_never_touch_the_public_table() {
+    let (core, _g) = new_core("sql3746-resolve");
+    prepare(&core);
+    for sql in AFTER_STATEMENTS {
+        for extended in [false, true] {
+            let (mut session, mut txn) = dropped_txn(&core);
+            let r = if extended {
+                ext(&core, "alice", &mut session, &mut txn, sql)
+            } else {
+                tx(&core, &mut session, &mut txn, sql)
+            };
+            let e = r.expect_err(sql);
+            assert_eq!(e.wire_code(), SQL_AFTER, "{sql} ext={extended}");
+            assert_eq!(
+                format!("{}: {e}", e.wire_code()),
+                format!("{SQL_AFTER}: {MSG_AFTER}"),
+                "{sql} ext={extended}"
+            );
+            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        }
+    }
+    // どの拒否も `public.t`・`s.t` を変えない（ROLLBACK 済み）。
+    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+}
+
+/// Tx 制御・セッション変数の `SET`/`SHOW` は DROP の後も通る。
+#[test]
+fn transaction_control_and_session_variables_stay_available() {
+    let (core, _g) = new_core("sql3746-control");
+    prepare(&core);
+    let (mut session, mut txn) = dropped_txn(&core);
+    tx_ok(&core, &mut session, &mut txn, "SHOW search_path");
+    tx_ok(&core, &mut session, &mut txn, "SET search_path TO public");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT x");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO x");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    // COMMIT の後は autocommit で `s.t` が無く、未修飾の `t` は `public.t`（行 100）。
+    assert_eq!(ids_of(&core, "alice", "s.t"), Err("42P01".to_string()));
+    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+}
+
+/// 拡張クエリで DROP の前に Parse した文は、DROP の後に Bind・Execute しても `public.t` へ解決されない。
+#[test]
+fn statements_parsed_before_the_drop_do_not_resolve_to_the_public_table() {
+    let (core, _g) = new_core("sql3746-prepared");
+    prepare(&core);
+    for sql in [
+        "SELECT id FROM t",
+        "UPDATE t SET body = 'z'",
+        "DELETE FROM t",
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    ] {
+        let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+        let prepared = ext_parse(&core, &mut session, &mut txn, sql).expect(sql);
+        tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+        let r = ext_execute(&core, "alice", &mut session, &mut txn, &prepared);
+        assert_eq!(r.expect_err(sql).wire_code(), SQL_AFTER, "{sql}");
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    }
+    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+}
+
+/// 逆順の `search_path = public, s` では未修飾名は `public.t` で、`DROP TABLE s.t` の後も `public.t` を読める
+/// ...が、DROP の後は全文が閉じる（印は経路によらず厳格側）。`public.t` は変わらない。
+#[test]
+fn public_first_path_is_closed_as_well_after_a_schema_drop() {
+    let (core, _g) = new_core("sql3746-rev");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, Some("public, s"));
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        SQL_AFTER
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+}
+
+/// COMMIT・ROLLBACK・`ROLLBACK TO`（DDL の前・後）と戻した後の積み直し。印は `ROLLBACK TO` で DROP の前の時点へ戻る。
+#[test]
+fn rewind_matrix() {
+    let (core, _g) = new_core("sql3746-rewind");
+    prepare(&core);
+
+    // ROLLBACK: 何も変わらない。
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+
+    // DDL の前の savepoint へ戻すと、印も戻り、`t` は再び `s.t`。積み直して COMMIT すると消える。
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        SQL_AFTER
+    );
+    // 失敗した文で Tx は `Failed`。`ROLLBACK TO` で復帰する。
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "INSERT INTO t (id, body) VALUES (3, 'c')",
+    );
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Err("42P01".to_string()));
+    assert_eq!(ids_of(&core, "alice", "public.t"), Ok(vec![100]));
+}
+
+/// DROP の後の savepoint へ戻しても閉じたまま（印は DROP の後の時点を復元）。DROP の前の savepoint へ戻すと開く。
+#[test]
+fn rollback_to_after_the_drop_stays_closed() {
+    let (core, _g) = new_core("sql3746-rewind-after");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE t");
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT b");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO b");
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "SELECT id FROM t"),
+        SQL_AFTER
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    tx_ok(&core, &mut session, &mut txn, "SELECT id FROM t");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 失敗した文は部分適用を残さない（複数対象の途中の不在で全体が失敗）。
+#[test]
+fn failed_statement_leaves_no_partial_drop() {
+    let (core, _g) = new_core("sql3746-partial");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, None);
+    assert_eq!(
+        tx_code(&core, &mut session, &mut txn, "DROP TABLE s.t, s.nosuch"),
+        "42P01"
+    );
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![1, 2]));
+}
+
+/// 所有 SEQUENCE の現在値は ROLLBACK では変わらず、COMMIT の後だけ捨てられる（作り直すと 1 から）。
+#[test]
+fn owned_sequence_is_discarded_only_after_commit() {
+    let (core, _g) = new_core("sql3746-seq");
+    prepare(&core);
+    let create = "CREATE TABLE s.q (id BIGSERIAL PRIMARY KEY, body TEXT)";
+    auto_ok(&core, create);
+    auto_ok(&core, "INSERT INTO s.q (body) VALUES ('a'), ('b')");
+    assert_eq!(ids_of(&core, "alice", "s.q"), Ok(vec![1, 2]));
+
+    let (mut session, mut txn) = begin_session(&core, None);
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.q");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    auto_ok(&core, "INSERT INTO s.q (body) VALUES ('c')");
+    assert_eq!(ids_of(&core, "alice", "s.q"), Ok(vec![1, 2, 3]));
+
+    // ROLLBACK TO で取り消した DROP の SEQUENCE も捨てない。
+    let (mut session, mut txn) = begin_session(&core, None);
+    tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.q");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, "INSERT INTO s.q (body) VALUES ('d')");
+    assert_eq!(ids_of(&core, "alice", "s.q"), Ok(vec![1, 2, 3, 4]));
+
+    let (mut session, mut txn) = begin_session(&core, None);
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.q");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, create);
+    auto_ok(&core, "INSERT INTO s.q (body) VALUES ('x')");
+    assert_eq!(ids_of(&core, "alice", "s.q"), Ok(vec![1]));
+}
+
+/// COMMIT 後の同名の再作成は旧表の行を引き継がない（定義・行・索引・所有 SEQUENCE は同じ本体が消す）。
+#[test]
+fn recreate_after_commit_starts_clean() {
+    let (core, _g) = new_core("sql3746-recreate");
+    prepare(&core);
+    let (mut session, mut txn) = begin_session(&core, None);
+    tx_ok(&core, &mut session, &mut txn, "DROP TABLE s.t");
+    tx_ok(&core, &mut session, &mut txn, "COMMIT");
+    auto_ok(&core, CREATE_ST);
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![]));
+    auto_ok(&core, "INSERT INTO s.t (id, body) VALUES (9, 'n')");
+    assert_eq!(ids_of(&core, "alice", "s.t"), Ok(vec![9]));
+}

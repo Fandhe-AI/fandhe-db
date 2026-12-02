@@ -360,8 +360,9 @@ fn foreign_key_to_a_public_table_is_the_same_denial_as_autocommit() {
 
 /// P0: `search_path = s, public` で `public.t` が確定済みのとき、同じ Tx で `s.t` を作った後の未修飾名は
 /// `s.t` へ解決され、`public.t` は変わらない。変更系の DDL・GRANT は `0A000`（GRANT は `42501` の形もある。
-/// 同じ Tx で作った SCHEMA 配下の表への DDL は受け皿 #3533）。
-// tracked: #3533
+/// 同じ Tx で作った SCHEMA 配下の表への ALTER・GRANT は受け皿 #3699）。`DROP TABLE t` は Issue #3746 で受理し、
+/// `s.t` だけが消えて `public.t` は残る（後続文は閉じる。`sql3746_*` が固定する）。
+// tracked: #3699
 #[test]
 fn later_statements_never_touch_the_public_table_of_the_same_name() {
     let (core, _g) = new_core("sql3607-resolve");
@@ -373,7 +374,6 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
     auto_ok(&core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
     for sql in [
         "ALTER TABLE t ADD COLUMN extra TEXT",
-        "DROP TABLE t",
         "GRANT SELECT ON t TO PUBLIC",
     ] {
         let mut txn2 = core.new_session_transaction();
@@ -401,7 +401,7 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "SET search_path TO s, public",
     );
     tx_ok(&core, &mut session, &mut txn, CREATE_ST);
-    // Issue #3725: 索引 DDL は受理し、`s.t` に付いて `public.t` には付かない（`ALTER`・`DROP TABLE`・`GRANT` は拒否のまま）。
+    // Issue #3725: 索引 DDL は受理し、`s.t` に付いて `public.t` には付かない（`ALTER`・`GRANT` は拒否のまま。`DROP TABLE` は Issue #3746 で受理）。
     tx_ok(
         &core,
         &mut session,

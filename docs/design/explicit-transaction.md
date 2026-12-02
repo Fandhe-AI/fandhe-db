@@ -2835,7 +2835,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 
 ## #3725 の実装記録（Tx 内の SCHEMA 配下の索引 DDL と、write txn での SCHEMA 再判定の共通化。SQL-80・TABLE-27・TASK-349 のポインタ。親 #3699。#3607 の続き）
 
-- 受理する形: SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）への `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` と、SCHEMA 配下の索引の `DROP INDEX [IF EXISTS]`。表・索引ともにこれまで `0A000`（`schema_scoped_ddl_unsupported`）だった。DROP TABLE・ALTER TABLE・VIEW・SEQUENCE・DROP TYPE・SET SCHEMA は #3699 の後続の子の範囲で、従来の `0A000` のまま。
+- 受理する形: SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）への `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` と、SCHEMA 配下の索引の `DROP INDEX [IF EXISTS]`。表・索引ともにこれまで `0A000`（`schema_scoped_ddl_unsupported`）だった。DROP TABLE（Issue #3746 で受理）・ALTER TABLE・VIEW・SEQUENCE・DROP TYPE・SET SCHEMA は #3699 の後続の子の範囲で、従来の `0A000` のまま。
 - 判定順: DDL 権限（`42501`）→ writer の取得 → 共通再判定（SCHEMA の生存 → USAGE）→ 名前衝突の判定 → DDL 印 → 本体。再判定の失敗は印の前に返るため、`ROLLBACK TO` で戻れる。
 - 共通関数: `EngineCore::recheck_schema_target_in_write_txn`（`core/txn_ddl.rs`）。要求は `SchemaTargetRecheck`（CREATE ビットを要るか、不在の写像）。`recheck_schema_creation_in_write_txn`（`CREATE TABLE`・`CREATE TYPE`）は USAGE と CREATE、不在は表作成の写像を渡す薄い包みにして挙動を変えない。索引 DDL は USAGE のみ、不在は `42P01`（CREATE）または `42704`・`IF EXISTS` なら no-op（DROP）。所有者ゲートは持たない（autocommit の索引 DDL も DDL 権限だけを要求し、足すと権限を縮める）。ACL は自テナントの行だけを引く。
 - 名前解決の修正（P0）: 従来 `DropIndex` の腕の `0A000` が隠していた穴を塞いだ。`with_search_path_lookup_src` の存在判定が索引名を確定済みカタログで引くと、同じ Tx で作った `s.i` を飛ばして `public.i` を消す（`search_path = s, public`）、逆順では同じ Tx で作った `public.i` を飛ばして確定済みの `s.i` を消す。DDL 済みの Tx（重ね見が張られた区間）では、索引名の存在を write txn への点照会（`txn_overlay::overlay_index`。`NonTableProbe::index_presence`）で決める。窓口が無いまま重ね見が張られた経路は固定文言の `0A000`（fail-closed。関係・SEQUENCE と同じ）。
@@ -3179,3 +3179,28 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **テナント境界**: USING 側の走査は従来どおり `PolicyContext`（RLS の暗黙適用）。他テナントの同じキーの行は削除されず、他テナントの定義の有無で応答が変わらない。
 - **SQLSTATE の実測**: WHERE の部分クエリ・派生表は DDL の有無に依らず構文の段で拒否される（DDL なしの Tx と同じ。本 Issue は構文の段を変えない）。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3735_txn_delete_using.rs`（オラクル一致の行列・実効・SAVEPOINT・トリガ・残る拒否・拡張クエリ・3 テナント）、`crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（簡易クエリの受理・複数文メッセージ）。更新した固定: `sql80_txn_table_ddl.rs`・`sql3717_txn_describe_rejected_forms.rs`（engine）。
+
+## #3746 の実装記録（Tx 内の SCHEMA 配下の `DROP TABLE`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理する形**: 対象に SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）を含む `DROP TABLE` を、明示 Tx・暗黙 Tx で受理する。1 表・複数・`public` との混在・`IF EXISTS`（全部不在・一部不在）・`RESTRICT`（`2BP01`）・`CASCADE`（ビュー・外部キー）・同じ Tx で作った表。結果・タグ・SQLSTATE・文言・COMMIT 後の各表の状態は、同じ文を autocommit で流した世界と一致する（テストで固定）。#3725 の「`DROP TABLE` は従来の `0A000`」は本 Issue で受理に変えた。
+- **判定順**（`EngineCore::execute_table_ddl_in_txn_inner` の `DropTable` の腕）: 一時表の振り分け → `require_ddl`（`42501`。カタログ読み取りより前）→ `ensure_writer` → SCHEMA ごとの再判定（`recheck_drop_table_schemas_in_write_txn`。#3725 の共通関数で生存と USAGE を write txn 上で判定し直す）→ matview を道連れにする `CASCADE` の事前拒否 → `mark_ddl_started` → 本体（`execute_drop_table_in_txn`。中断は #3810 の写像のまま `57014`）→ 印。事前判定は何も書かないため、失敗しても `ROLLBACK TO` で戻れる。
+- **所有者**: autocommit の `DropTable` の腕は DDL 権限（`require_ddl`）だけを要求し、表・SCHEMA の所有者ゲートを持たない。Tx 内でも足さず、autocommit に合わせる（Tx 内だけ権限を広げも縮めもしない）。受入基準の「所有者の再判定」は、DDL 権限と SCHEMA の USAGE の再判定で満たす。DDL 権限のあるセッションは所有者相当で ACL を引かないため、同じ Tx の `REVOKE` の後の `42501` は SQL 経由では観測できず、共通関数を直接呼ぶ単体テスト（`schema_recheck_tests.rs`）が固定する。
+- **SCHEMA の不在**: `DropIndex` のような早期 return はしない。不在は USAGE を判定せずに本体へ渡す（整合したカタログでは消えた SCHEMA の表も消えており、本体の解決が autocommit と同じ `42P01` か `IF EXISTS` の skip を返す。複数対象のエラーの優先順位も一致する）。不在の SCHEMA に属する対象が write txn に残っていれば、書く前に内部エラー（fail-closed）。内部キーとして読めない名前も内部エラー。
+- **新しい印 `schema_relations_dropped`**: SCHEMA 配下の対象を含む DROP が成功し、全件 skip でなかったときに、`removed` と一緒に立てる（`dropped` は立てない）。混在・一部 skip も常に厳格側。理由: `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` が `public.t` へ解決され、別の表を読み書きしうる（P0）。`removed` だけでは表・索引・VIEW・SEQUENCE・型・権限系の DDL が通るため、立っている間の受理は Tx 制御・セッション変数の `SET`/`SHOW` だけにする（固定文言の `0A000`。名前・存在・件数を含まない）。`check_post_ddl_statement`（簡易クエリ）・`check_extended_execute_after_ddl`（拡張 Execute）・`check_prepared_portal_after_ddl_inner`（portal。起動条件に印を追加）・`check_post_ddl_describe`（形によらず）・`check_post_ddl_copy` に結線した。`schema_relations_created` と違い `ROLLBACK TO` で戻す（`WriteMarks`。write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。受入基準の「戻した後の積み直し」）。後続文の受理は #3693。
+- **matview を道連れにする `CASCADE`**: 閉包に matview が入る形は、印の前に固定文言の `0A000` で拒否する（`Storage::drop_tables_cascade_reaches_matview_in_txn`。読み取り専用で、本体と同じ `enumerate_drop_dependents_with` を中断確認つきで使う）。事後検査にしないのは、本体が書いた後の拒否だと Tx を基底へ戻すしかなくなるため。理由: autocommit の実体化・認可の扱い（#3632）と Tx 内の matview DDL（#3703）が未決で、先取りしない。`RESTRICT` と `conservative` な閉包は本体の `2BP01` に任せる。
+- **所有 SEQUENCE**: 従来どおり `evict_sequences` に積み、COMMIT 成功後だけ採番器から捨てる。`ROLLBACK`・失敗・`ROLLBACK TO` では捨てない（`ddl_evict_len` まで切り詰める）。新しい経路は足していない。
+- **この変更が通るカタログの読み取り箇所**:
+
+  | 関数・経路 | 読み取り元 | 根拠 |
+  | ---------- | ---------- | ---- |
+  | `schema_resolver_for` | 確定済みの SCHEMA の ID と ACL（自テナントだけ） | 解析時の解決。再判定が write txn 側を引き直す |
+  | `with_search_path_lookup_src` の `PathSnap::Writer` | write txn と重ね見の点照会 | DDL 済みの Tx の未修飾名の解決 |
+  | `ensure_key_schema_alive_in_txn` | write txn の SCHEMAS_TABLE | 生存の再判定 |
+  | `schema_privileges_in_txn` | write txn の ACL（自テナントの行だけ） | USAGE の再判定 |
+  | `relation_name_exists_in_txn` | write txn | 不変条件の検査 |
+  | `drop_tables_cascade_reaches_matview_in_txn` | write txn の依存の閉包 | matview の事前拒否 |
+  | `drop_tables_collecting_sequences` | write txn のビュー・索引・matview・SEQUENCE・カタログ・ACL・ポリシー・トリガ・所有者 | 本体（autocommit と共通） |
+
+- **既知の限界（受け皿）**: 同じ Tx の `GRANT USAGE` の後に `s.t` を指す形は、解析時の解決器が確定済みカタログの ACL を読むため `42501` のままで比較世界と食い違う（#3700）。後続文の受理は #3693、matview の道連れは #3632・#3703、ほかの種別の DDL（ALTER TABLE を含む）は #3699。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3746_matrix.rs`（形・依存・matview・解決・全入口・Parse 済み文・巻き戻し・所有 SEQUENCE）・`sql3746_boundaries.rs`（3 テナント・他テナントの同名・束縛ロール・文言の一致・並行する `DROP SCHEMA`）・`sql3746_common.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像・キー抽出の単体）、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（簡易クエリ・暗黙 Tx・拡張クエリの `ReadyForQuery` の状態バイト）。更新した固定: `sql80_txn_schema_table.rs`（`DROP TABLE t` を受理へ。残る ALTER・GRANT の注記を `tracked: #3699` に付け替え）、`table_generation_bump_coverage.rs`（行番号の許可リスト）。変異確認: 印を立てる呼び出しを外すと `later_statements_are_closed_and_never_touch_the_public_table` が落ちる。
+- **対象外**: DROP の後の参照の受理（#3693）、matview を道連れにする DROP（#3632・#3703）、ほかの種別の SCHEMA 配下の DDL（#3699）、`GRANT USAGE` の直後の解決（#3700）。中断（`57014`）は #3810 の `DropTable` の確認点をそのまま通る（新しい確認点は足していない）。
