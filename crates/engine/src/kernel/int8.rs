@@ -1,28 +1,22 @@
-//! int8 ベクトルの L2・負の内積・コサイン距離と brute-force Top-k（Issue #2019。
-//! 親 #2017・ポインタ: TABLE-49）。
+//! int8 ベクトルの L2・負の内積・コサイン距離と brute-force Top-k（TABLE-49）。
 //!
-//! 責務境界: 長さ・次元上限の検証（fail-closed）・距離値化（f64）・距離昇順の Top-k を
-//! 受け持つ。整数内積そのものは `isa.rs` の [`crate::isa::I8Kernel::dot_i8`]
-//! （HNSW の SQ8 常駐用に実装済み。全 ISA で scalar と完全一致）を再利用し、
-//! 量子化スケールは掛けず整数値をそのまま比べる。Top-k の選出器はコサイン経路の
-//! [`AscDistanceTopK`]（距離昇順・同点は id 昇順・NaN は末尾）を共用する。
+//! 責務境界: 長さ・次元上限の検証（fail-closed）・距離値化（f64）・距離昇順の Top-k を受け持つ。
+//! 整数内積は `isa.rs` の [`crate::isa::I8Kernel::dot_i8`]（全 ISA で scalar と完全一致）を再利用し、
+//! 量子化スケールは掛けず整数値をそのまま比べる。Top-k の選出器はコサイン経路の [`AscDistanceTopK`]
+//! （距離昇順・同点は id 昇順・NaN は末尾）を共用する。
 //!
-//! L2 は新しい intrinsics を足さず、整数で丸めなしに成り立つ恒等式
-//! `||a-q||² = ||a||² + ||q||² - 2(a·q)` で `dot_i8` に乗せる。ノルム² は
-//! [`dot_i8_scalar`]（厳密な整数）で求め、合算は i64 で行う（各項の最大は
-//! `128² * 65536 = 2^30` で、2 項の和は i32 を超えうるため）。平方根は出力時に
-//! f64 で 1 回だけ取る。
+//! L2 は新しい intrinsics を足さず、整数で丸めなしに成り立つ恒等式 `||a-q||² = ||a||² + ||q||² - 2(a·q)`
+//! で `dot_i8` に乗せる。ノルム² は [`dot_i8_scalar`]（厳密な整数）で求め、合算は i64 で行う
+//! （各項の最大は `128² * 65536 = 2^30` で、2 項の和は i32 を超えうるため）。平方根は出力時に f64 で 1 回だけ取る。
 //!
-//! −128 の扱い: SQ8 と違い INT8VEC は −128 も取りうる。VNNI 系の復元
-//! `acc - 128 * row_sum` は wrapping 演算で厳密に戻り、`dim <= I8_DOT_MAX_DIM`
-//! （65536）なら `|dot| <= 2^30`・`|row_sum| <= 128 * 65536`・VNNI の途中値
-//! `|acc| <= 255 * 128 * 65536 < i32::MAX` で溢れない。上限超過の次元は
+//! −128 の扱い: SQ8 と違い INT8VEC は −128 も取りうる。VNNI 系の復元 `acc - 128 * row_sum` は wrapping
+//! 演算で厳密に戻り、`dim <= I8_DOT_MAX_DIM`（65536）なら `|dot| <= 2^30`・`|row_sum| <= 128 * 65536`・
+//! VNNI の途中値 `|acc| <= 255 * 128 * 65536 < i32::MAX` で溢れない。上限超過の次元は
 //! [`KernelError::DimMismatch`] で拒否する。
 //!
-//! SQL 経路からは `int8_*_distance` 3 種が行ごとに呼ばれる（`sql::udf_call` の
-//! `BoundExpr::Int8VecDistance`。`<->`／`<#>`／`<=>` の接続は Issue #2953）。`int8_top_k` は
-//! 呼び出し元が無いまま残る（検索 SELECT の DISTANCE 段は f32 の arena 前提で、INT8VEC は式キー
-//! `ORDER BY` の広域取得へ書き換えて実行するため。性能が必要になった時点の別 Issue）。
+//! 呼び出し元: SQL 経路からは `int8_*_distance` 3 種が行ごとに呼ばれる（`sql::udf_call` の
+//! `BoundExpr::Int8VecDistance`）。`int8_top_k` は現状呼び出し元が無い（検索 SELECT の DISTANCE 段は
+//! f32 の arena 前提で、INT8VEC は式キー `ORDER BY` の広域取得へ書き換えて実行するため）。
 //! 呼び出し元が RLS で絞った行を渡す契約で、テナント境界の検査は本モジュールの外で完結している。
 
 use super::cosine::{AscDistanceTopK, DistanceHit};

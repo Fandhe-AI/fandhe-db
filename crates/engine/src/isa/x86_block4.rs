@@ -1,41 +1,31 @@
-//! x86_64 AVX2+FMA／AVX-512F 向け 4 行ブロック内積カーネル本体（Issue #510・
-//! TASK-156・CORE-14。ポインタ: `docs/design/dot-kernel-row-block.md`）。
+//! x86_64 AVX2+FMA／AVX-512F 向け 4 行ブロック内積カーネル本体（TASK-156・CORE-14。
+//! `docs/design/dot-kernel-row-block.md`）。
 //!
-//! 呼び出し文脈: 親モジュール [`super`]（`isa.rs`）の
-//! `SimdKernel::dot_block4_impl` が、sealed トークン（[`super::Avx2FmaToken`]／
-//! [`super::Avx512Token`]）の所持を SAFETY 根拠とする `unsafe` 呼び出し 2 箇所
-//! （AVX2+FMA・AVX-512）からのみ本モジュールの関数を呼ぶ。カーネル本体自体は
-//! ポインタ load/store・`transmute`・raw pointer キャストを一切使わない safe fn
-//! とし、`unsafe` は `isa.rs` のトークンディスパッチ箇所以外に持ち込まない
-//! （ADR `docs/design/simd-intrinsics-adoption.md` 決定 1）。
+//! 呼び出し文脈: 親モジュール [`super`]（`isa.rs`）の `SimdKernel::dot_block4_impl` が、sealed
+//! トークン（[`super::Avx2FmaToken`]／[`super::Avx512Token`]）の所持を SAFETY 根拠とする `unsafe`
+//! 呼び出し 2 箇所（AVX2+FMA・AVX-512）からだけ本モジュールの関数を呼ぶ。本体はポインタ
+//! load/store・`transmute`・raw pointer キャストを使わない safe fn とし、`unsafe` は `isa.rs` の
+//! トークンディスパッチ箇所以外に持ち込まない（ADR `docs/design/simd-intrinsics-adoption.md` 決定 1）。
 //!
 //! # ビット同一性の根拠
 //!
-//! 1 行版 [`super::dot_lanes`] とスコアがビット同一であることは次の 3 点で
-//! 構造的に担保する:
-//! 1. `_mm256_fmadd_ps`／`_mm512_fmadd_ps` はレーンごとの単一丸め FMA であり、
-//!    `f32::mul_add`（[`super::dot_lanes`] が使う演算）と同一の丸め結果になる。
-//! 2. `as_chunks` によるチャンク走査順・レーン位置（`load8`／`load16` が
-//!    構築する SIMD レジスタの各レーン、[`lane_sum8`]／[`lane_sum16`] が取り出す
-//!    順序）が 1 行版と同一になるよう `_mm256_set_ps`／`_mm512_set_ps` へ引数を
-//!    逆順（レーン 7→0／15→0）で渡し、レーン和はインデックス昇順の
-//!    `0.0 + l0 + l1 + ... `（`[f32; LANES]::iter().sum()` と同じ左畳み込み）で
-//!    計算する。
-//! 3. 端数和は 1 行版と完全に同じ関数 [`super::tail_sum`] を呼ぶ。
+//! 1 行版 [`super::dot_lanes`] とのビット同一を次の 3 点で担保する:
+//! 1. `_mm256_fmadd_ps`／`_mm512_fmadd_ps` はレーンごとの単一丸め FMA で、`f32::mul_add` と同一の
+//!    丸め結果になる。
+//! 2. `as_chunks` の走査順・レーン位置を 1 行版と揃えるため、`_mm256_set_ps`／`_mm512_set_ps` へ引数を
+//!    逆順（レーン 7→0／15→0）で渡し、レーン和はインデックス昇順の `0.0 + l0 + l1 + ...`
+//!    （`[f32; LANES]::iter().sum()` と同じ左畳み込み）で計算する。
+//! 3. 端数和は 1 行版と同じ [`super::tail_sum`] を呼ぶ。
 //!
-//! `crates/engine/tests/isa.rs` の `dot_block4_matches_single_row_dot_bit_exact_*`
-//! がこれを機械検証する。
+//! `tests/isa.rs` の `dot_block4_matches_single_row_dot_bit_exact_*` が機械検証する。
 //!
-//! # レーン和をスカラー直接縮約にした理由（生成コード検査対応）
+//! # レーン和をスカラー直接縮約にする理由
 //!
-//! 当初は [`super::reduce_lanes`] へ `[f32; LANES]` を渡す構成にしていたが、
-//! `scripts/check_simd_codegen.sh` の実測で、抽出した 4〜16 個のスカラーを
-//! いったん `[f32; LANES]` へ詰めてから `iter().sum()` する形は、SLP
-//! ベクトライザがこの詰め直しを `vinsertps`／`vunpcklps`／`vunpckhps`
-//! （要素ごと挿入・組み立て命令。ADR 決定 2 で禁止する命令）へ再パックしてしまう
-//! ことが判明した（詳細・実測ログは `docs/design/dot-kernel-row-block.md` 参照）。
-//! [`lane_sum8`]／[`lane_sum16`] は配列を経由せず、SIMD レジスタから取り出した
-//! スカラーへ直接 `+=` の逐次和を適用することでこの再パックを回避する。
+//! 抽出した 4〜16 個のスカラーをいったん `[f32; LANES]` へ詰めて [`super::reduce_lanes`] へ渡すと、
+//! SLP ベクトライザが詰め直しを `vinsertps`／`vunpcklps`／`vunpckhps`（ADR 決定 2 が禁止する
+//! 要素ごとの再パック命令）へ変換する（`scripts/check_simd_codegen.sh` で実測。
+//! `docs/design/dot-kernel-row-block.md` 参照）。[`lane_sum8`]／[`lane_sum16`] は配列を経由せず、
+//! SIMD レジスタから取り出したスカラーへ直接 `+=` の逐次和を適用してこれを回避する。
 
 use std::arch::x86_64::*;
 
