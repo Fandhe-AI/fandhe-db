@@ -201,6 +201,7 @@ fn uncommitted_rows_are_invisible_to_other_tenants() {
 /// 本体が別のトリガ付き表へ INSERT する連鎖形（`s.t` の AFTER INSERT → `s.tc` への INSERT）。エンジンはトリガ付き表への
 /// 本体内 INSERT を `0A000` で拒否する。`dropped` の Tx でも DROP 確定済みの世界と同じ拒否になり、部分適用が残らない。
 #[test]
+// intentional: docs/design/trigger-execution-model.md
 fn chained_insert_into_triggered_table_matches_oracle_rejection() {
     let setup = [
         "CREATE TABLE s.tc (id BIGINT PRIMARY KEY, v INTEGER)",
