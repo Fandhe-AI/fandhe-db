@@ -1,31 +1,22 @@
-//! 権限検査の共通ゲート（SQL-40・SQL-23・RLS-12 ポインタ。設計は
-//! `docs/design/role-privilege-model.md` の D4・D8・D10、経路一覧は
-//! `docs/design/privilege-check-paths.md`）。
+//! 権限検査の共通ゲート（SQL-40・SQL-23・RLS-12。設計は `docs/design/role-privilege-model.md`
+//! の D4・D8・D10、経路一覧は `docs/design/privilege-check-paths.md`）。
 //!
-//! 権限判定の唯一の判定点。`(主体, 対象, 必要な権限)` の形で判定し、対象は DDL 文種と、読み取り系の文が参照する
-//! relation（表・ビュー・matview。#1967）。relation の判定は [`read`] サブモジュールが参照先の収集と ACL の
-//! 照会を担い、本ファイルの [`check`] へ実効権限のビットを渡して判定する。
-//! 呼び出し元は `core.rs` の DDL 腕（[`require_ddl`]）、`sql::ddl::require_ddl_permission`
-//! （[`require_server_ddl`] への薄いファサード）、`sql::search_path`（参照ゲートの省略条件）、
+//! 権限判定の唯一の判定点。`(主体, 対象, 必要な権限)` で判定し、対象は DDL 文種と、読み取り系の文が参照する
+//! relation（表・ビュー・matview）。参照先の収集と ACL 照会は [`read`] が担い、実効権限のビットを [`check`] へ渡す。
+//! 呼び出し元: `core.rs` の DDL 腕（[`require_ddl`]）、`sql::ddl::require_ddl_permission`、`sql::search_path`、
 //! `sql::grant_ddl`（[`bound_principal`]・[`is_owner_equivalent`]）。
 //!
-//! 契約:
-//! - DDL の可否は従来どおり `SessionState::ddl_allowed`（`--ddl-allowed-users` 由来）だけで決める。
-//!   現在ロール・ACL・所有者は判定に混ぜない（ロールの束縛は DDL 権限を広げない）。
-//! - `&Storage`・テナント ID を取らない。カタログ照会より前に判定できることを型で保証する
-//!   （権限の無い主体に対象の有無を示さない存在オラクルの防止）。
+//! - DDL の可否は `SessionState::ddl_allowed`（`--ddl-allowed-users` 由来）だけで決め、現在ロール・ACL・所有者は混ぜない。
+//! - `&Storage`・テナント ID を取らない。カタログ照会より前に判定でき、権限の無い主体に対象の有無を示さない（存在オラクルの防止）。
 //! - 拒否は固定文言の [`SqlSurfaceError::InsufficientPrivilege`]（`42501`）。ロール ID・文種名は含めない。
-//! - 主体は認証層が 1 回だけ設定した値の写しで、SQL 文から書き換える経路は持たない。
-//! - RLS の `PolicyContext` には触れない（権限判定は RLS より前段の追加の制限）。
-//! - オブジェクト権限（[`RequiredPrivilege::Object`]）は、現在ロールが束縛されたセッションにだけ適用する。
-//!   未束縛（`None`）は移行期の主体として判定しない（#1971 で認証済みユーザーとロールを紐付けると、本番の
-//!   セッションで自動的に有効になる。`check_required` の明示の腕）。`Some(0)`（PUBLIC の予約 ID）は拒否する。
-//!   運用者権限（`ddl_allowed`）は所有者相当として全権限を持つ（所有者の機構 #2236 まで）。
-//! - 列単位の付与（Issue #2083。ADR `docs/design/column-level-privilege.md` の C1〜C5）: relation の要求は
-//!   [`columns::ColumnSpec`] で「どの列に」を持てる。表単位のビットで満たせれば列は見ない（高速経路）。満たせない
-//!   `SELECT`／`INSERT`／`UPDATE`／`REFERENCES` だけが、要求した列すべてへの列単位の付与で満たせる
-//!   （[`PrivilegeTarget::RelationColumns`] の `column_cover_bits`）。`DELETE` などは常に表単位。判別できない
-//!   形は全列（`All`）、ビュー・疑似列 `id` は表単位（`TableOnly`）として厳しい側に倒す。
+//! - 主体は認証層が 1 回だけ設定した値の写しで、SQL 文から書き換える経路は持たない。RLS の `PolicyContext` には触れない。
+//! - オブジェクト権限（[`RequiredPrivilege::Object`]）は現在ロールが束縛されたセッションにだけ適用する。
+//!   未束縛（`None`）は判定しない（`check_required` の明示の腕）。`Some(0)`（PUBLIC の予約 ID）は拒否する。
+//!   運用者権限（`ddl_allowed`）は所有者相当として全権限を持つ。
+//! - 列単位の付与（ADR `docs/design/column-level-privilege.md`）: 表単位のビットで満たせれば列は見ない。満たせない
+//!   `SELECT`／`INSERT`／`UPDATE`／`REFERENCES` だけが、要求した列すべてへの付与で満たせる
+//!   （[`PrivilegeTarget::RelationColumns`] の `column_cover_bits`）。`DELETE` などは常に表単位。判別できない形は
+//!   全列（`All`）、ビュー・疑似列 `id` は表単位（`TableOnly`）として厳しい側に倒す。
 
 use crate::catalog::privilege::owner::OwnerGate;
 use crate::sql::allowlist::SqlSurfaceError;

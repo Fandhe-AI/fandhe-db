@@ -1,28 +1,23 @@
-//! 明示トランザクションが writer 取得前に読んだ基底表の集合（SQL-38・TASK-333・Issue #2404。
-//! 設計: `docs/design/explicit-transaction.md` 1a-4）。
+//! 明示トランザクションが writer 取得前に読んだ基底表の集合（SQL-38。設計は
+//! `docs/design/explicit-transaction.md` 1a-4）。
 //!
-//! 役割: `ActiveTxn`（`sql::transaction`）が持つ「読み取り集合」の型 [`ReadSet`] と、文の実行区間だけ
-//! 記録を有効にする thread-local の RAII 区間 [`ReadSetScope`] を提供する。`SessionTransaction::ensure_writer_with` の `40001` 判定（#2405）が
-//! writer 取得時にこの集合と commit 記録（`storage::commit_log`）を突き合わせる。
+//! `ActiveTxn` が持つ「読み取り集合」の型 [`ReadSet`] と、文の実行区間だけ記録を有効にする
+//! thread-local の RAII 区間 [`ReadSetScope`] を提供する。`SessionTransaction::ensure_writer_with` の
+//! `40001` 判定は、writer 取得時にこの集合と commit 記録（`storage::commit_log`）を突き合わせる。
 //!
-//! 記録の方式: AST から参照表を集めない（ビュー・CTE・部分クエリ・PL/pgSQL の展開を AST で追うと
-//! 取りこぼしが fail-open になる）。代わりに、読み取りが実行時に必ず通る共通点で記録する。
-//!
+//! AST から参照表を集めない（ビュー・CTE・部分クエリ・PL/pgSQL の展開を追うと取りこぼしが
+//! fail-open になる）。読み取りが実行時に必ず通る共通点で記録する。
 //! - `catalog::user_rows_table_name`（行テーブルに触れる経路が必ず通る名前の生成点）
 //! - 関係の解決点（`catalog::get_table_schema_in_txn_impl`。行を読まない `EXPLAIN` とビュー名を拾う）
 //! - カタログ全体を列挙する読み取り（`catalog::list_tables_in_txn`）はワイルドカード
 //!
-//! いずれも読み取りを過大に見積もる側（偽陽性だけが増え偽陰性は生じない）に倒れる。可視性の
-//! フィルタは書き込み側に掛かる（1a-6）ため、集合が大きくなっても他テナントの存在情報は漏れない。
+//! いずれも読み取りを過大に見積もる側（偽陽性だけが増え偽陰性は生じない）に倒れる。可視性のフィルタは
+//! 書き込み側に掛かるため、集合が大きくなっても他テナントの存在情報は漏れない。
 //!
 //! 区間は `core.rs::execute_in_active_txn` が「明示トランザクションかつ writer 未取得」のときだけ張り、
-//! writer を取得した時点（`SessionTransaction::ensure_writer`）で [`disarm_current`] により確定して
-//! 以降の記録を止める。区間が無いとき（autocommit・暗黙トランザクション・取得後）は何もせず、
-//! 挙動は導入前とビット同一。thread-local のため、読み取りが別スレッドで表を開く経路は記録されない
-//! （表の解決は文の実行スレッド上で行われる）。一時表を読む区間は [`SuspendGuard`] で記録を止める
-//! （一時表はセッションローカルで他セッションの commit の影響を受けない。TABLE-44）。
-//!
-//! 数値の上限 [`MAX_READ_SET_TABLES`] は実装既定値。超えたらワイルドカードへ畳む（fail-closed）。
+//! writer 取得時に [`disarm_current`] で確定して記録を止める。thread-local のため、別スレッドで表を開く
+//! 経路は記録されない。一時表を読む区間は [`SuspendGuard`] で記録を止める（セッションローカル。TABLE-44）。
+//! 件数の上限 [`MAX_READ_SET_TABLES`] を超えたらワイルドカードへ畳む（fail-closed）。
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
