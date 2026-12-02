@@ -1,16 +1,10 @@
-//! 正規表現マッチャ（PG の `~`／`~*` 用。Issue #1786。ポインタ: `docs/spec/04-behavior/`
-//! SQL-55）。
+//! 正規表現マッチャ（PG の `~`／`~*` 用。ポインタ: `docs/spec/04-behavior/` SQL-55）。
 //!
-//! 親 Issue #1784 の方針に従い、線形時間保証のある `regex` クレート
-//! （`docs/design/regex-crate-adoption.md`）を engine 内部 API で包む。公開シグネチャに
-//! `regex` の型は出さない（呼び出し側は [`CompiledRegex`]・[`RegexError`]・[`RegexCaseMode`]
-//! だけを見る）。SQL 表層への配線（`~` 系は Issue #1787 で配線済みで、呼び出し元は `sql::regex_op`。
-//! `SIMILAR TO` は Issue #1788、jsonpath の `like_regex` は Issue #2677 で配線済み）は本モジュールの範囲外で、ここは
-//! 評価器の部品だけを提供する。
-//!
-//! `SIMILAR TO`（Issue #1788）は、構文段（`sql::allowlist`）が [`similar_to_are`] で SQL 正規表現を
-//! ARE へ変換して `~` と同じ [`CompiledRegex::compile`] へ渡す（PG 自身の `similar_to_escape()` →
-//! 正規表現エンジンの 2 段構成と同じ）。変換結果も [`translate`] が 1 文字ずつ再検証する。
+//! 線形時間保証のある `regex` クレート（`docs/design/regex-crate-adoption.md`）を engine
+//! 内部 API で包む。公開シグネチャに `regex` の型は出さない（[`CompiledRegex`]・
+//! [`RegexError`]・[`RegexCaseMode`] だけを見せる）。SQL 表層への配線は範囲外。`SIMILAR TO` は
+//! 構文段（`sql::allowlist`）が [`similar_to_are`] で ARE へ変換して同じ
+//! [`CompiledRegex::compile`] へ渡し、変換結果も [`translate`] が 1 文字ずつ再検証する。
 //!
 //! 処理順序（`docs/design/regex-matcher.md`）:
 //!
@@ -21,9 +15,8 @@
 //! 4. マッチ時は入力のバイト長を検査してから `is_match`（真偽のみ。最長一致規則と
 //!    `regex` の leftmost-first の差は結果に影響しない）
 //!
-//! 意味論は C 照合に限る。ICU 照合の式を拒否するのは配線側（Issue #1787）の責務。
-//! エラー文言は固定の英語で、パターン・入力の断片や `regex::Error` の文面
-//! （パターン文字列を含む）はクライアントへ運ばない（fail-closed・情報漏えい防止）。
+//! 意味論は C 照合に限る（ICU 照合の式の拒否は配線側の責務）。エラー文言は固定の英語で、
+//! パターン・入力の断片や `regex::Error` の文面はクライアントへ運ばない（fail-closed）。
 
 mod similar;
 mod translate;

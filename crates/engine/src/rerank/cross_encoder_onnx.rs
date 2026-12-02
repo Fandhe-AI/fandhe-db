@@ -1,25 +1,18 @@
-//! Issue #333（SEARCH-7 方式変更）: `rerank::CrossEncoderBackend`（`rerank.rs`）の実
-//! ONNX 推論実装。`rerank::CrossEncoderReranker` から `&self` のみで呼ばれる純粋な
-//! 推論アダプタで、テナント境界・RLS 判定・SQL 表層とは一切結線しない
-//! （`cross-encoder` feature 限定・オーナー承認済み依存 `ort`/`tokenizers`。
-//! 承認記録: `crates/engine/Cargo.toml` コメント・Issue #333 再 open コメント
-//! 2026-08-30）。
+//! `rerank::CrossEncoderBackend` の実 ONNX 推論実装（SEARCH-7）。`CrossEncoderReranker` から
+//! `&self` のみで呼ばれる純粋な推論アダプタで、テナント境界・RLS 判定・SQL 表層とは結線しない
+//! （`cross-encoder` feature 限定。依存 `ort`/`tokenizers` の承認記録は
+//! `crates/engine/Cargo.toml` のコメント）。
 //!
 //! # `ORT_DYLIB_PATH` の扱い（fail-closed 契約の要）
 //!
-//! `ort` の `load-dynamic` feature は既定で `libonnxruntime.so`（linux）という
-//! 固定名を `dlopen` するが、多くのディストリビューションの実ファイル名は
-//! バージョン付き（`libonnxruntime.so.N`）でこれと一致しない。既定の名前解決に
-//! 任せて `ort` の他 API（`Session::builder()` 等）へ触れると、`ort` 内部の
-//! `setup_api()` が dylib ロード失敗を `.expect(..)` で **panic** させる
-//! （`Result` を返さない）。coding-rust.md「ライブラリコードでは `Result` を返し、
-//! panic させない」に反するため、本モジュールは [`OnnxCrossEncoderBackend::from_files`]
-//! の冒頭で環境変数 `ORT_DYLIB_PATH` を自前で読み、未設定ならここで
-//! [`CrossEncoderError::Backend`] を返して **`ort::` の他 API を一切呼ばずに**
-//! 打ち切る。設定済みの場合のみ `ort::init_from`（`Result` を返す明示ロード API）で
-//! dylib を確定させてから `Session` を構築するため、`ORT_DYLIB_PATH` 未設定環境
-//! （`--all-features` の `make test`/`make ci`・CI がモデル・dylib なしで
-//! 走る既定経路を含む）でも本モジュールの呼び出しは panic せず `Err` を返す。
+//! `ort` の `load-dynamic` は既定名（`libonnxruntime.so`）を `dlopen` するが、多くの
+//! ディストリビューションの実ファイル名はバージョン付きで一致しない。既定の名前解決のまま
+//! `ort` の他 API（`Session::builder()` 等）に触れると、内部の `setup_api()` が
+//! ロード失敗を `.expect(..)` で **panic** させる（`Result` を返さない）。そのため
+//! [`OnnxCrossEncoderBackend::from_files`] の冒頭で `ORT_DYLIB_PATH` を自前で読み、未設定なら
+//! [`CrossEncoderError::Backend`] を返して **`ort::` の他 API を一切呼ばずに**打ち切る。
+//! 設定済みの場合のみ `ort::init_from`（`Result` を返す）で dylib を確定させてから
+//! `Session` を構築する。モデル・dylib なしの CI でも panic せず `Err` を返す。
 
 use std::env;
 use std::path::Path;
@@ -141,11 +134,9 @@ impl OnnxCrossEncoderBackend {
 /// `max_seq_len` の上限検査と `ORT_DYLIB_PATH` の解決（`from_files`／`from_bytes` 共通。
 /// モジュール冒頭ドキュメントの fail-closed 契約: `ort::` の他 API より前に実行する）。
 fn init_runtime(max_seq_len: usize) -> Result<(), CrossEncoderError> {
-    // codex-review 指摘（PR #336 P1）: `CrossEncoderConfig::new` を経由しない
-    // 直接呼び出し経路でも `MAX_CROSS_ENCODER_SEQ_LEN` の上限を必ず強制する
-    // （`CrossEncoderReranker::new` の一致検査だけに委ねると、`from_files`／
-    // `score_pairs` を直接呼ぶ利用者がこの上限契約を回避してトークナイズ時の
-    // テンソル確保を無制限化できてしまうため、構築時点で fail-closed に拒否する）。
+    // `CrossEncoderConfig::new` を経由しない直接呼び出しでも `MAX_CROSS_ENCODER_SEQ_LEN` を
+    // 強制する（`CrossEncoderReranker::new` の検査だけに委ねると、直接呼ぶ利用者が上限を
+    // 回避してテンソル確保を無制限化できるため、構築時点で fail-closed に拒否する）。
     if max_seq_len == 0 || max_seq_len > MAX_CROSS_ENCODER_SEQ_LEN {
         return Err(CrossEncoderError::TruncationFailed);
     }
@@ -168,17 +159,13 @@ fn init_runtime(max_seq_len: usize) -> Result<(), CrossEncoderError> {
     Ok(())
 }
 
-/// codex-review 指摘（PR #336 P1、threadId: PRRT_kwDOUAKASM6dkqJv）への対応:
-/// [`OnnxCrossEncoderBackend::score_pairs`] は `CrossEncoderReranker::rerank`
-/// （`rerank_candidates` 経由の `MAX_QUERY_TEXT_BYTES`/`MAX_CANDIDATE_TEXT_BYTES`/
-/// 合計長検証）を介さず `CrossEncoderBackend` として直接呼び出せる公開経路のため、
-/// ここでも同じバイト長上限を `Tokenizer::encode_batch` へ渡す前に fail-closed で
-/// 強制する。truncation はトークナイズ後のシーケンス長のみを制限し、巨大な原文の
-/// 走査・中間割り当て（`encode_batch` 内部のバイト単位の正規化・分割処理）を
-/// 有界化しないため、この検証を怠ると未検証の巨大原文によるメモリ／CPU 枯渇
-/// （DoS）を許してしまう。すべて checked 加算で判定し、オーバーフローも拒否側へ
-/// 倒す。`score_pairs` 本体から切り出した独立関数（`OnnxCrossEncoderBackend` の
-/// 構築＝実 ONNX dylib／モデルファイルを要さずに単体テストできるようにするため）。
+/// `score_pairs` が `Tokenizer::encode_batch` へ渡す前に行うバイト長検証（fail-closed）。
+///
+/// `score_pairs` は `CrossEncoderReranker::rerank` の検証（`MAX_QUERY_TEXT_BYTES`・
+/// `MAX_CANDIDATE_TEXT_BYTES`・合計長）を介さず直接呼べる公開経路のため、ここでも同じ上限を
+/// 強制する。truncation はトークナイズ後の長さしか制限せず、巨大な原文の走査・中間割り当ては
+/// 有界にならないため、検証がないとメモリ／CPU 枯渇（DoS）を許す。加算は checked で行い、
+/// オーバーフローも拒否側へ倒す。実 ONNX dylib・モデルなしで単体テストできるよう独立関数にしている。
 fn validate_pair_text_lengths(query: &str, passages: &[&str]) -> Result<(), CrossEncoderError> {
     if query.len() > MAX_QUERY_TEXT_BYTES {
         return Err(CrossEncoderError::QueryTextTooLong {
@@ -216,14 +203,9 @@ impl CrossEncoderBackend for OnnxCrossEncoderBackend {
             return Ok(Vec::new());
         }
 
-        // codex-review 指摘（PR #336 P1）: 本メソッドは `CrossEncoderBackend` の
-        // 公開実装であり、`CrossEncoderReranker::rerank` が `cfg.batch_size()`
-        // （`MAX_CROSS_ENCODER_BATCH_SIZE` 以下）へ分割してから呼ぶ想定だが、この
-        // 分割は呼び出し元の責務でしかなく、本バックエンドを直接呼び出す利用者は
-        // その防御を迂回できる。`tokenizer.encode_batch` 以降の一括テンソル化が
-        // `passages.len()` に比例したメモリを確保するため、ここでも共有上限
-        // `MAX_CROSS_ENCODER_BATCH_SIZE` を fail-closed で強制し、無制限な
-        // passages 件数によるメモリ枯渇（DoS）を構造的に防ぐ。
+        // 公開実装のため、`CrossEncoderReranker::rerank` の分割を迂回して直接呼ばれうる。
+        // `encode_batch` 以降のテンソル化は `passages.len()` に比例してメモリを確保するので、
+        // 共有上限 `MAX_CROSS_ENCODER_BATCH_SIZE` をここでも fail-closed で強制する（DoS 防止）。
         if passages.len() > MAX_CROSS_ENCODER_BATCH_SIZE {
             return Err(CrossEncoderError::TooManyCandidates {
                 len: passages.len(),
@@ -354,9 +336,8 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘（PR #336 P1）の固定テスト: `CrossEncoderConfig::new` を
-    /// 経由しない `from_files` 直接呼び出しでも `MAX_CROSS_ENCODER_SEQ_LEN` を
-    /// 超える `max_seq_len` を拒否することを確認する。
+    /// `CrossEncoderConfig::new` を経由しない `from_files` 直接呼び出しでも
+    /// `MAX_CROSS_ENCODER_SEQ_LEN` を超える `max_seq_len` を拒否することを確認する。
     #[test]
     fn from_files_rejects_max_seq_len_exceeding_shared_limit() {
         let bogus = PathBuf::from("/nonexistent/path/does-not-exist.onnx");
@@ -373,7 +354,6 @@ mod tests {
         }
     }
 
-    /// codex-review 指摘（PR #336 P1、threadId: PRRT_kwDOUAKASM6dkqJv）の固定テスト:
     /// `score_pairs` が `encode_batch` へ渡す前に `query` のバイト長を
     /// `MAX_QUERY_TEXT_BYTES` で拒否することを、実 ONNX バックエンドを構築せずに
     /// 検証する（`validate_pair_text_lengths` は `OnnxCrossEncoderBackend` の状態に
