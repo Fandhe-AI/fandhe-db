@@ -2567,3 +2567,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 内側の `now()` は Tx 開始時刻に揃えた。期限は行ループで効くことを確認点の掃引で固定した。
 - CTAS を未対応の例にしていた拒否固定 4 本は `DROP MATERIALIZED VIEW IF EXISTS`（受け皿 #3703）へ差し替えた。
 - 対象外: #3859・#3860・#3861・#3863・#3703。一時表の CTAS は autocommit でも未対応で `intentional:` とした。
+
+### Issue #3860: DDL を積んだ後の Tx の `CREATE TABLE ... AS`
+
+- `create_table_as_body` の出力列の導出と ENUM の解決を、DDL 済みの Tx では共有 write txn から読む（`after_ddl`）。内側の形は `INSERT ... SELECT` の内側と判定を共有し、ルーチンを呼ぶ定数 SELECT だけ拒否する（`check_post_ddl_ctas_inner`）。
+- 許可リストに CTAS を足した。`removed`・SCHEMA の DDL・権限系 DDL の後は従来の固定文言の `0A000`。同名の再作成は `removed` の印を立てる。拡張クエリは従来どおり拒否（受け皿 #3697）。
+- テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`。設計記録は `explicit-transaction.md` の「#3860 の実装記録」。
+- 対象外: #3859・#3861・#3863・#3769・#3693・#3700・#3713・#3697・#3703。

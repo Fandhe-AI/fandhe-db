@@ -3778,7 +3778,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **write txn は 1 つ**: 旧実装は `TableAlreadyExists` の腕で write txn を捨てて台帳用の 2 本目を開いていた。本体は失敗した作成の txn を commit せず、`IF NOT EXISTS` ＋ `operation_id` の競合は同じ txn の中で扱う。
 - **autocommit の挙動は不変**: 判定順・SQLSTATE・台帳の照合順・commit 回数（経路ごとに最大 1 回）は変えない。期限・切断の確認点は呼び出し先（内側の問い合わせの評価・書き込み段）にあり、`interrupt::` の呼び出しは増減していない。
 - **既存の癖（変えない）**: SEQUENCE 名と衝突する `IF NOT EXISTS` ＋ `operation_id` の CTAS は `Internal`（retry）になる。名前の判定集合に SEQUENCE を含めないため。Tx 側で扱う場合は #3859 の判断に含める。
-- **本体の呼び出し前提**: `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、呼び出し元は writer 保持中で、同じ Tx で関係の DDL を積む前にだけ呼ぶこと（付け替えは #3860）。
+- **本体の呼び出し前提**: `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、呼び出し元は writer 保持中で、`after_ddl` が真のときは共有 write txn を読む（#3860）。
 - テスト: `core/ctas_exec.rs` の単体テスト（呼び出し元の破棄で表も台帳も残らない・commit で残る・write txn 上の名前の確定・`LedgerOnly`）。既存の CTAS・Tx 内の拒否を固定するテストは無変更。
 - **対象外**: Tx 内の CTAS の受理 #3856・`USING OPERATION_ID`／`IF NOT EXISTS`／`WITH NO DATA` の Tx 内 #3859・DDL 済みの Tx と確定済みカタログの読み取りの付け替え #3860・SCHEMA 配下 #3861・暗黙 Tx の wire 応答 #3863。
 
@@ -3786,7 +3786,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - **入口**: `core/txn_ctas.rs` の `execute_ctas_in_txn_inner`。`execute_in_active_txn_inner` の DDL の腕から `execute_table_ddl_in_txn` を経由する（Tx の持続時間の期限の張り込みと `54000` への写像を通す）。本体は #3851 の `create_table_as_body` を共有 write txn で呼ぶだけで、第 2 の実装は作らない。内側の問い合わせの実カタログ検証と台帳必須モードの `23502` は `validate_ctas_query_for_write` に切り出し、autocommit の包みと共有した。
 - **判定順**: READ ONLY（`25006`。入口の前段）→ DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の `0A000`（writer を取る前・カタログを読む前。文言に名前・存在を含めない）→ writer（`55P03`・`40001`）→ 名前の存在確認（`42P07`。write txn 上）→ 内側の問い合わせの検証・`23502` → `mark_ddl_started` → 本体 → `mark_ddl_done` → `mark_written`。権限の無い主体へ表の有無を返さない。名前の確認と内側の検証を writer の後に置くのは V3（確定は write txn 上）による。DDL を積む前に限るため、writer 取得後の確定済みカタログは write txn の起点と一致する。
-- **未対応の形（writer を取らない `0A000`）**: `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`（#3859）、SCHEMA 配下の作成先（#3861）、DDL を積んだ後（#3860。`check_post_ddl_statement` が先に拒否し、入口の `has_ddl` は多重防御）。一時表の CTAS は構文段、PL/pgSQL・`DO` の中は `plpgsql_host`（D6）で拒否済み。一時表の CTAS は autocommit でも未対応で、Tx 固有の欠落ではない（`ctas-column-inference.md`）。
+- **未対応の形（writer を取らない `0A000`）**: `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`（#3859）、SCHEMA 配下の作成先（#3861）、DDL を積んだ後（#3860 で受理。権限・SCHEMA・名前が消える DDL の後だけ従来の `0A000`）。一時表の CTAS は構文段、PL/pgSQL・`DO` の中は `plpgsql_host`（D6）で拒否済み。一時表の CTAS は autocommit でも未対応で、Tx 固有の欠落ではない（`ctas-column-inference.md`）。
 - **`23502`**: 台帳必須モードで `operation_id` の無い `WITH DATA` は、writer の取得後・書き込みの前に拒否する。落とすと台帳なしで行が書かれる（fail-open）ため、Tx 側でも必ず通す。
 - **`mark_written`**: 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。CTAS の表には FK・トリガが無く、COMMIT 時の追加コストは無い。`note_ddl`・世代 bump は本体が行い、呼び漏れを `54000` にする既存の fail-closed は緩めていない。
 - **時刻（SQL-37）**: CTAS は入口の時刻の束縛対象外のため、Tx 入口で `ClockScope` に Tx 開始時刻を張る。内側の `now()` は同じ Tx の `SELECT now()`・`INSERT ... SELECT now()` と一致する。autocommit は変えない。
@@ -3795,3 +3795,16 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **差し替えた拒否固定**: CTAS を未対応の例にしていた 4 本（`sql31_transaction.rs`・`sql31_deferred_writer.rs`・`wire16_implicit_transaction.rs`・`wire16_multi_statement.rs`）は `DROP MATERIALIZED VIEW IF EXISTS ...`（Tx 内で DDL 権限ゲートより前に `0A000`。writer を取らない）へ差し替え、注記を `tracked: #3703` に付け替えた。固定の意味（writer を取らない・暗黙 Tx のロールバック）は保つ。`sql52_ctas_exec.rs` の Tx 内拒否は受理の固定へ、`sql3818` の `create_table_as` は ゲートの後の `42501` の一覧へ移した。
 - テスト: `sql_t40_up/sql80_txn_ctas.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・失敗・先行 DML の可視化・内側の形・3 テナント・判定順・READ ONLY・writer の競合・`23502`・時刻・世代の再利用・暗黙 Tx・期限、残す拒否の固定）。変更ログのオラクルを有効にして通過を確認した。
 - **対象外**: #3859・#3860・#3861・#3863 のほか、Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW`（差し替え先の拒否。#3703）。一時表の CTAS は open の受け皿が無く、`intentional:` で本書と `ctas-column-inference.md` に根拠を残した。
+
+### #3860 の実装記録（DDL を積んだ後の Tx の `CREATE TABLE ... AS`）
+
+- **読み取り源の付け替え**: `create_table_as_body` に `after_ddl` を足した。真のとき、出力列の導出（`ctas_output_column_defs` → `describe_parsed_in_session_src(.., writer: Some)`）と ENUM の解決（`EnumTypeSource::WriteTxn`）が共有 write txn を読む。偽（autocommit・DDL を積む前の Tx）は確定済みカタログのままで挙動を変えない。元から write txn を読んでいた箇所（matview の照合順序・名前の確定・投入の読み取り・書き込み段）は不変。
+- **重ね見**: 内側の問い合わせの検証（`validate_ctas_query_for_write`）は Tx の重ね見の区間で動く。DDL 済みで重ね見が張られていなければ固定文言の `0A000`（fail-closed）。
+- **形のゲート**: `check_post_ddl_ctas_inner` が `INSERT ... SELECT` の内側と判定（`post_ddl_insert_select_inner_allowed`）を共有する。違いは、ルーチンを呼ぶ `ConstSelect` を拒否する点だけ（CTAS の投入は本体段の拒否に頼れない経路で評価するため。DDL 済みの Tx でルーチンを呼ばない #3854 の決定に沿う意図的な拒否。`intentional:` 注記つきのテストで固定）。呼ぶ位置は検証の後（`42P01`・`42703` をオラクルと同じにする）・`mark_ddl_started` の前（`ROLLBACK TO` で戻せる）。
+- **許可リスト**: `check_post_ddl_statement` に CTAS の腕を足した（`removed`・`schema_changed`・一時表の経路は拒否。`guarded`・SCHEMA 配下の表の DROP は前段の分岐で従来の固定文言）。入口の多重防御は同じ条件を再確認する。
+- **`removed` の印**: 同じ Tx で DROP した名前への CTAS は `reuses_dropped_name` の結果を `mark_ddl_done` へ渡す（`CREATE TABLE` と同じ。後続の非 DDL 文は `0A000`）。
+- **V2**: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。ACL の照会が要る主体が DDL 済みの Tx のこの入口へ届いたら `0A000`（構造上は到達しない防御）。
+- **V4**: 本体の読み取りは write txn（`snapshot()` が無い）と writer つき Describe だけで、世代キャッシュの lookup・insert を増やしていない。ROLLBACK 後の世代の再利用でも漏れないことをテストで確認した。
+- **V7（拡張クエリ）**: `check_extended_execute_after_ddl` の許可リストには足していない。DDL 済みの Tx の拡張クエリの CTAS は従来どおり固定文言の `0A000`（受け皿 #3697）。
+- テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`（オラクルとの一致・消えた表と列の SQLSTATE・名前・残す拒否・ルーチンの拒否・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）。
+- **対象外**: #3859・#3861・#3863・#3769（ビュー経由の読み取り）・#3693・#3700・#3713・#3697・#3703。

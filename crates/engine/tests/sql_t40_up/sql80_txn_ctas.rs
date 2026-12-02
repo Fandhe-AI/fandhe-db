@@ -1,11 +1,11 @@
 //! 明示・暗黙トランザクション内の `CREATE TABLE ... AS`（SQL-52・SQL-80・SQL-31 のポインタ、Issue #3856。
 //! 設計記録: `docs/design/explicit-transaction.md`「#3856 の実装記録」）の結合テスト。
 //!
-//! 受理するのは「DDL を積む前・`WITH DATA`・`USING OPERATION_ID` なし・`IF NOT EXISTS` なし・作成先が public」の形だけ。
+//! 受理するのは「`WITH DATA`・`USING OPERATION_ID` なし・`IF NOT EXISTS` なし・作成先が public」の形だけ。
 //! COMMIT で表と行が残り、ROLLBACK・`ROLLBACK TO`・失敗では何も残らない。内側の問い合わせは書き込むセッションの
 //! 文脈で既存の読み取り経路（RLS を暗黙に適用）を通り、同じ Tx の先行 DML の結果を読む。alice・bob・carol の
 //! 3 テナントで越境（行・同名の SCHEMA の関係・COMMIT 前の表）が結果・件数・エラーに現れないことを固定する。
-//! 未対応の形（受け皿 #3859・#3860・#3861）は writer を取る前に固定文言の `0A000` で拒否する。
+//! 未対応の形（受け皿 #3859・#3861）は writer を取る前に固定文言の `0A000` で拒否する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -665,10 +665,9 @@ fn operation_id_if_not_exists_and_no_data_forms_are_rejected_without_the_writer(
     assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
 }
 
-/// 同じ Tx で DDL を積んだ後の CTAS は拒否する（受け皿 #3860）。
+/// 同じ Tx で DDL を積んだ後の CTAS は受理する（Issue #3860。詳細は `sql3860_txn_ctas_after_ddl`）。
 #[test]
-// tracked: #3860
-fn ctas_after_ddl_in_the_same_transaction_is_rejected() {
+fn ctas_after_ddl_in_the_same_transaction_is_accepted() {
     let (core, _g) = world("sql3856-after-ddl");
     for first in [
         "CREATE TABLE early (n INTEGER)",
@@ -678,12 +677,9 @@ fn ctas_after_ddl_in_the_same_transaction_is_rejected() {
         let mut t = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
         tx_ok(&core, "alice", &mut s, &mut t, first);
-        assert_eq!(
-            code(tx(&core, "alice", &mut s, &mut t, CTAS)),
-            "0A000",
-            "{first}"
-        );
-        assert_eq!(t.status(), TransactionStatus::Failed);
+        let out = tx_ok(&core, "alice", &mut s, &mut t, CTAS);
+        assert_eq!(ctas_rows(&out), Some(2), "{first}");
+        assert_eq!(t.status(), TransactionStatus::InTransaction);
         tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
     }
 }

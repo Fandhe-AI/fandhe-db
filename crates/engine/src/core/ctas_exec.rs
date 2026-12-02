@@ -49,14 +49,20 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         statement: &Statement,
         column_names: &[String],
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
+        // `writer` が `Some`（DDL を積んだ Tx）なら、列の導出は確定済みカタログではなく共有 write txn を読む
+        // （結線済みの形だけを受け付け、ほかは `0A000`。世代キャッシュには触れない）。
         let metas = self
-            .describe_parsed_in_session_impl(
+            .describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement(statement.clone()),
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &self.result_limits,
+                None,
+                None,
+                writer,
             )?
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
@@ -123,7 +129,8 @@ impl EngineCore {
         // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
         // ため、write txn 開始時点のスナップショットと一致する。
         let write_txn = self.begin_ctas_write_txn()?;
-        let (outcome, effect) = self.create_table_as_body(&write_txn, ctx, session, stmt, query)?;
+        let (outcome, effect) =
+            self.create_table_as_body(&write_txn, ctx, session, stmt, query, false)?;
         Self::finish_ctas_txn(write_txn, outcome, effect)
     }
 
@@ -189,8 +196,9 @@ impl EngineCore {
     /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、将来の明示 Tx 側は共有 write txn を渡す。
     ///
     /// 呼び出し前提: 書き込みゲートを保持した write txn で、`query` は実カタログで検証済み。
-    /// `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、同じ Tx で関係の DDL を
-    /// 積む前にだけ呼ぶこと（付け替えは Tx 側の Issue の範囲）。
+    /// `after_ddl` が偽のとき `ctas_output_column_defs`・ENUM の解決は確定済みカタログを読む（autocommit と
+    /// DDL を積む前の Tx）。真（同じ Tx で DDL を積んだ後。Issue #3860）のときは共有 write txn を読み、
+    /// 呼び出し元は重ね見の区間で内側の形を検証済みであること。
     ///
     /// 順序: write txn 内の台帳再照合 → 列定義の導出と検査 → write txn 上の名前の確定（V3。既存なら
     /// [`Self::ctas_existing_target_in_txn`] へ）→ 表の作成 → （`WITH DATA`）評価・投入 → `note_ddl`・世代 bump
@@ -203,6 +211,7 @@ impl EngineCore {
         session: &mut SessionState,
         stmt: &ValidatedCreateTableAs,
         query: Statement,
+        after_ddl: bool,
     ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
         let operation_id = stmt.operation_id();
         // ゲート待ちの間に同じ文が先に commit した場合（TOCTOU）も `42P07` ではなく `23505` にする。
@@ -217,7 +226,12 @@ impl EngineCore {
             )?;
         }
 
-        let columns = self.ctas_output_column_defs(session, &query, stmt.column_names())?;
+        let columns = self.ctas_output_column_defs(
+            session,
+            &query,
+            stmt.column_names(),
+            after_ddl.then_some(write_txn),
+        )?;
         let validated = crate::sql::ctas::ctas_validated_create_table(
             stmt.table_name().to_string(),
             stmt.if_not_exists(),
@@ -225,8 +239,14 @@ impl EngineCore {
             columns,
         );
         crate::sql::schema_dependency::check_create_table(&validated)?;
-        let schema = crate::sql::ddl::build_table_schema(
-            Some(&self.storage),
+        let enum_exists = crate::storage::read_source::TableExistenceCache::default();
+        let enum_source = if after_ddl {
+            crate::sql::ddl::EnumTypeSource::WriteTxn(write_txn, &enum_exists)
+        } else {
+            crate::sql::ddl::EnumTypeSource::Committed(&self.storage)
+        };
+        let schema = crate::sql::ddl::build_table_schema_with(
+            Some(enum_source),
             &validated,
             &self.schema_limits,
         )?;
@@ -524,7 +544,7 @@ mod tests {
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
         let stmt = crate::sql::allowlist::validate_sql(sql, &core.storage).expect("valid select");
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        core.ctas_output_column_defs(&SessionState::default(), &stmt, &names)
+        core.ctas_output_column_defs(&SessionState::default(), &stmt, &names, None)
     }
 
     fn setup(core: &EngineCore) {
@@ -619,7 +639,7 @@ mod tests {
         )
         .expect("query");
         let mut session = SessionState::default();
-        core.create_table_as_body(txn, &ctx, &mut session, stmt, query)
+        core.create_table_as_body(txn, &ctx, &mut session, stmt, query, false)
     }
 
     /// 本体は begin も commit もしない（Issue #3851）。呼び出し元が破棄すれば表も台帳も残らない。
