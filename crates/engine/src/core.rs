@@ -3083,6 +3083,9 @@ fn parsed_operation_id(parsed: &ParsedSql) -> Option<&str> {
         // SQL-79・Issue #3357: 台帳結線済み。同一トランザクション内の再利用検査にも実値を渡す
         // （`READ ONLY` Tx・一時表ルーティング・PL/pgSQL 本体の各ゲートも operation_id 付きを拒否側に倒す）。
         ParsedSql::Merge(stmt) => stmt.operation_id().map(|id| id.as_str()),
+        // SQL-52・Issue #3859: CTAS は台帳に結線済み。同一トランザクション内の再利用検査（`25000`。表を問わず
+        // 保守的）に実値を渡し、他の書き込み系の `operation_id` との取り違えも塞ぐ。
+        ParsedSql::CreateTableAs(stmt) => stmt.operation_id().map(|id| id.as_str()),
         // Issue #2050: `EXPLAIN UPDATE|DELETE` は台帳に記録せず operation_id もトランザクションへ
         // 登録しない（登録すると同じ operation_id の本実行が誤って再利用扱いになる）。
         ParsedSql::ExplainDml(_) | ParsedSql::ExplainJson(_) => None,

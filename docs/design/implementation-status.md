@@ -2585,4 +2585,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `create_table_as_body` の出力列の導出と ENUM の解決を、DDL 済みの Tx では共有 write txn から読む（`after_ddl`）。内側の形は `INSERT ... SELECT` の内側と判定を共有し、ルーチンを呼ぶ定数 SELECT だけ拒否する（`check_post_ddl_ctas_inner`）。
 - 許可リストに CTAS を足した。`removed`・SCHEMA の DDL・権限系 DDL の後は従来の固定文言の `0A000`。同名の再作成は `removed` の印を立てる。拡張クエリは従来どおり拒否（受け皿 #3697）。
 - テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`。設計記録は `explicit-transaction.md` の「#3860 の実装記録」。
-- 対象外: #3859・#3861・#3863・#3769・#3693・#3700・#3713・#3697・#3703。
+- 対象外: #3861・#3863・#3769・#3693・#3700・#3713・#3697・#3703。
+
+**Issue #3859（feat(engine): Tx 内の CREATE TABLE ... AS で USING OPERATION_ID・IF NOT EXISTS・WITH NO DATA を受理する。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3859 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/txn_ctas.rs` の入口で 3 つの形の `0A000` を外した。writer の後に台帳の事前照合（`42P07` より前）・write txn 上の名前の確認を行い、効果（`Created`・`LedgerOnly`・`Nothing`）ごとに Tx の印を立てる。`LedgerOnly` は `has_writes` を立てて COMMIT で台帳を残す。
+- `parsed_operation_id` に CTAS を足した。同じ Tx 内の `operation_id` の再利用は `25000`（Issue 本文の字句とのずれ。オーナー確認事項）。
+- テスト: `sql80_txn_ctas_ledger.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`WITH NO DATA`・0 行・`IF NOT EXISTS`・台帳モード・3 テナント・判定順・暗黙 Tx）と `ctas_exec.rs` の単体テスト（対象が消えた場合）。
+- 対象外: #3860・#3861・#3863・#3703。

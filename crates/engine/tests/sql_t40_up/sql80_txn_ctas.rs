@@ -1,11 +1,12 @@
 //! 明示・暗黙トランザクション内の `CREATE TABLE ... AS`（SQL-52・SQL-80・SQL-31 のポインタ、Issue #3856。
 //! 設計記録: `docs/design/explicit-transaction.md`「#3856 の実装記録」）の結合テスト。
 //!
-//! 受理するのは「`WITH DATA`・`USING OPERATION_ID` なし・`IF NOT EXISTS` なし・作成先が public」の形だけ。
+//! 本ファイルは基本形（DDL を積む前・`WITH DATA`・`USING OPERATION_ID` なし・`IF NOT EXISTS` なし・作成先が public）。
+//! 台帳・`IF NOT EXISTS`・`WITH NO DATA`（Issue #3859）は `sql80_txn_ctas_ledger.rs`。
 //! COMMIT で表と行が残り、ROLLBACK・`ROLLBACK TO`・失敗では何も残らない。内側の問い合わせは書き込むセッションの
 //! 文脈で既存の読み取り経路（RLS を暗黙に適用）を通り、同じ Tx の先行 DML の結果を読む。alice・bob・carol の
 //! 3 テナントで越境（行・同名の SCHEMA の関係・COMMIT 前の表）が結果・件数・エラーに現れないことを固定する。
-//! 未対応の形（受け皿 #3859・#3861）は writer を取る前に固定文言の `0A000` で拒否する。
+//! 未対応の形（受け皿 #3861）は writer を取る前に固定文言の `0A000` で拒否する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -629,40 +630,6 @@ fn implicit_transaction_commits_or_rolls_back_as_a_unit() {
     t.abort_implicit();
     assert_eq!(ids(&core, "alice", "src"), vec![1, 2, 7]);
     assert_eq!(count(&core, "alice", "dst2"), Err("42P01".to_string()));
-}
-
-/// `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` は writer を取る前に拒否する（受け皿 #3859）。
-#[test]
-// tracked: #3859
-fn operation_id_if_not_exists_and_no_data_forms_are_rejected_without_the_writer() {
-    let (core, _g) = world("sql3856-forms");
-    for sql in [
-        "CREATE TABLE dst AS SELECT id FROM src USING OPERATION_ID 'op-1'",
-        "CREATE TABLE IF NOT EXISTS dst AS SELECT id FROM src",
-        "CREATE TABLE dst AS SELECT id FROM src WITH NO DATA",
-    ] {
-        let mut holder = ddl_session();
-        let mut ht = core.new_session_transaction();
-        tx_ok(&core, "bob", &mut holder, &mut ht, "BEGIN");
-        let mut s = ddl_session();
-        let mut t = core.new_session_transaction();
-        tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
-        // 他セッションが writer を保持していても `55P03` ではなく `0A000`（writer を待たない）。
-        tx_ok(
-            &core,
-            "bob",
-            &mut holder,
-            &mut ht,
-            "INSERT INTO src (id, a, t) VALUES (70, 1, 'h')",
-        );
-        assert_eq!(
-            code(tx(&core, "alice", &mut s, &mut t, sql)),
-            "0A000",
-            "{sql}"
-        );
-        tx_ok(&core, "bob", &mut holder, &mut ht, "ROLLBACK");
-    }
-    assert_eq!(count(&core, "alice", "dst"), Err("42P01".to_string()));
 }
 
 /// 同じ Tx で DDL を積んだ後の CTAS は受理する（Issue #3860。詳細は `sql3860_txn_ctas_after_ddl`）。

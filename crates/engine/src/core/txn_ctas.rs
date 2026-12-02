@@ -6,18 +6,23 @@
 //! 1 回だけ行う）。内側の問い合わせは write txn を読み取り源にするため、同じ Tx の先行 DML の結果を読む。
 //! DDL を積んだ Tx（#3860）では、出力列の導出・ENUM の解決も write txn を読み、内側の検証は Tx の重ね見の区間で行う。
 //!
-//! 判定順（権限の無い主体へ表の有無を返さない）: READ ONLY（`25006`。入口の前段）→ DDL 権限（`42501`）→ 作成先の検査 →
-//! 未対応の形・DDL 済みで閉じる形の拒否（`0A000`。writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ 名前の存在確認
-//! （`42P07`。write txn 上）→ 内側の問い合わせの検証・台帳必須モードの `23502` → DDL 済みなら内側の形のゲート → DDL の印 → 本体。
-//! 本体が失敗した Tx は `Failed` になる（前の savepoint への `ROLLBACK TO` を除く）。
+//! 判定順（権限の無い主体へ表の有無を返さない）: READ ONLY（`25006`。入口の前段）→ 同じ Tx 内の `operation_id` の
+//! 再利用（`25000`。`core.rs` の `check_and_register_statement`）→ DDL 権限（`42501`）→ 作成先の検査 →
+//! SCHEMA 配下・DDL 済みで閉じる形の `0A000`（writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→
+//! 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ 名前の存在確認
+//! （write txn 上。既存なら `42P07`・no-op・台帳だけの記録）→ 内側の問い合わせの検証・台帳必須モードの `23502` →
+//! DDL 済みなら内側の形のゲート → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
+//! `ROLLBACK TO` を除く）。
+//!
+//! 台帳（SQL-52・SQL-80）: 記録は本体が共有 write txn に積み、Tx の COMMIT だけが確定する（ROLLBACK・`ROLLBACK TO`・
+//! 文の失敗では表と共に残らない）。台帳だけを書く no-op（既存の表への `IF NOT EXISTS` ＋ `operation_id`）は DDL の印を立てず `has_writes` だけを立てる（立てないと COMMIT が write txn を破棄して台帳が落ちる）。
 //!
 //! テナント境界（P0）: 内側の問い合わせは書き込むセッションの `PolicyContext` で既存の読み取り経路（RLS を暗黙に適用）に
-//! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。他テナントの行・同名の関係・COMMIT 前の表は結果・件数・
-//! エラーに現れない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
+//! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
+//! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! 未対応の形（fail-closed の `0A000`）: `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`（#3859）、SCHEMA 配下の作成先（#3861）、
-//! DDL 済みの Tx の権限・SCHEMA・名前が消える DDL の後と、結線していない内側の形。
-//! 一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
+//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の作成先（#3861）、DDL 済みの Tx の権限・SCHEMA・名前が消える DDL の後と、
+//! 結線していない内側の形。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
 use super::ctas_exec::CtasTxnEffect;
 use super::{EngineCore, ParsedSql};
@@ -27,6 +32,7 @@ use crate::sql::mode::SessionState;
 use crate::sql::privilege_gate::{require_ddl, DdlStatementKind};
 use crate::sql::transaction::SessionTransaction;
 use crate::sql::SqlOutcome;
+use crate::tenant::WriteTarget;
 
 fn internal() -> SqlSurfaceError {
     SqlSurfaceError::Internal {
@@ -69,11 +75,6 @@ impl EngineCore {
                 "CREATE TABLE AS inside a schema is not supported inside a transaction block yet",
             ));
         }
-        if stmt.operation_id().is_some() || stmt.if_not_exists() || !stmt.with_data() {
-            return Err(unsupported(
-                "this form of CREATE TABLE AS is not supported inside a transaction block yet",
-            ));
-        }
         // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・SCHEMA・名前が消える DDL）を、
         // ここでも再確認する（多重防御。この入口へ別経路から届いても確定済みカタログで読まない）。
         let after_ddl = txn.has_ddl();
@@ -90,13 +91,31 @@ impl EngineCore {
         // 暗黙 Tx は開始時に writer 取得済み。待機超過は `55P03`、読んだ表の更新は `40001`。
         txn.ensure_writer(ctx)?;
         let write_txn = txn.write_txn().ok_or_else(internal)?;
+        // 台帳の照合は表の重複判定より前（再送は `42P07` ではなく `23505`／`22023`）。writer を保持するため、
+        // 以降に別の writer が同じ文を commit することはなく、再照合は不要。
+        if stmt.operation_id().is_some() {
+            crate::sql::exec::precheck_insert_select_ledger(
+                &WriteTarget::InTxn(write_txn),
+                ctx,
+                stmt.table_name(),
+                stmt.operation_id(),
+                self.ledger_mode,
+                &stmt.statement_hash,
+            )?;
+        }
         // 名前の存在確認は write txn 上で行う（autocommit の早期判定と同じく内側の検証より前）。
         let taken = crate::catalog::relation_name_exists_in(write_txn, stmt.table_name())
             .map_err(|_| internal())?;
         if taken {
-            return Err(SqlSurfaceError::duplicate_table(
-                stmt.table_name().to_string(),
-            ));
+            let (outcome, effect) =
+                self.ctas_existing_target_in_txn(write_txn, ctx, stmt, false)?;
+            if effect == CtasTxnEffect::LedgerOnly {
+                // 台帳だけを書いた。`has_writes` を立てないと COMMIT が write txn を破棄して台帳が落ちる（fail-open）。
+                txn.mark_written(ctx.tenant_id(), stmt.table_name());
+            } else if effect != CtasTxnEffect::Nothing {
+                return Err(internal());
+            }
+            return Ok(SqlOutcome::CreateTableAs(outcome));
         }
         // DDL を積んだ Tx は、内側の検証（`TableLookup for Storage`）が Tx の重ね見を読む前提で動く。張られていない
         // 区間では確定済みカタログで検証してしまうため閉じる（fail-closed）。
@@ -122,20 +141,26 @@ impl EngineCore {
         } else {
             None
         };
-        txn.mark_ddl_started();
+        let snap = txn.mark_ddl_started();
         let write_txn = txn.write_txn().ok_or_else(internal)?;
         let _owner_guard = self.arm_created_relation_owner(ctx, session, stmt.table_name());
         let (outcome, effect) =
             self.create_table_as_body(write_txn, ctx, session, stmt, query, after_ddl)?;
-        // 上で no-op になる形を拒否済みのため `Created` 以外は不変条件の違反（fail-closed）。
-        if effect != CtasTxnEffect::Created {
-            return Err(internal());
+        match effect {
+            CtasTxnEffect::Created => {
+                // 同じ Tx で DROP した名前の再作成は `removed` の印を立てる（`CREATE TABLE` と同じ。省くと fail-open）。
+                let reused = after_ddl && self.reuses_dropped_name(txn, stmt.table_name())?;
+                txn.mark_ddl_done(reused, Vec::new());
+                // 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。
+                txn.mark_written(ctx.tenant_id(), stmt.table_name());
+            }
+            CtasTxnEffect::LedgerOnly => {
+                // 表は作っていない。DDL の印は戻し、台帳が COMMIT で残るよう書き込みだけを記録する。
+                txn.restore_ddl_started(snap);
+                txn.mark_written(ctx.tenant_id(), stmt.table_name());
+            }
+            CtasTxnEffect::Nothing => txn.restore_ddl_started(snap),
         }
-        // 同じ Tx で DROP した名前の再作成は `removed` の印を立てる（`CREATE TABLE` と同じ。省くと fail-open）。
-        let reused = after_ddl && self.reuses_dropped_name(txn, stmt.table_name())?;
-        txn.mark_ddl_done(reused, Vec::new());
-        // 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。
-        txn.mark_written(ctx.tenant_id(), stmt.table_name());
         Ok(SqlOutcome::CreateTableAs(outcome))
     }
 }
