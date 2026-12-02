@@ -1523,7 +1523,7 @@ fn warmed_foreign_key_action_follows_the_dropped_constraint() {
 
 /// SQL 関数・PL/pgSQL 関数の呼び出し。DROP の前に温め、DROP と重複行の書き込みの後に呼ぶ。DDL を積んだ Tx のルーチン呼び出しは
 /// 固定文言で拒否される（`0A000`。DROP を先に確定させた世界は受理するので過剰な拒否で、古い定義の値は返らない）。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn routine_calls_after_drop_constraint_are_gated_not_stale() {
     use Step::*;
