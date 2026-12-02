@@ -1,25 +1,23 @@
 //! `ON CONFLICT ... DO UPDATE SET <col> = <一般の値式>` の束縛（SQL-49・RECOVER-11、
 //! Issue #1739）。
 //!
-//! 役割: `sql::allowlist::Parser` が構文解析した [`UpsertValue::Expr`] を、
-//! `sql::parser::bind_upsert_assignments` が [`bind_upsert_expr`] で束縛する。式の束縛・評価
-//! そのものは `UPDATE ... SET` の式（`sql::set_expr`、SQL-45）の束縛器・評価器をそのまま使い
-//! （第 2 の束縛器・評価器は作らない）、本モジュールは「既存行の列と `EXCLUDED.<列>` を
-//! 1 つの行ビューとして式から参照できるようにする」合成スキーマの組み立てだけを担う。
+//! `sql::parser::bind_upsert_assignments` が、構文段の [`UpsertValue::Expr`] を
+//! [`bind_upsert_expr`] で束縛する。式の束縛・評価は `UPDATE ... SET` の式（`sql::set_expr`）の
+//! 束縛器・評価器をそのまま使い、本モジュールは既存行の列と `EXCLUDED.<列>` を 1 つの行ビュー
+//! として参照できる合成スキーマの組み立てだけを担う。
 //!
-//! 行ビューの形: 論理列 index `0..n` が衝突した既存行（更新前の pre-image）、`n..2n` が
-//! `EXCLUDED`（挿入しようとした行）の同じ列順。EXCLUDED 側の列名は構文段が置き換えた
-//! 予約接頭辞 [`EXCLUDED_PREFIX`] 付きで、利用者の列名（`[A-Za-z_][A-Za-z0-9_]*`）とは
-//! 衝突しない。実行時は `tenant::upsert_typed_rows_unchecked` が同じ並びのスカラービューを
+//! 行ビュー: 論理列 index `0..n` が衝突した既存行（更新前）、`n..2n` が `EXCLUDED`（挿入しよう
+//! とした行）で同じ列順。EXCLUDED 側の列名は予約接頭辞 [`EXCLUDED_PREFIX`] 付きで、利用者の
+//! 列名とは衝突しない。実行時は `tenant::upsert_typed_rows_unchecked` が同じ並びのビューを
 //! 組み立てて [`crate::sql::set_expr::eval_set_expr_to_value`] へ渡す。
 //!
 //! fail-closed 方針:
-//! - 式中の `EXCLUDED.<列>` が `id`（疑似列）・`tenant_id`・`visibility` を指す形は `42601`
-//!   （サーバー側が導出・固定する列を新規行の値経由で書き換える迂回路を作らない）。
+//! - `EXCLUDED.<列>` が `id`・`tenant_id`・`visibility` を指す形は `42601`（サーバー側が導出・
+//!   固定する列を新規行の値経由で書き換える迂回路を作らない）。
 //! - `EXCLUDED` の VECTOR 列参照は `0A000`、未知列は `42703`（列名のみ。値は含めない）。
-//! - 型の食い違い・VECTOR／NUMERIC 等の列への式は `sql::set_expr::bind_set_expr` の分類
-//!   （`42804`／`0A000`）に従う。値に依存するエラーは `tenant` 側が所有・可視と確定した
-//!   自テナントの衝突行に対してだけ発生させる（他テナントの存在オラクルにしない）。
+//! - 型の食い違い・VECTOR／NUMERIC 等の列への式は `sql::set_expr::bind_set_expr` の分類に従う。
+//!   値依存のエラーは `tenant` 側が所有・可視と確定した自テナントの衝突行にだけ発生させる
+//!   （他テナントの存在オラクルにしない）。
 
 use std::collections::HashSet;
 
