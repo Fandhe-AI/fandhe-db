@@ -6,7 +6,7 @@
 //! COMMIT で表と行が残り、ROLLBACK・`ROLLBACK TO`・失敗では何も残らない。内側の問い合わせは書き込むセッションの
 //! 文脈で既存の読み取り経路（RLS を暗黙に適用）を通り、同じ Tx の先行 DML の結果を読む。alice・bob・carol の
 //! 3 テナントで越境（行・同名の SCHEMA の関係・COMMIT 前の表）が結果・件数・エラーに現れないことを固定する。
-//! 未対応の形（受け皿 #3861）は writer を取る前に固定文言の `0A000` で拒否する。
+//! 作成先が SCHEMA 配下の形（Issue #3861）は `sql3861_txn_ctas_schema_target.rs`。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -651,34 +651,35 @@ fn ctas_after_ddl_in_the_same_transaction_is_accepted() {
     }
 }
 
-/// SCHEMA 配下の作成先（修飾名・`search_path` で解決した未修飾名）は writer を取る前に拒否する（受け皿 #3861）。
+/// SCHEMA 配下の作成先（修飾名・`search_path` で解決した未修飾名）は受理され、表は `s` にでき public は変わらない
+/// （Issue #3861。詳細な検査は `sql3861_txn_ctas_schema_target.rs`）。
 #[test]
-// tracked: #3861
-fn schema_scoped_target_is_rejected_without_the_writer() {
+fn schema_scoped_target_is_accepted() {
     let (core, _g) = world("sql3856-schema-target");
     for pre in [None, Some("SET search_path TO s")] {
         let mut s = ddl_session();
         let mut t = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
         if let Some(pre) = pre {
-            let _ = tx(&core, "alice", &mut s, &mut t, pre);
+            tx_ok(&core, "alice", &mut s, &mut t, pre);
         }
         let sql = if pre.is_some() {
             "CREATE TABLE dst AS SELECT id FROM src"
         } else {
             "CREATE TABLE s.dst AS SELECT id FROM src"
         };
-        let r = tx(&core, "alice", &mut s, &mut t, sql);
-        if pre.is_none() {
-            assert_eq!(code(r), "0A000", "{sql}");
-            // writer を取っていないため、別セッションの書き込みは通る。
-            auto_ok(
-                &core,
-                "bob",
-                "INSERT INTO src (id, a, t) VALUES (60, 1, 'q')",
-            );
-        }
-        let _ = tx(&core, "alice", &mut s, &mut t, "ROLLBACK");
+        let out = tx_ok(&core, "alice", &mut s, &mut t, sql);
+        // 修飾名は public の `src`（2 行）、`search_path` では `s.src`（1 行）を読む。
+        let expected = if pre.is_some() { 1 } else { 2 };
+        assert_eq!(ctas_rows(&out), Some(expected), "{sql}");
+        tx_ok(&core, "alice", &mut s, &mut t, "COMMIT");
+        assert_eq!(count(&core, "alice", "s.dst"), Ok(expected), "{sql}");
+        assert_eq!(
+            count(&core, "alice", "dst"),
+            Err("42P01".to_string()),
+            "{sql}"
+        );
+        auto_ok(&core, "alice", "DROP TABLE s.dst");
     }
 }
 
