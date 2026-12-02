@@ -605,7 +605,7 @@ fn quoted_keyword_like_dml_targets_are_bound() {
     }
 }
 
-/// 対象表名は綴りではなく解析器の結果で束縛する（Issue #2219 レビュー指摘）。`UPDATE only SET ...` は
+/// 対象表名は綴りではなく解析器の結果で束縛する。`UPDATE only SET ...` は
 /// 表 `only` への更新、`UPDATE "SET" SET ...` は表 `SET` への更新で、不在なら定義時に 42P01、存在すれば
 /// DROP・改名が 2BP01 で止まる。INSERT・DELETE・副問い合わせ内の表も同様に解決される。
 #[test]

@@ -33,8 +33,8 @@ fn new_core_with_documents_table(path: &std::path::Path) -> EngineCore {
         .with_ledger_mode(engine::recovery::required_op_id::LedgerMode::Ledgered)
 }
 
-/// ENUM 列（`mood`）を持つ `documents` テーブル（PR #1012 Cursor Bugbot 指摘の
-/// 回帰専用。`tests/enum_column.rs` と同じ流儀で名前付き型を先に登録する）。
+/// ENUM 列（`mood`）を持つ `documents` テーブル（`tests/enum_column.rs` と同じ流儀で
+/// 名前付き型を先に登録する）。
 fn new_core_with_enum_documents_table(path: &std::path::Path) -> EngineCore {
     let storage = Storage::open(path).expect("open storage");
     let mood = storage
@@ -89,8 +89,7 @@ fn bind_prepared_where_equality_matches_literal_form() {
     assert_eq!(bound, literal);
 }
 
-/// PR #1217 レビュー指摘: portal の保持量は同一 `$n` の出現回数を掛けた
-/// 展開後の量で数える。
+/// portal の保持量は同一 `$n` の出現回数を掛けた展開後の量で数える。
 #[test]
 fn expanded_bound_bytes_counts_each_placeholder_occurrence() {
     let path = unique_db_path("prepared-expanded-bytes");
@@ -331,7 +330,7 @@ fn parse_sql_prepared_rejects_hybrid_function_argument_placeholder() {
     assert_eq!(err.wire_code(), "42601");
 }
 
-// PR #1012 Cursor Bugbot 指摘の回帰: `GROUP BY` 以降の `<col> = $n` は WHERE
+// `GROUP BY` 以降の `<col> = $n` は WHERE
 // 等価述語の許可位置（`sql::params` パターン 4）に含まれず、他の範囲外
 // パラメータと同じ `42601` で拒否されなければならない。
 #[test]
@@ -560,11 +559,11 @@ fn bind_prepared_rejects_missing_operation_id_via_empty_string_value() {
     assert_eq!(err.wire_code(), "23502");
 }
 
-// PR #1012 codex 指摘の確認: `docs/design/wire-extended-query-param-binding.md`
+// `docs/design/wire-extended-query-param-binding.md`
 // 「NULL パラメータ値」節が案内する「`$n` を使わず SQL テキストへ
 // `USING OPERATION_ID NULL` を直接書く」形は、構文としては受理され（`42601`
 // にはならない）、句の省略と同じ扱い（台帳あり構成では必須化違反 `23502`）に
-// なることを固定する（RECOVER-1・TASK-92 の既存契約をそのまま継承する）。
+// なることを固定する（RECOVER-1・TASK-92 の契約）。
 #[test]
 fn parse_sql_prepared_treats_literal_null_operation_id_as_omitted_clause() {
     let path = unique_db_path("prepared-literal-null-operation-id");
@@ -699,7 +698,7 @@ fn describe_prepared_matches_literal_form_describe() {
     assert_eq!(described, literal_described);
 }
 
-// PR #1012 Cursor Bugbot 指摘の回帰: `ORDER BY <vec列> <=> $n` を含む文の
+// `ORDER BY <vec列> <=> $n` を含む文の
 // Describe（Bind 前・値未確定）は、`parse_sql_prepared` が構造検証専用の
 // 固定ダミー値へ全 `$n` を置換するため、ダミー値がベクトルとして不正でも
 // 結果列だけは導出できなければならない（`sql::parser::
@@ -730,14 +729,11 @@ fn describe_prepared_vector_distance_order_by_succeeds_before_bind() {
     assert_eq!(described, literal_described);
 }
 
-// PR #1012 codex/Cursor Bugbot 指摘の回帰: `describe_prepared_in_session` は
-// 文中の `$n` の位置に関係なく検証省略していたわけではなく、`ORDER BY` の
-// ベクトルリテラルが実際に `$n` に由来するダミー値の場合に限って実パースを
-// 省略しなければならない。`$n` を含まない `ORDER BY` の不正な実ベクトル
+// `describe_prepared_in_session` は、`ORDER BY` のベクトルリテラルが実際に `$n` に由来する
+// ダミー値の場合に限って実パースを省略する。`$n` を含まない `ORDER BY` の不正な実ベクトル
 // リテラル（次元不一致）は、通常の `describe_parsed_in_session` と同じく
 // Describe 時点（Bind 前）で `22000` として検出されなければならない
-// （以前は `skip_vector_literal_validation` が常に `true` だったため、この
-// 不正値の検出が Execute まで遅延していた）。
+// （検証省略が常に有効だと、この不正値の検出が Execute まで遅延する）。
 #[test]
 fn describe_prepared_rejects_real_invalid_vector_literal_without_dollar_param() {
     let path = unique_db_path("prepared-describe-real-invalid-vector-literal");
@@ -793,15 +789,14 @@ fn describe_prepared_rejects_real_invalid_vector_literal_alongside_unrelated_dol
     assert_eq!(err.wire_code(), "22000");
 }
 
-// --- ENUM 列の WHERE 等価述語（Issue #935 PR #1012 Cursor Bugbot 指摘の回帰）---
+// --- ENUM 列の WHERE 等価述語 ---
 //
 // `describe_prepared_in_session` は `dummy_parsed` 上で `bind_where_predicates`
 // を走らせるため、ENUM 列の WHERE 等価 `$n` では固定ダミー文字列 "0" が
-// 語彙外ラベルとして扱われ、Bind 前の Describe が常に `22P02` で失敗して
-// いた。ダミー値へ置換された位置に限り語彙照合を省略し、実リテラル・Bind 後の
-// 不正値検出はいずれも従来どおり機能することを固定する。
+// 語彙外ラベルになり得る。ダミー値へ置換された位置に限り語彙照合を省略し、
+// 実リテラル・Bind 後の不正値検出はそのまま機能することを固定する。
 
-/// 引用付き `"null"` を名前に持つ ENUM 列・テーブルを用意する（Issue #1524 レビュー指摘の回帰用）。
+/// 引用付き `"null"` を名前に持つ ENUM 列・テーブルを用意する。
 fn new_core_with_quoted_null_names(path: &std::path::Path) -> EngineCore {
     let storage = Storage::open(path).expect("open storage");
     let mood = storage
@@ -927,7 +922,7 @@ fn bind_prepared_enum_where_equality_rejects_invalid_label_after_bind() {
     assert_eq!(err.wire_code(), "22P02");
 }
 
-// PR #1012 レビュー指摘の複合形: `$n` を含まない ENUM 等価述語（実リテラルが
+// `$n` を含まない ENUM 等価述語（実リテラルが
 // 語彙外）は、通常の Describe と同じく Bind 前の Describe でも必ず `22P02` に
 // なる（ダミー値専用の縮退が実リテラルにまで及んではならない）。
 #[test]
@@ -1009,12 +1004,10 @@ fn describe_prepared_row_compare_does_not_shift_dummy_flag_ordinals() {
     assert_eq!(err.wire_code(), "22P02");
 }
 
-// PR #1012 レビュー指摘対応: 同じ根本原因（`bind_where_predicates` の値検証を
-// Prepared Describe が無条件にスキップし得る）は集計 SELECT・広域取得
-// （scan）経由の Describe でも同様に起こり得るため、`bind_aggregate`・
-// `bind_scan` へも同じ `dummy_equality_flags` を結線してある（`sql::parser`
-// のドキュメント参照）。ここでは集計経路（`COUNT(*) ... GROUP BY` なし）の
-// Describe が ENUM の `$n` 等価述語で同様に成功することを固定する。
+// 集計 SELECT・広域取得（scan）経由の Describe でも `bind_where_predicates` の値検証を
+// 無条件にスキップしないよう、`bind_aggregate`・`bind_scan` へも同じ `dummy_equality_flags` を
+// 結線してある（`sql::parser` のドキュメント参照）。ここでは集計経路（`COUNT(*) ... GROUP BY` なし）の
+// Describe が ENUM の `$n` 等価述語で成功することを固定する。
 #[test]
 fn describe_prepared_enum_where_equality_succeeds_for_aggregate_before_bind() {
     let path = unique_db_path("prepared-describe-enum-aggregate-dollar-param");
@@ -1069,11 +1062,10 @@ fn parse_and_describe_prepared_insert_have_no_side_effects() {
                  // 意図を明示するために保持する。
 }
 
-// PR #1012 codex-review P1 指摘の回帰: 公開 API `sql::parser::bind_scan`／
-// `bind_aggregate` は従来どおりの 3 引数シグネチャを維持し、検証省略フラグを
+// 公開 API `sql::parser::bind_scan`／`bind_aggregate` は 3 引数シグネチャで、検証省略フラグを
 // 受け取らない（クレート外から ENUM ラベル検証を省略させる経路を作らない）。
 // `$n` に由来しない語彙外 ENUM ラベルは、公開束縛 API・通常 Describe・
-// Prepared Describe のいずれでも従来どおり `22P02` で拒否される。
+// Prepared Describe のいずれでも `22P02` で拒否される。
 #[test]
 fn public_bind_and_describe_reject_invalid_enum_label_without_dollar_param() {
     use engine::sql::allowlist::{validate_sql, Statement};
@@ -1290,7 +1282,7 @@ fn assert_bind_matches_literal(
     assert_eq!(described, literal_described);
 }
 
-/// PR #1372 レビュー指摘: 同一種別（Integer）で列名・型が異なる複数位置に現れる
+/// 同一種別（Integer）で列名・型が異なる複数位置に現れる
 /// `$n` も Text へ後退せず整数リテラルとして束縛される。
 #[test]
 fn typed_bind_reused_param_across_integer_columns_stays_integer() {

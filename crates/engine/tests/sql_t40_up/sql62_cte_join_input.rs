@@ -592,7 +592,7 @@ fn ids(r: &QueryResult) -> Vec<u64> {
     out
 }
 
-/// codex・Cursor 指摘（PR #2729）: CTE の側述語・導出層（`WHERE c.id > 0`）でも `i64::MAX` を超える
+/// CTE の側述語・導出層（`WHERE c.id > 0`）でも `i64::MAX` を超える
 /// 行 id は `22003` にならず `u64` のまま運ばれ、結果列は実 `BIGINT`（int8）ではなく `id` 型で公告される。
 #[test]
 fn huge_row_id_survives_side_predicates_and_is_announced_as_id() {
@@ -694,7 +694,7 @@ fn row_id_column_of_a_cte_orders_groups_and_rejects_aggregates() {
 }
 
 /// 行 `id` を公開した CTE の列を、`i64::MAX` を超える値で比較リテラル・`IN` リスト・`BETWEEN`・結合キー・
-/// `ORDER BY`・導出層の述語に使うテーブル駆動テスト（PR #2729 の codex 指摘。型の扱いの退行を全経路で固定する）。
+/// `ORDER BY`・導出層の述語に使うテーブル駆動テスト（型の扱いを全経路で固定する）。
 /// どの形も `22003` にならず、期待の行 id（`u64`）だけを返し、Describe の公告は Execute と一致する。
 #[test]
 fn huge_row_id_is_usable_in_every_predicate_and_key_form() {

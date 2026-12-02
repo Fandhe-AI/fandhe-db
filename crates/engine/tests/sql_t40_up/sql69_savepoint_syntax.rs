@@ -250,7 +250,7 @@ fn savepoints_are_isolated_per_session_transaction() {
 }
 
 /// savepoint 時点のセッション状態（TimeZone・search_path・セッション UDF）が `ROLLBACK TO` で
-/// 復元される（PR #2863 レビュー指摘の回帰。writer 未取得でも成功する経路）。
+/// 復元される（writer 未取得でも成功する経路）。
 #[test]
 fn rollback_to_savepoint_restores_session_state() {
     let (engine, path) = new_core();

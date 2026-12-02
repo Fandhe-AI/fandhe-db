@@ -679,7 +679,7 @@ fn unqualified_sequence_argument_resolves_to_the_schema_sequence_not_public() {
     );
 }
 
-/// P0（レビュー指摘）: 関係名の位置が無い文（完全修飾の `INSERT ... VALUES (nextval(..))`）でも、未修飾の
+/// 関係名の位置が無い文（完全修飾の `INSERT ... VALUES (nextval(..))`）でも、未修飾の
 /// SEQUENCE 文字列引数は同じ Tx で作った SCHEMA 配下の SEQUENCE へ解決され、`public` の同名 SEQUENCE を進めない。
 #[test]
 fn nameless_statements_resolve_unqualified_sequence_to_the_schema_sequence() {
@@ -713,7 +713,7 @@ fn nameless_statements_resolve_unqualified_sequence_to_the_schema_sequence() {
     assert_eq!(ids_of(&core, "alice", "public.t"), vec![1]);
 }
 
-/// SEQUENCE の未修飾名解決は SEQUENCE だけを見る（レビュー指摘）。先順位の SCHEMA の同名のビュー・Tx 内の表は、
+/// SEQUENCE の未修飾名解決は SEQUENCE だけを見る。先順位の SCHEMA の同名のビュー・Tx 内の表は、
 /// 後順位の `public` の本物の SEQUENCE を隠さない（autocommit と同じ解決。DDL の有無で名前解決が変わらない）。
 #[test]
 fn same_named_view_or_table_in_front_schema_does_not_hide_a_public_sequence() {

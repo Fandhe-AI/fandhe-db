@@ -184,14 +184,12 @@ fn execute_insert_sql_single_row_behavior_is_unchanged() {
 // 受け入れ条件②: 行数上限超過 → 54000・副作用ゼロ
 // ---------------------------------------------------------------------
 
-/// Issue #997・オーナー判断の改訂（2026-09-27、汎用 RDB との整合）: 既定
-/// （`--max-insert-rows` 未指定＝`DmlLimits::default().max_insert_rows_per_statement
+/// 既定（`--max-insert-rows` 未指定＝`DmlLimits::default().max_insert_rows_per_statement
 /// == None`）では構文段の行数上限判定を行わない。本テストは
-/// `batch_limits.max_files_per_batch`（既定 64。Issue #860）を明示的に引き上げて
-/// 構文段が上限なしで通過することを固定したうえで、`dml_limits` を明示設定
-/// （`Some(1_000)`）した場合にのみ旧既定値相当の `54000`・副作用ゼロが成立する
-/// ことを確認する（BREAKING CHANGE: 既定構成のみでは 2,000 行の複数行 `VALUES`
-/// はもはや構文段では拒否されない）。
+/// `batch_limits.max_files_per_batch`（既定 64）を明示的に引き上げて構文段が上限なしで
+/// 通過することを固定したうえで、`dml_limits` を明示設定（`Some(1_000)`）した場合にのみ
+/// `54000`・副作用ゼロが成立することを確認する（既定構成のみでは 2,000 行の複数行 `VALUES`
+/// は構文段では拒否されない）。
 #[test]
 fn multi_row_insert_exceeding_configured_row_limit_is_rejected_with_54000_and_no_side_effects() {
     let path = unique_db_path("insert-multi-row-configured-limit");
@@ -234,15 +232,13 @@ fn multi_row_insert_exceeding_configured_row_limit_is_rejected_with_54000_and_no
 }
 
 // ---------------------------------------------------------------------
-// Issue #997: `--max-insert-rows`（`EngineCore::dml_limits.
-// max_insert_rows_per_statement`）による行数上限の起動時設定。オーナー判断の
-// 改訂（2026-09-27、汎用 RDB との整合）により既定は上限なし（`None`）。
+// `--max-insert-rows`（`EngineCore::dml_limits.max_insert_rows_per_statement`）による
+// 行数上限の起動時設定。既定は汎用 RDB との整合のため上限なし（`None`）。
 // ---------------------------------------------------------------------
 
 /// 既定（`--max-insert-rows` 未指定）では複数行 `VALUES` の行数に上限がない
 /// （`batch_limits.max_files_per_batch` を明示的に引き上げて構文段の判定のみを
-/// 切り分ける。旧既定値・1,000 行を明らかに超える規模で成功することを固定する。
-/// BREAKING CHANGE の外部観測）。
+/// 切り分ける。1,000 行を明らかに超える規模で成功することを固定する）。
 #[test]
 fn multi_row_insert_default_has_no_row_count_cap() {
     let path = unique_db_path("insert-multi-row-no-cap");
@@ -746,13 +742,11 @@ fn multi_row_insert_then_single_row_same_operation_id_is_content_mismatch() {
 }
 
 // ---------------------------------------------------------------------
-// Issue #997（codex-review P1 指摘・PR #1122）: 構文解析段の行数上限
-// （`sql::allowlist::Parser::parse_insert`）を迂回する経路（`validate_insert`
-// が返した `ValidatedInsert` を `ParsedSql::Insert` へ包んで
-// `execute_parsed_in_session` へ渡す。拡張クエリプロトコルの Parse／Execute
-// 分離〔Issue #933〕が正当に使う経路）でも、`EngineCore::dml_limits.
-// max_insert_rows_per_statement` を実行時に必ず検査する
-// （`EngineCore::check_insert_row_count_limit`）。
+// 構文解析段の行数上限（`sql::allowlist::Parser::parse_insert`）を迂回する経路
+// （`validate_insert` が返した `ValidatedInsert` を `ParsedSql::Insert` へ包んで
+// `execute_parsed_in_session` へ渡す。拡張クエリプロトコルの Parse／Execute 分離が
+// 正当に使う経路）でも、`EngineCore::dml_limits.max_insert_rows_per_statement` を
+// 実行時に必ず検査する（`EngineCore::check_insert_row_count_limit`）。
 // ---------------------------------------------------------------------
 
 /// 最小限の `TableLookup`（テーブル名の一致のみ判定。`validate_insert` が

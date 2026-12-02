@@ -318,7 +318,7 @@ fn typed_udf_respects_rls_and_session_boundaries() {
 }
 
 /// 入れ子の UDF 呼び出しでも、型注釈つきパラメータ参照は宣言型を保って暗黙変換検査を通る
-/// （レビュー指摘対応: パラメータ参照が種別不明の数値になり `0A000` になっていた）。
+/// （パラメータ参照が種別不明の数値になると `0A000` になるため）。
 #[test]
 fn nested_typed_udf_call_keeps_declared_param_type() {
     let (core, _g) = new_core("sql66-nested");

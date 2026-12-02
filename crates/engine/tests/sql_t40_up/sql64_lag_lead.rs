@@ -995,8 +995,7 @@ fn buffered_view_interval_column_is_rejected_with_0a000_regardless_of_data() {
     }
 }
 
-/// 裸の BIGINT 列は既定値付きでも宣言型のまま運ぶ（f64 を経由せず 2^53 超が正確に保たれる。
-/// Issue #1881 のレビュー指摘の回帰）。
+/// 裸の BIGINT 列は既定値付きでも宣言型のまま運ぶ（f64 を経由せず 2^53 超が正確に保たれる）。
 #[test]
 fn bigint_column_with_default_stays_exact() {
     const BIG: i64 = 9_007_199_254_740_993;
@@ -1037,8 +1036,8 @@ fn bigint_column_with_default_stays_exact() {
     );
 }
 
-/// BIGINT の裸の列と倍精度の既定値の混在は従来の型統一（倍精度）で受理する（両方向）。
-/// 整数同士のときだけ正確保持経路を使う（Issue #1881 のレビュー指摘の回帰）。
+/// BIGINT の裸の列と倍精度の既定値の混在は型統一（倍精度）で受理する（両方向）。
+/// 整数同士のときだけ正確保持経路を使う。
 #[test]
 fn bigint_column_mixed_with_double_default_unifies_to_double() {
     let path = unique_db_path("lag-eval-bigint-double");
@@ -1077,8 +1076,7 @@ fn bigint_column_mixed_with_double_default_unifies_to_double() {
     );
 }
 
-/// 裸の疑似列 `id` は値・既定値のどちらでも f64 を経由せず、2^53 超の `id` が正確に保たれる
-/// （Issue #1881 のレビュー指摘の回帰）。
+/// 裸の疑似列 `id` は値・既定値のどちらでも f64 を経由せず、2^53 超の `id` が正確に保たれる。
 #[test]
 fn pseudo_id_beyond_2_pow_53_stays_exact() {
     const BIG_ID: u64 = 9_007_199_254_740_993;
@@ -1124,7 +1122,7 @@ fn pseudo_id_beyond_2_pow_53_stays_exact() {
 }
 
 /// 型なし `NULL` と整数の既定値・値の組は、相手の整数型に揃えて正確に保持する
-/// （2^53 超の BIGINT 列・疑似列 `id` が f64 を経由しない。Issue #1881 のレビュー指摘の回帰）。
+/// （2^53 超の BIGINT 列・疑似列 `id` が f64 を経由しない）。
 #[test]
 fn untyped_null_with_exact_integer_stays_exact() {
     const BIG: i64 = 9_007_199_254_740_993;

@@ -425,9 +425,8 @@ fn unsupported_forms_stay_fail_closed() {
     assert!(dst_rows(&core, "alice").is_empty());
 }
 
-// Issue #2614 レビュー指摘: UNIQUE 対象で衝突によりスキップ・更新される行は、SELECT 由来で
-// id が重複していても新規挿入されないため id 重複検査の対象外（書き込み側は実際に新規挿入する
-// 行だけを検査する）。
+// UNIQUE 対象で衝突によりスキップ・更新される行は、SELECT 由来で id が重複していても
+// 新規挿入されないため id 重複検査の対象外（書き込み側は実際に新規挿入する行だけを検査する）。
 #[test]
 fn skipped_or_updated_rows_with_duplicate_ids_are_not_rejected() {
     let (core, path) = setup("sql51-oc-dupid");

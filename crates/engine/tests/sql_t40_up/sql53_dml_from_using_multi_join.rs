@@ -334,7 +334,7 @@ fn folded_source_accepts_numeric_and_is_null_leaves() {
 
 /// 畳み込み source の `IS [NOT] NULL` は NULL 性だけで評価し、`cell_scalar` が写せない列型
 /// （TIME・TIMESTAMPTZ・INTERVAL・JSONB）でも `0A000` にならない。DML（UPDATE FROM・DELETE USING）で、
-/// 単一表 source と同じ行集合になる（Issue #3295 のレビュー指摘。`IS NULL` は DML 専用の葉）。
+/// 単一表 source と同じ行集合になる（`IS NULL` は DML 専用の葉）。
 #[test]
 fn folded_source_is_null_accepts_time_family_and_jsonb_columns() {
     let alice = ctx("alice");
