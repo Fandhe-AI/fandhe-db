@@ -1,47 +1,23 @@
-//! Issue #1131（分割実行 DML の crash 耐性。ポインタ: RECOVER-11・RECOVER-12・RLS-9・
-//! PERSIST-1。ADR `docs/design/partitioned-dml.md` 9.3 節）の回帰テスト用ツール。
+//! 分割実行 DML のクラッシュ耐性回帰テスト用ツール（RECOVER-11・RECOVER-12・RLS-9・PERSIST-1。ADR `docs/design/partitioned-dml.md` 9.3 節）。
+//! `scripts/crash_test_partitioned_dml.sh` が `write` をバックグラウンド起動して SIGKILL し、`verify` で再オープン後の状態を、
+//! `finish` で再送完了までを検証する。チャンクごとに commit する非原子の述語形 UPDATE／DELETE 専用の基準を持つ。
 //!
-//! `scripts/crash_test_partitioned_dml.sh` から `write` をバックグラウンド起動して SIGKILL
-//! し、`verify` で再オープン後の状態を検証、最後に `finish` で再送完了までを検証する。
-//! 既存の crash-test 系（1 トランザクションの部分 commit が 0 件）とは別の、分割実行
-//! （チャンクごとに commit する非原子の述語形 UPDATE／DELETE）専用の基準を持つ。
-//!
-//! 検証基準（ADR 9.3 節）とオラクルの対応:
-//! 1. チャンク原子性: 変更集合 D の大きさ == SHOW の処理済み件数（主オラクル）。
-//!    `interrupted` なら |D| がチャンク幅の倍数（補助。下記 limits 前提）。
-//! 2. 前方一致: D は一致 id（昇順）の先頭部分列と一致する。SHOW はカーソルを公開しないが、
-//!    並行書き込みがなく各チャンクが範囲内の一致行をすべて適用するため、
-//!    「カーソル以下の一致行の集合」と「一致列の prefix」は同値になる。
-//! 3. ちょうど 1 回: `finish` で完了後に DELETE は一致行が全消去・非一致行が全残存し、
-//!    返却件数 == 一致行数 == SHOW の件数になる。
+//! 検証基準（ADR 9.3 節）とオラクルの対応（`max_writer_hold` を 5000ms、`scan_budget_rows` を全行数より大きくしているため、
+//! チャンクを締める条件は「適用行数がチャンク幅に達した」だけ。1 の補助オラクルはこの前提に依存する）:
+//! 1. チャンク原子性: 変更集合 D の大きさ == SHOW の処理済み件数（主）。`interrupted` なら |D| がチャンク幅の倍数（補助）。
+//! 2. 前方一致: D は一致 id（昇順）の先頭部分列（並行書き込みがなく各チャンクが範囲内の一致行をすべて適用するため）。
+//! 3. ちょうど 1 回: `finish` 後に DELETE は一致行が全消去・非一致行が全残存し、返却件数 == 一致行数 == SHOW の件数。
 //! 4. 台帳エントリ: 完了前は 0 件、完了後は `operation_recorded` が Recorded。
 //!
-//! 前提: `max_writer_hold` を範囲上限（5000ms）、`scan_budget_rows` を全行数より大きくして
-//! いるため、チャンクを締める条件は「適用行数がチャンク幅に達した」だけになる
-//! （|D| % CHUNK == 0 の補助オラクルはこの前提に依存する）。
+//! モード `delete`・`update` のほか、`finish` の不一致検査（同一 operation_id で文を変えると `22023`）を持つ 3 つ:
+//! - `update-null`（SQL-41）: `SET tag = NULL`。`SET tag = 'NULL'`（文字列）は crash 後の台帳でも別 hash。
+//! - `update-expr`（SQL-45）: `SET tag = 'done', n = n + 1`。変更済み行は `n == id + 1` で、二重適用（`n == id + 2`）は破損。式を `n + 2` に替えた文が不一致。
+//! - `update-now`（SQL-37。設計 D6）: `SET tag = 'done', at = now()`。ジョブ開始時の固定時刻を永続化し、kill・再送をまたいでも変更済み行の
+//!   `at` は同一の非 NULL 1 値、未変更行は NULL。`CURRENT_TIMESTAMP` に替えた文が不一致。
 //!
-//! `update-null` モード（Issue #1525・SQL-41・RECOVER-10）は `SET tag = NULL` の分割実行で、
-//! 変更済み行の tag が NULL になる。`finish` の不一致検査で `SET tag = 'NULL'`（文字列）が
-//! 同一 operation_id で `22023` になること（NULL と `'NULL'` が crash 後の台帳でも別 hash）を確かめる。
-//!
-//! `update-expr` モード（Issue #1545・SQL-45・RECOVER-10）は `SET tag = 'done', n = n + 1` の
-//! 分割実行で、変更済み行は `n == id + 1` になる。非冪等な式なので、チャンク単位のカーソル再開や
-//! 再送で二重適用（`n == id + 2`）が起きれば破損として検出される。`finish` の不一致検査では
-//! 式だけを `n + 2` に替えた文が crash 後に台帳から読み戻した hash でも `22023` になることを確かめる。
-//!
-//! `update-now` モード（Issue #1587・SQL-37・RECOVER-11・RECOVER-12。設計 D6）は
-//! `SET tag = 'done', at = now()` の分割実行で、ジョブ開始時に確定した固定時刻をジョブ記録へ
-//! 永続化する。kill・再起動・再送をまたいでも、変更済み行の `at` はすべて同じ 1 値（NULL でない）で、
-//! 未変更行の `at` は NULL のままであることを `verify`・`finish` で検証する。`finish` の不一致検査では
-//! `now()` を `CURRENT_TIMESTAMP` に替えた文（構文形が違う）が `22023` になることも確かめる。
-//!
-//! サブコマンド（`<mode>` は `delete`・`update`・`update-null`・`update-expr`・`update-now`。それ以外は exit 2）:
-//! - `init <db> <mode>`: テーブル作成・テナント A/B へ投入。`SEEDED rows=<n>` を出力。
-//! - `write <db> <mode>`: 分割実行を発行し進捗を `PROGRESS status=<s> rows=<n>` で出力。
-//!   完了後（`DONE`／`ALREADY_COMPLETED`）は kill を待って sleep し続ける（exit 137 の契約を
-//!   全反復で同じにする）。
-//! - `verify <db> <mode>`: 読み取り専用の検証。`RESULT ok=... status=... rows=...`。
-//! - `finish <db> <mode>`: 再送して完了させ、ちょうど 1 回等を検証する。
+//! サブコマンド（`<mode>` 以外は exit 2）: `init <db> <mode>`（作成・テナント A/B へ投入。`SEEDED rows=<n>`）/ `write <db> <mode>`
+//! （`PROGRESS status=<s> rows=<n>`。完了後は kill を待って sleep し続け、exit 137 の契約を全反復で揃える）/ `verify <db> <mode>`
+//! （読み取り専用。`RESULT ok=... status=... rows=...`）/ `finish <db> <mode>`（再送して完了させ、ちょうど 1 回等を検証）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;

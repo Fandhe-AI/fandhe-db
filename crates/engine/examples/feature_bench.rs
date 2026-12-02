@@ -1,40 +1,20 @@
-//! engine の一通りの機能（SQL 表層・ベクトル検索・RLS）を通しで実行し、
-//! レイテンシとリソース利用状況を計測して JSON を stdout へ出力するベンチマーク。
+//! engine の一通りの機能（SQL 表層・ベクトル検索・RLS・UDF 呼び出し）を通しで実行し、レイテンシとリソース利用状況を計測して
+//! JSON を stdout へ出力するベンチマーク。横断的な性能観測用で、`docs/spec` の個別ビヘイビア ID には対応づけず `tests/*.rs` の
+//! 受け入れ基準テストとは独立。SQL 構文・API の呼び出し方は各結合テスト（`tests/sql_aggregate.rs`・`sql_group_by.rs`・
+//! `sql_surface.rs`・`sql_search_mode.rs`・`sql_udf_call.rs`）に揃えてある。
 //!
-//! `cargo run --release -p fandhe-db-engine --example feature_bench` で実行する。依存追加は
-//! せず std のみで計測する（`/proc/self/status`・`/proc/self/stat` を読む簡易実装。
-//! Linux 以外では該当欄が 0 のまま出力される）。
+//! `cargo run --release -p fandhe-db-engine --example feature_bench` で実行する。std のみで計測する
+//! （`/proc/self/status`・`/proc/self/stat` を読む簡易実装。Linux 以外では該当欄が 0 のまま出る）。
 //!
-//! 計測対象は `docs/spec` の個別ビヘイビア ID には対応づけない（横断的な性能観測用の
-//! 補助ツールであり、`tests/*.rs` の受け入れ基準テストとは独立）。SQL 構文・API の
-//! 呼び出し方は各結合テスト（`tests/sql_aggregate.rs`・`tests/sql_group_by.rs`・
-//! `tests/sql_surface.rs`・`tests/sql_search_mode.rs`・`tests/sql_udf_call.rs`）を
-//! 参照して揃えてある。UDF 呼び出し（TASK-79）フェーズも含む。
+//! # 環境変数
 //!
-//! Issue #344/#355 の Recall/性能受け入れ基準の実測（`hybrid_rrf` 288.6ms 等）を
-//! 出した計測 example。以前は git 追跡外だったため before/after の再現性が無く
-//! （PR #374 の ADR 参照）、Issue #358 で `crates/engine/examples/` へ追跡化した。
-//!
-//! # ANN opt-in・規模スケール（Issue #413）
-//!
-//! `BENCH_FEATURE_ENGINE`（`unset`／`""`／`brute_force` → 既定エンジン、`hnsw` →
-//! `search_engine::hnsw_kind(HnswParams::default())` opt-in・Issue #403 B 案）・
-//! `BENCH_FEATURE_SCALE`（正整数倍率。既定 1 = `ROWS_A`＋`ROWS_B` 合計 25,000 行、
-//! 4 = 100,000 行。`hnsw::MAX_HNSW_NODES` を超えない範囲で bound）で
-//! `docs/design/hnsw-index.md` の前後比較を測定する。パースは
-//! `benches/harness/bench_engine.rs`（`#[path]` で本ファイルへ単一ファイル取り込み。
-//! `harness::` ツリー全体は取り込まない）を fail-closed に用いる。JSON の 13
-//! フェーズの名前・順序・フィールドは engine・scale を問わず不変（追加情報は
-//! `meta` にのみ追加する）。engine=hnsw のときは全フェーズ計測後に
-//! `EngineCore::hnsw_index_cache_stats()` が `builds>=1 && hits>0` を満たすことを
-//! 検証し（非 vacuous 確認）、満たさなければ `fail_bench` で終了する。
-//!
-//! `BENCH_FEATURE_DIM`（正整数・既定 128・上限 `bench_engine::MAX_BENCH_DIM`。
-//! Issue #466）でベクトル次元数を上書きできる。dim=768／1536 が Issue #365
-//! （dot カーネル多アキュムレータ化検討）で採否の判別変数と判明したため、
-//! 横断 SQL ベンチ側にも dim を可変にする規模点を用意する。パースは
-//! `bench_engine::parse_dim` を fail-closed に用い、`meta.dim` は既存キーの
-//! まま値のみが変わる（JSON の形は不変）。
+//! - `BENCH_FEATURE_ENGINE`（`unset`／`""`／`brute_force` → 既定エンジン、`hnsw` → `search_engine::hnsw_kind(HnswParams::default())`）と
+//!   `BENCH_FEATURE_SCALE`（正整数倍率。既定 1 = `ROWS_A`＋`ROWS_B` 合計 25,000 行。`hnsw::MAX_HNSW_NODES` 以内）で
+//!   `docs/design/hnsw-index.md` の前後比較を測る。engine=hnsw のときは全フェーズ後に `EngineCore::hnsw_index_cache_stats()` が
+//!   `builds>=1 && hits>0` を満たすことを検証し（非 vacuous 確認）、満たさなければ `fail_bench` で終了する。
+//! - `BENCH_FEATURE_DIM`（正整数・既定 128・上限 `bench_engine::MAX_BENCH_DIM`）でベクトル次元数を上書きする（`meta.dim` の値のみが変わる）。
+//! - いずれのパースも `benches/harness/bench_engine.rs`（`#[path]` で単一ファイル取り込み）を fail-closed に用いる。JSON の 13 フェーズの
+//!   名前・順序・フィールドは engine・scale・dim を問わず不変（追加情報は `meta` にのみ入れる）。
 
 // `parse_visible_ratio`／`parse_full_scan_ratio`／`ExpectedArm`／`expected_arm`
 // （Issue #487）は `knn_profile_bench.rs` 専用のスイープ opt-in で、本ファイルは
@@ -215,8 +195,7 @@ fn percentiles(mut samples: Vec<u64>) -> (u64, u64, u64, u64, u64, f64) {
 /// 伝播させ通常の unwind 経路（`Cargo.toml` に `panic = "abort"` の指定は
 /// なく既定の unwind）でクリーンアップを効かせる。構文・実行契約の退行や
 /// テナント境界違反を「エラー生成時間の計測」「`no_leak:false` の記録のみ」
-/// として握りつぶしてベンチが正常終了しないようにする
-/// （PR #380 codex-review P1 指摘・AGENTS.md のテナント境界・fail-closed 基準）。
+/// として握りつぶさない（AGENTS.md のテナント境界・fail-closed 基準）。
 fn fail_bench(context: &str, detail: &str) -> ! {
     panic!("feature_bench: {context}: {detail}");
 }
@@ -474,7 +453,7 @@ fn run_ingest(
 /// 汎用フェーズヘルパー。事前の 1 回の「プローブ」呼び出しで正当性・行数を確認し、
 /// `extra` へ記録する。プローブ・各反復いずれも `Err` を返した場合は構文・実行
 /// 契約の退行を示すため、エラー生成時間を p50/p95 として報告せず [`fail_bench`]
-/// でベンチを止める（PR #380 codex-review P1 指摘）。
+/// でベンチを止める。
 fn run_select_phase(
     name: &'static str,
     core: &EngineCore,
@@ -500,8 +479,7 @@ fn run_select_phase(
 /// 空集合（`SqlOutcome::Query` で 0 行）を返しうる契約（エラーではない）ため
 /// それ自体はベンチを止めない。一方 `Err`（構文・実行契約の退行）や
 /// `SqlOutcome::Query` 以外の想定外の outcome は正常な計測対象ではないため、
-/// エラー生成時間を p50/p95 として報告せず [`fail_bench`] でベンチを止める
-/// （PR #380 codex-review P1 指摘）。
+/// エラー生成時間を p50/p95 として報告せず [`fail_bench`] でベンチを止める。
 fn run_mode_phase(
     name: &'static str,
     core: &EngineCore,
@@ -537,7 +515,7 @@ fn run_mode_phase(
 /// `SELECT ... norm_scale(embedding, 2.0) ...` を計測する）。プローブ・各反復が
 /// `Err` あるいは `SqlOutcome::Query` 以外を返した場合は構文・実行契約の退行を
 /// 示すため、エラー生成時間を p50/p95 として報告せず [`fail_bench`] でベンチを
-/// 止める（PR #380 codex-review P1 指摘）。
+/// 止める。
 fn run_udf_phase(core: &EngineCore, ctx: &PolicyContext, query_vec_literal: &str) -> PhaseStat {
     let mut session = SessionState::default();
     session.allow_ddl();
@@ -584,7 +562,7 @@ fn count_of(result: &QueryResult) -> Option<u64> {
 /// `ctx` の `COUNT(*)` を実行し、成功かつ整数セルが得られた件数を返す。クエリ
 /// エラー・想定外の結果形状はいずれも RLS 境界の検査不能を意味し、実際の漏えいと
 /// 区別できないまま計測を続けてはならないため、[`fail_bench`] で即座にベンチを
-/// 止める（PR #380 codex-review P1 指摘。`.ok()` で件数 0 へ畳み込まない）。
+/// 止める（`.ok()` で件数 0 へ畳み込まない）。
 fn count_visible_rows_or_fail(
     core: &EngineCore,
     ctx: &PolicyContext,
@@ -615,10 +593,10 @@ fn count_visible_rows_or_fail(
 /// 可視性プール）。したがって各 ctx の期待値は「自テナントの Public 件数」では
 /// なく「全テナントの Public 件数の合計」を基準にする必要がある（各テナント自身
 /// の fixture サイズとのみ比較すると、正しい分離時にも他テナントの Public 行分
-/// だけ実測が期待値を上回り false になる。PR #380 Bugbot 指摘）。件数不一致・
+/// だけ実測が期待値を上回り false になる）。件数不一致・
 /// クエリエラーはいずれも [`count_visible_rows_or_fail`] が fail-closed で
 /// ベンチを止めるため、以降の tenant-b 計測へ検査不能なまま進むことはない
-/// （PR #380 codex-review P1 指摘・AGENTS.md のテナント境界・fail-closed 基準）。
+/// （AGENTS.md のテナント境界・fail-closed 基準）。
 fn run_rls_isolation_phase(
     core: &EngineCore,
     ctx_a_public: &PolicyContext,
@@ -797,18 +775,10 @@ fn main() {
     let qv1 = vec_literal(&query_vecs[1 % query_vecs.len()]);
     let qv2 = vec_literal(&query_vecs[2 % query_vecs.len()]);
 
-    // 索引構築時間の一発計測（Issue #413 設計判断 4。Issue #439 codex-review
-    // 指摘への対応で計測対象インスタンスを分離）。`vector_knn` と同形のクエリを
-    // 実行し、hnsw では arena デコード＋HNSW 構築、brute_force では
-    // `SqlArenaCache`（Issue #363）の cold 構築に相当する経過時間を記録する。
-    //
-    // 計測は ingest 済み db ファイルを複製した**別ファイル・別 `EngineCore`
-    // インスタンス**（`probe_core`）に対して行い、13 フェーズの実行に使う
-    // `core` のキャッシュ・索引状態には一切触れない。これにより after/既定・
-    // after/hnsw いずれも 13 フェーズ開始時点で cold のまま揃い、事前ウォーム
-    // アップを持たない before バイナリ（`0803a8c`）と 13 フェーズの測定条件が
-    // 一致する（比較対象は 13 フェーズの p50/p95 のみであることを
-    // `docs/design/hnsw-index.md`「測定条件」に明記する）。
+    // 索引構築時間の一発計測。`vector_knn` と同形のクエリを実行し、hnsw では arena デコード＋HNSW 構築、
+    // brute_force では `SqlArenaCache` の cold 構築に相当する経過時間を記録する。計測は ingest 済み db を
+    // 複製した別ファイル・別 `EngineCore`（`probe_core`）で行い、13 フェーズ用 `core` のキャッシュ・索引状態には
+    // 触れない（13 フェーズ開始時点で cold のまま揃う。`docs/design/hnsw-index.md`「測定条件」）。
     let probe_db_path = {
         let mut p = db_path.clone();
         let mut file_name = p.file_name().expect("db_path has file name").to_os_string();

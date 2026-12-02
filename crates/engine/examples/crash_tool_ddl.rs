@@ -1,44 +1,24 @@
-//! Issue #2417（親 TASK-332。ビヘイビア PERSIST-1・TABLE-10。ポインタ: `docs/spec/04-behavior/`）の
-//! 「1 文の DDL の実行」クラッシュ耐性回帰テスト用ツール。`scripts/crash_test_ddl.sh`
-//! （Makefile の `crash-test-ddl`・CI の `crash-test-cross-table` ジョブの 1 step から呼ばれる）が
+//! 1 文の DDL の実行のクラッシュ耐性回帰テスト用ツール（PERSIST-1・TABLE-10・TABLE-50・SQL-23）。
+//! `scripts/crash_test_ddl.sh`（Makefile の `crash-test-ddl`・CI の `crash-test-cross-table` ジョブの 1 step から呼ばれる）が
 //! `write` をバックグラウンド起動して SIGKILL し、続けて `verify` で再オープン後の整合を検証する。
 //!
-//! 既存の crash 道具のうち DDL を扱うのは `crash_tool_gin_index.rs` の `ddl` モード（GIN 索引の
-//! 作り直し）だけで、`CREATE TABLE`・`ALTER TABLE ADD COLUMN`・スカラー／一意の `CREATE INDEX`・
-//! `DROP TABLE` はどの道具も実行も整合性検査もしていなかった。本ツールは production の SQL 表層
-//! （`EngineCore::execute_sql_in_session`）だけで DDL を 1 文ずつ autocommit で実行し、kill 後の
+//! production の SQL 表層（`EngineCore::execute_sql_in_session`）だけで DDL を 1 文ずつ autocommit で実行し、kill 後の
 //! カタログ・行・索引宣言・物理表が「文の前」か「文の後」のどちらか一方に完全一致することを確かめる。
+//! 文の列（ラウンド r ごとに表 `dd_<r>`。決定的で、適用済みの段数 n から期待状態が一意に決まる）:
+//! 0 `CREATE TABLE` / 1 `INSERT`（SEED 行）/ 2 `ALTER TABLE ADD COLUMN c DEFAULT <r>` / 3 `CREATE INDEX`（スカラー）/
+//! 4 `CREATE UNIQUE INDEX` / 5 `ALTER TABLE ADD COLUMN g ... GENERATED ALWAYS AS (k * 2 + c) STORED`（全行を 1 つの write txn で
+//! 書き直す。生存時は全行が `g == k * 2 + r`）/ 6 `DROP TABLE dd_<r-1>`（r >= 1 のみ）。
 //!
-//! 文の列（ラウンド r ごとに表 `dd_<r>`。決定的。適用済みの段数 n から期待状態が一意に決まる）:
-//! 0 `CREATE TABLE` / 1 `INSERT`（SEED 行）/ 2 `ALTER TABLE ADD COLUMN c DEFAULT <r>` /
-//! 3 `CREATE INDEX`（スカラー）/ 4 `CREATE UNIQUE INDEX` /
-//! 5 `ALTER TABLE ADD COLUMN g ... GENERATED ALWAYS AS (k * 2 + c) STORED`（Issue #3330。TABLE-50。全行を 1 つの
-//! write txn で計算して書き直す。fast default 列 c の補完値から計算する）/ 6 `DROP TABLE dd_<r-1>`（r >= 1 のみ）。
+//! - `write <db_path>`: 現在の n を推定して（一致する n がちょうど 1 つでなければ開始を拒否）続きの文を 1 文ずつ実行する。
+//!   実行直前に `STMT step=<s> stage=<g>`、成功のたびに `COMMITTED batch=<n> rows=<n>` を出して flush する。
+//! - `verify <db_path>`: `RESULT ok=true rows=<n> rounds=<R>` または `RESULT ok=false reason=<...>`。推定した n の期待状態と完全一致し、
+//!   一致する n がちょうど 1 つであること（0 件は部分的な DDL・破損、2 件以上はオラクルが弱すぎる）。一意索引は読み取り専用検証
+//!   `verify_unique_index_read_only` を重複プローブより先に通す。DROP 済みの表は raw redb に物理表が残らないことまで見る。他テナントから
+//!   行が見えない。n = 0（空の DB）は空虚な成功として失敗にする。
+//! - `self-check <workdir>`: 負の対照。到達しうる全状態の受理と n の一意性、到達できない状態（部分的な DDL・残骸・空 DB 等）の拒否を確かめる。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: 現在の n を推定して（一致する n がちょうど 1 つでなければ開始を拒否する）
-//!   続きの文を 1 文ずつ、実行直前に `STMT` 行を出し、成功のたびに `COMMITTED batch=<n> rows=<n>` を出力して flush する。
-//! - `verify <db_path>`: `RESULT ok=true rows=<n> rounds=<R>` または `RESULT ok=false reason=<...>`。
-//!   カタログ・行・索引宣言から推定した n の期待状態が完全一致し、かつ一致する n がちょうど 1 つ
-//!   であること（0 件は部分的な DDL・破損、2 件以上はオラクルが弱すぎる）。一意索引は読み取り専用
-//!   検証 `verify_unique_index_read_only` を重複プローブより先に通す（書き込み経路は遅延バックフィルで
-//!   索引を黙って作り直すため）。DROP 済みの表は raw redb にセグメントが一致する物理表が残らない
-//!   ことまで見る。他テナントからは行が見えない。n = 0（空の DB）は空虚な成功として失敗にする。
-//! - `self-check <workdir>`: 負の対照。到達しうる全状態を受理して n が一意に決まることと、ステップ列から
-//!   は到達できない状態（索引の飛ばし・行の過不足・DROP 残骸・DROP 欠落・既定値違い・一意索引の物理
-//!   構造欠落・空 DB）を拒否することを確かめる。
-//!
-//! Issue #2418（SQL-23 を併せて参照）: `write` は各文の `exec` 直前に `STMT step=<s> stage=<g>` を出す。
-//! kill 位置の分類（最後の進行行が STMT なら文の実行中）と、実行中なら n が ack 済み n か +1、文の間なら
-//! 完全一致の検査、DDL 段の実行中の中断を 1 度も観測しない実行の失敗は `scripts/crash_test_ddl.sh` が行う。
-//!
-//! 生成列の段（stage 5）は、カタログだけが変わった状態・一部の行だけが計算済みの状態・生成式を持たない通常の列 g を
-//! self-check の負の対照で拒否し、生存時は全行が `g == k * 2 + r` を満たすことを確かめる。
-//!
-//! 対象外（兄弟 Issue）: DDL の途中のエラーで何も残らないことと writer 待機の `55P03` は #2419 が担当する。
-//! 文の内部（commit 直前・直後）で決定的に止める同期点は設けない（確率的な kill 位置の分類に留める）。
-//!
-//! 失敗メッセージには `wire_code`・表名・件数だけを含め、行の値・他テナントの存在情報は出さない。
+//! kill 位置の分類（最後の進行行が `STMT` なら文の実行中）と、DDL 段の実行中の中断を 1 度も観測しない実行の失敗は
+//! `scripts/crash_test_ddl.sh` が行う。失敗メッセージには `wire_code`・表名・件数だけを含め、行の値・他テナントの存在情報は出さない。
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、
 // 永続内容の検査・破壊・裏口の対照を行う。変更ログの捕捉（`storage::change_log`）を通す

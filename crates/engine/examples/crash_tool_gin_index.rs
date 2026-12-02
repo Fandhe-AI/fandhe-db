@@ -1,29 +1,22 @@
-//! Issue #2209（INDEX-8・PERSIST-1・RECOVER。設計は `docs/design/gin-jsonb-index.md` D11・§8.5）の
-//! GIN 相当索引クラッシュ耐性回帰テスト用ツール。`crash_tool_unique_index.rs`・
-//! `crash_tool_sequence.rs` と役割・使い方の形は同じで、`scripts/crash_test_gin_index.sh`
-//! （Makefile の `crash-test-gin-index`・CI の同名ジョブから呼ばれる）が `write` をバックグラウンド
-//! 起動して SIGKILL し、続けて `verify` で再オープン後の整合を検証する。
+//! GIN 相当索引のクラッシュ耐性回帰テスト用ツール（INDEX-8・PERSIST-1・RECOVER。設計は
+//! `docs/design/gin-jsonb-index.md` D11・§8.5）。`scripts/crash_test_gin_index.sh`（Makefile の `crash-test-gin-index`・
+//! CI の同名ジョブから呼ばれる）が `write` をバックグラウンド起動して SIGKILL し、続けて `verify` で再オープン後の整合を検証する。
 //!
-//! GIN 相当索引は行・ポスティング・マーカー・逆引きを同一 write txn で書く。本ツールは公開 API の
-//! `EngineCore::execute_sql_in_session`／`execute_sql_in_txn` だけを使い（production の SQL 表層経路）、
-//! 複数テナントの共有索引に対してコミット境界の原子性を検査する。
+//! GIN 相当索引は行・ポスティング・マーカー・逆引きを同一 write txn で書く。公開 API の
+//! `EngineCore::execute_sql_in_session`／`execute_sql_in_txn`（production の SQL 表層経路）だけを使い、複数テナントの共有索引で
+//! コミット境界の原子性を検査する。
 //!
-//! サブコマンド:
 //! - `write <db_path> <dml|ddl>`:
-//!   - `dml`: 表 `g`（`g_ops`・`g_path` の 2 索引を宣言）と GIN なしの双子表 `p` へ、テナントを
-//!     交互にして 1 バッチ 1 明示 txn で書き続ける（`BEGIN` → 5 行 INSERT → 先頭行 UPDATE → 2 行目
-//!     DELETE → `COMMIT`。UPDATE・DELETE は stale ポスティングの後片付けを通す）。バッチ後に
-//!     `COMMITTED batch=<n> rows=<alive>` を出力して flush する（開始同期点と「確認済み commit」の根拠）。
-//!   - `ddl`: 3 テナントの行を投入してから `COMMITTED` を出し、その後 `DROP INDEX` → `CREATE INDEX`
-//!     （同期構築の 1 txn）を繰り返す。kill が構築・破棄の途中に当たることが狙い。
-//! - `verify <db_path> [dml|ddl]`（既定 `dml`）: 読み取り専用。オラクルは (1) `g` と `p` の行集合が
-//!   テナントごとに一致する（同じ txn で書くため crash 後も一致する）、(2) 行を持つ全テナント × 宣言済み
-//!   の全索引で `verify_gin_index_read_only` が `marker_valid && missing == 0 && stale == 0`（欠落 0 が
-//!   D11 の必須オラクル）、(3) 演算子ごとの固定クエリの結果が `g` と `p` でバイト単位に一致し、他テナントの
-//!   行が現れない、(4) `ddl` では宣言が残っていれば監査が clean、無ければ `user_gin/<名前>` の
-//!   物理テーブルが残っていない（宣言と物理テーブルの原子性）。
-//! - `self-check <db_path>`: 負の対照。小さな 2 テナントの DB を作り、片方のテナントのポスティングを raw
-//!   redb で全削除して、オラクルが欠落を検出する（他テナントの監査は clean のまま）ことを確かめる。
+//!   - `dml`: 表 `g`（`g_ops`・`g_path` の 2 索引を宣言）と GIN なしの双子表 `p` へ、テナントを交互にして 1 バッチ 1 明示 txn
+//!     （`BEGIN` → 5 行 INSERT → 先頭行 UPDATE → 2 行目 DELETE → `COMMIT`。UPDATE・DELETE は stale ポスティングの後片付けを通す）で
+//!     書き続け、バッチ後に `COMMITTED batch=<n> rows=<alive>` を出して flush する（開始同期点と「確認済み commit」の根拠）。
+//!   - `ddl`: 3 テナントの行を投入して `COMMITTED` を出し、`DROP INDEX` → `CREATE INDEX`（同期構築の 1 txn）を繰り返す。
+//! - `verify <db_path> [dml|ddl]`（既定 `dml`）: 読み取り専用。オラクルは (1) `g` と `p` の行集合がテナントごとに一致、
+//!   (2) 行を持つ全テナント × 宣言済みの全索引で `verify_gin_index_read_only` が `marker_valid && missing == 0 && stale == 0`
+//!   （欠落 0 が D11 の必須オラクル）、(3) 演算子ごとの固定クエリの結果が `g` と `p` でバイト単位に一致し他テナントの行が現れない、
+//!   (4) `ddl` では宣言が残っていれば監査が clean、無ければ `user_gin/<名前>` の物理テーブルが残っていない。
+//! - `self-check <db_path>`: 負の対照。2 テナントの DB で片方のポスティングを raw redb で全削除し、オラクルが欠落を検出する
+//!   （他テナントの監査は clean のまま）ことを確かめる。
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、
 // 永続内容の検査・破壊・裏口の対照を行う。変更ログの捕捉（`storage::change_log`）を通す

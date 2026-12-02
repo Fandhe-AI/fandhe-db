@@ -1,34 +1,21 @@
-//! Issue #3318（親 TASK-349。ビヘイビア SQL-80・SQL-31・SQL-23・SQL-52・TABLE-22・TABLE-36・TABLE-44。
-//! 関連 PERSIST-1・TABLE-10。ポインタ: `docs/spec/05-tasks.md`）の「DDL を含む明示トランザクション」
-//! クラッシュ耐性回帰テスト用ツール。`scripts/crash_test_txn_kill_points.sh`（Makefile の
-//! `crash-test-txn-kill-points`・CI の `crash-test-cross-table` ジョブの 1 step から呼ばれる）が
-//! `write` / `write-pause` をバックグラウンド起動して SIGKILL し、続けて `verify` で再オープン後の
-//! 整合を検証する。
+//! DDL を含む明示トランザクションのクラッシュ耐性回帰テスト用ツール（SQL-80・SQL-31・SQL-23・SQL-52・TABLE-22・TABLE-36・
+//! TABLE-44・PERSIST-1・TABLE-10）。`scripts/crash_test_txn_kill_points.sh`（Makefile の `crash-test-txn-kill-points`・CI の
+//! `crash-test-cross-table` ジョブの 1 step から呼ばれる）が `write` / `write-pause` をバックグラウンド起動して SIGKILL し、
+//! 続けて `verify` で再オープン後の整合を検証する。1 文の DDL（`crash_tool_ddl.rs`）や DML だけの明示 Tx
+//! （`crash_tool_cross_table.rs`）が覆わない、DDL と DML を混ぜた複数文の明示 Tx を担当する。
 //!
-//! 既存の `crash_tool_ddl.rs`（1 文の DDL・autocommit）と `crash_tool_cross_table.rs`（DML だけの
-//! 明示 Tx）が覆わない「DDL と DML を混ぜた複数文の明示 Tx」を担当する。engine の本番コードは変えず、
-//! 公開 API（`EngineCore::execute_sql_in_txn`）だけで Tx を組み、kill 後のカタログ・行・索引宣言・
-//! 索引の物理構造・同じ Tx で書いた既存表（台帳 `td_log`）の行が「全部ある」か「全部ない」かの
-//! どちらか一方であること（部分コミット 0 件）を確かめる。
+//! 公開 API（`EngineCore::execute_sql_in_txn`）だけで Tx を組み、kill 後のカタログ・行・索引宣言・索引の物理構造・同じ Tx で書いた
+//! 既存表（台帳 `td_log`）の行が「全部ある」か「全部ない」かのどちらか一方であること（部分コミット 0 件）を確かめる。
+//! Tx k（0 起点。SQL は整数の k と定数だけから組み立てる）の文列: `BEGIN` / `CREATE TABLE td_<k> (k BIGINT, v TEXT)` /
+//! `CREATE UNIQUE INDEX td_<k>_k`（空の表）/ `INSERT`（SEED 行）[in-txn] / `CREATE INDEX td_<k>_v`（スカラー）/
+//! `INSERT INTO td_log`（Tx の前から在る表への DML）[before-commit] / `COMMIT` [after-commit]。
 //!
-//! Tx k（0 起点の通番。SQL は整数の k と定数だけから組み立てる）の文列:
-//! `BEGIN` / `CREATE TABLE td_<k> (k BIGINT, v TEXT)` / `CREATE UNIQUE INDEX td_<k>_k`（空の表）/
-//! `INSERT`（SEED 行）[in-txn] / `CREATE INDEX td_<k>_v`（スカラー）/ `INSERT INTO td_log`（Tx の前から
-//! 在る表への DML）[before-commit] / `COMMIT` [after-commit]。
-//!
-//! サブコマンド:
-//! - `write <db>`: 再開時の整合を確かめ（不整合なら開始を拒否）、Tx を自走する。最初の DDL の成功直後に
-//!   `IN_TXN txn=<k>`、`COMMIT` を送る直前（間に待機を入れない）に `COMMIT_SENT txn=<k>`、`COMMIT` 成功後に
-//!   `COMMITTED txn=<k> txns=<n>` を出す。
-//! - `write-pause <db> <in-txn|before-commit|after-commit> <warmup>`: warmup 件の完全な Tx の後、次の Tx の
-//!   指定点で `PAUSED point=<p> txn=<k> expect_txns=<m>` を出して停止する（SIGKILL 待ち）。
+//! - `write <db>`: 再開時の整合を確かめ（不整合なら開始を拒否）、Tx を自走する。最初の DDL の成功直後に `IN_TXN txn=<k>`、`COMMIT`
+//!   直前（間に待機を入れない）に `COMMIT_SENT txn=<k>`、成功後に `COMMITTED txn=<k> txns=<n>` を出す。
+//! - `write-pause <db> <in-txn|before-commit|after-commit> <warmup>`: warmup 件の完全な Tx の後、次の Tx の指定点で
+//!   `PAUSED point=<p> txn=<k> expect_txns=<m>` を出して停止する（SIGKILL 待ち）。COMMIT の内部は `write` のランダム kill で確率的に覆う。
 //! - `verify <db>`: `RESULT ok=true txns=<S>` または `RESULT ok=false reason=<...>`。
-//! - `self-check <workdir>`: 負の対照。到達できない状態（DDL だけ・行だけ・台帳行欠落・索引の過不足・
-//!   物理表の残骸・空 DB 等）を verify が必ず拒否することを確かめる。
-//!
-//! 同期点を `commit_active` へ足して COMMIT の内部で決定的に止める方式は採らない（本番コードの変更と
-//! feature 付きの別ビルドが要るため）。redb commit の前後は `before-commit`・`after-commit` で毎回
-//! 決定的に、COMMIT の実行中は `write` のランダム kill で確率的に覆う。
+//! - `self-check <workdir>`: 負の対照。到達できない状態（DDL だけ・行だけ・台帳行欠落・索引の過不足・物理表の残骸・空 DB 等）を拒否する。
 //!
 //! 失敗メッセージには `wire_code`・表名・件数だけを含め、行の値・他テナントの存在情報は出さない。
 
