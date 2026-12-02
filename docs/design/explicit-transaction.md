@@ -3717,6 +3717,30 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
 
+## #3853 の実装記録（DROP INDEX の後の `ON CONFLICT (列)` の索引推論。SQL-49・SQL-80 のポインタ。親 #3729）
+
+### 推論の読み取り源（実測と棚卸し）
+
+- 推論の本体は parser の `resolve_conflict_target`・`resolve_conflict_target_columns`・`bind_conflict_clause`。いずれもカタログを自分では読まず、呼び出し元が渡した `TableSchema` の UNIQUE 制約と主キーだけで裁定役を決める。
+- 呼び出し元のスキーマの出所は次のとおりで、確定済みカタログを読む経路は無い。
+  - 共有 write txn: `execute_insert_form`・`execute_insert_returning_form`（`InsertSchemaLookup::take_schema` が重ね見を先に読み、無ければ `dml_table_schema`）、`execute_insert_select`、`bind_insert_select`（writer 経由）、`insert_explain_exec`（#3721）、`reject_index_derived_conflict_constraint`。
+  - 重ね見（write txn の文の開始時点の写し）: `InsertSchemaLookup::take_schema`・Describe の `describe_schema_overlaid`。
+  - Describe の `ParsedSql::Insert` は `RETURNING` を束縛するだけで、`ON CONFLICT` の推論は autocommit・DDL なしの Tx でもしない（既存の挙動。足さない）。
+- `drop_index_body` は式・部分索引ではない一意索引について write txn 上の UNIQUE 制約を外し、表の世代を進めて dirty に載せる。そのため同じ Tx の推論から消えた索引が見えなくなる。
+- 結論: 読み取り源の変更は不要（`src` は無変更）。簡易クエリは `DO NOTHING`・`DO UPDATE`・`RETURNING`・複数行・`INSERT ... SELECT` の全形で、DROP を確定させた DB の素の Tx と一致して `42P10`。
+
+### 固定した範囲（`sql3853_txn_on_conflict_after_drop_index`）
+
+- 残した主キー・UNIQUE 制約、同じ Tx で作った索引、同名・同列の取り直しは裁定役に残る。同じ Tx で作って消した索引は `42P10`。
+- `SAVEPOINT` 内の DROP は `ROLLBACK TO` で裁定役が戻る。`ROLLBACK` の後は裁定役あり、`COMMIT` の後は `42P10`。
+- 3 テナント（alice・bob・carol）: 他テナントの行・同名索引の有無で alice の応答が変わらず、bob・carol の行は更新されない。
+- `sql3549_txn_after_drop` の同名テストは `42P10` 1 つに絞り、`tracked: #3533` を外した。
+
+### PG17 との照合（`scripts/pg17_compare/txn_ddl/drop_index_on_conflict.scn`。postgres:17.11、main の 835a4be3）
+
+- 簡易クエリの全形は PG17 と一致（`42P10`、対照形は受理）。
+- 拡張クエリ: PG17 は Bind の段で `42P10` を返し、本実装は Execute の段で返す（Bind が `BIND_OK` を返す）。DROP の前後・autocommit（DROP を確定させた後）のいずれでも同じ差で、DDL に依らない既存の段の差。最終の SQLSTATE は一致する。Describe は両者とも列なし（`NODATA`）で一致する。本 Issue では対応しない（DDL に依らず、索引推論の判断にも影響しないため）。
+
 ## #3852 の確認記録（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出し。SQL-80 のポインタ。親 #3729）
 
 production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
