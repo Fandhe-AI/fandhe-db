@@ -118,7 +118,25 @@ impl EngineCore {
                 self.ctas_existing_target_in_txn(&write_txn, ctx, stmt, true)?;
             return Self::finish_ctas_txn(write_txn, outcome, effect);
         }
-        // 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。
+        let query = self.validate_ctas_query_for_write(stmt)?;
+
+        // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
+        // ため、write txn 開始時点のスナップショットと一致する。
+        let write_txn = self.begin_ctas_write_txn()?;
+        let (outcome, effect) = self.create_table_as_body(&write_txn, ctx, session, stmt, query)?;
+        Self::finish_ctas_txn(write_txn, outcome, effect)
+    }
+
+    /// 内側の問い合わせの実カタログでの検証と、台帳必須モードの `23502` 判定（書き込みゲートの取得前に行う）。
+    /// autocommit の包みと Tx 内の入口（`core/txn_ctas.rs`）が共有する（第 2 の実装を作らない）。
+    ///
+    /// 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。台帳必須モードでは
+    /// `operation_id` 無しの行投入を書き込みの前に拒否する（`WITH NO DATA` は行を書かないため対象外。
+    /// 落とすと台帳なしで行が書かれる fail-open になる）。
+    pub(super) fn validate_ctas_query_for_write(
+        &self,
+        stmt: &ValidatedCreateTableAs,
+    ) -> Result<Statement, SqlSurfaceError> {
         let query = crate::sql::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
             &stmt.query_tokens,
             &self.storage,
@@ -126,19 +144,12 @@ impl EngineCore {
             self.nesting_limits,
         )?;
         crate::sql::allowlist::require_row_query_statement(&query, "CREATE TABLE AS")?;
-        // 台帳必須モードでは `operation_id` 無しの行投入を書き込みの前に拒否する（`WITH NO DATA` は行を
-        // 書かないため対象外）。
         if stmt.with_data() {
             self.ledger_mode
-                .resolve(operation_id)
+                .resolve(stmt.operation_id())
                 .map_err(|_| SqlSurfaceError::MissingOperationId)?;
         }
-
-        // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
-        // ため、write txn 開始時点のスナップショットと一致する。
-        let write_txn = self.begin_ctas_write_txn()?;
-        let (outcome, effect) = self.create_table_as_body(&write_txn, ctx, session, stmt, query)?;
-        Self::finish_ctas_txn(write_txn, outcome, effect)
+        Ok(query)
     }
 
     /// 何も書かずに終わる（`IF NOT EXISTS` の no-op）ときの結果。

@@ -733,14 +733,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
     ("core/insert_select_exec.rs", 1041),
     ("core/insert_select_exec.rs", 1173),
-    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 171 行は `finish_ctas_txn` の commit。
+    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 182 行は `finish_ctas_txn` の commit。
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 171),
-    // 同ファイルの 649 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
+    ("core/ctas_exec.rs", 182),
+    // 同ファイルの 660 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 649),
+    ("core/ctas_exec.rs", 660),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ

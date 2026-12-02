@@ -373,9 +373,10 @@ fn unsupported_forms_fail_closed() {
     assert_eq!(count(&core, "alice", "u"), Err("42P01".to_string()));
 }
 
-// 対象ビヘイビア: SQL-52 (5)・SQL-31。明示トランザクション内の CTAS は DDL と同じ 0A000。
+// 対象ビヘイビア: SQL-52 (5)・SQL-31・SQL-80。DDL を積む前の明示トランザクション内の CTAS（WITH DATA）は受理し、
+// COMMIT で確定・ROLLBACK で何も残さない（Issue #3856。詳細は `sql80_txn_ctas.rs`）。
 #[test]
-fn explicit_transaction_is_rejected() {
+fn explicit_transaction_accepts_ctas_before_ddl() {
     let (core, path) = setup("sql52-txn");
     let _g = CleanupGuard(path);
     let mut txn = core.new_session_transaction();
@@ -384,18 +385,30 @@ fn explicit_transaction_is_rejected() {
     let c = ctx("alice");
     core.execute_sql_in_txn(&c, &mut ts, &mut txn, "BEGIN")
         .expect("begin");
-    let e = core
-        .execute_sql_in_txn(
-            &c,
-            &mut ts,
-            &mut txn,
-            "CREATE TABLE tx AS SELECT id FROM src LIMIT 10",
-        )
-        .expect_err("must be rejected");
-    assert_eq!(e.wire_code(), "0A000");
+    core.execute_sql_in_txn(
+        &c,
+        &mut ts,
+        &mut txn,
+        "CREATE TABLE tx AS SELECT id FROM src LIMIT 10",
+    )
+    .expect("ctas is accepted before DDL");
     core.execute_sql_in_txn(&c, &mut ts, &mut txn, "ROLLBACK")
         .expect("rollback");
     assert_eq!(count(&core, "alice", "tx"), Err("42P01".to_string()));
+
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&c, &mut ts, &mut txn, "BEGIN")
+        .expect("begin");
+    core.execute_sql_in_txn(
+        &c,
+        &mut ts,
+        &mut txn,
+        "CREATE TABLE tx AS SELECT id FROM src LIMIT 10",
+    )
+    .expect("ctas is accepted before DDL");
+    core.execute_sql_in_txn(&c, &mut ts, &mut txn, "COMMIT")
+        .expect("commit");
+    assert!(count(&core, "alice", "tx").is_ok());
 }
 
 // 対象ビヘイビア: SQL-52 (5)・TABLE-44。一時表を読む CTAS は 0A000（永続の元表と混在も同じ）。

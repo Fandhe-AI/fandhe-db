@@ -2554,3 +2554,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional:` へ付け替えたテストは 4 本（engine 3・wire 1）。`DO`・ルーチンの形を含む混合のテスト 5 本（sql3720・sql3718・sql3735・sql3736・sql3549）には `intentional:` を足し、ほかの形の `tracked:` は残した。
 - 付け替え: `sql80_txn_table_ddl.rs` の WHERE のルーチン呼び出しの注記を #3857、予約語の注記を #3729 へ。
 - 対象外: CTAS の 4 本は #3856、`ON CONFLICT` は #3853、WHERE のルーチン呼び出しの受理は #3857、カーソルの `FETCH` は #3533、`DO` の中の DDL は別の決定。
+
+**Issue #3856（feat(engine): DDL を積む前の Tx で CREATE TABLE ... AS（WITH DATA）を受理する。親 #3729。SQL-52・SQL-80・SQL-31 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3856 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/txn_ctas.rs` の入口が #3851 の本体を Tx の共有 write txn で呼ぶ。判定順は DDL 権限 → 作成先 → 未対応の形（`USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`・SCHEMA 配下・DDL を積んだ後は writer を取らない `0A000`）→ writer → 名前（`42P07`）→ 内側の検証・`23502` → 本体。内側の問い合わせは書き込むセッションの文脈で読み、同じ Tx の先行 DML を見る。
+- 内側の `now()` は Tx 開始時刻に揃えた。期限は行ループで効くことを確認点の掃引で固定した。
+- CTAS を未対応の例にしていた拒否固定 4 本は `DROP MATERIALIZED VIEW IF EXISTS`（受け皿 #3703）へ差し替えた。
+- 対象外: #3859・#3860・#3861・#3863・#3703。一時表の CTAS は autocommit でも未対応で `intentional:` とした。
