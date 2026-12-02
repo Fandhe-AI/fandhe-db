@@ -1,42 +1,29 @@
-//! ティア別レイテンシ受け入れ基準の時間非依存ヘルパ（TASK-116。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-116・対象ビヘイビア: `docs/spec/04-behavior/
-//! query-planning.md` PLAN-4, PLAN-6, PLAN-7。判定内容・測定段階・数値基準は
-//! spec 側が SSOT であり本ファイルには転記しない
+//! ティア別レイテンシ受け入れ基準の時間非依存ヘルパ（TASK-116。`docs/spec/05-tasks.md`
+//! TASK-116・対象ビヘイビア `docs/spec/04-behavior/query-planning.md` PLAN-4, PLAN-6, PLAN-7）。
+//! 判定内容・測定段階・数値基準は spec 側が SSOT のため転記しない
 //! （`.claude/rules/spec-confidentiality.md`）。
 //!
-//! `benches/tier_latency_bench.rs`（実測。時間依存・`make ci` 対象外）が計測した
-//! サンプルを本モジュールの判定関数へ渡す。`tests/tier_latency_accept.rs` が
-//! `#[path]` で本モジュールを取り込み、実測タイマー・env に依存せず
-//! `cargo test`（`make ci` 対象）で回帰検証する（`harness/accept.rs`・
-//! `sql_c1_bench.rs`/`c1_bench_accept.rs` と同一パターン）。
+//! `benches/tier_latency_bench.rs`（実測。時間依存・`make ci` 対象外）が計測したサンプルを
+//! 本モジュールの判定関数へ渡す。`tests/tier_latency_accept.rs` が `#[path]` で取り込み、
+//! 実測タイマー・env に依存せず `make ci` で回帰検証する（`harness/accept.rs` と同パターン）。
+//! 判定関数は呼び出し元が env 経由で注入した閾値を受け取るのみ（`harness::accept` と同方針）。
 //!
-//! 判定関数はいずれも呼び出し元（`tier_latency_bench.rs`）から env 経由で注入
-//! された閾値を受け取るのみとする（`harness::accept` と同一方針）。
+//! 計測質問: [`DIALOGUE_QUESTION`]・[`PRECISION_QUESTION`] は、対象テーブルの辞書スナップショット
+//! 内容に依存しない判定経路のみで意図したティアへ決定的に分類されるよう選んである
+//! （`tiering.rs` の `path_extension_match_yields_direct`／`abstraction_cue_yields_high_precision`
+//! と同じ経路。判定優先順は `tiering.rs::classify`）。計測用コーパスを変えても routing の
+//! 実証結果が揺れない。
 //!
-//! # 計測質問（ティア routing 実証）
-//!
-//! [`DIALOGUE_QUESTION`]・[`PRECISION_QUESTION`] は、**対象テーブルの辞書
-//! スナップショット内容に依存しない**判定経路のみで意図したティアへ決定的に
-//! 分類されるよう選んである（`tiering.rs` の
-//! `path_extension_match_yields_direct`／`abstraction_cue_yields_high_precision`
-//! と同一の判定経路）。これにより計測用コーパスの内容を変更してもルーティング
-//! の実証結果が揺れない。判定優先順の詳細は `tiering.rs::classify` を参照。
-//!
-//! # LLM 不正応答（`PlanError::InvalidResponse`）試行の扱い（TASK-116・Issue #316）
-//!
-//! 常駐 Ollama の応答形式は非決定的であり、`plan_query_with_classification`／
-//! `execute_sql`（`USING PLAN`）の各試行が `PlanError::InvalidResponse`（または
-//! それを丸め込んだ `SqlSurfaceError::Internal`）で失敗しうる。本リポでは
-//! **除外対象は `InvalidResponse` のみ**とし、[`classify_core_error`]・
-//! [`classify_sql_error`] で分類のうえ [`super::protocol::run_fallible`] へ渡す。
-//! `Timeout`・`Unavailable` 等の他エラーは除外せず致命扱いとする（除外すると
-//! p95 判定が fail-open になるため）。除外試行は有効サンプル数に達するまで
-//! 追加試行で埋め合わせ、段ごとの除外数上限（[`DEFAULT_MAX_INVALID_RESPONSE_TRIALS`]・
-//! `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS` で上書き可能）を超えた場合は
-//! `run_fallible` が `BenchError::ExcludedTrialsExceeded` で打ち切る。この既定値・
-//! 上限方式はいずれも spec 由来の受け入れ基準ではなく、本リポ独自の実装既定値
-//! （`docs/design/query-tiering-criteria.md` の判定基準と同じ位置づけ。
-//! `docs/design/tier-latency-acceptance.md`「不正応答試行の扱い」節参照）。
+//! LLM 不正応答（`PlanError::InvalidResponse`）試行の扱い（Issue #316）: 常駐 Ollama の応答形式は
+//! 非決定的で、`plan_query_with_classification`／`execute_sql`（`USING PLAN`）の各試行が
+//! `InvalidResponse`（または丸め込んだ `SqlSurfaceError::Internal`）で失敗しうる。除外対象は
+//! `InvalidResponse` のみとし、[`classify_core_error`]・[`classify_sql_error`] で分類して
+//! [`super::protocol::run_fallible`] へ渡す。`Timeout`・`Unavailable` 等は除外せず致命扱い
+//! （除外すると p95 判定が fail-open になる）。除外試行は有効サンプル数に達するまで追加試行で
+//! 埋め合わせ、段ごとの除外数上限（[`DEFAULT_MAX_INVALID_RESPONSE_TRIALS`]・
+//! `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS` で上書き可能）を超えると `run_fallible` が
+//! `BenchError::ExcludedTrialsExceeded` で打ち切る。既定値・上限方式は本リポ独自の実装既定値
+//! （`docs/design/tier-latency-acceptance.md`「不正応答試行の扱い」節）。
 
 use std::time::Duration;
 
@@ -183,15 +170,12 @@ pub fn build_ollama_client(host: &str, port: u16, model: &str) -> Result<OllamaC
 /// 参照）の 10% を採用する。
 pub const DEFAULT_MAX_INVALID_RESPONSE_TRIALS: u32 = 3;
 
-/// `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS` が受理する値の固定上限
-/// （codex-review P2 指摘・PR #329・Issue #316）。上限が無いと巨大値を設定した
-/// run で `run_fallible` の試行上限（`measured_iterations + max_excluded`）が
-/// 事実上無制限になり、LLM が不正応答を返し続ける状況で除外率ガードが無効化され
-/// 無期限に近い再試行が発生しうる（`measured_iterations + max_excluded` の
-/// オーバーフロー検査は `u32::MAX` 近辺しか拒否できず、この経路を塞がない）。
-/// `measured_iterations`（固定値 30。`tier_latency_bench.rs` 参照）を大きく上回る
-/// 妥当な小さい上限として 1000 を採用する（本リポ独自の実装既定値。
-/// spec 由来の数値基準ではない）。
+/// `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS` が受理する値の固定上限。上限が無いと巨大値を
+/// 設定した run で `run_fallible` の試行上限（`measured_iterations + max_excluded`）が事実上
+/// 無制限になり、LLM が不正応答を返し続けると除外率ガードが無効化されて無期限に近い再試行が
+/// 発生しうる（オーバーフロー検査は `u32::MAX` 近辺しか拒否できない）。`measured_iterations`
+/// （固定値 30。`tier_latency_bench.rs` 参照）を大きく上回る妥当な小さい上限として 1000 を
+/// 採用する（本リポ独自の実装既定値。spec 由来の数値基準ではない）。
 pub const MAX_INVALID_RESPONSE_TRIALS_CAP: u32 = 1000;
 
 /// `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS`（任意 env）の生文字列を解析する。
@@ -303,14 +287,12 @@ pub struct TierJudgment {
     pub precision_e2e_ok: bool,
     pub dialogue_routing_matched: bool,
     pub precision_routing_matched: bool,
-    /// 4 段の除外数がいずれも [`TierThresholds::max_invalid_response_trials`]
-    /// 以内だったか（TASK-116・Issue #316）。実測経路（`tier_latency_bench.rs`）
-    /// では `super::protocol::run_fallible` が計測時点で上限超過を検知し
-    /// `BenchError::ExcludedTrialsExceeded` として判定到達前に打ち切るため、
-    /// `judge` に到達する時点では常に `true` になる。一方 `judge` は
-    /// `TierSamples` を直接構築して単独で呼び出す経路（本モジュールのテスト等）
-    /// でも成立する契約であり、判定 API 自体を fail-closed に保つため
-    /// `all_passed()` の AND 条件に含める（PR #329 codex-review P2 指摘）。
+    /// 4 段の除外数がいずれも [`TierThresholds::max_invalid_response_trials`] 以内だったか
+    /// （TASK-116・Issue #316）。実測経路（`tier_latency_bench.rs`）では
+    /// `super::protocol::run_fallible` が計測時点で上限超過を検知して
+    /// `BenchError::ExcludedTrialsExceeded` で打ち切るため、`judge` に到達する時点では常に
+    /// `true`。ただし `judge` は `TierSamples` を直接構築して単独で呼べる契約でもあり、判定 API を
+    /// fail-closed に保つため `all_passed()` の AND 条件に含める。
     pub invalid_response_ok: bool,
 }
 
@@ -318,11 +300,9 @@ impl TierJudgment {
     /// すべての判定・routing 検証・除外数上限チェックが通ったか（合否の単一
     /// 集約点。`tier_latency_bench.rs` はこの値のみを最終 pass/fail に使う）。
     ///
-    /// `invalid_response_ok` を含める（TASK-116・Issue #316）。実測経路では
-    /// `super::protocol::run_fallible` が計測時点で上限超過を先に検知し打ち切る
-    /// ため冗長になるが、`judge` は `TierSamples` を直接構築して呼び出すことも
-    /// できる公開 API であり、`all_passed()` から除外すると呼び出し元によっては
-    /// 除外上限超過を見逃す fail-open な判定になる（PR #329 codex-review P2 指摘）。
+    /// `invalid_response_ok` を含める。実測経路では `super::protocol::run_fallible` が先に
+    /// 上限超過を検知して打ち切るため冗長だが、`judge` は `TierSamples` を直接構築して呼べる
+    /// 公開 API であり、除外すると除外上限超過を見逃す fail-open な判定になる。
     pub fn all_passed(&self) -> bool {
         self.dialogue_expansion_ok
             && self.dialogue_e2e_ok

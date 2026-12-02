@@ -1,27 +1,18 @@
-//! HNSW グラフ構築（TASK-132・`engine::hnsw`）の構築計算量スケーリング確認
-//! （受け入れ条件 (b): 「構築計算量が規模に対してほぼ N log N であることの簡易
-//! ベンチ確認」）が使う時間非依存ヘルパ。`benches/hnsw_build_bench.rs`（実測。
-//! 時間依存・`make ci` 対象外）と `tests/hnsw_build_accept.rs`（`#[path]` で本
-//! モジュールを取り込む時間非依存の回帰。`make ci` 対象）の双方から共有される
-//! （`harness/mod.rs` 冒頭コメント・`harness/dot_kernel.rs` と同じ取り込み方針）。
+//! HNSW グラフ構築（TASK-132・`engine::hnsw`）の構築計算量スケーリング確認（受け入れ条件 (b):
+//! 構築計算量が規模に対してほぼ N log N であることの簡易ベンチ確認）が使う時間非依存ヘルパ。
+//! `benches/hnsw_build_bench.rs`（実測。時間依存・`make ci` 対象外）と
+//! `tests/hnsw_build_accept.rs`（`#[path]` で本モジュールを取り込む時間非依存の回帰）が共有する
+//! （`harness/mod.rs`・`harness/dot_kernel.rs` と同じ取り込み方針）。
 //!
-//! `engine::hnsw::HnswIndex::build` を計測対象として直接呼ぶため `engine::` に
-//! 依存する（`harness/dot_kernel.rs` が `engine::isa::dot_scalar` を参照実装として
-//! 使うのと同じ理由）。
+//! `engine::hnsw::HnswIndex::build` を計測対象として直接呼ぶため `engine::` に依存する
+//! （`harness/dot_kernel.rs` が `engine::isa::dot_scalar` を参照実装に使うのと同じ理由）。
 //!
-//! # 暗号用途禁止
+//! 暗号用途禁止: [`crate::rng::DeterministicRng`] 経由の非暗号 PRNG で、ベンチ入力生成専用。
 //!
-//! [`crate::rng::DeterministicRng`] を経由するため非暗号 PRNG である。ベンチ入力
-//! 生成専用。
-//!
-//! # インラインの `#[cfg(test)] mod tests` を置かない理由
-//!
-//! `harness/ab.rs::median_ratio` の doc コメントと同じ制約: 本モジュールは
-//! `#[path]` 経由で複数の bench バイナリ（`hnsw_build_bench.rs` に限らず、
-//! `mod.rs` を通じて他の全 bench バイナリからも）取り込まれるが、bench 側の
-//! コンパイル（`--test` フラグなし）では `#[test]` 項目が丸ごと除去されるため、
-//! ここにインラインの `mod tests` を置くと `use super::*;` が unused import に
-//! なる。回帰テストは `tests/hnsw_build_accept.rs` 側にのみ置く。
+//! インラインの `#[cfg(test)] mod tests` は置かない: 本モジュールは `#[path]` 経由で複数の
+//! bench バイナリから取り込まれ、bench のコンパイル（`--test` なし）では `#[test]` 項目が
+//! 除去されて `use super::*;` が unused import になるため（`harness/ab.rs::median_ratio` の
+//! doc と同じ制約）。回帰テストは `tests/hnsw_build_accept.rs` にのみ置く。
 
 use std::fmt;
 use std::time::Duration;

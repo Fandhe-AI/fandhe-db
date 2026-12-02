@@ -49,11 +49,10 @@ pub fn should_consider_introducing(ratio: f64) -> bool {
     ratio >= INTRODUCE_THRESHOLD_RATIO
 }
 
-/// 1 構成分の実測結果レポート行を整形する。実測値そのもの（中央値・比率）は
-/// spec 由来の非公開閾値ではなく本 Issue の検討材料そのもの（ADR への記録が
-/// 受け入れ条件）であるため、`sql_c1_bench.rs` 等と異なり verbose ガードなしで
-/// 常に出力する（オーナー判断 2026-08-29 の公開許可範囲。
-/// `.claude/rules/spec-confidentiality.md`「許可される参照」参照）。
+/// 1 構成分の実測結果レポート行を整形する。実測値そのもの（中央値・比率）は spec 由来の
+/// 非公開閾値ではなく検討材料そのもの（ADR への記録が受け入れ条件）であるため、
+/// `sql_c1_bench.rs` 等と異なり verbose ガードなしで常に出力する（オーナー判断による公開許可
+/// 範囲。`.claude/rules/spec-confidentiality.md`「許可される参照」参照）。
 pub fn render_measurement_line(config_label: &str, measurement: &ParseBindMeasurement) -> String {
     let ratio = parse_bind_ratio(measurement);
     match ratio {

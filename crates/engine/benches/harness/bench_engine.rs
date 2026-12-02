@@ -1,30 +1,21 @@
 //! `feature_bench.rs`（examples）・`knn_profile_bench.rs`（benches）が ANN opt-in
-//! （Issue #403 B 案・`search_engine::hnsw_kind`）の有無・規模を測定条件として
-//! 選べるようにする、依存を持たない純パース関数群（Issue #413）。
+//! （`search_engine::hnsw_kind`）の有無・規模・dim を測定条件として選べるようにする、
+//! 依存を持たない純パース関数群（Issue #413）。
 //!
-//! `crates/engine/tests/fixtures/recall_engine.rs::RecallEngine::parse`（Recall
-//! ゲート層 B の ANN opt-in・Issue #412）と同じ「未設定・空・既定トークンは既定へ、
-//! それ以外の未知値は fail-closed で拒否」の語彙・判定方針を、計測 example・bench
-//! 側の env 変数（`BENCH_FEATURE_ENGINE`／`BENCH_KNN_PROFILE_ENGINE`・
-//! `BENCH_FEATURE_SCALE`・`BENCH_FEATURE_DIM`／`BENCH_KNN_PROFILE_DIM`〔Issue #466。
-//! dim=768／1536 が採否の判別変数になり得るため横断ベンチの規模点へ dim を追加〕）
-//! 向けに複製したもの。`ingest_profile_bench.rs::
-//! read_env_var` と同じ理由（`VarError::NotUnicode` を「未設定」へ黙って合流させ
-//! ない）で env 読み取りも本モジュールへ集約する。
+//! `crates/engine/tests/fixtures/recall_engine.rs::RecallEngine::parse` と同じ「未設定・空・
+//! 既定トークンは既定へ、未知値は fail-closed で拒否」の語彙・判定方針を、計測側の env 変数
+//! （`BENCH_FEATURE_ENGINE`／`BENCH_KNN_PROFILE_ENGINE`・`BENCH_FEATURE_SCALE`・
+//! `BENCH_FEATURE_DIM`／`BENCH_KNN_PROFILE_DIM`）向けに複製したもの。env 読み取りも本モジュールへ
+//! 集約し、`VarError::NotUnicode` を「未設定」へ黙って合流させない
+//! （`ingest_profile_bench.rs::read_env_var` と同じ理由）。
 //!
-//! `super::` を参照しない純関数のみで構成する。`examples/feature_bench.rs` からは
-//! `#[path = "../benches/harness/bench_engine.rs"] mod bench_engine;` で単一ファイル
-//! を取り込み（`harness::` モジュールツリー全体は取り込まない）、
-//! `benches/knn_profile_bench.rs` からは既存の `harness::bench_engine` 経由で使う。
-//! `tests/bench_engine_accept.rs`（`cargo test`・`make ci` 対象）が本ファイルを
-//! 独立に取り込み、パース関数の回帰を時間非依存に検証する。
-//!
-//! 単体テストは本ファイルへインラインで置かない（`harness/ab.rs::median_ratio`
-//! ドキュメンテーションコメント参照。bench ターゲット〔`harness = false`〕の
-//! コンパイルは `#[test]` 属性のみ除去され `#[cfg(test)]` ブロック自体は
-//! コンパイルされてしまうため、`#[cfg(test)] mod tests { use super::*; ... }`
-//! を置くと bench ビルド時に `use super::*` が unused import になる）。
-//! テストは `tests/bench_engine_accept.rs` に集約する。
+//! `super::` を参照しない純関数のみで構成する。`examples/feature_bench.rs` は
+//! `#[path = "../benches/harness/bench_engine.rs"] mod bench_engine;` で単一ファイルだけを
+//! 取り込み、`benches/knn_profile_bench.rs` は `harness::bench_engine` 経由で使う。
+//! 単体テストは `tests/bench_engine_accept.rs`（`make ci` 対象）に集約し、本ファイルへ
+//! インラインで置かない（bench ターゲットでは `#[test]` だけが除去され `#[cfg(test)]`
+//! ブロックはコンパイルされ、`use super::*` が unused import になる。
+//! `harness/ab.rs::median_ratio` の doc 参照）。
 
 use std::env::VarError;
 

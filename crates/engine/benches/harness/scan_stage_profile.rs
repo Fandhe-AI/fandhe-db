@@ -1,33 +1,25 @@
-//! `agg_count`／`rls_isolation`／`vector_knn_where`（`docs/design/crossdb-bench.md`）
-//! の段別プロファイル（Issue #464。親 #456・ルート #455）向けの時間非依存ロジック。
+//! `agg_count`／`rls_isolation`／`vector_knn_where`（`docs/design/crossdb-bench.md`）の段別
+//! プロファイル（Issue #464）向けの時間非依存ロジック。`scan_stage_profile_bench.rs`
+//! （実測本体・時間依存。`required-features = ["bench-internals"]`）と
+//! `tests/scan_stage_profile_accept.rs`（`make ci` 対象。既定 feature）の双方が `#[path]` で
+//! 取り込む。実測タイマー（`std::time::Instant`）に依存しない純関数のみを置く
+//! （`knn_wire.rs`・`knn_profile.rs` と同じ分離方針）。ドリフト対策・fail-closed 検証・
+//! 整合性検証は `docs/design/scan-stage-profile.md` を正本とする。
 //!
-//! `scan_stage_profile_bench.rs`（実測本体・時間依存。`required-features =
-//! ["bench-internals"]`）と `tests/scan_stage_profile_accept.rs`（`make ci` 対象の
-//! 回帰。既定 feature でコンパイル）の双方から `#[path]` で取り込む。実測タイマー
-//! （`std::time::Instant`）には依存しない純関数のみを置く（`knn_wire.rs`
-//! （Issue #463）・`knn_profile.rs`（Issue #362）と同じ分離方針）。
-//!
-//! # 背景（測定対象の実行経路）
-//!
+//! 測定対象の実行経路:
 //! - `agg_count`／`rls_isolation`（`SELECT COUNT(*) FROM docs`）は
-//!   `sql/aggregate.rs::execute_aggregate` を通り、`SqlArenaCache` を経由せず
-//!   毎クエリ redb を全行走査する。行ループは `redb 走査 → ヘッダデコード →
-//!   RLS 判定（`PolicyContext::is_visible` ＋ TABLE-12 キー/ヘッダ tenant 整合検査）
-//!   → dim/metadata 借用デコード（`DecodeTier::Fast` でも構造検証は行う。
-//!   `docs/design/aggregate-decode-skip.md`）→ `validate_scalar_columns` →
-//!   accumulator」の順（`sql/aggregate.rs` 冒頭コメント参照）。crossdb の可視性
-//!   モデル（tenant-a 23,000 行 Public・tenant-b 2,000 行 Private。wire セッションは
-//!   Public のみ可視）では `agg_count`（tenant-a 接続）と `rls_isolation`
-//!   （tenant-b 接続）は同一の `COUNT(*)`＝23,000 を返す同一走査であり、差は
-//!   `PolicyContext` のテナント文字列のみ。
-//! - `vector_knn_where`（`SELECT id FROM docs WHERE lang = 'ja' ORDER BY embedding
-//!   <#> '<vec>' LIMIT 10`）は `sql/exec.rs::execute_statement_with_cache` を通り、
-//!   `WHERE` があるため `cache_fast_path_eligible = false`。`SqlArenaCache`
-//!   ヒット時は全可視行に対し `on_visible_row`（`row_codec::scan_scalar_columns`
-//!   で全列を借用スキャン → `matches_all`）を呼び、一致行の embedding のみを
-//!   新規 arena へ複製したうえで `provider.search`（距離＋Top-k）を呼ぶ。
-//!
-//! # 段（stage）の定義
+//!   `sql/aggregate.rs::execute_aggregate` を通り、`SqlArenaCache` を経由せず毎クエリ redb を
+//!   全行走査する。行ループは redb 走査 → ヘッダデコード → RLS 判定
+//!   （`PolicyContext::is_visible` ＋ TABLE-12 キー/ヘッダ tenant 整合検査）→ dim/metadata
+//!   借用デコード（`DecodeTier::Fast` でも構造検証は行う。`docs/design/aggregate-decode-skip.md`）
+//!   → `validate_scalar_columns` → accumulator の順。crossdb の可視性モデル（tenant-a 23,000 行
+//!   Public・tenant-b 2,000 行 Private。wire セッションは Public のみ可視）では両者は同一の
+//!   `COUNT(*)`＝23,000 を返す同一走査で、差は `PolicyContext` のテナント文字列のみ。
+//! - `vector_knn_where`（`SELECT id FROM docs WHERE lang = 'ja' ORDER BY embedding <#> '<vec>'
+//!   LIMIT 10`）は `sql/exec.rs::execute_statement_with_cache` を通り、`WHERE` があるため
+//!   `cache_fast_path_eligible = false`。`SqlArenaCache` ヒット時は全可視行に `on_visible_row`
+//!   （`row_codec::scan_scalar_columns` → `matches_all`）を呼び、一致行の embedding のみを新規
+//!   arena へ複製して `provider.search`（距離＋Top-k）を呼ぶ。
 //!
 //! A 系列（`agg_count`／`rls_isolation`。入れ子: A1 ⊆ A2 ⊆ A3 ⊆ A4 ⊆ A5）:
 //!
@@ -48,11 +40,8 @@
 //! | W3 `arena_copy` | W2 一致行の embedding を連続 `Vec<f32>` へ複製 |
 //! | W4 `provider_search` | 一致行のみへ `SearchProvider::search`（k=10） |
 //!
-//! ドリフト対策・fail-closed 検証・整合性検証は
-//! `docs/design/scan-stage-profile.md` を正本とする。
-//!
-//! `std`・`engine::row_codec`・`engine::policy`・`engine::storage::Visibility` の
-//! pub API のみに依存する（`super::knn_profile` は `std` のみ依存のため取り込み可能）。
+//! 依存は `std`・`engine::row_codec`・`engine::policy`・`engine::storage::Visibility` の pub API のみ
+//! （`super::knn_profile` も `std` のみ依存）。
 
 use std::fmt;
 use std::time::Duration;
@@ -625,29 +614,24 @@ pub fn render_arm_stats_line(
     )
 }
 
-/// `sql::hnsw_cache::HnswIndexCacheStats` の増分から、HNSW opt-in 時の
-/// SCALAR 事前フィルタ付き DISTANCE（`Subset` 形状）がどの経路を通ったかを
-/// 分類する（Issue #677。`knn_profile_bench.rs::observed_arm_label` と同じ
-/// 判定方針の縮小版——本関数は Issue #676 より前から存在するフィールドの
-/// 増分のみを受け取るため、`git archive` で書き出した #676 適用前の独立
-/// ソースツリーへ本ファイルを overlay してもコンパイル・実行できる）。
+/// `sql::hnsw_cache::HnswIndexCacheStats` の増分から、HNSW opt-in 時の SCALAR 事前フィルタ付き
+/// DISTANCE（`Subset` 形状）がどの経路を通ったかを分類する（Issue #677。
+/// `knn_profile_bench.rs::observed_arm_label` と同じ判定方針の縮小版。#676 より前から存在する
+/// フィールドの増分のみを受け取るため、#676 適用前の独立ソースツリーへ overlay してもコンパイル
+/// できる）。
 ///
-/// `subset_searches_delta > 0` は ANN 探索が縮退なしで完走したことを表す
-/// （`hits_delta` は `FullVisible` 形状専用のため、`Subset` 形状の ANN 完走は
-/// ここでのみ捕捉できる）。`plain_scans_delta`／`mask_splits_graph_delta`／
-/// `masked_short_delta` はいずれも「plain scan へ縮退した」内訳（互いに排他）
-/// だが、Issue #676 が候補 id マスク経路（複製なし）へ委譲する対象という
-/// 意味では **同列ではない**（codex-review・Cursor Bugbot 指摘・PR #688）:
-/// `plain_scans`／`mask_splits_graph` は `sql::hnsw_cache::
-/// resolve_subset_slot_plan` が ANN を試みる**前**（`kept` から subset
-/// アリーナを複製する前）に `SubsetSlotPlan::MaskScan` を返す縮退であり、
-/// #676 の複製回避がそのまま効く。対して `masked_short` は
-/// `sql::hnsw_cache::finish_indexed_search` が ANN 探索を実際に実行した
-/// **後**——`sql/exec.rs` の `SubsetSlotPlan::Ann` 分岐で既に
-/// `build_from_cached_rls_rows_subset` により subset アリーナを複製した
-/// **後**——に結果不足で `full_scan_with_arena` へ縮退する経路であり、
-/// この regime では #676 導入前と同じく複製が発生している（複製なし委譲の
-/// 証拠としては扱えない）。
+/// `subset_searches_delta > 0` は ANN 探索が縮退なしで完走したことを表す（`hits_delta` は
+/// `FullVisible` 形状専用で、`Subset` 形状の ANN 完走はここでのみ捕捉できる）。
+/// `plain_scans_delta`／`mask_splits_graph_delta`／`masked_short_delta` は plain scan へ縮退した
+/// 内訳（互いに排他）だが、#676 の候補 id マスク経路（複製なし）への委譲という意味では**同列
+/// ではない**:
+/// - `plain_scans`／`mask_splits_graph`: `sql::hnsw_cache::resolve_subset_slot_plan` が ANN を
+///   試みる**前**（subset アリーナを複製する前）に `SubsetSlotPlan::MaskScan` を返す縮退で、
+///   複製回避がそのまま効く。
+/// - `masked_short`: `finish_indexed_search` が ANN 探索を実行した**後**（`sql/exec.rs` の
+///   `SubsetSlotPlan::Ann` 分岐で `build_from_cached_rls_rows_subset` により既に複製した後）に
+///   結果不足で `full_scan_with_arena` へ縮退する。複製は発生しており、複製なし委譲の証拠には
+///   ならない。
 pub fn classify_hnsw_subset_regime(
     hits_delta: u64,
     subset_searches_delta: u64,

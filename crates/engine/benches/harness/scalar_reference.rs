@@ -1,27 +1,16 @@
 //! 真のスカラー逐次和による Top-k 総当たり参照実装（Issue #177）。
 //!
-//! `simd_bench.rs`（旧 `parallel_bench.rs`。TASK-127）の CORE-4 判定は、TASK-156
-//! （CORE-14・Issue #109・PR #202）で `kernel.rs::dot` が `isa::current().dot` へ
-//! 委譲されて以降、比較対象の `CpuScalarProvider` も暗黙に SIMD カーネルを使うように
-//! なった。そのため両者の比較は「SIMD+並列 vs SIMD+逐次」（スレッド分割の整合確認。
-//! `tests/parallel_search.rs` 側で別途担保済み）にしかならず、SIMD 演算順序
-//! （レーン分割・FMA）による丸め差を含む「SIMD 経路 vs 真のスカラー逐次和」という
-//! CORE-4 本来の Recall 判定にならない。
+//! `kernel.rs::dot` が `isa::current().dot` へ委譲されて以降、比較対象の `CpuScalarProvider` も
+//! SIMD カーネルを使うため、`simd_bench.rs` の CORE-4 判定は「SIMD+並列 vs SIMD+逐次」
+//! （スレッド分割の整合確認）にしかならない。SIMD 演算順序（レーン分割・FMA）による丸め差を
+//! 含む「SIMD 経路 vs 真のスカラー逐次和」という CORE-4 本来の Recall 判定にするため、
+//! 本モジュールは `engine::isa::dot_scalar`（左から右への逐次和。SIMD 化されない参照実装）
+//! だけで総当たり Top-k を選出する。
 //!
-//! 本モジュールは `engine::isa::dot_scalar`（左から右への逐次和。SIMD 化されない
-//! 参照実装）のみを使って総当たり Top-k を選出し、`simd_bench.rs` が
-//! `ParallelSearchProvider`（SIMD+並列）との Recall@k 判定に使う「真のスカラー」
-//! 参照を提供する。
-//!
-//! # 選出規約: `kernel.rs::TopKSelector` との整合
-//!
-//! `TopKSelector` は `pub(crate)` でありベンチ（`crates/engine` 外のコンパイル単位
-//! である `cargo bench` バイナリ）からは参照できない。製品コードの公開面を
-//! `simd_bench.rs` のためだけに広げない（TopKSelector を `pub` にしない）ため、
-//! 同一の選出規約（非有限スコア除外・スコア降順・同点は id 昇順）を harness 側に
-//! 独立実装する（`kernel.rs::TopKSelector::push`・`into_sorted_vec` のドキュメント
-//! 参照。二重実装だが、比較対象〔SIMD 経路〕とは独立した参照実装であることが
-//! 本来の目的であるため、あえて共有しない）。
+//! 選出規約（非有限スコア除外・スコア降順・同点は id 昇順）は `kernel.rs::TopKSelector` と
+//! 同一だが、`TopKSelector` は `pub(crate)` でベンチから参照できず、製品コードの公開面を
+//! 広げないため harness 側に独立実装する（`TopKSelector::push`・`into_sorted_vec` の doc 参照）。
+//! 比較対象の SIMD 経路とは独立した参照実装であることが目的のため、あえて共有しない。
 
 use engine::isa::dot_scalar;
 
