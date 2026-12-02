@@ -1,25 +1,22 @@
-//! BEFORE・AFTER ROW INSERT トリガ付きの行書き込み（TABLE-45・Issue #1723・#1724）。
+//! BEFORE・AFTER ROW INSERT トリガ付きの行書き込み（TABLE-45）。
 //!
 //! `tenant::insert_typed_row_impl`／`insert_typed_rows_unchecked` が、台帳照合（再送判定は書き換え前の値の
-//! ハッシュで行う）・SEQUENCE／`id`／rowid の払い出しまでを従来どおり済ませた後、トリガのある表に限って
-//! 行を書くループだけをこのモジュールへ差し替える。トリガの無い表は従来経路のままでバイト不変。
+//! ハッシュで行う）・SEQUENCE／`id`／rowid の払い出しまでを済ませた後、トリガのある表に限って
+//! 行を書くループだけをこのモジュールへ差し替える。トリガの無い表は通常経路のまま。
 //!
 //! 行ごとの順序（PostgreSQL と同じ: BEFORE → 制約検査）:
 //! 1. redb の表ハンドルを 1 つも開かずにトリガを連鎖実行する（トリガ本体が同じ write txn へ再入しても
 //!    排他を壊さない。実行モデルの D5）。`NULL` 返却ならその行は書かず次の行へ
-//! 2. 生成列の計算（Issue #3329。BEFORE の後に全生成列を計算し直す）→ 最終 NEW の NOT NULL 検査（`23502`。BEFORE が補えるよう、従来の事前検査〔省略列の
-//!    `MissingNotNull`〕はトリガ経路では遅らせてここで行う）
+//! 2. BEFORE の後に全生成列を計算し直し、最終 NEW の NOT NULL 検査（`23502`。BEFORE が補えるよう、省略列の
+//!    `MissingNotNull` の事前検査はトリガ経路ではここまで遅らせる）
 //! 3. VECTOR 列の次元検査 → 行 codec の encode → 行ストアへ 1 行書く
 //! 4. その 1 行の制約検査（索引同期・CHECK・式索引・部分索引・UNIQUE・GIN・ビュー。FK は除く）
 //!
 //! 全行の後に、書いた行すべての FK を 1 回検査する（同じ文の後の行を参照する行を誤って `23503` にしない）。
-//!
-//! その後（実行モデルの D4 段 6）に、書いた行（最終 NEW）ごと・トリガ名のバイト順で AFTER ROW を
-//! 発火する（Issue #1724）。この時点で redb の表ハンドルは 1 つも開いておらず（行ストアのハンドルは
-//! 各行のブロックで閉じ済み）、トリガ本体は [`TriggerWriteHandle`] 経由で同じ write txn へ再入して
-//! 書ける。AFTER の失敗は文全体の失敗で、呼び出し元の txn が commit されないため行・トリガの書いた行・
-//! 台帳・索引はいずれも残らない。トリガが書いた表の遅延 FK は、`Autocommit` では文の終わりに検査し、
-//! `InTxn` では COMMIT 時の検査対象にする（[`super::trigger_writes`]）。
+//! その後（D4 段 6）、書いた行（最終 NEW）ごと・トリガ名のバイト順で AFTER ROW を発火する。この時点で
+//! redb の表ハンドルは開いておらず、トリガ本体は [`TriggerWriteHandle`] 経由で同じ write txn へ再入して書ける。
+//! AFTER の失敗は文全体の失敗で、行・トリガの書いた行・台帳・索引は残らない。トリガが書いた表の遅延 FK は、
+//! `Autocommit` では文の終わりに検査し、`InTxn` では COMMIT 時の検査対象にする（[`super::trigger_writes`]）。
 //! 呼び出し元は `tenant.rs` のみ。エラーは `TenantWriteError`（トリガ由来は `TriggerFailed`）。
 
 use super::{
