@@ -3,8 +3,7 @@
 //! `wire-server`（pg wire v3）や他の将来プロトコル実装は、本モジュールが定義する
 //! [`VectorCore`] trait のみに依存する。コア API の変更なしにプロトコル実装を
 //! 追加・変更できることを構造で担保する（trait は object-safe。シグネチャ安定性の
-//! CI 機械チェックは TASK-125 で導入済み。チェック実体は
-//! `scripts/check_core_api.sh` と `tests/core_api_stability.rs`）。
+//! CI 機械チェックは `scripts/check_core_api.sh` と `tests/core_api_stability.rs`）。
 //!
 //! [`EngineCore`] が製品実装で、`storage.rs`（永続化）・`catalog.rs`（スキーマ）・
 //! `arena.rs`（検索対象のカラムナビュー構築）・`kernel.rs`（実行バックエンド provider）・
@@ -14,38 +13,27 @@
 //!
 //! `EngineCore::search` は [`SearchProvider`] を `Box<dyn SearchProvider>`（CORE-13）で
 //! 差し替え可能にしているが、provider は untrusted 実装（GPU/ANN バックエンド差し替え等）
-//! でありうる。テナント境界の適用を「provider が可視性チェックに従う」という規約だけに
-//! 委ねると、provider 実装がそれを無視して不可視行（他テナント行を含む）のベクトル・id を
-//! 読み取る／外部送信することを防げない（AGENTS.md P0「テナント境界の弱体化」）。そのため
-//! `EngineCore::search` は二重の防御を持つ: (1) [`VectorArena::build_filtered`] へ
-//! [`crate::rls::ImplicitRlsHook::predicate`]（TASK-137・対象ビヘイビア: RLS-6, RLS-7）を
-//! 渡し、不可視行を
-//! アリーナ構築時点で確保しない（`arena.rs` のドキュメント参照。以前はアリーナ全行を
-//! 構築してから可視行だけを別バッファへ再確保・全コピーしており、1 検索あたりの
-//! ピークメモリが最大で 2 倍になっていたが、構築時フィルタにより単一確保で完結する。
-//! codex P2 対応）。`kernel::SearchInput` へはこの構築時フィルタ済みアリーナの
-//! `ids`/`vectors` をそのまま渡すため、不可視データはそもそも provider のアドレス空間へ
-//! 渡らない。(2) それでも provider が戻り値へアリーナ外の `id`（捏造や実装バグ）を
-//! 含めた場合に備え、戻り値をコア側で計算した可視行 id 集合と突き合わせて再検証し、
-//! 逸脱があれば結果を一切返さず `CoreError::ProviderResultRejected` で拒否する
-//! （fail-closed。テナント分離を provider 実装の正しさに依存させない）。
+//! でありうる。テナント境界を「provider が可視性チェックに従う」という規約だけに委ねると、
+//! provider が不可視行（他テナント行を含む）のベクトル・id を読み取る／外部送信することを
+//! 防げない（AGENTS.md P0「テナント境界の弱体化」）。そのため二重の防御を持つ:
+//! (1) [`VectorArena::build_filtered`] へ [`crate::rls::ImplicitRlsHook::predicate`]
+//! （TASK-137・対象ビヘイビア: RLS-6, RLS-7）を渡し、不可視行をアリーナ構築時点で
+//! 確保しない（`arena.rs` 参照）。`kernel::SearchInput` へは構築時フィルタ済みアリーナの
+//! `ids`/`vectors` をそのまま渡すため、不可視データは provider のアドレス空間へ渡らない。
+//! (2) provider が戻り値へアリーナ外の `id`（捏造や実装バグ）を含めた場合に備え、戻り値を
+//! コア側で計算した可視行 id 集合と突き合わせて再検証し、逸脱があれば結果を一切返さず
+//! `CoreError::ProviderResultRejected` で拒否する（fail-closed。テナント分離を provider
+//! 実装の正しさに依存させない）。
 //!
-//! `EngineCore::search` は `rls.rs::PrefilterSnapshot`（TASK-133）を
-//! [`PrefilterCache`] 経由でキャッシュし、毎クエリの `VectorArena::build_filtered`
-//! 再構築を避ける（TASK-169・対象ビヘイビア: RLS-1〜4）。キャッシュキーは
-//! `(table, ctx)` の完全一致で、失効は `storage.rs::bump_generation_and_commit`
-//! による単調増加世代（[`crate::storage::Storage::current_generation`]）との
-//! 前後照合で検出する。世代不一致・ロック毒化・スナップショット自身の
-//! `ContextMismatch`/`IndexStale` はいずれも「キャッシュを使わない」側へ縮退し
-//! （[`EngineCore::search_uncached`] を都度 1 回だけ呼ぶ）、stale なインデックスの
-//! 結果を返す経路を作らない（fail-closed。詳細は [`PrefilterCache`] のドキュメント
-//! 参照）。構築完了から挿入までの間に世代が進んだ（挿入対象自身が stale になった）場合も
-//! 同様に [`PrefilterCache::insert`] が `None` を返し、呼び出し元は
-//! `search_uncached` へ 1 回だけ縮退する（TASK-169・Issue #280。stale な
-//! スナップショットを呼び出し元へ露出させない）。可視性判定・provider 結果の
-//! 二重防御（構築時フィルタ＋`provider_result_is_valid`）はキャッシュ経路・
-//! 非キャッシュ経路のいずれでも
-//! `PrefilterSnapshot::search_with`／[`EngineCore::search_uncached`] が同一に適用する。
+//! `EngineCore::search` は `rls.rs::PrefilterSnapshot`（TASK-133）を [`PrefilterCache`] 経由で
+//! キャッシュし、毎クエリの再構築を避ける（TASK-169・対象ビヘイビア: RLS-1〜4）。キーは
+//! `(table, ctx)` の完全一致で、失効は単調増加世代
+//! （[`crate::storage::Storage::current_generation`]）との前後照合で検出する。世代不一致・
+//! ロック毒化・`ContextMismatch`/`IndexStale`・構築完了から挿入までの世代進行
+//! （[`PrefilterCache::insert`] が `None`）はいずれも「キャッシュを使わない」側へ縮退し
+//! （[`EngineCore::search_uncached`] を 1 回だけ呼ぶ）、stale な結果を返す経路を作らない
+//! （fail-closed。詳細は [`PrefilterCache`] 参照）。二重防御はキャッシュ経路・非キャッシュ
+//! 経路のいずれでも `PrefilterSnapshot::search_with`／`search_uncached` が同一に適用する。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::collections::HashMap;
@@ -634,7 +622,7 @@ pub(crate) fn search_arena_dense(
 
 /// provider が返した候補ヒット（識別子はスロット番号）を、テナント修飾済みの
 /// 公開ヒット [`CandidateHit`] → [`crate::kernel::SearchHit`] へ解決する
-/// （対象ビヘイビア: TABLE-12・RLS-9。codex-review P1 指摘・PR #194）。
+/// （対象ビヘイビア: TABLE-12・RLS-9）。
 ///
 /// スロットが範囲外（provider の契約違反・データ不整合）の場合は `None` を返し、
 /// 呼び出し元は結果を一切返さず fail-closed に拒否する（部分的な解決はしない）。
@@ -769,8 +757,8 @@ pub struct PrefilterCacheStats {
     pub entries: usize,
 }
 
-/// [`EngineCore::explain_index_name_scans`] の観測用統計（Issue #1066
-/// codex-review P2 指摘対応・PR #1155 4 巡目）。テナント ID・索引名等の機微
+/// [`EngineCore::explain_index_name_scans`] の観測用統計（Issue #1066）。
+/// テナント ID・索引名等の機微
 /// 情報は一切含まない（カウンタのみ）。`VectorCore` trait には載せない固有 API
 /// （`EngineCore::explain_index_name_scan_stats`）としてのみ公開する
 /// （`core_api.snapshot` の対象外。`PrefilterCacheStats` と同じ方針）。
@@ -881,7 +869,7 @@ impl PrefilterCache {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
 
         let mut guard = self.state.write().ok()?;
-        // 世代はロック取得後に読み直す（github-actions/codex-review P1 指摘）。
+        // 世代はロック取得後に読み直す。
         // ロック取得を待っている間に他スレッドが新しい世代のエントリを挿入し得るため、
         // ロック取得前に読んだ古い世代値のままだと、その新しい有効エントリを
         // 「不一致」と誤判定して破棄してしまう（fail-closed の意図に反する誤破棄）。
@@ -919,30 +907,23 @@ impl PrefilterCache {
     /// 新規構築したスナップショットを挿入する。挿入対象自身が既に古い（並行書き込みで
     /// 世代が進んだ）場合・世代を確認できない場合は `None` を返し、キャッシュへ
     /// 反映しないだけでなく呼び出し元へも一切渡さない（Issue #280。
-    /// [`DictionaryCache::insert`] と同じ契約に統一。以前は判定不能・stale のいずれも
-    /// 構築済みの `Arc` をそのまま返しており、呼び出し元は世代不一致を承知の上で
-    /// stale なスナップショットを一時的に検索へ使う経路が残っていた。`search_with`
-    /// 側の前後世代照合で結果自体が漏れることはなかったが〔`core.rs` モジュール
-    /// ドキュメント参照〕、契約としては [`DictionaryCache::insert`] と食い違って
-    /// いた）。単体で総量上限を超える場合はキャッシュしないが、現在世代と整合済み
-    /// なので呼び出し元へは `Some` で返し、その場限りで使う（型ドキュメント参照）。
+    /// [`DictionaryCache::insert`] と同じ契約）。単体で総量上限を超える場合はキャッシュ
+    /// しないが、現在世代と整合済みなので呼び出し元へは `Some` で返し、その場限りで使う
+    /// （型ドキュメント参照）。
     ///
     /// `storage` は (0) 挿入対象自身の世代整合チェックと (1) の世代不整合エントリの
-    /// 一括破棄で「現在の実世代」（[`Storage::current_generation`]）を判定するために
-    /// 使う。以前は `snapshot.built_generation()`（= このスナップショット自身の構築
-    /// 時点の世代）を現在世代の代用にしていたが、これは挿入対象のスナップショットが
-    /// 並行書き込みで既に古くなっている場合、真に新しい（現在世代と一致する）既存
-    /// エントリまで「不一致」として誤って全破棄してしまう不具合があった
-    /// （Cursor Bugbot 指摘）。
+    /// 一括破棄で「現在の実世代」（[`Storage::current_generation`]）を判定するために使う。
+    /// `snapshot.built_generation()`（= 挿入対象自身の構築時点の世代）を現在世代の代用に
+    /// すると、挿入対象が並行書き込みで既に古くなっている場合に、真に新しい（現在世代と
+    /// 一致する）既存エントリまで「不一致」として誤って全破棄してしまう。
     /// `storage.current_generation()` の読み取りに失敗した場合、およびロックが
     /// 毒化している場合は世代整合を判定できないため `None` を返す（fail-closed:
     /// 「判定できないなら使わせない」側へ倒す。[`DictionaryCache::insert`] と同じ方針）。
     ///
-    /// 世代の読み取りは書き込みロック取得後に行う（github-actions/codex-review P1
-    /// 指摘）。ロック取得前に読むと、ロック待機中に他スレッドがより新しい世代の
-    /// エントリを挿入し得るため、その古い世代値のまま (1) の一括破棄を行うと、
-    /// 直後に挿入されたばかりの真に新しい有効エントリまで「不一致」として誤って
-    /// 削除してしまう。ロック保持中に読んだ値なら、この呼び出し内で以降エントリが
+    /// 世代の読み取りは書き込みロック取得後に行う。ロック取得前に読むと、ロック待機中に
+    /// 他スレッドがより新しい世代のエントリを挿入し得るため、その古い世代値のまま (1) の
+    /// 一括破棄を行うと、直後に挿入されたばかりの真に新しい有効エントリまで「不一致」として
+    /// 誤って削除してしまう。ロック保持中に読んだ値なら、この呼び出し内で以降エントリが
     /// 変化しないことを保証できる。
     fn insert(
         &self,
@@ -984,7 +965,7 @@ impl PrefilterCache {
             return Some(snapshot);
         }
 
-        // 同一 (table, ctx) キーの既存エントリは挿入前に取り除く（Cursor Bugbot 指摘:
+        // 同一 (table, ctx) キーの既存エントリは挿入前に取り除く（
         // 常に push するだけだと同一キーが重複登録され、[`Self::lookup`] は先頭一致
         // しか参照しないため後続の重複が [`MAX_PREFILTER_CACHE_ENTRIES`] を無駄に
         // 消費し続ける）。キーは `(table, ctx)` の完全一致（型ドキュメント参照）。
@@ -1096,7 +1077,7 @@ struct DictCacheEntry {
     /// が使う）。`dictionary` と同じ寿命（同一世代の間だけキャッシュされ、世代が
     /// 変われば両方まとめて破棄・再構築される）で共有することで、
     /// `crate::tiering::classify` がリクエストごとに辞書全量を再正規化する経路を
-    /// 断つ（codex-review P1 指摘対応・PR #261。`tiering.rs::NormalizedDictionaryIndex`
+    /// 断つ（`tiering.rs::NormalizedDictionaryIndex`
     /// ドキュメント参照）。
     normalized_index: Arc<crate::tiering::NormalizedDictionaryIndex>,
     built_generation: u64,
@@ -1190,16 +1171,11 @@ impl DictionaryCache {
     /// 新規構築した辞書を挿入する。単体で総量上限を超える場合はキャッシュしないが
     /// 呼び出し元へは返す（[`PrefilterCache::insert`] と同じ方針）。挿入対象自身が
     /// 既に古い（並行書き込みで世代が進んだ）場合・世代を確認できない場合は
-    /// `None` を返し、呼び出し元へは一切渡さない（PR #249 codex-review P1
-    /// 指摘対応: 従来はこの場合もキャッシュへの反映だけを諦め、構築済みの
-    /// `Arc` はそのまま呼び出し元へ返していた。`dictionary_snapshot` 側は
-    /// 行走査完了後に一度 `observed_generation` を確認しているが、その確認と
-    /// 本関数の書き込みロック取得の間に別の書き込みがコミットされる競合が
-    /// あり、その場合でも「正常に構築できたスナップショット」として書き込み
-    /// 未反映の辞書を返してしまっていた。世代確認・キャッシュ反映可否の決定を
-    /// この関数内の単一のロック区間へ統合し、呼び出し元
-    /// `EngineCore::dictionary_snapshot` は `None` を「再試行のシグナル」として
-    /// 扱う）。
+    /// `None` を返し、呼び出し元へは一切渡さない（`dictionary_snapshot` 側は行走査完了後に
+    /// 一度 `observed_generation` を確認しているが、その確認と本関数の書き込みロック
+    /// 取得の間に別の書き込みがコミットされる競合があるため、世代確認・キャッシュ反映
+    /// 可否の決定をこの関数内の単一のロック区間へ統合している。呼び出し元
+    /// `EngineCore::dictionary_snapshot` は `None` を「再試行のシグナル」として扱う）。
     fn insert(
         &self,
         storage: &Storage,
@@ -1213,9 +1189,8 @@ impl DictionaryCache {
         Arc<crate::tiering::NormalizedDictionaryIndex>,
     )> {
         // 正規化索引（`tiering::classify` が使う小文字化済みパス・シンボル名）は
-        // ここ・辞書スナップショット構築の 1 回だけ構築する（codex-review P1
-        // 指摘対応・PR #261。[`DictCacheEntry::normalized_index`] ドキュメント
-        // 参照）。以後は `dictionary` と同じ `Arc` 共有・同じ失効規約で使い回す。
+        // ここ・辞書スナップショット構築の 1 回だけ構築する（[`DictCacheEntry::normalized_index`]
+        // ドキュメント参照）。以後は `dictionary` と同じ `Arc` 共有・同じ失効規約で使い回す。
         let normalized_index = Arc::new(crate::tiering::NormalizedDictionaryIndex::build(
             &dictionary,
         ));
@@ -1319,7 +1294,7 @@ fn map_rls_error(e: RlsError) -> CoreError {
 /// `#[non_exhaustive]` は付与しない: 本 enum は既に公開済みであり、後付けで
 /// `#[non_exhaustive]` を付けると下流の網羅的 `match` がコンパイル不能になる
 /// （それ自体が破壊的変更のため、`#[non_exhaustive]` 化で互換性を装うのではなく
-/// 付けないままにする。codex-review PR #252 P1 指摘）。`QueryPlannerUnavailable`・
+/// 付けないままにする）。`QueryPlannerUnavailable`・
 /// `QueryPlanning`（TASK-110・PLAN-1）・`EmbedderUnavailable`・`QueryEmbedding`
 /// （TASK-114・PLAN-10）を含む variant の追加は、`non_exhaustive` 化の有無に
 /// 関わらず既存の網羅的 `match` を壊す破壊的変更であることに変わりはない
@@ -1339,7 +1314,7 @@ pub enum CoreError {
     /// （区別しない。fail-closed）。
     NotFound,
     /// `SearchProvider` が返却した `Vec<`[`CandidateHit`]`>` が Top-k の契約
-    /// （以下のいずれか）を満たさなかった（codex P0/P1・Issue #137 対応。fail-closed）:
+    /// （以下のいずれか）を満たさなかった（fail-closed）:
     /// (1) 件数が要求 `k` を超える、(2) コア側で計算した可視行 id 集合に含まれない
     /// `id` を含む（他テナントの id 捏造・実装バグを含む）、(3) `id` が重複する、
     /// (4) スコアが非有限（NaN・Inf）、(5) スコア降順・同点は `id` 昇順という順序
@@ -1412,9 +1387,9 @@ impl std::error::Error for CoreError {}
 /// `open_with_engine` は本 Issue で新設する API のため、既に公開済みの
 /// [`CoreError`]（`#[non_exhaustive]` を付けない既存方針。新規 variant 追加は
 /// 既存利用者の網羅的 `match` を壊す破壊的変更になる）へ variant を追加せず、
-/// 独立の型として新設した（codex-review P1 指摘・Issue #407 追記。AGENTS.md
-/// 「公開 API・エラー契約の互換性（P1）」が要求する spec 側の対応する定義変更が
-/// 無いまま `CoreError` を破壊的変更するのを避けるため）。`CoreError` への
+/// 独立の型として新設した（AGENTS.md「公開 API・エラー契約の互換性（P1）」が要求する
+/// spec 側の対応する定義変更が無いまま `CoreError` を破壊的変更するのを避けるため）。
+/// `CoreError` への
 /// 暗黙 `From` 変換は用意しない（`?` 経由で意図せず `CoreError` 側へ新しい
 /// エラー経路が生まれるのを防ぐ）。
 #[derive(Debug)]
@@ -1425,8 +1400,7 @@ pub enum OpenWithEngineError {
     /// [`crate::search_engine::SearchEngineError`]）。`SearchEngineKind::Hnsw` は
     /// [`crate::hnsw::ValidatedHnswParams`] を保持し検証済みであることが型で
     /// 保証されているため（`search_engine.rs` モジュールドキュメント「不正な
-    /// `HnswParams` を型で到達不能にする」節。codex-review P1 指摘・Issue #407・
-    /// PR #433 追記）、[`EngineCore::open_with_engine`] 自体はこの variant を
+    /// `HnswParams` を型で到達不能にする」節）、[`EngineCore::open_with_engine`] 自体はこの variant を
     /// 返さない。未検証の `HnswParams` を検証する入口は
     /// [`crate::search_engine::hnsw_kind`] であり、そちらで先に拒否される。
     SearchEngine(crate::search_engine::SearchEngineError),
@@ -1518,7 +1492,7 @@ pub trait VectorCore: Send + Sync {
     /// 行は結果に含めない（CORE-2）。
     ///
     /// 返却される [`SearchHit`] は `(tenant_id, id)` で行を一意に指す（対象ビヘイビア:
-    /// TABLE-12・RLS-9。codex-review P1 指摘・PR #194 対応）。行 `id` の一意性スコープは
+    /// TABLE-12・RLS-9）。行 `id` の一意性スコープは
     /// テナント内に閉じているため**同一 `id` の hit が複数返り得る**（自テナントの行と、
     /// 他テナントの `Public` 行が同じ `id` を持つ場合。いずれも `ctx` から可視な行であり、
     /// テナント境界の侵害ではない）が、`tenant_id` が付随するため呼び出し元は常に
@@ -1541,8 +1515,8 @@ pub trait VectorCore: Send + Sync {
     /// `(tenant_id, id)` で行を 1 件取得する（対象ビヘイビア: TABLE-12・RLS-9）。
     ///
     /// 行 `id` の一意性スコープはテナント内に閉じているため、行を指すには所有テナントが
-    /// 必要（[`crate::kernel::SearchHit::tenant_id`] をそのまま渡せる契約。
-    /// codex-review P1 指摘・PR #194）。取得できるのは `ctx` から**可視な**行のみで、
+    /// 必要（[`crate::kernel::SearchHit::tenant_id`] をそのまま渡せる契約）。
+    /// 取得できるのは `ctx` から**可視な**行のみで、
     /// 不存在と不可視は区別せず [`CoreError::NotFound`] に統一する（他テナント行の
     /// 存在探査に使えないようにする fail-closed な扱い。security.md P0）。
     fn get_row(
@@ -1681,8 +1655,8 @@ pub struct EngineCore {
     /// [`Self::with_default_statement_timeout`] のみ（起動時 CLI から 1 回だけ注入する）。
     default_statement_timeout: std::time::Duration,
     /// 述語形 UPDATE/DELETE の 1 文あたり影響行数上限・複数行 `VALUES` の
-    /// 1 文あたり行数上限（Issue #997。オーナー判断 2026-09-27: プロセス全体を
-    /// 起動時 CLI フラグで設定可能にする。セッション・テナント単位は対象外）。
+    /// 1 文あたり行数上限（Issue #997。プロセス全体を起動時 CLI フラグで設定可能に
+    /// する。セッション・テナント単位は対象外）。
     /// 差し替えは [`Self::with_dml_limits`] のみ。`crate::sql::parser::DmlLimits`
     /// モジュールドキュメント参照。
     dml_limits: crate::sql::parser::DmlLimits,
@@ -1824,9 +1798,8 @@ pub struct EngineCore {
     /// `sql::hnsw_cache::HnswIndexCache` のドキュメント参照）。
     hnsw_state: Option<HnswEngineState>,
     /// `catalog::hnsw_targeted_in_txn` のカタログ全件走査結果を索引カタログ専用
-    /// 世代単位で再利用するキャッシュ（codex-review P2 対応・Issue #1065
-    /// PR #1124。Issue #1154 でキーをストレージ全体世代から専用世代へ切り替え、
-    /// 索引宣言と無関係な行 DML では無効化されないようにした）。`hnsw_state`
+    /// 世代単位で再利用するキャッシュ（Issue #1065・#1154。索引宣言と無関係な行 DML では
+    /// 無効化されない）。`hnsw_state`
     /// の有無に関わらず常時構築する（`hnsw_targeted_in_txn`
     /// 自身が `hnsw_available == false` を最初に見て素通しするため、未使用でも
     /// 空のキャッシュを持つだけで副作用はない）。[`Self::explain_engine_for`]・
@@ -1841,8 +1814,7 @@ pub struct EngineCore {
     /// [`Self::read_explain_index_names_in_txn`]（`catalog::explain_index_names_
     /// in_txn` の唯一の呼び出し経路。[`Self::explain_engine_for`]・
     /// [`Self::aggregate_explain_from_bound`] の両方が経由する）が実際にカタログ
-    /// 全件走査を行った累計回数（Issue #1066 codex-review P2 指摘対応・
-    /// PR #1155 4 巡目）。索引名を最終的に表示しない呼び出し（述語なし・
+    /// 全件走査を行った累計回数（Issue #1066）。索引名を最終的に表示しない呼び出し（述語なし・
     /// `HnswScope::All`・`scalar_plan` が `PlainScan` 等）で走査が省略されて
     /// いることをテストから観測できるようにするための observability 専用
     /// カウンタで、検索結果・`EXPLAIN` 出力には影響しない。
@@ -1899,43 +1871,36 @@ struct HnswEngineState {
 /// [`EngineCore::dictionary_snapshot`] が要求する `path`/`body` 列
 /// （列名の存在・`ColumnType::Text`・non-nullable の 3 条件、TASK-109・PLAN-5）を
 /// `schema` が満たすか検証し、満たす場合はそれぞれの列インデックスを返す。
-///
-/// `USING PLAN('<query>')`（TASK-77・SQL-5）の LLM 呼び出し（`EngineCore::
-/// plan_using_plan_expansion` 内の `plan_query`）は内部で `dictionary_snapshot` を
-/// 呼ぶため、この判定条件を満たさないスキーマは最終的に `dictionary_snapshot` の
-/// 失敗として現れる。呼び出し元ごとに要求するエラー型が異なる
+/// `USING PLAN('<query>')`（TASK-77・SQL-5）の LLM 呼び出しは内部で
+/// `dictionary_snapshot` を呼ぶため、呼び出し元ごとに要求するエラー型が異なる
 /// （`dictionary_snapshot` は `CoreError`、`USING PLAN` の事前検証は
-/// `SqlSurfaceError::invalid_input`〔`22000`〕）ため、本関数は判定条件のみを
-/// 共有し、固定メッセージの `String` を返す（各呼び出し元が自分の契約へ変換する。
-/// codex-review P1 指摘対応、PR #266）。
+/// `SqlSurfaceError::invalid_input`〔`22000`〕）。本関数は判定条件のみを共有し、
+/// 固定メッセージの `String` を返す（各呼び出し元が自分の契約へ変換する）。
+///
 /// [`EngineCore::execute_bound_predicate_update_in_session`]・[`EngineCore::
-/// execute_bound_predicate_delete_in_session`]（TASK-186・NOSQL-12、
-/// Issue #1062・#1356）が `bind` closure の戻り値へ課す多層防御。NoSQL 表層の
-/// `filter` から構築される `WherePredicate` は
-/// `wire-server::http::query::filter::bind_filter_where_predicates` が SQL の述語形
-/// DML（SQL-19）と同じ語彙（等価・前方一致・範囲比較・`IN`・`BETWEEN`・`IS NULL`・
-/// 数値列の式比較・それらの `NOT`・`OR`）だけを生成する契約だが、`bind` closure 自体は
-/// engine の外（wire-server）にあるため、契約が壊れた場合に備えてここでも
-/// fail-closed に拒否する。
+/// execute_bound_predicate_delete_in_session`]（TASK-186・NOSQL-12、Issue #1062・#1356）が
+/// `bind` closure の戻り値へ課す多層防御。NoSQL 表層の `filter` から構築される
+/// `WherePredicate` は `wire-server::http::query::filter::bind_filter_where_predicates` が
+/// SQL の述語形 DML（SQL-19）と同じ語彙だけを生成する契約だが、`bind` closure 自体は
+/// engine の外（wire-server）にあるため、契約が壊れた場合に備えてここでも fail-closed に
+/// 拒否する。
 ///
 /// - 空列（`WHERE` 句省略に相当）は全行対象の DML になりうるため `42601` で拒否する
-///   （SQL 表層は SQL-36・Issue #1743 で省略を受理するが、NoSQL 表層は SQL-36 (5) により空列を拒否し続ける。意図的な非対称。
-///   束縛段は空列（省略）を通すため、
-///   NoSQL 経路はこの関数が唯一の防御になる）。
+///   （SQL 表層は SQL-36・Issue #1743 で省略を受理するが、NoSQL 表層は SQL-36 (5) により
+///   空列を拒否し続ける意図的な非対称。束縛段は空列を通すため、NoSQL 経路はこの関数が
+///   唯一の防御になる）。
 /// - 葉として `Equality`／`BoolEquality`／`Prefix`／`Between`／`IsNull`／`Compare`／
-///   `InList` を許可し、`Not` はそれらを**直接**包む場合に限り許可する（再帰しない。
-///   SQL の `NOT <葉>` と同じ構文形）。
+///   `InList` を許可し、`Not` はそれらを**直接**包む場合に限り許可する（再帰しない）。
 /// - `Expression` は「列識別子 × 数値リテラルの比較（`= < <= > >=`）」の形に**限り**
-///   許可する（数値 4 型の列向け式レーン。`Expr::Call`＝UDF 呼び出しは持ち込めない
-///   ので既定の UDF レジストリで足りる）。`Not(Expression)` は構文段が演算子反転で
-///   押し下げるため生成されず拒否する。
+///   許可する（`Expr::Call`＝UDF 呼び出しは持ち込めない）。`Not(Expression)` は構文段が
+///   演算子反転で押し下げるため生成されず拒否する。
 /// - `Or` は分岐 2 個以上・各分岐が空でないものに限り許可し、分岐の中身を再帰検査する
 ///   （空の分岐は恒真になり fail-open なので拒否。再帰は [`MAX_PREDICATE_DML_DEPTH`]
 ///   で打ち切る）。`Not(Or)` は構文段が押し下げるため拒否する。
-/// - それ以外（`PredicateCall`〔RLS 述語 `visible()`。`Or` の内側を含む〕・
-///   `BoolColumn`・`Not(Not)`・許可形以外を包む `Not`・`InSubquery`／`Exists`／
-///   `ScalarSubqueryCompare`／`QuantifiedSubqueryCompare`〔NoSQL にサブクエリ構文が無い〕）はすべて `42601` で
-///   拒否する。網羅的 `match` にし、将来 variant 追加時に無言で穴が開かないようにする。
+/// - それ以外（`PredicateCall`・`BoolColumn`・`Not(Not)`・許可形以外を包む `Not`・
+///   `InSubquery`／`Exists`／`ScalarSubqueryCompare`／`QuantifiedSubqueryCompare`）は
+///   すべて `42601` で拒否する。網羅的 `match` にし、将来 variant 追加時に無言で穴が
+///   開かないようにする。
 fn reject_unsupported_predicate_dml_forms(
     predicates: &[crate::sql::allowlist::WherePredicate],
 ) -> Result<(), crate::sql::allowlist::SqlSurfaceError> {
@@ -2063,27 +2028,17 @@ fn dictionary_required_columns(
 
 /// [`Self::execute_insert_sql`]・[`Self::execute_insert_sql_batch`] が
 /// `sql::allowlist::validate_insert` へ渡す [`crate::sql::allowlist::TableLookup`]
-/// 実装（Issue #485・単文 INSERT 経路の上位段改善）。
+/// 実装（Issue #485）。
 ///
-/// 従来は 1 文の INSERT につき `validate_insert` 内の `Storage::table_exists`
-/// （`get_table_schema` 呼び出し・read txn #1）と、束縛のために呼ぶ
-/// `Storage::get_table_schema`（read txn #2）の 2 回、スキーマを別々の
-/// read txn・別々のデコードで取得していた（write txn 内で行う
-/// `require_table_schema_write` の TOCTOU 再読込とは別に、読み取り専用の
-/// 事前検証段だけで 2 回）。本構造体は `table_exists` が最初に取得した
-/// スキーマを [`std::cell::RefCell`] へ保持し、直後の束縛が
-/// [`Self::take_schema`] で再取得できるようにすることで、read txn・
-/// decode を 1 回に減らす（`docs/design/ingest-stage-profile.md`
-/// 「Issue #485 追記」参照）。
-///
-/// スキーマを保持する契約は「`table_exists` に最後に渡されたテーブル名と
-/// 一致する場合のみ」に限定する（`take_schema` 側でも名前を突き合わせる。
-/// `validate_insert` は 1 文につき `table_exists` を 1 回しか呼ばないため
-/// 通常は不一致が起きないが、将来の呼び出し順変更に対する fail-closed な
-/// 防御であり、不一致時は呼び出し元が既存の `get_table_schema` 経路へ
-/// フォールバックする）。カタログ照会自体が失敗した場合のエラー写像は
-/// `catalog::table_lookup_error`（`impl TableLookup for Storage` と共有）
-/// を使い、`table_exists` 単体と文言・`wire_code` を一致させる。
+/// `table_exists` が最初に取得したスキーマを [`std::cell::RefCell`] へ保持し、直後の
+/// 束縛が [`Self::take_schema`] で再取得できるようにすることで、read txn・decode を
+/// 1 回に減らす（`docs/design/ingest-stage-profile.md`「Issue #485 追記」参照）。
+/// 保持する契約は「`table_exists` に最後に渡されたテーブル名と一致する場合のみ」
+/// （`take_schema` 側でも名前を突き合わせる。呼び出し順変更に対する fail-closed な
+/// 防御で、不一致時は呼び出し元が既存の `get_table_schema` 経路へフォールバックする）。
+/// カタログ照会自体が失敗した場合のエラー写像は `catalog::table_lookup_error`
+/// （`impl TableLookup for Storage` と共有）を使い、`table_exists` 単体と文言・
+/// `wire_code` を一致させる。
 /// [`EngineCore::begin_copy`]（Issue #939・WIRE-17）の戻り値。`FROM STDIN` 形は
 /// ストリーミング取り込みセッション（[`crate::sql::copy::CopyInSession`]）を、
 /// `TO STDOUT` 形は即座に実行済みの結果集合（広域取得と同じ実行本体。
@@ -2321,39 +2276,21 @@ pub enum ParsedSql {
     /// operation_id の分類が書き込みとして扱われることを網羅 `match` に強制させる。
     /// 本体は `core/explain_analyze_exec.rs`。`#[non_exhaustive]` な本 enum への追加のため非破壊。
     ExplainAnalyzeDml(Box<crate::sql::explain_analyze::ExplainAnalyzeDml>),
-    /// `ALTER TABLE <table> ADD COLUMN <column> <type>`（SQL-23・TASK-202、
-    /// Issue #900）・`ALTER TABLE <table> ADD [CONSTRAINT <name>] UNIQUE
-    /// (<col>[, ...])`／`DROP CONSTRAINT <name>`（TABLE-16・TASK-204、
-    /// Issue #1067）・`ALTER TABLE <table> ADD [CONSTRAINT <name>] CHECK (<述語>)`
-    /// （TABLE-16・TASK-204、Issue #1068）の 4 形状の和。DDL 実行権限ゲート
-    /// （`sql::ddl::require_ddl_permission`）の判定は
-    /// [`DropTable`](Self::DropTable)／[`CreateTable`](Self::CreateTable) と
-    /// 同じく `EngineCore::execute_parsed_in_session` が担い、
-    /// `validate_alter_table_tokens` 自体はカタログ照会（テーブル・列・ENUM 型の
-    /// 存在確認）を一切行わない（[`crate::sql::allowlist::ValidatedAlterTable`]
-    /// ドキュメント参照）。
+    /// `ALTER TABLE <table> ADD COLUMN <column> <type>`（SQL-23・TASK-202、Issue #900）・
+    /// `ADD [CONSTRAINT <name>] UNIQUE (<col>[, ...])`／`DROP CONSTRAINT <name>`
+    /// （TABLE-16・TASK-204、Issue #1067）・`ADD [CONSTRAINT <name>] CHECK (<述語>)`
+    /// （Issue #1068）・`DROP COLUMN`／`ALTER COLUMN ... TYPE`（Issue #1167）・
+    /// `ALTER COLUMN ... DROP NOT NULL`（Issue #1632）・複数アクション（Issue #1633）の和
+    /// （[`crate::sql::allowlist::ValidatedAlterTable`]）。DDL 実行権限ゲート
+    /// （`sql::ddl::require_ddl_permission`）の判定は [`DropTable`](Self::DropTable)／
+    /// [`CreateTable`](Self::CreateTable) と同じく `EngineCore::execute_parsed_in_session`
+    /// が担い、`validate_alter_table_tokens` 自体はカタログ照会（テーブル・列・ENUM 型の
+    /// 存在確認）を一切行わない。権限ゲート・Describe・明示トランザクション内 DDL の拒否は
+    /// `AlterTable` 単位で判定するため、新しい形状も既存形状と同じ扱いになる。
     ///
-    /// **BREAKING CHANGE**（Issue #900・#1067）: 本 variant の追加、および中身の
-    /// `ValidatedAlterTableAddColumn` から `ValidatedAlterTable`（4 形状の和）への
-    /// 変更により `ParsedSql` を網羅的にマッチする既存コード
-    /// （`crate::core::EngineCore`）はすべて更新済み。クレート外で `ParsedSql` を
-    /// 網羅的にマッチするコードがあれば追随が必要。
-    ///
-    /// **BREAKING CHANGE**（Issue #1068）: `ValidatedAlterTable::AddCheck` variant
-    /// の追加により、`ValidatedAlterTable` を網羅的にマッチするクレート外の
-    /// コードは追随が必要。
-    ///
-    /// **BREAKING CHANGE**（Issue #1167）: `ValidatedAlterTable::DropColumn`・
-    /// `AlterColumnType` variant（`DROP COLUMN`／`ALTER COLUMN ... TYPE`）を追加した。
-    /// 権限ゲート・Describe・明示トランザクション内 DDL の拒否は本 variant 単位で
-    /// 判定するため、新形状も既存形状と同じ扱いになる。
-    ///
-    /// **BREAKING CHANGE**（Issue #1632）: `ValidatedAlterTable::AlterColumnDropNotNull`
-    /// variant（`ALTER COLUMN ... DROP NOT NULL`）を追加した。
-    ///
-    /// **BREAKING CHANGE**（Issue #1633）: `ValidatedAlterTable::Multiple`（複数アクション）
-    /// variant と `ValidatedAlterTableAddColumn::if_not_exists` を追加した。権限ゲート・
-    /// 明示トランザクション内 DDL の拒否は `AlterTable` 単位で判定するため新形状も同じ扱い。
+    /// **BREAKING CHANGE**: `ParsedSql`・`ValidatedAlterTable` を網羅的にマッチする
+    /// クレート外のコードは、variant の追加（`ValidatedAlterTable::AddCheck`・`DropColumn`・
+    /// `AlterColumnType`・`AlterColumnDropNotNull`・`Multiple`）への追随が必要。
     AlterTable(crate::sql::allowlist::ValidatedAlterTable),
     /// `CREATE VIEW <name> AS <body>`（TABLE-18・SQL-23・TASK-205、
     /// Issue #909）。DDL 実行権限ゲート（`sql::ddl::require_ddl_permission`）の
@@ -2988,8 +2925,8 @@ fn table_schema_in(
         }
         // `CatalogError::Invalid`（識別子形式不正）は `catalog::table_lookup_error`
         // （`impl TableLookup for Storage` と共有する単一の写像本体）へ委譲し、
-        // SQL 表層と同じ `42601`（unsupported syntax）へ分類する（Issue #728 PR #788
-        // レビュー指摘）。`Invalid` 以外（内部破損系）は `Internal` に丸め込まれる。
+        // SQL 表層と同じ `42601`（unsupported syntax）へ分類する（Issue #728）。
+        // `Invalid` 以外（内部破損系）は `Internal` に丸め込まれる。
         other => crate::catalog::table_lookup_error(other),
     })
 }
@@ -3287,9 +3224,8 @@ pub struct PreparedSql {
     /// [`crate::sql::allowlist::OrderByForm::Distance`]）が、元の SQL テキストの
     /// `$n`（[`crate::sql::params::order_by_distance_literal_is_param`]）に由来する
     /// ダミー値かどうか。`true` の場合に限り `describe_prepared_in_session` は
-    /// このリテラルの実パースを省略してよい（PR #1012 レビュー指摘対応:
-    /// `$n` を含まない文では `false` のままとなり、`dummy_parsed` に残る実
-    /// リテラルは通常の Describe と同じく必ず検証される）。
+    /// このリテラルの実パースを省略してよい（`$n` を含まない文では `false` のままとなり、
+    /// `dummy_parsed` に残る実リテラルは通常の Describe と同じく必ず検証される）。
     ///
     /// 投影位置の距離列（SQL-33 (7)・Issue #2007）の `$n` は投影項目ごとに別々に持つ
     /// （ORDER BY 側・各投影項目のどれか 1 つが `$n` でも、他方の実リテラルの検証は省かない）。
@@ -3299,8 +3235,8 @@ pub struct PreparedSql {
     /// テキストの `$n`（[`crate::sql::params::where_equality_literal_is_param`]）
     /// に由来するダミー値かどうかを示す。`true` の位置に限り
     /// `describe_prepared_in_session` は ENUM 列の語彙照合を省略してよい
-    /// （PR #1012 Cursor Bugbot 指摘対応: `$n` を含まない等価述語では `false`
-    /// のままとなり、実リテラルは通常の Describe と同じく必ず検証される）。
+    /// （`$n` を含まない等価述語では `false` のままとなり、実リテラルは通常の
+    /// Describe と同じく必ず検証される）。
     where_equality_dummy_flags: Vec<bool>,
     /// 行値比較の成分の `$n`（パターン 12。Issue #3257）に使った、相手列の型の Describe 用ダミー
     /// （トークン添字 → ダミー）。`BEGIN` 時点のスナップショットでの再 parse
@@ -3597,7 +3533,7 @@ fn scalar_filter_column_names_with_numeric<'a>(
 /// に委ねる）を返す（Issue #1066）。被覆されない列が 1 つでもあれば空 `Vec`。
 ///
 /// **契約は「静的な宣言上の候補」であり「実行時に実際に使われた索引」の
-/// 保証ではない**（2 巡目 codex-review P1 指摘対応・Issue #1066 PR #1155）。
+/// 保証ではない**（Issue #1066）。
 /// 実行側 `sql::scalar_index::ScalarIndex::resolve_candidates` は候補
 /// スロット比率が閾値を超える場合（`CandidateResolution::FallbackSelectivity`）
 /// や候補取得不能な場合（`FallbackNoIndex`）に索引経由を諦め全走査へ縮退
@@ -3624,31 +3560,22 @@ fn scalar_index_names_for_columns(
     if !all_covered {
         return Vec::new();
     }
-    // codex-review P1 指摘対応（Issue #1066 PR #1155）: 実行側
-    // `catalog::declared_index_targets_in_txn` は宣言名を捨て、対象テーブルの
-    // 全スカラー宣言の列を和集合した単一の `ScalarIndex` を構築する（宣言別に
-    // 個別の実行経路は存在しない）。そのため「述語列と 1 列でも交差する宣言を
-    // 全て返す」だけでは、同じ列を複数宣言が重複して覆う場合に実行側で個別に
-    // 使われない宣言まで「使用索引名」として表示してしまう。ここでは表示を
-    // 「述語列を被覆する宣言集合」へ縮退させ、貪欲法（残り未被覆列を最も多く
-    // 覆う宣言から、同数なら名前の昇順で）で選ぶ。
+    // 実行側 `catalog::declared_index_targets_in_txn` は宣言名を捨て、対象テーブルの
+    // 全スカラー宣言の列を和集合した単一の `ScalarIndex` を構築する（宣言別に個別の
+    // 実行経路は存在しない）。そのため「述語列と 1 列でも交差する宣言を全て返す」だと、
+    // 同じ列を複数宣言が重複して覆う場合に実行側で個別に使われない宣言まで「使用索引名」
+    // として表示してしまう。ここでは表示を「述語列を被覆する宣言集合」へ縮退させ、
+    // 貪欲法（残り未被覆列を最も多く覆う宣言から、同数なら名前の昇順で）で選ぶ。
     //
-    // 2 巡目 codex-review P1 指摘対応（Issue #1066 PR #1155）: 貪欲法は
-    // 「被覆に必要な宣言数が最小」であることを保証しない（反例: 列
-    // a..h、宣言 idx_a=(a,b,c,d)・idx_b=(a,b,e,f)・idx_c=(c,d,g,h) に対し
-    // 述語列が a..h 全列のとき、貪欲法は最初に idx_a（4 列被覆）を選び
-    // idx_a+idx_b+idx_c の 3 件を表示するが、idx_b+idx_c の 2 件でも
-    // a..h 全列を被覆できる）。真の最小被覆集合の算出は NP-hard な
-    // 厳密集合被覆問題であり、EXPLAIN はクエリ形状から決まる `WHERE` 述語列
-    // （攻撃者が調整可能な入力）を被覆元に使うため、厳密解を指数時間で
-    // 求める実装は非信頼入力に対する計算量 DoS 経路になり得る
-    // （`coding-rust.md`「untrusted 入力の扱い」）。そのためここでは貪欲法を
-    // 意図的に維持し、契約を「述語列を被覆するために必要な最小の宣言集合」
-    // ではなく「述語列を被覆する宣言集合（貪欲法による選択。グローバルな
-    // 最小性は保証しない）」と定義し直す（`docs/design/
-    // explain-search-engine-exposure.md`「Issue #1066」節に追記）。
-    // 列被覆が重複しない既存ケース（単一列・列ごとに別宣言）では従来と同じ
-    // 結果になる。
+    // 貪欲法は「被覆に必要な宣言数が最小」であることを保証しない（反例: 列 a..h、
+    // 宣言 idx_a=(a,b,c,d)・idx_b=(a,b,e,f)・idx_c=(c,d,g,h) に対し述語列が a..h 全列のとき、
+    // 貪欲法は idx_a+idx_b+idx_c の 3 件を表示するが idx_b+idx_c の 2 件でも被覆できる）。
+    // 真の最小被覆は NP-hard な厳密集合被覆問題で、EXPLAIN は攻撃者が調整可能な `WHERE`
+    // 述語列を被覆元に使うため、厳密解を指数時間で求めると非信頼入力に対する計算量 DoS
+    // 経路になり得る（`coding-rust.md`「untrusted 入力の扱い」）。そのため貪欲法を意図的に
+    // 維持し、契約を「述語列を被覆する宣言集合（貪欲法による選択。グローバルな最小性は
+    // 保証しない）」とする（`docs/design/explain-search-engine-exposure.md`「Issue #1066」節）。
+    // 列被覆が重複しない既存ケース（単一列・列ごとに別宣言）では結果は変わらない。
     let mut remaining: Vec<&str> = column_names.to_vec();
     remaining.sort_unstable();
     remaining.dedup();
@@ -3730,9 +3657,7 @@ impl EngineCore {
         // 委譲しない: `search_engine::default_engine()` は infallible（`build` と
         // 同じく `SearchEngineKind` が保証する検証済み値しか受け取らない。
         // `search_engine.rs` モジュールドキュメント参照）なので、`CoreError` 側の
-        // 型を一切変えずに済む（codex-review P1 指摘・Issue #407 追記。
-        // `OpenWithEngineError` 新設の経緯は `docs/design/hnsw-search-engine-wiring.md`
-        // 参照）。
+        // 型を一切変えずに済む（`docs/design/hnsw-search-engine-wiring.md` 参照）。
         let provider = search_engine::default_engine();
         let storage = Storage::open(path)?;
         Ok(Self::assemble(
@@ -3825,8 +3750,7 @@ impl EngineCore {
     /// であり、本関数のためだけに新規 variant を追加すると既存利用者の網羅的
     /// `match` を壊す破壊的変更になる。本関数自体は Issue #407 で新設する API
     /// のため、独立の戻り値型を選ぶこと自体は破壊的変更に当たらない。
-    /// codex-review P1 指摘・Issue #407 追記。経緯は
-    /// `docs/design/hnsw-search-engine-wiring.md` 参照）。
+    /// 詳細は `docs/design/hnsw-search-engine-wiring.md` 参照）。
     pub fn open_with_engine(
         path: impl AsRef<Path>,
         kind: crate::search_engine::SearchEngineKind,
@@ -3842,8 +3766,7 @@ impl EngineCore {
     /// 新設しない）。
     ///
     /// 一方向の所有権移動のみを許し、`EngineCore` から生の `Storage` を取り出す経路は
-    /// 公開しない（旧 `Self::storage` アクセサ・`test-support` feature を廃止した。
-    /// codex P0-2・Issue #137 対応）。構築後は [`VectorCore::get_row`]・
+    /// 公開しない。構築後は [`VectorCore::get_row`]・
     /// [`VectorCore::search`] が経由する [`crate::policy::PolicyContext::is_visible`] の
     /// 単一照合パスだけが `Storage` への到達経路になる（security.md P0「テナント分離の
     /// 検査を外す/緩める/バイパス経路を作らない」）。
@@ -3871,9 +3794,7 @@ impl EngineCore {
     /// [`Self::with_provider`]／[`Self::open_with_engine`]／[`Self::from_storage`]／
     /// [`Self::from_storage_with_engine`] が共有する構築処理。フィールド初期値は
     /// 4 経路すべてで同一であり（`storage`・`provider`・`search_engine_kind` 以外は
-    /// すべて既定値）、重複する struct literal を 1 箇所へ集約する
-    /// （Issue #407。以前は `with_provider`／`from_storage` の 2 箇所に同一の
-    /// struct literal があった）。
+    /// すべて既定値）、重複する struct literal を 1 箇所へ集約する。
     fn assemble(
         storage: Storage,
         provider: Box<dyn SearchProvider>,
@@ -4059,8 +3980,8 @@ impl EngineCore {
             .unwrap_or_default()
     }
 
-    /// `catalog::IndexCatalogGateCache` の現在の統計を返す（codex-review Low
-    /// 指摘対応・Issue #1065。テスト・運用観測用）。HNSW 適格性ゲート
+    /// `catalog::IndexCatalogGateCache` の現在の統計を返す（Issue #1065。テスト・運用
+    /// 観測用）。HNSW 適格性ゲート
     /// （`catalog::hnsw_targeted_in_txn`）がカタログ読み取り失敗で brute-force へ
     /// fail-closed 縮退した回数（`gate_read_failures`）と、キャッシュがミスし
     /// 索引カタログを実走査した回数（`catalog_scans`。Issue #1154）のみを持ち、
@@ -4071,8 +3992,8 @@ impl EngineCore {
         self.index_catalog_gate_cache.stats()
     }
 
-    /// [`Self::explain_index_name_scans`] の現在の統計を返す（Issue #1066
-    /// codex-review P2 指摘対応・PR #1155 4 巡目。テスト・運用観測用）。索引名を
+    /// [`Self::explain_index_name_scans`] の現在の統計を返す（Issue #1066。
+    /// テスト・運用観測用）。索引名を
     /// 最終的に表示しない `EXPLAIN` 呼び出しでカタログ全件走査
     /// （`catalog::explain_index_names_in_txn`）が省略されていることを
     /// `tests/explain_index_names.rs` から固定するために使う。テナント ID・
@@ -4285,8 +4206,8 @@ impl EngineCore {
     /// 述語形 UPDATE/DELETE の 1 文あたり影響行数上限・複数行 `VALUES` の
     /// 1 文あたり行数上限（[`crate::sql::parser::DmlLimits`]）を差し替えた
     /// ビルダーを返す（[`Self::with_batch_limits`] と同じ流儀。未呼び出しなら
-    /// `DmlLimits::default()`＝既定値 1,000・現行挙動を維持）。Issue #997・
-    /// オーナー判断 2026-09-27: `wire-server` の起動時 CLI フラグ（プロセス全体・
+    /// `DmlLimits::default()`＝既定値 1,000・現行挙動を維持）。Issue #997。
+    /// `wire-server` の起動時 CLI フラグ（プロセス全体・
     /// 1 回限り）から本メソッドを経由して設定する契約で、セッション・テナント
     /// 単位で差し替える経路は設けない。
     pub fn with_dml_limits(mut self, limits: crate::sql::parser::DmlLimits) -> Self {
@@ -4993,8 +4914,8 @@ impl EngineCore {
     /// HNSW opt-in 時に HNSW 経路を使うテーブルの範囲
     /// （[`crate::search_engine::HnswScope`]）を差し替えたビルダーを返す
     /// （[`Self::with_dml_limits`] と同じ流儀。未呼び出しなら `HnswScope::All`
-    /// ＝全テーブル HNSW・宣言導入前の挙動を維持）。Issue #1065・オーナー判断
-    /// 2026-09-28: `wire-server` の起動時 CLI フラグ `--hnsw-scope`（プロセス
+    /// ＝全テーブル HNSW・宣言導入前の挙動を維持）。Issue #1065。`wire-server` の
+    /// 起動時 CLI フラグ `--hnsw-scope`（プロセス
     /// 全体・1 回限り）から本メソッドを経由して設定する契約。SQL 表層・Rust API・
     /// `EXPLAIN` の全経路が同じ値で `catalog::hnsw_targeted_in_txn` を呼ぶ。
     /// HNSW opt-in なし（`hnsw_state` が `None`）の構築では効果を持たない
@@ -5081,8 +5002,8 @@ impl EngineCore {
     /// （[`Self::with_precision_policy`] と同じ流儀。未呼び出しなら
     /// `DictionaryConfig::default()`）。
     ///
-    /// `dictionary_cache`（[`DictionaryCache`]）も同時に再初期化する（PR #249
-    /// codex-review P1 指摘対応）。`DictionaryCache` のキャッシュキーは
+    /// `dictionary_cache`（[`DictionaryCache`]）も同時に再初期化する。
+    /// `DictionaryCache` のキャッシュキーは
     /// `(table, ctx)` と `storage.current_generation()` のみで、設定値
     /// （`enable_file_tree`・`enable_term_index`・`top_terms` 等）を含まない。
     /// 設定だけを差し替えて既存キャッシュを温存すると、`dictionary_snapshot` を
@@ -5099,27 +5020,23 @@ impl EngineCore {
 
     /// `table` の辞書的情報源スナップショットを返す（TASK-109・PLAN-5。TASK-110 の
     /// LLM クエリプランニングが固定接頭辞コンテキストとして消費する入口）。
-    /// `VectorCore` trait へは昇格しない固有メソッド（`core-api-check` の対象外。
-    /// `Self::with_incremental_config` 等と同じ理由）。
+    /// `VectorCore` trait へは昇格しない固有メソッド（`core-api-check` の対象外）。
     ///
-    /// [`DictionaryCache`] を経由し、世代整合が取れていれば再構築せず再利用する
-    /// （[`DictionaryCache`] のドキュメント参照）。キャッシュミス時は
-    /// `tenant::visible_rows`（`ctx` の可視性判定込み。テナント境界は完全にこの
-    /// 経路が担う）でテーブル全行を取得し、スキーマから `path`/`body` 列を解決して
-    /// `crate::dictionary::DictionaryBuilder` へ供給する。`path`/`body` 列を持たない
-    /// テーブルは `CatalogError::Invalid` の固定英語メッセージで拒否する
+    /// [`DictionaryCache`] を経由し、世代整合が取れていれば再構築せず再利用する。
+    /// キャッシュミス時は `tenant::visible_rows`（`ctx` の可視性判定込み。テナント境界は
+    /// 完全にこの経路が担う）でテーブル全行を取得し、スキーマから `path`/`body` 列を
+    /// 解決して `crate::dictionary::DictionaryBuilder` へ供給する。`path`/`body` 列を
+    /// 持たないテーブルは `CatalogError::Invalid` の固定英語メッセージで拒否する
     /// （既存 `execute_file_insert` 系と同じ「存在情報を漏らさない」写像方針）。
     ///
     /// スキーマ・世代の取得（`schema_read_txn`）と行走査（`tenant::visible_rows`）は
     /// 別スナップショットになりうる（`visible_rows` はページング走査中に複数回
-    /// `read_txn` を開くため、単一 `read_txn` へ統合できない）。そのため行走査後に
-    /// `Storage::current_generation` を再確認し、スキーマ取得時点の世代
-    /// （`built_generation`）と食い違っていれば「新スキーマ前提の行を旧スキーマで
-    /// デコードして破損行として黙ってスキップし、不完全な辞書をあたかも正規の
-    /// ものとして返す」（PR #249 codex-review P1 指摘）事態を防ぐため、その回の
-    /// 結果を破棄して最新スナップショットで再試行する（[`MAX_SNAPSHOT_RETRIES`]
-    /// 回まで。以降も食い違い続ける場合は書き込みが止まらないとみなしエラーで
-    /// 拒否する。fail-closed。security.md「不安全な設計」対応）。
+    /// `read_txn` を開くため統合できない）。そのため行走査後に `Storage::current_generation`
+    /// を再確認し、スキーマ取得時点の世代（`built_generation`）と食い違っていれば、
+    /// 新スキーマ前提の行を旧スキーマでデコードして破損行として黙ってスキップし、
+    /// 不完全な辞書を正規のものとして返す事態を防ぐため、その回の結果を破棄して再試行する
+    /// （[`MAX_SNAPSHOT_RETRIES`] 回まで。以降も食い違い続けるなら書き込みが止まらない
+    /// とみなしエラーで拒否する。fail-closed。security.md「不安全な設計」対応）。
     pub fn dictionary_snapshot(
         &self,
         ctx: &PolicyContext,
@@ -5131,8 +5048,7 @@ impl EngineCore {
 
     /// [`Self::dictionary_snapshot`] と同じ辞書スナップショットに加え、
     /// [`crate::tiering::classify`] 用に 1 度だけ構築した正規化索引
-    /// （[`crate::tiering::NormalizedDictionaryIndex`]）も返す（codex-review P1
-    /// 指摘対応・PR #261）。呼び出し元は `Self::expand_query`（[`PlannerBinding::Tiered`]
+    /// （[`crate::tiering::NormalizedDictionaryIndex`]）も返す。呼び出し元は `Self::expand_query`（[`PlannerBinding::Tiered`]
     /// 構成時のティア判定）のみ。`dictionary`・`normalized_index` は
     /// [`DictionaryCache`] の同一エントリから `Arc::clone` するため、キャッシュ
     /// ヒット時は辞書の再走査・索引の再構築のいずれも発生しない
@@ -5159,15 +5075,11 @@ impl EngineCore {
         const MAX_SNAPSHOT_RETRIES: u32 = 5;
         for _ in 0..MAX_SNAPSHOT_RETRIES {
             // スキーマと「構築時の世代」を単一の `read_txn`（同一スナップショット）
-            // から読む（TASK-109・PLAN-5 レビュー対応: Cursor Bugbot Medium
-            // "Snapshot mixes schema and rows"）。以前はスキーマ取得
-            // （`Storage::get_table_schema`）と世代取得（`Storage::current_generation`）
-            // が別々の `read_txn` だったため、両呼び出しの間に並行
-            // `ALTER TABLE ADD COLUMN` がコミットされると、`built_generation` は
+            // から読む（TASK-109・PLAN-5）。別々の `read_txn` だと、両呼び出しの間に並行
+            // `ALTER TABLE ADD COLUMN` がコミットされた場合、`built_generation` は
             // 新世代を指すのに `schema` は旧世代のまま、という食い違ったペアを
-            // 観測しうった。スキーマと世代を同一スナップショットで揃えることで、
-            // `built_generation` が常に `schema` を取得した時点の世代と一致する
-            // ことを保証する。
+            // 観測しうる。同一スナップショットで揃えることで、`built_generation` が
+            // 常に `schema` を取得した時点の世代と一致することを保証する。
             let schema_read_txn = self.storage.db().begin_read().map_err(StorageError::from)?;
             let schema = crate::catalog::get_table_schema_in_txn(&schema_read_txn, table)?;
             let built_generation = crate::storage::current_generation_in_txn(&schema_read_txn)?;
@@ -5183,21 +5095,18 @@ impl EngineCore {
             drop(schema_read_txn);
 
             // `path`/`body` は列名の存在・`ColumnType::Text` に加え non-nullable
-            // であることまで検証する（PR #249 codex-review P1 指摘: 同名の非 Text
-            // 列や nullable な列を持つテーブルを受理すると、後段で `Value::Text`
-            // 以外（型不一致）または `Value::Null`（nullable 列に NULL が入った行）
-            // に一致した行が黙ってスキップされ、成功応答の空/不完全な辞書を
-            // 返してしまう。スキーマ不整合は fail-closed で固定メッセージの
-            // `CatalogError::Invalid` として拒否し、他テナントのデータ・存在情報は
-            // 含めない）。判定条件は [`dictionary_required_columns`] へ切り出し、
-            // `USING PLAN`（TASK-77・SQL-5）の LLM 呼び出し前スキーマ事前検証
-            // （`Self::execute_sql_in_session` の `Statement::Select` アーム、
-            // `using_plan()` が `Some` の分岐を参照）と単一の判定基準を共有する
-            // （codex-review P1 指摘対応、PR #266: 事前検証が無いと、この判定結果は
-            // 呼び出し元で `CoreError::Catalog(CatalogError::Invalid)` を経由して
-            // 一律 `Internal`〔`XX000`〕へ丸められ、body 列欠落等の通常の利用者
-            // スキーマ不備が本来の `SqlSurfaceError::InvalidInput`〔`22000`〕として
-            // 返らなかった）。
+            // であることまで検証する（同名の非 Text 列や nullable な列を持つテーブルを
+            // 受理すると、後段で `Value::Text` 以外または `Value::Null` に一致した行が
+            // 黙ってスキップされ、成功応答の空/不完全な辞書を返してしまう。
+            // スキーマ不整合は fail-closed で固定メッセージの `CatalogError::Invalid` として
+            // 拒否し、他テナントのデータ・存在情報は含めない）。判定条件は
+            // [`dictionary_required_columns`] へ切り出し、`USING PLAN`（TASK-77・SQL-5）の
+            // LLM 呼び出し前スキーマ事前検証（`Self::execute_sql_in_session` の
+            // `Statement::Select` アーム、`using_plan()` が `Some` の分岐を参照）と単一の
+            // 判定基準を共有する（事前検証が無いと、この判定結果は呼び出し元で
+            // `CoreError::Catalog(CatalogError::Invalid)` を経由して一律 `Internal`
+            // 〔`XX000`〕へ丸められ、body 列欠落等の通常の利用者スキーマ不備が本来の
+            // `SqlSurfaceError::InvalidInput`〔`22000`〕として返らない）。
             let (path_idx, body_idx) = dictionary_required_columns(&schema)
                 .map_err(|msg| CoreError::from(CatalogError::Invalid(msg)))?;
 
@@ -5246,8 +5155,7 @@ impl EngineCore {
                     // デコード失敗行を黙ってスキップすると、内容を欠いた
                     // `Dictionary` が `truncated: false` のまま正常なキャッシュ
                     // エントリとして保存され、後続の LLM プランニングから完全な
-                    // スナップショットと区別できなくなる（PR #249 codex-review P1
-                    // 指摘）。データ破損は recall 側の安全劣化（切り詰め）とは
+                    // スナップショットと区別できなくなる。データ破損は recall 側の安全劣化（切り詰め）とは
                     // 性質が異なるため、fail-closed に構築全体を中止しキャッシュへ
                     // 保存しない。他テナントのデータ・存在情報は含めない固定
                     // メッセージで拒否する。
@@ -5260,8 +5168,7 @@ impl EngineCore {
                 // `ColumnType::Text` 列を指すことを保証しているため、ここで
                 // `Value::Text` 以外（`Value::Null`・型不一致）に一致することは
                 // 想定しない。想定外のズレを黙って読み飛ばすと不完全な辞書が
-                // 正常なキャッシュエントリとして保存されうる（PR #249
-                // codex-review P1 指摘と同種の懸念）ため、防御的に fail-closed で
+                // 正常なキャッシュエントリとして保存されうるため、防御的に fail-closed で
                 // 拒否する（他テナントのデータ・存在情報を含めない固定メッセージ）。
                 let path = match values.get(path_idx) {
                     Some(crate::row_codec::Value::Text(s)) => s.as_str(),
@@ -5289,7 +5196,7 @@ impl EngineCore {
             let approx_bytes = dictionary.approx_heap_bytes();
             // `DictionaryCache::insert` は自身のロック区間内で世代を再確認し、
             // 挿入対象（このスナップショット）が既に古くなっていれば `None` を
-            // 返す（PR #249 codex-review P1 指摘対応: 上の `observed_generation`
+            // 返す（上の `observed_generation`
             // チェックとこの呼び出しの間に別の書き込みがコミットされる競合を
             // 検出する最後の砦）。`None` は書き込み未反映のスナップショットを
             // 呼び出し元へ渡さないためのシグナルであり、ループ先頭へ戻って
@@ -5560,8 +5467,8 @@ impl EngineCore {
             PlannerBinding::Single(client) => (client.as_ref(), None),
             PlannerBinding::Tiered(tiered) => {
                 // `normalized_index` は辞書スナップショット（`dictionary`）と同じ
-                // `DictionaryCache` エントリから 1 度だけ構築済み（codex-review P1
-                // 指摘対応・PR #261）。`tiered.select` はここでは借用のみで済み、
+                // `DictionaryCache` エントリから 1 度だけ構築済み。`tiered.select` は
+                // ここでは借用のみで済み、
                 // リクエストごとの辞書全量の複製・走査は発生しない。
                 let (client, classification) = tiered.select(question, &normalized_index);
                 (client, Some(classification))
@@ -5580,23 +5487,21 @@ impl EngineCore {
     /// [`crate::query_planner::EmbeddedQuery`] を返す。`VectorCore` trait へは昇格しない
     /// 固有メソッド（[`Self::plan_query`] と同じ理由。`core-api-check` の対象外）。
     ///
-    /// 処理順序（fail-closed。`incremental.rs::chunk_phase` が embedder 次元不一致を
-    /// チャンク化・埋め込みサービス呼び出しより前に検出する前例と同じ流儀で、
-    /// LLM 呼び出しという比較的高コストな I/O の前に構成不備を検出する）:
+    /// 処理順序（fail-closed。LLM 呼び出しという比較的高コストな I/O の前に構成不備を
+    /// 検出する。`incremental.rs::chunk_phase` の embedder 次元不一致検出と同じ流儀）:
     /// 1. [`Self::embedder`] 未注入は [`CoreError::EmbedderUnavailable`] で拒否
     /// 2. 対象テーブルの宣言次元（`VECTOR(N)`）と `embedder.dim()` の不一致は
     ///    [`CoreError::QueryEmbedding`]（[`crate::embedding::EmbedError::DimMismatch`]）で拒否
     /// 3. [`Self::plan_query`] で LLM 展開（`query_planner` 未注入は既存の
-    ///    [`CoreError::QueryPlannerUnavailable`]。LLM 展開が失敗した場合はここで
-    ///    エラーが伝播し、以降の埋め込み呼び出しは実行しない）
+    ///    [`CoreError::QueryPlannerUnavailable`]。展開失敗時はエラーが伝播し、以降の
+    ///    埋め込み呼び出しは実行しない）
     /// 4. [`crate::query_planner::reembed_expansion`] で再埋め込み
     ///
-    /// テーブルスキーマ参照は `execute_insert_sql`
-    /// 等の既存経路（`self.storage.get_table_schema`）と同じ流儀を用い、新規の
-    /// RLS バイパス経路は作らない（対象はテーブル構造メタデータでありテナント行
-    /// データではないため、`ctx` によるフィルタ対象外。`(table, ctx)` に対する
-    /// テナント境界の担保は [`Self::plan_query`] 内の [`Self::dictionary_snapshot`]
-    /// が引き続き担う）。
+    /// テーブルスキーマ参照は `execute_insert_sql` 等の既存経路
+    /// （`self.storage.get_table_schema`）と同じ流儀で、新規の RLS バイパス経路は作らない
+    /// （対象はテーブル構造メタデータでありテナント行データではないため、`ctx` による
+    /// フィルタ対象外。テナント境界は [`Self::plan_query`] 内の
+    /// [`Self::dictionary_snapshot`] が引き続き担う）。
     pub fn plan_and_embed_query(
         &self,
         ctx: &PolicyContext,
@@ -5633,27 +5538,20 @@ impl EngineCore {
     }
 
     /// SQL 表層の単一文実行エントリポイント（TASK-75、対象ビヘイビア: SQL-1〜4）。
-    /// `VectorCore` trait への昇格は行わない固有メソッドとする（`crates/engine/api/
-    /// core_api.snapshot`・`make core-api-check` が対象とするのは `VectorCore`
-    /// trait 本体のみのため、本メソッドの追加はコア API シグネチャ安定性チェックに
-    /// 影響しない。trait への統合可否は wire 統合タスク（TASK-68〜73）が判断する）。
+    /// `VectorCore` trait への昇格は行わない固有メソッドとする（`core-api-check` が
+    /// 対象とするのは `VectorCore` trait 本体のみのため、コア API シグネチャ安定性
+    /// チェックに影響しない。trait への統合可否は wire 統合タスク〔TASK-68〜73〕が判断する）。
     ///
-    /// `sql::allowlist::validate_statement`（構造検証）→
-    /// `sql::parser::bind`（意味論検証・束縛）→ `sql::exec::execute_statement`
-    /// （RLS→SCALAR→DISTANCE 固定順の実行）の順に呼ぶ。RLS 適用は `ctx` の下で
-    /// 無条件に行われ、SQL 文中の `visible()` 呼び出しの有無に依存しない（SQL-3・
-    /// RLS-7。`sql::exec` のモジュールドキュメント参照）。
+    /// `sql::allowlist::validate_statement`（構造検証）→ `sql::parser::bind`
+    /// （意味論検証・束縛）→ `sql::exec::execute_statement`（RLS→SCALAR→DISTANCE 固定順の
+    /// 実行）の順に呼ぶ。RLS 適用は `ctx` の下で無条件に行われ、SQL 文中の `visible()`
+    /// 呼び出しの有無に依存しない（SQL-3・RLS-7。`sql::exec` のモジュールドキュメント参照）。
     ///
     /// スキーマ取得（`bind` 用）・候補走査（`sql::exec::execute_statement` 内の
     /// `VectorArena::build_filtered_with_rows_in_txn`）を単一の `read_txn`
-    /// （同一スナップショット）上で行う（Issue #56 レビュー指摘対応・codex P1:
-    /// 以前は `Storage::get_table_schema` が別トランザクションでスキーマを取得し、
-    /// `execute_statement` がさらに別トランザクションで行走査していたため、この間に
-    /// `alter_table_add_column` がコミットされると、`bind` が束縛した旧スキーマで
-    /// 新スナップショットの行を検索することになり、新設列の欠落や `row_codec`
-    /// デコード失敗（`XX000` 相当）を招き得た。`catalog::get_table_schema_in_txn` で
-    /// スキーマを取得したのと同一の `read_txn` を `execute_statement` へ渡すことで、
-    /// スキーマ取得・bind・候補走査を単一スナップショットへ閉じ込める）。
+    /// （同一スナップショット）上で行う（Issue #56）。別トランザクションで行うと、この間に
+    /// `alter_table_add_column` がコミットされた際、旧スキーマで新スナップショットの行を
+    /// 検索することになり、新設列の欠落や `row_codec` デコード失敗（`XX000` 相当）を招く。
     fn execute_sql_unscrubbed(
         &self,
         ctx: &PolicyContext,
@@ -5665,13 +5563,11 @@ impl EngineCore {
         //
         // statement 種別の判定を [`crate::sql::allowlist::validate_sql`] で先に行い、
         // `SetSearchMode` はリテラル値の妥当性を検証する前に一律 `42601` で拒否する
-        // （codex-review P1 指摘対応: 以前は `execute_sql_in_session` へ委譲していたため、
-        // 内部で `SearchMode::parse_literal` が先に走り、無効なリテラル値（例:
-        // `SET search_mode = 'fuzzy'`）は `22000` を返す一方、有効な値は `42601` を
-        // 返すという、同じ「このエントリポイントでは非対応」の statement が値によって
-        // 異なるエラーコードを返す非決定的な契約になっていた。fail-closed の観点でも
-        // エラー契約は入力の意味論的妥当性に関わらず一貫させるべきであり、statement
-        // 種別のみで判定する）。
+        // （`execute_sql_in_session` へ委譲すると内部で `SearchMode::parse_literal` が先に
+        // 走り、無効なリテラル値（例: `SET search_mode = 'fuzzy'`）は `22000`、有効な値は
+        // `42601` を返し、同じ「このエントリポイントでは非対応」の statement が値によって
+        // 異なるエラーコードを返してしまう。fail-closed の観点でもエラー契約は入力の
+        // 意味論的妥当性に関わらず一貫させるべきであり、statement 種別のみで判定する）。
         let resolver = self.schema_resolver(ctx);
         let resolved_tokens =
             crate::sql::relation_name::tokenize_resolved_with(sql, false, Some(&resolver))?;
@@ -5745,8 +5641,7 @@ impl EngineCore {
                 // ない。ここで得た `stmt`（`validate_sql` 済み）をそのまま
                 // `execute_validated_in_session` へ渡し、SQL 文字列の再パースを
                 // 避ける（Issue #314・SQL-1・TASK-83 条件7: SQL 表層 C1 p95 の
-                // 固定コスト削減。以前は `execute_sql_in_session(ctx, &mut session,
-                // sql)` を呼び直しており、同一 `sql` を 2 回構文解析していた）。
+                // 固定コスト削減）。
                 let mut session = crate::sql::mode::SessionState::default();
                 match self.execute_validated_in_session(ctx, &mut session, stmt)? {
                     crate::sql::SqlOutcome::Query(result) => Ok(result),
@@ -6296,7 +6191,7 @@ impl EngineCore {
     /// ビュー定義の読み直し自体が失敗した場合（redb I/O エラー・破損した
     /// ビュー定義〔`CatalogError::CorruptSchema`〕等）は「ビューではない」と
     /// 同一視して `UndefinedTable` を返してはならない（破損したビューを
-    /// 「存在しない」と誤報告する fail-open になる。codex-review P1・PR #1048）。
+    /// 「存在しない」と誤報告する fail-open になる）。
     /// `Ok(None)`（ビューとして存在しない）と `Err` を分け、`Err` は
     /// `impl TableLookup for Storage::view_definition` と同じ
     /// [`crate::catalog::table_lookup_error`] で写像する（`Backend`／
@@ -7126,7 +7021,7 @@ impl EngineCore {
             let overlay = match kind {
                 NameKind::Relation => overlay_relation(&self.storage, key, overlay_probe)?,
                 // 種別付きの重ね見（SEQUENCE のキーだけ）。同名のビュー・matview・Tx 内の表を SEQUENCE の存在と
-                // しない（確定済みカタログの `sequence_exists_in` と同じ判定。Issue #3608 のレビュー指摘）。
+                // しない（確定済みカタログの `sequence_exists_in` と同じ判定。Issue #3608）。
                 NameKind::Sequence => overlay_sequence(&self.storage, key, overlay_probe)?,
                 _ => OverlayRelation::Unknown,
             };
@@ -8804,8 +8699,7 @@ impl EngineCore {
         );
         if is_declare_statement {
             // カタログ照会（テーブル存在確認）は意図的にここでは行わない
-            // （`sql::cursor::validate_declare_tokens_structure_only` 参照。
-            // PR #1049 レビュー指摘 P1 対応）。
+            // （`sql::cursor::validate_declare_tokens_structure_only` 参照）。
             let stmt = crate::sql::cursor::validate_declare_tokens_structure_only(
                 &tokens,
                 self.nesting_limits,
@@ -9820,8 +9714,7 @@ impl EngineCore {
         // 経路を通らないため影響しない）。
         // `$n` を含まない文はダミー置換が恒等でフラグ配列も全 `false` のため
         // ずれが生じない。従来の `parse_sql` で受理されていた文を拡張クエリ
-        // から実行できなくならないよう、拒否は `$n` を含む文に限定する
-        // （PR #1217 レビュー指摘）。
+        // から実行できなくならないよう、拒否は `$n` を含む文に限定する。
         if param_count > 0 && Self::contains_subquery_syntax(&tokens) {
             return Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
                 "subquery is not supported over the extended query protocol (Parse/Bind)",
@@ -10418,7 +10311,7 @@ impl EngineCore {
                 Some((first, rest)) => {
                     // 同一種別（Integer／Float／Boolean）の数値・真偽値スロットは列名・
                     // 型が異なっても統合する（`n = $1 AND m = $1` で Text へ
-                    // 後退させない。PR #1372 レビュー指摘）。
+                    // 後退させない）。
                     let first_kind = first.literal_kind();
                     if rest.iter().all(|t| t == first)
                         || (first_kind != crate::sql::params::ParamLiteralKind::String
@@ -10641,24 +10534,19 @@ impl EngineCore {
         prepared: &PreparedSql,
     ) -> Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>
     {
-        // `prepared.dummy_parsed` は Parse 時点（値未確定）の構造検証のため
-        // 全 `$n` を固定ダミー値へ置換した `ParsedSql` である。`ORDER BY`
-        // ベクトルリテラルの実パースを省略してよいのは、そのリテラルが
-        // 実際に `$n` に由来するダミー値である場合（`prepared.
-        // literal_skip.order_by == true` または投影項目の印）に限る。`$n` を含まない
-        // 文では `substitute_dummy` が当該位置を変更しないため `dummy_parsed`
-        // にも元の実リテラルがそのまま残っており、この場合は通常の
-        // `describe_parsed_in_session` と同じく必ず検証する（PR #1012
-        // レビュー指摘対応: 以前は文中の `$n` の位置に関係なく常に検証を
-        // 省略していたため、パラメータ化されていない実ベクトルリテラルの
-        // 不正値まで Describe をすり抜けて Execute まで遅延していた）。
+        // `prepared.dummy_parsed` は Parse 時点（値未確定）の構造検証のため全 `$n` を
+        // 固定ダミー値へ置換した `ParsedSql` である。`ORDER BY` ベクトルリテラルの実パースを
+        // 省略してよいのは、そのリテラルが実際に `$n` に由来するダミー値である場合
+        // （`prepared.literal_skip.order_by == true` または投影項目の印）に限る。`$n` を
+        // 含まない文では `substitute_dummy` が当該位置を変更せず `dummy_parsed` にも元の
+        // 実リテラルが残るため、通常の `describe_parsed_in_session` と同じく必ず検証する
+        // （常に省略すると、パラメータ化されていない不正な実ベクトルリテラルが Describe を
+        // すり抜けて Execute まで遅延する）。
         //
-        // 同じ理由で `WHERE` 等価述語（`prepared.where_equality_dummy_flags`）
-        // も `$n` 由来の位置に限り ENUM 列の語彙照合を省略する（PR #1012
-        // Cursor Bugbot 指摘対応: `describe_parsed_in_session_impl` 内で
+        // 同じ理由で `WHERE` 等価述語（`prepared.where_equality_dummy_flags`）も `$n` 由来の
+        // 位置に限り ENUM 列の語彙照合を省略する（`describe_parsed_in_session_impl` 内で
         // `bind_aggregate_with_dummy_flags`／`bind_projection_for_describe`／
-        // `bind_scan_with_dummy_flags` の
-        // いずれが呼ばれても同じ配列を共有する）。
+        // `bind_scan_with_dummy_flags` のいずれが呼ばれても同じ配列を共有する）。
         //
         // Issue #3561: 再解決・SCHEMA の生存確認・USAGE・表の権限・列の導出は、ここで 1 回だけ開く最新の
         // 確定済みスナップショットを共有する（判定ごとに別の時点を読むと、USAGE と SELECT が同時に有効だった
@@ -11688,16 +11576,11 @@ impl EngineCore {
             // トランザクション文脈を持たない本エントリポイントは `BEGIN`／
             // `COMMIT`／`ROLLBACK` を受理しない（SQL-31・TASK-221。
             // トランザクション対応の実行入口は [`Self::execute_sql_in_txn`]）。
-            // PR #1041 レビュー指摘（P1）: `parse_tokens` が `BEGIN`／`COMMIT`／
-            // `ROLLBACK` を新たに `ParsedSql::Transaction` として受理するように
-            // なった結果、本メソッド（`execute_sql_in_session` の実行本体）が
-            // これらの文に対して以前（許可リスト外として `UnsupportedSyntax`
-            // ＝ `42601`）と異なる `TransactionFeatureNotSupported`（`0A000`）を
-            // 返すようになっていた。トランザクション文脈を持たない本 API の
-            // エラー契約を変えないため、ここでは意図的に `unsupported`
-            // （`42601`）へ写像し直す ―― `TransactionFeatureNotSupported`
-            // （`0A000`）は明示トランザクション対応の実行入口
-            // （[`Self::execute_parsed_in_txn`]・`Active` 中に未対応の文を
+            // `parse_tokens` は `ParsedSql::Transaction` として受理するが、本 API の
+            // エラー契約（許可リスト外の `UnsupportedSyntax`＝`42601`）を変えないため、
+            // ここでは意図的に `unsupported`（`42601`）へ写像し直す。
+            // `TransactionFeatureNotSupported`（`0A000`）は明示トランザクション対応の
+            // 実行入口（[`Self::execute_parsed_in_txn`]・`Active` 中に未対応の文を
             // 拒否する場合）専用のまま維持する。
             ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => {
                 Err(crate::sql::allowlist::SqlSurfaceError::unsupported(
@@ -11879,7 +11762,7 @@ impl EngineCore {
         sql: &str,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         // `Failed` 中は `ROLLBACK`・`ROLLBACK TO`（Issue #1947）以外を parse より前に `25P02` で拒否する
-        // （PR #1041 レビュー指摘: parse を先に行うと、不正な SQL に対して
+        // （parse を先に行うと、不正な SQL に対して
         // `42601` 等が返り `Failed` であることがクライアントへ伝わらない）。
         // `ROLLBACK` かどうかは先頭トークンだけで判定し、`ROLLBACK` の規範形の
         // 検証は通常どおり parse に任せる。字句解析自体に失敗した入力は
@@ -11906,7 +11789,7 @@ impl EngineCore {
         };
         // 構文・許可リスト検証のエラーも、明示トランザクション中なら種類を問わず
         // `Failed` へ遷移させる（PostgreSQL と同じ。`Active` のまま残すと後続の
-        // `COMMIT` が先行する書き込みを永続化してしまう。PR #1041 レビュー指摘）。
+        // `COMMIT` が先行する書き込みを永続化してしまう）。
         // `fail` は `Active` 以外では何もしないため、`Idle` の autocommit 経路・
         // 既に `Failed` の経路の挙動は不変。
         let parsed = {
@@ -12773,44 +12656,30 @@ impl EngineCore {
         }
     }
 
-    /// `DECLARE` の内側 SELECT（`sql::cursor::validate_declare_tokens` により
+    /// `DECLARE` の内側 SELECT 専用の実行入口。`sql::cursor::validate_declare_tokens` により
     /// `Statement::Aggregate`／`Statement::Scan`／`Statement::Join`（CTE 入力を含む）／
-    /// `Statement::SetOperation` のいずれかであることが構造検証段で保証済み。
-    /// Issue #3176 で JOIN の CTE 入力と集合演算を追加）専用の実行入口（PR #1049 レビュー指摘 P1 対応）。
+    /// `Statement::SetOperation` のいずれかであることが構造検証段で保証済み
+    /// （Issue #3176 で JOIN の CTE 入力と集合演算を追加）。
     ///
     /// `Statement::Scan` は [`crate::sql::scan::execute_scan_with_budget`] を、
     /// `Statement::Aggregate` は [`Self::run_aggregate_plan`] を、いずれも
-    /// [`crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`]（16 MiB）の結果
-    /// バイト予算で直接呼び、行生成中の累積判定を [`Self::
-    /// execute_validated_in_session`] 経由の既定予算（`Statement::Scan` の
-    /// `sql::scan::MAX_SCAN_RESULT_BYTES`＝1 GiB、`Statement::Aggregate` の
-    /// [`crate::sql::aggregate::MAX_AGGREGATE_RESULT_BYTES`]＝1 GiB）より遥かに
-    /// 手前で打ち切る——`CursorRegistry::declare` のバイト上限判定（16 MiB）は
-    /// 本来カーソルが保持できる上限を表すにも関わらず、既定予算のまま実行する
-    /// とその判定に到達する前に大きな結果をメモリ上に確定させてしまう
-    /// （ネットワーク入力によるメモリ確保量の増幅。security.md「不安全な
-    /// 設計」対応。PR #1049 レビュー指摘 P0 対応: `Statement::Aggregate` は
-    /// `GROUP BY` のグループキー累計バイト数上限（`sql::group_by::
-    /// MAX_GROUP_KEY_TOTAL_BYTES`）・`TEXT` 集計状態の累計バイト数上限が
-    /// それぞれ独立に 16 MiB で頭打ちになるのみで、両者の合計や `GROUP BY`
-    /// なしの単一行経路の `MIN`/`MAX(<TEXT 列>)` 累計（最大
-    /// [`crate::sql::allowlist::MAX_AGGREGATE_ITEMS`] 項目分）を完成した
-    /// [`crate::sql::exec::QueryResult`] 全体の容量として制限していなかった
-    /// ため、既定予算のまま `run_aggregate_plan` へ委譲すると `declare` の
-    /// 16 MiB 判定に到達する前に遥かに大きな結果を確定させてしまう。`run_aggregate_plan`
-    /// 自体に `max_result_bytes` を明示的に渡すことで、`sql::aggregate::
-    /// execute_aggregate_with_cache`／`sql::group_by::execute_grouped_aggregate`
-    /// の行生成ループが 16 MiB 予算を生成中に検査するようにする）。それ以外の
-    /// `Statement` 種別への到達は構造検証段の保証により起き得ないが、上限なしの通常経路へは
-    /// 委譲せず `Internal` で fail-closed にする（Issue #3176。許可リストと上限付きアームは 1 対 1）。
+    /// [`crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`]（16 MiB）の結果バイト予算で
+    /// 直接呼び、行生成中の累積判定を [`Self::execute_validated_in_session`] 経由の既定予算
+    /// （1 GiB）より遥かに手前で打ち切る。既定予算のまま実行すると、
+    /// `CursorRegistry::declare` の 16 MiB 判定に到達する前に大きな結果をメモリ上に確定
+    /// させてしまう（ネットワーク入力によるメモリ確保量の増幅。security.md「不安全な
+    /// 設計」対応）。`Statement::Aggregate` の `GROUP BY` グループキー累計・`TEXT` 集計状態
+    /// 累計はそれぞれ独立に 16 MiB で頭打ちになるのみで合計は制限されないため、
+    /// `run_aggregate_plan` へ `max_result_bytes` を明示的に渡し、行生成ループが生成中に
+    /// 16 MiB 予算を検査するようにする。それ以外の `Statement` 種別への到達は構造検証段の
+    /// 保証により起き得ないが、上限なしの通常経路へは委譲せず `Internal` で fail-closed
+    /// にする（許可リストと上限付きアームは 1 対 1）。
     ///
-    /// `max_result_bytes` は呼び出し元（[`Self::execute_cursor_in_active_txn`]）が
-    /// 実行前に求めたセッションのカーソル残容量（[`crate::sql::cursor::
-    /// CursorRegistry::remaining_bytes`]＝16 MiB − 既存カーソルの保持量）。
-    /// 上記の 16 MiB は既存カーソルが無い場合の上限であり、既存カーソルが
-    /// 保持している分を差し引いた残容量を生成予算にすることで、`declare` の
-    /// 合計上限判定より前に「既存保持量＋新規結果」が上限を超えて確保される
-    /// ことを防ぐ（PR #1049 レビュー指摘 codex P1 対応）。
+    /// `max_result_bytes` は呼び出し元（[`Self::execute_cursor_in_active_txn`]）が実行前に
+    /// 求めたセッションのカーソル残容量（[`crate::sql::cursor::CursorRegistry::remaining_bytes`]
+    /// ＝16 MiB − 既存カーソルの保持量）。既存カーソルの保持分を差し引いた残容量を生成予算に
+    /// することで、`declare` の合計上限判定より前に「既存保持量＋新規結果」が上限を超えて
+    /// 確保されることを防ぐ。
     fn execute_cursor_inner_query<R: crate::storage::read_source::ReadSource>(
         &self,
         ctx: &PolicyContext,
@@ -12934,8 +12803,8 @@ impl EngineCore {
                 scroll,
             } => {
                 // 構文解析段（`parse_tokens`）は構造検証のみでカタログを参照
-                // しないため、ここで内側 SELECT を実カタログに対して再検証する
-                // （PR #1049 レビュー指摘 codex P1 対応）。通常の広域取得
+                // しないため、ここで内側 SELECT を実カタログに対して再検証する。
+                // 通常の広域取得
                 // `SELECT` と同じ `validate_sql_tokens` を通すことで、FROM が
                 // ビューを指す場合も同じ `sql::view::resolve_from` による展開
                 // （基底テーブル＋ビュー由来述語。RLS は後段の実行経路が参照
@@ -12967,8 +12836,7 @@ impl EngineCore {
                 })?;
                 registry.ensure_capacity_for_declare(name)?;
                 // 既存カーソルの保持量を差し引いた残容量を内側 SELECT の生成予算に
-                // する（PR #1049 レビュー指摘 codex P1 対応。
-                // `execute_cursor_inner_query` のドキュメント参照）。
+                // する（`execute_cursor_inner_query` のドキュメント参照）。
                 let remaining_bytes = registry.remaining_bytes();
                 // 読み取り源は [`SessionTransaction::read_source`] の三分岐（SQL-19・SQL-31・
                 // Issue #2403）。writer 取得前は `BEGIN` 時点のスナップショット（DECLARE は
@@ -13186,8 +13054,7 @@ impl EngineCore {
         // 実リテラルを持つ通常の呼び出し（wire-server の Describe・単体テスト
         // 等）は常に値検証を行う（`skip_vector_literal_validation = false`・
         // `dummy_equality_flags = &[]`）。ダミー値専用の縮退は
-        // `describe_prepared_in_session` のみが使う（PR #1012 レビュー指摘
-        // 対応。詳細は同メソッドのコメント参照）。
+        // `describe_prepared_in_session` のみが使う（詳細は同メソッドのコメント参照）。
         Self::coarse_temp_gate(session, parsed)?;
         self.describe_parsed_in_session_impl(
             session,
@@ -13251,8 +13118,7 @@ impl EngineCore {
                 | crate::sql::cursor::CursorStatement::Close { .. } => Ok(None),
                 crate::sql::cursor::CursorStatement::Fetch { name, .. } => {
                     // `Failed` 中はカーソルが既に破棄されているが、Execute と同じく
-                    // `25P02` を返す（`34000` にしない。PR #1049 レビュー指摘
-                    // Cursor Bugbot Low 対応）。`txn` は読み取り専用のため、期限切れ
+                    // `25P02` を返す（`34000` にしない）。`txn` は読み取り専用のため、期限切れ
                     // 由来の `54000` の 1 回限り報告（`SessionTransaction::
                     // take_failed_error`）は後続の Execute に委ね、ここでは状態を
                     // 変えない。
@@ -14104,9 +13970,9 @@ impl EngineCore {
     /// `ORDER BY` のベクトルリテラルの実パース（`parse_vector_literal` による
     /// 形式・次元・非有限値・64 KiB 上限検証）を省略する——`prepared.dummy_parsed`
     /// のような実パラメータを持たない構造検証専用の `ParsedSql` を Describe する
-    /// 場合に限る（Issue #935・WIRE-12・TASK-217。PR #1012 レビュー指摘対応）。
+    /// 場合に限る（Issue #935・WIRE-12・TASK-217）。
     ///
-    /// `dummy_equality_flags`（PR #1012 Cursor Bugbot 指摘対応）は
+    /// `dummy_equality_flags` は
     /// `sql::parser::bind_where_predicates`（crate 内限定の
     /// `bind_aggregate_with_dummy_flags`・`bind_projection_for_describe`・
     /// `bind_scan_with_dummy_flags` 経由。公開 API の `bind_aggregate`／
@@ -14930,8 +14796,8 @@ impl EngineCore {
                     // のベクトルリテラルは構造検証に留め実パースを省略する。
                     // 実リテラルを持つ通常の Describe（`skip_vector_literal_validation
                     // == false`）は従来どおり `parse_vector_literal` による形式・
-                    // 次元・非有限値・64 KiB 上限検証を行う（PR #1012 レビュー指摘
-                    // 対応。詳細は `sql::parser::bind_projection_for_describe` 参照）。
+                    // 次元・非有限値・64 KiB 上限検証を行う（詳細は
+                    // `sql::parser::bind_projection_for_describe` 参照）。
                     let projection = crate::sql::parser::bind_projection_for_describe(
                         validated,
                         &schema,
@@ -15155,21 +15021,17 @@ impl EngineCore {
             ExplainReadSource::Writer(w) => Some(w),
         };
         match target {
-            // `USING PLAN` を伴う検索 SELECT（TASK-78・SQL-6）は既存の
-            // LLM クエリ展開・モード解決を可視化する経路をそのまま維持する
-            // （行の形式・fail-closed 順序は不変。詳細手順は
-            // [`Self::run_explain_plan`] のドキュメント参照）。行うのは
+            // `USING PLAN` を伴う検索 SELECT（TASK-78・SQL-6）は LLM クエリ展開・
+            // モード解決を可視化する経路を維持する（行の形式・fail-closed 順序は不変。
+            // 詳細手順は [`Self::run_explain_plan`] のドキュメント参照）。行うのは
             // LIMIT 範囲検証 → テーブル解決 → `VECTOR` 列・投影列／`WHERE`
-            // 述語の事前束縛検証（[`crate::sql::using_plan::
-            // pre_check_bindable`]。PR #267 の是正対応）→ `question`
-            // （`USING PLAN` 本文）の空文字・長さ上限検証（束縛検証より後。
-            // codex-review P1 指摘対応・PR #828）→ 辞書必須列（`path`/
-            // `body`）の事前スキーマ検証（`question` 検証より後。同 PR）→
+            // 述語の事前束縛検証（[`crate::sql::using_plan::pre_check_bindable`]）→
+            // `question`（`USING PLAN` 本文）の空文字・長さ上限検証（束縛検証より後）→
+            // 辞書必須列（`path`/`body`）の事前スキーマ検証（`question` 検証より後）→
             // `USING MODE` リテラルの解析（辞書必須列検証より後）→ LLM
-            // クエリ展開・モード解決（`Self::plan_query_with_mode`）まで
-            // で、すべての拒否を LLM I/O 開始前に完結させる
-            // （`Statement::Select` アームの `USING PLAN` 経路〔PR #266・
-            // #267 の是正方針〕を踏襲。security.md「不安全な設計」対応）。
+            // クエリ展開・モード解決（`Self::plan_query_with_mode`）までで、すべての
+            // 拒否を LLM I/O 開始前に完結させる（`Statement::Select` アームの
+            // `USING PLAN` 経路を踏襲。security.md「不安全な設計」対応）。
             // 再埋め込み（`Embedder`）は応答に不要なため呼ばない
             // （`embedder` 未注入でも `EXPLAIN` 可能）。
             crate::sql::allowlist::ExplainTarget::Search(validated)
@@ -15189,30 +15051,19 @@ impl EngineCore {
                     &self.explain_limits(),
                 )?;
 
-                // `USING MODE` リテラルの解析は `run_explain_plan` に委譲し、
-                // ここでは行わない（cursor[bot] Bugbot 指摘対応・Issue #765
-                // 後続。`Statement::Select` アームの `USING PLAN` 経路
-                // 〔`run_using_plan_select`。PR #827〕と同じ理由: ここで先に
-                // 解析すると、テーブル未存在（`42P01` 相当）と `USING MODE`
-                // 値の不正（`22000`）が同時に成立する要求で、テーブル解決
-                // より先に mode 解析エラーが確定してしまう。
-                // `run_explain_plan` はテーブル解決（`read_txn_with_schema`）
-                // を終えた後で初めて mode リテラルを解析するため、生
-                // リテラルをそのまま渡すことで両表層（SQL テキスト経由・
-                // 束縛済み計画経由）が共有する fail-closed 順序〔LIMIT →
-                // テーブル解決 → 束縛検証（`plan` 欠落判定を含む） →
-                // `question` 検証 → 辞書必須列検証 → mode 解析 →
-                // I/O（LLM 展開・再埋め込み）→ 世代照合 → 辞書必須列の
-                // 再検証〕を保つ。詳細は [`Self::run_explain_plan`] の
-                // ドキュメント参照）。
+                // `USING MODE` リテラルの解析は `run_explain_plan` に委譲し、ここでは行わない。
+                // 先に解析すると、テーブル未存在（`42P01` 相当）と `USING MODE` 値の不正
+                // （`22000`）が同時に成立する要求で、テーブル解決より先に mode 解析エラーが
+                // 確定してしまう（`Statement::Select` アームの `USING PLAN` 経路
+                // 〔`run_using_plan_select`〕と同じ理由）。`run_explain_plan` はテーブル解決
+                // （`read_txn_with_schema`）を終えた後で初めて mode リテラルを解析するため、
+                // 生リテラルをそのまま渡すことで両表層（SQL テキスト経由・束縛済み計画経由）が
+                // 共有する fail-closed 順序を保つ。詳細な手順順序は
+                // [`Self::run_explain_plan`] のドキュメント参照。
                 //
-                // 手順本体（テーブル世代の事前記録 → 束縛検証（`plan`
-                // 欠落判定を含む） → `question` 検証 → 辞書必須列検証 →
-                // mode 解析 → LLM クエリ展開・モード解決 → 世代の事後照合 →
-                // 辞書必須列の再検証 → 使用エンジン・ANN／SCALAR 静的判定 →
-                // `QUERY PLAN` 整形）は [`Self::run_explain_plan`] が
-                // [`Self::explain_bound_plan_in_session`]（TASK-186・
-                // NOSQL-10・Issue #765）と共有する（第 2 の実装を持たない）。
+                // 手順本体は [`Self::run_explain_plan`] が
+                // [`Self::explain_bound_plan_in_session`]（TASK-186・NOSQL-10・Issue #765）と
+                // 共有する（第 2 の実装を持たない）。
                 let result = self.run_explain_plan(
                     ctx,
                     session,
@@ -15555,41 +15406,23 @@ impl EngineCore {
                 // TASK-77（SQL-5）: `USING PLAN('<query>')` は `ORDER BY` の代替
                 // （相互排他）のため、`validated.using_plan()` の有無で束縛経路を
                 // 分岐する。この経路は `sql::parser::bind_in_session` を呼ばない
-                // （`bind_ranking` が `OrderByForm::UsingPlan` を防御的に拒否する
-                // ことと対になる：正規の分岐は必ずここで行われる）。
+                // （`bind_ranking` が `OrderByForm::UsingPlan` を防御的に拒否することと
+                // 対になる：正規の分岐は必ずここで行われる）。
                 //
-                // `USING PLAN` 経路は `plan_using_plan_expansion` 内で LLM 呼び出し・
-                // 再埋め込み（`plan_query`・`Embedder::embed_batch`）という
-                // 長時間の I/O を行う。この I/O の間、`execute_statement` 用の
-                // `read_txn` を保持し続けると、redb のスナップショットが I/O 完了
-                // まで固定され続けページ回収不能になるうえ、`plan_query` が内部で
-                // 取得する `dictionary_snapshot` が後続のハイブリッドスキャンと
-                // 異なる世代のデータを読む可能性がある（Cursor Bugbot Medium
-                // 指摘対応）。そのため I/O 自体（`plan_using_plan_expansion`）は
-                // スキーマに依存しない形（展開結果と再埋め込み済み query vector の
-                // 生成のみ）で `read_txn` を開かずに完了させ、I/O 完了後に
-                // `execute_statement` 用の `read_txn` とスキーマを新規に取得し、
-                // その同一スナップショット上で `sql::using_plan::bind_expansion`
-                // （列インデックス解決を含む束縛）を行ってから `execute_statement`
-                // へ渡す（codex-review P1 指摘対応: 以前は I/O 前に取得した旧
-                // スキーマで列インデックスを含む `BoundStatement` を確定し、I/O 後に
-                // 取得し直した最新スキーマとの一致検証なしに旧束縛を
-                // `execute_statement` へ渡していたため、I/O 中に同名テーブルの
-                // `DROP TABLE`→再作成等でレイアウトが変わると、束縛済みの列
-                // インデックスが別の列を指す状態になり得た。他経路と同じく
-                // 列インデックス解決を含む束縛〜`execute_statement` は単一
-                // スナップショットへ閉じ込める）。
+                // `plan_using_plan_expansion` は LLM 呼び出し・再埋め込みという長時間の
+                // I/O を行う。この間 `read_txn` を保持し続けると、redb のスナップショットが
+                // 固定されてページ回収不能になるうえ、`plan_query` 内の `dictionary_snapshot`
+                // が後続のハイブリッドスキャンと異なる世代を読み得る。そのため I/O 自体は
+                // スキーマに依存しない形で `read_txn` を開かずに完了させ、I/O 完了後に
+                // `read_txn` とスキーマを新規取得し、同一スナップショット上で
+                // `sql::using_plan::bind_expansion`（列インデックス解決を含む束縛）〜
+                // `execute_statement` を行う（旧スキーマで束縛すると、I/O 中の
+                // `DROP TABLE`→再作成で列インデックスが別の列を指し得るため）。
                 //
-                // 不変条件の防御的検証（codex-review P1 指摘対応、PR #266）:
-                // `order_by` が [`crate::sql::allowlist::OrderByForm::UsingPlan`] で
-                // あることと `using_plan()` が `Some` であることは本来一対一で
-                // 対応する必要がある（`sql::allowlist::ValidatedStatement::
-                // with_using_plan` のドキュメント参照）。`validate_sql` の内部
-                // パーサーは常に両者を揃えて構築するが、`ValidatedStatement::new`
-                // （`order_by` を無検証で受け取る公開 constructor）経由で外部から
-                // `order_by == UsingPlan` かつ `using_plan() == None` の矛盾した
-                // 値を構築される可能性を完全には排除できないため、分岐前に
-                // ここで検証し、矛盾していれば内部エラーとして拒否する
+                // 不変条件の防御的検証: `order_by == OrderByForm::UsingPlan` と
+                // `using_plan().is_some()` は一対一で対応する必要がある。公開 constructor
+                // `ValidatedStatement::new`（`order_by` を無検証で受け取る）経由で矛盾した
+                // 値が構築され得るため、分岐前に検証し、矛盾していれば内部エラーで拒否する
                 // （fail-closed。到達は公開 API の誤用時のみの防御的経路）。
                 let order_by_is_using_plan = matches!(
                     validated.order_by(),
@@ -15602,23 +15435,17 @@ impl EngineCore {
                     });
                 }
                 if let Some(question) = validated.using_plan() {
-                    // `USING MODE` リテラルの解析は `run_using_plan_select` に
-                    // 委譲し、ここでは行わない（cursor[bot] 指摘対応・PR #827）。
-                    // 以前はここで `SearchMode::parse_literal` を先に解析して
-                    // いたため、テーブル未存在（`42P01` 相当）と `USING MODE`
-                    // 値の不正（`22000`）が同時に成立する要求で、テーブル解決
-                    // より先に mode 解析エラーが確定してしまっていた。
-                    // `run_using_plan_select` はテーブル解決（`read_txn_with_
-                    // schema`）を終えた後の `pre_check`（`sql::using_plan::
-                    // pre_check_bindable` が同一リテラルを再検証する）で初めて
-                    // mode リテラルを解析するため、生リテラルをそのまま渡す
-                    // ことで両表層（SQL テキスト経由・束縛済み計画経由）が
-                    // 共有する fail-closed 順序〔LIMIT → テーブル解決 → 事前
-                    // 束縛検証（mode 解析含む） → 辞書列検証 → I/O（LLM 展開・
-                    // 再埋め込み） → 世代照合 → 再検証 → 束縛〕を保つ
-                    // （辞書列検証を事前束縛検証より後に行う順序は
-                    // codex-review P1 指摘対応・PR #828）。詳細は
-                    // [`Self::run_using_plan_select`] のドキュメント参照）。
+                    // `USING MODE` リテラルの解析は `run_using_plan_select` に委譲し、ここでは
+                    // 行わない。先にここで解析すると、テーブル未存在（`42P01` 相当）と
+                    // `USING MODE` 値の不正（`22000`）が同時に成立する要求で、テーブル解決
+                    // より先に mode 解析エラーが確定してしまう。`run_using_plan_select` は
+                    // テーブル解決（`read_txn_with_schema`）を終えた後の `pre_check`
+                    // （`sql::using_plan::pre_check_bindable` が同一リテラルを再検証する）で
+                    // 初めて mode リテラルを解析するため、生リテラルをそのまま渡すことで両表層
+                    // （SQL テキスト経由・束縛済み計画経由）が共有する fail-closed 順序
+                    // 〔LIMIT → テーブル解決 → 事前束縛検証（mode 解析含む）→ 辞書列検証 →
+                    // I/O（LLM 展開・再埋め込み）→ 世代照合 → 再検証 → 束縛〕を保つ。
+                    // 詳細は [`Self::run_using_plan_select`] のドキュメント参照。
                     let result = self.run_using_plan_select(
                         ctx,
                         session,
@@ -15659,8 +15486,8 @@ impl EngineCore {
             // TASK-166（SQL-13）: 集計 SELECT はスキーマ取得（`bind_aggregate` 用）・
             // 行走査（`sql::aggregate::execute_aggregate`）を、既存の検索 SELECT
             // （`Statement::Select` アーム）と同じく単一の `read_txn`（同一
-            // スナップショット）上で行う（Issue #56 レビュー指摘対応の踏襲。上記
-            // `Statement::Select` アームのドキュメント参照）。トランザクション・
+            // スナップショット）上で行う（上記 `Statement::Select` アームのドキュメント
+            // 参照）。トランザクション・
             // スキーマ取得は [`Self::read_txn_with_schema`] を、実行本体は
             // [`Self::run_aggregate_plan`] を共有する（TASK-186・NOSQL-4・NOSQL-5:
             // [`Self::execute_bound_aggregate_in_session`] が同じ実行本体を束縛済み
@@ -16809,30 +16636,21 @@ impl EngineCore {
         )
     }
 
-    /// `USING PLAN('<query>')`（TASK-77・SQL-5）経路の共有骨格（TASK-186・
-    /// NOSQL-2。Issue #764）。[`Self::execute_validated_in_session`] の
-    /// `Statement::Select` アーム（SQL テキスト経由）・
-    /// [`Self::execute_bound_plan_search_in_session`]（NoSQL 表層の束縛済み
-    /// `plan` 検索。`wire-server::http::query::search`）の双方が、この
-    /// メソッドへ委譲することで fail-closed 判定順序（`LIMIT` 範囲検証 →
-    /// 計画開始時のテーブル世代記録 → `pre_check`（呼び出し元提供のスキーマ
-    /// 依存事前束縛検証）→ 辞書必須列 `path`/`body` の事前スキーマ検証
-    /// （`pre_check` より後。codex-review P1 指摘対応・PR #828。[`Self::
-    /// run_explain_plan`] と同一の優先順位）→ I/O（`plan_using_plan_
-    /// expansion`。LLM クエリ展開・再埋め込み）→ I/O 完了後の世代照合 →
-    /// 辞書必須列の再検証 → `bind`（呼び出し元提供の最終束縛）→ [`Self::
-    /// run_select_plan`] による実行、という一連の手順を複製しない（第 2 の
-    /// 実行器を作らない設計。`docs/design/bound-plan-session-entry.md`
-    /// 参照）。
+    /// `USING PLAN('<query>')`（TASK-77・SQL-5）経路の共有骨格（TASK-186・NOSQL-2。
+    /// Issue #764）。[`Self::execute_validated_in_session`] の `Statement::Select`
+    /// アーム（SQL テキスト経由）と [`Self::execute_bound_plan_search_in_session`]
+    /// （NoSQL 表層の束縛済み `plan` 検索）がここへ委譲し、fail-closed 判定順序
+    /// （`LIMIT` 範囲検証 → 計画開始時のテーブル世代記録 → `pre_check` → 辞書必須列
+    /// `path`/`body` の事前検証〔`pre_check` より後。[`Self::run_explain_plan`] と同一の
+    /// 優先順位〕→ I/O〔LLM クエリ展開・再埋め込み〕→ 世代照合 → 辞書必須列の再検証 →
+    /// `bind` → [`Self::run_select_plan`] による実行）を複製しない
+    /// （`docs/design/bound-plan-session-entry.md` 参照）。
     ///
-    /// `pre_check` は I/O（LLM 呼び出し・再埋め込み）より前にスキーマ依存の
-    /// 検証（`USING MODE` リテラル・`VECTOR` 列の存在・投影列／`WHERE` 述語の
-    /// 事前束縛可能性）を行い、戻り値（`Result<(), _>`）は捨てる（呼び出し元
-    /// が必要な形状情報を自分で保持する。SQL アームは
-    /// [`crate::sql::using_plan::pre_check_bindable`] をそのまま委譲する）。
-    /// `bind` は I/O 完了後に取得し直した最新スキーマ上で最終
-    /// [`crate::sql::parser::BoundStatement`] を組み立てる（SQL アームは
-    /// [`crate::sql::using_plan::bind_expansion`] を委譲する）。
+    /// `pre_check`（I/O 前。`USING MODE` リテラル・`VECTOR` 列・投影列／`WHERE` 述語の
+    /// 事前束縛可能性。戻り値は捨てる）と `bind`（I/O 後に取得し直した最新スキーマ上で
+    /// 最終 [`crate::sql::parser::BoundStatement`] を組み立てる）は `read_txn` が開いている
+    /// 間に呼ばれるため、[`Self::execute_bound_scan_in_session`] と同じ理由で重い処理
+    /// （I/O・LLM 呼び出し）を closure 内で行わないこと。
     ///
     /// `dict_txn`（Issue #1353）が `Some` のとき、辞書構築と検索本体の行の読みを共有
     /// write トランザクションへ切り替える（明示トランザクション内で自トランザクションの
@@ -16840,11 +16658,6 @@ impl EngineCore {
     /// スナップショットから行う（トランザクション内は DDL 不可・単一ライタ保持のため
     /// BEGIN 以降不変で、世代は write_txn 側だけが進むため write_txn から読むと必ず不一致
     /// になる）。`None` は従来どおり。
-    ///
-    /// `pre_check`・`bind` はいずれも `read_txn` が開いている間（`pre_check`
-    /// は計画開始時のスキーマ取得直後、`bind` は I/O 完了後の再取得直後）に
-    /// 呼ばれる契約であり、[`Self::execute_bound_scan_in_session`] と同じ
-    /// 理由で重い処理（I/O・LLM 呼び出し）を closure 内で行わないこと。
     #[allow(clippy::too_many_arguments)]
     fn run_using_plan_select<Pre, Bind>(
         &self,
@@ -16874,7 +16687,7 @@ impl EngineCore {
             crate::sql::allowlist::SqlSurfaceError,
         >,
     {
-        // `LIMIT` の範囲検証（codex-review P1 指摘対応、PR #266 の踏襲）:
+        // `LIMIT` の範囲検証:
         // 高コスト処理・DB I/O より前に完結させる（untrusted 入力による
         // リソース増幅の防止。`bind` 側の検証は多層防御として残る）。
         crate::sql::parser::validate_search_limit_with(limit, &self.result_limits)?;
@@ -16898,21 +16711,18 @@ impl EngineCore {
 
         // 呼び出し元提供のスキーマ依存事前束縛検証（`USING MODE` リテラル・
         // `VECTOR` 列・投影列／`WHERE` 述語）を辞書必須列検証より先に行う
-        // （codex-review P1 指摘対応・PR #828。[`Self::run_explain_plan`]
-        // と同一の理由・同一の優先順位——`pre_check` が返し得る `42601`／
-        // `22000`／`54000` 系エラーが、辞書必須列を欠くテーブルに対しても
-        // `Self::run_explain_plan` 側と一致した優先順位で確定するよう揃える。
-        // 詳細は [`Self::run_explain_plan`] のドキュメント参照）。I/O より
-        // 前に完結させる。
+        // （[`Self::run_explain_plan`] と同一の理由・優先順位。`pre_check` が返し得る
+        // `42601`／`22000`／`54000` 系エラーが、辞書必須列を欠くテーブルに対しても
+        // `run_explain_plan` 側と一致した順で確定する）。I/O より前に完結させる。
         pre_check(&pre_check_schema, session.udfs())?;
 
         // 辞書必須列（`path`/`body`）の検証は `pre_check`（上記）より後に
-        // 行う（codex-review P1 指摘対応・PR #828）。
+        // 行う。
         dictionary_required_columns(&pre_check_schema)
             .map_err(crate::sql::allowlist::SqlSurfaceError::invalid_input)?;
 
         // `USING MODE` リテラルの解析はテーブル解決（上記 `read_txn_with_
-        // schema`）より後で行う（cursor[bot] 指摘対応・PR #827。テーブル
+        // schema`）より後で行う（テーブル
         // 未存在＋ mode リテラル不正の要求で `42P01` が `22000` より優先
         // される既存の fail-closed 順序契約を維持する）。SQL テキスト経由
         // では `pre_check`（`sql::using_plan::pre_check_bindable`）が同一
@@ -16981,28 +16791,25 @@ impl EngineCore {
         }
     }
 
-    /// 束縛済み検索計画（[`crate::sql::parser::BoundStatement`]）を単一
-    /// スナップショット上で実行する（TASK-186・NOSQL-2。Issue #764）。SQL
-    /// テキストを経由せず束縛済み計画を直接実行したい呼び出し元（`wire-server`
-    /// の NoSQL 表層 `search` op の `vector` 指定。TASK-175）向けのセッション
-    /// 対応エントリで、単一の `Storage` を `EngineCore` が所有したまま
-    /// [`Self::execute_sql_in_session`] の `Statement::Select` アーム（`ORDER
-    /// BY` 経由。`USING PLAN` は対象外——[`Self::execute_bound_plan_search_in_session`]
-    /// が別に担う）と同一のトランザクション・スキーマ・実行本体
-    /// （[`Self::run_select_plan`]）を共有する（第 2 の実行器を作らない設計。
-    /// `docs/design/bound-plan-session-entry.md` 参照）。
+    /// 束縛済み検索計画（[`crate::sql::parser::BoundStatement`]）を単一スナップショット上で
+    /// 実行する（TASK-186・NOSQL-2。Issue #764）。SQL テキストを経由せず束縛済み計画を
+    /// 直接実行したい呼び出し元（`wire-server` の NoSQL 表層 `search` op の `vector` 指定。
+    /// TASK-175）向けのセッション対応エントリで、[`Self::execute_sql_in_session`] の
+    /// `Statement::Select` アーム（`ORDER BY` 経由。`USING PLAN` は対象外で
+    /// [`Self::execute_bound_plan_search_in_session`] が担う）と同一のトランザクション・
+    /// スキーマ・実行本体（[`Self::run_select_plan`]）を共有する
+    /// （`docs/design/bound-plan-session-entry.md` 参照）。
     ///
-    /// 処理順は [`Self::execute_bound_scan_in_session`] と同一（(1) スキーマ
-    /// 取得、(2) `bind(&schema, udfs)` で束縛、(3) 対象テーブル一致検証、
-    /// (4) 実行）。`bind` は `read_txn` が開いている間に呼ばれるため、
-    /// closure は純粋・軽量に保つこと。`mode`（`precision`／`recall`）は
-    /// `bind` が返す [`crate::sql::parser::BoundStatement::mode`] にすでに
-    /// 解決済みの値として含まれている必要がある（NoSQL 表層には `SET
-    /// search_mode` 相当が無いため、呼び出し元が `mode::resolve_mode` 等で
-    /// 解決してから束縛する。`wire-server::http::query::search::bind_search`
-    /// 参照）。RLS 暗黙適用（RLS-7）は [`Self::run_select_plan`] が経由する
-    /// `execute_statement_with_cache` 側で行われ、本メソッド自身はテナント
-    /// 判定を一切行わない。
+    /// 処理順は [`Self::execute_bound_scan_in_session`] と同一（(1) スキーマ取得、
+    /// (2) `bind(&schema, udfs)` で束縛、(3) 対象テーブル一致検証、(4) 実行）。`bind` は
+    /// `read_txn` が開いている間に呼ばれるため、closure は純粋・軽量に保つこと。
+    /// `mode`（`precision`／`recall`）は `bind` が返す
+    /// [`crate::sql::parser::BoundStatement::mode`] に解決済みの値として含まれている必要が
+    /// ある（NoSQL 表層には `SET search_mode` 相当が無いため、呼び出し元が
+    /// `mode::resolve_mode` 等で解決してから束縛する。
+    /// `wire-server::http::query::search::bind_search` 参照）。RLS 暗黙適用（RLS-7）は
+    /// [`Self::run_select_plan`] が経由する `execute_statement_with_cache` 側で行われ、
+    /// 本メソッド自身はテナント判定を一切行わない。
     pub fn execute_bound_search_in_session<F>(
         &self,
         ctx: &PolicyContext,
@@ -17085,29 +16892,23 @@ impl EngineCore {
         }
     }
 
-    /// 束縛済み `plan` 検索（NoSQL 表層 `search` op の `plan` 指定。TASK-175・
-    /// NOSQL-2。Issue #764）を、SQL 表層の `USING PLAN('<query>')`
-    /// （TASK-77・SQL-5）と同一の fail-closed 判定順序・LLM 展開・再埋め込み・
-    /// RLS 暗黙適用（RLS-7）・`precision` fail-closed 契約（SEARCH-9）で実行
-    /// する。[`Self::run_using_plan_select`] へ委譲し、`bind` closure が
-    /// [`PlanSearchBinding`]（投影・フィルタのみ）を返す点だけが
-    /// [`crate::sql::using_plan::bind_expansion`] と異なる——`Ranking::
-    /// Hybrid`（再埋め込みベクトル・本文列インデックス・展開後クエリ文字列）
-    /// ・`mode` は本メソッドが `planned`（[`UsingPlanExpansionResult`]）から
-    /// 直接組み立て、NoSQL 表層からは差し替えられない。
+    /// 束縛済み `plan` 検索（NoSQL 表層 `search` op の `plan` 指定。TASK-175・NOSQL-2。
+    /// Issue #764）を、SQL 表層の `USING PLAN('<query>')`（TASK-77・SQL-5）と同一の
+    /// fail-closed 判定順序・LLM 展開・再埋め込み・RLS 暗黙適用（RLS-7）・`precision`
+    /// fail-closed 契約（SEARCH-9）で実行する。[`Self::run_using_plan_select`] へ委譲し、
+    /// `bind` closure が [`PlanSearchBinding`]（投影・フィルタのみ）を返す点だけが
+    /// [`crate::sql::using_plan::bind_expansion`] と異なる。`Ranking::Hybrid`
+    /// （再埋め込みベクトル・本文列インデックス・展開後クエリ文字列）・`mode` は本メソッドが
+    /// `planned`（[`UsingPlanExpansionResult`]）から直接組み立て、NoSQL 表層からは
+    /// 差し替えられない。
     ///
-    /// `bind` は `Fn`（`FnOnce` ではない）: [`Self::run_using_plan_select`]
-    /// の `pre_check`（I/O 前）・`bind`（I/O 後）の双方から同一の束縛ロジック
-    /// を 2 回呼ぶため（`pre_check` は投影・フィルタが対象スキーマ上で
-    /// 束縛可能かどうかだけを確認し、戻り値は捨てる。I/O 前拒否のための
-    /// 多層防御。`bind`〔本体〕はその戻り値を実際に使う）。`bind` が I/O
-    /// 前後で異なる結果を返す（非決定的）場合でも、I/O 完了後の呼び出し
-    /// 結果のみが実行に使われる契約（`pre_check` 側の戻り値は捨てるため）。
+    /// `bind` は `Fn`（`FnOnce` ではない）: [`Self::run_using_plan_select`] の `pre_check`
+    /// （I/O 前。投影・フィルタが対象スキーマ上で束縛可能かだけを確認し戻り値は捨てる。
+    /// I/O 前拒否のための多層防御）と `bind`（I/O 後）の双方から同一の束縛ロジックを
+    /// 2 回呼ぶため。`bind` が非決定的でも、実行に使われるのは I/O 完了後の呼び出し結果のみ。
     ///
-    /// `body_column_index`（本文列規約）は
-    /// [`crate::sql::using_plan::body_column_index`] を共有する
-    /// （`sql::using_plan::bind_expansion` と同一の列インデックス解決。
-    /// 第 2 の実装を作らない）。
+    /// `body_column_index`（本文列規約）は [`crate::sql::using_plan::body_column_index`]
+    /// を共有する（`sql::using_plan::bind_expansion` と同一の列インデックス解決）。
     #[allow(clippy::too_many_arguments)]
     pub fn execute_bound_plan_search_in_session<F>(
         &self,
@@ -17130,8 +16931,8 @@ impl EngineCore {
         // 検証に加え、engine 側でも独立に通す。NoSQL 表層の `search.rs::
         // bind_search` が既に同じ検証を通しているが、本メソッドが engine の
         // 公開 API として単独呼び出しされる場合の fail-closed 契約を維持）。
-        // `mode_literal`（`USING MODE` 相当の生リテラル）はここでは解析しない
-        // （cursor[bot] 指摘対応・PR #827）。`Self::run_using_plan_select` が
+        // `mode_literal`（`USING MODE` 相当の生リテラル）はここでは解析しない。
+        // `Self::run_using_plan_select` が
         // テーブル解決後に初めて解析することで、テーブル未存在＋ mode 値不正の
         // 要求で `42P01` が優先される SQL テキスト経由と同一の fail-closed
         // 順序を保つ。
@@ -17152,7 +16953,7 @@ impl EngineCore {
             |schema, udfs| {
                 // `VECTOR` 列の存在は LLM 展開・再埋め込み（高コスト I/O）より
                 // 前に確定させる（`sql::using_plan::pre_check_bindable` と同じ
-                // fail-closed 順序。codex-review 指摘対応・PR #827。`VECTOR`
+                // fail-closed 順序。`VECTOR`
                 // 列を持たないテーブルへの `vector` 指定検索が、プランナー・
                 // 埋め込みのコストを消費したうえで拒否される増幅を防ぐ）。
                 crate::sql::parser::vector_column(schema)?;
@@ -17390,7 +17191,7 @@ impl EngineCore {
     /// 同一のキャッシュ最適化を受ける（`sql::aggregate::execute_aggregate`
     /// 〔公開ラッパー・キャッシュ非経由〕とは意図的に差別化する）。
     ///
-    /// `max_result_bytes`（PR #1049 レビュー指摘 P0 対応）: 通常の（カーソル
+    /// `max_result_bytes`: 通常の（カーソル
     /// 非経由の）呼び出し元は [`crate::sql::aggregate::MAX_AGGREGATE_RESULT_BYTES`]
     /// （既存挙動を変えない大きな既定値）を渡す。[`Self::execute_cursor_inner_query`]
     /// だけが `DECLARE` の内側実行専用により小さい
@@ -17427,46 +17228,33 @@ impl EngineCore {
         )
     }
 
-    /// `EXPLAIN SELECT ... USING PLAN(...)`（SQL-6・TASK-78）の `Statement::
-    /// Explain` アームと、束縛済み計画向けセッション対応エントリ
-    /// [`Self::explain_bound_plan_in_session`]（TASK-186・NOSQL-10・
-    /// Issue #765）が共有する実行本体。fail-closed の手順順序（テーブル
-    /// 世代の事前記録 → 束縛検証（`plan` 欠落判定を含む。LLM I/O より前）→
-    /// `question`（`USING PLAN` 本文）の空文字・長さ上限検証 → 辞書必須列
-    /// 検証 → LLM クエリ展開・モード解決 → 世代の事後照合 → 辞書必須列の
-    /// 再検証 → 使用エンジン・ANN／SCALAR 静的判定 → `QUERY PLAN` 整形。
-    /// 束縛検証を辞書必須列検証より先に行う順序は codex-review P1 指摘対応・
-    /// PR #828、`question` 検証を束縛検証の直後・辞書必須列検証より前に置く
-    /// 順序は同 PR の追加 P1 指摘対応）はどちらの呼び出し元でも
-    /// ビット同一に保たれる（第 2 の実装を持たない）。
-    /// 検索本体（`hnsw_state` の `lookup`／`prepare_*`・
-    /// `SearchProvider::search`）はいずれの経路でも呼ばれない（`EXPLAIN`
-    /// は検索を実行しない契約。[`crate::sql::explain`] モジュールドキュメント
-    /// 参照）。
+    /// `EXPLAIN SELECT ... USING PLAN(...)`（SQL-6・TASK-78）の `Statement::Explain`
+    /// アームと、束縛済み計画向けセッション対応エントリ
+    /// [`Self::explain_bound_plan_in_session`]（TASK-186・NOSQL-10・Issue #765）が共有する
+    /// 実行本体。fail-closed の手順順序（テーブル世代の事前記録 → 束縛検証（`plan`
+    /// 欠落判定を含む。LLM I/O より前）→ `question`（`USING PLAN` 本文）の空文字・
+    /// 長さ上限検証 → 辞書必須列検証 → LLM クエリ展開・モード解決 → 世代の事後照合 →
+    /// 辞書必須列の再検証 → 使用エンジン・ANN／SCALAR 静的判定 → `QUERY PLAN` 整形）は
+    /// どちらの呼び出し元でもビット同一に保たれる（第 2 の実装を持たない）。
+    /// 検索本体（`hnsw_state` の `lookup`／`prepare_*`・`SearchProvider::search`）は
+    /// いずれの経路でも呼ばれない（[`crate::sql::explain`] モジュールドキュメント参照）。
     ///
-    /// `bind` は LLM I/O（`plan_query_with_mode` 内）より前、テーブル世代の
-    /// 事前記録直後に一度だけ呼ばれる。返す [`crate::sql::explain::
-    /// ExplainShape`] は `WHERE` 述語の構造のみから決まる値であり、以降の
-    /// LLM I/O・世代照合の影響を受けないため最後まで使い回してよい
-    /// （[`crate::sql::using_plan::pre_check_bindable`] の既存契約と同じ）。
+    /// `bind` は LLM I/O（`plan_query_with_mode` 内）より前、テーブル世代の事前記録直後に
+    /// 一度だけ呼ばれる。返す [`crate::sql::explain::ExplainShape`] は `WHERE` 述語の
+    /// 構造のみから決まる値で、以降の LLM I/O・世代照合の影響を受けないため最後まで
+    /// 使い回してよい。
     ///
-    /// `mode_literal`（`USING MODE` 相当の生リテラル）はテーブル解決
-    /// （最初の `read_txn_with_schema`）・`bind` 呼び出しより後で初めて
-    /// 解析する（cursor[bot] Bugbot 指摘対応・Issue #765 後続）。判定順序は
-    /// 「未知テーブル（`42P01`）が `mode` 値不正（`22000`）より優先される」
-    /// ことが契約であり、[`Self::run_using_plan_select`]（PR #827）と同一の
-    /// 順序を `EXPLAIN` 経路でも保つ。加えて `bind` を `mode_literal` 解析
-    /// より先に呼ぶことで、`plan` 欠落等 `bind` 自身が返す `42601` 系エラーが
-    /// `mode` 値不正（`22000`）より優先される（`vector`／`plan` の排他判定を
-    /// `mode` 解析より先に行う `search::bind_search` と同一の優先順位。
-    /// Cursor Bugbot 指摘対応）。呼び出し元（SQL `Statement::Explain` アーム・
-    /// [`Self::explain_bound_plan_in_session`]）はいずれも解析前の生
-    /// リテラルをそのまま渡すこと。
+    /// `mode_literal`（`USING MODE` 相当の生リテラル）はテーブル解決（最初の
+    /// `read_txn_with_schema`）・`bind` 呼び出しより後で初めて解析する。契約は「未知
+    /// テーブル（`42P01`）が `mode` 値不正（`22000`）より優先される」こと
+    /// （[`Self::run_using_plan_select`] と同一）、および `plan` 欠落等 `bind` 自身が返す
+    /// `42601` 系エラーが `mode` 値不正より優先されること（`search::bind_search` と同一）。
+    /// 呼び出し元（SQL `Statement::Explain` アーム・[`Self::explain_bound_plan_in_session`]）は
+    /// いずれも解析前の生リテラルをそのまま渡すこと。
     ///
-    /// エラー型 `E` は `E: From<SqlSurfaceError>` の境界のみを課す
-    /// （呼び出し元ごとに異なるエラー型を返せるようにするため。SQL アーム
-    /// 自身は blanket `impl<T> From<T> for T` により `E = SqlSurfaceError`
-    /// のまま変更なく動く）。
+    /// エラー型 `E` は `E: From<SqlSurfaceError>` の境界のみを課す（呼び出し元ごとに異なる
+    /// エラー型を返せるようにするため。SQL アームは blanket `impl<T> From<T> for T` により
+    /// `E = SqlSurfaceError` のまま動く）。
     #[allow(clippy::too_many_arguments)]
     fn run_explain_plan<F, E>(
         &self,
@@ -17514,58 +17302,40 @@ impl EngineCore {
             }
         };
 
-        // `VECTOR` 列の存在・投影列／`WHERE` 述語の事前束縛検証（`plan`
-        // 欠落判定を含む）を辞書必須列検証・LLM I/O（`plan_query_with_mode`）
-        // より前に完結させる（`Statement::Select` アームの `USING PLAN`
-        // 経路と同じ理由。加えて codex-review P1 指摘対応・PR #828:
-        // `bind`（[`crate::http::query::explain::execute`] の closure）が
-        // 返す `plan` 欠落エラー〔`42601`〕を辞書必須列検証〔`22000`〕より
-        // 先に確定させることで、`table` が存在し辞書必須列を欠くテーブルに
-        // 対して `plan` を省略した要求が、通常検索〔`search::bind_search`
-        // の `VectorAndPlanBothMissing`＝`42601`〕と同じ `wire_code` を
-        // 返す。`mode_literal` の解析（下記）より先にここで `bind` を呼ぶ
-        // ことで、既存テーブル・`plan` 欠落・`mode` 値不正が同時に揃う要求
-        // でも「`plan` 欠落（`42601`）が `mode` 値不正（`22000`）より優先
-        // される」順序——`vector`／`plan` の排他判定を `mode` 解析より先に
-        // 行う `search::bind_search`（`vector` 指定検索）と同一の優先順位
-        // ——を保つ）。
+        // `VECTOR` 列の存在・投影列／`WHERE` 述語の事前束縛検証（`plan` 欠落判定を含む）を
+        // 辞書必須列検証・LLM I/O（`plan_query_with_mode`）より前に完結させる
+        // （`Statement::Select` アームの `USING PLAN` 経路と同じ理由）。`bind`
+        // （[`crate::http::query::explain::execute`] の closure）が返す `plan` 欠落
+        // エラー〔`42601`〕を辞書必須列検証〔`22000`〕より先に確定させることで、`plan` を
+        // 省略した要求が通常検索（`search::bind_search` の `VectorAndPlanBothMissing`＝
+        // `42601`）と同じ `wire_code` を返す。`mode_literal` の解析（下記）より先に `bind`
+        // を呼ぶことで、`plan` 欠落（`42601`）が `mode` 値不正（`22000`）より優先される
+        // 順序（`search::bind_search` と同一）を保つ。
         let explain_shape = bind(&pre_check_schema, session.udfs())?;
 
-        // `question`（`USING PLAN` 相当の自然言語クエリ本文）の空文字・
-        // 長さ上限検証は `bind`（`plan` 欠落判定を含む）より後、辞書必須列
-        // 検証・LLM I/O（`plan_query_with_mode`）より前に行う（codex-review
-        // P1 指摘対応・PR #828 継続。[`Self::execute_bound_plan_search_in_
-        // session`] は呼び出し元（NoSQL 表層の `search.rs::execute`）が
-        // 常に `plan` 実在確認後にのみ呼ぶため engine 側で無条件に検証できる
-        // のに対し、[`Self::explain_bound_plan_in_session`] は `plan` 欠落時
-        // にも呼び出し元（`http/query/explain.rs::execute`）がプレースホルダ
-        // の空文字列を渡す設計（`bind` closure がテーブル解決後に初めて
-        // `plan` 欠落を判定する）ため、`bind` を先に呼ぶことで両者を区別
-        // する: `bind` が失敗する場合（`plan` 欠落＝プレースホルダ）は
-        // ここへ到達せず既存の `42601` 優先順位を保ったまま、`bind` が成功
-        // する場合（`plan` が実在——SQL `EXPLAIN` 経路は構文上常にこちら）
-        // に限り、その実在する `question` を検証する。これにより
-        // `explain_bound_plan_in_session` を NoSQL 表層の事前検証
-        // （`http/query/explain.rs::execute` の `validate_using_plan_question`
-        // 呼び出し）を経由せず直接呼ぶ経路でも、空文字列・64 KiB 超の
-        // `question` で LLM 呼び出しまで進んでしまうことを防ぐ（engine 公開
-        // API 単独でのエラー契約を通常検索〔`execute_bound_plan_search_in_
-        // session`〕と揃える）。SQL `EXPLAIN` 経路は字句解析時点
-        // （`Parser::parse_using_plan_clause`）で既に同じ検証を通過済みの
-        // `question` を渡すため、本呼び出しは常に成功し挙動を変えない。
+        // `question`（`USING PLAN` 相当の自然言語クエリ本文）の空文字・長さ上限検証は
+        // `bind`（`plan` 欠落判定を含む）より後、辞書必須列検証・LLM I/O
+        // （`plan_query_with_mode`）より前に行う。[`Self::execute_bound_plan_search_in_
+        // session`] は呼び出し元が常に `plan` 実在確認後にのみ呼ぶが、
+        // [`Self::explain_bound_plan_in_session`] は `plan` 欠落時にも呼び出し元
+        // （`http/query/explain.rs::execute`）がプレースホルダの空文字列を渡す設計
+        // （`bind` closure がテーブル解決後に初めて `plan` 欠落を判定する）のため、
+        // `bind` を先に呼んで区別する。`bind` が失敗する場合はここへ到達せず既存の
+        // `42601` 優先順位を保ち、成功する場合（`plan` が実在）に限り `question` を検証する。
+        // これにより NoSQL 表層の事前検証を経由せず直接呼ぶ経路でも、空文字列・64 KiB 超の
+        // `question` で LLM 呼び出しまで進まない（通常検索と同じエラー契約）。SQL `EXPLAIN`
+        // 経路は字句解析時点で同じ検証を通過済みのため、本呼び出しは常に成功する。
         crate::sql::allowlist::validate_using_plan_question(question)?;
 
-        // 辞書必須列（`path`/`body`）の検証は `bind`（`plan` 欠落判定を含む）
-        // より後に行う（codex-review P1 指摘対応・PR #828。SQL `EXPLAIN`
-        // 経路〔`Statement::Explain` アーム〕は `question` が構文上必ず
-        // `Some` のため `bind` が `plan` 欠落で失敗することはなく、本順序
-        // 変更はその経路の挙動を変えない）。
+        // 辞書必須列（`path`/`body`）の検証は `bind`（`plan` 欠落判定を含む）より後に
+        // 行う（SQL `EXPLAIN` 経路〔`Statement::Explain` アーム〕は `question` が
+        // 構文上必ず `Some` のため `bind` が `plan` 欠落で失敗することはなく、この順序は
+        // その経路の挙動を変えない）。
         dictionary_required_columns(&pre_check_schema)
             .map_err(crate::sql::allowlist::SqlSurfaceError::invalid_input)?;
 
         // `mode_literal` の解析はテーブル解決（上記 `read_txn_with_schema`）
-        // ・`bind`（上記）より後で行う（cursor[bot] Bugbot 指摘対応。上記
-        // ドキュメント参照）。
+        // ・`bind`（上記）より後で行う（上記ドキュメント参照）。
         let query_mode = match mode_literal {
             Some(literal) => Some(crate::sql::mode::SearchMode::parse_literal(literal)?),
             None => None,
@@ -17636,15 +17406,13 @@ impl EngineCore {
             .map_err(|e| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: format!("failed to read table generation: {e}"),
             })?;
-        // Issue #1066 PR #1155 codex-review P1 指摘・3 巡目対応: `post_check_txn`
-        // はここで drop せず [`Self::explain_engine_for`] へ渡すまで保持する
-        // （Issue #1153 の `resolve_scalar_index_target_in_txn` 呼び出しも同じ
-        // `post_check_txn` を使い、その後 `drop` するのは `explain_engine_for`
-        // 呼び出し後まで遅らせる）。世代照合済みの `post_check_schema` と同一
-        // スナップショットで索引宣言を読むことで、世代照合からここまでの間に
-        // 新たな `DROP INDEX`／`CREATE INDEX` がコミットされても、束縛に
-        // 使ったスキーマと異なる世代の索引宣言を注記しない（[`Self::
-        // explain_engine_for`] のドキュメンテーションコメント参照）。
+        // `post_check_txn` はここで drop せず [`Self::explain_engine_for`] へ渡すまで
+        // 保持する（Issue #1153 の `resolve_scalar_index_target_in_txn` 呼び出しも同じ
+        // `post_check_txn` を使い、drop は `explain_engine_for` 呼び出し後まで遅らせる）。
+        // 世代照合済みの `post_check_schema` と同一スナップショットで索引宣言を読むことで、
+        // 世代照合からここまでの間に新たな `DROP INDEX`／`CREATE INDEX` がコミットされても、
+        // 束縛に使ったスキーマと異なる世代の索引宣言を注記しない（[`Self::explain_engine_for`]
+        // のドキュメンテーションコメント参照）。
         if current_generation != planning_generation {
             return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "table generation changed during EXPLAIN USING PLAN query \
@@ -17658,10 +17426,9 @@ impl EngineCore {
         // カタログ）から解決する。`CREATE INDEX`／`DROP INDEX` は対象テーブルの
         // 世代を進める（`catalog::create_index`／`drop_index`）ため、世代一致は
         // 「この読み取りの宣言が `bind` 時点のスキーマと矛盾しない」ことを
-        // 保証する。`post_check_txn` はここでは drop しない（Issue #1066
-        // PR #1155 3 巡目対応で [`Self::explain_engine_for`] へも同じ
-        // スナップショットを渡す契約のため、そこまで生かし続ける。下記
-        // `explain_engine_for` 呼び出し直後にまとめて drop する）。
+        // 保証する。`post_check_txn` は [`Self::explain_engine_for`] へも同じ
+        // スナップショットを渡す契約のため、ここでは drop せず、下記
+        // `explain_engine_for` 呼び出し直後にまとめて drop する。
         // Issue #3550（V4・P0）: 確定済みスナップショットでない読み取り源（write txn）では、索引宣言・式索引・部分索引を
         // 引かない（実行側がこの読み取り源でスカラー索引・HNSW のキャッシュを使わない brute-force のため）。
         let target = match snapshot {
@@ -17777,11 +17544,10 @@ impl EngineCore {
             .scalar_prefilter,
             // Issue #474: `bind` が構文段のみから確定させた静的判定（LLM
             // I/O・世代照合の影響を受けない。上記コメントと同じ理由）に、
-            // Issue #1153 で索引宣言による対象列の絞り込みを反映する
-            // （`scalar_plan_under_target` が `PlainScan` へ降格させた場合、
-            // 直後の `explain_engine_for` の `scalar_names_eligible` 判定
-            // 〔`scalar_plan != PlainScan`〕も連動して索引名注記を出さなく
-            // なる。Issue #1066 PR #1155 codex-review P2 対応と矛盾しない）。
+            // 索引宣言による対象列の絞り込みを反映する（Issue #1153。
+            // `scalar_plan_under_target` が `PlainScan` へ降格させた場合、直後の
+            // `explain_engine_for` の `scalar_names_eligible` 判定
+            // 〔`scalar_plan != PlainScan`〕も連動して索引名注記を出さなくなる）。
             scalar_plan_with_reason.0,
             scalar_plan_with_reason.1,
             scalar_filter_column_names.as_deref(),
@@ -17801,59 +17567,13 @@ impl EngineCore {
         ))
     }
 
-    /// [`Self::run_explain_plan`]（`USING PLAN` 付き検索 EXPLAIN。TASK-78・
-    /// SQL-6）と [`Self::run_search_explain`]（`USING PLAN` なし検索 EXPLAIN。
-    /// Issue #922・SQL-27）が共有する `ExplainEngine` の組み立て（Issue #411・
-    /// Issue #474）。使用エンジン種別（`self.search_engine_kind()`）・ANN 静的
-    /// 判定（[`crate::sql::hnsw_cache::classify_ann_plan`]）を単一箇所へ
-    /// 集約し、`hnsw_state` の `lookup`／`prepare_*`（索引構築・統計加算という
-    /// 副作用を持つ）を一切呼ばず `is_some()` の有無だけを見る（検索本体を
-    /// 実行しない契約はどちらの呼び出し元でも不変）。
-    /// 戻り値の [`crate::sql::explain::ExplainIndexNames`]（Issue #1066・
-    /// TASK-206・INDEX-7）は `ann_plan:`／`scalar_plan:` 行への使用索引名注記。
-    /// HNSW ゲート判定（[`crate::catalog::hnsw_targeted_in_txn`]）と索引宣言
-    /// 読み取り（[`crate::catalog::explain_index_names_in_txn`]）を同一の
-    /// `read_txn`（同一スナップショット）から行い、トークンと索引名の食い違い
-    /// を作らない。`scalar_filter_columns`（`None` は「列名を確定できない」
-    /// ——`ExplainShape` の overflow・写像失敗いずれか——ことを表し、fail-closed
-    /// にスカラー索引名を出さない）は `metadata_filters` が参照する列の名前
-    /// （呼び出し元が束縛時スキーマで解決済み）。付与条件（対象外は空 `Vec`
-    /// のまま）:
-    /// - ann: `ann_plan` が `HnswFullVisible`／`HnswSubset` かつ
-    ///   `self.hnsw_scope == HnswScope::Declared` のときのみ、対象テーブルの
-    ///   `USING hnsw` 宣言すべて（`--hnsw-scope all` では適格性
-    ///   〔`catalog::hnsw_targeted_in_txn`〕が宣言の有無を見ず常に真になり、
-    ///   経路・Top-k が宣言の有無で変わらないのに `index=` 表示だけ変わる
-    ///   契約矛盾を避けるため、宣言があっても付けない。codex-review P1
-    ///   指摘対応・Issue #1066 PR #1155 2 巡目）
-    /// - scalar: 宣言の有効化スイッチ `self.hnsw_state.is_some()` が真・
-    ///   `scalar_plan` が `PlainScan` 以外・`scalar_filter_columns` が
-    ///   `Some` かつ非空・その全列がいずれかのスカラー宣言で被覆されている
-    ///   場合のみ（被覆されない列が 1 つでもあれば実行時は
-    ///   `FallbackNoIndex` で全走査に落ちるため索引使用を主張しない。
-    ///   トークン自体の実行時整合は #1153 の管轄）
-    ///
-    /// `read_txn`（Issue #1066 PR #1155 codex-review P1 指摘・3 巡目対応）は
-    /// 呼び出し元が `bind`（束縛）に使ったスキーマと同一の `read_txn_with_
-    /// schema` 由来のスナップショットをそのまま渡す（新規に `begin_read()`
-    /// し直さない）。索引宣言をここで独自に新しい読み取りトランザクションから
-    /// 読むと、束縛時と索引宣言取得時の間に `DROP INDEX`／`CREATE INDEX`／
-    /// テーブル再作成がコミットされた場合、旧スキーマで束縛した述語に新しい
-    /// 索引宣言の名前が付き実際の実行計画と食い違う（[`Self::run_explain_
-    /// plan`] の世代照合は `post_check_txn` とは別の txn を開き直す実装だと
-    /// この窓を塞がない）。呼び出し元はいずれも `bind` 用に開いた
-    /// `read_txn` を保持し続け、ここへ同じ参照を渡すことで束縛・索引宣言
-    /// 読み取りを単一スナップショットへ統一する。
-    /// `catalog::explain_index_names_in_txn`（索引カタログ全件走査）を呼ぶ
-    /// 唯一の経路（Issue #1066 codex-review P2 指摘対応・PR #1155 4 巡目）。
-    /// [`Self::explain_engine_for`]・[`Self::aggregate_explain_from_bound`] の
-    /// 両方がこれを経由することで、`explain_index_name_scans` カウンタが
-    /// 「索引名注記のためのカタログ走査が実際に行われた回数」を漏れなく計上
-    /// する（呼び出し元は事前に索引名が最終的に表示されるかを判定し、表示
-    /// しない場合はこのメソッド自体を呼ばない契約——判定式は各呼び出し元の
-    /// ドキュメンテーションコメント参照）。カウンタは observability 専用で
-    /// あり、戻り値・fail-closed 挙動は `catalog::explain_index_names_in_txn`
-    /// をそのまま透過する。
+    /// `catalog::explain_index_names_in_txn`（索引カタログ全件走査）を呼ぶ唯一の経路。
+    /// [`Self::explain_engine_for`]・[`Self::aggregate_explain_from_bound`] の両方が
+    /// これを経由することで、`explain_index_name_scans` カウンタが「索引名注記のための
+    /// カタログ走査が実際に行われた回数」を漏れなく計上する（呼び出し元は事前に索引名が
+    /// 最終的に表示されるかを判定し、表示しない場合はこのメソッド自体を呼ばない契約）。
+    /// カウンタは observability 専用で、戻り値・fail-closed 挙動は
+    /// `catalog::explain_index_names_in_txn` をそのまま透過する。
     fn read_explain_index_names_in_txn(
         &self,
         read_txn: &redb::ReadTransaction,
@@ -17864,6 +17584,33 @@ impl EngineCore {
         crate::catalog::explain_index_names_in_txn(read_txn, table)
     }
 
+    /// [`Self::run_explain_plan`]（`USING PLAN` 付き検索 EXPLAIN。TASK-78・SQL-6）と
+    /// [`Self::run_search_explain`]（`USING PLAN` なし検索 EXPLAIN。Issue #922・SQL-27）が
+    /// 共有する `ExplainEngine` の組み立て。使用エンジン種別（`self.search_engine_kind()`）・
+    /// ANN 静的判定（[`crate::sql::hnsw_cache::classify_ann_plan`]）を単一箇所へ集約し、
+    /// `hnsw_state` の `lookup`／`prepare_*`（索引構築・統計加算という副作用を持つ）は
+    /// 一切呼ばず `is_some()` の有無だけを見る（検索本体を実行しない契約）。
+    ///
+    /// 戻り値の [`crate::sql::explain::ExplainIndexNames`] は `ann_plan:`／`scalar_plan:`
+    /// 行への使用索引名注記（Issue #1066・TASK-206・INDEX-7）。HNSW ゲート判定と索引宣言
+    /// 読み取りを同一の `read_txn` から行い、トークンと索引名の食い違いを作らない。
+    /// `scalar_filter_columns`（`None` は列名を確定できない場合で、fail-closed に
+    /// スカラー索引名を出さない）は `metadata_filters` が参照する列名。
+    /// 付与条件（対象外は空 `Vec` のまま）:
+    /// - ann: `ann_plan` が `HnswFullVisible`／`HnswSubset` かつ
+    ///   `self.hnsw_scope == HnswScope::Declared` のときのみ、対象テーブルの
+    ///   `USING hnsw` 宣言すべて。`--hnsw-scope all` では適格性が宣言の有無を見ず
+    ///   常に真になり、経路が変わらないのに `index=` 表示だけ変わる契約矛盾を
+    ///   避けるため、宣言があっても付けない。
+    /// - scalar: `self.hnsw_state.is_some()` が真・`scalar_plan` が `PlainScan` 以外・
+    ///   `scalar_filter_columns` が `Some` かつ非空・その全列がいずれかのスカラー宣言で
+    ///   被覆されている場合のみ（被覆されない列があれば実行時は `FallbackNoIndex` で
+    ///   全走査に落ちるため索引使用を主張しない）。
+    ///
+    /// `read_txn` は呼び出し元が `bind` に使ったものと同一のスナップショットを渡す
+    /// （新規に `begin_read()` しない）。別の txn から索引宣言を読むと、束縛時との間に
+    /// `DROP INDEX`／`CREATE INDEX`／テーブル再作成がコミットされた場合、旧スキーマの
+    /// 述語に新しい索引名が付いて実際の実行計画と食い違う。
     #[allow(clippy::too_many_arguments)] // Issue #1066 で `scalar_filter_columns`・`read_txn` 追加により 9 引数。hnsw.rs と同じ方針で許容する。
     fn explain_engine_for<R: crate::storage::read_source::ReadSource>(
         &self,
@@ -17916,16 +17663,13 @@ impl EngineCore {
         // 通す（実行時判定と `EXPLAIN` 表示の乖離を作らない。`hnsw_state` の
         // `lookup`／`prepare_*` は呼ばない副作用なしの読み取り専用判定）。
         // `declarations_enabled == false`（opt-in なしの既定エンジン）では
-        // `hnsw_enabled` は常に `false`・索引名も常に空になるため、旧実装
-        // （`self.hnsw_state.is_some() && match begin_read() {..}` の短絡評価）
-        // と同じくカタログに一切触れない（advisor 指摘対応・Issue #1066:
-        // 索引名の組み立てを追加した際に txn を無条件で開くよう誤って変更
-        // すると、既定エンジンの EXPLAIN 毎に不要な索引カタログ全件走査
-        // （最大 `MAX_INDEX_COUNT` 件のデコード）という新規 I/O 副作用を生む）。
-        // 読み取りに使う txn は呼び出し元が `bind` に使った `read_txn`
-        // 引数（同一スナップショット。上記ドキュメンテーションコメント・
-        // Issue #1066 PR #1155 codex-review P1 指摘・3 巡目対応）をそのまま
-        // 使う（新規に `begin_read()` しない）。カタログ読み取り自体の失敗
+        // `hnsw_enabled` は常に `false`・索引名も常に空になるため、カタログに一切
+        // 触れない（txn を無条件で開くと、既定エンジンの EXPLAIN 毎に不要な索引
+        // カタログ全件走査〔最大 `MAX_INDEX_COUNT` 件のデコード〕という I/O 副作用を
+        // 生む）。
+        // 読み取りに使う txn は呼び出し元が `bind` に使った `read_txn` 引数
+        // （同一スナップショット。上記ドキュメンテーションコメント参照）を
+        // そのまま使う（新規に `begin_read()` しない）。カタログ読み取り自体の失敗
         // （走査上限超過・デコード失敗）は fail-closed に `false`
         // （brute-force 表示）・索引名なしへ倒す。
         // Issue #1979: ゲートは索引の距離種別と問い合わせの距離種別も照合する 3 状態
@@ -17964,19 +17708,18 @@ impl EngineCore {
             limit_omitted,
         );
 
-        // codex-review P1 指摘対応（Issue #1066 PR #1155）: `HnswScope::All` は
-        // `hnsw_targeted_in_txn` が宣言の有無を見ず常に `true` を返す（適格性が
-        // 宣言に依存しない）ため、宣言名を注記すると「宣言の追加・削除で実行
-        // 経路が変わらないのに使用索引名表示だけが変わる」という「使用索引を
-        // 示す」契約との矛盾を生む。`HnswScope::Declared` はテーブル単位の
-        // 適格性そのものが宣言の有無で決まる（catalog::hnsw_targeted_in_txn）
-        // ため、この scope に限り宣言名を「使用索引名」として注記する。
+        // `HnswScope::All` は `hnsw_targeted_in_txn` が宣言の有無を見ず常に `true` を
+        // 返す（適格性が宣言に依存しない）ため、宣言名を注記すると「宣言の追加・削除で
+        // 実行経路が変わらないのに使用索引名表示だけが変わる」という「使用索引を示す」
+        // 契約との矛盾を生む。`HnswScope::Declared` はテーブル単位の適格性そのものが
+        // 宣言の有無で決まる（catalog::hnsw_targeted_in_txn）ため、この scope に限り
+        // 宣言名を「使用索引名」として注記する。
         let ann_names_eligible = matches!(
             ann_plan,
             crate::sql::hnsw_cache::AnnPlan::HnswFullVisible
                 | crate::sql::hnsw_cache::AnnPlan::HnswSubset
         ) && hnsw_scope == crate::search_engine::HnswScope::Declared;
-        // Issue #1066 codex-review P2 指摘対応: `scalar_plan` の静的分類・列
+        // `scalar_plan` の静的分類・列
         // 被覆の前提条件（下記 `scalar_names_eligible`）は `index_decls` を
         // 読まなくても確定する。索引名を最終的に一切表示しない呼び出し
         // （述語なし・`HnswScope::All`・`PlainScan` 等）でもカタログ全件走査
@@ -18019,7 +17762,7 @@ impl EngineCore {
             Some(decls) if ann_names_eligible => decls.hnsw.clone(),
             _ => Vec::new(),
         };
-        // 2 巡目 codex-review P1 指摘対応（Issue #1066 PR #1155）: ここで付ける
+        // ここで付ける
         // 名前は `scalar_plan` の静的分類（`ScalarPlan::PlainScan` 以外）と
         // カタログ宣言による列被覆だけで決まる「宣言上の候補索引名」であり、
         // 実行側 `ScalarIndex::resolve_candidates` が選択度超過・候補取得
@@ -18174,31 +17917,26 @@ impl EngineCore {
         ))
     }
 
-    /// 束縛済み検索計画（[`crate::sql::parser::BoundStatement`]）から
-    /// `QUERY PLAN` 応答を組み立てる（Issue #948・NOSQL-16・SQL-27・
-    /// TASK-186）。[`Self::run_search_explain`]（SQL `EXPLAIN SELECT ...`
-    /// テキスト経由）と [`Self::explain_bound_search_in_session`]（NoSQL 表層の
-    /// `vector` 指定 `explain: true`。wire-server から呼ばれる）の両方が
-    /// この私的ヘルパーを共有することで、同じ意味の要求が SQL 経由・NoSQL
-    /// 経由のどちらでもビット同一の行を返す契約を構造として保証する
-    /// （第 2 の実装を作らない設計）。検索本体（`hnsw_state` の
-    /// `lookup`／`prepare_*`・`SearchProvider::search`）は呼ばない。`schema`
-    /// （Issue #1066）は `bound` を束縛したのと同一スキーマで、
-    /// `metadata_filters` の `column_index()` を索引名注記の被覆判定用の
-    /// 列名へ写像するために使う（`bound.table()` と同一テーブルであることは
-    /// 呼び出し元がいずれも `bind` 直後に呼ぶ契約により保証される）。
-    /// `read_txn`（Issue #1066 PR #1155 codex-review P1 指摘・3 巡目対応）は
-    /// `schema` を取得したのと同一の `read_txn_with_schema` 由来のスナップ
-    /// ショットで、[`Self::explain_engine_for`] へそのまま渡し索引宣言も
-    /// 同一スナップショットから読む（束縛時スキーマと索引宣言取得時の間に
-    /// `DROP INDEX`／`CREATE INDEX` がコミットされて食い違う窓を作らない）。
+    /// 束縛済み検索計画（[`crate::sql::parser::BoundStatement`]）から `QUERY PLAN` 応答を
+    /// 組み立てる（Issue #948・NOSQL-16・SQL-27・TASK-186）。
+    /// [`Self::run_search_explain`]（SQL `EXPLAIN SELECT ...` テキスト経由）と
+    /// [`Self::explain_bound_search_in_session`]（NoSQL 表層の `vector` 指定
+    /// `explain: true`）の両方がこの私的ヘルパーを共有することで、同じ意味の要求が
+    /// SQL 経由・NoSQL 経由のどちらでもビット同一の行を返す契約を構造として保証する。
+    /// 検索本体（`hnsw_state` の `lookup`／`prepare_*`・`SearchProvider::search`）は
+    /// 呼ばない。`schema` は `bound` を束縛したのと同一スキーマで、`metadata_filters` の
+    /// `column_index()` を索引名注記の被覆判定用の列名へ写像するために使う
+    /// （呼び出し元がいずれも `bind` 直後に呼ぶ契約により `bound.table()` と同一
+    /// テーブルであることが保証される）。`read_txn` は `schema` を取得したのと同一の
+    /// `read_txn_with_schema` 由来のスナップショットで、[`Self::explain_engine_for`] へ
+    /// そのまま渡し索引宣言も同一スナップショットから読む（束縛時スキーマと索引宣言取得
+    /// の間に `DROP INDEX`／`CREATE INDEX` がコミットされて食い違う窓を作らない）。
     ///
     /// 同じ `read_txn`／`schema`（Issue #1153・TASK-206・INDEX-7）から索引宣言
-    /// （[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）も
-    /// 解決し、`scalar_plan:` 表示を実行時の索引構築対象選択と一致させる
-    /// （[`crate::sql::scalar_index::scalar_plan_under_target`]。宣言で対象外に
-    /// なった列への述語は `PlainScan` へ補正され、直後の `explain_engine_for`
-    /// の索引名注記も連動して出なくなる）。
+    /// （[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）も解決し、
+    /// `scalar_plan:` 表示を実行時の索引構築対象選択と一致させる
+    /// （[`crate::sql::scalar_index::scalar_plan_under_target`]。宣言で対象外になった
+    /// 列への述語は `PlainScan` へ補正され、`explain_engine_for` の索引名注記も出なくなる）。
     fn search_explain_from_bound<R: crate::storage::read_source::ReadSource>(
         &self,
         ctx: &PolicyContext,
@@ -18868,40 +18606,27 @@ impl EngineCore {
         }
     }
 
-    /// 束縛済み集計計画（[`crate::sql::parser::BoundAggregate`]）から
-    /// `QUERY PLAN` 応答を組み立てる（Issue #948・NOSQL-16・SQL-27・
-    /// TASK-186）。[`Self::run_relational_explain_aggregate`]（SQL
-    /// `EXPLAIN SELECT <集計>` テキスト経由）と
-    /// [`Self::explain_bound_aggregate_in_session`]（NoSQL 表層の `aggregate`
-    /// op の `explain: true`）の両方が共有する（第 2 の実装を作らない設計）。
-    /// `classify_aggregate_access` 自体はテーブルスキーマと束縛結果・
-    /// `target`（後述）だけから静的判定する純粋関数のままだが、Issue #1066 で
-    /// `scalar_plan:` 行への使用索引名注記を追加したため、カタログ読み取り
-    /// （`self.storage`）が必要になり `&self` メソッドへ変更した
-    /// （`classify_aggregate_access` 自体の判定式は変えない）。`access_path` が
-    /// `ScalarIndexCandidates`（索引経由の候補削減が使える形）のときに限り、
-    /// `metadata_filters` の列がすべて対象テーブルのスカラー宣言で被覆されて
-    /// いるかを `read_txn`（Issue #1066 PR #1155 codex-review P1 指摘・
-    /// 3 巡目対応: `bind_aggregate` に使ったスキーマと同一の `read_txn_with_
-    /// schema` 由来スナップショット。新規に `begin_read()` し直さない）で
-    /// 判定する（ann は常に対象外——集計 EXPLAIN は `ann_plan:` 行を出さない）。
-    /// カタログ読み取り失敗・列名写像失敗は fail-closed に名前なしへ倒す。
-    /// ここで付ける名前も `search_explain_from_bound` の `scalar_names` と
-    /// 同じく「宣言上の候補索引名」であり、`ScalarIndex::resolve_candidates`
-    /// の実行時縮退（選択度超過・候補取得不能）は意図的に反映しない
-    /// （`scalar_index_names_for_columns` のドキュメンテーションコメント・
-    /// `docs/design/explain-search-engine-exposure.md`「決定 1」節参照）。
+    /// 束縛済み集計計画（[`crate::sql::parser::BoundAggregate`]）から `QUERY PLAN` 応答を
+    /// 組み立てる（Issue #948・NOSQL-16・SQL-27・TASK-186）。
+    /// [`Self::run_relational_explain_aggregate`]（SQL `EXPLAIN SELECT <集計>` テキスト経由）と
+    /// [`Self::explain_bound_aggregate_in_session`]（NoSQL 表層の `aggregate` op の
+    /// `explain: true`）の両方が共有する（第 2 の実装を作らない）。
+    /// `classify_aggregate_access` の判定自体はスキーマ・束縛結果・`target` だけによる
+    /// 静的判定だが、`scalar_plan:` 行への使用索引名注記のためカタログ読み取り
+    /// （`self.storage`）が必要で `&self` メソッドとしている。`access_path` が
+    /// `ScalarIndexCandidates` のときに限り、`metadata_filters` の列がすべて対象テーブルの
+    /// スカラー宣言で被覆されているかを、`bind_aggregate` に使ったスキーマと同一の
+    /// `read_txn_with_schema` 由来 `read_txn`（新規に `begin_read()` し直さない）で判定する
+    /// （ann は常に対象外。集計 EXPLAIN は `ann_plan:` 行を出さない）。カタログ読み取り失敗・
+    /// 列名写像失敗は fail-closed に名前なしへ倒す。付ける名前は「宣言上の候補索引名」で、
+    /// 実行時縮退（`ScalarIndex::resolve_candidates`）は意図的に反映しない
+    /// （`docs/design/explain-search-engine-exposure.md`「決定 1」節参照）。
     ///
-    /// `target`（Issue #1153・TASK-206・INDEX-7）: 呼び出し元が `bound` を
-    /// 束縛したのと同一のスナップショット（`read_txn`）から索引宣言
-    /// （[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）を
-    /// 解決し、[`crate::sql::aggregate::classify_aggregate_access`] へ渡す
-    /// （`ensure_scalar_index_snapshot` が実際に構築する索引の対象選択と
-    /// 一致させるため。`self.hnsw_state.is_some()` を「起動時 opt-in」の
-    /// 上位スイッチとして使うのは `sql::exec`／`sql::aggregate` と同じ）。
-    /// `target` により `access_path` 自体が `PlainScan`／`FullScan` 側へ
-    /// 補正され得るため、直後の索引名注記の可否判定（`ScalarIndexCandidates`
-    /// か）は必ずこの補正後の `access_path` を見る。
+    /// `target`（Issue #1153・TASK-206・INDEX-7）: 呼び出し元が `bound` を束縛したのと同一の
+    /// `read_txn` から索引宣言（[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）
+    /// を解決し、[`crate::sql::aggregate::classify_aggregate_access`] へ渡す（実際に構築する
+    /// 索引の対象選択と一致させるため）。`target` により `access_path` が `PlainScan`／
+    /// `FullScan` 側へ補正され得るため、索引名注記の可否判定は補正後の `access_path` を見る。
     fn aggregate_explain_from_bound<R: crate::storage::read_source::ReadSource>(
         &self,
         read_txn: &R,
@@ -19395,27 +19120,21 @@ impl EngineCore {
         )
     }
 
-    /// 束縛済み `USING PLAN` 検索計画の EXPLAIN（TASK-186・NOSQL-10。
-    /// Issue #765）。SQL の `Statement::Explain` アームと同一の私的ヘルパー
-    /// （[`Self::run_explain_plan`]）を共有し、検索本体は実行しない。SQL
-    /// テキストを経由せず束縛済み計画を実行したい呼び出し元（`wire-server`
-    /// の NoSQL 表層。TASK-175 のポインタ）向けのセッション対応エントリで、
-    /// [`Self::execute_bound_scan_in_session`]・[`Self::
-    /// execute_bound_aggregate_in_session`]（Issue #728）と同型の設計
+    /// 束縛済み `USING PLAN` 検索計画の EXPLAIN（TASK-186・NOSQL-10。Issue #765）。
+    /// SQL の `Statement::Explain` アームと同一の私的ヘルパー（[`Self::run_explain_plan`]）を
+    /// 共有し、検索本体は実行しない。SQL テキストを経由せず束縛済み計画を実行したい
+    /// 呼び出し元（`wire-server` の NoSQL 表層）向けのセッション対応エントリで、
+    /// [`Self::execute_bound_scan_in_session`] と同型
     /// （`docs/design/bound-plan-session-entry.md` 参照）。
     ///
-    /// `bind` のエラー型 `E` は上記 2 エントリと異なり
-    /// `E: From<crate::sql::allowlist::SqlSurfaceError>` というジェネリック
-    /// 境界を持つ——呼び出し元（wire-server）の binder が SQL 表層の束縛
-    /// ヘルパー（`sql::parser`）を経由して独自のエラー型（`search::
-    /// SearchError` 等）を返すため。
+    /// `bind` のエラー型 `E` は `E: From<crate::sql::allowlist::SqlSurfaceError>` という
+    /// ジェネリック境界を持つ。呼び出し元（wire-server）の binder が SQL 表層の束縛
+    /// ヘルパー（`sql::parser`）を経由して独自のエラー型を返すため。
     ///
-    /// `mode_literal`（`USING MODE` 相当の生リテラル）はここでは解析しない
-    /// （cursor[bot] Bugbot 指摘対応。[`Self::run_explain_plan`] がテーブル
-    /// 解決後に初めて解析することで、未知テーブル＋ `mode` 値不正の要求で
-    /// `42P01` が `22000` より優先される SQL テキスト経由と同一の
-    /// fail-closed 順序を保つ。[`Self::execute_bound_plan_search_in_session`]
-    /// と同じ設計）。
+    /// `mode_literal`（`USING MODE` 相当の生リテラル）はここでは解析しない。
+    /// [`Self::run_explain_plan`] がテーブル解決後に初めて解析することで、未知テーブル＋
+    /// `mode` 値不正の要求で `42P01` が `22000` より優先される SQL テキスト経由と同一の
+    /// fail-closed 順序を保つ（[`Self::execute_bound_plan_search_in_session`] と同じ設計）。
     pub fn explain_bound_plan_in_session<F, E>(
         &self,
         ctx: &PolicyContext,
@@ -19446,29 +19165,21 @@ impl EngineCore {
         )
     }
 
-    /// 束縛済み広域取得計画（[`crate::sql::parser::BoundScan`]）を単一
-    /// スナップショット上で実行する（TASK-186・NOSQL-3。Issue #728）。SQL
-    /// テキストを経由せず束縛済み計画を直接実行したい呼び出し元（`wire-server`
-    /// の NoSQL 表層。TASK-175／TASK-177 のポインタ）向けのセッション対応
-    /// エントリで、単一の `Storage` を `EngineCore` が所有したまま
-    /// [`Self::execute_sql_in_session`] の `Statement::Scan` アームと同一の
-    /// トランザクション・スキーマ・実行本体（[`Self::run_scan_plan`]）を共有する
-    /// （`&redb::ReadTransaction` を要求する [`crate::sql::scan::execute_scan`] へ
-    /// クレート外から直接到達する手段が無いための第 2 の実行器を作らない設計。
+    /// 束縛済み広域取得計画（[`crate::sql::parser::BoundScan`]）を単一スナップショット
+    /// 上で実行する（TASK-186・NOSQL-3。Issue #728）。SQL テキストを経由せず束縛済み計画を
+    /// 直接実行したい呼び出し元（`wire-server` の NoSQL 表層）向けのセッション対応エントリで、
+    /// [`Self::execute_sql_in_session`] の `Statement::Scan` アームと同一のトランザクション・
+    /// スキーマ・実行本体（[`Self::run_scan_plan`]）を共有する（第 2 の実行器を作らない。
     /// `docs/design/bound-plan-session-entry.md` 参照）。
     ///
     /// 処理順は (1) `table` のスキーマを取得（`bind` はまだ呼ばない）、
-    /// (2) `bind(&schema, session.udfs())` で束縛済み計画を得る、(3) 得られた
-    /// 計画の対象テーブルが `table` と一致するか検証する、(4) 実行——の順。
-    /// `bind` の戻り値が `Err` の場合はそのまま伝播する（engine 側で分類を
-    /// 変えない）。テーブル不存在は [`Self::read_txn_with_schema`] と同じ
+    /// (2) `bind(&schema, session.udfs())` で束縛済み計画を得る、(3) 得られた計画の
+    /// 対象テーブルが `table` と一致するか検証する、(4) 実行。`bind` の戻り値が `Err` の
+    /// 場合はそのまま伝播する。テーブル不存在は [`Self::read_txn_with_schema`] と同じ
     /// `UndefinedTable` へ丸め込む（SQL 経路と同一のエラー分類・露出範囲）。
     ///
-    /// `bind` は `read_txn` が開いている間に呼ばれる（RLS 実装のための単一
-    /// スナップショット契約〔Issue #56〕を守るため、スキーマ取得と束縛の間に
-    /// 別トランザクションを挟めない設計）。したがって呼び出し元の `bind`
-    /// closure は純粋・軽量に保つこと（I/O・LLM 呼び出し等の重い処理を
-    /// closure 内で行わない）。
+    /// `bind` は `read_txn` が開いている間に呼ばれる（単一スナップショット契約〔Issue #56〕）。
+    /// したがって `bind` closure は純粋・軽量に保つこと（I/O・LLM 呼び出し等を行わない）。
     pub fn execute_bound_scan_in_session<F>(
         &self,
         ctx: &PolicyContext,
@@ -19724,55 +19435,34 @@ impl EngineCore {
         Ok(self.aggregate_explain_from_bound(&read_txn, &schema, &bound))
     }
 
-    /// 束縛済み複数行 `INSERT` 計画（[`crate::sql::parser::BoundInsert`] の列）を
-    /// 単一スナップショット上で実行する（Issue #771・TASK-178・NOSQL-6）。
-    /// SQL テキストを経由せず、NoSQL 表層（`wire-server::http::query::insert`）が
-    /// `rows` 配列全体を 1 回の要求として書き込むためのセッション対応エントリで、
-    /// 設計判断は [`Self::execute_bound_scan_in_session`]・
-    /// [`Self::execute_bound_aggregate_in_session`]（Issue #728）と同型
-    /// （`docs/design/bound-plan-session-entry.md` 参照）。異なる点は書き込み系で
-    /// あるため binder closure が `read_txn` の下でスキーマのみを見て束縛し、
-    /// 実際の書き込みは束縛結果を使って別途 [`crate::sql::exec::execute_insert_batch`]
-    /// （独自の write トランザクション）へ委譲すること。
+    /// 束縛済み複数行 `INSERT` 計画（[`crate::sql::parser::BoundInsert`] の列）を単一
+    /// スナップショット上で実行する（Issue #771・TASK-178・NOSQL-6）。SQL テキストを
+    /// 経由せず NoSQL 表層（`wire-server::http::query::insert`）が `rows` 全体を 1 回の
+    /// 要求で書き込むセッション対応エントリ（設計は [`Self::execute_bound_scan_in_session`]
+    /// と同型。`docs/design/bound-plan-session-entry.md` 参照）。
     ///
     /// 判定順序（fail-closed。この順が契約）:
-    ///
-    /// 1. `operation_id` 必須化ガード（TASK-92・RECOVER-1）: `self.ledger_mode` が
-    ///    `operation_id` を要求する構成で `operation_id` が `None` なら
-    ///    [`crate::sql::allowlist::SqlSurfaceError::MissingOperationId`]（`23502`）。
-    ///    スキーマ取得・束縛より**前**に判定する（SQL 表層の
-    ///    `sql::allowlist::validate_insert` が構造検証段階で同じ順序を守るのと同じ
-    ///    理由。`sql/allowlist.rs::SqlSurfaceError::MissingOperationId` ドキュメント
-    ///    参照）。
-    /// 2. `row_count == 0` → [`crate::sql::allowlist::SqlSurfaceError::invalid_input`]
-    ///    （`22000`。`EngineCore::execute_insert_sql_batch` の「空バッチ拒否」と同じ
-    ///    契約）。
+    /// 1. `operation_id` 必須化ガード（TASK-92・RECOVER-1）: `self.ledger_mode` が要求する
+    ///    構成で `None` なら [`crate::sql::allowlist::SqlSurfaceError::MissingOperationId`]
+    ///    （`23502`）。スキーマ取得・束縛より**前**に判定する。
+    /// 2. `row_count == 0` → [`crate::sql::allowlist::SqlSurfaceError::invalid_input`]（`22000`）。
     /// 3. `--max-insert-rows`（指定時のみ）と④の早期判定（1 行 = 1 チャンク。
-    ///    `row_count > max_batch_chunks`）→ `54000`。①（`max_files_per_batch`）は
-    ///    行の形には掛けない（Issue #3308）。カタログ参照・束縛より前に判定する
-    ///    （`row_count` だけで判定できるため。coding-rust.md「不安全な設計 / DoS」対応）。
-    /// 4. [`Self::read_txn_with_schema`] で `table` のスキーマを取得（`bind` はまだ
-    ///    呼ばない）。テーブル不存在は `UndefinedTable`（`42P01`）。
-    /// 5. `bind(&schema)` で束縛済み `Vec<BoundInsert>` を得る（`read_txn` が開いて
-    ///    いる間に呼ぶ。[`Self::execute_bound_scan_in_session`] と同じ単一
-    ///    スナップショット契約）。戻り値の `table` が引数 `table` と一致し、
-    ///    `len() == row_count` であることを検証する（不一致は `22000`）。あわせて
-    ///    各 `BoundInsert.operation_id` が判定 1 で検査した引数 `operation_id` と
-    ///    一致することも検証する（不一致は同じく `22000`。判定 7 の実書き込みが
-    ///    `bounds[0].operation_id` を台帳キーとして再解決するため、判定 1 の
-    ///    早期ガードと実書き込みが異なる `operation_id` を使う fail-closed でない
-    ///    経路を閉じる）。
-    /// 6. ②③④（`batch_limits.rs`）: 各行のバイト量
-    ///    `Σ Text.len() + Vector.len() × size_of::<f32>()`（`checked_add`。`Null` は
-    ///    0）を `(0, row_bytes)` として `batch_limits::validate_row_batch_shape`（②③のみ）へ渡し
-    ///    （行形には「パス」が無いため `path_len` は常に 0）、
-    ///    `batch_limits::validate_chunk_total(row_count, ..)`（1 行 = 1 チャンクと
-    ///    みなす。INDEX-4 の「生成チャンク数」上限をここでは「行数」上限に読み替える）
-    ///    で判定する。いずれも `payload_too_large`（`54000`）。
-    /// 7. `read_txn` を drop してから
-    ///    [`crate::sql::exec::execute_insert_batch`]（独自の write トランザクション。
-    ///    `operation_id` の再解決を含む。単一行なら `execute_insert` へ委譲し
-    ///    SQL-10 と同一の台帳ハッシュ空間で再送判定される）を呼ぶ。
+    ///    `row_count > max_batch_chunks`）→ `54000`。①は行の形には掛けない。
+    ///    `row_count` だけで判定できるため、カタログ参照・束縛より前に行う
+    ///    （coding-rust.md「不安全な設計 / DoS」対応）。
+    /// 4. [`Self::read_txn_with_schema`] で `table` のスキーマを取得（`bind` はまだ呼ばない）。
+    ///    テーブル不存在は `UndefinedTable`（`42P01`）。
+    /// 5. `bind(&schema)` で束縛済み `Vec<BoundInsert>` を得る（`read_txn` が開いている間に
+    ///    呼ぶ）。戻り値の `table` が引数と一致し、`len() == row_count` で、各
+    ///    `BoundInsert.operation_id` が判定 1 の引数と一致することを検証する（不一致は
+    ///    `22000`。判定 1 と実書き込みが異なる `operation_id` を使う経路を閉じる）。
+    /// 6. ②③④: 各行のバイト量 `Σ Text.len() + Vector.len() × size_of::<f32>()`
+    ///    （`checked_add`。`Null` は 0）を `(0, row_bytes)` として
+    ///    `batch_limits::validate_row_batch_shape`（②③のみ）へ、
+    ///    `batch_limits::validate_chunk_total(row_count, ..)`（1 行 = 1 チャンク）で判定する。
+    ///    いずれも `payload_too_large`（`54000`）。
+    /// 7. `read_txn` を drop してから [`crate::sql::exec::execute_insert_batch`]
+    ///    （独自の write トランザクション。`operation_id` の再解決を含む）を呼ぶ。
     pub fn execute_bound_insert_in_session<F>(
         &self,
         ctx: &PolicyContext,
@@ -20032,7 +19722,7 @@ impl EngineCore {
             // 一致検証なしでは判定 1 が通過させた値と実書き込み（判定 7・
             // `sql::exec::execute_insert_batch` が `bounds[0].operation_id` を
             // 台帳キーとして再解決する）が異なる `operation_id` を使い得る
-            // （PR #823 Bugbot 指摘。`execute_insert_batch` 自身の
+            // （`execute_insert_batch` 自身の
             // 「全要素で `operation_id` が一致」検証だけでは、判定 1 の引数との
             // 食い違いまでは検出できない）。
             return Err(crate::sql::allowlist::SqlSurfaceError::invalid_input(
@@ -20054,7 +19744,7 @@ impl EngineCore {
         // 判定 7: 実書き込み（独自の write トランザクション）。`Some(&schema)`
         // （判定 4・5 で取得した束縛時点のスキーマ）を渡すことで、実書き込みが
         // write トランザクション内で改めて取得するスキーマとの不一致を fail-closed
-        // に検出する（codex-review P1 指摘・PR #823。`tenant::insert_typed_row_unchecked`
+        // に検出する（`tenant::insert_typed_row_unchecked`
         // のドキュメント参照。束縛後・書き込み前にテーブルが再定義され列順が
         // 入れ替わっても、値が誤った列へ保存されるのを防ぐ）。
         write(target, &bounds, &schema)
@@ -20985,37 +20675,28 @@ impl EngineCore {
         )
     }
 
-    /// NoSQL 表層 `update` op（束縛済み計画経由。TASK-186・NOSQL-12。Issue #876・
-    /// 対象ビヘイビア NOSQL-6・SQL-17・RECOVER-1／10）を SQL 表層
-    /// `UPDATE ... USING OPERATION_ID`（SQL-17・TASK-191）と**同一の実行器**
-    /// （[`crate::sql::exec::execute_update_with_schema`]）へ、SQL テキストを
-    /// 組み立てずに到達させるセッション入口（第 2 の実行器を作らない設計。
+    /// NoSQL 表層 `update` op（束縛済み計画経由。TASK-186・NOSQL-12。対象ビヘイビア
+    /// NOSQL-6・SQL-17・RECOVER-1／10）を SQL 表層 `UPDATE ... USING OPERATION_ID`
+    /// （SQL-17・TASK-191）と**同一の実行器**（[`crate::sql::exec::execute_update_with_schema`]）
+    /// へ、SQL テキストを組み立てずに到達させるセッション入口（
     /// [`Self::execute_bound_insert_in_session`] と同型）。呼び出し元
-    /// （`wire-server::http::query::update`）は `bind` closure の内側で JSON
-    /// `set` を [`crate::sql::allowlist::ValidatedUpdate`] へ写像したうえで
-    /// [`crate::sql::parser::bind_update`] を呼び、禁止列・重複列・未知列・
-    /// 型不一致の検査を engine 側の既存契約へ委譲する。
+    /// （`wire-server::http::query::update`）は `bind` closure 内で JSON `set` を
+    /// [`crate::sql::allowlist::ValidatedUpdate`] へ写像し [`crate::sql::parser::bind_update`]
+    /// を呼んで、禁止列・重複列・未知列・型不一致の検査を engine 側へ委譲する。
     ///
-    /// 判定順序（fail-closed。契約の一部）:
-    /// 1. `operation_id` 必須化ガード（TASK-92・RECOVER-1）: `self.ledger_mode`
-    ///    が要求する構成で `operation_id` が `None` なら
-    ///    [`crate::sql::allowlist::SqlSurfaceError::MissingOperationId`]
-    ///    （`23502`）。スキーマ取得より前に判定する
-    ///    （[`Self::execute_bound_insert_in_session`] 判定 1 と同じ理由）。
-    /// 2. [`Self::read_txn_with_schema`] で `table` のスキーマを取得する
-    ///    （`bind` はまだ呼ばない）。テーブル不存在は `UndefinedTable`
-    ///    （`42P01`）。
-    /// 3. `bind(&schema)` で束縛済み `BoundUpdate` を得る（`read_txn` が開いて
-    ///    いる間に呼ぶ）。戻り値の `table`／`operation_id` が引数と一致する
-    ///    ことを検証する（不一致は `22000`）。これは
-    ///    [`Self::execute_bound_insert_in_session`] 判定 5 と同じ多層防御で、
-    ///    判定 1 の早期ガードと判定 4 の実書き込みが異なる `operation_id` を
-    ///    使う fail-closed でない経路を閉じる（PR #823 Bugbot 指摘と同種）。
-    /// 4. `read_txn` を drop してから
-    ///    [`crate::sql::exec::execute_update_with_schema`]（独自の write
-    ///    トランザクション。束縛時点のスキーマ `Some(&schema)` を渡し、実行時の
-    ///    再定義競合を fail-closed に検出する。`execute_update_form` と同じ
-    ///    設計）を呼ぶ。
+    /// 判定順序（fail-closed）:
+    /// 1. `operation_id` 必須化ガード（TASK-92・RECOVER-1）: `self.ledger_mode` が要求する
+    ///    構成で `None` なら [`crate::sql::allowlist::SqlSurfaceError::MissingOperationId`]
+    ///    （`23502`）。スキーマ取得より前に判定する。
+    /// 2. [`Self::read_txn_with_schema`] で `table` のスキーマを取得する（`bind` は
+    ///    まだ呼ばない）。テーブル不存在は `UndefinedTable`（`42P01`）。
+    /// 3. `bind(&schema)` で束縛済み `BoundUpdate` を得る（`read_txn` が開いている間に
+    ///    呼ぶ）。戻り値の `table`／`operation_id` が引数と一致することを検証する
+    ///    （不一致は `22000`）。判定 1 のガードと判定 4 の実書き込みが異なる
+    ///    `operation_id` を使う経路を閉じる多層防御。
+    /// 4. `read_txn` を drop してから [`crate::sql::exec::execute_update_with_schema`]
+    ///    （独自の write トランザクション。束縛時点のスキーマ `Some(&schema)` を渡し、
+    ///    実行時の再定義競合を fail-closed に検出する）を呼ぶ。
     pub fn execute_bound_update_in_session<F>(
         &self,
         ctx: &PolicyContext,
@@ -21186,44 +20867,26 @@ impl EngineCore {
         }
     }
 
-    /// NoSQL 表層 `update` op の `filter`（述語形。TASK-186・NOSQL-12、
-    /// Issue #1062・対象ビヘイビア NOSQL-6・NOSQL-12・SQL-19・RECOVER-1／10／11）
-    /// を SQL 表層 `UPDATE ... WHERE <述語> USING OPERATION_ID`（SQL-19・
-    /// TASK-192）と**同一の実行本体**（[`Self::run_predicate_update`]）へ
-    /// 到達させるセッション対応の束縛済み入口（[`Self::
-    /// execute_bound_update_in_session`]（単一行形）と同型の closure 方式。
-    /// 第 2 の実行器を作らない設計）。
+    /// NoSQL 表層 `update` op の `filter`（述語形。TASK-186・NOSQL-12、Issue #1062・
+    /// SQL-19・RECOVER-1／10／11）を SQL 表層 `UPDATE ... WHERE <述語> USING
+    /// OPERATION_ID`（TASK-192）と**同一の実行本体**（[`Self::run_predicate_update`]）へ
+    /// 到達させるセッション対応の束縛済み入口（[`Self::execute_bound_update_in_session`]
+    /// と同型の closure 方式）。呼び出し元 `wire-server::http::query::update` は
+    /// `table`／`set` の識別子検査・`OperationId::parse`（`23502`）を済ませている前提。
     ///
-    /// 判定順序（fail-closed。呼び出し元 `wire-server::http::query::update`
-    /// は本メソッドへ到達する前に `table`／`set` の識別子検査・
-    /// `OperationId::parse`（`23502`）を済ませている前提）:
-    /// 1. `self.ledger_mode.resolve(operation_id)` による必須化ガード
-    ///    （`23502`。スキーマ取得より前）
+    /// 判定順序（fail-closed）:
+    /// 1. `ledger_mode.resolve(operation_id)` の必須化ガード（`23502`。スキーマ取得より前）
     /// 2. スキーマ取得（`42P01`）
-    /// 3. `bind` closure で SET 割当・`WHERE` 述語列を得る（呼び出し元は
-    ///    `wire-server::http::query::update::map_set_assignments` と
-    ///    `filter::bind_filter_where_predicates` を使う）
-    /// 4. `bind` が返した `WherePredicate` 列を検査する（等価・前方一致・範囲比較・
-    ///    `IN`・`BETWEEN`・`IS NULL`・列×数値リテラルの式比較・直接包む `Not`・
-    ///    `Or` のみ許可し、空列を含むそれ以外〔`PredicateCall`／`BoolColumn`／
-    ///    `Not(Not)` 等／`InSubquery`／`Exists`〕は `42601` で拒否。
-    ///    [`reject_unsupported_predicate_dml_forms`] 参照）
-    /// 5. ガード済みの `operation_id`（`bind` closure の外で確定済みの
-    ///    引数そのもの）から [`crate::sql::allowlist::ValidatedPredicateUpdate`]
-    ///    を engine 内部で構築する（`pub(crate)` フィールドへの struct
-    ///    リテラルで構築するため公開コンストラクタは追加しない。
-    ///    `bound.operation_id` との一致検証（[`Self::
-    ///    execute_bound_update_in_session`] 判定 3 参照）は、本メソッド自身が
-    ///    `operation_id` から直接 [`crate::sql::allowlist::
-    ///    ValidatedPredicateUpdate::operation_id`] を組み立てるため不要
-    ///    ——`bind` closure は `operation_id` を運ばない契約にする）
-    /// 6. `read_txn` を drop してから共通本体（[`Self::run_predicate_update`]）
-    ///    へ渡す
+    /// 3. `bind` closure で SET 割当・`WHERE` 述語列を得る
+    /// 4. 述語列の検査。等価・前方一致・範囲比較・`IN`・`BETWEEN`・`IS NULL`・列×数値
+    ///    リテラルの式比較・直接包む `Not`・`Or` のみ許可し、空列を含むそれ以外は
+    ///    `42601` で拒否（[`reject_unsupported_predicate_dml_forms`] 参照）
+    /// 5. ガード済みの `operation_id` から [`crate::sql::allowlist::ValidatedPredicateUpdate`]
+    ///    を engine 内部で構築する（`bind` closure は `operation_id` を運ばない契約）
+    /// 6. `read_txn` を drop してから共通本体へ渡す
     ///
-    /// UDF レジストリは [`crate::sql::udf_call::UdfRegistry::default()`] を
-    /// 渡す（NoSQL 表層にはセッション UDF が無く、wire 層は列×数値リテラルの比較に
-    /// 限って `Expression` 述語を生成する——判定 4 が `Expr::Call` を拒否することの
-    /// 前提でもある）。
+    /// UDF レジストリは [`crate::sql::udf_call::UdfRegistry::default()`] を渡す
+    /// （NoSQL 表層にはセッション UDF が無く、判定 4 が `Expr::Call` を拒否する前提）。
     pub fn execute_bound_predicate_update_in_session<F>(
         &self,
         ctx: &PolicyContext,
@@ -21783,8 +21446,7 @@ impl EngineCore {
 
     /// `--max-insert-rows`（`self.dml_limits.max_insert_rows_per_statement`）を、
     /// `stmt.rows.len()`（`ValidatedInsert` の行数。単一行形も `rows.len() == 1`
-    /// として同じ形を持つ）に対して**実行時にも**検査する（codex-review P1
-    /// 指摘・PR #1122）。
+    /// として同じ形を持つ）に対して**実行時にも**検査する。
     ///
     /// 行数上限は本来 `sql::allowlist::Parser::parse_insert`（構文解析段）が
     /// 判定する契約だが、`validate_insert`（`pub fn`。`max_insert_rows: None`
@@ -21829,7 +21491,7 @@ impl EngineCore {
     /// `execute_insert_form`・`execute_insert_returning_form`（`RETURNING` 付き。
     /// Issue #873・SQL-21）の `RowBatch` 分岐がいずれも束縛済み `bounds` に対して
     /// 同一の判定（[`Self::validate_insert_batch_byte_and_chunk_limits`] への委譲）を
-    /// 行う重複を解消する（codex-review Low 指摘・PR #873）。①（`max_files_per_batch`）
+    /// 行う重複を解消する。①（`max_files_per_batch`）
     /// は行の形には掛けない（Issue #3308）。
     fn validate_merge_insert_groups_limits(
         &self,
@@ -21923,8 +21585,7 @@ impl EngineCore {
                     // を含む）。要素本文のみを積算すると、例えば空文字列
                     // 1,024 個の配列がここでは 0 バイトとして扱われる一方、
                     // 実エンコードでは要素長フィールドだけで 4 KiB 超を消費し
-                    // INDEX-4 の行別・バッチ合計バイト上限を迂回できてしまう
-                    // （codex-review P1 指摘・PR #1011）。
+                    // INDEX-4 の行別・バッチ合計バイト上限を迂回できてしまう。
                     crate::row_codec::Value::Array(array_value) => {
                         let entry_len = crate::row_codec::scalar_array_entry_len(
                             array_value.elem(),
@@ -21963,7 +21624,7 @@ impl EngineCore {
             // 採番の印（`nextval`／`currval`・`DEFAULT nextval`）の列は仮値 `Null`（0 バイト計上）で
             // 運ばれるが、書き込み時は整数 1 値が入る。採番せずに固定幅の上限（BIGINT 相当の 8 バイト。
             // SMALLINT／INTEGER 列でも上限側へ倒す fail-closed）を計上し、INDEX-4 の行別・バッチ合計
-            // バイト上限を迂回できないようにする（Issue #1690・codex-review P1）。
+            // バイト上限を迂回できないようにする。
             for volatile in &bound.volatile_default_columns {
                 if matches!(
                     volatile,
@@ -21992,27 +21653,17 @@ impl EngineCore {
 
     /// `USING PLAN('<query>')`（TASK-77・SQL-5）経路のうち、スキーマに依存しない
     /// I/O 部分（LLM によるクエリ展開・再埋め込み）だけを行う。呼び出し元は
-    /// [`Self::run_using_plan_select`]（SQL テキスト経由の `Statement::Select`
-    /// アーム・束縛済み `plan` 検索〔`Self::execute_bound_plan_search_in_session`。
-    /// TASK-186・NOSQL-2・Issue #764〕の双方が共有する骨格）のみ。`self.embedder`／
-    /// `self.query_planner` はいずれも private フィールドで `sql::using_plan`
-    /// （束縛の純粋なロジックのみを持つ）からは不可視なため、これらへアクセスする
-    /// 処理（LLM 展開・再埋め込みの実行そのもの）は本メソッドに置く。
+    /// [`Self::run_using_plan_select`]（SQL テキスト経由の `Statement::Select` アーム・
+    /// 束縛済み `plan` 検索〔`Self::execute_bound_plan_search_in_session`。TASK-186・
+    /// NOSQL-2・Issue #764〕の双方が共有する骨格）のみ。`self.embedder`／
+    /// `self.query_planner` は private で `sql::using_plan` から不可視なため、LLM 展開・
+    /// 再埋め込みの実行は本メソッドに置く。
     ///
-    /// `query_mode`（`USING MODE`／`search.mode` リテラルの解決済み値）は
-    /// 呼び出し元が事前に解析して渡す（SQL テキスト経由は `ValidatedStatement::
-    /// search_mode()` を、NoSQL 表層は `PlanSearch::query_mode()` を、
-    /// いずれも呼び出し元が本メソッド呼び出し前に解析済み。以前は本メソッド内
-    /// （末尾。I/O 完了後）で `ValidatedStatement` から直接解析していたが、
-    /// `ValidatedStatement` を要求しない形へ一般化するため呼び出し元へ委譲した。
-    /// 呼び出し元はいずれも I/O 前の事前束縛検証で同一リテラルを既に検証済みの
-    /// ため、ここでの解析結果は変わらない）。
-    ///
-    /// 列インデックス解決（`sql::using_plan::bind_expansion`）は本メソッドに含めない
-    /// （codex-review P1 指摘対応。呼び出し元が本メソッドの結果を使って I/O 完了後に
-    /// 取得し直した最新スキーマ・`read_txn` の下で `bind_expansion` を呼ぶことで、
-    /// I/O 中の DDL によるスキーマ食い違いを避ける。上記呼び出し元アームの
-    /// ドキュメント参照）。
+    /// - `query_mode`: `USING MODE`／`search.mode` リテラルの解決済み値。呼び出し元が
+    ///   I/O 前の事前束縛検証で解析して渡す。
+    /// - 列インデックス解決（`sql::using_plan::bind_expansion`）は含めない。呼び出し元が
+    ///   I/O 完了後に取得し直した最新スキーマ・`read_txn` の下で呼ぶことで、I/O 中の
+    ///   DDL によるスキーマ食い違いを避ける。
     ///
     /// fail-closed: プランナー未注入・埋め込み未注入・展開失敗・再埋め込み失敗は
     /// いずれも [`crate::sql::allowlist::SqlSurfaceError::Internal`]（`XX000`。ERR-2
@@ -22036,8 +21687,8 @@ impl EngineCore {
 
         // `plan_query`（辞書スナップショット構築＋ LLM 呼び出し、高コスト I/O）より
         // 前に、展開前の原質問（`query_planner::sanitize_question` を通した後）だけで
-        // 疎側の入力上限（`sparse::validate_query_bounds`）を満たせるか検証する
-        // （codex-review P1 + Cursor Bugbot Medium 指摘対応、PR #266）。展開は検索語を
+        // 疎側の入力上限（`sparse::validate_query_bounds`）を満たせるか検証する。
+        // 展開は検索語を
         // 追加するだけで既存の語を減らさないため、原質問の時点で `MAX_QUERY_BYTES`・
         // `MAX_QUERY_TERMS` を超える場合、展開後の検証（本メソッド末尾。多層防御として
         // 残す）まで待っても絶対に成功しえない。特に `MAX_QUESTION_CHARS` 文字以内の
@@ -22061,7 +21712,7 @@ impl EngineCore {
             })?;
 
         // PLAN-10 ポインタ: 密側（再埋め込み）と疎側（`hybrid_search` の全文検索側）は
-        // 別々のテキストを使う（codex-review P1 指摘対応、PR #266）。密側は
+        // 別々のテキストを使う。密側は
         // `query_planner::render_reembedding_text` が課す既存の再埋め込み規則
         // （固定接頭辞 `search_query: `・`MAX_SEARCH_TERMS`/`MAX_TERM_LEN` による
         // 検索語の防御的上限）に必ず従わせる。`sql::using_plan::expanded_query_text`
@@ -22074,8 +21725,8 @@ impl EngineCore {
 
         // 疎側 `hybrid_search`（`sparse::SparseIndex::search`/`search_within`）が
         // 課すクエリ入力検証（`MAX_QUERY_BYTES`・`MAX_QUERY_TERMS`）を、密側の
-        // 再埋め込み（`embedder.embed_batch`、高コスト I/O）より前に行う
-        // （codex-review P1 指摘対応、PR #266）。`expanded_query_text` は原質問
+        // 再埋め込み（`embedder.embed_batch`、高コスト I/O）より前に行う。
+        // `expanded_query_text` は原質問
         // （最大 `MAX_QUESTION_CHARS` 文字）＋展開検索語（最大 `MAX_SEARCH_TERMS` 件 ×
         // `MAX_TERM_LEN` 文字）を無条件に連結するため、CJK のような多バイト文字を
         // 多用する展開結果では文字数上限内でも結合後のバイト長が `MAX_QUERY_BYTES` を
@@ -22106,13 +21757,11 @@ impl EngineCore {
             })?;
         // 要求は 1 件（`dense_query_text` の 1 要素スライス）のため、応答も
         // 厳密に 1 件でなければ untrusted な `Embedder` 実装の契約違反として
-        // fail-closed に拒否する（codex-review P1 指摘対応、PR #266）。
-        // 以前は `into_iter().next()` で先頭 1 件のみを黙って採用しており、
-        // 複数ベクトルを返す契約違反応答を成功として扱っていた。
-        // `query_planner::reembed_expansion` が課す同種の検証
-        // （`vectors.len() != 1` を `EmbedError::InvalidResponse` で拒否）と
-        // 揃えつつ、本メソッドの既存エラー契約（`SqlSurfaceError::Internal`・
-        // `XX000`）は変えない最小差分とする。
+        // fail-closed に拒否する。先頭 1 件だけを黙って採用すると、複数ベクトルを返す
+        // 契約違反応答を成功として扱ってしまう。`query_planner::reembed_expansion` が
+        // 課す同種の検証（`vectors.len() != 1` を `EmbedError::InvalidResponse` で拒否）と
+        // 揃えつつ、本メソッドの既存エラー契約（`SqlSurfaceError::Internal`・`XX000`）は
+        // 変えない。
         if embedded.len() != 1 {
             return Err(crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "embedder returned unexpected vector count for USING PLAN query"
@@ -22131,10 +21780,7 @@ impl EngineCore {
         // は呼び出し元が既に解析済み（本メソッドのドキュメント参照）。
         // TASK-164（PLAN-11）: プランナー推定（`expansion.mode_hint`）も優先順位
         // 解決へ含める（明示指定〔クエリ句・セッション変数〕> プランナー推定 >
-        // 既定。codex-review P1 指摘対応: 従来はここで `resolve_mode` を使い
-        // `expansion.mode_hint` を素通しで捨てていたため、明示指定もセッション
-        // 設定もない `USING PLAN` クエリでプランナーが `precision` と推定しても
-        // 常に既定の `recall` になっていた）。
+        // 既定。`resolve_mode` では `mode_hint` を捨ててしまうため使わない）。
         let resolved_mode = crate::sql::mode::resolve_mode_with_planner(
             query_mode,
             session.search_mode(),
@@ -22322,7 +21968,7 @@ impl EngineCore {
     /// [`Self::operation_recorded`] と同じく台帳テーブルへ一切触れず
     /// [`LastOperationLookup::NoLedger`] を返す（`NotFound` へ丸めない）。
     /// `LastOperationLookup::Unavailable` を返すべきケースについては
-    /// `recovery::ledger` モジュールドキュメント参照（codex-review P1 指摘対応）。
+    /// `recovery::ledger` モジュールドキュメント参照。
     /// `VectorCore` trait へは昇格しない（`operation_recorded` と同じ理由。
     /// `core-api-check` の対象外）。
     pub fn last_operation_id(
@@ -22340,8 +21986,8 @@ impl EngineCore {
             LastOperationRaw::NotFound => LastOperationLookup::NotFound,
             // `last_op` テーブル導入（TASK-98）前の DB に旧 `op_ledger` 記録だけが
             // 残っているケース。正確な最終 `operation_id` を復元できないため
-            // `NotFound` へ丸めず fail-closed に区別する（codex-review P1 指摘対応。
-            // `LastOperationLookup::Unavailable` のドキュメント参照）。
+            // `NotFound` へ丸めず fail-closed に区別する
+            // （`LastOperationLookup::Unavailable` のドキュメント参照）。
             LastOperationRaw::LegacyLedgerWithoutLastOp => LastOperationLookup::Unavailable,
         })
     }
@@ -22390,27 +22036,21 @@ impl EngineCore {
         k: usize,
         snapshot: Arc<PrefilterSnapshot>,
     ) -> Result<Vec<SearchHit>, CoreError> {
-        // Issue #409: `hnsw_state`（`SearchEngineKind::Hnsw` opt-in 構築時のみ
-        // `Some`。TASK-131・CORE-9）が張られている場合、`sql::exec` のフィルタ
-        // なし DISTANCE クエリ（`FullVisible` 形状）と同じ HNSW 世代整合キャッシュ
-        // 結線を Rust API（`VectorCore::search`）経由の検索へも適用する
-        // （`rls.rs::PrefilterSnapshot::search_with_hnsw` のドキュメント参照。
-        // テナント境界・fail-closed 契約は `search_with` と同一のまま不変）。
-        // 契約変更の経緯（旧: Rust API は常にキャッシュを迂回していた）は
-        // `tests/hnsw_cache.rs::rust_api_search_bypasses_cache_and_matches_default_engine_via_fallback`
-        // の docstring・`docs/design/hnsw-rls-cardinality-switch.md` 参照。
-        // Issue #1065: 起動時 opt-in（`hnsw_state.is_some()`）に加え、テーブル
-        // 単位の適格性ゲート（`catalog::hnsw_targeted_in_txn`。`sql::exec` の
-        // `hnsw_enabled` と同一の判定。`self.hnsw_scope` が `Declared` なら
-        // `USING hnsw` 宣言テーブルのみ。他テーブルの宣言に影響されず、索引
-        // カタログを読み取れない場合は `false`）も満たす場合のみ HNSW 経路へ進む。この判定専用に新規の
-        // read txn を開く（検索本体の `search_with_hnsw`／`search_with` は
-        // 内部で別途 txn を開くため、ここでの読み取りは判定用の一時的なもの）。
-        // 読み取り失敗は fail-closed に「対象外」（brute-force）へ倒す。
-        // `hnsw_state.is_none()`（起動時 opt-in なしの既定デプロイ）では
-        // この read txn 自体を開かない――HNSW opt-in が無効な限り
-        // `search_with_hnsw` 経路には絶対に進まないため、判定用の読み取りは
-        // 無駄なホットパスコストにしかならない（既定デプロイの回帰防止）。
+        // `hnsw_state`（`SearchEngineKind::Hnsw` opt-in 構築時のみ `Some`。
+        // TASK-131・CORE-9）が張られている場合、`sql::exec` のフィルタなし DISTANCE
+        // クエリ（`FullVisible` 形状）と同じ HNSW 世代整合キャッシュ結線を Rust API
+        // （`VectorCore::search`）経由の検索へも適用する（`rls.rs::
+        // PrefilterSnapshot::search_with_hnsw` のドキュメント参照。テナント境界・
+        // fail-closed 契約は `search_with` と同一）。詳細は
+        // `docs/design/hnsw-rls-cardinality-switch.md` 参照。
+        // 起動時 opt-in（`hnsw_state.is_some()`）に加え、テーブル単位の適格性ゲート
+        // （`catalog::hnsw_targeted_in_txn`。`sql::exec` の `hnsw_enabled` と同一の判定。
+        // `self.hnsw_scope` が `Declared` なら `USING hnsw` 宣言テーブルのみ。他テーブルの
+        // 宣言に影響されず、索引カタログを読み取れない場合は `false`）も満たす場合のみ
+        // HNSW 経路へ進む。この判定専用に新規の read txn を開く。読み取り失敗は
+        // fail-closed に「対象外」（brute-force）へ倒す。`hnsw_state.is_none()`
+        // （既定デプロイ）ではこの read txn 自体を開かない（HNSW 経路には進まないため
+        // 判定用の読み取りはホットパスコストにしかならない）。
         let (hnsw_targeted, gate_generation, hnsw_build_options) = if self.hnsw_state.is_none() {
             (false, None, None)
         } else {
@@ -22440,25 +22080,19 @@ impl EngineCore {
         };
         // 上記ゲート用 read txn はここで既に閉じている。判定〜`search_with_hnsw`
         // 呼び出しの間に別の書き込み（索引カタログの変更を含む、テーブルを問わない
-        // 任意のコミット）が挟まると、`hnsw_targeted` はもう最新のカタログ状態
-        // （読み取り可否）を反映せず、古い判定 `true` のまま HNSW 経路（`search_with_hnsw` 内部の
-        // `sql::hnsw_cache::search_or_fallback`）へ進み得る（codex-review P1
-        // 指摘・PR #1124）。`search_with_hnsw` 自身の世代照合（`built_generation`
-        // との比較）はスナップショット構築時点からの失効しか検出せず、この判定〜
-        // 呼び出し間の失効を必ずしも捉えない。ここで判定時に読んだストレージ世代
+        // 任意のコミット）が挟まると、`hnsw_targeted` は最新のカタログ状態（読み取り
+        // 可否）を反映せず、古い判定 `true` のまま HNSW 経路（`search_with_hnsw` 内部の
+        // `sql::hnsw_cache::search_or_fallback`）へ進み得る。`search_with_hnsw` 自身の
+        // 世代照合（`built_generation` との比較）はスナップショット構築時点からの失効
+        // しか検出せず、この間の失効を捉えない。ここで判定時に読んだストレージ世代
         // （`gate_generation`）を呼び出し直前に再照合し、その間に何か 1 件でも
-        // コミットされていれば `hnsw_targeted` を強制的に `false` へ倒して
-        // brute-force 側（`snapshot.search_with`）へ縮退させる（fail-closed。
-        // 縮退先は既存の非 HNSW 経路そのままで、近似ではなく厳密な結果になる）。
-        // Issue #1154: `index_catalog_gate_cache` のキーは索引カタログ専用世代へ
-        // 切り替えたが、この再照合はあえてストレージ全体世代
-        // （`current_generation`）のまま据え置く。ここは「判定〜呼び出しの間に
-        // "何か 1 件でも" commit されたら縮退する」ための安全弁であり、索引
-        // カタログの変更だけを見る専用世代に緩めると、対象テーブルへの行 DML
-        // が判定直後に commit された場合の失効検出を落としてしまう（`gate_generation`
-        // は「索引カタログを読み取った瞬間の全体状態」のスナップショット照合を
-        // 担っており、`IndexCatalogGateCache` のキャッシュキー選定とは別の関心
-        // 事）。索引カタログ世代へ緩める性能改善自体は本 Issue の対象外。
+        // コミットされていれば `hnsw_targeted` を `false` へ倒して brute-force 側
+        // （`snapshot.search_with`）へ縮退させる（fail-closed。縮退先は既存の非 HNSW
+        // 経路そのままで、近似ではなく厳密な結果になる）。
+        // この再照合は `index_catalog_gate_cache` の索引カタログ専用世代ではなく、
+        // あえてストレージ全体世代（`current_generation`）を使う。専用世代に緩めると、
+        // 判定直後の対象テーブルへの行 DML commit による失効検出を落とす
+        // （`gate_generation` は「索引カタログを読み取った瞬間の全体状態」の照合を担う）。
         let hnsw_targeted = hnsw_targeted
             && gate_generation.is_some()
             && self.storage.current_generation().ok() == gate_generation;
@@ -22510,11 +22144,9 @@ impl EngineCore {
         k: usize,
     ) -> Result<Vec<SearchHit>, CoreError> {
         // `VectorArena::build_filtered` へ `ctx.is_visible` をそのまま述語として渡し、
-        // 不可視行（他テナント行を含む）をアリーナ構築時点で確保しない
-        // （codex P0/P2・Issue #137 対応。以前はアリーナ全行を構築してから可視行だけを
-        // 別バッファへ再確保・全コピーしており、1 検索あたりのピークメモリが最大で
-        // 2 倍になっていた。構築時フィルタにより単一確保で完結する。`arena.rs` の
-        // ドキュメント参照）。構築後のアリーナは `ctx` の下で可視な行だけを保持する。
+        // 不可視行（他テナント行を含む）をアリーナ構築時点で確保しない（単一確保で
+        // 完結する。`arena.rs` のドキュメント参照）。構築後のアリーナは `ctx` の下で
+        // 可視な行だけを保持する。
         let arena = match VectorArena::build_filtered(&self.storage, table, |tenant, visibility| {
             ctx.is_visible(tenant, visibility)
         }) {
@@ -22542,8 +22174,8 @@ impl EngineCore {
             k,
         )?;
 
-        // provider が返した結果が Top-k の契約を満たすことをコア側で検証する
-        // （codex P1・Issue #137 対応）。可視集合所属だけでは「他テナントの行は
+        // provider が返した結果が Top-k の契約を満たすことをコア側で検証する。
+        // 可視集合所属だけでは「他テナントの行は
         // 混入していないが、件数超過・id 重複・非有限スコア・順序違反」を見逃す
         // ため、共有ヘルパ `provider_result_is_valid`（`rls.rs::PrefilterSnapshot::
         // search_with` と共通、TASK-133）で単一走査を確認し、1 件でも違反すれば結果を
@@ -24452,32 +24084,24 @@ impl EngineCore {
     }
 
     /// SQL 表層のバッチ INSERT 実行エントリポイント（TASK-122、対象ビヘイビア:
-    /// INDEX-4）。[`Self::execute_insert_sql`] の複数ファイル版で、複数ファイルを
-    /// 1 バッチとして受け取る engine ローカル API の入口（1 文 = 1 ファイルの
-    /// 検証済み `INSERT` 文の列（`sqls`）を 1 バッチとして受け取る。行形の
-    /// 複数行 `VALUES`（SQL-16、TASK-190）はこの API とは別経路——`sql::parser::
-    /// BoundInsertForm::RowBatch` を経由し、ファイル形が混在した場合と同じく
-    /// 本メソッドは行形を一切受理しない）。`VectorCore` trait への昇格は行わない
-    /// （`execute_insert_sql` と同じ理由）。
+    /// INDEX-4）。[`Self::execute_insert_sql`] の複数ファイル版で、1 文 = 1 ファイルの
+    /// 検証済み `INSERT` 文の列（`sqls`）を 1 バッチとして受け取る。行形の複数行
+    /// `VALUES`（SQL-16、TASK-190）は別経路（`BoundInsertForm::RowBatch`）で、本メソッドは
+    /// 行形を一切受理しない。`VectorCore` trait へは昇格しない（`execute_insert_sql` と同じ）。
     ///
     /// 手順:
     /// 1. `sqls` が空なら `22000`（invalid input）で拒否する。
     /// 2. 各文を `sql::allowlist::validate_insert`（`operation_id` 必須化ガード
-    ///    （TASK-92・RECOVER-1）を含む）→ `sql::parser::bind_insert_form` で束縛する。
-    ///    **全文がファイル形であることを要求**し、行形が 1 件でも混在したら `22000`
-    ///    で拒否する（黙って別セマンティクスへ丸めない）。
-    /// 3. 束縛結果から `operation_id` を `self.ledger_mode.resolve` で台帳書き込み
-    ///    指示へ解決し（TASK-93・RECOVER-2。行形・単一ファイル形と同じ契約）、
-    ///    `incremental::index_file_batch` へまとめて委譲する。一括投入 4 上限
-    ///    （`self.batch_limits`。TASK-122）の判定自体は `index_file_batch` が
-    ///    埋め込み・write トランザクションのいずれよりも前に行う契約
-    ///    （`batch_limits.rs`・`incremental.rs` モジュールドキュメント参照）。
+    ///    〔TASK-92・RECOVER-1〕を含む）→ `sql::parser::bind_insert_form` で束縛する。
+    ///    全文がファイル形であることを要求し、行形が混在したら `22000` で拒否する。
+    /// 3. `operation_id` を `self.ledger_mode.resolve` で台帳書き込み指示へ解決し
+    ///    （TASK-93・RECOVER-2）、`incremental::index_file_batch` へまとめて委譲する。
+    ///    一括投入 4 上限（`self.batch_limits`）の判定は `index_file_batch` が埋め込み・
+    ///    write トランザクションより前に行う（`batch_limits.rs` 参照）。
     ///
-    /// 上限超過時は redb・インメモリ索引・`operation_id` 台帳のいずれも変更されない
-    /// （`incremental::index_file_batch` の副作用ゼロ契約）。上限非起因の途中失敗
-    /// （例: 2 ファイル目の埋め込み失敗）は文単位セマンティクスとなり、既に処理済みの
-    /// 先行ファイルはそのまま索引化された状態で残る（`incremental::index_file_batch`
-    /// ドキュメント参照）。
+    /// 上限超過時は redb・インメモリ索引・`operation_id` 台帳のいずれも変更されない。
+    /// 上限非起因の途中失敗（例: 2 ファイル目の埋め込み失敗）は文単位セマンティクスで、
+    /// 処理済みの先行ファイルは索引化されたまま残る。
     pub fn execute_insert_sql_batch(
         &self,
         ctx: &PolicyContext,
@@ -24523,24 +24147,17 @@ impl EngineCore {
         // ⓪（束縛前の生 SQL テキスト長に対する粗い早期リジェクト。
         // `batch_limits::validate_raw_sql_len`）を各文の束縛（`validate_insert` の
         // `lexer::tokenize`・`bind_insert_form` の `path`/`body` 文字列複製）より
-        // 前に判定する（codex-review P1 指摘・PR #242 対応。②③の逐次判定は
-        // decode 済みの `bound.path`/`bound.body` 長にしか作用せず、束縛処理自体
-        // （構文木の構築・文字列複製）は判定前に必ず入力サイズへ比例して走って
-        // しまうため、単一の巨大 SQL 文だけでファイル数上限（①）を経ずに
-        // メモリ・CPU を消費させる DoS 経路が残っていた。⓪は生テキスト長のみを
-        // 見る保守的な予算判定であり、正確な上限は引き続き②③（束縛後）が担う
-        // ため置き換えではない。`batch_limits.rs` の `validate_raw_sql_len` ドキュ
-        // メント参照）。
+        // 前に判定する。②③は decode 済みの長さにしか作用せず、束縛自体は入力サイズに
+        // 比例して走るため、単一の巨大 SQL 文でファイル数上限（①）を経ずに
+        // メモリ・CPU を消費させる DoS 経路になり得る。⓪は生テキスト長のみを見る
+        // 保守的な予算判定であり、正確な上限は引き続き②③（束縛後）が担う。
         //
-        // ②③（1 ファイルあたり最大本文サイズ・バッチ合計最大サイズ）を束縛直後
-        // ここで逐次判定する（`batch_limits.rs` の `validate_batch_shape` は
-        // `index_file_batch` 側で全ファイルの束縛完了後に改めて呼ばれる最終防衛線
-        // だが、束縛（`bind_insert_form` による `path`/`body` の `String` 複製）を
-        // 全文について終えてからでは判定が遅く、`batch_limits.rs` モジュール
-        // ドキュメントが掲げる「本文・パスの複製や追加確保を行わない」DoS 対策の
-        // 意図に反する。ここでは束縛済みの `bound.path`/`bound.body` の長さのみを
-        // 見て、違反を検出した時点のファイルで打ち切ることで、複製の増幅を
-        // 「違反ファイルまで」に抑える）。
+        // ②③（1 ファイルあたり最大本文サイズ・バッチ合計最大サイズ）は束縛直後に
+        // 逐次判定する（`index_file_batch` 側の最終防衛線
+        // `batch_limits.rs::validate_batch_shape` は全ファイルの束縛完了後で遅く、
+        // 「本文・パスの複製や追加確保を行わない」DoS 対策の意図に反する）。
+        // 束縛済みの `bound.path`/`bound.body` の長さのみを見て、違反を検出した
+        // ファイルで打ち切ることで複製の増幅を「違反ファイルまで」に抑える。
         let mut running_total_bytes: usize = 0;
         let mut running_raw_sql_bytes: usize = 0;
         for (index, sql) in sqls.iter().enumerate() {
@@ -24654,7 +24271,7 @@ impl EngineCore {
         }
 
         // embedder 未構成エラーは①②③（ファイル数・本文サイズ・バッチ合計サイズ）の
-        // 上限判定をすべて終えた後に返す（codex-review 指摘 P1 対応）。ここより前で
+        // 上限判定をすべて終えた後に返す。ここより前で
         // 返すと、上限超過バッチを embedder 未構成の EngineCore に渡した際に
         // `54000`（payload too large）ではなく embedder 未構成由来の `Internal`
         // （`XX000` 相当）が先に返ってしまい、「上限超過は常に `54000`」という
@@ -24729,8 +24346,8 @@ impl VectorCore for EngineCore {
         // `parallel_search.rs::ParallelSearchProvider`）が次元不一致を検出する構造だと、次元不一致
         // という軽量に判定できる入力であっても
         // 全行デコード分のコスト（リソース増幅）を強いられてしまう
-        // （security.md「不安全な設計｜無制限リソース確保（DoS）」対応。Issue #32 レビュー
-        // 指摘）。ここでの早期拒否はエラー契約を変えず、`kernel.rs` が返すのと同じ
+        // （security.md「不安全な設計｜無制限リソース確保（DoS）」対応）。
+        // ここでの早期拒否はエラー契約を変えず、`kernel.rs` が返すのと同じ
         // `KernelError::DimMismatch` を用いる。
         //
         // テーブル不存在は [`Self::get_row`] と対称に [`CoreError::NotFound`] へ丸め込む
@@ -24755,7 +24372,7 @@ impl VectorCore for EngineCore {
             }));
         }
         // 次元検証と同じ理由で、非有限（NaN・Inf）query も `VectorArena::build` へ進む前に
-        // 早期拒否する（Cursor Bugbot Medium 指摘・Issue #32 #137）。`query` は wire 経路
+        // 早期拒否する。`query` は wire 経路
         // からの untrusted 入力であり得るため、正しい次元であっても
         // provider 側の検証（`KernelError::NonFiniteQuery`。`kernel.rs::CpuScalarProvider`・
         // `parallel_search.rs::ParallelSearchProvider` 共通の契約）だけに委ねると、次元一致・値だけ
@@ -24796,8 +24413,7 @@ impl VectorCore for EngineCore {
         //
         // `PrefilterSnapshot::build` は内部で `VectorArena::build_filtered` へ
         // `ctx.is_visible` をそのまま述語として渡し、不可視行（他テナント行を含む）を
-        // アリーナ構築時点で確保しない（codex P0/P2・Issue #137 対応の構築時フィルタを
-        // 引き継ぐ。`arena.rs`・`rls.rs` のドキュメント参照）。
+        // アリーナ構築時点で確保しない（`arena.rs`・`rls.rs` のドキュメント参照）。
         let snapshot = match PrefilterSnapshot::build(&self.storage, table, ctx) {
             Ok(snapshot) => snapshot,
             Err(RlsError::NotFound) => return Err(CoreError::NotFound),
@@ -24829,7 +24445,7 @@ impl VectorCore for EngineCore {
             // `NotFound` に丸め込まず `CoreError::Catalog` としてそのまま伝播する
             // （アクセス不可とデータ破損を区別する）。`search` 経路もテーブル不存在
             // （`ArenaError::Catalog(CatalogError::TableNotFound)`）を同じく `NotFound` へ
-            // 丸め込んでおり、両経路は対称（Issue #32 レビュー指摘対応）。
+            // 丸め込んでおり、両経路は対称。
             Err(CatalogError::TableNotFound(_) | CatalogError::RowNotFound(_)) => {
                 return Err(CoreError::NotFound)
             }
@@ -25419,17 +25035,15 @@ mod tests {
         assert!(stats.capacity_evictions >= 1);
     }
 
-    // 対象ビヘイビア: TASK-169（Cursor Bugbot 指摘の回帰テスト）。`PrefilterCache::insert`
-    // が挿入対象スナップショット自身の世代を「現在世代」の代用にすると、並行書き込みで
-    // 既に古くなったスナップショットを挿入した際、真に新しい既存エントリまで
-    // 世代不一致として誤って全破棄してしまう（キャッシュが不当に空になる）。
-    // `storage.current_generation()` を正として世代整合を判定していれば、後から書き込み
-    // 前提で構築された（結果的に古い）スナップショットを挿入しても、既存の新しい
-    // エントリは破棄されず残る。加えて（後続の Cursor Bugbot 指摘・PR #191）、
-    // 挿入対象自身が現在世代と不一致（= stale）の場合はそもそもキャッシュへ反映しない
-    // （型ドキュメント (0) 参照）。これにより、並行構築中の古いスナップショットの
-    // 挿入が「同一キーの既存エントリを一旦取り除いてから push する」経路を経由して
-    // 別スレッドが直前に挿入した現在世代の有効エントリを上書き・削除する不具合を防ぐ。
+    // 対象ビヘイビア: TASK-169。`PrefilterCache::insert` が挿入対象スナップショット
+    // 自身の世代を「現在世代」の代用にすると、並行書き込みで既に古くなった
+    // スナップショットを挿入した際、真に新しい既存エントリまで世代不一致として
+    // 誤って全破棄してしまう。`storage.current_generation()` を正として世代整合を
+    // 判定していれば、古いスナップショットを挿入しても既存の新しいエントリは残る。
+    // 加えて、挿入対象自身が現在世代と不一致（= stale）の場合はそもそもキャッシュへ
+    // 反映しない（型ドキュメント (0) 参照）。これにより、並行構築中の古い
+    // スナップショットの挿入が別スレッドの直前に挿入した有効エントリを
+    // 上書き・削除する不具合を防ぐ。
     #[test]
     fn search_insert_does_not_evict_a_newer_entry_using_a_stale_snapshots_own_generation() {
         let dir = tempdir();
@@ -25488,10 +25102,9 @@ mod tests {
         );
 
         // 古い（G0 のままの）`stale_snapshot` を挿入しても、既存の G1 エントリ
-        // （tenant-b）が誤って破棄されないこと（Cursor Bugbot 指摘の再現条件）。
+        // （tenant-b）が誤って破棄されないこと。
         // かつ、挿入対象自身が stale なため tenant-a のエントリとしても追加されない
-        // こと（後続の Cursor Bugbot 指摘の修正: stale な挿入はキャッシュへ一切
-        // 反映しない）。
+        // こと（stale な挿入はキャッシュへ一切反映しない）。
         let inserted = core
             .prefilter_cache
             .insert(&core.storage, "docs", &ctx_a, stale_snapshot);
@@ -25506,7 +25119,7 @@ mod tests {
         );
     }
 
-    // 対象ビヘイビア: TASK-169（Cursor Bugbot 指摘の回帰テスト）。`PrefilterCache::insert`
+    // 対象ビヘイビア: TASK-169。`PrefilterCache::insert`
     // は同一 `(table, ctx)` キーへの挿入で既存エントリを置換し、重複エントリを
     // 積み上げない（[`PrefilterCache::lookup`] は先頭一致のみ参照するため、重複が
     // 残ると無駄に `MAX_PREFILTER_CACHE_ENTRIES` を消費し続ける）。
@@ -25552,7 +25165,7 @@ mod tests {
         );
     }
 
-    // 対象ビヘイビア: TASK-169（PR #191 codex-review 指摘の回帰テスト）。同一
+    // 対象ビヘイビア: TASK-169。同一
     // `(table, ctx)` キーに対する並行構築時、旧世代（stale）のスナップショットの
     // 挿入が、既に挿入済みの新しい世代の有効エントリを「同一キーだから」という理由で
     // 上書き・削除してはならない。`search_with` 側の世代検証で stale 結果が漏れる
@@ -25931,10 +25544,8 @@ mod tests {
 
         // 古い（G0 のままの）辞書を挿入しても、既存の G0 エントリ（tenant-b）が
         // 誤って破棄されないこと。かつ、挿入対象自身が stale なため tenant-a の
-        // エントリとしても追加されないこと。戻り値も `None`（PR #249
-        // codex-review P1 指摘対応: 呼び出し元へ書き込み未反映のスナップショットを
-        // 渡さないための契約。従来は `Arc` をそのまま返しており、
-        // `EngineCore::dictionary_snapshot` がこれを正常結果として扱っていた）。
+        // エントリとしても追加されないこと。戻り値も `None`（呼び出し元へ書き込み
+        // 未反映のスナップショットを渡さないための契約）。
         let result = core.dictionary_cache.insert(
             &core.storage,
             "documents",
@@ -25960,7 +25571,7 @@ mod tests {
         assert_eq!(entries.entries[0].ctx, ctx_b);
     }
 
-    // 対象ビヘイビア: TASK-109・PLAN-5（PR #249 codex-review P1 指摘の回帰テスト）。
+    // 対象ビヘイビア: TASK-109・PLAN-5。
     // 可視行の `metadata`（スカラー列ペイロード）が `path`/`body`（非 nullable Text）
     // をデコードできないほど破損している場合、その行を黙ってスキップして内容を
     // 欠いた `Dictionary` を `truncated: false` のまま正常なキャッシュエントリと
@@ -26007,7 +25618,7 @@ mod tests {
         );
     }
 
-    // 対象ビヘイビア: TASK-109・PLAN-5（PR #249 codex-review P1 指摘の回帰テスト）。
+    // 対象ビヘイビア: TASK-109・PLAN-5。
     // `with_dictionary_config` は `dictionary_config` を差し替えるだけでは足りず、
     // 既構築の `dictionary_cache` も再初期化しなければならない。`(table, ctx)` と
     // `storage.current_generation()` のみをキーにするキャッシュは設定値を含まない
@@ -26083,13 +25694,11 @@ mod tests {
         );
     }
 
-    // codex-review P1 回帰（PR #266）: `USING PLAN` の I/O フェーズ
-    // （`plan_using_plan_expansion`）はスキーマに依存せず、列インデックス解決
-    // （`sql::using_plan::bind_expansion`）は I/O 完了後に取得し直した最新スキーマ
-    // に対して行う。以前は I/O 前に取得した旧スキーマで列インデックスを含む
-    // `BoundStatement` を確定していたため、I/O 中に同名テーブルの
-    // `DROP TABLE`→再作成でレイアウトが変わると、束縛済みの列インデックスが
-    // 別の列を指す状態になり得た（`execute_sql_in_session` の `Statement::Select`
+    // `USING PLAN` の I/O フェーズ（`plan_using_plan_expansion`）はスキーマに依存せず、
+    // 列インデックス解決（`sql::using_plan::bind_expansion`）は I/O 完了後に取得し直した
+    // 最新スキーマに対して行う。I/O 前のスキーマで束縛すると、I/O 中の同名テーブルの
+    // `DROP TABLE`→再作成でレイアウトが変わったとき、束縛済みの列インデックスが
+    // 別の列を指し得る（`execute_sql_in_session` の `Statement::Select`
     // アーム・[`EngineCore::plan_using_plan_expansion`] のドキュメント参照）。
     // ここでは `execute_sql_in_session` と同じ 2 段階（I/O → 束縛）を直接呼び出し、
     // 段階間に DDL を挟んで、列インデックスが post-I/O スキーマを反映することを
@@ -26259,21 +25868,18 @@ mod tests {
         );
     }
 
-    // codex-review P1 回帰（PR #266）: `USING PLAN` の I/O フェーズ
-    // （`plan_using_plan_expansion`）は計画開始時のテーブル世代を保持せず、I/O
-    // 完了後は新しい `read_txn`・スキーマを取得するだけで、計画時との世代一致を
-    // 照合していなかった。この間に対象テーブルの `DROP TABLE`→同名再作成が挟まると、
-    // 旧テーブルの語彙（辞書スナップショット）による展開・再埋め込みベクトルが
-    // 新テーブルへ適用され、テーブルの同一性を跨いだ不整合な結果になり得た。
+    // `USING PLAN` の I/O フェーズ（`plan_using_plan_expansion`）は計画開始時の
+    // テーブル世代を保持し、I/O 完了後の世代と照合する。照合が無いと、この間の
+    // `DROP TABLE`→同名再作成で旧テーブルの語彙（辞書スナップショット）による
+    // 展開・再埋め込みベクトルが新テーブルへ適用されてしまう。
     // 上記の `using_plan_binds_column_indices_against_the_schema_fetched_after_io_not_before`
-    // は列インデックスが post-I/O スキーマを正しく反映することを固定するが、
-    // 「世代不一致そのものを検出して拒否する」契約は別に固定する必要がある。
+    // は列インデックスが post-I/O スキーマを反映することを固定するが、
+    // 「世代不一致そのものを検出して拒否する」契約は別に固定する。
     // ここでは `execute_sql_in_session` を直接駆動し（`Statement::Select` アームの
     // 2 段階〔I/O → 束縛〕を経由する唯一の呼び出し元）、`LlmClient::complete`
     // コールバック（I/O フェーズの内部）から対象テーブルを `DROP TABLE`→再作成して
     // 世代を進め、fail-closed に `SqlSurfaceError::Internal` で拒否されることを
-    // 検証する（修正前は `read_txn_with_schema` が新テーブルのスキーマ・
-    // `read_txn` を黙って返し、クエリが成功していた）。
+    // 検証する。
     #[test]
     fn execute_sql_in_session_rejects_using_plan_when_table_generation_changes_during_io() {
         // `LlmClient::complete`（I/O フェーズの内部）から対象テーブルを
@@ -26399,17 +26005,13 @@ mod tests {
         }
     }
 
-    // codex-review P1 再指摘（PR #266）: 上記
-    // `execute_sql_in_session_rejects_using_plan_when_table_generation_changes_during_io`
-    // が固定した世代照合は、当初ストレージ全体の単調増加世代
-    // （`crate::storage::current_generation_in_txn`）と比較していたため、対象テーブル
-    // （`docs`）自身は無変化でも、I/O（LLM 呼び出し）の間に**無関係な別テーブル**へ
-    // 通常の書き込みが 1 回でも完了すると `USING PLAN` が `XX000` で拒否されていた
-    // （書き込みが継続する運用では恒常的に失敗し、書き込み可能な利用者が無関係
-    // テナントの `USING PLAN` 検索を事実上妨害できる可用性問題）。対象テーブル固有の
-    // 世代（`crate::catalog::table_generation_in_txn`）へ切り替えた後は、無関係な
-    // 他テーブルへの書き込みが `docs` の世代に影響しないため、本テストは
-    // `Ok` を期待する（修正前は本テストが `fail` していたことを確認済み）。
+    // 上記 `execute_sql_in_session_rejects_using_plan_when_table_generation_changes_during_io`
+    // の世代照合は、ストレージ全体の世代ではなく対象テーブル固有の世代
+    // （`crate::catalog::table_generation_in_txn`）で行う。ストレージ全体の世代だと、
+    // 対象テーブル（`docs`）自身が無変化でも I/O（LLM 呼び出し）中に無関係な別テーブルへ
+    // 書き込みが完了しただけで `USING PLAN` が `XX000` で拒否され、書き込み可能な
+    // 利用者が無関係テナントの検索を妨害できる。本テストは無関係な他テーブルへの
+    // 書き込みで `Ok` を期待する。
     #[test]
     fn execute_sql_in_session_using_plan_succeeds_when_an_unrelated_table_is_written_during_io() {
         // `GenerationBumpingLlmClient` と同じ二段階初期化パターン（上記テストの
@@ -26792,13 +26394,12 @@ mod tests {
         }
     }
 
-    // codex-review P1 回帰（PR #266）: `plan_using_plan_expansion` が
-    // `Embedder::embed_batch` へ渡すテキストは、`query_planner::
-    // render_reembedding_text`（固定接頭辞 `search_query: `・検索語の防御的上限
-    // つき）の出力と一致しなければならない。以前は `sql::using_plan::
-    // expanded_query_text`（接頭辞なし・上限なしの単純結合）をそのまま渡していた
-    // ため、`USING PLAN` 経路の再埋め込みベクトルが既存の増分索引・クエリ展開
-    // 受け入れ検証（TASK-114・PLAN-10）が前提とするベクトルと食い違っていた。
+    // `plan_using_plan_expansion` が `Embedder::embed_batch` へ渡すテキストは、
+    // `query_planner::render_reembedding_text`（固定接頭辞 `search_query: `・
+    // 検索語の防御的上限つき）の出力と一致しなければならない。接頭辞なし・上限なしの
+    // 単純結合（`sql::using_plan::expanded_query_text`）を渡すと、`USING PLAN` 経路の
+    // 再埋め込みベクトルが既存の増分索引・クエリ展開受け入れ検証（TASK-114・PLAN-10）が
+    // 前提とするベクトルと食い違う。
     #[test]
     fn plan_using_plan_expansion_embeds_render_reembedding_text_not_expanded_query_text() {
         struct StubLlmClient;
@@ -26909,9 +26510,8 @@ mod tests {
     use crate::test_util::temp_db::tempdir;
 
     // `OpenWithEngineError::source()` が両 variant で内包エラーを返すことの固定
-    // （codex-review P2 指摘・PR #433 追記。空の `impl Error` により `source()` が
-    // 常に `None` を返し、`std::error::Error` のエラーチェーンを辿れなかった不備の
-    // 回帰防止）。
+    // （空の `impl Error` だと `source()` が常に `None` を返し、エラーチェーンを
+    // 辿れなくなる）。
     #[test]
     fn open_with_engine_error_source_returns_storage_error() {
         use std::error::Error as _;
@@ -27008,10 +26608,10 @@ mod tests {
         ));
     }
 
-    // 対象指摘: codex-review P1（PR #1011）。`validate_insert_batch_byte_and_chunk_limits`
-    // が配列値のフレーミング（presence(1)・flags(1)・count(4)・payload_len(4)・
-    // 要素ごとの長さプレフィックス(4)）を積算せず要素本文のみを数えていたため、
-    // 空文字列を大量に持つ配列で INDEX-4 の行別バイト上限（②）を迂回できた。
+    // `validate_insert_batch_byte_and_chunk_limits` は配列値のフレーミング
+    // （presence(1)・flags(1)・count(4)・payload_len(4)・要素ごとの長さ
+    // プレフィックス(4)）も積算し、空文字列を大量に持つ配列でも INDEX-4 の行別
+    // バイト上限（②）を迂回させない。
     // 空文字列 1,024 個の配列は要素本文としては 0 バイトだが、実エンコード
     // （`row_codec::scalar_array_entry_len`）ではフレームだけで 10 + 1,024*4 =
     // 4,106 バイトを消費する。②を「フレーム込みで 100 バイト」まで絞った
@@ -27054,7 +26654,7 @@ mod tests {
     /// 書き込み系文の対象名がテーブルとして見つからない（`42P01`）場合に行う
     /// ビュー定義の読み直し（`reclassify_write_to_view_error`）が失敗したとき、
     /// その失敗を「ビューではない」と同一視して `42P01` を返してはならない
-    /// （codex-review P1・Cursor Bugbot・PR #1048。TABLE-18・SQL-23・TASK-205）。
+    /// （TABLE-18・SQL-23・TASK-205）。
     /// 破損したビュー定義を `VIEWS_TABLE` へ直接書き込み、`INSERT`／`TRUNCATE`
     /// のいずれも内部エラー（`XX000`）へ倒れること、ビューとしても存在しない
     /// 名前は従来どおり `42P01` のままであることを固定する。
@@ -27103,9 +26703,8 @@ mod tests {
         assert_eq!(err.wire_code(), "42P01");
     }
 
-    // codex-review P2 指摘対応（PR #1121）・Issue #1356: `reject_unsupported_predicate_dml_forms`
-    // の許可範囲（述語形 DML の SQL パリティ）を固定する。許可形は受理し、それ以外は
-    // すべて `42601` で拒否する。
+    // `reject_unsupported_predicate_dml_forms` の許可範囲（述語形 DML の SQL
+    // パリティ）を固定する。許可形は受理し、それ以外はすべて `42601` で拒否する。
     #[test]
     fn reject_unsupported_predicate_dml_forms_allows_only_the_documented_variants() {
         use crate::sql::allowlist::{CompareOp, WherePredicate};
