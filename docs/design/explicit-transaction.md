@@ -3643,4 +3643,4 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 ### PG17 との照合（`scripts/pg17_compare/txn_ddl/drop_index_on_conflict.scn`。postgres:17.11、main の 835a4be3）
 
 - 簡易クエリの全形は PG17 と一致（`42P10`、対照形は受理）。
-- 拡張クエリ: PG17 は Bind の段で `42P10` を返し、本実装は Execute の段で返す（Bind が `BIND_OK` を返す）。DROP の前後・autocommit（DROP を確定させた後）のいずれでも同じ差で、DDL に依らない既存の段の差。最終の SQLSTATE は一致する。Describe は両者とも列なし（`NODATA`）で一致する。受け皿の Issue は無く、本 Issue では範囲外とする。
+- 拡張クエリ: PG17 は Bind の段で `42P10` を返し、本実装は Execute の段で返す（Bind が `BIND_OK` を返す）。DROP の前後・autocommit（DROP を確定させた後）のいずれでも同じ差で、DDL に依らない既存の段の差。最終の SQLSTATE は一致する。Describe は両者とも列なし（`NODATA`）で一致する。本 Issue では対応しない（DDL に依らず、索引推論の判断にも影響しないため）。
