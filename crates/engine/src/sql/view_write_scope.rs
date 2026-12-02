@@ -1,23 +1,20 @@
-//! ビューへの書き込み（`INSERT INTO <view>`。TABLE-43・Issue #1671）の実行区間を表すスレッド
-//! ローカルのスコープ。
+//! ビューへの書き込み（`INSERT INTO <view>`。TABLE-43）の実行区間を表すスレッドローカルのスコープ。
 //!
-//! 責務境界: `core.rs` の `execute_view_insert` が、ビューを基表へ書き換えた INSERT を既存の
-//! 基表書き込み経路（`execute_insert_form` 等 → `tenant::WriteTarget::with_txn`）へ流す間だけ
-//! [`ViewWriteScope`] を張る。第 2 の書き込み経路を作らず、既存経路に「ビュー経由であること」を
-//! 搬送するための仕組みで、`time_fn::DefaultClockScope` と同じ RAII 型。スコープは次の 2 箇所が読む。
+//! `core.rs` の `execute_view_insert` が、ビューを基表へ書き換えた INSERT を既存の基表書き込み
+//! 経路（`execute_insert_form` 等 → `tenant::WriteTarget::with_txn`）へ流す間だけ
+//! [`ViewWriteScope`] を張る。第 2 の書き込み経路を作らず、既存経路へ「ビュー経由であること」を
+//! 搬送する仕組みで、`time_fn::DefaultClockScope` と同じ RAII 型。スコープは次の 3 箇所が読む。
 //!
-//! - `tenant::WriteTarget::with_txn`: 書き込み txn の冒頭で [`verify_in_txn`] を呼び、書き換え時点の
+//! - `tenant::WriteTarget::with_txn`: txn の冒頭で [`verify_in_txn`] を呼び、書き換え時点の
 //!   ビュー連鎖・基表スキーマの指紋と同一 txn の最新カタログを照合する。不一致なら書き込み前に
-//!   中断する（Parse／Execute の分離と並行 DDL に対する TOCTOU 回避。`CREATE OR REPLACE VIEW` の
-//!   指紋照合と同じ型）。不一致時は [`ViewWriteScope::mismatched`] が真になり、呼び出し元が
-//!   書き換えからやり直す。
+//!   中断し（並行 DDL に対する TOCTOU 回避。`CREATE OR REPLACE VIEW` の指紋照合と同じ型）、
+//!   [`ViewWriteScope::mismatched`] が真になって呼び出し元が書き換えからやり直す。
 //! - `recovery::ledger::record_in_txn_accepting`: 台帳の内容ハッシュへビュー名のドメインを被せる
 //!   ([`current_view_name`])。ビュー経由の文と基表への直接の文を同じ `operation_id` で取り違えた
 //!   再送を内容不一致（`22023`）として検出する。台帳のキーは基表名のまま。
-//!
-//! - `constraint::enforce_row_constraints_in_txn`: `WITH CHECK OPTION`（TABLE-43 (2)・Issue #1673）の
-//!   検査対象の述語を [`current_view_checks`] で読み、書いた行で評価する（`sql::view_check`）。述語は
-//!   書き込み先の基表名とともに搬送し、FK の参照アクションの連鎖など別表への書き込みには適用しない。
+//! - `constraint::enforce_row_constraints_in_txn`: `WITH CHECK OPTION`（TABLE-43 (2)）の検査述語を
+//!   [`current_view_checks`] で読み、書いた行で評価する（`sql::view_check`）。述語は書き込み先の
+//!   基表名とともに搬送し、FK の参照アクションの連鎖など別表への書き込みには適用しない。
 //!
 //! スコープの外では何も変わらない（既存の基表書き込みと台帳ハッシュはビット同一）。
 

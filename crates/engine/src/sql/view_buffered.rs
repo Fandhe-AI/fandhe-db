@@ -1,42 +1,28 @@
-//! 評価後射影形ビュー（本文に `LIMIT`・`ORDER BY`・集計・JOIN を含む
-//! `CREATE VIEW`。TABLE-18・Issue #1192）の外側処理。
+//! 評価後射影形ビュー（本文に `LIMIT`・`ORDER BY`・集計・JOIN を含む `CREATE VIEW`。
+//! TABLE-18）の外側処理。
 //!
-//! 責務境界: `core.rs` の `Statement::BufferedView` アームが、ビュー本文
-//! （`Scan`／`Aggregate`／`Join`／`SetOperation`）を**参照したセッション自身**の
-//! `PolicyContext` で既存の実行経路により評価して [`QueryResult`] を得た後、本
-//! モジュールが外側クエリの後処理を**評価済みセル**に対して行う（第 2 の実行器を
-//! 作らない。cursor の DECLARE/FETCH と同じく「内側の文を既存経路で実行し、結果を
-//! 後処理する」方式）。外側の形は 2 つある（[`BufferedOuter`]）。
+//! `core.rs` の `Statement::BufferedView` アームが、ビュー本文（`Scan`／`Aggregate`／`Join`／
+//! `SetOperation`）を**参照したセッション自身**の `PolicyContext` で既存経路により評価して
+//! [`QueryResult`] を得た後、本モジュールが外側クエリの後処理を**評価済みセル**に対して行う
+//! （第 2 の実行器は作らない）。外側の形は 2 つ（[`BufferedOuter`]）。
 //!
-//! - 行形（Issue #1360・Issue #1411）: `WHERE` の絞り込み・ウィンドウ関数・`ORDER BY`
-//!   （列キーと式キー）の並べ替え・列射影・`LIMIT`／`OFFSET` の切り出し。ウィンドウ関数は
-//!   `sql::window::CellWindowEvaluator`（ストレージ走査経路と同じキー抽出・状態予算・
-//!   パーティション評価）へ、外側 `WHERE` を通った行だけを母集合として流し込む。
-//! - 集計形（Issue #1411）: `COUNT`／`SUM`／`AVG`／`MIN`／`MAX`・`GROUP BY`・`HAVING`・
-//!   `SELECT DISTINCT`（脱糖後の集計形）。`sql::group_by::GroupedRowAccumulator`（ストレージ
-//!   走査経路と同じグループ表・予算・`HAVING`・`ORDER BY` の終端処理）へ評価済み行を
-//!   1 行ずつ流し込む。
+//! - 行形: `WHERE` の絞り込み・ウィンドウ関数（`sql::window::CellWindowEvaluator`）・`ORDER BY`・
+//!   列射影・`LIMIT`／`OFFSET`。ウィンドウ関数へは外側 `WHERE` を通った行だけを母集合として流す。
+//! - 集計形: `COUNT`／`SUM`／`AVG`／`MIN`／`MAX`・`GROUP BY`・`HAVING`・`SELECT DISTINCT`
+//!   （`sql::group_by::GroupedRowAccumulator` へ評価済み行を 1 行ずつ流す）。
 //!
-//! Describe（拡張クエリ）は [`plan_outer`] だけを呼び（本文の列メタデータに対して束縛・
-//! 解決を行い）、本文は実行しない。Execute と Describe が同じ [`plan_outer`] を通る
-//! ため、束縛エラーが両経路で一致する。
+//! Describe は [`plan_outer`] だけを呼び本文は実行しない。Execute も同じ [`plan_outer`] を通るため、
+//! 束縛エラーが両経路で一致する。外側の式・述語・集計は、本文の結果列から合成したスキーマ
+//! （列の位置は結果列と一致）に既存の束縛器（`bind_scan`・`bind_aggregate`）で束縛する。
 //!
-//! 外側の式・述語・集計は、本文の結果列から合成したスキーマ（`TableSchema`。列の位置は
-//! 本文の結果列の位置と一致させる）に対して既存の束縛器（`sql::parser::bind_scan`・
-//! `bind_aggregate`）で束縛し、評価は評価済みセル→`ScalarRef` アダプタ
-//! （`sql::join::values::cell_scalar`）経由で既存の述語・式・アキュムレータを再利用する。
+//! RLS-10 (b) の不変条件: 本モジュールは行の可視性判定に関与しない（`PolicyContext` を受け取らない）。
+//! 可視行の確定は本文の実行経路が参照セッションの `ctx` で行うため、作成者の可視性は引き継がれず、
+//! 外側の母集合は RLS 適用後の本文結果だけで他テナント行はグループ・件数に現れない。外側が解決できる
+//! のは本文の**結果列**だけで、公開されていない物理キー（`id` 等）では絞り込み・並べ替え・グループ化・
+//! 集計できない（filter oracle の防止。[`check_outer_scope`]）。
 //!
-//! RLS-10 (b) の不変条件: 本モジュールは行の可視性判定に一切関与しない
-//! （`PolicyContext` を受け取らない）。可視行の確定は本文の実行経路が参照
-//! セッションの `ctx` で行うため、作成者の可視性は構造的に引き継がれない。外側の集計・
-//! ソートの母集合は RLS 適用後の本文結果だけで、他テナント行はグループ・件数に現れない。
-//! 外側が解決できるのは本文の**結果列**だけで、ビューが公開していない物理キー
-//! （`id` 等）では絞り込み・並べ替え・グループ化・集計できない（filter oracle の
-//! 防止。[`check_outer_scope`]）。
-//!
-//! 順序: `ORDER BY` が無ければ本文の順序（`ORDER BY`／`GROUP BY`／JOIN が固定した
-//! 決定的な順序）をそのまま保つ。外側 `ORDER BY` は安定ソート（`sort_by`）で、
-//! 同値のときは本文の順序を保つ（sort-determinism 規約。`sort_unstable*` は使わない）。
+//! 順序: `ORDER BY` が無ければ本文の順序をそのまま保つ。外側 `ORDER BY` は安定ソート（`sort_by`）で、
+//! 同値のとき本文の順序を保つ（sort-determinism 規約。`sort_unstable*` は使わない）。
 
 use std::borrow::Cow;
 use std::cmp::Ordering;

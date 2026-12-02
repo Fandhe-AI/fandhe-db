@@ -1,33 +1,28 @@
-//! ビューへの `UPDATE`／`DELETE` の基表への書き換え（TABLE-43・SQL-49・RLS-10。Issue #1672）。
+//! ビューへの `UPDATE`／`DELETE` の基表への書き換え（TABLE-43・SQL-49・RLS-10）。
 //!
-//! 責務境界: `UPDATE <view> SET <公開名> = ... WHERE ...`・`DELETE FROM <view> WHERE ...` の構造検証
-//! 済みの形（[`ValidatedViewUpdate`]・[`ValidatedViewDelete`]）を、基表への
-//! [`ValidatedUpdateForm`]・[`DeleteStatement`] へ名前の写像と述語の合成だけで書き換える。SQL 文字列は
-//! 組み立てず、書き換え後の束縛・RLS・制約・影響行数の上限・台帳・`RETURNING` の捕捉は既存の基表 DML
-//! 経路（`core.rs` の `execute_*_form` 系）にそのまま乗る（第 2 の書き込み経路を作らない）。
-//! INSTEAD OF トリガ（TABLE-45・Issue #3193）を持つビューへの書き込みは本モジュールを通らずトリガへ振り分けられる
-//! （`core::view_instead_of`。自動更新可能でもトリガを優先する）。
+//! `UPDATE <view> SET <公開名> = ... WHERE ...`・`DELETE FROM <view> WHERE ...` の構造検証済みの
+//! 形（[`ValidatedViewUpdate`]・[`ValidatedViewDelete`]）を、基表への [`ValidatedUpdateForm`]・
+//! [`DeleteStatement`] へ名前の写像と述語の合成だけで書き換える。SQL 文字列は組み立てず、束縛・
+//! RLS・制約・影響行数の上限・台帳・`RETURNING` の捕捉は既存の基表 DML 経路（`core.rs` の
+//! `execute_*_form` 系）に乗る（第 2 の書き込み経路を作らない）。INSTEAD OF トリガ（TABLE-45）を
+//! 持つビューは本モジュールを通らずトリガへ振り分けられる（`core::view_instead_of`）。
+//!
 //! 呼び出し元は `core.rs`: Parse 時は [`check_view_update`]／[`check_view_delete`]（判定だけ）、
-//! Execute／Describe 時は [`rewrite_view_update`]／[`rewrite_view_delete`]（現在のカタログで書き換え）
-//! を呼ぶ。Parse 時の写像は持ち越さない。INSERT 側は `sql::view_insert` で、写像器と `RETURNING` の
-//! 書き換えを共用する。
+//! Execute／Describe 時は [`rewrite_view_update`]／[`rewrite_view_delete`]（現在のカタログで
+//! 書き換え。Parse 時の写像は持ち越さない）。INSERT 側は `sql::view_insert` で写像器と
+//! `RETURNING` の書き換えを共用する。
 //!
 //! 述語の合成: ビュー連鎖の `WHERE` 述語（`sql::view::resolve_from` の `view_predicates`。内側の段が先）
-//! を前に置き、利用者の述語（公開名→物理名へ書き換え済み）を後ろへ追記する（読み取り経路の
-//! `build_scan_from_resolved` と同じ順）。ビューの外にある行は更新も削除もされない。
+//! を前に置き、利用者の述語（公開名→物理名へ書き換え済み）を後ろへ追記する。ビューの外の行は
+//! 更新も削除もされない。
 //!
 //! 順序の不変条件（`sql::view_alias`・`sql::view_insert` と同じ）: 更新可能性 → 解決 → `PARTITIONED`
 //! 拒否 → 公開列集合の検査（**公開名に対して先に**）→ 物理名への写像。公開されていない基表の列を
-//! `WHERE`／`SET`／`RETURNING` に使うと `42703`（filter oracle の防止）。別名で疑似列 `id` へ写る公開名は
-//! どの位置でも `0A000`（fail-closed）。
-//!
-//! 単一行形 `WHERE id = <n>` は、ビューが `id` を公開していなければ `42703`、利用者列を公開名 `id` で
-//! 公開していれば `0A000`、ビュー述語が空なら単一行形のまま基表名へ、空でなければ述語形へ変換する
-//! （`id` の葉は構文解析器が `WHERE <述語> AND id = <n>` を読んだときと同じ AST）。
-//!
-//! 対象外: `PARTITIONED` 修飾はビュー経由では `0A000`（分割実行はチャンクごとに commit し、指紋照合と
-//! 再試行の意味が定まらない）。`WITH CHECK OPTION`（ビュー条件の外へ行を動かす UPDATE の検査）は
-//! Issue #1673 の担当。
+//! `WHERE`／`SET`／`RETURNING` に使うと `42703`（filter oracle の防止）。別名で疑似列 `id` へ写る
+//! 公開名はどの位置でも `0A000`（fail-closed）。単一行形 `WHERE id = <n>` は、ビューが `id` を
+//! 公開していなければ `42703`、利用者列を公開名 `id` で公開していれば `0A000`、ビュー述語が空なら
+//! 単一行形のまま基表名へ、空でなければ述語形へ変換する。`PARTITIONED` はビュー経由では `0A000`
+//! （チャンクごとの commit では指紋照合と再試行の意味が定まらない）。`WITH CHECK OPTION` は別担当。
 //!
 //! RLS-10 (b): 名前の写像と述語の追加（AND）だけで行の可視性を緩めない。更新・削除される行の所有
 //! テナントは書き込みセッションの `PolicyContext` が決め、ビュー作成者の可視性は引き継がれない。

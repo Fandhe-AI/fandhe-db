@@ -1,53 +1,37 @@
-//! 永続変更ログ（増分バックアップ・PITR の土台。ポインタ: RECOVER-14。設計は
+//! 永続変更ログ（増分バックアップ・PITR の土台。RECOVER-14。設計は
 //! `docs/design/change-log-pitr.md` の D1・D2・D3・D5・D8）。
 //!
 //! # 役割と責務境界
 //!
 //! - 書き込み側の表ハンドルのラッパ [`CapturingTable`] と表単位の [`delete_table`]・[`rename_table`]
 //!   が、書き込んだキーと表のライフサイクルを capture frame（[`CaptureFrame`]）へ積む
-//! - [`CaptureSession`] は `GatedWriteTxn` が寿命を結び付けて持つ付帯物で、commit 境界
-//!   （`recovery::commit_boundary::commit_and_finish`・`storage::bump_generation_and_commit`）の
-//!   prepare 段へ**明示的に渡される**。prepare は frame の登録簿（`Box` のアドレス引き）を使わず、
-//!   session が持つ frame へ直接アクセスして after-image を読み、1 commit = 1 レコードを
+//! - [`CaptureSession`] は `GatedWriteTxn` が寿命を結び付けて持ち、commit 境界の prepare 段へ
+//!   **明示的に渡される**。prepare は frame の after-image を読み、1 commit = 1 レコードを
 //!   同じ redb トランザクションの `change_log` 表へ追記する（commit と原子的）
-//! - 無効時（[`ChangeLogState`] が `Storage` に無い）は frame・session を確保しない。ラッパの
-//!   open は原子的カウンタを 1 回読むだけで戻る
+//! - 無効時（[`ChangeLogState`] が `Storage` に無い）は frame・session を確保しない
 //!
-//! 書き込み側の表操作は、すべて [`CaptureWriteTxn`] の `*_logged`（本ファイルの [`CapturingTable`]・
-//! [`delete_table`]・[`rename_table`] へ委譲）を経由する。`redb::WriteTransaction` の
-//! `open_table`・`delete_table`・`rename_table`・`open_multimap_table` の直呼びは、リポジトリ直下の
-//! `clippy.toml`（`disallowed-methods`）で禁止され、CI の `-D warnings` で落ちる（D1 の層 1）。素の
-//! open を許す箇所は、本ファイル（捕捉つきハンドルの本体と、記録範囲の例外である本体表・メタ表）と
-//! `storage::read_source`（読み取り専用の境界でだけ露出するハンドル）に限る。
+//! 書き込み側の表操作は [`CaptureWriteTxn`] の `*_logged` を経由する。`redb::WriteTransaction` の
+//! `open_table`・`delete_table`・`rename_table`・`open_multimap_table` の直呼びは `clippy.toml`
+//! （`disallowed-methods`）で禁止する（D1 の層 1）。素の open を許すのは本ファイル（捕捉つき
+//! ハンドルの本体と、記録範囲の例外である本体表・メタ表）と `storage::read_source` だけ。commit 前の
+//! 検査（D1 の層 2）は [`CaptureSession::prepare`] の `verify_footprint` が行う。層 3 は [`oracle`]
+//! （`cfg(test)` と feature `change-log-oracle` の下だけ。場面集は `oracle_tests`）。
 //!
-//! commit 前の検査（D1 の層 2）は [`CaptureSession::prepare`] の中の `verify_footprint` で、論理表名から
-//! 物理表名を引く対応関数（`physical_row_store`）を経由して行う。
-//!
-//! 有効化の入口は公開の `Storage::enable_change_log`（wire-server の `--change-log` が呼ぶ。Issue #3069）。
-//! 一度有効にした DB は、有効にしない起動からの書き込みを `54000` で拒否し、再有効化では記録の連続性
-//! （最後のレコードの LSN か初回有効化時の世代が現在の世代と一致すること）を検査する（D8・D11）。
-//! アーカイブと保持（外部セグメントへの書き出し・水位・刈り込み・検証）は [`archive`]（Issue #2167。D6）。
-//! レプリカ側の適用（ストリーミング受信したレコードの原子的な適用。Issue #2174）は [`replica_apply`]。
-//! 同期レプリケーション（オプション。レプリカの確認待ちの調停。Issue #2245）は [`sync_commit`]。
-//! 未使用項目の警告は、後続（復元）が使う項目があるため抑止している。
-//!
-//! # オラクル試験（D1 の層 3）
-//!
-//! [`oracle`] が各 commit のレコードを `table_image::capture` の実差分と突き合わせる（`cfg(test)` と
-//! feature `change-log-oracle` の下だけ。製品ビルドには存在しない）。場面集は `oracle_tests`。
+//! 有効化の入口は `Storage::enable_change_log`。一度有効にした DB は、有効にしない起動からの書き込みを
+//! `54000` で拒否し、再有効化では記録の連続性を検査する（D8・D11）。アーカイブと保持は [`archive`]、
+//! レプリカ側の適用は [`replica_apply`]、同期レプリケーションは [`sync_commit`]。未使用項目の警告は
+//! 後続（復元）が使う項目のため抑止している。
 //!
 //! # 記録範囲の例外
 //!
-//! [`CHANGE_LOG_TABLE_NAME`] 自身と [`CHANGE_LOG_META_TABLE_NAME`]（DB 識別子・timeline・有効化時の世代・
-//! アーカイブ水位）は記録対象外で、SQL・カタログから名前解決されない（利用者の表は redb 上では
-//! `user_rows/{表名}` 等の接頭辞つきの名前になるため衝突しない。構造テストで固定する）。
+//! [`CHANGE_LOG_TABLE_NAME`] 自身と [`CHANGE_LOG_META_TABLE_NAME`] は記録対象外で、SQL・カタログから
+//! 名前解決されない（利用者の表は `user_rows/{表名}` 等の接頭辞つきのため衝突しない。構造テストで固定）。
 //!
 //! # 資源上限と fail-closed
 //!
-//! frame のキー数・バイト数、レコードのペイロードには上限（[`CaptureLimits`]。実装既定値で
-//! spec 由来ではない）を置き、超過・ロック汚染・未知の型の表・multimap 表は commit 前に
-//! `StorageError::CommitFootprintUnrecordable` で拒否する（durable な書き込みは発生しない）。
-//! エラー文言には表名・件数・LSN を含めない。
+//! frame のキー数・バイト数、レコードのペイロードには上限（[`CaptureLimits`]）を置き、超過・ロック汚染・
+//! 未知の型の表・multimap 表は commit 前に `StorageError::CommitFootprintUnrecordable` で拒否する
+//! （durable な書き込みは発生しない）。エラー文言には表名・件数・LSN を含めない。
 
 #![allow(dead_code)]
 
