@@ -15,7 +15,7 @@
 //! 作らない。エラー文言には入力された名前と固定文言だけを含め、他テナントの情報を含めない。
 //!
 //! スキーマの読み取り元（Issue #3718）: 通常は確定済みスナップショット。DDL を積んだ明示 Tx の `UPDATE ... FROM` の
-//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。`UPDATE ... FROM` の Describe は重ね見（Issue #3827）。EXPLAIN・一時コア・`DELETE ... USING` は従来のまま）。
+//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。`UPDATE ... FROM`・`DELETE ... USING` の Describe は重ね見（Issue #3827・#3828）。EXPLAIN・一時コアは従来のまま）。
 //!
 //! 呼び出し元: `core.rs` の明示トランザクション腕・Describe 腕の `ParsedSql::UpdateFrom`／`DeleteUsing`。
 
@@ -166,7 +166,7 @@ impl EngineCore {
     /// write txn 上のスキーマで置き換え（同じ Tx で DROP した表は `UndefinedTable`）、残りを確定済みカタログから引く。
     /// 重ね見が無い区間（autocommit・DDL なしの Tx）は [`Self::dml_from_schemas`] と同じスキーマになる。
     /// `plan_update_from_stmt_for_describe` から呼ばれ、Parse 時の基準列・Bind の再解決・Describe(S/P) が同じ読み取り源になる。
-    /// `DELETE ... USING` の Describe（Issue #3828）も同じ契約で再利用できる。
+    /// `plan_delete_using_stmt_for_describe` も同じ契約で使う（Issue #3828）。
     fn dml_from_schemas_for_describe(
         &self,
         target: &str,
@@ -229,8 +229,8 @@ impl EngineCore {
         udfs: &UdfRegistry,
         conjunct_dummy: &[bool],
     ) -> Result<JoinedDmlPlan, SqlSurfaceError> {
-        let (_read_txn, target, others) =
-            self.dml_from_schemas(stmt.target_table(), &stmt.using, &stmt.sources)?;
+        let (target, others) =
+            self.dml_from_schemas_for_describe(stmt.target_table(), &stmt.using, &stmt.sources)?;
         let refs: Vec<&TableSchema> = others.iter().collect();
         let bound = crate::sql::dml_from::bind_delete_using_with_udfs(stmt, &target, &refs, udfs)?;
         let (mut plan, source_dummy) = crate::sql::join::dml_plan::plan_delete_using_describe(

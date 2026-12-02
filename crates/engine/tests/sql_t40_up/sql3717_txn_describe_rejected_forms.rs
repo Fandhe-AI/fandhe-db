@@ -4,7 +4,7 @@
 //! Describe・Execute）ごとに固定する結合テスト。簡易クエリの Execute をオラクルにする。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリの各入口も受理した。
-//! `DELETE ... USING`・`MERGE` は拡張クエリの各入口が固定文言の `0A000` のまま（受け皿は #3828・#3829）。残る形の受理は #3691。
+//! `DELETE ... USING`（実表のみ）も Issue #3828 で拡張クエリの各入口を受理した。`MERGE` は拡張クエリの各入口が固定文言の `0A000` のまま（受け皿は #3829）。残る形の受理は #3691。
 //! DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
 
 use std::sync::Arc;
@@ -125,9 +125,10 @@ fn simple_accepts(ddl: &str, sql: &str) -> bool {
     is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
 
-/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827。形ごとに 1 行で足す）。
+/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828。形ごとに 1 行で足す）。
 fn extended_accepts(sql: &str) -> bool {
-    sql.starts_with("UPDATE ") && sql.contains(" FROM ")
+    (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
+        || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
 }
 
 /// 簡易クエリの結果（オラクル）を検査し、拡張クエリの各入口が返すべき結果を返す。簡易クエリが受理される組
@@ -245,9 +246,9 @@ fn describe_is_rejected_like_execute_after_every_ddl_kind() {
     }
 }
 
-// tracked: #3691
+// Issue #3827・#3828: `$n` つきの `UPDATE ... FROM`・`DELETE ... USING` は Describe(S) も受理する。
 #[test]
-fn describe_of_param_forms_is_rejected_after_ddl() {
+fn describe_of_param_forms_is_accepted_after_ddl() {
     for sql in PARAM_FORMS {
         let (core, _g) = new_core("sql3717-param");
         setup(&core, "alice");
@@ -263,18 +264,13 @@ fn describe_of_param_forms_is_rejected_after_ddl() {
         );
         let prepared = parse(&core, &s, &t, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         let r = coded(core.describe_prepared_in_txn(&s, &t, &prepared));
-        if extended_accepts(sql) {
-            // Issue #3827: `UPDATE ... FROM` は拡張クエリの Describe(S) も受理する。
-            assert_eq!(r, Ok(()), "{sql}");
-        } else {
-            let (c, m) = r.unwrap_err();
-            assert_eq!((c, m.as_str()), ("0A000", GENERIC), "{sql}");
-        }
+        assert!(extended_accepts(sql), "{sql}");
+        assert_eq!(r, Ok(()), "{sql}");
     }
 }
 
 /// 同じ Tx で足した列・作った表を参照する形（確定済みカタログでは引けない名前を含む）。
-/// (DDL, 文)。拡張クエリの全入口が `(0A000, GENERIC)` になり、簡易クエリの Execute は `UPDATE ... FROM` だけ受理される
+/// (DDL, 文)。`UPDATE ... FROM`・`DELETE ... USING` は拡張クエリの全入口も受理し、`MERGE`・データ変更 CTE は全入口が `(0A000, GENERIC)` になる
 /// （Issue #3718。他の形は `(0A000, GENERIC)` で一致）。
 const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     (
@@ -429,8 +425,8 @@ fn describe_rejection_does_not_leak_other_tenants() {
     for needle in ["alice", "bob", "carol", "bob_only"] {
         assert!(!m.contains(needle), "{m}");
     }
-    // `DELETE ... USING`（Issue #3735）: `UPDATE ... FROM` と同じく簡易クエリは受理され、他テナントの行は見えず
-    // 0 行・0 件で、他テナントの行は変わらない。Describe(S) は固定文言（表名・テナント名を含まない）。
+    // `DELETE ... USING`（Issue #3735・#3828）: `UPDATE ... FROM` と同じく簡易クエリも拡張クエリも受理され、他テナントの行は
+    // 見えず 0 行・0 件で、他テナントの行は変わらない。Describe(S) は自テナントの列だけを返す。
     {
         let sql = "DELETE FROM bob_only USING u WHERE bob_only.id = u.id RETURNING bob_only.id";
         let (mut s1, mut t1) = begin_ddl(&core);
@@ -442,12 +438,26 @@ fn describe_rejection_does_not_leak_other_tenants() {
             other => panic!("{sql}: {other:?}"),
         }
         let _ = simple(&core, "alice", &mut s1, &mut t1, "ROLLBACK");
-        let (s2, t2) = begin_ddl(&core);
+        let (mut s2, mut t2) = begin_ddl(&core);
         let prepared = parse(&core, &s2, &t2, sql).expect("parse");
-        let (code, msg) = coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)).unwrap_err();
-        assert_eq!((code, msg.as_str()), ("0A000", GENERIC), "{sql}");
-        for needle in ["alice", "bob", "carol", "bob_only"] {
-            assert!(!msg.contains(needle), "{msg}");
+        assert_eq!(
+            coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)),
+            Ok(()),
+            "{sql}"
+        );
+        let r = core
+            .refresh_prepared_in_txn(&s2, &t2, &prepared)
+            .expect("refresh");
+        let parsed = core.bind_refreshed_in_txn(&s2, &t2, &r, &[]).expect("bind");
+        match core
+            .execute_prepared_in_txn(&ctx("alice"), &mut s2, &mut t2, &r, &parsed)
+            .expect("extended accepts")
+        {
+            SqlOutcome::Returning(r) => {
+                assert_eq!(r.rows_affected, 0, "{sql}");
+                assert!(r.result.rows.is_empty(), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
         }
     }
     // `UPDATE ... FROM`（Issue #3718・#3827）: 簡易クエリも拡張クエリも受理され、他テナントの行は見えず 0 行・0 件で、

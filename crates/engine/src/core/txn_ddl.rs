@@ -317,8 +317,8 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
 ///
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
-/// `UPDATE ... FROM` は Issue #3827 で Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
-/// `DELETE ... USING`・`MERGE` は [`check_simple_query_only_after_ddl`] で拒否したまま閉じる（受け皿 #3828・#3829）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
+/// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
+/// `MERGE` は [`check_simple_query_only_after_ddl`] で拒否したまま閉じる（受け皿 #3829）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
 /// （`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
@@ -337,14 +337,11 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
+/// （Issue #3718。SQL-80 のポインタ）。`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
 /// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
-/// 解決できない。受け皿は #3697。
+/// 解決できない。受け皿は #3829。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    matches!(
-        parsed.peel_session_route(),
-        ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_)
-    )
+    matches!(parsed.peel_session_route(), ParsedSql::Merge(_))
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -520,9 +517,9 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::UpdateFrom(v) => {
             !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
         }
-        // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ・簡易クエリのみ）で受理する。束縛・実行器とも共有 write txn を
-        // 読む。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が書き込みの前に拒否し
-        // （受け皿は #3692）、拡張クエリは `check_simple_query_only_after_ddl` が閉じる（受け皿は #3697）。
+        // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
+        // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が
+        // 書き込みの前に拒否する（受け皿は #3692）。
         ParsedSql::DeleteUsing(v) => {
             !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
         }
@@ -948,7 +945,7 @@ pub(super) fn check_extended_enforced_after_ddl(
 ///
 /// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
 ///
-/// 上の判定を通った portal にも、簡易クエリ専用の形（`UPDATE ... FROM`。[`check_simple_query_only_after_ddl`]。
+/// 上の判定を通った portal にも、簡易クエリ専用の形（`MERGE`。[`check_simple_query_only_after_ddl`]。
 /// Issue #3718）の拒否を最後に適用する。
 pub(super) fn check_prepared_portal_after_ddl(
     session: &SessionState,

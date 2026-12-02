@@ -3322,8 +3322,8 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **同じコミットで閉じる 3 か所**:
   - 許可リストの `DeleteUsing` の腕。
   - `check_post_ddl_triggers` の `DeleteUsing`（DELETE のビット）: 対象表の DELETE トリガ、外部キーの CASCADE で波及する子表の DELETE トリガ、SET NULL・SET DEFAULT で波及する子表の UPDATE トリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否）。結合実行器でのトリガ発火は受理していない（受け皿は #3692）。
-  - 拡張クエリ: `simple_query_only_after_ddl_form` に `DeleteUsing` を足し、Describe と Execute・COPY の portal を固定文言の `0A000` に閉じる（受け皿は #3697）。
-- **残る拒否と受け皿**: トリガ（#3692）、拡張クエリ（#3697）、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded`（#3533・#3311）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3694）、`MERGE`（#3736）。
+  - 拡張クエリ: `simple_query_only_after_ddl_form` に `DeleteUsing` を足し、Describe と Execute・COPY の portal を固定文言の `0A000` に閉じた。拡張クエリは #3828 で受理し、本ゲートは `Merge` だけになった。
+- **残る拒否と受け皿**: トリガ（#3692）、拡張クエリは #3828 で受理、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded`（#3533・#3311）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3694）、`MERGE`（#3736）。
 - **カタログ読み取り箇所**:
 
   | 関数・経路 | 読み取り元 | 根拠 |
@@ -3730,7 +3730,21 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - テスト: `sql3718_txn_update_from.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`UPDATE ... FROM` を受理側へ、残る 3 形は拒否）、`sql3551_txn_extended_after_ddl.rs`。
 - PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
 - 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
-- **対象外**: #3828・#3829（`DELETE ... USING`・`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。
+- **対象外**: #3828（`DELETE ... USING` の拡張クエリ。実装済みで「#3828 の実装記録」）・#3829（`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。
+
+## #3828 の実装記録（DDL 済みの Tx の `DELETE ... USING` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: #3827 と同じ。受理の追加（Describe の重ね見化）とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。`check_post_ddl_statement` は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `plan_delete_using_stmt_for_describe`（`core/dml_from_exec.rs`）が、`dml_from_schemas_for_describe`（#3827 で導入。重ね見を持つ表は write txn 上のスキーマ、残りは確定済みカタログ）から対象表・USING 側のスキーマを引く。新しい関数・行の読み取り経路は足していない。Parse 時の基準列・Bind の再解決・Describe(S)・Describe(P) が同じ読み取り源になる。実行本体は従来どおり共有 write txn（#3735）。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）は `Merge` だけになった（`DeleteUsing` を外した。受け皿は #3829）。`describe_rejected_after_ddl_form` は `DeleteUsing` を残し、Describe でも `check_post_ddl_statement` を通す（ビュー・一時表・`removed`・`schema_changed`・`guarded` を閉じ続ける）。
+- **DDL の前に Parse した文**: #3827 と同じ。基準列を Parse 時に導けなかった文は、`RETURNING` 無しなら基準なしで再解決を通す（`core.rs` の基準なしの腕に `DeleteUsing` を足した）。`RETURNING` つきで基準が無い文は固定文言の `0A000`（再 Prepare を促す。fail-closed。PG17 は受理）。この差は意図的な厳しい側として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`（#3533）、`guarded`（#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3777・#3694）。
+- **トリガ**（受け皿 #3692）: 対象表のトリガと、`ON DELETE CASCADE`／`SET NULL` で波及する子表のトリガのどちらも、Describe(S)・Bind・Describe(P) は列を返し、Execute が書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする（`audit` は 0 件・行は不変）。
+- **テナント**: 他テナントの表・SCHEMA・行の有無で、拡張クエリの各段の結果・文言が変わらない（存在しない表・他テナントの SCHEMA 修飾名は `42P01` で同じ文言）。bob・carol の行は変わらない。3 テナントの結合テストで固定した。
+- テスト: `sql3735_txn_delete_using.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否の拡張クエリ版、3 テナント）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`DELETE ... USING` を受理側へ。`MERGE`・データ変更 CTE は拒否のまま）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3829（`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694、#3777。
 
 ## #3853 の実装記録（DROP INDEX の後の `ON CONFLICT (列)` の索引推論。SQL-49・SQL-80 のポインタ。親 #3729）
 

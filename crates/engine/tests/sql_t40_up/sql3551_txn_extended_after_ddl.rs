@@ -478,7 +478,7 @@ fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
     type Expect<'a> = Result<(), &'a str>;
     let same = |sql: &'static str, e: Expect<'static>| (sql, e, e);
-    let statements: [(&str, Expect, Expect); 13] = [
+    let statements: [(&str, Expect, Expect); 14] = [
         same(
             "INSERT INTO t (id, body) VALUES (5, 'e') USING OPERATION_ID 'op-diff-5'",
             Ok(()),
@@ -494,9 +494,13 @@ fn extended_and_simple_paths_agree_after_ddl() {
         same("EXPLAIN SELECT id FROM t", Ok(())),
         // 拒否される形（簡易クエリと同じ SQLSTATE）。`EXPLAIN (VERBOSE)` は未結線（受け皿 #3533）。
         same("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
-        // `UPDATE ... FROM` は Issue #3827 で拡張クエリも受理する（簡易クエリと同じ）。
+        // `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は拡張クエリも受理する（簡易クエリと同じ）。
         same(
             "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
+            Ok(()),
+        ),
+        same(
+            "DELETE FROM t USING t AS o WHERE t.id = o.id AND o.id = 0",
             Ok(()),
         ),
         same("SELECT id FROM no_such_table", Err("42P01")),
