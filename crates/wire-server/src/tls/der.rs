@@ -1,27 +1,18 @@
 //! 汎用 DER（Distinguished Encoding Rules）TLV リーダー
-//! （TASK-228・WIRE-9・HTTP-10 ポインタ。Issue #963・親 #941）。
+//! （TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! [`super::pkcs8::DerReader`] は PKCS#8 の固定シーケンスだけを読む
-//! 最小実装だったのに対し、本モジュールは [`super::x509`] が要求する
-//! X.509 の任意深さの入れ子（`SEQUENCE`／`SET`／コンテキスト依存タグ）を
-//! 走査できるよう一般化したものである。単一バイトのタグ・definite 形式の
-//! 長さのみを受理し、long-tag-number（`tag & 0x1f == 0x1f`）・BER の EOC
-//! （`0x00`。DER では意味を持たない）・indefinite 長・非最小符号化は
-//! いずれも拒否する。
+//! [`super::x509`] が要求する X.509 の任意深さの入れ子（`SEQUENCE`／`SET`／
+//! コンテキスト依存タグ）を走査する（[`super::pkcs8::DerReader`] は PKCS#8 の
+//! 固定シーケンス専用）。単一バイトのタグ・definite 形式の長さのみを受理し、
+//! long-tag-number（`tag & 0x1f == 0x1f`）・BER の EOC（`0x00`）・indefinite 長・
+//! 非最小符号化はいずれも拒否する。
 //!
-//! ## untrusted 入力としての扱い
-//!
-//! 証明書ファイルは運用者が起動時に用意するものの、内容そのものは
-//! untrusted として扱う（`.claude/rules/coding-rust.md`）。添字アクセス
-//! （`[]`）は使わず `split_first`／`split_at_checked` のみで進め、長さの
-//! 算出は `checked_shl`／`u32` 蓄積 + `usize::try_from` でオーバーフローを
-//! 起こさない。
-//!
-//! ## 定数時間性
-//!
-//! DER のタグ・長さ・入れ子構造はいずれも公開された形式情報であり秘密では
-//! ないため、これらに基づく分岐は問題ない（[`super::x509`] のドキュメント
-//! コメントを参照）。
+//! - untrusted 入力: 証明書ファイルは運用者が用意するが、内容は untrusted として
+//!   扱う（`.claude/rules/coding-rust.md`）。添字アクセス（`[]`）は使わず
+//!   `split_first`／`split_at_checked` のみで進め、長さの算出は `checked_shl`／
+//!   `u32` 蓄積 + `usize::try_from` でオーバーフローを起こさない。
+//! - 定数時間性: タグ・長さ・入れ子構造は公開された形式情報で秘密ではないため、
+//!   これらに基づく分岐は問題ない（[`super::x509`] のドキュメントコメント参照）。
 
 use std::fmt;
 
@@ -251,8 +242,7 @@ impl<'a> DerReader<'a> {
 /// （X.690 §10.2。BER が文字列型等に許す断片化 constructed 形は DER では
 /// 非該当）。予約済み・未定義の universal タグ番号も fail-closed に後者
 /// （primitive のみ）へ倒す。フィールドの意味は問わないため、universal
-/// クラスである限りタグ番号だけで判定できる（PR #1036 codex-review P2
-/// 指摘: 当初は SEQUENCE／SET のみを constructed 型として扱っていた）。
+/// クラスである限りタグ番号だけで判定できる。
 fn universal_type_requires_constructed(tag_number: u8) -> bool {
     matches!(tag_number, 0x08 | 0x0b | 0x10 | 0x11 | 0x1d)
 }
@@ -446,32 +436,20 @@ fn is_printable_string_char(byte: u8) -> bool {
 }
 
 /// universal クラスの primitive な値を型ごとの DER の正規形・値の制約で
-/// 検査する（[`validate_structure`] が全階層で呼ぶ唯一の型別検査）。
+/// 検査する（[`validate_structure`] が全階層で呼ぶ唯一の型別検査。個別の規則は下の `match`）。
 ///
-/// - `BOOLEAN`（1）: 長さ 1 で `0x00`／`0xFF`
-/// - `INTEGER`（2）・`ENUMERATED`（10）: 空でなく最小符号化
-/// - `BIT STRING`（3）: [`validate_bit_string`]
-/// - `NULL`（5）: 長さ 0
-/// - `OBJECT IDENTIFIER`（6）・`RELATIVE-OID`（13）: 空でなく各サブ識別子が
-///   最小符号化で切り詰められていない
-/// - `UTF8String`（12）: 正しい UTF-8
-/// - `NumericString`（18）: 数字と空白
-/// - `PrintableString`（19）: [`is_printable_string_char`] の文字集合
-/// - `IA5String`（22）: 7 ビット（`0x00`〜`0x7F`）
-/// - `UTCTime`（23）・`GeneralizedTime`（24）: [`parse_utc_time`]／
-///   [`parse_generalized_time`]（違反は [`DerError::InvalidTime`]）
-/// - `VisibleString`（26）: `0x20`〜`0x7E`
-/// - `UniversalString`（28）: 長さが 4 の倍数
-/// - `BMPString`（30）: 長さが 2 の倍数
-/// - `REAL`（9）・`TIME`（14）・予約（15）: 検査を持たないため
-///   [`DerError::UnsupportedUniversalType`] で拒否
-///
-/// 意図的に制約を課さない型: `OCTET STRING`（4。任意のオクテット列）と、
-/// ISO 2022 のエスケープシーケンスで文字集合を切り替えるため本実装では
-/// 文字集合を検証できない `ObjectDescriptor`（7）・`TeletexString`（20）・
-/// `VideotexString`（21）・`GraphicString`（25）・`GeneralString`（27）。
-/// constructed 必須の型（8・11・16・17・29）はここへ来る前に
-/// [`DerError::PrimitiveConstructedOnlyType`] で拒否される。
+/// - 検査する型: `BOOLEAN`・`INTEGER`／`ENUMERATED`・`BIT STRING`
+///   （[`validate_bit_string`]）・`NULL`・`OBJECT IDENTIFIER`／`RELATIVE-OID`・
+///   `UTF8String`・`NumericString`・`PrintableString`（[`is_printable_string_char`]）・
+///   `IA5String`・`UTCTime`／`GeneralizedTime`（違反は [`DerError::InvalidTime`]）・
+///   `VisibleString`・`UniversalString`・`BMPString`
+/// - 検査を持たない `REAL`（9）・`TIME`（14）・予約（15）は
+///   [`DerError::UnsupportedUniversalType`] で拒否する
+/// - 意図的に制約を課さない型: `OCTET STRING`（任意のオクテット列）と、ISO 2022 の
+///   エスケープで文字集合を切り替えるため検証できない `ObjectDescriptor`・
+///   `TeletexString`・`VideotexString`・`GraphicString`・`GeneralString`
+/// - constructed 必須の型（8・11・16・17・29）はここへ来る前に
+///   [`DerError::PrimitiveConstructedOnlyType`] で拒否される
 fn validate_universal_primitive(tag_number: u8, value: &[u8]) -> Result<(), DerError> {
     let canonical = match tag_number {
         0x01 => matches!(value, [0x00] | [0xff]),
@@ -498,25 +476,19 @@ fn validate_universal_primitive(tag_number: u8, value: &[u8]) -> Result<(), DerE
     }
 }
 
-/// 入力全体がちょうど 1 個のトップレベル TLV であり、かつ constructed な
-/// TLV の値部分が入れ子の TLV 列として整形式であることを、深さ上限
-/// `max_depth` 付きで検証する。あわせて、universal 型ごとの
-/// primitive/constructed の別（[`universal_type_requires_constructed`]。
-/// 違反は `ConstructedUniversalType`／`PrimitiveConstructedOnlyType`）と、
-/// universal primitive 型ごとの DER 正規形・値の制約
+/// 入力全体がちょうど 1 個のトップレベル TLV であり、constructed な TLV の
+/// 値部分が入れ子の TLV 列として整形式であることを、深さ上限 `max_depth` 付きで
+/// 検証する。あわせて、universal 型ごとの primitive/constructed の別
+/// （[`universal_type_requires_constructed`]。違反は `ConstructedUniversalType`／
+/// `PrimitiveConstructedOnlyType`）と、primitive 値の DER 正規形・値の制約
 /// （[`validate_universal_primitive`]）を、フィールドの意味を問わず入れ子の
-/// 深さ全体にわたって検証する（PR #1036 codex-review P1 指摘: 当初は
-/// `BIT STRING` 等の primitive 値を検査せず、AlgorithmIdentifier の
-/// parameters のように意味を解釈しない値の中の非正規形を通していた）。
-/// context-specific 等 universal 以外のクラスの primitive 値は、IMPLICIT
-/// タグで元の型が分からないため呼び出し元のフィールド検査に委ねる。
+/// 深さ全体にわたって検証する。AlgorithmIdentifier の parameters のように
+/// 意味を解釈しない値の中の非正規形も通さない。universal 以外のクラスの
+/// primitive 値は IMPLICIT タグで元の型が分からないため、呼び出し元のフィールド
+/// 検査に委ねる。
 ///
 /// [`super::x509`] が本体パースの前段として呼び、構文が壊れた入力を
-/// フィールドごとの意味解釈に渡さないようにする。issuer/subject の
-/// `Name`（`RDNSequence`）や `extensions`（値部分は本モジュールの対象外
-/// のまま意味解釈しない）の中に現れる文字列型・`NULL`・`BOOLEAN` も、
-/// これらが constructed 化されている・非正規形であるといった DER 違反は
-/// ここで一律に拒否する。
+/// フィールドごとの意味解釈に渡さないようにする。
 pub(crate) fn validate_structure(der: &[u8], max_depth: usize) -> Result<(), DerError> {
     let mut reader = DerReader::new(der);
     let top = reader.read_any()?;
@@ -543,8 +515,7 @@ fn validate_tlv_contents(
             // 逆方向の制約: constructed 必須の型（SEQUENCE・SET・EXTERNAL・
             // EMBEDDED PDV・CHARACTER STRING）が primitive のまま現れて
             // いれば DER 違反として拒否する（例えば issuer/subject の RDN を
-            // 表す SET を primitive の 0x11 に置き換えた不正 DER。
-            // PR #1036 codex-review P1 指摘）。
+            // 表す SET を primitive の 0x11 に置き換えた不正 DER）。
             if universal_type_requires_constructed(tag_number) {
                 return Err(DerError::PrimitiveConstructedOnlyType);
             }
@@ -800,15 +771,14 @@ mod tests {
     fn validate_structure_rejects_primitive_set() {
         // SET（0x31）を primitive（0x11）で符号化した不正 DER
         // （issuer/subject 内 RDN の SET を primitive に置き換える攻撃を
-        // 想定。PR #1036 codex-review P1 指摘）。
+        // 想定）。
         let der = [0x30, 0x02, 0x11, 0x00];
         let err = validate_structure(&der, MAX_DER_NESTING_DEPTH).unwrap_err();
         assert_eq!(err, DerError::PrimitiveConstructedOnlyType);
     }
 
     // X.690 が constructed を必須とする universal 型（EXTERNAL・EMBEDDED PDV・
-    // CHARACTER STRING）は constructed で受理し primitive で拒否する
-    // （PR #1036 codex-review P2 指摘の回帰）。
+    // CHARACTER STRING）は constructed で受理し primitive で拒否する。
     #[test]
     fn validate_structure_accepts_constructed_only_types_and_rejects_their_primitive_form() {
         for tag_number in [0x08u8, 0x0b, 0x1d] {
@@ -905,8 +875,7 @@ mod tests {
         }
     }
 
-    // BIT STRING（PR #1036 codex-review P1 指摘の回帰: 意味を解釈しない値の
-    // 中の BIT STRING も DER の正規形で検査する）。
+    // BIT STRING: 意味を解釈しない値の中の BIT STRING も DER の正規形で検査する。
     #[test]
     fn primitive_bit_string_follows_der_canonical_form() {
         assert_primitive_cases(

@@ -1,48 +1,22 @@
-//! TLS 1.3 ハンドシェイクメッセージ（RFC 8446 §4）の最小集合の
-//! parse／serialize と、レコード境界をまたぐメッセージの再組み立て。
+//! TLS 1.3 ハンドシェイクメッセージ（RFC 8446 §4）の最小集合の parse／serialize と、
+//! レコード境界をまたぐメッセージの再組み立て（TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! 対象は 6 種類（`ClientHello`・`ServerHello`・`EncryptedExtensions`・
-//! `Certificate`・`CertificateVerify`・`Finished`）のみ。本モジュールが
-//! 担うのは**構造（シンタックス）の検証だけ**であり、フィールドの値の
-//! 意味は解釈しない（不透明なバイト列として保持する）。鍵・状態は
-//! 一切持たない（`super::record` と同じ純粋なコーデック方針）。
+//! 対象は `ClientHello`・`ServerHello`・`EncryptedExtensions`・`Certificate`・
+//! `CertificateVerify`・`Finished` の 6 種。担うのは**構造の検証だけ**で、フィールドの値は
+//! 不透明なバイト列として保持し解釈しない。鍵・状態は持たない（`super::record` と同じ純粋な
+//! コーデック方針）。`crate::handshake`（PostgreSQL wire の `StartupMessage`／`SSLRequest`）とは
+//! 別物のため、本モジュールは `crate::tls::handshake` の完全修飾で参照する。
 //!
-//! `crate::handshake`（PostgreSQL wire プロトコルの `StartupMessage`／
-//! `SSLRequest` 処理。既存挙動は不変）とは全くの別物であり、混同しない
-//! よう本モジュールは `crate::tls::handshake` の完全修飾で参照する運用とする。
-//!
-//! 呼び出し元・呼び出し先の予定（親 Issue #941・TASK-228・WIRE-9・HTTP-10
-//! ポインタ。TASK-228・spec: `docs/spec/05-tasks.md`）:
-//! - 拡張の意味解釈（`supported_versions`・`key_share`・
-//!   `signature_algorithms` 等）・重複拡張の拒否・TLS 1.3 以外の拒否・
-//!   `legacy_version`／compression 値の検査・HelloRetryRequest の意味論は
-//!   #954 が担う。本モジュールは [`Extension`] を不透明な
-//!   `(extension_type, extension_data)` の列としてのみ扱う
-//! - `Certificate::certificate_list` の `cert_data`（X.509 DER）の解釈は
-//!   `super::x509` が担い、`Certificate` メッセージそのものの組み立ても
-//!   同モジュールの `ServerCertificateChain::certificate_message` が担う
-//!   （Issue #963）
-//! - `CertificateVerify` の署名生成・署名対象の構成は #961 が担う
-//! - transcript hash・`Finished::verify_data` の生成と検証は
-//!   [`super::transcript`]・[`super::finished`]（Issue #964）が担う。
-//!   本モジュールは `Finished` の長さ（32 バイト固定。暗号スイートが
-//!   `TLS_AES_128_GCM_SHA256` に固定のため）のみ検証する
-//! - 状態機械・alert の実送出・「状態外メッセージ」判定・レコード種別
-//!   （平文／暗号文）の選択は #965 が担う
-//! - 接続経路への組み込みは本モジュール新設当時は未接続だったが、
-//!   #966（pg wire）・#968（NoSQL 表層）で実装済み
-//!
-//! 定数時間についての整理: ハンドシェイクメッセージの各フィールド
-//! （type・長さ・random・拡張・証明書・署名・verify_data）は通信路上に
-//! 平文で流れる、または相手と共有される値であり、本モジュールでは秘密値
-//! として扱わない。長さによる分岐は公開値にのみ依存する。`verify_data`
-//! の比較は本モジュールでは行わない（[`super::finished`]・Issue #964 が
-//! 定数時間比較を担う）。本
-//! モジュールは中身をバイト比較・テーブル参照に用いない。
-//!
-//! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず `get()`・
-//! `checked_*`・配列パターン束縛・`try_into()` で処理する
-//! （`.claude/rules/coding-rust.md` P0）。`unsafe` は使わない。
+//! - 担当外: 拡張の意味解釈・重複拡張／TLS 1.3 以外の拒否・HelloRetryRequest の意味論は
+//!   [`super::client_hello`]。`cert_data`（X.509 DER）の解釈と `Certificate` の組み立ては
+//!   `super::x509`。`CertificateVerify` の署名は [`super::certificate_verify`]・
+//!   [`super::ed25519`]。transcript hash・`Finished::verify_data` の生成と検証は
+//!   [`super::transcript`]・[`super::finished`]（ここでは `Finished` の長さ 32 バイト固定のみ
+//!   検証する）。状態機械・alert の実送出・レコード種別の選択は #965。
+//! - 定数時間: 全フィールドは平文または相手と共有される値で秘密として扱わず、長さによる
+//!   分岐は公開値にのみ依存する。`verify_data` の比較はここでは行わない。
+//! - 受信データ経路のため `unwrap`／`expect`／添字アクセスを使わず `get()`・`checked_*`・
+//!   `try_into()` で処理し（`.claude/rules/coding-rust.md` P0）、`unsafe` は使わない。
 
 use super::record;
 
@@ -721,7 +695,7 @@ impl RawHandshake {
     /// 4 バイトのハンドシェイクヘッダ（`msg_type` + u24 本文長）だけを
     /// 組み立てる。本文をコピーせずにヘッダと本文を別々に扱いたい呼び出し元
     /// （[`super::transcript::Transcript`] がヘッダ・本文を順に SHA-256 へ
-    /// 投入する経路。PR #1033 レビュー指摘）と [`RawHandshake::encode_into`]
+    /// 投入する経路）と [`RawHandshake::encode_into`]
     /// が共有する、ヘッダ構成の単一情報源。本文長が 24 ビットに収まらない
     /// 場合は `Err`。
     pub fn header(&self) -> Result<[u8; HANDSHAKE_HEADER_LEN], HandshakeError> {
@@ -1421,9 +1395,9 @@ mod tests {
 
     #[test]
     fn certificate_encode_rejects_body_exceeding_24bit_length_without_partial_write() {
-        // #953 レビュー指摘: `encode_message` が `MAX_HANDSHAKE_WIRE_BODY_LEN` 超過を
-        // 検出する前に type バイトを `out` へ書き込んでいたため、失敗時に `out` が
-        // 部分的に変更される（all-or-nothing 契約違反）不変条件破りがあった。
+        // all-or-nothing 契約: `encode_message` は `MAX_HANDSHAKE_WIRE_BODY_LEN` 超過を
+        // 検出する前に type バイトを `out` へ書き込んではならない（失敗時に `out` が
+        // 部分的に変更されないこと）。
         // `certificate_request_context`（255 バイト）＋各種長さ接頭辞を足すと
         // 本体全体が `MAX_HANDSHAKE_WIRE_BODY_LEN` をわずかに超えるように
         // `cert_data` を構成し、`out` が失敗前後で完全に無変更のままであることを固定する。
