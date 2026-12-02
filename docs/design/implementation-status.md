@@ -2528,3 +2528,16 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。
 - テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
 - production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
+
+**Issue #3855（docs(design): 引用符つきの予約語の表名（null・user など）の PostgreSQL 17 との差を実機で確かめて記録する。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「PG17 との差」節の「後続の記録（#3855）」）**: 依存・`unsafe`・公開 API・CI 構成・production コード・ドライバ・テストの変更なし。
+
+- シナリオ: `scripts/pg17_compare/txn_ddl/` に `quoted_reserved_` の 8 名前（`true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`）と対照 `control` の 9 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
+- 結果: 差が出るのは字句が `QuotedNull` になる `null`・`current_date`・`current_timestamp` の SCHEMA 配下の作成だけ（本実装は autocommit・Tx 内とも `0A000`）。`true`・`false`・`user`・`current_user`・`session_user` と対照は全節で一致。public への作成は 8 名とも一致。
+- 受け皿: 実装するか意図的な拒否にするかの決定は #3729。選択肢の見積りと根拠案は設計記録に書いた。
+
+**Issue #3854（docs(design): DDL 済みの Tx の DO・ルーチン呼び出しの拒否を意図的な拒否として記録し注記を付け替える。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3854 の実装記録」）**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。docs・テストの注記・コメントだけの変更。
+
+- 決定: DDL を積んだ Tx の `DO` と最上位のルーチン呼び出しは `0A000` で拒否する（意図的な拒否。fail-closed）。最上位の `CALL` 文は解析経路が無く、本節の判定経路ではない（コード読みで確認。実測は未実施）。
+- 注記: `intentional:` へ付け替えたテストは 4 本（engine 3・wire 1）。`DO`・ルーチンの形を含む混合のテスト 5 本（sql3720・sql3718・sql3735・sql3736・sql3549）には `intentional:` を足し、ほかの形の `tracked:` は残した。
+- 付け替え: `sql80_txn_table_ddl.rs` の WHERE のルーチン呼び出しの注記を #3857、予約語の注記を #3729 へ。
+- 対象外: CTAS の 4 本は #3856、`ON CONFLICT` は #3853、WHERE のルーチン呼び出しの受理は #3857、カーソルの `FETCH` は #3533、`DO` の中の DDL は別の決定。

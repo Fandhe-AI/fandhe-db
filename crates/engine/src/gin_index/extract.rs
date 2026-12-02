@@ -1,8 +1,7 @@
 //! GIN 相当索引（INDEX-8、Issue #2207）の索引エントリ抽出器。
 //!
-//! 親モジュール [`super`]（`gin_index.rs`）の書き込み経路（`constraint::enforce_row_constraints_in_txn`
-//! 経由の DML 維持・`CREATE INDEX` の初回構築）が、jsonb 値 1 件から演算子クラスごとの索引エントリ
-//! 集合を得るために呼ぶ純粋関数群。Issue #2208 の読み取り側（`sql::gin_scan`）も問い合わせ側の抽出に
+//! 親モジュール [`super`] の書き込み経路（DML 維持・`CREATE INDEX` の初回構築）が、jsonb 値 1 件から
+//! 演算子クラスごとの索引エントリ集合を得るために呼ぶ純粋関数群。読み取り側（`sql::gin_scan`）も
 //! 同じ規則（`query_*` 関数群。葉ハッシュ・経路符号化・値の正規化は格納側と共有）を使うため、
 //! 抽出規則（`docs/design/gin-jsonb-index.md` D5・D6）を本ファイルに一本化する。
 //!

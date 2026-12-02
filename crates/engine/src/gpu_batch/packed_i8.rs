@@ -1,53 +1,22 @@
-//! i8 パック常駐と `dot4I8Packed` シェーダによる opt-in GPU バッチ候補生成
-//! バックエンド（Issue #542・親 #541・Phase 5 親 #460・ルート #455）。
+//! i8 パック常駐と `dot4I8Packed` シェーダによる opt-in GPU バッチ候補生成バックエンド（Issue #542）。
 //!
-//! [`super::GpuBatchBackend`]（f16 2 要素/u32 パック常駐）の行データ移動量を
-//! さらに半減させる（1 byte/要素）ため、行単位対称 SQ8 量子化（各行の絶対値
-//! 最大からスケールを独立に導出する。D3 改訂）で行を i8 へ落とし 4 要素/u32
-//! でパックし、WGSL 組み込み `dot4I8Packed` で整数内積を計算する。親 Issue
-//! #541 の制約により**候補生成専用**（opt-in・最終スコアは必ず f32 再計算）
-//! とし、[`super::FallbackBatchEngine::build_with_gpu`] の primary へは接続
-//! しない（CORE-12「経路を外部から上書きする機構を作らない」と整合。構築は
+//! [`super::GpuBatchBackend`]（f16 常駐）の行データ移動量をさらに半減させる（1 byte/要素）ため、行単位対称 SQ8
+//! 量子化（各行の絶対値最大からスケールを独立に導出。D3）で行を i8 へ落として 4 要素/u32 でパックし、WGSL
+//! 組み込み `dot4I8Packed` で整数内積を計算する。**候補生成専用**（opt-in）で、
+//! [`super::FallbackBatchEngine::build_with_gpu`] の primary へは接続しない（CORE-12。構築は
 //! [`GpuI8BatchBackend::try_new`] からのみ）。
+//! 共有の `sq8.rs`（Issue #521）は次元ごとの min/max スケールで全行に依存するため使わず、行単位エンコーダを
+//! 自前で持つ（[`encode_rows`]／[`Sq8RowScales`]）。
 //!
-//! # 依存 #521 の実装状況（着手前の確認事項）
+//! スコア契約（D8）: GPU は i32 整数内積で候補を粗く選び、ホストが `super::ResidentMatrix`（f16 常駐）から f32 を復号して
+//! `kernel::dot` で再計算した値だけを最終スコアとして返す。i8 量子化誤差は順位の粗い絞り込みにしか影響しない。
 //!
-//! 2026-09-07 時点で #521（対称 SQ8 量子化）は OPEN・実装未着手
-//! （`crates/engine/src/` に `Sq8`/`sq8`/量子化のトップレベル共有モジュール
-//! が存在しない）。そのため本モジュールは行単位対称 SQ8 エンコーダを自前で
-//! 持つ（[`encode_rows`]／[`Sq8RowScales`]）。#521 マージ後はそちらの型へ
-//! 統合する（`f16.rs` の前例に倣い、共有層の所有は #521 側に委ねる。詳細は
-//! `docs/design/gpu-batch-i8-packed.md` 参照）。
-//!
-//! # スコア契約（D8: 候補生成のみ・最終スコアは f32 再計算）
-//!
-//! GPU は i32 整数内積で候補を粗く選び、ホストが `super::ResidentMatrix`
-//! （f16 常駐。既存 [`super::GpuBatchBackend`] と同じ真値）から f32 を復号
-//! して `kernel::dot` で再計算した値だけを最終スコアとして返す。真値は常に
-//! f16 復号 f32 dot であり、i8 量子化誤差は順位の粗い絞り込みにしか影響
-//! しない。
-//!
-//! # metric 対応（Issue #2004・親 #2002・CORE-8・CORE-16・SQL-33）
-//!
-//! 本経路は候補生成専用のため、metric ごとに変わるのは**ホスト側の候補選出キー**
-//! と**最終 f32 再スコア**だけで、シェーダ（整数内積）は変えない。
-//!
-//! | metric | 候補選出キー（大きいほど近い） | 最終スコア | 対応 |
-//! | ---- | ---- | ---- | ---- |
-//! | InnerProduct | `Σ·s_i` | `dot` | 対応 |
-//! | Cosine | `Σ·s_i / ‖x_i‖` | `-(1 - cos)` | 対応（実測ゲート済み） |
-//! | L2 | `2·s_i·s_q·Σ - ‖x_i‖²` | `-l2_sq` | 対応可否は [`i8_supports_metric`] |
-//! | L1 | 内積へ分解できない | - | 非対応（`InitFailed`） |
-//!
-//! 非対応 metric は GPU に触れる前に [`GpuI8BatchBackend::try_new_with_metric`] が
-//! `InitFailed` で拒否する（fail-closed。黙って内積で計算しない）。縮退先 CPU 経路の
-//! metric 対応は #2003／#2002 の範囲で、本経路は `FallbackBatchEngine` の primary に
-//! 接続しない。実測値は `docs/design/gpu-batch-i8-packed.md` §10 参照。
-//!
-//! # panic を作らない設計
-//!
-//! `unwrap`/`expect`/添字アクセスは使わない（[`super`] モジュール冒頭コメント
-//! と同じ契約）。新規 `unsafe` は追加しない（`isa.rs` 局在の既存契約を維持）。
+//! metric 対応（Issue #2004・CORE-8・CORE-16・SQL-33）: シェーダ（整数内積）は変えず、ホスト側の候補選出キーと最終 f32 再スコアだけが metric で変わる。
+//! InnerProduct は `Σ·s_i`／`dot`、Cosine は `Σ·s_i / ‖x_i‖`／`-(1 - cos)`、L2 は `2·s_i·s_q·Σ - ‖x_i‖²`／
+//! `-l2_sq`（対応可否は [`i8_supports_metric`]）。L1 は内積へ分解できず非対応で、非対応 metric は GPU に触れる前に
+//! [`GpuI8BatchBackend::try_new_with_metric`] が `InitFailed` で拒否する（fail-closed）。実測値は
+//! `docs/design/gpu-batch-i8-packed.md` §10 参照。
+//! `unwrap`/`expect`/添字アクセスは使わず、新規 `unsafe` は追加しない（`isa.rs` 局在の契約を維持）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -141,17 +110,12 @@ fn row_stride_for_dim(dim: usize) -> usize {
     dim.div_ceil(4)
 }
 
-/// i8 パック常駐の**行単位**対称量子化パラメータ（D3 改訂。codex-review
-/// 指摘対応・P0: 当初実装は次元別 `min`/`max`（`ResidentMatrix` 全行・全
-/// テナント横断）から `center`/`alpha` を導出しており、他テナントの不可視行
-/// の値・存在が量子化スケール経由で候補選出（ひいては検索結果）に影響し
-/// うるテナント境界侵害だった。行 `i` 単独から決まるスケール
-/// `s_i = max_j(|x_{i,j}|) / 127` へ変更し、**他行（他テナントの不可視行を
-/// 含む）の値に一切依存しない**構成にした。`s_i == 0`（零行）は除算せず
-/// 量子化値を常に 0 とする。#521 マージ後に共有層へ統合予定
-/// （`docs/design/gpu-batch-i8-packed.md`「D3」節参照。#521 自体が次元別
-/// min/max 方式を踏襲する場合は同種の境界問題を引き継ぐため、オーナーへの
-/// 申し送り事項として同ドキュメントに記録する）。
+/// i8 パック常駐の**行単位**対称量子化パラメータ（D3）。
+///
+/// 行 `i` 単独から決まるスケール `s_i = max_j(|x_{i,j}|) / 127` を使い、**他行（他テナントの不可視行を含む）
+/// の値に一切依存しない**。次元別 `min`/`max` を全行・全テナント横断で導出すると、他テナントの不可視行の
+/// 値・存在が量子化スケール経由で候補選出に影響するテナント境界侵害になるためである。`s_i == 0`（零行）は
+/// 除算せず量子化値を常に 0 とする（`docs/design/gpu-batch-i8-packed.md`「D3」節参照）。
 #[derive(Debug, Clone)]
 pub struct Sq8RowScales {
     /// 行 `i` のスケール（`ResidentMatrix` のスロット順と一致）。
@@ -280,16 +244,11 @@ pub fn encode_rows(
 }
 
 /// `values` 自身の成分だけから対称量子化スケール `max_j(|v_j|) / 127` を
-/// f64 で求める（codex-review 指摘対応・P1 #3・#4: f32 のみだと極端な入力
-/// 〔非常に大きい／小さい有限値〕で中間演算がオーバーフローし非有限値を
-/// 生みうるため、桁数に余裕のある f64 で計算する。この f64 精度のまま
-/// [`quantize_scalar`] の除算まで保持しなければならない——最終結果だけ
-/// 呼び出し元で f32 へ丸めると、極小の非零有限入力〔`f32::MIN_POSITIVE`
-/// 未満の f32 劣化数域〕でスケールが f32 表現ではゼロへアンダーフローし、
-/// 以降の量子化が `scale == 0.0`（本来は「値そのものが全成分ゼロの行」を
-/// 表す契約）と誤って一致して非零な行・クエリを全要素 0 へ変換し、対称
-/// 量子化の契約に違反したまま候補選出が slot 順（実質ランダム）に縮退
-/// してしまう。`values` は呼び出し元で非有限値を検証済みの前提）。
+/// f64 で求める（f32 のみだと極端な入力〔非常に大きい／小さい有限値〕で中間演算がオーバーフローし非有限値を
+/// 生みうるため）。この f64 精度のまま [`quantize_scalar`] の除算まで保持しなければならない。
+/// 呼び出し元で f32 へ丸めると、極小の非零入力〔`f32::MIN_POSITIVE` 未満の劣化数域〕でスケールがゼロへ
+/// アンダーフローして `scale == 0.0`（全成分ゼロの行を表す契約）と誤って一致し、非零な行・クエリが全要素 0
+/// になって候補選出が slot 順に縮退する。`values` は呼び出し元で非有限値を検証済みの前提。
 fn row_scale_f64(values: &[f32]) -> Result<f64, I8EncodeError> {
     let mut max_abs: f64 = 0.0;
     for &v in values {
@@ -311,11 +270,9 @@ fn row_scale_f64(values: &[f32]) -> Result<f64, I8EncodeError> {
 /// 単一のスカラー値をスケール `scale`（f64。[`row_scale_f64`] の戻り値を
 /// そのまま渡す）で量子化し `[-127, 127]` へクランプする（`f64::round` =
 /// half away from zero で固定。`scale == 0.0`〔零行〕は除算せず 0 を返す。
-/// codex-review 指摘対応・P1 #3: 除算・丸めを f64 で行い中間結果が非有限に
-/// なった場合は `NonFinite` を明示的に返すフェイルクローズ。`NaN as i8 == 0`
-/// へ暗黙に丸めて有効なスコアを無言で除外することはしない。P1 #4:
-/// `scale` を f32 へ丸めてから受け取らないことで、極小の非零スケールが
-/// アンダーフローしてゼロ扱いされる不具合を避ける）。
+/// 除算・丸めを f64 で行い、中間結果が非有限になった場合は `NonFinite` を返すフェイルクローズ
+/// （`NaN as i8 == 0` へ暗黙に丸めて有効なスコアを無言で除外しない）。`scale` を f32 へ丸めてから
+/// 受け取らないことで、極小の非零スケールがアンダーフローしてゼロ扱いされるのを避ける）。
 fn quantize_scalar(v: f32, scale: f64) -> Result<i8, I8EncodeError> {
     if scale == 0.0 {
         return Ok(0);
@@ -331,11 +288,8 @@ fn quantize_scalar(v: f32, scale: f64) -> Result<i8, I8EncodeError> {
 
 /// クエリ側の量子化（D5 改訂）。クエリ自身の成分だけから対称スケール
 /// `s_q = max_i(|q_i|) / 127` を求め、`qq_i = round(q_i / s_q)` を
-/// `[-127, 127]` へクランプする（`s_q == 0` なら全 0）。行側の量子化
-/// （[`encode_rows`]）が [`Sq8RowScales`] へ再構成されたことに伴い、
-/// クエリの量子化も行パラメータに依存しない自己完結の計算になった
-/// （以前の版が計算していた「次元別 `center` との内積」定数項は、行単位
-/// スケール方式には対応する概念が無いため消滅した）。
+/// `[-127, 127]` へクランプする（`s_q == 0` なら全 0）。行パラメータに依存しない自己完結の計算で、
+/// 行単位スケール方式には「次元別 `center` との内積」定数項に相当する概念が無い。
 ///
 /// 戻り値の `f32` は `s_q`（クエリのスケール）。GPU から届く整数内積
 /// `Σ qq_i·xq_i` と行スケール `s_i`・`s_q` を掛け合わせると近似内積
@@ -666,11 +620,9 @@ impl GpuI8BatchBackend {
                 BatchBackendError::InitFailed("i8 decode buffer allocation failed".to_string())
             })?;
         // 行デコード用スクラッチバッファを `dim` ぶんフォールブルに事前予約する
-        // （codex-review 指摘対応・P1。`ResidentMatrix::row_f32_into` は
-        // `out.clear()` してから `dim` 回 `Vec::push` するため、未予約だと
-        // `push` の内部（amortized・infallible）確保がメモリ不足時に abort
-        // しうる——`decoded` 側の予約とは別の `Vec` であり、`batch_search` の
-        // 行デコード用スクラッチと同じ契約をここでも保つ）。
+        // （`ResidentMatrix::row_f32_into` は `out.clear()` してから `dim` 回 `Vec::push` するため、
+        // 未予約だと `push` 内部の infallible な確保がメモリ不足時に abort しうる。`decoded` 側とは別の
+        // `Vec` であり、`batch_search` の行デコード用スクラッチと同じ契約を保つ）。
         let mut row_buf: Vec<f32> = Vec::new();
         try_reserve_exact(&mut row_buf, dim, "i8 decode row buffer")
             .map_err(|e| BatchBackendError::InitFailed(format!("{e}")))?;
@@ -780,9 +732,8 @@ impl GpuI8BatchBackend {
     }
 
     /// **テスト・ベンチ専用**（`bench-internals` feature 限定）。再スコア前の
-    /// 生 i32 スコア（`(slot, score)`）をクエリごとに返す。codex-review
-    /// 指摘対応（P1 #2）により、GPU から readback した値をそのまま無制限に
-    /// 保持するのではなく、[`raw_i32_scores`] 内でチャンクごとに逐次縮約した
+    /// 生 i32 スコア（`(slot, score)`）をクエリごとに返す。GPU から readback した値を
+    /// 無制限に保持せず、[`raw_i32_scores`] 内でチャンクごとに逐次縮約した
     /// 上位 `k' = min(reachable_rows, k * oversample)` 件だけを返す
     /// （行数が少ない既存テストでは `reachable_rows <= k'` のため実質的に
     /// 全件が返る）。可視性判定・最終スコア契約には関与しない（既存
@@ -849,7 +800,7 @@ impl GpuI8BatchBackend {
                     )))
                 })?;
 
-                // codex-review 指摘対応（P1 #2）: 到達行を無制限に
+                // 到達行を無制限に
                 // `per_query` へ溜め込むと、`dim` が小さい入力（例: dim=1）
                 // では `MAX_BATCH_WORK`（rows × queries × dim）の枠内でも
                 // `queries × reachable_rows` 要素分のメモリを要求しうる
@@ -977,8 +928,7 @@ fn i8_chunk_rows(max_workgroups_per_dimension: u32) -> usize {
 /// フォールブル API を経由しないため、確保失敗時は abort しうる）。到達行数
 /// によっては `per_query` が数百万要素に達しうるため、フォールブル確保
 /// 契約（coding-rust.md）を保つには内部確保のない `sort_unstable_by`
-/// （pdqsort。作業用ヒープ確保を持たない）が必須（codex-review 指摘対応・
-/// P1）。比較子は `slot` 昇順の完全なタイブレークを持つ全順序であり、
+/// （pdqsort。作業用ヒープ確保を持たない）が必須。比較子は `slot` 昇順の完全なタイブレークを持つ全順序であり、
 /// 安定/不安定のどちらでも出力は同じ（sort-determinism-check
 /// （`docs/design/rrf-tie-break-determinism.md`）の許可マーカー参照）。
 pub(crate) fn sort_by_ranking_key(buf: &mut [(u32, i32)], ctx: &RankingCtx<'_>) {
@@ -990,8 +940,8 @@ pub(crate) fn sort_by_ranking_key(buf: &mut [(u32, i32)], ctx: &RankingCtx<'_>) 
     buf.sort_unstable_by(cmp); // sort-determinism: allow 比較子は slot 昇順の明示的タイブレークを含む全順序（フォールブル確保契約のため sort_by からの意図的な切り替え）
 }
 
-/// [`GpuI8BatchBackend::raw_i32_scores`] のチャンク処理ごとに呼ぶ逐次縮約
-/// （codex-review 指摘対応・P1 #2）。`buf` の長さが `k_prime` を超えたときに
+/// [`GpuI8BatchBackend::raw_i32_scores`] のチャンク処理ごとに呼ぶ逐次縮約。
+/// `buf` の長さが `k_prime` を超えたときに
 /// 限り [`ranking_key`] 降順（同点は `slot` 昇順）で並べ替えて上位
 /// `k_prime` 件へ切り詰める。これは標準的なストリーミング top-k の性質
 /// （`TopK(A ∪ B, k) == TopK(TopK(A, k) ∪ B, k)`）により、`buf` を超過の
@@ -1015,12 +965,10 @@ pub(crate) fn reduce_top_k_prime(
     // クエリごとに保持する `per_query` はこの縮約後の Vec をそのままバッチ
     // 全体（最大 `MAX_BATCH_QUERIES`）ぶん同時に保持し続けるため、縮小せずに
     // 放置すると設計上の Σk' によるメモリ上限契約（D9）が成立しなくなる
-    // （codex-review 指摘対応・P1: dim=1・到達行 100 万・4096 クエリ・各 k=1
-    // のような形状で候補バッファだけで約 32.768GB に達すると指摘された）。
+    // （例: dim=1・到達行 100 万・4096 クエリ・各 k=1 では候補バッファだけで約 32.768GB に達する）。
     // 縮小後の長さぴったりの Vec へ移し替える。縮小予約自体の失敗は
     // 「容量が大きいまま成功扱いで返す」と Σk' 上限契約が崩れるため、
-    // 単なる最適化として握り潰さず `Err` として呼び出し元へ伝播する
-    // （codex-review 指摘対応・P2）。
+    // 単なる最適化として握り潰さず `Err` として呼び出し元へ伝播する。
     *buf = shrink_to_len(std::mem::take(buf))?;
     Ok(())
 }
@@ -1031,8 +979,7 @@ pub(crate) fn reduce_top_k_prime(
 /// 握り潰すと、`per_query` が容量縮小前の「チャンク全量分」を保持したまま
 /// クエリ数分バッチ全体で同時に生存し、設計上の Σk' によるメモリ上限契約
 /// （D9）がメモリ逼迫時にこそ成立しなくなる（abort を避けるつもりが、より
-/// 大きなメモリ確保状態のまま処理を継続させてしまう。codex-review 指摘
-/// 対応・P2）。呼び出し元（[`reduce_top_k_prime`]）で `Err` を伝播させ、
+/// 大きなメモリ確保状態のまま処理を継続させてしまう）。呼び出し元（[`reduce_top_k_prime`]）で `Err` を伝播させ、
 /// 最終的に [`GpuI8BatchBackend::raw_i32_scores`] が
 /// `BatchExecError::Input` として fail-closed に拒否する。
 fn shrink_to_len(buf: Vec<(u32, i32)>) -> Result<Vec<(u32, i32)>, BatchSearchError> {
@@ -1066,7 +1013,7 @@ impl BatchBackend for GpuI8BatchBackend {
             .map_err(BatchExecError::Input)?;
 
         // 行デコード用スクラッチバッファを `dim` ぶんフォールブルに事前予約する
-        // （codex-review 指摘対応・P1。`ResidentMatrix::row_f32_into` は
+        // （`ResidentMatrix::row_f32_into` は
         // `out.clear()` してから `dim` 回 `Vec::push` するため、未予約だと
         // `push` の内部（amortized・infallible）確保がメモリ不足時に abort
         // しうる——既存 CPU バッチ経路〔`batch_search.rs::row_buffer_pool`〕が
@@ -1085,9 +1032,8 @@ impl BatchBackend for GpuI8BatchBackend {
 
             // D8: `per_query` は `raw_i32_scores` 側で既に
             // `k' = min(reachable_rows, k * oversample)` 件へ縮約・
-            // ソート済み（codex-review 指摘対応・P1 #2）。ここで再度
-            // 全体を `clone` して並べ替える必要はない
-            // （未予約 `clone` は確保失敗時に abort しうるため撤去した）。
+            // ソート済み。ここで再度全体を `clone` して並べ替える必要はない
+            // （未予約 `clone` は確保失敗時に abort しうる）。
             self.stats
                 .rescored_candidates
                 .fetch_add(per_query.len() as u64, Ordering::Relaxed);
@@ -1099,7 +1045,7 @@ impl BatchBackend for GpuI8BatchBackend {
             // の amortized 成長（`BinaryHeap::push`。内部確保は infallible）に
             // 任せず、既存 CPU バッチ経路（`batch_search.rs` の
             // `selector.try_reserve(q.k)`）と同じ契約でフォールブルに事前
-            // 予約する（codex-review 指摘対応・P1）。
+            // 予約する。
             selector.try_reserve(query.k).map_err(|e| {
                 BatchExecError::Input(BatchSearchError::AllocationFailed(format!(
                     "failed to reserve i8 selector heap: {e}"
@@ -1327,7 +1273,7 @@ mod tests {
 
     #[test]
     fn encode_rows_row_scale_is_independent_of_other_rows_cross_tenant_leak_regression() {
-        // codex-review 指摘（P0）の回帰: ある行の量子化結果（スケール・
+        // 回帰: ある行の量子化結果（スケール・
         // パック済みバイト列）が、同じ常駐行列に同居する他テナントの行の値
         // には一切依存しないことを固定する。他テナント側の行を極端な外れ値
         // へ差し替えても、対象行の出力がビット同一であることを確認する
@@ -1393,8 +1339,7 @@ mod tests {
 
     #[test]
     fn quantize_scalar_uses_f64_scale_and_does_not_treat_f32_underflow_as_zero_row() {
-        // codex-review 指摘対応・P1 #4 の回帰:
-        // `max_abs / 127.0`（f64）が非零だが f32 表現では劣化数域を下回り
+        // 回帰: `max_abs / 127.0`（f64）が非零だが f32 表現では劣化数域を下回り
         // ゼロへアンダーフローするスケールでも、`quantize_scalar` へ渡す
         // スケールが f64 精度のままであれば「零行（scale == 0.0）」として
         // 誤って全要素 0 へ丸められないことを固定する。
@@ -1447,7 +1392,7 @@ mod tests {
 
     #[test]
     fn reduce_top_k_prime_shrinks_capacity_after_truncating_down_from_a_large_chunk() {
-        // codex-review 指摘対応・P1 #? の回帰: `Vec::truncate` は長さのみ
+        // 回帰: `Vec::truncate` は長さのみ
         // 減らし確保済み容量を解放しないため、`raw_i32_scores` のように
         // 1 チャンクを丸ごと push してから縮約する経路では、縮約後も
         // チャンク全量分の容量を保持し続けてしまう（`per_query` はクエリ

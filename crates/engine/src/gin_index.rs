@@ -1,46 +1,23 @@
 //! GIN 相当索引（INDEX-8、Issue #2207）の永続ポスティング索引の維持。
 //!
-//! `CREATE INDEX ... USING gin`（Issue #2206 が宣言とカタログを担当）が宣言した jsonb 列の索引エントリを、
-//! 物理テーブル `user_gin/{索引名}`（[`crate::catalog::user_gin_table_def`]）へ行の書き込みと
-//! **同一 write txn** で維持する。呼び出し元は次のとおり（いずれも `constraint.rs` の窓口経由）。
+//! `CREATE INDEX ... USING gin` が宣言した jsonb 列の索引エントリを、物理テーブル `user_gin/{索引名}`
+//! （[`crate::catalog::user_gin_table_def`]）へ行の書き込みと**同一 write txn** で維持する（呼び出しは
+//! `constraint.rs` の窓口経由）。読み取り（`sql::gin_scan`）は [`GinIndexProbe`]・[`posting_range_bounds`]・
+//! [`decode_posting_rowid`] を使い、索引・マーカーを書き換えない（マーカーが無効なテナントは呼び出し側が行範囲の
+//! 走査へ縮退する）。抽出規則と上限は [`extract`]、設計判断は `docs/design/gin-jsonb-index.md` を参照。
 //!
-//! - 書き込み: `constraint::enforce_row_constraints_in_txn`（INSERT・UPSERT・UPDATE・COPY・分割実行 DML・
-//!   NoSQL・ビュー経由・FK 参照アクションが書き換えた子行）→ [`maintain_rows_in_txn`]
-//! - 削除の後片付け: `tenant.rs` の削除系 3 経路と FK `ON DELETE CASCADE` → [`forget_rows_in_txn`]
-//! - TRUNCATE: `tenant.rs::truncate_tables_unchecked` → [`clear_tenant_in_txn`]
-//! - `CREATE INDEX` の初回構築: `catalog.rs::create_index_bound` → [`build_all_tenants_in_txn`]
-//! - 診断: `EngineCore::verify_gin_index_read_only` → [`audit_tenant_read_only`]
-//! - 読み取り（Issue #2208）: `sql::gin_scan`（広域取得 `sql::scan` の候補探査）→ [`GinIndexProbe`]・
-//!   [`posting_range_bounds`]・[`decode_posting_rowid`]。**読み取り専用**で、索引・マーカーを一切書き換えない
-//!   （マーカーが無効なテナントは呼び出し側が行範囲の走査へ縮退する）。
+//! # 物理レイアウト（永続形式。変更時は [`FORMAT_VERSION`] を上げる）
 //!
-//! 抽出規則と上限は [`extract`]、設計判断は `docs/design/gin-jsonb-index.md`（D3〜D8・§8）を参照。
+//! キーは `(tenant_id, subkey)`（第 1 要素は常にサーバー側導出テナント。RLS-9）。`subkey` 先頭 1 バイトで分ける。
+//! - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー `[format_version: u32 BE][signature]`（列名を含み、
+//!   `RENAME COLUMN` 後は不一致になって次の書き込みで遅延再構築される）。
+//! - `0x01`: ポスティング `[0x01][entry_len: u16 BE][entry][rowid: u64 BE]`、値は空（長さ接頭辞でキー `"a"` の
+//!   範囲走査にキー `"ab"` が混ざらない）。`0x02`: 逆引き `[0x02][rowid: u64 BE]` → `count` 個の `[len: u16 BE][entry]`。
 //!
-//! # 索引テーブルの物理レイアウト（永続形式。変更時は [`FORMAT_VERSION`] を上げる）
-//!
-//! キーは `(tenant_id, subkey)`（第 1 要素は常にサーバー側導出テナント。RLS-9）。`subkey` の先頭 1 バイトで
-//! 名前空間を分ける。
-//! - `0x00`（[`MARKER_SUBKEY`]）: このテナントの索引が現在の宣言で完全に構築済みであることを示すマーカー。
-//!   値は `[format_version: u32 BE][signature]`。`signature` は `[演算子クラス: u8][列名長: u8][列名]
-//!   [列型タグ: u8]`。列名を含めるため `RENAME COLUMN` の後はマーカーが不一致になり、各テナントの次の
-//!   書き込みで遅延再構築される。
-//! - `0x01`（ポスティング）: `[0x01][entry_len: u16 BE][entry][rowid: u64 BE]`、値は空。エントリ長の
-//!   接頭辞はキー `"a"` の範囲走査にキー `"ab"` のポスティングが混ざらないようにするための必須要素
-//!   （プレフィックス自由。末尾の rowid は昇順で、読み取り側の k-way マージ交差に使える）。
-//! - `0x02`（逆引き）: `[0x02][rowid: u64 BE]`、値は `[count: u32 BE]` に続く `count` 個の
-//!   `[len: u16 BE][entry]`。行の旧エントリ集合との差分更新と、削除時の後片付けに使う。
-//!
-//! # 正しさの不変条件（D4）
-//!
-//! マーカーが有効なテナントでは、生存行の抽出される全エントリにポスティングが**必ず**存在する（欠落不可）。
-//! 削除済み・値変更済みの行を指す stale なポスティングは許容され、読み取り側の再検査で除かれる。
-//! 後片付けは衛生措置で、正しさの依存先にしない。
-//!
-//! # テナント境界（RLS-9・RLS-10）
-//!
-//! 維持・遅延バックフィル・後片付け・TRUNCATE・診断はすべて自テナントの物理キー範囲 `(tenant, ..)` に
-//! 閉じる。`CREATE INDEX` の全テナント走査だけは DDL（共有カタログ）として全テナントを対象にし、エラーは
-//! 固定文言でテナント・値・件数を含めない。
+//! 不変条件（D4）: マーカーが有効なテナントでは生存行の全エントリのポスティングが**必ず**存在する（欠落不可）。
+//! stale は許容され読み取り側の再検査で除かれ、後片付けは衛生措置で正しさの依存先にしない。
+//! テナント境界（RLS-9・RLS-10）: 維持・後片付け・TRUNCATE・診断は自テナントの物理キー範囲 `(tenant, ..)` に閉じる。
+//! `CREATE INDEX` の全テナント走査だけは DDL として全テナントが対象で、エラーは固定文言（テナント・値・件数を含めない）。
 
 pub(crate) mod extract;
 

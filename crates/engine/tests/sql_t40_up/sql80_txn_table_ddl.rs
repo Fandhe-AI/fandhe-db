@@ -1104,9 +1104,9 @@ fn operator_bound_role_can_dml_a_table_created_in_the_same_txn() {
 }
 
 /// DDL 済みの Tx の UPDATE・DELETE からルーチン（PL/pgSQL 関数）を呼ぶ文は、確定済みカタログの旧定義を
-/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3533 の追跡）。
+/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3857 の追跡）。
 #[test]
-// tracked: #3533
+// tracked: #3857
 fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql80-fn-after-ddl");
     let c = ctx("alice");
@@ -2180,7 +2180,7 @@ fn name_free_statements_do_not_scan_the_catalog_in_a_ddl_transaction() {
 /// `"current_date"`・`"null"` 等（字句解析では `QuotedNull`）は SCHEMA 配下に表を作れず（`0A000`）、この形の統合テストにできない。
 /// 走査の要否が解決側と同じ集合になることは `catalog/dependency.rs` の単体テスト（`statements_that_resolve_names_...`）が固定する。
 #[test]
-// tracked: #3533
+// tracked: #3729
 fn quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl() {
     // SCHEMA 配下に作れない名前（`"current_date"` 等は `0A000`）は対象外。作れた名前は必ず検証し、1 つも作れなければ失敗する。
     let mut exercised: Vec<&str> = Vec::new();
