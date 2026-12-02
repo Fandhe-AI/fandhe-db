@@ -2528,4 +2528,3 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 変更: `UPDATE ... FROM` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe`）、`simple_query_only_after_ddl_form` から `UpdateFrom` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す。
 - 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING`・`MERGE` の拡張クエリは #3828・#3829。
 - テスト: sql3718・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
-
