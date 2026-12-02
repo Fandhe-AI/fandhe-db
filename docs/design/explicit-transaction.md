@@ -2712,6 +2712,7 @@ Tx 内 DDL の実装（#3546〜#3554 ほか）が「未検証」のまま残し�
 | 隔離 | 件（シナリオ 1 ファイル）ごとに PG は `CREATE DATABASE ... TEMPLATE template0`、本実装は新しい `--db` で起動し直す。コンテナは loopback の一時ポートだけに公開する使い捨て。パスワードは実行ごとの乱数で、ファイル・出力に残さない |
 | 決定性 | 全シナリオを 2 回流し、両側の記録が完全に一致することを確かめた |
 | #3815 の実測 | 同じ `postgres:17.11`（同じイメージ ID）と、main の `a1c5f71b` の wire-server（release）。新しい 7 ファイル（`param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない |
+| #3855 の実測 | 同じ `postgres:17.11`（同じイメージ ID `sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f`）、docker 29.10.0、main の `65209d1d` の wire-server（release）。新しい 9 ファイル（`quoted_reserved_` の `true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`・`control`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない。終了コードは両回とも 1（差あり）で、実行失敗ではない |
 
 ### 手順
 
@@ -2922,6 +2923,46 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
 - (a)・(i) は、#3698 の系統 3 の「Bind した名前つき portal がある状態での `ALTER TABLE`」と「`SAVEPOINT` 後に Bind した portal がある状態での `ALTER TABLE`」の行と同じ値だった。系統 3 の表は直していない。
 - 名前なしの portal は、ドライバの `B` が portal 名を必須とするため表せず、照合しなかった。#3822 でもドライバは変えない（扱いは「#3822 の実装記録」の「名前なしの portal」）。
 - 本実装が PG17 より寛容な (g)・(i) の Execute と (d) の続きの読み出しは、同じ portal が元の Bind の時点の計画で返す行で、テナント境界・権限には影響しない。
+
+#### 後続の記録（#3855）: 引用符つきの予約語の表名
+
+SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #3533` の `quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl` が読み飛ばす名前）の PG17 との差を、実機で名前ごとに確かめた記録（親 #3729。SQL-80 のポインタ）。production・既存テストの注記・アサーションは変えていない。実装するか意図的な拒否にするかの決定は #3729 でオーナーが行う。
+
+シナリオ（`scripts/pg17_compare/txn_ddl/quoted_reserved_<名前>.scn`。名前だけを差し替えた同一の雛形）の節:
+
+| 節 | 内容 |
+| -- | ---- |
+| A | `search_path` を `s, public` にして autocommit で `CREATE TABLE "N"`。続けて INSERT・UPDATE・DELETE・SELECT・TRUNCATE・SELECT・INSERT |
+| B | `s2, public` で `BEGIN` の直後（Tx の最初の DDL）に `CREATE TABLE "N"`。ROLLBACK |
+| C | `BEGIN` → 無関係な `CREATE TABLE side_c`（DDL 済みにする）→ `CREATE TABLE "N"`。ROLLBACK |
+| D | `public, s` で `BEGIN` → `CREATE TABLE "N"`（public へ）→ INSERT・SELECT・UPDATE・DELETE・INSERT・TRUNCATE → COMMIT。その後 public と `s` の `"N"` を SELECT |
+| E | `s, public` で `BEGIN` → `CREATE TABLE side_e` → `"N"` への INSERT・UPDATE・SELECT・DELETE → ROLLBACK |
+
+結果（PG17 の列は保存した記録の値。同は一致）:
+
+| 名前 | 字句のクラス | A: autocommit の作成と DML | B・C: Tx 内の作成 | D: public の表への DML | E: DDL 済みの Tx の確定済みの表への DML |
+| ---- | ------------ | -------------------------- | ----------------- | ---------------------- | ---------------------------------------- |
+| `plain_t`（対照） | `Ident` | 同 | 同 | 同 | 同 |
+| `true`・`false` | `QuotedBoolWord` | 同（作成・DML とも成功） | 同（成功） | 同 | 同 |
+| `user`・`current_user`・`session_user` | `Ident`（`is_value_function_keyword` の一覧に無い） | 同 | 同 | 同 | 同 |
+| `null` | `QuotedNull` | PG17 は作成・DML とも成功。本実装は作成が `0A000`、後続の DML は表が無く `42P01`（RFQ は `I`） | PG17 は成功（RFQ `T`）。本実装は `0A000` で RFQ が `E` | 同（public へは作れる） | PG17 は `s` の行 1 と public の行 6 が見える。本実装は `s` に表が無く public の行 6 だけ |
+| `current_date`・`current_timestamp` | `QuotedNull`（値関数語） | `null` と同じ | `null` と同じ | 同 | `null` と同じ |
+
+- 差が出るのは `QuotedNull` になる 3 名（`null`・`current_date`・`current_timestamp`）だけ。`true`・`false`・`user`・`current_user`・`session_user` の 5 名は全節で一致した（8 名のうち残りの 3 名が差の出る名前）。
+- 差は SCHEMA 配下への作成に限る。public への作成（節 D）と、public の表への DML は PG17 と同じ。
+- `0A000` は autocommit（節 A。RFQ `I`）と Tx 内（節 B・C。RFQ `E`）のどちらでも同じ文言で出る。Tx の DDL 済みか否か（節 B と C）で結果は変わらず、Tx 内の判定が出どころではない。`search_path.rs` の `resolve_creation_name` が `Token::Ident` でない作成名を書き換えず（`None`）、裸の名前のまま実行腕へ届いた作成を `core.rs` の `require_creation_target` が、作成先が SCHEMA のときに固定文言で拒否する（fail-closed）経路と整合する。
+- 節 A の後続の DML が `42P01` になるのは作成が失敗したためで、別の差ではない。
+
+差の扱い: (a) #3729（扱いを決める Issue）。
+
+選択肢（決定は #3729 でオーナーが行う）:
+
+| 案 | 内容 |
+| -- | ---- |
+| 実装する | (1) `resolve_creation_name` が `QuotedNull` を作成名として受け、内部キー `#<id>.<name>` へ書き換える（`collides_with_syntax_word` との兼ね合いを確かめる）。(2) 未修飾名の解決（`relation_positions`・DML の表名の読み取り）が引用つきの `QuotedNull` を表名として受ける。(3) DDL 済みの Tx の重ね見で同じ名前が解決できることを確かめる。(4) 引用つきの修飾名 `s."x"` の字句解析は別件で、扱うなら #3729 で切り出し方を決める。(5) 統合テストの読み飛ばしを外し、名前ごとに検証する。見積りは字句・解決で 4〜6h、テスト 2〜3h（未検証の見積り） |
+| 意図的な拒否にする | 根拠の案: fail-closed の `0A000` で黙って public へ作らず、他テナント・他 SCHEMA の存在情報も漏らさない。予約語の表名は実運用で稀で、public へは作れる（節 D で実測）。決めた場合は固定文言を設計記録へ書き、既存テストの `tracked: #3533` を `intentional:` へ切り替える（別 PR） |
+
+実測にない記述は書いていない。docker を使えなかった項目は無い。
 
 ### 新しく起票した受け皿
 

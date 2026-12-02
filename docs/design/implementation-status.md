@@ -2522,3 +2522,9 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+**Issue #3855（docs(design): 引用符つきの予約語の表名（null・user など）の PostgreSQL 17 との差を実機で確かめて記録する。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「PG17 との差」節の「後続の記録（#3855）」）**: 依存・`unsafe`・公開 API・CI 構成・production コード・ドライバ・テストの変更なし。
+
+- シナリオ: `scripts/pg17_compare/txn_ddl/` に `quoted_reserved_` の 8 名前（`true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`）と対照 `control` の 9 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
+- 結果: 差が出るのは字句が `QuotedNull` になる `null`・`current_date`・`current_timestamp` の SCHEMA 配下の作成だけ（本実装は autocommit・Tx 内とも `0A000`）。`true`・`false`・`user`・`current_user`・`session_user` と対照は全節で一致。public への作成は 8 名とも一致。
+- 受け皿: 実装するか意図的な拒否にするかの決定は #3729。選択肢の見積りと根拠案は設計記録に書いた。
