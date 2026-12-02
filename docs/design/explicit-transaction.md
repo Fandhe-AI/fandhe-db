@@ -3204,3 +3204,28 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **既知の限界（受け皿）**: 同じ Tx の `GRANT USAGE` の後に `s.t` を指す形は、解析時の解決器が確定済みカタログの ACL を読むため `42501` のままで比較世界と食い違う（#3700）。後続文の受理は #3693、matview の道連れは #3632・#3703、ほかの種別の DDL（ALTER TABLE を含む）は #3699。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3746_matrix.rs`（形・依存・matview・解決・全入口・Parse 済み文・巻き戻し・所有 SEQUENCE）・`sql3746_boundaries.rs`（3 テナント・他テナントの同名・束縛ロール・文言の一致・並行する `DROP SCHEMA`）・`sql3746_common.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像・キー抽出の単体）、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（簡易クエリ・暗黙 Tx・拡張クエリの `ReadyForQuery` の状態バイト）。更新した固定: `sql80_txn_schema_table.rs`（`DROP TABLE t` を受理へ。残る ALTER・GRANT の注記を `tracked: #3699` に付け替え）、`table_generation_bump_coverage.rs`（行番号の許可リスト）。変異確認: 印を立てる呼び出しを外すと `later_statements_are_closed_and_never_touch_the_public_table` が落ちる。
 - **対象外**: DROP の後の参照の受理（#3693）、matview を道連れにする DROP（#3632・#3703）、ほかの種別の SCHEMA 配下の DDL（#3699）、`GRANT USAGE` の直後の解決（#3700）。中断（`57014`）は #3810 の `DropTable` の確認点をそのまま通る（新しい確認点は足していない）。
+
+## #3816 の実装記録（ブートストラップ済みテナントの永続 DDL フラグを通した束縛ロールの拡張クエリ。SQL-80 のポインタ。親 #3696）
+
+- **目的**: #3744 の wire 側テストは `CREATE ROLE` でロールを先に作り `bootstrap_users_file` を通さずに起動するため、`handshake.rs` の `catalog_role.bootstrapped == false` の腕（列挙だけで判定）しか通らない。本 Issue は、ブートストラップ済みテナントで使われる合成条件（`--ddl-allowed-users` の列挙 ∧ カタログの永続の DDL フラグ。#2238）を、実接続のまま DDL 済みの Tx と拡張クエリで固定する。production コードは変えていない。
+- **フィクスチャの組み方**: `main.rs` と同じ順序（列挙の適用 → `sync_login_names` → `bootstrap_users_file` → 同じ `UserStore` で listen）で「起動」を再現し、同じ DB に対して複数回起動する。
+  - 永続フラグは 1 回目の起動の列挙だけで決まる（ロール 0 件のテナントへの投入時だけ書かれる）。2 回目以降の列挙は合成条件の片側だけを動かす。
+  - in-process の投入は 1 回目の起動の後に行う。先に `CREATE ROLE` するとロール表だけがある legacy 扱いになり、投入が見送られる。
+  - 起動時の警告（`DdlNotApplied`・`DdlNarrowed`）を assert し、合成条件の腕を本当に通っていることを固定する。警告は行番号だけを含み、tenant_id・PHC を含まない。
+- **構成**: 1 回目の列挙を alice・carol、2 回目の列挙を alice・bob・dave とする。
+
+  | ロール | テナント | 永続フラグ | 2 回目の列挙 | 観測 |
+  | ------ | -------- | ---------- | ------------ | ---- |
+  | alice | a | 真 | あり | DDL 可。拡張クエリ・`COPY` が簡易クエリ・基準の世界と一致 |
+  | dave | a | 偽 | あり（後から追加） | `42501 permission denied`・状態 `E`。同じテナントの alice のフラグは広がらない |
+  | bob | b | 偽 | あり（後から追加） | 同上 |
+  | carol | c | 真 | なし（外した） | 同上。再び列挙に入れると DDL 可 |
+
+- **固定した範囲**:
+  - 受理側: `INSERT`・`SELECT`・`UPDATE`・`DELETE` を `\bind` 形・名前付き形・簡易クエリで、`COPY FROM STDIN`・`COPY TO STDOUT` を拡張クエリ・簡易クエリで流した応答（`RowDescription` の有無・行・タグ・状態）が一致する。DDL を autocommit で確定させた基準の世界とも一致する。未コミットの間は他ロール・他テナントに表が見えず（`42P01`）、COMMIT の後は同じテナントにだけ行が見える。
+  - 拒否側: 表の DDL（`CREATE TABLE`・`ALTER TABLE`・`CREATE INDEX`・`DROP TABLE`）は簡易クエリ・`\bind` 形・名前付き形のどれでも `42501 permission denied`・タグなし・状態 `E`。直後の拡張クエリは `25P02`。`SAVEPOINT` の内側で拒否されても `ROLLBACK TO` の後は DDL を試さない Tx と応答が一致し、DDL 済みの印は立たない。欠けているのが列挙かフラグかで応答は変わらない（3 ロールの応答の列が完全一致）。
+  - 後からの列挙では広がらず、外すと狭まる。他テナントの永続フラグは自分のセッションに影響しない（alice の応答の列は、他ロールのフラグが真の世界と偽の世界で一致）。
+  - 越境: 他テナントの SCHEMA・表の有無で、alice の拡張クエリ（`3F000`）も DDL 権限の無いロールの拒否（`42501`）も変わらない（存在のオラクルにならない）。
+- **変異確認**: `handshake.rs` の合成条件の腕 `Some(p) if p.bootstrapped => p.ddl_flag` を一時的に常に真へ変えると、拒否側・後からの列挙・フラグの独立・越境の 4 テストが落ちる（確認後に戻した）。
+- **テスト**: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`。時間に依存せずポート 0・一意な一時 DB で独立しているため、束ね先 `wire_sql` に入れた。
+- **対象外**: ACL の対象の主体の拡張クエリの受理（#3713）、一時表の経路と DDL の後の `SET ROLE`（#3533）。

@@ -2426,6 +2426,10 @@ Issue #3278（親 #3275・SQL-42 のポインタ）: `||` の非 text オペラ�
 
 - テスト: `sql3744_owner_equivalent_extended_after_ddl.rs`（wire と同じ順の 4 段・越境・巻き戻し）、`wire_sql3744_owner_equivalent_extended_after_ddl.rs`（生バイト）、`txn_ddl.rs` の主体分類の単体テスト。既存の拒否固定は受理（基準と一致）または `tracked: #3713` へ更新した。
 
+**Issue #3816（test(wire): ブートストラップ済みテナントの永続 DDL フラグを通した束縛ロールの拡張クエリを DDL 済みの Tx で固定する。親 #3696。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3816 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。production コードは変えていない（テストと設計記録だけ）。
+
+- テスト: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`（`main.rs` の束ね先 `wire_sql` に追加）。
+
 **Issue #3745（test(engine): ALTER COLUMN TYPE で `$n` の推論型が変わる文と、列が消えた INSERT の現状を固定する。親 #3697。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3745 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・production コードの変更なし。位置 × 型 × 宣言の有無、結果列の型が変わる文、消えた列を指す INSERT・UPDATE、COMMIT の後の autocommit、巻き戻しの形、3 テナントの越境を、拒否の段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定した。COMMIT の後の autocommit での INTEGER→BIGINT の拡幅の INSERT だけは現状の受理として固定した。
 
 - テスト: engine は `sql3745_common.rs`・`sql3745_param_type_matrix.rs`・`sql3745_scenarios.rs`・`sql3745_tenants.rs`、wire-server は `sql3745_txn_param_type_change.rs`。`sql3551_txn_extended_after_ddl.rs` の 2 テストの注記を `tracked: #3697` へ付け替えた。
