@@ -685,9 +685,9 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - **V6: 他のセッションからの見え方**: redb は commit 前の write txn の内容を他の read txn に見せないため、COMMIT 前の名前・存在は他のセッションから見えない。COMMIT の後は既存の `note_ddl` の記録により、該当する表を読んでいた他の Tx に `40001` が出る（1a-6）。共有されるオブジェクトの DDL はもともと COMMIT 後に全テナントへ見えるため、新しい側チャネルにはならない
 - **V7: 拡張クエリの Parse／Bind／Describe／Execute**（`refresh_prepared_in_txn`・`PreparedPathStamp`。Issue #3551 で実装）: DDL 済みの Tx では名前解決を write txn で行う。できない経路は再 Parse を促す `0A000` にする。ROLLBACK の後は刻印を失効させる。方式は次のとおり
   - **Tx の版**: Tx は表・索引の見え方の版（`TxnCatalogView`＝接続内の Tx の世代＋単調増加の番号）を持つ。番号は DDL を積み始めるたびと `ROLLBACK TO` のたびに進み、`WriteMarks` には入れず戻さない（戻すと、取り消した DDL の後に Parse した文が現在の版と一致する）。DDL を積んでいない間は `None`（確定済みカタログと同じ見え方）。
-  - **刻印**: 準備済み文は Parse・再 Parse の時点の版を持つ。txn 対応の Parse（`parse_sql_prepared_with_declared_in_txn`）が重ね見の下で Parse して刻む。一時表の経路の文は刻まない（版は常に `None`）。DDL 済みの Tx ではそのため版が食い違い、DDL・Tx 制御・`SET`/`SHOW` 以外の Execute は固定文言の `0A000`（`statements using temporary tables are not supported after DDL ...`）で拒否する。一時表の文が永続表も参照しうるので受理しない（fail-closed。受け皿 #3533）。
+  - **刻印**: 準備済み文は Parse・再 Parse の時点の版を持つ。txn 対応の Parse（`parse_sql_prepared_with_declared_in_txn`）が重ね見の下で Parse して刻む。一時表の経路の文は刻まない（版は常に `None`）。DDL 済みの Tx ではそのため版が食い違い、DDL・Tx 制御・`SET`/`SHOW` 以外の Execute は固定文言の `0A000`（`statements using temporary tables are not supported after DDL ...`）で拒否する。一時表の文が永続表も参照しうるので受理しない（fail-closed。意図的な拒否。「#3817 の実装記録」の (1)）。
   - **重ね見の各入口**: Parse・Bind（`bind_prepared_in_txn`・`bind_refreshed_in_txn`）・Describe（`describe_prepared_in_txn`・`describe_parsed_in_txn`）・Execute（`execute_prepared_in_txn`）が、DDL 済みの Tx で `sql::txn_overlay` を文の区間に張る。ビュー展開・`ON CONFLICT ON CONSTRAINT`・ファイル形 `INSERT` の拒否は重ね見の有無で判定するため、Execute も張る（張らずに門だけ外すと fail-open になる）。
-  - **再 Parse と照合**: 準備済み文の版が現在の版と違えば、`search_path` の判定とは別に元の SQL を再 Parse する。`$n` の個数・型、結果列が Parse 時に公告した内容と違えば `0A000`（PG17 の `cached plan must not change result type` に当たる）。再 Parse の検証エラー（`42703` 等）はそのまま返す。再 Parse の入力を持たない文（解決テナント未束縛のセッションの Parse）は照合できないため `0A000`。照合できた文には現在の版を刻む。`ROLLBACK`・`ROLLBACK TO`・COMMIT で版が `None` へ戻ったときも、窓の中で Parse した文は同じ規則で再 Parse する。
+  - **再 Parse と照合**: 準備済み文の版が現在の版と違えば、`search_path` の判定とは別に元の SQL を再 Parse する。`$n` の個数・型、結果列が Parse 時に公告した内容と違えば `0A000`（PG17 の `cached plan must not change result type` に当たる）。再 Parse の検証エラー（`42703` 等）はそのまま返す。再 Parse の入力を持たない文（解決テナント未束縛のセッションの Parse）は照合できないため `0A000`（意図的な拒否。「#3817 の実装記録」の (3)）。照合できた文には現在の版を刻む。`ROLLBACK`・`ROLLBACK TO`・COMMIT で版が `None` へ戻ったときも、窓の中で Parse した文は同じ規則で再 Parse する。
   - **Execute**: 準備済み文の版が現在と一致すれば、受理の範囲は簡易クエリと同じ関数（`check_post_ddl_statement`・`check_post_ddl_triggers`）が決める。一致しない portal（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）は、DDL・Tx 制御・`SET`/`SHOW` 以外を固定文言の `0A000`（`the portal was bound before DDL in this transaction; bind it again`）で拒否し、Tx を `Failed` にする。分割実行の `25001` は先に返す。
   - **安全弁（intentional）**: 版の刻印を持たない生の `ParsedSql`（公開入口 `execute_parsed_in_txn` が受け取る文）は、DDL 済みの Tx では DDL・Tx 制御・`SET`/`SHOW` 以外を `0A000` にする。照合の根拠が無い文を通さない（fail-closed）。
   - **束縛ロールのセッション**（#3744 で、所有者相当を除く ACL の照会が要る主体〔`needs_acl_lookup`〕に狭めた）: ACL・同一性の照会が確定済みカタログを引くため、DDL 済みの Tx の拡張クエリは Parse・Bind・Describe・Execute のいずれでも固定文言の `0A000` で拒否する（DDL・Tx 制御・`SET`/`SHOW` は通す。受け皿は #3713。実測は #3724・#3744）。古い ACL で通す経路を作らない（V2）。簡易クエリは従来どおり。
@@ -2827,7 +2827,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 - **同じ宛先になる根拠**: DDL 済みの Tx の Execute は、Bind 時の記録（pin）を捨てて重ね見の下で元 SQL を再解決する（`begin_copy_in_txn_unscrubbed`。既存の挙動）。ゲートを通った portal では再解決の結果が Bind 時と同じになる。
   版が一致する（Bind の後にこの Tx の DDL・`ROLLBACK TO` が無い）・DDL 済みの Tx は writer を保持するため他の接続の確定でカタログが変わらない（#3743 の記録と同じ論拠）・`search_path` と一時カタログの世代は wire 側の `require_session_current` が照合済み。
   Bind の後に `search_path` の先順位へ同名の表を作ると、版の不一致（加えて SCHEMA 配下の作成の印）で `0A000` になり、別の表へ書かない。
-- **残る拒否と受け皿**: `guarded` は #3713、`schema_changed`・SCHEMA 配下の関係の作成は #3700、`removed` は #3693、`dropped` は #3694、束縛ロール・一時表の経路は #3696。
+- **残る拒否と受け皿**: `guarded` は #3713、`schema_changed`・SCHEMA 配下の関係の作成は #3700、`removed` は #3693、`dropped` は #3694、束縛ロールは #3696。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
 - **重ね見の区間の変異確認**: 区間を外しても、本リポのテストの形では結果が変わらなかった（宛先の再計算が非表の照会経路〔`probe_of`〕を通るため）。Bind 時の読み取り源と同じにそろえる多重防御として残す。
   版の食い違いの判定を外すと `0A000` の portal テスト（Bind 後の DDL・`ROLLBACK TO`・DDL 前の Bind・準備済み文なし）と #3551 の既存テストが落ちる。SCHEMA 配下の関係の判定を外すと同形のテストが落ちる。`check_post_ddl_copy` と束縛ロールの判定は `begin_copy_in_txn_unscrubbed`・Bind 段の判定と二重になっているため、入口単独の外しは観測されない。
 - **テスト**: engine `sql3723_txn_extended_copy.rs`（簡易クエリとの一致の行列〔索引・列の追加・同じ Tx で作った表・一意索引の重複 × COMMIT・ROLLBACK〕・従来どおりの拒否・版の食い違う portal・同名の表の後作成・陽性対照・`search_path` 越しの宛先・他テナント）。
@@ -2981,7 +2981,7 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 - **Parse と Execute の間の割り込み**（`tests/sql3744_acl_change_between_parse_and_execute.rs`。待機上限の経過に依存するので束ねず単独のバイナリ）: DDL 済みの Tx が write txn を保持する間、別セッションの `REVOKE`・`ALTER ROLE` は待機上限の後に `55P03`（`write lock not available: timed out waiting for writer`）で拒否され、所有者相当の拡張クエリは簡易クエリと同じ結果を返す。Tx を閉じた後は確定できる。writer を取る前（DDL の前）に別セッションの REVOKE が確定した場合は、ACL の対象の古い準備済み文は DDL の後に固定文言の `0A000` で通らず、所有者相当の古い準備済み文は ACL を引かないので簡易クエリと同じ結果になる。運用者権限は現在のセッションの属性で、`ALTER ROLE` では外れない。
 - **巻き戻し**: COMMIT、ROLLBACK、DDL の前・後の SAVEPOINT への `ROLLBACK TO`（後の場合は追加した列と行だけが消え `42703` になる）、戻した後の積み直しを、Tx の中と Tx の後の autocommit（絶対値）で固定した。
 - **既存の拒否固定の更新**: 所有者相当の主体のセルを受理（基準と一致）へ書き換え、ACL の対象の拒否は `tracked: #3713` に付け替えた（`sql3551`・`sql3723`・`sql3724`・`sql3737_*`・`sql3738_roles_matrix`・`sql3740_drop_constraint_boundaries`・`sql3741_txn_auto_name_matrix`・`sql3743_roles`）。#3724 の節の「受理への書き換えは #3744」は本節で完了した。
-- **受け皿**: ACL の対象の受理は #3713、一時表の経路・再 Parse の入力を持たない文は #3696、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
+- **受け皿**: ACL の対象の受理は #3713、一時表の経路・再 Parse の入力を持たない文は意図的な拒否（「#3817 の実装記録」の (1)・(3)）、portal の再計画は #3697、DDL の後の `SET ROLE` は #3533。PostgreSQL 17 実機との照合は #3698。
 
 ## #3745 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文と、列が消えた INSERT・UPDATE の現状固定。SQL-80 のポインタ。親 #3697）
 
@@ -3252,4 +3252,30 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
   - 越境: 他テナントの SCHEMA・表の有無で、alice の拡張クエリ（`3F000`）も DDL 権限の無いロールの拒否（`42501`）も変わらない（存在のオラクルにならない）。
 - **変異確認**: `handshake.rs` の合成条件の腕 `Some(p) if p.bootstrapped => p.ddl_flag` を一時的に常に真へ変えると、拒否側・後からの列挙・フラグの独立・越境の 4 テストが落ちる（確認後に戻した）。
 - **テスト**: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`。時間に依存せずポート 0・一意な一時 DB で独立しているため、束ね先 `wire_sql` に入れた。
-- **対象外**: ACL の対象の主体の拡張クエリの受理（#3713）、一時表の経路と DDL の後の `SET ROLE`（#3533）。
+- **対象外**: ACL の対象の主体の拡張クエリの受理（#3713）、DDL の後の `SET ROLE`（#3533）。一時表の経路は意図的な拒否（「#3817 の実装記録」の (1)）。
+
+## #3817 の実装記録（一時表の経路・準備済み文を持たない portal・解決テナント未束縛の Parse の `0A000` を意図的な拒否として記録する。SQL-80 のポインタ。親 #3696）
+
+DDL を積んだ明示 Tx の拡張クエリに残る固定文言の `0A000` のうち 3 形を、受け皿つき（追跡中）から意図的な拒否へ切り替えた。受理には変えない。どれも過剰拒否側（受理すべき文を拒否しうるが、誤った結果は返さない）で、テナント境界・権限の判定は緩めていない。受理へ変えるかどうかはオーナー判断の事項で、本 Issue では扱わない。
+
+| 形 | 段 | SQLSTATE・文言 | wire から | 状態 |
+| -- | -- | -------------- | --------- | ---- |
+| (1) 一時表の経路の準備済み文 | Execute | `0A000`・`statements using temporary tables are not supported after DDL inside a transaction block yet` | 到達する | Tx は `Failed` |
+| (2) 準備済み文を持たない portal の `COPY` | Execute の前（`arm_copy_target`） | `0A000`・`not supported inside an explicit transaction: the portal was bound before DDL in this transaction; bind it again` | 到達しない | Tx は `Failed` |
+| (3) 解決テナント未束縛のセッションで Parse した文 | Bind・Describe(S)（`refresh_prepared_in_txn`） | `0A000`・`feature not supported: cached plan must not change result type or parameter types; re-prepare the statement` | 到達しない | Tx は `InTransaction` のまま（engine の API。wire は Bind の失敗で中断状態へ倒す） |
+
+- **(1) 一時表の経路**
+  - 一時表の経路の準備済み文は版を刻まない（版は常に `None`）。DDL 済みの Tx では版が常に食い違い、再 Bind しても直らない
+  - 一時表の文は永続表も参照しうる。照合の根拠（永続カタログの版）なしに通さない（fail-closed）。文言は実態（再 Bind では直らない）に合わせてあり、「Bind し直せ」とは言わない
+  - wire から到達する。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通る（`sql80_txn_table_ddl.rs` の `temp_table_statements_are_not_subject_to_persistent_trigger_rejection`、`sql3551_txn_extended_after_ddl.rs` の `temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message` の末尾）
+- **(2) 準備済み文を持たない portal の `COPY`**
+  - `arm_copy_target` に準備済み文として `None` を渡した場合、版を持たない portal は照合できず、DDL 済みの Tx では拒否する。V7 の安全弁（版を持たない生の `ParsedSql` を通さない）と同じ思想
+  - wire-server の Bind は、`Parsed` の portal に必ず準備済み文を持たせる（持てなければ内部エラー）。準備済み文を持たないのは `Empty` だけで、`Empty` は `COPY` にならない。したがって wire からは到達せず、engine の公開 API を直接呼ぶ経路でだけ起きる
+- **(3) 解決テナント未束縛の Parse**
+  - 解決テナントが未束縛のとき Parse は `path_stamp` を刻まず、再 Parse の入力を持たない。Parse の後に同じ Tx で DDL・`ROLLBACK TO` が入って版が変わると、公告済みの列・`$n` と照合できないので拒否する。文言は表名・テナント名・存在の有無を含まない
+  - wire-server は認証後に必ず解決テナントを束縛する（`handshake.rs`）ため、wire からは到達しない。engine を直接使う経路でだけ起きる
+  - 実測（Issue の想定と段が違う）: 拒否の段は Parse ではなく Bind・Describe(S)。Parse の後に DDL が無い、または DDL の後に Parse した文は版が一致して受理される。複数の DDL を挟んでも同じ文言になる。束縛したセッションでは同じ順序（Parse → DDL → Bind）が再 Parse の照合で受理される
+  - 回避: DDL の後に再 Parse する
+- **注記の切り替え**: `sql3551_txn_extended_after_ddl.rs` の `temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message` と `sql3723_txn_extended_copy.rs` の `extended_copy_without_a_prepared_snapshot_after_ddl_is_rejected` の `tracked: #3533` を `intentional: docs/design/explicit-transaction.md` にした。後者へ固定文言の完全一致を足した
+- **新しいテスト**: `sql3551_txn_extended_after_ddl.rs` の `unbound_resolution_tenant_statement_parsed_before_ddl_is_rejected_with_a_fixed_message`。確定済みの表・同じ Tx で作った表の 2 文が同じ文言になること、DDL の後の Parse が受理されること、束縛済みのセッションが受理されることを固定する
+- **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。`txn_ddl.rs`・`temp_route.rs` のコメントの参照先だけを書き換えた
