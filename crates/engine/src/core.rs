@@ -61,10 +61,11 @@ pub use temp_route::{PreparedRelationIdentity, SessionRoutedSql};
 mod ctas_exec;
 // 要素つき `CREATE SCHEMA` の実行本体（TABLE-27・Issue #3286）。
 mod matview_exec;
+// 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
+mod refresh_param_diag;
 mod row_lock_exec;
 mod schema_elements;
 // 明示・暗黙トランザクション内の表・索引の DDL（SQL-80・Issue #3313）。
-mod refresh_param_diag;
 mod txn_ddl;
 mod txn_ddl_objects;
 mod txn_matview_ddl;
