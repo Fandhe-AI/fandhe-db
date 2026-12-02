@@ -34394,7 +34394,7 @@ mod tests {
             ("CREATE INDEX i ON t ((now()))", "42P17"),
             ("CREATE INDEX i ON t ((CURRENT_TIMESTAMP))", "42P17"),
             ("CREATE INDEX i ON t (clock_timestamp())", "42P17"),
-            // 括弧なし／空括弧の SQL 値関数はカタログ非依存で 42P17。
+            // 括弧なし／空括弧の SQL 値関数はカタログ非依存で 42P17（Bugbot 指摘の回帰）。
             ("CREATE INDEX i ON t (CURRENT_TIMESTAMP)", "42P17"),
             ("CREATE INDEX i ON t (current_date)", "42P17"),
             ("CREATE INDEX i ON t (LOCALTIME, b)", "42P17"),
