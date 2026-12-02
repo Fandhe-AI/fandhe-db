@@ -2,25 +2,18 @@
 //! `OFFSET m {ROW|ROWS}` を、構文検証（`sql::allowlist`）が解釈する正規形へ書き換える
 //! トークン段の正規化器（SQL-56 (3)・TASK-298 のポインタ。Issue #1793）。
 //!
-//! 呼び出し元は `core::EngineCore` の 2 つの入口（単純問い合わせ `parse_tokens_in`・拡張
-//! 問い合わせ `parse_sql_prepared_for_tenant_impl`）で、どちらも `schema.table` の名前解決
-//! （`sql::relation_name`）より前に本関数を 1 回だけ適用する。正規化は冪等で、二重に適用
-//! しても結果は変わらない。
+//! 呼び出し元は `core::EngineCore` の 2 つの入口（`parse_tokens_in`・
+//! `parse_sql_prepared_for_tenant_impl`）で、どちらも `schema.table` の名前解決
+//! （`sql::relation_name`）より前に 1 回だけ適用する。正規化は冪等。
 //!
-//! 設計方針:
-//!
-//! - `ONLY` は `LIMIT n` へ、`OFFSET m ROWS` は `OFFSET m` へ書き換える。構文検証の各経路
-//!   （広域取得・kNN・集計・集合演算・CTE・サブクエリ・ビュー本文・DECLARE の内側など）は
-//!   従来どおり `LIMIT`／`OFFSET` だけを解析するため、範囲・上限・エラー契約は `LIMIT` と
-//!   完全に同一になる（独自の検証を持たない）。
+//! - `ONLY` は `LIMIT n` へ、`OFFSET m ROWS` は `OFFSET m` へ書き換える。範囲・上限・エラー契約は
+//!   `LIMIT`／`OFFSET` と同一になる（独自の検証を持たない）。
 //! - `WITH TIES` は正規形 `FETCH FIRST <n> ROWS WITH TIES` のまま残す。解釈するのは
-//!   `sql::allowlist` の単一表スカラー `ORDER BY` 広域取得と `GROUP BY` 集計だけで、
-//!   それ以外の経路は正規形を知らないため `42601` で拒否される（fail-closed）。
-//!   書き換えが届かない文種・入れ子位置へ `WITH TIES` が黙って流れないよう、最上位／入れ子の
-//!   使用有無を [`Normalized`] で呼び出し元へ返す（呼び出し元が `0A000` で拒否する）。
-//! - 階層は括弧グループで分ける（サブクエリの `LIMIT` と外側の `FETCH` は併記にならない）。
-//! - 文頭（先頭または最上位 `;` の直後）の `FETCH`／`MOVE` はカーソル文（`sql::cursor`）なので
-//!   その文末まで書き換えない。
+//!   `sql::allowlist` の単一表スカラー `ORDER BY` 広域取得と `GROUP BY` 集計だけで、他の経路は
+//!   `42601` で拒否される（fail-closed）。書き換えが届かない文種・入れ子位置へ黙って流れないよう、
+//!   最上位／入れ子の使用有無を [`Normalized`] で返す（呼び出し元が `0A000` で拒否する）。
+//! - 階層は括弧グループで分ける。文頭（先頭または最上位 `;` の直後）の `FETCH`／`MOVE` は
+//!   カーソル文（`sql::cursor`）なので文末まで書き換えない。
 //!
 //! untrusted な入力を扱うため、添字アクセス・`unwrap`・`expect` を使わず `get` で走査する。
 //! 出力は入力長 + 定数で確保し、括弧スタックは括弧 1 組につき小さな 1 要素だけ増える。

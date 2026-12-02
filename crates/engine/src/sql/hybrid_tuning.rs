@@ -3,24 +3,18 @@
 //!
 //! 役割: `sql::allowlist` の構文段が受理した名前付き引数（[`NamedArgValue`]）を、`sql::parser`
 //! の `bind_ranking` が値の範囲と型の検証付きで [`HybridTuning`] に束ねる。未指定の引数は
-//! `None` のまま保持し、既定値の解決は実行器の責務とする（#2120 が `RrfConfig` と取得窓を、
-//! #2121 が BM25 の `k1`／`b` を組み立てる）。NoSQL 表層（#2122）も [`HybridTuning::new`] を
-//! 呼んで同じ検証を共有する。
+//! `None` のまま保持し、既定値の解決は実行器の責務とする。NoSQL 表層（#2122）も
+//! [`HybridTuning::new`] を呼んで同じ検証を共有する。
 //!
 //! エラー契約: 範囲外・型の不一致は `22000`（`invalid_input`）、未知の引数名は `42601`
 //! （`unsupported`）。エラー文は固定の英語文と引数名に留め、入力値の全文を含めない。
 //!
-//! 実行器への接続（Issue #2120）: `rrf_k`・`window`・`weights` は [`hybrid_rrf_config`] が
-//! `RrfConfig` と候補プール深さに組み立てる。`window` の範囲検証は [`check_window`] に集約し、
-//! 束縛段・`EngineCore::check_bound_search`・実行時の 3 層から呼ぶ。
-//!
-//! BM25 への接続（Issue #2121）: `k1`・`b` は [`hybrid_bm25_params`] がクエリ時の
-//! `Bm25Params` に解決し、疎検索のスコア計算だけに渡す（索引・キャッシュキー・世代は不変）。
-//! これにより #2119 の暫定ゲート（`0A000`）は撤去した。
-//!
-//! EXPLAIN への接続（Issue #3051）: [`explain_hybrid_params`] が上記と同じ解決関数
-//! （[`hybrid_bm25_params`]・[`hybrid_rrf_config`]）を呼んで実効値と指定元を求め、`core.rs` の
-//! EXPLAIN 経路が `hybrid_rrf:`／`hybrid_bm25:` 行として出す。既定値は再導出しない。
+//! 実行器への接続: `rrf_k`・`window`・`weights` は [`hybrid_rrf_config`] が `RrfConfig` と候補プール
+//! 深さに組み立てる（Issue #2120）。`window` の範囲検証は [`check_window`] に集約し、束縛段・
+//! `EngineCore::check_bound_search`・実行時の 3 層から呼ぶ。`k1`・`b` は [`hybrid_bm25_params`] がクエリ時の
+//! `Bm25Params` に解決し、疎検索のスコア計算だけに渡す（索引・キャッシュキー・世代は不変。Issue #2121）。
+//! EXPLAIN（Issue #3051）は [`explain_hybrid_params`] が同じ解決関数を呼んで実効値と指定元を求め、`core.rs`
+//! が `hybrid_rrf:`／`hybrid_bm25:` 行として出す。既定値は再導出しない。
 
 use crate::hybrid::{RrfConfig, MAX_POOL_DEPTH};
 use crate::json::{parse_json, JsonValue};

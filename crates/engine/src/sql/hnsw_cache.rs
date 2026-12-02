@@ -1,67 +1,23 @@
-//! `sql::exec::execute_statement_with_cache` の DISTANCE 段（`Ranking::Distance`）が
-//! 参照する [`crate::hnsw::HnswIndex`] のテーブル世代整合キャッシュ（Issue #408・
-//! 親 Issue #402・前提 #404〜#407）。
+//! `sql::exec::execute_statement_with_cache` の DISTANCE 段（`Ranking::Distance`）が参照する
+//! [`crate::hnsw::HnswIndex`] のテーブル世代整合キャッシュ（Issue #408。spec: CORE-9, CORE-10,
+//! TASK-132）。`sql::arena_cache`・`sql::sparse_cache` と同じ「`(table, ctx)` × テーブル単位世代」
+//! 設計だが、失効時に丸ごと破棄せず**未索引分（新規行・内容が変わった行・削除/不可視化された行）を
+//! brute-force で補う**。
 //!
-//! `sql::arena_cache::SqlArenaCache`（Issue #363）・`sql::sparse_cache::
-//! SparseIndexCache`（Issue #357）と同じ「`(table, ctx)` × テーブル単位世代」の
-//! キャッシュ設計を踏襲するが、失効時に丸ごと破棄せず**未索引分（新規行・内容が
-//! 変わった行・削除/不可視化された行）を brute-force で補う**点が異なる
-//! （Lance／qdrant の `indexing_threshold` 方式。手法名のみ参照でコード転記はしない）。
-//! 索引済みノードの探索は [`crate::hnsw::HnswIndex::search`] を使い、未索引分は
-//! 呼び出し元から渡される `&dyn SearchProvider`（`HnswSearchProvider` は常に
-//! [`crate::parallel_search::ParallelSearchProvider`] へ委譲する。`hnsw/provider.rs`
-//! モジュールドキュメント参照）で補う。
-//!
-//! **適用条件**（呼び出し元 `sql::exec::execute_statement_with_cache` が判定する。
-//! 本モジュールはここでは判定しない）: `Ranking::Distance` のクエリに限る。
-//! `bound.metadata_filters`・`bound.expr_filters` がともに空の場合はアリーナが
-//! 「RLS 可視行の全集合」になり、同一 `(table, ctx)` の同一テーブル世代内であれば
-//! スロット割当まで含めて再現される（`sql::sparse_cache` の適用条件と同じ不変条件
-//! に依拠する）。SCALAR 事前フィルタが付く場合は [`search_subset_or_fallback`] が
-//! 担う `Subset` 形状（Issue #409。per-query 写像でキャッシュには登録しない）
-//! として扱う。hybrid の密側（`Ranking::Hybrid`）は本モジュールの
-//! `search_or_fallback`／`search_subset_or_fallback` からは呼ばれず、`sql::
-//! hnsw_hybrid::HnswDenseProvider`（Issue #410）が [`prepare_full_visible`]／
-//! [`prepare_subset`]・[`search_prepared`] を直接呼ぶ別経路として結線される
-//! （詳細は `sql::hnsw_hybrid` モジュールドキュメント・
-//! `docs/design/hnsw-hybrid-iterative-scan.md` 参照）。加えて `bound.mode`
-//! （`sql::mode::SearchMode::Precision`。`USING PLAN` 経由の推定を含む）が
-//! `precision` のクエリも対象外（TASK-162・SEARCH-9。`precision::apply_gate` の
-//! 確信度ゲートは DISTANCE 段の Top-2 マージンを厳密順位に基づいて評価する必要が
-//! あり、ANN の近似近傍では真の最近傍の取りこぼしによりマージンを過大評価しうる
-//! ため、常に厳密 brute-force 経路を使う）。
-//!
-//! 上記適用条件（DISTANCE の `FullVisible`／`Subset` 判定、および hybrid 密側の
-//! 対称条件）の判定本体は [`classify_ann_plan`]（Issue #411）に集約する。
-//! `sql::exec` の 4 boolean はいずれもこの関数の戻り値から導出し、`sql::explain`
-//! （`EXPLAIN` の `ann_plan:` 行）も同じ関数を呼ぶ——「並行する推測」ではなく
-//! 単一実装の共有により、`EXPLAIN` の回答が executor の実際の判定と乖離しない。
-//!
-//! **fail-closed 契約**（[`HnswIndexCache::lookup`]／[`HnswIndexCache::record_base`]／
-//! `record_overlay_for`／`record_build_failed`（本モジュール内 free function）で
-//! 非対称。`sql::arena_cache`・`sql::sparse_cache` と同型。Issue #280 の統一方針を
-//! 踏襲する）:
-//! - `lookup` は世代不一致・ロック毒化・世代読み取り失敗のいずれも「見つからな
-//!   かった」として扱う。
-//! - `record_*` はいずれも、常駐反映の直前に `storage` から新規 read トランザクション
-//!   で世代を再照合し、対象世代と不一致・ロック毒化時はキャッシュへ**反映しない**
-//!   （呼び出し元は自分のクエリの `read_txn` 上で構築した結果をそのまま使ってよい。
-//!   `record_build_failed` の場合、記録できなくても呼び出し元は既に brute-force へ
-//!   縮退済みのため実害はない）。
-//!
-//! キャッシュのキーは `(table, ctx, 物理グラフ metric)`（Issue #2000）。metric 違いの
-//! グラフは必ず別エントリになり取り違えない。metric は `HnswCacheAccess::graph_metric` が
-//! 運び、`None` なら全走査へ縮退する（fail-closed）。
-//!
-//! **索引済みノードの探索結果は索引の metric の score 関数（現状は内積のみ。`kernel::dot`
-//! とビット同一）で再計算**する（`HnswIndex::search`
-//! 自身のスコアは索引構築時点のベクトルに対するものであり、`Overlay` が写像した
-//! 現在のスロット・ベクトルに対するスコアと数式上は同一だが、写像の正しさ自体を
-//! 二重検証する意味も兼ねる。写像先が範囲外・キー不一致の場合は当該クエリのみ
-//! 全件 brute-force へ縮退し、エントリは破棄しない——同じ検証がたまたま今回だけ
-//! 失敗した可能性を考慮し、次のクエリでの再試行機会を残す）。
-//!
-//! 対応 spec ビヘイビア（ポインタのみ・本文非転記）: CORE-9, CORE-10, TASK-132。
+//! - 適用条件は呼び出し元が判定し、`Ranking::Distance` に限る。フィルタ（`metadata_filters`・
+//!   `expr_filters`）が空ならアリーナは「RLS 可視行の全集合」。SCALAR 事前フィルタ付きは
+//!   [`search_subset_or_fallback`] の `Subset` 形状（Issue #409。per-query 写像でキャッシュ登録しない）。
+//!   `precision` モードは確信度ゲートが厳密順位を要する（TASK-162・SEARCH-9）ため対象外で、常に厳密
+//!   brute-force を使う。判定本体は [`classify_ann_plan`]（Issue #411）に集約し、`sql::exec` と
+//!   `sql::explain`（`ann_plan:` 行）が共有するので `EXPLAIN` は実際の判定と乖離しない。
+//! - hybrid の密側は `sql::hnsw_hybrid::HnswDenseProvider`（Issue #410）が [`prepare_full_visible`]／
+//!   [`prepare_subset`]・[`search_prepared`] を直接呼ぶ別経路（`docs/design/hnsw-hybrid-iterative-scan.md`）。
+//! - キーは `(table, ctx, 物理グラフ metric)`（Issue #2000）。`HnswCacheAccess::graph_metric` が `None` なら
+//!   全走査へ縮退する（fail-closed）。索引済みノードのスコアは索引 metric の score 関数で再計算し、
+//!   写像先が範囲外・キー不一致なら当該クエリのみ全件 brute-force へ縮退する（エントリは破棄しない）。
+//! - fail-closed（`sql::arena_cache`・`sql::sparse_cache` と同型。Issue #280）: `lookup` は世代不一致・
+//!   ロック毒化・世代読み取り失敗を「見つからなかった」とし、`record_*` は反映直前に新規 read
+//!   トランザクションで世代を再照合して不一致・ロック毒化時は反映しない。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -146,8 +102,7 @@ pub struct HnswIndexCacheStats {
     pub masked_short: u64,
     /// マスクの受理ノードが複数の連結成分に分かれ、`search_masked` を呼ぶ前に
     /// plain scan へ縮退した回数（`crate::hnsw::HnswIndex::is_mask_fully_reachable`
-    /// による世代毎 1 回の分断検査。codex-review P2・Cursor Bugbot High 指摘対応・
-    /// PR #435。`fallbacks` の内数。`masked_short` とは互いに排他）。
+    /// による世代毎 1 回の分断検査。`fallbacks` の内数。`masked_short` とは互いに排他）。
     pub mask_splits_graph: u64,
     /// `Subset` 形状（SCALAR 事前フィルタ付き DISTANCE。Issue #409）でマスク付き
     /// 探索が縮退なしで完走した回数。`hits` とは独立に数える（`hits` は
@@ -324,7 +279,7 @@ impl IndexedBase {
             // 使わず `unwrap_or` で防御的に扱う。
             let tenant = arena.tenant_id(slot).unwrap_or("").to_string();
             // ノード → 行の写像は rowid の生値で持つ（`RowKey` は非公開・メモリ上のみ。
-            // Issue #2195）。範囲外は従来どおり 0 に倒す。
+            // Issue #2195）。範囲外は 0 に倒す。
             let id = arena.row_id(slot).map_or(0, |r| r.raw_for_arena());
             let key = (tenant, id);
             let node = slot as u32; // arena.len() <= MAX_ARENA_ROWS <= u32::MAX 前提
@@ -466,10 +421,9 @@ pub(crate) struct Overlay {
     delta_vectors: Vec<f32>,
     /// `slot_of_node[node] != STALE_SLOT` を表す候補マスク（Issue #409）。
     /// `crate::hnsw::HnswIndex::search_masked` へそのまま渡し、失効ノードが
-    /// 探索結果へ混入することを構造的に防ぐ（従来の `k + stale_nodes` オーバー
-    /// フェッチ方式は `k_idx > MAX_EF` で全件 brute-force へ縮退していた——
-    /// `docs/design/hnsw-generation-cache.md`「既知の限界」節の申し送りを
-    /// 本フィールドで解消する）。
+    /// 探索結果へ混入することを構造的に防ぐ（`k_idx > MAX_EF` で全件 brute-force へ縮退する
+    /// `k + stale_nodes` オーバーフェッチ方式は採らない。`docs/design/hnsw-generation-cache.md`
+    /// 「既知の限界」節）。
     visible_mask: crate::hnsw::NodeMask,
     /// 索引ノードのうち現アリーナのスロットへ写像できたノード数
     /// （`base.index.len() - stale_nodes` と一致）。可視カーディナリティ切替
@@ -480,8 +434,7 @@ pub(crate) struct Overlay {
     /// `crate::hnsw::HnswIndex::is_mask_fully_reachable` を本フィールド計算
     /// 時に 1 回だけ呼ぶ——`Overlay::compute` 自体が既に `visible_mask` の
     /// 構築で O(N) を要するため、追加で 1 回呼んでも漸近コストは増えない。
-    /// クエリ毎の全域 BFS を避けるための償却（Cursor Bugbot High 指摘・
-    /// codex-review P2 指摘・PR #435。詳細は `docs/design/
+    /// クエリ毎の全域 BFS を避けるための償却。詳細は `docs/design/
     /// hnsw-rls-cardinality-switch.md`「masked_short」節参照）。`true` なら
     /// `search_with_overlay` は `search_masked` を呼ばず直接 plain scan へ
     /// 縮退する。
@@ -552,7 +505,7 @@ impl Overlay {
         let dim = arena.dim() as usize;
         let mut slot_of_node = vec![STALE_SLOT; base.index.len()];
         // 索引が「正規化できない行の除外」規則を持つ（Cosine）ときだけ、下の規則を適用する
-        // （Issue #2241。内積グラフが本番の間は常に偽で、従来の挙動と同一）。
+        // （Issue #2241。内積グラフでは常に偽）。
         let excludes = base.index.excludes_non_normalizable();
         let mut delta_slots: Vec<u64> = Vec::new();
         let mut delta_vectors: Vec<f32> = Vec::new();
@@ -700,7 +653,7 @@ struct HnswCacheEntry {
     /// 索引済みベース。`None` は「このテーブル・ctx では一度も構築に成功して
     /// いない」状態（初回構築が失敗した直後。`build_failed_generation` の負の
     /// キャッシュを保持する場所として本エントリ自体は必要なため、ベースなしでも
-    /// エントリを作る。`base` が `Some` の場合の契約は従来どおり: `build`（新規・
+    /// エントリを作る。`base` が `Some` の場合は `build`（新規・
     /// 再構築の両方）に成功するたびに置き換わる）。
     base: Option<Arc<IndexedBase>>,
     /// 現在保持している最新のオーバーレイ（`base.built_table_generation` より
@@ -924,10 +877,7 @@ impl HnswIndexCache {
     ) -> Lookup {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let Ok(mut guard) = self.state.write() else {
-            // ロック毒化: エントリの有無を判定できないため fail-closed に Miss
-            // 扱いとする（codex-review P2 指摘対応: 以前はこの経路が misses に
-            // 計上されず、通常の未登録エントリの初回ミスと合わせて実際のミス
-            // 発生回数を過小報告していた）。
+            // ロック毒化: エントリの有無を判定できないため fail-closed に Miss 扱いとし、`misses` にも計上する。
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Lookup::Miss;
         };
@@ -942,7 +892,7 @@ impl HnswIndexCache {
             .position(|e| e.table == table && e.built_ctx == *ctx && e.metric == metric)
         else {
             // 対象 `(table, ctx, metric)` のエントリが一度も登録されていない、最も一般的な
-            // 初回ミス（codex-review P2 指摘対応）。
+            // 初回ミス。
             drop(guard);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return Lookup::Miss;
@@ -972,14 +922,10 @@ impl HnswIndexCache {
                 let base = Arc::clone(base);
                 let overlay = Arc::clone(overlay);
                 drop(guard);
-                // `hits` はここでは加算しない（codex-review P2 指摘対応）。
-                // `Ready` はあくまで索引済みベース＋オーバーレイが揃っている
-                // ことの通知であり、その後 `search_with_overlay` が
-                // `k + stale_nodes > MAX_EF`・写像検証失敗・索引探索エラー等で
-                // brute-force に縮退した場合、`hits`（実際に探索できた回数）と
-                // `fallbacks`（縮退した回数）の両方に同一呼び出しが二重計上され
-                // てしまう。`hits` は `search_with_overlay` が縮退なしで完了した
-                // 時点でのみ加算する（呼び出し元 `search_or_fallback` 参照）。
+                // `hits` はここでは加算しない。`Ready` は索引済みベース＋オーバーレイが揃っていることの通知で、
+                // その後 `search_with_overlay` が `k + stale_nodes > MAX_EF`・写像検証失敗・索引探索エラー等で
+                // brute-force に縮退した場合、`hits` と `fallbacks` の両方に同一呼び出しが二重計上されてしまう。
+                // `hits` は `search_with_overlay` が縮退なしで完了した時点でのみ加算する（`search_or_fallback` 参照）。
                 return Lookup::Ready(base, overlay);
             }
         }
@@ -1014,21 +960,16 @@ impl HnswIndexCache {
         }
         let own_bytes = base.approx_heap_bytes();
         if own_bytes > MAX_HNSW_CACHE_TOTAL_BYTES {
-            // 単体で総量上限を超えるベースは常駐させない（`sql::sparse_cache::
-            // SparseIndexCache::insert`／`sql::arena_cache::SqlArenaCache::insert`
-            // と同じ DoS 対策契約。codex-review P1 指摘対応: これを省略すると
-            // `evict_for_capacity` が全エントリを追い出しても空きが作れないまま
-            // 呼び出し元が無条件に push しており、単一テナントの過大な索引が
-            // 容量上限を超えて常駐し得た）。呼び出し元はこのクエリのスナップショット
-            // から構築した `base` をそのまま使ってよい。
+            // 単体で総量上限を超えるベースは常駐させない（`sql::sparse_cache::SparseIndexCache::insert`／
+            // `sql::arena_cache::SqlArenaCache::insert` と同じ DoS 対策契約。省略すると `evict_for_capacity` が
+            // 全エントリを追い出しても空きが作れないまま呼び出し元が無条件に push し、単一テナントの
+            // 過大な索引が容量上限を超えて常駐し得る）。呼び出し元はこのクエリのスナップショットから構築した
+            // `base` をそのまま使ってよい。
             //
-            // 常駐させないだけでは終わらせず、`build_failed_generation` と同じ
-            // 負のキャッシュへ「この世代はキャッシュ不可」と記録する（Cursor
-            // Bugbot 指摘対応: 記録を省略すると次回参照が再び `Miss` となり、
-            // `search_or_fallback` が同一世代内の毎クエリで `IndexedBase::build`
-            // 〔HNSW グラフ全体の構築。brute-force より遥かに高価〕をやり直して
-            // しまう。世代が進めばテーブル規模の変化次第で再度キャッシュ可能に
-            // なりうるため、失敗記録と同じく世代限定の一時的な縮退として扱う）。
+            // 常駐させないだけでなく、`build_failed_generation` と同じ負のキャッシュへ「この世代はキャッシュ不可」
+            // と記録する（省略すると次回参照が再び `Miss` となり、`search_or_fallback` が同一世代内の毎クエリで
+            // `IndexedBase::build`〔HNSW グラフ全体の構築。brute-force より遥かに高価〕をやり直す）。世代が進めば
+            // テーブル規模の変化次第で再度キャッシュ可能になりうるため、失敗記録と同じく世代限定の一時的な縮退として扱う。
             mark_uncacheable_in_guard(
                 self,
                 &mut guard,
@@ -1069,13 +1010,11 @@ impl HnswIndexCache {
     }
 
     /// 既存エントリの overlay 更新前に呼ぶ（`record_overlay_for` からのみ）。
-    /// エントリ数はこの呼び出しでは増えないため、総バイト量上限のみで
-    /// eviction する（Cursor Bugbot 指摘対応: `evict_for_capacity` をそのまま
-    /// 使うと、overlay 更新はエントリを追加しないにもかかわらず
-    /// `entries.len() >= MAX_HNSW_CACHE_ENTRIES`（キャッシュが既に満杯）の
-    /// 条件だけでエビクトが発火し、build・rebuild・世代 overlay のたびに
-    /// 無関係な別 `(table, ctx)` の索引エントリが巻き添えで追い出され、次回
-    /// ミスして再構築を強制されていた）。
+    /// エントリ数はこの呼び出しでは増えないため、総バイト量上限のみで eviction する（`evict_for_capacity` を
+    /// そのまま使うと、overlay 更新はエントリを追加しないにもかかわらず `entries.len() >=
+    /// MAX_HNSW_CACHE_ENTRIES`（キャッシュが既に満杯）の条件だけでエビクトが発火し、build・rebuild・
+    /// 世代 overlay のたびに無関係な別 `(table, ctx)` の索引エントリが追い出され、次回ミスして再構築を
+    /// 強制される）。
     fn evict_for_extra_bytes(
         &self,
         guard: &mut std::sync::RwLockWriteGuard<'_, HnswCacheState>,
@@ -1114,21 +1053,15 @@ impl HnswIndexCache {
 
     /// 指定 `(table, ctx)` のエントリのみを破棄する。metric は問わず全 metric のエントリが
     /// 対象（Issue #2000。可視行数は metric に依存せず、破棄しても次回に再構築されるだけで
-    /// 安全側。他テナント・他テーブルへは波及しない）。（当該テナントから見た
-    /// `arena.len()`〔RLS 可視行数〕が `MIN_INDEXED_ROWS` 未満へ縮小した場合の
-    /// 後始末）。Cursor Bugbot 指摘対応: 以前は `table` 一致のみで全 `ctx` 分を
-    /// まとめて破棄しており、可視行数が少ない/0 件のテナントのクエリが同一
-    /// テーブルの他テナントの構築済み索引まで巻き添えで破棄し、繰り返しフル
-    /// リビルドを強制していた。`arena.len()` はテナントごとの RLS フィルタ後の
-    /// 値であり、他テナントの可視行数とは独立なため `ctx` も一致条件に含める。
+    /// 安全側。他テナント・他テーブルへは波及しない）。当該テナントから見た `arena.len()`〔RLS 可視行数〕が
+    /// `MIN_INDEXED_ROWS` 未満へ縮小した場合の後始末。`arena.len()` はテナントごとの RLS フィルタ後の値で、
+    /// 他テナントの可視行数とは独立なため `table` に加えて `ctx` も一致条件に含める。
     ///
-    /// `current_generation`（呼び出し元のクエリが見ているテーブル世代）より
-    /// **新しい**世代のエントリは破棄しない（Cursor Bugbot 指摘対応: 世代チェック
-    /// なしに呼んでいた旧実装では、可視行数が少ない/0 件のクエリが、並行して
-    /// 別クエリが構築した「より大きい世代」の索引済みエントリまで巻き添えで
-    /// 追い出し、次回の別クエリで高価な HNSW 再構築を強制し得た）。エントリの
-    /// 世代は overlay があればその世代、無ければベースの構築世代、ベースも無い
-    /// 〔負のキャッシュのみ〕場合は `build_failed_generation` の順に判定する。
+    /// `current_generation`（呼び出し元のクエリが見ているテーブル世代）より**新しい**世代のエントリは
+    /// 破棄しない（可視行数が少ない/0 件のクエリが、並行して別クエリが構築した「より大きい世代」の
+    /// 索引済みエントリまで追い出し、高価な HNSW 再構築を強制するのを避ける）。エントリの世代は
+    /// overlay があればその世代、無ければベースの構築世代、ベースも無い〔負のキャッシュのみ〕場合は
+    /// `build_failed_generation` の順に判定する。
     fn evict_entry(&self, table: &str, ctx: &PolicyContext, current_generation: u64) {
         if let Ok(mut guard) = self.state.write() {
             guard.entries.retain(|e| {
@@ -1149,14 +1082,10 @@ impl HnswIndexCache {
         }
     }
 
-    /// [`IndexedBase::arena_identity_mismatch_guard`] が不整合を検出した特定の
-    /// `(table, ctx)` エントリのみを破棄する（Cursor Bugbot 指摘対応: 以前は
-    /// ガード検出時にこのクエリを brute-force へ縮退させるだけで不整合な
-    /// `IndexedBase` をキャッシュへ温存していたため、`lookup` が同一エントリへ
-    /// `NeedOverlay` を返し続け、同じ `(table, ctx)` の以後の全クエリが同じ
-    /// ガードへ当たり続け ANN 経路が実質的に無効化されたままになっていた。
-    /// 破棄した次回の `lookup` は `Miss` となり、`search_or_fallback` が新規
-    /// 構築を試みて ANN 経路へ復帰できる）。
+    /// [`IndexedBase::arena_identity_mismatch_guard`] が不整合を検出した特定の `(table, ctx)` エントリのみを
+    /// 破棄する（不整合な `IndexedBase` を温存すると `lookup` が同一エントリへ `NeedOverlay` を返し続け、
+    /// 以後の全クエリが同じガードに当たって ANN 経路が無効化されたままになる）。破棄した次回の `lookup` は
+    /// `Miss` となり、`search_or_fallback` が新規構築を試みて ANN 経路へ復帰できる。
     ///
     /// `base`（呼び出し元がガード検出直前に手にしていた不整合な `IndexedBase`）
     /// の `Arc` ポインタと一致するエントリのみを対象にする。世代チェックを
@@ -1224,10 +1153,9 @@ thread_local! {
 /// アクセスするための `provider`（`Copy`）を束ねる。`index_gate_cache` は
 /// `catalog::hnsw_targeted_in_txn`（Issue #1065 テーブル単位の適格性ゲート）の
 /// 索引カタログ全件検証の結果を索引カタログ専用世代単位で共有するキャッシュ
-/// （`EngineCore::index_catalog_gate_cache` をそのまま貸し出す。`sql::exec` は
-/// `EngineCore` を持たないため、本構造体経由で受け取る。codex-review P2 対応・
-/// PR #1124。Issue #1154 でキーをストレージ全体世代から専用世代へ切り替え、
-/// 索引宣言と無関係な行 DML では無効化されないようにした）。
+/// （`EngineCore::index_catalog_gate_cache` をそのまま貸し出す。`sql::exec` は `EngineCore` を持たない
+/// ため、本構造体経由で受け取る。キーはストレージ全体世代ではなく索引カタログ専用世代で、索引宣言と
+/// 無関係な行 DML では無効化されない。Issue #1154）。
 pub(crate) struct HnswCacheAccess<'a> {
     pub(crate) storage: &'a Storage,
     pub(crate) cache: &'a HnswIndexCache,
@@ -1488,12 +1416,10 @@ fn prepare_full_visible_inner(
     if base.arena_identity_mismatch_guard(arena, ctx, metric) {
         // 呼び出し元の適用条件（フィルタなし DISTANCE）が正しく守られていれば
         // 起こらないはずの不整合。fail-closed に全件へ縮退するだけでなく、
-        // 不整合な `base` を保持するエントリ自体をキャッシュから退避する
-        // （Cursor Bugbot 指摘対応「Guard disables ANN without recovery」:
-        // 退避しないと `lookup` が同じ `(table, ctx)` に対し `NeedOverlay` を
-        // 返し続け、以後の全クエリが同じガードに当たり続けて ANN 経路が
-        // 再構築されないまま無効化されてしまう）。退避対象はこの `(table,
-        // ctx)` の当該エントリのみで、他テナント・他テーブルへは波及しない。
+        // 不整合な `base` を保持するエントリ自体をキャッシュから退避する（退避しないと `lookup` が
+        // 同じ `(table, ctx)` に対し `NeedOverlay` を返し続け、以後の全クエリが同じガードに当たって ANN 経路が
+        // 再構築されないまま無効化される）。退避対象はこの `(table, ctx)` の当該エントリのみで、
+        // 他テナント・他テーブルへは波及しない。
         access.cache.evict_entry_if_mismatched(table, ctx, &base);
         return PreparedHnswSearch::FullScan;
     }
@@ -1818,11 +1744,10 @@ pub(crate) fn search_prepared_resumable(
         }
     };
 
-    // `fallbacks`（キャッシュ全体で共有される `AtomicU64`）の呼び出し前後
-    // 差分では、並行クエリが同時に別ラウンドで縮退した場合に本呼び出し自身が
-    // 縮退していないのに差分が非 0 になり得る（codex-review P2 指摘対応・
-    // PR #619）。`finish_indexed_search` に呼び出しローカルな `Cell<bool>` を
-    // 渡し、当該呼び出しが実際にどこかの分岐で縮退したかを直接判定する。
+    // `fallbacks`（キャッシュ全体で共有される `AtomicU64`）の呼び出し前後差分では、並行クエリが同時に
+    // 別ラウンドで縮退した場合に本呼び出し自身が縮退していないのに差分が非 0 になり得る。
+    // `finish_indexed_search` に呼び出しローカルな `Cell<bool>` を渡し、当該呼び出しが実際にどこかの
+    // 分岐で縮退したかを直接判定する。
     let fell_back = std::cell::Cell::new(false);
     let result = finish_indexed_search(
         access,
@@ -1843,7 +1768,7 @@ pub(crate) fn search_prepared_resumable(
     // 縮退なし（`finish_indexed_search` が `fell_back` を立てずに完走した）で
     // 再開経路（`resume` が `Some` だった側）を通ったラウンドのみ計上する
     // （診断用カウンタ。§`HnswIndexCacheStats::hybrid_resumed_rounds`）。
-    // `result` がエラーの場合（codex-review P2 指摘）は「縮退なしで完走」の
+    // `result` がエラーの場合は「縮退なしで完走」の
     // 契約を満たさないため、`fell_back` が立っていなくても計上しない。
     if used_resume && !fell_back.get() && result.is_ok() {
         access
@@ -2033,37 +1958,26 @@ pub(crate) enum SubsetSlotPlan {
     Ann(PreparedHnswSearch),
 }
 
-/// `Subset` 形状（Issue #409）の候補削減後スロット列（`kept: &[u32]`。Issue #654・
-/// `sql::exec` の SCALAR 段が `VectorArena::filter_cached_rls_rows_subset` で
-/// 削減した候補。狭義昇順・重複なし）に対し、`VectorArena` を複製する**前**に
-/// plain scan／ANN の判定を確定する（Issue #676）。
+/// `Subset` 形状（Issue #409）の候補削減後スロット列（`kept: &[u32]`。Issue #654・狭義昇順・重複なし）に
+/// 対し、`VectorArena` を複製する**前**に plain scan／ANN の判定を確定する（Issue #676）。
 ///
-/// [`prepare_subset`] との違いは、可視カーディナリティ判定の入力が「複製済み
-/// subset アリーナの `arena.len()`」ではなく「`kept.len()`（複製前に判明する
-/// 正確な候補件数）」である点と、`Overlay::compute` の代わりに
-/// [`Overlay::compute_over_slots`] で `snapshot_arena` を複製せず走査する点のみ。
-/// 判定順・統計計上は [`prepare_subset`]／[`search_prepared`]／
-/// [`search_with_overlay`] の前段ガードと同じ順・同じ意味を保つ（単発 DISTANCE
-/// クエリのため解決時点で計上する。呼び出し元は本関数の呼び出しを 1 クエリ
-/// あたり 1 回に限る契約——`search_prepared` のように複数ラウンド呼ばれる
-/// hybrid 密側では使わない。hybrid `Subset` 形状は対象外のまま）:
+/// [`prepare_subset`] との違いは、可視カーディナリティ判定の入力が `kept.len()` である点と、`Overlay::compute`
+/// の代わりに [`Overlay::compute_over_slots`] で `snapshot_arena` を複製せず走査する点のみ。判定順・統計
+/// 計上は [`prepare_subset`]／[`search_prepared`]／[`search_with_overlay`] の前段ガードと同じ（単発 DISTANCE
+/// クエリのため解決時点で計上する。1 クエリあたり 1 回に限り、hybrid の `Subset` 形状では使わない）:
 ///
 /// 1. `lookup` が `Miss`／`BuildFailedThisGeneration` → `fallbacks` → `MaskScan`
 /// 2. `arena_identity_mismatch_guard` 不一致 → `fallbacks` → `MaskScan`
-/// 3. `below_full_scan_ratio(kept.len(), base.index.len(), ..)` →
-///    `fallbacks`＋`plain_scans` → `MaskScan`（`Overlay` 未計算。[`prepare_subset`]
-///    の早期打ち切り〔Issue #488〕と同じ節約）
+/// 3. `below_full_scan_ratio(kept.len(), base.index.len(), ..)` → `fallbacks`＋`plain_scans` →
+///    `MaskScan`（`Overlay` 未計算。[`prepare_subset`] の早期打ち切り〔Issue #488〕と同じ節約）
 /// 4. `table_generation_in_txn` 失敗 → `fallbacks` → `MaskScan`
 /// 5. `overlay.regime == PlainScan` → `fallbacks`＋`plain_scans` → `MaskScan`
 /// 6. `overlay.mask_splits_graph` → `fallbacks`＋`mask_splits_graph` → `MaskScan`
 /// 7. `k > MAX_EF` → `fallbacks`＋`ef_cap_fallbacks` → `MaskScan`
-/// 8. それ以外 → `Ann(Indexed)`（`subset_searches` は呼び出し元が探索完走後に
-///    加算する。既存 `OverlaySuccessStat::SubsetSearches` の契約のまま）
+/// 8. それ以外 → `Ann(Indexed)`（`subset_searches` は呼び出し元が探索完走後に加算する）
 ///
-/// `MaskScan` を返す全分岐で [`HnswIndexCache::record_subset_mask_scan`] を、
-/// `Ann` を返す場合は呼び出し元が複製直後に
-/// [`HnswIndexCache::record_subset_arena_copy`] を呼ぶ契約（本関数内では
-/// 複製を行わないため呼ばない）。
+/// `MaskScan` を返す全分岐で [`HnswIndexCache::record_subset_mask_scan`] を呼ぶ。`Ann` の場合は呼び出し元が
+/// 複製直後に [`HnswIndexCache::record_subset_arena_copy`] を呼ぶ（本関数内では複製しない）。
 pub(crate) fn prepare_subset_from_slots(
     access: &HnswCacheAccess<'_>,
     read_txn: &redb::ReadTransaction,
@@ -2190,27 +2104,17 @@ fn prepare_subset_from_slots_inner(
 }
 
 impl IndexedBase {
-    /// `arena`・`ctx` が本ベースの構築時と取り違えられていないことの検証
-    /// （`Overlay::compute` は `arena` の全スロットを本ベースのノードキー・
-    /// 次元と突き合わせて走査するため、`base` 自体が別テーブル・別テナント
-    /// 由来のまま渡された場合に不整合な写像を作ってしまう）。
+    /// `arena`・`ctx` が本ベースの構築時と取り違えられていないことの検証。`Overlay::compute` は
+    /// `arena` の全スロットを本ベースのノードキー・次元と突き合わせるため、別テーブル・別テナント由来の
+    /// `base` で不整合な写像を作らないよう、`lookup` が `(table, ctx)` 完全一致で選ぶ経路でも fail-closed の
+    /// 最終防御として冗長に確認する（security.md P0「テナント分離の検査を外す/緩める/バイパス経路を作らない」）。
     ///
-    /// 実際に検証可能な 2 つの不変条件で判定する（`Ready`/`NeedOverlay` に
-    /// 到達する経路では `lookup` が `(table, ctx)` の完全一致でエントリを
-    /// 選んでいるため通常は発生しないが、fail-closed の最終防御として
-    /// 冗長に確認する。security.md P0「テナント分離の検査を外す/緩める/
-    /// バイパス経路を作らない」）:
-    /// - `self.index.dim()` と `arena.dim()` が一致すること（別テーブル・
-    ///   別次元のアリーナ取り違えを検出する）
-    /// - `self.built_ctx` と `ctx` が一致すること（別テナント・別可視性の
-    ///   `PolicyContext` 取り違えを検出する。`PolicyContext` の `PartialEq`
-    ///   はテナント ID・許可可視性集合の完全一致を要求する）
+    /// - `self.index.dim()` と `arena.dim()` の一致（別テーブル・別次元のアリーナ取り違え）
+    /// - `self.built_ctx` と `ctx` の一致（別テナント・別可視性の取り違え。`PolicyContext` の `PartialEq` は
+    ///   テナント ID・許可可視性集合の完全一致を要求する）
+    /// - 物理グラフ metric が要求 `metric` と一致すること（Issue #2000。別の距離の問い合わせに答えない）
     ///
-    /// 一致していれば `false`（検証通過）、いずれか不一致なら `true`
-    /// （呼び出し元は全件 brute-force へ縮退する）を返す。
-    ///
-    /// 3 つ目として、本ベースの物理グラフ metric が要求 `metric` と一致することも確認する
-    /// （Issue #2000。metric 違いのグラフで別の距離の問い合わせに答えない最終防御）。
+    /// 全て一致すれば `false`（検証通過）、いずれか不一致なら `true`（呼び出し元は全件 brute-force へ縮退する）。
     fn arena_identity_mismatch_guard(
         &self,
         arena: &VectorArena,
@@ -2307,21 +2211,16 @@ fn record_overlay_for(
     let overlay_bytes = overlay.approx_heap_bytes();
     let entry_total_bytes = base.approx_heap_bytes().saturating_add(overlay_bytes);
     if entry_total_bytes > MAX_HNSW_CACHE_TOTAL_BYTES {
-        // base + overlay の合計だけで総量上限を超える場合は overlay を常駐させ
-        // ない（`record_base` と同じ DoS 対策契約。codex-review P1 指摘対応:
-        // これを省略すると overlay 追加後の合計容量が再判定されず、テナント・
-        // テーブルごとの overlay 差分（`delta_vectors` 等）の蓄積で容量上限を
-        // 超えて常駐し得た）。呼び出し元はこのクエリで計算した `overlay` を
-        // その場の探索にそのまま使ってよい（`search_or_fallback` は
-        // `record_overlay_for` の戻り値を見ず、呼び出し元が保持する `overlay` で
-        // 続けて `search_with_overlay` を呼ぶ）。
+        // base + overlay の合計だけで総量上限を超える場合は overlay を常駐させない（`record_base` と
+        // 同じ DoS 対策契約。省略すると overlay 追加後の合計容量が再判定されず、テナント・テーブルごとの
+        // overlay 差分（`delta_vectors` 等）の蓄積で容量上限を超えて常駐し得る）。呼び出し元はこのクエリで
+        // 計算した `overlay` をその場の探索にそのまま使ってよい（`search_or_fallback` は
+        // `record_overlay_for` の戻り値を見ず、保持する `overlay` で続けて `search_with_overlay` を呼ぶ）。
         //
-        // 常駐させないだけでは終わらせず、`record_base`〔単体超過〕・
-        // `record_build_failed`〔構築失敗〕と同じ負のキャッシュへ「この世代は
-        // キャッシュ不可」と記録する（Bugbot "Oversized overlay skips negative
-        // cache" 指摘対応: 記録を省略すると次回参照が再び `NeedOverlay` となり、
-        // `search_or_fallback` が同一世代内の毎クエリで `Overlay::compute`
-        // 〔delta_slots・delta_vectors の再構築を伴う〕をやり直してしまう）。
+        // 常駐させないだけでなく、`record_base`〔単体超過〕・`record_build_failed`〔構築失敗〕と同じ負の
+        // キャッシュへ「この世代はキャッシュ不可」と記録する（省略すると次回参照が再び `NeedOverlay` となり、
+        // `search_or_fallback` が同一世代内の毎クエリで `Overlay::compute`〔delta_slots・delta_vectors の
+        // 再構築を伴う〕をやり直す）。
         mark_uncacheable_in_guard(
             access.cache,
             &mut guard,
@@ -2332,20 +2231,14 @@ fn record_overlay_for(
         );
         return;
     }
-    // 対象エントリが既に overlay を保持している場合（世代進行に伴う再計算等）、
-    // `HnswCacheEntry::approx_heap_bytes` はその旧 overlay 分を含んだ値を
-    // 返すため、`evict_while` が合算する `total_bytes` にも旧 overlay が
-    // 計上済みである。ここで新 overlay の全量をそのまま追加分として渡すと
-    // 旧 overlay 分を二重計上してしまい、世代更新のたびに無関係エントリや
-    // 更新対象自身を過剰に追い出し、次回クエリで高価な HNSW 再構築を強制し
-    // 得る（codex-review P2 指摘対応）。旧 overlay 分を差し引いた純増分のみを
-    // 渡すことで二重計上を避ける（`record_base` と異なりエントリ数はこの
-    // 呼び出しで増えないため、エントリ数上限は判定条件に含めない。
-    // Cursor Bugbot 指摘対応: `evict_for_capacity` をそのまま使うとキャッシュが
-    // 既に満杯なだけで overlay 更新のたびに無関係な別エントリが巻き添えで
-    // 追い出されていた）。このエントリ自身が LRU の対象に選ばれ追い出される
-    // 可能性はあるが、その場合は下の `find` が失敗し overlay を反映しない
-    // だけであり、容量上限を超えて常駐することはない（fail-closed）。
+    // 対象エントリが既に overlay を保持している場合（世代進行に伴う再計算等）、`HnswCacheEntry::
+    // approx_heap_bytes` はその旧 overlay 分を含んだ値を返すため、`evict_while` が合算する `total_bytes` にも
+    // 旧 overlay が計上済みである。新 overlay の全量を追加分として渡すと二重計上となり、世代更新のたびに
+    // 無関係エントリや更新対象自身を過剰に追い出し、高価な HNSW 再構築を強制し得る。旧 overlay 分を差し引いた
+    // 純増分のみを渡す（`record_base` と異なりエントリ数は増えないため、エントリ数上限は判定条件に含めない。
+    // `evict_for_capacity` をそのまま使うとキャッシュが満杯なだけで overlay 更新のたびに無関係なエントリが
+    // 追い出される）。このエントリ自身が LRU で追い出される可能性はあるが、その場合は下の `find` が失敗し
+    // overlay を反映しないだけで、容量上限を超えて常駐することはない（fail-closed）。
     let existing_overlay_bytes = guard
         .entries
         .iter()
@@ -2372,7 +2265,7 @@ fn record_overlay_for(
 }
 
 /// [`search_with_overlay`] が完了時に成功統計をどこへ加算するか（Issue #409）。
-/// `NeedOverlay`（再構築直後）経路からは `None` を渡し従来どおり計上しない。
+/// `NeedOverlay`（再構築直後）経路からは `None` を渡し計上しない。
 #[derive(Clone, Copy)]
 pub(crate) enum OverlaySuccessStat {
     /// `FullVisible` 形状・`Lookup::Ready` 到達（`hits` の既存契約を変えない）。
@@ -2383,19 +2276,14 @@ pub(crate) enum OverlaySuccessStat {
     None,
 }
 
-/// [`Lookup::Ready`]（または `NeedOverlay` から新規計算した直後）に共通する索引
-/// 探索＋未索引分 brute-force のマージ本体（Issue #409 で「可視候補数 ÷ 索引
-/// ノード数」の比による plain scan／マスク付き ANN 探索の切替へ書き換え。
-/// 旧実装の `k + stale_nodes` オーバーフェッチ〔`k_idx > MAX_EF` で即座に全件
-/// brute-force へ縮退〕は撤去し、`Overlay::visible_mask` を
-/// `crate::hnsw::HnswIndex::search_masked` へ渡すことで失効ノードを構造的に
-/// 除外する。詳細は `docs/design/hnsw-rls-cardinality-switch.md` 参照）。
+/// [`Lookup::Ready`]（または `NeedOverlay` から新規計算した直後）に共通する索引探索＋未索引分
+/// brute-force のマージ本体（Issue #409）。「可視候補数 ÷ 索引ノード数」の比で plain scan／マスク付き
+/// ANN 探索を切り替え、`Overlay::visible_mask` を `crate::hnsw::HnswIndex::search_masked` へ渡して
+/// 失効ノードを構造的に除外する。詳細は `docs/design/hnsw-rls-cardinality-switch.md` 参照。
 ///
-/// `success_stat` は本関数が縮退なしで完了した場合にどの統計を加算するかを
-/// 指定する（[`OverlaySuccessStat`] 参照。codex-review P2 指摘対応の延長:
-/// `lookup` 側で先に加算すると、本関数がその後の分岐で縮退した場合に成功統計と
-/// `fallbacks` の両方へ同一呼び出しが二重計上されてしまうため、常に本関数の
-/// 末尾でのみ確定させる）。
+/// `success_stat` は本関数が縮退なしで完了した場合にどの統計を加算するかを指定する
+/// （[`OverlaySuccessStat`] 参照）。`lookup` 側で先に加算すると、本関数がその後の分岐で縮退した場合に
+/// 成功統計と `fallbacks` の両方へ同一呼び出しが二重計上されてしまうため、常に本関数の末尾でのみ確定させる。
 ///
 /// 引数 8 個は `clippy::too_many_arguments`（閾値 7）を超えるが、`search_or_fallback`
 /// と同じ方針（本ファイル内 `#[allow(clippy::too_many_arguments)]` 参照）で許容する。
@@ -2433,8 +2321,7 @@ fn search_with_overlay(
     // マスクが複数の連結成分に分かれ、単一 entry point からの探索では受理
     // ノード全体を辿り切れないことが `Overlay::compute`（世代毎に 1 回）で
     // 判明済みの場合、`search_masked` 自体を呼ばず直ちに plain scan へ縮退
-    // する（Cursor Bugbot High／codex-review P2 指摘・PR #435。§`Overlay::
-    // mask_splits_graph` ドキュメンテーションコメント参照。`masked_short` と
+    // する（§`Overlay::mask_splits_graph` ドキュメンテーションコメント参照。`masked_short` と
     // 区別できるよう独立カウンタへ計上する）。
     if overlay.mask_splits_graph {
         access.cache.record_fallback();
@@ -2773,14 +2660,11 @@ pub enum AnnPlan {
     /// 索引経路・`Subset` 形状（SCALAR 事前フィルタ付き。per-query 写像・
     /// キャッシュ非登録）。
     HnswSubset,
-    /// `EngineCore::search_engine_kind()` が `None`（`with_provider`／
-    /// `from_storage` 経由でカスタム [`crate::kernel::SearchProvider`] を直接
-    /// 注入した構築経路。`kind` と provider の対応をこの構造体自身は検証
-    /// できない）ため、実際に ANN か brute-force かを `EngineCore` 側からは
-    /// 判別できない（codex-review P1 指摘・PR #437。`hnsw_enabled == false` を
-    /// 「厳密 brute-force と確定している」`PlainScanEngine` へ丸めてしまうと、
-    /// カスタム provider が内部で ANN 相当の近似探索を行っていても `EXPLAIN`
-    /// が plain scan と誤断定する）。
+    /// `EngineCore::search_engine_kind()` が `None`（`with_provider`／`from_storage` 経由でカスタム
+    /// [`crate::kernel::SearchProvider`] を直接注入した構築経路。`kind` と provider の対応はこの構造体自身は
+    /// 検証できない）ため、実際に ANN か brute-force かを `EngineCore` 側から判別できない。
+    /// `hnsw_enabled == false` を「厳密 brute-force と確定」の `PlainScanEngine` へ丸めると、カスタム provider が
+    /// 内部で近似探索を行っていても `EXPLAIN` が plain scan と誤断定するため、これを区別する。
     UnknownCustomProvider,
     /// 距離順 `ORDER BY` に `DESC`（遠い順）が付いているため、エンジン種別・HNSW の有効無効・
     /// モードに関係なく ANN 索引を使わず可視行を全走査する（Issue #2009・SQL-33 (2)・
@@ -2809,7 +2693,7 @@ pub struct AnnShapeInput {
     pub hnsw_enabled: bool,
     /// `EngineCore::search_engine_kind().is_none()`（`with_provider`／
     /// `from_storage` 経由でカスタム provider を直接注入した構築経路。
-    /// Issue #411 追記・codex-review P1 指摘・PR #437）。`hnsw_enabled == false`
+    /// Issue #411）。`hnsw_enabled == false`
     /// の場合のみ参照し、`true` を「実行方式が不明」（[`AnnPlan::
     /// UnknownCustomProvider`]）、`false` を「エンジン種別は既知で brute-force
     /// と確定している」（[`AnnPlan::PlainScanEngine`]）に振り分ける。`sql::exec`
@@ -3149,7 +3033,7 @@ mod tests {
         assert_eq!(plan, AnnPlan::PlainScanEngine);
     }
 
-    /// codex-review P1 指摘対応（PR #437）: `hnsw_enabled == false` かつ
+    /// `hnsw_enabled == false` かつ
     /// `engine_kind_unknown == true`（`EngineCore::search_engine_kind()` が
     /// `None` を返す `with_provider`／`from_storage` 経由）では、実際に ANN か
     /// brute-force かを判別できないため `PlainScanEngine`（厳密 brute-force と
@@ -3392,8 +3276,7 @@ mod tests {
 
     #[test]
     fn evict_entry_removes_only_the_matching_ctx_entry_for_that_table() {
-        // Cursor Bugbot 指摘対応（PR #434）: 可視行数が少ない/0 件のテナントの
-        // クエリで `evict_entry` が呼ばれても、同一テーブルの他テナントの
+        // 可視行数が少ない/0 件のテナントのクエリで `evict_entry` が呼ばれても、同一テーブルの他テナントの
         // 構築済みエントリは温存されることを固定する回帰テスト。
         let path = unique_db_path("hnsw-cache-evict-entry");
         let _cleanup = CleanupGuard(path.clone());
@@ -3423,7 +3306,7 @@ mod tests {
         }
         assert_eq!(cache.stats().entries, 2);
         // 現在のクエリが見ている世代（`built_generation`）以下のエントリのみが
-        // 破棄対象になる契約を固定する（Cursor Bugbot 指摘対応・PR #434）。
+        // 破棄対象になる契約を固定する。
         cache.evict_entry("docs", &c1, built_generation);
         assert_eq!(cache.stats().entries, 1);
         cache.evict_entry("docs", &c2, built_generation);
@@ -3432,9 +3315,8 @@ mod tests {
 
     #[test]
     fn evict_entry_does_not_evict_a_newer_generation_entry() {
-        // Cursor Bugbot 指摘対応（PR #434）: 可視行数が縮小した古い世代のクエリが
-        // `evict_entry` を呼んでも、並行して別クエリが構築した「より新しい世代」
-        // のエントリは巻き添えで破棄されないことを固定する回帰テスト。
+        // 可視行数が縮小した古い世代のクエリが `evict_entry` を呼んでも、並行して別クエリが構築した
+        // 「より新しい世代」のエントリは巻き添えで破棄されないことを固定する回帰テスト。
         let path = unique_db_path("hnsw-cache-evict-entry-generation");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -3863,8 +3745,8 @@ mod tests {
             None,
         );
 
-        // 対照: `kept` を実際に複製した subset アリーナに対し従来どおり `compute`
-        // を呼ぶ（Issue #654 以前の HNSW `Subset` 経路と同型）。
+        // 対照: `kept` を実際に複製した subset アリーナに対し `compute` を呼ぶ
+        // （Issue #654 以前の HNSW `Subset` 経路と同型）。
         let metadata: Vec<Vec<u8>> = vec![Vec::new(); arena1.len()];
         let subset_arena = VectorArena::build_from_cached_rls_rows_subset(
             "docs",
@@ -3888,9 +3770,8 @@ mod tests {
 
     #[test]
     fn lookup_counts_miss_for_unregistered_entry() {
-        // codex-review P2 指摘対応（PR #434）: 対象 `(table, ctx)` のエントリが
-        // 一度も登録されていない、最も一般的な初回ミスが `misses` に計上され
-        // ないまま返っていた（旧実装）ことの回帰固定。
+        // 対象 `(table, ctx)` のエントリが一度も登録されていない最も一般的な初回ミスが `misses` に
+        // 計上されることを固定する。
         let path = unique_db_path("hnsw-cache-miss-count");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -3908,11 +3789,9 @@ mod tests {
 
     #[test]
     fn search_with_overlay_does_not_double_count_hits_on_fallback() {
-        // codex-review P2 指摘対応（PR #434）: `Lookup::Ready` 到達の時点で
-        // `hits` を先に加算していたため、その後 `search_with_overlay` が
-        // 縮退（本テストでは `overlay.arena_len` を意図的に不一致にして最初の
-        // 縮退分岐を発火させる）した場合、`hits` と `fallbacks` の両方に同一
-        // 呼び出しが二重計上されていた（旧実装では hits == 1 になっていた）。
+        // `Lookup::Ready` 到達の時点では `hits` を加算せず、その後 `search_with_overlay` が縮退した場合
+        // （本テストでは `overlay.arena_len` を意図的に不一致にして最初の縮退分岐を発火させる）に
+        // `hits` と `fallbacks` の両方へ同一呼び出しが二重計上されないことを固定する。
         let path = unique_db_path("hnsw-cache-hits-fallback");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4076,12 +3955,10 @@ mod tests {
 
     #[test]
     fn record_overlay_for_does_not_evict_unrelated_entries_when_cache_is_at_entry_capacity() {
-        // Cursor Bugbot 指摘対応（PR #434）: overlay 更新はエントリを追加しない
-        // にもかかわらず、以前は `entries.len() >= MAX_HNSW_CACHE_ENTRIES`
-        // （キャッシュが既に満杯）という条件だけで build・rebuild・世代 overlay
-        // のたびに無関係な別 `(table, ctx)` の索引エントリが巻き添えで追い出され
-        // ていた。エントリ数がちょうど上限に達している状態で overlay 更新して
-        // も、総バイト量が上限を超えない限りエントリ数が変わらないことを固定する。
+        // overlay 更新はエントリを追加しないため、`entries.len() >= MAX_HNSW_CACHE_ENTRIES`（キャッシュが
+        // 既に満杯）という条件だけで無関係な別 `(table, ctx)` の索引エントリを追い出さない。エントリ数が
+        // ちょうど上限に達している状態で overlay 更新しても、総バイト量が上限を超えない限りエントリ数が
+        // 変わらないことを固定する。
         let path = unique_db_path("hnsw-cache-overlay-no-evict");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4207,11 +4084,8 @@ mod tests {
 
     #[test]
     fn arena_identity_mismatch_guard_detects_dim_and_ctx_mismatch() {
-        // codex-review P2 指摘対応（PR #434「アリーナ不整合ガードが常に無効」）:
-        // 旧実装は引数を無視して常に `false` を返し、呼び出し元の fail-closed
-        // 分岐に決して到達しなかった。dim 不一致（別テーブル取り違え）・
-        // `PolicyContext` 不一致（別テナント取り違え）のいずれも検出することを
-        // 固定する。
+        // `arena_identity_mismatch_guard` が、dim 不一致（別テーブル取り違え）・`PolicyContext` 不一致
+        // （別テナント取り違え）のいずれも検出する（引数を無視して常に `false` を返さない）ことを固定する。
         let path = unique_db_path("hnsw-cache-arena-identity-guard");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4247,13 +4121,9 @@ mod tests {
 
     #[test]
     fn builds_stat_counts_failed_build_attempts() {
-        // codex-review P2 指摘対応（PR #434「builds が失敗した構築試行を計上
-        // しない」）: 旧実装は `record_base`（構築成功後）でのみ `builds` を
-        // 加算しており、`IndexedBase::build` が `HnswError` で失敗した場合は
-        // `build_failures` のみ計上され `builds` は増えなかった。NaN
-        // embedding を含む `MIN_INDEXED_ROWS` 件のコーパスで構築を確実に
-        // 失敗させ、失敗試行も `builds` に計上されることを固定する
-        // （`search_or_fallback` 自体は brute-force へ縮退し `Ok` を返す）。
+        // `IndexedBase::build` が `HnswError` で失敗した場合も `builds` に計上されることを固定する
+        // （計上は構築成功後の `record_base` だけではない）。NaN embedding を含む `MIN_INDEXED_ROWS` 件の
+        // コーパスで構築を確実に失敗させる（`search_or_fallback` 自体は brute-force へ縮退し `Ok` を返す）。
         let path = unique_db_path("hnsw-cache-builds-count-failure");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4329,7 +4199,7 @@ mod tests {
     /// が世代毎に 1 回だけ呼ぶ分断検査）が「分断なし」と判定し、`search_masked`
     /// によるマスク付き ANN 探索がクエリ毎に実際に使われる（`masked_short`・
     /// `mask_splits_graph` いずれにも計上されず plain scan へ縮退しない）ことを
-    /// 固定する（Cursor Bugbot High／codex-review P2 指摘対応・PR #435）。
+    /// 固定する。
     ///
     /// 1 回目のクエリは `Lookup::Miss` から新規構築（`Overlay::compute` 経由の
     /// 恒等オーバーレイ。`search_or_fallback` の `NeedOverlay` 相当分岐）、
@@ -4674,8 +4544,7 @@ mod tests {
         // 候補生成は探索順序にのみ影響し、返るスコア自体は既定エンジンと
         // ビット一致する。k=10 baseline search を id 突き合わせに使うと、
         // ANN が（近似探索ゆえに）その baseline の上位 10 件に含まれない
-        // id を返した場合に検証が黙ってスキップされてしまう（PR #617
-        // codex-review P2 指摘）。`slot_ids` は `0..arena.len()` の恒等
+        // id を返した場合に検証が黙ってスキップされてしまう。`slot_ids` は `0..arena.len()` の恒等
         // 写像（id == arena 上の行インデックス）であることを利用し、
         // 各 ANN ヒットの期待スコアを baseline の Top-k 集合に頼らず
         // `arena.vector(id)` から `kernel::dot` で直接算出することで、
@@ -4710,14 +4579,10 @@ mod tests {
 
     #[test]
     fn record_overlay_for_marks_uncacheable_when_oversized() {
-        // Cursor Bugbot 指摘対応（PR #434「Oversized overlay skips negative
-        // cache」）: `record_overlay_for` は base+overlay の合計が
-        // `MAX_HNSW_CACHE_TOTAL_BYTES` を超える overlay を常駐させないだけで
-        // 負のキャッシュへ記録していなかったため、次回 lookup が再び
-        // `NeedOverlay` となり毎クエリ `Overlay::compute` を再実行してしまって
-        // いた。`record_base`・`record_build_failed` と同じ負のキャッシュへ
-        // 記録し、以後同一世代の lookup が `BuildFailedThisGeneration`
-        // （overlay 再計算なし）を返すことを固定する。
+        // `record_overlay_for` は base+overlay の合計が `MAX_HNSW_CACHE_TOTAL_BYTES` を超える overlay を
+        // 常駐させないだけでなく、`record_base`・`record_build_failed` と同じ負のキャッシュへ記録する。
+        // 以後同一世代の lookup が `BuildFailedThisGeneration`（毎クエリの `Overlay::compute` 再実行なし）
+        // を返すことを固定する。
         let path = unique_db_path("hnsw-cache-overlay-oversized");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4791,13 +4656,10 @@ mod tests {
 
     #[test]
     fn arena_identity_mismatch_guard_evicts_entry_and_recovers_ann_next_query() {
-        // Cursor Bugbot 指摘対応（PR #434「Guard disables ANN without
-        // recovery」）: `arena_identity_mismatch_guard` が検出した不整合な
-        // `IndexedBase` を退避せずに brute-force へ縮退するだけだと、`lookup`
-        // が同じエントリへ `NeedOverlay` を返し続け、以後の全クエリが同じ
-        // ガードに当たり ANN 経路が再構築されないまま無効化され続ける。
-        // dim 不整合の base を仕込んだ後、ガード経路を通った次のクエリでは
-        // 再構築（builds 増加）され ANN 経路が復帰することを固定する。
+        // `arena_identity_mismatch_guard` が検出した不整合な `IndexedBase` は退避する（退避しないと
+        // `lookup` が同じエントリへ `NeedOverlay` を返し続け、以後の全クエリが同じガードに当たって
+        // ANN 経路が再構築されないまま無効化される）。dim 不整合の base を仕込んだ後、ガード経路を
+        // 通った次のクエリで再構築（builds 増加）され ANN 経路が復帰することを固定する。
         let path = unique_db_path("hnsw-cache-guard-recovery");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4957,21 +4819,14 @@ mod tests {
     /// [`prepare_subset`] の早期打ち切り（Issue #488）を、統合テスト
     /// （`crates/engine/tests/hnsw_cache.rs` の
     /// `full_scan_ratio_plain_scan_below_ratio_subset_shape_matches_brute_force_and_never_leaks_across_tenants`）
-    /// が観測する `subset_searches == 0` とは別の経路で直接固定する
-    /// （codex-review P2 指摘対応・PR #606）。
+    /// が観測する `subset_searches == 0` とは別の経路で直接固定する。
     ///
-    /// `subset_searches == 0` は `Overlay::compute` を経由する旧来のフォール
-    /// バック（`prepare_subset` に早期打ち切りを実装せず、`Overlay::compute`
-    /// → `below_full_scan_ratio` 判定 → `search_with_overlay` 内で plain scan
-    /// を選ぶ経路）でも成立してしまい、`plain_scans > 0` と組み合わせても
-    /// 「`Overlay::compute` そのものを省略した」ことの証拠にはならない。本
-    /// テストは `prepare_subset` の戻り値（[`PreparedHnswSearch`]）を
-    /// `matches!` で直接検査し、早期打ち切り固有の分岐（`Overlay::compute`
-    /// 呼び出し前に確定する `PlainScanBelowRatio`）を実際に踏んだことを
-    /// 固定する。対称条件（比が `full_scan_ratio` 以上）では同じ関数が
-    /// `Overlay::compute` を経由する `Indexed` を返すことも併せて確認し、
-    /// 分岐が比の大小に応じて実際に切り替わっていることを示す（早期打ち切り
-    /// が常に発火する実装の誤りではないことの検査）。
+    /// `subset_searches == 0` は `Overlay::compute` を経由するフォールバックでも成立し、`plain_scans > 0` と
+    /// 組み合わせても「`Overlay::compute` を省略した」証拠にならない。本テストは `prepare_subset` の戻り値
+    /// （[`PreparedHnswSearch`]）を `matches!` で直接検査し、`Overlay::compute` 呼び出し前に確定する
+    /// `PlainScanBelowRatio` を実際に踏んだことを固定する。対称条件（比が `full_scan_ratio` 以上）では
+    /// `Overlay::compute` を経由する `Indexed` を返すことも確認し、分岐が比の大小で切り替わる
+    /// （早期打ち切りが常に発火する誤りではない）ことを示す。
     #[test]
     fn prepare_subset_returns_plain_scan_below_ratio_directly_without_computing_overlay() {
         let path = unique_db_path("hnsw-cache-prepare-subset-early-cutoff");
