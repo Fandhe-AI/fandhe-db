@@ -651,7 +651,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 表 | `CREATE TABLE`（列制約・PK・UNIQUE・FK・CHECK・暗黙 SEQUENCE を含む） | 自前。`create_table_in_txn`・`create_table_with_implicit_sequences_in_txn` あり | 積む | #3313 | 暗黙の採番状態は SEQUENCE の行に従う |
 | 表 | `DROP TABLE [CASCADE]` | 自前。`drop_tables_in_txn`・`drop_targets_with_dependents_in_txn` あり | 積む | #3313 | 依存の連鎖（VIEW・SEQUENCE・トリガ・ポリシー・ACL）も同じ write txn で処理する |
 | 表 | `ALTER TABLE`（列の追加・削除・型変更・既定値・NOT NULL・制約の追加と削除・RENAME・複数アクション） | 自前。一部に `_in_txn` あり、`alter_table_in_single_txn` あり | 積む | #3313 | 既存行の検証・書き換えは上限の中で行う（「上限」） |
-| 表 | `CREATE TABLE ... AS` | `ctas_exec` が 1 つの write txn。存在の事前確認は確定済み状態を読む | 積む | #3313 | 事前確認を write txn 内へ移す（V3） |
+| 表 | `CREATE TABLE ... AS` | `ctas_exec` の本体（`create_table_as_body`）が呼び出し元の write txn を受け取り、autocommit の包みが取得と commit を担う（#3851）。write txn は 1 つで、名前の確定は write txn 上（V3）。早期の確定済み状態の確認は包みの最適化にだけ残す | 積む（Tx 内は引き続き `0A000`。受け皿 #3856・#3859・#3860・#3861） | #3313 | 確定済みカタログを読む列定義の導出・内側の問い合わせの検証を write txn へ付け替える（#3860） |
 | 表 | 一時表の `CREATE TEMP TABLE`・`DROP TABLE` | 一時ストア＋`SessionTempCatalog`。現状は Tx 内で `0A000`（temp-table.md） | 積む | #3313 | 一時 write txn（`ensure_temp_txn`）と `session_at_begin` の復元で巻き戻す。永続表と一時表を混ぜた DROP は従来どおり `0A000` |
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
@@ -3620,3 +3620,19 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
+
+## #3851 の実装記録（CTAS の実行本体を共有 write txn 版と autocommit の包みに分ける。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
+
+- **目的**: 「1 文の DDL の中で write txn を 2 つ以上開く本体は Tx 内では受理しない」（D3）に反していた CTAS を、Tx の共有 write txn に積める形へ分ける前段。**Tx 内の CTAS は引き続き `0A000` で、受理しない**。
+- **構成**（`matview_exec.rs` の包みと本体の分け方に倣う。第 2 の実装は作らない）:
+  - 本体 `create_table_as_body`: 呼び出し元の `redb::WriteTransaction` を受け取り、begin も commit もしない。
+  - 補助 `ctas_existing_target_in_txn`: 作成先が既にあるときの `42P07`・no-op・台帳だけの記録。旧 `record_ctas_noop` と、早期判定の `operation_id` 指定時の再照合を 1 つにした（write txn は呼び出し元のもの）。
+  - 包み `execute_create_table_as`: 台帳の事前照合・名前の早期判定・内側の問い合わせの検証・`23502` を writer 取得の前に行い（判定順は不変）、writer を 1 つだけ取って本体を呼び、効果に応じて commit する。
+- **効果の列挙**（`CtasTxnEffect`）: `Created`（表を作った）・`LedgerOnly`（既存の表への no-op で台帳だけ書いた）・`Nothing`（何も書いていない）。包みは `Nothing` のとき commit せず破棄し、それ以外で commit を 1 回だけ行う。将来の Tx 側は `Created` のときだけ DDL の印を立てる想定。
+- **V3**: 本体は表の作成の前に、write txn 上で名前の有無を確定する（`catalog::relation_name_exists_in`。表・ビュー・matview・索引の 4 種。確定済み状態の `relation_name_exists` と同じ集合で、write txn に対して表を作らず確認点も持たない）。包みの早期判定は最適化に留まる。
+- **write txn は 1 つ**: 旧実装は `TableAlreadyExists` の腕で write txn を捨てて台帳用の 2 本目を開いていた。本体は失敗した作成の txn を commit せず、`IF NOT EXISTS` ＋ `operation_id` の競合は同じ txn の中で扱う。
+- **autocommit の挙動は不変**: 判定順・SQLSTATE・台帳の照合順・commit 回数（経路ごとに最大 1 回）は変えない。期限・切断の確認点は呼び出し先（内側の問い合わせの評価・書き込み段）にあり、`interrupt::` の呼び出しは増減していない。
+- **既存の癖（変えない）**: SEQUENCE 名と衝突する `IF NOT EXISTS` ＋ `operation_id` の CTAS は `Internal`（retry）になる。名前の判定集合に SEQUENCE を含めないため。Tx 側で扱う場合は #3859 の判断に含める。
+- **本体の呼び出し前提**: `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、呼び出し元は writer 保持中で、同じ Tx で関係の DDL を積む前にだけ呼ぶこと（付け替えは #3860）。
+- テスト: `core/ctas_exec.rs` の単体テスト（呼び出し元の破棄で表も台帳も残らない・commit で残る・write txn 上の名前の確定・`LedgerOnly`）。既存の CTAS・Tx 内の拒否を固定するテストは無変更。
+- **対象外**: Tx 内の CTAS の受理 #3856・`USING OPERATION_ID`／`IF NOT EXISTS`／`WITH NO DATA` の Tx 内 #3859・DDL 済みの Tx と確定済みカタログの読み取りの付け替え #3860・SCHEMA 配下 #3861・暗黙 Tx の wire 応答 #3863。
