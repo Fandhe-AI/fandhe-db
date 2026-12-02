@@ -1,39 +1,23 @@
 //! 述語（`OR`／`IN`）・スカラー `ORDER BY`・2 テーブル結合の p95 計測ベンチ（Issue #1204。
-//! ポインタ: `docs/spec/04-behavior/sql-surface.md` SQL-24・SQL-25・SQL-28、RLS-10）。
+//! `docs/spec/04-behavior/sql-surface.md` SQL-24・SQL-25・SQL-28、RLS-10）。
 //!
-//! これらの形は `EngineCore::execute_sql_in_session`（SQL 表層）の関係演算経路を通るが、
-//! 回帰ベンチが無かったため p95 を測る入口として追加する。規模は SQL-24／25／28 の
+//! `EngineCore::execute_sql_in_session` の関係演算経路の p95 を測る。規模は SQL-24／25／28 の
 //! 数値基準の計測規模に合わせる（値は `harness::relational_p95` の定数。spec 本文は転記しない）。
 //!
-//! # 出力規約
+//! - 出力: 情報提供専用で CI へは配線しない（GitHub ホステッド runner では起動を拒否）。
+//!   共有環境の値は閾値の確定判定に使えないため、閾値行は `BENCH_DEDICATED_ENV=1` の申告が
+//!   無い限り「未評価」と出力する。縮小規模（`BENCH_RELATIONAL_P95_ROWS`）の run は
+//!   `scale=reduced` と自己ラベルされ、記録に使わない。
+//! - fail-closed: fixture に他テナントの Private 行を混ぜ、計測前に各 arm を 1 回実行して
+//!   「受理される・非空・他テナント行が混入しない・順序／述語／結合キーが期待どおり」を検査する。
+//!   `LIMIT` 後だけでは越境を見逃すため、他テナント行は各 arm の上位に並ぶ sentinel で投入し、
+//!   結合は一意キーの `ORDER BY` 付きページ分割で全件取得して id 集合まで照合する。
+//! - 段別計測（Issue #1319）: 述語グループは p95 行の後に `stage_round`／`stage_summary`／
+//!   `stage_diff` 行（全ラウンドをプールした median・Q1・Q3）を出し、PlainScan 反実仮想の固定費 F と
+//!   一致行の複製費 c を分離する（`path=plain_scan_ref` は現 HEAD の実経路ではない）。閾値判定には
+//!   使わず、毎ラウンド各段の結果を fixture 規則から導いた期待と照合して、違反は非 0 終了する。
 //!
-//! 情報提供専用で CI（`.github/workflows/*`）へは配線しない（GitHub ホステッド runner では
-//! 起動を拒否する）。共有環境の値は spec 閾値の確定判定に使えない（policy §5・§6）ため、
-//! 閾値行は `BENCH_DEDICATED_ENV=1` の申告が無い限り「未評価」と出力する。
-//! 縮小規模（`BENCH_RELATIONAL_P95_ROWS`）の run は `scale=reduced` と自己ラベルされ、記録には使わない。
-//!
-//! # 安全策
-//!
-//! fixture には必ず他テナントの Private 行を混ぜ、計測前に各 arm を 1 回実行して
-//! 「受理される・非空・他テナント行が混入しない・順序／述語／結合キーが期待どおり」を
-//! 検査する（RLS を外した状態や空振りを測る事態を fail-closed で防ぐ）。
-//! `LIMIT` 後の結果だけでは越境を見逃すため、他テナント行は各 arm の上位に必ず並ぶ
-//! sentinel（述語 arm は計測クエリと同一のベクトル・`lang=l0`、順序 arm は最小／最大 `qty`）として投入し、
-//! 結合は一意キーの `ORDER BY` 付きで `MAX_SEARCH_K` 以内の `LIMIT`／`OFFSET` ページ分割により全件取得し、id 集合まで照合する。加えて他テナント文脈で同じ文が
-//! 他テナント行を返すこと（＝越境が起きれば見える fixture であること）を確認する。
-//!
-//! # 述語経路の段別計測（Issue #1319。SQL-24・SQL-2 ポインタ）
-//!
-//! 述語グループは p95 行の後に、arm ごとの段別内訳（`stage_round`／`stage_summary`／`stage_diff` 行。
-//! 全ラウンドのサンプルをプールした median・Q1・Q3）を出力する。`perf` が使えない環境でも、
-//! プロセス内のタイマーと件数だけで PlainScan 反実仮想の「全件 SCALAR 評価の固定費 F」と
-//! 「一致行の複製費 c」を分離できる。engine 本体は無変更で、段は pub API によるベンチ内の再実装
-//! （`path=current` は現 HEAD の索引 trusted-mask 経路、`path=plain_scan_ref` は #1275 時点の
-//! PlainScan 経路の反実仮想。後者は現 HEAD の述語 arm の実経路ではない）。出力は閾値判定に使わない。
-//! 毎ラウンド、各段の結果を fixture 規則から独立に導いた期待と照合し、違反は非 0 終了する。
-//!
-//! 使い方は `make bench-relational-p95`。時間非依存の判定ロジックは
-//! `harness::relational_p95` にあり `tests/relational_p95_accept.rs` が `make ci` で検証する。
+//! 使い方は `make bench-relational-p95`。判定ロジックは `harness::relational_p95`。
 
 #[allow(dead_code)]
 mod harness;

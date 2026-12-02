@@ -1,75 +1,21 @@
-//! 自作 HNSW（`engine::hnsw::HnswIndex`）と外部フレームワーク usearch（承認済み
-//! optional 依存 `usearch =2.26.1`・`contrast-bench` feature 限定）の
-//! 構築時間（スレッド数ラダー）・Recall@10・探索レイテンシを同一条件で比較する
-//! 手動専用ベンチ（Issue #402 系 ADR `docs/design/ann-index-adoption.md` の
-//! 実測補強。`docs/spec/05-tasks.md` TASK-132 のポインタ）。
+//! 自作 HNSW（`engine::hnsw::HnswIndex`）と usearch（承認済み optional 依存
+//! `usearch =2.26.1`・`contrast-bench` feature 限定）の構築時間（スレッド数ラダー）・
+//! Recall@10・探索レイテンシを同一条件で比較する手動専用ベンチ
+//! （`docs/design/ann-index-adoption.md` の実測補強。`docs/spec/05-tasks.md` TASK-132）。
 //!
-//! # コーパス正規化は 2 エンジン共通
-//!
-//! 本ベンチはベンチ冒頭で [`harness::hnsw_compare::l2_normalize_corpus`] を
-//! 1 回だけ呼び出し、self（`kernel::dot`）・usearch（`MetricKind::IP`）の
-//! 両エンジンへ同じ正規化済みコーパス・クエリを渡す。正規化後は内積の最大化と
-//! コサイン類似度の最大化が一致するため、両エンジンの Recall@10・構築時間は
-//! すべて同一入力に基づく数値として単純比較できる（出力ヘッダの
-//! `corpus=l2_normalized` 参照）。ゼロベクトル（正規化不能な行）が生成された
-//! 場合は fail-closed でベンチを中断する（`std::process::exit(1)`）。
-//!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
-//!
-//! `.github/workflows/*` には本ベンチの実行経路を置かない（`make
-//! bench-hnsw-compare` からの手動実行専用。`hnsw_build_bench.rs`・
-//! `hnsw_parallel_build_bench.rs` と同一方針の defense-in-depth 拒否）。
-//!
-//! `contrast_bench.rs`（TASK-127 CORE-5）と同様に対照エンジン（usearch。C++ FFI
-//! を含む `contrast-bench` feature）へ依存するため、`Cargo.toml` の `[[bench]]
-//! hnsw_compare_bench` は `required-features = ["contrast-bench"]` を持ち、
-//! feature 無効時は本ターゲット自体がスキップされる（他ベンチの failure domain
-//! 分離を壊さない）。
-//!
-//! # 測定条件
-//!
-//! - `rows`（既定 [`harness::hnsw_compare::DEFAULT_ROWS`]・
-//!   `BENCH_HNSW_COMPARE_ROWS` で上書き可）・`dim`（既定
-//!   [`harness::hnsw_compare::DEFAULT_DIM`]・`BENCH_HNSW_COMPARE_DIM` で
-//!   `{64, 128}` のみ上書き可）のコーパスを
-//!   `harness::hnsw_build::generate_corpus` で決定的に生成する。
-//! - クエリは別シードで同じ生成器から作る（既定件数
-//!   [`harness::hnsw_compare::DEFAULT_QUERIES`]・
-//!   `BENCH_HNSW_COMPARE_QUERIES` で上書き可）。
-//! - スレッド数ラダー（既定 `[1, 2, 4, 8, .., available_parallelism]`・
-//!   `BENCH_HNSW_COMPARE_THREADS` で上書き可）ごとに、
-//!   engine 側 [`engine::hnsw::HnswIndex::build_with_threads`] と usearch 側
-//!   （[`harness::hnsw_compare::usearch_adapter::build_usearch_index_parallel`]。
-//!   `Index::new` → `reserve_capacity_and_threads` → 並列 `add` までを 1 回分の
-//!   計測に含める。engine 側が毎回の呼び出しで `Arc::from` によるスナップショット
-//!   コピー等の初期化コストを含めて計測しているのと対称にするため）の構築
-//!   時間中央値を [`harness::protocol::run`]（warmup/計測下限 20/20 は変更しない）
-//!   で計測する。
-//! - パラメータ等価: engine 側 `HnswParams::default()`（m=16,
-//!   ef_construction=100, ef_search=64。Issue #403 の本リポ採用既定値）と
-//!   usearch 側（connectivity=16, expansion_add=100, expansion_search=64,
-//!   metric=IP, quantization=F32, multi=false）の対応は
-//!   `harness::hnsw_compare::usearch_adapter::usearch_index_options` の
-//!   ドキュメンテーションコメント参照。
-//! - Recall@10: ラダー最大スレッド数で構築した各索引について、全クエリで
-//!   Top-10 を取り、同じ正規化済みコーパス・クエリに対する単一の
-//!   brute-force（`engine::kernel::CpuScalarProvider`。内積最大）対照で
-//!   Recall@10 平均を出す（`harness::accept::recall_at_k` は id の集合演算
-//!   のみで判定するため、同点近傍の内部順序入れ替わりは Recall を過小評価
-//!   しない。連続一様分布の合成ベクトルでは Top-k 境界での完全な同点は
-//!   ほぼ発生しないため、本ベンチでは同点の特別扱いをしない）。両エンジン
-//!   とも同じ brute-force 対照・同じ正規化済み入力を使うため Recall@10 の
-//!   数値をそのまま比較できる。engine 側は threads=1（逐次 `build` と同一
-//!   グラフ）でも Recall@10 を出し、並列構築で Recall が落ちていないことを
-//!   あわせて記録する。
-//! - 探索レイテンシ（参考値・合否閾値なし）: 同じクエリ集合を巡回して 1
-//!   クエリあたりの中央値 µs を両者で出す（engine 側は
-//!   `HnswSearchScratch` を再利用、usearch 側は `search(query, 10)`）。
-//!
-//! 本ベンチは spec 由来の pass/fail 閾値を持たない情報提供専用ベンチのため、
-//! 実測値をそのまま標準出力へ出す
-//! （`.claude/rules/spec-confidentiality.md`: 数値基準・実測値はオーナー
-//! 判断〔2026-08-29〕により公開可）。
+//! - 正規化: ベンチ冒頭で [`harness::hnsw_compare::l2_normalize_corpus`] を 1 回だけ呼び、
+//!   self（`kernel::dot`）・usearch（`MetricKind::IP`）へ同じ正規化済み入力を渡す（内積最大化と
+//!   コサイン類似度最大化が一致し、数値を単純比較できる）。ゼロベクトルは fail-closed で中断する。
+//! - 実行経路: `make bench-hnsw-compare` からの手動専用で、`GITHUB_ACTIONS` 下は拒否する。
+//!   `[[bench]]` は `required-features = ["contrast-bench"]`（C++ FFI を含む対照エンジン依存を
+//!   他ベンチの failure domain から分離する）。
+//!   usearch 側は `Index::new` → `reserve_capacity_and_threads` → 並列 `add` までを含める
+//!   （engine 側が毎回の初期化コストを含むのと対称にするため）。パラメータの対応は
+//!   `usearch_adapter::usearch_index_options` を参照する。
+//! - Recall@10: ラダー最大スレッド数の索引と、同じ入力に対する単一の brute-force
+//!   （`CpuScalarProvider`）対照で平均を出す。engine は threads=1 でも出し、並列構築で落ちていないことも記録する。
+//! - 探索レイテンシ（参考値・合否閾値なし）: 同じクエリ集合を巡回した 1 クエリあたりの中央値 µs。
+//!   spec 由来の閾値を持たないため実測値をそのまま出力する（`.claude/rules/spec-confidentiality.md`）。
 
 #[allow(dead_code)]
 mod harness;
@@ -97,12 +43,10 @@ fn running_under_github_actions() -> bool {
 
 /// engine 側 1 スレッド数点の構築時間中央値を計測する。
 ///
-/// `protocol::run` は戻り値（構築済み索引）を計測区間の内側で drop する契約
-/// （`protocol.rs::run` モジュールコメント）のため、索引解放コストが
-/// `build_median` へ混入する（codex-review P2 指摘・PR #445）。索引の drop を
-/// 計測区間の外側へ追い出す [`run_bounded_retain`]（`retain_capacity=1`。
-/// 直前 1 件だけを保持し、次の反復で新しい索引と入れ替える際に古い索引を
-/// 計測区間の外側で drop する）を使う。
+/// `protocol::run` は戻り値（構築済み索引）を計測区間の内側で drop する契約のため、
+/// そのままでは索引解放コストが `build_median` へ混入する。索引の drop を計測区間の外側へ
+/// 追い出す [`run_bounded_retain`]（`retain_capacity=1`。直前 1 件だけを保持し、次の反復で
+/// 入れ替える際に古い索引を計測区間の外側で drop する）を使う。
 fn measure_self_build(
     corpus: &[f32],
     dim: usize,
@@ -408,8 +352,8 @@ fn main() {
     // 探索レイテンシ（参考値）: 同じクエリ集合を巡回し、1 クエリあたりの
     // 所要時間中央値を両者で出す。合否閾値は持たない情報提供専用の計測。
     // warmup・本計測とも回数をクエリ数の整数倍（protocol 下限 20 以上）に
-    // 合わせ、全クエリが均等に評価されるようにする（codex-review 指摘・PR #445。
-    // 固定 20 回では既定 queries=200 のうち 20 件しか計測されない）。
+    // 合わせ、全クエリが均等に評価されるようにする（固定 20 回では既定
+    // queries=200 のうち 20 件しか計測されない）。
     let latency_index = self_index_max.as_ref().unwrap_or(&self_index_seq);
     let latency_iterations = latency_iterations_for(queries.len());
     let latency_config =

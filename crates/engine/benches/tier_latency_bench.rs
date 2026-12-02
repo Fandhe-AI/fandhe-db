@@ -1,54 +1,23 @@
-//! ティア別レイテンシ受け入れ基準の実測ベンチ（TASK-116。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-116・対象ビヘイビア: `docs/spec/04-behavior/
-//! query-planning.md` PLAN-4, PLAN-6, PLAN-7。判定内容・測定段階・数値基準は
-//! spec 側が SSOT であり本ファイルには転記しない
-//! （`.claude/rules/spec-confidentiality.md`）。
+//! ティア別レイテンシ受け入れ基準の実測ベンチ（TASK-116。`docs/spec/05-tasks.md`・
+//! `docs/spec/04-behavior/query-planning.md` PLAN-4, PLAN-6, PLAN-7）。判定内容・測定段階・
+//! 数値基準は spec が SSOT のため転記しない（`.claude/rules/spec-confidentiality.md`）。
 //!
-//! 前提 TASK-115（PLAN-8）の `EngineCore::with_tiered_query_planner`／
-//! `crate::tiering` および `USING PLAN('<query>')` 経由の `EngineCore::execute_sql`
-//! 一意ディスパッチ（`sql::using_plan` モジュールドキュメント参照）を用いて計測する。
+//! `USING PLAN('<query>')` 経由の `EngineCore::execute_sql` で計測する。wire 経由の検証は
+//! TASK-117（PLAN-9）の管轄でスコープ外。
 //!
-//! wire 経由・3 クライアントでの `USING PLAN` レイテンシ検証は TASK-117（PLAN-9）の
-//! 管轄でありスコープ外（本ベンチは engine クレート内で完結する）。
+//! - ティア routing: [`harness::tier::DIALOGUE_QUESTION`]／[`harness::tier::PRECISION_QUESTION`]
+//!   の実測分類が意図したティアと一致することを確認し、不一致は閾値を満たしても fail とする
+//!   （誤ったティアのモデルで判定する false green/red を防ぐ）。
+//! - opt-in: 常駐 Ollama が前提のため [`harness::tier::opt_in_requested`]（`BENCH_TIER`）を
+//!   要求した run でのみ実測する。未 opt-in は「測定不能」を明示ログして判定対象外とする
+//!   （silent skip 禁止）。opt-in 済みで接続・閾値 env が未設定・不正なら fail-closed。
+//! - 基準・接続先は env から注入しハードコードしない。閾値そのものは出力しない。
+//! - 不正応答: `PlanError::InvalidResponse` は有効サンプルから除外して追加試行で埋める。
+//!   `Timeout`・`Unavailable` 等は除外せず打ち切る（除外すると p95 判定が fail-open になる）。
+//!   除外数の段ごと上限（`BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS`）超過は非 0 終了。
 //!
-//! # ティア routing の実証
-//!
-//! [`harness::tier::DIALOGUE_QUESTION`]／[`harness::tier::PRECISION_QUESTION`] の
-//! 実測分類が意図したティアと一致することを本ベンチ内で確認し、不一致は
-//! （閾値を満たしていても）fail とする。誤ったティアのモデルで基準判定する
-//! false green/red を防ぐため。
-//!
-//! # 常駐 Ollama 前提・opt-in
-//!
-//! 常駐 Ollama への実接続が前提のため、[`harness::tier::opt_in_requested`]
-//! （`BENCH_TIER` env）が明示的に要求された run でのみ実測する。未 opt-in の既定
-//! run は「測定不能」を明示ログ出力して判定対象外とする（silent skip 禁止）。
-//! opt-in 済みで接続・閾値 env が未設定・不正な場合は fail-closed で非ゼロ終了する。
-//!
-//! 数値基準（p95 上限）・接続先はいずれも env 経由で注入し、本ファイルには
-//! ハードコードしない。標準出力には実測値と pass/fail のみを記録し、注入された
-//! 閾値そのものは出力しない（`sql_c1_bench.rs` と同一方針）。
-//!
-//! `make bench-tier`（Makefile）から実行する。GitHub ホステッド runner には常駐
-//! Ollama が無く、self-hosted runner の使用は組織承認済み例外の範囲外（AGENTS.md
-//! 「CI・ワークフローの改変（P1）」）のため、`.github/workflows/bench.yml` に本
-//! ベンチの実行経路は置かない（opt-in の有無を問わず実測を成功させられないため。
-//! README「ティア別レイテンシ受け入れ基準の実測手順」参照）。実測は常駐 Ollama を
-//! 持つ環境で運用者が本コマンドを直接実行する。判定ロジック自体（時間非依存）は
-//! `harness::tier` にあり `tests/tier_latency_accept.rs` で `make ci` 側から回帰
-//! 検証する。
-//!
-//! # LLM 不正応答時の扱い（TASK-116・Issue #316）
-//!
-//! 各段の試行は `harness::protocol::run_fallible` 経由で実行し、`PlanError::
-//! InvalidResponse`（`harness::tier::classify_core_error`／`classify_sql_error`
-//! が `Excluded` に分類）は有効サンプルから除外し追加試行で埋め合わせる。
-//! `Timeout`・`Unavailable` 等は除外せず即座に致命エラーとして打ち切る
-//! （除外すると p95 判定が fail-open になるため）。除外数の段ごと上限は
-//! 既定値（`harness::tier::DEFAULT_MAX_INVALID_RESPONSE_TRIALS`）または任意
-//! env `BENCH_TIER_MAX_INVALID_RESPONSE_TRIALS` で決まり、超過は非ゼロ終了する
-//! （詳細: `harness::tier` モジュールドキュメント・`docs/design/
-//! tier-latency-acceptance.md`「不正応答試行の扱い」節）。
+//! `make bench-tier` から運用者が直接実行する（`bench.yml` へ実行経路は置かない）。
+//! 判定ロジックは `harness::tier`（`tests/tier_latency_accept.rs` で回帰検証）。
 
 #[allow(dead_code)]
 mod harness;
@@ -106,7 +75,7 @@ fn env_raw(var: &str) -> Option<String> {
 
 /// `--help`／`-h` 指定時に表示する env 一覧（変数名と用途 1 行のみ。数値・閾値・
 /// 実測値は一切含めない）。README「ティア別レイテンシ受け入れ基準の実測手順」から
-/// 案内される想定の実処理（案内と実挙動を一致させる。codex-review PR #269 指摘）。
+/// 案内される想定の実処理で、案内と実挙動を一致させる。
 /// `harness = false`（`Cargo.toml`）のため `std::env::args()` を自前で解析する
 /// 必要がある。
 fn print_help() {

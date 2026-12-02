@@ -1,58 +1,23 @@
 //! 境界同点グループ再取得ループ（Issue #320・`hybrid.rs::hybrid_search_boosted`）の
-//! 単発クエリレイテンシへの寄与を計測するベンチ（Issue #324。ポインタ:
-//! `docs/spec/04-behavior/core-engine.md` CORE-7・`docs/spec/04-behavior/
-//! query-planning.md` PLAN-4, PLAN-6, PLAN-7。判定内容・数値基準は spec 側が SSOT
-//! であり本ファイルには転記しない。`.claude/rules/spec-confidentiality.md`）。
+//! 単発クエリレイテンシへの寄与を計測するベンチ（Issue #324。`docs/spec/04-behavior/
+//! core-engine.md` CORE-7・`query-planning.md` PLAN-4, PLAN-6, PLAN-7）。判定内容・数値基準は
+//! spec が SSOT のため転記しない（`.claude/rules/spec-confidentiality.md`）。
 //!
-//! # 背景
-//!
-//! PR #320 は `hybrid_search_boosted` に、`pool_depth` 境界の同点グループが未確定
-//! （`TieBoundary::Undetermined`）の場合に `fetch_k` を倍増して密 provider を
-//! 再呼び出しするループを導入した（上限 `MAX_FETCH_K`・可視集合サイズで有界化）。
-//! 既存の受け入れ基準ベンチのうち、CORE-7 ゲート（`batch_bench.rs::run_core7_gate`）は
-//! `BatchEngine::batch_search`（f16 常駐・CPU-SIMD）経由で測定しており
-//! `hybrid_search` を一切通らない（`docs/design/core7-dynamic-window-gate.md`）ため、
-//! PR #320 の変更が CORE-7 の実測値に影響することは構造的にありえない。ティア別
-//! レイテンシベンチ（`tier_latency_bench.rs`。PLAN-4/6/7）は `USING PLAN(...)` 経由で
-//! `hybrid_search` を通るが常駐 Ollama 前提のため、この寄与だけを Ollama なしに
-//! 分離して計測する入口が存在しなかった。本ベンチはその隙間を埋める
-//! （`docs/design/hybrid-refetch-latency.md` 参照）。
-//!
-//! # 計測方式（in-build 比較・近似）
-//!
-//! 2 コミット間 worktree A/B ではなく、単一ビルド内で「再取得がほぼ発生しない
-//! 通常コーパス（連続値ベクトル）」と「同点グループを誘発し再取得を複数回発生
-//! させるプロトタイプクラスタコーパス」を比較する（`harness::hybrid_latency`
-//! モジュールドキュメント参照）。**近似比較である**点に注意: 2 段は密ベクトルの
-//! 分布そのもの（連続値 vs. プロトタイプクラスタ）が異なり、厳密には「再取得
-//! ループの有無だけ」が変数ではない（疎チャネルの内容は `rng` 系列を分離して
-//! 両段で共有するため揃えている。`harness::hybrid_latency::generate_corpus`
-//! ドキュメント参照）。また今回の同点誘発コーパスは `reached_visible_set=0/20`
-//! （`docs/design/hybrid-refetch-latency.md`「実測結果」節）であり、再取得
-//! ループが可視集合サイズまで到達する最悪ケース（`tests/hybrid_recall.rs::
-//! hybrid_recall_large_scale_dense_refetch_is_bounded_by_visible_set_size` が
-//! 追跡する大規模 Recall フィクスチャで実際に起きる挙動）は本ベンチでは
-//! 再現・測定できていない。stage 名 `*_tie_refetch` は「同点誘発による複数回
-//! 再取得」を表し、可視集合到達を含意しない（可視集合到達を含意していた旧名
-//! `*_max_refetch` から改称。PR #325 レビュー対応）。2 段の差分は再取得ループの
-//! 寄与の**近似値**として扱う。加えて小規模・大規模の 2 スケールで測る
-//! （`tests/hybrid_recall.rs` の段構成に合わせる）。
-//!
-//! 測定対象は `hybrid::hybrid_search`（`RrfConfig::default()`）の単発呼び出しのみで、
-//! SQL パース・テーブル走査を含めない（`sql/exec.rs` の C4 経路から再取得ループの
-//! 寄与だけを分離する）。
-//!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
-//!
-//! `.github/workflows/*` には本ベンチの実行経路を置かない（`make bench-hybrid`
-//! からの手動実行専用）。誤って CI 経由で実行された場合の defense-in-depth として
-//! `GITHUB_ACTIONS` 環境変数が設定されていれば起動直後に fail-closed で拒否する
-//! （`harness::hybrid_latency::refuse_under_github_actions`）。
-//!
-//! `make bench-hybrid`（Makefile）から実行する。判定ロジック自体（時間非依存）は
-//! `harness::hybrid_latency` にあり `tests/hybrid_latency_accept.rs` で `make ci`
-//! 側から回帰検証する。本ベンチ自体は spec 由来の pass/fail 閾値を持たない
-//! 情報提供専用（計画「出力規約」節）で、実測値は常に出力する。
+//! - 位置づけ: CORE-7 ゲート（`batch_bench.rs::run_core7_gate`）は `hybrid_search` を通らず、
+//!   ティア別レイテンシベンチ（`tier_latency_bench.rs`）は常駐 Ollama 前提のため、再取得ループの
+//!   寄与だけを Ollama なしに分離して計測する入口を本ベンチが担う
+//!   （`docs/design/hybrid-refetch-latency.md`）。測定対象は `hybrid::hybrid_search`
+//!   （`RrfConfig::default()`）の単発呼び出しのみで、SQL パース・テーブル走査を含めない。
+//! - 計測方式（in-build 近似比較）: 単一ビルド内で「再取得がほぼ起きない通常コーパス」と
+//!   「同点グループを誘発して再取得を複数回起こすプロトタイプクラスタコーパス」を比較する
+//!   （`harness::hybrid_latency` 参照）。2 段は密ベクトルの分布が異なり変数が再取得ループの
+//!   有無だけではないため、差分は寄与の**近似値**として扱う（疎チャネルは `rng` 系列を分離して揃える）。
+//!   現在の同点誘発コーパスは `reached_visible_set=0/20` で、再取得が可視集合サイズまで到達する
+//!   最悪ケース（`tests/hybrid_recall.rs::hybrid_recall_large_scale_dense_refetch_is_bounded_by_visible_set_size`）は
+//!   再現できない。stage 名 `*_tie_refetch` は可視集合到達を含意しない。小規模・大規模の 2 スケールで測る。
+//! - 実行経路: `make bench-hybrid` の手動専用で、`GITHUB_ACTIONS` 下は fail-closed で拒否する
+//!   （`harness::hybrid_latency::refuse_under_github_actions`）。
+//! - 出力: 閾値を持たない情報提供専用で、実測値は常に出力する（判定ロジックは `harness::hybrid_latency`）。
 
 #[allow(dead_code)]
 mod harness;
@@ -88,25 +53,17 @@ use engine::storage::{Storage, Visibility};
 mod temp_db;
 
 /// 小規模段（既定モード＝env 未設定の in-build 比較。[`run_in_build_mode`]）。
-/// `tests/hybrid_recall.rs` の小規模フィクスチャ（400 件）は
-/// `RrfConfig::default().pool_depth() * 2`（初回 `fetch_k` = 400）と偶然一致し、
-/// 通常コーパスでも初回呼び出しで可視集合全体を取り切ってしまい再取得ループの
-/// 有無を比較できない。本ベンチは初回 `fetch_k` を上回る規模にして
-/// 「再取得の余地がある」条件を保つ。既定モードは `sql::hnsw_hybrid` を経由
-/// しない純粋な in-build 比較のため `sql::hnsw_cache::MIN_INDEXED_ROWS` の
-/// 制約を受けず、本追加（Issue #506・PR #622）の前後で値を変更していない
-/// （README「既定モードの出力は本追加の前後で不変」節。codex-review P2 指摘・
-/// PR #622）。
+/// `tests/hybrid_recall.rs` の小規模フィクスチャ（400 件）は `RrfConfig::default().pool_depth() * 2`
+/// （初回 `fetch_k` = 400）と一致し、通常コーパスでも初回呼び出しで可視集合全体を取り切って
+/// 再取得ループの有無を比較できない。初回 `fetch_k` を上回る規模にして「再取得の余地がある」
+/// 条件を保つ。既定モードは `sql::hnsw_hybrid` を経由しないため
+/// `sql::hnsw_cache::MIN_INDEXED_ROWS` の制約を受けない。
 const SMALL_NUM_DOCS: usize = 1_000;
 /// 小規模段（SQL 表層〔hnsw opt-in〕計測モード専用。[`run_sql_surface_mode`]）。
-/// `sql::hnsw_cache::MIN_INDEXED_ROWS`（1,024。ここでは複製せず参照するのみ）を
-/// 上回る件数にする必要がある——この閾値未満のコーパスでは構造的に索引を構築せず
-/// 全件 brute-force へ縮退するため、`check_ann_non_vacuous` の `builds >= 1`
-/// 検証が常に失敗し、既定実行（`BENCH_HYBRID_LATENCY_ENGINE=hnsw`・
-/// `BENCH_HYBRID_LATENCY_SCALE=all`）が small ステージで fail-closed 終了して
-/// しまう（Cursor Bugbot 指摘・PR #622）。既定モード（[`SMALL_NUM_DOCS`]）とは
-/// 独立した定数にすることで、この SQL 表層専用の要件が既定モードの文書数へ
-/// 波及しないようにする（codex-review P2 指摘・PR #622）。
+/// `sql::hnsw_cache::MIN_INDEXED_ROWS`（1,024。複製せず参照するのみ）を上回る件数にする。
+/// 閾値未満のコーパスは索引を構築せず brute-force へ縮退し、`check_ann_non_vacuous` の
+/// `builds >= 1` 検証が常に失敗して small ステージが fail-closed 終了するため。
+/// 要件を既定モード（[`SMALL_NUM_DOCS`]）の文書数へ波及させないよう、独立した定数にする。
 const SMALL_NUM_DOCS_SQL_SURFACE: usize = 1_200;
 /// 大規模段（`tests/hybrid_recall.rs` の大規模フィクスチャと同一件数。可視集合到達の
 /// 判定条件をそのまま流用できるようにする）。
@@ -126,13 +83,11 @@ fn fail_closed(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// 1 段（コーパス規模 × 量子化有無）の計測。`corpus` に対する `queries` 件の
-/// クエリを round-robin しつつ `harness::protocol::run` で p95/median を測る
-/// （計測区間は `hybrid_search` 呼び出しのみで `RefetchTrackingProvider` の
-/// 統計読み取りは行わない）。再取得統計（`RefetchStats`）は計測とは独立した
-/// 時間非依存の 1 パスで `queries` を 1 回ずつ処理して集計する（PR #325
-/// レビュー対応: 計測区間内での統計蓄積は warmup 分の混入・`Vec` 再確保による
-/// p95 汚染を招くため分離した）。
+/// 1 段（コーパス規模 × 量子化有無）の計測。`corpus` に対する `queries` 件のクエリを
+/// round-robin しつつ `harness::protocol::run` で p95/median を測る（計測区間は
+/// `hybrid_search` 呼び出しのみで、`RefetchTrackingProvider` の統計読み取りは行わない）。
+/// 再取得統計（`RefetchStats`）は計測とは独立した時間非依存の 1 パスで `queries` を
+/// 1 回ずつ処理して集計する（計測区間内の蓄積は warmup 混入・`Vec` 再確保で p95 を汚染する）。
 fn measure_stage(stage_name: &str, corpus: &Corpus, queries: &[Query], cfg: &RrfConfig) {
     let sparse_index = corpus
         .build_sparse_index()
@@ -140,26 +95,16 @@ fn measure_stage(stage_name: &str, corpus: &Corpus, queries: &[Query], cfg: &Rrf
     let provider = RefetchTrackingProvider::new(ParallelSearchProvider);
     let visible_set_size = corpus.ids.len();
 
-    // 計測回数（`measured_iterations`）は `NUM_QUERIES` の倍数にする。round-robin
-    // で `queries[query_idx % queries.len()]` を選ぶため、倍数でないとクエリ 0..r-1
-    // （`r = measured_iterations % NUM_QUERIES`）だけ 1 回多く計測され、p95/median が
-    // 特定クエリへ偏って重み付けされる（codex-review P1 指摘・PR #325）。
+    // 計測回数（`measured_iterations`）は `NUM_QUERIES` の倍数にする。round-robin で選ぶため、
+    // 倍数でないと一部のクエリだけ 1 回多く計測され、p95/median が特定クエリへ偏る。
     let config = MeasurementConfig::new(20, 2 * NUM_QUERIES as u32, SEED)
         .unwrap_or_else(|e| fail_closed(format!("measurement config: {e}")));
 
-    // 計測フェーズ（`run` の内側）は p95/median を得るためだけの区間で、
-    // `queries` を round-robin しつつ warmup 回・計測回（合計 `run` が
-    // `workload` を呼ぶ回数）繰り返す。ここで再取得統計（`RefetchStats`）を
-    // `push` すると、(1) warmup 分と計測分の呼び出しが同じ `Vec` に混在して
-    // クエリ数の集計が呼び出し回数まで水増しされ（Cursor Bugbot 指摘・PR #325）、
-    // (2) 事前確保した容量を超えたときの `Vec` 再確保（ヒープ確保）が計測区間の
-    // 内側で発生し p95 を汚染する（codex-review P1 指摘・PR #325）という 2 つの
-    // 計測汚染が起きる。再取得統計はクエリと同一コーパスに対して決定的
-    // （`hybrid_search` は純粋な検索呼び出しで、同じ `(query, corpus)` なら
-    // provider 呼び出し回数・`max_k_seen` は常に同じ）ため、`run` による計測とは
-    // 完全に切り離した別パスで 1 クエリにつき 1 回だけ集計すれば情報は失われない。
-    // 計測区間（`run` に渡す `workload`）は `provider` を経由した `hybrid_search`
-    // 呼び出しのみを行い、統計の読み取り・蓄積を一切行わない。
+    // 計測区間（`run` の内側）では再取得統計（`RefetchStats`）を `push` しない。warmup 分の混入で
+    // クエリ数の集計が呼び出し回数まで水増しされ、`Vec` の再確保が計測区間内で起きて p95 を
+    // 汚染するため。統計は同じ `(query, corpus)` なら決定的なので、計測とは別パスで
+    // 1 クエリにつき 1 回だけ集計すれば情報は失われない。`workload` は `provider` 経由の
+    // `hybrid_search` 呼び出しのみを行う。
     let mut query_idx = 0usize;
 
     let measurement = run(&config, || {

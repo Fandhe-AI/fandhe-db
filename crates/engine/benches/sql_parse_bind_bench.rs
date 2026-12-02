@@ -1,54 +1,23 @@
-//! SQL パース・束縛コストの実測ベンチ（Issue #360「SQL パース・束縛結果の
-//! セッション内キャッシュ検討（実測裏付け前提）」）。
+//! SQL パース・束縛コストの実測ベンチ（Issue #360: SQL パース・束縛結果の
+//! セッション内キャッシュ導入の要否を判断するための実測）。
 //!
-//! # 目的
+//! 「字句解析＋許可リスト構文解析＋束縛」のコストが「フル実行」に対してどの程度の
+//! 比率かを測る。実経路の `read_txn_with_schema` は `pub(crate)` で呼べないため、
+//! 公開 API `Storage::get_table_schema` で近似する（スキーマのデコードコストは同一）。
 //!
-//! セッション単位の SQL 文字列 → 束縛結果キャッシュ（PostgreSQL の plan cache /
-//! SQLite の prepared statement 相当）を導入する価値があるかを判断するため、
-//! 「字句解析＋許可リスト構文解析＋束縛」のコストが「フル実行（走査＋実行）」に
-//! 対してどの程度の比率かを実測する。Issue 本文は「パース費用は ms オーダーの
-//! p50 に対して小さいと推定されるため、先に実測し、効果が薄ければ見送り判断を
-//! 記録して close してよい」としており、本ベンチはその実測入口。
-//!
-//! `EngineCore::execute_sql_in_session` の非 `USING PLAN` Select 経路
-//! （`crates/engine/src/core.rs::execute_validated_in_session`）は
-//! `read_txn_with_schema` → `sql::parser::bind_in_session` の順で束縛する。
-//! `read_txn_with_schema` は `pub(crate)` のためベンチ（`engine` を外部クレートとして
-//! 参照する独立コンパイル単位）からは直接呼べず、代わりに公開 API
-//! `Storage::get_table_schema`（内部で同じ `get_table_schema_in_txn` を独自の
-//! `read_txn` 上で呼ぶ）で近似する。両者は同一スナップショット保証の有無こそ
-//! 異なるが、スキーマ取得コストそのもの（redb からの `TableSchema` デコード）は
-//! 同一処理であり、本ベンチが測りたい「キャッシュヒット時に省略できる総コスト」の
-//! 近似として妥当とみなす。
-//!
-//! ベクトルリテラルのパース（`parse_vector_literal`。C1 系クエリでは 768 次元 ≒
-//! 数 KiB の文字列）は `validate_sql` ではなく束縛段（`bind_ranking`）で行われるため、
-//! 系列 (a) と (b) の差分がベクトルリテラルパースの寄与を表す。
-//!
-//! # 計測 3 系列
-//!
+//! 計測 3 系列:
 //! - (a) `validate_sql`: 字句解析＋許可リスト構文解析＋ FROM テーブル存在確認
-//! - (b) (a) ＋ スキーマ取得 ＋ `bind_in_session`（＝キャッシュで省略可能になる総コスト）
-//! - (c) `EngineCore::execute_sql`（SQL 表層フル実行。走査・実行を含む）
+//! - (b) (a) ＋ スキーマ取得 ＋ `bind_in_session`（＝キャッシュで省略できる総コスト）
+//! - (c) `EngineCore::execute_sql`（SQL 表層フル実行）
 //!
-//! `EngineCore` は `Storage` を外へ出さない一方向設計（`sql_c1_bench.rs` 冒頭
-//! コメント参照）のため、(a)/(b) は `Storage` を直接操作できる区間で `run` により
-//! 単独計測してから `EngineCore::from_storage` へ move し、(c) も同一
-//! `MeasurementConfig` の単独計測として揃える（(b)/(c) 間の interleaved A/B は
-//! `EngineCore` が `storage` を再度露出しない限り組めないため、本ベンチでは
-//! 単独計測 3 本の中央値比較とする）。
+//! ベクトルリテラルのパースは束縛段で行われるため、(a) と (b) の差分がその寄与を表す。
+//! `EngineCore` は `Storage` を外へ出さないため、(a)/(b) は `Storage` を直接操作できる
+//! 区間で単独計測してから move し、(c) も単独計測に揃える（3 本の中央値比較）。
 //!
-//! # 出力規約
-//!
-//! 本ベンチは spec 由来の pass/fail 閾値を持たない情報提供専用（`hybrid_latency_bench.rs`
-//! と同一方針）。実測値（中央値・比率）は Issue #360 の受け入れ条件そのもの
-//! （実測の記録）であるため、常に出力する（verbose ガードなし。オーナー判断
-//! 2026-08-29・`.claude/rules/spec-confidentiality.md`「許可される参照」）。
-//!
-//! `make bench-parse-bind`（Makefile）から実行する。判定ロジック自体
-//! （時間非依存）は `harness::parse_bind` にあり `tests/parse_bind_bench_accept.rs`
-//! で `make ci` 側から回帰検証する。CI ワークフロー（`.github/workflows/*`）へは
-//! 配線しない（`bench-hybrid`・`bench-c1` と同一方針。手動実行専用）。
+//! 出力: spec 由来の閾値を持たない情報提供専用で、受け入れ条件が実測の記録そのものの
+//! ため中央値・比率は常に出力する（`.claude/rules/spec-confidentiality.md`「許可される参照」）。
+//! `make bench-parse-bind` から手動実行する（CI 非配線）。判定ロジックは
+//! `harness::parse_bind`（`tests/parse_bind_bench_accept.rs` で回帰検証）。
 
 #[allow(dead_code)]
 mod harness;

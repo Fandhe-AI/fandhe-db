@@ -1,57 +1,22 @@
-//! HNSW 構築の並列化（Issue #406・親 #402・前提 #404/#405）の受け入れ条件 (b):
+//! HNSW 構築の並列化（Issue #406・親 #402）の受け入れ条件 (b):
 //! 「100k 点で構築時間がスレッド数に応じて短縮すること」を記録するベンチ。
+//! `make bench-hnsw-parallel-build` からの手動専用で、`GITHUB_ACTIONS` 下は拒否する。
 //!
-//! # Issue #406 追記: 8→12 スレッド頭打ち要因の切り分け計測
-//!
-//! 単純な `median(1) / median(threads)` の speedup だけでは、頭打ちが
-//! （a）並列化されない逐次段（レベル割当・逐次プレフィックス・凍結・
-//! `repair_reachability`）の割合が相対的に増える構造的な要因なのか、
-//! （b）並列フェーズ自体がハードウェア天井（メモリ帯域・キャッシュ競合等）に
-//! 当たっているのかを切り分けられない。本ベンチは
-//! `engine::hnsw::HnswIndex::build_with_threads_observed` で段別の壁時間・
-//! ワーカー統計（`HnswBuildProfile`／`HnswWorkerStats`）を実測し、
-//! 共有可変状態を持たない embarrassingly parallel な対照負荷（`dot` 計算の
-//! 単純な行分割スキャン）の speedup と並べて出力することで、この 2 つの
-//! 仮説を区別できるようにする。
-//!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
-//!
-//! `.github/workflows/*` には本ベンチの実行経路を置かない（`make
-//! bench-hnsw-parallel-build` からの手動実行専用。`hnsw_build_bench.rs` と同一
-//! 方針の defense-in-depth 拒否）。
-//!
-//! # 測定対象・出力
-//!
-//! `rows`（既定 100,000・`BENCH_HNSW_PARALLEL_ROWS` で上書き可）・dim=64・
-//! 既定パラメータで、スレッド数ラダー `[1, 2, 4, 8, ..]`（既定は利用可能な
-//! 論理コア数まで・`BENCH_HNSW_PARALLEL_THREADS` でカンマ区切り上書き可）
-//! ごとに構築の段別中央値・ワーカー統計・対照負荷 speedup を出す。合否閾値は
-//! 持たない情報提供専用ベンチ（spec 由来の基準ではない）。
-//!
-//! # Issue #495 追記: CSR 化（Issue #494）の前後比較実測
-//!
-//! `HnswBuildProfile.flatten`（凍結時の CSR 平坦化段。逐次縮退経路では
-//! `Duration::ZERO`）を段別出力・`serial_share` の逐次段合算へ追加し、各
-//! threads 点で 1 回だけ構築した索引を保持したまま常駐メモリ（RSS 前後差・
-//! `HnswIndex::approx_heap_bytes`・VmHWM）を計測する行を追加した。CSR 化前
-//! （commit `929c027`）とのビルド互換のため、メモリ計測は `flatten` に
-//! 依存しない `HnswIndex::build_with_threads`（`build_with_threads_observed`
-//! ではない）を使う——両コミットに存在する公開 API のみで構成し、CSR 化前
-//! バイナリでもこの計測部分だけは変更なしに動く（`docs/design/hnsw-index.md`
-//! §14.13 の before/after 実測手順参照）。
-//!
-//! ## レビュー対応追記: メモリ計測の子プロセス隔離
-//!
-//! 各 threads 点のメモリ計測を同一プロセス内で逐次実行すると、直前の点で
-//! 構築・解放した `HnswIndex`（数百 MB 規模）のヒープページがアロケータに
-//! 残留し、後続点の `vm_rss_delta_kb`／`vm_hwm_kb` が単発計測にならず
-//! 過小評価になり得る（codex-review P2 指摘・Cursor Bugbot 指摘・PR #590）。
-//! これを避けるため、各点のメモリ計測は `measure_memory_isolated` が
-//! 自身の実行ファイルを `MEMORY_CHILD_ENV` 付きで再実行する新規子プロセスへ
-//! 隔離する（`run_memory_child_if_requested`）。時間計測（スレッド数
-//! ラダーの構築時間・段別プロファイル）は引き続き同一プロセス内で行う
-//! （プロセス起動コストが時間計測のノイズになるのを避けるため。汚染の
-//! 影響は RSS/VmHWM 系の統計に限られる）。
+//! - 切り分け計測: `median(1) / median(threads)` の speedup だけでは、頭打ちが（a）並列化されない
+//!   逐次段（レベル割当・逐次プレフィックス・凍結・`repair_reachability`）の割合増か、（b）並列
+//!   フェーズ自体のハードウェア天井（メモリ帯域・キャッシュ競合等）かを区別できない。
+//!   `HnswIndex::build_with_threads_observed` の段別壁時間・ワーカー統計（`HnswBuildProfile`／
+//!   `HnswWorkerStats`）を、共有可変状態を持たない対照負荷（`dot` の行分割スキャン）の speedup と
+//!   並べて出力し、この 2 仮説を区別する。
+//! - 測定対象: `rows`（既定 100,000・`BENCH_HNSW_PARALLEL_ROWS`）・dim=64・既定パラメータで、
+//!   スレッド数ラダー（`BENCH_HNSW_PARALLEL_THREADS`）ごとに出す。合否閾値を持たない情報提供専用。
+//! - CSR 化比較: 段別出力と `serial_share` に `HnswBuildProfile.flatten` を含め、各 threads 点で
+//!   1 回構築した索引を保持して常駐メモリ（RSS 前後差・`approx_heap_bytes`・VmHWM）を測る。
+//!   CSR 化前後のビルド互換のため `flatten` に依存しない `build_with_threads` を使う
+//!   （手順は `docs/design/hnsw-index.md` §14.13）。
+//! - メモリ計測の隔離: 同一プロセスで逐次計測すると直前点の解放ページが残り後続点の
+//!   `vm_rss_delta_kb`／`vm_hwm_kb` を過小評価しうるため、`measure_memory_isolated` が
+//!   `MEMORY_CHILD_ENV` 付きの子プロセスへ隔離する。時間計測は同一プロセスで行う。
 
 #[allow(dead_code)]
 mod harness;
@@ -131,9 +96,8 @@ fn resolve_thread_ladder() -> Vec<usize> {
 }
 
 /// `threads` での構築を `protocol::run` の下限（warmup・計測いずれも 20 回）で
-/// 計測し、`run` 自身の外部計測（`wall_median`。索引の drop を含む壁時間。
-/// codex-review P2 指摘・PR #445 対応で `serial_share`・`total_speedup` の
-/// 分母には使わない——下記コメント参照）と、各試行内で
+/// 計測し、`run` 自身の外部計測（`wall_median`。索引の drop を含む壁時間で、
+/// `serial_share`・`total_speedup` の分母には使わない）と、各試行内で
 /// `build_with_threads_observed` が返した [`HnswBuildProfile`] 一式
 /// （`Mutex<Vec<_>>` へ push して閉包の外へ回収する）を返す。
 fn measure_threads_profiled(
@@ -156,19 +120,13 @@ fn measure_threads_profiled(
     })
     .map_err(|e| format!("threads={threads}: {e}"))?;
     let collected = profiles.into_inner().unwrap_or_default();
-    // `run` は warmup→計測の順にクロージャを呼ぶため（`protocol.rs::run` の
-    // モジュールコメント・実装参照）、`collected` は先頭 `warmup_iterations`
-    // 件が warmup 標本・末尾 `measured_iterations` 件が計測標本という並びに
-    // なる。段別中央値・ワーカー統計は計測フェーズの標本のみから算出する
-    // （codex-review P1 指摘・PR #445）。
+    // `run` は warmup→計測の順にクロージャを呼ぶため、`collected` は先頭 `warmup_iterations`
+    // 件が warmup 標本・末尾 `measured_iterations` 件が計測標本という並びになる。
+    // 段別中央値・ワーカー統計は計測標本のみから算出する。
     let measured = measured_tail(&collected, config.measured_iterations() as usize).to_vec();
-    // `measurement.summary.median`（`wall_median`）は `run` のクロージャ内で
-    // 生成された `HnswIndex` の drop（索引破棄）まで含む壁時間であり、
-    // `HnswBuildProfile.total`（構築のみの壁時間）より長くなり得る。
-    // `serial_share`・`total_speedup` の分母に使うと構築中の逐次割合を
-    // 過小評価する（codex-review P2 指摘・PR #445）ため、呼び出し元へは
-    // 参考値として返すのみに留め、実際の分母には `measured` から算出した
-    // `HnswBuildProfile.total` の中央値を使わせる。
+    // `measurement.summary.median`（`wall_median`）は `HnswIndex` の drop まで含む壁時間で、
+    // `HnswBuildProfile.total`（構築のみ）より長くなり得る。分母に使うと逐次割合を過小評価するため、
+    // 呼び出し元へは参考値として返すのみにし、分母には `measured` の `total` の中央値を使わせる。
     Ok((measurement.summary.median, measured))
 }
 
@@ -256,12 +214,9 @@ fn measure_memory(corpus: &[f32], params: HnswParams, threads: usize) -> Result<
 }
 
 /// メモリ計測を新規プロセスで隔離するための子プロセス起動用環境変数名。
-/// スレッド数ラダーの各点を同一プロセス内で逐次計測すると、直前の点で構築・
-/// 解放した `HnswIndex`（数百 MB 規模）のヒープページがアロケータに残留し、
-/// 後続点の `vm_rss_delta_kb`／`vm_hwm_kb` を汚染する（codex-review P2 指摘・
-/// Cursor Bugbot 指摘・PR #590）。本ベンチ自身を `threads` を指定して
-/// 再実行し、子プロセス側で 1 threads 点だけの `measure_memory` を実行する
-/// ことで、各点を独立したプロセス（新規ヒープ・新規 VmHWM）で計測する。
+/// 各点を同一プロセスで逐次計測すると、直前の点で解放した `HnswIndex`（数百 MB 規模）の
+/// ヒープページがアロケータに残留し、後続点の `vm_rss_delta_kb`／`vm_hwm_kb` を汚染する。
+/// 本ベンチ自身を `threads` 指定で再実行し、各点を独立したプロセス（新規ヒープ・新規 VmHWM）で計測する。
 const MEMORY_CHILD_ENV: &str = "BENCH_HNSW_PARALLEL_MEMORY_CHILD_THREADS";
 
 /// `MEMORY_CHILD_ENV` が設定されている場合のみ実行される子プロセス経路。
@@ -312,10 +267,8 @@ fn run_memory_child_if_requested() {
     }
 }
 
-/// `threads` 点のメモリ計測を新規子プロセス（自分自身の実行ファイルの
-/// 再実行）へ隔離して実行する（Issue #495 追記。codex-review P2・Cursor
-/// Bugbot 指摘対応。上記 `MEMORY_CHILD_ENV` のドキュメンテーションコメント
-/// 参照）。子プロセスの標準出力から `render_memory_line` が出す
+/// `threads` 点のメモリ計測を新規子プロセス（自分自身の実行ファイルの再実行。
+/// `MEMORY_CHILD_ENV` 参照）へ隔離して実行し、子の標準出力から `render_memory_line` が出す
 /// `"hnsw_parallel_build: memory ..."` 行を抜き出して返す。
 fn measure_memory_isolated(threads: usize, rows: usize) -> Result<String, String> {
     let exe = std::env::current_exe()
@@ -405,20 +358,17 @@ fn main() {
     let mut baseline_total: Option<Duration> = None;
     let mut baseline_control: Option<Duration> = None;
     let mut parallel_phase_base: Option<Duration> = None;
-    // `control_speedup`（下記の参考行）とは異なり、`parallel_speedup` と同一の
-    // 基準スレッド数（`parallel_base_threads`）を基準にした対照負荷の
-    // 高速化率。`parallel_vs_control` ceiling をこの基準で正規化する
-    // （codex-review P1 指摘・PR #445）。
+    // `parallel_speedup` と同一の基準スレッド数（`parallel_base_threads`）を基準にした対照負荷の
+    // 高速化率（`control_speedup` の参考行とは別）。`parallel_vs_control` ceiling の正規化に使う。
     let mut control_median_base: Option<Duration> = None;
     let mut had_error = false;
 
     for &threads in &ladder {
         print_noise_snapshot(threads);
 
-        // 各 threads 点のメモリ計測は新規子プロセスへ隔離する（Issue #495
-        // 追記。同一プロセス内で逐次計測すると直前点の `HnswIndex` 構築・
-        // 解放によるアロケータのページ再利用が後続点の RSS/VmHWM を汚染する
-        // ため。`measure_memory_isolated` ドキュメンテーションコメント参照）。
+        // 各 threads 点のメモリ計測は新規子プロセスへ隔離する（同一プロセスで逐次計測すると
+        // 直前点の構築・解放によるページ再利用が後続点の RSS/VmHWM を汚染するため。
+        // `measure_memory_isolated` 参照）。
         match measure_memory_isolated(threads, rows) {
             Ok(line) => println!("{line}"),
             Err(e) => {
@@ -434,12 +384,9 @@ fn main() {
 
         match measure_threads_profiled(&corpus, params, threads) {
             Ok((wall_median, profiles)) => {
-                // `serial_share`・`total_speedup` の分母は外側 `run` の
-                // `wall_median`（索引 drop を含む）ではなく、計測標本ごとの
-                // `HnswBuildProfile.total`（構築のみの壁時間）の中央値を使う
-                // （codex-review P2 指摘・PR #445）。`threads==1` の縮退経路
-                // （`build_with_threads_observed` 参照）でも `total` は
-                // 構築全量の壁時間を持つため、そのまま分母に使える。
+                // `serial_share`・`total_speedup` の分母は、外側 `run` の `wall_median`（索引 drop を
+                // 含む）ではなく計測標本の `HnswBuildProfile.total` の中央値を使う。
+                // `threads==1` の縮退経路でも `total` は構築全量の壁時間を持つ。
                 let total_median =
                     min_median_max_duration(&profiles.iter().map(|p| p.total).collect::<Vec<_>>())
                         .map(|(_, med, _)| med)
@@ -485,7 +432,7 @@ fn main() {
                 )
                 .map(|(_, med, _)| med)
                 .unwrap_or_default();
-                // Issue #495: CSR 平坦化段（`repair_reachability` 完了後の最終段。
+                // CSR 平坦化段（`repair_reachability` 完了後の最終段。
                 // `engine::hnsw::HnswBuildProfile::flatten` ドキュメンテーション
                 // コメント参照）の中央値。逐次縮退経路（threads==1 または
                 // n<=SEQUENTIAL_PREFIX_NODES）では `Duration::ZERO` のまま。
@@ -656,9 +603,8 @@ fn main() {
                 if threads == 1 {
                     baseline_control = Some(control_median);
                 }
-                // 参考値: threads=1 基準の対照負荷 speedup（従来どおりの基準。
-                // `parallel_speedup` の基準〔`parallel_base_threads`〕とは
-                // 異なるため、そのままでは ceiling の分母として使わない）。
+                // 参考値: threads=1 基準の対照負荷 speedup。`parallel_speedup` の基準
+                // （`parallel_base_threads`）とは異なるため、ceiling の分母には使わない。
                 let control_speedup_ref = baseline_control
                     .map(|b| b.as_secs_f64() / control_median.as_secs_f64())
                     .unwrap_or(1.0);
@@ -670,12 +616,8 @@ fn main() {
                 if parallel_base_threads == Some(threads) {
                     control_median_base = Some(control_median);
                 }
-                // `parallel_speedup` と同一基準（`parallel_base_threads`）の
-                // 対照負荷 speedup。基準点が未計測（`control_median_base`
-                // 未設定）の場合は比較不能として `None`（codex-review P1
-                // 指摘・PR #445: 従来は threads=1 基準の speedup をそのまま
-                // ceiling の分母に使っており、線形スケール時でも 0.5 に
-                // 系統的にずれていた）。
+                // `parallel_speedup` と同一基準（`parallel_base_threads`）の対照負荷 speedup。
+                // 基準点が未計測（`control_median_base` 未設定）なら比較不能として `None`。
                 let control_speedup_rel =
                     control_median_base.and_then(|base| speedup(base, control_median));
 

@@ -1,80 +1,22 @@
-//! ingest 経路（`engine::tenant::insert_rows` → `insert_rows_unchecked`）の段別
-//! 内訳プロファイル（Issue #396）。書き込み経路には既存の専用ベンチが無く
-//! （`examples/feature_bench.rs` の `ingest` フェーズが唯一の計測手段で、e2e の
-//! 合計レイテンシしか出さない）、`insert_rows_unchecked` の内部段（所有権検査・
-//! バッチ内 id 重複検出・`begin_write`・content_hash・台帳記録・encode・redb
-//! insert・世代更新・commit）のどれが支配的かの実測が存在しない。本ベンチは
-//! Issue #356（hybrid 段別）・#362（KNN 段別）と同型の手動専用・情報提供専用
-//! ベンチとして、その内訳を実測する。
+//! ingest 経路（`tenant::insert_rows` → `insert_rows_unchecked`）の段別内訳プロファイル（Issue #396。手動専用・情報提供専用）。
 //!
-//! # 測定設計
+//! 内部段は `pub(crate)` でベンチから直接計測できない（`harness::ingest_profile` 参照）ため、
+//! E0（`insert_rows` の e2e）と I1〜I8（生 `redb::Database` の計装レプリカ。同じテーブル構成・順序）を
+//! 併用する。実行順は production と同じ I1 → I2 → **I5 → I3** → I4 → I6 → I7 → I8（行ごとに 1 回だけ encode）。
 //!
-//! `insert_rows_unchecked` の内部段はいずれも `pub(crate)` で、独立コンパイル
-//! 単位であるベンチから直接計測できない（`harness::ingest_profile` 冒頭コメント
-//! 参照）。そのため 2 つの手段を組み合わせる:
+//! 段: I1 所有権検査＋バッチ内 id 重複検出／I2 `begin_write`／I5 encode／I3 content_hash（I5 の
+//! バイト列への SHA-256 再実装）／I4 台帳記録／I6 次元検証＋redb insert／I7 世代更新／I8 `commit`／
+//! 残差 ＝ E0 − Σ(I1..I8)（スキーマ取得・`commit_boundary` ガード・抽象化コスト）。
 //!
-//! - **E0**: `engine::tenant::insert_rows`（pub API。`examples/feature_bench.rs`
-//!   と同じ入口）を丸ごと計測する e2e 計測。
-//! - **I1〜I8**: 生 `redb::Database`（既存 dev-dependency）を用いた計装レプリカ。
-//!   `insert_rows_unchecked` の各段を同じテーブル構成（`user_rows/docs`・
-//!   `op_ledger`・`last_op`・`table_generation`）・同じ順序で再現し、段ごとに
-//!   `Instant` で区切って計測する。
+//! 計測: warmup 20 + 計測 20 バッチを同一テーブルへ連続投入する。E0 とレプリカは別の一時 DB で、
+//! 入力はバッチ番号から `DeterministicRng` で再生成して一致させる。整合性検証（fail-closed。
+//! 1 件でも不一致ならエラー終了し測定値を出力しない）:
+//! 1. E0・レプリカの `user_rows/docs` がバイト単位で一致し件数が投入量と一致する。
+//! 2. E0 の `op_ledger` が [`content_hash_insert_batch_reimpl`] の結果と一致する。
+//! 3. 双方の `table_generation["docs"]` が投入バッチ数と一致する。4. I6 の `insert` 戻り値が常に `None`。
 //!
-//! 段の実行順序は production（`insert_rows_unchecked`）に合わせて
-//! I1 → I2 → **I5 → I3** → I4 → I6 → I7 → I8 とする（Issue #397 で production が
-//! 「行ごとに 1 回だけ encode し、その結果を台帳ハッシュと redb 書き込みで共有する」
-//! 構成へ変更されたことに追随。段の識別子・ラベル・8 段構成そのものは Issue #396 の
-//! ものを維持し、実行順序のみ入れ替える）。
-//!
-//! | 段 | 内容 |
-//! | --- | --- |
-//! | I1 | 所有権検査（`PolicyContext::is_owner` 全件）＋ バッチ内 id 重複検出 |
-//! | I2 | `begin_write` |
-//! | I5 | encode（行ごとに 1 回のみ。Issue #397 以前は I3 の内部でも再度 encode
-//! しており **encode が 2 回**走っていたが、現在は行ごとに 1 回のみで
-//! I3・I6 の双方が I5 の結果を共有する） |
-//! | I3 | content_hash（I5 のエンコード済みバイト列に対する SHA-256 再実装のみ） |
-//! | I4 | 台帳記録（`op_ledger` get+insert・`last_op` insert） |
-//! | I6 | 次元検証（行ごと）＋ redb insert（`insert` の戻り値が `None` であることを
-//! 検査） |
-//! | I7 | 世代更新（`table_generation` get→checked_add→insert） |
-//! | I8 | `commit` |
-//! | 残差 | E0 − Σ(I1..I8)。スキーマ取得（カタログデコード）・`commit_boundary`
-//! ガード・抽象化コストに相当する |
-//!
-//! E0・I1〜I8 いずれも、warmup 20 バッチ ＋ 計測 20 バッチ ＝ 40 バッチ
-//! （既定 1,000 行/バッチ ＝ 40,000 行）を同一テーブルへ連続投入する成長テーブル
-//! 条件で計測する（`harness::protocol::MeasurementConfig` の下限検証を利用）。
-//! E0・レプリカは別々の一時 DB へ書き込み、入力データ（id 範囲・可視性・埋め込み・
-//! metadata）はバッチ番号から `DeterministicRng` で毎回再生成し両者で一致させる
-//! （メモリに保持しない）。
-//!
-//! # 整合性検証（fail-closed）
-//!
-//! 1. 計測後、E0 DB・レプリカ DB の `user_rows/docs` 全エントリがバイト単位で一致し、
-//!    件数が投入バッチ数 × 行数と一致すること（encode 再実装のドリフト検出）。
-//! 2. E0 DB の `op_ledger` エントリ（計測フェーズの各バッチ分）を復号し、
-//!    [`content_hash_insert_batch_reimpl`] の結果と一致すること（content_hash
-//!    再実装のドリフト検出）。
-//! 3. E0 DB・レプリカ DB それぞれの `table_generation["docs"]` が投入バッチ数と
-//!    一致すること（世代更新モデルの検証）。
-//! 4. I6 段の `insert` 戻り値が常に `None`（新規行）であること。
-//!
-//! いずれかが不一致ならベンチはエラー終了し測定値を出力しない。
-//!
-//! # env による可変化（R2）
-//!
-//! - `BENCH_INGEST_PROFILE_ROWS`: 1 バッチの行数。既定 1,000・許容 1..=10,000。
-//! - `BENCH_INGEST_PROFILE_DIM`: 次元。既定 128・許容 1..=4,096。
-//!
-//! # CI・出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線しない。
-//! `GITHUB_ACTIONS` 環境下では起動直後に fail-closed で拒否する。`make
-//! bench-ingest-profile`（Makefile）から実行する。判定ロジック自体（時間非依存）は
-//! `harness::ingest_profile` にあり `tests/ingest_profile_accept.rs` で
-//! `make ci` 側から回帰検証する。redb は本クレートの既存 dev-dependency
-//! （`=4.2.0`）を再利用し、新規依存の追加は行わない。
+//! env: `BENCH_INGEST_PROFILE_ROWS`（既定 1,000・1..=10,000）・`BENCH_INGEST_PROFILE_DIM`（既定 128・
+//! 1..=4,096）。`GITHUB_ACTIONS` 下は fail-closed で拒否する。`make bench-ingest-profile` から実行する。
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、
 // 永続内容の検査・破壊・裏口の対照を行う。変更ログの捕捉（`storage::change_log`）を通す
@@ -141,13 +83,11 @@ fn fail_closed(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// `std::env::var` を fail-closed に読む（codex-review 指摘・PR #415）。
-/// `std::env::var(...).ok()` は未設定（`VarError::NotPresent`）だけでなく
-/// 非 UTF-8 値（`VarError::NotUnicode`）も一律 `None` に変換してしまい、
-/// [`parse_bounded_env`] の「未設定→既定値」経路へ誤って合流する
-/// （不正な非 UTF-8 値が既定値へフォールバックし、モジュール冒頭コメント
-/// 「R2」節が宣言する fail-closed 契約に反する）。ここで両者を区別し、
-/// `NotUnicode` は [`IngestProfileError::InvalidEnv`] として明示的に拒否する。
+/// `std::env::var` を fail-closed に読む。
+/// `std::env::var(...).ok()` は未設定（`VarError::NotPresent`）だけでなく非 UTF-8 値
+/// （`VarError::NotUnicode`）も `None` にし、[`parse_bounded_env`] の「未設定→既定値」経路へ
+/// 合流してしまう（モジュール冒頭の fail-closed 契約に反する）。両者を区別し、`NotUnicode` は
+/// [`IngestProfileError::InvalidEnv`] として拒否する。
 fn read_env_var(name: &'static str) -> Result<Option<String>, IngestProfileError> {
     match std::env::var(name) {
         Ok(v) => Ok(Some(v)),
@@ -217,9 +157,8 @@ fn schema(dim: usize) -> TableSchema {
     )
 }
 
-/// エントリポイント（Issue #484）: `BENCH_INGEST_PROFILE_MODE` で `batch`
-/// （既定・Issue #396 の既存挙動。[`run_batch_mode`]）／`single`（crossdb ベンチが
-/// 通る単文 wire 経路の段別内訳。[`run_single_mode`]）を切り替える。
+/// エントリポイント: `BENCH_INGEST_PROFILE_MODE` で `batch`（既定。[`run_batch_mode`]）／
+/// `single`（crossdb ベンチが通る単文 wire 経路の段別内訳。[`run_single_mode`]）を切り替える。
 /// `GITHUB_ACTIONS` 拒否はモード分岐より前に行う（両モード共通の安全弁）。
 fn main() {
     if let Err(e) = refuse_under_github_actions(std::env::var_os("GITHUB_ACTIONS").is_some()) {
@@ -239,7 +178,7 @@ fn main() {
     }
 }
 
-/// Issue #396 の既存モード（既定）。`engine::tenant::insert_rows`（複数行 1 write
+/// 既定の `batch` モード。`engine::tenant::insert_rows`（複数行 1 write
 /// txn）の段別内訳を計測する。モジュール冒頭コメント参照。
 fn run_batch_mode() {
     let rows_raw = match read_env_var("BENCH_INGEST_PROFILE_ROWS") {
@@ -383,12 +322,9 @@ fn run_batch_mode() {
         }
 
         // --- 段別集計（出力はまだ行わない） --------------------------------------
-        // fail-closed 契約（モジュール冒頭コメント「いずれかが不一致ならベンチは
-        // エラー終了し測定値を出力しない」）を満たすため、ここでは中央値の算出
-        // （＝ `fail_closed` を伴いうる集計処理そのもの）のみ行い、実際の
-        // `println!` は後続の整合性検証 1〜3 がすべて通過した後にまとめて行う
-        // （Issue #396・Bugbot 指摘: 整合性検証より前に測定値を stdout へ出力
-        // してはならない）。
+        // fail-closed 契約（整合性検証が 1 件でも不一致なら測定値を出力しない）のため、ここでは
+        // 中央値の算出（`fail_closed` を伴いうる集計）のみ行い、`println!` は後続の整合性検証 1〜3 が
+        // すべて通過した後にまとめて行う。
         let mut stage_lines: Vec<String> = Vec::with_capacity(StageId::ALL.len());
         let mut stage_medians = Vec::with_capacity(StageId::ALL.len());
         for stage in StageId::ALL {
@@ -544,35 +480,23 @@ fn run_batch_mode() {
 
     println!("ingest_profile_bench: OK");
 }
-/// crossdb ベンチ（`docs/design/crossdb-bench.md`）が実際に通る単文 `INSERT`
-/// 経路（wire 簡易クエリ → `EngineCore::execute_sql_in_session` →
-/// `execute_insert_sql`〔`validate_insert` → `get_table_schema` →
-/// `bind_insert_form`〕→ `sql::exec::execute_insert` →
+/// crossdb ベンチ（`docs/design/crossdb-bench.md`）が通る単文 `INSERT` 経路（wire 簡易クエリ →
+/// `EngineCore::execute_sql_in_session` → `execute_insert_sql`〔`validate_insert` →
+/// `get_table_schema` → `bind_insert_form`〕→ `sql::exec::execute_insert` →
 /// `tenant::insert_typed_row_unchecked`〔1 文 1 write txn〕）の段別内訳を計測する
-/// （Issue #484。親 Issue #483）。`docs/design/ingest-stage-profile.md`
-/// 「Issue #484 追記」節の判断により、production への計測フック追加は行わず
-/// （`bench-internals` feature 限定であっても `crates/engine/src/` の変更に
-/// 変わりないため。CLAUDE.md ステータス行の production 定義に従う）、
-/// 公開 API のみを使う tier（P0/E0/S0）と生 redb レプリカ（I1〜I8）の組み合わせで
-/// 内訳を得る（`run_batch_mode` と同じ測定設計方針）。
+/// （`docs/design/ingest-stage-profile.md`）。production へ計測フックは足さず、
+/// 公開 API のみの tier（P0/E0/S0）と生 redb レプリカ（I1〜I8）を組み合わせる。
 ///
-/// tier:
-/// - P0 `parse_bind`: `validate_insert` → `get_table_schema` → `bind_insert_form`
-///   （書き込みなし。パース・束縛だけを単独計測する）
+/// - P0 `parse_bind`: `validate_insert` → `get_table_schema` → `bind_insert_form`（書き込みなし）
 /// - E0 `typed_row_api`: `tenant::insert_typed_row`（Rust API 経由の単文 e2e）
 /// - S0 `sql_surface`: `EngineCore::execute_sql_in_session`（wire と同一入口）
-/// - I1〜I8: 生 redb レプリカ（`insert_typed_row_unchecked` と同順序の再現。
-///   `StageId`・ラベルは `run_batch_mode` と共有するが、single モードでは
-///   「バッチ内 id 重複検出」に相当する処理が無いため I1 の内容は
-///   「VECTOR 列位置探索 ＋ `validate_embedding_dim`」に読み替える
-///   （`run_replica_single` のコメント参照）。
+/// - I1〜I8: 生 redb レプリカ（`insert_typed_row_unchecked` と同順序。`StageId`・ラベルは
+///   `run_batch_mode` と共有。single モードにバッチ内 id 重複検出は無いため I1 は
+///   「VECTOR 列位置探索 ＋ `validate_embedding_dim`」に読み替える）
 ///
-/// P0/E0/S0/レプリカはそれぞれ別々の一時 DB で単独計測する（redb は書き込み
-/// 可能ハンドルを同一プロセスから同時に複数開けないため。`run_batch_mode` の
-/// E0 とレプリカの関係と同じ制約。§3.3「クレート境界」参照）。
-///
-/// 帰属: パース・束縛 ≒ S0 − E0（P0 の直接計測値と突き合わせて妥当性確認）、
-/// engine 内部段 ＝ Σ(I1..I8)、残差 ＝ E0 − Σ(I1..I8)。
+/// 各 tier は別々の一時 DB で単独計測する（redb は書き込みハンドルを同一プロセスから同時に複数開けない）。
+/// 帰属: パース・束縛 ≒ S0 − E0（P0 の直接計測値と突き合わせる）、engine 内部段 ＝ Σ(I1..I8)、
+/// 残差 ＝ E0 − Σ(I1..I8)。
 fn run_single_mode() {
     let statements_raw = match read_env_var("BENCH_INGEST_PROFILE_STATEMENTS") {
         Ok(v) => v,
@@ -1200,16 +1124,11 @@ fn run_replica_batch(
 ) {
     let rows = batch.ids.len();
 
-    // I1: 所有権検査 ＋ バッチ内 id 重複検出。production
-    // （`insert_rows_unchecked`）は `rows.iter().any(|(_, row)| !ctx.is_owner(
-    // row.tenant_id))` として単一の `PolicyContext`（バッチ外・呼び出し元が
-    // 生成）を全行で使い回すため、ここでも呼び出し元から受け取った `ctx` を
-    // バッチ内ループの外で 1 度だけ生成された値として再利用する
-    // （`PolicyContext::new` を行ごとに呼ばない）。各行の実際の tenant 値
-    // （すべて `TENANT`。`insert_e2e_batch` が `RowInput::tenant_id` を
-    // `ctx.tenant_id()` から組み立てるため E0 と一致）を渡した `is_owner` の
-    // 戻り値を `black_box` し、判定コストが最適化で消えないようにする
-    // （codex-review P2・Issue #396 指摘）。
+    // I1: 所有権検査 ＋ バッチ内 id 重複検出。production（`insert_rows_unchecked`）は
+    // バッチ外で生成した単一の `PolicyContext` を全行で使い回すため、ここでも呼び出し元の
+    // `ctx` を再利用する（`PolicyContext::new` を行ごとに呼ばない）。各行の tenant 値
+    // （すべて `TENANT`。E0 と一致）を渡した `is_owner` の戻り値を `black_box` し、
+    // 判定コストが最適化で消えないようにする。
     let t = Instant::now();
     for _ in &batch.ids {
         std::hint::black_box(ctx.is_owner(TENANT));
@@ -1228,12 +1147,9 @@ fn run_replica_batch(
     let write_txn = db.begin_write().expect("begin_write for replica batch");
     record(&mut stage_samples, StageId::BeginWrite, t.elapsed());
 
-    // I5: encode（行ごとに 1 回のみ。Issue #397 で production
-    //〔`insert_rows_unchecked`〕が「ハッシュ計算用と書き込み用でそれぞれ
-    // encode し合計 2 回走らせる」構成から「1 回 encode し、その結果をハッシュと
-    // 書き込みで共有する」構成へ変更されたことに追随し、レプリカでも I3 より
-    // 前で 1 回だけ encode する。`validate_embedding_dim` は production では
-    // encode 共有化後も行ループ内（I6 側）に残っているため、ここでは呼ばない）。
+    // I5: encode（行ごとに 1 回のみ。production〔`insert_rows_unchecked`〕は 1 回 encode した結果を
+    // ハッシュと書き込みで共有するため、レプリカでも I3 より前で 1 回だけ encode する）。
+    // `validate_embedding_dim` は production では行ループ内（I6 側）にあるため、ここでは呼ばない。
     let t = Instant::now();
     let row_encoded: Vec<Vec<u8>> = (0..rows)
         .map(|i| {
@@ -1248,9 +1164,7 @@ fn run_replica_batch(
         .collect();
     record(&mut stage_samples, StageId::Encode, t.elapsed());
 
-    // I3: content_hash（I5 で得たエンコード済みバイト列に対する SHA-256 再実装のみ。
-    // Issue #397 以前はここで全行を再度 encode していたが、事前エンコード共有化に
-    // 伴い不要になった）。
+    // I3: content_hash（I5 で得たエンコード済みバイト列に対する SHA-256 再実装のみ）。
     let t = Instant::now();
     let rows_for_hash: Vec<(u64, &[u8])> = batch
         .ids
@@ -1292,13 +1206,10 @@ fn run_replica_batch(
     }
     record(&mut stage_samples, StageId::Ledger, t.elapsed());
 
-    // I6: 次元検証 ＋ redb insert（`insert_unique_row` 相当。戻り値が `None`
-    // であることを検査）。production の行ループが `validate_embedding_dim` を
-    // encode・insert の直前ではなく I3・I4 の後（台帳記録後）に行うため
-    // （`tenant.rs::insert_rows_unchecked`。Issue #397 で事前エンコードへ変更
-    // した後も位置は不変）、レプリカでもここへ含める（codex-review P2・
-    // Issue #396 指摘の測定契約「残差＝スキーマ取得・commit_boundary ガード・
-    // 抽象化コスト」を維持するため。E0 の残差へ検証コストが混入しないようにする）。
+    // I6: 次元検証 ＋ redb insert（`insert_unique_row` 相当。戻り値が `None` であることを検査）。
+    // production の行ループは `validate_embedding_dim` を台帳記録の後に行う
+    // （`tenant.rs::insert_rows_unchecked`）ため、レプリカでもここへ含める
+    // （E0 の残差へ検証コストが混入しないようにする）。
     let t = Instant::now();
     {
         let mut row_table = write_txn
@@ -1321,20 +1232,13 @@ fn run_replica_batch(
                 }
             }
             InsertMode::Reserve => {
-                // Issue #400: `insert_reserve` は `insert` と異なり既存値を
-                // 返さない契約（redb 4.2.0 `Table::insert_reserve`）ため、
-                // `insert_unique_row` 相当の一意性検査を事前 `get` で代替する
-                // （試作限定の許容コスト。計画「契約面の制約」節参照）。
+                // `insert_reserve` は `insert` と異なり既存値を返さない契約（redb 4.2.0
+                // `Table::insert_reserve`）ため、`insert_unique_row` 相当の一意性検査を事前 `get`
+                // で代替する（試作限定の許容コスト）。
                 //
-                // codex-review 指摘（PR #420）: 以前はここで `encoded`
-                // （I5 で作成済み）を使わず `encode_row_reimpl_into_slice` で
-                // 予約済みバッファへ再度エンコードしており、Insert 側
-                // （I5 の結果をそのまま insert するだけ）と処理範囲が
-                // 揃わない二重エンコードになっていた。両モードとも I6 では
-                // 「I5 のエンコード結果を書き込むだけ」に処理範囲を揃えるため、
-                // 予約済みバッファへは encode し直さず `encoded` をコピーする
-                // （`insert_reserve` に渡した長さと `guard.as_mut()` の長さは
-                // 常に一致するため `copy_from_slice` は長さ不一致で panic しない）。
+                // 両モードとも I6 は「I5 のエンコード結果を書き込むだけ」に処理範囲を揃えるため、
+                // 予約済みバッファへは encode し直さず `encoded` をコピーする（`insert_reserve` に
+                // 渡した長さと `guard.as_mut()` の長さは常に一致するので `copy_from_slice` は panic しない）。
                 for (i, (id, encoded)) in batch.ids.iter().zip(row_encoded.iter()).enumerate() {
                     schema
                         .validate_embedding_dim(batch.embeddings[i].len())
