@@ -103,8 +103,7 @@ pub struct BoundConjunction {
     /// [`ExprProgram::compile`] した結果。`expr_filters` と同じ添字で対応し、
     /// `matches` は行ごとに再コンパイルせずここを `zip` して評価する
     /// （`sql::exec::execute_predicate_delete` 等が持つ `expr_filter_programs`
-    /// と同じ「束縛時コンパイル・行ループでは eval のみ」契約。Issue #912
-    /// codex-review 指摘対応）。
+    /// と同じ「束縛時コンパイル・行ループでは eval のみ」契約）。
     expr_programs: Vec<ExprProgram>,
     pub(crate) or_groups: Vec<BoundOrGroup>,
 }
@@ -198,8 +197,7 @@ impl BoundOrGroup {
     }
 
     /// `self`（またはネストした分岐）が式述語（[`BoundConjunction::expr_filters`]）
-    /// を 1 つでも持つか（再帰的に判定。codex-review 指摘対応・Issue #913
-    /// マージ時レビュー是正）。`sql::exec` の DISTANCE 先行 SCALAR 事後フィルタが、
+    /// を 1 つでも持つか（再帰的に判定）。`sql::exec` の DISTANCE 先行 SCALAR 事後フィルタが、
     /// 式述語を含まない（＝評価がエラーを返し得ない）OR 群だけを
     /// `on_visible_row` で即時確定させ、式述語を含む OR 群は式述語の評価を
     /// DISTANCE 段の後（実際に Top-k として選ばれた行だけ）まで遅延させるか
@@ -273,8 +271,8 @@ impl BoundOrGroup {
     /// 木として保持する（`self` と同じ形状。[`Self`]・[`BoundConjunction`] と
     /// 1 対 1）。式述語は一切評価しない（エラーを返さない）。`sql::exec` の
     /// `on_visible_row` がこの場限りの一時的な判定にのみ使う（返り値は行ごとに
-    /// 保持しない。codex-review 指摘対応: 可視行数 × OR 群の分岐数分のメモリを
-    /// 無制限に保持しない）: [`OrGroupMetadataVerdict::is_definitely_false`] が
+    /// 保持しない。可視行数 × OR 群の分岐数分のメモリを無制限に保持しないため）:
+    /// [`OrGroupMetadataVerdict::is_definitely_false`] が
     /// 真なら、式述語の値に関わらず不一致が確定するため、式を一切評価せずに
     /// 安全に除外できる（`AND` の短絡評価。式述語自体の評価は DISTANCE 段の後、
     /// `candidate_columns` から再構成した `scanned` 相当に対して
@@ -323,13 +321,12 @@ struct ConjunctionMetadataVerdict {
 }
 
 /// WHERE トップレベルの「同じ TEXT／ENUM 列への等価（または `IN`）だけの `OR` 群」
-/// を 1 本の `InText` メタデータフィルタへ畳む（Issue #1305・TASK-208・SQL-24
-/// ポインタ）。畳むと `sql::scalar_plan::classify_scalar_plan` が `IndexInList` へ
-/// 分類でき、EXPLAIN と実行経路（exec／aggregate／group_by）が同じ束縛結果から
-/// 同時に追従する。
+/// を 1 本の `InText` メタデータフィルタへ畳む（TASK-208・SQL-24）。畳むと
+/// `sql::scalar_plan::classify_scalar_plan` が `IndexInList` へ分類でき、EXPLAIN と
+/// 実行経路（exec／aggregate／group_by）が同じ束縛結果へ同時に追従する。
 ///
 /// - 呼び出し元: `sql::parser::bind_where_predicates`（SQL WHERE）と
-///   `sql::declarative_predicate::bind_declarative_predicates`（NoSQL filter・Issue #1306）の
+///   `sql::declarative_predicate::bind_declarative_predicates`（NoSQL filter）の
 ///   トップレベルのみ。
 /// - トップレベル限定: 入れ子の `OR` は索引の効果が無いため対象外。CHECK は別の入口
 ///   （`sql::parser::bind_check_predicates`）で再帰本体を直接呼ぶため本関数を通らず、永続化・
@@ -341,8 +338,7 @@ struct ConjunctionMetadataVerdict {
 ///   かつ畳まずに残る `OR` 群も式述語を含まない場合に限る。
 /// - フィルタ件数は `MAX_METADATA_FILTERS` を超えない場合のみ追加する。
 ///
-/// 条件を満たさない群は従来どおり `or_filters` に残り `PlainScan` へ縮退する
-/// （新しいエラーは導入しない）。
+/// 条件を満たさない群は `or_filters` に残り `PlainScan` へ縮退する（新しいエラーは導入しない）。
 pub(crate) fn fold_same_column_text_or_groups(
     metadata: &mut Vec<MetadataFilter>,
     expr_filters: &[BoundExpr],
@@ -534,10 +530,9 @@ fn eval_expr_predicate(
 ) -> Result<Option<bool>, SqlSurfaceError> {
     let references_embedding = udf_call::references_embedding(expr);
     // `dim == 0`（`VECTOR` 列が NULL）の行の NULL 伝播は `program.eval` 自身
-    // （`ExprStep::PushVector` の空スライス判定。`sql::expr_program` 参照）が
-    // 行う（codex-review P1 指摘対応: 静的な式木走査（`references_embedding`）
-    // による事前除外は `CASE` の選ばれない分岐に embedding 参照があるだけの
-    // 葉まで誤って偽にしていたため撤去し、評価時点の判定へ一本化した）。
+    // （`ExprStep::PushVector` の空スライス判定。`sql::expr_program` 参照）が行う。
+    // 静的な式木走査（`references_embedding`）で事前除外すると、`CASE` の選ばれない
+    // 分岐に embedding 参照があるだけの葉まで誤って偽にするため、評価時点で判定する。
     let row_embedding: &[f32] = if references_embedding { embedding } else { &[] };
     match program.eval(id, row_embedding, row_scalars, scratch)? {
         ExprValue::Bool(true) => Ok(None),

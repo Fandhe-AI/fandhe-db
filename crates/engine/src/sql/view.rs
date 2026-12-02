@@ -594,11 +594,10 @@ fn corrupt_view_error_fn() -> SqlSurfaceError {
 /// `Projection::Items`（TASK-79・SQL-9 の式項目）・`WherePredicate::Expression`
 /// （同）は列参照を式木の内側に持つため、[`expr_columns_within`] で式木を
 /// 再帰的に走査し、含まれるすべての列参照（`Expr::Ident`）を検査する
-/// （codex-review 指摘・PR #1048: 単純な `column` フィールドしか見ない旧実装は
-/// `SELECT body || '' FROM v` や式述語経由でビューの非公開列を素通しにしていた。
-/// RLS 境界そのものには影響しない――基底テーブルへ書き換え済みの式は RLS 判定を
-/// 経由する既存経路でそのまま評価される――が、ビューが宣言した列スコープ契約が
-/// 破れていたため、他の形と同じ扱いへ揃える）。
+/// （`SELECT body || '' FROM v` や式述語経由でビューの非公開列が素通しにならないように
+/// する。RLS 境界そのものには影響しない――基底テーブルへ書き換え済みの式は RLS 判定を
+/// 経由する既存経路で評価される――が、ビューが宣言した列スコープ契約を他の形と
+/// 同じく守る）。
 pub(crate) fn check_columns_within_view(
     view_columns: Option<&[String]>,
     projection: &Projection,
