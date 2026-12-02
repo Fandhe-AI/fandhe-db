@@ -1,110 +1,29 @@
-//! HTTP 接続 1 本ぶんの受理後処理（Issue #747・TASK-173／HTTP-12。関連
-//! ビヘイビア HTTP-2・HTTP-3・HTTP-11。対象ポインタ: `docs/spec/05-tasks.md`
-//! TASK-173・`docs/spec/04-behavior/http-transport.md`）。
+//! HTTP 接続 1 本ぶんの受理後処理（TASK-173／HTTP-12。関連 HTTP-2・HTTP-3・HTTP-11。
+//! 対象ポインタ: `docs/spec/04-behavior/http-transport.md`）。
 //!
-//! `http::listener::accept_loop_with_router`（production では
-//! [`crate::http::router::Router`] を `Arc` で包んで渡す。`accept_loop_with_limiter`
-//! は後方互換 API で [`PlaceholderRouter`] を使う）から呼ばれる、接続単位の
-//! 2 経路:
-//! - [`handle_connection_with`][]: 接続ハンドラ本体。要求行
-//!   （[`crate::http::request`]）→ ヘッダ（[`crate::http::headers`]）→
-//!   `Expect` ヘッダの拒否（[`reject_if_expect`]。下記「`Expect` の扱い」節）
-//!   → 本文長・`Content-Type` の読み取り前検証（[`crate::http::body`]）→
-//!   本文読み取り → `handler: &impl RequestHandler` へのルーティング
-//!   （production は [`crate::http::router::Router`]。`POST` の 3 エンドポイントと
-//!   `GET /v1/openapi.json` を扱い、他パスは `08P01`。GET は `Content-Length`
-//!   省略可・本文なしで、Issue #2244）の順に 1 往復だけ
-//!   処理し、応答を 1 回書き込んでからクローズする（keep-alive・パイプライン
-//!   非対応。応答は常に `Connection: close`）。
-//!   `handler` はテスト（本ファイル・#749 の層 A 網羅テスト）が任意の
-//!   [`RequestHandler`] 実装（panic 注入を含む）を差し込むための注入 seam
-//! - [`reject_too_many_connections`][]: 同時接続数の枠を確保できなかった
-//!   接続へ HTTP 503 ＋ JSON 本文（`wire_code`＝`53300`）を返してからクローズ
-//!   する拒否経路（Issue #743 で実装済み・本 Issue では無変更）
+//! - [`handle_connection_with`][]: 要求行 → ヘッダ → `Expect` 拒否（[`reject_if_expect`]）
+//!   → 本文長・`Content-Type` の読み取り前検証 → 本文読み取り → `handler: &impl
+//!   RequestHandler`（production は [`crate::http::router::Router`]）の順に 1 往復だけ
+//!   処理し、応答を 1 回書いてクローズする（keep-alive・パイプライン非対応・常に
+//!   `Connection: close`）。`handler` はテストが差し込む注入 seam。
+//! - [`reject_too_many_connections`][]: 接続枠を確保できなかった接続へ 503 ＋
+//!   `wire_code`＝`53300` を返してクローズする。
 //!
-//! ## `Expect` ヘッダの扱い（codex-review 指摘・PR #810）
-//!
-//! 本ハンドラは 1 要求につき応答を 1 回だけ書く非パイプライン設計であり、
-//! `100 Continue` の暫定応答を送る経路を持たない。`Expect: 100-continue` を
-//! 送るクライアントは、この暫定応答を受け取るまで本文の送信を待つ実装が
-//! ある（[`crate::http::body`] のモジュール doc も「実際の... `Expect:
-//! 100-continue`... 処理は接続ハンドラの責務」と明記している）。これを
-//! 無視して本文読み取りへ進むと、サーバーは届かない本文を待ち、クライアント
-//! は届かない暫定応答を待つ形で双方が待機し、最終的に無応答のまま
-//! タイムアウト切断になる。[`reject_if_expect`] が本文読み取りより前
-//! （[`body::plan_body`] の前）で `Expect` ヘッダの有無を検査し、1 件でも
-//! 付いていれば（値を問わず）暫定応答の代わりに最終エラー応答
-//! （`ErrorClass::FeatureNotSupported`）を返すことで、この待機を構造的に
-//! 回避する。
-//!
-//! ## 不正フレームでも応答を失わない（PoC-15 実装ガイドライン）
-//!
-//! 要求行・ヘッダ・本文のいずれかが不正で早期拒否する場合も、応答バイト列を
-//! 書き込んだ**後**に、SQL wire の [`crate::protocol_dispatch::reject_and_close`]
-//! と同じ有界 lingering close（[`crate::protocol_dispatch::drain_and_close`]）で
-//! 未読データを読み捨ててからクローズする。書き込み直後に `shutdown(Both)` で
-//! 即座に閉じると、クライアントが送信済み・送信中のバイト列と応答の競合で
-//! TCP RST を受け取り応答を読めなくなりうるため（PoC-15）。
-//!
-//! `LINGER_DRAIN_TIMEOUT`（1 秒）は SQL wire と共有するが、読み捨て上限
-//! バイト数（`drain_budget`）は固定定数ではなく [`Outcome::Respond`] ごとに
-//! 呼び出し元（[`build_outcome`]）が動的に決める（codex-review 指摘・PR
-//! #810 再指摘。詳細は [`drain_budget_after_headers`] の doc を参照）。
-//! SQL wire の `LINGER_DRAIN_MAX_BYTES`＝64 KiB を流用しない理由・固定上限を
-//! 採らない理由も同 doc に記す。
-//!
-//! ## panic 非伝播と RECOVER-8（fail-fast）との関係
-//!
-//! [`handle_connection_with`] は要求の解析・ルーティングを
-//! `std::panic::catch_unwind` で包み、書き込みは **catch_unwind の外**（`Result`
-//! を見てから）でのみ行う。これにより「途中まで書いた通常応答に 500 を
-//! 追記する」経路が構造的に存在しない。
-//!
-//! production バイナリは `main.rs::run_server` が起動時に
-//! `engine::recovery::fail_fast::install`（TASK-99・RECOVER-8）を導入して
-//! おり、その panic hook は unwind **前** に `std::process::abort()` する。
-//! したがって production では本モジュールの `catch_unwind` へ実際には
-//! 到達せずプロセスが終了する（RECOVER-8 の意図した契約であり本 Issue は
-//! それを変更しない）。ここでの `catch_unwind` は (a) `wire-server` を lib
-//! として使う経路・テストでの防御、(b) panic 時でも応答・クローズ・
-//! `ConnectionPermit` 解放（呼び出し元 `listener` が Drop で解放）を
-//! 接続単位で決定的に行うための多層防御であり、HTTP-12 の「他接続へ
-//! panic が波及しない」という受け入れ条件の本体は、各パーサ群が不正
-//! フレームで panic しない（fail-closed な `Result` 型）ことで満たす。
-//! 「panic 注入時に他接続が継続する」ことを検証するテストは、
-//! `fail_fast::install` を**呼ばずに**（Rust 既定の panic hook のまま）
-//! in-process で行う（呼ぶとテストバイナリ内の全 panic が abort になる）。
-//!
-//! 受信データ経路（要求行・ヘッダ・本文の読み取り）のため
-//! `unwrap`／`expect`／添字アクセス（`[]`）を用いない。
-//!
-//! ## ストリーム抽象（Issue #968）
-//!
-//! 接続ハンドラ本体・その内部ヘルパ（[`build_outcome`]・[`read_head`]・
-//! [`read_body`]・[`fill_remaining_body`]・[`respond_and_close`]）は
-//! `S: `[`crate::wire_stream::WireStream`] に一般化されており、平文
-//! `TcpStream`・TLS 上の `TlsStream`（[`crate::http::tls_transport`]。
-//! Issue #968）のどちらを渡しても分岐・応答内容・順序は一切変わらない
-//! （型を広げるだけ）。呼び出し元は [`crate::http::listener::
-//! accept_loop_with_handler`]（平文専用の後方互換経路）と
-//! [`crate::http::tls_transport::serve_connection`]（先頭バイトで TLS／平文を
-//! 判定した後、平文はそのまま・TLS はハンドシェイク後の `TlsStream` を渡す）
-//! の 2 系統。
-//!
-//! ## RECOVER-5（応答境界）と `catch_unwind` の相互作用
-//!
-//! 上記の `catch_unwind` は production では `fail_fast` の panic hook が
-//! 先に発火するため実際には到達しないが、`fail_fast::install` を呼ばない
-//! ライブラリ利用では commit 成功後の panic を「通常の `500` へ縮退させて
-//! 処理を継続する」経路になってしまう（`insert` op が engine の commit
-//! 境界へ到達する唯一の HTTP 書き込み op。RECOVER-5 違反）。
-//! [`build_outcome`] は `handler.handle` の呼び出しを
-//! `engine::recovery::commit_boundary::ResponseBoundaryGuard` で覆い、
-//! `catch_unwind` が panic を捕捉するより前（unwind 中）にこのガードの
-//! `Drop` が作用して `std::process::abort()` することで、`catch_unwind` の
-//! 有無に関わらず commit 成功後の panic を常にプロセス終了へ倒す
-//! （`crate::simple_query::execute_and_respond` が SQL wire 側で使うのと
-//! 同じ機構。詳細は [`build_outcome`] 内のコメント参照）。
+//! 契約:
+//! - `Expect`: `100 Continue` を送る経路が無く、`Expect: 100-continue` のクライアントと
+//!   本文待ちで双方待機するのを避けるため、値を問わず本文読み取り前に
+//!   `ErrorClass::FeatureNotSupported` で拒否する。
+//! - 応答を失わない（PoC-15）: 早期拒否も応答を書いた**後**に有界 lingering close
+//!   （[`drain_and_close`]）で未読データを読み捨ててから閉じる。即 `shutdown(Both)` だと
+//!   TCP RST で応答を読めなくなりうる。読み捨て上限は [`Outcome::Respond`] ごとに決まる
+//!   （[`drain_budget_after_headers`] 参照）。
+//! - panic 非伝播: 解析・ルーティングは `catch_unwind` 内、書き込みはその外のみで行う。
+//!   production は RECOVER-8 の `fail_fast` hook が unwind 前に `abort()` するため
+//!   `catch_unwind` へ到達せず、これは lib 利用・テストでの多層防御（panic 注入テストは
+//!   `fail_fast::install` を呼ばない）。commit 後の panic（RECOVER-5）は [`build_outcome`] が
+//!   `ResponseBoundaryGuard` で覆い、`catch_unwind` の有無に関わらずプロセス終了へ倒す。
+//! - 受信データ経路に `unwrap`／`expect`／添字アクセス（`[]`）を用いない。ハンドラ本体と内部
+//!   ヘルパは `S: `[`crate::wire_stream::WireStream`] に一般化され、平文／TLS で挙動は同じ。
 
 use std::net::TcpStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -152,36 +71,20 @@ const HEAD_BUF_LEN: usize =
 const HTTP_LINGER_DRAIN_FALLBACK_BUDGET: usize = usize::MAX;
 
 /// 要求の頭（要求行＋ヘッダ）＋本文の読み取り全体に適用する絶対期限
-/// （Slowloris 対策。codex-review 再指摘・PR #810）。
+/// （Slowloris 対策）。
 ///
-/// 呼び出し元（`http::listener::accept_loop_with_handler`）が受理直後に
-/// [`crate::limits::apply_read_timeout`] で設定する `read_timeout`
-/// （[`crate::limits::READ_TIMEOUT`]）は**個々の `read` 呼び出し**の待機上限
-/// にすぎない。[`read_head`]・[`read_body`] のように複数回の `read` を
-/// ループする経路でこの値をそのまま使い続けると、攻撃者が各回のタイムアウトが
-/// 切れる直前に 1 バイトずつ送り続けることで「読み取りは常に進んでいる」
-/// 状態を保ち続け、`WouldBlock`／`TimedOut` に到達せずループ全体の所要時間を
-/// 無期限に引き延ばせる。結果として [`crate::limits::MAX_CONNECTIONS`] の
-/// 接続枠を長時間占有し続けられる（Slowloris 型 DoS。読み取りタイムアウトが
-/// 個々の `read` 単位にしか効かず要求全体の期限にならない構造的欠陥）。
+/// 接続受理時に設定する [`crate::limits::READ_TIMEOUT`] は個々の `read` の待機
+/// 上限にすぎない。複数回 `read` をループする [`read_head`]・[`read_body`] で
+/// これだけに頼ると、1 バイトずつ送り続けるクライアントがループ全体を無期限に
+/// 引き延ばし、[`crate::limits::MAX_CONNECTIONS`] の接続枠を占有できる。
+/// そこで [`build_outcome`] が読み取り開始時刻からこの定数を絶対期限
+/// （[`Instant`]）へ 1 度だけ変換し、各 `read` の前に残り時間を
+/// `set_read_timeout` へ設定する（`protocol_dispatch::drain_and_close` と同じ
+/// パターン）。値は `READ_TIMEOUT` と同じ 30 秒で、新たなチューニング値を増やさない。
 ///
-/// 対策として [`build_outcome`] が要求の読み取り開始時刻を基準にこの定数を
-/// 1 度だけ絶対期限（[`Instant`]）へ変換し、[`read_head`]・[`read_body`] の
-/// 各 `read` 呼び出し**前**に「期限までの残り時間」を都度 `set_read_timeout`
-/// へ設定するループへ変更する（`protocol_dispatch::drain_and_close` と同じ
-/// パターン）。個々の `read` がどれだけ速く応答しても、ループ全体は必ずこの
-/// 期限内に完了するか、期限到達でタイムアウト同様に打ち切られる。値は接続
-/// 受理時に適用済みの [`crate::limits::READ_TIMEOUT`] と同じ 30 秒とし、
-/// 新たなチューニング可能値を増やさない。
-///
-/// production 経路（`http::listener::accept_loop_with_handler`）は
-/// [`crate::limits::READ_TIMEOUT`] そのものを [`handle_connection_with`] の
-/// `request_read_deadline` 引数へ渡すため（`main.rs` が `apply_read_timeout`
-/// と同じ値を両方へ渡す契約。[`handle_connection_with`] の doc 参照）、
-/// この定数自体は production 経路からは直接参照されない。本ファイルの
-/// 単体テスト（既定期限での検証）向けの命名済み定数として残す
-/// （`#[cfg(test)]` 外の doc コメントから意味づけを共有するため、
-/// テスト専用の `#[cfg(test)]` 定数へは分離しない）。
+/// production 経路は `READ_TIMEOUT` そのものを [`handle_connection_with`] の
+/// `request_read_deadline` 引数へ渡すため、この定数は単体テストの既定期限として
+/// だけ使う（doc から意味づけを共有するため `#[cfg(test)]` 定数へは分離しない）。
 #[cfg_attr(not(test), allow(dead_code))]
 const REQUEST_READ_DEADLINE: Duration = crate::limits::READ_TIMEOUT;
 
@@ -189,11 +92,8 @@ const REQUEST_READ_DEADLINE: Duration = crate::limits::READ_TIMEOUT;
 /// 残り時間が実質的に無い（1ms 以下）場合・`set_read_timeout` 自体が失敗した
 /// 場合は `None` を返し、呼び出し元は無応答クローズ（HTTP-11）へ倒す。
 ///
-/// [`read_head`]・[`read_body`] の読み取りループが共有する（`protocol_dispatch::
-/// drain_and_close` と同型のパターンをこの 1 関数へ集約し重複させない）。
-/// `S: WireStream` は平文 `TcpStream`・TLS 上の `TlsStream`（Issue #968）の
-/// 双方で同じロジックを走らせるための一般化（Issue #966 の `wire_stream`
-/// 抽象を HTTP 接続ハンドラへも適用する）。
+/// [`read_head`]・[`read_body`] の読み取りループが共有する
+/// （`protocol_dispatch::drain_and_close` と同型のパターン）。
 fn arm_read_timeout_for_deadline<S: WireStream>(stream: &mut S, deadline: Instant) -> Option<()> {
     let remaining = match deadline.checked_duration_since(Instant::now()) {
         Some(d) if d > Duration::from_millis(1) => d,
@@ -204,42 +104,20 @@ fn arm_read_timeout_for_deadline<S: WireStream>(stream: &mut S, deadline: Instan
 
 /// ヘッダ解析済み（＝`Content-Length` が既知）の状態で本文読み取り前に
 /// 拒否する経路（[`reject_if_expect`]・[`body::plan_body`] のいずれかが
-/// `Err` を返した場合）向けの読み捨て予算を求める（codex-review 再指摘・
-/// PR #810）。
+/// `Err` を返した場合）向けの読み捨て予算を求める。
 ///
-/// # 背景（先行修正 8d3ec05 が不十分だった理由）
+/// 予算は宣言済み本文長（`content_length`）から、[`read_head`] が頭と一緒に
+/// 既にバッファへ読み込み済みの本文先頭部分（`residual`。drain 不要）を
+/// 差し引いた残りとする。`content_length` は untrusted で
+/// [`body::MAX_BODY_LEN`] を上回りうる（`plan_body` は宣言長を切り詰めずに
+/// 拒否する）ため、受理上限（`MAX_BODY_LEN`）を予算に流用すると、巨大な宣言長の
+/// 拒否応答（413／`54000` 等）で読み捨てが早期に打ち切られ、未読データを残した
+/// `close` の TCP RST で応答自体が失われうる（モジュール doc の PoC-15 節と同じ懸念）。
 ///
-/// 先行修正は本予算を [`body::MAX_BODY_LEN`]（1 MiB）に固定していたが、
-/// `Content-Length` の宣言値そのもの（[`Headers::content_length`]）は
-/// untrusted な入力であり `MAX_BODY_LEN` を上回りうる（`plan_body` は宣言長が
-/// `MAX_BODY_LEN` を超えていることを理由に拒否するのであって、宣言長を
-/// `MAX_BODY_LEN` へ切り詰めるわけではない）。したがって「本文を受理できる
-/// 上限」（`MAX_BODY_LEN`）と「拒否後に読み捨てるべき未読データ量」は別の
-/// 量であり、前者を後者に流用すると、宣言長が `MAX_BODY_LEN` を超える
-/// 拒否応答（413／`54000` 等）でクライアントが実際にそれだけの量を送信中の
-/// 場合に読み捨てが打ち切られ、未読データを残した `close` による TCP RST
-/// で応答自体が失われうる（モジュール doc の PoC-15 節と同じ懸念）。
-///
-/// # 予算の求め方
-///
-/// 宣言済み本文長（`content_length`）から、[`read_head`] が要求の頭を
-/// 読み取る際に**既にバッファへ読み込み済み**の本文先頭部分（`residual`。
-/// ソケットからは読み取り済みのため drain 不要）を差し引いた残りを予算と
-/// する。`content_length` は untrusted なため上限を持たず（`MAX_BODY_LEN`
-/// を超えていてもそのまま使う）ため通常は `residual.len()` を上回り、
-/// その差分が予算になる。逆に `residual.len()` が `content_length` を
-/// 上回ること（例: `Content-Length: 1` かつ不正な `Content-Type` の
-/// 要求で本文 `abc` が頭の読み取り時点で既にバッファへ入っていた場合）
-/// もあり得る——超過分はいずれにせよ既にソケットから読み取り済みで
-/// drain の必要が無いため、`saturating_sub` が 0 を返すだけで正しい
-/// （本関数は「本文が宣言長を超える」ことを理由に拒否する経路ではなく、
-/// `reject_if_expect`／`plan_body` の拒否から呼ばれる。両者は
-/// `residual.len()` と `content_length` の大小関係を検査しない）。
-/// 宣言長が巨大な場合は事実上 `usize::MAX` に近い予算になり、
-/// [`HTTP_LINGER_DRAIN_FALLBACK_BUDGET`] と同じく
-/// [`LINGER_DRAIN_TIMEOUT`] のみが実質的な資源上限として働く
-/// （固定バッファ・時間制限は維持したまま、小さい固定上限への到達だけで
-/// 即座に打ち切らない設計。codex-review 指摘の修正方針どおり）。
+/// `residual.len()` が `content_length` を上回る場合は超過分が既に読み取り済みで
+/// drain 不要のため、`saturating_sub` が 0 を返すだけで正しい。宣言長が巨大な
+/// 場合は事実上 `usize::MAX` に近い予算になり、[`HTTP_LINGER_DRAIN_FALLBACK_BUDGET`]
+/// と同じく [`LINGER_DRAIN_TIMEOUT`] のみが実質的な資源上限として働く。
 fn drain_budget_after_headers(content_length: usize, residual: &[u8]) -> usize {
     content_length.saturating_sub(residual.len())
 }
@@ -447,11 +325,9 @@ fn build_outcome<S: WireStream, H: RequestHandler>(
     };
     let plan = match planned {
         Ok(plan) => plan,
-        // codex-review 再指摘（PR #810）の核心経路: `Content-Length` が
-        // `MAX_BODY_LEN` を超える・`Content-Type` 不正等で本文を 1 バイトも
-        // 読まずに拒否する場合、宣言長ぶんの未読データがまだソケットに
-        // 残っている（または残りうる）ため、`MAX_BODY_LEN` ではなく宣言長
-        // 基準の予算を使う。
+        // `Content-Length` が `MAX_BODY_LEN` を超える・`Content-Type` 不正等で
+        // 本文を 1 バイトも読まずに拒否する場合、宣言長ぶんの未読データが
+        // ソケットに残りうるため、`MAX_BODY_LEN` ではなく宣言長基準の予算を使う。
         Err(e) => {
             return Outcome::Respond {
                 bytes: frame_error_bytes(&e),
@@ -487,32 +363,21 @@ fn build_outcome<S: WireStream, H: RequestHandler>(
 
     // commit 成功から `handler.handle` が応答バイト列を返し終えるまでの区間を
     // 覆う RAII ガード（RECOVER-5 (3)。`crate::simple_query::execute_and_respond`
-    // が `ResponseBoundaryGuard` を使う契約と同じ機構を HTTP 側の書き込み経路
-    // （`insert` op。`crate::http::query::insert::execute` が
-    // `EngineCore::execute_bound_insert_in_session` 経由で commit する）にも
-    // 適用する（codex-review P1 指摘・PR #829）。
+    // と同じ機構を HTTP 側の書き込み経路〔`insert` op〕にも適用する）。
     //
-    // 本モジュール（`build_outcome`）は `handle_connection_with` の
-    // `catch_unwind` の**中身**として呼ばれる（モジュール doc「panic 非伝播と
-    // RECOVER-8（fail-fast）との関係」節参照）。production では
-    // `main.rs::run_server` が起動時に導入する `engine::recovery::fail_fast`
-    // の panic hook が unwind 前に `abort()` するためこの `catch_unwind` へは
-    // 実際には到達しないが、`fail_fast::install` を呼ばない**ライブラリ利用**
-    // （`wire-server` を lib として使う経路・テスト）では `catch_unwind` が
-    // panic を捕捉し、書き込み未着手のまま `500`／`ErrorClass::InternalError`
-    // へ縮退させてしまう（commit 済みの書き込みを通常失敗として応答する
-    // RECOVER-5 違反）。`ResponseBoundaryGuard::drop` は
-    // `std::thread::panicking()`（unwind 中かどうか）だけを見て
-    // `std::process::abort()` するため、`catch_unwind` に頼らず
-    // **`handler.handle` が unwind してこのスコープを抜ける時点**（＝
-    // `catch_unwind` が payload を捕捉するより前）で作用する。これにより
-    // `catch_unwind` の存在有無に関わらず、commit 成功後の panic は常に
-    // プロセス終了へ倒れる（`fail_fast` と同じ帰結を構造的に保証する）。
+    // 本関数は `handle_connection_with` の `catch_unwind` の中身として呼ばれる。
+    // production では `fail_fast` の panic hook が unwind 前に `abort()` するが、
+    // `fail_fast::install` を呼ばないライブラリ利用では `catch_unwind` が panic を
+    // 捕捉し、commit 済みの書き込みを通常の `500` へ縮退させてしまう
+    // （RECOVER-5 違反）。`ResponseBoundaryGuard::drop` は unwind 中
+    // （`std::thread::panicking()`）なら `std::process::abort()` するため、
+    // `handler.handle` が unwind してスコープを抜ける時点（`catch_unwind` が
+    // payload を捕捉するより前）で作用し、commit 成功後の panic は常に
+    // プロセス終了へ倒れる。
     //
-    // `_response_boundary` を `let _ = ...`（無名束縛）に書き換えると即座に
-    // drop され、この保護区間全体が無効化される（`ResponseBoundaryGuard` は
-    // `#[must_use]`。`handler.handle` の呼び出しを跨いで生存させるため必ず
-    // この名前付き束縛のまま保つ。`simple_query.rs` の同型コメント参照）。
+    // `let _ = ...`（無名束縛）にすると即座に drop され保護区間が無効化される
+    // （`ResponseBoundaryGuard` は `#[must_use]`）。`handler.handle` を跨いで
+    // 生存させるため必ず名前付き束縛のまま保つ。
     let _response_boundary = engine::recovery::commit_boundary::ResponseBoundaryGuard::new();
 
     // 本文（宣言長ぶん）は `read_body` が既に読み切っている。これ以上
@@ -901,7 +766,7 @@ fn frame_error_bytes(err: &FrameError) -> Vec<u8> {
 }
 
 /// 固定文言の `08P01`（`ErrorClass::ProtocolViolation`）応答バイト列を組み立てる
-/// 共通ヘルパ（codex-review 指摘・PR #810）。
+/// 共通ヘルパ。
 ///
 /// `reason` は呼び出し元ごとの内部的な検証境界名（例: `"request head
 /// bounds"`）であり、ワイヤへ送る `message` フィールドには使わない。
@@ -932,25 +797,18 @@ pub(crate) fn reject_too_many_connections(mut stream: TcpStream) {
 /// [`reject_too_many_connections`] の本体（`S: WireStream` で一般化）。平文
 /// `TcpStream` に加え、`crate::http::tls_transport::reject_or_close_over_limit`
 /// が TLS ハンドシェイク成功後の `TlsStream` へも同じ 503／`53300` 応答を
-/// 送るために呼ぶ（Issue #968 codex-review P1 是正: `--tls-mode allow` の
-/// 上限超過時、先頭バイトが TLS レコードでもハンドシェイクを完了してから
-/// 拒否応答を返す経路が必要という指摘）。
+/// 送るために呼ぶ（`--tls-mode allow` の上限超過時、先頭バイトが TLS レコード
+/// でもハンドシェイクを完了してから拒否応答を返す）。
 ///
-/// 書き込みタイムアウトは [`REJECT_WRITE_TIMEOUT`] を使う（拒否応答自体が
-/// accept ループのブロッキング点にならないよう小さく設定する契約を共有）。
-/// 書き込み失敗は無視する（拒否経路で新たなブロッキング点・panic を作らない
-/// ため）。
+/// 書き込みタイムアウトは [`REJECT_WRITE_TIMEOUT`] を使い、拒否応答自体が
+/// accept ループのブロッキング点にならないようにする。書き込み失敗は無視する
+/// （拒否経路で新たなブロッキング点・panic を作らないため）。
 ///
-/// 応答を `write_all` した直後に `shutdown(Both)` で即座に閉じるのではなく、
-/// [`respond_and_close`] と同じ「書き込み → 有界 lingering close（
-/// [`drain_and_close`]） → drop」の形にする（codex-review・Cursor Bugbot
-/// 指摘・Issue #968 是正）。呼び出し元（`tls_transport::serve_connection`／
-/// `reject_or_close_over_limit`）は応答判定のために先頭 1 バイトを `peek`
-/// 済みであり、そのバイト（および後続で既にパイプライン済みの要求バイト
-/// 列）が未読のまま `shutdown(Both)` すると、OS が未読データありの
-/// クローズを検知して TCP RST を送りうる（PoC-15 と同じ理屈）。RST を受けた
-/// クライアントは既に送出済みの 503 応答を読めないまま接続断と誤認する
-/// ため、`drain_and_close` で残データを有界に読み捨ててから戻る。
+/// 応答の書き込み後は [`respond_and_close`] と同じく有界 lingering close
+/// （[`drain_and_close`]）で閉じる。呼び出し元は応答判定のために先頭 1 バイトを
+/// `peek` 済みで、そのバイトや後続の要求バイト列が未読のまま `shutdown(Both)`
+/// すると OS が TCP RST を送りうる（PoC-15）。RST を受けたクライアントは送出済みの
+/// 503 応答を読めないまま接続断と誤認するため、残データを有界に読み捨ててから戻る。
 pub(crate) fn reject_too_many_connections_on<S: WireStream>(stream: &mut S) {
     let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
     let response = encode_reject_response();
@@ -1211,11 +1069,10 @@ mod tests {
             handle_connection_with(server, &PlaceholderRouter, REQUEST_READ_DEADLINE);
         });
 
-        // codex-review 再指摘（PR #810）の回帰: 宣言長（`declared`）と実際に
-        // 送信する量を一致させ、旧実装（`body::MAX_BODY_LEN`＝1 MiB 固定の
-        // drain 予算）なら 1 MiB を超えた時点で drain が打ち切られ、
-        // 未読データを残した `close` により送信スレッドが `write_all` の
-        // 失敗（`ECONNRESET`／`EPIPE`）を観測しうる量（2 MiB）を送る。
+        // 宣言長（`declared`）と実際に送信する量を一致させる。drain 予算が
+        // `body::MAX_BODY_LEN`（1 MiB）固定だと、1 MiB を超えた時点で drain が
+        // 打ち切られ、未読データを残した `close` により送信スレッドが
+        // `write_all` の失敗（`ECONNRESET`／`EPIPE`）を観測しうる量（2 MiB）を送る。
         let declared = 2 * 1024 * 1024usize;
         let header = format!(
             "POST /v1/query HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\n\r\n"
@@ -1226,9 +1083,8 @@ mod tests {
             let chunk = vec![b'a'; 8192];
             let chunks = declared / chunk.len();
             for _ in 0..chunks {
-                // 修正後の実装は宣言長基準の drain 予算（実質無制限。1 秒の
-                // 時間制限のみが上限）を使うため、送信側は 1 度も
-                // エラーを観測せずに送り切れるはずである。
+                // drain 予算は宣言長基準（実質無制限。1 秒の時間制限のみが
+                // 上限）のため、送信側は 1 度もエラーを観測せずに送り切れる。
                 client
                     .write_all(&chunk)
                     .expect("send full declared body without error");
@@ -1244,7 +1100,7 @@ mod tests {
         handle.join().expect("handler thread must not panic");
     }
 
-    /// codex-review 再指摘（PR #810）の回帰: 宣言長が `MAX_BODY_LEN` を
+    /// 回帰: 宣言長が `MAX_BODY_LEN` を
     /// 大幅に超える（実際には送らない）場合でも、実送信分（数 MiB）は
     /// 予算計算（`content_length.saturating_sub(residual.len())`）が
     /// 事実上無制限になるため drain され、応答が失われない。
@@ -1376,7 +1232,7 @@ mod tests {
         handle.join().expect("handler thread must not panic");
     }
 
-    /// Slowloris 回帰テスト（codex-review 再指摘・PR #810）: 要求の頭を
+    /// Slowloris 回帰テスト: 要求の頭を
     /// 1 バイトずつ、個々の `read` タイムアウトより短い間隔で送り続ける
     /// クライアントは、どの 1 回の `read` もタイムアウトしないため
     /// [`arm_read_timeout_for_deadline`] が無ければ無期限に接続枠を
@@ -1412,7 +1268,7 @@ mod tests {
         handle.join().expect("handler thread must not panic");
     }
 
-    /// Slowloris 回帰テスト（codex-review 再指摘・PR #810）: 宣言済み本文
+    /// Slowloris 回帰テスト: 宣言済み本文
     /// （`Content-Length`）を 1 バイトずつ、個々の `read` タイムアウトより
     /// 短い間隔で送り続けるクライアントに対しても、要求全体の絶対期限に
     /// 到達し次第、無応答クローズへ倒れることを固定する
@@ -1583,8 +1439,7 @@ mod tests {
     /// `reject_or_close_over_limit` の呼び出し元は先頭バイトを `peek` した
     /// だけで、要求本体は未読のままこの関数へ渡す契約）は、クライアントが
     /// 既に要求バイト列を送信済み（サーバー未読）の状態でも 503 応答を
-    /// 完全に読める形で返すこと（Issue #968 codex-review・Cursor Bugbot
-    /// 指摘の回帰防止: `write_all` 直後に未読データを残したまま
+    /// 完全に読める形で返すこと（`write_all` 直後に未読データを残したまま
     /// `shutdown(Both)` すると OS が TCP RST を送りうり、クライアントが
     /// 送出済みの 503 応答を読めなくなる）。
     #[test]

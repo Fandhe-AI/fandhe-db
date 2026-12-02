@@ -1,28 +1,21 @@
-//! HTTP ヘッダ部（要求行直後の `name: value` 行群と終端空行）の解析。
+//! HTTP ヘッダ部（要求行直後の `name: value` 行群と終端空行）の解析
+//! （TASK-173。ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア HTTP-2, HTTP-11）。
 //!
-//! [`crate::http::request::parse_request_line`] が返す `consumed` オフセット
-//! 以降（要求行を除いたバイト列の先頭）を受け取り、終端空行（`\r\n\r\n` の
-//! 2 個目の `\r\n`）までを 1 回で解析する純関数を提供する。ストリームからの
-//! 有界読み取り・EOF 判断は呼び出し元（Issue #747 の接続ハンドラ）が担い、
-//! 本モジュールが返す `consumed`（ヘッダ部先頭からの消費バイト数）は本文の
-//! 開始位置を指す。後続の `Content-Type`・本文長検証（Issue #742）・
-//! `Authorization` の解釈（`crate::http::session::bearer`。Issue #753・#754）・`Idempotency-Key` の取り出し
-//! （`crate::http::idempotency_key`。Issue #2063）はいずれも [`Headers::get_single`] 等
-//! 本モジュールの公開 API 経由でヘッダへアクセスする。
+//! [`crate::http::request::parse_request_line`] が返す `consumed` 以降を受け取り、
+//! 終端空行までを 1 回で解析する純関数を提供する。ストリームからの有界読み取り・
+//! EOF 判断は呼び出し元（接続ハンドラ）が担い、返す `consumed` は本文の開始位置を
+//! 指す。後続の `Content-Type`・本文長検証・`Authorization`
+//! （`crate::http::session::bearer`）・`Idempotency-Key`
+//! （`crate::http::idempotency_key`）の取り出しは [`Headers::get_single`] 等の公開 API を通す。
 //!
-//! ヘッダ部合計バイト数・個数の上限（[`MAX_HEADER_SECTION_LEN`]・
-//! [`MAX_HEADER_COUNT`]）は実行時設定・CLI での緩和経路を持たない固定定数
-//! （[`crate::http::request::MAX_REQUEST_LINE_LEN`] と同じ方針）。
-//! `Content-Length` は必須・一意（同値の重複も拒否）・digits-only とし、
-//! `Transfer-Encoding` は値を問わず拒否することで、CL.TE／TE.CL 型の
+//! ヘッダ部のバイト数・個数の上限（[`MAX_HEADER_SECTION_LEN`]・[`MAX_HEADER_COUNT`]）は
+//! 実行時設定・CLI で緩められない固定定数。`Content-Length` は必須・一意（同値の重複も
+//! 拒否）・digits-only、`Transfer-Encoding` は値を問わず拒否し、CL.TE／TE.CL 型の
 //! request smuggling を構造的に排除する（HTTP-2, HTTP-11）。
 //!
-//! 受信データ経路のため `unwrap`/`expect`/添字アクセス（`[]`）を用いず、
-//! `get()`・`checked_*` で処理する。`Headers` は固定長配列（`Vec` を使わない）
-//! でヒープ確保を行わず、名前・値は入力バッファからの借用のみを保持する。
-//!
-//! 対応: TASK-173（ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア HTTP-2,
-//! HTTP-11）。
+//! 受信データ経路のため `unwrap`/`expect`/添字アクセス（`[]`）を用いず `get()`・
+//! `checked_*` で処理する。`Headers` は固定長配列でヒープ確保を行わず、名前・値は
+//! 入力バッファからの借用のみを保持する。
 
 use crate::framing::FrameError;
 use crate::http::request::find_crlf_within;

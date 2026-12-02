@@ -1,29 +1,19 @@
-//! NoSQL 表層の HTTPS 終端（Issue #968・親 #941・TASK-228。対象ビヘイビア
-//! WIRE-9・HTTP-10）が要求読み取りの絶対期限（Slowloris 対策・受入基準 2）を
-//! TLS 上でも平文と同じに保つための、`crate::wire_stream::WireStream` の
-//! 薄いラッパー。
+//! TLS 上でも要求読み取りの絶対期限（Slowloris 対策）を平文と同じに保つための、
+//! `crate::wire_stream::WireStream` の薄いラッパー（TASK-228。対象ビヘイビア
+//! WIRE-9・HTTP-10）。
 //!
-//! `crate::http::conn` は `read_head`／`read_body` の各 `read` 呼び出し**前**
-//! に一度だけ「絶対期限までの残り時間」を [`WireStream::set_read_timeout`]
-//! で設定する（`arm_read_timeout_for_deadline`）。平文 `TcpStream` はこの
-//! 1 呼び出しがそのまま 1 回の `read` システムコールに対応するため、これで
-//! 期限が正しく効く。
+//! `crate::http::conn` は各 `read` の前に「絶対期限までの残り時間」を
+//! [`WireStream::set_read_timeout`] で 1 度設定する（`arm_read_timeout_for_deadline`）。
+//! 平文 `TcpStream` ではこれが 1 回の `read` システムコールに対応するが、
+//! [`crate::tls::stream::TlsStream::read`] は 1 レコードがそろうまで内部で
+//! `inner.read` をループし、設定済みのソケットタイムアウトを各反復で使い回す。
+//! 相手が 1 レコードを期限ぎりぎりの間隔で 1 バイトずつ送ると、外側の 1 回の
+//! `read` が際限なく延びうる（設計記録: `docs/design/tls-wire-connection.md` H8）。
 //!
-//! しかし [`crate::tls::stream::TlsStream::read`] は 1 レコード分がそろう
-//! まで内部で `inner.read` を複数回ループする（push 型のレコード読み取り。
-//! `tls::stream` モジュール doc 参照）。`conn` 側が呼び出し前に設定した
-//! ソケットタイムアウトは固定値のまま内部ループの各反復で使い回されるため、
-//! 相手が 1 レコードの中身を期限ぎりぎりの間隔で 1 バイトずつ送り続けると、
-//! 外側から見た 1 回の `read` 呼び出しが「レコード長 × タイムアウト値」まで
-//! 際限なく延びうる（Slowloris の変種。設計記録:
-//! `docs/design/tls-wire-connection.md`「HTTPS 表層（#968）」H8）。
-//!
-//! [`DeadlineStream`] は `TlsStream::new` へ渡す前に生 `TcpStream` を包み、
-//! `set_read_timeout` を絶対時刻（[`Instant`]）へ変換して保持する。以後の
-//! `Read::read` 呼び出し（`TlsStream` の内部ループから複数回呼ばれるものを
-//! 含む）の直前に毎回「残り時間」を下位ソケットへ再設定してから読むため、
-//! 内部ループの各反復が同じ絶対期限で正しく打ち切られる。`Write`・
-//! その他の `WireStream` 操作はすべて下位へそのまま委譲する（挙動を変えない）。
+//! [`DeadlineStream`] は `TlsStream::new` に渡す前の生 `TcpStream` を包み、
+//! `set_read_timeout` を絶対時刻（[`Instant`]）で保持して、`Read::read` の
+//! 直前（内部ループの各反復を含む）に毎回残り時間を下位ソケットへ再設定する。
+//! `Write`・その他の `WireStream` 操作は下位へそのまま委譲する。
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
