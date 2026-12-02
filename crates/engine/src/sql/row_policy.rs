@@ -1,7 +1,6 @@
 //! 利用者定義の行セキュリティポリシー（`CREATE POLICY ... USING`）を読み取り・UPDATE・DELETE の対象行選択へ
-//! 適用する評価段（RLS-13 のポインタ、Issue #2276。設計記録: `docs/design/row-security-policy-composition.md`）。
+//! 適用する評価段（RLS-13。設計記録: `docs/design/row-security-policy-composition.md`）。
 //!
-//! 役割と責務境界:
 //! - 各実行器（`sql::scan`・`sql::aggregate`・`sql::group_by`・`sql::window`・`sql::relation_snapshot`、
 //!   `tenant` の述語形 DML 列挙・id 形 DML・`core` の点取得）が、行を読むのと同じスナップショットから
 //!   [`resolve_row_policy`] で [`BoundRowPolicy`] を 1 回だけ解決し、各行へ [`BoundRowPolicy::passes`] を
@@ -9,16 +8,14 @@
 //!   ポリシーは常にテナント境界の内側で AND され、行を狭めることしかできない。
 //! - ポリシーは文の `WHERE` の AST へ混ぜない。混ぜると、評価順（利用者のエラーを起こしうる式が先に走ると
 //!   隠れた行の存在がエラーで推測できる）と台帳の内容ハッシュ（文の AST から出す）の両方が崩れるため。
-//!   式の評価は `sql::where_tree` の既存評価器を再利用し、第 2 の評価器は作らない。
+//!   式の評価は `sql::where_tree` の既存評価器を再利用する。
 //! - 合成規則は PostgreSQL 17 と同じ。`(PERMISSIVE の OR) AND RESTRICTIVE の AND`、適用される PERMISSIVE が
 //!   1 件も無ければ全行拒否、式の NULL は偽。式を省略した PERMISSIVE は TRUE の分岐として OR に加わる。
 //! - 所有者の扱いは暫定で、常に「所有者ではない」として適用する（狭める側＝fail-closed）。初期ロールの
 //!   `BYPASSRLS`・所有者除外・`row_security` は #2278 がこの前段へ足す。
-//!
-//! ランキング付き検索（距離順・ハイブリッド。#2279）は `sql::exec` の行フック（`on_visible_row`）が
-//! RLS 段の直後で適用する。キャッシュはテナント境界だけの内容のまま保ち、ポリシーは問い合わせごとの
-//! 候補マスクとして掛ける。適用できない経路（Rust API の検索・`USING PLAN` の辞書構築）は、適用表に限り
-//! [`reject_if_policies_apply`] で固定文言の `0A000` として拒否し、ポリシーを黙って素通りさせない。
+//! - ランキング付き検索（距離順・ハイブリッド）は `sql::exec` の行フック（`on_visible_row`）が RLS 段の
+//!   直後で適用する。適用できない経路（Rust API の検索・`USING PLAN` の辞書構築）は、適用表に限り
+//!   [`reject_if_policies_apply`] で固定文言の `0A000` として拒否し、ポリシーを黙って素通りさせない。
 
 use crate::catalog::policy::{list_policies_in_source, PolicyCommand, PolicyDef};
 use crate::catalog::row_security::row_security_state_in_txn;

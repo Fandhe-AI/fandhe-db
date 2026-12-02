@@ -1,26 +1,21 @@
-//! WHERE の行値比較 `(e1, ..., en) <op> (f1, ..., fn)` の評価（対象ビヘイビア: SQL-9。
-//! 親 Issue #3254・本 Issue #3256）。
+//! WHERE の行値比較 `(e1, ..., en) <op> (f1, ..., fn)` の評価（SQL-9。Issue #3256）。
 //!
-//! 役割と責務境界:
 //! - 構文段（`sql::allowlist`）が生成した [`WherePredicate::RowCompare`] を、束縛段
-//!   （`sql::parser::bind_where_predicates_recursive`）の入口で既存の述語木
-//!   （`Expression(Expr::Binary)` の葉・`Or`・連言）へ展開する。以降は通常の比較と同じ束縛・評価経路を
-//!   通るため、第 2 の評価器は作らず、成分の型照合・NUMERIC の宣言的レーンへの書き換えも通常の比較と
-//!   構成上一致する（`sql::where_tree` の契約を維持）。
+//!   （`sql::parser::bind_where_predicates_recursive`）の入口で既存の述語木（`Expression(Expr::Binary)`
+//!   の葉・`Or`・連言）へ展開する。以降は通常の比較と同じ束縛・評価経路を通り、第 2 の評価器は作らない
+//!   （成分の型照合・NUMERIC の宣言的レーンへの書き換えも通常の比較と一致。`sql::where_tree` の契約を維持）。
 //! - 文字列の組み立ても再解析もしない（AST の複製のみ）。
-//! - 拡張クエリの成分 `$n`（Issue #3257）は Bind 後の実値（検証済みリテラル 1 トークン）で同じ展開を通る。
-//!   Parse・Describe は相手列の型で有効な型付きダミー（`sql::params::row_compare_dummy_token`。`core.rs` が
-//!   構造検証 parse へ渡す）で検証し、展開で生成した葉は実リテラルとして検証される（序数の機構には触れない）。
+//! - 拡張クエリの成分 `$n` は Bind 後の実値（検証済みリテラル 1 トークン）で同じ展開を通る。Parse・
+//!   Describe は相手列の型で有効な型付きダミー（`sql::params::row_compare_dummy_token`）で検証し、
+//!   展開で生成した葉は実リテラルとして検証される（序数の機構には触れない）。
 //!
 //! 展開規則（Kleene 三値論理で厳密に同値。`s` は厳密側の演算子、`t` は元の演算子）:
 //! - `=`: 成分ごとの `=` の連言。
 //! - `<>`: 上の連言の否定（`where_negation::negate_conjunction`。成分ごとの `<>` の `OR`）。
-//! - 辞書式（`<`・`<=`・`>`・`>=`）: 成分列を前半 A・後半 B に二分し
-//!   `R_t(AB) = R_s(A) OR (EQ(A) AND R_t(B))` を再帰する。A に決定成分があれば、非 NULL なら `EQ(A)` が
-//!   FALSE で `R_s(A)` がそのまま結果になり、NULL なら `R_s(A)` も右辺も FALSE か NULL なので結果は NULL。
-//!   A が全部等しければ `R_s(A)` は FALSE・`EQ(A)` は TRUE で `R_t(B)` になる。
-//!   均衡分割のため `Or` の入れ子は高々 ⌈log2 n⌉、比較数は n + (n/2)·log2 n で、既存の
-//!   式ノード予算（`54000`）と群の深さ上限の内側に収まる。
+//! - 辞書式（`<`・`<=`・`>`・`>=`）: 成分列を前半 A・後半 B に二分し `R_t(AB) = R_s(A) OR (EQ(A) AND R_t(B))`
+//!   を再帰する。A に決定成分があれば、非 NULL なら `R_s(A)` がそのまま結果で、NULL なら結果は NULL。A が
+//!   全部等しければ `R_t(B)` になる。均衡分割のため `Or` の入れ子は高々 ⌈log2 n⌉、比較数は
+//!   n + (n/2)·log2 n で、既存の式ノード予算（`54000`）と群の深さ上限の内側に収まる。
 
 use crate::sql::allowlist::{SqlSurfaceError, WherePredicate};
 use crate::sql::udf_call::{ArrayCmpOp, BinOp, Expr};

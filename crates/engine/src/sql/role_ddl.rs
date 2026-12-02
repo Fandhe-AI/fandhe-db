@@ -1,30 +1,23 @@
-//! `CREATE ROLE`／`CREATE USER`／`DROP ROLE`／`ALTER ROLE`／`SET ROLE`／`RESET ROLE` の実行本体（SQL-39 の
-//! ポインタ、Issue #1962・#1963。設計記録: `docs/design/role-privilege-model.md`）。
+//! `CREATE/DROP/ALTER ROLE`・`CREATE USER`・`SET ROLE`・`RESET ROLE` の実行本体（SQL-39・`docs/design/role-privilege-model.md`）。
 //!
-//! 役割: 構造検証済みの文（`sql::allowlist::{ValidatedCreateRole, ValidatedDropRole}`）をロールカタログ
+//! 構造検証済みの文（`sql::allowlist::{ValidatedCreateRole, ValidatedDropRole}`）をロールカタログ
 //! （`catalog::role`）への書き込みへ写し、`CatalogError` を SQLSTATE の契約へ写像する。呼び出し元は
-//! `core.rs` の `ParsedSql::{CreateRole, DropRole}` 腕で、DDL 権限ゲート（`sql::ddl::require_ddl_permission`。
-//! 権限なしは対象の有無を問わず `42501`）を通過した後にだけ来る（明示トランザクション内は共有 write txn の上で同じ本体を実行する。Issue #3316）。
-//! `CREATEROLE`／`ADMIN OPTION` による判定への差し替えは #1966・#1971 の担当で、それまでは DDL 権限ゲートで
-//! 代替する（ポリシー DDL と同じ方針）。`ALTER ROLE` も同じゲートを通過した後にだけ来る。
+//! `core.rs` の `ParsedSql::{CreateRole, DropRole}` 腕で、DDL 権限ゲート（`sql::ddl::
+//! require_ddl_permission`。権限なしは対象の有無を問わず `42501`）を通過した後にだけ来る（`ALTER ROLE`
+//! も同じ）。`CREATEROLE`／`ADMIN OPTION` による判定は #1966・#1971 の担当で、それまでは DDL 権限
+//! ゲートで代替する。
 //!
-//! `SET ROLE`（Issue #1963）: DDL 権限ゲートは通らない。認可は「セッションのロール（`session_role_id`）から
-//! `SET` 真のメンバーシップの経路で対象へ到達できるか」だけで決まり（ADR D4）、変えるのは
-//! `SessionState::current_role_id` だけ（テナントの可視範囲・`ddl_allowed`・`session_role_id` は不変）。
-//! ロール未束縛のセッションは、カタログ照会・名前解決より前に `42501`（主体の無いセッションにロールの
-//! 有無を示さない。fail-closed）。`RESET ROLE`・`SET ROLE NONE` は現在のロールをセッションのロールへ戻す。
-//!
-//! パスワード: 平文は SCRAM-SHA-256 検証子（`engine::crypto::scram_verifier`。wire-server の認証と同一形式）
-//! にして保存し、平文は保存もエラー応答への反映もしない。salt は CSPRNG（`crypto::random`）で作り、乱数源が
-//! 読めなければロールを作らない（fail-closed）。
-//!
-//! ログイン名対応表（Issue #2233）: ロールの作成・削除・改名は `catalog::role` が同じ txn で対応表
-//! （修飾子は `tenant_id` から決定的に導出）を更新する。認証（wire-server の SCRAM）が対応表から検証子・
-//! `VALID UNTIL`・`CONNECTION LIMIT` を引く。`VALID UNTIL` のリテラルはここでセッションの TimeZone により
-//! UTC マイクロ秒へ解決する（`'infinity'` は期限なし）。
-//!
-//! テナント境界（P0）: scope は呼び出し元が渡す検証済みの `tenant_id` だけ。他テナントのロールは不在と
-//! 同じ経路・同じ `42704` になる。エラー文言は固定で、内部 ID・tenant_id・依存元・パスワードを含めない。
+//! - `SET ROLE`: DDL 権限ゲートは通らない。認可は「セッションのロール（`session_role_id`）から `SET`
+//!   真のメンバーシップの経路で対象へ到達できるか」だけで決まり（ADR D4）、変えるのは
+//!   `SessionState::current_role_id` だけ。ロール未束縛のセッションは、カタログ照会・名前解決より前に
+//!   `42501`（ロールの有無を示さない。fail-closed）。`RESET ROLE`・`SET ROLE NONE` は現在のロールを
+//!   セッションのロールへ戻す。
+//! - パスワード: SCRAM-SHA-256 検証子（`engine::crypto::scram_verifier`）にして保存し、平文は保存も
+//!   エラー応答への反映もしない。salt は CSPRNG で作り、乱数源が読めなければロールを作らない。
+//! - ログイン名対応表: ロールの作成・削除・改名は `catalog::role` が同じ txn で更新する。`VALID UNTIL`
+//!   のリテラルはセッションの TimeZone で UTC マイクロ秒へ解決する（`'infinity'` は期限なし）。
+//! - テナント境界（P0）: scope は呼び出し元が渡す検証済みの `tenant_id` だけ。他テナントのロールは
+//!   不在と同じ経路・同じ `42704`。エラー文言は固定で内部 ID・tenant_id・依存元・パスワードを含めない。
 
 use crate::catalog::role::membership_apply::{MembershipChangeError, NewRoleMemberships};
 use crate::catalog::role::{
