@@ -1,44 +1,30 @@
-//! セッション変数 `search_path`（未修飾名の解決順と作成先 SCHEMA の決定）。TABLE-27・Issue #1715。
-//! 設計判断は ADR `docs/design/schema-tenant-namespace.md` の D5・D6・D11 と §10 のポインタ。
-//!
-//! # 責務境界
-//!
-//! - 値の型と構文検証（[`SearchPath`]・要素数と要素長の上限・`$user` と組み込み SCHEMA の正規化）
-//! - `SHOW search_path` の表示（PostgreSQL の `quote_identifier` 相当）
-//! - 未修飾のテーブル参照が `public` を見失うセッションでの参照ゲート（[`check_unqualified_refs`]）
-//! - 作成系 DDL の作成先の判定（[`creation_target`]）
-//!
-//! 呼び出し元: `sql::allowlist` の `SET`／`RESET`／`SHOW` 構文解析（値の検証）、`core::EngineCore` の
-//! 実行腕（セッションへの代入・表示）、`core::EngineCore::parse_tokens_gated` ほか文字列入口
-//! （参照ゲート）、永続オブジェクトを作る各実行腕（作成先）、`wire-server` の handshake
+//! セッション変数 `search_path`（未修飾名の解決順と作成先 SCHEMA の決定。TABLE-27）。設計判断は
+//! ADR `docs/design/schema-tenant-namespace.md` の D5・D6・D11 と §10。値の型と構文検証（[`SearchPath`]・
+//! 要素数と要素長の上限・`$user` と組み込み SCHEMA の正規化）、`SHOW` の表示、参照ゲート
+//! （[`check_unqualified_refs`]）、作成先の判定（[`creation_target`]）を担う。呼び出し元は
+//! `sql::allowlist` の `SET`／`RESET`／`SHOW` 構文解析、`core::EngineCore` の実行腕と文字列入口、
+//! 永続オブジェクトを作る各実行腕、`wire-server` の handshake
 //! （[`crate::sql::mode::SessionState::set_session_user`]）。
 //!
-//! # 現時点で実際に変わる挙動
+//! # 解決の挙動
 //!
-//! - 読み取り先頭の文（SELECT 系・VIEW 参照）の未修飾名は、path の要素順に自テナントの SCHEMA まで
-//!   含めて解決し、見つかれば内部キー（`#<schema_id>.<name>`）へ置換して修飾名 `q1.x` と同じ経路に乗せる
-//!   （[`resolve_path_refs`]。Issue #3195）。一時表が最優先で、`public` は裸の名前の存在で判定し、
-//!   USAGE の無い SCHEMA・不在の SCHEMA・組み込み要素は飛ばす。
-//! - 読み取り以外の文（DML・DDL・`COPY`）の未修飾名も同じ規則で解決し、修飾名と同じ内部キーへ置換する
-//!   （Issue #3196）。作成系 DDL の作成対象名は path の先頭の要素に置く（自テナントの SCHEMA なら内部キー、
-//!   `public` なら裸のまま。[`creation_target`]・[`resolve_statement_refs`]）。作成先の SCHEMA は USAGE が無ければ
-//!   飛ばさず `42501`。拡張クエリ（Parse・Bind・Describe）も Parse で同じ規則で解決し、Bind・Describe の時点の
-//!   path・カタログで再解決する（Issue #3197。`core::EngineCore::refresh_prepared_in_txn`）。`ALTER TABLE t SET SCHEMA ..` の未修飾の対象も同じ書き換えで修飾形と同じ経路に乗る（#3198・#3199）。
-//!   ENUM 型（`CREATE TYPE`・`DROP TYPE`）も同じ規則に乗る（Issue #3288）。未修飾の `CREATE TYPE` は path 先頭の
-//!   SCHEMA へ作り、未修飾の `DROP TYPE` は型の名前空間（[`NameKind::Type`]。表・ビューとは別）で path を引く
-//!   （共有 `public` の同名の型を取り違えて落とさない）。MATERIALIZED VIEW も表・ビューと同じ解決に乗る
-//!   （Issue #3287）。SCHEMA 配置が未対応の作成は、path 先頭が SCHEMA なら `public` へ黙って作らず `0A000`。
-//! - 一時表以外の未修飾名が解決できず、実効 path に `public` が含まれなければ `42P01`、作成先が
-//!   組み込み SCHEMA・`pg_temp` になる文は `0A000`、どの要素にも作れなければ `3F000`。
-//! - 自テナントの SCHEMA が path に無い既定のセッション（username 無し）はカタログを引かない。wire の
-//!   既定セッションは `$user` の SCHEMA 1 件の get だけが文ごとに増える。
+//! - 未修飾名は path の要素順に自テナントの SCHEMA まで含めて解決し、見つかれば内部キー
+//!   （`#<schema_id>.<name>`）へ置換して修飾名と同じ経路に乗せる（[`resolve_path_refs`]・
+//!   [`resolve_statement_refs`]）。一時表が最優先で、`public` は裸の名前の存在で判定し、USAGE の無い
+//!   SCHEMA・不在の SCHEMA・組み込み要素は飛ばす。ENUM 型は表・ビューと別の名前空間（[`NameKind::Type`]）
+//!   で引く。拡張クエリは Parse で解決し、Bind・Describe の時点の path・カタログで再解決する。
+//! - 作成系 DDL の作成対象名は path の先頭の要素に置く（自テナントの SCHEMA なら内部キー、`public` なら
+//!   裸のまま）。作成先の SCHEMA は USAGE が無ければ飛ばさず `42501`。SCHEMA 配置が未対応の作成は、
+//!   path 先頭が SCHEMA なら `public` へ黙って作らず `0A000`。
+//! - 一時表以外の未修飾名が解決できず実効 path に `public` が無ければ `42P01`、作成先が組み込み SCHEMA・
+//!   `pg_temp` になる文は `0A000`、どの要素にも作れなければ `3F000`。自テナントの SCHEMA が path に無い
+//!   既定のセッション（username 無し）はカタログを引かない。
 //!
 //! # セキュリティ
 //!
 //! - 要素数・要素長はアロケーション前に上限検査する（`22023`）。入力値はエラーへ反射しない。
-//! - 解決の照会は `(呼び出し元テナント, 名前)` だけで、他テナントの SCHEMA は存在しない名前と
-//!   同じに扱う（`42P01` の文言は利用者が書いた名前だけ）。参照ゲート（[`check_unqualified_refs`]）自体は
-//!   カタログを引かない。
+//! - 解決の照会は `(呼び出し元テナント, 名前)` だけで、他テナントの SCHEMA は存在しない名前と同じに
+//!   扱う（`42P01` の文言は利用者が書いた名前だけ）。参照ゲートはカタログを引かない。
 //! - 書き換えは権限ゲートより前（`core::EngineCore::parse_tokens_gated` の先頭）に行い、ACL 検査と実行が
 //!   同じ対象を見る。免除形（権限の無い DDL・未束縛の `GRANT`／`REVOKE` 等）は `42501` を先に返すため
 //!   解決も検出もしない（[`gate_exempt`]）。

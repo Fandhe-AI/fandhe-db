@@ -1,45 +1,25 @@
-//! 読み取り経路の入力源の抽象 [`ReadSource`]（SQL-31・TASK-221、Issue #1179）。
+//! 読み取り経路の入力源の抽象 [`ReadSource`]（SQL-31）。
 //!
-//! 明示トランザクション内の読み取りが自トランザクションの未 commit 変更を見られる
-//! ようにするための最小の抽象。redb の確定済みスナップショット
-//! （[`redb::ReadTransaction`]）と、明示トランザクションが保持する共有書き込み
-//! トランザクション（[`redb::WriteTransaction`]。自身の未 commit 書き込みを読める）
-//! の双方を、`sql::scan`・`sql::aggregate`・`sql::join`・`arena`・`rls`・`catalog` の
-//! 読み取り本体が同じコードで扱えるようにする。呼び出し元は
-//! `core::EngineCore::execute_in_active_txn`（dirty テーブルがあるとき書き込み
-//! トランザクション、なければ従来どおり確定済みスナップショットを渡す）と、
-//! 従来の autocommit 読み取り経路（常に確定済みスナップショット。挙動不変）。
+//! 明示トランザクション内の読み取りが自トランザクションの未 commit 変更を見られるようにする最小の抽象。
+//! redb の確定済みスナップショット（[`redb::ReadTransaction`]）と、明示トランザクションが保持する共有書き込み
+//! トランザクション（[`redb::WriteTransaction`]）を、`sql::scan` 等の読み取り本体が同じコードで扱えるようにする。
+//! 呼び出し元は `core::EngineCore::execute_in_active_txn`（dirty テーブルがあれば書き込みトランザクション、
+//! なければ確定済みスナップショットを渡す）と autocommit 読み取り経路。
 //!
-//! ## キャッシュの構造的ゲート（P0）
+//! # キャッシュの構造的ゲート（P0）
 //!
-//! テーブル世代をキーにしたキャッシュ（`arena_cache`・`hnsw_cache`・`sparse_cache`・
-//! `visible_cache`・`scalar_index`）は、未 commit の内容から作ったエントリを
-//! 共有してはならない。ROLLBACK したトランザクションのテーブル世代は、次に
-//! commit される別の書き込みで再利用されるため、未 commit の行から作った
-//! エントリが後で確定済みデータとして別セッション（別テナントを含む）へ返る
-//! 恐れがあるためである。そこで各キャッシュ経路は具体型 `&redb::ReadTransaction`
-//! のまま残し、[`ReadSource::snapshot`] が `Some`（＝確定済みスナップショット）の
-//! ときだけ呼べる構造にする。`WriteTransaction` では `None` を返し、読み取り本体は
-//! キャッシュなしの brute-force 経路へ落ちる。
+//! テーブル世代をキーにしたキャッシュ（`arena_cache`・`hnsw_cache`・`sparse_cache`・`visible_cache`・
+//! `scalar_index`）は、未 commit の内容から作ったエントリを共有してはならない。ROLLBACK したトランザクションの
+//! テーブル世代は次に commit される別の書き込みで再利用されるため、未 commit の行から作ったエントリが
+//! 確定済みデータとして別セッション（別テナントを含む）へ返る恐れがある。そこで各キャッシュ経路は具体型
+//! `&redb::ReadTransaction` のまま残し、[`ReadSource::snapshot`] が `Some`（確定済みスナップショット）のときだけ
+//! 呼べる構造にする。`WriteTransaction` では `None` を返し、読み取り本体はキャッシュなしの brute-force 経路へ落ちる。
 //!
-//! ## 同一テーブルの二重オープン
-//!
-//! 書き込みトランザクションでは、同一テーブルへ同時に 2 つ目のハンドルを開くと
-//! `TableAlreadyOpen` になる（確定済みスナップショットでは起きない）。読み取り本体は
-//! ハンドルを重ねない構造になっている: サブクエリは外側の走査より前に解決し終える、
-//! 自己 JOIN は `relation_snapshot` がテーブル名で 1 つのスナップショットを共有する、
-//! 書き込みトランザクション由来では投影の遅延（`DeferredScalars::Redb` による行
-//! テーブルの再オープン）を使わない。万一重なった場合は `Internal`（fail-closed）に
-//! 写像され、トランザクションは `Failed` になる。
-//!
-//! ## 副作用の禁止
-//!
-//! redb の `WriteTransaction::open_table` は存在しないテーブルを**作成**する。読み取りの
-//! つもりで空の索引・台帳テーブルが作られ COMMIT で永続化されるのを避けるため、
-//! `WriteTransaction` 実装は `list_tables` で存在を確認してから開き、無ければ
-//! `TableError::TableDoesNotExist` を返す（`ReadTransaction` と同じ契約）。
-//! [`ExistenceCachedWriteTxn`] は存在確認だけを 1 回の名前解決内で共有する派生で、書き込みを挟まない
-//! 呼び出しの中でのみ使う（Issue #3673）。
+//! 書き込みトランザクションで同一テーブルの 2 つ目のハンドルを同時に開くと `TableAlreadyOpen` になるため、
+//! 読み取り本体はハンドルを重ねない（重なれば `Internal`〔fail-closed〕になり、トランザクションは `Failed` になる）。
+//! また redb の `WriteTransaction::open_table` は存在しないテーブルを**作成**するので、`WriteTransaction` 実装は
+//! `list_tables` で存在を確認し、無ければ `TableError::TableDoesNotExist` を返す（`ReadTransaction` と同じ契約）。
+//! [`ExistenceCachedWriteTxn`] は存在確認だけを 1 回の名前解決内で共有し、書き込みを挟まない呼び出しの中でのみ使う。
 
 use std::borrow::Borrow;
 use std::ops::RangeBounds;

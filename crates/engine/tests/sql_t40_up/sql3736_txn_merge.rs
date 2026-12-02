@@ -1249,7 +1249,8 @@ fn three_tenants_do_not_cross_through_extended_merge() {
             assert!(dump.contains("777"), "{dump}");
         }
         // 存在しない表を指す拡張クエリは、他テナントの定義・行の有無に依らない。
-        for name in ["nope"] {
+        {
+            let name = "nope";
             let sql =
                 format!("MERGE INTO {name} USING u ON {name}.id = u.id WHEN MATCHED THEN DELETE");
             let mut txn = core.new_session_transaction();

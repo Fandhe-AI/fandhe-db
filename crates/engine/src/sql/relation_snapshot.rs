@@ -1,24 +1,18 @@
-//! 実行計画の複数テーブル対応基盤（SQL-28・RLS-10、TASK-212、Issue #924）その 3:
-//! テーブル単位の RLS 可視スナップショットと、それを複数テーブル横断で束ねる
-//! [`MultiRelationSnapshot`]。
+//! 実行計画の複数テーブル対応基盤（SQL-28・RLS-10、Issue #924）その 3:
+//! テーブル単位の RLS 可視スナップショットと、それを束ねる [`MultiRelationSnapshot`]。
 //!
-//! [`crate::sql::visible_cache::VisibleSnapshot`]（Issue #478）は行キーの `id`
-//! だけを保持するが、物理キーは `(tenant_id, id)`（TABLE-12）であり、1 つの
-//! `PolicyContext` が複数テナントの `Public` 行を見得るため `id` 単独では行を
-//! 一意に識別できない。本モジュールの [`RelationSnapshot`] は `(tenant_id, id)`
-//! を保持し、複数テーブルの結果を突き合わせる際に行を取り違えないようにする
-//! 基盤として用意した。ただし `INNER JOIN`（Issue #925。`sql::join`）は結合に
-//! 列の値そのものを必要とするため、`(tenant_id, id)` しか持たない本基盤を
-//! 使うと値取得のための 2 回目の点照会走査が必要になり、既存の広域取得経路
-//! （1 パスで RLS・WHERE・値取得を終える）より非効率になる。そのため
-//! `EngineCore` への結線は見送っている（`docs/design/inner-join.md`「基盤の
-//! 申し送り項目の扱い」節参照。キャッシュによる最適化は後続の検討事項）。
+//! [`crate::sql::visible_cache::VisibleSnapshot`] は行キーの `id` だけを保持するが、物理キーは
+//! `(tenant_id, id)`（TABLE-12）で、1 つの `PolicyContext` が複数テナントの `Public` 行を見得る
+//! ため `id` 単独では行を一意に識別できない。[`RelationSnapshot`] は `(tenant_id, id)` を保持し、
+//! 複数テーブルの結果を突き合わせる際に行を取り違えないようにする。
 //!
-//! 構築は本モジュール自身が担う（呼び出し元の既存走査へ相乗りする
-//! `VisibleSnapshotBuilder` とは異なり、複数テーブル対応の新規エントリ
-//! ポイントのため）。走査順序は [`crate::sql::aggregate`] の走査規律
-//! （ヘッダのみデコード → 可視性判定 → tenant 整合検査 → dim・metadata の
-//! 構造検証 → スカラー列の構造検証）と同一にする。
+//! `INNER JOIN`（`sql::join`）は列の値そのものを必要とし、本基盤では値取得に 2 回目の点照会
+//! 走査が要る（既存の 1 パス経路より非効率）ため、`EngineCore` への結線は見送っている
+//! （`docs/design/inner-join.md`「基盤の申し送り項目の扱い」節参照）。
+//!
+//! 構築は本モジュール自身が担う。走査順序は [`crate::sql::aggregate`] の走査規律
+//! （ヘッダのみデコード → 可視性判定 → tenant 整合検査 → dim・metadata の構造検証 →
+//! スカラー列の構造検証）と同一にする。
 
 use crate::catalog::{self, TableSchema};
 use crate::policy::PolicyContext;
@@ -143,14 +137,10 @@ impl RelationSnapshot {
                     }
                 }
 
-                // レビュー指摘対応（PR #1104 Cursor Bugbot Medium）: dim/metadata の
-                // 枠検証（`decode_row_dim_and_metadata_borrowed`）は presence・長さ・
-                // バッファ境界のみを見る。列単位のスカラーペイロード（`TEXT` の
-                // UTF-8 妥当性・宣言長上限等）はここでは未検証のままで、既存の
-                // `sql::aggregate` の `DecodeTier::Fast` 経路（PR #369）が必須の
-                // fail-closed 破損検知として課している検証と揃える必要がある。
-                // `crate::row_codec::validate_scalar_columns`（検証専用・`Vec`
-                // 確保なし）で同じ構造検証を通す。
+                // dim/metadata の枠検証は presence・長さ・バッファ境界のみを見るため、列単位の
+                // スカラーペイロード（`TEXT` の UTF-8 妥当性・宣言長上限等）を
+                // `validate_scalar_columns`（検証専用・`Vec` 確保なし）で検証する。
+                // `sql::aggregate` の `DecodeTier::Fast` 経路の fail-closed 検証と揃える。
                 crate::row_codec::validate_scalar_columns(table, metadata)?;
 
                 // POLICY 段（RLS-13・Issue #2276）: テナント境界の内側。通らない行は存在しない行と同じ
@@ -200,14 +190,10 @@ impl RelationSnapshot {
 }
 
 impl ApproxHeapBytes for RelationSnapshot {
-    /// `GenerationKeyedCache` の容量判定用の概算バイト量（レビュー指摘対応・
-    /// PR #1104 codex P2）。旧実装は各要素のテナント ID 文字数と `u64` の 8 byte
-    /// しか数えておらず、`String` 自体のスタック表現（ptr/len/cap、64bit で
-    /// `size_of::<String>() == 24`）・`Vec` 側の確保済み容量（`len()` ではなく
-    /// `capacity()`。amortized 成長で未使用の余剰容量を含む）を無視していた。
-    /// 短いテナント ID の行が大量にあると実使用量が `total_bytes_limit` を
-    /// 超えても保持され続けてしまう（`rls.rs::PrefilterSnapshot::approx_heap_bytes`
-    /// と同じ「`capacity()` 基準・保守的に上振れ」方針に揃える）。
+    /// `GenerationKeyedCache` の容量判定用の概算バイト量。`rls.rs::PrefilterSnapshot::
+    /// approx_heap_bytes` と同じ「`capacity()` 基準・保守的に上振れ」方針で、`String` 自体の
+    /// スタック表現（`size_of::<String>() == 24`）と `Vec` の確保済み容量（`len()` ではなく
+    /// `capacity()`）を含める。短いテナント ID の行が大量でも `total_bytes_limit` が効く。
     ///
     /// - `visible_rows` バッキング配列: `capacity() * size_of::<(String, u64)>()`
     ///   （`(String, u64)` タプルのスタック部分。`String` の管理領域込み）
@@ -254,31 +240,22 @@ impl MultiRelationSnapshot {
 /// 後続の検討事項のまま。
 pub type RelationSnapshotCache = GenerationKeyedCache<RelationSnapshot>;
 
-/// 複数テーブルの RLS 可視スナップショットを、同一 `read_txn`・同一 `ctx` から
-/// **独立に**解決する（SQL-28・RLS-10）。
+/// 複数テーブルの RLS 可視スナップショットを、同一 `read_txn`・同一 `ctx` から**独立に**解決する
+/// （SQL-28・RLS-10）。
 ///
 /// 1. 参照数の上限（[`MAX_TABLE_REFS`]）を検証する
-/// 2. 行を走査する前に、`read_txn` から全テーブルの世代を
-///    [`TableGenerationKey::capture`] で確定させる（キャッシュヒット判定・
-///    整合性判定の唯一の世代源泉）
-/// 3. 各 `relations` 要素について `table_ref.table()`（世代キーの元）と
-///    `schema.name`（実走査対象。`catalog::user_rows_table_name` の解決元）の
-///    一致を検証する（不一致は `Internal` で fail-closed。誤った組が渡されると
-///    別テーブルの内容が誤ったテーブルの世代キーでキャッシュされ RLS 可視集合が
-///    汚染されるため）
-/// 4. テーブルごとにキャッシュ（[`RelationSnapshotCache`]）を単一テーブル鍵で
-///    引く。ミスしたらそのテーブルだけ走査して構築し `insert` する
-/// 5. 自己結合（同じテーブル名を複数回参照）は同じ `Arc` を共有する
+/// 2. 行を走査する前に全テーブルの世代を [`TableGenerationKey::capture`] で確定する
+///    （キャッシュヒット判定・整合性判定の唯一の世代源泉）
+/// 3. 各要素の `table_ref.table()`（世代キーの元）と `schema.name`（実走査対象）の一致を検証する。
+///    不一致は `Internal` で fail-closed（別テーブルの内容が誤った世代キーでキャッシュされ、
+///    RLS 可視集合が汚染されるため）
+/// 4. テーブルごとにキャッシュ（[`RelationSnapshotCache`]）を単一テーブル鍵で引き、ミスした
+///    テーブルだけ走査・構築して `insert` する
+/// 5. 自己結合（同じテーブル名の複数参照）は同じ `Arc` を共有する
 ///
-/// `ctx` はサーバー側で導出済みのものだけを受け取り、クライアント指定の値を
-/// 受け取る引数は設けない（呼び出し元の責務）。
-///
-/// `cache`: `Some((storage, cache))` のときだけキャッシュを利用する。
-/// `storage` はキャッシュの `insert`/`lookup` が世代を再読取するためだけに
-/// 使う（既存の [`crate::sql::arena_cache::SqlArenaCache`] 等と同じ理由）。
-/// キャッシュを使わない呼び出し（`None`）は `read_txn` だけで完結し、
-/// `execute_aggregate`（`sql::aggregate`。`Storage` を要求しない公開 API の
-/// 既存流儀）と同じ形になる。
+/// `ctx` はサーバー側で導出済みのものだけを受け取る（クライアント指定の値を受ける引数は無い。
+/// 呼び出し元の責務）。`cache` が `Some((storage, cache))` のときだけキャッシュを使い、`storage` は
+/// 世代の再読取専用。`None` は `read_txn` だけで完結する（`execute_aggregate` と同じ形）。
 pub fn resolve_relation_snapshots(
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
@@ -322,7 +299,7 @@ pub fn resolve_relation_snapshots(
         // プログラム的検証を行う（`.claude/rules/security.md` テナント境界・fail-closed）。
         // 直下の重複排除ショートカットより **前** に検証すること: 自己結合等で同一
         // テーブル名を複数回参照する要素があると、ショートカットが先にあった場合
-        // 2 件目以降がこの検証を経ずに `Ok` になってしまう（レビュー指摘）。
+        // 2 件目以降がこの検証を経ずに `Ok` になってしまう。
         if table_ref.table() != schema.name {
             return Err(SqlSurfaceError::Internal {
                 detail: "relation snapshot table reference mismatch".to_string(),
@@ -534,9 +511,7 @@ mod tests {
         assert!(resolve_relation_snapshots(&read_txn, &c, &relations, None).is_err());
     }
 
-    /// 取り違え検証は先頭要素でも検出する（レビュー指摘の回帰: 検証がショート
-    /// カットより後に置かれていた旧実装でも先頭要素では偶然検出できていたが、
-    /// 併せて固定する）。
+    /// 取り違え検証は先頭要素でも検出する。
     #[test]
     fn rejects_mismatched_schema_in_first_slot() {
         let path = unique_db_path("relation-snapshot-mismatch-first");
@@ -559,12 +534,11 @@ mod tests {
         let _ = schema_a;
     }
 
-    /// レビュー指摘の再現ケース: 同一テーブル名を複数回参照する要素（自己結合の
-    /// 別名違い）で、2 件目が重複排除ショートカットにより取り違え検証を素通り
-    /// して `Ok` になっていた回帰を固定する。`relations` は
+    /// 同一テーブル名を複数回参照する要素（自己結合の別名違い）でも、2 件目が重複排除
+    /// ショートカットで取り違え検証を素通りしない。`relations` は
     /// `[(TableRef::with_alias("a","x"), &schema_a), (TableRef::with_alias("a","y"), &schema_b)]`
-    /// で、2 件目の `table_ref.table() == "a"` に対して `schema_b`（`name == "b"`）が
-    /// 渡されているため取り違えとして拒否されるべき。
+    /// で、2 件目の `table_ref.table() == "a"` に `schema_b`（`name == "b"`）が渡されるため
+    /// 取り違えとして拒否される。
     #[test]
     fn rejects_mismatched_schema_after_duplicate_table_name() {
         let path = unique_db_path("relation-snapshot-mismatch-dup");
@@ -603,14 +577,11 @@ mod tests {
         storage::bump_generation_and_commit(write_txn).expect("commit");
     }
 
-    /// レビュー指摘の回帰（PR #1104 Cursor Bugbot Medium）: `RelationSnapshot::build`
-    /// は dim・metadata の枠検証は通すが、列単位のスカラーペイロード検証
-    /// （`row_codec::validate_scalar_columns`）を経ていなかったため、枠は正しいが
-    /// `TEXT` 列に不正 UTF-8 を含む破損行が可視として記録され `resolve` が成功
-    /// してしまっていた。`sql::aggregate` の同種回帰テスト
-    /// （`count_star_still_fails_closed_on_corrupted_metadata_with_no_scalar_reference`）
-    /// と同じ破損手順（妥当な `Text` 値の末尾バイトを不正 UTF-8 の単独継続バイトへ
-    /// 書き換え）で固定する。
+    /// `RelationSnapshot::build` は dim・metadata の枠検証に加え、列単位のスカラーペイロード検証
+    /// （`row_codec::validate_scalar_columns`）を経る。枠は正しいが `TEXT` 列に不正 UTF-8 を含む
+    /// 破損行は fail-closed になる。`sql::aggregate` の同種テスト
+    /// （`count_star_still_fails_closed_on_corrupted_metadata_with_no_scalar_reference`）と同じ
+    /// 破損手順（末尾バイトを不正 UTF-8 の単独継続バイトへ書き換え）で固定する。
     #[test]
     fn build_fails_closed_on_row_with_corrupted_scalar_metadata() {
         let path = unique_db_path("relation-snapshot-corrupt-metadata");
@@ -656,12 +627,8 @@ mod tests {
         );
     }
 
-    /// レビュー指摘の回帰（PR #1104 codex P2）: `approx_heap_bytes` がテナント ID の
-    /// 文字数と `u64` の 8 byte しか数えず、`String`／`Vec` の管理領域・確保容量を
-    /// 無視していたため、短いテナント ID の行が大量にあると `GenerationKeyedCache`
-    /// の `total_bytes_limit` が実効しない問題を固定する。旧実装の見積り方式
-    /// （`len()` 基準）より必ず大きい値になり、かつ `(String, u64)` タプル 1 つ分の
-    /// サイズ以上という保守的な下限を満たすことを確認する。
+    /// `approx_heap_bytes` は `String`／`Vec` の管理領域・確保容量を含む。`len()` 基準の見積りより
+    /// 必ず大きく、`(String, u64)` タプル 1 つ分以上という保守的な下限を満たすことを固定する。
     #[test]
     fn approx_heap_bytes_accounts_for_string_and_vec_capacity_overhead() {
         let path = unique_db_path("relation-snapshot-heap-bytes");

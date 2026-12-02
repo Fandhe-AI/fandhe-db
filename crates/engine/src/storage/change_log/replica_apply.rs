@@ -1,29 +1,23 @@
-//! レプリカ側の変更ログ適用（Issue #2174・ポインタ: RECOVER-15。方式の記録は
-//! `docs/design/replication-streaming.md`、レコード形式は `docs/design/change-log-pitr.md` の D3）。
+//! レプリカ側の変更ログ適用（RECOVER-15。方式は `docs/design/replication-streaming.md`、
+//! レコード形式は `docs/design/change-log-pitr.md` の D3）。
 //!
-//! # 役割と責務境界
+//! wire-server のレプリカ受信ループ（`wire_server::replica`）が、プライマリから受け取ったレコード
+//! （`change_log` 表の値そのまま）を、レプリカ自身の DB へ **commit 番号（LSN）順に原子的に**適用する。
+//! 接続・フレーム・再接続・終了コードは wire-server が担い、engine は「受け取った列が適用先に続くか」の
+//! 検査と適用だけを担う。
 //!
-//! wire-server のレプリカ受信ループ（`wire_server::replica`）が、プライマリのストリーミング送信側から
-//! 受け取ったレコード（`change_log` 表の値そのまま）を、レプリカ自身の DB へ **commit 番号（LSN）順に
-//! 原子的に**適用する。接続・フレーム・再接続・終了コードは wire-server が担い、engine は
-//! 「受け取った列が適用先に続くか」の検査と適用だけを担う。
-//!
-//! - **適用位置 = `storage_generation`**。1 レコードは 1 commit で、本体に世代表の更新を含む。適用・
-//!   `change_log` 表への追記・世代の更新が同一 redb トランザクションで確定するため、別の位置表は持たず、
-//!   再開位置は [`Storage::replica_applied_lsn`] を読むだけで得られる（クラッシュ一貫性は commit が担保）
-//! - **レプリカは変更ログを有効にしないまま開く**（`Storage::open` のみ）。ベースのコピーは変更ログを
-//!   一度有効にした DB なので、通常の書き込みは `54000`（`DisabledOnEnabledDb`）で拒否される。
-//!   適用だけが専用の入口（`Storage::begin_replica_apply_txn`）を通る
-//! - **バッチ原子性**: 渡された列は 1 つの書き込みトランザクションで適用する。1 件でも不整合なら
-//!   全体を abort し、何も適用しない（読み手には常にコミット境界の状態だけが見える）
-//! - **冪等**: 適用済み（`lsn <=` 開始時の世代）のレコードは、`change_log` 表の同じ LSN の行と
-//!   バイト一致なら読み飛ばし、不一致は分岐として [`ReplicaApplyError::Diverged`] で停止する
+//! - **適用位置 = `storage_generation`**。適用・`change_log` 表への追記・世代の更新が同一 redb
+//!   トランザクションで確定するため、別の位置表は持たず、再開位置は [`Storage::replica_applied_lsn`] で得られる
+//! - **変更ログを有効にしないまま開く**（`Storage::open` のみ）。通常の書き込みは `54000`
+//!   （`DisabledOnEnabledDb`）で拒否され、適用だけが専用の入口（`Storage::begin_replica_apply_txn`）を通る
+//! - **バッチ原子性**: 渡された列は 1 つの書き込みトランザクションで適用し、1 件でも不整合なら全体を abort する
+//! - **冪等**: 適用済み（`lsn <=` 開始時の世代）のレコードは、`change_log` 表の同じ LSN の行とバイト一致なら
+//!   読み飛ばし、不一致は分岐として [`ReplicaApplyError::Diverged`] で停止する
 //! - **fail-closed**: 欠番・順序違反・`prev_lsn` 不一致・フレームの LSN とヘッダの不一致・DB 識別子／
 //!   timeline／版数の不一致・チェックサム不正・適用不能なレコードは適用せず停止する
 //!
-//! 再利用: 1 レコード分の検査と本体の適用は `incremental`（ファイル再生）と共通の関数を使う。
-//! エラー文言は固定の英語で、LSN・表名・行値・パスを含まない。durability は `Immediate` の保守 commit
-//! （`recovery::commit_boundary::commit_maintenance`）で、呼び出し側は commit 後に ack を送る。
+//! 1 レコード分の検査と本体の適用は `incremental` と共通の関数を使う。エラー文言は固定の英語で、LSN・表名・
+//! 行値・パスを含まない。durability は `Immediate` の保守 commit で、呼び出し側は commit 後に ack を送る。
 
 use std::collections::BTreeSet;
 

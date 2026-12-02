@@ -2529,6 +2529,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING` の拡張クエリは #3828、`MERGE` の拡張クエリは #3829 で受理。
 - テスト: sql3718・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
 
+**Issue #3828（feat(engine): DDL 済みの Tx で `DELETE ... USING` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3828 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 変更: `DELETE ... USING` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe` の再利用）、`simple_query_only_after_ddl_form` から `DeleteUsing` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す（`RETURNING` つきで基準が無い文は `0A000`。PG17 は受理。意図的な厳しい側の差）。
+- 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3713）、Bind 済み portal（#3822。意図的な差）。`MERGE` の拡張クエリは #3829。
+- テスト: sql3735・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
+
 **Issue #3829（feat(engine): DDL 済みの Tx で `MERGE` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3829 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 - 変更: `MERGE` の Describe・再解決・Parse 時の基準列を、Execute と同じ共有 write txn からの束縛（`describe_merge_writer`）へ切り替え、`simple_query_only_after_ddl_form` から `Merge` を外した（同じコミット）。writer を得られない永続 `MERGE` は確定済みカタログへ落とさず `0A000`。
@@ -2585,6 +2591,13 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 内側の `now()` は Tx 開始時刻に揃えた。期限は行ループで効くことを確認点の掃引で固定した。
 - CTAS を未対応の例にしていた拒否固定 4 本は `DROP MATERIALIZED VIEW IF EXISTS`（受け皿 #3703）へ差し替えた。
 - 対象外: #3859・#3860・#3861・#3863・#3703。一時表の CTAS は autocommit でも未対応で `intentional:` とした。
+
+### Issue #3860: DDL を積んだ後の Tx の `CREATE TABLE ... AS`
+
+- `create_table_as_body` の出力列の導出と ENUM の解決を、DDL 済みの Tx では共有 write txn から読む（`after_ddl`）。内側の形は `INSERT ... SELECT` の内側と判定を共有し、ルーチンを呼ぶ定数 SELECT だけ拒否する（`check_post_ddl_ctas_inner`）。
+- 許可リストに CTAS を足した。`removed`・SCHEMA の DDL・権限系 DDL の後は従来の固定文言の `0A000`。同名の再作成は `removed` の印を立てる。拡張クエリは従来どおり拒否（受け皿 #3697）。
+- テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`。設計記録は `explicit-transaction.md` の「#3860 の実装記録」。
+- 対象外: #3861・#3863・#3769・#3693・#3700・#3713・#3697・#3703。
 
 **Issue #3859（feat(engine): Tx 内の CREATE TABLE ... AS で USING OPERATION_ID・IF NOT EXISTS・WITH NO DATA を受理する。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3859 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 

@@ -114,11 +114,11 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log/archive.rs", 1306), // 確認用ファイル名の移設（-10 行）で追随。 Issue #3094（一時名の掃除の追加）で追随（旧: 1170）。Issue #3103（SegmentReader::open の fd 基準化）で追随（旧: 1219）。base 取り込みで +1 行（1226 から）
     // Issue #3093: `Storage::disable_change_log` の保守 commit。削除するのは `change_log`・`change_log_meta`
     // 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/change_log/disable.rs", 165),
+    ("storage/change_log/disable.rs", 163),
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 131),
+    ("storage/change_log/promote.rs", 124),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
@@ -129,7 +129,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
-    ("storage/change_log/replica_apply.rs", 219), // Issue #2176 で追随（旧: 214）
+    ("storage/change_log/replica_apply.rs", 213), // Issue #2176 で追随（旧: 214）
     ("storage/change_log.rs", 1989), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
     ("storage/change_log.rs", 1997), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
     ("recovery/panic_hook.rs", 376),
@@ -550,13 +550,13 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3607（SCHEMA 配下の表の Tx 内 CREATE TABLE の印の追加。+17 行）でさらに移動（旧: 2942）。同上。
     // Issue #3726（schema_changed の印を追加のみと削除・改名に分ける。+27 行）でさらに移動（旧: 2979）。書き込み内容・commit の意味は不変。
     // Issue #3709（ROLLBACK TO の取り込み状態の復元。+1 行）でさらに移動（旧: 3006）。同上。
-    ("sql/transaction.rs", 3027),
+    ("sql/transaction.rs", 2991),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
     // 開いているトランザクションに積んだ変更だけで、本箇所自体は新たな `user_rows/{table}` 書き込みを
     // 行わない。一時 DB の世代は一時コア専用のキャッシュ（永続コアと共有しない）だけが読む。 Issue #2879（`committed_read` の追加。+8 行）の行追加で移動（旧: 264）。
-    ("sql/temp_rows.rs", 272),
+    ("sql/temp_rows.rs", 221),
     // Issue #1129（分割実行 DML の取り消し）: 取り消し済み記録への縮小（`partitioned_job::
     // cancel_in_txn`）はジョブ表（`PARTITIONED_JOB_TABLE`・索引表）だけを書き、
     // `CATALOG_TABLE`／`user_rows/{table}` のいずれにも触れない（commit 済みチャンクの行は
@@ -733,14 +733,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
     ("core/insert_select_exec.rs", 1041),
     ("core/insert_select_exec.rs", 1173),
-    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 182 行は `finish_ctas_txn` の commit。
+    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 189 行は `finish_ctas_txn` の commit。
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 182),
-    // 同ファイルの 660 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
+    ("core/ctas_exec.rs", 189),
+    // 同ファイルの 680 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 660),
+    ("core/ctas_exec.rs", 680),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ

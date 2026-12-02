@@ -1,33 +1,23 @@
-//! 未アーカイブの変更ログ量の上限と、超過時の書き込み拒否（RECOVER-14 (2)・Issue #3091）。
+//! 未アーカイブの変更ログ量の上限と、超過時の書き込み拒否（RECOVER-14 (2)）。
 //!
-//! アーカイブが滞る（アーカイブ先の障害・容量不足・書き込みゲートの飢餓）と、水位（`archived_lsn`）より
-//! 後のレコードが `change_log` 表に際限なく溜まる。本モジュールは上限（件数・バイト）を測り、
-//! 「この commit を加える前」の量が上限以上なら、[`super::CaptureSession::prepare`] が
-//! `StorageError::CommitFootprintUnrecordable`（`wire_code` は `54000`）で commit 前に拒否できるようにする。
-//! 拒否は durable な書き込みの前に起こるので、世代・レコード・データは確定しない（fail-closed）。
-//! アーカイブが水位を進めれば、次の commit から自動で再開する。
-//!
-//! # 測り方（prepare で O(1)）
+//! アーカイブが滞ると、水位（`archived_lsn`）より後のレコードが `change_log` 表に際限なく溜まる。
+//! 本モジュールは上限（件数・バイト）を prepare で O(1) に測り、「この commit を加える前」の量が上限以上なら
+//! [`super::CaptureSession::prepare`] が `StorageError::CommitFootprintUnrecordable`（`wire_code` は `54000`）で
+//! commit 前に拒否できるようにする。拒否は durable な書き込みの前なので世代・レコード・データは確定しない
+//! （fail-closed）。アーカイブが水位を進めれば、次の commit から自動で再開する。
 //!
 //! - 件数: LSN は連続し 1 commit が 1 レコードなので、`(g_c - 1) - 水位` で求める（状態を持たない）
-//! - バイト: メタ表の `unarchived_bytes`（LSN が `(水位, stamp]` の行の値の長さの合計）と、
-//!   合計が何番目の LSN まで数えたかを示す `unarchived_bytes_lsn`（stamp）。利用者 commit が行を
-//!   足す同じトランザクションで更新し、保守 commit が水位を進めるときに書き出した本体バイト数を引く。
-//!   stamp が無い・不正・`g_c - 1` と合わない（prepare を通らない経路で行が増えた・復元・上限を
-//!   設定していなかった期間）ときは `(水位, g_c - 1]` を走査して数え直す
+//! - バイト: メタ表の `unarchived_bytes`（LSN が `(水位, stamp]` の行の値の長さの合計）と、合計が数えた
+//!   LSN を示す `unarchived_bytes_lsn`（stamp）。利用者 commit が行を足すトランザクションで更新し、
+//!   保守 commit が水位を進めるときに本体バイト数を引く。stamp が無い・不正・`g_c - 1` と合わないときは
+//!   `(水位, g_c - 1]` を走査して数え直す
 //!
-//! 上限を設定していない（既定の）`Storage` は本モジュールを呼ばず、メタ表を読みも書きもしない。
-//!
-//! # 呼び出し元
-//!
-//! - `CaptureSession::prepare`（[`admit`]・[`account`]）: 利用者の commit の前段
-//! - `archive::maintenance_commit`（[`on_watermark_advance`]）・`archive::run_cycle`（[`at_limit`]）:
-//!   アーカイブの保守 commit。上限に達しているときは書き込みゲートを譲らず通常の書き込みと並んで取る
-//!   （拒否された書き手の再試行が続いても、水位を進める保守 commit が飢えないようにする）
-//! - `Storage::change_log_unarchived_status`: 運用者向けの照会（テナントのセッションには出さない）
-//!
-//! 他テナントの書き込み量を推測させないため、クライアントへのエラーは他の拒否と同じ `54000` の
-//! 固定文言のままで、件数・LSN は stderr にも出さない。
+//! 上限を設定していない（既定の）`Storage` は本モジュールを呼ばず、メタ表を読み書きもしない。
+//! 呼び出し元は `CaptureSession::prepare`（[`admit`]・[`account`]）、アーカイブの保守 commit
+//! （`maintenance_commit` の [`on_watermark_advance`]・`run_cycle` の [`at_limit`]）、運用者向けの照会
+//! `Storage::change_log_unarchived_status`。上限到達時の保守 commit は書き込みゲートを譲らず通常の書き込みと
+//! 並んで取り、拒否された書き手の再試行で水位を進める保守 commit が飢えないようにする。
+//! 他テナントの書き込み量を推測させないため、エラーは `54000` の固定文言で、件数・LSN は stderr にも出さない。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

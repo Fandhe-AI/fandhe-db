@@ -1,102 +1,23 @@
-//! WHERE 句のサブクエリ（`IN (SELECT ...)`・`NOT IN`・`EXISTS`・`NOT EXISTS`・
-//! 値位置のスカラーサブクエリ `<col> <op> (SELECT ...)`）を実行前に解決する
-//! （Issue #927・#1191・SQL-29 (a)・RLS-10 (b)・TASK-213）。
+//! WHERE 句のサブクエリ（`IN`・`NOT IN`・`EXISTS`・`NOT EXISTS`・スカラー `<col> <op> (SELECT ...)`）
+//! を実行前に解決する（Issue #927・#1191・SQL-29 (a)・RLS-10 (b)・TASK-213）。詳細は
+//! `docs/design/sql-subquery.md`。
 //!
-//! 責務境界: `sql::allowlist::Parser` が構文的に受理した
-//! [`WherePredicate::InSubquery`]／[`WherePredicate::Exists`]／
-//! [`WherePredicate::ScalarSubqueryCompare`]（およびそれらを包む
-//! [`WherePredicate::Not`]。内側の生トークン列を保持するのみで未評価）を、
-//! `core.rs` の `Statement::Scan`／`Statement::Aggregate` 実行アームが束縛
-//! （`sql::parser::bind_scan`／`bind_aggregate`）の**前**に本モジュールへ渡す。
-//! 内側は外側と同じ `PolicyContext`（RLS 暗黙適用）・同じ `read_txn`（同一
-//! スナップショット）で `sql::allowlist::validate_sql_tokens_with_subquery_ctx` →
-//! `sql::parser::bind_scan`（集計内側は `bind_aggregate`）→ 既存の実行器という、
-//! 通常の SELECT と完全に同じ経路で実行し、結果を具体的な `WherePredicate`
-//! （`Or`／`Equality`／`InList`／`Compare`／`Expression` 等）へ書き換える。これにより
-//! `sql::where_tree`・`sql::parser::bind_where_predicates` は一切変更せず、
-//! サブクエリを含まない文と同じ評価器を再利用する（CLAUDE.md「委譲方針」＝第 2 の
-//! 評価器を作らない）。スカラーサブクエリの結果は「同じ列型で `col <op> <リテラル>`
-//! と書いたときにパーサーが生成する AST」と同一形へ書き換える。
-//!
-//! 対応する内側の形:
-//! - `IN`／`NOT IN`／`EXISTS`／`NOT EXISTS`: `SELECT <単一列> FROM <table> [WHERE ...]
-//!   [LIMIT <n>]`（広域取得＝[`Statement::Scan`]）のみ。`LIMIT` の省略・`LIMIT ALL` も
-//!   受理する（Issue #1853・SQL-29・SQL-34。上限の扱いは下記）。
-//! - スカラー: 上記に加え、単一集計項目の集計形（[`Statement::Aggregate`]。
-//!   `GROUP BY` の有無を問わず `LIMIT` 不要）。
-//! - `<col> <op> ANY|SOME|ALL (SELECT ...)`（Issue #1855・SQL-61 (3)）: 内側の形は `IN` と
-//!   同じ。`= ANY`／`<> ALL` は `IN`／`NOT IN` へ委譲し、それ以外は内側の値集合の境界値
-//!   （最小・最大）との比較へ書き換える（空集合・NULL を含む集合・外側値 NULL の三値論理は
-//!   [`resolve_quantified_compare`] 参照）。
-//!
-//! ランキング付き検索 SELECT・集合演算・JOIN・
-//! 内側自身の投影位置スカラーサブクエリは `42601`（`docs/design/sql-subquery.md` 参照）。
-//!
-//! 投影位置のスカラーサブクエリ（Issue #1352。外側は広域取得 SELECT のみ）は
-//! [`resolve_scalar_projection_items`] が内側を実行して列メタデータと値（0 行は NULL）へ
-//! 解決し、[`merge_scalar_projection_items`] が外側の走査結果へ SELECT リスト上の位置で
-//! 合流する。内側が 2 行以上なら外側の結果が 1 行以上のときだけ `21000`。
-//! 内側 WHERE に入れ子のスカラーサブクエリの `21000` も同様に外側の行数判明まで遅延する（Issue #1432）。
-//!
-//! 相関サブクエリ（内側が外側の列を参照する形）は束縛前の静的走査で外側スコープへ束縛する
-//! （PostgreSQL の名前解決順と同じく、内側スキーマに無く外側のいずれかのスコープに有る列名を
-//! 相関参照とみなす。どこにも無い名前は従来どおり内側の束縛が `42703`〔未定義列。Issue #2332〕で
-//! 拒否する）。外側スコープは `outer_scopes`（末尾が直近の外側）としてネストの深さ分を引き回す。
-//! 相関 `EXISTS`／`NOT EXISTS`（Issue #1842・#1843・SQL-61）は、内側 `WHERE` の連言を等価キー・残余・内側だけの
-//! 条件へ分解して（`sql::correlated_exists`）内側を 1 回だけ実体化し、外側の行ごとに判定する内部専用の葉
-//! （[`WherePredicate::CorrelatedExists`]。ハッシュ半結合、残余があれば行ごとの再評価。
-//! `sql::join::semi`）へ書き換える。`NOT EXISTS` は同じプローブの判定を反転した反結合として扱う。
-//! 相関 `IN`／`NOT IN`（Issue #1844）も同じ分解・実体化を使い、肯定形は対象ペア `(y, x)` を等価キーへ
-//! 足した半結合、`NOT IN` は NULL を考慮した反結合（`ProbeKind::NotIn`）へ書き換える
-//! （[`resolve_in_predicate`]）。集計形の相関スカラー（Issue #1846。単一集計項目で外側参照が内側 `WHERE` の
-//! 等価の相関条件だけの形）は、内側を相関キーの `GROUP BY` 集計へ書き換えて 1 回だけ実行し、外側の行ごとに
-//! キーで引く（左外部結合＋集計と同値。WHERE 位置・投影位置の両方。[`resolve_correlated_scalar_aggregate`]）。
-//! 非集計形のスカラー・`ANY`／`ALL`・述語形 DML・集計の `FILTER` の相関は従来どおり `42601` で拒否する
-//! （fail-closed）。
-//!
-//! NULL 規則（三値論理。RLS 境界内＝可視行のみから決まる）:
-//! - `NOT IN`: 内側 0 行なら常に真（外側値が NULL でも真）。内側の結果に NULL を
-//!   1 つでも含めば真にならない。それ以外は distinct 値ごとの否定を連言で並べ、
-//!   外側値が NULL の行は UNKNOWN として除外される。
-//! - 相関 `NOT IN`: 外側の行ごとに、相関条件を満たす内側可視行の投影値の集合 S について、S が空なら
-//!   真（外側値が NULL でも真）、外側値が NULL・S に外側値がある・S に NULL がある場合は偽、それ以外は真。
-//!   相関 `IN` は WHERE 文脈で UNKNOWN が偽に潰れるため `EXISTS (... AND y = x)` と同値。
-//! - `NOT EXISTS`: 可視行が 1 件でもあれば常に偽、無ければ常に真。相関 `NOT EXISTS` は外側の行ごとに
-//!   `EXISTS` の単純な否定（外側キーが NULL の行は真）で、内側 `OFFSET k` は「一致が `k` 件以下」。
-//! - スカラー: 0 行または NULL は UNKNOWN（否定は構文段で演算子反転済みのため
-//!   常に偽）。2 行以上は「先頭行を採用」せずエラー（`21000`。Issue #1404）。
-//!
-//! 式の内側の相関スカラー（Issue #1848）: 算術・比較・`COALESCE`・`CASE` の内側に埋め込まれた相関
-//! スカラーサブクエリは [`resolve_embedded_scalar_subqueries`] が WHERE 側の解決の後・外側の束縛の前に
-//! 内側を 1 回だけ実行し、値プローブを式木の葉（`BoundExpr::CorrelatedScalar`）へ解決する。
-//! 相関の無い内側は `42601`。詳細は `docs/design/sql-subquery.md` の「Issue #1848 追記」節。
-//!
-//! DoS 対策（security.md「不安全な設計｜無制限リソース確保」対応）:
-//! - ネスト深さは構文解析段（[`super::allowlist::MAX_SUBQUERY_DEPTH`]・
-//!   `Parser::require_subquery_depth`）が担う。
-//! - 1 文（トップレベル実行 1 回）あたりの内側クエリ実行回数は本モジュールの
-//!   [`MAX_SUBQUERY_EXECUTIONS`] で頭打ちにする（`budget` を呼び出し階層全体で
-//!   共有する `&mut usize` として引き回す）。入れ子 WHERE が遅延対象エラーで打ち切られた
-//!   ときの静的検証（[`static_validate_subquery_predicates`]）は内側を実行せず、スキーマ取得と
-//!   束縛のみ（文の長さとネスト深さで有界）のため、この予算を消費しない（Issue #1432）。
-//! - 内側の可視行数は結果行数上限（`--max-result-rows`。`ResultLimits::max_result_rows()`）を
-//!   超えたら `54000`。`LIMIT` 省略形の `IN`／`NOT IN` は上限 + 1 件で取得を止めて拒否し、
-//!   `EXISTS` は 1 件、スカラー用途は 2 件（`21000` 判定用）へ差し替えて有界にする。
-//! - `IN`／`NOT IN` は内側の distinct 値を [`crate::declarative_filter::MAX_IN_LIST_ITEMS`]
-//!   件以下のチャンクへ分け、チャンクごとの `WherePredicate::InList`（既存評価器の
-//!   集合照合）を `Or`（`NOT IN` は `Not(InList)` の連言）に束ねる。取り込める
-//!   distinct 値の総数は [`MAX_SUBQUERY_IN_VALUES`]（文全体で共有する予算）で頭打ち。
-//!   整数列は既存の数値リテラル `IN` と同じ式脱糖形になるため、1 サイトの distinct
-//!   値数を式ノード予算に収まる上限（`IN` は 256、`NOT IN` は 128）で `54000` にする。
-//! - `EXISTS (SELECT ...)` は可視行が 1 件以上存在するかどうかしか使わないため、
-//!   [`InnerScanIntent::ExistenceOnly`] で内側を実質 `LIMIT 1`・投影不要へ差し替える
-//!   （`WHERE`・RLS の適用は変更しない＝可視性判定を迂回しない）。
-//! - 投影列数（ちょうど 1 列である契約）・相関参照・値族の組合せは、実行結果ではなく
-//!   `validated.projection`／内側スキーマ／結果列メタデータから、内側の行数・値に
-//!   依存せず静的に検証する（`IN` は走査前に列数を拒否する）。
-//! - 内側にウィンドウ関数（SQL-30・TASK-214、Issue #930）が含まれる場合は一律
-//!   `42601` で拒否する（`execute_window_scan` が可視行を全件 materialize するため。
-//!   `docs/design/sql-subquery.md` の対象外節参照）。
+//! - 入口: `core.rs` の `Statement::Scan`／`Aggregate` 実行アームが、束縛の**前**に、構文段が受理した
+//!   未評価の [`WherePredicate::InSubquery`]／`Exists`／`ScalarSubqueryCompare`（と `Not`）を渡す。
+//! - 内側は外側と同じ `PolicyContext`（RLS 暗黙適用）・同じ `read_txn`（同一スナップショット）で
+//!   通常の SELECT と同じ経路で実行し、結果を具体的な `WherePredicate` へ書き換える（第 2 の評価器は
+//!   作らない）。NULL は三値論理で、RLS 境界内（可視行のみ）で決まる。
+//! - 内側の形: 単一列の広域取得 [`Statement::Scan`]（スカラーは単一集計項目の集計形も可）。
+//!   `ANY`／`SOME`／`ALL` は [`resolve_quantified_compare`]。ランキング付き検索・集合演算・JOIN・
+//!   内側の投影位置スカラー・内側のウィンドウ関数は `42601`。スカラーは 0 行・NULL なら UNKNOWN、
+//!   2 行以上は `21000`。
+//! - 相関は束縛前の静的走査で外側スコープへ束縛する（内側に無く外側にある列名を相関参照とみなし、
+//!   どこにも無ければ `42703`）。`EXISTS`／`IN` は半結合・反結合へ、集計形スカラーは相関キーの
+//!   `GROUP BY` 集計へ書き換える。それ以外の相関は `42601`（fail-closed）。
+//! - DoS 対策: ネスト深さは構文段（[`super::allowlist::MAX_SUBQUERY_DEPTH`]）、内側の実行回数は
+//!   [`MAX_SUBQUERY_EXECUTIONS`]、可視行数は `--max-result-rows` 超で `54000`、`IN` の distinct 値は
+//!   [`MAX_SUBQUERY_IN_VALUES`] で頭打ち。`EXISTS` は [`InnerScanIntent::ExistenceOnly`] で実質
+//!   `LIMIT 1` にする（`WHERE`・RLS は変えない）。
 
 use std::collections::HashSet;
 
@@ -152,8 +73,7 @@ const MAX_INT_NOT_IN_VALUES: usize = crate::declarative_filter::MAX_IN_LIST_ITEM
 ///
 /// `outer_scopes` は `predicates` を含む文から見た外側スコープ連鎖のスキーマ列
 /// （末尾が `predicates` を含む文自身のテーブル）。末尾は対象列の存在・型検証
-/// （[`validate_in_target_column`] 等。PR #1103 codex-review P1 指摘対応: 内側の
-/// 結果行数に関わらず必ず検証する）に使い、全体は内側クエリの相関参照検出
+/// （[`validate_in_target_column`] 等。内側の結果行数に関わらず必ず検証する）に使い、全体は内側クエリの相関参照検出
 /// （[`bind_and_reject_correlated`]）に使う。ネストしたサブクエリを解決する再帰呼び出し
 /// （[`execute_inner_query`]）は、内側クエリ自身のスキーマを末尾へ積んで渡す。
 ///
@@ -386,10 +306,9 @@ pub(crate) fn resolve_where_predicates(
     Ok(out)
 }
 
-/// [`execute_inner_query`] が内側クエリをどう評価するかを表す（PR #1103 追加
-/// codex-review P1 指摘対応: 用途ごとに必要な情報量が異なるため、同じ実行経路
-/// （`bind_scan` → `execute_scan`）を共有しつつ束縛直前の `ValidatedScan` だけを
-/// 使い分ける）。
+/// [`execute_inner_query`] が内側クエリをどう評価するかを表す。用途ごとに必要な情報量が
+/// 異なるため、同じ実行経路（`bind_scan` → `execute_scan`）を共有しつつ束縛直前の
+/// `ValidatedScan` だけを使い分ける。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InnerScanIntent {
     /// `IN`／`NOT IN (SELECT ...)`: 内側の投影値そのものが必要なため、ユーザー
@@ -462,7 +381,7 @@ fn scan_referenced_columns(validated: &ValidatedScan) -> HashSet<String> {
             cols.insert(key.column.clone());
         }
         // 式キーの中の修飾付き外側参照（プレースホルダ）も相関の検出対象に含める
-        // （漏れると相関が内側表上の `42703` として誤報される。Cursor Bugbot 指摘）。
+        // （漏れると相関が内側表上の `42703` として誤報される）。
         if let super::allowlist::ScanOrderKey::Expr { expr, .. } = key {
             collect_outer_ref_placeholders(expr, &mut cols);
         }
@@ -572,8 +491,7 @@ fn inner_table_schema(
 /// （[`resolve_where_predicates`] の `outer_scopes`）は、`outer_scopes` の末尾に
 /// この内側クエリ自身のスキーマを積んだものになる。`intent` が
 /// [`InnerScanIntent::ExistenceOnly`] の場合、`WHERE`・RLS の適用は通常の内側評価と
-/// 完全に同一のまま、投影・`LIMIT` のみを可視性判定に不要な形へ差し替える
-/// （PR #1103 追加 codex-review P1 指摘対応）。
+/// 完全に同一のまま、投影・`LIMIT` のみを可視性判定に不要な形へ差し替える。
 #[allow(clippy::too_many_arguments)]
 fn execute_inner_query(
     inner_tokens: &[Token],
@@ -800,8 +718,7 @@ fn inner_scan_prechecks(
     // Issue #1853・SQL-29・SQL-34: 内側の `LIMIT` 省略・`LIMIT ALL` は受理する。
     // 取得上限は用途ごとに呼び出し側（実行経路・静的検証経路）が束縛前に確定する
     // （`Values` は結果行数上限 + 1、`ExistenceOnly` は 1、スカラー用途は 2）。
-    // Cursor Bugbot 指摘対応: ウィンドウ関数（SQL-30・TASK-214、Issue #930）を
-    // 含む内側は一律拒否する。`window_items` が非空だと `sql::scan::execute_scan` は
+    // ウィンドウ関数（SQL-30・TASK-214、Issue #930）を含む内側は一律拒否する。`window_items` が非空だと `sql::scan::execute_scan` は
     // `sql::window::execute_window_scan` へ分岐し、`LIMIT` による早期終了なしに
     // 可視行を全件 materialize する契約（`docs/design/window-functions.md` 参照）。
     // サブクエリとウィンドウ関数の組合せは設計上未検証のため fail-closed に倒す。
@@ -832,10 +749,8 @@ fn inner_scan_prechecks(
         intent,
         InnerScanIntent::Values | InnerScanIntent::Scalar | InnerScanIntent::ScalarValue
     ) {
-        // 投影列数（ちょうど 1 列）を実行前に静的に確定して拒否する（PR #1103
-        // 追加 codex-review P1 指摘の自己点検: 必要以上の投影で走査コストを払って
-        // から拒否する問題を避ける。`resolve_in_subquery` 等の実行後チェックは
-        // 想定外の構成を取りこぼさないための多層防御として残す）。
+        // 投影列数（ちょうど 1 列）を実行前に静的に確定して拒否する（走査コストを払ってから
+        // 拒否しないため。`resolve_in_subquery` 等の実行後チェックは多層防御として残す）。
         let projected_len = match inner_scan_projection_len(validated) {
             Some(n) => n,
             // `SELECT *` の列数はスキーマに依存する（カタログ依存。純粋な判定には含めない）。
@@ -1583,7 +1498,7 @@ fn owner_schema<'a>(outer_scopes: &[&'a TableSchema]) -> Result<&'a TableSchema,
 }
 
 /// サブクエリの値比較で使う「値族」（型の暗黙同一視を避けるため、対象列と内側の
-/// 投影列は同じ族でなければ `22000` で拒否する。PR #1103 追加 codex-review P1）。
+/// 投影列は同じ族でなければ `22000` で拒否する）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubqueryValueFamily {
     /// `TEXT`／`ENUM`（ラベルを文字列として比較する）。
@@ -1667,8 +1582,7 @@ fn inner_value_family(meta: &ColumnMeta) -> Option<SubqueryValueFamily> {
 /// と同じ規則。Issue #1352）。`REAL`／`DOUBLE PRECISION` は浮動小数族として受理する。
 ///
 /// この検証は内側サブクエリの結果行数（0 行・NULL のみを含む）に一切依存しない
-/// （PR #1103 codex-review P1 指摘対応: 内側が 0 行／NULL のみでも列名・型検証を
-/// 回避したまま「空結果で成功」してしまうことを防ぐ）。
+/// （内側が 0 行／NULL のみでも列名・型検証を回避して「空結果で成功」させないため）。
 fn validate_in_target_column<'a>(
     column: &str,
     outer_schema: &'a TableSchema,
@@ -1779,8 +1693,7 @@ fn resolve_in_subquery(
     // 内側の結果行数（0 行を含む）に関わらず、対象列の存在・型を必ず検証する。
     let (target_ty, family) = validate_in_target_column(column, owner_schema(outer_scopes)?)?;
 
-    // 内側の結果行数・値に一切依存しない静的な組合せ検証（PR #1103 追加
-    // codex-review P1 指摘対応）。`result.columns` は上で長さ 1 を確認済みだが、
+    // 内側の結果行数・値に一切依存しない静的な組合せ検証。`result.columns` は上で長さ 1 を確認済みだが、
     // untrusted 入力経路のため `[0]` ではなく `first()` で明示的に扱う。
     let inner_meta = result
         .columns
@@ -1813,8 +1726,7 @@ fn resolve_in_subquery(
             SubqueryValueFamily::Text => {
                 let value = typed_cell_text(cell, family)?;
                 // 対象列が ENUM の場合、語彙外ラベルは「その値には一致しない」
-                // として除外する（除外しないと後段の束縛が 22P02 で文全体を
-                // 落とす。PR #1103 追加 codex-review P1 指摘対応）。
+                // として除外する（除外しないと後段の束縛が 22P02 で文全体を落とす）。
                 if let Some(ColumnType::Enum(def)) = target_ty {
                     if !def.contains(&value) {
                         continue;
@@ -1877,7 +1789,7 @@ fn resolve_in_subquery(
         }
     }
 
-    // 重複除去（IN は集合所属であり重複は結果に影響しない。Cursor Bugbot 指摘対応）。
+    // 重複除去（IN は集合所属であり重複は結果に影響しない）。
     // 予算は distinct 値単位で消費する。
     texts.sort_unstable();
     texts.dedup();
@@ -2039,7 +1951,7 @@ const MAX_EXACT_INT_ABS: i128 = 1 << 53;
 ///
 /// 内側の値 `n` が `2^53` を超える場合、数値リテラルへ直接変換すると式束縛の
 /// 正確表現ガード（`parse_number_literal`）に拒否され、正当な比較まで `22003`
-/// になる（PR #1235 codex-review P1）。範囲内の列値は `|v| <= 2^53` なので、
+/// になる。範囲内の列値は `|v| <= 2^53` なので、
 /// 範囲外の `n` との大小関係は符号だけで決まる。そこで範囲外の `n` は境界値
 /// （`±2^53`）との等価な比較へ写像する。列参照は式に残すため、範囲外の列値は
 /// 従来どおり評価時に `22003`（fail-closed）で拒否され、黙って丸められない。
@@ -3354,8 +3266,7 @@ enum ExistsOutcome {
 }
 
 /// `EXISTS (SELECT ...)` を解決する。非相関なら内側は [`InnerScanIntent::ExistenceOnly`] で評価し
-/// （投影不要・実質 `LIMIT` 1。PR #1103 追加 codex-review P1 指摘対応の詳細は
-/// [`execute_inner_scan_statement`] 参照）、可視行の有無を [`ExistsOutcome::Constant`] で返す。
+/// （投影不要・実質 `LIMIT` 1。詳細は [`execute_inner_scan_statement`] 参照）、可視行の有無を [`ExistsOutcome::Constant`] で返す。
 /// 非相関の `NOT EXISTS` は呼び出し側が結果を反転する（相関は反結合プローブが反転を持つ）。
 ///
 /// 相関（Issue #1842・#1843・SQL-61）: `corr` が有効なとき、内側が外側の列を参照していれば
@@ -5767,7 +5678,7 @@ mod tests {
     use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
     use redb::ReadableDatabase;
 
-    /// PR #1235 codex-review P1 の回帰テスト: `2^53` を超える整数との比較が
+    /// `2^53` を超える整数との比較が
     /// 数値リテラルの正確表現ガードに拒否されず、境界値との等価な比較へ写像される。
     #[test]
     fn int_compare_maps_out_of_range_values_to_boundary() {
@@ -5842,18 +5753,10 @@ mod tests {
         crate::storage::bump_generation_and_commit(write_txn).expect("commit");
     }
 
-    /// PR #1103 追加 codex-review P1 指摘の回帰テスト:
-    /// [`InnerScanIntent::ExistenceOnly`] で `execute_inner_scan` を呼ぶと、
-    /// 内側が `SELECT *`（全列投影）・大きい `LIMIT`（500）を指定していても、
-    /// 実際に返る `QueryResult` は投影列ゼロ（`columns.is_empty()`）・行数
-    /// 高々 1 件（`rows.len() <= 1`）に抑えられることを固定する（複数件の
-    /// 可視行が存在する場合でも同じ）。この O(1) 化が、`EXISTS` が
-    /// `execute_scan` の結果バイト上限（`sql::scan::MAX_SCAN_RESULT_BYTES`）
-    /// に達しなくなる根拠そのもの——以前は投影・`LIMIT` をユーザー指定の
-    /// ままユーザー指定した内側 `SELECT` を丸ごと実行していたため、幅広い
-    /// 投影×大きい `LIMIT` の組合せでは可視行があっても `EXISTS` 全体が
-    /// 資源上限で失敗しえた（列幅が大きいほど悪化するが、行数自体を 1 件に
-    /// 抑える本修正は列幅に関わらず効く）。
+    /// [`InnerScanIntent::ExistenceOnly`] で `execute_inner_scan` を呼ぶと、内側が `SELECT *`・
+    /// 大きい `LIMIT`（500）でも、返る `QueryResult` は投影列ゼロ・行数高々 1 件に抑えられる
+    /// （可視行が複数あっても同じ）。この O(1) 化が、`EXISTS` が `execute_scan` の結果バイト上限
+    /// （`sql::scan::MAX_SCAN_RESULT_BYTES`）に達しなくなる根拠。
     #[test]
     fn execute_inner_scan_existence_only_caps_projection_and_row_count() {
         let path = unique_db_path("subquery-exists-existence-only");

@@ -1,32 +1,22 @@
-//! 明示トランザクションの名前付き savepoint スタックと巻き戻し可否の種別
-//! （SQL-69・Issue #1942・#1943）。
+//! 明示トランザクションの名前付き savepoint スタックと巻き戻し可否の種別（SQL-69）。
 //!
-//! `sql::transaction::ActiveTxn` が 1 つ保持し、`SessionTransaction` の
-//! `savepoint`／`release_savepoint`／`rollback_to_savepoint` が操作する
-//! （`core.rs` の `ParsedSql::Transaction` 分岐から呼ばれる）。永続データ表の巻き戻しは
-//! redb の ephemeral savepoint で行う（Issue #1943）。redb の savepoint は「writer が最初に
-//! テーブルを開く前の状態」にしか戻せないため、各エントリに [`SavepointKind`] を持たせ、
-//! 巻き戻せるものだけ `ROLLBACK TO` を成功させる（詳細は `docs/design/explicit-transaction.md`）。
-//! 書き込み後の savepoint は基底への復元 + 差分の再適用で戻す（Issue #2879。下記）。
-//! Tx 内の書き込み記録は [`WriteMarks`] で保存・復元する（Issue #1945）。
-//! `operation_id` の Tx 内登録は水位で巻き戻す（Issue #1944。永続の台帳は redb の復元で戻る）。
-//! キャッシュ等の復元は親 Issue #1941 の残りの子 Issue の範囲。
+//! `sql::transaction::ActiveTxn` が 1 つ保持し、`SessionTransaction` の `savepoint`／`release_savepoint`／
+//! `rollback_to_savepoint` が操作する（`core.rs` の `ParsedSql::Transaction` 分岐から呼ばれる）。永続データ表は
+//! redb の ephemeral savepoint で巻き戻すが、それは「writer が最初にテーブルを開く前の状態」にしか戻せない
+//! ため、各エントリに [`SavepointKind`] を持たせ、巻き戻せるものだけ `ROLLBACK TO` を成功させる
+//! （詳細は `docs/design/explicit-transaction.md`）。Tx 内の書き込み記録は [`WriteMarks`] で保存・復元し、
+//! `operation_id` の Tx 内登録は水位で巻き戻す（永続の台帳は redb の復元で戻る）。
 //!
-//! 規則は PostgreSQL に準拠する。`SAVEPOINT` は常に push し、同名があっても古い側を
-//! 残したまま新しい側が隠す。探索は新しい側から行い、`RELEASE` は見つけた savepoint と
-//! それより新しいものをすべて pop する。名前の照合は大文字小文字を区別する完全一致
-//! （lexer が引用の有無を保持しないため、混同を避ける安全側の選択）。
+//! 規則は PostgreSQL に準拠する。`SAVEPOINT` は常に push し、同名があっても古い側を残したまま新しい側が隠す。
+//! 探索は新しい側から行い、`RELEASE` は見つけた savepoint とそれより新しいものをすべて pop する。名前の照合は
+//! 大文字小文字を区別する完全一致（lexer が引用の有無を保持しないため、混同を避ける安全側の選択）。
 //! スタック長は `SessionTransaction` の文数上限で有界になる。
 //!
-//! 書き込み後の savepoint（Issue #2879）は redb の API だけでは作れないため、`SAVEPOINT` 時点の
-//! 「確定済み状態との行単位差分」（`storage::table_image`）を [`StateImage`] として保持し、
-//! `ROLLBACK TO` が基底へ復元した後に再適用する（`SavepointKind::Imaged`）。差分を取れない
-//! （未知の型のテーブル・上限超過）場合だけ `Unrestorable` に落とし、`ROLLBACK TO` は従来どおり
-//! `0A000` で fail-closed に拒否する。
-//!
-//! 不変条件: スタックの種別は `Restorable`／`Imaged`／`Unrestorable` が混在しうる（`Imaged` は
-//! 差分の取得可否で決まり、`Unrestorable` になっても後続の savepoint は再び `Imaged` になれる）。
-//! `Restorable` は writer が dirty になる前（と一時側が未使用の間）にだけ作られる。
+//! 書き込み後の savepoint は、`SAVEPOINT` 時点の「確定済み状態との行単位差分」（`storage::table_image`）を
+//! [`StateImage`] として保持し、`ROLLBACK TO` が基底へ復元した後に再適用する（`SavepointKind::Imaged`）。差分を
+//! 取れない（未知の型のテーブル・上限超過）場合だけ `Unrestorable` に落とし、`ROLLBACK TO` は `0A000` で
+//! fail-closed に拒否する。種別は `Restorable`／`Imaged`／`Unrestorable` が混在しうる。`Restorable` は writer が
+//! dirty になる前（と一時側が未使用の間）にだけ作られる。
 
 use std::collections::{BTreeSet, HashSet};
 

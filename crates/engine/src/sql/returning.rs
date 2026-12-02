@@ -97,17 +97,15 @@ fn try_clone_vector_for_budget(
     Ok(owned)
 }
 
-/// 配列セルの選択的複製（累計バイト量を確保前に検証。上記テキスト・ベクトル版と
-/// 同方針。Issue #888）。
+/// 配列セルの選択的複製（累計バイト量を確保前に検証。上記テキスト・ベクトル版と同方針）。
 fn try_clone_array_for_budget(
     array_value: &crate::row_codec::ArrayValue,
     budget: &mut usize,
     cap: usize,
 ) -> Result<crate::row_codec::ArrayValue, SqlSurfaceError> {
-    // 要素本文に加え要素ごとの構造体分（`Option<String>` 等）も計上する。本文長のみ
-    // では空文字列を大量に含む配列で予算消費がほぼ 0 のまま管理領域を無制限に
-    // 積み上げられてしまう（`sql::exec::try_alloc_array_for_budget`・`sql::scan` と
-    // 同方針。Issue #888 レビュー指摘・PR #1011。Issue #1193 で全要素型へ拡張）。
+    // 要素本文に加え要素ごとの構造体分（`Option<String>` 等）も全要素型で計上する。本文長のみ
+    // では空文字列を大量に含む配列で予算消費がほぼ 0 のまま管理領域を無制限に積み上げられて
+    // しまう（`sql::exec::try_alloc_array_for_budget`・`sql::scan` と同方針）。
     // 予算検証を複製より前に行うので、確保量は `cap` で上限される。
     *budget = try_accumulate_budget(*budget, array_value.approx_heap_bytes(), cap)?;
     Ok(array_value.clone())
@@ -455,11 +453,10 @@ mod tests {
         assert_eq!(next, cap);
     }
 
-    /// [`try_clone_array_for_budget`] は TEXT 要素の本文長だけでなく
-    /// `Vec<String>` の構造体分（`String` 1 個あたり `size_of::<String>()`）も
-    /// 予算に計上する（PR #1011 codex レビュー P1 指摘対応）。空文字列を大量に
-    /// 含む配列は本文長の合計がほぼ 0 になるため、要素数を無視すると予算検証を
-    /// 迂回して `String` の管理領域を無制限に確保できてしまう。
+    /// [`try_clone_array_for_budget`] は TEXT 要素の本文長だけでなく `Vec<String>` の構造体分
+    /// （`String` 1 個あたり `size_of::<String>()`）も予算に計上する。空文字列を大量に含む配列は
+    /// 本文長の合計がほぼ 0 になるため、要素数を無視すると予算検証を迂回して `String` の管理領域を
+    /// 無制限に確保できてしまう。
     #[test]
     fn try_clone_array_for_budget_counts_text_element_struct_overhead_for_empty_strings() {
         use crate::row_codec::ArrayValue;
