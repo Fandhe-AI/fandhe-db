@@ -1171,9 +1171,20 @@ fn routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl() {
                 core.execute_sql_in_session(&c, &mut session, q)
                     .unwrap_or_else(|e| panic!("{q}: {e:?}"));
             }
+            // 実行前の列値（n・m）を保存し、autocommit の拒否直後と各世界の ROLLBACK 後の列値をこれと比べる。
+            let col_rows = |core: &EngineCore| match core.execute_sql_in_session(
+                &c,
+                &mut SessionState::default(),
+                "SELECT n, m FROM docs",
+            ) {
+                Ok(SqlOutcome::Query(result)) => format!("{:?}", result.rows),
+                other => panic!("expected Query, got {other:?}"),
+            };
+            let before_rows = col_rows(&core);
             // autocommit
             let mut auto = session.clone();
             let auto_sig = msg(core.execute_sql_in_session(&c, &mut auto, sql));
+            let auto_rows = col_rows(&core);
             // DDL なしの Tx
             let tx_sig = |ddl_in_tx: Option<&str>, core: &EngineCore| {
                 let mut s = session.clone();
@@ -1184,15 +1195,8 @@ fn routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl() {
                 }
                 let r = msg(core.execute_sql_in_txn(&c, &mut s, &mut txn, sql));
                 let _ = core.execute_sql_in_txn(&c, &mut s, &mut txn, "ROLLBACK");
-                // ROLLBACK 後の永続状態を行数ではなく列値（n・m）で取る（途中変更の取りこぼしを検出する）。
-                let rows = match core.execute_sql_in_session(
-                    &c,
-                    &mut SessionState::default(),
-                    "SELECT n, m FROM docs",
-                ) {
-                    Ok(SqlOutcome::Query(result)) => format!("{:?}", result.rows),
-                    other => panic!("expected Query, got {other:?}"),
-                };
+                // ROLLBACK 後の永続状態を列値（n・m）で取る。Tx 内の途中変更は ROLLBACK で隠れるため検証しない。
+                let rows = col_rows(core);
                 (r, rows)
             };
             let (plain, plain_rows) = tx_sig(None, &core);
@@ -1205,18 +1209,11 @@ fn routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl() {
             assert_eq!(plain, auto_sig, "{sql}");
             assert_eq!(oracle, auto_sig, "{sql}");
             assert_eq!(in_tx, auto_sig, "{sql}");
-            // autocommit の拒否直後の列値と、各世界の ROLLBACK 後の列値がすべて一致する。
-            let auto_rows = match core.execute_sql_in_session(
-                &c,
-                &mut SessionState::default(),
-                "SELECT n, m FROM docs",
-            ) {
-                Ok(SqlOutcome::Query(result)) => format!("{:?}", result.rows),
-                other => panic!("expected Query, got {other:?}"),
-            };
-            assert_eq!(plain_rows, auto_rows, "{sql}");
-            assert_eq!(in_tx_rows, auto_rows, "{sql}");
-            assert_eq!(oracle_rows, auto_rows, "{sql}");
+            // autocommit の拒否直後と各世界の ROLLBACK 後の列値が、実行前の列値と一致する。
+            assert_eq!(auto_rows, before_rows, "{sql}");
+            assert_eq!(plain_rows, before_rows, "{sql}");
+            assert_eq!(in_tx_rows, before_rows, "{sql}");
+            assert_eq!(oracle_rows, before_rows, "{sql}");
         }
     }
     // 対照: 許可された呼び出し位置は DDL なしの Tx で受理される。
