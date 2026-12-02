@@ -2522,3 +2522,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 注記: `intentional: docs/design/explicit-transaction.md` へ切り替えたテストは 6 本（sql3551 の 2・sql3744 の 1・sql3723 の 2・wire の sql3723 の 1）。拡張クエリの受理待ちの注記は `#3697` を `#3691` へ付け替えた（sql3718・sql3735・sql3717 の engine・wire、sql3551 の 1）。
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
+
+## Issue #3824（feat(engine): DDL 済みの Tx で消えた列を指す INSERT・UPDATE の SQLSTATE を PG17 の実測に揃える。SQL-80 のポインタ。親 #3697）
+
+- 決定: 再 Parse の照合が `$n` の型の食い違いを見つけたとき（Tx の版が食い違う場合に限る）、消えた列は名前を含まない固定文言の `42703`（`SqlSurfaceError::PreparedColumnVanished`）、Parse 時の型で再解析した結果が型の食い違いなら `42804`・`42883` を返す。それ以外は従来の `0A000`。拒否の地点は変えず受理は広げない。実装は `crates/engine/src/core/refresh_param_diag.rs`
+- 意図的な差として記録: Describe(S) は Bind と同じ拒否（PG17 は成功）、COMMIT の後の autocommit の `DROP COLUMN` は Execute で `42703`（PG17 は Bind）。理由は `docs/design/explicit-transaction.md` の「#3824 の実装記録」
+- テスト: engine は `sql3824_vanished_column.rs`（4 形 × INSERT・UPDATE × 宣言の有無、`ROLLBACK TO` の復帰、対照、3 テナント）、`sql3745_*`・`sql3551` の期待値と注記を更新。wire-server は `sql3745_txn_param_type_change.rs` に Tx の中の `42703`・`42804` と `E` からの復帰を追加
+- 波及: `sql3745_param_type_matrix.rs` の 4 セル（宣言なしの TEXT→BIGINT の INSERT・UPDATE・WHERE、BIGINT→TEXT の WHERE）も PG17 の SQLSTATE へ変わった（受理は増えない）。受理は #3823
+- 変えていないもの: 依存・`unsafe`・CI 構成（公開 API は `SqlSurfaceError` に variant を 1 つ追加）

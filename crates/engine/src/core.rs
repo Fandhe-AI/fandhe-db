@@ -64,6 +64,7 @@ mod matview_exec;
 mod row_lock_exec;
 mod schema_elements;
 // 明示・暗黙トランザクション内の表・索引の DDL（SQL-80・Issue #3313）。
+mod refresh_param_diag;
 mod txn_ddl;
 mod txn_ddl_objects;
 mod txn_matview_ddl;
@@ -7312,9 +7313,23 @@ impl EngineCore {
         ) {
             return Err(crate::sql::temp_catalog::temp_statement_stale());
         }
-        if reparsed.param_count != prepared.param_count
-            || reparsed.param_types != prepared.param_types
-        {
+        if reparsed.param_count != prepared.param_count {
+            return Err(Self::refresh_incompatible());
+        }
+        if reparsed.param_types != prepared.param_types {
+            // Issue #3824: 版が食い違う（同じ Tx の DDL を挟んだ）ときだけ、拒否の SQLSTATE を PostgreSQL の再計画に
+            // 揃えて細かくする（消えた列は `42703`、型の食い違いは `42804`・`42883`）。受理は広げない。
+            if view_stale {
+                return Err(self.diagnose_param_type_change(
+                    session,
+                    prepared,
+                    &reparsed.param_types,
+                    &stamp.source_sql,
+                    path_src,
+                    probe,
+                    Self::refresh_incompatible(),
+                ));
+            }
             return Err(Self::refresh_incompatible());
         }
         // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の Describe が拒否する 4 形は、再 Parse した文の列を
