@@ -1,30 +1,19 @@
-//! Issue #1674（TABLE-43・親 #1669）のビュー書き込み crash 耐性検査用ツール。
-//! `crash_tool_temp_table.rs` と役割・使い方の形は同じで、`scripts/crash_test_view_write.sh` から
-//! `write` をバックグラウンド起動され SIGKILL される想定、続けて `verify` で再オープン後に
-//! 「ビュー経由の書き込みと台帳エントリが原子的に永続している」ことを検証される想定で作られている。
+//! ビュー書き込みのクラッシュ耐性検査用ツール（TABLE-43）。`scripts/crash_test_view_write.sh` が `write` をバックグラウンド起動して
+//! SIGKILL し、続けて `verify` で再オープン後に「ビュー経由の書き込みと台帳エントリが原子的に永続している」ことを検証する。
+//! engine の production 経路（`execute_sql_in_session`／`execute_sql_in_txn`）だけを使う。
 //!
-//! 検査の考え方: 書き込み列は決定的な操作列（`op_spec`）で、各操作は固有の `operation_id` を持つ。
-//! 台帳（`EngineCore::operation_recorded`）から「適用済みの接頭辞」を求め、その接頭辞を純粋な
-//! モデルで再生した行集合と、実際の表の内容を突き合わせる。接頭辞でなければ（飛びがあれば）
+//! 検査の考え方: 書き込み列は決定的な操作列（`op_spec`）で、各操作は固有の `operation_id` を持つ。台帳（`EngineCore::operation_recorded`）
+//! から「適用済みの接頭辞」を求め、それを純粋なモデルで再生した行集合と実際の表を突き合わせる。接頭辞でなければ（飛びがあれば）
 //! 台帳と行が原子的でない証拠、行がモデルと違えば二重適用・欠落・境界の漏れの証拠になる。
-//! 本ツールは engine の production 経路（`execute_sql_in_session`／`execute_sql_in_txn`）だけを使う。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: 初回のみ表 `docs`・ビュー `v_ja`（CASCADED CHECK OPTION）・その上の入れ子ビュー
-//!   `v_pos`（LOCAL CHECK OPTION）を作り、テナント B の種行を入れる。以降はテナント A で
-//!   バッチ k ごとに INSERT・UPDATE（非冪等）・DELETE・明示トランザクション（INSERT＋UPDATE）を
-//!   ビュー経由で発行し続ける。各バッチの先頭で CHECK OPTION 違反の INSERT（`44000`）も送る。
-//!   起動時は最後に適用済みの操作をビュー経由で再送して `23505`、基表へ直接送って `22023` を確かめる。
-//!   ack 後に `COMMITTED applied=<適用済み操作数>` を stdout へ出す（開始同期点・データ消失判定の基準）。
-//! - `verify <db_path>`: 読み取りだけで次を検証し `RESULT ok=<bool> applied=<n>` を出す。
-//!   失敗時の理由は件数・名前のみで、行の値は出さない。
-//!   1. 適用済み操作が接頭辞で、明示トランザクションの 2 操作が両方入っているか両方無い
-//!   2. 違反 INSERT の操作 ID が台帳に無い
-//!   3. テナント A の行がモデルの再生結果と完全に一致する（二重適用・欠落・CHECK OPTION 違反行なし）
-//!   4. テナント B の行が種のままで、A の操作 ID が B の台帳に無い
-//!   5. 永続カタログが `docs` のみで、入れ子ビューまで問い合わせられる
-//! - `self-check <workdir>`: 負の対照。健全な DB では `verify` 相当が成功し、行の漏れ・二重適用・
-//!   欠落・B の改変・台帳の飛びのある DB では失敗することを確かめる（検出できれば exit 0）。
+//! - `write <db_path>`: 初回のみ表 `docs`・ビュー `v_ja`（CASCADED CHECK OPTION）・入れ子ビュー `v_pos`（LOCAL CHECK OPTION）を作り、
+//!   テナント B の種行を入れる。以降はテナント A でバッチ k ごとに INSERT・UPDATE（非冪等）・DELETE・明示 Tx（INSERT＋UPDATE）をビュー経由で
+//!   発行し、各バッチの先頭で CHECK OPTION 違反の INSERT（`44000`）も送る。起動時は最後の適用済み操作をビュー経由で再送して `23505`、
+//!   基表へ直接送って `22023` を確かめる。ack 後に `COMMITTED applied=<適用済み操作数>` を出す（開始同期点・データ消失判定の基準）。
+//! - `verify <db_path>`: 読み取りだけで検証し `RESULT ok=<bool> applied=<n>` を出す（失敗理由は件数・名前のみ）。(1) 適用済み操作が接頭辞で、
+//!   明示 Tx の 2 操作が両方入っているか両方無い、(2) 違反 INSERT の操作 ID が台帳に無い、(3) テナント A の行がモデルの再生結果と完全一致、
+//!   (4) テナント B が種のままで A の操作 ID が B の台帳に無い、(5) 永続カタログが `docs` のみで入れ子ビューまで問い合わせられる。
+//! - `self-check <workdir>`: 負の対照。健全な DB で成功し、行の漏れ・二重適用・欠落・B の改変・台帳の飛びのある DB で失敗することを確かめる。
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

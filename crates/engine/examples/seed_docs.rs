@@ -1,43 +1,21 @@
-//! 動作検証用シード投入ツール（手動検証専用・CI 非配線）。
+//! 動作検証用シード投入ツール（手動検証専用・CI 非配線）。wire-server を起動して psql 等の実クライアントから `USING PLAN` や hybrid 検索を
+//! 手で叩く際に、`docs` テーブルへ合成コーパスを用意する。引数はローカル運用者の入力で wire 経由の untrusted 入力ではないため、解析失敗は `expect` で即終了させる。
 //!
-//! wire-server を起動して psql 等の実クライアントから `USING PLAN` や hybrid 検索を
-//! 手で叩く際に、`docs` テーブルへ合成コーパスを用意するために使う。
-//! `seed <db> <rows> <dim>` で 2 テナント（`tenant-a`／`tenant-b`。行数を問わず
-//! 約 1 割のバッチが `tenant-b`。`rows < 10` は拒否）分の合成文書を投入する。
-//! `tenant-a` の行は `Visibility::Public`、`tenant-b` の行は `Visibility::Private`
-//! で投入し、他 DB 横断ベンチで RLS 相当のテナント境界を比較できるようにする
-//! （両可視性を混在させることで「全行 Public」だった旧挙動との差を作る）。
-//! ただし wire-server の既定認証経路（`auth::verify` → `PolicyContext::new`）は
-//! `Public` のみを許可可視性とし、`Private` 行は所有テナント自身にも wire 越しには
-//! 見えない（`crates/wire-server/src/simple_query.rs` 冒頭コメント・
-//! `wire1_three_tenant_visibility_public_shared_private_hidden` 参照。ポインタ:
-//! RLS-6/RLS-7）。そのため wire 経由の可視行数は tenant-a・tenant-b のどちらの
-//! セッションでも `tenant-a` の `Public` 行数のみになり、`tenant-b` 自身の
-//! `Private` 行は含まれない（Rust API から `PolicyContext::with_visibilities` で
-//! `Private` を明示許可すれば別途確認できる）。`embed <dim> <text>` で同じ
-//! `HashingEmbedder` によるクエリベクトルのリテラル（SQL へ貼り付ける形式）を出力する。
-//! 引数はローカル運用者の入力であり wire 経由の untrusted 入力ではないため、
-//! 解析失敗は `expect` で即終了させる。
-//!
-//! 中断からの再開: 合成文書は決定的（固定シード）で、バッチごとの `operation_id`
-//! （`seed-batch-<n>`）も決定的なため、同じ `<rows> <dim>` で再実行すると既存の
-//! `docs` テーブル（スキーマ一致時のみ再利用）へ未投入バッチだけを追加する。
-//! 投入済みバッチは台帳の同一内容再送（`DuplicateOperationId`）として検出しスキップ
-//! する。実行全体の生成形式バージョン（`SEED_FORMAT_VERSION`）と `<rows> <dim>` は
-//! 補助テーブル `seed_meta` へ固定 `operation_id`（`seed-meta`）の 1 行として最初に
-//! 記録し、再実行時は同じ台帳照合で「同一内容（再開）／内容不一致（fail-closed に
-//! 停止）」を処理開始前に判定する。生成内容が変わる改訂（tenant-b 行の Private 化等）
-//! はバージョンを進めるため、旧形式の DB へは再開できず新しい `<db>` を生成する。
-//! `<dim>` の変更は `docs` のスキーマ不一致としても停止する。
-//!
-//! `export <db> <out.jsonl>` は、他 DB（pgvector・sqlite-vec・Qdrant 等）との横断
-//! ベンチ用に `seed` が投入した `docs` テーブルの全行（両テナント・両可視性）を
-//! id 昇順の JSON Lines（各行に `"visibility":"public"|"private"` を含む）へ
-//! 書き出す。RLS 相当のポリシー評価を経由せず `Storage::scan` で生の行ストアを
-//! 直接読む（本ツールはローカル運用者向けのエクスポート専用であり、テナント境界の
-//! 強制はしない。wire 経由の読み取り経路とは別物）。
-//! `queries <dim> <n> <out.jsonl>` は `seed` と同じ文生成器を別シードで駆動し、
-//! 決定的な検索クエリ n 件を埋め込みつきで書き出す。
+//! - `seed <db> <rows> <dim>`: 2 テナント（`tenant-a`／`tenant-b`。約 1 割のバッチが `tenant-b`。`rows < 10` は拒否）分の合成文書を投入する。
+//!   `tenant-a` は `Visibility::Public`、`tenant-b` は `Visibility::Private` で、他 DB 横断ベンチで RLS 相当のテナント境界を比較できるようにする。
+//!   wire-server の既定認証経路（`auth::verify` → `PolicyContext::new`）は `Public` のみを許可可視性とするため（RLS-6/RLS-7。
+//!   `crates/wire-server/src/simple_query.rs` 冒頭コメント参照）、wire 経由の可視行数はどちらのテナントのセッションでも `tenant-a` の `Public` 行数だけで、
+//!   `tenant-b` 自身の `Private` 行は含まれない（Rust API の `PolicyContext::with_visibilities` で明示許可すれば確認できる）。
+//! - 再開: 合成文書は決定的（固定シード）で、バッチごとの `operation_id`（`seed-batch-<n>`）も決定的。同じ `<rows> <dim>` での再実行は既存の `docs`
+//!   （スキーマ一致時のみ再利用）へ未投入バッチだけを追加し、投入済みは台帳の同一内容再送（`DuplicateOperationId`）として検出してスキップする。
+//!   生成形式バージョン（`SEED_FORMAT_VERSION`）と `<rows> <dim>` は補助テーブル `seed_meta` に固定 `operation_id`（`seed-meta`）で最初に記録し、再実行時は
+//!   同一内容（再開）か不一致（fail-closed に停止）かを処理開始前に判定する。生成内容が変わる改訂はバージョンを進めるため旧形式の DB へは再開できず、
+//!   `<dim>` の変更は `docs` のスキーマ不一致としても停止する。
+//! - `embed <dim> <text>`: 同じ `HashingEmbedder` によるクエリベクトルのリテラル（SQL へ貼り付ける形式）を出力する。
+//! - `export <db> <out.jsonl>`: 他 DB（pgvector・sqlite-vec・Qdrant 等）との横断ベンチ用に `docs` の全行（両テナント・両可視性）を id 昇順の
+//!   JSON Lines（`"visibility":"public"|"private"` つき）へ書き出す。RLS 相当のポリシー評価を経由せず `Storage::scan` で生の行ストアを読む
+//!   （ローカル運用者向けのエクスポート専用でテナント境界は強制しない。wire 経由の読み取り経路とは別物）。
+//! - `queries <dim> <n> <out.jsonl>`: `seed` と同じ文生成器を別シードで駆動し、決定的な検索クエリ n 件を埋め込みつきで書き出す。
 use engine::catalog::{CatalogError, ColumnDef, ColumnType, TableSchema};
 use engine::embedding::{Embedder, HashingEmbedder};
 use engine::policy::PolicyContext;

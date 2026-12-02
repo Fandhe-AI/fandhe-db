@@ -1,59 +1,23 @@
-//! TASK-90（対象ビヘイビア: TABLE-10。ポインタ: `docs/spec/05-tasks.md` TASK-90）の
-//! 2 テーブル横断トランザクション・クラッシュ耐性回帰テスト用ツール。
+//! 2 テーブル横断トランザクション（TASK-90・TABLE-10）のクラッシュ耐性回帰テスト用ツール。
 //!
-//! `engine::txn::BatchWriteTxn`（[`ROWS_TABLE`] + `BATCH_LOG_TABLE` を同一
-//! トランザクションで扱う `log_batch` を持つ TASK-90 専用の型）の公開 API のみを
-//! 使うブラックボックスバイナリで、
-//! `scripts/crash_test_cross_table.sh` から `write` サブコマンドをバックグラウンド起動され
-//! SIGKILL される想定、続けて `verify` サブコマンドで再オープン後の内容整合性を
-//! 検証される想定で作られている。単一テーブル・単一行コミットを検証する
-//! `crash_tool.rs`（TASK-142・PERSIST-1。本ブランチの時点では未マージにつき、
-//! マージ後に write/verify の出力プロトコル様式を追随予定）と役割は近いが、本ツールは
-//! 「行テーブルとバッチ台帳という 2 テーブルが常に運命を共にする」ことをオラクルとする点で
-//! 異なる（単一テーブルの単一行コミットではなく、複数行 + バッチ台帳 1 エントリを
-//! 1 トランザクションでコミットし続ける）。
+//! `engine::txn::BatchWriteTxn`（[`ROWS_TABLE`] + `BATCH_LOG_TABLE` を同一トランザクションで扱う）の公開 API
+//! だけを使うブラックボックスバイナリ。`scripts/crash_test_cross_table.sh` が `write` をバックグラウンド起動して
+//! SIGKILL し、続けて `verify` で再オープン後の整合を検証する。オラクルは「行テーブルと台帳が常に運命を共にする」こと。
+//! - `write <db_path>`: `BATCH` 件の行 put + `log_batch` を 1 Tx でコミットし続け、`COMMITTED batch=<seq> rows=<total>`
+//!   を出す（スクリプトの開始同期点）。再起動時は `scan_page`（行 ID）・`batch_log_max_seq`（バッチ通番）から採番を再開する。
+//! - `verify <db_path>`: 行 ID と `batch_seq` の 0 起点連続性・行内容、台帳の row_count 合計 == 行総数、行総数が `BATCH` の倍数を
+//!   検証し、`RESULT ok=true rows=<N> batches=<M>` / `RESULT ok=false reason=<...>` を出す。失敗時は非 0 終了（fail-closed）。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: `BATCH` 件の行 put + `log_batch` を 1 トランザクションで
-//!   コミットし続ける。`COMMITTED batch=<seq> rows=<total>` を stdout へ出力する
-//!   （`scripts/crash_test_cross_table.sh` の開始同期点）。再起動時は `scan_page`（行 ID）・
-//!   `batch_log_max_seq`（バッチ通番。Issue #132 で `scan_batch_log` 全件走査から
-//!   移行。台帳件数の上限に依存せず再開できる）から採番を再開する。
-//! - `verify <db_path>`: 行 ID の 0 起点連続性・内容一致（行）、`batch_seq` の
-//!   0 起点連続性（台帳）、さらに「台帳の row_count 合計 == 行総数」（テーブル間整合）と
-//!   「行総数が BATCH の倍数」（バッチ整合）を検証する。結果を
-//!   `RESULT ok=true rows=<N> batches=<M>` / `RESULT ok=false reason=<...>` の 1 行で
-//!   stdout へ出力し、失敗時は非 0 終了する（fail-closed。空虚な成功を許さない）。
-//!
-//! 明示トランザクションモード（Issue #2415。親 TASK-332。ビヘイビア: SQL-31・TABLE-10）:
-//! 上記は storage API 直叩きの 1 トランザクションを検証するが、利用者が実際に使う
-//! 「SQL の `BEGIN` … `COMMIT` に複数文を積んで 2 表以上を更新する」経路は対象外だった。
-//! `write <db_path> txn` / `verify <db_path> txn` / `self-check <workdir> txn` は SQL 表層
-//! （`EngineCore::execute_sql_in_txn`）だけを使い、条件付き `UPDATE`（台帳表）と `INSERT`
-//! （明細表・バッチ表）を組にした 3 表横断の明示トランザクションを繰り返し、再オープン後に
-//! 「全部残るか全く残らないか」を検査する。writer は `BEGIN` ではなく最初の書き込み文で取得
-//! される前提（Issue #2396）に依存しないよう、Tx 内で `SELECT` して条件を決めず、期待値は
-//! `UPDATE` の `WHERE` に畳み込む。どの文でも `55P03`・`40001` 等が起こりうる前提で扱う。
-//! DDL の kill 制御は #2417／#2418 の担当。
-//!
-//! MERGE モード（Issue #3357。親 #3349。ビヘイビア: SQL-79・TABLE-43・RECOVER-10/11）:
-//! `write <db_path> merge` は 1 文の `MERGE`（DELETE・UPDATE・INSERT の 3 区間を 1 文で書く。
-//! autocommit・`USING OPERATION_ID` つき）を繰り返し、文の直前に `IN_MERGE batch=<g>`、commit 後に
-//! `COMMITTED batch=<g> rows=<g+1>` を出す。`verify <db_path> merge` は再オープン後に「全区間が残るか
-//! 全く残らないか」（対象表のキーがちょうど `[g, g+W)` で全行の世代が `g`）と、台帳の有無が行の状態と
-//! 一致すること（`merge-(g-1)` が記録済み・`merge-g` が未記録）、記録済みの文の再送が `23505` で
-//! 状態を変えないこと、別テナントから 0 行に見えることを確かめる。`self-check <workdir> merge` は
-//! 世代の混在・行の欠け・台帳の欠落を作ってオラクルが失敗することを確かめる（空振り防止）。
-//!
-//! kill 位置の制御（Issue #2416。ビヘイビア: PERSIST-1・SQL-31・TABLE-10）:
-//! - `write <db_path> txn` は台帳 `UPDATE` の直後に `IN_TXN batch=<k>` を出す。スクリプトは
-//!   最後の行が `IN_TXN` なら「Tx の途中に kill が当たった」と分類し、全反復で 1 度も観測
-//!   しなければ失敗にする（空虚な成功の拒否）。
-//! - `write-pause <db_path> <in-txn|before-commit|after-commit> <warmup>` は `warmup` 件を
-//!   コミットしたのち、次の Tx の指定点で `PAUSED point=<p> batch=<k> expect_rows=<n>
-//!   expect_batches=<m>` を出して停止する（`PAUSE_LIMIT_SECS` で上限。SIGKILL が来なければ
-//!   非 0 終了）。`scripts/crash_test_txn_kill_points.sh` が PAUSED を待って kill -9 し、
-//!   再起動後の verify が期待値と完全一致することを確かめる。
+//! 末尾引数のモード（`write` / `verify` / `self-check <workdir>` 共通。再オープン後に「全部残るか全く残らないか」を検査する）:
+//! - `txn`（SQL-31）: `EngineCore::execute_sql_in_txn` の `BEGIN` … `COMMIT` で、条件付き `UPDATE`（台帳表）と `INSERT`
+//!   （明細表・バッチ表）を組にした 3 表横断 Tx を繰り返す（期待値は `UPDATE` の `WHERE` に畳み込み、Tx 内で `SELECT` しない）。
+//!   台帳 `UPDATE` 直後に `IN_TXN batch=<k>` を出し、スクリプトは最後の行が `IN_TXN` なら Tx 途中の kill と分類する（全反復で 0 回なら失敗）。
+//! - `write-pause <db_path> <in-txn|before-commit|after-commit> <warmup>`: `warmup` 件のコミット後、次の Tx の指定点で
+//!   `PAUSED point=<p> batch=<k> expect_rows=<n> expect_batches=<m>` を出して停止する（`PAUSE_LIMIT_SECS` が上限。SIGKILL が
+//!   来なければ非 0 終了）。`scripts/crash_test_txn_kill_points.sh` が kill -9 し、verify が期待値と完全一致することを確かめる。
+//! - `merge`（SQL-79・TABLE-43）: 1 文の `MERGE`（3 区間・`USING OPERATION_ID` つき）を繰り返し、直前に `IN_MERGE batch=<g>`、
+//!   commit 後に `COMMITTED batch=<g> rows=<g+1>` を出す。`verify` は対象表のキーがちょうど `[g, g+W)` で全行の世代が `g`、台帳
+//!   （`merge-(g-1)` 記録済み・`merge-g` 未記録）が行と一致、記録済み文の再送が `23505`、別テナントから 0 行に見えることを確かめる。
 
 use std::io::Write as _;
 
@@ -360,15 +324,9 @@ fn verify_inner(path: &str) -> Result<(u64, u64), String> {
 
     // バッチ台帳側: batch_seq の 0 起点連続性・row_count 合計。
     //
-    // `StorageError::ScanLimitExceeded` の `Display` はそのまま使わない（Issue #131・
-    // PR #193 codex レビュー再指摘対応）: 固定文言 `"scan limit exceeded: use scan_page"`
-    // は `Storage::scan` 専用の代替 API 案内であり、台帳（`scan_batch_log`。ページング API
-    // を持たない）には当てはまらない。加えて台帳エントリ数を削減する compact/rotate 相当の
-    // API・運用手順も本リポには存在しない（通常の compaction は論理エントリ数を減らさず、
-    // rotation で台帳を捨てれば検証対象そのものを失うため、いずれも実行可能な代替手段では
-    // ない: PR #193 codex レビュー再指摘対応）。実行不能な手段を示唆せず、「このツールでは
-    // 上限を超えた台帳を検証できない」という事実のみを明示する
-    // （`storage.rs::Storage::scan_batch_log` のドキュメンテーションコメント参照）。
+    // `ScanLimitExceeded` の `Display`（`Storage::scan` 専用の `scan_page` 案内）は台帳
+    // （`scan_batch_log`。ページング API なし）に当てはまらず、台帳を縮める実行可能な手段も
+    // 無いため使わない。「上限を超えた台帳はこのツールでは検証できない」事実だけを示す。
     let mut batch_log = storage.scan_batch_log().map_err(|e| match e {
         StorageError::ScanLimitExceeded => {
             "scan_batch_log failed: batch log exceeds the scan limit of this tool; \
