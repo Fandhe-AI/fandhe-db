@@ -3,7 +3,8 @@
 //! 構文検証は `sql::allowlist`、出力列から列定義を導く純粋関数は `sql::ctas` が担い、本モジュールは
 //! `execute_parsed_in_session_inner` の `CreateTableAs` 腕（DDL 権限ゲート・作成先判定の通過後）から呼ばれ、
 //! それらを **1 つの write txn** に束ねる。実行本体（`create_table_as_body`）は呼び出し元の write txn を受け取り
-//! begin も commit もしない。autocommit の包み（`execute_create_table_as`）が writer の取得と commit を担う（Issue #3851）。`USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
+//! begin も commit もしない。autocommit の包み（`execute_create_table_as`）が writer の取得と commit を担う（Issue #3851）。
+//! `USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
 //! 前）を行い、記録は表の作成と同じ commit に入れる。台帳必須モード（`Ledgered`）で `operation_id` 無しの
 //! `WITH DATA` は `23502` で拒否する（fail-closed）。
 //!
@@ -354,6 +355,7 @@ impl EngineCore {
         )?;
         Ok((Self::ctas_skipped(), CtasTxnEffect::LedgerOnly))
     }
+
     /// CTAS の入力側行数上限（SQL-52 (2)・SQL-34。`--max-result-rows` 由来）。算出は
     /// `INSERT ... SELECT`・MATERIALIZED VIEW・COPY と共有の `write_input_cap`（Issue #2212）。
     /// 内側の文は構文段で検証済みで `LIMIT` を注入しないため、設定値そのものを `cap` にする。
