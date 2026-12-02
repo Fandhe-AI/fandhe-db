@@ -108,6 +108,9 @@ why は「今のコードがなぜこうなのか」。経緯は「以前どう�
 
 ## このリポ固有
 
+- 呼び出し元・呼び出し先の文脈: 離れた場所の前提・契約を 1 行で書く（自明なら省く）
+- Rust: クレート・モジュールの入口に `//!`、公開 API に `///` で、役割の要約を 1 行必ず付ける
 - spec 対応: TASK-nn・ビヘイビア ID は ID だけをポインタとして書く。`docs/spec`（private）の本文は引用しない（[spec-confidentiality](./spec-confidentiality.md)）
 - クレート間の契約: engine ⇔ wire-server のインターフェースとエラー契約（`wire_code`）の前提を書く
 - `unsafe` ブロック: 理由と維持すべき不変条件を必ず書く
+- 理由の例: fail-closed にした判断・untrusted 入力の検証根拠
