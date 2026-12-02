@@ -1,33 +1,23 @@
-//! 明示トランザクションの書き込み時直列化検査（SQL-38・TASK-333・Issue #2404）が使う
-//! 「commit 記録」。`Storage` が持つインメモリの有界な記録で、redb へは永続化しない
-//! （設計: `docs/design/explicit-transaction.md` 1a-5・1a-7）。
-//!
-//! 役割と呼び出し関係:
+//! 明示トランザクションの書き込み時直列化検査（SQL-38・TASK-333）が使う「commit 記録」。`Storage` が持つ
+//! インメモリの有界な記録で、redb へは永続化しない（設計: `docs/design/explicit-transaction.md` 1a-5・1a-7）。
 //!
 //! - [`CommitLog`] は commit ごとに「書き込んだ表と、表ごとの行の足跡（書き換えた行の前後の
 //!   `(tenant_id, visibility)` の組）・DDL フラグ」を世代 `G_c` 順に保持する。追記は
-//!   `recovery::commit_boundary::commit_and_finish`（と `storage::bump_generation_and_commit`）が、
-//!   redb の commit 成功後・`WriterPermit` 解放前に [`CommitSession::finish`] 経由で行う
-//!   （1a-5 の順序不変条件。writer を取得したセッションから見て、取得時点の世代までの
-//!   commit がすべて記録済みになる）。
-//! - 保持範囲は「生存中で writer 未取得の明示トランザクション」が [`SnapshotRegistration`] で
-//!   登録した `G_s` の最小値より新しい記録だけ。登録が無ければ何も保持しない。件数と足跡の
-//!   要素数の両方に上限を持ち、超えたら最古から捨てて「床」を上げる（1a-7）。
-//! - 行の足跡は書き込み点（`tenant.rs`・`catalog.rs` ほか）が [`note_row`] などで write
-//!   トランザクション単位の frame へ積む。frame は `GatedWriteTxn` の寿命に結び付く。
-//!   書き込まれた表そのものは表世代の差分（`catalog::changed_table_generations_in_write_txn`）
-//!   で確定するため、frame に足跡が無い書き込み表は commit 前に拒否する（fail-closed。
-//!   書き込み点の結線漏れは取りこぼしではなく拒否として検出される）。
-//! - 照会 API [`CommitLog::records_between`] と衝突述語 [`conflicts_with`] は、
-//!   `SessionTransaction::ensure_writer_with`（#2405）が writer 取得時の `40001` 判定で呼ぶ。
+//!   `recovery::commit_boundary::commit_and_finish`（と `storage::bump_generation_and_commit`）が、redb の
+//!   commit 成功後・`WriterPermit` 解放前に [`CommitSession::finish`] 経由で行う（1a-5 の順序不変条件:
+//!   writer 取得時点の世代までの commit がすべて記録済みになる）。
+//! - 保持範囲は「生存中で writer 未取得の明示トランザクション」が [`SnapshotRegistration`] で登録した `G_s` の
+//!   最小値より新しい記録だけ（登録が無ければ何も保持しない）。件数と足跡の要素数の両方に上限を持ち、
+//!   超えたら最古から捨てて「床」を上げる（1a-7）。
+//! - 行の足跡は書き込み点が [`note_row`] などで write トランザクション単位の frame（`GatedWriteTxn` の寿命に
+//!   結び付く）へ積む。書き込まれた表は表世代の差分（`catalog::changed_table_generations_in_write_txn`）で
+//!   確定するため、frame に足跡が無い書き込み表は commit 前に拒否する（fail-closed。結線漏れは拒否として検出される）。
+//! - 照会 [`CommitLog::records_between`]・衝突述語 [`conflicts_with`] は writer 取得時の `40001` 判定が呼ぶ。
 //!
-//! テナント境界（P0）: 足跡は書き込んだ行の実際の `(tenant_id, visibility)` を持つ。
-//! 全テナント共通で見える `Public` 行だけは、テナントを区別しない 1 要素へ畳む
-//! （`PolicyContext::is_visible` は `Public` 行のテナントを見ないため判定は変わらない）。
-//! `Private` 行は畳まない。記録できない書き込みは commit 前に拒否し、不可視の組を可視扱いで
-//! 記録することはしない。エラー・ログへ表名・テナント ID・世代・件数を含めない。
-//!
-//! 数値の上限は実装既定値（spec 由来の値ではない）。
+//! テナント境界（P0）: 足跡は書き込んだ行の実際の `(tenant_id, visibility)` を持つ。全テナント共通で見える
+//! `Public` 行だけはテナントを区別しない 1 要素へ畳み（`PolicyContext::is_visible` は `Public` 行のテナントを
+//! 見ないため判定は変わらない）、`Private` 行は畳まない。記録できない書き込みは commit 前に拒否し、不可視の組を
+//! 可視扱いで記録しない。エラー・ログへ表名・テナント ID・世代・件数を含めない。数値の上限は実装既定値。
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
