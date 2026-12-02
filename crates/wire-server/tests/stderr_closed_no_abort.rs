@@ -1,26 +1,23 @@
 //! 統合テスト（Issue #1081、対象ビヘイビア: RECOVER-8。ポインタ:
 //! `docs/design/stderr-log-write-failure.md`）: `wire-server` 実バイナリを子
-//! プロセスとして起動し、stderr の読み手（親プロセス側のパイプ読み口）を
-//! 閉じた後でも、サーバーが接続エラー等の診断ログを出す経路
-//! （`protocol_dispatch::reject_and_close`・`server::accept_loop_*` の
-//! `connection error` ログ）を複数回通っても abort しないことを固定する。
+//! プロセスとして起動し、stderr の読み手（親側のパイプ読み口）を閉じた後でも、
+//! 診断ログを出す経路（`protocol_dispatch::reject_and_close`・
+//! `server::accept_loop_*` の `connection error` ログ）を複数回通って abort
+//! しないことを固定する。
 //!
-//! `#[ignore]` は付けず `make ci` で常時実行する（外部クライアント・DB
-//! シードを必要とせず、psql/psycopg/pg が未導入のローカル環境でも走る）。
+//! `#[ignore]` は付けず `make ci` で常時実行する（外部クライアント・DB シード不要）。
 //!
 //! 検証の骨子:
 //! 1. stderr を読む別スレッドが listen 行を受け取ったら join し、`ChildStderr`
-//!    の読み口が確実に drop された状態を作る（`tests/three_client_e2e.rs::
-//!    ServerGuard` とは異なり、ここでは読み口を閉じたままにすることが検証の
-//!    核心のため、読み続けない）。
-//! 2. 認証済み接続へ FunctionCall（`'F'`）を送る。`protocol_dispatch::
-//!    reject_and_close` は ErrorResponse を書く**前**に `engine::log_stderr!`
-//!    でログを出す契約（`crates/wire-server/src/protocol_dispatch.rs`
-//!    参照）。`0A000` の ErrorResponse が届くこと自体が「閉じたパイプへの
-//!    書き込みが起き、スレッドもプロセスも死ななかった」ことの証跡になる。
-//! 3. 加えて `server::accept_loop_*` の `connection error` ログ経路
-//!    （Issue #943 と同型の RST 切断）も通し、新規接続が ReadyForQuery まで
-//!    届くこと・子プロセスが生存し続けることを確認する。
+//!    の読み口が確実に drop された状態を作る（読み口を閉じたままにすることが
+//!    検証の核心のため、`three_client_e2e.rs::ServerGuard` と違い読み続けない）。
+//! 2. 認証済み接続へ FunctionCall（`'F'`）を送る。`reject_and_close` は
+//!    ErrorResponse を書く**前**に `engine::log_stderr!` でログを出す契約
+//!    （`crates/wire-server/src/protocol_dispatch.rs`）。`0A000` の
+//!    ErrorResponse が届くこと自体が「閉じたパイプへの書き込みが起き、
+//!    スレッドもプロセスも死ななかった」証跡になる。
+//! 3. `accept_loop_*` の `connection error` ログ経路（RST 切断）も通し、新規
+//!    接続が ReadyForQuery まで届くこと・子プロセスが生存し続けることを確認する。
 
 #[path = "common/mod.rs"]
 mod common;

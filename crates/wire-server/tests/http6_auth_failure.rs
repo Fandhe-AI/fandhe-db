@@ -1,46 +1,23 @@
 //! HTTP-6（認証失敗の固定遅延・`28P01`／`28000` 分岐）・HTTP-7（`tenant_id`
-//! 自己申告の 3 位置拒否）の受け入れ条件を 1 箇所に集約する層 A 結合テスト
-//! （Issue #757・TASK-174。ポインタ: `docs/spec/05-tasks.md` TASK-174・
-//! `docs/spec/04-behavior/http-transport.md` HTTP-6, HTTP-7）。
+//! 自己申告の 3 位置拒否）の受け入れ条件を集約する層 A 結合テスト
+//! （Issue #757。仕様: `docs/spec/04-behavior/http-transport.md` HTTP-6, HTTP-7）。
 //!
-//! `http4_session_issue.rs`（Issue #752）・`http5_query_bearer.rs`
-//! （Issue #754）が既に固定した契約の大半を再実装せず、本ファイルは
-//! それらが個別ファイルに分散して固定していない以下の契約だけを追加する:
+//! `http4_session_issue.rs`・`http5_query_bearer.rs` が固定した契約は再実装せず、
+//! それらが固定していない以下だけを追加する:
 //!
 //! - 期限切れトークンの `/v1/query` 到達が `28000` へ収束すること
-//!   （`http5` は欠落・不正・close 済みのみを検証しており期限切れ未検証）
 //! - `/v1/session` 誤資格の `28P01` と `/v1/query` Bearer 欠落の `28000` を
-//!   **同一 fixture** で対比し、分岐の取り違え退行を検出すること
-//! - `AfterWrite::KeepOpen` によりクライアントが接続を切らなくてもサーバー
-//!   側の判断だけで応答＋クローズへ到達すること（`http_common::send_raw`
-//!   経由の直接検証）
-//! - 検査順序（パス位置 tenant マーカー→認証→tenant ヘッダ→本文検証）の
-//!   組み合わせを結合テストとして固定すること（`middleware.rs`・
-//!   `router.rs` の module doc に記載された契約の結合テスト側の裏付け）
+//!   **同一 fixture** で対比し、分岐の取り違えを検出すること
+//! - `AfterWrite::KeepOpen` でもサーバー側の判断だけで応答＋クローズへ到達
+//!   すること（`http_common::send_raw` 経由の直接検証）
+//! - 検査順序（パス位置 tenant マーカー→認証→tenant ヘッダ→本文検証）の固定
 //!
-//! 使うヘルパーは `http_common`（`spawn_router_listener`・`send_raw`・
-//! `build_request`・`parse_single_response`・`wire_code_of`・
-//! `error_code_of`・`error_message_of`・`assert_message_does_not_echo`）の
-//! 既存実装をそのまま再利用し、本ファイル固有の要求組み立てのみ薄いラッパで
-//! 追加する。
-//!
-//! 期限切れの再現は時刻待ち（固定 `sleep`）ではなく `SessionStore::with_limits`
-//! に `Duration::ZERO` の TTL を渡し、`SessionStore::active_sessions` の
-//! 観測で決定的に確認する（Issue #1083。`store.rs` の `is_alive` は
-//! `elapsed < ttl` のため TTL=0 は発行直後から常に期限切れ判定になる）。
-//! これに加え、TTL=0 の退化ケースだけでは検出できない退行（TTL の単位換算・
-//! 比較演算子反転等）への保険として、正の TTL を持つ同一トークンが
-//! TTL 経過後に `28000` へ収束することを、固定 `sleep` ではなく
-//! `hang_guard` 上限のポーリングで確認する
-//! （`poll_until_token_rejected_with_28000`。codex-review P2 指摘）。
-//! 発行直後の即時有効性は、正の TTL を持つ同一トークン自身に対して
-//! `SessionStore::lookup_grant` を HTTP を経由せず直接呼び、`now` に login
-//! 呼び出し前に採取した `Instant`（単調時計での `issued_at` 以前の下界）を
-//! 渡すことで確認する（`is_alive` の経過時間計算が恒等的に `Duration::ZERO`
-//! になり、実経過時間に一切依存しない）。long-TTL 対照リスナーだけでは
-//! 別トークン・別 TTL 設定になり、正の TTL を誤って即時失効させる退行を
-//! 検出できないため、この直接呼び出しで補う（codex-review P2 指摘。
-//! PR #1150 review thread 参照）。
+//! 期限切れは固定 `sleep` ではなく `SessionStore::with_limits` に `Duration::ZERO`
+//! の TTL を渡し `active_sessions` の観測で決定的に確認する（`is_alive` は
+//! `elapsed < ttl` のため TTL=0 は常に期限切れ。Issue #1083）。TTL=0 では検出
+//! できない退行（単位換算・比較演算子反転）は、正の TTL の同一トークンが TTL
+//! 経過後に `28000` へ収束することを `hang_guard` 上限のポーリングで確認する。
+//! 発行直後の有効性は `SessionStore::lookup_grant` の直接呼び出しで補う。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -125,12 +102,11 @@ fn timed_send(addr: std::net::SocketAddr, request: &[u8]) -> (HttpResponse, Dura
 }
 
 /// 正の TTL を持つ同一トークンが、TTL 経過後に `28000` へ収束するまで
-/// ポーリングする（codex-review P2 指摘。TTL=0 専用リスナーの検証だけでは
-/// 発行直後から常に期限切れとなる退化ケースしか固定できず、TTL の単位換算や
-/// `is_alive` の比較演算子反転など正の経過時間でのみ顕在化する退行を
-/// 検出できない。固定 `sleep` へは戻さず、`wire_limits.rs::wait_for_active_exact`
-/// と同方式で短間隔ポーリング＋ `hang_guard` 上限に倒し、Issue #1083 が排した
-/// 負荷下の間欠失敗を再導入しない）。
+/// ポーリングする。TTL=0 専用リスナーの検証だけでは発行直後から常に期限切れ
+/// となる退化ケースしか固定できず、TTL の単位換算や `is_alive` の比較演算子
+/// 反転など正の経過時間でのみ顕在化する退行を検出できない。固定 `sleep` は
+/// 使わず、`wire_limits.rs::wait_for_active_exact` と同方式で短間隔ポーリング
+/// ＋ `hang_guard` 上限とし、負荷下の間欠失敗を避ける（Issue #1083）。
 fn poll_until_token_rejected_with_28000(
     addr: std::net::SocketAddr,
     auth: &str,
@@ -303,25 +279,20 @@ fn expired_token_on_query_rejects_with_28000() {
     assert_eq!(wire_code_of(&fresh_resp), "42P01");
 
     // 正の TTL（同一トークン）: TTL 経過後に同じトークンが 28000 へ収束する
-    // ことを固定 sleep ではなくポーリングで確認する（codex-review P2 指摘。
-    // TTL=0 の退化ケースだけでは検出できない、TTL の単位換算・比較演算子
-    // 反転等の退行への保険）。
+    // ことを固定 sleep ではなくポーリングで確認する。TTL=0 の退化ケースでは
+    // 検出できない、TTL の単位換算・比較演算子反転等の退行への保険。
     //
-    // 期限前の有効性は、上記 long-TTL 対照リスナー（別トークン・別 TTL 設定）
-    // だけでは代替できない: 「正の TTL を誤って即時失効させる」退行
-    // （TTL の単位換算・`is_alive` の比較演算子反転等）は TTL=3600s 側の
-    // `is_alive` 判定を通らず、TTL=2s 側だけで顕在化しうる（PR #1150 review
-    // thread・codex-review P2 指摘）。これを HTTP 経由のクエリ・`Instant::now()`
-    // への即値アサーションで確認すると、login から確認までの実経過時間が
-    // TTL=2 秒に対して非決定的になり Issue #1083 が排した負荷下の間欠失敗を
-    // 再導入する。そのため経過時間そのものに依存せず、`positive_ttl_sessions`
-    // （`SessionStore` は `Arc` 共有）へ直接 `lookup_grant` を呼び、`now` には
-    // login 呼び出し**前**に採取した `before_positive_ttl_login` を渡す。
-    // `Instant` は単調時計のため `before_positive_ttl_login <= issued_at` が
-    // 常に成立し、`is_alive` の `now.saturating_duration_since(issued_at)` は
-    // 恒等的に `Duration::ZERO`（`< 2s` で有効）になる。すなわちこの判定は
-    // 実経過時間に一切依存しない。有効なら該当エントリは消費されず残るため、
-    // 後続のポーリングにも影響しない。
+    // 期限前の有効性は long-TTL 対照リスナー（別トークン・別 TTL 設定）では
+    // 代替できない。「正の TTL を誤って即時失効させる」退行は TTL=3600s 側の
+    // `is_alive` 判定を通らず、TTL=2s 側だけで顕在化しうるため。HTTP 経由の
+    // 即値アサーションでは login から確認までの実経過時間が TTL=2 秒に対して
+    // 非決定的になる。そのため `positive_ttl_sessions`（`SessionStore` は `Arc`
+    // 共有）へ直接 `lookup_grant` を呼び、`now` には login **前**に採取した
+    // `before_positive_ttl_login` を渡す。`Instant` は単調時計なので
+    // `before_positive_ttl_login <= issued_at` が常に成立し、`is_alive` の
+    // `now.saturating_duration_since(issued_at)` は恒等的に `Duration::ZERO`
+    // （`< 2s` で有効）になり、実経過時間に依存しない。有効ならエントリは
+    // 消費されず残るため、後続のポーリングにも影響しない。
     let positive_ttl_sessions = SessionStore::with_limits(4, Duration::from_secs(2));
     let positive_ttl_observer = positive_ttl_sessions.clone();
     let positive_ttl_addr = spawn_router_listener(&users_path, positive_ttl_sessions);

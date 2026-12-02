@@ -1,97 +1,23 @@
-//! 無改造の実クライアント 3 種（`psql`／Python `psycopg`／Node.js `pg`）から
-//! `wire-server` バイナリへ実接続し、C1〜C4（定義は TASK-73／ビヘイビア
-//! WIRE-1、`crates/engine/src/sql/parser.rs` 参照）の実行・誤りパスワードの
-//! 拒否を検証する層 B の統合テスト（codex-review P2 指摘・PR #210: 各ドライバ
-//! での挙動差異を独立オラクルと照合し保証する）。
+//! 無改造の実クライアント 3 種（`psql`／Python `psycopg`／Node.js `pg`）から `wire-server` バイナリへ
+//! 実接続し、C1〜C4（TASK-73／WIRE-1、`crates/engine/src/sql/parser.rs` 参照）の実行・誤りパスワードの
+//! 拒否を検証する層 B の統合テスト（各ドライバの挙動差を独立オラクルと照合する）。
 //!
-//! 責務境界: 層 A（`tests/wire1_simple_query.rs`）が生バイトの wire クライアント
-//! で常時（`make ci`）回帰保護する契約と同じバイト列を、実クライアント経由で
-//! 追加検証する。ローカル・Docker 開発コンテナには `psql`／`psycopg`／`pg` が
-//! 導入されていないため `#[ignore]` とし、`make e2e-three-client`
-//! （`cargo test -p fandhe-db-wire-server --test three_client_e2e -- --ignored`）から
-//! 明示的に実行する（CI の必須チェックには含めない。psql・psycopg・pg の並
-//! 導入をローカル環境へ強制すると `make ci` 自体が壊れるため。ADR:
-//! `docs/design/three-client-e2e-harness.md`）。
+//! 層 A（生バイトの wire クライアント。`make ci` で常時）が主たる回帰保護を担い、本ファイルは同じ契約が
+//! 実クライアント経由でも成り立つことの確認に限る。クライアントはローカル・Docker 開発コンテナに無いため
+//! `#[ignore]` とし `make e2e-three-client` から明示実行する（必須チェック外。ADR:
+//! `docs/design/three-client-e2e-harness.md`）。ツール未検出・スクリプトの非 0 終了は `panic!`（silent skip なし）。
 //!
-//! TASK-165（SQL-12／SEARCH-9）: `USING MODE`／`SET search_mode` の優先順位・
-//! 確信度ゲートは層 A（`tests/wire_search_mode.rs`、常時 `make ci`）が主たる
-//! 回帰保護を担う。本ファイルは `run_*_session` 系ヘルパー（`WIRE_SQL_PRELUDE`
-//! で同一接続に複数文を送る）を使い、無改造クライアント経由でも同じ契約を
-//! 最小限確認する（3 クライアントの子プロセス実行は本環境未導入のため
-//! コンパイル通過とスクリプト構文確認のみで検証済み。詳細は PR 本文）。
-//!
-//! TASK-168（SQL-13／SQL-14）: 集計関数（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`）・
-//! `GROUP BY`/`HAVING` の拒否形状・NULL 契約の回帰保護は層 A
-//! （`tests/wire_aggregate.rs`、常時 `make ci`）が主として担う。本ファイルは
-//! `seed_aggregate_three_tenant_db` の同一コーパスに対する代表ケース（単一行
-//! 集計・`GROUP BY`/`HAVING`・RLS 不変・拒否経路 2 種）のみを 3 クライアント
-//! 経由で確認する（3 クライアントの子プロセス実行は本環境未導入のため層 A・
-//! 層 B いずれもコンパイル通過とスクリプト構文確認のみで検証済み。詳細は
-//! PR 本文）。
-//!
-//! ツール未検出・クライアントスクリプトの非 0 終了はいずれも `panic!` で
-//! 失敗させ、silent skip はしない（`.claude/rules/coding-rust.md`・実行規約
-//! 「テストの skip・ignore・アサーション弱体化で CI を通さない」の精神を、
-//! 明示的に選択実行するこの導線でも維持する）。
-//!
-//! TASK-187（SQL-11）: `docs` 以外の任意テーブル（`kb_articles`）でも C1 相当の
-//! SELECT・`INSERT ... USING OPERATION_ID` が `docs` と同じ契約（成否・
-//! `wire_code`・RLS 暗黙適用）で通ることを 3 クライアント経由で確認する。
-//! 評価順序・台帳スコープ・複数次元共存・`42P01` は engine 側
-//! `crates/engine/tests/arbitrary_table.rs`（TASK-81・SQL-11 確定化の根拠）が
-//! 既に機械検証済みのため、本ファイルでは重複網羅しない。
-//!
-//! TASK-97・TASK-153・ERR-5（Issue #706）: commit 成功境界を跨いだ panic 時の
-//! 緊急応答（`S`=`ERROR`・`C`=`XX000`・`D`=`state=may_be_committed`）の
-//! バイト列契約そのものは層 A（`tests/wire_emergency_response.rs`）が固定し、
-//! テスト専用注入フラグ `--fault-inject post-commit-panic`（feature
-//! `fault-injection`・Issue #705）の CLI 受理・発火・abort は層 A
-//! （`tests/wire_fault_injection_cli.rs`）が検証済み。本ファイルはその先
-//! ——無改造の実クライアント 3 種が、自身のドライバ API から実際に `detail`
-//! 値へ到達できるか（psql の `DETAIL:` 行、psycopg の
-//! `e.diag.message_detail`、node `pg` の `err.detail`）——を検証する
-//! （`three_clients_receive_emergency_response_detail_after_post_commit_panic`）。
-//! `--fault-inject` は 1 プロセスにつき 1 回しか発火しない take-once 契約
-//! （Issue #705）のため、クライアントごとに独立したサーバー・DB を起動する。
-//!
-//! Issue #1177（WIRE-18・WIRE-17・SQL-16）: SCRAM-SHA-256 認証・psql `\copy`
-//! 往復・複数行 `INSERT` と NoSQL `rows[]` の行集合パリティを無改造クライアント
-//! 経由で追加検証する。生バイトの層 A（`tests/wire_scram_auth.rs`・
-//! `tests/wire17_copy.rs`・`tests/nosql6_insert.rs`）が主たる回帰保護で、本節の
-//! テストは同じ契約が実クライアントでも成り立つことの確認に限る。
-//! SCRAM は `--surface nosql` と併用できない（起動時 fail-closed。本 Issue で
-//! 緩めない）ため、NoSQL 側は cleartext で起動し、応答受信後に SIGKILL して
-//! 同じ DB を SQL 表層で開き直す。SCRAM 接続が cleartext へ黙って落ちていない
-//! ことは、外部ツール非依存の常時テスト
-//! `scram_mode_binary_advertises_sasl_scram_sha_256_without_plus` で担保する。
-//! psql `\copy` が実際に送出する文形状は `wire17_copy.rs` の
-//! `wire17_copy_*_psql_backslash_copy_*` が層 A で固定する。
-//! ADR: `docs/design/three-client-e2e-harness.md`「Issue #1177」節。
-//!
-//! Issue #1339（SQL-32 ほか）: 分割実行 DML（`UPDATE`／`DELETE ... PARTITIONED`・
-//! `SHOW`／`CANCEL PARTITIONED DML`）の成功・件数・進捗照会・取り消し（`VD002`）・
-//! 部分完了（`VD001`）・トランザクション内拒否（`25001`）が、無改造クライアント自身の
-//! API まで届くことを `three_clients_run_partitioned_dml_and_receive_vd001_vd002_25001`
-//! で確認する。生バイトの層 A（`tests/wire16_multi_statement.rs`・engine の
-//! `tests/partitioned_dml_sql.rs`）が主たる回帰保護で、本ファイルは実クライアントでの
-//! 到達確認に限る。コマンドタグは `WIRE_PRINT_COMMAND_TAG`（クライアントスクリプトの
-//! opt-in）で観測する。ADR: `docs/design/three-client-e2e-harness.md`「分割実行 DML」節。
-//!
-//! Issue #1347（SQL-21）: `INSERT`／`UPDATE`／`DELETE`／UPSERT の `RETURNING` の返却行と
-//! `CommandComplete` タグが、無改造クライアント自身の API まで届くことを
-//! `three_clients_receive_returning_rows_and_command_tags` で確認する。層 A は
-//! `tests/wire_returning.rs`、確定オラクルは engine の `tests/sql_returning.rs`・
-//! `tests/sql21_returning_row_count_parity.rs` で、本ファイルは実クライアントでの
-//! 到達確認に限る（簡易クエリ・autocommit のみ）。ADR:
-//! `docs/design/three-client-e2e-harness.md`「RETURNING」節。
-//!
-//! WIRE-19（Issue #943）: 明示トランザクションの `ReadyForQuery` 状態バイト
-//! （`'I'`/`'T'`/`'E'`。production の中核は Issue #942・PR #1041 で実装済み）
-//! が無改造クライアント自身の API から観測できることを
-//! `three_clients_observe_transaction_status_transitions` で確認する。
-//! 各ドライバの観測経路の選定理由・非 vacuous 性の検証は
-//! `docs/design/three-client-e2e-harness.md`「トランザクション状態遷移
-//! （Issue #943・WIRE-19）」節参照。
+//! 対象（括弧内は層 A・engine 側の主な回帰保護）:
+//! - SQL-12／SEARCH-9: `USING MODE`／`SET search_mode` の優先順位・確信度ゲート（`wire_search_mode.rs`）
+//! - SQL-13／SQL-14: 集計・`GROUP BY`/`HAVING`・拒否経路（`wire_aggregate.rs`）
+//! - SQL-11: 任意テーブル（`kb_articles`）で C1 相当が `docs` と同じ契約になること（`arbitrary_table.rs`）
+//! - ERR-5: commit 後 panic の緊急応答の `detail` が各ドライバ API へ届くこと（`wire_emergency_response.rs`。
+//!   `--fault-inject` は take-once のためクライアントごとに独立したサーバー・DB を起動する）
+//! - WIRE-18・WIRE-17・SQL-16: SCRAM-SHA-256・psql `\copy`・複数行 `INSERT` と NoSQL `rows[]` のパリティ
+//!   （SCRAM は `--surface nosql` と併用不可のため NoSQL 側は cleartext で起動し SIGKILL 後に SQL 表層で開き直す）
+//! - SQL-32: 分割実行 DML の件数・進捗・`VD002`／`VD001`／`25001`（`wire16_multi_statement.rs`）
+//! - SQL-21: `RETURNING` の返却行と `CommandComplete` タグ（`wire_returning.rs`）
+//! - WIRE-19: 明示トランザクションの `ReadyForQuery` 状態バイト（`'I'`/`'T'`/`'E'`）
 
 #[path = "common/mod.rs"]
 mod common;
@@ -133,17 +59,11 @@ fn resolve_tool(env_var: &str, default_name: &str) -> String {
 /// なる）ため、`wait_for_exit` で明示的に終了を待ち受けられるようにする。
 ///
 /// stderr は listen 行の取得後も子プロセスの終了まで読み続ける（Issue #943）。
-/// #1081 以前の挙動: 以前は listen 行の取得後に受信側チャネルが破棄されると
-/// 読み取りスレッドが終了してパイプの読み口を閉じていたため、サーバーが
-/// 接続エラー等を 2 行以上 stderr へ書くと `EPIPE` で `eprintln!` が panic し、
-/// panic フック（TASK-97・RECOVER-6／TASK-99・RECOVER-8）経由で SIGABRT
-/// 終了していた（高負荷下で後続クライアントが "server closed the connection
-/// unexpectedly" となる偽陽性の原因）。Issue #1081 でサーバー側の診断ログを
-/// `engine::log_stderr!`（書き込み失敗を無視する。RECOVER-8 の例外。ポインタ:
-/// `docs/design/stderr-log-write-failure.md`）へ置き換えたため、読み手が閉じても
-/// サーバー側では abort しなくなったが、本ハーネスは失敗時診断のため引き続き
-/// listen 後の行を [`STDERR_TAIL_MAX_LINES`] 行まで保持し、テストが panic した
-/// 場合に限り `Drop` で終了状態とあわせて出力する。
+/// サーバー側の診断ログは `engine::log_stderr!`（書き込み失敗を無視する。
+/// RECOVER-8 の例外。ポインタ: `docs/design/stderr-log-write-failure.md`）
+/// なので読み手が閉じても abort しないが、本ハーネスは失敗時診断のため
+/// listen 後の行を [`STDERR_TAIL_MAX_LINES`] 行まで保持し、テストが panic
+/// した場合に限り `Drop` で終了状態とあわせて出力する。
 struct ServerGuard {
     child: Child,
     port: u16,
@@ -312,12 +232,10 @@ fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
     guard.push_back(line.trim_end().to_string());
 }
 
-/// 回帰テスト（Issue #943。#1081 以前は `EPIPE` 起因の panic → fail-fast
-/// abort〔TASK-99・RECOVER-8〕がここで落ちる原因だった。Issue #1081 以降は
-/// サーバー側の診断ログが `engine::log_stderr!` で書き込み失敗を無視するため
-/// 読み手が閉じても abort しない）: [`spawn_wire_server`] が listen 行の
-/// 取得後も子プロセスの stderr を読み続け、サーバーが接続エラーを複数行ログへ
-/// 書いても落ちないことを固定する。未読データを残したまま接続を閉じて RST を送り、
+/// 回帰テスト（Issue #943）: [`spawn_wire_server`] が listen 行の取得後も
+/// 子プロセスの stderr を読み続け、サーバーが接続エラーを複数行ログへ書いても
+/// 落ちないことを固定する（サーバー側の診断ログは `engine::log_stderr!` で
+/// 書き込み失敗を無視するため、読み手が閉じても abort しない）。未読データを残したまま接続を閉じて RST を送り、
 /// サーバー側に `connection error: Connection reset by peer` を複数回ログ
 /// させたうえで（`stderr_tail` に行が届いたことを確認し非 vacuous 化する）、
 /// サーバーが生存し新規接続へ認証要求を返すことを確認する。外部クライアントを
@@ -392,7 +310,7 @@ fn server_guard_keeps_draining_stderr_so_logged_connection_errors_do_not_abort_s
 /// seed 方針。本 seed は `Private` 行を持たないため RLS-11・TASK-195
 /// （read-your-writes。ポインタ: `docs/spec/04-behavior/rls.md` RLS-11）の
 /// 影響を受けない）。C1〜C4（TASK-73／WIRE-1）すべてを同じ 3 行のコーパスで
-/// 検証できるよう列を構成する（codex-review P2 指摘・PR #210）。
+/// 検証できるよう列を構成する。
 fn seed_three_tenant_db() -> (PathBuf, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("three-client-e2e-docs");
     let guard = temp_db::CleanupGuard(path.clone());
@@ -1231,8 +1149,8 @@ fn spawn_pg_client_with_env(
 /// 3 クライアント（psql / psycopg / pg）それぞれで、3 テナントいずれの
 /// ユーザーで接続しても C1〜C4（TASK-73／WIRE-1）の結果が独立オラクルと一致
 /// すること・誤りパスワードが拒否されることを検証する（可視性契約は層 A の
-/// `wire1_three_tenant_visibility_public_shared_own_private_visible` と同じ。
-/// codex-review P2 指摘・PR #210）。ツール未導入・スクリプト失敗は silent
+/// `wire1_three_tenant_visibility_public_shared_own_private_visible` と同じ）。
+/// ツール未導入・スクリプト失敗は silent
 /// skip せず `panic!` で失敗させる（本ファイル先頭のドキュメンテーション
 /// コメント参照）。
 #[test]
@@ -1368,27 +1286,23 @@ fn three_clients_verify_search_mode_switch_and_precision_contract() {
 
 /// TASK-168（SQL-13／SQL-14）: 集計クエリ（単一行の `COUNT`/`SUM`/`AVG`/`MIN`/
 /// `MAX`・`GROUP BY`/`HAVING`）と RLS 不変性の代表ケースを無改造クライアント
-/// 経由で確認する。閾値・拒否形状そのものの回帰保護は層 A
-/// （`tests/wire_aggregate.rs`、常時 `make ci`）が担う。
+/// 経由で確認する。閾値・拒否形状の回帰保護は層 A（`tests/wire_aggregate.rs`）。
 ///
 /// wire 認証経路の `PolicyContext` は `Public` ＋ 自テナントの `Private` を
-/// 許可可視性とする（RLS-11・TASK-195。read-your-writes）ため、tenant-a
-/// （alice）は自身の Private 行（id=11, lang="xx"）を、tenant-b（bob）は
-/// 自身の Private 行（id=12, lang="ja"）を集計対象に含む。期待値は
-/// `EngineCore::execute_sql_in_session` を `seed_aggregate_three_tenant_db`
-/// と同じ seed・各テナントの `PolicyContext::with_visibilities(tenant,
-/// [Public, Private])` で直接呼ぶ独立オラクルにより導出した固定リテラルで、
-/// production の判定関数を経由しない（carol は Private 行を持たないため
-/// 元の集計結果のまま不変であることも非漏えいの証跡になる）。
+/// 許可可視性とする（RLS-11・TASK-195）ため、alice は自身の Private 行
+/// （id=11, lang="xx"）を、bob は自身の Private 行（id=12, lang="ja"）を集計対象に
+/// 含む。期待値は `seed_aggregate_three_tenant_db` と同じ seed・各テナントの
+/// `PolicyContext::with_visibilities(tenant, [Public, Private])` で
+/// `EngineCore::execute_sql_in_session` を直接呼ぶ独立オラクルから導いた固定
+/// リテラルで、production の判定関数を経由しない（Private 行を持たない carol が
+/// 不変であることも非漏えいの証跡になる）。
 ///
 /// すべての SELECT に一意の `AS` 別名を付け、NULL を返す SQL は使わない
 /// （Node `pg` は `Object.values(row)` で行を出力するため同名列が潰れ、NULL の
-/// 描画も psql（空文字）／pg（`Array.join` で空文字）／psycopg（`str(None)`=
-/// "None"）で異なる。NULL 契約の検証は層 A に閉じる）。集計列は
-/// Issue #1173 以降、入力型に応じた型付き OID（`COUNT`/`SUM(INTEGER)` は int8、
-/// `SUM(id)`・`AVG(id)` は numeric）で送出されるため、クライアントが
-/// 型を復元して描画する。
-/// numeric は 3 クライアントとも同じ文字列で描画される。
+/// 描画も psql／pg は空文字、psycopg は "None" と異なる。NULL 契約は層 A）。
+/// 集計列は入力型に応じた型付き OID（`COUNT`/`SUM(INTEGER)` は int8、
+/// `SUM(id)`・`AVG(id)` は numeric）で送出され、numeric は 3 クライアントとも
+/// 同じ文字列で描画される。
 #[test]
 #[ignore = "requires psql, python3+psycopg, node+pg; run via `make e2e-three-client`"]
 fn three_clients_verify_aggregate_queries_and_rls_invariance() {

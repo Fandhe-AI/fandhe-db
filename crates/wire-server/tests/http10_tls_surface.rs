@@ -1,44 +1,23 @@
-//! NoSQL 表層（HTTP/1.1 最小サブセット）への TLS 層の接続（Issue #968・
-//! 親 #941・TASK-228。対象ビヘイビア WIRE-9・HTTP-9・HTTP-10）。
+//! NoSQL 表層（HTTP/1.1 最小サブセット）への TLS 層の接続（Issue #968。WIRE-9・HTTP-9・HTTP-10）。
 //!
-//! 層 A（本ファイル・`cargo test`・`make ci` 対象）: ephemeral port で
-//! `wire_server::http::listener::accept_loop_with_router_tls` を in-process
-//! サーバースレッドとして起動し、`tests/common/tls_client.rs`（公開 API
-//! `wire_server::tls::*` のみを使う最小 TLS 1.3 クライアント）で実際に TLS
-//! ハンドシェイクを駆動したうえで、`POST /v1/session` → `POST /v1/query` →
-//! `POST /v1/session/close` の往復を検証する。実バイナリ経由の CLI 組合せ
-//! 検証（`--surface nosql` × `--tls-cert`／`--tls-key`／`--tls-mode`）は
-//! `tests/wire_tls_cli.rs::tls_with_nosql_surface_serves_https` が担う（本
-//! ファイルは接続処理の中身、`wire_tls_cli.rs` は CLI 結線の外形。役割分担は
-//! 既存の `wire_tls_connection.rs`（接続処理）／`wire_tls_cli.rs`（CLI）と
-//! 同じ）。
+//! 層 A（`cargo test`・`make ci` 対象）: ephemeral port で `accept_loop_with_router_tls`
+//! を in-process 起動し、`tests/common/tls_client.rs`（公開 API `wire_server::tls::*`
+//! のみの最小 TLS 1.3 クライアント）で TLS ハンドシェイクを駆動する。
+//! CLI 組合せは `tests/wire_tls_cli.rs` が担う。
 //!
-//! - TLS-1: TLS ハンドシェイク → `/v1/session`（200・token）→ `/v1/query`
-//!   （スローアウェイ engine 上の `scan` で `42P01`／404 到達。TLS 上でも
-//!   「認証 → op 許可リスト → engine 呼び出し」まで到達する非 vacuous な
-//!   証跡）→ `/v1/session/close`（200）が完走すること
-//! - TLS-2: `--tls-mode require` 相当の下で、TLS ハンドシェイクを経ない
-//!   平文 HTTP 接続は要求を解釈されずに応答なしで閉じられること（H2）
-//! - TLS-3: `--tls-mode allow` 相当の下で、平文 HTTP・TLS の両方が
-//!   `/v1/session` を完走できること
-//! - TLS-4: 不正な ClientHello（`0x16` の後にゴミバイト列）を送っても
-//!   サーバーが panic せず、応答なしで閉じたうえで後続の正常な TLS 接続には
-//!   波及しないこと
-//! - TLS-5: `--tls-mode allow` 下で同時接続数上限を超過した平文 HTTP
-//!   クライアントに、TLS 未構成時と同じ既存の 503／`53300` 応答が返る
-//!   こと（codex-review 指摘・Issue #968 是正。`tls.is_some()` のみで
-//!   無応答クローズしていた回帰の再発防止）
-//! - TLS-6: `--tls-mode require` 下で同時接続数上限を超過した接続は
-//!   （平文であっても）要求を解釈されずに応答なしで閉じられること（H4）
-//! - TLS-7: TLS レコード 1 個分の暗号文を 1 バイトずつ送り続けても、要求
-//!   読み取りの絶対期限が本番値の近傍で効くこと（`http::deadline_stream`
-//!   の H8 対応の回帰）
-//! - TLS-8: `--tls-mode allow` 下で同時接続数上限を超過した接続の先頭
-//!   バイトが TLS レコードでも、ハンドシェイクを完了したうえで既存の
-//!   503／`53300` 応答が TLS 上で返ること（codex-review 再指摘・Issue
-//!   #968 是正。旧実装はハンドシェイクをせず無応答クローズしており、
-//!   `allow` の下でも HTTPS クライアントだけがこのエラー契約から
-//!   取り残されていた）
+//! - TLS-1: ハンドシェイク → `/v1/session`（200）→ `/v1/query`（`scan` で
+//!   `42P01`／404。認証 → op 許可リスト → engine まで到達する証跡）→
+//!   `/v1/session/close`（200）が完走すること
+//! - TLS-2: `--tls-mode require` で、平文 HTTP は要求を解釈されず応答なしで閉じる（H2）
+//! - TLS-3: `--tls-mode allow` で、平文 HTTP・TLS の両方が `/v1/session` を完走
+//! - TLS-4: 不正な ClientHello（`0x16` の後にゴミ）でも panic せず応答なしで閉じ、
+//!   後続の正常な TLS 接続に波及しないこと
+//! - TLS-5: `allow` 下の上限超過の平文 HTTP に、TLS 未構成時と同じ 503／`53300`
+//! - TLS-6: `require` 下の上限超過接続は、平文でも応答なしで閉じる（H4）
+//! - TLS-7: TLS レコード 1 個分を 1 バイトずつ送っても、要求読み取りの絶対期限が
+//!   本番値の近傍で効くこと（`http::deadline_stream`・H8）
+//! - TLS-8: `allow` 下の上限超過で先頭バイトが TLS レコードなら、ハンドシェイク
+//!   完了後に 503／`53300` が TLS 上で返ること
 
 #[path = "http_common/mod.rs"]
 mod http_common;
@@ -528,8 +507,7 @@ fn malformed_client_hello_does_not_crash_or_affect_later_connections() {
     );
 }
 
-// --- TLS-5/6: 同時接続数上限超過時のエラー契約（Issue #968 codex-review
-//     P1 是正）---------------------------------------------------------------
+// --- TLS-5/6: 同時接続数上限超過時のエラー契約 ---------------------------------
 
 /// 容量 1 の `ConnectionLimiter` を渡し、1 本目の接続で枠を保持したまま
 /// 2 本目を接続することで `limiter.try_acquire()` が `None` を返す経路を
@@ -653,11 +631,10 @@ fn require_mode_closes_over_capacity_connection_without_response() {
 
 /// TLS-8: `--tls-mode allow` の下で同時接続数上限を超過した接続の先頭
 /// バイトが TLS レコードでも、ハンドシェイクを完了したうえで既存の
-/// 503／`wire_code` 53300 応答が TLS 上で返ること（codex-review 再指摘・
-/// Issue #968 是正。`reject_or_close_over_limit` が旧実装のまま TLS
-/// レコード判定時にハンドシェイクをせず無応答クローズしていると、
-/// `connect_tls`（クライアント側ハンドシェイク駆動）がハンドシェイク
-/// 完了を待てず失敗し、本テストは fail する）。
+/// 503／`wire_code` 53300 応答が TLS 上で返ること。
+/// `reject_or_close_over_limit` が TLS レコード判定時にハンドシェイクを
+/// せず無応答クローズすると、`connect_tls`（クライアント側ハンドシェイク
+/// 駆動）がハンドシェイク完了を待てず失敗し、本テストは fail する。
 #[test]
 fn allow_mode_returns_503_over_tls_for_tls_over_capacity() {
     let fixture_dir = std::env::temp_dir().join(format!(
@@ -815,8 +792,7 @@ fn tls_trickle_within_one_record_is_bounded_by_absolute_read_deadline() {
     );
 }
 
-/// Issue #2454（レビュー指摘是正）: 上限超過の TLS 接続に対する拒否経路の
-/// ハンドシェイクも `--read-timeout-secs` 由来の期限に従うこと。固定の
+/// 上限超過の TLS 接続に対する拒否経路のハンドシェイクも `--read-timeout-secs` 由来の期限に従うこと。固定の
 /// `HANDSHAKE_READ_TIMEOUT`（30s）のままだと、ClientHello を途中まで
 /// 送って黙るクライアントに `RejectWorkerLimiter` の枠が 30s 専有される。
 #[test]
