@@ -1,23 +1,18 @@
-//! TASK-121 系（`tests/incremental_recall.rs`）の ANN opt-in 対応（Issue #412・R3。
-//! ADR `docs/design/ann-index-adoption.md` B 案の受け入れ条件「TASK-121 系増分
-//! 回帰の ANN 対応」）。
+//! TASK-121 系（`tests/incremental_recall.rs`）の ANN opt-in 対応（R3。ADR
+//! `docs/design/ann-index-adoption.md` B 案の受け入れ条件）。
 //!
-//! 増分インデックス反映（TASK-120。ファイル形 `INSERT` → チャンク化 →
-//! `Embedder` によるベクトル化 → 同一パス置換書き込み）が積み重なる各状態
-//! （初回構築 → 未索引分 brute-force 併用〔overlay〕→ 差分比率超過による
-//! 再構築）で、ANN opt-in（`RecallEngine::Hnsw` 相当。`EngineCore::
-//! from_storage_with_engine` ＋ `sql::hnsw_cache::HnswIndexCache`）でも
-//! 既定エンジン（twin core 対照）と同水準で新規チャンクへ到達できることを固定
-//! する。判定の主軸は「置換後の新チャンクが検索結果に到達し旧チャンクが
-//! 現れない」というランキング非依存の正解到達（決定的）と、既定エンジン対照
-//! 自己検索 Recall@10（同一クエリでの結果一致率）。
+//! 増分インデックス反映（TASK-120。ファイル形 `INSERT` → チャンク化 → ベクトル化 →
+//! 同一パス置換書き込み）の各状態（初回構築 → 未索引分 brute-force 併用〔overlay〕→
+//! 差分比率超過による再構築）で、ANN opt-in（`EngineCore::from_storage_with_engine`
+//! ＋ `sql::hnsw_cache::HnswIndexCache`）でも既定エンジン（twin core 対照）と同水準で
+//! 新規チャンクへ到達できることを固定する。判定の主軸は、置換後の新チャンクが検索
+//! 結果に到達し旧チャンクが現れないというランキング非依存の正解到達（決定的）と、
+//! 既定エンジン対照の自己検索 Recall@10。
 //!
-//! `HnswIndex::build_parallel` は `MIN_ROWS_PER_THREAD * 2`（2,048。
-//! `docs/design/hnsw-parallel-build.md`）以上で並列構築へ切り替わり構築グラフが
-//! run-to-run で変わりうるため、本テストの行数は
+//! `HnswIndex::build_parallel` は 2,048 行（`docs/design/hnsw-parallel-build.md`）以上で
+//! 並列構築になり構築グラフが run-to-run で変わりうるため、行数は
 //! `[MIN_INDEXED_ROWS（1,024）, 2,048)` に収め逐次構築（決定的）を維持する
-//! （`tests/hnsw_cache.rs`・`tests/fixtures/recall_engine.rs` と同じ fixture
-//! 方針）。
+//! （`tests/hnsw_cache.rs` と同じ fixture 方針）。
 
 use engine::batch_limits::BatchLimits;
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -352,8 +347,7 @@ fn ann_incremental_states_match_default_engine_self_retrieval() {
     // ため、非ゼロを要求する）。`stats1`（状態 1 終了時点。初回構築の
     // self-retrieval 検証クエリを含む）はこの時点で既に非ゼロになりうるため、
     // 絶対値ではなく `stats1` からの増分で判定する（さもないと overlay 経路が
-    // 一度も発火しなくても状態 1 の累積値だけで通ってしまう vacuous な検証になる。
-    // codex-review P2・Cursor Bugbot 指摘・Issue #412 PR #438）。
+    // 一度も発火しなくても状態 1 の累積値だけで通ってしまう vacuous な検証になる）。
     let overlay_engaged = (stats2.delta_searches - stats1.delta_searches)
         + (stats2.plain_scans - stats1.plain_scans)
         + (stats2.fallbacks - stats1.fallbacks);
@@ -373,7 +367,7 @@ fn ann_incremental_states_match_default_engine_self_retrieval() {
     // 対象ファイル（`overlay_targets`）はもう marker="orig" を含まないため
     // `sample` から除外する（含めたままだと「未変更チャンクの取得」検証で
     // なくなり、約 5% の許容予算を「置換済みファイルの orig 不在」という別の
-    // 理由で圧迫しうる。Cursor Bugbot 指摘・Issue #412 PR #438）。
+    // 理由で圧迫しうる）。
     let untouched_sample: Vec<usize> = sample
         .iter()
         .copied()
@@ -387,14 +381,10 @@ fn ann_incremental_states_match_default_engine_self_retrieval() {
 
     // ---------- 状態 3: 再構築（さらに多数のファイルを置換。stale+delta 比が
     // 1/10 を超え再構築が起こるはず） ----------
-    // 開始位置は既存 ID 範囲（`0..FILE_COUNT`）に収まるよう固定する。以前は
-    // `1000..1000 + (FILE_COUNT / 8)` で `FILE_COUNT`（1,100）を超えて
-    // `1137` まで走査しており、`FILE_COUNT` を超える 37 件（1100〜1136）は
-    // 既存ファイルの置換ではなく新規挿入になっていたため、「137 ファイルの
-    // 置換で stale+delta 比が閾値を超え再構築が起こる」という意図した
-    // fixture になっていなかった（codex-review P2・Cursor Bugbot 指摘・
-    // Issue #412 PR #438）。`REBUILD_START` は overlay 済みの
-    // `overlay_targets`（0, 500, 999）と重複しない範囲に固定する。
+    // 開始位置は既存 ID 範囲（`0..FILE_COUNT`）に収まるよう固定する（範囲外は
+    // 既存ファイルの置換ではなく新規挿入になり、置換で stale+delta 比が閾値を超えて
+    // 再構築が起こるという意図した fixture にならない）。`REBUILD_START` は overlay
+    // 済みの `overlay_targets`（0, 500, 999）と重複しない範囲に固定する。
     const REBUILD_START: usize = 200;
     const REBUILD_COUNT: usize = FILE_COUNT / 8; // 約 12.5%
     const _: () = assert!(REBUILD_START + REBUILD_COUNT <= FILE_COUNT);
@@ -441,7 +431,7 @@ fn ann_incremental_states_match_default_engine_self_retrieval() {
     }
 }
 
-/// テナント非干渉（Issue #412・R3 の派生検証）: tenant-a のファイル置換が
+/// テナント非干渉（R3 の派生検証）: tenant-a のファイル置換が
 /// tenant-b の同一パス行を変更しない（`tests/incremental_index.rs::
 /// resend_does_not_touch_other_tenants_same_path_rows` と同方針。ANN opt-in
 /// core での再確認）。

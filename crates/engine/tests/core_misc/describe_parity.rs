@@ -458,18 +458,14 @@ fn describe_explain_reports_fixed_query_plan_column() {
 
 /// `EXPLAIN` で包まない素の `SELECT ... USING PLAN(...)` の Describe が
 /// プランナー／再埋め込み I/O（`plan_query`・`Embedder::embed_batch`）を
-/// 一切実行しないことを固定する（Issue #933 レビュー指摘対応。LLM コスト
-/// 増幅 DoS 経路にしない契約の中核証拠。`describe_explain_reports_fixed_
-/// query_plan_column` は `EXPLAIN` で包んだケースのみを検証しており、
-/// 素の `SELECT ... USING PLAN(...)` を Describe する経路は本テスト以前は
-/// 未カバーだった）。
+/// 一切実行しないことを固定する（LLM コスト増幅 DoS 経路にしない契約の中核証拠。
+/// `describe_explain_reports_fixed_query_plan_column` は `EXPLAIN` で包んだ
+/// ケースのみを検証する）。
 ///
-/// `core` にはプランナーを一切注入していないため（`EngineCore::
-/// with_query_planner` 未呼び出し）、もし `describe_parsed_in_session` が
-/// 誤って `plan_query`（`Self::expand_query`）へ到達する形へリファクタされた
-/// 場合、`CoreError::QueryPlannerUnavailable` で `describe` 自体が失敗する。
-/// 本テストが `describe` の成功を固定していることで、そのようなリファクタを
-/// 検知できる。
+/// `core` にはプランナーを注入していないため（`EngineCore::with_query_planner`
+/// 未呼び出し）、`describe_parsed_in_session` が `plan_query`
+/// （`Self::expand_query`）へ到達すると `CoreError::QueryPlannerUnavailable` で
+/// `describe` 自体が失敗する。`describe` の成功を固定することで検知できる。
 #[test]
 fn describe_using_plan_without_explain_does_not_require_planner() {
     let path = unique_db_path("describe-using-plan-no-explain");
@@ -602,7 +598,7 @@ fn describe_has_no_side_effects_on_rows_or_table_generation() {
     assert_eq!(result.rows[0].id, 1);
 }
 
-/// PR #1012 レビュー指摘の回帰固定: 実リテラルを持つ通常の SQL テキスト
+/// 回帰固定: 実リテラルを持つ通常の SQL テキスト
 /// （`$n` を含まない・`parse_sql` 経由の `ParsedSql`）の Describe は、
 /// `ORDER BY <vec列> <=> '<不正なベクトルリテラル>'` の形式・次元・非有限値
 /// 検証を Bind 前から必ず行う（Execute まで失敗が遅延してはならない）。

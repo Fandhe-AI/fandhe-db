@@ -103,7 +103,7 @@ fn oracle_search(
     query: &[f32],
     k: usize,
 ) -> Vec<SearchHit> {
-    // 対象ビヘイビア: TABLE-12・RLS-9（PR #205）。候補識別子は行 `id` ではなく
+    // 対象ビヘイビア: TABLE-12・RLS-9。候補識別子は行 `id` ではなく
     // 元配列内のスロット index を使う（本体コードと同じ「候補識別子＝スロット
     // 番号」方式）。行 `id` の一意性スコープはテナント内に閉じているため、
     // `id` 値そのものを識別子にすると異なるテナントが同じ `id` を共有する
@@ -256,13 +256,11 @@ fn input_errors_are_identical_and_do_not_trigger_fallback_regardless_of_backend_
 
     // primary が実行時エラーを起こす状態（`FailingBackend`。呼ばれれば常に
     // `BatchExecError::Backend` を返す）でも、不正入力は primary に到達する
-    // 前に `FallbackBatchEngine::batch_search` の先行入力検証
-    // （`batch_search.rs::validate_batch_queries`）で弾かれる（TASK-129・
-    // CORE-8 レビュー起因の P1 指摘対応・PR #152）。primary を検証前に呼ぶと、
-    // 不正入力 1 件で `runtime_latched` が恒久ラッチされ、以降の正当な検索
-    // まで CPU 縮退経路へ固定される可用性バグになるため、`FailingBackend` は
-    // 一度も呼ばれず、縮退イベントも一切発生しない（primary が健全なときと
-    // 完全に同一の `Err`・観測結果になることが本テストの主眼）。
+    // 前に先行入力検証（`batch_search.rs::validate_batch_queries`）で弾かれる
+    // （TASK-129）。primary を検証前に呼ぶと不正入力 1 件で `runtime_latched` が
+    // 恒久ラッチされ、以降の正当な検索まで CPU 縮退経路へ固定される可用性バグに
+    // なるため、`FailingBackend` は一度も呼ばれず縮退イベントも発生しない
+    // （primary が健全なときと同一の `Err`・観測結果になることが主眼）。
     let observer_degraded = RecordingObserver::default();
     let engine_degraded = FallbackBatchEngine::build(
         &ids,
@@ -289,15 +287,12 @@ fn input_errors_are_identical_and_do_not_trigger_fallback_regardless_of_backend_
     );
 }
 
-// 回帰テスト（TASK-129・CORE-8 レビュー起因の P1 指摘対応・PR #152）:
-// 不正入力（先行入力検証で拒否される）は `runtime_latched` を先取りで
-// ラッチしない。もし誤って先取りラッチしていた場合、後続の正当なクエリは
-// 「既にラッチ済み」として primary を一切呼ばずに CPU 縮退経路へ直行して
-// しまい、縮退イベントが発生しない（＝ここで primary が実際に呼ばれたことを
-// 証明できない）。したがって「不正入力の直後に正当なクエリを送ると、
-// primary が実際に呼ばれて実行時エラーによる縮退イベントがちょうど 1 件
-// 発生する」ことを確認することで、不正入力側でラッチが起きていないことを
-// 間接的に証明する。
+// 回帰テスト（TASK-129）: 不正入力（先行入力検証で拒否される）は
+// `runtime_latched` を先取りでラッチしない。先取りラッチしていると後続の正当な
+// クエリは primary を呼ばずに CPU 縮退経路へ直行し、縮退イベントが発生しない。
+// そこで「不正入力の直後に正当なクエリを送ると、primary が実際に呼ばれて
+// 実行時エラーによる縮退イベントがちょうど 1 件発生する」ことを確認し、
+// 不正入力側でラッチが起きていないことを間接的に証明する。
 #[test]
 fn invalid_query_does_not_prematurely_latch_the_runtime_fallback() {
     let (ids, tenant_ids, visibilities, dim, vectors) = fixture();
@@ -353,16 +348,13 @@ fn invalid_query_does_not_prematurely_latch_the_runtime_fallback() {
     assert_eq!(events[0].reason, FallbackReason::Runtime);
 }
 
-// 回帰テスト（Cursor Bugbot Medium 指摘対応・PR #158）: 空バッチ
-// （`queries.is_empty()`）は `runtime_latched` の状態に関わらず常に成功
-// （空の結果）を返す。`batch_search.rs::validate_batch_queries` は件数 0 を
-// 有効な入力として受理する一方、`DispatchInput::for_batch` は
-// `batch_size == 0` を不正入力として拒否するため、`FallbackBatchEngine::
-// batch_search` が両者の間で経路選択（`dispatch::select_execution_path`）を
-// 呼び出してしまうと、空バッチの成否が「これまでに primary が実行時失敗して
-// `runtime_latched` 済みか」という無関係な状態に依存する非決定的な挙動に
-// なってしまう。ラッチ未発火（primary 健全）・ラッチ発火済み（CPU 縮退済み）
-// の双方で空バッチが同一の `Ok(vec![])` を返すことを確認する。
+// 回帰テスト: 空バッチ（`queries.is_empty()`）は `runtime_latched` の状態に
+// 関わらず常に成功（空の結果）を返す。`validate_batch_queries` は件数 0 を
+// 有効として受理する一方、`DispatchInput::for_batch` は `batch_size == 0` を
+// 拒否するため、経路選択（`dispatch::select_execution_path`）を呼ぶと空バッチの
+// 成否が `runtime_latched` 済みかという無関係な状態に依存してしまう。
+// ラッチ未発火（primary 健全）・発火済み（CPU 縮退済み）の双方で同一の
+// `Ok(vec![])` を返すことを確認する。
 #[test]
 fn empty_batch_always_succeeds_regardless_of_runtime_latch_state() {
     let (ids, tenant_ids, visibilities, dim, vectors) = fixture();
@@ -636,8 +628,7 @@ fn batch_search_and_fallback_both_include_other_tenant_public_rows() {
     );
 }
 
-// 実 GPU バックエンド（`gpu_batch.rs::GpuBatchBackend`。TASK-128〜130・Issue #178
-// ポインタ）を primary として構築する回帰テスト。GPU の有無を問わず
+// 実 GPU バックエンド（`gpu_batch.rs::GpuBatchBackend`。TASK-128〜130）を primary として構築する回帰テスト。GPU の有無を問わず
 // `build_with_gpu` 自体が panic せず成立すること（初期化失敗時は CPU 専用
 // モードへ fail-closed に縮退する契約。詳細な GPU 分岐の正しさ・テナント
 // 混入 0 件の検証は `tests/gpu_batch.rs` が担う）。
@@ -662,7 +653,7 @@ fn build_with_gpu_constructs_successfully_regardless_of_gpu_availability() {
     assert_eq!(hits.len(), 1);
 }
 // ---------------------------------------------------------------------
-// Issue #2003: metric（L2・コサイン）の縮退経路。ポインタ: CORE-6・CORE-16・SQL-33
+// metric（L2・コサイン）の縮退経路。ポインタ: CORE-6・CORE-16・SQL-33
 //
 // 必ず `InitFailed` を返す factory を渡すため、GPU の有無に依らず CPU 縮退経路を通る。
 // 受け入れ条件「アダプタ無し CI で skip ではなくフォールバック経路のテストが通る」の担保。

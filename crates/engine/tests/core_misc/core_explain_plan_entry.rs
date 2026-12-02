@@ -1,13 +1,12 @@
-//! `EngineCore::explain_bound_plan_in_session`（TASK-186・NOSQL-10。
-//! Issue #765）が、単一の `Storage` を `EngineCore` が所有したまま SQL
+//! `EngineCore::explain_bound_plan_in_session`（TASK-186・NOSQL-10）が、単一の `Storage` を `EngineCore` が所有したまま SQL
 //! テキストを経由せずに束縛済み `USING PLAN` 検索計画の `EXPLAIN` を実行
 //! できること、SQL 表層の `Statement::Explain` アーム（`tests/sql_explain.rs`）
 //! と行単位で完全一致すること、検索本体を実行しないこと、fail-closed に
 //! 拒否すべき入力を拒否することを固定する結合テスト。
 //!
-//! `tests/core_bound_plan_entry.rs`（scan／aggregate。Issue #728）・
+//! `tests/core_bound_plan_entry.rs`（scan／aggregate）・
 //! `tests/sql_insert_explain_public_api.rs`（insert／explain 公開 API の
-//! 到達性。Issue #730）と同じ流儀で、`Storage` を `EngineCore::from_storage`
+//! 到達性）と同じ流儀で、`Storage` を `EngineCore::from_storage`
 //! （または `from_storage_with_engine`）へそのまま渡して単一 `Storage`
 //! 構成を保つ。決定的スタブ `LlmClient` を使い、実 Ollama への疎通は対象外
 //! （`tests/sql_explain.rs::StubLlmClient` と同型）。
@@ -110,8 +109,7 @@ impl LlmClient for StubLlmClient {
 /// プロンプト（辞書スナップショットを含む展開入力）を記録する決定的スタブ
 /// （`tests/query_planner.rs::MockLlmClient` と同構成）。`StubLlmClient` は
 /// 固定応答のみを返しプロンプト内容を無視するため、RLS 非漏えいの確認には
-/// 「応答に他テナント語彙が現れないこと」しか固定できない（codex-review
-/// 指摘 PR #828）。本スタブは実際に `EngineCore` から渡されたプロンプト
+/// 「応答に他テナント語彙が現れないこと」しか固定できない。本スタブは実際に `EngineCore` から渡されたプロンプト
 /// そのものへ他テナント語彙が混入していないことを固定するために使う。
 struct RecordingLlmClient {
     response: &'static str,
@@ -353,7 +351,7 @@ fn explain_entry_reports_hnsw_params_and_does_not_touch_hnsw_index_cache() {
     assert_eq!(stats_after.builds, 0);
 }
 
-/// Issue #1153・TASK-206・INDEX-7: `USING PLAN` 経由の `EXPLAIN`（SQL テキスト・
+/// TASK-206・INDEX-7: `USING PLAN` 経由の `EXPLAIN`（SQL テキスト・
 /// [`EngineCore::explain_bound_plan_in_session`] の両方）が、索引宣言
 /// （`CREATE INDEX`）による構築対象選択を `scalar_plan:` へ反映することを固定
 /// する。宣言列（`lang`）への述語は `index_equality` のまま、宣言外の列
@@ -404,9 +402,8 @@ fn explain_entry_reflects_scalar_declaration_target_with_hnsw_opt_in() {
     )
     .expect("declare scalar index on lang only");
 
-    // 宣言列 `lang`: `index_equality` のまま（Issue #1066 PR #1155 との
-    // 統合: 被覆される宣言列への等価述語は使用索引名 `index=idx_lang` も
-    // 付く）。
+    // 宣言列 `lang`: `index_equality` のまま（被覆される宣言列への等価述語は
+    // 使用索引名 `index=idx_lang` も付く）。
     let sql_outcome = core
         .execute_sql_in_session(
             &tenant_ctx,
@@ -496,9 +493,8 @@ fn explain_entry_rejects_undefined_table_before_invoking_binder() {
 }
 
 /// 未知テーブル＋`mode_literal` 値不正は `42P01` が `22000` より優先される
-/// （Cursor Bugbot 指摘対応・PR #828 レビュー。`run_explain_plan` が
-/// テーブル解決より先に `mode_literal` を解析すると、テーブル未存在＋
-/// mode 値不正の要求で `42P01` より先に `22000` が確定してしまう回帰。
+/// （`run_explain_plan` がテーブル解決より先に `mode_literal` を解析すると、
+/// テーブル未存在＋mode 値不正の要求で `42P01` より先に `22000` が確定してしまう回帰。
 /// `execute_bound_plan_search_in_session`〔`run_using_plan_select`〕と
 /// 同じ優先順位を `EXPLAIN` 経路でも保証する）。
 #[test]
@@ -674,8 +670,7 @@ fn explain_entry_prioritizes_binder_plan_missing_error_over_dictionary_columns()
 /// （`http/query/explain.rs::execute` の `validate_using_plan_question`
 /// 呼び出し）を経由せず直接呼ぶ経路（多層防御の対象）で、`bind`（`plan`
 /// 欠落判定を含む）が成功したにもかかわらず `question` が空文字列の場合、
-/// LLM 呼び出しより前に `22000` で拒否されることを固定する（codex-review
-/// P1 指摘対応・PR #828 追加分）。
+/// LLM 呼び出しより前に `22000` で拒否されることを固定する。
 #[test]
 fn explain_entry_rejects_empty_question_after_successful_bind_before_llm_call() {
     let path = unique_db_path("core-explain-plan-entry-empty-question");
@@ -786,8 +781,8 @@ fn explain_entry_does_not_leak_other_tenant_row_content() {
 
     // `RecordingLlmClient` はスタブ応答を無視せず実際に渡されたプロンプトを
     // 記録するため、辞書スナップショットを含む展開入力そのものに他テナント
-    // 語彙が混入していないことも固定する（codex-review 指摘 PR #828:
-    // 固定応答スタブでは応答側しか検証できず、プロンプト側の混入は見逃せる）。
+    // 語彙が混入していないことも固定する（固定応答スタブでは応答側しか検証できず、
+    // プロンプト側の混入は見逃せる）。
     let prompts = seen_prompts.lock().expect("recording stub lock poisoned");
     assert!(
         !prompts.is_empty(),
@@ -809,7 +804,7 @@ fn explain_entry_does_not_leak_other_tenant_row_content() {
     }
     // 上記の非混入アサーションだけでは、辞書スナップショット自体が空
     // （＝そもそも何も渡していない）場合にも同じく green になってしまい
-    // 非漏えい検証として vacuous になる（advisor 指摘）。tenant-a 自身の
+    // 非漏えい検証として vacuous になる。tenant-a 自身の
     // `path`（`render_prompt_prefix` の `# Files` 節に決定的にそのまま
     // 現れる。`crates/engine/src/query_planner.rs::render_prompt_prefix`）
     // が実際にプロンプトへ含まれていることを固定し、辞書内容そのものが

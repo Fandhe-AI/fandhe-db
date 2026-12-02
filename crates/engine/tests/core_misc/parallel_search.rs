@@ -4,9 +4,8 @@
 //! 両 provider（`CpuScalarProvider`・`ParallelSearchProvider`）とも総当たり実装かつ内積計算
 //! （`kernel.rs::dot`）を共有するため、決定的シードの合成データに対して Top-k 選出
 //! 集合・順序・スコア値が dim・並列度に関わらず bit 単位で完全一致することを検証する
-//! （近似検索ではなく、参照実装との等価性そのものを主張する。Issue #34 codex-review P1
-//! 指摘対応: 以前は provider 側に別の加算順序を持つ自前ベクトル化があり、`dim >= 16` で
-//! 丸め誤差により一致が崩れ得た）。
+//! （近似検索ではなく、参照実装との等価性そのものを主張する。別の加算順序を持つと
+//! `dim >= 16` で丸め誤差により一致が崩れ得るため、内積計算を共有する）。
 //!
 //! `EngineCore` 経由の CORE-1/2/13 回帰は `tests/vector_core.rs` が既定構成
 //! （`ParallelSearchProvider`）でそのまま担保する（本ファイルは provider 単体の契約検証）。

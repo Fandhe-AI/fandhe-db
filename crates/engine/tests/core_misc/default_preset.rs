@@ -2,23 +2,19 @@
 //! ポインタ: `docs/spec/05-tasks.md` TASK-150・`docs/spec/04-behavior/extensions.md`
 //! EXT-7・マイルストーン MS-6）。
 //!
-//! 「初期導入時に追加設定を一切行わない状態」（`SET` なし・config 指定なし。等価性
-//! 検証には決定的な `CpuScalarProvider` を使うが、既定 provider
-//! （`search_engine::default_engine()`。`EngineCore::open` 経由）を実際に通す
-//! スモークテストも 1 本含める）で、検索（SEARCH-1〜3）とクエリプランニング
-//! （PLAN-1〜5）の既定構成が有効になっていることを確認する統合テスト。ここでいう
-//! 「既定構成」は既に public な実装コードで公開済みの値・契約のみを指し、spec 本文は
-//! 転記しない（[spec-confidentiality](../../../.claude/rules/spec-confidentiality.md)）:
+//! 「初期導入時に追加設定を一切行わない状態」（`SET` なし・config 指定なし）で、
+//! 検索（SEARCH-1〜3）とクエリプランニング（PLAN-1〜5）の既定構成が有効になって
+//! いることを確認する統合テスト。等価性検証には決定的な `CpuScalarProvider` を使い、
+//! 既定 provider（`EngineCore::open` 経由）を通すスモークテストも 1 本含める。
+//! 「既定構成」は公開済みの実装コードの値・契約のみを指し、spec 本文は転記しない
+//! （[spec-confidentiality](../../../.claude/rules/spec-confidentiality.md)）:
 //!
 //! - 等重み RRF・プール深さ 200: `hybrid.rs::RrfConfig::default`
 //! - シンボル辞書必須: `dictionary.rs::Dictionary::symbols`（無効化スイッチなし）
 //! - 既定検索モード: `sql/mode.rs::SearchMode::Recall`（`SET search_mode` なしの既定）
 //! - クエリプランニングの既定結線: `core.rs::EngineCore::dictionary_snapshot` が
-//!   設定なしで辞書を自動構築し、`plan_query` が辞書スナップショット由来の固定接頭辞を
-//!   自動的に束ねる（planner 未注入時は fail-closed 拒否）
-//!
-//! production コード（`crates/engine/src/`・`crates/wire-server/`）は変更しない
-//! （本 Issue のスコープはテスト追加のみ）。
+//!   設定なしで辞書を自動構築し、`plan_query` が辞書由来の固定接頭辞を自動的に
+//!   束ねる（planner 未注入時は fail-closed 拒否）
 
 use std::sync::{Arc, Mutex};
 
@@ -38,15 +34,14 @@ use engine::row_codec::Value;
 use engine::sparse::SparseIndex;
 use engine::storage::{Storage, Visibility};
 
-// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-// `crates/engine/src/test_util/temp_db.rs` へ一本化した（`tests/extensions.rs`・
-// `tests/sql_surface.rs` と同じ流儀）。
+// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は
+// `crates/engine/src/test_util/temp_db.rs` に一本化している。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
 const TENANT_ID: &str = "tenant-a";
 
-/// ライブラリレベルの比較側で使う、コサイン距離（`<=>`。Issue #1991）の密側 provider。
+/// ライブラリレベルの比較側で使う、コサイン距離（`<=>`）の密側 provider。
 /// SQL の HYBRID 密側（`sql::exec` 内部のアダプタ）と同じ規約で、`cosine_top_k` の結果から
 /// NaN 行を除き、`score = 1 - distance` の降順（同点は id 昇順）に写す。
 struct CosineDenseProvider;
@@ -95,8 +90,7 @@ fn default_rrf_config_matches_publicly_documented_defaults() {
     assert_eq!(cfg.sparse_weight(), 1.0);
     assert_eq!(cfg.pool_depth(), 200);
     assert_eq!(cfg.k_const(), 60.0);
-    // Issue #310: 同点順位規約の既定は `TieRank::GroupEnd`（id 依存バイアス除去のため
-    // `Positional` から切り替え）。
+    // 同点順位規約の既定は `TieRank::GroupEnd`（id 依存バイアス除去のため）。
     assert_eq!(cfg.tie_rank(), engine::hybrid::TieRank::GroupEnd);
 }
 
@@ -120,23 +114,18 @@ fn hybrid_table_schema() -> TableSchema {
 /// - id=2: キーワードのみ一致（密ベクトルはクエリから明確に遠い＝約 120 度離れた向き。
 ///   「疎のみが当てられる文書」）
 /// - id=3: 密ベクトルのみクエリに近い（テキストに一致語なし。「密のみが当てられる文書」）
-/// - id=4, 100..105: どちらにも当たらないノイズ文書。`LIMIT 4` に対しコーパス総数を
-///   10 件へ増やすことで `truncate(k)` が実際に候補を絞り込む状況を作り、
-///   「id=2・id=3 が Top-4 に残る」という主張に判別力を持たせる（`LIMIT` = コーパス
-///   全件だと密のみ・疎のみのランキングでも同じ結果になり、両チャネル寄与の主張が
-///   検証にならない。`tests/hybrid.rs::build_corpus_with_noise` と同じ理由）。
-///   ノイズ文書の本文は非 NULL に保ち、`sql/exec.rs` の
-///   `sparse_docs.is_empty()` フォールバック（密のみ経路）ではなく本来比較したい
-///   `hybrid::hybrid_search` 経路を通す。
+/// - id=4, 100..105: どちらにも当たらないノイズ文書。コーパスを 10 件に増やして
+///   `LIMIT 4` の `truncate(k)` が実際に候補を絞り込む状況を作り、「id=2・id=3 が
+///   Top-4 に残る」という主張に判別力を持たせる（`tests/hybrid.rs::build_corpus_with_noise`
+///   と同じ理由）。本文は非 NULL に保ち、`sparse_docs.is_empty()` フォールバック
+///   （密のみ経路）ではなく `hybrid::hybrid_search` 経路を通す。
 ///
-///   `<=>` はコサイン距離（Issue #1991）なので、近さはベクトルの向きで決まる。id=2 の密
-///   ベクトルはクエリ `[1.0, 0.0]` から約 120 度離れ、ノイズ文書群（クエリから 11〜56 度の
-///   向き）より遠くなるよう選んである。これにより「密のみ」で Top-4 を取ると id=1・id=3・
-///   ノイズ上位 2 件が並び、id=2 は落選する（`dense_only_top_k` で実測して固定する。下記テストの
-///   `assert!(!dense_only_top_k(..).contains(&2), ..)` 参照）。この保証がないと
-///   `sql_ids.contains(&2)` は「密のみの Top-4 に元々含まれていた」ケースと区別が
-///   つかず、hybrid fusion（sparse チャンネルの寄与）が壊れていても検出できない
-///   （Bugbot 指摘・PR #264 review thread 対応）。
+///   `<=>` はコサイン距離なので、近さはベクトルの向きで決まる。id=2 の密ベクトルは
+///   クエリ `[1.0, 0.0]` から約 120 度離れ、ノイズ文書群（11〜56 度）より遠い。
+///   よって「密のみ」の Top-4 は id=1・id=3・ノイズ上位 2 件で id=2 は落選する
+///   （`dense_only_top_k` で実測して固定する）。この保証がないと `sql_ids.contains(&2)`
+///   は「密のみで元々 Top-4 だった」ケースと区別できず、sparse 融合が壊れていても
+///   検出できない。
 fn hybrid_corpus() -> Vec<(u64, [f32; 2], &'static str)> {
     let mut docs = vec![
         (1u64, [1.0f32, 0.0], "rust vector database search"),
@@ -165,7 +154,7 @@ fn hybrid_corpus() -> Vec<(u64, [f32; 2], &'static str)> {
 /// `hybrid_corpus()` に対する「密のみ」Top-k ランキングの id 列を、`CosineDenseProvider`
 /// （`kernel.rs` の厳密なコサイン総当たり参照実装）で直接計算する。sparse 側を一切経由しない
 /// ため、この結果に id=2 が含まれていれば「id=2 が Top-k に現れる」ことは sparse 融合の
-/// 証拠にならない（Bugbot 指摘対応）。両テストで「id=2 の出現が sparse 融合の証拠として
+/// 証拠にならない。両テストで「id=2 の出現が sparse 融合の証拠として
 /// 有効である」ことをハンドウェーブではなく実測で固定するために使う。
 fn dense_only_top_k(corpus: &[(u64, [f32; 2], &str)], query: &[f32; 2], k: usize) -> Vec<u64> {
     let ids: Vec<u64> = corpus.iter().map(|(id, ..)| *id).collect();
@@ -250,7 +239,7 @@ fn sql_hybrid_query_with_no_additional_config_matches_default_library_level_hybr
         "SQL default hybrid path must match library-level hybrid_search(RrfConfig::default())"
     );
 
-    // 判別力の実測固定（Bugbot 指摘対応）: 「密のみ」の Top-4 に id=2 が含まれないことを
+    // 判別力の実測固定: 「密のみ」の Top-4 に id=2 が含まれないことを
     // 先に確認する。これがないと下の `sql_ids.contains(&2)` は「密ランキングで元々
     // Top-4 だった」ケースと区別がつかず、sparse 融合が壊れていても検出できない。
     let dense_only_ids = dense_only_top_k(&hybrid_corpus(), &[1.0, 0.0], 4);
@@ -309,7 +298,7 @@ fn default_engine_with_no_additional_config_returns_hits_from_both_channels() {
 
     assert!(ids.len() <= 4, "hit count must not exceed LIMIT: {ids:?}");
 
-    // 判別力の実測固定（Bugbot 指摘対応。上の SQL 表層テストと同じ理由）: 「密のみ」の
+    // 判別力の実測固定（上の SQL 表層テストと同じ理由）: 「密のみ」の
     // Top-4 に id=2 が含まれないことを先に確認する。これがないと下の
     // `ids.contains(&2)` は密ランキングでたまたま Top-4 だったケースと区別がつかず、
     // 既定エンジン経路で sparse 融合が壊れている／skip されていても検出できない。
@@ -381,13 +370,11 @@ fn sql_query_with_no_set_search_mode_resolves_to_default_recall_behavior() {
     let ids: Vec<u64> = result.rows.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![1, 2]);
 
-    // 上の 2 件一致だけでは「既定が precision に化けても検出できない」（codex-review
-    // P2 指摘・PR #264 対応）: precision モードは既定 `PrecisionPolicy::default()`
-    // （`precision.rs::DEFAULT_MAX_RESULTS = 1`）により常に高々 1 件しか返さない。
-    // 同一クエリを `USING MODE 'precision'` で明示実行し、件数が 1 件以下（＝上の
-    // 2 件一致とは構造的に両立し得ない）であることを確認することで、上の結果が
-    // 「たまたま precision でも 2 件返る」ケースではなく実際に recall 経路を
-    // 通っていることの識別力を持たせる。
+    // 上の 2 件一致だけでは「既定が precision に化けても検出できない」。precision
+    // モードは既定 `PrecisionPolicy::default()`（`precision.rs::DEFAULT_MAX_RESULTS = 1`）
+    // により高々 1 件しか返さない。同一クエリを `USING MODE 'precision'` で明示実行し
+    // 1 件以下（上の 2 件一致と構造的に両立しない）であることを確認して、上の結果が
+    // 実際に recall 経路を通っていることの識別力を持たせる。
     let precision_result = core
         .execute_sql(
             &ctx,

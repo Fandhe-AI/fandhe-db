@@ -1,14 +1,12 @@
 //! `sql::scalar_index::ScalarIndex` の `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID`
-//! 列二次索引（`declarative_filter::FilterOp::TypedCompare`。Issue #891・
-//! TASK-199 で production 結線済みの WHERE 述語）への候補削減結線
-//! （Issue #893）の SQL 表層結合テスト。
+//! 列二次索引（`declarative_filter::FilterOp::TypedCompare`。TASK-199 の WHERE 述語）
+//! への候補削減結線の SQL 表層結合テスト。
 //!
-//! `tests/scalar_index_prune.rs`（TEXT 等価・前方一致・`id` 範囲。Issue #474）
-//! と同じ流儀（`unique_db_path`／`CleanupGuard`、実 `Storage`＋
-//! `CpuScalarProvider`、`engine::tenant::insert_typed_row` による投入、
+//! `tests/scalar_index_prune.rs`（TEXT 等価・前方一致・`id` 範囲）と同じ流儀
+//! （`unique_db_path`／`CleanupGuard`、実 `Storage`＋`CpuScalarProvider`、
+//! `engine::tenant::insert_typed_row` による投入、
 //! `EngineCore::scalar_index_cache_stats()` の `index_scans` カウンタ突合）で、
-//! レーン B（`DATE`／`NUMERIC`／`UUID`）の候補削減が下記の契約を満たすことを
-//! 固定する:
+//! `DATE`／`NUMERIC`／`UUID` の候補削減が下記の契約を満たすことを固定する:
 //!
 //! 1. `DATE`／`NUMERIC`／`UUID` 列の範囲比較の cold（索引構築のみ）/hot
 //!    （索引消費）結果が完全一致し、hot 実行後は `index_scans` が増える

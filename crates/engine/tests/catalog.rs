@@ -1,8 +1,8 @@
 //! `engine::catalog` の統合テスト（TASK-85、対象ビヘイビア: TABLE-1, TABLE-4,
 //! TABLE-5, TABLE-6。ポインタ: `docs/spec/04-behavior/data-model.md`）。
 //!
-//! ヘルパ（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-//! `crates/engine/src/test_util/temp_db.rs` へ一本化した（旧: 結合テストごとの複製）。
+//! ヘルパ（`unique_db_path` / `CleanupGuard`）は
+//! `crates/engine/src/test_util/temp_db.rs` に一本化している。
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、
 // 永続内容の検査・破壊・裏口の対照を行う。変更ログの捕捉（`storage::change_log`）を通す
@@ -186,8 +186,7 @@ fn table4_create_table_does_not_touch_row_data() {
 }
 
 // `create_table` の所要時間が行数に依存しないこと（TABLE-4）の時間判定は、fsync の多い
-// 本ファイルの兄弟テストとの並走を構造的に断つため `tests/catalog_latency.rs` へ移設した
-// （Issue #1164）。
+// 本ファイルの兄弟テストとの並走を構造的に断つため `tests/catalog_latency.rs` で行う。
 
 // --- TABLE-5 -------------------------------------------------------------
 
@@ -251,7 +250,7 @@ fn table5_alter_table_add_column_rejects_not_null_without_default_regardless_of_
 #[test]
 fn table5_alter_table_add_column_rejects_unbindable_default() {
     // 束縛できない DEFAULT はカタログへ永続化しない（既存行の読み出しが常に
-    // 失敗する状態を作らない。Issue #1169）。
+    // 失敗する状態を作らない）。
     let path = unique_db_path("table5-unbindable-default");
     let _guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -272,7 +271,7 @@ fn table5_alter_table_add_column_rejects_unbindable_default() {
 
 #[test]
 fn table5_alter_table_add_column_with_default_preserves_existing_row_bytes() {
-    // DEFAULT 付きでも既存行のバイト列は書き換えない（読み出し時補完。Issue #1169）。
+    // DEFAULT 付きでも既存行のバイト列は書き換えない（読み出し時補完）。
     let path = unique_db_path("table5-default-rows-preserved");
     let _guard = CleanupGuard(path.clone());
     {
@@ -460,8 +459,8 @@ fn table6_decode_rejects_hand_crafted_invalid_catalog_bytes() {
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("missing-cols-line", b"v2\n".to_vec()),
         ("unknown-version", b"v99\ncols:0\n".to_vec()),
-        // カタログ v1（Issue #880 で v2 へ更新される前の正当な形式）はマイグレー
-        // ションを提供せず fail-closed に拒否する（D6）。
+        // カタログ v1（v2 より前の正当な形式）はマイグレーションを提供せず
+        // fail-closed に拒否する（D6）。
         ("legacy-v1", b"v1\ncols:1\nfoo:text:-:0\n".to_vec()),
         ("unknown-type", b"v2\ncols:1\nfoo:blob:-:0\n".to_vec()),
         ("bad-dimension", b"v2\ncols:1\nfoo:vector:0:0\n".to_vec()),
@@ -506,9 +505,8 @@ fn table6_decode_rejects_hand_crafted_invalid_catalog_bytes() {
         let storage = Storage::open(&path).expect("reopen storage");
         let result = storage.get_table_schema("broken");
         // 格納済みバイト列のデコード失敗は `CatalogError::CorruptSchema`（`Invalid`
-        // とは区別。Issue #55 レビュー指摘: 前者はユーザー入力の識別子形式不正、
-        // 後者はストレージ破損で detail に生データ断片を含み得るため wire_code の
-        // 割り当てを分ける）。
+        // とは区別。前者はユーザー入力の識別子形式不正、後者はストレージ破損で
+        // detail に生データ断片を含み得るため wire_code の割り当てを分ける）。
         assert!(
             matches!(result, Err(CatalogError::CorruptSchema(_))),
             "case {label}: expected Err(CorruptSchema), got {result:?}"
@@ -516,7 +514,7 @@ fn table6_decode_rejects_hand_crafted_invalid_catalog_bytes() {
     }
 }
 
-// --- drop_table（Issue #179。PR #151 レビュー据え置き事項の公開 API 契約） -------
+// --- drop_table（公開 API 契約） -------
 
 #[test]
 fn drop_table_rejects_missing_table_name() {
