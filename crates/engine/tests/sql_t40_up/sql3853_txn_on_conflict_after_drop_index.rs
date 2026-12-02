@@ -201,8 +201,12 @@ fn recreated_same_name_index_is_arbiter_again() {
     assert!(run(&core, "alice", &mut s, &mut txn, sql).is_ok());
     ok(&core, "alice", &mut s, &mut txn, "COMMIT");
     // 裁定役が効いているので重複は挿入されない。
-    let r = auto(&core, "alice", "SELECT id FROM t WHERE body = 'x'").unwrap();
-    assert!(!r.contains('2'), "{r}");
+    // 件数は挿入前後の出力が一致することで厳密に確かめる（行 id の文字列探索はしない）。
+    let count = "SELECT count(*) FROM t WHERE body = 'x'";
+    let after = auto(&core, "alice", count).unwrap();
+    let (core2, _g2) = seeded("sql3853-retake-base");
+    let base = auto(&core2, "alice", count).unwrap();
+    assert_eq!(after, base, "重複行が挿入されている");
 }
 
 /// SAVEPOINT 内の DROP は `ROLLBACK TO` で戻り、ROLLBACK 後は裁定役あり・COMMIT 後は `42P10`。
