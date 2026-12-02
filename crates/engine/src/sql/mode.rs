@@ -1,25 +1,20 @@
-//! 取得モード（`recall`／`precision`）の構文解決コア（TASK-161、対象ビヘイビア: SQL-12。
+//! 取得モード（`recall`／`precision`）の構文解決コア（TASK-161、SQL-12。
 //! ポインタ: docs/spec/05-tasks.md TASK-161・docs/spec/04-behavior/sql-surface.md SQL-12）。
 //!
-//! 責務境界: クエリ単位の `USING MODE` 句・セッション変数 `SET search_mode`
-//! （いずれも [`allowlist`](crate::sql::allowlist) が構文として受理し、生のリテラル
-//! 文字列を返す）から得られる値と、`query_planner.rs::QueryExpansion::mode_hint`
-//! 由来のプランナー推定を [`resolve_mode_with_planner`] が決定的に解決する
-//! （優先順位・fail-safe の解決契約は spec のビヘイビア定義〔TASK-164・PLAN-11〕を
-//! 参照）。解決結果（[`ResolvedMode`]）は
-//! [`parser::BoundStatement`](crate::sql::parser::BoundStatement)
-//! （`bind_with_session`）が保持する。SQL 表層はプランナー推定の結線を持たない
-//! （TASK-77/78 の管轄）ため、そちらは引き続き [`resolve_mode`]（2 引数版）を呼ぶ。
+//! クエリ単位の `USING MODE` 句・セッション変数 `SET search_mode`（いずれも [`allowlist`](crate::sql::allowlist)
+//! が受理し、生のリテラル文字列を返す）から得られる値と、`query_planner.rs::QueryExpansion::mode_hint` 由来の
+//! プランナー推定を [`resolve_mode_with_planner`] が決定的に解決する（優先順位・fail-safe の解決契約は
+//! spec〔TASK-164・PLAN-11〕）。解決結果（[`ResolvedMode`]）は
+//! [`parser::BoundStatement`](crate::sql::parser::BoundStatement)（`bind_with_session`）が保持する。
+//! SQL 表層はプランナー推定の結線を持たない（TASK-77/78 の管轄）ため、そちらは [`resolve_mode`]（2 引数版）を呼ぶ。
 //!
-//! `precision` の**実行契約**（確信度判定・空集合 fail-closed 応答）は本モジュールの
-//! 管轄外（TASK-162・対象ビヘイビア SEARCH-9）。本モジュールは構文・優先順位の解決
-//! までを担い、`recall`／`precision` いずれの値も対等に解決する（fail-open のような
-//! 値の書き換えは行わない）。
+//! `precision` の実行契約（確信度判定・空集合 fail-closed 応答）は本モジュールの管轄外（TASK-162・SEARCH-9）。
+//! 構文・優先順位の解決までを担い、`recall`／`precision` いずれも対等に解決する（値の書き換えによる
+//! fail-open はしない）。
 //!
-//! [`SessionState`] は wire 接続 1 本につき 1 個、呼び出し元（wire-server の接続
-//! ハンドラ。TASK-73・TASK-165 の管轄）が所有する値型として設計する。`EngineCore`
-//! 等の複数接続で共有される構造体には置かない（接続間でモードが混線しない構造を
-//! 型で担保するため）。
+//! [`SessionState`] は wire 接続 1 本につき 1 個、呼び出し元（wire-server の接続ハンドラ。TASK-73・TASK-165）
+//! が所有する値型。`EngineCore` 等の複数接続で共有される構造体には置かない（接続間でモードが混線しない
+//! 構造を型で担保するため）。
 
 use crate::sql::allowlist::SqlSurfaceError;
 
@@ -56,20 +51,11 @@ impl SearchMode {
     }
 }
 
-/// 実効モードの指定元（4 値。TASK-164・PLAN-11 で `PlannerEstimate` を追加し確定。
-/// `#[non_exhaustive]` により TASK-161 時点で確保していた拡張点を実際に使用した。
-/// 優先順位の解決契約は spec のビヘイビア定義〔PLAN-11〕を参照）。
+/// 実効モードの指定元（4 値。優先順位の解決契約は spec のビヘイビア定義〔PLAN-11〕を参照）。
 ///
-/// **TASK-161 で意図的に付与した破壊的変更（BREAKING CHANGE）**: `#[non_exhaustive]` を
-/// 付与したため、クレート外で本 enum を網羅的に `match` していたコードは
-/// `_ => ...` 等のワイルドカードアーム追加が必須になる（詳細は PR #188 の
-/// Breaking Changes 節を参照）。
-///
-/// `#[non_exhaustive]`: TASK-164 で `PlannerEstimate` variant を追加した際、
-/// クレート外の `match` 式が網羅性エラーでコンパイル不能になる破壊的変更を防いだ
-/// （AGENTS.md「公開 API・エラー契約の互換性（P1）」。PR #188 レビュー指摘対応:
-/// `BoundStatement`／`ValidatedStatement` と同種の拡張点保護）。クレート外で本 enum を
-/// `match` する場合は `_ => ...` 等のワイルドカードアームが必須になる。
+/// `#[non_exhaustive]`: variant 追加でクレート外の `match` が壊れないよう（AGENTS.md「公開 API・エラー
+/// 契約の互換性（P1）」）拡張点を保護する。クレート外で本 enum を `match` する場合は `_ => ...` 等の
+/// ワイルドカードアームが必須。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModeSource {
@@ -98,18 +84,9 @@ impl ModeSource {
 
 /// 優先順位解決を終えた実効モードと、その指定元。
 ///
-/// **TASK-161 で意図的に非公開化した破壊的変更（BREAKING CHANGE）**: 全フィールドを
-/// `pub` から `pub(crate)` へ変更し `#[non_exhaustive]` を付与した。クレート外からの
-/// 直接のフィールド参照・構造体リテラル構築は今後不可能。構築は [`ResolvedMode::new`]、
-/// 読み取りは [`ResolvedMode::mode`]／[`ResolvedMode::source`] を使う（詳細は PR #188 の
-/// Breaking Changes 節を参照。TASK-164 拡張点の前方互換確保とカプセル化のため）。
-///
-/// `#[non_exhaustive]`: 本構造体に将来フィールドを追加しても（例:
-/// `ModeSource::PlannerEstimate` 導入時の付随情報）、既存の構造体リテラル構築コードが
-/// 必須フィールド不足でコンパイル不能になる破壊的変更を防ぐ（PR #188 レビュー指摘
-/// 対応: `BoundStatement`／`ValidatedStatement` と同種の拡張点保護）。フィールドは
-/// カプセル化のため `pub(crate)` とし、クレート外からの構築は [`ResolvedMode::new`]、
-/// 読み取りは [`ResolvedMode::mode`]／[`ResolvedMode::source`] を経由する。
+/// フィールドは `pub(crate)` で `#[non_exhaustive]`: クレート外からの直接のフィールド参照・構造体リテラル
+/// 構築は不可。構築は [`ResolvedMode::new`]、読み取りは [`ResolvedMode::mode`]／[`ResolvedMode::source`]
+/// を使う。将来フィールドを追加しても、既存の構築コードが必須フィールド不足でコンパイル不能にならない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolvedMode {

@@ -317,8 +317,8 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
 ///
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
-/// Issue #3718 で `UPDATE ... FROM` の簡易クエリを受理したため、その形は [`check_simple_query_only_after_ddl`] で
-/// 拒否したまま閉じる（Describe の受理は #3697）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
+/// `UPDATE ... FROM` は Issue #3827 で Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
+/// `DELETE ... USING`・`MERGE` は [`check_simple_query_only_after_ddl`] で拒否したまま閉じる（受け皿 #3828・#3829）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
 /// （`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
@@ -337,13 +337,13 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。`UPDATE ... FROM`（Issue #3718）・`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
+/// （Issue #3718。SQL-80 のポインタ）。`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
 /// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
 /// 解決できない。受け皿は #3697。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
     matches!(
         parsed.peel_session_route(),
-        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_)
+        ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_)
     )
 }
 
@@ -515,8 +515,8 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
         // 一時表の経路は拒否のまま（受け皿は #3691）。UPDATE トリガの発火は受理しておらず、書き込みの前に
-        // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリは `check_simple_query_only_after_ddl` が閉じる
-        // （受け皿は #3697）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
+        // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリも Issue #3827 で受理する（Describe は
+        // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
             !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
         }

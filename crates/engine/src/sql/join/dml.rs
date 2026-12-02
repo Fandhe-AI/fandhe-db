@@ -1,36 +1,23 @@
-//! `UPDATE ... FROM`／`DELETE ... USING` の結合実行（Issue #1755、SQL-53 (b)・RLS-10・RECOVER-11。
-//! 親: #1753）。
+//! `UPDATE ... FROM`／`DELETE ... USING` の結合実行（SQL-53 (b)・RLS-10・RECOVER-11）。
 //!
-//! 責務境界: 構文・束縛（FROM／USING の別名・修飾列の解決。Issue #1754）は別 Issue の担当で、
-//! 本モジュールは「束縛済みの実行入力（[`JoinedDmlPlan`]）を受け取り、書き込みトランザクション内で
-//! 対象表の各行に対し FROM／USING 側の一致行を決める」ことだけを担う。書き込み自体は既存の
-//! 述語形 DML 経路（`tenant::update_rows_joined_unchecked`／`delete_rows_where_unchecked`）が行い、
-//! 第 2 の書き込み経路は作らない。呼び出し元は `core::dml_join_exec`（`EngineCore` の結合形 DML 入口）。
-//! #1754 の束縛器は本モジュールの契約型（[`JoinedDmlPlan`] ほか）を生成する。
+//! 束縛済みの実行入力（[`JoinedDmlPlan`]）を受け取り、書き込みトランザクション内で対象表の各行に対し
+//! FROM／USING 側の一致行を決める。書き込みは既存の述語形 DML 経路（`tenant::update_rows_joined_unchecked`／
+//! `delete_rows_where_unchecked`）が行う。呼び出し元は `core::dml_join_exec`。
 //!
 //! 方式（対象側を probe 側にしたハッシュ結合）:
 //! - FROM／USING 側（build 側）は JOIN の側スキャンと同じ経路（`sql::scan::execute_scan_with_budget`）を
-//!   書き込む側の `ctx`（RLS 暗黙適用）・同じ write txn で走査し、結合キーの正準バイト列
-//!   （[`super::values::encode_key_component`]）でハッシュ表にする。NULL を含むキーは一致しない。
-//! - 対象側（probe 側）は DML の候補列挙（`tenant::enumerate_dml_candidates_with`）をそのまま使う。
-//!   対象表を JOIN の relation として走査しない理由: 可視スキャンは他テナントの `Public` 行を含み、
-//!   `ResultRow.id` はテナント修飾されないため自テナントの同じ id の行と取り違えうる（P0）。また
-//!   JOIN の入力行数上限・`LIMIT` が対象側の走査上限（1,000,000）と影響行数を黙って置き換えてしまう。
+//!   書き込む側の `ctx`（RLS 暗黙適用）・同じ write txn で走査し、結合キーの正準バイト列でハッシュ表にする。
+//!   NULL を含むキーは一致しない。
+//! - 対象側は DML の候補列挙（`tenant::enumerate_dml_candidates_with`）をそのまま使う。JOIN の relation
+//!   として走査しないのは、可視スキャンが他テナントの `Public` 行を含み、`ResultRow.id` がテナント修飾
+//!   されず自テナントの同じ id の行と取り違えうる（P0）ため。
 //!
-//! 可視性の非対称（意図的）: 対象表は「所有∧可視」（書き込み認可）、FROM／USING 側は「可視」
-//! （SELECT の JOIN と同じ読み取り意味論で、他テナントの `Public` 行を含みうる）。他テナントの
-//! `Private` 行はいずれの側にも現れない。
-//!
-//! 多重一致の一意化: 候補列挙は対象行 1 件につき probe を 1 回だけ呼ぶため、対象行は構造的に 1 回だけ
-//! 更新・削除される。採る source 行は一致位置（走査順）の先頭で決定的（PostgreSQL の「不定」の範囲）。
-//!
-//! 上限（超過は `54000`。呼び出し元が write txn を commit しないため副作用ゼロ）:
-//! リレーション数（[`JoinLimits::max_relations`]）・FROM 側の可視行数（`max_input_rows`）・
-//! 結合カーディナリティ（`max_output_rows`。**一意化の前**に一致ペアの累計で判定）・共有バイト予算
-//! （[`JoinBudget`]。確保前に計上）。対象側の走査行数と影響行数は既存の DML 上限が適用する。
-//!
-//! 暫定事項: 台帳（RECOVER-11）の結線は Issue #1757 の担当。呼び出し元が暫定ゲートで台帳記録を
-//! 伴う構成を拒否する。
+//! 可視性は非対称（意図的）: 対象表は「所有∧可視」（書き込み認可）、FROM／USING 側は「可視」（他テナントの
+//! `Public` 行を含みうる）。他テナントの `Private` 行はどちらにも現れない。多重一致でも対象行は 1 回だけ
+//! 更新・削除され、採る source 行は一致位置（走査順）の先頭で決定的。
+//! 上限（超過は `54000`。呼び出し元が write txn を commit しないため副作用ゼロ）: リレーション数・FROM 側の
+//! 可視行数・結合カーディナリティ（**一意化の前**に一致ペアの累計で判定）・共有バイト予算（[`JoinBudget`]。
+//! 確保前に計上）。台帳（RECOVER-11）の結線は未完で、呼び出し元が台帳記録を伴う構成を暫定ゲートで拒否する。
 
 use std::cell::RefCell;
 use std::collections::HashMap;

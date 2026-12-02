@@ -209,10 +209,10 @@ pub enum Token {
     /// 限られる。`sql::allowlist::Parser`（許可リスト構造検証）はこの variant を
     /// 一切知らない設計（置換後のトークン列のみを見る）。
     Param(u16),
-    /// 二重引用符で囲まれた `NULL`（大小無視。Issue #1524 レビュー指摘）。裸の `NULL` と
+    /// 二重引用符で囲まれた `NULL`（大小無視）。裸の `NULL` と
     /// 区別するための専用トークンで、[`tokenize_marked`]／[`tokenize_with_params`] のみが
     /// 生成する。許可リストの `Parser` は構築時にこれを `Ident` へ戻して識別子位置
-    /// （テーブル名・列名等）では従来どおり受理し、値位置（`expect_literal`）でだけ
+    /// （テーブル名・列名等）では受理し、値位置（`expect_literal`）でだけ
     /// NULL 定数として受理せず `42601` で拒否する（`SET lang = "NULL"` が NULL 更新に化けるのを防ぐ）。
     QuotedNull(String),
 }
@@ -229,7 +229,7 @@ pub enum Keyword {
 }
 
 /// TASK-80・SQL-10 の `INSERT`/`INTO`/`VALUES`/`USING`/`OPERATION_ID` は
-/// [`Keyword`] へ含めない（PR #189 レビュー指摘対応・P1）。この 5 語を無条件で
+/// [`Keyword`] へ含めない。この 5 語を無条件で
 /// `Token::Keyword` 化すると、既存の SELECT 許可形状（`sql::allowlist`）が
 /// 受理してきた同名のテーブル名・列名（`catalog::validate_identifier` は
 /// これらを識別子として許可している）が `expect_ident` を通過できなくなり、
@@ -1995,7 +1995,7 @@ mod tests {
 
     #[test]
     fn insert_operation_id_words_lex_as_plain_idents() {
-        // PR #189 レビュー指摘対応（P1）: INSERT 許可形状・USING OPERATION_ID
+        // INSERT 許可形状・USING OPERATION_ID
         // 文末句が使う 5 語は Token::Keyword 化せず、常に Token::Ident として
         // 字句解析されることを固定する（文脈的キーワード化は
         // `sql::allowlist::Parser` 側の責務）。
@@ -2043,9 +2043,8 @@ mod tests {
 
     #[test]
     fn insert_operation_id_words_remain_usable_as_ordinary_identifiers() {
-        // PR #189 レビュー指摘対応（P1）: `catalog::validate_identifier` が許可する
-        // 同名のテーブル名・列名（例: `values`）が、SELECT 許可形状の
-        // `expect_ident` 位置で引き続き受理できることを固定する
+        // `catalog::validate_identifier` が許可する同名のテーブル名・列名（例: `values`）が、
+        // SELECT 許可形状の `expect_ident` 位置で受理できることを固定する
         // （`SELECT values FROM documents` が構文破壊しない回帰テスト）。
         let tokens = tokenize("SELECT values FROM documents").expect("tokenize should succeed");
         assert_eq!(
@@ -2416,8 +2415,7 @@ mod tests {
         assert!(tokenize(&format!("{base}-- c")).is_ok());
     }
 
-    /// 引用付き `NULL` は裸の `NULL`（`Ident`）と区別される専用トークンになる
-    /// （Issue #1524 レビュー指摘）。
+    /// 引用付き `NULL` は裸の `NULL`（`Ident`）と区別される専用トークンになる。
     #[test]
     fn quoted_null_is_distinct_from_bare_null() {
         assert_eq!(
@@ -2620,10 +2618,9 @@ mod tests {
 
     #[test]
     fn accepts_trailing_dot_number_literal() {
-        // TABLE-13〔検討中〕・TASK-197、Issue #885・D5（PR #1020 codex-review
-        // 指摘対応）: `NUMERIC` 列の受理文法 `[+-]?(digits)?(\.digits?)?` に
-        // 合わせ、`1.` は整数部 `1` と小数部 0 桁の 1 トークン `Number("1.")`
-        // として受理する（従来は残った `.` が「未対応文字」として拒否されていた）。
+        // TABLE-13〔検討中〕・TASK-197、Issue #885・D5: `NUMERIC` 列の受理文法
+        // `[+-]?(digits)?(\.digits?)?` に合わせ、`1.` は整数部 `1` と小数部 0 桁の
+        // 1 トークン `Number("1.")` として受理する。
         let tokens = tokenize("1. ").expect("tokenize should succeed");
         assert_eq!(tokens, vec![Token::Number("1.".to_string())]);
     }

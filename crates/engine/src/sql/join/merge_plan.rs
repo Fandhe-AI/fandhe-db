@@ -1,35 +1,23 @@
-//! `MERGE` の実行計画と、組ごとの WHEN 選択・SET／INSERT 値の評価（SQL-79・Issue #3353・#3354。親 #3349、
-//! 設計記録は `docs/design/sql-merge.md` の D3・D4・D5・§10）。
+//! `MERGE` の実行計画と組ごとの WHEN 選択・SET／INSERT 値の評価（SQL-79。`docs/design/sql-merge.md` D3〜D5・§10）。
 //!
-//! 責務境界: 束縛済みの [`BoundMerge`]（#3352。relation 添字は 0 = 対象、1 = 元）を、既存の結合 DML の実行入力
-//! （[`JoinedDmlPlan`]。`UPDATE ... FROM` の probe・ハッシュ結合をそのまま使う。第 2 の結合実行器は作らない）と、
-//! WHEN 句ごとの評価器へ変換する。行・台帳・世代・RLS・書き込みトランザクションには触れない（純関数と、
-//! 渡された 1 組の行に対する評価だけ）。呼び出し元は `core::merge_exec`（第 1 段〔操作列の決定〕で
-//! [`MergeEval`] を使い、第 3 段の適用は既存の書き込み経路へ渡す）。
+//! 束縛済みの [`BoundMerge`]（relation 添字は 0 = 対象、1 = 元）を、既存の結合 DML の実行入力（[`JoinedDmlPlan`]。
+//! 第 2 の結合実行器は作らない）と WHEN 句ごとの評価器へ変換する。行・台帳・RLS・書き込みには触れない。
+//! 呼び出し元は `core::merge_exec`。
 //!
-//! 評価ビューの並び（評価単位ごとに独立）: 各条件の残余（[`JoinedResidual::source_columns`]）と各 SET 式の
-//! 元の列リストは、それぞれ独自の並びを持つ。ビューは常に「対象行の走査結果 ++ その評価単位が参照する元の列
-//! （その単位の並び）」を単位ごとに組み立てる（計画全体で 1 つの並びを共有しない）。走査の投影
-//! （[`JoinedDmlSource::columns`]）には全評価単位の参照列の和集合を入れ、各単位はセル位置を
+//! 評価ビューは評価単位（各条件の残余・各 SET 式）ごとに「対象行の走査結果 ++ その単位が参照する元の列」を組む。
+//! 走査の投影（[`JoinedDmlSource::columns`]）には全単位の参照列の和集合を入れ、各単位はセル位置を
 //! [`JoinedDmlPlan::source_cell_position`] で引く（投影に無い列は `XX000`）。
+//! `WHEN ... AND` の条件は、対象と元をまたぐ列同士の等値が結合キー（[`CondKey`]）、それ以外が残余に振り分け
+//! られる。両方を評価しないと条件が黙って広がるため、[`CondPlan`] は両方を持つ。キーの比較は正準バイト列
+//! （`encode_key_component`）の一致で行い、どちらかが NULL なら真にしない。押し下げ（D3）は行わず（「未一致」行の
+//! 集合が変わるため。`sql-merge.md` §10）、`ON` の等値キー以外は残余に残す。
 //!
-//! `WHEN ... AND` の条件は、束縛器が対象と元をまたぐ列同士の等値を結合キー（[`CondKey`]）へ、それ以外を残余へ
-//! 振り分けている。両方を評価しないと条件が黙って広がるため、[`CondPlan`] は両方を持つ。キーの比較は
-//! `ON` の結合と同じ正準バイト列（`encode_key_component`）の一致で行い、どちらかが NULL なら真にしない。
-//!
-//! 押し下げ（D3）は行わない（#3353・#3354 とも）: `ON` の等値キー以外はすべて残余に残す。正しさが押し下げの
-//! 有無に依存しないうえ、片側だけを参照する conjunct を押し下げると BY TARGET／BY SOURCE の「未一致」になる行
-//! の集合が変わるため（最適化のみで対応しない。理由は `sql-merge.md` §10）。
-//!
-//! 句の種類（#3354）: 評価は種類ごとに分ける。`WHEN MATCHED` は対象行 ++ 元行のビュー（[`MergeEval::choose_matched`]）、
-//! `WHEN NOT MATCHED BY SOURCE` は対象行だけ（元の列は空。[`MergeEval::choose_by_source`]）、
-//! `WHEN NOT MATCHED [BY TARGET]` は元の行だけ（対象の列はすべて NULL の位置埋め。[`MergeEval::choose_by_target`]）。
-//! 束縛段（`merge_bind`）が各句の可視範囲を片側に限っているため、反対側の列を参照する計画は存在しない。
-//! INSERT 句の値（[`MergeEval::eval_insert`]）は `UPDATE SET` と同じ 4 種（列参照・リテラル・定数式・元の列を
-//! 含む式）で、同じ [`SetPlan`] と評価関数を共有する（第 2 の評価器を作らない）。
-//!
-//! テナント境界（P0）: 対象側の候補（所有かつ可視）は呼び出し元が `tenant` の列挙で渡す。本モジュールは
-//! 他テナントの行を引く経路を持たない。エラー文言は固定文言と入力された名前だけで、値・件数を含めない。
+//! 句の種類ごとの評価ビュー: `WHEN MATCHED` は対象行 ++ 元行（[`MergeEval::choose_matched`]）、`NOT MATCHED BY SOURCE`
+//! は対象行だけ（[`MergeEval::choose_by_source`]）、`NOT MATCHED [BY TARGET]` は元の行だけ（対象の列は NULL 埋め。
+//! [`MergeEval::choose_by_target`]）。束縛段が各句の可視範囲を片側に限る。INSERT 句の値（[`MergeEval::eval_insert`]）は
+//! `UPDATE SET` と同じ [`SetPlan`] と評価関数を共有する。
+//! テナント境界（P0）: 対象側の候補（所有かつ可視）は呼び出し元が `tenant` の列挙で渡し、他テナントの行を引く
+//! 経路は持たない。エラー文言は固定文言と入力された名前だけで、値・件数を含めない。
 
 use crate::catalog::{ColumnType, TableSchema};
 use crate::row_codec::{ScalarRef, Value};

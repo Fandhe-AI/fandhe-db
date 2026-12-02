@@ -1,10 +1,8 @@
-//! `JOIN ... ON` の論理木を結合キーと残余述語へ分解する分類器（Issue #1829・#1839・
-//! SQL-60 ポインタ）。
+//! `JOIN ... ON` の論理木を結合キーと残余述語へ分解する分類器（SQL-60 ポインタ）。
 //!
-//! 責務境界: 構文段（`sql::allowlist`）が保持した ON の論理木
-//! （[`JoinWhereExpr`]。最上位 `AND` の conjunct 単位）を、束縛段 `plan::build_plan` の結合段ごとに分類する。
-//! 型には依存しない構造分類のみを担い、キーの型クラス一致検査（`42804`）は呼び出し元
-//! （`build_plan`）が `StepKey` 化の際に行う。
+//! 構文段（`sql::allowlist`）が保持した ON の論理木（[`JoinWhereExpr`]。最上位 `AND` の conjunct 単位）を、
+//! 束縛段 `plan::build_plan` の結合段ごとに分類する。型に依存しない構造分類のみを担い、キーの型クラス
+//! 一致検査（`42804`）は呼び出し元（`build_plan`）が `StepKey` 化の際に行う。
 //!
 //! 分類（`acc` = これまでの結合結果、`new` = 新しく加わる relation）:
 //! - [`OnClass::EquiKey`]: 一方が `acc` 側 relation、他方が `new` の列である `=` 比較
@@ -12,13 +10,11 @@
 //! - [`OnClass::NewOnly`]: 参照が `new` だけ
 //! - [`OnClass::Mixed`]: 両側を跨ぐ非キー（`a.x > b.y` 等）
 //!
-//! `OR` を含む conjunct は結合キーにならず、参照 relation 集合から残余（左のみ・右のみ・
-//! 混在）にだけ分類する（Issue #1839）。
+//! `OR` を含む conjunct は結合キーにならず、参照 relation 集合から残余（左のみ・右のみ・混在）にだけ分類する。
 //!
-//! #1830 との契約: [`OnSplit`] の各 `Vec` は宣言順を保つ。残余（左のみ・右のみ・
-//! 混在）は `build_plan` が `StepPlan` の `on_*` へ束縛し、`exec::join_step` が一致条件の
-//! 一部として評価する（述語を黙殺する fail-open を作らない）。外部結合の ON 残余は WHERE の
-//! strict マスク簡約へ流さない（ON 述語は NULL 補完の有無を決めるのみ）。
+//! 契約: [`OnSplit`] の各 `Vec` は宣言順を保つ。残余は `build_plan` が `StepPlan` の `on_*` へ束縛し、
+//! `exec::join_step` が一致条件の一部として評価する（述語を黙殺する fail-open を作らない）。外部結合の
+//! ON 残余は WHERE の strict マスク簡約へ流さない（ON 述語は NULL 補完の有無を決めるのみ）。
 
 use crate::sql::allowlist::{JoinWhereExpr, JoinWherePredicate, SqlSurfaceError};
 use crate::sql::relation::ResolvedColumn;

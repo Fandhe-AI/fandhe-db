@@ -1,56 +1,23 @@
-//! `CROSS JOIN`・`[INNER|LEFT|RIGHT|FULL [OUTER]] JOIN`（等価結合の left-deep 連鎖。2 テーブル以上・
-//! 結合での集計形・スカラー `ORDER BY`・`OR`／`IN`／列同士の比較）の束縛・実行本体
-//! （SQL-28・RLS-10、TASK-212、Issue #925・#926・#1190）。
+//! `CROSS JOIN`・`[INNER|LEFT|RIGHT|FULL [OUTER]] JOIN`（等価結合の left-deep 連鎖。集計形・
+//! スカラー `ORDER BY`・`OR`／`IN`／列同士の比較を含む）の束縛・実行本体（SQL-28・RLS-10、TASK-212）。
 //!
-//! 責務境界: `sql::allowlist::validate_sql_tokens` が構造検証した
-//! [`crate::sql::allowlist::ValidatedJoin`] を受け取り、`core.rs::EngineCore`
-//! の SQL 実行経路（session-less `execute_sql`・セッション経由
-//! `execute_validated_in_session`）から呼ばれる。`sql::set_op`
-//! （TASK-213・集合演算）と同じ設計判断を踏襲する:
+//! 構造検証済みの [`crate::sql::allowlist::ValidatedJoin`] を受け取り、`EngineCore` の SQL 実行経路から呼ばれる。
+//! `sql::set_op` と同じ設計判断:
+//! - 各 relation は既存の広域取得経路（[`crate::sql::scan::execute_scan_with_budget`]）で、呼び出したセッション
+//!   自身の [`crate::policy::PolicyContext`] によりそれぞれ独立に評価する（自己結合も参照ごと）。RLS 暗黙適用・
+//!   fail-closed のエラー契約を継承し、他テナント行が中間結果・結合キー・件数判定・NULL 補完・集計値に現れない。
+//! - 文全体で 1 つの累計バイト予算（[`JoinBudget`]）を共有する（無制限リソース確保〔DoS〕対策。`sql::set_op::SetOpBudget` と同じ）。
 //!
-//! - 各 relation（テーブル参照）は既存の広域取得経路
-//!   （[`crate::sql::scan::execute_scan_with_budget`]）でそれぞれ独立に評価する。
-//!   これにより RLS 暗黙適用・fail-closed のエラー契約を第 2 の実行器を作らずに
-//!   継承する（呼び出したセッション自身の [`crate::policy::PolicyContext`] で
-//!   全 relation を独立に評価するため、他テナント行が中間結果・結合キー・カーディナ
-//!   リティ判定・NULL 補完・集計値のいずれにも現れない。3 方向以上・自己結合でも
-//!   参照ごとに独立に評価する）。
-//! - 文全体（全 relation の走査・ハッシュ表・タプル・グループ表・出力行の生成）で
-//!   1 つの累計バイト予算（[`JoinBudget`]）を共有する（`sql::set_op::SetOpBudget` と
-//!   同じ理由。security.md「不安全な設計｜無制限リソース確保（DoS）」対応）。
+//! 子モジュール（設計は `docs/design/{inner,outer,multi-way}-join.md`・`join-using.md`）:
+//! - `plan`: 束縛（列解決・型検証・外部結合の簡約・WHERE のプッシュダウン／残余の分離・側スキャン投影・集計／並べ替え。
+//!   Describe も同じ計画を使う）。`explain`: `EXPLAIN` 用の段の木。`exec`: N 方向ハッシュ結合。
+//! - `nlj`: 等価キー無しの ON 残余のある段のネステッドループ結合（`docs/design/nested-loop-join.md`）。`residual`: WHERE／ON
+//!   残余の行単位評価・スカラー `ORDER BY`。`aggregate`: 集計形。`values`: 型クラス・キー正準化・比較。
+//!   `on_split`: ON を結合キー／残余述語へ分類。`using`: `USING (...)` の束縛と統合列の規則。
 //!
-//! モジュール構成（責務ごとに分割）:
-//! - `plan`: 束縛（列解決・型検証・外部結合の簡約・WHERE のプッシュダウン／残余の
-//!   分離・側スキャン投影の確定・集計／並べ替えの束縛）。Describe も同じ計画を使う。
-//! - `explain`: `EXPLAIN` 用の段の木の組み立て（Issue #2046・SQL-75 (2) ポインタ。結合方式は
-//!   `plan::StepPlan::method` を実行器と共有）。
-//! - `exec`: N 方向ハッシュ結合（段ごとのカーディナリティ上限・決定的順序）。
-//! - `nlj`: 等価キーの無い ON 残余のある段のネステッドループ結合（INNER／LEFT／RIGHT。比較回数
-//!   上限。Issue #1837・#1838。SQL からは #1839 で到達し、段ごとにハッシュ結合と自動で選ぶ。
-//!   設計は `docs/design/nested-loop-join.md`）。
-//! - `residual`: WHERE 残余の行単位評価（ON 残余の一致条件評価 `eval_all` も共有。Issue #1830）と
-//!   スカラー `ORDER BY`。
-//! - `aggregate`: 集計形（既存の `Accumulator` を再利用）。
-//! - `values`: 型クラス・キー正準化・比較・`Cell` → `ScalarRef` アダプタ。
-//! - `on_split`: ON の論理木（最上位 AND の conjunct 単位）を結合キー／残余述語（左のみ・右のみ・混在）へ分類する
-//!   （Issue #1829・SQL-60 ポインタ）。
-//! - `using`: `JOIN ... USING (...)` の束縛（等価 ON への脱糖）と結合列の統合規則・
-//!   統合列を考慮した列解決（Issue #1826・SQL-60 (1)）。
-//!
-//! 設計判断の詳細は `docs/design/inner-join.md`・`docs/design/outer-join.md`・
-//! `docs/design/multi-way-join.md`・`docs/design/join-using.md` 参照。
-//!
-//! `NATURAL JOIN`（Issue #1827）は共通列名を導出して USING と同じ束縛へ流す
-//! （`using::natural_using_names`）。
-//! `CROSS JOIN`（Issue #1831）は空キー段（条件なしの直積）で、件数 `左 × 右` を確保前に
-//! 出力上限と照合する（`exec::join_step`）。
-//! CTE 入力（Issue #1861・SQL-62）: `WITH` の主クエリの JOIN では、CTE のリレーションは `core.rs` が
-//! 評価した行（`execute_with_cte_inputs` の `inputs`）に側スキャンを適用して側入力にする（記憶域を
-//! 読まない）。合成スキーマは [`cte_schema`]、`docs/design/cte.md` の「Issue #1861 追記」節参照。
-//! スコープ外: `USING (...) AS <alias>`・FULL JOIN USING の統合列の
-//! WHERE／GROUP BY／集計／後続段の結合キーでの参照（`0A000`）・ベクトル順位付け
-//! （`ORDER BY ... <=>` 等）との併用・FROM でのビュー参照・`RelationSnapshotCache`
-//! （TASK-212 基盤）による結合入力のキャッシュ。
+//! `WITH` の主クエリの JOIN では CTE 入力（[`cte_schema`]）に側スキャンを適用する。
+//! スコープ外（`0A000`）: `USING (...) AS <alias>`・FULL JOIN USING の統合列の WHERE／GROUP BY／集計／後続段の
+//! 結合キーでの参照・ベクトル順位付け（`ORDER BY ... <=>` 等）との併用・FROM でのビュー参照・結合入力のキャッシュ。
 
 mod aggregate;
 // `UPDATE ... FROM`/`DELETE ... USING` の結合実行（Issue #1755・SQL-53）。
@@ -1028,15 +995,9 @@ fn finish_join(
                     .ok_or_else(|| SqlSurfaceError::Internal {
                         detail: "JOIN tuple index out of range".to_string(),
                     })?;
-                // codex-review 指摘（PR #1110）: 大きなセルを持つ入力行が多数の出力行に
-                // 一致すると、`.cloned()` で全行を複製してから予算照合すると `LIMIT`
-                // の範囲内でも同じペイロードを大量に複製し、共有バイト予算を超える
-                // メモリを確保した後にしか `54000` を返せない（security.md「不安全な
-                // 設計｜無制限リソース確保（DoS）」に抵触）。複製前に借用のまま
-                // この 1 行の見積もりを算出し、残予算と照合してから複製する
-                // （超過時は複製・確保そのものを行わない fail-closed）。NULL 補完側
-                // （タプルの該当 relation が `None`）は 0 バイトとして扱う
-                // （Issue #926 §2.4）。
+                // 複製前に借用のまま 1 行の見積もりを出して残予算と照合する（`.cloned()` 後だと
+                // 予算を超えるメモリを確保した後にしか `54000` を返せない。超過時は複製しない
+                // fail-closed）。NULL 補完側（タプルの該当 relation が `None`）は 0 バイト。
                 let mut row_payload_bytes = 0usize;
                 let mut picked: Vec<Option<&Cell>> = Vec::with_capacity(output.len());
                 for out_col in output {

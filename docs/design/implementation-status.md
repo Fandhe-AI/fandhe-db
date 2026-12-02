@@ -2523,6 +2523,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
 
+**Issue #3827（feat(engine): DDL 済みの Tx で `UPDATE ... FROM` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3827 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 変更: `UPDATE ... FROM` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe`）、`simple_query_only_after_ddl_form` から `UpdateFrom` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す。
+- 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING`・`MERGE` の拡張クエリは #3828・#3829。
+- テスト: sql3718・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
+
 ## Issue #3853: DROP INDEX の後の `ON CONFLICT (列)` の索引推論（SQL-49・SQL-80 のポインタ。親 #3729）
 
 - 決定: 推論が読むスキーマは全経路で共有 write txn（重ね見を含む）で、確定済みカタログを読む経路は無いことを実測・棚卸しで確かめた。`src` は変更しない。詳細は `docs/design/explicit-transaction.md`「#3853 の実装記録」。
@@ -2534,6 +2540,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。
 - テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
 - production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
+
+**Issue #3850（docs(design): matview の実体化の実行境界（実行者への同期応答と他文脈の実体化の分離）の設計記録を起草する。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md)）**: docs だけの変更。production・テスト・依存・`unsafe`・公開 API・CI 構成は無変更。
+
+- ステータス: Proposed（オーナーの承認は #3632 で行う。実装 Issue は承認後に起票）。
+- 内容: 現状の整理、同期応答と別の境界の分離、非観測の契約、旧実体の掃除、Tx 内の経路の棚卸し、受理を広げる順序、#3730 案 A との整合、未決事項、実装 Issue の分割案。
+- spec の確認: TABLE-42 を確認した。食い違いの可能性は 2 項目（実体化の時点の項、更新待ちの文脈が旧実体を返す点と世代で実体を分ける点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
 
 **Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 

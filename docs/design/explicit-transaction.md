@@ -656,7 +656,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
 | VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後の `OR REPLACE`・列別名／`WITH CHECK OPTION` つきは `0A000`（受け皿は #3533） |
-| VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW` だけ受理（Issue #3555 の一部。「#3555 の実装記録」）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。確定済みのマテビューへの UNIQUE 索引は main のまま（認証構成から外した文脈などの旧実体も走査しうる。#3632）。`REFRESH`・`DROP` は `0A000` を維持（受け皿は #3555）。DDL を積んだ後の CREATE・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は、別テナントの旧実体の削除量が期限の成否に表れる扱いを決めてから（#3555・#3632） |
+| VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW` だけ受理（Issue #3555 の一部。「#3555 の実装記録」）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。確定済みのマテビューへの UNIQUE 索引は main のまま（認証構成から外した文脈などの旧実体も走査しうる。#3632）。`REFRESH`・`DROP` は `0A000` を維持（受け皿は #3555）。DDL を積んだ後の CREATE・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 実体化の実行境界の設計記録（Proposed）: [matview-materialization-boundary.md](matview-materialization-boundary.md)。本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は、別テナントの旧実体の削除量が期限の成否に表れる扱いを決めてから（#3555・#3632） |
 | SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval`・`DEFAULT nextval` は #3702 で受理した（write txn 単位の Tx カーソル。「#3702 の実装記録」）。RESTART の無い `ALTER SEQUENCE` のオプション変更・`DROP SEQUENCE` の後は #3779 で受理した（「#3779 の実装記録」）。`RENAME TO` の後は `0A000`（受け皿は #3782） |
 | SCHEMA | `CREATE`（要素つきは DDL を積む前。#3554）／`DROP`（`CASCADE` を含む。#3554）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | DDL を積んだ後の要素つき `CREATE SCHEMA`・SCHEMA 配下の関係の DDL・`ALTER TABLE ... SET SCHEMA` は `0A000`（受け皿は #3533）。matview を含む SCHEMA の `DROP SCHEMA ... CASCADE` は `0A000`（受け皿は #3555） |
 | 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま）。同じ Tx の型を `CREATE TABLE`（#3547）・`ADD COLUMN`（#3621）の列型に使える |
@@ -1000,7 +1000,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 変換区間の中断確認と commit 箇所の監査（#3555 の残作業。SQL-80・TABLE-42・SQL-31 のポインタ）:
   - 本文の結果を行値へ変換する区間（`eval_matview_body_for`）に、Tx 内の CREATE だけ行ごとの `interrupt::check` を置いた（`interruptible` 引数。REFRESH は常に偽）。行数が多くても、文の期限・切断（`57014`）と Tx の持続時間の期限（`54000`）が変換の最中に検出される。検出した中断は本体の既存の腕が文脈によらず伝播する。autocommit は main のままで、扱いは #3632 で決める（`autocommit_check_count_per_row_is_unchanged_by_the_conversion_loop_check` で行数あたりの確認回数を固定）。
   - commit 箇所の監査: CREATE は `execute_create_materialized_view` の 1 か所（本体は分割済み）。REFRESH は `execute_refresh_materialized_view` の 2 か所（`WITH NO DATA` の早期 commit と `WITH DATA` の最終 commit。旧実体の全文脈の削除は `begin_streamed_refresh_in_txn` が担う）。DROP は `Storage::drop_materialized_views`（`catalog/materialized.rs`）の 1 か所で、`drop_materialized_view_in_txn` が分割済みの本体。REFRESH と DROP を「本体」と「自動コミットの包み」に分ける作業は、Tx 側の呼び出し経路を作る受理の実装と同時に行う。
-  - Tx 内の REFRESH・DROP は、認証構成から外した文脈の旧実体の扱い（#3632 の判断）が決まるまで `0A000` のまま。後続の実装は、包含の認可を名前の存在判定・旧実体の削除と明示 Tx の writer 取得より前に置き、本体へ `MatviewTargets::Authorized` を渡し、世代を鍵にするキャッシュへ write txn の内容を載せない。
+  - Tx 内の REFRESH・DROP は、認証構成から外した文脈の旧実体の扱い（#3632 の判断）が決まるまで `0A000` のまま。後続の実装は、包含の認可を名前の存在判定・旧実体の削除と明示 Tx の writer 取得より前に置き、本体へ `MatviewTargets::Authorized` を渡し、世代を鍵にするキャッシュへ write txn の内容を載せない。実行境界の設計記録（Proposed）は [matview-materialization-boundary.md](matview-materialization-boundary.md)。
 - テスト: `table_rls/sql80_txn_matview_ddl.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・CREATE の全形の包含による受理と拒否・REFRESH・DROP の `0A000`・判定順・READ ONLY・未対応の形・期限切れ・autocommit 不変）、`wire_proto/sql80_txn_matview_ddl.rs`（コマンドタグ・暗黙 Tx の原子性）、`wire_sql/wire_create_materialized_view.rs`（複数テナント・単一テナントの構成）。ROLLBACK 後の世代の再利用の固定は #3634・#3704 で足した（`core/txn_matview_ddl/generation_reuse_tests.rs`・`table_rls/sql80_txn_matview_generation_reuse.rs`・`table_rls/sql80_txn_matview_dml_midstate.rs`・`wire_proto/sql80_txn_matview_generation_reuse.rs`）。拒否を固定していた既存テストのうち `CREATE MATERIALIZED VIEW` を例にしていたものは、例を `CREATE TABLE ... AS`（Tx 内で未対応。受け皿 #3533）へ差し替えた。
 
 ### 子 Issue への割り当て（申し送り）
@@ -2901,10 +2901,10 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
 | 形 | PG17 | 本実装 | 扱い |
 | -- | ---- | ------ | ---- |
 | 簡易クエリ: 同じ Tx で作った表を FROM に・`ADD COLUMN` した列を参照・`RETURNING` つき | 受理 | 同（結果・タグとも一致） | 一致 |
-| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | `0A000` | (a) #3827 |
-| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | `0A000`。Tx は `25P02` | (a) #3827 |
-| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | `0A000` | (a) #3827 |
-| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | `0A000` | (a) #3827 |
+| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | 同（#3827 で受理。`RETURNING` つきで Parse 時に列を導けなかった文だけ、Bind の再解決が固定文言の `0A000`。下の #3827 の記録） | 一致（`RETURNING` の例外は (b) 厳しい側） |
+| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | 同（#3827 で受理） | 一致（#3827） |
 | 対照: DDL の無い Tx の同じ拡張クエリ | 受理 | 同 | 一致 |
 
 ##### `bound_portal`: Bind 済み portal の Execute（`55006`・`34000` の再確認）
@@ -3717,6 +3717,20 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
+
+## #3827 の実装記録（DDL 済みの Tx の `UPDATE ... FROM` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: 受理の追加とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。許可リストの判定（`check_post_ddl_statement`）は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `UPDATE ... FROM` の Describe は、結果列を `dml_from_schemas_for_describe`（`core/dml_from_exec.rs`）から導く。重ね見を持つ表は write txn 上のスキーマ、それ以外は確定済みカタログから 1 つの read txn で引く（同じ Tx で DROP した表は `42P01`）。Parse 時の基準列・Bind の再解決・Describe(S)・Describe(P) が同じ読み取り源になる。実行本体は従来どおり共有 write txn（#3718）。`DELETE ... USING` の Describe（#3828）も同じ関数を再利用できる。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）から `UpdateFrom` だけを外した。`DeleteUsing`・`Merge` は残す（#3828・#3829）。
+- **DDL の前に Parse した文**: Bind の再解決（再 Parse と公告列の照合）を通れば受理する。基準列を Parse 時に導けなかった文（同じ Tx で足す列・作る表を指す）は、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`INSERT ... SELECT` と同じ扱い）。`RETURNING` つきで基準が無い文は、固定文言の `0A000`（再 Prepare を促す。fail-closed。PG17 は受理）。この差は意図的な厳しい側として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。
+- **トリガ**（受け皿 #3692）: Describe(S)・Bind・Describe(P) は列を返し（トリガを判定しない。書き込み・越境は無い）、Execute は書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする。
+- **テナント**: 他テナントの表名は存在しない名前と同じ `42P01`・同じ文言で、行・列・文言に他テナントの名前が出ない（3 テナントの結合テストで固定）。
+- テスト: `sql3718_txn_update_from.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`UPDATE ... FROM` を受理側へ、残る 3 形は拒否）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3828・#3829（`DELETE ... USING`・`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。
 
 ## #3853 の実装記録（DROP INDEX の後の `ON CONFLICT (列)` の索引推論。SQL-49・SQL-80 のポインタ。親 #3729）
 
