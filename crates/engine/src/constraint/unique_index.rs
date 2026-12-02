@@ -1,85 +1,16 @@
-//! 永続一意索引（TABLE-16・TASK-204、Issue #1070）。
+//! 永続一意索引（TABLE-16・TASK-204）。[`super::enforce_unique_keys_in_txn`] の実装本体。
 //!
-//! 親モジュール [`super`]（`constraint.rs`）の [`super::enforce_unique_keys_in_txn`]
-//! から呼ばれる実装本体。旧実装（テナント全行の線形走査）を、`user_uniq/{table}`
-//! （[`crate::catalog::user_uniq_table_def`]）という二次テーブルへの点照会に
-//! 置き換え、1 文あたりの検査コストを書き込み行数・キー数に比例させ、テナントの
-//! 保有行数には比例させない（1 行あたり O(k・log n)。k は宣言済み一意キー数）。
+//! 一意性の検査を `user_uniq/{table}`（[`crate::catalog::user_uniq_table_def`]）への点照会で行い、
+//! 1 文あたりのコストを書き込み行数・キー数に比例させる（テナントの保有行数には比例しない）。
 //!
-//! # 索引テーブルの物理レイアウト
-//!
-//! キーは `(tenant_id, subkey)`（第 1 要素は常にサーバー側導出テナント。
-//! RLS-9・TABLE-12 と同じ名前空間化）。`subkey` の先頭 1 バイトで名前空間を
-//! 分ける:
-//! - `0x00`（[`MARKER_SUBKEY`]）: このテナントの索引が完全に構築済みである
-//!   ことを示すマーカー。値は `[format_version: u32 BE][signature]`。
-//!   `signature`（[`schema_signature`]）は宣言済み一意キーの構成（主キー →
-//!   UNIQUE 制約の宣言順・列型タグ）を正準エンコードしたもので、`ALTER TABLE
-//!   ... ADD UNIQUE` 等でキー構成が変わるとマーカーが不一致になり、次回の
-//!   検査で自動的に再構築される。
-//! - `0x01`（正引き。[`forward_subkey`]）: `[0x01][ordinal: u16 BE][正準キー
-//!   バイト列]`。`ordinal` は [`super::key_specs`] が返す一意キーの宣言順
-//!   インデックス（主キーが `Some` なら常に 0、UNIQUE 制約は 1 番から）。
-//!   値は当該キー値を保持する行の rowid（u64 BE。従来方式の表では `id` と同一バイト列。Issue #2194）。
-//! - `0x02`（逆引き。[`reverse_subkey`]）: `[0x02][id: u64 BE]`。値はその行が
-//!   現在所有する正引きサブキー列（[`encode_reverse`]）で、行のキー値が
-//!   変わった・行が削除された際に、古い正引きエントリを漏れなく後片付け
-//!   するために使う。
-//!
-//! # 正しさの不変条件（遅延検証）
-//!
-//! マーカーが立っているテナントでは、生存行 R が持つ NULL でない各一意キー
-//! K について、正引き `(tenant, K) → R.id` が必ず存在する（漏れは許さない）。
-//! 一方、削除済みの行やキーが変わった行を指す stale な正引きエントリが残る
-//! ことは許す——[`check_and_update`] は正引きが指す行 `X` を書き込み対象と
-//! 突き合わせ、`X` が対象になければ現在の行データを読み戻してキーを
-//! 再計算し、一致すれば違反、不一致または行が既に存在しなければ stale と
-//! みなして上書きする（読み戻しは 1 件あたり高々 1 行）。この設計により、
-//! 削除経路（[`forget_rows_in_txn`]）の後片付けが漏れても偽陽性・偽陰性は
-//! 起きない——後片付けは索引の肥大化を防ぐための衛生措置に留まり、判定の
-//! 正しさ自体には関与しない。
-//!
-//! # 一意の式索引（INDEX-9・INDEX-10、Issue #1651）
-//!
-//! `CREATE UNIQUE INDEX ... ((式))` は UNIQUE 制約へ展開せず、索引カタログの宣言を
-//! [`super::UniqueKeyPlan`] が `ordinal`（主キー → UNIQUE 制約 → 式一意索引の順）付きの
-//! キーとして加える。物理レイアウト・遅延検証の不変条件は列だけのキーと同じで、キーの
-//! 計算だけが [`super::UniqueKeyPlan::row_keys`]（式要素は評価結果の分類から作る）に
-//! 置き換わる。マーカーのシグネチャに式の正規化テキスト・参照列の型指紋を含めるため、
-//! 式の変更・参照列の改名や型変更・索引の作成と削除では自動的に再構築される。
-//!
-//! # 部分 UNIQUE 索引（INDEX-11 (4)、Issue #1657）
-//!
-//! `CREATE UNIQUE INDEX ... WHERE <述語>` も UNIQUE 制約へ展開せず、索引カタログの宣言を
-//! [`super::UniqueKeyPlan`] が式一意索引の後ろの `ordinal`（索引名の昇順）として加える。述語が TRUE
-//! でない行（NULL・FALSE）は [`super::UniqueKeyPlan::row_keys`] が「キーなし」（NULL を含む行と同じ
-//! 概念）を返すため、正引きの登録・衝突検査・逆引きの後片付けは新しい概念なしに動く。UPDATE による
-//! 述語への入場は新キーの衝突検査、退場は stale 判定で処理される。シグネチャに索引名・述語の正規化
-//! テキスト・要素の署名を含める。
-//!
-//! # テナント境界（RLS-9・RLS-10 (c)）
-//!
-//! 索引キーの第 1 要素は常にサーバー側導出テナントであり、照会・範囲走査・
-//! 読み戻し・バックフィル・TRUNCATE の掃除はすべて自テナントの物理キー範囲
-//! （`(tenant, ..)` の範囲）に閉じる。他テナントの索引エントリ・行データには
-//! 一切触れない。
-//!
-//! # 読み取り側の消費者（Issue #2198）
-//!
-//! 上記の「テナント境界」は**書き込み側の判定**（一意性の検査・索引の更新）の規則で、変えない。これとは別に、
-//! 宣言 PRIMARY KEY の点検索（`sql::pk_point`。広域取得）が、候補を絞るためだけに他テナントを含む索引
-//! パーティション（マーカーと正引き）を**読み取り専用**で参照する（[`marker_valid_read_only`]・
-//! [`lookup_forward_read_only`]）。読み取り側は再構築も書き込みもせず、マーカーが無効なテナントは行テーブルの
-//! 範囲走査へ縮退する。候補行は全走査と同じ `is_visible`・TABLE-12 整合・`WHERE` の再評価を通るため、
-//! 他テナントの `Private` 行は結果に現れず、stale な正引きも除かれる（可視性の判定はここでは行わない）。
-//!
-//! # 後方互換
-//!
-//! 索引テーブルが存在しない既存 DB では、各テナントの当該テーブルへの
-//! 最初の書き込みでマーカー不在を検出し、自テナントの既存行だけを対象に
-//! 1 回だけバックフィルする（その回のみ O(n)）。索引導入前のバイナリへ
-//! ダウングレードして書き込む運用はサポートしない（索引と行データの不整合
-//! を検出する機構を持たないため）。
+//! - 索引テーブルの物理レイアウト: キーは `(tenant_id, subkey)`。第 1 要素は常にサーバー側導出テナント（RLS-9・TABLE-12）。`subkey` は先頭 1 バイトで分ける。
+//!   - `0x00`（[`MARKER_SUBKEY`]）: 構築済みマーカー。値は `[format_version: u32 BE][signature]`。`signature`（[`schema_signature`]）が宣言済み一意キー構成（列・型・式・部分索引の述語）と食い違えば次回の検査で再構築する。
+//!   - `0x01`（[`forward_subkey`]）: `[0x01][ordinal: u16 BE][正準キー]`。値はそのキーを持つ行の rowid（u64 BE）。`ordinal` は [`super::key_specs`] の宣言順（主キー → UNIQUE 制約 → 式一意索引 → 部分 UNIQUE 索引）。
+//!   - `0x02`（[`reverse_subkey`]）: `[0x02][id: u64 BE]`。値はその行が所有する正引きサブキー列（[`encode_reverse`]）。古い正引きの後片付けに使う。
+//! - 正しさの不変条件（遅延検証）: マーカーが立つテナントでは、生存行の NULL でない各キー K に正引き `(tenant, K) → id` が必ず存在する。削除済み・キー変更済みの行を指す stale な正引きは許す。[`check_and_update`] は指された行を読み戻してキーを再計算し、一致すれば違反、不一致・不在なら stale として上書きする（読み戻しは 1 件あたり高々 1 行）。[`forget_rows_in_txn`] の後片付けは肥大化を防ぐ衛生措置で、判定の正しさには関与しない。
+//! - テナント境界（RLS-9・RLS-10 (c)）: 書き込み側の照会・範囲走査・読み戻し・バックフィル・TRUNCATE の掃除は自テナントの `(tenant, ..)` 範囲に閉じ、他テナントの索引・行データには触れない。
+//! - 読み取り側: `sql::pk_point` は候補を絞るためだけに他テナントを含む索引（マーカー・正引き）を読み取り専用で参照する（[`marker_valid_read_only`]・[`lookup_forward_read_only`]）。再構築も書き込みもせず、マーカーが無効なテナントは行テーブルの範囲走査へ縮退する。候補行は全走査と同じ可視性・TABLE-12 整合・`WHERE` の再評価を通るため、他テナントの `Private` 行は結果に現れない。
+//! - 後方互換: 索引テーブルが無い既存 DB は、テナントの最初の書き込みでマーカー不在を検出し、自テナントの既存行だけを 1 回バックフィルする（その回のみ O(n)）。索引導入前のバイナリへ戻して書き込む運用は非対応（索引と行の不整合を検出する機構が無い）。
 
 use super::{KeySpec, NullPolicy, UniqueKeyPlan};
 use crate::catalog::{CatalogError, TableSchema};
@@ -93,19 +24,10 @@ use std::collections::{HashMap, HashSet};
 /// 索引エントリの永続フォーマットバージョン。列宣言のシグネチャと合わせて
 /// マーカーに書き込み、いずれかが変わった場合に自動再構築させる。
 ///
-/// 1 → 2: [`schema_signature`] へ構成列の列名を追加した際に明示的に bump した
-/// （codex P1 指摘・PR #1123）。`schema_signature` の変更自体でバイト列の長さ・
-/// 内容が変わるため version 据え置きでも自然に不一致になるはずだが、旧
-/// フォーマットのマーカーを取りこぼしなく fail-closed に無効化することを
-/// バイト列の偶然の一致に頼らず保証するため、フォーマット変更のたびに
-/// version も bump する運用とする。
-///
-/// 2 → 3: 一意の式索引（INDEX-9・INDEX-10、Issue #1651）の仕様を [`schema_signature`] へ追記した。
-/// 旧版のマーカーは取りこぼしなく無効化され、各テナントは次回の書き込みで 1 回だけ再構築される。
-///
-/// 3 → 4: 部分 UNIQUE 索引（INDEX-11 (4)、Issue #1657）の仕様を [`schema_signature`] へ追記し、序数に
-/// 部分 UNIQUE 索引を加えた。bump しないと旧版のマーカーが「構築済み」と誤認され、新しい序数の
-/// 正引きがバックフィルされずに強制漏れ（fail-open）になる。各テナントは次回の書き込みで 1 回だけ再構築される。
+/// [`schema_signature`] や序数の構成を変えたら必ず bump する。バイト列の偶然の一致に頼らず、
+/// 旧版のマーカーを fail-closed に無効化するため（据え置くと、新しい序数の正引きがバックフィル
+/// されないまま「構築済み」と誤認され、強制漏れ＝fail-open になる）。無効化されたテナントは
+/// 次回の書き込みで 1 回だけ再構築される。
 const FORMAT_VERSION: u32 = 4;
 
 // [`check_and_update`] が行ストアを読み戻した回数（単体テスト専用の計測
@@ -164,16 +86,12 @@ fn storage_error(e: redb::StorageError) -> TenantWriteError {
 
 /// 索引テーブル `index_table_name` が write トランザクション内で物理的に
 /// 既に存在するかを、**作成を伴わずに**確認する（`clear_tenant_in_txn`・
-/// `forget_rows_in_txn` 共用。codex P2 指摘・PR #1123）。
+/// `forget_rows_in_txn` 共用）。
 ///
-/// `redb::WriteTransaction::open_table` は存在しないテーブルを暗黙に作成
-/// してしまう（`TableDoesNotExist` を返さない）ため、削除経路で開いて
-/// 存在確認する方式では索引未作成テナントに対する DELETE／TRUNCATE のたびに
-/// 空の `user_uniq/{table}` が永続化されてしまう。これは「索引テーブルは
-/// 初回の一意キー検査（[`ensure_tenant_index`]）まで物理的に未作成」という
-/// 契約（モジュールドキュメント「索引テーブルの物理レイアウト」参照）に
-/// 反する。`WriteTransaction::list_tables`（作成しない列挙 API）で既存
-/// テーブル名と突き合わせることで、作成せずに存在を判定する。
+/// `redb::WriteTransaction::open_table` は存在しないテーブルを暗黙に作成するため、
+/// 削除経路で開くと索引未作成テナントへの DELETE／TRUNCATE のたびに空の
+/// `user_uniq/{table}` が永続化され、「初回の一意キー検査（[`ensure_tenant_index`]）
+/// まで未作成」という契約に反する。作成しない `list_tables` の列挙で判定する。
 fn index_table_exists(
     write_txn: &redb::WriteTransaction,
     index_table_name: &str,
@@ -183,19 +101,14 @@ fn index_table_exists(
 }
 
 /// [`super::key_specs`] が返す一意キー宣言（主キー・UNIQUE 制約の宣言順）から
-/// マーカー値の一部となるシグネチャを組み立てる。列宣言の構成（キー数・
-/// NULL の扱い・構成列数・構成列の**列名**（[`crate::catalog::validate_identifier`]
-/// でテーブル内一意性が保証される識別子）・構成列の型タグ）が変わると異なる
-/// バイト列になり、[`ensure_tenant_index`] がマーカー不一致として自動的に
-/// 再構築する。
+/// マーカー値の一部となるシグネチャを組み立てる。キー数・NULL の扱い・構成列数・
+/// 構成列の**列名**・型タグのいずれかが変わると異なるバイト列になり、
+/// [`ensure_tenant_index`] がマーカー不一致として再構築する。
 ///
-/// 列名を含めるのは、型タグのみでは「同じ型の別列」への一意制約の付け替え
-/// （例: `UNIQUE (a)` → `UNIQUE (b)`、`a`・`b` が同じ列型）を区別できず、
-/// 旧列の正引きエントリを新しい制約列のものとして誤って流用してしまい、
-/// 新しい列での重複が検出できなくなる fail-open な穴があったため
-/// （codex P1 指摘・PR #1123）。列名の長さは [`crate::catalog::validate_identifier`]
-/// が課す上限（63 バイト）以下であることが保証されているため 1 バイトの
-/// 長さプレフィックスで足りる。
+/// 列名を含めるのは、型タグだけでは同じ型の別列への付け替え（`UNIQUE (a)` → `UNIQUE (b)`）を
+/// 区別できず、旧列の正引きを新しい制約列のものとして流用して重複を見逃す（fail-open）ため。
+/// 列名長は [`crate::catalog::validate_identifier`] の上限（63 バイト）以下なので
+/// 1 バイトの長さプレフィックスで足りる。
 fn schema_signature(
     schema: &TableSchema,
     plan: &UniqueKeyPlan,
@@ -364,15 +277,10 @@ fn clear_tenant_chunk(
 /// テナント `tenant_id` の索引エントリ（マーカー含む）をすべて削除する。
 /// [`crate::tenant::truncate_tables_unchecked`]（TRUNCATE）から、行ストアの
 /// `retain_in` 後・`row_table` を drop した後の同一 write トランザクション
-/// 内で呼ぶ。`PRIMARY KEY`・`UNIQUE` のいずれも宣言しないテーブル、または
-/// 索引テーブルがまだ物理的に作成されていない（[`ensure_tenant_index`] に
-/// よる初回検査を経ていない）テナントでは索引テーブルを開かず何もしない
-/// ——`redb::WriteTransaction::open_table` は存在しないテーブルを作成して
-/// しまう（`TableDoesNotExist` を返さない）ため、[`index_table_exists`]
-/// （列挙のみで作成しない API）で先に存在を確認する（PK/UNIQUE 未宣言
-/// テーブル・索引未作成テナントへの TRUNCATE で空の索引テーブルが永続化
-/// される副作用を防ぐ。codex P2 指摘・PR #1123）。他テナントの範囲には
-/// 一切触れない（範囲は `(tenant_id, ..)` に閉じる。RLS-9）。
+/// 内で呼ぶ。索引テーブルが未作成（[`ensure_tenant_index`] による初回検査前）なら
+/// 開かず何もしない。`open_table` は存在しないテーブルを作成してしまうため、
+/// [`index_table_exists`] で先に確認し、空の索引テーブルの永続化を防ぐ。
+/// 他テナントの範囲には触れない（範囲は `(tenant_id, ..)` に閉じる。RLS-9）。
 pub(super) fn clear_tenant_in_txn(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
@@ -400,11 +308,8 @@ pub(super) fn clear_tenant_in_txn(
 /// 呼んでよい契約とする——本関数は索引テーブルのみを開き、行ストアには
 /// 一切触れない（`TableAlreadyOpen` を避けるための構造的な保証）。
 ///
-/// 索引テーブルが物理的に未作成（[`index_table_exists`] で作成を伴わずに
-/// 確認する。codex P2 指摘・PR #1123——`open_table` で存在確認すると
-/// 索引未作成テナントへの DELETE のたびに空の索引テーブルが永続化されて
-/// しまう）、または `PRIMARY KEY`・`UNIQUE` のいずれも宣言しないテーブルの
-/// 場合は何もしない。
+/// 索引テーブルが未作成なら何もしない（[`index_table_exists`] は作成を伴わない。
+/// `open_table` で確認すると DELETE のたびに空の索引テーブルが永続化される）。
 pub(super) fn forget_rows_in_txn(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
@@ -461,8 +366,7 @@ pub(super) fn forget_rows_in_txn(
 /// 二重処理になる。
 ///
 /// バックフィル中に既存行どうしの一意キー重複を検出した場合は、内部矛盾
-/// として fail-closed に拒否する（旧実装の全走査判定で既に保証されて
-/// いたはずの不変条件のため、通常は到達しない）。
+/// として fail-closed に拒否する（既存行は一意性が保証済みのため通常は到達しない）。
 pub(super) fn ensure_tenant_index<R>(
     row_table: &R,
     index_table: &mut IndexTable<'_>,
@@ -489,15 +393,10 @@ where
     // 既存行（`written_ids` を除く）を再構築する。
     while clear_tenant_chunk(index_table, tenant_id)? {}
 
-    // 行ストアを走査しながら索引テーブルへ逐次書き込む（Issue #1123 レビュー
-    // 対応）。旧実装は全行の正引きキーを `entries` に、重複判定用の全キーを
-    // `seen` にそれぞれ蓄積してから一括書き込みしており、大きなテナントでは
-    // 保持量が行数・キー長に比例して増大し OOM の要因になっていた
-    // （行ストア自体の O(n) 走査は変わらないが、追加で保持する量は 1 行分
-    // （`values`・`forward_subs`）に定数化する）。重複判定は「直前に
-    // `clear_tenant_chunk` で丸ごと消した索引テーブル」への点照会で行う——
-    // 既に挿入済みの正引きキーだけがヒットしうるため、`HashMap` での全件
-    // 保持と同じ判定結果になる。
+    // 行ストアを走査しながら索引テーブルへ逐次書き込む。全行のキーを蓄積すると
+    // 保持量が行数・キー長に比例して増え OOM の要因になるため、保持するのは 1 行分
+    // （`values`・`forward_subs`）に限る。重複判定は、直前に `clear_tenant_chunk` で
+    // 空にした索引テーブルへの点照会で行う（挿入済みの正引きキーだけがヒットする）。
     let start = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(0)));
     let end = std::ops::Bound::Included(row_key(tenant_id, RowId::from_index_raw(u64::MAX)));
     {
@@ -905,7 +804,7 @@ where
     R: ReadableTable<(&'static str, u64), &'static [u8]>,
 {
     // 1. 今回書き込んだ行同士のキー値衝突を検出しつつ、各行が持つ新しい
-    //    正引きエントリ集合を組み立てる（旧実装の段 1 と同じ判定）。
+    //    正引きエントリ集合を組み立てる。
     let mut written_keys: Vec<HashMap<Vec<u8>, RowId>> =
         (0..plan.ordinal_count()).map(|_| HashMap::new()).collect();
     let mut new_entries: HashMap<RowId, Vec<(u16, Vec<u8>)>> = HashMap::new();
@@ -916,8 +815,7 @@ where
             .map_err(storage_error)?
         else {
             // 呼び出し元は必ず同一 txn 内で先に書き込み済みのはずだが、内部
-            // 不変条件の欠落があっても判定対象から除外するに留める
-            // （旧実装と同じ扱い）。
+            // 不変条件の欠落があっても判定対象から除外するに留める。
             continue;
         };
         let keys = plan.row_keys(schema, compiled, id.legacy_id(), guard.value())?;
@@ -940,12 +838,9 @@ where
         }
         new_entries.insert(id, entries);
     }
-    // 全書き込み対象行のキーが空（宣言済み一意キーが 1 個も NULL でない値を
-    // 持たない）場合でも早期 return しない——更新により一意キーが全て NULL に
-    // 変化した行は `new_entries` の該当行が空 Vec を持つが、その行が更新前に
-    // 保持していた索引エントリ（旧キー）は段 3 の逆引き差分削除でしか
-    // 後片付けされない。ここで早期 return すると段 3 に到達せず、stale な
-    // 正引き・逆引きエントリが索引に残り続ける（Codex レビュー指摘・PR #1123）。
+    // 全書き込み対象行のキーが空でも早期 return しない。更新で一意キーが全て NULL に
+    // なった行の旧エントリは段 3 の逆引き差分削除でしか後片付けされず、ここで
+    // 戻ると stale な正引き・逆引きが索引に残り続ける。
 
     // 2. 各新エントリを索引に照会し、書き込み対象でない別行が同じキーを
     //    現に保持していないか確認する（stale なエントリは読み戻しで判別）。
@@ -1179,14 +1074,10 @@ mod tests {
         ROW_TABLE_GET_COUNT.with(|c| c.get())
     }
 
-    /// [`check_and_update`] は、書き込み対象行の一意キーが（更新により）
-    /// すべて NULL になった場合でも段 3（逆引き差分削除）まで到達し、旧
-    /// 索引エントリ（正引き・逆引きの両方）を後片付けする——`written_keys`
-    /// が空だからといって早期 return してはならない（Codex レビュー
-    /// 指摘・PR #1123）。後片付けが漏れると、参照先を失った正引きエントリが
-    /// 索引に残り続け、後続の別行が読み戻し（stale 判定）でしか同じ値を
-    /// 再利用できなくなる（索引照会だけで O(1) 相当に判定できるという
-    /// 本モジュールの設計目標が損なわれる）。
+    /// [`check_and_update`] は、書き込み対象行の一意キーが（更新により）すべて NULL に
+    /// なった場合でも段 3（逆引き差分削除）まで到達し、旧索引エントリ（正引き・逆引き）を
+    /// 後片付けする（`written_keys` が空でも早期 return しない）。漏れると参照先を失った
+    /// 正引きが残り、後続の別行が読み戻し（stale 判定）でしか同じ値を再利用できなくなる。
     #[test]
     fn update_that_nulls_out_the_only_key_removes_the_stale_reverse_entry() {
         use crate::catalog::{ColumnDef, ColumnType, TableSchema, UniqueConstraint};
@@ -1250,12 +1141,10 @@ mod tests {
     }
 
     /// [`schema_signature`] は、同じ型・同じ制約数・同じ NULL ポリシーであっても
-    /// 参照する列が異なれば異なるバイト列を返さなければならない（codex P1
-    /// 指摘・PR #1123）。列名を含めない旧実装では、`UNIQUE (a)` から
-    /// `UNIQUE (b)`（`a`・`b` が同じ型）へ制約の対象列が変わっても signature が
-    /// 一致してしまい、[`ensure_tenant_index`] が「索引は構築済み」と誤判定して
-    /// 旧列（`a`）の正引きエントリを新しい制約列（`b`）のものとして流用し続け、
-    /// `b` の重複を検出できなくなる fail-open な穴があった。
+    /// 参照する列が異なれば異なるバイト列を返さなければならない。一致してしまうと、
+    /// `UNIQUE (a)` から `UNIQUE (b)`（`a`・`b` が同じ型）への付け替えを
+    /// [`ensure_tenant_index`] が「構築済み」と誤判定し、旧列の正引きを流用して
+    /// `b` の重複を見逃す（fail-open）。
     #[test]
     fn schema_signature_differs_for_same_type_different_columns() {
         use crate::catalog::{ColumnDef, ColumnType, TableSchema, UniqueConstraint};
@@ -1289,7 +1178,7 @@ mod tests {
 
     /// 上記 `schema_signature` の差分が、実際の索引維持ロジック
     /// （[`crate::constraint::enforce_unique_keys_in_txn`]）で観測可能な違いに
-    /// つながることを確認する end-to-end 回帰（codex P1 指摘・PR #1123）。
+    /// つながることを確認する end-to-end 回帰。
     ///
     /// 手順: `UNIQUE (a)` のテーブルで行 1（a='x', b='dup'）を通常の INSERT で
     /// 挿入し、列 `a` を対象にした索引を正しく構築させる。その後、**同じ物理
@@ -1409,10 +1298,8 @@ mod tests {
     /// [`ensure_tenant_index`] は、既存マーカーの `format_version` が現行の
     /// [`FORMAT_VERSION`] と異なれば、シグネチャのバイト列を精査するまでもなく
     /// 「未構築」として扱い、テナントの索引を再構築しなければならない
-    /// （codex P1 指摘・PR #1123 のレビュー対応。列名を signature へ加えた
-    /// フォーマット変更自体に対して、偶然のバイト列一致に頼らず fail-closed に
-    /// 無効化することを保証する）。再構築後は、マーカーが現行の
-    /// `FORMAT_VERSION` で書き直されていることを直接確認する。
+    /// （偶然のバイト列一致に頼らず fail-closed に無効化する）。再構築後は、
+    /// マーカーが現行の `FORMAT_VERSION` で書き直されていることを直接確認する。
     #[test]
     fn ensure_tenant_index_rebuilds_when_marker_format_version_is_outdated() {
         use crate::catalog::{ColumnDef, ColumnType, TableSchema, UniqueConstraint};
