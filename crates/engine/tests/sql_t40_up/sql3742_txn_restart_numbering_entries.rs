@@ -621,8 +621,8 @@ const DO_STMT: &str = "DO $$ BEGIN INSERT INTO probe (id, n) VALUES (1, nextval(
 
 /// DDL を積んだ Tx（RESTART だけを積んだ Tx）の `DO` は固定文言の `0A000` のまま（簡易クエリ・拡張クエリの両方）。
 /// 拒否後に Tx は失敗状態になり、採番・行は不変。RESTART より後の savepoint へ戻せば採番が続き（10）、RESTART より前へ
-/// 戻せば RESTART 前の現在値の続き（13）になる。受け皿は #3533。
-// tracked: #3533
+/// 戻せば RESTART 前の現在値の続き（13）になる。意図的な拒否（「#3854 の実装記録」節）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn do_block_after_restart_stays_rejected_and_leaves_numbering_untouched() {
     for extended in [false, true] {
