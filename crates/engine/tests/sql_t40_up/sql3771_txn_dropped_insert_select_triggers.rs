@@ -4,8 +4,8 @@
 //! 手本は `sql3770_txn_dropped_insert_triggers`。同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）を
 //! オラクルとし、簡易・拡張クエリの結果・タグ・SQLSTATE・Tx 内の観測・終端後の状態の一致を
 //! `sql3737_common::assert_oracle_ddl` で固定する。あわせて監査表の行を絶対値でも固定する。
-//! `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の事前拒否（受け皿は #3692）は残るため、拒否のまま
-//! であることも対照として固定する。
+//! `UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の事前拒否（受け皿は #3692）は残る。その拒否は
+//! 本ファイルでは固定せず、`sql3718_txn_update_from`・`sql3735_txn_delete_using`・`sql3736_txn_merge` が固定する。
 
 use crate::sql3737_common::{assert_oracle_ddl, probe_auto, Run, PROBE_SET};
 use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx_ok, SETUP};
