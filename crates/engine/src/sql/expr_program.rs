@@ -1,41 +1,22 @@
-//! 束縛済み式（[`crate::sql::udf_call::BoundExpr`]）の行ループ実行を、毎行の
-//! 再帰ツリーウォークから「束縛時に一度だけ平坦化したステップ列を、行ループでは
-//! 明示スタックで線形実行する」形へ変える（Issue #353・式評価のステップ列
-//! コンパイル化。WHERE 事前/事後フィルタ・投影の `Computed` 列・集計の
-//! `ScalarExpr` が共通で使う）。
+//! 束縛済み式（[`crate::sql::udf_call::BoundExpr`]）を、束縛時に一度だけ平坦化したステップ列にし、
+//! 行ループでは明示スタックで線形実行する（Issue #353。WHERE フィルタ・投影の `Computed` 列・
+//! 集計の `ScalarExpr` が共通で使う）。
 //!
-//! 責務境界: 本モジュールは `BoundExpr` 木から [`ExprProgram`] を導出する
-//! [`ExprProgram::compile`] と、行コンテキスト（`id`・`embedding`）に対して
-//! それを実行する [`ExprProgram::eval`] のみを提供する。値レベルの評価規則
-//! （0 除算・非有限値・`f32` キャスト後 Infinity の fail-closed 判定、
-//! `try_reserve_exact` による確保失敗時の `54000` 写像）はすべて
-//! `sql::udf_call`（[`crate::sql::udf_call::eval_binary`]・
-//! [`crate::sql::udf_call::apply_builtin`]）を共有し、本モジュールでは複製しない。
-//! `sql::udf_call::eval`（再帰版）はセマンティクスの参照実装として残し、
-//! 本モジュールの [`ExprProgram::compile`]／[`ExprProgram::eval`] が同じ結果を
-//! 返すことを差分テストで検証する。
+//! 提供は [`ExprProgram::compile`] と [`ExprProgram::eval`] のみ。値レベルの評価規則（0 除算・
+//! 非有限値の fail-closed 判定、`try_reserve_exact` 失敗時の `54000` 写像）は `sql::udf_call` を
+//! 共有する。再帰版 `sql::udf_call::eval` は参照実装で、差分テストで同じ結果を検証する。
 //!
 //! # 評価順序の保存
 //!
-//! `BoundExpr::Binary` は lhs→rhs、`Builtin`/`WasmCall` の引数は左から右へ、
-//! いずれも無条件（短絡評価なし）に評価する（`sql::udf_call::eval` 参照。
-//! `BoundExpr` に `And`/`Or` 相当の分岐評価ノードは存在しない——複合 `WHERE` は
-//! 呼び出し元ループが `Vec<BoundExpr>` を順に AND 適用する形で短絡する）。
-//! そのため [`compile_node`] の後行順（postorder）平坦化は、再帰 `eval` と
-//! 同一の評価順・エラー発生順を厳密に保つ。
+//! `Binary` は lhs→rhs、`Builtin`/`WasmCall` の引数は左から右へ、いずれも無条件（短絡なし）に
+//! 評価する。[`compile_node`] の後行順平坦化は再帰 `eval` と評価順・エラー順が一致する。
 //!
 //! # 定数畳み込み（defer-on-error）
 //!
-//! 行に依存しない部分式（数値リテラルのみからなるスカラー算術・比較）は
-//! [`try_fold_scalar`] で束縛時に 1 回だけ評価し、結果を `ConstScalar`/
-//! `ConstBool` ステップへ置換する。畳み込み中にエラーになる部分式（例:
-//! 定数 0 除算）は畳み込まず、平坦化のみ行って実行時評価に委ねる
-//! （defer-on-error）。可視行が 1 行も評価されなければエラーが発生しないという
-//! 既存契約（`sql::exec` の SCALAR 段は可視行にのみ到達する）を、畳み込みの
-//! 導入で変えないための判断。`WasmCall` はバックエンドが非決定的でありうる
-//! ことと EXT-6 の行単位 deadline/中断契約を維持するため、畳み込み対象に含めない
-//! （`try_fold_scalar` は `WasmCall`/`IdRef`/`VectorRef`/`Builtin` を素通りし
-//! `None` を返す）。
+//! 数値リテラルのみのスカラー算術・比較は [`try_fold_scalar`] が束縛時に 1 回だけ評価して
+//! `ConstScalar`/`ConstBool` へ置換する。畳み込み中にエラーになる部分式（定数 0 除算等）は
+//! 畳み込まず実行時評価に委ねる（可視行が無ければエラーが出ない既存契約を保つ）。`WasmCall` は
+//! 非決定的でありうることと EXT-6 の行単位 deadline/中断契約のため畳み込まない。
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -70,24 +51,13 @@ pub(crate) enum ExprStep {
     /// （該当なしは NULL、2 件以上は `21000`）を push する。
     CorrelatedScalar(crate::sql::correlated_scalar::CorrelatedScalarRef),
     /// テーブルの `VECTOR` 列（行の `embedding`）への参照を push する。
-    /// `embedding` が空スライス（`VECTOR` 列が NULL。`dim == 0`）の行では
-    /// [`StackValue::Null`] を push し、それ以外では [`StackValue::VectorRef`]
-    /// （マーカーのみ。借用そのものは保持しない）を push する（codex-review P1
-    /// 指摘対応・Issue #921。`sql::udf_call::eval` の `BoundExpr::VectorRef`
-    /// 分岐と同じ判定）。`StackValue::VectorRef` の場合、実際の
-    /// `Cow::Borrowed(embedding)` は `ExprProgram::eval` が当該ステップを消費
-    /// する時点で `embedding` 引数から都度組み立てる（Issue #352 と同じ契約
-    /// ——`vec_norm(embedding)` 等の読み取り専用式では確保・複製が一切発生
-    /// しない）。PR #373 codex-review 指摘対応: 当初は
-    /// `Vec<ExprValue<'a>>` をスタックに使い `embedding` と同一ライフタイム `'a`
-    /// で行ループの外から使い回そうとしたが、行フックの呼び出し境界ごとに
-    /// `'a` が変わる（`sql::exec::on_visible_row` のようにクロージャで
-    /// `for<'r> Fn(..., &'r [f32], ...)` 相当になる、または
-    /// `sql::aggregate`/`sql::group_by` のように `embedding_scratch` を毎行
-    /// `&mut` 上書きデコードする）呼び出し元では `Vec<ExprValue<'a>>` を
-    /// 行ループの外に persist できず（invariance・NLL の限界）、結局行ごとに
-    /// 新規確保していた。[`StackValue`] は借用を保持しないためこの制約を受けず、
-    /// `Vec<StackValue>` は行ループの外で 1 回だけ確保して使い回せる。
+    /// `embedding` が空スライス（`VECTOR` 列が NULL。`dim == 0`）の行では [`StackValue::Null`]、
+    /// それ以外では [`StackValue::VectorRef`]（マーカーのみ。借用は保持しない）を push する
+    /// （Issue #921。`sql::udf_call::eval` の `BoundExpr::VectorRef` 分岐と同じ判定）。
+    /// `Cow::Borrowed(embedding)` は `ExprProgram::eval` が当該ステップを消費する時点で都度
+    /// 組み立てる（Issue #352 と同じ契約。`vec_norm(embedding)` 等の読み取り専用式では確保・
+    /// 複製が起きない）。[`StackValue`] が借用を保持しないため、`Vec<StackValue>` は行フックの
+    /// 境界ごとに変わるライフタイム `'a` に紐付かず、行ループの外で 1 回だけ確保して使い回せる。
     PushVector,
     /// 束縛済み文字列リテラルを push する（Issue #919・SQL-26。定数畳み込み
     /// 対象外——[`try_fold_scalar`] はスカラー/真偽値のみを畳み込む——だが、
@@ -215,8 +185,7 @@ impl PartialEq for ExprStep {
 /// 行 embedding への借用をスタック要素の型として持たない（[`ExprStep::PushVector`]
 /// 参照）。これにより `Vec<StackValue>` は行ごとに変わる借用ライフタイムに
 /// 紐付かず、呼び出し元の行ループの外で 1 回だけ確保し使い回せる
-/// （Issue #353・PR #373 codex-review 指摘対応: 行ごとの `Vec::new()` 確保・
-/// 解放を排除する）。
+/// （Issue #353: 行ごとの `Vec::new()` 確保・解放を排除する）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StackValue {
     Scalar(f64),
@@ -929,36 +898,20 @@ impl ExprProgram {
     }
 
     /// ステップ列を明示スタック（`scratch`）で線形実行する（再帰しない）。
-    /// `scratch` は呼び出し元の行ループの外で確保し、行ごとに使い回す想定
-    /// （呼び出し前に空である必要はない。本関数の先頭で `clear` する）。
+    /// `scratch` は呼び出し元の行ループの外で 1 回だけ確保して使い回してよい（先頭で `clear` する
+    /// ため空である必要はない）。借用を持たない [`StackValue`] を積むので `embedding` の
+    /// ライフタイム `'a` に紐付かない（詳細は [`ExprStep::PushVector`]）。
     ///
-    /// エラー契約は再帰 `eval`（[`crate::sql::udf_call::eval`]）と同一:
-    /// スタック underflow・型不一致は `SqlSurfaceError::Internal`（固定文言。
-    /// 束縛段の不変条件が崩れた場合の保険であり、束縛済み式に対しては
-    /// 通常発生しない）、0 除算（`22012`）・非有限値（`22003`）・確保失敗（`54000`）は
-    /// 既存の写像を共有する（[`apply_builtin`]・
-    /// [`crate::sql::udf_call::eval_binary`] 経由）。
-    ///
-    /// `scratch` は行に依存しない借用のない値表現（[`StackValue`]）を積む
-    /// ため、`embedding` の借用ライフタイム `'a` に紐付かない。呼び出し元は
-    /// `scratch` を行ループの外で 1 回だけ確保し、行ごとに使い回してよい
-    /// （PR #373 codex-review 指摘対応。以前は `Vec<ExprValue<'a>>` をスタックに
-    /// 使っており、行フックの呼び出し境界ごとに変わる `'a` を持つ呼び出し元では
-    /// 行ループの外へ persist できず行ごとの新規確保が必要だった。詳細は
-    /// [`ExprStep::PushVector`] のドキュメント参照）。
-    /// `row_scalars` は [`udf_call::eval_with_scalars`] と同じ契約
-    /// （`schema.columns` と同じ論理列インデックスの `TEXT` 値ビュー。`None` は
-    /// 実 NULL）。`TextColumnRef` を含まない式（既存呼び出し元の大半）は
-    /// 空スライスで呼べる。
-    ///
-    /// `CASE`／`COALESCE`（対象ビヘイビア: SQL-26。Issue #921）の分岐命令
-    /// （[`ExprStep::Jump`]・[`ExprStep::JumpIfNotTrue`]・[`ExprStep::
-    /// JumpIfNotNull`]）を実行するため、`for step in &self.steps` の逐次実行
-    /// ではなくプログラムカウンタ（`pc`）によるループへ変える。ジャンプ先は
-    /// 常に前方（`target > pc`）のみを許可し（`compile_case`/`compile_coalesce`
-    /// が生成する目標値は構造的に前方になる）、`pc` は単調に増加するため
-    /// ループは必ず停止する（コンパイル済みステップ列にループを構成できない。
-    /// security.md「不安全な設計」対応）。
+    /// - エラー: 再帰 `eval`（[`crate::sql::udf_call::eval`]）と同一。スタック underflow・型不一致は
+    ///   `SqlSurfaceError::Internal`（束縛段の不変条件が崩れた場合の保険）、0 除算（`22012`）・
+    ///   非有限値（`22003`）・確保失敗（`54000`）は既存の写像を共有する
+    ///   （[`apply_builtin`]・[`crate::sql::udf_call::eval_binary`]）。
+    /// - `row_scalars`: [`udf_call::eval_with_scalars`] と同じ契約（`schema.columns` と同じ論理列
+    ///   インデックスの `TEXT` 値ビュー。`None` は実 NULL）。`TextColumnRef` を含まない式は空スライスでよい。
+    /// - 分岐: `CASE`／`COALESCE`（SQL-26・Issue #921）の [`ExprStep::Jump`]・
+    ///   [`ExprStep::JumpIfNotTrue`]・[`ExprStep::JumpIfNotNull`] のためプログラムカウンタ（`pc`）で
+    ///   進める。ジャンプ先は前方（`target > pc`）のみ許可し `pc` は単調増加するため必ず停止する
+    ///   （security.md「不安全な設計」対応）。
     pub(crate) fn eval<'a>(
         &self,
         id: u64,
@@ -999,20 +952,13 @@ impl ExprProgram {
                     pc += 1;
                 }
                 ExprStep::PushVector => {
-                    // マーカーのみを push する（Issue #352 の「借用のみで確保・
-                    // 複製なし」契約は、このマーカーを `stack_to_expr_value` で
-                    // 消費する際に `Cow::Borrowed(embedding)` として復元する
-                    // ことで維持する）。`embedding` が空スライスの行は `VECTOR`
-                    // 列が NULL（`dim == 0`。呼び出し元は非 NULL なら実データ・
-                    // NULL なら空スライスで揃えて渡す契約）であるため、この時点で
-                    // `StackValue::Null` を push し NULL として評価する
-                    // （`sql::udf_call::eval` の `BoundExpr::VectorRef` 分岐と同じ
-                    // 判定。codex-review P1 指摘対応: `Case`／`Coalesce` は
-                    // ジャンプ命令で選ばれない分岐のステップを実行しないため、
-                    // 実際に選択された枝が `PushVector` を含む場合にのみ NULL が
-                    // 伝播する。呼び出し元の事前 `references_embedding && dim ==
-                    // 0` ゲートは静的な式木走査で選択されない分岐まで拾って
-                    // しまうため撤去し、この評価時点の判定へ一本化した）。
+                    // マーカーのみを push する。借用のみで確保・複製なしという Issue #352 の契約は、
+                    // `stack_to_expr_value` が消費時に `Cow::Borrowed(embedding)` として復元して維持する。
+                    // `embedding` が空スライスの行は `VECTOR` 列が NULL（`dim == 0`。呼び出し元は
+                    // 非 NULL なら実データ・NULL なら空スライスで渡す契約）なので、`StackValue::Null`
+                    // を push する（`sql::udf_call::eval` の `BoundExpr::VectorRef` 分岐と同じ判定）。
+                    // `Case`／`Coalesce` は選ばれない分岐のステップを実行しないため、実際に選択された
+                    // 枝が `PushVector` を含む場合にのみ NULL が伝播する。
                     scratch.push(if embedding.is_empty() {
                         StackValue::Null
                     } else {
@@ -1036,27 +982,16 @@ impl ExprProgram {
                     }
                 }
                 ExprStep::JumpIfNotNull { target } => {
-                    // peek のみ（pop しない）。非 NULL なら値をスタックに残した
-                    // まま飛ぶ（`compile_coalesce` 参照）。
+                    // peek のみ（pop しない）。非 NULL なら値をスタックに残したまま飛ぶ
+                    // （`compile_coalesce` 参照）。
                     //
-                    // codex-review（Cursor Bugbot）High 指摘対応: `TextColumnRef`
-                    // は行の実値を持たない遅延マーカー（実際の NULL 性は
-                    // `row_scalars` を引かないと分からない）。旧実装は
-                    // `StackValue::Null` かどうかだけを見ていたため、NULL な
-                    // `TEXT` 列の `TextColumnRef` マーカーを「非 NULL」と
-                    // 誤判定し、`COALESCE(text_col, 'default')` が後続の
-                    // フォールバック引数へ進まずマーカーのまま `Jump` してしまい
-                    // （最終的に `stack_to_expr_value` で NULL に解決されるため
-                    // `'default'` ではなく NULL を返す）、NULL 伝播契約
-                    // （Issue #919・SQL-26 AC2）に違反していた。マーカーを
-                    // pop せず `row_scalars` で覗き見て実際の NULL 性を判定する
-                    // （`stack_to_expr_value` と同じマスク外参照の fail-closed
-                    // 判定〔`Internal`〕を共有し、値そのものは複製しない）。
-                    // 対象ビヘイビア: SQL-26（Issue #920）。`DateColumnRef`／
-                    // `TimestampColumnRef` も `TextColumnRef` と同じ遅延マーカー
-                    // であり、同じ理由で `row_scalars` を覗いて実際の NULL 性を
-                    // 判定する必要がある（取りこぼすと `COALESCE(date_col, DATE
-                    // '…')` が NULL 伝播契約に違反する）。
+                    // `TextColumnRef`／`DateColumnRef`／`TimestampColumnRef` 等は行の実値を持たない
+                    // 遅延マーカーで、NULL 性は `row_scalars` を引かないと分からない。
+                    // `StackValue::Null` だけを見ると NULL 列のマーカーを「非 NULL」と誤判定し、
+                    // `COALESCE(text_col, 'default')` が NULL 伝播契約（Issue #919・SQL-26 AC2）に
+                    // 違反する。そのためマーカーを pop せず `row_scalars` で覗いて判定する
+                    // （`stack_to_expr_value` と同じマスク外参照の fail-closed 判定〔`Internal`〕を
+                    // 共有し、値そのものは複製しない）。
                     let is_null = match scratch.last() {
                         Some(StackValue::Null) => true,
                         Some(StackValue::TextColumnRef(index))
@@ -1168,23 +1103,17 @@ impl ExprProgram {
                         return Err(stack_underflow());
                     }
                     if arity > MAX_BUILTIN_ARITY {
-                        // 束縛時（`udf_call::builtin_signature`）が保証する
-                        // 不変条件が崩れた場合の保険（実行時には到達しない）。
-                        // 固定長バッファの上限を超える場合は fail-closed に拒否
-                        // する（PR #373 codex-review 指摘対応・追加 `Vec`
-                        // 確保なしで引数を受け渡すための固定配列。
-                        // `builtin_arities_fit_max_arity` 参照）。
+                        // 束縛時（`udf_call::builtin_signature`）が保証する不変条件が崩れた場合の
+                        // 保険（実行時には到達しない）。固定長バッファ（追加 `Vec` 確保なしで引数を
+                        // 受け渡す。`builtin_arities_fit_max_arity` 参照）の上限超過は fail-closed に拒否する。
                         return Err(SqlSurfaceError::Internal {
                             detail: "builtin arity exceeds compiled argument buffer".to_string(),
                         });
                     }
                     let split_at = scratch.len() - arity;
-                    // `Vec::drain` はタプル末尾（`split_at..`）を in-place で
-                    // 取り除くだけで新規バッファを確保しない（`Vec::split_off`
-                    // と異なり、取り除いた要素用の別 `Vec` を作らない。PR #373
-                    // codex-review 指摘対応）。取り出した [`StackValue`] は
-                    // 行ループの外に持ち出さない固定長配列（スタック確保）へ
-                    // 積み替えてから `apply_builtin` へ渡す。
+                    // `Vec::drain` は末尾（`split_at..`）を in-place で取り除くだけで新規バッファを
+                    // 確保しない（`split_off` と異なる）。取り出した [`StackValue`] は固定長配列
+                    // （スタック確保）へ積み替えてから `apply_builtin` へ渡す。
                     let mut arg_buf: [Option<ExprValue<'a>>; MAX_BUILTIN_ARITY] =
                         [None, None, None];
                     for (slot, value) in arg_buf.iter_mut().zip(scratch.drain(split_at..)) {
@@ -1408,10 +1337,8 @@ mod tests {
         assert_matches_recursive_eval(&expr, 1, &[1.0, 2.0, 3.0]);
     }
 
-    /// PR #373 codex-review 指摘対応: `ExprStep::PushVector` が行の embedding を
-    /// 確保・複製せず借用のまま返すことを検証する（Issue #352 の
-    /// `sql::udf_call::eval` の `Cow::Borrowed` 契約と同じ挙動を、ステップ列
-    /// コンパイル経由の評価でも維持することの回帰防止）。ポインタ一致
+    /// `ExprStep::PushVector` が行の embedding を確保・複製せず借用のまま返すことを検証する
+    /// （Issue #352 の `Cow::Borrowed` 契約をステップ列経由でも維持）。ポインタ一致
     /// （`as_ptr`）まで確認し、`Cow::Owned` へコピーされていないことを保証する。
     #[test]
     fn vector_ref_borrows_embedding_without_copy() {
@@ -1617,15 +1544,11 @@ mod tests {
         ));
     }
 
-    /// PR #373 codex-review 指摘 1 対応の回帰テスト: `scratch`（[`StackValue`]
-    /// スタック）が行ループの外で 1 回だけ確保され、`eval` 呼び出しのたびに
-    /// `Vec::new()` で再確保されないことを検証する。`eval` は先頭で `clear()`
-    /// するのみで容量は保つ契約（本モジュールドキュメント参照）のため、
-    /// 事前に `with_capacity` で確保した容量が複数回の呼び出しを経ても
-    /// 縮小しない（`Vec::new()` に置き換わっていれば容量は 0 へ戻る）ことを
-    /// 確認する。`Builtin`（`vec_norm`）ステップを含む式で検証し、
-    /// `ExprStep::Builtin` の実行（固定長引数バッファ経由。指摘 2 対応）が
-    /// スタック自体の再確保を引き起こさないことも合わせて確かめる。
+    /// `scratch`（[`StackValue`] スタック）が行ループの外で 1 回だけ確保され、`eval` のたびに
+    /// `Vec::new()` で再確保されないことを検証する。`eval` は先頭で `clear()` するのみで
+    /// 容量は保つ契約のため、事前確保した容量が複数回の呼び出し後も縮小しない
+    /// （`Vec::new()` に置き換わっていれば 0 へ戻る）ことを確かめる。`Builtin`（`vec_norm`）を含む
+    /// 式で、固定長引数バッファ経由の実行がスタックの再確保を起こさないことも合わせて見る。
     #[test]
     fn scratch_buffer_retains_capacity_across_repeated_eval_calls() {
         let expr = bin(

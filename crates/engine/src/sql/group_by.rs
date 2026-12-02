@@ -1,45 +1,23 @@
-//! `GROUP BY <列>[, <列>...]` 集計（複数行結果、TASK-167・SQL-14。Issue #1185・SQL-25 (d)
-//! で `TEXT` 限定を外し、並べ替え可能な型の列と疑似列 `id` をキーに許可）の実行本体。
+//! `GROUP BY <列>[, <列>...]` 集計（TASK-167・SQL-14）の実行本体。キーは並べ替え可能な型の列と疑似列
+//! `id`。[`crate::sql::aggregate::execute_aggregate`] が `BoundAggregate::group_by` を検出した場合のみ呼ぶ。
 //!
-//! 責務境界: [`crate::sql::aggregate::execute_aggregate`] が `BoundAggregate::group_by`
-//! を検出した場合にのみ呼ばれる（`GROUP BY` なしの単一行集計は `aggregate.rs` が
-//! 引き続き担う）。行の走査・RLS 適用順序（ヘッダのみで可視性判定 → 可視行のみ
-//! ヘッダのオフセットを引き継いで本体デコード → `WHERE` → 可視性の再検査 → 集計）は
-//! `aggregate.rs` の単一行経路と同一の規約を踏襲する（`.claude/rules/security.md`
-//! 「テナント境界（P0）」。スクラッチ再利用による二重デコード排除は Issue #349・
-//! Issue #314 の横展開）。
-//! **不可視行のグループキーは結果に一切現れない**（他テナントにしか存在しない
-//! グループ値からの存在推測を防ぐ。RLS-7・RLS-8 の `GROUP BY` 版）。
+//! 行の走査・RLS 適用順序（ヘッダのみで可視性判定 → 可視行のみ本体デコード → `WHERE` → 可視性の
+//! 再検査 → 集計）は `aggregate.rs` の単一行経路と同一（security.md「テナント境界（P0）」）。
+//! **不可視行のグループキーは結果に一切現れない**（他テナントにしか存在しない値からの存在推測を防ぐ。
+//! RLS-7・RLS-8 の `GROUP BY` 版）。
 //!
-//! グループ数・グループキー文字列の累計バイト数・`MIN`/`MAX(<TEXT 列>)` 集計状態
-//! （`Accumulator::TextMin`/`TextMax`）の累計バイト数は、それぞれ [`MAX_GROUPS`]・
-//! [`MAX_GROUP_KEY_TOTAL_BYTES`]・[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`] で頭打ちに
-//! し、超過は [`SqlSurfaceError::payload_too_large`]（`54000`）で fail-closed に
-//! 拒否する（`.claude/rules/security.md`「不安全な設計｜無制限リソース確保（DoS）」
-//! 対応。`TEXT` 値は 1 件あたり最大 4 MiB 許容されるため、件数上限だけでは有界に
-//! ならない。単一行集計〔`aggregate.rs`〕は `TextMin`/`TextMax` インスタンスが
-//! 項目数分（高々 SELECT リスト長）で頭打ちだが、`GROUP BY` はグループ数倍に
-//! なるため別途累計管理が必要。PR #230 codex-review 指摘対応）。
+//! グループ数・グループキー文字列の累計バイト数・`MIN`/`MAX(<TEXT 列>)` 集計状態の累計バイト数は
+//! [`MAX_GROUPS`]・[`MAX_GROUP_KEY_TOTAL_BYTES`]・[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`] で頭打ちにし、
+//! 超過は [`SqlSurfaceError::payload_too_large`]（`54000`）で fail-closed に拒否する（security.md
+//! 「無制限リソース確保（DoS）」。`TEXT` は 1 件最大 4 MiB で、`GROUP BY` はグループ数倍になる）。
 //!
-//! 行走査ループの集計表は非 NULL グループ（`string_groups: BTreeMap<String, _>`）と
-//! NULL グループ（`null_group: Option<_>`）に分割する（Issue #351）。`String:
-//! Borrow<str>` により標準 API のまま借用キー（`&str`）でのルックアップができる
-//! ため、既存グループへ累積するだけの行では追加のヒープ確保が発生せず、マップ
-//! 探索も `get_mut` 1 回で済む（従来は `contains_key` → `get_mut` の 2 回探索＋
-//! 新規グループ挿入時の二重確保だった）。新規グループが発生した行のみ
-//! [`check_new_group_budget`] の予算検査を経てからキーを 1 回所有化する
-//! （[`new_accumulators`]・[`accumulate_row`] 参照）。FINISH 段では
-//! `string_groups` の昇順走査のあとに `null_group` を末尾へ連結することで、
-//! 分割前の `GroupKey::Ord`（非 NULL 昇順 → NULL 末尾）と同一の走査順を保つ。
+//! 集計表は非 NULL グループ（`string_groups`）と NULL グループ（`null_group`）に分け（Issue #351）、
+//! 借用キー（`&str`）で引くため既存グループへの累積は追加確保なし。新規グループのみ
+//! [`check_new_group_budget`] の予算検査後にキーを所有化する。FINISH 段は非 NULL 昇順 → NULL 末尾。
 //!
-//! Issue #1817（SQL-58）: `GROUP BY` キー式（[`BoundGroupBy::key_exprs`]）を含む文は、単一 TEXT
-//! キー専用の索引経路を使わず全走査の `multi_groups` で集計する。キー式は可視性判定・`WHERE`・
-//! 可視性の再検査を通った行に限って評価する（不可視行の値で評価エラーが起きると他テナントの行の
-//! 存在が漏れるため。評価エラーは文全体の失敗で、部分結果は返さない）。
-//!
-//! Issue #1818（SQL-58）: 式キーの値の出力（SELECT の `GroupKey` 投影・HAVING／ORDER BY／投影式の
-//! 行ビュー）は、束縛時に確定した型情報（`BoundGroupKeyExpr`）から投影式と同じ結果型の写像で `Cell`
-//! へ復元する（[`group_key_expr_cell`]）。構造一致の判定自体は束縛段（`sql::parser`）の責務。
+//! キー式（[`BoundGroupBy::key_exprs`]、Issue #1817・#1818）を含む文は全走査の `multi_groups` で集計し、
+//! 可視性判定・`WHERE`・再検査を通った行に限って評価する（不可視行の評価エラーが他テナントの行の存在を
+//! 漏らすため）。値は束縛時の型情報から [`group_key_expr_cell`] で `Cell` へ復元する。
 
 use crate::catalog::{self, TableSchema};
 use crate::declarative_filter;
@@ -85,8 +63,7 @@ const MAX_GROUP_KEY_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// （[`MAX_GROUP_KEY_TOTAL_BYTES`] と同じ予算規模を採用）。
 const MAX_TEXT_ACCUMULATOR_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
-/// PR #603 codex-review P1 指摘対応: [`accumulate_row`] が TEXT 集計容量超過を
-/// 報告する際の固定 detail 文言。索引経路（[`observe_group_enumeration`]・
+/// [`accumulate_row`] が TEXT 集計容量超過を報告する際の固定 detail 文言。索引経路（[`observe_group_enumeration`]・
 /// [`observe_candidate_slots_grouped`]）がこの文言かどうかで
 /// 「全走査へフォールバックすべき容量超過」（索引の走査順に依存する一時的な
 /// 超過）と、それ以外の `SqlSurfaceError`（走査順に依存しない即時失敗）とを
@@ -97,30 +74,27 @@ const TEXT_BUDGET_EXCEEDED_DETAIL: &str =
 /// 明示的に扱うための防御）側の detail 文言。
 const TEXT_BUDGET_ACCOUNTING_OVERFLOW_DETAIL: &str =
     "GROUP BY TEXT aggregate size accounting overflowed";
-/// PR #1049 レビュー指摘 P0／codex P1 対応: [`ResultBudget`]（[`accumulate_row`]・
-/// [`check_new_group_budget`] から呼ばれる）が、グループ数に比例する固定分・
-/// グループキー累計バイト数（[`MAX_GROUP_KEY_TOTAL_BYTES`]）・TEXT 集計状態累計
-/// バイト数（[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]）の合算を、呼び出し元が指定する結果
-/// バイト予算（`execute_grouped_aggregate` の `max_result_bytes`。通常は大きな
-/// 既定値、`sql::cursor::CursorStatement::Declare` の内側実行だけが
-/// `sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`＝16 MiB）で頭打ちにする際の
-/// detail 文言。両者はそれぞれ独立に最大 16 MiB まで許容されるため、合計は
-/// 最大 32 MiB に達しうる——`CursorRegistry::declare` が想定する 16 MiB の
-/// カーソル容量制限にはならない。[`TEXT_BUDGET_EXCEEDED_DETAIL`] と同じく
-/// `MIN`/`MAX(TEXT)` の縮小方向更新を含むため走査順に依存する一時的な超過が
-/// ありうる（[`is_text_accumulator_budget_error`] のドキュメント参照）。
+/// [`ResultBudget`]（[`accumulate_row`]・[`check_new_group_budget`] から呼ばれる）が、グループ数に
+/// 比例する固定分・グループキー累計バイト数（[`MAX_GROUP_KEY_TOTAL_BYTES`]）・TEXT 集計状態累計バイト数
+/// （[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]）の合算を、呼び出し元が指定する結果バイト予算
+/// （`execute_grouped_aggregate` の `max_result_bytes`。通常は大きな既定値、
+/// `sql::cursor::CursorStatement::Declare` の内側実行だけが
+/// `sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`＝16 MiB）で頭打ちにする際の detail 文言。
+/// 前二者は各 16 MiB まで許容され合計は最大 32 MiB に達しうるため、`CursorRegistry::declare` が想定する
+/// 16 MiB のカーソル容量制限にはならない。[`TEXT_BUDGET_EXCEEDED_DETAIL`] と同じく `MIN`/`MAX(TEXT)` の
+/// 縮小方向更新を含むため走査順に依存する一時的な超過がありうる
+/// （[`is_text_accumulator_budget_error`] のドキュメント参照）。
 const RESULT_BUDGET_EXCEEDED_DETAIL: &str = "GROUP BY result exceeds capacity";
 /// [`ResultBudget`] の超過を新規グループ追加時（[`check_new_group_budget`]）に
 /// 検出した場合の detail 文言。[`RESULT_BUDGET_EXCEEDED_DETAIL`] と異なり
 /// [`is_text_accumulator_budget_error`] の対象に**含めない**（索引経路から全走査への
 /// フォールバックを起こさず、どの経路でも同一の即時失敗 `54000` とする）。
 ///
-/// 根拠（PR #1049 レビュー指摘 Cursor Bugbot Medium 対応）: グループ追加時の見積りの
-/// うちグループ数・キー累計は単調増加で処理順序に依存しない。`TEXT` 集計状態累計は
-/// 処理順序に依存しうるが、`TEXT` の `MIN`/`MAX` を含むクエリは列挙形を使わず
-/// （`execute_grouped_aggregate` の `text_min_max_blocks_enumeration`）、候補走査形は
-/// 全走査と同一の物理行順で処理するため、いずれの索引経路で超過しても全走査で同じ
-/// 時点に超過する——フォールバックしても結果は変わらず全表走査の無駄になるだけ。
+/// 根拠: グループ追加時の見積りのうちグループ数・キー累計は単調増加で処理順序に依存しない。
+/// `TEXT` 集計状態累計は処理順序に依存しうるが、`TEXT` の `MIN`/`MAX` を含むクエリは列挙形を使わず
+/// （`execute_grouped_aggregate` の `text_min_max_blocks_enumeration`）、候補走査形は全走査と同一の
+/// 物理行順で処理するため、いずれの索引経路で超過しても全走査で同じ時点に超過する。フォールバックしても
+/// 結果は変わらず全表走査の無駄になるだけ。
 const RESULT_BUDGET_GROUPS_EXCEEDED_DETAIL: &str =
     "GROUP BY groups exceed the allowed result capacity";
 
@@ -136,15 +110,12 @@ const RESULT_CELL_FIXED_BYTES: usize = 8;
 /// 生成中の `GROUP BY` 結果全体に対する結果バイト予算（`execute_grouped_aggregate`
 /// の `max_result_bytes`）の判定器。
 ///
-/// PR #1049 レビュー指摘（codex P1）対応: 見積りは「グループ数 × 1 グループあたりの
-/// 固定分（行オーバーヘッド＋グループキーセル・全集計セルの固定分）」＋グループキー
-/// 累計バイト数＋`TEXT` 集計状態累計バイト数。非 `TEXT` の集計値（最大
-/// [`MAX_GROUPS`] グループ × 集計項目数）もグループ数に比例する固定分として含める。
-/// 判定は新規グループ追加時（[`check_new_group_budget`]）と `TEXT` 集計状態の増加時
-/// （[`accumulate_row`]）の双方で行い、どちらの順で増えても生成途中で打ち切る
-/// （既存グループへの非 `TEXT` 集計値の更新は固定サイズのため見積りを変えない）。
-/// 通常の（カーソル非経由の）呼び出しは十分大きい予算
-/// （`sql::aggregate::MAX_AGGREGATE_RESULT_BYTES`）を渡すため既存挙動は変わらない。
+/// 見積りは「グループ数 × 1 グループあたりの固定分（行オーバーヘッド＋グループキーセル・全集計セルの
+/// 固定分）」＋グループキー累計バイト数＋`TEXT` 集計状態累計バイト数。非 `TEXT` の集計値もグループ数に
+/// 比例する固定分として含める。判定は新規グループ追加時（[`check_new_group_budget`]）と `TEXT` 集計状態の
+/// 増加時（[`accumulate_row`]）の双方で行い、どちらの順で増えても生成途中で打ち切る（既存グループへの
+/// 非 `TEXT` 集計値の更新は固定サイズのため見積りを変えない）。通常の（カーソル非経由の）呼び出しは
+/// 十分大きい予算（`sql::aggregate::MAX_AGGREGATE_RESULT_BYTES`）を渡す。
 #[derive(Debug, Clone, Copy)]
 struct ResultBudget {
     max_result_bytes: usize,
@@ -217,7 +188,7 @@ impl ResultBudget {
     }
 }
 
-/// PR #603 codex-review P1 指摘対応: `err` が [`accumulate_row`] の TEXT 集計
+/// `err` が [`accumulate_row`] の TEXT 集計
 /// 容量超過（[`TEXT_BUDGET_EXCEEDED_DETAIL`]／[`TEXT_BUDGET_ACCOUNTING_OVERFLOW_DETAIL`]）
 /// かどうかを判定する。
 ///
@@ -247,7 +218,7 @@ fn is_text_accumulator_budget_error(err: &SqlSurfaceError) -> bool {
     )
 }
 
-/// PR #603 codex-review P1 指摘対応: [`observe_candidate_slots_grouped`] 内部
+/// [`observe_candidate_slots_grouped`] 内部
 /// （候補走査形。索引の候補順に依存する処理順序を持つ）専用のエラー型。
 /// [`is_text_accumulator_budget_error`] による TEXT 集計容量超過とそれ以外の
 /// `SqlSurfaceError` を、`?` 演算子で自然に伝播させつつ区別する
@@ -280,10 +251,8 @@ impl From<SqlSurfaceError> for GroupAccumulateError {
 /// `TEXT` はバイト順・浮動小数点の NaN／±0 は等価扱い）、`Some` は常に `None` より
 /// 小さい（NULL は末尾。`ORDER BY` 未指定時の既定の昇順ソート・表示順を決定的に
 /// する）。派生 `Ord`（`Option` は `None` が先頭）とは逆順になるため手動実装する
-/// （PR #230 codex-review/Bugbot 指摘: 派生 `Ord` のままだと既定順序・`ORDER BY`
-/// 未指定時に `NULL` グループが先頭に来て `LIMIT` が意図した先頭の非 `NULL`
-/// グループを取りこぼす）。単一 `TEXT` 成分では旧 `GroupKey(Option<String>)` と
-/// 完全に同じ順序になる。
+/// （派生のままだと `ORDER BY` 未指定時に `NULL` グループが先頭に来て `LIMIT` が先頭の非 `NULL`
+/// グループを取りこぼす）。単一 `TEXT` 成分は `Option<String>` の順序と一致する。
 #[derive(Debug, Clone)]
 struct GroupKey(Vec<Option<OrderValue>>);
 
@@ -293,10 +262,9 @@ struct GroupKey(Vec<Option<OrderValue>>);
 /// 構造的に一致する（`Borrow` の契約である「借用後も `Ord` が変わらない」を
 /// 保証する）。
 ///
-/// PR #1099 レビュー指摘（Cursor Bugbot・codex-review、複数列 `GROUP BY` 経路）
-/// 対応: 単一列経路（`string_groups: BTreeMap<String, _>`。`String: Borrow<str>`）
-/// と同様に、複数列経路でも `multi_groups: BTreeMap<GroupKey, _>` を借用キーで
-/// 先に検索できるようにする（[`Borrow<dyn GroupKeyView>`] impl 参照）。これにより
+/// 単一列経路（`string_groups: BTreeMap<String, _>`。`String: Borrow<str>`）と同様に、
+/// 複数列経路でも `multi_groups: BTreeMap<GroupKey, _>` を借用キーで先に検索できるようにする
+/// （[`Borrow<dyn GroupKeyView>`] impl 参照）。これにより
 /// 既存グループへの累積行では成分の所有化（[`scalar_key_ref_to_owned`]）が発生せず、
 /// 新規グループが確定した行のみ [`check_new_group_budget`] の予算検査を経てから
 /// キーを 1 回所有化する。
@@ -465,7 +433,7 @@ fn check_configured_column_count(
 /// 確認済みの場合にのみ呼ぶ（既存キーの更新では追加コストが発生しないため呼ばない）。
 /// 成功時は `total_key_bytes` へ今回のキー分のバイト数を加算する。加えて、追加後の
 /// グループ数・キー累計と現時点の `TEXT` 集計状態累計で生成中の結果全体を
-/// [`ResultBudget`] と照合する（PR #1049 レビュー指摘 codex P1 対応）。
+/// [`ResultBudget`] と照合する。
 ///
 /// `key_len` はグループキーのバイト数（NULL グループは 0）。Issue #351 で行走査
 /// ループが借用キー（`&str`）主体に変わったため、所有 `String`/`Option<String>`
@@ -543,11 +511,10 @@ fn accumulate_row(
     vector: &RowVector<'_>,
     scanned: &[Option<row_codec::ScalarRef<'_>>],
     total_text_accumulator_bytes: &mut usize,
-    // PR #1049 レビュー指摘 P0／codex P1 対応: 呼び出し時点のグループ数（この行が
-    // 属するグループを含む。新規グループはまだ表へ挿入していなくても数に含める）と
-    // グループキー累計バイト数（いずれも読み取り専用。本関数はグループ・キーを
-    // 追加しない）。`TEXT` 集計状態の増加時に生成中の結果全体を [`ResultBudget`]
-    // と照合するために使う。
+    // 呼び出し時点のグループ数（この行が属するグループを含む。新規グループはまだ表へ挿入して
+    // いなくても数に含める）とグループキー累計バイト数（いずれも読み取り専用。本関数は
+    // グループ・キーを追加しない）。`TEXT` 集計状態の増加時に生成中の結果全体を [`ResultBudget`] と
+    // 照合するために使う。
     group_count: usize,
     total_key_bytes: usize,
     budget: &ResultBudget,
@@ -616,15 +583,12 @@ fn accumulate_row(
                     TEXT_BUDGET_EXCEEDED_DETAIL,
                 ));
             }
-            // PR #1049 レビュー指摘 P0／codex P1 対応: グループキー累計・TEXT
-            // 集計状態累計はそれぞれ独立に [`MAX_GROUP_KEY_TOTAL_BYTES`]・
-            // [`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]（各 16 MiB）で頭打ちに
-            // なるのみで、合計（＋グループ数に比例する非 TEXT 集計値の固定分）は
-            // それを超えうる。生成中の結果全体を呼び出し元が指定する予算
-            // （[`ResultBudget`]）で追加検査し、`sql::cursor::CursorStatement::
-            // Declare` の内側実行では `CursorRegistry::declare` の 16 MiB 判定へ
-            // 到達する前に生成中の段階で打ち切る（新規グループ追加時の判定は
-            // [`check_new_group_budget`] が担う）。
+            // グループキー累計・TEXT 集計状態累計はそれぞれ独立に [`MAX_GROUP_KEY_TOTAL_BYTES`]・
+            // [`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]（各 16 MiB）で頭打ちになるのみで、合計（＋グループ数に
+            // 比例する非 TEXT 集計値の固定分）はそれを超えうる。生成中の結果全体を呼び出し元が指定する
+            // 予算（[`ResultBudget`]）で追加検査し、`sql::cursor::CursorStatement::Declare` の内側実行では
+            // `CursorRegistry::declare` の 16 MiB 判定に到達する前に生成中の段階で打ち切る
+            // （新規グループ追加時の判定は [`check_new_group_budget`] が担う）。
             budget.check(
                 group_count,
                 total_key_bytes,
@@ -661,8 +625,7 @@ fn accumulate_row(
 /// 容量契約は変えない。ただし `MAX_TEXT_ACCUMULATOR_TOTAL_BYTES` の超過
 /// （[`is_text_accumulator_budget_error`]）に限っては、キー順の列挙が全走査の
 /// 物理行順と異なる一時的な超過を誤検出しうるため `Err` を伝播せず、
-/// 索引経路の途中結果を破棄して `Ok(false)`（全走査へフォールバック）を返す
-/// （PR #603 codex-review P1 指摘対応）。
+/// 索引経路の途中結果を破棄して `Ok(false)`（全走査へフォールバック）を返す。
 #[allow(clippy::too_many_arguments)]
 fn observe_group_enumeration(
     snapshot: &crate::sql::arena_cache::SqlArenaSnapshot,
@@ -741,13 +704,10 @@ fn observe_group_enumeration(
         ) {
             Ok(()) => {}
             Err(err) if is_text_accumulator_budget_error(&err) => {
-                // PR #603 codex-review P1 指摘対応: キー順の列挙による一時的な
-                // TEXT 容量超過の誤検出。ここまでに構築した索引経路の途中結果
-                // （このグループを含め）を破棄し、呼び出し元に全走査への
-                // フォールバックを促す。SQL-25 (c)・TASK-209:
-                // `distinct_budget`（クエリ全体で共有）もここまでの部分計上を
-                // 巻き戻す（全走査の再実行は 0 から数え直すため、二重計上を
-                // 避ける）。
+                // キー順の列挙による一時的な TEXT 容量超過の誤検出。ここまでに構築した索引経路の
+                // 途中結果（このグループを含め）を破棄し、呼び出し元に全走査へのフォールバックを促す。
+                // SQL-25 (c)・TASK-209: `distinct_budget`（クエリ全体で共有）もここまでの部分計上を
+                // 巻き戻す（全走査の再実行は 0 から数え直すため、二重計上を避ける）。
                 string_groups.clear();
                 *null_group = None;
                 *total_key_bytes = 0;
@@ -903,10 +863,8 @@ fn observe_group_slots(
 /// [`is_text_accumulator_budget_error`] が指す走査順依存の一時的な TEXT 集計
 /// 容量超過を検出したことを示し、`string_groups`／`null_group`／
 /// `total_key_bytes`／`total_text_accumulator_bytes` はすべて呼び出し前の
-/// 空状態へ戻したうえで返す——呼び出し元は全走査へフォールバックする
-/// （PR #603 codex-review P1 指摘対応。走査順に依存しないそれ以外の予算超過
-/// （`MAX_GROUPS`／`MAX_GROUP_KEY_TOTAL_BYTES`）は従来どおり `Err`（`54000`）
-/// として伝播する）。
+/// 空状態へ戻したうえで返す——呼び出し元は全走査へフォールバックする。走査順に依存しないそれ以外の
+/// 予算超過（`MAX_GROUPS`／`MAX_GROUP_KEY_TOTAL_BYTES`）は `Err`（`54000`）として伝播する。
 #[allow(clippy::too_many_arguments)]
 fn observe_candidate_slots_grouped(
     snapshot: &crate::sql::arena_cache::SqlArenaSnapshot,
@@ -1143,9 +1101,8 @@ fn observe_candidate_slots_grouped_inner(
 
 /// `Cell::Integer`（`u64`。`COUNT`/`SUM` 等の集計結果で `2^53` を超えうる）と
 /// HAVING リテラル（`f64`。構文段 `parse_number_literal` が非有限値を拒否済み）
-/// を精度損失なく比較し、両者の大小関係を返す（PR #230 codex-review 指摘対応:
-/// 以前は `Cell::Integer` を無条件に `f64` へキャストしていたため、`2^53` 超の
-/// 集計値が丸められ `HAVING` の等号・不等号比較が誤判定し得た）。
+/// を精度損失なく比較し、両者の大小関係を返す（`Cell::Integer` を `f64` へキャストすると `2^53` 超の
+/// 集計値が丸められ `HAVING` の等号・不等号比較が誤判定し得るため）。
 fn cmp_integer_to_literal(n: u64, literal: f64) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     if literal.is_nan() {
@@ -1345,11 +1302,9 @@ fn cmp_decimal_to_literal(d: &crate::numeric::Decimal, literal: f64) -> std::cmp
 
 /// `ORDER BY` 対象 1 つの並び替えキーのうち、非 `NULL` 値どうしの比較のみを行う
 /// （`Cell`（集計結果）を共通の [`Ordering`](std::cmp::Ordering) へ写像する）。
-/// `NULL` 配置の判定は呼び出し元 [`cmp_cells_pg_nulls`] が方向反転
-/// より外側で行うため、ここでは非 `NULL` 値どうしの大小関係のみを返す（PR #230
-/// codex-review 指摘: 以前は `Cell::Null` の末尾配置を含めた `Ordering` 全体を
-/// `ORDER BY ... DESC` で `.reverse()` していたため、`NULL` が先頭に来て `LIMIT`
-/// が非 `NULL` グループを取りこぼしていた）。
+/// `NULL` 配置の判定は呼び出し元 [`cmp_cells_pg_nulls`] が方向反転より外側で行うため、ここでは
+/// 非 `NULL` 値どうしの大小関係のみを返す（`DESC` で `NULL` 配置まで反転して `LIMIT` が非 `NULL`
+/// グループを取りこぼすのを避ける）。
 fn cmp_cell_values(a: &Cell, b: &Cell) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -1406,13 +1361,12 @@ pub(crate) fn cmp_cells_pg_nulls(
     compare_nullable(to_opt(a), to_opt(b), descending, nulls, cmp_cell_values)
 }
 
-/// codex-review P1 指摘（PR #603）: `bound.items` に `MIN`/`MAX(<TEXT 列>)`
-/// 集計、または `string_agg`（SQL-57・Issue #1800。`ORDER BY` なしだと処理順が連結順になる）が
-/// 1 つでも含まれるかを判定する。列挙形（[`observe_group_enumeration`]）
-/// はこの判定が真の場合、[`execute_grouped_aggregate`] から呼ばれない
-/// （下記「列挙形を使わない理由」参照）。`pub(crate)`: `sql::aggregate::
-/// classify_aggregate_access`（Issue #922・SQL-27の EXPLAIN 静的判定）が
-/// executor と同じ単一情報源として本関数を共有する。
+/// `bound.items` に `MIN`/`MAX(<TEXT 列>)` 集計、または `string_agg`（SQL-57・Issue #1800。
+/// `ORDER BY` なしだと処理順が連結順になる）が 1 つでも含まれるかを判定する。列挙形
+/// （[`observe_group_enumeration`]）はこの判定が真の場合、[`execute_grouped_aggregate`] から
+/// 呼ばれない（本関数の呼び出し側の「列挙形はグループ完了のたびに累計が縮む」旨のコメント参照）。
+/// `pub(crate)`: `sql::aggregate::classify_aggregate_access`（Issue #922・SQL-27 の EXPLAIN
+/// 静的判定）が executor と同じ単一情報源として本関数を共有する。
 pub(crate) fn has_text_min_max_aggregate(items: &[crate::sql::parser::BoundAggregateItem]) -> bool {
     items.iter().any(|item| {
         // SQL-57: ORDER BY なしの `string_agg` は行の処理順が結果の連結順になるため、キー順の
@@ -1449,14 +1403,12 @@ pub(crate) fn execute_grouped_aggregate(
     ctx: &PolicyContext,
     schema: &TableSchema,
     bound: &BoundAggregate,
-    // PR #1049 レビュー指摘 P0／codex P1 対応: 生成中の結果全体（グループ数に
-    // 比例する固定分＋グループキー累計＋TEXT 集計状態累計。[`ResultBudget`]）に
-    // 対する結果バイト予算（[`RESULT_BUDGET_EXCEEDED_DETAIL`]・
-    // `aggregate.rs::execute_aggregate_with_cache` ドキュメント参照）。通常の
-    // （カーソル非経由の）呼び出し元は [`crate::sql::aggregate::
-    // MAX_AGGREGATE_RESULT_BYTES`] を渡し、`sql::cursor::CursorStatement::
-    // Declare` の内側実行だけがより小さい [`crate::sql::cursor::
-    // MAX_CURSOR_BYTES_PER_SESSION`] を渡す。
+    // 生成中の結果全体（グループ数に比例する固定分＋グループキー累計＋TEXT 集計状態累計。
+    // [`ResultBudget`]）に対する結果バイト予算（[`RESULT_BUDGET_EXCEEDED_DETAIL`]・
+    // `aggregate.rs::execute_aggregate_with_cache` ドキュメント参照）。通常の（カーソル非経由の）
+    // 呼び出し元は [`crate::sql::aggregate::MAX_AGGREGATE_RESULT_BYTES`] を渡し、
+    // `sql::cursor::CursorStatement::Declare` の内側実行だけがより小さい
+    // [`crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION`] を渡す。
     max_result_bytes: usize,
     // Issue #475: `sql::scalar_index::ScalarIndex` 経由の候補削減・キー列挙。
     // `WHERE` なしの `GROUP BY`（列挙形）・索引対応述語のみの `WHERE` を持つ
@@ -1535,8 +1487,7 @@ pub(crate) fn execute_grouped_aggregate(
     let mut multi_groups: BTreeMap<GroupKey, Vec<Accumulator>> = BTreeMap::new();
     let mut total_key_bytes: usize = 0;
     let mut total_text_accumulator_bytes: usize = 0;
-    // PR #1049 レビュー指摘 codex P1 対応: 生成中の結果全体に対する予算判定器
-    // （[`ResultBudget`]）。索引経路・全走査経路の双方が共有する。
+    // 生成中の結果全体に対する予算判定器（[`ResultBudget`]）。索引経路・全走査経路の双方が共有する。
     let budget = ResultBudget::new(bound, max_result_bytes, group_limits.max_groups())?;
     // SQL-25 (c)・TASK-209: `COUNT(DISTINCT)` の中間状態はクエリ全体
     // （全グループ・全項目の合計）で 1 つ。索引経路が
@@ -1629,35 +1580,19 @@ pub(crate) fn execute_grouped_aggregate(
         let candidate_walk = !where_less
             && crate::sql::scalar_plan::classify_scalar_plan_with(&scalar_shape, &expr_finder)
                 != crate::sql::scalar_plan::ScalarPlan::PlainScan;
-        // codex-review P1 指摘（PR #603）「列挙形を使わない理由」: 列挙形は
-        // グループ（値）ごとに全スロットをまとめて処理するため、あるグループの
-        // 処理が完了するたびに `MIN`/`MAX(<TEXT 列>)` の一時的な累計バイト数が
-        // 縮小されうる。そのため「あるグループの大きい値が他グループの大きい値と
-        // 時間的に重なって積み上がる」全走査の物理行順ピークを、列挙形の処理
-        // 順序では決して再現できない場合がある（例: 6 グループ、各グループが
-        // 大きい値の行と小さい値の行から成るとき、全走査は最初の数グループの
-        // 大きい値が積み上がった時点で予算超過するが、列挙形はグループ単位で
-        // 直ちに縮小するため超過を一度も観測しない）。
-        // `observe_group_enumeration` 内の `is_text_accumulator_budget_error`
-        // による捕捉・フォールバック（PR #603 で追加）は「索引経路の処理順序
-        // でのみ超過を検出したケース」しか救えず、この「全走査なら超過するが
-        // 索引経路では超過を検出できないケース」は救えない。索引が使えるか
-        // どうかで `54000` の成否が変わるのは公開 API・エラー契約の互換性に
-        // 反するため（AGENTS.md）、TEXT `MIN`/`MAX` を含む場合は列挙形を最初
-        // から使わず全走査（物理行順）へ委ねる。候補走査形
-        // （`observe_candidate_slots_grouped`）は `resolve_candidates` が
-        // スロット昇順（＝物理行順）を維持し全走査と同一順序で処理するため
-        // 対象外。
+        // 列挙形はグループ（値）ごとに全スロットをまとめて処理し、グループ完了のたびに
+        // `MIN`/`MAX(<TEXT 列>)` の一時的な累計バイト数が縮小しうる。全走査（物理行順）で大きい値が
+        // 積み上がって予算超過するケースを列挙形の処理順序は再現できず、`observe_group_enumeration` の
+        // `is_text_accumulator_budget_error` による捕捉・フォールバックでも救えない。索引が使えるかで
+        // `54000` の成否が変わるのはエラー契約の互換性に反するため（AGENTS.md）、TEXT `MIN`/`MAX` を
+        // 含む場合は列挙形を使わず全走査へ委ねる。候補走査形（`observe_candidate_slots_grouped`）は
+        // スロット昇順＝物理行順で処理するため対象外。
         let text_min_max_blocks_enumeration =
             where_less && has_text_min_max_aggregate(&bound.items);
         if text_min_max_blocks_enumeration {
-            // Cursor Bugbot Medium 指摘（PR #603）: 上記の理由で列挙形を
-            // 使わないと事前に確定しているにもかかわらず
-            // `ensure_scalar_index_snapshot` を呼ぶと、cold cache では
-            // `capture_scalar_index_snapshot` が全可視行の embedding を
-            // デコードし使われない `ScalarIndex` を構築してから（無駄な
-            // コスト）結局全走査へ落ちてしまう。この分岐へ来た時点で列挙形は
-            // 確実に使わないため、索引スナップショットの用意自体を試みない。
+            // 列挙形を使わないと確定しているため `ensure_scalar_index_snapshot` を呼ばない
+            // （cold cache では全可視行の embedding をデコードして使われない `ScalarIndex` を
+            // 構築してから全走査へ落ちる無駄なコストになる）。
             scalar_access.cache.record_aggregate_plain_scan_fallback();
         } else if where_less || candidate_walk {
             match crate::sql::aggregate::ensure_scalar_index_snapshot(
@@ -1738,9 +1673,8 @@ pub(crate) fn execute_grouped_aggregate(
     // 可視行ごとの embedding デコード先スクラッチバッファ（Issue #349・Issue #314
     // 横展開。`aggregate.rs::execute_aggregate` と同じ方針）。
     let mut embedding_scratch: Vec<f32> = Vec::new();
-    // Issue #353・PR #373 codex-review 指摘対応: `ExprProgram::eval` の明示
-    // スタック。[`StackValue`] は行 `embedding` への借用を保持しないため、
-    // `embedding_scratch` を毎行 `&mut` で上書きデコードするこのループの外でも
+    // `ExprProgram::eval` の明示スタック（Issue #353）。[`StackValue`] は行 `embedding` への借用を
+    // 保持しないため、`embedding_scratch` を毎行 `&mut` で上書きデコードするこのループの外でも
     // 1 回だけ確保し使い回せる（`aggregate.rs::execute_aggregate` と同じ方針）。
     let mut expr_scratch: Vec<StackValue> = Vec::new();
 
@@ -1777,10 +1711,8 @@ pub(crate) fn execute_grouped_aggregate(
                     continue;
                 }
 
-                // 可視行・常に: TABLE-12 のキー/ヘッダ tenant 整合検査（`aggregate.rs`
-                // と同一の切り出しヘルパを使う。Issue #350）。従来
-                // `storage::decode_row_for_key` の内部検査だったものを明示比較へ
-                // 移設。`tier` に関わらず必ず行う。
+                // 可視行・常に: TABLE-12 のキー/ヘッダ tenant 整合検査（`aggregate.rs` と同一の
+                // 切り出しヘルパ。Issue #350）。`tier` に関わらず必ず行う。
                 storage::verify_row_key_tenant(key_tenant, tenant_id).map_err(storage_internal)?;
 
                 // 可視行・必要時のみ（Issue #350）: `tier` が要求する範囲だけ dim・
@@ -2008,7 +1940,6 @@ pub(crate) fn execute_grouped_aggregate(
                     // のスカラー `ORDER BY` と共有）で列型ごとに解決する（型不一致は
                     // fail-closed の `XX000`）。
                     //
-                    // PR #1099 レビュー指摘（Cursor Bugbot・codex-review）対応:
                     // 単一キー経路（`string_groups.get_mut(key_str)`）と同じく、まず
                     // 借用成分列（`scanned` から借用。所有化なし）で `multi_groups` を
                     // 検索し（[`GroupKey`] の `Borrow<dyn GroupKeyView>` impl 経由）、
@@ -2994,8 +2925,8 @@ impl<'a> GroupedRowAccumulator<'a> {
     }
 }
 /// 集計文の式 `ORDER BY` キーの所有値（[`eval_group_row_exprs`] が作り、`finished` が
-/// ソート完了まで全グループ分保持する）を [`ResultBudget`] へ課金する状態（Issue #1188・
-/// codex P1 対応）。長い TEXT を返す式（`concat` 等）を最大 [`MAX_GROUPS`] グループ分
+/// ソート完了まで全グループ分保持する）を [`ResultBudget`] へ課金する状態（Issue #1188）。
+/// 長い TEXT を返す式（`concat` 等）を最大 [`MAX_GROUPS`] グループ分
 /// 保持して容量上限を超えるメモリを確保させないため、所有値化の前に累計を加算し、
 /// 超過は `54000`（[`RESULT_BUDGET_GROUPS_EXCEEDED_DETAIL`]。索引経路の全走査フォール
 /// バック対象ではない）で拒否する。
@@ -3489,10 +3420,9 @@ mod tests {
         assert_eq!(err.wire_code(), "XX000");
     }
 
-    /// [`bound_count_star_grouped_by_lang`] と同じスキーマ・グループ列だが、
-    /// `MIN`/`MAX(lang)` を集計項目に持つ `BoundAggregate`（PR #1049 レビュー
-    /// 指摘 P0 対応の回帰テスト用）。グループキー累計バイト数（`lang` 自身）と
-    /// `TEXT` 集計状態累計バイト数（同じく `lang`）の両方が同時に発生する形。
+    /// [`bound_count_star_grouped_by_lang`] と同じスキーマ・グループ列だが、`MIN`/`MAX(lang)` を
+    /// 集計項目に持つ `BoundAggregate`。グループキー累計バイト数（`lang` 自身）と `TEXT` 集計状態
+    /// 累計バイト数（同じく `lang`）の両方が同時に発生する形。
     fn bound_min_max_grouped_by_lang() -> BoundAggregate {
         BoundAggregate {
             table: "docs".to_string(),
@@ -3555,13 +3485,11 @@ mod tests {
         }
     }
 
-    /// PR #1049 レビュー指摘 P0 対応の回帰テスト: `GROUP BY` ありの集計は
-    /// グループキー累計・`TEXT` 集計状態累計をそれぞれ独立に
-    /// [`MAX_GROUP_KEY_TOTAL_BYTES`]・[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]
-    /// （各 16 MiB）で頭打ちにするだけでは、両者の合計が呼び出し元の指定する
-    /// 結果バイト予算（`sql::cursor::MAX_CURSOR_BYTES_PER_SESSION` 相当の小さい
-    /// 値を模した `1`）を超えうる。[`accumulate_row`] の合算検査がこれを行生成
-    /// 中に打ち切ることを固定する（[`crate::sql::scan::execute_scan_with_
+    /// `GROUP BY` ありの集計は、グループキー累計・`TEXT` 集計状態累計をそれぞれ
+    /// [`MAX_GROUP_KEY_TOTAL_BYTES`]・[`MAX_TEXT_ACCUMULATOR_TOTAL_BYTES`]（各 16 MiB）で頭打ちに
+    /// するだけでは、両者の合計が呼び出し元指定の結果バイト予算（`sql::cursor::
+    /// MAX_CURSOR_BYTES_PER_SESSION` 相当の小さい値を模した `1`）を超えうる。[`accumulate_row`] の
+    /// 合算検査が行生成中にこれを打ち切ることを固定する（[`crate::sql::scan::execute_scan_with_
     /// budget_honors_caller_supplied_cap`] と同じ検証形）。
     #[test]
     fn execute_grouped_aggregate_honors_caller_supplied_result_byte_budget() {
@@ -3706,11 +3634,9 @@ mod tests {
         crate::storage::bump_generation_and_commit(write_txn).expect("commit");
     }
 
-    /// PR #1049 レビュー指摘（codex P1）の回帰テスト: `TEXT` 集計を含まない
-    /// `COUNT(*) ... GROUP BY lang` でも、グループ追加のたびに生成中の結果全体
-    /// （グループ数 × 1 グループあたりの固定分＋キー累計）を予算と照合する。
-    /// 修正前は `TEXT` 集計状態が増えたときしか判定しなかったため、非 `TEXT` 集計の
-    /// グループ数・キー追加だけで予算を超えても打ち切られなかった。
+    /// `TEXT` 集計を含まない `COUNT(*) ... GROUP BY lang` でも、グループ追加のたびに生成中の結果
+    /// 全体（グループ数 × 1 グループあたりの固定分＋キー累計）を予算と照合する。非 `TEXT` 集計の
+    /// グループ数・キー追加だけで予算を超えた場合も打ち切られることを固定する。
     ///
     /// 見積り: 投影 2 列・集計 1 項目 → 1 グループ 16＋2×8＝32 バイト。3 グループ
     /// （`ja`・`en`・`fr`、キー計 6 バイト）で 3×32＋6＝102 バイト。
@@ -3754,7 +3680,7 @@ mod tests {
         .expect_err("adding the third group must exceed the budget");
         assert_eq!(err.wire_code(), "54000");
         // グループ追加時の超過は索引経路から全走査へのフォールバック対象
-        // （走査順依存の TEXT 超過）として分類しない（Cursor Bugbot Medium 対応）。
+        // （走査順依存の TEXT 超過）として分類しない。
         assert!(
             !is_text_accumulator_budget_error(&err),
             "group-addition budget overflow must not trigger an index-path fallback"
@@ -3865,7 +3791,7 @@ mod tests {
 
     #[test]
     fn having_matches_numeric_large_integer_literal_is_exact() {
-        // 2^63 は f64 で厳密に表せるが最短往復表現は丸められる（回帰: codex P1）。
+        // 2^63 は f64 で厳密に表せるが最短往復表現は丸められる。
         let d = Cell::Numeric(
             crate::numeric::Decimal::from_parts(9_223_372_036_854_775_808, 0).unwrap(),
         );

@@ -1,25 +1,22 @@
 //! `INSERT ... SELECT` の束縛と、内側 SELECT 結果行の `BoundInsert` への変換（SQL-51。親: #1731）。
 //!
-//! 2 つの責務を 1 モジュールに持つ。
 //! - 束縛（Issue #1732）: [`bind`] が検証済みの [`ValidatedInsertSelect`] を挿入先の [`TableSchema`] と
 //!   内側 SELECT の結果列メタ（[`ColumnMeta`]。`core.rs` が既存の Describe で導出する）に突き合わせ、
 //!   列リストの解決・列数（`42601`）・型（`42804`）・`RETURNING` を挿入より前に検証する。純関数で、
 //!   ストレージ・RLS・台帳に触れない。`core.rs` の Describe 腕・実行腕から呼ばれる。
 //! - 変換（Issue #1733）: 内側 SELECT の評価（RLS の暗黙適用・行数上限）と書き込みは
-//!   `core/insert_select_exec.rs` が担い、本モジュールは「結果セル（[`Cell`]）→ 列型の行値
-//!   （[`Value`]）」と「結果行 → [`BoundInsert`]」の変換だけを持つ。変換後の `BoundInsert` は
-//!   複数行 `VALUES`・COPY と同じ書き込み経路（`sql::exec::execute_insert_*_in`）へ渡る
-//!   （第 2 の書き込み経路を作らない）。
+//!   `core/insert_select_exec.rs` の `EngineCore::execute_insert_select` が担い、本モジュールは
+//!   「結果セル（[`Cell`]）→ 列型の行値（[`Value`]）」と「結果行 → [`BoundInsert`]」の変換だけを持つ。
+//!   変換後の `BoundInsert` は複数行 `VALUES`・COPY と同じ書き込み経路（`sql::exec::execute_insert_*_in`）
+//!   へ渡る（第 2 の書き込み経路を作らない）。
 //!
 //! 代入変換（Issue #2613）: 直接変換（[`cell_to_insert_value`]）で扱えない組は、文ごとに組む
 //! [`ConversionPlan`] が `ALTER COLUMN TYPE` と同じ束縛・評価器（SQL-47）で PostgreSQL の代入変換どおりに
 //! 変換する。列リスト省略は [`bind`] が表の宣言順へ展開する。
 //!
-//! fail-closed 方針: 変換計画の外にある（セル種別, 列型）の組は黙って丸めず `0A000`（固定文言）で
-//! 拒否する。静的な型照合（`42804` 等）は束縛側が先に行い、変換段へ到達した不整合は値を含まない
-//! 固定文言のエラーにする。エラー文言には行の値・他テナントの情報を含めない。
-//!
-//! 呼び出し元: `core.rs`（束縛）・`core/insert_select_exec.rs` の `EngineCore::execute_insert_select`（変換）。
+//! fail-closed: 変換計画の外にある（セル種別, 列型）の組は黙って丸めず `0A000`（固定文言）で拒否する。
+//! 静的な型照合（`42804` 等）は束縛側が先に行い、変換段へ到達した不整合は値を含まない固定文言の
+//! エラーにする。エラー文言には行の値・他テナントの情報を含めない。
 
 use super::allowlist::{SqlSurfaceError, ValidatedInsertSelect};
 use super::exec::{Cell, ColumnMeta, ResultRow, ALIASED_ID_TYPE};

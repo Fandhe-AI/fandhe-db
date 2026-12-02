@@ -1,48 +1,23 @@
 //! jsonb の包含・キー存在・jsonpath 演算子を GIN 相当索引（`user_gin/{索引名}`）で解決する広域取得の
-//! 候補探査（INDEX-8、Issue #2208）。
+//! 候補探査（INDEX-8、Issue #2208。設計は `docs/design/gin-jsonb-index.md`）。
 //!
-//! ポインタ: `docs/spec/04-behavior/indexing.md` INDEX-8・INDEX-7、`data-model.md` TABLE-12、
-//! `rls.md` RLS-9・RLS-10、`sql-surface.md` SQL-6・SQL-27（EXPLAIN の語彙）。設計記録は
-//! `docs/design/gin-jsonb-index.md`（D5・D6・D9・§9）。`sql::pk_point`（Issue #2198）と同じ型で作る。
+//! - 静的分類（[`classify_gin_scan`]）: 束縛済み [`BoundScan`] と GIN 宣言だけから、AND 連言のうち
+//!   最初に条件を満たした 1 述語が索引候補にできるかを判定する（データ・テナントの状態に依存しない）。
+//!   `sql::scan` と `core.rs::scan_explain_result` が同じ関数を呼ぶので `EXPLAIN` と実行は矛盾しない。
+//! - 候補探査（[`for_each_candidate`]）: 分類が [`GinScanPlan::Index`] のときだけ `sql::scan` が呼ぶ。
+//!   テナントごとにマーカーを照合し、有効ならポスティング範囲を k-way マージして rowid 昇順に候補を渡す。
+//!   無効ならそのテナントの行範囲を走査して縮退する。
+//! - 適用範囲（v1）は順序なしの広域取得のみ（PK 点検索 → GIN → 全走査の順）。`or_filters`・`NOT` の内側・
+//!   複数述語や複数索引の交差は見ない。偽陰性を出さないよう、問い合わせ側は格納側と同じ共有関数
+//!   （`gin_index::extract::query_*`）でエントリを作り、迷う形・空集合・上限超過・NULL のみのキーは
+//!   [`GinScanPlan::NotApplicable`] へ倒す。
+//! - 偽陽性・stale は除かれる: 候補は全走査と同じ `with_visible_row`（可視性・TABLE-12 の整合・`WHERE`
+//!   全体の再評価）を通る。行・順序・`LIMIT`／`OFFSET` は順序なしの全走査と同一。
 //!
-//! # 責務境界
-//!
-//! - **静的分類**（[`classify_gin_scan`]）: 束縛済みの [`BoundScan`] と対象表の GIN 宣言から、AND 連言の
-//!   述語のうち**最初に条件を満たした 1 本**が索引候補にできるかを、スキーマ・束縛結果・宣言だけで判定する。
-//!   データ・テナントの状態には依存しない。`sql::scan` の経路選択と `core.rs::scan_explain_result` の
-//!   `EXPLAIN` 表示が**同じ関数**を呼ぶ（2 行が矛盾しない。SQL-27 の「矛盾出力の防止」）。
-//! - **候補探査**（[`for_each_candidate`]）: 分類が [`GinScanPlan::Index`] のときに限り、`sql::scan` が
-//!   全行走査の代わりに呼ぶ。テナントごとにマーカーを読み取り専用で照合し、有効ならポスティング範囲を
-//!   k-way マージ（積は leapfrog 交差、和はヒープ）して rowid の昇順に候補行を訪問者へ渡す。無効なら
-//!   そのテナントの行範囲を走査して縮退する。物理形式の知識は `gin_index`／`gin_index::extract` に閉じる。
-//!
-//! # 適用範囲（v1）
-//!
-//! 順序なしの広域取得（`ORDER BY`・ウィンドウ無し）のみ。経路の優先順位は PK 点検索 → GIN → 全走査で、
-//! 実行と `EXPLAIN` で同じ。`expr_filters`（トップレベルの AND 連言）の最初に条件を満たした 1 述語だけを
-//! 使い、`or_filters`・`NOT` の内側・複数述語や複数索引の交差は見ない。使う索引は述語ごとに決定的に選ぶ
-//! （`@>` は `jsonb_path_ops` を先に、次に `jsonb_ops`。どちらの中でも索引名の昇順。`?` 系は `jsonb_ops`、
-//! `@?`／`@@` は `jsonb_path_ops` のみ）。
-//!
-//! # 正しさの不変条件
-//!
-//! 1. **偽陰性なし**: 述語を満たす行は、問い合わせキー集合の全て（積）または少なくとも 1 つ（和）を
-//!    ポスティングに持つ。問い合わせ側のエントリは格納側と同じ規則・同じ共有関数
-//!    （`gin_index::extract::query_*`）で作る。判断に迷う形・空集合・上限超過・NULL のみのキーは必ず
-//!    [`GinScanPlan::NotApplicable`]（全走査）に倒す（fail-soft。「索引から全行」を返す経路を作らない）。
-//! 2. **偽陽性・stale は除かれる**: 候補は全走査と同じ `with_visible_row`（デコード前の `is_visible`、
-//!    TABLE-12 の整合、GIN 述語自身を含む `WHERE` 全体の再評価、可視性の再適用）を通る。ハッシュ衝突・
-//!    stale なポスティング・削除済み行（行ストアに無い）はここで除かれる。
-//! 3. **出力の同一性**: テナントを物理キーの昇順に処理し、各テナントの候補を rowid の昇順で渡すため、
-//!    行・順序・`LIMIT`／`OFFSET` の数え方は順序なしの全走査と同一になる。
-//!
-//! # テナント境界（P0）
-//!
-//! 他テナントの索引パーティションを**読み取り専用**で参照するだけで、結果に出るかどうかは
-//! `PolicyContext::is_visible` だけが決める（`sql::pk_point` と同じ前例）。`ctx` が他テナントの `Public` 行を
-//! 可視としないときは自テナントだけを探査する。索引や行の読み取り失敗・破損は固定文言の内部エラー
-//! （値・id・テナント・索引内容を含めない）で fail-closed に拒否する。`EXPLAIN` は静的判定だけで
-//! `user_gin/*` を開かず、縮退・候補数・テナントの有無を出さない。
+//! テナント境界（P0）: 他テナントの索引パーティションは読み取り専用で参照するだけで、結果に出るかは
+//! `PolicyContext::is_visible` だけが決める。`ctx` が他テナントの `Public` 行を可視としないときは自テナント
+//! だけを探査する。読み取り失敗・破損は固定文言の内部エラー（値・id・テナント・索引内容を含めない）で
+//! fail-closed に拒否する。`EXPLAIN` は静的判定だけで `user_gin/*` を開かず、縮退・候補数・テナントの有無を出さない。
 
 use crate::catalog::{self, ColumnType, DeclaredGinIndex, GinOpClass, TableSchema};
 use crate::gin_index::extract::{query_contains_entries, query_key_entries, query_path_leaf_entry};

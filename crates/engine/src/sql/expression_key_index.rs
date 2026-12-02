@@ -1,33 +1,23 @@
 //! 式索引（`CREATE INDEX ... ((<式>))`）の式キー索引（INDEX-10、Issue #1648）。
 //!
-//! 役割と責務境界:
-//! - `sql::scalar_index::ScalarIndex` が構築時に呼ぶ。RLS 適用済みスナップショット
-//!   （[`SqlArenaSnapshot`]）の各スロットで式を評価し、結果型に応じたキー
-//!   （`TEXT` はバイト列順、数値は全順序の `u64` ビット表現、日付・時刻は `i64`）で
-//!   `(キー, スロット)` を昇順に整列して保持する。NULL 結果のスロットはキーに入れず
-//!   [`ExpressionKeyIndex::null_slots`] へ分ける。
+//! - 構築: `sql::scalar_index::ScalarIndex` が呼ぶ。RLS 適用済みスナップショット
+//!   （[`SqlArenaSnapshot`]）の各スロットで式を評価し、結果型に応じたキー（`TEXT` はバイト列順、
+//!   数値は全順序の `u64` ビット表現、日付・時刻は `i64`）で `(キー, スロット)` を昇順に保持する。
+//!   NULL 結果のスロットは [`ExpressionKeyIndex::null_slots`] へ分ける。構築元は可視スナップショット
+//!   だけなので、候補は構造的に可視集合の部分集合になる（他テナントの行を読まない）。
 //! - 式テキストは `catalog` に保存された正規化 SQL で、untrusted として扱う。再解析
-//!   （`allowlist::parse_index_expression_text`）→ 再束縛（`index_expr::bind_index_expression`）を
-//!   通し、往復で同じテキストに戻らなければ使わない。
-//! - fail-soft かつ「狭めるだけ」: 再束縛の失敗・1 行でも式の評価エラー・非有限の `f64`・予算超過・
-//!   確保失敗のいずれでも、その式キーだけを作らない（部分的な索引は作らない）。既存の列索引や
-//!   クエリの成否・結果には影響しない（多層防御。通常は下記の DML ゲートで起こらない）。
-//!   消費者は 2 つ: WHERE の式述語を候補スロットへ写す [`ExpressionKeyIndex::candidates_for_comparison`]
-//!   （Issue #1650。`sql::scalar_index::ScalarIndex::resolve_candidates` が呼ぶ）と、テストの順序付き
-//!   走査 API。ORDER BY の式一致による索引順走査は後続 Issue の責務。UNIQUE の強制と列変更への追随は Issue #1651
-//!   （[`CompiledIndexExpressions::push_unique_key_component`] が一意キーの式成分を作る）。
-//! - プランナ選択（Issue #1650）: [`ExpressionIndexMatcher`] が保存済み宣言を再束縛した式木を持ち、
-//!   WHERE 側の束縛済み式木と構造一致した述語だけを索引対応にする。分類（`sql::scalar_plan`）・
-//!   実行（`sql::exec` 等）・EXPLAIN（`core.rs`）が同じ一致判定 [`ExpressionIndexMatcher::find`] を
-//!   通る単一情報源にする。
-//! - DML 維持（Issue #1649）: 式キー索引はコミット済みの行からテーブル世代ごとに作り直す派生物
-//!   なので、維持の本体は「全行で式が評価でき索引化できる」不変条件の強制になる。
-//!   [`CompiledIndexExpressions`] が `constraint::enforce_row_constraints_in_txn`（全書き込み経路の
-//!   単一検査点）と `catalog::Storage::create_index_bound`（既存行の検証）から呼ばれ、評価エラー・
-//!   非有限値・型不一致を commit 前に拒否する。値の分類は [`classify_expression_value`] を
-//!   構築側（[`ExpressionKeyIndex::build`]）と共有し、2 系統に分けない。
-//! - 構築元は RLS 適用済みスナップショットだけで、候補は構造的に可視集合の部分集合になる
-//!   （他テナントの行を読まない）。
+//!   （`allowlist::parse_index_expression_text`）→ 再束縛（`index_expr::bind_index_expression`）を通し、
+//!   往復で同じテキストに戻らなければ使わない。
+//! - fail-soft かつ「狭めるだけ」: 再束縛の失敗・式の評価エラー・非有限の `f64`・予算超過・確保失敗の
+//!   いずれでも、その式キーだけを作らず（部分的な索引は作らない）クエリの成否・結果に影響しない。
+//! - プランナ選択（Issue #1650）: [`ExpressionIndexMatcher`] が宣言を再束縛した式木を持ち、WHERE 側の
+//!   式木と構造一致した述語だけを索引対応にする。分類・実行・EXPLAIN は同じ
+//!   [`ExpressionIndexMatcher::find`] を通る（単一情報源）。
+//! - DML 維持（Issue #1649）: 派生物をテーブル世代ごとに作り直すため、維持の本体は「全行で式が評価でき
+//!   索引化できる」不変条件の強制。[`CompiledIndexExpressions`] が
+//!   `constraint::enforce_row_constraints_in_txn` と `catalog::Storage::create_index_bound` から呼ばれ、
+//!   評価エラー・非有限値・型不一致を commit 前に拒否する。値の分類 [`classify_expression_value`] は
+//!   構築側と共有する。
 
 use crate::catalog::{DeclaredExpressionKey, TableSchema};
 use crate::sql::allowlist::SqlSurfaceError;
