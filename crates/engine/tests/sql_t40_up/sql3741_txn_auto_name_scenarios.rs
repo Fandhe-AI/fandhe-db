@@ -778,7 +778,7 @@ fn drop_side_by_retake_side_table() {
         "SSSSSASSAS",
         "SSSSSASAAS",
         "SSSSSASAAS",
-        "SSSSSSSSSS",
+        "SSSSSASSAS",
         "SSSSSASSAS",
         "AAAAAAAAAS",
     ];

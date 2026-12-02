@@ -657,7 +657,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
 | VIEW | `CREATE VIEW`・`DROP VIEW [CASCADE]` | 自前。`drop_view_in_txn` あり | 積む（実装済み。「#3315 の実装記録」） | #3315 | `CREATE OR REPLACE VIEW` は DDL を積む前なら受理（#3554。「#3554 の実装記録」）。DDL を積んだ後の `OR REPLACE`・列別名／`WITH CHECK OPTION` つきは `0A000`（受け皿は #3533） |
 | VIEW | マテビューの作成・`REFRESH [CONCURRENTLY]`・`DROP`・マテビューの索引 | 自前。`create_materialized_view_in_txn` などあり | `CREATE MATERIALIZED VIEW` だけ受理（Issue #3555 の一部。「#3555 の実装記録」）。マテビューへの `CREATE [UNIQUE] INDEX`・`DROP INDEX` は確定済み・同じ Tx で作ったマテビューのどちらにも通る（`create_matview_index_in_txn` が write txn 上で解決する）。包含の保証（走査する実体が包含される文脈のものだけ）が成り立つのは、この PR の認可を経て同じ Tx で作ったマテビューに限る。確定済みのマテビューへの UNIQUE 索引は main のまま（認証構成から外した文脈などの旧実体も走査しうる。#3632）。`REFRESH`・`DROP` は `0A000` を維持（受け皿は #3555）。DDL を積んだ後の CREATE・SCHEMA 配下は `0A000`（受け皿 #3533） | #3555 | 本体を共有 write txn 版と autocommit の包みに分けた（第 2 の実装を作らない）。REFRESH・DROP の Tx 内の受理は、別テナントの旧実体の削除量が期限の成否に表れる扱いを決めてから（#3555・#3632） |
-| SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval`・`DEFAULT nextval` は #3702 で受理した（write txn 単位の Tx カーソル。「#3702 の実装記録」）。RESTART の無い `ALTER SEQUENCE`・`RENAME TO` の後は `0A000`（受け皿は #3693） |
+| SEQUENCE | `CREATE`／`ALTER`（`RESTART` を含む。#3554）／`DROP SEQUENCE`・RENAME | 自前。`create_sequence_in_txn`・`drop_sequence_in_txn` あり | 積む（実装済み） | #3315 | メモリ上の採番値は非トランザクション性（sequence-namespace-and-ledger.md D4）。内部 ID の再利用は払い出し時にカーソルを捨てて防ぐ。`ALTER SEQUENCE ... RESTART` は #3554 で受理し、メモリ上の現在値は COMMIT 成功の直後に permit を保持して捨てる。RESTART の後の `nextval`・`setval`・`DEFAULT nextval` は #3702 で受理した（write txn 単位の Tx カーソル。「#3702 の実装記録」）。RESTART の無い `ALTER SEQUENCE` のオプション変更・`DROP SEQUENCE` の後は #3779 で受理した（「#3779 の実装記録」）。`RENAME TO` の後は `0A000`（受け皿は #3782） |
 | SCHEMA | `CREATE`（要素つきは DDL を積む前。#3554）／`DROP`（`CASCADE` を含む。#3554）／`ALTER SCHEMA ... RENAME TO` | 自前（`namespace.rs` の `*_gated`）。`*_gated_in_txn` 本体を分離 | 積む（実装済み） | #3315 | DDL を積んだ後の要素つき `CREATE SCHEMA`・SCHEMA 配下の関係の DDL・`ALTER TABLE ... SET SCHEMA` は `0A000`（受け皿は #3533）。matview を含む SCHEMA の `DROP SCHEMA ... CASCADE` は `0A000`（受け皿は #3555） |
 | 型 | `CREATE TYPE`（ENUM）・`DROP TYPE` | 自前（`create_enum_type_in_txn`・`drop_enum_type_in_txn` を分離） | 積む（実装済み） | #3315 | `ALTER TYPE ... ADD VALUE` は SQL に未公開（`42601` のまま）。同じ Tx の型を `CREATE TABLE`（#3547）・`ADD COLUMN`（#3621）の列型に使える |
 | 関数 | `CREATE [OR REPLACE] FUNCTION`・`DROP FUNCTION` | 自前。`create_function_in_txn` あり。暗黙 Tx は #2882 で実施済み | 積む（実装済み） | #3316 | `function_generations` は commit 後に進める。ROLLBACK 時はセッションの UDF キャッシュを再読込する |
@@ -1774,7 +1774,9 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP TABLE`（SERIAL・IDENTITY・所有 SEQUENCE の `evict` がある、または CASCADE で matview が消える） | `removed`（受け皿 #3533） |
 | `DROP INDEX` | `dropped` |
 | `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
-| `DROP VIEW`（CASCADE で matview が消える）・`DROP SEQUENCE`・`ALTER SEQUENCE`・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| `DROP SEQUENCE`（#3779） | `dropped`（`ddl_evict` を積む。同名の再作成は厳格側） |
+| `ALTER SEQUENCE` の RESTART・オプション変更（#3779） | 印なし |
+| `DROP VIEW`（CASCADE で matview が消える）・`ALTER SEQUENCE ... RENAME TO`（#3782）・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -3401,3 +3403,35 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **テナント境界**: 走査は自テナントの行に絞る（読み取り源が write txn でも同じ）。他テナントの行・SCHEMA の有無で alice の応答は変わらず、未コミットの変更は別セッション・別テナントから見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3774_txn_dropped_copy_to.rs`（形の表駆動、同 Tx の行、消えた表・ビュー、`search_path`、一時表、巻き戻し、可視性、3 テナント、V4、中断、残る拒否）と `crates/wire-server/tests/wire_proto/sql3774_txn_dropped_copy_to.rs`（psql 形、csv のバイト列、`42P01`、暗黙 Tx、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs`・`sql3773_txn_dropped_copy_from.rs` の `tracked: #3774` を受理側へ更新した。`sql3737_common::copy_in` が `COPY TO` の結果を簡約表示する。
 - **対象外**: 拡張クエリの `COPY`（親 #3694）、`removed`（#3787）、SCHEMA・権限の DDL の後（#3700・#3713）。
+
+## #3779 の実装記録（`DROP SEQUENCE` と RESTART・RENAME の無い `ALTER SEQUENCE` の後の参照。SQL-80・SQL-31・TABLE-24・TABLE-27・TASK-349 のポインタ。親 #3533。#3693 の分割）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **印の変更**（`core/txn_ddl_objects.rs`）: `DROP SEQUENCE` は `removed` をやめて `dropped` を立てる（`ddl_evict` は従来どおり commit 成功後に採番器を捨てる）。
+  `dropped` にする理由は、`reuses_dropped_name`・`auto_names_reuse_dropped`・`CREATE INDEX` の再作成の検出が `dropped` を前提にするため。印を何も立てないと
+  `DROP SEQUENCE s` の後の `CREATE SEQUENCE s`・`CREATE TABLE s`・SERIAL の自動名の取り直しが開いてしまう（#3784 の担当で、厳格側に保つ）。
+  `ALTER SEQUENCE` は `RENAME TO` だけ `removed`（受け皿 #3782）。RESTART・オプション変更は印なし（名前が消えないため `dropped` も立てない）。
+- **SEQUENCE 名の取り直しの検出**: `Storage::relation_name_exists` は SEQUENCE を見ない（据え置きの記録）ため、`reuses_dropped_name` と `CREATE INDEX` の
+  再作成の判定に `Storage::sequence_name_exists`（確定済みカタログの点照会）を足した。これが無いと SERIAL の自動名・索引名の取り直しが fail-open になる。
+- **読み取り箇所の表**（write txn を正とする根拠）:
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `with_search_path_lookup_src` の `exists` | `overlay_sequence`・`overlay_relation`（write txn の点照会） | #3608・#3633 で結線済み |
+| `assign_sequence_values` | `sequence_definition_with_owner_in_txn`・`sequence_privileges_in_txn` | write txn の定義・ACL |
+| `nextval_recorded`・`next_value_in_txn` | 共有カーソル（RESTART 済みの ID だけ Tx カーソル） | 非トランザクション性 |
+| `setval_in_txn` | write txn の定義 | #3702 |
+| `sequence_fn::lastval` | `sequence_id_exists_in`・`sequence_privileges_in_txn` | 下の `lastval` |
+| `flush_restart_cursors_in_txn` | DROP 済みの ID は書き戻さない | #3702 |
+| `reuses_dropped_name`・`auto_names_reuse_dropped` | 確定済みカタログ（意図して。再作成の検出） | 厳格側 |
+| `insert_select_writer`・`CreateView` の事前検査・`may_lose_views`・`check_post_ddl_copy`・`check_post_ddl_describe` | write txn（`removed` の門が外れる箇所） | 既存の `dropped` と同じ読み方 |
+
+- **採番状態の非トランザクション性と PG17 との差**: RESTART の無い ALTER の後の `nextval`・`setval` は、共有メモリのカーソルを write txn の新しい定義で進める。
+  ROLLBACK の後も払い出し済みの値は戻らず、定義だけが元へ戻る。PG17 は ALTER がシーケンスの実体を作り直すため ROLLBACK で現在値も戻る。この差は値を再発行しない側（fail-safe）として受け入れ、対応しない。
+- **`lastval`**: Tx 内で不在と判定されても（未コミットの DROP のことがある）セッションの履歴を捨てない。ROLLBACK で SEQUENCE が戻れば DROP 前の値が返る（PG17 と同じ）。
+  COMMIT 後は世代の回収と次回の確認が捨てる。
+- **`dropped` の副作用**: 拡張クエリの `COPY` は `0A000` のまま（#3694）、`may_lose_views` の走査が文ごとに増える（応答は不変）。
+- **残す拒否**: `RENAME TO`（#3782）、同名の再作成（#3784）、DDL の前に Bind した portal（#3697）。
+- テスト: `sql3779_txn_after_sequence_ddl.rs`（新設。比較対象の世界との一致・巻き戻し・`lastval`・再作成の拒否・3 テナント）。`sql3702`・`sql3717`・`sql3718`・`sql3735`・`sql3736`・`sql3741`・`sql3772` の拒否の代表を仕分けた。
+- **対象外**: #3782（RENAME）・#3780（道連れ DROP TABLE）・#3784（同名の再作成）・#3699（SCHEMA 配下）・#3763・#3762・#3697・#3694。中断（`57014`）・wire の psql 形の固定は未着手。

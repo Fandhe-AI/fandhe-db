@@ -19,7 +19,7 @@
 //! DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW` は Issue #3750 で write txn の上の事前検査で
 //! 受理した（関数・権限等の DDL・`removed`・SCHEMA の DDL の後、および本文がビューを指す形は固定文言の `0A000`。
 //! 受け皿は #3713・#3693）、
-//! RESTART の無い `ALTER SEQUENCE`・`RENAME TO` の後の `nextval`・`setval`（`removed` の門。受け皿は #3693）、
+//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`（`removed` の門。受け皿は #3782）、
 //! matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・
 //! `ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
 //! Issue #3702 で RESTART の後の `nextval`・`setval`・`DEFAULT nextval` も受理した（下の Tx カーソル）。
@@ -227,9 +227,11 @@ impl EngineCore {
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, id) = crate::sql::ddl::execute_drop_sequence_in_txn(write_txn, stmt)?;
-                // 採番器の現在値は commit 成功後にだけ捨てる。DROP の後の `nextval` が確定済みカタログの
-                // 古い定義を引かないよう、後続の読み取り・INSERT を拒否する（`removed`）。
-                txn.mark_ddl_done(true, vec![id]);
+                // 採番器の現在値は commit 成功後にだけ捨てる。DROP の後の `nextval`・`setval`・`lastval` は
+                // write txn を読む（Issue #3779）ため `removed` にはしない。ただし同名の再作成・自動名の取り直しは
+                // `reuses_dropped_name` が `dropped` を見て厳格側（`0A000`。受け皿 #3784）へ倒すため、`dropped` を立てる。
+                txn.mark_ddl_done(false, vec![id]);
+                txn.mark_ddl_dropped();
                 Ok(SqlOutcome::DropSequence(outcome))
             }
             ParsedSql::AlterSequence(stmt) => {
@@ -240,7 +242,7 @@ impl EngineCore {
                 txn.ensure_writer(ctx)?;
                 txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let (outcome, restarted) = crate::sql::ddl::execute_alter_sequence_in_txn(
+                let (outcome, _restarted) = crate::sql::ddl::execute_alter_sequence_in_txn(
                     &self.storage,
                     write_txn,
                     ctx.tenant_id(),
@@ -250,10 +252,14 @@ impl EngineCore {
                 // 共有メモリの現在値は COMMIT まで古いが、採番は読まない。COMMIT が Tx カーソルを状態行へ書き戻して
                 // からメモリを捨て（`commit_active`）、ROLLBACK・失敗・接続断ではメモリを変えない。
                 // RESTART を含む `ALTER SEQUENCE` は後続の `nextval`・`setval` を閉じない（同じ文のオプションは
-                // write txn の定義へ反映済みで、採番・`setval` の実行本体は定義を write txn から読む）。RESTART の無い形
-                // （オプション変更・`RENAME TO`）は、確定済みカタログの古い定義・名前を後続文が引かないよう閉じる
-                // （`removed`。受け皿は #3693）。
-                txn.mark_ddl_done(restarted.is_none(), Vec::new());
+                // write txn の定義へ反映済みで、採番・`setval` の実行本体は定義を write txn から読む）。RESTART の無い
+                // オプション変更も同じ（共有メモリのカーソルを write txn の新しい定義で進める。Issue #3779）。
+                // `RENAME TO` だけは確定済みカタログの古い名前を後続文が引かないよう閉じる（`removed`。受け皿は #3782）。
+                let renames = matches!(
+                    stmt.action,
+                    crate::sql::allowlist::AlterSequenceAction::Rename { .. }
+                );
+                txn.mark_ddl_done(renames, Vec::new());
                 Ok(SqlOutcome::AlterSequence(outcome))
             }
             ParsedSql::CreateSchema(stmt) => {
