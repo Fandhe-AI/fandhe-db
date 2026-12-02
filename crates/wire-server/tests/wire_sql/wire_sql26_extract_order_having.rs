@@ -1,25 +1,18 @@
 //! `EXTRACT(field FROM src)` と、広域取得の `ORDER BY`・`GROUP BY` 集計の
 //! `HAVING`／`ORDER BY` に置いたスカラー式（関数呼び出し・`CASE`・`COALESCE`・
-//! `NULLIF`・`EXTRACT`）が、PostgreSQL wire プロトコル v3 の簡易クエリ・拡張クエリ
-//! 双方の生バイトクライアント越しに契約どおりの応答として観測できることを検証する
-//! 結合テスト（Issue #1276。ポインタ: `docs/spec/05-tasks.md` TASK-210・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-26、関連: WIRE-11・WIRE-12・WIRE-13、
-//! RLS-7・RLS-8・RLS-11、ERR-1・ERR-2・ERR-4）。
+//! `NULLIF`・`EXTRACT`）が、wire プロトコル v3 の簡易・拡張クエリ双方の生バイト
+//! クライアント越しに契約どおり観測できることを検証する結合テスト（Issue #1276。
+//! `docs/spec/05-tasks.md` TASK-210・`docs/spec/04-behavior/sql-surface.md` SQL-26、
+//! 関連: WIRE-11〜13、RLS-7・RLS-8・RLS-11、ERR-1・ERR-2・ERR-4）。
 //!
-//! 責務境界: 並び順・集計値・拒否形状の規則そのものは engine 側の
-//! `crates/engine/tests/sql26_extract.rs`・`sql26_order_by_having_expressions.rs`
-//! （in-process）が確定オラクルである。本ファイルは同じ規則を wire フレーミング越しに
-//! 再確認し、`RowDescription` の列名と型 OID・`DataRow` のテキスト表現・
-//! `ErrorResponse` の SQLSTATE・拡張クエリの `ParameterDescription` 推論を固定する。
-//! 拡張クエリの値はリテラル形の簡易クエリとバイト一致させ、第 2 の実行器を作らない。
+//! 規則そのものの確定オラクルは engine 側 `crates/engine/tests/sql26_extract.rs`・
+//! `sql26_order_by_having_expressions.rs`。本ファイルは `RowDescription` の列名と型
+//! OID・`DataRow` のテキスト表現・`ErrorResponse` の SQLSTATE・`ParameterDescription`
+//! 推論を固定し、拡張クエリの値はリテラル形の簡易クエリとバイト一致させる。
 //!
-//! 回帰ガード: prepared statement のパラメータ型推論がテーブル名を引く `FROM` は
-//! 括弧深さ 0 の最初の `FROM` である。SELECT リストの `EXTRACT(year FROM d)` が
-//! 括弧内に `FROM` を持っても推論が壊れないことを `ParameterDescription` で固定する。
-//!
-//! 対象外: 三クライアント harness（`extended_syntax_e2e.rs`・`#[ignore]` で
-//! `make e2e-three-client` から明示実行）。実クライアントが開発環境に無く `make ci`
-//! でも実行されないため、常時実行される本層で固定する。
+//! パラメータ型推論がテーブル名を引く `FROM` は括弧深さ 0 の最初の `FROM` で、SELECT
+//! リストの `EXTRACT(year FROM d)` の括弧内 `FROM` に惑わされない。三クライアント
+//! harness（`extended_syntax_e2e.rs`）は常時実行されないため対象外。
 
 use crate::common;
 
@@ -613,7 +606,7 @@ fn extended_param_inference_survives_extract_in_select_list() {
     );
     assert_eq!(out.param_oids, Some(vec![1082, 25]));
 
-    // 対照: 旧実装でも通る形（FROM が WHERE より前に 1 つだけ）。回帰ガードではない。
+    // 対照: FROM が WHERE より前に 1 つだけの形でも推論は同じ。
     let out = describe_statement(
         &mut s,
         "SELECT id FROM docs WHERE d = $1 ORDER BY EXTRACT(month FROM d), id LIMIT 10",

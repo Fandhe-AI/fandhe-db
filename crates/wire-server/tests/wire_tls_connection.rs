@@ -499,11 +499,11 @@ fn collect_inner_content_types(
     types
 }
 
-/// PR #1056 レビュー指摘（close_notify なしの EOF をエラー扱いへ変更）後も、
 /// 認証後にクライアントが close_notify も Terminate も送らず TCP を閉じた
-/// 場合、上位の pg wire 層は通常のクライアント切断として静かに終了する
-/// こと（panic せず `Ok(())`、ErrorResponse も close_notify も送らない。
-/// ストリームは失敗状態に固定されるため以後の送出は行われない）。
+/// 場合（close_notify なしの EOF は TLS 層ではエラー）でも、上位の pg wire 層は
+/// 通常のクライアント切断として静かに終了すること（panic せず `Ok(())`、
+/// ErrorResponse も close_notify も送らない。ストリームは失敗状態に固定される
+/// ため以後の送出は行われない）。
 #[test]
 fn client_disconnect_without_close_notify_is_handled_as_quiet_disconnect() {
     let users_path = common::write_user_store_file(&[("alice", "tenant-a", "pw-alice")]);
