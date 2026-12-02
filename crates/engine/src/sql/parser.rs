@@ -36,29 +36,19 @@ pub(crate) const MAX_VECTOR_LITERAL_BYTES: usize = 64 * 1024;
 /// この長さで拒否する。
 pub(crate) const MAX_ARRAY_LITERAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// 投影対象の 1 列。`Id` は疑似列（[`crate::storage::Row::id`] 由来。スキーマの列では
-/// ないため `column_index` を持たない）。`Column` の `index` は `TableSchema::columns`
-/// の列順インデックス（[`crate::row_codec::decode_scalar_columns`] が返す `Vec` の
-/// 添字と一致する。`VECTOR` 列の位置は常に `row_codec::Value::Null` が入るため、
-/// `exec.rs` はその位置を投影する際 `storage::Row::embedding` を別途参照する）。
-/// **TASK-79（SQL-9）で追加した破壊的変更（BREAKING CHANGE）**: `Computed` variant を
-/// 追加した（宣言的 UDF・組み込み関数呼び出しを結果列位置で束縛した式）。
+/// 投影対象の 1 列。`Id` は疑似列（[`crate::storage::Row::id`] 由来。スキーマの列ではないため
+/// `column_index` を持たない）。`Column` の `index` は `TableSchema::columns` の列順インデックス
+/// （[`crate::row_codec::decode_scalar_columns`] が返す `Vec` の添字と一致する。`VECTOR` 列の位置は
+/// 常に `row_codec::Value::Null` が入るため、`exec.rs` はその位置を投影する際 `storage::Row::embedding`
+/// を別途参照する）。
 ///
-/// **Issue #1173 で追加した破壊的変更（BREAKING CHANGE）**: `Computed` variant に
-/// 束縛済み式の静的型 `ty` を追加した（結果列メタの型 OID の根拠）。
-///
-/// **Issue #1539（SQL-42）で追加した破壊的変更（BREAKING CHANGE）**: `Computed` variant に
-/// 結果列型 `result_ty`（`Integer`／`BigInt`／`Real` など。`None` は型を公告できない
-/// VECTOR）を追加した。`ty` は評価器の静的型のまま、RowDescription の型 OID とセル
-/// 表現は `result_ty` から決める（式投影の整数算術を PostgreSQL と同じ int4／int8 にする）。
-///
-/// **Issue #1540（SQL-42）で追加した破壊的変更（BREAKING CHANGE）**: `AliasedId` variant を
-/// 追加した（疑似列 `id` への `AS` 別名。値は `Id` と同じ行キーで、結果列名だけが別名）。
-/// 実在列への別名は `Column` の `name` に別名を載せて表す。
-///
-/// **Issue #2137（SEARCH-17）で追加した破壊的変更（BREAKING CHANGE）**: `HybridDetail` variant を
-/// 追加した（ハイブリッド検索の投影で系統別順位・融合スコアを返す引数なし関数）。実行器が融合段で
-/// 退避した系統別順位の対応表から値を引くため、式評価器（`Computed`）では表さない。
+/// - `Computed`: 宣言的 UDF・組み込み関数呼び出しを結果列位置で束縛した式。`ty` は評価器の静的型で、
+///   結果列型 `result_ty`（`None` は型を公告できない VECTOR）から RowDescription の型 OID とセル表現を
+///   決める（式投影の整数算術を PostgreSQL と同じ int4／int8 にする。SQL-42）。
+/// - `AliasedId`: 疑似列 `id` への `AS` 別名（値は `Id` と同じ行キー、結果列名だけが別名）。実在列への
+///   別名は `Column` の `name` に載せる。
+/// - `HybridDetail`: ハイブリッド検索の投影で系統別順位・融合スコアを返す引数なし関数（SEARCH-17）。
+///   実行器が融合段で退避した対応表から値を引くため、式評価器（`Computed`）では表さない。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectedColumn {
     Id,
@@ -107,25 +97,11 @@ pub enum Ranking {
 /// 束縛済みの SQL 文（[`exec::execute_statement`](crate::sql::exec::execute_statement)
 /// が直接実行する入力形）。
 ///
-/// **TASK-161 で意図的に非公開化した破壊的変更（BREAKING CHANGE）**: 全フィールドを
-/// `pub` から `pub(crate)` へ変更し `#[non_exhaustive]` を付与した。クレート外からの
-/// 直接のフィールド参照・構造体リテラル構築は今後不可能。構築は [`BoundStatement::new`]
-/// ／[`BoundStatement::with_mode`]、読み取りは [`BoundStatement::table`] 等の各アクセサー
-/// メソッドを使う（詳細は PR #188 の Breaking Changes 節を参照。TASK-164 拡張点の前方
-/// 互換確保とカプセル化のため）。
-///
-/// `#[non_exhaustive]`: TASK-161（SQL-12）で `mode` フィールドを追加した際、既存の
-/// 構造体リテラル構築コードが必須フィールド不足でコンパイル不能になる破壊的変更と
-/// なった（AGENTS.md「公開 API・エラー契約の互換性（P1）」）。今後のフィールド追加が
-/// 同様の破壊を再発させないよう、外部クレートからの構造体リテラル構築を非対応にする。
-/// フィールドはカプセル化のため `pub(crate)` とし（クレート外からの直読み・直書きは
-/// 不可。コード内では [`BoundStatement::table`] 等のアクセサーメソッドを経由する）、
-/// クレート外からの構築は [`BoundStatement::new`]（既存フィールド相当の引数を取り、
-/// `mode` は既定値 [`crate::sql::mode::resolve_mode`]`(None, None)` で構築する）と
-/// [`BoundStatement::with_mode`]（TASK-161 で追加した `mode` を設定するビルダー的
-/// メソッド）を経由する。本構造体は通常 [`bind_with_session`] の戻り値として取得
-/// するが、上記 constructor 経由でも構築できる（PR #188 レビュー指摘対応: 破壊的
-/// 変更の移行経路を用意しつつ、直接のフィールド読み書きは許可しない）。
+/// 全フィールドは `pub(crate)` で `#[non_exhaustive]`。クレート外からの直接のフィールド参照・構造体
+/// リテラル構築はできない（フィールド追加が外部の構築コードを壊さないため。AGENTS.md「公開 API・
+/// エラー契約の互換性（P1）」）。読み取りは [`BoundStatement::table`] 等のアクセサーメソッド、
+/// 構築は [`BoundStatement::new`]（`mode` は既定値 [`crate::sql::mode::resolve_mode`]`(None, None)`）と
+/// [`BoundStatement::with_mode`] を使う。通常は [`bind_with_session`] の戻り値として取得する。
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BoundStatement {
@@ -673,7 +649,7 @@ pub(crate) fn reject_default_keyword_literal() -> SqlSurfaceError {
 }
 
 /// 定数式が TIMESTAMPTZ に評価された値（UTC マイクロ秒）を、代入先の列型へ束縛する
-/// （`bind_insert_row` から呼ぶ。Issue #1576 レビュー指摘）。TIMESTAMPTZ 列は範囲を再検証して
+/// （`bind_insert_row` から呼ぶ）。TIMESTAMPTZ 列は範囲を再検証して
 /// そのまま、TIMESTAMP・DATE 列はセッション TZ の局所値へ変換する（PG の代入キャスト・
 /// `set_expr::convert_for_assignment` と同じ意味）。それ以外の列型は `42804`。
 fn bind_tstz_literal(
@@ -753,10 +729,8 @@ pub(crate) fn bind_numeric_literal(
                 "column {name:?} expects a NUMERIC literal, got a boolean literal"
             )))
         }
-        // `InsertLiteral::Vector`（Issue #896 レビュー指摘・PR #1038）は
-        // `ColumnType::Numeric` 列へは呼び出し元の `match (&column.ty, lit)`
-        // 側で構造的に到達しない（`(ColumnType::Numeric{..}, lit)` の catch-all
-        // が全 `InsertLiteral` variant を本関数へ委譲するため、ここで拒否する）。
+        // `InsertLiteral::Vector` は `ColumnType::Numeric` 列へは呼び出し元の `match (&column.ty, lit)`
+        // 側で構造的に到達しない（catch-all が全 variant を本関数へ委譲するため、ここで拒否する）。
         InsertLiteral::Vector(_) => {
             return Err(SqlSurfaceError::invalid_input(format!(
                 "column {name:?} expects a NUMERIC literal, got a vector literal"
@@ -771,8 +745,7 @@ pub(crate) fn bind_numeric_literal(
         // `bind_upsert_assignments`）はいずれも `InsertLiteral::Null` を
         // 本関数へ渡すより前に nullable 判定込みで独自に処理するため実際には
         // 到達しないが、`InsertLiteral` は 5 variant の列挙であり本 match の
-        // 網羅性のためだけに存在する（Issue #889 レビュー指摘・PR #1014 で
-        // `Null` variant が追加された後の到達性を fail-closed に保つ）。
+        // 網羅性のためだけに存在する（到達した場合も fail-closed に保つ）。
         InsertLiteral::Null => {
             return Err(SqlSurfaceError::invalid_input(format!(
                 "column {name:?} does not accept an explicit NULL literal here"
@@ -846,8 +819,7 @@ fn parse_vector_literal_body(literal: &str) -> Result<Vec<f32>, SqlSurfaceError>
             // `crate::json::parse_f32_text` と同一の実装を経由する（NoSQL 表層
             // `engine::json::JsonNumber::as_f32` が JSON 数値リテラルを `f32` へ
             // 変換する際の丸めと単一実装を共有し、表層横断で同一リテラル・
-            // 同一 `operation_id` を再送した際の `content_hash` 一致を保証する。
-            // Issue #771 レビュー指摘対応）。
+            // 同一 `operation_id` を再送した際の `content_hash` 一致を保証する）。
             let v: f32 = crate::json::parse_f32_text(part).map_err(|_| {
                 SqlSurfaceError::invalid_input(format!(
                     "vector literal element is not a number: {part:?}"
@@ -866,8 +838,8 @@ fn parse_vector_literal_body(literal: &str) -> Result<Vec<f32>, SqlSurfaceError>
 }
 
 /// [`InsertLiteral::Vector`]（NoSQL 表層が JSON 配列から直接構築する、要素
-/// ごとに [`engine::json::JsonNumber::as_f32`] で有限値と確認済みの `f32` 列。
-/// Issue #896 レビュー指摘・PR #1038）を [`crate::row_codec::Value::Vector`]
+/// ごとに [`engine::json::JsonNumber::as_f32`] で有限値と確認済みの `f32` 列）を
+/// [`crate::row_codec::Value::Vector`]
 /// へ束縛する。[`parse_vector_literal`] のテキスト長上限（64 KiB。SQL
 /// リテラルの構文上の制約であり、JSON 配列から届く既に解析済みの数値列には
 /// 適用対象が無い）を経由せずに構築するが、次元一致・各要素の有限性は
@@ -2114,28 +2086,16 @@ pub(crate) fn bind_returning_with_udfs(
     Ok(Some(cols))
 }
 
-/// NoSQL 表層（Issue #763・TASK-175・NOSQL-2）向けのベクトル値束縛ヘルパー。
-/// `search.vector`（JSON 数値配列）の各要素を呼び出し元が
-/// `engine::json::JsonNumber::as_f32`（SQL 表層 [`parse_vector_literal`] と
-/// 同一の丸め――生リテラル文字列を直接 `f32` へ変換する単一丸め――を経由する
-/// 唯一の実装）で `f32` へ変換した後の `values` を受け取り、次元一致のみを
-/// 検証して `Vec<f32>` へ束ねる。
+/// NoSQL 表層（NOSQL-2）向けのベクトル値束縛ヘルパー。`search.vector`（JSON 数値配列）の各要素を
+/// 呼び出し元が `engine::json::JsonNumber::as_f32`（SQL 表層 [`parse_vector_literal`] と同一の
+/// 「生リテラル文字列 → `f32`」単一丸めを経由する唯一の実装）で変換した `values` を受け取り、
+/// 次元一致のみを検証して `Vec<f32>` へ束ねる。入力を `&[f32]` に限るのは、`f64` 経由の
+/// 2 回丸めで表層ごとに結果が変わるのを防ぐため（`json.rs::JsonNumber::Float` 参照）。
 ///
-/// 以前は `&[f64]` を受け取り本関数内で `as f32` キャストしていたが、
-/// `JsonNumber::as_f64() -> f64` を経由する呼び出し元が存在すると
-/// `str -> f64 -> f32` の 2 回丸めになり、SQL 表層の `str -> f32` 単一丸めと
-/// 異なる結果になりうる（`json.rs::JsonNumber::Float` のドキュメンテーション
-/// コメント参照）。表層横断で同一リテラルが同一の `f32` になることを
-/// 呼び出し元の変換方法に依存させないため、本関数の入力型を `&[f32]` へ
-/// 変更した（Issue #771 レビュー指摘対応）。非有限判定は呼び出し元
-/// （`JsonNumber::as_f32` が非有限を `None` として弾く）が既に行っている
-/// 前提だが、多層防御としてここでも再検査する。
-///
-/// 検証順序: (1) `values.len()` を [`vector_column`] が返す宣言次元
-/// （`u32`）と照合する（次元不一致は [`SqlSurfaceError::invalid_input`]。
-/// `values.len()` が `u32::MAX` を超える場合も同じ分岐で拒否する）。
-/// (2) 各要素が有限であることを再検査する（[`parse_vector_literal`] の
-/// (3)(4) と同じ判定）。
+/// - 次元: `values.len()` を [`vector_column`] が返す宣言次元（`u32`）と照合する。不一致
+///   （`u32::MAX` 超過を含む）は [`SqlSurfaceError::invalid_input`]。
+/// - 有限性: 非有限は呼び出し元（`JsonNumber::as_f32`）が弾く前提だが、多層防御として各要素を
+///   再検査する（[`parse_vector_literal`] の (3)(4) と同じ判定）。
 pub fn bind_vector_values(
     values: &[f32],
     schema: &TableSchema,
@@ -2181,12 +2141,10 @@ pub fn bind_body_text_column(schema: &TableSchema) -> Result<usize, SqlSurfaceEr
 /// あることの構造検証のみ行う（返る `Ranking` の `query` は空——実行には
 /// 使わない呼び出し元専用）。Describe（Bind 前の結果列導出。
 /// [`bind_projection_for_describe`]）専用の縮退経路であり、通常の実行系
-/// （[`bind_in_session`]）は常に `true` を渡す（対象ビヘイビア: Issue #935・
-/// WIRE-12・TASK-217。PR #1012 Cursor Bugbot 指摘: `parse_sql_prepared` が
-/// `$n` を構造検証専用の固定ダミー値〔`substitute_dummy`〕へ置換するため、
-/// `ORDER BY <vec列> <=> $n` を含む文の Describe はダミー値がベクトルとして
-/// 不正でも結果列だけは導出できる必要がある——結果列は投影列にのみ依存し
-/// ランキングの実値には依存しないため、この省略は安全）。
+/// （[`bind_in_session`]）は常に `true` を渡す（WIRE-12）。`parse_sql_prepared` が `$n` を固定ダミー値
+/// （`substitute_dummy`）へ置換するため、`ORDER BY <vec列> <=> $n` の Describe はダミー値がベクトルとして
+/// 不正でも結果列だけは導出できる必要がある。結果列は投影列にのみ依存し実値には依存しないため、
+/// この省略は安全。
 fn bind_ranking(
     order_by: &OrderByForm,
     schema: &TableSchema,
@@ -2353,7 +2311,7 @@ pub(crate) fn default_expr_alias(expr: &Expr) -> String {
         Expr::Subscript { base, .. } => {
             cast_operand_name(base).unwrap_or_else(|| ANONYMOUS_COLUMN_NAME.to_string())
         }
-        // PostgreSQL の既定列名（Issue #1539・SQL-42。従来は `expr`）。
+        // PostgreSQL の既定列名（SQL-42）。
         _ => ANONYMOUS_COLUMN_NAME.to_string(),
     }
 }
@@ -2383,7 +2341,7 @@ fn cast_operand_name(expr: &Expr) -> Option<String> {
 /// 別名・既定名を持たない式項目の列名（PostgreSQL 互換。`sql::const_select` と共有）。
 pub(crate) const ANONYMOUS_COLUMN_NAME: &str = "?column?";
 
-/// Prepared Describe がベクトルリテラルの実パースを省いてよい位置（Issue #2007・PR #2927 指摘対応）。
+/// Prepared Describe がベクトルリテラルの実パースを省いてよい位置（Issue #2007）。
 /// `$n` 由来のダミー値の位置だけを印にし、同じ文中の実リテラルは Describe でも必ず検証する
 /// （fail-closed）。`EngineCore` の Parse が元トークン列から導出し、Describe の束縛へ渡す。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2398,7 +2356,7 @@ pub(crate) struct LiteralSkip {
     /// ゼロベクトルへ置き換えて束縛する。実リテラルは置換せず検証する）。
     pub(crate) where_distance_mask: Vec<bool>,
     /// 脱糖後の AST 上の距離式の出現順を `where_distance_mask`（トークン順）の添字で表したもの
-    /// （`BETWEEN`／`IN` の左辺複製と境界・要素内の距離式の並びを含む。確定不能は空）。PR #2956 指摘:
+    /// （`BETWEEN`／`IN` の左辺複製と境界・要素内の距離式の並びを含む。確定不能は空）。
     /// 構造一致ではなくトークン位置から求め、異なる `$n` の距離式を同じ塊にまとめない。
     pub(crate) where_distance_order: Vec<usize>,
 }
@@ -2563,9 +2521,8 @@ fn resolve_projected_column(
     output_name: &str,
     schema: &TableSchema,
 ) -> Result<ProjectedColumn, SqlSurfaceError> {
-    // カタログ上の実カラムを疑似列 `id` より優先して照合する（Issue #56
-    // レビュー指摘対応: 以前は `name == "id"` を先に判定していたため、スキーマが
-    // `id` という実カラムを持っていても常に行キー疑似列へマップされていた）。
+    // カタログ上の実カラムを疑似列 `id` より優先して照合する（スキーマが `id` という
+    // 実カラムを持つ場合に行キー疑似列へマップしないため）。
     if let Some(index) = schema.columns.iter().position(|c| c.name == name) {
         return Ok(ProjectedColumn::Column {
             index,
@@ -2584,32 +2541,9 @@ fn resolve_projected_column(
     Err(SqlSurfaceError::undefined_column(name))
 }
 
-/// `WHERE` 句の許可述語列（[`WherePredicate`]）を束縛する共通ヘルパー
-/// （TASK-166・SQL-13 で `bind_in_session` から切り出した。検索 SELECT
-/// （[`bind_in_session`]）・集計 SELECT（[`bind_aggregate`]）の両方が同一の
-/// 意味論（等価・前方一致条件は `declarative_filter::bind_all` に集約、`visible()`
-/// はフラグのみ、式述語は `Bool` 型を要求）で WHERE を解釈する必要があるため、
-/// 挙動を複製せずこの 1 箇所に集約する。戻り値は
-/// `(metadata_filters, expr_filters, rls_predicate_present)` の組。
-///
-/// `dummy_equality_flags`（PR #1012 Cursor Bugbot 指摘対応。Issue #935・
-/// WIRE-12・TASK-217）: `where_predicates` 中に現れる
-/// [`WherePredicate::Equality`] を出現順に数えた添字で、その値が
-/// `sql::params::substitute_dummy` による `$n` 由来の固定ダミー文字列かどうか
-/// を示す。`bind_in_session`（Bind／Execute）は常に `&[]`（すべて実値として
-/// 検証）を渡し、`bind_projection_for_describe`（Prepared Describe 専用）のみ
-/// `core.rs::PreparedSql` が保持する事前計算済みフラグを渡す（`$n` を含まない
-/// 通常の Describe では自然に空になる）。`true` の位置に限り ENUM 列の
-/// 語彙照合（`declarative_filter::bind_all_for_describe`）を Describe 時点では
-/// 省略する——実際に不正なラベルが束縛された場合は Bind／Execute で
-/// `22P02` として検出される（PR #1012 の vector literal 修正と同じ方針。
-/// `WherePredicate::Prefix`／`BoolEquality`／`BoolColumn` の右辺値は `$n` に
-/// 束縛できない〔`sql::params` モジュールドキュメント〕ため対象外）。
-/// `ty` が範囲比較（[`declarative_filter::FilterOp::TypedCompare`]。TABLE-13・
-/// TASK-199、Issue #891・レーン B）の対象列型かどうかを判定する。`=` の
-/// [`WherePredicate::Equality`] をどちらの経路（TEXT/ENUM 向け `equals`・
-/// 非数値型向け `compare`）へ振り分けるかの単一情報源。算術を持つ
-/// INTEGER/BIGINT/REAL/DOUBLE（レーン A。式評価系が担当）はここに含めない。
+/// `ty` が範囲比較（[`declarative_filter::FilterOp::TypedCompare`]。TABLE-13）の対象列型かを判定する。
+/// `=` の [`WherePredicate::Equality`] を TEXT/ENUM 向け `equals` と非数値型向け `compare` のどちらへ
+/// 振り分けるかの単一情報源。算術を持つ INTEGER/BIGINT/REAL/DOUBLE（式評価系が担当）は含めない。
 fn is_typed_compare_column_type(ty: &ColumnType) -> bool {
     matches!(
         ty,
@@ -2807,16 +2741,10 @@ fn declarative_leaf_to_filter(
                 declarative_leaf_to_filter(inner, schema, equality_ordinal, dummy_equality_flags)?;
             Ok((filter.negate(), skip))
         }
-        // 呼び出し元（[`bind_where_predicates_recursive`]）が `PredicateCall`／
-        // `Expression`／`Or`／`InSubquery`／`Exists` を専用の腕で先に処理する
-        // ため到達しない（構文段の不変条件: `Not` の内側にもこれらは来ない。
-        // `Or` は TASK-208・Issue #912、`InSubquery`／`Exists` は Issue #927・
-        // SQL-29 (a)・TASK-213 で追加した分岐で、いずれも宣言的フィルタへは
-        // 写像できないため呼び出し元が処理する。`NOT EXISTS (...)`／
-        // `NOT <col> IN (SELECT ...)` は構文段〔`sql::allowlist::Parser::
-        // parse_where_leaf`〕が `0A000` で拒否するため、`Not` の内側に
-        // `InSubquery`／`Exists` が来ることもない——Cursor Bugbot 指摘対応:
-        // 従来はここまで到達して `Internal` エラーになっていた）。
+        // 呼び出し元（[`bind_where_predicates_recursive`]）が `PredicateCall`／`Expression`／`Or`／
+        // `InSubquery`／`Exists` を専用の腕で先に処理するため到達しない（宣言的フィルタへ写像できない形。
+        // `NOT EXISTS (...)`／`NOT <col> IN (SELECT ...)` は構文段〔`sql::allowlist::Parser::parse_where_leaf`〕が
+        // `0A000` で拒否するため、`Not` の内側にも来ない）。
         WherePredicate::PredicateCall { .. }
         | WherePredicate::Expression(_)
         | WherePredicate::Or(_)
@@ -2833,6 +2761,19 @@ fn declarative_leaf_to_filter(
     }
 }
 
+/// `WHERE` 句の許可述語列（[`WherePredicate`]）を束縛する共通ヘルパー。検索 SELECT
+/// （[`bind_in_session`]）・集計 SELECT（[`bind_aggregate`]）が同一の意味論（等価・前方一致は
+/// `declarative_filter::bind_all` に集約、`visible()` はフラグのみ、式述語は `Bool` 型を要求）で
+/// WHERE を解釈するための 1 箇所の実装。戻り値は `(metadata_filters, expr_filters,
+/// rls_predicate_present, or_filters)`。
+///
+/// `dummy_equality_flags`（WIRE-12）: `where_predicates` 中の [`WherePredicate::Equality`] を出現順に
+/// 数えた添字で、その値が `sql::params::substitute_dummy` による `$n` 由来の固定ダミー文字列かどうかを示す。
+/// `bind_in_session`（Bind／Execute）は常に `&[]`（すべて実値として検証）を渡し、
+/// `bind_projection_for_describe`（Prepared Describe 専用）だけが `core.rs::PreparedSql` の事前計算済み
+/// フラグを渡す。`true` の位置に限り ENUM 列の語彙照合（`declarative_filter::bind_all_for_describe`）を
+/// Describe では省略する（不正なラベルは Bind／Execute で `22P02`）。`Prefix`／`BoolEquality`／`BoolColumn`
+/// の右辺値は `$n` に束縛できない（`sql::params` 参照）ため対象外。
 pub(crate) fn bind_where_predicates(
     where_predicates: &[WherePredicate],
     schema: &TableSchema,
@@ -3403,7 +3344,7 @@ fn bind_where_predicates_recursive(
         if allow_text_range_rewrite {
             // 書き換えで膨らむ分（`NOT IN` は要素 1 つが `<`／`>` の 2 比較になる）は、
             // 共有予算（`MAX_EXPR_NODES`）へ全ノードを課金すると公開上限内の `NOT IN`
-            // （256 要素）が `54000` になる退行を招く（codex P1・PR #1420）ため、
+            // （256 要素）が `54000` になるため、
             // 共有予算には葉 1 つ分だけ課金する。一方、展開量は文全体でも有界にする必要が
             // あるので、`rewrite_total`（文単位・全 WHERE 葉で共有する固定上限
             // `REWRITE_NODE_BUDGET`）をそのまま書き換えの予算として消費させる
@@ -3677,10 +3618,9 @@ pub fn bind(
 /// 分岐が同一の検証ロジック・エラー文言・`wire_code`（`22000`）を共有する
 /// 単一実装。`core.rs` 側は `plan_using_plan_expansion`〔辞書スナップショット
 /// 構築・LLM クエリ展開・再埋め込み〕という高コスト I/O より前に本関数を呼び、
-/// `bind_expansion` 側の呼び出しは多層防御として残す。codex-review P1 指摘
-/// 対応、PR #266: 高コスト処理の後段でのみ検証すると、`LIMIT 0`／`LIMIT
-/// 4294967295` のような必ず拒否される入力でも untrusted 入力によるリソース
-/// 増幅を許してしまう）。
+/// `bind_expansion` 側の呼び出しは多層防御として残す。高コスト処理の後段でのみ
+/// 検証すると、`LIMIT 0`／`LIMIT 4294967295` のような必ず拒否される入力でも
+/// untrusted 入力によるリソース増幅を許してしまう）。
 ///
 /// Issue #763（TASK-175・NOSQL-2）で `pub(crate)` から `pub` へ昇格した。
 /// NoSQL 表層（`wire-server::http::query::search`）の `search.limit` 束縛も
@@ -3985,31 +3925,19 @@ fn bind_limit_and_offset(
     Ok((limit, offset, Some(cap)))
 }
 
-/// Describe（拡張クエリプロトコルの 'D' 種別 S。値未確定でも呼べる契約。
-/// `core.rs::EngineCore::describe_parsed_in_session`）専用: [`bind_in_session`]
-/// と同じ検証（`USING MODE` リテラル・投影列・`WHERE` 式）を行いつつ、結果列
-/// （[`ProjectedColumn`]）だけを返す。結果列は投影列にのみ依存しランキング
-/// の実値には依存しないため、`ORDER BY` のベクトルリテラルの実パース有無は
-/// Describe が返す列を変えない。
+/// Describe（拡張クエリプロトコルの 'D' 種別 S。値未確定でも呼べる。
+/// `core.rs::EngineCore::describe_parsed_in_session`）専用: [`bind_in_session`] と同じ検証
+/// （`USING MODE` リテラル・投影列・`WHERE` 式）を行い、結果列（[`ProjectedColumn`]）だけを返す。
+/// 結果列は投影列にのみ依存するため、`ORDER BY` のベクトルリテラルの実パース有無は返す列を変えない。
 ///
-/// `skip` が [`LiteralSkip::NONE`]（実リテラルを持つ通常の Describe
-/// 呼び出し）の場合は [`bind_in_session`] と同じくベクトルリテラル文字列の
-/// 実パース（[`parse_vector_literal`] による形式・次元・非有限値・64 KiB
-/// 上限検証）を行う。`false`（`EngineCore::describe_prepared_in_session` 専用。
-/// 対象ビヘイビア: Issue #935・WIRE-12・TASK-217）の場合に限り、対象列が
-/// テーブルの `VECTOR` 列であることの構造検証のみに留めこの実パースを省略
-/// する——`EngineCore::parse_sql_prepared` は Parse 時点（値未確定）の構造
-/// 検証のため全 `$n` を固定ダミー値（`sql::params::substitute_dummy`）へ
-/// 置換しており、`ORDER BY <vec列> <=> $n` を含む文はこのダミー値がベクトル
-/// として不正なため実パースを省略しなければ Describe（Bind 前）が常に
-/// `22000` で失敗する（PR #1012 レビュー指摘対応: 実リテラルを持つ通常の
-/// 呼び出しではこの省略を行わず常に実値を検証し、Execute まで検証が遅延して
-/// 既存のエラー契約が壊れるのを防ぐ）。
+/// `skip` が [`LiteralSkip::NONE`]（実リテラルを持つ通常の Describe）の場合は [`bind_in_session`] と
+/// 同じくベクトルリテラルを実パースする（[`parse_vector_literal`] による形式・次元・非有限値・64 KiB 上限）。
+/// `EngineCore::describe_prepared_in_session`（WIRE-12）が `$n` 由来のリテラルに印を付けた場合に限り、
+/// 構造検証（対象列がテーブルの `VECTOR` 列であること）だけに留める。Parse 時点では全 `$n` が固定ダミー値
+/// （`sql::params::substitute_dummy`）に置換されており、実パースすると Describe（Bind 前）が常に `22000` で
+/// 失敗するため。実リテラルでは省略せず、検証が Execute まで遅延して既存のエラー契約が壊れることを防ぐ。
 ///
-/// `dummy_equality_flags`（PR #1012 Cursor Bugbot 指摘対応）は
-/// [`bind_where_predicates`] へそのまま渡す（同関数のドキュメント参照。
-/// `validate_vector_literal == true`——実 SQL テキスト経由の通常 Describe
-/// ——の呼び出しでは常に空スライスになる）。
+/// `dummy_equality_flags` は [`bind_where_predicates`] へそのまま渡す（同関数のドキュメント参照）。
 pub(crate) fn bind_projection_for_describe(
     stmt: &ValidatedStatement,
     schema: &TableSchema,
@@ -4232,30 +4160,21 @@ pub fn bind_predicate_delete(
     })
 }
 
-/// [`ValidatedInsert`] を `schema` と照合して [`BoundInsert`] へ束縛する
-/// （SQL-10、TASK-80 の公開 API）。`schema` は呼び出し元
-/// （`core.rs::EngineCore::execute_insert_sql`）が `Storage::get_table_schema` で
+/// [`ValidatedInsert`] を `schema` と照合して [`BoundInsert`] へ束縛する（SQL-10 の公開 API）。
+/// `schema` は呼び出し元（`core.rs::EngineCore::execute_insert_sql`）が `Storage::get_table_schema` で
 /// 取得済みのものを渡す。
 ///
-/// **単一行契約**: `stmt.rows.len() == 1` の場合のみ束縛する（`stmt.rows[0]` を
-/// 見る）。複数行 `VALUES`（SQL-16、TASK-190。`stmt.rows.len() > 1`）は
-/// [`SqlSurfaceError::InvalidInput`]（`22000`）で拒否し、2 行目以降を黙って
-/// 無視しない（fail-open な取りこぼしを防ぐ。複数行の束縛は本関数を経由せず
-/// [`bind_insert_form`] の `RowBatch` 分岐が担う）。パーサーは常に
-/// `rows.len() >= 1` を保証するため、単一行 `INSERT` に対する外部観測可能な
-/// 挙動は本関数導入前とビット同一のまま不変。
+/// **単一行契約**: `stmt.rows.len() == 1` の場合のみ束縛する。複数行 `VALUES`（SQL-16）は
+/// [`SqlSurfaceError::InvalidInput`]（`22000`）で拒否し、2 行目以降を黙って無視しない
+/// （複数行の束縛は [`bind_insert_form`] の `RowBatch` 分岐が担う）。パーサーは常に `rows.len() >= 1` を保証する。
 ///
-/// 検出する違反はすべて [`SqlSurfaceError::InvalidInput`]（`22000`）:
-/// 複数行 `VALUES`・列名重複・列リストに疑似列 `id` を含まない・`id` 値が
-/// `u64` として解釈不能（範囲外を含む）・未知の列名・列型とリテラル種別の
-/// 不一致（`VECTOR` 列に数値、`TEXT` 列にベクトルリテラルを渡す等）・非
-/// nullable 列の欠落。ベクトルリテラル自体の形式・次元・64 KiB 上限は既存の
-/// [`parse_vector_literal`] をそのまま再利用する（アロケーション前のサイズ検証を
-/// 二重管理しない）。
+/// 検出する違反はすべて [`SqlSurfaceError::InvalidInput`]（`22000`）: 複数行 `VALUES`・列名重複・
+/// 列リストに疑似列 `id` を含まない・`id` 値が `u64` として解釈不能（範囲外を含む）・未知の列名・
+/// 列型とリテラル種別の不一致・非 nullable 列の欠落。ベクトルリテラルの形式・次元・64 KiB 上限は
+/// [`parse_vector_literal`] に従う（アロケーション前のサイズ検証を二重管理しない）。
 ///
-/// テナント・可視性はここで解決しない（`exec::execute_insert` の責務。
-/// クライアントが列リストへ `tenant_id`・可視性ラベル相当の名前を指定しても、
-/// スキーマ上の実列として照合されるだけで RLS フィールドへは書き込まれない）。
+/// テナント・可視性はここで解決しない（`exec::execute_insert` の責務）。列リストに `tenant_id` や
+/// 可視性ラベル相当の名前を指定しても、スキーマ上の実列として照合されるだけで RLS フィールドへは書き込まれない。
 pub fn bind_insert(
     stmt: &ValidatedInsert,
     schema: &TableSchema,
@@ -4944,9 +4863,8 @@ fn bind_insert_row(
                     "column {name:?} expects a text literal for its enum type"
                 )))
             }
-            // `InsertLiteral::Null`（Issue #889 レビュー指摘）は SQL テキストの
-            // `INSERT ... VALUES`（Issue #1523・SQL-41）と、NoSQL 表層 `insert` op
-            // （Issue #904 D5。JSON `null`）の両方から到達する。TABLE-16 の確定契約: 明示 `NULL` には `DEFAULT`
+            // `InsertLiteral::Null` は SQL テキストの `INSERT ... VALUES`（SQL-41）と、
+            // NoSQL 表層 `insert` op（JSON `null`）の両方から到達する。TABLE-16 の確定契約: 明示 `NULL` には `DEFAULT`
             // を適用せず、nullable 列は `Value::Null`、非 nullable 列は
             // `NotNullViolation`（`23502`）へ倒す（省略時の `DEFAULT` 補完とは
             // 独立の経路。下の省略列補完ループ参照）。
@@ -5190,35 +5108,21 @@ pub struct BoundUpdate {
     pub operation_id: Option<OperationId>,
 }
 
-/// [`ValidatedUpdate`] を `schema` と照合して [`BoundUpdate`] へ束縛する
-/// （SQL-17、TASK-191 の公開 API）。`schema` は呼び出し元が
-/// `Storage::get_table_schema` で取得済みのものを渡す想定（`bind_insert` と同じ
-/// 契約）。
+/// [`ValidatedUpdate`] を `schema` と照合して [`BoundUpdate`] へ束縛する（SQL-17 の公開 API）。
+/// `schema` は呼び出し元が `Storage::get_table_schema` で取得済みのものを渡す（`bind_insert` と同じ契約）。
 ///
-/// 検出する違反はすべて [`SqlSurfaceError::InvalidInput`]（`22000`。未知の列名のみ `42703`）:
-/// SET 対象列に疑似列 `id`・RLS 内部列 `tenant_id`／`visibility` を指定（構造上
-/// スキーマに存在しない列だが、`42703`「未定義列」ではなく専用の判定を
-/// 先に行い `42601` で拒否する。下記参照）・SET 内の列名重複・未知の列名・
-/// 列型とリテラル種別の不一致（`VECTOR` 列に数値、`TEXT` 列にベクトルリテラルを
-/// 渡す等）・`id` 値が `u64` として解釈不能（範囲外を含む）。ベクトルリテラル
-/// 自体の形式・次元・64 KiB 上限は既存の [`parse_vector_literal`] をそのまま
-/// 再利用する。
+/// - `id`／`tenant_id`／`visibility`（疑似列・RLS 内部列）の SET 対象化は `42601`（許可リスト外の形と
+///   同じ分類）で拒否する。未知列の `22000`／`42703` に丸めると「別の列名を使えば通る」と誤解しうるため、
+///   構造的に受理しない形として先に判定する。テナント・可視性は `exec::execute_update` がサーバー側で
+///   `PolicyContext` から固定し、クライアントが行の所有者・可視性を書き換える経路を作らない。
+/// - その他の違反は [`SqlSurfaceError::InvalidInput`]（`22000`。未知の列名のみ `42703`）: SET 内の列名重複・
+///   未知の列名・列型とリテラル種別の不一致・`id` 値が `u64` として解釈不能。ベクトルリテラルの形式・次元・
+///   64 KiB 上限は [`parse_vector_literal`] に従う。
+/// - UPDATE は部分更新のため、`bind_insert` の非 nullable 列欠落チェックは行わない（未指定の列は
+///   実行結線側の read-merge-write が既存値を保持する）。
 ///
-/// `id`／`tenant_id`／`visibility` の SET 対象化は `42601`（許可リスト外の形と同じ
-/// 分類）で拒否する: これらはスキーマ実列ではない疑似列・RLS 内部列であり、
-/// 未知列として `22000`（型・値の意味論的不正）に丸めるとクライアントが
-/// 「別の列名を使えば通る」と誤解しうる。構造的に受理しない形として先に判定する
-/// （SQL-17 の「ユーザー列のみを SET 対象にできる」契約。テナント・可視性は
-/// `exec::execute_update`〔#865〕がサーバー側で `PolicyContext` から導出・固定し、
-/// クライアントが行の所有者・可視性を書き換える経路を作らない）。
-///
-/// UPDATE は部分更新であるため、`bind_insert` の非 nullable 列欠落チェックは行わない
-/// （SET で指定しなかった列は `assignments` に一切現れず、実行結線側の
-/// read-merge-write が既存値を保持する）。
-///
-/// SET 句の束縛本体（[`bind_set_assignments`]）は [`bind_update`]（単一行・id 指定形。
-/// SQL-17）と [`bind_update_form`] の述語形腕（SQL-19、TASK-192・Issue #869）が
-/// 共有する。
+/// SET 句の束縛本体（[`bind_set_assignments`]）は [`bind_update`]（id 指定形）と [`bind_update_form`] の
+/// 述語形腕（SQL-19）が共有する。
 pub fn bind_update(
     stmt: &crate::sql::allowlist::ValidatedUpdate,
     schema: &TableSchema,
@@ -5536,8 +5440,7 @@ pub(crate) fn bind_set_assignments(
                     "column {name:?} expects a text literal for its enum type"
                 )))
             }
-            // 明示的な SQL `NULL`（`ColumnType::Vector` を除く。Issue #889
-            // レビュー指摘・PR #1014）。`column.nullable` を確認したうえで
+            // 明示的な SQL `NULL`（`ColumnType::Vector` を除く）。`column.nullable` を確認したうえで
             // `Value::Null` へ写像し、非 nullable 列は fail-closed に拒否する。
             // 構築元は NoSQL 表層 `update` op（`wire-server::http::query::update::
             // map_set_assignments`）の JSON 列 `null` 分岐と、SQL 表層
@@ -5576,40 +5479,22 @@ pub(crate) fn bind_set_assignments(
     Ok((bound, bound_exprs))
 }
 
-/// 1 文の `UPDATE`／`DELETE`（述語形。SQL-19・SQL-20 系）が変更してよい行数の
-/// 上限判定 API（Issue #997・オーナー判断の改訂〔2026-09-27、前回のオーナー
-/// 判断を置き換え〕）。汎用 RDB（PostgreSQL 等）の挙動に合わせ、**既定では
-/// 上限を持たない**（`limit: None`）。`wire-server` 起動時 CLI フラグ
-/// （`--max-dml-affected-rows`）で明示指定した場合のみ、その値
-/// （`Some(NonZeroUsize)`）で判定する。旧オーナー判断（既定値 1,000 を常に
-/// 適用）に基づく `pub const MAX_DML_AFFECTED_ROWS`・
-/// `pub fn check_dml_affected_rows(count)`（`limit` 引数を取らない版）は、
-/// 「既定＝上限なし」を型で表せないため削除した（**BREAKING CHANGE**。
-/// `EngineCore::open()` 等・`--max-dml-affected-rows` 未指定の構成では、従来
-/// 1,000 件超過で拒否していた述語形 UPDATE／DELETE が成功するようになる）。
-/// 資源上限は本上限に代わって [`crate::tenant::MAX_SCANNED_ROWS`]（1 文あたり
-/// 総走査行数上限。`limit` の設定有無に関わらず常に適用。実効値は
-/// `--max-scanned-rows`〔`crate::scan_limits::ScanLimits`〕で下げられる）が引き続き担保する
-/// （`docs/design/predicate-dml-exec.md` §6 参照）。
+/// 1 文の `UPDATE`／`DELETE`（述語形。SQL-19・SQL-20 系）が変更してよい行数の上限判定 API。
+/// 汎用 RDB（PostgreSQL 等）に合わせ、**既定では上限を持たない**（`limit: None`）。`wire-server` 起動時
+/// CLI フラグ（`--max-dml-affected-rows`）で明示指定した場合のみ、その値（`Some(NonZeroUsize)`）で判定する。
+/// 資源上限は [`crate::tenant::MAX_SCANNED_ROWS`]（1 文あたり総走査行数上限。`limit` の有無に関わらず常に適用。
+/// `--max-scanned-rows`〔`crate::scan_limits::ScanLimits`〕で下げられる）が担保する
+/// （`docs/design/predicate-dml-exec.md` §6）。
 ///
-/// 束縛段階では対象行数が確定しないため、実行結線（`sql/exec.rs` の
-/// `execute_predicate_update`／`execute_predicate_delete`）が変更を開始する前に
-/// [`check_dml_affected_rows_with_limit`] を呼ぶ契約とする（構造検証・束縛のみを
-/// 担う本モジュールは値を提供するのみで、判定自体はここでは行わない）。`count`
-/// は対象行集合の全件列挙結果である必要はなく、`limit` が `Some` の場合は
-/// 広い述語（例: 全行に一致する `WHERE`）による無制限列挙を避けるため、
-/// 呼び出し元は候補行を `limit + 1` 件に達した時点で列挙を打ち切ってその件数を
-/// 渡してよい（早期終了。security.md「不安全な設計」＝未検証入力による
-/// リソース増幅の回避。`limit` が `None` の場合はこの早期終了自体が行われず
-/// `MAX_SCANNED_ROWS` のみで頭打ちになる——`tenant::enumerate_dml_candidates`
-/// ドキュメント参照）。UPDATE／DELETE（述語形）共通の唯一の上限判定 API。
+/// 束縛段階では対象行数が確定しないため、実行結線（`sql/exec.rs` の `execute_predicate_update`／
+/// `execute_predicate_delete`）が変更を開始する前に本関数を呼ぶ契約とする。`limit` が `Some` の場合、
+/// 呼び出し元は候補行が `limit + 1` 件に達した時点で列挙を打ち切ってその件数を `count` に渡してよい
+/// （広い述語による無制限列挙の回避。`limit` が `None` なら早期終了はなく `MAX_SCANNED_ROWS` で頭打ち。
+/// `tenant::enumerate_dml_candidates` 参照）。UPDATE／DELETE 共通の唯一の上限判定 API。
 ///
-/// `count`（対象行数）が `limit`（`Some` のときのみ判定。`None` は常に
-/// 成功——資源上限は呼び出し元の `MAX_SCANNED_ROWS` 判定に委ねる）を超えない
-/// か検証する。超過は [`SqlSurfaceError::PayloadTooLarge`]（`54000`）。`detail`
-/// には件数と上限のみを含め、テナント・行内容には触れない（fail-closed。
-/// 実行前・副作用ゼロの段階で拒否する契約。呼び出し元は
-/// `execute_predicate_update`・`execute_predicate_delete` が変更開始前に呼ぶ）。
+/// `count` が `limit`（`Some` のときのみ判定。`None` は常に成功）を超えると
+/// [`SqlSurfaceError::PayloadTooLarge`]（`54000`）。`detail` には件数と上限のみを含め、テナント・
+/// 行内容には触れない（fail-closed。実行前・副作用ゼロの段階で拒否する）。
 pub fn check_dml_affected_rows_with_limit(
     count: usize,
     limit: Option<std::num::NonZeroUsize>,
@@ -5625,16 +5510,14 @@ pub fn check_dml_affected_rows_with_limit(
     Ok(())
 }
 
-/// [`DmlLimits`] を明示設定する場合に取れる範囲の下限（Issue #997・オーナー
-/// 判断 2026-09-27）。`0` は範囲外として拒否する（`NonZeroUsize` で型として
-/// 保証するため、本定数は主に `Display`／CLI エラーメッセージ向け）。
+/// [`DmlLimits`] を明示設定する場合に取れる範囲の下限。`0` は範囲外として拒否する
+/// （`NonZeroUsize` で型として保証するため、本定数は主に `Display`／CLI エラーメッセージ向け）。
 pub const MIN_DML_ROW_LIMIT: usize = 1;
 
-/// [`DmlLimits`] を明示設定する場合に取れる範囲の上限（Issue #997・オーナー
-/// 判断 2026-09-27）。総走査行数上限 [`crate::tenant::MAX_SCANNED_ROWS`] と同値
-/// （1,000,000）を採用し、DML の 1 文あたり上限が走査上限を超えて無意味に大きく
-/// なることを防ぐ。走査上限を個別に設定可能にしても DML 範囲上限が連動しない
-/// よう、参照ではなく独立したリテラル定数とする（Issue #1517）。
+/// [`DmlLimits`] を明示設定する場合に取れる範囲の上限。総走査行数上限
+/// [`crate::tenant::MAX_SCANNED_ROWS`] と同値（1,000,000）で、DML の 1 文あたり上限が走査上限を超えて
+/// 無意味に大きくなることを防ぐ。走査上限を個別に設定しても連動しないよう、参照ではなく独立した
+/// リテラル定数とする。
 pub const MAX_DML_ROW_LIMIT: usize = 1_000_000;
 
 /// [`validate_dml_row_limit`] が範囲外の値を検出した際のエラー。`Display` には
@@ -5679,33 +5562,21 @@ pub fn validate_dml_row_limit(
     std::num::NonZeroUsize::new(value).ok_or(DmlRowLimitOutOfRange { value })
 }
 
-/// プロセス全体の DML 行数上限 2 種（Issue #997。オーナー判断の改訂
-/// 〔2026-09-27〕）をまとめて保持する値の入れ物。`core.rs::EngineCore::
-/// with_dml_limits` が受け取り、`wire-server` の起動時 CLI フラグからのみ
-/// 設定する契約——セッション・テナント単位で差し替える経路は設けない
-/// （`crate::batch_limits::BatchLimits` と同じ「起動時に 1 回だけ設定する
-/// プロセス構成値」の設計方針）。
+/// プロセス全体の DML 行数上限 2 種をまとめて保持する値の入れ物。`core.rs::EngineCore::with_dml_limits` が
+/// 受け取り、`wire-server` の起動時 CLI フラグからのみ設定する（セッション・テナント単位で差し替える経路は
+/// 設けない。`crate::batch_limits::BatchLimits` と同じ起動時のプロセス構成値）。
 ///
-/// **各フィールドは `None`＝上限なし（既定）を表す**（汎用 RDB との整合を
-/// 理由とするオーナー判断。`docs/design/predicate-dml-exec.md` §6 参照）。
-/// `Some(NonZeroUsize)` は CLI フラグで明示指定した値（`1..=MAX_DML_ROW_LIMIT`。
-/// [`validate_dml_row_limit`] が範囲検証済み）。
+/// **各フィールドは `None`＝上限なし（既定）**。`Some(NonZeroUsize)` は CLI フラグで明示指定した値
+/// （[`validate_dml_row_limit`] が `1..=MAX_DML_ROW_LIMIT` を検証済み）。
 ///
 /// - `max_affected_rows`: 述語形 UPDATE/DELETE の 1 文あたり影響行数上限
-///   （[`check_dml_affected_rows_with_limit`] へ渡す。`sql/exec.rs` の
-///   `execute_predicate_update`／`execute_predicate_delete` が参照する）。
+///   （[`check_dml_affected_rows_with_limit`] へ渡す）。
 /// - `max_insert_rows_per_statement`: 複数行 `VALUES` の 1 文あたり行数上限
-///   （`sql::allowlist::Parser::parse_insert` が構文段で判定する。
-///   `validate_insert_with_limit`／`validate_insert_tokens_with_limit` 経由で
-///   到達する）。
+///   （`sql::allowlist::Parser::parse_insert` が構文段で判定する）。
 ///
-/// いずれも既定値（[`Default`] 実装）は `None`（上限なし）で、
-/// `EngineCore::with_dml_limits` を呼ばない既存の構築経路（`EngineCore::open` 等）
-/// も同じ既定のまま不変。資源上限は [`crate::tenant::MAX_SCANNED_ROWS`]（総走査
-/// 行数上限。両フィールドの設定有無に関わらず常に適用。実効値は
-/// `--max-scanned-rows` で下げられる）・SQL 文長上限
-/// （`sql::lexer` の入力長上限）・wire 1 メッセージ上限（`wire-server::limits`）・
-/// 一括投入上限（`crate::batch_limits::BatchLimits`）が引き続き担保する。
+/// 上限なしでも、資源上限は [`crate::tenant::MAX_SCANNED_ROWS`]（総走査行数。両フィールドの設定有無に関わらず
+/// 常に適用。`--max-scanned-rows` で下げられる）・SQL 文長上限・wire 1 メッセージ上限・
+/// 一括投入上限（`crate::batch_limits::BatchLimits`）が担保する。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmlLimits {
     pub max_affected_rows: Option<std::num::NonZeroUsize>,
@@ -6304,27 +6175,6 @@ pub enum BoundInsertForm {
     Upsert(BoundUpsert),
 }
 
-/// `ValidatedInsert` の列リストから行形・ファイル形いずれの `INSERT` かを束縛段階で
-/// 判別し、対応する束縛結果を返す（TASK-120・対象ビヘイビア: INDEX-1, INDEX-2。
-/// 複数行 `VALUES` の受理は SQL-16・TASK-190）。許可リスト（`sql::allowlist`）・
-/// 構文（`sql::lexer`）は行形・ファイル形で共通のままであり、本関数だけが形を
-/// 分岐させる（`sql/exec.rs`・`core.rs` の呼び出し元モジュールドキュメント参照）。
-///
-/// 判別規則（すべて満たす場合のみファイル形。行数には依存しない）:
-/// - 列リストに疑似列 `id` を含まない
-/// - 列リストに、スキーマ上 `VECTOR` 型である列を含まない
-/// - 列リストに Text 列 `path` と `body` を両方含む
-///
-/// いずれか 1 つでも欠ける場合（`id` または VECTOR 列を同時指定した場合を含む）は
-/// 行形として扱う。ファイル形と判定されたにもかかわらず複数行 `VALUES` を持つ文は
-/// `42601` で拒否する（ファイル複数投入は既存の [`crate::sql::exec::execute_insert_batch`]
-/// 系の別経路が担い、複数行 `VALUES` との併用は受理しない設計判断。将来ファイル形の
-/// 複数行対応が必要になれば別途構文を起こす）。行形は `stmt.rows.len() == 1` なら
-/// 既存の [`bind_insert`] へそのまま委譲し外部観測可能な挙動をビット同一に保ち
-/// （黙って別セマンティクスへ丸めない。行形の既存テスト・エラー契約は本関数
-/// 導入後も無変更）、`> 1` なら各行を束縛して [`BoundInsertForm::RowBatch`] を返す
-/// （束縛失敗はどの行で失敗したかに関わらず全体を `Err` として拒否し、部分成功は
-/// しない）。
 /// ファイル形 INSERT（`path`／`body` 列）の判別（[`bind_insert_form`] と [`insert_omits_pseudo_id`] が共有）。
 fn is_file_form_shape(stmt: &ValidatedInsert, schema: &TableSchema) -> bool {
     // ファイル形の判別に使う `id` は疑似列 `id` のみ（採番方式の表の宣言した `id` 列は通常の列）。
@@ -6414,6 +6264,17 @@ fn resolve_omitted_column_list<'a>(
     Ok(std::borrow::Cow::Owned(expanded))
 }
 
+/// `ValidatedInsert` の列リストから行形・ファイル形いずれの `INSERT` かを束縛段階で判別し、
+/// 対応する束縛結果を返す（INDEX-1・INDEX-2・SQL-16）。許可リスト・構文は両形で共通で、本関数だけが
+/// 形を分岐させる。
+///
+/// ファイル形は次をすべて満たす場合のみ（行数には依存しない）: 列リストに疑似列 `id` を含まず、
+/// スキーマ上 `VECTOR` 型の列を含まず、Text 列 `path` と `body` を両方含む。いずれかが欠ければ行形。
+///
+/// - ファイル形で複数行 `VALUES` を持つ文は `42601` で拒否する（複数ファイル投入は
+///   [`crate::sql::exec::execute_insert_batch`] 系の別経路）。
+/// - 行形は `stmt.rows.len() == 1` なら [`bind_insert`] へ委譲し、`> 1` なら各行を束縛して
+///   [`BoundInsertForm::RowBatch`] を返す。束縛失敗は全体を `Err` とし、部分成功はしない。
 pub fn bind_insert_form(
     stmt: &ValidatedInsert,
     schema: &TableSchema,
@@ -6465,31 +6326,21 @@ pub fn bind_insert_form(
     }
 }
 
-/// [`bind_upsert_form`] の対象列解決本体（TABLE-16・SQL-49、Issue #1074・#1707）。
-/// `sql::allowlist::OnConflictClause::target`（構文段階では検証していない
-/// 列名の並び）を `schema` と照合し、`(id)` 単独なら [`BoundConflictTarget::
-/// RowId`]（本 Issue 導入前と完全に同じ挙動）、それ以外は宣言済み UNIQUE
-/// 制約（`CREATE UNIQUE INDEX` 由来を含む）または PRIMARY KEY のいずれかと
-/// **列名の集合**が一致する場合にのみ [`BoundConflictTarget::Unique`] へ解決する
-/// （`(a,b)` と `(b,a)` は同じ制約として解決される）。
+/// [`bind_upsert_form`] の対象列解決本体（TABLE-16・SQL-49）。`OnConflictClause::target`
+/// （構文段階では未検証の列名の並び）を `schema` と照合する。`(id)` 単独なら
+/// [`BoundConflictTarget::RowId`]、それ以外は宣言済み UNIQUE 制約（`CREATE UNIQUE INDEX` 由来を含む）
+/// または PRIMARY KEY と**列名の集合**が一致する場合にだけ [`BoundConflictTarget::Unique`] へ解決する
+/// （`(a,b)` と `(b,a)` は同じ制約）。
 ///
-/// - 判定順は「UNIQUE 制約を宣言順に先、PRIMARY KEY は後」で固定する。既に受理して
-///   いた文の解決結果と `content_hash::for_typed_upsert`（解決した列名の並びを含む）
-///   の再送判定・golden ハッシュを変えないため。
-/// - `Unique` が返す列インデックスは対象リストの順ではなく**解決した制約の宣言順**
-///   （PRIMARY KEY は宣言順）。永続索引の序数照合
-///   （`constraint::unique_index::recover_forward_keys_for_rows`）が `key_specs` の
-///   各 spec の宣言順 `indices` との完全一致で序数を探すため、順序を崩すと
-///   不可視の破損行の補完が効かなくなる。
+/// - 判定順は「UNIQUE 制約を宣言順に先、PRIMARY KEY は後」で固定する（`content_hash::for_typed_upsert`
+///   の再送判定・golden ハッシュを変えないため）。
+/// - `Unique` が返す列インデックスは対象リストの順ではなく**解決した制約の宣言順**。永続索引の序数照合
+///   （`constraint::unique_index::recover_forward_keys_for_rows`）が宣言順 `indices` との完全一致で
+///   序数を探すため、崩すと不可視の破損行の補完が効かなくなる。
+/// - `42P10`（[`SqlSurfaceError::InvalidColumnReference`]。固定文言）で拒否: `id` と他の列の混在、
+///   どの UNIQUE 制約・PRIMARY KEY の構成列集合とも一致しない（部分集合・上位集合・未知列・大小文字違い）。
 ///
-/// 次のいずれかに該当する入力はすべて `42P10`
-/// （[`SqlSurfaceError::InvalidColumnReference`]。固定文言）で拒否する:
-/// - `id` と他の列が混在する対象リスト
-/// - どの UNIQUE 制約・PRIMARY KEY の構成列集合とも一致しない（部分集合・上位集合・
-///   未知列・大小文字違いを含む）
-///
-/// 式・部分索引の推論形は構文段（`sql::allowlist::parse_on_conflict_clause`）で
-/// `42601` として拒否済みでここへは来ない。
+/// 式・部分索引の推論形は構文段（`sql::allowlist::parse_on_conflict_clause`）で `42601` として拒否済み。
 fn resolve_conflict_target(
     target: &ConflictTargetSpec,
     schema: &TableSchema,
@@ -6780,11 +6631,9 @@ fn effective_values<'a>(
 /// 固定形式の `23502` で拒否する（[`bind_upsert_form`] と [`build_upsert_from_select_rows`] が共有）。
 ///
 /// `EXCLUDED.<col>` が実際に NULL かどうかは `Value::Null` そのもの（`src_idx` が範囲外の場合も
-/// fail-closed に NULL 扱い）でのみ判定する。以前は `Vector`／`Text` 以外をすべて NULL と
-/// みなしていたため、`Value::Array`（Issue #888）を持つ NOT NULL な配列列に対する
-/// `ON CONFLICT DO UPDATE SET <array> = EXCLUDED.<array>` が常に拒否されていた
-/// （Cursor Bugbot 指摘・PR #1011）。文言には行 `id`・値を含めず列名のみとする
-/// （TABLE-16・TASK-204、Issue #904）。
+/// fail-closed に NULL 扱い）でのみ判定する（`Value::Array` を持つ NOT NULL な配列列への
+/// `ON CONFLICT DO UPDATE SET <array> = EXCLUDED.<array>` を拒否しないため）。文言には行 `id`・値を
+/// 含めず列名のみとする（TABLE-16）。
 fn check_excluded_not_null(
     rows: &[BoundInsert],
     computed: &[Option<Vec<crate::row_codec::Value>>],
@@ -7379,15 +7228,14 @@ fn bind_file_insert(
                     "column {name:?} expects a text literal, got a non-text literal"
                 )))
             }
-            // `InsertLiteral::Vector`（Issue #896 レビュー指摘・PR #1038）は
-            // NoSQL 表層専用であり、ファイル形 `INSERT` の VALUES 構文からは
+            // `InsertLiteral::Vector` は NoSQL 表層専用であり、ファイル形 `INSERT` の VALUES 構文からは
             // 構築されない到達不能パス（match の網羅性のためだけの分岐）。
             (ColumnType::Text | ColumnType::Varchar(_) | ColumnType::Bpchar(_), InsertLiteral::Vector(_)) => {
                 return Err(SqlSurfaceError::invalid_input(format!(
                     "column {name:?} expects a text literal, got a vector literal"
                 )))
             }
-            // `InsertLiteral::Null`（Issue #889 レビュー指摘）はファイル形
+            // `InsertLiteral::Null` はファイル形
             // `INSERT` の VALUES 構文からは構築されない到達不能パス（match の
             // 網羅性のためだけの分岐）。到達した場合も明示 NULL の確定契約
             // （TABLE-16。nullable なら NULL・非 nullable なら `23502`）へ倒す。
@@ -7412,18 +7260,16 @@ fn bind_file_insert(
                 )))
             }
             // INTEGER／BIGINT 列も他のスカラー型（REAL／DOUBLE PRECISION 等）と同じ
-            // 理由でファイル形 INSERT の対象外とする（Issue #881 レビュー指摘。
-            // typed INSERT/UPDATE/UPSERT 向けの `bind_integer_literal` をファイル形へ
-            // 露出させない。当初この分岐だけ他の非 TEXT 型より緩く受理していたのを
-            // codex/review・Cursor 指摘で是正）。
+            // 理由でファイル形 INSERT の対象外とする（typed INSERT/UPDATE/UPSERT 向けの
+            // `bind_integer_literal` をファイル形へ露出させない）。
             (ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt, _) => {
                 return Err(SqlSurfaceError::invalid_input(format!(
                     "column {name:?}: INTEGER/BIGINT column is not supported for file-form INSERT"
                 )))
             }
             // REAL／DOUBLE PRECISION 列も他のスカラー型（BOOLEAN 等）と同じ理由で
-            // ファイル形 INSERT の対象外とする（Issue #882 レビュー指摘。typed
-            // INSERT/UPDATE 向けの束縛処理をファイル形へ露出させない）。
+            // ファイル形 INSERT の対象外とする（typed INSERT/UPDATE 向けの束縛処理を
+            // ファイル形へ露出させない）。
             (ColumnType::Real | ColumnType::Double, _) => {
                 return Err(SqlSurfaceError::invalid_input(format!(
                     "column {name:?}: REAL/DOUBLE PRECISION column is not supported for file-form INSERT"
@@ -7574,7 +7420,7 @@ fn bind_file_insert(
     // 側では `Value::Null` に戻して保持する。ここに本文全文を残すと
     // `incremental::index_file` のチャンクループが行ごとに本文全体を複製 → 直後に破棄
     // することになり、単一の untrusted 入力で「本文サイズ × チャンク数」の確保・コピーを
-    // 誘発できる（codex-review P1 指摘・PR #221。security.md「不安全な設計 / DoS」）。
+    // 誘発できる（security.md「不安全な設計 / DoS」）。
     for idx in [path_column_index, body_column_index, vector_column_index] {
         if let Some(slot) = template_values.get_mut(idx) {
             *slot = crate::row_codec::Value::Null;
@@ -7714,7 +7560,7 @@ pub(crate) enum AggregateInput {
     /// 列は `ALTER TABLE ADD COLUMN`（TABLE-5）で追加された nullable な `VECTOR`
     /// 列の可能性があり、値が未設定の可視行は NULL として `COUNT` から除外する
     /// （`row.embedding` が空 = 未設定という [`crate::storage::Row`] の既存契約に
-    /// 従う。PR #229 codex-review 指摘対応）。
+    /// 従う）。
     VectorColumnPresence,
     /// `VECTOR` 列の裸の列参照への `sum`・`avg`（SQL-72 (3)・Issue #2038・#2039）。埋め込みは
     /// `RowVector.values` から届くため列の添字は持たない。NULL（`dim == 0`）の行は飛ばし、
@@ -8458,30 +8304,20 @@ impl BoundAggregate {
         )
     }
 
-    /// クレート外から複数列 `GROUP BY`／`HAVING` 付き実行計画を直接構築する
-    /// constructor（SQL-25 (d)。[`Self::new_grouped`] の複数キー版で、単一列
-    /// 経路は本関数へ `&[group_by_column]` を渡すだけの委譲になった）。
-    /// SQL テキストを一切組み立てず、列名解決（[`resolve_group_by_key`]）・
-    /// HAVING 対象の型検査（[`check_having_target_is_numeric`]）を SQL テキスト
-    /// 経由の [`bind_group_by_clause`] と共有する。
+    /// クレート外から複数列 `GROUP BY`／`HAVING` 付き実行計画を直接構築する constructor
+    /// （SQL-25 (d)。[`Self::new_grouped`] の複数キー版）。SQL テキストを組み立てず、列名解決
+    /// （[`resolve_group_by_key`]）・HAVING 対象の型検査（[`check_having_target_is_numeric`]）を
+    /// [`bind_group_by_clause`] と共有する。
     ///
-    /// `items`（空・[`crate::sql::allowlist::MAX_AGGREGATE_ITEMS`] 超過）・
-    /// `having`（件数・非有限リテラル・範囲外 `item_index`・非数値対象）の検査は
-    /// [`Self::new_grouped`] と同じ。`group_by_columns` は空スライスなら `42601`
-    /// （SQL テキスト側で `GROUP BY` に列 0 個は構文的に書けないのと同じ分類）、
-    /// [`crate::sql::allowlist::MAX_GROUP_BY_COLUMNS`] 超過は `54000`
-    /// （[`crate::sql::allowlist::check_group_by_column_count`] と同じ判定を
-    /// `Vec` 確保より前に行う）、重複する列名は `42601`（SQL テキスト経由の
-    /// `Parser::parse_group_by_clause` と同じ分類）、各列は `schema` 上の既存
-    /// 列名か疑似列 `id`（Issue #1185・SQL-25 (d) で `TEXT` 限定を外した。未知列・
-    /// 並べ替え不能な型〔`VECTOR` 等〕は `22000`）。
-    /// `ORDER BY`／`OFFSET` は [`Self::with_group_order_by`]・
-    /// [`Self::with_group_offset`] で後付けし、`LIMIT` は本入口の対象外
-    /// （`limit: None` 固定）。既定は `order_by` 空・`offset` 0。
-    /// `projection` は `[GroupKey{0..k}] ++ items`（宣言順）の規範形に固定する
-    /// （SQL の規範形 `SELECT <col...>, <aggs...> FROM t GROUP BY <col...>` と
-    /// 同一の列順・既定エイリアス名）。`rls_predicate_present` は [`Self::new`]
-    /// と同じ理由で常に `false` 固定。
+    /// - `items`・`having` の検査: [`Self::new_grouped`] と同じ（件数上限・非有限リテラル・範囲外
+    ///   `item_index`・非数値対象）。
+    /// - `group_by_columns`: 空は `42601`、[`crate::sql::allowlist::MAX_GROUP_BY_COLUMNS`] 超過は
+    ///   `54000`（`Vec` 確保より前に判定）、重複は `42601`、各列は `schema` 上の既存列名か疑似列
+    ///   `id`（未知列・並べ替え不能な型〔`VECTOR` 等〕は `22000`）。
+    /// - 既定は `order_by` 空・`offset` 0。`ORDER BY`／`OFFSET` は [`Self::with_group_order_by`]・
+    ///   [`Self::with_group_offset`] で後付けし、`LIMIT` は対象外（`limit: None` 固定）。
+    /// - `projection` は `[GroupKey{0..k}] ++ items`（宣言順）の規範形に固定する。
+    ///   `rls_predicate_present` は [`Self::new`] と同じ理由で常に `false`。
     pub fn new_grouped_by_columns(
         table: String,
         items: Vec<BoundAggregateItem>,
@@ -8626,36 +8462,23 @@ impl BoundAggregate {
     }
 }
 
-/// 集計項目 1 つの引数（[`crate::sql::allowlist::AggregateArg`]）を `schema` と
-/// 照合し、[`AggregateInput`] へ解決する（TASK-166・SQL-13）。列名解決の優先順位
-/// （実カラム＞疑似列 `id`）は [`bind_in_session`] の投影束縛・
-/// `sql::udf_call::bind_expr_in` と揃える（Issue #56 レビュー指摘で確立した既存
-/// 規約）。
+/// 集計項目 1 つの引数（[`crate::sql::allowlist::AggregateArg`]）を `schema` と照合し、
+/// [`AggregateInput`] へ解決する（SQL-13）。列名解決の優先順位（実カラム＞疑似列 `id`）は
+/// [`bind_in_session`] の投影束縛・`sql::udf_call::bind_expr_in` と揃える。
 ///
-/// 型ごとの受理・拒否は以下（対象ビヘイビア: SQL-13。Issue #892 で
-/// `INTEGER`/`BIGINT`/`REAL`/`DOUBLE PRECISION`/`NUMERIC` の `SUM`/`AVG`/
-/// `MIN`/`MAX`・`DATE`/`TIMESTAMP` の `MIN`/`MAX` を追加受理した）:
-/// - `*`（`COUNT` 限定。構文層が既に強制済み）→ [`AggregateInput::AllVisible`]
-/// - `id` → `COUNT` は [`AggregateInput::AllVisible`]、それ以外は
-///   [`AggregateInput::IdU64`]
-/// - `TEXT` 列 → `SUM`/`AVG` は型不整合（`22000`）、それ以外は
-///   [`AggregateInput::TextColumn`]
-/// - `INTEGER`/`BIGINT`/`REAL`/`DOUBLE PRECISION`/`NUMERIC` 列 → すべての
-///   集計関数を受理（[`AggregateInput::IntegerColumn`] 等）
-/// - `DATE`/`TIMESTAMP` 列 → `COUNT`・`MIN`/`MAX` を受理、`SUM`/`AVG` は
-///   `42883`（Issue #1186。式でも同じ）
-/// - `VECTOR` 列（裸の列参照）→ `COUNT` は [`AggregateInput::VectorColumnPresence`]
-///   （非 NULL 行のみ数える）、`SUM` は [`AggregateInput::VectorColumn`]（SQL-72 (3)・
-///   Issue #2038）、それ以外は `42883`（Issue #1349）
-/// - `TEXT`・`BOOLEAN`・`ARRAY`・`BYTEA`・`JSON`／`JSONB`・`ENUM`・`UUID` 列 →
-///   `COUNT` は受理、`SUM`/`AVG`（`TEXT` 以外は `MIN`/`MAX` も）は `42883`
-///   （Issue #1349。該当シグネチャの関数が無い）
+/// - `*`（`COUNT` 限定。構文層が強制済み）→ [`AggregateInput::AllVisible`]
+/// - `id` → `COUNT` は [`AggregateInput::AllVisible`]、それ以外は [`AggregateInput::IdU64`]
+/// - `TEXT` 列 → `SUM`/`AVG` は型不整合（`22000`）、それ以外は [`AggregateInput::TextColumn`]
+/// - 数値列（`INTEGER`/`BIGINT`/`REAL`/`DOUBLE PRECISION`/`NUMERIC`）→ すべての集計関数を受理
+/// - `DATE`/`TIMESTAMP` 列 → `COUNT`・`MIN`/`MAX` を受理、`SUM`/`AVG` は `42883`（式でも同じ）
+/// - `VECTOR` 列（裸の列参照）→ `COUNT` は [`AggregateInput::VectorColumnPresence`]（非 NULL 行のみ）、
+///   `SUM` は [`AggregateInput::VectorColumn`]（SQL-72 (3)）、それ以外は `42883`
+/// - `BOOLEAN`・`ARRAY`・`BYTEA`・`JSON`／`JSONB`・`ENUM`・`UUID` 列 → `COUNT` は受理、
+///   `SUM`/`AVG`（`TEXT` 以外は `MIN`/`MAX` も）は `42883`（該当シグネチャの関数が無い）
 /// - 上記以外の識別子 → 未知の列（`22000`）
-/// - 複合式（`Expr::Call`・`Expr::Binary`・`Expr::Number`）→
-///   `sql::udf_call::bind_expr` に委譲し、`Scalar` 型のみ
-///   [`AggregateInput::ScalarExpr`] として受理、`Text`/`Bool` 式の
-///   `SUM`/`AVG`・`Bool`/`Vector` 式の `MIN`/`MAX` は `42883`（Issue #1349）、
-///   `Vector` 式の `SUM`/`AVG` は要素ごとの集約として受理（SQL-72 (3)・Issue #2038・#2039）、
+/// - 複合式（`Expr::Call`・`Expr::Binary`・`Expr::Number`）→ `sql::udf_call::bind_expr` に委譲し、
+///   `Scalar` 型のみ [`AggregateInput::ScalarExpr`]。`Text`/`Bool` 式の `SUM`/`AVG`・`Bool`/`Vector`
+///   式の `MIN`/`MAX` は `42883`、`Vector` 式の `SUM`/`AVG` は要素ごとの集約（SQL-72 (3)）、
 ///   その他の非スカラー式は型不整合（`22000`）
 fn resolve_aggregate_input(
     func: crate::sql::allowlist::AggregateFunc,
@@ -9819,8 +9642,8 @@ fn resolve_count_distinct_input(
 /// constructor が無いため、クレート外からの到達は現状
 /// [`crate::sql::allowlist::validate_sql`]（SQL テキスト経由）のみ。
 ///
-/// 公開 API は常に全値検証を行う（ENUM ラベルの語彙照合を含む。PR #1012
-/// codex-review P1 指摘対応: 検証省略フラグは公開シグネチャへ露出しない）。
+/// 公開 API は常に全値検証を行う（ENUM ラベルの語彙照合を含む。検証省略フラグは
+/// 公開シグネチャへ露出しない）。
 /// Prepared Describe 専用の縮退経路は crate 内限定の
 /// [`bind_aggregate_with_dummy_flags`] が担う。
 pub fn bind_aggregate(
@@ -9838,7 +9661,7 @@ pub fn bind_aggregate(
 /// 経由の Prepared Describe（Bind 前・ダミー値束縛済み）だけであり、フラグは
 /// `core.rs::PreparedSql` が Parse 時点の元トークン列から計算した値に限る
 /// （クレート外から任意のフラグを渡して ENUM ラベル検証を省略させる経路を
-/// 作らないため `pub(crate)` に留める。PR #1012 codex-review P1 指摘対応）。
+/// 作らないため `pub(crate)` に留める）。
 pub(crate) fn bind_aggregate_with_dummy_flags(
     stmt: &crate::sql::allowlist::ValidatedAggregate,
     schema: &TableSchema,
@@ -9865,15 +9688,10 @@ pub(crate) fn bind_aggregate_with_dummy_flags(
     let mut item_asts: Vec<&crate::sql::allowlist::AggregateItem> = Vec::new();
     let mut projection = Vec::with_capacity(stmt.items().len());
     // `GROUP BY` 列に SELECT リストで `AS` エイリアスが付いた場合の実効名一覧
-    // （`ORDER BY`/`HAVING` がこれらのエイリアスを参照できるよう
-    // `bind_group_by_clause` へ渡す。PR #230 Bugbot 指摘対応: `resolve_target` が
-    // 生の列名にしか一致しないと、SELECT リストの実効名であるはずのエイリアスが
-    // `ORDER BY` から unknown 扱いされる。PR #230 codex-review P1 指摘対応:
-    // `SELECT lang AS a, lang AS b, ...` のように同一 `GROUP BY` 列を複数回
-    // 別名で射影できるため、単一 `Option<String>` では後勝ちで先のエイリアスが
-    // 失われる。全エイリアスを保持する。SQL-25 (d) で複数列化: どのキー番号
-    // （`group_by_columns` の添字）に付けられたエイリアスかを保持するため
-    // `Vec<(usize, String)>` にする）。
+    // （`ORDER BY`/`HAVING` がこれらを参照できるよう `bind_group_by_clause` へ渡す。
+    // `SELECT lang AS a, lang AS b, ...` のように同一 `GROUP BY` 列を複数回別名で射影できるため、
+    // 全エイリアスを保持する。どのキー番号〔`group_by_columns` の添字〕に付いたかを持つ
+    // `Vec<(usize, String)>`。SQL-25 (d)）。
     let mut group_key_aliases: Vec<(usize, String)> = Vec::new();
     // 集計式項目（Issue #1541）。`GROUP BY` キー確定後に束縛するため位置と材料を保持する。
     struct PendingProjectionExpr {
@@ -10363,8 +10181,7 @@ fn bind_aggregate_projection_expr(
 /// 異なりランキング段固有のフィールド（`ranking`・`mode`・`evaluation_order`）を
 /// 持たない（[`crate::sql::allowlist::ValidatedScan`] のドキュメント参照）。
 ///
-/// フィールドは `pub(crate)` のまま公開しない（`BoundStatement` と同じ作法。
-/// PR #188 レビュー指摘対応の方針を踏襲）。クレート外からはアクセサーメソッド
+/// フィールドは `pub(crate)` のまま公開しない（`BoundStatement` と同じ作法）。クレート外からはアクセサーメソッド
 /// 経由で読み取り、[`Self::new`] 経由で構築する（TASK-186・NOSQL-3。SQL テキストを
 /// 経由しない直接束縛の入口）。
 #[derive(Debug, Clone, PartialEq)]
@@ -10536,8 +10353,7 @@ fn resolve_order_kind(ty: &ColumnType) -> Option<OrderKind> {
 /// [`crate::sql::allowlist::ScalarOrderKey`] 列を `schema` と照合して
 /// [`BoundOrderKey`] 列へ束縛する（Issue #915・SQL-25）。列名の解決は
 /// [`bind_projection`] の `Projection::Columns` 分岐と同じ優先順位
-/// （カタログ上の実カラムを疑似列 `id` より優先して照合する。Issue #56
-/// レビュー指摘対応の方針を踏襲）。未知列・並べ替え不能な型はいずれも
+/// （カタログ上の実カラムを疑似列 `id` より優先して照合する）。未知列・並べ替え不能な型はいずれも
 /// `SqlSurfaceError::InvalidInput`（`22000`）で拒否する。
 fn bind_scalar_order_by(
     order_by: &[ScalarOrderKey],
@@ -13020,9 +12836,8 @@ fn resolve_group_reference<S: AsRef<str>>(
 /// 実効名（`item.name`）、いずれかの `GROUP BY` 列名そのもの、または SELECT
 /// リストでそのキーに付けた `group_key_aliases`（キー番号ごとの全エイリアス）
 /// のいずれかに解決する（これらのエイリアスは SELECT リストの実効名であり
-/// `ORDER BY` から参照できて然るべきため。PR #230 Bugbot 指摘対応。同一
-/// `GROUP BY` 列を複数回別名で射影できるため複数保持する。PR #230
-/// codex-review P1 指摘対応）。複数キーに一致する識別子（例: 2 つのキーへ同じ
+/// `ORDER BY` から参照できて然るべきため。同一
+/// `GROUP BY` 列を複数回別名で射影できるため複数保持する）。複数キーに一致する識別子（例: 2 つのキーへ同じ
 /// 別名を付けた場合）・キーと集計項目の双方に一致する識別子はいずれも曖昧
 /// として `22000` で拒否する（§計画 3.2）。
 #[allow(clippy::too_many_arguments)]
@@ -13234,7 +13049,7 @@ fn bind_group_by_clause(
                                 };
                             let rewritten = rewrite_group_row_idents(expr, &resolve_item)?;
                             // 投影側と同じ精密な行スキーマ・束縛（整数除算等を保つ）で評価し、
-                            // 序数キーの順序を出力列の値と一致させる（Issue #1792 レビュー指摘）。
+                            // 序数キーの順序を出力列の値と一致させる。
                             let (bound, ty, _) =
                                 crate::sql::udf_call::bind_aggregate_projection_expr_top(
                                     &rewritten,
@@ -14164,7 +13979,6 @@ mod tests {
 
     #[test]
     fn binds_real_id_column_over_pseudo_column_when_schema_declares_it() {
-        // Issue #56 レビュー指摘対応（P1/Medium: User id column is shadowed）:
         // カタログ上に実カラム `id`（`ColumnType::Text`）が存在する場合、
         // `SELECT id` は行キー疑似列ではなくその実カラムへ束縛されなければならない。
         let schema = TableSchema::new(
@@ -15363,7 +15177,7 @@ mod tests {
         );
     }
 
-    // --- Issue #997（オーナー判断の改訂 2026-09-27）: DmlLimits・
+    // --- DmlLimits・
     // check_dml_affected_rows_with_limit・validate_dml_row_limit
     // （既定は上限なし＝`None`。CLI 明示指定時のみ `Some` で有効化） ---------
 
@@ -15391,8 +15205,7 @@ mod tests {
 
     #[test]
     fn dml_limits_default_is_unset_no_cap() {
-        // オーナー判断の改訂（2026-09-27）: 汎用 RDB との整合のため既定は
-        // 上限なし。旧既定値 1,000 は CLI 明示指定時のみ意味を持つ。
+        // 汎用 RDB との整合のため既定は上限なし（上限は CLI 明示指定時のみ）。
         let limits = DmlLimits::default();
         assert_eq!(limits.max_affected_rows, None);
         assert_eq!(limits.max_insert_rows_per_statement, None);
@@ -15513,7 +15326,7 @@ mod tests {
     #[test]
     fn max_dml_row_limit_matches_max_scanned_rows() {
         // 上限は総走査行数上限（`tenant::MAX_SCANNED_ROWS`）と同値であること
-        // （オーナー判断 2026-09-27）を固定し、値のドリフトを検知する。
+        // を固定し、値のドリフトを検知する。
         assert_eq!(MAX_DML_ROW_LIMIT, crate::tenant::MAX_SCANNED_ROWS);
     }
 
@@ -15571,7 +15384,7 @@ mod tests {
                 assert_eq!(f.path_column_index, 1);
                 assert_eq!(f.body_column_index, 2);
                 // `path`/`body`/VECTOR 列の位置は本文全文を保持しない
-                // （チャンク数分の複製増幅の防止。codex-review P1 指摘・PR #221）。
+                // （チャンク数分の複製増幅の防止）。
                 assert_eq!(
                     f.template_values.get(f.vector_column_index),
                     Some(&crate::row_codec::Value::Null)
@@ -17209,7 +17022,7 @@ mod lag_lead_declared_type_tests {
 
     /// 型なしの裸の `NULL` 値（直接構築 AST。字句段は第 1 引数の `NULL` を列参照とするため
     /// SQL テキストからは到達しない）は、既定値の整数型に揃えて BIGINT 列・疑似列 `id` を
-    /// 宣言型のまま運ぶ（式層＝f64 へ落とさない。Issue #1881 のレビュー指摘の回帰）。
+    /// 宣言型のまま運ぶ（式層＝f64 へ落とさない）。
     #[test]
     fn untyped_null_value_aligns_with_integer_default() {
         let s = pseudo_schema();

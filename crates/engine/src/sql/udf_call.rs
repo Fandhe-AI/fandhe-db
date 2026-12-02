@@ -1,24 +1,20 @@
 //! 宣言的 UDF 呼び出しの式層（TASK-79、対象ビヘイビア: SQL-9。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-79・`docs/spec/04-behavior/sql-surface.md` SQL-9）。
 //!
-//! 責務境界: `CREATE FUNCTION <name>(<params>) AS <expr>` で定義した宣言的 UDF を、
-//! `SELECT` の結果列・`WHERE` 条件のいずれの位置からも単一文で呼び出せるようにする
-//! ための式 AST（[`Expr`]、`allowlist::Parser` が構築する構文情報のみを持つ）、
-//! セッション単位のレジストリ（[`UdfRegistry`]）、意味論的な束縛・インライン展開
-//! （[`bind_expr`]）、行コンテキストでの評価（[`eval`]）を提供する。
+//! `CREATE FUNCTION <name>(<params>) AS <expr>` で定義した宣言的 UDF を、`SELECT` の結果列・`WHERE` 条件の
+//! いずれの位置からも単一文で呼び出せるようにする。式 AST（[`Expr`]）、セッション単位のレジストリ
+//! （[`UdfRegistry`]）、束縛・インライン展開（[`bind_expr`]）、行コンテキストでの評価（[`eval`]）を提供する。
 //!
-//! - 構文（`Expr`）は `sql::allowlist::Parser` が組み立て、列名・関数名の意味論的な
-//!   妥当性は検証しない（許可リスト層の既存分業を踏襲）。
-//! - 束縛（[`bind_expr`]）は `sql::parser` の束縛段から呼ばれ、列参照の解決・
-//!   関数名の解決（組み込み／登録済み UDF）・静的型検査・UDF 本体のインライン展開を
-//!   行う。展開後は [`BoundExpr`]（レジストリを参照しない自己完結した木）になる。
-//! - 評価（[`eval`]）は `sql::exec` の RLS→SCALAR 段のフック（結果列・`WHERE` の
-//!   両方から呼ばれる）・投影段から呼ばれる。可視行（RLS-8 の暗黙適用を通過した行）
-//!   にしか到達しない前提を [`eval`] 自体は検査しない（呼び出し元の契約）。
+//! - 構文（`Expr`）は `sql::allowlist::Parser` が組み立て、列名・関数名の意味論的な妥当性は検証しない。
+//! - 束縛（[`bind_expr`]）は `sql::parser` の束縛段から呼ばれ、列参照の解決・関数名の解決（組み込み／
+//!   登録済み UDF）・静的型検査・UDF 本体のインライン展開を行う。展開後は [`BoundExpr`]
+//!   （レジストリを参照しない自己完結した木）になる。
+//! - 評価（[`eval`]）は `sql::exec` の RLS→SCALAR 段のフック・投影段から呼ばれる。可視行（RLS-8 の
+//!   暗黙適用を通過した行）にしか到達しない前提を [`eval`] 自体は検査しない（呼び出し元の契約）。
 //!
 //! untrusted な SQL 入力を扱うため `unwrap`/`expect`/添字アクセス `[]` を使わない
-//! （`.claude/rules/coding-rust.md`）。0 除算・非有限値（NaN/∞）の生成は行単位で
-//! fail-closed に拒否し、黙って 0 や NULL へ丸めない（security.md「不安全な設計」）。
+//! （`.claude/rules/coding-rust.md`）。0 除算・非有限値（NaN/∞）の生成は行単位で fail-closed に
+//! 拒否し、黙って 0 や NULL へ丸めない（security.md「不安全な設計」）。
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -102,17 +98,11 @@ const MAX_EXACT_F64_INT: u64 = 1u64 << 53;
 /// ことで、大きな整数リテラルが精度欠落によって別の値と黙って同一視されるのを
 /// 防ぐ（fail-closed。security.md「不安全な設計」対応）。
 pub(crate) fn parse_number_literal(raw: &str) -> Result<f64, SqlSurfaceError> {
-    // `sql::lexer::lex_number`（Issue #885・D5）は `NUMERIC` 列の受理文法に
-    // 合わせ、末尾ドット付き整数（`1.` 形。小数部が空）も 1 トークンとして
-    // 生成するようになった。この形は数学的には整数だが、桁だけを見る
-    // `bytes().all(is_ascii_digit)` 判定はドットの分だけ弾いてしまい、
-    // 2^53 を超える値（`9007199254740993.` 等）が exactness ガードを
-    // 素通りして下の `raw.parse::<f64>()` で無音に丸められる（Cursor Bugbot
-    // 指摘・PR #1020）。末尾ドットを取り除いた残りが 1 桁以上の数字のみで
-    // あれば、同じ整数として exactness 判定の対象に含める。
-    // Issue #1183: NoSQL の `filter`（JSON の `NegInt`）は負数の生テキスト
-    // （`-9007199254740993` 等）をそのまま渡すため、先頭の `-` を除いた絶対値にも
-    // 同じ exactness 判定を適用する（負の数値リテラルは構文段で `-n` の文字列へ畳まれて渡る。Issue #1430）。
+    // 末尾ドット付き整数（`1.` 形。`sql::lexer::lex_number`・Issue #885）も数学的には整数で、
+    // 桁だけを見る判定ではドットの分だけ弾かれ、2^53 超の値が exactness ガードを素通りして
+    // 下の `raw.parse::<f64>()` で無音に丸められる。末尾ドットを除いた残りが 1 桁以上の
+    // 数字のみなら整数として判定する。NoSQL `filter` の負数の生テキスト（Issue #1183。
+    // 構文段は負の数値リテラルを `-n` の文字列へ畳んで渡す。Issue #1430）は先頭の `-` を除いた絶対値で判定する。
     let abs_raw = match raw.strip_prefix('-') {
         Some(unsigned) if !unsigned.is_empty() => unsigned,
         _ => raw,
@@ -142,7 +132,7 @@ pub(crate) fn parse_number_literal(raw: &str) -> Result<f64, SqlSurfaceError> {
     }
     // 小数表記（`9007199254740993.0`）・指数表記（`9.007199254740993e15`）でも、値が
     // 数学的に整数なら同じ exactness 判定を丸め変換の前に適用する（NoSQL `filter` が
-    // JSON の生数値を渡すため到達する。Issue #1183・codex-review P1）。
+    // JSON の生数値を渡すため到達する。Issue #1183）。
     if integral_decimal_exceeds_exact_f64(abs_raw) {
         return Err(SqlSurfaceError::numeric_out_of_range(
             "integer literal exceeds the range that can be exactly represented",
@@ -2774,7 +2764,7 @@ pub(crate) fn is_foldable_builtin(f: BuiltinFn) -> bool {
 /// 可変長の `concat` は `Concat2` の左畳み込みに展開されるのでこのバッファを使わない）。
 /// `sql::expr_program::ExprStep::Builtin` の実行時、この上限個数の固定配列
 /// （ヒープ確保なし）へ引数を積んでから [`apply_builtin`] を呼ぶために使う
-/// （PR #373 codex-review 指摘対応・追加 `Vec` 確保の排除）。新しい組み込み関数を
+/// （追加 `Vec` 確保の排除）。新しい組み込み関数を
 /// 追加してこの上限を超える arity になる場合はここも合わせて引き上げる
 /// （`builtin_arities_fit_max_arity` で全 [`BuiltinFn`] 網羅的に検証する）。
 pub(crate) const MAX_BUILTIN_ARITY: usize = 3;
@@ -2830,23 +2820,17 @@ fn check_builtin_arity(name: &str, n: usize) -> Result<(), SqlSurfaceError> {
 /// 等）・組み込み関数名・集計関数名（`allowlist::is_aggregate_function_name`。
 /// TASK-166・SQL-13）と衝突する UDF 名を拒否するための一覧。名前空間を一本化する
 /// ことで「同じ字面が場所により異なる意味を持つ」曖昧さを構造的に排除する
-/// （集計関数名を含めない版では `CREATE FUNCTION min(...)` が成功したまま
-/// `SELECT min(id)` が集計として実行され、当該 UDF が呼び出し不能になる不整合が
-/// あった。Cursor Bugbot 指摘対応・PR #229）。
+/// （集計関数名を含めないと `CREATE FUNCTION min(...)` が成功したまま
+/// `SELECT min(id)` が集計として実行され、当該 UDF が呼び出し不能になる）。
 pub(crate) fn is_reserved_function_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    // `CASE`／`COALESCE`／`NULLIF`（対象ビヘイビア: SQL-26。Issue #921）は式文法の
-    // 専用ノード（`Expr::Case`／`Expr::Coalesce`／`Expr::NullIf`）として解析される
-    // ため、同名の UDF を許すと呼び出し不能な定義が登録できてしまう（`CASE` は
-    // `parse_primary_expr` が `'('` の有無を見ず常に文脈的キーワードとして
-    // 消費するため、`case(...)` という呼び出し形は `WHEN` を期待する CASE
-    // 構文解析へ吸われて `42601` になる。`is_reserved_function_name` docs の
-    // 既存 `min`/`集計` と同じ理由。Bugbot 指摘対応）。
+    // `CASE`／`COALESCE`／`NULLIF`（SQL-26・Issue #921）は式文法の専用ノードとして解析されるため、
+    // 同名の UDF を許すと呼び出し不能な定義が登録できてしまう（`CASE` は `'('` の有無を見ず文脈的
+    // キーワードとして消費され、`case(...)` は `42601` になる。上の `min`/集計と同じ理由）。
     //
-    // `ANY`／`SOME`／`ALL`（Issue #1603・TABLE-35 ポインタ）は量化比較の量化子として
-    // 構文解析され、量化子の位置以外の関数呼び出し形は `42601` で拒否される。同名の UDF を
-    // 許すと呼び出せない定義が登録でき、既存の同名 UDF の呼び出しも壊れるため予約する
-    // （互換性変更。`docs/design/implementation-status.md` の Issue #1603 節に記載）。
+    // `ANY`／`SOME`／`ALL`（Issue #1603・TABLE-35）は量化比較の量化子として構文解析され、量化子の位置以外の
+    // 関数呼び出し形は `42601` で拒否される。同名の UDF を許すと呼び出せない定義が登録でき、既存の
+    // 同名 UDF の呼び出しも壊れるため予約する（`docs/design/implementation-status.md` の Issue #1603 節）。
     matches!(
         upper.as_str(),
         "VISIBLE"
@@ -4978,20 +4962,13 @@ fn count_bound_nodes(expr: &BoundExpr) -> usize {
 }
 
 /// 既に束縛済みの `BoundExpr` 部分木が内部に持つ `CASE`／`COALESCE`／`NULLIF` の
-/// 最大入れ子段数を数える（対象ビヘイビア: SQL-26。Issue #921 レビュー指摘対応）。
+/// 最大入れ子段数を数える（対象ビヘイビア: SQL-26。Issue #921）。
 ///
-/// `BindEnv::case_nesting` は束縛「実行中」の構文木を辿る間だけ有効なカウンタで
-/// あり、UDF 呼び出しの実引数はそれ自身の呼び出し元コンテキストで一度束縛
-/// し終えた時点でカウンタが呼び出し前の段数へ戻る（[`bind_with_case_nesting`]）。
-/// そのため `bind_call` が実引数を束縛済み `BoundExpr` として `env.params` へ
-/// 格納したあと、UDF 本体側で `Expr::Ident`（パラメータ参照）を介してその部分木を
-/// まるごと展開すると、呼び出し元での「実引数単体としては上限内」だった入れ子と
-/// 展開先（本体側で既に `CASE`/`COALESCE`/`NULLIF` の内側にいる場合の現在段数）の
-/// 入れ子が合算され、どちらの計測時点でも `MAX_CASE_NESTING` 超過として観測され
-/// ないまま実効ネストだけが上限を超えてすり抜けうる。この関数で展開対象の部分木
-/// が持つ最大追加段数を求め、`bind_expr_in` の `Expr::Ident` 分岐で
-/// `env.case_nesting`（展開先での現在段数）に加算した和を検査することで、
-/// UDF 引数展開後の実効ネストを直接検査する。
+/// `BindEnv::case_nesting` は束縛中の構文木を辿る間だけ有効で、UDF 呼び出しの実引数は束縛し終えた
+/// 時点で呼び出し前の段数へ戻る（[`bind_with_case_nesting`]）。実引数を束縛済み `BoundExpr` として
+/// `env.params` へ格納し、UDF 本体の `Expr::Ident` で展開すると、実引数単体の入れ子と展開先の現在段数が
+/// 合算されず `MAX_CASE_NESTING` を超えてすり抜けうる。この関数が求める最大追加段数を `bind_expr_in` の
+/// `Expr::Ident` 分岐で `env.case_nesting` に加えた和を検査し、展開後の実効ネストを直接検査する。
 fn max_bound_case_nesting(expr: &BoundExpr) -> usize {
     match expr {
         BoundExpr::Number(_)
@@ -6023,7 +6000,7 @@ pub(crate) fn expr_result_column_type(
         return Some(kind_column(*kind));
     }
     // `CASE`／`COALESCE`／`NULLIF`／`abs` は分岐・引数の型を透過した PostgreSQL の結果型
-    // （整数・real）を公告する（Issue #1812。従来は一律 double precision）。
+    // （整数・real）を公告する（Issue #1812）。
     if ty == ExprType::Scalar
         && matches!(
             expr,
@@ -6424,7 +6401,7 @@ thread_local! {
     /// 本体経由を含め）壁時計を読むかを、束縛の前後の差で判定する。束縛は同期・同一スレッド内で完結する。
     static CLOCK_TIMESTAMP_BINDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// 展開中の UDF 本体で、`clock_timestamp()` を含む実引数に束縛されたパラメータ名（小文字。
-    /// Issue #3279 のレビュー指摘）。束縛済み実引数は本体のパラメータ参照で複製されるだけで
+    /// Issue #3279）。束縛済み実引数は本体のパラメータ参照で複製されるだけで
     /// `clock_timestamp()` の束縛を通らないため、参照時に [`CLOCK_TIMESTAMP_BINDS`] を加算して
     /// 単純 CASE の被演算子判定へ伝える。UDF 呼び出しごとに差し替え・復元する（字句スコープ）。
     static CLOCK_PARAMS: std::cell::RefCell<std::collections::HashSet<String>> =
@@ -6728,15 +6705,11 @@ fn bind_nullif(
     env: &mut BindEnv<'_>,
     node_budget: &mut usize,
 ) -> Result<(BoundExpr, ExprType), SqlSurfaceError> {
-    // codex-review／Cursor Bugbot 指摘対応: この PR で `=` 演算子が
-    // `(Text, Text) => Bool`・`(Date/Timestamp, Date/Timestamp) => Bool`
-    // （`DATE`⋈`TIMESTAMP` は `DATE` 側を深夜 0 時の `TIMESTAMP` へ暗黙昇格）を
-    // 新たに受理するようになった（`bind_binary` 参照）が、`NULLIF(a, b)` は
-    // `a = b` と等価な意味論（PostgreSQL 互換。`docs/spec/04-behavior/
-    // sql-surface.md` SQL-26 の「PostgreSQL 互換」契約）を持つため、比較演算子と
-    // 同じ型の組を受理すべきである。`unify_branch_type` は完全一致の型統一
-    // （`CASE` の分岐型統一と共通）しか扱えないため、`DATE`⋈`TIMESTAMP` の
-    // 昇格は `bind_binary` の Eq 分岐と同じ規則をここで個別に適用する。
+    // `NULLIF(a, b)` は `a = b` と等価な意味論（PostgreSQL 互換。`docs/spec/04-behavior/
+    // sql-surface.md` SQL-26）を持つため、`=` 演算子（`bind_binary`）と同じ型の組
+    // （`(Text, Text)`・`(Date/Timestamp, Date/Timestamp)`）を受理する。`unify_branch_type` は
+    // 完全一致の型統一（`CASE` と共通）しか扱えないため、`DATE`⋈`TIMESTAMP` の昇格
+    // （`DATE` 側を深夜 0 時の `TIMESTAMP` へ）は `bind_binary` の Eq 分岐と同じ規則をここで適用する。
     bind_with_case_nesting(env, |env| {
         let (lhs_b, lhs_t) = bind_null_aware(lhs, env, node_budget)?;
         let (rhs_b, rhs_t) = bind_null_aware(rhs, env, node_budget)?;
@@ -7150,7 +7123,7 @@ pub(super) fn bind_expr_any(
                 // `env.case_nesting`。本体側で既に CASE/COALESCE/NULLIF の内側に
                 // いれば正）とは独立に計測されたものであり、単純な `bound.clone()`
                 // ではこの 2 つの段数が合算されずすり抜ける（`max_bound_case_nesting`
-                // のドキュメンテーションコメント参照。Issue #921 レビュー指摘対応）。
+                // のドキュメンテーションコメント参照。Issue #921）。
                 // 展開後の実効ネストを `env.case_nesting + 実引数内部の最大段数` として
                 // 直接検査し、`MAX_CASE_NESTING` 超過を fail-closed に拒否する。
                 let expanded_nesting = max_bound_case_nesting(bound);
@@ -7187,11 +7160,8 @@ pub(super) fn bind_expr_any(
             })?;
             // カタログ上の実カラムを疑似列 `id` より優先して照合する（`parser.rs` の
             // 投影束縛（`Projection::Columns`/`Items` の `SelectItem::Column`
-            // 分岐、Issue #56 レビュー指摘対応）と同じ優先順位に揃える。以前は
-            // `name == "id"` を先に判定していたため、テーブルが実カラム `id` を
-            // 宣言していても式内では常に行キー疑似列を参照してしまい、
-            // `SELECT id` と `SELECT id + 1` で参照対象が食い違っていた
-            // （codex-review PR #209 指摘）。
+            // 分岐、Issue #56）と同じ優先順位に揃える（`SELECT id` と `SELECT id + 1` で
+            // 参照対象が食い違わないよう、実カラム `id` を行キー疑似列より先に判定する）。
             if let Some((index, column)) = schema
                 .columns
                 .iter()
@@ -7209,8 +7179,7 @@ pub(super) fn bind_expr_any(
                         // 何らかの理由で崩れていた場合に誤った列の値で
                         // 黙って評価するのを防ぐため、ここでも重ねて検査し、
                         // スキーマ中の最初の VECTOR 列以外を参照する式は
-                        // fail-closed に拒否する（codex-review PR #209 指摘。
-                        // security.md「不安全な設計」対応）。
+                        // fail-closed に拒否する（security.md「不安全な設計」対応）。
                         let first_vector_index = schema
                             .columns
                             .iter()
@@ -7438,7 +7407,7 @@ pub(super) fn bind_expr_any(
                     op,
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
                 );
-            // codex-review 指摘対応（Issue #1812）: NUMERIC 算術の数値リテラルは、相手が NUMERIC
+            // NUMERIC 算術の数値リテラルは（Issue #1812）、相手が NUMERIC
             // 式なら `f64` 経由（`parse_number_literal` の 2^53 検証）を通さず `Decimal` へ直接
             // 束縛する（`sum(b) + 9007199254740993`）。そのため非リテラル側を先に束縛する。
             let literal_exact = |e: &Expr| -> Option<BoundExpr> {
@@ -8345,7 +8314,7 @@ fn classify_concat_operand(
 /// 種別を静的に決められない数値と CHECK 本体は `CAST` と同じく `0A000`。jsonb が絡む組は
 /// 従来経路（[`TextConcatBind::Fallback`]）、text と配列・bytea・vector・bit の組も同じく
 /// 従来経路へ流し、拒否 SQLSTATE は [`reject_concat_pair`] が決める（Issue #3277）。葉でないオペランドは必ず 1 回だけ束縛する
-/// （左結合の `||` 連鎖で部分木を二重に束縛すると束縛時間が指数的になるため。PR #3453 指摘）。
+/// （左結合の `||` 連鎖で部分木を二重に束縛すると束縛時間が指数的になるため）。
 fn try_bind_text_concat(
     lhs: &Expr,
     rhs: &Expr,
@@ -8962,7 +8931,7 @@ pub(crate) fn projection_kind(
             }
             return acc;
         }
-        // 結果型は比較演算子の解決と同じ昇格規則（codex-review 指摘対応）。整数同士は広い方、
+        // 結果型は比較演算子の解決と同じ昇格規則。整数同士は広い方、
         // 同種の `real` 同士は `real`、整数と `real`・倍精度・不明が混ざれば倍精度（`Other`）。
         (Expr::NullIf(l, r), BoundExpr::NullIf { lhs, rhs }) => {
             let a = projection_kind(l, lhs, schema);
@@ -9956,7 +9925,7 @@ fn bind_binary(
             // `json::jsonb_sort_key` が唯一の順序定義）。
             (ExprType::Json, ExprType::Json) => Ok((mk(op, l, r), ExprType::Bool)),
             // Issue #1408・SQL-24・ERR-2: 比較演算子が存在しない型の組（PostgreSQL の
-            // `operator does not exist`）は `42883`（従来は `42804`）。算術腕は据え置き。
+            // `operator does not exist`）は `42883`。
             _ => Err(SqlSurfaceError::undefined_function(
                 "operator does not exist: comparison operands must be both scalar, both text, both date/timestamp/timestamptz, both time, or both jsonb",
             )),
@@ -10760,16 +10729,11 @@ fn bind_concat(
             "function concat expects at least 1 argument, got 0",
         ));
     }
-    // codex-review P1 指摘対応: `CONCAT` は NULL 引数を空文字として扱い常に
-    // 非 NULL を返す契約（`apply_builtin` の `BuiltinFn::Concat2` 実装・
-    // `take_text_or_null_arg` 参照）だが、素の `bind_expr_in` は裸の
-    // `Expr::Null` を「型が決められない」として `0A000` で拒否するため
-    // （`Expr::Null` は `CASE`/`COALESCE`/`NULLIF` 以外の位置では拒否する設計。
-    // `bind_expr_in` 内の `Expr::Null` 腕のコメント参照）、`CONCAT(NULL, 'x')`
-    // が束縛段で拒否されてしまい実行時契約に到達できなかった。`CASE`/
-    // `COALESCE` と同じ [`bind_null_aware`] を使い、`Expr::Null` を型未確定の
-    // `BoundExpr::Null` として受理する（実行時は `ExprStep::ConstNull` →
-    // `take_text_or_null_arg` の NULL 分岐が空文字として扱う）。
+    // `CONCAT` は NULL 引数を空文字として扱い常に非 NULL を返す契約（`BuiltinFn::Concat2`・
+    // `take_text_or_null_arg`）だが、素の `bind_expr_in` は裸の `Expr::Null` を `0A000` で拒否する
+    // （`CASE`/`COALESCE`/`NULLIF` 以外の位置では型を決められない）。そのため `CASE`/`COALESCE` と同じ
+    // [`bind_null_aware`] で `Expr::Null` を型未確定の `BoundExpr::Null` として受理する
+    // （実行時は `ExprStep::ConstNull` → `take_text_or_null_arg` の NULL 分岐が空文字として扱う）。
     let mut bound_args = Vec::with_capacity(args.len());
     for a in args {
         let (b, ty) = bind_null_aware(a, env, node_budget)?;
@@ -10789,16 +10753,11 @@ fn bind_concat(
             detail: "concat argument list unexpectedly empty after validation".to_string(),
         });
     };
-    // codex-review P2 指摘対応: 左畳み込みは引数 1 個につき最大 1 個の
-    // `BoundExpr::Builtin { f: Concat2, .. }` ラッパーノードを新規生成するが、
-    // 元の `for a in args { bind_expr_in(...) }` ループは各引数それ自身の
-    // ノード数しか `node_budget` へ課金しておらず、この畳み込みで追加生成
-    // されるラッパーノード自体は未計上だった。`CONCAT(a, b, c, ...)` を多数の
-    // 引数で呼ぶと、束縛結果のノード数が `MAX_EXPR_NODES`（式ノード数上限）を
-    // 実際には超えているのに検査をすり抜けうる（security.md「不安全な設計｜
-    // 無制限リソース確保（DoS）」対応）。ラッパーノードを 1 個生成するたびに
-    // 確保前に `node_budget` から差し引き、超過は他の経路と同じ
-    // `payload_too_large`（`54000`）で fail-closed に拒否する。
+    // 左畳み込みは引数 1 個につき最大 1 個の `BoundExpr::Builtin { f: Concat2, .. }` ラッパーノードを
+    // 生成するが、各引数の束縛は引数自身のノード数しか `node_budget` へ課金しない。ラッパー分を
+    // 課金しないと、多数の引数の `CONCAT(a, b, c, ...)` が `MAX_EXPR_NODES` を超えても検査をすり抜ける
+    // （security.md「不安全な設計｜無制限リソース確保（DoS）」）。ラッパーを生成するたびに確保前に
+    // 差し引き、超過は `payload_too_large`（`54000`）で fail-closed に拒否する。
     let mut charge_one_node = || -> Result<(), SqlSurfaceError> {
         *node_budget = node_budget
             .checked_sub(1)
@@ -10816,10 +10775,7 @@ fn bind_concat(
             }
         }
         Some(second) => {
-            // `first` はここで 1 回だけ最初のラッパーノードへ move する
-            // （複製しない。旧実装の `fold` はクロージャに `first` を参照
-            // キャプチャしていたため 1 回目の反復でのみ `first.clone()` が
-            // 必要だったが、この明示ループ構造では `first` を直接 move できる）。
+            // `first` はここで 1 回だけ最初のラッパーノードへ move する（複製しない）。
             charge_one_node()?;
             let mut acc = BoundExpr::Builtin {
                 f: BuiltinFn::Concat2,
@@ -10872,16 +10828,10 @@ fn bind_date_part_or_trunc(
             "function {lower_name} expects 2 argument(s), got 1"
         ))
     })?;
-    // codex 指摘対応（PR #1120）: 本 ADR の「NULL 入力はすべて strict」契約
-    // （`docs/design/datetime-scalar-functions.md`）は第 1 引数（field/unit）
-    // にも適用される。`bind_null_aware`（`CASE`/`COALESCE`/`NULLIF`/`CONCAT`
-    // と共有）で `Expr::Null` を型未確定の `BoundExpr::Null` として受理し、
-    // `field_ty` が `None`（裸の NULL）の場合は `DatePartField`／
-    // `DateTruncUnit::from_name` による field 名解決自体を行わず、結果型を
-    // 固定したまま無条件で `BoundExpr::Null` を返す（field が定まらない以上
-    // `BuiltinFn::DatePart`／`DateTrunc` のペイロードを構築できないため）。
-    // 第 2 引数（src）は型検査のため引き続き束縛する（strict 関数として、
-    // NULL でない側の型不正は変わらず bind 時エラーにする）。
+    // 「NULL 入力はすべて strict」契約（`docs/design/datetime-scalar-functions.md`）は第 1 引数
+    // （field/unit）にも適用される。`bind_null_aware` で裸の NULL を型未確定の `BoundExpr::Null` として
+    // 受理し、`field_ty` が `None` なら field 名解決を行わず（ペイロードを構築できない）、結果型を
+    // 固定したまま `BoundExpr::Null` を返す。第 2 引数（src）は型検査のため引き続き束縛する。
     let (field_bound, field_ty) = bind_null_aware(field_arg, env, node_budget)?;
     let result_ty = if lower_name == "date_part" {
         ExprType::Scalar
@@ -11164,7 +11114,7 @@ fn bind_zone_argument(
     node_budget: &mut usize,
 ) -> Result<BoundExpr, SqlSurfaceError> {
     // 裸の NULL は型未確定の NULL として受理し、評価時の strict 伝播で NULL にする
-    // （`date_part`／`date_trunc` と同じ。Issue #1576 レビュー指摘）。
+    // （`date_part`／`date_trunc` と同じ。Issue #1576）。
     let (bound, ty) = bind_null_aware(zone, env, node_budget)?;
     let Some(ty) = ty else { return Ok(bound) };
     if ty != ExprType::Text {
@@ -12357,11 +12307,8 @@ pub(crate) fn eval_with_scalars<'a>(
             // として評価する。`CASE`／`COALESCE` は選ばれない分岐を評価しない
             // （このモジュールの `Case`／`Coalesce` 分岐が短絡する）ため、
             // 実際に選択された枝が `VectorRef` を含む場合にのみ NULL が伝播する
-            // （codex-review P1 指摘対応: 未選択分岐に embedding 参照があるだけで
-            // 行全体を NULL 扱いにしていた旧実装の修正。呼び出し元の事前
-            // `references_embedding && dim == 0` ゲートは静的な式木走査で
-            // 選択されない分岐まで拾ってしまうため撤去し、この評価時点の判定へ
-            // 一本化した）。
+            // （呼び出し元の事前 `references_embedding && dim == 0` ゲートは静的な式木走査で
+            // 選択されない分岐まで拾うため置かず、この評価時点の判定に一本化している）。
             if embedding.is_empty() {
                 Ok(ExprValue::Null)
             } else {
@@ -12634,9 +12581,7 @@ pub(crate) fn eval_nullif<'a>(
                 Ok(ExprValue::Scalar(a))
             }
         }
-        // codex-review／Cursor Bugbot 指摘対応: `=` 演算子が `(Text, Text) =>
-        // Bool` を受理するようになったことに合わせ、`NULLIF` も TEXT 同士の
-        // 組を受理する（PostgreSQL 互換。`bind_nullif` 参照）。
+        // `=` 演算子と同じく TEXT 同士の組を受理する（PostgreSQL 互換。`bind_nullif` 参照）。
         (ExprValue::Text(a), ExprValue::Text(b)) => {
             if a == b {
                 Ok(ExprValue::Null)
@@ -12644,10 +12589,8 @@ pub(crate) fn eval_nullif<'a>(
                 Ok(ExprValue::Text(a))
             }
         }
-        // Cursor Bugbot 指摘対応（PR #1120）: `=` 演算子が `DATE`／`TIMESTAMP`
-        // 同士の比較を受理するようになったことに合わせ、`NULLIF` も同じ組を
-        // 受理する（`bind_nullif` 参照。`DATE`⋈`TIMESTAMP` は束縛時に昇格済み
-        // のためここでは同種同士のみを扱う）。
+        // `=` 演算子と同じく `DATE`／`TIMESTAMP` 同士の組を受理する（`bind_nullif` 参照。
+        // `DATE`⋈`TIMESTAMP` は束縛時に昇格済みのためここでは同種同士のみを扱う）。
         (ExprValue::Date(a), ExprValue::Date(b)) => {
             if a == b {
                 Ok(ExprValue::Null)
@@ -12709,7 +12652,7 @@ fn eval_builtin<'a>(
 /// `&mut [Option<ExprValue>]` スライスで受け取り、式木を再帰評価しない）。
 /// [`eval_builtin`]（再帰 `eval` 経由）と `sql::expr_program::ExprProgram::eval`
 /// （`ExprStep::Builtin`。明示スタックから arity 分 pop した値を、行ループの外で
-/// 確保済みの固定長配列へ積んで渡す。PR #373 codex-review 指摘対応・追加 `Vec`
+/// 確保済みの固定長配列へ積んで渡す。追加 `Vec`
 /// 確保の排除）の両方が本関数を共有することで、0 除算・非有限値（`f64`/`f32`
 /// 双方）の fail-closed 契約（`22000`）と `try_reserve_exact` による確保失敗時の
 /// `54000` 写像を 1 箇所に保つ（Issue #353）。引数はスライスの `Option::take`
@@ -14545,12 +14488,9 @@ mod tests {
 
     #[test]
     fn real_id_column_takes_precedence_over_pseudo_column() {
-        // codex-review PR #209 指摘対応: 実カラム `id`（TEXT 型）を宣言したスキーマで
-        // `id` を参照すると、`parser.rs` の投影束縛と同じ優先順位で実カラムが
-        // 解決される（黙って行キー疑似列 `BoundExpr::IdRef` へフォールバックしては
-        // ならない）。Issue #919・SQL-26 以降 TEXT 列参照は解禁されたため、
-        // 期待する解決結果は「エラー」から「`TextColumnRef`（`ExprType::Text`）」へ
-        // 変わった（優先順位そのものの回帰確認としての意味は維持する）。
+        // 実カラム `id`（TEXT 型）を宣言したスキーマで `id` を参照すると、`parser.rs` の投影束縛と
+        // 同じ優先順位で実カラム（`TextColumnRef`・`ExprType::Text`）が解決される（黙って行キー疑似列
+        // `BoundExpr::IdRef` へフォールバックしてはならない）。
         let schema = TableSchema::new(
             "docs",
             vec![
@@ -15046,7 +14986,7 @@ mod tests {
 
     /// [`apply_builtin`] がスライス（`&mut [Option<ExprValue>]`）で引数を受け取り、
     /// 呼び出し元が `Vec` を所有・生成する必要がないことを確認する
-    /// （PR #373 codex-review 指摘 2 対応）。固定長配列をスタックに確保し、
+    /// 固定長配列をスタックに確保し、
     /// スライスとして渡すだけで組み込み関数が評価できることを型レベルで示す
     /// 実行例。
     #[test]
@@ -15248,7 +15188,7 @@ mod tests {
     #[test]
     fn defining_and_calling_a_udf_named_after_an_unimplemented_non_deterministic_function_succeeds()
     {
-        // PR #1107 codex-review P1 是正の維持: 未実装の非決定的関数名（`random`）や、
+        // 未実装の非決定的関数名（`random`）や、
         // 括弧付き呼び出しが `Expr::Call` のまま残る `current_timestamp` という名前の UDF は
         // 従来どおり登録・呼び出せる。`now` 等の現在時刻関数名は Issue #1586（SQL-37）で
         // 予約名になった（次のテスト）。
@@ -15926,8 +15866,7 @@ mod tests {
 
     #[test]
     fn vector_ref_evaluates_to_null_when_embedding_is_empty() {
-        // codex-review P1 指摘の回帰テスト（Issue #921）: `embedding` が空スライス
-        // （`VECTOR` 列が NULL。呼び出し元は非 NULL なら実データ・NULL なら空
+        // `embedding` が空スライス（Issue #921。`VECTOR` 列が NULL。呼び出し元は非 NULL なら実データ・NULL なら空
         // スライスで揃えて渡す契約）の行では `VectorRef` 自体が NULL として
         // 評価される。`vec_norm(embedding)` のような builtin もこの NULL を
         // strict 関数契約（`apply_builtin`）でそのまま伝播する。
@@ -15944,14 +15883,10 @@ mod tests {
 
     #[test]
     fn case_selected_branch_without_embedding_reference_ignores_empty_embedding() {
-        // codex-review P1 指摘の回帰テスト（Issue #921）: `references_embedding`
-        // は式木全体を静的に走査するため、`CASE` の選ばれない分岐にだけ
-        // embedding 参照があるだけの式を「embedding を参照する式」と誤判定し、
-        // 旧実装はこの誤判定に基づき `dim == 0`（`embedding` が空スライス）の
-        // 行を無条件に NULL 扱いしていた。実際に選択される分岐（`THEN` 側）が
-        // embedding を一切参照しない場合は、`embedding` が空スライスでも
-        // 選ばれた分岐の値がそのまま返る必要がある（`Case` の短絡評価契約。
-        // 本モジュールの `eval` の `Case` 分岐参照）。
+        // `references_embedding` は式木全体を静的に走査するため、`CASE` の選ばれない分岐にだけ
+        // embedding 参照がある式も「embedding を参照する式」に数える（Issue #921）。実際に選択される
+        // 分岐（`THEN` 側）が embedding を参照しない場合は、`embedding` が空スライスでも選ばれた
+        // 分岐の値がそのまま返る必要がある（`Case` の短絡評価契約。`eval` の `Case` 分岐参照）。
         let expr = bound_case_expr(
             vec![(
                 BoundExpr::Binary {
