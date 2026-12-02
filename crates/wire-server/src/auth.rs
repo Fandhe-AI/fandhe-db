@@ -94,18 +94,11 @@ pub struct UserStore {
     auth_method: AuthMethod,
     /// 未知ユーザー向けモック検証子（[`scram::mock_verifier`]）の鍵。
     ///
-    /// P0 review 指摘（Issue #940 PR #1006）: 以前はロード済み全レコードの
-    /// ServerKey をファイル行順に連結して導出していたが、ユーザーストアの
-    /// 追加・削除・並べ替えや検証子更新の前後でこの値が変化してしまい、
-    /// 更新前後の `server-first` の salt を観測できるクライアントに
-    /// 未知ユーザーの登録有無を推測させる存在オラクルになっていた
-    /// （テナント境界: エラー時の存在情報漏えい違反）。修正後は
-    /// `UserStore::require_scram` の呼び出し元（`main.rs` の
-    /// `--scram-mock-key-file`）が渡す、ユーザーレコード集合から独立した
-    /// 外部秘密（プロセス再起動・ストア更新をまたいで運用者が同じ値を
-    /// 与え続ける限り不変）からのみ導出する。`Cleartext` モードでは
-    /// `None`（このフィールドを参照する `authenticate_scram` は
-    /// `ScramSha256` のときにしか呼ばれない）。
+    /// 外部秘密（`UserStore::require_scram` の呼び出し元 `main.rs` の
+    /// `--scram-mock-key-file` が渡す。運用者が同じ値を与え続ける限り不変）からのみ導出する。
+    /// ユーザーレコード集合から導出すると、ストア更新の前後で未知ユーザーの `server-first` の
+    /// salt が変わり、登録有無を推測させる存在オラクルになる（テナント境界: エラー時の存在情報漏えい）。
+    /// `Cleartext` モードでは `None`（参照する `authenticate_scram` は `ScramSha256` のときにしか呼ばれない）。
     scram_mock_key: Option<[u8; scram::KEY_LEN]>,
     /// DDL（`CREATE TABLE`・`DROP TABLE` 等）実行権限を持つ username 集合
     /// （SQL-23・TASK-202・TASK-203、Issue #899・#902。`--ddl-allowed-users`
@@ -215,7 +208,7 @@ impl UserStore {
     /// 起動失敗として扱う（fail-closed。実行時に初めて発覚させない）。
     ///
     /// PHC の Argon2id パラメータは [`argon2id::RECOMMENDED_PARAMS`]（[`dummy_phc`] が
-    /// 使う値）への完全一致のみを受理する（P0 review 指摘: 個々のレコードが
+    /// 使う値）への完全一致のみを受理する（個々のレコードが
     /// 「許容範囲内」の異なる m/t/p を持てると、レコードごとに実際の KDF 計算
     /// コストが変わり、未知ユーザー用のダミー PHC とのコスト差が
     /// `AUTH_FAILURE_DELAY` の固定遅延で吸収しきれない場合、応答時間からユーザーの
@@ -258,7 +251,7 @@ impl UserStore {
             // 4 番目のフィールドがあるのに SCRAM 検証子の接頭辞で始まらない
             // 行は、そもそも username・tenant_id に `:` が混入した 3 フィールド
             // 行の誤解釈である可能性が高いため `MalformedLine` として拒否する
-            // （review 指摘の再現ケース: `ali:ce:tenant-a:{phc}` のような行を
+            // （例: `ali:ce:tenant-a:{phc}` のような行を
             // 「tenant_id=ce, phc=tenant-a, scram_verifier=不正な検証子」と
             // 誤って受理しないための既存契約〔`:` 混入行の拒否〕を維持する）。
             if let Some(field) = scram_field {
@@ -283,7 +276,7 @@ impl UserStore {
             //     の運用上限内であることは
             //     `argon2id::tests::validate_params_accepts_recommended_params`
             //     で回帰確認済みのため、完全一致は自動的に上限内を意味する）
-            // (2) タイミング側チャネル対策（P0 review 指摘）: 個々のレコードが
+            // (2) タイミング側チャネル対策: 個々のレコードが
             //     異なる m/t/p を持てると、既知ユーザーの KDF コストが未知
             //     ユーザー用ダミー PHC（常に `RECOMMENDED_PARAMS`）と食い違い、
             //     `AUTH_FAILURE_DELAY` の固定遅延で吸収しきれない差が応答時間に
@@ -346,7 +339,7 @@ impl UserStore {
     /// 恒久的にログイン不能になる、というだけでなく、そのレコードだけ
     /// モック相当の扱いになりタイミング対称性が崩れるのを未然に防ぐ）。
     ///
-    /// `mock_key_secret`（P0 review 指摘・Issue #940 PR #1006）: 未知
+    /// `mock_key_secret`: 未知
     /// ユーザー向けモック検証子の鍵をここから導出する外部秘密。ユーザー
     /// レコード集合から独立しており、`--scram-mock-key-file`（`main.rs`）が
     /// 読んだファイルの生バイト列をそのまま渡す契約。運用者が同じ秘密
@@ -570,8 +563,7 @@ impl UserStore {
     }
 }
 
-/// [`UserStore::scram_mock_key`] の導出（P0 review 指摘・Issue #940 PR #1006 で
-/// 再設計）。ユーザーレコード集合から独立した外部秘密（`--scram-mock-key-file`
+/// [`UserStore::scram_mock_key`] の導出。ユーザーレコード集合から独立した外部秘密（`--scram-mock-key-file`
 /// の生バイト列）にドメインタグを付けて SHA-256 するのみで、ユーザーストアの
 /// 内容（ServerKey・行順）を一切参照しない。同じ秘密ファイルを使い続ける限り
 /// ストア更新・プロセス再起動をまたいで安定する（存在オラクル対策）。
@@ -615,27 +607,18 @@ pub(crate) fn dummy_phc() -> &'static str {
 /// cleartext password 認証を照合し、成功時は `engine::policy::PolicyContext` を返す。
 /// 返す `PolicyContext` の可視性は `Public` ＋ 自テナントの `Private`
 /// （RLS-11・TASK-195。[`session_policy_context`] 参照）。
-/// `handshake.rs` の接続ハンドラから呼ばれる（ポインタ: TASK-67・WIRE-3）。
-/// `http::session::issue`（`POST /v1/session`・TASK-174・HTTP-6。Issue #752）
-/// からも同じ関数がそのまま呼ばれ、固定遅延・ダミー KDF による対称性・
-/// `MAX_CONCURRENT_ARGON2_KDF` のブロッキングセマフォは SQL wire・NoSQL 表層の
-/// 両方で共有される（HTTP 側で `sleep` を追加する等の再実装はしない）。
+/// `handshake.rs` の接続ハンドラ（WIRE-3）と `http::session::issue`
+/// （`POST /v1/session`・HTTP-6）の両方から呼ばれ、固定遅延・ダミー KDF による対称性・
+/// `MAX_CONCURRENT_ARGON2_KDF` のセマフォは共有される（HTTP 側で再実装しない）。
 ///
-/// 失敗時は未知ユーザー・誤パスワードのいずれも [`dummy_phc`] を用いて実ユーザーと
-/// 同一コストの Argon2id 計算を必ず実行してから固定遅延 [`AUTH_FAILURE_DELAY`] 込みで
-/// `Err` を返し、早期 return によるタイミング差を作らない（列挙攻撃対策。ポインタ:
-/// WIRE-2, WIRE-3）。
+/// 失敗時は未知ユーザー・誤パスワードのいずれも [`dummy_phc`] で実ユーザーと同一コストの
+/// Argon2id 計算を実行してから [`AUTH_FAILURE_DELAY`] 込みで `Err` を返し、早期 return に
+/// よるタイミング差（列挙攻撃。WIRE-2, WIRE-3）を作らない。セマフォ待機も既知・未知とも
+/// 同一の `verify_phc` 経路を通るため、対称性を崩さない。
 ///
-/// `argon2id::MAX_CONCURRENT_ARGON2_KDF` による同時実行数の制限（review 指摘）は
-/// `hash_raw` 内部でブロッキング待機するが、既知ユーザー・未知ユーザーいずれも同一の
-/// `verify_phc` 経路（＝同一のセマフォ）を通るため、待機時間もタイミング対称性を
-/// 崩さない。
-///
-/// この対称性は、既知ユーザーの実レコードと未知ユーザー用 [`dummy_phc`] とで
-/// Argon2id パラメータが常に一致していることに依存する。`UserStore::load_from_file`
-/// が `argon2id::RECOMMENDED_PARAMS` への完全一致以外のレコードを起動時に拒否する
-/// ことでこれを保証する（P0 review 指摘: レコードごとのパラメータ差がタイミング
-/// 側チャネルになり得た）。
+/// この対称性は、実レコードと [`dummy_phc`] の Argon2id パラメータが常に一致していることに
+/// 依存する。`UserStore::load_from_file` が `argon2id::RECOMMENDED_PARAMS` への完全一致以外の
+/// レコードを起動時に拒否してこれを保証する（レコード別のパラメータ差はタイミング側チャネルになる）。
 pub fn verify(
     store: &UserStore,
     username: &str,
@@ -725,8 +708,7 @@ pub const DEFAULT_PARAMS: Params = argon2id::RECOMMENDED_PARAMS;
 #[cfg(test)]
 mod tests {
     /// テストごとに一意な一時ディレクトリを作り、`Drop`（panic 時の unwinding 含む）で
-    /// 削除するガード（Issue #1303）。従来は pid 単位の共有ディレクトリを作りっぱなしに
-    /// していた。`Deref<Target = Path>` なので `dir.join(..)` をそのまま使える。
+    /// 削除するガード。`Deref<Target = Path>` なので `dir.join(..)` をそのまま使える。
     /// 削除失敗はテストを失敗させず stderr へ出すのみ。
     struct TestDir(std::path::PathBuf);
 
@@ -877,11 +859,9 @@ mod tests {
         assert!(start.elapsed() >= AUTH_FAILURE_DELAY);
     }
 
-    /// レビュー指摘（Argon2id KDF の同時実行数上限）の再確認: `hash_raw` 内部の
-    /// セマフォで多数の `verify` 呼び出しが同時に待機しても、各呼び出しの
-    /// `elapsed` が `AUTH_FAILURE_DELAY` を下回ることはないこと（下限保証は
-    /// セマフォの待機時間が加算される方向にしか作用しないため、構造的に破れない
-    /// はずだが、実際の並行実行下で回帰確認する）。
+    /// `hash_raw` 内部のセマフォで多数の `verify` 呼び出しが同時に待機しても、
+    /// 各呼び出しの `elapsed` が `AUTH_FAILURE_DELAY` を下回らないこと
+    /// （待機時間は加算される方向にしか作用しないが、並行実行下で確かめる）。
     #[test]
     fn verify_min_delay_holds_under_concurrent_kdf_contention() {
         use std::sync::Arc;
@@ -968,7 +948,7 @@ mod tests {
     }
 
     /// 構文的には正しいが `m_cost_kib` が `RECOMMENDED_PARAMS` と一致しない PHC を
-    /// 起動時に拒否すること（レビュー指摘: `hash_raw` 呼び出し時まで検出されないと
+    /// 起動時に拒否すること（`hash_raw` 呼び出し時まで検出されないと
     /// OOM でプロセス全体が落ちるため、`load_from_file` の時点で fail-closed に
     /// する。現在は完全一致検証がこの範囲外検出も自動的に兼ねる）。
     #[test]
@@ -986,10 +966,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// レビュー指摘: `MAX_M_COST_KIB` を 2 GiB から 256 MiB へ引き下げた回帰確認。
-    /// 新上限をわずかに超える PHC も起動時に拒否されること（`RECOMMENDED_PARAMS`
-    /// への完全一致検証により、範囲外はすべて自動的に拒否される）。salt は下限
-    /// （8 バイト）以上の有効値にし、m_cost の検証だけを分離する。
+    /// `MAX_M_COST_KIB` をわずかに超える PHC も起動時に拒否されること
+    /// （`RECOMMENDED_PARAMS` への完全一致検証により、範囲外はすべて拒否される）。
+    /// salt は下限（8 バイト）以上の有効値にし、m_cost の検証だけを分離する。
     #[test]
     fn load_from_file_rejects_m_cost_above_reduced_ceiling() {
         let dir = TestDir::new("users");
@@ -1009,7 +988,7 @@ mod tests {
 
     /// 構文的には正しいが decode 後の hash フィールドが 4 バイト未満（`hash_raw` が
     /// 要求する `out_len >= 4` の下限を満たさない）の PHC を起動時に拒否すること
-    /// （レビュー指摘: この検証がないと load は通過し、`verify()` が常に
+    /// （この検証がないと load は通過し、`verify()` が常に
     /// `hash_raw` の `InvalidParam` で不一致扱いになり続け、恒久的なログイン不能に
     /// なるのを起動時に前倒しで検出する）。
     #[test]
@@ -1046,7 +1025,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// レビュー指摘の再現ケース: RFC 9106 の salt 下限（8 バイト以上）未満の salt を
+    /// RFC 9106 の salt 下限（8 バイト以上）未満の salt を
     /// 含む PHC を起動時に拒否すること（短 hash と同じ fail-closed の起動時検証）。
     #[test]
     fn load_from_file_rejects_salt_shorter_than_8_bytes() {
@@ -1065,7 +1044,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// レビュー指摘の再現ケース: hash フィールドが decode 後
+    /// hash フィールドが decode 後
     /// `argon2id::MAX_HASH_LEN`（64 バイト）を超える PHC を起動時に拒否すること
     /// （上限がないと、認証試行のたびに大きな出力バッファを確保し続ける経路になる）。
     #[test]
@@ -1088,7 +1067,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// レビュー指摘の再現ケース: salt フィールドが decode 後
+    /// salt フィールドが decode 後
     /// `argon2id::MAX_SALT_LEN`（64 バイト）を超える PHC を起動時に拒否すること
     /// （hash 上限と同じ形のリソース消費経路。上限がないと `compute_h0` が認証試行の
     /// たびに大きな `Vec` を確保し続ける）。
@@ -1277,7 +1256,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// P0 review 指摘の再発防止（Issue #940 PR #1006）: モック鍵はユーザー
+    /// モック鍵はユーザー
     /// レコード集合から独立しているため、同じ秘密ファイルを使う限り
     /// ユーザーストアの内容（行の追加・削除・並べ替え・検証子の更新）が
     /// 変わってもモック鍵は不変であること。

@@ -1,42 +1,23 @@
-//! COPY プロトコル（`COPY ... FROM STDIN`／`COPY (...) TO STDOUT`）のメッセージ層
-//! （Issue #939・WIRE-17・TASK-220）。
+//! COPY プロトコル（`COPY ... FROM STDIN`／`COPY (...) TO STDOUT`）のメッセージ層（WIRE-17・TASK-220）。
 //!
-//! 責務境界: 本モジュールは CopyIn／CopyOut サブプロトコルのフレーミング・
-//! 状態遷移のみを担う。行のレコード分割・フィールドデコード・束縛・INDEX-4
-//! 上限判定・commit はすべて `engine::sql::copy`（`EngineCore::begin_copy`／
-//! `commit_copy_in`）へ委譲する（第 2 の書き込み経路を作らない設計）。
+//! 責務境界: CopyIn／CopyOut のフレーミング・状態遷移のみを担う。行分割・フィールドデコード・束縛・
+//! INDEX-4 上限判定・commit はすべて `engine::sql::copy`（`EngineCore::begin_copy`／`commit_copy_in`）へ
+//! 委譲する（第 2 の書き込み経路を作らない）。
 //!
-//! 呼び出し文脈（拡張クエリ）: `extended_query::handle_execute` が COPY の portal を
-//! `simple_query::run_copy_statement`（`Finish::Continue`）経由で本モジュールへ委譲する
-//! （Issue #1760・WIRE-21 (2)）。拡張クエリでは `ReadyForQuery` を Sync が送るため、
-//! 本モジュールは `CommandComplete` または ErrorResponse だけを書く。失敗後の
-//! 回復（Sync まで後続メッセージを読み捨てて ReadyForQuery を返す）は
-//! `extended_query`／`handshake::post_auth_loop` の同期回復が担う（Issue #1761）。
+//! 呼び出し文脈: どちらも開始（CopyInResponse／CopyOutResponse）から終了（`CommandComplete`）までを 1 回の呼び出しで書き切る（`simple_query::run_statement` と同じ契約）。
+//! - 拡張クエリ: `extended_query::handle_execute` が COPY の portal を `simple_query::run_copy_statement`
+//!   （`Finish::Continue`）経由で委譲する（WIRE-21 (2)）。`ReadyForQuery` は Sync が送るため `CommandComplete` か ErrorResponse のみ書く。
+//! - 簡易クエリ: `simple_query::run_copy_statement` が、分割済みの 1 文へ `engine::sql::copy::is_copy_statement`
+//!   を適用して真なら（セッションが `Idle` のときに）委譲する。`Finish::ReadyForQuery` のときは `ReadyForQuery` も書く。
 //!
-//! 呼び出し文脈（簡易クエリ）: `simple_query::run_copy_statement` が、分割済みの 1 文へ
-//! `engine::sql::copy::is_copy_statement` を適用して真なら（セッションが `Idle` の
-//! ときに）ここへ委譲する（Issue #1175: 複数文メッセージの 2 文目以降の COPY も
-//! 文単位で扱う）。本モジュールは COPY サブプロトコルの開始（CopyInResponse／
-//! CopyOutResponse）から終了（`CommandComplete`。`Finish::ReadyForQuery` のときは
-//! `ReadyForQuery` も）までを 1 回の呼び出しで完結させる
-//! （`simple_query::run_statement` と同じ「1 文の応答を書き切る」契約）。
+//! binary 形式（`FORMAT binary`。WIRE-23）: `run_copy_from` が [`BinaryCopyReader`]（型非依存のフレーム解析）で CopyData を
+//! タプルへ分解し、列型ごとのコーデック（[`copy_binary_types`]）で各フィールドを正規テキストへ変換して `CopyInSession::feed_fields` へ
+//! 渡す（以降は text/csv と同一の経路）。非対応の列型は `CopyInResponse` を送る前に `0A000` で拒否する。
 //!
-//! binary 形式（`COPY ... FROM STDIN WITH (FORMAT binary)`。WIRE-23・Issue #1769・親 #1766）:
-//! `run_copy_from` が [`BinaryCopyReader`]（フレーム解析。型非依存）で CopyData をタプルへ分解し、
-//! 列型ごとのコーデック（[`copy_binary_types`]。Issue #1768）で各フィールドを正規テキストへ変換して
-//! `CopyInSession::feed_fields` へ渡す。以降の束縛・INDEX-4 上限・commit は text/csv と同一の経路で、
-//! 第 2 の書き込み経路は無い。非対応の列型は `CopyInResponse` を送る前に `0A000` で拒否する。
-//!
-//! **PostgreSQL 本家との既知の相違点**（`docs/design/wire-copy-protocol.md`
-//! 参照）: protocol v3 の COPY は CopyDone（'c'）で終端を表現するため、
-//! protocol v2 由来の `\.` 終端行は受理・要求しない。COPY FROM STDIN の途中で
-//! エラーが起きた場合、本実装は CopyDone／CopyFail を受信し終えるまで
-//! ErrorResponse／ReadyForQuery の送出を遅らせる（PostgreSQL 本家は
-//! ErrorResponse を即座に送るが、その後もクライアントが CopyDone／CopyFail を
-//! 送ってくることを許容し続ける必要があり、次の 'Q' が先に届く可能性のある
-//! 接続レベルの「読み捨て状態」を要求する。本実装は COPY サブプロトコルの
-//! 開始から終了までを 1 回の関数呼び出しで完結させる単純化のため、
-//! ErrorResponse は CopyDone／CopyFail 受信後にまとめて送る）。
+//! **PostgreSQL 本家との既知の相違点**（`docs/design/wire-copy-protocol.md` 参照）: protocol v3 の COPY は CopyDone（'c'）で
+//! 終端を表すため、v2 由来の `\.` 終端行は受理・要求しない。COPY FROM STDIN の途中でエラーが起きた場合は、COPY を 1 回の
+//! 関数呼び出しで完結させる単純化のため、CopyDone／CopyFail を受信し終えるまで ErrorResponse／ReadyForQuery の送出を
+//! 遅らせる（本家は ErrorResponse を即座に送る）。
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -72,24 +53,17 @@ fn frame_err_to_io(e: FrameError) -> io::Error {
     }
 }
 
-/// [`run_copy_from`] のフレーム読み取り（'d'／'c'／'f'／'H'／'S'／'X' の
-/// いずれの分岐が読む長さフィールド・本文も含む）が `FrameError::TooLarge`／
-/// `Malformed` で失敗した場合、通常の簡易クエリ 'Q' 経路（`handshake::
-/// respond_and_close` の `HandshakeError::Frame` 分岐）と同じ `wire_code` 付き
-/// ErrorResponse を送ってから接続を終了する（Issue #939 レビュー指摘: 当初は
-/// 'd' 分岐のみこの経路を通し、他の分岐は素通しで [`frame_err_to_io`] へ渡して
-/// いたため `HandshakeError::Io` へ写像され、`respond_and_close` の
-/// `Io(e) => Err(e)` 分岐が応答を一切送らずに切断していた——同型の後退が
-/// 'c'／'f'／'H'／'S'／'X' でも起こり得たため、ループ内の全フレーム読み取りを
-/// この関数へ統一した）。フレーミングが破綻した時点でストリーム上の残り
-/// バイト数は不明で安全に読み進められないため、`respond_error_and_ready`
-/// （CopyFail 等）とは異なり ReadyForQuery は送らず接続そのものを終了する
-/// 契約にする（`TooLarge` は長さフィールドのみ読み終え本文は未読のまま、
-/// `Malformed` も相手が今後どれだけ送るか分からない点は同じ）。ErrorResponse
-/// の送信自体が失敗しても（相手が既に切断済み等）無視して `frame_err_to_io`
-/// の結果を返す（fail-closed に接続を終える）。`Truncated`／`Io` は応答を
-/// 送る意味がない（前者は相手が既に切断済み、後者はサーバー側 I/O 異常）ため
-/// 従来どおり無応答で終了する。
+/// [`run_copy_from`] のフレーム読み取り（'d'／'c'／'f'／'H'／'S'／'X' のいずれの分岐が読む
+/// 長さフィールド・本文も含む）が `FrameError::TooLarge`／`Malformed` で失敗した場合、通常の
+/// 簡易クエリ 'Q' 経路（`handshake::respond_and_close` の `HandshakeError::Frame` 分岐）と
+/// 同じ `wire_code` 付き ErrorResponse を送ってから接続を終了する。ループ内の全フレーム読み取りを
+/// この関数へ統一し、`HandshakeError::Io` へ写像されて応答なしに切断される分岐を作らない。
+/// フレーミングが破綻した時点でストリーム上の残りバイト数は不明で安全に読み進められないため、
+/// `respond_error_and_ready`（CopyFail 等）とは異なり ReadyForQuery は送らず接続そのものを終了する
+/// （`TooLarge` は本文が未読のまま、`Malformed` も相手が今後どれだけ送るか分からない点は同じ）。
+/// ErrorResponse の送信自体が失敗しても（相手が既に切断済み等）無視して `frame_err_to_io` の結果を
+/// 返す（fail-closed に接続を終える）。`Truncated`／`Io` は応答を送る意味がない
+/// （前者は相手が既に切断済み、後者はサーバー側 I/O 異常）ため無応答で終了する。
 fn respond_frame_error_and_terminate<S: WireStream>(stream: &mut S, e: FrameError) -> io::Error {
     if let Some(class) = e.error_class() {
         let _ = crate::handshake::write_error_response_io(stream, class, e.client_message());
@@ -100,23 +74,17 @@ fn respond_frame_error_and_terminate<S: WireStream>(stream: &mut S, e: FrameErro
 /// 読み捨てたバイト数を `discarded_bytes` へ加算したうえで
 /// `limits::COPY_DISCARD_MAX_BYTES` の総量チェックを行い、超過していれば
 /// `08P01`（`ProtocolViolation`）の ErrorResponse を送ってから接続を終了する
-/// エラーを返す（Cursor Bugbot 指摘・Issue #939 レビュー対応:
-/// エラー後の read-discard ループが `CopyData`（'d'）のバイト量しかこの
-/// 上限へ数えず、Flush('H')／Sync('S') のボディは無制限に読み捨てていた
-/// ため、クライアントが巨大な no-op フレームを送り続けることで DoS 上限を
-/// 回避し接続スロットを占有し続けられた——'d'／'H'／'S' いずれの読み捨ても
-/// この単一の関数を通して同じ予算を共有させる）。旧実装は超過時に応答なし
-/// の生 `io::Error` を返していた（codex-review P1 指摘・discussion_
-/// r4096720869）ため、他の frame エラー経路（[`respond_frame_error_and_
-/// terminate`]）と同じく ErrorResponse を送ってから切断する契約へ揃える。
+/// エラーを返す。エラー後の read-discard ループは 'd'／'H'／'S' いずれの読み捨ても
+/// この単一の関数を通して同じ予算を共有する（Flush／Sync のボディを無制限に読み捨てると、
+/// 巨大な no-op フレームの連送で DoS 上限を回避し接続スロットを占有できる）。
+/// 他の frame エラー経路（[`respond_frame_error_and_terminate`]）と同じく
+/// ErrorResponse を送ってから切断する。
 ///
-/// `discarded_messages`（読み捨てたフレーム件数）も独立に判定する
-/// （codex-review 指摘・PRRT_kwDOUAKASM6ltyY2: body が空（宣言長 4）の
-/// `CopyData`／`Flush`／`Sync` だけを連送された場合、バイト予算
-/// （[`crate::limits::COPY_DISCARD_MAX_BYTES`]）を使い切るまでに要する件数が
-/// 非現実的に大きく実効的な上限として機能しない。件数上限
-/// [`crate::limits::COPY_DISCARD_MAX_MESSAGES`] をバイト予算とは別に設けることで、
-/// フレームサイズに関わらず読み捨て件数そのものを有界化する）。
+/// `discarded_messages`（読み捨てたフレーム件数）も独立に判定する。body が空（宣言長 4）の
+/// `CopyData`／`Flush`／`Sync` だけを連送されると、バイト予算
+/// （[`crate::limits::COPY_DISCARD_MAX_BYTES`]）を使い切るまでの件数が非現実的に大きく
+/// 実効的な上限にならない。件数上限 [`crate::limits::COPY_DISCARD_MAX_MESSAGES`] を
+/// バイト予算とは別に設けることで、フレームサイズに関わらず読み捨て件数そのものを有界化する。
 pub(crate) fn enforce_discard_budget<S: WireStream>(
     stream: &mut S,
     discarded_bytes: usize,
@@ -714,10 +682,10 @@ fn prepare_decoder(session: &CopyInSession) -> Result<CopyInDecoder, CopyFromErr
 
 /// COPY FROM STDIN の次フレームの型バイトを読む。トランザクションが `Active`（暗黙・明示とも
 /// 単一ライタを保持中）の間は、型バイト待ちと続く長さ・本文の受信全体に「持続時間の残り
-/// （と接続の読み取りタイムアウト）」までの期限を課す（SQL-31・Issue #1773 レビュー指摘。
+/// （と接続の読み取りタイムアウト）」までの期限を課す（SQL-31。
 /// `handshake::post_auth_loop` の期限は 'Q' の受信前に決まるため COPY のフレームには及ばない）。
 /// 期限超過は `TimedOut` の I/O エラーを返し、接続は応答なしで閉じられてライタが解放される。
-/// 戻り値のガードは呼び出し元が 1 フレームの受信が済むまで保持する。`Active` でなければ従来どおり。
+/// 戻り値のガードは呼び出し元が 1 フレームの受信が済むまで保持する。`Active` でなければ持続時間の期限は課さない。
 fn read_copy_frame_header<S: WireStream>(
     stream: &mut S,
     txn: &SessionTransaction<'_>,
@@ -775,13 +743,9 @@ fn read_copy_frame_header<S: WireStream>(
 /// 送る（副作用は一切残さない——commit は CopyDone 到達かつエラー無しの場合
 /// のみ行う）。
 ///
-/// 戻り値は `handshake::post_auth_loop` へそのまま返す
-/// [`crate::extended_query::LoopSignal`]（Issue #939 レビュー指摘・
-/// discussion_r4096720859: 以前は常に `Ok(())` を返しており、COPY 中に
-/// Terminate（'X'）を受信した事実が呼び出し元へ伝播せず、`post_auth_loop`
-/// が通常のクエリループへ戻ってクライアントが実際にソケットを閉じるまで
-/// 接続スロットを保持し続けていた。`Closed` はループを終了させるべき
-/// 場合——Terminate 受信・ストリーム側の早期 EOF——にのみ返す）。
+/// 戻り値は `handshake::post_auth_loop` へそのまま返す [`crate::extended_query::LoopSignal`]。
+/// `Closed` はループを終了させるべき場合（Terminate 受信・ストリーム側の早期 EOF）にのみ返す
+/// （伝播しないと、クライアントが実際にソケットを閉じるまで接続スロットを保持し続ける）。
 #[allow(clippy::too_many_arguments)]
 /// [`run_copy_from_inner`] の呼び出しを挟み、受信期限のために変更した読み取りタイムアウトを
 /// 呼び出し前の値へ戻す（`post_auth_loop` が現在値をキャッシュしているため）。
@@ -865,30 +829,20 @@ fn run_copy_from_inner<'e, S: WireStream>(
                 let body = framing::read_length_prefixed_body(stream, 4, framing::MAX_MESSAGE_LEN)
                     .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
                 if errored.is_some() {
-                    // body が空（宣言長 4）の CopyData を連送しても予算を
-                    // 消費できてしまわないよう、フレームヘッダー分の固定
-                    // オーバーヘッドも必ず加算する（codex-review 指摘・
-                    // `limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
+                    // body が空（宣言長 4）の CopyData を連送されても予算を消費できるよう、フレームヘッダー分の
+                    // 固定オーバーヘッドも必ず加算する（`limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
                     discarded_bytes = discarded_bytes
                         .saturating_add(body.len())
                         .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                     discarded_messages = discarded_messages.saturating_add(1);
                     enforce_discard_budget(stream, discarded_bytes, discarded_messages)?;
                 } else if body.is_empty() {
-                    // codex-review P0 指摘（PRRT_kwDOUAKASM6luiS5）: `errored`
-                    // が `None` の間（＝まだ正常に取り込み処理中）は
-                    // `session.feed` が実際の進捗（`running_bytes` の増加・
-                    // 行確定）を伴わない限りどの上限も加算しないため、body が
-                    // 空（宣言長 4）の CopyData を連送すると `feed` を無限に
-                    // 呼び続けても `COPY_DISCARD_MAX_BYTES`／
-                    // `COPY_DISCARD_MAX_MESSAGES` のいずれも消費できず接続
-                    // スロットを無期限に占有できてしまう。`feed` へ渡しても
-                    // 意味のある処理（0 バイト分の `check_running_total` は
-                    // 何も変えない）が起きないことは判明しているため、
-                    // エラー後の読み捨てと同じ discard 予算へこの空フレーム
-                    // 自体を数え、進捗ゼロの空フレーム連送を有界化する
-                    // （`feed` は呼ばない——空 body を渡しても no-op のため
-                    // 呼んでも呼ばなくても取り込み結果は変わらない）。
+                    // `errored` が `None` の間は `session.feed` が実際の進捗（`running_bytes` の増加・行確定）を
+                    // 伴わない限りどの上限も加算しないため、body が空（宣言長 4）の CopyData を連送すると
+                    // `COPY_DISCARD_MAX_BYTES`／`COPY_DISCARD_MAX_MESSAGES` のいずれも消費できず接続スロットを
+                    // 無期限に占有できる。そこでエラー後の読み捨てと同じ discard 予算へこの空フレーム自体を
+                    // 数え、進捗ゼロの空フレーム連送を有界化する（`feed` は呼ばない: 空 body を渡しても
+                    // no-op で取り込み結果は変わらない）。
                     discarded_bytes = discarded_bytes
                         .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                     discarded_messages = discarded_messages.saturating_add(1);
@@ -920,20 +874,12 @@ fn run_copy_from_inner<'e, S: WireStream>(
                     framing::MAX_MESSAGE_LEN,
                 )
                 .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
-                // CopyFail の理由文字列は PostgreSQL wire v3 の `String` 型
-                // （末尾 NUL 終端・埋め込み NUL 不可の C 文字列）として送られる
-                // 契約である。旧実装は宣言長のみ検証し本文を無条件に読み捨てて
-                // いたため、長さ 4（本文なし）や NUL 終端を欠く本文も正常な
-                // CopyFail として受理し接続を維持していた（codex-review 指摘・
-                // PRRT_kwDOUAKASM6lugH7）。ここでは構造（末尾が単一の NUL で
-                // 終わり、それより前に NUL を含まない）だけを検査し、違反時は
-                // 他の frame エラー経路と同じ `08P01`
-                // （[`respond_frame_error_and_terminate`] と同型の応答）で
-                // 拒否して接続を終了する（fail-closed。宣言長の時点で本文が
-                // 空の可能性を許していた WIRE-10 の固定形状メッセージ判定とは
-                // 別に、`String` 型の中身の形状はここでしか検査できない）。
-                // 文字列の中身自体は依然として応答・ログへ一切エコーしない
-                // （security.md「エラー・ログ経由で他テナントのデータ・存在
+                // CopyFail の理由文字列は PostgreSQL wire v3 の `String` 型（末尾 NUL 終端・埋め込み NUL
+                // 不可の C 文字列）として送られる。ここでは構造（末尾が単一の NUL で終わり、それより前に
+                // NUL を含まない）だけを検査し、違反時は他の frame エラー経路と同じ `08P01`
+                // （[`respond_frame_error_and_terminate`] と同型の応答）で拒否して接続を終了する
+                // （fail-closed。宣言長の検査だけでは本文の形状を確かめられない）。文字列の中身は
+                // 応答・ログへ一切エコーしない（security.md「エラー・ログ経由で他テナントのデータ・存在
                 // 情報を漏らさない」。解釈するのは NUL 終端という構造のみ）。
                 let is_valid_c_string =
                     matches!(body.split_last(), Some((0, rest)) if !rest.contains(&0));
@@ -957,39 +903,25 @@ fn run_copy_from_inner<'e, S: WireStream>(
                 .map(|()| CopyStep::Failed);
             }
             b'H' | b'S' => {
-                // Flush('H')／Sync('S') は PostgreSQL wire v3 上 length=4
-                // （body 厳密に空）以外を持たない固定形状のメッセージである。
-                // 旧実装は `validate_typed_message_length_prefix` で最大長
-                // のみを検証し、宣言長が 4 バイトを超える場合は任意の本文を
-                // 読み捨てて正常受理していたため、`framing.rs`（WIRE-10）が
-                // 他の固定形状メッセージ（CopyDone・Terminate）に課している
-                // 「本文付きは `08P01` で fail-closed に拒否」という契約から
-                // この 2 種類だけ逸脱していた（codex-review 指摘・
-                // discussion PRRT_kwDOUAKASM6ltrHb）。`c`／`X` 分岐と同じ
-                // `read_length_prefixed_body(stream, 4, 4)` を使い、本文付き
-                // メッセージは `respond_frame_error_and_terminate` により
-                // `Malformed`（`08P01`）として拒否し接続を終了する。
+                // Flush('H')／Sync('S') は PostgreSQL wire v3 上 length=4（body 厳密に空）以外を持たない
+                // 固定形状のメッセージ。`framing.rs`（WIRE-10）が CopyDone・Terminate に課す「本文付きは
+                // `08P01` で fail-closed に拒否」と同じ契約で、`c`／`X` 分岐と同じ
+                // `read_length_prefixed_body(stream, 4, 4)` により本文付きは `Malformed`（`08P01`）として
+                // `respond_frame_error_and_terminate` が拒否し接続を終了する。
                 framing::read_length_prefixed_body(stream, 4, 4)
                     .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
-                // 上記検証を通過した時点で body は必ず空だが、フレーム
-                // ヘッダー分の固定オーバーヘッドは `d` の読み捨てと同じ
-                // `discarded_bytes` 予算へ加算する（Cursor Bugbot 指摘。
-                // 以前は本文長のみを数えていたため、body が空のフレームを
-                // 連送すると予算を一切消費できず DoS 上限を無制限に回避
-                // できた。`limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
+                // 検証を通過した時点で body は必ず空だが、フレームヘッダー分の固定オーバーヘッドは `d` の
+                // 読み捨てと同じ `discarded_bytes` 予算へ加算する（空フレームの連送で DoS 上限を回避させない。
+                // `limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES` 参照）。
                 discarded_bytes = discarded_bytes
                     .saturating_add(crate::limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES);
                 discarded_messages = discarded_messages.saturating_add(1);
                 enforce_discard_budget(stream, discarded_bytes, discarded_messages)?;
             }
             b'X' => {
-                // Terminate は `handshake::post_auth_loop` の通常の 'X' 分岐
-                // （`read_length_prefixed_body(stream, 4, 4)`）と対称に、長さ
-                // フィールド（body 厳密に空・4 バイト固定）を確実に消費してから
-                // 抜ける。読み捨てないと `post_auth_loop` がこの 4 バイトを
-                // 次のメッセージ種別バイトとして誤読する（Issue #939 レビュー
-                // 指摘）。`Closed` を返し、接続を終了すべきことを呼び出し元へ
-                // 伝播する（上記関数ドキュメント参照）。
+                // Terminate は `post_auth_loop` の通常の 'X' 分岐と対称に、長さフィールド（body 厳密に空・
+                // 4 バイト固定）を確実に消費してから抜ける（読み捨てないと `post_auth_loop` がこの 4 バイトを
+                // 次のメッセージ種別バイトとして誤読する）。`Closed` で接続の終了を呼び出し元へ伝播する。
                 framing::read_length_prefixed_body(stream, 4, 4)
                     .map_err(|e| respond_frame_error_and_terminate(stream, e))?;
                 return Ok(CopyStep::Closed);
@@ -1122,16 +1054,12 @@ pub(crate) enum CopyStep {
     Closed,
 }
 
-/// `simple_query::run_copy_statement` から、`engine::sql::copy::
-/// is_copy_statement(stmt)` が真の 1 文について、セッションが `Idle` または明示
-/// トランザクション中（Issue #1179）、または暗黙トランザクション中（複数文メッセージ内。
-/// WIRE-20・Issue #1773。`role` で位置を渡す。`Failed` 中は呼ばれない）
-/// に呼ばれる唯一の入口（`handshake::post_auth_loop` の 'Q' 分岐は `simple_query::
-/// execute_and_respond` へ一本化した。Issue #1175）。
-/// `EngineCore::begin_copy` の構造検証・`operation_id` 必須化ガード・
-/// テーブル解決がここで失敗した場合は CopyIn／CopyOutResponse を一切送らずに
-/// 通常の ErrorResponse＋ReadyForQuery を返す（PostgreSQL 互換: CopyIn/Out
-/// サブプロトコルへ入ってしまってからの構文エラーは無い）。
+/// `simple_query::run_copy_statement` から、`engine::sql::copy::is_copy_statement(stmt)` が真の
+/// 1 文について、セッションが `Idle` または明示トランザクション中、または暗黙トランザクション中
+/// （複数文メッセージ内。WIRE-20。`role` で位置を渡す。`Failed` 中は呼ばれない）に呼ばれる唯一の入口。
+/// `EngineCore::begin_copy` の構造検証・`operation_id` 必須化ガード・テーブル解決がここで失敗した場合は
+/// CopyIn／CopyOutResponse を一切送らずに通常の ErrorResponse＋ReadyForQuery を返す
+/// （PostgreSQL 互換: CopyIn/Out サブプロトコルへ入ってしまってからの構文エラーは無い）。
 ///
 /// `finish` が [`Finish::Continue`] のときは、成功時の `CommandComplete "COPY n"` の
 /// 後に `ReadyForQuery` を送らず、複数文メッセージの次の文へ制御を返す

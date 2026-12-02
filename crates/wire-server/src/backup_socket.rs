@@ -1,22 +1,20 @@
 //! 稼働中のサーバーからバックアップを取得する運用者専用の Unix ドメインソケット経路
-//! （Issue #2152・RECOVER-13 ポインタ。ADR は `docs/design/backup-snapshot.md` の第 6 節の経路 (ii)）。
+//! （RECOVER-13。ADR: `docs/design/backup-snapshot.md` 第 6 節の経路 (ii)）。
 //!
-//! 責務境界: `--backup-socket <path>` で opt-in されたときだけ、テナント向けの TCP リスナーとは
-//! 完全に分離したソケットを作り、接続ごとに出力先 1 行を受けて `EngineCore::export_snapshot` を
-//! 呼ぶ。CLI（`wire-server backup --socket`）側の依頼 [`request`] もここに置く。
+//! `--backup-socket <path>` で opt-in されたときだけ、テナント向けの TCP リスナーとは分離した
+//! ソケットを作り、接続ごとに出力先 1 行を受けて `EngineCore::export_snapshot` を呼ぶ。
+//! CLI（`wire-server backup --socket`）側の依頼 [`request`] もここに置く。
 //!
 //! 認可はファイルシステム権限のみで行う: 親ディレクトリが自分の所有かつ group/other の権限なし
 //! （0700 相当）でなければ起動を拒否し（fail-closed）、ソケットは 0600 にする。既存のパスは
 //! 「接続を拒否される古いソケット」と確かめられる場合だけ置き換え、通常ファイル・ディレクトリ・
 //! シンボリックリンク・稼働中のソケットは拒否する。
 //!
-//! プロトコル（1 接続 1 要求）: 要求は改行終端の 1 行（UTF-8。長さ [`MAX_REQUEST_LINE`] バイト以内）で、
-//! 次のいずれか。
+//! プロトコル（1 接続 1 要求）: 要求は改行終端の 1 行（UTF-8。[`MAX_REQUEST_LINE`] バイト以内）。
 //! - フルバックアップ: 出力先の絶対パス（先頭が `/`）。成功時の応答メッセージは `tables=N entries=M`
-//! - 増分バックアップ（Issue #3098）: `incremental <db_id 32 桁の小文字 hex> <timeline 10 進>
-//!   <end_lsn 10 進> <出力先の絶対パス>`。ベースの終点（CLI が `chain_point_of` で読んだもの）を載せ、
-//!   サーバーは運用者指定のファイルを開かない。成功時の応答メッセージは `records=N`。旧サーバーは
-//!   相対パス扱いで 2 を返すので、新 CLI から旧サーバーへの要求も fail-closed に失敗する
+//! - 増分バックアップ: `incremental <db_id 32 桁の小文字 hex> <timeline 10 進> <end_lsn 10 進> <出力先の絶対パス>`。
+//!   サーバーは運用者指定のファイルを開かない。成功時の応答メッセージは `records=N`。
+//!   相対パス扱いで 2 を返す旧サーバーへの要求は fail-closed に失敗する
 //!
 //! 応答は `<結果コード> <メッセージ>` の 1 行で、結果コードは CLI の終了コード（`backup_opt::EXIT_*`）と同一。
 //! 入力は untrusted として扱い、長すぎる行・読み取りタイムアウト・不正な UTF-8・不正な文法は固定文言で閉じる。
