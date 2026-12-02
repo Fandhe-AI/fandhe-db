@@ -2530,3 +2530,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: engine は `sql3824_vanished_column.rs`（4 形 × INSERT・UPDATE × 宣言の有無、`ROLLBACK TO` の復帰、対照、3 テナント）、`sql3745_*`・`sql3551` の期待値と注記を更新。wire-server は `sql3745_txn_param_type_change.rs` に Tx の中の `42703`・`42804` と `E` からの復帰を追加
 - 波及: `sql3745_param_type_matrix.rs` の 4 セル（宣言なしの TEXT→BIGINT の INSERT・UPDATE・WHERE、BIGINT→TEXT の WHERE）も PG17 の SQLSTATE へ変わった（受理は増えない）。受理は #3823
 - 変えていないもの: 依存・`unsafe`・CI 構成（公開 API は `SqlSurfaceError` に variant を 1 つ追加）
+
+**Issue #3854（docs(design): DDL 済みの Tx の DO・ルーチン呼び出しの拒否を意図的な拒否として記録し注記を付け替える。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3854 の実装記録」）**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。docs・テストの注記・コメントだけの変更。
+
+- 決定: DDL を積んだ Tx の `DO` と最上位のルーチン呼び出しは `0A000` で拒否する（意図的な拒否。fail-closed）。最上位の `CALL` 文は解析経路が無く、本節の判定経路ではない（コード読みで確認。実測は未実施）。
+- 注記: `intentional:` へ付け替えたテストは 4 本（engine 3・wire 1）。`DO`・ルーチンの形を含む混合のテスト 5 本（sql3720・sql3718・sql3735・sql3736・sql3549）には `intentional:` を足し、ほかの形の `tracked:` は残した。
+- 付け替え: `sql80_txn_table_ddl.rs` の WHERE のルーチン呼び出しの注記を #3857、予約語の注記を #3729 へ。
+- 対象外: CTAS の 4 本は #3856、`ON CONFLICT` は #3853、WHERE のルーチン呼び出しの受理は #3857、カーソルの `FETCH` は #3533、`DO` の中の DDL は別の決定。
