@@ -280,55 +280,55 @@ fn removed_tx_still_rejects_explain() {
     }
 }
 
-/// トリガ付きの表への `EXPLAIN ANALYZE <DML>` は DROP の後は `0A000`（実行前に判定。受け皿は #3692）。
-/// 静的な `EXPLAIN INSERT` は受理。
-// tracked: #3692
+/// トリガ付きの表への `EXPLAIN ANALYZE INSERT` は DROP の後でも発火し、DROP を確定させた世界と同じ結果になる
+/// （Issue #3770 で事前拒否を外した）。静的な `EXPLAIN INSERT` は書かない。
 #[test]
-fn explain_analyze_dml_on_trigger_table_after_drop_is_rejected() {
-    let (core, _g) = seeded("sql3721-trigger");
-    let mut s = ddl_session();
-    auto(&core, "alice", &mut s, "CREATE SCHEMA s");
-    auto(
-        &core,
-        "alice",
-        &mut s,
+fn explain_analyze_insert_on_trigger_table_after_drop_fires_like_oracle() {
+    let setup_sql = [
+        "CREATE SCHEMA s",
         "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT)",
-    );
-    auto(
-        &core,
-        "alice",
-        &mut s,
         "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
-    );
-    auto(
-        &core,
-        "alice",
-        &mut s,
         "CREATE TRIGGER tg BEFORE INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
-    );
-    let mut txn = core.new_session_transaction();
-    tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    tx_ok(&core, "alice", &mut s, &mut txn, "DROP TABLE x");
-    assert!(run(
-        &core,
-        "alice",
-        &mut s,
-        &mut txn,
-        "EXPLAIN INSERT INTO s.tt (id, body) VALUES (1, 'a')"
-    )
-    .is_ok());
-    assert_eq!(
-        run(
+    ];
+    let analyze =
+        format!("{ANALYZE} INSERT INTO s.tt (id, body) VALUES (1, 'a') USING OPERATION_ID 'x3721'");
+    let mut results = Vec::new();
+    for in_tx in [true, false] {
+        let (core, _g) = seeded(&format!("sql3721-trigger-{in_tx}"));
+        let mut s = ddl_session();
+        for sql in setup_sql {
+            auto(&core, "alice", &mut s, sql);
+        }
+        if !in_tx {
+            auto(&core, "alice", &mut s, "DROP TABLE x");
+        }
+        let mut txn = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+        if in_tx {
+            tx_ok(&core, "alice", &mut s, &mut txn, "DROP TABLE x");
+        }
+        assert!(runm(
             &core,
             "alice",
             &mut s,
             &mut txn,
-            "EXPLAIN ANALYZE INSERT INTO s.tt (id, body) VALUES (1, 'a') USING OPERATION_ID 'x3721'"
-        ),
-        Err("0A000")
-    );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            "EXPLAIN INSERT INTO s.tt (id, body) VALUES (1, 'a')"
+        )
+        .is_ok());
+        let got = runm(&core, "alice", &mut s, &mut txn, &analyze);
+        assert!(got.is_ok(), "{got:?}");
+        let rows = runm(
+            &core,
+            "alice",
+            &mut s,
+            &mut txn,
+            "SELECT id, body FROM s.tt ORDER BY id",
+        );
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
+        tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+        results.push((got, rows));
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// `EXPLAIN ANALYZE` の `INSERT` は同じ Tx に書かれ、ROLLBACK で消える。
@@ -662,11 +662,10 @@ fn explain_analyze_dml_after_drop_rolls_back_like_oracle() {
 }
 
 /// 3a: トリガ付きの表への `EXPLAIN ANALYZE UPDATE`・`DELETE` は、DROP の後でも発火して DROP を確定させた後の Tx と
-/// 同じ結果になる（Issue #3737 で事前拒否を外した）。`INSERT` は DROP の後は書き込み前に `0A000`（受け皿は #3692）。
-/// 拒否の後も表の中身は変わらず、静的な `EXPLAIN` は受理される。
-// tracked: #3692
+/// 同じ結果になる（Issue #3737 で事前拒否を外した）。`INSERT` は #3770 で同様に外した。
+/// 静的な `EXPLAIN` は受理される。
 #[test]
-fn explain_analyze_dml_on_trigger_table_after_drop_fires_for_update_delete_and_rejects_insert() {
+fn explain_analyze_dml_on_trigger_table_after_drop_fires_for_update_delete_and_insert() {
     for (event, analyze, plain) in [
         (
             "UPDATE",
@@ -713,21 +712,6 @@ fn explain_analyze_dml_on_trigger_table_after_drop_fires_for_update_delete_and_r
             "{plain}"
         );
         let got = runm(&core, "alice", &mut s, &mut txn, &analyze);
-        if event == "INSERT" {
-            assert!(
-                got.as_ref().is_err_and(|e| e.starts_with("0A000")),
-                "{event}: {got:?}"
-            );
-            assert_eq!(txn.status(), TransactionStatus::Failed);
-            tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO g");
-            tx_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
-            assert_eq!(
-                dump(&core, "alice", "SELECT id, body FROM s.tt ORDER BY id"),
-                dump_expected_single_row(),
-                "{event}"
-            );
-            continue;
-        }
         // オラクル: 同じ DROP を自動コミットで確定させた世界の、DDL なしの Tx の結果と一致する。
         let (oracle, _go) = seeded(&format!("sql3721-trg-oracle-{event}"));
         let mut os = ddl_session();

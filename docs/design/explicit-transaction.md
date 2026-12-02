@@ -3253,3 +3253,13 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **変異確認**: `handshake.rs` の合成条件の腕 `Some(p) if p.bootstrapped => p.ddl_flag` を一時的に常に真へ変えると、拒否側・後からの列挙・フラグの独立・越境の 4 テストが落ちる（確認後に戻した）。
 - **テスト**: `crates/wire-server/tests/wire_sql/wire_sql3816_bootstrapped_ddl_flag_extended_after_ddl.rs`。時間に依存せずポート 0・一意な一時 DB で独立しているため、束ね先 `wire_sql` に入れた。
 - **対象外**: ACL の対象の主体の拡張クエリの受理（#3713）、一時表の経路と DDL の後の `SET ROLE`（#3533）。
+
+## #3770 の実装記録（`dropped` の Tx の `INSERT ... VALUES` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+- **目的**: 表・索引・ビューを DROP した Tx（`dropped`）の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE` を含む）は、対象表に INSERT（`DO UPDATE` なら UPDATE も）のトリガがあると `check_post_ddl_triggers` が書き込みの前に固定文言の `0A000` で拒否していた。この腕を外し、実行本体の発火に任せる。`EXPLAIN ANALYZE INSERT ... VALUES` は内側の DML が同じ判定を通るため一緒に開く。
+- **根拠**: INSERT 起点のトリガの計画（`plan_insert`・`plan_upsert_triggers`・`plan_row_triggers`）・型解決・衝突検査・本体の名前解決は、同じ Tx の write txn を読む（#3719）。`ON CONFLICT DO UPDATE` が波及させる子表の走査は実行本体の 1 回だけになり、事前判定の走査との重なりは無くなる。`dropped` でない DDL 済みの Tx の INSERT は元から判定しない。
+- **残した腕**: `INSERT ... SELECT`（#3771）・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3692）は、結合実行器・MERGE の発火を検証していないため事前拒否のまま残す（外すと検証の無い fail-open になる）。`COPY FROM` の `dropped` の拒否は #3773。子表の STATEMENT トリガは autocommit と同じ固定文言の `0A000`（注記の仕分けは #3772）。
+- **要対応**: #3771 は `check_post_ddl_triggers` を関数ごと撤去する計画だが、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の発火を担う open の受け皿は #3692 のみ。撤去の前に 3 形の発火の検証が要る。
+- **テナント境界・権限**: トリガは自テナントの定義だけを引く。権限ゲート（`42501`）が先に作用する順序は変えていない。未コミットの INSERT・監査行は別テナントに見えない。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3770_txn_dropped_insert_triggers.rs`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、`ON CONFLICT DO UPDATE` の発火件数、NEW の書き換え・DO NOTHING・同 Tx の再送、トリガ無しの回帰、ROLLBACK・SAVEPOINT、失敗した文、3 テナント。簡易・拡張クエリを DROP 確定済みの世界のオラクルと突き合わせる）、`crates/wire-server/tests/wire_proto/sql3770_txn_dropped_insert_triggers.rs`（psql 形の COMMIT・ROLLBACK のタグ、暗黙 Tx の巻き戻し、別テナントの不可視）。更新した固定: `sql3549_txn_after_drop.rs`（INSERT トリガ付きの拒否の段を削除）、`sql3721_txn_explain_after_drop.rs`（`EXPLAIN ANALYZE INSERT` を発火・オラクル一致へ）。
+- **対象外**: 束縛ロールの行列・中断（`57014`）の確認点の掃引・世代キャッシュの ROLLBACK 後再利用・poll 回数の一致の固定は本 PR では未実装（受け皿は #3692）。
