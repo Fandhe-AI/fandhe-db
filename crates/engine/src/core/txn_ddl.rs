@@ -338,7 +338,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 ///
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
 /// Issue #3718 で `UPDATE ... FROM` の簡易クエリを受理したため、その形は [`check_simple_query_only_after_ddl`] で
-/// 拒否したまま閉じる（Describe の受理は #3697）。残る 2 形（`MERGE`・データ変更 CTE）を受理するときは、このゲートを重ね見での導出
+/// 拒否したまま閉じる（Describe の受理は #3697）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
 /// （`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
@@ -357,13 +357,13 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。`UPDATE ... FROM`（Issue #3718）と `DELETE ... USING`（Issue #3735）。実行本体は共有 write txn からスキーマを
+/// （Issue #3718。SQL-80 のポインタ）。`UPDATE ... FROM`（Issue #3718）・`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
 /// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
 /// 解決できない。受け皿は #3697。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
     matches!(
         parsed.peel_session_route(),
-        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
+        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_) | ParsedSql::Merge(_)
     )
 }
 
@@ -521,7 +521,7 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
-        // `MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
+        // データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
         // `_ => false` で拒否したまま。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
             !removed && !schema_changed
@@ -539,6 +539,16 @@ pub(super) fn check_post_ddl_statement(
         // （受け皿は #3692）、拡張クエリは `check_simple_query_only_after_ddl` が閉じる（受け皿は #3697）。
         ParsedSql::DeleteUsing(v) => {
             !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+        }
+        // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
+        // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
+        // `resolve_from`）が持つ多重防御。部分クエリの元・ビュー対象は固定文言の `0A000`（受け皿は #3691）。トリガは
+        // `check_post_ddl_triggers`、拡張クエリは `check_simple_query_only_after_ddl` が閉じる（受け皿は #3692・#3697）。
+        ParsedSql::Merge(v) => {
+            !removed
+                && !schema_changed
+                && !temp_routed
+                && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
         // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
@@ -736,6 +746,12 @@ pub(super) fn check_post_ddl_triggers(
         // Issue #3735: `DELETE ... USING` も同様（受け皿は #3692）。DELETE のビットで、CASCADE の子の DELETE と
         // SET NULL／SET DEFAULT の子の UPDATE のトリガを子表の走査が数える。結合実行器での発火は検証していない。
         ParsedSql::DeleteUsing(v) => (vec![v.target_table().to_string()], TriggerEvents::DELETE),
+        // Issue #3736: `MERGE` も同様（受け皿は #3692）。WHEN 句に現れたイベント（DO NOTHING は含まない）のトリガを
+        // 対象表と参照アクションの波及先で数える。この腕が無いと許可リストを開いた瞬間にトリガ付きの表が素通りする（P0）。
+        ParsedSql::Merge(v) => (
+            vec![v.target_table().to_string()],
+            super::merge_exec::merge_trigger_event_bits(v),
+        ),
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;

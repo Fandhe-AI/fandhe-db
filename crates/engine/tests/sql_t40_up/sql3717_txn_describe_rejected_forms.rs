@@ -111,11 +111,12 @@ const DDLS: &[(&str, &str)] = &[
 
 type Coded = Result<(), (&'static str, String)>;
 
-/// 簡易クエリだけ受理する形（`UPDATE ... FROM`〔Issue #3718〕・`DELETE ... USING`〔Issue #3735〕）か。
-/// データ変更 CTE・MERGE は含まない。
+/// 簡易クエリだけ受理する形（`UPDATE ... FROM`〔Issue #3718〕・`DELETE ... USING`〔Issue #3735〕・`MERGE`〔Issue #3736〕）か。
+/// データ変更 CTE は含まない。
 fn is_update_from(sql: &str) -> bool {
     (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
         || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
+        || sql.starts_with("MERGE INTO ")
 }
 
 /// 簡易クエリの Execute が受理される組か（Issue #3718）。`UPDATE ... FROM` は、SCHEMA の DDL（`SCHEMA_MSG`）と

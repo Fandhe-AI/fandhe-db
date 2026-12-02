@@ -136,11 +136,11 @@ fn bind_of_rejected_forms_is_0a000_after_ddl() {
 // tracked: #3691
 #[test]
 fn simple_query_gives_the_same_sqlstate_after_ddl() {
-    // `UPDATE ... FROM`・`DELETE ... USING`（Issue #3735）は簡易クエリでは受理される（下の `simple_*_is_accepted_after_ddl`）。
-    for sql in FORMS
-        .iter()
-        .filter(|s| !s.starts_with("UPDATE ") && !s.starts_with("DELETE "))
-    {
+    // `UPDATE ... FROM`・`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）は簡易クエリでは受理される
+    // （下の `simple_*_is_accepted_after_ddl`）。
+    for sql in FORMS.iter().filter(|s| {
+        !s.starts_with("UPDATE ") && !s.starts_with("DELETE ") && !s.starts_with("MERGE ")
+    }) {
         let (mut stream, _guard) = connect();
         begin_with_ddl(&mut stream);
         send_simple_query(&mut stream, &format!("{sql};"));
@@ -262,6 +262,54 @@ fn multi_statement_message_accepts_delete_using_after_ddl() {
     );
     assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
     assert_eq!(read_command_complete(&mut stream), "DELETE 0");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
+
+// 簡易クエリの `MERGE` も DDL 済みの Tx で受理される（Issue #3736）。足した列を ON・SET・`RETURNING` で使う。
+#[test]
+fn simple_merge_is_accepted_after_ddl() {
+    let (mut stream, _guard) = connect();
+    begin_with_ddl(&mut stream);
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-mt1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-mu1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    send_simple_query(
+        &mut stream,
+        "MERGE INTO t USING u ON t.id = u.id AND t.extra IS NULL WHEN MATCHED THEN UPDATE SET extra = u.body RETURNING t.extra;",
+    );
+    assert_eq!(read_row_description(&mut stream), vec!["extra".to_string()]);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "DataRow");
+    assert_eq!(read_command_complete(&mut stream), "MERGE 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+}
+
+// 複数文の簡易クエリ（暗黙 Tx）でも、同じメッセージ内の DDL の後の `MERGE` が受理される。
+#[test]
+fn multi_statement_message_accepts_merge_after_ddl() {
+    let (mut stream, _guard) = connect();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+    ] {
+        expect_tag(&mut stream, sql, "CREATE TABLE", b'I');
+    }
+    send_simple_query(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT; MERGE INTO t USING u ON t.id = u.id AND t.extra IS NULL WHEN MATCHED THEN DELETE;",
+    );
+    assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
+    assert_eq!(read_command_complete(&mut stream), "MERGE 0");
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 

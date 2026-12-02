@@ -3204,3 +3204,27 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **既知の限界（受け皿）**: 同じ Tx の `GRANT USAGE` の後に `s.t` を指す形は、解析時の解決器が確定済みカタログの ACL を読むため `42501` のままで比較世界と食い違う（#3700）。後続文の受理は #3693、matview の道連れは #3632・#3703、ほかの種別の DDL（ALTER TABLE を含む）は #3699。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3746_matrix.rs`（形・依存・matview・解決・全入口・Parse 済み文・巻き戻し・所有 SEQUENCE）・`sql3746_boundaries.rs`（3 テナント・他テナントの同名・束縛ロール・文言の一致・並行する `DROP SCHEMA`）・`sql3746_common.rs`、`core/txn_ddl/schema_recheck_tests.rs`（写像・キー抽出の単体）、`crates/wire-server/tests/wire_proto/sql80_txn_table_ddl.rs`（簡易クエリ・暗黙 Tx・拡張クエリの `ReadyForQuery` の状態バイト）。更新した固定: `sql80_txn_schema_table.rs`（`DROP TABLE t` を受理へ。残る ALTER・GRANT の注記を `tracked: #3699` に付け替え）、`table_generation_bump_coverage.rs`（行番号の許可リスト）。変異確認: 印を立てる呼び出しを外すと `later_statements_are_closed_and_never_touch_the_public_table` が落ちる。
 - **対象外**: DROP の後の参照の受理（#3693）、matview を道連れにする DROP（#3632・#3703）、ほかの種別の SCHEMA 配下の DDL（#3699）、`GRANT USAGE` の直後の解決（#3700）。中断（`57014`）は #3810 の `DropTable` の確認点をそのまま通る（新しい確認点は足していない）。
+
+## #3736 の実装記録（DDL 済みの Tx の `MERGE`。対象・元とも実表、簡易クエリのみ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: #3718（`UPDATE ... FROM`）・#3735（`DELETE ... USING`）と同じ。DDL を積んだ Tx は writer を保持しているため、束縛・実行器とも共有 write txn からスキーマを読む。受理は対象・元がどちらも実表の簡易クエリに限る。結果・タグ・SQLSTATE・事後の状態は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」と一致する（テストで固定）。
+- **読み取り元の切り替え**: `execute_merge_in_txn` の手順 1（束縛）を `txn.has_ddl()` で分岐する。真なら新設の `EngineCore::bind_merge_stmt_in_writer`（`ViewWriteSnapshot::over(write_txn)` から `resolve_from`・`table_schema` を引き、束縛規則は共有の `bind_merge`）。偽なら従来どおり。対象・元のどちらかが `Resolved::Table` 以外（ビュー・`Buffered`・部分クエリ）なら固定文言の `0A000`。INSTEAD OF の照会・ビューの指紋・部分クエリの Describe（確定済みカタログを読む）には到達させない。判定順（束縛 → `23502` → `ensure_writer`）は変えない。
+- **同じコミットで閉じた 3 か所**（どれかが欠けると fail-open になる）:
+  1. `check_post_ddl_statement` の許可リストに `Merge`（元が `MergeSource::Table`、`!removed && !schema_changed && !temp_routed`）。構文の段では実表とビューを区別できないため、実表の最終判定は writer 束縛が持つ（多重防御）。
+  2. `check_post_ddl_triggers` に `Merge`。WHEN 句に現れたイベント（`merge_trigger_event_bits`。DO NOTHING は足さない）のトリガを、対象表と参照アクションの波及先で数え、書き込みの前に固定文言の `0A000`（受け皿は #3692）。文に現れないイベントのトリガでは拒否しない。
+  3. `simple_query_only_after_ddl_form` に `Merge`。Describe・Bind・Execute・COPY の portal は固定文言の `0A000`（受け皿は #3697）。
+- **残る拒否**: ビュー対象・ビュー元・部分クエリ元（#3691）、`EXPLAIN [ANALYZE] MERGE`（#3694）、removed・schema_changed（#3533）、guarded（#3713）、`DO` ブロック内の `MERGE`（範囲外）。いずれも固定文言で、名前・存在・件数を含まない。未存在の表名は構文の段の名前解決が先に走り `42P01` になる（他の DML と同じ）。
+- **カタログの読み取り箇所**:
+
+  | 関数・経路 | 読み取り元 | 根拠 |
+  | ---------- | ---------- | ---- |
+  | 構文の段の検証（`validate_merge_tokens_with_limits`） | Tx の lookup（重ね見） | DDL 済みの Tx の名前解決。本 Issue は変えない |
+  | `check_post_ddl_statement` | 読まない（構文木だけ） | 形の判定 |
+  | `check_post_ddl_triggers` | write txn（`any_triggers_exist`・`list_triggers_in_txn`・`reject_referential_child_triggers_interruptible`） | トリガ・波及先の事前拒否 |
+  | `bind_merge_stmt_in_writer` | write txn（`resolve_from`・`table_schema`） | 同じ Tx で作った表・足した列の束縛。`snapshot()` は `None` で世代キャッシュに載らない |
+  | 実行器（台帳の事前照合・候補列挙・書き込み・外部キー検査） | write txn | 従来から共有 write txn を読む |
+  | 到達しない経路（Describe の `bind_merge_stmt`・`merge_explain_outcome`・ビュー対象の指紋と INSTEAD OF 照会・`merge_subquery_schema`） | 確定済みカタログ | 拡張クエリゲートと writer 束縛の拒否で到達しない |
+
+- **テナント境界**: 候補列挙・元の走査は従来どおり `PolicyContext`。他テナントの同じキーの行は読まれず書かれず、他テナントの行の有無で応答が変わらない。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3736_txn_merge.rs`（オラクル一致の行列・実効・SAVEPOINT・未コミットの不可視・トリガ・残る拒否・拡張クエリ・3 テナント）、`crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（簡易クエリの受理・複数文メッセージ）。更新した固定: `sql3717_txn_describe_rejected_forms.rs`（engine・wire）。
+- **対象外**: 中断（`57014`）の確認点の掃引・束縛ロールの行列・世代キャッシュの ROLLBACK 後再利用の KNN は未実装（受け皿は未作成。#3691 の関連）。ACL の対象・guarded の後は #3713。
