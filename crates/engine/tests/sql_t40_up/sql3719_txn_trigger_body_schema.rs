@@ -1136,7 +1136,7 @@ fn table_created_in_a_tx_is_invisible_to_other_tenants_bodies() {
 
 /// `DO`・ルーチンの本体の読み取り元は変えない。DDL を積んだ Tx の `DO`・ルーチン呼び出しは従来どおり
 /// `0A000` で拒否する（トリガ本体だけが同じ Tx の DDL を読む）。
-// tracked: #3533
+// tracked: #3729
 #[test]
 fn do_block_and_routine_after_ddl_stay_rejected() {
     for (i, sql) in [

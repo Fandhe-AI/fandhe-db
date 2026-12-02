@@ -2335,6 +2335,11 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | オブジェクト権限（ACL）の判定（`parse_tokens_gated` → `privilege_gate::write::require_write_privileges`。拡張クエリは `require_write_privileges_resolved`） | 確定済み（`BEGIN` 時点のスナップショット。`acl_snapshot_for`） | 変更なし。判定は構文解析の直後・書き込みの前で、`Principal::needs_acl_lookup`（束縛済みかつ所有者相当でない主体）のときだけ ACL を引く。未束縛・運用者権限・初期ロールの全権限（所有者相当）は引かない。ACL の対象は、運用者権限を要る種別の DDL の段で `42501` となり DDL 済みの Tx に到達しない（所有者なら通る種別・束縛ロールで通る権限の変更は到達する。その後の拡張クエリは意図的な拒否。「#3818 の実装記録」）ため、DDL 後の Tx の ACL 判定は DDL なしの Tx と同じ入口・同じ読み取り元を通る（確認: 下の実測表）。権限の変更（GRANT・REVOKE）の後は guarded（#3713）で閉じている |
 | トリガ本体の SQL の権限判定（`plpgsql_trigger_host` の本体解析 → `parse_tokens_gated`） | 確定済み（`BEGIN` 時点のスナップショットを持たないため最新の確定済みの ACL。名前解決だけ write txn の重ね見） | 変更なし。主体は発火元セッションの写し（`trigger::subject::current`）から作る派生セッションで、束縛ロールなら本体の INSERT などにも権限が要る（`42501`）。所有者相当は引かない。権限の変更は guarded で閉じているので、同じ Tx の中で確定済みと食い違う ACL を読む形に到達しない。`sql3737_sessions_and_roles.rs` の `trigger_body_privilege_check_matches_a_tx_without_ddl` が、DDL を積んだ Tx と DDL を確定させた世界の Tx の一致、付与・取り消しで結果が変わることを固定する |
 | 行ポリシー（`CREATE POLICY ... USING`・`WITH CHECK`）の評価（`sql::row_policy::resolve_row_policy`・`sql::policy_eval::compile_in_txn`） | 行を読むのと同じスナップショット（`ReadSource`。DML の書き込みは write txn） | 変更なし。ポリシー定義の変更（CREATE・ALTER・DROP POLICY）の後は guarded（#3713）で閉じており、DDL を積んだ Tx で読むポリシーは確定済みの定義と一致する。各関数の doc が、ポリシーを行と同じスナップショットから 1 回だけ引くこと、再束縛の失敗・破損を `XX000` で拒否し素通しにしないことを述べる（コードで確認）。本変更の UPDATE・DELETE 経路でこの 2 関数の呼び出しは増減していない |
+| トリガ本体が読むビュー（`TableLookup for Storage` の `view_definition`・`overlay_view_absent`。#3772 で棚卸し） | 確定済みカタログ。重ね見の区間では、生きているビューは固定文言の `0A000`、同じ Tx で消したビューは不在（`42P01`）、同じ Tx で作ったビューは確定済みに無く `42P01` | 変更なし。plain・`dropped` の印: DROP 済みのビューは両世界で `42P01`（古い定義で通さない）、生きているビューと同じ Tx で作ったビューは拒否（受け皿 #3769。比較対象は受理）。`removed`・guarded・`schema_changed` は起点の文が本体より前に閉じる。固定: `sql3772_body_catalog_reads` の `body_reads_match_the_committed_ddl_oracle`（`dropped-view`）・`live_view_read_in_body_after_ddl_stays_rejected` |
+| トリガ関数の定義（`TriggerWriteHandle::function_def`）と、本体からのルーチン呼び出し（#3772） | 定義は write txn。ルーチン呼び出しは派生セッションの UDF 登録が空で、解析の段で不在 | 変更なし。定義の置換は #3737 の `sql3737_function_replace` が固定済み。本体の `h()` は DDL の有無によらず `42883`（両世界で一致）。固定: `body_reads_match_the_committed_ddl_oracle`（`routine-call`）。受理するかの判断は #3729 |
+| トリガ本体の採番（`SequenceScope::enter`・`nextval`。#3772） | 採番器は確定済みの割り当て器。SEQUENCE の存在・定義は write txn の重ね見を通る | 変更なし。plain の印で同じ Tx で作った SEQUENCE を本体が読む形は両世界で一致（採番値 1）。`DROP SEQUENCE` は `removed` で起点の文が本体より前に固定文言の `0A000` で閉じ、採番を消費しない（受け皿 #3779）。固定: `new-sequence`・`removed_marks_close_the_tx_before_the_body_runs` |
+| トリガ本体が書く ENUM 型の列と型の語彙（`TableSchema` の `EnumTypeDef`。#3772） | 表スキーマ（write txn）に語彙が埋め込まれている | 変更なし。同じ Tx で作った ENUM 型と、その列の表への本体の INSERT は両世界で一致し、語彙外のラベルは両世界で `22P02`。本体内の `'a'::mood` は比較対象の世界でも `42704`（両世界で一致。今回の範囲では変えない）。`DROP TYPE` は `removed` で閉じる（受け皿 #3693）。固定: `enum-column`・`enum-bad-label`・`enum-cast` |
+| `dropped` の `INSERT ... VALUES`・`INSERT ... SELECT` 起点（#3770・#3771。#3772 で棚卸し） | write txn（トリガの計画・本体の名前解決・子表の走査） | 変更なし。UPDATE・DELETE・INSERT VALUES・INSERT SELECT の 4 起点 × 本体 9 形 × `dropped` の有無を、簡易・拡張クエリでオラクルと一致させて固定（`body_reads_match_the_committed_ddl_oracle`） |
 
 ### 中断の確認点
 
@@ -3356,3 +3361,29 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **テナント境界・権限**: トリガは自テナントの定義だけを引く。権限ゲート（`42501`）の順序は変えていない。未コミットの挿入・監査行は別テナントに見えない。
 - **テスト**: `sql3771_txn_dropped_insert_select_triggers.rs`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、0 行の文トリガ、`DO UPDATE` の発火件数、NEW の書き換え、ROLLBACK・SAVEPOINT、失敗した文、3 テナント、子表への波及。簡易・拡張クエリを DROP 確定済みの世界のオラクルと突き合わせる）。更新した固定: `sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs`（拒否から発火・オラクル一致へ。`tracked:` を外した）。
 - **対象外**: 3 形の発火の検証と関数の撤去（#3692）、トリガ本体のカタログの棚卸しと子表の STATEMENT トリガの注記の仕分け（#3772）、`COPY FROM`（#3773）、中断（`57014`）の確認点の掃引・世代キャッシュ・wire の補強（#3692）。
+
+## #3772 の実装記録（トリガ本体・参照アクションが読むカタログの棚卸しと固定、トリガ系の拒否の注記の仕分け。SQL-80・TABLE-45・RLS のポインタ。親 #3692）
+
+- **目的**: DDL 済みの Tx で発火するトリガの本体が、同じ Tx の DDL の後の列・表・ビュー・SEQUENCE・ENUM 型・関数を読むことを棚卸しして固定し、トリガ系の拒否固定テストの `tracked: #3533` を仕分ける。#3737 の棚卸し表（「発火経路の読み取り元の棚卸し」）へ 5 行を足した。
+- **棚卸しの結論: 食い違いなし（src は変更しない）**。起点 4 種（UPDATE・DELETE・INSERT VALUES・INSERT SELECT）× 本体 9 形（同じ Tx で足した列・落とした列・DROP 済みの表・DROP 済みのビュー・同じ Tx で作った SEQUENCE・同じ Tx で作った ENUM 型と列の表・語彙外のラベル・本体内の ENUM キャスト・ルーチン呼び出し）× `dropped`（DROP TABLE を足した形）の全組み合わせで、簡易・拡張クエリとも、比較対象の世界（同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx）と結果・タグ・SQLSTATE・Tx 内の観測・終端後の状態が一致した。古いカタログを読んで受理する経路は見つからなかった。確認として、`overlay_view_absent` を常に偽にする変異で `body_reads_match_the_committed_ddl_oracle` が落ちることを確かめた（コミットしない）。
+- **比較対象と一致しない形（拒否側。受け皿つきで固定）**: 生きているビューを読む本体（固定文言の `0A000`。比較対象は受理）と同じ Tx で作ったビューを読む本体（`42P01`）は #3769、`DROP SEQUENCE` の後は #3779、`DROP TYPE` の後は #3693（いずれも `removed` で起点の文が本体より前に `0A000` で閉じ、部分適用・採番の消費なし）。
+- **実測で分かったこと**: PL/pgSQL の本体の埋め込み SQL は、スキーマ修飾名（`INSERT INTO s.par ...`）と `nextval('bs.sq')` を `CREATE FUNCTION` の段で拒否する。他テナントの SCHEMA を指す本体は、`search_path` に SCHEMA を足した未修飾名で書く（`sql3719` の作法と同じ）。本体内の ENUM キャスト（`'a'::mood`）は DDL の有無によらず `42704`。`BEFORE ROW` トリガ本体が `RETURN NULL` だと行の更新が取り消される（テストの本体は `NEW` を返す）。
+- **注記の仕分け**（`tracked: #3533` の付け替え。Issue 本文が受け皿に挙げた #3718・#3735 は close 済みのため、`UPDATE ... FROM`・`DELETE ... USING` の発火の受け皿は #3718・#3735 の実装記録どおり #3692 を使う）:
+
+| テスト | 旧 | 新 | 理由 |
+| ------ | -- | -- | ---- |
+| `sql80` の `triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle` | `tracked: #3533, #3692` | 注記なし（受理側） | 拒否と受理が混在していたため、2 形（`update-from`・`delete-using`）を別テストへ分けた |
+| `sql80` の `update_from_and_delete_using_with_triggers_after_ddl_stay_rejected`（新設） | — | `tracked: #3692` | 結合実行器の発火の検証が #3692 の受け皿 |
+| `sql80` の `referential_actions_propagate_trigger_events_after_ddl` | `tracked: #3533` | 注記なし（受理側） | 子表の文トリガの 1 形を別テストへ分け、受理側の `0A000` の語彙を除いた |
+| `sql80` の `statement_trigger_on_a_cascade_child_is_rejected_in_both_worlds`（新設） | — | `intentional: docs/design/trigger-execution-model.md` | PG の RI の内部クエリごとの文トリガの回数を再現できない（「PostgreSQL との差分」）。DDL の有無によらず書き込みの前に拒否 |
+| `sql80` の `trigger_firing_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint`・`trigger_firing_uses_the_search_path_resolved_table`・`cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to` | `tracked: #3533` | 注記なし | 本体の非コメント行に拒否の語彙が無く、拒否を固定していない |
+| `sql80` の `temp_table_statements_are_not_subject_to_persistent_trigger_rejection` | `tracked: #3533, #3738`（#3738 は close 済み） | `intentional: docs/design/temp-table.md` | 一時・永続の混在 `TRUNCATE` の固定文言の `0A000` を絶対値で固定。根拠は「一時表と永続の関係の混在」 |
+| `sql3737_fk_ddl_misc` の `statement_trigger_on_a_referential_child_fails_the_tx_without_partial_effects` | `tracked: #3533` | `intentional: docs/design/trigger-execution-model.md` | 上と同じ根拠 |
+| `sql3737_boundary_texts` の `fixed_rejection_texts_do_not_vary_with_the_target` | `tracked: #3533` | `intentional: docs/design/trigger-execution-model.md, docs/design/trigger-statement-truncate.md` | 子表の文トリガは前者、`RESTART IDENTITY` と TRUNCATE トリガの組み合わせは後者が根拠 |
+| `sql3719` の `do_block_and_routine_after_ddl_stay_rejected` | `tracked: #3533` | `tracked: #3729` | `DO`・ルーチンの読み取り元の判断は #3729 |
+
+- **根拠の文書の確認**: `trigger-execution-model.md`「PostgreSQL との差分」の子表の文トリガの行に、DDL の有無によらず書き込みの前（対象が 0 行でも）に固定文言で拒否し部分適用を残さない旨を追記した。
+- **越境・巻き戻し・中断**: `sql3772_tenants_rewind_cancel.rs`。alice の本体は bob・carol の行・定義（同名の SCHEMA・表・ビュー・SEQUENCE・ENUM 型・関数）を読み書きせず、他テナントの SCHEMA のオブジェクトを指す本体の応答（`42P01`・`42883` と文言）は誰も持たない世界と一致する。巻き戻し 6 形（COMMIT・ROLLBACK・DDL の前の SAVEPOINT への `ROLLBACK TO`・DDL の後の SAVEPOINT への `ROLLBACK TO`・積み直し・起点が途中で失敗する形）を Tx の中と終端後の autocommit の両方で固定。中断は確認点・poll の全位置と既に過ぎた期限で `57014`・部分適用なし・`ROLLBACK TO` で復帰。
+- **guarded・`schema_changed` の印**: トリガ・関数・権限・ポリシーの DDL の後と SCHEMA の DDL の後は、起点の文が本体より前に `check_post_ddl_statement` で閉じる（#3713・#3700）。固定は `sql3737_boundary_texts` の `statements_after_trigger_privilege_role_and_schema_ddl_stay_closed` と `sql3737_function_replace` が担い、本変更では足さない。
+- **テナント境界・権限**: 権限ゲート・RLS・テナント境界の検査は変えていない（src 無変更）。固定文言は名前・件数を含まない。
+- **対象外**: ビュー経由の読み取りの受理（#3769）、トリガ・関数・権限・ポリシーの定義変更の後の本体の読み取りと `defer_not_null_scope_for_update`（#3713）、SCHEMA の DDL の後（#3700・#3699）、PL/pgSQL の本体の式位置の `nextval`・`setval`（#3763）、`DO`・ルーチンと非トリガ系の `tracked: #3533`（WHERE のルーチン呼び出し・引用付きの予約語の名前）（#3729）、DROP SEQUENCE の後の参照（#3779）、`removed` 印の形の後の参照（#3693）、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` のトリガ発火と `check_post_ddl_triggers` の撤去（#3692）、PG17 の実機照合（#3698）。

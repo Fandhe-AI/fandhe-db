@@ -1175,10 +1175,9 @@ fn trigger_world_counts<'a>(
 
 /// DDL 済みの Tx の UPDATE・DELETE・TRUNCATE は、行・文トリガ（外部キーの波及先を含む）を発火させ、同じ DDL を自動コミットで
 /// 確定させた世界の Tx と同じ結果・同じ行数になる（Issue #3737・#3738 で事前拒否を外した。発火件数は絶対値も固定）。
-/// `UPDATE ... FROM` は Issue #3718 で実表の形を受理したが UPDATE のトリガの発火は受理せず（受け皿は #3692）、`DELETE ... USING` は Issue #3735 で
-/// 実表の形を受理したが DELETE のトリガの発火は受理せず（受け皿は #3692）、いずれも書き込みの前に固定の `0A000` で拒否される（0 件でも拒否）。`INSERT` 起点は main と同じく通る。拒否された Tx は部分適用を残さない。
+/// `INSERT` 起点は main と同じく通る。`UPDATE ... FROM`・`DELETE ... USING` の発火の拒否は別テスト
+/// `update_from_and_delete_using_with_triggers_after_ddl_stay_rejected` が固定する（Issue #3772 で受理側と拒否側を分けた）。
 #[test]
-// tracked: #3533, #3692
 fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle() {
     let row = |ev: &str, tbl: &str| {
         format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
@@ -1251,20 +1250,6 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
             "fk-cascade-delete-child",
             row("AFTER DELETE", "chi"),
             "DELETE FROM s.par WHERE id = 1",
-            false,
-        ),
-        // `UPDATE ... FROM` は Issue #3718 で受理したが、UPDATE のトリガの発火は受理しておらず書き込みの前に `0A000`
-        // （受け皿は #3692）。トリガの無い形の受理は `sql3718_txn_update_from.rs` が固定する。
-        (
-            "update-from",
-            row("AFTER UPDATE", "tt"),
-            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
-            false,
-        ),
-        (
-            "delete-using",
-            row("AFTER DELETE", "tt"),
-            "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
             false,
         ),
         // 該当イベントのトリガが無ければ通る（拒否は発火しうる場合だけ）。
@@ -1385,30 +1370,56 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
             tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
             continue;
         }
+        panic!("{label}: case is neither fired nor allowed");
+    }
+}
+
+/// DDL 済みの Tx の `UPDATE ... FROM`・`DELETE ... USING` は、該当イベントのトリガがあると書き込みの前に固定の `0A000` で
+/// 拒否される（0 件でも拒否。Issue #3718・#3735 の実表の形の受理はトリガの無い形だけ。結合実行器の発火の検証は親 #3692 の
+/// 受け皿）。拒否された Tx は `Failed` になり、監査表・対象表・親子表に部分適用を残さない（Issue #3772 で受理側から分離）。
+#[test]
+// tracked: #3692
+fn update_from_and_delete_using_with_triggers_after_ddl_stay_rejected() {
+    let row = |ev: &str, tbl: &str| {
+        format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
+    };
+    let cases = [
+        (
+            "update-from",
+            row("AFTER UPDATE", "tt"),
+            "UPDATE s.tt AS t SET n = 2 FROM s.par AS p WHERE t.n = p.id",
+        ),
+        (
+            "delete-using",
+            row("AFTER DELETE", "tt"),
+            "DELETE FROM s.tt AS t USING s.par AS p WHERE t.n = p.id",
+        ),
+    ];
+    for (label, trigger, sql) in cases {
+        let (core, _guard) = new_core(&format!("sql80-trg-fromusing-{label}"));
+        trigger_world(&core, &[trigger.as_str()]);
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+        let r = tx(&core, &mut session, &mut txn, sql);
         assert_eq!(r.expect_err(label).wire_code(), "0A000", "{label}");
         assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
         tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
         // 部分適用・トリガ本体の書き込みが残っていない。
-        assert_eq!(
-            read_rows(&core, "alice", "SELECT n FROM audit"),
-            Ok(0),
-            "{label}"
-        );
-        assert_eq!(
-            read_rows(&core, "alice", "SELECT n FROM s.tt WHERE n = 1"),
-            Ok(1),
-            "{label}"
-        );
-        assert_eq!(
-            read_rows(&core, "alice", "SELECT id FROM s.par"),
-            Ok(1),
-            "{label}"
-        );
-        assert_eq!(
-            read_rows(&core, "alice", "SELECT id FROM s.chi"),
-            Ok(1),
-            "{label}"
-        );
+        for (q, want) in [
+            ("SELECT n FROM audit", 0),
+            ("SELECT n FROM s.tt WHERE n = 1", 1),
+            ("SELECT id FROM s.par", 1),
+            ("SELECT id FROM s.chi", 1),
+        ] {
+            assert_eq!(read_rows(&core, "alice", q), Ok(want), "{label}: {q}");
+        }
     }
 }
 
@@ -1416,7 +1427,6 @@ fn triggers_firing_from_update_delete_after_ddl_match_the_committed_ddl_oracle()
 /// 自テナントの定義だけを引く）。自テナントのトリガは UPDATE・TRUNCATE で発火し（Issue #3737・#3738）、savepoint 内の
 /// TRUNCATE の発火と対象表の削除は `ROLLBACK TO` で戻る。
 #[test]
-// tracked: #3533
 fn trigger_firing_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
     let (core, _guard) = new_core("sql80-trg-reject-tenant");
     trigger_world(&core, &[]);
@@ -1565,7 +1575,6 @@ fn principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction() {
 /// 未修飾名の UPDATE・DELETE・TRUNCATE も、`search_path` 解決後の内部キーでトリガを判定する
 /// （解決前の裸の名前でトリガを引き損ねて素通りしない。UPDATE・TRUNCATE とも発火）。
 #[test]
-// tracked: #3533
 fn trigger_firing_uses_the_search_path_resolved_table() {
     let (core, _guard) = new_core("sql80-trg-searchpath");
     trigger_world(
@@ -1624,27 +1633,81 @@ fn trigger_firing_uses_the_search_path_resolved_table() {
     );
 }
 
+/// `referential_actions_propagate_trigger_events_after_ddl` と拒否側のテストが共有する観測。`ddl_in_tx` が真なら DDL を Tx に
+/// 積み、偽なら先に確定させる。返す値は（文の結果の表示, 文の後の Tx 内の監査表の行数, 文が成功したか）。
+/// 失敗した文は ROLLBACK の後に監査表が 0 行であること（部分適用なし）も確かめる。
+fn fk_observe(
+    label: &str,
+    tables: &[&str],
+    seeds: &[&str],
+    trigger: &str,
+    sql: &str,
+    ddl_in_tx: bool,
+) -> (String, usize, bool) {
+    let (core, _guard) = new_core(&format!("sql80-trg-fk-{label}-{ddl_in_tx}"));
+    let mut session = ddl_session();
+    let mut setup: Vec<&str> = vec![
+            "CREATE SCHEMA s",
+            "CREATE TABLE audit (n INTEGER)",
+            "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) VALUES (1); RETURN NULL; END $$",
+        ];
+    setup.extend(tables.iter().copied());
+    setup.extend(seeds.iter().copied());
+    setup.push(trigger);
+    if !ddl_in_tx {
+        setup.push("ALTER TABLE audit ADD COLUMN z INTEGER");
+    }
+    for q in setup {
+        core.execute_sql_in_session(&ctx("alice"), &mut session, q)
+            .unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
+    }
+    let mut txn = core.new_session_transaction();
+    begin(&core, &mut session, &mut txn);
+    if ddl_in_tx {
+        tx_ok(
+            &core,
+            &mut session,
+            &mut txn,
+            "ALTER TABLE audit ADD COLUMN z INTEGER",
+        );
+    }
+    let r = tx(&core, &mut session, &mut txn, sql);
+    let shown = match &r {
+        Ok(o) => format!("{o:?}"),
+        Err(e) => format!("{}: {e}", e.wire_code()),
+    };
+    if r.is_err() {
+        tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(
+            read_rows(&core, "alice", "SELECT n FROM audit"),
+            Ok(0),
+            "{label}"
+        );
+        return (shown, 0, false);
+    }
+    let audit = tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit");
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(
+        read_rows(&core, "alice", "SELECT n FROM audit"),
+        Ok(0),
+        "{label}"
+    );
+    (shown, audit, true)
+}
+
 /// 外部キーの参照アクションで波及するトリガのイベント（親の DELETE → ON DELETE の動作、親の UPDATE → ON UPDATE の
 /// 動作。CASCADE は同じイベント〔DELETE は DELETE、UPDATE は UPDATE〕、SET NULL・SET DEFAULT は UPDATE、
 /// NO ACTION・RESTRICT は何も起きない）。自己参照・複数段の連鎖でも、表ごとにイベント別に辿り、循環で止まる。
 /// Issue #3737 で事前拒否を外したため、実際に波及する行を入れて、発火件数（監査表の行数）をオラクル（同じ DDL を
-/// 自動コミットで確定させた世界の Tx）と絶対値の両方で固定する。子表の FOR EACH STATEMENT トリガは実行本体の
-/// 固定文言の `0A000`（両世界で一致）。
+/// 自動コミットで確定させた世界の Tx）と絶対値の両方で固定する。子表の FOR EACH STATEMENT トリガの拒否は別テスト
+/// `statement_trigger_on_a_cascade_child_is_rejected_in_both_worlds` が固定する（Issue #3772 で受理側と拒否側を分けた）。
 #[test]
-// tracked: #3533
 fn referential_actions_propagate_trigger_events_after_ddl() {
     let trg = |ev: &str, tbl: &str| {
         format!("CREATE TRIGGER g {ev} ON s.{tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
     };
     // (ラベル, 表の DDL, 初期行, トリガの DDL, 文, 期待: Ok なら発火件数・Err なら SQLSTATE)
-    type FkCase<'a> = (
-        &'a str,
-        Vec<&'a str>,
-        Vec<&'a str>,
-        String,
-        &'a str,
-        Result<usize, &'a str>,
-    );
+    type FkCase<'a> = (&'a str, Vec<&'a str>, Vec<&'a str>, String, &'a str, usize);
     let cases: Vec<FkCase> = vec![
         (
             "self-ref-set-null",
@@ -1655,7 +1718,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             ],
             trg("AFTER UPDATE", "e"),
             "DELETE FROM s.e WHERE id = 1",
-            Ok(1),
+            1,
         ),
         (
             "self-ref-set-default",
@@ -1667,7 +1730,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             ],
             trg("AFTER UPDATE", "e"),
             "DELETE FROM s.e WHERE id = 1",
-            Ok(1),
+            1,
         ),
         (
             "self-ref-cascade",
@@ -1676,7 +1739,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             trg("AFTER DELETE", "e"),
             // UPDATE の連鎖は ON UPDATE（既定 NO ACTION）で何も起きず、起点にも DELETE トリガは無いため発火しない。
             "UPDATE s.e SET id = 2 WHERE id = 1",
-            Ok(0),
+            0,
         ),
         (
             "on-update-cascade-child",
@@ -1690,7 +1753,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             ],
             trg("AFTER UPDATE", "c"),
             "UPDATE s.p SET id = 2 WHERE id = 1",
-            Ok(1),
+            1,
         ),
         (
             "no-action-child-is-not-affected",
@@ -1701,7 +1764,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             vec!["INSERT INTO s.p (id) VALUES (1) USING OPERATION_ID 'p1'"],
             trg("AFTER DELETE", "c"),
             "DELETE FROM s.p WHERE id = 1",
-            Ok(0),
+            0,
         ),
         (
             "cascade-delete-child-update-trigger-only",
@@ -1715,7 +1778,7 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             ],
             trg("AFTER UPDATE", "c"),
             "DELETE FROM s.p WHERE id = 1",
-            Ok(0),
+            0,
         ),
         (
             "three-level-chain",
@@ -1731,93 +1794,48 @@ fn referential_actions_propagate_trigger_events_after_ddl() {
             ],
             trg("AFTER UPDATE", "g3"),
             "DELETE FROM s.g1 WHERE id = 1",
-            Ok(1),
-        ),
-        (
-            "statement-trigger-on-cascade-child",
-            vec![
-                "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
-                "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE CASCADE)",
-            ],
-            vec![
-                "INSERT INTO s.p (id) VALUES (1) USING OPERATION_ID 'p1'",
-                "INSERT INTO s.c (id, pid) VALUES (1, 1) USING OPERATION_ID 'c1'",
-            ],
-            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH STATEMENT EXECUTE FUNCTION trg()"
-                .to_string(),
-            "DELETE FROM s.p WHERE id = 1",
-            Err("0A000"),
+            1,
         ),
     ];
     for (label, tables, seeds, trigger, sql, expected) in cases {
-        // (文の結果の表示, 文の後の Tx 内の監査表の行数)。`ddl_in_tx` が真なら DDL を Tx に積み、偽なら先に確定させる。
-        let observe = |ddl_in_tx: bool| -> (String, usize) {
-            let (core, _guard) = new_core(&format!("sql80-trg-fk-{label}-{ddl_in_tx}"));
-            let mut session = ddl_session();
-            let mut setup: Vec<&str> = vec![
-                "CREATE SCHEMA s",
-                "CREATE TABLE audit (n INTEGER)",
-                "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) VALUES (1); RETURN NULL; END $$",
-            ];
-            setup.extend(tables.iter().copied());
-            setup.extend(seeds.iter().copied());
-            setup.push(trigger.as_str());
-            if !ddl_in_tx {
-                setup.push("ALTER TABLE audit ADD COLUMN z INTEGER");
-            }
-            for q in setup {
-                core.execute_sql_in_session(&ctx("alice"), &mut session, q)
-                    .unwrap_or_else(|e| panic!("{label}: {q}: {e:?}"));
-            }
-            let mut txn = core.new_session_transaction();
-            begin(&core, &mut session, &mut txn);
-            if ddl_in_tx {
-                tx_ok(
-                    &core,
-                    &mut session,
-                    &mut txn,
-                    "ALTER TABLE audit ADD COLUMN z INTEGER",
-                );
-            }
-            let r = tx(&core, &mut session, &mut txn, sql);
-            let shown = match &r {
-                Ok(o) => format!("{o:?}"),
-                Err(e) => format!("{}: {e}", e.wire_code()),
-            };
-            if r.is_err() {
-                tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-                assert_eq!(
-                    read_rows(&core, "alice", "SELECT n FROM audit"),
-                    Ok(0),
-                    "{label}"
-                );
-                return (shown, 0);
-            }
-            let audit = tx_rows(&core, &mut session, &mut txn, "SELECT n FROM audit");
-            tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
-            assert_eq!(
-                read_rows(&core, "alice", "SELECT n FROM audit"),
-                Ok(0),
-                "{label}"
-            );
-            (shown, audit)
-        };
+        let observe =
+            |ddl_in_tx: bool| fk_observe(label, &tables, &seeds, &trigger, sql, ddl_in_tx);
         let got = observe(true);
         assert_eq!(got, observe(false), "{label}");
-        match expected {
-            Ok(n) => {
-                assert!(!got.0.contains("0A000"), "{label}: {got:?}");
-                assert_eq!(got.1, n, "{label}");
-            }
-            Err(code) => assert!(got.0.starts_with(code), "{label}: {got:?}"),
-        }
+        assert!(got.2, "{label}: {got:?}");
+        assert_eq!(got.1, expected, "{label}");
     }
+}
+
+/// 子表（外部キーの参照アクションの波及先）の `FOR EACH STATEMENT` トリガは、DDL 済みの Tx でも DDL の無い Tx でも、
+/// 波及の実行本体で固定文言の `0A000` になる（両世界で一致。監査行は 0。Issue #3772 で受理側から分離）。
+/// 参照アクションの内部クエリごとの文トリガの回数を再現できないため、意図的な拒否である
+/// （根拠は `docs/design/trigger-execution-model.md`）。
+#[test]
+// intentional: docs/design/trigger-execution-model.md
+fn statement_trigger_on_a_cascade_child_is_rejected_in_both_worlds() {
+    let tables = [
+        "CREATE TABLE s.p (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p ON DELETE CASCADE)",
+    ];
+    let seeds = [
+        "INSERT INTO s.p (id) VALUES (1) USING OPERATION_ID 'p1'",
+        "INSERT INTO s.c (id, pid) VALUES (1, 1) USING OPERATION_ID 'c1'",
+    ];
+    let trigger = "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH STATEMENT EXECUTE FUNCTION trg()";
+    let sql = "DELETE FROM s.p WHERE id = 1";
+    let label = "statement-trigger-on-cascade-child";
+    let got = fk_observe(label, &tables, &seeds, trigger, sql, true);
+    assert_eq!(got, fk_observe(label, &tables, &seeds, trigger, sql, false));
+    assert!(got.0.starts_with("0A000"), "{got:?}");
+    assert_eq!(got.1, 0);
+    assert!(!got.2);
 }
 
 /// セッションの一時表へ振り分けた文は永続側のトリガ判定の対象外で、同名の永続表（`s.tt`。トリガあり）があっても
 /// 一時表に効く。修飾名 `s.tt` は永続表なのでトリガが発火する（#3737）。一時・永続が混ざる `TRUNCATE` は拒否される。
 #[test]
-// tracked: #3533, #3738
+// intentional: docs/design/temp-table.md
 fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
     let (core, _guard) = new_core("sql80-trg-temp-route");
     trigger_world(
@@ -1884,7 +1902,7 @@ fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
         "ALTER TABLE audit ADD COLUMN z INTEGER",
     );
     let r = tx(&core, &mut session, &mut txn, "TRUNCATE tt, s.tt");
-    assert!(r.is_err(), "{r:?}");
+    assert_eq!(r.expect_err("mixed truncate").wire_code(), "0A000");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     assert_eq!(read_rows(&core, "alice", "SELECT n FROM s.tt"), Ok(1));
 }
@@ -1893,7 +1911,6 @@ fn temp_table_statements_are_not_subject_to_persistent_trigger_rejection() {
 /// （Issue #3546。判定の走査・子表の走査・`TRUNCATE` の対象集合・名前解決の走査の各経路。各確認点の発火は
 /// `catalog/dependency.rs` の単体テストが固定する）。
 #[test]
-// tracked: #3533
 fn cancellation_during_trigger_rejection_is_57014_and_recoverable_with_rollback_to() {
     use engine::interrupt::{InterruptReason, InterruptScope};
     // (ラベル, 文, 未修飾名の `search_path` か, 中断なしで再実行したときの期待: `None` は成功、`Some` は SQLSTATE,

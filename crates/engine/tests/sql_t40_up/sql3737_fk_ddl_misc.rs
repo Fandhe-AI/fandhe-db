@@ -105,7 +105,7 @@ fn referential_cycles_and_self_cascade_fire_child_row_triggers() {
 
 /// B1: 子表の `FOR EACH STATEMENT` トリガは、波及する起点の文を固定文言の `0A000` で拒否し、Tx は `Failed`。
 /// 書き込みの前に拒否されるため部分適用はなく、続く文は `25P02`、`ROLLBACK TO` で復帰できる（両世界で一致）。
-// tracked: #3533
+// intentional: docs/design/trigger-execution-model.md
 #[test]
 fn statement_trigger_on_a_referential_child_fails_the_tx_without_partial_effects() {
     let extra = strs(&[
