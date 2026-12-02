@@ -1,34 +1,21 @@
-//! 書き込みトランザクションの内容差分（`TableImage`）の取得と再適用
-//! （Issue #2879・SQL-69 のポインタ。`docs/design/explicit-transaction.md`）。
+//! 書き込みトランザクションの内容差分（`TableImage`）の取得と再適用（SQL-69。`docs/design/explicit-transaction.md`）。
 //!
-//! # 役割
+//! redb 4.2.0 の `ephemeral_savepoint` は writer が一度でもテーブルを開いた後は作れない。そこで `sql::transaction` は
+//! 明示 Tx の writer 取得直後に「基底 savepoint」を取り、書き込み後の `SAVEPOINT` では本モジュールで「確定済み状態
+//! （= 基底の状態。writer は排他）と writer の内容の行単位差分」を保存する。`ROLLBACK TO` は基底へ復元してから
+//! 差分を再適用して savepoint 時点の状態を再構成する。
 //!
-//! redb 4.2.0 の `ephemeral_savepoint` は writer が一度でもテーブルを開いた後は作れない。
-//! そこで `sql::transaction` は明示 Tx の writer 取得直後に「基底 savepoint」を取っておき、
-//! 書き込み後の `SAVEPOINT` では本モジュールで「確定済み状態（= 基底の状態。writer は排他）と
-//! writer の内容の行単位差分」を保存する。`ROLLBACK TO` は基底へ復元してから差分を再適用して
-//! savepoint 時点の状態を再構成する（「基底への復元 + 内容差分の再適用」方式）。
+//! 完全性（fail-open を作らない根拠）: 差分は engine が記録した書き込みではなく **redb の実際の内容**から計算する。
+//! 書き込み経路を 1 つも計装しないため、計装漏れで巻き戻しが過少になる経路が構造上存在しない。
 //!
-//! # 完全性（fail-open を作らない根拠）
+//! 型の扱い: `WriteTransaction` には型なしの `open_untyped_table` が無いため、engine が使う `(K, V)` の型の組
+//! （shape）を [`SHAPES`] に列挙し、テーブルごとに順に試して `TableTypeMismatch` でない最初のものを使う。全 shape が
+//! 不一致のテーブル・multimap テーブルがあれば [`Capture::Gate`]（呼び出し側は savepoint を巻き戻し不可に落とし、
+//! `0A000` で fail-closed）。同じ一覧は稼働中バックアップの書き出し（`storage::snapshot`）も共有する。
 //!
-//! 差分は engine が記録した書き込みではなく **redb の実際の内容**から計算する。書き込み経路を
-//! 1 つも計装しないため、計装漏れで巻き戻しが過少になる経路が構造上存在しない。
-//!
-//! # 型の扱い
-//!
-//! `WriteTransaction` には型なしの `open_untyped_table` が無いため、engine が使う `(K, V)` の
-//! 型の組（shape）を [`SHAPES`] に列挙し、テーブルごとに順に試して `TableTypeMismatch` でない
-//! 最初のものを使う。全 shape が不一致のテーブル・multimap テーブルがあれば [`Capture::Gate`]
-//! （呼び出し側は savepoint を巻き戻し不可に落とす = 従来どおり `0A000` の fail-closed）。
-//!
-//! 同じ一覧は稼働中バックアップの書き出し（`storage::snapshot`）も表の複製に共有する。
-//!
-//! # 資源上限
-//!
-//! 差分のバイト数は [`Meter`] で割り当て前に計上し、上限超過・期限超過は `Gate`。走査は排他 writer を
-//! 保持したまま全テーブルを読むため、トランザクションの持続時間の期限で打ち切る。
-//! 上限値は実装既定値（[`MAX_IMAGE_BYTES_PER_SAVEPOINT`]・[`MAX_IMAGE_BYTES_PER_TXN`]）で、
-//! spec 由来の数値ではない。
+//! 資源上限: 差分のバイト数は [`Meter`] で割り当て前に計上し、上限超過・期限超過は `Gate`。走査は排他 writer を
+//! 保持したまま全テーブルを読むため、トランザクションの持続時間の期限で打ち切る。上限値は実装既定値
+//! （[`MAX_IMAGE_BYTES_PER_SAVEPOINT`]・[`MAX_IMAGE_BYTES_PER_TXN`]）で、spec 由来の数値ではない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::cmp::Ordering;

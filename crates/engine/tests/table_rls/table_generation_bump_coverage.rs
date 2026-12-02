@@ -114,11 +114,11 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log/archive.rs", 1306), // 確認用ファイル名の移設（-10 行）で追随。 Issue #3094（一時名の掃除の追加）で追随（旧: 1170）。Issue #3103（SegmentReader::open の fd 基準化）で追随（旧: 1219）。base 取り込みで +1 行（1226 から）
     // Issue #3093: `Storage::disable_change_log` の保守 commit。削除するのは `change_log`・`change_log_meta`
     // 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/change_log/disable.rs", 165),
+    ("storage/change_log/disable.rs", 163),
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 131),
+    ("storage/change_log/promote.rs", 124),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
@@ -129,7 +129,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
-    ("storage/change_log/replica_apply.rs", 219), // Issue #2176 で追随（旧: 214）
+    ("storage/change_log/replica_apply.rs", 213), // Issue #2176 で追随（旧: 214）
     ("storage/change_log.rs", 1989), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
     ("storage/change_log.rs", 1997), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
     ("recovery/panic_hook.rs", 376),

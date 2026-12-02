@@ -1,17 +1,12 @@
-//! 復元の完了時に変更ログの timeline を分岐させる（Issue #3100・ポインタ: RECOVER-14・RECOVER-17。
-//! 設計は `docs/design/change-log-pitr.md` の「D5 の実装判断（Issue #3100）」）。
+//! 復元の完了時に変更ログの timeline を分岐させる（RECOVER-14・RECOVER-17。
+//! 設計は `docs/design/change-log-pitr.md` の D5）。
 //!
-//! # 役割と責務境界
-//!
-//! 物理の復元（ベースのみ・増分・PITR）で作った DB は、元の DB と同じ DB 識別子・同じ timeline の
-//! ままで LSN だけが巻き戻る。両方に書き込みが続くと、同じ (DB 識別子, timeline, LSN) で中身の違う
-//! レコードが 2 系統できる。本モジュールは、復元の世代番号を進める保守 commit
-//! （`restore_generation` の `advance_in_txn`。wire-server の `restore` が共通で通る完了点）から呼ばれ、
-//! 同じトランザクションで timeline を新しい値へ上げ、起点を分岐点へ作り直す。これにより、
-//! 元の系統と復元した系統の増分・アーカイブは timeline が違うので、既存の連鎖検査
-//! （`ForeignTimeline`・アーカイブ検証）が DB に触れる前に拒否する。
-//!
-//! # 規則
+//! 物理の復元（ベースのみ・増分・PITR）で作った DB は、元の DB と同じ DB 識別子・同じ timeline のまま
+//! LSN だけが巻き戻る。両方に書き込みが続くと、同じ (DB 識別子, timeline, LSN) で中身の違うレコードが
+//! 2 系統できる。本モジュールは、復元の世代番号を進める保守 commit（`restore_generation` の
+//! `advance_in_txn`。wire-server の `restore` が共通で通る完了点）から呼ばれ、同じトランザクションで
+//! timeline を新しい値へ上げ、起点を分岐点へ作り直す。元の系統と復元した系統の増分・アーカイブは
+//! timeline が違うので、既存の連鎖検査（`ForeignTimeline`・アーカイブ検証）が DB に触れる前に拒否する。
 //!
 //! - 新しい timeline は `max(新しい復元の世代, 旧 timeline + 1)`（`checked_add`。溢れたら `Err`）
 //! - `change_log` 表の行（旧 timeline のヘッダを持つ）はすべて削除し、メタの `timeline` を新しい値、
@@ -19,10 +14,10 @@
 //!   `storage_generation` は変えない
 //! - 書き換える前に [`super::verify_continuity`] と同じ規則で連続性を確かめ、満たさなければ `Err`
 //!   （起点の作り直しで記録の欠けを隠さない。fail-closed）
-//! - 変更ログを一度も有効にしていない DB（メタ表が無い）では何もしない。`open_table` は表を作って
-//!   DB を「変更ログ必須」に変えてしまうため、存在は `list_tables` で確かめる
-//! - レプリカの再同期（`replica_resync`）はプライマリの timeline を保つ必要があるため、本関数を呼ばない
-//! - 増分・PITR の適用は「ベースと同じ timeline」を要求するので、分岐は必ず適用と整合検査の後に行う
+//! - 変更ログを一度も有効にしていない DB（メタ表が無い）では何もしない。`open_table` は表を作って DB を
+//!   「変更ログ必須」に変えてしまうため、存在は `list_tables` で確かめる
+//! - レプリカの再同期（`replica_resync`）はプライマリの timeline を保つ必要があるため、本関数を呼ばない。
+//!   増分・PITR の適用は「ベースと同じ timeline」を要求するので、分岐は必ず適用と整合検査の後に行う
 
 use redb::{ReadableTable as _, TableHandle as _};
 

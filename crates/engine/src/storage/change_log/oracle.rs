@@ -1,30 +1,23 @@
-//! 変更ログのオラクル試験（D1 の層 3。RECOVER-14 のポインタ。設計は `docs/design/change-log-pitr.md`）。
+//! 変更ログのオラクル試験（D1 の層 3。RECOVER-14。設計は `docs/design/change-log-pitr.md`）。
 //!
-//! # 役割と責務境界
-//!
-//! 計装漏れ（捕捉を通らない書き込み）を、engine が記録した書き込みではなく **redb の実際の内容**から
-//! 検出する。[`super::CaptureSession::prepare`] がレコードを `change_log` 表へ追記した直後に
-//! [`verify_record`] を呼び、書き込みトランザクションの内容と基底（直前の commit）の実差分
-//! （`table_image::capture`）がレコードに含まれ、レコードの値が書き込みトランザクションの現在値と
-//! 一致することを確かめる。レコードを基底へ適用した結果が commit 後の状態と一致することと同値である。
+//! 計装漏れ（捕捉を通らない書き込み）を、engine が記録した書き込みではなく **redb の実際の内容**から検出する。
+//! [`super::CaptureSession::prepare`] がレコードを `change_log` 表へ追記した直後に [`verify_record`] を呼び、
+//! 書き込みトランザクションの内容と基底（直前の commit）の実差分（`table_image::capture`）がレコードに含まれ、
+//! レコードの値が現在値と一致することを確かめる（レコードを基底へ適用した結果が commit 後の状態と一致することと同値）。
 //! 不一致は呼び出し側が panic にする（テスト専用。製品ビルドには存在しない）。
 //!
 //! 本モジュールは `cfg(test)` と cargo feature `change-log-oracle` の下にだけ存在する。有効化の条件:
 //!
 //! - lib の単体テスト（`cfg(test)`）では、変更ログを有効にした commit で常に検証する
-//! - feature `change-log-oracle` のビルドでは、環境変数 `FANDHE_CHANGE_LOG_ORACLE=1` のときだけ
-//!   検証し、永続 `Storage` の open で変更ログを強制的に有効にする（`tests/` の結合テストを
-//!   変更ログ有効で流すため。環境変数が無ければ挙動は変わらない）。`FANDHE_CHANGE_LOG_ORACLE=force` は
-//!   強制有効化だけで検証しない（検証は O(DB サイズ) / commit なので、遅延を比べる試験にはこちらを使う）
+//! - feature `change-log-oracle` のビルドでは、環境変数 `FANDHE_CHANGE_LOG_ORACLE=1` のときだけ検証し、永続 `Storage` の
+//!   open で変更ログを強制的に有効にする（`tests/` の結合テストを変更ログ有効で流すため。環境変数が無ければ挙動は
+//!   変わらない）。`FANDHE_CHANGE_LOG_ORACLE=force` は強制有効化だけで検証しない（検証は O(DB サイズ) / commit なので、
+//!   遅延を比べる試験向け）
 //!
-//! # 再生器
-//!
-//! [`apply_record`]・[`dump_writer`] は、レコード列を空の状態から順に適用した結果が最終状態と一致する
-//! ことを確かめるテスト（LSN の連鎖・符号化・正規化の通し検証）が使う小さな適用器である。
-//! 後続の復元（#2169）の再生器の参照実装も兼ねる。
-//! 刈り込み（#2167）後のログは先頭が起点の次にならないため、刈り込まれた区間をベースのスナップショット
-//! （LSN B 時点の全表の内容）で補い、B より後のレコードだけを再生する [`verify_log_replay_from`] を使う
-//! （Issue #3095）。
+//! [`apply_record`]・[`dump_writer`] は、レコード列を空の状態から順に適用した結果が最終状態と一致することを確かめる
+//! テスト（LSN の連鎖・符号化・正規化の通し検証）が使う小さな適用器で、復元の再生器の参照実装も兼ねる。刈り込み後の
+//! ログは先頭が起点の次にならないため、刈り込まれた区間をベースのスナップショット（LSN B 時点の全表の内容）で補い、
+//! B より後のレコードだけを再生する [`verify_log_replay_from`] を使う。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;

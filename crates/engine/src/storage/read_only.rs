@@ -1,36 +1,23 @@
-//! DB ファイルを読み取り専用で開く経路（RECOVER-13 のポインタ。Issue #3074。親 #2154）。
-//!
-//! # 役割と責務境界
+//! DB ファイルを読み取り専用で開く経路（RECOVER-13）。
 //!
 //! [`ReadOnlyStorage`] は `redb::ReadOnlyDatabase` を包み、DB ファイルへ一切書き込まずに整合検査
 //! （[`ReadOnlyStorage::verify_integrity`]）だけを提供する。運用者向け CLI `wire-server verify`
 //! （`restore_opt`）が、バックアップ等の保管中ファイルを変更せずに検査するために呼ぶ。
 //!
 //! 書き込み可能な [`Storage`](super::Storage) とは**別の型**にしてある。`Storage` は書き込みトランザクションの
-//! 取得口（`begin_write_txn` 等）を多数持つため、フラグで書き込みを拒否する方式だと取りこぼしが
-//! 起きうる。本型は書き込み API を一切持たず、公開面は open と検査だけで、書き込みは型の上で呼べない。
+//! 取得口を多数持つため、フラグで拒否する方式だと取りこぼしが起きうる。本型は書き込み API を持たず、
+//! 公開面は open と検査だけで、書き込みは型の上で呼べない。
 //!
-//! # 書き込みを伴う処理を行わない根拠
-//!
-//! - `Storage::open` が行う旧形式 ID の移行・変更ログの再開・commit 記録の起動は、本型では実行しない。
-//!   整合検査の結果は従来方式（LegacyId）と移行済み（MigratedId）の間で変わらない（採番方式 `Allocated` の
-//!   表では分岐するが、`Allocated` は新規作成でしか生じず移行前の旧形式 DB には現れない）ため、移行前のファイルも
-//!   そのまま検査できる（移行の要否で拒否もフォールバックもしない）。
-//! - redb の読み取り専用 open（`ReadOnlyDatabase`）は、ファイルを書き込み権限なしで開き、共有ロック
-//!   （`try_lock_shared`）を取る。ヘッダ・アロケータ状態を書き換える修復と、形式の更新は行わず、
-//!   必要な状態なら [`ReadOnlyOpenError::NeedsWrite`] で拒否する（fail-closed）。
-//!   書き込み経路は redb 内部で到達しない分岐になっており、仮に呼ばれても書き込まずに中断する。
-//! - 閉じるとき（drop）も `Database` と違い、アロケータ状態やヘッダを書かない。
-//!
-//! # 壊れたファイル
-//!
-//! redb 内部の panic は `panic_boundary` で受け止め、open は [`ReadOnlyOpenError::Failed`]、検査は
-//! [`IntegrityError::Backend`] にする（Issue #3101）。
-//!
-//! # ロック
-//!
-//! 共有ロックなので、読み取り専用の open 同士は並行できる。稼働中のサーバー（排他ロック保持）とは
-//! 競合し、[`ReadOnlyOpenError::InUse`] で拒否する。
+//! - `Storage::open` が行う旧形式 ID の移行・変更ログの再開・commit 記録の起動は実行しない。整合検査の結果は
+//!   従来方式（LegacyId）と移行済み（MigratedId）で変わらない（`Allocated` の表は分岐するが、新規作成でしか
+//!   生じず旧形式 DB には現れない）ため、移行前のファイルもそのまま検査できる
+//! - redb の読み取り専用 open は書き込み権限なしで開き、共有ロック（`try_lock_shared`）を取る。ヘッダ・
+//!   アロケータ状態を書き換える修復と形式の更新は行わず、必要な状態なら [`ReadOnlyOpenError::NeedsWrite`] で
+//!   拒否する（fail-closed）。drop 時もアロケータ状態やヘッダを書かない
+//! - 共有ロックなので読み取り専用の open 同士は並行できるが、稼働中のサーバー（排他ロック保持）とは競合し、
+//!   [`ReadOnlyOpenError::InUse`] で拒否する
+//! - redb 内部の panic は `panic_boundary` で受け止め、open は [`ReadOnlyOpenError::Failed`]、検査は
+//!   [`IntegrityError::Backend`] にする
 
 use std::path::Path;
 
