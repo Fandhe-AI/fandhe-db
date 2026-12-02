@@ -1,32 +1,23 @@
-//! 読み取り系の文（SELECT・カーソルの DECLARE・EXPLAIN・検索）の SELECT 権限検査（SQL-40・RLS-12 ポインタ。
-//! Issue #1967。設計は `docs/design/role-privilege-model.md` §12、経路一覧は
-//! `docs/design/privilege-check-paths.md`）。
+//! 読み取り系の文（SELECT・カーソルの DECLARE・EXPLAIN・検索）の SELECT 権限検査（SQL-40・RLS-12。
+//! 設計は `docs/design/role-privilege-model.md` §12、経路一覧は `docs/design/privilege-check-paths.md`）。
 //!
-//! 役割: 文が参照する relation（表・ビュー・matview）を集め、ACL を引いて共通ゲート
-//! [`super::check`] へ渡す。判定そのもの（未束縛の素通し・運用者権限・ビット不足の `42501`）は
-//! `privilege_gate.rs` だけが持ち、本ファイルは「何を・どの権限で・どの文種に」だけを決める。
-//!
+//! 文が参照する relation（表・ビュー・matview）を集め、ACL を引いて共通ゲート [`super::check`] へ渡す。
+//! 判定そのもの（未束縛の素通し・運用者権限・ビット不足の `42501`）は `privilege_gate.rs` が持ち、
+//! 本ファイルは「何を・どの権限で・どの文種に」だけを決める。
 //! 呼び出し元: `core::EngineCore` の `execute_sql_in_session`・`execute_sql_in_txn`（構文解析の成功直後）、
-//! `core/plpgsql_host`（`parse_tokens_gated` 経由）、`core/temp_route` の拡張クエリ Parse・Bind・Describe、
-//! HTTP 表層の bound 読み取り API（`EngineCore::require_table_select_privilege`）。
+//! `core/plpgsql_host`、`core/temp_route` の拡張クエリ、HTTP 表層の bound 読み取り API。
 //!
-//! 契約:
-//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない（従来と同一）。
-//! - 判定の順序は「構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`」。参照先の収集は構文解析が
-//!   成功した後に、名前解決器で修飾を解決したトークン列に対して行う（他テナントの SCHEMA 配下の表は解決の
-//!   段で不在と同じ応答になり、権限の分岐に入らない）。
-//! - ビュー・matview は、利用者に対してはそれ自身の SELECT だけを判定する（基底表はビュー所有者の権限で
-//!   読む扱い。ビューを作れるのは所有者相当の主体だけ。ADR §12）。
-//! - カタログで relation として引けない名前（誤分類された識別子）は検査しない。ただし構文解析が
-//!   カタログで実在を確認した名前（`RelationHits` の記録。ビュー展開前のビュー自身を含む）が ACL 照会の
-//!   時点で見つからない場合は、解析後に DROP された参照先として拒否する（通常 SQL・準備済み文・明示 Tx の
-//!   どの経路でも同じ）。余分な検査は拒否側にだけ倒れる。
-//! - 参照数の上限を ACL の照会より前に検査する（untrusted 入力）。
-//! - エラーは固定文言の `42501`。表名・ロール ID・テナントを含めない。
-//! - 列単位の付与（Issue #2083。`columns.rs`）: 表単位のビットで満たせない `SELECT` だけを列で判定する。
-//!   単一 relation の `SELECT`／集約／広域取得の形（[`ReadRequirement::SelectPrecise`]）は、文が名指しする列
-//!   （上位近似）への列単位の付与で満たせる。それ以外の読み取り（JOIN・サブクエリ・CTE・集合演算・`*` 等）は
-//!   全列、ビューは表単位、行ロック句の `UPDATE` は「いずれかの列」を要求する。
+//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない。
+//! - 判定の順序は「構文 `42601` → 名前解決 `42P01`／`3F000` → 権限 `42501`」。参照先の収集は構文解析成功後に、
+//!   名前解決器で修飾を解決したトークン列に対して行う（他テナントの SCHEMA 配下の表は不在と同じ応答になる）。
+//! - ビュー・matview は、利用者に対してはそれ自身の SELECT だけを判定する（基底表はビュー所有者の権限で読む扱い）。
+//! - カタログで relation として引けない名前は検査しない。ただし構文解析が実在を確認した名前（`RelationHits`。
+//!   ビュー展開前のビュー自身を含む）が ACL 照会時に見つからない場合は、解析後に DROP された参照先として拒否する
+//!   （どの経路でも同じ。余分な検査は拒否側にだけ倒れる）。
+//! - 参照数の上限を ACL の照会より前に検査する（untrusted 入力）。エラーは固定文言の `42501`（表名・ロール ID・テナントを含めない）。
+//! - 列単位の付与（`columns.rs`）: 表単位で満たせない `SELECT` だけを列で判定する。単一 relation の
+//!   `SELECT`／集約／広域取得（[`ReadRequirement::SelectPrecise`]）は名指しする列（上位近似）への付与で満たせる。
+//!   JOIN・サブクエリ・CTE・集合演算・`*` 等は全列、ビューは表単位、行ロック句の `UPDATE` は「いずれかの列」を要求する。
 
 use crate::catalog::privilege::{
     relation_grants_in_txn, relation_shape_in_txn, RelationShape, PRIV_SELECT, PRIV_UPDATE,

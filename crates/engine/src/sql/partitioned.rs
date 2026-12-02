@@ -1,27 +1,19 @@
-//! 分割実行 DML の SQL 表層（Issue #1129。ポインタ: ADR `docs/design/partitioned-dml.md`、
-//! `docs/spec/04-behavior/sql.md` SQL-19、`docs/spec/04-behavior/recovery.md`
-//! RECOVER-11・RECOVER-12、RLS-9・RLS-10、ERR-1・ERR-2・ERR-4）。
+//! 分割実行 DML の SQL 表層（ADR `docs/design/partitioned-dml.md`、SQL-19・RECOVER-11・RECOVER-12・RLS-9・RLS-10）。
 //!
 //! 述語形 `UPDATE`／`DELETE ... USING OPERATION_ID '<id>' PARTITIONED [CHUNK <n>]` を、
-//! チャンク単位で commit する非原子実行（[`crate::tenant::partitioned_dml`]）へ結線する
-//! ための型と処理を集約する。
+//! チャンク単位で commit する非原子実行（[`crate::tenant::partitioned_dml`]）へ結線する型と処理を集約する。
 //!
-//! - 構文木: [`PartitionedClause`]（`PARTITIONED [CHUNK n]`）、[`PartitionedControl`]
-//!   （`SHOW`／`CANCEL PARTITIONED DML`・`EXPLAIN`）。`sql::allowlist` が構築し、
-//!   `core.rs::EngineCore` が実行する（`ParsedSql::Partitioned`）。
-//! - 失敗写像: [`map_partitioned_failure`]（実行器の停止原因 → `VD001`／`VD002`／原因コード）。
+//! - 構文木: [`PartitionedClause`]・[`PartitionedControl`]（`SHOW`／`CANCEL PARTITIONED DML`・`EXPLAIN`）。
+//!   `sql::allowlist` が構築し、`core.rs::EngineCore` が実行する（`ParsedSql::Partitioned`）。
+//! - 失敗写像: [`map_partitioned_failure`]（停止原因 → `VD001`／`VD002`／原因コード）。
 //! - 進捗照会・取り消し: [`execute_show`]・[`execute_cancel`]。**ユーザーテーブルのカタログを
-//!   一切引かず**、ジョブ表とプロセス内登録簿だけを `(tenant, table, operation_id)` で引く。
-//!   「ジョブなし」「他テナント」「テーブルなし」「見えないテーブル」は同じ応答（同じ 2 列・
-//!   0 行）にそろえ、存在オラクルにしない（RLS-9）。
+//!   引かず**、ジョブ表と登録簿だけを `(tenant, table, operation_id)` で引く。「ジョブなし」
+//!   「他テナント」「テーブルなし」「見えないテーブル」は同じ応答（同じ 2 列・0 行）にそろえ、
+//!   存在オラクルにしない（RLS-9）。
 //! - `EXPLAIN`: [`explain_result`]。実行せず、サーバー設定値と文の形状だけを返す。
 //!
-//! # 呼び出し元
-//!
-//! `core.rs::EngineCore::{parse_tokens, execute_parsed_in_session, execute_in_active_txn}` と
-//! `sql::exec` の分割実行入口。メッセージには件数（自テナントで commit 済みの数）・原因コード・
-//! クライアント自身の `operation_id` 以外を載せない（内側のエラー文言・テナント名・テーブル名・
-//! 行内容は載せない。security.md P0）。
+//! メッセージには件数（自テナントで commit 済み）・原因コード・クライアント自身の `operation_id`
+//! 以外を載せない（内側のエラー文言・テナント名・テーブル名・行内容は載せない。security.md P0）。
 
 use std::num::NonZeroUsize;
 
