@@ -1073,7 +1073,11 @@ fn three_tenants_extended_delete_using_is_existence_independent() {
             let r = show(
                 parse(&core, &s, &txn, sql).and_then(|p| ext_exec(&core, &mut s, &mut txn, &p)),
             );
+            // 自分が送った識別子のエコー（例: `schema does not exist: bs`）は許容する。送っていない他テナント固有の語だけを禁止する。
             for needle in ["bob", "carol", "secret", "bs"] {
+                if sql.contains(needle) {
+                    continue;
+                }
                 assert!(!r.contains(needle), "{sql}: {r}");
             }
             out.push(r);
