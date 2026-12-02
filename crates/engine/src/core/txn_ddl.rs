@@ -145,7 +145,7 @@ fn map_drop_index_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSu
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3533。独自の read txn を開く）
+/// - `UPDATE ... FROM`・`DELETE ... USING`（受け皿は #3694）・`MERGE`（#3533。独自の read txn を開く）
 /// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
 /// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
 ///
@@ -285,7 +285,7 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 ///
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
 /// Issue #3718 で `UPDATE ... FROM` の簡易クエリを受理したため、その形は [`check_simple_query_only_after_ddl`] で
-/// 拒否したまま閉じる（Describe の受理は #3697）。残る 3 形を受理するときは、このゲートを重ね見での導出
+/// 拒否したまま閉じる（Describe の受理は #3697）。残る 2 形（`MERGE`・データ変更 CTE）を受理するときは、このゲートを重ね見での導出
 /// （`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
@@ -300,11 +300,14 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。現在は `UPDATE ... FROM` だけ。実行本体は共有 write txn からスキーマを
+/// （Issue #3718。SQL-80 のポインタ）。`UPDATE ... FROM`（Issue #3718）と `DELETE ... USING`（Issue #3735）。実行本体は共有 write txn からスキーマを
 /// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
 /// 解決できない。受け皿は #3697。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    matches!(parsed.peel_session_route(), ParsedSql::UpdateFrom(_))
+    matches!(
+        parsed.peel_session_route(),
+        ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
+    )
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -327,10 +330,10 @@ fn check_simple_query_only_after_ddl(
     ))
 }
 
-/// `UPDATE ... FROM` の source がすべて実表か（Issue #3718）。ビュー source は評価後の述語の畳み込みが確定済み
+/// `UPDATE ... FROM`・`DELETE ... USING` の source がすべて実表か（Issue #3718・#3735）。ビュー source は評価後の述語の畳み込みが確定済み
 /// カタログのビュー定義に依るため、DDL 済みの Tx では受理しない（構文の段の重ね見のゲートとの多重防御）。
-fn update_from_sources_are_tables(v: &crate::sql::allowlist::ValidatedUpdateFrom) -> bool {
-    v.sources
+fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> bool {
+    sources
         .iter()
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
 }
@@ -456,7 +459,7 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3546: `UPDATE`・`DELETE`・`TRUNCATE` は束縛・実行とも共有 write txn 上の表スキーマを読む
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
-        // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、`DELETE ... USING`・
+        // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
         // `MERGE`・データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
         // `_ => false` で拒否したまま。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
@@ -468,7 +471,13 @@ pub(super) fn check_post_ddl_statement(
         // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリは `check_simple_query_only_after_ddl` が閉じる
         // （受け皿は #3697）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
-            !removed && !schema_changed && !temp_routed && update_from_sources_are_tables(v)
+            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+        }
+        // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ・簡易クエリのみ）で受理する。束縛・実行器とも共有 write txn を
+        // 読む。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が書き込みの前に拒否し
+        // （受け皿は #3692）、拡張クエリは `check_simple_query_only_after_ddl` が閉じる（受け皿は #3697）。
+        ParsedSql::DeleteUsing(v) => {
+            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
         // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
@@ -659,6 +668,9 @@ pub(super) fn check_post_ddl_triggers(
         // 依らず DDL 済みのすべての Tx で、対象表と外部キーの参照アクションで波及する子表に UPDATE のトリガがあれば
         // 書き込みの前に拒否する。素の `UPDATE`（#3737）と違い、結合実行器の発火は本 Issue で検証していない。
         ParsedSql::UpdateFrom(v) => (vec![v.target_table().to_string()], TriggerEvents::UPDATE),
+        // Issue #3735: `DELETE ... USING` も同様（受け皿は #3692）。DELETE のビットで、CASCADE の子の DELETE と
+        // SET NULL／SET DEFAULT の子の UPDATE のトリガを子表の走査が数える。結合実行器での発火は検証していない。
+        ParsedSql::DeleteUsing(v) => (vec![v.target_table().to_string()], TriggerEvents::DELETE),
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;

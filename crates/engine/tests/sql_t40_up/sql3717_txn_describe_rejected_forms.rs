@@ -111,9 +111,11 @@ const DDLS: &[(&str, &str)] = &[
 
 type Coded = Result<(), (&'static str, String)>;
 
-/// `UPDATE ... FROM` の形か（Issue #3718。データ変更 CTE・MERGE・DELETE ... USING は含まない）。
+/// 簡易クエリだけ受理する形（`UPDATE ... FROM`〔Issue #3718〕・`DELETE ... USING`〔Issue #3735〕）か。
+/// データ変更 CTE・MERGE は含まない。
 fn is_update_from(sql: &str) -> bool {
-    sql.starts_with("UPDATE ") && sql.contains(" FROM ")
+    (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
+        || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
 }
 
 /// 簡易クエリの Execute が受理される組か（Issue #3718）。`UPDATE ... FROM` は、SCHEMA の DDL（`SCHEMA_MSG`）と
@@ -407,25 +409,26 @@ fn describe_rejection_does_not_leak_other_tenants() {
     for needle in ["alice", "bob", "carol", "bob_only"] {
         assert!(!m.contains(needle), "{m}");
     }
-    // 他テナントが作った表を対象にしても、`DELETE ... USING` は簡易クエリの Execute と Describe(S) が同じ固定文言
-    // （存在を示さない）。
+    // `DELETE ... USING`（Issue #3735）: `UPDATE ... FROM` と同じく簡易クエリは受理され、他テナントの行は見えず
+    // 0 行・0 件で、他テナントの行は変わらない。Describe(S) は固定文言（表名・テナント名を含まない）。
     {
         let sql = "DELETE FROM bob_only USING u WHERE bob_only.id = u.id RETURNING bob_only.id";
-        // 書き込み Tx は同時に 1 つだけなので、1 つずつ閉じる。
-        let a = {
-            let (mut s1, mut t1) = begin_ddl(&core);
-            coded(simple(&core, "alice", &mut s1, &mut t1, sql))
-        };
-        let b = {
-            let (s2, t2) = begin_ddl(&core);
-            {
-                let prepared = parse(&core, &s2, &t2, sql).expect("parse");
-                coded(core.describe_prepared_in_txn(&s2, &t2, &prepared))
+        let (mut s1, mut t1) = begin_ddl(&core);
+        match simple(&core, "alice", &mut s1, &mut t1, sql).expect("simple accepts") {
+            SqlOutcome::Returning(r) => {
+                assert_eq!(r.rows_affected, 0, "{sql}");
+                assert!(r.result.rows.is_empty(), "{sql}");
             }
-        };
-        assert_eq!(a, b, "{sql}");
-        let (code, msg) = a.unwrap_err();
+            other => panic!("{sql}: {other:?}"),
+        }
+        let _ = simple(&core, "alice", &mut s1, &mut t1, "ROLLBACK");
+        let (s2, t2) = begin_ddl(&core);
+        let prepared = parse(&core, &s2, &t2, sql).expect("parse");
+        let (code, msg) = coded(core.describe_prepared_in_txn(&s2, &t2, &prepared)).unwrap_err();
         assert_eq!((code, msg.as_str()), ("0A000", GENERIC), "{sql}");
+        for needle in ["alice", "bob", "carol", "bob_only"] {
+            assert!(!msg.contains(needle), "{msg}");
+        }
     }
     // `UPDATE ... FROM`（Issue #3718）: 簡易クエリは受理されるが、他テナントの行は見えず 0 行・0 件で、
     // 他テナントの行は変わらない。Describe(S) は固定文言（表名・テナント名を含まない）。

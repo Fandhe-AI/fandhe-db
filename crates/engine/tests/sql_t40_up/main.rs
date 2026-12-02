@@ -49,6 +49,7 @@ mod sql3723_txn_extended_copy;
 mod sql3724_bound_role_same_txn_table;
 mod sql3725_txn_schema_index;
 mod sql3726_txn_schema_marks;
+mod sql3735_txn_delete_using;
 mod sql3737_arena_cache_reuse;
 mod sql3737_boundary_texts;
 mod sql3737_common;
