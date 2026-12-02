@@ -407,7 +407,10 @@ impl EngineCore {
                 if outcome.skipped() {
                     txn.restore_ddl_started(snap);
                 }
-                txn.mark_ddl_done(!outcome.skipped(), Vec::new());
+                // ENUM 型は関係（表・ビュー・SEQUENCE・索引）と名前空間が別で、後続の型名の解決は
+                // 共有 write txn を読む（Issue #3781）。`removed` も `dropped` も立てない（`CREATE TYPE` と同じ）。
+                // `dropped` は関係名・SEQUENCE 名の再作成検出にしか使われず、立てても得るものが無い。
+                txn.mark_ddl_done(false, Vec::new());
                 Ok(SqlOutcome::DropType(outcome))
             }
             // 呼び出し元が上の種別だけを渡す。到達したら fail-closed。

@@ -100,6 +100,7 @@ mod sql3773_txn_dropped_copy_from;
 mod sql3774_txn_dropped_copy_to;
 mod sql3779_txn_after_sequence_ddl;
 mod sql3780_txn_drop_owned_sequence;
+mod sql3781_txn_drop_type;
 mod sql3818_acl_subject_ddl_reachability;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;

@@ -2505,3 +2505,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3780（feat(engine): DDL 済みの Tx で SERIAL・IDENTITY の所有 SEQUENCE を道連れにする DROP TABLE の後の参照を受理する。親 #3693。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3780 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。所有 SEQUENCE の道連れだけを理由にした `removed` をやめ `dropped` に揃えた（matview の CASCADE・SCHEMA 配下・同名の再作成は不変）。
 
 - テスト: `sql3780_txn_drop_owned_sequence.rs`（engine・wire-server。新設）、`drop_interrupt_tests.rs`（中断からの復帰）。`sql3549`・`sql3773`・`sql3774` の拒否の代表を `RENAME TO`（`tracked: #3782`）等へ仕分け。
+
+**Issue #3781（feat(engine): DDL 済みの Tx で DROP TYPE（ENUM）の後の参照を受理する。親 #3693。SQL-80・SQL-23 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3781 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`public` の `DROP TYPE` の `removed` をやめ、印なし（`CREATE TYPE` と同じ）にした（SCHEMA 配下・`RENAME TO`・matview の CASCADE は不変）。
+
+- テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設）、`drop_interrupt_tests.rs`（中断からの復帰）。`sql3772_body_catalog_reads.rs` の `removed` の代表を `RENAME TO`（`tracked: #3782`）へ仕分け。

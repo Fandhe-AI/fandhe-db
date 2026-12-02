@@ -293,33 +293,23 @@ fn live_view_read_in_body_after_ddl_stays_rejected() {
     }
 }
 
-/// `removed` 印の形（SEQUENCE の `RENAME TO`・DROP TYPE の後）は、起点の文が本体より前に固定文言の `0A000` で閉じ、Tx は `Failed`。
+/// `removed` 印の形（SEQUENCE の `RENAME TO` の後）は、起点の文が本体より前に固定文言の `0A000` で閉じ、Tx は `Failed`。
 /// 採番を消費せず（`ROLLBACK` の後も SEQUENCE は生きていて次の値は 1）、部分適用を残さない。比較対象の世界は、改名の
-/// 後の本体の採番が `42P01`、DROP TYPE の後は（型に触れない本体なので）受理する。受け皿は #3782（`RENAME TO` の後の参照）と
-/// #3693（DROP TYPE を含む `removed` 印の形の後の参照）。`DROP SEQUENCE` の後は #3779 で受理した
-/// （[`drop_sequence_body_matches_the_committed_oracle`]）。
+/// 後の本体の採番が `42P01`。受け皿は #3782（`RENAME TO` の後の参照）。`DROP SEQUENCE` の後は #3779 で受理した
+/// （[`drop_sequence_body_matches_the_committed_oracle`]）。`DROP TYPE` の後は #3781 で受理した
+/// （[`drop_type_body_matches_the_committed_oracle`]）。
 #[test]
-// tracked: #3782, #3693
+// tracked: #3782
 fn removed_marks_close_the_tx_before_the_body_runs() {
     let seq_body = "INSERT INTO audit (tg, op, o, n) VALUES (TG_NAME, TG_OP, nextval('sq'), 1);";
-    let plain_body = AUDIT_N1;
     // (ラベル, 準備, DDL, 本体, 比較対象の世界の先頭)
-    let cases = [
-        (
-            "rename-sequence",
-            "CREATE SEQUENCE sq",
-            "ALTER SEQUENCE sq RENAME TO sq2",
-            seq_body,
-            "42P01:",
-        ),
-        (
-            "drop-type",
-            "CREATE TYPE mood AS ENUM ('a', 'b')",
-            "DROP TYPE mood",
-            plain_body,
-            "UPDATE 1",
-        ),
-    ];
+    let cases = [(
+        "rename-sequence",
+        "CREATE SEQUENCE sq",
+        "ALTER SEQUENCE sq RENAME TO sq2",
+        seq_body,
+        "42P01:",
+    )];
     for (label, pre, ddl, body, oracle_first) in cases {
         let extra_s = [pre.to_string(), body_fn(body), after_row_trigger("UPDATE")];
         let extra: Vec<&str> = extra_s.iter().map(String::as_str).collect();
@@ -420,6 +410,48 @@ fn drop_sequence_body_matches_the_committed_oracle() {
             "{:?}",
             got.stmts
         );
+        assert_eq!(got.after, oracle.after);
+    }
+}
+
+/// `DROP TYPE` の後（印なし。Issue #3781）は、型に触れないトリガ本体が比較対象の世界（DROP を先に確定させた世界）と
+/// 同じく受理され、Tx 内の応答と COMMIT の後の状態が一致する。
+#[test]
+fn drop_type_body_matches_the_committed_oracle() {
+    let extra_s = [
+        "CREATE TYPE mood AS ENUM ('a', 'b')".to_string(),
+        body_fn(AUDIT_N1),
+        after_row_trigger("UPDATE"),
+    ];
+    let extra: Vec<&str> = extra_s.iter().map(String::as_str).collect();
+    let stmts = ["UPDATE s.t SET v = 0 WHERE id = 1"];
+    for extended in [false, true] {
+        let oracle = run_script_ddl(
+            "drop-type",
+            &["DROP TYPE mood"],
+            Ddl::Committed,
+            extended,
+            &extra,
+            &stmts,
+            &PROBE_SET,
+            "COMMIT",
+        );
+        let got = run_script_ddl(
+            "drop-type",
+            &["DROP TYPE mood"],
+            Ddl::InTx,
+            extended,
+            &extra,
+            &stmts,
+            &PROBE_SET,
+            "COMMIT",
+        );
+        assert!(
+            oracle.stmts[0].starts_with("UPDATE 1"),
+            "{:?}",
+            oracle.stmts
+        );
+        assert_eq!(got.stmts, oracle.stmts);
         assert_eq!(got.after, oracle.after);
     }
 }
