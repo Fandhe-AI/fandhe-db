@@ -3347,3 +3347,11 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **テナント境界・権限**: guarded・SCHEMA の DDL の拒否は変えない。他テナントの SCHEMA を指す `COPY` の SQLSTATE・文言は、誰も持たない世界と一致する。未コミットの行・監査行は別テナントに見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3773_txn_dropped_copy_from.rs`（3 種の DROP × トリガ 4 形 × `USING OPERATION_ID` の有無、既定値・CHECK・生成列、同 Tx の再送、消えた表・ビュー、`search_path`、失敗と `ROLLBACK TO` からの復帰、巻き戻しの各形、同 Tx で作った表へ書くトリガ本体、3 テナント、拒否の固定）と単体テスト `is_copy_from_stdin_form`、`crates/wire-server/tests/wire_proto/sql3773_txn_dropped_copy_from.rs`（psql 形の COMMIT・ROLLBACK、`CopyFail`、切断、暗黙 Tx の原子性、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs` の拒否固定を `COPY TO`（#3774）と `COPY FROM`（受理）に仕分けた。`sql3737_common` に `COPY` を流す `copy_in` を足した。
 - **対象外**: 中断（`57014`）の確認点の掃引・世代キャッシュの ROLLBACK 後再利用・束縛ロールの行列・一時表の `COPY FROM` の専用テスト・拡張クエリの `dropped` の受理は本 PR では未実装（受け皿は親 #3694）。
+## #3771 の実装記録（`dropped` の Tx の `INSERT ... SELECT` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+- **目的**: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）は、対象表に INSERT（`DO UPDATE` なら UPDATE も）のトリガがあると `check_post_ddl_triggers` が書き込みの前に固定文言の `0A000` で拒否していた。この腕を外し、実行本体の発火に任せる。
+- **根拠**: `insert_select_exec` の書き込みは `WriteTarget::InTxn(write_txn)` で、トリガの計画・本体の名前解決・子表の走査は同じ Tx の write txn を読む（#3719・#3770）。`ON CONFLICT DO UPDATE` の子表走査は実行本体の 1 回だけになる。
+- **撤去しなかったもの（意図的に未達の受入基準）**: `check_post_ddl_triggers` の関数・呼び出し、`reject_referential_child_triggers_interruptible`、`catalog/dependency.rs` の単体テストは残す。`UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736）の腕は、結合実行器・MERGE の発火を検証しないまま足した事前拒否で、外すと検証の無い fail-open になる（P0）。3 形の発火の検証と関数の撤去の受け皿は #3692。
+- **テナント境界・権限**: トリガは自テナントの定義だけを引く。権限ゲート（`42501`）の順序は変えていない。未コミットの挿入・監査行は別テナントに見えない。
+- **テスト**: `sql3771_txn_dropped_insert_select_triggers.rs`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、0 行の文トリガ、`DO UPDATE` の発火件数、NEW の書き換え、ROLLBACK・SAVEPOINT、失敗した文、3 テナント、子表への波及。簡易・拡張クエリを DROP 確定済みの世界のオラクルと突き合わせる）。更新した固定: `sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs`（拒否から発火・オラクル一致へ。`tracked:` を外した）。
+- **対象外**: 3 形の発火の検証と関数の撤去（#3692）、トリガ本体のカタログの棚卸しと子表の STATEMENT トリガの注記の仕分け（#3772）、`COPY FROM`（#3773）、中断（`57014`）の確認点の掃引・世代キャッシュ・wire の補強（#3692）。

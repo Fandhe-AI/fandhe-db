@@ -514,7 +514,7 @@ pub(super) fn check_post_ddl_statement(
         // 形（下の `post_ddl_insert_select_inner_allowed`。Issue #3695 でルーチン呼び出し・matview・集計＋窓を足した）に限る。
         // 評価後射影形ビュー・単純形ビューは解析の段の重ね見のゲートで `0A000` のまま（受け皿は #3769）。再帰 CTE・
         // 集合返却関数・`USING PLAN` は構文の段の拒否で DDL の有無に依らない。`removed` の Tx は #3533 まで `0A000`、
-        // `dropped` の Tx（#3549）は受理し、トリガ判定は `check_post_ddl_triggers` が `dropped` の Tx に限り行う（#3771 で撤去予定）。
+        // `dropped` の Tx（#3549）は受理し、トリガは実行本体の発火に任せる（Issue #3771 で事前拒否を外した）。
         ParsedSql::InsertSelect(v) => {
             !removed && !schema_changed && post_ddl_insert_select_inner_allowed(session, &v.query)
         }
@@ -694,9 +694,9 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// `dropped` の Tx の `INSERT ... SELECT`（受け皿は #3771）と、DDL 済みの Tx の `UPDATE ... FROM`（#3718）・
-/// `DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、トリガを発火しうるなら `0A000` で拒否する
-/// （Issue #3546）。`INSERT ... VALUES` 起点は Issue #3770 で事前拒否を外した。
+/// DDL 済みの Tx の `UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
+/// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。結合実行器・MERGE の発火は未検証のため残す（fail-open 回避）。
+/// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
 /// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
 /// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
 /// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
@@ -732,18 +732,8 @@ pub(super) fn check_post_ddl_triggers(
     let (targets, op_bits): (Vec<String>, u8) = match parsed {
         // Issue #3770: `dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE` を含む）は事前拒否せず、実行本体の
         // 発火に任せる。トリガの計画・本体の名前解決は write txn を読み（#3719）、確定させた世界と同じ結果になる。
-        // Issue #3548・#3549: `INSERT ... SELECT` は `dropped` の Tx に限り、対象表の INSERT（と `ON CONFLICT DO UPDATE`
-        // の UPDATE）のトリガを数えて拒否する（`INSERT ... VALUES` は #3770 で実行本体の発火へ移した。撤去は #3771）。
-        ParsedSql::InsertSelect(v) if txn.ddl_dropped() => {
-            let mut bits = TriggerEvents::INSERT;
-            if matches!(
-                v.on_conflict.as_ref().map(|c| &c.action),
-                Some(crate::sql::allowlist::OnConflictAction::DoUpdate { .. })
-            ) {
-                bits |= TriggerEvents::UPDATE;
-            }
-            (vec![v.table_name.clone()], bits)
-        }
+        // Issue #3771: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）も
+        // 事前拒否せず、実行本体の発火に任せる（`insert_select_exec` の書き込みは write txn を読む）。
         // Issue #3718: `UPDATE ... FROM` は UPDATE のトリガの発火を受理していない（受け皿は #3692）ため、`dropped` に
         // 依らず DDL 済みのすべての Tx で、対象表と外部キーの参照アクションで波及する子表に UPDATE のトリガがあれば
         // 書き込みの前に拒否する。素の `UPDATE`（#3737）と違い、結合実行器の発火は本 Issue で検証していない。
