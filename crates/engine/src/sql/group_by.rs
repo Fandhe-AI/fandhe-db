@@ -252,7 +252,7 @@ impl From<SqlSurfaceError> for GroupAccumulateError {
 /// 小さい（NULL は末尾。`ORDER BY` 未指定時の既定の昇順ソート・表示順を決定的に
 /// する）。派生 `Ord`（`Option` は `None` が先頭）とは逆順になるため手動実装する
 /// （派生のままだと `ORDER BY` 未指定時に `NULL` グループが先頭に来て `LIMIT` が先頭の非 `NULL`
-/// グループを取りこぼす）。単一 `TEXT` 成分は `Option<String>` の順序と一致する。
+/// グループを取りこぼす）。
 #[derive(Debug, Clone)]
 struct GroupKey(Vec<Option<OrderValue>>);
 
