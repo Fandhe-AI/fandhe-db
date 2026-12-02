@@ -2216,7 +2216,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   - 発火位置: AFTER ROW・BEFORE/AFTER STATEMENT・`WHEN` 付き・`INSERT ... SELECT`・`ON CONFLICT DO UPDATE`（衝突の有無）を、代表 3 ケースで autocommit 先行の世界と一致させる（`INSERT ... SELECT`・`ON CONFLICT` は `COPY` の対象外）。
   - 巻き戻し: `ROLLBACK`・`COMMIT` の後の autocommit の発火、`ROLLBACK TO`（DDL の前・後の SAVEPOINT、戻した後の積み直し）で本体が読む形。
   - 越境: alice・bob・carol で、他テナントの SCHEMA の表を `%TYPE`・`%ROWTYPE`・本体 SQL の FROM（`search_path` 経由）で指しても、誰も持たない世界と SQLSTATE・文言が同一（全入口）。alice の Tx で作った表（SCHEMA 配下は COMMIT 後も、public は ROLLBACK 後）が bob の別セッションの本体から見えない。
-  - `DO`・ルーチン: DDL を積んだ Tx では従来どおり `0A000`（受け皿 #3533）、DDL の無い Tx では確定済みを読む対照。
+  - `DO`・ルーチン: DDL を積んだ Tx では意図的な拒否の `0A000`（「#3854 の実装記録」）、DDL の無い Tx では確定済みを読む対照。
   - 回帰: DDL を積んだ Tx のトリガの無い表への `COPY`（DEFAULT 列・CHECK・生成列）が autocommit 先行と一致。
   - 見送り: 入れ子のトリガ（本体の `INSERT` が別表のトリガを起こす形）は、本体 SQL が SCHEMA 修飾名の `INSERT` を受理せず、トリガは SCHEMA 配下の表にしか付けられないため組めない。SCHEMA 配下に表を作った Tx の拡張 Execute は、トリガと無関係の既存の拒否が先に働くため該当ケースだけ除く。本体 SQL の FROM が SCHEMA 配下の表の列と変数の衝突（`42702`）を autocommit でも検出しない既存の挙動は固定しない。
 - 監査: security-auditor が head 31a6ef2d を読み取り専用で監査。P0 なし。P1 はテストの不足（ROLLBACK 系・3 テナントの COPY と `42702`・`DO` の不変・発火位置）で、追加済み。確認事項: `enter_for_copy_commit` が `path_active = true` を渡すのは、COPY の開始時に `removed`・`dropped` の Tx を拒否済みのため走査コストの差に留まる。
@@ -2301,7 +2301,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `0A000`（`nextval and currval are not supported in this context`。`sequence-namespace-and-ledger.md` の 8.5・8.6 と #1700 の既存仕様）で、autocommit でも拒否する機能未対応で、受理への変更は
   `src` の挙動変更になり、このテスト Issue の範囲を超える。代わりに (1) 拒否そのもの（autocommit・DDL の無い Tx・RESTART 済みの Tx で SQLSTATE と文言が同一・値を消費しない）、
   (2) 実際に採番する COPY を、移行済み表の `id` 省略（#1700。同じ Tx の `RESTART WITH 100` の後に 100 から始まる）とトリガ本体の `nextval` で固定した。
-- **`DO`**: DDL を積んだ Tx では固定文言の `0A000`（簡易・拡張の両方）のまま、拒否後は Tx が失敗状態になり採番・行は不変（受け皿 #3533）。DDL の無い Tx の `DO` の採番は変わらない
+- **`DO`**: DDL を積んだ Tx では固定文言の `0A000`（簡易・拡張の両方）のまま（意図的な拒否。「#3854 の実装記録」）、拒否後は Tx が失敗状態になり採番・行は不変。DDL の無い Tx の `DO` の採番は変わらない
   （未 RESTART なら共有の現在値から、autocommit で RESTART 済みなら START から。ROLLBACK しても払い出した値は戻らない）。
 - **本体の形の制約**: トリガ本体の `nextval` は `INSERT ... VALUES` の要素か書き込み先の列の `DEFAULT` だけが通る。`:=`・`PERFORM nextval`・`SELECT nextval(..) INTO`・`PERFORM setval` は
   `0A000`（`nextval` 系は `nextval and currval are not supported in this context`、`PERFORM setval` は `this statement is not supported inside a PL/pgSQL body`。
@@ -2317,7 +2317,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   `sql3742_txn_restart_boundaries.rs`（越境・不可視・中断）、wire は `wire_sql3742_txn_restart_copy.rs`（psql 形・`CopyFail`・COPY データの不正・切断・2 接続・拡張 Execute と `DO`）。
 - **変異確認**（コミットしない）: Tx カーソルの分岐を外す（15 件が落ちる）、`rollback_sequence_restarts_to` を無効にする（2 件）、COMMIT 後のメモリ上の現在値の破棄を外す（6 件）で、
   新テストが落ちることを確認した。
-- **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、`DO` の受理は #3533、拡張クエリの COPY は #3723
+- **対象外**: RESTART の無い `ALTER`・`RENAME`・`DROP SEQUENCE` の後の参照は #3693、SCHEMA 配下の SEQUENCE の DDL は #3699、DDL を積んだ Tx の `DO` は意図的な拒否（「#3854 の実装記録」）、拡張クエリの COPY は #3723
   （wire では DDL を積まない Tx の拡張 COPY だけが既存テストにある。RESTART 済みの Tx の拡張 COPY は固定していない）、COPY の `DEFAULT nextval` の採番の受理は #3762、PL/pgSQL 本体の式位置の `nextval`・`setval` の受理は #3763。
 
 ## #3737 の実装記録（DDL 済みの Tx の UPDATE・DELETE のトリガを発火させる）
@@ -2945,7 +2945,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 | `plain_t`（対照） | `Ident` | 同 | 同 | 同 | 同 |
 | `true`・`false` | `QuotedBoolWord` | 同（作成・DML とも成功） | 同（成功） | 同 | 同 |
 | `user`・`current_user`・`session_user` | `Ident`（`is_value_function_keyword` の一覧に無い） | 同 | 同 | 同 | 同 |
-| `null` | `QuotedNull` | PG17 は作成・DML とも成功。本実装は作成が `0A000`、後続の DML は表が無く `42P01`（RFQ は `I`） | PG17 は成功（RFQ `T`）。本実装は `0A000` で RFQ が `E` | 同（public へは作れる） | PG17 は `s` の行 1 と public の行 6 が見える。本実装は `s` に表が無く public の行 6 だけ |
+| `null` | `QuotedNull` | PG17 は作成・DML とも成功。本実装は作成が `0A000`、後続の DML は表が無く `42P01`（RFQ は `I`） | PG17 は成功（RFQ `T`）。本実装は `0A000` で RFQ が `E` | 同（public へは作れる） | PG17 は `s` の行 1 と 6 が見える。本実装は `s` に表が無く public の行 6 だけ |
 | `current_date`・`current_timestamp` | `QuotedNull`（値関数語） | `null` と同じ | `null` と同じ | 同 | `null` と同じ |
 
 - 測った 8 名のうち、`true`・`false`・`user`・`current_user`・`session_user` の 5 名は全節で PG17 と一致し、`QuotedNull` になる `null`・`current_date`・`current_timestamp` の 3 名だけに差が出た。この結論は測った 8 名の範囲に限る。`is_value_function_keyword` の一覧にある残りの 3 語（`current_time`・`localtime`・`localtimestamp`）は未測定で、同じく `QuotedNull` になる見込みだが確かめていない。#3729 で扱いを決めるときの確認事項とする。
@@ -3515,6 +3515,37 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
   - `#3697` → `#3691`（受け皿の親の付け替え。子は #3827・#3828・#3829）: sql3718・sql3735・sql3717（engine・wire）の拡張クエリの受理待ちの注記と、sql3551 の `extended_and_simple_paths_agree_after_ddl`
   - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK`・`ROLLBACK TO` の後に Bind・Execute」の行は、Bind 済み portal ではなく再 Parse の照合の形なので、受け皿を #3822 から #3697 へ付け替えた
 - **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。`txn_ddl.rs` のコメントの参照先を足しただけ
+
+## #3854 の実装記録（DDL 済みの Tx の `DO`・最上位のルーチン呼び出しの `0A000` を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
+
+DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、受理せず `0A000` で拒否する。オーナーの決定（#3729 の Issue コメント、2026-12-02）。追跡中の注記（`tracked: #3533`・`tracked: #3729`）を `intentional: docs/design/explicit-transaction.md` へ切り替えた。受理には変えない。
+
+- **理由（fail-closed）**: `DO` とルーチンの本体は、確定済みのカタログを読む（`%TYPE` の解決・`42702` の検査・表のスキーマ・権限・ポリシー）。同じ Tx の DDL を本体に読ませると、確定済みの権限・ポリシーとの境界が崩れうる。拒否は過剰拒否側（受理すべき文を拒否しうるが、誤った結果は返さない）で、テナント境界・権限の判定は緩めていない。PG17 は受理するので、PG17 との既知の差である。トリガ本体だけが同じ Tx の DDL を読む（#3719）のとは、この点が違う
+- **拒否する形**: 判定は `check_post_ddl_statement`（許可リスト。`txn_ddl.rs`）。許可リストに入らない形は最後の腕で拒否される。
+
+| 形 | 入口 | SQLSTATE | 文言 |
+| -- | ---- | -------- | ---- |
+| `DO` | 簡易クエリ・拡張クエリ | `0A000` | 接頭辞 `not supported inside an explicit transaction:`（コロンの後に空白）の後に Tx の状態で 4 種（下記） |
+| FROM の無い最上位の `SELECT f(...)`（`ConstSelect` でルーチンを呼ぶ形） | 簡易クエリで固定。拡張クエリも同じ判定を通る | `0A000` | 同上 |
+| `CALL` | 最上位の `CALL` 文を解析する経路が無い（コード読みで確認。DDL に依らない拒否で、本節の判定経路ではない） | - | - |
+
+- 文言の本文は Tx の状態で変わる。通常（表・索引・VIEW・SEQUENCE 等の DDL の後）は `this statement is not supported after DDL inside a transaction block yet`、SCHEMA の DDL の後は `... after SCHEMA DDL inside a transaction block yet`、SCHEMA 配下の表の DROP の後は `... after dropping a table inside a schema in a transaction block yet`、権限・ポリシー・ロール・トリガの DDL の後は `... after privilege, policy, role or trigger DDL inside a transaction block yet`
+- 拒否した Tx は `Failed` になる。文言は名前・テナント・存在・件数を含まない。新しい文言は作っていない
+- 将来 `CALL` を受理する場合も、DDL 済みの Tx では本節の決定に従う
+- **対照**: DDL の無い Tx の `DO`・ルーチン呼び出しは、確定済みカタログを読んで従来どおり実行する（`sql3719_txn_trigger_body_schema.rs` の `do_block_and_routine_without_ddl_read_the_committed_catalog`、`sql3742_txn_restart_numbering_entries.rs` の `do_block_in_a_plain_txn_numbers_from_the_shared_position`）
+- **線引き**
+  - UPDATE・DELETE の WHERE のルーチン呼び出しは別の形で、#3857（調査 #3852）が扱う。本節の対象外
+  - FROM・WHERE つき SELECT のルーチン呼び出しは autocommit でも同じ拒否で、DDL に依らない（`sql3720` の `same = true` の形）
+  - `INSERT ... SELECT` の内側のルーチン呼び出しは #3695 で本体の段の文言にそろえた
+  - `DO`・PL/pgSQL 本体の中の DDL は別の決定（`tests/table_rls/sql80_txn_security_ddl.rs` の `ddl_inside_do_blocks_stays_unsupported`）
+- **注記の切り替え**（`intentional: docs/design/explicit-transaction.md`）
+  - 付け替え: `sql3719` の `do_block_and_routine_after_ddl_stay_rejected`（`tracked: #3729` から）、`sql3742_txn_restart_numbering_entries.rs` の `do_block_after_restart_stays_rejected_and_leaves_numbering_untouched`、`sql3740_drop_constraint_boundaries.rs` の `routine_calls_after_drop_constraint_are_gated_not_stale`、wire の `wire_sql3742_txn_restart_copy.rs` の `wire_extended_insert_numbers_and_do_stays_rejected_after_restart`（いずれも `tracked: #3533` から）
+  - 追加（ほかの形の `tracked:` は残す）: `sql3720` の `trigger_bodies_routines_and_cursors_never_read_the_dropped_view`（カーソルの `FETCH` は #3533 のまま）、`sql3718`・`sql3735`・`sql3736` の `forms_that_stay_rejected_after_ddl`（`DO` の行）、`sql3549_txn_after_drop.rs` の `unwired_forms_after_drop_stay_rejected_with_0a000`
+  - 既に意図的な拒否だった `sql80_txn_ddl_savepoint.rs` の `do_block_after_ddl_is_still_rejected_with_0a000` の根拠も本節
+  - 古い記録（#3719・#3742・#3772・#3717）の `DO`・ルーチンの受け皿の記述は、本節で意図的な拒否に改めた
+- **受け皿の付け替え**（#3729 の受入基準 3）: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_after_ddl_is_rejected` を #3857、`quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl`（予約語の名前は決定まで）を #3729 へ
+- **見直す場合**: 別 Issue で行う（本体の読み取り元を write txn に切り替える方式。ACL・ポリシーの判定の扱いは #3713 と関係する）
+- **変えていないもの**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成。テストの本体・アサーションも変えていない
 
 ## #3770 の実装記録（`dropped` の Tx の `INSERT ... VALUES` のトリガ発火。SQL-80・TABLE-45 のポインタ。親 #3692）
 
