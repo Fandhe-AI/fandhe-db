@@ -3906,8 +3906,8 @@ mod tests {
         assert_eq!(declared_param_type_for_oid(25), Ok(Some(D::Text)));
         assert_eq!(declared_param_type_for_oid(23), Ok(Some(D::Int4)));
         assert_eq!(declared_param_type_for_oid(1700), Ok(Some(D::Numeric)));
-        // 持たない型は推論せず拒否する（`0A000`）。
-        // 配列 OID（`_int2`=1005・`_time`=1183・`_timestamptz`=1185 は公告するが、宣言は拒否する）。
+        // 持たない型は Issue #2438 で推論から拒否（`0A000`）へ変更された。
+        // 配列 OID（`_int2`=1005・`_time`=1183・`_timestamptz`=1185 は Issue #3230・#3232・#3233 で公告するが、宣言は従来どおり拒否のまま）。
         for oid in [99_999, -5, -1, i32::MIN, 1005, 1007, 1183, 1185, 1187, 1561] {
             assert_eq!(
                 declared_param_type_for_oid(oid),
