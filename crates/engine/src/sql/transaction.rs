@@ -636,6 +636,12 @@ struct TxnDdlState {
     /// `0A000` にする（fail-closed。受け皿は #3621・#3533）。`schema_relations_created` と同じく
     /// `ROLLBACK TO` でも戻さない（安全側。後続文の拒否が増えるだけ）。
     schema_types_created: bool,
+    /// この Tx で SCHEMA 配下の表を `DROP TABLE` したか（Issue #3746。SQL-80・TABLE-27 のポインタ。受け皿は #3693）。
+    /// `search_path = s, public` で `s.t` を消すと、後続文の未修飾の `t` は `public.t` へ解決されうる（別の表を読み書きする
+    /// fail-open）。SCHEMA 配下の対象を含む DROP が成功したら常に立て、Tx 制御・セッション変数の `SET`/`SHOW` 以外を
+    /// 固定文言の `0A000` にする。`schema_relations_created` と違い `ROLLBACK TO` で戻す
+    /// （write txn の内容も同じ時点へ戻るため、戻しても解決は食い違わない。`WriteMarks` に入れる）。
+    schema_relations_dropped: bool,
 }
 
 /// Tx の表・索引の見え方の版（Issue #3551）。DDL を積んだ Tx（write txn 上のカタログが確定済みカタログと
@@ -1493,6 +1499,7 @@ impl<'e> SessionTransaction<'e> {
             ddl_dropped: active.ddl.dropped,
             ddl_guarded: active.ddl.guarded,
             ddl_relations: active.ddl.relations_changed,
+            ddl_schema_relations_dropped: active.ddl.schema_relations_dropped,
             ddl_evict_len: active.ddl.evict_sequences.len(),
             // RESTART した SEQUENCE の Tx カーソルは write txn の frame が持つ（Issue #3702）。writer が無ければ
             // RESTART も無い（水位 0）。
@@ -1847,6 +1854,7 @@ impl<'e> SessionTransaction<'e> {
         active.ddl.dropped = marks.ddl_dropped;
         active.ddl.guarded = marks.ddl_guarded;
         active.ddl.relations_changed = marks.ddl_relations;
+        active.ddl.schema_relations_dropped = marks.ddl_schema_relations_dropped;
         // 版は戻さず進める（取り消した DDL の後に Parse した準備済み文を現在の版と一致させない。Issue #3551）。
         active.ddl.view_epoch = active.ddl.view_epoch.saturating_add(1);
         active.ddl.evict_sequences.truncate(marks.ddl_evict_len);
@@ -2274,6 +2282,18 @@ impl<'e> SessionTransaction<'e> {
     /// この Tx が SCHEMA 配下の関係を作ったか（[`TxnDdlState::schema_relations_created`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_relations_created(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_created)
+    }
+
+    /// SCHEMA 配下の表を DROP した印を立てる（[`TxnDdlState::schema_relations_dropped`]。Issue #3746）。
+    pub(crate) fn mark_schema_relation_dropped(&mut self) {
+        if let TxnState::Active(active) = &mut self.state {
+            active.ddl.schema_relations_dropped = true;
+        }
+    }
+
+    /// この Tx が SCHEMA 配下の表を DROP したか（[`TxnDdlState::schema_relations_dropped`]）。`Active` 以外では `false`。
+    pub(crate) fn ddl_schema_relations_dropped(&self) -> bool {
+        matches!(&self.state, TxnState::Active(a) if a.ddl.schema_relations_dropped)
     }
 
     /// SCHEMA 配下の ENUM 型を作った印を立てる（[`TxnDdlState::schema_types_created`]。Issue #3609）。

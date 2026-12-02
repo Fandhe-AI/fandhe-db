@@ -833,7 +833,7 @@ pub(crate) fn execute_drop_table_in_txn(
 /// `Ok(false)` ではなく `42P01` 応答へ写像する点が異なるため独立させる）。
 /// エラー文言にテナント・行内容・redb 内部詳細は含めない
 /// （security.md「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」対応）。
-fn map_drop_table_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_drop_table_error(e: CatalogError) -> SqlSurfaceError {
     match e {
         // `name` は字句解析済みの識別子（既に長さ上限の対象）で、`CatalogError`
         // 側もテナント・行内容を含まないため、`exec.rs::map_insert_write_error`

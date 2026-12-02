@@ -197,3 +197,46 @@ fn drop_index_recheck_maps_only_missing_schema_to_undefined_object() {
         e if !matches!(e, SqlSurfaceError::UndefinedObject { .. })
     ));
 }
+
+/// txn の `DROP TABLE` の SCHEMA 生存確認の写像は、不在（`TableNotFound`）だけを不在として返し、中断は `57014`、
+/// それ以外（カタログの不正・ロック待ち超過）は不在扱いにしない（`IF EXISTS` が成功扱いにならない。Issue #3746）。
+// intentional: docs/design/rejection-pin-annotation.md
+#[test]
+fn drop_table_recheck_maps_only_missing_schema_to_undefined_object() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    let map = super::map_drop_table_schema_recheck_error;
+    assert!(matches!(
+        map(CatalogError::TableNotFound("#1.t".to_string())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    assert!(matches!(
+        map(CatalogError::Interrupted(
+            crate::interrupt::InterruptReason::StatementTimeout
+        )),
+        SqlSurfaceError::QueryCanceled { .. }
+    ));
+    assert!(matches!(
+        map(CatalogError::Invalid("x".to_string())),
+        SqlSurfaceError::UnsupportedSyntax { .. }
+    ));
+    assert!(matches!(
+        map(CatalogError::WriteLockTimeout),
+        e if !matches!(e, SqlSurfaceError::UndefinedObject { .. })
+    ));
+}
+
+/// `DROP TABLE` の対象から SCHEMA 配下のキーだけを、異なる `schema_id` ごとに記述順で 1 つ取り出す（public・重複を除く。
+/// Issue #3746）。
+#[test]
+fn drop_target_schema_keys_dedups_per_schema_in_order() {
+    let names: Vec<String> = ["#7.a", "plain", "#3.b", "#7.c", "#3.b"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        super::drop_target_schema_keys(&names),
+        vec![(7, "#7.a"), (3, "#3.b")]
+    );
+    assert!(super::drop_target_schema_keys(&["plain".to_string()]).is_empty());
+}

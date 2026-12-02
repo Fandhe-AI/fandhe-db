@@ -113,6 +113,25 @@ fn schema_scoped_ddl_unsupported() -> SqlSurfaceError {
     )
 }
 
+/// この Tx で SCHEMA 配下の表を `DROP TABLE` した後（`schema_relations_dropped`。Issue #3746。SQL-80・TABLE-27 の
+/// ポインタ）の受理判定。`search_path = s, public` で `s.t` を消した後の未修飾の `t` は `public.t` へ解決されうる
+/// ため、Tx 制御・セッション変数の `SET`/`SHOW` 以外を固定文言の `0A000` にする（名前・存在・件数を含めない。
+/// fail-closed。後続文の受理は #3693）。簡易クエリ・拡張 Execute・Describe・COPY の全入口が共有する。
+fn check_after_schema_relation_dropped(parsed: &ParsedSql) -> Result<(), SqlSurfaceError> {
+    let allowed = match parsed {
+        ParsedSql::Transaction(_) | ParsedSql::SetTransaction(_) => true,
+        ParsedSql::Statement(stmt) => is_session_variable_statement(stmt),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(SqlSurfaceError::transaction_feature_not_supported(
+            "this statement is not supported after dropping a table inside a schema in a transaction block yet",
+        ))
+    }
+}
+
 /// [`EngineCore::recheck_schema_target_in_write_txn`] への要求（Issue #3725）。呼び出し元の DDL 種別ごとに、必要な
 /// SCHEMA の権限と、SCHEMA 不在の SQLSTATE への写像を渡す。
 pub(super) struct SchemaTargetRecheck {
@@ -137,6 +156,40 @@ fn map_drop_index_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSu
         }
         other => crate::sql::ddl::map_drop_index_error(other),
     }
+}
+
+/// txn の `DROP TABLE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #3746）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` で「不在」として返し、呼び出し元は USAGE を判定せずに本体へ渡す
+/// （整合したカタログでは消えた SCHEMA の表も消えているため、本体の解決が autocommit と同じ `42P01`／`IF EXISTS` の
+/// skip を返す）。中断は `57014`、それ以外は [`crate::sql::ddl::map_drop_table_error`] の契約のまま伝播する（fail-closed）。
+fn map_drop_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_table_error(other),
+    }
+}
+
+/// `DROP TABLE` の対象のうち SCHEMA 配下のキーの、異なる `schema_id` と代表キー（記述順。Issue #3746）。
+fn drop_target_schema_keys(table_names: &[String]) -> Vec<(u64, &str)> {
+    use crate::catalog::namespace::RelationKey;
+    let mut out: Vec<(u64, &str)> = Vec::new();
+    for n in table_names {
+        if !is_schema_key(n) {
+            continue;
+        }
+        if let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(n) {
+            if !out.iter().any(|(id, _)| *id == schema_id) {
+                out.push((schema_id, n.as_str()));
+            }
+        }
+    }
+    out
 }
 
 /// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
@@ -292,6 +345,10 @@ pub(super) fn check_post_ddl_describe(
     txn: &SessionTransaction<'_>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
+    // Issue #3746: SCHEMA 配下の表を DROP した Tx は、形によらず Execute と同じ判定を通す（`public.t` の列を公告しない）。
+    if txn.has_ddl() && txn.ddl_schema_relations_dropped() {
+        check_post_ddl_statement(session, txn, parsed)?;
+    }
     if !txn.has_ddl() || !describe_rejected_after_ddl_form(parsed) {
         return Ok(());
     }
@@ -393,6 +450,10 @@ pub(super) fn check_post_ddl_statement(
                 "this statement is not supported after SCHEMA DDL inside a transaction block yet",
             ))
         };
+    }
+    // Issue #3746: SCHEMA 配下の表を DROP した後は、未修飾名が `public` の同名の表へ解決されうるため全面的に閉じる。
+    if txn.ddl_schema_relations_dropped() {
+        return check_after_schema_relation_dropped(parsed);
     }
     if txn.has_guarded_ddl() {
         let allowed = match parsed {
@@ -543,7 +604,11 @@ pub(super) fn check_post_ddl_copy(txn: &SessionTransaction<'_>) -> Result<(), Sq
     }
     // `dropped`（Issue #3549。表・索引を DROP 済み）の `COPY FROM` は、`check_post_ddl_triggers` の対象外のため
     // INSERT のトリガ判定を通らない。`COPY` の宛先解決も消えた名前を結線していないため拒否する（受け皿は #3533）。
-    if txn.ddl_schema_changed() || txn.ddl_removed() || txn.ddl_dropped() {
+    if txn.ddl_schema_changed()
+        || txn.ddl_removed()
+        || txn.ddl_dropped()
+        || txn.ddl_schema_relations_dropped()
+    {
         return Err(SqlSurfaceError::transaction_feature_not_supported(
             "this statement is not supported after DDL inside a transaction block yet",
         ));
@@ -784,6 +849,10 @@ pub(super) fn check_extended_execute_after_ddl(
             ))
         };
     }
+    // Issue #3746: SCHEMA 配下の表を DROP した Tx も、未修飾名の再解決が `public` の同名の表へ向きうるため全面的に閉じる。
+    if txn.ddl_schema_relations_dropped() {
+        return check_after_schema_relation_dropped(inner);
+    }
     let allowed = match inner {
         ParsedSql::CreateTable(_)
         | ParsedSql::DropTable(_)
@@ -875,7 +944,11 @@ fn check_prepared_portal_after_ddl_inner(
         None => txn.has_ddl(),
     };
     let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
-    if !(stale || enforced.is_err() || txn.ddl_schema_relations_created()) {
+    if !(stale
+        || enforced.is_err()
+        || txn.ddl_schema_relations_created()
+        || txn.ddl_schema_relations_dropped())
+    {
         return Ok(());
     }
     match check_extended_execute_after_ddl(txn, parsed, true) {
@@ -1065,6 +1138,75 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Tx 内の SCHEMA 配下を含む `DROP TABLE` の事前判定（Issue #3746。`execute_table_ddl_in_txn_inner` の
+    /// `DropTable` の腕から、writer 取得後・DDL の印を立てる前に呼ばれる）。何も書かないため、失敗しても
+    /// `ROLLBACK TO` で戻れる。順序は autocommit の解決器と同じく、SCHEMA ごとの生存・USAGE の再判定（
+    /// [`Self::recheck_schema_target_in_write_txn`]。所有者ゲートは持たない）→ matview を道連れにする `CASCADE` の拒否。
+    ///
+    /// SCHEMA の不在は USAGE を判定せずに本体へ渡す（整合したカタログでは消えた SCHEMA の表も消えており、本体の解決が
+    /// autocommit と同じ `42P01`／`IF EXISTS` の skip を返す）。不在の SCHEMA の表が write txn に残っていれば不変条件の
+    /// 違反として内部エラーにする（fail-closed）。matview の道連れは autocommit の実体化・認可の扱い（#3632）と Tx 内の
+    /// matview DDL（#3703）が未決のため先取りせず、固定文言（名前を含めない）の `0A000` にする。
+    fn recheck_drop_table_schemas_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        stmt: &crate::sql::allowlist::ValidatedDropTable,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        // SCHEMA 配下の内部キーとして読めない名前は解決器の不整合として拒否する（再判定を素通りさせない。fail-closed）。
+        if stmt.table_names.iter().any(|n| {
+            is_schema_key(n) && !matches!(RelationKey::parse(n), Ok(RelationKey::InSchema { .. }))
+        }) {
+            return Err(internal());
+        }
+        for (schema_id, key) in drop_target_schema_keys(&stmt.table_names) {
+            match self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                key,
+                SchemaTargetRecheck {
+                    require_create: false,
+                    missing: map_drop_table_schema_recheck_error,
+                },
+            ) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                    for n in &stmt.table_names {
+                        let same = matches!(
+                            RelationKey::parse(n),
+                            Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
+                        );
+                        if same
+                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                                .map_err(|_| internal())?
+                        {
+                            return Err(internal());
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if stmt.behavior == crate::catalog::DropBehavior::Cascade
+            && self
+                .storage
+                .drop_tables_cascade_reaches_matview_in_txn(
+                    write_txn,
+                    &stmt.table_names,
+                    stmt.if_exists,
+                )
+                .map_err(crate::sql::ddl::map_drop_table_error)?
+        {
+            return Err(SqlSurfaceError::transaction_feature_not_supported(
+                "DROP TABLE ... CASCADE that drops a materialized view is not supported for tables inside a schema in a transaction block yet",
+            ));
+        }
+        Ok(())
+    }
+
     /// `CREATE TABLE` の ENUM 列の型が属する SCHEMA の USAGE を、Tx の共有 write txn 上で判定し直す
     /// （Issue #3609）。修飾名の解決（`schema_resolver_for`）は確定済みカタログの ACL を読むため、同じ Tx の
     /// `REVOKE USAGE` を見落とす。autocommit と同じ `42501` に揃える。ACL は自テナントの行だけを引く。
@@ -1190,10 +1332,13 @@ impl EngineCore {
                     }
                 }
                 require_ddl(session, DdlStatementKind::DropTable)?;
-                if stmt.table_names.iter().any(|n| is_schema_key(n)) {
-                    return Err(schema_scoped_ddl_unsupported());
-                }
+                // Issue #3746: 対象に SCHEMA 配下のキー（`s.t`、または `search_path` で解決された未修飾名）を含む形。
+                let in_schema = stmt.table_names.iter().any(|n| is_schema_key(n));
                 txn.ensure_writer(ctx)?;
+                if in_schema {
+                    let write_txn = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_drop_table_schemas_in_write_txn(ctx, session, write_txn, stmt)?;
+                }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, evict) =
@@ -1209,9 +1354,16 @@ impl EngineCore {
                     || outcome.cascaded.iter().any(|o| {
                         matches!(o, crate::catalog::CascadedObject::MaterializedView { .. })
                     });
-                txn.mark_ddl_done(!outcome.skipped && strict, evict);
-                if !outcome.skipped && !strict {
-                    txn.mark_ddl_dropped();
+                if in_schema && !outcome.skipped {
+                    // Issue #3746: SCHEMA 配下の対象を含む DROP は、混在・一部 skip も含め常に厳格側（`removed`）に倒し、
+                    // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3693）。
+                    txn.mark_ddl_done(true, evict);
+                    txn.mark_schema_relation_dropped();
+                } else {
+                    txn.mark_ddl_done(!outcome.skipped && strict, evict);
+                    if !outcome.skipped && !strict {
+                        txn.mark_ddl_dropped();
+                    }
                 }
                 Ok(SqlOutcome::DropTable(outcome))
             }
