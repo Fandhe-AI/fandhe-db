@@ -539,9 +539,6 @@ fn other_tenants_do_not_affect_explain_insert_select_after_ddl() {
 
 // ---- 補強: トリガ判定の再適用・本体と同じ拒否・中断・越境 ----
 
-/// `dropped` の Tx のトリガ判定の拒否（`INSERT` のトリガを持つ表への `INSERT ... SELECT` 本体と同じ文言）。
-const TRIGGER_GATE: &str = "0A000: not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
-
 const AUDIT_FN: &str = "CREATE FUNCTION trg_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (tg, op, n) VALUES (TG_NAME, TG_OP, NEW.id); RETURN NEW; END $$";
 
 /// 挿入先の組: `s.t`（AFTER INSERT のトリガ）・`s.t2`（トリガなし）・`s.t3`（AFTER UPDATE のトリガだけ）。`w` は DROP 用。
@@ -622,13 +619,12 @@ fn verdict<'a>(
 
 const ANALYZE_INTO_T: &str = "EXPLAIN ANALYZE INSERT INTO s.t (id, body) SELECT id, body FROM u";
 
-/// ANALYZE のトリガ判定の再適用（`dropped` の Tx）: INSERT のトリガを持つ表（`ON CONFLICT DO UPDATE` では UPDATE の
-/// トリガだけを持つ表も）への `EXPLAIN ANALYZE INSERT ... SELECT` は、本体と同じ `0A000`・文言で書き込みの前に拒否される。
-/// 行も監査も残らず（部分適用なし）、Tx は `Failed`、`ROLLBACK TO` で復帰する。素の `EXPLAIN` は行もトリガの副作用も残さない。
-/// トリガを持たない表・UPDATE のトリガだけの表への `DO NOTHING` は受理されて書かれる（対照）。
-// tracked: #3692
+/// `dropped` の Tx の `EXPLAIN ANALYZE INSERT ... SELECT` と本体は、事前拒否せず実行本体がトリガを発火する（Issue #3771）。
+/// INSERT のトリガを持つ表（`ON CONFLICT DO UPDATE` では UPDATE のトリガだけを持つ表も）で、受理・行・監査が
+/// DDL を積まない Tx（オラクル）と一致し、監査が絶対値でも発火を示す。素の `EXPLAIN` は行もトリガの副作用も残さない。
+/// 発火後は `ROLLBACK TO` で何も残らない。トリガを持たない表・UPDATE のトリガだけの表への `DO NOTHING` も受理して書かれる（対照）。
 #[test]
-fn explain_analyze_insert_select_on_dropped_tx_is_rejected_before_any_write() {
+fn explain_analyze_insert_select_on_dropped_tx_fires_triggers() {
     let (core, _g) = trigger_world("sql3722-trg-drop", None);
     let mut s = ddl_session();
     let mut txn = core.new_session_transaction();
@@ -646,27 +642,46 @@ fn explain_analyze_insert_select_on_dropped_tx_is_rejected_before_any_write() {
         Ok(strs(&PLAN_BASIC))
     );
     assert_eq!(state_tx(&core, &mut s, &mut txn), EMPTY.to_vec());
-    let rejected = [
+    let fired = [
         ANALYZE_INTO_T,
         "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF) INSERT INTO s.t (id, body) SELECT id, body FROM u",
         "EXPLAIN ANALYZE INSERT INTO s.t (id, body) SELECT id, body FROM u ON CONFLICT (id) DO NOTHING",
         "EXPLAIN ANALYZE INSERT INTO s.t (id, body) SELECT id, body FROM u ON CONFLICT (id) DO UPDATE SET body = 'z'",
-        "EXPLAIN ANALYZE INSERT INTO s.t3 (id, body) SELECT id, body FROM u ON CONFLICT (id) DO UPDATE SET body = 'z'",
-        // 本体も同じ判定（EXPLAIN ANALYZE が本体より緩くない）。
+        // 本体も同じ（EXPLAIN ANALYZE が本体と違わない）。
         "INSERT INTO s.t (id, body) SELECT id, body FROM u",
-        "INSERT INTO s.t3 (id, body) SELECT id, body FROM u ON CONFLICT (id) DO UPDATE SET body = 'z'",
     ];
-    for sql in rejected {
-        assert_eq!(verdict(&core, &mut s, &mut txn, sql), TRIGGER_GATE, "{sql}");
-        assert_eq!(txn.status(), TransactionStatus::Failed, "{sql}");
+    let mut dropped_states = Vec::new();
+    for sql in fired {
+        assert_eq!(verdict(&core, &mut s, &mut txn, sql), "accepted", "{sql}");
+        let dropped_state = state_tx(&core, &mut s, &mut txn);
+        // 絶対値: 監査に INSERT のトリガの発火が 2 行（id 1・2）残る。
+        assert_eq!(
+            dropped_state[3], "t_ai,INSERT,1;t_ai,INSERT,2",
+            "audit: {sql}"
+        );
         tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
-        assert_eq!(txn.status(), TransactionStatus::InTransaction, "{sql}");
         assert_eq!(
             state_tx(&core, &mut s, &mut txn),
             EMPTY.to_vec(),
             "partial application: {sql}"
         );
+        dropped_states.push((sql, dropped_state));
     }
+    // UPDATE のトリガだけの表への `DO UPDATE`（衝突なし）は INSERT のトリガが無く、発火しない。
+    assert_eq!(
+        verdict(
+            &core,
+            &mut s,
+            &mut txn,
+            "EXPLAIN ANALYZE INSERT INTO s.t3 (id, body) SELECT id, body FROM u ON CONFLICT (id) DO UPDATE SET body = 'z'"
+        ),
+        "accepted"
+    );
+    assert_eq!(
+        state_tx(&core, &mut s, &mut txn),
+        ["", "", "1,a;2,b", ""].map(String::from).to_vec()
+    );
+    tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
     // 対照: トリガの無い表は受理され、行が書かれる（監査は空のまま）。
     assert_eq!(
         plan_text(
@@ -698,6 +713,23 @@ fn explain_analyze_insert_select_on_dropped_tx_is_rejected_before_any_write() {
     );
     tx_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     assert_eq!(state_auto(&core), EMPTY.to_vec());
+    // オラクル: DDL を積まない Tx（書き込み口が空いてから）と、受理・行・監査が一致する。
+    for (sql, dropped_state) in dropped_states {
+        let mut plain = core.new_session_transaction();
+        let mut ps = ddl_session();
+        tx_ok(&core, "alice", &mut ps, &mut plain, "BEGIN");
+        assert_eq!(
+            verdict(&core, &mut ps, &mut plain, sql),
+            "accepted",
+            "{sql}"
+        );
+        assert_eq!(
+            state_tx(&core, &mut ps, &mut plain),
+            dropped_state,
+            "oracle: {sql}"
+        );
+        tx_ok(&core, "alice", &mut ps, &mut plain, "ROLLBACK");
+    }
     // 対照: DDL を確定させた世界の Tx は同じ文を受理して発火する（拒否は `dropped` の Tx だけの厳格側）。
     let (oracle, _og) = trigger_world("sql3722-trg-drop-oracle", Some("DROP TABLE w"));
     let mut os = ddl_session();

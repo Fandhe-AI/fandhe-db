@@ -12183,7 +12183,7 @@ impl EngineCore {
         // SQL-80・Issue #3313: 表・索引の DDL を積んだ Tx は、結線を済ませた種類の文だけを実行する
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
-        // Issue #3546: DDL 済みの Tx のうち、発火を検証していない形（INSERT ... SELECT・UPDATE ... FROM・
+        // Issue #3546: DDL 済みの Tx のうち、発火を検証していない形（UPDATE ... FROM・
         // DELETE ... USING・MERGE）のトリガ発火は、書き込みの前に拒否する。
         txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
 

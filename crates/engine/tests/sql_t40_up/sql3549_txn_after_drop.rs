@@ -738,12 +738,12 @@ fn unwired_forms_after_drop_stay_rejected_with_0a000() {
     }
 }
 
-/// DROP 済みの Tx の `INSERT ... SELECT` も、`INSERT ... VALUES` と同じトリガ判定（`check_post_ddl_triggers`）を受ける。
-/// INSERT トリガのある表、`ON CONFLICT DO UPDATE` 付きで UPDATE トリガだけがある表は `0A000`（書き込みの前に拒否し、
-/// 痕跡を残さない）。トリガの無い表は受理し、DDL を積まない Tx と結果が一致する。
+/// DROP 済みの Tx の `INSERT ... SELECT` も、`INSERT ... VALUES`（Issue #3770）と同じく事前拒否せず実行本体が
+/// トリガを発火する（Issue #3771）。INSERT トリガのある表、`ON CONFLICT DO UPDATE` 付きで UPDATE トリガだけがある表
+/// （非衝突行は INSERT のトリガが無いので発火せず、衝突行だけ発火する）とも受理され、DDL を積まない Tx と
+/// 行・応答が一致する。巻き戻せば痕跡は残らない。トリガの無い表も受理し、DDL を積まない Tx と結果が一致する。
 #[test]
-// tracked: #3533
-fn insert_select_after_drop_follows_the_trigger_rule() {
+fn insert_select_after_drop_fires_triggers_like_the_plain_tx() {
     let (core, _guard) = new_core("sql3549-insel-trigger");
     seed(&core);
     setup(
@@ -772,28 +772,28 @@ fn insert_select_after_drop_follows_the_trigger_rule() {
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     let cases = [
-        // (SQL, 期待)
-        (
-            "INSERT INTO s.ti (id, body) SELECT id, body FROM u",
-            "0A000",
-        ),
-        (
-            "INSERT INTO s.tu (id, body) SELECT id, body FROM u \
-             ON CONFLICT (id) DO UPDATE SET body = 'z'",
-            "0A000",
-        ),
+        "INSERT INTO s.ti (id, body) SELECT id, body FROM u",
+        "INSERT INTO s.tu (id, body) SELECT id, body FROM u ON CONFLICT (id) DO UPDATE SET body = 'z'",
     ];
-    for (sql, want) in cases {
+    for sql in cases {
+        let target = if sql.contains("s.ti") { "s.ti" } else { "s.tu" };
+        let probe = format!("SELECT id FROM {target}");
+        // オラクル: DDL を積まない Tx。
+        begin(&core, "alice", &mut session, &mut txn);
+        let plain = format!("{:?}", tx_ok(&core, "alice", &mut session, &mut txn, sql));
+        let plain_rows = tx_rows(&core, "alice", &mut session, &mut txn, &probe);
+        tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        // DROP 済みの Tx。
         begin(&core, "alice", &mut session, &mut txn);
         tx_ok(&core, "alice", &mut session, &mut txn, "DROP TABLE t");
-        assert_eq!(
-            tx_code(&core, "alice", &mut session, &mut txn, sql),
-            want,
-            "{sql}"
-        );
+        let dropped = format!("{:?}", tx_ok(&core, "alice", &mut session, &mut txn, sql));
+        let dropped_rows = tx_rows(&core, "alice", &mut session, &mut txn, &probe);
         tx_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+        assert_eq!(plain, dropped, "{sql}");
+        assert_eq!(plain_rows, 2, "{sql}");
+        assert_eq!(plain_rows, dropped_rows, "{sql}");
     }
-    // 拒否した文は何も書かない。
+    // ROLLBACK した文は何も残さない。
     for table in ["ti", "tu"] {
         assert_eq!(
             read_rows(&core, "alice", &format!("SELECT id FROM s.{table}")),
