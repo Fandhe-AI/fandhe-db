@@ -102,6 +102,8 @@ mod sql3779_txn_after_sequence_ddl;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql3818_acl_subject_ddl_reachability;
+mod sql3853_txn_on_conflict_after_drop_index;
+
 mod sql3824_vanished_column;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
@@ -284,6 +286,7 @@ mod sql79_merge_pg17_parity;
 mod sql79_merge_returning;
 mod sql79_merge_rules;
 mod sql80_txn_add_column_serial;
+mod sql80_txn_ctas;
 mod sql80_txn_ddl_savepoint;
 mod sql80_txn_object_ddl;
 mod sql80_txn_schema_enum;

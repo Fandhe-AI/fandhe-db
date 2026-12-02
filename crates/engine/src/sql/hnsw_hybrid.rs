@@ -22,26 +22,20 @@ use crate::sql::hnsw_cache::{
 /// hybrid 密側再取得ループ専用の `SearchProvider` アダプタ。
 ///
 /// `sql::exec::execute_statement_with_cache` がクエリ開始時に一度だけ
-/// `sql::hnsw_cache::prepare_full_visible`／`prepare_subset` を実行した結果
-/// （`prepared`）を保持して構築する。`hybrid.rs` の密側再取得ループは同一
-/// `SearchInput`（`ids`／`vectors` は不変・`k`（`dense_fetch_k`）のみ倍増）で
-/// `provider.search` を複数ラウンド呼ぶ契約のため（`hybrid.rs::hybrid_search_boosted`
-/// のループ本体参照）、本アダプタは呼ばれるたびに `prepared` を再利用して
-/// `search_prepared` を呼ぶだけで済み、`Overlay::compute`／`IndexedBase::build`
-/// （どちらも `k` に依存しない O(N) 相当の重い処理）はクエリ全体で 1 回に抑えられる。
+/// `sql::hnsw_cache::prepare_full_visible`／`prepare_subset` を実行した結果（`prepared`）を保持して構築する。
+/// `hybrid.rs` の密側再取得ループは同一 `SearchInput`（`k`＝`dense_fetch_k` のみ倍増）で `provider.search` を
+/// 複数ラウンド呼ぶため、本アダプタは `prepared` を再利用して `search_prepared` を呼ぶだけで済み、
+/// `Overlay::compute`／`IndexedBase::build`（`k` に依存しない O(N) 相当の処理）はクエリ全体で 1 回に抑えられる。
 ///
 /// # fail-closed な受理条件
 ///
-/// [`SearchProvider::search`] は、渡された `input` がこのアダプタを構築した際の
-/// クエリスナップショット（`arena`／`slot_ids`）と**同一のバッファ**（ポインタ・
-/// 長さが一致）を参照している場合に限り索引経路を使う。1 つでも外れれば `inner`
-/// （呼び出し元が元々使っていた provider。常に全件 brute-force と同じ意味論）へ
-/// そのまま委譲する（別の可視集合・別の索引済みノード集合を索引経由で答えて
-/// しまうことを構造的に防ぐ。RLS 相当のテナント境界は `prepared` 自体が
-/// `(table, ctx)` の可視アリーナからしか解決されない `sql::hnsw_cache` の既存
-/// fail-closed 契約に依拠する。`hybrid.rs` 側の可視 id 検証（`core::
-/// provider_result_is_valid`・`HybridError::ProviderResultRejected`）も従来どおり
-/// 全ラウンドに適用され続ける多層防御）。
+/// [`SearchProvider::search`] は、渡された `input` がこのアダプタ構築時のクエリスナップショット
+/// （`arena`／`slot_ids`）と**同一のバッファ**（ポインタ・長さが一致）の場合に限り索引経路を使う。
+/// 1 つでも外れれば `inner`（呼び出し元の元の provider。常に全件 brute-force と同じ意味論）へ委譲し、
+/// 別の可視集合を索引経由で答えることを構造的に防ぐ。RLS 相当のテナント境界は、`prepared` が
+/// `(table, ctx)` の可視アリーナからしか解決されない `sql::hnsw_cache` の fail-closed 契約に依拠する。
+/// `hybrid.rs` 側の可視 id 検証（`core::provider_result_is_valid`・`HybridError::ProviderResultRejected`）も
+/// 全ラウンドに適用され続ける（多層防御）。
 pub(crate) struct HnswDenseProvider<'a> {
     access: &'a HnswCacheAccess<'a>,
     arena: &'a VectorArena,

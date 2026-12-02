@@ -1,22 +1,15 @@
 //! 宣言的スコアリングブースト API（TASK-148・EXT-4。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-148・`docs/spec/04-behavior/extensions.md` EXT-4）。
 //!
-//! 責務境界: `hybrid.rs` の [`crate::hybrid::BoostRule`]／[`crate::hybrid::apply_soft_boost`]
-//! は「ヒント種別に依存しない候補 id 集合＋加点量」という汎用形で実装済み
-//! （TASK-111・PLAN-1）だが、一致判定（`path_hint_matches`/`kind_hint_matches`）は
-//! クエリ展開ヒント専用の 2 演算に閉じている。本モジュールは `declarative_filter.rs`
-//! （TASK-147・EXT-3）と同じ構成でこれを一般化する（詳細は TASK-148・EXT-4 ポインタ
-//! 参照）。
+//! [`crate::hybrid::BoostRule`]／[`crate::hybrid::apply_soft_boost`] は「候補 id 集合＋加点量」
+//! という汎用形だが、一致判定はクエリ展開ヒント専用の 2 演算に閉じている。本モジュールは
+//! `declarative_filter.rs` と同じ構成でこれを一般化する。
 //!
-//! 呼び出し文脈: 呼び出し元（Rust API 直接利用者。SQL 表層への構文露出は TASK-148 の
-//! 成果物指定外のため対象外）が [`ScoringBoost`] を宣言し、対象テーブルの
-//! [`crate::catalog::TableSchema`] へ [`ScoringBoost::bind`] で束縛したうえで、
-//! [`apply_scoring_boosts`] を通じて `hybrid::rrf_fuse`/`hybrid_search` が返した融合済み
-//! 候補列（`&mut [HybridHit]`）へ適用する。スコア調整そのものの意味論（加点合計の
-//! 絶対上限・非有限拒否・決定的再ソート・「完全除外しない」候補集合不変）は
-//! `hybrid::apply_soft_boost` へ一元化し、本モジュールでは再実装しない
-//! （[`crate::hybrid::BoostRule`]・[`crate::hybrid::apply_soft_boost`] のモジュール
-//! ドキュメント参照）。
+//! 呼び出し元（Rust API 直接利用者。SQL 表層への構文露出は対象外）が [`ScoringBoost`] を
+//! 宣言し、対象テーブルの [`crate::catalog::TableSchema`] へ [`ScoringBoost::bind`] で束縛して、
+//! [`apply_scoring_boosts`] で `hybrid::rrf_fuse`/`hybrid_search` の融合済み候補列
+//! （`&mut [HybridHit]`）へ適用する。スコア調整の意味論（加点合計の絶対上限・非有限拒否・
+//! 決定的再ソート・候補集合不変）は `hybrid::apply_soft_boost` へ一元化し再実装しない。
 //!
 //! `unwrap`/`expect`/添字アクセス `[]` を使わず `get()`・`checked_*` で untrusted な
 //! 列名・リテラル文字列を扱う（`.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。
@@ -238,28 +231,16 @@ pub const MAX_SCORING_BOOSTS: usize = MAX_BOOST_RULES;
 /// スコアリングブースト列）と `metadata`（候補 id ごとの対象列値）から一致候補 id 集合
 /// を構築し、[`apply_soft_boost`] へ委譲して加点を適用する。
 ///
-/// `boosts.len() > MAX_SCORING_BOOSTS` はアロケーション・走査前に
-/// [`HybridError::TooManyBoostRules`] で拒否する（`hybrid::apply_soft_boost` の長さ
-/// 検証と同じ順序・同じエラー型。本 API 独自のエラー分類は増やさない）。`metadata`
-/// についても、走査（各ブーストごとの線形走査）に先立って `metadata.len() >
-/// MAX_BOOST_IDS` を [`HybridError::TooManyBoostIds`] で拒否する: この事前検証を
-/// 欠くと `boosts.len() * metadata.len()` に比例した無制限 CPU/メモリ消費が
-/// 発生したのち、最終的に一致 id 数超過で拒否されるだけでもリソース枯渇（DoS）を
-/// 招きうる（PR #260 codex-review・cursor[bot] 指摘対応。`rrf_fuse` の
-/// `TooManyCandidates` と同じ「アロケーション・走査前に長さを検証する」順序を
-/// 踏襲する。融合済み候補 1 件につき高々 1 エントリが自然な形のため、候補 id
-/// 集合の上限である `MAX_BOOST_IDS` をそのまま転用する）。この事前検証により、
-/// 続く各ブーストの `metadata` 線形走査は `boosts.len() * metadata.len() <=
-/// MAX_SCORING_BOOSTS * MAX_BOOST_IDS` に有界化される。一致 id 集合の構築後は
-/// `hybrid::apply_soft_boost` へ委譲し、スコア調整の意味論（加点合計の絶対上限・
-/// 非有限拒否・決定的再ソート・候補集合不変）はそちらへ一元化する。
-///
-/// なお `metadata.len() <= MAX_BOOST_IDS` を通過した時点で、各ブーストの一致 id
-/// 集合（`metadata` 中のユニークな `id` の部分集合）は `metadata.len()` を超え
-/// 得ないため `MAX_BOOST_IDS` を自動的に下回る。[`BoostRule::new`] の
-/// `MAX_BOOST_IDS` 検査は本関数のこの不変条件により実質的に到達しないが、
-/// 呼び出し契約を変えない（`ids` を直接構築できる他の呼び出し経路のための
-/// 防御的検証として残す）ため削除しない。
+/// - 拒否: `boosts.len() > MAX_SCORING_BOOSTS` は [`HybridError::TooManyBoostRules`]、
+///   `metadata.len() > MAX_BOOST_IDS` は [`HybridError::TooManyBoostIds`]。いずれも
+///   アロケーション・走査前に検証する（`rrf_fuse` の `TooManyCandidates` と同じ順序）。
+///   事前検証を欠くと `boosts.len() * metadata.len()` に比例した無制限 CPU/メモリ消費
+///   （DoS）を招くため、続く線形走査は `MAX_SCORING_BOOSTS * MAX_BOOST_IDS` に有界化される。
+/// - `metadata` の上限は候補 id 集合の上限 `MAX_BOOST_IDS` を転用する（融合済み候補 1 件に
+///   つき高々 1 エントリが自然な形のため）。通過後の一致 id 集合は `metadata.len()` を
+///   超え得ないので [`BoostRule::new`] の `MAX_BOOST_IDS` 検査は実質到達しないが、`ids` を
+///   直接構築する他経路のための防御的検証として残す。
+/// - スコア調整の意味論は `hybrid::apply_soft_boost` に委ねる。
 pub fn apply_scoring_boosts(
     hits: &mut [HybridHit],
     boosts: &[BoundScoringBoost],

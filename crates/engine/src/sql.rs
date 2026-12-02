@@ -1,155 +1,68 @@
-//! SQL 表層モジュールの入口（TASK-74・SQL-8 参照。docs/spec/05-tasks.md・
-//! docs/spec/04-behavior/sql-surface.md）。
+//! SQL 表層モジュールの入口（SQL-8。docs/spec/05-tasks.md・docs/spec/04-behavior/sql-surface.md）。
 //!
-//! 責務境界: 受信 SQL テキスト（wire プロトコル経由の untrusted 入力）に対する
-//! **許可リスト形式の構造検証**（[`allowlist`]）から、束縛（[`parser`]）・評価順序
-//! （[`plan`]、TASK-76・SQL-7）・実行（[`exec`]、TASK-75・SQL-1〜4）までを担う。
-//! `EngineCore::execute_sql`（`core.rs`。TASK-75 で追加した固有メソッド。
-//! `VectorCore` trait は不変）が本モジュールの公開 API を土台に SQL 文を実行する。
+//! 受信 SQL テキスト（wire プロトコル経由の untrusted 入力）に対する**許可リスト形式の構造検証**
+//! （[`allowlist`]）から、束縛（[`parser`]）・評価順序（[`plan`]、SQL-7）・実行（[`exec`]、SQL-1〜4）
+//! までを担う。`EngineCore::execute_sql`（`core.rs`）が本モジュールの公開 API を土台に SQL 文を
+//! 実行する。配下は wire プロトコル入力と同じ untrusted 入力の扱い（`.claude/rules/coding-rust.md`）。
 //!
-//! 書き込み系 SQL 文（`INSERT`）は `EngineCore::execute_insert_sql`（TASK-80、
-//! 対象ビヘイビア: SQL-10）が別エントリポイントとして扱う。文末専用句
-//! `USING OPERATION_ID '<id>'`（[`using_operation_id`]）は本モジュールが構造
-//! パース（省略・明示 `NULL` はいずれも `None`）のみを行い、必須化の判断
-//! （省略を書き込みトランザクション開始前に `23502` で拒否するか否か）は
-//! サーバー構成 [`crate::recovery::required_op_id::LedgerMode`] へ移した
-//! （TASK-92・RECOVER-1。`allowlist::validate_insert` が `LedgerMode::require` へ
-//! 委譲する）。
+//! 書き込み系（`INSERT`）は `EngineCore::execute_insert_sql`（SQL-10）が別エントリポイント。
+//! 文末専用句 `USING OPERATION_ID '<id>'`（[`using_operation_id`]）は構造パース（省略・明示 `NULL` は
+//! いずれも `None`）だけを行い、必須化の判断（省略を書き込み開始前に `23502` で拒否するか否か）は
+//! サーバー構成 [`crate::recovery::required_op_id::LedgerMode`]（RECOVER-1）が持つ。
 //!
-//! 本モジュール配下は wire プロトコル入力と同じ untrusted 入力の扱い
-//! （`.claude/rules/coding-rust.md`）に従う。
+//! 集計（SQL-13）の RLS 適用順序は検索 SELECT（[`crate::arena`]）と同一（デコード前のヘッダ判定 →
+//! 可視行のみ完全デコード）で、集計値から他テナント行の存在・件数を推測できない（RLS-7・RLS-8）。
+//! オーバーフロー（`u64`/`f64`）は `SqlSurfaceError::NumericOutOfRange`（`22003`）で fail-closed に拒否する。
 //!
 //! 下位モジュール:
 //! - [`lexer`][]: untrusted な SQL テキストの自作トークナイザ
-//! - [`allowlist`][]: 許可リスト検証本体・`SqlSurfaceError`。`HINT ORDER(...)` の構造検証も含む（TASK-76）
-//! - [`const_select`][]: `FROM` なし定数式 `SELECT`（SQL-43・Issue #1531）の束縛・実行。
-//!   テーブル・ストレージに触れず 1 行を返す（接続確認クエリ用）
-//! - [`parser`][]: 許可リスト通過後の束縛（列名・型照合、ベクトルリテラル解析。TASK-75）
-//! - [`plan`][]: `HINT ORDER(...)` の評価順序規則（RLS は暗黙事前フィルタ＋
-//!   [`crate::rls::RlsSafetyNet`]（TASK-136）による最終安全網の二重適用を維持し、
-//!   `HINT` で外せない。TASK-76・SQL-7・RLS-5）
+//! - [`allowlist`][]: 許可リスト検証本体・`SqlSurfaceError`。`HINT ORDER(...)` の構造検証も含む
+//! - [`const_select`][]: `FROM` なし定数式 `SELECT`（SQL-43。接続確認クエリ用）の束縛・実行
+//! - [`parser`][]: 許可リスト通過後の束縛（列名・型照合、ベクトルリテラル解析）
+//! - [`plan`][]: `HINT ORDER(...)` の評価順序規則。RLS は暗黙事前フィルタ＋
+//!   [`crate::rls::RlsSafetyNet`] による最終安全網の二重適用を維持し、`HINT` で外せない（SQL-7・RLS-5）
 //! - [`exec`][]: 実行計画（既定 RLS→SCALAR→DISTANCE、`HINT ORDER` 指定時は [`plan`] に従う）。
-//!   [`exec::execute_insert`] は TASK-186（NOSQL-6）の前提として Issue #730 で公開 API へ
-//!   昇格しており、engine クレート外からも呼べる（ファイル形 [`exec::execute_file_insert`]
-//!   は対象外のまま `pub(crate)`）
-//! - [`explain`][]: `EXPLAIN` 応答の構築（TASK-78・SQL-6。Issue #922・SQL-27 で
-//!   対象を通常検索・集計・広域取得へ拡大した。`allowlist::ExplainTarget` 参照）。
-//!   `build_explain_result`・`ExplainEngine`・[`AnnPlan`]・[`ScalarPlan`]・
-//!   [`classify_ann_plan`]・[`classify_scalar_plan`] は TASK-186（NOSQL-10）の
-//!   前提として Issue #730 で公開 API へ昇格しており、engine クレート外からも
-//!   呼べる。`ExplainIndexNames`・`build_explain_result_with_indexes`（Issue
-//!   #1066・TASK-206・INDEX-7）は `ann_plan:`／`scalar_plan:` 行への使用索引名
-//!   注記用に追加した公開 API（`build_explain_result` は非破壊のまま維持）
-//! - [`explain_tree`][]: `EXPLAIN` の段の木（Issue #2045・SQL-75 (2)。単一表は
-//!   ルート 1 節で出力不変。結合・集合演算・CTE の入れ子描画の土台）
-//! - [`explain_dml`][]: 述語形 `UPDATE`／`DELETE` の `EXPLAIN`（Issue #2050・SQL-75。実行器の全走査に
-//!   合わせた `scan` 段と有無のみの属性。副作用なし）
-//! - [`mode`][]: 取得モード（`recall`／`precision`）の優先順位解決・セッション状態
-//!   （TASK-161・SQL-12）
-//! - [`using_operation_id`][]: `USING OPERATION_ID '<id>'` 文末句の値型・検証（TASK-80）
-//! - [`ddl`][]: `CREATE TABLE`／`DROP TABLE`／`ALTER TABLE ADD COLUMN`（SQL-23・
-//!   TASK-202・TASK-203、Issue #899・#900・#902）の DDL 実行権限ゲート
-//!   （`sql::privilege_gate` が唯一の判定点。`require_ddl_permission` はそのファサード）と実行本体
+//!   [`exec::execute_insert`] は公開 API（ファイル形 [`exec::execute_file_insert`] は `pub(crate)`）
+//! - [`explain`][]: `EXPLAIN` 応答の構築（SQL-6・SQL-27）。`build_explain_result`・`ExplainEngine`・
+//!   [`AnnPlan`]・[`ScalarPlan`]・[`classify_ann_plan`]・[`classify_scalar_plan`]・`ExplainIndexNames`・
+//!   `build_explain_result_with_indexes`（使用索引名の注記。INDEX-7）は engine クレート外からも呼べる
+//! - [`explain_tree`][]: `EXPLAIN` の段の木（SQL-75 (2)）。[`explain_dml`][]: 述語形 `UPDATE`／`DELETE` の
+//!   `EXPLAIN`（SQL-75。`scan` 段と有無のみの属性。副作用なし）
+//! - [`mode`][]: 取得モード（`recall`／`precision`）の優先順位解決（クエリ句 > セッション変数 > 既定）
+//!   とセッション状態（SQL-12）
+//! - [`using_operation_id`][]: `USING OPERATION_ID '<id>'` 文末句の値型・検証
+//! - [`ddl`][]: `CREATE TABLE`／`DROP TABLE`／`ALTER TABLE ADD COLUMN`（SQL-23）の実行本体と権限ゲート
+//!   （判定点は `sql::privilege_gate` のみ。`require_ddl_permission` はそのファサード）
 //! - [`using_plan`][]: `USING PLAN('<query>')` 文末句（`ORDER BY` の代替。SQL-5）の
-//!   LLM クエリ展開結果 → 既存 C4 ハイブリッド実行形への束縛（TASK-77）
-//! - [`aggregate`][]: 集計関数のみを結果列とする `GROUP BY` なし単一行 SELECT の
-//!   実行（TASK-166・SQL-13）。`GROUP BY` ありの複数行実行は [`group_by`] へ委譲する。
-//!   `bind_aggregate`／`execute_aggregate`／`BoundAggregate` は TASK-186（NOSQL-4・
-//!   NOSQL-5）で公開 API へ昇格しており engine クレート外からも呼べる（`bind_aggregate`
-//!   への到達は現状 SQL テキスト経由の [`allowlist::validate_sql`] のみで、
-//!   `BoundScan::new` 相当の SQL テキスト非経由の直接構築 `BoundAggregate::new`
-//!   は対象外のまま）
-//! - [`group_by`][]: `GROUP BY <列>`（Issue #1185 で `TEXT` 限定を外した）集計の複数行実行（TASK-167・SQL-14）。
-//!   グループ表の有界化（`MAX_GROUPS`・`MAX_GROUP_KEY_TOTAL_BYTES`）・`HAVING`・
-//!   `ORDER BY`・`LIMIT` を担う
-//! - [`sparse_cache`][]: `exec` の hybrid 実行が参照する `SparseIndex`（BM25 語彙・
-//!   統計）のテーブル世代整合キャッシュ（Issue #357）。フィルタなし hybrid クエリに
-//!   限り、同一世代内の連続クエリで疎索引の再構築を償却する
-//! - [`scan`][]: ランキング段（`ORDER BY`／`USING PLAN`）を持たない広域取得
-//!   （ソートなしのフィルタ取得。`SELECT ... [WHERE ...] LIMIT n`。Issue #454）の
-//!   実行。[`aggregate`] と同じく `VectorArena` を経由しない redb 直接走査で、
-//!   `VECTOR` 列を持たないテーブルでも動作する。`bind_scan`／`execute_scan`／
-//!   `BoundScan` は TASK-186（NOSQL-3）で公開 API へ昇格しており、SQL テキストを
-//!   経由しない直接束縛の入口として engine クレート外からも呼べる
-//! - [`statement_splitter`][]: 簡易クエリプロトコル 1 メッセージに含まれる
-//!   セミコロン区切りの複数 SQL 文の分割・文種別分類（WIRE-16・TASK-219）。
-//!   `wire-server::simple_query` から呼ばれる唯一の公開経路
-//! - [`relation`][]: 実行計画の複数テーブル対応基盤（SQL-28・RLS-10、TASK-212、
-//!   Issue #924）その 1。複数テーブル参照スコープの束縛（修飾・非修飾列の解決、
-//!   `42702` の曖昧列判定）。許可リストは本 Issue では JOIN・複数 FROM を
-//!   引き続き拒否するため、本番実行経路からはまだ呼ばれない（結線は Issue #925
-//!   以降）
-//! - [`generation_key`][]: 同基盤その 2。複数テーブルの `(table, generation)`
-//!   集合 + `PolicyContext` を鍵とする汎用の世代整合キャッシュ（既存の
-//!   [`arena_cache`]・[`sparse_cache`]・[`scalar_index`]・[`visible_cache`]・
-//!   [`hnsw_cache`] は単一テーブル専用のまま維持し、本 Issue では移行しない）
-//! - [`relation_snapshot`][]: 同基盤その 3。テーブル単位の RLS 可視スナップショット
-//!   （`(tenant_id, id)` 集合）を [`generation_key`] のキャッシュへ載せ、複数
-//!   テーブルを同一 read トランザクション・同一 ctx から独立に解決する
+//!   LLM クエリ展開結果 → 既存 C4 ハイブリッド実行形への束縛
+//! - [`aggregate`][]: `GROUP BY` なし単一行集計の実行（SQL-13）。`GROUP BY` ありは [`group_by`]（SQL-14。
+//!   `MAX_GROUPS`・`MAX_GROUP_KEY_TOTAL_BYTES` による有界化・`HAVING`・`ORDER BY`・`LIMIT`）へ委譲する。
+//!   `bind_aggregate`／`execute_aggregate`／`BoundAggregate` は engine クレート外からも呼べる
+//!   （`bind_aggregate` への到達は [`allowlist::validate_sql`] 経由のみ。`BoundAggregate::new` は対象外）
+//! - [`sparse_cache`][]: hybrid 実行が参照する `SparseIndex`（BM25 語彙・統計）のテーブル世代整合キャッシュ
+//! - [`scan`][]: ランキング段を持たない広域取得（`SELECT ... [WHERE ...] LIMIT n`）の実行。[`aggregate`] と
+//!   同じく `VectorArena` を経由しない redb 直接走査で、`VECTOR` 列なしのテーブルでも動作する。
+//!   `bind_scan`／`execute_scan`／`BoundScan` は engine クレート外からも呼べる
+//! - [`statement_splitter`][]: 簡易クエリプロトコル 1 メッセージ内の複数 SQL 文の分割・文種別分類
+//!   （WIRE-16。`wire-server::simple_query` から呼ばれる唯一の公開経路）
+//! - [`relation`][]・[`generation_key`][]・[`relation_snapshot`][]: 複数テーブル対応基盤（SQL-28・RLS-10）。
+//!   複数テーブル参照スコープの束縛（`42702` の曖昧列判定）、複数テーブルの `(table, generation)` 集合 +
+//!   `PolicyContext` を鍵とする世代整合キャッシュ（[`arena_cache`]・[`sparse_cache`]・[`scalar_index`]・
+//!   [`visible_cache`]・[`hnsw_cache`] は単一テーブル専用のまま）、テーブル単位の RLS 可視スナップショット
 //!
-//! TASK-166（対象ビヘイビア: SQL-13）: `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` のみを結果列
-//! とする単一テーブル SELECT（C6a）を追加した。構文は [`allowlist`]（`Statement::Aggregate`）、
-//! 意味論束縛は [`parser::bind_aggregate`]、実行は [`aggregate::execute_aggregate`]
-//! が担う。RLS 適用順序（デコード前のヘッダ判定 → 可視行のみ完全デコード）は
-//! 既存の検索 SELECT 実行経路（[`crate::arena`]）と同一の規約に揃え、`COUNT` 等の
-//! 集計値から他テナント行の存在・件数を推測できないことを維持する（RLS-7・
-//! RLS-8）。オーバーフロー（`u64`/`f64`）は `SqlSurfaceError::NumericOutOfRange`
-//! （ERR-2 が新設する `22003`）で fail-closed に拒否する。`GROUP BY`／`HAVING` は
-//! 引き続き許可リスト外（`42601`）。
-//!
-//! TASK-152（対象ビヘイビア: ERR-2）: `allowlist::SqlSurfaceError` の `wire_code` 写像は
-//! [`crate::error_format`]（`ErrorClass`・`ClassifiedError` trait）へ委譲する。本モジュール
-//! の公開シグネチャ・返値は変更しない（詳細は `error_format.rs` モジュールドキュメント
-//! 参照）。
-//!
-//! TASK-161（対象ビヘイビア: SQL-12）: クエリ単位の専用句 `USING MODE '<literal>'`
-//! （[`allowlist`]）とセッション変数 `SET search_mode = '<literal>'`（同）を追加し、
-//! 優先順位（クエリ句 > セッション変数 > 既定）の解決を [`mode::resolve_mode`] に
-//! 集約した。`core.rs::EngineCore::execute_sql_in_session` が接続単位の
-//! [`mode::SessionState`] を受け取って呼び出す新しい公開 API で、既存の
-//! `execute_sql`（セッションなし）は空のセッションでこれへ委譲する。
-//!
-//! TASK-80（対象ビヘイビア: SQL-10）: `INSERT ... USING OPERATION_ID '<id>'` の
-//! 許可形状を追加した。実行は [`exec::execute_insert`] が担い、行の書き込みは
-//! `tenant.rs` のガード付き API（`tenant::insert_typed_row`）経由に統一する
-//! （TABLE-12・RLS-9）。
-//!
-//! TASK-147（対象ビヘイビア: EXT-3）: `WHERE` 句に前方一致条件
-//! `<col> LIKE '<prefix>%'` を追加した（[`allowlist`] が構造を、
-//! `crate::declarative_filter` が意味論を検証する。`LIKE` は末尾ちょうど 1 つの
-//! `%` のみを許可し、`NOT LIKE`・中間 `%`・`_`・エスケープは後続 Issue で受理済み。`ILIKE`／`NOT ILIKE` は
-//! SQL-54〔Issue #1778〕で受理し、ASCII 英字のみ畳み込む）。`ESCAPE '<c>'` 句も
-//! SQL-54〔Issue #1779〕で受理する（構文層で既定の `\` 形へ正規化）。
-//! 既存の等価条件 `<col> = '<literal>'`（SQL-2）と合わせ、両者は
-//! `crate::declarative_filter::MetadataFilter`（汎用 API。任意の `TEXT` 列に
-//! 対する宣言的フィルタ）として一本化した（**BREAKING CHANGE**: 旧
-//! `sql::parser::ScalarEq`・`BoundStatement::scalar_filters` を置換。詳細は
-//! `declarative_filter.rs`・`sql/parser.rs` モジュールドキュメント参照）。
+//! `WHERE` 句の前方一致 `<col> LIKE '<prefix>%'`（EXT-3）は [`allowlist`] が構造を、
+//! `crate::declarative_filter` が意味論を検証する（前方一致の末尾 1 つの `%` に加え、
+//! `NOT LIKE`・中間 `%`・`_`・エスケープも受理済み）。`ILIKE`／`NOT ILIKE`（SQL-54）は ASCII 英字のみ
+//! 畳み込み、`ESCAPE '<c>'` 句は構文層で既定の `\` 形へ正規化する。等価条件 `<col> = '<literal>'`
+//! （SQL-2）と合わせて `crate::declarative_filter::MetadataFilter` へ一本化している。
 
-//! TASK-77（対象ビヘイビア: SQL-5）: `USING PLAN('<query>')` を `ORDER BY` の代替
-//! （相互排他）として追加した。構文は [`allowlist`]（`ValidatedStatement::
-//! using_plan`）、展開後クエリ → 既存 C4 ハイブリッド実行形への束縛は
-//! [`using_plan::bind_expansion`] が担う。LLM 展開（`core.rs::EngineCore::
-//! plan_query`、TASK-110）→ 展開後テキストの再埋め込み（`Embedder`）→
-//! [`using_plan::bind_expansion`] → [`exec::execute_statement`] という一意の
-//! 経路へディスパッチし、`core.rs::EngineCore::execute_sql_in_session` が
-//! `ValidatedStatement::using_plan` の有無で分岐する。
-//!
-//! Issue #869（対象ビヘイビア: SQL-19・TASK-192）: 述語つき `UPDATE ... WHERE`
-//! （`lang = 'ja'` 等。単一行・id 指定形 `UPDATE`〔SQL-17・TASK-191〕とは別型）の
-//! 許可リスト・束縛を追加型 API として実装した。構文は
-//! [`allowlist::validate_update_form`]（[`allowlist::ValidatedUpdateForm`] を
-//! 返す。既存 `validate_update` は id 指定形専用のまま無変更）、束縛は
-//! [`parser::bind_update_form`]（`WHERE` 述語表現は [`parser::bind_where_predicates`]
-//! を `SELECT`・集計 `SELECT`・広域取得 `SELECT` と共有し二重実装を作らない）。
-//! 1 文あたりの影響行数上限は [`parser::check_dml_affected_rows_with_limit`]
-//! として用意する（`UPDATE`・`DELETE` 述語形共通の唯一の上限判定 API。以前
-//! `DELETE` 側に存在した別系統は Issue #997 で本 API へ統合済み）。Issue #997
-//! オーナー判断の改訂（2026-09-27・汎用 RDB 整合）により**既定では上限を
-//! 持たない**（[`parser::DmlLimits`] の `None`。`wire-server` 起動時 CLI
-//! フラグ `--max-dml-affected-rows` で明示指定した場合のみ有効化）。実行結線
-//! （候補行の確定・一括適用・原子性）は `sql/exec.rs` の
-//! `execute_predicate_update`／`execute_predicate_delete` の担当。
+//! 述語つき `UPDATE ... WHERE`（SQL-19。単一行・id 指定形 `UPDATE`〔SQL-17〕とは別型）の構文は
+//! [`allowlist::validate_update_form`]（[`allowlist::ValidatedUpdateForm`] を返す）、束縛は
+//! [`parser::bind_update_form`]（`WHERE` 述語は [`parser::bind_where_predicates`] を各 `SELECT` と共有）。
+//! 1 文あたりの影響行数上限は [`parser::check_dml_affected_rows_with_limit`]（`UPDATE`・`DELETE` 述語形
+//! 共通の唯一の判定点）で、**既定では上限を持たない**（[`parser::DmlLimits`] の `None`。`wire-server`
+//! 起動時 CLI フラグ `--max-dml-affected-rows` で明示指定した場合のみ有効）。実行結線（候補行の確定・
+//! 一括適用・原子性）は `sql/exec.rs` の `execute_predicate_update`／`execute_predicate_delete` が担う。
 
 pub mod aggregate;
 #[cfg(test)]
@@ -361,7 +274,7 @@ pub use where_tree::BoundOrGroup;
 
 /// `EngineCore::sparse_index_cache_stats`（`pub`）の戻り値型を外部から
 /// 名前解決可能にするための再エクスポート。`sparse_cache` モジュール自体は
-/// 内部実装として `pub(crate)` のまま維持する（codex-review 指摘対応）。
+/// 内部実装として `pub(crate)` のまま維持する。
 pub use scalar_index::ScalarIndexCacheStats;
 pub use sparse_cache::SparseIndexCacheStats;
 
@@ -385,43 +298,13 @@ pub(crate) mod using_plan;
 
 /// `EngineCore::visible_bitmap_cache_stats`（`pub`）の戻り値型を外部から
 /// 名前解決可能にするための再エクスポート。`visible_cache` モジュール自体は
-/// 内部実装として `pub(crate)` のまま維持する（`SparseIndexCacheStats` と同方針。
-/// codex-review 指摘対応）。
+/// 内部実装として `pub(crate)` のまま維持する（`SparseIndexCacheStats` と同方針）。
 pub use visible_cache::VisibleBitmapCacheStats;
 
 /// `EngineCore::execute_sql_in_session`（TASK-161）の成功応答。`SELECT` は
-/// [`exec::QueryResult`] を、`SET search_mode` は解決前の設定値
-/// （[`mode::SearchMode`]）そのものを返す。TASK-79（SQL-9）で `CREATE FUNCTION` の
-/// 応答として `CreateFunction` を追加した（**BREAKING CHANGE**: 既存の網羅的
-/// `match` はワイルドカードアームの追加が必要）。
-///
-/// **TASK-78（SQL-6）で追加した破壊的変更（BREAKING CHANGE）**: `Explain`
-/// variant を追加した（既存の網羅的 `match` はワイルドカードアームの追加が
-/// 必要）。
-///
-/// **TASK-82（SQL-10）で追加した破壊的変更（BREAKING CHANGE）**: `Insert`
-/// variant を追加した（既存の網羅的 `match` はワイルドカードアームの追加が
-/// 必要）。
-///
-/// **TASK-193（SQL-22）で追加した破壊的変更（BREAKING CHANGE）**: `Truncate`
-/// variant を追加した（既存の網羅的 `match` はワイルドカードアームの追加が
-/// 必要）。
-///
-/// **TASK-191（SQL-18・#867）で追加した破壊的変更（BREAKING CHANGE）**: `Delete`
-/// variant を追加した（既存の網羅的 `match` はワイルドカードアームの追加が
-/// 必要）。
-///
-/// **Issue #873（SQL-21）で追加した破壊的変更（BREAKING CHANGE）**: `Returning`
-/// variant を追加した（既存の網羅的 `match` はワイルドカードアームの追加が
-/// 必要）。
-///
-/// **Issue #865（SQL-17・TASK-191）で追加した破壊的変更（BREAKING CHANGE）**:
-/// `Update` variant を追加した（既存の網羅的 `match` はワイルドカードアームの
-/// 追加が必要）。
-///
-/// **Issue #900（TASK-202・SQL-23）で追加した破壊的変更（BREAKING CHANGE）**:
-/// `AlterTable` variant を追加した（既存の網羅的 `match` はワイルドカードアームの
-/// 追加が必要）。
+/// [`exec::QueryResult`] を、`SET search_mode` は解決前の設定値（[`mode::SearchMode`]）
+/// そのものを返す。variant が追加されうるため、網羅的な `match` にはワイルドカードアームが必要
+/// （**BREAKING CHANGE** の扱い）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlOutcome {
     Query(exec::QueryResult),

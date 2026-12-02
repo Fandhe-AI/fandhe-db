@@ -132,7 +132,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log/replica_apply.rs", 219), // Issue #2176 で追随（旧: 214）
     ("storage/change_log.rs", 1989), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
     ("storage/change_log.rs", 1997), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
-    ("recovery/panic_hook.rs", 404),
+    ("recovery/panic_hook.rs", 376),
     ("txn.rs", 211),
     ("txn.rs", 388),
     // `Storage::create_enum_type`（TABLE-14・TASK-198、Issue #890）: 新規
@@ -733,14 +733,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
     ("core/insert_select_exec.rs", 1041),
     ("core/insert_select_exec.rs", 1173),
-    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 171 行は `finish_ctas_txn` の commit。
+    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 182 行は `finish_ctas_txn` の commit。
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 171),
-    // 同ファイルの 649 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
+    ("core/ctas_exec.rs", 182),
+    // 同ファイルの 660 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 649),
+    ("core/ctas_exec.rs", 660),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ

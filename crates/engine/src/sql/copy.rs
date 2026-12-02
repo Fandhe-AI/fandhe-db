@@ -1,24 +1,16 @@
-//! COPY プロトコル（`COPY ... FROM STDIN`／`COPY (...) TO STDOUT`）の SQL 表層
-//! 側実装（Issue #939・WIRE-17・TASK-220）。
+//! COPY プロトコル（`COPY ... FROM STDIN`／`COPY (...) TO STDOUT`）の SQL 表層側実装
+//! （Issue #939・WIRE-17・TASK-220）。
 //!
-//! 責務境界: wire-server（`crates/wire-server/src/copy.rs`）は CopyIn／CopyOut
-//! サブプロトコルのメッセージ層（フレーミング・状態遷移）のみを担い、行の
-//! レコード分割・フィールドデコード・束縛・INDEX-4 上限判定・commit はすべて
-//! ここへ集約する（第 2 の書き込み経路を作らない設計。TASK-190（SQL-16。
-//! [`crate::core::EngineCore::execute_bound_insert_in_session`]）と同一の
-//! commit 経路を [`crate::core::EngineCore::commit_copy_in`] 経由で共有する）。
+//! wire-server（`crates/wire-server/src/copy.rs`）はメッセージ層（フレーミング・状態遷移）
+//! のみを担い、レコード分割・フィールドデコード・束縛・INDEX-4 上限判定・commit は
+//! すべてここへ集約する。書き込みは [`crate::core::EngineCore::commit_copy_in`] 経由で
+//! 複数行 `INSERT` と同じ commit 経路を共有する（第 2 の書き込み経路を作らない）。
 //!
-//! `FROM STDIN` は全 CopyData を受信し終える前（CopyDone より前）に INDEX-4 の
-//! 4 上限を逐次判定する（[`crate::batch_limits`] の逐次判定ヘルパーを使う。
-//! バッチ全体を揃えてから判定する既存の複数行 `INSERT`（[`crate::sql::exec::
-//! execute_insert_batch`]）とは異なり、ストリーミング故に超過を CopyDone を
-//! 待たずに検出できる）。`TO STDOUT` は広域取得（SQL-15・Issue #454）と同じ
-//! 実行本体（[`crate::core::EngineCore::run_scan_plan`]）をそのまま使う
-//! （第 2 の SELECT 実行器を持たない）。
-//!
-//! protocol v3 の COPY サブプロトコルは CopyDone（'c'）で終端を表現するため、
-//! protocol v2 由来の `\.` 終端行は本実装では受理・要求しない（PostgreSQL
-//! 本家との既知の相違点。詳細は `docs/design/wire-copy-protocol.md` 参照）。
+//! - `FROM STDIN`: CopyDone より前に INDEX-4 の 4 上限を逐次判定する
+//!   （[`crate::batch_limits`] の逐次判定ヘルパー）。
+//! - `TO STDOUT`: 広域取得（SQL-15）と同じ [`crate::core::EngineCore::run_scan_plan`] を使う。
+//! - protocol v3 は CopyDone（'c'）で終端するため、v2 由来の `\.` 終端行は受理も要求もしない
+//!   （PostgreSQL との既知の相違。`docs/design/wire-copy-protocol.md` 参照）。
 
 use crate::batch_limits::{self, BatchLimits, BatchLimitsError};
 use crate::catalog::{ColumnType, TableSchema};
@@ -63,15 +55,10 @@ fn map_batch_err(e: BatchLimitsError) -> SqlSurfaceError {
 
 /// CSV 形式（RFC4180 風）の 1 バイトずつの状態機械。フィールド先頭でのみ
 /// 引用符開始を許可し、閉じ引用符の直後はエスケープ（もう 1 個の `"`）・
-/// フィールド区切り（`,`）・レコード終端（`\r`／`\n`）以外を受理しない
-/// （Issue #939 レビュー指摘: 旧実装は分割用 `RecordSplitter` が `"` の出現
-/// 回数の偶奇だけで引用状態を判定し、デコード用 `decode_csv_record` も
-/// フィールド先頭以外での引用符開始・閉じ引用符直後の非区切り文字を検査
-/// していなかったため、`ab"cd",x`（フィールド途中の生引用符）や
-/// `"ab"junk,x`（閉じ引用符直後に区切り以外の文字）を正常データとして
-/// 受理してしまっていた。レコード分割とフィールドデコードを同じ状態機械で
-/// 1 回の走査として行うことで、この種の不正な引用符配置を wire 由来の
-/// untrusted 入力として `22000` で一貫して拒否する）。
+/// フィールド区切り（`,`）・レコード終端（`\r`／`\n`）以外を受理しない。
+/// レコード分割とフィールドデコードを同じ状態機械の 1 回の走査で行い、
+/// `ab"cd",x`・`"ab"junk,x` のような不正な引用符配置を wire 由来の untrusted
+/// 入力として `22000` で一貫して拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CsvFieldState {
     /// フィールドの先頭（レコード先頭・直前がカンマ・直前のフィールドの
@@ -85,11 +72,9 @@ enum CsvFieldState {
     /// 引用符なしフィールド（`Start`／`Unquoted` いずれか）で裸の `\r` を
     /// 受けた直後。CRLF レコード終端の一部としてのみ許容し、次バイトが
     /// `\n` でなければ「引用符なしフィールド中の裸の CR」として `22000` で
-    /// 拒否する（PostgreSQL の `COPY` が生じる `unquoted carriage return
-    /// found in data` エラーに相当。codex-review 指摘 PRRT_kwDOUAKASM6l0EjU:
-    /// 直前の実装は末尾が単独 CR で終わるレコードの CR を無条件に除去して
-    /// いたが、CR の後に LF が続かない場合は「行終端の一部」と確定できず、
-    /// 除去は入力の無言改変になる。除去も保持もせず fail-closed に拒否する）。
+    /// 拒否する（PostgreSQL の `COPY` が返す `unquoted carriage return
+    /// found in data` エラーに相当）。LF が続かない CR は行終端と確定できず、
+    /// 除去は入力の無言改変になるため、除去も保持もせず fail-closed に拒否する。
     UnquotedCr,
     /// 引用符付きフィールドの閉じ引用符直後。次にもう 1 個 `"` が来れば
     /// エスケープされた引用符としてフィールドへ戻り、`,`／`\n` なら
@@ -97,12 +82,8 @@ enum CsvFieldState {
     /// 次バイトを待つ、それ以外はすべて不正配置。
     AfterQuote,
     /// 閉じ引用符直後の `\r` を受けた直後（`AfterQuote` から遷移）。CRLF
-    /// レコード終端の一部としてのみ許容し、次バイトが `\n` でなければ不正配置
-    /// として拒否する（codex-review 指摘・discussion PRRT_kwDOUAKASM6ltrHX,
-    /// PRRT_kwDOUAKASM6ltyY9: 旧実装は `AfterQuote` で `\r` を無条件に捨てて
-    /// `AfterQuote` のまま処理を続けていたため、`"a"\r,b\n`（CR の後に区切り
-    /// が続く）や `"a"\r`（改行なしで終端する単独 CR）といった、CR の後に
-    /// `\n` が続かない不正な CSV も正常データとして受理してしまっていた）。
+    /// レコード終端の一部としてのみ許容し、次バイトが `\n` でなければ
+    /// （`"a"\r,b\n`・単独 CR 終端など）不正配置として拒否する。
     AfterQuoteCr,
     /// 引用符付きフィールド内で `ESCAPE`（`QUOTE` と異なる場合のみ）を受けた直後
     /// （Issue #1764）。次バイトが `QUOTE`／`ESCAPE` ならそのバイトをデータとして積み、
@@ -273,8 +254,7 @@ impl CsvRecordScanner {
                     self.push_field()?;
                     Ok(true)
                 }
-                // CR の直後に LF が続かない不正配置（`"a"\r,x` 相当）。単独の
-                // `\r` を無条件に読み飛ばす旧実装の fail-open を修正する。
+                // CR の直後に LF が続かない不正配置（`"a"\r,x` 相当）。
                 _ => Err(SqlSurfaceError::invalid_input(
                     "lone carriage return after closing double quote in COPY CSV field \
                      (CRLF record terminator requires a following line feed)",
@@ -287,12 +267,9 @@ impl CsvRecordScanner {
                     self.push_field()?;
                     Ok(true)
                 }
-                // CR の直後に LF が続かない不正配置（PostgreSQL の `COPY` が
-                // 出す `unquoted carriage return found in data` に相当。
-                // codex-review 指摘 PRRT_kwDOUAKASM6l0EjU: 「LF の無い CR は
-                // レコード終端と確定できない」ため、無条件の除去（旧実装の
-                // Cursor Bugbot 対応）は入力の無言改変になる。除去も保持も
-                // せず、ここで fail-closed に拒否する）。
+                // CR の直後に LF が続かない不正配置（PostgreSQL の `COPY` が返す
+                // `unquoted carriage return found in data` に相当）。LF の無い CR は
+                // 終端と確定できず、除去は入力の無言改変になるため fail-closed に拒否する。
                 _ => Err(SqlSurfaceError::invalid_input(
                     "unquoted carriage return found in COPY CSV data \
                      (unescaped CR must be followed by LF)",
@@ -307,7 +284,7 @@ impl CsvRecordScanner {
 
     /// CopyDone 到達時に呼ぶ。改行なしで終わった末尾レコード（存在する
     /// 場合）のフィールド列を返す。引用符が閉じられないまま終わった場合は
-    /// `22000` で拒否する（旧 `decode_csv_record` の未終端引用符検査を踏襲）。
+    /// `22000` で拒否する。
     fn finish(mut self) -> Result<Option<Vec<Option<String>>>, SqlSurfaceError> {
         if matches!(
             self.state,
@@ -319,39 +296,27 @@ impl CsvRecordScanner {
         }
         // CopyDone に到達した時点で「閉じ引用符直後の CR」が確定しないまま
         // 残っている（後続バイトが無いままストリームが終わった）場合も、
-        // CRLF が完成しない不正配置として拒否する（codex-review 指摘:
-        // `push_byte` 側の検査だけでは、レコードが CR で終わってそのまま
-        // CopyDone を迎える経路が検査対象から漏れていた）。
+        // CRLF が完成しない不正配置として拒否する（CR で終わってそのまま
+        // CopyDone を迎える経路は `push_byte` 側の検査に載らない）。
         if self.state == CsvFieldState::AfterQuoteCr {
             return Err(SqlSurfaceError::invalid_input(
                 "COPY stream ended with a lone carriage return after closing double quote \
                  (CRLF record terminator requires a following line feed)",
             ));
         }
-        // 「新規レコードとして何も消費していない」を判定する条件は
-        // `Start` 状態（かつ既に確定済みフィールドが無い）ことであって、
-        // `field` が空であることではない。`""`（引用符で囲まれた空文字列）
-        // が改行なしで終わった場合、閉じ引用符の直後（`AfterQuote` 状態）で
-        // は `field` が空のまま・`fields` も空のままだが、これはレコードが
-        // 存在する（`Some("")` になるべき）ケースであり、旧
-        // `field.is_empty() && fields.is_empty()` 判定では誤って「レコード
-        // なし」（`None`）に落ち、行が無言で消失していた（advisor 指摘。
-        // 旧 `decode_csv_record(b"\"\"")` は `[Some("")]` を返していたため、
-        // これは本モジュール導入時の回帰だった）。
-        // CopyDone に到達した時点で「引用符なしフィールド中の裸の CR」が
-        // 確定しないまま残っている場合（`value\r` のまま `\n` が来ずに
-        // ストリームが終わった）、`AfterQuoteCr` と同じ理由で CRLF が完成
-        // しない不正配置として拒否する（codex-review 指摘
-        // PRRT_kwDOUAKASM6l0EjU: LF の無い CR は行終端と確定できないため、
-        // 除去も保持もせず fail-closed に拒否する。除去する旧実装は Cursor
-        // Bugbot PRRT_kwDOUAKASM6lzwN7 が指摘した値不一致——`value\r\n` と
-        // `value\r` の格納値が異なる——の原因でもあった）。
+        // 「引用符なしフィールド中の裸の CR」が確定しないまま CopyDone に達した場合
+        // （`value\r` で終わる）も、`AfterQuoteCr` と同じ理由で fail-closed に拒否する
+        // （除去・保持すると `value\r\n` と格納値が食い違う）。
         if self.state == CsvFieldState::UnquotedCr {
             return Err(SqlSurfaceError::invalid_input(
                 "COPY stream ended with an unquoted carriage return in CSV data \
                  (unescaped CR must be followed by LF)",
             ));
         }
+        // 「レコードなし」の判定は `Start` 状態かつ確定済みフィールド無しであって、
+        // `field` が空であることではない。`""`（引用符で囲んだ空文字列）が改行なしで
+        // 終わると `AfterQuote` で `field`・`fields` とも空だが、これは `Some("")` に
+        // なるべきレコードである。
         if self.state == CsvFieldState::Start && self.fields.is_empty() {
             return Ok(None);
         }
@@ -361,23 +326,15 @@ impl CsvRecordScanner {
 }
 
 /// レコード（1 行分）をチャンク境界をまたいで切り出し、フィールドへ
-/// デコードするまでを 1 つの状態機械で行う（[`CsvRecordScanner`] の
-/// モジュールドキュメント参照）。text 形式は埋め込み改行を `\n`（2 文字の
-/// エスケープ）としてしか表現できず引用符機構を持たないため、生の LF を
-/// 単純に行区切りとして扱う（バックスラッシュエスケープの解決自体は
-/// [`decode_text_field`] の責務）。`pending`／`CsvRecordScanner` 双方の
-/// 総容量は呼び出し元（[`CopyInSession::feed`]）が CopyData の生バイト量
-/// そのものを③（`max_batch_total_bytes`）で先に上限判定しているため、
-/// 本型自体は追加の容量上限を持たない（すでに有界な入力を受け取る契約）。
+/// デコードするまでを 1 つの状態機械で行う（[`CsvRecordScanner`] 参照）。
+/// text 形式は引用符機構を持たないため生の LF を行区切りとして扱う
+/// （バックスラッシュエスケープの解決は [`decode_text_field`] の責務）。
 ///
-/// `pending_cr`: 直前バイトが裸の `\r`（`pending` へは積んでいない）で、
-/// 次バイトが `\n` かどうかで CRLF レコード終端の一部か・fail-closed に
-/// 拒否すべき不正配置かが未確定の状態を、チャンク境界をまたいで保持する
-/// （PostgreSQL の `COPY` が text 形式のデータ中の裸 CR を `literal
-/// carriage return found in data` として拒否する契約に合わせる。
-/// codex-review 指摘 PRRT_kwDOUAKASM6l0EjU: 末尾が単独 `\r` で終わる
-/// レコードの CR を無条件に除去する旧実装は、LF が続かない裸 CR を
-/// 「行終端の一部」と決め打つ入力の無言改変だった）。
+/// - 容量: 呼び出し元（[`CopyInSession::feed`]）が CopyData の生バイト量を
+///   `max_batch_total_bytes` で先に上限判定するため、本型は追加の上限を持たない。
+/// - `pending_cr`: 直前バイトが裸の `\r`（`pending` へは積んでいない）で、次バイトが
+///   `\n` か否か未確定の状態をチャンク境界をまたいで保持する。LF が続かない裸 CR は
+///   PostgreSQL と同じく `literal carriage return found in data` として拒否する。
 #[derive(Debug)]
 enum RecordSplitter {
     Text {
@@ -490,8 +447,7 @@ impl RecordSplitter {
             } => {
                 // CopyDone に到達した時点で「LF の続かない裸の CR」が
                 // 確定しないまま残っている場合、CRLF が完成しない不正配置
-                // として拒否する（`feed` 内の対応する分岐と同じ理由。
-                // codex-review 指摘 PRRT_kwDOUAKASM6l0EjU）。
+                // として拒否する（`feed` 内の対応する分岐と同じ理由）。
                 if pending_cr {
                     return Err(SqlSurfaceError::invalid_input(
                         "COPY stream ended with a literal carriage return in text data \
@@ -1065,14 +1021,9 @@ impl RecordSink {
 
 impl CopyInSession {
     /// `columns`（`id` 疑似列を含む列リスト）が `schema` に対して構文的に
-    /// 自明な誤りを持たないかを、`CopyInResponse`（`G`）送出前に検証する
-    /// （codex-review 指摘・Issue #939 レビュー対応）。列名の typo や
-    /// 非 nullable 列の欠落は、修正前は各行のデコード時（1 行目の CopyData
-    /// 受信後）に初めて [`bind_copy_record`] が検出していたため、クライアントは
-    /// 既に copy mode（`CopyInResponse` 受領後）に入ってからデータ送信を
-    /// 開始してしまい、PostgreSQL 本家の「copy mode へ入る前に列リストを
-    /// テーブル定義と照合して拒否する」契約と乖離していた。本関数はその
-    /// 列リストの網羅性（列名の実在性・非 nullable 列の被覆）だけを検証し、
+    /// 自明な誤りを持たないかを、`CopyInResponse`（`G`）送出前に検証する。
+    /// PostgreSQL と同じく、copy mode へ入る前に列リストをテーブル定義と照合して
+    /// 拒否するための検査で、列リストの網羅性（列名の実在性・非 nullable 列の被覆）だけを検証し、
     /// 個々の値の型・NULL 可否は引き続き [`bind_copy_record`] が行単位で担う
     /// （第 2 の検証経路を増やさず、責務を「文レベル」と「行レベル」で分ける）。
     fn validate_columns_against_schema(
@@ -1121,8 +1072,7 @@ impl CopyInSession {
             {
                 // `bind_copy_record`（`fill_omitted_columns` 経由）・INSERT・行内
                 // `\N` 処理と同じ NOT NULL 違反として `23502` へ統一する
-                // （PR #1051 codex-review 指摘。列リストでの事前検出とデコード時
-                // 検出とでエラー契約が経路依存で揺れないようにする）。
+                // （列リストでの事前検出とデコード時検出でエラー契約を揃える）。
                 return Err(SqlSurfaceError::not_null_violation(column.name.clone()));
             }
         }
@@ -1604,9 +1554,7 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // Issue #939 codex-review 指摘（discussion_r4096720883）: フィールド先頭
-    // 以外で生の `"` が現れる不正配置（`ab"cd",x`）を正常データとして受理して
-    // いた回帰の防止。
+    // フィールド先頭以外で生の `"` が現れる不正配置（`ab"cd",x`）を拒否する。
     #[test]
     fn csv_record_scanner_rejects_quote_mid_unquoted_field() {
         let mut scanner = CsvRecordScanner::new();
@@ -1621,9 +1569,8 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // 同上（discussion_r4096720883）: 閉じ引用符の直後に区切り・レコード
-    // 終端・エスケープ以外の文字が続く不正配置（`"ab"junk,x`）を正常データ
-    // として受理していた回帰の防止。
+    // 閉じ引用符の直後に区切り・レコード終端・エスケープ以外の文字が続く
+    // 不正配置（`"ab"junk,x`）を拒否する。
     #[test]
     fn csv_record_scanner_rejects_data_immediately_after_closing_quote() {
         let mut scanner = CsvRecordScanner::new();
@@ -1638,9 +1585,8 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // codex-review 指摘（PRRT_kwDOUAKASM6ltrHX・PRRT_kwDOUAKASM6ltyY9）:
     // 閉じ引用符直後の CR は CRLF の一部としてのみ許容し、直後に区切り文字が
-    // 続く（LF が続かない）場合は不正配置として `22000` で拒否する回帰防止。
+    // 続く（LF が続かない）場合は不正配置として `22000` で拒否する。
     #[test]
     fn csv_record_scanner_rejects_cr_followed_by_comma_after_closing_quote() {
         let mut scanner = CsvRecordScanner::new();
@@ -1655,8 +1601,8 @@ mod tests {
         assert_eq!(err.wire_code(), "22000");
     }
 
-    // 同上: 改行なしで単独 CR のまま CopyDone（`finish`）へ到達した場合も、
-    // CRLF が完成しない不正配置として拒否する回帰防止。
+    // 改行なしで単独 CR のまま CopyDone（`finish`）へ到達した場合も、
+    // CRLF が完成しない不正配置として拒否する。
     #[test]
     fn csv_record_scanner_rejects_lone_trailing_cr_at_finish() {
         let mut scanner = CsvRecordScanner::new();

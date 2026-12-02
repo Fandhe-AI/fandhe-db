@@ -2,20 +2,17 @@
 //!
 //! 役割と責務境界:
 //! - `sql::allowlist::validate_create_index_tokens` が列リストの式要素を解析する際に呼ぶ、
-//!   カタログ非参照・権限非依存の検査を持つ。表・列の存在や列の型には一切依存しない
+//!   カタログ非参照・権限非依存の検査を持つ。表・列の存在や列の型には依存しない
 //!   （存在オラクルにならず、権限の無い主体にも同じ結果を返す）。
-//! - `precheck_index_tokens`: 式の構文解析より前に行うトークン先読み検査。汎用の式パーサは
+//! - `precheck_index_tokens`: 式の構文解析より前のトークン先読み検査。汎用の式パーサは
 //!   `count(*)`・`OVER (...)`・`(SELECT ...)` を `42601` で落とすため、PostgreSQL と同じ
 //!   SQLSTATE（`42803`・`42P20`・`0A000`）にはここで分類する。
 //! - `check_index_expression_determinism`: 解析済みの式木に対する決定性（IMMUTABLE 相当）検査。
 //!   構文だけで確実に非決定的と言えるものを `42P17` にする。引数の型に依存して決まるもの
-//!   （時刻型を含む `CAST`・`date_part` 等）は本段では通し、型を知る束縛段
-//!   （[`bind_index_expression`]。Issue #1648 が `Storage::create_index` の書き込みトランザクション内で
-//!   呼ぶ）で再判定する。
+//!   （時刻型を含む `CAST`・`date_part` 等）は通し、型を知る束縛段（[`bind_index_expression`]。
+//!   Issue #1648）で再判定する。
 //! - 組み込み以外の関数（セッション UDF・未知名）は `0A000`。`UdfRegistry` はセッション単位で
-//!   永続化されないため、永続する索引がセッション外で消える関数に依存すると維持できず
-//!   fail-open になる。
-//!
+//!   永続化されないため、永続する索引がセッション外で消える関数に依存すると維持できず fail-open になる。
 //! - `check_index_predicate_determinism`: 部分索引の述語（INDEX-11、Issue #1653）の決定性検査。
 //!   先読み・式の検査は [`IndexExprSite::Predicate`] で文言だけ切り替えて共有する。
 //!
@@ -364,7 +361,7 @@ pub(crate) struct IndexUserFunctionRef {
 pub(crate) type PendingUserFunction = Option<IndexUserFunctionRef>;
 
 /// [`check_index_expression_determinism`] の保留版。組み込み以外の関数に最初に達した時点で走査を止め、
-/// その手がかりを `Ok(Some(..))` で返す（従来は同じ位置で `0A000`）。それ以前の確定した拒否は従来どおり
+/// その手がかりを `Ok(Some(..))` で返す（保留しない版は同じ位置で `0A000`）。それ以前の確定した拒否は
 /// `Err` になる（判定順は不変）。
 pub(crate) fn check_index_expression_determinism_deferring_udf(
     expr: &Expr,

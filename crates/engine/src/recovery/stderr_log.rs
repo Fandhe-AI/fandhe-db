@@ -1,24 +1,15 @@
-//! RECOVER-8（`fail_fast`）の例外として、診断用 stderr 出力の書き込み失敗を
-//! 無視するヘルパ（Issue #1081、ポインタ: `docs/spec/04-behavior/recovery.md`
-//! RECOVER-8）。
+//! 診断用 stderr 出力の書き込み失敗を無視するヘルパ（RECOVER-8 の例外。Issue #1081。
+//! ポインタ: `docs/design/stderr-log-write-failure.md`）。
 //!
-//! 背景（呼び出し元契約）: `eprintln!` は書き込み失敗（読み手が閉じた後の
-//! `EPIPE` 等）で panic する。その panic は [`crate::recovery::panic_hook`]・
-//! [`crate::recovery::fail_fast`] のフックを経て `std::process::abort()` まで
-//! 進んでしまい、ログの受け手（パイプ・ログ収集プロセス）が閉じただけで
-//! データ整合性と無関係にプロセス全体が落ちる（詳細は
-//! `docs/design/stderr-log-write-failure.md` の ADR を参照）。
+//! `eprintln!` は書き込み失敗（読み手が閉じた後の `EPIPE` 等）で panic し、その panic は
+//! [`crate::recovery::panic_hook`]・[`crate::recovery::fail_fast`] を経て abort する。
+//! ログの受け手が閉じただけでデータ整合性と無関係にプロセスが落ちるため、
+//! [`write_line`]・[`crate::log_stderr`] は「診断ログの書き込み失敗」だけを無視する。
 //!
-//! 本モジュールが提供する [`write_line`]・[`crate::log_stderr`] は、この
-//! 「診断ログの書き込み失敗」だけを無視する。範囲はこれに限り、
-//! `fail_fast` 本体（panic は経路・スレッドを問わず abort する契約）・
-//! `commit_boundary` の abort 条件（RECOVER-5）はいずれも変えない。panic は
-//! 一切捕捉しない。
-//!
-//! 出力してはならないもの: テナント ID・行データ等の機密情報を stderr へ
-//! 出さないことは、これまでどおり呼び出し側（wire-server の各ログ出力・
-//! engine の実行時ログ）の責任である。本モジュールは書き込みの成否のみを
-//! 扱い、出力内容の妥当性には関与しない。
+//! - 範囲: `fail_fast` 本体（panic は経路・スレッドを問わず abort）と `commit_boundary` の
+//!   abort 条件（RECOVER-5）は変えない。panic は一切捕捉しない。
+//! - 呼び出し側の責任: テナント ID・行データ等の機密情報を stderr へ出さないこと。
+//!   本モジュールは書き込みの成否だけを扱い、出力内容には関与しない。
 
 use std::io::Write as _;
 

@@ -442,7 +442,7 @@ fn reusing_operation_id_within_the_same_transaction_is_rejected() {
 }
 
 #[test]
-// tracked: #3533
+// tracked: #3703
 fn unsupported_statement_inside_transaction_is_rejected_with_feature_not_supported() {
     let (engine, path) = new_core();
     let _cleanup = CleanupGuard(path);
@@ -453,17 +453,16 @@ fn unsupported_statement_inside_transaction_is_rejected_with_feature_not_support
     engine
         .execute_sql_in_txn(&caller, &mut session, &mut txn, "BEGIN")
         .expect("begin");
-    // 未対応の DDL（`CREATE TABLE ... AS`。表・索引の DDL は SQL-80・Issue #3313、VIEW・SEQUENCE・
-    // SCHEMA・型の DDL は Issue #3315、`CREATE MATERIALIZED VIEW` は Issue #3555 で対応済み（`REFRESH`・`DROP` は Tx 内で `0A000` のまま）で、
-    // `sql80_txn_table_ddl.rs`・`sql80_txn_object_ddl.rs`・`sql80_txn_matview_ddl.rs` が担う。
-    // `CREATE TABLE ... AS` は受け皿 #3533）は明示トランザクション内では `0A000`。
+    // 未対応の DDL（`DROP MATERIALIZED VIEW`。受け皿 #3703）は明示トランザクション内では `0A000`。
+    // 表・索引の DDL は SQL-80・Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315、
+    // `CREATE MATERIALIZED VIEW` は Issue #3555、`CREATE TABLE ... AS`（DDL を積む前）は Issue #3856 で対応済み。
     // `DELETE`・`UPDATE`・UPSERT・複数行 `INSERT` は Issue #1179 で対応済み（`sql31_txn_dml.rs` 参照）。
     let err = engine
         .execute_sql_in_txn(
             &caller,
             &mut session,
             &mut txn,
-            "CREATE TABLE ctas_pinned AS SELECT id FROM t",
+            "DROP MATERIALIZED VIEW IF EXISTS pinned_mv",
         )
         .expect_err("DDL inside a transaction is not supported");
     assert_eq!(err.wire_code(), "0A000");

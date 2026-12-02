@@ -1,30 +1,22 @@
-//! `array_agg([DISTINCT] <式> [ORDER BY ...])` のアキュムレータ状態（SQL-57・Issue #1801）。
+//! `array_agg([DISTINCT] <式> [ORDER BY ...])` のアキュムレータ状態（SQL-57）。
 //!
-//! 責務境界: [`crate::sql::aggregate::Accumulator::ArrayAgg`] が保持する状態と、行ごとの
-//! 観測（[`ArrayAggState::observe`]）・確定（[`ArrayAggState::finish`]）だけを担う。
-//! 構文・束縛（要素型の解決・`ORDER BY` キーの解決・`DISTINCT` の `42P10`）は
-//! [`crate::sql::parser::resolve_array_agg_input`] の責務で、本モジュールは束縛済みの
-//! [`ArrayAggInput`] を評価するのみ。呼び出し元は `sql::aggregate`（単一行集計・索引経路）と
-//! `sql::group_by`（`GROUP BY` の各グループ）で、どちらも可視行（RLS 適用済み）だけを渡す。
-//! 兄弟の [`crate::sql::string_agg`] と同じ構成（溜めてから安定ソート）で、結果は
-//! [`crate::row_codec::ArrayValue`]（1 次元）になる。
+//! 役割: [`crate::sql::aggregate::Accumulator::ArrayAgg`] が保持する状態と、行ごとの観測
+//! （[`ArrayAggState::observe`]）・確定（[`ArrayAggState::finish`]）だけを担う。構文・束縛
+//! （要素型・`ORDER BY` キーの解決・`DISTINCT` の `42P10`）は [`crate::sql::parser::resolve_array_agg_input`]
+//! の責務で、ここでは束縛済みの [`ArrayAggInput`] を評価する。呼び出し元は `sql::aggregate` と
+//! `sql::group_by` で、どちらも可視行（RLS 適用済み）だけを渡す。構成は [`crate::sql::string_agg`] と同じ
+//! （溜めてから安定ソート）で、結果は [`crate::row_codec::ArrayValue`]（1 次元）。
 //!
 //! 意味論（PostgreSQL 17 と同じ）:
-//! - NULL の入力は NULL 要素として配列に含める。入力行が無ければ結果は NULL（空配列ではない）
-//! - 内側の `ORDER BY` が無ければ入力順（行の処理順）。同値キーは入力順を保つ（安定ソート）
-//! - `DISTINCT` は要素値の同値で重複を除く（NULL は 1 個だけ残る）。`ORDER BY` が無ければ
-//!   束縛段が合成した引数の昇順キーで並ぶ
+//! - NULL の入力は NULL 要素として含める。入力行が無ければ結果は NULL（空配列ではない）
+//! - 内側の `ORDER BY` が無ければ入力順。同値キーは入力順を保つ（安定ソート）
+//! - `DISTINCT` は要素値の同値で重複を除く（NULL は 1 個だけ残る）。`ORDER BY` が無ければ引数の昇順
 //!
-//! 資源上限（SQL-57。確保の前に検査し、超過は `54000`。部分的な結果は返さない）:
-//! - 要素数 [`MAX_ARRAY_AGG_ELEMENTS`]（`DISTINCT` では重複を除いた後の件数）
-//! - 可変長要素の本文の累計 [`MAX_ARRAY_AGG_PAYLOAD_BYTES`]
-//! - 溜めた状態の大きさ [`MAX_ARRAY_AGG_STATE_BYTES`]（1 件あたりの固定見積りを含む）
-//!
-//! `json_agg`・`jsonb_agg`（Issue #3264）も同じ状態を使い、確定時だけ [`crate::sql::json_agg`] が
-//! JSON テキストへ書く。要素数の上限は JSON 列の要素数上限（`MAX_JSON_CONTAINER_ITEMS`）になる
-//! （配列の 1,024 件では実用上狭いため）。それ以外の上限・`54000` の契約は共通。
-//!
-//! 上限判定はテナントの可視行だけで決まり、他テナントの行の有無に依存しない。
+//! 資源上限（確保の前に検査し、超過は `54000`。部分的な結果は返さない）: 要素数 [`MAX_ARRAY_AGG_ELEMENTS`]
+//! （`DISTINCT` では重複除去後）・可変長要素の本文の累計 [`MAX_ARRAY_AGG_PAYLOAD_BYTES`]・溜めた状態の大きさ
+//! [`MAX_ARRAY_AGG_STATE_BYTES`]。上限判定はテナントの可視行だけで決まり、他テナントの行に依存しない。
+//! `json_agg`・`jsonb_agg` も同じ状態を使い、確定時だけ [`crate::sql::json_agg`] が JSON へ書く
+//! （要素数の上限は `MAX_JSON_CONTAINER_ITEMS`。`54000` の契約は共通）。
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
