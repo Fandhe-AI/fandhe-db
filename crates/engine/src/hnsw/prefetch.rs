@@ -1,35 +1,23 @@
-//! `hnsw.rs::HnswIndex::search_layer` の隣接ノード探索ループへ挿入する
-//! ソフトウェアパイプライン先読み（Issue #490）。hnswlib の
-//! `searchBaseLayerST`（隣接 `j` を処理中に `j+1` の visited フラグ・
-//! ベクトルを先読みしてキャッシュミスを隠蔽する構成）に倣うが、本モジュール
-//! が発行するのは真の prefetch 命令ではなく「早期の demand load」である
-//! （下記「stable での制約」節参照）。呼び出し元は `search_layer` のみ
-//! （`pub(super)` 限定）。
+//! `hnsw.rs::HnswIndex::search_layer` の隣接ノード探索ループへ挿入するソフトウェア
+//! パイプライン先読み。hnswlib の `searchBaseLayerST` に倣い、隣接 `j` の処理中に `j+1` の
+//! visited フラグ・ベクトルを先読みしてキャッシュミスを隠蔽する。ただし発行するのは真の
+//! prefetch 命令ではなく「早期の demand load」。呼び出し元は `search_layer` のみ（`pub(super)`）。
 //!
 //! # P0 契約: 受理判定後にのみ触れる
 //!
-//! Issue #431 是正により `search_layer` は非受理（マスク外）ノードのベクトルへ
-//! 一切触れない（`self.score` を呼ばず候補ヒープへも積まない）契約を持つ
-//! （`docs/design/hnsw-rls-cardinality-switch.md` 参照）。ただし visited
-//! スロットへの「訪問済みマーク」（`VisitedSet::mark_visited`）はこの契約の
-//! 対象外で、`search_layer_with` は受理判定より前に非受理ノードへも通常どおり
-//! マークを付ける（既存の探索契約。本 Issue で変更しない）。本モジュールが
-//! 追加する先読み（`touch_node_vector`・`touch_word` による読み出し専用の
-//! 早期 load）はベクトル・visited スロットのいずれについても非受理ノードへは
-//! 一切発行しない——`search_layer` 側で `is_accepted` 判定を通過した後にのみ
-//! 呼ばれる前提であり、モジュール自身は受理判定を行わない（呼び出し位置が
-//! この契約を守る責務を持つ）。
+//! `search_layer` は非受理（マスク外）ノードのベクトルへ一切触れない
+//! （`docs/design/hnsw-rls-cardinality-switch.md` 参照）。visited スロットへの訪問済みマーク
+//! （`VisitedSet::mark_visited`）はこの契約の対象外で、受理判定より前に非受理ノードへも付く。
+//! 本モジュールの先読み（`touch_node_vector`・`touch_word`）はベクトル・visited スロットの
+//! いずれも非受理ノードへは発行しない。受理判定は行わないため、`is_accepted` を通過した後に
+//! のみ呼ぶ責務は呼び出し位置にある。
 //!
-//! # stable での制約（Issue #490 計画時点で機械検証済み）
+//! # stable での制約
 //!
-//! `core::arch::{x86_64,aarch64}` の真の prefetch 命令
-//! （`_mm_prefetch`／`_prefetch`）はいずれも `#[target_feature]` 付き関数の
-//! 内側でのみ safe に呼べる（通常の fn から直接呼ぶと E0133）。本モジュールの
-//! ように「新規 `unsafe` を追加しない」制約下では、`core::hint::black_box` に
-//! よる早期 load で代替する（best-effort。ハードウェアの実プリフェッチャに
-//! よる隠蔽は保証しない）。`core::hint::prefetch_read`（`hint_prefetch`
-//! feature）が安定化するか、オーナー承認済みで `unsafe` を 1 箇所追加する
-//! 判断がなされた場合、差し替え箇所は本モジュールの 2 関数に閉じている。
+//! 真の prefetch 命令（`_mm_prefetch`／`_prefetch`）は `#[target_feature]` 付き関数の内側
+//! でのみ safe に呼べる（E0133）。新規 `unsafe` を追加しない制約下では `core::hint::black_box`
+//! による早期 load で代替する（best-effort。実プリフェッチャによる隠蔽は保証しない）。
+//! 差し替え箇所は本モジュールの 2 関数に閉じている。
 use std::hint::black_box;
 
 use super::{node_vector, node_vector_i8, node_vector_u16, NodeSource, VisitedSet};

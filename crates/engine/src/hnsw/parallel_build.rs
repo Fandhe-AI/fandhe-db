@@ -1,44 +1,32 @@
-//! HNSW 構築の並列化（Issue #406・親 #402・前提 #404/#405。TASK-132・対象
-//! ビヘイビア CORE-9・CORE-10）。`super`（`hnsw.rs`）の子モジュールであり、
-//! 呼び出し元は [`super::HnswIndex::build_with_threads`]／
-//! [`super::HnswIndex::build_parallel`] のみ（本モジュールの関数・型は
-//! すべて非公開）。
+//! HNSW 構築の並列化（ビヘイビア CORE-9・CORE-10）。`super`（`hnsw.rs`）の子モジュールで、
+//! 呼び出し元は [`super::HnswIndex::build_with_threads`]／[`super::HnswIndex::build_parallel`]
+//! のみ（本モジュールの関数・型はすべて非公開）。
 //!
-//! pgvector `hnswbuild.c` のロック粒度設計（隣接リストは要素＝ノード単位
-//! ロック、エントリポイント更新のみ排他）・qdrant の逐次プレフィックス方式
-//! （孤立成分の発生防止）を参考にした（手法名・ライセンスのみの参照——
-//! pgvector: PostgreSQL License／qdrant: Apache-2.0。コード転記はしない）。
+//! ロック粒度は pgvector `hnswbuild.c`（隣接リストはノード単位ロック、エントリポイント更新のみ
+//! 排他）、孤立成分の防止は qdrant の逐次プレフィックス方式を参考にした（手法のみの参照。
+//! コード転記はしない）。
 //!
 //! # ロック不変条件
 //!
-//! 同時に 2 つ以上のノードロック（[`BuildGraph::links`]）を保持しない。
-//! [`BuildGraph::connect`] は `from` のみ、[`BuildGraph::shrink_links`] は
-//! 対象ノードのみをロックし、呼び出しごとに取得・解放してから次のロックを
-//! 取る（[`insert_node_locked`] 内で `connect(node_id, neighbor)` →
-//! `connect(neighbor, node_id)` → `shrink_links(neighbor)` と逐次に呼ぶ）。
-//! エントリポイントロック（[`BuildGraph::entry`]）とノードロックも入れ子に
-//! しない。これによりデッドロックの可能性を構造的に排除する。
+//! 同時に 2 つ以上のノードロック（[`BuildGraph::links`]）を保持しない。[`BuildGraph::connect`]
+//! は `from` のみ、[`BuildGraph::shrink_links`] は対象ノードのみをロックし、呼び出しごとに
+//! 取得・解放する（[`insert_node_locked`] が逐次に呼ぶ）。エントリポイントロック
+//! （[`BuildGraph::entry`]）とノードロックも入れ子にしない。デッドロックを構造的に排除する。
 //!
 //! # 決定性の範囲
 //!
-//! レベル割当（[`BuildGraph::levels`]）は並列フェーズ開始前に `seed` から
-//! 逐次確定し、以後は読み取り専用（ロック不要）。挿入順序はワークスティール
-//! （`AtomicUsize::fetch_add`）による非決定的な順序になるため、構築される
-//! グラフの**形状**は `threads >= 2` かつ `n > SEQUENTIAL_PREFIX_NODES` の
-//! 場合、同一 `seed` でも run-to-run で変わり得る。[`super::HnswIndex::
-//! search`] の決定性契約「同一索引・同一クエリで再現」自体は、構築された
-//! グラフがどの形状であっても不変（探索は構築後の固定グラフに対してのみ
-//! 動く）。`docs/design/hnsw-parallel-build.md` 参照。
+//! レベル割当（[`BuildGraph::levels`]）は並列フェーズ前に `seed` から逐次確定し、以後は読み取り
+//! 専用。挿入順序はワークスティール（`AtomicUsize::fetch_add`）で非決定的なため、グラフの
+//! **形状**は `threads >= 2` かつ `n > SEQUENTIAL_PREFIX_NODES` なら同一 `seed` でも変わり得る。
+//! [`super::HnswIndex::search`] の決定性契約（同一索引・同一クエリで再現）は、構築後の固定
+//! グラフに対するものなので不変。`docs/design/hnsw-parallel-build.md` 参照。
 //!
 //! # 失敗契約
 //!
-//! ワーカーの `Err`（`NonFiniteScore` 等）は最初の 1 件を保存し、`AtomicBool`
-//! の停止フラグで全ワーカーを早期終了させる。全ハンドルを必ず `join` した
-//! うえで判定する（`parallel_search.rs::join_all_or_panicked` と同じ理由。
-//! 未 join のハンドルが残ったまま `thread::scope` を抜けると panic が
-//! そのまま伝播し fail-closed のエラー変換に到達しない）。ワーカー panic・
-//! ロック poison はいずれも [`super::HnswError::WorkerPanicked`] へ変換し、
-//! 部分的に結線された索引を `Ok` で返さない。
+//! ワーカーの `Err` は最初の 1 件を保存し、`AtomicBool` の停止フラグで全ワーカーを早期終了
+//! させる。全ハンドルを必ず `join` してから判定する（未 join のまま `thread::scope` を抜けると
+//! panic が伝播し fail-closed のエラー変換に到達しない）。ワーカー panic・ロック poison は
+//! [`super::HnswError::WorkerPanicked`] へ変換し、部分的に結線された索引を `Ok` で返さない。
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,21 +42,18 @@ use super::{
 
 thread_local! {
     /// 現在のスレッドが [`BuildGraph::read_links`]／[`BuildGraph::write_links`]
-    /// へ行った取得試行の内訳（`(blocked, acquired)`。Issue #406 追記:
-    /// 8→12 スレッド頭打ち要因の切り分け計測）。`BuildGraph::observe` が
-    /// `false` の呼び出し（`build_parallel_graph` が使う非観測 production
-    /// 経路）は [`BuildGraph::read_links`]／[`BuildGraph::write_links`] が
-    /// この TLS に一切触れない分岐へ入るため、非観測経路には計装の影響
-    /// （`try_read`/`try_write` → block の二段化・TLS 書き込み）が及ばない
-    /// （レビュー指摘 P1-A の修正。修正前は経路を問わず常に加算していた）。
-    /// `observe == true`（[`build_parallel_graph_observed`]）の場合のみ
+    /// へ行った取得試行の内訳（`(blocked, acquired)`。スレッド頭打ち要因の切り分け計測）。
+    /// `BuildGraph::observe` が `false` の呼び出し（`build_parallel_graph` が使う非観測
+    /// production 経路）は [`BuildGraph::read_links`]／[`BuildGraph::write_links`] がこの TLS に
+    /// 一切触れない分岐へ入るため、計装の影響（`try_read`/`try_write` → block の二段化・TLS
+    /// 書き込み）が及ばない。`observe == true`（[`build_parallel_graph_observed`]）の場合のみ
     /// 加算され、ワーカー終了直前に [`read_worker_lock_stats`] で読む。
     static LINK_LOCK_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     /// 現在のスレッドが [`BuildGraph::read_links`]／[`BuildGraph::write_links`]
     /// でブロックする取得（`try_read`/`try_write` の `WouldBlock` 後の
     /// `read()`／`write()`）に落ちたときのみ累積する、ロックが実際に取れる
     /// までの待ち時間（[`HnswWorkerStats::link_lock_wait`] のドキュメンテー
-    /// ションコメント参照。codex-review P2 指摘・PR #445）。
+    /// ションコメント参照）。
     static LINK_LOCK_WAIT: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
     /// 現在のスレッドが [`BuildGraph::try_promote_entry`] で実際にエントリ
     /// ポイントを更新した回数。`observe == true` の場合のみ加算される
@@ -94,8 +79,7 @@ thread_local! {
 /// 呼び出し元からのみ呼ばれる）。`blocked`: `try_read`／`try_write` が
 /// `WouldBlock` を返しブロックする取得へ落ちたか。poison 検出時（呼び出し元が
 /// `Err(HnswError::WorkerPanicked)` を返す分岐）も「取得を試みた」事実として
-/// `blocked=false` で記録する（レビュー指摘 P2: 修正前は poison 分岐が未計上
-/// で `link_lock_acquired` が過小になり得た）。
+/// `blocked=false` で記録する（`link_lock_acquired` を過小にしないため）。
 fn record_lock_attempt(blocked: bool) {
     LINK_LOCK_STATS.with(|cell| {
         let (blocked_count, acquired_count) = cell.get();
@@ -195,9 +179,7 @@ struct BuildGraph {
     /// [`Self::try_promote_entry`] が計装（`try_read`/`try_write` → block の
     /// 二段取得・TLS への統計記録）を行う（[`build_parallel_graph_observed`]
     /// が使う）。`false`（[`build_parallel_graph`] が使う production 経路）
-    /// では計装を一切経由しない直接 `.read()`／`.write()` 呼び出しになり、
-    /// 計装導入前と挙動が完全に同一であることを構造的に保証する
-    /// （レビュー指摘 P1-A）。
+    /// では計装を経由しない直接 `.read()`／`.write()` 呼び出しになる。
     observe: bool,
 }
 
@@ -239,8 +221,7 @@ impl BuildGraph {
     /// ノード `node` の隣接リストへの読み取りロックを取得する。
     ///
     /// `self.observe == false`（[`build_parallel_graph`] の production 経路）
-    /// では計装を一切経由せず直接 `.read()` を呼ぶ——計装導入前と完全に
-    /// 同一の取得方法・poison 判定になる（レビュー指摘 P1-A）。
+    /// では計装を経由せず直接 `.read()` を呼ぶ（取得方法・poison 判定は計装なしと同一）。
     ///
     /// `self.observe == true`（[`build_parallel_graph_observed`]）の場合のみ、
     /// まず `try_read` を試み、成功すればブロックなしの取得として記録し、
@@ -849,24 +830,15 @@ pub(crate) fn build_parallel_graph(
 }
 
 /// [`super::HnswIndex::build_with_threads_observed`] から呼ばれる、
-/// [`build_parallel_graph`] と段の区切りを揃えた観測版（Issue #406 追記:
-/// 8→12 スレッド頭打ち要因の切り分け計測）。
+/// [`build_parallel_graph`] と段の区切りを揃えた観測版（スレッド頭打ち要因の切り分け計測）。
 ///
-/// アルゴリズム本体（レベル割当・逐次プレフィックス挿入・ワークスティール
-/// 並列挿入・凍結・修復）は [`build_parallel_graph`] と共有する関数
-/// （`insert_node_locked`・`assemble_graph`・`HnswIndex::repair_reachability`）
-/// をそのまま呼ぶ。各段の前後に `Instant::now()` を置いて壁時間を記録する点、
-/// ワーカー closure の戻り値を [`HnswWorkerStats`] にする点に加えて、
-/// `BuildGraph::new` へ `observe=true` を渡すことでノードロック取得を
-/// `try_read`/`try_write` → block の二段化にしロック統計を TLS へ記録する
-/// （`BuildGraph::observe` のドキュメンテーションコメント参照。レビュー
-/// 指摘 P1-A の修正により、この二段化・TLS 記録は本関数からのみ有効になり
-/// [`build_parallel_graph`] には一切波及しない）。したがって「アルゴリズム
-/// 本体を共有する」とは主張できても、ロック取得順序・待ち時間まで
-/// [`build_parallel_graph`] と厳密に同一であるとは主張しない
-/// （[`super::HnswIndex::build_with_threads_observed`] のドキュメンテーション
-/// コメントも参照）。エラー分岐（`WorkerPanicked` の判定・`first_error` の
-/// 伝播）のロジックは完全に同一。
+/// アルゴリズム本体（レベル割当・逐次プレフィックス挿入・並列挿入・凍結・修復）は
+/// [`build_parallel_graph`] と共有する関数をそのまま呼ぶ。違いは、各段の前後で壁時間を
+/// 記録すること、ワーカー closure の戻り値を [`HnswWorkerStats`] にすること、`observe=true` で
+/// ノードロック取得を `try_read`/`try_write` → block の二段化にしロック統計を TLS へ記録する
+/// こと（`BuildGraph::observe` 参照。[`build_parallel_graph`] には波及しない）。ロック取得順序・
+/// 待ち時間まで [`build_parallel_graph`] と同一とは主張しない。エラー分岐
+/// （`WorkerPanicked` の判定・`first_error` の伝播）は同一。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_parallel_graph_observed(
     metric: HnswMetric,
@@ -1042,18 +1014,14 @@ pub(crate) fn build_parallel_graph_observed(
 
 /// 並列フェーズ完了後の `BuildGraph` を [`super::HnswIndex`] の内部表現へ
 /// 組み立て直す（`repair_reachability` を呼ばない構造的な組み立てのみ。
-/// Issue #406 追記で [`build_parallel_graph_observed`] が「凍結」段と
-/// 「修復」段の壁時間を分けて計測できるよう [`freeze`] から切り出した——
-/// [`freeze`] の外部から見た挙動はこの切り出し前後で変わらない）。
-/// 各ノードの `RwLock` を `into_inner` で消費し（`Vec<Node>` への再コピー
-/// なし）。
+/// [`build_parallel_graph_observed`] が「凍結」段と「修復」段を分けて計測できるよう
+/// [`freeze`] から切り出してある）。各ノードの `RwLock` を `into_inner` で消費する
+/// （`Vec<Node>` への再コピーなし）。
 ///
-/// 戻り値は [`super::HnswIndex`] ではなく可変長ビルダー表現
-/// （[`super::GraphBuilder`]。Issue #494）——`repair_reachability`（並列
-/// フェーズが生みうる上位層の到達不能ノードを閉じる修復パス）が
-/// `connect`／`shrink_links` による可変長 in-place 更新を要するため、
-/// CSR（[`super::csr::CsrGraph`]）への平坦化は修復完了後の最終段
-/// （[`super::HnswIndex::freeze_from`]）まで行わない。
+/// 戻り値は [`super::HnswIndex`] ではなく可変長ビルダー表現（[`super::GraphBuilder`]）。
+/// `repair_reachability`（上位層の到達不能ノードを閉じる修復パス）が `connect`／
+/// `shrink_links` による可変長 in-place 更新を要するため、CSR（[`super::csr::CsrGraph`]）への
+/// 平坦化は修復完了後の [`super::HnswIndex::freeze_from`] まで行わない。
 fn assemble_graph(graph: BuildGraph, params: HnswParams) -> Result<GraphBuilder, HnswError> {
     let entry_point = graph
         .entry
@@ -1229,7 +1197,7 @@ mod tests {
     }
 
     // --------------------------------------------------
-    // Issue #406 レビュー指摘 P1-B: `build_with_threads_observed` の契約テスト
+    // `build_with_threads_observed` の契約テスト
     // （縮退経路の完全一致・並列経路のワーカー統計整合・エラー契約の共有）
     // --------------------------------------------------
 
@@ -1332,7 +1300,7 @@ mod tests {
 
     /// 縮退経路（`n <= SEQUENTIAL_PREFIX_NODES`）では `build_with_threads_observed`
     /// が `build` と完全に同一のグラフを返し、`workers` が空・`parallel_phase`
-    /// がゼロであることを確認する（レビュー指摘 P1-B）。
+    /// がゼロであることを確認する。
     #[test]
     fn build_with_threads_observed_degenerate_path_matches_build_exactly() {
         let dim = 4usize;
@@ -1432,7 +1400,7 @@ mod tests {
     /// ワーカー統計の内訳（挿入件数の合計・ロック統計の整合・段別壁時間の
     /// 内訳）が非 vacuous であり、スケジューリングに依らず成立する決定的
     /// 不変条件（全ノード収録・次数上限・全層のエントリ到達性）が保たれる
-    /// ことを確認する（レビュー指摘 P1-B）。ロック競合・修復経路を強めに
+    /// ことを確認する。ロック競合・修復経路を強めに
     /// 通すため `m=8`・`ef_construction=40` の軽い構築条件を維持する。
     ///
     /// Recall 比較は Issue #1268 で
@@ -1467,8 +1435,7 @@ mod tests {
         for w in &profile.workers {
             assert!(w.link_lock_blocked <= w.link_lock_acquired);
             // ロック待ち時間はワーカーループ全体の壁時間（`busy`）の内訳の
-            // 一部であり、これを超えることはない（codex-review P2 指摘・
-            // PR #445）。
+            // 一部であり、これを超えることはない。
             assert!(
                 w.link_lock_wait <= w.busy,
                 "link_lock_wait={:?} busy={:?}",
@@ -1658,8 +1625,7 @@ mod tests {
     }
 
     /// `threads==0`／`threads > MAX_BUILD_THREADS`・非有限値のエラー契約が
-    /// `build_with_threads` と同一の variant を返すことを確認する
-    /// （レビュー指摘 P1-B）。
+    /// `build_with_threads` と同一の variant を返すことを確認する。
     #[test]
     fn build_with_threads_observed_shares_error_contract_with_build_with_threads() {
         let params = HnswParams::default();
@@ -2053,8 +2019,7 @@ mod tests {
     /// `build_with_threads(..., threads=1)` は `build_with_threads_impl` の
     /// `threads == 1` 分岐で逐次 `HnswIndex::build`（分離前の単一パス実装）
     /// へ丸ごと委譲するだけであり、`plan_links`／`publish_links`（新実装）
-    /// を一切通らない（codex-review・Cursor Bugbot 指摘。PR #596）。本テストは
-    /// それを避け、`insert_node_locked`（新実装。内部で `plan_links` →
+    /// を一切通らない。本テストはそれを避け、`insert_node_locked`（新実装。内部で `plan_links` →
     /// `publish_links` を呼ぶ）を全ノードに対し単一スレッド・逐次で直接
     /// 呼び出して `BuildGraph` を構築し（呼び出し順は `build_parallel_graph`
     /// の逐次プレフィックス挿入ループと同じ「1 件ずつ挿入完了させてから次へ」
