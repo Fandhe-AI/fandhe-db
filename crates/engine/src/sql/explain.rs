@@ -1,58 +1,21 @@
-//! `EXPLAIN`（TASK-78・SQL-6）応答の構築。`core.rs::EngineCore::
-//! execute_sql_in_session` の `Statement::Explain` アームが LLM クエリ展開・
-//! モード解決（`EngineCore::plan_query_with_mode`、TASK-164・PLAN-11）した結果
-//! （[`PlannedQuery`]）と、検索エンジン種別・ANN 静的適用判定
-//! （[`ExplainEngine`]、Issue #411）を受け取り、クライアントが確認できる
-//! `QUERY PLAN` 単一列の [`QueryResult`] へ決定的に整形するところまでを担う。
+//! `EXPLAIN`（TASK-78・SQL-6）応答の構築。`Statement::Explain` アーム（`core.rs`）が LLM クエリ展開・
+//! モード解決した [`PlannedQuery`]（外部からは `EngineCore::plan_query_with_mode` で得る）と
+//! [`ExplainEngine`] を渡し、`QUERY PLAN` 単一列の [`QueryResult`] へ決定的に整形する
+//! （[`build_explain_result`]）。
 //!
-//! 責務境界: 本モジュールは純粋な整形ロジックのみを持つ（DB I/O・LLM 呼び出しは
-//! 行わない。呼び出し元 `core.rs` が LLM 展開・モード解決・[`ExplainEngine`] の
-//! 組み立てを完了させたうえで [`build_explain_result`] を呼ぶ）。`EXPLAIN` は
-//! 検索本体（ハイブリッド実行）を実行しないため、行の `id`/`score` は実在行を
-//! 持たない疑似値（`0`）とする。`engine:`／`ann_plan:` 行も実行時の縮退結果では
-//! なく、クエリ形状とエンジン設定から決まる**静的判定**
-//! （`sql::hnsw_cache::classify_ann_plan`）をそのまま報告する（実行時
-//! fail-closed 縮退・hybrid 再取得ラウンド数は対象外。可視カーディナリティ・
-//! 閾値・行数等のテナント存在情報に繋がる数値は一切含めない。security.md
-//! 「テナント境界」対応）。
+//! - 純粋な整形のみ（DB I/O・LLM 呼び出しなし）。検索本体は実行しないため `id`/`score` は疑似値 `0`。
+//! - `engine:`／`ann_plan:` 行はクエリ形状とエンジン設定の静的判定
+//!   （`sql::hnsw_cache::classify_ann_plan`）で、実行時の縮退結果は含めない。
+//! - 可視カーディナリティ・閾値・行数等のテナント存在情報に繋がる数値は出さない。LLM プロンプト
+//!   本文・生応答も出さず、厳格パース済みの [`crate::query_planner::QueryExpansion`] のみ使う。
+//! - 行の形式・順序は**安定契約**。新規行は `mode_source` の直後へ追記のみ。
+//! - `ann_plan:`／`scalar_plan:` は索引経路を使う場合に限り末尾へ `index=<name>[,<name>...]`
+//!   （昇順・重複排除。Issue #1066）を付ける。付与条件は `core.rs::EngineCore::explain_engine_for`
+//!   系が持ち、索引名は `catalog::validate_identifier` を満たすため区切りに使える。
+//! - リランク有効時のみ検索の末尾へ `rerank:` を 1 行追記する（Issue #2147）。
+//! - 単一表の 3 builder は `sql::explain_tree::ExplainNode` のルート 1 節として組み立てる。
 //!
-//! 行内容は SQL-6・SQL-12（TASK-161・PLAN-11）が要求する「展開後の検索語・
-//! ソフトヒント・解決済み実効モードと指定元」に、Issue #411 で「使用エンジン・
-//! ANN パラメータ・適用判定」を追記したもの。決定的順序・英語表記（プログラム
-//! 出力文字列は英語）で並べる。一度出した行の形式・順序は**安定契約**として
-//! 今後変更しない（`sql::mode::ModeSource::as_str` のドキュメントコメントと
-//! 同じ方針）。既存 6 行（`search_terms[i]`…`mode_source`）は不変、新規行は
-//! `mode_source` の直後へ追記のみで既定エンジン時の出力は変更前と後方互換
-//! （TASK-164 で `mode_source` を追加した前例と同じ方針）。security.md P0:
-//! LLM プロンプト本文・生応答本文は含めず、厳格パース済みの構造化フィールド
-//! （[`crate::query_planner::QueryExpansion`]）のみを使う。
-//!
-//! `docs/design/explain-search-engine-exposure.md` に露出する行・語彙・
-//! 露出しない値と理由をまとめる。
-//!
-//! Issue #1066（TASK-206・INDEX-7・SQL-6・SQL-27）: `ann_plan:`／`scalar_plan:`
-//! 行は、索引経路を使う場合に限り既存トークンの末尾へ `index=<name>[,<name>...]`
-//! （昇順・重複排除・`,` 区切り）を条件付きで追記する（安定契約。行の追加・
-//! 順序変更はしない）。付与条件・被覆判定は `core.rs::EngineCore::
-//! explain_engine_for` 系が持ち、本モジュールは [`ExplainIndexNames`]・
-//! [`append_index_suffix`] による整形のみを担う。索引名は
-//! `catalog::validate_identifier` を満たす（`,`・空白・改行を含み得ない）ため
-//! 区切り文字として安全に使える。
-//!
-//! TASK-186・NOSQL-10 の前提として Issue #730 で [`ExplainEngine`]・
-//! [`build_explain_result`] を公開 API へ昇格した（`BoundScan`／`BoundAggregate`
-//! と同じ「同作法」）。外部から [`PlannedQuery`] を得るには
-//! `EngineCore::plan_query_with_mode`（`pub`）を使う（`PlannedQuery::new` 自体は
-//! `pub(crate)` のまま。対象外）。[`ExplainEngine`] は `Self::new` で構築し、
-//! `EXPLAIN` が検索本体を実行しない契約（本ファイル冒頭「責務境界」参照）は
-//! 呼び出し元にも求められる。
-//!
-//! Issue #2147（SEARCH-15 ポインタ）: リランクが有効なとき、検索の末尾（`hybrid_bm25:` または
-//! `scalar_plan:` の後ろ）へ `rerank:` 行を 1 行だけ追記する。off のときは行を出さず出力は不変。
-//!
-//! Issue #2045（SQL-75 (2) ポインタ）: 単一表の 3 builder は `sql::explain_tree::ExplainNode`
-//! の「見出しなし・子なしのルート 1 節」として組み立てて描画する（出力はバイト不変）。
-//! 入れ子の字下げ契約と上限は `explain_tree.rs` と設計ドキュメントを参照。
+//! 露出する行・語彙は `docs/design/explain-search-engine-exposure.md` を参照。
 
 use crate::catalog::VectorOpClass;
 use crate::declarative_filter::MetadataFilter;
@@ -384,32 +347,14 @@ fn normalize_index_names(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-/// [`crate::sql::using_plan::pre_check_bindable`]（`Statement::Explain`
-/// アーム・[`crate::core::EngineCore::explain_bound_plan_in_session`] が共有
-/// する私的ヘルパー `run_explain_plan` が LLM I/O より前に一度だけ呼ぶ binder
-/// closure）の戻り値。`WHERE` 述語の構造のみから決まる、束縛の副産物である
-/// 形状情報のみを運ぶ（旧 `sql::using_plan::PreCheckShape` を TASK-186・
-/// NOSQL-10 の前提として `sql::explain` の公開型へ昇格したもの。Issue #765）。
-///
-/// `filters_empty`（[`AnnShapeInput::filters_empty`](crate::sql::hnsw_cache::AnnShapeInput)
-/// が要求する形状）は `metadata_filters`／`expr_filters` の両方が空である
-/// ことを指す。`WHERE visible()`
-/// （[`crate::sql::parser::WherePredicate::PredicateCall`]）はこの 2 つの列を
-/// 増やさず RLS フラグのみを立てるため、`WHERE` 句自体が非空でも
-/// `filters_empty` が `true` になりうる（`sql::exec` の
-/// `bound.metadata_filters.is_empty() && bound.expr_filters.is_empty()` と
-/// 同じ定義）。
 /// [`MetadataFilter::column_index`] の集合（Issue #1153・TASK-206・INDEX-7）。
-/// [`ExplainShape`] が `USING PLAN` の束縛結果から `metadata_filters` の列を
-/// 覚えておくための非公開表現で、`run_explain_plan`（`core.rs`）が世代照合後の
-/// `post_check_txn` から解決した索引宣言（[`crate::sql::scalar_index::
-/// ScalarIndexTargetOwned`]）と突き合わせて `scalar_plan:` 表示を補正する
-/// （[`crate::sql::scalar_index::scalar_plan_under_target`]）ために使う。
-/// `Copy` な固定長ビット集合
-/// （`[u64; FILTER_COLS_WORDS]`。`catalog::MAX_COLUMN_COUNT` 列分）で表現し、無制限 `Vec` 確保を避ける
-/// （`.claude/rules/security.md`「不安全な設計｜無制限リソース確保（DoS）」）。
-/// 上限は [`crate::declarative_filter::MAX_METADATA_FILTERS`]
-/// （いずれも `catalog::MAX_COLUMN_COUNT` と同値）に揃える。
+///
+/// `USING PLAN` の束縛結果から `metadata_filters` の列を覚える非公開表現。`run_explain_plan`
+/// （`core.rs`）が世代照合後の索引宣言（[`crate::sql::scalar_index::ScalarIndexTargetOwned`]）と
+/// 突き合わせ、`scalar_plan:` 表示を補正する（[`crate::sql::scalar_index::scalar_plan_under_target`]）。
+/// `Copy` な固定長ビット集合（`[u64; FILTER_COLS_WORDS]`。`catalog::MAX_COLUMN_COUNT` 列分）で
+/// 無制限 `Vec` 確保を避ける（`.claude/rules/security.md`「不安全な設計｜無制限リソース確保（DoS）」）。
+/// 上限は [`crate::declarative_filter::MAX_METADATA_FILTERS`] に揃える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FilterColumnSet {
     bits: [u64; FILTER_COLS_WORDS],
@@ -785,7 +730,9 @@ impl ExplainShape {
     }
 
     /// `ann_plan:` 行（Issue #411・[`crate::sql::hnsw_cache::classify_ann_plan`]）
-    /// が要求する形状情報。
+    /// が要求する形状情報。`metadata_filters`／`expr_filters` の両方が空であることを指す。
+    /// `WHERE visible()`（`PredicateCall`）は RLS フラグだけを立てるため、`WHERE` 句が非空でも
+    /// `true` になりうる（`sql::exec` の同名判定と同じ定義）。
     pub fn filters_empty(&self) -> bool {
         self.filters_empty
     }
@@ -884,9 +831,8 @@ fn ann_plan_token(plan: AnnPlan) -> &'static str {
         AnnPlan::PlainScanPrecision => "plain_scan_precision",
         AnnPlan::HnswFullVisible => "hnsw_full_visible",
         AnnPlan::HnswSubset => "hnsw_subset",
-        // codex-review P1 指摘対応（PR #437）: `engine: (custom_provider)`
-        // （`kind == None`）のときに限り到達する。実際に ANN か brute-force
-        // かを `EngineCore` 側から判別できない旨を明示し、`plain_scan_engine`
+        // `engine: (custom_provider)`（`kind == None`）のときに限り到達する。実際に ANN か
+        // brute-force かを `EngineCore` 側から判別できない旨を明示し、`plain_scan_engine`
         // （厳密 brute-force と確定）と区別する。
         AnnPlan::UnknownCustomProvider => "unknown_custom_provider",
         // Issue #2009・SQL-75 (4): 距離順 `DESC` は索引を使わない厳密全走査。
@@ -1473,10 +1419,9 @@ mod tests {
             QueryExpansion::default(),
             ResolvedMode::new(SearchMode::Recall, ModeSource::Default),
         );
-        // codex-review P1 指摘対応（PR #437）: `kind == None` の実運用ペアリングは
-        // `AnnPlan::UnknownCustomProvider`（`core.rs` の `EXPLAIN` アームが
-        // `engine_kind_unknown: self.search_engine_kind().is_none()` を渡すことで
-        // 到達する）。
+        // `kind == None` の実運用ペアリングは `AnnPlan::UnknownCustomProvider`（`core.rs` の
+        // `EXPLAIN` アームが `engine_kind_unknown: self.search_engine_kind().is_none()` を
+        // 渡すことで到達する）。
         let engine = ExplainEngine {
             kind: None,
             ann_plan: AnnPlan::UnknownCustomProvider,
@@ -1629,11 +1574,9 @@ mod tests {
                 Some(SearchEngineKind::Hnsw(hnsw_params)),
                 AnnPlan::PlainScanPrecision,
             ),
-            // codex-review P1 指摘対応（PR #437）: `kind == None`（`with_provider`／
-            // `from_storage` 経由）の実運用ペアリングは `AnnPlan::
-            // UnknownCustomProvider`（`core.rs` の `EXPLAIN` アームが
-            // `engine_kind_unknown: self.search_engine_kind().is_none()` を渡す
-            // ことで到達する）。
+            // `kind == None`（`with_provider`／`from_storage` 経由）の実運用ペアリングは
+            // `AnnPlan::UnknownCustomProvider`（`core.rs` の `EXPLAIN` アームが
+            // `engine_kind_unknown: self.search_engine_kind().is_none()` を渡すことで到達する）。
             (None, AnnPlan::UnknownCustomProvider),
         ] {
             let planned = PlannedQuery::new(
