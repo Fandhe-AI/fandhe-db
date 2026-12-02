@@ -3,7 +3,7 @@
 //! `docs/design/explicit-transaction.md`「明示トランザクション内の DDL の方式」）。
 //!
 //! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL は `core/txn_ddl_objects.rs`、`CREATE MATERIALIZED VIEW` は
-//! `core/txn_matview_ddl.rs` が本体を担う（`REFRESH`・`DROP` は Tx 内では受理しない）。
+//! `core/txn_matview_ddl.rs`、`CREATE TABLE ... AS` は `core/txn_ctas.rs` が本体を担う（`REFRESH`・`DROP` は Tx 内では受理しない）。
 //!
 //! `core.rs` の `execute_in_active_txn_inner` が [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。本体は autocommit と
 //! 同じ `sql::ddl` の `*_in_txn`（共有 write txn を受け取る）で、第 2 の DDL 実行器は作らない。commit は Tx の COMMIT が
@@ -1601,6 +1601,10 @@ impl EngineCore {
             // 受理しない（`core.rs` の入口の既定の腕が `0A000`。main と同じ）。
             ParsedSql::CreateMaterializedView(_) => {
                 self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
+            }
+            // `CREATE TABLE ... AS` は `txn_ctas.rs`（Issue #3856）。
+            ParsedSql::CreateTableAs(_) => {
+                self.execute_ctas_in_txn_inner(ctx, session, txn, parsed)
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

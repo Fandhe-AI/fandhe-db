@@ -66,6 +66,7 @@ mod refresh_param_diag;
 mod row_lock_exec;
 mod schema_elements;
 // 明示・暗黙トランザクション内の表・索引の DDL（SQL-80・Issue #3313）。
+mod txn_ctas;
 mod txn_ddl;
 mod txn_ddl_objects;
 mod txn_matview_ddl;
@@ -12673,6 +12674,8 @@ impl EngineCore {
             // SQL-80・Issue #3555: `CREATE MATERIALIZED VIEW` も同じ入口（`core/txn_matview_ddl.rs`）。`REFRESH`・
             // `DROP MATERIALIZED VIEW` は未結線のため下の既定の腕（`0A000`）に残す。
             | ParsedSql::CreateMaterializedView(_)
+            // SQL-52・SQL-80・Issue #3856: DDL を積む前の `WITH DATA` の CTAS も同じ入口（`core/txn_ctas.rs`）。
+            | ParsedSql::CreateTableAs(_)
             | ParsedSql::CreateView(_)
             | ParsedSql::DropView(_)
             | ParsedSql::CreateSequence(_)
