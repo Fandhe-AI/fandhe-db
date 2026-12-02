@@ -1,34 +1,23 @@
-//! 述語形 `UPDATE`／`DELETE` の WHERE 内サブクエリの実行（SQL-53・Issue #1751。親: #1749）。
+//! 述語形 `UPDATE`／`DELETE` の WHERE 内サブクエリの実行（SQL-53）。
 //!
-//! 責務境界: 構文段での受理（#1750）と台帳ハッシュの正規化（#1752）は別 Issue の担当で、
-//! 本モジュールは「束縛より前に、内側 SELECT を書き込みトランザクションのスナップショットで評価し、
-//! 具体的な [`WherePredicate`] へ書き換える」ことだけを担う。書き換え後の述語は既存の束縛・実行経路
-//! （SQL-19。`sql::exec::execute_predicate_*_in`）へそのまま渡り、第 2 の実行器は作らない。
+//! 束縛より前に、内側 SELECT を write txn のスナップショットで評価し、具体的な [`WherePredicate`] へ
+//! 書き換える。書き換え後の述語は既存の束縛・実行経路（`sql::exec::execute_predicate_*_in`）へそのまま渡り、
+//! 第 2 の実行器は作らない。呼び出し元: `core.rs` の述語形 4 form が、スキーマ取得の後・束縛の前に呼ぶ。
+//! 共通本体（`run_predicate_*`）は解決済みの述語だけを受け取る契約を保つ。
 //!
-//! 呼び出し元: `core.rs` の述語形 4 form（`execute_predicate_delete_form`・
-//! `execute_predicate_delete_returning_form`・`execute_predicate_update_form`・
-//! `execute_update_returning_form`）が、スキーマ取得の後・束縛の前に呼ぶ。共通本体
-//! （NoSQL 表層と共有する `run_predicate_*`）は解決済みの述語だけを受け取る契約を保つ。
+//! テナント境界（P0）: 内側は `sql::subquery::resolve_where_predicates` 経由で、書き込むセッションの
+//! `PolicyContext`（RLS 暗黙適用）・同じ予算・上限（SQL-29。実行回数・内側の可視行数・IN 値数）で評価する。
+//! 外側の変更対象も既存の `ctx` 所有行の列挙のまま。他テナントの行は IN／EXISTS の真偽・スカラー値・件数・
+//! RETURNING のいずれにも影響しない。
 //!
-//! テナント境界（P0）: 内側は `sql::subquery::resolve_where_predicates` 経由で、書き込む
-//! セッションの `PolicyContext`（RLS 暗黙適用）・同じ予算・上限（SQL-29。実行回数・内側の可視行数・
-//! IN 値数）で評価する（独自の走査を持たない）。外側の変更対象も既存の `ctx` 所有行の列挙のまま。
-//! 他テナントの行は IN／EXISTS の真偽・スカラー値・件数・RETURNING のいずれにも影響しない。
+//! スナップショット: 評価は `WriteTarget::InTxn` の共有 write txn で行い、対象行の変更より前に全部解決する
+//! ため自己参照でも文の開始時点を読む。autocommit の文は [`EngineCore::execute_subquery_dml_autocommit`] が
+//! 文単位の暗黙トランザクションで包んで同じ経路へ流す。
 //!
-//! スナップショット: 評価は `WriteTarget::InTxn` の共有 write txn で行う（自トランザクションの
-//! 未 commit の変更が見え、対象行の変更より前に全部解決するため自己参照でも文の開始時点を読む）。
-//! autocommit の文は [`EngineCore::execute_subquery_dml_autocommit`] が文単位の暗黙トランザクションで
-//! 包んで同じ経路へ流す（評価と書き込みの間に他 writer の commit が挟まらない）。
-//!
-//! 台帳ハッシュ（RECOVER-11・SQL-53 (5)）: ハッシュは常に解決**前**の文から計算し、解決結果の値は
-//! 入れない。Issue #2650 で #1752 の正規化ハッシュ（`content_hash` のサブクエリ葉）へ結線済みで、
-//! 解決前の述語でハッシュを出した直後・内側の評価の前に台帳を事前照合する
-//! （[`EngineCore::precheck_subquery_dml_ledger`]）。再送は内側の結果に左右されず `23505`、
-//! 別文の再利用は `22023` になる。
-//!
-//! fail-closed: autocommit の `WriteTarget` でサブクエリつき述語が来た場合（暗黙トランザクションを
-//! 通らない未知の経路）は解決せず、固定文言の `0A000` で拒否する。`PARTITIONED` との組合せは
-//! 束縛段の `42601` を維持する（解決せずに既存の拒否経路へ落とす）。
+//! 台帳ハッシュ（RECOVER-11・SQL-53 (5)）: 解決**前**の文から計算し、解決結果の値は入れない。内側の評価の前に
+//! 台帳を事前照合する（[`EngineCore::precheck_subquery_dml_ledger`]）。再送は `23505`、別文の再利用は `22023`。
+//! fail-closed: autocommit の `WriteTarget` でサブクエリつき述語が来た場合は解決せず `0A000` で拒否する。
+//! `PARTITIONED` との組合せは束縛段の `42601` を維持する。
 
 use super::EngineCore;
 use crate::policy::PolicyContext;

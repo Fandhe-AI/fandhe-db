@@ -1,46 +1,23 @@
-//! 一時表（TABLE-44・Issue #1684。親 #1680）の文の振り分けと実行。
+//! 一時表（TABLE-44）の文の振り分けと実行。
 //!
-//! # 責務境界
+//! `EngineCore`（永続コア）が受けた SQL のうち**一時表だけを参照する文**を、セッション専用の一時コア
+//! （[`crate::sql::temp_rows::TempRowStore`] が持つ、一時 DB だけをストレージとする別の `EngineCore`）へ振り分ける。
+//! 一時コアは永続コアと同じ実行器を使うため振る舞いが永続表と一致し、`self.storage` を直接引く経路も一時 DB を引く
+//! （同名の永続表へ作用する経路が構造上存在しない。P0）。
 //!
-//! `core.rs` の `EngineCore`（永続コア）が受けた SQL のうち、**一時表だけを参照する文**を、
-//! セッション専用の一時コア（[`crate::sql::temp_rows::TempRowStore`] が持つ、一時 DB だけを
-//! ストレージとする別の `EngineCore`）へ振り分ける。一時コアは永続コアと同じ実行器
-//! （DML の各 `execute_*_form`・読み取り・制約・索引）をそのまま使うため、DML・`RETURNING`・
-//! `ON CONFLICT`・`TRUNCATE`・`SELECT` 系・制約（`PRIMARY KEY`／`UNIQUE`／`CHECK`／`NOT NULL`／
-//! `DEFAULT`）・索引の振る舞いが永続表と一致し、`self.storage` を直接引く既存の経路も
-//! 一時 DB を引く（同名の永続表へ作用する経路が構造上存在しない。P0）。
+//! 振り分け（parse 時。[`EngineCore::parse_tokens_gated`]）:
+//! - 一時カタログ優先の lookup で一時表に当たり永続の関係に当たらなければ、一時コアで parse し直して
+//!   [`ParsedSql::SessionRouted`] に包む。永続ビューの本文が一時表を引く場合も「永続に当たった」扱いで混在として
+//!   拒否される（永続ビューが一時表を読む fail-open を作らない）。
+//! - 一時表と永続の関係の混在、振り分け対象外の文種（`ALTER`・ビュー・型・カーソル・`PARTITIONED` など）で
+//!   一時表の名前が現れる文、`USING OPERATION_ID` 付きの一時表への書き込みは `0A000`（固定文言。永続側の存否を含めない）。
+//!   一時コアの台帳モードは `CompareOnlyWithoutLedger` で、`Ledgered` 構成でも id を要求せず台帳表にも触れない。
 //!
-//! # 振り分け（parse 時）
-//!
-//! [`EngineCore::parse_tokens_gated`] が、一時カタログが空でないセッションで一時表の名前を含む
-//! 文を次のとおり扱う（呼び出し元は `execute_sql_in_session`・`execute_sql_in_txn`）。
-//!
-//! - 一時カタログ優先の lookup で parse し、一時表に当たり永続の関係（表・ビュー）に当たらなければ
-//!   一時コアで parse し直して [`ParsedSql::SessionRouted`] に包む。永続ビューの本文が一時表を
-//!   引く場合も「永続に当たった」扱いになり混在として拒否される（永続ビューが一時表を読む
-//!   fail-open を作らない）。
-//! - 一時表と永続の関係の混在、振り分け対象外の文種（`ALTER`・ビュー・型・カーソル・
-//!   `PARTITIONED` など）で一時表の名前が現れる文は `0A000`（固定文言。永続側の存否を含めない）。
-//! - `USING OPERATION_ID` 付きの一時表への書き込みは `0A000`（TABLE-44 (5)。一時表の書き込みは
-//!   `operation_id` 台帳の対象外）。一時コアの台帳モードは `CompareOnlyWithoutLedger` で、
-//!   `--require-operation-id`（`LedgerMode::Ledgered`）の構成でも一時表への書き込みに id を
-//!   要求せず、台帳表にも触れない。
-//!
-//! # 実行
-//!
-//! - 自動コミット: 書き込み文は一時の書き込みトランザクションの中で実行し、文の後・commit の前に
-//!   総バイト数の上限を判定する（超過は abort して `54000`）。読み取り文は一時コアの通常の
-//!   読み取り経路で実行する。索引 DDL は一時コアの DDL 実行本体を直接呼ぶ（DDL 権限ゲートの対象外。
-//!   セッション内で閉じ、他セッション・他テナントへ影響しないため）。
-//! - 明示・暗黙トランザクション: 最初の一時表の文で一時の書き込みトランザクションを開き
-//!   （[`crate::sql::transaction::SessionTransaction::ensure_temp_txn`]）、COMMIT で永続側の
-//!   commit 後に commit、ROLLBACK・失敗・drop で abort する。索引 DDL は明示トランザクション内で
-//!   `0A000`（永続側の DDL と同じ）。
-//!
-//! # 準備済み文の陳腐化
-//!
-//! [`SessionRoutedSql`] は振り分け時の一時カタログの世代を持つ。一時表の作成・削除・索引 DDL の後に
-//! 実行されると世代が食い違い `0A000` で拒否する（PostgreSQL なら再計画する場面。fail-closed）。
+//! 実行: 自動コミットの書き込み文は一時の write txn の中で実行し、commit の前に総バイト数の上限を判定する
+//! （超過は abort して `54000`）。明示・暗黙トランザクションでは最初の一時表の文で一時の write txn を開き
+//! （`SessionTransaction::ensure_temp_txn`）、COMMIT で永続側の commit 後に commit、ROLLBACK・失敗・drop で abort する。
+//! 索引 DDL はセッション内で閉じるため DDL 権限ゲートの対象外で、明示トランザクション内では `0A000`。
+//! 準備済み文（[`SessionRoutedSql`]）は振り分け時の一時カタログの世代を持ち、食い違えば `0A000` で拒否する。
 
 use std::sync::Arc;
 

@@ -1,32 +1,21 @@
 //! エラー分類共通形式（TASK-152。対象ビヘイビア: ERR-2。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-152・`docs/spec/04-behavior/error-format.md`）。
 //!
-//! 責務境界: engine 各所（`sql::allowlist::SqlSurfaceError`・`tenant::TenantWriteError`
-//! 等）が独立に持つ `wire_code()` 実装を、本モジュールの [`ErrorClass`] へ委譲させる
-//! ための単一真実源（SSOT）を提供する。`wire_code` 写像が複数箇所へ文字列リテラルで
-//! 分散し、決定的分類（同一入力に常に同一 `wire_code`）・一意対応（分類⇔`wire_code`）が
-//! 構造的に保証されない状態を防ぐことが目的。
+//! engine 各所（`sql::allowlist::SqlSurfaceError`・`tenant::TenantWriteError` 等）が独立に持つ `wire_code()` 実装を
+//! [`ErrorClass`] へ委譲させるための単一真実源（SSOT）。`wire_code` 写像が文字列リテラルで分散し、決定的分類
+//! （同一入力に常に同一 `wire_code`）・一意対応（分類⇔`wire_code`）が構造的に保証されない状態を防ぐ。
 //!
-//! 収録範囲は「engine・wire-server が現に返している `wire_code`」を基本とし（engine の公開 API
-//! である jsonpath 評価器〔Issue #2184〕から返る `2203x` 系を含む。SQL 表層へは `jsonb_path_*`
-//! 〔Issue #2185〕・`@?`／`@@`〔Issue #2186〕で接続済み）、TASK-153
-//! （対象ビヘイビア ERR-1）が wire-server 側の横断写像（`wire-server/src/
-//! error_response.rs`）の網羅対象として `AuthRequired`（`28000`）を追加した。送出経路は
-//! TASK-174／HTTP-8（Issue #753）で wire-server の `http::session::close`／`http::
-//! session::bearer` から接続済み。分類の追加自体は TASK-101
-//! （`operation_id` 内容照合。RECOVER-10）で行った。「他分類（特に `23505`）へ写像しない」
-//! ことの正式検証は TASK-154（対象ビヘイビア ERR-3）が担い、`tests/error_format_err3.rs`
-//! の結合テストで検証済み。分類の定義そのものは spec 側の管理事項であり、本コメント・
-//! 本モジュールへ転記しない（`.claude/rules/spec-confidentiality.md`）。
+//! 収録範囲は「engine・wire-server が現に返している `wire_code`」を基本とする（engine の公開 API である jsonpath
+//! 評価器から返る `2203x` 系を含む）。wire-server 側の横断写像（`wire-server/src/error_response.rs`）の網羅対象として
+//! `AuthRequired`（`28000`）を含み、送出経路は wire-server の `http::session::close`／`http::session::bearer` から
+//! 接続済み。「他分類（特に `23505`）へ写像しない」ことは `tests/error_format_err3.rs` の結合テストで検証する。
+//! 分類の定義そのものは spec 側の管理事項であり、本モジュールへ転記しない（`.claude/rules/spec-confidentiality.md`）。
 //!
-//! 分類リストは [`define_error_classes`] マクロの 1 箇所のみで宣言し、`ErrorClass` の
-//! 定義・`ALL`・`wire_code`・`label` をそこから生成する。分類を追加・削除すると `ALL` の
-//! 固定長（`count`）が合わなくなりコンパイルが失敗するため、「分類は増えたが `ALL` の
-//! 更新を忘れる」乖離は構造的に発生しない。
-//!
-//! wire-server 側（`SQLSTATE_*` 定数・`ErrorResponse` 整形）は TASK-153 が
-//! `wire-server/src/error_response.rs` として実装済みで、本モジュールはそれらを
-//! 直接呼び出さない（workspace 責務境界: `.claude/rules/coding-rust.md`）。
+//! 分類リストは [`define_error_classes`] マクロの 1 箇所のみで宣言し、`ErrorClass` の定義・`ALL`・`wire_code`・
+//! `label` をそこから生成する。分類を追加・削除すると `ALL` の固定長（`count`）が合わずコンパイルが失敗するため、
+//! 「分類は増えたが `ALL` の更新を忘れる」乖離は構造的に発生しない。
+//! wire-server 側（`SQLSTATE_*` 定数・`ErrorResponse` 整形）は本モジュールから直接呼び出さない
+//! （workspace 責務境界: `.claude/rules/coding-rust.md`）。
 
 /// [`ErrorClass`] の宣言と写像（`ALL`・`wire_code`・`label`）を**単一の分類リスト**から
 /// 生成するマクロ。分類・`wire_code`・ラベルを 1 箇所に集約し、リスト間の乖離（分類を
@@ -599,11 +588,10 @@ impl ErrorClass {
     /// この分類が engine・wire-server のいずれかから現に送出されているか
     /// （モジュール冒頭の「収録範囲は現に返している `wire_code` に限る」という
     /// 不変条件を、prose だけでなくコード側でも明示・網羅テスト可能にするための
-    /// 判定。`AuthRequired` の送出経路が TASK-174／HTTP-8（Issue #753）で接続された
-    /// ことにより、本メソッドが `false` を返す分類は現時点で存在しない。メソッド
-    /// 自体は `wire-server::http::status` の既存参照・公開 API 後方互換のため残す。
-    /// 将来 `false` を返すべき分類を追加する場合は、モジュール冒頭の不変条件
-    /// コメントも合わせて更新すること（codex-review Low 指摘対応・PR #101）。
+    /// 判定。`AuthRequired` の送出経路は接続済みで、本メソッドが `false` を返す分類は
+    /// 現時点で存在しない。メソッド自体は `wire-server::http::status` の既存参照・公開 API
+    /// 後方互換のため残す。将来 `false` を返すべき分類を追加する場合は、モジュール冒頭の
+    /// 不変条件コメントも合わせて更新すること。
     pub const fn has_connected_send_path(self) -> bool {
         true
     }
@@ -623,7 +611,7 @@ const ELLIPSIS: &str = "...";
 /// をせず `get()` で明示的に処理する（`.claude/rules/coding-rust.md`「untrusted 入力の
 /// 扱い」）。省略記号を含めた返値全体が [`MAX_MESSAGE_LEN`] バイトを超えないよう、
 /// prefix の上限から省略記号分を差し引く（上限が「メッセージ全体の長さ」を意味する
-/// 契約を実装側でも守る。codex-review P1 指摘対応）。
+/// 契約を実装側でも守る）。
 fn truncate_message(s: &str) -> String {
     if s.len() <= MAX_MESSAGE_LEN {
         return s.to_string();
@@ -761,10 +749,8 @@ mod tests {
     }
 
     /// モジュール冒頭が宣言する「収録範囲は現に返している `wire_code` に限る」
-    /// 不変条件について、`AuthRequired` の送出経路接続（TASK-174／HTTP-8・
-    /// Issue #753）後は未接続分類の集合が空であることを機械的に固定する
-    /// （codex-review Low 指摘対応・PR #101。将来、未接続分類が
-    /// ドキュメント更新なしに紛れ込むことをこのテストが検出する）。
+    /// 不変条件について、未接続分類の集合が空であることを機械的に固定する
+    /// （将来、未接続分類がドキュメント更新なしに紛れ込むことをこのテストが検出する）。
     #[test]
     fn no_unconnected_exceptions_remain() {
         let unconnected: Vec<ErrorClass> = ErrorClass::ALL

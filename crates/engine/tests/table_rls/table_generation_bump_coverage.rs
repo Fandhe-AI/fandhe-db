@@ -731,17 +731,17 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 1048・1180 行（Issue #3548・#3328・#2613・#2614・#2615・#2212・#1726・#3184・#3191・#3192・#3250 で追随）は `#[cfg(test)]` 内の
     // 明示トランザクション検証で共有 write txn を commit するだけの呼び出し。行の書き込みと世代 bump は
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/insert_select_exec.rs", 1048),
-    ("core/insert_select_exec.rs", 1180),
+    ("core/insert_select_exec.rs", 1041),
+    ("core/insert_select_exec.rs", 1173),
     // Issue #1679（CTAS の台帳）: `core/ctas_exec.rs` の 302 行は `IF NOT EXISTS` の no-op（既存の表がある）で
     // `operation_id` の台帳だけを記録する commit。表の中身・定義は変えないため世代 bump は不要
     // （表を作る commit 側の 235 行は直前で bump 済み）。
-    ("core/ctas_exec.rs", 304),
+    ("core/ctas_exec.rs", 299),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ
     // txn 内で bump 済み。
-    ("core/view_instead_of.rs", 217),
+    ("core/view_instead_of.rs", 214),
     // Issue #3554（`DROP SCHEMA ... CASCADE` の write txn 内本体 `drop_schema_cascade_gated_in_txn` の切り出し）:
     // 863 行は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。

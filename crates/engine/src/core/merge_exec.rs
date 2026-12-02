@@ -1,55 +1,21 @@
-//! `MERGE` の束縛入口（SQL-79・Issue #3352。親 #3349、設計記録は `docs/design/sql-merge.md`）。
+//! `MERGE` の束縛入口と実行（SQL-79。設計記録は `docs/design/sql-merge.md`）。
 //!
-//! 責務境界: 構文検証済みの [`ValidatedMerge`] に対し、対象・元のスキーマを**同一の読み取りスナップショット**
-//! から集めて `sql::merge_bind::bind_merge` へ渡すだけを担う。行・台帳・世代・writer・暗黙 Tx には一切触れず、
-//! 束縛エラーは書き込みより前に返る（Execute・明示 Tx・Describe の各腕が同じ入口を通るため、
-//! SQLSTATE がそろう）。実行は #3353・#3354、`RETURNING` は #3356、台帳・`EXPLAIN` は #3357 の担当で、
-//! 対象外の形は固定文言の `0A000` で止まる。
+//! 束縛: 構文検証済みの [`ValidatedMerge`] の対象・元のスキーマを**同一の読み取りスナップショット**から集めて
+//! `sql::merge_bind::bind_merge` へ渡す。行・台帳・writer・暗黙 Tx には触れず、束縛エラーは書き込みより前に返る
+//! （Execute・明示 Tx・Describe の各腕が同じ入口を通る）。対象外の形は `0A000`。元が部分クエリの形は内側の
+//! `Statement` を Describe して列記述だけを取り（**実行しない**）合成スキーマへ写す。
 //!
-//! 元が部分クエリの形は、内側の検証済み `Statement` を Describe して列記述だけを取り（**実行しない**）、
-//! 疑似列 `id` を持たない採番方式の合成スキーマへ写す。内側の表の RLS は実行時（#3353 以降）に書き込む
-//! セッションの `PolicyContext` で読み取り経路が適用するため、本モジュールはテナント情報を持たず、
-//! 他テナントの存在・件数を観測させる経路を作らない。
+//! 実行: [`EngineCore::execute_merge_in_txn`] が 3 段で行う。第 1 段で全組の操作を決めて操作列を作り（行は書かない）、
+//! 第 2 段で `21000` と各上限（走査行数 `54000` を含む）を判定し、第 3 段で既存の書き込み経路
+//! （`tenant::update_rows_joined_unchecked`・`delete_rows_where_with_triggers`・
+//! `sql::exec::execute_insert_batch_with_schema_in`）へ渡す。第 3 段より前の失敗は commit しないため副作用ゼロ
+//! （台帳も消費しない）。一致の定義は ON だけ。適用順は UPDATE の句ごと → DELETE → INSERT の句ごと。
 //!
-//! 実行（#3353・#3354）: `WHEN MATCHED`・`WHEN NOT MATCHED BY SOURCE`・`WHEN NOT MATCHED [BY TARGET]` の MERGE は
-//! [`EngineCore::execute_merge_in_txn`] が 3 段で実行する。第 1 段で全組の操作を決めて操作列を作り（行は書かない。
-//! `tenant::enumerate_merge_candidates_readonly`）、第 2 段で `21000` と各上限を判定し、第 3 段で操作列を既存の
-//! 書き込み経路（`tenant::update_rows_joined_unchecked`・`delete_rows_where_with_triggers`・
-//! `sql::exec::execute_insert_batch_with_schema_in`）へ渡す。第 3 段より前の失敗は write txn を commit しないため
-//! 副作用ゼロ（台帳も消費しない）。結合・一意化・上限は `sql::join::dml` の `UPDATE ... FROM` と同じ実行器を使い、
-//! 第 2 の結合実行器・第 2 の書き込み経路は作らない。
-//!
-//! 外部保持の列挙（#3354）: 第 1 段の対象候補の列挙は、元の各行に「どれかの対象行に ON が真で一致したか」の
-//! フラグを立てる（句の選択結果や DO NOTHING に関係なく、一致の定義は ON だけ）。一致 0 件の対象行は
-//! `WHEN NOT MATCHED BY SOURCE` の句で、一致があるのに MATCHED の句がどれも発火しない対象行は何も受けない。
-//! 列挙の後、フラグの立っていない元の行（結合キーが NULL の行を含む）を走査順に `WHEN NOT MATCHED [BY TARGET]`
-//! の句で評価する。BY SOURCE は対象表の全候補を走査し得るため、走査行数の上限（`54000`）は第 1 段の列挙で数える。
-//! 第 3 段の適用順は UPDATE の句ごと → DELETE → INSERT の句ごと（PostgreSQL の元の行順の逐次適用との差は
-//! `docs/design/sql-merge.md` §10）。
-//!
-//! 規則の結線（#3355）: 利用者ポリシー（RLS-13）は、第 1 段の候補列挙が SELECT 側の `USING` で対象を絞り、UPDATE・
-//! DELETE を選んだ行（MATCHED・BY SOURCE の両方）に各 `USING` を評価して違反を `42501` で拒否する（新しい行の
-//! `WITH CHECK` は第 3 段の既存の検査点）。文トリガは `tenant::merge_triggers` が WHEN 句に現れた操作の種類ごとに
-//! 入口（BEFORE）と出口（AFTER）で 1 回発火し、第 3 段の間は既存経路の文トリガを抑止する。ビュー対象は基底表へ
-//! 書き換えて実行し（ビュー述語は第 1 段の候補の絞り込み、`WITH CHECK OPTION` は `ViewWriteScope` 経由の既存の
-//! 検査点）、束縛時の指紋と INSTEAD OF の有無を writer 取得後に write txn で照合する。UPDATE 句と INSERT 句を
-//! またぐ子側 FK 検査は先送りして全区間の後に 1 回検査する。
-//!
-//! `RETURNING`（#3356）: 束縛は両側スコープ（`sql::merge_bind`）、計画は元の列を走査投影へ載せ（`plan_merge`）、
-//! 第 1 段が選んだ元の走査位置を記録し、第 3 段の既存の書き込み経路の capturing 版（`project` 引数）が書いた最終行を
-//! `sql::dml_from_returning::MergeReturningSink` へ積む（UPDATE は更新後・DELETE は削除前・INSERT は書いた行）。
-//! 結果行は対象候補の走査順 → 元の走査順の INSERT の順で返す（設計記録 §12）。該当トリガを持つ表との併用は
-//! BEFORE STATEMENT より前に固定文言の `0A000` で拒否する。
-//!
-//! 台帳（#3357）: `USING OPERATION_ID` つきは writer 取得直後に事前照合（再送は `23505`／`22023`。トリガ・走査より前）、
-//! 全区間と AFTER STATEMENT の後に文全体で 1 エントリだけ記録する（区間ごとの記録は抑止。ビュー対象は
-//! `for_view_write` のドメイン）。INSTEAD OF トリガを持つビューは固定文言の `0A000` で文全体を拒否する（対応しない）。
-//!
-//! DDL 済みの明示 Tx（Issue #3736。SQL-80 のポインタ）: 束縛は共有 write txn から読み（[`EngineCore::bind_merge_stmt_in_writer`]）、
-//! 対象・元がどちらも実表の簡易クエリだけを通す。ビュー・部分クエリは固定文言の `0A000`、トリガは
-//! `txn_ddl::check_post_ddl_triggers` が書き込みの前に拒否する。設計記録は `docs/design/explicit-transaction.md`。
-//!
-//! 呼び出し元: `core.rs` の `ParsedSql::Merge` の腕（autocommit は暗黙 Tx 経由で明示 Tx と同じ腕・Describe）。
+//! テナント境界（P0）: 内側の表の RLS は書き込むセッションの `PolicyContext` で適用され、本モジュールは
+//! テナント情報を持たず他テナントの存在・件数を観測させない。利用者ポリシー（RLS-13）は第 1 段の候補列挙が
+//! SELECT 側の `USING` で絞り、UPDATE・DELETE を選んだ行の各 `USING` 違反を `42501` で拒否する。
+//! 台帳: `USING OPERATION_ID` つきは writer 取得直後に事前照合し（再送 `23505`／`22023`）、全区間の後に文全体で
+//! 1 エントリだけ記録する。トリガ・ビュー・`RETURNING`・DDL 済みの明示 Tx の扱いは設計記録を参照。
 
 use super::EngineCore;
 use crate::catalog::{RowIdentity, TableSchema};

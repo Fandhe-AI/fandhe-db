@@ -1,6 +1,6 @@
-//! CTE を入力に持つ JOIN のメモリ予算の事前計上の単体テスト（SQL-62・Issue #1861、PR #2729 の
-//! codex 指摘）。CTE 本文の評価結果・共有キャッシュ・参照ごとの複製が、後続の JOIN と共有する
-//! 文全体の 1 つの予算へ確保の前に計上されることを、予算上限を小さく差し替えて固定する
+//! CTE を入力に持つ JOIN のメモリ予算の事前計上の単体テスト（SQL-62）。CTE 本文の評価結果・
+//! 共有キャッシュ・参照ごとの複製が、後続の JOIN と共有する文全体の 1 つの予算へ確保の前に
+//! 計上されることを、予算上限を小さく差し替えて固定する
 //! （`EngineCore::cte_join_budget_cap_for_test`。本番の上限は 1 GiB で実データでは再現できない）。
 
 use super::EngineCore;
@@ -98,8 +98,8 @@ fn scan_result_is_bounded_by_the_remaining_shared_budget() {
     assert_eq!(err.wire_code(), "54000");
 }
 
-/// 層（射影）の出力行の見積もりは、同じ列の複数回選択ぶんの複製を数える（PR #2729 の codex 指摘。
-/// 親 1 部だけを追加計上すると、`SELECT body, body, body` が 3 部を確保してから拒否される）。
+/// 層（射影）の出力行の見積もりは、同じ列の複数回選択ぶんの複製を数える。
+/// 親 1 部だけを追加計上すると、`SELECT body, body, body` が 3 部を確保してから拒否される。
 /// 見積もりは `JoinBudget::charge_layer_output` が唯一の入口で、適用の前に呼ばれる。
 #[test]
 fn layer_output_estimate_counts_repeated_projection_columns() {

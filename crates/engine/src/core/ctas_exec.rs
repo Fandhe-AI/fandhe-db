@@ -1,26 +1,21 @@
-//! `CREATE TABLE ... AS`（CTAS。SQL-52、Issue #1677・#1678）の `EngineCore` 側の実行本体。
+//! `CREATE TABLE ... AS`（CTAS。SQL-52）の `EngineCore` 側の実行本体。
 //!
-//! 責務境界: 構文検証は `sql::allowlist`（`ValidatedCreateTableAs`。カタログを照会しない）、出力列から
-//! 列定義を導く純粋関数は `sql::ctas`（#1677）が担い、本モジュールは `core.rs` の
+//! 構文検証は `sql::allowlist`、出力列から列定義を導く純粋関数は `sql::ctas` が担い、本モジュールは
 //! `execute_parsed_in_session_inner` の `CreateTableAs` 腕（DDL 権限ゲート・作成先判定の通過後）から呼ばれ、
-//! それらを **1 つの write txn** の中で束ねる（表の作成と行の投入を原子的に行う）。`operation_id` の台帳・
-//! 冪等な再送・入力側上限の判定点の集約は #1679 で、`USING OPERATION_ID` 付きは台帳の照合（表の重複判定
-//! `42P07` より前）を行い、記録は表の作成と同じ commit に入れる。台帳必須モード（`Ledgered`）で
-//! `operation_id` 無しの `WITH DATA` は `23502` で拒否する（fail-closed）。
+//! それらを **1 つの write txn** に束ねる。`USING OPERATION_ID` 付きは台帳の照合（表の重複判定 `42P07` より
+//! 前）を行い、記録は表の作成と同じ commit に入れる。台帳必須モード（`Ledgered`）で `operation_id` 無しの
+//! `WITH DATA` は `23502` で拒否する（fail-closed）。
 //!
 //! 原子性: 書き込みゲート（単一ライタ）を取った write txn を読み取り源にも書き込み先にも使い、
 //! (1) 出力列の確定、(2) 表の作成、(3) 内側の問い合わせの評価、(4) 行の投入、を同一スナップショット上で
-//! 行って commit は 1 回だけにする（`matview_exec` の `CREATE MATERIALIZED VIEW` と同じ骨格）。途中の
-//! どこで失敗しても commit 前に txn を破棄するため、表は残らない。クラッシュ時は redb の単一 commit が
-//! 「作成前」か「作成後」のどちらかだけを見せる。CTAS が作る表は FK・DEFAULT・SEQUENCE を持たないため、
-//! `WriteTarget::InTxn` で DEFERRED の検査が COMMIT へ先送りされる懸念は当たらない。
+//! 行って commit は 1 回だけにする。途中で失敗したら commit 前に txn を破棄するため表は残らない。
+//! CTAS が作る表は FK・DEFAULT・SEQUENCE を持たないため、DEFERRED の検査が COMMIT へ先送りされることはない。
 //!
 //! テナント境界（P0）: 内側の問い合わせは書き込むセッションの `PolicyContext` で既存の読み取り経路
-//! （RLS を暗黙に適用）にだけ通す（独自の走査を持たない）。挿入行の所有テナントと可視性は書き込み段が
-//! `ctx` と `Private` に固定する。応答の行数は自セッションで挿入した件数だけ。内側の問い合わせの実カタログ
-//! での再検証（`42P01` 等）は DDL 権限ゲートの後に行い、権限の無い主体へ表の存在を観測させない。
-//! 評価中は書き込みゲートを保持するが、行数（`--max-result-rows`・`--max-insert-rows`・INDEX-4 の
-//! バッチ上限）で有界にする。
+//! （RLS を暗黙に適用）にだけ通す。挿入行の所有テナントと可視性は書き込み段が `ctx` と `Private` に固定する。
+//! 内側の問い合わせの実カタログでの再検証（`42P01` 等）は DDL 権限ゲートの後に行い、権限の無い主体へ
+//! 表の存在を観測させない。評価中は書き込みゲートを保持するため、行数（`--max-result-rows`・
+//! `--max-insert-rows`・INDEX-4 のバッチ上限）で有界にする。
 
 use super::{EngineCore, ParsedSql};
 use crate::catalog::{ColumnDef, ColumnType};

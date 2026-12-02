@@ -1,11 +1,11 @@
 //! セッション・Tx を持たない発火文脈でトリガ関数の本体を実行するホスト（TABLE-45・SQL-68・RLS-10。
-//! Issue #3184。設計は `docs/design/plpgsql-subset.md` の「Issue #3184 追記」と実行モデルの D1・D9・D10）。
+//! 設計は `docs/design/plpgsql-subset.md` と実行モデルの D1・D9・D10）。
 //!
-//! 呼び出しの流れは `tenant` の書き込み経路 → `trigger::fire` → `TriggerRuntime::invoke` →
+//! 流れは `tenant` の書き込み経路 → `trigger::fire` → `TriggerRuntime::invoke` →
 //! [`PlpgsqlTriggerInvoker`](crate::trigger::call::PlpgsqlTriggerInvoker) → 本モジュールの
-//! `impl TriggerHost for EngineCore`。発火点が持つのは外側の write txn と呼び出しテナントの
-//! `PolicyContext` の借用（[`TriggerWriteHandle`](crate::trigger::write_handle::TriggerWriteHandle)）だけで、
-//! `SessionState`・`SessionTransaction` は無い。そこで次の 2 つで補う。
+//! `impl TriggerHost for EngineCore`。発火点が持つのは外側の write txn と呼び出しテナントの `PolicyContext` の
+//! 借用（[`TriggerWriteHandle`](crate::trigger::write_handle::TriggerWriteHandle)）だけで、`SessionState`・
+//! `SessionTransaction` は無い。そこで次の 2 つで補う。
 //!
 //! - 主体: 文の実行入口が張った発火元セッションの主体の写し（`trigger::subject`）から派生セッションを作る。
 //!   ロール・`search_path`・一時カタログ等は発火元のまま（権限を広げない）。区間が無ければ `0A000`
@@ -13,14 +13,11 @@
 //!   使う。式評価・条件評価・`42702` 検査・`%TYPE` 解決は通常の本体と共有し、SQL の実行（[`run_tokens_trigger`]）
 //!   だけを本モジュールの文種ゲートへ回す
 //!
-//! fail-closed: 受け付ける文は「`FROM` なしの `SELECT`」・「`INSERT ... VALUES`（`ON CONFLICT`・`RETURNING`・
-//! ビュー・一時表・SCHEMA 修飾なし）」・「`UPDATE`（単一行 `id` 指定形と述語形。`RETURNING`・`FROM`・WHERE 内
-//! サブクエリ・ビュー・一時表・SCHEMA 修飾なし。Issue #3186）」・「`DELETE`（単一行・述語形。`RETURNING`・
-//! `USING`・ビュー・一時表・SCHEMA 修飾なし。Issue #3187）」・「表を読む `SELECT`（`USING PLAN`・`FOR UPDATE`・
-//! ビュー・一時表・SCHEMA 修飾なし。外側の write txn を読み取り源にして自 txn の未 commit の変更が見える。
-//! Issue #3187）」だけの明示的な許可リストで、それ以外は固定文言の `0A000`。本体の書き込みは台帳に記録しない
-//! （外側の文の 1 エントリだけが台帳に載る。D10）。外側の行ループが進行中の表への本体の `DELETE` は
-//! `trigger::row_loop` の暫定ガード（D6）で `0A000`。
+//! fail-closed: 受け付ける文は明示的な許可リストだけで、それ以外は固定文言の `0A000`。許可は `FROM` なしの
+//! `SELECT`・`INSERT ... VALUES`・`UPDATE`／`DELETE`（単一行と述語形）・表を読む `SELECT`（外側の write txn を読み取り源に
+//! し、自 txn の未 commit の変更が見える）。ビュー・一時表・SCHEMA 修飾・`RETURNING`・`ON CONFLICT`・`UPDATE ... FROM`・
+//! `DELETE ... USING`・`USING PLAN`・`FOR UPDATE`・WHERE 内サブクエリは不可。本体の書き込みは台帳に記録しない（外側の文の 1 エントリだけが
+//! 載る。D10）。外側の行ループが進行中の表への本体の `DELETE` は `trigger::row_loop` の暫定ガード（D6）で `0A000`。
 
 use super::plpgsql_host::{CorePlHost, HostTxn, PlCallOptions, TriggerInvocation};
 use super::{session_time_zone_scope, EngineCore, ParsedSql};

@@ -1,40 +1,23 @@
-//! データ変更 CTE（`WITH d AS (INSERT|UPDATE|DELETE ... [RETURNING ...]) SELECT ...`）の
-//! 実行本体（SQL-63・Issue #1876・#1877。親: #1874。構文受理・名前・列の確定は #1875）。
+//! データ変更 CTE（`WITH d AS (INSERT|UPDATE|DELETE ... [RETURNING ...]) SELECT ...`）の実行本体
+//! （SQL-63）。検証済みの実行計画（[`ValidatedDataModifyingCte`]）を 1 つの write txn 上で実行する。
 //!
-//! 責務境界: 検証済みの実行計画（[`ValidatedDataModifyingCte`]）を 1 つの書き込みトランザクションの
-//! 上で実行する。副文は単独の DML と**同じフォーム関数**（`execute_*_form`／`execute_*_returning_form`）を
-//! 通す（第 2 の書き込み経路を作らない）ため、RLS の暗黙適用・制約検査・行数上限・`RETURNING` の
-//! バイト上限はそのまま効く。副文の `RETURNING` 行は具体化し、主クエリの外側処理は評価後射影形
-//! ビューと同じ `sql::view_buffered`（`plan_outer_parts`／`apply_outer`）を通す。
+//! 副文は単独の DML と**同じフォーム関数**（`execute_*_form`／`execute_*_returning_form`）を通すため、
+//! RLS・制約検査・行数上限・`RETURNING` のバイト上限はそのまま効く。主クエリの外側処理は
+//! `sql::view_buffered`（`plan_outer_parts`／`apply_outer`）を通す。
 //!
-//! 1 文内の意味論（Issue #1877。PostgreSQL に揃える）: 全副文と主クエリは文の開始時点の状態を読み、
-//! 互いの変更は `RETURNING` を通したときだけ見える。実行順（エラーの優先順位もこの順）は次のとおり。
-//! 1. 外側の事前計画（束縛エラーの確定）と実行形のゲート（書き込み前）
-//! 2. 台帳の事前照合
-//! 3. 段 A: 全副文の `WHERE` サブクエリを書き込み前に定数へ解決する
-//! 4. 段 B: 主クエリが実表・ビュー・SELECT 本文 CTE を読む形は、ここで実体化する（副文の書き込み前）
-//! 5. 段 C: 副文を `WITH` の定義順にすべて実行する（参照されない副文・`RETURNING` なしの副文も実行）
-//! 6. 台帳記録 → 主クエリの結果（副文を読む形は `RETURNING` 行に外側処理を適用）
+//! 文内の意味論（PostgreSQL に揃える）: 全副文と主クエリは文の開始時点の状態を読み、互いの変更は
+//! `RETURNING` を通したときだけ見える。実行順（エラーの優先順位もこの順）:
+//! (1) 外側の事前計画と実行形のゲート → (2) 台帳の事前照合 → (3) 段 A: 全副文の `WHERE` サブクエリを定数へ解決
+//! → (4) 段 B: 実表・ビュー・SELECT 本文 CTE を読む主クエリの実体化 → (5) 段 C: 副文を `WITH` の定義順にすべて
+//! 実行 → (6) 台帳記録 → 主クエリの結果。同じ行を複数の副文が変更する場合は `tenant::statement_writes` の文内変更集合で
+//! 後の副文が先の副文の書いた行を対象にしないよう固定する（`docs/design/data-modifying-cte.md`）。
 //!
-//! 同じ行を複数の副文が変更する場合は、`tenant::statement_writes` の文内変更集合で後の副文が先の副文の
-//! 書いた行を対象にしないよう固定する（`docs/design/data-modifying-cte.md`）。
-//!
-//! 原子性: 呼び出し元が write txn を用意する。autocommit は `execute_subquery_dml_autocommit` と
-//! 同じ文単位の暗黙トランザクション（commit 時に遅延 FK の検査を通る）、明示・暗黙トランザクションは
-//! 共有 write txn（`execute_in_active_txn` の腕）。失敗（副文の制約違反・主クエリのエラー・上限超過）は
-//! txn の abort で全体が破棄される（明示トランザクションは呼び出し元が `Failed` へ遷移させる）。
-//!
-//! 台帳（SQL-63 (5)・RECOVER-1・RECOVER-11）: 文末の `USING OPERATION_ID` で文全体を 1 エントリで記録する。
-//! 最初の副文を実行する**前**に事前照合し（再送は何も実行せず `23505`／`22023`）、全副文の後に記録する。
-//! 副文自身は `operation_id` を持たないため、副文の実行中だけ台帳モードを「省略可」へ切り替える
-//! （[`SubstatementLedgerScope`]。`Ledgered` のままだと副文が `23502` になる）。台帳・世代の単位は
-//! 定義順で最初の副文の対象表（決定的。`docs/design/data-modifying-cte.md`）。
-//!
-//! テナント境界（P0）: 副文・主クエリとも呼び出したセッション自身の `PolicyContext` で実行し、
-//! 計画はテナントを保持しない（RLS-10 (b)）。エラーは固定文言で、行の値・他テナントの存在を含めない。
-//!
-//! 呼び出し元: `core.rs` の `execute_in_active_txn`（`ParsedSql::DataModifyingCte` 腕。autocommit も
-//! 暗黙トランザクション経由で同じ腕に到達する）と Describe 腕（[`EngineCore::describe_data_modifying_cte`]）。
+//! 原子性: 呼び出し元が write txn を用意し、失敗は txn の abort で全体が破棄される（明示 Tx は呼び出し元が
+//! `Failed` へ遷移させる）。台帳: 文末の `USING OPERATION_ID` で文全体を 1 エントリとして最初の副文の**前**に
+//! 事前照合し（再送は `23505`／`22023`）、全副文の後に記録する。副文は `operation_id` を持たないため実行中だけ
+//! 台帳モードを「省略可」へ切り替える（[`SubstatementLedgerScope`]）。
+//! テナント境界（P0）: 副文・主クエリとも呼び出したセッション自身の `PolicyContext` で実行する。
+//! エラーは固定文言で、行の値・他テナントの存在を含めない。
 
 use super::EngineCore;
 use crate::policy::PolicyContext;

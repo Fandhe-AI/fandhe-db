@@ -71,7 +71,7 @@ mod tests {
     use super::EngineCore;
 
     /// writer 待機中に別の書き込み者が `DROP TABLE` を確定した場合、取得後の再検証で `42P01`
-    /// になる（SQL-38・Issue #1958 のレビュー指摘。取得前の存在確認だけでは通ってしまう）。
+    /// になる（SQL-38。取得前の存在確認だけでは通ってしまう）。
     #[test]
     fn table_dropped_while_waiting_for_writer_is_42p01() {
         let path = unique_db_path("lock-exec-drop-race");
