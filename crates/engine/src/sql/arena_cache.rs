@@ -1,47 +1,23 @@
-//! `sql::exec::execute_statement_with_cache` 専用の [`crate::arena::VectorArena`]
-//! テーブル世代整合キャッシュ（Issue #363・VectorArena のテーブル世代整合キャッシュ
-//! 化）。
+//! `sql::exec::execute_statement_with_cache` 専用の [`crate::arena::VectorArena`] テーブル世代整合キャッシュ。
 //!
-//! [`crate::core::PrefilterCache`]（`EngineCore::search`・Rust API 直呼び経路が使う）
-//! と役割は同種だが、失効判定の世代源泉が異なる: `PrefilterCache` はストレージ全体
-//! 世代（`Storage::current_generation`）を見るのに対し、本キャッシュは**テーブル
-//! 単位世代**（`catalog::table_generation_in_txn`。`USING PLAN` の I/O 前後照合が
-//! 使うのと同じ源泉）を見る。SQL 表層は 1 クエリが 1 テーブルのみを対象とするため、
-//! テーブル単位世代の方が「無関係な他テーブルへの書き込みでエントリを不要に失効
-//! させない」点でキャッシュの有効性が高い（`docs/design/
-//! table-generation-rejection-granularity.md` の粒度判断を踏襲。両者を混在させず、
-//! `PrefilterCache` をテーブル単位世代へ統一する判断は本 Issue のスコープ外
-//! ——`sql::exec` 経路の追加のみを対象とする）。
+//! [`crate::core::PrefilterCache`] と役割は同種だが、失効判定の世代源泉が異なる。`PrefilterCache` は
+//! ストレージ全体世代、本キャッシュは**テーブル単位世代**（`catalog::table_generation_in_txn`。
+//! `USING PLAN` の I/O 前後照合と同じ源泉）を見る。無関係な他テーブルへの書き込みでエントリを失効
+//! させないための粒度（`docs/design/table-generation-rejection-granularity.md`）。
 //!
-//! **キー**: `(table, ctx)` の完全一致（[`PolicyContext`] は `PartialEq`/`Eq` を
-//! テナント ID・許可可視性集合の値比較として実装しており、`ImplicitRlsHook::
-//! predicate` はこれら以外の入力を一切読まない。security.md P0「テナント分離の
-//! 検査を外す/緩める/バイパス経路を作らない」: ctx が 1 bit でも異なれば別エントリ
-//! になり、他テナント・他可視性のスナップショットを供する経路を構造的に作らない）。
+//! **キー**: `(table, ctx)` の完全一致。[`PolicyContext`] の `PartialEq`/`Eq` はテナント ID・許可可視性集合の
+//! 値比較で、`ImplicitRlsHook::predicate` はこれ以外を読まない。ctx が 1 bit でも違えば別エントリになり、
+//! 他テナント・他可視性のスナップショットを供する経路を作らない（テナント分離を緩めない）。
 //!
-//! **fail-closed 契約（[`SqlArenaCache::lookup`] と [`SqlArenaCache::insert`] で
-//! 非対称。`sql::sparse_cache::SparseIndexCache` と同型 — Issue #357 のレビュー
-//! 指摘対応（codex-review P1・Cursor Bugbot 指摘）で確立した契約をそのまま踏襲する）**:
-//! - [`SqlArenaCache::lookup`] は世代不一致・ロック毒化・世代読み取り失敗のいずれも
-//!   「見つからなかった」として扱う。ただし `read_txn`（呼び出し元のスナップ
-//!   ショット）視点での不一致は、そのエントリが真に stale（`storage` から読んだ
-//!   最新世代より古い）と確認できた場合のみ破棄する。`read_txn` が古い可能性が
-//!   あるため、より新しい在り得るエントリを「不一致」というだけで消してはならない。
-//! - [`SqlArenaCache::insert`] は挿入対象自身が既に古い場合・ロック毒化時は
-//!   キャッシュへ**反映しない**が、呼び出し元へは常に構築済みの `Arc<SqlArenaSnapshot>`
-//!   を返す（呼び出し元がこの結果を構築したのは自分自身のクエリの `read_txn`
-//!   〔単一スナップショット〕上であり、そのスナップショットの中でのみ使う限り
-//!   stale にはなり得ないため。fail-closed が守るべき対象は「stale な**キャッシュ**を
-//!   別クエリへ供すること」であって、この 1 回限りの自分自身の結果ではない）。
-//!   また `retain` による世代不一致エントリの一括破棄は**挿入対象テーブルに限定**
-//!   する（テーブルごとに世代カウンタが独立しているため、他テーブルのエントリと
-//!   世代を比較しても意味がない。比較すると無関係な他テーブルの有効なエントリまで
-//!   誤って巻き添え失効させる）。
+//! **fail-closed 契約**（[`SqlArenaCache::lookup`] と [`SqlArenaCache::insert`] で非対称。`sql::sparse_cache::SparseIndexCache` と同型）:
+//! - `lookup`: 世代不一致・ロック毒化・世代読み取り失敗は「見つからなかった」。`read_txn` 視点の不一致は、
+//!   `storage` から読んだ最新世代より古いと確認できたエントリだけ破棄する（`read_txn` が古い可能性があるため）。
+//! - `insert`: 挿入対象が既に古い場合・ロック毒化時はキャッシュへ反映しないが、呼び出し元へは常に構築済みの
+//!   `Arc<SqlArenaSnapshot>` を返す（自分のクエリの `read_txn` 上でのみ使う限り stale にならず、守る対象は
+//!   stale なキャッシュを別クエリへ供すること）。世代不一致エントリの一括破棄は挿入対象テーブルに限る。
 //!
-//! **容量**: [`MAX_SQL_ARENA_CACHE_ENTRIES`]・[`MAX_SQL_ARENA_CACHE_TOTAL_BYTES`] を
-//! 超えないよう、[`crate::core::PrefilterCache`] と同じ手順（同一キー重複除去 →
-//! 挿入対象テーブルに限った現在世代との不整合エントリの一括破棄 → それでも超過
-//! するなら LRU 追い出し）で管理する。
+//! **容量**: [`MAX_SQL_ARENA_CACHE_ENTRIES`]・[`MAX_SQL_ARENA_CACHE_TOTAL_BYTES`] を超えないよう、`PrefilterCache`
+//! と同じ手順（同一キー重複除去 → 挿入対象テーブルの世代不整合の破棄 → 超過なら LRU 追い出し）で管理する。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -251,27 +227,18 @@ impl SqlArenaCache {
     }
 
     /// `(table, ctx)` に一致し、`read_txn` のスナップショットにおけるテーブル世代と
-    /// 整合するエントリを探す。ロック毒化・世代読み取り失敗はいずれも「見つから
-    /// なかった」として扱う（fail-closed。`core.rs::PrefilterCache::lookup` と同じ
-    /// 方針）。
+    /// 整合するエントリを探す。ロック毒化・世代読み取り失敗は「見つからなかった」として
+    /// 扱う（fail-closed）。
     ///
-    /// `read_txn` は呼び出し元（`sql::exec::execute_statement_with_cache`）がこの
-    /// クエリ全体で使う単一の read トランザクションそのものを渡す契約とする
-    /// （新規トランザクションを開かない）。これにより、ここで読む世代は呼び出し元が
-    /// これから走査する行集合と同一スナップショットのものになる。
+    /// `read_txn` は呼び出し元（`sql::exec::execute_statement_with_cache`）がクエリ全体で使う
+    /// 単一の read トランザクションそのものを渡す契約（新規に開かない）。ここで読む世代は
+    /// これから走査する行集合と同一スナップショットになる。
     ///
-    /// **世代不一致時の破棄条件（Issue #363 レビュー指摘対応・Cursor Bugbot 指摘。
-    /// Issue #357・`sql::sparse_cache::SparseIndexCache::lookup` と同じ契約）**:
-    /// `read_txn` は呼び出し元ごとに異なるスナップショット（古い可能性がある）で
-    /// あり、`current_generation`（`read_txn` から読んだ世代）より新しいエントリが
-    /// 存在し得る。そのエントリは「この `read_txn` の視点では使えない（ミス）」が、
-    /// 真に stale なわけではなく、より新しいスナップショットから見る別の in-flight
-    /// クエリにとっては依然有効な場合がある。そのためエントリを見つけ次第破棄は
-    /// せず、`storage`（[`Self::insert`] と同様に新規 read トランザクションで
-    /// 再読取する。並行書き込みとの競合検出用）から読んだ「真に最新の」世代と比較
-    /// し、エントリがそれより厳密に古い場合（`built_table_generation <
-    /// true_current_generation`）に限り stale と判定して破棄する。世代は単調増加の
-    /// ため `built_table_generation` が真の最新世代を上回ることはない。
+    /// **世代不一致時の破棄条件**（`sql::sparse_cache::SparseIndexCache::lookup` と同じ契約）:
+    /// `read_txn` は古い可能性があり、`read_txn` から読んだ世代より新しいエントリが存在し得る。
+    /// そのエントリは真に stale とは限らないため、不一致だけでは破棄しない。`storage` から新規 read
+    /// トランザクションで読んだ最新世代と比較し、エントリがそれより厳密に古い場合
+    /// （`built_table_generation < true_current_generation`）に限り破棄する。
     pub(crate) fn lookup(
         &self,
         storage: &Storage,
@@ -364,12 +331,9 @@ impl SqlArenaCache {
             guard.entries.remove(pos);
         }
 
-        // 挿入対象テーブルに限定して世代不一致エントリを破棄する（Issue #363
-        // レビュー指摘対応・Cursor Bugbot 指摘: テーブルごとに世代カウンタが独立
-        // している〔モジュールドキュメント参照〕ため、`current_generation` は
-        // 挿入対象テーブル自身の世代であり、他テーブルのエントリと比較しても
-        // 無意味。従来は全エントリへ一律適用しており、他テーブルの有効なエントリ
-        // まで世代不一致と誤判定して巻き添え破棄していた）。
+        // 挿入対象テーブルに限定して世代不一致エントリを破棄する。世代カウンタは
+        // テーブルごとに独立で、`current_generation` は挿入対象自身の世代のため、
+        // 他テーブルのエントリとは比較しない（有効なエントリを巻き添えにしない）。
         let before = guard.entries.len();
         guard.entries.retain(|e| {
             e.table != table || e.snapshot.built_table_generation() == current_generation
@@ -627,10 +591,8 @@ mod tests {
 
     #[test]
     fn insert_does_not_evict_valid_entries_of_other_tables() {
-        // Issue #363 レビュー指摘対応（Cursor Bugbot 指摘）: `insert` の世代不一致
-        // retain がテーブル横断で全エントリを見てしまうと、挿入対象テーブルの世代
-        // （他テーブルとは無関係な値）とたまたま一致しない他テーブルの有効な
-        // エントリまで誤って破棄してしまう。
+        // `insert` の世代不一致 retain はテーブル横断で見ない: 挿入対象テーブルの世代と
+        // 一致しない他テーブルの有効なエントリを破棄してはならない。
         let path = unique_db_path("arena-cache-cross-table");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -680,9 +642,8 @@ mod tests {
 
     #[test]
     fn lookup_does_not_delete_newer_entry_when_caller_snapshot_is_stale() {
-        // Issue #363 レビュー指摘対応（Cursor Bugbot 指摘）: 呼び出し元の `read_txn`
-        // が古いスナップショットの場合、そのスナップショット視点の世代と不一致と
-        // いうだけで、より新しい（真に有効な）エントリを削除してはならない。
+        // 呼び出し元の `read_txn` が古いスナップショットの場合、その視点の世代と不一致という
+        // だけで、より新しい（真に有効な）エントリを削除してはならない。
         let path = unique_db_path("arena-cache-old-snapshot");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
