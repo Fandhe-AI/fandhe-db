@@ -1,41 +1,23 @@
-//! `POST /v1/query` 前段の認証ミドルウェア（Issue #754・TASK-174。対象
-//! ビヘイビア HTTP-5・HTTP-6・HTTP-7。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-174・`docs/spec/04-behavior/http-transport.md` HTTP-5, HTTP-6,
-//! HTTP-7）。
+//! `POST /v1/query` 前段の認証ミドルウェア（Issue #754・TASK-174。HTTP-5・HTTP-6・HTTP-7。ポインタ:
+//! `docs/spec/05-tasks.md` TASK-174・`docs/spec/04-behavior/http-transport.md`）。
 //!
-//! 呼び出し文脈: [`crate::http::router::Router`] が `target == "/v1/query"`
-//! を一致させたときに [`authenticate`] を呼ぶ。成功すれば返る
-//! [`SessionPrincipal`] が後続（[`crate::http::query::gate::handle`]・将来の
-//! op 束縛・実行〔#759・#763 以降〕）へ渡す**唯一のテナント文脈**であり、
-//! ヘッダ・JSON 本文・パスからテナントを読む経路は構造上持たせない（HTTP-7
-//! 「クライアント自己申告の `tenant_id` はテナント文脈を上書きしない」）。
+//! [`crate::http::router::Router`] が `/v1/query` で [`authenticate`] を呼ぶ。成功すれば返る
+//! [`SessionPrincipal`] が後続（[`crate::http::query::gate::handle`] 等）へ渡す**唯一のテナント文脈**で、
+//! ヘッダ・JSON 本文・パスからテナントを読む経路は持たせない（HTTP-7: 自己申告の `tenant_id` は上書きしない）。
 //!
 //! ## 処理順序（fail-closed。契約の一部）
-//!
-//! 1. [`authenticate`]（Bearer 検証。[`crate::http::session::bearer::
-//!    extract_bearer_token`] → [`crate::http::session::store::SessionStore::
-//!    lookup`]）を**本文検証・テナントヘッダ検査より前**に行う。未認証の
-//!    クライアントに本文スキーマの挙動・ヘッダ受理挙動を探索させないため
-//!    （呼び出し元 [`crate::http::router::Router`] がこの順序を実施する）。
+//! 1. [`authenticate`]（[`crate::http::session::bearer::extract_bearer_token`] →
+//!    [`crate::http::session::store::SessionStore::lookup`]）を**本文検証・テナントヘッダ検査より前**に
+//!    行う。未認証のクライアントに本文スキーマ・ヘッダ受理の挙動を探索させないため。
 //! 2. [`reject_tenant_headers`]（`tenant_id` 相当のヘッダ拒否）。
-//! 3. 本文検証（[`crate::http::query::gate`] の責務）。
+//! 3. 本文検証（[`crate::http::query::gate`] の責務）。パス位置の `tenant_id` は構文違反でサーバー状態を
+//!    含まないため、認証より前に [`crate::http::router`] で判定してよい（本モジュールの対象外）。
 //!
-//! パス位置の `tenant_id`（`/v1/query/tenant-id/...` 等）は要求自身の構文
-//! 違反でありサーバー状態・テナント存在情報を含まないため、認証より前の
-//! ルーティング段（[`crate::http::router`]）で判定してよい契約とする
-//! （本モジュールの対象外）。
-//!
-//! ## トークン照合の比較方式（Issue #754 での再評価。結論: 現状維持）
-//!
-//! [`crate::http::session::store::SessionStore`] は `HashMap<SessionToken,
-//! Entry>`（プロセスごとにランダムな `SipHash` 鍵）による照合を維持する。
-//! バケット一致に到達するには鍵の知識が必要であり、一致後の `[u8; 32]::eq`
-//! 短絡比較はネットワーク越しの応答時間から観測可能な側チャネルにならないと
-//! 判断する。加えて欠落・不正・未知・期限切れ・close 済みのいずれも
-//! [`authenticate`] は同一の [`MiddlewareError`]（`28000`・固定文言）へ収束
-//! させ、`lookup` は `issued_at` を更新しないため応答内容にも状態差が出ない。
-//! `store.rs` module doc の「#754 で再評価対象」はこの判断で確定する
-//! （定数時間比較への置換は行わない）。
+//! ## トークン照合の比較方式（結論: 現状維持）
+//! `SessionStore` の `HashMap<SessionToken, Entry>`（プロセスごとにランダムな `SipHash` 鍵）による照合を
+//! 維持する。バケット一致には鍵の知識が必要で、一致後の `[u8; 32]::eq` の短絡比較は応答時間から観測できる
+//! 側チャネルにならないと判断し、定数時間比較へは置換しない。欠落・不正・未知・期限切れ・close 済みは
+//! いずれも同一の [`MiddlewareError`]（`28000`・固定文言）へ収束させ、`lookup` は `issued_at` を更新しない。
 
 use std::time::Instant;
 

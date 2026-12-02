@@ -40,32 +40,27 @@ pub const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// NoSQL 表層で TLS 構成済み・`--tls-mode allow` の下、同時接続数上限超過時に
 /// 平文／TLS を判別するための先頭バイト `peek` に適用する読み取りタイムアウト
-/// （Issue #968 codex-review P1 是正。`docs/design/tls-wire-connection.md`
-/// 「HTTPS 表層」節）。`REJECT_WRITE_TIMEOUT` と同じ理由（拒否経路が accept
-/// ループ・`RejectWorkerLimiter` の枠を無期限に占有しない）で小さく設定する。
+/// （`docs/design/tls-wire-connection.md`「HTTPS 表層」節）。
+/// `REJECT_WRITE_TIMEOUT` と同じ理由（拒否経路が accept ループ・
+/// `RejectWorkerLimiter` の枠を無期限に占有しない）で小さく設定する。
 pub const REJECT_TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// commit 成功境界を跨いだ panic 発生時に緊急応答（TASK-153・ERR-1・ERR-5 の
+/// commit 成功境界を跨いだ panic 発生時の緊急応答（TASK-153・ERR-1・ERR-5。
 /// `crate::error_response::encode_with_detail` が組み立てる `S`/`C`/`M`＋`D`
 /// （`D`=`crate::error_response::MAY_BE_COMMITTED_DETAIL`）の ErrorResponse。
-/// `simple_query::build_emergency_response_bytes` 参照）を
-/// 書き込むためのソケット書き込みタイムアウト（TASK-97、対象ビヘイビア:
-/// RECOVER-6）。この応答は
-/// `engine::recovery::panic_hook::emergency_send_decision` が commit-pending
-/// 世代の一致を確認できた場合にのみ送出される（`simple_query::
-/// build_emergency_response_bytes` のドキュメント参照）。
+/// `simple_query::build_emergency_response_bytes` 参照）を書き込むための
+/// ソケット書き込みタイムアウト（TASK-97、対象ビヘイビア: RECOVER-6）。
+/// 応答は `engine::recovery::panic_hook::emergency_send_decision` が
+/// commit-pending 世代の一致を確認できた場合にのみ送出される。
 ///
-/// `crate::simple_query::execute_and_respond` は「outcome を決定する区間」
-/// （`engine.execute_sql_in_session` の呼び出しを含むブロック）だけこの値を
-/// `engine::recovery::panic_hook::EmergencyResponseRegistration::register` へ
-/// `Duration` として渡す（ソケットへは登録時に設定しない ―― `TcpStream::
-/// try_clone` はソケット共有のため登録時に設定すると通常応答の書き込みにも
-/// 波及してしまう。`panic_hook` モジュールドキュメント参照）。panic フックが
-/// 実際に緊急応答を書き込む直前にのみこの値をソケットへ適用する。
-/// panic フックは unwind 中の同期書き込みであり、読み出しを止めたクライアント
-/// が終了処理を無期限に遅延させる経路を作らないよう、[`REJECT_WRITE_TIMEOUT`]
-/// より緩めつつ有界な値とする（緊急応答は 1 フレームのみで小さいため、通常の
-/// クエリ応答〔[`READ_TIMEOUT`]〕ほど長い猶予は不要）。
+/// `crate::simple_query::execute_and_respond` は「outcome を決定する区間」だけ
+/// この値を `EmergencyResponseRegistration::register` へ `Duration` として渡す。
+/// ソケットへは登録時に設定しない（`TcpStream::try_clone` はソケット共有で、
+/// 通常応答の書き込みにも波及するため）。panic フックが緊急応答を書き込む
+/// 直前にのみソケットへ適用する。unwind 中の同期書き込みが、読み出しを止めた
+/// クライアントに無期限に遅延させられないよう、[`REJECT_WRITE_TIMEOUT`] より
+/// 緩めつつ有界な値とする（1 フレームのみで小さいため [`READ_TIMEOUT`] ほどの
+/// 猶予は不要）。
 pub const EMERGENCY_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 上限超過接続への拒否応答（[`reject_too_many_connections`]）を書き込むために
@@ -169,23 +164,18 @@ pub const MAX_RESPONSE_BUFFER_BYTES: usize = 1024 * 1024;
 pub const COPY_DISCARD_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// [`COPY_DISCARD_MAX_BYTES`] へ各フレームの読み捨てごとに加算するヘッダー
-/// 分の固定オーバーヘッド（型バイト 1 + 長さフィールド 4）。codex-review
-/// 指摘（PRRT_kwDOUAKASM6ltyY2）: 旧実装は CopyData／Flush／Sync の *body* 長
-/// のみを予算へ加算しており、body が空（宣言長 4）のフレームを連送しても
-/// 予算を一切消費しなかったため、クライアントが極小フレームを送り続けて
-/// 接続スロットを無期限に占有できた。フレームヘッダー自体の消費バイト量も
-/// 必ず予算へ含めることで、body 長に関わらず読み捨てフレーム数に比例して
-/// 予算が減っていくことを保証する。
+/// 分の固定オーバーヘッド（型バイト 1 + 長さフィールド 4）。body が空
+/// （宣言長 4）のフレームを連送しても予算が減らず接続スロットを無期限に
+/// 占有されるのを防ぐため、ヘッダーの消費バイト量も必ず予算へ含め、
+/// body 長に関わらずフレーム数に比例して予算が減るようにする。
 pub const COPY_DISCARD_FRAME_OVERHEAD_BYTES: usize = 5;
 
 /// 読み捨て状態（[`COPY_DISCARD_MAX_BYTES`] 参照）で許容するフレーム件数の
-/// 上限。バイト予算とは独立に判定する（codex-review 指摘・
-/// PRRT_kwDOUAKASM6ltyY2）。[`COPY_DISCARD_FRAME_OVERHEAD_BYTES`] によるバイト
-/// 予算への加算だけでは、バイト予算を使い切るまでに要するフレーム数
-/// （16 MiB ÷ 5 バイト ≈ 335 万件）が非現実的に大きく、実効的な上限として
-/// 機能しない。本値は 1 個の COPY セッションで正当なクライアントが送る
-/// Flush／Sync／空 CopyData の件数を大きく超え、かつ攻撃者が極小フレームを
-/// 連送して接続スロットを無期限に占有する経路を有限時間で遮断する。
+/// 上限。バイト予算とは独立に判定する。バイト予算だけでは使い切るまでの
+/// フレーム数（16 MiB ÷ 5 バイト ≈ 335 万件）が非現実的に大きく、実効的な
+/// 上限にならない。本値は 1 個の COPY セッションで正当なクライアントが送る
+/// Flush／Sync／空 CopyData の件数を大きく超え、かつ極小フレームの連送で
+/// 接続スロットを無期限に占有する経路を有限時間で遮断する。
 pub const COPY_DISCARD_MAX_MESSAGES: usize = 4096;
 
 /// SQLSTATE `53300`（too_many_connections）。ポインタ:
@@ -487,8 +477,8 @@ pub const MAX_PORTALS_PER_SESSION: usize = 64;
 
 /// 接続（セッション）単位で、中断（`PortalSuspended`）中の全 portal が
 /// 合算で保持できる、エンコード済み `DataRow` の合計バイト数上限
-/// （Issue #934。PR #1013 レビュー指摘・P0 を受け、名称どおりセッション
-/// 全体の上限として運用する）。`max_rows` による分割送出で残り行を
+/// （Issue #934。名称どおりセッション全体の上限として運用する）。
+/// `max_rows` による分割送出で残り行を
 /// メモリ上に保持し続ける間の上限であり、`extended_query::Portal` が
 /// `Suspended` 状態へ遷移する行を 1 行エンコードするたびに、他の全 portal
 /// の中断保持分と合算して判定する（超過が判明した時点で残りの行の
