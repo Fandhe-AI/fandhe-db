@@ -2529,6 +2529,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 内容: 現状の整理、同期応答と別の境界の分離、非観測の契約、旧実体の掃除、Tx 内の経路の棚卸し、受理を広げる順序、#3730 案 A との整合、未決事項、実装 Issue の分割案。
 - spec の確認: TABLE-42 を確認した。食い違いの可能性は 1 項目（実体化の時点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
 
+**Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 本体 `create_table_as_body` は呼び出し元の write txn を受け取り begin・commit をしない。autocommit の包みが writer の取得と commit（効果が `Nothing` 以外で 1 回）を担う。write txn は 1 つだけ開く（旧 `record_ctas_noop` の 2 本目をやめた）。
+- 名前の衝突（`42P07`）は write txn 上で確定する（V3。`catalog::relation_name_exists_in`）。autocommit の判定順・SQLSTATE・台帳の照合順・確認点は不変。Tx 内の CTAS は引き続き `0A000`（受け皿 #3856・#3859・#3860・#3861）。
+
 ## Issue #3824（feat(engine): DDL 済みの Tx で消えた列を指す INSERT・UPDATE の SQLSTATE を PG17 の実測に揃える。SQL-80 のポインタ。親 #3697）
 
 - 決定: 再 Parse の照合が `$n` の型の食い違いを見つけたとき（Tx の版が食い違う場合に限る）、消えた列は名前を含まない固定文言の `42703`（`SqlSurfaceError::PreparedColumnVanished`）、Parse 時の型で再解析した結果が型の食い違いなら `42804`・`42883` を返す。それ以外は従来の `0A000`。拒否の地点は変えず受理は広げない。実装は `crates/engine/src/core/refresh_param_diag.rs`

@@ -1,33 +1,23 @@
 //! `precision` モードの実行契約（TASK-162、対象ビヘイビア: SEARCH-9。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-162・`docs/spec/04-behavior/search.md` SEARCH-9）。
 //!
-//! 責務境界: 候補生成（`sql::exec::execute_statement` の DISTANCE 段。`recall` と
-//! 共通の dense／hybrid RRF）が返した順位付き候補列に対して、確信度判定
-//! （「ゲート」）を適用する純粋関数群を提供する。ゲートは
+//! 候補生成（`sql::exec::execute_statement` の DISTANCE 段。`recall` と共通の dense／hybrid
+//! RRF）の順位付き候補列へ確信度判定（「ゲート」）を適用する純粋関数群。
 //! - 確信度が閾値以上なら上位少数件（既定 Top-1）を返す
 //! - 閾値未満なら**空集合**（エラーではなく通常応答の 0 行）を返す（fail-closed）
 //!
-//! を行う。呼び出し元は `sql::exec::execute_statement` のみで、DISTANCE 段（＋
-//! `HINT ORDER` で先行する場合は SCALAR 事後フィルタ）の**後**、`RlsSafetyNet::apply`
-//! の**前**に適用する（`sql::exec` モジュールドキュメント「PRECISION ゲート段」参照）。
-//! `RlsSafetyNet` は行を「減らす」ことしかしないため、ゲート通過後に安全網が行を
-//! 落としても「確信のない行が増える」方向にはならず fail-closed が保たれる。
+//! 呼び出し元は `sql::exec::execute_statement` のみで、DISTANCE 段（＋ SCALAR 事後フィルタ）の
+//! **後**、`RlsSafetyNet::apply` の**前**に適用する。安全網は行を減らすだけなので fail-closed は保たれる。
 //!
-//! リランキング層（`rerank.rs`。SEARCH-7）は `sql::exec` のハイブリッド経路の後段へ結線済み
-//! （Issue #2142・SEARCH-15。設計記録: `docs/design/rerank-wiring-policy.md` D3）だが、
-//! `precision` モードではリランキングを適用しない。確信度閾値（[`ConfidenceThresholds`]）は
-//! dense／RRF の尺度で校正されており、別尺度のスコアへ当てると誤った空集合や誤った確信を
-//! 生むためである。よってゲートが見る「最終スコア」は常に候補生成スコア
-//! （dense の cosine 類似度・hybrid の正規化 RRF スコア）であり、リランキング後スコアから
-//! 確信度を計算する経路は持たない。
+//! `precision` モードではリランキング（`rerank.rs`）を適用しない。確信度閾値
+//! （[`ConfidenceThresholds`]）は dense／RRF の尺度で校正されており、別尺度のスコアへ当てると
+//! 誤った空集合や誤った確信を生むため。ゲートが見る最終スコアは常に候補生成スコアである。
 //!
-//! **fail-open 経路を持たない**ことが本モジュールの中心的な設計制約
-//! （security.md「不安全な設計」）: [`PrecisionPolicy`] は `EngineCore` が保持する
-//! サーバー側の設定値であり、`SessionState`・`BoundStatement`・SQL 構文のいずれにも
-//! 対応するフィールド・句を持たない。外部入力（クエリ・セッション変数）から閾値を
-//! 変更する経路は構造的に存在しない。加えて [`ConfidenceThresholds::new`]／
-//! [`PrecisionPolicy::new`] は閾値 0・負値・非有限値を型レベルで拒否する
-//! （「閾値 0」＝実質 fail-open になるため）。
+//! **fail-open 経路を持たない**ことが中心的な設計制約（security.md「不安全な設計」）:
+//! [`PrecisionPolicy`] は `EngineCore` が保持するサーバー側の設定値で、`SessionState`・
+//! `BoundStatement`・SQL 構文に対応するフィールド・句を持たず、外部入力から閾値を変えられない。
+//! [`ConfidenceThresholds::new`]／[`PrecisionPolicy::new`] は閾値 0・負値・非有限値を拒否する
+//! （閾値 0 は実質 fail-open になるため）。
 
 use std::fmt;
 
