@@ -1056,3 +1056,56 @@ fn drop_tables_in_txn_for_temp_tables_passes_no_checkpoint() {
         Some(names(&["o3"]))
     );
 }
+
+fn run_in_txn<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut crate::sql::transaction::SessionTransaction<'a>,
+    sql: &str,
+) -> std::result::Result<crate::sql::SqlOutcome, SqlSurfaceError> {
+    core.execute_sql_in_txn(&ctx("tenant-a"), session, txn, sql)
+}
+
+/// Issue #3780: SERIAL の所有 SEQUENCE を道連れにする `DROP TABLE t` を各確認点で中断させ、`ROLLBACK TO` で
+/// 復帰して `dropped`（`removed` でない）の印のまま積み直せること。復帰した Tx は他の表を読め、中断した試行の
+/// 部分適用（SEQUENCE の欠落・印）が残らない。最後の ROLLBACK で fixture が何も失わない。
+#[test]
+fn drop_table_owned_sequence_interrupt_recovers_via_rollback_to_and_redrops() {
+    let (core, _g) = setup_drop("drop-owned-seq-recover");
+    let mut session = operator();
+    let mut fired_any = false;
+    for n in 0..5000u32 {
+        let mut txn = core.new_session_transaction();
+        run_in_txn(&core, &mut session, &mut txn, "BEGIN").expect("begin");
+        run_in_txn(&core, &mut session, &mut txn, "SAVEPOINT sp").expect("savepoint");
+        let _ = take_site_log();
+        let g = install_fire_at_nth_check(n);
+        let r = run_in_txn(&core, &mut session, &mut txn, "DROP TABLE t");
+        drop(g);
+        let _ = take_site_log();
+        let completed = match r {
+            Ok(_) => true,
+            Err(SqlSurfaceError::QueryCanceled { .. }) => {
+                fired_any = true;
+                assert_eq!(txn.status(), TransactionStatus::Failed, "n={n}");
+                run_in_txn(&core, &mut session, &mut txn, "ROLLBACK TO sp").expect("rollback to");
+                assert_eq!(txn.status(), TransactionStatus::InTransaction, "n={n}");
+                assert!(!txn.ddl_removed() && !txn.ddl_dropped(), "n={n}");
+                // 中断した試行の部分適用が残っていれば、積み直しも後続の読み取りも通らない。
+                run_in_txn(&core, &mut session, &mut txn, "DROP TABLE t").expect("redrop");
+                false
+            }
+            Err(e) => panic!("probe n={n}: {e:?}"),
+        };
+        assert!(txn.ddl_dropped() && !txn.ddl_removed(), "n={n}");
+        run_in_txn(&core, &mut session, &mut txn, "SELECT id FROM o1")
+            .expect("other table readable");
+        run_in_txn(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+        drop_fixture_survives(&core);
+        if completed {
+            assert!(fired_any, "at least one checkpoint fired");
+            return;
+        }
+    }
+    panic!("the statement never completed within 5000 checks");
+}

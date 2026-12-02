@@ -457,12 +457,12 @@ fn copy_to_after_drop_is_accepted() {
     }
 }
 
-/// `removed`（SEQUENCE を道連れにした DROP）・SCHEMA 配下の DROP の後の `COPY FROM` は従来どおり拒否のまま。
-// tracked: #3787, #3700
+/// `removed`（`ALTER TABLE ... RENAME TO`）・SCHEMA 配下の DROP の後の `COPY FROM` は従来どおり拒否のまま。
+// tracked: #3782, #3700
 #[test]
 fn removed_and_schema_drop_stay_rejected() {
     for (i, ddls) in [
-        &["DROP TABLE sq"][..],
+        &["ALTER TABLE sq RENAME TO sq2"][..],
         &["CREATE TABLE s.z (a INTEGER)", "DROP TABLE s.z"][..],
     ]
     .iter()

@@ -403,7 +403,7 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
 /// （`INSERT ... SELECT` の内側は autocommit と同じ意図的な拒否のまま。`docs/design/insert-select.md`）。（ルーチン呼び出し・
 /// 集合返却関数・ビュー展開を伴う形は `view_definition` 側で拒否）。`COPY` はこの許可リストを通らない入口のため
 /// [`check_post_ddl_copy`] が同じ条件で判定する（`dropped` の `COPY` は簡易クエリの両方向で受理。Issue #3773・#3774。拡張クエリは `check_extended_copy_after_drop` が拒否）。
-/// 後続の参照を結線していない形の DDL（`removed`。`RENAME`〔SEQUENCE の `RENAME TO` は #3782〕、SEQUENCE・
+/// 後続の参照を結線していない形の DDL（`removed`。`RENAME`〔SEQUENCE の `RENAME TO` は #3782〕、
 /// matview を道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、消した名前の再作成。受け皿は #3533）を積んだ後は、
 /// 確定済みカタログでの解析・ビュー展開が古い名前を見るため DDL 以外を拒否する。`DROP CONSTRAINT` は名前を
 /// 変えないため閉じず、重ね見が外した制約を「無い」とする（Issue #3740）。
@@ -600,8 +600,8 @@ pub(super) fn check_post_ddl_statement(
 /// （`EngineCore::begin_copy_in_txn_unscrubbed`）から入るため、同じ条件をここで再現する。
 ///
 /// 受理するのは、同等の `INSERT`（`COPY FROM`）・`SELECT`（`COPY TO`）が DDL 後に受理される条件
-/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・`removed`〔所有 SEQUENCE
-/// 等を道連れにした DROP・名前の再利用〕でない）に限る。権限・ポリシーは確定済みカタログから読まれるため、
+/// （権限・ポリシー・ロール・トリガの DDL を積んでいない・SCHEMA の DDL を積んでいない・`removed`〔matview
+/// を道連れにした DROP・名前の再利用〕でない）に限る。権限・ポリシーは確定済みカタログから読まれるため、
 /// guarded の後に開けると fail-open になる（P0）。
 /// `dropped`（表・索引・ビューの DROP）は、簡易クエリでは `COPY FROM`（Issue #3773）・`COPY TO`（Issue #3774）の
 /// 両方向を受理する（`COPY TO` は write txn を読み取り源にする読み取りで、トリガ・外部キーの波及に関わらない）。
@@ -1374,13 +1374,17 @@ impl EngineCore {
                     // `IF EXISTS` で対象が無い no-op は印を巻き戻す。
                     txn.restore_ddl_started(snap);
                 }
-                // Issue #3549: SEQUENCE（SERIAL・IDENTITY・所有）・matview を道連れにした DROP は、後続の `nextval`・
-                // matview の解析が確定済みカタログの古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3533）。
-                // それ以外（ビュー・外部キーの連鎖だけ）は重ね見が消えた名前を「無い」とするため `dropped` で足りる。
-                let strict = !evict.is_empty()
-                    || outcome.cascaded.iter().any(|o| {
-                        matches!(o, crate::catalog::CascadedObject::MaterializedView { .. })
-                    });
+                // Issue #3549・#3780: matview を道連れにした DROP は、後続の matview の解析が確定済みカタログの
+                // 古い定義を読むため厳格側（`removed`）に倒す（受け皿は #3786）。SERIAL・IDENTITY の所有 SEQUENCE を
+                // 道連れにした DROP は、SEQUENCE の名前解決・採番が write txn を正とする（`overlay_sequence`・
+                // `DroppedInWriteTxn`。#3608・#3702・#3779）ため `dropped` で足りる。`dropped` を立てるのは、
+                // 同名の再作成・自動名の取り直しの検出（`reuses_dropped_name`・`auto_names_reuse_dropped`）が
+                // `dropped` を前提にしており、印が無いと確定済みカタログに残る旧 SEQUENCE の名前が開く（fail-open）ため。
+                // ビュー・外部キーの連鎖だけの DROP も重ね見が消えた名前を「無い」とするため `dropped` で足りる。
+                let strict = outcome
+                    .cascaded
+                    .iter()
+                    .any(|o| matches!(o, crate::catalog::CascadedObject::MaterializedView { .. }));
                 if in_schema && !outcome.skipped {
                     // Issue #3746: SCHEMA 配下の対象を含む DROP は、混在・一部 skip も含め常に厳格側（`removed`）に倒し、
                     // 未修飾名が `public` の同名の表へ解決されうる後続文を閉じる（`schema_relations_dropped`。受け皿は #3693）。
