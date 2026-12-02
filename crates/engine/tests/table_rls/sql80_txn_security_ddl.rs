@@ -322,7 +322,7 @@ fn followers_after_guarded_ddl_are_rejected_with_a_fixed_message() {
 
 /// 何も書き込まない no-op のセキュリティ DDL（オプションなしの `ALTER ROLE`・全名不在の
 /// `DROP ROLE IF EXISTS`・反映済みの GRANT／REVOKE／`ALTER DEFAULT PRIVILEGES` の再実行）は guard 印を残さず、
-/// 同じ Tx の後続の SELECT・INSERT が `0A000` にならない（Issue #3316 の Bugbot 指摘）。
+/// 同じ Tx の後続の SELECT・INSERT が `0A000` にならない（Issue #3316）。
 #[test]
 fn noop_security_ddl_does_not_block_followers() {
     let f = fx("sql80_sec_noop");

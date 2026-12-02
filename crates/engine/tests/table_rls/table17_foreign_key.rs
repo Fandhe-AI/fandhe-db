@@ -756,12 +756,10 @@ fn updating_referenced_unique_key_is_rejected_but_non_key_columns_are_free() {
     );
 }
 
-/// レビュー指摘（Issue #1071 PR #1146・`key_index.rs::sync_rows_in_txn`）:
-/// 同一バッチ内で参照先キーを別行へ入れ替える（複数行の UPSERT で親キーを
-/// 交換する）と、旧実装は行ごとに旧キーを無条件で `KeyIndexDelta::lost` へ
-/// 積み、バッチ完了後に他行がまだそのキーを保持しているかを再確認していな
-/// かったため、最終状態でキーが実在するのに `ForeignKeyViolation`
-/// （`23503`）を誤って返していた。
+/// 同一バッチ内で参照先キーを別行へ入れ替える（複数行の UPSERT で親キーを交換する）とき、
+/// 行ごとに旧キーを失効扱いにしたままだと、他行がまだ保持していても `ForeignKeyViolation`
+/// （`23503`）を誤って返す。バッチ完了後にキーの実在を再確認し、最終状態で実在するなら成功すること
+/// （`key_index.rs::sync_rows_in_txn`。Issue #1071）。
 #[test]
 fn swapping_referenced_key_between_rows_in_one_statement_does_not_false_positive() {
     let (core, path) = new_core("fk-key-swap");
