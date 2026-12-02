@@ -274,7 +274,9 @@ fn foreign_schema_objects_look_like_missing_ones() {
 
 /// B4: 子表の文トリガ（波及する DELETE の起点）と `TRUNCATE ... RESTART IDENTITY`（TRUNCATE トリガあり）の固定文言は、
 /// 対象の有無・名前・件数で変わらず、名前・件数を含まない（`to_string()` の比較。`TRUNCATE` 自体の発火は Issue #3738 で受理）。
-// tracked: #3533
+// 子表の文トリガの拒否の根拠は trigger-execution-model.md、`RESTART IDENTITY` と TRUNCATE トリガの組み合わせの拒否の根拠は
+// trigger-statement-truncate.md（いずれも意図的な拒否。Issue #3772 で `tracked: #3533` から付け替え）。
+// intentional: docs/design/trigger-execution-model.md, docs/design/trigger-statement-truncate.md
 #[test]
 fn fixed_rejection_texts_do_not_vary_with_the_target() {
     // (表の名前の組, 親の行, 子の行数)

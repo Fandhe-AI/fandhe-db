@@ -2489,3 +2489,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3771（feat(engine): DDL 済みの Tx で dropped の後の INSERT ... SELECT のトリガを発火させる。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3771 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。`check_post_ddl_triggers` の `InsertSelect` の腕を外した。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕は発火が未検証のため残し、関数の撤去は #3692 に回す。
 
 - テスト: `sql3771_txn_dropped_insert_select_triggers.rs`（新設）。`sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs` を発火へ更新。
+
+**Issue #3772（test(engine): DDL 済みの Tx のトリガ本体・参照アクションが読むカタログを棚卸しして固定し、残る拒否の注記を仕分ける。親 #3692。SQL-80・TABLE-45 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3772 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成・src の変更なし。棚卸しの結果、トリガ本体が読む列・表・ビュー・SEQUENCE・ENUM 型・関数は、起点 4 種 × 本体 9 形 × `dropped` の有無で比較対象の世界と一致（食い違いなし）。生きているビュー等の拒否は #3769・#3779・#3693 を受け皿に固定した。
+
+- テスト: `sql3772_body_catalog_reads.rs`・`sql3772_tenants_rewind_cancel.rs`・`sql3772_common.rs`（新設。越境・巻き戻し・中断を含む）。`sql80_txn_table_ddl.rs` のトリガ系テストを受理側と拒否側に分け、`tracked: #3533` を `tracked: #3692`・`intentional:`・注記なしへ仕分け（`sql3737_fk_ddl_misc`・`sql3737_boundary_texts`・`sql3719` の注記も付け替え）。
