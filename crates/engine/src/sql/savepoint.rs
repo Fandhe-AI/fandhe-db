@@ -59,13 +59,13 @@ pub(crate) struct WriteMarks {
     pub(crate) ddl_evict_len: usize,
     /// `RESTART` した SEQUENCE の列の長さ（同上。Issue #3554）。
     pub(crate) ddl_restart_len: usize,
-    /// 作成時点の変更ログの表イベント（`Dropped`・`Renamed`）の個数（Issue #3624）。writer が未取得なら 0。
-    /// `ROLLBACK TO` がこの個数まで切り詰め、取り消した DDL の表が COMMIT 時に全行記録の対象に
-    /// ならないようにする。
-    pub(crate) change_log_events: usize,
-    /// 作成時点の commit 記録の DDL 印の個数（新しく立った順の列の長さ。Issue #3625）。writer が未取得なら 0。
-    /// `ROLLBACK TO` がこの長さを超えて立った印だけを外し、競合判定へ取り消した DDL を残さない。
-    pub(crate) commit_log_ddl_marks: usize,
+    /// 作成時点の変更ログの水位（表イベントの個数・書いたキーの通番・上限超過済みか。Issue #3624・#3709）。
+    /// writer が未取得なら default（0・0・false）。`ROLLBACK TO` が表イベントとキーを水位まで戻し、取り消した
+    /// 文の分の上限超過を下ろす（savepoint の時点で超過済みなら下ろさない）。
+    pub(crate) change_log: crate::storage::change_log::CaptureMark,
+    /// 作成時点の commit 記録の足跡の水位（取り消しの記録の長さ・上限超過済みか。Issue #3625・#3709）。
+    /// writer が未取得なら default。`ROLLBACK TO` が水位より後の足跡・DDL 印・上限超過を取り消す。
+    pub(crate) commit_log: crate::storage::commit_log::FootprintMark,
 }
 
 /// `SAVEPOINT` 時点の書き込み済み内容の差分（Issue #2879）。永続側と一時側（TABLE-44）を別々に

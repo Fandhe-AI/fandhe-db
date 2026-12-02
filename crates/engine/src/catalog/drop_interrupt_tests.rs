@@ -297,7 +297,7 @@ fn assert_last_check_is_final_in(
         (c.get() == total).then_some(InterruptReason::ClientGone)
     }));
     let txn = storage.begin_write_txn().expect("begin");
-    let mark_before = crate::storage::commit_log::ddl_mark(&txn);
+    let mark_before = crate::storage::commit_log::footprint_mark(&txn);
     let _ = take_site_log();
     let err = run(storage, &txn).expect_err("the final check detects the disconnect");
     assert!(
@@ -323,7 +323,10 @@ fn assert_last_check_is_final_in(
         Some(Vec::new()),
         "{label}: the frame is unchanged"
     );
-    assert_eq!(crate::storage::commit_log::ddl_mark(&txn), mark_before);
+    assert_eq!(
+        crate::storage::commit_log::footprint_mark(&txn),
+        mark_before
+    );
 }
 
 fn drop_column_entry(txn: &redb::WriteTransaction, column: &str) -> Result<()> {
@@ -486,7 +489,7 @@ fn storage_sites_leaving_no_mark(
     for n in 0..5000u32 {
         let txn = storage.begin_write_txn().expect("begin");
         crate::storage::commit_log::note_ddl(&txn, "zz_pre");
-        let mark = crate::storage::commit_log::ddl_mark(&txn);
+        let mark = crate::storage::commit_log::footprint_mark(&txn);
         let _ = take_site_log();
         let g = install_fire_at_nth_check(n);
         let r = run(storage, &txn);
@@ -508,7 +511,11 @@ fn storage_sites_leaving_no_mark(
                     Some(vec!["zz_pre".to_string()]),
                     "n={n}: the frame holds only the preexisting mark"
                 );
-                assert_eq!(crate::storage::commit_log::ddl_mark(&txn), mark, "n={n}");
+                assert_eq!(
+                    crate::storage::commit_log::footprint_mark(&txn),
+                    mark,
+                    "n={n}"
+                );
                 drop(txn);
                 drop_fixture_survives(core);
             }

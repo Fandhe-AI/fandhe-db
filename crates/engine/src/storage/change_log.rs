@@ -834,10 +834,31 @@ enum TableEvent {
     Renamed { from: Box<str>, to: Box<str> },
 }
 
+/// 1 つの表について積んだキー（キー → 最初に積んだときの通番）と、その表で最大の通番。
+#[derive(Default)]
+struct NotedKeys {
+    keys: BTreeMap<Vec<u8>, u64>,
+    /// `keys` の通番の最大値（水位より後のキーが無い表を走査せずに飛ばすため）。
+    max_seq: u64,
+}
+
+/// `SAVEPOINT` が控える変更ログの水位（Issue #3709）。`WriteMarks` が持ち、[`rollback_capture_to`] が戻す。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CaptureMark {
+    /// 表イベントの個数。
+    events: usize,
+    /// 次に積むキーの通番（これ以上の通番のキーが savepoint より後）。
+    key_seq: u64,
+    /// savepoint の時点で上限超過（戻せる原因）だったか。そうなら戻しても下ろさない。
+    overflowed: bool,
+}
+
 #[derive(Default)]
 struct FrameState {
-    /// redb 表名 → 書いたキーのバイト列（上位集合でよい。`ROLLBACK TO` でも巻き戻さない）。
-    keys: HashMap<Box<str>, BTreeSet<Vec<u8>>>,
+    /// redb 表名 → 書いたキーのバイト列と通番（上位集合でよい。`ROLLBACK TO` は水位より後のキーだけを外す）。
+    keys: HashMap<Box<str>, NotedKeys>,
+    /// 次に積むキーの通番。単調増加で、`ROLLBACK TO` でも巻き戻さない（入れ子・複数回の戻しでも水位の意味を保つ）。
+    next_seq: u64,
     key_count: usize,
     key_bytes: usize,
     events: Vec<TableEvent>,
@@ -845,8 +866,19 @@ struct FrameState {
     /// なっていた表で、`build_body` は Keys 記録が上限に収まらない・全行記録より大きいとき、同じ表を全行記録で
     /// も評価する（#3639）。
     rolled_back: BTreeSet<Box<str>>,
-    /// 上限超過・ロック汚染。立ったら以降は積まず、prepare が commit 前に拒否する。
-    overflow: bool,
+    /// キー数・キーのバイト数・表イベント数の上限を超えた（戻せる原因。Issue #3709）。立ったら以降は積まず、
+    /// prepare が commit 前に拒否する。積んだ分は捨てない（上限内に収まっており、`ROLLBACK TO` が savepoint
+    /// 時点へ戻したとき前の内容が残っている必要があるため。メモリの上限は変わらない）。
+    limit_overflow: bool,
+    /// ロック汚染・公開表の満杯・取り消した表名の上限超過（戻せない原因）。立ったら積んだ分も捨て、
+    /// `ROLLBACK TO` でも下ろさない。
+    broken: bool,
+}
+
+impl FrameState {
+    fn is_unrecordable(&self) -> bool {
+        self.limit_overflow || self.broken
+    }
 }
 
 /// 1 つの書き込みトランザクションが書いたキーと表イベントの収集器。
@@ -863,21 +895,26 @@ impl CaptureFrame {
         }
     }
 
-    /// 汚染されたロックは「積み漏れの可能性」なので overflow 扱いにして拒否側へ倒す。
+    /// 汚染されたロックは「積み漏れの可能性」なので戻せない原因として拒否側へ倒す。
     fn lock(&self) -> MutexGuard<'_, FrameState> {
         match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => {
                 let mut g = poisoned.into_inner();
-                g.overflow = true;
+                g.broken = true;
                 g
             }
         }
     }
 
-    fn mark_overflow(st: &mut FrameState) {
-        st.overflow = true;
-        // 以降は積まない。メモリを無制限に使わないよう積んだ分も捨てる。
+    /// 上限超過（戻せる原因）。印だけを立て、積んだ分は捨てない。
+    fn mark_limit_overflow(st: &mut FrameState) {
+        st.limit_overflow = true;
+    }
+
+    /// 戻せない原因。以降は積まない。メモリを無制限に使わないよう積んだ分も捨てる。
+    fn mark_broken(st: &mut FrameState) {
+        st.broken = true;
         st.keys.clear();
         st.events.clear();
         st.rolled_back.clear();
@@ -891,36 +928,41 @@ impl CaptureFrame {
             return;
         }
         let mut st = self.lock();
-        if st.overflow {
+        if st.is_unrecordable() {
             return;
         }
-        if st.keys.get(table).is_some_and(|set| set.contains(key)) {
+        if st
+            .keys
+            .get(table)
+            .is_some_and(|noted| noted.keys.contains_key(key))
+        {
             return;
         }
         let new_count = st.key_count.saturating_add(1);
         let new_bytes = st.key_bytes.saturating_add(key.len());
         if new_count > self.limits.max_keys || new_bytes > self.limits.max_key_bytes {
-            Self::mark_overflow(&mut st);
+            Self::mark_limit_overflow(&mut st);
             return;
         }
         st.key_count = new_count;
         st.key_bytes = new_bytes;
-        if let Some(set) = st.keys.get_mut(table) {
-            set.insert(key.to_vec());
-        } else {
-            let mut set = BTreeSet::new();
-            set.insert(key.to_vec());
-            st.keys.insert(table.into(), set);
-        }
+        let seq = st.next_seq;
+        st.next_seq = seq.saturating_add(1);
+        let noted = match st.keys.get_mut(table) {
+            Some(noted) => noted,
+            None => st.keys.entry(table.into()).or_default(),
+        };
+        noted.keys.insert(key.to_vec(), seq);
+        noted.max_seq = noted.max_seq.max(seq);
     }
 
     fn note_event(&self, event: TableEvent) {
         let mut st = self.lock();
-        if st.overflow {
+        if st.is_unrecordable() {
             return;
         }
         if st.events.len() >= self.limits.max_events {
-            Self::mark_overflow(&mut st);
+            Self::mark_limit_overflow(&mut st);
             return;
         }
         st.events.push(event);
@@ -1045,7 +1087,7 @@ impl CaptureSession {
         let slot = slot_publish(addr);
         if slot.is_none() {
             // 公開表が満杯。ラッパが frame を引けず積み漏れるため、prepare で必ず拒否させる（fail-closed）。
-            CaptureFrame::mark_overflow(&mut frame.lock());
+            CaptureFrame::mark_broken(&mut frame.lock());
         }
         Self {
             registration: Some(FrameRegistration {
@@ -1071,7 +1113,7 @@ impl CaptureSession {
     /// 保守 commit が捕捉を黙って捨てないための検査に使う。
     pub(crate) fn has_pending_changes(&self) -> bool {
         let st = self.frame.lock();
-        st.overflow || !st.keys.is_empty() || !st.events.is_empty()
+        st.is_unrecordable() || !st.keys.is_empty() || !st.events.is_empty()
     }
 
     /// commit 準備段階（`prepare_generation_bump` の直後・point of no return の前）で、積まれたキーの
@@ -1129,7 +1171,7 @@ impl CaptureSession {
         let overflow = || Unrecordable::FrameLimit.refuse();
         let multimap = || Unrecordable::Multimap.refuse();
         let st = self.frame.lock();
-        if st.overflow {
+        if st.is_unrecordable() {
             return Err(overflow());
         }
         // multimap 表は再生器が扱えないため、存在するだけで拒否する（`table_image::capture` と同じ扱い）。
@@ -1201,15 +1243,16 @@ impl CaptureSession {
         }
         let max_elements = self.state.limits.max_record_elements;
         let max_payload = self.state.limits.max_payload_bytes;
-        let mut deferred: Vec<(&Box<str>, &BTreeSet<Vec<u8>>)> = Vec::new();
-        for (name, keys) in &st.keys {
+        let mut deferred: Vec<(&Box<str>, &NotedKeys)> = Vec::new();
+        for (name, noted) in &st.keys {
+            let keys = &noted.keys;
             // 最終に無い表（削除済み）のキーは読む対象にしない。全行で読む表は上位集合として包含する。
             if !final_names.contains(name.as_ref()) || full.contains(name.as_ref()) {
                 continue;
             }
             // `ROLLBACK TO` が取り消した表イベントの表は、他の表の予算を先に確定してから後段で判定する。
             if st.rolled_back.contains(name.as_ref()) {
-                deferred.push((name, keys));
+                deferred.push((name, noted));
                 continue;
             }
             // 基底にも最終にも無いキー（取り消した INSERT など）は no-op の remove なので記録・課金しない。
@@ -1228,7 +1271,8 @@ impl CaptureSession {
         // あって合計が上限ぎりぎりのときは先の表の選択が後の表の余地を減らし得る（拒否側。main が通る組み合わせは
         // 各表で main 以下の表現を選ぶので通る）。
         deferred.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, keys) in deferred {
+        for (name, noted) in deferred {
+            let keys = &noted.keys;
             // main では全行記録だった表。Keys 記録と全行記録（表の置換。dropped と created に載せる）を、残りの
             // 要素数・符号化後のバイト数に収まるかで評価し、`choose_representation` の規則で選ぶ。
             let left_elems = max_elements.saturating_sub(elements);
@@ -1340,7 +1384,7 @@ impl CaptureSession {
             let captured = st
                 .keys
                 .get(generation_table)
-                .is_some_and(|keys| keys.contains(logical.as_bytes()));
+                .is_some_and(|noted| noted.keys.contains_key(logical.as_bytes()));
             if !captured {
                 return Err(unrecordable());
             }
@@ -1355,7 +1399,7 @@ impl CaptureSession {
             }
             let after = write_row_store_len(write_txn, &row_store)?;
             let before = base_row_store_len(&self.base, &row_store)?;
-            let noted = st.keys.get(row_store.as_str()).map_or(0, BTreeSet::len);
+            let noted = st.keys.get(row_store.as_str()).map_or(0, |n| n.keys.len());
             let delta = after.abs_diff(before);
             if delta > u64::try_from(noted).unwrap_or(u64::MAX) {
                 return Err(unrecordable());
@@ -1704,37 +1748,106 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> CapturingTable<'_, K, V> {
     }
 }
 
-/// 現在の表イベントの個数。frame が無い（変更ログ無効・writer 未取得）なら 0。
-/// `SAVEPOINT` が `WriteMarks` へ控える水位（Issue #3624）。
-pub(crate) fn event_mark(write_txn: &redb::WriteTransaction) -> usize {
-    frame_for(write_txn).map_or(0, |f| f.lock().events.len())
+/// 現在の変更ログの水位。frame が無い（変更ログ無効・writer 未取得）なら default（0・0・false）。
+/// `SAVEPOINT` が `WriteMarks` へ控える（Issue #3624・#3709）。
+pub(crate) fn capture_mark(write_txn: &redb::WriteTransaction) -> CaptureMark {
+    frame_for(write_txn).map_or_else(CaptureMark::default, |f| f.mark())
 }
 
-/// `ROLLBACK TO` が呼ぶ。表イベントを `mark` 個まで切り詰め、取り消した DROP・rename の表が COMMIT 時に
-/// 全行記録の対象にならないようにする。積んだキーは上位集合でよいので戻さない。
-pub(crate) fn rollback_events_to(write_txn: &redb::WriteTransaction, mark: usize) {
+/// `ROLLBACK TO` が呼ぶ。変更ログを `mark` の時点へ戻す（Issue #3709）。
+///
+/// - 表イベントを `mark.events` 個まで切り詰め、取り消した DROP・rename の表が COMMIT 時に全行記録の対象に
+///   ならないようにする（`rolled_back` へ控える。これは戻さない上位集合）。
+/// - 水位より後に初めて積まれたキーを外し、件数・バイト数を減らす。外しても記録は欠けない: 復元後の redb は
+///   savepoint 時点の状態で、水位より後に初めて積まれたキーの値は savepoint 時点の値に戻っている。それが基底と
+///   異なるのは、そのキーを savepoint より前に捕捉つきで書いた（前の通番で残る）・表を savepoint より前に
+///   DROP・rename した（イベントが水位より前に残る）・Tx 内で作った表（全行記録）のいずれかである
+///   （#3644）。呼び出し側は、この関数を復元・再適用の成功後に 1 回だけ、かつ復元の途中で捕捉つきの書き込みを
+///   していない前提で呼ぶ。
+/// - 上限超過（戻せる原因）は savepoint の時点で超過済みでなければ下ろす。ロック汚染・公開表の満杯・
+///   取り消した表名の上限超過（`broken`）は戻さない。
+pub(crate) fn rollback_capture_to(write_txn: &redb::WriteTransaction, mark: CaptureMark) {
     if let Some(frame) = frame_for(write_txn) {
+        frame.rollback_to(mark);
+    }
+}
+
+impl CaptureFrame {
+    fn mark(&self) -> CaptureMark {
+        let st = self.lock();
+        CaptureMark {
+            events: st.events.len(),
+            key_seq: st.next_seq,
+            overflowed: st.limit_overflow,
+        }
+    }
+
+    fn rollback_to(&self, mark: CaptureMark) {
+        let frame = self;
         let mut st = frame.lock();
-        if st.events.len() > mark {
-            let undone: Vec<TableEvent> = st.events.drain(mark..).collect();
+        if st.events.len() > mark.events {
+            let undone: Vec<TableEvent> = st.events.drain(mark.events..).collect();
             for e in undone {
                 let (a, b) = match e {
                     TableEvent::Dropped(n) => (n, None),
                     TableEvent::Renamed { from, to } => (from, Some(to)),
                 };
                 for n in std::iter::once(a).chain(b) {
-                    // 取り消した表名の保持にも `max_events` を上限にする（超えたら overflow と同じ扱いで、
-                    // その Tx の COMMIT を commit 前に拒否する。fail-closed）。
+                    // 取り消した表名の保持にも `max_events` を上限にする（超えたら戻せない原因として、その Tx の
+                    // COMMIT を commit 前に拒否する。fail-closed）。
                     if !st.rolled_back.contains(&n)
                         && st.rolled_back.len() >= frame.limits.max_events
                     {
-                        CaptureFrame::mark_overflow(&mut st);
+                        CaptureFrame::mark_broken(&mut st);
                         return;
                     }
                     st.rolled_back.insert(n);
                 }
             }
         }
+        if st.next_seq > mark.key_seq {
+            let FrameState {
+                keys,
+                key_count,
+                key_bytes,
+                ..
+            } = &mut *st;
+            let mut consistent = true;
+            keys.retain(|_, noted| {
+                if noted.max_seq < mark.key_seq {
+                    return true;
+                }
+                let mut removed = 0usize;
+                let mut removed_bytes = 0usize;
+                noted.keys.retain(|k, seq| {
+                    if *seq >= mark.key_seq {
+                        removed += 1;
+                        removed_bytes = removed_bytes.saturating_add(k.len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                noted.max_seq = noted.keys.values().copied().max().unwrap_or(0);
+                match (
+                    key_count.checked_sub(removed),
+                    key_bytes.checked_sub(removed_bytes),
+                ) {
+                    (Some(c), Some(b)) => {
+                        *key_count = c;
+                        *key_bytes = b;
+                    }
+                    _ => consistent = false,
+                }
+                !noted.keys.is_empty()
+            });
+            if !consistent {
+                // 計数の不整合は戻せない原因として拒否側へ倒す。
+                CaptureFrame::mark_broken(&mut st);
+                return;
+            }
+        }
+        st.limit_overflow = st.limit_overflow && mark.overflowed;
     }
 }
 
@@ -2202,23 +2315,24 @@ mod tests {
     /// Issue #3624: 表イベントの水位への切り詰め。`Renamed` の連鎖（a→b→c）と `Dropped` の混在で、
     /// 水位より前のイベントが順序どおり残り、後のイベントだけが落ちる。水位以上の指定は何も落とさない。
     #[test]
-    fn rollback_events_to_keeps_events_before_the_mark_in_order() {
+    fn rollback_capture_to_keeps_events_before_the_mark_in_order() {
         let (_g, storage) = enabled("change-log-event-mark");
         let txn = storage.begin_write_txn().expect("txn");
         {
             let mut t = CapturingTable::open(&txn, USERS).expect("open");
             t.insert("a", b"1".as_slice()).expect("insert");
         }
-        assert_eq!(event_mark(&txn), 0);
+        assert_eq!(capture_mark(&txn).events, 0);
         rename_table(&txn, USERS, RENAMED).expect("rename a->b");
-        let mark = event_mark(&txn);
-        assert_eq!(mark, 1);
+        let mark = capture_mark(&txn);
+        assert_eq!(mark.events, 1);
         rename_table(&txn, RENAMED, OTHER).expect("rename b->c");
         delete_table(&txn, OTHER).expect("drop c");
-        assert_eq!(event_mark(&txn), 3);
-        rollback_events_to(&txn, 99);
-        assert_eq!(event_mark(&txn), 3);
-        rollback_events_to(&txn, mark);
+        let latest = capture_mark(&txn);
+        assert_eq!(latest.events, 3);
+        rollback_capture_to(&txn, latest);
+        assert_eq!(capture_mark(&txn).events, 3);
+        rollback_capture_to(&txn, mark);
         let events = frame_for(&txn).expect("frame").lock().events.clone();
         assert_eq!(
             events,
@@ -2228,6 +2342,128 @@ mod tests {
             }]
         );
         txn.abort().expect("abort");
+    }
+
+    fn limited_frame(max_keys: usize, max_key_bytes: usize, max_events: usize) -> CaptureFrame {
+        CaptureFrame::new(CaptureLimits {
+            max_keys,
+            max_key_bytes,
+            max_events,
+            ..CaptureLimits::default()
+        })
+    }
+
+    fn noted(f: &CaptureFrame, table: &str) -> Vec<Vec<u8>> {
+        f.lock()
+            .keys
+            .get(table)
+            .map_or_else(Vec::new, |n| n.keys.keys().cloned().collect())
+    }
+
+    /// Issue #3709: 水位より後に初めて積まれたキーだけが外れ、件数とバイト数が正確に戻る。
+    /// savepoint の前後で同じキーを書いた場合は前の通番で残る。同じ水位への複数回の戻しは冪等。
+    #[test]
+    fn rollback_capture_to_removes_only_keys_first_noted_after_the_mark() {
+        let f = limited_frame(100, 1000, 100);
+        f.note_key("a", b"k1");
+        f.note_key("b", b"kk1");
+        let mark = f.mark();
+        f.note_key("a", b"k1");
+        f.note_key("a", b"k2");
+        f.note_key("c", b"zzzz");
+        {
+            let st = f.lock();
+            assert_eq!((st.key_count, st.key_bytes), (4, 11));
+        }
+        for _ in 0..2 {
+            f.rollback_to(mark);
+            assert_eq!(noted(&f, "a"), vec![b"k1".to_vec()]);
+            assert_eq!(noted(&f, "b"), vec![b"kk1".to_vec()]);
+            assert!(!f.lock().keys.contains_key("c"));
+            let st = f.lock();
+            assert_eq!((st.key_count, st.key_bytes), (2, 5));
+        }
+        // 戻した後に同じキーを書き直すと、また水位より後として数える。
+        f.note_key("a", b"k2");
+        f.rollback_to(mark);
+        assert_eq!(noted(&f, "a"), vec![b"k1".to_vec()]);
+        // 水位 0 は全消去。
+        f.rollback_to(CaptureMark::default());
+        let st = f.lock();
+        assert!(st.keys.is_empty());
+        assert_eq!((st.key_count, st.key_bytes), (0, 0));
+    }
+
+    /// Issue #3709: キー数・キーのバイト数・イベント数の上限超過は、水位の後なら下り、戻した後の境界
+    /// （上限ちょうどは通り、1 つ超えると超過）が保たれる。上限超過でも積んだ内容は捨てない。
+    #[test]
+    fn rollback_capture_to_lowers_limit_overflow_raised_after_the_mark() {
+        type Fill = fn(&CaptureFrame, usize);
+        let cases: [(CaptureFrame, Fill); 3] = [
+            (limited_frame(3, 1000, 100), |f, i| {
+                f.note_key("t", format!("{i:02}").as_bytes())
+            }),
+            (limited_frame(100, 6, 100), |f, i| {
+                f.note_key("t", format!("{i:02}").as_bytes())
+            }),
+            (limited_frame(100, 1000, 3), |f, i| {
+                f.note_event(TableEvent::Dropped(format!("d{i}").into()))
+            }),
+        ];
+        for (f, fill) in cases {
+            fill(&f, 0);
+            let mark = f.mark();
+            // 前の内容が残るまま、水位の後で上限を超える。
+            for i in 1..10 {
+                fill(&f, i);
+            }
+            assert!(f.lock().limit_overflow);
+            f.rollback_to(mark);
+            assert!(!f.lock().limit_overflow);
+            let (count, events) = {
+                let st = f.lock();
+                (st.key_count, st.events.len())
+            };
+            assert_eq!(count + events, 1, "the content before the mark remains");
+            // 上限ちょうどまで積める。
+            fill(&f, 50);
+            fill(&f, 51);
+            assert!(!f.lock().limit_overflow);
+            // 1 つ超えると超過。
+            fill(&f, 52);
+            assert!(f.lock().limit_overflow);
+        }
+    }
+
+    /// Issue #3709: savepoint の時点で超過済みなら戻しても超過のまま。戻せない原因（`broken`）も下りない。
+    #[test]
+    fn rollback_capture_to_keeps_overflow_from_before_the_mark_and_broken() {
+        let f = limited_frame(2, 1000, 100);
+        for k in [b"a", b"b", b"c"] {
+            f.note_key("t", k);
+        }
+        let mark = f.mark();
+        assert!(mark.overflowed);
+        f.rollback_to(mark);
+        assert!(f.lock().limit_overflow);
+
+        let g = limited_frame(100, 1000, 100);
+        let mark = g.mark();
+        g.note_key("t", b"a");
+        CaptureFrame::mark_broken(&mut g.lock());
+        g.rollback_to(mark);
+        assert!(g.lock().broken);
+        // 汚染されたロックも戻せない原因として扱う。
+        let h = Arc::new(limited_frame(100, 1000, 100));
+        let h2 = Arc::clone(&h);
+        let _ = std::thread::spawn(move || {
+            let _g = h2.state.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let mark = CaptureMark::default();
+        h.rollback_to(mark);
+        assert!(h.lock().broken);
     }
 
     /// 組み立て段の大きさ計算（`payload_len`）が、エンコーダの出力と一致する（2 重管理にしない）。

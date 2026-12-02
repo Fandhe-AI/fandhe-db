@@ -1838,6 +1838,26 @@ fn run_with_key_limit(
     setup: &[String],
     steps: &[&str],
 ) -> Option<(String, &'static str)> {
+    run_with_limits(
+        label,
+        super::CaptureLimits {
+            max_keys,
+            max_payload_bytes: 64 * 1024,
+            ..super::CaptureLimits::default()
+        },
+        setup,
+        steps,
+    )
+}
+
+/// [`run_with_key_limit`] の一般形（frame の上限を丸ごと注入する）。`!` で始まる文はエラーになることを期待して
+/// 流し（`FailedRecoverable` からの復帰の検査用）、エラーにならなければ panic する。
+fn run_with_limits(
+    label: &str,
+    limits: super::CaptureLimits,
+    setup: &[String],
+    steps: &[&str],
+) -> Option<(String, &'static str)> {
     // 準備は変更ログを有効にせず流す（行の投入が上限を超えないように）。
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
@@ -1854,15 +1874,23 @@ fn run_with_key_limit(
     drop(core);
     let mut storage = Storage::open(&guard.0).expect("reopen with limits");
     storage
-        .enable_change_log_with(super::CaptureLimits {
-            max_keys,
-            max_payload_bytes: 64 * 1024,
-            ..super::CaptureLimits::default()
-        })
+        .enable_change_log_with(limits)
         .expect("enable with limits");
     let (base, base_lsn) = base_point(&storage);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    let failure = txn_first_failure(&core, &mut session, steps);
+    let failure = {
+        let c = ctx("tenant-a");
+        let mut txn = core.new_session_transaction();
+        steps.iter().find_map(|sql| {
+            let result =
+                core.execute_sql_in_txn(&c, &mut session, &mut txn, sql.trim_start_matches('!'));
+            if sql.starts_with('!') {
+                assert!(result.is_err(), "{sql} must fail");
+                return None;
+            }
+            result.err().map(|e| ((*sql).to_string(), e.wire_code()))
+        })
+    };
     drop(core);
     if failure.is_none() {
         let scenario = Scenario {
@@ -1932,5 +1960,327 @@ fn rollback_to_replay_of_a_recreated_gin_index_does_not_push_keys_over_the_key_l
             &with_rollback
         ),
         Some(("COMMIT".to_string(), "54000")),
+    );
+}
+// ---- Issue #3709: ROLLBACK TO が変更ログのキー・上限超過の状態を savepoint 時点へ戻す ----
+
+/// 変更ログ（#3709）の境界テスト用の準備。`t`（行 100 を 1 件）と、DROP 用の `x`〜`u`（同）を作る。
+fn rollback_limit_setup() -> Vec<String> {
+    let mut setup = Vec::new();
+    for t in ["t", "x", "y", "z", "u"] {
+        setup.push(format!(
+            "CREATE TABLE {t} (id BIGINT PRIMARY KEY, n INTEGER)"
+        ));
+        setup.push(format!("INSERT INTO {t} (id, n) VALUES (100, 100)"));
+    }
+    setup
+}
+
+/// `t` へ新規行を `from..to` の id で入れる 1 文。
+fn insert_range(from: u64, to: u64) -> String {
+    let values: Vec<String> = (from..to).map(|id| format!("({id}, {id})")).collect();
+    format!("INSERT INTO t (id, n) VALUES {}", values.join(", "))
+}
+
+const BOUNDARY_LABEL: &str = "oracle-rollback-limit";
+
+/// `limits_at(m)` で `reference` が通る最小の `m`（`M0`）を実測する。
+fn minimal_limit(
+    setup: &[String],
+    reference: &[&str],
+    limits_at: impl Fn(usize) -> super::CaptureLimits,
+) -> usize {
+    first_true(1, 20_000, |m| {
+        run_with_limits(BOUNDARY_LABEL, limits_at(m), setup, reference).is_none()
+    })
+}
+
+/// `with_rollback`（`ROLLBACK TO` で取り消した文を含む手順）が `reference`（その区間なし）と同じ上限 `M0` で通り、
+/// `M0 - 1` では COMMIT が `54000` になることを固定する。`without_rollback`（取り消さずに残す手順）は `M0` で
+/// COMMIT が `54000` になる（fixture が修正前なら必ず溢れる大きさであることの確認）。
+fn assert_boundary(
+    setup: &[String],
+    reference: &[&str],
+    with_rollback: &[&str],
+    without_rollback: &[&str],
+    limits_at: impl Fn(usize) -> super::CaptureLimits + Copy,
+) {
+    let m0 = minimal_limit(setup, reference, limits_at);
+    assert!(m0 >= 2, "m0={m0}");
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, limits_at(m0), setup, without_rollback),
+        Some(("COMMIT".to_string(), "54000")),
+        "the fixture must overflow at m0={m0} without ROLLBACK TO"
+    );
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, limits_at(m0), setup, with_rollback),
+        None,
+        "ROLLBACK TO fits at the same limit as the reference (m0={m0})"
+    );
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, limits_at(m0 - 1), setup, with_rollback),
+        Some(("COMMIT".to_string(), "54000")),
+        "one below m0 is still refused"
+    );
+}
+
+fn keys_limit(m: usize) -> super::CaptureLimits {
+    super::CaptureLimits {
+        max_keys: m,
+        ..super::CaptureLimits::default()
+    }
+}
+
+fn key_bytes_limit(m: usize) -> super::CaptureLimits {
+    super::CaptureLimits {
+        max_key_bytes: m,
+        ..super::CaptureLimits::default()
+    }
+}
+
+fn events_limit(m: usize) -> super::CaptureLimits {
+    super::CaptureLimits {
+        max_events: m,
+        ..super::CaptureLimits::default()
+    }
+}
+
+/// savepoint の前に 1 行・後に大量の行を書いて `ROLLBACK TO` した Tx の手順の組（参照・取り消しあり・取り消しなし）。
+fn bulk_rollback_steps(bulk: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let head = ["BEGIN", "INSERT INTO t (id, n) VALUES (1, 1)"];
+    let build = |mid: &[&str]| -> Vec<String> {
+        head.iter()
+            .chain(mid)
+            .chain(&["COMMIT"])
+            .map(|s| s.to_string())
+            .collect()
+    };
+    (
+        build(&[]),
+        build(&["SAVEPOINT s", bulk, "ROLLBACK TO s"]),
+        build(&["SAVEPOINT s", bulk]),
+    )
+}
+
+fn as_strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+/// キー数の上限（`max_keys`）。取り消した文の分のキーは `ROLLBACK TO` で外れ、COMMIT が `54000` にならない。
+#[test]
+fn rollback_to_releases_the_key_count_overflow_of_the_undone_statement() {
+    let bulk = insert_range(1000, 1060);
+    let (reference, with_rollback, without_rollback) = bulk_rollback_steps(&bulk);
+    assert_boundary(
+        &rollback_limit_setup(),
+        &as_strs(&reference),
+        &as_strs(&with_rollback),
+        &as_strs(&without_rollback),
+        keys_limit,
+    );
+}
+
+/// キーのバイト数の上限（`max_key_bytes`）。
+#[test]
+fn rollback_to_releases_the_key_bytes_overflow_of_the_undone_statement() {
+    let bulk = insert_range(1000, 1060);
+    let (reference, with_rollback, without_rollback) = bulk_rollback_steps(&bulk);
+    assert_boundary(
+        &rollback_limit_setup(),
+        &as_strs(&reference),
+        &as_strs(&with_rollback),
+        &as_strs(&without_rollback),
+        key_bytes_limit,
+    );
+}
+
+/// 表イベントの上限（`max_events`）。savepoint より前の DROP 1 件のイベントは残り、後の DROP 3 件は外れる。
+#[test]
+fn rollback_to_releases_the_event_overflow_of_the_undone_drops() {
+    let head: [&'static str; 3] = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+    ];
+    let drops: [&'static str; 3] = ["DROP TABLE y", "DROP TABLE z", "DROP TABLE u"];
+    let build = |mid: &[&'static str]| -> Vec<&'static str> {
+        head.iter()
+            .copied()
+            .chain(mid.iter().copied())
+            .chain(["COMMIT"])
+            .collect()
+    };
+    let reference = build(&[]);
+    let with_rollback = build(&[&["SAVEPOINT s"], &drops[..], &["ROLLBACK TO s"]].concat());
+    let without_rollback = build(&[&["SAVEPOINT s"], &drops[..]].concat());
+    assert_boundary(
+        &rollback_limit_setup(),
+        &reference,
+        &with_rollback,
+        &without_rollback,
+        events_limit,
+    );
+}
+
+/// 上限超過で積んだ内容を捨てない（fail-open の回避）。savepoint より前の同名の DROP と再作成の記録は、
+/// 後の上限超過を `ROLLBACK TO` した後も残り、記録の再生が最終状態と一致する（`run_with_limits` が照合する）。
+#[test]
+fn rollback_to_keeps_events_before_the_savepoint_when_the_limit_was_exceeded_after_it() {
+    let head = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "DROP TABLE x",
+        "CREATE TABLE x (id BIGINT PRIMARY KEY, n INTEGER)",
+    ];
+    let drops = ["DROP TABLE y", "DROP TABLE z", "DROP TABLE u"];
+    let reference: Vec<&str> = head.iter().copied().chain(["COMMIT"]).collect();
+    let with_rollback: Vec<&str> = head
+        .iter()
+        .copied()
+        .chain(["SAVEPOINT s"])
+        .chain(drops)
+        .chain(["ROLLBACK TO s", "COMMIT"])
+        .collect();
+    let setup = rollback_limit_setup();
+    let m0 = minimal_limit(&setup, &reference, events_limit);
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, events_limit(m0), &setup, &with_rollback),
+        None
+    );
+}
+
+/// savepoint より前に上限を超えた Tx は、`ROLLBACK TO` の後も COMMIT が `54000`（下ろさない）。
+#[test]
+fn rollback_to_keeps_an_overflow_raised_before_the_savepoint() {
+    let bulk = insert_range(1000, 1060);
+    let steps = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        bulk.as_str(),
+        "SAVEPOINT s",
+        "INSERT INTO t (id, n) VALUES (2, 2)",
+        "ROLLBACK TO s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        run_with_limits(
+            BOUNDARY_LABEL,
+            keys_limit(10),
+            &rollback_limit_setup(),
+            &steps
+        ),
+        Some(("COMMIT".to_string(), "54000"))
+    );
+}
+
+/// 入れ子。外側の savepoint の後に上限を超えた後で作った内側の savepoint への `ROLLBACK TO` では下りず、
+/// 外側への `ROLLBACK TO` で下りて COMMIT が通る。
+#[test]
+fn rollback_to_nested_savepoints_lower_the_overflow_only_at_the_outer_one() {
+    let bulk = insert_range(1000, 1060);
+    let setup = rollback_limit_setup();
+    let (reference, _, _) = bulk_rollback_steps(&bulk);
+    let m0 = minimal_limit(&setup, &as_strs(&reference), keys_limit);
+    let head = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "SAVEPOINT outer_s",
+        bulk.as_str(),
+        "SAVEPOINT inner_s",
+        "ROLLBACK TO inner_s",
+    ];
+    let inner_only: Vec<&str> = head.iter().copied().chain(["COMMIT"]).collect();
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, keys_limit(m0), &setup, &inner_only),
+        Some(("COMMIT".to_string(), "54000"))
+    );
+    let outer: Vec<&str> = head
+        .iter()
+        .copied()
+        .chain(["ROLLBACK TO outer_s", "COMMIT"])
+        .collect();
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, keys_limit(m0), &setup, &outer),
+        None
+    );
+}
+
+/// writer を取る前の savepoint（水位 0）への `ROLLBACK TO` でも、後に積んだキーが外れて COMMIT が通る。
+#[test]
+fn rollback_to_a_savepoint_before_the_writer_releases_the_overflow() {
+    let bulk = insert_range(1000, 1060);
+    let setup = rollback_limit_setup();
+    let (reference, _, _) = bulk_rollback_steps(&bulk);
+    let m0 = minimal_limit(&setup, &as_strs(&reference), keys_limit);
+    let steps = [
+        "BEGIN",
+        "SAVEPOINT s",
+        bulk.as_str(),
+        "ROLLBACK TO s",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "COMMIT",
+    ];
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, keys_limit(m0), &setup, &steps),
+        None
+    );
+}
+
+/// `FailedRecoverable` からの復帰。上限を超えた後に別の文がエラーになっても、`ROLLBACK TO` で復帰して COMMIT が通る。
+#[test]
+fn rollback_to_recovers_from_a_failed_statement_after_the_overflow() {
+    let bulk = insert_range(1000, 1060);
+    let setup = rollback_limit_setup();
+    let (reference, _, _) = bulk_rollback_steps(&bulk);
+    let m0 = minimal_limit(&setup, &as_strs(&reference), keys_limit);
+    let steps = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "SAVEPOINT s",
+        bulk.as_str(),
+        "!INSERT INTO t (id, n) VALUES (1, 1)",
+        "ROLLBACK TO s",
+        "COMMIT",
+    ];
+    assert_eq!(
+        run_with_limits(BOUNDARY_LABEL, keys_limit(m0), &setup, &steps),
+        None
+    );
+}
+
+/// 戻した後に上限ちょうどまで書き直すと通り、1 つ超えると `54000`。
+#[test]
+fn rollback_to_then_rewriting_up_to_the_limit_fits_and_one_more_is_refused() {
+    let bulk = insert_range(1000, 1060);
+    let setup = rollback_limit_setup();
+    let two_rows = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "INSERT INTO t (id, n) VALUES (2, 2)",
+        "COMMIT",
+    ];
+    let with_rollback = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "SAVEPOINT s",
+        bulk.as_str(),
+        "ROLLBACK TO s",
+        "INSERT INTO t (id, n) VALUES (2, 2)",
+        "COMMIT",
+    ];
+    let without_rollback = [
+        "BEGIN",
+        "INSERT INTO t (id, n) VALUES (1, 1)",
+        "SAVEPOINT s",
+        bulk.as_str(),
+        "INSERT INTO t (id, n) VALUES (2, 2)",
+        "COMMIT",
+    ];
+    assert_boundary(
+        &setup,
+        &two_rows,
+        &with_rollback,
+        &without_rollback,
+        keys_limit,
     );
 }

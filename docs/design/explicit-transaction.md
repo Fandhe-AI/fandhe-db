@@ -783,7 +783,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 - 複数アクションの子: 共有 write txn（明示・暗黙 Tx）の許可リスト（`multi_action_child_in_txn`）は ADD/DROP COLUMN・SET/DROP NOT NULL・SET/DROP DEFAULT に限り、`DROP EXPRESSION`・制約の追加・削除・型変更を含むと `0A000`（何も適用しない）。`RENAME TO`・`RENAME COLUMN` と他のアクションの混在は、自動コミットと共有 Tx の両方で、構文検証（`into_validated_alter_table`）が `42601` で拒否する。制約の追加・削除・型変更との混在は、自動コミットも `0A000`。自動コミットは `DROP EXPRESSION` を複数アクションの子として受理する（本体は `apply_alter_action_in_txn`）。実行して確認し、`multi_action_alter_with_unsupported_members_is_rejected_by_kind`・`multi_action_with_drop_expression_differs_between_shared_txn_and_autocommit` で固定
 - 既存行の走査・書き換えのループは `interrupt::check_reason` で Tx の期限・切断を検査し、超えたら fail-closed で失敗させる
 - `RENAME TO`・`RENAME COLUMN` の後は同じ Tx の後続の読み取り・DML などの非 DDL 文を `0A000` で拒否する（古い ACL のまま読む fail-open の防止。受け皿は #3693。`DROP CONSTRAINT` は #3740 で受理へ変更）。許可するのは、トランザクション制御（`COMMIT`・`ROLLBACK`・`SAVEPOINT` 系）・`SET TRANSACTION`・セッション変数の `SET`／`SHOW`・表・索引などの DDL（`check_post_ddl_statement`）
-- 中断確認: 改名・型変更・制約 DDL の件数に比例するループ（カタログ・台帳・ジョブ・ビュー依存・FK・索引・ポリシー・トリガ・ACL・所有者・SEQUENCE の走査と書き戻し）は、間引き付きの確認（`check_reason_at`。期限と切断の両方を見る）を持つ。段の境目と最終確認は間引きなしの即時確認（`check_now_at`。期限と切断の両方）で、最終確認は中断できる処理の最後に置く。文の原子性と中断の原則: 中断できる処理（redb への書き込み・走査・表世代の更新）と、取り消せない処理（commit_log のフレームへの DDL 印の追加。上限超過の印を含む）を分ける。取り消せない処理は、中断できる処理と最終の即時確認がすべて終わった後に 1 回で一括適用し、適用中は中断しない。中断した文はフレームを一切変えない（中断の後に `rollback_ddl_to` で戻す設計は採らない）。経路ごとの順序: (1) 共有 write txn の制約の追加・削除・列追加などは、本体の後に合流点 `alter_table_in_shared_txn` が、表世代の更新、最終確認 `ddl_final`、対象表の DDL 印の順で行う（自動コミットは `confirm_ddl_then_note` が同じ順）。(2) 表改名・列改名・型変更・SET SCHEMA の共有本体（`rename_table_key_in_txn`・`alter_table_rename_column_in_txn`・`alter_column_type_in_txn`）は、最終確認も DDL 印の記録も持たず、DDL 印の候補（表名の一覧）を返すだけにした。最終確認 `ddl_final` と一括適用（`confirm_ddl_records_then_note` → `apply_ddl_records`）は、入口ごとに最後の書き込みの後で 1 回だけ置く。入口は、列改名・型変更が `finish_alter_with_notes`（対象表の世代更新、最終確認、一括適用。自動コミットの入口と共有 Tx の合流点 `alter_table_in_shared_txn_with_notes` が呼ぶ）、表改名が `alter_table_rename`（自動コミット）・`alter_table_rename_in_txn`（共有 Tx）、SET SCHEMA が `alter_table_set_schema_in_txn`（自動コミット専用。Tx 内は `0A000`）。共有本体の中に最終確認を置かない理由は、本体の呼び出し元が本体の後にも書き込みを続け得るため（SET SCHEMA は表改名の本体の後に、索引宣言・GIN の物理テーブル・所有 SEQUENCE・`DEFAULT nextval` の参照名を付け替える）。段の境目の確認は中断するだけで DDL 印を足さないため本体に残す。依存の数・カタログ全体に比例するループ（FK の参照元・SET SCHEMA の索引宣言と所有 SEQUENCE と他表の DEFAULT・台帳とジョブの書き戻しを含む）は、収集側だけでなく後続の反復・書き戻しの側にも確認点を持つ。表の列数・制約数・索引の列数で抑えられるループと、定数のバッチで抑えられるループだけが、確認点を持たない。最終確認の後に残るのは DDL 印の一括適用だけで、適用中は中断しない。`DROP COLUMN` と `DROP SEQUENCE` は Issue #3647 で同じ構造にそろえた（次の項目）。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`（`install_fire_at_nth_check` が、間引き付きと即時の確認の両方を通過回数に数えて、確認点を 1 つずつ発火させる）
+- 中断確認: 改名・型変更・制約 DDL の件数に比例するループ（カタログ・台帳・ジョブ・ビュー依存・FK・索引・ポリシー・トリガ・ACL・所有者・SEQUENCE の走査と書き戻し）は、間引き付きの確認（`check_reason_at`。期限と切断の両方を見る）を持つ。段の境目と最終確認は間引きなしの即時確認（`check_now_at`。期限と切断の両方）で、最終確認は中断できる処理の最後に置く。文の原子性と中断の原則: 中断できる処理（redb への書き込み・走査・表世代の更新）と、取り消せない処理（commit_log のフレームへの DDL 印の追加。上限超過の印を含む）を分ける。取り消せない処理は、中断できる処理と最終の即時確認がすべて終わった後に 1 回で一括適用し、適用中は中断しない。中断した文はフレームを一切変えない（中断の後に `rollback_footprint_to` で戻す設計は採らない。確定した文の印と上限超過は、後から `ROLLBACK TO` が savepoint 時点へ戻す。#3709）。経路ごとの順序: (1) 共有 write txn の制約の追加・削除・列追加などは、本体の後に合流点 `alter_table_in_shared_txn` が、表世代の更新、最終確認 `ddl_final`、対象表の DDL 印の順で行う（自動コミットは `confirm_ddl_then_note` が同じ順）。(2) 表改名・列改名・型変更・SET SCHEMA の共有本体（`rename_table_key_in_txn`・`alter_table_rename_column_in_txn`・`alter_column_type_in_txn`）は、最終確認も DDL 印の記録も持たず、DDL 印の候補（表名の一覧）を返すだけにした。最終確認 `ddl_final` と一括適用（`confirm_ddl_records_then_note` → `apply_ddl_records`）は、入口ごとに最後の書き込みの後で 1 回だけ置く。入口は、列改名・型変更が `finish_alter_with_notes`（対象表の世代更新、最終確認、一括適用。自動コミットの入口と共有 Tx の合流点 `alter_table_in_shared_txn_with_notes` が呼ぶ）、表改名が `alter_table_rename`（自動コミット）・`alter_table_rename_in_txn`（共有 Tx）、SET SCHEMA が `alter_table_set_schema_in_txn`（自動コミット専用。Tx 内は `0A000`）。共有本体の中に最終確認を置かない理由は、本体の呼び出し元が本体の後にも書き込みを続け得るため（SET SCHEMA は表改名の本体の後に、索引宣言・GIN の物理テーブル・所有 SEQUENCE・`DEFAULT nextval` の参照名を付け替える）。段の境目の確認は中断するだけで DDL 印を足さないため本体に残す。依存の数・カタログ全体に比例するループ（FK の参照元・SET SCHEMA の索引宣言と所有 SEQUENCE と他表の DEFAULT・台帳とジョブの書き戻しを含む）は、収集側だけでなく後続の反復・書き戻しの側にも確認点を持つ。表の列数・制約数・索引の列数で抑えられるループと、定数のバッチで抑えられるループだけが、確認点を持たない。最終確認の後に残るのは DDL 印の一括適用だけで、適用中は中断しない。`DROP COLUMN` と `DROP SEQUENCE` は Issue #3647 で同じ構造にそろえた（次の項目）。固定テスト: `crates/engine/src/catalog/rename_interrupt_tests.rs`（`install_fire_at_nth_check` が、間引き付きと即時の確認の両方を通過回数に数えて、確認点を 1 つずつ発火させる）
 - 中断確認（DROP COLUMN・DROP SEQUENCE。Issue #3647）: 上の構造に `ALTER TABLE ... DROP COLUMN` と `DROP SEQUENCE` をそろえた（SQL-80・TABLE-19・TABLE-24 のポインタ）。依存・状態行・ACL・索引宣言の走査に間引き付きの確認点を置き、`DROP SEQUENCE` は最後の書き込み（ACL の削除）の後に `drop_sequence_final`（即時）を 1 回だけ置く。`DROP COLUMN` の最終確認は従来の `ddl_final`。共有本体は入口ごとの opt-in で、`DROP TABLE`・`DROP SCHEMA CASCADE`・matview の削除・`ALTER SEQUENCE RENAME` は、本体の途中で DDL 印を足す（または本体の後にも書き込みを続ける）ため、#3647 の時点では中断しない版のまま使い、新しい確認点を通らなかった（Issue #3707 で、共有 write txn の入口を DDL 印の候補を返す構造に直して確認点を足した。後述の「#3707 の実装記録」）。`map_sequence_error` に `Interrupted` の腕を足し、自動コミットの SEQUENCE DDL の中断を `57014` にした（従来は `XX000` に落ちていた）。`remove_relation_revisions_in_txn` は `DROP TABLE` からしか呼ばれず、`DROP TABLE` がループの中で DDL 印を先に足すため対象にしていない。固定テスト: `crates/engine/src/catalog/drop_interrupt_tests.rs`
 - 中断確認（`ReadSource::open_table` の物理表の列挙。Issue #3708 の判断。SQL-80 のポインタ）: `impl ReadSource for redb::WriteTransaction` の存在確認 `write_txn_table_exists`（`storage/read_source.rs`）には**確認点を足さない**と判断した。理由は 3 つ。(1) redb 4.2.0 の `WriteTransaction::list_tables` は表名の木を全件読んで `Vec<String>` を作ってから返すため、反復側へ確認点を置いても中断できるのは比較の部分だけで、主なコストは中断できない（`table_listing` の `site` 付きの列挙も同じ限界を持つ。挙動は変えず、この注記に留める）。(2) `ReadSource::open_table` のエラー型 `redb::TableError` に中断を表す値が無い。`TableDoesNotExist` へ偽装すると呼び出し側が「無い」と読んで続行するため fail-open になり、trait の型を変えると約 190 の境界へ波及する。(3) この実装は DML・COMMIT・トリガ本体（`TriggerReadSource` が委譲）・Tx 内の読み取りで共有され、取り消せない処理（DDL 印・commit の準備）の後ろにも呼ばれうる。確認点を足すと「確認点を取り消せない処理より後ろに置かない」原則に反し、間引きカウンタ（thread-local）の位置も DML でずれる。production コードを変えないため、DML・COMMIT の経路の挙動と性能は構造的に不変。中断できる入口は trait の外で opt-in とし、`table_listing::redb_table_exists(.., Some(site))`（または呼び出しのローカルな `TableExistenceCache`）で存在を確かめて `open_existing_table_read_only` で開く（前例は `get_enum_type_in_shared_txn`・改名の `table_listing_rename`）。書き込みを挟むループでは存在キャッシュを使わない。redb の公開 API に、書き込み txn 上で作らずに存在を点検索する手段は無く、依存の変更が要るため扱わない。固定テスト: `crates/engine/src/storage/read_source.rs` の `write_txn_open_table_has_no_interrupt_checkpoint`（期限切れのプローブ・切断の poll が入っていても `open_table` は成功し、poll も確認点の通過記録も無く、1 回の呼び出しの `list_tables` は 1 回で、無い表を作らない）。
 - SQLSTATE は自動コミットと同じ写像（23505・23514・23503・22P02・42P07・42701・42704・42703）。テスト: `crates/engine/tests/sql_t40_up/sql3552_txn_alter_constraints.rs`。PostgreSQL 17 実機との突き合わせは「PG17 との差（Issue #3698）」節で実施した（一致）（既知の PG の SQLSTATE との一致を根拠とした）
@@ -835,8 +835,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   `ROLLBACK TO` でだけ取り消せる（差分は redb の実内容から取るため部分的な書き込みも時点へ戻る）。savepoint が無ければ
   従来どおり復帰不可。`XX000`・`40001`・上限超過は従来どおり復帰不可
 - PL/pgSQL・`DO` の内部 savepoint: DDL 後は `pl_rollback_to` が `0A000`（設計 D6。対応しない）
-- 戻さないもの: commit 記録の足跡の行（#3622 で DDL 印と変更ログの表イベントは戻すようにした。末尾の節）、採番状態
-  （非トランザクショナル）。`function_scopes` は暗黙 Tx 専用で savepoint と交わらないが、明示 Tx の関数 DDL を入れる
+- 戻さないもの: 採番状態（非トランザクショナル。commit 記録の足跡・変更ログのキー・上限超過は #3622・#3709 で戻すようにした。末尾の節）。`function_scopes` は暗黙 Tx 専用で savepoint と交わらないが、明示 Tx の関数 DDL を入れる
   #3316 で同じ水位方式へ含める必要がある（申し送り。#3316 の判断: 戻さなくても余分な世代 bump になるだけで安全。
   「#3316 の実装記録」の S8）
 - 破棄: `25P02` からの `ROLLBACK`・drop（接続断）は既存の abort 経路で成立し、テストで固定した
@@ -1430,9 +1429,9 @@ production コード（`crates/wire-server/src/`）は無変更・テスト専�
   全書き込みを巻き戻した Tx の `COMMIT` は writer を捨てるのでグローバル世代を進めず、commit 記録にも
   残らない。遅延 FK の走査範囲は実際の書き込みに一致する。
 - 戻さないもの: 採番状態（`SequenceAllocator`・`currval`／`lastval`）は PostgreSQL と同じく非
-  トランザクショナルで、全体 `ROLLBACK` と同じ扱い。commit 記録の足跡（`commit_log::Frame`）は、巻き戻した行の
-  足跡が残り他の明示 Tx が余分に `40001` を受けうるが安全側（偽陰性は生まない）で、行の足跡は今も戻さない
-  （DDL 印と変更ログの表イベントは #3622 で戻す。末尾の節）。
+  トランザクショナルで、全体 `ROLLBACK` と同じ扱い。commit 記録の足跡（`commit_log::Frame`）と変更ログの
+  書いたキー・上限超過は、#3622 で DDL 印と表イベントを、#3709 で行の足跡・表の要素・キー・上限超過を savepoint 時点へ戻す
+  ようにした（末尾の節）。
 - テスト: `crates/engine/tests/sql_t40_up/sql69_savepoint_write_marks.rs`、単体は
   `sql::savepoint`・`sql::transaction`。
 
@@ -1802,15 +1801,10 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
   積み直すと `max_events` を超えて frame が overflow し、切り詰めても戻らず、上限内の Tx の COMMIT が拒否される。同名の DROP と再作成は
   差分（delta）側の経路で、削除は行わない。既に立った overflow による拒否は維持する
 - **再適用が積むキー（解消）**: 再適用の行の書き戻しがキーを frame へ積み、同名の GIN 索引の作り直しなどで `max_keys` を超えて上限内の Tx の COMMIT が拒否され得た問題は、#3644 で解消した（「#3644 の実装記録」）
-- **変更ログの上限超過は `ROLLBACK TO` で戻らない（受容）**: 変更ログの frame が一度でもキー数・キー量の上限（`max_keys`・
-  `max_key_bytes`）を超えると `overflow` が立ち、記録済みのキーも捨てられる。`ROLLBACK TO` が戻すのは表イベントと DDL 印の水位
-  （`rollback_events_to`・`rollback_ddl_to`）だけで、キーも `overflow` も戻さない。
-  - (a) 影響: savepoint より後の文で上限を超えると、その文を `ROLLBACK TO` で取り消しても `overflow` が残り、savepoint より前の書き込みを
-    残した COMMIT が `CommitFootprintUnrecordable` で拒否される（savepoint より前の書き込みも確定しない）
-  - (b) 範囲: `ALTER COLUMN TYPE`（行の書き換えごとにキーを積む）に限らず、`UPDATE` など大量の行を書き換える文も同じ。main から在る挙動で、
-    本 Issue（#3552）が持ち込んだものではなく、型変更を受理することで経路が 1 つ増えるだけ
-  - (c) 失敗の向き: 拒否側（fail-closed）。記録の誤りも欠落も生まず、確定できない変更を確定しない。他テナントの情報は漏れない
-  - (d) 受け皿: 本件（キー・`overflow` の復元。文単位の保留の設計を含む）は #3644 でも解消せず、新しい追跡 Issue へ切り出す（起票はユーザー承認が要るため、番号は起票後に追記する）。本 Issue では変えない
+- **変更ログの上限超過は `ROLLBACK TO` で戻らない（解消）**: 変更ログの frame が一度でもキー数・キー量の上限（`max_keys`・
+  `max_key_bytes`）を超えると `overflow` が立ち、記録済みのキーも捨てられ、savepoint より後の文を `ROLLBACK TO` で取り消しても
+  COMMIT が `CommitFootprintUnrecordable`（`54000`）で拒否されていた（拒否側。記録の誤りも欠落も無い。main から在る挙動）。
+  (a)〜(d) の影響・範囲・失敗の向き・受け皿は、#3709 で解消した（「#3709 の実装記録」）
 - **残ったキーの記録（#3639 の P1）**: 変更ログの書いたキーは戻さないため、`ROLLBACK TO` で取り消した INSERT のキーが frame に残る。
   main は取り消した DROP の表を `Dropped` による全行記録にしてキー集合を読み飛ばしていたが、イベントを戻すと表は `Keys` 記録になり、
   現在値の無い取り消し済みのキーが `removes` に積まれてペイロードを消費し、大量 INSERT の取り消しで COMMIT が `54000` で拒否され得た
@@ -1898,7 +1892,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 - **方針**: 再適用の書き戻しを、キーを積まない復元専用の開き方（`table_image::restore_table`。素の `open_table`）にした。
   表削除をイベントを積まない専用の削除にした #3639 と同じ扱い。`apply_change`（増分バックアップの適用）は記録つきの `apply_table` のまま
 - **採らなかった方針**: 積むキーを savepoint 時点へ戻す案は、savepoint ごとのキー集合の複製（最大 `max_keys`）または追記順のログと水位が要り、
-  `overflow` の復元の意味論も決める必要がある。これは「変更ログの上限超過は `ROLLBACK TO` で戻らない」(d) と同じ問題で、規模が大きいため本件の対象外
+  `overflow` の復元の意味論も決める必要がある。これは「変更ログの上限超過は `ROLLBACK TO` で戻らない」(d) と同じ問題で、規模が大きいため本件の対象外（#3709 で解消した。「#3709 の実装記録」）
 - **欠落しない根拠**: 差分に入る各キーが基底と異なる理由は次のどれかで、記録は足りている
   1. savepoint より前に `CapturingTable` 経由で書いた。キーは既に frame に在り、`ROLLBACK TO` でも戻さない
   2. savepoint より前に表を DROP・rename した。そのイベントは水位より前に残り、表は `touched` として全行で記録される
@@ -3121,3 +3115,43 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - タイミング: 全テナント分の ACL・トリガ・ポリシー・台帳・matview のメタの掃除量は他テナントのデータ量に比例するため、Tx 内の期限の成否が他テナントの量に左右されうる。#3552・#3647 で受け入れた先例と同じ扱いで、応答は件数・テナントを含まない `57014` に限る。
 - テスト: `crates/engine/src/catalog/drop_interrupt_tests.rs`。ストレージ層の `storage_sites_leaving_no_mark` が、発火位置ごとに、文の前に積んだ別の表の印だけがフレームに残る（印も水位も不変）こと・txn を破棄した後に fixture が何も失っていないこと・成功時の DDL 印の集合が従来と同じ（連鎖削除したビュー・matview・FK 子表を含む）ことを確かめ、確認点の全集合を `assert_eq!` で固定する。SQL 層は Tx 内の 4 つの文が `57014`・`Failed`・ROLLBACK 後に元のままであることを固定する。最終確認が 1 回だけで最後にあること（切断を最終確認が検出し、書き込みはすべて済んでいる）も固定する。自動コミット・一時表・Tx 内の `DROP VIEW ... CASCADE` が確認点を 1 つも通らないことも固定する（受入基準 3）。fixture で到達しない確認点（`schema_trigger_*` など）は、理由をテストのコメントに書いた。
 - 構造テスト: `tests/table_rls/table_generation_bump_coverage.rs` の許可リストの行番号を追随させた。
+
+### #3709 の実装記録（`ROLLBACK TO` が変更ログのキー・上限超過と commit 記録の足跡を savepoint 時点へ戻す。SQL-69・SQL-80 ポインタ）
+
+- **問題**: 変更ログの frame（`CaptureFrame`）は、`max_keys`・`max_key_bytes`・`max_events` のどれかを超えると `overflow` を立て、積んだキー・
+  イベントを捨てた。`ROLLBACK TO` が戻すのは表イベントだけだったため、savepoint より後の文で上限を超えて取り消しても、COMMIT は
+  `CommitFootprintUnrecordable`（`54000`）で拒否され、savepoint より前の書き込みも確定できなかった。commit 記録の frame
+  （`commit_log::Frame`）も、`max_per_commit` を超えると足跡を捨て、`rollback_ddl_to` は DDL 印の列を戻すだけで `overflow` も要素数も戻さなかった。
+  どちらも拒否側（fail-closed）の過剰で、記録の誤りも欠落も無かった
+- **上限超過で中身を捨てない**: 「`ROLLBACK TO` で `overflow` を下ろす」だけでは fail-open になる。上限超過のときに savepoint より前の情報
+  （`Dropped` イベント・DDL 印）が捨てられているため、下ろすと同名の DROP と再作成が検出できず、ビュー定義の変更の DDL 印が `prepare` の
+  記録に載らず並行 Tx の `40001` が漏れる。そこで上限による超過では積んだ内容を捨てない。超過の時点で積んだ量は各上限以下に収まり、
+  超過の後は積まないため、メモリの上限は変わらない（早めに解放しなくなるだけ）
+- **戻せる原因と戻せない原因**: 変更ログは `overflow` を `limit_overflow`（キー数・キーのバイト数・表イベント数の上限。戻せる）と
+  `broken`（ロック汚染・公開表の満杯・取り消した表名の上限超過。戻せない。従来どおり積んだ内容も捨てる）に分けた。
+  commit 記録は `overflow`（`max_per_commit`。戻せる）を戻し、`unrecordable`（ヘッダを読めない行・ロック汚染）は戻さない。
+  戻すのは「savepoint の時点で超過していなかった」ときだけで、水位に超過済みかを控える（savepoint より前に超過した Tx は拒否のまま）
+- **水位**: `WriteMarks` の `change_log`（`CaptureMark`: 表イベントの個数・次に積むキーの通番・超過済みか）と `commit_log`（`FootprintMark`:
+  取り消しの記録の長さ・超過済みか）。writer が未取得なら default（全消去と同じ）。
+  - 変更ログのキーは、表ごとの `BTreeMap<キー, 最初に積んだ通番>` と表の最大通番を持つ。通番は単調増加で戻さない（入れ子・複数回の戻しでも意味が保たれる）。
+    戻しは水位以上の通番のキーだけを外し、件数とバイト数を `checked_sub` で減らす（不整合は `broken`）。水位の後にキーが無い表は走査しない。
+    savepoint の前後で同じキーを書いた場合は前の通番で残る。`rolled_back` は戻さない（上位集合。後段の表現選択の候補が増えるだけ）
+  - commit 記録は、新しく立った要素（表・Public・Private）と DDL 印の取り消しの記録（`Undo`）を積み、水位より後を逆順に取り消す。
+    長さは要素数＋DDL 印の数以下で、上限超過の後は積まないため約 2×(`max_per_commit`+1) で止まる
+- **commit 記録の行の足跡も戻す（#3622 からの方針変更）**: `max_per_commit` の超過を戻すには、savepoint より後に足した要素（表・行の足跡）を
+  すべて外す必要がある（要素数は DDL 印を数えず、行の足跡と表を数える）。取り消した書き込みは redb の復元で確定せず、足跡から外しても
+  並行 Tx の偽陰性は生まない。書き込み表の結線検査（足跡の無い書き込み表は拒否）は、復元後の書き込み表が savepoint 時点の dirty な表の集合と
+  一致し、その要素が savepoint より前に積まれているため成り立つ（欠けていても拒否側に倒れる）。`restarts`（#3702）は別の水位のまま
+- **キーを外しても記録が欠けない根拠**: (1) 基底の savepoint は writer 取得直後に取り、基底より前に捕捉される書き込みは無い。writer 未取得の savepoint
+  （水位 0）では frame のキーはすべて savepoint より後で、全消去が正しい。(2) `restore_at` の後の redb は savepoint 時点の状態に等しく、後の通番のキーの値は
+  savepoint 時点の値へ戻っている。それが基底と異なる理由は #3644 の 1〜3 のどれか（前の通番で残る・イベントが水位より前に残る・Tx 内で作った表）。
+  (3) 水位の適用は、復元・再適用・世代の突き合わせがすべて成功した後に 1 回だけ行い、その中で捕捉つきの書き込みをしない（`table_image::apply` は #3639・#3644 のとおり）。
+  (4) 最終の砦は変更ログのオラクル試験（各 commit の記録を実差分と突き合わせ、再生結果を最終状態と照合する）
+- **コスト**: 追加メモリは、変更ログがキーごとに通番 8 バイトと表ごとの最大通番、commit 記録が最大約 2×1025 件の取り消しの記録。`ROLLBACK TO` 1 回の費用は、
+  変更ログが水位の後にキーが積まれた表の走査（上限は `max_keys`。無ければ O(1)）、commit 記録が取り消す件数。繰り返しは Tx の文数・持続時間の上限で抑えられ、
+  writer は単一で他テナントの資源を使う経路は増えない。PL/pgSQL の内部 savepoint は書き込み後は `Unrestorable` でループの戻しは繰り返せない
+- **採らなかった案**: 追記順のキーの記録（キーのバイト列を二重に持ちメモリが最大 2 倍）、savepoint ごとのキー集合の複製（最大 `max_keys` 件 × savepoint 数）
+- **テスト**: 変更ログの単体は `storage/change_log.rs`（`rollback_capture_to_*`）、SQL 経路の境界は `storage/change_log/oracle_tests.rs`
+  （`rollback_to_releases_the_*`・`rollback_to_keeps_*`・`rollback_to_nested_*`・`rollback_to_recovers_*` ほか。参照手順が通る最小の上限 `M0` で通り `M0 - 1` で `54000`、
+  取り消さない手順は `M0` で `54000`）、commit 記録の単体は `storage/commit_log.rs`（`rollback_footprint_to_*`）、SQL 経路は `core/commit_log_tests.rs`（`rollback_to_*`）
+- **対象外**: 変更ログのレコード形式の変更（形式は変えない）
