@@ -163,10 +163,8 @@ pub(crate) fn compare_order_key(
     compare_nullable(a, b, descending, nulls, compare_order_values)
 }
 
-/// [`OrderValue`] の借用版（Issue #915 追加是正: codex-review・Cursor Bugbot
-/// 指摘の 2 件に対応するため、経路 (B) パス 1 の候補判定を「複製せずに」行える
-/// ようにする中間表現）。`Bytes` のみ `&[u8]`（デコード済みバッファからの
-/// 借用）で、それ以外は `Copy` な値のため所有版と同じ表現を使う。
+/// [`OrderValue`] の借用版。経路 (B) パス 1 の候補判定を複製せずに行うための中間表現で、`Bytes` のみ
+/// `&[u8]`（デコード済みバッファからの借用）。それ以外は `Copy` な値のため所有版と同じ表現を使う。
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ScalarKeyRef<'a> {
     Id(u64),
@@ -215,13 +213,10 @@ fn collated_text_key(collation: crate::collation::Collation, bytes: &[u8]) -> Sc
 /// 実装バグとして `Internal`（`XX000`）を返す（fail-closed。untrusted 入力起因では
 /// なくスキーマとキー種別の対応が壊れているケース）。
 ///
-/// TEXT キーの複製（`Vec<u8>` への所有化）・その際の予算照合はここでは行わない
-/// （呼び出し元が「この候補を実際に採用する」と決めた後にのみ
-/// [`scalar_key_ref_to_owned`] を呼ぶ設計。codex-review PR #1096 追加是正:
-/// 上位候補にならない大きな TEXT キーの行まで複製前に拒否してしまう問題・
-/// 複数 TEXT キーの合計長を見ずに 1 キーずつしか予算照合しない問題〔Cursor
-/// Bugbot 指摘〕への対応。詳細は [`predicted_heap_entry_bytes`]・
-/// [`compare_candidate_ref_to_entry`] 参照）。
+/// TEXT キーの複製（`Vec<u8>` への所有化）・その際の予算照合はここでは行わない。呼び出し元が
+/// 「この候補を実際に採用する」と決めた後にのみ [`scalar_key_ref_to_owned`] を呼ぶ（上位候補にならない
+/// 大きな TEXT キーの行まで複製前に拒否せず、複数 TEXT キーは合計長で予算照合するため。詳細は
+/// [`predicted_heap_entry_bytes`]・[`compare_candidate_ref_to_entry`]）。
 pub(crate) fn extract_order_value_ref<'a>(
     schema: &TableSchema,
     key: &BoundOrderKey,
@@ -741,8 +736,8 @@ mod tests {
         }
     }
 
-    /// 既定値（`pg_default`）を渡した場合の結果が旧実装（降順フラグのみで決める分岐）の
-    /// 期待値と一致する回帰（リテラルで固定）。
+    /// 既定値（`pg_default`）を渡した場合の結果が、降順フラグのみで決める分岐の期待値と一致する
+    /// （リテラルで固定）。
     #[test]
     fn compare_order_key_with_default_placement_keeps_legacy_results() {
         let v = OrderValue::SignedInt(1);
