@@ -1,52 +1,23 @@
-//! SQL 表層 C1（純粋 Top-k）の p95 再測定ベンチ（TASK-83。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-83・Conditional Go 条件7）。
+//! SQL 表層 C1（純粋 Top-k）の p95 再測定ベンチ（TASK-83・Conditional Go 条件7。
+//! `docs/spec/05-tasks.md` 参照）。
 //!
-//! `simd_bench.rs`（TASK-127）は `SearchProvider` を直接叩く provider 単体の
-//! p95 であり、`EngineCore::execute_sql`（`sql::exec::execute_statement`。SQL-1〜4、
-//! TASK-75）経由の C1 p95 は本ベンチが初めて計測する。SQL 表層は毎クエリ
-//! `VectorArena::build_filtered_with_rows_in_txn` で候補行を redb から再デコードし
-//! （`core::EngineCore::search` が使う `PrefilterCache`〔TASK-169〕は SQL 経路では
-//! 使われない）、この再デコードが p95 の支配項になりうる。本ベンチは実測に加えて
-//! SQL 表層 vs `EngineCore::search`（`VectorCore` trait 経由）の interleaved A/B
-//! （[`harness::ab::run_ab`]）を診断情報として同時に取り、切り分け材料とする
-//! （A/B の結果は合否には含めない）。**注意**: `EngineCore::search` 側は
-//! `PrefilterCache`〔TASK-169〕を経由するため、テーブル内容が変化しない本ベンチの
-//! 反復では初回呼び出し以降キャッシュがウォームな状態で計測される。したがって
-//! `median_ratio` は「SQL 表層のパース・束縛コスト」と「キャッシュヒット時の
-//! `EngineCore::search`」の比であり、両経路の候補デコード実装そのものを対称条件で
-//! 比較した値ではない（SQL 表層は毎回コールドな arena 再構築を伴う）。切り分けの
-//! 参考値として扱い、厳密な対称比較としては解釈しない。
+//! `simd_bench.rs` は `SearchProvider` 単体の p95。`EngineCore::execute_sql` 経由の
+//! C1 p95 は本ベンチが計測する（毎クエリ候補行を redb から再デコードするのが支配項）。
 //!
-//! # 専有環境の宣言（Conditional Go 条件7）
+//! - 診断 A/B: SQL 表層 vs `EngineCore::search` の interleaved A/B（[`harness::ab::run_ab`]）。
+//!   合否に含めない。後者は `PrefilterCache` がウォームなので `median_ratio` は参考値。
+//! - 専有環境: 自動判定できないため `BENCH_DEDICATED_ENV=1` の run でのみ宣言を記録する
+//!   （[`dedicated_env_attested_from_env`]）。未設定の run は条件7 の判定対象から明示的に
+//!   除外する（silent skip にしない）。
+//! - 基準: `BENCH_SQL_C1_MAX_P95_MS`・`BENCH_SQL_C1_MIN_RECALL` から注入する。出所が
+//!   異なるため `simd_bench.rs` の基準は流用せず、ハードコードもしない
+//!   （`.claude/rules/spec-confidentiality.md`）。
+//! - 出力: 既定は公開済み定数と pass/fail・非数値状態のみ。閾値・実測数値は
+//!   `BENCH_SQL_C1_VERBOSE=1`（[`harness::sql_c1::resolve_verbose`]）の opt-in に限り、
+//!   `GITHUB_ACTIONS` 下ではデータ投入前に fail-closed で拒否する（閾値の逆算・流出防止）。
 //!
-//! spec の計測環境前提（専有環境）を本ベンチは自動判定できないため、
-//! `BENCH_DEDICATED_ENV=1` を明示的に設定した run でのみ「専有環境として宣言された」
-//! ことを記録する（[`dedicated_env_attested_from_env`]）。未設定（既定）の run では
-//! p95・Recall の pass/fail 自体は常に出力しつつ、条件7 の判定対象からは明示的に
-//! 除外する（silent skip にしない。`simd_bench.rs` の CORE-5 opt-in と同一方針）。
-//!
-//! 数値基準（p95 上限・Recall 下限）は SQL-1 専用の環境変数
-//! （`BENCH_SQL_C1_MAX_P95_MS`・`BENCH_SQL_C1_MIN_RECALL`）から注入する。
-//! `simd_bench.rs` の `BENCH_MAX_P95_MS`・`BENCH_MIN_RECALL` は CORE-3・SEARCH-4・
-//! CORE-4（`SearchProvider` 単体）の基準であり、SQL 表層全体を対象とする SQL-1 の
-//! 基準とは spec 上の出所が異なるため、流用せず別 variable として分離する
-//! （流用すると緩い側で false green・厳しい側で false red になる）。spec が SSOT の
-//! ため本ファイルにはハードコードしない（`.claude/rules/spec-confidentiality.md`）。
-//! 標準出力には既定では公開済み定数（rows/dim/k/queries）と各判定の pass/fail・
-//! 非数値状態（A/B 診断の可否・条件7 の評価有無）のみを記録し、注入された閾値・
-//! p95/中央値/Recall/A-B 比率の実測数値は出力しない（`contrast_bench.rs`・
-//! PR #224・CORE-5 対応と同一方針。pass/fail と実測値を並べて公開すると spec 由来
-//! 閾値が逆算されうるため。AGENTS.md「private spec 内容の漏えい（P0）」）。実測数値は
-//! `BENCH_SQL_C1_VERBOSE=1`（[`harness::sql_c1::resolve_verbose`]）の opt-in に限り
-//! 出力する。GitHub Actions 下（`GITHUB_ACTIONS` 環境変数設定時）では repo variable
-//! 誤設定による public ログ流出を防ぐため、verbose 要求をデータ投入前に fail-closed
-//! で拒否する（Issue #278）。
-//!
-//! `make bench-c1`（Makefile）・`.github/workflows/bench.yml`
-//! （`workflow_dispatch` 限定。GitHub ホステッド runner は共有 2 vCPU のため恒常的な
-//! schedule 実行には向かない）から実行する想定。判定ロジック自体
-//! （時間非依存）は `harness::accept` にあり `tests/c1_bench_accept.rs` で
-//! `make ci` 側から回帰検証する。
+//! `make bench-c1`・`bench.yml`（`workflow_dispatch` 限定）から実行する。判定ロジックは
+//! `harness::accept`（`tests/c1_bench_accept.rs` で回帰検証）。
 
 // `harness` は独立したコンパイル単位（cargo bench バイナリ）から取り込まれる共有
 // ソース。本ファイルが実際に使う項目のみで、未到達の `pub` 項目は `dead_code`

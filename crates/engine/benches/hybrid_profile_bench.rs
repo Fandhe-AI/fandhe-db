@@ -1,77 +1,23 @@
-//! hybrid_rrf クエリの段別内訳プロファイルベンチ（Issue #356。親 Issue #355・
-//! ポインタ: `docs/spec/04-behavior/search.md` SEARCH-1, SEARCH-3）。
+//! hybrid_rrf クエリの段別内訳プロファイルベンチ（Issue #356。親 #355・`docs/spec/04-behavior/search.md`
+//! SEARCH-1, SEARCH-3）。どの段をキャッシュ対象にすべきかを判断できる分解能を提供する。コーパスは新規に
+//! 組み立てたもので、実測 ms は Issue #355 の 288ms と直接比較できない（`harness::hybrid_profile` 参照）。
 //!
-//! Issue #355 は「疎索引（`SparseIndex`）がクエリ毎に再構築され、これが
-//! `hybrid_rrf` の主要コストと推定される」という調査結果を記録しているが、
-//! 定量的な内訳切り分けは未実施だった。本ベンチは以下の段を実測し、後続の
-//! Issue #357（`SparseIndex` のテーブル世代整合キャッシュ設計）が「どの段を
-//! キャッシュ対象にすべきか」を判断できる分解能を提供する:
+//! 1. `sql_hybrid` / `sql_dense_knn`: `EngineCore::execute_sql` 経由の hybrid_rrf と密 KNN のみの対照。
+//! 2. `collect_body_strings`（本文 String 収集の近似下限）・`sparse_build_total`（`SparseIndex::build` 単体）・
+//!    `tokenize_only` / `tokenize_term_freq` / `tokenize_term_doc_freq`（build 内部の累積 3 段。複製実装）。
+//! 3. `hybrid_search_cached_index`: 事前構築済み `SparseIndex` での `hybrid::hybrid_search` 直接呼び出し。
+//!    密・疎の再取得発火回数（`sparse_refetch`／`provider_calls_max`）を併記する。
+//! 4. `search_within_fetch_k=<k>`（疎側再取得スケジュール上の `fetch_k` ごと）と `search_within_subset_only` /
+//!    `_subset_df` / `_replica_full`（可視 subset 構築／df 再計算／スコアリングの累積 3 区間。複製実装で、
+//!    起動時に実 API の出力と数値一致するかを fail-closed 検証してから使う）。
+//! 5. `memory stage=sparse_index_resident`: `SparseIndex` 保持時の VmRSS 増分（読めない環境では
+//!    `unavailable`）と `approx_heap_bytes()`。
+//! 6. `score_within_once`（Top-k 選出を含まない）と `sparse_refetch_loop`（production と共有する
+//!    `engine::hybrid::sparse_refetch_observed`。疎側再取得ループ本体の実測累積コスト）。
 //!
-//! 1. `sql_hybrid` / `sql_dense_knn`: `EngineCore::execute_sql` 経由の hybrid_rrf
-//!    クエリと密 KNN のみのクエリの対照（SQL パース・束縛・テーブル走査を含む
-//!    エンドツーエンドの差分の上限）
-//! 2. `collect_body_strings`: 本文 String 収集（`sql/exec.rs:370-509` の
-//!    `sparse_docs: Vec<(u64, String)>` 蓄積）の近似下限
-//! 3. `sparse_build_total`: `SparseIndex::build` 単体
-//! 4. `tokenize_only` / `tokenize_term_freq` / `tokenize_term_doc_freq`: build 内部の
-//!    tokenize / term_freq 構築 / doc_freq マージの累積 3 段（複製実装。
-//!    `harness::hybrid_profile` モジュールドキュメント「複製近似の限界」参照）
-//!
-//! Issue #387 は、キャッシュヒット後（Issue #357）になお残る `search_within`
-//! 単体コストと疎側再取得ループの寄与を切り分けるため、以下を追加する:
-//!
-//! 5. `hybrid_search_cached_index`: 事前構築済み `SparseIndex`（キャッシュヒット
-//!    相当）を使った `hybrid::hybrid_search` の直接呼び出し。密・疎双方の再取得
-//!    発火回数（`sparse_refetch`／`provider_calls_max`）を併記する
-//! 6. `search_within_fetch_k=<k>`: `SparseIndex::search_within` 単体を、疎側再取得
-//!    スケジュール上で実際に呼ばれる `fetch_k` ごとに実測する
-//! 7. `search_within_subset_only` / `search_within_subset_df` /
-//!    `search_within_replica_full`: `search_within` 内部の可視 subset 構築／df 再
-//!    計算パス／スコアリングパスの累積 3 区間（複製実装。起動時に実 API の出力と
-//!    数値一致するかを fail-closed 検証してから使う）
-//!
-//! Issue #389（転置索引・doc_len／doc_ids 配列の追加）は受け入れ条件として
-//! メモリ増分の実測・記録を求めるため、以下を追加する:
-//!
-//! 8. `memory stage=sparse_index_resident`: `SparseIndex` を保持したままの
-//!    VmRSS 増分（`/proc/self/status`。読めない環境では `unavailable`）と
-//!    `approx_heap_bytes()` の実測値
-//!
-//! Issue #392 は疎側再取得ループの再スコアリング回避（`SparseIndex::
-//! score_within`／`SparseScored::top`）の効果を実測するため、以下を追加する:
-//!
-//! 9. `score_within_once`: `SparseIndex::score_within` 単体（クエリ 1 回分の
-//!    スコア計算のみ。Top-k 選出を含まない）
-//! 10. `sparse_refetch_loop`: `engine::hybrid::sparse_refetch_observed`
-//!     （`hybrid_search_boosted` の疎側再取得ループ本体そのもの。Issue #387
-//!     PR #416 で production 経路と共有化済み）を round-robin クエリで
-//!     直接計測した、疎側再取得ループの実測累積コスト。既存の `search_within_
-//!     fetch_k=<k>`＋`sparse_refetch_summary`（複数ラウンドの medianを合算
-//!     した推定値）を実測で補完する
-//!
-//! # 実測値の比較可能性についての重要な注意
-//!
-//! `harness::hybrid_profile` モジュールドキュメント参照: Issue #355 が言及する
-//! `feature_bench.rs` はこのリポジトリの履歴に存在しない。本ベンチのコーパスは
-//! 新規に組み立てたものであり、**実測 ms は Issue #355 の 288ms と直接比較可能
-//! ではない**。本ベンチが答える問いは「どの段が支配的か」という相対的な内訳の
-//! 分解能であり、絶対値の再現ではない。
-//!
-//! # 出力規約
-//!
-//! spec 由来の pass/fail 閾値を持たない情報提供専用ベンチ（`hybrid_latency_bench.rs`
-//! と同方針）。実測値は常に標準出力する（実測値の公開はオーナー判断 2026-08-29 で
-//! 許可済み。spec 閾値の注入・表示は行わないため逆算リスクなし）。
-//!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
-//!
-//! `.github/workflows/*` には本ベンチの実行経路を置かない（`make
-//! bench-hybrid-profile` からの手動実行専用）。`GITHUB_ACTIONS` 環境変数が
-//! 設定されていれば起動直後に fail-closed で拒否する
-//! （`harness::hybrid_profile::refuse_under_github_actions`）。
-//!
-//! 判定ロジック自体（時間非依存）は `harness::hybrid_profile` にあり
-//! `tests/hybrid_profile_accept.rs` で `make ci` 側から回帰検証する。
+//! 出力: spec 由来の閾値を持たない情報提供専用（`hybrid_latency_bench.rs` と同方針）で、実測値は常に出力する。
+//! `make bench-hybrid-profile` の手動専用で、`GITHUB_ACTIONS` 下は fail-closed で拒否する
+//! （`harness::hybrid_profile::refuse_under_github_actions`）。判定ロジックは `harness::hybrid_profile`。
 
 #[allow(dead_code)]
 mod harness;
@@ -158,9 +104,8 @@ fn main() {
          pass/fail gate."
     );
 
-    // --- 行数・可視率の opt-in（Issue #547。#546〔PR #565〕のスコアアキュムレータ
-    // 再利用が「索引 N ≫ 可視集合」条件で効くかを検証するための注入点。
-    // `harness::hybrid_profile` モジュールドキュメント「可視率の意味」参照） ---
+    // --- 行数・可視率の opt-in（Issue #547。スコアアキュムレータ再利用が「索引 N ≫ 可視集合」条件で
+    // 効くかを検証するための注入点。`harness::hybrid_profile` モジュールドキュメント「可視率の意味」参照） ---
     let num_docs = resolve_rows_from_env().unwrap_or_else(|e| fail_closed(e.to_string()));
     let visible_ratio_denominator =
         resolve_visible_ratio_denominator_from_env().unwrap_or_else(|e| fail_closed(e.to_string()));
@@ -210,25 +155,17 @@ fn main() {
         ));
     }
 
-    // --- Issue #389: SparseIndex 常駐時の常駐メモリ（RSS）増分 -----------------
-    // プロセス内でこれが最初かつ唯一の `SparseIndex::build` 呼び出しになるよう、
-    // 複製実装（tokenize/term_freq/doc_freq の累積 3 段）の構造的整合性チェック
-    // （`harness::hybrid_profile::build_actually_succeeds` ドキュメント参照）を
-    // この 1 回の構築で兼務させる（codex-review 指摘・Cursor Bugbot 指摘・PR #424:
-    // 整合性チェック用に別途 `SparseIndex::build` を呼んで破棄すると、その確保・
-    // 解放でアロケータ／ページがウォームになり、続く RSS 計測が「未ウォーム状態
-    // からの増分」にならず過小評価しうる。整合性チェックの目的〔複製実装の転記
-    // ミス検出〕は「同一入力で `SparseIndex::build` 自体が成功するか」の確認に
-    // 尽きるため、ここで構築したインデックスの `is_ok()` をそのままその判定に
-    // 使い、計測対象としても保持し続ければ二重構築を避けられる）。また
-    // `core.execute_sql` も未呼び出し、つまり `sql/sparse_cache.rs::
-    // SparseIndexCache`（Issue #357）経由の構築機会もまだ無い時点で計測する
-    // （そのため本計測は SQL 実行（テーブル作成・投入・COUNT(*)・hybrid/dense
-    // いずれのクエリも含む）より前、コーパス生成直後に置く）。
-    // `SparseIndex` を保持したまま前後の VmRSS を比較する（保持しなければ
-    // drop されて増分を観測できない）。`approx_heap_bytes()` はテスト・
-    // ベンチ以外の一般利用側（`sql/sparse_cache.rs`）が実際に参照する
-    // 概算値であり、RSS 実測と並記することで概算の妥当性を突き合わせられる。
+    // --- SparseIndex 常駐時の常駐メモリ（RSS）増分（Issue #389） -----------------
+    // プロセス内でこれが最初かつ唯一の `SparseIndex::build` 呼び出しになるよう、複製実装
+    // （tokenize/term_freq/doc_freq の累積 3 段）の構造的整合性チェック
+    // （`harness::hybrid_profile::build_actually_succeeds` 参照）をこの 1 回の構築で兼務させる。
+    // 別途 `SparseIndex::build` を呼んで破棄すると、その確保・解放でアロケータがウォームになり
+    // 続く RSS 計測が過小評価になりうるため。チェックの目的は「同一入力で `SparseIndex::build` 自体が
+    // 成功するか」の確認に尽きるので、ここで構築したインデックスの `is_ok()` をその判定に使い、
+    // 計測対象としても保持し続けて二重構築を避ける。また `core.execute_sql` も未呼び出し
+    // （`SparseIndexCache` 経由の構築機会がまだ無い）の時点、つまり SQL 実行より前のコーパス生成直後に計測する。
+    // `SparseIndex` を保持したまま前後の VmRSS を比較する（保持しなければ drop されて増分を観測できない）。
+    // `approx_heap_bytes()` は `sql/sparse_cache.rs` が実際に参照する概算値で、RSS 実測と並記して妥当性を突き合わせる。
     let vm_rss_kb_before = harness::proc_stats::read_vm_rss_kb();
     let resident_index = SparseIndex::build(&doc_refs).unwrap_or_else(|e| {
         fail_closed(format!(
@@ -291,11 +228,10 @@ fn main() {
                 let global = next_id + i;
                 let start = global * DIM;
                 let id = corpus.ids[global];
-                // 可視率 100%（既定・`visible_ratio_denominator == 1`）では従来
-                // どおり全行 Public。< 100% の条件は、RLS の正規経路（テナント内
-                // `Visibility::Private` 行は `PolicyContext::new` の Public-only
-                // ctx から不可視）で可視率を実現する（別テナント方式より
-                // 「可視率」の意味に忠実。Issue #547 計画参照）。
+                // 可視率 100%（既定・`visible_ratio_denominator == 1`）では全行 Public。
+                // < 100% の条件は、RLS の正規経路（テナント内 `Visibility::Private` 行は
+                // `PolicyContext::new` の Public-only ctx から不可視）で可視率を実現する
+                // （別テナント方式より「可視率」の意味に忠実）。
                 let visibility = if visible_row_ids.contains(&id) {
                     Visibility::Public
                 } else {
@@ -321,12 +257,9 @@ fn main() {
         next_id += batch_len;
     }
 
-    // Issue #660 レビュー指摘（PR #668 codex-review P2）対応: S8 に id 投影相当の
-    // 処理を含めるため、`storage`（この直後 `EngineCore::from_storage` へ move
-    // する）から一度だけ実 `VectorArena` を構築して退避する。production の
-    // `VectorArena::build`（TABLE-8）と同一の構築経路であり、以降 S8 計測の
-    // `engine::sql::exec::project_id_only_rows`（`bench-internals` feature 限定）
-    // へ渡す。
+    // S8 に id 投影相当の処理を含めるため、`storage`（直後に `EngineCore::from_storage` へ move する）から
+    // 一度だけ実 `VectorArena` を構築して退避する。production の `VectorArena::build`（TABLE-8）と同一の
+    // 構築経路で、以降 S8 計測の `engine::sql::exec::project_id_only_rows`（`bench-internals` feature 限定）へ渡す。
     let issue660_s8_arena = VectorArena::build(&storage, TABLE)
         .unwrap_or_else(|e| fail_closed(format!("Issue #660 S8 arena build failed: {e}")));
 
@@ -570,24 +503,16 @@ fn main() {
     let cfg = RrfConfig::new(60.0, 1.0, 1.0, pool_depth)
         .unwrap_or_else(|e| fail_closed(format!("RrfConfig::new failed: {e:?}")));
 
-    // 疎側再取得スケジュールの収集（Issue #387 PR #416 codex-review P1 指摘
-    // 対応）: `sparse_refetch_schedule` は production の疎側再取得ループ実装
-    // （`hybrid.rs::sparse_refetch_loop`）をテスト・ベンチ向け公開フック
-    // `engine::hybrid::sparse_refetch_observed` 経由でそのまま呼び出すため、
-    // `schedule.fetch_ks` は予測・複製ではなく実際に発火した `fetch_k` の列
-    // そのものである（`hybrid_search_boosted` が内部で呼ぶのと同一の
-    // `sparse_index`・`query_text`・`visible_ids`・`cfg.pool_depth()` を渡して
-    // 同じ決定的コードパスを実行するため、別途の呼び出し回数突き合わせ・終端
-    // 安定性検証は不要。以前はここで境界同点判定〔`boundary_tie_decision`〕を
-    // ベンチ側で複製・予測しており、複製の追随漏れリスクを終端固定点検証で
-    // 間接的に補っていたが、実観測へ切り替えたことでその補償自体が不要になった）。
+    // 疎側再取得スケジュールの収集: `sparse_refetch_schedule` は production の疎側再取得ループ
+    // （`hybrid.rs::sparse_refetch_loop`）を公開フック `engine::hybrid::sparse_refetch_observed` 経由で
+    // そのまま呼ぶため、`schedule.fetch_ks` は予測・複製ではなく実際に発火した `fetch_k` の列である
+    // （`hybrid_search_boosted` と同一の `sparse_index`・`query_text`・`visible_ids`・`cfg.pool_depth()` で
+    // 同じ決定的コードパスを実行するので、呼び出し回数の突き合わせや終端安定性検証は不要）。
     //
-    // 忠実性検証（fail-closed）: `search_within` 内部の subset/df/score 3 区間
-    // 分解（後段の `search_within_subset_only`/`_subset_df`/`_replica_full`）に
-    // 使う複製 `ProfileSparseIndex` の出力が、上記スケジュール上で実際に呼ばれる
-    // 各 `fetch_k` について実 `SparseIndex::search_within` の出力と数値一致する
-    // ことを起動時に確認する（`harness::hybrid_profile` モジュールドキュメント
-    // 「複製固有の限界」参照）。
+    // 忠実性検証（fail-closed）: `search_within` 内部の subset/df/score 3 区間分解（後段の
+    // `search_within_subset_only`/`_subset_df`/`_replica_full`）に使う複製 `ProfileSparseIndex` の出力が、
+    // 上記スケジュール上で実際に呼ばれる各 `fetch_k` について実 `SparseIndex::search_within` の出力と
+    // 数値一致することを起動時に確認する（`harness::hybrid_profile` モジュールドキュメント「複製固有の限界」参照）。
     let mut sparse_schedules = Vec::with_capacity(queries.len());
     for q in &queries {
         let schedule = sparse_refetch_schedule(&sparse_index, &q.text, &visible, pool_depth)
@@ -636,13 +561,10 @@ fn main() {
          observed hybrid_search calls via RefetchTrackingProvider)"
     );
 
-    // --- hybrid_search_cached_index: 事前構築済み SparseIndex（キャッシュヒット
-    // 相当）を使った直接 API 呼び出し。計測区間（timed pass）は素の
-    // `ParallelSearchProvider` を使う（`RefetchTrackingProvider` は呼び出しの
-    // たびに atomic な呼び出し回数・最大 k 更新を行うため、計測区間へ混ぜると
-    // p95/median にその分のオーバーヘッドが混入する。codex-review 指摘・
-    // Issue #387 PR #416）。呼び出し回数・最大 k の統計は別パス（stats pass。
-    // `hybrid_latency_bench.rs::measure_stage` と同じ「計測区間内では統計蓄積を
+    // --- hybrid_search_cached_index: 事前構築済み SparseIndex（キャッシュヒット相当）を使った直接 API 呼び出し。
+    // 計測区間（timed pass）は素の `ParallelSearchProvider` を使う（`RefetchTrackingProvider` は呼び出しのたびに
+    // atomic な呼び出し回数・最大 k 更新を行い、計測区間へ混ぜると p95/median へオーバーヘッドが混入する）。
+    // 統計は別パス（stats pass。`hybrid_latency_bench.rs::measure_stage` と同じ「計測区間内では統計蓄積を
     // 行わない」方針）で `RefetchTrackingProvider` を使って集計する。
     let timed_provider = ParallelSearchProvider;
     let mut query_idx = 0usize;
@@ -724,12 +646,10 @@ fn main() {
         )
     );
 
-    // --- sparse_refetch_loop: 疎側再取得ループ本体（`hybrid_search_boosted` が
-    // 実際に呼ぶコードパスそのもの。Issue #392）の実測累積コスト。Issue #387
-    // PR #416 で production 経路とテスト・ベンチ向け公開フック
-    // `sparse_refetch_observed` が同一実装を共有する構成になったため、下記の
-    // `search_within_fetch_k=<k>`＋`sparse_refetch_summary`（複数ラウンドの
-    // median 合算による推定値）とは異なり本区間は実測値そのものである。
+    // --- sparse_refetch_loop: 疎側再取得ループ本体（`hybrid_search_boosted` が実際に呼ぶコードパスそのもの。
+    // Issue #392）の実測累積コスト。production 経路とテスト・ベンチ向け公開フック `sparse_refetch_observed` は
+    // 同一実装を共有するため、下記の `search_within_fetch_k=<k>`＋`sparse_refetch_summary`
+    // （複数ラウンドの median 合算による推定値）とは異なり、本区間は実測値そのものである。
     let mut query_idx = 0usize;
     let sparse_refetch_loop_measurement = run(&config, || {
         let q = &queries[query_idx % queries.len()];
@@ -804,14 +724,10 @@ fn main() {
         );
     }
 
-    // 推定累積時間（codex-review P1 指摘対応。PR #416）: `median_by_fetch_k[k]`
-    // は各 fetch_k を全クエリで round-robin 測定した**全クエリ混合集団**の実測
-    // 中央値であり、特定クエリの実測値ではない。以下はその混合集団中央値を、
-    // 最も再取得回数が多いクエリの実スケジュールに沿って合算した**推定値**
-    // （クエリ別の真の累積コストの実測ではない。以前は「最悪ケース」＝
-    // クエリ別実測であるかのように扱っていたが、実体は全クエリ混合中央値に
-    // よる推定である。詳細は `render_sparse_refetch_summary_line` ドキュメント
-    // 参照）。
+    // 推定累積時間: `median_by_fetch_k[k]` は各 fetch_k を全クエリで round-robin 測定した**全クエリ混合集団**の
+    // 実測中央値で、特定クエリの実測値ではない。以下はその混合集団中央値を、最も再取得回数が多いクエリの
+    // 実スケジュールに沿って合算した**推定値**（クエリ別の真の累積コストの実測ではない。
+    // 詳細は `render_sparse_refetch_summary_line` ドキュメント参照）。
     let estimated_worst_cumulative_mixed_median_us: u128 = sparse_schedules
         .iter()
         .map(|s| {
@@ -831,14 +747,10 @@ fn main() {
     );
 
     // --- search_within 内部 3 区間（複製実装）---
-    // codex-review P2 指摘対応（PR #416）: `subset_only`／`subset_df` は
-    // `fetch_k` を受け取らず、可視集合サイズのみに依存するため k に対して
-    // 不変である。以前は initial_k/final_k の k ループ内で再測定しラベルに
-    // `k=<k>` を付けていたため、反復測定の揺らぎを fetch_k による差である
-    // かのように誤読させていた。ここでは k ループの外で 1 回だけ測定し、
-    // ラベルからも `k=` を外して k 非依存であることを明示する。k が実際に
-    // 効く `search_within_replica_full` のみ initial_k/final_k の 2 点で
-    // 計測するループに残す。
+    // `subset_only`／`subset_df` は `fetch_k` を受け取らず可視集合サイズのみに依存するため k に対して不変で、
+    // k ループの外で 1 回だけ測定しラベルからも `k=` を外す（k ごとに再測定すると反復測定の揺らぎを
+    // fetch_k による差と誤読させる）。k が実際に効く `search_within_replica_full` のみ
+    // initial_k/final_k の 2 点で計測するループに残す。
     let mut query_idx = 0usize;
     let subset_only_measurement = run(&config, || {
         let q = &queries[query_idx % queries.len()];
@@ -909,20 +821,16 @@ fn main() {
     }
 
     // =========================================================================
-    // Issue #465: hybrid_rrf 最新基線のラウンド計測（Issue #392 適用後）
+    // hybrid_rrf 最新基線のラウンド計測（Issue #465）
     // =========================================================================
+    // 上記の単一パス段はいずれも 1 回分の warmup+計測のみで、共有計測環境のノイズを考慮した交互複数
+    // ラウンド計測になっていない。本節は `docs/design/benchmark-judgement-policy.md` の計測規約（交互 N≥5・
+    // min-of-R と median-of-R の併記・参照区間帯併記）に沿って B0s〜B8 の段を `BENCH_HYBRID_PROFILE_ROUNDS`
+    // ラウンド交互計測し、帰属表（SQL 表層・投影・密・疎・残差の内訳）を出力する。単一パス段は
+    // 比較可能性のため無変更で残す。
     //
-    // 上記の単一パス段（Issue #356〜#392）はいずれも 1 回分の warmup+計測のみで
-    // あり、共有計測環境のノイズを考慮した交互複数ラウンド計測になっていない。
-    // 本節は `docs/design/benchmark-judgement-policy.md` の計測規約（交互
-    // N≥5・min-of-R と median-of-R の併記・参照区間帯併記）に沿って B0s〜B8 の
-    // 段を `BENCH_HYBRID_PROFILE_ROUNDS` ラウンド交互計測し、帰属表（SQL 表層・
-    // 投影・密・疎・残差の内訳）を出力する。既存の単一パス段は無変更のまま
-    // 残す（Issue #356〜#392 節との比較可能性維持）。
-    //
-    // 参照区間には `CpuScalarProvider::search`（単線・決定的）を使う。
-    // `ParallelSearchProvider`（B0）はスレッドスケジューリングに依存し
-    // ラウンド間で振れやすいため参照区間には使わない
+    // 参照区間には `CpuScalarProvider::search`（単線・決定的）を使う。`ParallelSearchProvider`（B0）は
+    // スレッドスケジューリングに依存してラウンド間で振れやすいため使わない
     // （`docs/design/knn-wire-stage-profile.md` T1′ と同じ理由）。
     let rounds_env = std::env::var("BENCH_HYBRID_PROFILE_ROUNDS").ok();
     let rounds = match parse_rounds(rounds_env.as_deref()) {
@@ -939,9 +847,8 @@ fn main() {
          (set BENCH_HYBRID_PROFILE_ROUNDS=5..50 to override; set BENCH_DEDICATED_ENV=1 to \
          self-report a dedicated measurement environment)"
     );
-    // 値の中身を確認せず存在のみで判定すると "0" や空文字でも専有環境扱いになる
-    // ため、他ベンチ（sql_c1_bench.rs・*_wire_profile_bench.rs）と同じ厳密一致
-    // 契約（trim 後 "1" のときのみ true）に揃える（codex-review P2 指摘・PR #556）。
+    // 値の中身を確認せず存在のみで判定すると "0" や空文字でも専有環境扱いになるため、他ベンチ
+    // （sql_c1_bench.rs・*_wire_profile_bench.rs）と同じ厳密一致契約（trim 後 "1" のときのみ true）に揃える。
     let dedicated_env = std::env::var("BENCH_DEDICATED_ENV")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
@@ -964,19 +871,16 @@ fn main() {
     let mut b7_round_medians = Vec::with_capacity(rounds as usize);
     let mut b8_round_medians = Vec::with_capacity(rounds as usize);
 
-    // Issue #549 参考値: B7_fuse_lower_bound（`rrf_fuse` 単体の下限近似）。密・疎
-    // それぞれの Top-`pool_depth` 候補を計測外（ラウンドループの前）で事前に捕捉し、
-    // 計測区間には `hybrid::rrf_fuse` の呼び出しのみを含める。境界同点グループ完全化
-    // （Issue #310・#320）の再取得コストは含まない「融合コアだけの処理時間」の
-    // 下限近似であり、B4（`hybrid_search`。再取得込みの実効値）と対にして参照する
-    // （申し送り: 前後比較・採否は #550／#547 の担当。本ベンチは参考値の記録のみ）。
+    // 参考値: B7_fuse_lower_bound（`rrf_fuse` 単体の下限近似）。密・疎それぞれの Top-`pool_depth` 候補を
+    // 計測外（ラウンドループの前）で事前に捕捉し、計測区間には `hybrid::rrf_fuse` の呼び出しのみを含める。
+    // 境界同点グループ完全化（Issue #310・#320）の再取得コストは含まない「融合コアだけの処理時間」の
+    // 下限近似で、B4（`hybrid_search`。再取得込みの実効値）と対にして参照する。
     let b7_precomputed: Vec<(Vec<CandidateHit>, Vec<ScoredDoc>)> = queries
         .iter()
         .map(|q| {
-            // 可視部分集合（`visible_ids`/`visible_vectors`）を使う。B4
-            // （`hybrid_search_cached_index`）と同じ候補集合を密側へ渡さないと、
-            // B7 が可視率縮小時に B4 より広い母集団から Top-`pool_depth` を
-            // 拾ってしまい、対比対象として不整合になる（codex-review 指摘）。
+            // 可視部分集合（`visible_ids`/`visible_vectors`）を使う。B4（`hybrid_search_cached_index`）と
+            // 同じ候補集合を密側へ渡さないと、可視率縮小時に B7 が B4 より広い母集団から Top-`pool_depth` を
+            // 拾い、対比対象として不整合になる。
             let input = SearchInput {
                 ids: &visible_ids,
                 vectors: &visible_vectors,
@@ -997,10 +901,8 @@ fn main() {
         })
         .collect();
 
-    // fail-closed 整合性検証: B1（SQL hybrid・SELECT id）が返す id 集合が
-    // B4（直接 API・hybrid_search）と一致することを、ラウンドループの前に
-    // 1 回（queries[0]）だけ確認する（計測区間には混ぜない）。SQL 表層と
-    // 直接 API 呼び出しが同じ融合結果を返すことの構造的な裏付けであり、
+    // fail-closed 整合性検証: B1（SQL hybrid・SELECT id）が返す id 集合が B4（直接 API・hybrid_search）と
+    // 一致することを、ラウンドループの前に 1 回（queries[0]）だけ確認する（計測区間には混ぜない）。
     // 不一致は投影・束縛経路の不整合を示すため fail-closed に打ち切る。
     {
         let q = &queries[0];
@@ -1043,11 +945,9 @@ fn main() {
                  sql={b1_ids:?} direct={b4_ids:?}"
             ));
         }
-        // 可視件数が TOP_K 未満の設定（`BENCH_HYBRID_PROFILE_VISIBLE_RATIO` で
-        // 小規模コーパス×高い分母を指定した場合。公開されている入力範囲内）では
-        // 返る行数が可視件数で頭打ちになるのが正当であり、常に TOP_K ちょうどを
-        // 要求すると到達可能な入力で必ず fail-closed してしまう（codex-review
-        // 指摘）。期待値は `TOP_K` と可視件数の小さい方とする。
+        // 可視件数が TOP_K 未満の設定（`BENCH_HYBRID_PROFILE_VISIBLE_RATIO` で小規模コーパス×高い分母を
+        // 指定した場合。公開された入力範囲内）では返る行数が可視件数で頭打ちになるのが正当で、常に TOP_K を
+        // 要求すると到達可能な入力で必ず fail-closed してしまう。期待値は `TOP_K` と可視件数の小さい方とする。
         let expected_hits = TOP_K.min(visible.len());
         if b1_ids.len() != expected_hits {
             fail_closed(format!(
@@ -1057,13 +957,11 @@ fn main() {
         }
     }
 
-    // Issue #660 §3.3: 各ラウンドの B1（SQL hybrid・`SparseIndexCache`／
-    // `SqlArenaCache`／`ScalarIndexCache`／`HnswIndexCache` の照会経路）計測
-    // 直前・直後でのみ各キャッシュの統計を採取し、増分を B1 の実行回数
-    // （warmup + measured。B1 は 1 回の `execute_sql` ごとに各キャッシュを
-    // 高々 1 回照会する）と突き合わせる fail-closed 判定へ供する（codex-review
-    // 指摘: B1〜B3 全体を跨ぐ前後比較では B1 単独の命中を証明できないため、
-    // 採取区間を B1 の `run(...)` 呼び出しの直前・直後のみへ縮小した）。
+    // Issue #660 §3.3: 各ラウンドの B1（SQL hybrid・`SparseIndexCache`／`SqlArenaCache`／
+    // `ScalarIndexCache`／`HnswIndexCache` の照会経路）計測の直前・直後でのみ各キャッシュの統計を採取し、
+    // 増分を B1 の実行回数（warmup + measured。B1 は 1 回の `execute_sql` ごとに各キャッシュを高々 1 回
+    // 照会する）と突き合わせる fail-closed 判定へ供する（B1〜B3 全体を跨ぐ前後比較では B1 単独の命中を
+    // 証明できないため、採取区間を B1 の `run(...)` の直前・直後のみに縮める）。
     let issue660_b1_iterations_per_round =
         u64::from(config.warmup_iterations()) + u64::from(config.measured_iterations());
     let mut issue660_sql_arena_delta_sum = 0u64;
@@ -1467,13 +1365,11 @@ fn main() {
         })
         .collect();
 
-    // S1d/S3d 用（Issue #660 レビュー指摘対応）: `common_fixed(B3-S0)` は
-    // dense SQL（B3 と同一文）の round trip から dense-topk 対照区間を引いた
-    // 値であり、そこから引く parse・bind も dense 側で揃える必要がある。
-    // 双子 DB 方式・round-robin 規則は S1/S3（hybrid）と同一で、文だけを
-    // `sql_dense_statement_with_projection`（B3 と同じ構築関数・投影）に
-    // 差し替える。S2（`get_table_schema`）は SQL 文の形状に依存しないため
-    // dense 専用の複製は行わず、hybrid 側と同一の測定値を双方で共有する。
+    // S1d/S3d 用: `common_fixed(B3-S0)` は dense SQL（B3 と同一文）の round trip から dense-topk
+    // 対照区間を引いた値で、そこから引く parse・bind も dense 側で揃える必要がある。双子 DB 方式・
+    // round-robin 規則は S1/S3（hybrid）と同一で、文だけを `sql_dense_statement_with_projection`
+    // （B3 と同じ構築関数・投影）に差し替える。S2（`get_table_schema`）は SQL 文の形状に依存しないため
+    // dense 専用の複製は行わず、双方で同一の測定値を共有する。
     let issue660_dense_sql_texts: Vec<String> = queries
         .iter()
         .map(|q| {
@@ -1511,16 +1407,13 @@ fn main() {
         })
         .collect();
 
-    // S8 用: `hybrid_search`（B4 と同一経路）の Top-`TOP_K` hits を 1 回だけ
-    // 事前計算し、`RlsSafetyNet::apply`（Top-k のみ）＋ id 投影相当の末尾処理
-    // コストを密・疎の再取得コストと混ぜずに計測する（Issue #660 レビュー
-    // 指摘・PR #668 対応）。`hybrid_search` が返す `HybridHit::id` は実際の行
-    // `id`（`SearchInput::ids` に渡した `visible_ids` 由来）だが、production の
-    // `RlsSafetyNet::apply`／`project_rows` が受け取る hits の第 1 要素は
-    // アリーナのスロット番号（`sql/exec.rs` のモジュールドキュメント参照）
-    // であり、両者は一致しない。ここで一度だけ `issue660_s8_arena` 上の
-    // id→スロット写像を作り、hits をスロット番号へ変換してから測定ラウンドへ
-    // 渡す（変換自体は計測区間の外）。
+    // S8 用: `hybrid_search`（B4 と同一経路）の Top-`TOP_K` hits を 1 回だけ事前計算し、
+    // `RlsSafetyNet::apply`（Top-k のみ）＋ id 投影相当の末尾処理コストを、密・疎の再取得コストと
+    // 混ぜずに計測する。`hybrid_search` が返す `HybridHit::id` は実際の行 `id` だが、production の
+    // `RlsSafetyNet::apply`／`project_rows` が受け取る hits の第 1 要素はアリーナのスロット番号
+    // （`sql/exec.rs` のモジュールドキュメント参照）で両者は一致しない。そこで一度だけ
+    // `issue660_s8_arena` 上の id→スロット写像を作り、hits をスロット番号へ変換してから
+    // 測定ラウンドへ渡す（変換自体は計測区間の外）。
     let issue660_id_to_slot: HashMap<u64, u32> = issue660_s8_arena
         .ids()
         .iter()
@@ -1566,9 +1459,8 @@ fn main() {
     let mut s1_round_medians = Vec::with_capacity(rounds as usize);
     let mut s2_round_medians = Vec::with_capacity(rounds as usize);
     let mut s3_round_medians = Vec::with_capacity(rounds as usize);
-    // S1d/S3d（Issue #660 レビュー指摘対応）: dense SQL（B3 と同一文）の
-    // parse・bind。`common_fixed(B3-S0)` の減算対象を hybrid ではなく dense
-    // 側の parse・bind へ揃えるために測定する。
+    // S1d/S3d: dense SQL（B3 と同一文）の parse・bind。`common_fixed(B3-S0)` の減算対象を
+    // hybrid ではなく dense 側の parse・bind へ揃えるために測定する。
     let mut s1d_round_medians = Vec::with_capacity(rounds as usize);
     let mut s3d_round_medians = Vec::with_capacity(rounds as usize);
     let mut s4_round_medians = Vec::with_capacity(rounds as usize);
@@ -1692,11 +1584,9 @@ fn main() {
             .unwrap_or_else(|e| fail_closed(format!("S7 measurement failed: {e}")));
         s7_round_medians.push(m.summary.median);
 
-        // S8_tail: `RlsSafetyNet::apply`（Top-k のみ）＋ id 投影の複製
-        // （Issue #660 レビュー指摘・PR #668 対応。production `project_rows` の
-        // `ProjectedColumn::Id` 経路と同一のスロット→行 id 解決・`ResultRow`／
-        // `Cell` 構築を `project_id_only_rows` で実施する）。`label_of` は
-        // `project_rows` 呼び出し前の `sql/exec.rs::execute_statement` と同じく
+        // S8_tail: `RlsSafetyNet::apply`（Top-k のみ）＋ id 投影の複製。production `project_rows` の
+        // `ProjectedColumn::Id` 経路と同一のスロット→行 id 解決・`ResultRow`／`Cell` 構築を
+        // `project_id_only_rows` で実施する。`label_of` は `sql/exec.rs::execute_statement` と同じく
         // `issue660_s8_arena` から `tenant_id`／`visibility` を引く。
         let m = run(&config, || {
             let hits = issue660_s8_hits.clone();
@@ -1797,11 +1687,9 @@ fn main() {
     }
 
     // --- §3.2 差分区分（min-of-R 基準。飽和差分・逆転は n/a） -------------------
-    // 指摘（Issue #660 レビュー・PRRT_kwDOUAKASM6gV23s）: `common_fixed` は
-    // B3（dense SQL）と S0（dense-topk 対照）の差であり dense 側の値である。
-    // ここから引く parse・bind は同じく dense 側（S1d+S2+S3d）で揃える必要が
-    // あり、hybrid 側（S1+S2+S3）を引くと hybrid 固有の構文・列解決コストの
-    // 分だけ `unexplained_common` に混入してしまう。
+    // `common_fixed` は B3（dense SQL）と S0（dense-topk 対照）の差で dense 側の値であるため、
+    // ここから引く parse・bind も dense 側（S1d+S2+S3d）で揃える必要がある。hybrid 側（S1+S2+S3）を
+    // 引くと hybrid 固有の構文・列解決コストの分だけ `unexplained_common` に混入する。
     let issue660_common_fixed = bucket_diff(issue660_min_s0, min_b3); // B3 - S0
     let issue660_hybrid_only =
         bucket_diff(min_b4, min_b1) // B1 - B4
