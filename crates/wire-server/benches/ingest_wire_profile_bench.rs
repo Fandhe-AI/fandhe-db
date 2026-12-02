@@ -1,17 +1,12 @@
-//! 単文 `INSERT` の wire 往復内訳を切り分ける実測入口（Issue #484。親 Issue
-//! #483。ポインタ: TASK-82・SQL-10・TASK-92/93/101・RECOVER-1/2/5/6/10・
-//! TASK-122・INDEX-4）。
+//! 単文 `INSERT` の wire 往復内訳を切り分ける実測入口。
 //!
 //! `docs/design/crossdb-bench.md` の `ingest_single_stmt`（25,000 行・dim 128・
-//! wire 経由・psycopg）が通る経路——wire 簡易クエリ → `EngineCore::
+//! wire 経由・psycopg）の経路は、wire 簡易クエリ → `EngineCore::
 //! execute_sql_in_session` → `execute_insert_sql` → `tenant::
-//! insert_typed_row_unchecked`（1 文 1 write txn）——のうち、engine 内部段は
+//! insert_typed_row_unchecked`（1 文 1 write txn）。engine 内部段は
 //! `crates/engine/benches/ingest_profile_bench.rs`（`BENCH_INGEST_PROFILE_MODE=
-//! single`）が P0/E0/S0/I1〜I8 として実測済み。本ベンチは同一プロセス内の
-//! in-process ループバックサーバーで wire 往復そのもの（S0 との差分）を
-//! 切り分ける。
-//!
-//! # 計測段（tier）
+//! single`）が実測済みのため、本ベンチは in-process ループバックサーバーで wire
+//! 往復そのもの（S0 との差分）だけを切り分ける。
 //!
 //! | tier | 内容 |
 //! | --- | --- |
@@ -21,39 +16,25 @@
 //!   （wire と同一入口。SQL 文形は W0 と同一） |
 //!
 //! 帰属: wire ＝ W0 − S0（ラウンド中央値の min-of-R どうし。`harness::
-//! knn_wire` の統計・帯判定関数を再利用する）。
+//! knn_wire` の統計・帯判定関数を再利用する）。各ラウンドは W0 → S0 の順で交互
+//! 実行し（`docs/design/benchmark-judgement-policy.md` §3）、
+//! `BENCH_INGEST_WIRE_ROWS` を `BENCH_INGEST_WIRE_ROUNDS` で均等分割した文数を
+//! 1 ラウンドとする（先頭 20 文は warmup として統計から除外しつつ投入は行う）。
+//! id・`operation_id` の名前空間は W0（`10,000,000+n`）と S0（`20,000,000+n`）で
+//! 分離し、最終行数は 2 × rows になる。
 //!
-//! 各ラウンドは W0 → S0 の順で交互実行し（`docs/design/
-//! benchmark-judgement-policy.md` §3 の交互実行方針）、`BENCH_INGEST_WIRE_ROWS`
-//! を `BENCH_INGEST_WIRE_ROUNDS` で均等分割した文数を 1 ラウンドとする
-//! （先頭 20 文を warmup として統計から除外しつつ投入自体は行う。
-//! `harness::protocol::MeasurementConfig` の下限検証を利用）。W0・S0 で id・
-//! `operation_id` の名前空間を分離し（W0: `10,000,000+n`・S0: `20,000,000+n`）、
-//! 最終行数は 2 × rows になる。
+//! fail-closed: 計測ループ内で W0 の全文が `CommandComplete("INSERT 0 1")`、S0 の
+//! 全文が `SqlOutcome::Insert(rows_affected == 1)` を返すことを都度検証し、不一致
+//! は即中止する。計測後に `EngineCore::operation_recorded` で W0・S0 双方のサンプル
+//! `operation_id` が `LedgerLookup::Recorded` であることを確認し、すべて通過する
+//! まで測定値を `println!` しない。accept 側は、同一プロセス内では書き込み可能
+//! ハンドルを二重オープンできないため、生 `redb::Database` の再オープンによる
+//! 行数照合は行わず `operation_recorded` で代替する。
 //!
-//! # fail-closed 検証
-//!
-//! 出力前に以下をすべて検証する: W0 の全文が `CommandComplete("INSERT 0 1")`
-//! を返すこと、S0 の全文が `SqlOutcome::Insert(rows_affected == 1)` を返すこと
-//! （いずれも計測ループ内で都度検証し、不一致は即座に fail-closed）、計測後に
-//! `EngineCore::operation_recorded`（pub・TASK-93）で W0・S0 双方のサンプル
-//! `operation_id` が `LedgerLookup::Recorded` であること。すべて通過するまで
-//! 測定値を一切 `println!` しない。
-//!
-//! accept 用に生 `redb::Database` の再オープンによる行数照合は行わない
-//! （accept ループスレッドが `Arc<EngineCore>` を保持し続けるため、同一プロセス
-//! 内では書き込み可能ハンドルの二重オープンができない。`operation_recorded`
-//! 経由の照合で代替する）。
-//!
-//! # CI・出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線
-//! しない。`GITHUB_ACTIONS` 環境下では起動直後に fail-closed で拒否する。
-//! `make bench-ingest-wire-profile`（Makefile）から実行する。判定ロジック自体
+//! 情報提供専用のため `.github/workflows/*` へは配線せず、`GITHUB_ACTIONS` 下では
+//! 起動直後に拒否する。`make bench-ingest-wire-profile` で実行する。判定ロジック
 //! （時間非依存）は `harness::ingest_wire` にあり、
-//! `tests/ingest_wire_profile_accept.rs` で `make ci` 側から回帰検証する。
-//! production コード（`crates/engine/src/`・`crates/wire-server/src/`）は
-//! 無変更。
+//! `tests/ingest_wire_profile_accept.rs` が `make ci` 側で回帰検証する。
 
 #[allow(dead_code)]
 mod harness;
@@ -201,22 +182,17 @@ fn main() {
     let mut w0_sample_ops: Vec<String> = Vec::new();
     let mut s0_sample_ops: Vec<String> = Vec::new();
     // ラウンド別測定値の出力行は、末尾の整合性検証（`operation_recorded`）が
-    // すべて通過するまで `println!` しない（モジュール冒頭コメント「fail-closed
-    // 検証」の契約。cursor-bot／codex-review 指摘: ループ内で即座に println! する
-    // と検証失敗〔fail_closed で process::exit〕より前に測定値が出力され得た）。
+    // すべて通過するまで `println!` しない（冒頭 doc の fail-closed 契約。ループ内で
+    // 即時出力すると検証失敗〔fail_closed で process::exit〕より前に測定値が出る）。
     let mut round_output_lines: Vec<String> = Vec::new();
 
     for round in 0..rounds {
         // --- W0: wire_roundtrip ------------------------------------------------
-        // 各ラウンド開始直前（計測区間外）で wire 接続を張り直す（codex-review
-        // 指摘 P1）。`spawn_server_with_engine` のサーバー側読み取りタイムアウトは
-        // 5 秒固定であり、直前の S0（`execute_sql_in_session` 直呼び出しで wire を
-        // 一切使わない区間）が 5 秒を超えるストレージ・設定では、単一接続を全
-        // ラウンドで使い回すとアイドルのまま S0 中にサーバー側がタイムアウトで
-        // 接続を切断し、直後の W0 が失敗する。ラウンドごとに再接続することで
-        // アイドル時間を S0 区間からゼロへ落とし、この失敗経路を構造的に排除する
-        // （再接続自体は計測区間の外・`run` 呼び出しより前で行うため W0 の
-        // 計測値には混入しない）。
+        // 各ラウンド開始直前（計測区間外）で wire 接続を張り直す。
+        // `spawn_server_with_engine` のサーバー側読み取りタイムアウトは 5 秒固定で、
+        // wire を使わない直前の S0 が 5 秒を超えると、使い回した接続がアイドルで
+        // 切断され直後の W0 が失敗する。再接続は `run` より前なので W0 の計測値に
+        // 混入しない。
         let mut wire_stream = common::authenticate_to_ready_for_query(addr, "bench", "bench");
         wire_stream
             .set_nodelay(true)
@@ -224,9 +200,9 @@ fn main() {
         let w0_round_start_n = w0_next;
         // SQL 文字列の組み立て（`make_stmt_sql`）は計測対象の wire 往復コストでは
         // ないため、計測区間の外（ラウンド開始前）で本ラウンド分すべてを事前生成
-        // しておく（codex-review 指摘。計測区間に含めると W0・S0 双方へ同じ固定費が
-        // 混入し、`step_ratio_pct`（構成比）の分母を水増しして wire 寄与
-        // 〔W0−S0〕を相対的に過小評価する）。
+        // する。計測区間に含めると W0・S0 双方へ同じ固定費が混入し、
+        // `step_ratio_pct`（構成比）の分母を水増しして wire 寄与〔W0−S0〕を
+        // 過小評価する。
         let mut w0_stmts: std::collections::VecDeque<(String, String)> = (0..per_round)
             .map(|i| {
                 make_stmt_sql(
@@ -362,7 +338,7 @@ fn main() {
         render_tier_summary_line("S0_sql_surface", s0_min_of_r, s0_median_of_r)
     );
     // `harness::knn_wire::render_reference_band_line` はラベルが
-    // "kernel_distance_only" に固定されており（Issue #463 固有の対照区分名）、
+    // "kernel_distance_only" に固定されており（knn 側固有の対照区分名）、
     // 本ベンチの対照区分（S0 `sql_surface`）とは異なるため使わず、独自に整形する。
     println!("reference_band(S0_sql_surface): {reference_band_pct:.2}%");
 

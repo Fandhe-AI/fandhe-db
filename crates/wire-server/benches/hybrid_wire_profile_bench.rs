@@ -1,62 +1,31 @@
 //! `hybrid_rrf` 6,178µs（`docs/design/crossdb-bench.md`。25,000 行・dim 128・
-//! wire 経由・psycopg・p50）の engine 内 hybrid 経路／SQL 表層／wire の内訳を
-//! 切り分ける実測入口（Issue #465。ポインタ: SEARCH-1・SEARCH-3・TASK-104・
-//! TASK-158）。`knn_wire_profile_bench.rs`（Issue #463）と同構成だが、
-//! `body` 列・`SparseIndex` を要する hybrid 固有のコーパスのため独立したベンチ
-//! として新設する（既存ベンチのコーパス〔embedding のみ〕を変更すると Issue
-//! #463 の基線比較が壊れるため）。
+//! wire 経由・psycopg・p50）の内訳を engine 内 hybrid 経路／SQL 表層／wire に
+//! 切り分ける実測入口。`knn_wire_profile_bench.rs` と同構成だが、`body` 列・
+//! `SparseIndex` を要する hybrid 固有のコーパスのため独立したベンチとする。
 //!
-//! # 計測段（tier）
-//!
-//! 単一プロセス内で、単一テナント・全行 Public のコーパス（`crates/engine/
-//! benches/hybrid_profile_bench.rs` と同じ単純化方針。RLS 境界の検証は
-//! `hybrid_cache.rs`・`plan_rls_boost.rs` 等の既存テストが別途担う）・200
-//! クエリ（ベクトル＋本文語彙由来のクエリ語）を輪番して交互計測する。
+//! 単一プロセス内で、単一テナント・全行 Public のコーパス（RLS 境界は既存テストが
+//! 担う）・200 クエリ（ベクトル＋本文語彙由来のクエリ語）を輪番して交互計測する。
 //!
 //! | 段 | 内容 | 対応する区分 |
 //! | --- | --- | --- |
 //! | T1p `hybrid_direct_cached_index` | 事前構築 `SparseIndex` を使った公開 `hybrid_search`（engine 内 hybrid 経路の実効値） | engine 内 hybrid |
-//! | T2 `sql_surface_hot` | `EngineCore::execute_sql_in_session`（wire と同じ入口。crossdb 規範形 `SELECT id … hybrid_rrf … LIMIT 10`。**ラウンドごとに新規 spawn したスレッド上で計測する**。下記「測定スレッドの揃え方」参照） | SQL 表層 |
+//! | T2 `sql_surface_hot` | `EngineCore::execute_sql_in_session`（wire と同じ入口。crossdb 規範形 `SELECT id … hybrid_rrf … LIMIT 10`。**ラウンドごとに新規 spawn したスレッド上で計測する**） | SQL 表層 |
 //! | T3 `wire_roundtrip` | in-process ループバックサーバーへの簡易クエリ 1 往復（サーバの接続スレッド上で実行） | wire e2e |
 //!
-//! 3 区分への帰属（min-of-R を用いる）: engine 内 hybrid = T1p、
-//! SQL 表層 = T2 − T1p、wire = T3 − T2。
+//! 帰属（min-of-R）: engine 内 hybrid = T1p、SQL 表層 = T2 − T1p、wire = T3 − T2。
+//! T2 を新規 spawn スレッドで測るのは、main スレッドで測ると T2 が T3 を上回る逆転が
+//! 出て `bucket(wire)` が n/a になるため（機構は未確定）。詳細は
+//! `docs/design/hybrid-rrf-latency-breakdown.md`。別プロセス・psycopg 接続との差
+//! （プロセス間・言語間オーバーヘッド）は対象外。
 //!
-//! crossdb（`scripts/crossdb_bench/self_db.py`）は別プロセスの release
-//! `wire-server` バイナリへ psycopg（Python・簡易クエリ）で接続するのに対し、
-//! 本ベンチは in-process ループバックのため、プロセス間・言語間のオーバー
-//! ヘッドは対象外（`docs/design/knn-wire-stage-profile.md` と同じ限界）。
+//! fail-closed: 出力前に、各ラウンドの全反復（warmup 含む）で T1p・T2・T3 が同一
+//! クエリに対し完全一致した Top-k id 列・行数 `TOP_K` を返すことを検証し、通過する
+//! まで測定値を `println!` しない。
 //!
-//! # 測定スレッドの揃え方（Issue #634）
-//!
-//! T2 は fixture を投入した main スレッド上ではなく、T3 のサーバ接続スレッド
-//! と同じく `std::thread::scope` でラウンドごとに新規 spawn したスレッド上で
-//! 計測する。main スレッド計測では T2 が T3 を一貫して上回る逆転が生じ
-//! `bucket(wire)` が「逆転・未確定（n/a）」になっていた（ハーネス側の計測
-//! アーティファクト）。逆転の機構は未確定（推定: fixture 投入後の main
-//! スレッド固有状態）であり、本ベンチは観測事実のみを根拠に測定スレッドを
-//! 揃える。全ラウンド共通の常駐ワーカースレッド＋チャネル方式は複雑さに
-//! 見合わないため不採用とした（T3 の接続スレッドが全ラウンドで同一という
-//! 非対称は残るが、`run` の warmup 20 反復がスレッド固有のウォーム状態を
-//! 吸収する）。詳細・再計測値は
-//! `docs/design/hybrid-rrf-latency-breakdown.md`「Issue #634 追記」節参照。
-//!
-//! # fail-closed 検証
-//!
-//! 出力前に、各ラウンドの全反復（warmup 含む）について T1p・T2・T3 が同一
-//! クエリに対し完全一致した Top-k id 列を返すこと・行数が `TOP_K` であること
-//! を検証する。すべて通過するまで測定値を一切 `println!` しない
-//! （`knn_wire_profile_bench.rs` と同一契約）。
-//!
-//! # CI・出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線
-//! しない。`GITHUB_ACTIONS` 環境下では起動直後に fail-closed で拒否する。
-//! `make bench-hybrid-wire-profile`（Makefile）から実行する。判定ロジック
-//! 自体（時間非依存）は `harness::hybrid_wire`・`harness::knn_wire` にあり、
-//! `tests/hybrid_wire_profile_accept.rs` で `make ci` 側から回帰検証する。
-//! production コード（`crates/engine/src/`・`crates/wire-server/src/`）は
-//! 無変更。
+//! 情報提供専用のため `.github/workflows/*` へは配線せず、`GITHUB_ACTIONS` 下では
+//! 起動直後に拒否する。`make bench-hybrid-wire-profile` で実行する。判定ロジック
+//! （時間非依存）は `harness::hybrid_wire`・`harness::knn_wire` にあり、
+//! `tests/hybrid_wire_profile_accept.rs` が `make ci` 側で回帰検証する。
 
 #[allow(dead_code)]
 mod harness;
@@ -320,7 +289,7 @@ fn main() {
         config.warmup_iterations() as usize + config.measured_iterations() as usize;
     // ラウンド間の環境ノイズ帯判定（T1p の中央値ばらつき）にクエリ内容差が
     // 混入しないよう、全ラウンドで同一のクエリ部分集合（先頭 iterations_per_stage 件）
-    // を測定する（codex-review P2 指摘・PR #556）。
+    // を測定する。
     let round_start: usize = 0;
 
     for round in 1..=rounds {
@@ -362,13 +331,8 @@ fn main() {
         //
         // fixture を投入した main スレッドではなく、T3 のサーバ接続スレッドと
         // 同じく `std::thread::scope` でラウンドごとに新規 spawn したスレッド
-        // 上で計測する（Issue #634）。main スレッド計測では T2 が T3 を
-        // 一貫して上回る逆転が生じ `bucket(wire)` が n/a になっていた
-        // （原因の機構は未確定〔推定: fixture 投入後の main スレッド固有状態〕
-        // であり、本ベンチは観測事実のみを根拠に測定スレッドを揃える。全
-        // ラウンド共通の常駐ワーカースレッド＋チャネル方式は複雑さに見合わ
-        // ないため不採用）。`core`（`Arc<EngineCore>`）・`ctx`・`sqls` は
-        // 借用のみで `Send + Sync`。`hot_session`・`t2_cursor`・
+        // 上で計測する（理由は冒頭 doc）。`core`（`Arc<EngineCore>`）・`ctx`・
+        // `sqls` は借用のみで `Send + Sync`。`hot_session`・`t2_cursor`・
         // `t2_ids_all` はスレッド内で生成し戻り値で持ち帰る。
         let (t2, t2_ids_all): (harness::protocol::Measurement, Vec<Vec<u64>>) =
             std::thread::scope(|scope| {
