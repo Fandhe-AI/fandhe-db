@@ -1,28 +1,20 @@
-//! ingest 経路（`crate::tenant::insert_rows` → `insert_rows_unchecked`）の段別
-//! 内訳プロファイル（Issue #396。記録先は `docs/design/ingest-stage-profile.md`）。
-//! `ingest_profile_bench.rs`（時間依存の実測入口）と `tests/ingest_profile_accept.rs`
-//! （時間非依存の回帰）の双方から `#[path]` で取り込まれる共有ソース
-//! （`harness/mod.rs` 冒頭コメント・`knn_profile.rs` と同じ取り込み方針）。
+//! ingest 経路（`crate::tenant::insert_rows` → `insert_rows_unchecked`）の段別内訳プロファイル
+//! （Issue #396。記録先は `docs/design/ingest-stage-profile.md`）。`ingest_profile_bench.rs`
+//! （時間依存の実測入口）と `tests/ingest_profile_accept.rs`（時間非依存の回帰）の双方が
+//! `#[path]` で取り込む共有ソース（`harness/mod.rs`・`knn_profile.rs` と同じ取り込み方針）。
 //!
-//! # 段の再実装（ドリフト対策）
+//! 段の再実装（ドリフト対策）: `insert_rows_unchecked`（`crates/engine/src/tenant.rs`）の内部段
+//! （`storage.rs::encode_row`・`recovery::content_hash::for_insert_batch_encoded`・
+//! `recovery::ledger::record_in_txn` の台帳エントリ符号化）はいずれも `pub(crate)` で、独立
+//! コンパイル単位のベンチからは呼べない（`docs/design/ingest-stage-profile.md`「前提調査の
+//! 要点」節）。本モジュールはこれらを `std` のみで再実装し、`tests/ingest_profile_accept.rs` が
+//! 正本（`engine::storage::Storage`・実際に書き込まれた台帳エントリ）とのバイト単位一致で
+//! ドリフトを検出する。`engine::` は参照しない。
 //!
-//! `insert_rows_unchecked`（`crates/engine/src/tenant.rs`）の内部段（`storage.rs::
-//! encode_row`・`recovery::content_hash::for_insert_batch_encoded`（Issue #397 で
-//! 事前エンコード共有化）・`recovery::ledger::record_in_txn` の台帳エントリ符号化）は
-//! いずれも `pub(crate)` で、独立コンパイル
-//! 単位であるベンチからは呼べない（`knn_profile.rs` と同じ制約。`docs/design/
-//! ingest-stage-profile.md`「前提調査の要点」節参照）。本モジュールはこれらを
-//! `std` のみで再実装し、`tests/ingest_profile_accept.rs` が正本（`engine::storage::
-//! Storage`・実際に書き込まれた台帳エントリ）とのバイト単位一致でドリフトを検出する。
-//!
-//! SHA-256 は `recovery::content_hash.rs` と同じ理由（依存追加が承認制のため
-//! 自作する。`.claude/rules/dependency-policy.md`）で本モジュール内に安全 Rust で
-//! 独立実装する。FIPS 180-4 の公開テストベクタで正当性を検証する
-//! （`tests/ingest_profile_accept.rs`）。鍵・トークン等のセキュリティ用途には
-//! 転用しない（OWASP A02。ベンチ・テストの照合目的専用）。
-//!
-//! `std` のみに依存する（`harness` の他モジュールと同じ理由。`engine::` を
-//! 参照しない）。
+//! SHA-256 は `recovery::content_hash.rs` と同じ理由（依存追加が承認制。
+//! `.claude/rules/dependency-policy.md`）で本モジュール内に安全 Rust で独立実装し、FIPS 180-4 の
+//! 公開テストベクタで検証する（`tests/ingest_profile_accept.rs`）。鍵・トークン等の
+//! セキュリティ用途には転用しない（OWASP A02。ベンチ・テストの照合目的専用）。
 
 use std::fmt;
 use std::time::Duration;
@@ -118,16 +110,12 @@ pub fn parse_bounded_env(
     Ok(value)
 }
 
-/// I6（redb insert）段の A/B 計測モード（Issue #400）。`Insert` は既存の
-/// `Table::insert`（スクラッチ → ページコピー）、`Reserve` は redb 4.2.0
-/// `Table::insert_reserve`（`&[u8]` が `MutInPlaceValue` を実装済みのため
-/// `unsafe` 不要で呼べる）で予約した `AccessGuardMutInPlace::as_mut()` へ、
-/// I5 で作成済みのエンコード結果（`row_encoded`）をそのまま
-/// `copy_from_slice` で書き込む（計測範囲の訂正・codex-review 指摘・
-/// PR #420。訂正前は [`encode_row_reimpl_into_slice`] で予約済みバッファへ
-/// 再エンコードしており、`Insert` 側と処理範囲が揃わない二重エンコードに
-/// なっていた）。両モードとも I5 のエンコード結果（`row_encoded`）を
-/// 再利用する契約は不変。
+/// I6（redb insert）段の A/B 計測モード（Issue #400）。`Insert` は既存の `Table::insert`
+/// （スクラッチ → ページコピー）、`Reserve` は redb 4.2.0 `Table::insert_reserve`
+/// （`&[u8]` が `MutInPlaceValue` を実装済みのため `unsafe` 不要）で予約した
+/// `AccessGuardMutInPlace::as_mut()` へ、I5 で作成済みのエンコード結果（`row_encoded`）を
+/// `copy_from_slice` で書き込む。再エンコードすると `Insert` 側と処理範囲が揃わないため、
+/// 両モードとも I5 のエンコード結果を再利用する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertMode {
     /// 既定。`Table::insert(key, encoded.as_slice())`。
@@ -516,15 +504,14 @@ pub enum StageId {
     Precheck,
     /// I2: `begin_write`。
     BeginWrite,
-    /// I3: content_hash（I5 のエンコード済みバイト列に対する SHA-256 再実装のみ。
-    /// Issue #397 以前は本段の内部でも全行を再度 encode していたが、production の
-    /// 事前エンコード共有化に追随してレプリカも I5 の結果を共有する形へ変更した）。
+    /// I3: content_hash（I5 のエンコード済みバイト列に対する SHA-256 再実装のみ。production の
+    /// 事前エンコード共有化に合わせ、レプリカも I5 の結果を共有する）。
     ContentHash,
     /// I4: 台帳記録（`op_ledger` get+insert・`last_op` insert）。
     Ledger,
     /// I5: encode（行ごとに 1 回のみ。I3・I6 の双方がこの結果を共有する。
-    /// `ingest_profile_bench.rs` では I2 の直後・I3 より前に実行する順序へ変更済み
-    /// （Issue #397）。モジュール冒頭コメント「段の再実装」節参照）。
+    /// `ingest_profile_bench.rs` では I2 の直後・I3 より前に実行する。モジュール冒頭コメント
+    /// 「段の再実装」節参照）。
     Encode,
     /// I6: redb insert（`insert_unique_row` 相当）。
     RedbInsert,

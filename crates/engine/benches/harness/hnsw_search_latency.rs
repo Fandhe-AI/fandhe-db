@@ -1,42 +1,25 @@
-//! HNSW 探索（`engine::hnsw::HnswIndex::search`／`search_masked`）のレイテンシに
-//! ついて、受理判定後 prefetch（Issue #490・PR #574）導入前後（before `4d2bd23`／
-//! after `eabff3a`）を比較する `benches/hnsw_search_bench.rs` が使う時間非依存
-//! ヘルパ（Issue #491）。
+//! HNSW 探索（`engine::hnsw::HnswIndex::search`／`search_masked`）のレイテンシについて、
+//! 受理判定後 prefetch（Issue #490）導入前後を比較する `benches/hnsw_search_bench.rs` が使う
+//! 時間非依存ヘルパ（Issue #491）。
 //!
-//! `harness/hnsw_compare.rs`（Issue #402 系・usearch 対照）・`harness/dot_kernel.rs`
-//! （Issue #365）と同じく、時間依存の実測本体（`hnsw_search_bench.rs`。`make ci`
-//! 対象外）と時間非依存のロジック（本ファイル。`tests/hnsw_search_latency_accept.rs`
-//! から `#[path]` で取り込み `make ci` 対象）を分離する。
+//! `harness/hnsw_compare.rs`・`harness/dot_kernel.rs` と同じく、時間依存の実測本体
+//! （`hnsw_search_bench.rs`。`make ci` 対象外）と時間非依存のロジック（本ファイル。
+//! `tests/hnsw_search_latency_accept.rs` から `#[path]` で取り込み `make ci` 対象）を分離する。
 //!
-//! 本モジュールは 1 プロセス = 1 規模点（`rows` × `dim` × マスク有無）の入力生成・
-//! 出力整形のみを担い、before/after の比較そのもの（交互実行・比率算出・採否判定）
-//! は運用者・呼び出し元シェルスクリプトの責務とする（Issue #313 の教訓＝
-//! 複数規模点の同一プロセス内逐次比較は不可。`docs/design/
-//! benchmark-judgement-policy.md` 参照）。
+//! 本モジュールは 1 プロセス = 1 規模点（`rows` × `dim` × マスク有無）の入力生成・出力整形
+//! だけを担う。before/after の比較（交互実行・比率算出・採否判定）は運用者・呼び出し元
+//! シェルの責務（複数規模点の同一プロセス内逐次比較は不可。
+//! `docs/design/benchmark-judgement-policy.md` 参照）。
 //!
-//! # 参照区間（ノイズ帯算出）
+//! 参照区間（ノイズ帯算出）: 変更（prefetch）を含まない区間として、同じ正規化コーパス・
+//! クエリに対する brute-force Top-k（`engine::kernel::CpuScalarProvider`）の所要時間分布を
+//! 同一プロセス内で計測する。探索本体と同じクエリサイクル・シードで回し、単一クエリへは
+//! 固定しない（常時ホットキャッシュで過小評価のノイズ帯になるため）。policy §4 の実測帯は
+//! 単一プロセス内では算出しない（`(max - min) / min` に同サイクル内のクエリ間差が混入し、
+//! run-to-run 幅にならない）。1 プロセスが出すのは代表値（`min_us`／`median_us`）のみで、
+//! 呼び出し元が複数プロセス launch の代表値列を [`reference_band`] へ渡して算出する。
 //!
-//! 変更（prefetch）を含まない区間として、同一プロセス内で同じ正規化コーパス・
-//! クエリに対する brute-force Top-k（`engine::kernel::CpuScalarProvider`）の
-//! 所要時間分布を計測する（探索本体〔`hnsw_search_bench.rs`〕と同一のクエリ
-//! サイクル・同一シードで回すため、以後の対象区間と同じ「作業単位」になる。
-//! 単一クエリへ固定すると常時ホットキャッシュな分布になり探索本体の実測と
-//! 比較不能な過小評価のノイズ帯になるため固定しない）。
-//!
-//! `docs/design/benchmark-judgement-policy.md` §4 が求める実測帯は
-//! **単一プロセス内では算出しない**。単一プロセス内の `(max - min) / min` には
-//! 「同じクエリサイクルに含まれる各クエリ間の所要時間差」が混入し、これは
-//! §4 が求める run-to-run（プロセス実行間）幅ではない（codex-review 指摘・
-//! Issue #491）。本モジュールが 1 プロセスにつき出力するのは代表値
-//! （`min_us`／`median_us`）のみであり、呼び出し元（交互起動する運用者・
-//! シェル）が複数プロセス launch から集めた代表値列を [`reference_band`] へ
-//! 渡してノイズ帯を算出する（`.claude/rules/spec-confidentiality.md`:
-//! 数値基準・実測値はオーナー判断で公開可）。
-//!
-//! # 暗号用途禁止
-//!
-//! [`super::rng::DeterministicRng`] を経由するため非暗号 PRNG である。
-//! ベンチ入力生成専用。
+//! 暗号用途禁止: [`super::rng::DeterministicRng`] 経由の非暗号 PRNG で、ベンチ入力生成専用。
 
 use std::fmt;
 
@@ -291,11 +274,9 @@ pub fn generate_mask(seed: u64, len: usize, percent: u8) -> NodeMask {
 /// `harness::scan_stage_profile::reference_band` と同じ「代表値の列から
 /// run-to-run 幅を算出する」契約）から `(max - min) / min` を百分率で返す
 /// （実測帯。`docs/design/benchmark-judgement-policy.md` §4）。
-/// 空スライス・最小値が 0 以下の場合は
-/// [`HnswSearchLatencyError::EmptyOrNonPositiveMin`] として拒否する
-/// （単一プロセス内の分布から算出すると異なるクエリ間の所要時間差が
-/// 混入し run-to-run 幅にならないため、本関数は単一プロセスの `samples`
-/// を直接受け取らない契約とする。codex-review 指摘・Issue #491）。
+/// 空スライス・最小値が 0 以下の場合は [`HnswSearchLatencyError::EmptyOrNonPositiveMin`] として
+/// 拒否する。単一プロセスの `samples` を直接受け取らない契約（単一プロセス内の分布から
+/// 算出すると異なるクエリ間の所要時間差が混入し、run-to-run 幅にならない）。
 pub fn reference_band(values: &[f64]) -> Result<f64, HnswSearchLatencyError> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
@@ -315,15 +296,12 @@ pub fn reference_band(values: &[f64]) -> Result<f64, HnswSearchLatencyError> {
 
 /// 実行条件のヘッダ 1 行分の出力整形。
 ///
-/// `commit_source` は `commit` の由来（`build_env`／`runtime_git`／`unknown`）を
-/// 明示するタグ。before/after バイナリを同一作業ディレクトリから交互起動する
-/// 再現手順（`docs/design/hnsw-search.md`「再現方法」節）では `git archive` で
-/// 取り出した作業ツリーに `.git` が無いため、実行時 `git rev-parse HEAD` は
-/// カレントディレクトリの HEAD を返してしまい両バイナリに同じ値が記録される
-/// （codex-review 指摘・Issue #491）。`commit_source` を出力へ含めることで、
-/// 読み手が「ビルド時に明示指定された値（信頼できる）」なのか「実行時
-/// フォールバック（同一プロセスでない限り信頼できない）」なのかを区別できる
-/// ようにする。
+/// `commit_source` は `commit` の由来（`build_env`／`runtime_git`／`unknown`）を明示するタグ。
+/// before/after バイナリを同一作業ディレクトリから交互起動する再現手順
+/// （`docs/design/hnsw-search.md`「再現方法」節）では、`git archive` で取り出した作業ツリーに
+/// `.git` が無く、実行時 `git rev-parse HEAD` が両バイナリに同じ値を返してしまう。
+/// 出力に含めることで、読み手がビルド時に明示指定された値（信頼できる）と実行時フォールバック
+/// （同一プロセスでない限り信頼できない）を区別できる。
 #[allow(clippy::too_many_arguments)]
 pub fn render_header_line(
     rows: usize,
@@ -353,12 +331,10 @@ pub fn render_target_line(min_us: f64, median_us: f64, p95_us: f64, samples: usi
     )
 }
 
-/// 参照区間（brute-force）1 行分の出力整形。`target=hnsw_search` 行と同型の
-/// フィールド（min_us／median_us／p95_us／samples）のみを出力し、ノイズ帯
-/// （`reference_band_pct`）はここでは算出しない——単一プロセス内の分布から
-/// 算出すると異なるクエリ間の所要時間差が混入するため、呼び出し元が複数
-/// プロセス launch から集めた代表値列を [`reference_band`] へ渡して別途
-/// 算出する契約（codex-review 指摘・Issue #491）。
+/// 参照区間（brute-force）1 行分の出力整形。`target=hnsw_search` 行と同型のフィールド
+/// （min_us／median_us／p95_us／samples）のみを出し、ノイズ帯（`reference_band_pct`）は
+/// 算出しない。単一プロセス内の分布から算出すると異なるクエリ間の所要時間差が混入するため、
+/// 呼び出し元が複数プロセス launch の代表値列を [`reference_band`] へ渡して算出する。
 pub fn render_reference_line(min_us: f64, median_us: f64, p95_us: f64, samples: usize) -> String {
     format!(
         "hnsw_search_bench: reference=brute_force min_us={min_us:.3} median_us={median_us:.3} \

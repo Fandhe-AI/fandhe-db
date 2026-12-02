@@ -1,39 +1,23 @@
-//! 境界同点グループ再取得ループ（Issue #320・`hybrid.rs::hybrid_search_boosted`）の
-//! レイテンシ影響を計測するための時間非依存ヘルパ（Issue #324。ポインタ:
-//! `docs/spec/04-behavior/core-engine.md` CORE-7・`docs/spec/04-behavior/
-//! query-planning.md` PLAN-4, PLAN-6, PLAN-7）。
+//! 境界同点グループ再取得ループ（`hybrid.rs::hybrid_search_boosted`）のレイテンシ影響を
+//! 計測するための時間非依存ヘルパ（Issue #324。`docs/spec/04-behavior/core-engine.md` CORE-7・
+//! `docs/spec/04-behavior/query-planning.md` PLAN-4, PLAN-6, PLAN-7）。
 //!
-//! `benches/hybrid_latency_bench.rs`（実測。時間依存・`make ci` 対象外）が計測に使う
-//! フィクスチャ生成・再取得統計の集計・`GITHUB_ACTIONS` 拒否判定を提供する。
-//! `tests/hybrid_latency_accept.rs` が `#[path]` で本モジュールを取り込み、実測タイマー・
-//! 実際の検索呼び出しに依存しない契約のみを `cargo test`（`make ci` 対象）で検証する
-//! （`harness/tier.rs`・`tests/tier_latency_accept.rs` と同一パターン）。
+//! `benches/hybrid_latency_bench.rs`（実測。時間依存・`make ci` 対象外）が使うフィクスチャ生成・
+//! 再取得統計の集計・`GITHUB_ACTIONS` 拒否判定を提供する。`tests/hybrid_latency_accept.rs` が
+//! `#[path]` で取り込み、実測タイマー・実検索に依存しない契約のみを `make ci` で検証する
+//! （`harness/tier.rs`・`tests/tier_latency_accept.rs` と同パターン）。`engine::` への依存は
+//! 許される（bench バイナリと統合テストはどちらも `engine` クレートをリンクする外部バイナリで、
+//! `harness/mod.rs` が禁じるのは `crate::` 参照）。
 //!
-//! `harness/tier.rs` と同様に `engine::` （本クレートの公開 API。`crate::` ではなく
-//! 外部クレート名としての絶対パス参照）に依存してよい——本ファイルは `cargo bench`
-//! バイナリと統合テストの 2 つの独立したコンパイル単位へ `#[path]` で取り込まれるが、
-//! いずれも `engine` ライブラリクレートをリンクする外部バイナリであり、`crate::` の
-//! ような自己参照の曖昧さは生じない（`harness/mod.rs` 冒頭コメントの禁止事項は
-//! `crate::` 参照であって `engine::` 参照ではない）。
+//! 再取得ループを誘発する「プロトタイプクラスタ」モード: `hybrid_search_boosted` の境界同点
+//! グループ完全化は、密チャネルの `pool_depth` 境界に同点スコアの候補が並ぶと `fetch_k` を
+//! 倍増して provider を再呼び出しする。連続値ベクトルではほぼ同点が起きないため、
+//! [`generate_corpus`] は `quantize_levels: Some(n)` で文書を `n` 個のプロトタイプベクトルへ
+//! クラスタ化し、同一プロトタイプの文書群が任意のクエリに厳密に同一スコアを持つ最悪ケースを
+//! 作る。`None` は再取得がほぼ起きない「無再取得」対照。同一ビルド内で両モードを比較すると、
+//! 再取得ループの寄与を単一環境で切り分けられる（2 コミット間の worktree A/B より再現性が高い）。
 //!
-//! # 再取得ループを誘発する「プロトタイプクラスタ」モード
-//!
-//! `hybrid_search_boosted` の境界同点グループ完全化（Issue #310・#320）は、密チャネルの
-//! `pool_depth` 境界に同点スコアの候補が並ぶと `fetch_k` を倍増して provider を再度
-//! 呼び出す。通常の連続値ベクトル（[`DeterministicRng::next_vector`] で文書ごとに
-//! 独立生成）ではほぼ同点は起きないため、[`generate_corpus`] は
-//! `quantize_levels: Some(n)` を渡すことで文書を `n` 個のプロトタイプベクトルへ
-//! クラスタ化し、内積スコアの衝突（同一プロトタイプの文書群は任意のクエリに対し
-//! 厳密に同一スコアを持つ）を人為的に多発させる「最悪ケース」フィクスチャを作れる
-//! （`quantize_levels: None` は通常の連続値ベクトルで、再取得がほぼ発生しない
-//! 「無再取得」対照として使う）。両モードを同一ビルド内で比較することで、再取得
-//! ループそのものの寄与を単一環境・単一ビルドで切り分けられる（2 コミット間の
-//! worktree A/B より再現性が高い。Issue #324 の計測方針）。
-//!
-//! # 暗号用途禁止
-//!
-//! [`crate::rng::DeterministicRng`] を経由するため非暗号 PRNG である
-//! （`rng.rs` モジュールドキュメント参照）。ベンチ入力生成専用。
+//! 暗号用途禁止: [`crate::rng::DeterministicRng`] 経由の非暗号 PRNG で、ベンチ入力生成専用。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -119,22 +103,13 @@ pub fn generate_corpus(
     }
 
     let mut rng = DeterministicRng::new(seed);
-    // 疎チャネル（`texts`）専用の独立 RNG 系列。`rng`（密ベクトル用）と同じ系列を
-    // 共有すると、クラスタモード（`Some(levels)`）はプロトタイプ生成
-    // （`levels` 回の `next_vector` 消費）と各文書のインデックス選択（1 回の
-    // `next_u64` 消費）という `quantize_levels` の値に依存した消費量になり、
-    // 通常モード（`None`。文書ごとに `next_vector(dim)` で `dim` 回消費）とは
-    // `rng` の消費ペースが食い違う。同一 `rng` から続けて `texts` を生成すると、
-    // その消費量の差がそのまま `texts` の内容差として伝播し、A/B 比較
-    // （`hybrid_latency_bench.rs`）が密チャネルの再取得ループ以外の要因
-    // （疎チャネルの内容差 → `SparseIndex` の内容・疎候補・RRF 融合結果の変化）
-    // まで含んでしまう（codex-review P1・PR #325 指摘）。`texts` を `rng` から
-    // 完全に切り離した専用系列（`seed` に固定オフセットを加えるだけで、
-    // ベクトル生成の消費量には一切依存しない）にすることで、同一
-    // `(seed, num_docs, vocab_size)` に対して `texts` は `quantize_levels` の値に
-    // 関わらず常に同一になる。オフセット定数は [`generate_query`] が使う
-    // `0x5151_5151_5151_5151`（+ クエリ番号 `0..NUM_QUERIES` 分の加算）と衝突しない
-    // 値を選ぶ。
+    // 疎チャネル（`texts`）専用の独立 RNG 系列。`rng`（密ベクトル用）と共有すると、
+    // `quantize_levels` の値に応じた消費量の差が `texts` の内容差として伝播し、A/B 比較
+    // （`hybrid_latency_bench.rs`）が密チャネルの再取得ループ以外の要因（疎候補・RRF 融合結果の
+    // 変化）まで含んでしまう。`seed` に固定オフセットを加えた専用系列にすることで、同一
+    // `(seed, num_docs, vocab_size)` に対して `texts` は `quantize_levels` によらず同一になる。
+    // オフセット定数は [`generate_query`] の `0x5151_5151_5151_5151`（+ クエリ番号分の加算）と
+    // 衝突しない値を選ぶ。
     let mut text_rng = DeterministicRng::new(seed.wrapping_add(0x9e37_79b9_9e37_79b9));
     let mut ids = Vec::with_capacity(num_docs);
     let mut vectors = Vec::with_capacity(num_docs * dim);
@@ -381,31 +356,22 @@ pub fn render_stage_line(
 }
 
 // --------------------------------------------------------------------------
-// SQL 表層（hnsw opt-in）計測モード（Issue #506）。
+// SQL 表層（hnsw opt-in）計測モード。
 //
-// 上記の in-build 比較（`hybrid::hybrid_search` を `ParallelSearchProvider` で
-// 直接呼ぶ既定モード）は、Issue #505（`sql::hnsw_hybrid::HnswDenseProvider` の
-// 再開型探索）の実 seam を一切通らない。#505 の変更経路へ到達できる唯一の
-// production API は SQL 表層（`EngineCore::from_storage_with_engine` ＋
-// `ORDER BY HYBRID(...)`。Issue #412 の設計判断と同じ）であるため、実際の
-// fixture 構築（`SqlHybridBenchFixture`）は `hybrid_latency_bench.rs` 側に
-// 置く（`#[path] mod temp_db;` を本ファイルへ持ち込むと、既に独自の
-// `mod temp_db;` を crate root に宣言済みの他 bench/test バイナリ
-// （`tier_latency_bench.rs`・`knn_profile_bench.rs` 等。いずれも本モジュール
-// 〔`harness::hybrid_latency`〕を `harness/mod.rs` 経由で共有取り込みする）で
+// 既定の in-build 比較（`hybrid::hybrid_search` を `ParallelSearchProvider` で直接呼ぶ）は
+// `sql::hnsw_hybrid::HnswDenseProvider` の再開型探索を通らない。そこへ到達できる production
+// API は SQL 表層（`EngineCore::from_storage_with_engine` ＋ `ORDER BY HYBRID(...)`）だけ。
+// fixture 構築（`SqlHybridBenchFixture`）は `hybrid_latency_bench.rs` 側に置く。`temp_db` を
+// `#[path]` で本ファイルへ持ち込むと、独自の `mod temp_db;` を持つ他の bench/test バイナリで
 // 同一物理ファイルの二重 `mod` になり `clippy::duplicate_mod` に抵触するため。
-// 本節に残す関数・型は `temp_db` に依存しない統計・パース・描画のみ）。
-/// `HnswIndexCacheStats`（`sql::hnsw_cache` は `pub(crate)` のため本クレート外
-/// からは型名を綴れない。フィールド値は `EngineCore::hnsw_index_cache_stats()`
-/// の戻り値から直接読める——「private 型を返す public 関数」は呼び出し可能
-/// だが型を名指しできないだけであり、Issue #412 の `tests/fixtures/
-/// recall_engine.rs::AnnStats` と同じパターン）を計測用に複製した統計サマリ。
+// 本節の関数・型は `temp_db` に依存しない統計・パース・描画のみ。
+/// `HnswIndexCacheStats`（`sql::hnsw_cache` は `pub(crate)` で型名を綴れない。フィールド値は
+/// `EngineCore::hnsw_index_cache_stats()` の戻り値から直接読める。
+/// `tests/fixtures/recall_engine.rs::AnnStats` と同じパターン）を計測用に複製した統計サマリ。
 ///
-/// `hybrid_resumed_rounds` のみ `Option<u64>`: `838c53e`（before バイナリ）の
-/// ツリーには該当フィールドが存在せず、直接アクセスするとその overlay では
-/// コンパイルが壊れる。[`extract_counter`] で `{:?}` の Debug 文字列越しに
-/// 読み取ることで、フィールド有無に関わらず両ツリーでこの型・関数を
-/// コンパイル可能にする（存在しないツリーでは常に `None`）。
+/// `hybrid_resumed_rounds` のみ `Option<u64>`: before バイナリのツリーには該当フィールドが
+/// 無く、直接アクセスすると overlay でコンパイルが壊れる。[`extract_counter`] で `{:?}` の
+/// Debug 文字列越しに読むことで、両ツリーでコンパイルできる（無いツリーでは常に `None`）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AnnRoundStats {
     pub builds: u64,
@@ -472,16 +438,13 @@ pub fn render_ann_stage_line(
     )
 }
 
-/// ANN opt-in 統計の非 vacuous 検証（Issue #412 設計判断 4 と同方針。
-/// `tests/fixtures/recall_engine.rs::SqlHybridFixture::assert_ann_non_vacuous`
-/// の bench 版）。`expect_resumed` は `tie_refetch` 条件の after 側計測にのみ
-/// `true` を渡す——`no_refetch` コーパスは `hybrid_rounds_max == 1` に留まり
-/// 複数ラウンドに到達しないため `hybrid_resumed_rounds == 0` が正しい挙動で
-/// あり、ここへ `true` を渡すと構造的に失敗する（`hybrid_rounds_max == 1` は
-/// `hybrid.rs` が境界の同点グループを `TieBoundary::Resolved` と判定した
-/// 時点での探索終了を意味するのみで、初回ラウンドが可視集合全体を取り切った
-/// ことの証明ではない。`docs/design/hnsw-hybrid-iterative-scan.md`「前後
-/// 比較実測（Issue #506）」節参照）。
+/// ANN opt-in 統計の非 vacuous 検証（`tests/fixtures/recall_engine.rs::
+/// SqlHybridFixture::assert_ann_non_vacuous` の bench 版）。`expect_resumed` は `tie_refetch`
+/// 条件の after 側計測にのみ `true` を渡す。`no_refetch` コーパスは `hybrid_rounds_max == 1`
+/// に留まり複数ラウンドに到達しないため `hybrid_resumed_rounds == 0` が正しく、`true` を
+/// 渡すと構造的に失敗する（`hybrid_rounds_max == 1` は `hybrid.rs` が境界の同点グループを
+/// `TieBoundary::Resolved` と判定した時点での探索終了を意味するのみで、初回ラウンドが可視
+/// 集合全体を取り切った証明ではない。`docs/design/hnsw-hybrid-iterative-scan.md` 参照）。
 pub fn check_ann_non_vacuous(
     stats: AnnRoundStats,
     expect_resumed: bool,

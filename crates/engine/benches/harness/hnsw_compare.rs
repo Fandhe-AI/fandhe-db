@@ -1,26 +1,18 @@
-//! 自作 HNSW（`engine::hnsw::HnswIndex`）と外部フレームワーク usearch（承認済み
-//! optional 依存 `usearch =2.26.1`・`contrast-bench` feature 限定）の構築時間
-//! （スレッド数ラダー）・Recall@10・探索レイテンシを同一条件で比較する
-//! `benches/hnsw_compare_bench.rs` が使う時間非依存ヘルパ。
+//! 自作 HNSW（`engine::hnsw::HnswIndex`）と外部フレームワーク usearch（承認済み optional 依存
+//! `usearch =2.26.1`・`contrast-bench` feature 限定）の構築時間（スレッド数ラダー）・
+//! Recall@10・探索レイテンシを同一条件で比較する `benches/hnsw_compare_bench.rs` が使う
+//! 時間非依存ヘルパ。
 //!
-//! `benches/hnsw_build.rs`（TASK-132・Issue #404）・`harness/contrast.rs`
-//! （TASK-127 CORE-5・Issue #176）と同じく、時間依存の実測本体（`hnsw_compare_bench.rs`。
-//! `make ci` 対象外）と時間非依存のロジック（本ファイル。`tests/hnsw_compare_accept.rs`
-//! から `#[path]` で取り込み `make ci` 対象）を分離する。
+//! `hnsw_build.rs`（TASK-132）・`harness/contrast.rs`（TASK-127 CORE-5）と同じく、時間依存の
+//! 実測本体（`hnsw_compare_bench.rs`。`make ci` 対象外）と時間非依存のロジック（本ファイル。
+//! `tests/hnsw_compare_accept.rs` から `#[path]` で取り込み `make ci` 対象）を分離する。
 //!
 //! usearch 依存の部分（[`UsearchBuildOptions`]・[`build_usearch_index_parallel`]・
-//! [`usearch_search_topk`]）は `contrast-bench` feature 限定で
-//! `harness::contrast`（Issue #176）と同様の理由——feature 無効時は usearch の
-//! C++ FFI を含む依存を一切コンパイル対象に入れない——により `#[cfg(feature =
-//! "contrast-bench")]` を付ける。env 解析・構築時間比率・Recall 集計等の
-//! フレームワーク非依存ロジックは feature の有無に関わらずコンパイル・
-//! テストできるようにする（本タスクの検証観点「usearch に依存しない純粋部分は
-//! feature なしでもテストが回るよう分離」に対応）。
+//! [`usearch_search_topk`]）は、feature 無効時に usearch の C++ FFI を含む依存を
+//! コンパイル対象へ入れないため `#[cfg(feature = "contrast-bench")]` を付ける。env 解析・
+//! 構築時間比率・Recall 集計等の非依存ロジックは feature なしでもコンパイル・テストできる。
 //!
-//! # 暗号用途禁止
-//!
-//! [`super::rng::DeterministicRng`] を経由する [`super::hnsw_build::generate_corpus`]
-//! を使うため非暗号 PRNG である。ベンチ入力生成専用。
+//! 暗号用途禁止: [`super::hnsw_build::generate_corpus`] 経由の非暗号 PRNG で、ベンチ入力生成専用。
 
 use std::fmt;
 use std::time::Duration;
@@ -323,11 +315,9 @@ pub fn render_usearch_params_line(
     )
 }
 
-/// 実行条件のヘッダ 1 行分の出力整形。2 エンジン（self・usearch）は
-/// すべて [`l2_normalize_corpus`] 済みの同一コーパス・クエリで比較する
-/// （導入当初は正規化していない生コーパスをそのまま比較しており条件が
-/// 揃っていなかった。以後は本行に常に `corpus=l2_normalized` が付き、
-/// 条件の違いを実測値の隣で明示する）。
+/// 実行条件のヘッダ 1 行分の出力整形。2 エンジン（self・usearch）は [`l2_normalize_corpus`]
+/// 済みの同一コーパス・クエリで比較するため、本行に常に `corpus=l2_normalized` を付けて
+/// 条件を実測値の隣で明示する。
 pub fn render_header_line(rows: usize, dim: usize, queries: usize, ladder: &[usize]) -> String {
     format!(
         "hnsw_compare: rows={rows} dim={dim} queries={queries} thread_ladder={ladder:?} \
@@ -337,29 +327,17 @@ pub fn render_header_line(rows: usize, dim: usize, queries: usize, ladder: &[usi
 
 /// 2 エンジン（self・usearch）共通のコーパス正規化ヘルパ。
 ///
-/// `vectors`（`rows * dim` の row-major フラットバッファ）の各行を L2 単位
-/// ノルムへ正規化した新しいバッファを返す。正規化後は内積の最大化と
-/// コサイン類似度の最大化が一致するため、self（`kernel::dot`）・usearch
-/// （`MetricKind::IP`）のいずれの距離契約も同時に満たす同一入力になる。
+/// `vectors`（`rows * dim` の row-major フラットバッファ）の各行を L2 単位ノルムへ
+/// 正規化した新しいバッファを返す。正規化後は内積の最大化とコサイン類似度の最大化が
+/// 一致し、self（`kernel::dot`）・usearch（`MetricKind::IP`）のいずれの距離契約も満たす。
+/// ベンチ冒頭で 1 回だけ呼び、以降は両エンジンへ同じ正規化済みコーパス・クエリを渡す。
 ///
-/// ベンチ冒頭で本関数を 1 回だけ呼び出し、以降は両エンジンへ同じ正規化済み
-/// コーパス・クエリを渡す契約にする（両エンジンを同一入力で比較するための
-/// 措置）。
-///
-/// ノルムが 0（全成分 0 の行）の場合は 0 除算・NaN 混入を招くため、
-/// その行を残すのではなく fail-closed で拒否する
-/// （[`HnswCompareBenchError::ZeroNormRow`]）。本ベンチの一様乱数コーパス
-/// （`harness::hnsw_build::generate_corpus`）では実質発生しないが、決定的
-/// とはいえ生成器の変更で発生しうるため呼び出し元（`hnsw_compare_bench.rs`）
-/// はこの `Err` を握りつぶさず `exit(1)` する契約とする。
-///
-/// `dim == 0`（0 除算・空行の反復という未定義な挙動を招く）・`vectors.len()`
-/// が `dim` の倍数でない（末尾行が不完全なまま黙って切り捨てられる）場合も
-/// 同様に fail-closed で拒否する（[`HnswCompareBenchError::ZeroDimension`]・
-/// [`HnswCompareBenchError::CorpusLengthNotMultipleOfDim`]。codex-review
-/// 指摘: 是正前は `dim.max(1)` で `dim == 0` を黙って `1` へ丸めており、
-/// 呼び出し元の設定ミスがサイレントに別の意味（1 次元コーパス）へ化けて
-/// いた）。
+/// - エラー: ノルム 0 の行は 0 除算・NaN 混入を招くため fail-closed で拒否する
+///   （[`HnswCompareBenchError::ZeroNormRow`]）。`dim == 0`・`vectors.len()` が `dim` の
+///   倍数でない（末尾行が黙って切り捨てられる）場合も同様
+///   （[`HnswCompareBenchError::ZeroDimension`]・
+///   [`HnswCompareBenchError::CorpusLengthNotMultipleOfDim`]）。呼び出し元
+///   （`hnsw_compare_bench.rs`）はこの `Err` を握りつぶさず `exit(1)` する。
 pub fn l2_normalize_corpus(vectors: &[f32], dim: usize) -> Result<Vec<f32>, HnswCompareBenchError> {
     if dim == 0 {
         return Err(HnswCompareBenchError::ZeroDimension);
