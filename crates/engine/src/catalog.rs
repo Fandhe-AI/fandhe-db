@@ -1,39 +1,23 @@
 //! スキーマカタログ層（TASK-85、対象ビヘイビア: TABLE-1, TABLE-4, TABLE-5, TABLE-6。
 //! ポインタ: `docs/spec/05-tasks.md` TASK-85・`docs/spec/04-behavior/data-model.md`）。
 //!
-//! 責務境界: `VECTOR(N)` 列型を含むテーブル定義（[`TableSchema`]）の DDL
-//! （`CREATE TABLE`・`ALTER TABLE ADD COLUMN`・`DROP TABLE` 相当の
-//! [`Storage::drop_table`]）と、その永続化（`storage.rs` の `redb::Database` を
-//! 共有する専用テーブル）を担う。行データそのもの（`ROWS_TABLE`）には一切
-//! アクセスしない設計上の境界とする（TABLE-4/TABLE-5）。[`Storage::drop_table`] は
-//! 例外的にテーブルスコープ行ストア（`user_rows/{table}`）をカタログエントリと
-//! 同一トランザクションで削除するが、これは DDL のライフサイクル管理としての
-//! 削除であり、行の中身（値）を読み書きするものではない。
-//! 行エンコーダーの列対応・NULL 解決（TASK-86）・
-//! アリーナデコード（TASK-87）・テナント境界統合（TASK-89）は本モジュールの
-//! 責務外で、後続タスクが本モジュールの API に依存する。SQL 表層からの `CREATE
-//! TABLE` 受理は SQL-23・TASK-202（Issue #899）で `sql::ddl`（DDL 実行権限
-//! ゲート・`SqlOutcome` への写像）から配線済み（本モジュールは実行本体
-//! [`Storage::create_table`] を提供するのみで、権限判定・SQL 構文の許可リスト
-//! 判定は担わない）。`DROP TABLE`（[`Storage::drop_table`]）は Issue #902 で
-//! `EngineCore::parse_tokens` → `sql::ddl::execute_drop_table` →
-//! [`Storage::drop_table`] として配線済み（`docs/design/drop-table.md` 参照）。
-//! `ALTER TABLE` は引き続き未配線のまま。
-//!
-//! `storage.rs` との関係: `Storage::db()`（`pub(crate)`）を経由して同一
-//! `redb::Database` ハンドルを共有し、カタログ専用のテーブル（[`CATALOG_TABLE`]）に
-//! 書き込む。`ROWS_TABLE` の行エンコーディング（v2, RLS フィールド同居）とは
-//! 独立したフォーマットを持つ。
+//! 責務: `VECTOR(N)` 列型を含むテーブル定義（[`TableSchema`]）の DDL（`CREATE TABLE`・`ALTER TABLE`・
+//! [`Storage::drop_table`]）と、その永続化（`storage.rs` の `redb::Database` を共有する専用テーブル
+//! [`CATALOG_TABLE`]。`ROWS_TABLE` の行エンコーディングとは独立したフォーマット）を担う。行の中身（値）の
+//! 読み書きはしない。例外として [`Storage::drop_table`] はテーブルスコープ行ストア（`user_rows/{table}`）を
+//! カタログエントリと同一トランザクションで削除する（DDL のライフサイクル管理）。
+//! 本モジュールは実行本体のみを提供し、権限判定（`sql::ddl` の DDL 実行権限ゲート）・SQL 構文の許可リスト
+//! 判定は担わない（`docs/design/drop-table.md` 参照）。行エンコーダーの列対応・NULL 解決・アリーナ
+//! デコード・テナント境界統合は責務外で、後続タスクが本モジュールの API に依存する。
 //!
 //! テーブルスコープ行 API（TASK-146、対象ビヘイビア: EXT-1, EXT-2。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-146・`docs/spec/04-behavior/extensions.md`）:
-//! テーブルごとに動的な redb テーブル（`user_rows/{table_name}`）へ行を分離し、
-//! 挿入時に本モジュールの [`TableSchema::validate_embedding_dim`] で宣言次元との
-//! 完全一致を検証する。次元検証はここで完結し、RLS ポリシー評価（可視性判定）は
-//! 従来どおり呼び出し元（TASK-133 以降）の責務のまま変えない。
+//! テーブルごとに動的な redb テーブル（`user_rows/{table_name}`）へ行を分離し、挿入時に
+//! [`TableSchema::validate_embedding_dim`] で宣言次元との完全一致を検証する。RLS ポリシー評価
+//! （可視性判定）は呼び出し元（TASK-133 以降）の責務のまま。
 //!
-//! `sql::allowlist` との関係（TASK-74、対象ビヘイビア: SQL-8）: `impl TableLookup for
-//! Storage`（本ファイル下部）が SQL 表層の FROM テーブル存在確認を橋渡しする。
+//! `sql::allowlist` との関係（TASK-74、SQL-8）: `impl TableLookup for Storage`（本ファイル下部）が
+//! SQL 表層の FROM テーブル存在確認を橋渡しする。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::fmt;
@@ -1925,21 +1909,16 @@ fn hnsw_catalog_summary_in_txn(read_txn: &redb::ReadTransaction) -> Result<HnswC
 }
 
 /// [`hnsw_targeted_in_txn`] の索引カタログ全件走査結果（[`HnswCatalogSummary`]）を
-/// 索引カタログ専用世代カウンタ（[`index_catalog_generation_in_txn`]。Issue #1154）
-/// 単位で再利用するキャッシュ（codex-review P2 対応・Issue #1065 PR #1124）。
-/// 宣言が [`MAX_INDEX_COUNT`]（最大 10,000 件）に達する構成では、キャッシュ
-/// 無しだと検索・`EXPLAIN` のたびに宣言数に比例するデコードが検索ホットパスへ
-/// 乗る。
+/// 索引カタログ専用世代カウンタ（[`index_catalog_generation_in_txn`]）単位で再利用するキャッシュ。
+/// 宣言が [`MAX_INDEX_COUNT`]（最大 10,000 件）に達する構成では、キャッシュ無しだと検索・`EXPLAIN` の
+/// たびに宣言数に比例するデコードが検索ホットパスへ乗る。
 ///
-/// キー選定: 索引カタログを変更する経路（[`Storage::create_index`]・
-/// [`Storage::drop_index`]・[`retain_index_defs_in_txn`]〔`drop_table`・
-/// `alter_table_drop_column` が呼ぶ〕）は、[`INDEX_CATALOG_TABLE`] への書き込みと
-/// 同一 write txn 内で必ず [`bump_index_catalog_generation_in_txn`] を呼ぶ
-/// （[`INDEX_CATALOG_GENERATION_TABLE`] の doc コメント参照）。以前はストレージ
-/// 全体の単一世代カウンタ（`crate::storage::current_generation_in_txn`）を
-/// キーにしていたため、索引宣言と無関係な通常の行 DML の commit でもキャッシュが
-/// 無効化されていた（Issue #1154）。専用カウンタへ切り替えたことで、索引カタログ
-/// 自体を変えない commit ではキャッシュが有効なまま残る。
+/// キー選定: 索引カタログを変更する経路（[`Storage::create_index`]・[`Storage::drop_index`]・
+/// [`retain_index_defs_in_txn`]〔`drop_table`・`alter_table_drop_column` が呼ぶ〕）は、
+/// [`INDEX_CATALOG_TABLE`] への書き込みと同一 write txn 内で必ず
+/// [`bump_index_catalog_generation_in_txn`] を呼ぶ（[`INDEX_CATALOG_GENERATION_TABLE`] の doc 参照）。
+/// ストレージ全体の世代ではなく専用カウンタをキーにするため、索引カタログを変えない行 DML の commit では
+/// キャッシュが有効なまま残る。
 ///
 /// `EngineCore` が唯一のインスタンスを保持し、`core.rs`（Rust API 検索・
 /// `EXPLAIN`）・`sql::exec`（SQL 検索、`sql::hnsw_cache::HnswCacheAccess`
@@ -1948,12 +1927,11 @@ pub(crate) struct IndexCatalogGateCache {
     state: std::sync::Mutex<Option<(u64, std::sync::Arc<HnswCatalogSummary>)>>,
     /// [`hnsw_targeted_in_txn`] が索引カタログ全件走査（世代取得・走査上限超過・
     /// デコード失敗のいずれか）に失敗し `false`（brute-force へ fail-closed 縮退）
-    /// を返した回数（codex-review Low 指摘対応・Issue #1065）。挙動自体は
-    /// 常に安全側（厳密結果）だが、カタログ破損等の異常が運用上観測できるよう
+    /// を返した回数。挙動自体は常に安全側（厳密結果）だが、カタログ破損等の異常が運用上観測できるよう
     /// `scalar_index::ScalarIndexCache::build_failures` と同方針で計上する。
     gate_read_failures: std::sync::atomic::AtomicU64,
     /// キャッシュがミスし [`hnsw_catalog_summary_in_txn`] で索引カタログを
-    /// 実走査した回数（Issue #1154。成功・失敗いずれも計上する）。行 DML を
+    /// 実走査した回数（成功・失敗いずれも計上する）。行 DML を
     /// 挟んでも走査が増えないことを結合テストで観測するための統計で、
     /// テナント ID・行データ等の機微情報は含まない。
     catalog_scans: std::sync::atomic::AtomicU64,
@@ -1982,8 +1960,7 @@ impl IndexCatalogGateCache {
     }
 }
 
-/// [`IndexCatalogGateCache`] の現在の統計（codex-review Low 指摘対応・
-/// Issue #1065）。テスト・運用観測用であり、`VectorCore` trait には載せない
+/// [`IndexCatalogGateCache`] の現在の統計。テスト・運用観測用であり、`VectorCore` trait には載せない
 /// 固有 API として `EngineCore::index_catalog_gate_cache_stats` からのみ公開する
 /// （`ScalarIndexCacheStats`・`HnswIndexCacheStats` と同方針）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -1991,7 +1968,7 @@ pub struct IndexCatalogGateCacheStats {
     /// [`hnsw_targeted_in_txn`] がカタログ読み取り失敗により brute-force へ
     /// fail-closed 縮退した回数。
     pub gate_read_failures: u64,
-    /// キャッシュがミスし索引カタログを実走査した回数（Issue #1154）。
+    /// キャッシュがミスし索引カタログを実走査した回数。
     pub catalog_scans: u64,
 }
 
@@ -2030,32 +2007,22 @@ fn cached_hnsw_catalog_summary_in_txn(
     Ok(summary)
 }
 
-/// HNSW opt-in（`SearchEngineKind::Hnsw`。呼び出し元が `hnsw_available` で
-/// 渡す）がクエリ対象テーブル `table` で実際に有効かを判定する（Issue #1065・
-/// TASK-206・INDEX-7・`docs/design/index-declaration-effects.md`「HNSW
-/// （テーブル単位）」）。判定はテーブル単位で、`table` 以外のテーブルの
-/// `USING hnsw` 宣言は結果に影響しない（他テーブルへの宣言で経路・Top-k が
-/// 変わらない）:
+/// HNSW opt-in（`SearchEngineKind::Hnsw`。呼び出し元が `hnsw_available` で渡す）がクエリ対象テーブル
+/// `table` で実際に有効かを判定する（TASK-206・INDEX-7・`docs/design/index-declaration-effects.md`
+/// 「HNSW（テーブル単位）」）。`table` 以外のテーブルの `USING hnsw` 宣言は結果に影響しない。
 ///
 /// - `hnsw_available == false`: 常に `false`（カタログに触れない）
-/// - `scope == HnswScope::All`（既定）: 索引カタログを読み取れれば `true`
-///   （宣言の有無によらず全テーブル HNSW。宣言は記録のみで経路を変えない）
-/// - `scope == HnswScope::Declared`: `table` に `USING hnsw` 宣言があれば
-///   `true`、無ければ `false`（厳密 brute-force）
-/// - カタログ読み取り失敗（走査上限超過・デコード破損・世代取得失敗）:
-///   いずれの `scope` でも `false`（fail-closed。宣言状態を確定できない場合は
-///   索引を使わない側＝厳密 brute-force へ倒す。スカラー側の
-///   `resolve_scalar_index_target_in_txn` と同方針）。失敗回数は
-///   [`IndexCatalogGateCacheStats`] に計上する。
+/// - `scope == HnswScope::All`（既定）: 索引カタログを読み取れれば `true`（宣言は記録のみで経路を変えない）
+/// - `scope == HnswScope::Declared`: `table` に `USING hnsw` 宣言があれば `true`、無ければ `false`
+/// - カタログ読み取り失敗（走査上限超過・デコード破損・世代取得失敗）: いずれの `scope` でも `false`
+///   （fail-closed。宣言状態を確定できなければ厳密 brute-force へ倒す。スカラー側の
+///   `resolve_scalar_index_target_in_txn` と同方針）。失敗回数は [`IndexCatalogGateCacheStats`] に計上する
 ///
-/// `sql::exec`（`AnnShapeInput.hnsw_enabled`）・`core.rs`（Rust API
-/// `search_with_snapshot`・`EXPLAIN` の `ann_plan:` 行）が同一のこの関数を
-/// 呼ぶことで、実行時判定と `EXPLAIN` 表示の乖離を作らない。走査結果は
-/// `gate_cache`（[`IndexCatalogGateCache`]）を経由して索引カタログ専用世代単位で
-/// 再利用する（codex-review P2 対応・PR #1124。Issue #1154 でストレージ全体
-/// 世代から専用世代へキーを切り替えた）。
-/// 本番の呼び出し元は Issue #1979 で [`hnsw_gate_in_txn`] へ移行済み。宣言の有無だけを見る旧判定は
-/// 単体テストの比較基準として残す。
+/// `sql::exec`（`AnnShapeInput.hnsw_enabled`）・`core.rs`（`search_with_snapshot`・`EXPLAIN` の
+/// `ann_plan:` 行）が同一のこの関数を呼び、実行時判定と `EXPLAIN` 表示の乖離を作らない。走査結果は
+/// `gate_cache`（[`IndexCatalogGateCache`]）経由で索引カタログ専用世代単位に再利用する。
+/// 本番の呼び出し元は [`hnsw_gate_in_txn`] に移行済みで、宣言の有無だけを見るこの旧判定は単体テストの
+/// 比較基準として残す。
 #[cfg(test)]
 pub(crate) fn hnsw_targeted_in_txn(
     read_txn: &redb::ReadTransaction,
@@ -3922,54 +3889,37 @@ const CATALOG_FORMAT_VERSION_V8: &str = "v8";
 /// 変えない（v2〜v9 は互いに排他な正規形。旧バイナリは v9 を未知の版として
 /// 拒否する。前方互換は持たない）。
 ///
-/// **互換性契約（Issue #1147・codex-review／Cursor Bugbot 指摘）**: この `v9` の
-/// 意味は #1077 でリリース済みであり、main 上に既に `v9` バイト列を持つカタログが
-/// 存在しうる。UNIQUE 制約名の永続化（Issue #1067）は `v9` を再定義せず、
-/// 未使用の [`CATALOG_FORMAT_VERSION_V10`]／[`CATALOG_FORMAT_VERSION_V11`] を
-/// 新設して読み書きする。
+/// **互換性契約**: この `v9` の意味はリリース済みで、`v9` バイト列を持つカタログが既に存在しうる。
+/// UNIQUE 制約名の永続化は `v9` を再定義せず、別の版 [`CATALOG_FORMAT_VERSION_V10`]／
+/// [`CATALOG_FORMAT_VERSION_V11`] で読み書きする。
 const CATALOG_FORMAT_VERSION_V9: &str = "v9";
 
-/// カタログ v10（TABLE-16・TASK-204、Issue #1067）: 制約名（[`UniqueConstraint::name`]）
-/// を永続化するフォーマット。v8 の上位集合で、`cols:` 行の直後に `pk:` 行
-/// （主キー宣言が無ければ空）を必ず 1 行持ち、列行は 6 フィールドで書く。
-/// `uniq:<n>` 行（v10 に限り `n >= 1` 必須）の後ろに `n` 個の
-/// `U:<name>:<col1,col2,...>` 行（`U:` 行の 2 番目のフィールドに制約名を持つ点が
-/// v6〜v8 と異なる唯一の差分）、続けて `checks:<m>` 行（0 件可）と `m` 個の
-/// `check:` 行、`fks:<k>` 行（**v10 に限り `k == 0` を許容する**。v8 は
-/// `k >= 1` 必須）と `k` 個の 3 フィールド `fk:` 行（`MATCH`・遅延属性を持たない
-/// 既定オプション固定）を追記する。`FOREIGN KEY` が既定以外の `MATCH`・遅延属性を
-/// 1 件でも持つ場合は [`CATALOG_FORMAT_VERSION_V11`] で書く（v9 の意味は #1077 の
-/// ままとし、UNIQUE の実名を理由に v9 を上書きしない）。
+/// カタログ v10（TABLE-16）: 制約名（[`UniqueConstraint::name`]）を永続化するフォーマット。v8 の上位集合で、
+/// `cols:` 行の直後に `pk:` 行（主キー宣言が無ければ空）を必ず 1 行持ち、列行は 6 フィールドで書く。
+/// `uniq:<n>` 行（v10 に限り `n >= 1` 必須）の後ろに `n` 個の `U:<name>:<col1,col2,...>` 行（2 番目の
+/// フィールドに制約名を持つ点が v6〜v8 と異なる唯一の差分）、続けて `checks:<m>` 行（0 件可）と `m` 個の
+/// `check:` 行、`fks:<k>` 行（**v10 に限り `k == 0` を許容**。v8 は `k >= 1`）と `k` 個の 3 フィールド
+/// `fk:` 行（`MATCH`・遅延属性を持たない既定オプション固定）を追記する。`FOREIGN KEY` が既定以外の
+/// `MATCH`・遅延属性を 1 件でも持つ場合は [`CATALOG_FORMAT_VERSION_V11`] で書く（v9 の意味は変えない）。
 ///
-/// v10 で書くのはスキーマが少なくとも 1 つの UNIQUE 制約を持ち、かつその実名が
-/// 「全 UNIQUE を名前未指定とみなして [`derive_unique_constraint_names`] で
-/// 導出した既定名」と 1 つでも一致せず（[`encode_schema`]）、かつ `FOREIGN KEY`
-/// が既定以外の `MATCH`・遅延属性を 1 件も持たない場合だけとする。名前を指定せずに
-/// 宣言された UNIQUE 制約は既定名と一致するため、`CREATE TABLE`・名前省略の
-/// `ALTER TABLE ADD UNIQUE` はバイト列を変えず v6〜v8 のまま書かれる（既存
-/// ゴールデンテストに影響しない）。名前の無い旧 v6〜v8 値は decode 時に既定名を
-/// 導出する（[`assign_unique_constraint_names`]）。v10 を知らない旧バイナリは
-/// 「未知のフォーマットバージョン」として fail-closed に拒否する。
+/// v10 で書くのは、少なくとも 1 つの UNIQUE 制約の実名が「全 UNIQUE を名前未指定とみなして
+/// [`derive_unique_constraint_names`] で導出した既定名」と一致せず（[`encode_schema`]）、かつ
+/// `FOREIGN KEY` が既定以外の `MATCH`・遅延属性を 1 件も持たない場合だけ。名前を指定しない UNIQUE は
+/// 既定名と一致するため、`CREATE TABLE`・名前省略の `ALTER TABLE ADD UNIQUE` は v6〜v8 のバイト列のまま
+/// 書かれる。名前の無い旧 v6〜v8 値は decode 時に既定名を導出する（[`assign_unique_constraint_names`]）。
+/// v10 を知らない旧バイナリは「未知のフォーマットバージョン」として fail-closed に拒否する。
 const CATALOG_FORMAT_VERSION_V10: &str = "v10";
 
-/// カタログ v11（TABLE-16/17・TASK-204/205、Issue #1067・#1077 の統合）: v10 の
-/// 上位集合で、UNIQUE の実名（Issue #1067）と `FOREIGN KEY` の既定以外の
-/// `MATCH`（`Full`）・遅延属性（`NotDeferrable` 以外。Issue #1077）の両方を
-/// 1 つのスキーマが同時に持つ場合に使う。本体（`pk:` 行・6 フィールド列行・
-/// 名前付き `uniq:` セクション）は v10 と同一のまま、`fks:` の `fk:` 行のみ
-/// `<col1,...>:<parent_table>:<pcol1,...>:<on_delete>:<on_update>:<match>:<deferral>`
-/// の 7 フィールドへ拡張する（`encode_foreign_key_section` が実際に書く形。
-/// フィールドの意味は v9 の新形式と同じ）。5 フィールド
-/// （`<col1,...>:<parent_table>:<pcol1,...>:<match>:<deferral>`。参照アクション
-/// フィールドを持たない）は Issue #1077 時点で書かれた**旧** v9 バイト列を
-/// 読むための読み取り専用の後方互換形であり（`parse_foreign_key_section`
-/// 参照）、v11 の書き込み形式ではない（codex-review P2 指摘・PR #1147）。
-/// `fks:<k>` は **v11 に限り `k >= 1`
-/// 必須**（既定オプションのみの FK しか無ければ UNIQUE の実名だけを理由に
-/// v10 のバイト列のまま書く。正規形の一意性）。`uniq:<n>` は v10 と同じく
-/// `n >= 1` 必須（この分岐に入るのは UNIQUE の実名を持つ場合のみのため）。
-/// v11 を知らない旧バイナリは「未知のフォーマットバージョン」として fail-closed に
-/// 拒否する（前方互換は持たない）。
+/// カタログ v11（TABLE-16/17）: v10 の上位集合で、UNIQUE の実名と `FOREIGN KEY` の既定以外の
+/// `MATCH`（`Full`）・遅延属性（`NotDeferrable` 以外）の両方を 1 つのスキーマが同時に持つ場合に使う。
+/// 本体（`pk:` 行・6 フィールド列行・名前付き `uniq:` セクション）は v10 と同一で、`fks:` の `fk:` 行のみ
+/// `<col1,...>:<parent_table>:<pcol1,...>:<on_delete>:<on_update>:<match>:<deferral>` の 7 フィールドへ
+/// 拡張する（`encode_foreign_key_section` が実際に書く形。フィールドの意味は v9 の新形式と同じ）。
+/// 参照アクションを持たない 5 フィールドの `fk:` 行は、旧 v9 バイト列を読むための読み取り専用の
+/// 後方互換形で（`parse_foreign_key_section` 参照）、v11 の書き込み形式ではない。
+/// `fks:<k>` は **v11 に限り `k >= 1` 必須**（既定オプションのみの FK しか無ければ UNIQUE の実名だけを
+/// 理由に v10 で書く。正規形の一意性）。`uniq:<n>` は v10 と同じく `n >= 1` 必須。
+/// v11 を知らない旧バイナリは「未知のフォーマットバージョン」として fail-closed に拒否する。
 const CATALOG_FORMAT_VERSION_V11: &str = "v11";
 
 /// カタログ v12（TABLE-22・TASK-233、Issue #1069。設計 F4）: v11 の上位集合。
@@ -4038,7 +3988,7 @@ pub(crate) const MAX_GENERATED_REFERENCED_COLUMNS: usize = MAX_CHECK_REFERENCED_
 /// が候補行の絞り込みに使う唯一の情報源。**P0**: 新しい FK 保持版を追加する際は
 /// 必ずここへ追記すること——見落とすと参照先側の書き込み検査
 /// （`constraint::enforce_referencing_rows_in_txn`）と `DROP TABLE` の依存検査
-/// （`2BP01`）の双方が fail-open になる（advisor 指摘・codex-review 指摘）。
+/// （`2BP01`）の双方が fail-open になる。
 const FK_BEARING_FORMAT_VERSIONS: [&str; 9] = [
     CATALOG_FORMAT_VERSION_V8,
     CATALOG_FORMAT_VERSION_V9,
@@ -4341,7 +4291,7 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "uuid",
     "json",
     "jsonb",
-    // Cursor Bugbot 指摘（PR #1015）: 将来 SQL-23 の `CREATE TABLE` 型名解決で
+    // 将来 SQL-23 の `CREATE TABLE` 型名解決で
     // `ENUM`／`ARRAY` は列型構文のキーワードとして扱われる想定であり、
     // ユーザー定義 ENUM 型名との曖昧さを避けるため予約する。
     "enum",
@@ -4417,9 +4367,8 @@ pub enum CatalogError {
     /// 失敗した。ユーザーが今回渡した入力の構文エラーではなく、ストレージ側の
     /// 破損・想定外の格納状態を示す。`detail` には格納済みバイト列由来の断片
     /// （`cols_line` 等）が含まれ得るため、`Invalid` と区別し、wire クライアントへは
-    /// detail を渡さず汎用メッセージへ丸める（Issue #55 レビュー指摘。
-    /// `.claude/rules/security.md`「不安全な設計」「エラー・ログ経由で他テナントの
-    /// データ・存在情報を漏らさない」対応）。
+    /// detail を渡さず汎用メッセージへ丸める（`.claude/rules/security.md`「不安全な設計」
+    /// 「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」対応）。
     CorruptSchema(String),
     /// 指定したテーブルがカタログに存在しない。
     TableNotFound(String),
@@ -6104,8 +6053,7 @@ fn decode_view_def_body(bytes: &[u8]) -> Result<ViewDef> {
     })
 }
 
-/// [`Storage::create_view`] が保存前に行う `body_sql` の自己検証（codex-review
-/// 指摘・PR #1048）。`sql::allowlist::parse_view_body`（`CREATE VIEW` 構文検証・
+/// [`Storage::create_view`] が保存前に行う `body_sql` の自己検証。`sql::allowlist::parse_view_body`（`CREATE VIEW` 構文検証・
 /// `sql::view::resolve_from` の格納値再検証と同一実装。第 2 のパーサーを
 /// 作らない）で `body_sql` を再トークン化・再パースし、(1) 許可リスト形状
 /// （`SELECT <* | 列名> FROM <relation> [WHERE <単純述語>]`。式項目・UDF 述語は
@@ -8111,32 +8059,23 @@ fn array_param_enum_name(param: &str) -> Result<Option<&str>> {
     }
 }
 
-/// `DEFAULT <literal>` 句（TABLE-16・TASK-204、Issue #904）が宣言する既定値。
-/// [`crate::sql::allowlist::InsertLiteral`] の対応する 3 variant
-/// （`String`／`Number`／`Bool`。`Vector`・`Null` は `DEFAULT` の文法上
-/// 構造的に構築されない）を写した軽量表現で、`row_codec::Value` を直接
-/// 持たない（`Value` は `Real`／`Double` に `f64`/`f32` を持ち `Eq` を
-/// 実装できないため、`ColumnDef` の `Eq` 導出を維持できなくなる）。
+/// `DEFAULT <literal>` 句（TABLE-16）が宣言する既定値。
+/// [`crate::sql::allowlist::InsertLiteral`] の対応する 3 variant（`String`／`Number`／`Bool`。
+/// `Vector`・`Null` は文法上構築されない）を写した軽量表現で、`row_codec::Value` は持たない
+/// （`Value` は `f64`/`f32` を持ち `Eq` を実装できず、`ColumnDef` の `Eq` 導出を維持できないため）。
 ///
-/// `sql::parser::bind_literal_for_column`（省略列への補完・`INSERT`／
-/// `UPDATE`／`UPSERT`・COPY が共有する単一の束縛点）がこの値を実際の列型へ
-/// 束縛する際の型不一致・数値範囲外は通常の `INSERT` リテラルと同じ
-/// エラー分類（`22000`/`22003` 等）で拒否する。カタログ層（本モジュール）は
-/// [`column_default_compatible`] で列型の大分類（テキスト系／数値系／真偽値）
-/// との整合のみを検証し、`sql` 層に依存しない自己完結の防御として持つ
-/// （decode 時・Rust API 直接構築時にも効く多層防御）。
+/// `sql::parser::bind_literal_for_column`（省略列への補完・`INSERT`／`UPDATE`／`UPSERT`・COPY が共有する
+/// 単一の束縛点）が実際の列型へ束縛する際の型不一致・数値範囲外は、通常の `INSERT` リテラルと同じ
+/// エラー分類（`22000`/`22003` 等）で拒否する。カタログ層は [`column_default_compatible`] で列型の大分類
+/// （テキスト系／数値系／真偽値）との整合だけを検証する（decode 時・Rust API 直接構築時にも効く多層防御）。
 ///
-/// `Text` は SQL 文字列リテラルの原文を保持する。`TEXT` 列ではそのまま値になり、
-/// `DATE`／`TIMESTAMP`／`UUID` 列（Issue #1279・#1280・#1281）では `row_codec::default_scalar` が
-/// 列型に従って解釈し、`ENUM` 列（Issue #1282）では語彙に含まれるラベルかを照合する。
-/// 定数 DEFAULT は新 variant を足さず、`compatible_with`・
-/// `column_default_compatible_with_tag`・`row_codec::default_scalar`・
-/// `sql::ddl::add_column_default` の対応表へ同じ形で腕を足して拡張する。
-/// 例外として時刻値関数の DEFAULT（`DEFAULT now()` 系。SQL-37・TABLE-16・Issue #1587、
-/// 設計 D9）だけは評価時刻に依存する揮発性 DEFAULT のため専用 variant
-/// [`ColumnDefault::CurrentTime`] とカタログタグ `c` を持つ（公開 enum への variant 追加は
-/// 破壊的変更）。この variant は構文形のまま保存し、INSERT の省略列補完
-/// （`sql::parser::fill_omitted_columns`）だけが評価する。
+/// `Text` は SQL 文字列リテラルの原文を保持する。`TEXT` 列ではそのまま値、`DATE`／`TIMESTAMP`／`UUID` 列では
+/// `row_codec::default_scalar` が列型に従って解釈し、`ENUM` 列では語彙に含まれるラベルかを照合する。
+/// 定数 DEFAULT の拡張は新 variant を足さず、`compatible_with`・`column_default_compatible_with_tag`・
+/// `row_codec::default_scalar`・`sql::ddl::add_column_default` の対応表へ腕を足す。
+/// 例外の時刻値関数 DEFAULT（`DEFAULT now()` 系。SQL-37・設計 D9）は評価時刻に依存する揮発性のため専用
+/// variant [`ColumnDefault::CurrentTime`] とカタログタグ `c` を持つ（公開 enum への追加は破壊的変更）。
+/// 構文形のまま保存し、INSERT の省略列補完（`sql::parser::fill_omitted_columns`）だけが評価する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnDefault {
     /// 文字列リテラルの原文（`TEXT` 値、または型付き列で列型に従い解釈される）。
@@ -8505,7 +8444,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
     // 上のコメントが述べる「添字直接アクセスを避け明示判定を使う」方針を、
-    // 実際に `[]` を書かない形で徹底する（Issue #904 レビュー指摘）。
+    // 実際に `[]` を書かない形で徹底する。
     // 直前の `is_multiple_of(2)` 検査により `i + 1 < bytes.len()` の間は
     // `get(i)`／`get(i + 1)` が必ず `Some` になるが、`get` を使うことで
     // この不変条件が崩れても panic ではなく `Err` へ倒れる（fail-closed）。
@@ -11432,7 +11371,7 @@ fn decode_nullable_field(ty: &ColumnType, field: &str) -> Result<bool> {
 
 /// 1 列ぶんのカタログ行（`name:tag:param:nullable\n`）を組み立てる。`param` は
 /// [`validate_catalog_param`] を通してから連結する（encode 側の fail-closed。
-/// TABLE-6・codex-review 指摘 PR #999。`catalog_fields` はここまで型定義側の
+/// TABLE-6）。`catalog_fields` はここまで型定義側の
 /// 自己申告であり、decode 側（`validate_catalog_param`・`from_catalog_fields`）が
 /// 要求する文字集合・`:` 非混入を encode 側でも検証してから連結する。将来
 /// `catalog_fields` が区切り文字や空文字を返す型を追加しても、ここで検知して
@@ -11875,9 +11814,9 @@ fn parse_foreign_key_column_list(
 /// 反する）→ 各行の `fk:` 接頭辞・フィールド数（`has_options` なら 7 または
 /// （後方互換の）5、そうでなければ 3）→ 列リスト・テーブル名の識別子形状・
 /// 参照アクション・`MATCH`／遅延属性トークン（TABLE-17・TASK-205、
-/// Issue #1076／#1077）。`has_options` の 5 フィールド形は Issue #1077 時点の
-/// v9（参照アクション追加前）が書いた既存カタログ値の読み取り専用互換パス
-/// （codex-review 指摘対応。`parse_foreign_key_section` 本体のコメント参照）。
+/// Issue #1076／#1077）。`has_options` の 5 フィールド形は参照アクション追加前の
+/// v9 が書いた既存カタログ値の読み取り専用互換パス
+/// （`parse_foreign_key_section` 本体のコメント参照）。
 /// 参照元列の実在・参照先との照合は呼び出し元の [`validate_schema`] が判定する。
 /// 確保は宣言件数（上限検査済み）の範囲に限る。`allow_empty` はカタログ v10
 /// （[`CATALOG_FORMAT_VERSION_V10`]。UNIQUE の実名の有無で選ばれる形式。FK の
@@ -11923,23 +11862,15 @@ fn parse_foreign_key_section<'a>(
         else {
             return Err(format!("malformed foreign key line: {line:?}"));
         };
-        // 参照アクション・`MATCH`／遅延属性フィールド（v9 のみ。TABLE-17・
-        // TASK-205、Issue #1076／#1077）。v8 は 3 フィールド固定のため、ここで
-        // 余剰フィールドが無いことを検証する。
+        // 参照アクション・`MATCH`／遅延属性フィールド（v9 のみ。TABLE-17・TASK-205）。
+        // v8 は 3 フィールド固定のため、ここで余剰フィールドが無いことを検証する。
         //
-        // v9 は `fk:` 行として 2 世代の形式を許容する（後方互換。Issue #1076・
-        // codex-review 指摘対応）: (a) 旧形式（Issue #1077 時点の 5 フィールド。
-        // `MATCH`／遅延属性のみで参照アクションは持たない）、(b) 新形式（本
-        // Issue #1076 が参照アクションを追加した 7 フィールド）。バージョン
-        // 文字列 `v9` を変えずに新形式へ拡張したため、旧形式のまま既に
-        // 永続化済みのカタログ値（本 Issue のマージ前に作成された、既定以外の
-        // `MATCH`／遅延属性を持つスキーマ）を新形式専用のパーサーで読むと
-        // 構造検証エラーで拒否してしまう（fail-closed だが可用性を損なう）。
-        // フィールド数で判別する: 5 番目のフィールドが有るかどうかで、新形式
-        // （`on_delete`・`on_update` を含む）か旧形式（`MATCH`／遅延属性のみ、
-        // 参照アクションは記録されておらず既定の `NoAction`）かが確定する。
-        // `encode_foreign_key_section` は常に新形式（7 フィールド）でのみ書く
-        // ため、旧形式は読み取り専用の互換パスであり正規形の一意性を損なわない。
+        // v9 は `fk:` 行として 2 形式を許容する（後方互換）: (a) 旧形式（5 フィールド。`MATCH`／遅延属性
+        // のみで参照アクションは持たず既定の `NoAction`）、(b) 新形式（`on_delete`・`on_update` を含む
+        // 7 フィールド）。版文字列 `v9` を変えずに拡張したため、旧形式で永続化済みのカタログ値を
+        // 新形式専用のパーサーで読むと可用性を損なう。5 番目のフィールドの有無で判別する。
+        // `encode_foreign_key_section` は常に新形式でのみ書くため、旧形式は読み取り専用の互換パスで
+        // あり正規形の一意性を損なわない。
         let (on_delete, on_update, match_type, deferrability) = if has_options {
             let field1 = fields
                 .next()
@@ -12296,12 +12227,10 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
     let has_unique = !schema.unique_constraints.is_empty();
     let has_check = !schema.checks.is_empty();
     let has_fk = !schema.foreign_keys.is_empty();
-    // v10／v11 選択条件（Issue #1067）: 実名が既定名導出と 1 つでも食い違う
-    // UNIQUE 制約を持つスキーマのみ v10（以上）で書く。名前を明示しない
-    // `CREATE TABLE`・`ALTER TABLE ADD UNIQUE` は常に既定名と一致するため
-    // v6〜v9 のバイト列は変わらない（既存ゴールデンテスト不変。**v9 は #1077 で
-    // 既にリリース済みの意味を持つため、UNIQUE の実名を理由に v9 を再定義しない**。
-    // codex-review／Cursor Bugbot 指摘・Issue #1147）。
+    // v10／v11 選択条件: 実名が既定名導出と 1 つでも食い違う UNIQUE 制約を持つスキーマのみ v10（以上）で
+    // 書く。名前を明示しない `CREATE TABLE`・`ALTER TABLE ADD UNIQUE` は常に既定名と一致するため
+    // v6〜v9 のバイト列は変わらない（**v9 はリリース済みの意味を持つため、UNIQUE の実名を理由に
+    // v9 を再定義しない**）。
     let has_named_unique = has_unique && {
         let columns_per_constraint: Vec<Vec<String>> = schema
             .unique_constraints
@@ -12471,17 +12400,13 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
             encode_generated_section(&mut out, schema)?;
         }
     } else if has_named_unique {
-        // カタログ v10／v11（TABLE-16/17・TASK-204/205、Issue #1067・#1077）:
-        // v8 の上位集合で `uniq:` セクションの `U:` 行が `U:<name>:<cols>` の
-        // 形になる。この枝に入るのは UNIQUE の実名を持つ場合のみ（`has_fk_options`
-        // だけを理由にここへは入らない。**v9 は #1077 でリリース済みの意味を
-        // 保つため、`has_named_unique` を伴わない `has_fk_options` は下の
-        // フォールバック枝で従来どおり v9 のまま書く**。Issue #1147）。
-        // `FOREIGN KEY` が既定以外の `MATCH`・遅延属性を 1 件でも持つ場合のみ
-        // v11（[`CATALOG_FORMAT_VERSION_V11`]。`fk:` 行を 7 フィールドへ拡張。
-        // 5 フィールド形は Issue #1077 時点の旧 v9 バイト列を読むための読み取り
-        // 専用の後方互換形であり、書き込みには使わない。codex-review P2 指摘・
-        // PR #1147）で書き、それ以外は v10 のまま（[`CATALOG_FORMAT_VERSION_V10`]）。
+        // カタログ v10／v11（TABLE-16/17・TASK-204/205）: v8 の上位集合で `uniq:` セクションの `U:` 行が
+        // `U:<name>:<cols>` の形になる。この枝に入るのは UNIQUE の実名を持つ場合のみ（`has_fk_options`
+        // だけを理由にここへは入らない。**v9 はリリース済みの意味を保つため、`has_named_unique` を
+        // 伴わない `has_fk_options` は下のフォールバック枝で従来どおり v9 のまま書く**）。
+        // `FOREIGN KEY` が既定以外の `MATCH`・遅延属性を 1 件でも持つ場合のみ v11
+        // （[`CATALOG_FORMAT_VERSION_V11`]。`fk:` 行を 7 フィールドへ拡張。5 フィールド形は旧 v9 を読む
+        // ための読み取り専用で、書き込みには使わない）で書き、それ以外は v10（[`CATALOG_FORMAT_VERSION_V10`]）。
         out.push_str(if has_fk_options {
             CATALOG_FORMAT_VERSION_V11
         } else {
@@ -12532,27 +12457,14 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
         encode_check_section(&mut out, &schema.checks)?;
         encode_foreign_key_section(&mut out, &schema.foreign_keys, has_fk_options)?;
     } else if has_default || has_unique || has_check || has_fk {
-        // UNIQUE 制約を持つスキーマは v6、それ以外で `DEFAULT` を持つスキーマは
-        // v5 で書く（`PRIMARY KEY` の有無に関わらず）。v6 は v5 と同じ本体
-        // （`pk:` 行・6 フィールドの列行）の後ろに `uniq:` セクションを追記
-        // するだけの上位集合（TABLE-16・TASK-204、Issue #905）。`pk:` 行は `cols:` 行の直後、列行より前に置き、主キー
-        // 宣言が無ければ空のまま書く（`decode_schema_body` はこれを「主キー
-        // なし」と解釈する。v4 の `pk:` 行は非空必須のまま変えない）。
-        // 識別子は `validate_identifier`（`validate_schema` が経由済み）により
-        // `,` を含み得ないため、`,` 区切りとの衝突は起きない。
-        // `CHECK` 制約を持つスキーマは v7（TABLE-16・TASK-204、Issue #906）。
-        // v7 は v6 と同じ本体・`uniq:` セクション（0 件可）の後ろに `checks:`
-        // セクションを追記するだけの上位集合。
-        // `FOREIGN KEY` を持つスキーマは v8（TABLE-17・TASK-205、Issue #907）。
-        // v8 は v7 と同じ本体・`uniq:`／`checks:` セクション（いずれも 0 件可）の
-        // 後ろに `fks:` セクションを追記するだけの上位集合。既定以外の参照
-        // アクション・`MATCH`・遅延属性を 1 件でも持つスキーマは v9
-        // （[`CATALOG_FORMAT_VERSION_V9`]。TABLE-17・TASK-205、Issue #1076／
-        // #1077）——`fks:` セクションの `fk:` 行のみ 7 フィールドへ拡張する
-        // 上位集合。この枝は `!has_named_unique` の場合のみ到達するため
-        // （UNIQUE の実名を持つ場合は上の v10／v11 分岐で処理済み）、
-        // `has_fk_options` だけを理由にここへ来た場合も v9 のバイト列は
-        // #1077／#1076 のまま変えない（Issue #1147）。
+        // 版は上位集合の連鎖で選ぶ。UNIQUE を持てば v6、それ以外で `DEFAULT` を持てば v5（PK の有無は問わない）。
+        // v6 は v5 の本体に `uniq:` を追記する。`pk:` 行は `cols:` 行の直後・列行より前に置き、主キー宣言が
+        // 無ければ空のまま書く（`decode_schema_body` は「主キーなし」と解釈。v4 の `pk:` 行は非空必須のまま）。
+        // 識別子は `validate_identifier` 済みで `,` を含み得ないため区切りと衝突しない。
+        // v7: CHECK（`checks:` を追記）。v8: FOREIGN KEY（`fks:` を追記）。v9（[`CATALOG_FORMAT_VERSION_V9`]）:
+        // 既定以外の参照アクション・`MATCH`・遅延属性を持つ場合で、`fk:` 行のみ 7 フィールドへ拡張する。
+        // この枝は `!has_named_unique` の場合のみ到達する（UNIQUE の実名は上の v10／v11 で処理済み）ため、
+        // `has_fk_options` だけでここへ来た場合の v9 のバイト列は変えない（互換性契約）。
         out.push_str(if has_fk_options {
             CATALOG_FORMAT_VERSION_V9
         } else if has_fk {
@@ -12716,7 +12628,7 @@ fn encode_schema_impl(schema: &TableSchema, require_live: bool) -> Result<Vec<u8
 /// 汎用の `CatalogError::Invalid` を返すため、ここで格納済みデータのデコード失敗
 /// として明示的に読み替える）。呼び出し元（[`TableLookup for Storage`](Storage)）は
 /// この変換を前提に `Invalid`（ユーザー入力の識別子形式不正）と区別して wire_code を
-/// 割り当てる（Issue #55 レビュー指摘）。ENUM 列を含まないカタログ値専用の
+/// 割り当てる。ENUM 列を含まないカタログ値専用の
 /// 簡易ラッパー（[`no_enum_resolver`]）であり、単体テスト（`#[cfg(test)]`）
 /// 専用。production 経路は [`decode_schema_with_resolver`] を txn 由来の
 /// リゾルバ付きで直接呼ぶ。
@@ -13001,11 +12913,10 @@ fn decode_schema_body(
     };
 
     // 残り行を、宣言スロット数（slot_count。上で MAX_COLUMN_COUNT 以下と検証済み）を
-    // 超えない範囲でのみ構築する。旧実装の `lines.collect()` は残り行数が
-    // 宣言列数と無関係に無制限へ膨らむ攻撃入力（大量の短い行）に対して行数比例の
-    // アロケーションを先に行っていたが（.claude/rules/coding-rust.md「untrusted
-    // 入力の扱い」）、本実装は `slot_count` 件目までしか構築しない単一走査へ変更し、
-    // 未知の型タグ・不正な `param` はその列を構築する前に拒否する（Issue #880 D7）。
+    // 超えない範囲でのみ構築する。`lines.collect()` は宣言列数と無関係に行数比例のアロケーションを
+    // 先に行い、攻撃入力（大量の短い行）で無制限に膨らむため使わない（.claude/rules/coding-rust.md
+    // 「untrusted 入力の扱い」）。`slot_count` 件目までしか構築しない単一走査とし、未知の型タグ・
+    // 不正な `param` はその列を構築する前に拒否する。
     // `slot_count` を超える行は「末尾の空行（トレーリング改行）1 行のみ」を
     // 許容し、それ以外は余剰行として拒否する。
     //
@@ -13562,7 +13473,7 @@ pub(crate) fn user_rows_physical_name(table_name: &str) -> String {
 /// 複合キーで、行 `id` の一意性スコープをテナント内に閉じる。異なるテナントは同一の
 /// `id` を独立に保持でき、`crate::tenant::insert_row` の重複検出は自テナントの
 /// 名前空間内だけを見るため、他テナント行の存在有無が `23505` の有無として観測される
-/// 経路が構造的に消える（codex-review P0 指摘・PR #194）。`redb` のタプルキーは
+/// 経路が構造的に消える。`redb` のタプルキーは
 /// 要素順（tenant_id 昇順 → id 昇順）で全順序を持つため、全件走査は従来どおり
 /// 単一の range 走査で列挙できる。
 ///
@@ -13671,8 +13582,7 @@ pub(crate) fn convert_storage_error(e: StorageError) -> CatalogError {
         StorageError::NotFound(id) => CatalogError::RowNotFound(id),
         // `StorageError::ScanLimitExceeded` は `Storage::scan`（無制限走査）と
         // `Storage::scan_batch_log`（バッチ台帳）の 2 経路で共有される単一 variant
-        // （Issue #131・PR #193 codex レビュー PRRT_kwDOUAKASM6cCITT 対応。バッチ台帳専用の
-        // variant を新設する案は公開 enum への破壊的変更にあたるとして差し戻された。詳細は
+        // （バッチ台帳専用の variant は公開 enum への破壊的変更にあたるため新設しない。詳細は
         // `storage.rs::StorageError::ScanLimitExceeded` のドキュメンテーションコメント参照）。
         // `convert_storage_error` はカタログ層（テーブルスコープの `scan_table_page`）
         // からのみ呼ばれ `Storage::scan_batch_log` を経由しないため、ここでは
@@ -13895,7 +13805,7 @@ fn require_row_identity_read(
     Ok(())
 }
 
-/// テーブル単位の世代カウンタ（codex-review P1 指摘対応、PR #266）。キーは論理
+/// テーブル単位の世代カウンタ。キーは論理
 /// テーブル名（[`validate_identifier`] 通過済み）、値は当該テーブルへの書き込み
 /// commit 回数を表す単調増加カウンタ。`crate::storage::GENERATION_TABLE`
 /// （ストレージ全体で任意の write commit ごとに増える世代）とは別テーブルで、
@@ -13905,9 +13815,8 @@ fn require_row_identity_read(
 /// `EngineCore::execute_sql_in_session` の `Statement::Select` アーム参照）の
 /// 可用性契約（「テナント境界を跨いだ通常の書き込みトラフィックで USING PLAN が
 /// 恒常的に拒否されない」）の土台になる。粒度がテーブル単位・全テナント共通
-/// （テナント単位・可視性境界単位への細分化は行わない）であることの設計判断は
-/// Issue #285 で現状維持として確定した。根拠・移行トリガーは
-/// `docs/design/table-generation-rejection-granularity.md` を参照。
+/// （テナント単位・可視性境界単位への細分化は行わない）であることの設計判断は現状維持で、
+/// 根拠・移行トリガーは `docs/design/table-generation-rejection-granularity.md` を参照。
 pub(crate) const TABLE_GENERATION_TABLE: TableDefinition<&str, u64> =
     TableDefinition::new("table_generation");
 
@@ -14151,71 +14060,50 @@ impl Storage {
         Ok(())
     }
 
-    /// テーブル定義（`CATALOG_TABLE` エントリ）と、対応する行ストア
-    /// （`user_rows/{table_name}`）を同一 write txn で削除する `DROP TABLE` 相当の DDL
-    /// （Issue #179。PR #151 レビューで据え置かれた stale `PrefilterIndex` 対策）。
+    /// テーブル定義（`CATALOG_TABLE` エントリ）と対応する行ストア（`user_rows/{table_name}`）を
+    /// 同一 write txn で削除する `DROP TABLE` 相当の DDL。
     ///
     /// 失効契約: `bump_generation_and_commit` 経由で commit するため、drop 前に構築された
-    /// [`crate::rls::PrefilterSnapshot`]／[`crate::core`] の `PrefilterCache` エントリは
-    /// 以後の世代照合でいずれも stale（`RlsError::IndexStale`／キャッシュ破棄）になり、
-    /// 削除済み行・旧スキーマの行に基づく結果を返す経路がない。drop 専用の新たな失効機構は
-    /// 追加しない（世代カウンタへの一本化）。
+    /// [`crate::rls::PrefilterSnapshot`]／[`crate::core`] の `PrefilterCache` エントリは以後の世代照合で
+    /// stale になり、削除済み行・旧スキーマの行に基づく結果を返す経路がない（drop 専用の失効機構は持たない）。
     ///
-    /// 安全性: `create_table`／`alter_table_add_column` と同じく
-    /// [`crate::policy::PolicyContext`] を取らない生の DDL であり、全テナントの行を
-    /// 不可逆に削除する。SQL 表層（`DROP TABLE <table>`。SQL-23・TASK-203、
-    /// Issue #902）は `crate::sql::ddl::require_ddl_permission`（接続単位の
-    /// DDL 実行権限ゲート。既定拒否・`42501`。`CREATE TABLE`〔SQL-23・
-    /// TASK-202、Issue #899〕と共有する単一の判定点）を通過したセッションに
-    /// 限り `crate::sql::ddl::execute_drop_table` 経由で本メソッドへ到達する
-    /// （wire-server 側の付与経路は `crate::sql::mode::SessionState::allow_ddl`
-    /// ドキュメント参照）。
+    /// 安全性: [`crate::policy::PolicyContext`] を取らない生の DDL で、全テナントの行を不可逆に削除する。
+    /// SQL 表層（`DROP TABLE <table>`。SQL-23・TASK-203）は `crate::sql::ddl::require_ddl_permission`
+    /// （接続単位の DDL 実行権限ゲート。既定拒否・`42501`）を通過したセッションに限り
+    /// `crate::sql::ddl::execute_drop_table` 経由で本メソッドへ到達する（付与経路は
+    /// `crate::sql::mode::SessionState::allow_ddl` 参照）。
     ///
-    /// 存在しないテーブル名は `Err(CatalogError::TableNotFound)`、識別子として不正な
-    /// 名前は `Err(CatalogError::Invalid)`（fail-closed。冪等に `Ok` へ丸めない）。
-    /// 行ストア（`user_rows/{table_name}`）は初回挿入まで物理的に未作成のことがあり、
-    /// その場合の `delete_table` は「元々存在しなかった」ことを表す `Ok(false)` を返すため
-    /// エラーにしない。`ROWS_TABLE`（旧・非テーブルスコープ API）・世代テーブルには
-    /// 一切触れない。`operation_id` 台帳（`op_ledger`）は同一トランザクション内で
-    /// [`crate::recovery::ledger::delete_table_in_txn`] により当該テーブル名分を
-    /// 削除する（Issue #226 レビュー対応: drop 後の同名テーブル再作成で旧台帳
-    /// エントリが引き継がれ、正当な書き込みを誤って重複拒否する事故を防ぐ）。
-    /// 分割実行ジョブ表（Issue #1127）の当該テーブル分も同じ理由で同一 txn 内で
-    /// 削除する。
+    /// 存在しないテーブル名は `TableNotFound`、不正な識別子は `Invalid`（fail-closed。冪等に `Ok` へ丸めない）。
+    /// 行ストアは初回挿入まで未作成のことがあり、その場合の `delete_table` は `Ok(false)` を返すためエラーに
+    /// しない。`ROWS_TABLE`・世代テーブルには触れない。`operation_id` 台帳（`op_ledger`）と分割実行ジョブ表の
+    /// 当該テーブル分は、同名テーブル再作成で旧エントリが引き継がれ正当な書き込みを誤って重複拒否する事故を
+    /// 防ぐため、同一 txn 内で削除する（[`crate::recovery::ledger::delete_table_in_txn`]）。
     pub fn drop_table(&self, table_name: &str) -> Result<()> {
-        // 単一表は `drop_tables` の特殊形（TABLE-37 (1)、Issue #1639）。エラー variant・
-        // 同期点の発火回数・世代 bump 回数は従来どおり。
+        // 単一表は `drop_tables` の特殊形（TABLE-37 (1)）。
         self.drop_tables(&[table_name.to_string()], false, DropBehavior::Restrict)
             .map(|_| ())
     }
 
-    /// 複数テーブルを単一 write txn・単一 commit で原子的に削除する
-    /// （`DROP TABLE a, b`。TABLE-37 (1)、Issue #1639）。`sql::ddl::execute_drop_table` が
-    /// DDL 実行権限ゲート通過後に呼ぶ。[`Self::drop_table`] はその単一表版 wrapper。
+    /// 複数テーブルを単一 write txn・単一 commit で原子的に削除する（`DROP TABLE a, b`。TABLE-37 (1)）。
+    /// `sql::ddl::execute_drop_table` が DDL 実行権限ゲート通過後に呼ぶ。[`Self::drop_table`] はその単一表版。
     ///
     /// 3 段階で判定する。いずれかで失敗すれば commit 前の return で txn を破棄し、何も削除しない。
-    /// 1. 解決（記述順）: ビュー／索引名なら `WrongObjectKind`、不在なら `TableNotFound`
-    ///    （`if_exists` なら skip）。エラーの優先順位は記述順で決定的になる。
-    /// 2. 依存（カタログ情報のみ。テナントの行は読まない）: ビュー、または削除対象外の
-    ///    テーブルの `FOREIGN KEY` が対象を参照していれば `DependentViewsExist`／
-    ///    `DependentObjectsStillExist`（記述順で最初の該当表名）。同じ文に並べた名前どうしの
-    ///    参照（自己参照を含む）は数えない。なお判定順は旧単一表版（ビュー依存 → 索引名）から
-    ///    索引名 → 依存に変わるが、索引名・表・ビューは名前空間を共有するため整合した
-    ///    カタログでは観測できない。
-    /// 3. 削除: 各表の行ストア・一意索引・台帳・分割実行ジョブ・キー索引と表世代を処理し、
-    ///    索引宣言は 1 回にまとめる。同期点は commit 直前に 1 回だけ発火する。
+    /// 1. 解決（記述順）: ビュー／索引名なら `WrongObjectKind`、不在なら `TableNotFound`（`if_exists` なら skip）。
+    /// 2. 依存（カタログ情報のみ。テナントの行は読まない）: ビュー、または削除対象外のテーブルの `FOREIGN KEY`
+    ///    が対象を参照していれば `DependentViewsExist`／`DependentObjectsStillExist`（記述順で最初の該当表名）。
+    ///    同じ文に並べた名前どうしの参照（自己参照を含む）は数えない。
+    /// 3. 削除: 各表の行ストア・一意索引・台帳・分割実行ジョブ・キー索引と表世代を処理し、索引宣言は 1 回に
+    ///    まとめる。同期点は commit 直前に 1 回だけ発火する。
     ///
-    /// 重複した名前は初出の 1 回として扱う。全件が `if_exists` で skip された場合は commit
-    /// せず（世代不変）、`dropped == 0` の報告を返す。
+    /// 重複した名前は初出の 1 回として扱う。全件が `if_exists` で skip なら commit せず `dropped == 0` を返す。
     ///
-    /// `behavior`（TABLE-37 (2)(3)、Issue #1641）:
+    /// `behavior`（TABLE-37 (2)(3)）:
     /// - `Restrict`: 上記 2 のとおり、依存があれば `2BP01`。
-    /// - `Cascade`: 列挙層（`dependency::enumerate_drop_dependents_in_txn`）が返した依存する
-    ///   FK 制約（参照元の表は残る）とビューを、根の削除（3）より前に同じ write txn・同じ
-    ///   単一 commit で適用する。適用順は列挙の返した順（依存する側が先）。依存を列挙で
-    ///   正確に判定できない（`conservative`）場合は不可逆な連鎖削除をせず
-    ///   `DependentObjectsStillExist` で拒否する（fail-closed）。連鎖削除した内容は
-    ///   [`DropTablesReport::cascaded`] で返す。FK を外した参照元の表は世代を bump する。
+    /// - `Cascade`: 列挙層（`dependency::enumerate_drop_dependents_in_txn`）が返した依存する FK 制約
+    ///   （参照元の表は残る）とビューを、根の削除（3）より前に同じ txn・単一 commit で適用する（列挙の返した順）。
+    ///   依存を正確に判定できない（`conservative`）場合は不可逆な連鎖削除をせず `DependentObjectsStillExist`
+    ///   で拒否する（fail-closed）。連鎖削除した内容は [`DropTablesReport::cascaded`] で返す。
+    ///   FK を外した参照元の表は世代を bump する。
     pub fn drop_tables(
         &self,
         table_names: &[String],
@@ -15295,27 +15183,23 @@ impl Storage {
         })
     }
 
-    /// 既存テーブルの列名を変更する（`ALTER TABLE ... RENAME [COLUMN] <old> TO <new>`。
-    /// TABLE-38 のポインタ、Issue #1619）。`sql::ddl::execute_alter_table_rename_column`
-    /// が唯一の呼び出し元。
+    /// 既存テーブルの列名を変更する（`ALTER TABLE ... RENAME [COLUMN] <old> TO <new>`。TABLE-38）。
+    /// `sql::ddl::execute_alter_table_rename_column` が唯一の呼び出し元。
     ///
-    /// 行ペイロードは物理スロットの位置で列を持ち列名を含まない
-    /// （[`TableSchema::physical_slots`]）ため、カタログの [`ColumnDef::name`] だけを
-    /// 書き換える O(1) 操作で、行ストアには触れない。墓標（`dropped`）の名前は名前空間に
-    /// 入らないので、DROP 済み列と同名への改名は許可する。判定から書き込みまでを単一の
-    /// write txn で行う（TOCTOU なし）。世代を bump してキャッシュを失効させる。
+    /// 行ペイロードは物理スロットの位置で列を持ち列名を含まない（[`TableSchema::physical_slots`]）ため、
+    /// カタログの [`ColumnDef::name`] だけを書き換える O(1) 操作で、行ストアには触れない。墓標（`dropped`）
+    /// の名前は名前空間に入らないので DROP 済み列と同名への改名は許可する。判定から書き込みまでを単一の
+    /// write txn で行い（TOCTOU なし）、世代を bump してキャッシュを失効させる。
     ///
-    /// 判定順序（決定的）: 識別子検証・予約列（`ProtectedColumn`）→ 表の存在
-    /// （`TableNotFound`）→ 改名元の列の存在（`ColumnNotFound`）→ 改名先が既存の生存列
-    /// （同名への変更を含む。`ColumnAlreadyExists`）→ ビュー定義の追随
-    /// （[`rewrite_views_for_renamed_column_in_txn`]。追随できない形は `0A000`、追随後の
-    /// 本文サイズ超過は `54000`。Issue #1621）。
+    /// 判定順序（決定的）: 識別子検証・予約列（`ProtectedColumn`）→ 表の存在（`TableNotFound`）→
+    /// 改名元の列の存在（`ColumnNotFound`）→ 改名先が既存の生存列（同名を含む。`ColumnAlreadyExists`）→
+    /// ビュー定義の追随（[`rewrite_views_for_renamed_column_in_txn`]。追随できない形は `0A000`、
+    /// 追随後の本文サイズ超過は `54000`）。
     ///
-    /// Issue #1620: PRIMARY KEY・UNIQUE・CHECK・外部キー（子側・親側・自己参照）・索引宣言
-    /// の列参照は同一 txn で新しい名前へ書き換える（制約名は維持）。CHECK の書き換えに
-    /// 失敗した場合は `0A000` で全体を破棄する。列名を含む派生索引（`user_uniq`・
-    /// `key_index`）は同一 txn で失効させ、次の検査で遅延再構築する。親側 FK を持つ
-    /// 他テーブルのスキーマとテーブル世代、索引カタログ世代も更新する。
+    /// PRIMARY KEY・UNIQUE・CHECK・外部キー（子側・親側・自己参照）・索引宣言の列参照は同一 txn で新しい
+    /// 名前へ書き換える（制約名は維持。CHECK の書き換えに失敗したら `0A000` で全体を破棄）。列名を含む
+    /// 派生索引（`user_uniq`・`key_index`）は失効させ、次の検査で遅延再構築する。親側 FK を持つ他テーブルの
+    /// スキーマとテーブル世代、索引カタログ世代も更新する。
     pub(crate) fn alter_table_rename_column(
         &self,
         table_name: &str,
@@ -15567,32 +15451,25 @@ impl Storage {
         confirm_ddl_records_then_note(write_txn, &notes)
     }
 
-    /// 表を改名する（`ALTER TABLE <old> RENAME TO <new>`。TABLE-38 のポインタ、Issue #1623）。
+    /// 表を改名する（`ALTER TABLE <old> RENAME TO <new>`。TABLE-38）。
     /// `sql::ddl::execute_alter_table_rename_table` が唯一の呼び出し元。
     ///
-    /// カタログのエントリ・行ストア（`user_rows/{table}`）・テーブル世代を**単一の write txn**
-    /// で付け替える。行ストアは redb の `rename_table`（マスターツリーのエントリ付け替えのみ。
-    /// 行のコピーなし）で改名するため、物理キー `(tenant_id, id)` がバイト単位で保たれ、
-    /// テナント境界（RLS 相当）はそのまま新しい名前へ移る。commit までに失敗すれば txn ごと
-    /// 破棄され、クラッシュ後に見えるのは旧名か新名のどちらか一方だけになる。
+    /// カタログのエントリ・行ストア（`user_rows/{table}`）・テーブル世代を**単一の write txn**で付け替える。
+    /// 行ストアは redb の `rename_table`（行のコピーなし）で改名するため、物理キー `(tenant_id, id)` が
+    /// 保たれ、テナント境界はそのまま新しい名前へ移る。commit までに失敗すれば txn ごと破棄される。
     ///
-    /// 判定順序（決定的）: 識別子検証 → 表の存在（`TableNotFound`）→ 改名先の衝突（表・ビュー・
-    /// 索引と同じ名前空間。同名への改名を含む。`TableAlreadyExists`）→ ビュー定義の追随
-    /// （[`rewrite_views_for_renamed_table_in_txn`]。単純形は付け替え、評価後射影形は `0A000`、
-    /// 本文超過は `54000`）→ 付け替え。
-    /// 付け替えは自表の制約（制約名は不変。[`TableSchema::rename_table_references`]）・他表から
-    /// 参照される FK（子の世代も bump）・索引宣言の所有テーブル名
-    /// （[`rename_index_def_table_in_txn`]。索引カタログ世代も bump）を同一 txn で追随させる
-    /// （Issue #1624）。
-    /// 改名先に孤児の行テーブルが残っていた場合は統合も削除もせず fail-closed で拒否する。
-    /// 遅延再構築される派生索引（`user_uniq`・`key_index`）は旧名・新名とも掃除し、世代は
-    /// 旧名・新名の両方を進める（旧名のキャッシュ失効と、新名で過去にキャッシュされた
-    /// エントリとの衝突回避）。
+    /// 判定順序（決定的）: 識別子検証 → 表の存在（`TableNotFound`）→ 改名先の衝突（表・ビュー・索引と
+    /// 同じ名前空間。同名への改名を含む。`TableAlreadyExists`）→ ビュー定義の追随
+    /// （[`rewrite_views_for_renamed_table_in_txn`]。評価後射影形は `0A000`、本文超過は `54000`）→ 付け替え。
+    /// 付け替えは自表の制約（制約名は不変）・他表から参照される FK（子の世代も bump）・索引宣言の所有
+    /// テーブル名（[`rename_index_def_table_in_txn`]。索引カタログ世代も bump）を同一 txn で追随させる。
+    /// 改名先に孤児の行テーブルが残っていれば統合も削除もせず fail-closed で拒否する。派生索引
+    /// （`user_uniq`・`key_index`）は旧名・新名とも掃除し、世代も両方進める。
     ///
-    /// `operation_id` 台帳・`last_op`・分割実行ジョブは表名をキーに持つため、旧名から新名へ
-    /// 同一 txn で移す（Issue #1625。[`crate::recovery::ledger::rename_table_in_txn`]）。
-    /// 改名前の `operation_id` を新名で再送すると改名前の記録で判定される（表名を内容ハッシュに
-    /// 含む操作は fail-closed で `22023`）。新名側に残っていた孤児の記録は移送前に掃除する。
+    /// `operation_id` 台帳・`last_op`・分割実行ジョブは表名をキーに持つため、同一 txn で旧名から新名へ移す
+    /// （[`crate::recovery::ledger::rename_table_in_txn`]）。改名前の `operation_id` を新名で再送すると
+    /// 改名前の記録で判定される（表名を内容ハッシュに含む操作は fail-closed で `22023`）。
+    /// 新名側の孤児の記録は移送前に掃除する。
     pub(crate) fn alter_table_rename(
         &self,
         table_name: &str,
@@ -15860,35 +15737,24 @@ impl Storage {
         Ok(())
     }
 
-    /// 既存テーブルへ（任意で名前付きの）UNIQUE 制約を追加する（TABLE-16・
-    /// TASK-204、Issue #905／制約名は Issue #1067）。`name` が `None` のときは
-    /// 設計 D2 の規則で既定名を確定する（[`assign_unique_constraint_names`]）。
-    /// SQL 表層 `ALTER TABLE ... ADD [CONSTRAINT <name>] UNIQUE`
-    /// （`sql::ddl::execute_alter_table_add_unique`）と Rust API
-    /// （[`Self::alter_table_add_unique_constraint`]）の唯一の実装。
+    /// 既存テーブルへ（任意で名前付きの）UNIQUE 制約を追加する（TABLE-16）。`name` が `None` のときは
+    /// 設計 D2 の規則で既定名を確定する（[`assign_unique_constraint_names`]）。SQL 表層
+    /// `ALTER TABLE ... ADD [CONSTRAINT <name>] UNIQUE`（`sql::ddl::execute_alter_table_add_unique`）と
+    /// Rust API（[`Self::alter_table_add_unique_constraint`]）の唯一の実装。
     ///
-    /// 判定順序（設計 D7。fail-closed）: (1) 明示名の識別子妥当性・列リストの
-    /// 構造（空・重複・上限超過）は呼び出し元（構文段）が検証済みの前提 (2)
-    /// テーブル取得（`TableNotFound`） (3) 明示名の衝突（既存 UNIQUE・CHECK・
-    /// FOREIGN KEY 制約名との重複。設計 F1・Issue #1069。
-    /// `ConstraintAlreadyExists`） (4) 制約数上限
-    /// （`ConstraintLimitExceeded`） (5) 名前確定後のスキーマとして
-    /// [`validate_schema`]（未宣言列・対象外型・同一列リスト重複は
-    /// `CatalogError::Invalid`） (6) 対象テーブルの**全行**（`Public`／
-    /// `Private` を問わない。DDL は `PolicyContext` を取らないテーブル単位の
-    /// 共有資源操作であるため）をテナントごとに独立して走査し、いずれかの
-    /// テナント内で新しい制約列の値の組が重複する行が 1 件でもあれば
-    /// `Err(CatalogError::UniqueConstraintViolation)` で拒否する（副作用ゼロ。
-    /// write トランザクションを commit せず破棄する）。テナントを跨いだ同値は
-    /// 許容する。判定は書き込み時の検査点と同じ正準キーで行う
-    /// （[`crate::constraint::table_has_duplicate_unique_key`]）。
+    /// 判定順序（設計 D7。fail-closed）:
+    /// 1. 明示名の識別子妥当性・列リストの構造（空・重複・上限超過）は呼び出し元が検証済みの前提
+    /// 2. テーブル取得（`TableNotFound`）
+    /// 3. 明示名の衝突（既存 UNIQUE・CHECK・FOREIGN KEY 制約名。設計 F1。`ConstraintAlreadyExists`）
+    /// 4. 制約数上限（`ConstraintLimitExceeded`）
+    /// 5. 名前確定後のスキーマとして [`validate_schema`]（未宣言列・対象外型・同一列リスト重複は `Invalid`）
+    /// 6. 対象テーブルの**全行**（`Public`／`Private` を問わない。DDL は `PolicyContext` を取らない共有資源
+    ///    操作）をテナントごとに独立して走査し、いずれかのテナント内で新しい制約列の値の組が重複すれば
+    ///    `UniqueConstraintViolation` で拒否する（副作用ゼロ。commit せず破棄）。テナントを跨いだ同値は許容する。
+    ///    判定は書き込み時の検査点と同じ正準キー（[`crate::constraint::table_has_duplicate_unique_key`]）
     ///
-    /// 成功時は確定した制約名を返す（呼び出し元が省略時の既定名を知る唯一の
-    /// 手段。SQL 表層の `AlterTableAction::AddConstraint` 応答に使う）。
-    ///
-    /// `sql::scalar_index` 等の `(table, PolicyContext)` 可視スナップショット
-    /// 由来の索引は一切流用しない（可視集合はテナント内の部分集合に過ぎず、
-    /// 不可視行の重複を見逃す fail-open になるため）。
+    /// 成功時は確定した制約名を返す。`sql::scalar_index` 等の `(table, PolicyContext)` 可視スナップショット
+    /// 由来の索引は流用しない（可視集合は部分集合で、不可視行の重複を見逃す fail-open になるため）。
     pub fn alter_table_add_named_unique_constraint(
         &self,
         table_name: &str,
@@ -16430,32 +16296,26 @@ impl Storage {
         Ok(AlterApply::Applied)
     }
 
-    /// `ALTER TABLE ... ALTER COLUMN <column> SET／DROP DEFAULT`（TABLE-39 (1)(2)(6) のポインタ、
-    /// Issue #1628）。SQL 表層 `sql::ddl::execute_alter_table_alter_column_set_default`／
-    /// `execute_alter_table_alter_column_drop_default` から呼ばれる唯一の実装で、`default_expr`
-    /// に `Some` で SET、`None` で DROP を表す。変えるのは以後の書き込みで使う INSERT 既定値
-    /// （[`ColumnDef::default_expr`]）だけで、既存行の読み出し時補完値
-    /// （[`ColumnDef::fill_value`]）は変えない（TABLE-39 (1)。ADD COLUMN 時に決めた既存行の
-    /// 見え方を DDL で動かさない）。行ストアは参照しない（O(1)）。
+    /// `ALTER TABLE ... ALTER COLUMN <column> SET／DROP DEFAULT`（TABLE-39 (1)(2)(6)）。SQL 表層
+    /// `sql::ddl::execute_alter_table_alter_column_{set,drop}_default` から呼ばれる唯一の実装で、
+    /// `default_expr` に `Some` で SET、`None` で DROP を表す。変えるのは以後の書き込みで使う INSERT 既定値
+    /// （[`ColumnDef::default_expr`]）だけで、既存行の読み出し時補完値（[`ColumnDef::fill_value`]）は
+    /// 変えない（TABLE-39 (1)）。行ストアは参照しない（O(1)）。
     ///
     /// 判定順序（fail-closed。拒否はすべて commit 前に return し副作用ゼロ）:
-    /// (1) 識別子・保護列名（`ProtectedColumn`） (2) テーブル取得（`TableNotFound`）
-    /// (3) 列取得（`ColumnNotFound`） (4) 列型が呼び出し元の検証時（`expected_ty`）と一致すること
-    /// （SQL 表層が write txn の外で読んだ型で既定値を作るため、並行 DDL による型変更を
-    /// `Invalid` で拒否する TOCTOU 対策） (5) 変更後の `default_expr` が現在値と等しければ冪等に
-    /// 成功（commit・世代 bump なし） (6) VECTOR 列への SET は `Invalid` (7) 変更後スキーマの
-    /// 再検証（[`crate::row_codec::validate_column_default`]・[`validate_schema`]。型適合・
-    /// 長さ・ENUM 語彙・FK 参照アクションの宣言検査〔`ON DELETE／UPDATE SET DEFAULT` で参照される
-    /// NOT NULL 列の DROP DEFAULT や時刻既定値は `InvalidForeignKey`〕）。
+    /// 1. 識別子・保護列名（`ProtectedColumn`）
+    /// 2. テーブル取得（`TableNotFound`）・列取得（`ColumnNotFound`）
+    /// 3. 列型が呼び出し元の検証時（`expected_ty`）と一致すること（並行 DDL による型変更を `Invalid` で
+    ///    拒否する TOCTOU 対策）
+    /// 4. 変更後の `default_expr` が現在値と等しければ冪等に成功（commit・世代 bump なし）
+    /// 5. VECTOR 列への SET は `Invalid`
+    /// 6. 変更後スキーマの再検証（[`crate::row_codec::validate_column_default`]・[`validate_schema`]。
+    ///    FK 参照アクションの宣言検査を含み、`ON DELETE／UPDATE SET DEFAULT` で参照される NOT NULL 列の
+    ///    DROP DEFAULT や時刻既定値は `InvalidForeignKey`）
     ///
-    /// 補完値が時刻値関数のミラー（CREATE TABLE の `DEFAULT now()` 列の旧来表現）の列は、
-    /// `fill_value` を `None` へ落としてから検証する。`ADD COLUMN` は時刻値関数の DEFAULT を
-    /// 拒否するため、`CurrentTime` の補完値は CREATE TABLE 由来に限られ、その列の全行は物理的に
-    /// 値を持つので補完値は参照されない（そもそも時刻値関数は読み出し時に実体化できない）。
-    /// 定数のミラーは `fill_value` を変えない。
-    ///
-    /// 成功時はカタログを更新し世代を bump する。食い違い（`fill_value != default_expr`）が生じた
-    /// スキーマはカタログ v14 で永続化される。
+    /// 補完値が時刻値関数のミラー（CREATE TABLE の `DEFAULT now()` 列）の列は、`fill_value` を `None` へ
+    /// 落としてから検証する（全行が物理的に値を持つため補完値は参照されない）。定数のミラーは変えない。
+    /// 成功時はカタログを更新し世代を bump する。`fill_value != default_expr` のスキーマは v14 で永続化される。
     pub fn alter_table_set_default_expr(
         &self,
         table_name: &str,
@@ -16574,41 +16434,26 @@ impl Storage {
         Ok(AlterApply::Applied)
     }
 
-    /// 既存テーブルへ（任意で名前付きの）CHECK 制約を追加する（TABLE-16・
-    /// TASK-204、Issue #1068）。SQL 表層 `ALTER TABLE ... ADD [CONSTRAINT <name>]
-    /// CHECK (<述語>)`（`sql::ddl::execute_alter_table_add_check`）の唯一の実装。
-    /// `pub(crate)`（CHECK は `CheckConstraint`／`with_checks`／
-    /// `sql::check_constraint::validate_and_build` がいずれも `pub(crate)` で、
-    /// `CREATE TABLE` にも公開 Rust API が無い既存方針に合わせる。任意の SQL
-    /// テキストを公開 API から差し込ませない）。
+    /// 既存テーブルへ（任意で名前付きの）CHECK 制約を追加する（TABLE-16。SQL 表層
+    /// `ALTER TABLE ... ADD [CONSTRAINT <name>] CHECK (<述語>)`〔`sql::ddl::execute_alter_table_add_check`〕
+    /// の唯一の実装）。`pub(crate)`: `CheckConstraint`／`with_checks` 等が `pub(crate)` で
+    /// `CREATE TABLE` にも公開 Rust API が無い方針に合わせ、任意の SQL テキストを公開 API から差し込ませない。
     ///
-    /// 判定順序（設計 D5。fail-closed。データに依存するのは最後の既存行走査
-    /// のみ）: (1) テーブル取得（`TableNotFound`） (2) 明示名の衝突（既存
-    /// UNIQUE・CHECK 制約名との重複。`ConstraintAlreadyExists`） (3) CHECK
-    /// 件数上限（`ConstraintLimitExceeded`） (4) **write txn 内で取得した
-    /// スキーマ**に対する意味論検証
-    /// （[`crate::sql::check_constraint::build_check_constraint`]。束縛・禁止
-    /// 要素・参照列抽出・正規化レンダリング・往復一致。スナップショットではなく
-    /// in-txn のスキーマで検証することで、検証と追加の間に `DROP COLUMN` 等が
-    /// 挟まる TOCTOU を防ぐ） (5) 名前確定（明示名、または省略時は設計 D2 の
-    /// 既定名——既存 UNIQUE 実名 ∪ 既存 CHECK 実名 ∪ 既存 FOREIGN KEY 実名を
-    /// 避けて解決する。FOREIGN KEY 名も同じテーブル単位の名前空間を共有する
-    /// ため〔設計 F1。TABLE-22・TASK-233、Issue #1069。`alter_table_add_
-    /// named_unique_constraint`／`alter_table_add_foreign_key` の対称
-    /// チェックと同じ判定〕）
-    /// (6) 追加後スキーマの `validate_schema`（`encode_schema` 内）
-    /// (7) **新しい CHECK 1 件だけ**をコンパイルして対象テーブルの既存行
-    /// **全件**（全テナント・`Public`／`Private` を問わない。DDL はテナント
-    /// 横断の共有資源を変更する操作のため `PolicyContext` を取らない）を走査し
-    /// （[`crate::constraint::validate_existing_rows_for_check`]）、違反が
-    /// あれば `CheckViolation`（`23514`）、評価自体の失敗（0 除算等）は
-    /// `CheckEvaluationFailed` をそのまま透過する（オーナー判断 2026-09-28・
-    /// Issue #1075 と同じ契約）。(4)〜(7) いずれの拒否も write txn を commit
-    /// せず破棄するため、カタログ・世代・行のいずれにも痕跡を残さない。
+    /// 判定順序（設計 D5。fail-closed。データに依存するのは最後の既存行走査のみ）:
+    /// 1. テーブル取得（`TableNotFound`）
+    /// 2. 明示名の衝突（既存 UNIQUE・CHECK 制約名。`ConstraintAlreadyExists`）・CHECK 件数上限
+    ///    （`ConstraintLimitExceeded`）
+    /// 3. **write txn 内で取得したスキーマ**に対する意味論検証
+    ///    （[`crate::sql::check_constraint::build_check_constraint`]。検証と追加の間に `DROP COLUMN` 等が
+    ///    挟まる TOCTOU を防ぐ）
+    /// 4. 名前確定（明示名、または省略時は設計 D2 の既定名。既存 UNIQUE・CHECK・FOREIGN KEY の実名を避ける）
+    /// 5. 追加後スキーマの `validate_schema`（`encode_schema` 内）
+    /// 6. **新しい CHECK 1 件だけ**で対象テーブルの既存行**全件**（全テナント・`Public`／`Private` を問わない。
+    ///    DDL はテナント横断の共有資源を変更するため `PolicyContext` を取らない）を走査し
+    ///    （[`crate::constraint::validate_existing_rows_for_check`]）、違反は `CheckViolation`（`23514`）、
+    ///    評価自体の失敗（0 除算等）は `CheckEvaluationFailed` をそのまま透過する
     ///
-    /// 成功時は確定した制約名を返す（呼び出し元が省略時の既定名を知る唯一の
-    /// 手段。`AddConstraint` 応答に使う。UNIQUE の
-    /// [`Self::alter_table_add_named_unique_constraint`] と同じ設計）。
+    /// 3〜6 の拒否は commit せず破棄し痕跡を残さない。成功時は確定した制約名を返す。
     pub(crate) fn alter_table_add_check_constraint(
         &self,
         table_name: &str,
@@ -16756,36 +16601,26 @@ impl Storage {
         Ok(confirmed_name)
     }
 
-    /// 既存テーブルへ（任意で名前付きの）`FOREIGN KEY` 制約を追加する
-    /// （TABLE-22・TASK-233、Issue #1069。SQL 表層
-    /// `ALTER TABLE ... ADD [CONSTRAINT <name>] FOREIGN KEY (...) REFERENCES ...`
-    /// の実行本体。`pub(crate)`: 宣言面は SQL 表層のみで、`ForeignKeyDef::new`・
-    /// `with_foreign_keys` が crate 内限定のため。設計 F11）。`name` が `None`
-    /// のときは設計 F2 の規則で既定名を確定する
-    /// （[`assign_foreign_key_constraint_names`]）。
+    /// 既存テーブルへ（任意で名前付きの）`FOREIGN KEY` 制約を追加する（TABLE-22。SQL 表層
+    /// `ALTER TABLE ... ADD [CONSTRAINT <name>] FOREIGN KEY (...) REFERENCES ...` の実行本体）。
+    /// `pub(crate)`: 宣言面は SQL 表層のみで、`ForeignKeyDef::new`・`with_foreign_keys` が crate 内限定のため。
+    /// `name` が `None` のときは設計 F2 の規則で既定名を確定する（[`assign_foreign_key_constraint_names`]）。
     ///
     /// 判定順序（設計 F7。fail-closed）:
-    /// 1. 明示名の識別子妥当性・宣言の構造は呼び出し元（構文段）が検証済みの
-    ///    前提
+    /// 1. 明示名の識別子妥当性・宣言の構造は呼び出し元（構文段）が検証済みの前提
     /// 2. 対象テーブル（子）の取得（`TableNotFound`）
-    /// 3. 明示名の衝突（既存 UNIQUE・CHECK・FOREIGN KEY 制約名との重複。
-    ///    設計 F1。`ConstraintAlreadyExists`）
+    /// 3. 明示名の衝突（既存 UNIQUE・CHECK・FOREIGN KEY 制約名。`ConstraintAlreadyExists`）
     /// 4. FK 件数上限（`ConstraintLimitExceeded`）
-    /// 5. 参照先の解決（ビュー・索引なら `WrongObjectKind`、不在なら
-    ///    `TableNotFound`。自己参照は変更前の子スキーマ自身を親として解決する
-    ///    ——親の列・主キー・UNIQUE 制約は今回の FK 追加で変わらないため）・
-    ///    `resolve_foreign_key_target` の照合（`InvalidForeignKey`）
+    /// 5. 参照先の解決（ビュー・索引なら `WrongObjectKind`、不在なら `TableNotFound`。自己参照は変更前の
+    ///    子スキーマ自身を親として解決する）と `resolve_foreign_key_target` の照合（`InvalidForeignKey`）
     /// 6. 名前確定後の更新後スキーマとして `validate_schema`
-    /// 7. 索引衛生（子表・親表の stale 索引を検証**前**に捨てる。§3.4・
-    ///    P0。`key_index::prune_unneeded_indexes_in_txn`）
-    /// 8. 対象テーブルの**全テナント**の既存行を、各テナント内に閉じた判定で
-    ///    検証する（[`crate::constraint::verify_new_foreign_key_all_tenants_in_txn`]。
-    ///    1 行でも違反があれば `Err(CatalogError::ForeignKeyViolation)` で
-    ///    副作用ゼロに拒否する。RLS-9・RLS-10 (c)）
-    /// 9. カタログを書き換えて子テーブルの世代を bump する。
+    /// 7. 索引衛生（子表・親表の stale 索引を検証**前**に捨てる。`key_index::prune_unneeded_indexes_in_txn`）
+    /// 8. 対象テーブルの**全テナント**の既存行を各テナント内に閉じた判定で検証する
+    ///    （[`crate::constraint::verify_new_foreign_key_all_tenants_in_txn`]。RLS-9・RLS-10 (c)）。
+    ///    違反が 1 行でもあれば `ForeignKeyViolation` で副作用ゼロに拒否する
+    /// 9. カタログを書き換えて子テーブルの世代を bump する
     ///
-    /// 成功時は確定した制約名を返す（`alter_table_add_named_unique_constraint`
-    /// と同じ契約。SQL 表層の `AlterTableAction::AddConstraint` 応答に使う）。
+    /// 成功時は確定した制約名を返す（`alter_table_add_named_unique_constraint` と同じ契約）。
     pub(crate) fn alter_table_add_foreign_key(
         &self,
         table_name: &str,
@@ -17115,8 +16950,7 @@ impl Storage {
         // （UNIQUE 削除で他表の FK が UNIQUE 列を参照しうる）と「この表自身が
         // 宣言する FOREIGN KEY の子側索引」の両方を含む（`required_key_index_
         // names_in_txn` 参照。子側索引を見落とすと、今回削除した制約とは無関係な
-        // 他の FOREIGN KEY の子側索引まで巻き添えで削除する fail-open になる。
-        // Cursor codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6muWhg`）。
+        // 他の FOREIGN KEY の子側索引まで巻き添えで削除する fail-open になる）。
         // FOREIGN KEY 削除時は削除した FK の参照先（親）表側も同様に対象にする。
         let required_self = required_key_index_names_with(write_txn, table_name, true)?;
         crate::key_index::prune_unneeded_indexes_with(write_txn, table_name, &required_self, true)?;
@@ -17894,37 +17728,20 @@ impl Storage {
         Ok(())
     }
 
-    /// `CREATE VIEW <name> AS <body>`（TABLE-18・SQL-23・TASK-205、Issue #909）の
-    /// 永続化。呼び出し元（`sql::ddl::execute_create_view`）は許可リスト検証
-    /// （`sql::allowlist::validate_create_view_tokens`）を通過した `name`・
-    /// `base_relation`・`body_sql` を渡す（カタログ照会自体はここで初めて行う。
-    /// 構文検証段はカタログを一切照会しない契約）。
+    /// `CREATE VIEW <name> AS <body>`（TABLE-18・SQL-23）の永続化。呼び出し元
+    /// （`sql::ddl::execute_create_view`）は許可リスト検証（`validate_create_view_tokens`）を通過した
+    /// `name`・`base_relation`・`body_sql` を渡す（構文検証段はカタログを照会しない契約）。
     ///
-    /// `body_sql` はこのメソッド自身も [`parse_view_body`]（`CREATE VIEW` 構文
-    /// 検証・`sql::view::resolve_from` の再検証と同一実装）で再検証し、`FROM`
-    /// が指す名前が `base_relation` と一致することを保存前に確認する
-    /// （codex-review 指摘・PR #1048: 本メソッドは `pub fn` の Rust API であり、
-    /// SQL 表層の `validate_create_view_tokens`〔`body_sql` を必ず
-    /// `render_view_body(parsed)` として `base_relation` と対応づけて生成する〕
-    /// を経由しない呼び出し元が、`body_sql` の実際の `FROM` と食い違う
-    /// `base_relation`・許可リスト外の形状〔式項目・UDF 述語〕を持つ定義を
-    /// そのまま永続化できてしまっていた。`sql::view::resolve_from` は列公開
-    /// 判定を `body_sql` の投影から、連鎖の探索先を `base_relation` から
-    /// それぞれ独立に読むため、この食い違いは「`body_sql` が宣言する列は
-    /// 実際には別の関係に対して検証されたものではない」という列スコープ契約
-    /// 〔`sql::view::check_columns_within_view`〕の前提を静かに破る）。
+    /// `body_sql` は本メソッド自身も [`parse_view_body`] で再検証し、`FROM` が指す名前が
+    /// `base_relation` と一致することを保存前に確認する。本メソッドは `pub fn` の Rust API で、SQL 表層の
+    /// 検証を経由しない呼び出し元が食い違う定義を永続化すると、`sql::view::check_columns_within_view` の
+    /// 列スコープ契約の前提（`body_sql` が宣言する列は `base_relation` に対して検証済み）が静かに破れるため。
     ///
-    /// 判定順序（同一 write txn 内。TOCTOU 回避）: `body_sql` の構文・
-    /// 参照先一致検証（`Err(Invalid)`）→ 名前空間の衝突
-    /// （[`CATALOG_TABLE`]／[`VIEWS_TABLE`] のいずれか。`Err(TableAlreadyExists)`）
-    /// → 参照先の存在・ネスト深さ（[`resolve_reference_depth_in_txn`]。参照先
-    /// 不存在は `Err(TableNotFound)`、深さ超過は `Err(ViewLimitExceeded)`）→
-    /// 登録件数上限（`Err(ViewLimitExceeded)`）→ 保存。
-    ///
-    /// 自己参照（`CREATE VIEW v AS ... FROM v`）は `base_relation == name` が
-    /// [`CATALOG_TABLE`]・[`VIEWS_TABLE`] のいずれにも存在しない（`name` は
-    /// この時点でまだ登録されていない）ことから構造的に `TableNotFound` へ
-    /// 落ち、何も永続化されない。行ストア・世代カウンタは持たないため
+    /// 判定順序（同一 write txn 内。TOCTOU 回避）: 構文・参照先一致（`Err(Invalid)`）→ 名前空間の衝突
+    /// （[`CATALOG_TABLE`]／[`VIEWS_TABLE`]。`Err(TableAlreadyExists)`）→ 参照先の存在・ネスト深さ
+    /// （[`resolve_reference_depth_in_txn`]。`Err(TableNotFound)`／`Err(ViewLimitExceeded)`）→
+    /// 登録件数上限（`Err(ViewLimitExceeded)`）→ 保存。自己参照は `name` が未登録のため
+    /// `TableNotFound` に落ち、何も永続化されない。行ストア・世代カウンタは持たないため
     /// [`bump_table_generation_in_txn`] は呼ばない。
     pub fn create_view(&self, name: &str, base_relation: &str, body_sql: &str) -> Result<()> {
         self.create_view_with_column_aliases(name, base_relation, body_sql, &[])
@@ -19136,30 +18953,20 @@ impl Storage {
 
     /// テーブルスコープで 1 行挿入する（TASK-146、対象ビヘイビア: EXT-1, EXT-2）。
     ///
-    /// カタログからのスキーマ取得・次元検証・行書き込みを単一の write トランザクション内で
-    /// 行うことで、並行する DDL（`alter_table_add_column` 等）との整合を確保する。
-    /// テーブル不存在・次元不一致は fail-closed に `Err` で拒否する（security.md
-    /// 「不安全な設計」）。`VECTOR` 列を持たないテーブルは embedding が空（dim 0）の
-    /// ときのみ受理し、非空 embedding は同様に `Err`（Issue #995・
-    /// [`TableSchema::validate_row_embedding_dim`] 参照）。
+    /// スキーマ取得・次元検証・行書き込みを単一の write トランザクション内で行い、並行する DDL
+    /// との整合を確保する。テーブル不存在・次元不一致は fail-closed に `Err` で拒否する。
+    /// `VECTOR` 列を持たないテーブルは embedding が空（dim 0）のときのみ受理する
+    /// （[`TableSchema::validate_row_embedding_dim`] 参照）。
     ///
-    /// `pub(crate)`: 本メソッドはテナント境界チェック（`PolicyContext::is_owner`）を
-    /// 一切行わない生の書き込み経路であり、クレート外（wire-server・結合テスト等）へ
-    /// 公開するとテナント境界を完全に迂回できてしまう（codex-review P0 指摘・PR #194。
-    /// security.md P0「テナント分離の検査を外す/緩める/バイパス経路を作らない」）。
-    /// クレート外・テストからの新規行投入は [`crate::tenant::insert_row`]（テナント境界付き
-    /// 書き込みガード。TASK-95・RECOVER-4）を経由すること。
+    /// `pub(crate)`: テナント境界チェック（`PolicyContext::is_owner`）を一切行わない生の書き込み経路で、
+    /// クレート外へ公開するとテナント境界を迂回できる（security.md P0）。クレート外・テストからの新規行投入は
+    /// [`crate::tenant::insert_row`]（テナント境界付き書き込みガード。TASK-95・RECOVER-4）を経由すること。
     ///
-    /// `#[cfg(test)]`: 現状の呼び出し元はすべて各モジュールの `#[cfg(test)]`
-    /// ユニットテスト（`arena.rs`・`core.rs`・`rls.rs`・本ファイルの `tenant.rs`）のみ
-    /// （Issue #1078。以前は `#[cfg_attr(not(test), allow(dead_code))]` で dead_code lint
-    /// を黙殺していたが、`#[cfg(test)]` によりテスト専用であることをコンパイル構成で
-    /// 保証する）。本メソッドは [`crate::constraint::enforce_row_constraints_in_txn`]
-    /// （TABLE-16・TABLE-17 の検査点）を経由しないため、
-    /// `reject_constrained_table_for_raw_write` が主キー・UNIQUE・CHECK・FOREIGN KEY
-    /// のいずれかを宣言したテーブルへの書き込みを fail-closed に拒否する（制約違反状態を
-    /// 意図せず作れてしまう経路を塞ぐ）。制約付きテーブルへの投入は
-    /// [`crate::tenant::insert_row`]（検査点経由）を使うこと。
+    /// `#[cfg(test)]`: 呼び出し元は各モジュールの `#[cfg(test)]` ユニットテストのみで、テスト専用で
+    /// あることをコンパイル構成で保証する。[`crate::constraint::enforce_row_constraints_in_txn`] を
+    /// 経由しないため、`reject_constrained_table_for_raw_write` が主キー・UNIQUE・CHECK・FOREIGN KEY
+    /// のいずれかを宣言したテーブルへの書き込みを fail-closed に拒否する。制約付きテーブルへの投入は
+    /// [`crate::tenant::insert_row`] を使うこと。
     #[cfg(test)]
     pub(crate) fn insert_row_into_table(
         &self,
@@ -19199,11 +19006,11 @@ impl Storage {
     /// 1 行でもスキーマ取得・次元検証・エンコードに失敗した場合、write トランザクションは
     /// commit されずに破棄されるため（`redb::WriteTransaction` の drop 契約）、全体が
     /// 未反映のまま拒否される。空スライスの場合も write トランザクション内でカタログ上の
-    /// テーブル存在を確認してから成功を返す（レビュー指摘対応: `rows.is_empty()` を
+    /// テーブル存在を確認してから成功を返す（`rows.is_empty()` を
     /// 存在確認より先に判定すると、存在しないテーブルへの空バッチ挿入が `Ok(())` になり
     /// 「テーブル不存在は fail-closed に `Err`」という契約を空バッチで迂回できてしまう）。
     ///
-    /// `pub(crate)`（codex-review P0 指摘・PR #194 対応）: 本メソッドはテナント境界
+    /// `pub(crate)`: 本メソッドはテナント境界
     /// チェックを一切行わない生の書き込み経路で、クレート外へ公開すると任意の
     /// `tenant_id` 名義での書き込み・既存行の上書きが可能になる
     /// （security.md P0「テナント分離の検査を外す/緩める/バイパス経路を作らない」）。
@@ -19273,7 +19080,7 @@ impl Storage {
     /// fail-closed に `Err`。`VECTOR` 列を持たないスキーマでは embedding を空
     /// として扱う（Issue #995）。
     ///
-    /// `pub(crate)`（codex-review P0 指摘・PR #194 対応）: [`Self::insert_rows_into_table`]
+    /// `pub(crate)`: [`Self::insert_rows_into_table`]
     /// と同じ理由でクレート外へは公開しない（`tenant_id` を引数で受け取る生の経路）。
     /// クレート外・テストからの型付き行投入は [`crate::tenant::insert_typed_row`]
     /// （`PolicyContext` から `tenant_id` を導出するガード付き API）を経由すること。
@@ -19438,7 +19245,7 @@ impl Storage {
         } else {
             require_legacy_row_identity_read(&read_txn, table_name)?;
         }
-        // `limit == 0` の早期 return は存在確認より後に置く（レビュー指摘対応: 先に
+        // `limit == 0` の早期 return は存在確認より後に置く（先に
         // 判定すると、存在しないテーブルへの limit=0 走査が空ページで成功してしまい、
         // 「テーブル不存在は fail-closed に `Err`」という契約を迂回できてしまう）。
         if limit == 0 {
@@ -19526,8 +19333,8 @@ impl TableLookup for Storage {
     }
 
     /// `sql::allowlist` の WITH 事前検証（どこからも参照されない leaf CTE）が
-    /// 実テーブル直下の列存在を検査するために呼ぶ（Issue #928 レビュー指摘。
-    /// `TableLookup::table_columns` のドキュメント参照）。`sql::parser::
+    /// 実テーブル直下の列存在を検査するために呼ぶ（`TableLookup::table_columns` の
+    /// ドキュメント参照）。`sql::parser::
     /// bind_projection` が受理する投影列名の集合と一致させる: 生存列（`ALTER
     /// TABLE DROP COLUMN` 済みの列は `get_table_schema` の時点で既に除外
     /// 済み）の実カラム名に加え、スキーマが実カラム `id` を宣言していなければ
@@ -19996,7 +19803,7 @@ pub(crate) struct InternalTables {
     has_sequences: bool,
 }
 
-/// 内部表の存在確認を `list_tables` の 1 回の走査で行う（Issue #3633 のレビュー指摘。`ReadSource::open_table` は
+/// 内部表の存在確認を `list_tables` の 1 回の走査で行う（`ReadSource::open_table` は
 /// 表ごとに走査するため、点照会ごとに最大 3 回の全件探索になる。呼び出し側が名前解決の呼び出しごとに 1 回だけ呼ぶ）。
 pub(crate) fn internal_tables_in(write_txn: &redb::WriteTransaction) -> Result<InternalTables> {
     use redb::TableHandle;
@@ -20238,7 +20045,7 @@ fn list_tables_with(
 /// 同じ想定で読み飛ばし、宣言列数ぶんの列行のみを検査する。
 /// 破損したカタログ値（UTF-8 でない・ヘッダ不正・列行のフィールド数不整合・
 /// 宣言列数に満たない等）は fail-closed で `Err(CatalogError::CorruptSchema)`
-/// として伝播する（codex-review P1 指摘・Issue #890: 破損を「依存なし」に
+/// として伝播する（破損を「依存なし」に
 /// 丸めると `drop_enum_type` が実際には参照されている ENUM 型を削除できて
 /// しまう。`decode_schema_body` と同じ fail-closed 方針をここでも徹底する）。
 #[cfg(test)]
@@ -20382,7 +20189,7 @@ fn catalog_value_references_any_enum_type(
     // （重複列・未知列の検証。`validate_schema` 経由）の 2 段で検証される。
     // この軽量パーサーは列行を読む前に pk 行の構造だけを検証し（要素数上限・
     // 各要素の非空・識別子妥当性）、重複列・未知列の判定は列行を読み終えて
-    // 実在する列名の集合が判明してから行う（codex-review P1 指摘・PR #1050:
+    // 実在する列名の集合が判明してから行う（
     // 接頭辞と非空だけの軽量チェックでは、重複列・未知列・空要素等を含み
     // `decode_schema_body`／`validate_schema` なら `CorruptSchema` で拒否する
     // はずの壊れた v4 カタログでも、ENUM 参照列が無ければ「依存なし」に
@@ -20440,8 +20247,8 @@ fn catalog_value_references_any_enum_type(
 
     let mut found = false;
     // v5 の「DEFAULT 0 件のカタログを拒否する」不変条件（`decode_schema_body`
-    // 側。TABLE-16・TASK-204、Issue #904）をこの軽量パーサーでも敷く
-    // （codex-review P1 指摘・Issue #904・PR #1051: v5 分岐が `default`
+    // 側。TABLE-16・TASK-204）をこの軽量パーサーでも敷く
+    // （v5 分岐が `default`
     // フィールドの存在確認のみで内容を検証しないと、DEFAULT を 1 件も
     // 持たない・不正なタグ／16 進文字列／型不一致の default を持つ壊れた
     // v5 カタログでも ENUM 参照だけを見て「依存なし」に丸められ、
@@ -20473,7 +20280,7 @@ fn catalog_value_references_any_enum_type(
         let is_live = if has_state_field {
             // v3 の 5 番目フィールドは `state`（"L"＝生存／"D"＝削除済み）。
             // `decode_schema_body` の state 検証（"L"／"D" 以外は拒否）と同じ
-            // 契約をここでも徹底する（codex-review P1 指摘・PR #1045: フィールドの
+            // 契約をここでも徹底する（フィールドの
             // 存在だけを見て値を検証しないと、不正な state 値を持つ破損カタログ値が
             // 「依存なし」に丸められ `drop_enum_type` が破損カタログを残したまま
             // ENUM 型を削除できてしまう）。
@@ -20496,8 +20303,7 @@ fn catalog_value_references_any_enum_type(
         };
         // v5 の 6 番目フィールドは `default`。この軽量パーサーは依存判定に
         // 値を直接使わないが、`decode_schema_body` と同じ fail-closed 方針を
-        // 徹底するため内容も検証する（codex-review P1 指摘・Issue #904・
-        // PR #1051）: 墓標（`is_live == false`）は必ず `-`、生存列は
+        // 徹底するため内容も検証する: 墓標（`is_live == false`）は必ず `-`、生存列は
         // `ColumnDefault::decode_catalog_field`（未知タグ・不正 16 進・不正
         // UTF-8 を拒否する既存デコーダ）でデコードしたうえ、列の型タグと
         // 大分類が整合すること（`ColumnDefault::compatible_with` の判定基準を
@@ -20568,8 +20374,7 @@ fn catalog_value_references_any_enum_type(
         // 列名の重複は `validate_schema`（生存列同士のみを対象とする一意性
         // 検証）が拒否する不変条件であり、この軽量パーサーでも同じ契約を
         // 敷いておかないと、ENUM 未参照列を重複させただけの壊れた v4/v3
-        // カタログが「依存なし」に丸められうる（同種の fail-closed 徹底。
-        // codex-review P1 指摘・PR #1050）。
+        // カタログが「依存なし」に丸められうる（同種の fail-closed 徹底）。
         if is_live && !seen_names.insert(name) {
             return Err(CatalogError::CorruptSchema(format!(
                 "duplicate column name: {name:?}"
@@ -20602,7 +20407,7 @@ fn catalog_value_references_any_enum_type(
         // 名前自体を使わないが、`validate_schema`（`decode_schema_body` 経由）が
         // 課す「UNIQUE 名と CHECK 名はテーブル単位の名前空間を共有する」不変条件
         // （設計 D1・Issue #1067）をここでも徹底するため名前を保持する
-        // （codex-review P2 指摘・PR #1147: 名前を捨てると、`decode_schema_body`／
+        // （名前を捨てると、`decode_schema_body`／
         // `validate_schema` が同名衝突として拒否するはずの壊れた v10／v11
         // カタログが本関数だけ「依存なし」に丸められ、ENUM 依存判定の
         // fail-closed 判定が `validate_schema` 側と食い違う）。
@@ -20682,8 +20487,7 @@ fn catalog_value_references_any_enum_type(
 
     // pk 行の参照整合性は生存列名の集合が確定した後でしか判定できないため、
     // 列行を読み終えた後にまとめて検証する（`validate_primary_key` の
-    // 「重複なし・生存列に存在する」契約と同じ。codex-review P1 指摘・
-    // PR #1050）。
+    // 「重複なし・生存列に存在する」契約と同じ）。
     if let Some(pk_cols) = pk_cols {
         let mut pk_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for name in &pk_cols {
@@ -20701,9 +20505,9 @@ fn catalog_value_references_any_enum_type(
     }
 
     // v5 なのに DEFAULT 0 件は形式の一意性に反する（`decode_schema_body` と
-    // 同じ不変条件。TABLE-16・TASK-204、Issue #904）。ここで拒否しないと、
+    // 同じ不変条件。TABLE-16・TASK-204）。ここで拒否しないと、
     // この不変条件に違反する壊れた v5 カタログが本関数だけ「依存なし」を
-    // 返し続ける（codex-review P1 指摘・Issue #904・PR #1051）。
+    // 返し続ける。
     // v6 は UNIQUE 制約の有無で選ばれる形式であり DEFAULT 0 件でも正当なため、
     // この不変条件は v5 に限る（`decode_schema_body` と同じ）。
     if is_v14 && !seen_fill_divergence {
@@ -20751,9 +20555,9 @@ fn catalog_value_references_any_enum_type(
     }
 
     // UNIQUE 制約名と CHECK 制約名はテーブル単位の名前空間を共有する
-    // （`validate_schema` と同じ契約。設計 D1・Issue #1067）。v10／v11 の
+    // （`validate_schema` と同じ契約。設計 D1）。v10／v11 の
     // `unique_constraints` は名前を持つため、ここで CHECK 名との衝突も検査する
-    // （codex-review P2 指摘・PR #1147: この検査を欠くと、`decode_schema_body`／
+    // （この検査を欠くと、`decode_schema_body`／
     // `validate_schema` が同名衝突として拒否するはずの壊れた v10／v11 カタログが
     // 本関数だけ「依存なし」に丸められ、ENUM 依存判定の fail-closed 判定が
     // `validate_schema` 側と食い違う）。
@@ -20789,10 +20593,9 @@ fn catalog_value_references_any_enum_type(
         }
     }
 
-    // `FOREIGN KEY` 名も UNIQUE・CHECK と同じ名前空間を共有する（設計 F1・
-    // Issue #1069）。v12 の `foreign_keys` は名前を持つため、ここで FK 同士・
+    // `FOREIGN KEY` 名も UNIQUE・CHECK と同じ名前空間を共有する（設計 F1）。v12 の `foreign_keys` は名前を持つため、ここで FK 同士・
     // CHECK・UNIQUE との衝突も検査する（`validate_schema` と同じ fail-closed
-    // 判定を本関数でも徹底する。codex-review P2 指摘・PR #1147 と同じ理由）。
+    // 判定を本関数でも徹底する）。
     let mut fk_names_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for fk in &foreign_keys {
         if fk.name().is_empty() {
@@ -21031,7 +20834,7 @@ fn resolve_foreign_keys_in_txn(
 /// v9／v10／v11 をここで見落とすと、それらの子テーブルに対して参照先側の検査
 /// （`constraint::enforce_referencing_rows_in_txn` 経由の DELETE／TRUNCATE／
 /// キー UPDATE）と `DROP TABLE` の依存検査（`2BP01`）が効かなくなる fail-open
-/// 経路になる（advisor 指摘・codex-review 指摘・Issue #1077）。
+/// 経路になる。
 /// [`MAX_LIST_TABLES`] を超える v8／v9／v10／v11 エントリは無制限 `Vec` 確保を
 /// 避けて `Err`。呼び出し元は `CATALOG_TABLE` のハンドルを保持していない状態で
 /// 呼ぶこと。
@@ -21061,7 +20864,7 @@ pub(crate) fn referencing_foreign_keys_with(
     // FK を持ちうる全版の接頭辞（[`FK_BEARING_FORMAT_VERSIONS`]）を候補にする。
     // 新しい FK 保持版（v12 等）を追加した際にここを見落とすと、`DROP TABLE` の
     // `2BP01` 判定・参照先側の書き込み検査（`constraint::enforce_referencing_rows_in_txn`）
-    // の双方が fail-open になる（advisor 指摘・codex-review 指摘）。
+    // の双方が fail-open になる。
     let prefixes: Vec<Vec<u8>> = FK_BEARING_FORMAT_VERSIONS
         .iter()
         .map(|v| format!("{v}\n").into_bytes())
@@ -21108,52 +20911,25 @@ pub(crate) fn referencing_foreign_keys_with(
     Ok(referencing)
 }
 
-/// テーブル `table` の永続キー索引登録簿（`key_index.rs` の登録簿で
-/// `table` をキーに持つエントリ群）に本当に必要な索引名の集合を求める
-/// （P0・Issue #1069・#1071。設計 §3.4「索引衛生」）。
+/// テーブル `table` の永続キー索引登録簿（`key_index.rs`）に本当に必要な索引名の集合を求める
+/// （P0。設計 §3.4「索引衛生」）。
 ///
-/// `key_index.rs` の索引は 2 通りの構築契機を持ち、いずれも登録簿の
-/// `table` キーには「索引を物理的に持つテーブル自身」が入る。**`id` 参照の
-/// 扱いが親側・子側で非対称**である点に注意（Cursor Bugbot Medium・codex P2
-/// 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6mu1xV`・`PRRT_kwDOUAKASM6mu2fh`。
-/// 下記 2 種の索引を混同して両方に同じ「`id` 参照は除外」フィルタを掛けると、
-/// 子側索引を誤って取りこぼす）:
+/// 登録簿の `table` キーには「索引を物理的に持つテーブル自身」が入る。**`id` 参照の扱いは親側・子側で
+/// 非対称**なので、両方に同じ「`id` 参照は除外」フィルタを掛けてはならない。
 ///
-/// - **親側索引**（疑似列参照の `id` 参照は対象外。採番方式の親の `id` は普通の列なので対象。Issue #3181）: `table` を参照する他テーブル
-///   （自己参照時は `table` 自身）の列参照 `FOREIGN KEY` の参照先列
-///   （`fk.parent_columns()`）から構築する（`constraint::verify_required_
-///   parent_keys` 等が `ensure_index_in_txn` を `table = fk.parent_table()`
-///   で呼ぶ契約）。`id` 参照 FK は物理キーの点照会（`parent_id_key_bytes`）
-///   で検査し、`table` 自身の索引を使わないため除外する。
-///   [`referencing_foreign_keys_in_txn`] が返す「`table` を参照する FK」
-///   から求める。
-/// - **子側索引**（`id` 参照も対象）: `table` 自身が宣言する `FOREIGN KEY`
-///   の参照元列（`fk.columns()`。子テーブル自身の列）から構築する
-///   （`constraint::enforce_referencing_rows_in_txn` が `ensure_index_in_txn`
-///   を `table = child_schema.name`（＝ FK 宣言側自身）で呼ぶ契約。**`id`
-///   参照 FK でも**構築する——親 `id` 行の削除時は
-///   `key_index::none_referenced_in_txn` が `parent_id_key_bytes` で
-///   エンコードした親 `id` 値を `table` 自身の参照元列索引と突き合わせる
-///   ため、子側だけは `id` 参照を除外してはならない）。`table` の現在の
-///   カタログ（[`require_table_schema_write`]）の `foreign_keys` から
-///   （`id` 参照を含めて）求める。
+/// - 親側索引: `table` を参照する他テーブル（自己参照時は自身）の列参照 `FOREIGN KEY` の参照先列
+///   （`fk.parent_columns()`）。[`referencing_foreign_keys_in_txn`] から求める。疑似列参照の `id` 参照 FK は
+///   物理キーの点照会で検査し `table` の索引を使わないため除外する（採番方式の親の `id` は普通の列で対象）。
+/// - 子側索引（`id` 参照も対象）: `table` 自身が宣言する `FOREIGN KEY` の参照元列（`fk.columns()`）。
+///   親 `id` 行の削除時に `key_index::none_referenced_in_txn` が親 `id` 値を子側の参照元列索引と
+///   突き合わせるため、子側だけは `id` 参照を除外してはならない。
 ///
-/// 呼び出し元はこの集合の外にある登録簿エントリを
-/// [`crate::key_index::prune_unneeded_indexes_in_txn`] で刈り込む契約のため、
-/// 子側索引（`id` 参照分を含む）をこの集合へ含め忘れると、`table` が持つ
-/// **別の** `FOREIGN KEY` の子側索引を ADD/DROP CONSTRAINT の巻き添えで
-/// 削除してしまう（修正前の挙動。参照整合性の判定自体は
-/// `key_index::none_referenced_in_txn` が未登録を検出して安全側の全行走査へ
-/// フォールバックするため fail-open にはならないが、以後の親行削除・更新の
-/// たびにその FK が索引未登録と誤認されて全行走査・索引再構築を繰り返し、
-/// Issue #1071 の索引化による計算量改善が効かなくなる性能劣化になる）。
-///
-/// [`Storage::alter_table_drop_constraint`]（UNIQUE・FOREIGN KEY いずれの削除
-/// でも、削除後のカタログに対して呼ぶ）・[`Storage::alter_table_add_foreign_key`]
-/// （新 FK の検証**前**に、まだ新 FK を含まない現在のカタログに対して呼ぶ）が
-/// 使う。呼び出し元は `CATALOG_TABLE` のハンドルを保持していない状態で呼ぶこと
-/// （[`referencing_foreign_keys_in_txn`]・[`require_table_schema_write`] と
-/// 同じ契約）。
+/// 呼び出し元はこの集合の外の登録簿エントリを [`crate::key_index::prune_unneeded_indexes_in_txn`] で
+/// 刈り込む。子側索引を含め忘れると別の `FOREIGN KEY` の索引を巻き添えで削除し、以後の参照検査が
+/// 全行走査へ退行する（fail-open にはならない）。
+/// [`Storage::alter_table_drop_constraint`]（削除後のカタログに対して）と
+/// [`Storage::alter_table_add_foreign_key`]（新 FK の検証前に）が使う。`CATALOG_TABLE` のハンドルを
+/// 保持していない状態で呼ぶこと。
 pub(crate) fn required_key_index_names_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -21879,8 +21655,7 @@ mod tests {
 
     /// `HnswScope::Declared` の HNSW 適格性ゲートが、`USING hnsw` を宣言した
     /// テーブルだけ `true` にし、未宣言テーブルは `false`（厳密）のまま、
-    /// `DROP INDEX` で `false` へ戻ることを固定する（Issue #1065・オーナー判断
-    /// 2026-09-28）。`docs` への宣言が `sibling` の判定を変えないこと（テーブル
+    /// `DROP INDEX` で `false` へ戻ることを固定する。`docs` への宣言が `sibling` の判定を変えないこと（テーブル
     /// 単位）と、同一キャッシュを世代を跨いで使い回しても新しい世代の宣言を
     /// 取りこぼさないことも併せて固定する。
     #[test]
@@ -21922,7 +21697,7 @@ mod tests {
     /// [`hnsw_targeted_in_txn`] がカタログ読み取り失敗（デコード失敗）で
     /// いずれの `scope` でも fail-closed 縮退（`false`）し、その回数を
     /// [`IndexCatalogGateCache::stats`] の `gate_read_failures` に計上することを
-    /// 固定する（codex-review Low 指摘対応・Issue #1065）。
+    /// 固定する。
     #[test]
     fn hnsw_targeted_in_txn_records_gate_read_failure_on_corrupt_catalog_entry() {
         let (storage, _guard) = index_fixture_storage("index-gate-cache-read-failure");
@@ -22521,8 +22296,7 @@ mod tests {
     }
 
     /// 公開 Rust API（[`Storage::create_index`]）から同一列を重複指定した
-    /// `IndexDef` は SQL 表層と同じ `Invalid`（`42601`）で拒否し、何も永続化しない
-    /// （PR #1054 レビュー指摘の回帰防止）。
+    /// `IndexDef` は SQL 表層と同じ `Invalid`（`42601`）で拒否し、何も永続化しない。
     #[test]
     fn create_index_rejects_duplicate_columns_from_rust_api() {
         let (storage, _guard) = index_fixture_storage("index-ddl-dup-columns");
@@ -22561,7 +22335,7 @@ mod tests {
 
     /// `CREATE INDEX ... ON <既存索引名>` は索引もテーブル・ビューと同じ
     /// relation 名前空間に属するため、テーブル不在ではなく種別不一致
-    /// （`WrongObjectKind`）で拒否する（PR #1054 レビュー指摘の回帰防止）。
+    /// （`WrongObjectKind`）で拒否する。
     #[test]
     fn create_index_on_existing_index_name_is_wrong_object_kind() {
         let (storage, _guard) = index_fixture_storage("index-ddl-on-index");
@@ -23955,8 +23729,7 @@ mod tests {
 
     /// `encode_schema`（実体は [`encode_column_line`]）が `param` フィールドの
     /// 文字集合違反を decode 側（[`decode_rejects_invalid_param_charset`]）と
-    /// 対称に fail-closed 拒否することを固定する（TABLE-6・Issue #880 D5・
-    /// codex-review 指摘 PR #999）。`ColumnType` は現状 `Text`/`Vector` のみで
+    /// 対称に fail-closed 拒否することを固定する（TABLE-6）。`ColumnType` は現状 `Text`/`Vector` のみで
     /// `catalog_fields` が不正な `param` を返すことはないため、将来型追加時の
     /// 回帰を検知できるよう encode の実処理関数を直接不正 `param` で呼ぶ。
     #[test]
@@ -24162,7 +23935,7 @@ mod tests {
     }
 
     /// `drop_enum_type` は破損カタログ値を「依存なし」に丸めず `CorruptSchema`
-    /// として拒否する（PR #1015 レビュー指摘・codex-review P1。Issue #890）。
+    /// として拒否する。
     /// `decode_rejects_invalid_utf8` と同じ破損データ（不正 UTF-8）を、実際に
     /// 依存判定が走る `CATALOG_TABLE` エントリへ直接書き込み、それを検証する。
     /// 破損に丸めて削除を通してしまう fail-open 経路だと、実際には参照されて
@@ -24214,7 +23987,7 @@ mod tests {
     /// `catalog_value_references_enum_type`（`drop_enum_type` 等が使う軽量な
     /// 依存判定）は v3 カタログ値の 5 番目フィールド（`state`）が「フィールドの
     /// 存在」だけでなく値そのものが `"L"`／`"D"` であることも検証しなければ
-    /// ならない（codex-review P1 指摘・PR #1045）。値がその他の不正な文字列
+    /// ならない。値がその他の不正な文字列
     /// （破損カタログ）である場合に「依存なし」へ丸めてしまうと、
     /// `drop_enum_type` が破損カタログを残したまま実際には参照されている
     /// ENUM 型を削除できてしまう。
@@ -24262,7 +24035,7 @@ mod tests {
     /// `catalog_value_references_enum_type` は v4 カタログの `pk:` 行が
     /// 実在しない列を参照している場合も `decode_schema_body`／
     /// `validate_schema`（`validate_primary_key`）と同じく拒否しなければ
-    /// ならない（codex-review P1 指摘・PR #1050）。この値は ENUM 参照列を
+    /// ならない。この値は ENUM 参照列を
     /// 一切持たないため、pk 行を接頭辞と非空だけで検証する軽量チェックだと
     /// 「依存なし」に丸められ、実際には `decode_schema_body` なら拒否する
     /// 壊れたカタログを残したまま `drop_enum_type` が進んでしまう。
@@ -24307,7 +24080,7 @@ mod tests {
 
     /// 上記と対の検証: `pk:` 行が同一列を重複して参照する壊れた v4 カタログも
     /// 同じく `CorruptSchema` で拒否される（`validate_primary_key` の
-    /// 「主キー列の重複なし」契約と同じ。codex-review P1 指摘・PR #1050）。
+    /// 「主キー列の重複なし」契約と同じ）。
     #[test]
     fn drop_enum_type_rejects_v4_catalog_value_with_duplicate_primary_key_column() {
         let path = unique_db_path("catalog-drop-enum-v4-dup-pk");
@@ -24346,7 +24119,7 @@ mod tests {
 
     /// `catalog_value_references_enum_type` は v5 カタログの `default`
     /// フィールドが「フィールドの存在」だけでなく内容（未知タグ）も検証しな
-    /// ければならない（codex-review P1 指摘・Issue #904・PR #1051）。値検証を
+    /// ければならない。値検証を
     /// 欠くと、`decode_schema_body`（`ColumnDefault::decode_catalog_field`）
     /// なら拒否する未知タグの破損 default を「依存なし」に丸めてしまう
     /// （このテーブルは対象 ENUM 型を参照しないため、値検証が無いと素通り
@@ -24738,8 +24511,7 @@ mod tests {
 
     /// 上と対の検証: `default` フィールドのデコード自体は成功しても、列の型
     /// タグと大分類が一致しない（`integer` 列に `TEXT` の DEFAULT）場合も
-    /// `validate_schema`（`ColumnDefault::compatible_with`）と同じく拒否する
-    /// （codex-review P1 指摘・Issue #904・PR #1051）。
+    /// `validate_schema`（`ColumnDefault::compatible_with`）と同じく拒否する。
     #[test]
     fn drop_enum_type_rejects_v5_catalog_value_with_type_incompatible_default() {
         let path = unique_db_path("catalog-drop-enum-v5-bad-default-type");
@@ -24780,8 +24552,7 @@ mod tests {
 
     /// 上と対の検証: v5 カタログなのに `DEFAULT` を宣言する列が 1 つも無い
     /// （全列 `default` が `-`）場合も、`decode_schema_body` の「v5 は
-    /// DEFAULT 0 件を許容しない」不変条件と同じく拒否する（codex-review P1
-    /// 指摘・Issue #904・PR #1051）。
+    /// DEFAULT 0 件を許容しない」不変条件と同じく拒否する。
     #[test]
     fn drop_enum_type_rejects_v5_catalog_value_with_zero_defaults() {
         let path = unique_db_path("catalog-drop-enum-v5-zero-default");
@@ -25220,8 +24991,7 @@ mod tests {
             .any(|t| t == "docs"));
     }
 
-    // codex-review P1 再指摘（PR #266）「新設する場合は書き込み経路での更新漏れが
-    // ないことをテストで担保」対応: `bump_table_generation_in_txn` を呼ぶすべての
+    // 書き込み経路での更新漏れが無いことの担保: `bump_table_generation_in_txn` を呼ぶすべての
     // カタログ層 API（`create_table`・`alter_table_add_column`・
     // `insert_row_into_table`・`insert_rows_into_table`・`Storage::insert_typed_row`・
     // `drop_table`）が対象テーブル（`docs`）の世代を実際に進めること、かつ無関係な
@@ -27251,7 +27021,7 @@ mod tests {
     /// ビュー数がちょうど [`MAX_VIEWS`] 件（`create_view` が許可する上限）でも、
     /// DROP COLUMN の依存ビュー走査は `ViewLimitExceeded` にならず、上限超過
     /// （`MAX_VIEWS + 1` 件の破損カタログ）のみ fail-closed に拒否する
-    /// （Issue #1167 レビュー指摘の境界回帰テスト）。
+    /// （境界の回帰テスト）。
     #[test]
     fn views_reference_column_scan_accepts_exactly_max_views() {
         let path = unique_db_path("drop-column-view-limit-boundary");
@@ -27908,8 +27678,8 @@ mod tests {
 
     /// [`Storage::create_view`] は `pub fn` の Rust API であり、SQL 表層の
     /// `validate_create_view_tokens`（`body_sql` を必ず `base_relation` と
-    /// 対応づけて生成する）を経由しない呼び出し元も存在しうる（codex-review
-    /// 指摘・PR #1048）。`body_sql` の `FROM` が主張する参照先と `base_relation`
+    /// 対応づけて生成する）を経由しない呼び出し元も存在しうる。
+    /// `body_sql` の `FROM` が主張する参照先と `base_relation`
     /// 引数が食い違う場合は `CatalogError::Invalid` で拒否し、何も永続化しない。
     #[test]
     fn create_view_rejects_body_sql_from_target_mismatching_base_relation() {
@@ -28392,11 +28162,10 @@ mod tests {
     }
 
     /// 既定以外の `MATCH`・遅延属性を 1 件でも持つ FK は v9 で書かれ、往復で
-    /// ビット同一のスキーマへ戻る（TABLE-17・TASK-205、Issue #1077）。全 FK が
+    /// ビット同一のスキーマへ戻る（TABLE-17・TASK-205）。全 FK が
     /// 既定オプションのスキーマは（`with_options` を明示的に既定値で呼んでも）
     /// v8 のバイト列のまま変わらない（正規形の一意性）。**この v9 の意味は
-    /// #1077 でリリース済みであり、UNIQUE の実名（Issue #1067）を理由に
-    /// 再定義しない（Issue #1147・codex-review／Cursor Bugbot 指摘）**。
+    /// リリース済みであり、UNIQUE の実名を理由に再定義しない**。
     #[test]
     fn encode_decode_roundtrips_v9_with_foreign_key_options() {
         let plain = TableSchema::new(
@@ -28447,12 +28216,9 @@ mod tests {
         );
     }
 
-    /// 後方互換: Issue #1076 が参照アクションを追加する前の v9（Issue #1077
-    /// 時点。`MATCH`／遅延属性のみの 5 フィールド `fk:` 行）で永続化済みの
-    /// カタログ値を、参照アクション追加後の本バイナリでも読み取れる
-    /// （codex-review 指摘対応: バージョン文字列 `v9` を変えずに 7 フィールドへ
-    /// 拡張したため、旧形式のまま既存 DB に残るカタログ値を新形式専用の
-    /// パーサーで読むと構造検証エラーで拒否してしまっていた）。参照アクションは
+    /// 後方互換: 参照アクション追加前の v9（`MATCH`／遅延属性のみの 5 フィールド `fk:` 行）で
+    /// 永続化済みのカタログ値を、本バイナリでも読み取れる（版文字列 `v9` を変えずに 7 フィールドへ
+    /// 拡張したため、旧形式を新形式専用のパーサーで読むと拒否してしまう）。参照アクションは
     /// 記録されていないため `NoAction` へ既定値補完する。
     #[test]
     fn decode_v9_accepts_legacy_five_field_foreign_key_line() {
@@ -28524,12 +28290,12 @@ mod tests {
     }
 
     /// カタログ v10（制約名付き UNIQUE。`U:<name>:<cols>` 形式。TABLE-16・
-    /// TASK-204、Issue #1067）の往復と正規形の一意性を検証する
+    /// TASK-204）の往復と正規形の一意性を検証する
     /// （`encode_decode_roundtrips_v9_with_foreign_key_options` の UNIQUE 側
-    /// 対応。レビュー指摘: Issue #1067 PR 差し戻し・Issue #1147）。既定名（
+    /// 対応）。既定名（
     /// `derive_unique_constraint_names` が導出する名前）と一致する UNIQUE は
     /// v6 のバイト列のまま変わらず（正規形の一意性）、既定名と異なる実名を
-    /// 1 つでも持てば v10 で書かれてビット同一のスキーマへ戻る（**v9 は #1077 で
+    /// 1 つでも持てば v10 で書かれてビット同一のスキーマへ戻る（**v9 は
     /// リリース済みの意味を持つため、UNIQUE の実名を理由に v9 は使わない**）。
     #[test]
     fn encode_decode_roundtrips_v10_with_named_unique_constraint() {
@@ -28570,20 +28336,17 @@ mod tests {
     }
 
     /// UNIQUE 制約名と CHECK 制約名はテーブル単位の名前空間を共有する
-    /// （`validate_schema` の契約。設計 D1・Issue #1067）。ENUM 依存判定の軽量
+    /// （`validate_schema` の契約。設計 D1）。ENUM 依存判定の軽量
     /// パーサー（[`catalog_value_references_enum_type`]）は v10／v11 で UNIQUE の
     /// 制約名を読み取るだけで CHECK 名との衝突検査を行わないと、
     /// `decode_schema_with_resolver`／`validate_schema` が `CorruptSchema` として
     /// 拒否する壊れた v10 カタログ値でも「依存なし」に丸められてしまい、両者の
-    /// fail-closed 判定が食い違う（codex-review P2 指摘・PR #1147）。
+    /// fail-closed 判定が食い違う。
     ///
-    /// 手組みの v10 カタログ値は 2 通り用意する（Cursor Bugbot 指摘・PR #1147）:
-    /// (1) `decode_schema` 側は ENUM 列を含めない（`no_enum_resolver` が
-    /// enum 型解決不可で先に `CorruptSchema` を返し、衝突検査に到達しないまま
-    /// テストが green になっていた）。(2) いずれも `fks:0` セクションを明示的に
-    /// 補う（v7 エンコードには `fks:` セクションが無く、`checks:` セクションを
-    /// そのまま流用すると v10／v11 が要求する `fks:` セクション欠落で構造検証が
-    /// 先に落ち、同じく衝突検査に到達しない）。衝突箇所のエラーメッセージ
+    /// 手組みの v10 カタログ値は、衝突検査に確実に到達する形にする:
+    /// (1) `decode_schema` 側は ENUM 列を含めない（`no_enum_resolver` が enum 型解決不可で
+    /// 先に `CorruptSchema` を返してしまう）。(2) いずれも `fks:0` セクションを明示的に補う
+    /// （v10／v11 が要求する `fks:` セクションが欠けると構造検証が先に落ちる）。衝突箇所のエラーメッセージ
     /// （制約名・「CHECK constraint」の文言）も具体的にアサートし、無関係な
     /// 理由で `CorruptSchema` になっていないことを確認する。
     #[test]
@@ -28705,11 +28468,9 @@ mod tests {
         }
     }
 
-    /// 互換性回帰テスト（Issue #1147・codex-review／Cursor Bugbot 指摘）: #1077
-    /// でリリース済みの `v9`（FK オプション形式。無名の `U:` 行・`uniq:0` 許容・
-    /// 5 フィールドの `fk:` 行）バイト列は、UNIQUE 制約名の永続化（Issue #1067）
-    /// 実装後も引き続き decode できる。本テストは main に既に存在する `v9` の
-    /// バイト列（旧バイナリが書き込み済みの想定）を手組みで再現し、新バイナリが
+    /// 互換性回帰テスト: リリース済みの `v9`（FK オプション形式。無名の `U:` 行・`uniq:0` 許容・
+    /// 5 フィールドの `fk:` 行）バイト列は、UNIQUE 制約名の永続化後も引き続き decode できる。
+    /// 本テストは既に存在する `v9` のバイト列（旧バイナリが書き込み済みの想定）を手組みで再現し、新バイナリが
     /// これを「未知のフォーマットバージョン」等で拒否しないことを固定する。
     #[test]
     fn decode_pre_existing_v9_foreign_key_options_bytes_stays_readable() {
@@ -28818,7 +28579,7 @@ mod tests {
         assert_eq!(reloaded.checks().len(), 2);
     }
 
-    /// 回帰（PR #1055 codex P1）: 依存列の記録が欠けた `CHECK` でも、述語テキスト
+    /// 回帰: 依存列の記録が欠けた `CHECK` でも、述語テキスト
     /// からの再計算で依存を検出し `DROP COLUMN` を拒否する（式述語内の `VECTOR`
     /// 列参照も依存として扱う）。
     #[test]
@@ -29545,7 +29306,7 @@ mod tests {
     }
 
     /// 幅広テーブルで `default`／`fill` が全列で最大長かつ食い違っても v14 の
-    /// エンコードが上限内で成功し、往復する（Issue #1627 Bugbot 指摘）。
+    /// エンコードが上限内で成功し、往復する。
     #[test]
     fn v14_widest_table_with_max_len_default_and_fill_encodes() {
         let cols = (0..MAX_COLUMN_COUNT)
