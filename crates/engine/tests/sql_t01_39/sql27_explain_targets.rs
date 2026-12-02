@@ -392,7 +392,7 @@ fn group_by_explain_without_where_uses_scalar_index_group_enumeration() {
 
 #[test]
 fn group_by_explain_with_text_min_max_blocks_enumeration() {
-    // codex-review P1（PR #603）の踏襲: `MIN`/`MAX(<TEXT 列>)` を含む
+    // `MIN`/`MAX(<TEXT 列>)` を含む
     // `GROUP BY` は列挙形にならない（`full_scan`）。
     let path = unique_db_path("sql27-groupby-text-minmax");
     let _guard = CleanupGuard(path.clone());
@@ -473,7 +473,7 @@ fn group_by_explain_with_or_only_where_does_not_become_enumeration() {
 
 #[test]
 fn group_by_explain_with_multi_column_key_and_index_eligible_where_is_full_scan() {
-    // codex-review P1（PR #1102）回帰: `execute_grouped_aggregate` は複数列
+    // `execute_grouped_aggregate` は複数列
     // `GROUP BY`（`key_count != 1`）を索引経路の対象外とし常に全走査へ倒す
     // （`ScalarIndex::column_groups` が単一キー専用）。索引対応述語
     // （`lang = 'ja'`）だけを見て `scalar_plan: index_equality` を返すと、

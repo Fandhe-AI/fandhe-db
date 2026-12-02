@@ -446,7 +446,7 @@ fn projection_subquery_static_errors_win_over_deferred_cardinality() {
 }
 
 /// 先行サブクエリが 21000 でも、後続サブクエリの静的エラー（未知テーブル・未知列）は
-/// 外側 0 行で必ず返る（Issue #1432 codex-review P1）。Scan 形・集計形を通す。
+/// 外側 0 行で必ず返る。Scan 形・集計形を通す。
 #[test]
 fn projection_subquery_later_static_error_wins_over_earlier_cardinality() {
     let (core, path) = new_core();
@@ -477,8 +477,8 @@ fn projection_subquery_later_static_error_wins_over_earlier_cardinality() {
 }
 
 /// 21000 を返すスカラーサブクエリを多数 OR で並べても、失敗時の静的再検査が予算枯渇
-/// （54000）を新規生成せず、外側 0 行なら成功し行ありなら 21000 のまま
-/// （Issue #1432 codex-review P1）。Scan 形・集計形を通す。
+/// （54000）を新規生成せず、外側 0 行なら成功し行ありなら 21000 のまま。
+/// Scan 形・集計形を通す。
 #[test]
 fn projection_subquery_many_or_cardinality_does_not_exhaust_probe_budget() {
     let (core, path) = new_core();
@@ -589,7 +589,7 @@ fn projection_subquery_on_buffered_view_is_rejected_not_dropped() {
         .expect_err("must be rejected");
     assert_eq!(err.wire_code(), "42601");
 }
-/// PR #1384 codex-review P1 の回帰テスト: 疑似列 `id` が `2^53` 超（`u64` 全域）でも、
+/// 疑似列 `id` が `2^53` 超（`u64` 全域）でも、
 /// `IN`／`NOT IN`／スカラー比較のサブクエリが整数のまま厳密に照合できる
 /// （式評価器の `f64` 写像による `22003` や境界値への丸めで落ちない）。
 #[test]
@@ -638,7 +638,7 @@ fn id_in_subquery_matches_ids_beyond_2_pow_53() {
 }
 
 /// 入れ子 WHERE の比較・IN の対象列が未知列／型不一致なら、内側が 2 行以上でも静的エラーが
-/// 21000 に隠れず、外側 0 行でも返る（Issue #1432 codex-review P1）。Scan 形・集計形を通す。
+/// 21000 に隠れず、外側 0 行でも返る。Scan 形・集計形を通す。
 #[test]
 fn projection_subquery_static_target_error_wins_over_multi_row_inner() {
     let (core, path) = new_core();
@@ -679,7 +679,7 @@ fn projection_subquery_static_target_error_wins_over_multi_row_inner() {
 }
 
 /// 比較・IN の内側サブクエリ自身が入れ子の WHERE スカラーサブクエリで 21000 になっても、
-/// 同じ述語の対象列エラーは隠れず、外側 0 行でも返る（Issue #1432 codex-review P1）。
+/// 同じ述語の対象列エラーは隠れず、外側 0 行でも返る。
 /// Scan 形・集計形を通す。
 #[test]
 fn projection_subquery_static_target_error_wins_over_nested_inner_cardinality() {
@@ -721,7 +721,7 @@ fn projection_subquery_static_target_error_wins_over_nested_inner_cardinality() 
 }
 
 /// 入れ子 WHERE の `OR` 内にあるサブクエリを含まない葉の未知列も、21000 に隠れず
-/// 外側 0 行でも `22000` を返す（AND 形と同じ。Issue #1432 PR レビュー指摘）。
+/// 外側 0 行でも `22000` を返す（AND 形と同じ）。
 #[test]
 fn projection_subquery_or_leaf_static_error_wins_over_cardinality() {
     let (core, path) = new_core();
@@ -741,7 +741,7 @@ fn projection_subquery_or_leaf_static_error_wins_over_cardinality() {
 
 /// 先頭で 21000 を起こし後続に多数のサブクエリ述語を置いても、エラー経路の静的検証は
 /// 内側を実行しない（予算を消費せず 54000 も生まない）ため、外側 0 行なら成功し、
-/// 行ありなら 21000 のまま（Issue #1432 codex-review P1）。
+/// 行ありなら 21000 のまま。
 #[test]
 fn projection_subquery_error_path_static_check_does_not_execute() {
     let (core, path) = new_core();
@@ -765,7 +765,7 @@ fn projection_subquery_error_path_static_check_does_not_execute() {
 
 /// 先頭で 21000 を起こし、実行回数予算（16 回）を超える数の有効なサブクエリ述語の後ろに
 /// 静的エラー（未知テーブル・未知列・対象列の型不一致）を置いても、静的エラーが外側の
-/// 行数に関わらず返る（予算枯渇で静的検証が打ち切られない。Issue #1432 codex-review P1）。
+/// 行数に関わらず返る（予算枯渇で静的検証が打ち切られない）。
 /// Scan 形・集計形、AND・OR の連結を通す。
 #[test]
 fn projection_subquery_static_error_after_budget_sized_predicates_is_reported() {

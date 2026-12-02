@@ -327,13 +327,11 @@ fn is_null_and_is_not_null_partition_rows() {
     // 投影するため、このテスト自体がその形状を固定する。
 }
 
-/// codex-review 実機再現（PR #913 review 対応）: `HINT ORDER(DISTANCE, SCALAR,
-/// RLS)`（DISTANCE 先行）の下で `IS NULL`／`IS NOT NULL` を INTEGER 列（`qty`。
-/// 全行が非 NULL）へ適用する。DISTANCE 段の後で `candidate_columns`
-/// （`Value`）を `row_codec::ScalarRef` へ逆変換する経路が
-/// `Value::Integer`/`BigInt`/`Array` を実 NULL と同じ `None` へ丸めていたため、
-/// 非 NULL の INTEGER 列が `IS NULL` に fail-open で一致していた
-/// （`sql::exec` の `postfilter_verdicts` 修正で解消）。
+/// `HINT ORDER(DISTANCE, SCALAR, RLS)`（DISTANCE 先行）の下で `IS NULL`／`IS NOT NULL` を
+/// INTEGER 列（`qty`。全行が非 NULL）へ適用する。DISTANCE 段の後で `candidate_columns`
+/// （`Value`）を `row_codec::ScalarRef` へ逆変換する経路が `Value::Integer`/`BigInt`/`Array` を
+/// 実 NULL と同じ `None` へ丸めると、非 NULL の INTEGER 列が `IS NULL` に fail-open で一致する
+/// （`sql::exec` の `postfilter_verdicts` が防ぐ）。
 #[test]
 fn distance_first_is_null_excludes_non_null_integer_column() {
     let (core, path) = new_core();
@@ -400,7 +398,7 @@ fn distance_first_or_group_is_null_excludes_non_null_integer_column() {
     );
 }
 
-/// PR #1108 codex-review 指摘対応（P1）: DISTANCE 先行時、`bound.or_filters` に
+/// DISTANCE 先行時、`bound.or_filters` に
 /// 式述語を含む OR 群があると、[`distance_first_or_group_is_null_excludes_non_null_integer_column`]
 /// と異なりその式述語の評価を DISTANCE 段の後（実際に Top-k として選ばれた行
 /// だけ）まで遅延させる必要がある（`sql::where_tree::BoundOrGroup::
@@ -441,7 +439,7 @@ fn distance_first_or_group_with_expr_branch_is_null_excludes_non_null_integer_co
     );
 }
 
-/// PR #1108 codex-review 指摘対応（P1）: DISTANCE 先行時に `bound.or_filters` の
+/// DISTANCE 先行時に `bound.or_filters` の
 /// 式述語（ゼロ除算等でエラーを返しうる）を全可視行へ前倒しで評価すると、
 /// DISTANCE 段で Top-k に選ばれない行のエラーまでクエリ全体の失敗にしてしまう
 /// （評価順序・エラー契約の回帰）。「危険な」行（id=4。式 `1 / (id - 4)` が

@@ -205,11 +205,11 @@ fn abs_of_int4_minimum_is_out_of_range() {
     )
     .expect("insert");
     assert_eq!(code(&core, &ctx, "SELECT abs(min(n)) FROM t"), "22003");
-    // 後続の算術に渡しても範囲外のまま通らない（codex 指摘）。
+    // 後続の算術に渡しても範囲外のまま通らない。
     assert_eq!(code(&core, &ctx, "SELECT abs(min(n)) - 1 FROM t"), "22003");
 }
 
-/// codex 指摘: NUMERIC に統一した CASE／COALESCE の整数分岐が値としても NUMERIC になる。
+/// NUMERIC に統一した CASE／COALESCE の整数分岐が値としても NUMERIC になる。
 #[test]
 fn numeric_branch_integer_arm_is_converted_to_numeric() {
     let (core, ctx, _g) = setup();
@@ -223,7 +223,7 @@ fn numeric_branch_integer_arm_is_converted_to_numeric() {
     }
 }
 
-/// codex 指摘: real に統一する分岐の整数値は単精度へ丸められる。
+/// real に統一する分岐の整数値は単精度へ丸められる。
 #[test]
 fn real_branch_integer_arm_is_rounded_to_float4() {
     let (core, ctx, _g) = setup();

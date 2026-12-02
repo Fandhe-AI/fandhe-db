@@ -382,8 +382,7 @@ fn resending_same_operation_id_with_different_id_is_22023() {
 /// SET 意味論に影響しない一方、NoSQL 表層〔`wire-server::http::query::
 /// update`〕は JSON `set` オブジェクトを `BTreeMap` でパースし常にアルファ
 /// ベット順へ正規化するため、宣言順に依存したままでは SQL・NoSQL 間の同一
-/// `operation_id` 再送が誤って内容不一致 `22023` に丸められてしまう。
-/// Issue #876 レビュー指摘）。
+/// `operation_id` 再送が誤って内容不一致 `22023` に丸められてしまう）。
 #[test]
 fn resending_same_operation_id_with_different_set_clause_order_is_23505() {
     let (core, path) = new_core();
@@ -502,7 +501,7 @@ fn set_embedding_with_wrong_dimension_is_rejected_with_22000() {
 }
 
 /// 不正な SET 値（次元不一致）は、対象行が実在するかどうかに関わらず同一の
-/// `22000` 拒否になる（Cursor Bugbot 指摘・PR #989。値の形状検証を対象行 lookup
+/// `22000` 拒否になる（値の形状検証を対象行 lookup
 /// より前に行うことで、エラー有無そのものが行の存在を漏らす識別子にならない
 /// ことを固定する）。対象行が存在する場合は上の
 /// `set_embedding_with_wrong_dimension_is_rejected_with_22000` が同じ契約を検証する。
@@ -705,7 +704,7 @@ fn execute_update_sql_direct_entry_point_matches_session_dispatch_contract() {
     assert_eq!(count_where(&core, &alice, "lang = 'en'"), 1);
 }
 
-// --- 格納済み行の破損（codex-review P1 指摘・PR #989） ----------------------
+// --- 格納済み行の破損 ------------------------------------------------------
 
 /// 対象行の既存 `metadata` が `row_codec::encode_scalar_columns` の正規レイアウト
 /// でない場合（`tenant::insert_row` の raw `RowInput` 経路。本モジュール外の
@@ -714,7 +713,7 @@ fn execute_update_sql_direct_entry_point_matches_session_dispatch_contract() {
 /// クライアント入力エラー（`22000`）ではなく、サーバー内部事象として `XX000`
 /// （`SqlSurfaceError::Internal`）を返す。`decode_scalar_columns` の失敗を
 /// `CatalogError::Invalid` へ丸めると `map_write_error` が一律 `22000` へ誤写像
-/// してしまう問題の回帰防止（PR #989 レビュー指摘対応）。
+/// してしまう問題の回帰防止。
 #[test]
 fn update_against_row_with_corrupt_stored_metadata_is_rejected_with_xx000() {
     let path = unique_db_path("sql-update-corrupt-metadata");

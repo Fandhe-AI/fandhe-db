@@ -509,13 +509,13 @@ fn date_part_is_deterministic_across_two_evaluations_of_the_same_row() {
     assert_eq!(first.rows[0].cells[0], second.rows[0].cells[0]);
 }
 
-// --- NULLIF over DATE/TIMESTAMP（Cursor Bugbot 指摘対応。PR #1120） ---------
+// --- NULLIF over DATE/TIMESTAMP ---------------------------------------------
 //
 // `=` 演算子は DATE/TIMESTAMP 同士の比較（DATE⋈TIMESTAMP は DATE 側を深夜
 // 0 時の TIMESTAMP へ暗黙昇格）を受理するが、束縛時に NULLIF 側だけ
 // Scalar/Text に限定されたままだと `NULLIF(a, b) ≡ CASE WHEN a = b THEN NULL
 // ELSE a END`（対象ビヘイビア: SQL-26）という PostgreSQL 互換契約が崩れる。
-// bind_nullif／eval_nullif に DATE/TIMESTAMP の分岐を追加した回帰を固定する。
+// bind_nullif／eval_nullif の DATE/TIMESTAMP 分岐を固定する。
 
 #[test]
 fn nullif_over_date_returns_null_when_equal_and_lhs_when_different() {
@@ -620,7 +620,7 @@ fn nullif_rejects_mismatched_date_and_scalar() {
     assert_eq!(err.wire_code(), "42804");
 }
 
-// --- date_part/date_trunc の裸の NULL 第 2 引数（codex P1 指摘対応。PR #1120） -
+// --- date_part/date_trunc の裸の NULL 第 2 引数 -----------------------------
 //
 // `docs/design/datetime-scalar-functions.md` の契約「NULL 入力はすべて
 // strict（結果は NULL）」を、列参照だけでなく裸の `NULL` リテラルでも満たす。
@@ -681,7 +681,7 @@ fn date_part_with_bare_null_second_argument_works_nested_in_coalesce() {
 
 #[test]
 fn date_part_and_date_trunc_accept_bare_null_first_argument() {
-    // codex 指摘対応（PR #1120）: 第 1 引数（field/unit）も ADR の
+    // 第 1 引数（field/unit）も ADR の
     // 「NULL 入力はすべて strict」契約に従い、裸の NULL は NULL を返す
     // （field が定まらないため `bind_date_part_or_trunc` は field 名解決を
     // 行わず、無条件で NULL を返す）。
@@ -740,12 +740,12 @@ fn date_part_rejects_non_literal_first_argument_when_not_null() {
     assert_eq!(err.wire_code(), "42804");
 }
 
-// --- DATE 減算の i32::MIN 境界値（codex P1 指摘対応。PR #1120） -------------
+// --- DATE 減算の i32::MIN 境界値 --------------------------------------------
 //
-// `DATE - n` を `date_add_days(d, -n)` として実装すると、`n == i32::MIN`
+// `DATE - n` を `date_add_days(d, -n)` で実装すると、`n == i32::MIN`
 // （`-2147483648`。それ自体は妥当な `i32` 値）の符号反転が `i32` の範囲を
-// オーバーフローし、妥当な `n` が「`i32` 範囲外」という誤った `22003` で
-// 拒否されていた。`date_sub_days` が符号反転前に `n` を検証する回帰を固定する。
+// オーバーフローし、妥当な `n` が誤って `22003` になる。`date_sub_days` が
+// 符号反転前に `n` を検証することを固定する。
 //
 // `sql::allowlist::Parser::parse_primary_expr` は一般の式位置で単項マイナスの
 // 数値リテラルを受理しない（`HAVING`／`INSERT` の値のみ特例で受理する構造的
@@ -759,10 +759,8 @@ fn date_subtraction_with_i32_min_operand_is_accepted_not_rejected_as_out_of_rang
     // `DATE_MIN_DAYS`（`0001-01-01`）を基準日にする: `n = i32::MIN` の減算
     // 結果（`days - i32::MIN` = `days + 2147483648`）はこの基準日でなら
     // ちょうど `i32` の範囲には収まるが `DATE` の受理範囲（`0001-01-01`〜
-    // `9999-12-31`）を大きく超えるため、修正後は「計算結果が範囲外」
-    // （`22008`）になる。旧実装（符号反転後に範囲検査）は `days` に関わらず
-    // 符号反転自体で `22003` になっていたため、`days` を変えても常に同じ
-    // （誤った）エラーコードだった。
+    // `9999-12-31`）を大きく超えるため、「計算結果が範囲外」（`22008`）になる
+    // （符号反転自体の `22003` ではない）。
     core.execute_insert_sql(
         &ctx,
         &insert_sql(1, "0001-01-01", "2024-01-01 00:00:00", "op-1"),

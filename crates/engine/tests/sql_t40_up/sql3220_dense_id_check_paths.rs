@@ -1,54 +1,20 @@
 //! 密側の返却 id 検証で、高速経路が選ばれる入力（非 subset の恒等の候補列）と従来経路の入力（subset）が
-//! SQL 経由で同じ結果を返すことの結合テスト（Issue #3220・親 #3218。TABLE-12・TABLE-26・
-//! SQL-33 のポインタ。PR #3375 の対象外節「ビット一致を比べる結合テストが未作成」の回収）。
+//! SQL 経由で同じ結果を返すことの結合テスト（Issue #3220。TABLE-12・TABLE-26・SQL-33 のポインタ）。
 //!
-//! ## 本テストが固定するもの・しないもの
-//!
-//! 固定するのは「`from_ids_checked` が高速経路を選ぶ入力（`dense_slots` 無しで非 subset の恒等の候補列
-//! `0..n`）と、従来経路の入力（subset の候補列）で、SQL 経由の結果がビット一致する」ことと、その入力が
-//! provider へ実際に渡ったこと（`Probe`）。**実際に選ばれた variant（`Identity`／`Counts`）は直接観測して
-//! いない**（本体に観測点が無い）。仮に常に `Counts` を返す退行があっても、本テストの結果比較は通る。
-//! variant の選択そのもの（恒等の候補列なら `Identity`、そうでなければ `Counts`）は PR #3375 の単体テスト
-//! `core::searched_ids_tests::from_ids_checked_picks_identity_only_for_exact_identity` が、Identity と
-//! HashMap の検証結果の一致は同 `identity_matches_hashmap_for_all_short_sequences` が固定する。
-//!
-//! ## どちらの入力になるか（`crates/engine/src/sql/exec.rs`）
-//!
-//! `dense_id_counts` は `SearchedIds::from_ids_checked(&slot_ids, dense_slots)` で作られる
-//! （`execute_statement_with_cache_observed` の「Issue #3220」コメント付近）。
-//!
-//! - 高速経路が選ばれる入力: `dense_slots` が `None`（その文の arena に NULL ベクトル行が無い）かつ `slot_ids` が
-//!   ちょうど `0..n`。`slot_ids` はマスク無しなら常に `0..arena.len()`、マスクありなら `kept`
-//!   （元スロット番号の列）なので、マスクが先頭区間でなければ恒等にならない。
-//! - 従来経路の入力: `dense_slots` が `Some`（NULL 行あり）または `slot_ids` が非恒等（マスクで
-//!   1 行おきなど先頭区間でない部分集合に絞った場合）。
-//!
-//! 切り替えに使った条件と、使っていない条件:
-//!
-//! - **マスク（本テストで使用）**: 同じ表・同じ文を 1 回目（走査索引が未構築。縮約 arena を
-//!   作る cold。`slot_ids = 0..5`）と 2 回目（索引が構築済みで `mask_kept_slots` が
-//!   `Some`。`slot_ids = kept = [1,3,5,7,9]`）で流して比べる。
-//! - **NULL ベクトル行（本テストで使用）**: 同じ行に NULL 行 2 件（先頭と途中）を足した表と、足していない表を
-//!   比べる。足した側は `dense_slots = Some`（従来経路の入力）、足していない側は恒等列（高速経路の入力）。
-//!   NULL 行は密側の候補に入らないため、論理的な結果集合は同じになる。
-//! - **削除による slot の穴は使わない**: arena の slot は可視行の並び位置で、削除しても詰まって
-//!   `0..n` のままなので、経路は切り替わらない。
-//! - 先頭区間になるマスク（`id <= 5` 型・全行一致・空）と、WHERE で NULL 行を落とす文は、縮約 arena が
-//!   NULL 無しの恒等列に戻るため切り替えにならない（比較に使わない）。
-//!
-//! - **hybrid（RRF）の密側アダプタ**: スカラー WHERE のマスクは密側へ渡らず（cold/hot とも恒等列で
-//!   `Full`）、トリガは NULL 行だけ。検索語を NULL 行・`b` 行の本文に無い語にして 2 表を比べる。
-//! - 距離演算子は kNN の汎用アームに届く負の内積と、コサインアームの `<=>` を使う。L2・L1 の演算子は
-//!   SQL 実行経路に未接続で拒否されるため使えない（本テストは拒否を固定しない）。
-//!
-//! 経路の証拠は実行ごとに [`Probe`]（`SearchProvider` の記録ラッパ）で取る。provider に渡った
-//! `ids`／`slots` の中身を記録し、高速側は非 subset 呼び出しで `ids == 0..n`、従来側は subset 呼び出しで
-//! 期待したスロット列、であることをアサートする。厳密全走査（`DESC`・`LIMIT` 省略）は provider を通らず
-//! 検証の variant を直接観測できない（上記のとおり他の形も同様）。「provider 呼び出しが 0 件」と、マスク側は `index_mask_scans` の増分で
-//! マスク経路に入ったことを示し、NULL 側は上記の導出（`null_row_count != 0`）に拠る。
-//!
-//! 結果の比較は行・id・距離（score は `f64::to_bits`）・投影セル（`Float`・`Vector` は f64/f32 のビット）・
-//! 行順・結果の列メタ（型）を完全一致で見る。
+//! - 固定するもの: 両入力で SQL 経由の結果がビット一致することと、入力が provider へ実際に渡ったこと
+//!   （[`Probe`]）。選ばれた variant（`Identity`／`Counts`）は直接観測しない。variant の選択は単体テスト
+//!   `core::searched_ids_tests::from_ids_checked_picks_identity_only_for_exact_identity`、Identity と HashMap の
+//!   一致は同 `identity_matches_hashmap_for_all_short_sequences` が固定する。
+//! - 入力の切り替え（`sql/exec.rs` の `SearchedIds::from_ids_checked(&slot_ids, dense_slots)`）: 高速経路は
+//!   `dense_slots == None` かつ `slot_ids == 0..n`、従来経路は `dense_slots` が `Some`（NULL ベクトル行あり）
+//!   または `slot_ids` が非恒等（先頭区間でない部分集合）。
+//! - 切り替えに使う条件: マスク（同じ文を走査索引の未構築時 `0..5` と構築済み `kept = [1,3,5,7,9]` で比べる）と
+//!   NULL ベクトル行（NULL 行 2 件を足した表と足していない表を比べる。論理的な結果集合は同じ）。削除による
+//!   slot の穴や先頭区間になるマスク（縮約 arena が恒等列に戻る）は切り替えにならないため使わない。
+//! - hybrid（RRF）の密側アダプタは、検索語を NULL 行・`b` 行の本文に無い語にして 2 表を比べる。距離演算子は
+//!   負の内積と `<=>`（L2・L1 は SQL 実行経路に未接続）。
+//! - 経路の証拠は [`Probe`] が記録する `ids`／`slots`（厳密全走査は provider を通らない）。結果は行・id・距離
+//!   （`f64::to_bits`）・投影セル・行順・列メタの完全一致で比べる。
 
 use std::sync::{Arc, Mutex};
 

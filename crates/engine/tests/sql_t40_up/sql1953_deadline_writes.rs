@@ -88,7 +88,7 @@ fn err_under(deadline: StatementDeadline, core: &EngineCore, sql: &str) -> SqlSu
 #[test]
 fn sql71_expired_deadline_leaves_no_trace_for_autocommit_writes() {
     let statements: &[&str] = &[
-        // 単一行 INSERT も複数行と同じ契約（codex P1 指摘）。
+        // 単一行 INSERT も複数行と同じ契約。
         "INSERT INTO t (id, k, v) VALUES (9, 9, 9) USING OPERATION_ID 'w-ins1'",
         "INSERT INTO t (id, k, v) VALUES (10, 1, 1), (11, 2, 2) USING OPERATION_ID 'w-ins'",
         "UPDATE t SET v = v + 1 WHERE k > 0 USING OPERATION_ID 'w-upd'",
@@ -125,7 +125,7 @@ fn sql71_expired_deadline_stops_primary_key_point_update() {
 }
 
 /// SQL-71: 対象行が 0 件（述語に一致なし・不在 id）でも、期限切れなら台帳記録の前に `57014` で止まる
-/// （確認点が行ループ内だけだと `Wrote` で commit してしまう。codex P1 指摘）。
+/// （確認点が行ループ内だけだと `Wrote` で commit してしまう）。
 #[test]
 fn sql71_expired_deadline_stops_zero_row_writes() {
     let statements: &[&str] = &[

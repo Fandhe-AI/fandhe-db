@@ -2,12 +2,11 @@
 //! ポインタ: `docs/spec/04-behavior/` ERR-2・ERR-6、SQL 表層のビヘイビア ID 群）の
 //! 結合テスト。
 //!
-//! 従来は束縛箇所ごとに `22000`（InvalidInput）で拒否していた未定義列を、
-//! `SqlSurfaceError::UndefinedColumn`（`42703`）へ揃えた。`EngineCore::execute_sql_in_session`
-//! （production 経路）で、投影・WHERE・ORDER BY・GROUP BY・INSERT 列リスト・UPDATE SET・
-//! DELETE WHERE・JOIN・IN サブクエリ外側列が同じ分類になること、拒否時に副作用が無いこと、
-//! テナントが違っても応答（`wire_code`・文言）が同一であること、型不正（VECTOR 列の
-//! GROUP BY）は従来どおり `22000` のままであることを固定する。
+//! 未定義列は束縛箇所を問わず `SqlSurfaceError::UndefinedColumn`（`42703`）に分類される。
+//! `EngineCore::execute_sql_in_session`（production 経路）で、投影・WHERE・ORDER BY・
+//! GROUP BY・INSERT 列リスト・UPDATE SET・DELETE WHERE・JOIN・IN サブクエリ外側列が
+//! 同じ分類になること、拒否時に副作用が無いこと、テナントが違っても応答（`wire_code`・
+//! 文言）が同一であること、型不正（VECTOR 列の GROUP BY）は `22000` のままであることを固定する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
