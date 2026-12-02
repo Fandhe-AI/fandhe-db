@@ -1,9 +1,6 @@
 //! `vector_knn` 786µs（`docs/design/crossdb-bench.md`。25,000 行・dim 128・
 //! wire 経由・psycopg・p50）の内訳を、wire／SQL 表層／距離カーネル／Top-k の
-//! 4 区分へ切り分ける実測入口（Issue #463。ポインタ: TASK-83・TASK-127・
-//! TASK-158・TASK-73/WIRE-1・SQL-1〜4・RLS-6/RLS-7）。
-//!
-//! # 計測段（tier）
+//! 4 区分へ切り分ける実測入口。
 //!
 //! 同一プロセス内で、同一コーパス（tenant-a 23,000 行 Public ＋ tenant-b 2,000
 //! 行 Private・dim 128・crossdb の可視性モデルと同一）・同一 200 クエリベクトル
@@ -20,43 +17,29 @@
 //! | T3e `wire_encode_only` | `wire_server::result_encoder` による応答エンコードのみ（計測外で得た `QueryResult` を対象） | wire の部分区間（informational） |
 //! | T3 `wire_roundtrip` | in-process ループバックサーバーへの簡易クエリ 1 往復 | wire e2e |
 //!
-//! 4 区分への帰属（min-of-R の中央値を用いる。`harness::knn_wire` 参照）:
-//! - 距離カーネル = T1′
-//! - Top-k（単線条件） = T1s − T1′（負なら n/a）
-//! - SQL 表層 = T2 − T1p
-//! - wire = T3 − T2
-//!
-//! Top-k は並列 provider 下では分離できない（`crates/engine/benches/
-//! knn_profile_bench.rs` と同じ理由）ため、単線条件（T1s − T1′）に限定し、
+//! 帰属（min-of-R の中央値。`harness::knn_wire` 参照）: 距離カーネル = T1′、
+//! Top-k（単線条件） = T1s − T1′（負なら n/a）、SQL 表層 = T2 − T1p、
+//! wire = T3 − T2。Top-k は並列 provider 下では分離できない
+//! （`crates/engine/benches/knn_profile_bench.rs` と同じ理由）ため単線条件に限り、
 //! production 実効値は T1p として別に示す。
 //!
-//! # 計測器の差異
+//! 計測器の差異: crossdb（`scripts/crossdb_bench/self_db.py`）は別プロセスの
+//! release `wire-server` へ psycopg（簡易クエリ）で接続するが、本ベンチは
+//! in-process ループバックの生 TCP クライアントでプロセス間・言語間のオーバー
+//! ヘッドを含まない。T3 は 786µs を下回る見込みで、その残差（psycopg・プロセス間
+//! スケジューリング）は対象外（`docs/design/knn-wire-stage-profile.md`）。
 //!
-//! crossdb（`scripts/crossdb_bench/self_db.py`）は別プロセスの release
-//! `wire-server` バイナリへ psycopg（Python・簡易クエリ・`prepare_threshold=None`）
-//! で接続する。本ベンチは in-process ループバックの生 TCP クライアントで、
-//! プロセス間・言語間のオーバーヘッドを含まない。T3 の実測値は 786µs を下回る
-//! 見込みで、その残差は「クライアント側（psycopg・プロセス間スケジューリング）」
-//! として本ベンチの対象外（`docs/design/knn-wire-stage-profile.md` 参照）。
+//! fail-closed（`.claude/rules/security.md`「テナント境界」）: 出力前に、arena 行数
+//! が可視集合と一致すること、T1p・T2・T3 の返却 id 集合が同一クエリに対し完全
+//! 一致すること、返却 id がすべて可視テナント（tenant-a・id < `TENANT_A_ROWS`）
+//! の範囲であること、T3 が `ErrorResponse`（'E'）を返さないことを検証し、通過
+//! するまで測定値を `println!` しない。
 //!
-//! # fail-closed 検証
-//!
-//! 出力前に以下をすべて検証する（`.claude/rules/security.md`「テナント境界」・
-//! 「fail-closed を維持する」）: arena 行数が可視集合と一致すること、T1p・T2・T3
-//! の返却 id 集合が同一クエリに対し完全一致すること、返却 id がすべて可視
-//! テナント（tenant-a・id < `TENANT_A_ROWS`）の範囲であること、T3 が
-//! `ErrorResponse`（'E'）を返さないこと。すべて通過するまで測定値を一切
-//! `println!` しない（`knn_profile_bench.rs`・`sql_c1_bench.rs` と同一契約）。
-//!
-//! # CI・出力ポリシー
-//!
-//! spec 由来の閾値を持たない情報提供専用のため `.github/workflows/*` へは配線
-//! しない。`GITHUB_ACTIONS` 環境下では起動直後に fail-closed で拒否する
-//! （[`harness::knn_wire::refuse_under_github_actions`]）。`make
-//! bench-knn-wire-profile`（Makefile）から実行する。判定ロジック自体
-//! （時間非依存）は `harness::knn_wire` にあり、`tests/knn_wire_profile_accept.rs`
-//! で `make ci` 側から回帰検証する。production コード
-//! （`crates/engine/src/`・`crates/wire-server/src/`）は無変更。
+//! 情報提供専用のため `.github/workflows/*` へは配線せず、`GITHUB_ACTIONS` 下では
+//! 起動直後に拒否する（[`harness::knn_wire::refuse_under_github_actions`]）。
+//! `make bench-knn-wire-profile` で実行する。判定ロジック（時間非依存）は
+//! `harness::knn_wire` にあり、`tests/knn_wire_profile_accept.rs` が `make ci`
+//! 側で回帰検証する。
 
 #[allow(dead_code)]
 mod harness;
@@ -286,12 +269,9 @@ fn main() {
     for round in 1..=rounds {
         // 本ラウンドの各段（T1′/T1s/T1p/T2/T3e/T3）は、いずれも同じ開始点
         // `round_start` から `iterations_per_stage` 回だけ独立にクエリプールを
-        // 輪番する（codex-review 指摘: ラウンド境界でのみ 1 クエリを進める
-        // 構成では、各段の `run()` が warmup・計測の全反復で同一クエリを
-        // 繰り返し測定クエリ数が rounds 件（既定 5・上限 50）に留まり、
-        // ラウンド間の入力差がノイズに混ざっていた。各段の全反復でクエリ集合を
-        // 一巡させることで、1 ラウンドあたり最大 `iterations_per_stage` 件・
-        // 全体で最大 `rounds * iterations_per_stage` 件のクエリを反映する）。
+        // 輪番する。各段の全反復でクエリ集合を一巡させるため、1 ラウンドあたり
+        // 最大 `iterations_per_stage` 件・全体で最大 `rounds * iterations_per_stage`
+        // 件のクエリを反映し、ラウンド間の入力差がノイズに混ざらない。
         // 各段の反復回数・開始点が同一であるため、最終反復のインデックス
         // （`round_last_idx`）は段をまたいで一致し、T1p・T2・T3 の id 完全一致
         // 検証（本ループ末尾）はこの最終反復のクエリに対して行う。
@@ -351,10 +331,9 @@ fn main() {
 
         // T1p: 並列 provider（production 既定）。round_start から輪番（他段と
         // 同一の開始点・反復回数のため、各反復のクエリは T2・T3 の同一反復目と
-        // 一致する）。返却 id は反復ごとに `t1p_ids_all` へ追記し、計測区間の
-        // 最後の反復だけでなく全反復（warmup 含む）を検証対象にする
-        // （codex-review 指摘: 最終反復のみの検証では途中反復の不一致・可視外
-        // 混入を見逃す）。
+        // 一致する）。返却 id は反復ごとに `t1p_ids_all` へ追記し、最終反復だけ
+        // でなく全反復（warmup 含む）を検証対象にする（途中反復の不一致・可視外
+        // 混入を見逃さないため）。
         let mut t1p_cursor = round_start;
         let mut t1p_ids_all: Vec<Vec<u64>> = Vec::with_capacity(iterations_per_stage);
         let t1p = run(&config, || {
@@ -397,11 +376,10 @@ fn main() {
         // T2: SQL 表層（wire と同じ入口。SqlArenaCache ウォーム済み）。
         // round_start から輪番（他段と同一の開始点・反復回数）。応答エンコード
         // 用サンプル（T3e が使う `QueryResult`）はこの測定区間の外で別途 1 回
-        // だけ取得する（codex-review 指摘: 計測クロージャ内で毎反復
-        // `result.clone()` すると SQL 表層区分〔T2〕にエンコード用複製コストが
-        // 混入し過大評価・wire 側が過小評価されうる。測定クロージャは
-        // `execute_sql_in_session` の戻り値をそのまま `black_box` へ渡すだけに
-        // する）。
+        // だけ取得する（計測クロージャ内で毎反復 `result.clone()` すると T2 に
+        // エンコード用複製コストが混入し、T2 を過大・wire 側を過小に評価する。
+        // 測定クロージャは `execute_sql_in_session` の戻り値をそのまま
+        // `black_box` へ渡すだけにする）。
         let mut t2_cursor = round_start;
         let mut t2_ids_all: Vec<Vec<u64>> = Vec::with_capacity(iterations_per_stage);
         let mut hot_session = SessionState::default();
@@ -542,11 +520,10 @@ fn main() {
 
         // T1p・T2・T3 は本ラウンドで同一の開始点・反復回数からクエリプールを
         // 輪番したため、反復インデックスが同じであれば同一クエリに対する
-        // 呼び出しであり、返却 id 集合は完全一致するはずである（モジュール
-        // 冒頭コメント「fail-closed 検証」の宣言どおり）。codex-review 指摘
-        // （PRRT_kwDOUAKASM6fph58）: 以前は最終反復のみを検証しており、途中
-        // 反復の不一致・可視外混入を見逃していた。ここでは各段が収集した
-        // 全反復（warmup 含む・`iterations_per_stage` 件）を突き合わせる。
+        // 呼び出しであり、返却 id 集合は完全一致するはずである（冒頭 doc の
+        // fail-closed 検証）。最終反復だけでは途中反復の不一致・可視外混入を
+        // 見逃すため、各段が収集した全反復（warmup 含む・`iterations_per_stage`
+        // 件）を突き合わせる。
         if t1p_ids_all.len() != iterations_per_stage
             || t2_ids_all.len() != iterations_per_stage
             || t3_ids_all.len() != iterations_per_stage
@@ -642,17 +619,15 @@ fn main() {
     println!("{}", render_reference_band_line(reference_band_pct));
 
     // 4 区分内訳（分子・分母とも min-of-R で統一。distance/topk は単線条件・
-    // SQL/wire は production 実効値〔parallel〕基準。codex-review 指摘対応:
-    // 分子〔diff〕は min-of-R どうしの差分のため、分母の「全体構成比」にも
-    // min-of-R の `t3_min` を使う——旧実装は median-of-R の `t3_med` を分母に
-    // 使っており統計量が不統一だった）。
+    // SQL/wire は production 実効値〔parallel〕基準。分子〔diff〕は min-of-R
+    // どうしの差分のため、分母の「全体構成比」にも min-of-R の `t3_min` を使う）。
     //
     // `ratio`（全体構成比・`t3_min` に対する比率）と `band`（ノイズ判定）は
     // 別の分母から算出する独立した値であり意図的に分離している
-    // （codex-review 指摘対応: `benchmark-judgement-policy.md` §4 が要求する
-    // ノイズ判定は「対象区間自身の相対増分 `|to/from-1|`」であって、全体への
-    // 構成比ではないため `ratio` をノイズ判定へ流用しない。`from` がゼロの
-    // 距離カーネル区分は増分率が定義できないため band を `None` とする）。
+    // （`benchmark-judgement-policy.md` §4 が要求するノイズ判定は「対象区間
+    // 自身の相対増分 `|to/from-1|`」であって全体への構成比ではないため、
+    // `ratio` をノイズ判定へ流用しない。`from` がゼロの距離カーネル区分は
+    // 増分率が定義できないため band を `None` とする）。
     let render_bucket = |label: &str, from: Duration, to: Duration| match bucket_diff(from, to) {
         Some(diff) => {
             let ratio = diff_ratio_pct(diff, t3_min)
