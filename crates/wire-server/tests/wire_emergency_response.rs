@@ -1,24 +1,22 @@
-//! wire-server の結合テスト（TASK-97・TASK-153、対象ビヘイビア: RECOVER-6・
-//! ERR-5。ポインタ: `docs/spec/05-tasks.md` TASK-97・TASK-153・
+//! wire-server の結合テスト（TASK-97・TASK-153、対象ビヘイビア: RECOVER-6・ERR-5。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-97・TASK-153・
 //! `docs/spec/04-behavior/recovery.md` RECOVER-6・
 //! `docs/spec/04-behavior/error-format.md` ERR-5）。
 //!
-//! 責務分担: commit 成功境界を跨いだ panic → 緊急応答の同期送出 → abort という
-//! 機構自体の契約（登録・送出判定・世代一致・abort シグナル）は
-//! `crates/engine/tests/recover6_panic_hook.rs` が既に固定している
+//! 責務分担: commit 成功境界を跨いだ panic → 緊急応答の同期送出 → abort という機構
+//! 自体の契約は `crates/engine/tests/recover6_panic_hook.rs` が固定している
 //! （子プロセスの自己再帰起動・`EmergencyResponseRegistration::register`・
-//! `install_panic_hook` はいずれも同ファイルと同型のパターンをここでも使う）。
-//! 本ファイルはその機構が実際に送出するバイト列の**内容**――wire-server が
-//! `crate::simple_query::build_emergency_response_bytes` で組み立てる実
-//! ErrorResponse（`S`=`ERROR`・`C`=`XX000`・`M`=`internal error`・`D`=
-//! `crate::error_response::MAY_BE_COMMITTED_DETAIL`）――を実 TCP 越しに検証する
-//! ことに専念する（`wire_server::simple_query::emergency_response_bytes()` の
-//! 公開アクセサ経由で登録するバイト列を取得する点のみ、engine 側の結合テスト
-//! （不透明なマーカー列を独自に登録する）と異なる）。
+//! `install_panic_hook` は同ファイルと同型のパターンを使う）。本ファイルは機構が実際に
+//! 送出するバイト列の**内容**――wire-server が
+//! `crate::simple_query::build_emergency_response_bytes` で組み立てる実 ErrorResponse
+//! （`S`=`ERROR`・`C`=`XX000`・`M`=`internal error`・
+//! `D`=`crate::error_response::MAY_BE_COMMITTED_DETAIL`）――を実 TCP 越しに検証する
+//! （登録するバイト列を `wire_server::simple_query::emergency_response_bytes()` で
+//! 取得する点のみ engine 側と異なる）。
 //!
-//! `wire_error_response.rs::read_error_response_fields` の `!has_detail`
-//! アサーションが固定する「通常応答は `D` を含まない」契約とは対照的に、本
-//! ファイルは「緊急応答は `D` を含む」契約を固定する。
+//! `wire_error_response.rs::read_error_response_fields` の `!has_detail` が固定する
+//! 「通常応答は `D` を含まない」契約と対照的に、本ファイルは「緊急応答は `D` を含む」
+//! 契約を固定する。
 
 use std::io::Read as _;
 use std::net::{TcpListener, TcpStream};

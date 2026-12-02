@@ -4,8 +4,7 @@
 //!
 //! production の中核（`result_encoder::encode_ready_for_query` と、
 //! `simple_query.rs`/`handshake.rs`/`extended_query.rs` の各 `ReadyForQuery`
-//! 送出箇所がすべて `txn.status()` を渡す結線）は PR #1041（Issue #942 の
-//! codex-review 指摘対応）で実装済みであり、
+//! 送出箇所がすべて `txn.status()` を渡す結線）は Issue #942 で実装済みであり、
 //! `wire942_extended_transaction.rs::simple_query_ready_for_query_status_reflects_transaction_state`／
 //! `extended_query_sync_ready_for_query_status_reflects_transaction_state` が
 //! 基本の I→T→E→I 遷移をすでに固定している

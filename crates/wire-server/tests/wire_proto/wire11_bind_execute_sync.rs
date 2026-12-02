@@ -287,7 +287,7 @@ fn max_rows_splits_result_without_reexecuting() {
 
     // 3 回目: 残り 1 行 + CommandComplete（再実行なし）。タグはその回の Execute で
     // 送った件数（1）から組み立てる（PostgreSQL 17 の `PortalRun`。pquery.c の
-    // `qc->nprocessed = nprocessed`。累計ではない。Issue #1798 で是正）。
+    // `qc->nprocessed = nprocessed`。累計ではない）。
     send_length_prefixed_message(&mut stream, b'E', &execute_body("p1", 2));
     let (kind, body) = read_message(&mut stream);
     assert_eq!(kind, b'D');
@@ -320,7 +320,7 @@ fn max_rows_splits_result_without_reexecuting() {
     assert_eq!(count, 5);
 }
 
-/// PR #1013 レビュー指摘（P0）: 中断保持する未送出行の合計バイト数上限
+/// 中断保持する未送出行の合計バイト数上限
 /// （`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`＝16 MiB）は portal 単体ではなく
 /// 接続（セッション）全体で合算して適用される契約を固定する。1 個の
 /// 名前付き portal が上限未満（約 10 MiB）の分だけ中断保持している状態で、
@@ -369,13 +369,9 @@ fn suspended_portal_bytes_are_accounted_across_the_whole_session_not_per_portal(
     send_length_prefixed_message(&mut stream, b'E', &execute_body("p2", 1));
     assert_error_then_recovers(&mut stream, "54000");
 
-    // `assert_error_then_recovers` が送った Sync は、codex P1 是正
-    // （PR #1013）により p1・p2 を問わず全 portal を破棄する（本サーバーに
-    // 明示トランザクションが無く各 Sync サイクルが暗黙トランザクションに
-    // 相当するため）。したがって p1 も Sync 後は portal 不在（08P01）になる
-    // ——「p2 の拒否が p1 の中断状態を破壊しない」という従来の P1 保証は、
-    // 「Sync 自体が意図的に両方を破棄する」という、より安全な契約に置き換
-    // わった。
+    // `assert_error_then_recovers` が送った Sync は p1・p2 を問わず全 portal を破棄する
+    // （本サーバーに明示トランザクションが無く各 Sync サイクルが暗黙トランザクションに
+    // 相当するため）。p1 も Sync 後は portal 不在（08P01）になる。
     send_length_prefixed_message(&mut stream, b'E', &execute_body("p1", 0));
     assert_error_then_recovers(&mut stream, "08P01");
 
@@ -547,7 +543,7 @@ fn queries_sent_before_sync_after_an_error_are_discarded() {
 /// 受け入れ条件 6: portal のライフサイクル。無名 portal は Sync で破棄され、
 /// 本サーバーには明示トランザクション（`BEGIN`/`COMMIT`）が無く各 Sync
 /// サイクルが暗黙トランザクションに相当するため、名前付き・無名を問わず
-/// 全 portal が Sync で破棄される（codex P1 指摘・PR #1013。PostgreSQL の
+/// 全 portal が Sync で破棄される（PostgreSQL の
 /// トランザクション終了時 portal 破棄契約を Sync 境界へ適用）。名前付き
 /// prepared statement は Sync を越えて残る（PostgreSQL と同じ挙動）。
 /// Close は '3' を返し、閉じた後の Execute/Bind はエラーになる。statement
@@ -578,7 +574,7 @@ fn portal_lifecycle_anonymous_named_and_close() {
     assert_error_then_recovers(&mut stream, "08P01");
 
     // 同一 Sync サイクル内（Bind してから Sync を挟まず Execute）では、
-    // 名前付き portal も従来どおり実行できる。
+    // 名前付き portal も実行できる。
     send_length_prefixed_message(&mut stream, b'B', &bind_body("pN", "sN"));
     let (kind, _) = read_message(&mut stream);
     assert_eq!(kind, b'2', "expected BindComplete");
@@ -614,7 +610,7 @@ fn portal_lifecycle_anonymous_named_and_close() {
     assert_eq!(kind, b'3');
 }
 
-/// codex P1 指摘（PR #1013）の回帰防止: Sync が名前付き portal も破棄する
+/// Sync が名前付き portal も破棄する
 /// ことを、[`portal_lifecycle_anonymous_named_and_close`] とは独立に固定
 /// する。Sync 後の名前付き portal への Execute／Describe(Portal) はいずれも
 /// portal 不在エラーになり、名前付き statement は Sync を越えて再 Bind
@@ -655,7 +651,7 @@ fn sync_discards_named_portals_but_keeps_named_statements() {
     assert_ready_for_query(&mut stream);
 }
 
-/// PR #1013 レビュー指摘（Cursor Bugbot Medium）の回帰防止: PostgreSQL は
+/// PostgreSQL は
 /// simple Query（'Q'）の処理を無名 statement／無名 portal への暗黙の
 /// Parse／Bind／Execute と同一視し、その処理時に無名 statement・無名 portal を
 /// 破棄する。拡張クエリプロトコルで確立した無名 portal を Sync せずに残した
@@ -754,7 +750,7 @@ fn flush_does_not_send_ready_for_query_and_nonempty_sync_flush_close_connection(
 /// 長すぎる場合は `54000`。名前付き portal の重複は `08P01`。
 ///
 /// `assert_error_then_recovers` はエラー確認後に Sync を送るが、Sync は
-/// codex P1 是正（PR #1013）により名前付き portal も破棄するため、各チェック
+/// 名前付き portal も破棄するため、各チェック
 /// 間で portal 保持数は 0 へ戻る。重複名チェックは Sync を挟まず同一メッセージ
 /// 系列内（Bind→Bind）で検証する。
 #[test]
@@ -1143,12 +1139,12 @@ fn simple_query_response_is_unchanged_across_extended_sequences() {
     );
 }
 
-/// PR #1013 レビュー指摘（codex P1）の回帰防止: `ignore_till_sync`（拡張クエリ
+/// `ignore_till_sync`（拡張クエリ
 /// プロトコルのエラー後の同期回復モード）中に受け取る `'X'`（Terminate）も、
 /// 通常分岐と同じく length=4・body 厳密に空であることを検証してから終了する。
 /// 検証をすり抜けて即座に `Ok(())` を返す実装では、長さフィールド不正な
 /// malformed Terminate が「エラー後」という条件だけで正規の Terminate として
-/// 受理されてしまう（フレーミング検証契約の回避）。修正後は他の malformed
+/// 受理されてしまう（フレーミング検証契約の回避）。正しくは他の malformed
 /// frame と同じ `08P01`（invalid message frame）の `ErrorResponse` を受け取って
 /// から接続が閉じる。
 #[test]
@@ -1177,10 +1173,10 @@ fn malformed_terminate_during_ignore_till_sync_is_rejected_not_silently_closed()
     msg.extend_from_slice(&3i32.to_be_bytes());
     stream.write_all(&msg).expect("send malformed terminate");
 
-    // 修正前は body を一切読まず即座に `Ok(())` で正常終了していたため、
-    // クライアントは ErrorResponse を受け取らずそのまま EOF になっていた。
-    // 修正後は他の malformed frame と同じ経路（`handshake::respond_and_close`）
-    // で 08P01 の ErrorResponse を受け取ってから接続が閉じる。
+    // body を読まず即座に `Ok(())` で終了すると、クライアントは ErrorResponse を
+    // 受け取らずそのまま EOF になる。正しくは他の malformed frame と同じ経路
+    // （`handshake::respond_and_close`）で 08P01 の ErrorResponse を受け取ってから
+    // 接続が閉じる。
     assert_error_response(&mut stream, "08P01");
 
     // 接続はこの後閉じる（クリーンな EOF、または OS 依存で
@@ -1198,12 +1194,12 @@ fn malformed_terminate_during_ignore_till_sync_is_rejected_not_silently_closed()
     }
 }
 
-/// codex P0 指摘（PR #1013）の回帰防止: `ignore_till_sync`
+/// `ignore_till_sync`
 /// （`extended_query` モジュールドキュメント「エラー後の同期回復」節）中に
 /// 読み捨て対象となるメッセージ（'H' 等）の本文が、宣言長より短いバイト数で
 /// 接続が切断された場合、その切り詰めを正常な読み捨てとして受理せず
 /// fail-closed に接続を閉じる（`framing::discard_body` が `io::copy` の
-/// 戻り値〔実コピー長〕を宣言長と照合するようになったことの確認）。
+/// 戻り値〔実コピー長〕を宣言長と照合することの確認）。
 #[test]
 fn truncated_body_during_ignore_till_sync_discard_closes_the_connection() {
     let (core, _guard) = new_core_with_documents_table();
@@ -1232,12 +1228,10 @@ fn truncated_body_during_ignore_till_sync_discard_closes_the_connection() {
         .shutdown(std::net::Shutdown::Write)
         .expect("shutdown write half to signal EOF mid-body");
 
-    // 修正前は `io::copy` の戻り値を確認せず、EOF による切り詰めコピーを
-    // そのまま `Ok(())` として受理していたため、この後もサーバーは
-    // 同期回復モードのまま次のメッセージ（Sync）を待ち続けていた。
-    // 修正後は `FrameError::Truncated` として fail-closed に接続を閉じる
-    // （エラー応答は送出しない。回復不能なフレーミング違反は他の
-    // `Truncated` 系と同じ扱い）。
+    // `io::copy` の戻り値を確認せず切り詰めコピーを受理すると、サーバーは同期回復
+    // モードのまま次のメッセージ（Sync）を待ち続けてしまう。正しくは
+    // `FrameError::Truncated` として fail-closed に接続を閉じる（エラー応答は送出しない。
+    // 回復不能なフレーミング違反は他の `Truncated` 系と同じ扱い）。
     let mut buf = [0u8; 1];
     match stream.read(&mut buf) {
         Ok(n) => assert_eq!(
@@ -1252,14 +1246,11 @@ fn truncated_body_during_ignore_till_sync_discard_closes_the_connection() {
     }
 }
 
-/// PR #1013 レビュー指摘（Cursor Bugbot Medium）の回帰防止: 実行を試みて
-/// 失敗した portal（`operation_id` 重複により `execute_parsed_in_session`
+/// 実行を試みて失敗した portal（`operation_id` 重複により `execute_parsed_in_session`
 /// 自体がエラーを返すケース）は Sync を越えても `Ready` へ戻らず、次の
-/// Execute は再実行されずに拒否される。以前は `PortalState::Failed` を
-/// `execute_parsed_in_session` の成功後にしか立てていなかったため、呼び出し
-/// 自体が失敗する経路ではこの保護が効かず、同じ named portal への再 Execute
-/// が文を再実行しうる状態だった（named portal は Sync で破棄されないため
-/// unnamed portal と異なりこの経路が回復を生き延びる）。
+/// Execute は再実行されずに拒否される。`PortalState::Failed` は
+/// `execute_parsed_in_session` の成否にかかわらず立てる（named portal は Sync で
+/// 破棄されないため、立てないと同じ portal への再 Execute が文を再実行しうる）。
 #[test]
 fn failed_execute_marks_named_portal_failed_and_rejects_reexecute() {
     let (core, _guard) = new_core_with_documents_table();
@@ -1279,14 +1270,13 @@ fn failed_execute_marks_named_portal_failed_and_rejects_reexecute() {
     assert_error_then_recovers(&mut stream, "23505");
 
     // named portal は Sync を越えて残るため、同じ portal へ再度 Execute する。
-    // 修正前は `Ready` のままだったため再実行を試み同じ `23505` が返っていた
-    // （＝実行が繰り返されていた）のに対し、修正後は `PortalFailed` として
-    // `08P01` を返し、実行し直すには新しい Bind が必要になる。
+    // `Ready` のままなら再実行を試み同じ `23505` が返る（実行が繰り返される）が、
+    // `PortalFailed` として `08P01` を返し、実行し直すには新しい Bind が必要になる。
     send_length_prefixed_message(&mut stream, b'E', &execute_body("pF", 0));
     assert_error_then_recovers(&mut stream, "08P01");
 }
 
-/// PR #1013 レビュー指摘（codex P1）の回帰防止: 書き込み系文（`RETURNING`
+/// 書き込み系文（`RETURNING`
 /// 付き `INSERT`）の commit 成功後、中断バイト上限超過により後処理が失敗した
 /// 場合、`ErrorResponse` に `state=may_be_committed` の `D`（detail）フィールドが
 /// 付き、通常の（commit 前の）失敗とは区別できる（`RECOVER-5` (3)・ERR-5 の
@@ -1416,10 +1406,10 @@ fn max_rows_exact_boundary_suspends_then_completes_with_zero_rows() {
     assert_eq!(String::from_utf8_lossy(&tag[..tag.len() - 1]), "SELECT 0");
 }
 
-/// Issue #1798 codex P1 の回帰防止: `max_rows` ちょうどで行が尽きて `PortalSuspended` になる
+/// `max_rows` ちょうどで行が尽きて `PortalSuspended` になる
 /// 回は、`skip(take)` の行ループが空でも列メタ分を保持する。他 portal の保持量との合計が
 /// セッション上限（`MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`）を超えるなら、DataRow を送る前に
-/// `54000` で拒否する（行ループ内の検査だけでは素通りしていた）。
+/// `54000` で拒否する（行ループ内の検査だけでは足りない）。
 #[test]
 fn exact_exhaustion_suspend_counts_column_metadata_against_session_limit() {
     const ROW_BODY_LEN: usize = 820_000;

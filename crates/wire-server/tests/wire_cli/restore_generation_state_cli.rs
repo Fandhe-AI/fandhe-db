@@ -288,7 +288,7 @@ fn recover17_a_locked_state_file_publishes_nothing() {
     assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));
 }
 
-/// Issue #3094（Cursor Bugbot・Codex P1）: `--generation-state` に掃除の予約名（復元の一時名・確認用ファイル・
+/// `--generation-state` に掃除の予約名（復元の一時名・確認用ファイル・
 /// アーカイブの一時名）を渡すと、新規・既存を問わず引数エラー（終了コード 2）で拒否し、既存の状態ファイルを
 /// 消さない（掃除による高水位の喪失を防ぐ。RECOVER-17 のポインタ）。
 #[test]

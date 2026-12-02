@@ -1,29 +1,22 @@
 //! `--max-dml-affected-rows`／`--max-insert-rows` opt-in（Issue #997）を
 //! バイナリ子プロセスとして起動し、CLI 引数の受理・拒否（fail-closed）を
-//! 外形的に検証する結合テスト。`wire_durability_cli.rs`・
-//! `wire_ddl_permission_cli.rs` と同じ流儀（実バイナリを
+//! 外形的に検証する結合テスト（`wire_durability_cli.rs` と同じ流儀。
 //! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、stderr の
-//! `listening on` 行または非 0 終了・エラーメッセージを外形的に確認する）。
+//! `listening on` 行または非 0 終了・エラーメッセージを確認する）。
+//! 分割実行 DML の 3 フラグ・チャンク間隔／時間上限の 2 フラグも同じ R1〜R4 に含める。
 //!
-//! - R1: 範囲内（Issue #1128 で分割実行 DML の 3 フラグ、Issue #2073 でチャンク間隔・時間上限の 2 フラグも同じ R1〜R4 に含める）（`1..=1_000_000`）の値はいずれのフラグも `listening on` に
-//!   到達すること（起動を妨げない）
-//! - R2: 値の欠落は非 0 終了・stderr にフラグ名を含むこと
-//! - R3: 重複指定は非 0 終了・stderr に "specified more than once" を含むこと
+//! - R1: 範囲内（`1..=1_000_000`）の値は `listening on` に到達する
+//! - R2: 値の欠落は非 0 終了・stderr にフラグ名を含む
+//! - R3: 重複指定は非 0 終了・stderr に "specified more than once" を含む
 //! - R4: 範囲外（`0`・`1_000_001`）・非数値（先頭 `+`・空白・英字混じり）は
-//!   非 0 終了・stderr にフラグ名を含むこと
-//! - R5（codex-review P1 指摘・PR #1122 対応。Issue #3310 で ④ 基準へ改訂）:
-//!   `--max-insert-rows` を `batch_limits.max_batch_chunks`（④。既定 4096）超に設定
-//!   すると起動ログへ `WARNING` 行が出ること・環境変数 `FANDHE_DB_BATCH_MAX_CHUNKS` で
-//!   ④ を引き上げれば同じ `--max-insert-rows` 値でも `WARNING` が出ないこと・
-//!   ① `max_files_per_batch`（既定 64）は行の形に効かないため警告に影響しないこと
-//!   （いずれも `listening on` には到達する。
-//!   `wire_server::dml_limits_opt::insert_rows_cap_warning` 参照）
+//!   非 0 終了・stderr にフラグ名を含む
+//! - R5: `--max-insert-rows` が `batch_limits.max_batch_chunks`（④。既定 4096）超なら
+//!   起動ログに `WARNING` 行が出る（`wire_server::dml_limits_opt::insert_rows_cap_warning`）。
+//!   環境変数 `FANDHE_DB_BATCH_MAX_CHUNKS` で④を引き上げれば同じ値でも出ず、① `max_files_per_batch`
+//!   （既定 64）は行の形に効かず警告に影響しない（いずれも `listening on` には到達する）
 //!
-//! 実際に上限値が engine 側の判定（`54000`・副作用ゼロ）へ届くことは
-//! `crates/engine/tests/sql_predicate_dml_exec.rs`・
-//! `crates/engine/tests/insert_multi_row.rs`（`EngineCore::with_dml_limits`
-//! 経由）の担当（本ファイルは CLI 解析の外形確認に徹する）。
-//! NoSQL 表層（HTTP）まで上限が届くことは `nosql12_affected_rows_limit.rs` が担当する。
+//! engine 側の判定（`54000`・副作用ゼロ）は `crates/engine/tests/sql_predicate_dml_exec.rs`・
+//! `insert_multi_row.rs`、NoSQL 表層（HTTP）は `nosql12_affected_rows_limit.rs` が担当する。
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};

@@ -1,11 +1,9 @@
-//! RLS-11（TASK-195。read-your-writes）の wire・HTTP・表層横断の層 A
-//! 結合テスト。
+//! RLS-11（TASK-195。read-your-writes）の wire・HTTP・表層横断の層 A 結合テスト。
 //!
-//! Issue #973（PR #977）で wire-server の認証導出点（`auth.rs::
-//! session_policy_context`。pg wire・HTTP セッション発行の双方が経由）が
-//! 返す `PolicyContext` の許可可視性を「`Public` のみ」から「`Public` ＋
-//! 自テナントの `Private`」へ切り替えた。本ファイルは production の
-//! 生バイトクライアント（pg wire・HTTP）経由でその契約を固定する:
+//! wire-server の認証導出点（`auth.rs::session_policy_context`。pg wire・HTTP セッション
+//! 発行の双方が経由）が返す `PolicyContext` の許可可視性は「`Public` ＋自テナントの
+//! `Private`」である（Issue #973）。本ファイルは production の生バイトクライアント
+//! （pg wire・HTTP）経由でその契約を固定する:
 //!
 //! - `rls11_wire_read_your_writes_matrix`: pg wire 経由の 3 テナント ×
 //!   {同一接続, 同一テナント別接続（別ユーザー alice2 を含む）, 他テナント}。
@@ -14,9 +12,7 @@
 //! - `rls11_cross_surface_read_your_writes`: 同一 `Arc<EngineCore>` を
 //!   pg wire・HTTP の双方のリスナーへ同時結線し、wire で書いた行を HTTP の
 //!   `search`／`scan`／`aggregate` が、HTTP で書いた行を wire の `SELECT` が
-//!   それぞれ同一テナントから読み戻せることを確認する（`nosql6_insert.rs`・
-//!   `nosql6_tenant_row_id_scope.rs` の「HTTP 経由で書いた行は同一 SQL wire
-//!   セッションからは読み戻せない」という旧前提はここで置き換わる）。
+//!   それぞれ同一テナントから読み戻せることを確認する。
 //!
 //! いずれも `LIMIT`／`limit` を可視総数を上回る値にし、越境・非表示が
 //! 打ち切りに隠れないようにする。

@@ -827,7 +827,7 @@ fn nosql_update_set_jsonb_matches_sql_read_back() {
 }
 
 /// nullable な `JSON`／`JSONB` 列は NoSQL `update` op から JSON `null` で
-/// SQL `NULL` へ更新できる（PR #1014 レビュー指摘対応。INSERT 経路
+/// SQL `NULL` へ更新できる（INSERT 経路
 /// （`nosql_insert_native_json_round_trips_through_scan` 等）・design doc
 /// `docs/design/column-type-extension.md`「#889 追記」節「JSON `null` は
 /// nullable 列なら `NULL`」と表層間・操作間で契約を揃える）。

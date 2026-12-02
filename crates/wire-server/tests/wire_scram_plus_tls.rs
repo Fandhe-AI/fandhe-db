@@ -400,24 +400,18 @@ fn tls_plus_channel_binding_authenticates_successfully() {
     }
 }
 
-/// 受入基準（Issue #1088 codex-review P2 指摘への対応）: 署名アルゴリズム
-/// OID が `ecdsa-with-SHA256`（鍵種別は SPKI 上 Ed25519 のまま）の葉証明書
-/// でも `--tls-scram-channel-binding enable` の accept 側が実クライアント
-/// 接続で機能し、PLUS 交換が最後まで成功して `ReadyForQuery` へ到達する
-/// こと。`tls_channel_binding.rs::ecdsa_signed_ed25519_key_leaf_is_rfc5929_
-/// defined_and_enable_is_accepted` は判定関数の単体確認に留まるため、本
-/// テストは実際にサーバーへ証明書を載せ、クライアント接続・SCRAM-PLUS
-/// 交換の最後まで駆動する。証明書は
-/// [`tls_client::ca_signed_ecdsa_sha256_leaf_certificate_der`] が返す
-/// 実際に CA が署名した DER（README/ADR が案内する「RSA/ECDSA CA 署名済み
-/// 葉証明書」を代表する fixture。codex-review 再指摘で全 0 埋め
-/// `signatureValue` から差し替えた）を使う。`signatureValue` 自体の
-/// 暗号学的検証は `x509.rs` モジュール doc が明記するとおり本実装の
-/// スコープ外（発行者鍵の検証はクライアントの責務）で、実 CA 署名か
-/// どうかでサーバー側の受理判定は変わらないが、本テストは判定を
-/// 変えるためではなく、現実の CA 署名済み証明書が持つ形状（実サイズの
-/// ECDSA 署名・拡張・非空 issuer/subject）でもパーサと PLUS 交換一式が
-/// 通ることを検証する。
+/// 受入基準: 署名アルゴリズム OID が `ecdsa-with-SHA256`（鍵種別は SPKI 上 Ed25519 のまま）の
+/// 葉証明書でも `--tls-scram-channel-binding enable` の accept 側が実クライアント接続で機能し、
+/// PLUS 交換が最後まで成功して `ReadyForQuery` へ到達すること（Issue #1088）。
+/// `tls_channel_binding.rs::ecdsa_signed_ed25519_key_leaf_is_rfc5929_defined_and_enable_is_accepted`
+/// は判定関数の単体確認に留まるため、本テストは実際にサーバーへ証明書を載せ、クライアント接続・
+/// SCRAM-PLUS 交換の最後まで駆動する。証明書は
+/// [`tls_client::ca_signed_ecdsa_sha256_leaf_certificate_der`] が返す実際に CA が署名した DER
+/// （README/ADR が案内する「RSA/ECDSA CA 署名済み葉証明書」を代表する fixture）を使う。
+/// `signatureValue` 自体の暗号学的検証は `x509.rs` モジュール doc が明記するとおり本実装の
+/// スコープ外（発行者鍵の検証はクライアントの責務）で、実 CA 署名かどうかでサーバー側の
+/// 受理判定は変わらない。本テストは、現実の CA 署名済み証明書が持つ形状（実サイズの
+/// ECDSA 署名・拡張・非空 issuer/subject）でもパーサと PLUS 交換一式が通ることを検証する。
 #[test]
 fn tls_plus_channel_binding_authenticates_successfully_with_ecdsa_signed_leaf() {
     let password = b"correct horse battery staple";

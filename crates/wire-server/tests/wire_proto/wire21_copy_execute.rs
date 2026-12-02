@@ -599,7 +599,7 @@ fn copy_to_stdout_applies_header_and_delimiter_via_extended_query() {
     s.shutdown(Shutdown::Write).ok();
 }
 
-/// Issue #1773 レビュー指摘（PR #2649）: 明示トランザクション中の拡張クエリ COPY FROM は、
+/// 明示トランザクション中の拡張クエリ COPY FROM は、
 /// CopyData を poll 間隔（約 100ms）以上送らなくても切断されない。
 #[test]
 fn copy_in_idle_beyond_poll_interval_inside_explicit_txn_is_not_disconnected() {

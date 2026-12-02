@@ -1,4 +1,4 @@
-//! `--scram-mock-key-file`（Issue #940 PR #1006 P1 是正）のファイルサイズ
+//! `--scram-mock-key-file`のファイルサイズ
 //! 上限チェックをバイナリ子プロセスとして起動し、外形的に検証する結合
 //! テスト（`tests/wire_durability_cli.rs` と同じ流儀。
 //! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、非 0 終了・
@@ -6,11 +6,10 @@
 //!
 //! - R1: `SCRAM_MOCK_KEY_FILE_MAX_LEN` を超えるファイルは起動前に
 //!   fail-closed で拒否される（非 0 終了・stderr に上限超過の説明）。
-//!   本テストでは実際に上限バイト数のファイルを書き出さず、`/dev/zero`
-//!   （終端しない特殊ファイル）を指定して検証する——`std::fs::read` に
-//!   よる無制限読み込みだった旧実装ではこの入力に対して listen 前に
-//!   メモリを無制限に確保しようとし続けるが、`Read::take` による本修正後
-//!   は固定上限までしか読まず速やかに拒否されることを確認する。
+//!   本テストでは上限バイト数のファイルを書き出さず、`/dev/zero`
+//!   （終端しない特殊ファイル）を指定する。無制限に読むと listen 前にメモリを
+//!   確保し続けるが、`Read::take` で固定上限までしか読まず速やかに拒否される
+//!   ことを確認する。
 //! - R2: 上限以内の妥当なファイル（`SCRAM_MOCK_KEY_FILE_MIN_LEN` バイトの
 //!   ゼロ埋め）では引き続き `listening on` に到達すること（回帰確認）。
 
@@ -172,7 +171,7 @@ fn oversized_regular_mock_key_file_is_rejected() {
     );
 }
 
-/// R2: 上限以内の妥当なファイル（ゼロ埋め）は従来どおり `listening on` に
+/// R2: 上限以内の妥当なファイル（ゼロ埋め）は `listening on` に
 /// 到達する（回帰確認）。
 #[test]
 fn valid_sized_mock_key_file_still_starts_listening() {

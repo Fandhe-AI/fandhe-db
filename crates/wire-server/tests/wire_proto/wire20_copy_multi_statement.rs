@@ -375,7 +375,7 @@ fn assert_writer_released(addr: std::net::SocketAddr) {
     read_ready_for_query(&mut other);
 }
 
-/// Issue #1773 レビュー指摘: 暗黙トランザクションの COPY 受信が無通信のまま持続時間上限を
+/// 暗黙トランザクションの COPY 受信が無通信のまま持続時間上限を
 /// 越えたら、応答なしで接続を閉じてライタを解放する。
 #[test]
 fn wire20_implicit_copy_idle_past_max_duration_releases_writer() {
@@ -390,7 +390,7 @@ fn wire20_implicit_copy_idle_past_max_duration_releases_writer() {
     assert_writer_released(addr);
 }
 
-/// Issue #1773 レビュー指摘: CopyData の本文を少しずつ送り続けても、持続時間上限で
+/// CopyData の本文を少しずつ送り続けても、持続時間上限で
 /// 接続が閉じられライタが解放される。
 #[test]
 fn wire20_implicit_copy_slow_body_past_max_duration_releases_writer() {
@@ -416,7 +416,7 @@ fn wire20_implicit_copy_slow_body_past_max_duration_releases_writer() {
     assert_writer_released(addr);
 }
 
-/// Issue #1773 レビュー指摘（PR #2649）: 明示トランザクション中の COPY FROM は、`post_auth_loop` が
+/// 明示トランザクション中の COPY FROM は、`post_auth_loop` が
 /// 読み取りタイムアウトを短い poll 値（約 100ms）へ変更していても、CopyData を 100ms 以上
 /// 送らないだけでは切断されない（受信予算は接続本来のタイムアウト）。
 #[test]

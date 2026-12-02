@@ -326,13 +326,12 @@ fn wire6_limit_applies_to_authenticated_and_unauthenticated_alike() {
 /// 分類はクライアントの短い read timeout による「受理か拒否か」の推測
 /// ではなく、サーバー側の決定そのもの（`limiter.active()` の遷移と
 /// `'E'` バイトの到達）をポーリングで観測して行う（Issue #1083）。
-/// 旧実装はクライアント 200ms read timeout の `WouldBlock` を「受理」と
-/// 見なしていたが、accept ループの応答書き込みが負荷下で 200ms を超えて
-/// 遅延すると、本来拒否される接続が `WouldBlock` を返し誤って「受理」に
-/// 分類され得た（accept ループは単一スレッドで listener を順に処理する
-/// ため、`active` の増加はその接続が実際に枠を取得したことのみを意味する。
-/// idle timeout を [`LIMIT_TEST_IDLE_TIMEOUT`] へ延長し、保持中の接続が
-/// テスト実行中に idle 期限で閉じて枠が空く経路も塞ぐ）。
+/// クライアント側 read timeout の `WouldBlock` を「受理」と見なす方式は、accept ループの
+/// 応答書き込みが負荷下で遅延すると拒否される接続を誤って「受理」に分類するため使わない。
+/// accept ループは単一スレッドで listener を順に処理するため、`active` の増加は
+/// その接続が実際に枠を取得したことのみを意味する。idle timeout を
+/// [`LIMIT_TEST_IDLE_TIMEOUT`] へ延長し、保持中の接続が idle 期限で閉じて枠が空く
+/// 経路も塞ぐ。
 #[test]
 fn wire6_concurrent_burst_never_exceeds_max() {
     const MAX: usize = 4;
@@ -412,8 +411,7 @@ fn wire6_concurrent_burst_never_exceeds_max() {
 /// が返った時点では OS の backlog に滞留していて許可枠がまだ付与・解放
 /// されていないことがある。固定時間の `sleep` で待つ方式は、負荷下では
 /// 実際の遷移より早く／遅く終わり、`READ_TIMEOUT`／アイドル期限に対して
-/// 無視できない割合を占めうる（codex-review P2・Cursor Bugbot Medium
-/// 指摘、Issue #1083 継続）。ここでは短い間隔（2ms）で条件を再確認する
+/// 無視できない割合を占めうる。ここでは短い間隔（2ms）で条件を再確認する
 /// ポーリングに置き換え、各回 `active <= max` の不変条件も検証しながら
 /// 許可枠が実際に `expected` へ遷移した事実そのもので合否を判定する
 /// （読み取りタイムアウトの経過待ちに依存しない）。`hang_guard` は
@@ -470,7 +468,7 @@ fn read_rejection_blocking(stream: &mut TcpStream, hang_guard: Duration) {
     // `read` の読み取りタイムアウト（`WouldBlock`／`TimedOut`）を `unwrap_or(0)`
     // で EOF（`Ok(0)`）と同一視すると、拒否応答後にサーバーが接続を閉じない
     // 回帰があってもタイムアウト経過後に「閉じられた」と誤判定してしまう
-    // （codex-review P2 指摘）。`Ok(0)` のみをクローズ成功として扱い、
+    // ため、`Ok(0)` のみをクローズ成功として扱い、
     // タイムアウトは明示的に失敗させる。
     let mut trailing = [0u8; 1];
     match stream.read(&mut trailing) {
@@ -504,13 +502,11 @@ const LIMIT_TEST_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// 初めて固定する）。
 ///
 /// 64 本の接続受理確認は、接続 1 本ごとに固定待ち（50ms）を課す方式では
-/// なく `wait_for_active_exact` によるポーリングで行う（codex-review
-/// P2・Cursor Bugbot Medium 指摘対応: 逐次固定待ちは累積で数秒かかり、
-/// 共有環境の遅延が重なるとアイドル期限に対し先頭接続から閉じられ得る
-/// ため）。idle timeout も [`LIMIT_TEST_IDLE_TIMEOUT`] へ延長する
-/// （Issue #1083。旧値 5 秒は待機上限 5 秒と同じ長さで、負荷下では先頭の
-/// 保持接続が idle timeout で閉じ、64 本受理を待つ間に枠が空いて 65 本目
-/// が受理されてしまい得た）。
+/// なく `wait_for_active_exact` によるポーリングで行う（逐次固定待ちは累積で
+/// 数秒かかり、共有環境の遅延が重なるとアイドル期限に対し先頭接続から閉じられ
+/// 得るため）。idle timeout も [`LIMIT_TEST_IDLE_TIMEOUT`] へ延長する
+/// （Issue #1083。5 秒だと待機上限と同じ長さで、負荷下では先頭の保持接続が
+/// idle timeout で閉じ、64 本受理を待つ間に枠が空いて 65 本目が受理され得るため）。
 #[test]
 fn wire6_production_max_connections_rejects_the_65th_connection() {
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);

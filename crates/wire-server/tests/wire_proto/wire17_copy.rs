@@ -61,12 +61,10 @@ fn new_core_with_nullable_note_table() -> (Arc<EngineCore>, temp_db::CleanupGuar
     (Arc::new(core), guard)
 }
 
-/// `BOOLEAN`／`ARRAY`／`BYTEA`／`ENUM` 列を持つテーブル（Issue #939 レビュー
-/// 指摘: cc232e6 で `bind_copy_record`／`cell_to_copy_value` へ追加した該当
-/// 型がどのテストからも COPY 経路でカバーされていなかったため追加。
-/// engine 側の束縛オラクルは `crates/engine/tests/copy_from.rs` が担い、本
-/// テストは wire フレーミング越しの text 表現往復（COPY TO STDOUT の出力を
-/// そのまま同じテーブルへ COPY FROM STDIN で再投入）に集中する）。
+/// `BOOLEAN`／`ARRAY`／`BYTEA`／`ENUM` 列を持つテーブル（COPY 経路で
+/// `bind_copy_record`／`cell_to_copy_value` の該当型をカバーする）。engine 側の束縛オラクルは
+/// `crates/engine/tests/copy_from.rs` が担い、本テストは wire フレーミング越しの text 表現往復
+/// （COPY TO STDOUT の出力をそのまま同じテーブルへ COPY FROM STDIN で再投入）に集中する。
 fn new_core_with_extended_types_table() -> (Arc<EngineCore>, temp_db::CleanupGuard) {
     use engine::catalog::{ArrayElemType, ArrayType, ColumnType as CT};
     let path = temp_db::unique_db_path("wire17-copy-ext");
@@ -173,7 +171,7 @@ fn send_copy_done(stream: &mut std::net::TcpStream) {
 
 /// PostgreSQL wire v3 の `String` 型（NUL 終端の C 文字列）契約に沿って理由
 /// 文字列へ末尾 NUL を付与して送る（`crates/wire-server/src/copy.rs`
-/// の CopyFail 検証。codex-review 指摘・PRRT_kwDOUAKASM6lugH7）。
+/// の CopyFail 検証）。
 fn send_copy_fail(stream: &mut std::net::TcpStream, reason: &str) {
     let mut body = reason.as_bytes().to_vec();
     body.push(0);
@@ -300,10 +298,9 @@ fn wire17_copy_from_stdin_missing_operation_id_is_rejected_before_copy_in_respon
 }
 
 /// 列名の typo（列リストにスキーマ実在しない列名）は `CopyInResponse`
-/// （`G`）を送出する前に拒否されなければならない（codex-review 指摘・
-/// Issue #939 レビュー対応。修正前は各行のデコード時にしか検出できず、
-/// クライアントは既に copy mode へ入ってからデータ送信を開始してしまって
-/// いた）。`missing_operation_id` テストと同じ「`CopyInResponse` を送出して
+/// （`G`）を送出する前に拒否されなければならない（各行のデコード時にしか検出
+/// できないと、クライアントは既に copy mode へ入ってデータ送信を始めてしまう）。
+/// `missing_operation_id` テストと同じ「`CopyInResponse` を送出して
 /// いないので接続状態は壊れていない」ことの確認まで含める。
 #[test]
 fn wire17_copy_from_stdin_unknown_column_is_rejected_before_copy_in_response() {
@@ -328,7 +325,7 @@ fn wire17_copy_from_stdin_unknown_column_is_rejected_before_copy_in_response() {
 /// `CopyInResponse` を送出する前に拒否されなければならない（同上）。
 /// エラー契約は `bind_copy_record`（`fill_omitted_columns` 経由）・INSERT・
 /// 行内 `\N` 処理と同じ NOT NULL 違反として `23502` に統一する
-/// （PR #1051 codex-review 指摘。列リストでの事前検出とデコード時検出とで
+/// （列リストでの事前検出とデコード時検出とで
 /// エラー契約が経路依存で揺れないようにする）。
 #[test]
 fn wire17_copy_from_stdin_missing_non_nullable_column_is_rejected_before_copy_in_response() {
@@ -441,9 +438,8 @@ fn wire17_copy_from_stdin_rejects_unexpected_message_type_and_closes() {
 
 /// CopyData（'d'）の宣言長が `framing::MAX_MESSAGE_LEN` を超過した場合、通常の
 /// 簡易クエリ 'Q' 経路（フレーミング違反は `wire_code` 付き ErrorResponse を
-/// 送ってから接続終了）と同じ診断契約になること（Issue #939 レビュー指摘:
-/// 修正前は `copy.rs::frame_err_to_io` が `FrameError::TooLarge` を汎用
-/// `io::Error` へ潰し、`ErrorResponse` を一切送らずに切断していた）。
+/// 送ってから接続終了）と同じ診断契約になること（`copy.rs::frame_err_to_io` が
+/// `FrameError::TooLarge` を汎用 `io::Error` へ潰すと ErrorResponse なしで切断される）。
 #[test]
 fn wire17_copy_from_stdin_oversized_copy_data_frame_gets_error_response_before_close() {
     let (core, _guard) = new_core_with_docs_table();
@@ -470,9 +466,8 @@ fn wire17_copy_from_stdin_oversized_copy_data_frame_gets_error_response_before_c
 
 /// CopyDone（'c'）の宣言長が固定 4 バイトと異なる（`FrameError::Malformed`）
 /// 場合も、oversized `CopyData` と同じく `wire_code`（`08P01`）付き
-/// ErrorResponse を送ってから接続を終了すること（Issue #939 レビュー指摘の
-/// 再発防止: 修正は `'d'` 分岐だけでなく `run_copy_from` ループ内の全フレーム
-/// 読み取りへ及ぶべきことの確認）。
+/// ErrorResponse を送ってから接続を終了すること（`'d'` 分岐だけでなく
+/// `run_copy_from` ループ内の全フレーム読み取りが対象であることの確認）。
 #[test]
 fn wire17_copy_from_stdin_malformed_copy_done_frame_gets_error_response_before_close() {
     let (core, _guard) = new_core_with_docs_table();
@@ -589,10 +584,8 @@ fn wire17_copy_to_stdout_output_round_trips_through_copy_from_stdin() {
 
 /// `BOOLEAN`／`ARRAY`／`BYTEA`／`ENUM` 列を含む `COPY (...) TO STDOUT` の
 /// text 表現出力を、そのまま同じテーブルへ `COPY ... FROM STDIN` で別 id へ
-/// 再投入すると値が往復すること（Issue #939 レビュー指摘: cc232e6 で追加した
-/// 4 型の COPY 束縛・エンコードがいずれのテストからもカバーされていなかった
-/// ため追加。`wire17_copy_to_stdout_output_round_trips_through_copy_from_stdin`
-/// と同じ検証形）。
+/// 再投入すると値が往復すること（4 型の COPY 束縛・エンコードの検証。
+/// `wire17_copy_to_stdout_output_round_trips_through_copy_from_stdin` と同じ検証形）。
 #[test]
 fn wire17_copy_to_stdout_output_round_trips_extended_column_types() {
     let (core, _guard) = new_core_with_extended_types_table();
@@ -669,10 +662,9 @@ fn wire17_copy_to_stdout_output_round_trips_extended_column_types() {
 
 /// CSV 形式の `COPY (...) TO STDOUT` が NULL 列を出力し、その出力を同じ
 /// テーブルへ CSV 形式 `COPY ... FROM STDIN` で再投入すると NULL のまま戻る
-/// こと（レビュー指摘: text 形式の `\N` をそのまま CSV へ流用すると、CSV 側の
-/// NULL 表現（引用符なし空フィールド）と食い違い "\N" という文字列に化けて
-/// 往復が壊れていた。`crates/wire-server/src/copy.rs::encode_copy_data_row_into`
-/// の CSV 分岐固定）。
+/// こと（text 形式の `\N` をそのまま CSV へ流用すると、CSV 側の NULL 表現
+/// （引用符なし空フィールド）と食い違い "\N" という文字列に化けて往復が壊れる。
+/// `crates/wire-server/src/copy.rs::encode_copy_data_row_into` の CSV 分岐固定）。
 #[test]
 fn wire17_copy_csv_null_round_trips_through_copy_from_stdin() {
     let (core, _guard) = new_core_with_nullable_note_table();
@@ -727,16 +719,14 @@ fn wire17_copy_csv_null_round_trips_through_copy_from_stdin() {
 
 /// COPY FROM STDIN の途中で Terminate（'X'）が届いた場合、CopyDone の 4 バイト
 /// 長さフィールドと対称に自身の長さフィールド（4 バイト固定・body 厳密に空）を
-/// 確実に消費すること（レビュー指摘: 消費しないと `post_auth_loop` がその
+/// 確実に消費すること（消費しないと `post_auth_loop` がその
 /// 4 バイトを次のメッセージ種別バイトとして誤読しデシンクする）。
 ///
 /// Terminate は通常の簡易クエリループと同じく接続そのものを終了させる
-/// 契約（PostgreSQL 本家の Terminate 契約と同じ。codex-review P1 指摘・
-/// discussion_r4096720859: 以前は COPY 中の Terminate を消費するだけで
-/// 通常のクエリループへ戻ってしまい、クライアントが自発的にソケットを
-/// 閉じない限り接続スロットを保持し続けていた）ため、Terminate 後は
-/// サーバー側が能動的に接続を閉じる（追加の読み取りが EOF になる）ことを
-/// 確認する。
+/// 契約（PostgreSQL 本家の Terminate 契約と同じ。消費するだけで通常のクエリ
+/// ループへ戻ると、クライアントが自発的にソケットを閉じない限り接続スロットを
+/// 保持し続ける）ため、Terminate 後はサーバー側が能動的に接続を閉じる
+/// （追加の読み取りが EOF になる）ことを確認する。
 #[test]
 fn wire17_copy_from_stdin_terminate_mid_copy_closes_connection() {
     let (core, _guard) = new_core_with_docs_table();
@@ -810,10 +800,8 @@ fn wire17_copy_from_stdin_flush_sync_without_body_are_ignored() {
 /// COPY FROM STDIN の途中で本文付き（宣言長が 4 バイトを超える）Flush
 /// （'H'）／Sync（'S'）が届いた場合、PostgreSQL wire v3 上この 2 種類は
 /// length=4（body 厳密に空）以外の形状を持たないため `08P01` で fail-closed
-/// に拒否し接続を終了すること（codex-review 指摘・
-/// discussion PRRT_kwDOUAKASM6ltrHb: 旧実装は最大長のみを検証し任意の本文を
-/// 読み捨てて正常受理していた）。'H'／'S' いずれも同じ検証経路を通ることを
-/// 確認する。
+/// に拒否し接続を終了すること（最大長のみの検証では任意の本文を読み捨てて
+/// 受理してしまう）。'H'／'S' いずれも同じ検証経路を通ることを確認する。
 #[test]
 fn wire17_copy_from_stdin_flush_sync_with_body_is_rejected() {
     for type_byte in *b"HS" {
@@ -836,11 +824,9 @@ fn wire17_copy_from_stdin_flush_sync_with_body_is_rejected() {
 /// 本文が空の Flush（'H'）を連送しても、フレームヘッダー分の固定
 /// オーバーヘッド（`limits::COPY_DISCARD_FRAME_OVERHEAD_BYTES`）とメッセージ
 /// 件数上限（`limits::COPY_DISCARD_MAX_MESSAGES`）により最終的に `08P01` の
-/// ErrorResponse を送ってから接続を終了すること（codex-review 指摘・
-/// PRRT_kwDOUAKASM6ltyY2: 旧実装は `CopyData`（'d'）のバイト量・本文付き
-/// Flush／Sync のバイト量しかこの上限に数えず、body が空のフレームを連送
-/// すると予算を一切消費できず、クライアントが極小フレームを送り続けることで
-/// DoS 上限を無制限に回避し接続スロットを占有し続けられた）。
+/// ErrorResponse を送ってから接続を終了すること（`CopyData`（'d'）・本文付き
+/// Flush／Sync のバイト量だけを数えると、body が空のフレームの連送が予算を一切消費せず、
+/// クライアントが極小フレームを送り続けて DoS 上限を回避し接続スロットを占有できる）。
 #[test]
 fn wire17_copy_from_stdin_empty_flush_sync_spam_counts_toward_discard_budget() {
     let (core, _guard) = new_core_with_docs_table();
@@ -862,10 +848,9 @@ fn wire17_copy_from_stdin_empty_flush_sync_spam_counts_toward_discard_budget() {
 }
 
 /// 行デコードエラー（`session.feed` 失敗）後の読み捨てモード中に
-/// `limits::COPY_DISCARD_MAX_BYTES` を超えた場合、旧実装は応答なしの生
-/// `io::Error` で切断していた（codex-review P1 指摘・discussion_
-/// r4096720869）。他の frame エラー経路と同じく `08P01` の ErrorResponse を
-/// 送ってから接続を終了する契約であることを確認する。
+/// `limits::COPY_DISCARD_MAX_BYTES` を超えた場合も、他の frame エラー経路と同じく
+/// `08P01` の ErrorResponse を送ってから接続を終了する契約（応答なしの生 `io::Error`
+/// での切断は不可）であることを確認する。
 #[test]
 fn wire17_copy_from_stdin_discard_budget_exceeded_after_row_error_gets_error_response_before_close()
 {
@@ -896,13 +881,12 @@ fn wire17_copy_from_stdin_discard_budget_exceeded_after_row_error_gets_error_res
     expect_connection_closed(&mut stream);
 }
 
-/// codex-review P0 指摘（PRRT_kwDOUAKASM6luiS5）: `errored` が `None`（＝
-/// まだ正常に取り込み処理中）の間、body が空（宣言長 4）の `CopyData` を
-/// 連送しても `session.feed` は進捗（`running_bytes` の増加・行確定）を
-/// 一切伴わないため、旧実装ではどの上限（`COPY_DISCARD_MAX_BYTES`／
-/// `COPY_DISCARD_MAX_MESSAGES`）も消費されず接続スロットを無期限に占有
-/// できた。エラー未発生の状態でも空 `CopyData` の連送が同じ discard 予算へ
-/// 数えられ、上限超過時に `08P01` で fail-closed に切断されることを確認する。
+/// `errored` が `None`（＝まだ正常に取り込み処理中）の間、body が空（宣言長 4）の
+/// `CopyData` を連送しても `session.feed` は進捗（`running_bytes` の増加・行確定）を
+/// 一切伴わないため、どの上限（`COPY_DISCARD_MAX_BYTES`／`COPY_DISCARD_MAX_MESSAGES`）も
+/// 消費されず接続スロットを無期限に占有できてしまう。エラー未発生の状態でも空 `CopyData`
+/// の連送が同じ discard 予算へ数えられ、上限超過時に `08P01` で fail-closed に切断
+/// されることを確認する。
 #[test]
 fn wire17_copy_from_stdin_empty_copy_data_spam_before_any_error_counts_toward_discard_budget() {
     let (core, _guard) = new_core_with_docs_table();
@@ -924,11 +908,10 @@ fn wire17_copy_from_stdin_empty_copy_data_spam_before_any_error_counts_toward_di
     expect_connection_closed(&mut stream);
 }
 
-/// codex-review P1 指摘（PRRT_kwDOUAKASM6lugH7）: `CopyFail` の理由文字列は
-/// PostgreSQL wire v3 の `String` 型（NUL 終端の C 文字列）契約に従う必要が
-/// あり、旧実装は宣言長のみを検証し本文を無条件に読み捨てていたため NUL
-/// 終端を欠く本文も正常な `CopyFail` として受理していた。末尾 NUL を持たない
-/// 本文は `08P01` で fail-closed に拒否され、接続が終了することを確認する。
+/// `CopyFail` の理由文字列は PostgreSQL wire v3 の `String` 型（NUL 終端の C 文字列）
+/// 契約に従う必要があり、宣言長のみを検証して本文を読み捨てると NUL 終端を欠く本文も
+/// 正常な `CopyFail` として受理してしまう。末尾 NUL を持たない本文は `08P01` で
+/// fail-closed に拒否され、接続が終了することを確認する。
 #[test]
 fn wire17_copy_from_stdin_copy_fail_without_nul_terminator_is_rejected() {
     let (core, _guard) = new_core_with_docs_table();
@@ -989,23 +972,11 @@ fn wire17_copy_from_stdin_copy_fail_with_embedded_nul_is_rejected() {
 // ---------------------------------------------------------------------
 // 複数文メッセージとの相互作用（WIRE-16・TASK-219・Issue #938 との整合）。
 //
-// `handshake::post_auth_loop` の `'Q'` 分岐は `is_copy_statement` を
-// メッセージ全文へ適用してから分岐するため（`crate::copy` モジュール
-// ドキュメント参照）、以下の 3 形を固定する:
-//   (1) 単一の `COPY` 文に許容される末尾セミコロン 1 個は受理される
-//       （`sql::allowlist::Parser::expect_end_of_statement` が単一文と同じく
-//       許容する）。
-//   (2) `COPY ...; <他の文>` は `is_copy_statement` が真になり
-//       `crate::copy::run` へ委譲されるが、`expect_end_of_statement` が
-//       余剰トークンを検出して `42601` へ落ちる（CopyInResponse は一度も
-//       送出されない）。
-//   (3) `<他の文>; COPY ...` は `is_copy_statement` が偽（先頭が `COPY` で
-//       ない）になり `simple_query::execute_and_respond` の複数文経路へ流れる。
-//       `COPY` は `sql::allowlist::validate_sql` の許可形状に含まれないため
-//       （`sql::copy` モジュールドキュメント参照）、2 文目の実行時に `42601`
-//       で拒否される。
-// いずれの形でも `post_auth_loop` の後続メッセージ読み取りがデシンクしない
-// （後続の通常クエリが正しく処理される）ことをあわせて確認する。
+// `handshake::post_auth_loop` の `'Q'` 分岐は `is_copy_statement` をメッセージ全文へ
+// 適用してから分岐する（`crate::copy` モジュールドキュメント参照）。COPY を含む
+// 複数文メッセージの形ごとの契約は以下の各テスト (1)〜(4) が固定する。いずれの形でも
+// `post_auth_loop` の後続メッセージ読み取りがデシンクしない（後続の通常クエリが
+// 正しく処理される）。
 // ---------------------------------------------------------------------
 
 /// (1) 単一 `COPY` 文の末尾に許容セミコロンが 1 個だけ付いた形は通常どおり
@@ -1064,8 +1035,8 @@ fn wire17_copy_from_stdin_followed_by_another_statement_runs_copy_in_then_contin
 }
 
 /// (3) `SELECT ...; COPY ... FROM STDIN ...`（Issue #1175）: 書き込みは最後の 1 文だけ
-/// なので従来どおり逐次実行され、2 文目の `COPY` は PostgreSQL と同じく CopyIn
-/// サブプロトコルへ入って完了する（従来は `42601`）。1 文目の応答は通常どおり届き、
+/// なので逐次実行され、2 文目の `COPY` は PostgreSQL と同じく CopyIn
+/// サブプロトコルへ入って完了する。1 文目の応答は通常どおり届き、
 /// `ReadyForQuery` は最後にちょうど 1 回。
 #[test]
 fn wire17_copy_from_stdin_as_last_statement_of_multi_statement_message_runs_copy_in() {

@@ -2,8 +2,8 @@
 //! 結合テスト（WIRE-26・WIRE-14・TABLE-13。TASK-339・Issue #2444。ポインタ:
 //! `docs/spec/04-behavior/wire-protocol.md`）。
 //!
-//! 役割: #2442（結果列のバイナリ符号化）・#2443（パラメータのバイナリ復号）の実装が、
-//! PG17 の `numeric_send`／受信検証とバイト単位・SQLSTATE 単位で整合することを固定する。
+//! 役割: 結果列のバイナリ符号化（#2442）・パラメータのバイナリ復号（#2443）が PG17 の
+//! `numeric_send`／受信検証とバイト単位・SQLSTATE 単位で整合することを固定する。
 //! 結果側は全ベクタが PG17 とバイト一致する。パラメータ側の境界は、PG17 と一致する行と
 //! WIRE-26 の期待（長さ不正は `08P01`・アロケーション前の `ndigits` 上限・NaN／Infinity は
 //! テキスト形式と同じコード）に従って意図的に異なる行を表で持ち、差分は `diff` フラグと
@@ -17,8 +17,7 @@
 //! - パラメータ側: psycopg 3 の Dumper（`format = Format.BINARY`・`oid = 1700`・`dump` が
 //!   生バイトを返す）で `select %s::numeric(p,s)::text` へ Bind し、`sqlstate` を記録する。
 //!
-//! 層構成: API 層（エンコーダ単体）・wire 層の結果側・パラメータ往復・境界の SQLSTATE・
-//! テナント境界。
+//! 層構成: API 層（エンコーダ単体）・wire 層の結果側・パラメータ往復・境界の SQLSTATE・テナント境界。
 
 use crate::common;
 

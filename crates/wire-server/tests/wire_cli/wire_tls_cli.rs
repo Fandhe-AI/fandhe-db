@@ -1,44 +1,23 @@
-//! `--tls-cert`／`--tls-key`／`--tls-mode`／`--tls-scram-channel-binding`
-//! opt-in（Issue #967・#970・親 #941・TASK-228。WIRE-7, WIRE-9, WIRE-18
-//! ポインタ）をバイナリ子プロセスとして起動し、CLI 引数の受理・拒否
-//! （fail-closed）・既定不変・平文ポリシー（`require`／`allow`）・
-//! SCRAM-SHA-256-PLUS 提示可否・秘密値の非出力を外形的に検証する結合
-//! テスト。
-//!
-//! `tests/wire_durability_cli.rs`（Issue #850）・`tests/wire_search_engine_cli.rs`
-//! （Issue #656）と同じ流儀（実バイナリを
-//! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、stderr の
-//! `listening on` 行・非 0 終了・エラーメッセージを外形的に確認する）で、
-//! `SSLRequest`/StartupMessage の送受信は `tests/common/tls_client.rs`
-//! （TLS 1.3 最小クライアント）・本ファイル内のヘルパーを使う。
+//! `--tls-cert`／`--tls-key`／`--tls-mode`／`--tls-scram-channel-binding` opt-in（Issue #967・#970。WIRE-7, WIRE-9, WIRE-18 ポインタ）を
+//! バイナリ子プロセスとして起動し、CLI 引数の受理・拒否（fail-closed）・既定不変・平文ポリシー・SCRAM-SHA-256-PLUS 提示可否・
+//! 秘密値の非出力を外形的に検証する（`CARGO_BIN_EXE_wire-server` で起動し、stderr の `listening on` 行・非 0 終了・エラー文言を確認。
+//! TLS 側は `tests/common/tls_client.rs`）。
 //!
 //! - R1: フラグ未指定時は挙動不変（`SSLRequest` へ `'N'`・`TLS enabled` 行なし）
-//! - R2: `--tls-cert`／`--tls-key`（`--tls-mode` 省略＝既定 `require`）で
-//!   TLS ハンドシェイク→StartupMessage→cleartext 認証→簡易クエリ往復まで
-//!   完走し、`TLS enabled (mode=require)` が 1 行だけ出ること
-//! - R3: R2 と同じ構成で、`SSLRequest` を経ない平文 StartupMessage は
-//!   `08P01` の ErrorResponse を受けて切断されること
-//! - R4: `--tls-mode allow` は TLS 完走・平文完走の双方が成立し、ログは
-//!   `mode=allow` になること
-//! - R5: 組合せ不正・値欠落・重複指定・読み込み失敗（存在しないファイル・
-//!   不正な PEM・鍵と証明書の公開鍵不一致・期限切れ証明書）はいずれも
-//!   非 0 終了・フラグ名を含む説明が出ること。`--surface nosql` との併用は
-//!   Issue #968 で HTTPS 終端へ置き換え済み
-//!   （`tls_with_nosql_surface_serves_https`。層 A 網羅は
-//!   `tests/http10_tls_surface.rs`）
+//! - R2: `--tls-cert`／`--tls-key`（`--tls-mode` 省略＝既定 `require`）で TLS ハンドシェイク→
+//!   StartupMessage→cleartext 認証→簡易クエリ往復まで完走し、`TLS enabled (mode=require)` が 1 行だけ出ること
+//! - R3: R2 と同じ構成で、`SSLRequest` を経ない平文 StartupMessage は `08P01` の ErrorResponse で切断されること
+//! - R4: `--tls-mode allow` は TLS 完走・平文完走の双方が成立し、ログは `mode=allow` になること
+//! - R5: 組合せ不正・値欠落・重複指定・読み込み失敗（存在しないファイル・不正な PEM・鍵不一致・期限切れ証明書）は
+//!   非 0 終了・フラグ名を含む説明が出ること。`--surface nosql` 併用は HTTPS 終端（`tls_with_nosql_surface_serves_https`）
 //! - R6: 非ループバック bind × `allow` は非 0 終了し hint 行が出ること
-//! - R7: R2・R5 の stderr に鍵・証明書の内容（seed の hex・PKCS#8 の
-//!   base64 本文・証明書 PEM の本文）が含まれないこと
-//! - R8（Issue #970・#1088）: `--tls-scram-channel-binding` 単独指定は
-//!   組合せ不正・未知の語彙値は fail-closed 拒否。葉証明書の署名アルゴリズム
-//!   に RFC 5929 が定義するハッシュが無い（Ed25519 など）場合の `enable` は
-//!   `--auth-method` に関わらず起動時に非 0 終了で拒否され、機構リスト自体
-//!   が構築されない（黙って PLUS 非提示へ縮退しない）。RFC 5929 が定義する
-//!   ハッシュを持つ署名（ECDSA-SHA256 等）の葉証明書であれば `enable` は
-//!   受理され、AuthenticationSASL の機構リストへ `SCRAM-SHA-256-PLUS` を
-//!   追加し起動ログへ運用上の注意行を 1 行出す。未指定（既定 `disable`）・
-//!   明示 `disable` はいずれも機構リストが `SCRAM-SHA-256` のみのまま・
-//!   注意行も出ないこと
+//! - R7: R2・R5 の stderr に鍵・証明書の内容（seed の hex・PKCS#8 の base64 本文・証明書 PEM の本文）が含まれないこと
+//! - R8（Issue #1088）: `--tls-scram-channel-binding` 単独指定・未知の語彙値は fail-closed 拒否。
+//!   葉証明書の署名アルゴリズムに RFC 5929 が定義するハッシュが無い（Ed25519 など）場合の `enable` は
+//!   `--auth-method` によらず起動時に非 0 終了で拒否される（黙って PLUS 非提示へ縮退しない）。
+//!   定義がある署名（ECDSA-SHA256 等）の葉証明書なら `enable` は受理され、機構リストへ
+//!   `SCRAM-SHA-256-PLUS` を追加し運用上の注意行を 1 行出す。未指定・明示 `disable` は
+//!   `SCRAM-SHA-256` のみで注意行も出ない
 
 use crate::common;
 use crate::tls_client;
@@ -1115,8 +1094,7 @@ fn connect_tls_and_read_sasl_mechanisms(addr: std::net::SocketAddr) -> Vec<Strin
     read_authentication_sasl_mechanisms(&mut channel)
 }
 
-/// [`write_valid_tls_pair`] の実 CA 署名版（codex-review P2
-/// 指摘・Issue #1088）: 手組み DER の全 0 埋め `signatureValue` ではなく、
+/// [`write_valid_tls_pair`] の実 CA 署名版（Issue #1088）: 手組み DER の全 0 埋め `signatureValue` ではなく、
 /// [`tls_client::ca_signed_ecdsa_sha256_leaf_certificate_der`] が返す
 /// 実際に CA が `ecdsa-with-SHA256` で署名した葉証明書を使う。鍵材料は
 /// [`tls_client::RFC8032_TEST1_SEED`] で他ヘルパーと共通のため、
@@ -1219,7 +1197,7 @@ fn tls_scram_channel_binding_enable_with_ed25519_signed_leaf_is_rejected_under_c
 
 /// Issue #1088 の起動時拒否は SQL 表層限定であり、NoSQL 表層は SASL 往復
 /// 自体を持たないため `enable` を無条件で no-op として受理する契約
-/// （H5・Issue #968）を維持すること（codex-review PR #1089 P1 是正の回帰
+/// （H5・Issue #968）を維持すること（回帰
 /// テスト）。`tls_scram_channel_binding_enable_with_ed25519_signed_leaf_
 /// is_rejected_under_cleartext_auth` と同じ Ed25519 葉証明書・
 /// `enable` の組合せでも、`--surface nosql` では起動を拒否せず listening
@@ -1309,9 +1287,8 @@ fn tls_scram_channel_binding_explicit_disable_does_not_advertise_plus_mechanism(
 /// Issue #1088: ECDSA-SHA256 署名の葉証明書（鍵は本サーバーが要求する
 /// Ed25519 のまま）であれば、`enable` は受理され `SCRAM-SHA-256-PLUS` が
 /// 提示される（判定が SPKI ではなく署名アルゴリズムを見ていることの、
-/// CLI 結線を通した確認）。codex-review P2 指摘への対応
-/// （`write_ca_signed_ecdsa_leaf_tls_pair` 参照）で、手組みの全 0 埋め
-/// `signatureValue` ではなく実際に CA が署名した葉証明書を使う。
+/// CLI 結線を通した確認）。手組みの全 0 埋め `signatureValue` ではなく実際に CA が署名した
+/// 葉証明書を使う（`write_ca_signed_ecdsa_leaf_tls_pair` 参照）。
 #[test]
 fn tls_scram_channel_binding_enable_with_ecdsa_sha256_signed_leaf_advertises_plus_mechanism() {
     let fixture = TempFixtureDir::new("r8-scram-cb-ecdsa-accepted");

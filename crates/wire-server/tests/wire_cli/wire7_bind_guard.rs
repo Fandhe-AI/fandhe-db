@@ -18,11 +18,9 @@ use crate::common;
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// テストごとに衝突しない一時ユーザーストアディレクトリ／ファイルを保持し、
-/// `Drop` でディレクトリごと確実に削除するガード（対応: TASK-70 review 指摘。
-/// 空ファイル（ユーザー登録なし）で十分（bind ガードはユーザーストア読込より
-/// 前に実行される）。`assert!` の panic 経路でも `Drop` によりクリーンアップが
-/// 走るため、ファイル削除のみに頼っていた旧実装のような temp ディレクトリの
-/// 残留を起こさない。
+/// `Drop` でディレクトリごと確実に削除するガード。空ファイル（ユーザー登録なし）で
+/// 十分（bind ガードはユーザーストア読込より前に実行される）。`assert!` の panic
+/// 経路でも `Drop` によりクリーンアップが走るため、temp ディレクトリが残留しない。
 struct TempUserStore {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
@@ -79,7 +77,7 @@ impl Drop for TempUserStore {
     }
 }
 
-/// 子プロセスを `Drop` で kill/wait するガード（review 指摘対応）。
+/// 子プロセスを `Drop` で kill/wait するガード。
 /// `assert!`／`panic!` を含むテスト本体の途中で早期に巻き戻っても、関数末尾の
 /// 手動 kill/wait 呼び出しに依存せず後始末を保証する
 /// （`three_client_e2e.rs::ServerGuard` と同種の目的だが、本ファイルは
@@ -130,9 +128,8 @@ fn non_loopback_bind_exits_non_zero() {
 ///
 /// listen 待ち受けは `common::wait_for_listening`（Issue #1082）に委譲する。
 /// 同ヘルパーは listen 行到達後も子プロセスの stderr を EOF まで読み続ける
-/// ため、待ち受け後に受信側を破棄してもパイプの読み口が閉じない（旧実装は
-/// 待ち受け用チャネルの送信失敗でループを抜け読み口を閉じており、下記の
-/// 回帰テストが再現する「listen 後の診断行の欠落」を招きうる形だった）。
+/// ため、待ち受け後に受信側を破棄してもパイプの読み口が閉じない（読み口が閉じると
+/// listen 後の診断行が欠落しうる。下記の回帰テスト参照）。
 #[test]
 fn loopback_bind_starts_listening() {
     let users_store = TempUserStore::new();
@@ -173,15 +170,11 @@ fn loopback_bind_starts_listening() {
 /// `connection error` を複数回ログさせたうえで、それが `tail` へ届くこと
 /// （非 vacuous 化）とサーバーが生存し続けていることを確認する。
 ///
-/// #1081 以前は listen 待ち受け後に受信側チャネルを破棄するとパイプの読み口が
-/// 閉じ、以降にサーバーが stderr へ書くと `EPIPE` で `eprintln!` が panic し
-/// panic フック（TASK-97・RECOVER-6／TASK-99・RECOVER-8）経由で SIGABRT
-/// 終了しうる問題があった（`three_client_e2e.rs::ServerGuard` が先に是正
-/// 済み）。#1081 でサーバー側の診断ログが `engine::log_stderr!`（書き込み
-/// 失敗を無視する）へ置き換わったため、現在は読み口を閉じてもサーバー側は
-/// abort しないが、旧実装のまま（読み口を閉じたまま）だと listen 後の
-/// `connection error` 行が読み取れず本テストの `tail` が空のまま失敗する
-/// （手元でローカル読み取りループを旧実装へ戻して確認済み。コミットしない）。
+/// 読み口を閉じると、以降にサーバーが stderr へ書いたときに `EPIPE` で `eprintln!` が
+/// panic し、panic フック（TASK-97・RECOVER-6／TASK-99・RECOVER-8）経由で SIGABRT 終了
+/// しうる。サーバー側の診断ログは `engine::log_stderr!`（書き込み失敗を無視する）なので
+/// abort はしないが、読み口が閉じたままだと listen 後の `connection error` 行が読み取れず、
+/// 本テストの `tail` が空のまま失敗する。
 #[test]
 fn common_listen_helper_keeps_draining_stderr_so_logged_connection_errors_do_not_abort_server() {
     const RESET_CONNECTIONS: usize = 3;
@@ -208,7 +201,7 @@ fn common_listen_helper_keeps_draining_stderr_so_logged_connection_errors_do_not
         .expect("spawn wire-server");
     // 以降の `expect`／`assert!`／`panic!` で早期 return（実質 panic）しても
     // 子プロセスの kill/wait に確実に到達するよう `Drop` ガードへ委ねる
-    // （review 指摘: listen 待ち／接続エラー確認中に panic すると、関数末尾の
+    // （listen 待ち／接続エラー確認中に panic すると、関数末尾の
     // `child.kill()`／`child.wait()` に到達せず子プロセスが残留しうる）。
     let mut child = ChildGuard(child);
 

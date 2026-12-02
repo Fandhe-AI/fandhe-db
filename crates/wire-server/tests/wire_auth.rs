@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use wire_server::auth::{argon2id, UserStore};
 
-/// `UserStore::load_from_file` は P0 review 是正により Argon2id パラメータが
+/// `UserStore::load_from_file` は Argon2id パラメータが
 /// `argon2id::RECOMMENDED_PARAMS` と完全一致するレコードのみを受理する（既知・
 /// 未知ユーザーの KDF コストを常に一致させ、タイミング側チャネルで存在情報が
 /// 漏れないようにするため）。したがって結合テストの user store フィクスチャも
@@ -327,13 +327,12 @@ fn wire3_wrong_password_returns_28p01_without_ready_for_query() {
     );
 }
 
-/// Cursor Bugbot 指摘の再発防止（Issue #940 PR #1006）: cleartext フローの
-/// 不正な PasswordMessage（終端 NUL 無し）は、cleartext/SCRAM 共通の
-/// `authenticate()` へ統合される前と同じ `"invalid password message"`
-/// （`HandshakeError::Protocol` の fallback_message）を返し続けること。
-/// 統合直後は `respond_and_close` の呼び出し元が認証方式を区別しない単一の
-/// `"invalid message frame"` を渡していたため、既定 cleartext 経路の
-/// ErrorResponse がビット同一でなくなっていた。
+/// cleartext フローの不正な PasswordMessage（終端 NUL 無し）は、
+/// cleartext/SCRAM 共通の `authenticate()` を経ても `"invalid password message"`
+/// （`HandshakeError::Protocol` の fallback_message）を返すこと。
+/// `respond_and_close` の呼び出し元が認証方式を区別しない単一の
+/// `"invalid message frame"` を渡すと、既定 cleartext 経路の ErrorResponse が
+/// ビット同一でなくなる。
 #[test]
 fn wire3_malformed_password_message_returns_original_fallback_message() {
     let users_path = write_user_store_file(&[("alice", "tenant-a", "correct-horse")]);

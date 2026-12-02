@@ -390,7 +390,7 @@ fn copy_to_is_utc_fixed_regardless_of_session_time_zone() {
 }
 
 /// エラー終了する複数文メッセージでも、セッション復元後の TimeZone の ParameterStatus は
-/// ReadyForQuery より前に届く（Issue #1575 レビュー指摘）。
+/// ReadyForQuery より前に届く（Issue #1575）。
 #[test]
 fn error_terminated_multi_statement_message_notifies_restored_value_before_ready() {
     let (core, _g) = new_core();
@@ -477,7 +477,7 @@ fn at_time_zone_result_types_and_session_formatting() {
 }
 
 /// パラメータの無い prepared statement の定数畳み込み（ゾーン無し `TIMESTAMPTZ` リテラル）は、
-/// Parse 時ではなく Bind 時のセッション TimeZone で評価する（Issue #1576 レビュー指摘）。
+/// Parse 時ではなく Bind 時のセッション TimeZone で評価する（Issue #1576）。
 #[test]
 fn parameterless_prepared_insert_uses_the_bind_time_zone() {
     let (core, _g) = new_core();
@@ -511,7 +511,7 @@ fn parameterless_prepared_insert_uses_the_bind_time_zone() {
     assert_eq!(select_v(&mut s), ["2026-01-01 09:00:00+09"]);
 }
 
-/// Parse 時の定数畳み込みにも接続のセッション TimeZone を適用する（Issue #1576 レビュー指摘）。
+/// Parse 時の定数畳み込みにも接続のセッション TimeZone を適用する（Issue #1576）。
 /// UTC で畳み込むと `AT LOCAL AT TIME ZONE 'Asia/Tokyo'` が範囲外（22008）になる式でも、
 /// Asia/Tokyo 接続では簡易クエリと同じく Parse が成功する。
 #[test]
