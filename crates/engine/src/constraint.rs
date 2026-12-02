@@ -1,94 +1,23 @@
-//! 行単位の宣言的制約——テナント内一意性制約（`PRIMARY KEY` 宣言〔Issue #903〕・
-//! UNIQUE 制約〔Issue #905〕）と `CHECK` 制約〔Issue #906〕。いずれも TABLE-16・
-//! TASK-204——と `FOREIGN KEY` 制約（TABLE-17・TASK-205、Issue #907）を検査する
-//! 単一の検査点（書き込んだ行の検査の入口は [`enforce_row_constraints_in_txn`]、
-//! 参照先側〔削除・更新された行を参照する行が残っていないか〕の入口は
-//! [`enforce_referencing_rows_in_txn`]）。
+//! 行単位の宣言的制約の単一の検査点: テナント内一意性制約（`PRIMARY KEY`・UNIQUE）・`CHECK`（TABLE-16・TASK-204）・
+//! `FOREIGN KEY`（TABLE-17・TASK-205）。入口は書き込んだ行側の [`enforce_row_constraints_in_txn`] と、参照先側
+//! （削除・更新された行を参照する行が残っていないか）の [`enforce_referencing_rows_in_txn`]。
 //!
-//! `CHECK` 制約は書き込んだ各行を同一 write トランザクション内で読み戻し、
-//! `sql::check_constraint::CompiledChecks`（`WHERE` と同じ束縛・評価器を再利用）で
-//! 評価する。一意性制約より**先**に評価する（両方に違反する行は `23514`。
-//! PostgreSQL の評価順序に倣う）。`CHECK` を宣言しないテーブルはコンパイル自体を
-//! 行わない（コストゼロ）。
+//! 呼び出し契約: `tenant.rs` の各書き込み関数が、`operation_id` 台帳への記録と行の書き込みの後・テーブル世代 bump と
+//! commit の前に、同一 write トランザクション内から呼ぶ（台帳照合が先なので再送判定が優先される）。`catalog.rs` の生
+//! 書き込み API は経由しないが、`catalog::reject_constrained_table_for_raw_write` が制約宣言済みテーブルへの書き込みを
+//! fail-closed に拒否する。`CHECK` は一意性制約より先に評価する（両方に違反する行は `23514`）。
 //!
-//! 呼び出し元は `tenant.rs` の各書き込み関数（`insert_*_unchecked`・
-//! `upsert_typed_rows_unchecked`・`update_row_unchecked`・
-//! `update_row_columns_unchecked`・`update_rows_where_unchecked`・
-//! `replace_typed_rows_by_text_key`）で、いずれも「`operation_id` 台帳への記録 →
-//! 行の書き込み」の**後**・テーブル世代 bump・commit の**前**に同一 write
-//! トランザクション内から呼ぶ契約とする（RECOVER-12・TABLE-16。台帳照合を先に
-//! 行うことで、`operation_id` の再送判定（`23505`／`22023`）が本検査より優先
-//! されることを保証する）。明示トランザクション（SQL-31・TASK-221）中の書き込みも
-//! `tenant::WriteTarget::InTxn` が共有 write トランザクションを渡すため同じ
-//! 検査点を通り、redb の write トランザクションは自身が書いた未 commit の行を
-//! 読めるため、同一トランザクション内の先行文が書いた行も母集合に含まれる。
-//! `catalog.rs` の生書き込み API（`#[cfg(test)]` 限定・production では到達不能）は
-//! この検査点を経由しない。ただし Issue #1078 で追加した
-//! `catalog::reject_constrained_table_for_raw_write` が、主キー・UNIQUE・CHECK・
-//! FOREIGN KEY のいずれかを宣言したテーブルへの書き込みをこれら 3 API 自身が
-//! fail-closed に拒否するため、検査点を経由しなくても制約違反状態を作れない
-//! （`docs/design/sql-primary-key.md`・`sql-check-constraint.md`・`foreign-key.md` 参照）。
+//! 参照アクション（`CASCADE`・`SET NULL`・`SET DEFAULT`）: (1) [`propagate_referential_actions`] が子テーブルへ再帰適用し、
+//! (2) 変更した各テーブルを参照する全 `FOREIGN KEY` の事後検証（[`verify_no_action_backstop`]）が最終状態の参照整合性を
+//! fail-closed に保証する。連鎖の深さ・対象行数の上限（[`MAX_REFERENTIAL_ACTION_DEPTH`]・[`MAX_REFERENTIAL_ACTION_ROWS`]）
+//! 超過は適用前に `TenantWriteError::ReferentialActionLimitExceeded` で拒否する。`TRUNCATE` は連鎖させず (2) のみ行う。
 //!
-//! 主キーも UNIQUE 制約も宣言しないテーブル（大多数）は検査対象のキーが 0 個に
-//! なり、呼び出しは即座に成功する（コストゼロ）。
+//! キー: 主キーの構成列の NULL・列欠落は内部矛盾として fail-closed に拒否する。UNIQUE は NULLS DISTINCT（NULL を含む行は
+//! 対象外）。等価判定は型タグ＋長さ前置の正準キーバイト列で、永続一意索引（[`unique_index`]）への点照会で行う。
 //!
-//! # 参照アクション（`CASCADE`・`SET NULL`・`SET DEFAULT`。Issue #1076）
-//!
-//! [`enforce_referencing_rows_in_txn`] は参照先側の検査を 2 段構えで行う:
-//! (1) [`propagate_referential_actions`] が宣言済みの参照アクションを子テーブルへ
-//! 再帰的に適用し、(2) 元の対象テーブルと連鎖で変更した各テーブルについて、
-//! それを参照する全 `FOREIGN KEY`（アクションの有無を問わない）の事後状態検証
-//! （[`verify_no_action_backstop`]。既存の `NO ACTION` 検査）を行う。(1) の実装に
-//! 不具合があっても (2) が最終状態の参照整合性を fail-closed に保証する。連鎖の
-//! 深さ・1 文あたりの対象行数には実装既定の上限
-//! （[`MAX_REFERENTIAL_ACTION_DEPTH`]・[`MAX_REFERENTIAL_ACTION_ROWS`]。
-//! spec 由来ではない）があり、超過は適用前に
-//! `TenantWriteError::ReferentialActionLimitExceeded`（副作用ゼロ）で拒否する。
-//! `TRUNCATE`（[`ReferencedRowsChange::Truncated`]）は連鎖を発火させない（(2) の
-//! 事後検証のみ行う）。詳細な設計判断は `docs/design/foreign-key.md`「D13〜D19」
-//! 節参照。
-//!
-//! # キーの種類と NULL の扱い
-//!
-//! - 主キー（`schema.primary_key()`）: 構成列は `nullable == false`
-//!   （`validate_schema` が強制）であり、NULL・列欠落は内部矛盾として
-//!   fail-closed に拒否する。
-//! - UNIQUE 制約（`schema.unique_constraints()`）: NULLS DISTINCT。構成列の
-//!   いずれかが NULL の行はその制約の検査対象外とする（NULL 同士は衝突しない）。
-//!
-//! 等価判定は型タグ＋長さ前置の正準キーバイト列で行う。許可型は主キーが
-//! `ColumnType::is_primary_key_allowed`、UNIQUE 制約はその上位集合
-//! `ColumnType::is_unique_constraint_allowed`（Issue #1073 で REAL・
-//! DOUBLE PRECISION・NUMERIC・JSON／JSONB・配列型を追加）を使う——2 つの
-//! 許可リストを持つ理由は `ColumnType::is_primary_key_allowed` の doc 参照。
-//!
-//! # 実装方式（永続一意索引・Issue #1070）
-//!
-//! 旧実装（テナント全行の毎文線形走査）は永続一意索引
-//! （`user_uniq/{table}`。[`unique_index`] モジュール）へ置き換え済み。
-//! 判定は正引きサブキーの点照会（O(k・log n)。k は宣言済み一意キー数）で行い、
-//! 検査コストはテナントの保有行数に比例しない（`docs/design/unique-index.md`
-//! 参照。設計・不変条件・後方互換の詳細は [`unique_index`] モジュール
-//! ドキュメント参照）。既存 DB（索引テーブル未作成）では各テナントの
-//! 最初の書き込みで 1 回だけ自テナントの既存行をバックフィルする
-//! （その回のみ O(n)）。
-//!
-//! `tenant::enumerate_dml_candidates` が持つ [`crate::tenant`] 内部の総走査上限
-//! （`MAX_SCANNED_ROWS`）は意図的に継承しない——継承すると、その上限を超える
-//! 行数を既に保有するテナントが一意キー宣言テーブルへ一切書き込めなくなる
-//! fail-closed 過ぎる制約になってしまうため（バックフィルはテナントごとに
-//! 高々 1 回であり、以降の書き込みは索引照会のみで完結する）。
-//!
-//! # テナント境界（RLS-9・RLS-10 (c)）
-//!
-//! 走査は常にサーバー側導出テナント（`ctx.tenant_id()` 由来の物理キー範囲）に
-//! 閉じ、他テナントの行キー・値には一切触れない。判定母集合はテナントが所有する
-//! **全行**（`Public`／`Private` を問わない。可視性フィルタで縮めない）とし、
-//! 二次索引（`ScalarIndex`）・世代整合キャッシュのいずれも流用しない生の走査で
-//! 判定する——キャッシュは「クエリ時点で可視だった行」を前提に構築されており、
-//! 一意性制約はテナントが所有する不可視行との衝突も防がなければならないため
-//! （TABLE-16・RLS-10 (c)）。違反時のエラー（`TenantWriteError::UniqueViolation`）
-//! はキー値・列名・行 id・テナント名を含まない固定文言。
+//! テナント境界（RLS-9・RLS-10 (c)）: 走査は常にサーバー側導出テナントに閉じ、他テナントの行には触れない。母集合は
+//! テナントが所有する全行（`Public`／`Private` を問わない）で、二次索引・世代整合キャッシュは流用しない（可視行前提のため）。
+//! 違反時の `TenantWriteError::UniqueViolation` はキー値・列名・行 id・テナント名を含まない固定文言。
 
 pub(crate) mod integrity_audit;
 mod unique_index;
@@ -2051,27 +1980,16 @@ where
     Ok(None)
 }
 
-/// `ALTER TABLE ... ADD CHECK`（TABLE-16・TASK-204、Issue #1068）が新しい CHECK
-/// 制約を追加する前に、対象テーブルの**既存行全件**（全テナント・`Public`／
-/// `Private` を問わない。DDL はテナント横断の共有資源〔カタログ〕を変更する
-/// 操作であり `PolicyContext` を取らない——[`table_has_duplicate_unique_key`]
-/// と同じ設計判断）が `compiled`（新しい CHECK 1 件だけをコンパイルしたもの。
-/// 呼び出し元 `catalog::Storage::alter_table_add_check_constraint` が
-/// `schema.clone().with_checks(vec![new_check])` から作る）を満たすことを
-/// 検証する。可視性で絞ったスナップショットは使わない（不可視行の違反を
-/// 見逃す fail-open になるため。security.md「アクセス制御の不備」対応）。
+/// `ALTER TABLE ... ADD CHECK`（TABLE-16・TASK-204）が新しい CHECK 制約を追加する前に、対象テーブルの既存行全件
+/// （全テナント・`Public`／`Private` を問わない）が `compiled`（新しい CHECK 1 件だけをコンパイルしたもの。呼び出し元
+/// `catalog::Storage::alter_table_add_check_constraint` が作る）を満たすことを検証する。DDL はテナント横断の共有資源を
+/// 変更するため `PolicyContext` を取らず、可視性で絞ったスナップショットは使わない（不可視行の違反を見逃す fail-open になるため）。
 ///
-/// 違反行が 1 件でもあれば [`TenantWriteError::CheckViolation`]（`23514`）、
-/// 評価自体の失敗（0 除算等）は [`TenantWriteError::CheckEvaluationFailed`]を
-/// そのまま透過する（設計 D4。オーナー判断 2026-09-28・Issue #1075 と同じ
-/// 契約）。行のデコード失敗・ヘッダのテナント不整合は
-/// `TenantWriteError::Catalog(CatalogError::CorruptSchema)`（`XX000`。詳細は
-/// クライアントへ渡さない）に丸める——`CompiledChecks::enforce` 自身が返し得る
-/// `Catalog(Invalid(..))`（`scan_scalar_columns_masked` の構造検証失敗）も
-/// ここで `CorruptSchema` へ揃える（`CheckViolation`／`CheckEvaluationFailed`
-/// 以外はすべて `CorruptSchema` に写像する。呼び出し元は write トランザクション
-/// を commit せず破棄するため、いずれの拒否もカタログ・世代・行のいずれにも
-/// 痕跡を残さない）。
+/// - 違反行が 1 件でもあれば [`TenantWriteError::CheckViolation`]（`23514`）、評価自体の失敗（0 除算等）は
+///   [`TenantWriteError::CheckEvaluationFailed`] をそのまま透過する。
+/// - 行のデコード失敗・ヘッダのテナント不整合・`CompiledChecks::enforce` が返す `Catalog(Invalid(..))` を含め、上記以外は
+///   `TenantWriteError::Catalog(CatalogError::CorruptSchema)`（`XX000`。詳細はクライアントへ渡さない）に写像する。
+/// - 呼び出し元は write トランザクションを commit せず破棄するため、拒否はカタログ・世代・行に痕跡を残さない。
 pub(crate) fn validate_existing_rows_for_check<T>(
     row_table: &T,
     schema: &TableSchema,
@@ -2175,26 +2093,17 @@ pub(crate) fn key_bytes(
 }
 
 /// [`key_bytes`] が使う 1 コンポーネント分のエンコード。型タグは
-/// [`ColumnType::is_unique_constraint_allowed`] が許可する型と 1 対 1 に対応する
-/// （新しい許可型を追加する際はここも同時に拡張する契約。Issue #1073 で
-/// REAL・DOUBLE PRECISION・NUMERIC・JSON／JSONB・配列型を追加）。`key_index.rs`
-/// が `id` 参照 FK の物理 `id` 値を子列の型で正準エンコードする際にも使う
-/// （`pub(crate)`）。
+/// [`ColumnType::is_unique_constraint_allowed`] が許可する型と 1 対 1 に対応する（許可型を追加する際は
+/// ここも同時に拡張する契約）。`key_index.rs` が `id` 参照 FK の物理 `id` 値を子列の型で正準エンコードする際にも使う。
 ///
-/// # 型ごとの正規化（Issue #1073 D7。`docs/design/unique-constraint.md` D7 参照）
+/// # 型ごとの正規化（`docs/design/unique-constraint.md` D7）
 ///
-/// - REAL／DOUBLE PRECISION: [`crate::scalar_float::canonicalize_real`]／
-///   `canonicalize_double`（`-0.0` を `+0.0` へ正規化）した後のビットパターン。
-///   非有限値（NaN・±∞）は `Err`（`row_codec` の encode 側が非有限値を拒否する
-///   ため通常到達しないが、defense in depth として維持する）。
-/// - NUMERIC: 末尾ゼロを除去した `(unscaled, scale)` の正準形。`1.50` と `1.5`
-///   が同一キーになる（列内では `scale` が固定なので元々単射だが、複合キー・
-///   将来の型跨ぎ比較でも表現の揺れを吸収する）。
-/// - JSON／JSONB: [`crate::json::canonical_equality_text`]（値としての等価
-///   正規化テキスト。キー順・空白だけでなく数値も値として正規化する）。
-/// - 配列: `[要素タグ: u8][要素数: u32 BE][要素列の生ペイロード]`。
-///   [`crate::row_codec::ArrayRef::payload`] のエンコーダ決定性（要素順保持・
-///   flags は NULL 要素の有無だけで決まる・代替表現なし）により、この組は値に対して単射になる。
+/// - REAL／DOUBLE PRECISION: [`crate::scalar_float::canonicalize_real`]／`canonicalize_double`（`-0.0` を `+0.0` へ
+///   正規化）した後のビットパターン。非有限値（NaN・±∞）は `Err`（encode 側が拒否するため通常到達しない defense in depth）。
+/// - NUMERIC: 末尾ゼロを除去した `(unscaled, scale)` の正準形（`1.50` と `1.5` が同一キー）。
+/// - JSON／JSONB: [`crate::json::canonical_equality_text`]（キー順・空白・数値表記を値として正規化したテキスト）。
+/// - 配列: `[要素タグ: u8][要素数: u32 BE][要素列の生ペイロード]`。[`crate::row_codec::ArrayRef::payload`] の
+///   エンコーダ決定性により、この組は値に対して単射になる。
 pub(crate) fn push_canonical_component(
     out: &mut Vec<u8>,
     value: ScalarRef<'_>,
@@ -2322,28 +2231,16 @@ pub(crate) fn push_canonical_component(
     Ok(())
 }
 
-/// 束縛済み `VALUES`（`crate::row_codec::Value`。UPSERT の新規挿入予定値・
-/// UNIQUE 対象列の一致判定の両方で使う）から一意キーの正準バイト列を計算する
-/// （TABLE-16・Issue #1074。`sql::parser::bind_upsert_form` のバッチ内対象キー
-/// 重複検出、`tenant::upsert_typed_rows_unchecked` の UNIQUE 対象衝突判定が
-/// 本関数を共有する。既存行側の [`key_bytes`]／[`decode_key_columns`] と同じ
-/// 正準表現（型タグ＋長さ前置）を独立に再実装せず、[`push_canonical_component`]
-/// を再利用することでバイト単位の一致を構造的に保証する）。
+/// 束縛済み `VALUES`（`crate::row_codec::Value`。UPSERT の新規挿入予定値・UNIQUE 対象列の一致判定で使う）から一意キーの
+/// 正準バイト列を計算する（TABLE-16）。`sql::parser::bind_upsert_form` のバッチ内対象キー重複検出と
+/// `tenant::upsert_typed_rows_unchecked` の UNIQUE 対象衝突判定が共有し、[`push_canonical_component`] を再利用して
+/// 既存行側の [`key_bytes`]／[`decode_key_columns`] とバイト単位の一致を構造的に保証する。
 ///
-/// `indices` は UNIQUE 制約の構成列（`schema.columns` に対する論理インデックス。
-/// `key_specs` が解決したものと同じ規約）。構成列のいずれかが `Value::Null`
-/// または列欠落の場合は `Ok(None)`（NULLS DISTINCT。本関数は UNIQUE 制約専用の
-/// 呼び出しを想定し、`NullPolicy::Reject`〔主キー〕は扱わない）。
-///
-/// `ON CONFLICT (<PK 列>)`（SQL-49、Issue #1707）の対象解決でも同じ関数を使う
-/// （PK 構成列は NOT NULL のため NULL キーは新規挿入分岐で `23502` になる）。
-///
-/// `ColumnType::is_unique_constraint_allowed`（Issue #1073）が PK 許可型の
-/// 上位集合として REAL／DOUBLE PRECISION／NUMERIC／JSON／JSONB／ARRAY を
-/// UNIQUE 制約の構成列として許可するため、`resolve_conflict_target` が解決する
-/// `indices` はこれらの型の列も指しうる。本関数はそれらも
-/// [`push_canonical_component`] へ委譲することで、UNIQUE 制約が許可する型と
-/// `ON CONFLICT` 対象列として扱える型を一致させる。
+/// - `indices`: UNIQUE 制約の構成列（`schema.columns` に対する論理インデックス。`key_specs` が解決したものと同じ規約）。
+/// - 戻り値: 構成列のいずれかが `Value::Null` または列欠落なら `Ok(None)`（NULLS DISTINCT。`NullPolicy::Reject`〔主キー〕は扱わない）。
+/// - `ON CONFLICT (<PK 列>)`（SQL-49）の対象解決でも使う（PK 構成列は NOT NULL のため NULL キーは新規挿入分岐で `23502`）。
+/// - `ColumnType::is_unique_constraint_allowed` が許可する型（REAL／DOUBLE PRECISION／NUMERIC／JSON／JSONB／ARRAY）の列も
+///   [`push_canonical_component`] へ委譲し、UNIQUE が許可する型と `ON CONFLICT` 対象列として扱える型を一致させる。
 pub(crate) fn unique_key_from_values(
     indices: &[usize],
     values: &[crate::row_codec::Value],
@@ -3275,8 +3172,7 @@ impl UpdatedKeyPreImages {
     /// 更新前の id `id` の全列値 `values` を記録する（`tenant.rs` の書き込み
     /// 関数が既存行を上書きする直前に呼ぶ契約）。
     ///
-    /// 同じ `id` を同一文内で複数回記録しようとした場合（Cursor Bugbot 指摘・
-    /// PR #1138）は最初の呼び出しだけを残す。複数行 `UPSERT` の `UNIQUE` 対象で
+    /// 同じ `id` を同一文内で複数回記録しようとした場合は最初の呼び出しだけを残す。複数行 `UPSERT` の `UNIQUE` 対象で
     /// 複数の `VALUES` 行が同じ既存行に衝突すると、2 回目以降の呼び出しは
     /// 「1 回目の更新が反映された後」の中間状態を渡す——`collect_action_targets`
     /// の `ColumnsUpdated` 分岐はこの値を「文が始まる前」の旧キーとして使うため、
@@ -3379,8 +3275,7 @@ fn child_key_from_values(
 /// いずれの場合も、走査中に一致件数が `remaining_budget`（呼び出し元が算出する
 /// `MAX_REFERENTIAL_ACTION_ROWS` の残り枠）を超えた時点で走査を打ち切り
 /// `TenantWriteError::ReferentialActionLimitExceeded`（`54000`）を返す
-/// （codex-review 指摘・PR #1138: 収集完了を待たずに打ち切ることで、削除前
-/// キーと無関係に大きい子テーブルでも上限を超える分のメモリを確保しない）。
+/// （収集完了を待たずに打ち切ることで、削除前キーと無関係に大きい子テーブルでも上限を超える分のメモリを確保しない）。
 fn scan_child_fk_rows_for_keys(
     write_txn: &redb::WriteTransaction,
     child_schema: &TableSchema,
@@ -3450,9 +3345,8 @@ fn scan_child_fk_rows_for_keys(
     Ok(out)
 }
 
-/// `ids` に該当する子テーブル `child_schema` の行の**現在**の全列値を読み取る
-/// （Cursor Bugbot 指摘・PR #1138）。`propagate_referential_actions` の Pass 1
-/// （対象特定。このテーブルへの Pass 2 の書き込みをまだ一切行っていない時点）
+/// `ids` に該当する子テーブル `child_schema` の行の**現在**の全列値を読み取る。
+/// `propagate_referential_actions` の Pass 1（対象特定。このテーブルへの Pass 2 の書き込みをまだ一切行っていない時点）
 /// から呼ぶ契約。
 ///
 /// 同じ子行を複数の `FOREIGN KEY` が対象にする場合（例: 一方が `ON DELETE
@@ -3723,29 +3617,15 @@ pub(crate) fn verify_new_foreign_key_all_tenants_in_txn(
     Ok(())
 }
 
-/// `table_name`（スキーマ `schema`）を親とする各 `FOREIGN KEY`（`id` 参照を除く。
-/// `id` 参照は索引を使わない物理キーの点照会のため対象外）について、参照先列
-/// （`fk.parent_columns()`）の索引をテナント `tenant_id` の**現在（まだ何も
-/// 削除していない）状態**から前もって [`crate::key_index::ensure_index_in_txn`]
-/// で backfill・登録する。これにより直後の物理削除は登録済み索引への
-/// `sync_rows_in_txn` 呼び出しとして扱われ、削除行の旧キーが正しく逆引き
-/// 索引の pre-image として捉えられ `lost` に反映される。既に登録済みの索引は
-/// 同関数の冪等性によりコストゼロ。呼び出し元が旧行を削除しない（新規挿入
-/// のみ等）場合はこの呼び出し自体が不要（削除がなければすり抜けも起きない）。
+/// `table_name`（スキーマ `schema`）を親とする各 `FOREIGN KEY`（`id` 参照は索引を使わない点照会のため除く）について、
+/// 参照先列（`fk.parent_columns()`）の索引をテナント `tenant_id` の現在（まだ何も削除していない）状態から
+/// [`crate::key_index::ensure_index_in_txn`] で前もって backfill・登録する。直後の物理削除が登録済み索引への
+/// `sync_rows_in_txn` として扱われ、削除行の旧キーが pre-image として `lost` に反映される。登録済みなら冪等でコストゼロ。
 ///
-/// 単一 write_txn 内で「`table_name` の既存行を物理削除してから、新規行の
-/// 子側 FK 検査（[`enforce_row_constraints_in_txn`]）を経て、[`enforce_referencing_rows_in_txn`]
-/// （参照先側検査）を呼ぶ」順序の呼び出し元（ファイル形置換〔`tenant.rs` の同一パス
-/// `INSERT` による旧行置換〕等）が、**旧行の物理削除より前**に呼ぶ
-/// （Issue #1071 レビュー指摘・cursor bugbot 指摘: 自己参照 `FOREIGN KEY` を
-/// 持つテーブルでこの呼び出しを省くと、`enforce_row_constraints_in_txn` 側の
-/// 子側 FK 検査が新規行に対して未登録の親列索引を
-/// [`crate::key_index::ensure_index_in_txn`] で初めて backfill する際、その
-/// 走査は既に旧行が物理削除された**後**の状態を見る。結果、削除された旧行の
-/// 旧キーは逆引き索引の pre-image に一度も現れず、直後の
-/// [`enforce_referencing_rows_in_txn`] が `sync_rows_in_txn` で計算する
-/// `lost` 差分にも載らない。索引が「登録済みだが lost は空」と誤って判定され、
-/// 他の子行がまだそのキーを参照していても検査自体がすり抜ける）。
+/// 呼び出し契約: 同一 write_txn 内で `table_name` の既存行を物理削除してから新規行の子側 FK 検査
+/// （[`enforce_row_constraints_in_txn`]）と [`enforce_referencing_rows_in_txn`] を呼ぶ呼び出し元（ファイル形置換等）は、
+/// 旧行の物理削除より前に呼ぶ。省くと自己参照 `FOREIGN KEY` で、未登録の親列索引の初回 backfill が削除後の状態を見て
+/// 旧キーが pre-image に現れず、他の子行が参照していても検査をすり抜ける。旧行を削除しない呼び出し元では不要。
 pub(crate) fn prepare_referenced_key_indexes_in_txn(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
@@ -3768,52 +3648,26 @@ pub(crate) fn prepare_referenced_key_indexes_in_txn(
     Ok(())
 }
 
-/// `FOREIGN KEY` の参照先側の検査（TABLE-17・TASK-205、Issue #907）。テーブル
-/// `table_name`（スキーマ `schema`）の行を削除・更新した write トランザクション内で、
-/// 行の変更・台帳記録の**後**・commit の**前**に呼ぶ（参照元側と同じ検査点・同じ
-/// 順序。`operation_id` の再送判定〔`23505`／`22023`〕が本検査より優先される）。
+/// `FOREIGN KEY` の参照先側の検査（TABLE-17・TASK-205）。テーブル `table_name`（スキーマ `schema`）の行を削除・更新した
+/// write トランザクション内で、行の変更・台帳記録の後・commit の前に呼ぶ（参照元側と同じ検査点・同じ順序。
+/// `operation_id` の再送判定〔`23505`／`22023`〕が本検査より優先される）。
 ///
-/// 実行順序（Issue #1076 A3）: (1) 参照アクション（`CASCADE`・`SET NULL`・
-/// `SET DEFAULT`）を連鎖的にすべて適用する → (2) 元のテーブルについて、
-/// このテーブルを参照する各 `FOREIGN KEY` の事後状態検証を永続キー索引
-/// （`key_index.rs`、Issue #1071）で行う（索引が未登録の子・FK は
-/// [`enforce_referencing_rows_by_scan_for_fk`]（全行走査。索引導入前と同一）に
-/// フォールバックし、成功後は [`crate::key_index::ensure_index_in_txn`] で
-/// 索引を構築して以後の文から索引経路に切り替える）→ (3) 連鎖で変更した
-/// 各テーブルについて、それを参照する**全 FK**（アクションを問わない）の
-/// 事後状態検証を索引を使わない全行走査（[`verify_no_action_backstop_by_scan`]。
-/// 個別テーブルの索引差分を追跡していないため）で行う。アクション適用に
-/// バグがあっても、最終状態で参照整合性が成り立たなければ `23503` で拒否
-/// される（fail-closed の最終不変条件）。`ALTER TABLE ... ADD FOREIGN KEY` を
-/// 持たないため、各文の開始時点で参照整合性は常に成立しており、この検証は
-/// 既定の `NO ACTION`（非遅延のため `RESTRICT` と同値）と等価になる。違反は
-/// [`TenantWriteError::ForeignKeyViolation`]（呼び出し元は `write_txn` を
-/// commit しない）。
+/// 実行順序:
+/// 1. 参照アクション（`CASCADE`・`SET NULL`・`SET DEFAULT`）を連鎖的にすべて適用する。
+/// 2. 元のテーブルを参照する各 `FOREIGN KEY` を永続キー索引（`key_index.rs`）で事後検証する。索引が未登録の子・FK は
+///    [`enforce_referencing_rows_by_scan_for_fk`]（全行走査）にフォールバックし、成功後に索引を構築する。
+/// 3. 連鎖で変更した各テーブルを参照する全 FK を、索引を使わない全行走査（[`verify_no_action_backstop_by_scan`]）で
+///    事後検証する。アクション適用にバグがあっても、最終状態で整合しなければ `23503` で拒否する（fail-closed）。
 ///
-/// `pre_images` は ON UPDATE アクションの起点（更新前のキー値）。`None`（または
-/// `change` が `Removed`／`Truncated`）の場合は ON UPDATE アクションを発火させない
-/// （呼び出し元が主キー・UNIQUE 構成列を含まない更新と判定した場合等）。
-///
-/// 連鎖の走査・変更対象はすべてサーバー側導出テナント `tenant_id` の物理キー範囲
-/// （`(tenant_id, 0)..=(tenant_id, u64::MAX)`。TABLE-12）に閉じ、他テナントの行は
-/// 一切読み書きしない（RLS-9・RLS-10 (c)。テナント所有の不可視行も対象に含む）。
-/// 連鎖の深さ・総行数が [`MAX_REFERENTIAL_ACTION_DEPTH`]・
-/// [`MAX_REFERENTIAL_ACTION_ROWS`] を超えた場合は
-/// [`TenantWriteError::ReferentialActionLimitExceeded`]（副作用ゼロ。適用前に判定）。
-///
-/// 更新（[`ReferencedRowsChange::ColumnsUpdated`]／`AllColumnsReplaced`）で主キー・
-/// UNIQUE 制約の構成列に触れない場合は、参照先キーが変わり得ないためカタログの
-/// 逆引きすら行わない（主キー・UNIQUE を宣言しないテーブルの `UPDATE` はコスト
-/// ゼロ）。
-///
-/// `fk_mode` が `ImmediateOnly` のとき `INITIALLY DEFERRED` の FK は検査対象から
-/// 除く（COMMIT 時 [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
-/// TABLE-17・TASK-205、Issue #1077）。
-///
-/// [`prepare_referenced_key_indexes_in_txn`] を、同一 write_txn 内で先に
-/// `table_name` の行を物理削除してしまう呼び出し元（ファイル形置換等）は、
-/// その削除**より前**に呼ぶ契約（同関数ドキュメント参照。自己参照 FK での
-/// 索引初回構築タイミング起因の検査すり抜けを防ぐ）。
+/// - エラー: 違反は [`TenantWriteError::ForeignKeyViolation`]（呼び出し元は `write_txn` を commit しない）。
+/// - `pre_images`: ON UPDATE アクションの起点（更新前のキー値）。`None`（または `change` が `Removed`／`Truncated`）
+///   なら ON UPDATE アクションを発火させない。
+/// - テナント境界: 連鎖の走査・変更はサーバー側導出テナント `tenant_id` の物理キー範囲に閉じ、他テナントの行は
+///   読み書きしない（RLS-9・RLS-10 (c)。テナント所有の不可視行は対象に含む）。
+/// - 上限: 連鎖の深さ・総行数が [`MAX_REFERENTIAL_ACTION_DEPTH`]・[`MAX_REFERENTIAL_ACTION_ROWS`] を超えたら
+///   [`TenantWriteError::ReferentialActionLimitExceeded`]（副作用ゼロ。適用前に判定）。
+/// - `fk_mode` が `ImmediateOnly` のとき `INITIALLY DEFERRED` の FK は除き、COMMIT 時の [`enforce_deferred_foreign_keys_in_txn`] へ先送りする。
+/// - 先に `table_name` の行を物理削除する呼び出し元は、その前に [`prepare_referenced_key_indexes_in_txn`] を呼ぶ。
 pub(crate) fn enforce_referencing_rows_in_txn(
     write_txn: &redb::WriteTransaction,
     table_name: &str,
@@ -4028,8 +3882,7 @@ pub(crate) fn enforce_referencing_rows_with_triggers_in_txn(
                 // 偽）。子側索引だけを構築すると、次回以降も同じ FK の親側判定は
                 // 毎回この未登録分岐へ落ち続け、`sync_rows_in_txn` が計算する
                 // `delta` が「登録済み」を報告できないまま全行走査を繰り返す
-                // ——索引化（Issue #1071）の計算量改善効果が得られない
-                // （codex-review P2 指摘）。親側の索引も同じテナントの現在状態
+                // ——索引化（Issue #1071）の計算量改善効果が得られない。親側の索引も同じテナントの現在状態
                 // から backfill・登録し、以後 `table_name` 自身への書き込みが
                 // 索引経路へ切り替わるようにする（`id` 参照は索引を使わない
                 // 物理キー点照会のため対象外。この分岐に `id` 参照が来るのは
@@ -4097,29 +3950,18 @@ fn verify_no_action_backstop_by_scan(
     Ok(())
 }
 
-/// 明示トランザクション（SQL-31・TASK-221）の COMMIT 時に、文単位検査から
-/// 先送りしていた `INITIALLY DEFERRED` の `FOREIGN KEY` をまとめて検査する
-/// （TABLE-17・TASK-205、Issue #1077）。`sql::transaction::SessionTransaction::commit`
-/// が `written_by_tenant`（このトランザクション内で書き込んだ `(tenant, table)` の
-/// 集合）の各要素について呼ぶ——記録漏れは検査漏れ＝fail-open のバグになるため、
-/// 呼び出し元は書き込みのたびに必ず記録する契約（`sql::transaction::ActiveTxn`
-/// ドキュメント参照）。
+/// 明示トランザクション（SQL-31・TASK-221）の COMMIT 時に、文単位検査から先送りしていた `INITIALLY DEFERRED` の
+/// `FOREIGN KEY` をまとめて検査する（TABLE-17・TASK-205）。`sql::transaction::SessionTransaction::commit` が
+/// `written_by_tenant`（このトランザクション内で書き込んだ `(tenant, table)` の集合）の各要素について呼ぶ。記録漏れは
+/// 検査漏れ＝fail-open になるため、呼び出し元は書き込みのたびに必ず記録する（`sql::transaction::ActiveTxn` 参照）。
 ///
-/// 事後状態（COMMIT 直前の最終状態）の全件検証を行う: `table` 自身が親として
-/// 持つ `INITIALLY DEFERRED` の子（[`crate::catalog::referencing_foreign_keys_in_txn`]。
-/// v9 対応が前提——v8 のみの逆引きだと v9 の子が漏れて fail-open になる）と、
-/// `table` 自身が子として持つ `INITIALLY DEFERRED` の宣言の両方を、
-/// [`enforce_referencing_rows_by_scan_for_fk`] で検証する
-/// （`enforce_referencing_rows_in_txn` のフォールバック経路と同じ実装を共有）。
-/// 同一トランザクション内で複数文が同じ `(child, fk)` の組に触れても検査は
-/// 1 回で済むよう、呼び出し元がテーブル単位で重複排除する。
+/// COMMIT 直前の最終状態を全件検証する: `table` 自身が親として持つ `INITIALLY DEFERRED` の子
+/// （[`crate::catalog::referencing_foreign_keys_in_txn`]。v9 対応が前提で、v8 のみの逆引きだと v9 の子が漏れて fail-open になる）と、
+/// `table` 自身が子として持つ `INITIALLY DEFERRED` の宣言の両方を [`enforce_referencing_rows_by_scan_for_fk`] で検証する。
+/// 同一 `(child, fk)` の組は呼び出し元がテーブル単位で重複排除する。
 ///
-/// **索引化スコープ外（Issue #1071）**: 事後状態の全件検証という性質上
-/// 「失われたキー」の差分を持たず、索引の増分同期（[`crate::key_index`]）が
-/// 前提とする差分ベースの判定に乗らないため、子テーブル側の走査は索引導入前
-/// と同じ全行走査のまま据え置く（`docs/design/foreign-key.md` 参照。索引化は
-/// 後続課題）。親側の存在確認は [`verify_required_parent_keys`] 経由のため、
-/// 索引が登録済みなら索引照会になる。
+/// 子テーブル側は、差分ベースの索引同期（[`crate::key_index`]）に乗らない全件検証のため全行走査のまま
+/// （`docs/design/foreign-key.md`）。親側の存在確認は [`verify_required_parent_keys`] 経由で、索引が登録済みなら索引照会になる。
 pub(crate) fn enforce_deferred_foreign_keys_in_txn(
     write_txn: &redb::WriteTransaction,
     tenant_id: &str,
@@ -4198,8 +4040,7 @@ type ActionTargets = Vec<(RowId, Option<Vec<crate::row_codec::Value>>)>;
 /// `propagate_referential_actions` の Pass 1（対象特定）が FK 1 個分について
 /// 確定した情報: `(子スキーマ, FK 宣言, アクション, 対象子行, Pass 1 時点の
 /// 行スナップショット)`。最後の要素は [`apply_referential_action`] が孫段への
-/// pre-image に使う（`snapshot_child_rows_before_pass2` 参照。Cursor Bugbot
-/// 指摘・PR #1138）。
+/// pre-image に使う（`snapshot_child_rows_before_pass2` 参照）。
 type PendingReferentialAction<'a> = (
     &'a TableSchema,
     &'a ForeignKeyDef,
@@ -4231,22 +4072,11 @@ fn propagate_referential_actions(
     crate::tenant::check_interrupt()?;
     let referencing = crate::catalog::referencing_foreign_keys_in_txn(write_txn, table_name)?;
 
-    // Pass 1（対象特定。codex-review 指摘・PR #1138）: このテーブルを参照する
-    // 全 FK の連鎖対象を、いずれの FK のアクションもまだ適用していない子テーブル
-    // の状態から確定する。同じ子列に複数の FK が作用する場合（例: 一方が
-    // `ON DELETE SET NULL`・他方が `ON DELETE CASCADE`）に、先に適用した FK の
-    // 書き込みが後続 FK の `collect_action_targets` の走査結果を変えてしまい、
-    // 宣言順（`referencing` の並び）で最終結果が変わるのを防ぐ。行数上限
-    // （`MAX_REFERENTIAL_ACTION_ROWS`）の判定もこの収集段階で行う——
-    // `collect_action_targets` に残り枠を渡し、子テーブル走査中に上限超過を
-    // 検出した時点で打ち切る（`scan_child_fk_rows_for_keys` ドキュメント参照）。
-    // 同じ理由で、対象行の Pass 2 適用前スナップショット（`apply_referential_action`
-    // が孫段への pre-image に使う値。`snapshot_child_rows_before_pass2` 参照）
-    // もこの Pass 1 の時点で確定する（Cursor Bugbot 指摘・PR #1138: 同じ子行を
-    // 複数の FK が対象にし、`SET NULL`／`SET DEFAULT` が `ON DELETE CASCADE` より
-    // 先に適用される場合、`CASCADE` 側が「現在の行」を再読取りして pre-image を
-    // 作ると `SET` 適用後の値を記録してしまい、孫段の連鎖対象特定が本来の旧キーを
-    // 見失う）。
+    // Pass 1（対象特定）: このテーブルを参照する全 FK の連鎖対象と、対象行の Pass 2 適用前スナップショット
+    // （`apply_referential_action` が孫段への pre-image に使う。`snapshot_child_rows_before_pass2` 参照）を、
+    // いずれの FK のアクションもまだ適用していない状態から確定する。先に適用した FK の書き込みが後続 FK の
+    // 走査結果や pre-image（`SET` 適用後の値）を変え、宣言順で結果が変わる・孫段が旧キーを見失うのを防ぐ。
+    // 行数上限（`MAX_REFERENTIAL_ACTION_ROWS`）もここで判定し、残り枠を渡して超過した時点で打ち切る。
     let mut pending_actions: Vec<PendingReferentialAction<'_>> = Vec::new();
     for (child_schema, fk) in &referencing {
         let action = match &change {
@@ -4321,22 +4151,12 @@ fn propagate_referential_actions(
         return Err(TenantWriteError::ReferentialActionLimitExceeded);
     }
 
-    // Pass 2（適用。codex-review 指摘・PR #1138）: `referencing`（カタログ走査順＝
-    // 概ね宣言順）ではなく、FK 自身の構造（参照元の子テーブル名・参照元列・
-    // 参照先テーブル・参照先列）で決まる正準順に並べ替えてから適用し、
-    // declaration 順に依存しない決定的な結果にする。`ForeignKeyDef::
-    // shares_reference_shape` は同一テーブル内での重複宣言だけを禁止するため
-    // （`referencing` は複数の異なる子テーブルにまたがりうる）、子テーブル名を
-    // キーの先頭に含めて全体で一意にする（異なる子テーブルの行ストアは互いに
-    // 独立に書き込むため、それら同士の適用順自体は結果に影響しないが、キーの
-    // 一意性そのものは保つ）。`CASCADE`（削除）は行そのものを消すため、他
-    // アクションとどちらの順で交差しても最終状態は削除に収束する
-    // （`apply_referential_action` の `SET NULL`／`SET DEFAULT` 分岐は削除済み
-    // 行を素通りし、`CASCADE` 側は `id` で読み直すため既に書き換えられた行も
-    // 問題なく削除できる）。同じ列に `SET NULL` と `SET DEFAULT` が競合する
-    // 退化ケースだけは適用順で最終値が変わり得るため、宣言順ではなく FK の
-    // 構造キーで固定する（キーの大小関係が結果を決めるだけで、それ自体に
-    // PostgreSQL 由来の意味はない）。
+    // Pass 2（適用）: `referencing`（カタログ走査順）ではなく、FK 自身の構造（参照元の子テーブル名・参照元列・
+    // 参照先テーブル・参照先列）で決まる正準順に並べ替えて適用し、宣言順に依存しない決定的な結果にする
+    // （`shares_reference_shape` は同一テーブル内の重複宣言しか禁じないため、子テーブル名をキーの先頭に含めて全体で一意にする）。
+    // `CASCADE`（削除）は他アクションとどの順で交差しても最終状態が削除に収束する（`SET NULL`／`SET DEFAULT` 分岐は
+    // 削除済み行を素通りし、`CASCADE` 側は `id` で読み直す）。同じ列に `SET NULL` と `SET DEFAULT` が競合する
+    // 退化ケースだけは適用順で最終値が変わるため、構造キーで固定する（キーの大小に PostgreSQL 由来の意味はない）。
     pending_actions.sort_by(|a, b| {
         let key_of = |item: &PendingReferentialAction<'_>| {
             (
@@ -4349,15 +4169,11 @@ fn propagate_referential_actions(
         key_of(a).cmp(&key_of(b))
     });
 
-    // 同一の子テーブルが同一の親テーブルを複数の `FOREIGN KEY` で参照する場合
-    // （`referencing` に同じ `child_schema.name` が複数回現れる）の対応
-    // （Issue #1076・codex-review 指摘）: `enforce_row_constraints_in_txn`
-    // （対象行の**全** FK を検査する）を FK ごとに即座に呼ぶと、この時点で
-    // まだアクションを適用していない同じ子テーブルの別 FK が旧値のまま検査され
-    // `23503` に誤って失敗する。子テーブル名 → (スキーマ, 検証対象 id) へ
-    // 蓄積し、このテーブルを参照する全 FK のアクション適用が終わってから
-    // まとめて 1 回ずつ検証する（子孫段への再帰も同様に、全 FK 適用後へ
-    // 遅延する）。
+    // 同一の子テーブルが同一の親テーブルを複数の `FOREIGN KEY` で参照する場合（`referencing` に同じ
+    // `child_schema.name` が複数回現れる）、`enforce_row_constraints_in_txn`（対象行の全 FK を検査する）を FK ごとに
+    // 即座に呼ぶと、まだアクションを適用していない別 FK が旧値のまま検査され `23503` に誤って失敗する。子テーブル名 →
+    // (スキーマ, 検証対象 id) へ蓄積し、全 FK のアクション適用が終わってからまとめて 1 回ずつ検証する
+    // （子孫段への再帰も全 FK 適用後へ遅延する）。
     let mut pending_validation: HashMap<String, (TableSchema, Vec<RowId>)> = HashMap::new();
     let mut pending_recursions: Vec<(
         TableSchema,
@@ -4527,25 +4343,17 @@ fn collect_action_targets(
     match change {
         PropagatedChange::Removed => {
             if let Some(pre) = pre_images {
-                // 限定版（Issue #1076 A14・codex-review 指摘対応）: `pre_images` に
-                // 積まれた「今回の文で実際に削除された行」の削除前キー値のみを
-                // CASCADE 等の対象にする。下記のグローバルスキャン（フォールバック）は
-                // 「現在の親に存在しないキーを持つ子行全体」を対象にしてしまうため、
-                // `INITIALLY DEFERRED` の `FOREIGN KEY` が同一トランザクション内で
-                // 許す一時的な合法孤立行（このステートメントより前の文が作り、以降の
-                // 文で解消される予定の孤立行）まで誤って連鎖削除・連鎖更新の対象に
-                // 含めてしまう。全削除呼び出し元（`tenant.rs` の各削除関数）は
-                // `remove` の戻り値（削除前の物理行）から復元した旧値を積んで渡す
-                // 契約（`UpdatedKeyPreImages` ドキュメント参照）。
+                // 限定版: `pre_images` に積まれた「今回の文で実際に削除された行」の削除前キー値のみを CASCADE 等の
+                // 対象にする。下記のグローバルスキャン（フォールバック）は「現在の親に存在しないキーを持つ子行全体」を
+                // 対象にし、`INITIALLY DEFERRED` の `FOREIGN KEY` が同一トランザクション内で許す一時的な合法孤立行
+                // （以降の文で解消される予定のもの）まで連鎖削除・連鎖更新してしまう。全削除呼び出し元（`tenant.rs` の
+                // 各削除関数）は `remove` の戻り値から復元した旧値を積んで渡す契約（`UpdatedKeyPreImages` 参照）。
                 if pre.old_values.is_empty() {
                     return Ok(Vec::new());
                 }
-                // `id` 参照（`fk.references_parent_id()`）は `parent_columns()` が
-                // 疑似列 `id`（`parent_schema.columns` には存在しない物理キー）を
-                // 返すため、列参照 FK と同じ `position()` 検索を行うと常に失敗する
-                // （codex-review・Cursor Bugbot 指摘・Issue #1076）。`parent_indices`
-                // は下記の `old_key` 算出で列参照 FK（`else` 分岐）にのみ使うため、
-                // `id` 参照では検索自体を行わず空のままにする。
+                // `id` 参照（`fk.references_parent_id()`）は `parent_columns()` が疑似列 `id`（`parent_schema.columns` に
+                // 存在しない物理キー）を返すため、列参照 FK と同じ `position()` 検索は常に失敗する。`parent_indices` は
+                // 下記の `old_key` 算出で列参照 FK（`else` 分岐）にのみ使うので、`id` 参照では検索せず空のままにする。
                 let parent_indices: Vec<usize> = if fk.references_parent_pseudo_id(parent_schema) {
                     Vec::new()
                 } else {
@@ -4578,12 +4386,9 @@ fn collect_action_targets(
                             tenant_id,
                         )?)
                     };
-                // 削除前キーのうち、現時点でもまだ失われたままのキー（`exists ==
-                // false`）だけを「対象になり得るキー」として先に確定する
-                // （codex-review 指摘・PR #1138: 子テーブルの走査〔次段〕を、
-                // このキー集合に一致する行だけへ絞り込むための下ごしらえ。
-                // 無関係な子行を一切 `scan_child_fk_rows_for_keys` の結果へ
-                // 含めない）。
+                // 削除前キーのうち、現時点でもまだ失われたままのキー（`exists == false`）だけを「対象になり得るキー」
+                // として先に確定する（子テーブルの走査〔次段〕をこのキー集合に一致する行だけへ絞り込み、無関係な子行を
+                // `scan_child_fk_rows_for_keys` の結果へ含めないための下ごしらえ）。
                 let mut wanted_keys: HashSet<ChildKey> = HashSet::new();
                 let mut seen_keys: HashSet<ChildKey> = HashSet::new();
                 for (removed_id, old_values) in &pre.old_values {
@@ -4746,10 +4551,9 @@ fn collect_action_targets(
                         .ok_or_else(|| internal("referenced column not found in parent schema"))
                 })
                 .collect::<Result<_, _>>()?;
-            // 親行ごとに「旧キーが新キーと異なる（＝失われた）」場合の旧キーだけを
-            // 対象候補として先に確定する（codex-review 指摘・PR #1138）。親の
-            // 現在値の点照会（`read_parent_row_values`）は子テーブルの走査より
-            // 先に完結できるため、子スキャンをこの確定済みキー集合へ絞り込める。
+            // 親行ごとに「旧キーが新キーと異なる（＝失われた）」場合の旧キーだけを対象候補として先に確定する。
+            // 親の現在値の点照会（`read_parent_row_values`）は子テーブルの走査より先に完結できるため、
+            // 子スキャンをこの確定済みキー集合へ絞り込める。
             let mut wanted: HashMap<ChildKey, Option<Vec<crate::row_codec::Value>>> =
                 HashMap::new();
             for (parent_id, old_values) in &pre.old_values {
@@ -4771,7 +4575,7 @@ fn collect_action_targets(
                 }
                 // 新キー値は親の型のまま保持する。子の型への変換・値域検査は、子行を
                 // 特定できたキーだけに後段で行う（子行が無い親キーの更新を、子の列に
-                // 収まらない値を理由に拒否しない。codex-review 指摘・PR #1414）。
+                // 収まらない値を理由に拒否しない）。
                 let new_key_values: Option<Vec<crate::row_codec::Value>> =
                     if matches!(action, ReferentialAction::Cascade) {
                         match &new_values {
@@ -4887,9 +4691,8 @@ fn resolve_parent_by_id_value(
 /// 参照先列（列参照 FK）の正準キーバイト列の集合を作る（Issue #1076 A6 の
 /// ON DELETE 対象特定用）。子側の distinct キーごとに親を再走査すると、自己
 /// 参照の深い木で連鎖の段あたり O(distinct キー数 × 親行数) に膨らむため
-/// （codex-review P1・A04 不安全な設計〔DoS〕。`enforce_foreign_keys_in_txn` が
-/// 参照元側の検査で採る「必要な組をまとめて 1 回の走査で照合する」設計と同じ
-/// 考え方を、参照先側の対象特定にも適用する）、親走査は 1 回に集約する。
+/// （DoS 対策。`enforce_foreign_keys_in_txn` が参照元側の検査で採る「必要な組をまとめて 1 回の走査で照合する」
+/// 設計と同じ考え方を、参照先側の対象特定にも適用する）、親走査は 1 回に集約する。
 fn scan_parent_key_bytes(
     write_txn: &redb::WriteTransaction,
     parent_table: &str,
@@ -5091,28 +4894,17 @@ fn finish_cascade_delete(
     Ok(())
 }
 
-/// 特定した子行 `affected`（`(id, ON UPDATE CASCADE の新キー値)`）へ参照アクション
-/// `action` を適用する（Issue #1076）。戻り値は子テーブルへの変更内容（さらに
-/// 再帰する [`propagate_referential_actions`] への入力）と、子自身が親となる
-/// 孫段の連鎖向けの pre-image。
+/// 特定した子行 `affected`（`(id, ON UPDATE CASCADE の新キー値)`）へ参照アクション `action` を適用する。戻り値は子テーブル
+/// への変更内容（さらに再帰する [`propagate_referential_actions`] への入力）と、子自身が親となる孫段の連鎖向けの pre-image。
 ///
-/// `original_snapshot` は Pass 1（`snapshot_child_rows_before_pass2`）が確定した
-/// 「このテーブルへの Pass 2 の書き込みが始まる前」の各行の全列値。孫段への
-/// pre-image は必ずこのスナップショットから作る（Cursor Bugbot 指摘・PR #1138）。
-/// 同じ子行を複数の FK が対象にする場合、この関数の呼び出し時点で行を再読取り
-/// （`row_table.get`）した値は、正準順で先に適用された別 FK（例: `SET NULL`／
-/// `SET DEFAULT`）による書き換え後の中間状態でありうる。その中間状態を
-/// pre-image に使うと、`SET` で書き換わった列が孫段の連鎖対象特定
-/// （`collect_action_targets` の `wanted_keys`）の旧キーとして使えなくなり
-/// （`NULL`／`DEFAULT` 値は正しい参照先キーではない）、本来連鎖されるべき孫行が
-/// 対象から漏れて事後検証の `NO ACTION` バックストップで `23503` になる。
-/// 再読取りした「現在の行」自体は read-merge-write の書き込み対象としては
-/// 引き続き正しく使う（他 FK が既に書き換えた列を上書きで消さないため）。
+/// `original_snapshot` は Pass 1（`snapshot_child_rows_before_pass2`）が確定した「このテーブルへの Pass 2 の書き込みが
+/// 始まる前」の各行の全列値で、孫段への pre-image は必ずここから作る。同じ子行を複数の FK が対象にすると、呼び出し時点の
+/// 再読取り（`row_table.get`）は、正準順で先に適用された別 FK（`SET NULL`／`SET DEFAULT` 等）による書き換え後の中間状態に
+/// なりうる。それを pre-image に使うと、書き換わった列が孫段の対象特定（`collect_action_targets` の `wanted_keys`）の旧キーに
+/// 使えず（`NULL`／`DEFAULT` は正しい参照先キーではない）、連鎖されるべき孫行が漏れて `NO ACTION` バックストップで `23503` になる。
+/// 再読取りした現在の行は、他 FK が書き換えた列を上書きで消さないため、read-merge-write の書き込み対象としては引き続き使う。
 ///
-/// 引数 7 個超は 1 回の適用に必要なコンテキスト（対象スキーマ・FK 宣言・
-/// 対象行・pre-image 用スナップショット）を素直に渡した結果であり、構造体へ
-/// まとめるほどの凝集性はない（呼び出しは [`propagate_referential_actions`] の
-/// 1 箇所のみ）。
+/// 引数が 7 個を超えるのは 1 回の適用に必要なコンテキストを素直に渡した結果で、呼び出しは [`propagate_referential_actions`] の 1 箇所のみ。
 #[allow(clippy::too_many_arguments)]
 fn apply_referential_action(
     write_txn: &redb::WriteTransaction,
@@ -5127,15 +4919,11 @@ fn apply_referential_action(
     // 協調キャンセルポイント（Issue #1953）。対象テーブルへの書き込み前に確認する。
     crate::tenant::check_interrupt()?;
     if is_delete && matches!(action, ReferentialAction::Cascade) {
-        // `ON DELETE CASCADE`: 子行そのものを削除する。孫段の再帰
-        // （`propagate_referential_actions`）が「今回の文で実際に削除された行」
-        // だけを対象にできるよう、削除前の全列値を pre-image として記録して
-        // `Some` で返す（codex-review 指摘・Issue #1076: ここで `None` を返すと
-        // 孫段の `collect_action_targets` は `Removed` 分岐の限定版
-        // （`pre_images` 使用）を選べず、フォールバックの全体スキャンで
-        // `INITIALLY DEFERRED` の一時的な合法孤立行まで連鎖対象にしてしまう
-        // ——`tenant.rs` の `remove` 呼び出し元が積む `removed_pre_images` と
-        // 同じ契約をこの CASCADE 経由の削除にも適用する）。
+        // `ON DELETE CASCADE`: 子行そのものを削除する。孫段の再帰（`propagate_referential_actions`）が「今回の文で
+        // 実際に削除された行」だけを対象にできるよう、削除前の全列値を pre-image として記録して `Some` で返す
+        // （`None` だと孫段の `collect_action_targets` が `Removed` 分岐の限定版を選べず、フォールバックの全体スキャンで
+        // `INITIALLY DEFERRED` の一時的な合法孤立行まで連鎖対象にする。`tenant.rs` の `remove` 呼び出し元が積む
+        // `removed_pre_images` と同じ契約をこの CASCADE 経由の削除にも適用する）。
         let row_table_name = crate::catalog::user_rows_table_name(&child_schema.name);
         let mut deleted_ids: Vec<RowId> = Vec::new();
         let mut pre_images = UpdatedKeyPreImages::new();
@@ -5149,13 +4937,10 @@ fn apply_referential_action(
                     // 同一トランザクション内で既に削除された等（多段連鎖の交差）。
                     continue;
                 }
-                // Pass 1 で確定したスナップショットを pre-image として使う（`関数
-                // ドキュメント`参照。ここで「現在の行」を再読取りすると、正準順で
-                // 先に適用された別 FK の `SET NULL`／`SET DEFAULT` による書き換え後の
-                // 値を記録してしまい、孫段の連鎖対象特定が本来の旧キーを見失う。
-                // Cursor Bugbot 指摘・PR #1138）。存在するのにスナップショットが
-                // 無いのは Pass 1／Pass 2 の対象集合不一致という内部矛盾であり、
-                // fail-closed に拒否する。
+                // Pass 1 で確定したスナップショットを pre-image として使う（関数 doc 参照。ここで「現在の行」を再読取りすると、
+                // 正準順で先に適用された別 FK の `SET NULL`／`SET DEFAULT` による書き換え後の値を記録し、孫段の連鎖対象特定が
+                // 本来の旧キーを見失う）。存在するのにスナップショットが無いのは Pass 1／Pass 2 の対象集合不一致という
+                // 内部矛盾であり、fail-closed に拒否する。
                 let Some(original_values) = original_snapshot.get(id) else {
                     return Err(internal(
                         "referential action pre-image snapshot missing for a cascaded row",
@@ -6053,7 +5838,7 @@ mod tests {
         write_txn.abort().expect("abort");
     }
 
-    // --- Issue #1071 レビュー指摘: 列参照 FK の索引未登録フォールバック漏れ ---
+    // --- 列参照 FK の索引未登録フォールバック（Issue #1071）---
 
     /// 列参照 FK（`fk.references_parent_id()` が偽）の `Removed` 分岐は、
     /// 参照先索引が未登録（索引導入前の既存データを想定）の場合に
@@ -6139,8 +5924,7 @@ mod tests {
         assert!(matches!(err, TenantWriteError::ForeignKeyViolation));
     }
 
-    // --- `collect_action_targets` の `Removed` 分岐: 限定版とフォールバックの
-    // 違い（codex-review 指摘・PR #1138）------------------------------------------
+    // --- `collect_action_targets` の `Removed` 分岐: 限定版とフォールバックの違い ---
     //
     // `INITIALLY DEFERRED` な `FOREIGN KEY` は、あるトランザクション内の先行の文が
     // 参照先行を削除した直後（後続の文でまだ解消されていない間）は、子行が一時的に
@@ -6285,9 +6069,8 @@ mod tests {
     /// 無関係な既存孤立行（`INITIALLY DEFERRED` が許す一時的な合法孤立行を想定。
     /// 孫の FK を `DeferrableInitiallyDeferred` で宣言し `FkCheckMode::ImmediateOnly`
     /// を渡すことで事後検証からも除外する）が、親削除の連鎖に巻き込まれず生き残る
-    /// ことを固定する（codex-review 指摘・PR #1138。`apply_referential_action` の
-    /// CASCADE 子行削除が pre-image を `None` で返していた退行では、孫段が
-    /// フォールバックの全走査に必ず落ち、この無関係な孤立行まで削除してしまう）。
+    /// ことを固定する（`apply_referential_action` の CASCADE 子行削除が pre-image を `None` で返すと、
+    /// 孫段がフォールバックの全走査に必ず落ち、この無関係な孤立行まで削除してしまう）。
     #[test]
     fn cascade_through_two_levels_does_not_touch_unrelated_pre_existing_grandchild_orphan() {
         let (storage, _guard) = tmp_storage("constraint-cascade-chain-orphan");
@@ -6444,17 +6227,11 @@ mod tests {
         write_txn.abort().expect("abort");
     }
 
-    // --- `scan_child_fk_rows_for_keys` の行数上限判定（codex-review 指摘・
-    // PR #1138）------------------------------------------------------------------
+    // --- `scan_child_fk_rows_for_keys` の行数上限判定 ---
     //
-    // 修正前は子テーブルの全非 NULL 行を無条件に `HashMap` へ保持してから
-    // 呼び出し元（`propagate_referential_actions`）が `affected.len()` で上限
-    // （`MAX_REFERENTIAL_ACTION_ROWS`）を判定していた。この場合、削除前キーと
-    // 無関係な行を含め、一致した行を丸ごとメモリに確保してから拒否するため、
-    // 上限を大きく超える一致件数があるとメモリ確保コストが上限による抑制の
-    // 意味を失う。本テストは (1) 一致件数が残り枠を超えると走査を打ち切って
-    // `54000` 相当のエラーを返すこと、(2) 無関係なキーの行は一致件数にも
-    // 結果にも一切現れないこと、を固定する。
+    // 全一致行を保持してから上限を判定すると、上限を大きく超える一致件数でもメモリ確保が先に走り、上限による抑制の意味を失う。
+    // 本テストは (1) 一致件数が残り枠を超えると走査を打ち切って `54000` 相当のエラーを返すこと、
+    // (2) 無関係なキーの行は一致件数にも結果にも一切現れないこと、を固定する。
     #[test]
     fn scan_child_fk_rows_for_keys_rejects_once_matches_exceed_remaining_budget() {
         let (storage, _guard) = tmp_storage("constraint-scan-child-fk-budget");
@@ -6547,8 +6324,7 @@ mod tests {
     }
 
     /// `UpdatedKeyPreImages::record` は同じ `id` への 2 回目以降の呼び出しを
-    /// 無視し、最初に記録した値（文実行前の真のスナップショット）を保持し続ける
-    /// （Cursor Bugbot 指摘・PR #1138）。呼び出し元（`tenant.rs`）は現状いずれも
+    /// 無視し、最初に記録した値（文実行前の真のスナップショット）を保持し続ける。呼び出し元（`tenant.rs`）は現状いずれも
     /// 1 文につき同じ id を 1 回しか記録しない契約を守っている（複数行 `UPSERT`
     /// の `UNIQUE` 対象は「同一文内で同じ対象キーを持つ複数の `VALUES` 行」を
     /// `tenant::upsert_typed_rows` が事前に拒否するため、同じ既存行が同一文内で

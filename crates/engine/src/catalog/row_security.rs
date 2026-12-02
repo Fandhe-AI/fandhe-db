@@ -1,21 +1,19 @@
 //! 表ごとの行セキュリティ有効化状態（`ALTER TABLE ... ENABLE／DISABLE／FORCE／NO FORCE ROW LEVEL
-//! SECURITY`）のカタログと Storage 水準の読み書き（RLS-13 のポインタ、Issue #2275。合成規則は
+//! SECURITY`）のカタログと Storage 水準の読み書き（RLS-13。合成規則は
 //! `docs/design/row-security-policy-composition.md`）。
 //!
 //! 役割: `sql::ddl` の `ALTER TABLE` 実行本体が書く「利用者ポリシーを適用するか」の状態だけを永続化する。
-//! ポリシー定義の評価・各読み取り経路への組み込み（#2276）、所有者・`BYPASSRLS`・`row_security` の実体
-//! （#2278）は本ファイルの担当外で、後続はここの [`RowSecurityState::user_policies_apply`] と
-//! `row_security_state_in_txn` を引く想定。テナント境界（`PolicyContext::is_visible`／`ImplicitRlsHook`）は
-//! この状態と独立に常に適用され、本状態が外す・付けるのは利用者ポリシーだけ（設計 doc の判断 A。
-//! `PolicyContext` には有効化状態を持たせない）。
+//! ポリシー定義の評価・読み取り経路への組み込みは本ファイルの担当外で、読み手は
+//! [`RowSecurityState::user_policies_apply`] と `row_security_state_in_txn` を引く。テナント境界
+//! （`PolicyContext::is_visible`／`ImplicitRlsHook`）はこの状態と独立に常に適用され、本状態が外す・付けるのは
+//! 利用者ポリシーだけ（`PolicyContext` には有効化状態を持たせない）。
 //!
 //! キー設計: `(table_key, scope)`。`scope` は検証済みの `tenant_id`。表キーを先頭に置くのは、表の DROP・
 //! RENAME が全テナント分の状態を前方一致の範囲走査だけで処理するため（共有 `public` 表ではテナントごとに
 //! 状態が独立する）。テナント境界は全 API が `scope` を必須引数に取り、範囲走査でも突き合わせて守る。
 //! 両ビットとも false の行は持たない（行が無い＝既定）。
 //!
-//! 既存データの不変: [`ROW_SECURITY_TABLE`] は最初の書き込みまで作らない（遅延作成。読み取りは
-//! `TableDoesNotExist` を既定状態として扱う）。
+//! 遅延作成: [`ROW_SECURITY_TABLE`] は最初の書き込みまで作らない（読み取りは `TableDoesNotExist` を既定状態と扱う）。
 //!
 //! fail-closed: 未知の版・予約ビット・長さ違いは固定文言の `CorruptSchema` とし、blob の断片・tenant_id を
 //! エラーに含めない。

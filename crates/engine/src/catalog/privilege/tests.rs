@@ -350,7 +350,7 @@ fn acl_survives_reopen() {
         }]
     );
 }
-// ---- GRANT／REVOKE の依存解決（Issue #1965 レビュー指摘。表と列をまたぐ GRANT OPTION の伝播）----
+// ---- GRANT／REVOKE の依存解決（表と列をまたぐ GRANT OPTION の伝播）----
 
 mod apply_deps {
     use super::*;
@@ -455,7 +455,7 @@ mod apply_deps {
     }
 
     /// 表の GRANT OPTION を持たない非オーナーの表単位 REVOKE は、警告のみで ACL を変えず、
-    /// 呼び出し元が付与した列権限も残す（Issue #1965 レビュー指摘）。
+    /// 呼び出し元が付与した列権限も残す。
     #[test]
     fn table_revoke_without_table_grant_option_warns_and_keeps_column_grants() {
         let (_g, s) = open("acl_dep_tbl_rev_nogo");
@@ -521,7 +521,7 @@ mod apply_deps {
     }
 
     /// SEQUENCE 対象の GRANT／REVOKE（所有者を持てない種別）。所有者判定が Invalid にならず、
-    /// GRANT OPTION による委譲付与と、依存解決つきの REVOKE が通る（Issue #2236 レビュー指摘）。
+    /// GRANT OPTION による委譲付与と、依存解決つきの REVOKE が通る。
     fn run_seq(
         s: &Storage,
         grantor: u64,
@@ -641,7 +641,7 @@ mod apply_deps {
     }
 
     /// 表由来の波及ビットは、同じ列への明示指定と統合されても表の GRANT OPTION で絞られる
-    /// （列の GRANT OPTION だけでは取り消せない。Issue #1965 レビュー指摘）。
+    /// （列の GRANT OPTION だけでは取り消せない）。
     #[test]
     fn merged_column_target_keeps_propagated_bits_gated_by_table_go() {
         let (_g, s) = open("acl_dep_merge_prop");

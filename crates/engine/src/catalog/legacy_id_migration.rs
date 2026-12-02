@@ -1,35 +1,23 @@
-//! 既存表の `id` 移行ドライバ（TABLE-23・Issue #2200。設計記録:
-//! `docs/design/rowid-primary-key-separation.md` §12）。
+//! 既存表の `id` 移行ドライバ（設計記録: `docs/design/rowid-primary-key-separation.md` §12）。
 //!
 //! 役割: データディレクトリを開く時点（`Storage::open_with_durability`）で、従来方式
 //! （[`RowIdentity::LegacyId`]）の永続表を、移行済みの印（[`RowIdentity::MigratedId`]、
 //! カタログ v15 の `rowmode:migrated`）が付いた表へ一方向に書き換える。
 //!
-//! 方式: 行・物理キー・索引・台帳は一切書き換えない（`id` は rowid の別名のまま）。1 段目で書き換えるのは
-//! カタログ値 1 件だけで、表ごとに 1 つの write トランザクションで原子的に行う。続く 2 段目（Issue #1699）で、
-//! 移行済みなのに `id` を所有する SEQUENCE（`<table>_id_seq`）を持たない表へ IDENTITY 相当の SEQUENCE を
-//! 割り当てる（`catalog::sequence::assign_migrated_id_identity_in_txn`。SQL の `id` 省略 INSERT の採番先。
-//! 設計記録: `docs/design/migrated-id-identity.md` D4）。2 段目は 1 段目で移した表だけでなく、すでに
-//! 移行済みで SEQUENCE が無い表も補完する（1 段目と 2 段目の間のクラッシュ後も次回の open で収束する）。
-//! 各トランザクションは
-//! 先頭でスキーマを読み直して従来方式のままかを再確認するため、再実行・並行プロセスでも収束する
-//! （途中でクラッシュしても、各表は「移行済み」か「未移行」のどちらかで、次回の open が残りを移す）。
+//! 方式: 行・物理キー・索引・台帳は書き換えない。1 段目はカタログ値 1 件だけを表ごとに 1 つの write
+//! txn で原子的に書き換える。2 段目は、移行済みで `id` を所有する SEQUENCE（`<table>_id_seq`）が無い
+//! 表へ IDENTITY 相当の SEQUENCE を割り当てる（`catalog::sequence::assign_migrated_id_identity_in_txn`）。
+//! 各 txn は先頭でスキーマを読み直して再確認するため、再実行・並行プロセス・途中クラッシュでも収束する。
 //!
 //! 不変条件:
 //! - テナント境界（P0）: テナントの行・索引は読まず、全テナント共有のカタログ定義だけを書く。
-//! - fail-closed: デコードできない項目は移行せずそのまま残す（アクセス時に従来どおり
-//!   `CorruptSchema` で拒否される。1 表の破損で DB 全体を開けなくしない）。redb の I/O・
-//!   トランザクションのエラーは open を失敗させる。
+//! - fail-closed: デコードできない項目は移行せず残す（アクセス時に `CorruptSchema` で拒否。1 表の破損で
+//!   DB 全体を開けなくしない）。redb の I/O・トランザクションのエラーは open を失敗させる。
 //! - 非露出: エラー文面に表名・テナント名・値を含めない（固定文言）。
-//! - DoS: 1 段目の作業量はカタログの件数に比例し行数に依存しない。2 段目は割り当て対象の表ごとに
-//!   テナント単位の最大 `id` を物理キーの飛ばし読みで求める（テナント数 × log n。`MAX_CURSORS` で
-//!   打ち切る）。どちらも open 時に一度だけ走り外部入力では起動しない。対象が無いときは write
-//!   トランザクションを開かない（新規 DB に catalog 表を作らない）。
-//! - 2 段目の失敗: redb の I/O エラーは open を失敗させる。前提の不一致・上限超過など
-//!   それ以外の失敗は、その表の txn を破棄して見送る（SEQUENCE の無い移行済み表のまま残り、
-//!   `id` 省略の INSERT は固定文言で拒否される。fail-closed）。
-//! - 世代表: 書き換えた表の世代を同じ txn で進める（open 中でキャッシュは未構築だが、カタログ変更と世代 bump を
-//!   常に組にする既存規約に従う）。
+//! - DoS: 作業量は 1 段目がカタログ件数に比例、2 段目が対象表ごとのテナント単位の最大 `id` 探索
+//!   （`MAX_CURSORS` で打ち切る）。open 時に一度だけ走り、対象が無ければ write txn を開かない。
+//! - 2 段目の失敗: 前提の不一致・上限超過は、その表の txn を破棄して見送る（INSERT は固定文言で拒否）。
+//! - 世代表: 書き換えた表の世代を同じ txn で進める（カタログ変更と世代 bump を組にする規約）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableDatabase, ReadableTable};

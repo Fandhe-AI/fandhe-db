@@ -1,33 +1,23 @@
-//! 列型変換（`INTEGER`／`SMALLINT`→`BIGINT`・`REAL`→`DOUBLE PRECISION`・
-//! `BIGINT`→`SMALLINT`・文字列系の `VARCHAR(n)`／`CHAR(n)` 変換）に伴う既存行の一括書き換えと、
-//! `INTEGER`→`SMALLINT` の範囲検証のみの走査
-//! （TABLE-19・TABLE-30・TABLE-31・TABLE-40・Issue #1361・#1560・#1567。ポインタ表記のみ）。
+//! 列型変換（`INTEGER`／`SMALLINT`→`BIGINT`・`REAL`→`DOUBLE PRECISION`・`BIGINT`→`SMALLINT`・文字列系の
+//! `VARCHAR(n)`／`CHAR(n)`）に伴う既存行の一括書き換えと、`INTEGER`→`SMALLINT` の範囲検証のみの走査
+//! （TABLE-19・TABLE-30・TABLE-31・TABLE-40。ポインタ表記のみ）。
 //!
-//! スカラー行ペイロード（`row_codec::encode_scalar_columns`）は列位置に依存する
-//! 固定形式で、拡大 2 変換と `BIGINT`→`SMALLINT` は列のフレーム幅（presence 1 + 4 バイト → presence 1 +
-//! 8 バイト）を変える。カタログだけを書き換えると既存行を誤読するため、
-//! `catalog::Storage::alter_table_alter_column_type` が呼び出し元の write txn 内で
-//! 本モジュールを呼び、全テナントの既存行を新スキーマで再エンコードする。
+//! スカラー行ペイロード（`row_codec::encode_scalar_columns`）は列位置に依存する固定形式で、拡大 2 変換と
+//! `BIGINT`→`SMALLINT` は列のフレーム幅を変える。カタログだけの書き換えは既存行を誤読するため、
+//! `catalog::Storage::alter_table_alter_column_type` が呼び出し元の write txn 内で本モジュールを呼び、
+//! 全テナントの既存行を新スキーマで再エンコードする。PK／UNIQUE／FOREIGN KEY の構成列も対象で、型タグ付きの
+//! 索引（`user_uniq`・`key_index`）の失効は呼び出し元の `alter_column_type_with` が同一 txn 内で行う。
 //!
-//! PK／UNIQUE／FOREIGN KEY の構成列も対象になる（Issue #1402）。型タグ付きの索引
-//! （`user_uniq`・`key_index`）の失効は本モジュールの責務ではなく、呼び出し元の
-//! `alter_column_type_with` が同一 txn 内で行う。
-//!
-//! 一般の列型変換（`USING` 式・代入変換。TABLE-40・Issue #1636）の全行書き換えは
-//! [`rewrite_rows_with_conversion_in_txn`]。評価・変換エラーは固定文言（値・テナント・行 id を
-//! 含まない）の [`ConversionOutcome::Failed`] で返し、破損（`CorruptSchema`）と区別する。
-//!
-//! 生成列の追加（`ADD COLUMN ... GENERATED ... STORED`。TABLE-50・Issue #3330）の全行バックフィルは
-//! [`backfill_generated_column_in_txn`]（TABLE-5 の O(1) の fast default は使わず全行を書き直す）。
-//! SERIAL・IDENTITY 列の追加（`ADD COLUMN ... SERIAL`・`... GENERATED ... AS IDENTITY`。TABLE-24・Issue #3605）の
-//! 既存行への採番の埋め戻しは [`backfill_serial_column_in_txn`]。
+//! 一般の列型変換（`USING` 式・代入変換）の全行書き換えは [`rewrite_rows_with_conversion_in_txn`]。評価・変換
+//! エラーは固定文言（値・テナント・行 id を含まない）の [`ConversionOutcome::Failed`] で返し、破損
+//! （`CorruptSchema`）と区別する。生成列の追加の全行バックフィルは [`backfill_generated_column_in_txn`]、
+//! SERIAL・IDENTITY 列の追加の既存行への採番は [`backfill_serial_column_in_txn`]。
 //!
 //! 契約（fail-closed）:
-//! - 書き換えるのは対象テーブルの行だけで、行キー `(tenant_id, id)`・tenant・
-//!   visibility・embedding は保存する（行の追加・削除・テナント移動は行わない）
-//! - 行キーとヘッダのテナントが不整合な行・デコード／エンコード失敗は
-//!   `CatalogError::CorruptSchema`（`XX000`）の固定文言へ丸め、tenant・id・値を
-//!   エラーへ含めない。呼び出し元は commit せず txn を破棄するため痕跡は残らない
+//! - 書き換えるのは対象テーブルの行だけで、行キー `(tenant_id, id)`・tenant・visibility・embedding は保存する
+//!   （行の追加・削除・テナント移動は行わない）
+//! - 行キーとヘッダのテナントが不整合な行・デコード／エンコード失敗は `CatalogError::CorruptSchema`（`XX000`）の
+//!   固定文言へ丸め、tenant・id・値をエラーへ含めない。呼び出し元は commit せず txn を破棄するため痕跡は残らない
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::ops::Bound;
