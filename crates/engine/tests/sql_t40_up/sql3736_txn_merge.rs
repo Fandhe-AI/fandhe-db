@@ -528,6 +528,8 @@ fn triggers_for_events_in_when_clauses_reject_before_any_write() {
     let nothing_tt = "MERGE INTO s.tt AS x USING u ON x.id = u.id WHEN MATCHED THEN DO NOTHING";
     let del_p0 =
         "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED THEN DELETE";
+    // UPDATE と DELETE が同居する WHEN 句（ビット和で DELETE の走査が落ちないことの固定。Issue #3832 の指摘）。
+    let upd_del_p0 = "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED AND u.id > 1000 THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
     let ins_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (u.id, u.body)";
     // (ON DELETE, トリガ DDL, 文, 拒否されるか)
     let cases: &[(&str, &str, &str, bool)] = &[
@@ -559,6 +561,18 @@ fn triggers_for_events_in_when_clauses_reject_before_any_write() {
             setnull,
             "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
+            true,
+        ),
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            upd_del_p0,
+            true,
+        ),
+        (
+            setnull,
+            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            upd_del_p0,
             true,
         ),
         // 文に現れないイベントのトリガ・DO NOTHING・波及しない形は拒否しない。

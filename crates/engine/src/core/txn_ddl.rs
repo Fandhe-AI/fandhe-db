@@ -792,13 +792,18 @@ pub(super) fn check_post_ddl_triggers(
         if cascade_bits == 0 {
             continue;
         }
-        crate::trigger::plan::reject_referential_child_triggers_interruptible(
-            write_txn,
-            tenant,
-            table,
-            cascade_bits,
-        )
-        .map_err(&from_write)?;
+        // 走査関数は `event == DELETE` の一致だけで DELETE と UPDATE を分けるため、`MERGE` のように UPDATE と
+        // DELETE が同居するビット和をそのまま渡すと UPDATE 走査になり、ON DELETE CASCADE／SET NULL の子表の
+        // トリガが素通りする（fail-open）。成分ごとに別々に走査して拒否を合成する。
+        for event in [TriggerEvents::UPDATE, TriggerEvents::DELETE] {
+            if cascade_bits & event == 0 {
+                continue;
+            }
+            crate::trigger::plan::reject_referential_child_triggers_interruptible(
+                write_txn, tenant, table, event,
+            )
+            .map_err(&from_write)?;
+        }
     }
     Ok(())
 }
