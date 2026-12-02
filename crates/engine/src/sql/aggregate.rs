@@ -1,48 +1,35 @@
-//! 集計 SELECT（`GROUP BY` なし・単一行結果、TASK-166・SQL-13）の実行本体。
+//! 集計 SELECT（`GROUP BY` なし・単一行結果、SQL-13）の実行本体。
 //! `GROUP BY` ありの複数行実行は [`crate::sql::group_by::execute_grouped_aggregate`]
-//! （TASK-167・SQL-14）が担い、[`execute_aggregate_with_group_limits`] は
-//! `BoundAggregate::group_by` の有無で振り分けるだけの薄い分岐を持つ。
-//! [`execute_aggregate`] は engine クレート外向けの公開ラッパー（TASK-186・
-//! NOSQL-4・NOSQL-5）で `execute_aggregate_with_cache` へキャッシュ `None` で
-//! 委譲するのみ。
+//! （SQL-14）が担い、[`execute_aggregate_with_group_limits`] は `BoundAggregate::group_by`
+//! の有無で振り分けるだけの薄い分岐を持つ。[`execute_aggregate`] は engine クレート外向けの
+//! 公開ラッパーで、`execute_aggregate_with_cache` へキャッシュ `None` で委譲するのみ。
 //!
-//! 責務境界: [`crate::sql::parser::bind_aggregate`] が返す
-//! [`crate::sql::parser::BoundAggregate`] を受け取り、対象テーブルの行テーブル
-//! （`user_rows/{table}`）を**ストリーミングで**（可視行の embedding・metadata を
-//! 一度に確保せず、行ごとに判定・集約・破棄する O(1) メモリで）走査して単一行の
-//! [`crate::sql::exec::QueryResult`] を組み立てる。`core.rs::EngineCore::execute_sql_in_session`
-//! の `Statement::Aggregate` アームから呼ばれる（[`sql`](crate::sql) モジュール
-//! ドキュメント参照）。
+//! [`crate::sql::parser::bind_aggregate`] が返す [`crate::sql::parser::BoundAggregate`] を受け取り、
+//! 対象テーブルの行テーブル（`user_rows/{table}`）を**ストリーミングで**（行ごとに判定・集約・
+//! 破棄する O(1) メモリで）走査して単一行の [`crate::sql::exec::QueryResult`] を組み立てる。
+//! `core.rs::EngineCore::execute_sql_in_session` の `Statement::Aggregate` アームから呼ばれる。
 //!
-//! [`crate::arena::VectorArena`]（既存の検索 SELECT 実行経路）は使わない: アリーナは
-//! スキーマに `VECTOR` 列が必須（`validated_vector_dim_in_txn`）で、かつ可視行の
-//! embedding を全件バッファへ確保するため、`VECTOR` 列を持たないテーブルの集計や
-//! 大規模テーブルの `COUNT(*)` には過剰（メモリ）かつ非対応（対象ビヘイビア:
-//! SQL-13 は `VECTOR` 列なしテーブルでの集計を要求する）。
+//! [`crate::arena::VectorArena`] は使わない: アリーナはスキーマに `VECTOR` 列が必須
+//! （`validated_vector_dim_in_txn`）で可視行の embedding を全件バッファへ確保するため、
+//! `VECTOR` 列を持たないテーブルの集計（SQL-13 の要求）や大規模テーブルの `COUNT(*)` には
+//! 過剰かつ非対応である。
 //!
-//! RLS 適用順序は [`crate::arena`] モジュールの走査ループと同一の規約に揃える
-//! （`.claude/rules/security.md`「テナント境界（P0）」）: 行ヘッダから
-//! `tenant_id`・`visibility`・本体デコード再開オフセットを取り出し
-//! （[`crate::storage::decode_row_header`]）、[`crate::policy::PolicyContext::is_visible`]
-//! が `false` を返す行は embedding・metadata を一切デコードせずスキップする。
-//! 可視行はまず物理キー側 `tenant_id`（`key_tenant`）とヘッダ側 `tenant_id` の
-//! 整合検査（TABLE-12。従来 `storage::decode_row_for_key` が担っていた検査を
-//! 呼び出し元の明示比較へ移設。`storage::verify_row_key_tenant`）を`tier` に
-//! 関わらず必ず経てから、実際にクエリが参照するデータだけを段階的にデコードして
-//! SCALAR 段（`WHERE`）・集計へ進む（[`ReferencedColumns`]・[`DecodeTier`] 参照。
-//! Issue #350: embedding 非参照集計のデコードスキップと必要列限定デコード。
-//! `DecodeTier::Embedding` はヘッダのオフセットを引き継いで本体のみをデコードし
-//! （[`crate::storage::decode_row_body_into`]。スクラッチ再利用によりヘッダの
-//! 二重デコード・行ごとの `Vec<f32>` 新規確保を避ける。Issue #349・Issue #314
-//! の横展開）、`DecodeTier::Fast`・`DecodeTier::DimAndScalar` は
-//! `storage::decode_row_dim_and_metadata_borrowed`（ヒープ確保を伴わない構造検証・
-//! embedding 自体は `Vec<f32>` へ確保しない）を必ず通す（codex-review P1 指摘・
-//! PR #369: `DecodeTier::Fast` が構造検証を省略すると破損した可視行を集計結果へ
-//! 含めてしまう fail-open な契約変更になるため）。
-//! `COUNT` 等の集計値から他テナント行の存在・件数を推測できないという契約
-//! （RLS-7・RLS-8）は、この「不可視行は集約対象に一切現れない」という走査自体の
-//! 構造で担保し、デコード段階の縮小はこの構造に一切手を加えない（可視性判定・
-//! TABLE-12 の整合検査・metadata の構造検証は全 tier で常に行う）。
+//! RLS 適用順序は [`crate::arena`] の走査ループと同一の規約（`.claude/rules/security.md`
+//! 「テナント境界（P0）」）: 行ヘッダから `tenant_id`・`visibility`・本体デコード再開オフセットを
+//! 取り出し（[`crate::storage::decode_row_header`]）、[`crate::policy::PolicyContext::is_visible`]
+//! が `false` を返す行は embedding・metadata を一切デコードせずスキップする。可視行は物理キー側
+//! `tenant_id`（`key_tenant`）とヘッダ側 `tenant_id` の整合検査（TABLE-12。
+//! `storage::verify_row_key_tenant`）を `tier` に関わらず必ず経てから、クエリが参照する
+//! データだけを段階的にデコードして SCALAR 段（`WHERE`）・集計へ進む
+//! （[`ReferencedColumns`]・[`DecodeTier`] 参照）。`DecodeTier::Embedding` はヘッダのオフセットを
+//! 引き継いで本体のみをデコードし（[`crate::storage::decode_row_body_into`]。スクラッチ再利用で
+//! ヘッダの二重デコード・行ごとの `Vec<f32>` 新規確保を避ける）、`DecodeTier::Fast`・
+//! `DecodeTier::DimAndScalar` は `storage::decode_row_dim_and_metadata_borrowed`
+//! （ヒープ確保を伴わない構造検証。embedding 自体は `Vec<f32>` へ確保しない）を必ず通す
+//! （`Fast` が構造検証を省略すると破損した可視行を集計結果へ含める fail-open になるため）。
+//! `COUNT` 等の集計値から他テナント行の存在・件数を推測できないという契約（RLS-7・RLS-8）は
+//! 「不可視行は集約対象に一切現れない」という走査自体の構造で担保し、デコード段階の縮小は
+//! これに手を加えない（可視性判定・TABLE-12 の整合検査・metadata の構造検証は全 tier で常に行う）。
 
 use crate::catalog::{self, TableSchema};
 use crate::declarative_filter;
@@ -91,8 +78,8 @@ pub(crate) fn accumulator_bug(detail: &str) -> SqlSurfaceError {
     }
 }
 
-/// 単一行集計（`GROUP BY` なし）の既定の結果バイト予算（PR #1049 レビュー指摘
-/// P0 対応）。`crate::sql::scan::MAX_SCAN_RESULT_BYTES`・
+/// 単一行集計（`GROUP BY` なし）の既定の結果バイト予算。
+/// `crate::sql::scan::MAX_SCAN_RESULT_BYTES`・
 /// `crate::sql::cursor::MAX_CURSOR_BYTES_PER_SESSION` と同方針で、通常の
 /// （カーソル非経由の）集計呼び出しでは既存の実挙動を変えない十分大きな値を既定
 /// とし、[`crate::sql::cursor`] の `DECLARE` 経由の呼び出しだけがより小さい予算
@@ -106,7 +93,7 @@ const AGGREGATE_TEXT_BUDGET_EXCEEDED_DETAIL: &str = "aggregate result exceeds ca
 const AGGREGATE_TEXT_BUDGET_OVERFLOW_DETAIL: &str = "aggregate text budget accounting overflowed";
 
 /// `err` が [`accumulate_text_budget`] の予算超過（処理順序に依存しうる一時的な
-/// 超過）かを判定する（PR #1049 レビュー指摘 codex P1 対応）。
+/// 超過）かを判定する。
 ///
 /// `MIN`/`MAX(<TEXT 列>)` の保持文字列は後続行でより短い極値へ更新されると縮小する
 /// ため、途中の最大値は行の処理順序に依存する。索引経路の候補順と全走査の物理行順が
@@ -126,7 +113,7 @@ fn is_aggregate_text_budget_error(err: &SqlSurfaceError) -> bool {
 
 /// `MIN`/`MAX(<TEXT 列>)` 集計項目（[`Accumulator::TextMin`]/[`Accumulator::TextMax`]）
 /// がクエリ全体で保持する文字列の累計バイト数を、呼び出し元が指定する
-/// `max_result_bytes` 予算で頭打ちにする（PR #1049 レビュー指摘 P0 対応）。
+/// `max_result_bytes` 予算で頭打ちにする。
 /// `GROUP BY` なしの単一行集計は項目ごとに高々 1 本の `String` しか保持しないが
 /// （[`Accumulator::text_len`] ドキュメント参照）、最大
 /// [`crate::sql::allowlist::MAX_AGGREGATE_ITEMS`]（32）項目がそれぞれ独立した
@@ -381,8 +368,8 @@ pub(crate) fn item_filter_matches(
 /// 埋め分ける。`dim > 0` は「`VECTOR` 列が NULL でない」を表す（
 /// `storage::Row::embedding` が空 = 未設定という既存契約の dim 版）。ファストパス
 /// （[`DecodeTier::Fast`]）でも `dim` は `decode_row_dim_and_metadata_borrowed`
-/// による構造検証込みの実値を持つ（PR #369 codex-review P1 対応。破損行を fail-open
-/// で見逃さないための変更で、値自体はファストパス到達条件
+/// による構造検証込みの実値を持つ（破損行を fail-open
+/// で見逃さないため。値自体はファストパス到達条件
 /// （`VectorColumnPresence`/`ScalarExpr` 系項目を含まない）により集計結果へは
 /// 影響しない）。
 pub(crate) struct RowVector<'a> {
@@ -414,8 +401,7 @@ pub(crate) struct ReferencedColumns {
     /// スカラー列を参照する場合に `true`。`scalar_mask` への反映（`get_mut`）が
     /// 範囲外インデックスで黙って無視された場合でも、この値は参照の有無を
     /// 直接記録するため `any_scalar_column_referenced()`（`scalar_mask` 経由の
-    /// 間接判定）だけに依存せず `DecodeTier::Fast` の誤選択を防ぐ
-    /// （codex-review 指摘対応）。
+    /// 間接判定）だけに依存せず `DecodeTier::Fast` の誤選択を防ぐ。
     has_scalar_reference: bool,
 }
 
@@ -700,8 +686,8 @@ pub(crate) enum DecodeTier {
     /// `GROUP BY` なしの場合に限り選択する（受入条件 3。単一行集計
     /// 〔`execute_aggregate`〕専用で、`GROUP BY` はグループキー列を必ず読む必要が
     /// あるため到達しない）。dim・metadata の構造検証は `DimAndScalar` と同じ
-    /// `decode_row_dim_and_metadata_borrowed` を通す（PR #369 codex-review P1
-    /// 対応。破損した可視行を fail-open で集計へ含めない）。`DimAndScalar` との
+    /// `decode_row_dim_and_metadata_borrowed` を通す
+    /// （破損した可視行を fail-open で集計へ含めない）。`DimAndScalar` との
     /// 違いは metadata の `&str` 化・保持（`scan_scalar_columns_masked`）を
     /// 省略する点のみ。
     Fast,
@@ -713,12 +699,10 @@ pub(crate) enum DecodeTier {
     Embedding,
 }
 
-/// 単一行集計（`GROUP BY` なし）の [`DecodeTier`] 選択本体（Issue #894 で
-/// `execute_aggregate_with_cache` のインライン if 連鎖から抽出。判定式・分岐順序は
-/// 抽出前と完全に同一で挙動はビット同一のまま変わらない）。`ReferencedColumns` が
-/// 新スカラー型（INTEGER〜ENUM。TABLE-13・TASK-199）の列参照も `scalar_mask`／
-/// `has_scalar_reference` へ一律に反映するため、本関数は型ごとの分岐を持たず
-/// `DimAndScalar` に収まる（embedding をデコードしない）。
+/// 単一行集計（`GROUP BY` なし）の [`DecodeTier`] 選択本体。`ReferencedColumns` が
+/// スカラー型（INTEGER〜ENUM。TABLE-13）の列参照も `scalar_mask`／`has_scalar_reference`
+/// へ一律に反映するため、本関数は型ごとの分岐を持たず `DimAndScalar` に収まる
+/// （embedding をデコードしない）。
 pub(crate) fn select_decode_tier(
     referenced: &ReferencedColumns,
     has_expr_filters: bool,
@@ -739,27 +723,23 @@ pub(crate) fn select_decode_tier(
     }
 }
 
-/// `EXPLAIN`（Issue #922・SQL-27）の集計文向け `scalar_plan`／`access_path` を
-/// 決定する。executor（本ファイルの [`execute_aggregate_with_group_limits`]・
-/// [`crate::sql::group_by::execute_grouped_aggregate`]）の実行時ゲートと
-/// **同じ判定式**（[`select_decode_tier`]・
-/// [`crate::sql::scalar_plan::classify_scalar_plan`]・[`crate::sql::
-/// group_by::has_text_min_max_aggregate`]）から静的に導出する単一情報源
-/// （D5「矛盾出力の防止」。呼び出し元 `core.rs::EngineCore::
-/// run_relational_explain_aggregate` がこの分類だけを使い、行走査・キャッシュ
-/// 消費は一切行わない）。`arena_cache`／`scalar_cache`（キャッシュの構築可否・
-/// ヒット/ミスという実行時の縮退結果）はテナント存在情報に繋がるため入力に
-/// 含めない（`schema`・`bound` の構文的形状のみで決まる）。
+/// `EXPLAIN`（SQL-27）の集計文向け `scalar_plan`／`access_path` を決定する。
+/// executor（本ファイルの [`execute_aggregate_with_group_limits`]・
+/// [`crate::sql::group_by::execute_grouped_aggregate`]）の実行時ゲートと**同じ判定式**
+/// （[`select_decode_tier`]・[`crate::sql::scalar_plan::classify_scalar_plan`]・
+/// [`crate::sql::group_by::has_text_min_max_aggregate`]）から静的に導出する単一情報源
+/// （D5「矛盾出力の防止」）。呼び出し元 `core.rs::EngineCore::run_relational_explain_aggregate`
+/// はこの分類だけを使い、行走査・キャッシュ消費は行わない。`arena_cache`／`scalar_cache` の
+/// ヒット/ミスという実行時の縮退結果はテナント存在情報に繋がるため入力に含めない
+/// （`schema`・`bound` の構文的形状のみで決まる）。
 ///
-/// `target`（Issue #1153・TASK-206・INDEX-7）: 索引宣言の構築対象選択
-/// （[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）の
-/// 結果。呼び出し元がクエリと同一の `read_txn` から解決して渡す。宣言で
-/// 対象外にした列への述語・カタログ読み取り失敗は
-/// [`crate::sql::scalar_index::scalar_plan_under_target`] で `PlainScan` へ
-/// 補正し、`ensure_scalar_index_snapshot` が実際に構築する索引（宣言列だけ）と
-/// 表示を一致させる。
+/// `target`（INDEX-7）: 索引宣言の構築対象選択
+/// （[`crate::sql::scalar_index::resolve_scalar_index_target_in_txn`]）の結果で、呼び出し元が
+/// クエリと同一の `read_txn` から解決して渡す。宣言で対象外にした列への述語・カタログ読み取り
+/// 失敗は [`crate::sql::scalar_index::scalar_plan_under_target`] で `PlainScan` へ補正し、
+/// `ensure_scalar_index_snapshot` が実際に構築する索引（宣言列だけ）と表示を一致させる。
 ///
-/// `expr_finder`（INDEX-10、Issue #1650）: 実行時（[`execute_aggregate_with_group_limits`]）と同じ
+/// `expr_finder`（INDEX-10）: 実行時（[`execute_aggregate_with_group_limits`]）と同じ
 /// 式索引の一致判定。呼び出し元が同一の `read_txn` から解決したマッチャを渡す。
 pub(crate) fn classify_aggregate_access(
     schema: &TableSchema,
@@ -861,15 +841,13 @@ pub(crate) fn classify_aggregate_access(
         } else {
             AccessPath::FullScan
         };
-        // codex-review P1（PR #1102）: `execute_grouped_aggregate` は複数列
-        // `GROUP BY` を常に全走査へ倒す（`ScalarIndex::column_groups` が単一
-        // キー専用のため、上の `single_key_group_by` ゲートで `access_path` は
-        // 既に `FullScan` に一本化されている）。`scalar_plan` はこのゲートより
-        // 前に `has_vector` のみで計算されるため、複数列 `GROUP BY` かつ
-        // 索引対応述語（`WHERE`）を伴う場合に `scalar_plan: index_equality`
-        // 等と `access_path: full_scan` が同時に出て D5「矛盾出力の防止」に
-        // 反していた。実行経路（全走査で述語索引を一切使わない）に合わせ、
-        // 複数列 `GROUP BY` では `scalar_plan` も `PlainScan` へ揃える。
+        // `execute_grouped_aggregate` は複数列 `GROUP BY` を常に全走査へ倒す
+        // （`ScalarIndex::column_groups` が単一キー専用のため、上の
+        // `single_key_group_by` ゲートで `access_path` は `FullScan` に一本化済み）。
+        // `scalar_plan` はこのゲートより前に `has_vector` のみで計算されるため、
+        // 揃えないと `scalar_plan: index_equality` 等と `access_path: full_scan` が
+        // 同時に出て D5「矛盾出力の防止」に反する。実行経路（述語索引を使わない）に
+        // 合わせ、複数列 `GROUP BY` では `scalar_plan` も `PlainScan` へ揃える。
         let (scalar_plan, scalar_fallback) = if single_key_group_by {
             (scalar_plan, scalar_fallback)
         } else {
@@ -1352,9 +1330,8 @@ impl Accumulator {
     /// `ReferencedColumns` の導出漏れという実装バグの検出用であり、黙って空
     /// embedding として評価しない）。
     /// `scratch` は [`crate::sql::expr_program::ExprProgram::eval`] が使う
-    /// スクラッチスタック（呼び出し元の行ループの外で確保し使い回す。Issue #353
-    /// で行ごとの再帰評価をなくすために導入）。[`StackValue`] は行 `embedding` へ
-    /// の借用を保持しないため（PR #373 codex-review 指摘対応）、`embedding` が
+    /// スクラッチスタック（呼び出し元の行ループの外で確保し使い回す）。
+    /// [`StackValue`] は行 `embedding` への借用を保持しないため、`embedding` が
     /// 行ごとに異なるライフタイムを持つ呼び出し元（`embedding_scratch` を毎行
     /// `&mut` 上書きデコードする `execute_aggregate`）でも `scratch` を行ループの
     /// 外から使い回せる。`ScalarExpr` 以外の入力では参照されない。
@@ -2284,10 +2261,9 @@ impl Accumulator {
     /// `TextMin`/`TextMax` が現在保持している文字列のバイト数（未保持なら 0、
     /// それ以外の集計種別は常に 0）。呼び出し元（`sql::group_by`）が `observe`
     /// 前後でこの値を比較し、`GROUP BY` 全体での TEXT アキュムレータ累計バイト数を
-    /// 予算管理するために公開する（PR #230 codex-review 指摘対応: `GROUP BY` は
-    /// グループ数に比例して `TextMin`/`TextMax` インスタンスが増えるため、
-    /// 単一行集計〔TASK-166・SQL-13〕の「項目ごとに高々 1 本」という有界性だけでは
-    /// 不十分）。
+    /// 予算管理するために公開する（`GROUP BY` はグループ数に比例して
+    /// `TextMin`/`TextMax` インスタンスが増えるため、単一行集計の「項目ごとに高々 1 本」
+    /// という有界性だけでは不十分）。
     pub(crate) fn text_len(&self) -> usize {
         match self {
             Accumulator::TextMin(m, _) | Accumulator::TextMax(m, _) => {
@@ -2634,9 +2610,8 @@ pub(crate) fn storage_internal(e: impl Into<StorageError>) -> SqlSurfaceError {
     }
 }
 
-/// [`BoundAggregate`] を実行する（TASK-186・NOSQL-4・NOSQL-5 の公開 API）。従来の
-/// 5 引数シグネチャ（`execute_aggregate_with_cache`）を維持する薄いラッパー
-/// （Issue #357・#363 レビュー指摘対応を踏襲した [`crate::sql::exec::execute_statement`]
+/// [`BoundAggregate`] を実行する（NOSQL-4・NOSQL-5 の公開 API）。5 引数シグネチャ
+/// （`execute_aggregate_with_cache`）の薄いラッパー（[`crate::sql::exec::execute_statement`]
 /// と同じ設計判断: `visible_cache`・`arena_cache`・`scalar_cache` の各型が属する
 /// `sql::visible_cache`／`sql::arena_cache`／`sql::scalar_index` モジュールが
 /// いずれも `pub(crate)` のため crate 外から構築不能で、本関数はすべてに `None`
@@ -2691,22 +2666,21 @@ pub(crate) fn execute_aggregate_with_cache(
 }
 
 /// [`crate::sql::parser::BoundAggregate`] を実行し、単一行の [`QueryResult`] を返す
-/// （TASK-166・SQL-13）。`read_txn` は呼び出し元（`core.rs::EngineCore::execute_sql_in_session`）
-/// が `schema` 取得と同一のトランザクションから渡す（既存の検索 SELECT 実行経路
-/// `sql::exec::execute_statement` と同じ「単一スナップショット」契約。Issue #56
-/// レビュー指摘対応の踏襲）。
+/// （SQL-13）。`read_txn` は呼び出し元（`core.rs::EngineCore::execute_sql_in_session`）
+/// が `schema` 取得と同一のトランザクションから渡す（検索 SELECT 実行経路
+/// `sql::exec::execute_statement` と同じ「単一スナップショット」契約）。
 /// `Statement::Aggregate` の唯一の生産用エントリポイント（`core.rs`）は本関数を
 /// 直接使う（キャッシュを渡さない場合は `None`）。engine クレート外からは
 /// [`execute_aggregate`]（本モジュールの公開ラッパー）を使う。
-/// Issue #478: `GROUP BY` なし・`WHERE` なしの
+/// `GROUP BY` なし・`WHERE` なしの
 /// `DecodeTier::Fast`（`COUNT(*)`・`COUNT(id)`・`SUM`/`AVG`/`MIN`/`MAX(id)`）に
 /// 限り、`visible_cache`（`crate::sql::visible_cache::VisibleBitmapCache`）が
 /// 同一テーブル世代でヒットすれば `user_rows/{table}` を一切開かずに
 /// `visible_ids` を反復して集計する（A1〜A5 全段の省略。`core.rs::EngineCore`
 /// の `Statement::Aggregate` アームから渡される）。ミス時は従来どおり全行走査
 /// するが、その走査に相乗りしてスナップショットを構築し `insert` する
-/// （`DecodeTier::Fast` は PR #369 の契約によりこの走査で dim・metadata の構造
-/// 検証を毎行実施済みのため、構築コストは実質ゼロ）。`GROUP BY`（`sql::group_by`
+/// （`DecodeTier::Fast` はこの走査で dim・metadata の構造検証を毎行実施済みのため、
+/// 構築コストは実質ゼロ）。`GROUP BY`（`sql::group_by`
 /// への分岐）・`DimAndScalar`/`Embedding` tier はこのキャッシュの対象外
 /// （詳細・スコープ判断は `docs/design/visible-bitmap-cache.md` 参照）。
 #[allow(clippy::too_many_arguments)]
@@ -2715,7 +2689,7 @@ pub(crate) fn execute_aggregate_with_group_limits(
     ctx: &PolicyContext,
     schema: &TableSchema,
     bound: &BoundAggregate,
-    // PR #1049 レビュー指摘 P0 対応: 集計結果（`MIN`/`MAX(<TEXT 列>)` の累計
+    // 集計結果（`MIN`/`MAX(<TEXT 列>)` の累計
     // バイト数。`GROUP BY` ありは `sql::group_by::execute_grouped_aggregate` の
     // グループキー・TEXT 集計状態の累計）が、完成した [`QueryResult`] を
     // 呼び出し元へ返す前ではなく生成中に頭打ちになるようにする上限。通常の
@@ -3005,15 +2979,12 @@ pub(crate) fn execute_aggregate_with_group_limits(
     // 使い回せる（`arena.rs::build_filtered_with_rows_and_limits_in_txn` と同じ方針）。
     let mut embedding_scratch: Vec<f32> = Vec::new();
 
-    // Issue #353・PR #373 codex-review 指摘対応: `ExprProgram::eval` の明示
-    // スタック。[`StackValue`] は行 `embedding` への借用を保持しないため、
-    // `embedding_scratch` を毎行 `&mut` で上書きデコードするこのループの外でも
-    // 1 回だけ確保し使い回せる（以前は `Vec<ExprValue<'a>>` を直接積んでおり、
-    // 借用ライフタイムが行ごとに変わることと両立しないため行ごとに新規確保して
-    // いた）。
+    // `ExprProgram::eval` の明示スタック。[`StackValue`] は行 `embedding` への借用を
+    // 保持しないため、`embedding_scratch` を毎行 `&mut` で上書きデコードするこの
+    // ループの外でも 1 回だけ確保し使い回せる。
     let mut expr_scratch: Vec<StackValue> = Vec::new();
 
-    // PR #1049 レビュー指摘 P0 対応: `MIN`/`MAX(<TEXT 列>)` の累計バイト数予算
+    // `MIN`/`MAX(<TEXT 列>)` の累計バイト数予算
     // （[`accumulate_text_budget`] ドキュメント参照）。
     let mut total_text_accumulator_bytes: usize = 0;
 
@@ -3042,9 +3013,8 @@ pub(crate) fn execute_aggregate_with_group_limits(
             // RLS 段（無条件・デコード前）: `arena.rs` の走査ループと同一の順序
             // （ヘッダのみ読み `predicate` 相当を通過しない行は embedding・
             // metadata を一切デコードしない）。不可視行の破損状態が対象テナントの
-            // クエリ可用性へ干渉しない設計を踏襲する（codex P0 対応・Issue #137、
-            // security.md P0「テナント境界」）。`offset` は本体デコードの再開位置
-            // （[`storage::decode_row_body_into`] へそのまま渡す。Issue #349:
+            // クエリ可用性へ干渉しない設計を踏襲する（security.md P0「テナント境界」）。
+            // `offset` は本体デコードの再開位置（[`storage::decode_row_body_into`] へそのまま渡す。Issue #349:
             // ここで一度ヘッダを読んだ後に本体デコード関数の内部でヘッダを
             // もう一度読む二重デコードを、`DecodeTier::Embedding` 到達時は
             // 避ける）。
@@ -3056,9 +3026,8 @@ pub(crate) fn execute_aggregate_with_group_limits(
 
             // 可視行・常に: 複合キー側の `key_tenant` とヘッダ側 `tenant_id` の
             // 不一致（内部バグ・raw redb 書き込みによる異常）を fail-closed に
-            // 拒否する（対象ビヘイビア: TABLE-12。codex P0 指摘対応・PR #229の
-            // 踏襲）。以降の embedding・metadata デコードは `tier`（Issue #350）に
-            // 応じて必要な範囲のみ行う。
+            // 拒否する（対象ビヘイビア: TABLE-12）。以降の embedding・metadata デコードは
+            // `tier`（Issue #350）に応じて必要な範囲のみ行う。
             storage::verify_row_key_tenant(key_tenant, tenant_id).map_err(storage_internal)?;
 
             // Issue #478: 可視行・TABLE-12 検査済みの `id` をキャッシュ構築用に
@@ -3078,10 +3047,9 @@ pub(crate) fn execute_aggregate_with_group_limits(
             // `DecodeTier::Fast` も `DecodeTier::DimAndScalar` と同じ
             // `decode_row_dim_and_metadata_borrowed`（ヒープ確保を伴わない構造検証
             // のみ・embedding は境界検証のみで `Vec<f32>` へ確保しない）を必ず通す
-            // （codex-review P1 指摘・PR #369: `DecodeTier::Fast` が embedding/
-            // metadata セクションの切断・長さ不整合・次元不一致を検査せず破損した
-            // 可視行を集計結果へ含めてしまう fail-open な契約変更になっていたため。
-            // `Fast` が省略するのは metadata の `&str` 化・保持
+            // （`Fast` が構造検証を省略すると、embedding/metadata セクションの切断・
+            // 長さ不整合・次元不一致を持つ破損した可視行を集計結果へ含める fail-open に
+            // なるため。`Fast` が省略するのは metadata の `&str` 化・保持
             // （`scan_scalar_columns_masked`。呼び出し側で
             // `any_scalar_column_referenced()` が偽の場合は既に省略済み）と
             // embedding の `f32` 変換・確保（`decode_row_embedding_and_metadata_into`）
@@ -3102,8 +3070,7 @@ pub(crate) fn execute_aggregate_with_group_limits(
             // `storage::Row` の既存契約に従い、次元検証は値が実際に存在する行に
             // だけ行う。空を無条件に次元不一致として拒否すると、`COUNT(*)` 等
             // `VECTOR` 値を参照しない集計まで nullable 列の NULL 行で `XX000`
-            // 失敗する（PR #229 codex-review 指摘対応）。`DecodeTier::Fast` も
-            // dim を実際に読むため（PR #369 codex-review P1 対応）この検証を
+            // 失敗する。`DecodeTier::Fast` も dim を実際に読むためこの検証を
             // 同じく経る。
             if let Some(expected) = expected_dim {
                 if dim != 0 && dim != expected {
@@ -3117,17 +3084,14 @@ pub(crate) fn execute_aggregate_with_group_limits(
             // マスク外の列は presence・長さ・バッファ境界・UTF-8 妥当性の構造検証
             // だけを行い `&str` 化・保持を省略する。`referenced.scalar_mask()` が
             // 全列 `false`（どの列も参照しない。`COUNT(*)`・`SUM(id)` 等）でも
-            // 構造検証自体は省略しない（codex-review P1 指摘・PR #369: 検証を丸ごと
-            // 省略すると metadata の presence・列長・UTF-8・余剰バイトの構造検証が
-            // 全く行われず、破損した可視行を検出できないまま集計が成功してしまう
-            // fail-open な契約変更になるため）。
+            // 構造検証自体は省略しない（丸ごと省略すると metadata の presence・列長・UTF-8・
+            // 余剰バイトの構造検証が行われず、破損した可視行を検出できないまま集計が
+            // 成功する fail-open になるため）。
             //
             // `DecodeTier::Fast` は `docs/design/aggregate-decode-skip.md` の tier
             // 契約どおり [`row_codec::validate_scalar_columns`]（検証専用・`Vec`
-            // 確保なし）を使う（codex-review P1 指摘・PR #369: 全 tier で
-            // `scan_scalar_columns_masked` を呼び毎行 `Vec<Option<&str>>` を確保
-            // していたのは、`Fast` がこの確保自体を省略するという tier 契約に反する
-            // 実装バグだった）。`Fast` 到達時は `scalar_mask` が全列 `false` かつ
+            // 確保なし）を使う（`Fast` は毎行の `Vec<Option<&str>>` 確保自体を省略する
+            // tier 契約）。`Fast` 到達時は `scalar_mask` が全列 `false` かつ
             // `metadata_filters`・`expr_filters` が空（tier 決定条件）であるため、
             // 空スライスで安全に代用できる（`matches_all` は無条件で真、
             // `Accumulator::observe` の `TextColumn` はこの tier では出現しない）。
@@ -3693,36 +3657,27 @@ fn is_pure_count_star(
         })
 }
 
-/// Issue #475: `GROUP BY` なし・索引対応述語のみの `WHERE` を持つ集計を、
-/// Issue #660 系（索引経路の残存コスト削減）: 集計項目がすべて `COUNT(*)`
-/// （[`AggregateInput::AllVisible`]）だけで構成されるかを判定する。
+/// 集計項目がすべて `COUNT(*)`（[`AggregateInput::AllVisible`]）だけで構成されるかを判定する。
 ///
-/// 真のとき、集計結果は「対象行の**件数**」だけで確定し、行の内容
-/// （スカラー列値・embedding・`id`）を一切参照しない。このため
-/// `sql::scalar_index::ScalarIndex` が返す候補スロット列・値グループが
-/// 「対象行の正確な集合」であると静的に保証できる場合に限り、行ごとの
-/// デコード・述語再適用（`observe_candidate_slots`／
-/// `sql::group_by::observe_group_slots`）をまるごと省いて
+/// 真のとき、集計結果は「対象行の**件数**」だけで確定し、行の内容を一切参照しない。
+/// このため `sql::scalar_index::ScalarIndex` が返す候補スロット列・値グループが「対象行の
+/// 正確な集合」だと静的に保証できる場合に限り、行ごとのデコード・述語再適用
+/// （`observe_candidate_slots`／`sql::group_by::observe_group_slots`）を省いて
 /// [`Accumulator::observe_present_n`] で件数のみを加算できる。
 ///
-/// **信頼してよい範囲（維持すべき不変条件）**: 索引由来の集合をそのまま
-/// 件数として使えるのは次をすべて満たす場合のみで、1 つでも崩れたら従来の
-/// 候補再適用・全走査経路へ落とす（索引は「絞る」ことしかできないという
-/// Issue #474 の多層防御は、この 3 条件下でのみ「索引で完全被覆された
-/// 述語に限って信頼する」形へ緩和する）:
+/// **信頼してよい範囲（維持すべき不変条件）**: 索引由来の集合を件数として使えるのは次を
+/// すべて満たす場合のみで、1 つでも崩れたら候補再適用・全走査経路へ落とす
+/// （索引は「絞る」ことしかできないという多層防御を、この 3 条件下でのみ緩和する）:
 ///
 /// 1. 本関数が `true`（`COUNT(*)` のみ。`COUNT(<列>)` の NULL 意味論は対象外）。
-/// 2. `WHERE` が索引で完全被覆されている——`sql::scalar_plan::
-///    classify_scalar_plan` が `PlainScan` 以外を返し、かつ
-///    `ScalarIndex::resolve_candidates` が `Use` を返した場合。
-///    `classify_scalar_plan` は索引非対応の残余述語が 1 つでもあれば
-///    `PlainScan` を返す契約（`sql::scalar_plan` モジュールドキュメント）
-///    のため、`PlainScan` 以外＝残余述語なしが静的に保証される。
-///    `GROUP BY` 列挙形では `WHERE` そのものが空であることが前提。
+/// 2. `WHERE` が索引で完全被覆されている——`sql::scalar_plan::classify_scalar_plan` が
+///    `PlainScan` 以外を返し（索引非対応の残余述語が 1 つでもあれば `PlainScan`）、かつ
+///    `ScalarIndex::resolve_candidates` が `Use` を返した場合。`GROUP BY` 列挙形では
+///    `WHERE` そのものが空であることが前提。
 /// 3. 索引↔スナップショット同一性ガード（行数・構築世代の一致。
-///    `ensure_scalar_index_snapshot`／`sql::exec` の SELECT 経路と同じ検査）を
-///    通過している——索引の母集合が当該 `(table, ctx)` の可視集合そのもの
-///    であることの担保。世代不一致時はこの経路へ入らない。
+///    `ensure_scalar_index_snapshot`／`sql::exec` の SELECT 経路と同じ検査）を通過している
+///    ——索引の母集合が当該 `(table, ctx)` の可視集合そのものであることの担保。
+///    世代不一致時はこの経路へ入らない。
 pub(crate) fn count_star_only(items: &[crate::sql::parser::BoundAggregateItem]) -> bool {
     !items.is_empty()
         && items.iter().all(|item| {
@@ -3760,19 +3715,15 @@ fn try_scalar_index_aggregate(
     expected_dim: u32,
     arena_access: &crate::sql::arena_cache::ArenaCacheAccess<'_>,
     scalar_access: &crate::sql::scalar_index::ScalarCacheAccess<'_>,
-    // PR #1049 レビュー指摘 P0 対応: [`observe_candidate_slots`] へそのまま渡す
+    // [`observe_candidate_slots`] へそのまま渡す
     // 結果バイト予算（[`execute_aggregate_with_group_limits`] ドキュメント参照）。
     max_result_bytes: usize,
     // 分類（呼び出し元の `classify_scalar_plan_with`）と同じ式索引の一致判定
     // （INDEX-10、Issue #1650）。候補収集が分類と異なる述語集合を見ないための共有。
     expr_finder: crate::sql::scalar_plan::ExprFinder<'_>,
 ) -> Result<Option<QueryResult>, SqlSurfaceError> {
-    // Cursor Bugbot Medium 指摘（PR #603）: キャッシュ照会・再利用ロジックを
-    // [`ensure_scalar_index_snapshot`] へ一本化した（`sql::group_by` の
-    // 候補走査形と同じヘルパを共有する）。以前はここで同種のロジックを独自に
-    // 複製しており、arena ヒット・スカラー索引ミス時に温かいスナップショットを
-    // 使わず `capture_scalar_index_snapshot` で `user_rows` を再走査していた
-    // （同関数のドキュメント「Cursor Bugbot Medium 指摘」節参照）。
+    // キャッシュ照会・再利用ロジックは [`ensure_scalar_index_snapshot`] に一本化している
+    // （`sql::group_by` の候補走査形と同じヘルパを共有する）。
     let (snapshot, index) = match ensure_scalar_index_snapshot(
         read_txn,
         ctx,
@@ -3838,7 +3789,7 @@ fn try_scalar_index_aggregate(
             max_result_bytes,
         ) {
             Ok(bytes) => text_state_bytes = bytes,
-            // PR #1049 レビュー指摘 codex P1 対応: 候補順に依存しうる一時的な
+            // 候補順に依存しうる一時的な
             // `TEXT` 予算超過は、索引経路の途中結果（`accumulators`）を破棄して
             // 全走査へ退避する（[`is_aggregate_text_budget_error`] 参照）。全走査
             // でも超過するなら、そこで同じ `54000` が返る。
@@ -3859,36 +3810,26 @@ fn try_scalar_index_aggregate(
     )?))
 }
 
-/// Issue #475: `WHERE` なし・索引対応述語のみの `WHERE` を持つ `GROUP BY` の
+/// `WHERE` なし・索引対応述語のみの `WHERE` を持つ `GROUP BY` の
 /// 候補走査形が使う、`ScalarIndex` 由来のスナップショット・索引を用意する
 /// （キャッシュヒットならそのまま、ミスなら [`capture_scalar_index_snapshot`]
 /// で構築して両キャッシュへ登録する）。`aggregate.rs`（`GROUP BY` なし。
 /// [`try_scalar_index_aggregate`] から）と `sql::group_by`（`GROUP BY` あり）が
 /// 共有する（crate 内公開）。
 ///
-/// Cursor Bugbot Medium 指摘（PR #603）: `SqlArenaCache` はヒットしたが
-/// `ScalarIndexCache` はミスした場合（または索引↔スナップショット同一性
-/// ガード不一致）、以前はここで `capture_scalar_index_snapshot` により
-/// `user_rows` を無条件に再走査していた。ヒット済みの温かい `SqlArenaSnapshot`
-/// が既にあるにもかかわらず全量デコードを繰り返すうえ、再走査が失敗すると
-/// （`mark_capture_unbuildable` により）同一世代の以降の呼び出しまで索引経路
-/// 自体が丸ごと使えなくなっていた。`sql::exec::execute_statement_with_cache`
-/// の SELECT 経路〔Issue #473〕が既に行っている方式と同じく、arena ヒット時は
-/// ヒット済みスナップショットから [`crate::sql::scalar_index::ScalarIndex::build`]
-/// のみを実行する。両キャッシュがともにミスした場合のみ、従来どおり
-/// [`capture_scalar_index_snapshot`] による全行再走査（`is_capture_known_
-/// unbuildable` ゲート・`mark_capture_unbuildable` 記録を含む）へフォールバック
-/// する。
+/// `SqlArenaCache` がヒットし `ScalarIndexCache` がミス（または索引↔スナップショット
+/// 同一性ガード不一致）の場合は、`user_rows` を再走査せず、ヒット済みスナップショットから
+/// [`crate::sql::scalar_index::ScalarIndex::build`] のみを実行する（`sql::exec::
+/// execute_statement_with_cache` の SELECT 経路と同じ方式。再走査の失敗が
+/// `mark_capture_unbuildable` により同一世代の索引経路全体を封じるのを避ける）。
+/// 両キャッシュがともにミスした場合のみ [`capture_scalar_index_snapshot`] による全行再走査
+/// （`is_capture_known_unbuildable` ゲート・`mark_capture_unbuildable` 記録を含む）へ
+/// フォールバックする。
 ///
-/// codex-review P2 指摘（Issue #1065・PR #1124）: 索引宣言（`resolve_scalar_
-/// index_target_in_txn`）の解決は `declared_index_targets_in_txn`
-/// （`IndexCatalogGateCache` を持たず、宣言数に比例するカタログ全件デコード
-/// を伴う）を呼ぶ。以前はこれをキャッシュ照会より先に行っていたため、
-/// 両キャッシュがともにヒットする通常の集計クエリでも毎回このデコードが
-/// 発生していた。`sql::exec::execute_statement_with_cache`（SELECT 経路）と
-/// 同じ方針に揃え、キャッシュヒット確認（下記の同一性ガード込み早期
-/// return）を先に行い、実際に構築（arena ヒット＋スカラーミスの部分構築、
-/// または両ミスの全走査採取）が必要になった場合にのみ宣言を解決する。
+/// 索引宣言（`resolve_scalar_index_target_in_txn`）の解決は `declared_index_targets_in_txn`
+/// （宣言数に比例するカタログ全件デコードを伴う）を呼ぶため、キャッシュヒット確認
+/// （同一性ガード込みの早期 return）を先に行い、実際に構築が必要になった場合にのみ
+/// 宣言を解決する。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_scalar_index_snapshot(
     read_txn: &redb::ReadTransaction,
@@ -3944,11 +3885,11 @@ pub(crate) fn ensure_scalar_index_snapshot(
     };
 
     if let Some(snapshot) = arena_hit {
-        // Bugbot Medium 指摘: arena はヒット・スカラー索引はミス（または
+        // arena はヒット・スカラー索引はミス（または
         // 同一性ガード不一致）。`user_rows` を再走査せず、ヒット済み
         // スナップショットから索引だけを構築する。
         //
-        // codex-review P2 指摘（PR #603）: この構築が容量超過等で失敗した
+        // この構築が容量超過等で失敗した
         // 場合、[`crate::sql::scalar_index::ScalarIndexCache::mark_build_
         // unbuildable`] で記録しないと、`SqlArenaCache` がヒットし続ける限り
         // 同一世代の集計・`GROUP BY` クエリのたびにこの（確定的に失敗する）
@@ -4036,7 +3977,7 @@ pub(crate) fn observe_candidate_slots(
     bound: &BoundAggregate,
     referenced: &ReferencedColumns,
     accumulators: &mut [Accumulator],
-    // PR #1049 レビュー指摘 P0 対応: `MIN`/`MAX(<TEXT 列>)` の累計バイト数予算
+    // `MIN`/`MAX(<TEXT 列>)` の累計バイト数予算
     // （[`accumulate_text_budget`] ドキュメント参照）。索引経由の候補走査は
     // 通常の全走査ループ（本モジュール下部）と別の実行経路のため、同じ予算
     // 検査を独立して適用する。
@@ -4255,7 +4196,7 @@ fn capture_scalar_index_snapshot(
             continue;
         }
         capture.push(id, tenant_id, visibility, &embedding_scratch, metadata, 0);
-        // Issue #475 codex-review P2 対応: `capture` が容量超過（`MAX_ARENA_
+        // `capture` が容量超過（`MAX_ARENA_
         // TOTAL_BYTES` 等）で `failed` へ遷移すると、以降の `push` は no-op に
         // 縮退し `finish` は確定で `None` を返す。それにもかかわらずこの
         // ループを最後まで回すと、残り行すべてについて意味のない
@@ -4373,8 +4314,7 @@ mod tests {
     /// （低レベル API）で直接行を書き込む。TABLE-5 が想定する「既存行が対象列を
     /// 未設定のまま持つ」状態（`row.embedding` が空）を、現行の公開 INSERT 経路
     /// （`tenant::insert_row` 系。`TableSchema::validate_embedding_dim` を介し常に
-    /// 次元一致を要求する）を経由せず直接再現するための検証専用ヘルパ（PR #229
-    /// codex-review 指摘対応）。
+    /// 次元一致を要求する）を経由せず直接再現するための検証専用ヘルパ。
     fn write_row_direct(
         storage: &Storage,
         table_name: &str,
@@ -4789,7 +4729,7 @@ mod tests {
         assert_eq!(format!("{budget:?}"), format!("{expected:?}"));
     }
 
-    /// PR #1049 レビュー指摘 P0 対応の回帰テスト用: 同一 `(func, input)` の組を
+    /// 回帰テスト用: 同一 `(func, input)` の組を
     /// `count` 個並べた `BoundAggregate`（`GROUP BY` なし）を組み立てる。
     /// `MIN`/`MAX(<TEXT 列>)` を複数項目束ねることで、単一行集計が
     /// [`Accumulator::text_len`] の累計をどれだけ保持しうるかを検証する。
@@ -4944,7 +4884,7 @@ mod tests {
         assert_eq!(err.wire_code(), "XX000");
     }
 
-    // --- DecodeTier::Fast の破損検知（Issue #350・PR #369 codex-review P1 対応） ---
+    // --- DecodeTier::Fast の破損検知（Issue #350） ---
 
     #[test]
     fn count_star_fastpath_still_fails_closed_on_corrupted_embedding_section() {
@@ -4952,9 +4892,8 @@ mod tests {
         // `DecodeTier::Fast` に到達するが、`decode_row_dim_and_metadata_borrowed`
         // による構造検証（ヒープ確保は伴わない）を `DecodeTier::DimAndScalar` と
         // 共有するため、embedding セクションの `dim` フィールドを構造的に
-        // 破綻させた行は fail-closed（`XX000`）で拒否される（PR #369
-        // codex-review P1 指摘対応: 従来案のように破損可視行を集計結果へ
-        // 黙って含めない）。
+        // 破綻させた行は fail-closed（`XX000`）で拒否される
+        // （破損可視行を集計結果へ黙って含めない）。
         let path = unique_db_path("agg-fastpath-corrupt");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -5035,10 +4974,9 @@ mod tests {
     fn count_star_still_fails_closed_on_corrupted_metadata_with_no_scalar_reference() {
         // `COUNT(*)`（`VECTOR`/スカラー列いずれも非参照）で `referenced.scalar_mask()`
         // が全 `false` になっても、`scan_scalar_columns_masked` の呼び出し自体は
-        // 省略しない（codex-review P1 指摘・PR #369: 呼び出しごと省略すると
-        // metadata の presence・列長・UTF-8・余剰バイトの構造検証が全く行われず、
-        // 破損した可視行（不正 UTF-8 を含む `Text` 列）が集計結果へ黙って含まれて
-        // しまう fail-open な契約変更になっていたための回帰テスト）。
+        // 省略しない（省略すると metadata の presence・列長・UTF-8・余剰バイトの
+        // 構造検証が行われず、破損した可視行（不正 UTF-8 を含む `Text` 列）が集計結果へ
+        // 黙って含まれる fail-open になるための回帰テスト）。
         let path = unique_db_path("agg-metadata-corrupt-no-scalar-ref");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -5406,7 +5344,7 @@ mod tests {
         assert_eq!(min.finish().unwrap(), Cell::Null);
     }
 
-    /// PR #1049 レビュー指摘 P0 対応の回帰テスト: `GROUP BY` なしの単一行集計が
+    /// 回帰テスト: `GROUP BY` なしの単一行集計が
     /// `MIN`/`MAX(<TEXT 列>)` を複数項目束ねた場合、[`accumulate_text_budget`]
     /// が呼び出し元の指定するバイト予算（`sql::cursor::
     /// MAX_CURSOR_BYTES_PER_SESSION` 相当の小さい値を模した `1`）で行生成中に
@@ -5472,7 +5410,7 @@ mod tests {
         assert_eq!(err.wire_code(), "54000");
     }
 
-    /// PR #1049 レビュー指摘 codex P1 の回帰テスト: 単一行集計の索引経路
+    /// 回帰テスト: 単一行集計の索引経路
     /// （候補走査）で、候補順に依存する一時的な `MIN(<TEXT 列>)` 予算超過が
     /// 起きても `54000` で失敗させず、全走査（物理行順）へ退避して全走査と同じ
     /// 結果を返す。
@@ -5861,7 +5799,7 @@ mod tests {
         assert_eq!(index.row_count(), 2);
     }
 
-    /// Cursor Bugbot Medium 指摘（PR #603）の回帰: `SqlArenaCache` はヒット
+    /// 回帰: `SqlArenaCache` はヒット
     /// （温かい `SqlArenaSnapshot` が既にある）だが `ScalarIndexCache` はミスの
     /// 場合、[`ensure_scalar_index_snapshot`] が `user_rows/{table}` の再走査
     /// （[`capture_scalar_index_snapshot`]）に頼らず、温かいスナップショットから
@@ -5951,7 +5889,7 @@ mod tests {
         assert_eq!(index.row_count(), 2);
     }
 
-    /// codex-review P2 指摘（PR #603）の回帰: `SqlArenaCache` ヒット・
+    /// 回帰: `SqlArenaCache` ヒット・
     /// `ScalarIndexCache` ミスの経路で温かいスナップショットから
     /// `ScalarIndex::build` を実行した結果が失敗した場合、
     /// `mark_build_unbuildable` により同一世代の以降の呼び出しは
