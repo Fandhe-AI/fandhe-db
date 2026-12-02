@@ -897,7 +897,7 @@ fn classification_is_linear_for_many_references() {
     assert!(start.elapsed().as_secs() < 5);
 }
 
-// ---- PR #2779 レビュー指摘の回帰（曖昧な名前の宣言拒否・RETURN QUERY・ラベル解決・CTE 分類） ----
+// ---- 回帰（曖昧な名前の宣言拒否・RETURN QUERY・ラベル解決・CTE 分類） ----
 
 fn first_sql_refs(b: &Body) -> usize {
     match b.block.stmts.first() {
