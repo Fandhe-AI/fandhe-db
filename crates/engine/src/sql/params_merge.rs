@@ -1,26 +1,23 @@
-//! `MERGE` の `$n`（プレースホルダ）位置規則・型推論の入力・Describe 用ダミーフラグ
-//! （SQL-79・Issue #3352。親 #3349、設計記録は `docs/design/sql-merge.md`）。
+//! `MERGE` の `$n` 位置規則・型推論の入力・Describe 用ダミーフラグ（SQL-79。`docs/design/sql-merge.md`）。
 //!
-//! 責務境界: 汎用の位置規則（`sql::params` の `where_region`／`set_region`／`values_region_bounds`）は
-//! `UPDATE`・`INSERT` が 1 文に SET／VALUES を 1 つしか持たない前提で作られている。`MERGE` は `WHEN` 句ごとに
-//! SET／VALUES を複数持つため、広げると他の位置まで受理してしまう。そこで `looks_like_merge` で分岐する
-//! 本モジュールの走査に閉じ、汎用の走査は変えない。`sql::params` の入口（`validate_param_positions`・
-//! `infer_param_positions`・`expr_param_segments`）が先頭語 `MERGE` を見て本モジュールへ委ねる。
+//! 汎用の位置規則（`sql::params` の `where_region`／`set_region`／`values_region_bounds`）は SET／VALUES を
+//! 1 文に 1 つしか持たない `UPDATE`・`INSERT` 前提で、`MERGE` は `WHEN` 句ごとに複数持つため、広げると他の位置
+//! まで受理してしまう。そこで `sql::params` の入口（`validate_param_positions`・`infer_param_positions`・
+//! `expr_param_segments`）が `looks_like_merge` で本モジュールの走査へ委ね、汎用の走査は変えない。
 //!
 //! 受理する位置（これ以外の `$n` は `42601`。fail-closed）:
 //! - `WHEN ... THEN UPDATE SET <列> = $n` の右辺（括弧で包んだ `($n)` を含む）
 //! - `WHEN ... THEN INSERT [(<列>, ...)] VALUES (...)` の要素（単独の `$n`）
 //! - 文末の `USING OPERATION_ID $n`
 //!
-//! 受理しないもの（#3472 の結合 DML と同じ段階的な制限。受け皿は設計記録）: `ON`・`WHEN ... AND` の
-//! 条件内の `$n`、式の内側の `$n`（`SET x = $1 + 1`）、元が部分クエリの形の `$n`、`RETURNING` 内の `$n`、
-//! `$n::型` のキャスト。トークン列だけを走査し、添字アクセスは `get()` で行う（入力は untrusted）。
+//! 受理しないもの: `ON`・`WHEN ... AND` の条件内の `$n`、式の内側の `$n`（`SET x = $1 + 1`）、元が部分
+//! クエリの形の `$n`、`RETURNING` 内の `$n`、`$n::型` のキャスト。トークン列だけを走査し、添字アクセスは
+//! `get()` で行う（入力は untrusted）。
 //!
 //! 型推論: SET の位置は対象の列の型、INSERT の位置は `WHEN` 句ごとの列リスト（省略時は対象表の `*` 展開）の
-//! 添字の列の型で引く（`sql::params::ParamPosition::MergeSetColumn`・`MergeInsertValue`）。
-//!
-//! Describe 用ダミーフラグ: 並びは「`WHEN` 句ごとに、SET の代入ごと（宣言順）または INSERT の値ごと」。
-//! 束縛器（`sql::merge_bind`）は構文木から求めた総数と照合し、一致しなければ全て検証側へ倒す。
+//! 添字の列の型で引く（`ParamPosition::MergeSetColumn`・`MergeInsertValue`）。Describe 用ダミーフラグの並びは
+//! 「`WHEN` 句ごとに、SET の代入ごと（宣言順）または INSERT の値ごと」で、束縛器（`sql::merge_bind`）は総数を
+//! 構文木と照合し、不一致なら全て検証側へ倒す。
 
 use std::collections::HashMap;
 

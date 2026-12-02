@@ -1,24 +1,18 @@
-//! N 方向ハッシュ結合の実行器（Issue #925・#926・#1190、SQL-28・RLS-10、
-//! TASK-212）。
+//! N 方向ハッシュ結合の実行器（SQL-28・RLS-10、TASK-212）。
 //!
-//! 責務境界: `sql::join::execute_with_limits` が relation ごとに独立に走査した結果
-//! （RLS 適用済みの可視行だけ）を受け取り、left-deep 連鎖の各段をハッシュ結合して
-//! 「結合タプル」の列を返す。タプルは relation ごとに 1 つの走査位置
-//! （`Option<u32>`。`None` は NULL 補完）を持つ。WHERE の残余評価・並べ替え・
+//! `sql::join::execute_with_limits` が relation ごとに独立に走査した結果（RLS 適用済みの可視行だけ）
+//! を受け取り、left-deep 連鎖の各段をハッシュ結合して「結合タプル」の列を返す。タプルは relation
+//! ごとに 1 つの走査位置（`Option<u32>`。`None` は NULL 補完）を持つ。WHERE の残余評価・並べ替え・
 //! 集計・投影は本モジュールの外（`residual`・`aggregate`・`mod.rs`）が担う。
+//! 等価キーの無い ON 残余のある段は `nlj` へ振り分ける。
 //!
-//! 等価キーの無い ON 残余のある段は `nlj`（Issue #1837）へ振り分ける。
+//! 上限（`54000`。可視行だけで判定し、`LIMIT`／`OFFSET` の値には依存させない）: 段ごとの結合
+//! カーディナリティ（一致ペア＋NULL 補完行）が [`super::JoinLimits::max_output_rows`] を超えたら
+//! 実体化する前に拒否する。確保はすべて共有バイト予算（[`super::JoinBudget`]）へ確保前に計上する。
 //!
-//! 上限（`54000`。いずれも可視行だけで判定し、`LIMIT`／`OFFSET` の値には依存させない）:
-//! 段ごとの結合カーディナリティ（一致ペア＋NULL 補完行）が
-//! [`super::JoinLimits::max_output_rows`] を超えたら、実体化する前に拒否する。確保は
-//! すべて共有バイト予算（[`super::JoinBudget`]）へ確保前に計上する。
-//!
-//! 決定的順序: 最終タプル列は `(is_none_0, idx_0, is_none_1, idx_1, ...)` の安定
-//! ソートで固定する（`scripts/check_sort_determinism.sh` ゲート対応。`sort_unstable*`
-//! は使わない）。2 relation のときは従来の `(l.is_none(), l, r.is_none(), r)` と
-//! 同一の順序になる（NULL 補完行は「無し」を「有り」より後に並べる）。ハッシュ表の
-//! 反復順序は結果順に一切影響しない。
+//! 決定的順序: 最終タプル列は `(is_none_0, idx_0, is_none_1, idx_1, ...)` の安定ソートで固定する
+//! （`scripts/check_sort_determinism.sh` ゲート対応。`sort_unstable*` は使わない）。NULL 補完行は
+//! 「無し」を「有り」より後に並べる。ハッシュ表の反復順序は結果順に影響しない。
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

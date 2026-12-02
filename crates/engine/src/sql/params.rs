@@ -1,122 +1,69 @@
-//! 拡張クエリプロトコルの `$n` パラメータ束縛（Issue #935・WIRE-12・TASK-217）。
+//! 拡張クエリプロトコルの `$n` パラメータ束縛（WIRE-12・TASK-217）。
 //!
-//! 責務境界: `sql::lexer::tokenize_with_params` が生成した `Token::Param` を
-//! 含むトークン列に対し、(a) 許可されたプレースホルダ位置だけを構造的に受理し
-//! （Parse 時点。値はまだ知らない）、(b) Bind 時点で実値を検証済みの
-//! `Token::StringLiteral` へ 1 トークンとして置換する、という 2 段の
-//! トークン変換だけを提供する。置換後のトークン列を `sql::allowlist::
-//! validate_sql_tokens`（または `core.rs::EngineCore::parse_tokens` が委譲する
-//! `validate_insert_tokens` 等）へ通すのは呼び出し元（`core.rs`）の責務であり、
-//! 本モジュール自体は許可リスト検証器・実行器を一切持たない（第 2 の実行器を
-//! 作らない設計。値は常に 1 個の `Token::StringLiteral` の中身としてのみ格納され、
-//! SQL テキストへも字句解析器へも戻らないため、値経由のインジェクション経路は
-//! 構造的に存在しない）。
+//! `sql::lexer::tokenize_with_params` が生成した `Token::Param` を含むトークン列に対し、(a) 許可された
+//! プレースホルダ位置だけを構造的に受理し（Parse 時点。値はまだ知らない）、(b) Bind 時点で実値を検証済みの
+//! `Token::StringLiteral` へ 1 トークンとして置換する、という 2 段のトークン変換だけを提供する。置換後の
+//! トークン列を `sql::allowlist::validate_sql_tokens` 等へ通すのは呼び出し元（`core.rs`）の責務で、本モジュールは
+//! 許可リスト検証器・実行器を持たない。値は常に 1 個のトークンの中身としてのみ格納され、SQL テキストへも
+//! 字句解析器へも戻らないため、値経由のインジェクション経路は構造的に存在しない。
 //!
-//! ## NULL パラメータ（Issue #2439・WIRE-12・WIRE-24 のポインタ）
-//!
-//! Bind 値 `None`（NULL）は裸の `Token::Ident("NULL")` 1 個へ置換し、位置ごとの
-//! 受理／拒否と `wire_code` は後段の許可リストパーサーがリテラル `NULL` と同一の
-//! 規則で決める（本モジュールに位置別の NULL 分岐は置かない）。
+//! NULL パラメータ（WIRE-12・WIRE-24）: Bind 値 `None` は裸の `Token::Ident("NULL")` 1 個へ置換し、位置ごとの
+//! 受理／拒否と `wire_code` は後段の許可リストパーサーがリテラル `NULL` と同一の規則で決める。
 //!
 //! ## 受理するプレースホルダ位置（WIRE-12 の規範形。これ以外は `42601`）
 //!
-//! 1. `ORDER BY <vec列> <距離演算子> $n`（ベクトル位置。直前トークンが [`Token::DistanceOp`]。
-//!    `<=>`／`<->`／`<#>`／`<+>` の 4 種とも同じ扱いで型推論は text。SQL-33 (4)・WIRE-12・Issue #1977）
-//! 2. `USING PLAN($n)`（`Ident("USING") Ident("PLAN") '(' $n ')'`）
-//! 3. `USING OPERATION_ID $n`（INSERT／TRUNCATE／DELETE／UPDATE 共通の文末句。
-//!    `Ident("USING") Ident("OPERATION_ID") $n`）
-//! 4. `WHERE <列> = $n`（トップレベル `WHERE` 節の内側、`Ident '=' $n` の形のみ。
-//!    `LIKE`・式比較・BOOLEAN 列条件・`SET`／`ON CONFLICT ... SET` の同型文字列は
-//!    対象外——`WHERE` 節の外側にはこのパターンを一切適用しない）
-//! 5. `INSERT ... VALUES ($1, $2, ...)`（複数行含む。`VALUES` 節内の `(`/`,` と
-//!    `,`/`)` に挟まれた位置のみ。行の括弧の直下＝深さ 1 の要素単独位置に限る。
-//!    `upper($1)`・`1 + $1` 等の式の内側はパターン 7）
-//! 6. `UPDATE <表> SET <列> = $n [, <列> = $m ...]`（Issue #1544・SQL-45 のポインタ。
-//!    先頭語が `UPDATE` の文の `SET` 節の内側、括弧深さ 0 の `(SET|,) <列> = $n (,|節末)` の
-//!    形＝右辺全体が `$n` 単独の位置のみ。`a = a + $1`・`upper($1)` のように式の内側に
-//!    置いた `$n` はパターン 7。
-//!    `INSERT ... ON CONFLICT ... DO UPDATE SET` は先頭語が `INSERT` のため対象外。
-//!    行値の代入 `SET (<列>, ...) = (<要素>, ...)`／`= ROW(...)`（Issue #1748）も列リストの位置で
-//!    同じ規則に従い、要素単独の `$n` はここ、式の内側はパターン 7。列と要素の数の不一致は
-//!    登録せず `42601`）
-//! 7. 式の内側の `$n`（Issue #1546・SQL-45 期待欄 (6)・WIRE-12 のポインタ）。パターン 5 の
-//!    VALUES 要素、パターン 6 の SET 右辺のうち `$n` 単独ではないもの
-//!    （`n = n + $1`・`s = upper($1)`・`VALUES (1 + $1)`・`CASE WHEN m = $1 ...`）。
-//!    本モジュールは式セグメント（[`ExprSegment`]）の切り出しと構造上の受理だけを担い、
-//!    `$n` の型は `sql::param_infer` が演算の相手・関数引数・兄弟枝から推論する
-//!    （推論できない `$n` は Parse で `42P18`）。SET 右辺の節末は深さ 0 の `WHERE`／
-//!    `RETURNING`／`USING OPERATION_ID|PLAN`。
-//! 8. `INSERT ... ON CONFLICT ... DO UPDATE SET <列> = <同じ列> + $n`（Issue #2427・SQL-49・
-//!    WIRE-12 のポインタ）。括弧深さ 0 の `(SET|,) <列> = <同じ列> + $n (,|節末)` の形のみ
-//!    （衝突対象は列リスト・`ON CONSTRAINT`・省略のいずれでも可）。`$n` の型は INSERT 対象表の
-//!    代入先列から推論する。左右の列が異なる形・`$n + <列>`・`+ $n + 1`・`EXCLUDED.<列> + $n` は
-//!    `42601`。
+//! 詳細は `docs/design/wire-extended-query-param-binding.md`。パターン番号は他モジュール・文書から参照される。
+//! 1. `ORDER BY <vec列> <距離演算子> $n`（直前が [`Token::DistanceOp`]。4 種とも型推論は text）。
+//! 2. `USING PLAN($n)`。
+//! 3. `USING OPERATION_ID $n`（INSERT／TRUNCATE／DELETE／UPDATE 共通の文末句）。
+//! 4. `WHERE <列> = $n`（トップレベル `WHERE` 節の内側の `Ident '=' $n` のみ。`LIKE`・式比較・BOOLEAN 列条件・
+//!    `SET`／`ON CONFLICT ... SET` の同型文字列は対象外で、`WHERE` 節の外にこのパターンを適用しない）。
+//! 5. `INSERT ... VALUES ($1, $2, ...)`（複数行可。行の括弧の直下＝深さ 1 の要素単独位置のみ）。
+//! 6. `UPDATE <表> SET <列> = $n [, ...]`（先頭語が `UPDATE` の文の `SET` 節で、括弧深さ 0 の右辺全体が
+//!    `$n` 単独の位置のみ。`INSERT ... ON CONFLICT ... DO UPDATE SET` は対象外）。行値代入
+//!    `SET (<列>, ...) = (<要素>, ...)`／`= ROW(...)` は列リストの位置で同じ規則に従い、列と要素の数の
+//!    不一致は登録せず `42601`。
+//! 7. 式の内側の `$n`（パターン 5 の VALUES 要素・パターン 6 の SET 右辺のうち `$n` 単独でないもの。
+//!    `n = n + $1`・`s = upper($1)`・`VALUES (1 + $1)`・`CASE WHEN m = $1 ...`）。本モジュールは式セグメント
+//!    （[`ExprSegment`]）の切り出しと構造上の受理だけを担い、型は `sql::param_infer` が推論する
+//!    （推論できない `$n` は Parse で `42P18`）。SET 右辺の節末は深さ 0 の `WHERE`／`RETURNING`／`USING ...`。
+//! 8. `INSERT ... ON CONFLICT ... DO UPDATE SET <列> = <同じ列> + $n`（括弧深さ 0 の形のみ。型は INSERT 対象表の
+//!    代入先列から推論）。左右の列が異なる形・`$n + <列>`・`+ $n + 1`・`EXCLUDED.<列> + $n` は `42601`。
+//! 9. `SELECT／UPDATE／DELETE ... WHERE <列> (< | > | <= | >= | <>) $n` と `<列> [NOT] BETWEEN $a AND $b`
+//!    （集合演算を持たない文の `WHERE` 節内のみ。型は比較相手の列の型で、引けなければ `text`。両辺 `$n` は
+//!    宣言型が無ければ `42P18`）。逆向き・片側だけが `$n` の `BETWEEN`・相手がリテラル／式の比較は `42601`。
+//!    受理の判定は `noneq_leaf_at` に集約する（10・11 も同じ）。
+//! 10. `<列> IS [NOT] DISTINCT FROM $n`（パターン 9 と同じ文種・領域・境界規則。左辺が列・右辺が `$n` 単独の形だけ。
+//!     型は左辺の列の型で、Describe 用ダミーは列型に依らず束縛が通るよう `NULL`）。逆向き・両辺 `$n`・式の内側は `42601`。
+//! 11. `<列> (~ | ~* | !~ | !~*) $n`（同上。パターンは常に文字列なので型は `text`。等価の葉ではないため序数に
+//!     数えない）。逆向き・両辺 `$n`・式の内側（`lower(s) ~ $1`）・`$1::text` は `42601`。
+//! 12. `WHERE (<c1>, ..., <ck>) (= | <> | < | <= | > | >=) (<d1>, ..., <dk>)` の成分のうち、成分全体が `$n`
+//!     単独の位置（同上）。相手成分が裸の列ならその列の型、相手も `$n` なら宣言型が無ければ `42P18`。相手が
+//!     リテラル・式・修飾列の位置、`$n` が式の内側の形は `42601`。判定は `row_compare_param_slots` に集約し、
+//!     受理・推論・Describe 用ダミー置換（`row_compare_dummy_token`）が同じ表を参照する。展開で生成される
+//!     比較葉は等価述語の序数に数えない。
+//! 13. `WHERE (<c1>, ..., <ck>) [NOT] IN ((<d1>, ..., <dk>) [, ...])` の要素の成分のうち、成分全体が `$n` 単独で
+//!     同じ位置の左辺成分が裸の列の位置（同上）。型は左辺の列の型。左辺成分の `$n`・リテラル／式／修飾列の
+//!     左辺・行でない要素・サブクエリ形・スカラー `n IN ($1)` は `42601`。判定は `row_in_param_slots` に集約する。
 //!
-//! 9. `SELECT／UPDATE／DELETE ... WHERE <列> (< | > | <= | >= | <>) $n`・`WHERE <列> [NOT] BETWEEN $a AND $b`
-//!    （Issue #2430・#2431・SQL-78・SQL-24・WIRE-12 のポインタ。先頭語が `SELECT`／`UPDATE`／
-//!    `DELETE` で集合演算を持たない文〔`INSERT ... ON CONFLICT DO UPDATE ... WHERE` は対象外〕の `WHERE` 節内に限る。`$n` の型は比較相手の列の型で、列を引けなければ `text`。
-//!    `$n op $m`〔両辺とも `$n`〕は型を決められず、宣言型も無ければ Parse で `42P18`）。
-//!    受理の判定は `noneq_leaf_at` に集約する。逆向き（`$n < <列>`）・片側だけが `$n` の
-//!    `BETWEEN`・相手がリテラル／式の比較は `42601` のまま。
+//! `LIMIT $n`・`USING MODE $n`・`HINT ORDER($n, ...)`・`SET search_mode = $n`・`ON CONFLICT ... DO UPDATE SET a = $n`
+//! （加算形はパターン 8）・hybrid 関数引数（`HYBRID_RRF(col, $n, ...)`）・パターン 9 以外の非等価比較は
+//! スコープ外として `42601` で拒否する。
 //!
-//! 10. `SELECT／UPDATE／DELETE ... WHERE <列> IS [NOT] DISTINCT FROM $n`（Issue #1783・SQL-54・
-//!     WIRE-12 のポインタ。パターン 9 と同じ文種・`WHERE` 領域・左右の境界規則で、左辺が列・右辺が
-//!     `$n` 単独の形だけ。`$n` の型は左辺の列の型で、列を引けなければ `text`。Describe 用ダミーは
-//!     列型に依らず束縛が通るよう `NULL` へ置換する）。逆向き（`$n IS DISTINCT FROM <列>`）・
-//!     両辺 `$n`・式の内側の `$n` は `42601` のまま。判定は `noneq_leaf_at` に集約する。
+//! ## 値の形式
 //!
-//! 11. `SELECT／UPDATE／DELETE ... WHERE <列> (~ | ~* | !~ | !~*) $n`（Issue #1787・SQL-55・
-//!     WIRE-12 のポインタ。パターン 9 と同じ文種・`WHERE` 領域・左右の境界規則で、左辺が列・右辺が
-//!     `$n` 単独の形だけ）。パターンは常に文字列なので `$n` の型は左辺の列に依らず `text`。
-//!     NULL のバインドは裸の `NULL` へ置換され、構文段がパターン NULL として受理する。
-//!     等価の葉ではないため序数に数えない。逆向き（`$n ~ <列>`）・両辺 `$n`・式の内側の `$n`
-//!     （`lower(s) ~ $1`）・`$1::text` は `42601` のまま。判定は `noneq_leaf_at` に集約する。
-//!
-//! 12. `SELECT／UPDATE／DELETE ... WHERE (<c1>, ..., <ck>) (= | <> | < | <= | > | >=) (<d1>, ..., <dk>)` の
-//!     成分のうち、成分全体が `$n` 単独の位置（Issue #3257・SQL-9・WIRE-12 のポインタ。パターン 9 と同じ
-//!     文種・`WHERE` 領域・左右の境界規則）。同じ位置の相手成分が裸の列なら `$n` の型はその列の型、
-//!     相手も `$n` なら型を決められず宣言型が無ければ `42P18`。相手がリテラル・式・修飾列の位置、
-//!     `$n` が式の内側（`$1 + 1`）の形は登録せず `42601`。`EXPLAIN` 前置・`WITH`・集合演算は先頭語・
-//!     集合演算の allowlist で対象外のまま `42601`。判定は `row_compare_param_slots` に集約し、受理・
-//!     推論・Describe 用ダミー置換が同じ表を参照する。展開で生成される比較葉は等価述語の序数に数えない。
-//!     Describe・構造検証用のダミーは相手列の型で有効な値（`row_compare_dummy_token`）。
-//!
-//! 13. `SELECT／UPDATE／DELETE ... WHERE (<c1>, ..., <ck>) [NOT] IN ((<d1>, ..., <dk>) [, ...])` の
-//!     要素の成分のうち、成分全体が `$n` 単独で同じ位置の左辺成分が裸の列の位置（Issue #3300・SQL-9・
-//!     WIRE-12 のポインタ。パターン 12 と同じ文種・`WHERE` 領域・境界規則）。`$n` の型は左辺の列の型。
-//!     左辺成分の `$n`・リテラル／式／修飾列の左辺・要素が行でない形・サブクエリ形・スカラー
-//!     `n IN ($1)` は登録せず `42601`。判定は `row_in_param_slots` に集約し、受理・推論・Describe 用
-//!     ダミー置換が同じ表を参照する（`row_compare_param_slots` 経由）。脱糖で生成される葉は序数に数えない。
-//!
-//! `LIMIT $n`・`USING MODE $n`・`HINT ORDER($n, ...)`・`SET search_mode = $n`・
-//! `ON CONFLICT ... DO UPDATE SET a = $n`（`$n` 単独の右辺。加算形はパターン 8）・hybrid 関数
-//! 引数（`HYBRID_RRF(col, $n, ...)`）・パターン 9 以外の非等価比較（`id > $n` 等）はいずれも
-//! スコープ外として `42601` で拒否する（後続 Issue へ申し送り。詳細は
-//! `docs/design/wire-extended-query-param-binding.md` 参照）。
-//!
-//! ## 値の形式（Issue #1342 で型付き置換へ拡張）
-//!
-//! 置換トークンは `$n` の推論型（[`PreparedParamType`]）から導く
-//! [`ParamLiteralKind`] で決まり、字句解析器が同じ値をリテラルで書いた SQL から
-//! 生成するトークン列と**同一**になるよう組み立てる（リテラル同値性を構造上
-//! 保証し、第 2 の実行器・パーサーを作らない）。
-//!
+//! 置換トークンは `$n` の推論型（[`PreparedParamType`]）から導く [`ParamLiteralKind`] で決まり、字句解析器が
+//! 同じ値をリテラルで書いた SQL から生成するトークン列と同一になるよう組み立てる（リテラル同値性を保証する）。
 //! - `String`（既定）: 常に 1 個の [`Token::StringLiteral`]。
-//! - `Integer`（`id`・`INTEGER`・`BIGINT` 列）: 値が `-?[0-9]+` に一致するとき
-//!   [`Token::Number`]（負値は `Punct('-')` + `Number`）。それ以外は `22P02`
-//!   （`+` 符号・空白・小数・指数は fail-closed で拒否）。
-//! - `Float`（`REAL`・`DOUBLE` 列。Issue #1406）: 値が字句解析器の数値トークン 1 個
-//!   （符号なし）に完全一致するとき [`Token::Number`]（負値は `Punct('-')` + `Number`）。
-//!   それ以外（`+` 符号・空白・`NaN`・`Infinity` 等）は `22P02`。`NUMERIC`・`DATE`・
-//!   `TIMESTAMP`・`UUID`・`BYTEA` はリテラル形が文字列のため `String` 種別のまま
-//!   既存の列型別束縛へ委ねる。
-//! - `Boolean`（`BOOLEAN` 列）: PostgreSQL の真偽値入力表記（`t`/`true`/`yes`/`on`/`1`
-//!   等。大文字小文字無視・前後空白許容）を正規形 `Ident("true"/"false")` へ。
-//!   それ以外は `22P02`。
+//! - `Integer`（`id`・`INTEGER`・`BIGINT` 列）: 値が `-?[0-9]+` に一致するとき [`Token::Number`]（負値は
+//!   `Punct('-')` + `Number`）。それ以外（`+` 符号・空白・小数・指数）は `22P02`。
+//! - `Float`（`REAL`・`DOUBLE` 列）: 値が字句解析器の数値トークン 1 個（符号なし）に完全一致するとき
+//!   [`Token::Number`]。それ以外（`+` 符号・空白・`NaN`・`Infinity` 等）は `22P02`。`NUMERIC`・`DATE`・
+//!   `TIMESTAMP`・`UUID`・`BYTEA` はリテラル形が文字列のため `String` 種別のまま列型別束縛へ委ねる。
+//! - `Boolean`（`BOOLEAN` 列）: PostgreSQL の真偽値入力表記（`t`/`true`/`yes`/`on`/`1` 等。大文字小文字無視・
+//!   前後空白許容）を正規形 `Ident("true"/"false")` へ。それ以外は `22P02`。
 //!
 //! 不正値のエラーメッセージには値本文を含めない（番号と期待型のみ）。
-//! 値は SQL テキストにも字句解析器にも戻らず、検証済みの値から直接トークンを
-//! 組み立てるため、値経由のインジェクション経路は構造的に存在しない。
 
 use std::collections::{HashMap, HashSet};
 
@@ -145,13 +92,13 @@ fn ident_eq_ignore_case(token: Option<&Token>, word: &str) -> bool {
 /// （`catalog::validate_identifier` がこれらを正当な列名として許可しているため）、
 /// `WHERE col = $n` の `col` にこれらの語がそのまま使われた場合、直後の演算子を
 /// 見ずに文字列一致だけで句境界と誤判定すると `WHERE using = $1` のような
-/// 正当なクエリを構造的に拒否してしまう（PR #1012 Bugbot 指摘）。実際の
+/// 正当なクエリを構造的に拒否してしまう。実際の
 /// `GROUP BY`／`HAVING <cond>`／`RETURNING <cols>`／`USING OPERATION_ID|PLAN`／
 /// `ON CONFLICT` はいずれも比較演算子を直後に伴わないため、直後が比較演算子の
 /// ときに限り「列名としての出現」とみなして境界判定から除外する。
 ///
 /// この判定だけでは UDF 呼び出しの関数名として使われた場合（直後が `(`）を
-/// 見逃す（PR #1012 codex 指摘）。UDF 呼び出しの直後は比較演算子でも `(` を
+/// 見逃す。UDF 呼び出しの直後は比較演算子でも `(` を
 /// 伴わない列参照でもないため、`is_where_clause_boundary`／`values_region_end`
 /// 側で句ごとの具体的な字句形（[`is_where_clause_boundary`] 参照）を追加検査し、
 /// `(` が続く出現を関数呼び出しとして境界から除外する。
@@ -167,7 +114,7 @@ fn is_comparison_operator(token: Option<&Token>) -> bool {
 
 /// `tokens[idx]`（[`WHERE_CLAUSE_BOUNDARY_IDENTS`] のいずれかに一致する
 /// `Ident`）が、実際に `sql::allowlist::Parser` の受理する句形を開始している
-/// かどうかを判定する（PR #1012 codex 指摘対応）。
+/// かどうかを判定する。
 ///
 /// `is_comparison_operator` による「直後が比較演算子でなければ境界」という
 /// 判定だけでは、これらの語を関数名とする UDF 呼び出し（`sql::udf_call`・
@@ -198,7 +145,7 @@ fn is_where_clause_boundary(tokens: &[Token], idx: usize, in_where_region: bool)
         // （`Parser::parse_group_by_clause` も `expect_keyword(Keyword::By)` で照合
         // する）。`Ident` として照合すると本物の `GROUP BY` を句境界と認識できず、
         // `WHERE` 領域が `GROUP BY` 以降まで延びて範囲外の `<col> = $n` を
-        // パターン 4 として誤受理してしまう（PR #1012 Cursor Bugbot 指摘）。
+        // パターン 4 として誤受理してしまう。
         "GROUP" => matches!(next1, Some(Token::Keyword(crate::sql::lexer::Keyword::By))),
         // `HAVING <ident> <cmp> ...`（`Parser::parse_having`）。UDF 呼び出し
         // `having(...)` は直後が `(` になり `Ident` に一致しない。
@@ -211,8 +158,8 @@ fn is_where_clause_boundary(tokens: &[Token], idx: usize, in_where_region: bool)
         // `returning(...)` は直後が `(` になり、列名としての比較
         // `returning = $1` は直後が `=` になるため、いずれも一致しない。
         // 列名 `returning` の `[NOT] BETWEEN` 比較（`WHERE returning BETWEEN $1 AND $2`。
-        // リテラル BETWEEN は構文段が受理する）は RETURNING 句ではなく WHERE の述語とする
-        // （PR #2631 指摘）。この除外は WHERE 領域（`in_where_region`）の境界判定に限る。
+        // リテラル BETWEEN は構文段が受理する）は RETURNING 句ではなく WHERE の述語とする。
+        // この除外は WHERE 領域（`in_where_region`）の境界判定に限る。
         // `SET`／`ON CONFLICT DO UPDATE SET` 領域では `SET c = $1 RETURNING between` の
         // `RETURNING` が実句であるため除外しない。
         "RETURNING" => {
@@ -602,8 +549,7 @@ pub(crate) fn joined_dml_relations(tokens: &[Token]) -> Option<Vec<(String, Stri
 /// 後続句の境界（`ORDER`／`LIMIT`／[`is_where_clause_boundary`] が認める
 /// 実句境界）の添字（無ければ `tokens.len()`）。`WHERE` を含まない文は
 /// `None`。[`validate_param_positions`]・[`where_equality_literal_is_param`]
-/// の双方がこの 1 箇所を参照することで、境界判定がずれる余地をなくす
-/// （PR #1012 レビュー指摘の再発防止）。
+/// の双方がこの 1 箇所を参照することで、境界判定がずれる余地をなくす。
 fn where_region(tokens: &[Token]) -> Option<(usize, usize)> {
     // `INSERT ... ON CONFLICT ... DO UPDATE SET ... WHERE <条件>`（SQL-49 (3)、Issue #1740）の
     // `WHERE` は、条件が `EXCLUDED.<列>`・修飾列を取り得て、束縛側（`sql::upsert_where`）が
@@ -673,8 +619,7 @@ fn where_region(tokens: &[Token]) -> Option<(usize, usize)> {
                     // 境界とみなさない。実際に対応する句を開始している場合
                     // （`GROUP BY`・`HAVING <ident> <cmp>`・`RETURNING <col|*>`・
                     // `USING OPERATION_ID|PLAN`・`ON CONFLICT`）に限り境界とする
-                    // （PR #1012 Bugbot・codex 指摘。詳細は
-                    // [`is_where_clause_boundary`] 参照）。
+                    // （詳細は [`is_where_clause_boundary`]）。
                     && is_where_clause_boundary(tokens, idx, true) =>
             {
                 Some(idx)
@@ -685,23 +630,15 @@ fn where_region(tokens: &[Token]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// `tokens`（`$n` 置換前の元トークン列）の `WHERE` 節内に現れる等価述語
-/// （[`validate_param_positions`] パターン 4。`Ident '=' (StringLiteral|Param)`
-/// の形。`sql::allowlist::Parser::parse_where` の legacy 分岐が受理する
-/// 唯一の形で、`WherePredicate::Equality` へ束縛される）を出現順に走査し、
-/// その右辺値が `$n`（`Token::Param`）由来かどうかを並べたベクタを返す。
+/// `tokens`（`$n` 置換前の元トークン列）の `WHERE` 節内に現れる等価述語（[`validate_param_positions`]
+/// パターン 4。`Ident '=' (StringLiteral|Param)` の形で、`WherePredicate::Equality` へ束縛される）を
+/// 出現順に走査し、右辺値が `$n`（`Token::Param`）由来かどうかを並べたベクタを返す。
 ///
-/// [`crate::core::EngineCore::parse_sql_prepared`] が [`crate::core::
-/// PreparedSql`] へ結果を持たせ、`sql::parser::bind_where_predicates` の
-/// `dummy_equality_flags` 引数として「ダミー値へ置換された等価述語の値に
-/// 限り ENUM 列の語彙照合（`declarative_filter`）を Describe 時点では省略して
-/// よい」ことを機械的に判定するために使う（PR #1012 Cursor Bugbot 指摘対応:
-/// `$n` を含まない文——WHERE 等価条件の値が元の SQL テキストに書かれた実
-/// リテラルである文——では、`substitute_dummy` は当該位置を一切変更しない
-/// ため `dummy_parsed` にもその実リテラルがそのまま残る。この場合にまで
-/// 検証を省略すると、通常の Describe なら `22P02` で弾かれるはずの語彙外
-/// ENUM ラベルが Prepared Describe だけ素通りしてしまう——
-/// [`order_by_distance_literal_is_param`] と同じ設計）。
+/// [`crate::core::EngineCore::parse_sql_prepared`] が [`crate::core::PreparedSql`] へ結果を持たせ、
+/// `sql::parser::bind_where_predicates` の `dummy_equality_flags` として「ダミー値へ置換された等価述語の値に
+/// 限り ENUM 列の語彙照合を Describe 時点では省略してよい」ことの判定に使う。元の SQL テキストに実リテラルが
+/// 書かれた位置まで省略すると、通常の Describe なら `22P02` で弾かれる語彙外 ENUM ラベルが Prepared Describe
+/// だけ素通りするため、`$n` 由来の位置だけを `true` にする（[`order_by_distance_literal_is_param`] と同じ設計）。
 ///
 /// `WherePredicate::Prefix`（`LIKE`）・`BoolEquality`・`BoolColumn` の右辺値は
 /// `sql::params` が受理する `$n` 位置（パターン 4）の対象外（`Ident '=' $n`
@@ -724,7 +661,7 @@ pub(crate) fn where_equality_literal_is_param_typed(
     if !has_set_operator_branch(tokens) {
         return where_literal_flags_in_region(tokens, kinds);
     }
-    // 集合演算（PR #2631 指摘）: 枝ごとにフラグを求め、最長の枝の長さへ `false` で埋めて
+    // 集合演算: 枝ごとにフラグを求め、最長の枝の長さへ `false` で埋めて
     // 枝順に連結する。`set_op::describe_columns` が枝数で等分して各枝へ自分の区画だけを渡す
     // ため、枝をまたいだ序数のずれがなく、実リテラルの検証は維持されたままパラメータ由来の
     // 位置だけが省略される（埋め草の `false` は検証側＝fail-closed）。
@@ -758,7 +695,7 @@ pub(crate) fn where_equality_literal_is_param_typed(
 }
 
 /// `WITH` 句の CTE 本体（`name AS [MATERIALIZED] ( ... )` の括弧内）に含まれるトークンを
-/// `true` にしたマスクを返す（PR #2631 指摘）。CTE 本体内の `UNION` 等は `SetTree` の葉に
+/// `true` にしたマスクを返す。CTE 本体内の `UNION` 等は `SetTree` の葉に
 /// ならないため、ダミーフラグの枝分割から除外して `describe_columns` の葉数と区画数を揃える。
 /// `WITH` で始まらない文は全要素 `false`。
 fn cte_body_mask(tokens: &[Token]) -> Vec<bool> {
@@ -972,8 +909,8 @@ fn is_noneq_operand(token: Option<&Token>) -> bool {
     matches!(token, Some(Token::Param(_) | Token::StringLiteral(_)))
 }
 
-/// パターン 9 の構造判定の単一情報源（Issue #2430・SQL-78。PR #1012 で境界判定がずれた再発を
-/// 防ぐため、受理（[`validate_param_positions`]）・分類（[`infer_param_positions`]）・
+/// パターン 9 の構造判定の単一情報源（Issue #2430・SQL-78。境界判定がずれないよう、
+/// 受理（[`validate_param_positions`]）・分類（[`infer_param_positions`]）・
 /// Describe 用ダミーフラグ（[`where_equality_literal_is_param_typed`]）の 3 箇所がここを参照する）。
 /// `tokens[i]` が `WHERE` 領域 `(start, end)` 内の葉の左端なら、その葉を返す。表・列の存在は見ない。
 /// 構文段（`sql::allowlist::Parser`）が `Compare`／`Between` へ束縛する形と同じ範囲だけを葉とする
@@ -3152,13 +3089,9 @@ pub(crate) fn infer_param_positions(tokens: &[Token], param_count: u16) -> Vec<V
 /// 判定する。[`crate::core::EngineCore::parse_sql_prepared`] が
 /// [`crate::core::PreparedSql`] へ結果を持たせ、`describe_prepared_in_session`
 /// が「ダミー値へ置換された distance 位置に限りベクトルリテラルの実パースを
-/// 省略してよい」ことを機械的に判定するために使う（PR #1012 レビュー指摘
-/// 対応: `$n` を含まない文——`ORDER BY` のベクトルリテラルが元の SQL テキスト
-/// に書かれた実リテラルである文——では、`substitute_dummy` は当該位置を一切
-/// 変更しないため `dummy_parsed` にもその実リテラルがそのまま残る。この場合に
-/// まで検証を省略すると、通常の Describe（`skip_vector_literal_validation ==
-/// false`）なら `22000` で弾かれるはずの不正なベクトルリテラルが Prepared
-/// Describe だけ素通りし、エラーが Execute まで遅延してしまう）。
+/// 省略してよい」ことの判定に使う。`$n` を含まない文では `substitute_dummy` が当該位置を変更せず
+/// 実リテラルが残るため、そこまで検証を省略すると、通常の Describe なら `22000` で弾かれる
+/// 不正なベクトルリテラルが Prepared Describe だけ素通りし、エラーが Execute まで遅延してしまう。
 ///
 /// パターン 1 は `HYBRID_RRF(...)` 等の 4 引数 `ORDER BY` 関数呼び出し形
 /// （[`crate::sql::allowlist::OrderByForm::FunctionCall`]）のベクトルリテラルを
@@ -3805,15 +3738,11 @@ pub(crate) fn substitute_values_typed_split(
 /// （同一 `$n` を大量に参照させて 1 回の値から巨大な置換結果を作らせる
 /// メモリ増幅を、値の複製（[`String::to_string`]）より前に防ぐ）。
 ///
-/// P0（codex-review・Issue #935 PR #1012 指摘）: `values` は
-/// [`validate_param_positions`] が返す `param_count`（文中で参照される
-/// 最大の `$n` 番号）と同数だけ渡ってくる契約のため、文が実際に参照して
-/// いない `$n`（例: `$64` だけを使う文に対する `$1`〜`$63`）に巨大な値が
-/// 含まれ得る。この関数はまず UTF-8／NUL 検証を借用 `&str` のまま行い
-/// （複製しない）、置換後総バイト数（参照回数込み）を checked 演算で
-/// 確定させたうえで、実際に参照されている位置の値だけを複製する。未参照の
-/// 値は（検証は受けるが）一切複製されないため、その内容量はメモリ増幅
-/// 攻撃の入力にならない。
+/// P0: `values` は [`validate_param_positions`] が返す `param_count`（文中で参照される最大の `$n` 番号）と
+/// 同数だけ渡ってくる契約のため、文が参照していない `$n`（例: `$64` だけを使う文に対する `$1`〜`$63`）に
+/// 巨大な値が含まれ得る。まず UTF-8／NUL 検証を借用 `&str` のまま行い、置換後総バイト数（参照回数込み）を
+/// checked 演算で確定させてから、参照されている位置の値だけを複製する。未参照の値は検証を受けるが複製されず、
+/// メモリ増幅攻撃の入力にならない。
 ///
 /// - `NULL`（`values` の要素が `None`）は [`decode_bind_values_nullable`] が
 ///   `None` のまま保持する（WIRE-24）。本関数（テキスト値専用の公開ラッパー）は
@@ -3877,13 +3806,9 @@ pub(crate) fn decode_bind_values_nullable_typed(
     // させる。未参照の $n（`tokens` に一切現れない番号）の値はここでも
     // 一切参照されないため、集計・複製いずれのコストにも計上されない。
     //
-    // codex-review P2（Issue #935 PR #1012 指摘）: `$n` 以外のトークン
-    // （識別子・既存の文字列リテラル・数値リテラル等）が置換後のトークン列に
-    // 残す分のバイト長もここで加算する。これを含めないと、`total`（束縛値の
-    // 長さのみ）は `MAX_INPUT_LEN` 以内でも、置換後のトークン列全体（元の
-    // SQL テキストに由来する非 `Param` 部分＋束縛値）が実質的にこの上限を
-    // 超えうる（`tokenize_with_params` が検証する「元の SQL テキストの長さ」
-    // と「置換後のトークン列が表す総バイト長」は別物であるため）。
+    // `$n` 以外のトークン（識別子・既存のリテラル等）が置換後に残す分のバイト長もここで加算する。
+    // 含めないと `total`（束縛値の長さのみ）が `MAX_INPUT_LEN` 以内でも、置換後のトークン列全体が
+    // 上限を超えうる（`tokenize_with_params` が検証する元の SQL テキストの長さとは別物）。
     let mut total: usize = 0;
     for (ti, token) in tokens.iter().enumerate() {
         let len = match token {
@@ -4247,7 +4172,7 @@ mod tests {
 
     #[test]
     fn order_by_distance_literal_is_param_ignores_window_order_by() {
-        // ウィンドウ関数内の ORDER BY は文の ORDER BY ではない（PR #2917 Bugbot 指摘）。
+        // ウィンドウ関数内の ORDER BY は文の ORDER BY ではない。
         let tokens = tokenize_with_params(
             "SELECT row_number() OVER (ORDER BY id) FROM documents \
              WHERE embedding <=> $1 < 0.5 ORDER BY embedding <=> '[0.1,0.2,0.3]' LIMIT 5",
@@ -4341,10 +4266,9 @@ mod tests {
         assert!(!order_by_distance_literal_is_param(&tokens));
     }
 
-    // PR #1012 Cursor Bugbot 指摘の回帰: `where_equality_literal_is_param` は
-    // `WHERE` 等価述語（パターン 4）の値が `$n` 由来か実リテラルかを出現順で
-    // 正しく判定しなければならない。
-    // Issue #1524 レビュー指摘: 引用付き `"null"`／`"NULL"` の列名は `Ident` と同じ識別子として
+    // `where_equality_literal_is_param` は `WHERE` 等価述語（パターン 4）の値が `$n` 由来か
+    // 実リテラルかを出現順で正しく判定しなければならない。
+    // 引用付き `"null"`／`"NULL"` の列名は `Ident` と同じ識別子として
     // 等価述語の走査・句境界判定に数える（`Token::QuotedNull` を読み飛ばさない）。
     #[test]
     fn quoted_null_column_is_counted_in_where_equality_flags() {
@@ -4961,7 +4885,7 @@ mod tests {
 
     #[test]
     fn set_op_real_literal_compare_is_not_skipped_by_dummy_flags() {
-        // 回帰（PR #2631 指摘）: 枝末の実リテラル Compare も数え、同じ文の `$n` 等価の
+        // 回帰: 枝末の実リテラル Compare も数え、同じ文の `$n` 等価の
         // `true` が実リテラルの検証省略へずれ込まないこと。
         let tokens = crate::sql::lexer::tokenize_with_params(
             "SELECT day FROM t WHERE day > 'not-a-date' UNION SELECT day FROM t WHERE day = $1 LIMIT 5",
@@ -4972,7 +4896,7 @@ mod tests {
         assert_eq!(flags, vec![false, true]);
     }
 
-    // 回帰（PR #2631 指摘）: 枝ごとにフラグを持ち、第 1 枝の `$n` 由来のフラグが
+    // 回帰: 枝ごとにフラグを持ち、第 1 枝の `$n` 由来のフラグが
     // 第 2 枝の実リテラルへ漏れず、実リテラルの検証も維持される。
     #[test]
     fn set_op_flags_are_per_branch_padded() {
@@ -4994,7 +4918,7 @@ mod tests {
         );
     }
 
-    // 回帰（PR #2631 指摘）: 列名 `between` の RETURNING は SET 領域の終端になる。
+    // 回帰: 列名 `between` の RETURNING は SET 領域の終端になる。
     #[test]
     fn update_set_region_ends_at_returning_before_between_column() {
         for sql in [
@@ -5059,7 +4983,7 @@ mod tests {
         assert_eq!(where_equality_literal_is_param(&tokens), Vec::<bool>::new());
     }
 
-    // PR #1012 Bugbot 指摘: `GROUP`/`HAVING`/`RETURNING`/`USING`/`ON` は
+    // `GROUP`/`HAVING`/`RETURNING`/`USING`/`ON` は
     // キーワード化されておらず正当な列名としても使えるため、`WHERE <col> = $n`
     // の `col` がこれらの語と一致する場合でも句境界と誤認せず等価条件として
     // 受理しなければならない。
@@ -5157,7 +5081,7 @@ mod tests {
         assert!(matches!(tokens.get(end), Some(Token::Ident(n)) if n == "RETURNING"));
     }
 
-    /// 列名 `returning` の `[NOT] BETWEEN $a AND $b` は RETURNING 句境界とみなさず受理する（PR #2631）。
+    /// 列名 `returning` の `[NOT] BETWEEN $a AND $b` は RETURNING 句境界とみなさず受理する。
     #[test]
     fn where_region_keeps_returning_column_before_between() {
         for sql in [
@@ -5176,7 +5100,7 @@ mod tests {
         }
     }
 
-    /// PR #2631 指摘: WITH 本体内の `UNION` はダミーフラグの枝分割に数えない（`SetTree` の葉でない）。
+    /// WITH 本体内の `UNION` はダミーフラグの枝分割に数えない（`SetTree` の葉でない）。
     /// 本体外の集合演算は従来どおり枝ごとに分割される。
     #[test]
     fn cte_body_set_operator_does_not_split_dummy_flags() {
@@ -5418,11 +5342,9 @@ mod tests {
 
     #[test]
     fn decode_bind_values_ignores_unreferenced_values_in_size_and_content() {
-        // P0（codex-review・Issue #935 PR #1012 指摘）の回帰: 文が `$2` しか
-        // 参照しない場合、`$1` に渡された巨大な値はサイズ集計にも複製にも
-        // 一切影響しない（複製前の借用スライスの長さだけで検証するため）。
-        // 修正前は全 `values` を検証前に無条件で `to_string()` 複製していた
-        // ため、この巨大な未参照値がメモリ増幅攻撃の入力になり得た。
+        // P0: 文が `$2` しか参照しない場合、`$1` に渡された巨大な値はサイズ集計にも複製にも
+        // 一切影響しない（複製前の借用スライスの長さだけで検証するため。
+        // 未参照値を複製するとメモリ増幅攻撃の入力になり得る）。
         let tokens = tokenize_with_params("WHERE lang = $2").expect("tokenize should succeed");
         let huge_unreferenced = "x".repeat(lexer::MAX_INPUT_LEN * 4);
         let decoded = decode_bind_values(

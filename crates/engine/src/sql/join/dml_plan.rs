@@ -1,34 +1,23 @@
 //! 束縛済み `UPDATE ... FROM`／`DELETE ... USING` から結合 DML の実行入力（[`JoinedDmlPlan`]）への
-//! 変換器（SQL-53 (b)・RLS-10、Issue #3201。親 #3200）。
+//! 変換器（SQL-53 (b)・RLS-10）。
 //!
-//! 責務境界: `sql::dml_from` の束縛結果（[`BoundUpdateFrom`]・[`BoundDeleteUsing`]）と、呼び出し元が
-//! 同じスナップショットから取得したスキーマだけを入力にする純関数で、行・RLS・台帳・書き込み
-//! トランザクションには一切触れない。実行は `sql::join::dml`（[`JoinedProbe`]）と
-//! `core::dml_join_exec`、SQL 経路への結線は `core::dml_from_exec`（この変換器を呼ぶ）が担う。
+//! `sql::dml_from` の束縛結果（[`BoundUpdateFrom`]・[`BoundDeleteUsing`]）と同じスナップショットのスキーマだけを
+//! 入力にする純関数で、行・RLS・台帳・書き込みには触れない。実行は `sql::join::dml`、結線は `core::dml_from_exec`。
 //!
-//! source の畳み込み（Issue #3294）: FROM／USING が 2 表以上、または `JOIN ... ON` の段を持つときは、
-//! source 側のリレーション列と結合段から合成した JOIN 文（[`FoldedSource`]）を結合実行器で評価した
-//! 出力 1 つを source 行源として扱い、対象表はその行源と結合キーで突き合わせる。畳み込みスキーマは
-//! 「SET・結合キー・`RETURNING` が読む source 列」だけを疑似列 `id` なしで並べた合成スキーマで、
-//! `JoinedDmlSource` の添字系列（`columns`・`EquiKey::source_column`・セル位置）はその添字を指す。
-//! source が 1 表で段を持たない形は従来の単一表走査を使う。
+//! source の畳み込み: FROM／USING が 2 表以上、または `JOIN ... ON` の段を持つときは、source 側の
+//! リレーション列と結合段から合成した JOIN 文（[`FoldedSource`]）の出力を 1 つの source 行源として扱う。
+//! 畳み込みスキーマは「SET・結合キー・`RETURNING` が読む source 列」だけを疑似列 `id` なしで並べた合成スキーマ。
 //!
-//! WHERE の振り分け（最上位の `AND` で平坦化した conjunct ごと。判定は解決済みの relation 添字だけで
-//! 行い、表名では行わない。自己結合と疑似列 `id`／実列 `id` の取り違えを防ぐ）:
-//! - 対象表と source の列同士の等値 → [`EquiKey`]（結合キー。0 本でもよく、その場合は純粋な交差結合で
-//!   一致ペア数の上限〔`54000`〕が実行時に効く）
-//! - 対象側だけを参照する述語（`OR` を含んでよい） → 対象側フィルタ（既存の述語形 DML と同じ束縛器）
-//! - source 側だけを参照する述語 → 単一表 source は [`JoinedDmlSource::where_predicates`]（走査へ押し下げ）、
-//!   畳み込み source は合成 JOIN 文の `WHERE`（外部結合の意味論は結合計画器が守る。複数の source に
-//!   またがる述語・列同士の比較も可）
-//! - それ以外（対象表と source をまたぐ非等値・`OR`、対象側の列比較）はすべて `0A000` で拒否する。
-//!   取りこぼした述語は書き込み範囲を広げる（fail-open になる）ため、分類は全域にして未分類を必ず
-//!   拒否する。
+//! WHERE は最上位 `AND` の conjunct ごとに、解決済みの relation 添字だけで振り分ける（表名では判定しない。
+//! 自己結合と疑似列 `id`／実列 `id` の取り違えを防ぐ）:
+//! - 対象表と source の列同士の等値 → [`EquiKey`]（0 本でもよく、その場合は純粋な交差結合で一致ペア数の
+//!   上限〔`54000`〕が実行時に効く）
+//! - 対象側だけを参照 → 対象側フィルタ。source 側だけを参照 → 単一表は走査へ押し下げ、畳み込みは合成 JOIN の `WHERE`
+//! - それ以外（対象と source をまたぐ非等値・`OR`、対象側の列比較）は `0A000` で拒否する。取りこぼすと
+//!   書き込み範囲が広がる（fail-open）ため、分類は全域にして未分類を必ず拒否する。
 //!
-//! SET: リテラルと対象表の列だけを使う式はそのまま運び、列参照（右辺が source 列のものを含む）と
-//! source 列を含む式（行値代入の要素を含む。Issue #3296）は「対象列 ++ source の取り出し列」の
-//! 合成スキーマ上の式として束縛する。エラー文言は固定文言と
-//! 入力された名前だけで、他テナントの存在・件数・行 id を含めない（変換はデータに依存しない）。
+//! SET: source 列を含む式は「対象列 ++ source の取り出し列」の合成スキーマ上の式として束縛する。エラー文言は
+//! 固定文言と入力された名前だけで、他テナントの存在・件数・行 id を含めない。
 
 use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::sql::allowlist::{

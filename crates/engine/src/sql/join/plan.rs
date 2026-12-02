@@ -1,31 +1,23 @@
-//! JOIN の束縛（実行計画の組み立て。Issue #925・#926・#1190、SQL-28・RLS-10、
-//! TASK-212）。
+//! JOIN の束縛（実行計画の組み立て。SQL-28・RLS-10、TASK-212）。
 //!
-//! 責務境界: `sql::allowlist::ValidatedJoin`（構造検証済み）を、スキーマに対して
-//! 列解決・型検証・外部結合の簡約・WHERE のプッシュダウン／残余の分離・側スキャン
-//! 投影の確定まで行い、[`JoinPlan`] を返す。走査・結合・集計といった行の処理は
-//! `sql::join::exec`／`residual`／`aggregate` の責務で、本モジュールは一切の行を
-//! 読まない（Describe＝`sql::join::describe_columns` もこの計画だけを使う）。
+//! `sql::allowlist::ValidatedJoin`（構造検証済み）を、列解決・型検証・外部結合の簡約・WHERE のプッシュダウン／
+//! 残余の分離・側スキャン投影の確定まで行い、[`JoinPlan`] を返す。行は一切読まない（走査・結合・集計は
+//! `exec`／`residual`／`aggregate`。Describe も `describe_columns` がこの計画だけを使う）。
 //!
 //! WHERE の意味論（`docs/design/multi-way-join.md`）:
-//! - WHERE を最上位の `AND` で conjunct に分解し、各 conjunct の「参照 relation 集合」と
-//!   「strict な relation 集合」（その relation が NULL 補完されているとき必ず偽に
-//!   なる relation）を求める。受理する葉はすべて NULL 入力で偽になる（strict）ため、
-//!   葉の strict 集合は参照集合と一致し、`AND` は和集合・`OR` は共通集合になる
+//! - 最上位の `AND` で conjunct に分解し、各 conjunct の「参照 relation 集合」と「strict な relation 集合」
+//!   （その relation が NULL 補完されているとき必ず偽になる relation）を求める。受理する葉はすべて
+//!   NULL 入力で偽になるため、葉の strict 集合は参照集合と一致し、`AND` は和集合・`OR` は共通集合になる
 //!   （relation を跨ぐ `OR` は strict ではない）。
-//! - strict な relation を NULL 補完しうる結合段は保存側フラグを落とす（外部結合の
-//!   簡約。落ちる行は必ずその述語で偽になるため結果は変わらない）。
-//! - 単一 relation で完結し列同士の比較を含まない conjunct は、その relation の
-//!   走査へプッシュダウンする（型解析・評価は単一テーブル経路を完全に共有する）。
-//!   それ以外は結合後に行単位で評価する残余（[`ResNode`]）になる。
-//! - 側を跨ぐ `列 = 列` の conjunct でキー化可能な型のものは、両列が初めて揃う段が INNER
-//!   なら、その段の結合キーへ昇格して残余から外す（Issue #1834・`where_promote`）。
-//!   空キー段（CROSS／カンマ）はハッシュ結合になり、出力行数上限は一致件数で判定される。
+//! - strict な relation を NULL 補完しうる結合段は保存側フラグを落とす（外部結合の簡約。結果は変わらない）。
+//! - 単一 relation で完結し列同士の比較を含まない conjunct は、その relation の走査へプッシュダウンする
+//!   （型解析・評価は単一テーブル経路と共有）。それ以外は結合後に行単位で評価する残余（[`ResNode`]）になる。
+//! - 側を跨ぐ `列 = 列` の conjunct でキー化可能な型のものは、両列が初めて揃う段が INNER なら、その段の
+//!   結合キーへ昇格して残余から外す（`where_promote`）。空キー段（CROSS／カンマ）の出力行数上限は一致件数で判定する。
 //!
-//! ON は `on_split` が結合キー／残余述語へ分類する（Issue #1829）。キー無しの段は NLJ で
-//! 実行し（Issue #1839）、両側保存が残るキー無し FULL だけ `0A000` で拒否する。残余述語（左のみ・右のみ・混在）は一致条件の一部として
-//! [`StepPlan`] の `on_*` へ束縛し、`exec::join_step` が評価する（Issue #1830）。
-//! ON 残余は WHERE の strict マスク簡約へは流さない（外部結合の保存側を消さないため）。
+//! ON は `on_split` が結合キー／残余述語へ分類する。キー無しの段は NLJ で実行し、両側保存が残るキー無し
+//! FULL だけ `0A000` で拒否する。残余述語は一致条件の一部として [`StepPlan`] の `on_*` へ束縛し、
+//! `exec::join_step` が評価する。ON 残余は WHERE の strict マスク簡約へ流さない（外部結合の保存側を消さないため）。
 
 use std::collections::HashMap;
 
