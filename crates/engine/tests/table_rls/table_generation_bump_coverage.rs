@@ -643,7 +643,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // PR #2867 レビュー対応で role.rs の行番号が +1 行移動したための追随（同じ理由で対象外）。
     // Issue #2232 の取り込み・メンバーシップ blob の版 3 追加で role.rs の行番号が +92 行移動（同じ理由で対象外）。
     // Issue #3573（`role_set_reachability_in_txn` の追加）で role.rs の行番号が +26 行移動したための追随（同じ理由で対象外）。
-    ("catalog/role.rs", 1518),
+    ("catalog/role.rs", 1511),
     // Issue #3573（`sql/cursor_recheck/tests.rs`）: 持ち越したカーソルの再検査の単体テスト。ロール行・ACL・ビュー・
     // ポリシー等のカタログ表への種まきと確定だけを行う `#[cfg(test)]` 内の補助で、行・スキーマ定義を書かず
     // `table_generation` に影響しないため世代 bump は不要（同じ理由で対象外）。
@@ -670,7 +670,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #2238（users ファイルのブートストラップ `Storage::bootstrap_users_file`）と、それに伴う role.rs の
     // 行番号の移動への追随。ロール・マーカー・初期権限の専用表だけを書き、表の行・スキーマ・世代に影響しない
     // （同じ理由で対象外）。
-    ("catalog/role/bootstrap.rs", 599),
+    ("catalog/role/bootstrap.rs", 591),
     ("catalog/role/bootstrap/tests.rs", 42),
     // Issue #3581: `catalog/relation_revision/tests.rs` の 3 箇所（141・257・271）は `#[cfg(test)]` 内で、relation の
     // 「定義の版」の表（`relation_revision`・`relation_revision_counter`）または matview の drop を直接操作して
@@ -745,26 +745,26 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3554（`DROP SCHEMA ... CASCADE` の write txn 内本体 `drop_schema_cascade_gated_in_txn` の切り出し）:
     // 863 行は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。
-    ("catalog/namespace.rs", 889),
-    ("catalog/namespace.rs", 792),
-    ("catalog/namespace.rs", 827),
-    ("catalog/namespace.rs", 1124),
-    ("catalog/namespace.rs", 1428),
-    ("catalog/namespace.rs", 1544),
-    ("catalog/sequence.rs", 2245),
-    ("catalog/sequence.rs", 2263),
-    ("catalog/sequence.rs", 2309),
-    ("catalog/sequence.rs", 2344),
-    ("catalog/sequence.rs", 2365),
-    ("catalog/sequence.rs", 2385),
-    ("catalog/sequence.rs", 2526),
-    ("catalog/sequence.rs", 3074),
-    ("catalog/sequence.rs", 3164),
-    ("catalog/sequence.rs", 3204),
-    ("catalog/sequence.rs", 3257),
-    ("catalog/sequence.rs", 3525),
-    ("catalog/sequence.rs", 3571),
-    ("catalog/sequence.rs", 3838),
+    ("catalog/namespace.rs", 887),
+    ("catalog/namespace.rs", 790),
+    ("catalog/namespace.rs", 825),
+    ("catalog/namespace.rs", 1122),
+    ("catalog/namespace.rs", 1426),
+    ("catalog/namespace.rs", 1542),
+    ("catalog/sequence.rs", 2237),
+    ("catalog/sequence.rs", 2255),
+    ("catalog/sequence.rs", 2301),
+    ("catalog/sequence.rs", 2336),
+    ("catalog/sequence.rs", 2357),
+    ("catalog/sequence.rs", 2377),
+    ("catalog/sequence.rs", 2518),
+    ("catalog/sequence.rs", 3066),
+    ("catalog/sequence.rs", 3156),
+    ("catalog/sequence.rs", 3196),
+    ("catalog/sequence.rs", 3249),
+    ("catalog/sequence.rs", 3517),
+    ("catalog/sequence.rs", 3563),
+    ("catalog/sequence.rs", 3830),
 ];
 
 /// `recovery/commit_boundary.rs` の `pub(crate) fn`/`pub fn` シグネチャを
