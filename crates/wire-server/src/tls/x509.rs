@@ -1,72 +1,22 @@
 //! X.509 証明書（RFC 5280 §4.1）の最小パースと、TLS 1.3 `Certificate`
-//! ハンドシェイクメッセージ（RFC 8446 §4.4.2）の組み立て
-//! （TASK-228・WIRE-9・HTTP-10 ポインタ。Issue #963・親 #941）。
+//! ハンドシェイクメッセージ（RFC 8446 §4.4.2）の組み立て。
 //!
-//! [`super::pem::load_certificate_chain_file`]（Issue #962）が返す DER 列を
-//! 起動時に最小限パースして自己整合性（validity・葉の SPKI 公開鍵）を
-//! 検査し、[`super::handshake::Certificate`]（Issue #953）へ組み立てる。
-//! 証明書チェーンを実際にハンドシェイクへ載せる状態機械（#965）・接続への
-//! 結線（#966 以降）・CLI からの起動時呼び出し（#967）はいずれも本モジュール
-//! の対象外である。
+//! [`super::pem::load_certificate_chain_file`] が返す DER 列を起動時にパースして
+//! 自己整合性（validity・葉の SPKI 公開鍵）を検査し、[`super::handshake::Certificate`]
+//! へ組み立てる。公開鍵の導出は対象外で、導出済みの期待公開鍵（`&[u8; 32]`）を葉の
+//! SPKI 公開鍵と照合するところまでを担う。スコープ外: 証明書署名の検証（クライアント
+//! の責務）、extensions と Name の属性値の意味解釈（構文までは検査）、パス構築。
 //!
-//! ## 秘密鍵側の公開鍵との照合について（接続点・seam）
+//! 拒否理由を決定的にするため次の順で判定する: (1) DER 長の上限
+//! （[`MAX_CERTIFICATE_DER_LEN`]。確保より前）、(2) [`super::der::validate_structure`]
+//! による TLV 全体の整形式・DER 正規形（時刻型の違反は `InvalidTime`、他は
+//! `Malformed`）、(3) `Certificate` の 3 要素構造（後続バイトは拒否）、(4)
+//! `tbsCertificate` の各フィールド、(5) 内外の `signatureAlgorithm` の DER バイト列
+//! 一致（RFC 5280 §4.1.1.2）、(6) `signatureValue` の形状。validity は**全証明書**を
+//! 注入された `now_unix_secs` で検査し、葉の SPKI 公開鍵照合は**先頭のみ**に適用する。
 //!
-//! Ed25519 の秘密鍵 seed から公開鍵を導出する処理（SHA-512 とスカラー倍算）
-//! は本モジュールの対象外であり、#961 が担う。本モジュールは
-//! 「導出済みの期待公開鍵」を `&[u8; 32]` として引数で受け取り、葉証明書の
-//! SPKI 公開鍵と照合するところまでを担う。実際の起動時失敗化（鍵ファイル
-//! 読み込み → 公開鍵導出 → 本モジュールでの照合 → 不一致ならプロセスを
-//! 起動失敗させる、という一連の組み立て）は #967 の担当である。
-//!
-//! ## スコープ外
-//!
-//! - 証明書署名そのものの検証（発行者鍵の検証はクライアントの責務であり、
-//!   本サーバーが自己整合性チェックとして検証するのは #961 の
-//!   `CertificateVerify` 用の鍵一致のみ）
-//! - SAN・ホスト名・keyUsage・basicConstraints 等 extensions の意味解釈
-//!   （各 `Extension` の `extnID`／`critical`／`extnValue` の構文と
-//!   `extnID` の重複までは検査するが、`extnValue` の中身は解釈しない。
-//!   空の subject と subjectAltName の整合も検査しない）
-//! - issuer/subject `Name` の属性値の意味解釈（`RDNSequence`・`SET OF`
-//!   の DER 順序・`AttributeTypeAndValue` の構文までは検査する）
-//! - 中間証明書どうしの issuer/subject 連結検査・パス構築（RFC 8446
-//!   §4.4.2 は後続証明書の順序を SHOULD とするに留まるため、本モジュールは
-//!   チェーン先頭が葉であることのみを前提にする）
-//!
-//! ## パース手順（拒否理由が決定的に決まるよう、この順序で判定する）
-//!
-//! 1. 証明書 DER 長の上限検査（[`MAX_CERTIFICATE_DER_LEN`]）。確保より前に
-//!    判定する
-//! 2. [`super::der::validate_structure`] による TLV 全体の整形式・入れ子
-//!    深さ上限・universal 型ごとの primitive/constructed の別と primitive
-//!    値の DER 正規形（`BIT STRING`・`INTEGER`・OID・時刻型・文字列型等）の
-//!    検証（時刻型の違反は `InvalidTime`、それ以外は `Malformed`）
-//! 3. `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
-//!    signatureValue BIT STRING }`（後続バイトは拒否）
-//! 4. `tbsCertificate` の各フィールドを順に読む（version → serialNumber →
-//!    signature → issuer → validity → subject → subjectPublicKeyInfo →
-//!    任意の unique ID／extensions）。version は v3 のみ、serialNumber は
-//!    正の整数・20 オクテット以下・最小符号化、issuer/subject は
-//!    `RDNSequence` の構文と `SET OF` の DER 順序（issuer は空を拒否）、
-//!    SPKI は AlgorithmIdentifier の構造（OID の整形式性・parameters
-//!    高々 1 個）と subjectPublicKey BIT STRING の形状、unique ID は
-//!    BIT STRING の形状、extensions は wrapper と各 `Extension` の構文・
-//!    `extnID` の重複を検査する
-//! 5. `tbsCertificate.signature` の AlgorithmIdentifier 構造検査と、外側
-//!    `signatureAlgorithm` との DER バイト列一致（RFC 5280 §4.1.1.2）
-//! 6. `signatureValue` BIT STRING の形状検査（未使用ビット数 0〜7・
-//!    署名データが 1 バイト以上・未使用ビットの 0 埋め）
-//!
-//! validity（notBefore／notAfter）はチェーン内の**全証明書**に対して
-//! 現在時刻（呼び出し元が注入する `now_unix_secs`）で検査する。葉の SPKI
-//! 公開鍵照合はチェーンの**先頭のみ**に適用する。
-//!
-//! ## 定数時間性
-//!
-//! 証明書の内容は公開データであり秘密ではないため、DER 構造・時刻値・
-//! アルゴリズム OID による分岐は問題ない。唯一の秘密由来の値は期待公開鍵
-//! （導出元は秘密鍵だが公開鍵自体は公開値）であり、その比較のみ
-//! [`super::hkdf::ct_eq`]（定数時間比較）を使う。
+//! 定数時間性: 証明書の内容は公開データのため DER 構造・時刻値・OID による分岐は
+//! 問題ない。期待公開鍵（公開値）の比較のみ [`super::hkdf::ct_eq`] を使う。
 
 use std::fmt;
 use std::path::Path;
@@ -295,11 +245,9 @@ fn validate_algorithm_identifier_structure(tlv_value: &[u8]) -> Result<(), X509E
 
 /// serialNumber INTEGER（RFC 5280 §4.1.2.2）が「正の整数」「20 オクテット
 /// 以下」「最小符号化（不要な先頭 0x00 オクテットを持たない）」であることを
-/// 検査する。`serial.is_empty()` のみの検査では負数・ゼロ・21 オクテット
-/// 以上・非最小符号化（例: 先頭が `0x00 0x7f...` のように不要な `0x00` を
-/// 持つ）を受理してしまい、本パーサが起動時に通した証明書が RFC 5280
-/// 準拠の TLS クライアント側パーサからは不正として拒否されうる
-/// （Issue #963 レビュー指摘）。
+/// 検査する。空でないことだけでは負数・ゼロ・21 オクテット以上・非最小符号化
+/// （先頭が `0x00 0x7f...` のように不要な `0x00` を持つ）を受理してしまい、
+/// RFC 5280 準拠のクライアントが不正として拒否しうる証明書を通すため。
 fn validate_serial_number(serial: &[u8]) -> Result<(), X509Error> {
     let (&first, rest) = serial.split_first().ok_or(X509Error::Malformed)?;
     // DER INTEGER の最上位ビットが立っていれば負数。RFC 5280 は
@@ -340,28 +288,18 @@ fn validate_oid_content(oid: &[u8]) -> Result<(), X509Error> {
     }
 }
 
-/// `Name ::= CHOICE { rdnSequence RDNSequence }`・
-/// `RDNSequence ::= SEQUENCE OF RelativeDistinguishedName`・
-/// `RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue`・
-/// `AttributeTypeAndValue ::= SEQUENCE { type OBJECT IDENTIFIER, value ANY }`
-/// という RFC 5280 §4.1.2.4 の構文を検査する。`validate_structure`
-/// （[`super::der`]）は universal 型の primitive/constructed 制約は
-/// 全階層で検査するが、「この階層に現れるべきタグは SET か」「SET の
-/// 中身は OID+ANY の SEQUENCE か」というタグ固有の構造までは検査しない
-/// ため、RDN を表す SET を別の型に、AttributeTypeAndValue を型無しの
-/// 値だけに置き換えた不正 DER が issuer/subject Name として受理されて
-/// しまっていた（PR #1036 codex-review P1 指摘）。値（`value ANY`）の
-/// 意味・文字列型としての妥当性は解釈しない（モジュール doc
-/// 「スコープ外」参照）。本関数は RDNSequence が 0 個の
-/// RelativeDistinguishedName を持つこと（空の Name）を構文上は受理し、
-/// 空を許すかどうかはフィールドごとに呼び出し元が判定する（issuer は
-/// [`parse_certificate`] で空を拒否し、subject は空を許容する）。
+/// RFC 5280 §4.1.2.4 の `Name`（`RDNSequence` → `SET SIZE (1..MAX) OF
+/// AttributeTypeAndValue` → `SEQUENCE { type OBJECT IDENTIFIER, value ANY }`）
+/// の構文を検査する。`validate_structure`（[`super::der`]）は primitive/
+/// constructed 制約しか見ず、「この階層は SET か」「SET の中身は OID+ANY の
+/// SEQUENCE か」というタグ固有の構造は見ないため、ここで検査する。値
+/// （`value ANY`）の意味は解釈しない（モジュール doc「スコープ外」参照）。
 ///
-/// あわせて、`RelativeDistinguishedName` は `SET OF` であるため、DER
-/// （X.690 §11.6）が要求する「各要素の符号化バイト列の昇順」も検査し、
-/// 隣接する `AttributeTypeAndValue` の符号化が降順になっている非正規
-/// （BER）表現を拒否する（PR #1036 codex-review P1 指摘）。比較の詳細は
-/// [`set_of_elements_in_der_order`] を参照。
+/// `RelativeDistinguishedName` は `SET OF` なので、DER（X.690 §11.6）が要求する
+/// 各要素の符号化バイト列の昇順も検査し、降順の非正規（BER）表現を拒否する
+/// （[`set_of_elements_in_der_order`] 参照）。空の Name は構文上は受理し、
+/// 許すかどうかは呼び出し元が判定する（issuer は [`parse_certificate`] で拒否し、
+/// subject は許容する）。
 fn validate_name_structure(name_value: &[u8]) -> Result<(), X509Error> {
     let mut rdn_sequence = DerReader::new(name_value);
     while !rdn_sequence.is_empty() {
@@ -428,8 +366,7 @@ fn validate_bit_string_shape(value: &[u8]) -> Result<(), X509Error> {
 /// 内容が 1 バイト以上あることを要求する。0 ビットの BIT STRING が構文上
 /// 正当でも意味を持たないフィールド（`signatureValue`・SPKI の
 /// `subjectPublicKey`）に使い、葉・中間を問わず全証明書へ同じ検査を
-/// 適用する単一の入口とする（PR #1036 codex-review P1 指摘: SPKI の
-/// BIT STRING は従来、葉だけが `check_leaf_public_key` で検査されていた）。
+/// 適用する単一の入口とする。
 /// DER 形状の部分は [`super::der::validate_bit_string`] と同一実装で、
 /// universal の `BIT STRING` であるこれらのフィールドでは手順 2 で既に
 /// 検査済みのため、ここでの再判定は防御的なものにとどまる。
@@ -452,8 +389,7 @@ fn validate_non_empty_bit_string(value: &[u8]) -> Result<(), X509Error> {
 /// extnValue OCTET STRING }`（RFC 5280 §4.1）の構文を満たすことを
 /// [`validate_extension_syntax`] で検査する。`extnID` の既知 OID 判定・
 /// `extnValue` の中身（SAN・keyUsage 等）の意味解釈は本モジュールの
-/// 対象外のまま変えない（モジュール doc「スコープ外」参照。PR #1036
-/// codex-review P1 指摘）。
+/// 対象外（モジュール doc「スコープ外」参照）。
 fn validate_extensions_wrapper(wrapper_value: &[u8]) -> Result<(), X509Error> {
     let mut wrapper_reader = DerReader::new(wrapper_value);
     let extensions_value = wrapper_reader
@@ -599,8 +535,7 @@ fn parse_certificate(der_bytes: &[u8]) -> Result<ParsedCertificate, X509Error> {
         .map_err(|_| X509Error::Malformed)?;
     validate_name_structure(issuer_value)?;
     // RFC 5280 §4.1.2.4: issuer は空でない DN を含まなければならない
-    // （MUST）。RDN が 0 個の空の issuer は fail-closed に拒否する
-    // （PR #1036 codex-review P1 指摘）。
+    // （MUST）。RDN が 0 個の空の issuer は fail-closed に拒否する。
     if issuer_value.is_empty() {
         return Err(X509Error::Malformed);
     }
@@ -643,11 +578,9 @@ fn parse_certificate(der_bytes: &[u8]) -> Result<ParsedCertificate, X509Error> {
     }
     // SPKI 側の AlgorithmIdentifier も tbsCertificate.signature／外側
     // signatureAlgorithm と同じ構造検査を通す（OID の整形式性・parameters
-    // 高々 1 個・余剰要素なし）。葉証明書では後続の check_leaf_public_key が
-    // Ed25519 OID 完全一致・parameters 不在を要求するため結果的に多くの
-    // 不正形を拒否できていたが、中間証明書にはその検査が無く、切り詰められた
-    // OID や複数の余剰 TLV を含む不正な AlgorithmIdentifier がそのまま
-    // 受理されていた（Issue #963 レビュー指摘）。
+    // 高々 1 個・余剰要素なし）。葉は後続の check_leaf_public_key が Ed25519
+    // OID 完全一致・parameters 不在を要求するが、中間証明書にはその検査が
+    // 無いため、ここで共通に拒否する。
     validate_algorithm_identifier_structure(spki_alg_tlv.value)?;
     let mut spki_alg_reader = DerReader::new(spki_alg_tlv.value);
     let spki_oid = spki_alg_reader
@@ -662,15 +595,14 @@ fn parse_certificate(der_bytes: &[u8]) -> Result<ParsedCertificate, X509Error> {
     // 0〜7・未使用ビットの 0 埋め）は手順 2 の validate_structure が葉・中間を
     // 問わず検査済みで、違反はそこで Malformed になる。ここでは DER としては
     // 正当だが鍵として意味を持たない「内容 0 バイト」を葉・中間とも
-    // InvalidPublicKey として拒否する（PR #1036 codex-review P1 指摘: 従来は
-    // 葉だけが check_leaf_public_key で検査されていた）。
+    // InvalidPublicKey として拒否する。
     validate_non_empty_bit_string(spki_key_bits).map_err(|_| X509Error::InvalidPublicKey)?;
 
     // 任意の issuerUniqueID [1]／subjectUniqueID [2]／extensions [3]。
     // 意味は解釈しないが、存在すれば BIT STRING の形状（unique ID）・
     // 単一 SEQUENCE で後続データが無いこと（extensions wrapper）・各
     // Extension の extnID／critical／extnValue の構文という ASN.1 の
-    // 外形は検査する（PR #1036 codex-review P1 指摘）。
+    // 外形は検査する。
     if let Some(issuer_unique_id) = tbs.read_optional(TAG_ISSUER_UNIQUE_ID_IMPLICIT) {
         validate_bit_string_shape(issuer_unique_id)?;
     }
@@ -981,8 +913,7 @@ mod tests {
         );
     }
 
-    // SET OF の DER 順序判定: 昇順・等値は受理し、降順は拒否する
-    // （PR #1036 codex-review P1 指摘の回帰）。
+    // SET OF の DER 順序判定: 昇順・等値は受理し、降順は拒否する。
     #[test]
     fn set_of_elements_in_der_order_accepts_ascending_and_equal_rejects_descending() {
         let cn = [0x30, 0x07, 0x06, 0x03, 0x55, 0x04, 0x03, 0x05, 0x00];
@@ -993,7 +924,7 @@ mod tests {
     }
 
     // 各 Extension の構文検査（extnID・任意の critical・必須の extnValue・
-    // 余剰要素なし）を単体で固定する（PR #1036 codex-review P1 指摘の回帰）。
+    // 余剰要素なし）を単体で固定する。
     #[test]
     fn validate_extension_syntax_accepts_rfc5280_shapes_and_rejects_others() {
         let oid = [0x06, 0x03, 0x55, 0x1d, 0x0f];
@@ -1371,8 +1302,7 @@ mod tests {
         );
     }
 
-    // 内容の存在まで要求する BIT STRING（signatureValue・SPKI）の共通検査
-    // （PR #1036 codex-review P1 指摘の回帰）。
+    // 内容の存在まで要求する BIT STRING（signatureValue・SPKI）の共通検査。
     #[test]
     fn validate_non_empty_bit_string_requires_content_and_valid_shape() {
         assert!(validate_non_empty_bit_string(&[0x00, 0x01]).is_ok());

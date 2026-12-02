@@ -1,15 +1,10 @@
 //! `wire-server verify` サブコマンドの引数解釈・報告の整形・終了コード対応
-//! （Issue #2156・RECOVER-13 (6) のポインタ。親 #2154。検査本体は
-//! `engine::storage::Storage::verify_integrity`／`ReadOnlyStorage::verify_integrity`）。
-//!
-//! 責務境界: untrusted な CLI 文字列を検証済みの [`VerifyArgs`] に変換し、engine が返す
-//! [`IntegrityReport`] を「安定したテキスト行」と終了コードへ対応づけるまで。DB を開いて検査を
-//! 呼ぶのは `main.rs::run_verify`（`restore_opt::verify_db`）、復元後の検査は [`crate::restore_opt`] が同じ [`classify`]・
+//! （検査本体は engine の `verify_integrity`）。untrusted な CLI 文字列を
+//! [`VerifyArgs`] に変換し、[`IntegrityReport`] を安定したテキスト行と終了コード
+//! へ対応づける。復元後の検査（[`crate::restore_opt`]）も同じ [`classify`]・
 //! [`render`] を使う（終了コードと出力形式の唯一の定義）。
 //!
-//! # 終了コード規約
-//!
-//! `backup` と共有する 0〜3 の意味は変えず、検査結果には重ならない 4・5 を割り当てる。
+//! 終了コード: `backup` と共有する 0〜3 の意味は変えず、検査結果には重ならない 4・5 を割り当てる。
 //!
 //! | コード | 意味 |
 //! | ---- | ---- |
@@ -20,13 +15,11 @@
 //! | 4 | 矛盾あり（Error が 1 件以上。Incomplete が同時にあっても 4） |
 //! | 5 | 検査できなかった項目だけがある（Incomplete のみ。整合とは報告しない） |
 //!
-//! # 出力形式
-//!
-//! 標準出力に `key=value` 形式の行を出す（空白区切りの語・値は英数字と `_./:-` のみに限る）。
+//! 出力形式: 標準出力に `key=value` 形式の行を出す（空白区切りの語・値は英数字と `_./:-` のみに限る）。
 //! 先頭は `status=consistent|inconsistent|incomplete`、続いて走査数と重大度別の総件数、
 //! `findings_truncated=true|false`、(種類, 表) ごとの `finding code=<kind.code()> severity=<..>
-//! table=<表の識別または -> count=<件数>` 行。行の値・キーの値・テナント名は報告に含まれない
-//! （engine の報告がもともと持たない）。表の識別は念のため許可文字以外を `?` に置換して出す。
+//! table=<表の識別または -> count=<件数>` 行。行の値・キーの値・テナント名は報告に含まれない。
+//! 表の識別は念のため許可文字以外を `?` に置換して出す。
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

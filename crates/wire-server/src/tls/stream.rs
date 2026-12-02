@@ -1,67 +1,24 @@
-//! TLS 1.3 ハンドシェイク完了後の pg wire バイトストリーム（Issue #966）。
-//!
-//! `handshake::handle_connection_inner` が `SSLRequest` への `'S'` 応答・
-//! [`super::server_handshake::perform_server_handshake`] 完了後に、生の
-//! `TcpStream` を [`TlsStream::new`] でラップして返す。以後の
-//! `negotiate_startup`・認証・簡易/拡張クエリ・COPY・拒否応答は、
-//! 平文接続と同じロジックのまま `crate::wire_stream::WireStream` の
-//! オブジェクトとしてこのストリームを扱う（型を広げるだけで分岐・応答内容は
-//! 一切変えない。`handshake` モジュールドキュメント参照）。
-//!
-//! # 読み取り方式（push 型。受入基準 4 の要）
-//!
-//! [`super::record::read_record`]（`read_exact` を使う pull 型）ではなく、
-//! [`super::record::RecordBuffer::feed`]／[`next_record`] を使う push 型で
-//! 実装する。`handshake::read_next_frame_header` は明示トランザクションが
-//! `Active` の間、`WouldBlock`/`TimedOut` を受けても同じストリームで読み
-//! 直す契約（SQL-31・TASK-221）を持つため、pull 型でレコード途中の
-//! タイムアウトに遭遇すると既に読み込んだ部分バイト列が失われ TLS
-//! ストリームの復号状態が壊れる。push 型なら `inner.read` が返した生
-//! バイト列を [`RecordBuffer`] へ蓄積するだけなので、途中のタイムアウトで
-//! 呼び出しをまたいでも取りこぼしがない。
-//!
-//! # 入力終端（EOF）の契約
-//!
-//! `read` が `Ok(0)` を返すのは相手の `close_notify` を受信した後に限る。
-//! `close_notify` なしで生ソケットが EOF になった場合は、部分レコードが
-//! 残っていれば `InvalidData`（truncation）、レコード境界なら
-//! `UnexpectedEof` を返し、いずれもストリームを失敗状態に固定する
-//! （以後の `read`／`write` は常にエラー。fail-closed）。
-//!
-//! # 緊急応答（RECOVER-6）との関係（Issue #1080）
-//!
-//! `WireStream::emergency_channel` は `None` を返す（平文の緊急応答
-//! バイト列が生ソケットへ直接書かれて TLS レコードへ混入するのを防ぐ
-//! ため）。緊急応答の登録は [`WireStream::emergency_response_channel`]
-//! の上書き実装（[`TlsStream`] の [`WireStream`] 実装）が担う: 呼び出し
-//! 時点の [`TlsSession::seal_application_data_detached`]（[`super::
-//! record_protection::Sealer::seal_detached`] へ委譲。シーケンス番号を
-//! 消費しない「detached seal」）で緊急応答を 1 個の TLS レコードへ
-//! 暗号化し、直列化した暗号文を平文の代わりに [`WireStream::
-//! emergency_channel`]（`self.inner`。生 `TcpStream`）へ渡す。
-//!
-//! ## nonce 再利用の防止（不変条件）
-//!
-//! detached seal した緊急応答レコードと、panic が起きなかった場合の
-//! 次の通常応答レコードは同じ nonce（同じ送信 seq）を使う。安全なのは
-//! 「両者のうち高々一方しか実際には送出されない」ことが保証されるため:
-//! 登録ブロックの間 `stream` は `&mut` で排他借用されており通常送信は
-//! 起きない。緊急応答を書く条件を満たした場合（commit-pending 世代が、
-//! スタック上の armed な `ResponseBoundaryGuard` の世代と一致するとき）、
-//! その guard の `Drop` は `should_abort` により必ず `std::process::
-//! abort()` する（`engine::recovery::commit_boundary`・RECOVER-5。panic
-//! フックの外側で常に効く安全弁で、フックの登録有無に依存しない）ため、
-//! 以後の通常送信は起きない。`wire-server` バイナリではこれに加えて
-//! `engine::recovery::fail_fast`（RECOVER-8）がプロセス全体の panic を
-//! 網羅的に fail-fast させる。**将来この区間の panic を abort せず捕捉
-//! して処理を継続する変更を入れると、この不変条件が壊れて nonce 再利用
-//! になる**（[`super::record_protection::Sealer::seal_detached`] の
-//! doc も参照）。
-//!
-//! seal・直列化・`try_clone` のいずれかが失敗した場合、または `failed`
-//! （既にこの接続が破損済み）の場合は `None`（登録しない＝接続断のみへ
-//! 縮退。fail-closed）。詳細は `docs/design/tls-wire-connection.md`
-//! 「緊急応答（RECOVER-6）との関係」節。
+//! TLS 1.3 ハンドシェイク完了後の pg wire バイトストリーム。生の `TcpStream` を
+//! [`TlsStream::new`] でラップし、`WireStream` として平文接続と同じロジックで扱う。
+//! - 読み取りは push 型（[`super::record::RecordBuffer::feed`]／[`next_record`]）。
+//!   `handshake::read_next_frame_header` は `WouldBlock`/`TimedOut` 後に同じ
+//!   ストリームで読み直す契約を持ち、pull 型だとレコード途中のタイムアウトで
+//!   読み込み済みバイトが失われ復号状態が壊れる。
+//! - EOF: `read` が `Ok(0)` を返すのは相手の `close_notify` 受信後に限る。なしの
+//!   EOF は部分レコードがあれば `InvalidData`、境界なら `UnexpectedEof` を返し、
+//!   ストリームを失敗状態に固定する（以後の `read`／`write` は常にエラー）。
+//! - 緊急応答（RECOVER-6）: `WireStream::emergency_channel` は `None`（平文が TLS
+//!   レコードへ混入するのを防ぐ）。`emergency_response_channel` が
+//!   [`TlsSession::seal_application_data_detached`]（シーケンス番号を消費しない
+//!   detached seal）で暗号化した 1 レコードを `self.inner` へ渡す。失敗・破損済みなら
+//!   `None`（接続断のみへ縮退。fail-closed）。詳細は `docs/design/tls-wire-connection.md`。
+//! - nonce 再利用の防止（不変条件）: detached seal した緊急応答と、panic しなかった
+//!   場合の次の通常応答は同じ nonce（同じ送信 seq）を使うため、高々一方しか送出
+//!   されないことが前提になる。登録中は `stream` が `&mut` 排他で通常送信は起きず、
+//!   緊急応答を書く条件（commit-pending 世代が armed な `ResponseBoundaryGuard` の
+//!   世代と一致）では guard の `Drop` が必ず `std::process::abort()` する
+//!   （RECOVER-5）。**この区間の panic を abort せず捕捉して継続する変更を入れると
+//!   nonce 再利用になる**（`Sealer::seal_detached` 参照）。
 
 use std::io::{self, Read, Write};
 
@@ -141,10 +98,9 @@ impl<S: WireStream> TlsStream<S> {
     /// 同じストリームで読み直せるよう、内部状態は変更しない）。
     fn fill_from_inner(&mut self) -> io::Result<usize> {
         // 読み取り量を `rx` の残り容量（`RecordBuffer::remaining_capacity`）
-        // に絞る。固定 4096 バイトのまま読むと、相手が 1 レコードぶんの
-        // 本文を境界をまたいで連続送信してきた場合に `feed` が取り込み
-        // 切れない超過分（次のレコードの先頭バイト列）が生まれ、それを
-        // 捨てると次のレコードが破損する（レビュー指摘・#966）。
+        // に絞る。固定 4096 バイトだと `feed` が取り込み切れない超過分
+        // （次のレコードの先頭バイト列）が生まれ、捨てると次のレコードが
+        // 破損する。
         // `fill_from_inner` は `next_record` が `Ok(None)`（レコード未完成）
         // の場合にのみ呼ばれ、その時点で `rx` の使用量は必ず
         // `MAX_RECORD_WIRE_LEN` 未満のため、残り容量は常に 1 以上になる。
@@ -518,7 +474,7 @@ mod tests {
         // 分割して間に sleep を挟む（`TlsStream::write` を使うと 1 回の
         // `write_all` で送られてしまい、受け手側が必ず 1 回の `read` で
         // レコード全体を受け取れてしまうため、`WouldBlock` を意図的に
-        // 起こせない＝レビュー指摘: 元のテストは vacuous だった）。
+        // 起こせない）。
         let records = server_session
             .seal_application_data(b"across two reads")
             .expect("seal");
@@ -582,12 +538,10 @@ mod tests {
         panic!("read never completed despite repeated retries");
     }
 
-    /// レビュー指摘の回帰確認（Issue #966）: 1 レコードぶんの本文が複数回の
-    /// `read` にまたがって届き、かつその区切りが `RecordBuffer` の残り容量
-    /// ちょうどに来る場合でも、次のレコードの先頭バイト列を取りこぼさない
-    /// こと（`fill_from_inner` を固定長 4096 バイトのまま読んでいた旧実装
-    /// では、1 回の `read` が複数レコードにまたがった際に `feed` が
-    /// 取り込み切れなかった超過分を捨てており、次のレコードが破損した）。
+    /// 1 レコードぶんの本文が複数回の `read` にまたがって届き、かつその
+    /// 区切りが `RecordBuffer` の残り容量ちょうどに来る場合でも、次の
+    /// レコードの先頭バイト列を取りこぼさないこと（`feed` が取り込み
+    /// 切れなかった超過分を捨てると次のレコードが破損する）。
     #[test]
     fn read_does_not_drop_bytes_when_two_records_arrive_in_one_chunk_at_capacity_boundary() {
         let (mut server_sock, client_sock) = loopback_pair();
@@ -667,7 +621,7 @@ mod tests {
     /// バイトは `ContentType::Alert` = 0x15）が届く。
     /// 部分レコードを送った直後に相手が close_notify なしで切断した場合、
     /// 正常な EOF（`Ok(0)`）ではなくエラーとして扱い、以後の読み取りも
-    /// 失敗し続けること（truncation の fail-closed。PR #1056 レビュー指摘）。
+    /// 失敗し続けること（truncation の fail-closed）。
     #[test]
     fn truncated_record_at_eof_fails_closed_instead_of_clean_eof() {
         let (mut server_sock, client_sock) = loopback_pair();
