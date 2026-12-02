@@ -429,6 +429,7 @@ pub(crate) fn redact_row_conversion_error(e: SqlSurfaceError) -> SqlSurfaceError
         | E::QueryCanceled { .. }
         | E::UniqueViolation
         | E::ColumnReferenceWithoutFrom
+        | E::PreparedColumnVanished
         | E::ForeignKeyViolation
         | E::JsonPathEval(_)
         | E::JsonPathParse(_)

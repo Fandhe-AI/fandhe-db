@@ -1,77 +1,23 @@
-//! 密検索・疎検索の RRF（Reciprocal Rank Fusion）融合モジュール（TASK-103。対象ビヘイビア:
-//! SEARCH-1, SEARCH-3）。
+//! 密検索・疎検索の RRF（Reciprocal Rank Fusion）融合（TASK-103。SEARCH-1, SEARCH-3）。各リストの
+//! 順位から `weight / (k_const + rank)` を id ごとに加算する（スコアの大小は使わない）。storage とは結線しない。
 //!
-//! `kernel.rs`/`parallel_search.rs`（TASK-124・TASK-126）が提供する密検索 provider
-//! （[`crate::kernel::SearchProvider`]）と、`sparse.rs`（TASK-102）が提供する疎検索
-//! （[`crate::sparse::SparseIndex`]）は独立に存在する。本モジュールはその 2 系統を
-//! RRF（公知のランク融合手法。各リストの順位を使い `weight / (k_const + rank)` を
-//! id ごとに加算する。スコアの大小そのものは使わない）で統合する、純粋関数的な層と
-//! して追加する。
+//! 可視性（RLS 相当のテナント境界）はこの層より上で完結する前提で、[`hybrid_search`] の `input` は
+//! 呼び出し元が可視行のみへ縮約済みであることを契約とする。縮約を型で強制できない `sparse_index`・
+//! `provider` は fail-closed で扱う。
+//! - 疎側: 統計・候補選出を `visible_ids` へ縮約する [`crate::sparse::SparseIndex::search_within`] を
+//!   呼ぶ（`search()` の事後フィルタでは不可視文書が Top-k 枠を占有する経路を防げない）。
+//! - 密側: 戻り値に可視集合外の id が 1 件でもあれば除外せず [`HybridError::ProviderResultRejected`]
+//!   で全体を拒否する（事後フィルタでは件数差から不可視データの有無が漏れる）。
+//! - [`rrf_fuse`]: 入力長が `cfg.pool_depth()` 超は [`HybridError::TooManyCandidates`]、融合後の
+//!   加算が非有限なら [`HybridError::NonFiniteScore`] で拒否する。
 //!
-//! `sparse.rs` と同様に storage・catalog・policy とは結線しない。可視性判定（RLS 相当の
-//! テナント境界）はこの層より上（`core.rs` 相当）で完結している前提であり、
-//! [`hybrid_search`] へ渡す `input`（[`crate::kernel::SearchInput`]）は呼び出し元が
-//! あらかじめ可視行のみへ縮約済みであることを契約とする。ただし `sparse_index`
-//! （[`crate::sparse::SparseIndex`]）・`provider`（[`crate::kernel::SearchProvider`]
-//! trait object）はいずれも `SearchInput` と異なり構造的にその縮約を強制できない別個の
-//! オブジェクトのため、それぞれの検索結果を「同一の可視集合から構築されている／
-//! `input.ids` 外の id を返さない」という promissory な契約だけに委ねない。
-//! [`hybrid_search`] は密・疎双方のヒットを `input.ids`（可視集合）に含まれる id
-//! のみへ限定してから融合する（[`crate::kernel::SearchInput`] のドキュメントが同種の
-//! promissory な `is_visible` クロージャ規約から脱却した設計判断と同じ方向）。
-//! 疎側は `SparseIndex::search()`（インデックス全体を母数に統計・Top-k を計算する
-//! API）ではなく [`crate::sparse::SparseIndex::search_within`]（統計・候補選出
-//! そのものを `visible_ids` へ縮約する API）を呼ぶ（Issue #36 codex-review P0
-//! 指摘対応）: `search()` を事後フィルタするだけでは、不可視文書が Top-k の枠を
-//! 占有して可視文書を押し出す経路・不可視文書の内容が可視文書の順位へ影響する経路の
-//! いずれも防げない。
-//! 密側の `provider`（[`crate::kernel::SearchProvider`] trait object）は `input`
-//! （＝ `SearchInput { ids: input.ids, .. }`）に渡した可視 id のみを走査する契約だが、
-//! `provider` は型では「`input.ids` 外の id を返さない」ことを強制できない別個の
-//! オブジェクトである。疎側と同じ理由で事後フィルタ（黙って不可視 id を除外する）
-//! では不十分（2 回目の codex-review P0 指摘対応）: 不可視 id が `cfg.pool_depth()`
-//! の候補枠を占有していた場合、事後フィルタは可視ヒットを復元できず、検索結果の
-//! 件数差から不可視データの有無が外部へ漏れる（sparse 側の pool 占有問題と同型）。
-//! そのため [`hybrid_search`] は密側の戻り値に可視集合外の id が 1 件でも含まれて
-//! いたら、その分だけ除外するのではなく検索全体を [`HybridError::ProviderResultRejected`]
-//! で拒否する（`core.rs::EngineCore::search` の provider 結果検証と同じ
-//! fail-closed の方向）。
-//! [`rrf_fuse`] はさらに 2 種類のリソース安全性検証を行う（3 回目の codex-review P1
-//! 指摘対応）: (1) 融合前に各入力リストの長さが `cfg.pool_depth()` を超えないことを
-//! 検証し、契約違反の provider/index が巨大な結果を返した場合の無制限なメモリ・CPU
-//! 消費を防ぐ（[`HybridError::TooManyCandidates`]）。(2) 融合後の加算結果の有限性を
-//! 検証し、有限な重み（`dense_weight`/`sparse_weight`）同士の加算がオーバーフローして
-//! `+Inf` になった場合を検知する（[`HybridError::NonFiniteScore`]）。
-//! `VectorCore` trait への統合・SQL 表層統合・RLS 統合は後続タスクの管轄でありここでは扱わない。
+//! TASK-111（PLAN-1。関連: EXT-4）: ヒント（`path_hint`/`kind_hint`）を融合後スコアへの小さな加点に
+//! する [`BoostRule`]・[`apply_soft_boost`]・[`hybrid_search_boosted`]（一般化は [`crate::scoring_boost`]）。
+//! ハードフィルタにせず候補数は不変。ヒントは untrusted な LLM 出力のため、一致判定は部分文字列・
+//! 完全一致のみ（正規表現・glob 不使用）で、ヒント文字列・パスはエラー・ログへ含めない。
 //!
-//! TASK-111（対象ビヘイビア: PLAN-1。関連: EXT-4）: `query_planner.rs`（TASK-110）が
-//! 返す `QueryExpansion::path_hint`/`kind_hint` を、[`rrf_fuse`] 融合後の候補スコアへの
-//! 小さな加点として反映する「ソフトブースト」機構（[`BoostRule`]・[`apply_soft_boost`]・
-//! [`hybrid_search_boosted`]）を追加する。設計上の要点は「ハードフィルタ化しない」こと:
-//! ヒント一致は候補の除外・絞り込みには一切使わず、[`truncate(k)`](Vec::truncate) で
-//! 切り詰める**前**の融合済みプールへスコア加点のみを行い再順位付けする。候補集合の
-//! 要素数はブースト前後で不変（メタデータ一致ブーストの共通基盤として EXT-4 でも
-//! 再利用される設計であり、ヒント種別に依存しない `BoostRule` として実装する）。
-//! `path_hint`/`kind_hint` は LLM 由来の untrusted 出力のため、一致判定
-//! （[`path_hint_matches`]/[`kind_hint_matches`]）は部分文字列一致・完全一致のみに
-//! 限定し、正規表現・glob は使わない（ReDoS の余地を作らない）。ヒント文字列・パスの
-//! 内容自体は本モジュールのエラー・ログへ含めない。
-//!
-//! TASK-148（対象ビヘイビア: EXT-4。ポインタ: `docs/spec/05-tasks.md` TASK-148・
-//! `docs/spec/04-behavior/extensions.md` EXT-4）: [`crate::scoring_boost`] が本モジュールの
-//! [`BoostRule`]/[`apply_soft_boost`] を一般化する（加点の意味論そのものは本モジュールへ
-//! 一元化したまま変更しない。詳細は `scoring_boost.rs` モジュールドキュメント参照）。
-//!
-//! Issue #2136（SEARCH-17・TASK-327 ポインタ。親 Issue #2135）: 融合結果 [`HybridHit`] に
-//! 系統別の実効順位（`dense_rank`・`sparse_rank`）を保持する。融合スコアと出力順は
-//! 変えない。投影（SQL・NoSQL 表層）での取り出しは別 Issue の担当である。
-//!
-//! Issue #2116（SEARCH-12 ポインタ。親 #2111）: 疎側をクエリ構文（フレーズ・`or`・除外・前方一致）
-//! で評価する crate 内部入口 [`hybrid_search_with_text_query`] を追加した。公開の
-//! [`hybrid_search`]／[`hybrid_search_boosted`]／[`hybrid_search_with_bm25`] は従来どおり検索語を
-//! 構文解釈しない（literal の bag-of-terms。意味・結果ともに不変）。構文を解釈するのは
-//! `sql::exec` が SQL の `HYBRID`／NoSQL の `hybrid.text` で呼ぶ場合だけで、`USING PLAN` の
-//! `search_terms` は literal 経路のままにする（設計記録 `docs/design/fulltext-query-syntax.md` D9）。
+//! 疎側をクエリ構文で評価する [`hybrid_search_with_text_query`] は crate 内部の SQL `HYBRID`／NoSQL
+//! `hybrid.text` 専用で、公開の `hybrid_search*` は検索語を構文解釈しない（`docs/design/fulltext-query-syntax.md` D9）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -90,19 +36,15 @@ use crate::text_query_limits::TextQueryLimits;
 /// （coding-rust.md「無制限確保禁止」）。
 pub(crate) const MAX_POOL_DEPTH: usize = 100_000;
 
-/// [`hybrid_search_boosted`] の境界同点グループ完全化（Issue #310・Issue #320）が
-/// 再取得（`fetch_k` を倍増しての再フェッチ）で終端確定を試みる際の `fetch_k` 上限
-/// （Issue #320 codex-review P1 指摘対応）。`pool_depth` 境界のグループが `fetch_k`
-/// 末尾まで同点で終端確定できない場合、位置ベースの `pool_depth` 件切り詰め
+/// [`hybrid_search_boosted`] の境界同点グループ完全化（Issue #310・Issue #320）が再取得
+/// （`fetch_k` を倍増しての再フェッチ）で終端確定を試みる際の `fetch_k` 上限。`pool_depth` 境界の
+/// グループが `fetch_k` 末尾まで同点で終端確定できない場合、位置ベースの `pool_depth` 件切り詰め
 /// （ID 昇順で最小 ID だけが生き残る id 依存）はせず、`fetch_k` を倍増して再取得する。
-/// この再取得は無制限には続けられない（coding-rust.md「無制限確保禁止」）ため、
-/// [`MAX_POOL_DEPTH`] を基準に上限を定める。[`MAX_POOL_DEPTH`] の 4 倍を絶対上限
-/// とし、これを [`rrf_fuse_with_limits`] の長さ上限にもそのまま使う（境界完全化で
-/// `fetch_k` を超えて保持することはないため、融合対象の長さ上限を `fetch_k` の
-/// 上限と揃えれば整合する）。可視集合が本上限より小さい構成では、通常の初期
-/// `fetch_k = pool_depth * 2` から可視集合の大きさに達するまで（本上限より先に）
-/// 倍増を繰り返す（可視集合サイズに達した時点で `exhaustive` が確定するため、
-/// それ以上の倍増は起こらない）。可視集合が本上限以上に大きい構成でのみ、
+/// この再取得は無制限には続けられない（coding-rust.md「無制限確保禁止」）ため、[`MAX_POOL_DEPTH`]
+/// の 4 倍を絶対上限とし、[`rrf_fuse_with_limits`] の長さ上限にもそのまま使う（境界完全化で
+/// `fetch_k` を超えて保持することはないため整合する）。可視集合が本上限より小さい構成では、
+/// 初期 `fetch_k = pool_depth * 2` から可視集合の大きさに達するまで倍増し、達した時点で
+/// `exhaustive` が確定するためそれ以上は倍増しない。可視集合が本上限以上に大きい構成でのみ、
 /// 倍増が本上限で打ち切られうる。
 pub(crate) const MAX_FETCH_K: usize = MAX_POOL_DEPTH * 4;
 
@@ -235,8 +177,8 @@ impl RrfConfig {
     }
 
     /// `tie_rank` を明示的に切り替えた新しい設定を返す（builder 風 API。他フィールドは
-    /// 検証済みのまま変更しない）。Issue #310 の規約変更を撤回する場合は
-    /// `with_tie_rank(TieRank::Positional)` で従来挙動へ 1 行で復帰できる。
+    /// 検証済みのまま変更しない）。`with_tie_rank(TieRank::Positional)` で位置順位の規約へ
+    /// 切り替えられる。
     pub fn with_tie_rank(mut self, tie_rank: TieRank) -> Self {
         self.tie_rank = tie_rank;
         self
@@ -294,39 +236,32 @@ pub enum HybridError {
     /// `provider_returning_hits_out_of_score_order_is_rejected` と対になる検証を、
     /// 本モジュールでも独立に行う（fail-closed）。
     UnsortedInput,
-    /// 融合対象の入力リスト（密・疎いずれか）に非有限スコア（NaN・Inf）が含まれていた、
-    /// または各リストの入力自体は有限でも RRF の融合（`weight / (k_const + rank)` の
-    /// 加算）結果が非有限（Inf）へオーバーフローした（3 回目の codex-review P1 指摘
-    /// 対応: `RrfConfig::new` は重みの有限性・正数のみを検証し上限は課さないため、
-    /// 密・疎双方の重みに極端に大きい値（例: `f64::MAX` 近傍）を指定し、同一 id が
-    /// 両リストの上位順位に現れると、個々の入力は有限でも加算後のスコアが `f64::MAX`
-    /// を超えて `+Inf` になりうる。融合前の入力検証だけでは検知できないため、
-    /// [`accumulate_ranked`] による加算後の `scores` にも同じ検証をかける）。
-    /// `f64::total_cmp` は NaN にもビットパターンに基づく全順序を与えてしまうため、
-    /// 有限性を確認しないまま [`UnsortedInput`](HybridError::UnsortedInput) の順序検証
-    /// （`is_sorted_desc_id_asc`）だけに頼ると、NaN が「たまたま」順序契約を満たす
-    /// ビットパターンで紛れ込んだ場合に検出できず、無意味な順位で融合されてしまう
-    /// （fail-open）。`core.rs::EngineCore::search` の provider 結果検証が「(2) スコア
-    /// 有限性 → (5) 順序」の順で先に有限性を確認するのと同じ理由・同じ順序で、
-    /// 本モジュールでも順序検証より先に入力の有限性を検知する（融合後の有限性検証は
-    /// 加算そのものが終わった後にしか行えないため、これとは別に行う）。
+    /// 融合対象の入力リスト（密・疎いずれか）に非有限スコア（NaN・Inf）が含まれていた、または
+    /// 入力自体は有限でも RRF の融合（`weight / (k_const + rank)` の加算）結果が非有限（Inf）へ
+    /// オーバーフローした。`RrfConfig::new` は重みの有限性・正数のみを検証し上限は課さないため、
+    /// 極端に大きい重み（例: `f64::MAX` 近傍）で同一 id が両リストの上位順位に現れると、個々の
+    /// 入力は有限でも加算後のスコアが `+Inf` になりうる。入力検証では検知できないため、
+    /// [`accumulate_ranked`] による加算後の `scores` にも同じ検証をかける。
+    /// `f64::total_cmp` は NaN にもビットパターンに基づく全順序を与えてしまうため、有限性を
+    /// 確認しないまま [`UnsortedInput`](HybridError::UnsortedInput) の順序検証
+    /// （`is_sorted_desc_id_asc`）だけに頼ると、NaN が順序契約を満たすビットパターンで紛れ込んだ
+    /// 場合に検出できず、無意味な順位で融合されてしまう（fail-open）。`core.rs::EngineCore::search`
+    /// の provider 結果検証が「(2) スコア有限性 → (5) 順序」の順で先に有限性を確認するのと同じ
+    /// 理由で、本モジュールも順序検証より先に入力の有限性を検知する（融合後の検証は加算後にしか
+    /// 行えないため別に行う）。
     NonFiniteScore,
-    /// 融合対象の入力リスト（密・疎いずれか）の長さが呼び出し元の指定する上限
-    /// （[`rrf_fuse`] からは `cfg.pool_depth()`、[`hybrid_search_boosted`] の境界
-    /// 同点グループ完全化からは再取得後の `fetch_k`。いずれも高々 [`MAX_FETCH_K`]）を
-    /// 超えていた（3 回目の codex-review P1 指摘対応）。以前は長さそのものを検証せず
-    /// 全件を [`is_sorted_desc_id_asc`]・重複検査（`BTreeSet` への全件挿入）に通して
-    /// いたため、契約違反の provider・呼び出し元が上限を大きく超える件数を返すと
-    /// その分だけ無制限にメモリ・CPU を消費できた（coding-rust.md「無制限確保禁止」
-    /// 違反）。融合前（有限性・ソート順・重複検査より先）に長さを検証し、超過は
+    /// 融合対象の入力リスト（密・疎いずれか）の長さが呼び出し元の指定する上限（[`rrf_fuse`] からは
+    /// `cfg.pool_depth()`、[`hybrid_search_boosted`] の境界同点グループ完全化からは再取得後の
+    /// `fetch_k`。いずれも高々 [`MAX_FETCH_K`]）を超えていた。契約違反の provider・呼び出し元が
+    /// 上限を大きく超える件数を返しても、その分のメモリ・CPU を消費しないよう（coding-rust.md
+    /// 「無制限確保禁止」）、融合前（有限性・ソート順・重複検査より先）に長さを検証し、超過は
     /// fail-closed に拒否する。
     TooManyCandidates { len: usize, max: usize },
     /// 密検索 `provider`（[`SearchProvider`] trait object）が、渡した
     /// `input.ids`（可視集合）に含まれない id を 1 件でも返した（provider 実装の
     /// 契約違反）。黙って不可視 id だけを除外すると、その id が `cfg.pool_depth()`
     /// の候補枠を占有していた場合に可視ヒットを復元できず、検索結果の件数・順位の
-    /// 差から不可視データの有無が外部へ漏れうる（2 回目の codex-review P0 指摘対応。
-    /// `crate::sparse::SparseIndex::search_within` が疎側で同じ問題を統計計算段階の
+    /// 差から不可視データの有無が外部へ漏れうる（`crate::sparse::SparseIndex::search_within` が疎側で同じ問題を統計計算段階の
     /// 縮約で防ぐのに対し、密側は provider を型で強制できないため契約違反の検出時点
     /// で検索全体を拒否する形で fail-closed を保つ。`core.rs::CoreError::ProviderResultRejected`
     /// と同じ設計方向）。
@@ -338,7 +273,7 @@ pub enum HybridError {
     /// 事後検知に頼ることになり fail-open な経路が広がる）。
     InvalidBoost,
     /// [`BoostRule::new`] に渡された `ids`（1 ルールの一致対象識別子集合）の要素数が
-    /// [`MAX_BOOST_IDS`] を超えた（TASK-111。PR #257 codex-review P2 指摘対応）。
+    /// [`MAX_BOOST_IDS`] を超えた（TASK-111）。
     /// [`InvalidBoost`](HybridError::InvalidBoost) は `amount` の値域検証専用の
     /// バリアントのため、`ids` のサイズ検証には別のバリアントを設ける（[`rrf_fuse`]
     /// の [`TooManyCandidates`](HybridError::TooManyCandidates) と同じ「アロケーション・
@@ -348,49 +283,26 @@ pub enum HybridError {
     /// （TASK-111）。[`rrf_fuse`] の [`TooManyCandidates`](HybridError::TooManyCandidates)
     /// と同じ「アロケーション・走査前に長さを検証する」順序を踏襲する。
     TooManyBoostRules { len: usize, max: usize },
-    /// ある候補（`total`。実際に一致した `rules` の加点合計）が、[`apply_soft_boost`]
-    /// がその候補に許容する加点合計の上限（`max`）以上だった（TASK-111。3 回目の
-    /// codex-review P1 指摘・cursor bot「Boost error contract is inconsistent」
-    /// 指摘対応、および PR #257 codex-review 指摘〔`max` を候補の元スコア込みで
-    /// 判定するよう修正〕対応）。`max` は候補ごとに異なりうる（[`soft_boost_confirm_cap`]
-    /// のドキュメント参照）: 候補の加点前スコア（`hit.score`）が
-    /// [`soft_boost_confirm_cap`] 未満の場合のみ、その上限から `hit.score`（候補の
-    /// 元スコア）を差し引いた残余を `max` として算出し、`hit.score` が
-    /// [`soft_boost_confirm_cap`] 以上の候補（元スコア単独で既に保証下限相当の
-    /// 近接順位級）はこの確定判定の対象外（本エラーを返さない）。
+    /// ある候補（`total`。実際に一致した `rules` の加点合計）が、[`apply_soft_boost`] がその候補に
+    /// 許容する加点合計の上限（`max`）以上だった（TASK-111）。
     ///
-    /// 過去の実装（2 回目の codex-review P1 指摘対応）は `max` を「その候補の
-    /// 実スコアから真の 1 位（融合プール `hits` の実際の最高スコア）までの差」
-    /// として候補ごとに算出しており、真の 1 位を追い越す加点を一律拒否していた。
-    /// しかしこれは近接順位を入れ替えるというソフトブースト本来の用途（PLAN-1 の
-    /// 意図）そのものを検索エラーにしてしまう過剰拒否だった: 既定 RRF の単一
-    /// チャネルでの実測順位差は僅か（例: 約 0.000264）であり、公開済み既定値
-    /// [`SOFT_BOOST_PER_MATCH`]（`0.0007`）を 1 件適用しただけの通常利用でも
-    /// この僅差を上回ってしまい `hybrid_search_boosted` が失敗していた。真の
-    /// 1 位を追い越して新たな 1 位になること自体は正常な結果であり拒否すべき
-    /// ではないため、`max` は実データの順位関係（真の 1 位との margin）とは無関係の
-    /// 絶対値（[`soft_boost_confirm_cap`]。`min(dense_weight, sparse_weight) /
-    /// (k_const + 1)`）とする。`MAX_BOOST_AMOUNT` は [`BoostRule::new`] 単体では
-    /// 「有限かつ極端でない」ことしか保証できず、実際にどこまで安全かは `cfg`
-    /// （[`RrfConfig`]）に依存するため、加点の適用時点（[`apply_soft_boost`]）で
-    /// `cfg` に対して動的に検証する。`min` を使うのは、重みが大きい方のチャネルが
-    /// クエリ不一致で空になるケース（`tests::
-    /// hybrid_search_boosted_rejects_boost_when_heavier_channel_is_empty`）でも
-    /// 安全側（弱い方のチャネルの寄与だけを仮定する）に倒すためで、`max` を使うと
-    /// 本来拒否すべき加点を通してしまい危険（過去 2 回目の codex-review P1
-    /// 指摘の核心だった「重みが大きい方のチャネルに必ず 1 位候補があると誤仮定
-    /// する」問題の再発）。
+    /// `max` は候補ごとに異なりうる（[`soft_boost_confirm_cap`] 参照）。候補の加点前スコア
+    /// （`hit.score`）が [`soft_boost_confirm_cap`] 未満なら、その上限から `hit.score` を引いた
+    /// 残余。`hit.score` が上限以上の候補（近接順位級）には上限そのものを課す。
     ///
-    /// `soft_boost_confirm_cap` が仮定する「真の 1 位は必ずどちらかのチャネルで
-    /// rank 1 として出現する」という保証は、`RrfConfig` の既定同点順位規約
-    /// [`TieRank::GroupEnd`]（Issue #310）下では先頭スコアの同点グループが大きい
-    /// 場合に崩れる。そのため `apply_soft_boost` は加点量そのものの絶対上限
-    /// （`amount_cap`）を `soft_boost_confirm_cap(cfg)` と `hits` の実際の最高融合
-    /// スコアの `min` へ切り下げており（PR #320 codex-review P1 指摘対応）、`max`
-    /// はこの `amount_cap` によって静的な `soft_boost_confirm_cap` より小さくなる
-    /// ことがある。ただし候補ごとの残余判定の基準自体は静的
-    /// `soft_boost_confirm_cap` に据え置く（同 PR 2 回目の指摘対応。詳細は
-    /// [`apply_soft_boost`] 関数本体の実装コメント参照）。
+    /// `max` は実データの順位関係（真の 1 位との margin）とは無関係な絶対値
+    /// （[`soft_boost_confirm_cap`]。`min(dense_weight, sparse_weight) / (k_const + 1)`）で、
+    /// 真の 1 位を追い越すこと自体は拒否しない。margin を上限にすると、近接順位を入れ替える
+    /// 本来の用途（PLAN-1）まで検索エラーになるため（既定 RRF の単一チャネルでの順位差は僅か
+    /// 〔例: 約 0.000264〕で、既定値 [`SOFT_BOOST_PER_MATCH`]（`0.0007`）1 件でも上回る）。
+    /// `min` を使うのは、重い方のチャネルがクエリ不一致で空になるケース（`tests::
+    /// hybrid_search_boosted_rejects_boost_when_heavier_channel_is_empty`）でも安全側に倒すため。
+    ///
+    /// [`TieRank::GroupEnd`] 下では先頭スコアの同点グループが大きいと「真の 1 位は必ず rank 1 で
+    /// 出現する」前提が崩れるため、`apply_soft_boost` は加点量の絶対上限（`amount_cap`）を
+    /// `soft_boost_confirm_cap(cfg)` と `hits` の実際の最高融合スコアの `min` へ切り下げ、`max` は
+    /// 静的な値より小さくなることがある。候補ごとの残余判定の基準は静的な値のまま
+    /// （詳細は [`apply_soft_boost`] の実装コメント）。
     BoostSoftBoundExceeded { total: f64, max: f64 },
 }
 
@@ -453,30 +365,24 @@ impl From<SparseError> for HybridError {
 
 /// 密・疎それぞれの Top-k 結果を RRF で融合する純粋関数。
 ///
-/// `dense`・`sparse` はそれぞれ長さが `cfg.pool_depth()` 以下であり（超過は
-/// [`HybridError::TooManyCandidates`]。3 回目の codex-review P1 指摘対応）、
-/// 呼び出し元の provider/index が定める順位契約（[`CandidateHit`] はスコア降順・
-/// 同点 id 昇順、[`ScoredDoc`] は同様の契約）に従って既にソート済みであることを
-/// 前提とする。1-based 順位 `r`（列に現れる位置。同点は候補識別子昇順の位置が
-/// そのまま順位になる）に対し `weight / (k_const + r)` を id ごとに加算する
-/// （両リストに出現する id は和になる）。スコアの大小そのもの（内積・BM25 の実値）は
-/// 使わない（RRF の定義。同点時の順位規約は Issue #307・SEARCH-1・SEARCH-3 の
-/// 原因調査対象であり、詳細は `docs/design/hybrid-recall-regression.md`
-/// 「小規模段ゲート未達の engine 側原因調査（Issue #307）」節を参照）。
+/// `dense`・`sparse` は長さが `cfg.pool_depth()` 以下（超過は [`HybridError::TooManyCandidates`]）で、
+/// provider/index の順位契約（[`CandidateHit`]・[`ScoredDoc`] ともスコア降順・同点 id 昇順）に従って
+/// 既にソート済みであることを前提とする。1-based 順位 `r`（列に現れる位置。同点は候補識別子昇順の
+/// 位置がそのまま順位になる）に対し `weight / (k_const + r)` を id ごとに加算する（両リストに出現する
+/// id は和になる）。スコアの大小そのもの（内積・BM25 の実値）は使わない（RRF の定義。同点時の順位規約は
+/// `docs/design/hybrid-recall-regression.md`「小規模段ゲート未達の engine 側原因調査（Issue #307）」節）。
 ///
-/// 出力は融合スコア降順・同点は**候補識別子**の昇順（`f64::total_cmp` ベース）で確定する
-/// （識別子は呼び出し元定義。`sql/exec.rs` はアリーナのスロット番号を渡すため実質
-/// `(tenant_id, id)` 昇順になる。`docs/design/rrf-tie-break-determinism.md` 参照）。
-/// 各リストの長さが `cfg.pool_depth()` を超える場合は、後続のアロケーションを伴う
-/// 検証（重複検査の `BTreeSet` 構築等）へ進む前に [`HybridError::TooManyCandidates`]
-/// を返す（coding-rust.md「長さフィールドは上限検証してからアロケーションに使う」）。
-/// 入力リスト内に同一 id が重複して出現した場合は [`HybridError::DuplicateId`] を返す
-/// （provider・インデックス側の契約違反を fail-closed に検知する）。
-/// 入力に非有限スコア（NaN・Inf）が含まれる場合、またはリスト自体は有限でも融合の
-/// 加算結果が非有限（Inf）へオーバーフローした場合は [`HybridError::NonFiniteScore`]
-/// を、ソート順契約に違反する場合は [`HybridError::UnsortedInput`] を返す。長さ・
-/// 入力有限性・ソート順・重複はこの順で検証する（[`HybridError::NonFiniteScore`]・
-/// [`HybridError::TooManyCandidates`] のドキュメント参照）。
+/// 出力は融合スコア降順・同点は**候補識別子**の昇順（`f64::total_cmp` ベース）で確定する（識別子は
+/// 呼び出し元定義。`sql/exec.rs` はアリーナのスロット番号を渡すため実質 `(tenant_id, id)` 昇順になる。
+/// `docs/design/rrf-tie-break-determinism.md` 参照）。
+///
+/// - エラー: 長さ超過は [`HybridError::TooManyCandidates`]（アロケーションを伴う検証へ進む前に返す。
+///   coding-rust.md「長さフィールドは上限検証してからアロケーションに使う」）。非有限スコア（NaN・Inf）、
+///   または加算結果が非有限（Inf）へオーバーフローした場合は [`HybridError::NonFiniteScore`]。
+///   ソート順契約違反は [`HybridError::UnsortedInput`]、同一 id の重複は [`HybridError::DuplicateId`]
+///   （provider・インデックス側の契約違反を fail-closed に検知する）。
+/// - 検証順: 長さ → 入力有限性 → ソート順 → 重複（[`HybridError::NonFiniteScore`]・
+///   [`HybridError::TooManyCandidates`] 参照）。
 pub fn rrf_fuse(
     dense: &[CandidateHit],
     sparse: &[ScoredDoc],
@@ -560,30 +466,21 @@ pub(crate) fn rrf_fuse_with_limits(
         return Err(HybridError::DuplicateId);
     }
 
-    // 融合マップの要素数は高々 `dense_limit + sparse_limit`（境界同点グループ完全化の
-    // 再取得により `pool_depth` を超えうるが、[`MAX_FETCH_K`] を上回ることはない
-    // 上記の長さ検証で保証済み）に有界。
+    // 融合マップの要素数は高々 `dense_limit + sparse_limit`（境界同点グループ完全化の再取得により
+    // `pool_depth` を超えうるが、上記の長さ検証により [`MAX_FETCH_K`] 以下）に有界。
     //
-    // Issue #549（対象ビヘイビア: SEARCH-1・SEARCH-3。TASK-104・TASK-84 ポインタ）:
-    // 以前は id をキーにした `BTreeMap` へ `entry().or_insert(0.0)` で加算していたが、
-    // ノード確保が毎クエリで多数発生していた。ここでは寄与（`weight / (k_const +
-    // rank)`）を「位置」に対して 1 回だけ計算する位置索引方式へ置換する: `contrib`
-    // （長さ `n_d + n_s`。dense は `[0..n_d)`、sparse は `[n_d..)`）に各位置の寄与を
-    // 書き込み（[`compute_contributions`]。密・疎いずれの位置も一意で重複しないため
-    // 加算ではなく単純代入で足りる）、`index`（`(id, pos)` の全順序タプル。id は
-    // 呼び出し元定義の任意 `u64` のため id を直接添字にする表は作らない
-    // ── 添字化は untrusted な id に比例した無制限確保になる。coding-rust.md
-    // 「長さフィールドは上限検証してからアロケーションに使う」）を id 昇順へ
-    // 比較関数なし `sort_unstable()`（`(u64, usize)` の `Ord` は既に id 優先の
-    // 全順序で `pos` が一意のため同点は生じない。`scripts/check_sort_determinism.sh`
-    // の許容例外 ── `docs/design/rrf-tie-break-determinism.md`「例外として許容する
-    // 箇所」参照）で整列してから、id が等しい連続区間（`dense`・`sparse` それぞれの
-    // 契約によりこの区間は高々 dense 側 1 件・sparse 側 1 件）の寄与を合算する。
-    // 演算順（各位置の寄与を求めてから加算する順序）は旧 `BTreeMap` 版の
-    // `or_insert(0.0)` → `+= dense 寄与` → `+= sparse 寄与`（`rrf_fuse_with_limits` が
-    // dense を先に呼んだ後 sparse を呼ぶため）と完全に同一であり、スコアは
-    // ビット同一になる（`#[cfg(test)] rrf_fuse_reference_with_limits` との等価性は
-    // `mod tests` で機械検証）。
+    // 寄与（`weight / (k_const + rank)`）は「位置」に対して 1 回だけ計算する位置索引方式にする
+    // （id キーの `BTreeMap` はクエリごとにノード確保が多数発生するため）: `contrib`
+    // （長さ `n_d + n_s`。dense は `[0..n_d)`、sparse は `[n_d..)`）へ各位置の寄与を単純代入し
+    // （[`compute_contributions`]。位置は一意）、`index`（`(id, pos)`）を id 昇順へ整列して、
+    // id が等しい連続区間（契約により高々 dense 側 1 件・sparse 側 1 件）の寄与を合算する。
+    // id は呼び出し元定義の任意 `u64` のため、id を直接添字にする表は作らない（untrusted な id に
+    // 比例した無制限確保になる。coding-rust.md「長さフィールドは上限検証してからアロケーション
+    // に使う」）。整列は比較関数なし `sort_unstable()`（`(u64, usize)` の `Ord` は id 優先の
+    // 全順序で `pos` が一意のため同点は生じない。`scripts/check_sort_determinism.sh` の許容例外。
+    // `docs/design/rrf-tie-break-determinism.md`「例外として許容する箇所」参照）。加算順は
+    // dense 寄与 → sparse 寄与で、スコアは参照実装（`#[cfg(test)]
+    // rrf_fuse_reference_with_limits`）とビット同一になる（`mod tests` で機械検証）。
     let n_d = dense.len();
     let n_s = sparse.len();
     let mut contrib = vec![0.0_f64; n_d + n_s];
@@ -647,8 +544,7 @@ pub(crate) fn rrf_fuse_with_limits(
         i = j;
     }
 
-    // 融合後の有限性検証（3 回目の codex-review P1 指摘対応。[`HybridError::NonFiniteScore`]
-    // のドキュメント参照）。`RrfConfig::new` は重み（`dense_weight`/`sparse_weight`）の
+    // 融合後の有限性検証（[`HybridError::NonFiniteScore`] のドキュメント参照）。`RrfConfig::new` は重み（`dense_weight`/`sparse_weight`）の
     // 有限性・正数のみを検証し上限は課さないため、個々の入力・加算前の各寄与
     // （`weight / (k_const + rank)`）が有限でも、同一 id が密・疎双方の上位順位に
     // 現れて寄与を加算した結果が `f64::MAX` を超えて `+Inf` へオーバーフローしうる。
@@ -697,27 +593,23 @@ fn is_sorted_desc_id_asc(items: impl Iterator<Item = (f64, u64)>) -> bool {
 /// が呼び出し元であり、有限性・ソート順の検証と同じ「全件」スコープで一度だけ
 /// 検査する設計）。
 ///
-/// Issue #549: `BTreeSet` へ全件挿入する版（挿入が B-tree ノードの新規確保・分割を伴いうる）から、
-/// 単一の `Vec` へ収集して比較関数なし `sort_unstable()` の後に隣接比較する版へ置換
-/// （bool の戻り値契約・呼び出し位置は不変。`scripts/check_sort_determinism.sh` の
-/// 許容例外については [`rrf_fuse_with_limits`] 内の `index.sort_unstable()` コメント
-/// 参照）。
+/// 実装は単一の `Vec` へ収集して比較関数なし `sort_unstable()` の後に隣接比較する
+/// （`BTreeSet` の B-tree ノード確保・分割を避ける。`scripts/check_sort_determinism.sh` の
+/// 許容例外については [`rrf_fuse_with_limits`] 内の `index.sort_unstable()` コメント参照）。
 fn has_duplicate_id(ids: impl Iterator<Item = u64>) -> bool {
     let mut sorted: Vec<u64> = ids.collect();
     sorted.sort_unstable();
     sorted.windows(2).any(|pair| pair[0] == pair[1])
 }
 
-/// [`hybrid_search_boosted`] が拡張取得列（`fetch_k` 件。`cfg.pool_depth()` を超え
-/// うる）を [`complete_boundary_tie_group_by`] へ渡す前に行う契約検証（有限性・
-/// ソート順・重複 id）を密・疎で共通化するヘルパ（Issue #320 codex-review P1
-/// 指摘対応）。以前は密側だけがこの拡張列全体を検証しており、疎側は長さのみ
-/// 検証していた。`complete_boundary_tie_group_by` は境界より内側を保持しつつ
-/// 末尾側だけを切り詰める場合があり、切り詰められて消える末尾部分は後段の
-/// [`rrf_fuse_with_limits`] の検証対象に含まれなくなる。疎側だけこの検証を省くと、
-/// 順序違反・重複 id・非有限スコアを含む末尾が疎側でだけ正常な検索結果として
-/// 素通りしてしまう非対称があったため、密・疎いずれも本関数で同じ 3 検証
-/// （有限性 → ソート順 → 重複 id。[`rrf_fuse_with_limits`] と同じ順序）を行う。
+/// [`hybrid_search_boosted`] が拡張取得列（`fetch_k` 件。`cfg.pool_depth()` を超えうる）を
+/// [`complete_boundary_tie_group_by`] へ渡す前に行う契約検証（有限性・ソート順・重複 id）を
+/// 密・疎で共通化するヘルパ。`complete_boundary_tie_group_by` は境界より内側を保持しつつ
+/// 末尾側だけを切り詰める場合があり、切り詰められて消える末尾は後段の
+/// [`rrf_fuse_with_limits`] の検証対象に含まれない。片側だけ検証を省くと、順序違反・重複 id・
+/// 非有限スコアを含む末尾がその側でだけ正常な結果として素通りする非対称が生じるため、
+/// 密・疎いずれも本関数で同じ 3 検証（有限性 → ソート順 → 重複 id。
+/// [`rrf_fuse_with_limits`] と同じ順序）を行う。
 fn validate_extended_pool<T>(
     items: &[T],
     score_of: impl Fn(&T) -> f64,
@@ -736,31 +628,24 @@ fn validate_extended_pool<T>(
 }
 
 /// 非正スコア（`score <= 0.0`）を「無シグナル」とみなして末尾除外できるのは
-/// **疎チャネル（[`crate::sparse::ScoredDoc::score`]。BM25）限定**である。BM25 は
-/// 語一致が一切ない文書のスコアが定義上 0 になるため、非正スコア＝「クエリと
-/// 無関係」が保証される。可視集合の大半がこの無関係文書で占められるコーパスでは、
-/// その長い同点尾（スコア 0 同点）が境界同点グループの完全化ループを可視集合全体
-/// （[`MAX_FETCH_K`] またはそれに近い `fetch_k`）まで引き伸ばしてしまう（Issue #320
-/// 大規模段追加調査）。
+/// **疎チャネル（[`crate::sparse::ScoredDoc::score`]。BM25）限定**。BM25 は語一致が一切ない
+/// 文書のスコアが定義上 0 なので、非正スコア＝「クエリと無関係」が保証される。可視集合の大半が
+/// 無関係なコーパスでは、その長い同点尾（スコア 0 同点）が境界同点グループの完全化ループを
+/// 可視集合全体（[`MAX_FETCH_K`] 近く）まで引き伸ばしてしまうため、これを除外する。
 ///
-/// **密チャネル（[`CandidateHit::score`]。内積・コサイン類似度）には適用しない**
-/// （Issue #320 codex-review P1 指摘対応）。密の類似度は 0・負値も有効な相対順位を
-/// 持ち「無関係」を意味しない。上位 `pool_depth` 件が全て非正スコアになるクエリ・
-/// 埋め込み分布は珍しくなく、密チャネルへ本関数を適用すると候補が丸ごと除外されて
-/// recall が落ちる。RRF は順位（`rank`）由来の減衰項のみで寄与を決めるため、
-/// 「非正スコアは寄与ゼロ」という前提もそもそも密には成立しない。
+/// **密チャネル（[`CandidateHit::score`]。内積・コサイン類似度）には適用しない**。密の類似度は
+/// 0・負値も有効な相対順位を持ち「無関係」を意味しない。上位 `pool_depth` 件が全て非正になる
+/// クエリ・埋め込み分布は珍しくなく、適用すると候補が丸ごと除外されて recall が落ちる。RRF は
+/// 順位由来の減衰項のみで寄与を決めるため、「非正スコアは寄与ゼロ」という前提も密には成立しない。
 ///
-/// 呼び出し元は [`resolve_boundary_tie_group`] 経由でのみ本関数を使う（`zero_is_no_signal`
-/// 引数で疎チャネルの呼び出しに限定する）。境界（`pool_depth` 位置）の同点グループが
-/// 非正スコアで、かつ取得列が非 exhaustive（可視集合全体を覆い切っていない）の場合に
-/// 限り本関数を適用する。取得列が exhaustive なら非正スコアも含め全件を境界処理へ渡す
-/// べきであり（`items` は呼び出し元がスコア降順であることを検証済み〔[`validate_extended_pool`]〕
-/// のため、非正スコアの範囲は必ず末尾の連続区間になる）、本関数はその末尾を単純に
-/// 切り詰めるだけの補助である。
+/// 呼び出し元は [`resolve_boundary_tie_group`] 経由でのみ使い（`zero_is_no_signal` で疎に限定）、
+/// 境界（`pool_depth` 位置）の同点グループが非正スコアで、かつ取得列が非 exhaustive の場合に限り
+/// 適用する。exhaustive なら非正も含め全件を境界処理へ渡すべきである（`items` はスコア降順を
+/// [`validate_extended_pool`] で検証済みなので、非正の範囲は必ず末尾の連続区間になる）。
 ///
-/// 契約検証（[`validate_extended_pool`]）は本関数の呼び出し**前**、切り詰め前の
-/// 拡張取得列全体に対して行う（呼び出し元の既存契約を維持。本関数はランク付け対象
-/// の絞り込みのみを行い、有限性・ソート順・重複 id の検証は行わない）。
+/// 契約検証（[`validate_extended_pool`]）は本関数の呼び出し**前**、切り詰め前の拡張取得列全体に
+/// 対して行う。本関数はランク付け対象の絞り込みのみを行い、有限性・ソート順・重複 id の検証は
+/// しない。
 fn trim_non_positive_score_tail<T>(items: Vec<T>, score_of: impl Fn(&T) -> f64) -> Vec<T> {
     let cut = items
         .iter()
@@ -771,34 +656,24 @@ fn trim_non_positive_score_tail<T>(items: Vec<T>, score_of: impl Fn(&T) -> f64) 
     items
 }
 
-/// [`complete_boundary_tie_group_by`] の前処理。密・疎いずれの拡張取得列
-/// （`hits`）に対しても呼ばれるが、非正スコアの無シグナル除外（`zero_is_no_signal`）
-/// を適用するかどうかはチャネル種別で分岐する（[`hybrid_search_boosted`] からのみ
-/// 使用。Issue #320 codex-review P1 指摘対応: 密チャネルは 0・負値も有効な相対順位
-/// を持つため密には適用しない。[`trim_non_positive_score_tail`] ドキュメント参照）。
+/// [`complete_boundary_tie_group_by`] の前処理。密・疎いずれの拡張取得列にも呼ばれるが、
+/// 非正スコアの無シグナル除外（`zero_is_no_signal`）を適用するかはチャネル種別で分岐する
+/// （[`hybrid_search_boosted`] からのみ使用。密チャネルは 0・負値も有効な相対順位を持つため
+/// 適用しない。[`trim_non_positive_score_tail`] 参照）。
 ///
-/// - `zero_is_no_signal`: 呼び出し元がこのチャネルで「非正スコア＝無シグナル
-///   （クエリと無関係）」を意味論的に保証できる場合にのみ `true` を渡す。疎
-///   （BM25）チャネルの呼び出し元はこれを保証できるため `true`、密（内積・
-///   コサイン類似度）チャネルの呼び出し元は保証できないため `false` を渡す。
-/// - `exhaustive`（拡張取得列が可視集合全体を覆い切っている）なら
-///   `zero_is_no_signal` の値によらず非正スコアの末尾も含め全件をそのまま境界
-///   完全化へ渡す。取得済み範囲の末尾がそのまま真の終端であることが確定して
-///   いるため、非正スコアの候補を除外する理由がない（`sql_precision_mode` の
-///   密・疎順位不一致 → RRF 同点 → 空集合契約〔SEARCH-9〕はこの経路に依存
-///   する: 可視集合が小さく取得列が exhaustive な場合でもスコア 0 の候補が
-///   境界同点判定に必要）。
-/// - `zero_is_no_signal` かつ非 exhaustive で境界位置（0-based で
-///   `pool_depth - 1`）のスコアが非正なら、その候補群は「クエリと無関係」を
-///   表す無シグナル群であり全員が等価（ID に依存しない）。再取得ループへ
-///   進めず、その場で非正スコアの末尾を丸ごと除外して `Resolved` として確定
-///   する。これにより無シグナル群のために可視集合全体まで再取得を続ける経路
-///   を断つ。
-/// - それ以外（`zero_is_no_signal` が `false`、または境界位置のスコアが正）は、
-///   非正の末尾を切らずに [`complete_boundary_tie_group_by`] へそのまま渡す
-///   （正の境界同点グループは非正スコアと隣接しないため、末尾を保持しても
-///   完全化の結果に影響しない。密チャネルは非 exhaustive でも常にこの経路
-///   を通り、通常の再取得ループ／[`exclude_undetermined_boundary_group`]
+/// - `zero_is_no_signal`: 呼び出し元がこのチャネルで「非正スコア＝無シグナル（クエリと無関係）」
+///   を保証できる場合のみ `true`。疎（BM25）は `true`、密（内積・コサイン類似度）は `false`。
+/// - `exhaustive`（拡張取得列が可視集合全体を覆い切っている）なら、`zero_is_no_signal` によらず
+///   非正スコアの末尾も含め全件をそのまま境界完全化へ渡す。末尾が真の終端と確定しており除外する
+///   理由がなく、`sql_precision_mode` の密・疎順位不一致 → RRF 同点 → 空集合契約（SEARCH-9）も、
+///   可視集合が小さく exhaustive な場合にスコア 0 の候補を境界同点判定に必要とするため。
+/// - `zero_is_no_signal` かつ非 exhaustive で境界位置（0-based で `pool_depth - 1`）のスコアが
+///   非正なら、その候補群は全員等価（id に依存しない）な無シグナル群。再取得ループへ進めず、
+///   その場で非正スコアの末尾を丸ごと除外して `Resolved` とする（無シグナル群のために可視集合
+///   全体まで再取得を続ける経路を断つ）。
+/// - それ以外は、非正の末尾を切らず [`complete_boundary_tie_group_by`] へそのまま渡す（正の
+///   境界同点グループは非正スコアと隣接しないため、末尾を保持しても結果に影響しない。密は
+///   非 exhaustive でも常にこの経路で、再取得ループと [`exclude_undetermined_boundary_group`]
 ///   による対称除外にのみ委ねる）。
 fn resolve_boundary_tie_group<T>(
     hits: Vec<T>,
@@ -819,31 +694,21 @@ fn resolve_boundary_tie_group<T>(
     complete_boundary_tie_group_by(hits, pool_depth, exhaustive, score_of)
 }
 
-/// [`resolve_boundary_tie_group`] が `Undetermined`（境界〔正スコア〕の同点グループが
-/// 取得済み範囲の末尾まで続いており終端未確定）を返し、かつ呼び出し元の再取得ループが
-/// [`MAX_FETCH_K`]（または可視集合の大きさ）の上限に達して再取得の余地がない場合に、
-/// 密・疎の両チャネルから共通に呼ばれる終端処理（Issue #320 codex-review P1 指摘対応）。
+/// [`resolve_boundary_tie_group`] が `Undetermined`（境界〔正スコア〕の同点グループが取得済み
+/// 範囲の末尾まで続き終端未確定）を返し、かつ再取得ループが [`MAX_FETCH_K`]（または可視集合の
+/// 大きさ）の上限に達して再取得の余地がない場合に、密・疎の両チャネルから共通に呼ばれる終端処理。
 ///
-/// 上限に達してもなお境界の同点グループの終端を確定できないとき、観測できた分を
-/// そのまま採用すると、provider/index の同点順序契約（同点は候補識別子昇順で並ぶ。
-/// [`is_sorted_desc_id_asc`]）により、グループが `MAX_FETCH_K` を超えて存在する場合に
-/// 常に「同点グループ内で id が小さい候補だけ」が融合対象として生き残ってしまう
-/// （グループ末尾順位を割り当てる [`TieRank::GroupEnd`] の順位自体も真の末尾より過小に
-/// なる）。これは id への依存であり、境界完全化がそもそも解消しようとしていたバイアスの
-/// 再発になる。
+/// 観測分をそのまま採用すると、同点は id 昇順で並ぶ契約（[`is_sorted_desc_id_asc`]）により、
+/// グループが `MAX_FETCH_K` を超えて存在する場合に常に同点グループ内で id が小さい候補だけが
+/// 生き残り（[`TieRank::GroupEnd`] の順位も真の末尾より過小になる）、境界完全化が解消しようと
+/// したバイアスが再発する。そこで境界の同点グループ全体（開始位置から観測末尾まで）を丸ごと
+/// 除外し、それより上位（スコアが厳密に高い候補）だけを確定する。除外は同点集合全体に対称に
+/// 効くため、id の割り当て（permutation）を変えても除外後の集合は変わらない。
 ///
-/// この再発を避けるため、境界の同点グループ全体（グループ開始位置から観測末尾まで）を
-/// 丸ごと除外し、そのグループより上位（スコアが厳密に高い候補）だけを最終結果として
-/// 確定する。除外は同点集合全体に対して対称に効く（グループ内のどの id が採用/除外
-/// されるかという非対称な選別を行わない）ため、id の割り当て（permutation）を変えても
-/// 除外後の集合は変わらない。
-///
-/// このチャネル（密または疎）の結果はそのグループより上位のみとなり、そのグループが
-/// 先頭から始まる退行ケース（`MAX_FETCH_K` 件以上の候補が同一の最高スコア）では
-/// このチャネルの結果が空になりうる。`hybrid_search_boosted` は密・疎いずれか一方が
-/// 空でも他方の結果で融合を継続し（[`rrf_fuse_with_limits`] は空スライスをエラーに
-/// しない）、両チャネルとも空になった場合は空の融合結果を返す（呼び出し元をエラーに
-/// しない）。
+/// そのグループが先頭から始まる退行ケース（`MAX_FETCH_K` 件以上が同一の最高スコア）では、
+/// このチャネルの結果は空になりうる。`hybrid_search_boosted` は密・疎のどちらか一方が空でも
+/// 他方で融合を継続し（[`rrf_fuse_with_limits`] は空スライスをエラーにしない）、両方空なら
+/// 空の融合結果を返す（呼び出し元をエラーにしない）。
 fn exclude_undetermined_boundary_group<T>(
     items: Vec<T>,
     pool_depth: usize,
@@ -872,30 +737,22 @@ fn exclude_undetermined_boundary_group<T>(
     items
 }
 
-/// [`rrf_fuse_with_limits`] の内部ヘルパ（Issue #549）。1 つのランク付き列（呼び出し元で
-/// 既に長さ検証済み。[`HybridError::TooManyCandidates`] のドキュメント参照）の
-/// 各位置（`items` の添字。呼び出し元の位置索引 `contrib` の対応区間）へ RRF の
-/// 寄与（`weight / (k_const + rank)`）を書き込む。密・疎の両リストは呼び出し元が
-/// `contrib` の別区間（重ならない）へ振り分けて呼ぶため、`or_insert` 相当の初期化・
-/// 同一位置への加算は不要（各位置は必ず 1 回だけ書き込まれる）。id ごとの合算
-/// （同一 id が密・疎双方に出現する場合の加算）は呼び出し元（[`rrf_fuse_with_limits`]）が
-/// 位置索引 `index` を id 昇順に整列したうえで別途行う。
+/// [`rrf_fuse_with_limits`] の内部ヘルパ。1 つのランク付き列（呼び出し元で長さ検証済み。
+/// [`HybridError::TooManyCandidates`] 参照）の各位置（`items` の添字。`contrib` の対応区間）へ
+/// RRF の寄与（`weight / (k_const + rank)`）を書き込む。密・疎は呼び出し元が `contrib` の
+/// 重ならない別区間へ振り分けて呼ぶため、各位置は必ず 1 回だけ書き込まれ、加算・初期化は
+/// 不要。id ごとの合算（同一 id が密・疎双方に出現する場合）は呼び出し元が位置索引 `index` を
+/// id 昇順に整列して別途行う。
 ///
-/// 1-based の**位置順位**（`items` に現れる並び順がそのまま順位になる。`items` の
-/// 並び順は provider/index が定める「スコア降順、同点は候補識別子昇順」
-/// （[`is_sorted_desc_id_asc`] が検証する契約）に従う）を、同点グループ内の全要素へも
-/// 個別に割り当てる。`key` は `(score, id)` を返すが、本関数は同点判定にのみ
-/// `score` を使い、`id` 自体は使わない（id ごとの合算は呼び出し元が担う）。
-///
-/// 同点グループへ割り当てる順位は `tie_rank`（[`TieRank`]。Issue #310 で
-/// [`TieRank::Positional`]／[`TieRank::GroupEnd`] の 2 規約を確定。詳細な導出は
-/// `docs/design/hybrid-recall-regression.md`「Issue #310: engine 側改善」節を参照）
-/// が決める。`items` は呼び出し元（[`rrf_fuse_with_limits`]）がスコアの有限性・
-/// ソート順（[`is_sorted_desc_id_asc`]）を検証済みのため、同点判定は
-/// `f64::total_cmp` の `Equal` のみで行う（NaN は事前拒否済みで全順序上も安全）。
-/// `contrib.len()` は `items.len()` と一致する契約（呼び出し元が保証。違反時は
-/// パニックせず該当範囲を書き込まないだけに留める防御的な実装にはしない ──
-/// 呼び出し元が本モジュール内に閉じているため `debug_assert_eq!` で早期検知する）。
+/// 順位は 1-based の位置順位で、同点グループ内の全要素へも個別に割り当てる。並び順は
+/// provider/index の契約「スコア降順・同点は id 昇順」（[`is_sorted_desc_id_asc`] が検証）に
+/// 従う。同点グループへ割り当てる順位は `tie_rank`（[`TieRank`]。導出は
+/// `docs/design/hybrid-recall-regression.md`「Issue #310: engine 側改善」節）が決める。
+/// `key` は `(score, id)` を返すが、同点判定には `score` だけを使い `id` は使わない。
+/// `items` は呼び出し元がスコアの有限性・ソート順を検証済みのため、同点判定は
+/// `f64::total_cmp` の `Equal` のみで行う（NaN は事前拒否済み）。`contrib.len()` は
+/// `items.len()` と一致する契約で、呼び出し元が保証する（本モジュール内に閉じているため
+/// `debug_assert_eq!` で早期検知する）。
 fn compute_contributions<T>(
     items: &[T],
     key: impl Fn(&T) -> (f64, u64),
@@ -1091,127 +948,81 @@ fn rrf_fuse_reference_with_limits(
 }
 
 /// ソフトブースト（TASK-111・PLAN-1）でヒント種別 1 件一致あたりに加点する既定値。
-/// 受け入れ基準の数値そのものは非公開（ポインタ: TASK-111・PLAN-1。spec 本文は
-/// 転記しない）で、本値は spec 由来の数値ではなく [`RrfConfig::default`]
-/// （`k_const=60.0`・`dense_weight=sparse_weight=1.0`・`pool_depth=200`、いずれも
-/// 本ファイル内で既に公開済みの定数）から純粋に導出した安全側の値である。
+/// 受け入れ基準の数値そのものは非公開（ポインタ: TASK-111・PLAN-1。spec 本文は転記しない）で、
+/// 本値は [`RrfConfig::default`]（`k_const=60.0`・`dense_weight=sparse_weight=1.0`・
+/// `pool_depth=200`）から純粋に導出した安全側の値である。
 ///
-/// 保証している性質は次の 1 点のみ（TASK-111。3 回目の codex-review P1 指摘対応で
-/// 判定方式自体を見直したが、本定数が保証する不変条件は変わらない）:
-/// [`RrfConfig::default`] 下で、[`MAX_BOOST_RULES`] 件（最大 16 件）のルールが
-/// 同一候補へ同時に一致しても、その候補が**プール最下位級**（融合プール中で唯一の
-/// 出現が片方のチャネルの最下位順位のみ、という最悪ケース。RRF はヒットしない
-/// チャネルに `0.0` を割り当てるのではなく、そもそも `hits` に現れない ── 「0.0 と
-/// 比較すれば安全」という誤った前提を置かない）の加点後スコアで、真の 1 位が
-/// 取りうる保証下限（[`soft_boost_confirm_cap`]。`min(dense_weight, sparse_weight) /
-/// (k_const + 1)` = `1.0 / 61.0` ≈ `0.016393`）を上回ることはできない。この
-/// 不変条件は [`apply_soft_boost`] が呼び出しのたびに候補ごとの加点合計を
-/// [`soft_boost_confirm_cap`] という絶対上限と比較する形で動的に検証する
-/// （[`HybridError::BoostSoftBoundExceeded`]）ため、本定数はあくまで
-/// [`RrfConfig::default`] 向け・**プール最下位級**の候補を想定した一例に過ぎず、
-/// この定数自体が全ケースでの安全性を保証するわけではない。真の 1 位のすぐ
-/// 近く（近接順位）にいる候補への加点は、この絶対上限を下回る限り真の 1 位を
-/// 追い越すことも含めて正常に受理される（`tests/soft_boost.rs` で検証。PLAN-1 の
-/// 意図どおりのソフトブースト本来の用途）。
+/// 保証する性質は 1 点のみ: [`RrfConfig::default`] 下で、[`MAX_BOOST_RULES`] 件（最大 16 件）の
+/// ルールが同一候補へ同時に一致しても、その候補が**プール最下位級**（唯一の出現が片方の
+/// チャネルの最下位順位のみという最悪ケース。RRF はヒットしないチャネルに `0.0` を割り当てず
+/// `hits` に現れないため、「0.0 と比較すれば安全」とは仮定しない）の加点後スコアで、真の 1 位の
+/// 保証下限（[`soft_boost_confirm_cap`]。`1.0 / 61.0` ≈ `0.016393`）を上回れない。この不変条件は
+/// [`apply_soft_boost`] が候補ごとの加点合計を絶対上限と比較して動的に検証する
+/// （[`HybridError::BoostSoftBoundExceeded`]）ため、本定数は [`RrfConfig::default`] 向け・
+/// プール最下位級を想定した一例で、全ケースでの安全性は保証しない。真の 1 位の近く
+/// （近接順位）の候補への加点は、絶対上限を下回る限り真の 1 位を追い越す場合も含め
+/// 受理される（`tests/soft_boost.rs` で検証。PLAN-1 の本来の用途）。
 pub const SOFT_BOOST_PER_MATCH: f64 = 0.0007;
 
 /// [`apply_soft_boost`] が 1 回の呼び出しで受け付けるブーストルール数の上限
 /// （無制限入力の拒否。coding-rust.md「長さフィールドは上限検証してから」）。
 pub const MAX_BOOST_RULES: usize = 16;
 
-/// [`BoostRule::new`] が受け付ける加点値 `amount` の単体上限。あくまで「非有限・
-/// 極端に巨大な値を弾く」ためのラフな安全弁であり、実際にどこまで「ソフト」で
-/// あり続けられるかは呼び出し元が使う `cfg`（[`RrfConfig`]）に依存するため、
-/// この定数だけでは softness を保証しない（保証は [`apply_soft_boost`] が `cfg` に
-/// 対して動的に行う。codex-review P1 指摘対応: 以前は本定数のみに頼っており、
-/// [`RrfConfig::default`] を使う呼び出し元でも `BoostRule::new(ids, 1.0)` を渡すだけで
-/// [`SOFT_BOOST_PER_MATCH`] の想定を大きく超える加点が可能だった）。
+/// [`BoostRule::new`] が受け付ける加点値 `amount` の単体上限。非有限・極端に巨大な値を弾く
+/// ラフな安全弁で、この定数だけでは softness を保証しない（保証は呼び出し元の `cfg`
+/// （[`RrfConfig`]）に対して [`apply_soft_boost`] が動的に行う）。
 const MAX_BOOST_AMOUNT: f64 = 1.0;
 
-/// [`BoostRule::new`] が受け付ける `ids`（1 ルールが一致対象とする候補識別子
-/// 集合）の要素数上限（TASK-111。PR #257 codex-review P2 指摘対応）。
+/// [`BoostRule::new`] が受け付ける `ids`（1 ルールが一致対象とする候補識別子集合）の
+/// 要素数上限（TASK-111）。
 ///
-/// 以前は `BoostRule::new` が `ids` のサイズを検証していなかったため、
-/// [`hybrid_search_boosted`] の早期拒否（`per_id_boost` 構築ループ）が、検索対象
-/// `hits` に一切含まれない id まで含め `rules` の全 `ids` 集合を検索実行前に
-/// 走査・複製していた。少数（[`MAX_BOOST_RULES`] 以内）のルールでも、各ルールの
-/// `ids` が巨大であれば `O(全 rule.ids)` の CPU・メモリを無制限に消費できてしまう
+/// `ids` を検証しないと、[`hybrid_search_boosted`] の早期拒否（`per_id_boost` 構築ループ）が、
+/// 検索対象 `hits` に含まれない id も含め `rules` の全 `ids` を検索実行前に走査・複製する。
+/// 少数のルールでも `ids` が巨大なら CPU・メモリを無制限に消費できてしまう
 /// （coding-rust.md「長さフィールドは上限検証してからアロケーションに使う」）。
 ///
-/// 上限は [`MAX_POOL_DEPTH`] を流用する: `BoostRule` が対象とする id は
-/// [`apply_soft_boost`] が受け取る融合済みプール `hits`（境界同点グループ完全化の
-/// 再取得〔Issue #320〕により `cfg.pool_depth()` を超えうるが、高々
-/// `dense_limit + sparse_limit` ≤ `2 * `[`MAX_FETCH_K`] 件に有界）に含まれる id
-/// にしか実際には作用しないため、それを大きく超える要素数を許しても呼び出し元の
-/// 実用上の意味はなく、無制限確保を許すだけの安全弁として不要に緩い
-/// （`MAX_BOOST_IDS` 自体は素朴な安全弁であり、実プールの厳密な上限に追従させる
-/// 必要はない）。
+/// 上限は素朴な安全弁: `BoostRule` の id は [`apply_soft_boost`] が
+/// 受け取る融合済みプール `hits`（高々 `dense_limit + sparse_limit` ≤ `2 * `[`MAX_FETCH_K`]
+/// 件に有界）の id にしか作用せず、それを大きく超える要素数を許す実用上の意味はない。
+/// 実プールの厳密な上限に追従させる必要はない。
 pub const MAX_BOOST_IDS: usize = 10_000;
 
-/// `cfg`（[`RrfConfig`]）だけから、実際の融合プールの分布を見ずに算出できる
-/// ソフトブースト加点合計の**緩い**（＝安全側に大きすぎることはあっても小さすぎ
-/// ない）上限。[`hybrid_search_boosted`] が `rrf_fuse` 実行より前に行う早期拒否
-/// （codex-review P2 指摘対応）専用で、[`apply_soft_boost`] 側の確定判定
-/// （[`soft_boost_confirm_cap`]）を代替しない（2 回目の codex-review P1 指摘対応:
-/// 以前の版は「重みが大きい方のチャネルに必ず 1 位候補が存在する」と誤って
-/// 仮定しており、そのチャネルがクエリ不一致で空になるケース〔例:
-/// `dense_weight=1`・`sparse_weight=100` で疎ヒットが空〕を見落としていた）。
+/// `cfg`（[`RrfConfig`]）だけから、実際の融合プールの分布を見ずに算出できるソフトブースト
+/// 加点合計の**緩い**（安全側に大きすぎることはあっても小さすぎない）上限。
+/// [`hybrid_search_boosted`] が `rrf_fuse` 実行より前に行う早期拒否専用で、
+/// [`apply_soft_boost`] 側の確定判定（[`soft_boost_confirm_cap`]）を代替しない。
 ///
-/// 導出根拠: どちらのチャネルが実際に候補を返すかを `cfg` だけからは知り得ないため、
-/// 「両チャネルとも同一候補が 1 位を取った」という**理論上の最良ケース**
-/// （`(dense_weight + sparse_weight) / (k_const + 1)`）を融合スコアの絶対上限とし、
-/// 最低スコアは `0.0` に近づきうる（`pool_depth` が大きいほど下限がいくらでも 0 に
-/// 近づく）ことから、スコア差の絶対上限は分子のみで抑えられる。これは常に
-/// 実際のスコア差以上になる安全側の上界であり、ここを下回った加点合計だけが
-/// 「確定的に安全」というわけではない（確定判定は [`apply_soft_boost`] が候補
-/// ごとに行う [`soft_boost_confirm_cap`] 比較が担う。呼び出し元がまだ実際の
-/// `hits` を持たない早期拒否専用のため、意図的に `sum` 集約を使う。`min` 集約の
-/// [`soft_boost_confirm_cap`] より緩い＝早期拒否を漏らす側に倒すのは、早期拒否は
-/// 「確実に危険」の判定であり、確定判定を代替しないため安全）。
+/// 導出根拠: どちらのチャネルが候補を返すかを `cfg` だけからは知り得ないため、「両チャネルとも
+/// 同一候補が 1 位を取った」という理論上の最良ケース（`(dense_weight + sparse_weight) /
+/// (k_const + 1)`）を融合スコアの絶対上限とする。最低スコアは `0.0` に近づきうる
+/// （`pool_depth` が大きいほど）ため、スコア差の上限は分子のみで抑えられる。ここを下回る
+/// 加点合計が確定的に安全というわけではなく、`min` 集約の [`soft_boost_confirm_cap`] より緩い
+/// `sum` を使うのは、早期拒否が「確実に危険」だけを判定して漏らす側に倒すため。
+/// 例えば `dense_weight=1`・`sparse_weight=100` で疎ヒットが空の場合も、重い方のチャネルに
+/// 必ず 1 位候補が存在するとは仮定しない。
 fn soft_boost_loose_upper_bound(cfg: &RrfConfig) -> f64 {
     (cfg.dense_weight() + cfg.sparse_weight()) / (cfg.k_const() + 1.0)
 }
 
 /// [`apply_soft_boost`] の確定判定が使う、候補 1 件あたりの加点合計の**絶対**上限
-/// （TASK-111。3 回目の codex-review P1 指摘・cursor bot「Boost error contract is
-/// inconsistent」指摘対応）。[`HybridError::BoostSoftBoundExceeded`] のドキュメント
-/// 参照: 過去の実装（2 回目の codex-review P1 指摘対応）は候補ごとに「実スコアから
-/// 融合プールの実際の最高スコア（真の 1 位）までの差」と比較しており、真の 1 位を
-/// 追い越す加点を一律拒否してしまっていた。これは近接順位を入れ替えるという
-/// ソフトブースト本来の用途（PLAN-1 の意図）そのものを検索エラーにする過剰拒否
-/// だったため、実データの順位関係（margin）とは無関係な絶対値へ置き換える。
+/// （TASK-111）。真の 1 位との差（margin）を上限にすると、近接順位を入れ替える本来の
+/// 用途（PLAN-1）まで検索エラーにする過剰拒否になるため、順位関係と無関係な値にする
+/// （[`HybridError::BoostSoftBoundExceeded`] 参照）。
 ///
-/// 上限は `min(dense_weight, sparse_weight) / (k_const + 1)`: 融合プールが空でない
-/// 限り、真の 1 位は少なくともどちらか一方のチャネルで rank 1 として出現している
-/// はずであり、その最悪ケース（弱い方のチャネルにのみ rank 1 で出現）でも
-/// 保証される下限がこの値である。[`soft_boost_loose_upper_bound`]（`sum`。
-/// `hybrid_search_boosted` の早期拒否専用）より厳しい `min` を使うのは、重みが
-/// 大きい方のチャネルがクエリ不一致で空になるケース（`tests::
-/// hybrid_search_boosted_rejects_boost_when_heavier_channel_is_empty`）でも安全側
-/// （弱い方のチャネルの寄与だけを仮定する）に倒すため。ここで `max` を使うと、
-/// 過去 2 回目の codex-review P1 指摘の核心だった「重みが大きい方のチャネルに
-/// 必ず 1 位候補が存在する」という誤仮定を確定判定側で再現してしまい、本来
-/// 拒否すべき加点を通してしまう危険がある。
+/// 上限は `min(dense_weight, sparse_weight) / (k_const + 1)`: 融合プールが空でない限り、
+/// 真の 1 位は少なくとも一方のチャネルで rank 1 として出現し、最悪ケース（弱い方にのみ
+/// rank 1 で出現）でも保証される下限がこの値である。[`soft_boost_loose_upper_bound`]
+/// （`sum`。早期拒否専用）より厳しい `min` を使うのは、重い方のチャネルがクエリ不一致で
+/// 空になるケース（`tests::hybrid_search_boosted_rejects_boost_when_heavier_channel_is_empty`）
+/// でも安全側に倒すため。`max` では誤仮定を再現し、本来拒否すべき加点を通してしまう。
 ///
-/// この値単体は `cfg` のみから導出する**静的**な下限であり、`RrfConfig` の既定
-/// 同点順位規約が [`TieRank::GroupEnd`] になったこと（Issue #310）で「真の 1 位は
-/// 必ずどちらかのチャネルで rank 1 として出現する」という前提自体が崩れうる:
-/// 先頭スコアで N 件が同点の場合、同点グループ全体がグループ末尾順位を割り当て
-/// られ、実際の最高融合スコアは `weight / (k_const + N)` までこの値を下回りうる。
-/// そのため呼び出し元（[`apply_soft_boost`]）はこの値を単独の上限とはせず、
-/// `hits` の実際の最高融合スコアとの `min` を取って上限を切り下げる（PR #320
-/// codex-review P1 指摘対応）。
-///
-/// [`apply_soft_boost`] はこの値を単独では使わず、候補ごとに `この値 -
-/// hit.score`（`hit.score` が本値以上なら本値そのもの）を許容加点量として使う
-/// （PR #257 codex-review 指摘対応: 本値単独を加点合計の上限にすると、候補の
-/// 加点前スコア（`hit.score`。正の値）を無視するため、プール最下位級
-/// （`hit.score` が本値未満）の候補でも `hit.score + candidate_boost` が本値
-/// 〔＝真の 1 位の保証下限〕を上回りうる「安全性コメントと実装の乖離」が
-/// 生じていた。また `hit.score` が本値以上の近接順位級候補を許容加点量の
-/// 上限判定から一律除外すると、加点量そのものが本値を大幅に超える大幅加点を
-/// 許してしまい「小さな加点のみ」という契約に反するため、その場合も本値自体を
-/// 上限として適用する）。
+/// 静的な下限であり、[`TieRank::GroupEnd`] 下では前提が崩れうる（先頭スコアで N 件が同点
+/// なら実際の最高融合スコアは `weight / (k_const + N)` までこの値を下回る）。そのため
+/// [`apply_soft_boost`] は `hits` の実際の最高融合スコアとの `min` で切り下げ、候補ごとに
+/// `この値 - hit.score`（`hit.score` が本値以上なら本値そのもの）を許容加点量とする。
+/// 本値単独ではプール最下位級の候補が `hit.score + candidate_boost` で保証下限を上回り
+/// うる一方、近接順位級を判定から除外すると「小さな加点のみ」の契約を破る大幅加点を
+/// 許すため。
 fn soft_boost_confirm_cap(cfg: &RrfConfig) -> f64 {
     cfg.dense_weight().min(cfg.sparse_weight()) / (cfg.k_const() + 1.0)
 }
@@ -1256,7 +1067,7 @@ impl<'a> BoostRule<'a> {
     /// `0.0 < amount <= MAX_BOOST_AMOUNT` の範囲外の場合は
     /// [`HybridError::InvalidBoost`] を返す（fail-closed）。`ids.len()` が
     /// [`MAX_BOOST_IDS`] を超える場合は [`HybridError::TooManyBoostIds`] を返す
-    /// （TASK-111。PR #257 codex-review P2 指摘対応: 呼び出し側〔[`hybrid_search_boosted`]
+    /// （TASK-111。呼び出し側〔[`hybrid_search_boosted`]
     /// の早期拒否〕がこの集合を検索実行前に全件走査・複製するため、構築時点で
     /// サイズを上限検証しアロケーション・走査コストの無制限な発生を防ぐ）。
     /// `BTreeSet::len()` は `O(1)` のため、この検証自体は集合を走査しない。
@@ -1289,62 +1100,25 @@ pub fn kind_hint_matches(hint: &str, kind: &str) -> bool {
     !hint.is_empty() && hint == kind
 }
 
-/// [`rrf_fuse`] が返した融合済みプール `hits` へソフトブーストを適用する
-/// （TASK-111・PLAN-1）。各 hit につき、所属する全ルールの `amount` を加算する。
+/// [`rrf_fuse`] が返した融合済みプール `hits` へソフトブーストを適用する（TASK-111・PLAN-1）。
+/// 各 hit につき、所属する全ルールの `amount` を加算する。候補の追加・削除は構造的に不可能
+/// （既存 `Vec` の `score` 更新のみ）で、EXT-4 の「完全除外しない」性質を型で担保する。
 ///
-/// 候補の追加・削除は構造的に不可能（既存 `Vec` の `score` 更新のみ）で、EXT-4 の
-/// 「完全除外しない」性質を型レベルで担保する。`rules.len() > MAX_BOOST_RULES` は
-/// アロケーション・走査前に [`HybridError::TooManyBoostRules`] で拒否する（[`rrf_fuse`]
-/// の長さ検証と同じ順序）。入力 `hits` に非有限スコアが 1 件でもあれば加点前に
-/// [`HybridError::NonFiniteScore`] で拒否する（`cfg` に対する検証を非有限値で汚染
-/// させないための順序。fail-closed）。各候補について、加点前スコア（`hit.score`）が
-/// [`soft_boost_confirm_cap`]（`cfg` から導出する絶対上限）未満の場合、実際に
-/// 一致した `rules` の加点合計が「その上限から `hit.score` を差し引いた残余」
-/// 以上なら [`HybridError::BoostSoftBoundExceeded`] で拒否する（TASK-111。3 回目の
-/// codex-review P1 指摘・cursor bot「Boost error contract is inconsistent」指摘
-/// 対応、および PR #257 codex-review 指摘対応: 以前は加点合計を
-/// [`soft_boost_confirm_cap`] 単独とだけ比較しており、候補の元スコアを無視して
-/// いたため、プール最下位級（元スコアが上限未満）の候補でも「元スコア＋加点」が
-/// 上限〔＝真の 1 位の保証下限〕を上回りえた）。`hit.score` が上限以上の候補
-/// （元スコア単独で既に保証下限相当の近接順位級）も、加点合計そのものが上限
-/// （`cap`）以上なら同じエラーで拒否する（4 回目の codex-review P1 指摘対応:
-/// 近接順位の逆転自体は許すべきだが、複数ルールを同一候補へ積んで
-/// `soft_boost_confirm_cap` を大幅に超える加点量を与えることまでは許容しない。
-/// 「小さな加点のみ」という PLAN-1 の契約は、真の 1 位との相対差ではなく加点量
-/// 自体の絶対上限として全候補に一貫して課す）。過去の実装（2 回目の
-/// codex-review P1 指摘対応）は候補ごとに「実スコアから
-/// `hits` の実際の最高スコア（真の 1 位）までの差」と比較しており、真の 1 位を
-/// 追い越す加点を一律拒否していた。これは近接順位を入れ替えるというソフトブースト
-/// 本来の用途（PLAN-1 の意図）そのものを検索エラーにする過剰拒否だった: 既定 RRF
-/// の単一チャネルでの実測順位差は僅か（例: 約 0.000264）であり、公開済み既定値
-/// [`SOFT_BOOST_PER_MATCH`]（`0.0007`）を 1 件適用しただけの通常利用でもこの僅差を
-/// 上回り失敗していた。真の 1 位を追い越して新たな 1 位になること自体は正常な
-/// 結果であり拒否すべきではないため、候補ごとの `margin`（実スコアから真の 1 位
-/// までの差）を上限にする方式には戻さない。`cfg` から導出する絶対上限
-/// （[`soft_boost_confirm_cap`]）から候補自身の元スコアを差し引いた値（元スコアが
-/// 上限以上の候補は上限そのもの）とだけ比較する。近接順位の正当な逆転は従来
-/// どおり妨げないが、加点量自体は上限を超えないことを全候補に一貫して要求する
-/// （詳細は [`HybridError::BoostSoftBoundExceeded`]・[`soft_boost_confirm_cap`] の
-/// ドキュメント参照）。ただし `soft_boost_confirm_cap` が前提とする「融合プールが
-/// 空でなければ真の 1 位は必ずどちらかのチャネルで rank 1 として出現する」という
-/// 保証は `RrfConfig` の既定同点順位規約 [`TieRank::GroupEnd`]（Issue #310）下では
-/// 崩れうるため、加点量そのものの絶対上限（`amount_cap`）は `hits` の実際の最高
-/// 融合スコアとの `min` で切り下げる（PR #320 codex-review P1 指摘対応）。ただし
-/// 候補ごとの残余判定の基準は静的 `soft_boost_confirm_cap` に据え置き、その結果を
-/// `amount_cap` でさらに切り下げる二段構成にする（同 PR 2 回目の指摘対応。残余の
-/// 基準に実測 `observed_top` を使うと `margin` 方式へ回帰し正当な近接順位逆転まで
-/// 過剰拒否するため）。詳細は関数本体の実装コメント参照。この判定は長さ検証・
-/// 有限性検証の後、スコア加算より先に
-/// 行う（[`TooManyCandidates`] (HybridError::TooManyCandidates) と同じ順序）。
-/// 加算後の非有限化（Inf オーバーフロー）も同様に [`HybridError::NonFiniteScore`]
-/// で拒否する（`rrf_fuse` の融合後検証と同じ方向）。最後に既存と同一の比較器
-/// （スコア降順・同点 id 昇順、`f64::total_cmp` ベース）で再ソートし、決定性を
-/// 維持する（`sort_by` を使い `sort_unstable_*` は使わない。
-/// `scripts/check_sort_determinism.sh` の対象）。
+/// - 長さ: `rules.len() > MAX_BOOST_RULES` はアロケーション・走査前に
+///   [`HybridError::TooManyBoostRules`] で拒否する（[`rrf_fuse`] の長さ検証と同じ順序）。
+/// - 有限性: 入力 `hits` に非有限スコアが 1 件でもあれば、加点前に [`HybridError::NonFiniteScore`]
+///   で拒否する（fail-closed）。加算後に非有限化（Inf オーバーフロー）した場合も同じ。
+/// - 加点量の上限（検証後・加算より先）: `hit.score` が [`soft_boost_confirm_cap`]（`cfg` 由来の
+///   絶対上限）未満なら、一致した `rules` の加点合計が「その上限 − `hit.score`」以上で
+///   [`HybridError::BoostSoftBoundExceeded`]。`hit.score` が上限以上でも、加点合計自体が上限以上
+///   なら同じエラー。近接順位の正当な逆転（真の 1 位の追い越し）は妨げない。[`TieRank::GroupEnd`]
+///   下では真の 1 位が rank 1 を得る前提が崩れうるため、加点量の絶対上限（`amount_cap`）は `hits` の
+///   実際の最高融合スコアとの `min` で切り下げる（詳細は実装コメント）。
+/// - 順序: 最後に既存と同一の比較器（スコア降順・同点 id 昇順、`f64::total_cmp`）で再ソートする
+///   （`sort_by` を使い `sort_unstable_*` は使わない。`scripts/check_sort_determinism.sh` の対象）。
 ///
-/// `hits` が空の場合は候補が存在せず、加点合計の絶対上限チェックは対象なく
-/// 自然にスキップされる（`rules` の長さ・`BoostRule::new` の値域検証は通常どおり
-/// 適用される）。
+/// `hits` が空の場合は加点量の上限判定が対象なく自然にスキップされる（`rules` の長さ・
+/// `BoostRule::new` の値域検証は通常どおり適用される）。
 pub fn apply_soft_boost(
     hits: &mut [HybridHit],
     rules: &[BoostRule<'_>],
@@ -1371,87 +1145,37 @@ pub fn apply_soft_boost(
     // 空ルール呼び出しでは以下の絶対上限チェックのループ自体を省略する。
     let total_boost: f64 = rules.iter().map(|rule| rule.amount).sum();
     if total_boost > 0.0 {
-        // 確定判定は候補ごとの加点合計を [`soft_boost_confirm_cap`]（`cfg` から
-        // 導出する絶対上限）と比較するが、`cap` 単独ではなく候補自身の加点前
-        // スコア（`hit.score`）を差し引いた**候補ごとの残余**（`cap - hit.score`）
-        // と比較する（TASK-111。PR #257 codex-review P1 指摘対応: 以前は
-        // `candidate_boost >= cap` のみで判定しており、候補の元スコアを無視して
-        // いたため、`hit.score` が正で `cap` 未満の「プール最下位級」候補でも
-        // `hit.score + candidate_boost` が `cap`（＝真の 1 位の保証下限）を上回り
-        // 得た。`hit.score` が `cap` 以上の候補（元スコア単独で既に保証下限相当
-        // 以上の近接順位級）は残余を負にせず `cap` 自体を上限として素通しする
-        // （4 回目の codex-review P1 指摘対応: 以前はここを確定判定から無条件に
-        // `continue` していたため、複数ルールを同一 id へ積んで `cap` を大幅に
-        // 超える加点量を近接順位候補へ与えられ、「小さな加点のみ」という契約に
-        // 反していた）。これにより、真の 1 位の実際のスコアが保証下限を上回る
-        // 通常のケースで、近接順位（元スコアが `cap` 以上）の候補が真の 1 位を
-        // 追い越す正当な**小さい**加点は妨げず（2 回目の codex-review P1 指摘の
-        // 再発防止）、かつ加点量自体が `cap` 以上になる非正当な大幅加点は拒否する。
-        // 詳細は [`soft_boost_confirm_cap`]・[`HybridError::BoostSoftBoundExceeded`]
-        // のドキュメント参照。`apply_soft_boost_rejects_total_exceeding_soft_bound`
-        // （`hit.score == 0.0` のケース。`cap - 0.0 == cap` で従来どおりの挙動に
-        // 一致）・`apply_soft_boost_allows_near_top_candidate_to_overtake_true_top`
-        // （`hit.score` が `cap` を大きく超える近接順位候補への**小さい**加点は
-        // 通過するケース）・
-        // `apply_soft_boost_rejects_boost_that_would_cross_guaranteed_floor_with_candidate_score`
-        // （`hit.score` が `cap` 未満かつ正のプール最下位級候補で、`candidate_boost`
-        // 単独では `cap` 未満でも `hit.score` を加えると `cap` を超えるケース）・
-        // `apply_soft_boost_rejects_boost_exceeding_cap_for_near_top_candidate`
-        // （本指摘の直接回帰: `hit.score` が `cap` 以上の近接順位候補へ、加点量
-        // 自体が `cap` を超える大幅な加点を与えるケース）で固定する。
+        // 確定判定: 候補ごとの加点合計を [`soft_boost_confirm_cap`]（`cfg` から導出する
+        // 絶対上限）に対し、`cap` 単独ではなく候補自身の加点前スコアを差し引いた残余
+        // （`cap - hit.score`）と比較する。元スコアを無視すると、`cap` 未満の「プール最下位級」
+        // 候補でも `hit.score + candidate_boost` が `cap`（＝真の 1 位の保証下限）を上回りうる。
+        // `hit.score` が `cap` 以上の候補（近接順位級）は残余を負にせず `cap` 自体を上限とする:
+        // 真の 1 位を追い越す正当な**小さい**加点は妨げず、加点量自体が `cap` 以上になる
+        // 大幅加点は拒否する（詳細は [`soft_boost_confirm_cap`]・
+        // [`HybridError::BoostSoftBoundExceeded`]）。
         //
-        // PR #320 codex-review P1 指摘対応（Issue #310 由来。1 回目）: `RrfConfig`
-        // の既定同点順位規約が [`TieRank::GroupEnd`] になったことで、
-        // `soft_boost_confirm_cap` が前提としていた「融合プールが空でない限り真の
-        // 1 位はどちらかのチャネルで必ず rank 1 として出現し、少なくとも
-        // `min(dense_weight, sparse_weight) / (k_const + 1)` を得る」という下限保証が
-        // 崩れうる。先頭スコアで N 件が同点の場合、[`accumulate_ranked`] は同点
-        // グループ内の全候補へグループ末尾順位（`rank = 1 + N`）を割り当てるため、
-        // 実際の最高融合スコアは `weight / (k_const + N)` まで下がりうる（`N` が
-        // 大きいほど静的 `soft_boost_confirm_cap` を大きく下回る）。これを静的値
-        // 単独で確定判定の上限に使い続けると、この場合に許容される加点量が実際の
-        // 融合スコア分布に対して過大になり、「小さな加点のみ」（PLAN-1）の契約が
-        // 破れる。
-        //
-        // PR #320 codex-review P1 指摘対応（2 回目・cursor-bot 指摘）: 1 回目の
-        // 対応では静的 `cap` と `observed_top` の小さい方をそのまま候補ごとの残余
-        // 計算（`allowed = cap - hit.score`）の基準にも使っていた。これだと
-        // `hit.score < cap` の候補の残余がまさに「実際の 1 位との差（margin）」に
-        // 退化し、`GroupEnd` 下で同点上位グループのすぐ下に位置する候補へ既定加点
-        // `SOFT_BOOST_PER_MATCH` を与えるだけで拒否されてしまう（2 回目の
-        // codex-review P1 指摘で撤回済みの margin 拒否方式の再発）。そこで役割を
-        // 分離する: 加点量そのものの絶対上限（`amount_cap`）は引き続き静的
-        // `soft_boost_confirm_cap` と `observed_top` の小さい方で切り下げるが、
-        // 候補ごとの残余判定の基準（`static_cap - hit.score`）は静的 `cap` に戻し、
-        // その結果を `amount_cap` でさらに切り下げる。これにより
-        // `observed_top` がどれだけ小さくても近接順位への小さな既定加点は通る
-        // （margin 拒否の再発防止）一方、加点量自体は常に `observed_top` で
-        // 頭打ちにされる（実際の融合スコア分布に対して過大な加点は通さない、
-        // 1 回目の対応の目的も維持）。`hits` が空でない場合のみこの分岐に入るため
-        // `fold` の初期値 `NEG_INFINITY` が実際に採用されることはない
-        // （`apply_soft_boost_cap_is_bounded_by_observed_top_when_top_is_tied_group`・
-        // `apply_soft_boost_default_amount_passes_for_near_top_hit_below_tied_top`
-        // で固定）。`observed_top <= 0.0` の退化ケース（極端な `cfg` で融合スコアが
-        // 非正になる場合）は `amount_cap <= 0.0` となり全加点を拒否する側に倒れるが、
-        // これは fail-closed として妥当（加点対象となる保証下限自体が存在しない
-        // 状況で加点を通す理由がない）。
+        // 既定の同点順位規約 [`TieRank::GroupEnd`] 下では、`soft_boost_confirm_cap` が前提とする
+        // 「真の 1 位は必ず rank 1 を得る」保証が崩れうる。先頭スコアで N 件が同点なら
+        // [`accumulate_ranked`] は同点グループ全体へ末尾順位（`rank = 1 + N`）を与え、実際の
+        // 最高融合スコアは `weight / (k_const + N)` まで下がるため、静的 `cap` だけでは許容量が
+        // 実際のスコア分布に対して過大になる。そこで役割を分ける: 加点量の絶対上限
+        // （`amount_cap`）は静的 `cap` と `observed_top`（実際の最高融合スコア）の小さい方、
+        // 候補ごとの残余判定は静的 `cap` 基準のまま。残余の基準を `observed_top` にすると
+        // margin 拒否へ退化し、近接順位への小さな既定加点まで拒否してしまう。
+        // `hits` が空でない場合のみここへ入るため `fold` の初期値 `NEG_INFINITY` は採用されない。
+        // `observed_top <= 0.0` の退化（極端な `cfg`）は `amount_cap <= 0.0` で全加点を拒否する
+        // fail-closed に倒れる（保証下限が存在しない状況で加点を通す理由がない）。
         let static_cap = soft_boost_confirm_cap(cfg);
         let observed_top = hits
             .iter()
             .map(|hit| hit.score)
             .fold(f64::NEG_INFINITY, f64::max);
-        // `amount_cap` は「加点量そのものの絶対上限」（codex-review P1 対応。
-        // `observed_top` が `static_cap` を下回る退化ケースでも、加点量自体を
-        // 実際の融合スコア分布に対して過大にしない）。一方、候補ごとの残余判定
-        // （`allowed`）は `static_cap` を基準に据え直す（PR #320 2 回目の
-        // cursor-bot 指摘対応。`observed_top` を残余の基準にすると
-        // `cap - hit.score` が「実際の 1 位との差（margin）」そのものに退化し、
-        // `GroupEnd` 下で同点上位グループのすぐ下に位置する候補へ既定加点
-        // `SOFT_BOOST_PER_MATCH` を与えるだけで拒否されてしまう〔過去に 2 回目の
-        // codex-review P1 指摘で撤回した margin 拒否方式の再発〕。残余の基準を
-        // `static_cap` に固定することで、`observed_top` がどれだけ小さくても
-        // 同点上位グループ直下への小さな既定加点は通す一方、`amount_cap` により
-        // 加点量自体の絶対上限は常に `observed_top` で頭打ちにする）。
+        // `amount_cap` は加点量そのものの絶対上限。`observed_top` が `static_cap` を下回る
+        // 退化ケースでも、加点量を実際の融合スコア分布に対して過大にしない。候補ごとの残余
+        // 判定（`allowed`）の基準は `static_cap` のままにする: `observed_top` を基準にすると
+        // `cap - hit.score` が実際の 1 位との差（margin）に退化し、`GroupEnd` 下で同点上位
+        // グループ直下の候補への既定加点 `SOFT_BOOST_PER_MATCH` まで拒否してしまう。この構成なら
+        // 近接順位への小さな既定加点は通しつつ、加点量自体は常に `observed_top` で頭打ちになる。
         let amount_cap = static_cap.min(observed_top);
         for hit in hits.iter() {
             let candidate_boost: f64 = rules
@@ -1462,18 +1186,13 @@ pub fn apply_soft_boost(
             if candidate_boost <= 0.0 {
                 continue;
             }
-            // `allowed` は「この候補が受け取れる加点量そのものの上限」。元スコアが
-            // `static_cap` 未満の候補は残余（`static_cap - hit.score`）を `amount_cap`
-            // でさらに切り下げる（近接順位でない候補が加点だけで保証下限を飛び越え
-            // るのを防ぐ、従来どおりの判定。基準を `static_cap` に据えることで
-            // margin 拒否の再発を防ぐ。上記コメント参照）。元スコアが `static_cap`
-            // 以上の候補（近接順位級。追い越し自体は PLAN-1 の正当な用途のため
-            // 拒否しない）でも `amount_cap` 自体を上限にする（4 回目の
-            // codex-review P1 指摘対応: 以前は `hit.score >= cap` の候補を確定判定
-            // から無条件に除外していたため、`BoostRule::new` の範囲内で複数ルールを
-            // 同一 id に積むと `soft_boost_confirm_cap` を大幅に超える加点量
-            // （早期検査 `soft_boost_loose_upper_bound` は通過する程度の合計）を
-            // 適用でき、「小さな加点のみ」という契約〔PLAN-1〕に反していた）。
+            // `allowed` はこの候補が受け取れる加点量の上限。元スコアが `static_cap` 未満なら
+            // 残余（`static_cap - hit.score`）を `amount_cap` でさらに切り下げる（近接順位で
+            // ない候補が加点だけで保証下限を飛び越えるのを防ぐ。基準を `static_cap` に据えるのは
+            // margin 拒否を避けるため）。元スコアが `static_cap` 以上の候補（近接順位級。追い越し
+            // 自体は PLAN-1 の正当な用途）も `amount_cap` を上限とし、複数ルールを同一 id に積んで
+            // `soft_boost_confirm_cap` を大幅に超える加点量を与えることは許さない
+            // （「小さな加点のみ」という PLAN-1 の契約）。
             let allowed = if hit.score >= static_cap {
                 amount_cap
             } else {
@@ -1513,41 +1232,26 @@ pub fn apply_soft_boost(
     Ok(())
 }
 
-/// 密検索 provider と疎検索インデックスを RRF で統合検索する入口
-/// （CORE-3〜5 実装の密検索 provider・`sparse.rs` の疎検索との統合点）。
+/// 密検索 provider と疎検索インデックスを RRF で統合検索する入口（CORE-3〜5 の密検索 provider と `sparse.rs` の統合点）。
 ///
-/// 密側は `provider.search()` を `k = cfg.pool_depth` で実行し（`input.k` は本関数が
-/// 上書きするため呼び出し元の値は無視される）、疎側は
-/// `sparse_index.search_within(query_text, cfg.pool_depth, &visible_ids)`
-/// （[`crate::sparse::SparseIndex::search_within`]）を実行する。[`rrf_fuse`] で
-/// 融合した後、先頭 `k` 件へ切り詰めて返す。
+/// 密側は `provider.search()` を `k = cfg.pool_depth` で実行し（`input.k` は上書きされ、
+/// 呼び出し元の値は無視される）、疎側は [`crate::sparse::SparseIndex::search_within`] を
+/// `cfg.pool_depth` で実行する。[`rrf_fuse`] で融合し、先頭 `k` 件へ切り詰めて返す。
 ///
-/// `k` は `1..=cfg.pool_depth()` を検証し、`0` または超過は [`HybridError::InvalidK`]。
-/// `cfg.pool_depth()` 自体が `MAX_POOL_DEPTH` 以下であることは [`RrfConfig::new`] が
-/// 構築時に保証済みのため、ここでの上限は常に `cfg.pool_depth()` を基準にする（密・疎
-/// 双方とも融合対象は先頭 `cfg.pool_depth()` 件までしか取り込まれないため、`k` が
-/// それを超えると要求された件数を満たせないまま静かに縮退する。上限を
-/// `MAX_POOL_DEPTH` 固定にすると `cfg.pool_depth()` がそれより小さい既定構成
-/// （`RrfConfig::default()` は 200）で `k` が縮退域に入っても検出できないため、
-/// `cfg.pool_depth()` を基準にして fail-closed に拒否する）。
-///
-/// 契約: `input`（[`SearchInput`]）は `core.rs` と同じく「呼び出し元が可視行のみへ
-/// 縮約済み」であることが前提であり、テナント境界はこの層より上で完結する（本関数は
-/// 境界を弱めない）。密側は `provider`（`input` と別個の trait object であり
-/// 「`input.ids` 外の id を返さない」ことは型では強制されない）の戻り値を検証し、
-/// `input.ids`（可視集合）外の id が 1 件でも含まれていたら黙って除外せず
-/// [`HybridError::ProviderResultRejected`] で検索全体を拒否する（モジュール
-/// ドキュメント参照。事後フィルタだと不可視 id が `cfg.pool_depth()` の候補枠を
-/// 占有した場合に可視ヒットを復元できず、結果件数の差から不可視データの有無が
-/// 外部へ漏れうるため）。疎側も同じ理由で事後フィルタは使わず、
-/// `sparse_index.search()` ではなく統計・候補選出を `visible_ids` へ縮約する
-/// [`crate::sparse::SparseIndex::search_within`] を呼ぶ（モジュールドキュメント参照）。
-///
-/// 出力の順序契約: [`rrf_fuse`] が返す融合スコア降順・同点 id 昇順の順序をそのまま
-/// 維持して `k` 件へ `truncate` する。RRF 同点グループ（同一融合スコアを持つ id 群）の
-/// 途中で `k` 打ち切りが起こりうるが、その場合も含めタイブレークは常に id 昇順で
-/// 決定的である（`fused` は `truncate` 前の時点で既に id 昇順にソート済みの同点グループ
-/// を持つため、どの位置で打ち切っても採用される id 集合は再現可能）。
+/// - 前提: `input`（[`SearchInput`]）は呼び出し元が可視行のみへ縮約済み。テナント境界は
+///   この層より上で完結し、本関数は境界を弱めない。
+/// - エラー（`k`）: `1..=cfg.pool_depth()` 外は [`HybridError::InvalidK`]。融合対象は先頭
+///   `cfg.pool_depth()` 件までで、超過した `k` は静かに縮退するため、上限は
+///   `MAX_POOL_DEPTH` 固定ではなく `cfg.pool_depth()` 基準で fail-closed に拒否する。
+/// - エラー（密側）: `provider` は `input` と別個の trait object で「`input.ids` 外の id を
+///   返さない」ことを型では強制できない。戻り値に可視集合外の id が 1 件でもあれば、
+///   除外せず [`HybridError::ProviderResultRejected`] で検索全体を拒否する（事後フィルタ
+///   では不可視 id が候補枠を占有した場合に結果件数の差から不可視データの有無が漏れうる。
+///   モジュールドキュメント参照）。疎側も同じ理由で、統計・候補選出を `visible_ids` へ
+///   縮約する `search_within` を呼び、`search()` の事後フィルタは使わない。
+/// - 順序: [`rrf_fuse`] の融合スコア降順・同点 id 昇順のまま `k` 件へ `truncate` する。
+///   同点グループの途中で打ち切られても id 昇順で決定的なため、採用される id 集合は
+///   再現可能。
 pub fn hybrid_search(
     provider: &dyn SearchProvider,
     input: SearchInput<'_>,
@@ -1711,7 +1415,7 @@ fn hybrid_search_inner(
     }
     // ルール件数の検証は [`apply_soft_boost`] 内でも行われるが、ここではそれより先
     // （`provider.search`・可視性走査・`SparseIndex::search_within`・`rrf_fuse` より
-    // 前）に同じ検証を行う（codex-review P2 指摘対応）。`k` の検証と同じ「安価な
+    // 前）に同じ検証を行う。`k` の検証と同じ「安価な
     // 入力検証を高コストな処理より先に行う」順序を踏襲し、契約違反の呼び出し元が
     // 無駄な検索コストを消費させられないようにする。
     if rules.len() > MAX_BOOST_RULES {
@@ -1722,25 +1426,18 @@ fn hybrid_search_inner(
         .into());
     }
     // 加点上限の**確定**判定は融合プールが揃った後の [`apply_soft_boost`]
-    // （[`soft_boost_confirm_cap`]。`cfg` から導出する絶対上限）が担う。ここでは
-    // まだ `hits` が存在しないため確定判定はできないが、`cfg` だけから導出できる
-    // **緩い**上限（[`soft_boost_loose_upper_bound`]。理論上のスコア絶対上限を
-    // 分子に、下限を `0.0` とみなした安全側の上界）を使い、それすら下回れない
-    // 加点合計は `provider.search`・`SparseIndex::search_within`・`rrf_fuse` を
-    // 経ずに早期拒否する（codex-review P2 指摘対応）。この早期拒否は「確実に安全」
-    // の判定ではなく「確実に危険」の判定であり、ここを通過しても [`apply_soft_boost`]
-    // 側の確定判定で拒否されうる（2 回目の codex-review P1 指摘対応: 以前はここが
-    // `cfg` の重みだけから理論値を導出し、それを唯一の判定基準にしていたため、
-    // 重みが大きい方のチャネルがクエリ不一致で空になるケースで上限を過大評価
-    // していた）。
+    // （[`soft_boost_confirm_cap`]。`cfg` から導出する絶対上限）が担う。ここではまだ `hits` が
+    // 無いため、`cfg` だけから導出できる**緩い**上限（[`soft_boost_loose_upper_bound`]。理論上の
+    // スコア絶対上限を分子に、下限を `0.0` とみなした安全側の上界）を使い、それすら下回れない
+    // 加点合計は `provider.search`・`SparseIndex::search_within`・`rrf_fuse` を経ずに早期拒否する。
+    // これは「確実に危険」の判定であり「確実に安全」ではない。ここを通過しても
+    // [`apply_soft_boost`] 側の確定判定で拒否されうる（重みが大きい方のチャネルがクエリ不一致で
+    // 空になるケースで上限を過大評価しないよう、`cfg` の重みだけの理論値を唯一の基準にしない）。
     //
-    // 「確実に危険」の見積もりは候補ごとに行う必要がある: `rules` の対象 id が
-    // 互いに素な場合、実際にはどの候補も全ルールの加点を同時に受け取ることは
-    // ないため、単純に全ルールの `amount` を合算すると実際には起こり得ない過大な
-    // 合計で誤って早期拒否してしまう（3 回目の codex-review P1 指摘・cursor bot
-    // 「Boost error contract is inconsistent」指摘対応）。`rules` はまだ `hits` に
-    // 触れていないため、各ルールの対象 `ids`（[`BoostRule`]）自体から「同一 id に
-    // 適用され得る加点の合計」の最大値を求める。
+    // 見積もりは候補ごとに行う: `rules` の対象 id が互いに素なら、どの候補も全ルールの加点を
+    // 同時には受け取らないため、全ルールの `amount` を単純合算すると実際には起こり得ない過大な
+    // 合計で誤って早期拒否してしまう。`rules` は `hits` に触れていないので、各ルールの対象 `ids`
+    // （[`BoostRule`]）から「同一 id に適用され得る加点の合計」の最大値を求める。
     let mut per_id_boost: BTreeMap<u64, f64> = BTreeMap::new();
     for rule in rules {
         for &id in rule.ids {
@@ -1771,8 +1468,7 @@ fn hybrid_search_inner(
     // （[`exclude_undetermined_boundary_group`] ドキュメント参照。位置ベースで
     // `pool_depth` 件へ部分採用する・観測できた分をそのまま受理するのいずれも、
     // 拡張取得列が常に同点 id 昇順であることに起因して最小 id 側だけが根拠なく
-    // 生き残る id 依存バイアスが残るため採らない。Issue #320 codex-review P1
-    // 指摘対応）。
+    // 生き残る id 依存バイアスが残るため採らない）。
     let dense_cap = MAX_FETCH_K.min(input.ids.len());
     let mut dense_fetch_k = cfg
         .pool_depth()
@@ -1791,7 +1487,7 @@ fn hybrid_search_inner(
         // 返さない」「要求した `k`（＝ `dense_fetch_k`）以下の件数しか返さない」ことは
         // いずれも型では強制されない（呼び出し元の実装ミス・バグの余地がある）。
         let hits: Vec<CandidateHit> = provider.search(dense_input)?;
-        // 長さ検証を可視性走査より先に行う（3 回目の codex-review P1 指摘対応）。
+        // 長さ検証を可視性走査より先に行う。
         // `rrf_fuse_with_limits` 自身も同じ長さ検証を行うが、ここで早期に拒否する
         // ことで、契約違反 provider が `dense_fetch_k` を大きく超える件数を返した
         // 場合に直後の可視性走査（`.iter().any(...)`）が不要な O(n) コストを
@@ -1805,8 +1501,8 @@ fn hybrid_search_inner(
         }
         // 事後フィルタ（不可視 id だけを黙って除外する）はしない: 不可視 id が
         // `dense_fetch_k` の候補枠を占有していた場合、フィルタ後に可視ヒットを
-        // 復元できず、結果件数の差から不可視データの有無が外部へ漏れる（2 回目の
-        // codex-review P0 指摘対応。モジュールドキュメント参照）。可視性検証は
+        // 復元できず、結果件数の差から不可視データの有無が外部へ漏れる（モジュール
+        // ドキュメント参照）。可視性検証は
         // 取得した全件（拡張後の `dense_fetch_k` 件）に対して行い、境界完全化が
         // この検証を弱めない（[`complete_boundary_tie_group`] は可視性検証を
         // 通過した後の列にのみ作用する）。1 件でも可視集合外の id が含まれていたら
@@ -1824,7 +1520,7 @@ fn hybrid_search_inner(
         }
         // 拡張取得列（`dense_fetch_k` 件。`pool_depth` を超えうる）全体に対し、
         // 有限性・ソート順・重複 id を [`complete_boundary_tie_group`] の前に検証
-        // する（codex-review P1 指摘対応。`complete_boundary_tie_group` は境界より
+        // する（`complete_boundary_tie_group` は境界より
         // 内側を保持しつつ末尾側だけを切り詰める場合があり、切り詰められて消える
         // 末尾部分は後段の [`rrf_fuse_with_limits`] の検証対象に含まれなくなる。
         // fail-closed 方針（coding-rust.md）に従い、切り詰め前の拡張列全体を検証
@@ -1848,7 +1544,7 @@ fn hybrid_search_inner(
                     // 再取得の余地がない（[`MAX_FETCH_K`]・可視集合の大きさに
                     // 達した）: 境界の同点グループ全体を除外する
                     // （[`exclude_undetermined_boundary_group`] ドキュメント参照。
-                    // Issue #320 codex-review P1 指摘対応: 観測分をそのまま受理
+                    // 観測分をそのまま受理
                     // すると provider の同点順序〔id 昇順〕依存の偏りが残るため）。
                     let resolved =
                         exclude_undetermined_boundary_group(observed, cfg.pool_depth(), |h| {
@@ -1860,35 +1556,23 @@ fn hybrid_search_inner(
             }
         }
     };
-    // 疎側は `sparse_index.search()`（インデックス全体を母数に統計・Top-k を計算する
-    // API）ではなく `search_within()`／`score_within()`（[`SparseIndex::
-    // search_within`]・[`SparseIndex::score_within`]。Issue #392 で後者へ切替え。
-    // 統計母数・候補選出を `visible_ids` へ縮約する契約は共通）を使う。
-    // `search()` の後段フィルタ（旧実装）は「不可視文書が Top-k のプールを占有して
-    // 可視文書を押し出す」「`doc_count`/`doc_freq` を通じて不可視文書の内容・存在が
-    // 可視文書の順位へ影響する」という 2 つの経路でテナント境界を弱めてしまう
-    // （後段フィルタでは統計計算・候補選出そのものへの影響を防げない。Issue #36
-    // codex-review P0 指摘対応）。`search_within`／`score_within` は統計・候補選出を
-    // `visible_ids` へ縮約した上で計算するため、この 2 経路をともに断つ。
+    // 疎側は `search()`（インデックス全体を母数に統計・Top-k を計算する）ではなく
+    // `search_within()`／`score_within()`（[`SparseIndex::search_within`]・
+    // [`SparseIndex::score_within`]。統計母数・候補選出を `visible_ids` へ縮約する）を使う。
+    // 後段フィルタでは、不可視文書が Top-k のプールを占有して可視文書を押し出す経路と、
+    // `doc_count`/`doc_freq` を通じて不可視文書の内容・存在が可視文書の順位へ影響する経路を
+    // 断てず、テナント境界が弱まるため。
     //
-    // 境界の同点グループ完全化（Issue #310 codex-review P1 指摘対応。当初「BM25 は
-    // 連続値なので同点が実質発生しない」としていたが誤り: 同一語頻度・同一文書長の
-    // 文書は同一スコアになりうるため、`search_within`（旧実装）が内部で `pool_depth`
-    // 件へ切り詰めた後に `TieRank::GroupEnd` を適用するだけでは境界の同点グループが
-    // `SparseIndex` 内部の doc_id 昇順タイブレークで分断され、密側と同型の id 依存
-    // バイアスが残る）。密側と同じ再取得ループ（Issue #320）で疎側を再評価し、
-    // [`complete_boundary_tie_group_by`] で境界の同点グループの終端確定を試みる
-    // （Issue #392 以降は `score_within` を 1 回・各ラウンドは [`crate::sparse::
-    // SparseScored::top`] による前方一致な切り出しで再評価する。詳細は
-    // `sparse_refetch_loop` ドキュメント参照）。密側と対称に、拡張取得列の契約検証
-    // （[`validate_extended_pool`]）も
-    // `complete_boundary_tie_group_by` の前に必ず行う（codex-review P1 指摘対応:
-    // 以前は疎側だけ長さ検証のみで、切り詰められて消える末尾の契約違反を検知
-    // できなかった）。
-    // 発火した `fetch_k` の記録は診断専用（[`sparse_refetch_observed`]）であり、
-    // 通常の検索経路では使わない。no-op クロージャを渡すことで記録用の
-    // `Vec` 確保・push を通常経路のホットパスへ持ち込まない
-    // （codex-review P2 指摘対応・PR #416）。
+    // 境界の同点グループ完全化: BM25 でも同一語頻度・同一文書長の文書は同一スコアになりうる。
+    // `pool_depth` 件への切り詰めだけでは境界の同点グループが doc_id 昇順タイブレークで
+    // 分断され、密側と同型の id 依存バイアスが残る。そこで密側と同じ再取得ループで疎側を
+    // 再評価し、[`complete_boundary_tie_group_by`] で終端確定を試みる（`score_within` を
+    // 1 回呼び、各ラウンドは [`crate::sparse::SparseScored::top`] による前方一致な切り出しで
+    // 再評価する。詳細は `sparse_refetch_loop`）。密側と対称に、拡張取得列の契約検証
+    // （[`validate_extended_pool`]）も `complete_boundary_tie_group_by` の前に必ず行い、
+    // 切り詰められて消える末尾の契約違反を検知する。
+    // 発火した `fetch_k` の記録は診断専用（[`sparse_refetch_observed`]）で、通常経路には
+    // no-op クロージャを渡し、記録用の `Vec` 確保・push をホットパスへ持ち込まない。
     let (sparse_hits, sparse_limit) = sparse_refetch_loop(
         sparse_index,
         query_text,
@@ -1963,23 +1647,16 @@ impl VisibleIdSet {
     }
 }
 
-/// 疎側再取得ループ本体（Issue #320 の再取得ループ実装そのもの）。
-/// [`hybrid_search_boosted`] とテスト・ベンチ向け公開フック
-/// `sparse_refetch_observed`（非既定 feature `bench-internals` 限定のため
-/// プレーンな code span で参照する）の双方がこの 1 実装を共有する。分離した理由は
-/// Issue #387 PR #416 codex-review P1 指摘対応: 以前は
-/// `crates/engine/benches/harness/hybrid_profile.rs` が本ループの境界同点判定
-/// （[`resolve_boundary_tie_group`]）をベンチ側で複製・予測しており、
-/// production 側の分岐・定数が変わっても複製が追随せず誤った基線を実測値として
-/// 報告しうる構造だった。本関数を切り出して公開フックから同じコードパスを
-/// 呼べるようにすることで、ベンチ側の「予測」を production の「実測」へ置き換える。
+/// 疎側再取得ループ本体（Issue #320）。[`hybrid_search_boosted`] とテスト・ベンチ向け公開フック
+/// `sparse_refetch_observed`（非既定 feature `bench-internals` 限定のためプレーンな code span で
+/// 参照する）の双方がこの 1 実装を共有する。ベンチ側が境界同点判定
+/// （[`resolve_boundary_tie_group`]）を複製・予測すると、production の分岐・定数が変わっても
+/// 追随せず誤った基線を報告しうるため、公開フックから同じコードパスを呼べるようにして
+/// 「予測」を production の「実測」にする。
 ///
-/// `record_fetch_k` は各ラウンドで実際に呼んだ `fetch_k` を通知するフック。
-/// production 経路（[`hybrid_search_boosted`]）は記録が不要なため no-op
-/// クロージャを渡し、診断経路（`sparse_refetch_observed`）だけが `Vec` へ
-/// 蓄積する（codex-review P2 指摘対応・PR #416: 以前は本関数が常に `Vec` を
-/// 確保していたため、記録を使わない通常の hybrid 検索にも不要なヒープ確保・
-/// push が追加されていた）。
+/// `record_fetch_k` は各ラウンドで実際に呼んだ `fetch_k` を通知するフック。production 経路は
+/// 記録が不要なので no-op クロージャを渡し、診断経路（`sparse_refetch_observed`）だけが `Vec` へ
+/// 蓄積する（通常の hybrid 検索へ不要なヒープ確保・push を持ち込まない）。
 fn sparse_refetch_loop(
     sparse_index: &SparseIndex,
     query_text: SparseQuery<'_>,
@@ -1995,15 +1672,13 @@ fn sparse_refetch_loop(
         .checked_mul(2)
         .unwrap_or(sparse_cap)
         .min(sparse_cap);
-    // 疎側（BM25）は 1 回の posting 走査でスコア `> 0` の可視ヒット全体が
-    // 確定するため（[`crate::sparse::SparseIndex::score_within`] ドキュメント
-    // 参照）、`fetch_k` を倍増させる各ラウンドでクエリを再スコアリングする
-    // 必要はない（Issue #392。旧実装は各ラウンドで `search_within` を呼び
-    // `acc: Vec<f64>` の `O(N)` 再確保・posting 再走査・Top-k 再選出を
-    // 繰り返していた）。ここでスコア計算を 1 回だけ行い、各ラウンドは
-    // [`crate::sparse::SparseScored::top`] による前方一致な Top-k 拡張へ
-    // 置き換える。`fetch_k` のスケジュール・`hits.len()`（`min(fetch_k, M)`）・
-    // 以降の境界同点判定はいずれも旧実装と同一のまま変わらない。
+    // 疎側（BM25）は 1 回の posting 走査でスコア `> 0` の可視ヒット全体が確定するため
+    // （[`crate::sparse::SparseIndex::score_within`] ドキュメント参照）、`fetch_k` を倍増させる
+    // 各ラウンドでクエリを再スコアリングしない（`search_within` の再呼び出しは `acc: Vec<f64>` の
+    // `O(N)` 再確保・posting 再走査・Top-k 再選出を伴う）。スコア計算は 1 回だけ行い、各ラウンドは
+    // [`crate::sparse::SparseScored::top`] による前方一致な Top-k 拡張で済ませる。`fetch_k` の
+    // スケジュール・`hits.len()`（`min(fetch_k, M)`）・境界同点判定は、各ラウンドで
+    // `search_within` を呼ぶ場合と同一になる。
     // 最初のスコアリングだけが方式で分かれる（Issue #2116）。以降の再取得ループ・境界同点の
     // 処理は literal／構文の両方で共有する。
     let mut scored = match query_text {
@@ -2055,23 +1730,18 @@ fn sparse_refetch_loop(
     Ok((sparse_hits, sparse_limit))
 }
 
-/// [`sparse_refetch_loop`]（[`hybrid_search_boosted`] の疎側再取得ループ実装
-/// そのもの）を呼び出し、実際に発火した `fetch_k` の列も含めて返すテスト・
-/// ベンチ向け公開フック（Issue #387 PR #416 codex-review P1 指摘対応。
-/// `sparse_refetch_loop` ドキュメント参照）。production の挙動を変えず、
-/// 呼び出し列を外部から観測できるようにするためだけの薄いラッパー。列の
-/// 確保・記録はこの診断経路だけが行う（codex-review P2 指摘対応・PR #416。
-/// `sparse_refetch_loop` ドキュメント参照）。
+/// [`sparse_refetch_loop`]（[`hybrid_search_boosted`] の疎側再取得ループ実装そのもの）を呼び出し、
+/// 実際に発火した `fetch_k` の列も含めて返すテスト・ベンチ向け公開フック。production の挙動を
+/// 変えず、呼び出し列を外部から観測できるようにするためだけの薄いラッパー。列の確保・記録は
+/// この診断経路だけが行う（`sparse_refetch_loop` ドキュメント参照）。
 ///
-/// 戻り値は `(疎ヒット, 疎側 fetch_k 上限〔最終ラウンドの fetch_k〕, 実際に
-/// 呼ばれた fetch_k の列)`。`sparse_index.score_within` を 1 回・
-/// `SparseScored::top` を実際に複数回呼び出すため副作用（計算コスト）は
-/// production の疎側検索と同一（Issue #392）。
+/// 戻り値は `(疎ヒット, 疎側 fetch_k 上限〔最終ラウンドの fetch_k〕, 実際に呼ばれた fetch_k の列)`。
+/// `sparse_index.score_within` を 1 回・`SparseScored::top` を複数回呼ぶため、計算コストは
+/// production の疎側検索と同一。
 ///
-/// **ベンチ・診断専用**。非既定 feature `bench-internals` でのみ公開する
-/// （codex-review P2 指摘対応・PR #416: 以前は無条件で engine の公開 API に
-/// 含まれており、production の公開面がベンチ都合の内部観測フックまで広がって
-/// いた）。既定ビルド・`wire-server` からは到達不能。
+/// **ベンチ・診断専用**。非既定 feature `bench-internals` でのみ公開する（production の公開面が
+/// ベンチ都合の内部観測フックまで広がらないようにするため）。既定ビルド・`wire-server` からは
+/// 到達不能。
 #[cfg(feature = "bench-internals")]
 pub fn sparse_refetch_observed(
     sparse_index: &SparseIndex,
@@ -2093,8 +1763,7 @@ pub fn sparse_refetch_observed(
     Ok((sparse_hits, sparse_limit, fetch_ks))
 }
 
-/// [`complete_boundary_tie_group_by`] の判定結果（Issue #320 codex-review P1 指摘
-/// 対応）。境界の同点グループが取得済み範囲内で終端確定できたか（`Resolved`）、
+/// [`complete_boundary_tie_group_by`] の判定結果。境界の同点グループが取得済み範囲内で終端確定できたか（`Resolved`）、
 /// できず再取得が必要か（`Undetermined`）を型で区別し、位置ベースの部分採用
 /// （ID 昇順で最小 ID だけが残る id 依存バイアス）を呼び出し元が誤って選べない
 /// ようにする。いずれのバリアントも内部の `Vec<T>` は元の並び順（スコア降順・
@@ -2120,8 +1789,7 @@ pub(crate) enum TieBoundary<T> {
 /// 密検索プールを [`RrfConfig::pool_depth`] の境界で「同点グループの途中で切らない」
 /// よう完全化する（Issue #310）。production 経路（[`hybrid_search_boosted`]）は
 /// 密・疎とも [`resolve_boundary_tie_group`] 経由で [`complete_boundary_tie_group_by`]
-/// を直接呼ぶため、本関数はテスト専用（Issue #320 の非正スコア分岐導入で production
-/// 呼び出しが無くなった）。
+/// を直接呼ぶため、本関数はテスト専用。
 #[cfg(test)]
 fn complete_boundary_tie_group(
     dense: Vec<CandidateHit>,
@@ -2132,37 +1800,23 @@ fn complete_boundary_tie_group(
 }
 
 /// [`complete_boundary_tie_group`] の汎用実装（`pub(crate)`）。密側（[`CandidateHit`]・
-/// `score: f32`）・疎側（[`crate::sparse::ScoredDoc`]・`score: f64`）いずれの型からも
-/// `score_of` で `f64` スコアを取り出せるようにし、境界完全化ロジック自体は 1 箇所に
-/// 集約する（Issue #310 codex-review P1 指摘対応: 疎側も密側と同じ境界完全化が必要な
-/// ため、型ごとの実装の重複・乖離を避ける）。
+/// `score: f32`）・疎側（[`crate::sparse::ScoredDoc`]・`score: f64`）のどちらからも
+/// `score_of` で `f64` スコアを取り出せるようにし、境界完全化ロジックを 1 箇所に集約する。
 ///
-/// `items` は呼び出し元契約（スコア降順・同点 id 昇順）に従っている前提だが、その
-/// 前提自体は呼び出し元の後段 [`rrf_fuse_with_limits`] が独立に検証する。
+/// `items` は呼び出し元契約（スコア降順・同点 id 昇順）に従う前提で、その検証は後段の
+/// [`rrf_fuse_with_limits`] が独立に行う。
 ///
-/// - `items.len() < pool_depth` なら呼び出し元の `fetch_k` 未満しか返っていない
-///   （＝呼び出し元の `*_exhaustive` 算出により必ず exhaustive）ためそのまま
-///   `Resolved` で返す（境界そのものが存在しない）。
-/// - `items.len() == pool_depth` は、境界の末尾要素が未取得候補と同点かどうかを
-///   比較対象なしに判定できない。`exhaustive` ならそのまま真の終端として
-///   `Resolved` で返す。非 `exhaustive` なら終端を確定できないため `Undetermined`
-///   で返す（呼び出し元が `fetch_k` を伸ばして再取得するか、再取得の余地がなければ
-///   この列を最終結果として受理する。Issue #320 codex-review P1 指摘対応: 丸ごと
-///   除外すると全件同点コーパスで結果が空になる回帰があったため、削除ではなく
-///   観測できた範囲を保持する設計にした上で、さらに位置ベースの `pool_depth` 件
-///   切り詰め〔ID 依存〕もしない設計へ改めた）。
-/// - `items.len() > pool_depth`（`fetch_k > pool_depth` で拡張取得できた通常経路）は
-///   先頭 `pool_depth` 件の末尾スコアと `pool_depth` 番目（0-based で `pool_depth`）の
-///   スコアが異なれば、境界は同点グループを切っていないため `pool_depth` 件へ
-///   切り詰めて `Resolved` で返す（従来と同じ挙動）。一致する場合は境界のグループが
-///   `pool_depth` を跨いでいる。そのグループと同点の要素を末尾まで走査し、グループの
-///   終端が取得済み範囲内で確定できればグループ全体を含めて `Resolved` で返す。
-///   取得済み範囲の最後の要素までが同点でグループ終端が確定できない場合、
-///   `exhaustive` なら取得済み範囲の末尾がそのまま真の終端だと確定できるため
-///   グループ全体（＝取得済み範囲全体）を含めて `Resolved` で返す。非 `exhaustive`
-///   なら `Undetermined` で返す（グループを削除せず、観測できた範囲をそのまま
-///   保持する。呼び出し元が再取得するか、再取得の余地がなければこの列を最終結果
-///   として受理する）。
+/// - `items.len() < pool_depth`: 境界が存在せず（呼び出し元の算出により必ず exhaustive）、
+///   そのまま `Resolved`。
+/// - `items.len() == pool_depth`: 末尾が未取得候補と同点か判定できない。`exhaustive` なら
+///   `Resolved`、そうでなければ `Undetermined`（呼び出し元が `fetch_k` を伸ばして再取得
+///   するか、余地がなければこの列を最終結果として受理する。丸ごと除外も位置ベースの
+///   `pool_depth` 件切り詰め〔ID 依存〕もしない）。
+/// - `items.len() > pool_depth`: `pool_depth` 件目と次の要素のスコアが異なれば境界は同点
+///   グループを切っておらず、`pool_depth` 件へ切り詰めて `Resolved`。同点なら、グループ
+///   終端が取得済み範囲内で確定すればグループ全体を含めて `Resolved`。末尾まで同点で
+///   終端を確定できない場合は、`exhaustive` なら取得済み全体を `Resolved`、そうでなければ
+///   観測範囲をそのまま保持して `Undetermined`。
 pub(crate) fn complete_boundary_tie_group_by<T>(
     items: Vec<T>,
     pool_depth: usize,
@@ -2627,8 +2281,7 @@ mod tests {
     #[test]
     fn rrf_config_with_tie_rank_overrides_default() {
         // `with_tie_rank` は他フィールドを変えずに `tie_rank` だけを差し替える
-        // builder 風 API。既定 `GroupEnd` からの撤回（`Positional` への 1 行復帰）を
-        // 固定する。
+        // builder 風 API。`Positional` へ切り替えられることを固定する。
         let cfg = RrfConfig::default().with_tie_rank(TieRank::Positional);
         assert_eq!(cfg.tie_rank(), TieRank::Positional);
         assert_eq!(cfg.k_const(), 60.0);
@@ -2796,12 +2449,10 @@ mod tests {
 
     #[test]
     fn rrf_fuse_rejects_input_list_exceeding_pool_depth() {
-        // [P1] レビュー指摘対応（3 回目の codex-review）: 以前は各リストの長さを
-        // 検証せず `cfg.pool_depth()` を超える件数もそのまま `is_sorted_desc_id_asc`・
-        // `has_duplicate_id`（`BTreeSet` へ全件挿入）へ通していたため、契約違反の
-        // provider/index が巨大な結果を返すと無制限にメモリ・CPU を消費できた。
-        // `pool_depth=1` に対し dense を 2 件（id は重複なし）渡すと、以前は先頭
-        // 1 件だけを融合対象として静かに切り詰めていたが、現在は長さ超過そのものを
+        // 各リストの長さを検証せず `cfg.pool_depth()` を超える件数を `is_sorted_desc_id_asc`・
+        // `has_duplicate_id` へ通すと、契約違反の provider/index が巨大な結果を返したときに
+        // 無制限にメモリ・CPU を消費できる。`pool_depth=1` に対し dense を 2 件（id は重複なし）
+        // 渡すと、先頭 1 件だけを静かに切り詰めるのではなく、長さ超過そのものを
         // `TooManyCandidates` で拒否する。
         let cfg = RrfConfig::new(60.0, 1.0, 1.0, 1).unwrap();
         let dense = [hit(1, 3.0), hit(2, 2.0)];
@@ -2812,7 +2463,7 @@ mod tests {
 
     #[test]
     fn rrf_fuse_rejects_non_finite_dense_score() {
-        // [P1] レビュー指摘対応: `f64::total_cmp` は NaN にもビットパターン依存の
+        // `f64::total_cmp` は NaN にもビットパターン依存の
         // 全順序を与えるため、有限性検証を欠くと NaN が順序検証をすり抜けうる。
         // dense 側に NaN を含む列は `NonFiniteScore` で拒否されるべき。
         let cfg = RrfConfig::default();
@@ -2845,8 +2496,7 @@ mod tests {
 
     #[test]
     fn rrf_fuse_rejects_score_that_overflows_to_infinity_after_fusion() {
-        // [P1] レビュー指摘対応（3 回目の codex-review）: `RrfConfig::new` は重みの
-        // 有限性・正数のみを検証し上限は課さないため、密・疎双方の重みへ `f64::MAX`
+        // `RrfConfig::new` は重みの有限性・正数のみを検証し上限は課さないため、密・疎双方の重みへ `f64::MAX`
         // 近傍を指定して同一 id を両リストの 1 位に置くと、個々の寄与
         // （`weight / (k_const + 1)`）は有限でも加算後の合計が `f64::MAX` を超えて
         // `+Inf` になりうる。融合前の入力（`dense`/`sparse` それぞれのスコア）は
@@ -2871,11 +2521,11 @@ mod tests {
 
     #[test]
     fn rrf_fuse_rejects_duplicate_id_within_pool_depth_bound() {
-        // [P1] レビュー指摘対応（初回）: 重複 id 検査は入力リストの全件（長さ検証
+        // 重複 id 検査は入力リストの全件（長さ検証
         // 通過後は高々 `cfg.pool_depth()` 件）に対して行われるべきで、
         // `accumulate_ranked` の走査窓だけに限定してはならない。長さ検証
-        // （3 回目の codex-review P1 指摘対応。[`rrf_fuse_rejects_input_list_exceeding_pool_depth`]
-        // 参照）により `cfg.pool_depth()` を超える入力はこの検証へ到達する前に
+        // （[`rrf_fuse_rejects_input_list_exceeding_pool_depth`] 参照）により
+        // `cfg.pool_depth()` を超える入力はこの検証へ到達する前に
         // `TooManyCandidates` で拒否されるため、`pool_depth` 件ちょうどの範囲内に
         // 重複がある入力で検証する。
         let cfg = RrfConfig::new(60.0, 1.0, 1.0, 2).unwrap();
@@ -2968,7 +2618,7 @@ mod tests {
 
     #[test]
     fn hybrid_search_rejects_k_over_pool_depth_even_within_max_pool_depth() {
-        // [Medium] レビュー指摘対応: `k` の検証は `MAX_POOL_DEPTH` 固定ではなく
+        // `k` の検証は `MAX_POOL_DEPTH` 固定ではなく
         // `cfg.pool_depth()` を基準にする。`pool_depth=1`（`MAX_POOL_DEPTH` 未満）の
         // 構成で `k=2` を渡すと、密・疎とも融合対象は先頭 1 件しか取り込まれず
         // 要求件数を満たせないまま静かに縮退しうるため、`InvalidK` で拒否する。
@@ -3034,9 +2684,9 @@ mod tests {
 
     #[test]
     fn hybrid_search_propagates_sparse_error() {
-        // [Low] レビュー指摘対応: `HybridError::Sparse`（`From<SparseError>` 経由の
-        // 伝播）を検証するテストが未網羅だったため追加する。`MAX_QUERY_BYTES`
+        // `HybridError::Sparse`（`From<SparseError>` 経由の伝播）を検証する。`MAX_QUERY_BYTES`
         // （sparse.rs）を超えるクエリ文字列で `SparseError::QueryTooLong` を誘発する。
+
         let cfg = RrfConfig::default();
         let index = SparseIndex::build(&[(1, "dummy")]).expect("build ok");
         let ids = [1u64];
@@ -3078,10 +2728,9 @@ mod tests {
 
     #[test]
     fn hybrid_search_rejects_dense_provider_returning_invisible_id() {
-        // [P0] レビュー指摘対応（テナント境界。2 回目の codex-review）:
-        // `provider.search()` が `input.ids`（可視集合）外の id を返す契約違反を
-        // 起こした場合、以前は黙って不可視 id だけを除外していたが、これだと
-        // 不可視 id が `cfg.pool_depth()` の候補枠を占有していたケースで可視ヒットを
+        // （テナント境界）`provider.search()` が `input.ids`（可視集合）外の id を返す契約違反を
+        // 起こした場合、黙って不可視 id だけを除外すると、不可視 id が
+        // `cfg.pool_depth()` の候補枠を占有していたケースで可視ヒットを
         // 復元できず、結果件数の差から不可視データの有無が外部へ漏れうる。
         // `hybrid_search` は検索全体を `ProviderResultRejected` で拒否すべき。
         // `SearchProvider` は trait object のため「可視集合外の id を返さない」ことは
@@ -3124,7 +2773,7 @@ mod tests {
 
     #[test]
     fn hybrid_search_rejects_dense_provider_returning_more_hits_than_pool_depth() {
-        // [P1] レビュー指摘対応（3 回目の codex-review）: `provider.search()` が
+        // `provider.search()` が
         // 要求した `k`（＝ `cfg.pool_depth()`）を超える件数を返す契約違反を起こした
         // 場合、`hybrid_search` 経由でも `rrf_fuse` の長さ検証（`TooManyCandidates`）
         // を通ることを確認する。`pool_depth=1` に対し 3 件（すべて可視・順位契約は
@@ -3153,7 +2802,7 @@ mod tests {
 
     #[test]
     fn hybrid_search_truncates_dense_candidates_exceeding_pool_depth() {
-        // [Low] レビュー指摘対応: `accumulate_ranked` の `take(pool_depth)` が、
+        // `accumulate_ranked` の `take(pool_depth)` が、
         // 実 provider（`CpuScalarProvider`）が `pool_depth` を超える現実的な候補数を
         // 持つケースでも機能することを統合レベルで確認する。
         // `pool_depth=3` に対し可視行を 10 件用意し、dense 側の Top-k
@@ -3185,15 +2834,15 @@ mod tests {
 
     #[test]
     fn hybrid_search_filters_sparse_hits_to_visible_ids() {
-        // [Medium] レビュー指摘対応（テナント境界）: `sparse_index` が `input.ids`
+        // （テナント境界）`sparse_index` が `input.ids`
         // より広い集合（他テナントの文書を含みうる集合）から構築されていても、
         // `input.ids` に含まれない id は疎検索側でヒットしても結果へ混入しない
         // ことを確認する。id=99 は `sparse_index` には存在するが `input.ids`
         // （可視集合）には含まれない。
         //
-        // [P2-1] レビュー指摘対応: 従来は dense 側が id=1 に必ずヒットする構成のため、
+        // dense 側が id=1 に必ずヒットする構成では、
         // 疎側フィルタが no-op（機能していない）でも `h.id != 99` の緩い assert が
-        // 偶然通り得る作りだった。`id=1` は密・疎の両方で 1 位ヒットする構成（両者の
+        // 偶然通り得る。そこで `id=1` は密・疎の両方で 1 位ヒットする構成（両者の
         // BM25 スコアが同点になる id=1・id=99 のうち可視な id=1 のみが疎側の融合対象に
         // 残る）にしたうえで、[`hybrid_search_filters_dense_hits_to_visible_ids`] と
         // 同様に融合スコアの厳密一致まで検証し、疎側フィルタが実際に効いていること
@@ -3236,10 +2885,9 @@ mod tests {
 
     #[test]
     fn hybrid_search_sparse_side_does_not_let_invisible_docs_occupy_the_pool() {
-        // [P0] レビュー指摘対応（Issue #36 codex-review）: `hybrid_search` が
-        // `SparseIndex::search()`（インデックス全体を母数に Top-k を選出する旧経路）を
-        // 呼んでいた場合、`pool_depth` が小さいと不可視文書が疎側の Top-k プールを
-        // 独占し、事後フィルタでは可視文書を復元できなかった（`sparse.rs` の
+        // `hybrid_search` が `SparseIndex::search()`（インデックス全体を母数に Top-k を
+        // 選出する経路）を呼ぶと、`pool_depth` が小さい場合に不可視文書が疎側の Top-k
+        // プールを独占し、事後フィルタでは可視文書を復元できない（`sparse.rs` の
         // `search_within_excludes_invisible_docs_from_pool_occupation` 参照）。
         // `pool_depth=1` の狭いプールに対し、可視文書 id=1 は "cat" 1 回のみだが、
         // sparse_index 全体には id=1 を除きすべて "cat" を大量に繰り返す不可視文書
@@ -3263,14 +2911,14 @@ mod tests {
             k: 1,
         };
         let hits = hybrid_search(&CpuScalarProvider, input, &index, "cat", 1, &cfg).expect("ok");
-        // [Cursor Medium] レビュー指摘対応: 件数・id だけの緩い assert では、旧経路
-        // （`search()` + 事後フィルタ）でも「たまたま」空でない結果を返すケースを
-        // 見逃しうる。可視集合は id=1 のみ（密側も疎側も id=1 だけが候補になりうる）
+        // 件数・id だけの緩い assert では、`search()` + 事後フィルタの経路でも
+        // 「たまたま」空でない結果を返すケースを見逃しうる。可視集合は id=1 のみ（密側も疎側も id=1 だけが候補になりうる）
         // ため、両リストとも id=1 が rank=1 になり、融合スコアは
         // `dense_weight/(k_const+1) + sparse_weight/(k_const+1) = 2.0/61.0`
         // （既定 `RrfConfig`: k_const=60.0・dense_weight=sparse_weight=1.0。RRF は
         // 元のスコア値ではなく順位のみを使うため BM25 スコアの実値には依存しない）
-        // に確定する。旧経路（`search()` + 事後フィルタ）であれば疎側の Top-1
+        // に確定する。`search()` + 事後フィルタの経路であれば疎側の Top-1
+
         // プールを不可視文書が占有し、可視文書 id=1 が疎側の融合対象からこぼれ落ちて
         // 空 or 異なるスコアの結果になる。
         assert_eq!(
@@ -3391,11 +3039,11 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_default_amount_cannot_overtake_default_cfg_top_rank() {
-        // codex-review P1・cursor bot 指摘対応の回帰: `SOFT_BOOST_PER_MATCH`
+        // `SOFT_BOOST_PER_MATCH`
         // （既定値）で `MAX_BOOST_RULES` 件全てが同一候補へ一致しても、
         // [`RrfConfig::default`] 下で真の 1 位が取りうる保証下限（`weight /
         // (k_const + 1)` = 1/61）を上回れないことを確認する。id=2 は「0.0」ではなく
-        // cursor bot 指摘どおりの真のプール最下位級スコア（弱い方のチャネル
+        // 真のプール最下位級スコア（弱い方のチャネル
         // （既定は等重みのため dense=sparse）の最下位順位 `pool_depth` でのみ
         // 出現した場合の `weight / (k_const + pool_depth)` = 1/260）から出発させ、
         // [`soft_boost_confirm_cap`] が有界化する最悪ケースの加点合計を与える。
@@ -3466,12 +3114,11 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_rejects_total_exceeding_soft_bound() {
-        // codex-review P1・cursor bot 指摘の回帰: `BoostRule::new` 単体は
+        // `BoostRule::new` 単体は
         // `MAX_BOOST_AMOUNT`（1.0）まで受理するが、`apply_soft_boost` は加点合計が
         // [`soft_boost_confirm_cap`]（既定 cfg では `1/61 ≈ 0.0164`）以上なら構築
-        // 成功済みのルールでも実行時に拒否する（1 ルールだけで再現できることを
-        // 確認: 以前の実装は `BoostRule::new(ids, 1.0)` を渡すだけで最下位候補を
-        // 新 1 位へ押し上げられた）。
+        // 成功済みのルールでも実行時に拒否する（`BoostRule::new(ids, 1.0)` の 1 ルール
+        // だけで最下位候補を新 1 位へ押し上げられないことを確認する）。
         let cfg = RrfConfig::default();
         let mut hits = vec![
             HybridHit {
@@ -3528,8 +3175,7 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_cap_is_bounded_by_observed_top_when_top_is_tied_group() {
-        // PR #320 codex-review P1 指摘の直接回帰（Issue #310 由来。1 回目）:
-        // `RrfConfig` の既定同点順位規約が [`TieRank::GroupEnd`] になったため、
+        // `RrfConfig` の既定同点順位規約が [`TieRank::GroupEnd`] のため、
         // 先頭スコアが N 件同点の融合プールでは実際の最高融合スコアが
         // `soft_boost_confirm_cap`（`cfg` のみから導出する静的下限。既定 cfg では
         // `1/61 ≈ 0.01639`）を下回りうる。ここでは 5 件が同一スコア
@@ -3593,13 +3239,11 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_default_amount_passes_for_near_top_hit_below_tied_top() {
-        // PR #320 codex-review P1 指摘の直接回帰（2 回目・cursor-bot 指摘）:
-        // 1 回目の対応（`amount_cap = static_cap.min(observed_top)` を残余計算の
-        // 基準にも使う実装）は、`GroupEnd` の同点上位グループのすぐ下に位置する
-        // 候補への残余を「実際の 1 位との差（margin）」そのものへ退化させ、
+        // `amount_cap = static_cap.min(observed_top)` を残余計算の基準にも使うと、
+        // `GroupEnd` の同点上位グループのすぐ下に位置する候補への残余が
+        // 「実際の 1 位との差（margin）」そのものへ退化し、
         // 既定加点 `SOFT_BOOST_PER_MATCH`（0.0007）だけで `BoostSoftBoundExceeded`
-        // になってしまっていた（2 回目の codex-review P1 指摘で撤回済みの margin
-        // 拒否方式の再発）。ここでは top 群（5 件同点・`observed_top = 1/65`）の
+        // になってしまう（margin 拒否方式）。ここでは top 群（5 件同点・`observed_top = 1/65`）の
         // すぐ下に位置する候補（`observed_top - 0.0002`。top 群との差は
         // `SOFT_BOOST_PER_MATCH` 未満）を用意し、既定加点を適用しても拒否されず、
         // 加点後にその候補が top 群を追い越すことを確認する。
@@ -3654,16 +3298,12 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_allows_near_top_candidate_to_overtake_true_top() {
-        // 3 回目の codex-review P1 指摘の直接回帰（PR #257 レビューコメント記載の
-        // 反例そのもの）: 真の 1 位（id=1・0.5）とごく僅差の第 2 候補
-        // （id=2・0.4995）へ小さい加点（0.001。`SOFT_BOOST_PER_MATCH` と同オーダー）
-        // をすると、過去の実装（2 回目の codex-review P1 指摘対応。候補ごとの
-        // 加点合計を「真の 1 位までの差」と比較する方式）はこれを一律拒否して
-        // いた。しかし真の 1 位を追い越して新たな 1 位になること自体は、近接順位を
-        // 入れ替えるというソフトブースト本来の用途（PLAN-1 の意図。既定 RRF の
-        // 単一チャネルでの実測順位差は約 0.000264 であり、既定値
-        // `SOFT_BOOST_PER_MATCH = 0.0007` の通常適用でも同種の逆転が起こる）であり
-        // 拒否すべきではない。修正後は候補ごとの加点合計を実際の順位関係
+        // 真の 1 位（id=1・0.5）とごく僅差の第 2 候補（id=2・0.4995）へ小さい加点
+        // （0.001。`SOFT_BOOST_PER_MATCH` と同オーダー）をしても拒否されない。
+        // 真の 1 位を追い越して新たな 1 位になること自体は、近接順位を入れ替えるという
+        // ソフトブースト本来の用途（PLAN-1。既定 RRF の単一チャネルでの実測順位差は約
+        // 0.000264 で、既定値 `SOFT_BOOST_PER_MATCH = 0.0007` の通常適用でも同種の逆転が
+        // 起こる）であり、拒否すべきではない。候補ごとの加点合計は実際の順位関係
         // （真の 1 位との差）ではなく [`soft_boost_confirm_cap`]（既定 cfg では
         // `1/61 ≈ 0.0164`）という絶対上限とだけ比較するため、`0.001 < 1/61` の
         // この加点は受理され id=2 が新たな 1 位になる。
@@ -3699,14 +3339,12 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_rejects_boost_that_would_cross_guaranteed_floor_with_candidate_score() {
-        // PR #257 codex-review P1 指摘の直接回帰: `soft_boost_confirm_cap` 単独
-        // （候補の元スコアを考慮しない）判定では、プール最下位級（元スコアが
-        // `cap` 未満の正の値）の候補に対して「加点単独では `cap` 未満」でも
-        // 「元スコア＋加点」が `cap`（＝真の 1 位の保証下限）を上回る加点を
-        // 誤って受理してしまっていた。本テストの候補（id=2）は元スコアが `cap`
-        // よりわずかに小さく、加点単独は `cap` を下回るが、元スコアを加えると
-        // `cap` を超える。修正後は `cap - hit.score`（残余）と比較するため拒否
-        // される。
+        // `soft_boost_confirm_cap` 単独（候補の元スコアを考慮しない）の判定では、
+        // プール最下位級（元スコアが `cap` 未満の正の値）の候補に対して
+        // 「加点単独では `cap` 未満」でも「元スコア＋加点」が `cap`
+        // （＝真の 1 位の保証下限）を上回る加点を受理してしまう。本テストの候補（id=2）は
+        // 元スコアが `cap` よりわずかに小さく、加点単独は `cap` を下回るが、
+        // 元スコアを加えると `cap` を超える。`cap - hit.score`（残余）と比較するため拒否される。
         let cfg = RrfConfig::default();
         let cap = soft_boost_confirm_cap(&cfg);
         let near_cap_score = cap - 0.005;
@@ -3749,15 +3387,13 @@ mod tests {
 
     #[test]
     fn apply_soft_boost_rejects_boost_exceeding_cap_for_near_top_candidate() {
-        // PR #257 codex-review P1 指摘（4 回目）の直接回帰: `hit.score >= cap` の
-        // 候補（元スコア単独で既に保証下限相当の近接順位級）を確定判定から
-        // 無条件に `continue` していたため、`BoostRule::new` が許す範囲内で
-        // `soft_boost_confirm_cap` を大幅に超える加点を同一 id へ積み上げられて
-        // いた。本テストは指摘のとおり合計 0.03 の加点（`soft_boost_confirm_cap`
-        // ≈ 0.01639 を超えるが `soft_boost_loose_upper_bound` ≈ 0.03279 未満）を
-        // 元スコアが `cap` 以上の候補へ与える。修正後は近接順位の逆転自体は
-        // 許しつつ、加点量自体（`candidate_boost`）が `cap` 未満であることを
-        // 全候補に要求するため拒否される。
+        // `hit.score >= cap` の候補（元スコア単独で既に保証下限相当の近接順位級）を
+        // 確定判定から無条件に除外すると、`BoostRule::new` が許す範囲内で
+        // `soft_boost_confirm_cap` を大幅に超える加点を同一 id へ積み上げられてしまう。
+        // 本テストは合計 0.03 の加点（`soft_boost_confirm_cap` ≈ 0.01639 を超えるが
+        // `soft_boost_loose_upper_bound` ≈ 0.03279 未満）を元スコアが `cap` 以上の候補へ
+        // 与える。近接順位の逆転自体は許しつつ、加点量自体（`candidate_boost`）が
+        // `cap` 未満であることを全候補に要求するため拒否される。
         let cfg = RrfConfig::default();
         let cap = soft_boost_confirm_cap(&cfg);
         let mut hits = vec![
@@ -3799,9 +3435,8 @@ mod tests {
 
     #[test]
     fn boost_rule_construction_rejects_ids_set_exceeding_max_boost_ids() {
-        // PR #257 codex-review P2 指摘の直接回帰: `BoostRule::new` は `ids` の
-        // 要素数を検証せず、[`hybrid_search_boosted`] の早期拒否ループが検索対象
-        // `hits` に含まれない id まで無制限に走査・複製できてしまっていた。
+        // `ids` の要素数を検証しないと、[`hybrid_search_boosted`] の早期拒否ループが
+        // 検索対象 `hits` に含まれない id まで無制限に走査・複製できてしまう。
         // `ids.len() > MAX_BOOST_IDS` はアロケーション・走査（`BTreeMap` への複製）
         // より前に拒否される。
         let ids: BTreeSet<u64> = (0..=(MAX_BOOST_IDS as u64)).collect();
@@ -3943,11 +3578,10 @@ mod tests {
 
     #[test]
     fn hybrid_search_boosted_rejects_boost_when_heavier_channel_is_empty() {
-        // 2 回目の codex-review P1 指摘の直接回帰: `dense_weight=1`・`sparse_weight=100`
-        // で疎チャネルがクエリ不一致により空になる場合、以前の実装
-        // （`soft_boost_ceiling` が `max(dense_weight, sparse_weight) / (k_const + 1)`
-        // ＝重みが大きい方のチャネルに必ず 1 位候補があると誤仮定）は上限を
-        // `≈100/61` と過大評価し、`BoostRule::new(..., 1.0)` を受理してしまっていた。
+        // `dense_weight=1`・`sparse_weight=100` で疎チャネルがクエリ不一致により空になる
+        // 場合、上限を `max(dense_weight, sparse_weight) / (k_const + 1)`（重みが大きい方の
+        // チャネルに必ず 1 位候補があるという誤仮定）で求めると `≈100/61` と過大評価し、
+        // `BoostRule::new(..., 1.0)` を受理してしまう。
         // [`soft_boost_confirm_cap`] は `min(dense_weight, sparse_weight) /
         // (k_const + 1)` = `1/61 ≈ 0.0164`（弱い方のチャネルの寄与だけを仮定する
         // 安全側）を使うため、重みが大きい方のチャネルが空でも正しく拒否される
@@ -4111,7 +3745,7 @@ mod tests {
     fn complete_boundary_tie_group_is_undetermined_when_tail_is_unconfirmed_and_not_exhaustive() {
         // 取得済み範囲（4 件）の最後まで同点（score=2.0）が続き、`exhaustive=false`
         // （取得範囲を超えてなお可視集合にデータが残りうる）のためグループの終端を
-        // 確定できない。Issue #320 codex-review P1 指摘対応: 位置ベースの
+        // 確定できない。位置ベースの
         // `pool_depth` 件切り詰め（ID 昇順で最小 ID だけが残る id 依存バイアス）は
         // せず、`Undetermined` として観測できた同点グループの全メンバーをそのまま
         // 返す。呼び出し元（[`hybrid_search_boosted`]）が再取得するか、再取得の
@@ -4152,7 +3786,6 @@ mod tests {
 
     #[test]
     fn complete_boundary_tie_group_by_supports_f64_scored_doc_type() {
-        // Issue #310 codex-review P1 指摘（threadId PRRT_kwDOUAKASM6dbmAw）対応:
         // `complete_boundary_tie_group`（`CandidateHit`・`score: f32` 専用）を
         // 汎用化した `complete_boundary_tie_group_by` が、疎側 `ScoredDoc`
         // （`score: f64`）でも同じ完全化ロジックを適用できることを固定する。
@@ -4169,8 +3802,7 @@ mod tests {
         // の再取得ループが [`MAX_FETCH_K`]・可視集合の大きさで頭打ちになった場合に
         // 相当する。本テストでは境界処理だけを直接検証するため
         // `pool_depth == items.len()` で模擬する）は `Undetermined` を返す
-        // （Issue #320 codex-review P1 指摘対応: 丸ごと除外すると全件同点コーパスで
-        // 結果が空になる回帰があった）。
+        // （丸ごと除外すると全件同点コーパスで結果が空になるため、観測範囲を保持する）。
         let dense = vec![hit(1, 2.0), hit(2, 2.0), hit(3, 2.0)];
         let out = expect_undetermined(complete_boundary_tie_group(dense.clone(), 3, false));
         assert_eq!(
@@ -4191,17 +3823,15 @@ mod tests {
 
     #[test]
     fn hybrid_search_boosted_sparse_tie_group_across_pool_boundary_is_id_independent() {
-        // Issue #310 codex-review P1 指摘（threadId PRRT_kwDOUAKASM6dbmAw）の回帰
-        // 固定: 疎チャネル（BM25）も密チャネルと同様に境界の同点グループを完全化
+        // 疎チャネル（BM25）も密チャネルと同様に境界の同点グループを完全化
         // する。6 件すべてが同一テキスト（BM25 同点）・同一密ベクトル（内積同点）
         // のコーパスに対し `pool_depth=2` で検索すると、初期 `fetch_k`
         // （`min(2*2, 6)=4`）は可視 6 件に満たず非 exhaustive のため境界の同点
-        // グループを確定できないが、Issue #320 codex-review P1 指摘対応の再取得
-        // ループ（`fetch_k` を倍増して再フェッチ）が `fetch_k=6` まで伸ばし、
-        // 可視集合全体を覆って `exhaustive=true` になるため確定できる（密・疎とも
-        // 6 件全体を保持）。修正前は疎側が `search_within` 内部の doc_id 昇順
-        // タイブレークで id 依存に 2 件だけ生き残っていた。id の割り当てを入れ替えて
-        // も結果件数（空にならないこと）が変わらないことを確認する。
+        // グループを確定できないが、再取得ループ（`fetch_k` を倍増して再フェッチ）が
+        // `fetch_k=6` まで伸ばし、可視集合全体を覆って `exhaustive=true` になるため
+        // 確定できる（密・疎とも 6 件全体を保持）。疎側が `search_within` 内部の doc_id
+        // 昇順タイブレークで id 依存に 2 件だけ生き残ってはならない。id の割り当てを
+        // 入れ替えても結果件数（空にならないこと）が変わらないことを確認する。
         let cfg = RrfConfig::new(60.0, 1.0, 1.0, 2).unwrap();
         let vectors: Vec<f32> = vec![1.0; 6];
         let query = [1.0f32];
@@ -4351,8 +3981,7 @@ mod tests {
 
     #[test]
     fn hybrid_search_retention_pool_scores_are_permutation_invariant() {
-        // Issue #320 codex-review P1 指摘対応の意図（境界同点グループの完全化が
-        // 位置ベースの部分採用に頼らないこと）を、id の割り当てを変えても融合
+        // 境界同点グループの完全化が位置ベースの部分採用に頼らないことを、id の割り当てを変えても融合
         // スコアが変わらないことで固定する。ここで検証するのは「取得済み同点
         // グループの融合スコアが id に依存しない」こと（`TieRank::GroupEnd` が
         // グループ全体を見て順位を決めるための前提）である。「同点 m 件から `k`
@@ -4406,13 +4035,11 @@ mod tests {
 
     #[test]
     fn validate_extended_pool_rejects_unsorted_tail_symmetrically_for_dense_and_sparse() {
-        // Issue #320 codex-review P1 指摘対応の回帰固定: 密側専用だった拡張取得列
-        // 全体の契約検証（有限性・ソート順・重複 id）を疎側にも同じ強度で適用した
-        // ことを、密側 `CandidateHit`・疎側 `ScoredDoc` それぞれ同型の入力
+        // 拡張取得列全体の契約検証（有限性・ソート順・重複 id）を密・疎で同じ強度で
+        // 適用することを、密側 `CandidateHit`・疎側 `ScoredDoc` それぞれ同型の入力
         // （先頭 2 件は降順契約を満たし、3 件目以降に `pool_depth` の切り詰め後には
-        // 残らない末尾の順序違反を仕込む）で対称に固定する。以前は疎側が長さのみ
-        // 検証しており、この種の違反が疎側でだけ正常な検索結果として素通りして
-        // いた。
+        // 残らない末尾の順序違反を仕込む）で対称に固定する。疎側が長さのみ検証する
+        // と、この種の違反が疎側でだけ正常な検索結果として素通りする。
         let dense = vec![hit(1, 3.0), hit(2, 2.0), hit(3, 1.0), hit(4, 4.0)];
         let dense_err =
             validate_extended_pool(&dense, |h| f64::from(h.score), |h| h.id).unwrap_err();
@@ -4452,8 +4079,7 @@ mod tests {
     /// [`SearchProvider`] の契約違反（`pool_depth` 境界より後ろ、しかし取得した
     /// `fetch_k` 件の範囲内で順序契約〔スコア降順〕に違反する）を模したモック
     /// provider。`complete_boundary_tie_group` が境界で切り詰める範囲の**外側**
-    /// （＝切り詰め後には残らない末尾）に契約違反を仕込む（codex-review P1 指摘・
-    /// threadId PRRT_kwDOUAKASM6dbhNv 対応の回帰固定）。
+    /// （＝切り詰め後には残らない末尾）に契約違反を仕込む。
     struct TailUnsortedProvider;
     impl SearchProvider for TailUnsortedProvider {
         fn search(&self, _input: SearchInput<'_>) -> Result<Vec<CandidateHit>, KernelError> {
@@ -4471,15 +4097,14 @@ mod tests {
 
     #[test]
     fn hybrid_search_rejects_dense_provider_tail_contract_violation_beyond_pool_boundary() {
-        // codex-review P1 指摘（threadId PRRT_kwDOUAKASM6dbhNv）の回帰固定:
         // `complete_boundary_tie_group` は `dense_hits`（拡張取得列）を境界で
         // 切り詰めるが、切り詰められて消える末尾部分の契約違反（順序崩れ・重複 id・
         // 非有限スコア）が検証を迂回して正常な検索結果として受理されてはならない
         // （fail-closed 方針。coding-rust.md）。`pool_depth=2` で provider が
         // `[score=3, 2, 1, 4]` を返すケース（末尾の `1 → 4` が降順契約に違反）で、
-        // 境界完全化の切り詰め後は `[3, 2]` のみが `rrf_fuse_with_limits` へ渡り
-        // 契約違反が見逃されていた（修正前は Ok を返してしまう）。修正後は拡張列
-        // 全体を切り詰め前に検証し `UnsortedInput` で拒否する。
+        // 境界完全化の切り詰め後は `[3, 2]` のみが `rrf_fuse_with_limits` へ渡るため、
+        // 切り詰め後の検証だけでは契約違反を見逃す。拡張列全体を切り詰め前に検証し
+        // `UnsortedInput` で拒否する。
         let cfg = RrfConfig::new(60.0, 1.0, 1.0, 2).unwrap();
         let index = SparseIndex::build(&[(1, "dummy")]).expect("build ok");
         let ids = [1u64, 2, 3, 4];
@@ -4580,7 +4205,7 @@ mod tests {
 
     #[test]
     fn exclude_undetermined_boundary_group_empties_when_tied_from_the_start() {
-        // Issue #320 codex-review P1 指摘の直接固定: 先頭から境界を跨いで全件が
+        // 先頭から境界を跨いで全件が
         // 同点（`MAX_FETCH_K` 件以上が同一の最高スコアで始まる退行ケースに相当）。
         // 境界より上位の候補が存在しないため、除外後は空になる。
         let items = vec![hit(1, 2.0), hit(2, 2.0), hit(3, 2.0), hit(4, 2.0)];
@@ -4591,8 +4216,7 @@ mod tests {
     #[test]
     fn exclude_undetermined_boundary_group_is_permutation_invariant() {
         // 同点グループへの id 割り当てだけを入れ替えても、除外後に残る件数・
-        // スコアは変わらない（Issue #320 codex-review P1 指摘対応の目的である
-        // id 依存バイアスの除去を境界完全化ヘルパ単体で固定する）。
+        // スコアは変わらない（id 依存バイアスの除去を境界完全化ヘルパ単体で固定する）。
         let items_a = vec![
             hit(10, 5.0),
             hit(1, 2.0),
@@ -4614,7 +4238,7 @@ mod tests {
     }
 
     /// [`MAX_FETCH_K`] を超える規模ですべて同点スコア（`score=1.0`）を返す密
-    /// provider（Issue #320 codex-review P1 指摘対応の回帰固定用モック）。要求
+    /// provider（境界同点グループの完全化を固定するためのモック）。要求
     /// された `input.k`（＝再取得ループの `dense_fetch_k`）件を、常に
     /// `id_offset` を起点に昇順で返す。実 provider の同点順序契約（同点は
     /// 候補識別子昇順。[`is_sorted_desc_id_asc`]）を模す。
@@ -4635,14 +4259,13 @@ mod tests {
     #[test]
     fn hybrid_search_boosted_excludes_entire_dense_boundary_group_when_tied_from_start_beyond_max_fetch_k(
     ) {
-        // Issue #320 codex-review P1 指摘の直接固定: 密チャネル全体（可視集合が
+        // 密チャネル全体（可視集合が
         // `MAX_FETCH_K` を超える）が先頭からすべて同点スコアの退行ケース。
         // 再取得ループは `MAX_FETCH_K` に達しても境界の同点グループの終端を
-        // 確定できない（`TieBoundary::Undetermined` が返り続ける）。修正前は
-        // 観測できた `MAX_FETCH_K` 件（provider の同点順序＝id 昇順により常に
-        // 最小 id 側のみ）をそのまま融合対象に採用しており id 依存バイアスが
-        // 残っていた。修正後は密チャネルの結果を空にする（境界同点グループ
-        // 全体を除外）。疎チャネルは密チャネルの id 範囲に含まれない少数の
+        // 確定できない（`TieBoundary::Undetermined` が返り続ける）。観測できた
+        // `MAX_FETCH_K` 件（provider の同点順序＝id 昇順により常に最小 id 側のみ）を
+        // そのまま融合対象に採用すると id 依存バイアスが残るため、密チャネルの結果を
+        // 空にする（境界同点グループ全体を除外）。疎チャネルは密チャネルの id 範囲に含まれない少数の
         // 実コーパスから構成し、密チャネルが空でも融合が疎チャネルの結果で
         // 継続する（`hybrid_search_boosted` はエラーにしない）ことを確認する。
         let cfg = RrfConfig::new(60.0, 1.0, 1.0, 5).unwrap();
@@ -4728,7 +4351,7 @@ mod tests {
     }
 
     /// 上位 `pool_depth` 件がすべて非正スコア（内積・コサイン類似度としては有効な
-    /// 相対順位）を返す密 provider（Issue #320 codex-review P1 指摘の回帰固定用
+    /// 相対順位）を返す密 provider（非正スコアを除外しないことを固定するための
     /// モック）。要求された `input.k` 件を、スコアが厳密に降順（同点なし）になる
     /// よう返す。
     struct AllNegativeDenseProvider;
@@ -4747,7 +4370,7 @@ mod tests {
 
     #[test]
     fn hybrid_search_boosted_keeps_dense_candidates_when_boundary_scores_are_non_positive() {
-        // Issue #320 codex-review P1 指摘の直接固定: 密チャネルは疎（BM25）と異なり
+        // 密チャネルは疎（BM25）と異なり
         // 非正スコアも「クエリと無関係」を意味しない。境界（`pool_depth` 位置）の
         // スコアが非正であっても、密チャネルの候補が丸ごと除外されず融合結果に
         // 現れることを確認する（`resolve_boundary_tie_group` の
@@ -4802,7 +4425,7 @@ mod tests {
         }
     }
 
-    /// Issue #2121 レビュー指摘: `k1 > 1e200` で構築した既存索引でも `hybrid_search` は従来どおり動く。
+    /// `k1 > 1e200` で構築した既存索引でも `hybrid_search` は動く。
     #[test]
     fn hybrid_search_keeps_working_for_index_k1_above_query_upper_bound() {
         let cfg = RrfConfig::new(60.0, 0.0, 1.0, 10).expect("cfg");

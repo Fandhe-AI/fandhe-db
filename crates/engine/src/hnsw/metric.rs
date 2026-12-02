@@ -1,46 +1,29 @@
-//! HNSW の距離（類似度）計算を 1 か所へ集める metric 抽象（Issue #1997。
-//! 親 Issue #1996。ビヘイビア INDEX-7・SQL-33 のポインタ）。
+//! HNSW の距離（類似度）計算を 1 か所へ集める metric 抽象（ビヘイビア INDEX-7・SQL-33）。
 //!
-//! # 役割
-//!
-//! 構築（`GraphBuilder`）・探索（`HnswIndex`）・近傍選択ヒューリスティック・
-//! 修復パス・並列構築（`parallel_build`）・SQ8 探索ソース（`i8_query`）は、
-//! 距離計算をすべて本モジュールの [`HnswMetric`] 経由で呼ぶ。後続 Issue
-//! （#1998: L2・コサイン、#1999: 負の内積・L1。後者は本 Issue で完了）は variant と match の腕を足すだけで
-//! 済む。キャッシュキーへの反映は #2000 で `sql::hnsw_cache` が担う（物理グラフの metric を
-//! `HnswIndex::metric` から読み、世代整合キャッシュの照合キーに含める）。永続化するのは
-//! カタログの宣言 opclass だけで、グラフ自体はメモリ上のみ。EXPLAIN の `metric=` もゲート結果
-//! から決まり、キャッシュと同じ判断元を共有する。
+//! 構築（`GraphBuilder`）・探索（`HnswIndex`）・近傍選択・修復パス・並列構築・SQ8 探索ソースは、
+//! 距離計算をすべて [`HnswMetric`] 経由で呼ぶ。物理グラフの metric は `HnswIndex::metric` から
+//! 読み、`sql::hnsw_cache` が世代整合キャッシュの照合キーに含める。永続化するのはカタログの
+//! 宣言 opclass だけで、グラフ自体はメモリ上のみ。
 //!
 //! # スコア規約
 //!
-//! 返す値は常に「**大きいほど近い**」類似度スコア（`kernel::CandidateHit`・
-//! `ScoredNode` と同じ規約）。距離系 metric を足すときは `kernel::search_l1`／
-//! `search_l2` と同じく距離の符号反転値を返し、近傍選択の `d > cand.score` 比較と
-//! `ScoredNode` の `Ord` をそのまま使えるようにする。
+//! 返す値は常に「**大きいほど近い**」類似度スコア（`kernel::CandidateHit`・`ScoredNode` と同じ）。
+//! 距離系は `kernel::search_l1`／`search_l2` と同じく距離の符号反転値を返す。
 //!
-//! # variant（Issue #1998 で L2・Cosine を追加）
+//! # variant
 //!
-//! - [`HnswMetric::InnerProduct`]: 従来の挙動。`kernel::dot`・`dot_f16`・`dot_i8_f32` へ
-//!   委譲しビット単位で不変。
-//! - [`HnswMetric::L2`]: スコアは `-kernel::l2_sq(a, b)`（二乗距離の符号反転。有限な f32 は
-//!   反転しても値が厳密に保たれるため、距離昇順とスコア降順が一致する）。f16・SQ8 用の L2
-//!   カーネルは無いので、常駐精度は凍結時に F32 へ縮退させる（`freeze_from`）。f16・SQ8 の腕は
-//!   到達不能の防御で、NaN を返し `finite_score` で fail-closed に拒否させる。
-//! - [`HnswMetric::Cosine`]: ADR `docs/design/cosine-distance-method.md` の C2′（正規化済み
-//!   内積への帰着）。構築時に行を 1 回だけ [`normalize_into`] で正規化したコピーを挿入・修復・
-//!   凍結のすべてで使い、探索側ではクエリを 1 回だけ同じ関数で正規化する。スコア関数自体は
-//!   内積の腕と同一。ゼロノルム（アンダー／オーバーフロー含む）のクエリは探索を fail-closed に
-//!   拒否する。正規化できない**行**は構築を拒否せず索引から除外する（Issue #2241。
-//!   [`is_cosine_indexable`]・[`normalize_rows`]。除外行は入辺を持たず結果にも現れない。
-//!   全走査では距離 NaN で昇順の末尾に並ぶ点が異なる）。
-//! - [`HnswMetric::L1`]: スコアは `-kernel::l1(a, b)`（`kernel::search_l1` と同じ符号反転）。
-//!   f16・SQ8 用の L1 カーネルは無いので L2 と同様に常駐精度を F32 へ縮退させる。距離の公理を
-//!   満たすため近傍選択ヒューリスティックは変更なしで使える。
-//! - 負の内積（`<#>`）は新しい variant を持たず [`HnswMetric::InnerProduct`] を再利用する。
-//!   距離 `-dot` の昇順とスコア `dot` の降順は、有限な f32 の符号反転が厳密なため同じ全順序
-//!   （同点は id 昇順）で、構築グラフも探索結果も内積と同一になる。距離値への変換（`-score`）
-//!   は SQL 側（#2000）の役割。
+//! - [`HnswMetric::InnerProduct`]: `kernel::dot`・`dot_f16`・`dot_i8_f32` へ委譲する。
+//! - [`HnswMetric::L2`]: スコアは `-kernel::l2_sq(a, b)`。f16・SQ8 用の L2 カーネルは無く、
+//!   常駐精度は凍結時に F32 へ縮退させる（`freeze_from`）。f16・SQ8 の腕は到達不能の防御で、
+//!   NaN を返し `finite_score` で fail-closed に拒否させる。
+//! - [`HnswMetric::Cosine`]: `docs/design/cosine-distance-method.md` の C2′（正規化済み内積への
+//!   帰着）。構築時に行を [`normalize_into`] で 1 回正規化したコピーを使い、探索側もクエリを
+//!   同じ関数で 1 回正規化する。ゼロノルムのクエリは探索を fail-closed に拒否する。正規化できない
+//!   **行**は構築を拒否せず索引から除外する（[`is_cosine_indexable`]・[`normalize_rows`]。
+//!   除外行は入辺を持たず結果にも現れない。全走査では距離 NaN で昇順の末尾に並ぶ点が異なる）。
+//! - [`HnswMetric::L1`]: スコアは `-kernel::l1(a, b)`。L2 と同様に常駐精度を F32 へ縮退させる。
+//! - 負の内積（`<#>`）は [`HnswMetric::InnerProduct`] を再利用する。有限な f32 の符号反転は
+//!   厳密なので、構築グラフも探索結果も内積と同一になる。距離値への変換（`-score`）は SQL 側。
 //!
 //! 新しい `unsafe` は持たない。
 

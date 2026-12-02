@@ -1,28 +1,23 @@
-//! 文の協調的中断（Issue #1798。設計記録: `docs/design/statement-interrupt.md`）。
+//! 文の協調的中断（設計記録: `docs/design/statement-interrupt.md`）。
 //!
-//! 役割: wire-server の接続スレッドが「この文の実行を止めたい」状況（クライアント切断など）
-//! を検出する `poll` を [`InterruptScope::install`] で thread-local に積み、engine の長い
-//! 走査ループが [`check`] を呼ぶたびに（[`CHECK_STRIDE`] 回に 1 回）その `poll` を評価して
-//! `57014`（[`crate::error_format::ErrorClass::QueryCanceled`]）で打ち切る。
+//! wire-server の接続スレッドが「この文の実行を止めたい」状況（クライアント切断など）を検出する
+//! `poll` を [`InterruptScope::install`] で thread-local に積み、engine の長い走査ループが
+//! [`check`] を呼ぶたびに（[`CHECK_STRIDE`] 回に 1 回）評価して `57014`
+//! （[`crate::error_format::ErrorClass::QueryCanceled`]）で打ち切る。
 //!
-//! 呼び出し関係:
 //! - wire-server の `post_auth_loop` が `'Q'`／`'E'` のメッセージ処理ごとにスコープを入れる。
-//! - engine 側の確認点（`sql::scan`・`window`・`group_by`・`aggregate`・`join`・
-//!   `relation_snapshot`）は #1797 の `cap + 1` 件目の早期中断と同じ行ループに `check()?` を置く。
-//! - 文単位のデッドライン（#1951。[`DeadlineScope`]・[`StatementDeadline`]）は同じ [`check`] に
-//!   時刻比較を足して実現し、並行する第 2 の仕組みは作らない。poll スタックとは別の
-//!   thread-local スロットに持つ（`deadline.rs` の `//!` 参照）。導入は wire-server（#1954）が行う。
-//! - #1953 で書き込み（INSERT／UPDATE／DELETE／UPSERT／TRUNCATE）・COPY・ベクトル検索（arena
-//!   走査・DISTANCE 段）・GPU バッチの確認点と、書き込みロック待ちの期限内計上
-//!   （[`effective_lock_wait`]・[`lock_wait_error`]）を足した。分割実行 DML は [`suppressed`] を
-//!   維持しつつ、期限だけ注入時計で明示評価する（`tenant/partitioned_dml.rs`）。
-//! - 集計の 3 つの行ループ（#3208）は [`RowCheck`] 経由で確認し、行ごとのコストをループ局所の
-//!   カウンタだけにする（[`ROW_CHECK_INTERVAL`] 行ごとに即時評価）。
+//! - 確認点: `sql::scan`・`window`・`group_by`・`aggregate`・`join`・`relation_snapshot` の行ループ、
+//!   書き込み（INSERT／UPDATE／DELETE／UPSERT／TRUNCATE）・COPY・ベクトル検索（arena 走査・DISTANCE
+//!   段）・GPU バッチ。集計の行ループは [`RowCheck`] 経由で、行ごとのコストをループ局所のカウンタ
+//!   だけにする（[`ROW_CHECK_INTERVAL`] 行ごとに即時評価）。
+//! - 文単位のデッドライン（[`DeadlineScope`]・[`StatementDeadline`]）は同じ [`check`] に時刻比較を
+//!   足して実現し、poll スタックとは別の thread-local スロットに持つ（`deadline.rs` の `//!` 参照）。
+//!   書き込みロック待ちは期限内に計上する（[`effective_lock_wait`]・[`lock_wait_error`]）。分割実行
+//!   DML は [`suppressed`] を維持しつつ期限だけ注入時計で明示評価する（`tenant/partitioned_dml.rs`）。
 //!
-//! 安全性: 中断は commit 前の `Err` としてしか起きない（確認点を commit 処理・台帳・成功境界
-//! より後ろに置かない）。このため autocommit は副作用ゼロ、明示トランザクションは `Failed`
-//! （`25P02`）という既存の契約がそのまま成り立つ。スコープは thread-local なので、他接続の
-//! 文へ届く経路は存在しない。
+//! 安全性: 中断は commit 前の `Err` としてしか起きない（確認点を commit 処理・台帳・成功境界より後ろに
+//! 置かない）。このため autocommit は副作用ゼロ、明示トランザクションは `Failed`（`25P02`）という
+//! 既存の契約がそのまま成り立つ。スコープは thread-local なので、他接続の文へ届く経路は存在しない。
 
 mod deadline;
 mod statement_timeout;

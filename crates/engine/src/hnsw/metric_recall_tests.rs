@@ -609,7 +609,7 @@ fn excluded_row_boundaries() {
     assert!(index.entry_point().is_some_and(|e| index.is_member(e)));
 }
 
-/// Issue #2241（codex P1・Bugbot）: `build_parallel_with_metric` の逐次縮退（行数が
+/// `build_parallel_with_metric` の逐次縮退（行数が
 /// `SEQUENTIAL_PREFIX_NODES` 以下）でも、Cosine のゼロノルム行は正規化・除外の共通経路を通り
 /// member から外れる。
 #[test]

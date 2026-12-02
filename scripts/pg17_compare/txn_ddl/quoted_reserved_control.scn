@@ -1,0 +1,49 @@
+# 引用符つきの予約語の表名 "plain_t"（#3855。親 #3729。SQL-80 のポインタ）。節 A: autocommit の SCHEMA 配下作成と DML、
+# 節 B: Tx 内の SCHEMA 配下作成、節 C: 無関係な DDL 済みの Tx 内の SCHEMA 配下作成、節 D: DDL 済みの Tx の DML（public 側）、
+# 節 E: DDL 済みの Tx で確定済みの SCHEMA 配下の表への DML。1 つの Tx には観測する形を 1 つだけ入れる。
+# 節 A
+Q CREATE SCHEMA s
+Q SET search_path TO s, public
+Q CREATE TABLE "plain_t" (n int)
+Q INSERT INTO "plain_t" (n) VALUES (1)
+Q INSERT INTO "plain_t" (n) VALUES (2)
+Q UPDATE "plain_t" SET n = 3 WHERE n = 2
+Q DELETE FROM "plain_t" WHERE n = 3
+Q SELECT n FROM "plain_t" ORDER BY n
+Q TRUNCATE "plain_t"
+Q SELECT n FROM "plain_t"
+Q INSERT INTO "plain_t" (n) VALUES (1)
+# 節 B
+Q CREATE SCHEMA s2
+Q SET search_path TO s2, public
+Q BEGIN
+Q CREATE TABLE "plain_t" (n int)
+Q ROLLBACK
+# 節 C
+Q BEGIN
+Q CREATE TABLE side_c (x int)
+Q CREATE TABLE "plain_t" (n int)
+Q ROLLBACK
+# 節 D
+Q SET search_path TO public, s
+Q BEGIN
+Q CREATE TABLE "plain_t" (n int)
+Q INSERT INTO "plain_t" (n) VALUES (7)
+Q SELECT n FROM "plain_t" WHERE n = 7
+Q UPDATE "plain_t" SET n = 8 WHERE n = 7
+Q DELETE FROM "plain_t" WHERE n = 8
+Q INSERT INTO "plain_t" (n) VALUES (9)
+Q TRUNCATE "plain_t"
+Q COMMIT
+Q SELECT n FROM "plain_t"
+Q SET search_path TO s
+Q SELECT n FROM "plain_t" ORDER BY n
+# 節 E
+Q SET search_path TO s, public
+Q BEGIN
+Q CREATE TABLE side_e (x int)
+Q INSERT INTO "plain_t" (n) VALUES (5)
+Q UPDATE "plain_t" SET n = 6 WHERE n = 5
+Q SELECT n FROM "plain_t" ORDER BY n
+Q DELETE FROM "plain_t" WHERE n = 6
+Q ROLLBACK

@@ -1,75 +1,51 @@
-//! 永続キー索引（Issue #1071・perf(engine)）。`constraint.rs` の `FOREIGN KEY`
-//! 参照整合性検査（TABLE-17・TASK-205）が全行走査に頼っていた 2 箇所——
-//! 参照元側の列参照存在確認・参照先側の被参照確認——を、テナントの保有行数に
-//! 比例しない索引照会へ置き換えるための下位モジュール。`constraint.rs` の
-//! 単一検査点からのみ呼ばれる `pub(crate)`（クレート外・wire-server へは
-//! 公開しない）。
+//! 永続キー索引。`constraint.rs` の `FOREIGN KEY` 参照整合性検査（TABLE-17・TASK-205）の、
+//! 参照元側の列参照存在確認と参照先側の被参照確認を、テナントの保有行数に比例しない索引照会で
+//! 行うための下位モジュール。`constraint.rs` の単一検査点からのみ呼ばれる `pub(crate)`
+//! （クレート外・wire-server へは公開しない）。
 //!
 //! # 索引の形
 //!
-//! 行への参照はすべて rowid（[`RowId`]）で持つ。永続化するバイト列は行ストア物理キーの `u64`
-//! 要素と同一で、従来方式の表では利用者 `id` とも一致する（Issue #2194。TABLE-23）。
-//!
-//! 索引は `(テーブル, 索引名)` で識別し、索引名は `k:{col1},{col2},...}` 形式
-//! （構成列名を宣言順にカンマ区切り。列名自体は `validate_identifier` 済みの
-//! `[A-Za-z0-9_]` のみのため区切り文字と衝突しない）。同じテーブル・同じ列集合を
-//! 指す索引は自然に 1 本へ集約される（例: 自己参照 FK で参照元列・参照先列が
-//! 一致する場合）。
-//!
+//! 行への参照はすべて rowid（[`RowId`]）で持つ。永続化するバイト列は行ストア物理キーの `u64` 要素と
+//! 同一で、従来方式の表では利用者 `id` とも一致する（TABLE-23）。索引は `(テーブル, 索引名)` で識別し、
+//! 索引名は構成列名を宣言順に並べた `k:{col1},{col2},...}` 形式（同じ列集合を指す索引は 1 本に集約）。
 //! 各索引は 2 つの redb テーブルを持つ:
 //! - 順引き `key_index/{table}/{name}`: `(tenant, key_bytes, rowid) -> ()`。
 //!   「このテナントにこのキー値を持つ行が存在するか」を前方一致 range で判定する。
 //! - 逆引き `key_index_rev/{table}/{name}`: `(tenant, rowid) -> key_bytes`。
-//!   同期時に行の直前のキー値（pre-image）を求め、順引き側の旧エントリを
-//!   O(1) で特定するために使う。
+//!   同期時に行の直前のキー値（pre-image）を求め、順引き側の旧エントリを O(1) で特定する。
 //!
 //! どのテーブルのどのテナントがどの索引を構築済みかは `key_index_registry`
-//! （`(table, name, tenant) -> ()`）に記録する。**登録はテナント単位**
-//! （Issue #1071 レビュー指摘 P0: `ensure_index_in_txn` が旧実装のまま
-//! `(table, name)` 単位で登録すると、初回構築した 1 テナントの backfill
-//! 走査が他の全テナントの索引済み状態まで確定させてしまい、以後その
-//! テナントは未構築のまま索引経路〔`Ok(Some(()))`〕を誤って通過し得る）。
-//! 未登録（そのテナントでは未構築）の索引は「まだ構築していない」ことを
-//! 意味し、呼び出し元（`constraint.rs`）は全行走査へフォールバックした上で
-//! [`ensure_index_in_txn`] を呼んで以後の文から索引経路に切り替える
-//! （テナントごとに初回のみ**そのテナントの行だけ**を 1 回走査する。DDL 級の
-//! 保守操作として扱う）。fwd／rev の実テーブルは `(table, name)` 単位で共有し
-//! （テナントは既にキーの第 1 成分のため、テーブル自体を分ける必要はない）、
-//! 複数テナントが同じ索引を順次 backfill しても互いの既存エントリを破壊しない
-//! （`redb::WriteTransaction::open_table` は get-or-create）。
+//! （`(table, name, tenant) -> ()`）に記録する。**登録はテナント単位**: `(table, name)` 単位で
+//! 登録すると、初回構築した 1 テナントの backfill が他の全テナントの索引済み状態まで確定させ、
+//! 以後そのテナントは未構築のまま索引経路を誤って通過し得る。未登録は「まだ構築していない」ことを
+//! 意味し、呼び出し元（`constraint.rs`）は全行走査へフォールバックした上で [`ensure_index_in_txn`]
+//! を呼んで以後の文から索引経路に切り替える（テナントごとに初回のみ**そのテナントの行だけ**を
+//! 1 回走査する。DDL 級の保守操作）。fwd／rev の実テーブルは `(table, name)` 単位で共有し
+//! （テナントは既にキーの第 1 成分）、複数テナントが順次 backfill しても互いの既存エントリを
+//! 破壊しない（`redb::WriteTransaction::open_table` は get-or-create）。
 //!
-//! キー値の正準エンコードは一意性制約の検査点（`constraint::key_bytes`）と
-//! 共有する。`FOREIGN KEY` が `id` 疑似列を参照する場合も、子列（`INTEGER`／
-//! `BIGINT`）の値をそのまま同じ正準エンコードで索引化する——参照先の `id` は
-//! 常に子列と同じ数値としてしか比較され得ないため、`id` 専用の別エンコードは
-//! 不要（[`parent_id_key_bytes`] が参照先 `id` 列の値（`u64`）を子列の型へ変換してから
-//! [`crate::constraint::push_canonical_component`] へ渡す）。
+//! キー値の正準エンコードは一意性制約の検査点（`constraint::key_bytes`）と共有する。`id` 疑似列を
+//! 参照する FK も子列の値を同じエンコードで索引化する（[`parent_id_key_bytes`] が参照先 `id`（`u64`）を
+//! 子列の型へ変換して [`crate::constraint::push_canonical_component`] へ渡す）。
 //!
 //! # テナント境界（RLS-9・RLS-10 (c)）
 //!
-//! 索引キーの第 1 成分は常にサーバー側で導出したテナント（呼び出し元が渡す
-//! `tenant_id`）であり、照会・同期・消去のいずれもそのテナントの前方一致に
-//! 閉じる。判定母集合は可視性を問わない全行のまま（一意性検査・旧実装と同じ。
-//! `constraint.rs` モジュールドキュメント参照）。他テナントの索引エントリには
-//! 一切触れない。
-//!
-//! [`ensure_index_in_txn`] による初回構築（backfill）も**要求元テナントの行
-//! だけ**を読む（登録簿がテナント単位のため、他テナントの行数・破損状態には
-//! 一切触れない。`docs/design/foreign-key.md` 参照）。
+//! 索引キーの第 1 成分は常にサーバー側で導出したテナント（呼び出し元が渡す `tenant_id`）で、照会・同期・
+//! 消去のいずれもそのテナントの前方一致に閉じ、他テナントの索引エントリには触れない。判定母集合は
+//! 可視性を問わない全行（一意性検査と同じ。`constraint.rs` モジュールドキュメント参照）。
+//! [`ensure_index_in_txn`] の backfill も要求元テナントの行だけを読む（他テナントの行数・破損状態に
+//! 触れない。`docs/design/foreign-key.md` 参照）。
 //!
 //! # 呼び出し契約
 //!
-//! [`sync_rows_in_txn`] は `constraint::enforce_row_constraints_in_txn` の
-//! 先頭・CHECK/UNIQUE/FOREIGN KEY のいずれの検査より前に、書き込み対象行の id
-//! 集合に対して呼ぶ（redb の write トランザクションは自身が書いた未 commit の
-//! 値を読めるため、行は既に書き込み済みである前提）。削除・TRUNCATE には行の
-//! 書き込みが伴わないため、`constraint::enforce_referencing_rows_in_txn` が
-//! [`crate::constraint::ReferencedRowsChange::Removed`]／
-//! [`crate::constraint::ReferencedRowsChange::Truncated`] の場合に限り
-//! ここから直接 [`sync_rows_in_txn`]／[`clear_tenant_in_txn`] を呼ぶ。
-//! `ColumnsUpdated`／`AllColumnsReplaced` は `enforce_row_constraints_in_txn` が
-//! 既に計算した [`KeyIndexDelta`] を再利用する契約（同じ id を二重に同期すると
-//! 直前の同期結果と現在値が一致してしまい、変化を検出できなくなるため）。
+//! [`sync_rows_in_txn`] は `constraint::enforce_row_constraints_in_txn` の先頭（CHECK/UNIQUE/FOREIGN KEY の
+//! いずれの検査より前）に、書き込み対象行の id 集合に対して呼ぶ（write トランザクションは自身が書いた
+//! 未 commit の値を読めるため、行は書き込み済みである前提）。削除・TRUNCATE は行の書き込みが伴わないため、
+//! `constraint::enforce_referencing_rows_in_txn` が [`crate::constraint::ReferencedRowsChange::Removed`]／
+//! [`crate::constraint::ReferencedRowsChange::Truncated`] の場合に限りここから直接 [`sync_rows_in_txn`]／
+//! [`clear_tenant_in_txn`] を呼ぶ。`ColumnsUpdated`／`AllColumnsReplaced` は
+//! `enforce_row_constraints_in_txn` が計算済みの [`KeyIndexDelta`] を再利用する（同じ id を二重に同期すると
+//! 直前の同期結果と現在値が一致し、変化を検出できなくなるため）。
 
 use crate::catalog::{CatalogError, TableSchema};
 use crate::constraint::{
@@ -243,8 +219,7 @@ impl KeyIndexDelta {
     /// `columns` に対応する索引が、この差分の計算時点で登録済みだったか。
     ///
     /// `lost_keys` が空集合を返すケースは「登録済みで実際に変化なし」と
-    /// 「未登録で追跡対象外」の両方があり得るため区別できない
-    /// （Issue #1071 レビュー指摘）。呼び出し元はこのフラグで未登録を
+    /// 「未登録で追跡対象外」の両方があり得るため区別できない。呼び出し元はこのフラグで未登録を
     /// 判別し、未登録なら [`none_referenced_in_txn`] 等と同じ
     /// フォールバック（全行走査 + 索引構築）へ回す。
     pub(crate) fn is_registered(&self, columns: &[String]) -> bool {
@@ -294,12 +269,11 @@ fn registry_entries_for_table_with(
             break;
         }
         // 上限判定は「この `table` に実際に一致したエントリ数」のみを数える
-        // （codex-review P1 指摘: 以前は生のスキャン位置をそのまま数えていたため、
-        // `(table, name, tenant)` がテナント単位登録〔モジュール doc 参照〕で
-        // 1 テーブルあたり大量に積み上がる多テナント運用では、対象テーブル自身の
-        // 正当なエントリ数だけで上限に達し得た。`ensure_index_in_txn` が登録時に
-        // 同じ上限を先に強制する〔後述〕ため、この分岐は通常到達しない
-        // fail-closed な破損検出としてのみ残す）。
+        // （生のスキャン位置を数えると、テナント単位登録〔モジュール doc 参照〕で
+        // `(table, name, tenant)` が積み上がる多テナント運用で、対象テーブル自身の
+        // 正当なエントリ数だけで上限に達し得る）。`ensure_index_in_txn` が登録時に
+        // 同じ上限を先に強制するため、この分岐は通常到達しない fail-closed な
+        // 破損検出としてのみ残す。
         if entries.len() >= MAX_KEY_INDEXES {
             return Err(CatalogError::CorruptSchema(format!(
                 "key index registry exceeds {MAX_KEY_INDEXES} entries for table {table:?}"
@@ -424,8 +398,7 @@ pub(crate) fn sync_rows_in_txn(
         let rev_name = rev_table_name(table, name);
         // `names` は登録簿から得た「登録済み」索引名のため、実テーブルの
         // get-or-create（`open_kv_table`）ではなく fail-closed な存在確認つき
-        // オープンを使う（Cursor Bugbot 指摘。モジュール doc・
-        // `open_fwd_readable`／`open_rev_writable` 参照）。
+        // オープンを使う（`open_fwd_readable`／`open_rev_writable` 参照）。
         let mut fwd = open_fwd_readable(write_txn, &fwd_name)?;
         let mut rev = open_rev_writable(write_txn, &rev_name)?;
 
@@ -480,10 +453,8 @@ pub(crate) fn sync_rows_in_txn(
         // （親キーの UPDATE による入れ替え・削除→同一値の再挿入等）場合、
         // 上のループは行 A の処理時点で K を無条件に `delta.lost` へ積む。
         // 全 id の同期が終わった時点の索引を読み直し、他行がまだ保持している
-        // キーは `lost` から取り除く（レビュー指摘: `sync_rows_in_txn` が
-        // 旧キー削除の都度 `lost` へ追加し、バッチ完了後の再確認をしていな
-        // かったため、参照先が実在するのに `ForeignKeyViolation` を誤って
-        // 返していた）。
+        // キーは `lost` から取り除く（旧キー削除の都度 `lost` へ追加するだけだと、
+        // 参照先が実在するのに `ForeignKeyViolation` を誤って返す）。
         if let Some(lost_for_name) = delta.lost.get_mut(name) {
             let mut still_lost = BTreeSet::new();
             for key in lost_for_name.iter() {
@@ -518,8 +489,7 @@ pub(crate) fn clear_tenant_in_txn(
         {
             // 登録済み索引の逆引きテーブルが無いのは破損状態であり、`continue`
             // で黙って読み飛ばすと以後の順引き消去もスキップされ、削除される
-            // はずの索引エントリが残留する（Cursor Bugbot 指摘。`sync_rows_in_txn`
-            // と同じ fail-closed 判定に揃える）。
+            // はずの索引エントリが残留する（`sync_rows_in_txn` と同じ fail-closed 判定）。
             let mut rev = open_rev_writable(write_txn, &rev_name)?;
             let start = std::ops::Bound::Included((tenant_id, 0u64));
             let end = std::ops::Bound::Included((tenant_id, u64::MAX));
@@ -600,27 +570,24 @@ pub(crate) fn drop_indexes_for_table_with(
     Ok(())
 }
 
-/// `table` の登録簿にある索引のうち、`required_names` に含まれないものを
-/// 全テナント分削除する（P0・Issue #1069。設計 §3.4「索引衛生」）。
+/// `table` の登録簿にある索引のうち、`required_names` に含まれないものを全テナント分削除する
+/// （設計 §3.4「索引衛生」）。
 ///
 /// # 背景（stale 索引による fail-open の防止）
 ///
-/// [`sync_rows_in_txn`] は `table_may_need_index(schema)`（FK・主キー・UNIQUE の
-/// いずれか）が真の間しか登録済み索引を同期しない。子の唯一の FK を DROP する、
-/// または親の UNIQUE を DROP する（Issue #1069・#1147）と、登録簿に残った索引が
-/// 以後更新されなくなる。その状態で行が追加・削除された後に同じ列集合の FK・
-/// UNIQUE を再度 ADD すると、[`ensure_index_in_txn`] は「登録済み」と誤認して
-/// backfill をスキップし、索引はその空白期間の変更を反映しないまま参照整合性
-/// 検査に使われてしまう（fail-open）。この関数は、制約を外した直後（DROP）・
-/// 新しい制約を検証する直前（ADD。検証前の stale 状態を捨ててから検証する）に
-/// `catalog.rs` の呼び出し元（[`crate::catalog::Storage::alter_table_drop_constraint`]・
-/// [`crate::catalog::Storage::alter_table_add_foreign_key`]）が呼び、以後の
-/// `ensure_index_in_txn` が確実に backfill をやり直すようにする。
+/// [`sync_rows_in_txn`] は `table_may_need_index(schema)`（FK・主キー・UNIQUE のいずれか）が真の間しか
+/// 登録済み索引を同期しない。子の唯一の FK や親の UNIQUE を DROP すると、登録簿に残った索引が以後
+/// 更新されず、その状態で同じ列集合の FK・UNIQUE を再度 ADD すると [`ensure_index_in_txn`] が
+/// 「登録済み」と誤認して backfill をスキップし、空白期間の変更を反映しない索引が参照整合性検査に
+/// 使われる（fail-open）。そこで `catalog.rs` の呼び出し元
+/// （[`crate::catalog::Storage::alter_table_drop_constraint`]・
+/// [`crate::catalog::Storage::alter_table_add_foreign_key`]）が、制約を外した直後（DROP）と新しい制約を
+/// 検証する直前（ADD。検証前の stale 状態を捨てる）に本関数を呼び、以後の `ensure_index_in_txn` が
+/// 確実に backfill をやり直すようにする。
 ///
-/// `required_names` は呼び出し元が算出した「この時点で本当に必要な索引名」の
-/// 集合（`crate::catalog::required_key_index_names_in_txn` 参照）。含まれない
-/// 名前は fwd／rev の実テーブルごと削除し、登録簿から全テナント分のエントリを
-/// 除去する（`drop_indexes_for_table_in_txn` の索引名単位版）。
+/// `required_names` は呼び出し元が算出した「この時点で本当に必要な索引名」の集合
+/// （`crate::catalog::required_key_index_names_in_txn` 参照）。含まれない名前は fwd／rev の実テーブルごと
+/// 削除し、登録簿から全テナント分のエントリを除去する（`drop_indexes_for_table_in_txn` の索引名単位版）。
 pub(crate) fn prune_unneeded_indexes_in_txn(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -743,7 +710,7 @@ pub(crate) fn drop_indexes_containing_column_in_txn(
 /// 保守操作。DDL 級のコスト）。既に登録済みなら何もしない（複数の
 /// `FOREIGN KEY` が同じ列集合を要求する場合、同一テナントに対する冪等性）。
 ///
-/// **テナント境界（Issue #1071 レビュー指摘 P0）**: 走査は
+/// **テナント境界**: 走査は
 /// `(tenant_id, 0)..=(tenant_id, u64::MAX)` の物理キー範囲に閉じ、他テナントの
 /// 行数・破損状態には一切触れない（`clear_tenant_in_txn` と同じ範囲指定）。
 /// fwd／rev の実テーブルは `(table, name)` で全テナント共有だが、この関数が
@@ -781,7 +748,7 @@ pub(crate) fn ensure_index_in_txn_with(
         return Ok(());
     }
     // 登録前に `table` の登録簿エントリ数が上限（[`MAX_KEY_INDEXES`]）に
-    // 達していないか確認する（codex-review P1 指摘）。達していれば backfill
+    // 達していないか確認する。達していれば backfill
     // 自体を行わず未登録のまま返す——呼び出し元は未登録を「索引経路が使えない」
     // 合図として全行走査フォールバックへ倒す契約のため、これは性能劣化のみで
     // 参照整合性は変わらず保たれる（fail-closed。`docs/design/foreign-key.md`
@@ -892,7 +859,7 @@ where
 
 /// `name` の redb テーブルが `write_txn` の中に実在するかを、
 /// `redb::WriteTransaction` の `open_table` に頼らず明示的に確認する
-/// （Issue #1071 レビュー指摘 P0: `WriteTransaction::open_table` は
+/// （`WriteTransaction::open_table` は
 /// get-or-create のため、レジストリにエントリがあるのに実テーブルが存在
 /// しない破損状態でも `TableDoesNotExist` を返さず黙って空テーブルを新規
 /// 作成してしまい、[`key_present`]／[`any_entry_present`] が「エントリ 0 件 =
@@ -920,9 +887,8 @@ fn named_table_exists(
 /// `ensure_index_in_txn` が登録前に必ず作成する不変条件が破られた破損状態
 /// として `CorruptSchema` で fail-closed に拒否する（黙って空テーブルとして
 /// 扱うと「参照なし」の誤判定で `DELETE`／`TRUNCATE` を許してしまう。
-/// Cursor Bugbot 指摘: 親の `DELETE`／`UPDATE` 経路〔`sync_rows_in_txn`〕が
-/// この判定を経ずに `open_table`〔get-or-create〕で開いていると、登録済み
-/// だが実テーブルが失われた索引で `lost` が常に空になり、
+/// 親の `DELETE`／`UPDATE` 経路〔`sync_rows_in_txn`〕も本関数を経由する: `open_table`
+/// 〔get-or-create〕で開くと、実テーブルが失われた索引で `lost` が常に空になり、
 /// `enforce_referencing_rows_in_txn` の子側検査が丸ごとすり抜ける）。
 fn open_fwd_readable<'a>(
     write_txn: &'a redb::WriteTransaction,
@@ -950,8 +916,8 @@ fn open_fwd_readable_with<'a>(
 
 /// [`open_fwd_readable`] の逆引きテーブル版。同じ破損検出契約を
 /// [`sync_rows_in_txn`]／[`clear_tenant_in_txn`] の逆引き側の同期・消去にも
-/// 適用する（Cursor Bugbot 指摘。順引き側だけ fail-closed にしても、逆引き側が
-/// get-or-create のままでは同じクラスの fail-open が残る）。
+/// 適用する（順引き側だけ fail-closed にしても、逆引き側が get-or-create のままでは
+/// 同じクラスの fail-open が残る）。
 fn open_rev_writable<'a>(
     write_txn: &'a redb::WriteTransaction,
     rev_name: &str,
@@ -1177,10 +1143,9 @@ mod tests {
 
     /// 2 テナントが同じキー値を持っても索引上で衝突せず、片方の DELETE が
     /// もう片方の索引項目を消さない（受入基準: テナント分離）。索引の登録簿
-    /// もテナント単位であることを確認する（Issue #1071 レビュー指摘 P0:
-    /// `ensure_index_in_txn` が `tenant-a` の backfill を行っても `tenant-b`
-    /// は未登録のままであり、`tenant-b` 自身の backfill を経て初めて索引経路
-    /// に切り替わる）。
+    /// もテナント単位であることを確認する（`ensure_index_in_txn` が `tenant-a` の
+    /// backfill を行っても `tenant-b` は未登録のままであり、`tenant-b` 自身の
+    /// backfill を経て初めて索引経路に切り替わる）。
     #[test]
     fn tenant_isolation_in_index() {
         let (storage, _guard) = tmp_storage("key-index-tenant-isolation");
@@ -1244,7 +1209,7 @@ mod tests {
         assert_key_present(&storage, "parents", &columns, "tenant-b", "shared", true);
     }
 
-    /// codex-review P1 指摘: 登録簿はテナント単位（モジュール doc 参照）の
+    /// 登録簿はテナント単位（モジュール doc 参照）の
     /// ため、1 テーブルに対して多数のテナントが同じ索引を登録すると
     /// `(table, name, tenant)` エントリが積み上がる。`registry_entries_for_table`
     /// の上限判定が「対象テーブルに実際に一致したエントリ数」ではなく生の
@@ -1470,12 +1435,12 @@ mod tests {
         );
     }
 
-    /// codex-review P2 指摘: 親行の `DELETE` が列参照 FK の未登録フォールバック
+    /// 親行の `DELETE` が列参照 FK の未登録フォールバック
     /// （`enforce_referencing_rows_in_txn` の `None` 分岐）を経由した場合、
     /// 子側索引（`children`/`["parent_code"]`）だけを構築すると、親自身の
     /// 参照先列索引（`parents`/`["code"]`）は未登録のまま残る。次回以降も
     /// 同じ FK の判定は `delta.is_registered` が常に偽のため毎回この未登録
-    /// 分岐へ落ち続け、索引化（Issue #1071）による計算量改善が得られない。
+    /// 分岐へ落ち続け、索引化による計算量改善が得られない。
     /// 本テストは、フォールバックが成功した後に子側だけでなく親側の索引も
     /// 登録されることを固定する。
     #[test]
@@ -1568,10 +1533,9 @@ mod tests {
     /// 登録簿にエントリがあるのに順引きテーブルが実在しない破損状態
     /// （`ensure_index_in_txn` が両者を同一 write_txn で作成する不変条件が
     /// 破られた状態）を人為的に作り、`CorruptSchema` で fail-closed に
-    /// 拒否されることを確認する（Issue #1071 レビュー指摘 P0:
-    /// `redb::WriteTransaction::open_table` は get-or-create のため、素朴な
-    /// 実装では黙って空テーブル扱いになり「参照なし」と誤判定して
-    /// `DELETE`／`TRUNCATE` を許してしまう）。
+    /// 拒否されることを確認する（`redb::WriteTransaction::open_table` は
+    /// get-or-create のため、素朴な実装では黙って空テーブル扱いになり
+    /// 「参照なし」と誤判定して `DELETE`／`TRUNCATE` を許してしまう）。
     #[test]
     fn missing_forward_table_for_registered_index_is_corrupt_schema() {
         let (storage, _guard) = tmp_storage("key-index-corrupt-fwd");
@@ -1616,9 +1580,9 @@ mod tests {
         write_txn.abort().expect("abort");
     }
 
-    /// Cursor Bugbot 指摘: [`sync_rows_in_txn`]（親の `DELETE`／`UPDATE` 経路）が
+    /// [`sync_rows_in_txn`]（親の `DELETE`／`UPDATE` 経路）が
     /// 登録済み索引の順引き・逆引きテーブルを `open_table`（get-or-create）で
-    /// 開いていると、実テーブルが失われた破損状態でも黙って空テーブルを
+    /// 開くと、実テーブルが失われた破損状態でも黙って空テーブルを
     /// 作り直してしまう。物理行は既に削除済みの時点でこの同期が走るため
     /// （`tenant::delete_row_impl` の順序）、旧キーの pre-image は再作成された
     /// 空の逆引きテーブルには存在せず `old_key == new_key == None` に帰着し、
@@ -1741,9 +1705,8 @@ mod tests {
     /// 初めて構築される状況を人為的に再現し、`constraint::prepare_referenced_key_indexes_in_txn`
     /// を旧行の物理削除**前**に呼んでおけば、削除された旧キーへの残存参照
     /// （B が今も `parent_code="X"` を保持）を正しく検出できることを確認する
-    /// （cursor bugbot 指摘・Issue #1071 レビュー指摘: この事前 backfill を
-    /// 省くと、索引の初回構築が削除後の状態から行われ、削除された旧キーが
-    /// 逆引き索引の pre-image に一度も現れず検査をすり抜けていた）。
+    /// （この事前 backfill を省くと、索引の初回構築が削除後の状態から行われ、
+    /// 削除された旧キーが逆引き索引の pre-image に一度も現れず検査をすり抜ける）。
     #[test]
     fn self_ref_replace_detects_dangling_reference_when_index_first_built_this_statement() {
         let (storage, _guard) = tmp_storage("key-index-self-ref-dangling");
@@ -1939,20 +1902,14 @@ mod tests {
 
     /// `ALTER TABLE ... ADD/DROP CONSTRAINT FOREIGN KEY` が、操作対象ではない
     /// **別の** `FOREIGN KEY`（同じ子テーブルが持つ、別の親を参照する FK）の
-    /// 永続キー索引（子側・親側とも）を巻き添えで削除しないことを固定する
-    /// （P2・Issue #1069・#1071。Cursor codex 指摘・PR #1156 スレッド
-    /// `PRRT_kwDOUAKASM6muWhg`）。
+    /// 永続キー索引（子側・親側とも）を巻き添えで削除しないことを固定する。
     ///
-    /// 修正前は `catalog::required_parent_key_index_names_in_txn`（現
-    /// `required_key_index_names_in_txn`）が「`table` を親とする FK」の
-    /// 親側索引名だけを求め、`table` 自身が宣言する FK の子側索引
-    /// （`constraint::enforce_referencing_rows_in_txn` が
-    /// `table = child_schema.name` で構築する索引）を見落としていた。
-    /// このため、`children` に 2 本目の FK を ADD（または既存 FK を DROP）
-    /// すると `key_index::prune_unneeded_indexes_in_txn` が 1 本目の FK
-    /// （fk1）の子側索引を「不要」と誤判定して削除し、以後 fk1 の親行変更が
-    /// 索引未登録と誤認されて全行走査へ縮退していた（fail-open ではなく
-    /// Issue #1071 索引化の計算量改善が効かなくなる性能劣化）。
+    /// `catalog::required_key_index_names_in_txn` が「`table` を親とする FK」の親側索引名だけでなく、
+    /// `table` 自身が宣言する FK の子側索引（`constraint::enforce_referencing_rows_in_txn` が
+    /// `table = child_schema.name` で構築する索引）も求めないと、`children` に 2 本目の FK を ADD
+    /// （または既存 FK を DROP）したとき `key_index::prune_unneeded_indexes_in_txn` が 1 本目の FK
+    /// （fk1）の子側索引を「不要」と誤判定して削除し、以後 fk1 の親行変更が索引未登録と誤認されて
+    /// 全行走査へ縮退する（fail-open ではなく、索引化の計算量改善が効かなくなる性能劣化）。
     #[test]
     fn add_and_drop_sibling_foreign_key_preserve_other_fk_indexes() {
         let (storage, _guard) = tmp_storage("key-index-sibling-fk-preserved");
@@ -2091,18 +2048,15 @@ mod tests {
         );
     }
 
-    /// 上のテストの `id` 参照版（P2・Issue #1069・#1071。Cursor Bugbot Medium・
-    /// codex P2 指摘・PR #1156 スレッド `PRRT_kwDOUAKASM6mu1xV`・
-    /// `PRRT_kwDOUAKASM6mu2fh`）。
+    /// 上のテストの `id` 参照版。
     ///
-    /// `required_key_index_names_in_txn` の子側索引名の列挙が、親側と同じ
-    /// `!fk.references_parent_id()` フィルタを誤って流用していた
+    /// `required_key_index_names_in_txn` の子側索引名の列挙に、親側と同じ
+    /// `!fk.references_parent_id()` フィルタを流用してはならない
     /// （親側索引は `id` 参照で不要だが、子側索引は `id` 参照 FK でも
     /// `constraint::enforce_referencing_rows_in_txn` の `references_parent_id()`
-    /// 分岐が `key_index::none_referenced_in_txn` 経由で使うため必要）。この
-    /// ため、`id` 参照 FK（fk1）を持つ子テーブルへ無関係な列参照 FK（fk2）を
-    /// ADD／DROP すると、fk1 の子側索引が「`id` 参照だから不要」と誤判定され
-    /// 削除されていた。
+    /// 分岐が `key_index::none_referenced_in_txn` 経由で使うため必要）。流用すると、
+    /// `id` 参照 FK（fk1）を持つ子テーブルへ無関係な列参照 FK（fk2）を ADD／DROP したとき、
+    /// fk1 の子側索引が「`id` 参照だから不要」と誤判定されて削除される。
     #[test]
     fn add_and_drop_sibling_foreign_key_preserve_id_referencing_fk_child_index() {
         let (storage, _guard) = tmp_storage("key-index-sibling-fk-id-ref-preserved");
