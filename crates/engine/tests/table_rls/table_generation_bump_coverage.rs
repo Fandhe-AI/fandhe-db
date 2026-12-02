@@ -550,13 +550,13 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3607（SCHEMA 配下の表の Tx 内 CREATE TABLE の印の追加。+17 行）でさらに移動（旧: 2942）。同上。
     // Issue #3726（schema_changed の印を追加のみと削除・改名に分ける。+27 行）でさらに移動（旧: 2979）。書き込み内容・commit の意味は不変。
     // Issue #3709（ROLLBACK TO の取り込み状態の復元。+1 行）でさらに移動（旧: 3006）。同上。
-    ("sql/transaction.rs", 3027),
+    ("sql/transaction.rs", 2991),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
     // 開いているトランザクションに積んだ変更だけで、本箇所自体は新たな `user_rows/{table}` 書き込みを
     // 行わない。一時 DB の世代は一時コア専用のキャッシュ（永続コアと共有しない）だけが読む。 Issue #2879（`committed_read` の追加。+8 行）の行追加で移動（旧: 264）。
-    ("sql/temp_rows.rs", 272),
+    ("sql/temp_rows.rs", 221),
     // Issue #1129（分割実行 DML の取り消し）: 取り消し済み記録への縮小（`partitioned_job::
     // cancel_in_txn`）はジョブ表（`PARTITIONED_JOB_TABLE`・索引表）だけを書き、
     // `CATALOG_TABLE`／`user_rows/{table}` のいずれにも触れない（commit 済みチャンクの行は

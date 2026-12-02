@@ -1,71 +1,22 @@
-//! `sql::exec::execute_statement` の hybrid 実行（`ORDER BY hybrid_rrf(...)` /
-//! `HYBRID(...)`）が参照する [`crate::sparse::SparseIndex`]（BM25 語彙・統計）の
-//! テーブル世代整合キャッシュ（Issue #357）。
+//! `sql::exec::execute_statement` の hybrid 実行（`ORDER BY hybrid_rrf(...)` / `HYBRID(...)`）が
+//! 参照する [`crate::sparse::SparseIndex`]（BM25 語彙・統計）のテーブル世代整合キャッシュ
+//! （Issue #357）。テーブル・可視集合が無変化なら毎クエリの `SparseIndex::build` を省く。
 //!
-//! **背景**: hybrid 実行は毎クエリ RLS 可視行走査中に本文テキストを疎コーパスへ
-//! 複製蓄積し、`SparseIndex::build`（語彙 `BTreeMap` 構築・BM25 統計計算）を
-//! 再実行していた。テーブル・可視集合が無変化でも build コストがクエリごとに
-//! 発生する。本キャッシュは `(table, ctx, text_column_index)` 単位でこれを
-//! 再利用する。
-//!
-//! **キーと世代**: `core.rs::PrefilterCache`（TASK-169）・`core.rs::DictionaryCache`
-//! （TASK-109・PLAN-5）と同じ設計を踏襲する。キーは `(table, ctx,
-//! text_column_index)` の完全一致（`PolicyContext` はテナント境界を含むため、
-//! 他テナントのコーパスを構造的に参照不能にする。`text_column_index`
-//! （`Ranking::Hybrid` が保持する、hybrid 本文として使う TEXT 列のインデックス。
-//! `hybrid_rrf(embedding, '<vec>', <col>, '<query>')` の 3 引数目に対応）が
-//! キーに含まれない場合、同一テーブルの異なる TEXT 列を本文に指定する 2 つの
-//! hybrid クエリが互いのキャッシュを誤ヒットし、片方の列で構築した索引をもう
-//! 片方の列のクエリへ提供してしまう。コーパス内容が問い合わせごとに異なる
-//! パラメータであるため、キーへ含める）。世代は `catalog::table_generation_in_txn`
-//! （テーブル単位。粒度の設計判断は
-//! `docs/design/table-generation-rejection-granularity.md` 参照）を使う。
-//! グローバル世代ではなくテーブル世代を使うことで、無関係な他テーブルへの
-//! 書き込みでは失効しない。
-//!
-//! **適用条件**: 呼び出し元（`sql::exec::execute_statement`）は、`bound.
-//! metadata_filters`・`bound.expr_filters` がともに空の hybrid クエリに限り本
-//! キャッシュを経由させる。疎コーパス（`DocId` = アリーナのスロット番号）は
-//! SCALAR 事前フィルタを通過した行にのみ割り当てられるため、フィルタが無い
-//! 場合に限り「RLS 可視行のうち本文非 NULL の全行」というクエリ非依存のコーパスが
-//! 成立し、同一世代内であればスロット番号の割当も含めて完全に再現される
-//! （redb の走査順・RLS 判定の純粋性に依存する不変条件。`sql/exec.rs` の
-//! 呼び出し箇所のコメント参照）。フィルタ付きクエリ・DISTANCE 専用クエリは
-//! 呼び出し元が本キャッシュへ到達させない。
-//!
-//! **BM25 パラメータはキーに含めない（Issue #2121・SEARCH-13 のポインタ）**: `HYBRID` の
-//! `k1`／`b` はクエリ時のスコア計算だけに作用し、索引（文書統計・postings）には焼き込まない。
-//! このためキー・世代に含めず、値が違うクエリ間で同じ索引を再構築なしで再利用する。
-//!
-//! **テキスト処理の設定は世代に含める（Issue #2130・SEARCH-16 のポインタ。BM25 の `k1`／`b` とは
-//! 逆）**: ストップワード・同義語は索引（語彙・postings）に焼き込まれるため、各エントリは
-//! 構築時の [`crate::sparse::TextAnalysis::analysis_id`] を持ち、[`Self::lookup`] は一致しない
-//! エントリを stale として破棄する。設定は起動時にだけ決まりプロセス内メモリの索引は再起動で
-//! 消えるが、`EngineCore::with_text_analysis` での差し替えに備えた多層防御である。
-//!
-//! **fail-closed 契約（[`Self::lookup`] と [`Self::insert`] で非対称）**:
-//! - [`Self::lookup`] は世代不一致・ロック毒化・世代読み取り失敗のいずれも
-//!   「見つからなかった」として扱う（`PrefilterCache::lookup` と同じ方針。
-//!   古い可能性のある索引でクエリへ応答する経路を作らない）。
-//! - [`Self::insert`] は他の 2 キャッシュ（Issue #280 で `None` 統一済み）とは
-//!   意図的に異なる契約を持つ。挿入対象自身が既に古い場合・ロック毒化時は
-//!   キャッシュへ**反映しない**が、呼び出し元へは常に構築済みの `Arc<SparseIndex>`
-//!   を返す。呼び出し元がこの索引を構築したのは自分自身のクエリの `read_txn`
-//!   （単一スナップショット）上であり、そのスナップショットの中でのみ使う限り
-//!   stale にはなり得ない（`PrefilterCache`/`DictionaryCache` が「キャッシュから
-//!   古い可能性のあるものを取り出して使う」経路を塞ぐのに対し、本関数が禁じるのは
-//!   「キャッシュへ古い索引を常駐させる」ことのみ）。
-//!
-//! **スコアスクラッチプールとの関係（Issue #546）**: 本キャッシュが保持する
-//! `Arc<SparseIndex>` は、`SparseIndex::search`/`search_within`/`score_within`
-//! が呼び出しのたびに新規確保していたスコアアキュムレータ（`acc: Vec<f64>`）を
-//! 索引の寿命内で再利用するスクラッチプールを内包する（`sparse.rs::
-//! SparseIndex::scratch_pool` のドキュメンテーションコメント参照）。世代不一致で
-//! この `Arc` ごと失効・破棄されればスクラッチプールも一緒に破棄されるため、
-//! キャッシュの世代整合契約（上記）がスクラッチの寿命管理も兼ねる。
-//! [`SparseIndex::approx_heap_bytes`] はこのプールの決定的な上限値を含むため、
-//! `Self::insert` の容量判定（`MAX_SPARSE_CACHE_TOTAL_BYTES`）はスクラッチ分も
-//! 織り込み済みである。
+//! - キー: `(table, ctx, text_column_index)` の完全一致。`PolicyContext` はテナント境界を含むため
+//!   他テナントのコーパスを構造的に参照不能にし、本文の TEXT 列も含めないと列違いのクエリが互いの
+//!   索引を誤ヒットする。世代は `catalog::table_generation_in_txn`（テーブル単位。
+//!   `docs/design/table-generation-rejection-granularity.md`）で、他テーブルへの書き込みでは失効しない。
+//! - 適用条件: `bound.metadata_filters`・`bound.expr_filters` がともに空の hybrid クエリだけが経由する。
+//!   疎コーパスは SCALAR 事前フィルタ通過行にだけ割り当てられるため、フィルタが無い場合に限り
+//!   「RLS 可視行のうち本文非 NULL の全行」というクエリ非依存のコーパスが同一世代内で再現される。
+//! - BM25 の `k1`／`b` はクエリ時のスコア計算だけに作用するためキーに含めない（Issue #2121）。
+//!   ストップワード・同義語は索引に焼き込まれるため、各エントリは構築時の
+//!   [`crate::sparse::TextAnalysis::analysis_id`] を持ち、[`Self::lookup`] は不一致を stale として破棄する。
+//! - fail-closed: [`Self::lookup`] は世代不一致・ロック毒化・世代読み取り失敗をすべて「見つからなかった」
+//!   とする。[`Self::insert`] は挿入対象自身が古い場合・ロック毒化時はキャッシュへ**反映しない**が、
+//!   呼び出し元へは常に構築済みの `Arc<SparseIndex>` を返す（自分の `read_txn` 内でだけ使う限り stale にならない）。
+//! - スコアスクラッチプール（Issue #546）は `Arc` の失効とともに破棄され、
+//!   [`SparseIndex::approx_heap_bytes`] 経由で `MAX_SPARSE_CACHE_TOTAL_BYTES` の判定にも含まれる。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -161,18 +112,11 @@ impl SparseIndexCache {
     /// を開かない）。これにより、ここで読む世代は呼び出し元がこれから走査する行集合と
     /// 同一スナップショットのものになる。
     ///
-    /// **世代不一致時の破棄条件（Issue #357 レビュー指摘対応・codex-review P2・
-    /// Cursor Bugbot 指摘）**: `read_txn` は呼び出し元ごとに異なるスナップショット
-    /// （古い可能性がある）であり、`current_generation`（`read_txn` から読んだ世代）
-    /// より新しいエントリが存在し得る。そのエントリは「この `read_txn` の視点では
-    /// 使えない（ミス）」が、真に stale なわけではなく、より新しいスナップショット
-    /// から見る別の in-flight クエリにとっては依然有効な場合がある。そのため
-    /// エントリを見つけ次第破棄はせず、`storage`（`SparseIndexCache::insert` と
-    /// 同様に新規 read トランザクションで再読取する。並行書き込みとの競合検出用）
-    /// から読んだ「真に最新の」世代と比較し、エントリがそれより厳密に古い場合
-    /// （`entry.built_generation < true_current_generation`）に限り stale と判定して
-    /// 破棄する。世代は単調増加のため `entry.built_generation` が真の最新世代を
-    /// 上回ることはない。
+    /// 世代不一致時の破棄条件: `read_txn` は古いスナップショットでありうるため、
+    /// `read_txn` の世代より新しいエントリは、この呼び出しではミスだが真に stale とは限らない。
+    /// そこで `storage` から新規 read トランザクションで読んだ最新世代と比べ、エントリが
+    /// それより厳密に古い場合（`entry.built_generation < true_current_generation`）に限り
+    /// stale として破棄する（世代は単調増加）。
     pub(crate) fn lookup(
         &self,
         storage: &Storage,
@@ -277,14 +221,9 @@ impl SparseIndexCache {
             guard.entries.remove(pos);
         }
 
-        // 現在世代と不整合なエントリを先に破棄する。テーブルごとに世代カウンタが
-        // 独立している（モジュールドキュメント「キーと世代」参照）ため、
-        // `current_generation` は挿入対象テーブル自身の世代であり、他テーブルの
-        // エントリと比較しても無意味（Issue #357 レビュー指摘対応・codex-review
-        // P2・Cursor Bugbot 指摘: 従来は `built_generation == current_generation`
-        // を全エントリへ一律適用しており、他テーブルの有効なエントリまで
-        // 世代不一致と誤判定して破棄していた）。同一テーブルのエントリに限定して
-        // 世代不一致を判定する。
+        // 現在世代と不整合なエントリを先に破棄する。世代カウンタはテーブルごとに独立で、
+        // `current_generation` は挿入対象テーブル自身の世代のため、同一テーブルのエントリに
+        // 限定して判定する（他テーブルの有効なエントリを巻き込まない）。
         let before = guard.entries.len();
         guard
             .entries
@@ -533,10 +472,8 @@ mod tests {
 
     #[test]
     fn insert_does_not_evict_valid_entries_of_other_tables() {
-        // Issue #357 レビュー指摘対応（codex-review P2・Cursor Bugbot 指摘）:
-        // `insert` の世代不一致 retain がテーブル横断で全エントリを見てしまうと、
-        // 挿入対象テーブルの世代（他テーブルとは無関係な値）とたまたま一致しない
-        // 他テーブルの有効なエントリまで誤って破棄してしまう。
+        // `insert` の世代不一致 retain が全テーブルのエントリを見ると、挿入対象テーブルの世代と
+        // たまたま一致しない他テーブルの有効なエントリまで破棄してしまう。
         let path = unique_db_path("sparse-cache-cross-table");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -569,10 +506,8 @@ mod tests {
 
     #[test]
     fn lookup_does_not_delete_newer_entry_when_caller_snapshot_is_stale() {
-        // Issue #357 レビュー指摘対応（Cursor Bugbot 指摘）: 呼び出し元の
-        // `read_txn` が古いスナップショットの場合、そのスナップショット視点の
-        // 世代と不一致というだけで、より新しい（真に有効な）エントリを
-        // 削除してはならない。
+        // 呼び出し元の `read_txn` が古いスナップショットの場合、その視点の世代と不一致という
+        // だけで、より新しい（真に有効な）エントリを削除してはならない。
         let path = unique_db_path("sparse-cache-old-snapshot");
         let _cleanup = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
