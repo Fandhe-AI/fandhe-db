@@ -3704,8 +3704,8 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 | 呼び出し経路 | DDL なしの Tx の読み取り元 | DDL 済みの Tx でゲートが通すか | 本体に届くか | 備考 |
 | ---- | ---- | ---- | ---- | ---- |
-| 最上位の `SELECT f()`（`execute_const_select_routines` → `RoutineCallHost::invoke`） | 確定済みカタログ（`HostTxn::Session`） | 通す（意図的な拒否は #3854 の範囲） | 呼び出し位置としては届く | 本体の読み取り（`CorePlHost::relation_schema` の `storage.get_table_schema` 等）は確定済み |
-| `FROM f()`（`execute_function_scan` → `run_set_routine_active`） | 同上 | 同上 | 同上 | 同上 |
+| 最上位の `SELECT f()`（`execute_const_select_routines` → `RoutineCallHost::invoke`） | 確定済みカタログ（`HostTxn::Session`） | 拒否する（`post_ddl_read_allowed` がルーチンを呼ぶ `ConstSelect` を拒否。#3854 の実装記録） | DDL なしの Tx では届く（DDL 済みでは届かない） | 本体の読み取り（`CorePlHost::relation_schema` の `storage.get_table_schema` 等）は確定済み |
+| `FROM f()`（`execute_function_scan` → `run_set_routine_active`） | 同上 | 拒否する（`post_ddl_read_allowed` が集合返却関数を拒否） | 同上 | 同上 |
 | `INSERT ... SELECT` の内側 | write txn（`insert_select_writer`） | 通す | 届かない（`const_select::run` が拒否） | #3695 |
 | UPDATE・DELETE の WHERE | 該当なし | 通す | 届かない（束縛器が拒否） | 4 世界で同一の拒否。本記録 |
 | トリガ本体からの呼び出し | write txn（`HostTxn::Trigger`） | 該当なし | 派生セッションの UDF 登録が空で `42883` | #3772 の記録 |
@@ -3713,6 +3713,6 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - **位置を広げる場合の見通し**: 本体を実際に起動する経路は `HostTxn::Session` で確定済みカタログ（`relation_schema`・`typed_relation_schema`・`resolve_type`・関数の解決と ACL の判定元）を読む。DDL 済みの Tx の UPDATE・DELETE の WHERE へ広げるなら (b) と同じ境界の問題が出る。#3719 のトリガ本体と同じ形の write txn の読み口と、関数・表の権限・ポリシーの判定元の確認が要る。呼び出し位置の拡大は autocommit を含む `plpgsql-subset.md` D5 の設計事項である。
 - **#3857 には着手しない**: #3857 の受入基準（オラクルと同じ結果で受理する）は、呼び出し位置を autocommit も含めて広げない限り満たせない。扱いはオーナー判断で、#3729 へ選択肢 (i) #3857 を「オラクルと同じ拒否にそろえ `intentional:` へ付け替える」へ改める、(ii) #3857 を閉じ DDL に依らない拒否として記録する、(iii) 呼び出し位置の拡大を D5 の別の設計 Issue として扱う、を報告する。
-- **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・拒否後の行が変わらないこと・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
+- **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・拒否後の行（列値 n・m）が変わらないこと・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
 - **PG17 との差**: PG17 は UPDATE・DELETE の WHERE で SQL・PL/pgSQL 関数を呼べる（どの世界でも受理）。本実装は D5 により `0A000` で、DDL に依らない差である。実機照合は未実測（PG17 の既定の挙動からの見込み）。
 - **対象外**: 既存の固定の注記の付け替えと #3857 の改訂・close は、オーナーの判断の後に行う。受け皿は #3729。
