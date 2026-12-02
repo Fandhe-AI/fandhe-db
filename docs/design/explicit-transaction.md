@@ -3822,6 +3822,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **V7（拡張クエリ）**: `check_extended_execute_after_ddl` の許可リストには足していない。DDL 済みの Tx の拡張クエリの CTAS は従来どおり固定文言の `0A000`（受け皿 #3697）。
 - テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`（オラクルとの一致・消えた表と列の SQLSTATE・名前・残す拒否・ルーチンの拒否・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）。
 - **対象外**: #3861・#3863・#3769（ビュー経由の読み取り）・#3693・#3700・#3713・#3697・#3703。
+
 ## #3859 の実装記録（Tx 内の CTAS で `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` を受理する。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
 
 - **判定順**（`core/txn_ctas.rs`）: DDL 権限（`42501`）→ 作成先の検査 → SCHEMA 配下・DDL 後の `0A000`（writer を取る前）→ writer（`55P03`・`40001`）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ write txn 上の名前の確認（既存なら `ctas_existing_target_in_txn`。`42P07`・no-op・台帳だけの記録）→ 内側の検証・`23502` → `mark_ddl_started` → 本体。writer を保持するため再照合は不要。
