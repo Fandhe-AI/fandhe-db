@@ -1,34 +1,24 @@
-//! 検索カーネルの実行バックエンド provider 層（TASK-124・対象ビヘイビア: CORE-13）。
+//! 検索カーネルの実行バックエンド provider 層（TASK-124・CORE-13）。
 //!
-//! `core.rs` の [`crate::core::EngineCore`] は具象バックエンド型（CPU 並列・GPU・将来
-//! ANN）へ直接依存せず、本モジュールが定義する object-safe な [`SearchProvider`] trait
-//! 経由で実行バックエンドを注入される。本モジュールはスカラー参照実装
-//! [`CpuScalarProvider`] と、Top-k 選出の共通ヘルパ [`TopKSelector`] を提供する。
-//! `TopKSelector` は `crates/engine/src/parallel_search.rs::ParallelSearchProvider`（TASK-126）
+//! `core.rs` の [`crate::core::EngineCore`] は具象バックエンド型（CPU 並列・GPU・将来 ANN）へ
+//! 直接依存せず、object-safe な [`SearchProvider`] trait 経由で実行バックエンドを注入される。
+//! 本モジュールはスカラー参照実装 [`CpuScalarProvider`] と、Top-k 選出の共通ヘルパ
+//! [`TopKSelector`] を提供する。`TopKSelector` は `parallel_search.rs::ParallelSearchProvider`
 //! とも共用し、選出規約（スコア降順・同点 id 昇順・非有限値除外）の二重管理を防ぐ。
-//! 既定コンストラクタが実際にどちらの provider を注入するかは `search_engine.rs`
-//! （TASK-131・CORE-9 の差し替え点確定化レイヤ）経由で `core.rs::EngineCore::open` を参照。
+//! 既定で注入される provider は `search_engine.rs`（TASK-131・CORE-9）経由で
+//! `core.rs::EngineCore::open` を参照。
 //!
-//! コサイン距離の brute-force 経路（Issue #1987）は子モジュール `cosine` にあり、
-//! 内積経路とは規約が異なる（距離は昇順・f64、同点は id 昇順）。内積の
-//! [`SearchProvider::search`]／`search_subset` は変更せず（`<#>` の実行と Rust API の内積検索が使う）、
-//! `<=>` の実行は既定実装付きの [`SearchProvider::search_cosine`]／`search_cosine_subset` 経由で
-//! このカーネルへ切り替わった（Issue #1991）。
+//! 子モジュールと距離経路:
+//! - `cosine`: コサイン距離の brute-force 経路。内積と規約が異なる（距離は昇順・f64、同点は id 昇順）。
+//!   `<=>` は既定実装付きの [`SearchProvider::search_cosine`]／`search_cosine_subset` 経由で使い、
+//!   `<#>` と Rust API の内積検索は [`SearchProvider::search`]／`search_subset` を使う。
+//! - `bit`（Hamming・Jaccard。TABLE-48。popcount は `isa.rs` の `PopcountKernel`）と `sparsevec`
+//!   （疎ベクトルの L2・負の内積・コサイン距離。TABLE-47。index 昇順のマージ走査）の Top-k。
+//! - [`search_l2`]: L2 距離の brute-force 経路。二乗距離のまま昇順選出し、平方根は最終出力用の
+//!   [`l2_distance_from_sq`] だけで取る。
 //!
-//! 二値（bit）ベクトルの Hamming・Jaccard 距離と Top-k（Issue #2022・TABLE-48 ポインタ）は
-//! 子モジュール `bit` にあり、popcount は `isa.rs` の `PopcountKernel` に委ねる。
-//!
-//! 疎ベクトル（非ゼロ要素のみ）の L2・負の内積・コサイン距離と Top-k（Issue #2026・
-//! TABLE-47 ポインタ）は子モジュール `sparsevec` にあり、index 昇順のマージ走査で計算する。
-//! SQL 接続は別 Issue。
-//!
-//! L2 距離の brute-force 経路（Issue #1981）は [`search_l2`]。二乗距離のまま昇順選出し、
-//! 平方根は最終出力用の [`l2_distance_from_sq`] だけで取る。SQL 接続は別 Issue。
-//!
-//! 経路選択の外部上書き機構（環境変数・設定フラグ等）は設けない（CORE-12）。
-//! 実行経路（CPU-SIMD／GPU）自体の決定表は `dispatch.rs::select_execution_path`
-//! （TASK-155・CORE-11, 12）に集約されており、本モジュールはあくまで provider
-//! trait の窓口を提供する。
+//! 経路選択の外部上書き機構（環境変数・設定フラグ等）は設けない（CORE-12）。実行経路（CPU-SIMD／GPU）
+//! の決定表は `dispatch.rs::select_execution_path`（TASK-155・CORE-11, 12）に集約されている。
 
 use std::fmt;
 
@@ -88,8 +78,7 @@ pub struct CandidateHit {
 /// TABLE-12・`rls.md` RLS-9）。行 `id` の一意性スコープはテナント内に閉じているため、
 /// `id` 単独では行を一意に指せない（自テナント行と他テナントの `Public` 行が同じ `id`
 /// を持ちうる）。本型は所有テナントを併せて公開し、`(tenant_id, id)` で
-/// [`crate::core::VectorCore::get_row`] から実際の行へ解決できる契約とする
-/// （codex-review P1 指摘・PR #194 対応）。
+/// [`crate::core::VectorCore::get_row`] から実際の行へ解決できる契約とする。
 ///
 /// `tenant_id` は「そのヒットの行が属するテナント」であり、検索した
 /// `PolicyContext` のテナントとは限らない（他テナントの `Public` 行が可視な場合）。
@@ -128,8 +117,7 @@ pub enum KernelError {
     NonFiniteQuery,
     /// `parallel_search.rs::ParallelSearchProvider` の並列ワーカースレッドが panic した。
     /// 部分結果を欠いたまま `Ok` を返すと該当パーティションの行が黙って選出対象から
-    /// 消える（実質 fail-open）ため、検索全体を失敗として呼び出し元へ伝播させる
-    /// （Issue #34 レビュー指摘対応）。
+    /// 消える（実質 fail-open）ため、検索全体を失敗として呼び出し元へ伝播させる。
     WorkerPanicked,
 }
 
@@ -151,16 +139,13 @@ impl fmt::Display for KernelError {
 impl std::error::Error for KernelError {}
 
 /// 実行バックエンドの入力ビュー。`core.rs` がアリーナのカラムナ表現から、呼び出し元
-/// `PolicyContext` の下で可視な行だけを抽出した縮約ビューとして組み立てる（codex P0
-/// 指摘・Issue #137 対応）。provider 側は所有権を持たず、呼び出し中だけ borrow する
+/// `PolicyContext` の下で可視な行だけを抽出した縮約ビューとして組み立てる。
+/// provider 側は所有権を持たず、呼び出し中だけ borrow する
 /// （object-safe を保つためジェネリクスを持たない参照渡しに統一する）。
 ///
 /// 可視性判定はここへ渡す前に `core.rs` 側で完結しており、本構造体には不可視行の
-/// id・ベクトルは一切含まれない。以前のバージョンはアリーナ全行を渡し、provider が
-/// 呼び出す「規約」の `is_visible` クロージャでマスクする設計だったが、provider が
-/// クロージャを無視すれば不可視行のベクトル・id を読み取れてしまう構造的な問題が
-/// あった（他テナントのデータをそもそも provider のアドレス空間へ渡さない、という
-/// より強い境界に変更した）。
+/// id・ベクトルは一切含まれない（他テナントのデータをそもそも provider のアドレス空間へ
+/// 渡さない境界。provider 側のクロージャによるマスクには依存しない）。
 pub struct SearchInput<'a> {
     /// `vectors` の行と 1 対 1 に対応する識別子。**呼び出し元が定義する識別子**であり、
     /// 行 `id` とは限らない（provider は値の意味を解釈せず、そのまま
@@ -180,12 +165,10 @@ pub struct SearchInput<'a> {
     pub k: usize,
 }
 
-/// [`SearchProvider::search_subset`] の入力ビュー（Issue #654）。
+/// [`SearchProvider::search_subset`] の入力ビュー。
 ///
-/// `SqlArenaCache`（Issue #363）がヒットしたクエリで `sql::scalar_index::ScalarIndex`
-/// （Issue #473・#474）が候補行を絞り込んだ場合、従来は候補行を新規 `VectorArena` へ
-/// 複製（`arena.rs::build_from_cached_rls_rows_subset`）してから [`SearchProvider::search`]
-/// へ渡していた。本型は複製せずキャッシュ済みスナップショットの行列全体
+/// `SqlArenaCache` がヒットしたクエリで `sql::scalar_index::ScalarIndex` が候補行を絞り込んだ場合に、
+/// 候補行を新規 `VectorArena` へ複製せず、キャッシュ済みスナップショットの行列全体
 /// （[`Self::vectors`]）を借用したまま、[`Self::slots`] が指す行だけを候補にして
 /// 探索するための入力を表す。
 ///
@@ -444,7 +427,7 @@ impl SearchProvider for CpuScalarProvider {
 /// `isa::dot_scalar` と同じ左から右への逐次和）を使う。
 ///
 /// `parallel_search.rs::search_range`・`batch_search.rs`・`rls.rs` からも同一関数
-/// として呼ばれる（Issue #34 レビュー指摘対応: 加算順序を分岐させると
+/// として呼ばれる（加算順序を分岐させると
 /// `ParallelSearchProvider` 等と本 provider の Top-k 集合・順序が丸め誤差で
 /// 食い違い得るため、`pub(crate)` にして共有し、単一のカーネル・単一の加算順序で
 /// あることを構造的に保証する。ISA 検出はプロセス内で単調なため、実行中に加算順序が
@@ -702,9 +685,9 @@ impl TopKSelector {
     /// バッチ全体の `sum(k)` を検証してから各選出器へ呼ぶ想定）。呼び出し元が
     /// 本メソッドを使わず素朴に `push` するだけの経路（`CpuScalarProvider`・
     /// `ParallelSearchProvider`）は今までどおり amortized 成長のままでよい
-    /// （codex P1 指摘対応: `BinaryHeap::push` の内部確保は abort-on-OOM のため、
+    /// （`BinaryHeap::push` の内部確保は abort-on-OOM のため、
     /// 総量が上限検証済みの呼び出し元には `Result` 契約の確保手段を用意する。
-    /// security.md「不安全な設計｜無制限リソース確保（DoS）」対応）。
+    /// security.md「不安全な設計｜無制限リソース確保（DoS）」）。
     pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
@@ -753,13 +736,10 @@ impl TopKSelector {
 mod tests {
     use super::*;
 
-    // 可視性マスクの適用（不可視行が Top-k に混ざらないこと）は、以前は本モジュールの
-    // `SearchInput::is_visible` クロージャで検証していたが、codex P0 指摘（Issue #137）
-    // 対応で `SearchInput` はコア側（`core.rs`）が可視行だけへ絞り込んだ縮約ビューのみを
-    // 受け取る設計へ変更した。そのため可視性マスクの検証は本モジュールの責務外になり、
-    // `crates/engine/tests/vector_core.rs::search_excludes_private_rows_of_the_same_tenant_when_ctx_disallows_private`
-    // （CORE-2）へ移動している。本モジュールはあくまで「渡された入力の中での Top-k 選出」
-    // のみを検証する。
+    // 可視性マスクの適用（不可視行が Top-k に混ざらないこと）は本モジュールの責務外。
+    // `SearchInput` はコア側（`core.rs`）が可視行だけへ絞り込んだ縮約ビューのみを受け取り、
+    // 検証は `crates/engine/tests/vector_core.rs::search_excludes_private_rows_of_the_same_tenant_when_ctx_disallows_private`
+    // （CORE-2）が担う。本モジュールは「渡された入力の中での Top-k 選出」のみを検証する。
 
     #[test]
     fn top_k_returns_highest_dot_product_scores() {
@@ -1035,7 +1015,7 @@ mod tests {
         assert_eq!(via_default, via_override);
     }
 
-    /// Issue #1991 レビュー指摘: 既定 `search_cosine_subset` は `search_cosine` の上書きへ委譲する。
+    /// 既定 `search_cosine_subset` は `search_cosine` の上書きへ委譲する。
     #[test]
     fn default_search_cosine_subset_delegates_to_search_cosine() {
         struct Failing;

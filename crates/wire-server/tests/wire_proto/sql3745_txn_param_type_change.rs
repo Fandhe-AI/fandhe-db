@@ -7,6 +7,7 @@
 //! - Tx の中の拒否は ErrorResponse（`0A000`）の後に Sync で ReadyForQuery `E`。ROLLBACK の後に行は無い
 //! - COMMIT の後の autocommit で、INTEGER から BIGINT への拡幅の INSERT は受理され（`INSERT 0 1`・`I`）、
 //!   型の食い違い・列の削除は Execute の検証エラー（`22000`・`42703`）で `I` に戻り、行を書かない
+//! - 消えた列を指す文は Tx の中で Bind が `42703`（足し直しは `42804`）。Sync で `E`、`ROLLBACK TO` で `T` に戻る（#3824）
 
 use crate::common;
 use crate::temp_db;
@@ -158,13 +159,13 @@ fn simple_query_after_alter_column_type_inserts_with_the_new_type() {
 }
 
 /// COMMIT の後の autocommit: BEGIN の前に Parse した文を流す。拡幅の INSERT は受理されて行を書き（`I`）、
-/// 型の食い違い・列の削除は Execute の検証エラーで `I` に戻り、行を書かない。
+/// 型の食い違いは Execute の検証エラーで `I` に戻り、行を書かない（列の削除は下の専用テスト）。
 // tracked: #3697
 #[test]
 #[allow(clippy::type_complexity)] // ケース表の型
 fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
     // (列, DDL, 値, 期待: Ok なら CommandComplete のタグ、Err なら SQLSTATE)
-    let cases: [(&str, &str, [&str; 2], Result<&str, &str>); 3] = [
+    let cases: [(&str, &str, [&str; 2], Result<&str, &str>); 2] = [
         (
             "ni",
             "ALTER TABLE t ALTER COLUMN ni TYPE BIGINT;",
@@ -176,12 +177,6 @@ fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
             "ALTER TABLE t ALTER COLUMN bt TYPE TEXT;",
             ["2", "5"],
             Err("22000"),
-        ),
-        (
-            "k",
-            "ALTER TABLE t DROP COLUMN k;",
-            ["2", "x"],
-            Err("42703"),
         ),
     ];
     for (col, ddl, vals, want) in cases {
@@ -205,10 +200,84 @@ fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
             Err(state) => {
                 expect_error_response_with_sqlstate(&mut stream, state);
                 assert_eq!(read_ready_for_query_status(&mut stream), b'I', "{col}");
-                if col != "k" {
-                    assert_eq!(committed_rows(&mut stream), "SELECT 0", "{col}");
-                }
+                assert_eq!(committed_rows(&mut stream), "SELECT 0", "{col}");
             }
+        }
+    }
+}
+
+/// COMMIT の後の autocommit で、BEGIN の前に Parse した文が `DROP COLUMN k` の後の `k` を指す。Bind は成功し、Execute が
+/// `42703` で `I` に戻り、行を書かない。PG17 は Bind で `42703` にするため、SQLSTATE は一致し段だけが違う
+/// （Issue #3824 の意図的な差。理由は設計記録）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn autocommit_after_commit_dropped_column_fails_at_execute_with_42703() {
+    let (mut stream, _guard) = connect();
+    expect_tag(&mut stream, CREATE, "CREATE TABLE", b'I');
+    ext_parse(&mut stream, "s", &insert_sql("k"));
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t DROP COLUMN k;",
+        "ALTER TABLE",
+        b'T',
+    );
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+    send_bind_values(&mut stream, "s", &["2", "x"]);
+    send_length_prefixed_message(&mut stream, b'E', &execute_body("", 0));
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2', "BindComplete");
+    expect_error_response_with_sqlstate(&mut stream, "42703");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    assert_eq!(committed_rows(&mut stream), "SELECT 0");
+}
+
+/// Tx の中: 消えた列を指す文の Bind・Describe(S) は、足し直し無しなら `42703`、同名を BIGINT で足し直した形なら
+/// `42804`（Bind は PG17 と一致。Describe(S) は PG17 が成功する意図的な差）。Sync の後は `E`、`ROLLBACK TO` で `T` に戻り、
+/// 戻した Tx で書いた行だけが確定する（拒否した文の部分適用は無い。Issue #3824）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn vanished_column_in_a_transaction_is_42703_or_42804_and_rollback_to_recovers() {
+    for describe in [false, true] {
+        for readd in [false, true] {
+            let label = format!("describe={describe}/readd={readd}");
+            let (mut stream, _guard) = connect();
+            expect_tag(&mut stream, CREATE, "CREATE TABLE", b'I');
+            expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+            expect_tag(&mut stream, "SAVEPOINT sp;", "SAVEPOINT", b'T');
+            ext_parse(&mut stream, "s", &insert_sql("k"));
+            expect_tag(
+                &mut stream,
+                "ALTER TABLE t DROP COLUMN k;",
+                "ALTER TABLE",
+                b'T',
+            );
+            if readd {
+                expect_tag(
+                    &mut stream,
+                    "ALTER TABLE t ADD COLUMN k BIGINT;",
+                    "ALTER TABLE",
+                    b'T',
+                );
+            }
+            if describe {
+                send_describe_statement(&mut stream, "s");
+            } else {
+                send_bind_values(&mut stream, "s", &["2", "x"]);
+            }
+            send_sync(&mut stream);
+            expect_error_response_with_sqlstate(&mut stream, if readd { "42804" } else { "42703" });
+            assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{label}");
+            expect_tag(&mut stream, "ROLLBACK TO sp;", "ROLLBACK", b'T');
+            expect_tag(
+                &mut stream,
+                "INSERT INTO t (id, ni) VALUES (7, 70) USING OPERATION_ID 'after';",
+                "INSERT 0 1",
+                b'T',
+            );
+            expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+            assert_eq!(committed_rows(&mut stream), "SELECT 1", "{label}");
         }
     }
 }
