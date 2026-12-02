@@ -4,7 +4,7 @@
 //! 拒否された拡張クエリの段は ErrorResponse の後に Sync で `ReadyForQuery`（`E`）へ戻り、RowDescription は送られない。
 //! DDL を積んでいない Tx では従来どおり RowDescription を返す。
 //!
-//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を受理した。Describe(S)・Bind は拒否のまま（受け皿は #3697）。
+//! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を受理した。Describe(S)・Bind は拒否のまま（受け皿は #3691（#3827））。
 
 use crate::common;
 use crate::temp_db;
@@ -102,7 +102,7 @@ fn begin_with_ddl(stream: &mut std::net::TcpStream) {
     );
 }
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -118,7 +118,7 @@ fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     }
 }
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn bind_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -317,7 +317,7 @@ fn multi_statement_message_accepts_merge_after_ddl() {
 const TX_LOCAL_FORM: &str =
     "UPDATE t SET extra = u.body FROM u WHERE t.id = u.id RETURNING t.extra";
 
-// tracked: #3691, #3697
+// tracked: #3691
 #[test]
 fn describe_and_bind_of_form_using_tx_local_column_are_0a000_after_ddl() {
     for describe in [true, false] {

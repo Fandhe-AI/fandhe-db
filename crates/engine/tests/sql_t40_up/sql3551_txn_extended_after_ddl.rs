@@ -359,7 +359,8 @@ fn statement_referencing_a_dropped_column_fails_at_bind_with_42703() {
 
 /// Bind の後に同じ Tx で DDL が入った portal は、古いスキーマで実行せず 0A000 で Tx を失敗にする。
 #[test]
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
 fn portal_bound_before_ddl_is_rejected_at_execute() {
     let (core, _guard) = new_core("sql3551-stale-portal");
     let mut session = session_for("alice");
@@ -394,7 +395,9 @@ fn portal_bound_before_ddl_is_rejected_at_execute() {
 }
 
 #[test]
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
+// (c) の `ROLLBACK TO` 前に Bind した portal の `0A000` が対象。(a) `42P01`・(b) `42703` は PG17 と同じ SQLSTATE。
 fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
     let (core, _guard) = new_core("sql3551-rollback");
     let mut session = session_for("alice");
@@ -469,9 +472,9 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
 
 /// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が期待値のとおりになる（2 列の期待値。
 /// 大半の文は両列が同じ。`UPDATE ... FROM` は簡易クエリだけ受理し、拡張クエリは固定文言の `0A000`。Issue #3718。
-/// 拡張クエリの受理は #3697）。
+/// 拡張クエリの受理は #3691（#3827））。
 #[test]
-// tracked: #3533, #3697
+// tracked: #3533, #3691
 fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
     type Expect<'a> = Result<(), &'a str>;

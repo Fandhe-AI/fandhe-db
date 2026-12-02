@@ -241,7 +241,8 @@ fn rebinding_the_same_prepared_statement_is_accepted() {
 }
 
 /// Bind の後に同じ Tx で DDL が入った portal は、従来どおり固定文言の `0A000`（Bind し直すと受理）。
-// tracked: #3697
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
 #[test]
 fn portal_bound_before_ddl_is_rejected_until_bound_again() {
     for who in WHOS {

@@ -637,7 +637,7 @@ fn triggers_for_other_events_do_not_block_update_from() {
     }
 }
 
-// tracked: #3691, #3697, #3694, #3533, #3782
+// tracked: #3691, #3694, #3533, #3782
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
     // (ラベル, 自動コミットで先に作るもの, Tx 内の DDL, 文, 期待する文言。None は SQLSTATE `0A000` のみ確認)
@@ -768,7 +768,7 @@ fn ddl_tx_with_prepared<'a>(
     (s, txn, prepared)
 }
 
-// tracked: #3697
+// tracked: #3691
 #[test]
 fn extended_describe_and_bind_stay_rejected_while_the_simple_query_is_accepted() {
     let want = format!("ERR 0A000: {GENERIC}");
@@ -813,7 +813,7 @@ fn extended_describe_and_bind_stay_rejected_while_the_simple_query_is_accepted()
     assert_eq!(affected(o), 2);
 }
 
-// tracked: #3697
+// tracked: #3691
 #[test]
 fn extended_execute_gate_rejects_update_from_after_ddl() {
     for parse_before_ddl in [false, true] {

@@ -532,7 +532,8 @@ fn extended_copy_without_a_prepared_snapshot_after_ddl_is_rejected() {
 
 /// Bind の後に同じ Tx で DDL が入った portal・`ROLLBACK TO` が入った portal・DDL の前に Bind した portal は
 /// `0A000`（Bind し直しを促す）で、宛先に行が残らない。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
 #[test]
 fn extended_copy_portal_bound_at_another_version_is_rejected() {
     /// (ラベル, Bind 前の DDL, Bind 後の操作の種類, Bind 後の SQL, Bind を DDL の前に行うか)
@@ -603,7 +604,9 @@ fn extended_copy_portal_bound_at_another_version_is_rejected() {
 }
 
 /// Bind の後に `search_path` の先順位の SCHEMA へ同名の表を作っても、別の表へ書かず `0A000`。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
+// 根拠は fail-closed の安全弁（別の SCHEMA の同名の表へ書かない）。
 #[test]
 fn extended_copy_never_writes_to_a_same_named_table_created_after_bind() {
     let (core, _guard) = new_core("sql3723-shadow");

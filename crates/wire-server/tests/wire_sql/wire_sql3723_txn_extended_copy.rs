@@ -293,7 +293,8 @@ fn extended_copy_after_unwired_ddl_is_rejected_over_the_wire() {
 
 /// Bind の後に同じ Tx で DDL が入った portal（名前付き。無名の portal は簡易クエリで消える）は、Execute で `0A000`（Bind し直しを促す）。`CopyInResponse` を送らず、
 /// 宛先に行は残らない。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 意図的な差の記録は同ファイルの「#3822 の実装記録」。
 #[test]
 fn extended_copy_portal_bound_before_more_ddl_is_rejected_over_the_wire() {
     let (addr, _g) = serve("wire-sql3723-stale");
