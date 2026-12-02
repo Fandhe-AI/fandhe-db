@@ -2900,10 +2900,10 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
 | 形 | PG17 | 本実装 | 扱い |
 | -- | ---- | ------ | ---- |
 | 簡易クエリ: 同じ Tx で作った表を FROM に・`ADD COLUMN` した列を参照・`RETURNING` つき | 受理 | 同（結果・タグとも一致） | 一致 |
-| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | `0A000` | (a) #3827 |
-| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | `0A000`。Tx は `25P02` | (a) #3827 |
-| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | `0A000` | (a) #3827 |
-| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | `0A000` | (a) #3827 |
+| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | 同（#3827 で受理。`RETURNING` つきで Parse 時に列を導けなかった文だけ、Bind の再解決が固定文言の `0A000`。下の #3827 の記録） | 一致（`RETURNING` の例外は (b) 厳しい側） |
+| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | 同（#3827 で受理） | 一致（#3827） |
 | 対照: DDL の無い Tx の同じ拡張クエリ | 受理 | 同 | 一致 |
 
 ##### `bound_portal`: Bind 済み portal の Execute（`55006`・`34000` の再確認）
@@ -3620,3 +3620,17 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
+
+## #3827 の実装記録（DDL 済みの Tx の `UPDATE ... FROM` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: 受理の追加とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。許可リストの判定（`check_post_ddl_statement`）は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `UPDATE ... FROM` の Describe は、結果列を `dml_from_schemas_for_describe`（`core/dml_from_exec.rs`）から導く。重ね見を持つ表は write txn 上のスキーマ、それ以外は確定済みカタログから 1 つの read txn で引く（同じ Tx で DROP した表は `42P01`）。Parse 時の基準列・Bind の再解決・Describe(S)・Describe(P) が同じ読み取り源になる。実行本体は従来どおり共有 write txn（#3718）。`DELETE ... USING` の Describe（#3828）も同じ関数を再利用できる。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）から `UpdateFrom` だけを外した。`DeleteUsing`・`Merge` は残す（#3828・#3829）。
+- **DDL の前に Parse した文**: Bind の再解決（再 Parse と公告列の照合）を通れば受理する。基準列を Parse 時に導けなかった文（同じ Tx で足す列・作る表を指す）は、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`INSERT ... SELECT` と同じ扱い）。`RETURNING` つきで基準が無い文は、固定文言の `0A000`（再 Prepare を促す。fail-closed。PG17 は受理）。この差は意図的な厳しい側として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。
+- **トリガ**（受け皿 #3692）: Describe(S)・Bind・Describe(P) は列を返し（トリガを判定しない。書き込み・越境は無い）、Execute は書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする。
+- **テナント**: 他テナントの表名は存在しない名前と同じ `42P01`・同じ文言で、行・列・文言に他テナントの名前が出ない（3 テナントの結合テストで固定）。
+- テスト: `sql3718_txn_update_from.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`UPDATE ... FROM` を受理側へ、残る 3 形は拒否）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3828・#3829（`DELETE ... USING`・`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。

@@ -3,8 +3,8 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN・
-//! 拡張クエリ）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
+//! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3827 で受理する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・
+//! guarded・EXPLAIN）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
 
@@ -125,20 +125,50 @@ struct Case {
 /// 1 つの世界で `case` を流し、観測した結果（文ごとの表示・COMMIT 後の読み取り・同じ文の再送）を並べて返す。
 /// `committed_ddl` が真なら DDL を先に自動コミットで確定させる（オラクル）。偽なら同じ Tx に積む。
 fn observe(case: &Case, committed_ddl: bool) -> Vec<String> {
-    let (core, _guard) = new_core(&format!("sql3718-{}-{committed_ddl}", case.label));
+    observe_with(case, committed_ddl, None)
+}
+
+/// [`observe`] の拡張クエリ版。`extended` が `Some(parse_before_ddl)` なら `stmts[0]` を Parse → Describe → Bind → Execute で流す
+/// （Issue #3827。`parse_before_ddl` が真なら DDL の前に Parse する。Parse が通らなければ DDL の後に Parse する）。
+fn observe_with(case: &Case, committed_ddl: bool, extended: Option<bool>) -> Vec<String> {
+    let tag = extended.map_or("s".to_string(), |b| format!("e{b}"));
+    let (core, _guard) = new_core(&format!("sql3718-{}-{committed_ddl}-{tag}", case.label));
     seed(&core);
     let mut session = ddl_session();
+    if extended.is_some() {
+        // 拡張クエリの再解決は解決テナントの束縛（実接続では必ず束縛される）を前提にする。
+        assert!(session.bind_resolution_tenant("alice"));
+    }
     if committed_ddl {
         auto_ok(&core, "alice", &mut session, case.ddl);
     }
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    let before = extended
+        .filter(|b| *b)
+        .and_then(|_| parse(&core, &session, &txn, case.stmts[0]).ok());
     if !committed_ddl {
         run_ok(&core, "alice", &mut session, &mut txn, case.ddl);
     }
     let mut out = Vec::new();
-    for sql in case.pre.iter().chain(case.stmts).chain(case.reads) {
-        out.push(show(run(&core, "alice", &mut session, &mut txn, sql)));
+    let n_pre = case.pre.len();
+    for (i, sql) in case
+        .pre
+        .iter()
+        .chain(case.stmts)
+        .chain(case.reads)
+        .enumerate()
+    {
+        let r = if extended.is_some() && i == n_pre {
+            let prepared = match before.clone() {
+                Some(p) => Ok(p),
+                None => parse(&core, &session, &txn, sql),
+            };
+            prepared.and_then(|p| ext_exec(&core, &mut session, &mut txn, &p))
+        } else {
+            run(&core, "alice", &mut session, &mut txn, sql)
+        };
+        out.push(show(r));
     }
     // 文が失敗した Tx は `Failed` で、COMMIT は DDL ごと取り消す（オラクルの世界は DDL を先に確定済みで取り消されない）。
     // 以降の比較は意味を持たないため、Tx 内の結果だけで打ち切る。
@@ -731,6 +761,26 @@ fn forms_that_stay_rejected_after_ddl() {
             !dump.contains("ua") && !dump.contains("ub"),
             "{label}: {dump}"
         );
+        // 拡張クエリ（Issue #3827）: 受理した形以外は、どの段で落ちても `0A000` で、書き込みは起きない。
+        if sql.starts_with("UPDATE ") {
+            // 一時表は接続（セッション）に属するため、下ごしらえと同じセッションを使う。
+            let _ = s.bind_resolution_tenant("alice");
+            let mut txn = core.new_session_transaction();
+            run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+            run_ok(&core, "alice", &mut s, &mut txn, ddl);
+            let r = parse(&core, &s, &txn, sql).and_then(|p| ext_exec(&core, &mut s, &mut txn, &p));
+            let e = r.expect_err(label);
+            assert_eq!(e.wire_code(), "0A000", "{label} (extended): {e}");
+            if let Some(m) = message {
+                assert_eq!(e.to_string(), *m, "{label} (extended)");
+            }
+            let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            let dump = auto(&core, "alice", &mut s, READ_T);
+            assert!(
+                !dump.contains("ua") && !dump.contains("ub"),
+                "{label} (extended): {dump}"
+            );
+        }
     }
 }
 
@@ -742,6 +792,31 @@ fn parse<'a>(
 ) -> Result<Arc<PreparedSql>, SqlSurfaceError> {
     core.parse_sql_prepared_with_declared_in_txn(session, txn, sql, &[])
         .map(Arc::new)
+}
+
+/// 準備済み文を Describe(S) → Bind → Describe(P) → Execute の順に流す（Issue #3827）。どの段の失敗もそのまま返す。
+fn ext_exec<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    ext_exec_with(core, "alice", session, txn, prepared, &[])
+}
+
+fn ext_exec_with<'a>(
+    core: &'a EngineCore,
+    tenant: &str,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    prepared: &Arc<PreparedSql>,
+    values: &[Option<Vec<u8>>],
+) -> Result<SqlOutcome, SqlSurfaceError> {
+    core.describe_prepared_in_txn(session, txn, prepared)?;
+    let r = core.refresh_prepared_in_txn(session, txn, prepared)?;
+    let parsed = core.bind_refreshed_in_txn(session, txn, &r, values)?;
+    core.describe_parsed_in_txn(session, txn, &parsed)?;
+    core.execute_prepared_in_txn(&ctx(tenant), session, txn, &r, &parsed)
 }
 
 const EXT_SQL: &str = "UPDATE t SET body = u.body FROM u WHERE t.id = u.id";
@@ -768,44 +843,29 @@ fn ddl_tx_with_prepared<'a>(
     (s, txn, prepared)
 }
 
-// tracked: #3691
+// Issue #3827: 拡張クエリ（Describe・Bind・Execute）も受理し、簡易クエリと同じ件数になる。
 #[test]
-fn extended_describe_and_bind_stay_rejected_while_the_simple_query_is_accepted() {
-    let want = format!("ERR 0A000: {GENERIC}");
+fn extended_update_from_matches_the_simple_query_after_ddl() {
     for parse_before_ddl in [false, true] {
         let (core, _g) = new_core(&format!("sql3718-ext-{parse_before_ddl}"));
         seed(&core);
         let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, parse_before_ddl);
-        // Describe(S)。
-        let d = core
-            .describe_prepared_in_txn(&s, &txn, &prepared)
-            .map(|_| SqlOutcome::Begin);
-        assert_eq!(
-            show(d),
-            want,
-            "describe (parse_before_ddl={parse_before_ddl})"
-        );
-        // Bind 側の再解決（Describe と同じゲートを通る）・Bind 後の Describe・Execute。
-        let bound = core
+        // Describe(S)（RETURNING 無しは列なし）。
+        core.describe_prepared_in_txn(&s, &txn, &prepared)
+            .unwrap_or_else(|e| panic!("describe (parse_before_ddl={parse_before_ddl}): {e}"));
+        let r = core
             .refresh_prepared_in_txn(&s, &txn, &prepared)
-            .and_then(|r| {
-                core.bind_refreshed_in_txn(&s, &txn, &r, &[])
-                    .map(|parsed| (r, parsed))
-            });
-        match bound {
-            Err(e) => assert_eq!(show(Err(e)), want, "bind"),
-            Ok((r, parsed)) => {
-                let d = core
-                    .describe_parsed_in_txn(&s, &txn, &parsed)
-                    .map(|_| SqlOutcome::Begin);
-                assert_eq!(show(d), want, "bind describe");
-                let e = core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed);
-                assert_eq!(show(e), want, "bind execute");
-            }
-        }
-        let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            .expect("refresh");
+        let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+        core.describe_parsed_in_txn(&s, &txn, &parsed)
+            .expect("bind describe");
+        let e = core
+            .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
+            .expect("execute");
+        assert_eq!(affected(e), 2, "parse_before_ddl={parse_before_ddl}");
+        run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     }
-    // 同じ Tx の簡易クエリは受理される。
+    // 同じ Tx の簡易クエリも同じ件数。
     let (core, _g) = new_core("sql3718-ext-simple");
     seed(&core);
     let (mut s, mut txn, _p) = ddl_tx_with_prepared(&core, false);
@@ -813,34 +873,209 @@ fn extended_describe_and_bind_stay_rejected_while_the_simple_query_is_accepted()
     assert_eq!(affected(o), 2);
 }
 
-// tracked: #3691
+// Issue #3827: 未束縛の portal の Execute は受理し、DDL の前に Parse した文を Bind し直さず Execute する形は
+// 版の食い違いで固定文言の `0A000` のまま（Bind 済み portal の拒否は #3822 の決定）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
-fn extended_execute_gate_rejects_update_from_after_ddl() {
+fn extended_execute_gate_accepts_update_from_and_keeps_the_version_check() {
     for parse_before_ddl in [false, true] {
         let (core, _g) = new_core(&format!("sql3718-ext-exec-{parse_before_ddl}"));
         seed(&core);
         let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, parse_before_ddl);
-        // portal の共通ゲートを直接たたく。版が一致する文は固定文言、DDL の前に Parse した文は版の食い違い（Bind し直しを促す）。
-        let direct = show(core.execute_prepared_in_txn(
+        let direct = core.execute_prepared_in_txn(
             &ctx("alice"),
             &mut s,
             &mut txn,
             &prepared,
             prepared.parsed_if_unparameterized().expect("no params"),
-        ));
+        );
         if parse_before_ddl {
-            assert!(direct.starts_with("ERR 0A000:"), "{direct}");
+            let d = show(direct);
+            assert!(d.starts_with("ERR 0A000:"), "{d}");
+            let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+            let mut a = ddl_session();
+            let dump = auto(&core, "alice", &mut a, READ_T);
+            assert!(!dump.contains("ua") && !dump.contains("ub"), "{dump}");
         } else {
-            assert_eq!(direct, format!("ERR 0A000: {GENERIC}"));
+            assert_eq!(affected(direct.expect("accepted")), 2);
+            run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
         }
-        let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-        // 確定済みの行は変わらない。
-        let mut a = ddl_session();
-        let dump = auto(&core, "alice", &mut a, READ_T);
-        assert!(!dump.contains("ua") && !dump.contains("ub"), "{dump}");
     }
 }
 
+// 拡張クエリの行列: 簡易クエリ・オラクル（DDL を先に確定させた世界）と結果・タグ・SQLSTATE・文言・事後の状態が一致する。
+// 例外: DDL の前に Parse した `RETURNING` つきの文のうち、Parse 時に結果列を導けなかった（同じ Tx で足す列・作る表を指す）ものは、
+// 比較の基準が無いため Bind の再解決が固定文言の `0A000`（再 Prepare を促す）になる（fail-closed。`RETURNING` 無しは受理）。
+// intentional: docs/design/explicit-transaction.md
+#[test]
+fn extended_update_from_after_ddl_matches_the_committed_ddl_oracle() {
+    let mut conservative = 0;
+    for case in CASES {
+        let oracle = observe(case, true);
+        for parse_before_ddl in [false, true] {
+            let world = observe_with(case, false, Some(parse_before_ddl));
+            let first = &world[case.pre.len()];
+            if parse_before_ddl
+                && case.stmts[0].contains("RETURNING")
+                && first
+                    .starts_with("ERR 0A000: feature not supported: cached plan must not change")
+            {
+                conservative += 1;
+                continue;
+            }
+            // 拡張クエリの Parse・Describe・Bind の失敗はエンジン API では Tx を失敗にしない（wire 層が Sync まで扱う）ため、
+            // 失敗した文は結果だけを比べ、以降（失敗した Tx の読み取り）は比べない。
+            let upto = if first.starts_with("ERR") {
+                case.pre.len() + 1
+            } else {
+                world.len()
+            };
+            assert_eq!(
+                world.get(..upto),
+                oracle.get(..upto),
+                "{} (parse_before_ddl={parse_before_ddl})",
+                case.label
+            );
+        }
+    }
+    // 例外が広がらないこと（上限を超えたら理由を調べる）。
+    assert!(conservative <= 3, "conservative={conservative}");
+}
+
+// `$n` つきの拡張クエリ（テキスト形式の Bind 値）。
+#[test]
+fn extended_update_from_with_params_after_ddl() {
+    let (core, _g) = new_core("sql3718-ext-params");
+    seed(&core);
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let prepared = parse(
+        &core,
+        &s,
+        &txn,
+        "UPDATE t SET extra = $1 FROM u WHERE t.id = u.id AND u.id = $2 RETURNING t.id, t.extra",
+    )
+    .expect("parse");
+    let o = ext_exec_with(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        &prepared,
+        &[Some(b"zz".to_vec()), Some(b"2".to_vec())],
+    )
+    .expect("extended with params");
+    match o {
+        SqlOutcome::Returning(r) => {
+            assert_eq!(r.rows_affected, 1);
+            let dump = format!("{:?}", r.result.rows);
+            assert!(dump.contains("zz"), "{dump}");
+        }
+        other => panic!("{other:?}"),
+    }
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    let mut a = ddl_session();
+    let dump = auto(
+        &core,
+        "alice",
+        &mut a,
+        "SELECT id, extra FROM t ORDER BY id",
+    );
+    assert!(dump.contains("zz"), "{dump}");
+}
+
+// トリガのある表: Describe・Bind は列を返し、Execute は書き込みの前に固定文言の `0A000` で拒否する。
+// tracked: #3692
+#[test]
+fn extended_update_from_on_a_table_with_triggers_is_rejected_only_at_execute() {
+    let (core, _g) = new_core("sql3718-ext-trg");
+    seed(&core);
+    trigger_world(
+        &core,
+        "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+    );
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let prepared = parse(
+        &core,
+        &s,
+        &txn,
+        "UPDATE s.tt AS x SET body = u.body FROM u WHERE x.id = u.id RETURNING x.id",
+    )
+    .expect("parse");
+    core.describe_prepared_in_txn(&s, &txn, &prepared)
+        .expect("describe");
+    let r = core
+        .refresh_prepared_in_txn(&s, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+    core.describe_parsed_in_txn(&s, &txn, &parsed)
+        .expect("bind describe");
+    let e = show(core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed));
+    assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"));
+    assert_failed_and_clean(&core, &mut s, &mut txn);
+}
+
+// COMMIT・ROLLBACK・ROLLBACK TO の後の状態（拡張クエリで更新した場合）。
+#[test]
+fn extended_update_from_respects_commit_rollback_and_savepoint() {
+    // ROLLBACK: DDL も更新も残らない。
+    let (core, _g) = new_core("sql3718-ext-rb");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, false);
+    ext_exec(&core, &mut s, &mut txn, &prepared).expect("extended");
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    let mut a = ddl_session();
+    let dump = auto(&core, "alice", &mut a, READ_T);
+    assert!(!dump.contains("ua") && !dump.contains("ub"), "{dump}");
+    // COMMIT: 更新が公開される。
+    let (core, _g) = new_core("sql3718-ext-commit");
+    seed(&core);
+    let (mut s, mut txn, prepared) = ddl_tx_with_prepared(&core, false);
+    ext_exec(&core, &mut s, &mut txn, &prepared).expect("extended");
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    let mut a = ddl_session();
+    let dump = auto(&core, "alice", &mut a, READ_T);
+    assert!(dump.contains("ua") && dump.contains("ub"), "{dump}");
+    // ROLLBACK TO: savepoint 以降の DDL と更新が消え、Tx は継続できる。
+    let (core, _g) = new_core("sql3718-ext-sp");
+    seed(&core);
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, "SAVEPOINT sp");
+    run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let p = parse(&core, &s, &txn, EXT_SQL).expect("parse");
+    ext_exec(&core, &mut s, &mut txn, &p).expect("extended");
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK TO sp");
+    let e = show(run(&core, "alice", &mut s, &mut txn, "SELECT extra FROM t"));
+    assert!(e.starts_with("ERR 42703:"), "{e}");
+}
 /// `SELECT id, body, extra2, extra3 FROM t ORDER BY id` の期待する出力（`show` の表示）を行の列から組み立てる。
 fn want_t(rows: &[(i64, &str, Option<&str>, Option<&str>)]) -> String {
     let text = |v: &str| format!("Text(\"{v}\")");

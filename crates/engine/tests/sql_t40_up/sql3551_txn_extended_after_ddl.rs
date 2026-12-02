@@ -471,10 +471,9 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
 }
 
 /// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が期待値のとおりになる（2 列の期待値。
-/// 大半の文は両列が同じ。`UPDATE ... FROM` は簡易クエリだけ受理し、拡張クエリは固定文言の `0A000`。Issue #3718。
-/// 拡張クエリの受理は #3691（#3827））。
+/// 現状は全ての文で両列が同じ。`UPDATE ... FROM` は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリも受理した）。
 #[test]
-// tracked: #3533, #3691
+// tracked: #3533
 fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
     type Expect<'a> = Result<(), &'a str>;
@@ -495,10 +494,10 @@ fn extended_and_simple_paths_agree_after_ddl() {
         same("EXPLAIN SELECT id FROM t", Ok(())),
         // 拒否される形（簡易クエリと同じ SQLSTATE）。`EXPLAIN (VERBOSE)` は未結線（受け皿 #3533）。
         same("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
-        (
+        // `UPDATE ... FROM` は Issue #3827 で拡張クエリも受理する（簡易クエリと同じ）。
+        same(
             "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
             Ok(()),
-            Err("0A000"),
         ),
         same("SELECT id FROM no_such_table", Err("42P01")),
         same("SELECT no_such_column FROM t", Err("42703")),
