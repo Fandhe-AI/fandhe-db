@@ -31,7 +31,7 @@ use crate::sql::SqlOutcome;
 use crate::storage::Storage;
 use crate::tenant::WriteTarget;
 
-/// 本体が write txn に書いた内容。包みの commit 要否と、将来の Tx 側の DDL 印の判断に使う。
+/// 本体が write txn に書いた内容。包みの commit 要否と、Tx 側の DDL 印の判断に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CtasTxnEffect {
     /// 表を作った（DDL の記録と世代 bump 済み）。
@@ -186,11 +186,11 @@ impl EngineCore {
     }
 
     /// CTAS の実行本体（SQL-52・Issue #3851）。呼び出し元の `write_txn` 上で動き、begin も commit もしない。
-    /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、将来の明示 Tx 側は共有 write txn を渡す。
+    /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、Tx 側（`txn_ctas.rs`）は共有 write txn を渡す。
     ///
     /// 呼び出し前提: 書き込みゲートを保持した write txn で、`query` は実カタログで検証済み。
     /// `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、同じ Tx で関係の DDL を
-    /// 積む前にだけ呼ぶこと（付け替えは Tx 側の Issue の範囲）。
+    /// 積む前にだけ呼ぶこと（積んだ後は #3860）。
     ///
     /// 順序: write txn 内の台帳再照合 → 列定義の導出と検査 → write txn 上の名前の確定（V3。既存なら
     /// [`Self::ctas_existing_target_in_txn`] へ）→ 表の作成 → （`WITH DATA`）評価・投入 → `note_ddl`・世代 bump
@@ -305,7 +305,7 @@ impl EngineCore {
     /// `recheck_ledger` は write txn 内の台帳再照合の要否（本体からは照合済みのため偽）。並行 DROP で名前が
     /// 消えていれば fail-closed で再試行可能なエラーにする。`IF NOT EXISTS` ＋ `operation_id` で対象が表なら
     /// 台帳だけを記録し（`LedgerOnly`）、ビュー・索引は記録しない（台帳の寿命は表の DROP にのみ紐づくため）。
-    fn ctas_existing_target_in_txn(
+    pub(super) fn ctas_existing_target_in_txn(
         &self,
         write_txn: &redb::WriteTransaction,
         ctx: &PolicyContext,
@@ -692,5 +692,30 @@ mod tests {
         let (out, effect) = run_body(&core, &txn, &stmt).expect("noop");
         assert!(out.skipped);
         assert_eq!(effect, CtasTxnEffect::LedgerOnly);
+    }
+
+    /// 対象が消えていれば（並行 DROP の再現）、`operation_id` 指定時は台帳を書かず再試行可能なエラーで fail-closed にする。
+    /// Tx 内では writer を保持するため結合テストでは再現できず、共有本体のここで担保する（Issue #3859）。
+    #[test]
+    fn vanished_target_with_operation_id_fails_closed_without_ledger() {
+        let (_g, core) = fixture("ctas-vanished");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        let stmt = ctas_stmt(
+            "CREATE TABLE IF NOT EXISTS gone AS SELECT a FROM src LIMIT 10 USING OPERATION_ID 'op-3'",
+        );
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("tenant");
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let err = core
+            .ctas_existing_target_in_txn(&txn, &ctx, &stmt, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("retry"), "{err}");
+        drop(txn);
+        // 台帳は書かれておらず、同じ operation_id で通常の作成に成功する。
+        let mut session = SessionState::default();
+        let out = core
+            .execute_create_table_as(&ctx, &mut session, &stmt)
+            .expect("create");
+        assert!(!out.skipped);
     }
 }

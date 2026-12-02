@@ -651,7 +651,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 表 | `CREATE TABLE`（列制約・PK・UNIQUE・FK・CHECK・暗黙 SEQUENCE を含む） | 自前。`create_table_in_txn`・`create_table_with_implicit_sequences_in_txn` あり | 積む | #3313 | 暗黙の採番状態は SEQUENCE の行に従う |
 | 表 | `DROP TABLE [CASCADE]` | 自前。`drop_tables_in_txn`・`drop_targets_with_dependents_in_txn` あり | 積む | #3313 | 依存の連鎖（VIEW・SEQUENCE・トリガ・ポリシー・ACL）も同じ write txn で処理する |
 | 表 | `ALTER TABLE`（列の追加・削除・型変更・既定値・NOT NULL・制約の追加と削除・RENAME・複数アクション） | 自前。一部に `_in_txn` あり、`alter_table_in_single_txn` あり | 積む | #3313 | 既存行の検証・書き換えは上限の中で行う（「上限」） |
-| 表 | `CREATE TABLE ... AS` | `ctas_exec` の本体（`create_table_as_body`）が呼び出し元の write txn を受け取り、autocommit の包みが取得と commit を担う（#3851）。write txn は 1 つで、名前の確定は write txn 上（V3）。早期の確定済み状態の確認は包みの最適化にだけ残す | 積む。DDL を積む前の `WITH DATA`（`USING OPERATION_ID`・`IF NOT EXISTS` なし、作成先が public）を受理する（#3856）。残る形の受け皿は #3859（`USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`）・#3860（DDL を積んだ後）・#3861（SCHEMA 配下）・#3863（暗黙 Tx の wire 応答） | #3313 | 確定済みカタログを読む列定義の導出・内側の問い合わせの検証を write txn へ付け替える（#3860） |
+| 表 | `CREATE TABLE ... AS` | `ctas_exec` の本体（`create_table_as_body`）が呼び出し元の write txn を受け取り、autocommit の包みが取得と commit を担う（#3851）。write txn は 1 つで、名前の確定は write txn 上（V3）。早期の確定済み状態の確認は包みの最適化にだけ残す | 積む。DDL を積む前の CTAS（`WITH DATA`・`WITH NO DATA`・`USING OPERATION_ID`・`IF NOT EXISTS`。作成先が public）を受理する（#3856・#3859）。残る形の受け皿は #3860（DDL を積んだ後）・#3861（SCHEMA 配下）・#3863（暗黙 Tx の wire 応答） | #3313 | 確定済みカタログを読む列定義の導出・内側の問い合わせの検証を write txn へ付け替える（#3860） |
 | 表 | 一時表の `CREATE TEMP TABLE`・`DROP TABLE` | 一時ストア＋`SessionTempCatalog`。現状は Tx 内で `0A000`（temp-table.md） | 積む | #3313 | 一時 write txn（`ensure_temp_txn`）と `session_at_begin` の復元で巻き戻す。永続表と一時表を混ぜた DROP は従来どおり `0A000` |
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
@@ -3465,7 +3465,7 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 | `GRANT`・`REVOKE`（権限が変わらない・所有しない表） | `bound_principal` | 変わらない成功は印を巻き戻して成功、所有しない表は `42501` | 変わらない成功は到達しない（DDL 済みにならない） | 受理（基準と同じ） | - |
 | `ALTER DEFAULT PRIVILEGES`（他ロールへの付与） | `bound_principal` | 成功・`InTransaction`（`guarded`） | する | `0A000`（`after DDL`） | - |
 | `GRANT ra TO rb` 等のロールのメンバーシップ | `bound_principal` | `42501`・`Failed` | しない | - | 受理 |
-| `CREATE TABLE ... AS`（#3856 で受理。DDL を積む前の `WITH DATA`） | `ServerDdl` | 作成の段で `42501`（固定文言）・Tx は `Failed` | しない | 続く文は `25P02` | 受理（DDL を積める） |
+| `CREATE TABLE ... AS`（#3856・#3859 で受理。DDL を積む前） | `ServerDdl` | 作成の段で `42501`（固定文言）・Tx は `Failed` | しない | 続く文は `25P02` | 受理（DDL を積める） |
 | `REFRESH`/`DROP MATERIALIZED VIEW`・一時表の DDL | 許可リスト（ゲートより前） | 主体を問わず拒否・Tx は `Failed` | しない | - | 同じ結果（拒否は ACL の対象に固有でない） |
 
 - **#3724 の実測表との関係**: #3724 は表の DDL だけを測り、「ACL の対象は作成の段で `42501`」とした。本節は種別を広げ、所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`）・束縛ロールで通る権限の変更（`GRANT`・`REVOKE`・`ALTER DEFAULT PRIVILEGES`）は、ACL の対象でも DDL 済みの Tx に到達することを示した。設計記録の根拠は「到達できない」ではなく fail-closed に置く
@@ -3809,3 +3809,16 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **差し替えた拒否固定**: CTAS を未対応の例にしていた 4 本（`sql31_transaction.rs`・`sql31_deferred_writer.rs`・`wire16_implicit_transaction.rs`・`wire16_multi_statement.rs`）は `DROP MATERIALIZED VIEW IF EXISTS ...`（Tx 内で DDL 権限ゲートより前に `0A000`。writer を取らない）へ差し替え、注記を `tracked: #3703` に付け替えた。固定の意味（writer を取らない・暗黙 Tx のロールバック）は保つ。`sql52_ctas_exec.rs` の Tx 内拒否は受理の固定へ、`sql3818` の `create_table_as` は ゲートの後の `42501` の一覧へ移した。
 - テスト: `sql_t40_up/sql80_txn_ctas.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・失敗・先行 DML の可視化・内側の形・3 テナント・判定順・READ ONLY・writer の競合・`23502`・時刻・世代の再利用・暗黙 Tx・期限、残す拒否の固定）。変更ログのオラクルを有効にして通過を確認した。
 - **対象外**: #3859・#3860・#3861・#3863 のほか、Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW`（差し替え先の拒否。#3703）。一時表の CTAS は open の受け皿が無く、`intentional:` で本書と `ctas-column-inference.md` に根拠を残した。
+
+## #3859 の実装記録（Tx 内の CTAS で `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` を受理する。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
+
+- **判定順**（`core/txn_ctas.rs`）: DDL 権限（`42501`）→ 作成先の検査 → SCHEMA 配下・DDL 後の `0A000`（writer を取る前）→ writer（`55P03`・`40001`）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ write txn 上の名前の確認（既存なら `ctas_existing_target_in_txn`。`42P07`・no-op・台帳だけの記録）→ 内側の検証・`23502` → `mark_ddl_started` → 本体。writer を保持するため再照合は不要。
+- **効果ごとの Tx の印**: `Created`（`WITH NO DATA`・0 行を含む）は `mark_ddl_done`・`mark_written`。`LedgerOnly` は DDL の印を戻し、`mark_written` で `has_writes` だけを立てる（立てないと COMMIT が write txn を破棄して台帳が落ち、再送が二重作成になる fail-open）。`Nothing` は DDL の印を戻し何も記録しない。
+- **台帳の寿命**: 台帳は表の作成と同じ共有 write txn に積まれ、COMMIT でだけ残る。ROLLBACK・`ROLLBACK TO`・失敗では表と共に残らない。
+- **同じ Tx 内の再利用は `25000`**: `core.rs` の `parsed_operation_id` に CTAS を足し、`seen_operation_ids` に登録する（§4 の規則。表を問わず保守的）。同じ Tx で先に使った ID を CTAS・INSERT のどちらで再利用しても、台帳の照合や DDL 後のゲートより前に `25000`。`ROLLBACK TO` で戻した後は再利用できる。別の Tx・autocommit で確定済みの文の再送は `23505`／`22023`（autocommit と一致）。Issue 本文の「同じ Tx 内の再送も同様」は、この範囲で満たす（オーナー確認事項）。
+- **並行 DROP**: Tx 内では writer を保持するため対象が消えることはなく、共有本体の単体テスト（`vanished_target_with_operation_id_fails_closed_without_ledger`）で再試行可能なエラー（台帳を書かない）を担保する。
+- **所有者**: no-op の経路では所有者の guard を張らず、既存の関係の所有者は変わらない。
+- **SEQUENCE 名との衝突**: `IF NOT EXISTS` ＋ `operation_id` は本体の最後の防波堤で `Internal`（retry）のまま（autocommit と同じ。#3851 の記録の「既存の癖」）。
+- **テナント**: 台帳の鍵はテナント単位。alice・bob・carol で、他テナントの台帳・`operation_id` が結果に影響しないことを固定した。
+- テスト: `sql_t40_up/sql80_txn_ctas_ledger.rs`。旧い拒否固定（`tracked: #3859`）は削除した。変更ログのオラクルを有効にして通過を確認した。
+- **対象外**: DDL を積んだ後の CTAS #3860・SCHEMA 配下 #3861・暗黙 Tx の wire 応答 #3863・Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` #3703。一時表の CTAS は autocommit でも未対応（`intentional:`）。
