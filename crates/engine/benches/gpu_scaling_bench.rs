@@ -1,73 +1,42 @@
-//! GPU バッチ検索（`engine::gpu_batch`。TASK-128〜130・Issue #178 ポインタ）が
-//! CPU-SIMD バッチ経路（`engine::batch_search::BatchEngine`）に対してどの規模・
-//! バッチサイズから優位になるかを実測する、手動専用の規模スイープベンチ。
+//! GPU バッチ検索（`engine::gpu_batch`。TASK-128〜130）が CPU-SIMD バッチ経路
+//! （`engine::batch_search::BatchEngine`）に対してどの規模・バッチサイズから優位になるかを
+//! 実測する、手動専用の規模スイープベンチ。
 //!
-//! `batch_bench.rs`（TASK-130・CORE-6/CORE-16）は固定規模（20,000 行・dim 256・
-//! batch 8）での単一の A/B ゲート判定を担うのに対し、本ベンチは spec 由来の
-//! 閾値を持たない情報提供専用の測定ツールであり、`BENCH_GPU_SCALING_ROWS`/
-//! `BENCH_GPU_SCALING_DIMS`/`BENCH_GPU_SCALING_BATCH` の直積で構成した複数点を
-//! 掃引し、各点の p50/p95・1 クエリあたりのレイテンシ・GPU f16 常駐経路の
-//! 短縮率（`speedup_f16_p95`）を出力する（`hnsw_parallel_build_bench.rs`・
-//! `Makefile: bench-hnsw-parallel-build` と同じ「手動専用・CI 非配線・情報提供」
-//! の位置づけ）。
+//! `batch_bench.rs`（CORE-6/CORE-16）が固定規模の単一 A/B ゲート判定を担うのに対し、本ベンチは
+//! spec 由来の閾値を持たない情報提供専用で、`BENCH_GPU_SCALING_ROWS`/`_DIMS`/`_BATCH` の直積で
+//! 構成した複数点を掃引し、各点の p50/p95・1 クエリあたりのレイテンシ・GPU f16 常駐経路の
+//! 短縮率（`speedup_f16_p95`）を出力する（CI 非配線。`Makefile: bench-hnsw-parallel-build` と
+//! 同じ位置づけ）。
 //!
-//! 計測する 3 経路（いずれも `engine::batch_fallback::BatchBackend` 実装。
-//! `FallbackBatchEngine` は経由しない——batch_bench.rs の CORE-6/CORE-16 と
-//! 同方針で、CPU 縮退が混ざると経路比較にならないため）:
-//! - A: CPU-SIMD（`engine::batch_search::BatchEngine`。f16 パック常駐行列を
-//!   CPU の実行時 SIMD 検出カーネルで全走査）
-//! - B: GPU f16 常駐（`engine::gpu_batch::GpuBatchBackend`。本番の dispatch 経路）
-//! - C: GPU f32 常駐対照（`engine::gpu_batch::GpuF32ContrastBackend`。
-//!   Issue #234・CORE-16 の対照経路を流用）
+//! 計測する経路（いずれも `engine::batch_fallback::BatchBackend` 実装。CPU 縮退が混ざると
+//! 経路比較にならないため `FallbackBatchEngine` は経由しない）:
+//! - A: CPU-SIMD（`BatchEngine`。f16 パック常駐行列を実行時 SIMD 検出カーネルで全走査）
+//! - B: GPU f16 常駐（`GpuBatchBackend`。本番の dispatch 経路）
+//! - C: GPU f32 常駐対照（`GpuF32ContrastBackend`。CORE-16 の対照経路を流用）
+//! - D: GPU i8 パック常駐（opt-in。`packed_i8::GpuI8BatchBackend`。候補生成のみで最終スコアは
+//!   f32 再計算）。`gpu_scaling_i8:`/`gpu_scaling_i8_stats:` 行に出し、A/B/C の分岐・出力順序
+//!   （`gpu_scaling:`/`gpu_scaling_stats:` 行）は変えない。i8 経路の失敗でその規模点の A/B/C の
+//!   結果は失われない。`GpuI8Options::oversample` は構築時に固定される
+//!   （`docs/design/gpu-batch-i8-packed.md`「D9」節）ため、`BENCH_GPU_SCALING_I8_OVERSAMPLE`
+//!   （単一値。既定 `packed_i8::DEFAULT_I8_OVERSAMPLE`）で 1 プロセス = 1 oversample とし、
+//!   スイープは `scripts/bench_gpu_scaling_ab.sh` が複数回起動して行う。
 //!
-//! 各構成の計測に先立ち、A を厳密対照として B・C の Top-k 結果が「A の id
-//! 集合に含まれる」か「A の k 位スコア以上」のいずれかを満たすかを 1 回だけ
-//! （計測区間外で）確認し、満たさない件数を `mismatch=` として出力する
-//! （`harness::gpu_scaling::count_boundary_tolerant_mismatches`）。
+//! 各構成の計測に先立ち、A を厳密対照として B・C の Top-k が「A の id 集合に含まれる」か
+//! 「A の k 位スコア以上」を満たすかを計測区間外で 1 回確認し、満たさない件数を `mismatch=`
+//! として出す（`harness::gpu_scaling::count_boundary_tolerant_mismatches`）。
 //!
-//! GPU アダプタ名・backend 種別の出力: `engine::gpu_batch` は adapter 情報を
-//! 取得できる公開関数を持たないため（`wgpu::AdapterInfo` を返す getter が
-//! `pub` で露出していない）、本ベンチはアダプタ名を出力しない（production
-//! コード変更なしの制約下での取得経路なし）。
-//!
-//! GPU が全く初期化できない環境（adapter 未検出等）では起動直後の疎通確認で
-//! 即座に非 0 終了する（fail-closed。CPU 経路だけの実測を GPU 実測の代替として
-//! 出力しない）。個々の (rows, dim, batch) 点が測定量上限（`MAX_BATCH_WORK`・
-//! `MAX_BATCH_ROWS`）を超える、またはメモリ確保に失敗する場合はその点だけを
-//! `skip`/`not measurable` として飛ばし、他の点の計測は継続する。
-//!
-//! # 経路 D: GPU i8 パック常駐（Issue #543・親 #541）
-//!
-//! 上記 A/B/C の後段で、opt-in 専用の `engine::gpu_batch::packed_i8::
-//! GpuI8BatchBackend`（Issue #542。候補生成のみ・最終スコアは f32 再計算）を
-//! 追加で計測し、`gpu_scaling_i8:`/`gpu_scaling_i8_stats:` 行として出力する。
-//! 既存 A/B/C の分岐・出力順序は一切変更しない（`gpu_scaling:`/
-//! `gpu_scaling_stats:` 行は 1 文字も変えない）——i8 経路の構築・計測に失敗
-//! しても、その規模点の A/B/C の結果は失われない。
-//!
-//! i8 バックエンドは `GpuI8Options::oversample` を構築時に固定するため
-//! （`docs/design/gpu-batch-i8-packed.md`「D9」節）、プロセス内スイープは行わず
-//! `BENCH_GPU_SCALING_I8_OVERSAMPLE`（単一値・既定
-//! `packed_i8::DEFAULT_I8_OVERSAMPLE`）で 1 プロセス = 1 oversample を計測する。
-//! oversample のスイープは `scripts/bench_gpu_scaling_ab.sh` 側でプロセスを
-//! 複数回起動して行う。
-//!
-//! # metric 別計測（Issue #2005・親 #2002。ポインタ: CORE-6・CORE-16・SQL-33）
-//!
-//! `BENCH_GPU_SCALING_METRIC`（`inner_product`〔既定〕・`l2`・`cosine` の
-//! allowlist。`l1` を含むそれ以外は fail-closed で起動拒否）で、A/B/C/D の全経路を
-//! 同じ metric で構築し直す。1 プロセス = 1 metric（同一プロセス内の連続計測は
-//! ノイズが乗るため、metric 間の比較はプロセスを分けて行う）。既存行
-//! （`gpu_scaling:`・`gpu_scaling_stats:`・`gpu_scaling_i8:`・`gpu_scaling_i8_stats:`）の
-//! 書式は 1 文字も変えず、次の追加行だけを出す:
-//! - 起動直後に 1 回: `gpu_scaling_metric: metric=<name>`
-//! - 規模点ごと: `gpu_scaling_recall: ... f16_recall=.. f32_recall=..`
-//!   （基準は同じ metric の CPU-SIMD 経路の Top-k の id 集合）
-//!
-//! packed i8 は常駐行列を生の行（内積）で持ち、metric は別引数で渡す。i8 の
-//! コサインの最終スコアは `-(1 - cos)` で CPU 基準（cos 類似度）と 1.0 ずれるため、
-//! 不一致件数の算出時だけ +1.0 して尺度を揃える（丸めの影響で参考値。主指標は
-//! id ベースの Recall@k）。
+//! - fail-closed: GPU が全く初期化できない環境は起動直後の疎通確認で非 0 終了する（CPU 経路だけの
+//!   実測を GPU 実測の代替にしない）。測定量上限（`MAX_BATCH_WORK`・`MAX_BATCH_ROWS`）超過や
+//!   メモリ確保失敗の点は `skip`/`not measurable` として飛ばし、他の点は継続する。
+//! - アダプタ名は出さない（`engine::gpu_batch` が adapter 情報を公開しておらず、production
+//!   コードを変えない制約下で取得経路がない）。
+//! - metric: `BENCH_GPU_SCALING_METRIC`（`inner_product`〔既定〕・`l2`・`cosine`。allowlist 外は
+//!   起動拒否）で A/B/C/D を同じ metric で構築し直す。1 プロセス = 1 metric（連続計測はノイズが
+//!   乗るため、metric 間の比較はプロセスを分ける）。既存行の書式は変えず、起動直後の
+//!   `gpu_scaling_metric: metric=<name>` と規模点ごとの
+//!   `gpu_scaling_recall: ... f16_recall=.. f32_recall=..`（基準は同 metric の CPU-SIMD 経路の
+//!   Top-k id 集合）だけを足す。packed i8 のコサイン最終スコアは `-(1 - cos)` で CPU 基準と
+//!   1.0 ずれるため、不一致件数の算出時だけ +1.0 して尺度を揃える（参考値。主指標は Recall@k）。
 
 #[allow(dead_code)]
 mod harness;
@@ -225,12 +194,10 @@ struct ScalingConfig {
     /// `BENCH_GPU_SCALING_QUERY_F16_EXACT`（Issue #540。
     /// `harness::gpu_scaling::parse_query_f16_exact` doc 参照）。
     query_f16_exact: bool,
-    /// `BENCH_GPU_SCALING_SHADER_AB`（Issue #540 追記・codex-review P2 指摘
-    /// 対応・PR #611。`harness::gpu_scaling::parse_shader_ab` doc 参照。
-    /// `bench-internals` feature 必須・`query_f16_exact` 同時指定必須——
-    /// `load_config` が fail-closed に検証する）。`bench-internals` 非有効時は
-    /// 読み出し先（`main` の `#[cfg(feature = "bench-internals")]` 分岐）が
-    /// 存在しないため `#[allow(dead_code)]`（`mod harness;` と同方針）。
+    /// `BENCH_GPU_SCALING_SHADER_AB`（`harness::gpu_scaling::parse_shader_ab` doc 参照。
+    /// `bench-internals` feature 必須・`query_f16_exact` 同時指定必須で、`load_config` が
+    /// fail-closed に検証する）。`bench-internals` 非有効時は読み出し先が存在しないため
+    /// `#[allow(dead_code)]`（`mod harness;` と同方針）。
     #[allow(dead_code)]
     shader_ab: bool,
     /// `BENCH_GPU_SCALING_METRIC`（Issue #2005。1 プロセス = 1 metric）。
@@ -644,18 +611,13 @@ fn measure_i8_scaling_point(
     }
 }
 
-/// 同一クエリでの S0 シェーダ単体比較（Issue #540 追記・codex-review P2
-/// 指摘対応・PR #611）。`BENCH_GPU_SCALING_SHADER_AB=1`（`bench-internals`
-/// feature 必須・`config.query_f16_exact` 併用必須）のときのみ `main` から
-/// 呼ばれる。`queries` は呼び出し元が既に [`round_to_f16_exact`] で丸め済み
-/// （`config.query_f16_exact`）であることを前提とし、この関数自体は丸めを
-/// 行わない——`GpuSearchTestOptions::dot_shader` で `Unpack`／`F16Arith` を
-/// 強制する以外、`gpu_scaling: `（既存の自動選択計測）と同一のクエリ・
-/// 同一の `gpu_f16`（`GpuBatchBackend`）インスタンスを使うことで、変動要因を
-/// シェーダ選択のみに限定する。`F16Arith` 強制は `select_dot_shader` の
-/// 条件不成立時に `Err` を返す fail-closed 契約（`GpuSearchTestOptions::
-/// dot_shader` doc 参照）のため、クエリが実際に f16 算術版シェーダへ到達した
-/// ことの証跡にもなる。
+/// 同一クエリでの S0 シェーダ単体比較。`BENCH_GPU_SCALING_SHADER_AB=1`（`bench-internals`
+/// feature 必須・`config.query_f16_exact` 併用必須）のときのみ `main` から呼ばれる。
+/// `queries` は呼び出し元が [`round_to_f16_exact`] で丸め済みであることを前提とし、
+/// `GpuSearchTestOptions::dot_shader` で `Unpack`／`F16Arith` を強制する以外は
+/// `gpu_scaling: ` と同一のクエリ・同一の `gpu_f16` を使って変動要因をシェーダ選択のみに
+/// 限定する。`F16Arith` 強制は `select_dot_shader` の条件不成立時に `Err` を返す
+/// fail-closed 契約のため、f16 算術版シェーダへ到達した証跡にもなる。
 #[cfg(feature = "bench-internals")]
 #[allow(clippy::too_many_arguments)]
 fn measure_shader_ab(
@@ -1161,12 +1123,9 @@ fn main() {
                     ),
                 }
 
-                // Issue #540 追記（codex-review P2 指摘対応・PR #611）:
-                // 同一クエリでの S0 シェーダ単体比較（交絡排除）。
-                // `config.shader_ab` は `load_config` が
-                // `config.query_f16_exact` 併用・`bench-internals` feature を
-                // fail-closed に強制済みのため、ここでは opt-in の有無だけを
-                // 見ればよい。
+                // 同一クエリでの S0 シェーダ単体比較（交絡排除）。`config.shader_ab` は
+                // `load_config` が `query_f16_exact` 併用・`bench-internals` feature を
+                // fail-closed に強制済みのため、ここでは opt-in の有無だけを見ればよい。
                 #[cfg(feature = "bench-internals")]
                 if config.shader_ab {
                     match measure_shader_ab(

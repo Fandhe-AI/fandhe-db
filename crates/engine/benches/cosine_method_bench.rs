@@ -1,31 +1,21 @@
-//! コサイン距離の実装方式比較（Issue #1986。ADR は `docs/design/cosine-distance-method.md`）
-//! の実測入口。`make bench-cosine-method` からの手動実行専用。
-//!
-//! # 位置づけ
+//! コサイン距離の実装方式比較（ADR: `docs/design/cosine-distance-method.md`）の実測入口。
+//! `make bench-cosine-method` からの手動実行専用。
 //!
 //! - 比較対象: 方式 A（正規化済み前提の `1 - dot`）・B′（原値と正規化値を両方持つ）・
 //!   C1（dot・`‖x‖²`・`‖q‖²` の 1 パス融合）・C2（行ノルム² を事前計算）。いずれも
-//!   `harness::cosine_method` の試作で、production のカーネル（`engine::kernel`・
-//!   `engine::hnsw`・`gpu_batch`）には触れない。production 実装は #1987 が担う。
-//! - spec 由来の pass/fail 閾値を持たない情報提供専用ベンチ。`.github/workflows/*` へ
-//!   配線せず、`GITHUB_ACTIONS` 下では拒否する（fail-closed。他の手動ベンチと同一方針）。
-//! - 共有 QEMU 環境の時間値は `docs/design/benchmark-judgement-policy.md` §5・§6 により
-//!   採否根拠にならない。ADR は構造的理由で判定し、本ベンチの時間値は参考値として添える。
-//!
-//! # 出力
-//!
-//! 1. 精度: fixture × dim × 方式ごとに、pgvector 式エミュレーションおよび f64 厳密値との
-//!    `|Δd|`（最大・平均）、Top-10 の一致率、ゼロノルム行の NaN 不一致数。C1 と C2 が
-//!    ビット一致しない場合は実測値を出さず非 0 で終了する。
-//! 2. 検索コスト: 方式ごとの ns/行（ラウンドロビン交互。min と median 併記）。
-//! 3. 書き込みコスト: B′ の正規化複製と C2 のノルム² 計算の ns/行。
-//! 4. `EnvReport` の環境情報。
-//!
-//! # opt-in
-//!
-//! `BENCH_COSINE_METHOD_EMIT_SQL=1` で fixture を pgvector リテラルの SQL として stdout に、
-//! 期待値（エミュレーション・厳密値・C1・A の順）を stderr に出し、計測は行わずに終了する（実 pgvector との
-//! 照合用。決定的 fixture の数値リテラルだけで構成し、外部入力は連結しない）。
+//!   `harness::cosine_method` の試作で、production のカーネルには触れない。
+//! - spec 由来の閾値を持たない情報提供専用。`.github/workflows/*` へ配線せず、
+//!   `GITHUB_ACTIONS` 下では拒否する（fail-closed）。共有 QEMU 環境の時間値は
+//!   `docs/design/benchmark-judgement-policy.md` §5・§6 により採否根拠にならず、ADR は
+//!   構造的理由で判定する。
+//! - 出力: (1) 精度（fixture × dim × 方式の pgvector 式エミュレーション・f64 厳密値との
+//!   `|Δd|`・Top-10 一致率・ゼロノルム行の NaN 不一致数。C1 と C2 がビット一致しなければ
+//!   実測値を出さず非 0 終了）、(2) 検索コスト（ns/行。ラウンドロビン交互・min と median）、
+//!   (3) 書き込みコスト（B′ の正規化複製と C2 のノルム² 計算の ns/行）、(4) `EnvReport`。
+//! - opt-in: `BENCH_COSINE_METHOD_EMIT_SQL=1` で fixture を pgvector リテラルの SQL として
+//!   stdout に、期待値（エミュレーション・厳密値・C1・A の順）を stderr に出して計測せず終了
+//!   する（実 pgvector との照合用。決定的 fixture の数値リテラルだけで構成し、外部入力は
+//!   連結しない）。
 
 #[allow(dead_code)]
 mod harness;

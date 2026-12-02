@@ -1,125 +1,42 @@
-//! バッチ高速化の受け入れ基準検証ベンチ（TASK-130。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-130・対象ビヘイビア CORE-6, CORE-7〔動的窓〕, CORE-16〔f16 常駐〕。
-//! `docs/spec/04-behavior/core-engine.md` ポインタ参照）。
+//! バッチ高速化の受け入れ基準検証ベンチ（TASK-130。対象ビヘイビア CORE-6, CORE-7〔動的窓〕,
+//! CORE-16〔f16 常駐〕。`docs/spec/05-tasks.md` TASK-130、
+//! `docs/spec/04-behavior/core-engine.md` 参照）。
 //!
-//! Issue #2005（親 #2002）: `BENCH_BATCH_METRIC`（`inner_product`〔既定〕・`l2`・
-//! `cosine`。`l1` を含む allowlist 外は fail-closed）で CORE-6/CORE-16 の GPU 経路と
-//! CPU 対照を同じ metric で構築する（CORE-7 の CPU 動的窓は metric と無関係）。
-//! 閾値は metric によらず既存の `BENCH_CORE6_MIN_IMPROVEMENT_PCT`/
-//! `BENCH_CORE16_MIN_IMPROVEMENT_PCT`（spec SSOT）を使う。起動時に
-//! `batch_metric: metric=<name>` を 1 行出し、内積以外のときだけゲート行末に
-//! ` metric=<name>` を付ける（既定の出力は不変）。
+//! 設計は `simd_bench.rs`（TASK-127）と同じ: `make ci` には含めず
+//! `.github/workflows/bench.yml`（workflow_dispatch）から実行する時間依存ベンチで、閾値は
+//! 環境変数（Actions secrets）から注入し、未設定は fail-closed で非ゼロ終了する。標準出力には
+//! pass/fail と非数値状態のみを書き、実測値・注入された閾値は出さない
+//! （`.claude/rules/spec-confidentiality.md`）。実測値は `BENCH_VERBOSE`（非空で有効）の
+//! opt-in でのみ出し、`GITHUB_ACTIONS` 下では public ログへの漏えいを防ぐため fail-closed で拒否する。
 //!
-//! `simd_bench.rs`（TASK-127）と同じ設計方針を踏襲する: `make ci` には含めず
-//! `.github/workflows/bench.yml`（workflow_dispatch）から実行する時間依存ベンチであり、
-//! 閾値は環境変数（Actions secrets）から注入・未設定は fail-closed で非ゼロ終了する。
-//! 標準出力には pass/fail と非数値状態のみを書き、実測値・注入された閾値は出力しない
-//! （`.claude/rules/spec-confidentiality.md`・Issue #279）。実測値が必要な場合のみ
-//! `BENCH_VERBOSE`（非空で有効）の opt-in で追加出力するが、`GITHUB_ACTIONS` 下では
-//! public ログへの漏えいを防ぐため fail-closed で拒否する（PR #224 で CORE-5 側
-//! 〔`contrast_bench.rs`〕に適用済みの「真偽値のみを既定出力にする」方針を本ファイルへ
-//! 横展開したもの）。
+//! `BENCH_BATCH_METRIC`（`inner_product`〔既定〕・`l2`・`cosine`。allowlist 外は fail-closed）で
+//! CORE-6/CORE-16 の GPU 経路と CPU 対照を同じ metric で構築する（CORE-7 は metric と無関係）。
+//! 閾値は metric によらず `BENCH_CORE6_MIN_IMPROVEMENT_PCT`/`BENCH_CORE16_MIN_IMPROVEMENT_PCT`。
+//! 起動時に `batch_metric: metric=<name>` を出し、内積以外のときだけゲート行末に
+//! ` metric=<name>` を付ける。
 //!
-//! - CORE-7（動的窓の劣化上限・アクティブなゲート。Issue #302 で測定方式を再整合）:
-//!   [`run_core7_gate`] が測定する。設計の要点（詳細は `docs/design/
-//!   core7-dynamic-window-gate.md` の ADR を参照。数値は書かない）:
-//!   - A（対照）・B（被検）とも **同一カーネル**（`BatchEngine::batch_search`。f16
-//!     常駐・CPU-SIMD）を経由する。A は事前生成済みクエリ 1 本を直接
-//!     `batch_search` へ渡す経路、B は同じクエリを [`DynamicWindowAggregator`]
-//!     の `push`/`drain` に通してから同じ `batch_search` を呼ぶ経路とし、差分を
-//!     「窓の push/drain・所有権移動・dispatch 相当の分岐」のみに絞る。単発
-//!     クエリは実運用では動的窓に入らないため（`should_aggregate_into_batch`
-//!     が `false` を返す文脈）、B は「窓を通った場合に単発クエリが払いうる
-//!     最大オーバーヘッド」を課す保守側の構成である。
-//!   - `CORE6`/`CORE-16` と同じ合成データセット（[`build_gate_dataset`]）を
-//!     再利用し、複数試行（[`CORE7_TRIALS`]）を行う。A/B のクエリは反復ごとに
-//!     同一内容を複製して使い（`batch_search` の類似度計算コストがクエリ値へ
-//!     左右されるぶんをノイズ源から除く。Issue #302 レビュー対応）、試行内の
-//!     劣化率（%）は CORE-7 が定義する量そのまま、**経路ごとに独立算出した
-//!     p95 の差分**（`degradation_pct(p95_from_samples(a), p95_from_samples(b))`）
-//!     で算出する。試行間はその値の列の**中央値**を
-//!     `BENCH_BATCH_MAX_DEGRADATION_PCT` と比較する（突発的な計測スパイクが
-//!     単一試行だけを外れ値化しても誤 fail しないための試行間ノイズ対策。
-//!     Issue #302 codex-review 対応）。
-//!
-//!     反復ペアの絶対差分 `b_i - a_i` の分布から p95 を取る「ペア化差分」方式
-//!     （旧実装）は一度採用したが、2 回のレビューで撤回した（Issue #302
-//!     Cursor Bugbot・codex-review 双方の指摘）。ペア化差分方式が構造的に
-//!     抱える欠陥: `run_ab` は同一反復番号の `a_i`/`b_i` を直後に連続実行する
-//!     だけであり厳密な同時計測ではないため、`delta_i = b_i - a_i` は A/B が
-//!     完全に同一分布でも平均 0・分散非 0 の分布になる。その**分布の p95**
-//!     （＝ 0 を中心とする対称分布の上側裾）は退行の有無に関わらず構造的に
-//!     正の値を取り続けるため、A/B の分布が完全に一致していても偽陽性を生む
-//!     （codex-review 指摘。旧実装が置いていた合成テストは注入ノイズ幅を
-//!     閾値未満に固定していただけで、この構造的バイアスを検証できていな
-//!     かった）。経路別に独立算出した p95 の差分（本方式）は A が速くも遅くも
-//!     なりうる対称な統計量であり、この構造的バイアスを持たない。
-//!
-//!     本方式は「軽微な push/drain 退行が全走査コストの反復間ノイズへ埋もれ
-//!     判別力を失う」弱点を持つ（ペア化を検討した動機そのもの）。この弱点は
-//!     ペア化ではなく試行数（[`CORE7_TRIALS`]）・反復数（`run_core7_gate` が
-//!     `MeasurementConfig::new` へ渡す測定反復回数）を増やし分位点推定の
-//!     ノイズを下げることで緩和する対象とし、推定量自体をペア化差分へ戻さない。
-//!     詳細は ADR「本ゲートの感度の限界」節参照。
-//!   - ワークロードの戻り値（B の `drain()` 結果等）は計測区間内で drop すると
-//!     解放コストが測定対象へ混入する（`harness::ab::run_ab` のドキュメンテー
-//!     ションコメント参照）ため、各試行内で sink へ退避し `run_ab` 完了後に
-//!     まとめて drop する。
-//!   - 旧来の「256 本まとめて push/drain するだけの経路」比較は判別力を保つ
-//!     診断として [`run_dynamic_window_push_drain_diagnostic`] に残すが、
-//!     合否には数えない（`BatchEngine::batch_search` を経由しないため CORE-7
-//!     の定義量そのものではない）。この旧来比較が `batch_search` を測定区間から
-//!     除外していたのは PR #154 のレビュー対応（全走査コストの前で push/drain の
-//!     差分が埋もれ判別力を失う、という指摘）によるものだった。本 Issue（#302）は
-//!     その判断を誤りとして覆すのではなく、「判別力優先の比較」と「CORE-7 が
-//!     定義する量」は両立しない設計だったと整理し、前者を診断へ、後者
-//!     （[`run_core7_gate`]）をゲート本体へ切り分けて両方を保持する（詳細は
-//!     ADR「PR #154 の判別力優先レビュー対応との関係」節）。
-//! - CORE-6（GPU 経路 vs CPU-SIMD の p95 短縮率）・CORE-16（f16 常駐 vs f32 常駐の
-//!   p95 短縮率）: `BENCH_CORE6`/`BENCH_CORE16` フラグ（opt-in。未設定・空文字のみ
-//!   「対象外」とし、非空値はすべて opt-in 要求とみなす）で有効化する実測ゲート
-//!   （Issue #178 で実 GPU バックエンド〔`engine::gpu_batch`〕が接続されたため、
-//!   従来の「未実装のため常に pass=false」を実測経路へ置き換えた）。
-//!   - CORE-6: 対照 A = CPU-SIMD バッチ経路（`BatchEngine::batch_search`。f16 常駐
-//!     行列を CPU の実行時 SIMD 検出カーネルで全走査）、被検 B = GPU バックエンド
-//!     （`FallbackBatchEngine::build_with_gpu`）。閾値は
-//!     `BENCH_CORE6_MIN_IMPROVEMENT_PCT` から注入し未設定は fail-closed。
-//!     GPU が初期化できない環境（CI の GitHub ホステッド runner 等）で opt-in された
-//!     場合は「判定不能」を `pass=false` として報告する（CPU 経路同士の比較値を
-//!     GPU 実測の代替として計上しない＝アサーション弱体化を避ける）。計測中に
-//!     CPU 縮退（CORE-8）が起きた場合も同様に `pass=false`（縮退後の値は GPU 経路の
-//!     実測ではないため）。
-//!   - CORE-16（Issue #234）: **GPU 常駐コピーの f16 パック vs f32 常駐**の p95
-//!     短縮率。対照 A = f32 常駐対照経路（`engine::gpu_batch::
-//!     GpuF32ContrastBackend`。GPU 側で元の f32 ベクトル列をそのまま常駐させ
-//!     `unpack2x16float` を経由しない内積を計算する bench/テスト専用経路）、
-//!     被検 B = 本番の f16 パック常駐 GPU 経路（`engine::gpu_batch::
-//!     GpuBatchBackend`）。閾値は `BENCH_CORE16_MIN_IMPROVEMENT_PCT` から注入し
-//!     未設定は fail-closed。どちらかの GPU 初期化が失敗した環境（CI の
-//!     GitHub ホステッド runner 等）で opt-in された場合は「判定不能」を
-//!     `pass=false` として報告する（CPU 経路同士の f16/f32 比較を代替として
-//!     計上しない＝アサーション弱体化を避ける。CORE-6 と同方針）。
-//!
-//!
-//!   いずれも既定では pass/fail・非数値状態のみを標準出力へ書き、実測値・注入した
-//!   閾値は出力しない（`BENCH_VERBOSE` opt-in 時のみ実測値を追加出力する）。
-//! - CORE-16 規模点診断（Issue #313。[`run_core16_scaling_diagnostic`]）:
-//!   Apple GPU（Metal）環境での CORE-16 fail 報告を受け、「測定設計（固定コスト
-//!   支配）」「Apple GPU/UMA 環境要因」「f16 シェーダの性能不足」のどれが支配的かを
-//!   切り分けるための opt-in 診断。`BENCH_CORE16_DIAG`（非空で有効）かつ
-//!   `BENCH_VERBOSE` の両方が設定されたときのみ、`BENCH_CORE16_DIAG_SCALE_INDEX`
-//!   （必須。`0`〜`5`）が選ぶ 1 規模点で CORE-16 と同じ A/B（f32 常駐 vs f16 常駐）
-//!   を測定し実測値を出力する。複数規模点を同一プロセス内で連続測定すると比較不能
-//!   なノイズが乗ることを `docs/design/core16-f16-resident-gate.md` の ADR で確認
-//!   済みのため、1 プロセス = 1 規模点とし、規模点間の比較はプロセスを分けて複数回
-//!   実行することで行う。さらに `BENCH_CORE16_DIAG` opt-in 時は `main` が CORE-7/
-//!   CORE-6/CORE-16 ゲートを一切測定せず、選択規模点の診断のみを直ちに実行して
-//!   終了する（PR #326 codex-review 指摘対応: 先行するゲートの GPU バックエンド
-//!   構築・破棄・GPU 占有状態が同一プロセス内で診断計測へ持ち越されるのを防ぎ、
-//!   `docs/design/core16-f16-resident-gate.md` が要求する「方法 A と同型のクリーン
-//!   な単独計測」を保つ）。CORE-6/16 ゲート本体とは独立に動作し合否には数えない。
-//!   詳細・本開発環境（NVIDIA/Vulkan）での実測に基づく判断は
-//!   `docs/design/core16-f16-resident-gate.md` を参照。
+//! - CORE-7（動的窓の劣化上限）: [`run_core7_gate`]。A（対照）・B（被検）とも同一カーネル
+//!   （`BatchEngine::batch_search`）を通し、B だけ [`DynamicWindowAggregator`] の
+//!   `push`/`drain` を挟んで差分を窓の経路に絞る。単発クエリは実運用では動的窓に入らないため、
+//!   B は最大オーバーヘッドを課す保守側の構成。劣化率は経路ごとに独立算出した p95 の差分
+//!   （`degradation_pct`）で、試行（[`CORE7_TRIALS`]）間の中央値を
+//!   `BENCH_BATCH_MAX_DEGRADATION_PCT` と比べる。ワークロードの戻り値は計測区間内で drop
+//!   せず、`run_ab` 完了後にまとめて drop する。詳細は `docs/design/core7-dynamic-window-gate.md`。
+//!   `batch_search` を経由しない push/drain だけの比較は
+//!   [`run_dynamic_window_push_drain_diagnostic`] に診断として残し、合否には数えない。
+//! - CORE-6（GPU 経路 vs CPU-SIMD の p95 短縮率）: `BENCH_CORE6` で opt-in する実測ゲート
+//!   （未設定・空文字のみ「対象外」で、非空値はすべて opt-in 要求）。対照 A は CPU-SIMD
+//!   バッチ経路、被検 B は `FallbackBatchEngine::build_with_gpu`。GPU が初期化できない環境や
+//!   計測中の CPU 縮退（CORE-8）は「判定不能」として `pass=false` にする（CPU 経路同士の
+//!   比較を GPU 実測の代替にしない）。
+//! - CORE-16（f16 パック常駐 vs f32 常駐の p95 短縮率）: `BENCH_CORE16` で opt-in。対照 A は
+//!   `engine::gpu_batch::GpuF32ContrastBackend`、被検 B は本番の `GpuBatchBackend`。
+//!   GPU 初期化失敗は CORE-6 と同じく `pass=false`。
+//! - CORE-16 規模点診断（[`run_core16_scaling_diagnostic`]）: `BENCH_CORE16_DIAG` と
+//!   `BENCH_VERBOSE` の両方が設定されたとき、`BENCH_CORE16_DIAG_SCALE_INDEX`（必須。`0`〜`5`）
+//!   が選ぶ 1 規模点で A/B を測り実測値を出す。1 プロセス = 1 規模点で、opt-in 時は他ゲートを
+//!   測定せず診断だけ実行して終了する。合否には数えない。
+//!   詳細は `docs/design/core16-f16-resident-gate.md`。
 
 // `harness` の取り込み方針は `simd_bench.rs` と同一(本ファイルが実際に使う項目
 // のみで、未到達の `pub` 項目は `dead_code` 警告になりうるためモジュール全体を許容する)。
@@ -216,11 +133,8 @@ fn max_degradation_pct_from_env() -> Result<f64, String> {
 
 /// `BENCH_CORE6`/`BENCH_CORE16` 環境変数を読み取り、実 GPU 未接続の判定不能ゲートを
 /// opt-in で有効化するかを返す。値が未設定・空文字のときのみ「対象外」（`false`）とし、
-/// それ以外の非空値はすべて opt-in 要求とみなす（レビュー指摘対応: 以前は `"1"` 完全
-/// 一致のみを有効とみなしており、`"true"`/`"yes"` 等の non-"1" な truthy 値を設定しても
-/// サイレントに「未設定」と同じ fail-open 側の「対象外」経路に落ちていた。opt-in
-/// ゲートの趣旨は「明示的な値が設定されていれば fail-closed 側で判定する」ことなので、
-/// 値の有無で判定し内容の解釈は行わない）。
+/// それ以外の非空値はすべて opt-in 要求とみなす（`"true"`/`"yes"` 等を未設定と同じ
+/// 「対象外」へ落とす fail-open を避け、値の有無だけで判定し内容は解釈しない）。
 fn opt_in_requested_from_env(var: &str) -> bool {
     std::env::var(var)
         .map(|v| !v.trim().is_empty())
@@ -379,14 +293,9 @@ fn run_core7_gate(
         // 全確保したのち pool_b を全確保〕だと heap 配置がテスト間で非対称に
         // なりうる。モジュール冒頭コメント・ADR 参照）。
         //
-        // 確保順の A/B 均衡化（Issue #302 codex-review P1 再指摘対応）:
-        // `next_vector` が返す元の `Vec`（後段で移動する側）は常に先に確保され、
-        // `.clone()` が生成する複製（後段で先に push する側）は必ず後に確保
-        // される。そのため「pool_a.push を先に書く」だけでは実際のバッファ
-        // 確保順は変わらず、元 Vec を受け取る側が常に確保順で後手に回る。
-        // 反復インデックスの偶奇で「元 Vec をどちらのプールに渡すか」を
-        // 入れ替え、A/B 間で確保順（先に確保された元 Vec／後に確保された
-        // 複製）を均衡させる。
+        // 確保順の A/B 均衡化: `next_vector` が返す元の `Vec` は常に先に、`.clone()` の
+        // 複製は後に確保されるため、`push` の記述順では確保順は変わらない。反復の偶奇で
+        // 元 `Vec` を渡すプールを入れ替え、A/B 間で確保順を均衡させる。
         let mut trial_rng = DeterministicRng::new(seed);
         let mut pool_a: Vec<Vec<f32>> = Vec::with_capacity(total_iterations);
         let mut pool_b: Vec<Vec<f32>> = Vec::with_capacity(total_iterations);
@@ -489,30 +398,14 @@ fn run_core7_gate(
             return Ok(false);
         }
 
-        // CORE-7 が定義する量（B の p95 と A の p95 の差）をそのまま算出する
-        // （Issue #302 codex-review 指摘対応）。ペア化差分
-        // `paired_p95_degradation_pct`（反復ごとの絶対差分 `b_i - a_i` の
-        // 分布から p95 を取る旧実装）は、`run_ab` が同一反復番号の `a_i`/`b_i`
-        // を直後に連続実行するだけで厳密な同時計測ではないため、A/B が完全に
-        // 同一分布でも `delta_i = b_i - a_i` は平均 0・分散非 0 の分布になり、
-        // その**分布の p95**（0 を中心とする対称分布の上側裾）は退行の有無に
-        // 関わらず構造的に正の値を取り続け偽陽性を生む（codex-review 指摘。
-        // 旧実装の合成テストは注入ノイズ幅を閾値未満に固定していただけで、この
-        // 構造的バイアスを検証できていなかった）。経路ごとに独立算出した p95 の
-        // 差分（[`degradation_pct`]）は A が速くも遅くもなりうる対称な統計量で
-        // あり、この構造的バイアスを持たない（`docs/design/
-        // core7-dynamic-window-gate.md` 参照）。
-        //
-        // 本方式は「軽微な push/drain 退行が全走査コストの反復間ノイズへ埋もれ
-        // 判別力を失う」弱点を持つ（ペア化を検討した動機そのもの）。この弱点は
-        // ペア化ではなく試行数・反復数（分位点推定のノイズを下げる）で緩和する
-        // 対象とする。
-        //
-        // 試行間のスパイク耐性は次段（`trial_pcts` の `median_degradation_pct`）が
-        // 別途担う（単一試行内のばらつきと複数試行間の突発スパイクは別種のノイズ
-        // であり、試行内側まで中央値化すると契約が定める p95 劣化そのものを
-        // 隠してしまうため、試行内は p95 のまま・試行間だけ中央値を使う設計は
-        // 維持する）。
+        // CORE-7 が定義する量（B の p95 と A の p95 の差）をそのまま算出する。反復ペアの
+        // 差分 `b_i - a_i` の p95 を取る方式は、A/B が同一分布でも差分が 0 中心の対称
+        // 分布になり、その p95 が構造的に正となって偽陽性を生むため採らない。経路別に
+        // 独立算出した p95 の差分（[`degradation_pct`]）にはこのバイアスが無い
+        // （`docs/design/core7-dynamic-window-gate.md` 参照）。
+        // 軽微な退行がノイズへ埋もれる弱点は、試行数・反復数を増やして緩和する。
+        // 試行間のスパイクは次段（`trial_pcts` の `median_degradation_pct`）が担い、
+        // 試行内は契約どおり p95 のまま保つ。
         let baseline_p95 = p95_from_samples(&ab.a.samples)
             .map_err(|err| format!("{LABEL}: baseline p95 failed (trial {trial}): {err}"))?;
         let candidate_p95 = p95_from_samples(&ab.b.samples)
@@ -750,22 +643,15 @@ fn measure_core16_resident_p95(
     let f16_backend = engine::gpu_batch::GpuBatchBackend::try_new(f16_matrix)
         .map_err(|e| format!("f16-resident gpu backend unavailable: {e}"))?;
 
-    // レビュー指摘対応（PR #245）: `gate_batch_queries` の `Vec<BatchQuery>` 確保・
-    // 構築は測定区間の外（`run_ab` 呼び出し前）で 1 回だけ行い、両ワークロードから
-    // 同じ参照を再利用する。`BatchQuery` はクエリ本体・ctx への借用のみを保持し
-    // `batch_search` も `&[BatchQuery]` を読み取るだけで消費しないため、反復間で
-    // 使い回しても計測対象（f16/f32 常駐形式の差）を歪めない。以前は各反復の
-    // 測定区間内で構築しており、その共通コストが f16/f32 間の短縮率を薄めていた
-    // （CORE-7 と同じ「入力生成・確保は測定区間外」契約に反していた）。
+    // `Vec<BatchQuery>` の確保・構築は測定区間の外で 1 回だけ行い、両ワークロードが
+    // 同じ参照を再利用する（`BatchQuery` は借用のみで `batch_search` も消費しないため、
+    // 使い回しても f16/f32 常駐形式の差を歪めない。CORE-7 と同じ「入力生成・確保は
+    // 測定区間外」契約）。
     let queries = gate_batch_queries(&dataset.queries, ctx);
 
-    // レビュー指摘対応（PR #245・cursor[bot]）: `batch_search` の `Result` を
-    // 検査せず捨てていたため、`try_new` 成功後にランタイムで GPU 失敗が起きても
-    // エラー経路（通常大幅に軽量）がそのまま計測サンプルへ計上され、
-    // `check_improvement_at_least` が誤って `pass=true` を返しうる状態だった
-    // （CORE-6 の縮退カウントに相当する fail-closed チェックが本ゲートに無かった）。
-    // 両ワークロードのエラー発生を計測中も観測し、1 件でもあれば「判定不能」として
-    // `Err` に倒す。
+    // `batch_search` の `Result` は両ワークロードとも計測中に観測し、1 件でもエラーが
+    // あれば「判定不能」として `Err` に倒す（エラー経路は通常大幅に軽量で、捨てると
+    // `check_improvement_at_least` が誤って `pass=true` を返しうる）。
     let error_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let error_count_a = std::sync::Arc::clone(&error_count);
     let error_count_b = std::sync::Arc::clone(&error_count);
@@ -838,12 +724,9 @@ const CORE16_DIAG_SCALE_POINTS: [(usize, usize); 6] = [
 
 /// `BENCH_CORE16_DIAG_SCALE_INDEX`（[`CORE16_DIAG_SCALE_POINTS`] への添字。
 /// `0`〜`5`）を読み取る。未設定・非数値・範囲外は fail-closed で `Err` を返す
-/// （PR #326 codex-review 指摘対応: `run_core16_scaling_diagnostic` が複数規模点を
-/// 同一プロセス内で逐次測定していたが、`docs/design/core16-f16-resident-gate.md`
-/// の ADR（方法 B の実測）が「GPU バックエンドの繰り返し構築・破棄に由来する
-/// 逐次測定ノイズにより値・符号が比較不能になる」ことを確認済みのため、1 プロセス
-/// = 1 規模点の測定へ変更し、規模点間の比較は複数回のプロセス起動〔別プロセス〕に
-/// 委ねる）。
+/// 1 プロセス = 1 規模点とする（GPU バックエンドの繰り返し構築・破棄は逐次測定ノイズで
+/// 値・符号が比較不能になる。`docs/design/core16-f16-resident-gate.md` の ADR 方法 B）。
+/// 規模点間の比較は別プロセスでの複数回起動に委ねる。
 fn core16_diag_scale_index_from_env() -> Result<usize, String> {
     let raw = std::env::var("BENCH_CORE16_DIAG_SCALE_INDEX").map_err(|_| {
         format!(
@@ -918,11 +801,9 @@ fn run_core16_scaling_diagnostic(
             );
         }
         Err(msg) => {
-            // 測定不能を `Ok(())` へ合流させると、GPU 初期化失敗等で診断が
-            // 1 件も測定値を得られなかった実行を運用者・スクリプトが成功と
-            // 誤認しうる（fail-closed。PR #326 codex-review P1 指摘対応）。
-            // `main` の `Err` ハンドラ（`std::process::exit(1)`）へ委ね、
-            // 非ゼロ終了させる。
+            // 測定不能を `Ok(())` へ合流させると、診断が 1 件も測定値を得られなかった
+            // 実行を成功と誤認しうる（fail-closed）。`main` の `Err` ハンドラ
+            // （`std::process::exit(1)`）へ委ね、非ゼロ終了させる。
             return Err(format!(
                 "verbose({LABEL}): scale_index={index} rows={rows} dim={dim} not measurable \
                  ({msg})"
@@ -1062,13 +943,10 @@ fn main() {
     };
     println!("batch_metric: metric={}", metric.as_str());
 
-    // CORE-16 規模点診断（Issue #313）が opt-in されている場合は、CORE-7/CORE-6/
-    // CORE-16 ゲートを一切測定せず、選択規模点の診断のみを直ちに実行して終了する
-    // （PR #326 codex-review 指摘対応: 診断を他ゲートの後に呼ぶと、先行するゲートの
-    // GPU バックエンド構築・破棄・GPU 占有状態が同一プロセス内で診断計測へ持ち越され、
-    // `docs/design/core16-f16-resident-gate.md` が「方法 A と同型の測定形」として
-    // 要求するクリーンな単独計測にならない。1 プロセス = 1 規模点の診断専用実行と
-    // することで、他ゲート測定を経由しない構成に変更した）。CORE-7 用の
+    // CORE-16 規模点診断が opt-in されている場合は、CORE-7/CORE-6/CORE-16 ゲートを
+    // 一切測定せず診断のみ実行して終了する（先行ゲートの GPU バックエンド構築・破棄・
+    // 占有状態が診断計測へ持ち越されないようにする。
+    // `docs/design/core16-f16-resident-gate.md` の「クリーンな単独計測」）。CORE-7 用の
     // `BENCH_BATCH_MAX_DEGRADATION_PCT` もこの経路では読み取らない（CORE-7 自体を
     // 測定しないため不要）。
     if opt_in_requested_from_env("BENCH_CORE16_DIAG") {

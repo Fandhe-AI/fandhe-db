@@ -1,26 +1,18 @@
-//! チップ別手動計測オーケストレータ（Issue #469・親 #456。ポインタ:
-//! `docs/design/ann-index-adoption.md` 系 CORE-9／CORE-10／CORE-16／TASK-132）。
+//! チップ別手動計測オーケストレータ（Issue #469。`docs/design/ann-index-adoption.md` 系
+//! CORE-9／CORE-10／CORE-16／TASK-132）。
 //!
-//! 本開発環境（QEMU 仮想 CPU・AVX-512 なし・NEON なし・非現実的なキャッシュ
-//! 階層。`docs/design/chip-kernel-guidelines.md` §0.6）では Phase 4（チップ最適
-//! カーネル）の採否判定に必要な実測ができないため、オーナー実機
-//! （Apple M／AMD Zen 4・5／Intel）での手動計測（`make bench-tier` と同じ運用。
-//! Issue #313）を 1 コマンド（`make bench-chip`）で回せるようにする。
+//! 本開発環境（QEMU 仮想 CPU・AVX-512 / NEON なし。`docs/design/chip-kernel-guidelines.md`
+//! §0.6）ではチップ最適カーネルの採否判定に必要な実測ができないため、オーナー実機
+//! （Apple M／AMD Zen 4・5／Intel）での手動計測を 1 コマンド（`make bench-chip`）で回す。
 //!
-//! `dot_kernel_bench`・`knn_profile_bench`・`feature_bench`（dim=128／768）を
-//! 1 ワークロード = 1 子プロセスとしてラウンドロビン交互計測し、CPU 情報・
-//! 実行時検出 ISA・per-run 生データ・min/median/参照区間帯を `summary.json`
-//! （`BENCH_CHIP_OUT_DIR`。既定 `target/bench-chip/<unix-ts>`）へ出力する。
-//! 判定ロジック（env パース・行パーサ・集計・JSON 生成）は
-//! `harness/chip.rs` に切り出し、`tests/chip_bench_accept.rs`（`make ci` 対象）
-//! で時間非依存に検証する。
+//! `dot_kernel_bench`・`knn_profile_bench`・`feature_bench`（dim=128／768）を 1 ワークロード
+//! = 1 子プロセスとしてラウンドロビン交互計測し、CPU 情報・実行時検出 ISA・per-run 生データ・
+//! min/median/参照区間帯を `summary.json`（`BENCH_CHIP_OUT_DIR`。既定
+//! `target/bench-chip/<unix-ts>`）へ出力する。判定ロジックは `harness/chip.rs` にあり、
+//! `tests/chip_bench_accept.rs`（`make ci` 対象）が時間非依存に検証する。
 //!
-//! # CI に配線しない・`GITHUB_ACTIONS` 下は拒否
-//!
-//! `.github/workflows/*` には配線しない（`make bench-chip` からの手動実行専用。
-//! `dot_kernel_bench.rs` と同一方針）。
-//!
-//! production コード（`crates/engine/src/`）は無変更（本 Issue の受け入れ条件）。
+//! `.github/workflows/*` には配線せず（`make bench-chip` 専用。`dot_kernel_bench.rs` と同方針）、
+//! `GITHUB_ACTIONS` 下は拒否する。production コード（`crates/engine/src/`）は変更しない。
 
 #[allow(dead_code)]
 mod harness;
@@ -460,10 +452,8 @@ fn main() {
             };
             let stdout_log = out_dir.join(format!("round{round}_{}.stdout.log", workload.token()));
             let stderr_log = out_dir.join(format!("round{round}_{}.stderr.log", workload.token()));
-            // per-run ログの保存失敗を握りつぶすと summary.json だけは正常生成され、
-            // 存在しないログを runs[].stdout_log が指したまま正常終了してしまう
-            // （codex-review 指摘）。書き込み結果を確認し失敗時は fail-closed で
-            // 異常終了する。
+            // per-run ログの保存失敗を握りつぶすと、存在しないログを `runs[].stdout_log` が
+            // 指したまま正常終了する。書き込み結果を確認し失敗時は fail-closed で異常終了する。
             if let Err(e) = std::fs::write(&stdout_log, &outcome.stdout) {
                 fail_closed(format!("failed to write {}: {e}", stdout_log.display()));
             }
@@ -693,10 +683,8 @@ fn main() {
     out.push_str("\n  },\n");
     // raw_logs_dir は summary.json 自身の位置からの相対パスのみを記録する
     // （`runs[].stdout_log` と同じ基準）。per-run ログは out_dir 直下
-    // （summary.json と同じディレクトリ）に書くため常に "." であり、
-    // BENCH_CHIP_OUT_DIR に絶対パスを渡された場合でもユーザー名を含む
-    // ローカルパスが summary.json へ残らない
-    // （codex-review 指摘・chip-kernel-guidelines.md §7.4）。
+    // （summary.json と同じディレクトリ）に書くため常に "." であり、絶対パスを渡されても
+    // ユーザー名を含むローカルパスが summary.json へ残らない（chip-kernel-guidelines.md §7.4）。
     out.push_str("  \"raw_logs_dir\": \".\"\n");
     out.push_str("}\n");
 
