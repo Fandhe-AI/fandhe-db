@@ -1,27 +1,17 @@
-//! `self_hnsw` 構成（Issue #658）向けの探査用テーブル投入ツール（手動・ベンチ専用。
-//! CI 非配線）。
+//! `self_hnsw` 構成向けの探査用テーブル投入ツール（手動・ベンチ専用。CI 非配線）。
 //!
-//! crossdb ベンチの `scripts/crossdb_bench/self_db.py` が hnsw 構成の非 vacuous 確認
-//! （`EXPLAIN SELECT ... USING PLAN(...)` の `engine:`/`hnsw_params:`/`ann_plan:` 行
-//! 検証）を行うために、`EXPLAIN` の前段 `core.rs::dictionary_required_columns` が
-//! 要求する非 nullable TEXT の `path`/`body` 列を持つ最小テーブル `plan_probe` を
-//! self_db.py の作業コピー redb へ投入する。crossdb fixture の `docs` テーブルには
-//! `path` 列が無いため `docs` に対する `EXPLAIN` は使えず、本ツールが別テーブルとして
-//! 用意する（production コード無変更・テスト・ベンチ資産）。
+//! crossdb ベンチの `scripts/crossdb_bench/self_db.py` が hnsw 構成の非 vacuous 確認（`EXPLAIN SELECT ... USING PLAN(...)` の
+//! `engine:`/`hnsw_params:`/`ann_plan:` 行検証）を行うために、`EXPLAIN` の前段 `core.rs::dictionary_required_columns` が要求する
+//! 非 nullable TEXT の `path`/`body` 列を持つ最小テーブル `plan_probe` を、self_db.py の作業コピー redb へ投入する。
+//! crossdb fixture の `docs` には `path` 列が無く `EXPLAIN` が使えないため、別テーブルとして用意する。
 //!
-//! `crossdb_plan_probe <db> <dim>` で起動する。`<db>` は self_db.py が用意する作業
-//! コピー redb（元 fixture ではない）へのパス。`<dim>` はクエリ fixture（queries200.jsonl
-//! 等）の embedding 次元に合わせる（self_db.py の `rng_dim`。列型 `VECTOR(dim)`
-//! 不一致による投入拒否を避けるため）。
+//! `crossdb_plan_probe <db> <dim>`: `<db>` は self_db.py が用意する作業コピー redb（元 fixture ではない）、`<dim>` はクエリ fixture の
+//! embedding 次元（self_db.py の `rng_dim`。列型 `VECTOR(dim)` の不一致による投入拒否を避ける）。
 //!
-//! 冪等: `plan_probe` テーブルが既存でスキーマが一致すれば再利用し、固定
-//! `operation_id`（`plan-probe-<i>`）の重複投入は `DuplicateOperationId` として
-//! スキップする（self_db.py が起動のたびに投入を呼んでも安全）。スキーマ不一致・
-//! 内容不一致は fail-closed に非 0 終了する（`seed_docs.rs::create_or_verify_table`
-//! と同方針）。
-//!
-//! 引数はローカル運用者（ベンチハーネス）からの入力であり wire 経由の untrusted
-//! 入力ではないため、解析失敗は `expect` で即終了させる（`seed_docs.rs` と同方針）。
+//! 冪等: `plan_probe` が既存でスキーマが一致すれば再利用し、固定 `operation_id`（`plan-probe-<i>`）の重複投入は
+//! `DuplicateOperationId` としてスキップする（起動のたびに呼んでも安全）。スキーマ・内容の不一致は fail-closed に非 0 終了する
+//! （`seed_docs.rs::create_or_verify_table` と同方針）。引数はローカル運用者（ベンチハーネス）の入力で wire 経由の untrusted 入力ではないため、
+//! 解析失敗は `expect` で即終了させる。
 
 use engine::catalog::{CatalogError, ColumnDef, ColumnType, TableSchema};
 use engine::policy::PolicyContext;

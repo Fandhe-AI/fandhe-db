@@ -1,28 +1,18 @@
-//! 2000 次元検索の実測ハーネス（TASK-151、対象ビヘイビア: EXT-2。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-151・`docs/spec/04-behavior/extensions.md`
-//! EXT-2・`docs/spec/06-roadmap.md` MS-6）。
+//! 2000 次元検索の実測ハーネス（EXT-2。`docs/spec/04-behavior/extensions.md`）。
 //!
-//! `cargo test` の対象には含めない手動実行専用ツール（`cargo run -p fandhe-db-engine --release
-//! --example high_dim_bench` で実行する）。時間依存の測定値を CI のアサーションに
-//! 混ぜない方針（.claude/rules/coding-rust.md）のため、`tests/extensions.rs` の
-//! `ext2_2000_dim_*`（正しさの回帰テスト・CI 常時実行）とはファイルを分離している
-//! （`crates/engine/examples/multi_dim_bench.rs`（TASK-91）と同じ構成方針）。
+//! `cargo test` の対象外の手動実行専用ツール（`cargo run -p fandhe-db-engine --release --example high_dim_bench`）。時間依存の測定値を
+//! CI のアサーションに混ぜない方針（.claude/rules/coding-rust.md）のため、正しさの回帰テスト `tests/extensions.rs` の `ext2_2000_dim_*` とは
+//! ファイルを分離している（`multi_dim_bench.rs` と同じ構成方針）。
 //!
 //! 比較設計:
-//! - **A: 単発経路の次元スケーリング** — `kernel.rs::SearchProvider` を直接叩き、
-//!   768 次元・2000 次元それぞれの単発クエリ p50/p95/max と、その比率（理論値は
-//!   演算量ベースで ≒ 2000/768 ≒ 2.6 倍）を計測する。既定 provider
-//!   （`search_engine::default_engine()`。現時点はスレッド並列のみで SIMD 化はしない。
-//!   `parallel_search.rs` 冒頭コメント参照）に加え、参照実装 `CpuScalarProvider`
-//!   （単一スレッド・スカラー）でも同様に計測し、並列化による短縮幅も併記する。
-//! - **B: 共存状態の end-to-end** — `EngineCore::search`（製品の実検索経路）で、
-//!   (a) 2000 次元テーブル単独 DB と (b) 768 + 2000 次元テーブル共存 DB のそれぞれで
-//!   2000 次元テーブルへの検索 p50/p95 を計測し、共存による劣化の有無を比較する。
+//! - **A: 単発経路の次元スケーリング** — `kernel.rs::SearchProvider` を直接叩き、768 次元・2000 次元それぞれの単発クエリ
+//!   p50/p95/max と比率（理論値は演算量ベースで ≒ 2000/768 ≒ 2.6 倍）を計測する。既定 provider（`search_engine::default_engine()`。
+//!   スレッド並列のみで SIMD 化はしない）に加え、参照実装 `CpuScalarProvider`（単一スレッド・スカラー）でも計測し、並列化による短縮幅を併記する。
+//! - **B: 共存状態の end-to-end** — `EngineCore::search`（製品の実検索経路）で、(a) 2000 次元テーブル単独 DB と
+//!   (b) 768 + 2000 次元テーブル共存 DB のそれぞれで 2000 次元テーブルへの検索 p50/p95 を計測し、共存による劣化の有無を比較する。
 //!
-//! 出力は `docs/design/high-dim-2000-reverification.md` の実測結果表に転記する。
-//! 行数・次元・反復回数はすべて定数で上限固定し、無制限確保をしない
-//! （security.md「不安全な設計｜無制限リソース確保（DoS）」）。外部クレートには
-//! 依存しない（dependency-policy 準拠）。
+//! 出力は `docs/design/high-dim-2000-reverification.md` の実測結果表に転記する。行数・次元・反復回数はすべて定数で上限固定し、
+//! 無制限確保をしない（security.md「無制限リソース確保（DoS）」）。外部クレートには依存しない。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,9 +156,8 @@ fn print_latency_row(label: &str, s: &LatencyStats) {
 }
 
 /// パート B 専用の行出力。ヘッダーの 4 列目は `max` ではなく `db_size` であり、
-/// `print_latency_row`（4 列目に `s.max` を出す）を使うと db_size ラベルに反して
-/// 常に max レイテンシが出力され、再実行時に latency と DB size を取り違える恐れが
-/// あった（Cursor Bugbot 指摘）。db_size は明示的な数値列として出す。
+/// `print_latency_row`（4 列目に `s.max` を出す）は使わず、
+/// db_size を明示的な数値列として出す（latency と DB size を取り違えないため）。
 fn print_engine_row(label: &str, s: &LatencyStats, db_size_bytes: u64) {
     println!(
         "{:<38} | {:>10.3?} | {:>10.3?} | {:>10} bytes",
@@ -249,8 +238,7 @@ fn seed_table(storage: &Storage, name: &str, dim: u32, row_count: u32) {
             )
         })
         .collect();
-    // テナント境界付きバッチ API 経由で投入する（生の `Storage::insert_rows_into_table`
-    // は codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // テナント境界付きバッチ API 経由で投入する（生の `Storage::insert_rows_into_table` は `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         storage,

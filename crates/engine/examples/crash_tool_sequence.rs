@@ -1,68 +1,24 @@
-//! Issue #1692（TABLE-24 (3)(4)・RECOVER-10・RECOVER-11・RECOVER-12・PERSIST-1）の採番状態・
-//! `operation_id` 台帳のクラッシュ耐性回帰テスト用ツール。`crash_tool_unique_index.rs` と役割・
-//! 使い方の形は同じで、`scripts/crash_test_sequence.sh` から `write` をバックグラウンド起動して
-//! SIGKILL し、続けて `verify` で再オープン後の整合を検証する。
+//! 採番状態・`operation_id` 台帳のクラッシュ耐性回帰テスト用ツール（TABLE-24 (3)(4)・RECOVER-10〜12・PERSIST-1）。
+//! `scripts/crash_test_sequence.sh` から `write` をバックグラウンド起動して SIGKILL し、続けて `verify` で再オープン後の整合を検証する。
+//! 公開 API の `EngineCore::execute_sql_in_session`／`execute_sql_in_txn`（production の SQL 表層。採番は `nextval`、台帳は `USING OPERATION_ID`）だけを使う。
 //!
-//! 本ツールは公開 API の `EngineCore::execute_sql_in_session`／`execute_sql_in_txn` だけを使う
-//! （production の SQL 表層経路。採番は `nextval`、台帳は `USING OPERATION_ID`）。
+//! - `write <db_path>`: 表 `seq_rows (n BIGINT DEFAULT nextval('crash_seq'), via TEXT)` へ `RETURNING n` 付きで 1 行ずつ書く。形は
+//!   行 id の `% 3` で決定的（0 = 省略列の `DEFAULT nextval`、1 = VALUES の `nextval`、2 = 明示 Tx）。どれも `USING OPERATION_ID
+//!   'seq-<id>'` つき。成功ごとに `COMMITTED op=seq-<id> rows=<total> n=<value>` を flush する（開始同期点と「確認済み commit」の根拠）。
+//!   数行ごとに `BEGIN` → `INSERT … nextval` → `ROLLBACK` を挟み、メモリ上の値が永続値より先行した状態を作る（`ROLLEDBACK` はログ専用）。
+//! - `verify <db_path>`: 読み取り専用。オラクルは (1) 行 id が 1..=rows で連続、(2) 全行の `n` が非 NULL かつ 1 以上、(3) `n` が行 id の
+//!   順に狭義単調増加（二重採番と、再起動後に commit 済みの値以下の払い出しの両方を検出する。TABLE-24 (4)）。ROLLBACK した値の再出現は
+//!   オラクルにしない（永続化の約束外。`docs/design/sequence-namespace-and-ledger.md` §11）。
+//! - `finish <db_path>`: セットの最後に 1 回（副作用あり）。最後の commit の文を同じテキストで再送して `23505`・行数と最大値が不変、
+//!   同じ op で SEQUENCE 名を変えた文が `22023`、新しい id の 1 行がちょうど `max + 1`（再送が値を消費していない）を確かめ、`verify` を再適用する。
+//! - `self-check <db_path>`: 負の対照。不正な列（重複・逆順・欠落・NULL）と、DB へ明示値で書いた重複 `n` でオラクルが空振りしないことを確かめる（空の DB パスを渡す）。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: 表 `seq_rows (n BIGINT DEFAULT nextval('crash_seq'), via TEXT)` へ、1 行ずつ
-//!   `RETURNING n` 付きで書き続ける。行 id から書き込みの形を決定的に選ぶ（`id % 3`）: 0 = 省略列の
-//!   `DEFAULT nextval`、1 = VALUES の `nextval`、2 = `BEGIN` … `COMMIT` の明示トランザクション。
-//!   どの形も `USING OPERATION_ID 'seq-<id>'` を付ける。成功のたびに
-//!   `COMMITTED op=seq-<id> rows=<total> n=<value>` を出力して flush する（スクリプトの開始同期点と
-//!   「kill 前に確認済みの commit」の根拠）。数行ごとに `BEGIN` → `INSERT … nextval` → `ROLLBACK` を
-//!   挟み、メモリ上の値が永続値より先行した状態を作る（`ROLLEDBACK value=<v>` はログ専用）。
-//! - `verify <db_path>`: 読み取り専用。オラクルは (1) 行 id が 1..=rows で連続する、(2) 全行の `n` が
-//!   NULL でなく 1 以上、(3) **`n` が行 id の順に狭義単調増加**。(3) は、全行が `nextval` 由来で
-//!   明示値を書かないことと、commit 済みの値が同じ txn の採番状態で覆われること（TABLE-24 (4)）から
-//!   成り立ち、二重採番と、再起動後に commit 済みの値以下を払い出すことの両方を検出する。
-//!   ROLLBACK した値の再出現はオラクルにしない（rolled back の払い出しは永続化の約束外。設計記録
-//!   `docs/design/sequence-namespace-and-ledger.md` §11）。
-//! - `finish <db_path>`: セットの最後に 1 回。副作用あり。(i) 最後に commit した id の文を同じ
-//!   テキストで再送して `DuplicateOperationId`（`23505`）になり、行数・最大値が不変であること、
-//!   (ii) 同じ op で SEQUENCE 名を変えた文が `OperationIdContentMismatch`（`22023`）になること、
-//!   (iii) 新しい id で 1 行書くと値がちょうど `max + 1`（(i)(ii) が値を消費していない）であること
-//!   を確かめ、最後に `verify` と同じオラクルを再適用する。
-//! - `self-check <db_path>`: 負の対照。オラクルが空振りしないことを、不正な列（重複・逆順・欠落・
-//!   NULL）と、DB へ明示値で書いた重複 `n` で確かめる。空の DB パスを渡す。
-//!
-//! Issue #1700（TABLE-24・RECOVER-10〜12）の migrated-id モード（`*-identity` サブコマンド）:
-//! 従来方式の表 `mig_rows (n BIGINT, via TEXT)` を作って開き直し（移行で所有 SEQUENCE
-//! `mig_rows_id_seq` が付く）、`id` を省略した INSERT の採番を検証する。
-//! - `write-identity <db_path>`: 連番 `n`（書き込み順）の行を、文の形（単一行・2 行・3 行・明示
-//!   トランザクション）を文の通し番号 `% 4` で決めて書き続ける。どの文も `RETURNING id` と
-//!   `USING OPERATION_ID 'mig-<first_n>'` を付け、成功ごとに
-//!   `COMMITTED op=mig-<first_n> rows=<総行数> n=<最後の id>` を flush する。数行ごとに
-//!   `BEGIN` → `id` 省略 INSERT → `ROLLBACK` を挟む。
-//! - `verify-identity <db_path>`: 読み取り専用。オラクルは (1) `id` が 1 以上で一意、(2) `n` が
-//!   1..=行数で連続（文は全か無か）、(3) 行数が文の境界、(4) **`n` の順に `id` が狭義単調増加**
-//!   （二重採番と、再起動後に commit 済みの値以下の払い出しを検出する）。
-//! - `finish-identity <db_path>`: 最後に commit した文を同じテキストで再送して `23505`、内容を変えた
-//!   再送が `22023` になり、いずれも行数・最大 `id` を変えず、続く新しい op の 1 行がちょうど
-//!   `max + 1` を採番する（再送が値を消費していない）ことを確かめる。
-//! - `self-check-identity <db_path>`: 負の対照（不正な列と、DB へ逆順の `id` を明示して書いた表）。
-//!
-//! Issue #2229（SQL-68・RLS-10・RECOVER-11・RECOVER-12）の `DO` ブロックの段（`*-do` サブコマンド）:
-//! 表 `do_a`（k ごとに 3 行）・`do_b`（k ごとに 1 行）・証人 `do_w` へ書く `DO` を、偶数 k は autocommit、
-//! 奇数 k は明示 Tx の `DO` + `USING OPERATION_ID 'do-<k>'` 付き証人 INSERT で書き続ける。
-//! - `write-do <db_path>`: 成功ごとに `COMMITTED op=do-<k> rows=<do_a の総行数> n=<適用済みの k の個数>`。
-//! - `verify-do <db_path>`: 読み取り専用。オラクルは (1) `do_a` と `do_b` が k ごとに全か無か、(2) 適用済み
-//!   の k が 0 からの連続、(3) 奇数 k で台帳・証人・本体が一致（偶数 k は台帳なし）、(4) 第 2 テナントの
-//!   行・台帳が不変。`RESULT` の `rows` は `do_a` の行数、`max` は適用済みの k の個数。
-//! - `finish-do <db_path>`: 最後の奇数 k を順序 B（`DO` → 証人 INSERT）で再送して `23505`・全体の破棄、
-//!   `DO ... USING OPERATION_ID` が `0A000`、新しい k がちょうど 1 回分適用されることを確かめる。
-//! - `self-check-do <db_path>`: 負の対照（オラクルの純関数と、DB へ書いた不完全な状態）。
-//!
-//! Issue #3188（TABLE-45・SQL-68・RLS-10・RECOVER-10〜12 のポインタ）の本番 invoker でのトリガ発火の段
-//! （`*-trigger` サブコマンド）は `mod trigger_fire` のドキュメントコメントを参照。
-//!
-//! Issue #3332（TABLE-50 (5)・RECOVER-11 のポインタ）の生成列の段（`*-generated` サブコマンド）は
-//! `mod generated` のドキュメントコメントを参照。
-//!
-//! Issue #1948（SQL-69・RECOVER-5 のポインタ）の savepoint の段（`*-savepoint`・`write-savepoint-pause`
-//! サブコマンド）は `mod savepoint` のドキュメントコメントを参照。
+//! 段（サブコマンド名の接尾辞で選ぶ）:
+//! - `*-identity`（TABLE-24）: `mig_rows (n BIGINT, via TEXT)` を作って開き直し（移行で所有 SEQUENCE が付く）、`id` 省略 INSERT の採番を検証する。
+//!   `n` が 1..=行数で連続し、`n` の順に `id` が狭義単調増加すること。`finish-identity` は再送の `23505`・内容違いの `22023` と `max + 1` を確かめる。
+//! - `*-do`（SQL-68・RLS-10）: `DO` を偶数 k は autocommit、奇数 k は明示 Tx + 証人 `do_w` への `USING OPERATION_ID 'do-<k>'` INSERT で書く。
+//!   k ごとに `do_a`・`do_b` が全か無か、適用済みの k が 0 からの連続、奇数 k で台帳・証人・本体が一致、第 2 テナントが不変。
+//! - `*-trigger`・`*-generated`・`*-savepoint`（`write-savepoint-pause` を含む）は `mod trigger_fire`・`mod generated`・`mod savepoint` のドキュメントコメントを参照。
 
 use std::io::Write as _;
 

@@ -1,28 +1,17 @@
-//! wgpu アダプタの features／limits を実機で確認するための手動実行専用ツール
-//! （Issue #535・親 #534・Phase 5 親 #460）。
+//! wgpu アダプタの features／limits を実機で確認するための手動実行専用ツール。
 //!
-//! `gpu_batch.rs::init_gpu_context` が `request_adapter` する条件と同じ条件
-//! （`InstanceDescriptor::new_without_display_handle`・
-//! `PowerPreference::HighPerformance`・`force_fallback_adapter: false`）で
-//! adapter のみを取得し、`docs/design/gpu-batch-topk.md` の RTX 3060 実測表
-//! （`Features::SUBGROUP`／`SUBGROUP_BARRIER`／`SUBGROUP_VERTEX` の可否・
-//! `AdapterInfo::subgroup_min_size`／`subgroup_max_size`・主要 `Limits`）を
-//! 再現するための素材を出力する。デバイスは生成しない（シェーダ検証は行わず、
-//! 検証結果は同 doc に実測値として記録済み）。
+//! `gpu_batch.rs::init_gpu_context` が `request_adapter` する条件（`InstanceDescriptor::new_without_display_handle`・
+//! `PowerPreference::HighPerformance`・`force_fallback_adapter: false`）と同じ条件で adapter のみを取得し、
+//! `docs/design/gpu-batch-topk.md` の実測表（`Features::SUBGROUP`／`SUBGROUP_BARRIER`／`SUBGROUP_VERTEX` の可否・
+//! `AdapterInfo::subgroup_min_size`／`subgroup_max_size`・主要 `Limits`）を再現するための素材を出力する。デバイスは生成しない。
 //!
-//! `cargo run -p fandhe-db-engine --release --example gpu_adapter_info`（`make
-//! gpu-adapter-info`）で実行する。`detect_features.rs`（Issue #468）と同じ
-//! 「手動専用・CI 非配線・出力を doc へ転記する運用」の位置づけで、
-//! GPU 非搭載環境では adapter 未検出をエラーとして明示し非 0 終了する
+//! `cargo run -p fandhe-db-engine --release --example gpu_adapter_info`（`make gpu-adapter-info`）で実行する。`detect_features.rs` と
+//! 同じ「手動専用・CI 非配線・出力を doc へ転記する運用」で、GPU 非搭載環境では adapter 未検出をエラーとして明示し非 0 終了する
 //! （silent success にしない）。
 //!
-//! 依存追加は行わない（wgpu は既存依存 `=30.0.1` のみ）。検出結果を上書きする
-//! 環境変数・引数・`from_env` 系は一切使わない（`isa.rs` モジュールドキュメント
-//! の CORE-12 節・`gpu_batch.rs::init_gpu_context` と同じ fail-closed の姿勢を
-//! 本ツールでも維持する）。`unsafe` は使わない（`Waker::noop()` による
-//! 自己ポーリングのみで future を駆動する。`gpu_batch.rs::pollster_free_block_on`
-//! と同じ方式をこのツール内に複製する。private 関数のため crate 外から
-//! 再利用できないことによる意図的な重複）。
+//! 検出結果を上書きする環境変数・引数・`from_env` 系は使わない（`isa.rs` の CORE-12 節・`init_gpu_context` と同じ fail-closed の姿勢）。
+//! `unsafe` は使わない（`Waker::noop()` による自己ポーリングだけで future を駆動する。`gpu_batch.rs::pollster_free_block_on` は
+//! private で crate 外から再利用できないため、同じ方式をこのツール内に複製している）。
 
 use std::time::Duration;
 

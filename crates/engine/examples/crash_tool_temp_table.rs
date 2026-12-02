@@ -1,32 +1,21 @@
-//! Issue #1685（TABLE-44 (2)・TASK 系列は親 #1680）の一時表・異常終了後残骸検査用ツール。
-//! `crash_tool_unique_index.rs` と役割・使い方の形は同じで、`scripts/crash_test_temp_table.sh`
-//! から `write` をバックグラウンド起動され SIGKILL される想定、続けて `verify` で再オープン後に
-//! 「一時表の痕跡が永続側に一切残っていないこと」を検証される想定で作られている。
+//! 一時表の異常終了後残骸検査用ツール（TABLE-44 (2)）。`scripts/crash_test_temp_table.sh` が `write` をバックグラウンド起動して
+//! SIGKILL し、続けて `verify` で再オープン後に「一時表の痕跡が永続側に一切残っていないこと」を検証する。
 //!
-//! 一時表は接続ごとのインメモリ `Storage` に置かれ、永続 DB ファイルにも `TMPDIR` にも
-//! 触れない設計である。この性質は「将来、一時ストアをディスクへ spill する変更」や「文を誤って
-//! 永続コアへ振り分ける変更」で壊れうるため、プロセスを SIGKILL で落としても残骸が無いことを
-//! CI で固定する。engine 内の呼び出し元は `EngineCore::execute_sql_in_session` /
-//! `execute_sql_in_txn` / `execute_insert_sql`（SQL 表層）で、本ツール自身は production 経路のみ使う。
+//! 一時表は接続ごとのインメモリ `Storage` に置かれ、永続 DB ファイルにも `TMPDIR` にも触れない設計である。この性質は
+//! 一時ストアのディスク spill や文の永続コアへの誤振り分けで壊れうるため、SIGKILL でも残骸が無いことを CI で固定する。
+//! 本ツール自身は production 経路（`EngineCore::execute_sql_in_session` / `execute_sql_in_txn` / `execute_insert_sql`）だけを使う。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: 永続表 `docs (code TEXT)` に `perm-{id}` を `BATCH` 件ずつ 1 文でコミットし
-//!   続ける（`COMMITTED batch=<seq> rows=<total>` を stdout へ出す。スクリプトの開始同期点）。
-//!   並行して一時セッションを複数生かしたままにする（T1: tenant-a の一時表 `docs`〔永続表を隠す〕・
-//!   `scratch_tmp`・一時索引、T2: tenant-b の同名 `scratch_tmp`、T3: `ON COMMIT DELETE ROWS`）。
-//!   T3 は明示トランザクション内で一時表と永続表へ同時に書き、kill がトランザクション中に当たりうる
-//!   ようにする。
-//! - `verify <db_path>`: 次を fail-closed で検証し、`RESULT ok=<bool> rows=<n>` を出す。
-//!   1. `Storage` の永続カタログに `docs` だけがあり、一時索引が無い
-//!   2. redb の生テーブル名に一時表・一時索引由来の名前が無い
-//!   3. 永続表 `docs` の行が 0 起点で連続し、総数が `BATCH` の倍数で、全 `code` が `perm-` 始まり
-//!      （一時表の書き込みが永続表へ漏れていれば `tmp-` 行が現れる）
-//!   4. DB ファイルの親ディレクトリに DB ファイル以外の要素が無い（ツール自身は他の物を作らない）
-//!   5. 新しいセッションから両テナントで `scratch_tmp` が 42P01
-//!   6. 新しいセッションで同名の `CREATE TEMP TABLE` が成功し、空である（失敗時の出力は件数と表名のみ）
-//! - `self-check <workdir>`: 負の対照。健全な DB では `verify` 相当が成功し、「永続表
-//!   `scratch_tmp` が作られた DB」と「永続表 `docs` に `tmp-` 行が入った DB」では失敗することを
-//!   確かめる（何も無いから通るだけのテストと区別するため。失敗の検出に成功すれば exit 0）。
+//! - `write <db_path>`: 永続表 `docs (code TEXT)` に `perm-{id}` を `BATCH` 件ずつ 1 文でコミットし続け、
+//!   `COMMITTED batch=<seq> rows=<total>` を出す（スクリプトの開始同期点）。並行して一時セッションを生かしたままにする
+//!   （T1: tenant-a の一時表 `docs`〔永続表を隠す〕・`scratch_tmp`・一時索引、T2: tenant-b の同名 `scratch_tmp`、T3: `ON COMMIT DELETE ROWS`）。
+//!   T3 は明示 Tx 内で一時表と永続表へ同時に書き、kill が Tx 中に当たりうるようにする。
+//! - `verify <db_path>`: 次を fail-closed で検証し `RESULT ok=<bool> rows=<n>` を出す（失敗時の出力は件数と表名のみ）。
+//!   1. 永続カタログに `docs` だけがあり、一時索引が無い。2. redb の生テーブル名に一時表・一時索引由来の名前が無い。
+//!   3. `docs` の行が 0 起点で連続し、総数が `BATCH` の倍数で、全 `code` が `perm-` 始まり（一時表の漏れなら `tmp-` 行が出る）。
+//!   4. DB ファイルの親ディレクトリに DB ファイル以外の要素が無い。5. 新しいセッションから両テナントで `scratch_tmp` が `42P01`。
+//!   6. 新しいセッションで同名の `CREATE TEMP TABLE` が成功し、空である。
+//! - `self-check <workdir>`: 負の対照。健全な DB で成功し、永続表 `scratch_tmp` のある DB と `docs` に `tmp-` 行がある DB で失敗する
+//!   ことを確かめる（何も無いから通るだけのテストと区別する。失敗の検出に成功すれば exit 0）。
 
 use std::io::Write as _;
 

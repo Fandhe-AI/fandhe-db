@@ -1,25 +1,15 @@
-//! TASK-142（対象ビヘイビア: PERSIST-1。ポインタ: `docs/spec/05-tasks.md` TASK-142）の
-//! クラッシュ耐性回帰テスト用ツール。
+//! 単一テーブル・単一行コミットのクラッシュ耐性回帰テスト用ツール（PERSIST-1。TASK-142）。
 //!
-//! `engine::storage::Storage` の公開 API のみを使うブラックボックスバイナリで、
-//! `scripts/crash_test.sh` から `write` サブコマンドをバックグラウンド起動され
-//! SIGKILL される想定、続けて `verify` サブコマンドで再オープン後の内容整合性を
-//! 検証される想定で作られている。プロセス内テスト（`crates/engine/tests/persistence.rs`）
-//! では表現できない「プロセス外からの強制終了 → 再起動」を成立させるための補助ツールであり、
-//! engine クレートの内部実装（`storage.rs` の非公開関数等）には依存しない。
+//! `engine::storage::Storage` の公開 API だけを使うブラックボックスバイナリ（`storage.rs` の非公開関数に依存しない）。
+//! `scripts/crash_test.sh` が `write` をバックグラウンド起動して SIGKILL し、続けて `verify` で再オープン後の内容整合性を検証する。
+//! プロセス内テスト（`crates/engine/tests/persistence.rs`）では表現できない「プロセス外からの強制終了 → 再起動」のための補助ツール。
 //!
-//! サブコマンド:
-//! - `write <db_path>`: `Storage::put`（対象ビヘイビア: PERSIST-1）で行を 1 行ずつ
-//!   無限に近い反復でコミットし続ける。`PROGRESS_INTERVAL` 行ごとに
-//!   `COMMITTED row=<n> rows=<total>` を stdout へ出力する（`scripts/crash_test.sh`
-//!   が「書き込みが実際に進み始めてから kill する」ための同期点）。再起動時は
-//!   既存データの最大行 ID の続きから採番する。
-//! - `verify <db_path>`: 全行を上限付きページングで走査し、破損 0 件・ID が
-//!   0 から連続で欠番なし・内容一致を確認する（単一行コミットのため、途中で
-//!   kill されても「その時点までにコミット済みの行が過不足なく揃っている」ことが
-//!   PERSIST-1 のオラクルであり、バッチ単位の倍数制約は課さない）。
-//!   結果を `RESULT ok=true rows=<N>` / `RESULT ok=false reason=<...>` の 1 行で
-//!   stdout へ出力し、失敗時は非 0 終了する（fail-closed。空虚な成功を許さない）。
+//! - `write <db_path>`: `Storage::put` で行を 1 行ずつ無限に近い反復でコミットし続け、`PROGRESS_INTERVAL` 行ごとに
+//!   `COMMITTED row=<n> rows=<total>` を stdout へ出す（スクリプトが「書き込みが進み始めてから kill する」ための同期点）。
+//!   再起動時は既存データの最大行 ID の続きから採番する。
+//! - `verify <db_path>`: 全行を上限付きページングで走査し、破損 0 件・ID が 0 から連続で欠番なし・内容一致を確認する
+//!   （単一行コミットのため、kill 時点までのコミット済みの行が過不足なく揃っていることが PERSIST-1 のオラクルで、バッチの倍数制約は課さない）。
+//!   `RESULT ok=true rows=<N>` / `RESULT ok=false reason=<...>` を 1 行出し、失敗時は非 0 終了する（fail-closed。空虚な成功を許さない）。
 
 use std::io::Write as _;
 

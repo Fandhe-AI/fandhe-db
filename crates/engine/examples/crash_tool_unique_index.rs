@@ -1,90 +1,23 @@
-//! Issue #1070（TABLE-16・TASK-204）の永続一意索引・クラッシュ耐性回帰テスト用
-//! ツール。`crash_tool_cross_table.rs`（TASK-90）と役割・使い方の形は同じだが、
-//! あちらが `engine::txn::BatchWriteTxn`（`ROWS_TABLE`／`BATCH_LOG_TABLE` のみ）を
-//! 直叩きするのに対し、本ツールは `EngineCore::execute_insert_sql`（SQL 表層。
-//! `constraint::enforce_unique_keys_in_txn` → `unique_index::check_and_update` を
-//! 経由する production 経路）を使う——`ROWS_TABLE` は SQL 表層が読み書きしない
-//! 旧テーブル（`table_generation_bump_coverage.rs` の ALLOWLIST ドキュメント
-//! 参照）であり、TASK-90 のツールは `user_rows/{table}` にも `user_uniq/{table}`
-//! （永続一意索引）にも一切触れないため、UNIQUE 制約のクラッシュ耐性検証には
-//! 使えない。
+//! 永続一意索引・クラッシュ耐性回帰テスト用ツール（TABLE-16・INDEX-9〜11・TABLE-17・TABLE-23）。`crash_tool_cross_table.rs` が
+//! `BatchWriteTxn` を直叩きするのに対し、SQL 表層（`EngineCore::execute_insert_sql`。`unique_index::check_and_update` を経由する
+//! production 経路）を使う。`scripts/crash_test_unique_index.sh` が `write` をバックグラウンド起動して SIGKILL し、続けて `verify` で検証する。
 //!
-//! `scripts/crash_test_unique_index.sh` から `write` サブコマンドをバックグラウンド
-//! 起動され SIGKILL される想定、続けて `verify` サブコマンドで再オープン後の
-//! 索引と行データの整合性を検証される想定で作られている。
+//! - `write <db_path>`: 下記の表へ `BATCH` 件の行を 1 `INSERT` 文（= 1 write txn。索引更新も同一 txn）でコミットし続け、
+//!   `COMMITTED batch=<seq> rows=<total>` を出す（スクリプトの開始同期点）。`code` は行 id から決定的（`code-{id}`）。表ごとに id を独立に採番・再開する。
+//! - `verify <db_path>`: 各表で行 id の 0 起点連続性と `BATCH` 整合に加え、索引の正しさ（`docs/design/unique-index.md` の不変条件: 生存する各行の
+//!   キーは正引きエントリを持つ）を検証する。既存の全 `code` を新しい id で再挿入し、必ず `23505` で拒否されること（欠落があれば誤って受理される）。
+//!   受理されたら `RESULT ok=false`。プローブは常に拒否される前提で副作用を残さない。
 //!
-//! Issue #1616（INDEX-9）で、`CREATE UNIQUE INDEX` 由来の一意制約も同じオラクルで検証する
-//! ため、2 つ目の表 `docs_uidx (code TEXT)` ＋ `CREATE UNIQUE INDEX IF NOT EXISTS
-//! docs_uidx_code ON docs_uidx (code)` を追加した。2 表は独立に id を採番・再開し、`verify` は
-//! 両表へ同じオラクルを適用する（`docs` は列制約 `UNIQUE`、`docs_uidx` は索引宣言由来）。
-//!
-//! Issue #1649（INDEX-10）で、式索引の DML 維持（コミット済みの全行で式が評価できる不変条件）を
-//! 検証するため、3 つ目の表 `docs_xidx (n INTEGER, code TEXT)` ＋ 式索引 `((100 / n))`・
-//! `((lower(code)))` を追加した。`write` は `n = (id % 7) + 1`（0 にならない）で書き、`verify` は
-//! 行 id 連続性・BATCH 整合に加え、式の評価に失敗する INSERT／UPDATE が再起動後も必ず `22012` で
-//! 拒否されること（＝宣言と検査点がクラッシュ後も生存している）と、`n = 0` の行が 1 行も無いこと
-//! （＝コミット済みの全行が式を評価できる＝派生索引を作り直せる）を確かめる。
-//!
-//! Issue #1651（INDEX-9・INDEX-10）で、同じ表へ一意の式索引 `((lower(code)))` を加えた。`verify` は
-//! 読み取り専用の `verify_unique_index_read_only` が式一意仕様を含めて成功すること（＝永続一意索引の
-//! マーカーと全行の正引きエントリがクラッシュ後も生存している）と、既存 code の大文字小文字違いを
-//! 新しい id で再挿入すると再起動後も必ず `23505` で拒否されることを確かめる。
-//!
-//! Issue #1654（INDEX-11）で、部分索引の DML 維持（入場・退場・述語の評価エラーによる拒否が
-//! クラッシュ後も行と一致する不変条件）を検証するため、4 つ目の表 `docs_pidx (n INTEGER, code TEXT)`
-//! ＋部分索引 2 本（`((100 / n)) WHERE n > 0`・`(code) WHERE 100 / (n + 5) > 1`）を追加した。
-//! `write` は `n = (id % 7) - 3`（-3〜3。0 を含み -5 は書かない）で書き、各バッチの直後に先頭行の
-//! `n` の符号を反転する UPDATE を打って入退場を kill の対象経路に乗せる。`verify` は、述語の評価に
-//! 失敗する INSERT／UPDATE（`n = -5`）が再起動後も必ず `22012` で拒否されること（宣言と検査点の生存）、
-//! コミット済みの全行で述語が評価できること（`n = -5` の行が無い）、述語外の `n = 0` の行が永続化
-//! されていること（退場側の受理）を確かめる。
-//!
-//! Issue #1657（INDEX-11 (4)）で、同じ表へ部分 UNIQUE 索引 `(code) WHERE n > 0` を加えた。`code` は
-//! `code-{id}` で恒久的に一意なので書き込みは不変で、先頭行の符号反転による入退場が一意索引の正引き・
-//! 逆引きの更新を kill の対象経路に乗せる。`verify` は読み取り専用の `verify_unique_index_read_only` が
-//! 部分 UNIQUE 仕様を含めて成功すること（永続一意索引がクラッシュ後も述語 TRUE の行と一致する）と、
-//! 述語内の既存 code を新しい id・`n > 0` で再挿入すると再起動後も必ず `23505` で拒否されることを確かめる
-//! （述語外の重複を受理する側のプローブは行を残してしまうため、結合テストが担当する）。
-//!
-//! Issue #2202（TABLE-23）で、採番方式の表（SQL `CREATE TABLE` が作る暗黙の `id` を持たない表。
-//! rowid を内部の採番器で払い出し、PRIMARY KEY の一意索引を同一 write トランザクションで更新する）を
-//! kill の対象経路へ加えた。`docs_pk (grp TEXT, k BIGINT, code TEXT UNIQUE, n BIGINT, PRIMARY KEY (grp, k))`
-//! （複合 PK＋UNIQUE。各バッチ先頭行への `ON CONFLICT (grp, k) DO UPDATE` を含む）と、PK なしの
-//! `docs_nopk (seq BIGINT, code TEXT)`。`verify` は `k`／`seq` の 0 起点連続性・BATCH 整合（rowid の
-//! 再払い出しによる行の上書き・消失の検出を兼ねる）、PK／UNIQUE の重複再挿入が必ず `23505` になること、
-//! 点検索と全走査の一致、読み取り専用の一意索引検証を確かめる。あわせて、従来方式で作った表
-//! （`docs`・`docs_uidx`。反復ごとの再 open で `MigratedId` へ移行済み）の `id` 契約（`WHERE id = n` の
-//! 点検索・既存 `id` の再挿入が `23505`・開き直しを繰り返しても件数が不変）を検査する。
-//!
-//! Issue #3182（TABLE-17・TABLE-23）で、採番方式の親の `id` 列を参照する FK を kill の対象経路へ加えた。
-//! `docs_idfk_parent (id BIGINT PRIMARY KEY, n BIGINT)` と
-//! `docs_idfk_child (cid BIGINT, pid BIGINT REFERENCES docs_idfk_parent (id) ON DELETE CASCADE)`。
-//! 各バッチで親 `BATCH` 行・子 `BATCH` 行（`pid = cid`）を別 txn で `USING OPERATION_ID` 付きに書き、
-//! さらに一時の親子 1 組（`id >= IDFK_TRANSIENT_BASE`）を作って親だけを DELETE して連鎖削除を kill の
-//! 対象経路に乗せる。`verify` は親 `id`・子 `cid` の 0 起点連続性と BATCH 整合、子が親を超えない
-//! こと、孤児（親の無い子）が 0 件であること、一時の組が「親のみ」「親子とも」「どちらも無い」のいずれか
-//! （連鎖が全部残る／全部消える。子だけが残らない）であること、存在しない親を指す子の INSERT と既存 `id` の
-//! 親の再挿入が再起動後も必ず `23503`／`23505` で拒否されること、読み取り専用の一意索引検証が成功する
-//! ことを確かめる。プローブは常に拒否される前提で副作用を残さない。
-//!
-//! サブコマンド:
-//! - `write <db_path>`: `docs (code TEXT UNIQUE)` テーブル（無ければ作成）へ、
-//!   `BATCH` 件の行を 1 `INSERT` 文（＝1 write トランザクション。UNIQUE 索引の
-//!   更新も同一トランザクション内）でコミットし続ける。`code` 列の値は行 id から
-//!   決定的に導出し（`code-{id}`）、id が単調増加である限り恒久的に一意になる。
-//!   `COMMITTED batch=<seq> rows=<total>` を stdout へ出力する
-//!   （`scripts/crash_test_unique_index.sh` の開始同期点）。再起動時は
-//!   `SELECT id FROM docs` で最大 id を求め、そこから採番を再開する。
-//! - `verify <db_path>`: 行 id の 0 起点連続性・総行数が `BATCH` の倍数である
-//!   ことに加え、**索引の正しさそのもの**を検証する——`docs/design/unique-index.md`
-//!   「正しさの不変条件」により、生存する各行が持つキー値は必ず正引きエントリを
-//!   持たなければならない。この不変条件が保たれているかは、既存の全 `code` 値を
-//!   新しい id で再挿入しようと試み、**必ず `23505`（UNIQUE 制約違反）で拒否される
-//!   こと**を確認することで検証する（索引エントリが 1 件でも欠落していれば、
-//!   その値だけ誤って受理されてしまう＝クラッシュ後の索引再構築漏れの直接検出）。
-//!   受理されてしまった場合は行を残さず `RESULT ok=false` で失敗するが、この
-//!   プローブ自体は常に拒否される前提のため、成功時（正しい場合）は副作用を
-//!   一切残さない（`write` が再開する id 採番と衝突しない）。
+//! 表ごとの追加オラクル:
+//! - `docs (code TEXT UNIQUE)`・`docs_uidx (code TEXT)` + `CREATE UNIQUE INDEX`: 列制約と索引宣言由来の一意制約。
+//! - `docs_xidx (n, code)` + 式索引 `((100 / n))`・`((lower(code)))`: `n = (id % 7) + 1`。式を評価できない INSERT／UPDATE が `22012`、`n = 0` の行が無い、
+//!   大文字小文字違いの再挿入が `23505`、`verify_unique_index_read_only` が成功する。
+//! - `docs_pidx (n, code)` + 部分索引 2 本と部分 UNIQUE `(code) WHERE n > 0`: `n = (id % 7) - 3`。各バッチ直後に先頭行の `n` の符号を反転して入退場を kill 対象にする。
+//!   `n = -5` の INSERT／UPDATE が `22012`、`n = -5` の行が無く述語外の `n = 0` の行は永続化、述語内の既存 code の再挿入が `23505`。
+//! - `docs_pk`（複合 PK + UNIQUE。先頭行へ `ON CONFLICT DO UPDATE`）・`docs_nopk`（採番方式。rowid は内部の採番器）: `k`／`seq` の連続性と BATCH 整合（rowid の
+//!   再払い出しによる上書き・消失の検出）、PK／UNIQUE の再挿入が `23505`、点検索と全走査の一致。従来方式の表は再 open で `MigratedId` へ移行済みで `id` 契約も検査する。
+//! - `docs_idfk_parent` / `docs_idfk_child`（`ON DELETE CASCADE` の FK）: 親・子 `BATCH` 行を別 txn で書き、一時の親子 1 組の親だけを DELETE して連鎖削除を kill 対象にする。
+//!   孤児 0 件、一時の組が「親のみ」「親子とも」「どちらも無い」のいずれか、存在しない親を指す子の INSERT が `23503`、既存 `id` の親の再挿入が `23505`。
 
 use std::io::Write as _;
 
@@ -1119,13 +1052,9 @@ fn verify_table(core: &EngineCore, ctx: &PolicyContext, table: &str) -> Result<(
     // 生存する各行の `code` 値は正引きエントリを持たなければならない
     // （`docs/design/unique-index.md`「正しさの不変条件」）。
     //
-    // 読み取り専用の事前検証（PR #1123 レビュー対応。Codex 指摘: 索引
-    // テーブル・マーカーが欠落していても、下の重複 INSERT プローブ自体が
-    // 書き込み経路の `ensure_tenant_index` を経由して索引を静かに再構築して
-    // しまうため、プローブは常に `23505` で拒否され欠落を見逃す）。プローブより
-    // 前に、マーカーと各行の正引きエントリを読み取るだけで検証し、書き込みは
-    // 一切行わない `verify_unique_index_read_only` を通す——ここで失敗すれば、
-    // クラッシュ後の索引復旧が壊れていることを、再構築に隠蔽されずに検出できる。
+    // 読み取り専用の事前検証。下の重複 INSERT プローブは書き込み経路の `ensure_tenant_index` で
+    // 欠落した索引を静かに再構築し、常に `23505` で拒否されて欠落を見逃すため、プローブの前に
+    // マーカーと各行の正引きエントリを読むだけで検証する。
     core.verify_unique_index_read_only(ctx, table)
         .map_err(|e| {
             format!("read-only unique index verification failed before duplicate probes: {e}")
