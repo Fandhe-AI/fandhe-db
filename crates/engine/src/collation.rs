@@ -1,31 +1,23 @@
-//! 列・式に付ける照合順序（`COLLATE`）の許可リストとカタログ表現（TABLE-28、Issue #1609・#1610）。
+//! 列・式に付ける照合順序（`COLLATE`）の許可リストとカタログ表現（TABLE-28）。
 //!
-//! SQL 表層（`sql::allowlist`）が構文段で照合名を解決し、`catalog` が列行の `param`
-//! フィールドへ保存・復元する際の共通語彙を提供する。
+//! SQL 表層（`sql::allowlist`）が構文段で照合名を解決し、`catalog` が列行の `param` フィールドへ保存・復元する際の共通語彙を提供する。
 //!
-//! Issue #1610 で、順序付けと索引のディスパッチ点（`ORDER BY`・`GROUP BY`・`DISTINCT` の
-//! キー抽出、`MIN`/`MAX`(TEXT)、スカラー二次索引の構築）を [`Collation`] の網羅 `match`
-//! （[`Collation::is_byte_order`]・[`Collation::compare`]・[`Collation::sort_key`]）経由に
-//! 結線した。実効照合は「明示 `COLLATE` → 列の照合 → 既定 [`Collation::DEFAULT`]」の順
-//! （[`Collation::effective`]）。結線していない経路（式の比較・JOIN・ウィンドウ・集合演算）は、
-//! バイト列順でない照合が加わった時点で `sql` 層の `require_wired_collation` が `0A000` で
-//! 拒否する（fail-closed）。等値だけの経路（`=`・DISTINCT/GROUP BY のグループ同一性・
-//! UNIQUE/FK の正準キー・JOIN の等値キー・集合演算の重複除去）は変更しない。deterministic な
-//! 照合では等値がバイト列の等値と一致する（[`Collation::compare`] の契約）ため、キーの符号化を
-//! 照合依存にする必要がない。
+//! 結線: 順序付けと索引のディスパッチ点（`ORDER BY`・`GROUP BY`・`DISTINCT` のキー抽出、`MIN`/`MAX`(TEXT)、
+//! スカラー二次索引の構築）は [`Collation`] の網羅 `match`（[`Collation::is_byte_order`]・[`Collation::compare`]・
+//! [`Collation::sort_key`]）経由。実効照合は「明示 `COLLATE` → 列の照合 → 既定 [`Collation::DEFAULT`]」の順
+//! （[`Collation::effective`]）。結線していない経路（式の比較・JOIN・ウィンドウ・集合演算）は、バイト列順でない
+//! 照合が加わった時点で `sql` 層の `require_wired_collation` が `0A000` で拒否する（fail-closed）。等値だけの経路
+//! （`=`・DISTINCT/GROUP BY のグループ同一性・UNIQUE/FK の正準キー・JOIN の等値キー・集合演算の重複除去）は、
+//! deterministic な照合では等値がバイト列の等値と一致する（[`Collation::compare`] の契約）ため照合依存にしない。
 //!
-//! ICU 照合（`und-x-icu`・`ja-x-icu`）は Issue #2190 で追加した。比較は ICU4X（`icu_collator`、
-//! `compiled_data` のため実行時 I/O なし）の比較器で行い、等しいと判定した値はバイト列順で
-//! 二次比較して全順序にする（deterministic collation）。ICU 名の解決は固定の許可リストとの
-//! 完全一致のみで、ライブラリの構築成否を受理の根拠にしない（決定事項 3）。ICU の照合が
-//! 結線されていない経路へ入った場合は `sql` 層の `require_wired_collation` が `0A000` で
-//! 拒否する（意味論の fail-open を作らない）。式の照合の導出と衝突（`42P21`／`42P22`）は
-//! `sql::udf_call` が担う。照合込みの索引（辞書の並びを索引の照合順にする・照合が異なる比較では
-//! 索引を使わない）は Issue #2191 で `sql::scalar_index` に結線した（[`Collation::same_order`]
-//! が使用可否の一致判定）。
+//! ICU 照合（`und-x-icu`・`ja-x-icu`）: 比較は ICU4X（`icu_collator`、`compiled_data` のため実行時 I/O なし）で行い、
+//! 等しいと判定した値はバイト列順で二次比較して全順序にする（deterministic collation）。ICU 名の解決は固定の
+//! 許可リストとの完全一致のみで、ライブラリの構築成否を受理の根拠にしない。式の照合の導出と衝突（`42P21`／`42P22`）は
+//! `sql::udf_call` が担う。照合込みの索引は `sql::scalar_index` が辞書の並びを索引の照合順にし、照合が異なる
+//! 比較では索引を使わない（使用可否は [`Collation::same_order`] で判定する）。
 //!
-//! 新しい照合を足すときは [`Collation`] へ variant を足す（ワイルドカード腕を使っていない
-//! ため、全ディスパッチ地点がコンパイルエラーで列挙される）。
+//! 新しい照合を足すときは [`Collation`] へ variant を足す（ワイルドカード腕が無いため、全ディスパッチ地点が
+//! コンパイルエラーで列挙される）。
 
 use std::borrow::Cow;
 use std::sync::LazyLock;

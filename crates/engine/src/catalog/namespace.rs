@@ -1,17 +1,15 @@
 //! SCHEMA（テナント内側の名前空間）のカタログと `CREATE SCHEMA`／`DROP SCHEMA` の Storage 水準の
-//! 実体（TABLE-27・TABLE-36 のポインタ・Issue #1713。親: #1711。設計記録:
-//! `docs/design/schema-tenant-namespace.md` D1・D2・D8・D9・D10）。
+//! 実体（TABLE-27・TABLE-36。設計記録: `docs/design/schema-tenant-namespace.md` D1・D2・D8・D9・D10）。
 //!
 //! 役割: テナントごとの SCHEMA 定義を専用カタログ表 [`SCHEMAS_TABLE`] へ永続化し、`sql::ddl` の
 //! `execute_create_schema`／`execute_drop_schema` が呼ぶ [`Storage::create_schema`]／
-//! [`Storage::drop_schema`] を提供する。後続の名前解決（#1714）・オブジェクトの SCHEMA 配置
-//! （#1717）は [`schema_id_in_txn`] と [`RelationKey`] を土台にする。
+//! [`Storage::drop_schema`] を提供する。名前解決とオブジェクトの SCHEMA 配置は [`schema_id_in_txn`] と
+//! [`RelationKey`] を土台にする。
 //!
-//! 既存データの不変（Issue #1713 の受け入れ条件）: `public` は**仮想 SCHEMA**で行を持たない。
-//! 既存のカタログキー（裸の名前）・`user_rows/{name}`・台帳キーは書き換えず、格納形式の版も
-//! 上げない。[`SCHEMAS_TABLE`]／[`SCHEMA_ID_COUNTER_TABLE`] は最初の `CREATE SCHEMA` まで作らない
-//! （遅延作成。存在判定は読み取り専用オープンで行う）ため、SCHEMA を一度も使わない DB の
-//! ファイル構成は変わらない。
+//! 既存データの不変: `public` は仮想 SCHEMA で行を持たない。既存のカタログキー（裸の名前）・
+//! `user_rows/{name}`・台帳キーは書き換えず、格納形式の版も上げない。[`SCHEMAS_TABLE`]／
+//! [`SCHEMA_ID_COUNTER_TABLE`] は最初の `CREATE SCHEMA` まで作らない（遅延作成。存在判定は読み取り専用
+//! オープンで行う）ため、SCHEMA を一度も使わない DB のファイル構成は変わらない。
 //!
 //! テナント境界（P0）: キーの先頭を `tenant_id` にし、他テナントの行は構造上引けない。存在判定は
 //! `(tenant_id, name)` の 1 回 get だけで、他テナントにしか無い名前は存在しない名前と同じ

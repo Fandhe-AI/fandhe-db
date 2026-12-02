@@ -1,23 +1,18 @@
-//! 権限（ACL）カタログのスキーマと保存形式、および Storage 水準の読み書き（SQL-40 のポインタ、Issue #1961。
-//! 設計記録: `docs/design/role-privilege-model.md` の D5・D12）。
+//! 権限（ACL）カタログのスキーマと保存形式、および Storage 水準の読み書き（SQL-40。設計記録:
+//! `docs/design/role-privilege-model.md` の D5・D12）。
 //!
-//! 役割: 後続の `GRANT`／`REVOKE`（#1965・#2234・#2235）が書き、権限検査ゲート（#1966〜#1969）が読む付与の
-//! 永続化層だけを担う。本ファイルは検査をしない。`catalog.rs` の relation（表・ビュー・matview）の DROP・
-//! 改名・列の DROP・改名は、同じ write txn の中で本ファイルの `*_in_txn` を呼び、名前をキーにした付与が
-//! 同名の再作成へ引き継がれる fail-open を作らない。
+//! 役割: `GRANT`／`REVOKE` が書き、権限検査ゲートが読む付与の永続化層だけを担い、検査はしない。
+//! `catalog.rs` の relation（表・ビュー・matview）の DROP・改名・列の DROP・改名は、同じ write txn の中で
+//! 本ファイルの `*_in_txn` を呼び、名前をキーにした付与が同名の再作成へ引き継がれる fail-open を作らない。
 //!
 //! キー設計: [`ACL_TABLE`] の `(tenant_id, object_kind, object_key, column, grantee_id, grantor_id)`。先頭が
 //! `tenant_id` なので他テナントの行は構造上引けない。`object_kind` は 1=表（ビュー・matview を含む relation）・
-//! 2=列・3=スキーマ・4=シーケンス・5=関数。`object_key` は表・列では relation キー、スキーマ・シーケンス・
-//! 関数では内部 ID の 10 進正規形（ID は再利用されないため、作り直しても古い付与を拾わない）。`column` は列の
-//! 種別だけが識別子を持ち、他では空文字列。`grantee_id` の 0 は PUBLIC（同じテナントのロール全体）の予約 ID、
-//! `grantor_id` の 0 は破損（ロール blob・メンバーシップのキーと違い、ID 0 を受理するのは `grantee_id` だけ）。
+//! 2=列・3=スキーマ・4=シーケンス・5=関数。`object_key` は表・列では relation キー、他では内部 ID の 10 進
+//! 正規形（ID は再利用されないため、作り直しても古い付与を拾わない）。`column` は列の種別だけが識別子を持ち、
+//! 他では空文字列。`grantee_id` の 0 は PUBLIC（同じテナントのロール全体）の予約 ID、`grantor_id` の 0 は破損。
 //!
-//! 既知の制約: relation 単位の掃除は名前をキーにした行が全テナントに散るため、ACL 表を全件走査する（計算量は
-//! ACL の総件数に比例）。逆引き索引の追加は #1965 以降の判断とする。
-//!
-//! 既存データの不変: [`ACL_TABLE`] は最初の書き込みまで作らない（遅延作成。読み取りの `TableDoesNotExist` は
-//! 0 件と扱い、掃除も表が無ければ何もしない）。
+//! 既知の制約: relation 単位の掃除は名前をキーにした行が全テナントに散るため ACL 表を全件走査する（総件数に比例）。
+//! 遅延作成: [`ACL_TABLE`] は最初の書き込みまで作らない（読み取りの `TableDoesNotExist` は 0 件、掃除は何もしない）。
 //!
 //! fail-closed: 許可集合の外のビット・`grant_options` が `privileges` の部分集合でない値・`privileges` が 0 の値・
 //! 未知の版やタグ・切断・末尾の余りは固定文言の `CorruptSchema`。エラーに blob の断片・tenant_id を含めない。

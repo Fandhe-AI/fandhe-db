@@ -1,34 +1,22 @@
-//! MATERIALIZED VIEW のカタログ定義と文脈単位の実体ストア（TABLE-42 (2) のポインタ・
-//! Issue #1663。親: #1662）。
+//! MATERIALIZED VIEW のカタログ定義と文脈単位の実体ストア（TABLE-42 (2)）。
 //!
-//! 役割: マテリアライズドビュー（以下 matview）を、通常のビュー（`VIEWS_TABLE`）とは別の
-//! 専用カタログ表 [`MATERIALIZED_VIEWS_TABLE`] に保持し、問い合わせ結果の実体を
-//! **文脈（[`PolicyContext`]）ごとに** redb 上へ確保する。PostgreSQL は 1 つの実体を全読者へ
-//! 返すが、本 DB は行単位のテナント境界を保つため、実体を文脈キー（[`ContextKey`]）で分けて持つ。
+//! 役割: matview を、通常のビュー（`VIEWS_TABLE`）とは別の専用カタログ表 [`MATERIALIZED_VIEWS_TABLE`] に
+//! 保持し、問い合わせ結果の実体を文脈（[`PolicyContext`]）ごとに redb 上へ確保する。PostgreSQL は 1 つの
+//! 実体を全読者へ返すが、本 DB は行単位のテナント境界を保つため、実体を文脈キー（[`ContextKey`]）で分ける。
 //!
-//! 専用表にした理由: `VIEWS_TABLE` の読み手（`sql::view::resolve_from` など）は「その場で
-//! 展開できるビュー」を前提にしており、matview を混ぜると未実体化なのにビューとして展開
-//! される。専用表なら既存の読み手からは matview が存在しない名前（`42P01`）に見え、
-//! 後続 Issue が配線するまで fail-closed のまま保てる。代わりに名前空間の衝突検査は
-//! 呼び出し元（`catalog.rs` の各 DDL）が [`Storage`] の write txn 内で併記する。
+//! 専用表の理由: `VIEWS_TABLE` の読み手は「その場で展開できるビュー」を前提にするため、混ぜると未実体化の
+//! matview がビューとして展開される。専用表なら既存の読み手には存在しない名前（`42P01`）に見え fail-closed を
+//! 保てる。名前空間の衝突検査は呼び出し元（`catalog.rs` の各 DDL）が [`Storage`] の write txn 内で併記する。
 //!
-//! 呼び出し関係: 本モジュールの API はすべて `pub(crate)`。SQL 表層（`CREATE MATERIALIZED
-//! VIEW`・`REFRESH`・`FROM <matview>` の読み取り配線と `55000` への写像）は `sql::ddl`・
-//! `core.rs` が担い、本モジュールは Storage 水準の土台（定義・実体・索引宣言・DROP）を提供する。
+//! 索引: matview への `CREATE [UNIQUE] INDEX` は `INDEX_CATALOG_TABLE` へ `IndexDef { table: <matview 名> }` として
+//! 宣言するだけで物理構造は持たない（読み取りは実体全体を外側処理に渡すため結果は変わらない）。UNIQUE は文脈
+//! （[`ContextKey`]）ごとに強制する（NULL は distinct）。強制箇所は `CREATE UNIQUE INDEX` 時の既存実体の走査と
+//! 書き込みプリミティブ（[`write_entities_in_txn`]・[`write_context_entity_in_txn`]）の 2 つ。重複時の
+//! `UniqueConstraintViolation` はテナント・値・件数を含まない固定文言。
 //!
-//! 索引（TABLE-42 (5)(6)・Issue #1667）: matview への `CREATE [UNIQUE] INDEX` は表と同じ
-//! `INDEX_CATALOG_TABLE` へ `IndexDef { table: <matview 名> }` として宣言し、**物理構造は持たない**
-//! （matview の読み取りは実体全体を外側処理に渡すため、索引の有無で結果は変わらない）。UNIQUE は
-//! **文脈（[`ContextKey`]）ごと**に一意性を強制する（表の一意索引がテナント単位で判定するのと
-//! 同じ規約。NULL は distinct）。強制箇所は `CREATE UNIQUE INDEX` 時の既存実体の走査と、実体の
-//! 書き込みプリミティブ（[`write_entities_in_txn`]・[`write_context_entity_in_txn`]）の 2 つで、
-//! REFRESH が共通プリミティブを通る限り索引との整合（同一 txn・失敗時は旧実体が残る）が保たれる。
-//! 重複時のエラー（`UniqueConstraintViolation`）はテナント・値・件数を含まない固定文言。
-//!
-//! テナント境界（P0）: 実体の読み取りは、渡された `&PolicyContext` から導いたキーに
-//! **完全一致**する実体だけを返す。「全文脈を読む」API は作らない。キーには許可可視性の
-//! 集合も含め、`Public` のみの文脈が `Private` 込みで評価された実体を読む経路を構造的に塞ぐ。
-//! 実体のない文脈は `Ok(None)`（未実体化）で、他テナントの有無・件数は観測できない。
+//! テナント境界（P0）: 実体の読み取りは、渡された `&PolicyContext` から導いたキーに完全一致する実体だけを返す。
+//! 「全文脈を読む」API は作らない。キーには許可可視性の集合も含め、`Public` のみの文脈が `Private` 込みで評価された
+//! 実体を読む経路を塞ぐ。実体のない文脈は `Ok(None)` で、他テナントの有無・件数は観測できない。
 //! 破損（件数不一致・ヘッダのテナント不一致など）は行を 1 件も返さず `CorruptSchema`。
 
 use crate::storage::change_log::CaptureWriteTxn as _;

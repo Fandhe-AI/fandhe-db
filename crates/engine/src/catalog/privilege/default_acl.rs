@@ -1,21 +1,19 @@
-//! 既定権限（`ALTER DEFAULT PRIVILEGES`）のカタログ（SQL-40・RLS-12 のポインタ、Issue #2237。設計記録:
+//! 既定権限（`ALTER DEFAULT PRIVILEGES`）のカタログ（SQL-40・RLS-12。設計記録:
 //! `docs/design/role-privilege-model.md` §19・D7）。
 //!
 //! 役割: 「この文の実行より後に作られるオブジェクト」の初期 ACL に適用する既定権限を、PostgreSQL の
-//! `pg_default_acl` 相当として永続化する。書き込み（[`Storage::apply_default_acl_changes`]）は
-//! `sql::default_privileges_ddl` が、作成時の適用（`apply_default_acl_to_*_in_txn`）は表・ビュー・matview・
-//! 関数・SCHEMA・SEQUENCE の作成本体（`owner.rs` の所有者予約と同じ write txn）が呼ぶ。読み取り側の権限検査
-//! （`object_privileges_in_txn` 等）は既存の ACL 表だけを見るため変更しない。既存のオブジェクトには作用しない。
+//! `pg_default_acl` 相当として永続化する。書き込みは [`Storage::apply_default_acl_changes`]
+//! （`sql::default_privileges_ddl` が呼ぶ）、作成時の適用は `apply_default_acl_to_*_in_txn`（各オブジェクトの
+//! 作成本体が `owner.rs` の所有者予約と同じ write txn で呼ぶ）。権限検査側は既存の ACL 表だけを見る。
+//! 既存のオブジェクトには作用しない。
 //!
 //! キー設計: [`DEFAULT_ACL_TABLE`] は `(tenant_id, role_id, schema_id, object_kind, grantee_id)` → blob
 //! （版 1・`privileges u16`・`grant_options u16`）。`role_id` は対象ロール（作成者＝所有者）、`schema_id` の 0 は
 //! 「全体（`IN SCHEMA` なし）」、`object_kind` は ACL と同じ 1=表・3=スキーマ・4=シーケンス・5=関数、
 //! `grantee_id` の 0 は PUBLIC。先頭が `tenant_id` なので他テナントの行は構造上引けない。PostgreSQL と同じく
-//! 差分ではなく「結果の ACL」を保存する。所有者自身を付与先とする行は保存しない（所有者は暗黙に全権限を持つ。
-//! 既知の差）。[`DEFAULT_ACL_INIT_TABLE`] は関数の全体エントリが組み込みの既定（PUBLIC が EXECUTE）を置き換えた
-//! ことの印（`acl_init` と同じ発想。他の種別の組み込みの既定は空で、印は要らない）。
-//!
-//! 既存データの不変: 2 表とも最初の書き込みまで作らない（遅延作成。読み取りの `TableDoesNotExist` は 0 件）。
+//! 差分ではなく「結果の ACL」を保存し、所有者自身を付与先とする行は保存しない（所有者は暗黙に全権限を持つ）。
+//! [`DEFAULT_ACL_INIT_TABLE`] は関数の全体エントリが組み込みの既定（PUBLIC が EXECUTE）を置き換えたことの印。
+//! 2 表とも最初の書き込みまで作らない（遅延作成。読み取りの `TableDoesNotExist` は 0 件）。
 //!
 //! fail-closed: 未知の版・許可集合の外のビット・部分集合違反・0 の権限・所有者を付与先とする行・切断・末尾の
 //! 余りは固定文言の `CorruptSchema`。エラーに blob の断片・tenant_id を含めない。件数上限・組み合わせ上限は
