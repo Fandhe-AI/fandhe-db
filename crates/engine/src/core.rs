@@ -7372,12 +7372,14 @@ impl EngineCore {
         let none_baseline: Option<Vec<crate::sql::exec::ColumnMeta>> = None;
         let old_columns = match stamp.columns.as_ref() {
             Some(c) => c,
-            // Issue #3827: `UPDATE ... FROM` も同じ扱い。DDL の前に Parse した文は同じ Tx で作る表・足す列を解決できず基準が
+            // Issue #3827・#3828: `UPDATE ... FROM`・`DELETE ... USING` も同じ扱い。DDL の前に Parse した文は同じ Tx で作る表・足す列を解決できず基準が
             // 無いことがあるが、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`RETURNING` つきは `0A000`）。
             None if insert_select_writer.is_some()
                 && matches!(
                     reparsed.dummy_parsed,
-                    ParsedSql::InsertSelect(_) | ParsedSql::UpdateFrom(_)
+                    ParsedSql::InsertSelect(_)
+                        | ParsedSql::UpdateFrom(_)
+                        | ParsedSql::DeleteUsing(_)
                 )
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {

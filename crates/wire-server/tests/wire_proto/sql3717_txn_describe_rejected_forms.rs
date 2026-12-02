@@ -5,7 +5,8 @@
 //! DDL を積んでいない Tx では従来どおり RowDescription を返す。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を、Issue #3827 で拡張クエリ（Describe・Bind・Execute）も受理した
-//! （下の `extended_update_from_is_accepted_after_ddl`）。残る 3 形の Describe(S)・Bind は拒否のまま（受け皿は #3691）。
+//! （下の `extended_update_from_is_accepted_after_ddl`）。`DELETE ... USING`（実表のみ）も Issue #3828 で同じく受理した
+//! （`extended_delete_using_is_accepted_after_ddl`）。残る 2 形（`MERGE`・データ変更 CTE）の Describe(S)・Bind は拒否のまま（受け皿は #3829・#3691）。
 
 use crate::common;
 use crate::temp_db;
@@ -20,7 +21,6 @@ use common::*;
 
 const FORMS: &[&str] = &[
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body RETURNING t.id",
-    "DELETE FROM t USING u WHERE t.id = u.id",
     "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d",
 ];
 
@@ -102,7 +102,7 @@ fn begin_with_ddl(stream: &mut std::net::TcpStream) {
     );
 }
 
-// tracked: #3691
+// tracked: #3691, #3829
 #[test]
 fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -118,7 +118,7 @@ fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     }
 }
 
-// tracked: #3691
+// tracked: #3691, #3829
 #[test]
 fn bind_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -486,6 +486,133 @@ fn extended_update_from_is_rolled_back_with_the_transaction() {
     assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
+// Issue #3828: DDL 済みの Tx の `DELETE ... USING` も拡張クエリ（Parse → Describe(S) → Bind → Describe(P) → Execute）を受理する。
+// DDL の後に Parse した文・DDL の前に Parse した文の両方で、同じ Tx で足した列を使え、削除は COMMIT で公開される。
+#[test]
+fn extended_delete_using_is_accepted_after_ddl() {
+    for parse_before_ddl in [false, true] {
+        let (mut stream, _guard) = connect();
+        expect_tag(
+            &mut stream,
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE",
+            b'I',
+        );
+        expect_tag(
+            &mut stream,
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+            "CREATE TABLE",
+            b'I',
+        );
+        expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+        // DDL の前に Parse できるのは、足す列を指さない文だけ（列は DDL の後に解決される）。
+        let sql = if parse_before_ddl {
+            "DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id"
+        } else {
+            "DELETE FROM t USING u WHERE t.id = u.id AND t.extra IS NULL RETURNING t.extra"
+        };
+        if parse_before_ddl {
+            ext_parse(&mut stream, "s", sql);
+        }
+        expect_tag(
+            &mut stream,
+            "ALTER TABLE t ADD COLUMN extra TEXT;",
+            "ALTER TABLE",
+            b'T',
+        );
+        seed_rows_in_tx(&mut stream);
+        if !parse_before_ddl {
+            ext_parse(&mut stream, "s", sql);
+        }
+        send_describe_statement(&mut stream, "s");
+        send_length_prefixed_message(&mut stream, b'B', &bind_body("", "s"));
+        send_describe_portal(&mut stream, "");
+        send_execute_portal(&mut stream, "");
+        send_sync(&mut stream);
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b't', "ParameterDescription");
+        let expected = if parse_before_ddl { "id" } else { "extra" };
+        assert_eq!(
+            read_row_description(&mut stream),
+            vec![expected.to_string()],
+            "describe(S) parse_before_ddl={parse_before_ddl}"
+        );
+        let (kind, body) = read_message(&mut stream);
+        assert_eq!(
+            kind,
+            b'2',
+            "BindComplete: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            read_row_description(&mut stream),
+            vec![expected.to_string()],
+            "describe(P) parse_before_ddl={parse_before_ddl}"
+        );
+        let (kind, _) = read_message(&mut stream);
+        assert_eq!(kind, b'D', "DataRow");
+        assert_eq!(read_command_complete(&mut stream), "DELETE 1");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+        expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+        // 削除が公開される（行は 0 件）。
+        send_simple_query(&mut stream, "SELECT id FROM t;");
+        assert_eq!(read_row_description(&mut stream), vec!["id".to_string()]);
+        assert_eq!(read_command_complete(&mut stream), "SELECT 0");
+        assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+    }
+}
+
+// Issue #3828: ROLLBACK では拡張クエリの削除も DDL も残らない。
+#[test]
+fn extended_delete_using_is_rolled_back_with_the_transaction() {
+    let (mut stream, _guard) = connect();
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-drb-t';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(
+        &mut stream,
+        "INSERT INTO u (id, body) VALUES (1, 'ua') USING OPERATION_ID 'wire-drb-u';",
+        "INSERT 0 1",
+        b'I',
+    );
+    expect_tag(&mut stream, "BEGIN;", "BEGIN", b'T');
+    expect_tag(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT;",
+        "ALTER TABLE",
+        b'T',
+    );
+    ext_parse(&mut stream, "s", "DELETE FROM t USING u WHERE t.id = u.id");
+    send_length_prefixed_message(&mut stream, b'B', &bind_body("", "s"));
+    send_execute_portal(&mut stream, "");
+    send_sync(&mut stream);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'2', "BindComplete");
+    assert_eq!(read_command_complete(&mut stream), "DELETE 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+    send_simple_query(&mut stream, "SELECT body FROM t;");
+    assert_eq!(read_row_description(&mut stream), vec!["body".to_string()]);
+    let row = read_data_row(&mut stream);
+    assert_eq!(row.first(), Some(&Some("a".to_string())), "{row:?}");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
+}
 /// 対照: DDL を積んでいない Tx では、`RETURNING` つきの形は従来どおり RowDescription を返す。
 #[test]
 fn describe_statement_still_returns_columns_without_ddl() {
