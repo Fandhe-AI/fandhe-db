@@ -3346,7 +3346,7 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 
 - **変更**: `txn_ddl::check_post_ddl_copy` が入口と方向（`PostDdlCopyEntry`）を受け取る。`dropped`（表・索引・ビューの DROP）の Tx を開けるのは、簡易クエリの開始（`begin_copy_in_txn_unscrubbed`）で字句列から `COPY <名前> [(<列>)] FROM` と肯定的に確定できたときだけ。トリガは #3770 と同じ規則で、commit 時の実行本体（`commit_copy_in_txn_in_session` → `enter_for_copy_commit` の重ね見の下）で発火する。
 - **ゲートの分割**: (1) 入口の肯定判定 `is_copy_from_stdin_form`（未解決の字句列。修飾名は `QualifiedIdent` のまま読む。字句解析の失敗・`COPY (` の問い合わせ形・未知の形は偽）。解決済みの字句列を前提とする `is_copy_to_statement` の否定では、修飾名の `COPY ... TO` が通る（fail-open）ため使わない。(2) 拡張クエリは `arm_copy_target` が `Extended` を渡し、`dropped` は従来どおり `0A000`（受け皿は親 #3694）。(3) 多重防御として、開始が `from_stdin` でないのに `dropped` の Tx で通った場合は結果を返さず固定文言の `0A000` にする。
-- **残した拒否**: `dropped` の `COPY ... TO`（#3774）・拡張クエリの `dropped`（#3694）・`removed`（所有 SEQUENCE・matview を道連れにした DROP。#3787）・SCHEMA 配下の DROP（#3700）・権限等の guarded（#3713）は、固定文言の `0A000` のまま（名前・存在を含めない）。
+- **残した拒否**: `dropped` の `COPY ... TO` は #3774 で受理（方向の字句判定 `is_copy_from_stdin_form` はそこで撤去）。拡張クエリの `dropped`（#3694）・`removed`（所有 SEQUENCE・matview を道連れにした DROP。#3787）・SCHEMA 配下の DROP（#3700）・権限等の guarded（#3713）は、固定文言の `0A000` のまま（名前・存在を含めない）。
 - **実測**: `dropped` の Tx の `COPY FROM` は、DDL を先に確定させた世界のオラクルと、件数・SQLSTATE・Tx の状態・終端後の行が一致する。消えた表・ビューへの `COPY FROM` は `42P01`。`search_path = public, s` で `public.t` を DROP した後の `COPY t` は、オラクルと同じく後順位の `s.t` へ解決する（同じ Tx で作った `public.t` へ書く場合は `s.t` は不変）。一時表への `COPY FROM` は `dropped` でない DDL 済みの Tx と同じ経路を通る（専用のテストは未実装）。
 - **走査コスト**: `enter_for_copy_commit` は `path_active = true` の定数のまま。`dropped` の Tx では `may_lose_views` が真になり、commit 区間ごとに非表の関係のキーの走査が 1 回走る。応答は変わらず、差は走査コストと中断の確認点の数だけ。
 - **テナント境界・権限**: guarded・SCHEMA の DDL の拒否は変えない。他テナントの SCHEMA を指す `COPY` の SQLSTATE・文言は、誰も持たない世界と一致する。未コミットの行・監査行は別テナントに見えない。
@@ -3387,3 +3387,17 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **guarded・`schema_changed` の印**: トリガ・関数・権限・ポリシーの DDL の後と SCHEMA の DDL の後は、起点の文が本体より前に `check_post_ddl_statement` で閉じる（#3713・#3700）。固定は `sql3737_boundary_texts` の `statements_after_trigger_privilege_role_and_schema_ddl_stay_closed` と `sql3737_function_replace` が担い、本変更では足さない。
 - **テナント境界・権限**: 権限ゲート・RLS・テナント境界の検査は変えていない（src 無変更）。固定文言は名前・件数を含まない。
 - **対象外**: ビュー経由の読み取りの受理（#3769）、トリガ・関数・権限・ポリシーの定義変更の後の本体の読み取りと `defer_not_null_scope_for_update`（#3713）、SCHEMA の DDL の後（#3700・#3699）、PL/pgSQL の本体の式位置の `nextval`・`setval`（#3763）、`DO`・ルーチンと非トリガ系の `tracked: #3533`（WHERE のルーチン呼び出し・引用付きの予約語の名前）（#3729）、DROP SEQUENCE の後の参照（#3779）、`removed` 印の形の後の参照（#3693）、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` のトリガ発火と `check_post_ddl_triggers` の撤去（#3692）、PG17 の実機照合（#3698）。
+
+## #3774 の実装記録（`dropped` の Tx の `COPY ... TO STDOUT`。簡易クエリのみ。SQL-80 のポインタ。親 #3694）
+
+- **変更**: `txn_ddl::check_post_ddl_copy` から `dropped` の条件と入口・方向の引数（`PostDdlCopyEntry`）を撤去した。簡易クエリの `dropped` の Tx は、`COPY ... FROM`（#3773）も `COPY ... TO` も受理する。判定は `has_ddl`・guarded・`schema_changed`・`removed`・`schema_relations_dropped` の順のままで、固定文言も変えない。
+- **拡張クエリの拒否の移設**: 拡張クエリの `dropped` は、入口 `arm_copy_target` が `check_post_ddl_copy` の後に `check_extended_copy_after_drop` を呼んで閉じる（文言・順序は不変。guarded と重なった Tx は guarded の文言が先）。固定文言は `POST_DDL_COPY_UNSUPPORTED` に一元化した。受け皿は親 #3694。
+- **撤去したもの**: 方向の字句判定 `is_copy_from_stdin_form`（と単体テスト）と、実行後の多重防御（`!from_stdin && ddl_dropped`）。後者を残すと `COPY TO` は走査の後に `0A000` になる。方向を見る必要が無くなったため、否定形が修飾名で fail-open になる問題も構造上消えた。
+- **読み取り源**: `COPY TO` は読み取りで、トリガ・外部キーに関わらない。DDL 済みの Tx は常に writer を持つので、検証・走査とも共有 write txn（`TxnReadSource::Writer`）と重ね見（`TxnCatalogOverlayScope`）を読み、消えた表・ビューは「無い」（`42P01`）になる。`TxnReadSource::Committed` × `has_ddl` は到達しない不変条件だが、確定済みカタログを読む fail-open を塞ぐため、検証の段に `COPY FROM` 側と対称な fail-closed（`Internal`）の腕を足した。
+- **V4（世代キャッシュ）**: write txn は `ReadSource::snapshot()` が `None` で、世代を鍵にするキャッシュ（`visible_cache`・`arena_cache`・`scalar_index`）を素通りする。集計形（`COPY (SELECT count(*) ...) TO`）で、索引を DROP した Tx の結果を ROLLBACK した後に、別セッションが世代を再利用する commit をしても、確定済みの内容のままであることを固定した。
+- **中断（`57014`）の確認点**: `COPY s.t TO STDOUT` の確認点は DDL 済みの Tx で 4 回・poll 1 回、DDL を先に確定させた世界で 3 回・1 回（集計形は 2 回・2 回と 1 回・1 回）。DDL 済みの Tx は重ね見を張るぶん確認点が多い。どの位置・poll・期限切れでも `57014`・`Failed`・`ROLLBACK TO` で復帰し、復帰後に同じ文が通る。wire の「出力中」は、結果が `begin_copy_in_txn_armed` で実体化済み（`ImplicitFinal` は `CopyOutResponse` の前に commit）のため、engine の確認点で代表させた。
+- **実測**: 3 種の DROP × 形（表・列リスト・`WITH` オプション・問い合わせ形・集計形）で、比較対象の世界と結果・タグ・Tx の状態・終端後の状態が一致する。消えた表・ビューは `42P01`、残るビューは `42809`。ビューを読む問い合わせ形（`COPY (SELECT ... FROM <view>) TO`）は DDL の有無によらず受理。一時表（Tx の前に session で作ったもの）の `COPY TO` も一致する。
+- **残した拒否**: 拡張クエリの `dropped`（#3694）・`removed`（#3787）・SCHEMA 配下の DROP と SCHEMA の DDL（#3700）・権限等の guarded（#3713）は固定文言の `0A000` のまま。文言は対象の有無で一致する。
+- **テナント境界**: 走査は自テナントの行に絞る（読み取り源が write txn でも同じ）。他テナントの行・SCHEMA の有無で alice の応答は変わらず、未コミットの変更は別セッション・別テナントから見えない。
+- **テスト**: `crates/engine/tests/sql_t40_up/sql3774_txn_dropped_copy_to.rs`（形の表駆動、同 Tx の行、消えた表・ビュー、`search_path`、一時表、巻き戻し、可視性、3 テナント、V4、中断、残る拒否）と `crates/wire-server/tests/wire_proto/sql3774_txn_dropped_copy_to.rs`（psql 形、csv のバイト列、`42P01`、暗黙 Tx、拡張クエリの拒否）。`sql3550_txn_explain_copy.rs`・`sql3773_txn_dropped_copy_from.rs` の `tracked: #3774` を受理側へ更新した。`sql3737_common::copy_in` が `COPY TO` の結果を簡約表示する。
+- **対象外**: 拡張クエリの `COPY`（親 #3694）、`removed`（#3787）、SCHEMA・権限の DDL の後（#3700・#3713）。

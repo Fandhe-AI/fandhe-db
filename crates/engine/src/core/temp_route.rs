@@ -1767,8 +1767,9 @@ impl EngineCore {
         }
         if is_copy {
             super::txn_ddl::check_prepared_portal_after_ddl(session, txn, prepared, parsed)?;
-            // 拡張クエリは `dropped` で拒否のまま（Issue #3773 は簡易クエリの `COPY FROM` だけ。受け皿は親 #3694）。
-            super::txn_ddl::check_post_ddl_copy(txn, super::txn_ddl::PostDdlCopyEntry::Extended)?;
+            super::txn_ddl::check_post_ddl_copy(txn)?;
+            // 拡張クエリは `dropped` で拒否のまま（簡易クエリは #3773・#3774 で受理。受け皿は親 #3694）。
+            super::txn_ddl::check_extended_copy_after_drop(txn)?;
         }
         // 宛先の再計算は、Bind 時の記録と同じ読み取り源（DDL 済みの Tx では write txn 上の重ね見）で行う。重ね見の無い
         // 区間で引くと、同じ Tx で作った表が見えず Bind 時と食い違う（偽の `0A000`・`42P01`）。張れなければ拒否する。

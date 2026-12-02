@@ -33620,43 +33620,6 @@ pub(crate) fn is_copy_to_statement(tokens: &[Token]) -> bool {
     }
 }
 
-/// 未解決の `COPY` 文の字句列（`tokenize_marked` の直後。修飾名が `QualifiedIdent` のまま残る）が
-/// `COPY <名前> [(<列>, ...)] FROM ...` 形かを肯定形で判定する（Issue #3773。SQL-80 のポインタ）。
-/// `EngineCore::begin_copy_in_txn_unscrubbed` が、`dropped` の Tx の `COPY` を `COPY FROM` に限って受理するための
-/// 入口ゲートに使う。[`is_copy_to_statement`] は解決済みの字句列が前提で、修飾名の `COPY ... TO` を TO と
-/// 見なさないため、その否定は fail-open になる。このため FROM と確定できた形だけを真にし、字句解析の失敗・
-/// 問い合わせ形（`COPY (`）・未知の形はすべて偽にする（fail-closed）。
-pub(crate) fn is_copy_from_stdin_form(sql: &str) -> bool {
-    let Ok(tokens) = crate::sql::lexer::tokenize_marked(sql) else {
-        return false;
-    };
-    let Some((Token::Ident(first), rest)) = tokens.split_first() else {
-        return false;
-    };
-    if !first.eq_ignore_ascii_case("COPY") {
-        return false;
-    }
-    let after_name = match rest.split_first() {
-        Some((
-            Token::Ident(_)
-            | Token::QualifiedIdent { .. }
-            | Token::QuotedNull(_)
-            | Token::QuotedBoolWord(_),
-            tail,
-        )) => tail,
-        _ => return false,
-    };
-    let after_cols = if matches!(after_name.first(), Some(Token::Punct('('))) {
-        match split_parenthesized(after_name) {
-            Ok((_, after)) => after,
-            Err(_) => return false,
-        }
-    } else {
-        after_name
-    };
-    matches!(after_cols.first(), Some(Token::Keyword(Keyword::From)))
-}
-
 pub(crate) fn validate_copy_tokens(
     tokens: &[Token],
     lookup: &impl TableLookup,
@@ -34018,36 +33981,6 @@ fn parse_update_form_shape_inner(
 
 #[cfg(test)]
 mod tests {
-    /// Issue #3773: `is_copy_from_stdin_form` は FROM と確定できた形だけを真にする（fail-closed）。
-    #[test]
-    fn copy_from_stdin_form_is_positive_only() {
-        use super::is_copy_from_stdin_form as f;
-        for ok in [
-            "COPY t FROM STDIN",
-            "copy t (a, b) from stdin",
-            "COPY public.t FROM STDIN;",
-            "COPY s.t (a) FROM STDIN WITH (FORMAT csv)",
-            "COPY \"null\" FROM STDIN",
-            "COPY t FROM STDIN USING OPERATION_ID 'x'",
-        ] {
-            assert!(f(ok), "{ok}");
-        }
-        for ng in [
-            "COPY t TO STDOUT",
-            "COPY public.t TO STDOUT",
-            "COPY s.t (a) TO STDOUT",
-            "COPY (SELECT 1) TO STDOUT",
-            "COPY t (a",
-            "COPY t",
-            "COPY",
-            "SELECT 1",
-            "COPY 'x",
-            "",
-        ] {
-            assert!(!f(ng), "{ng}");
-        }
-    }
-
     /// SQL-66・Issue #1921: 保存形（`render_tokens` の出力）を `tokenize_rendered` で再字句解析して
     /// 再パースした本体が、作成時にパースした式と等しい（再接続後の content hash 安定性の前提）。
     #[test]
