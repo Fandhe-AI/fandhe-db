@@ -1,28 +1,19 @@
-//! 凍結済み HNSW グラフの CSR（Compressed Sparse Row）表現（Issue #494・親
-//! #402。ポインタ: `docs/design/hnsw-index.md` §14）。
+//! 凍結済み HNSW グラフの CSR（Compressed Sparse Row）表現（`docs/design/hnsw-index.md` §14）。
 //!
-//! `super::HnswIndex` は構築完了後、可変長ビルダー表現
-//! （[`super::GraphBuilder`]。ノードごとに `Vec<Vec<u32>>` を個別確保する）を
-//! 1 回だけ本モジュールの [`CsrGraph`] へ平坦化する（[`super::HnswIndex::
-//! freeze_from`] 参照）。構築中（並列構築・`repair_reachability` の
-//! `connect`／`shrink_links` による可変長 in-place 更新）は本モジュールに
-//! 一切関与しない——「構築中は可変長を維持し、修復完了後に 1 回だけ CSR へ
-//! 平坦化する」2 相構成の後半のみを担う。
+//! `super::HnswIndex` は構築完了後に可変長ビルダー表現（[`super::GraphBuilder`]）を
+//! 1 回だけ [`CsrGraph`] へ平坦化する（[`super::HnswIndex::freeze_from`] 参照）。
+//! 構築中の可変長更新には関与しない。
 //!
 //! # レイアウト
 //!
-//! ノード昇順 → レベル昇順（各ノード `level_of(node)+1` 個のレベル分）に
-//! 連結する exact-length・パディングなしの CSR。各リスト内の要素順は
-//! [`super::GraphBuilder`] が持っていた順序をそのまま保持し、並べ替え・
-//! ソートは一切行わない（同点境界の探索集合を変えないため。決定性ガード
-//! `scripts/check_sort_determinism.sh` の対象外だが同じ理由で本モジュールも
-//! ソートしない）。
+//! ノード昇順 → レベル昇順（各ノード `level_of(node)+1` 個）に連結する、パディングなしの CSR。
+//! 各リスト内の要素順は [`super::GraphBuilder`] の順序をそのまま保持し、ソートしない
+//! （同点境界の探索集合を変えないため）。
 //!
 //! - `levels: Vec<u8>`（長さ `n`）: 各ノードのレベル。
-//! - `node_base: Vec<u32>`（長さ `n+1`）: `node_base[i]` はノード `i` の
-//!   (node, level) エントリが `offsets`／`links` 上で始まる位置。
+//! - `node_base: Vec<u32>`（長さ `n+1`）: ノード `i` のエントリが `offsets` 上で始まる位置。
 //! - `offsets: Vec<u32>`（長さ `node_base[n]+1`）: `offsets[node_base[node]+level]`
-//!   ..`offsets[node_base[node]+level+1]` が `links` 上の該当区間。
+//!   ..`+1` が `links` 上の該当区間。
 //! - `links: Vec<u32>`: 上記区間の連結。
 //!
 //! 空索引（`n == 0`）は `node_base = [0]`・`offsets = [0]`・`links = []`。

@@ -1,31 +1,22 @@
 //! 検索カーネルのリランキング層（TASK-107。対象ビヘイビア: SEARCH-6, SEARCH-7, SEARCH-8）。
 //!
-//! `hybrid.rs`（TASK-103）が生成する候補プール（[`crate::hybrid::HybridHit`] の列。
-//! 既定 `pool_depth = 200`）を受け取り、最終上位 `final_k` 件へ再順位付けする層。
-//! `hybrid.rs`・`sparse.rs` と同様に storage・catalog・policy とは結線しない純粋関数的な
-//! 層として追加する。RLS 相当の可視性判定はこの層より上（`core.rs` 相当）で完結して
-//! いる前提であり、[`rerank_candidates`] へ渡す `candidates`（[`RerankCandidate`] の
-//! 列）は呼び出し元があらかじめ可視行のみへ縮約済みであることを契約とする。
+//! `hybrid.rs` の候補プール（[`crate::hybrid::HybridHit`] の列。既定 `pool_depth = 200`）を
+//! 受け取り、最終上位 `final_k` 件へ再順位付けする。storage・catalog・policy とは結線しない
+//! 純粋関数的な層で、[`rerank_candidates`] へ渡す `candidates`（[`RerankCandidate`]）は、
+//! 呼び出し元が RLS 相当の可視性判定を済ませ可視行のみへ縮約済みであることを契約とする。
 //!
-//! リランカー方式（クロスエンコーダ等）の最終選定は spec 上オーナー判断（TASK-107 は
-//! 共同タスク）であり、外部 ML 推論クレートの導入は依存承認制
-//! （`.claude/rules/dependency-policy.md`）に抵触するため、本モジュールでは方式を
-//! 差し替え可能にする [`Reranker`] trait（object-safe。[`crate::kernel::SearchProvider`]
-//! と同じ `&self` のみの制約）を公開 API の中心に据える。依存追加なしで動く決定的な
-//! 参照実装を 2 種（[`IdentityReranker`]・[`LexicalOverlapReranker`]）同梱するが、
-//! いずれも本命方式ではなく方式確定までの暫定実装である。
+//! リランカー方式（クロスエンコーダ等）の最終選定はオーナー判断で、外部 ML 推論クレートは
+//! 依存承認制（`.claude/rules/dependency-policy.md`）のため、方式を差し替え可能にする
+//! [`Reranker`] trait（object-safe。`&self` のみ）を中心に据える。依存なしの決定的な参照実装
+//! （[`IdentityReranker`]・[`LexicalOverlapReranker`]）は暫定で、本命方式ではない。
 //!
-//! `hybrid.rs` の provider・index 結果検証と同じ理由で、[`Reranker`] trait object は
-//! 型で「入力候補 id 集合の部分集合のみを返す」ことを強制できない別個のオブジェクトの
-//! ため、[`rerank_candidates`] は出力を検証し、契約違反（候補外 id・重複・順序契約
-//! 違反・非有限スコア・件数超過）を 1 件でも検知したら部分的に受理せず
-//! [`RerankError`] で検索全体を拒否する（fail-closed。事後フィルタは件数差から
-//! 不可視データの有無が漏れる経路になるため使わない）。
+//! [`Reranker`] trait object は「入力候補 id の部分集合のみを返す」ことを型で強制できないため、
+//! [`rerank_candidates`] は出力を検証し、契約違反（候補外 id・重複・順序違反・非有限スコア・
+//! 件数超過）を 1 件でも検知したら [`RerankError`] で検索全体を拒否する（fail-closed。事後
+//! フィルタは件数差から不可視データの有無が漏れるため使わない）。
 //!
-//! SEARCH-6（候補プール品質の前提）・SEARCH-7（リランキング層本体）は本モジュールが
-//! 対応する。SEARCH-8（効果測定の追跡）は TASK-108（Issue #39）が担当し、本モジュールは
-//! その効果を測定・主張しない（`crates/engine/tests/rerank.rs` の `//!` も参照）。
-//! `VectorCore` trait への統合・SQL 表層統合は後続タスクの管轄でありここでは扱わない。
+//! SEARCH-8（効果測定）は TASK-108 の管轄で、本モジュールは効果を測定・主張しない。
+//! `VectorCore` への統合・SQL 表層統合も範囲外。
 
 use std::fmt;
 
@@ -353,39 +344,24 @@ fn has_duplicate_id(ids: impl Iterator<Item = u64>) -> bool {
 }
 
 /// リランカーを呼び出し候補を再順位付けする入口（`hybrid_search` の出力を受け取り
-/// `core.rs` 相当の呼び出し元へ最終上位を返す統合点。TASK-107）。
+/// `core.rs` 相当の呼び出し元へ最終上位を返す統合点）。
 ///
-/// 入力検証（`reranker` 呼び出し前）: 候補件数 ≤ `cfg.pool_depth()`
-/// （[`RerankError::TooManyCandidates`]）・`query_text` のバイト長 ≤
-/// [`MAX_QUERY_TEXT_BYTES`]（[`RerankError::QueryTextTooLong`]）・候補ごとのテキストの
-/// バイト長 ≤ [`MAX_CANDIDATE_TEXT_BYTES`]（[`RerankError::CandidateTextTooLong`]）・
-/// 候補テキスト合計のバイト長 ≤ [`MAX_TOTAL_CANDIDATE_TEXT_BYTES`]
-/// （[`RerankError::TotalCandidateTextTooLong`]）・スコア有限性
-/// （[`RerankError::NonFiniteScore`]）・融合スコア降順同点 id 昇順
-/// （[`RerankError::UnsortedInput`]）・id 重複なし（[`RerankError::DuplicateId`]）の順に
-/// 検証する（`hybrid.rs::rrf_fuse` と同じ検証順序: 長さ→有限性→順序→重複。長さを最初に
-/// 検証してから初めて残りの走査を許すのは coding-rust.md「長さフィールドは上限検証して
-/// からアロケーションに使う」に従う。`query_text`・候補テキストの長さ検証は
-/// [`validate_text_lengths`] を通じて `reranker.rerank()`（[`LexicalOverlapReranker`] 等の
-/// 実装が `tokenize()` へ渡す）を呼ぶ前に行い、`sparse.rs::MAX_QUERY_BYTES`・
-/// `MAX_DOC_BYTES`・`MAX_CORPUS_BYTES` と同じ理由で無制限なアロケーション・走査コストの
-/// 増幅を防ぐ。[`Reranker`] は公開 trait のためこの `rerank_candidates` を経由しない
-/// 直接呼び出しも型上ありうる。そのため同じ検証を [`LexicalOverlapReranker::rerank`]
-/// 自身も内部で行い、直接呼び出しでも迂回できない構造にしている）。
-///
-/// `final_k` は `1..=cfg.pool_depth()` を検証し、`0` または超過は [`RerankError::InvalidK`]
-/// （`hybrid.rs::hybrid_search` が `k` を `cfg.pool_depth()` 基準で検証するのと同じ理由:
-/// `final_k` が `cfg.pool_depth()` を超えると候補プール自体がその件数を満たせないまま
-/// 静かに縮退しうるため）。
-///
-/// 出力検証（`reranker` 呼び出し後）: `reranker.rerank()` は trait object であり
-/// 「候補 id 集合の部分集合のみを返す」ことは型で強制されない別個のオブジェクトのため、
-/// 出力の id が入力候補の id 集合に含まれない場合は 1 件でも
-/// [`RerankError::ForeignId`] で拒否する（`hybrid.rs` の provider 結果検証と同じ
-/// fail-closed の方向。事後フィルタは件数差から候補外データの存在情報が漏れる経路に
-/// なるため使わない）。あわせて出力内の id 重複（[`RerankError::DuplicateOutputId`]）・
-/// スコア非有限または順序契約違反（[`RerankError::InvalidOutputOrder`]）・件数が
-/// `final_k` を超過（[`RerankError::OversizedResult`]）をそれぞれ検証する。
+/// - 入力検証（`reranker` 呼び出し前。この順）: 候補件数 ≤ `cfg.pool_depth()`
+///   （[`RerankError::TooManyCandidates`]）・`query_text` ≤ [`MAX_QUERY_TEXT_BYTES`]
+///   （[`RerankError::QueryTextTooLong`]）・候補テキストごと ≤ [`MAX_CANDIDATE_TEXT_BYTES`]
+///   （[`RerankError::CandidateTextTooLong`]）・合計 ≤ [`MAX_TOTAL_CANDIDATE_TEXT_BYTES`]
+///   （[`RerankError::TotalCandidateTextTooLong`]）・スコア有限性（[`RerankError::NonFiniteScore`]）・
+///   融合スコア降順同点 id 昇順（[`RerankError::UnsortedInput`]）・id 重複なし
+///   （[`RerankError::DuplicateId`]）。長さを最初に検証するのは、上限検証前に走査・アロケーション
+///   しないため（`hybrid.rs::rrf_fuse` と同順）。長さ検証（[`validate_text_lengths`]）は `tokenize()` への
+///   巨大入力を防ぐ。[`Reranker`] は公開 trait で直接呼び出しもありうるため、
+///   [`LexicalOverlapReranker::rerank`] も同じ検証を内部で行う。
+/// - `final_k`: `1..=cfg.pool_depth()` を検証し、`0` または超過は [`RerankError::InvalidK`]
+///   （超過すると候補プールがその件数を満たせないまま静かに縮退しうる）。
+/// - 出力検証（`reranker` 呼び出し後）: 入力候補に無い id は 1 件でも [`RerankError::ForeignId`] で
+///   拒否する（事後フィルタは候補外データの存在が漏れるため使わない）。あわせて出力内の id 重複
+///   （[`RerankError::DuplicateOutputId`]）・スコア非有限または順序契約違反
+///   （[`RerankError::InvalidOutputOrder`]）・件数が `final_k` 超過（[`RerankError::OversizedResult`]）を検証する。
 pub fn rerank_candidates(
     reranker: &dyn Reranker,
     query_text: &str,
@@ -469,13 +445,9 @@ pub fn rerank_candidates(
 /// `final_k` 件へ切り詰めるだけの恒等リランカー。TASK-108（Issue #39）における
 /// 「リランキングなし構成」との前後比較の基準実装を兼ねる。
 ///
-/// Issue #320 codex-review P1 指摘は [`LexicalOverlapReranker`] の隣接グループ化
-/// （fused_score 降順を前提にした走査）に対するものであり、この
-/// `IdentityReranker` は候補配列を位置順にそのまま透過するだけで、そのような
-/// 隣接前提のグループ化ロジックを持たない。そのため未検証の入力に対して
-/// [`RerankError::UnsortedInput`] 等を能動的に検出する意味のある不変条件は
-/// 無く、本対応のスコープ外とする（`rerank_candidates` 経由の呼び出しでは
-/// 引き続き入口検証で保護される）。
+/// [`LexicalOverlapReranker`] と違い、候補配列を位置順にそのまま透過するだけで隣接前提の
+/// グループ化を持たないため、未検証の入力に対して [`RerankError::UnsortedInput`] 等を
+/// 能動的に検出しない（`rerank_candidates` 経由では入口検証で保護される）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IdentityReranker;
 
@@ -509,10 +481,9 @@ impl Reranker for IdentityReranker {
 /// トークナイザ）を再利用する。
 ///
 /// 既定重み（[`LexicalOverlapReranker::default`]）は `fused_weight:lexical_weight
-/// = 3.0:1.0`（fused 優位。Issue #310 対応で変更）。大規模段実測（`crates/engine/
-/// tests/rerank_recall.rs`）で `after_hits20`（389）≥ `baseline_hits20`（387）の
-/// 非劣化を満たす（389 は Issue #330 対応後の実測値。詳細は
-/// `docs/design/rerank-recall-regression.md` 参照）。
+/// = 3.0:1.0`（fused 優位）。大規模段実測（`crates/engine/tests/rerank_recall.rs`）で
+/// `after_hits20`（389）≥ `baseline_hits20`（387）の非劣化を満たす
+/// （詳細は `docs/design/rerank-recall-regression.md`）。
 #[derive(Debug, Clone, Copy)]
 pub struct LexicalOverlapReranker {
     /// RRF 型融合のランク減衰定数（`hybrid::RrfConfig::k_const` と同じ役割）。
@@ -525,8 +496,7 @@ pub struct LexicalOverlapReranker {
 
 impl Default for LexicalOverlapReranker {
     fn default() -> Self {
-        // 既定重み 3.0:1.0（fused 優位）の採用根拠は本 struct のドキュメンテー
-        // ションコメント（Issue #310）を参照。
+        // 既定重み 3.0:1.0（fused 優位）の採用根拠は本 struct の doc を参照。
         Self {
             k_const: 60.0,
             fused_weight: 3.0,
@@ -585,17 +555,13 @@ impl Reranker for LexicalOverlapReranker {
         // 候補件数に対して線形かつ [`MAX_POOL_DEPTH`] で有界なため許容する）。
         validate_text_lengths(query_text, candidates)?;
 
-        // 直後の `rank_fused_by_idx` グループ化（Issue #320 codex-review P1 指摘対応）は
-        // 「`candidates` が融合スコア降順・同点 id 昇順で隣接グループを成す」ことを
-        // 前提に走査する。この前提は本来 `rerank_candidates` の入口検証
-        // （[`is_sorted_desc_id_asc`]・[`has_duplicate_id`]・有限性検証）で保証される
-        // が、[`Reranker`] は公開 trait のため `rerank_candidates` を経由しないこの
-        // `rerank()` の直接呼び出しも型上ありうる。同点集合が非連続に渡された場合に
-        // 隣接走査だけでは検出できず、同一同点集合へ異なる順位を割り当てて
-        // `hybrid.rs::TieRank::GroupEnd` の順位契約を静かに破りうるため、
-        // グループ化より前にこの実装自身でも `rerank_candidates` と同じ検証
-        // （有限性→順序→重複の順。理由は [`rerank_candidates`] のドキュメント参照）を
-        // 行い、迂回できない構造にする（`validate_text_lengths` と同じ設計判断）。
+        // 直後の `rank_fused_by_idx` グループ化は「`candidates` が融合スコア降順・同点 id 昇順で
+        // 隣接グループを成す」ことを前提にする。[`Reranker`] は公開 trait で、
+        // `rerank_candidates` を経由しない直接呼び出しもありうる。同点集合が非連続に渡されると
+        // 隣接走査では検出できず、同一同点集合へ異なる順位を割り当てて
+        // `hybrid.rs::TieRank::GroupEnd` の順位契約を静かに破りうるため、グループ化より前に
+        // `rerank_candidates` と同じ検証（有限性→順序→重複。[`is_sorted_desc_id_asc`]・
+        // [`has_duplicate_id`]）をここでも行い、迂回できない構造にする。
         if candidates.iter().any(|c| !c.fused_score.is_finite()) {
             return Err(RerankError::NonFiniteScore);
         }
@@ -610,18 +576,12 @@ impl Reranker for LexicalOverlapReranker {
         let query_tokens: std::collections::BTreeSet<String> =
             tokenize(query_text).into_iter().collect();
 
-        // `rank_fused`（1-based）は候補配列の位置ではなく、`hybrid.rs::TieRank::
-        // GroupEnd`（既定の同点順位規約）と同じグループ末尾順位で求める
-        // （Issue #320 codex-review P1 指摘対応）。`candidates` は `fused_score` の
-        // 同点集合を持ちうる（`hybrid.rs` の融合結果由来のため）。この隣接走査での
-        // グループ化が安全なのは、直前の `is_sorted_desc_id_asc` 検証〔`rerank_candidates`
-        // 経由・この `rerank()` への直接呼び出しのいずれでも本関数自身が検証済み〕が
-        // 「fused_score 降順」を保証しており、降順制約下では等スコアの要素同士は
-        // 必ず隣接する（間に異なるスコアを挟むと降順が破綻する）という不変条件が
-        // 成り立つため。位置順位（`idx + 1`）のまま扱うと同点グループ内で融合側と異なる順位規約に
-        // なり、`hybrid.rs` 側の GroupEnd 化（Issue #310）の効果がこの層で部分的に
-        // 相殺される。グループ内の全メンバーへグループ末尾の 1-based 位置を割り当てる
-        // （`hybrid.rs::accumulate_ranked` の `TieRank::GroupEnd` 分岐と同じ走査）。
+        // `rank_fused`（1-based）は候補配列の位置ではなく、`hybrid.rs::TieRank::GroupEnd`
+        // （既定の同点順位規約）と同じグループ末尾順位で求める。直前の検証が「fused_score 降順」
+        // を保証しており、降順下では等スコアの要素は必ず隣接するため、隣接走査でグループ化できる。
+        // 位置順位（`idx + 1`）のままだと同点グループ内で融合側と異なる規約になり、
+        // `hybrid.rs` 側の GroupEnd 化の効果が部分的に相殺される。
+        // 全メンバーへグループ末尾の 1-based 位置を割り当てる（`hybrid.rs::accumulate_ranked` と同じ走査）。
         let mut rank_fused_by_idx = vec![0usize; candidates.len()];
         let mut group_idx = 0usize;
         while group_idx < candidates.len() {
@@ -659,17 +619,11 @@ impl Reranker for LexicalOverlapReranker {
         // 字句重なり件数の多い順（同点は候補順＝融合スコア降順を保つ安定ソート）で
         // 並べ替える。
         //
-        // Issue #330（SEARCH-7 大規模段 improvement@20 ゲート未達の是正）対応:
-        // rank_lexical は並べ替え後の位置（enumerate の rank_idx + 1、以下「位置順位」）
-        // ではなく、`rank_fused_by_idx` と同じグループ末尾順位（GroupEnd）で求める。
-        // 位置順位のままだと、overlap（字句重なり件数）が同点の候補グループ内でも
-        // ソート前の並び順（＝ソート安定性により融合スコア降順）がそのまま順位差に
-        // なってしまい、`fused_weight/(k+rank_fused)` の寄与と二重に効く非対称が
-        // 生じていた。`rank_fused` 側は Issue #310 で `hybrid.rs::TieRank::GroupEnd`
-        // （同点グループは末尾の共通順位）へ統一済みのため、字句側もグループ内の
-        // 全メンバーへ同一順位（グループ末尾の 1-based 位置）を割り当てて同じ規約に
-        // 揃える。詳細・実測値は `docs/design/rerank-recall-regression.md`
-        // 「Issue #330」節参照。
+        // rank_lexical も並べ替え後の位置順位ではなく、`rank_fused_by_idx` と同じグループ末尾順位
+        // （GroupEnd）で求める。位置順位だと overlap が同点の候補グループ内でもソート前の並び
+        // （融合スコア降順）が順位差になり、`fused_weight/(k+rank_fused)` の寄与と二重に効く。
+        // グループ内の全メンバーへ同一順位（末尾の 1-based 位置）を割り当てて規約を揃える
+        // （実測は `docs/design/rerank-recall-regression.md`）。
         overlap_ranked.sort_by_key(|entry| std::cmp::Reverse(entry.2));
 
         // 添字アクセスを避けるため `chunk_by` で overlap 同点グループを連続部分
@@ -907,17 +861,14 @@ impl Reranker for MmrReranker {
     }
 }
 
-// ---------- クロスエンコーダ型リランカー（Issue #333・SEARCH-7 方式変更） ----------
+// ---------- クロスエンコーダ型リランカー（SEARCH-7） ----------
 //
-// `LexicalOverlapReranker`（字句一致順位の RRF 型融合）は Issue #330 で構造上限
-// （ratio ≈ 0.22）に達しており、SEARCH-7 の相対基準（ratio ≥ 0.6。
-// `docs/design/rerank-recall-regression.md`「Issue #330」節）には方式変更なしでは
-// 到達できない。ここでは推論バックエンドを [`CrossEncoderBackend`] trait で抽象化し、
-// 実 ONNX 推論（`cross_encoder_onnx` サブモジュール。`cross-encoder` feature 限定・
-// オーナー承認済み依存 `ort`/`tokenizers`）とテスト用スタブの双方から
-// [`CrossEncoderReranker`] を構築できるようにする。これにより受け入れ条件 2
-// （スタブ推論での契約テスト: 順序決定性・有界化・エラー契約）は feature 無効の
-// 通常ビルドでも常時 `cargo test` の対象にできる。
+// `LexicalOverlapReranker` は構造上限（ratio ≈ 0.22）に達しており、SEARCH-7 の相対基準
+// （ratio ≥ 0.6。`docs/design/rerank-recall-regression.md`）には方式変更なしでは届かない。
+// 推論バックエンドを [`CrossEncoderBackend`] trait で抽象化し、実 ONNX 推論
+// （`cross_encoder_onnx`。`cross-encoder` feature 限定）とテスト用スタブの双方から
+// [`CrossEncoderReranker`] を構築できるようにする。スタブ経由の契約テスト（順序決定性・
+// 有界化・エラー契約）は feature 無効の通常ビルドでも常に `cargo test` の対象になる。
 
 /// [`CrossEncoderReranker`] が使う推論バックエンドの抽象化（`(query, passage)` ペアの
 /// 関連度スコアを返す）。ONNX 実推論（`cross_encoder_onnx::OnnxCrossEncoderBackend`。
@@ -933,7 +884,7 @@ pub trait CrossEncoderBackend: Send + Sync {
     /// バックエンドが実際にトークナイザへ設定した最大シーケンス長。
     /// [`CrossEncoderReranker::new`] がこの値と [`CrossEncoderConfig::max_seq_len`]
     /// の一致を構築時に検証し、不一致を [`CrossEncoderError::BackendSeqLenMismatch`]
-    /// で拒否する（Issue #333 codex-review 指摘への対応。設定値が推論経路の実際の
+    /// で拒否する（設定値が推論経路の実際の
     /// truncation 上限と無関係に構築できてしまうと、DoS／メモリ上限の有界化と
     /// [`CrossEncoderError::TruncationFailed`] の fail-closed 契約を保証できないため）。
     fn max_seq_len(&self) -> usize;
@@ -968,9 +919,9 @@ pub enum CrossEncoderError {
     /// トークナイザへ設定した最大シーケンス長（[`CrossEncoderBackend::max_seq_len`]）
     /// と設定値（[`CrossEncoderConfig::max_seq_len`]）が一致しない。不一致のまま
     /// 構築を許すと、推論経路の実際の truncation 上限と無関係な設定値を掲げること
-    /// になり、DoS／メモリ上限の有界化を保証できない（Issue #333 codex-review 指摘）。
+    /// になり、DoS／メモリ上限の有界化を保証できない。
     BackendSeqLenMismatch { backend: usize, configured: usize },
-    /// codex-review 指摘（PR #336 P1）: `query` のバイト長が [`MAX_QUERY_TEXT_BYTES`]
+    /// `query` のバイト長が [`MAX_QUERY_TEXT_BYTES`]
     /// を超える。`CrossEncoderReranker` を介さず [`CrossEncoderBackend::score_pairs`]
     /// を直接呼ぶ利用者に対しても、`rerank_candidates`（`validate_text_lengths`）と
     /// 同じ上限をトークナイズ前に強制し、巨大な原文の走査・中間割り当てを
@@ -1143,7 +1094,7 @@ impl<B: CrossEncoderBackend> CrossEncoderReranker<B> {
     /// 検証付きコンストラクタ。`backend.max_seq_len()`（バックエンドが実際に
     /// トークナイザへ設定した最大シーケンス長）と `cfg.max_seq_len()`（設定値）の
     /// 一致を検証し、不一致は [`CrossEncoderError::BackendSeqLenMismatch`] で拒否する
-    /// （Issue #333 codex-review 指摘: この検証なしでは設定値が推論経路の実際の
+    /// （この検証なしでは設定値が推論経路の実際の
     /// truncation 上限と無関係になり、DoS／メモリ上限の有界化を保証できない）。
     pub fn new(backend: B, cfg: CrossEncoderConfig) -> Result<Self, CrossEncoderError> {
         if backend.max_seq_len() != cfg.max_seq_len() {
@@ -1245,13 +1196,10 @@ impl<B: CrossEncoderBackend> Reranker for CrossEncoderReranker<B> {
     }
 }
 
-// `OnnxCrossEncoderBackend`（実 ONNX 推論。`ort`/`tokenizers` 依存。
-// オーナー承認済み 2026-08-30・Issue #333 再 open コメント）を
+// `OnnxCrossEncoderBackend`（実 ONNX 推論。`ort`/`tokenizers` 依存）を
 // `cross-encoder` feature 限定のサブモジュールとして接続する。上記
 // [`CrossEncoderBackend`] trait・[`CrossEncoderReranker`] 自体は変更しない
-// （feature 無効時は決定的スタブ経由の契約テスト＝下記 `tests` モジュールのみが
-// 対象。feature 有効時のみ `cross_encoder_onnx::OnnxCrossEncoderBackend` が
-// 追加で利用可能になる）。
+// （feature 無効時は下記 `tests` のスタブ経由の契約テストのみが対象）。
 #[cfg(feature = "cross-encoder")]
 pub mod cross_encoder_onnx;
 
@@ -2010,7 +1958,7 @@ mod tests {
 
     #[test]
     fn lexical_overlap_reranker_direct_call_rejects_oversized_query_text() {
-        // codex-review P1 指摘対応: 公開 trait Reranker::rerank を rerank_candidates を
+        // 公開 trait Reranker::rerank を rerank_candidates を
         // 経由せず直接呼び出しても、実装内部の validate_text_lengths 呼び出しにより
         // MAX_QUERY_TEXT_BYTES 検証が迂回されないことを確認する。
         let reranker = LexicalOverlapReranker::default();
@@ -2047,7 +1995,7 @@ mod tests {
 
     #[test]
     fn lexical_overlap_reranker_direct_call_rejects_candidate_count_exceeding_max_pool_depth() {
-        // codex-review P1 / Bugbot Medium 指摘対応: 公開 trait Reranker::rerank を
+        // 公開 trait Reranker::rerank を
         // rerank_candidates を経由せず直接呼び出した場合、合計バイト長が
         // MAX_TOTAL_CANDIDATE_TEXT_BYTES を超えない短文候補を MAX_POOL_DEPTH 件超
         // 渡しても、tokenize()・Vec 確保（overlap_ranked）より前に件数超過として
@@ -2069,7 +2017,7 @@ mod tests {
 
     #[test]
     fn lexical_overlap_reranker_direct_call_rejects_non_finite_score() {
-        // Issue #320 codex-review P1 指摘対応: rerank_candidates を経由しない直接
+        // rerank_candidates を経由しない直接
         // 呼び出しでも、隣接グループ化（rank_fused_by_idx）の前に有限性を検証し
         // 拒否することを確認する。
         let reranker = LexicalOverlapReranker::default();
@@ -2089,15 +2037,11 @@ mod tests {
 
     #[test]
     fn lexical_overlap_reranker_direct_call_rejects_tie_group_violating_id_ascending() {
-        // Issue #320 codex-review P1 指摘の核心ケース: 直後の `rank_fused_by_idx`
-        // グループ化は「fused_score 降順であれば同点集合は必ず連続する」という
-        // 不変条件（降順制約下では等スコアの要素は隣接せざるを得ない）に依拠して
-        // 隣接走査のみでグループを求める。この不変条件が成立するのは降順性が
-        // 保証されている場合に限るため、降順性は保ちつつ同点グループ内部の
-        // id 昇順（`is_sorted_desc_id_asc` の `score_order == Equal && id < prev_id`
-        // 分岐）にだけ違反する入力（id=2 の直後に同点 id=1 が来る）で、この
-        // 実装自身が UnsortedInput を返すことを確認する（隣接グループ化に
-        // 静かに委ねない）。
+        // 直後の `rank_fused_by_idx` グループ化は、降順なら同点集合は必ず連続するという
+        // 不変条件に依拠して隣接走査だけでグループを求める。降順性は保ちつつ同点グループ内の
+        // id 昇順（`is_sorted_desc_id_asc` の `score_order == Equal && id < prev_id` 分岐）
+        // にだけ違反する入力（id=2 の直後に同点 id=1）で、この実装自身が UnsortedInput を
+        // 返すことを確認する（隣接グループ化に静かに委ねない）。
         let reranker = LexicalOverlapReranker::default();
         let candidates = [cand(2, 2.0, "a"), cand(1, 2.0, "b"), cand(3, 1.0, "c")];
         let err = reranker.rerank("q", &candidates, 3).unwrap_err();
@@ -2456,7 +2400,7 @@ mod tests {
         );
     }
 
-    // Issue #333 codex-review 指摘: `CrossEncoderConfig::max_seq_len` の検証済み値が
+    // `CrossEncoderConfig::max_seq_len` の検証済み値が
     // 推論経路（`CrossEncoderBackend::max_seq_len`）と無関係に構築できてしまうと、
     // DoS／メモリ上限の有界化を保証できない。`CrossEncoderReranker::new` が構築時に
     // 両者の一致を検証し、不一致を拒否することを固定する。

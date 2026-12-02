@@ -21,11 +21,9 @@ pub enum PolicyError {
     EmptyTenantId,
     /// テナント ID のバイト長が [`crate::storage::MAX_TENANT_ID_LEN`] を超過した。
     /// storage 層（`encode_row`/`decode_row`）が受理する行の `tenant_id` 上限と
-    /// 同一の定数をそのまま参照する（二重定義しない）。`PolicyContext` がこの上限を
-    /// 超えるテナント ID を無制限に保持できてしまうと、`ctx.tenant_id()` を用いた
-    /// 呼び出し元がそのまま `RowInput::tenant_id` へ渡した際に storage 層で初めて
-    /// 拒否される、という契約の不一致が生じるため、構築時点で同じ上限を課す
-    /// （codex P1・Issue #137 対応）。
+    /// 同一の定数をそのまま参照する（二重定義しない）。`PolicyContext` が上限超過の
+    /// テナント ID を保持できると、`ctx.tenant_id()` を `RowInput::tenant_id` へ渡した際に
+    /// storage 層で初めて拒否される契約の不一致が生じるため、構築時点で同じ上限を課す。
     TenantIdTooLong { len: usize, max: u16 },
 }
 
@@ -134,8 +132,7 @@ impl PolicyContext {
     ///
     /// `tenant_id` は借用 `&str` で受け取り、[`validate_tenant_id`] で検証してから
     /// `String` へ所有化する（`impl Into<String>` で先に所有化してから検証すると、
-    /// 上限超過・不正な入力に対しても無条件にアロケーションが発生してしまうため。
-    /// codex P1・Issue #137 対応）。
+    /// 上限超過・不正な入力に対しても無条件にアロケーションが発生してしまうため）。
     pub fn with_visibilities(
         tenant_id: &str,
         visibilities: impl IntoIterator<Item = Visibility>,
@@ -269,8 +266,8 @@ mod tests {
         );
     }
 
-    // レビュー指摘対応（codex P1・Issue #137）: `storage.rs::MAX_TENANT_ID_LEN` ちょうどの
-    // 長さのテナント ID は構築を許可する（境界値の pass 側）。
+    // `storage.rs::MAX_TENANT_ID_LEN` ちょうどの長さのテナント ID は構築を許可する
+    // （境界値の pass 側）。
     #[test]
     fn tenant_id_at_max_len_is_accepted() {
         let max_len = crate::storage::MAX_TENANT_ID_LEN as usize;
@@ -305,8 +302,8 @@ mod tests {
         assert!(!ctx.is_owner("tenant-b"));
     }
 
-    // レビュー指摘対応（codex P1・Issue #137）: `storage.rs::MAX_TENANT_ID_LEN` を 1 バイト
-    // でも超えるテナント ID は構築時に拒否する（境界値の reject 側。fail-closed）。
+    // `storage.rs::MAX_TENANT_ID_LEN` を 1 バイトでも超えるテナント ID は構築時に拒否する
+    // （境界値の reject 側。fail-closed）。
     // storage 層（`encode_row`）が同じ上限で拒否する行と契約を揃える。
     #[test]
     fn tenant_id_over_max_len_is_rejected() {

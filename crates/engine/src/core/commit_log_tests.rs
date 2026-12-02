@@ -463,7 +463,7 @@ fn upsert_update_side_is_recorded() {
     rollback(&core, "tenant-a", &mut txn);
 }
 
-// --- ビュー DDL・足跡登録の寿命（PR #2835 レビュー指摘） ---------------------------------------
+// --- ビュー DDL・足跡登録の寿命 ---------------------------------------
 
 #[test]
 fn view_definition_changes_are_recorded_as_ddl() {

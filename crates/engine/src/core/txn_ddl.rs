@@ -1,43 +1,23 @@
 //! 明示・暗黙トランザクション内の表・索引の DDL（`CREATE TABLE`・`DROP TABLE`・`ALTER TABLE` の一部・
-//! `CREATE INDEX`・`DROP INDEX`）の実行入口と、DDL を積んだ後の文の許可リスト（SQL-80・SQL-31・SQL-23・
-//! TABLE-22・TASK-349 のポインタ、Issue #3313。設計記録: `docs/design/explicit-transaction.md`
-//! 「明示トランザクション内の DDL の方式」）。
+//! `CREATE INDEX`・`DROP INDEX`）の実行入口と、DDL を積んだ後の文の許可リスト（SQL-80。設計記録:
+//! `docs/design/explicit-transaction.md`「明示トランザクション内の DDL の方式」）。
 //!
-//! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL（Issue #3315）は同じ入口を通り、本体は `core/txn_ddl_objects.rs` が担う。
+//! VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL は `core/txn_ddl_objects.rs`、`CREATE MATERIALIZED VIEW` は
+//! `core/txn_matview_ddl.rs`、`CREATE TABLE ... AS` は `core/txn_ctas.rs` が本体を担う（`REFRESH`・`DROP` は Tx 内では受理しない）。
 //!
-//! `CREATE MATERIALIZED VIEW`（Issue #3555）も同じ入口を通り、本体は `core/txn_matview_ddl.rs` が担う
-//! （`REFRESH`・`DROP` は Tx 内では受理しない）。
+//! `core.rs` の `execute_in_active_txn_inner` が [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。本体は autocommit と
+//! 同じ `sql::ddl` の `*_in_txn`（共有 write txn を受け取る）で、第 2 の DDL 実行器は作らない。commit は Tx の COMMIT が
+//! 1 回だけ行い、メモリ上の状態は `SessionTransaction::mark_ddl_done` が積んだ commit 後フックだけが変える。
 //!
-//! 責務境界: `core.rs` の `execute_in_active_txn_inner`（明示 Tx と複数文メッセージの暗黙 Tx が共有する入口）が
-//! DDL の腕から [`EngineCore::execute_table_ddl_in_txn`] を呼ぶ。実行本体は autocommit と同じ `sql::ddl` の
-//! `*_in_txn`（共有 write txn を受け取る。カタログの書き込みは redb の txn に載るため ROLLBACK で消える）で、
-//! 第 2 の DDL 実行器を作らない。commit は Tx の COMMIT が 1 回だけ行い、メモリ上の状態（採番器の現在値）は
-//! `SessionTransaction::mark_ddl_done` が積んだ commit 後フックだけが変える。
+//! 判定順（権限の無い主体へ対象の有無を返さない）: DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否
+//! （`0A000`。writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ SCHEMA 配下の作成先の再判定
+//! （write txn 上の生存確認・USAGE・CREATE）→ DDL 本体。本体が失敗した Tx は `Failed` になり COMMIT できない。
 //!
-//! 判定順（autocommit の腕と同じ前段を同じ順で通す。権限の無い主体へ対象の有無を返さない）:
-//! DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→
-//! writer の取得（`55P03`・`40001`）→ SCHEMA 配下の作成先の再判定（write txn 上の生存確認・USAGE・CREATE。
-//! Issue #3607）→ DDL 本体。本体が失敗した Tx は `Failed` になり、COMMIT できない
-//! （`SessionTransaction::mark_ddl_started`）ため、部分的な DDL を COMMIT する経路は無い。前の savepoint が
-//! あれば `ROLLBACK TO` で、その時点（DDL 状態の印・commit 後の採番器の後始末の列を含む）へ戻れる（Issue #3317）。
-//!
-//! `EXPLAIN` 系と `COPY` も、write txn を読み取り源に結線した形だけ受理する（Issue #3550。`explain_allowed_after_ddl`・
-//! `check_post_ddl_copy`。DROP の後の `EXPLAIN` は #3721、拡張クエリの `COPY` は #3723、DROP の後の簡易クエリの `COPY FROM` は #3773・`COPY TO` は #3774 で受理。結線していない形（拡張クエリの `dropped` は親 #3694）の受け皿は #3694・#3722・#3533）。
-//!
-//! 暫定の規則（受け皿は #3311。V1・V5・V7）: DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の
-//! 種類だけにする（[`check_post_ddl_statement`]）。`search_path` の解決・ビュー展開・権限ゲートが読む確定済み
-//! カタログと、write txn 上の内容が食い違う経路を作らないため、それ以外は `0A000` で拒否する（fail-closed）。
-//! ビュー経由の読みは `catalog.rs` の `TableLookup::view_definition` が重ね見の区間で `0A000` にする。
-//! 既存行の走査を伴う DDL（一意・式・述語つき・GIN の `CREATE INDEX`・`SET NOT NULL`・生成列の `ADD COLUMN`）は、
-//! Tx の持続時間上限の期限（`SessionTransaction::duration_deadline`）を走査ループの確認点が見て打ち切る
-//! （Issue #3314。超過は復帰不可の `Failed` と `54000`）。
-//! 確定済みカタログで行う解析の表スキーマの引き当ては、Tx が変更した表の write txn 上のスキーマを重ねて
-//! 見る（`sql::txn_overlay`）。
-//!
-//! 拡張クエリ（Issue #3551。V7）: Parse・Bind・Describe・Execute も同じ重ね見の下で行い、準備済み文は Tx の表・索引の
-//! 見え方の版（`SessionTransaction::catalog_view`）を刻む。版が現在と一致する文の受理範囲は簡易クエリと同じ
-//! [`check_post_ddl_statement`] が決め、本モジュールの [`check_extended_execute_after_ddl`] は照合の根拠を持たない文
-//! （生の `ParsedSql`・版が食い違う portal・ACL の照会が要る主体）を拒否する安全弁として残る。
+//! DDL を積んだ後に同じ Tx で実行できる文は、結線を済ませた最小の種類だけ（[`check_post_ddl_statement`]。
+//! `EXPLAIN` 系・`COPY` は write txn を読み取り源にした形のみ）。確定済みカタログと write txn 上の内容が
+//! 食い違う経路を作らないため、それ以外は `0A000` で拒否する（fail-closed）。既存行を走査する DDL は、Tx の
+//! 持続時間上限（`SessionTransaction::duration_deadline`）を走査ループが見て打ち切る（超過は `Failed` と `54000`）。
+//! 拡張クエリで照合の根拠を持たない文（版が食い違う portal 等）は [`check_extended_execute_after_ddl`] が拒否する。
 
 use super::{EngineCore, ParsedSql};
 use crate::policy::PolicyContext;
@@ -1621,6 +1601,10 @@ impl EngineCore {
             // 受理しない（`core.rs` の入口の既定の腕が `0A000`。main と同じ）。
             ParsedSql::CreateMaterializedView(_) => {
                 self.execute_matview_ddl_in_txn_inner(ctx, session, txn, parsed)
+            }
+            // `CREATE TABLE ... AS` は `txn_ctas.rs`（Issue #3856）。
+            ParsedSql::CreateTableAs(_) => {
+                self.execute_ctas_in_txn_inner(ctx, session, txn, parsed)
             }
             // 呼び出し元の腕が上の種類だけを渡す。到達したら fail-closed。
             _ => Err(internal()),

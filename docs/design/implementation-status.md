@@ -2528,3 +2528,48 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 変更: `UPDATE ... FROM` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe`）、`simple_query_only_after_ddl_form` から `UpdateFrom` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す。
 - 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING`・`MERGE` の拡張クエリは #3828・#3829。
 - テスト: sql3718・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
+
+## Issue #3853: DROP INDEX の後の `ON CONFLICT (列)` の索引推論（SQL-49・SQL-80 のポインタ。親 #3729）
+
+- 決定: 推論が読むスキーマは全経路で共有 write txn（重ね見を含む）で、確定済みカタログを読む経路は無いことを実測・棚卸しで確かめた。`src` は変更しない。詳細は `docs/design/explicit-transaction.md`「#3853 の実装記録」。
+- テスト: `sql3853_txn_on_conflict_after_drop_index`（オラクル比較・残る裁定役・取り直し・SAVEPOINT・3 テナント）。`sql3549_txn_after_drop` の同名テストを `42P10` に絞り `tracked: #3533` を外した。
+- PG17 照合: `drop_index_on_conflict.scn`。簡易クエリは一致、拡張クエリは Bind と Execute の段の差（DDL に依らない）を記録した。
+
+## Issue #3852（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出しに #3695 の手順が使えるかの確認。SQL-80 のポインタ。親 #3729）
+
+- 結論: UPDATE・DELETE の WHERE のルーチン呼び出しは autocommit を含む 4 世界（autocommit・DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx）で、束縛器が同じ `0A000` で拒否し本体は起動しない（DDL に依らない拒否）。Issue の (a)・(b) の前提（autocommit が呼べる）が成り立たないため (c) として `docs/design/explicit-transaction.md` の「#3852 の確認記録」に記録した。
+- テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
+- production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
+
+**Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 本体 `create_table_as_body` は呼び出し元の write txn を受け取り begin・commit をしない。autocommit の包みが writer の取得と commit（効果が `Nothing` 以外で 1 回）を担う。write txn は 1 つだけ開く（旧 `record_ctas_noop` の 2 本目をやめた）。
+- 名前の衝突（`42P07`）は write txn 上で確定する（V3。`catalog::relation_name_exists_in`）。autocommit の判定順・SQLSTATE・台帳の照合順・確認点は不変。Tx 内の CTAS は引き続き `0A000`（受け皿 #3856・#3859・#3860・#3861）。
+
+## Issue #3824（feat(engine): DDL 済みの Tx で消えた列を指す INSERT・UPDATE の SQLSTATE を PG17 の実測に揃える。SQL-80 のポインタ。親 #3697）
+
+- 決定: 再 Parse の照合が `$n` の型の食い違いを見つけたとき（Tx の版が食い違う場合に限る）、消えた列は名前を含まない固定文言の `42703`（`SqlSurfaceError::PreparedColumnVanished`）、Parse 時の型で再解析した結果が型の食い違いなら `42804`・`42883` を返す。それ以外は従来の `0A000`。拒否の地点は変えず受理は広げない。実装は `crates/engine/src/core/refresh_param_diag.rs`
+- 意図的な差として記録: Describe(S) は Bind と同じ拒否（PG17 は成功）、COMMIT の後の autocommit の `DROP COLUMN` は Execute で `42703`（PG17 は Bind）。理由は `docs/design/explicit-transaction.md` の「#3824 の実装記録」
+- テスト: engine は `sql3824_vanished_column.rs`（4 形 × INSERT・UPDATE × 宣言の有無、`ROLLBACK TO` の復帰、対照、3 テナント）、`sql3745_*`・`sql3551` の期待値と注記を更新。wire-server は `sql3745_txn_param_type_change.rs` に Tx の中の `42703`・`42804` と `E` からの復帰を追加
+- 波及: `sql3745_param_type_matrix.rs` の 4 セル（宣言なしの TEXT→BIGINT の INSERT・UPDATE・WHERE、BIGINT→TEXT の WHERE）も PG17 の SQLSTATE へ変わった（受理は増えない）。受理は #3823
+- 変えていないもの: 依存・`unsafe`・CI 構成（公開 API は `SqlSurfaceError` に variant を 1 つ追加）
+
+**Issue #3855（docs(design): 引用符つきの予約語の表名（null・user など）の PostgreSQL 17 との差を実機で確かめて記録する。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「PG17 との差」節の「後続の記録（#3855）」）**: 依存・`unsafe`・公開 API・CI 構成・production コード・ドライバ・テストの変更なし。
+
+- シナリオ: `scripts/pg17_compare/txn_ddl/` に `quoted_reserved_` の 8 名前（`true`・`false`・`null`・`user`・`current_user`・`session_user`・`current_date`・`current_timestamp`）と対照 `control` の 9 ファイルを新設。`postgres:17.11` で 2 回流し、記録が一致することを確かめた。
+- 結果: 差が出るのは字句が `QuotedNull` になる `null`・`current_date`・`current_timestamp` の SCHEMA 配下の作成だけ（本実装は autocommit・Tx 内とも `0A000`）。`true`・`false`・`user`・`current_user`・`session_user` と対照は全節で一致。public への作成は 8 名とも一致。
+- 受け皿: 実装するか意図的な拒否にするかの決定は #3729。選択肢の見積りと根拠案は設計記録に書いた。
+
+**Issue #3854（docs(design): DDL 済みの Tx の DO・ルーチン呼び出しの拒否を意図的な拒否として記録し注記を付け替える。親 #3729。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3854 の実装記録」）**: production の挙動・文言・依存・`unsafe`・公開 API・CI 構成の変更なし。docs・テストの注記・コメントだけの変更。
+
+- 決定: DDL を積んだ Tx の `DO` と最上位のルーチン呼び出しは `0A000` で拒否する（意図的な拒否。fail-closed）。最上位の `CALL` 文は解析経路が無く、本節の判定経路ではない（コード読みで確認。実測は未実施）。
+- 注記: `intentional:` へ付け替えたテストは 4 本（engine 3・wire 1）。`DO`・ルーチンの形を含む混合のテスト 5 本（sql3720・sql3718・sql3735・sql3736・sql3549）には `intentional:` を足し、ほかの形の `tracked:` は残した。
+- 付け替え: `sql80_txn_table_ddl.rs` の WHERE のルーチン呼び出しの注記を #3857、予約語の注記を #3729 へ。
+- 対象外: CTAS の 4 本は #3856、`ON CONFLICT` は #3853、WHERE のルーチン呼び出しの受理は #3857、カーソルの `FETCH` は #3533、`DO` の中の DDL は別の決定。
+
+**Issue #3856（feat(engine): DDL を積む前の Tx で CREATE TABLE ... AS（WITH DATA）を受理する。親 #3729。SQL-52・SQL-80・SQL-31 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3856 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/txn_ctas.rs` の入口が #3851 の本体を Tx の共有 write txn で呼ぶ。判定順は DDL 権限 → 作成先 → 未対応の形（`USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`・SCHEMA 配下・DDL を積んだ後は writer を取らない `0A000`）→ writer → 名前（`42P07`）→ 内側の検証・`23502` → 本体。内側の問い合わせは書き込むセッションの文脈で読み、同じ Tx の先行 DML を見る。
+- 内側の `now()` は Tx 開始時刻に揃えた。期限は行ループで効くことを確認点の掃引で固定した。
+- CTAS を未対応の例にしていた拒否固定 4 本は `DROP MATERIALIZED VIEW IF EXISTS`（受け皿 #3703）へ差し替えた。
+- 対象外: #3859・#3860・#3861・#3863・#3703。一時表の CTAS は autocommit でも未対応で `intentional:` とした。

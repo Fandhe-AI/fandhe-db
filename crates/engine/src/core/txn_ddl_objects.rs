@@ -1,38 +1,23 @@
-//! 明示・暗黙トランザクション内の VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL（`CREATE VIEW`・`DROP VIEW`・
-//! `CREATE`/`DROP`/`ALTER SEQUENCE`・`CREATE`/`DROP`/`ALTER SCHEMA`・`CREATE`/`DROP TYPE`）の実行本体
-//! （SQL-80・SQL-31・SQL-23・TABLE-22・TABLE-24・TABLE-27・TABLE-14・TASK-349 のポインタ、Issue #3315。
-//! 設計記録: `docs/design/explicit-transaction.md`「明示トランザクション内の DDL の方式」）。
+//! 明示・暗黙トランザクション内の VIEW・SEQUENCE・SCHEMA・ENUM 型の DDL の実行本体（SQL-80。設計記録:
+//! `docs/design/explicit-transaction.md`「明示トランザクション内の DDL の方式」）。
 //!
-//! 責務境界: `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner`（Tx の持続時間の期限を張った区間）が、
-//! 表・索引以外の DDL をここへ委ねる。実行本体は autocommit と同じ `sql::ddl` の `*_in_txn`（共有 write txn
-//! を受け取る）で、第 2 の DDL 実行器を作らない。commit は Tx の COMMIT が 1 回だけ行い、メモリ上の状態は
-//! `SessionTransaction::mark_ddl_done` が積んだ commit 後フックだけが変える。
+//! `core/txn_ddl.rs` の `execute_table_ddl_in_txn_inner` が、表・索引以外の DDL をここへ委ねる。本体は
+//! autocommit と同じ `sql::ddl` の `*_in_txn`（共有 write txn を受け取る）で、第 2 の DDL 実行器は作らない。
+//! commit は Tx の COMMIT が 1 回だけ行い、メモリ上の状態は `SessionTransaction::mark_ddl_done` が積んだ
+//! commit 後フックだけが変える。
 //!
-//! 判定順（`txn_ddl.rs` の表・索引の DDL と同じ。権限の無い主体へ対象の有無を返さない）:
-//! DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否（`0A000`。writer を取る前・カタログを読む前）→
-//! writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。本体が失敗した Tx は `Failed` になる。
+//! 判定順（権限の無い主体へ対象の有無を返さない）: DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の拒否
+//! （`0A000`。writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→ 作成先の再判定 → DDL 本体。
+//! 本体が失敗した Tx は `Failed` になる。
 //!
-//! 未対応の形（fail-closed の `0A000`。受け皿は #3533・#3555）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の
-//! 作成・削除・改名（F2）、`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA` の一部の形
-//! （確定済みカタログで行う事前検査・名前解決が write txn の内容と食い違いうるため。DDL を積む前なら
-//! writer 保持中の確定済みカタログが write txn の起点と一致するため受理する）、
-//! DDL を積んだ後の列別名・`WITH CHECK OPTION` つき `CREATE VIEW` は Issue #3750 で write txn の上の事前検査で
-//! 受理した（関数・権限等の DDL・`removed`・SCHEMA の DDL の後、および本文がビューを指す形は固定文言の `0A000`。
-//! 受け皿は #3713・#3693）、
-//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`（`removed` の門。受け皿は #3782）、
-//! matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`（#3555）。Issue #3554 で `CREATE OR REPLACE VIEW`・
-//! `ALTER SEQUENCE ... RESTART`・要素つき `CREATE SCHEMA`・`DROP SCHEMA ... CASCADE` を受理した（上の条件つき）。
-//! Issue #3702 で RESTART の後の `nextval`・`setval`・`DEFAULT nextval` も受理した（下の Tx カーソル）。
-//! マテリアライズドビューは `core.rs` の入口が既定の腕（`0A000`）のまま拒否する。
+//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の関係（内部キー `#<id>.<name>`）の作成・削除・改名、
+//! `ALTER SEQUENCE ... RENAME TO` の後の `nextval`・`setval`、matview を含む SCHEMA の `DROP SCHEMA ... CASCADE`、
+//! DDL を積んだ後の一部の `CREATE VIEW`・`CREATE OR REPLACE VIEW`・要素つき `CREATE SCHEMA`（確定済みカタログと
+//! write txn の内容が食い違いうる形）。マテリアライズドビューは `core.rs` の入口が `0A000` で拒否する。
 //!
-//! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。カタログの
-//! 変更だけを Tx に積み、内部 ID の再利用による古いカーソルの引き継ぎは、払い出し時にその ID のカーソルを
-//! 捨てることで防ぐ（`catalog::sequence::create_sequence_in_txn_evicting`）。`RESTART` はカタログ（定義と
-//! 全テナント分の状態行）を Tx に積み、同じ Tx の採番は共有メモリ（COMMIT まで古い）を読まず write txn 単位の
-//! Tx カーソル（`storage::txn_sequence`・`storage::commit_log` の frame）で行う。COMMIT は Tx カーソルを状態行へ
-//! 書き戻してから、メモリ上の現在値を成功の直後・writer permit の保持中に捨てる（`commit_active`。autocommit と
-//! 同じ順序）。ROLLBACK・失敗・期限切れ・接続断では frame ごと消え、共有の現在値は変わらない。`ROLLBACK TO` は
-//! 取り消した RESTART の時代だけを捨て、残った時代のカーソルは戻さない。
+//! SEQUENCE の採番状態は非トランザクション性を保つ（ROLLBACK しても採番済みの値は戻らない）。`RESTART` の後の
+//! 同じ Tx の採番は共有メモリでなく Tx カーソル（`storage::txn_sequence`）で行い、COMMIT でだけ状態行へ書き戻す。
+//! ROLLBACK・失敗・期限切れ・接続断では共有の現在値は変わらない。
 
 use super::{EngineCore, ParsedSql};
 use crate::catalog::ViewCheckOption;

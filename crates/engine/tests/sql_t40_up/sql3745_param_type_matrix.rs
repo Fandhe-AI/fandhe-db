@@ -194,20 +194,21 @@ const PARAM_MISSING: &str =
 const PLUS_ON_TEXT: &str =
     "42883: undefined function: operator does not exist: + for the column type";
 
-/// ALTER の後に Describe(S)・Bind が返す拒否（両段で同じ）。宣言型つきの Parse では、新しい列型と宣言型の食い違いが
-/// 再 Parse の照合より先に型検査のエラーになる形がある。
+/// ALTER の後に Describe(S)・Bind が返す拒否（両段で同じ）。Parse 時の型を宣言として再解析した結果が型の食い違い
+/// （`42804`・`42883`）になる形は、宣言の有無を問わず PG17 と同じ SQLSTATE で返す（Issue #3824）。再解析が成功する形
+/// （拡がる変更など）は固定文言の `0A000` のまま（受理は #3823）。
 fn expected_after(col: &str, pos: &str, declared: bool) -> &'static str {
     match (col, pos, declared) {
-        ("st", "insert_values", true) => {
+        ("st", "insert_values", _) => {
             "42804: datatype mismatch: parameter $2 of type text cannot be assigned to a column of type bigint"
         }
-        ("st", "update_set", true) => {
+        ("st", "update_set", _) => {
             "42804: datatype mismatch: parameter $1 of type text cannot be assigned to a column of type bigint"
         }
-        ("st", "where", true) => {
+        ("st", "where", _) => {
             "42883: undefined function: operator does not exist: bigint and text (parameter $1)"
         }
-        ("bt", "where", true) => {
+        ("bt", "where", _) => {
             "42883: undefined function: operator does not exist: text and bigint (parameter $1)"
         }
         ("bt", "on_conflict", _) => PLUS_ON_TEXT,

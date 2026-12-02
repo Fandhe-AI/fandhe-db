@@ -193,7 +193,7 @@ pub fn digest(input: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
-/// 旧実装（バッチ全体を `Vec` へ連結してからパディングする一括処理版）の
+/// 一括処理版（バッチ全体を `Vec` へ連結してからパディングする）の
 /// 参照実装。ストリーミング版との等価性テストにのみ使う。
 #[cfg(test)]
 pub(crate) fn digest_reference(input: &[u8]) -> [u8; 32] {

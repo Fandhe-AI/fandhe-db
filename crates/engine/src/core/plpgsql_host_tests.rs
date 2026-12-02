@@ -703,7 +703,7 @@ fn conditions_work_for_single_comparisons_and_compound_forms() {
     .autocommit(&core, &c)
     .expect("exit when");
     assert_eq!(as_i64(&out), 2);
-    // 複合条件は受理する（Issue #2880・SQL-68。従来は 0A000）。
+    // 複合条件は受理する（SQL-68）。
     let out = call("BEGIN IF p > 0 AND p < 10 THEN RETURN 1; END IF; RETURN 0; END")
         .param("p", SqlColumnTypeName::Integer, int(3))
         .autocommit(&core, &c)

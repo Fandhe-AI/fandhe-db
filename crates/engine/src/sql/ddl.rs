@@ -2,41 +2,22 @@
 //! 実行権限ゲートと実行本体（SQL-23・TASK-85・TASK-202・TASK-203・TASK-205・
 //! TASK-206、Issue #899・#900・#902・#909・#908）。
 //!
-//! 責務境界: `core.rs::EngineCore::execute_parsed_in_session` の
-//! `ParsedSql::CreateTable`／`ParsedSql::DropTable`／`ParsedSql::AlterTable`
-//! 分岐から呼ばれる唯一の
-//! 入口として、DDL 実行権限の判定（[`require_ddl_permission`]。全 DDL 文が
-//! 通る単一の判定点。#900・#901・#907〜#909 の `ALTER TABLE`／`VIEW`／
-//! `FOREIGN KEY` 等もここを経由する想定）と、`crate::catalog::Storage::
-//! create_table`／`drop_table`（既存のカタログ反映・削除本体。いずれも
-//! `PolicyContext` を取らない全テナント対象の DDL）を SQL 表層の
-//! [`crate::sql::allowlist::SqlSurfaceError`] 契約へ写像する実行本体
-//! （[`execute_create_table`]・[`execute_drop_table`]）、および
-//! `crate::catalog::Storage::alter_table_add_column`（TABLE-5。O(1) 列追加・
-//! 既存行のバイト列を変えない）へ型名解決のうえ委譲する
-//! [`execute_alter_table_add_column`]（Issue #900）を担う。構文の許可
-//! リスト判定は `sql::allowlist` の管轄、ディスパッチ（先頭トークンの
-//! 覗き見・権限ゲートの呼び出し順序）は `core.rs` の管轄。
+//! `core.rs::EngineCore::execute_parsed_in_session` の `ParsedSql::CreateTable`／`DropTable`／
+//! `AlterTable` 分岐から呼ばれる唯一の入口。DDL 実行権限の判定（[`require_ddl_permission`]。
+//! 全 DDL 文が通る単一の判定点）と、`crate::catalog::Storage` のカタログ反映・削除
+//! （`PolicyContext` を取らない全テナント対象の DDL）を [`crate::sql::allowlist::SqlSurfaceError`]
+//! 契約へ写像する実行本体（[`execute_create_table`]・[`execute_drop_table`]・
+//! [`execute_alter_table_add_column`]）を担う。構文判定は `sql::allowlist` の管轄。
 //!
-//! **判定順序（fail-closed。決定的）**: 構文検証
-//! （`sql::allowlist::validate_create_table_tokens`／
-//! `validate_drop_table_tokens`／`validate_alter_table_tokens`。いずれも
-//! カタログ照会を一切行わない）→
-//! [`require_ddl_permission`]（`42501`。カタログ照会なし・書き込み
-//! トランザクション未開始）→ 実行本体（[`execute_create_table`]／
-//! [`execute_drop_table`]／[`execute_alter_table_add_column`]。書き込み
-//! トランザクション内で対象テーブル・列の存在・重複を判定。`42P07`／`42P01`／
-//! `42701`）。権限を持たない主体には対象
-//! テーブルの有無を問わず常に `42501` を返し、DDL 権限をテーブル存在の
-//! オラクルにしない（security.md「エラー・ログ経由で他テナントの
-//! データ・存在情報を漏らさない」対応）。
+//! **判定順序（fail-closed。決定的）**: 構文検証（カタログ照会なし）→ [`require_ddl_permission`]
+//! （`42501`。カタログ照会なし・書き込みトランザクション未開始）→ 実行本体（書き込み
+//! トランザクション内で存在・重複を判定。`42P07`／`42P01`／`42701`）。権限を持たない主体には
+//! 対象の有無を問わず常に `42501` を返し、DDL 権限をテーブル存在のオラクルにしない。
 //!
-//! [`crate::policy::PolicyContext`] はテナント ID と可視性のみを運び認証主体を
-//! 持たないため、DDL 権限は [`crate::sql::mode::SessionState::ddl_allowed`]
-//! （接続単位）として持ち、wire-server の handshake が認証成功後に 1 回だけ
-//! 付与する（`SessionState::allow_ddl` ドキュメント参照）。テナント境界とは
-//! 別軸の権限であり（テーブル・カタログは全テナント共有）、RLS の判定を
-//! 一切変更しない。
+//! [`crate::policy::PolicyContext`] は認証主体を持たないため、DDL 権限は接続単位の
+//! [`crate::sql::mode::SessionState::ddl_allowed`] として持ち、wire-server の handshake が
+//! 認証成功後に 1 回だけ付与する。テナント境界とは別軸の権限で（テーブル・カタログは
+//! 全テナント共有）、RLS の判定を変更しない。
 
 use crate::catalog::privilege::owner::OwnerGate;
 use crate::catalog::sequence::AlterSequenceError;
@@ -911,8 +892,7 @@ pub enum AlterTableAction {
     /// Issue #1068）のいずれの成功も本 variant を共有する（新しい variant を
     /// 追加しない。呼び出し元は制約の種別を区別しない）。
     AddConstraint { constraint_name: String },
-    /// `DROP CONSTRAINT <name>`（Issue #1067）。CHECK 名を指定した DROP も
-    /// Issue #1068 以降は本 variant を返す（以前は `0A000` で拒否していた）。
+    /// `DROP CONSTRAINT <name>`（Issue #1067）。CHECK 名を指定した DROP も本 variant を返す。
     DropConstraint { constraint_name: String },
     /// `DROP COLUMN <col>`（TABLE-19、Issue #1167）。**BREAKING CHANGE**: variant 追加。
     DropColumn { column_name: String },
@@ -949,29 +929,22 @@ pub enum AlterTableAction {
 }
 
 /// `ALTER TABLE <table> ADD COLUMN <column> <type>` の実行本体（Issue #900）。
-/// 呼び出し元（`core.rs`）は [`require_ddl_permission`] を必ず先に呼んでいる
-/// 前提（対象テーブルの存在確認・ENUM 型名解決はいずれもカタログ照会のため、
-/// 権限ゲートより後に置く）。
+/// 呼び出し元（`core.rs`）は [`require_ddl_permission`] を必ず先に呼んでいる前提
+/// （存在確認・ENUM 型名解決はカタログ照会のため権限ゲートより後に置く）。
 ///
 /// 判定順序（決定的）:
-/// 1. 対象テーブルの存在確認。存在しなければ、同名のビューがあれば `42809`
-///    （ビューへの DDL・書き込みは非対応。`CREATE VIEW`〔Issue #909〕の書き込み
-///    系と同じ扱い）、無ければ `42P01`。型名解決より先に行い、存在しない
-///    テーブルへの要求が型名の不正（`42601`／`0A000`）で答えられないようにする。
-/// 2. 型名解決: `VECTOR` は常に `0A000`（`SqlSurfaceError::FeatureNotSupported`。
-///    `sql::ddl_column_type` モジュールドキュメント参照）、ENUM 型名候補は
-///    `storage.get_enum_type` で存在確認（未登録は `42601`）、それ以外のスカラー
-///    型はそのまま `catalog::ColumnType` へ変換する。
-/// 3. `catalog::Storage::alter_table_add_column`（単一 write トランザクション内で
-///    テーブルの存在・列数上限・列名重複を再確認。TOCTOU なし）。1. と 3. の間に
-///    テーブルが削除された場合も 1. と同じ写像（`42P01`／`42809`）になる。
+/// 1. 対象テーブルの存在確認。無ければ、同名のビューがあれば `42809`、無ければ `42P01`。
+///    型名解決より先に行い、存在しないテーブルへの要求が型名の不正で答えられないようにする。
+/// 2. 型名解決: `VECTOR` は常に `0A000`（`sql::ddl_column_type` 参照）、ENUM 型名候補は
+///    `storage.get_enum_type` で存在確認（未登録は `42601`）、他のスカラー型は
+///    `catalog::ColumnType` へ変換する。
+/// 3. `catalog::Storage::alter_table_add_column`（単一 write トランザクション内で存在・
+///    列数上限・列名重複を再確認。TOCTOU なし。1. と 3. の間の削除も 1. と同じ写像）。
 ///
-/// `NOT NULL`／`DEFAULT` を受け付ける（Issue #1169）。`DEFAULT` は列型との整合
-/// （[`add_column_default`]）・値の束縛（`22000`／`22003`／`22007`／`22008`／`22P02`）を検証してから渡し、
-/// 既存行は読み出し時に既定値として見える。`DEFAULT` なしの `NOT NULL` は行の
-/// 有無によらず構造検証段階で一律 `42601` 拒否される（TABLE-16。`Storage` を直接呼ぶ
-/// Rust API は `CatalogError::Invalid`。行ストアを参照せず他テナントの行の存在を漏らさない）。
-/// `DEFAULT`・`NOT NULL` のいずれも無い列は従来どおり nullable（TABLE-5）。
+/// `DEFAULT` は列型との整合（[`add_column_default`]）・値の束縛（`22000`／`22003`／`22007`／
+/// `22008`／`22P02`）を検証してから渡し、既存行は読み出し時に既定値として見える。`DEFAULT`
+/// なしの `NOT NULL` は行の有無によらず構造検証段階で一律 `42601` 拒否される
+/// （他テナントの行の存在を漏らさない。`Storage` 直接呼びは `CatalogError::Invalid`）。
 pub(crate) fn execute_alter_table_add_column(
     storage: &Storage,
     stmt: &ValidatedAlterTableAddColumn,

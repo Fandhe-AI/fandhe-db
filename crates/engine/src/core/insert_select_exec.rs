@@ -1,30 +1,23 @@
-//! `INSERT ... SELECT` の実行本体（SQL-51・Issue #1733。親: #1731）。
+//! `INSERT ... SELECT` の実行本体（SQL-51）。
 //!
-//! 責務境界: 構文検証と束縛（列数・型の静的照合）は構文・束縛側（#1732）、内容照合ハッシュの
-//! 文正規化（#1734）は台帳側の担当で、本モジュールは渡された文ハッシュで台帳を照合・記録する
-//! （内側 SELECT の評価前に事前照合し、0 行でも記録する）。本モジュールは検証済みの内側 SELECT を **書き込むセッションの
-//! `PolicyContext`** で既存の読み取り経路（`execute_read_statement_with_limits`）に通して実体化し、
-//! 結果行を `Vec<BoundInsert>` へ変換して、複数行 `VALUES`・COPY と同じ書き込み経路
-//! （`sql::exec::execute_insert_*_in`）へ渡すところまでを担う（第 2 の書き込み経路を作らない）。
+//! 検証済みの内側 SELECT を **書き込むセッションの `PolicyContext`** で既存の読み取り経路
+//! （`execute_read_statement_with_limits`）に通して実体化し、結果行を `Vec<BoundInsert>` へ変換して、複数行
+//! `VALUES`・COPY と同じ書き込み経路（`sql::exec::execute_insert_*_in`）へ渡す（第 2 の書き込み経路は作らない）。
+//! 渡された文ハッシュで台帳を照合・記録する（内側 SELECT の評価前に事前照合し、0 行でも記録する）。
 //!
-//! テナント境界（P0）: 内側 SELECT は RLS を暗黙に適用する既存経路でしか評価しない（独自の走査を
-//! 持たない）ため、他テナントの Private 行・不可視行は材料にならない。挿入行の所有テナントと
-//! 可視性は書き込み段が `ctx` と `Private` に固定する。エラー文言には行の値・他テナントの存在を
-//! 含めない（行数超過は固定文言の `54000`）。
+//! テナント境界（P0）: 内側 SELECT は RLS を暗黙に適用する既存経路でしか評価しないため、他テナントの
+//! Private 行・不可視行は材料にならない。挿入行の所有テナントと可視性は書き込み段が `ctx` と `Private` に
+//! 固定する。エラー文言には行の値・他テナントの存在を含めない（行数超過は固定文言の `54000`）。
 //!
-//! 原子性・上限: 内側の結果は全行を実体化してから書き込む（Halloween 問題なし。自己参照の
-//! `INSERT INTO t SELECT ... FROM t` でも挿入行を同じ文は読まない）。上限は 2 段で、実体化時に
-//! `--max-result-rows`（`cap+1` 超過検出）、挿入前に `--max-insert-rows` と INDEX-4 のバッチ上限を
-//! 判定する。すべて書き込みの前に行うため、超過・変換失敗では何も書かれない。書き込みは既存の
-//! 単一 write txn で行い、制約違反なども txn の abort で全体が拒否される（部分挿入なし）。
+//! 原子性・上限: 内側の結果は全行を実体化してから書き込む（自己参照の `INSERT INTO t SELECT ... FROM t`
+//! でも挿入行を同じ文は読まない）。上限は実体化時に `--max-result-rows`（`cap+1` 超過検出）、挿入前に
+//! `--max-insert-rows` と INDEX-4 のバッチ上限を判定する。すべて書き込みの前なので、超過・変換失敗では
+//! 何も書かれない。書き込みは単一 write txn で行い、制約違反も txn の abort で全体が拒否される。
 //!
-//! スナップショット: autocommit は確定済みスナップショットで評価し、挿入は
-//! `WriteTarget::Autocommit`（DEFERRED の FK 検査を含む既存の挙動）で行う。明示トランザクションは
-//! 共有 write txn を読み取り源にも書き込み先にも使う（自トランザクションの未 commit 変更が見え、
-//! ROLLBACK で破棄される）。設計判断は `docs/design/insert-select.md`。
-//!
-//! 呼び出し元: `core.rs` の autocommit 腕・明示トランザクション腕の `ParsedSql::InsertSelect`
-//! （入口は `execute_parsed_insert_select`。束縛は #1732 の `sql::insert_select::bind`）。
+//! スナップショット: autocommit は確定済みスナップショットで評価し、挿入は `WriteTarget::Autocommit`
+//! （DEFERRED の FK 検査を含む）で行う。明示トランザクションは共有 write txn を読み取り源にも書き込み先にも
+//! 使う（未 commit の変更が見え、ROLLBACK で破棄される）。設計: `docs/design/insert-select.md`。
+//! 呼び出し元: `core.rs` の autocommit 腕・明示トランザクション腕の `ParsedSql::InsertSelect`。
 
 use super::write_input_cap::WriteInputCap;
 use super::EngineCore;

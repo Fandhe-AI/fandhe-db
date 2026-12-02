@@ -1,13 +1,11 @@
 //! ビューへの `INSERT`／`UPDATE`／`DELETE` を INSTEAD OF ROW トリガへ振り替える実行本体
-//! （TABLE-45・TABLE-43・Issue #3193。設計記録: `docs/design/trigger-instead-of.md`）。
+//! （TABLE-45・TABLE-43。設計記録: `docs/design/trigger-instead-of.md`）。
 //!
-//! 役割: `core.rs` のビュー書き込み腕（`ParsedSql::ViewInsert`／`ViewUpdate`／`ViewDelete`。autocommit・
-//! 明示トランザクション）が、書き込みテナント自身の scope に該当イベントの INSTEAD OF トリガがあるときだけ
-//! 本モジュールへ振り分ける（トリガが無ければ従来の自動書き換え経路。更新可能ビューでもトリガがあれば
-//! トリガを優先する。PostgreSQL と同じ）。本モジュールは次を担う。
+//! `core.rs` のビュー書き込み腕（autocommit・明示トランザクション）が、書き込みテナント自身の scope に該当イベントの
+//! INSTEAD OF トリガがあるときだけ本モジュールへ振り分ける（トリガが無ければ従来の自動書き換え経路。更新可能
+//! ビューでもトリガがあればトリガを優先する。PostgreSQL と同じ）。
 //!
-//! - ビューの公開列から行型（[`TableSchema`]）を合成する（`view_output_columns`・`matview` と同じ導出器を
-//!   再利用し、第 2 の導出器は作らない。疑似列 `id` を持たない採番方式の形）
+//! - ビューの公開列から行型（[`TableSchema`]）を合成する（`view_output_columns`・`matview` と同じ導出器を再利用）
 //! - INSERT: `VALUES` を既存の束縛器（`bind_insert_form`）で合成スキーマへ束縛し、行ごとに発火する
 //! - UPDATE／DELETE: OLD 行を、ビューを読む `SELECT`（文の `WHERE` 以降のトークンを再利用。SQL 文字列は組み立てない）を
 //!   外側の write txn を読み取り源にして実行して得る。UPDATE の NEW は OLD に `SET` を適用して作る
@@ -17,9 +15,8 @@
 //! テナント境界（P0）: トリガ本体は書き込みを発行したテナントの `PolicyContext` で、同じ write txn の中でだけ
 //! 実行される（`TriggerWriteHandle`。文脈は差し替えられない）。OLD 行はビュー本文を呼び出しセッション自身の
 //! `PolicyContext` で評価して得るため、他テナントの行・作成者の可視性は材料にならない（RLS-10 (b)）。
-//! トリガの有無の判定は書き込みテナントの scope のカタログだけで行い、他テナントの定義に依存しない。
-//! 未対応の形（`RETURNING`・`ON CONFLICT`・`PARTITIONED`・`USING OPERATION_ID` 等）は固定文言の `0A000` で
-//! 拒否する（fail-closed）。
+//! トリガの有無の判定は書き込みテナントの scope のカタログだけで行う。未対応の形（`RETURNING`・`ON CONFLICT`・
+//! `PARTITIONED`・`USING OPERATION_ID` 等）は固定文言の `0A000` で拒否する（fail-closed）。
 
 use super::{EngineCore, ParsedSql};
 use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents, TriggerLevel, TriggerTiming};

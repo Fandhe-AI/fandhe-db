@@ -114,13 +114,9 @@ impl Decimal {
     /// レベルでは強制できない）。`-0` は正規化（`unscaled == 0` のとき符号は
     /// 常に非負）する。
     ///
-    /// `scale > MAX_PRECISION` は `NumericError::OutOfRange` を返す
-    /// （fail-closed）。以前の実装は範囲外 `scale` を `MAX_PRECISION` へ
-    /// 暗黙に丸めていたが、`from_parts(1, 39)` が本来表す `10^-39` の値を
-    /// 検証なしに `10^-38` という別の数値へ変えてしまい、以後の `Display`・
-    /// ハッシュ・格納判定のすべてが誤った値を正として扱う結果になっていた
-    /// （P1 指摘対応）。呼び出し元が範囲外を渡し得る限り、丸めではなく
-    /// 明示的な拒否で不変条件を守る。
+    /// `scale > MAX_PRECISION` は `NumericError::OutOfRange` を返す（fail-closed）。
+    /// 丸めると `from_parts(1, 39)` の `10^-39` が別の値 `10^-38` に変わり、以後の
+    /// `Display`・ハッシュ・格納判定が誤った値を正として扱うため、明示的に拒否する。
     pub fn from_parts(unscaled: i128, scale: u8) -> Result<Self, NumericError> {
         if scale > MAX_PRECISION {
             return Err(NumericError::OutOfRange);
@@ -1261,11 +1257,8 @@ mod tests {
 
     #[test]
     fn from_parts_rejects_out_of_range_scale() {
-        // 呼び出し元がカタログ検証（`0..=MAX_PRECISION`）を経由せず
-        // `MAX_PRECISION` 超過の `scale` を渡した場合、以前の実装は
-        // `MAX_PRECISION` へ暗黙に丸めていたが、これは `from_parts(1, 39)`
-        // が本来表す `10^-39` を検証なしに別の数値（`10^-38`）へ変えてしまう
-        // 問題があった（P1 指摘対応）。丸めず明示的に拒否することを固定する。
+        // カタログ検証（`0..=MAX_PRECISION`）を経由せず `MAX_PRECISION` 超過の `scale` を
+        // 渡しても、丸めず（`10^-39` を `10^-38` に変えない）明示的に拒否することを固定する。
         assert_eq!(Decimal::from_parts(1, 39), Err(NumericError::OutOfRange));
         assert_eq!(
             Decimal::from_parts(5, u8::MAX),
@@ -1534,7 +1527,7 @@ mod tests {
     #[test]
     fn trailing_garbage_with_int_overflow_is_malformed() {
         // 走査を先に行うため、文法違反は桁あふれより優先して 22000 になる
-        // （どちらも fail-closed の拒否。Issue #1358 のレビュー指摘で固定）。
+        // （どちらも fail-closed の拒否）。
         assert!(matches!(
             col("99999999x", 5, 2),
             Err(NumericError::Malformed(_))

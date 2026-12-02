@@ -321,7 +321,7 @@ fn wire_uncommitted_rows_are_invisible_to_other_connections() {
 
 /// 拡張クエリ（Parse/Bind/Execute/Sync）の `INSERT`（トリガ発火）は RESTART を積んだ Tx でも採番し、`DO` は
 /// 固定文言の `0A000`（受け皿は #3533）。拒否後の Tx は失敗状態（`E`）で、ROLLBACK の後の共有の現在値は不変（次は 13）。
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn wire_extended_insert_numbers_and_do_stays_rejected_after_restart() {
     let (addr, _g) = serve();

@@ -1,24 +1,19 @@
-//! コサイン距離カーネルと brute-force Top-k（Issue #1987。ポインタ: SQL-33・TASK-237／238。
-//! 方式の比較は #1986 の ADR（Proposed）を参照）。
+//! コサイン距離カーネルと brute-force Top-k（SQL-33・TASK-237／238）。
 //!
-//! 責務境界: 正規化していない入力でも `1 - cos` を返す距離計算と、距離昇順の総当たり
-//! Top-k を提供する。内積経路（`kernel.rs::CpuScalarProvider`、スコア降順・f32）とは
-//! 別系統で、距離は昇順・f64 で扱う。`<=>` の実行は #1991 でこのカーネルへ切り替わり、
-//! `SearchProvider::search_cosine`／`search_cosine_subset` の既定実装（単一スレッド）経由で
+//! 責務境界: 正規化していない入力でも `1 - cos` を返す距離計算と、距離昇順の総当たり Top-k を提供する。
+//! 内積経路（`kernel.rs::CpuScalarProvider`、スコア降順・f32）とは別系統で、距離は昇順・f64 で扱う。
+//! `<=>` は `SearchProvider::search_cosine`／`search_cosine_subset` の既定実装（単一スレッド）経由で
 //! `sql::exec` の DISTANCE 段が呼ぶ。既定エンジンの `ParallelSearchProvider` は行範囲／スロットを
-//! 分割する並列版で上書きし、ワーカーは [`cosine_range`]／[`cosine_range_by_slots`] を共有する
-//! （Issue #3216）。HNSW／GPU の metric 対応は #1996〜#2005 の担当。
+//! 分割する並列版で上書きし、ワーカーは [`cosine_range`]／[`cosine_range_by_slots`] を共有する。
 //!
-//! 計算式は [`cosine_distance_from_parts`] に一本化する。内積と各ノルム² は
-//! `kernel::dot`（ISA 別 SIMD）で f32 累積し、除算以降を f64 で行う。行ノルム²は
-//! 外から渡された値（C2）でも、その場の `dot(x, x)`（C1）でも同じ関数・同じ加算順序
-//! なので、両経路の結果はビット一致する。
+//! 計算式は [`cosine_distance_from_parts`] に一本化する。内積と各ノルム² は `kernel::dot`（ISA 別 SIMD）
+//! で f32 累積し、除算以降を f64 で行う。行ノルム²は外から渡された値（C2）でも、その場の
+//! `dot(x, x)`（C1）でも同じ関数・同じ加算順序なので、両経路の結果はビット一致する。
 //!
-//! ゼロノルム（Issue #2240。ポインタ: SQL-33 (3)）: ゼロノルムの行・クエリの距離は NaN
-//! になり、エラーにも除外にもせず昇順の末尾（全数値より後ろ）に並べる。NaN 同士は
-//! 順序キー昇順で、NaN 行も `k` の枠を消費する（pgvector の `LIMIT k` と同じ）。
-//! クエリがゼロノルムなら全行 NaN で、順序キー昇順の先頭 `k` 行が返る。一方クエリの
-//! 非有限成分は入力不正として従来どおり `NonFiniteQuery` で拒否する（fail-closed）。
+//! ゼロノルム（SQL-33 (3)）: ゼロノルムの行・クエリの距離は NaN になり、エラーにも除外にもせず
+//! 昇順の末尾（全数値より後ろ）に並べる。NaN 同士は順序キー昇順で、NaN 行も `k` の枠を消費する
+//! （pgvector の `LIMIT k` と同じ）。クエリがゼロノルムなら全行 NaN で、順序キー昇順の先頭 `k` 行が
+//! 返る。一方クエリの非有限成分は入力不正として `NonFiniteQuery` で拒否する（fail-closed）。
 
 use std::collections::{BinaryHeap, TryReserveError};
 

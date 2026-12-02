@@ -1,50 +1,21 @@
-//! TASK-99（対象ビヘイビア: RECOVER-8。ポインタ: `docs/spec/05-tasks.md` TASK-99・
-//! `docs/spec/04-behavior/recovery.md` RECOVER-8）の実装。
+//! プロセス内のエラーを 2 系統に分け、panic は即時終了する（RECOVER-8。
+//! ポインタ: `docs/spec/04-behavior/recovery.md`）。
 //!
-//! 契約: プロセス内で発生するエラーを 2 系統に統一する。
+//! - 回復可能エラー（`Result::Err`）: [`crate::error_format`] が `wire_code` 契約の
+//!   応答へ写像し、プロセス・接続は継続する。本モジュールは関与しない。
+//! - panic: 経路・スレッドを問わずプロセスを abort する。redb のハンドル等の共有状態が
+//!   汚染された可能性があるため、スレッドだけ殺して継続するより即時終了して外側の
+//!   再起動に委ねる。`commit_boundary`（commit 後の panic のみ）や `panic_hook`
+//!   （緊急応答の送出）が捕捉しない panic も含む最終防衛線である。
 //!
-//! 1. **回復可能エラー**（`Result::Err` として捕捉されるもの）: 既存の
-//!    [`crate::error_format`]（TASK-152・ERR-2）が `wire_code` 契約のエラー応答へ
-//!    写像し、プロセス・接続は処理を継続する。本モジュールはこちらには関与しない。
-//! 2. **panic**: 読み取り経路・書き込み経路を問わず、発生箇所・スレッドに関わらず
-//!    プロセスを即座に終了する（fail-fast）。プロセス内で共有される状態（redb の
-//!    ハンドル・接続プール等）が panic により汚染された可能性がある以上、
-//!    「当該スレッドのみを殺して他接続の処理を継続する」既定の Rust の挙動より、
-//!    即時終了して外側の再起動機構に委ねる方が安全側という判断による。
+//! 呼び出し元契約: `wire-server::main::run_server` だけが、
+//! `panic_hook::install_panic_hook()` の**直後**に [`install`] を呼ぶ。[`install`] は
+//! 差し替え前のフック（`panic_hook` が差し込んだもの）を先に呼んでから abort するため、
+//! 緊急応答の送出は退行しない。engine のライブラリ初期化（`EngineCore::open` 等）からは
+//! 呼ばない（`catch_unwind` を使うテストや他バイナリの panic 挙動を暗黙に変えないため）。
 //!
-//! 責務境界（[`crate::recovery::commit_boundary`]・[`crate::recovery::panic_hook`]
-//! との違い）: `commit_boundary` の各ガードは「commit 成功後の panic に限り」
-//! abort する狭い安全弁（TASK-96・RECOVER-5）であり、`panic_hook` はその abort
-//! 前段で緊急応答の送出を試みる観測可能性側（TASK-97・RECOVER-6）に過ぎない。
-//! いずれも「commit-pending でない panic」（例: 読み取り経路中の panic、commit を
-//! 一切伴わない処理中の panic）を捕捉しない。本モジュールは exhaustive な
-//! fail-fast をプロセス全体へ一括で与える最終防衛線であり、[`install`] は既存の
-//! `panic_hook::install_panic_hook` の**後**に呼ぶ契約（下記「導入順序」参照）。
-//!
-//! 導入順序（呼び出し元契約）: `wire-server::main::run_server` が起動時に
-//! `panic_hook::install_panic_hook()` を呼んだ**直後**に本モジュールの
-//! [`install`] を呼ぶ。`std::panic::set_hook` はプロセスに 1 つのフックしか
-//! 保持できないため、[`install`] は「自分がフックへ差し替わる際に捕捉した
-//! 直前のフック（＝ `panic_hook` が既に差し込んだもの）を必ず先に呼んでから
-//! abort する」ことで、TASK-97・RECOVER-6 の緊急応答送出を退行させずに
-//! fail-fast を最外層として被せる（`panic_hook` 側は「緊急応答を送れた場合は
-//! 前フックを呼ばない」契約のため、緊急応答が送れなかった通常経路でのみ
-//! `panic_hook` から `install` 前のフック〔Rust 既定など〕へ更に委譲される。
-//! いずれの分岐でも [`install`] の abort は unwind の続きとして必ず実行される）。
-//!
-//! 呼び出し先の限定: engine 側のライブラリ初期化（`EngineCore::open` 等）からは
-//! 呼ばない契約（[`crate::recovery::panic_hook::install_panic_hook`] と同じ理由
-//! ―― engine 単体の
-//! `catch_unwind` を使うテスト・engine をライブラリとして使う他バイナリの
-//! panic 挙動を暗黙に変えないため）。`install()` を呼ぶのは
-//! `wire-server::main::run_server` のみを想定する。
-//!
-//! 診断出力の書き込み失敗は本モジュールの対象外（Issue #1081、
-//! ポインタ: `docs/design/stderr-log-write-failure.md`）: 本フックが出す固定
-//! 文言も含め、stderr への診断ログ出力自体は
-//! [`crate::recovery::stderr_log::write_line`]／[`crate::log_stderr`] を通し、
-//! 読み手が閉じた後の書き込み失敗（`EPIPE` 等）を無視する。panic 自体を捕捉
-//! しない点・panic が発生した場合に必ず abort する点は従来どおり変わらない。
+//! 診断出力の書き込み失敗（`EPIPE` 等）は [`crate::recovery::stderr_log::write_line`] が
+//! 無視する（`docs/design/stderr-log-write-failure.md`）。panic 時に必ず abort する点は変わらない。
 
 use std::sync::Once;
 

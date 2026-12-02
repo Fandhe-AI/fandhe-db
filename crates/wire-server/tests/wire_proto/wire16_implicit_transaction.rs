@@ -205,11 +205,11 @@ fn upsert_returning_in_implicit_transaction_is_accepted_and_committed() {
     assert_eq!(visible_ids(&mut alice), vec!["1", "2", "3", "61", "62"]);
 }
 
-/// 暗黙トランザクション内で対応できない文（`CREATE TABLE ... AS`。表・索引の DDL は SQL-80・
+/// 暗黙トランザクション内で対応できない文（`DROP MATERIALIZED VIEW`。`CREATE TABLE ... AS` は #3856 で DDL を積む前に対応。表・索引の DDL は SQL-80・
 /// Issue #3313、VIEW・SEQUENCE・SCHEMA・型の DDL は Issue #3315、`CREATE MATERIALIZED VIEW` は Issue #3555 で対応済み（`REFRESH`・`DROP` は Tx 内で `0A000` のまま）。`UPDATE ... RETURNING` は
 /// Issue #1272 で対応済み）は `0A000`。先行する書き込みは残らず、接続は `'I'`。
 #[test]
-// tracked: #3533
+// tracked: #3703
 fn unsupported_statement_in_implicit_transaction_rolls_back_with_0a000() {
     let (core, _guard) = new_core_three_tenant_docs();
     let (mut alice, _bob) = spawn_both(core);
@@ -217,7 +217,7 @@ fn unsupported_statement_in_implicit_transaction_rolls_back_with_0a000() {
     send_simple_query(
         &mut alice,
         &format!(
-            "{}; CREATE TABLE ctas_pinned AS SELECT id FROM docs",
+            "{}; DROP MATERIALIZED VIEW IF EXISTS pinned_mv",
             insert_sql(61, "imp-1")
         ),
     );

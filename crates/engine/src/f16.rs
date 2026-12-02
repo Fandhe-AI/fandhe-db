@@ -26,9 +26,7 @@ pub(crate) fn fits_f16(value: f32) -> bool {
 
 /// f32 を IEEE 754 binary16（f16）のビットパターンへ丸める。オーバーフローは
 /// ±Inf へ飽和し、指数アンダーフロー域はサブノーマル f16 として正しく
-/// round-to-nearest-even で丸める（`batch_search.rs` から移設。旧実装の
-/// codex レビュー指摘対応履歴はそちらの履歴として残置し、ここでは挙動のみを
-/// 引き継ぐ）。
+/// round-to-nearest-even で丸める。
 pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;

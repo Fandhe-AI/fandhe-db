@@ -1,42 +1,23 @@
 //! 辞書的情報源抽出パイプライン（TASK-109、対象ビヘイビア: PLAN-5。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-109・`docs/spec/04-behavior/query-planning.md` PLAN-5）。
 //!
-//! 責務境界: DB に索引化済みのコーパス（ファイル形 `INSERT` のパス・本文）から、
-//! 後続の LLM クエリプランニング（TASK-110 以降）が固定接頭辞コンテキストとして使う
-//! 「辞書的情報源」を機械抽出する**純関数的な API**を提供する。`chunking.rs`・
-//! `sparse.rs` と同じ流儀で storage / catalog / policy へは結線しない（行データの
-//! 取得・世代整合キャッシュとの結線は `core.rs::DictionaryCache` の責務）。
+//! 索引化済みのコーパス（ファイル形 `INSERT` のパス・本文）から、後続の LLM クエリプランニング（TASK-110 以降）が
+//! 固定接頭辞コンテキストとして使う「辞書的情報源」を機械抽出する**純関数的な API**。`chunking.rs`・`sparse.rs` と
+//! 同じ流儀で storage / catalog / policy へは結線しない（取得・世代整合キャッシュとの結線は `core.rs::DictionaryCache`）。
+//! シンボル辞書は常に抽出し、ファイルツリー・用語索引は [`DictionaryConfig`] のフラグで無効化できる。依存は追加しない
+//! （dependency-policy）ため、抽出・トークナイズは手書きの行パーサ／文字走査で実装し、`sparse.rs` とは共有しない。
 //!
-//! シンボル辞書は [`DictionaryConfig`] に無効化スイッチを持たず常に抽出する。
-//! ファイルツリー・用語索引は同 config のフラグで無効化できる。新しい情報源の
-//! 追加は [`DictionarySourceKind`] へのバリアント追加＋抽出関数 1 つの追加で
-//! 完結する構造にする（段階的追加可能な設計）。
+//! 有界化契約（untrusted 入力・fail-closed。.claude/rules/coding-rust.md）: 本文は呼び出し元でバイト長・行数の上限を
+//! 通過済みだが、本モジュールでも「1 抽出単位あたりの最大シンボル数」「シンボル名・パス・用語の最大長」「辞書全体の
+//! 最大エントリ数・概算バイト量」を独立に持つ。上限超過は決定的に切り詰めて [`Dictionary::truncated`] を立てる。
+//! これは検索を広域側（recall）へ劣化させる安全劣化で、テナント境界・可視性判定には関与しない
+//! （境界は `core.rs` の `DictionaryCache`・`tenant::visible_rows` が担保する）。
 //!
-//! 依存は追加しない（dependency-policy: regex 等の新規クレートは不可）ため、シンボル
-//! 抽出・トークナイズはいずれも手書きの行パーサ／文字走査で実装する。`sparse.rs`
-//! （BM25 用トークナイザ・CJK バイグラム込み）とは責務・要件が異なる（本モジュールは
-//! ASCII 識別子中心の軽量な頻度集計で十分）ため共有せず、本モジュール内に閉じる。
-//!
-//! untrusted 入力に対する有界化（fail-closed。.claude/rules/coding-rust.md）:
-//! 抽出対象の本文は呼び出し元（`chunking.rs` 経由でチャンク化済み）で既に
-//! バイト長・行数の上限を通過済みだが、本モジュールでも独立に「1 抽出単位あたりの
-//! 最大シンボル数」「シンボル名・パス・用語の最大長」「辞書全体の最大エントリ数・
-//! 概算バイト量」を持つ。上限超過は決定的に切り詰め、[`Dictionary::truncated`] を
-//! 立てる。これは検索を広域側（recall）へ劣化させる安全劣化であり、テナント境界・
-//! 可視性判定には一切関与しない fail-open ではない（呼び出し元 `core.rs` の
-//! `DictionaryCache`・`tenant::visible_rows` がテナント境界を担保する）。
-//!
-//! 決定性: 内部コンテナはすべて `BTreeMap` / `BTreeSet` を用い、反復順序を
-//! 入力（行走査）順に依存させない（`scripts/check_sort_determinism.sh` との整合）。
-//! [`Dictionary::finish`] が行う最終切り詰め（[`cap_btreeset`]・用語索引の
-//! 上位 N 選定）は挿入順ではなくソート順（辞書順・頻度順）で行うため決定的だが、
-//! [`DictionaryBuilder::ingest`] 内の生の安全弁（[`MAX_DICTIONARY_SYMBOLS`]・
-//! [`MAX_DICTIONARY_PATHS`]・[`MAX_TERM_INDEX_RAW_ENTRIES`]）は「これ以上の新規
-//! エントリを積み上げない」形の早期打ち切りであり、どのエントリが最初に打ち切りの
-//! 対象になるかは呼び出し元の走査順序（`tenant::visible_rows` のページング順）に
-//! 依存する。実運用では最終切り詰め後の集合が生の安全弁に到達すること自体が稀
-//! （安全弁は DoS 対策の最終防衛線）であり、到達時は [`Dictionary::truncated`] が
-//! 立つため、呼び出し元は「切り詰めが発生したこと」自体は決定的に検知できる。
+//! 決定性: 内部コンテナは `BTreeMap` / `BTreeSet` で、反復順序を入力順に依存させない
+//! （`scripts/check_sort_determinism.sh`）。[`Dictionary::finish`] の最終切り詰めはソート順で行うため決定的だが、
+//! [`DictionaryBuilder::ingest`] 内の生の安全弁（[`MAX_DICTIONARY_SYMBOLS`]・[`MAX_DICTIONARY_PATHS`]・
+//! [`MAX_TERM_INDEX_RAW_ENTRIES`]）は早期打ち切りで、最初に打ち切られるエントリは呼び出し元の走査順に依存する。
+//! 到達時は [`Dictionary::truncated`] が立つため、切り詰めの発生自体は決定的に検知できる。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -126,11 +107,9 @@ pub enum SymbolKind {
 ///
 /// `unit_seq` は [`extract_rust_symbols`] を呼んだ抽出単位（チャンク）の呼び出し順
 /// 連番（[`DictionaryBuilder`] が付与）であり、`line` がチャンク相対値であることの
-/// 埋め合わせとして同一性に含める（TASK-109・PLAN-5 レビュー対応: `line` のみを
-/// 同一性に使うと、別チャンクの同名・同種シンボルがたまたま同じチャンク相対行番号に
-/// 来た場合に `BTreeSet` 上で衝突し、後から挿入した側が黙って欠落していた。ADR の
-/// 「チャンク化でシンボル欠落しない」契約に反するため、チャンク単位で一意な値を
-/// 同一性へ組み込むことで衝突自体をなくす）。
+/// 埋め合わせとして同一性に含める（`line` のみだと、別チャンクの同名・同種シンボルが
+/// 同じチャンク相対行番号に来た場合に `BTreeSet` 上で衝突して黙って欠落し、ADR の
+/// 「チャンク化でシンボル欠落しない」契約に反する）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Symbol {
     pub path: String,
@@ -144,9 +123,7 @@ pub struct Symbol {
 /// 戻り値の `bool` は実際に切り詰めが発生したか（`s` の文字数が `max_chars` を
 /// 超えていたか）を示す。呼び出し元はこれを集約して
 /// [`DictionaryBuilder::truncated`] / [`Dictionary::truncated`] へ伝播させる
-/// 契約（モジュールドキュメント「有界化契約」参照。TASK-109・PLAN-5 レビュー
-/// 対応: 従来は切り詰めの有無を呼び出し元へ返さず、シンボル名・パス・用語の
-/// 個別切り詰めが `truncated` に反映されないまま黙殺されていた）。
+/// 契約（モジュールドキュメント「有界化契約」参照）。
 fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     if s.chars().count() <= max_chars {
         return (s.to_string(), false);
@@ -155,7 +132,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
 }
 
 /// `chars` を先頭から走査しながら `max_chars` 文字までのみ確保する（untrusted 入力に
-/// 対する有界化。PR #249 codex-review P1 指摘対応）。[`truncate_chars`] は入力全体を
+/// 対する有界化）。[`truncate_chars`] は入力全体を
 /// 一旦保持してから切り詰めるため、非常に長い 1 語（区切り文字を含まない識別子・
 /// 単語）を含む入力では確保量が入力長に比例してしまう。本関数は走査中に保持文字数
 /// 自体を上限で止めるため、確保量は常に `max_chars` 相当で頭打ちになる。戻り値の
@@ -184,9 +161,9 @@ fn take_chars_bounded(chars: impl Iterator<Item = char>, max_chars: usize) -> (S
 /// 過検出は安全側（recall 側）の劣化に留まる。モジュールドキュメント参照）。
 ///
 /// 戻り値の `bool` はシンボル名が [`MAX_SYMBOL_NAME_LEN`] を超えて切り詰められたか
-/// を示す（PR #249 codex-review P1 指摘対応: `impl` 名・識別子はいずれも
-/// [`take_chars_bounded`] で走査中に保持文字数を上限で止めるため、行内に極端に
-/// 長い名前があっても一時バッファがその長さに比例して確保されない）。
+/// を示す（`impl` 名・識別子はいずれも [`take_chars_bounded`] で走査中に保持文字数を
+/// 上限で止めるため、行内に極端に長い名前があっても一時バッファがその長さに比例して
+/// 確保されない）。
 fn parse_definition_line(line: &str) -> Option<(SymbolKind, String, bool)> {
     let mut tokens = line.split_whitespace();
     let mut tok = tokens.next()?;
@@ -200,9 +177,8 @@ fn parse_definition_line(line: &str) -> Option<(SymbolKind, String, bool)> {
     // `const fn foo()`（`fn` の修飾子）と `const NAME: T = ...`（独立した定義）の
     // 2 通りで意味が異なるため、次のトークンが `fn` の場合のみ修飾子として読み飛ばす
     // （1 トークン先読みしても `fn` でなければ `const` 自体を定義キーワードとして扱う
-    // 通常経路へフォールスルーする。TASK-109・PLAN-5 レビュー対応: 従来は `const` を
-    // 常に修飾子扱いせず定義キーワードとして早期一致させていたため
-    // `pub const fn helper()` が `Const("fn")` という無意味な結果になっていた）。
+    // 通常経路へフォールスルーする。こうしないと `pub const fn helper()` が
+    // `Const("fn")` という無意味な結果になる）。
     loop {
         match tok {
             "async" | "unsafe" => {
@@ -277,8 +253,8 @@ fn parse_definition_line(line: &str) -> Option<(SymbolKind, String, bool)> {
 /// 1 抽出単位（`path` の 1 チャンク本文 `body`）から Rust シンボルを抽出する。
 /// 戻り値の `bool` は [`MAX_SYMBOLS_PER_UNIT`] 超過による決定的切り詰め、
 /// および `path`・シンボル名が [`MAX_PATH_LEN`]・[`MAX_SYMBOL_NAME_LEN`] を
-/// 超えて切り詰められたかのいずれかが発生したことを示す（TASK-109・PLAN-5
-/// レビュー対応: 個別の文字列切り詰めも `truncated` へ確実に反映する）。
+/// 超えて切り詰められたかのいずれかが発生したことを示す（個別の文字列切り詰めも
+/// `truncated` へ反映する）。
 ///
 /// 行番号はこの抽出単位内でのローカルな 1 起点行番号であり、チャンク化
 /// （`chunking.rs`）により本文が複数チャンクへ分割されている場合、元ファイル全体での
@@ -297,8 +273,7 @@ pub fn extract_rust_symbols(path: &str, body: &str, unit_seq: u64) -> (Vec<Symbo
         let Some((kind, name, name_truncated)) = parse_definition_line(line) else {
             continue;
         };
-        // 上限判定は「追加対象のシンボルが見つかった後」に行う（PR #249
-        // codex-review P2 指摘対応）。行の解析前に判定すると、ちょうど
+        // 上限判定は「追加対象のシンボルが見つかった後」に行う。行の解析前に判定すると、ちょうど
         // `MAX_SYMBOLS_PER_UNIT` 個のシンボルを抽出し終えた後に空行・コメント・
         // 通常文（非シンボル行）が 1 行でも残っているだけで、実際にはシンボルを
         // 一切省略していないのに `truncated = true` になってしまう。
@@ -311,8 +286,7 @@ pub fn extract_rust_symbols(path: &str, body: &str, unit_seq: u64) -> (Vec<Symbo
         // だが、本モジュール単体でも `unwrap` を避け飽和変換で処理する）。
         let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
         // `name` は `parse_definition_line` 内の `take_chars_bounded` により既に
-        // [`MAX_SYMBOL_NAME_LEN`] 以下へ有界化済み（PR #249 codex-review P1 指摘
-        // 対応）。ここで再度 `truncate_chars` を呼ぶと切り詰め済み文字列を複製する
+        // [`MAX_SYMBOL_NAME_LEN`] 以下へ有界化済み。ここで再度 `truncate_chars` を呼ぶと切り詰め済み文字列を複製する
         // だけの無駄な確保になるため、`parse_definition_line` が返す切り詰め有無を
         // そのまま使う。
         if name_truncated {
@@ -343,12 +317,10 @@ pub struct FileTree {
 /// 呼び出し元（`core.rs::dictionary_snapshot`）は同一パスの複数チャンク本文を
 /// 別々の抽出単位として順次 `ingest` するため、本関数もパスごとに複数回呼ばれ
 /// うる。`by_extension`/`by_top_dir` は**ファイル単位**の集計（1 ファイル＝1 カウ
-/// ント）であるべきなので、`paths.insert` が真（＝パス初出）の場合のみ加算する
-/// （TASK-109・PLAN-5 レビュー対応: チャンク単位の重複加算バグ修正）。
+/// ント）であるべきなので、`paths.insert` が真（＝パス初出）の場合のみ加算する。
 ///
 /// 戻り値の `bool` は `path` が [`MAX_PATH_LEN`] を超えて切り詰められたかを示す
-/// （TASK-109・PLAN-5 レビュー対応: 呼び出し元 `DictionaryBuilder::ingest` が
-/// これを `truncated` へ伝播する）。
+/// （呼び出し元 `DictionaryBuilder::ingest` がこれを `truncated` へ伝播する）。
 fn accumulate_file_tree(tree: &mut FileTree, path: &str) -> bool {
     let (path, truncated) = truncate_chars(path, MAX_PATH_LEN);
     if !tree.paths.insert(path.clone()) {
@@ -367,8 +339,7 @@ fn accumulate_file_tree(tree: &mut FileTree, path: &str) -> bool {
     *counter = counter.saturating_add(1);
 
     // 区切り文字は上の `file_name` 抽出（`rsplit(['/', '\\'])`）と同じ集合を使う
-    // （TASK-109・PLAN-5 レビュー対応: `/` のみだと Windows 形式パスの
-    // トップディレクトリが誤って "(root)" に集計される不一致があった）。
+    // （`/` のみだと Windows 形式パスのトップディレクトリが誤って "(root)" に集計される）。
     let top_dir = match path.split_once(['/', '\\']) {
         Some((dir, _)) if !dir.is_empty() => dir.to_string(),
         _ => "(root)".to_string(),
@@ -398,17 +369,15 @@ fn is_stopword(word: &str) -> bool {
 ///
 /// 区切り文字（非 ASCII アルファベット）が現れるまで 1 語分の文字を `current` へ
 /// 蓄積するが、`current_len` が [`MAX_TERM_LEN`] に達した時点で以降の文字は破棄し
-/// `current_word_truncated` だけを立てる（PR #249 codex-review P1 指摘対応:
-/// 従来は区切りまで全文字を `current` へ無条件に追加してから最後に
-/// [`truncate_chars`] で切り詰めていたため、区切りを含まない非常に長い1語を含む
-/// untrusted 入力では入力長相当の一時バッファを確保できた）。
+/// `current_word_truncated` だけを立てる（区切りまで全文字を保持してから切り詰めると、
+/// 区切りを含まない非常に長い 1 語を含む untrusted 入力で入力長相当の一時バッファを
+/// 確保できてしまう）。
 /// ストップワード判定（`STOPWORDS` はいずれも [`MAX_TERM_LEN`] 未満の語のみ）は
 /// この有界化後の `current` に対して行っても、切り詰めより前に真の語長が
 /// 判明している時点（`current_len >= 3`）でのみ判定するため結果は変わらない。
 ///
 /// 戻り値の `bool` はいずれかの語が [`MAX_TERM_LEN`] を超えて切り詰められたかを
-/// 示す（TASK-109・PLAN-5 レビュー対応: 呼び出し元の用語抽出関数がこれを
-/// `DictionaryBuilder::truncated` へ伝播する）。
+/// 示す（呼び出し元の用語抽出関数がこれを `DictionaryBuilder::truncated` へ伝播する）。
 fn tokenize_ascii_words(text: &str) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut truncated = false;
@@ -443,8 +412,7 @@ fn tokenize_ascii_words(text: &str) -> (Vec<String>, bool) {
 
 /// Rust ソースのドキュメンテーションコメント（`///` / `//!`）から用語頻度を抽出する。
 /// 戻り値の `bool` はいずれかの語が [`MAX_TERM_LEN`] 超で切り詰められたかを示す
-/// （TASK-109・PLAN-5 レビュー対応。呼び出し元 `DictionaryBuilder::merge_terms`
-/// がこれを `truncated` へ伝播する）。
+/// （呼び出し元 `DictionaryBuilder::merge_terms` がこれを `truncated` へ伝播する）。
 fn extract_rust_doc_terms(body: &str) -> (BTreeMap<String, u64>, bool) {
     let mut freq = BTreeMap::new();
     let mut truncated = false;
@@ -580,8 +548,8 @@ fn cap_btreeset<T: Ord>(mut set: BTreeSet<T>, max: usize) -> (BTreeSet<T>, bool)
 /// `config` は構築時（[`DictionaryBuilder::new`]）に固定して保持する。`ingest`・
 /// `finish` を別々の `&DictionaryConfig` で呼び分けられる構造だと、蓄積済みの
 /// `term_freq`（`enable_term_index` を前提に集計している）が `finish` 時の異なる
-/// 設定で黙って捨てられる／解釈が食い違う不整合を起こしうるため（TASK-109・PLAN-5
-/// レビュー対応）、単一の設定に固定して不整合の余地自体を排除する。
+/// 設定で黙って捨てられる／解釈が食い違う不整合を起こしうるため、単一の設定に固定して
+/// 不整合の余地自体を排除する。
 #[derive(Debug)]
 pub struct DictionaryBuilder {
     config: DictionaryConfig,
@@ -632,8 +600,7 @@ impl DictionaryBuilder {
                         // 上限到達後でも、`symbol` が既存エントリと同一（同一性は
                         // `Symbol` 全フィールド一致）であれば `insert` は何も変えない
                         // ため実際には切り詰めていない。ここを確認せず一律
-                        // `truncated = true` にすると誤った切り詰め通知になる
-                        // （TASK-109・PLAN-5 レビュー対応）。
+                        // `truncated = true` にすると誤った切り詰め通知になる。
                         if self.symbols.contains(&symbol) {
                             continue;
                         }
@@ -668,7 +635,7 @@ impl DictionaryBuilder {
             // 生の未切り詰め `path` で判定すると、`MAX_PATH_LEN` 超のパスが
             // 上限到達後に再 ingest された際、切り詰め後は既知パスであっても
             // 生の文字列比較では不一致となり新規パスと誤判定して `truncated` を
-            // 不要に立ててしまう（TASK-109・PLAN-5 レビュー対応）。
+            // 不要に立ててしまう。
             let (truncated_path, path_truncated) = truncate_chars(path, MAX_PATH_LEN);
             let safety_valve_hit = self.file_tree.paths.len() >= MAX_DICTIONARY_PATHS
                 && !self.file_tree.paths.contains(&truncated_path);
@@ -780,10 +747,8 @@ mod tests {
 
     #[test]
     fn parses_const_fn() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト（Cursor Bugbot Medium
-        // "Const fn parsed as const"）: `const` を `fn` の修飾子として先読みせず
-        // 独立した定義キーワードとして早期一致させると、`pub const fn helper()` が
-        // `Const("fn")` という無意味な結果になっていた。
+        // `const` を `fn` の修飾子として先読みせず独立した定義キーワードとして早期一致
+        // させると、`pub const fn helper()` が `Const("fn")` という無意味な結果になる。
         let (kind, name, _) = parse_definition_line("pub const fn helper() -> u8 {").unwrap();
         assert_eq!(kind, SymbolKind::Fn);
         assert_eq!(name, "helper");
@@ -791,7 +756,7 @@ mod tests {
 
     #[test]
     fn parses_const_item_without_fn() {
-        // `const fn` 以外の通常の `const` 定義は従来どおり `Const` として扱う。
+        // `const fn` 以外の通常の `const` 定義は `Const` として扱う。
         let (kind, name, _) = parse_definition_line("pub const MAX: u8 = 10;").unwrap();
         assert_eq!(kind, SymbolKind::Const);
         assert_eq!(name, "MAX");
@@ -893,7 +858,7 @@ mod tests {
         assert_eq!(symbols[0].name.chars().count(), MAX_SYMBOL_NAME_LEN);
     }
 
-    // PR #249 codex-review P2 指摘の回帰テスト: ちょうど `MAX_SYMBOLS_PER_UNIT`
+    // ちょうど `MAX_SYMBOLS_PER_UNIT`
     // 個のシンボルを抽出し終えた後に、非シンボル行（空行・コメント・通常文）が
     // 続くだけでは実際にはシンボルを一切省略していないため `truncated` は
     // 立たない（上限判定を「行の解析後・追加対象が見つかった場合のみ」へ
@@ -979,7 +944,7 @@ mod tests {
         assert_eq!(words[0].chars().count(), MAX_TERM_LEN);
     }
 
-    // 対象: PR #249 codex-review P1 指摘の回帰テスト（一時バッファの無界確保）。
+    // 対象: 一時バッファの無界確保の回帰テスト。
     // `take_chars_bounded` は走査中に保持文字数を [`MAX_TERM_LEN`]/
     // [`MAX_SYMBOL_NAME_LEN`] で頭打ちにするため、区切り文字を含まない
     // 非常に長い（MB オーダーの）1 語を含む untrusted 入力でも、確保される
@@ -1045,9 +1010,8 @@ mod tests {
 
     #[test]
     fn file_tree_top_dir_uses_the_same_separator_set_as_file_name_extraction() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト: `by_top_dir` の区切り文字判定が
-        // `file_name` 抽出（`rsplit(['/', '\\'])`）と食い違っていたため、Windows 形式
-        // パス（`\` 区切り）が誤って "(root)" に集計されるバグがあった。
+        // `by_top_dir` の区切り文字判定は `file_name` 抽出（`rsplit(['/', '\\'])`）と同じ集合で、
+        // Windows 形式パス（`\` 区切り）も "(root)" ではなくトップディレクトリに集計する。
         let mut tree = FileTree::default();
         accumulate_file_tree(&mut tree, "src\\engine\\core.rs");
         assert_eq!(tree.by_extension.get("rs"), Some(&1));
@@ -1070,12 +1034,10 @@ mod tests {
 
     #[test]
     fn builder_counts_by_extension_once_per_file_across_multiple_chunks() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト:
         // `core.rs::dictionary_snapshot` はチャンク化済みの本文を行単位（＝チャンク
         // 単位）で `DictionaryBuilder::ingest` へ渡すため、同一パスが複数回 ingest
-        // される。再現例（レビュー指摘どおり）: 20 行ファイルを lines_per_chunk 4 で
-        // 5 チャンクへ分割し、各チャンクを同一パスで ingest すると
-        // `by_extension["rs"]` はファイル単位の期待値 1 ではなく 5 になっていた。
+        // される。20 行ファイルを lines_per_chunk 4 で 5 チャンクへ分割して各チャンクを
+        // 同一パスで ingest しても、`by_extension["rs"]` はファイル単位の 1 になる。
         let config = DictionaryConfig::default();
         let mut builder = DictionaryBuilder::new(config);
         let path = "src/many_chunks.rs";
@@ -1095,15 +1057,14 @@ mod tests {
 
     #[test]
     fn builder_file_tree_safety_valve_matches_on_truncated_path() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト（Low 指摘 2）:
         // `MAX_DICTIONARY_PATHS` へ到達した状態で、`MAX_PATH_LEN` を超える同一パス
         // （チャンク違いで再 ingest される）が「未知の新規パス」と誤判定され
         // `paths` へ二重加算されないことを確認する。判定は挿入される切り詰め後の
         // 値で行う必要がある（生の未切り詰め `path` との比較は常に不一致になる）。
         //
         // `truncated` は `long_path` が `MAX_PATH_LEN` を超える時点で（安全弁とは
-        // 独立に）常に立つ（P1 レビュー対応: `truncate_chars` の切り詰め発生を
-        // 呼び出し元へ返し `truncated` へ伝播するようにしたため）。本テストが見る
+        // 独立に）常に立つ（`truncate_chars` の切り詰め発生が `truncated` へ
+        // 伝播するため）。本テストが見る
         // べき安全弁固有の regression シグナルは `truncated` の値ではなく
         // `paths.len()` が再 ingest 後も増えないことである。
         let config = DictionaryConfig::default();
@@ -1132,11 +1093,8 @@ mod tests {
 
     #[test]
     fn builder_truncated_flag_reflects_symbol_path_and_name_truncation() {
-        // codex-review P1 対応の回帰テスト: `extract_rust_symbols` が返す
-        // シンボルの `path`/`name` が個別に切り詰められても、`truncate_chars` の
-        // 戻り値がこれまで呼び出し元へ伝わらず `DictionaryBuilder::truncated` /
-        // `Dictionary::truncated` が false のままになり得た（`crates/engine/src/
-        // dictionary.rs:538` 付近）。
+        // `extract_rust_symbols` が返すシンボルの `path`/`name` が個別に切り詰められても、
+        // `DictionaryBuilder::truncated` / `Dictionary::truncated` が true になる。
         let long_path = format!("src/{}.rs", "p".repeat(MAX_PATH_LEN + 10));
         let long_name = "n".repeat(MAX_SYMBOL_NAME_LEN + 10);
         let body = format!("fn {long_name}() {{}}\n");
@@ -1150,10 +1108,9 @@ mod tests {
 
     #[test]
     fn builder_truncated_flag_reflects_file_tree_path_truncation() {
-        // codex-review P1 対応の回帰テスト: `accumulate_file_tree` 内の
-        // `truncate_chars` によるパス切り詰めが `truncated` へ伝播しない経路が
-        // あった（`crates/engine/src/dictionary.rs:579` 付近）。シンボル抽出対象
-        // 外の拡張子（Rust 以外）を使い、ファイルツリー経路単体の伝播を確認する。
+        // `accumulate_file_tree` 内の `truncate_chars` によるパス切り詰めが `truncated` へ
+        // 伝播する。シンボル抽出対象外の拡張子（Rust 以外）を使い、ファイルツリー経路単体の
+        // 伝播を確認する。
         let long_path = format!("docs/{}.md", "p".repeat(MAX_PATH_LEN + 10));
 
         let mut builder = DictionaryBuilder::new(DictionaryConfig::default());
@@ -1165,9 +1122,8 @@ mod tests {
 
     #[test]
     fn builder_truncated_flag_reflects_term_truncation() {
-        // codex-review P1 対応の回帰テスト: `tokenize_ascii_words` による用語の
-        // `MAX_TERM_LEN` 超切り詰めが `truncated` へ伝播しない経路があった
-        // （`crates/engine/src/dictionary.rs:590` 付近から呼ばれる term 抽出）。
+        // `tokenize_ascii_words` による用語の `MAX_TERM_LEN` 超切り詰めが `truncated` へ
+        // 伝播する。
         let long_word = "w".repeat(MAX_TERM_LEN + 10);
         let body = format!("# heading\n\n{long_word} appears in body text.\n");
 
@@ -1234,13 +1190,10 @@ mod tests {
 
     #[test]
     fn builder_keeps_symbols_from_distinct_chunks_with_colliding_relative_line() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト（codex-review P2・Cursor Bugbot
-        // High "Chunk lines collide symbol identity"）: 2 つの `ingest` 呼び出し
-        // （＝別チャンク）が、たまたま同じチャンク相対行番号・同名・同種の
-        // シンボルを生成しても、`Symbol::unit_seq` によりチャンク単位で一意な
-        // 同一性を持つため誤って重複排除されず、両方のシンボルが保持される
-        // （ADR の「チャンク化でシンボル欠落しない」契約）。以前は `unit_seq` を
-        // 持たず、この 2 件が `BTreeSet` 上で衝突し 1 件に欠落していた。
+        // 2 つの `ingest` 呼び出し（＝別チャンク）が、たまたま同じチャンク相対行番号・
+        // 同名・同種のシンボルを生成しても、`Symbol::unit_seq` によりチャンク単位で一意な
+        // 同一性を持つため誤って重複排除されず、両方が保持される
+        // （ADR の「チャンク化でシンボル欠落しない」契約）。
         let config = DictionaryConfig::default();
         let mut builder = DictionaryBuilder::new(config);
         builder.ingest("src/x.rs", "fn foo() {}\n");
@@ -1251,13 +1204,9 @@ mod tests {
 
     #[test]
     fn builder_truncated_flag_still_set_for_genuinely_new_symbol_at_cap() {
-        // TASK-109・PLAN-5 レビュー対応の回帰テスト（Cursor Bugbot Medium
-        // "symbols.len()==MAX 到達時に…誤って truncated 扱いになる" の対照ケース）:
-        // `DictionaryBuilder::ingest` に追加した「上限到達時は既存エントリとの
-        // 完全一致を確認してから truncated を立てる」ガード（`Symbol::unit_seq`
-        // 導入によりチャンク間衝突自体が起きなくなったため、この分岐は主に
-        // 将来の同一性拡張に対する防御）が、実際に新規シンボルを切り詰める
-        // 通常経路の `truncated` 検知を壊していないことを確認する。
+        // `DictionaryBuilder::ingest` の「上限到達時は既存エントリとの完全一致を確認して
+        // から truncated を立てる」ガード（主に将来の同一性拡張に対する防御）が、実際に
+        // 新規シンボルを切り詰める通常経路の `truncated` 検知を壊していないことを確認する。
         let config = DictionaryConfig::default();
         let mut builder = DictionaryBuilder::new(config);
         for i in 0..MAX_DICTIONARY_SYMBOLS {

@@ -1,65 +1,41 @@
 //! aarch64 NEON（Apple M／Graviton）向け 4 行ブロック内積・L2 二乗距離カーネル本体
-//! （内積: Issue #511・TASK-156・CORE-14。L2: Issue #1983・SQL-33 のポインタ。
-//! ポインタ: `docs/design/dot-kernel-row-block.md`）。
+//! （TASK-156・CORE-14。`docs/design/dot-kernel-row-block.md`）。
 //!
-//! 呼び出し文脈: 親モジュール [`super`]（`isa.rs`）の
-//! `SimdKernel::dot_block4_impl` が、sealed トークン（[`super::NeonToken`]）の
-//! 所持を SAFETY 根拠とする `unsafe` 呼び出し 1 箇所（Neon）からのみ本モジュールの
-//! 関数を呼ぶ。カーネル本体自体はポインタ load/store・`transmute`・raw pointer
-//! キャストを一切使わない safe fn とし、`unsafe` は `isa.rs` のトークン
-//! ディスパッチ箇所以外に持ち込まない（ADR `docs/design/simd-intrinsics-adoption.md`
-//! 決定 1。x86_64 側 [`super::x86_block4`] と同じ方針）。
+//! 呼び出し文脈: 親モジュール [`super`]（`isa.rs`）の `SimdKernel::dot_block4_impl` が、sealed
+//! トークン（[`super::NeonToken`]）の所持を SAFETY 根拠とする `unsafe` 呼び出し 1 箇所（Neon）
+//! からだけ本モジュールの関数を呼ぶ。本体はポインタ load/store・`transmute`・raw pointer キャスト
+//! を使わない safe fn とし、`unsafe` は `isa.rs` のトークンディスパッチ箇所以外に持ち込まない
+//! （ADR `docs/design/simd-intrinsics-adoption.md` 決定 1。[`super::x86_block4`] と同じ方針）。
 //!
 //! # ビット同一性の根拠
 //!
-//! 1 行版 [`super::dot_lanes`]（`LANES = 4`）とスコアがビット同一であることは
-//! 次の 3 点で構造的に担保する:
-//! 1. `vfmaq_f32` はレーンごとの単一丸め FMA であり、`f32::mul_add`
-//!    （[`super::dot_lanes`] が使う演算）と同一の丸め結果になる。
-//! 2. `as_chunks` によるチャンク走査順・レーン位置（[`load4`] が構築する
-//!    128 bit レジスタの各レーン、[`lane_sum4`] が取り出す順序）が 1 行版と
-//!    同一になるよう、`vsetq_lane_f32::<0..3>` を昇順（レーン 0→3）で適用する
-//!    （x86 版が `_mm256_set_ps` へ引数を逆順で渡すのと違い、NEON の
-//!    `vsetq_lane_f32` はレーン番号を明示指定するため逆順にする必要がない）。
-//!    レーン和はインデックス昇順の `-0.0 + l0 + l1 + l2 + l3`
-//!    （`[f32; 4]::iter().sum()` と同じ左畳み込み）で計算する。
-//! 3. 端数和は 1 行版と完全に同じ関数 [`super::tail_sum`] を呼ぶ。
+//! 1 行版 [`super::dot_lanes`]（`LANES = 4`）とのビット同一を次の 3 点で担保する:
+//! 1. `vfmaq_f32` はレーンごとの単一丸め FMA で、`f32::mul_add` と同一の丸め結果になる。
+//! 2. `as_chunks` の走査順・レーン位置を 1 行版と揃えるため、`vsetq_lane_f32::<0..3>` を昇順
+//!    （レーン 0→3）で適用する（レーン番号を明示指定するため x86 版のような逆順は不要）。
+//!    レーン和は `-0.0 + l0 + l1 + l2 + l3`（`[f32; 4]::iter().sum()` と同じ左畳み込み）。
+//! 3. 端数和は 1 行版と同じ [`super::tail_sum`] を呼ぶ。
 //!
-//! `crates/engine/tests/isa.rs` の `dot_block4_matches_single_row_dot_bit_exact_*`
-//! がこれを機械検証する（aarch64 実機は `detect-apple` ジョブが唯一の実行時証跡）。
+//! `tests/isa.rs` の `dot_block4_matches_single_row_dot_bit_exact_*` が機械検証する
+//! （aarch64 実機は `detect-apple` ジョブが唯一の実行時証跡）。
 //!
-//! # L2 二乗距離カーネル（Issue #1983・SQL-33）
+//! # L2 二乗距離
 //!
-//! [`l2_sq_neon`]（単一行）と [`l2_sq_block4_neon`]（4 行）は、いずれも
-//! `d = vsubq_f32(行, クエリ)` → `acc = vfmaq_f32(acc, d, d)` → [`lane_sum4`] →
-//! 共通の端数和 [`l2_tail_sum`] という同一の演算列を持つ。このため
-//! `SimdKernel::l2_sq_block4` と `SimdKernel::l2_sq` は全入力でビット同一になる
-//! （呼び出し元は `isa.rs`）。scalar 参照 `isa::l2_sq_scalar` との差は、FMA の単一丸め
-//! （scalar は `d * d` と加算の二重丸め）と加算順序のみで、相対許容差内に収まる。
-//! 各項の二乗和が 2^24 未満の整数値ベクトルでは丸めが生じず scalar とビット一致する。
+//! [`l2_sq_neon`]・[`l2_sq_block4_neon`] は `vsubq_f32` → `vfmaq_f32(acc, d, d)` → [`lane_sum4`] →
+//! 共通の端数和 [`l2_tail_sum`] という同一の演算列を持ち、`SimdKernel::l2_sq_block4` と
+//! `SimdKernel::l2_sq` は全入力でビット同一になる。scalar 参照 `isa::l2_sq_scalar` との差は FMA の
+//! 単一丸めと加算順序のみで相対許容差内（各項の二乗和が 2^24 未満の整数値ベクトルでは一致）。
 //!
-//! # レーン和を `vaddvq_f32` にしなかった理由
+//! # 設計上の選択
 //!
-//! `vaddvq_f32`（ペアワイズ水平加算）は `[f32; 4]::iter().sum()`
-//! （左から右への逐次和）と加算順序が異なり、丸め誤差がビット不一致になり得る
-//! （[`super::dot_f16_neon_fp16`] が `vaddvq_f32` を使えているのは、あちらが
-//! 許容差内一致のみを契約とし ISA 間ビット同一性を要求しないため。本カーネルは
-//! 1 行版とのビット同一性が契約のため踏襲できない）。[`lane_sum4`] は
-//! `vgetq_lane_f32` でレーンを 1 つずつ取り出し、[`x86_block4::lane_sum8`] と
-//! 同じ逐次 `+=`（初期値 `-0.0`。加算の単位元に合わせた意図的な値。符号付き
-//! ゼロ境界値の一致のため）で縮約する。
-//!
-//! # `[f32; 4]` 戻り値ではなく `&mut f32` 出力引数にした理由
-//!
-//! x86 版 [`super::x86_block4::dot_block4_avx2_fma`] と同じ理由（doc 参照）。
-//! 事前検証（`--target aarch64-unknown-linux-gnu -O --emit asm` での試作
-//! コンパイル）で、`[f32; 4]` を 1 回の戻り値として返す形は 4 本の水平和を
-//! `zip1`/`zip2`/`mov v.s[i]`（要素ごと再パック命令。ADR 決定 2 で禁止する
-//! 命令）へ再構成することが判明した。本関数（`#[target_feature]` 付き）は
-//! 4 個の独立した `&mut f32` へ書き込み、呼び出し元
-//! `isa.rs::SimdKernel::dot_block4_impl`（`#[target_feature]` を持たない
-//! プレーンな関数）側で `[s0, s1, s2, s3]` を組み立てることで、この再パックを
-//! 回避する。
+//! - レーン和に `vaddvq_f32` を使わない: ペアワイズ水平加算は逐次和と加算順序が異なりビット不一致に
+//!   なり得る（[`super::dot_f16_neon_fp16`] は許容差内一致のみが契約なので使える）。[`lane_sum4`] は
+//!   `vgetq_lane_f32` で 1 つずつ取り出し、[`x86_block4::lane_sum8`] と同じ逐次 `+=`
+//!   （初期値 `-0.0`。符号付きゼロ境界値の一致のため）で縮約する。
+//! - 戻り値は `[f32; 4]` ではなく `&mut f32` 出力引数: `[f32; 4]` で返すと 4 本の水平和が
+//!   `zip1`/`zip2`/`mov v.s[i]`（ADR 決定 2 が禁止する再パック命令）へ再構成される。独立した
+//!   4 個の `&mut f32` へ書き、呼び出し元 `dot_block4_impl`（`#[target_feature]` を持たない関数）が
+//!   `[s0, s1, s2, s3]` を組み立てる（x86 版 [`super::x86_block4::dot_block4_avx2_fma`] と同じ）。
 
 use std::arch::aarch64::*;
 

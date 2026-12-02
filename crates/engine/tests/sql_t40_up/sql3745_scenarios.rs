@@ -14,7 +14,7 @@ use engine::sql::transaction::SessionTransaction;
 use crate::sql3737_common::brief;
 use crate::sql3745_common::{
     auto_ok, new_core, observe, operator, parse, probe_auto, probe_tx, texts, tx, tx_ok, Ext,
-    REFRESH_INCOMPATIBLE as RI,
+    REFRESH_INCOMPATIBLE as RI, VANISHED_COLUMN,
 };
 
 const CT: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, ni INTEGER, st TEXT, bt BIGINT, k TEXT)";
@@ -161,9 +161,10 @@ fn vanish<'a>(
 }
 
 /// 消えた列（`DROP COLUMN`・列を足した後の `ROLLBACK TO`・同名を別の型で足し直した形）を指す INSERT・UPDATE は、
-/// 宣言の有無にかかわらず Bind の入口で拒否され、行を書かない。足し直した列は宣言型が `Text` なら型の食い違いの
-/// `42804`、宣言なしなら固定文言の `0A000`。
-// tracked: #3697
+/// 宣言の有無にかかわらず Bind の入口で拒否され、行を書かない（Issue #3824）。足し直しの無い形は PG17 と同じ固定文言の
+/// `42703`、同名の列を BIGINT で足し直した形は宣言の有無を問わず型の食い違いの `42804`（PG17 の Bind と一致）。
+/// Describe(S) は PG17 が Parse 時の引数 OID で成功するのに対し、本実装は Bind と同じ照合で拒否する（意図的な差）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn insert_and_update_naming_a_vanished_column_are_rejected_and_write_nothing() {
     for (form, col) in VANISH {
@@ -194,11 +195,11 @@ fn insert_and_update_naming_a_vanished_column_are_rejected_and_write_nothing() {
                 let p = parse(&core, &s, &t, &sql, &decl).expect("parse");
                 vanish(&core, &mut s, &mut t, form);
                 let got = observe(&core, "alice", &mut s, &mut t, &p, &texts(&vals));
-                let want = if declared && form.ends_with("readd_bigint") {
+                let want = if form.ends_with("readd_bigint") {
                     let n = if name == "insert" { "$2" } else { "$1" };
                     format!("42804: datatype mismatch: parameter {n} of type text cannot be assigned to a column of type bigint")
                 } else {
-                    RI.to_string()
+                    VANISHED_COLUMN.to_string()
                 };
                 assert_eq!(
                     got,
@@ -228,8 +229,8 @@ fn insert_and_update_naming_a_vanished_column_are_rejected_and_write_nothing() {
     }
 }
 
-/// 消えた列を指す INSERT を簡易クエリで流すと `42703`（消えた列）。拡張クエリの拒否と並べる基準（行は書かれない）。
-// tracked: #3697
+/// 消えた列を指す INSERT を簡易クエリで流すと `42703`（消えた列）。拡張クエリの Bind も同じ SQLSTATE で拒否する
+/// （Issue #3824。文言は固定文言で、列名を含まない。行は書かれない）。
 #[test]
 fn simple_query_and_reparse_naming_a_vanished_column_fail_with_42703() {
     for (form, col) in [("drop", "k"), ("rollback_to", "c")] {
@@ -239,7 +240,21 @@ fn simple_query_and_reparse_naming_a_vanished_column_fail_with_42703() {
             ok(&core, &mut s, &mut t, "SAVEPOINT sp");
             ok(&core, &mut s, &mut t, "ALTER TABLE t ADD COLUMN c TEXT");
         }
+        let p = parse(
+            &core,
+            &s,
+            &t,
+            &format!("INSERT INTO t (id, {col}) VALUES ($1, $2) USING OPERATION_ID 'o2'"),
+            &[],
+        )
+        .expect("parse");
         vanish(&core, &mut s, &mut t, form);
+        let ext = observe(&core, "alice", &mut s, &mut t, &p, &texts(&["3", "y"]));
+        assert_eq!(
+            ext,
+            Ext::of(VANISHED_COLUMN, VANISHED_COLUMN, "skipped", "InTransaction"),
+            "{form}"
+        );
         let simple = tx(
             &core,
             "alice",
@@ -295,7 +310,9 @@ const AFTER_COMMIT: [(&str, &str, [&str; 2], [D; 2]); 4] = [
 /// Bind の入口で拒否されるが、COMMIT の後は再 Parse の照合を受けず、Execute の検証で決まる。
 /// - INTEGER から BIGINT へ拡がる INSERT は受理され、行を書く（現状の受理。意図的な差とは記録しない）
 /// - BIGINT から TEXT は `22000`、TEXT から BIGINT は `22P02`、列の削除は `42703`。いずれも行を書かない
+/// - 列の削除は SQLSTATE が PG17（Bind で `42703`）と一致し、差は段だけ（Issue #3824 の意図的な差）
 // tracked: #3697
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
     for (ddl, col, vals, decl) in AFTER_COMMIT {
@@ -328,7 +345,9 @@ fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
                 assert_eq!(inside.describe_s, inside.bind, "{label}");
                 assert_eq!(inside.status, "InTransaction", "{label}");
                 assert!(
-                    inside.bind.starts_with("0A000") || inside.bind.starts_with("42804"),
+                    inside.bind.starts_with("0A000")
+                        || inside.bind.starts_with("42804")
+                        || inside.bind.starts_with("42703"),
                     "{label}: {}",
                     inside.bind
                 );

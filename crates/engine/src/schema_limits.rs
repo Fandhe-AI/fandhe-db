@@ -1,24 +1,19 @@
 //! スキーマ定義系 3 上限（1 テーブルの列数・配列列 1 個の要素数・ENUM 型 1 個の
-//! ラベル数）の起動時設定（Issue #1548。ポインタ: `docs/spec/04-behavior/` SQL-46）。
+//! ラベル数）の起動時設定（ポインタ: `docs/spec/04-behavior/` SQL-46）。
 //!
-//! `wire-server` の `schema_limits_opt` が CLI フラグ（`--max-table-columns`・
-//! `--max-array-elements`・`--max-enum-labels`）を厳密パースし、本モジュールの
-//! `validate_*` で範囲検証したうえで [`SchemaLimits`] を組み立て、
-//! `EngineCore::with_schema_limits` へ 1 回だけ注入する（`batch_limits`・
-//! `sql::parser::DmlLimits` と同じ流儀）。範囲検証の単一情報源は本モジュール。
+//! `wire-server` の `schema_limits_opt` が CLI フラグを厳密パースし、本モジュールの
+//! `validate_*` で範囲検証して [`SchemaLimits`] を組み立て、`EngineCore::with_schema_limits`
+//! へ 1 回だけ注入する。範囲検証の単一情報源は本モジュール（設計: `docs/design/schema-limits-cli.md`）。
 //!
-//! 設計上の不変条件（`docs/design/schema-limits-cli.md`）:
-//!
-//! - **ハード上限は現行定数のまま**（`catalog::MAX_COLUMN_COUNT`・
-//!   `catalog::MAX_ARRAY_ELEMENTS`・`catalog::MAX_ENUM_LABELS`）。設定できるのは
-//!   「下げる方向」だけで、既定値はハード上限と同じ（フラグ未指定で挙動不変）。
-//!   これらは decode 時のアロケーション上限やカタログ値長の静的アサーションの
-//!   前提でもあるため、引き上げは本機能の対象外。
+//! - **ハード上限は現行定数のまま**（`catalog::MAX_COLUMN_COUNT`・`MAX_ARRAY_ELEMENTS`・
+//!   `MAX_ENUM_LABELS`）。設定できるのは「下げる方向」だけで、既定値はハード上限と同じ。
+//!   decode 時のアロケーション上限やカタログ値長の静的アサーションの前提でもあるため、
+//!   引き上げは対象外。
 //! - **設定値は「新しく定義が増える操作」（CREATE TABLE・ALTER TABLE ADD COLUMN・
 //!   CREATE TYPE AS ENUM・新規宣言の配列 `[N]`）の実行段（`sql::ddl`）にだけ効く**。
-//!   永続化済みデータの読み出し（`catalog` の decode・`validate_schema`・
-//!   `row_codec`）には一切入れない。入れると上限を下げて再起動した際に既存の
-//!   テーブル・型が `CorruptSchema` で読めなくなる（可用性喪失）ため。
+//!   永続化済みデータの読み出し（`catalog` の decode・`validate_schema`・`row_codec`）には
+//!   入れない。入れると上限を下げて再起動した際に既存のテーブル・型が `CorruptSchema` で
+//!   読めなくなる（可用性喪失）ため。
 
 use crate::catalog::{MAX_ARRAY_ELEMENTS, MAX_COLUMN_COUNT, MAX_ENUM_LABELS};
 

@@ -248,15 +248,13 @@ fn bind_one(
     }
 }
 
-/// 連言（`AND` 列）の否定を、`Not` を `Or`／`AND` 群の上に残さない連言として
-/// 返す（Issue #1197・NOSQL-14 の `not` グループ。`sql::where_negation::
-/// negate_conjunction` の [`DeclarativePredicate`] 版で、同じ否定表に従う）。
+/// 連言（`AND` 列）の否定を、`Not` を `Or`／`AND` 群の上に残さない連言として返す
+/// （Issue #1197・NOSQL-14。`sql::where_negation::negate_conjunction` の
+/// [`DeclarativePredicate`] 版で、同じ否定表に従う）。
 ///
-/// 呼び出し文脈: `wire-server` の `http::query::filter` が `{"not": ...}` を束縛
-/// する際に呼ぶ。二値評価器（`sql::where_tree`）は UNKNOWN を false として扱うため、
-/// 群の上へ否定を置くと NULL 行で UNKNOWN が真へ反転し fail-open になる。そこで
-/// De Morgan で否定を葉まで押し下げる（分配はしないので展開は線形。`Eq` 式のみ
-/// 1 葉が 2 葉になる）。
+/// `wire-server` の `http::query::filter` が `{"not": ...}` を束縛する際に呼ぶ。二値評価器は
+/// UNKNOWN を false として扱うため、群の上へ否定を置くと NULL 行で真へ反転し fail-open になる。
+/// そこで De Morgan で否定を葉まで押し下げる（展開は線形。`Eq` 式のみ 1 葉が 2 葉になる）。
 ///
 /// | 入力 | 結果 |
 /// | ---- | ---- |
@@ -493,10 +491,8 @@ mod tests {
 
     #[test]
     fn rejects_or_with_empty_branch() {
-        // PR #1118 codex-review P1 指摘: 空分岐（`AND` 列が 0 要素）を束縛すると
-        // `BoundConjunction::matches`（`sql::where_tree`）が恒真（`Ok(true)`）を
-        // 返すため、`OR` 群全体が他の分岐・条件に関わらず無条件で真になって
-        // しまう。束縛前に空分岐を拒否することを確認する。
+        // 空分岐（`AND` 列が 0 要素）を束縛すると `BoundConjunction::matches` が恒真を
+        // 返し、`OR` 群全体が無条件で真になる。束縛前に空分岐を拒否することを確認する。
         let preds = vec![DeclarativePredicate::Or(vec![
             vec![],
             vec![DeclarativePredicate::Leaf(DeclarativeFilter::equals(
@@ -520,9 +516,8 @@ mod tests {
 
     #[test]
     fn rejects_or_branch_count_over_limit() {
-        // PR #1118 codex-review P1 指摘: 分岐数を `Vec::with_capacity`
-        // （`bind_one`）より前に検査しないと、大量の（空でない）分岐を渡す
-        // 呼び出しで確保量が無制限になり得る。
+        // 分岐数を `bind_one` の確保より前に検査しないと、大量の（空でない）分岐を
+        // 渡す呼び出しで確保量が無制限になり得る。
         let branch = vec![DeclarativePredicate::Leaf(DeclarativeFilter::equals(
             "lang", "ja",
         ))];

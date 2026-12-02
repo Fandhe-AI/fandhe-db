@@ -132,7 +132,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log/replica_apply.rs", 219), // Issue #2176 で追随（旧: 214）
     ("storage/change_log.rs", 1989), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
     ("storage/change_log.rs", 1997), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
-    ("recovery/panic_hook.rs", 404),
+    ("recovery/panic_hook.rs", 376),
     ("txn.rs", 211),
     ("txn.rs", 388),
     // `Storage::create_enum_type`（TABLE-14・TASK-198、Issue #890）: 新規
@@ -731,17 +731,21 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #1733（INSERT ... SELECT）: `core/insert_select_exec.rs` の 1048・1180 行（Issue #3548・#3328・#2613・#2614・#2615・#2212・#1726・#3184・#3191・#3192・#3250 で追随）は `#[cfg(test)]` 内の
     // 明示トランザクション検証で共有 write txn を commit するだけの呼び出し。行の書き込みと世代 bump は
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/insert_select_exec.rs", 1048),
-    ("core/insert_select_exec.rs", 1180),
-    // Issue #1679（CTAS の台帳）: `core/ctas_exec.rs` の 302 行は `IF NOT EXISTS` の no-op（既存の表がある）で
-    // `operation_id` の台帳だけを記録する commit。表の中身・定義は変えないため世代 bump は不要
-    // （表を作る commit 側の 235 行は直前で bump 済み）。
-    ("core/ctas_exec.rs", 304),
+    ("core/insert_select_exec.rs", 1041),
+    ("core/insert_select_exec.rs", 1173),
+    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 182 行は `finish_ctas_txn` の commit。
+    // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
+    // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
+    // 表の中身・定義を変えないため世代 bump は不要。
+    ("core/ctas_exec.rs", 182),
+    // 同ファイルの 660 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
+    // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
+    ("core/ctas_exec.rs", 660),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ
     // txn 内で bump 済み。
-    ("core/view_instead_of.rs", 217),
+    ("core/view_instead_of.rs", 214),
     // Issue #3554（`DROP SCHEMA ... CASCADE` の write txn 内本体 `drop_schema_cascade_gated_in_txn` の切り出し）:
     // 863 行は autocommit の CASCADE の commit。表・matview の世代 bump は本体（`drop_tables_collecting_sequences`・
     // matview の掃除。同じ txn 内）が済ませており、この関数には bump の呼び出しが無い。

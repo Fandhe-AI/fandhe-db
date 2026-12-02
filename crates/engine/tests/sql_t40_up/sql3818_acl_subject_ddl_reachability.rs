@@ -290,6 +290,7 @@ fn ra_ext_after_ddl(label: &str, setup: &[&str], ddl: &str) -> String {
 fn acl_subject_cannot_stack_server_privilege_ddl_kinds_in_a_transaction() {
     const NAMES: &[&str] = &[
         "create_table",
+        "create_table_as",
         "drop_table",
         "alter_table",
         "enable_rls",
@@ -399,12 +400,7 @@ fn acl_subject_name_resolution_after_the_gate_stays_in_tenant() {
 /// （拒否は ACL の対象に固有でない）。
 #[test]
 fn ddl_kinds_rejected_before_the_gate_do_not_depend_on_the_principal() {
-    for name in [
-        "create_table_as",
-        "refresh_matview",
-        "drop_matview",
-        "create_temp_table",
-    ] {
+    for name in ["refresh_matview", "drop_matview", "create_temp_table"] {
         let (setup, ddl) = row(name);
         let (rb_got, after) = rb_after_ddl(&format!("sql3818-pre-rb-{name}"), setup, ddl);
         assert!(after.is_none(), "{name}");

@@ -1,0 +1,49 @@
+# 引用符つきの予約語の表名 "null"（#3855。親 #3729。SQL-80 のポインタ）。節 A: autocommit の SCHEMA 配下作成と DML、
+# 節 B: Tx 内の SCHEMA 配下作成、節 C: 無関係な DDL 済みの Tx 内の SCHEMA 配下作成、節 D: DDL 済みの Tx の DML（public 側）、
+# 節 E: DDL 済みの Tx で確定済みの SCHEMA 配下の表への DML。1 つの Tx には観測する形を 1 つだけ入れる。
+# 節 A
+Q CREATE SCHEMA s
+Q SET search_path TO s, public
+Q CREATE TABLE "null" (n int)
+Q INSERT INTO "null" (n) VALUES (1)
+Q INSERT INTO "null" (n) VALUES (2)
+Q UPDATE "null" SET n = 3 WHERE n = 2
+Q DELETE FROM "null" WHERE n = 3
+Q SELECT n FROM "null" ORDER BY n
+Q TRUNCATE "null"
+Q SELECT n FROM "null"
+Q INSERT INTO "null" (n) VALUES (1)
+# 節 B
+Q CREATE SCHEMA s2
+Q SET search_path TO s2, public
+Q BEGIN
+Q CREATE TABLE "null" (n int)
+Q ROLLBACK
+# 節 C
+Q BEGIN
+Q CREATE TABLE side_c (x int)
+Q CREATE TABLE "null" (n int)
+Q ROLLBACK
+# 節 D
+Q SET search_path TO public, s
+Q BEGIN
+Q CREATE TABLE "null" (n int)
+Q INSERT INTO "null" (n) VALUES (7)
+Q SELECT n FROM "null" WHERE n = 7
+Q UPDATE "null" SET n = 8 WHERE n = 7
+Q DELETE FROM "null" WHERE n = 8
+Q INSERT INTO "null" (n) VALUES (9)
+Q TRUNCATE "null"
+Q COMMIT
+Q SELECT n FROM "null"
+Q SET search_path TO s
+Q SELECT n FROM "null" ORDER BY n
+# 節 E
+Q SET search_path TO s, public
+Q BEGIN
+Q CREATE TABLE side_e (x int)
+Q INSERT INTO "null" (n) VALUES (5)
+Q UPDATE "null" SET n = 6 WHERE n = 5
+Q SELECT n FROM "null" ORDER BY n
+Q DELETE FROM "null" WHERE n = 6
+Q ROLLBACK

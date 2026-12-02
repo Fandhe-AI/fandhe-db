@@ -1,39 +1,23 @@
 //! FROM 句の派生表 `(SELECT ...) [[AS] 別名 [(列名, ...)]]` の抽出と静的解決
 //! （SQL-62・Issue #1865。親 #1864。実行は #1866・JOIN 入力と深さ上限は #1867）。
 //!
-//! 呼び出し元は `sql::allowlist::validate_sql_tokens_impl`（SELECT。[`gate`]）と `validate_with_statement`
-//! （非再帰 `WITH`。[`gate_with`]）の冒頭で、セッション最上位の
-//! 入口（`CteEvaluation::AllowMaterialize`。`EngineCore` の
-//! セッション SQL 入口だけが該当）に限って呼ばれる。ビュー本文・cursor・COPY・CTAS・
-//! サブクエリ内側・`EXPLAIN`・`WITH RECURSIVE` はこの経路に入らず、従来どおり既存パーサーが
-//! `42601` で拒否する（fail-closed）。
+//! 呼び出し元は `sql::allowlist::validate_sql_tokens_impl`（[`gate`]）と `validate_with_statement`
+//! （[`gate_with`]）の冒頭で、セッション最上位の入口（`CteEvaluation::AllowMaterialize`）に
+//! 限る。ビュー本文・cursor・COPY・CTAS・サブクエリ内側・`EXPLAIN`・`WITH RECURSIVE` は
+//! この経路に入らず、既存パーサーが `42601` で拒否する（fail-closed）。
 //!
-//! 方式は「前置き抽出」。深さ 0 の FROM 句から派生表を検出して本文を切り出し、外側のトークン列
-//! では派生表を内部名のプレースホルダ 1 トークンへ置き換える（#1848 のスカラーサブクエリと同型）。
-//! 外側の文の構文検証は本 Issue では行わず、#1866 が置換後のトークン列で行う。本文の解析・検証は
-//! CTE 本文と同じ部品（`parse_cte_select_body`・`validate_cte_definition_at`）を共有する。
+//! - 前置き抽出: 深さ 0 の FROM 句から派生表の本文を切り出し、外側のトークン列では内部名の
+//!   プレースホルダ 1 トークンへ置き換える。本文の検証は CTE 本文と同じ部品を共有する。
+//! - 実行: 合成 CTE として `WITH` 主クエリ経路（JOIN・複数件は `validate_with_join_main` の
+//!   slot）でインライン展開または具体化する（第 3 の実行器を作らない）。入れ子の深さは
+//!   `NestingLimits::max_subquery_depth` で打ち切り、超過は `54000`。合成名は `?` を含み、
+//!   別名を実表名として走査へ流す経路は無い（例外は [`is_derived_placeholder`]）。
+//! - `LATERAL`（Issue #3321。`docs/design/lateral-derived-table.md`）: `LATERAL` 語と `ON true` を
+//!   落として同じプレースホルダへ置き換え、左側の列参照は `sql::lateral_bind` が束縛する。
+//!   参照する形は外側の行ごとに `sql::join::lateral` が再評価する（[`attach_lateral_inputs`]）。
+//!   左側を参照する RIGHT／FULL は `42P10`、再評価の形へ組めない形は固定文言の `0A000`。
 //!
-//! 検証を通過した「FROM 直後の単一の派生表」（#1866）は、合成 CTE として既存の単一表 `WITH`
-//! 主クエリ経路でインライン展開または具体化して実行する（第 3 の実行器を作らない）。JOIN／カンマ区切り・
-//! 複数件（#1867）は、同じ合成 CTE を `WITH`＋JOIN 主クエリ経路（`allowlist::validate_with_join_main`）
-//! の slot として評価する。派生表の本文に入れ子の派生表を置けるが、深さは運用者設定の
-//! サブクエリ深さ上限（`NestingLimits::max_subquery_depth`）で打ち切り、超過は `54000`。外側へは
-//! 別名だけを残し、派生表の別名を実表名として走査へ流す経路は存在しない（合成名は `?` を含む。
-//! JOIN パーサーが合成名だけをカタログ検証の対象外にする例外は [`is_derived_placeholder`] で判定）。
-//!
-//! `LATERAL (SELECT ...)`（Issue #3321。設計記録 `docs/design/lateral-derived-table.md`）は、構文
-//! （コンマ区切り・`CROSS JOIN`・`[INNER] JOIN ... ON true`・`LEFT [OUTER] JOIN ... ON true`・FROM 先頭）
-//! を本モジュールが受理し、`LATERAL` 語と `ON true` を外側のトークン列から落として通常の派生表と
-//! 同じプレースホルダへ置き換える。本文が参照する左側 relation の列は `sql::lateral_bind` が束縛する。
-//! 左側を参照しない LATERAL は通常の派生表（合成 CTE）として実行する。参照する INNER／CROSS／コンマの形は
-//! 基底と後処理の 2 つの合成 CTE と相関述語へ分け、外側の行ごとに `sql::join::lateral` が再評価する
-//! （Issue #3322）。`LEFT JOIN LATERAL`・`ON true` 以外の ON（#3323）も同じ再評価で実行し、ON は
-//! 内側の `LIMIT`／`OFFSET` の後に効く。`ON true` は `CROSS JOIN` へ書き換えたうえで、結合段の種別を
-//! 束縛前に Left／Right／Full へ戻す（[`attach_lateral_inputs`]）。左側を参照する RIGHT／FULL は
-//! 束縛段が `42P10`、再評価の形へ組めない形は外側の文の検証を通したあと固定文言の `0A000` で止める。
-//!
-//! RLS-10 (b) の不変条件: 本モジュールの型はテナント・`PolicyContext` を持たない。解決時の
-//! `42P01`／`42P10` 等はカタログの構造だけで決まり、行やテナントに依存しない。
+//! RLS-10 (b): 型はテナント・`PolicyContext` を持たず、`42P01`／`42P10` 等はカタログの構造だけで決まる。
 
 use crate::nesting_limits::NestingLimits;
 use crate::sql::allowlist::Statement;

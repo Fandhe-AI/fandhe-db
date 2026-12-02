@@ -1,61 +1,27 @@
 //! 事前フィルタ方式によるテナント境界の再利用可能インデックス
 //! （TASK-133・対象ビヘイビア: RLS-1, RLS-2, RLS-3, RLS-4）。
 //!
-//! テナント境界の判定は [`crate::policy::PolicyContext::is_visible`] の単一照合パスに
-//! 限定し、本モジュール独自のテナント比較を新設しない（security.md P0）。
-//! [`PrefilterIndex::build`] は構築時に渡された `PolicyContext` の可視性述語で
-//! [`crate::arena::VectorArena::build_filtered`] を呼び、可視行だけを保持する縮約ビューを
-//! 作る。[`PrefilterIndex`] は構築時に束縛した `PolicyContext`・`Storage` 参照を保持し、
-//! [`PrefilterIndex::search`] は呼び出し時の `PolicyContext` との完全一致（不一致は
-//! [`RlsError::ContextMismatch`]）と、provider 呼び出し前のアリーナ全行の現在の
-//! tenant/visibility 再検証（構築時との不一致は [`RlsError::IndexStale`]）を fail-closed に
-//! 行う。契約の詳細は [`PrefilterIndex::search`] のドキュメント参照。
+//! テナント境界の判定は [`crate::policy::PolicyContext::is_visible`] の単一照合パスに限定し、
+//! 本モジュール独自のテナント比較を新設しない（security.md P0）。[`PrefilterIndex::build`] は
+//! 構築時の `PolicyContext` の可視性述語で [`crate::arena::VectorArena::build_filtered`] を呼び、
+//! 可視行だけの縮約ビューを保持する。[`PrefilterIndex::search`] は呼び出し時の `PolicyContext`
+//! との完全一致（不一致は [`RlsError::ContextMismatch`]）と、provider 呼び出し前のアリーナ全行の
+//! tenant/visibility 再検証（構築時との不一致は [`RlsError::IndexStale`]）を fail-closed に行う。
+//! `core.rs::PrefilterCache`（TASK-169）が [`PrefilterSnapshot`] を世代整合のまま再利用する。
 //!
-//! `core.rs::EngineCore`（`VectorCore::search`）は `core.rs::PrefilterCache`
-//! （TASK-169）経由で [`PrefilterSnapshot`] をキャッシュし、世代整合を保った上で
-//! 事前フィルタインデックスを再利用する（`VectorCore` trait のシグネチャは変更しない。
-//! 詳細は `core.rs` モジュールドキュメント・`PrefilterSnapshot` のドキュメント参照）。
-//!
-//! 本モジュールはさらに [`SearchTimeFilter`]（TASK-134・対象ビヘイビア: RLS-1, RLS-3）を
-//! 提供する。[`PrefilterIndex`] は構築時に `PolicyContext` を束縛するため、ポリシーが
-//! リクエスト単位で動的に変わるワークロードでは毎回の再構築コストがかかる。
-//! [`SearchTimeFilter`] はそのフォールバックで、可視行の縮約ビュー（アリーナ）を保持せず、
-//! `search` 呼び出しごとにストレージをストリーミング走査して異なる `PolicyContext` を
-//! 受け取れる。可視性判定は全行アリーナを外部（`SearchProvider`）へ渡すマスク方式ではなく、
-//! 可視性判定とスコア計算を単一パスで trust boundary（本モジュール）内に閉じて行う
-//! （[`SearchInput`] の「可視行のみを含む縮約ビュー」契約を維持するため）。
-//! 静的ポリシー＝事前フィルタ（[`PrefilterIndex`]）／動的ポリシー＝検索時フィルタ
-//! （[`SearchTimeFilter`]）の使い分け・切り替え判断は呼び出し元の責務とする
-//! （本モジュールは両方の API を提供するのみ）。
-//!
-//! [`SearchTimeFilter`] は容量上限（[`crate::arena::MAX_ARENA_ROWS`]/
-//! [`crate::arena::MAX_ARENA_TOTAL_BYTES`]、[`crate::arena::check_capacity`] 経由）を
-//! [`PrefilterIndex`] と同じく「呼び出しテナントの可視行数・バイト量」基準で検査する
-//! （両型とも他テナントのデータ量が対象テナントの検索可用性へ干渉しない契約で揃えている。
-//! 詳細は [`SearchTimeFilter`] のドキュメント参照）。
-//!
-//! 本モジュールはさらに [`RlsSafetyNet`]（TASK-136・対象ビヘイビア: RLS-5。
-//! `docs/spec/04-behavior/sql-surface.md` SQL-7）を提供する。`sql::exec` の DISTANCE
-//! 段（および SCALAR 事後フィルタ）を通過した最終 `hits` を、束縛済み
-//! `PolicyContext::is_visible` で再判定する第 2 層の防御であり、`sql::plan` に
-//! あった同名の安全網（TASK-76）をこのモジュールへ再配置したもの。判定を独自実装
-//! せず [`PolicyContext::is_visible`] へ委譲する点は本モジュールの他 API と同じ
-//! 方針を踏襲する。安全網通過済みの `hits` は [`RlsVerifiedHits`]（witness 型）
-//! としてのみ持ち出せるため、投影段（`sql::exec`）は安全網を経由しない生の
-//! `Vec<(u64, f64)>` から投影へ到達する経路を型として作れない。
-//!
-//! 本モジュールはさらに [`ImplicitRlsHook`]（TASK-137・対象ビヘイビア: RLS-6, RLS-7。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-137・`docs/spec/04-behavior/rls.md`）を提供する。
-//! 認証済みセッションからサーバー側で導出された `PolicyContext`（導出自体は
-//! `wire-server/src/auth.rs`・TASK-67 の管轄）だけを入力とし、
-//! `core.rs::EngineCore::search`/`get_row`・`sql/exec.rs::execute_statement`
-//! の候補集合構築への単一注入点である。判定ロジック自体は新設せず
-//! [`crate::policy::PolicyContext::is_visible`] へ委譲するだけに留める
-//! （テナント比較の分岐を増やさない・security.md P0）。RLS 安全網（[`RlsSafetyNet`]）
-//! とは独立した契約で、[`ImplicitRlsHook`] は候補構築時の暗黙事前フィルタへの
-//! 注入点、[`RlsSafetyNet`] はその後段（DISTANCE/SCALAR 通過後）の再判定という
-//! 異なる段で連携する（両者とも `PolicyContext::is_visible` へ委譲するのみで、
-//! 独自のテナント比較を新設しない点は共通）。
+//! - [`SearchTimeFilter`]（TASK-134・RLS-1, RLS-3）: ポリシーがリクエスト単位で変わる場合の
+//!   フォールバック。縮約ビューを持たず、`search` ごとにストレージを走査して可視性判定と
+//!   スコア計算を単一パスで trust boundary 内に閉じて行う。容量上限も [`PrefilterIndex`] と
+//!   同じ「呼び出しテナントの可視行数・バイト量」基準。使い分けは呼び出し元の責務。
+//! - [`RlsSafetyNet`]（TASK-136・RLS-5・`docs/spec/04-behavior/sql-surface.md` SQL-7）:
+//!   `sql::exec` の DISTANCE／SCALAR 事後フィルタ通過後の最終 `hits` を `is_visible` で再判定する
+//!   第 2 層の防御。通過済みの `hits` は witness 型 [`RlsVerifiedHits`] としてのみ持ち出せ、
+//!   投影段が安全網を経由しない経路を型として作れない。
+//! - [`ImplicitRlsHook`]（TASK-137・RLS-6, RLS-7・`docs/spec/04-behavior/rls.md`）: 認証済み
+//!   セッションからサーバー側で導出された `PolicyContext`（導出は `wire-server/src/auth.rs`）
+//!   だけを入力とし、`core.rs::EngineCore::search`/`get_row`・`sql/exec.rs::execute_statement`
+//!   の候補構築への単一注入点（暗黙の事前フィルタ）。判定は `is_visible` へ委譲するのみで、
+//!   [`RlsSafetyNet`] はその後段の再判定という別の段。
 
 use std::collections::HashMap;
 
@@ -205,8 +171,7 @@ impl From<crate::storage::StorageError> for RlsError {
 /// [`Self::built_ctx`] との完全一致を要求する（不一致は [`RlsError::ContextMismatch`]）。
 /// [`Self::dim`]・[`Self::table_name`] は非機微情報のため `ctx` を要求しない。
 /// `HashSet<T>` の `capacity()`（保持要素数ではなく確保済み容量）から、実バケット数の
-/// 保守的な上限バイト数を見積もる（[`PrefilterSnapshot::approx_heap_bytes`] から呼ぶ。
-/// codex-review P1 対応・PR #191）。
+/// 保守的な上限バイト数を見積もる（[`PrefilterSnapshot::approx_heap_bytes`] から呼ぶ）。
 ///
 /// `std::collections::HashSet` の実装基盤 `hashbrown` は最大負荷率 7/8 で 2 のべき乗
 /// サイズのテーブルを確保するため、実バケット数は `capacity() * 8 / 7` 以上になる。
@@ -256,9 +221,8 @@ pub(crate) struct PrefilterSnapshot {
     /// `arena` を読んだのと同じ順序（世代読み取り → アリーナ構築）で束縛する。
     /// [`Self::search_with_hnsw`] が `search_or_fallback` へ渡す `read_txn` の
     /// テーブル世代と照合し、`arena`（このスナップショット）と `read_txn` の
-    /// スナップショットが同一世代であることを保証する（Issue #409 codex-review P1。
-    /// `docs/design/hnsw-generation-cache.md`「呼び出し元スナップショットとの世代整合」
-    /// 節参照）。
+    /// スナップショットが同一世代であることを保証する
+    /// （`docs/design/hnsw-generation-cache.md`「呼び出し元スナップショットとの世代整合」節）。
     built_table_generation: u64,
 }
 
@@ -335,29 +299,24 @@ impl PrefilterSnapshot {
 
     /// 保持済みインデックスに対して Top-k 検索を行う（over-fetch なし・RLS-3）。
     ///
-    /// `ctx` は構築時に束縛した `PolicyContext` と完全一致していなければ
-    /// [`RlsError::ContextMismatch`] で fail-closed に拒否する。`k`・`query` の検証
-    /// （`core.rs::EngineCore::search` と同一契約）の後、provider を呼ぶ**前**と
-    /// provider から結果を受け取った**後**の 2 回、`storage`（呼び出し元が渡す。
-    /// キャッシュ経由の再利用時も構築時と同一の `Storage` を渡す契約）の
-    /// [`crate::storage::Storage::current_generation`] を呼んで構築時の値と比較する
-    /// （いずれかで不一致なら [`RlsError::IndexStale`]）。世代はストレージ全体で、
-    /// 実書き込みを伴うコミットのたびに単調増加する（`crate::storage::commit_write_txn`
-    /// が `has_writes == true` のときのみ `crate::storage::bump_generation_and_commit`
-    /// に委譲する契約。Issue #175。put を伴わない no-op commit では世代は進まない）
-    /// ため、両方で一致することは「事前確認から事後確認までの間、行集合・内容とも一切
-    /// 変更されていない」ことを意味する（安全性はこの前後比較のみで担保しており、
-    /// `current_generation` 自体は世代値以外の一貫性を保証しない）。事前確認を通過した
-    /// 場合のみ provider を呼び、戻り値を `provider_result_is_valid`（`core.rs`）で検証する
-    /// （違反は [`RlsError::ProviderResultRejected`]）。事前・事後の確認自体は互いに独立した
-    /// 読み取りであり、事後確認と `Ok(hits)` 返却の間に残るごく短いウィンドウは次回検索の
-    /// 世代照合で扱う。TASK-133・TASK-169・RLS-1〜4 参照。
+    /// - 前提: `ctx` は構築時に束縛した `PolicyContext` と完全一致していること（不一致は
+    ///   [`RlsError::ContextMismatch`] で fail-closed に拒否）。`storage` は構築時と同一の
+    ///   ものを渡す（キャッシュ経由の再利用時も同じ）。
+    /// - 検証: `k`・`query` は `core.rs::EngineCore::search` と同一契約で検証する。provider を
+    ///   呼ぶ**前**と結果を受け取った**後**の 2 回、[`crate::storage::Storage::current_generation`]
+    ///   を構築時の値と比較し、いずれか不一致なら [`RlsError::IndexStale`]。世代は実書き込みを
+    ///   伴うコミット（`commit_write_txn` が `has_writes == true` のときだけ
+    ///   `bump_generation_and_commit` に委譲）で単調増加するため、両方一致は「間に行集合・内容が
+    ///   変更されていない」ことを意味する（安全性はこの前後比較のみで担保し、
+    ///   `current_generation` は世代値以外の一貫性を保証しない）。
+    /// - 戻り値: 事前確認を通過した場合のみ provider を呼び、結果を `provider_result_is_valid`
+    ///   （`core.rs`）で検証する（違反は [`RlsError::ProviderResultRejected`]）。事後確認と
+    ///   `Ok(hits)` 返却の間に残るごく短いウィンドウは次回検索の世代照合で扱う。
     ///
-    /// DDL（`catalog.rs` の `create_table`／`alter_table_add_column`／`drop_table`）も
-    /// すべて `bump_generation_and_commit` 経由で commit するため世代を進める。
-    /// テーブルを drop して再作成した場合も同じ世代照合で検出され、drop 前に構築した
-    /// スナップショットは drop 後・再作成後のいずれでも `IndexStale` になる
-    /// （Issue #179。削除済み行・旧スキーマの行に基づく結果を返す経路を作らない）。
+    /// DDL（`create_table`／`alter_table_add_column`／`drop_table`）も
+    /// `bump_generation_and_commit` 経由で世代を進める。drop 前のスナップショットは drop 後・
+    /// 再作成後のいずれでも `IndexStale` になり、削除済み行・旧スキーマの行に基づく結果を
+    /// 返さない。TASK-133・TASK-169・RLS-1〜4 参照。
     pub(crate) fn search_with(
         &self,
         storage: &Storage,
@@ -406,7 +365,7 @@ impl PrefilterSnapshot {
         }
         // 検証済みの候補（識別子はスロット番号）をテナント修飾済みヒットへ解決する
         // （対象ビヘイビア: TABLE-12・RLS-9。`(tenant_id, id)` で呼び出し元が行を
-        // 一意に解決できる公開契約。codex-review P1 指摘・PR #194）。
+        // 一意に解決できる公開契約）。
         let hits = crate::core::resolve_slot_hits(&self.arena, &hits)
             .ok_or(RlsError::ProviderResultRejected)?;
 
@@ -422,27 +381,22 @@ impl PrefilterSnapshot {
         Ok(hits)
     }
 
-    /// [`Self::search_with`] の HNSW 世代整合キャッシュ結線版（Issue #409）。
+    /// [`Self::search_with`] の HNSW 世代整合キャッシュ結線版。
     /// `core.rs::EngineCore::search_with_snapshot` が `hnsw_state`（`SearchEngineKind::
     /// Hnsw` opt-in 構築時のみ `Some`）を保持する場合にこちらを呼ぶ。
     ///
     /// 契約は [`Self::search_with`] と同一（`ctx` 完全一致・`k`／`query` 検証・
-    /// provider 呼び出し前後のストレージ世代照合・`provider_result_is_valid` に
-    /// よる Top-k 契約検証）で、探索本体だけが異なる: `provider.search` を直接
-    /// 呼ぶ代わりに、本スナップショットの可視全集合アリーナ（`FullVisible` 形状。
-    /// `sql::exec::execute_statement_with_cache` のフィルタなし DISTANCE クエリと
-    /// 同じ形状）を `sql::hnsw_cache::search_or_fallback` へ渡し、索引済みノード＋
-    /// 未索引分 brute-force の併用探索を試みる。HNSW 索引固有のエラー・写像検証
-    /// 失敗はすべて `search_or_fallback` 内部で当該呼び出しの brute-force 縮退へ
-    /// 吸収され、本メソッドへは伝播しない（`sql::hnsw_cache` モジュールドキュメント
-    /// 「fail-closed 契約」節）。
+    /// provider 呼び出し前後のストレージ世代照合・`provider_result_is_valid` による
+    /// Top-k 契約検証）。探索本体だけが異なり、可視全集合アリーナ（`FullVisible` 形状）を
+    /// `sql::hnsw_cache::search_or_fallback` へ渡して索引済みノード＋未索引分 brute-force の
+    /// 併用探索を試みる。HNSW 固有のエラー・写像検証失敗は `search_or_fallback` 内で当該
+    /// 呼び出しの brute-force 縮退へ吸収され、本メソッドへ伝播しない
+    /// （`sql::hnsw_cache` モジュールドキュメント「fail-closed 契約」節）。
     ///
-    /// テナント境界は [`Self::search_with`] と同じ多層防御で維持する:
-    /// (1) 索引構築入力は本スナップショットの構築時点で `ctx` 可視行のみ
-    /// （`Self::build`）、(2) `search_or_fallback` 内部のスロット写像・キー照合・
-    /// `kernel::dot` 再計算、(3) 本メソッドの `provider_result_is_valid`。
-    /// `sql::hnsw_cache::HnswIndexCache` は `(table, ctx)` 単位で世代整合キャッシュ
-    /// されるため、他テナント・他ポリシーの索引を取り違えて参照することはない。
+    /// テナント境界は多層防御で維持する: (1) 索引構築入力は構築時点で `ctx` 可視行のみ
+    /// （`Self::build`）、(2) `search_or_fallback` 内のスロット写像・キー照合・`kernel::dot`
+    /// 再計算、(3) 本メソッドの `provider_result_is_valid`。`HnswIndexCache` は `(table, ctx)`
+    /// 単位で世代整合キャッシュされ、他テナント・他ポリシーの索引を取り違えない。
     pub(crate) fn search_with_hnsw(
         &self,
         storage: &Storage,
@@ -483,20 +437,12 @@ impl PrefilterSnapshot {
             .begin_read()
             .map_err(|_| RlsError::IndexStale)?;
 
-        // `self.arena` は `built_table_generation` 時点のスナップショットで固定
-        // されている。`pre_generation` 確認（上記）から `read_txn` を開くまでの間に
-        // 別の書き込みがコミットされていると、`read_txn` は新世代を見るのに
-        // `self.arena` は旧世代のままという不整合が起こり得る。この状態のまま
-        // `search_or_fallback` を呼ぶと、同関数は `read_txn` から得た新世代番号を
-        // 使って旧アリーナから索引を構築・登録してしまい、事後の世代照合
-        // （下記）でこの呼び出し自体は `IndexStale` にできても、誤登録した
-        // キャッシュエントリは残ってしまう（次の新世代クエリが `Lookup::Ready` で
-        // 誤って再利用し得る。codex-review P1 指摘・Issue #409）。そのため
-        // `read_txn` のテーブル世代を `built_table_generation` と直接照合し、
-        // 一致する場合のみキャッシュ経由の探索を行う。不一致時はキャッシュへ
-        // 一切触れず、`search_with` と同じ brute-force 経路へ縮退する
-        // （この呼び出しの結果は後述の事後照合でどのみち `IndexStale` になる
-        // 見込みが高いが、無駄な索引構築を避けるためここで早期に切り替える）。
+        // `self.arena` は `built_table_generation` 時点で固定のため、`pre_generation` 確認後に
+        // 別の書き込みがコミットされると `read_txn` だけが新世代を見る。そのまま
+        // `search_or_fallback` を呼ぶと旧アリーナの索引が新世代として誤登録され、事後照合で
+        // この呼び出しを `IndexStale` にしてもキャッシュに残る。そこで `read_txn` のテーブル世代を
+        // `built_table_generation` と直接照合し、一致時のみキャッシュ経由とする。不一致時は
+        // キャッシュに触れず `search_with` と同じ brute-force 経路へ縮退する。
         let read_txn_table_generation =
             crate::catalog::table_generation_in_txn(&read_txn, self.arena.table_name());
         // NULL の VECTOR 行を含むスナップショットでは HNSW の索引を使わず、NULL 行を除いた
@@ -593,17 +539,12 @@ impl PrefilterSnapshot {
     /// （`core.rs::PrefilterCache` の容量上限判定に使う。[`VectorArena::approx_heap_bytes`]
     /// と `visible_id_set` の概算合計。詳細は同メソッドのドキュメント参照）。
     ///
-    /// `visible_id_set: HashSet<u64>` は `len()`（要素数）ではなく `capacity()`
-    /// （現在のテーブルサイズで確保済みの容量。未使用分含む）を基準に見積もる
-    /// （codex-review P1 対応・PR #191。`len()` ベースは amortized 成長で確保済みの
-    /// 未使用容量・swiss table の control byte オーバーヘッドを無視し、実確保量を
-    /// 過小評価するため）。`hashbrown`（`std::collections::HashSet` の実装基盤）は
-    /// 最大負荷率 7/8 でテーブルを 2 のべき乗サイズに確保するため、実バケット数は
-    /// `capacity() * 8 / 7` 以上になる。ここでは `capacity()` をそのまま `8/7` 倍し
-    /// 2 のべき乗へ切り上げて実バケット数の保守的な上限を見積もり、1 バケットあたり
-    /// 要素（`u64`）8 byte + control byte 1 byte で概算する（実際の確保量を
-    /// 下回らない方向に丸める。totalへの過小評価は total 上限による DoS 防御の
-    /// 意味を失わせるため、安全側＝上振れに倒す）。
+    /// `visible_id_set: HashSet<u64>` は `len()` ではなく `capacity()`（確保済みの容量。未使用分を
+    /// 含む）を基準に見積もる（`len()` は未使用容量・control byte を無視し実確保量を過小評価する）。
+    /// `hashbrown` は最大負荷率 7/8 でテーブルを 2 のべき乗サイズに確保するため、`capacity()` を
+    /// `8/7` 倍して 2 のべき乗へ切り上げた実バケット数の保守的な上限に、1 バケットあたり要素
+    /// （`u64`）8 byte + control byte 1 byte を課金する。過小評価は総量上限による DoS 防御を
+    /// 無効にするため、安全側（上振れ）に倒す。
     pub(crate) fn approx_heap_bytes(&self) -> usize {
         let arena_bytes = self.arena.approx_heap_bytes();
         let id_set_bytes =
@@ -685,42 +626,22 @@ impl<'s> PrefilterIndex<'s> {
 
 /// 検索時フィルタ方式の再利用可能インデックス（TASK-134・RLS-1, RLS-3）。
 ///
-/// [`PrefilterIndex`] との本質的な差分は「`PolicyContext` を構築時に束縛しない」こと。
-/// [`PrefilterIndex`] のような可視行の縮約ビュー（[`VectorArena`]）は保持しない。
-/// [`Self::search`]・[`Self::len`]・[`Self::is_empty`] が呼び出しの都度、単一の
-/// `redb::ReadTransaction` 上でテーブル行をストリーミング走査し、`ctx.is_visible` を
-/// 通過した行だけを扱う（同一インスタンスをリクエスト単位で異なるポリシーへ使い回せる、
+/// [`PrefilterIndex`] と違い `PolicyContext` を構築時に束縛せず、可視行の縮約ビュー
+/// （[`VectorArena`]）も保持しない。[`Self::search`]・[`Self::len`]・[`Self::is_empty`] は
+/// 呼び出しの都度、単一の `redb::ReadTransaction` 上で行をストリーミング走査し、
+/// `ctx.is_visible` を通過した行だけを扱う（リクエスト単位で異なるポリシーへ使い回せる
 /// 動的ポリシー用のフォールバック）。
 ///
-/// **アリーナ保持方式（旧実装）からの是正（codex P0）**: 旧実装は `ctx` を持たない
-/// [`VectorArena::build`]（無フィルタ）でテーブル全行を一括デコードして保持していたため、
-/// アリーナ容量上限（[`crate::arena::MAX_ARENA_ROWS`]/[`crate::arena::MAX_ARENA_TOTAL_BYTES`]）
-/// の判定基準が「テーブル全体（全テナント合算）の行数・バイト量」になり、対象テナントと
-/// 無関係な他テナントの行量だけで検索全体が `CapacityExceeded` になり得た
-/// （[`VectorArena::build_filtered`] のドキュメントが「以前のバグとして修正した」と記す
-/// cross-tenant 可用性干渉と同種の問題を、この新公開経路で再導入していた）。本実装は
-/// アリーナを一切保持せず、[`Self::search`] が行ごとに `tenant_id`/`visibility` を
-/// 先に decode して `ctx.is_visible` を評価し、不可視行は embedding の decode・
-/// スコア計算を一切行わずスキップする（[`VectorArena::build_filtered`] と同じ
-/// 「可視性判定を embedding decode より前に行う」順序。不可視行の破損状態が対象テナントの
-/// 検索を失敗させることも、その存在情報を漏らすこともない）。容量上限
-/// （[`crate::arena::check_capacity`] を [`crate::arena::MAX_ARENA_ROWS`]/
-/// [`crate::arena::MAX_ARENA_TOTAL_BYTES`] で呼ぶ）は可視行の行数・バイト量にのみ適用する
-/// ため、他テナント行はカウントに入らず、[`PrefilterIndex`] と同じ「呼び出しテナントの
-/// 可視行数」基準で揃う。Top-k 選出は要求 k 件（`k <= `[`MAX_SEARCH_K`]）分のヒープにしか
-/// 保持しないため実メモリの無制限確保はそもそも起きないが、容量上限自体は
-/// [`PrefilterIndex`] と同一の「呼び出しテナントの論理データ量」契約として適用する。
-///
-/// **世代の事前・事後照合（[`PrefilterIndex`]）が本型に不要な理由**: [`PrefilterIndex`]
-/// は構築時スナップショットを保持し続けるため、`search` 時点のストレージ状態との食い違い
-/// （失効）を検出する必要がある。本型はアリーナを保持せず、`search`・`len`・`is_empty`
-/// いずれも呼び出しの都度、単一の read トランザクション上でテーブルを走査する
-/// （＝走査自体が常に「現在の」スナップショット）ため、構築時と検索時の状態が食い違う
-/// という状態自体が生じない。
-///
-/// 可視性判定とスコア計算は本モジュール（trust boundary 内）で完結させ、不可視行の
-/// id・ベクトルを [`SearchProvider`] のアドレス空間へ一切渡さない（provider を経由せず
-/// 本型が自前でスコア計算するため、そもそも `SearchProvider` のアドレス空間が存在しない）。
+/// - 可視性判定は embedding の decode より前に行い、不可視行はデコード・スコア計算せず
+///   スキップする（不可視行の破損状態が対象テナントの検索を失敗させることも、存在情報を
+///   漏らすこともない）。
+/// - 容量上限（[`crate::arena::check_capacity`]・[`crate::arena::MAX_ARENA_ROWS`]/
+///   [`crate::arena::MAX_ARENA_TOTAL_BYTES`]）は可視行の行数・バイト量にだけ適用する。他テナント
+///   の行量で `CapacityExceeded` にならない（[`PrefilterIndex`] と同じ「呼び出しテナントの
+///   論理データ量」基準。Top-k は `k <= `[`MAX_SEARCH_K`] 件分のヒープにしか保持しない）。
+/// - 世代の事前・事後照合は不要: 走査自体が常に現在のスナップショットで、失効が生じない。
+/// - 可視性判定とスコア計算は trust boundary 内で完結し、不可視行の id・ベクトルを
+///   [`SearchProvider`] へ渡さない（provider を経由しない）。
 pub struct SearchTimeFilter<'s> {
     storage: &'s Storage,
     table_name: String,
@@ -1250,7 +1171,7 @@ mod tests {
 
     // `core.rs::EngineCore::search`/`get_row` と対称: テーブル不存在は他テナントの
     // 存在情報を漏らさず `RlsError::NotFound` へ丸め込まれ、`Display` にテーブル名を
-    // 含まない（本 Issue のレビュー指摘対応）。
+    // 含まない。
     #[test]
     fn build_returns_not_found_without_leaking_table_name_for_missing_table() {
         let dir = tempdir();
@@ -1269,7 +1190,7 @@ mod tests {
 
     // `PrefilterSnapshot::build` はアリーナ構築前にテーブル単位世代を読むが、その経路でも
     // テーブル不存在は `RlsError::NotFound` へ丸め込まれ、`RlsError::Arena` 経由で存在情報を
-    // 漏らさない（PR #435 Bugbot 指摘対応）。
+    // 漏らさない。
     #[test]
     fn snapshot_build_returns_not_found_without_leaking_table_name_for_missing_table() {
         let dir = tempdir();
@@ -2012,7 +1933,7 @@ mod tests {
         }
     }
 
-    // 事後の世代再検証（codex 指摘対応）: provider 実行中にストレージへの書き込みが
+    // 事後の世代再検証: provider 実行中にストレージへの書き込みが
     // コミットされた場合、事前確認は通過していても事後の世代再確認で不一致が検出され
     // `RlsError::IndexStale` になることを検証する。
     #[test]
@@ -2185,14 +2106,11 @@ mod tests {
         assert_eq!(hits[0].id, 1);
     }
 
-    // 対象ビヘイビア: RLS-1 と RLS-3 の判別テスト（本 Issue のレビュー指摘対応・TASK-89 /
-    // TABLE-9 の可視性判定を前提とする）。不可視行が可視行よりスコア上位に来て k 枠を
-    // 奪う状況を作る（tenant-b の 2 行が最上位スコアを占め、ctx=tenant-a・k=2 では
-    // tenant-a の 2 行のみが正解）。「全行で top-k を選んでから可視性でフィルタする」
-    // 誤実装（可視性を最後に後付けする RLS-3 違反の典型パターン）だと、上位 k 件が
-    // すべて不可視行で埋まり最終結果が空になる。可視性判定をスコア計算前に行う正しい
-    // 実装でのみ `[3, 4]` が返る。tenant-b の行は `Private` にする（`Public` はテナント
-    // 横断の共有可視性のため他テナント不可視の判別に使えない）。
+    // 対象ビヘイビア: RLS-1 と RLS-3 の判別テスト（TASK-89 / TABLE-9 の可視性判定が前提）。
+    // tenant-b の 2 行が最上位スコアで k 枠を奪う状況を作る（ctx=tenant-a・k=2 の正解は
+    // tenant-a の 2 行）。「全行で top-k を選んでから可視性でフィルタする」誤実装（RLS-3 違反）
+    // だと上位 k 件が不可視行で埋まり結果が空になり、可視性判定をスコア計算前に行う実装でのみ
+    // `[3, 4]` が返る。tenant-b の行は `Private`（`Public` はテナント横断で可視のため判別に使えない）。
     #[test]
     fn search_time_filter_visibility_is_applied_before_top_k_selection_not_after() {
         let dir = tempdir();
@@ -2364,7 +2282,7 @@ mod tests {
         assert_eq!(hits[0].id, 1);
     }
 
-    // 対象ビヘイビア: RLS-1（codex P0 の直接的な再現テスト）。容量上限（ここでは
+    // 対象ビヘイビア: RLS-1。容量上限（ここでは
     // `search_with_limits` 経由で小さい `max_rows` を注入）が「呼び出しテナントの可視行数」
     // 基準であり、対象テナントと無関係な他テナントの行量に左右されないことを検証する
     // （`arena.rs::build_filtered_capacity_check_is_based_on_visible_rows_not_total_table_rows`
@@ -2789,13 +2707,10 @@ mod tests {
         assert_eq!(snapshot.built_ctx(), &ctx);
     }
 
-    // 対象ビヘイビア: security.md「不安全な設計｜無制限リソース確保（DoS）」
-    // （codex-review P1 対応・PR #191）。`hash_set_conservative_bytes` は `len()`
-    // （要素数）ではなく `capacity()`（bucket/control-byte 込みの確保量）ベースで
-    // 見積もらなければならない。要素を全削除しても capacity は解放されない
-    // `HashSet` を作り、len ベースの旧計算（0）より大きい値が返ることを確認する
-    // （旧実装は len==0 のとき 0 を返し、実確保量を無視していた＝本テストは
-    // 退行防止）。
+    // 対象ビヘイビア: security.md「不安全な設計｜無制限リソース確保（DoS）」。
+    // `hash_set_conservative_bytes` は `len()` ではなく `capacity()`（bucket/control-byte 込みの
+    // 確保量）ベースで見積もらなければならない。要素を全削除しても capacity は解放されない
+    // `HashSet` を作り、len ベースの見積もり（0）より大きい値が返ることを確認する。
     #[test]
     fn hash_set_conservative_bytes_charges_unused_capacity_not_just_len() {
         let mut set: std::collections::HashSet<u64> =
@@ -2844,17 +2759,12 @@ mod tests {
         assert_eq!(hook.context() as *const PolicyContext, &ctx as *const _);
     }
 
-    // codex-review P1 指摘（Issue #409・PR #435）: `search_with_hnsw` の事前世代
-    // 照合（`pre_generation`）通過後・`read_txn` を開くまでの間に別の書き込みが
-    // コミットされると、`self.arena` は旧世代のまま `read_txn` だけが新世代を
-    // 観測する不整合が起こり得る。この状態のまま `search_or_fallback` を呼ぶと
-    // 旧アリーナから構築した索引が新世代のエントリとして誤登録され、事後照合で
-    // 今回の呼び出し自体は失効させても誤登録キャッシュは残ってしまう。実際の
-    // スレッド間レースは非決定的なため、ここでは `PrefilterSnapshot` の
-    // フィールドを直接構築してレース着地後と同じ状態（グローバル世代は最新に
-    // 一致・`built_table_generation` だけが構築時点のまま乖離）を決定的に
-    // 再現する。修正後は `search_or_fallback` を呼ばず brute-force へ縮退し、
-    // キャッシュへ一切登録しないことを固定する。
+    // `search_with_hnsw` の事前世代照合（`pre_generation`）通過後・`read_txn` を開くまでに
+    // 別の書き込みがコミットされると、`self.arena` は旧世代のまま `read_txn` だけが新世代を
+    // 観測する。そのまま `search_or_fallback` を呼ぶと旧アリーナの索引が新世代として誤登録される。
+    // スレッド間レースは非決定的なため `PrefilterSnapshot` のフィールドを直接構築して
+    // （グローバル世代は最新一致・`built_table_generation` だけ乖離する）状態を再現し、
+    // `search_or_fallback` を呼ばず brute-force へ縮退してキャッシュへ登録しないことを固定する。
     #[test]
     fn search_with_hnsw_falls_back_without_registering_cache_when_read_txn_table_generation_diverges_from_snapshot(
     ) {

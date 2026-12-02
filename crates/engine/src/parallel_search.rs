@@ -1,40 +1,23 @@
 //! マルチスレッド並列の総当たり Top-k 検索 provider（TASK-126・対象
-//! ビヘイビア: CORE-3, CORE-4, CORE-5・SEARCH-4）。本 provider が担うのは行範囲分割に
-//! よる並列化のみで、ベクトル化（SIMD）演算は行わない（下記の経緯参照）。
+//! ビヘイビア: CORE-3, CORE-4, CORE-5・SEARCH-4）。担うのは行範囲分割による並列化のみで、
+//! ベクトル化（SIMD）演算は行わず、内積は `kernel.rs::dot`（スカラー参照実装）をそのまま
+//! 呼ぶ。加算順序を単一に保ち、`CpuScalarProvider` と Top-k の集合・順序を一致させるため。
 //!
-//! `core.rs` の [`crate::core::EngineCore::open`] からは `search_engine.rs::default_engine`
-//! （TASK-131・CORE-9）経由で `kernel.rs::SearchProvider` の既定実装として選択・注入される
-//! （`core.rs` が可視行のみに縮約した [`crate::kernel::SearchInput`] を受け取る構造は
-//! 不変。可視性判定は本 provider の責務外）。エラー契約・入力検証は `kernel.rs::CpuScalarProvider` と同一
-//! （[`crate::kernel::KernelError`] を共用し、`core.rs` 側の Top-k 契約検証とも整合）。
+//! `search_engine.rs::default_engine`（CORE-9）経由で `kernel.rs::SearchProvider` の既定実装として
+//! 注入される。可視性判定は本 provider の責務外（`core.rs` が可視行のみに縮約した
+//! [`crate::kernel::SearchInput`] を渡す）。エラー契約・入力検証は `CpuScalarProvider` と同一
+//! （[`crate::kernel::KernelError`] を共用）。外部からのスレッド数・カーネル選択の上書き機構は
+//! 設けない（CORE-12。実行経路の決定表は `dispatch.rs::select_execution_path`）。
 //!
-//! 依存最小方針（`.claude/rules/dependency-policy.md`）に従い新規クレートは追加しない。
-//! 内積計算は `kernel.rs::dot`（スカラー参照実装）をそのまま呼び出す。以前は
-//! `chunks_exact(8)` ＋複数アキュムレータの自前ベクトル化を持っていたが、
-//! `dim >= 16` で加算順序がスカラー参照実装と分岐し、丸め誤差により
-//! `CpuScalarProvider` と Top-k の集合・順序が食い違い得る不変条件違反があった
-//! （Issue #34 レビュー指摘対応）。単一の加算順序を構造的に保証するため
-//! `dot` を共有する形へ変更し、並列化のみを本 provider の役割とする
-//! （`std::thread::scope`（stable）による行範囲分割。外部からのスレッド数・
-//! カーネル選択の上書き機構は設けない。CORE-12 の方針。実行経路自体の決定表は
-//! `dispatch.rs::select_execution_path`（TASK-155・CORE-11, 12）に集約する）。
+//! 同時実行クエリ間の合計ワーカースレッド数は [`GLOBAL_WORKER_BUDGET`]（プロセス全体で共有する
+//! `AtomicUsize`）で調停する（security.md の無制限リソース確保対策）。予算を確保できない分は
+//! 単一スレッド相当へ縮退するだけで、行の選出対象からの除外は一切発生しない
+//! （[`ParallelSearchProvider::search`] 参照）。
 //!
-//! 同時実行クエリ間の合計ワーカースレッド数は [`GLOBAL_WORKER_BUDGET`]（プロセス全体で
-//! 共有する `AtomicUsize`）で調停する（Issue #34 レビュー指摘対応。security.md
-//! 「不安全な設計｜無制限リソース確保（DoS）」）。予算を確保できない分は
-//! スレッドを追加せず単一スレッド相当まで縮退させるのみで、行の選出対象からの除外は
-//! 一切発生しない（[`ParallelSearchProvider::search`] 参照）。
-//!
-//! `thread_count_for`・[`WorkerBudgetGuard`]・[`MAX_THREADS_PER_QUERY`] は
-//! `pub(crate)` として `hnsw::parallel_build`（HNSW 構築の並列化。Issue #406）
-//! からも共有する——検索・構築の双方で「並列度の決め方」「プロセス全体の
-//! ワーカー予算調停」を単一の実装に統一するため（構築側は `MAX_BUILD_THREADS`
-//! という別名の定数で同値を持つ）。本モジュール自身の並列検索の挙動・
-//! エラー契約は変わらない。
-//!
-//! コサイン距離（`<=>`）の経路も同じ分割方針（`MIN_ROWS_PER_THREAD`・`MAX_THREADS_PER_QUERY`・
-//! `GLOBAL_WORKER_BUDGET`）で並列化する（Issue #3216。`search_cosine`／`search_cosine_subset`）。
-//! 行ループは `kernel/cosine.rs` の `cosine_range` を単一版と共有し、結果はビット一致する。
+//! `thread_count_for`・[`WorkerBudgetGuard`]・[`MAX_THREADS_PER_QUERY`] は `pub(crate)` として
+//! `hnsw::parallel_build` と共有し、並列度の決め方とワーカー予算の調停を単一実装にする。
+//! コサイン距離（`<=>`）の経路（`search_cosine`／`search_cosine_subset`）も同じ分割方針で並列化し、
+//! 行ループは `kernel/cosine.rs` の `cosine_range` を単一版と共有するため結果はビット一致する。
 
 use crate::kernel::{
     cosine_range, cosine_range_by_slots, dot, AscDistanceTopK, CandidateHit, CosineSearchInput,
@@ -142,12 +125,8 @@ impl SearchProvider for ParallelSearchProvider {
                 //
                 // `ids`・`vectors` はどちらも切り出さずスレッドへ丸ごと渡し、各ワーカーは
                 // 担当範囲の絶対行インデックス（`row_start` を起点とする）で `vectors` を
-                // 参照する（`search_range` 参照）。以前は `vectors.get(vec_start..vec_end)`
-                // が `None` の場合に担当範囲全体（数千行規模になり得る）を空スライスへ縮退させ、
-                // `CpuScalarProvider`（壊れた行 1 件だけを skip）と選出結果が食い違う
-                // バグがあった（Issue #34 レビュー指摘対応）。行単位の `get()` 失敗のみを
-                // skip する現在の形は、スレッド分割の有無・分割数に依らず
-                // `CpuScalarProvider` と同じ候補集合を走査することを保証する。
+                // 参照する（`search_range` 参照）。行単位の `get()` 失敗のみを skip するため、
+                // スレッド分割の有無・分割数に依らず `CpuScalarProvider` と同じ候補集合を走査する。
                 let rows_per_thread = row_count.div_ceil(effective_threads);
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(effective_threads);
@@ -418,10 +397,9 @@ fn acquire_execution_threads(row_count: usize) -> (usize, Option<WorkerBudgetGua
     let guard = WorkerBudgetGuard::acquire(desired_threads);
     let granted = guard.granted();
     if granted <= 1 {
-        // 確保できた枠が 1 以下だと実際には並列ワーカーを 1 つも起動しない。
-        // その場合にガードだけを生存させ続けるとグローバル予算のスロットを
-        // 検索終了まで無駄に占有し、他の同時実行クエリを不必要に飢餓状態に
-        // する（Cursor Bugbot 指摘対応）。ここで即座に解放する。
+        // 確保できた枠が 1 以下だと並列ワーカーを起動しない。ガードを生かしたままだと
+        // グローバル予算のスロットを検索終了まで無駄に占有し他クエリを飢餓させるため、
+        // ここで即座に解放する。
         drop(guard);
         (1usize, None)
     } else {
@@ -491,8 +469,8 @@ fn search_range_by_slots(
 /// 未 `join` のハンドルが残っているとスコープ終了時に自らそのハンドルを `join()` し、
 /// それが panic であれば `scope` 自体が再 panic する。その場合
 /// `KernelError::WorkerPanicked` へのマッピング（fail-closed）に到達せず、呼び出し元まで
-/// panic が伝播してしまう（Cursor Bugbot 指摘対応）。本関数は先に全ハンドルを `join()` し
-/// 尽くしてから判定することでこれを避ける。
+/// panic が伝播してしまう。本関数は先に全ハンドルを `join()` し尽くしてから判定することで
+/// これを避ける。
 fn join_all_or_panicked<T>(
     handles: Vec<std::thread::ScopedJoinHandle<'_, T>>,
 ) -> Result<Vec<T>, KernelError> {
@@ -527,8 +505,7 @@ pub(crate) fn thread_count_for(row_count: usize) -> usize {
 /// クエリ間の縮退は考慮しない上限値）を呼び出し元へ公開する。`thread_count_for` は
 /// 非 `pub` のため、ベンチ・スモークテストなど本クレート外から「この行数・この
 /// 実行環境で実際に複数スレッドへ分割されるか」を事前に判定したい呼び出し元
-/// （`benches/simd_bench.rs` の診断 A/B 等。Cursor Bugbot 指摘・PR #222）向けの
-/// 薄いラッパーとして用意する。
+/// （`benches/simd_bench.rs` の診断 A/B 等）向けの薄いラッパー。
 ///
 /// 返り値が 2 未満の場合、その `row_count` での `search` は
 /// `std::thread::available_parallelism()`（CI runner・ローカル環境のコア数に依存）
@@ -544,9 +521,7 @@ pub fn expected_thread_count(row_count: usize) -> usize {
 /// `vectors` を担当範囲で事前に切り出さず絶対インデックスで参照するのは、`get()` に
 /// よる境界チェックを行単位で行うためで、`kernel.rs::CpuScalarProvider::search`
 /// （行単位で `vectors.get(start..end)` を試し、失敗した 1 行だけを skip する）と
-/// 挙動を完全に一致させる（Issue #34 レビュー指摘対応。以前は担当範囲全体を
-/// 事前に切り出しており、範囲内の 1 行でも `vectors` が不足しているとパーティション
-/// 全体が消えて `CpuScalarProvider` と選出結果が食い違うバグがあった）。
+/// 挙動を完全に一致させる（1 行の不足でパーティション全体が消えない）。
 fn search_range(
     ids: &[u64],
     vectors: &[f32],
@@ -753,12 +728,10 @@ mod tests {
 
     #[test]
     fn search_range_with_nonzero_offset_skips_only_the_row_straddling_the_vectors_boundary() {
-        // Issue #34 レビュー指摘の回帰テスト: 非 0 の `row_offset`（実際の並列パスで
-        // 各ワーカーが受け取る値）を使い、担当範囲の途中で `vectors` が尽きる状況で
-        // パーティション全体ではなく境界の 1 行だけが除外されることを、
-        // `thread_count_for` の実際のスレッド数（CI 環境のコア数依存）に依存せず
-        // 直接検証する。`row_offset = 0` だと `row = row_offset + idx` が旧実装の
-        // `row = idx` と区別できないため、必ず非 0 の offset で境界をまたぐケースにする。
+        // 非 0 の `row_offset`（実際の並列パスで各ワーカーが受け取る値）を使い、担当範囲の
+        // 途中で `vectors` が尽きても境界の 1 行だけが除外されることを、スレッド数
+        // （CI 環境のコア数依存）に依存せず直接検証する。`row_offset = 0` だと
+        // `row = row_offset + idx` が `row = idx` と区別できないため、必ず非 0 にする。
         let dim = 2usize;
         // 6 行分（0..6）の embedding のうち、末尾の行 5 だけ 1 要素分足りない
         // （`vectors.len() == 11` は `6 * dim == 12` に対して 1 要素不足）。
@@ -780,8 +753,7 @@ mod tests {
 
         // row 4（id=100）は `vectors[8..10]` が範囲内 → score 5.0 で選出される。
         // row 5（id=101）は `vectors[10..12]` が範囲外 → 当該行だけ除外される
-        // （パーティション全体が消える旧実装のバグなら空集合になり、このアサーションが
-        // 落ちる）。
+        // （パーティション全体が消える実装なら空集合になり、このアサーションが落ちる）。
         assert_eq!(
             hits,
             vec![CandidateHit {
@@ -912,9 +884,7 @@ mod tests {
             .expect("simd ok");
         let scalar_hits = CpuScalarProvider.search(make_input()).expect("scalar ok");
 
-        // `dot` を共有するため id・score とも bit 単位で一致するはず（Issue #34
-        // codex-review P1 指摘対応: 以前の自前ベクトル化は dim>=16 で加算順序が
-        // 分岐し、値の一致は保証できなかった）。
+        // `dot` を共有するため id・score とも bit 単位で一致する。
         assert_eq!(
             simd_hits, scalar_hits,
             "ParallelSearchProvider と CpuScalarProvider の選出 id・score が一致すること"
@@ -923,12 +893,10 @@ mod tests {
 
     #[test]
     fn multi_thread_path_matches_scalar_reference_for_near_tie_scores_at_dim_ge_16() {
-        // codex-review P1 指摘の回帰テスト: `dim >= 16` かつマルチスレッド経路
-        // （`MIN_ROWS_PER_THREAD` を超える規模）で、複数行がほぼ同一スコア（僅差）に
-        // なるよう意図的に作った入力に対しても、`ParallelSearchProvider` と
-        // `CpuScalarProvider` の Top-k が完全一致することを確認する。以前の自前
-        // ベクトル化（複数アキュムレータでの並び替え加算）は、この種の僅差入力で
-        // 丸め誤差により集合・順序がスカラー参照実装と食い違い得た。
+        // `dim >= 16` かつマルチスレッド経路（`MIN_ROWS_PER_THREAD` を超える規模）で、
+        // 複数行がほぼ同一スコア（僅差）になる入力に対しても、`ParallelSearchProvider` と
+        // `CpuScalarProvider` の Top-k が完全一致することを確認する（加算順序の分岐による
+        // 丸め誤差で集合・順序が食い違わないこと）。
         use crate::kernel::CpuScalarProvider;
 
         let dim = 32usize;
@@ -970,20 +938,14 @@ mod tests {
 
     #[test]
     fn scoped_worker_panic_is_mapped_to_worker_panicked_error_without_repanicking() {
-        // Cursor Bugbot 指摘の回帰テスト: `search()` の並列経路が使う
-        // `join_all_or_panicked` を直接検証する（`search()` 本体と同一の関数を通すため、
-        // 手書きの複製がドリフトして検知漏れになる余地がない）。
+        // `search()` の並列経路が使う `join_all_or_panicked` を直接検証する。
         //
-        // 意図的にパニックするハンドルを 2 つ、先頭と末尾に置く。`collect::<Result<_,
-        // _>>()` を素朴に使う旧実装だと、先頭ハンドルの `join()` で最初の `Err` を
-        // 受け取った時点で早期リターンし、末尾のパニックするハンドルは一度も `join()`
-        // されない。`std::thread::scope` は未 `join` のハンドルが残っているとスコープ
-        // 終了時に自らそれを `join()` し、それも panic していればスコープ自身が
-        // 再 panic する（`KernelError::WorkerPanicked` へのマッピングに到達する前に
-        // panic が呼び出し元まで伝播してしまう。中間に正常終了するハンドルだけでは
-        // 未 `join` のまま残っても再 panic せずこのバグを見逃すため、末尾も必ず
-        // パニックさせる）。`join_all_or_panicked` は全ハンドルを先に `join()` し
-        // 尽くしてから判定するため、この再 panic が起きないことを以下で確認する。
+        // 意図的にパニックするハンドルを先頭と末尾に置く。`collect::<Result<_, _>>()` では
+        // 先頭の `Err` で早期リターンし、末尾のハンドルは未 `join` のまま残る。
+        // `std::thread::scope` は未 `join` の panic ハンドルをスコープ終了時に再 panic
+        // するため、`KernelError::WorkerPanicked` へ写像される前に panic が伝播する
+        // （末尾も panic させないとこの経路は再現しない）。`join_all_or_panicked` は全ハンドルを
+        // 先に `join()` し尽くすため、再 panic が起きないことを確認する。
         //
         // パニックメッセージが標準の panic hook 経由でテスト出力に出るのを避けるため、
         // 一時的に無音の hook へ差し替える。
@@ -1052,15 +1014,11 @@ mod tests {
         assert_eq!(subset_hits, reference_hits);
     }
 
-    // Issue #654: `search_subset` の並列経路（候補数が `MIN_ROWS_PER_THREAD` を
-    // 超える規模）が、gather 済み `CpuScalarProvider::search` とビット同一の結果に
-    // なること。同点誘発（同一ベクトルを多数含む）フィクスチャでタイブレークの
-    // 一致も検証する。偶数スロットのみへ絞り込んだ後の候補数（`rows` の約半分）
-    // が `thread_count_for` で複数スレッドへ分割される規模（`MIN_ROWS_PER_THREAD` の
-    // 2 倍以上）を確実に超えるよう、絞り込み前の `rows` を候補数ベースで決める
-    // （codex-review 指摘対応・PR #664: 絞り込み後 1539 件では
-    // `thread_count_for(1539) == 1` となり並列経路の分割・部分結果マージが
-    // 未検証だった）。
+    // `search_subset` の並列経路（候補数が `MIN_ROWS_PER_THREAD` を超える規模）が、
+    // gather 済み `CpuScalarProvider::search` とビット同一の結果になること。同点誘発
+    // （同一ベクトルを多数含む）フィクスチャでタイブレークの一致も検証する。偶数スロット
+    // のみへ絞り込んだ後の候補数が `MIN_ROWS_PER_THREAD` の 2 倍以上になるよう、
+    // 絞り込み前の `rows` を候補数ベースで決める（分割・部分結果マージを確実に通すため）。
     #[test]
     fn search_subset_parallel_path_matches_gathered_scalar_reference_with_ties() {
         use crate::kernel::CpuScalarProvider;
@@ -1083,7 +1041,7 @@ mod tests {
 
         // 実行環境が複数コアを持つ場合に限り、この規模で実際に並列経路（複数
         // ワーカーへのスロット分割＋部分結果マージ）へ入ることを非 vacuous に
-        // 確認する（codex-review 指摘対応・PR #664）。`available_parallelism` が
+        // 確認する。`available_parallelism` が
         // 1（コンテナ制約等）を返す環境では `thread_count_for` が単一スレッドへ
         // 縮退するのは仕様どおりであり、CI 環境のコア数に依存してテスト自体が
         // 不安定化しないよう条件付きにする。

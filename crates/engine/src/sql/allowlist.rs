@@ -183,12 +183,9 @@ pub fn is_column_type_keyword(raw: &str) -> bool {
 /// 定数を共有しドリフトを防ぐ。
 use crate::catalog::MAX_PRIMARY_KEY_COLUMNS;
 
-/// 複数行 `VALUES (...), (...), ...`（SQL-16、TASK-190）の行数上限として
-/// 過去（PR #1122 以前）に既定値だった値。Issue #997・オーナー判断の改訂
-/// （2026-09-27、汎用 RDB との整合）により既定は上限なし（`None`）へ変更した
-/// ため、非テストコードでは参照しない（実際の判定は [`Parser::max_insert_rows`]
-/// フィールド経由・既定 `None`）。テストで「旧既定値相当の境界値」を明示
-/// 指定する際の可読な定数としてのみ残す（`#[cfg(test)]`）。
+/// 複数行 `VALUES (...), (...), ...` の行数上限の参考値（1,000）。既定は上限なし（`None`）の
+/// ため非テストコードでは参照しない（実際の判定は [`Parser::max_insert_rows`] フィールド経由）。
+/// テストで境界値を明示指定する際の可読な定数としてのみ残す（`#[cfg(test)]`）。
 #[cfg(test)]
 const MAX_INSERT_ROWS_PER_STATEMENT: usize = 1_000;
 
@@ -244,15 +241,12 @@ pub fn is_allowed_where_predicate_name(name: &str) -> bool {
 /// 誤って BOOLEAN 述語と解釈しない（既存の式フォールバックへそのまま委譲する）。
 /// `extra_close_paren` が `true` の場合に限り `)` も境界として扱う（`CHECK (...)`
 /// の本体を [`Parser::parse_check_body`] が解析する場合のみ。通常の `WHERE` 句
-/// 解析は `false` を渡し、既存の受理範囲を一切変えない。TABLE-16・TASK-204、
-/// Issue #906）。`set_operators` が `true` の場合に限り `UNION`／`INTERSECT`／
-/// `EXCEPT` も境界として扱う（集合演算の枝の `WHERE`〔[`Parser::
-/// parse_where_in_set_branch`]〕でのみ `true`。`ALL` は演算子の直後に現れる
-/// トークンであり `WHERE` 述語の直後には現れないため対象に含めない。PR #1105
-/// レビュー指摘対応: 従来この境界集合に集合演算子が含まれておらず、
-/// `WHERE flag UNION SELECT ...` のような正当な文が式フォールバックへ誤って
-/// 落ち `42601` になっていた。トップレベルの非集合演算文は `set_operators =
-/// false` のままのため既存挙動を一切変えない）。
+/// 解析は `false` を渡し、受理範囲を広げない）。`set_operators` が `true` の場合に限り
+/// `UNION`／`INTERSECT`／`EXCEPT` も境界として扱う（集合演算の枝の `WHERE`
+/// 〔[`Parser::parse_where_in_set_branch`]〕でのみ `true`。`ALL` は演算子の直後に現れる
+/// トークンであり `WHERE` 述語の直後には現れないため対象に含めない。含めないと
+/// `WHERE flag UNION SELECT ...` のような正当な文が式フォールバックへ落ち `42601` になる。
+/// トップレベルの非集合演算文は `false` のまま）。
 fn is_where_predicate_boundary_token(
     token: Option<&Token>,
     extra_close_paren: bool,
@@ -732,8 +726,7 @@ pub(crate) const MAX_GROUPING_ARGS: usize = 31;
 /// 集計関数（TASK-166・SQL-13）で許可する関数名を照合する（大文字小文字を区別
 /// しない）。未知の名前は fail-closed に拒否する（[`is_allowed_where_predicate_name`]
 /// と同方針）。`sql::udf_call::is_reserved_function_name` から名前空間一本化の
-/// ため参照される（CREATE FUNCTION での集計関数名との衝突を防ぐ。Cursor Bugbot
-/// 指摘対応・PR #229）。
+/// ため参照される（CREATE FUNCTION での集計関数名との衝突を防ぐ）。
 pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
@@ -759,35 +752,21 @@ pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
     )
 }
 
-/// `DISTINCT` が字句解析上 `Token::Ident` であること（[`catalog::validate_identifier`]
-/// は列名 `distinct` を許可している）に由来する文脈判定（SQL-25 (c)・TASK-209）。
-/// `tokens[pos]` が大文字小文字を無視して `DISTINCT` に一致し、かつ次のトークンが
-/// `Ident`（`AS` を除く）または `'*'` の場合に限り修飾子とみなす。次が `FROM`・
-/// `,`・`)`・`(`・文末のときは列名として扱う（`SELECT distinct FROM t`・
-/// `COUNT(distinct)`・`WHERE distinct = 'x'` 等の既存の列参照としての解釈を
-/// 壊さない）。
+/// `DISTINCT` が字句解析上 `Token::Ident` であること（[`catalog::validate_identifier`] は列名 `distinct`
+/// も許可する）に由来する文脈判定（SQL-25 (c)）。`tokens[pos]` が大文字小文字を無視して `DISTINCT` に一致し、
+/// かつ次のトークンが `Ident`（`AS` を除く）または `'*'` の場合に限り修飾子とみなす。次が `FROM`・`,`・`)`・`(`・
+/// 文末のときは列名として扱う（`SELECT distinct FROM t`・`COUNT(distinct)`・`WHERE distinct = 'x'` 等を壊さない）。
 ///
-/// 次トークンが `Ident` として字句解析される `AS` の場合はさらに 2 つの読みが
-/// 衝突する（`catalog::validate_identifier` は列名 `as` も許可しているため）。
-/// PR #1098 レビュー対応（codex/review P1・Cursor Bugbot 指摘）:
-/// - `DISTINCT AS <alias>`（`tokens[pos+2]` が `Ident` で、かつそれ自身が
-///   `AS` 由来の連鎖ではない）: `DISTINCT` 自体が列名で、`AS <alias>` は
-///   その別名（[`Parser::parse_aggregate_select_item`] が受理する「裸の
-///   識別子 ＋ 任意の `AS <alias>`」の形。GROUP BY 対象列として使う
-///   `SELECT distinct AS d, COUNT(*) FROM t GROUP BY distinct` 等）。
-///   この場合は列名側（`false`）へ振り分ける。
-/// - `DISTINCT AS`（`tokens[pos+2]` が `Ident` でない＝`FROM`・`,`・`)`・
-///   文末等）: 列名 `as` の前に置かれた `DISTINCT` 修飾子（
-///   `COUNT(DISTINCT as)`・`SELECT DISTINCT as FROM t`）。この場合は修飾子側
-///   （`true`）へ振り分ける。
-/// - `DISTINCT as AS <alias>`（`tokens[pos+2]` も `AS` 由来の `Ident` で、
-///   その次（`tokens[pos+3]`）が `Ident`）: `tokens[pos+1]` の `as` は列名
-///   （`DISTINCT` は修飾子）、`tokens[pos+2]` の `AS` は列名 `as` に付く
-///   別名節の導入（`SELECT DISTINCT as AS alias FROM t`）。列名 `AS` を
-///   単なる別名（上記 1 つ目のケース）と誤読すると、2 段目の `AS <alias>`
-///   が余剰トークンとして構文エラーになり、この形状が拒否されてしまう
-///   （PR #1098 レビュー対応・codex/review P1 再指摘）。この場合は修飾子側
-///   （`true`）へ振り分ける。
+/// 次トークンが `AS` の場合は、列名 `as` も許可されるため 2 つの読みが衝突する。振り分けは次のとおり:
+/// - `DISTINCT AS <alias>`（`tokens[pos+2]` が `Ident` で、それ自身が `AS` 由来の連鎖ではない）: `DISTINCT`
+///   自体が列名で `AS <alias>` はその別名（[`Parser::parse_aggregate_select_item`] が受理する形。
+///   `SELECT distinct AS d, COUNT(*) FROM t GROUP BY distinct` 等）。列名側（`false`）へ振り分ける。
+/// - `DISTINCT AS`（`tokens[pos+2]` が `Ident` でない＝`FROM`・`,`・`)`・文末等）: 列名 `as` の前に置かれた
+///   `DISTINCT` 修飾子（`COUNT(DISTINCT as)`・`SELECT DISTINCT as FROM t`）。修飾子側（`true`）へ振り分ける。
+/// - `DISTINCT as AS <alias>`（`tokens[pos+2]` も `AS` 由来の `Ident` で、`tokens[pos+3]` が `Ident`）:
+///   `tokens[pos+1]` の `as` は列名（`DISTINCT` は修飾子）、`tokens[pos+2]` の `AS` は列名 `as` に付く別名節の
+///   導入（`SELECT DISTINCT as AS alias FROM t`）。1 つ目の形と誤読すると 2 段目の `AS <alias>` が余剰トークン
+///   として拒否される。修飾子側（`true`）へ振り分ける。
 pub(crate) fn is_distinct_modifier(tokens: &[Token], pos: usize) -> bool {
     matches!(tokens.get(pos), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("DISTINCT"))
         && match tokens.get(pos + 1) {
@@ -1203,7 +1182,7 @@ pub enum SqlSurfaceError {
     /// Issue #945）。ERR-2: `0A000`（[`crate::error_format::ErrorClass::
     /// FeatureNotSupported`]）。`UnsupportedSyntax`（`42601`。構文そのものが
     /// 許可リスト外）とは意味論的に異なるため、`wire-server` 側の分類縮退
-    /// （Issue #896 レビュー指摘）を避けるために独立させた。
+    /// を避けるために独立させた。
     FeatureNotSupported { detail: String },
     /// `WITH RECURSIVE` の再帰構造の違反（`42P19`。SQL-35 (2)・ERR-6 のポインタ、Issue #1869）。
     /// `sql::recursive_cte` が自己参照の位置・回数を検証して返す。`name` は利用者が書いた
@@ -1477,6 +1456,11 @@ pub enum SqlSurfaceError {
     /// 返す）。ERR-6: `42703`。`FROM` なしでは参照可能な表が無く全識別子が一律に
     /// 未定義のため存在情報を示さないが、識別子名は応答へ含めない固定文言とする。
     ColumnReferenceWithoutFrom,
+    /// 準備済み文が参照していた列が、同じ Tx の DDL（`DROP COLUMN`・列を足した後の `ROLLBACK TO` 等）で
+    /// 消えた（Issue #3824・SQL-80 のポインタ。再 Parse の照合 `refresh_prepared_src_view` が返す）。
+    /// ERR-6: `42703`。PostgreSQL の再計画が返す `42703` に揃えつつ、列名・表名・SCHEMA 名は応答へ含めない
+    /// 固定文言とする（他テナントの存在情報を漏らさない）。
+    PreparedColumnVanished,
     /// `CHECK` 制約（TABLE-16・TASK-204、Issue #906）が宣言する述語を、書き込もう
     /// とした行の値が満たさない。ERR-6: `23514`。
     /// [`crate::tenant::TenantWriteError::CheckViolation`] の写像。制約名のみを
@@ -1898,8 +1882,7 @@ impl SqlSurfaceError {
 
     /// `sql::cursor::CursorRegistry::fetch`／`close`（WIRE-15・TASK-218）が、
     /// 現在のトランザクション内に存在しないカーソル名を報告するために使う。
-    /// 固定 variant（データを持たない）のため引数はない。`pub`（`pub(crate)`
-    /// から昇格。PR #1049 レビュー指摘対応）——`wire-server::extended_query`
+    /// 固定 variant（データを持たない）のため引数はない。`pub`——`wire-server::extended_query`
     /// が、カーソル `FETCH` 由来 portal の中断保持分を再送出する前に
     /// `CLOSE`／`COMMIT`／`ROLLBACK`／再 `DECLARE` を挟んでいないか検証する
     /// 経路で、同じ `34000` を直接構築するために使う（第 2 の実行器・第 2 の
@@ -2242,7 +2225,8 @@ impl ClassifiedError for SqlSurfaceError {
             SqlSurfaceError::UndefinedCollation { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedWindow { .. } => ErrorClass::UndefinedObject,
             SqlSurfaceError::UndefinedColumn { .. }
-            | SqlSurfaceError::ColumnReferenceWithoutFrom => ErrorClass::UndefinedColumn,
+            | SqlSurfaceError::ColumnReferenceWithoutFrom
+            | SqlSurfaceError::PreparedColumnVanished => ErrorClass::UndefinedColumn,
             SqlSurfaceError::CheckViolation { .. } => ErrorClass::CheckViolation,
             SqlSurfaceError::WithCheckOptionViolation => ErrorClass::WithCheckOptionViolation,
             SqlSurfaceError::ForeignKeyViolation => ErrorClass::ForeignKeyViolation,
@@ -2696,6 +2680,13 @@ impl std::fmt::Display for SqlSurfaceError {
                     "column references are not allowed in a SELECT without FROM"
                 )
             }
+            // 名前を補間しない固定文言（Issue #3824）。
+            SqlSurfaceError::PreparedColumnVanished => {
+                write!(
+                    f,
+                    "column referenced by the prepared statement no longer exists; re-prepare the statement"
+                )
+            }
             // 制約名のみを含む固定文言（行の値・id・テナントは含めない。
             // security.md P0。`TenantWriteError::CheckViolation` と同じ文言）。
             SqlSurfaceError::CheckViolation { constraint } => {
@@ -2788,8 +2779,7 @@ pub trait TableLookup {
     /// fail-open にはならない。唯一の例外はどこからも参照されない leaf CTE
     /// （`sql::allowlist::validate_sql_tokens` の WITH 事前検証ループ）で、
     /// これは bind に到達しないため、実テーブル直下の場合はこのメソッドの
-    /// 戻り値で列存在を検査する（Issue #928 レビュー指摘: Codex P1、
-    /// PR #1100 追加指摘）。既定実装が `Ok(None)` を返す既存の `TableLookup`
+    /// 戻り値で列存在を検査する。既定実装が `Ok(None)` を返す既存の `TableLookup`
     /// 実装（テスト用モック等）は、この場合に限り列存在検査を省略したまま
     /// 動作し続ける（無変更でコンパイル・実行可能。`view_definition` の
     /// 既定実装と同じ後方互換の方針）。
@@ -2899,15 +2889,10 @@ pub enum NamedArgValue {
 /// TASK-75 でリテラル値・関数引数を保持するよう拡張した（構造判定だけでなく、
 /// 後続の束縛（`sql::parser::bind`）がベクトルリテラル解析・hybrid 引数解釈に使う）。
 ///
-/// **TASK-77（SQL-5）で追加した破壊的変更（BREAKING CHANGE、codex-review P1 指摘対応、
-/// PR #266）**: `UsingPlan` variant を追加した。本 enum は `#[non_exhaustive]` を
-/// 付けていない公開型のため、この型に対して網羅的 `match` を書いている下流コードは
-/// 本バージョンで追加された variant に対応するまでコンパイルが通らなくなる
-/// （[`WherePredicate`] の `Expression`（TASK-79）・`Prefix`（TASK-147）追加時と同じ
-/// 既存の破壊的変更運用に倣う）。移行方針: 既存の網羅的 `match` に `UsingPlan` の腕
-/// （`USING PLAN` 文には意味を持つフィールドが無く、通常到達しない防御的経路として
-/// 扱ってよい）を追加する。spec 側の定義変更は不要（TASK-77・SQL-5 のスコープ内の
-/// 追加であり、`docs/spec/05-tasks.md` の対応タスクに包含される）。
+/// **BREAKING CHANGE**: `UsingPlan` variant を持つ。本 enum は `#[non_exhaustive]` を付けていない
+/// 公開型のため、網羅的 `match` を書いている下流コードは `UsingPlan` の腕を追加するまでコンパイルが
+/// 通らない（[`WherePredicate`] の `Expression`・`Prefix` と同じ破壊的変更運用）。移行方針: `UsingPlan` の
+/// 腕を追加する（`USING PLAN` 文には意味を持つフィールドが無く、通常到達しない防御的経路として扱ってよい）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderByForm {
     /// 距離演算子形（`<列> <=> '<ベクトルリテラル>'`）。
@@ -2999,27 +2984,18 @@ pub const MAX_SCALAR_ORDER_KEYS: usize = 8;
 pub enum WherePredicate {
     /// 列と文字列リテラルの等価条件（TASK-75: リテラル値を保持する）。
     Equality { column: String, value: String },
-    /// `LIKE` 条件（TASK-147・EXT-3。SQL-24・TASK-208・Issue #914 で前方一致
-    /// 限定から中間一致・後方一致・`_` を含む一般形へ拡張）。`pattern` は
-    /// 生パターン（無加工）を保持する。名前は互換性のため `Prefix` のまま
-    /// 据え置く。`LIKE` は [`Keyword`] へ追加せず、TASK-80 と同じ
-    /// 「`Token::Ident` をパーサー位置でのみ文脈照合」方式にして `like` という
-    /// 列名を壊さない（[`Parser::parse_where`] 参照）。
+    /// `LIKE` 条件。`pattern` は生パターン（無加工）を保持する。名前は互換性のため `Prefix` のまま。
+    /// `LIKE` は [`Keyword`] へ追加せず、`Token::Ident` をパーサー位置でのみ文脈照合する方式にして
+    /// `like` という列名を壊さない（[`Parser::parse_where`] 参照）。
     ///
-    /// **SQL-54（Issue #1778）で追加した破壊的変更（BREAKING CHANGE）**:
-    /// `case_insensitive` を追加した（`ILIKE` のとき真。意味論は
-    /// `declarative_filter::DeclarativeFilter::ilike` の責務。構築側は
-    /// `case_insensitive: false` を足し、分解側は `..` を付ける）。
+    /// **BREAKING CHANGE**: `case_insensitive`（`ILIKE` のとき真。意味論は
+    /// `declarative_filter::DeclarativeFilter::ilike` の責務）を持つ。また `column: String` に代えて
+    /// `lhs: Expr`（左辺の式ノード）を持ち、裸の列は `Expr::Ident(col)` で表す（構築側は
+    /// `lhs: Expr::Ident(col)`、分解側は [`Expr::as_bare_column`] か `..` を使う）。スカラー索引の候補抽出・
+    /// 宣言的フィルタへの束縛は左辺が裸の列のときだけ働く。
     ///
-    /// **SQL-54（Issue #1781）で追加した破壊的変更（BREAKING CHANGE）**:
-    /// `column: String` を `lhs: Expr`（左辺の式ノード）へ置き換えた。裸の列は
-    /// `Expr::Ident(col)` で表し、構築側は `lhs: Expr::Ident(col)`、分解側は
-    /// [`Expr::as_bare_column`] か `..` を使う。スカラー索引の候補抽出・宣言的フィルタへの
-    /// 束縛は左辺が裸の列のときだけ働く。
-    ///
-    /// **SQL-54（Issue #1782）**: 構文層は式左辺（関数呼び出し・`||`・算術・`CASE` 等）も生成する
-    /// （`Parser::parse_like_rest`）。式左辺は宣言的フィルタ／索引候補にせず、束縛段が
-    /// `BoundExpr::Like` として式レーンの残余述語にする。
+    /// 構文層は式左辺（関数呼び出し・`||`・算術・`CASE` 等）も生成する（`Parser::parse_like_rest`）。
+    /// 式左辺は宣言的フィルタ／索引候補にせず、束縛段が `BoundExpr::Like` として式レーンの残余述語にする。
     Prefix {
         lhs: Expr,
         pattern: String,
@@ -3087,30 +3063,22 @@ pub enum WherePredicate {
     /// （[`WherePredicate::Expression`]・[`WherePredicate::Prefix`] 追加時と同じ
     /// 既存の破壊的変更運用）。
     Or(Vec<Vec<WherePredicate>>),
-    /// `<列> IN (SELECT ...)`（Issue #927・SQL-29 (a)・TASK-213）。内側の生
-    /// トークン列（開き括弧の次〜対応する閉じ括弧の前）のみを保持し、構文解析
-    /// 段では一切評価・再帰解析しない。`sql::subquery::resolve_where_predicates`
-    /// が束縛（`sql::parser::bind_where_predicates`）の**前**に、外側と同じ
-    /// `PolicyContext`（RLS 暗黙適用）で内側を実行し、具体的な
-    /// [`WherePredicate::Or`]／[`WherePredicate::Equality`] 等へ書き換える
-    /// （第 2 の評価器を作らない設計。CLAUDE.md「委譲方針」）。`depth` は
-    /// このサブクエリ自身のネスト深さ（最外側 SELECT が 1）で、
-    /// [`MAX_SUBQUERY_DEPTH`] を超える構文は構文解析段で `54000` になるため、
-    /// ここへ到達する時点で既に上限内であることが不変条件。
+    /// `<列> IN (SELECT ...)`。内側の生トークン列（開き括弧の次〜対応する閉じ括弧の前）のみを保持し、
+    /// 構文解析段では評価・再帰解析しない。`sql::subquery::resolve_where_predicates` が束縛
+    /// （`sql::parser::bind_where_predicates`）の**前**に、外側と同じ `PolicyContext`（RLS 暗黙適用）で
+    /// 内側を実行し、具体的な [`WherePredicate::Or`]／[`WherePredicate::Equality`] 等へ書き換える
+    /// （第 2 の評価器を作らない）。`depth` はこのサブクエリ自身のネスト深さ（最外側 SELECT が 1）で、
+    /// [`MAX_SUBQUERY_DEPTH`] 超過は構文解析段で `54000` になるため、ここへ到達した時点で上限内であることが不変条件。
     ///
-    /// 構文的に受理するのは [`Parser::subquery_ctx`] が `Some` の文脈（読み取り
-    /// SELECT の WHERE。`sql::allowlist::validate_sql_tokens` のトップレベル
-    /// 呼び出しのみが設定する）のみで、CHECK 本体・カーソル・`COPY`・`EXPLAIN` と、述語形 `UPDATE`/`DELETE` の
-    /// `RETURNING`・`SET` 右辺からは構文解析段で `42601` になる。述語形
-    /// `UPDATE`/`DELETE` の `WHERE` に限り [`Parser::parse_dml_where`] が文脈を差し替えて
-    /// 構文段で受理する（Issue #1750・SQL-53 (a)。実行は束縛段が `42601` で止め、#1751 で結線）。
-    /// 単純形の `CREATE VIEW` 本体（[`parse_view_body`]）も同様に拒否するが、
-    /// 評価後射影形の本文（`LIMIT` 付き。[`classify_view_body`]。Issue #1360）は
-    /// 本文を読み取り SELECT として検証するため受理する。`NOT IN` は
-    /// `Not(InSubquery)` で表す（Issue #1191）。
+    /// 構文的に受理するのは [`Parser::subquery_ctx`] が `Some` の文脈（読み取り SELECT の WHERE。
+    /// `sql::allowlist::validate_sql_tokens` のトップレベル呼び出しのみが設定する）だけで、CHECK 本体・カーソル・
+    /// `COPY`・`EXPLAIN` と、述語形 `UPDATE`/`DELETE` の `RETURNING`・`SET` 右辺は構文解析段で `42601` になる。
+    /// 述語形 `UPDATE`/`DELETE` の `WHERE` に限り [`Parser::parse_dml_where`] が文脈を差し替えて構文段で受理する
+    /// （実行は束縛段が `42601` で止める）。単純形の `CREATE VIEW` 本体（[`parse_view_body`]）は拒否するが、
+    /// 評価後射影形の本文（`LIMIT` 付き。[`classify_view_body`]）は読み取り SELECT として検証するため受理する。
+    /// `NOT IN` は `Not(InSubquery)` で表す。
     ///
-    /// **BREAKING CHANGE**: 本 variant の追加は非網羅的 `match` を破壊する
-    /// （既存の破壊的変更運用を踏襲）。
+    /// **BREAKING CHANGE**: 本 variant の追加は非網羅的 `match` を破壊する（既存の破壊的変更運用を踏襲）。
     InSubquery {
         column: String,
         inner_tokens: Vec<Token>,
@@ -3262,29 +3230,19 @@ pub enum Projection {
     Items(Vec<SelectItem>),
 }
 
-/// 許可形状の構造判定を通過した SQL 文（後続タスクのパーサー・実行計画の土台）。
-/// 本モジュールが保証するのはここまでの構造情報のみで、列名・リテラル値の意味論的な
-/// 妥当性は検証しない（`sql::parser::bind` の責務）。
+/// 許可形状の構造判定を通過した SQL 文。本モジュールが保証するのはここまでの構造情報のみで、
+/// 列名・リテラル値の意味論的な妥当性は検証しない（`sql::parser::bind` の責務）。
 ///
-/// **TASK-161 で意図的に非公開化した破壊的変更（BREAKING CHANGE）**: 全フィールドを
-/// `pub` から `pub(crate)` へ変更し `#[non_exhaustive]` を付与した。クレート外からの
-/// 直接のフィールド参照・構造体リテラル構築は今後不可能。構築は
-/// [`ValidatedStatement::new`]／[`ValidatedStatement::with_search_mode`]、読み取りは
-/// [`ValidatedStatement::table_name`] 等の各アクセサーメソッドを使う（詳細は PR #188 の
-/// Breaking Changes 節を参照。TASK-164 拡張点の前方互換確保とカプセル化のため）。
+/// **BREAKING CHANGE**: 全フィールドは `pub(crate)` で `#[non_exhaustive]` を付ける。クレート外からの
+/// 直接のフィールド参照・構造体リテラル構築はできない。構築は [`ValidatedStatement::new`]／
+/// [`ValidatedStatement::with_search_mode`]、読み取りは [`ValidatedStatement::table_name`] 等の
+/// アクセサーメソッドを使う（前方互換確保とカプセル化のため）。
 ///
-/// `#[non_exhaustive]`: TASK-161（SQL-12）で `search_mode` フィールドを追加した際、
-/// 既存の構造体リテラル構築コードが必須フィールド不足でコンパイル不能になる破壊的
-/// 変更となった（AGENTS.md「公開 API・エラー契約の互換性（P1）」）。今後のフィールド
-/// 追加が同様の破壊を再発させないよう、外部クレートからの構造体リテラル構築を非対応
-/// にする。フィールドはカプセル化のため `pub(crate)` とし（クレート外からの直読み・
-/// 直書きは不可。コード内では [`ValidatedStatement::table_name`] 等のアクセサー
-/// メソッドを経由する）、クレート外からの構築は [`ValidatedStatement::new`]（既存
-/// フィールド相当の引数を取る）と [`ValidatedStatement::with_search_mode`]（TASK-161
-/// で追加した `search_mode` を設定するビルダー的メソッド）を経由する。本構造体は
-/// 通常 [`validate_sql`] の戻り値として取得するが、上記 constructor 経由でも構築
-/// できる（PR #188 レビュー指摘対応: 破壊的変更の移行経路を用意しつつ、直接の
-/// フィールド読み書きは許可しない）。
+/// `#[non_exhaustive]` の理由: フィールド追加が既存の構造体リテラル構築コードを壊す破壊的変更になるのを
+/// 再発させない（AGENTS.md「公開 API・エラー契約の互換性（P1）」）。クレート外からの構築は
+/// [`ValidatedStatement::new`]（既存フィールド相当の引数を取る）と [`ValidatedStatement::with_search_mode`]
+/// （`search_mode` を設定するビルダー的メソッド）を経由する。本構造体は通常 [`validate_sql`] の戻り値として
+/// 取得するが、上記 constructor 経由でも構築できる（直接のフィールド読み書きは許可しない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ValidatedStatement {
@@ -3407,17 +3365,12 @@ impl ValidatedStatement {
     /// `using_plan`（TASK-77・SQL-5）を設定したコピーを返すビルダー的メソッド。
     /// [`Self::new`] と組み合わせて `using_plan` を含む値を外部から構築する。
     ///
-    /// **不変条件**（codex-review P1 指摘対応、PR #266）: `using_plan` に `Some`
-    /// を渡した場合、`order_by` を無条件で [`OrderByForm::UsingPlan`] へ揃える。
-    /// `USING PLAN` と `ORDER BY` は構文上相互排他であり、
-    /// `core.rs::EngineCore::execute_sql_in_session` は `order_by` の値ではなく
-    /// `using_plan()` の有無のみで束縛経路を分岐するため、この揃え込みが無いと
-    /// 呼び出し元が [`Self::new`] へ渡した `order_by`（例:
-    /// [`OrderByForm::Distance`]）が無言で無視され、意図せず `USING PLAN` 経路
-    /// （呼び出し元が想定していないハイブリッド実行形）が実行される事故になり得た
-    /// （公開 builder が矛盾した状態を構築できてしまう問題）。`None` を渡した
-    /// 場合は `order_by` を変更しない（[`Self::new`] で渡された値をそのまま保つ）。
-    /// 逆方向（`order_by` に [`OrderByForm::UsingPlan`] を渡しつつ `using_plan` を
+    /// **不変条件**: `using_plan` に `Some` を渡した場合、`order_by` を無条件で
+    /// [`OrderByForm::UsingPlan`] へ揃える。`USING PLAN` と `ORDER BY` は構文上相互排他で、
+    /// `core.rs::EngineCore::execute_sql_in_session` は `order_by` の値ではなく `using_plan()` の
+    /// 有無のみで束縛経路を分岐するため、揃えないと [`Self::new`] へ渡した `order_by`
+    /// （例: [`OrderByForm::Distance`]）が無言で無視され、意図しない `USING PLAN` 経路が実行される。
+    /// `None` を渡した場合は `order_by` を変更しない。逆方向（`order_by` に [`OrderByForm::UsingPlan`] を渡しつつ `using_plan` を
     /// 設定しない）の矛盾は本メソッドだけでは防げないため、`execute_sql_in_session`
     /// 側でも分岐前に防御的に検証する（同メソッドのドキュメント参照）。
     #[must_use]
@@ -3627,39 +3580,24 @@ pub enum Statement {
     /// `SHOW hnsw.iterative_scan`／`SHOW hnsw.max_scan_tuples`（SQL-73・Issue #2033）。列名は
     /// 設定名と同じ text 1 行。**#2033 で追加した破壊的変更（BREAKING CHANGE）**: variant 追加。
     ShowHnswScanSetting(HnswScanParam),
-    /// `CREATE FUNCTION <name>(<param>[, <param>...]) AS <expr>`（TASK-79・SQL-9）。
-    /// カタログ照会を必要としない（セッションのみに影響するため FROM テーブルの
-    /// 存在確認は行わない）。パラメータ名重複・登録済み名との衝突・列参照の禁止
+    /// `CREATE FUNCTION <name>(<param>[, <param>...]) AS <expr>`。カタログ照会を必要としない（セッションのみに
+    /// 影響するため FROM テーブルの存在確認は行わない）。パラメータ名重複・登録済み名との衝突・列参照の禁止
     /// 等の意味論的妥当性検証は `sql::udf_call::define_function`（呼び出し元
-    /// `core.rs::EngineCore::execute_sql_in_session`）が行う（本モジュールは構造の
-    /// 受理までを担う）。
+    /// `core.rs::EngineCore::execute_sql_in_session`）が行う（本モジュールは構造の受理までを担う）。
     ///
-    /// **Issue #1915（SQL-66 (1)・TASK-309）で追加した破壊的変更（BREAKING CHANGE）**:
-    /// `param_types` フィールドを追加した（`<名前> <型>` の型注釈。`params` と同じ長さで、
-    /// 型なしの従来形は全要素 `None`。型付きと型なしの混在は構文段で拒否済み）。
-    ///
-    /// **Issue #1916 で追加した破壊的変更（BREAKING CHANGE）**: `return_type` を追加した
-    /// （`RETURNS <型>` の型。型修飾子は `param_types` と同じく正規化済み。句が無ければ `None`）。
-    ///
-    /// **#1920 で追加した破壊的変更（BREAKING CHANGE）**: `body_source` を追加した。`AS` 以降の
-    /// トークン列を [`lexer::render_tokens`] で描画した本体の原文（名前解決後のトークンのため SCHEMA
-    /// 配下の名前は `#<id>.f` 形のまま。UDF カタログへ永続化する値で、ロード時は同じ字句解析と許可リストで
-    /// 再パースする）。
-    ///
-    /// **Issue #1917（SQL-66 (2)）で追加した破壊的変更（BREAKING CHANGE）**: `or_replace` を追加した
-    /// （`CREATE OR REPLACE FUNCTION` なら `true`）。
-    ///
-    /// **Issue #2217（SQL-67 (3)）で追加した破壊的変更（BREAKING CHANGE）**: `language`・`attributes`・
-    /// `returns_trigger` を追加し、`body` を [`CreateFunctionBody`] へ置き換えた（`LANGUAGE sql|plpgsql` の
-    /// 本体は式ではなく文字列リテラルのため）。`LANGUAGE` 句の無い従来形は `Declarative`・`Expression`。
-    /// `LANGUAGE` 付きの `body_source` は文字列リテラルを復号した本文（引用符・ドル区切りを除いた内容）。
-    ///
-    /// **Issue #2219（SQL-67 (2)）で追加した破壊的変更（BREAKING CHANGE）**: [`CreateFunctionBody`] に
-    /// `SqlStandard` を追加した（`RETURN`・`BEGIN ATOMIC` 形。`language` は `Sql`、`body_source` は組み替え後）。
-    ///
-    /// **Issue #2220（SQL-67）で追加した破壊的変更（BREAKING CHANGE）**: `return_set` を追加した
-    /// （`RETURNS SETOF`／`RETURNS TABLE` の列。`LANGUAGE sql` の関数だけ）。`ROWS` は集合返却のときだけ
-    /// `attributes` に載る。
+    /// **BREAKING CHANGE**: 次のフィールドを持つ。
+    /// - `param_types`: `<名前> <型>` の型注釈。`params` と同じ長さで、型なしの従来形は全要素 `None`。
+    ///   型付きと型なしの混在は構文段で拒否済み。
+    /// - `return_type`: `RETURNS <型>` の型（型修飾子は `param_types` と同じく正規化済み。句が無ければ `None`）。
+    /// - `body_source`: `AS` 以降のトークン列を [`lexer::render_tokens`] で描画した本体の原文（名前解決後のトークンの
+    ///   ため SCHEMA 配下の名前は `#<id>.f` 形のまま。UDF カタログへ永続化する値で、ロード時は同じ字句解析と許可リスト
+    ///   で再パースする）。`LANGUAGE` 付きは文字列リテラルを復号した本文（引用符・ドル区切りを除いた内容）。
+    /// - `or_replace`: `CREATE OR REPLACE FUNCTION` なら `true`。
+    /// - `language`・`attributes`・`returns_trigger` と、式ではなく文字列リテラルの本体を表す [`CreateFunctionBody`]
+    ///   の `body`。`LANGUAGE` 句の無い従来形は `Declarative`・`Expression`。`SqlStandard`（`RETURN`・`BEGIN ATOMIC` 形）
+    ///   は `language` が `Sql`、`body_source` が組み替え後。
+    /// - `return_set`: `RETURNS SETOF`／`RETURNS TABLE` の列（`LANGUAGE sql` の関数だけ）。`ROWS` は集合返却の
+    ///   ときだけ `attributes` に載る。
     CreateFunction {
         or_replace: bool,
         name: String,
@@ -5846,13 +5784,10 @@ pub enum InsertLiteral {
     Number(String),
     /// BOOLEAN 列向けの `true`/`false` リテラル（TABLE-13・TASK-196、Issue #883）。
     Bool(bool),
-    /// SQL `NULL`（明示的な NULL 指定。Issue #889 レビュー指摘・PR #1014）。
-    /// SQL テキストでは `INSERT ... VALUES` の要素・`UPDATE ... SET`・
-    /// `ON CONFLICT ... DO UPDATE SET` の値位置から構築される（Issue #1523・
-    /// #1524・SQL-41。`Parser::expect_literal`）。`DEFAULT NULL` は構文段で
-    /// 「既定値なし」へ正規化され、この値は `DEFAULT` には残らない。NoSQL 表層 `update`／`insert` op（`wire-server::http::query::
-    /// update::map_set_assignments`・`insert::bind_row`。TABLE-16・TASK-204、
-    /// Issue #904 D5）も JSON `null` から構築する。
+    /// SQL `NULL`（明示的な NULL 指定）。SQL テキストでは `INSERT ... VALUES` の要素・`UPDATE ... SET`・
+    /// `ON CONFLICT ... DO UPDATE SET` の値位置から構築される（`Parser::expect_literal`）。`DEFAULT NULL` は
+    /// 構文段で「既定値なし」へ正規化され、この値は `DEFAULT` には残らない。NoSQL 表層 `update`／`insert` op
+    /// （`wire-server::http::query::update::map_set_assignments`・`insert::bind_row`）も JSON `null` から構築する。
     ///
     /// 明示的な `NULL` には `DEFAULT` を適用しない契約（TABLE-16）のため、
     /// 「省略」（`DEFAULT` 適用対象。`sql::parser::fill_omitted_columns`）とは
@@ -5862,18 +5797,12 @@ pub enum InsertLiteral {
     /// `Value::Null`（nullable）／`SqlSurfaceError::NotNullViolation`
     /// （非 nullable。`23502`）へ写像する（列型を問わない一律拒否ではない）。
     Null,
-    /// `VECTOR` 列向けの、既に要素ごとに検証済みの `f32` 列（NoSQL 表層
-    /// `insert`／`update` op が JSON 配列から直接構築する。Issue #896
-    /// レビュー指摘〔PR #1038〕対応）。SQL テキスト・COPY・ファイル形
-    /// `INSERT` はいずれも `VECTOR` 列を `InsertLiteral::String`（`[f1,f2,...]`
-    /// 形のテキストリテラル）として構築するため到達しないが、`sql::parser`
-    /// の `(ColumnType::Vector(dim), ...)` 束縛は本 variant も明示的に
-    /// 受理し、`InsertLiteral::String` 経由の [`crate::sql::parser::
-    /// parse_vector_literal`]（64 KiB のテキスト長上限）を経由せずに次元・
-    /// 有限性のみを検証してから [`crate::row_codec::Value::Vector`] へ束縛
-    /// する（テキスト長上限は SQL リテラルの構文制約であり、JSON 配列から
-    /// 直接届く既に解析済みの数値列には適用対象が無い設計判断。
-    /// `docs/design/nosql-typed-json-binding.md` 参照）。
+    /// `VECTOR` 列向けの、既に要素ごとに検証済みの `f32` 列（NoSQL 表層 `insert`／`update` op が JSON 配列から
+    /// 直接構築する）。SQL テキスト・COPY・ファイル形 `INSERT` は `VECTOR` 列を `InsertLiteral::String`
+    /// （`[f1,f2,...]` 形）として構築するため到達しないが、`sql::parser` の `(ColumnType::Vector(dim), ...)` 束縛は
+    /// 本 variant も受理し、[`crate::sql::parser::parse_vector_literal`]（64 KiB のテキスト長上限）を経由せず
+    /// 次元・有限性のみを検証してから [`crate::row_codec::Value::Vector`] へ束縛する（テキスト長上限は SQL
+    /// リテラルの構文制約で、解析済みの数値列には適用対象が無い。`docs/design/nosql-typed-json-binding.md` 参照）。
     Vector(Vec<f32>),
     /// `INSERT … VALUES` の要素が単独の時刻関数だった場合の構文形（`now()`・
     /// `statement_timestamp()`・`clock_timestamp()`・`CURRENT_TIMESTAMP[(p)]` 等。SQL-37・
@@ -5883,7 +5812,7 @@ pub enum InsertLiteral {
     /// INSERT／NoSQL）は受理せず拒否する（fail-closed）。合成式（`now() + …`）は
     /// この variant にならず、従来どおり定数式経路で拒否される。
     CurrentTime(crate::catalog::TimeDefault),
-    /// 定数式が TIMESTAMPTZ に評価された結果（UTC マイクロ秒。Issue #1576 レビュー指摘）。
+    /// 定数式が TIMESTAMPTZ に評価された結果（UTC マイクロ秒）。
     /// 代入先の列型が決まる束縛段で変換する（TIMESTAMPTZ 列はそのまま、TIMESTAMP・DATE 列は
     /// セッション TZ の局所値へ。`sql::parser::bind_tstz_literal`）。文字列化して列側 parse へ
     /// 渡すと TIMESTAMP・DATE 列が offset を拒否するため、型を保持する。
@@ -6382,32 +6311,20 @@ pub enum DeleteStatement {
     Predicate(ValidatedPredicateDelete),
 }
 
-/// 許可形状の構造判定を通過した `CREATE TABLE` 文（SQL-23・TASK-85、Issue #899）。
-/// カタログ照会（既存テーブル名との衝突判定）は本モジュールの管轄外——
-/// `sql::ddl::execute_create_table` が `catalog::Storage::create_table` の
-/// 単一 write トランザクション内で行う（事前の `table_exists` 照会は TOCTOU を
-/// 避けるため行わない。`sql::ddl` モジュールドキュメント参照）。
+/// 許可形状の構造判定を通過した `CREATE TABLE` 文。カタログ照会（既存テーブル名との衝突判定）は本モジュールの
+/// 管轄外で、`sql::ddl::execute_create_table` が `catalog::Storage::create_table` の単一 write トランザクション内で
+/// 行う（事前の `table_exists` 照会は TOCTOU を避けるため行わない。`sql::ddl` モジュールドキュメント参照）。
 ///
-/// 受理する形は `CREATE TABLE <table> (<col> <type>[, <col> <type>]*) [;]` の
-/// みで（先頭の `IF NOT EXISTS` は TABLE-36・Issue #1613 で受理）、
-/// `<type>` は `TEXT`／`VECTOR ( <N> )` のみ
-/// （`REFERENCES`・`USING OPERATION_ID` の付与はいずれも許可リスト外。
-/// `CONSTRAINT <name>` は `CHECK` の前置にのみ受理する）。列制約・表制約
-/// `[CONSTRAINT <name>] CHECK ( <述語> )`（TABLE-16・TASK-204、Issue #906。
-/// `docs/design/sql-check-constraint.md` 参照）も受理する。列制約 `NOT NULL`／`DEFAULT <literal>`（Issue #904）・
-/// `UNIQUE`（Issue #905）・`PRIMARY KEY`（Issue #903）と、表制約
-/// `PRIMARY KEY (<col>[, <col>]*)`・`UNIQUE (<col>[, <col>]*)`（複合キーを含む）
-/// を許可形状として追加受理する（TABLE-16・TASK-204。詳細は
-/// `docs/design/sql-primary-key.md`・`docs/design/unique-constraint.md` 参照）。
-/// `FOREIGN KEY`（TABLE-17・TASK-205、Issue #907）の列制約
-/// `REFERENCES <table> [(<col>[, <col>]*)]`・表制約
-/// `FOREIGN KEY (<col>[, <col>]*) REFERENCES <table> [(<col>[, <col>]*)]`
-/// （いずれも後続に `ON DELETE`／`ON UPDATE` の `NO ACTION`／`RESTRICT` のみ可）と、
-/// `id` 参照の参照元列に使う列型 `INTEGER`／`BIGINT` も受理する
-/// （`docs/design/foreign-key.md` 参照）。`REFERENCES` を上記以外の文
-/// （`ALTER TABLE ... ADD COLUMN` 等）に付与する形は許可リスト外のまま。
-/// 列型は `ALTER TABLE ADD COLUMN` と共有する型名パーサーで読み、全スカラー型・
-/// 配列型（`<型>[N]`）・ENUM 型名を受理する（Issue #1348。ENUM の存在確認は実行段）。
+/// 受理する形: `CREATE TABLE [IF NOT EXISTS] <table> (<col> <type>[, <col> <type>]*) [;]`。
+/// - 列型: `ALTER TABLE ADD COLUMN` と共有する型名パーサーで読み、全スカラー型・配列型（`<型>[N]`）・ENUM 型名を
+///   受理する（ENUM の存在確認は実行段）。
+/// - 列制約: `NOT NULL`・`DEFAULT <literal>`・`UNIQUE`・`PRIMARY KEY`・`REFERENCES <table> [(<col>[, <col>]*)]`。
+/// - 表制約: `PRIMARY KEY (<col>[, <col>]*)`・`UNIQUE (<col>[, <col>]*)`（複合キーを含む）・`FOREIGN KEY (...) REFERENCES ...`。
+///   `[CONSTRAINT <name>] CHECK ( <述語> )` は列制約・表制約の双方で受理する（`docs/design/sql-check-constraint.md`）。
+/// - 外部キーの参照動作・遅延属性は [`Parser::parse_references_clause`] が受理する範囲。`id` 参照の参照元列には
+///   `INTEGER`／`BIGINT` も使える（`docs/design/foreign-key.md`）。
+/// - 許可リスト外: `USING OPERATION_ID` の付与、`ALTER TABLE ... ADD COLUMN` 等 `CREATE TABLE` 以外の文への
+///   `REFERENCES` の付与。キー制約の詳細は `docs/design/sql-primary-key.md`・`docs/design/unique-constraint.md`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedCreateTable {
     /// カタログ存在確認前のテーブル名（識別子形式のみ検証済み）。
@@ -7105,42 +7022,12 @@ pub struct ValidatedAlterTableAlterColumnDropDefault {
     pub column_name: String,
 }
 
-/// `ALTER TABLE` の許可形状 13 種の和（Issue #1067・#1068・#1069・#1167・#1196・#1619・#1628・#1631・#1632）。`ParsedSql::AlterTable` が
-/// 保持する型で、`sql::ddl::execute_alter_table` が対応する実行本体へ振り分ける
-/// （構文の許可リスト判定は `sql::allowlist` の管轄、ディスパッチは `sql::ddl`・
-/// `core.rs` の管轄という既存の責務分担を維持する）。
+/// `ALTER TABLE` の許可形状の和。`ParsedSql::AlterTable` が保持する型で、`sql::ddl::execute_alter_table` が
+/// 対応する実行本体へ振り分ける（構文の許可リスト判定は `sql::allowlist`、ディスパッチは `sql::ddl`・`core.rs` の管轄）。
 ///
-/// **BREAKING CHANGE**（Issue #1067・#1069）: `validate_alter_table`／
-/// `validate_alter_table_tokens` の戻り値を `ValidatedAlterTableAddColumn` から
-/// 本 enum へ変更した（#1067）。クレート外でこれらの関数を直接呼ぶコード・
-/// `ParsedSql::AlterTable` の中身を直接扱うコード（特に網羅 `match`）は追随が
-/// 必要。
-///
-/// **BREAKING CHANGE**（Issue #1068）: `AddCheck` variant を追加した。
-///
-/// **BREAKING CHANGE**（Issue #1069）: `AddForeignKey` variant を追加した。
-/// いずれも本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1167）: `DropColumn`・`AlterColumnType` variant を
-/// 追加した。本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1196）: `AddPrimaryKey` variant を追加した。
-/// 本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1631）: `AlterColumnSetNotNull` variant を追加した。
-/// 本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1619）: `RenameColumn` variant を追加した。
-/// 本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1628）: `AlterColumnSetDefault`・`AlterColumnDropDefault`
-/// variant を追加した。本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1632）: `AlterColumnDropNotNull` variant を追加した。
-/// 本 enum を網羅的に `match` するクレート外のコードは追随が必要。
-///
-/// **BREAKING CHANGE**（Issue #1623）: `RenameTable` variant を追加した。
-/// 本 enum を網羅的に `match` するクレート外のコードは追随が必要。
+/// **BREAKING CHANGE**: `validate_alter_table`／`validate_alter_table_tokens` の戻り値は
+/// `ValidatedAlterTableAddColumn` ではなく本 enum である。本 enum を網羅的に `match` するクレート外のコードや
+/// `ParsedSql::AlterTable` の中身を直接扱うコードは、variant の追加に追随が必要になる。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedAlterTable {
     /// 複数アクション（Issue #1633）。**BREAKING CHANGE**: variant 追加。
@@ -7234,26 +7121,18 @@ pub struct ValidatedUpdate {
     pub returning: Option<Projection>,
 }
 
-/// 許可形状の構造判定を通過した `DROP TABLE` 文（SQL-23、TASK-203、Issue #902）。
-/// カタログ定義（`CATALOG_TABLE` エントリ）と全テナントの行ストア・
-/// `operation_id` 台帳エントリを不可逆に削除する DDL であり、`TRUNCATE`
-/// （[`ValidatedTruncate`]。テナントスコープの書き込み系操作）とは異なり
-/// [`crate::policy::PolicyContext`] を取らない（`catalog::Storage::drop_table`
-/// ドキュメント参照）。
+/// 許可形状の構造判定を通過した `DROP TABLE` 文。カタログ定義（`CATALOG_TABLE` エントリ）と全テナントの行ストア・
+/// `operation_id` 台帳エントリを不可逆に削除する DDL であり、`TRUNCATE`（[`ValidatedTruncate`]。テナントスコープの
+/// 書き込み系操作）とは異なり [`crate::policy::PolicyContext`] を取らない（`catalog::Storage::drop_table` 参照）。
 ///
-/// 受理する形は `DROP TABLE [IF EXISTS] <table> [, <table>]* [CASCADE | RESTRICT] [;]`
-/// （複数テーブル列挙は TABLE-37 (1)・Issue #1639、`CASCADE`／`RESTRICT` は TABLE-37 (2)(3)・
-/// Issue #1641）。`USING OPERATION_ID` 句や `CASCADE RESTRICT` の併記は許可リスト外として
-/// `42601`。`operation_id` を要求しない——`CREATE TABLE`・
-/// `ALTER TABLE` と同じく DDL は台帳の対象外。詳細は `docs/design/drop-table.md` 参照。
+/// 受理する形は `DROP TABLE [IF EXISTS] <table> [, <table>]* [CASCADE | RESTRICT] [;]`。`USING OPERATION_ID` 句や
+/// `CASCADE RESTRICT` の併記は許可リスト外として `42601`。`operation_id` は要求しない（DDL は台帳の対象外）。
+/// 詳細は `docs/design/drop-table.md` 参照。
 ///
-/// **本構造体はカタログ照会を一切行わない**（`validate_drop_table_tokens` の
-/// ドキュメント参照）: DDL 実行権限ゲート（[`crate::sql::ddl::
-/// require_ddl_permission`]）を対象テーブルの存在確認より先に通す契約
-/// （security.md「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」）
-/// を維持するため、将来ここへ `TableLookup` を追加して存在確認を前倒しし
-/// ないこと。存在確認は `sql::ddl::execute_drop_table` が書き込みトランザクション
-/// 内で行う（TOCTOU を避ける設計）。
+/// **本構造体はカタログ照会を一切行わない**（`validate_drop_table_tokens` の doc 参照）: DDL 実行権限ゲート
+/// （[`crate::sql::ddl::require_ddl_permission`]）を対象テーブルの存在確認より先に通す契約（security.md「エラー・ログ経由で
+/// 他テナントのデータ・存在情報を漏らさない」）を維持するため、ここへ `TableLookup` を追加して存在確認を前倒ししないこと。
+/// 存在確認は `sql::ddl::execute_drop_table` が書き込みトランザクション内で行う（TOCTOU を避ける）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedDropTable {
     /// DROP TABLE に指定されたテーブル名（識別子構文の検証のみ済み。カタログ
@@ -7331,16 +7210,12 @@ struct Parser<'a> {
     /// 対で管理する（構文段の計測。束縛段の独立検査は `udf_call::BindEnv::
     /// case_nesting` 参照）。
     case_nesting: usize,
-    /// `NULL` を裸の識別子ではなくリテラル（[`Expr::Null`]）として解釈してよい
-    /// 文脈かどうか（codex-review P1 指摘対応。Issue #921 PR #1101）。既存の
-    /// VECTOR 列名 `null` を参照するクエリ（例: `vec_norm(null)`）が
-    /// `parse_primary_expr` の無条件リテラル化で列参照として束縛されなくなる
-    /// 破壊的変更を防ぐため、`Expr::Null` の束縛が実際に許可される 3 箇所
-    /// （`CASE` の THEN／ELSE 値・`COALESCE`／`NULLIF` の引数。`udf_call::
-    /// bind_expr_in` の `Expr::Null` 分岐参照）を解析する呼び出しの直前でのみ
-    /// `true` へ切り替える。それ以外（`CASE WHEN` 条件式・通常の関数呼び出し
-    /// 引数など）では `false` のままとし、`NULL` は列名としての後方互換を
-    /// 優先して裸の識別子（`Expr::Ident`）へ解析する。
+    /// `NULL` を裸の識別子ではなくリテラル（[`Expr::Null`]）として解釈してよい文脈かどうか。VECTOR 列名 `null` を
+    /// 参照するクエリ（例: `vec_norm(null)`）が `parse_primary_expr` の無条件リテラル化で列参照として束縛されなく
+    /// なるのを防ぐため、`Expr::Null` の束縛が実際に許可される 3 箇所（`CASE` の THEN／ELSE 値・`COALESCE`／`NULLIF`
+    /// の引数。`udf_call::bind_expr_in` の `Expr::Null` 分岐参照）を解析する呼び出しの直前でのみ `true` へ切り替える。
+    /// それ以外（`CASE WHEN` 条件式・通常の関数呼び出し引数など）では `false` のままとし、`NULL` は列名としての
+    /// 後方互換を優先して裸の識別子（`Expr::Ident`）へ解析する。
     allow_null_literal: bool,
     /// 定数式（INSERT VALUES・列 `DEFAULT`）の解析中だけ立ち、関数引数の `NULL` を
     /// `NULL` 定数として受理する（Issue #1543。他文脈の関数引数は従来どおり列参照）。
@@ -7385,13 +7260,10 @@ struct Parser<'a> {
     /// 一致する検索 SELECT）かどうかは `parse_select_shape` の各出口が検査する（fail-closed）。
     projection_distance_allowed: bool,
     /// 複数行 `VALUES` が持てる行数の上限（[`Self::parse_insert`] が判定に使う）。
-    /// 既定値は `None`＝上限なし（Issue #997・オーナー判断の改訂
-    /// 〔2026-09-27、汎用 RDB との整合〕）。`Some(limit)` は `wire-server` の
-    /// `--max-insert-rows` で明示指定した値のみ。[`Self::with_max_insert_rows`]
-    /// で差し替える呼び出し元（`validate_insert_tokens_with_limit`）以外は
-    /// すべて既定値（`None`）のまま構文検証する（CLI 起動時設定値の到達点は
-    /// 単一の構文検証エントリポイントに限定し、他の `Parser::new` 呼び出しには
-    /// 影響を与えない）。
+    /// 既定値は `None`＝上限なし。`Some(limit)` は `wire-server` の `--max-insert-rows` で明示指定した値のみ。
+    /// [`Self::with_max_insert_rows`] で差し替える呼び出し元（`validate_insert_tokens_with_limit`）以外は
+    /// すべて既定値（`None`）のまま構文検証する（CLI 起動時設定値の到達点は単一の構文検証エントリポイントに
+    /// 限定し、他の `Parser::new` 呼び出しには影響を与えない）。
     max_insert_rows: Option<std::num::NonZeroUsize>,
     /// 単一テーブル SELECT 系（通常・集計・DISTINCT）が `FROM <table> [[AS] alias]` を
     /// 読んだ直後に設定する FROM 参照（Issue #1534・SQL-44 ポインタ、親 #1533）。
@@ -7785,7 +7657,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// パーサー位置に応じた文脈的キーワード照合（PR #189 レビュー指摘対応・P1）。
+    /// パーサー位置に応じた文脈的キーワード照合。
     /// `INSERT`/`INTO`/`VALUES`/`USING`/`OPERATION_ID` は
     /// [`lexer::Keyword`] へ含めない（`lexer.rs` の設計メモ参照）ため、
     /// [`Token::Ident`] を大文字小文字を区別せず文字列比較して INSERT 許可形状の
@@ -10530,8 +10402,7 @@ impl<'a> Parser<'a> {
                     }
                     // `NOT EXISTS (SELECT ...)`／`NOT <col> IN (SELECT ...)` は
                     // 解決段（`sql::subquery`）が否定形を評価するため、ここでは
-                    // 他の葉と同じく `Not` で包むだけでよい（Issue #1191。以前は
-                    // `0A000` で拒否していた）。内側の生トークン列は未評価のまま。
+                    // 他の葉と同じく `Not` で包むだけでよい。内側の生トークン列は未評価のまま。
                     leaf => leaf,
                 };
                 // `inner` は後置 `NOT`（`NOT LIKE`／`NOT IN`／`NOT BETWEEN`）により
@@ -12206,7 +12077,7 @@ impl<'a> Parser<'a> {
             && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(w)) if w.eq_ignore_ascii_case("IN"))
             && matches!(self.tokens.get(self.pos + 3), Some(Token::Punct('(')))
         {
-            // `<col> NOT IN (SELECT ...)`（Issue #1191。以前は `0A000` で拒否）。
+            // `<col> NOT IN (SELECT ...)`。
             // `(` の直後が `SELECT` の場合はサブクエリ形として `Not(InSubquery)` を
             // 生成する（`NOT IN` の NULL 規則を含む評価は `sql::subquery` が担う。
             // `require_subquery_depth` は `Not` で包む前に呼ぶため、サブクエリ
@@ -12283,10 +12154,9 @@ impl<'a> Parser<'a> {
         ) {
             // BOOLEAN 列の裸参照（`WHERE flag`）。直後のトークンが
             // WHERE 句の終端（`AND`・`ORDER`・`LIMIT`・`;`・EOF・後続構文
-            // キーワード・集合演算の枝では `UNION`／`INTERSECT`／`EXCEPT`。
-            // PR #1105 レビュー指摘対応）である場合に限り受理する。受理範囲を
-            // 最小限にとどめ、それ以外（`flag + 1` 等）は式フォールバックへ
-            // 回す（Issue #883・D-c）。
+            // キーワード・集合演算の枝では `UNION`／`INTERSECT`／`EXCEPT`）である場合に
+            // 限り受理する。受理範囲を最小限にとどめ、それ以外（`flag + 1` 等）は
+            // 式フォールバックへ回す。
             self.advance();
             return Ok(Some(WherePredicate::BoolColumn { column: name }));
         }
@@ -12752,8 +12622,7 @@ impl<'a> Parser<'a> {
     fn parse_primary_expr_inner(&mut self, depth: usize) -> Result<Expr, SqlSurfaceError> {
         self.check_expr_depth(depth)?;
         match self.peek().cloned() {
-            // codex-review P1 指摘対応（Issue #921 PR #1101）: `NULL` は
-            // `self.allow_null_literal` が立っている文脈（`CASE` の THEN／ELSE
+            // `NULL` は `self.allow_null_literal` が立っている文脈（`CASE` の THEN／ELSE
             // 値・`COALESCE`／`NULLIF` の引数。[`Self::allow_null_literal`]
             // 参照）でのみリテラル化する。それ以外では既存の VECTOR 列名 `null`
             // の後方互換を優先し、下の一般識別子分岐へフォールスルーして列参照
@@ -12792,10 +12661,9 @@ impl<'a> Parser<'a> {
             {
                 self.parse_array_constructor(depth)
             }
-            // codex-review P1 指摘対応（Issue #921 PR #1101）: `parse_select_item`
-            // と同じ方針で、次のトークンが `WHEN` のときのみ `CASE` 式として扱う。
-            // 先読み無しで無条件に消費すると既存の VECTOR 列名 `case` の参照
-            // （例: `vec_norm(case)`）が構文エラー化する破壊的変更になる。
+            // `parse_select_item` と同じ方針で、次のトークンが `WHEN` のときのみ `CASE` 式として扱う。
+            // 先読み無しで無条件に消費すると VECTOR 列名 `case` の参照（例: `vec_norm(case)`）が
+            // 構文エラーになる。
             Some(Token::Ident(_)) if self.case_expr_starts_at(self.pos) => {
                 self.advance();
                 self.parse_case_expr(depth)
@@ -13765,14 +13633,11 @@ impl<'a> Parser<'a> {
         // `Expr::Call` を組み立てる。カンマ形 `POSITION(a, b)` は PostgreSQL に
         // 存在しないため受理しない（構文拒否＝`42601`）。
         if name.eq_ignore_ascii_case("position") {
-            // codex-review／Cursor Bugbot 指摘対応: 本分岐は `parse_value_expr` を
-            // 直接呼んでいたため、外側が `COALESCE`／`NULLIF`／`CASE` の THEN 等
-            // （`allow_null_literal == true`）の中でネストして呼ばれた場合に
-            // その文脈をそのまま引き継ぎ、`POSITION` 自身の `needle`／`haystack`
-            // で `NULL` リテラルを誤って受理してしまっていた（通常の関数呼び出し
-            // 引数は `allow_null_literal` を強制的に `false` へ戻す設計との
-            // 不整合）。`parse_value_expr_with_null_context` で明示的に `false`
-            // を指定し、他の通常引数と同じ扱いに揃える。
+            // `parse_value_expr` を直接呼ぶと、外側が `COALESCE`／`NULLIF`／`CASE` の THEN 等
+            // （`allow_null_literal == true`）の中でネストした場合にその文脈を引き継ぎ、`POSITION` 自身の
+            // `needle`／`haystack` で `NULL` リテラルを誤って受理する（通常の関数呼び出し引数は
+            // `allow_null_literal` を `false` に戻す設計と不整合）。`parse_value_expr_with_null_context` で
+            // 明示的に `false` を指定し、他の通常引数と同じ扱いに揃える。
             // 定数式文脈（Issue #1543）では通常関数と同じく `NULL` 引数を定数として扱う。
             let pos_null = self.const_expr_null_args;
             let needle = self.parse_value_expr_with_null_context(depth + 1, pos_null)?;
@@ -13831,15 +13696,11 @@ impl<'a> Parser<'a> {
                 args: vec![Expr::String(field), src],
             });
         }
-        // codex 指摘対応（PR #1120）: `date_part`／`date_trunc` は
-        // `docs/design/datetime-scalar-functions.md` の契約上「NULL 入力は
-        // すべて strict（いずれかの引数が NULL なら NULL）」であり、これは
-        // 第 2 引数（`src`）だけでなく第 1 引数（field/unit）にも適用される
-        // （`date_part(NULL, at)` は `NULL` を返すべきで、field が文字列
-        // リテラルであることを要求する束縛時検査〔`udf_call::
-        // bind_date_part_or_trunc`〕は「非 NULL の場合」に限定する）。当初は
-        // 第 1 引数のみ `false` のままにしていたが、これは strict 契約と
-        // 矛盾していたため是正し、`CONCAT` と同じく全引数一律で `true` にする。
+        // `date_part`／`date_trunc` は `docs/design/datetime-scalar-functions.md` の契約上「NULL 入力は
+        // すべて strict（いずれかの引数が NULL なら NULL）」で、第 2 引数（`src`）だけでなく第 1 引数
+        // （field/unit）にも適用される（`date_part(NULL, at)` は `NULL`。field が文字列リテラルであること
+        // を要求する束縛時検査〔`udf_call::bind_date_part_or_trunc`〕は「非 NULL の場合」に限定する）。
+        // そのため `CONCAT` と同じく全引数一律で `allow_null_literal` を `true` にする。
         if name.eq_ignore_ascii_case("date_part") || name.eq_ignore_ascii_case("date_trunc") {
             let mut args = Vec::new();
             if !matches!(self.peek(), Some(Token::Punct(')'))) {
@@ -13858,16 +13719,11 @@ impl<'a> Parser<'a> {
             self.consume_expr_node()?;
             return Ok(Expr::Call { name, args });
         }
-        // codex-review 指摘対応: `CONCAT` は NULL 引数を空文字として扱い常に
-        // 非 NULL を返す契約（`udf_call::bind_concat`・`apply_builtin` の
-        // `BuiltinFn::Concat2` 実装参照）だが、通常の関数呼び出し引数は
-        // `allow_null_literal` を強制的に `false` に戻すため、裸の `NULL`
-        // トークンは列参照として解析され `bind_concat` 側の
-        // `bind_null_aware` 対応（`Expr::Null` の受理）に到達できなかった。
-        // `CONCAT` の引数解析に限り `allow_null_literal` を `true` にする
-        // （他の通常関数は従来どおり `false` のまま。`NULL` 許可の対象を
-        // 安易に広げると他関数のエラーコード契約が変わるため、`CONCAT` に
-        // 限定するスコープにする）。
+        // `CONCAT` は NULL 引数を空文字として扱い常に非 NULL を返す契約（`udf_call::bind_concat`・
+        // `apply_builtin` の `BuiltinFn::Concat2` 実装参照）。通常の関数呼び出し引数は
+        // `allow_null_literal` を `false` に戻すため、裸の `NULL` が列参照として解析され `bind_concat` の
+        // `bind_null_aware`（`Expr::Null` の受理）に届かない。そこで `CONCAT` の引数解析に限り
+        // `allow_null_literal` を `true` にする（他関数のエラーコード契約を変えないため対象を広げない）。
         // `json_*`／`to_json`（Issue #2180）・jsonb 関数（Issue #1599）も同様に裸の `NULL` を
         // NULL リテラルとして受理する（新設の関数で、`NULL` という名前の列を渡す後方互換の制約が無い）。
         // jsonb 関数は CHECK 本体では未対応（jsonb 演算子と同じ `0A000`）。
@@ -14377,7 +14233,7 @@ impl<'a> Parser<'a> {
             Some(Token::Punct('(')) if self.embedded_scalar_ok && self.at_paren_select() => true,
             // 記録区間でのスコープ内レコード変数の `rec.field`（記録区間が無ければ偽）。
             Some(Token::QualifiedIdent { .. }) if self.peek_is_scope_record_at(self.pos) => true,
-            // Issue #1593: `ORDER BY '2026-10-10'::date`／`1::int`（CAST 形と同じく式キー）。
+            // `ORDER BY '2026-10-10'::date`／`1::int`（CAST 形と同じく式キー）。
             Some(Token::StringLiteral(_) | Token::Number(_))
                 if matches!(self.tokens.get(self.pos + 1), Some(Token::TypeCast)) =>
             {
@@ -15071,16 +14927,14 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(s)) if s.eq_ignore_ascii_case("false") => {
                 Ok(InsertLiteral::Bool(false))
             }
-            // 符号付き数値リテラル（`-1.5`・`+1.5` 等。TABLE-13〔検討中〕・TASK-197、
-            // Issue #885・D6、および PR #1020 codex-review 指摘対応で `+` も追加）。
+            // 符号付き数値リテラル（`-1.5`・`+1.5` 等）。
             // 字句解析器は `-`/`+` を独立した `Punct` として出すため、直後に
             // `Number` が続く場合のみ 1 つの符号付き数値リテラルとして受理する
             // （`InsertLiteral` の variant は増やさず `Number` へ符号を連結する。
             // `+` は `NUMERIC` の解析側〔`numeric::parse_for_column`〕がそのまま
             // 受理する表記のため符号文字を保持したまま連結する）。
-            // 非 NUMERIC 列（`id`・TEXT・VECTOR・BOOLEAN）へ与えた場合、従来は
-            // ここで構文エラー（`42601`）だったが、以降は束縛時の型不一致・
-            // 不正値（`22000`）で拒否される（拒否されること自体は変わらない）。
+            // 非 NUMERIC 列（`id`・TEXT・VECTOR・BOOLEAN）へ与えた場合は、束縛時の型不一致・
+            // 不正値（`22000`）で拒否される。
             Some(&Token::Punct(sign @ ('-' | '+'))) => match self.advance() {
                 Some(Token::Number(n)) => Ok(InsertLiteral::Number(format!("{sign}{n}"))),
                 other => Err(SqlSurfaceError::unsupported(format!(
@@ -15098,10 +14952,9 @@ impl<'a> Parser<'a> {
     /// USING OPERATION_ID '<id>' [;]` を受理する（SQL-10・SQL-16、TASK-80・TASK-190）。
     /// 複数行 `VALUES` は行の繰り返し（`, (...)`）として受理し、
     /// [`Self::max_insert_rows`] が `Some(limit)`（`wire-server` の
-    /// `--max-insert-rows` で明示指定した値。Issue #997）の場合のみ行数が
-    /// `limit` を超えないか判定する（超過は `54000`）。既定（`None`。オーナー
-    /// 判断の改訂 2026-09-27・汎用 RDB との整合）では本関数はこの上限判定を
-    /// 行わない——資源上限は SQL 文長上限（`sql::lexer` の入力長上限）・
+    /// `--max-insert-rows` で明示指定した値）の場合のみ行数が
+    /// `limit` を超えないか判定する（超過は `54000`）。既定（`None`）では
+    /// 本関数はこの上限判定を行わない——資源上限は SQL 文長上限（`sql::lexer` の入力長上限）・
     /// 一括投入上限（`crate::batch_limits::BatchLimits`）が別途担保する
     /// （`docs/design/predicate-dml-exec.md` §6 参照）。各行のリテラル数は
     /// 列数と一致する必要がある（不一致は行ごとに検出して拒否）。RETURNING・
@@ -15481,41 +15334,22 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `ON CONFLICT (id) DO NOTHING | DO UPDATE SET <col> = <value>[, ...]`
-    /// を受理する（SQL-20・TASK-193、Issue #872）。任意句のため、先頭が
+    /// `ON CONFLICT (id) DO NOTHING | DO UPDATE SET <col> = <value>[, ...]` を受理する。任意句のため、先頭が
     /// 文脈的キーワード `ON` でなければ `None` を返し呼び出し元の位置を進めない。
     ///
-    /// 対象は列リスト形に加え `ON CONSTRAINT <name>` 形（Issue #1737）も受理する
-    /// （名前に続く余剰トークン・名前欠落は `42601`）。`DO UPDATE SET` の後ろの `WHERE <条件>` は
-    /// [`Self::parse_on_conflict_action`] が受理する（SQL-49 (3)、Issue #1740）。句の重複・
-    /// `DO NOTHING` の後ろの `WHERE` は専用の判定を持たず、構造的に余剰トークンとして
-    /// `Parser::expect_end_of_statement`（呼び出し元 [`parse_delete_statement_shape`]
-    /// 等と同じ、本メソッドの直接の呼び出し元 [`Parser::parse_insert`] が最終的に
-    /// 委ねる契約）が `42601` で拒否する。
-    ///
-    /// `id` は列識別子であり `ON`/`CONFLICT`/`DO`/`EXCLUDED`（文脈的キーワード。
-    /// `eq_ignore_ascii_case` で判定）とは扱いが異なる。本 SQL 表層の字句解析は
-    /// 識別子を大文字小文字保存のまま字句化し（`sql/lexer.rs` は識別子の
-    /// 正規化を行わない）、列名解決（`schema.columns.iter().position(|c| &c.name
-    /// == name)`。`sql/parser.rs`）・単一行 `DELETE`/`UPDATE` の `id` 指定形
-    /// （[`Self::peek_single_row_delete_id`]・[`Self::parse_update_where`]）を含む
-    /// SQL 表層全体で識別子は一貫して大文字小文字を区別する。したがって
-    /// `ON CONFLICT (ID)` / `(Id)` は実在しない列名として `42601` になる
-    /// （キーワードの大文字小文字非依存と矛盾しない、識別子側の既定契約
-    /// どおりの挙動）。
-    ///
-    /// 対象列リストは `id` に限らず任意の識別子の列（TABLE-16、Issue #1074）を
-    /// 構文段階で受理する。列数上限（[`crate::catalog::MAX_UNIQUE_CONSTRAINT_COLUMNS`]）
-    /// 超過・列名の重複はここで `42601` として拒否するが、対象列が実在する
-    /// スキーマ列か・`id` 単独か・宣言済み UNIQUE 制約／PRIMARY KEY の構成列集合と
-    /// 一致するかの意味論的検証は本モジュールの管轄外（`sql::parser::bind_upsert_form`。
-    /// 一致なしは `42P10`、SQL-49・Issue #1707）。式・部分索引の推論形
-    /// （`((<式>))`・`(<列>) WHERE ...`）は本関数で `42601` のまま拒否する。
-    /// 空の対象リスト（`ON CONFLICT ()`）は未対応のまま `42601`
-    /// （対象外・申し送り: Issue #1074 §8）。`ON CONSTRAINT` の名前解決
-    /// （不在 `42704`・CHECK/FK 名 `42809`）は `sql::parser::resolve_conflict_target`。
-    /// 対象省略の `ON CONFLICT DO NOTHING` は [`ConflictTargetSpec::Omitted`] として受理し、
-    /// 省略 + `DO UPDATE` は `42601`（SQL-49、Issue #1736）。
+    /// - 対象: 列リスト形と `ON CONSTRAINT <name>` 形（名前に続く余剰トークン・名前欠落は `42601`）。名前解決
+    ///   （不在 `42704`・CHECK/FK 名 `42809`）は `sql::parser::resolve_conflict_target`。
+    /// - 句: `DO UPDATE SET` の後ろの `WHERE <条件>` は [`Self::parse_on_conflict_action`] が受理する。句の重複・
+    ///   `DO NOTHING` の後ろの `WHERE` は専用判定を持たず、余剰トークンとして呼び出し元 [`Parser::parse_insert`] が
+    ///   最終的に委ねる `Parser::expect_end_of_statement` が `42601` で拒否する。
+    /// - 識別子: 字句解析は識別子を正規化せず、SQL 表層全体で大文字小文字を区別する。`ON CONFLICT (ID)`／`(Id)` は
+    ///   実在しない列名として `42601` になる（`ON`/`CONFLICT`/`DO`/`EXCLUDED` は `eq_ignore_ascii_case` で判定する
+    ///   文脈的キーワードで、識別子側の契約とは別）。
+    /// - 対象列リスト: `id` に限らず任意の識別子の列を構文段階で受理する。列数上限
+    ///   （[`crate::catalog::MAX_UNIQUE_CONSTRAINT_COLUMNS`]）超過・列名の重複・空の対象リスト `ON CONFLICT ()`・
+    ///   式／部分索引の推論形（`((<式>))`・`(<列>) WHERE ...`）は `42601`。対象列の実在・宣言済み UNIQUE 制約／
+    ///   PRIMARY KEY の構成列集合との一致（一致なしは `42P10`）の検証は `sql::parser::bind_upsert_form` の管轄。
+    /// - 対象省略の `ON CONFLICT DO NOTHING` は [`ConflictTargetSpec::Omitted`] として受理し、省略 + `DO UPDATE` は `42601`。
     fn parse_on_conflict_clause(
         &mut self,
         table_name: &str,
@@ -16677,28 +16511,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `ALTER TABLE <table> ADD COLUMN <column> <type> [;]`（TASK-202・SQL-23。
-    /// Issue #900）・`ALTER TABLE <table> ADD [CONSTRAINT <name>] UNIQUE
-    /// (<col>[, ...])`（TABLE-16・TASK-204、Issue #1067）・
-    /// `ALTER TABLE <table> ADD [CONSTRAINT <name>] CHECK (<述語>)`（TABLE-16・
-    /// TASK-204、Issue #1068）・`ALTER TABLE <table> DROP CONSTRAINT <name>`
-    /// （Issue #1067。CHECK 名も Issue #1068 以降は対象）の 4 形状のみを
-    /// 受理する。`ALTER`／`TABLE`／`ADD`／`COLUMN`／`DROP`／`CONSTRAINT` は
-    /// `lexer::Keyword` へ含めない設計方針（`lexer.rs` のモジュールドキュメント
-    /// 参照）のため、いずれも `expect_contextual_keyword` で文脈的に照合する。
-    /// 複数アクション・`ADD COLUMN IF NOT EXISTS` は Issue #1633 以降の受理範囲（下記参照）。
-    /// `ADD CONSTRAINT ... CHECK ... NOT VALID`／
-    /// `PRIMARY KEY`・`DROP CONSTRAINT IF EXISTS`／`CASCADE`／
-    /// `RESTRICT`・`DROP COLUMN IF EXISTS`・`USING OPERATION_ID` はいずれも
-    /// 構造的に受理しない（設計 D6。`expect_end_of_statement` が余剰トークンとして
-    /// `42601` で拒否するか、`ADD`／`DROP` の直後に許可形状以外が続いた時点で
+    /// 次の 4 形状のみを受理する（複数アクション・`ADD COLUMN IF NOT EXISTS` は下記）:
+    /// `ALTER TABLE <table> ADD COLUMN <column> <type> [;]`・`ADD [CONSTRAINT <name>] UNIQUE (<col>[, ...])`・
+    /// `ADD [CONSTRAINT <name>] CHECK (<述語>)`・`DROP CONSTRAINT <name>`（CHECK 名も対象）。
+    /// `ALTER`／`TABLE`／`ADD`／`COLUMN`／`DROP`／`CONSTRAINT` は `lexer::Keyword` へ含めない設計方針
+    /// （`lexer.rs` のモジュールドキュメント参照）のため、`expect_contextual_keyword` で文脈的に照合する。
+    /// `ADD CONSTRAINT ... CHECK ... NOT VALID`・`PRIMARY KEY`・`DROP CONSTRAINT IF EXISTS`／`CASCADE`／`RESTRICT`・
+    /// `DROP COLUMN IF EXISTS`・`USING OPERATION_ID` は構造的に受理しない（`expect_end_of_statement` が余剰
+    /// トークンとして `42601` で拒否するか、`ADD`／`DROP` の直後に許可形状以外が続いた時点で
     /// `expect_contextual_keyword` が拒否する）。
     ///
-    /// **Issue #1633（TABLE-36・TABLE-39 (5) のポインタ）**: `ADD COLUMN` の直後の
-    /// `IF NOT EXISTS` を受理し、`,` 区切りの複数アクションを [`ParsedAlterTableShape::Multiple`]
-    /// として返す（1 個なら従来どおり単一 variant。単一アクションの挙動を構造的に変えない）。
-    /// アクション数は [`MAX_ALTER_TABLE_ACTIONS`] を超える前に `54000` で拒否する。複数アクション
-    /// に含められる種別の判定は [`into_validated_alter_table`] が行う。
+    /// `ADD COLUMN` の直後の `IF NOT EXISTS` を受理し、`,` 区切りの複数アクションを
+    /// [`ParsedAlterTableShape::Multiple`] として返す（1 個なら単一 variant のまま）。アクション数は
+    /// [`MAX_ALTER_TABLE_ACTIONS`] を超える前に `54000` で拒否する。複数アクションに含められる種別の判定は
+    /// [`into_validated_alter_table`] が行う。
     fn parse_alter_table(&mut self) -> Result<ParsedAlterTableShape, SqlSurfaceError> {
         self.expect_contextual_keyword("ALTER")?;
         self.expect_contextual_keyword("TABLE")?;
@@ -17561,9 +17387,7 @@ impl<'a> Parser<'a> {
         }
         // 列定義は 1 件以上必須（表制約 `PRIMARY KEY`／`UNIQUE`／`CHECK` だけの
         // 列リストは列を持たないテーブルになる）。カタログの `validate_schema` も
-        // 拒否するが、構文段の不変条件としてここで `42601` にする（fail-closed。
-        // PR #1055 Bugbot 指摘: 表制約 `CHECK` の追加で列なしの列リストが構文段を
-        // 通過し得た）。
+        // 拒否するが、構文段の不変条件としてここで `42601` にする（fail-closed）。
         if columns.is_empty() {
             return Err(SqlSurfaceError::unsupported(
                 "CREATE TABLE requires at least one column definition",
@@ -17670,8 +17494,7 @@ impl<'a> Parser<'a> {
     /// 列型キーワード（[`CREATE_TABLE_COLUMN_TYPE_KEYWORDS`]）と一致する場合も
     /// 拒否するため、`constraint TEXT CHECK (...)` のように「列 `constraint`
     /// の定義」とも「制約名 `TEXT` の表制約」とも読める入力は、どちらの解釈でも
-    /// 黙って受理されず必ず `42601` になる（サイレントなスキーマ改変を防ぐ
-    /// fail-closed。PR レビュー指摘）。
+    /// 黙って受理されず必ず `42601` になる（サイレントなスキーマ改変を防ぐ fail-closed）。
     fn peek_check_clause_start(&self) -> bool {
         (self.peek_ident_matches("CHECK")
             && matches!(
@@ -18021,34 +17844,23 @@ impl<'a> Parser<'a> {
     }
 
     /// `REFERENCES <table> [(<col>[, <col>]*)] [MATCH {SIMPLE|FULL}]
-    /// [ON DELETE <act>] [ON UPDATE <act>] [<遅延属性>]`（TABLE-17・TASK-205、
-    /// Issue #907／#1076／#1077）。列制約・表制約の双方から呼ばれる。参照先
-    /// テーブルの存在・参照先列の一意性・型の照合はカタログ照会を要するため構造
-    /// 検証の対象外（`catalog::Storage::create_table` の write トランザクション内で
-    /// 判定する）。参照先列を省略した場合は空リストを返す（参照先の主キー、未宣言
-    /// なら `id` へ解決される）。
+    /// [ON DELETE <act>] [ON UPDATE <act>] [<遅延属性>]`。列制約・表制約の双方から呼ばれる。参照先テーブルの
+    /// 存在・参照先列の一意性・型の照合はカタログ照会を要するため構造検証の対象外
+    /// （`catalog::Storage::create_table` の write トランザクション内で判定する）。参照先列を省略した場合は
+    /// 空リストを返す（参照先の主キー、未宣言なら `id` へ解決される）。
     ///
-    /// `ON DELETE`／`ON UPDATE` にはそれぞれ `NO ACTION`・`RESTRICT`（いずれも
-    /// [`ReferentialAction::NoAction`] へ正規化）・`CASCADE`・`SET NULL`・
-    /// `SET DEFAULT` を各 1 回まで受理する。列リスト形の `SET NULL (col, ...)`・
-    /// `SET DEFAULT (col, ...)`（後ろに `(` が続く形）は未実装のため `42601`。
-    /// 重複指定も `42601`。
+    /// - `ON DELETE`／`ON UPDATE`: それぞれ `NO ACTION`・`RESTRICT`（いずれも [`ReferentialAction::NoAction`]
+    ///   へ正規化）・`CASCADE`・`SET NULL`・`SET DEFAULT` を各 1 回まで受理する。列リスト形の
+    ///   `SET NULL (col, ...)`・`SET DEFAULT (col, ...)` は未実装、重複指定とともに `42601`。
+    /// - `MATCH {SIMPLE|FULL}`: 列リストの直後・`ON` 句の前にのみ置ける。`MATCH PARTIAL`・重複・`ON` 句より後ろの
+    ///   `MATCH` はここで消費されず、呼び出し元の後続判定が余剰トークンとして `42601` で拒否する。
+    /// - 遅延属性 `{[NOT] DEFERRABLE | INITIALLY {DEFERRED|IMMEDIATE}}`（任意順・各グループ高々 1 回）: `ON` 句の後ろに
+    ///   のみ置ける。`NOT DEFERRABLE INITIALLY DEFERRED`（矛盾）・各グループの重複は `42601`。`NOT` を消費するのは
+    ///   次が `DEFERRABLE` のときだけで、それ以外の `NOT ...` は呼び出し元の余剰トークン判定に委ねる。
     ///
-    /// `MATCH {SIMPLE|FULL}` は列リストの直後・`ON` 句の前にのみ置ける
-    /// （PostgreSQL の句順序）。`MATCH PARTIAL`・重複指定・`ON` 句より後ろに
-    /// 置いた `MATCH` はこの位置で消費されず、呼び出し元の後続判定（カンマ・
-    /// 閉じ括弧）が余剰トークンとして `42601` で拒否する。
-    ///
-    /// 遅延属性 `{[NOT] DEFERRABLE | INITIALLY {DEFERRED|IMMEDIATE}}`（任意順・
-    /// 各グループ高々 1 回）は `ON` 句の後ろにのみ置ける。`NOT DEFERRABLE
-    /// INITIALLY DEFERRED`（矛盾）・各グループの重複は `42601`。`REFERENCES` 句の
-    /// 後ろで `NOT` を消費するのは次の識別子が `DEFERRABLE` のときだけで
-    /// （`NOT NULL` は列型キーワード直後で先に受理済みのため曖昧さはない）、
-    /// それ以外の `NOT ...` は消費せず呼び出し元の余剰トークン判定に委ねる。
-    /// `SET CONSTRAINTS`・PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は
-    /// 本メソッドが消費しない（前置の `CONSTRAINT <name> REFERENCES` は呼び出し元
-    /// `parse_create_table_column` が名前を読んでから本メソッドを呼ぶ。Issue #1428）ため、呼び出し元の後続判定（カンマ・閉じ括弧）が
-    /// 余剰トークンとして `42601` で拒否する。
+    /// `SET CONSTRAINTS`・PK/UNIQUE への `DEFERRABLE`・後続の `CONSTRAINT <name>` 等は本メソッドが消費せず、
+    /// 呼び出し元の後続判定（カンマ・閉じ括弧）が余剰トークンとして `42601` で拒否する（前置の
+    /// `CONSTRAINT <name> REFERENCES` は呼び出し元 `parse_create_table_column` が名前を読んでから呼ぶ）。
     fn parse_references_clause(&mut self) -> Result<ParsedReferences, SqlSurfaceError> {
         self.expect_contextual_keyword("REFERENCES")?;
         let parent_table = self.expect_ident()?;
@@ -18080,14 +17892,11 @@ impl<'a> Parser<'a> {
         };
         let mut seen_delete = false;
         let mut seen_update = false;
-        // `ON DELETE`／`ON UPDATE` に `RESTRICT` が指定されたか（Issue #1077
-        // レビュー指摘・PR #1137）。`RESTRICT` は SQL 標準上つねに即時検査
-        // （非遅延）の参照動作であり、`INITIALLY DEFERRED` と併用すると
-        // 「RESTRICT なのに COMMIT まで検査を遅延する」という契約違反になる
-        // （`constraint::FkCheckMode::includes` は現状 `deferrability` のみで
-        // 文単位検査の対象可否を決めており、参照動作〔`NO ACTION`／`RESTRICT`〕
-        // を保持していないため区別できない）。参照動作を保持して個別に即時検査
-        // する経路は追加しず、下の検査で宣言そのものを fail-closed に拒否する。
+        // `ON DELETE`／`ON UPDATE` に `RESTRICT` が指定されたか。`RESTRICT` は SQL 標準上つねに
+        // 即時検査（非遅延）の参照動作で、`INITIALLY DEFERRED` と併用すると「RESTRICT なのに COMMIT
+        // まで検査を遅延する」契約違反になる（`constraint::FkCheckMode::includes` は `deferrability` のみで
+        // 文単位検査の対象可否を決め、参照動作〔`NO ACTION`／`RESTRICT`〕を保持しない）。参照動作を保持して
+        // 個別に即時検査する経路は持たず、下の検査で宣言そのものを fail-closed に拒否する。
         let mut on_delete_restrict = false;
         let mut on_update_restrict = false;
         while self.peek_ident_matches("ON") {
@@ -21613,7 +21422,7 @@ pub struct ValidatedCreateIndex {
     /// 式・述語に組み込み以外の関数の呼び出しがあり、構文段が判定を保留した手がかり（Issue #2217）。
     /// `Some` の文は実行できない（`core.rs` が権限検査の後にテナントの UDF カタログの揮発性で必ず
     /// エラーへ解決する。実行段 `execute_create_index` も多重防御で `0A000`）。保留した位置より後ろの
-    /// 構文・最終ゲートの検査は行っていない（従来は同じ位置で `0A000` を返していたため判定順は不変）。
+    /// 構文・最終ゲートの検査は行っていない。
     pub(crate) pending_user_function: Option<crate::sql::index_expr::IndexUserFunctionRef>,
     /// `USING hnsw ... WITH (m = n, ef_construction = n)` の検証済み構築パラメータ（SQL-33 (5)、
     /// Issue #2029）。`WITH` 省略は `None`。HNSW 以外への `WITH` は構文段で `0A000` 拒否済み。
@@ -21746,35 +21555,24 @@ pub(crate) fn is_drop_index_statement(tokens: &[Token]) -> bool {
         && matches!(tokens.get(1), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("INDEX"))
 }
 
-/// [`ValidatedCreateIndex`] の構造検証本体（TASK-206・INDEX-7、Issue #908）。
-/// カタログを参照しない範囲の判定はここで完結させる（fail-closed。権限の無い
-/// 呼び出し元へ存在情報を漏らさないよう、カタログ照会を要する検査は一切行わない）:
+/// [`ValidatedCreateIndex`] の構造検証本体。カタログを参照しない範囲の判定はここで完結させる
+/// （fail-closed。権限の無い呼び出し元へ存在情報を漏らさないよう、カタログ照会を要する検査は行わない）:
 /// - `USING <ident>` が `hnsw`・`gin`・`btree` 以外 → `0A000`（`FeatureNotSupported`）。
-///   `USING btree` は省略時と同一のスカラー宣言（INDEX-9、Issue #1617）。
-/// - `USING gin`（Issue #2206・INDEX-8）: 列の直後の演算子クラスは `jsonb_ops`（省略時）・
-///   `jsonb_path_ops` の完全一致（大文字小文字不問）で、未知の名前は `42704`。列が複数・式要素・
-///   `UNIQUE`・`WHERE`・`COLLATE` は `0A000`。列の JSONB 型の検査はカタログ段が担う。
-/// - `USING hnsw` なのに列が複数 → `0A000`。
-/// - 列リストの要素: 式（`((<式>))`・関数呼び出し形 `(f(col))`）は先読み検査で集計 `42803`・
-///   ウィンドウ `42P20`・部分クエリ／SRF `0A000`、決定性検査で非決定式 `42P17`・組み込み以外の
-///   関数 `0A000`。通過した式は最終ゲートで `UNIQUE`／hnsw／`COLLATE` との組み合わせだけ
-///   `0A000`、それ以外は実行段の束縛へ渡す（INDEX-10、Issue #1647・#1648）。リテラルは `0A000`。
-/// - 部分索引の `WHERE` 句 → `0A000`。
-/// - 列リストに重複する列名 → `42601`。列数上限超過 → `54000`。
+///   `USING btree` は省略時と同一のスカラー宣言。
+/// - `USING gin`: 演算子クラスは `jsonb_ops`（省略時）・`jsonb_path_ops` の完全一致（大文字小文字不問）で、
+///   未知の名前は `42704`。列が複数・式要素・`UNIQUE`・`WHERE`・`COLLATE` は `0A000`。列の JSONB 型の検査はカタログ段。
+/// - `USING hnsw` なのに列が複数 → `0A000`。`WITH (m = n, ef_construction = n)` は [`parse_index_with_options`]
+///   が読む（範囲外・未知・重複は `22023`、HNSW 以外は `0A000`）。
+/// - 列リストの式要素（`((<式>))`・関数呼び出し形 `(f(col))`）: 先読み検査で集計 `42803`・ウィンドウ `42P20`・
+///   部分クエリ／SRF `0A000`、決定性検査で非決定式 `42P17`・組み込み以外の関数 `0A000`。通過した式は最終ゲートで
+///   `UNIQUE`／hnsw／`COLLATE` との組み合わせだけ `0A000`、それ以外は実行段の束縛へ渡す。リテラルは `0A000`。
+/// - 部分索引の `WHERE` 句 → `0A000`。列名の重複 → `42601`。列数上限超過 → `54000`。
+/// - `UNIQUE` は `CREATE` 直後のみ受理。`UNIQUE` かつ `USING hnsw`／`COLLATE` → `0A000`。
 ///
-/// - `UNIQUE` は `CREATE` 直後のみ受理（Issue #1616・INDEX-9）。`UNIQUE` かつ `USING hnsw`／
-///   `COLLATE` → `0A000`。
-///
-/// - `USING hnsw` の `WITH (m = n, ef_construction = n)` は [`parse_index_with_options`] が読む
-///   （SQL-33 (5)、Issue #2029。範囲外・未知・重複は `22023`、HNSW 以外は `0A000`）。
-///
-/// `CONCURRENTLY`／`INCLUDE`／
-/// `ASC|DESC`／opclass・スキーマ修飾名・`$n` 等は、いずれも期待するトークン列と
-/// 一致しないため `expect_*` ヘルパー経由で構造的に `42601` へ落ちる。
-///
-/// NoSQL 表層（`wire-server` の `http/query/ddl.rs`）が JSON の `create_index` を
-/// トークン列へ写像したうえで直接呼ぶ公開入口（Issue #2108・NOSQL-19。
-/// `validate_create_table_tokens` と同じ前例）。カタログ照会は行わない。
+/// `CONCURRENTLY`／`INCLUDE`／`ASC|DESC`／opclass・スキーマ修飾名・`$n` 等は、期待するトークン列と一致せず
+/// `expect_*` ヘルパー経由で構造的に `42601` へ落ちる。NoSQL 表層（`wire-server` の `http/query/ddl.rs`）が
+/// JSON の `create_index` をトークン列へ写像したうえで直接呼ぶ公開入口（`validate_create_table_tokens` と同じ前例）。
+/// カタログ照会は行わない。
 pub fn validate_create_index_tokens(
     tokens: &[Token],
 ) -> Result<ValidatedCreateIndex, SqlSurfaceError> {
@@ -23662,8 +23460,7 @@ pub(super) fn is_set_operator_ident(name: &str) -> bool {
 /// （[`starts_with_select_after_parens`] を後続スライスへ適用）。単に次が `(`
 /// であることのみを条件にすると、`union(score)`（宣言的 UDF・組み込み関数の
 /// 呼び出し）の呼び出し括弧まで集合演算の枝開始と誤検出し、UDF 呼び出しが
-/// 集合演算枝の解析経路（`Computed` 投影項目を拒否する）に誤って回されてしまう
-/// （Issue #929 最終レビュー指摘の回帰）。
+/// 集合演算枝の解析経路（`Computed` 投影項目を拒否する）に誤って回されてしまう。
 pub(super) fn set_operator_is_followed_by_branch(tokens: &[Token], op_idx: usize) -> bool {
     let branch_starts_at = |idx: usize| -> bool {
         match tokens.get(idx) {
@@ -23684,22 +23481,14 @@ pub(super) fn set_operator_is_followed_by_branch(tokens: &[Token], op_idx: usize
     }
 }
 
-/// 文頭の `(` の連なり（集合演算の括弧入れ子。実際の入れ子上限
-/// （[`MAX_SET_OP_PAREN_DEPTH`]。超過は `54000`）は構文解析側
-/// （[`parse_set_primary`]）が別途検証する）を読み飛ばした先が `SELECT`
-/// キーワードかどうかを判定する。読み飛ばす `(` の個数に上限を設けない
-/// （PR #1105 レビュー指摘対応: 従来は検出専用に小さい固定上限
-/// （`MAX_SET_OP_PAREN_DEPTH + 1`）で打ち切っていたため、それを超える深さの
-/// 括弧入れ子（例: `SELECT a FROM t UNION (((((((SELECT b FROM u)))))))`）が
-/// 集合演算として検出されず、`parse_set_primary` の入れ子上限検査
-/// （`54000`）に到達する前に無関係な分類〔`42601`〕へ落ちていた。この走査
-/// 自体はトークン列の長さ〔`tokens.len()`〕で有界な単純な線形走査であり、
-/// 追加のアロケーションも行わないため上限を設けなくても無制限リソース確保
-/// にはならない〔security.md「不安全な設計」の対象外〕。UDF・組み込み関数
-/// 呼び出し形〔`union(score)` 等〕を誤って集合演算と検出しない既存の保証
-/// （呼び出し元 [`set_operator_is_followed_by_branch`] のドキュメンテーション
-/// コメント参照）はこの変更で緩めない——`(` の連なりの先が `SELECT` に
-/// 到達しない限り `false` を返す判定方式自体は変えていない）。
+/// 文頭の `(` の連なり（集合演算の括弧入れ子）を読み飛ばした先が `SELECT` キーワードかどうかを判定する。
+/// 入れ子の上限（[`MAX_SET_OP_PAREN_DEPTH`]。超過は `54000`）は構文解析側（[`parse_set_primary`]）が
+/// 別途検証するため、読み飛ばす `(` の個数には上限を設けない（設けると、それを超える深さの括弧入れ子が
+/// 集合演算として検出されず、`54000` に到達する前に無関係な `42601` へ落ちる）。走査はトークン列の長さ
+/// （`tokens.len()`）で有界な線形走査で追加のアロケーションも行わないため、無制限リソース確保にならない。
+/// `union(score)` のような UDF・組み込み関数の呼び出し形を集合演算と誤検出しない保証（呼び出し元
+/// [`set_operator_is_followed_by_branch`] の doc 参照）は、`(` の連なりの先が `SELECT` に到達しない限り
+/// `false` を返す判定方式で保たれる。
 fn starts_with_select_after_parens(tokens: &[Token]) -> bool {
     let mut i = 0usize;
     while matches!(tokens.get(i), Some(Token::Punct('('))) {
@@ -25570,28 +25359,15 @@ fn parse_set_branch(
         Vec::new()
     };
 
-    // `LIMIT` は枝の中では拒否しない: 全体 `LIMIT n`（任意。`parse_set_operation`
-    // が消費する）が構文上「最後の枝の直後」に置かれるため、最後の枝を解析した
-    // 直後の位置に `LIMIT` が残っていることは正当な形である。ここで拒否すると
-    // 正当な全体 `LIMIT` まで `42601` にしてしまう。枝の中の `LIMIT`（例:
-    // `SELECT ... LIMIT 1 UNION SELECT ...`）は、この位置で消費されずに残った
-    // トークン列が後続の演算子照合（`UNION`／`INTERSECT`／`EXCEPT`）にも
-    // `parse_set_operation` の末尾 `expect_end_of_statement` にも一致しないため、
-    // 結局は同じ `42601` へ自然に落ちる（`limit_inside_branch_is_rejected` で固定）。
+    // `LIMIT`／`OFFSET`／括弧なしの `ORDER BY` は枝の中では拒否しない: 全体の `LIMIT n`・`OFFSET m`・
+    // `ORDER BY`（いずれも `parse_set_operation` が消費する）は構文上「最後の枝の直後」に置かれるため、
+    // 最後の枝の直後に残っているのは正当な形で、拒否すると正当な全体指定まで `42601` になる。
+    // 最後以外の枝の中のそれら（例: `SELECT ... LIMIT 1 UNION SELECT ...`）は、消費されずに残った
+    // トークン列が後続の演算子照合にも `parse_set_operation` 末尾の `expect_end_of_statement` にも
+    // 一致せず、自然に `42601` へ落ちる（`limit_inside_branch_is_rejected` で固定）。
     //
-    // `OFFSET` も `LIMIT` と同じく全体 `OFFSET m`（`parse_set_operation` が消費する）が
-    // 最後の枝の直後に置かれる正当な形のため、ここでは拒否しない（枝の中の `OFFSET` は
-    // `LIMIT` と同様に後続の検査で `42601` へ落ちる）。Issue #1796。
-    //
-    // 括弧なしの `ORDER BY` も `LIMIT`／`OFFSET` と同じく、最後の枝の直後に置かれた場合は
-    // 集合演算全体のソートキーとして `parse_set_operation` が消費する（Issue #3266）。
-    // 最後以外の枝の直後の `ORDER BY` は、`parse_set_operation` が読んだ後に演算子が残り
-    // `expect_end_of_statement` が `42601` にする（枝の句と誤解釈しない）。
-    //
-    // `GROUP BY`／`USING PLAN`／`DISTINCT` はいずれも
-    // 集合演算の文法上どの位置にも現れ得ないため、ここで拒否しなくても
-    // 同じ理由で最終的に `expect_end_of_statement` が `42601` に落とす。
-    // ただし早期に拒否した方が構造的に読みやすいため、明示的に残す。
+    // `GROUP BY`／`USING PLAN`／`DISTINCT` は集合演算の文法上どの位置にも現れ得ず、拒否しなくても
+    // 同じ理由で最終的に `42601` に落ちるが、早期に拒否した方が構造的に読みやすいため明示的に残す。
     let has_group_by = matches!(p.peek(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("GROUP"))
         && matches!(p.tokens.get(p.pos + 1), Some(Token::Keyword(Keyword::By)));
     if has_group_by || p.peek_ident_matches("USING") || p.peek_ident_matches("DISTINCT") {
@@ -28440,26 +28216,11 @@ pub fn validate_sql(sql: &str, lookup: &impl TableLookup) -> Result<Statement, S
     validate_sql_tokens(&tokens, lookup)
 }
 
-/// [`validate_sql`] の本体（Issue #939・WIRE-17。COPY プロトコル対応の一環）。
-/// トークン列を受け取ることで、`COPY (<SELECT>) TO STDOUT`
-/// （[`validate_copy_to_tokens`]）の内側 SELECT のように、外側の許可リストが
-/// 括弧で括り出した部分トークン列を再トークナイズせずに検証できる
-/// （`validate_insert_tokens`・Issue #485 と同じ「トークン列を受け取る本体 /
-/// 文字列を受け取り委譲する公開 API」という分割方針）。`validate_sql` は本関数へ
-/// 委譲するだけで挙動・エラー契約は分割前と不変。
-///
-/// `sql::params`（Issue #935・WIRE-12。拡張クエリプロトコルの `$n` 束縛）も、Bind 時に
-/// `Token::Param` を実値のトークンへ置換したトークン列を SQL テキストを経由せず
-/// この関数へ渡し、[`validate_sql`] と同一の判定順序・エラー分類を再利用する。
-/// `sql::view::resolve_from`・`sql::cte::resolve_relation` いずれの名前解決
-/// 結果（[`super::view::Resolved`]）からも、広域取得クエリ自身の形（射影・
-/// `WHERE`・`LIMIT`・`OFFSET`・ウィンドウ項目）を合成して [`ValidatedScan`] を
-/// 組み立てる唯一の実装（TABLE-18・TASK-205、TASK-213・Issue #928、
-/// SQL-30・TASK-214・Issue #930）。ビュー経由・CTE 経由のいずれの参照も
-/// 畳み込み後は完全に同じ形になり、束縛・実行・RLS 適用はすべて既存経路を
-/// そのまま通る（第 2 の実行器を作らない設計）。`window_items` が参照する列
-/// （PARTITION BY／ORDER BY／集計引数）も、通常の投影・WHERE と同じく
-/// ビュー・CTE の公開列集合の範囲内であることを検査する。
+/// `sql::view::resolve_from`・`sql::cte::resolve_relation` いずれの名前解決結果（[`super::view::Resolved`]）からも、
+/// 広域取得クエリ自身の形（射影・`WHERE`・`LIMIT`・`OFFSET`・ウィンドウ項目）を合成して [`ValidatedScan`] を
+/// 組み立てる唯一の実装。ビュー経由・CTE 経由のいずれの参照も畳み込み後は同じ形になり、束縛・実行・RLS 適用は
+/// 既存経路をそのまま通る（第 2 の実行器を作らない）。`window_items` が参照する列（PARTITION BY／ORDER BY／集計引数）も、
+/// 通常の投影・WHERE と同じくビュー・CTE の公開列集合の範囲内であることを検査する。
 #[allow(clippy::too_many_arguments)]
 fn build_scan_from_resolved(
     table_name: String,
@@ -28801,6 +28562,13 @@ fn buffered_aggregate_outer(
     }
 }
 
+/// [`validate_sql`] の本体。トークン列を受け取ることで、`COPY (<SELECT>) TO STDOUT`（[`validate_copy_to_tokens`]）の
+/// 内側 SELECT のように、外側の許可リストが括弧で括り出した部分トークン列を再トークナイズせずに検証できる
+/// （`validate_insert_tokens` と同じ「トークン列を受け取る本体 / 文字列を受け取り委譲する公開 API」という分割）。
+/// `validate_sql` は本関数へ委譲するだけで、挙動・エラー契約は同じ。
+///
+/// `sql::params`（拡張クエリプロトコルの `$n` 束縛）も、Bind 時に `Token::Param` を実値のトークンへ置換した
+/// トークン列を SQL テキストを経由せずこの関数へ渡し、[`validate_sql`] と同一の判定順序・エラー分類を再利用する。
 pub(crate) fn validate_sql_tokens(
     tokens: &[Token],
     lookup: &impl TableLookup,
@@ -29202,7 +28970,7 @@ fn materialized_cte_statement(
 ) -> Option<Statement> {
     let def = ctes.get(idx)?;
     // 序数 `ORDER BY`（`ORDER BY 1`）は評価後射影形の外側が解決できず後段で `42601` になる
-    // ため、具体化を選ぶ前にインライン展開へ戻す（結果は等しい。Issue #1860 レビュー指摘）。
+    // ため、具体化を選ぶ前にインライン展開へ戻す（結果は等しい）。
     if let MainShape::Scan(shape) = &main {
         if shape
             .order_keys
@@ -29245,11 +29013,11 @@ fn materialized_cte_statement(
     let body_table = body.table_name().to_string();
     // 列別名つき CTE／ビュー越しの本文は、`build_scan_from_resolved` が公開名を基底表の物理列名へ
     // 書き換えた後の投影で判定する（未解決の `def.body.projection` は別名のままで、基底表の
-    // `unevaluable_columns` と一致しない。Issue #1860 レビュー指摘）。
+    // `unevaluable_columns` と一致しない）。
     let body_projection = body.projection.clone();
     // `SELECT *` が先行 CTE／ビューの重複公開列を継承する本文は、解決後の投影で初めて重複が
     // 現れる（`SELECT *` 自体は `def.body.projection` 上では重複を持たない）。具体化後の
-    // 外側の列名解決が `42702` になるため、インライン展開へ戻す（Issue #1860 レビュー指摘）。
+    // 外側の列名解決が `42702` になるため、インライン展開へ戻す。
     if projection_has_duplicate_names(&body_projection) {
         return None;
     }
@@ -29343,7 +29111,7 @@ fn materialized_cte_statement(
             // `i64::MAX` 超の行 id でも `22003` にならない。ただしインライン展開との型公告の差
             // （`SUM`／`AVG(id)` の精度等）を避けるため、素通し射影（`*`・列名のみ）以外で `id` を
             // 読みうる外側は、列別名で名前を追えない場合も含め現状は安全側でインライン展開へ戻す
-            // （Issue #1860 レビュー指摘。この回避の撤去は別判断）。
+            // （この回避の撤去は別判断）。
             let exposes_id = match &body_projection {
                 Projection::All => true,
                 Projection::Columns(names) => names.iter().any(|n| n.eq_ignore_ascii_case("id")),
@@ -30352,40 +30120,22 @@ fn validate_with_statement(
     // `WITH TIES` 拒否を含む）。再帰 CTE の主クエリ（Issue #1870）と共有する。
     let (main, main_table_name) = parse_with_main(main_src, limits)?;
 
-    // 参照されない CTE も含め、すべての定義本文を検証する（決定性・
-    // fail-closed のため。構造検証・存在確認を省略しない）。
-    // 上限カウンタ（`ResolveBudget`）は「1 回のトップレベル呼び出し
-    // （1 つの CTE 定義の事前検証、または主クエリの解決）」ごとに
-    // 新規生成する（`cte::MAX_CTE_REFERENCES` のドキュメント参照。
-    // Issue #928 レビュー指摘）。文全体で 1 つのカウンタを使い回すと、
-    // このループが各定義のチェーンを再帰的に辿るたびに参照回数が
-    // 名前ごとではなく呼び出し回数分累積し、定義数・連鎖の深さの
-    // どちらも上限内の有効なクエリを誤って `54000` で拒否する。
-    // 連鎖の深さは `MAX_CTE_NESTING_DEPTH` で呼び出しごとに独立して
-    // 上限が掛かるため、リセットしても DoS 対策としての上限は失われない。
+    // 参照されない CTE も含め、すべての定義本文を検証する（決定性・fail-closed のため）。
+    // 上限カウンタ（`ResolveBudget`）は 1 回のトップレベル呼び出し（1 つの CTE 定義の事前検証、または
+    // 主クエリの解決）ごとに新規生成する（`cte::MAX_CTE_REFERENCES` の doc 参照）。文全体で共有すると、
+    // 各定義のチェーンを再帰的に辿るたびに参照回数が名前ごとではなく呼び出し回数分累積し、上限内の有効な
+    // クエリを `54000` で誤って拒否する。連鎖の深さは `MAX_CTE_NESTING_DEPTH` で呼び出しごとに上限が
+    // 掛かるため、リセットしても DoS 対策の上限は失われない。
     //
-    // `resolve_relation` は `def.body.table_name`（FROM）の名前解決
-    // 連鎖だけを検証し、`def` 自身の射影・`WHERE`（`compose` が本来
-    // 適用する `check_columns_within_view`）は「他の CTE・主クエリから
-    // 参照され `compose` を通る」場合にしか検証されない。参照されない
-    // leaf CTE はどこからも `compose` されないため、FROM 解決結果
-    // （`resolved` の公開列集合）に対して `def` 自身の射影・`WHERE` を
-    // ここで明示的に検証しないと、先行 CTE が非公開列を隠していても
-    // 参照されない後続 CTE がそれを射影・条件に使う文を通してしまう
-    // （Issue #928 レビュー指摘: Codex P1・Cursor Bugbot Low、同一欠陥）。
+    // `resolve_relation` は `def.body.table_name`（FROM）の名前解決連鎖だけを検証し、`def` 自身の射影・
+    // `WHERE` は他の CTE・主クエリから参照されて `compose` を通る場合にしか検証されない。参照されない
+    // leaf CTE は `compose` されないため、FROM 解決結果（`resolved` の公開列集合）に対して定義自身の
+    // 射影・`WHERE` をここで検証する（先行 CTE が隠した非公開列を未参照の後続 CTE が使う文を通さない）。
     //
-    // `resolved` の公開列集合が `None`（`Resolved::Table` か、連鎖の
-    // どの段も列を絞り込んでいない `Resolved::View { view_columns: None,
-    // .. }`）の場合、実テーブル直下の列存在検査は通常
-    // `sql::parser::bind` に委ねている（`sql::view::resolve_from` の
-    // 同種コメント参照）。これは**参照される** CTE・VIEW には妥当
-    // （最終的に `ValidatedScan` へ畳み込まれ bind を通る）だが、
-    // どこからも参照されない leaf CTE は bind に到達しないため、
-    // ここで実テーブルのスキーマへ問い合わせて代わりに検証する
-    // （PR #1100 追加レビュー指摘: Codex P1・Cursor Bugbot Low）。
-    // `TableLookup::table_columns` の既定実装は `Ok(None)`（検査省略・
-    // 後方互換）を返すため、これに対応しない `TableLookup` 実装
-    // （テスト用モック等）は無変更のまま今まで通り動作する。
+    // 公開列集合が `None`（実テーブル直下、または連鎖のどの段も列を絞っていない VIEW）の場合、列存在検査は
+    // 通常 `sql::parser::bind` に委ねる（`sql::view::resolve_from` 参照）が、未参照の leaf CTE は bind に
+    // 到達しないため、実テーブルのスキーマへ問い合わせて検証する。`TableLookup::table_columns` の既定実装は
+    // `Ok(None)`（検査省略）なので、未対応の実装（テスト用モック等）は無変更で動作する。
     let dm_exposed = validate_cte_definitions(&ctes, lookup, limits)?;
     // SQL-62・Issue #1862: 主クエリが tail CTE（本文に `ORDER BY`／`LIMIT`／`OFFSET`）を直接
     // 参照する最上位 SELECT は、`[NOT] MATERIALIZED` の指定によらず具体化経路で評価する。
@@ -31569,29 +31319,17 @@ fn scan_statement_from_resolved(
     Ok(Statement::Scan(scan))
 }
 
-/// 通常 SELECT・集計 SELECT（`GROUP BY` の有無いずれも）・`SELECT DISTINCT`
-/// の脱糖形・広域取得（ビュー展開後の形を含む）の共有振り分け（TASK-166・
-/// SQL-13／TASK-167・SQL-14／SQL-25 (c)・TASK-209／Issue #454 の先読み判定と
-/// パースを 1 箇所へ集約したもの。Issue #922・SQL-27）。`tokens` の先頭は
-/// `SELECT` キーワードであることが前提（呼び出し元が
-/// `matches!(tokens.first(), Some(Token::Keyword(Keyword::Select)))` を
-/// 確認済みであること。違反時の挙動は各内部パーサーの構文エラーに委ねる）。
-/// 戻り値は常に [`Statement::Select`]・[`Statement::Aggregate`]・
-/// [`Statement::Scan`] のいずれか（[`Statement::SetSearchMode`]・
-/// [`Statement::CreateFunction`]・[`Statement::Explain`] を返すことはない）。
+/// 通常 SELECT・集計 SELECT（`GROUP BY` の有無いずれも）・`SELECT DISTINCT` の脱糖形・広域取得
+/// （ビュー展開後の形を含む）の共有振り分け。`tokens` の先頭は `SELECT` キーワードであること
+/// （呼び出し元が確認済み。違反時の挙動は各内部パーサーの構文エラーに委ねる）。
+/// 戻り値は常に [`Statement::Select`]・[`Statement::Aggregate`]・[`Statement::Scan`] のいずれか。
 ///
-/// [`validate_sql_tokens`] の非 EXPLAIN 経路と `EXPLAIN`（[`ExplainTarget`]）
-/// の両方がこの関数を呼ぶことで、`EXPLAIN` の対象拡大が既存の判定順序
-/// （`42601` → `42P01` → 束縛エラー）を変えないことを構造的に保証する
-/// （第 2 の実装を持たない）。
+/// [`validate_sql_tokens`] の非 EXPLAIN 経路と `EXPLAIN`（[`ExplainTarget`]）の両方がこの関数を呼ぶため、
+/// `EXPLAIN` の対象拡大が既存の判定順序（`42601` → `42P01` → 束縛エラー）を変えない（第 2 の実装を持たない）。
 ///
-/// `subquery_ctx`（Issue #927・SQL-29 (a)・TASK-213）は集計 SELECT・広域取得
-/// （検索 SELECT・`SELECT DISTINCT` は非対応のまま）の `WHERE` に
-/// `IN (SELECT ...)`／`EXISTS (SELECT ...)` を許可するかどうか
-/// （`None`＝不許可）。`sql::allowlist::validate_sql_tokens_impl`（トップレベル
-/// の読み取り SELECT／集計 SELECT）は自身が受け取った値をそのまま渡し、
-/// `EXPLAIN` 経由の呼び出しは常に `None` を渡す（`docs/design/sql-subquery.md`
-/// 参照。`EXPLAIN` はサブクエリを許可する文脈に含めない）。
+/// `subquery_ctx` は集計 SELECT・広域取得（検索 SELECT・`SELECT DISTINCT` は非対応）の `WHERE` に
+/// `IN (SELECT ...)`／`EXISTS (SELECT ...)` を許可するか（`None`＝不許可）。トップレベルの呼び出しは受け取った
+/// 値をそのまま渡し、`EXPLAIN` 経由は常に `None`（`docs/design/sql-subquery.md`）。
 fn validate_select_statement(
     tokens: &[Token],
     lookup: &impl TableLookup,
@@ -32199,9 +31937,8 @@ pub fn validate_insert(
     lookup: &impl TableLookup,
     mode: LedgerMode,
 ) -> Result<ValidatedInsert, SqlSurfaceError> {
-    // Issue #997・オーナー判断の改訂（2026-09-27、汎用 RDB との整合）: 既定は
-    // 上限なし（`None`）。`MAX_INSERT_ROWS_PER_STATEMENT`（旧既定値）は
-    // `wire-server` の `--max-insert-rows` で明示指定しない限りもう使わない。
+    // 既定は上限なし（`None`）。`wire-server` の `--max-insert-rows` で明示指定しない限り
+    // `MAX_INSERT_ROWS_PER_STATEMENT` は使わない。
     validate_insert_with_limit(sql, lookup, mode, None)
 }
 
@@ -32447,28 +32184,15 @@ pub(crate) fn parse_param_inference_expr(
     Ok(parsed)
 }
 
-/// TRUNCATE 文をトークン化し、許可リスト形式で構造検証してから、`lookup` を
-/// 通じて対象テーブルがカタログに実在するかを確認する（SQL-22、TASK-193 の
-/// 公開 API）。`validate_insert` と全く同じ設計（構造検証のみを担当し、意味論
-/// 検証・実行本体は呼び出し元 `sql::exec::execute_truncate` へ委譲する）。
+/// 先頭 2 トークンが文脈的キーワード `CREATE`／`TABLE`（大文字小文字不問。statement 先頭という文脈でのみ
+/// キーワードとして判定する）に一致するかを判定する。`core.rs::EngineCore::parse_tokens` が
+/// [`validate_create_table_tokens`]（構造検証のみ・カタログ照会なし）へ分岐するために使う。
 ///
-/// 検証順序は決定的（同一入力には常に同一の [`SqlSurfaceError`] を返す）。
-/// `operation_id` 必須化ガード（`mode.require`。TASK-92・RECOVER-1）を含む段階構成の
-/// 詳細は `recovery::required_op_id` モジュールドキュメント参照。
-/// 先頭 2 トークンが文脈的キーワード `CREATE`／`TABLE`（大文字小文字を区別しない。
-/// `is_create_function_statement`〔`validate_sql_tokens`〕と同じ「statement 先頭
-/// という文脈でのみキーワードとして判定する」方針）に一致するかを判定する
-/// （SQL-23・TASK-202、Issue #899）。`core.rs::EngineCore::parse_tokens` が
-/// [`validate_create_table_tokens`]（構造検証のみ・カタログ照会なし）へ分岐
-/// するために使う。`parse_tokens` は本関数（構造検証のみ・カタログ照会なし）を
-/// DDL 実行権限ゲートより先に実行するため、不正な構文は権限の有無に関わらず
-/// 常に構文エラー（`42601`）になる。DDL 実行権限ゲート
-/// （`sql::ddl::require_ddl_permission`）は `DROP TABLE` と同じく
-/// `execute_parsed_in_session` の `ParsedSql::CreateTable` 分岐が、カタログ照会を
-/// 含む実行本体より前に適用する——構文検証を通過した文に限り、未許可の主体は
-/// テーブルが存在するかに関わらず同じ `InsufficientPrivilege`（`42501`）のみを
-/// 受け取り、その情報を一切観測できない（fail-closed。`sql::ddl` モジュール
-/// ドキュメント参照）。
+/// 構造検証は DDL 実行権限ゲートより先に走るため、不正な構文は権限の有無に関わらず `42601` になる。
+/// 権限ゲート（`sql::ddl::require_ddl_permission`）は `execute_parsed_in_session` の `ParsedSql::CreateTable`
+/// 分岐が、カタログ照会を含む実行本体より前に適用する。構文検証を通過した文に限り、未許可の主体はテーブルの
+/// 存在に関わらず同じ `InsufficientPrivilege`（`42501`）のみを受け取り、存在情報を観測できない
+/// （fail-closed。`sql::ddl` のモジュールドキュメント参照）。
 pub(crate) fn is_create_table_statement(tokens: &[Token]) -> bool {
     matches!(tokens.first(), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("CREATE"))
         && matches!(tokens.get(1), Some(Token::Ident(name)) if name.eq_ignore_ascii_case("TABLE"))
@@ -32592,6 +32316,12 @@ pub(crate) fn parse_index_predicate_text(
     Ok(predicates)
 }
 
+/// TRUNCATE 文をトークン化し、許可リスト形式で構造検証してから、`lookup` を通じて対象テーブルが
+/// カタログに実在するかを確認する公開 API。構造検証のみを担当し、意味論検証・実行本体は呼び出し元
+/// `sql::exec::execute_truncate` へ委譲する（`validate_insert` と同じ設計）。
+///
+/// 検証順序は決定的（同一入力には常に同一の [`SqlSurfaceError`]）。`operation_id` 必須化ガード
+/// （`mode.require`）を含む段階構成は `recovery::required_op_id` のモジュールドキュメント参照。
 pub fn validate_truncate(
     sql: &str,
     lookup: &impl TableLookup,
@@ -33672,29 +33402,20 @@ struct ParsedUpdateShape {
     partitioned: Option<crate::sql::partitioned::PartitionedClause>,
 }
 
-/// 許可形状の構造判定を通過した述語つき `UPDATE` 文（SQL-19、TASK-192）。
-/// [`ValidatedUpdate`]（単一行・id 指定形）とは別 variant として扱う
-/// （[`ValidatedUpdateForm`] 参照）。本モジュールが保証するのはここまでの
-/// 構造情報のみで、列名・値・述語の意味論的妥当性は検証しない
-/// （`sql::parser::bind_update_form` の責務）。
+/// 許可形状の構造判定を通過した述語つき `UPDATE` 文。
+/// [`ValidatedUpdate`]（単一行・id 指定形）とは別 variant（[`ValidatedUpdateForm`] 参照）。ここで保証するのは
+/// 構造情報のみで、列名・値・述語の意味論的妥当性は検証しない（`sql::parser::bind_update_form` の責務）。
 ///
-/// 受理する形は `UPDATE <table> SET <col> = <lit>[, <col> = <lit>]* WHERE
-/// <述語>[ AND <述語>]* USING OPERATION_ID '<id>' [;]`（`<述語>` は `SELECT` の
-/// `WHERE` と同一形状。[`WherePredicate`]）。`WHERE` 句自体の省略は本モジュールの
-/// `expect_keyword(Keyword::Where)` が構造的に拒否する（`42601`）ため本型は
-/// 構築されない。`WHERE` 句が存在して中身が `visible()` 単独・恒真形の場合も
-/// 許可リスト・束縛とも受理する（SQL-36・SQL-41、Issue #1744。対象は自テナントの
-/// 可視行で、影響行数上限は実行段が判定する）。
+/// 受理する形は `UPDATE <table> SET <col> = <lit>[, <col> = <lit>]* WHERE <述語>[ AND <述語>]* USING OPERATION_ID '<id>' [;]`
+/// （`<述語>` は `SELECT` の `WHERE` と同一形状。[`WherePredicate`]）。`WHERE` 句の省略は
+/// `expect_keyword(Keyword::Where)` が `42601` で拒否するため本型は構築されない。`WHERE` の中身が
+/// `visible()` 単独・恒真形の場合は許可リスト・束縛とも受理する（対象は自テナントの可視行で、影響行数上限は実行段が判定する）。
 ///
-/// フィールドは `pub(crate)` のまま公開しない（[`crate::sql::parser::
-/// BoundPredicateUpdate`] と同じ作法）。本型は `validate_update_form_tokens`
-/// 内でのみ構築され、構築前に `mode.require(shape.operation_id.as_ref())`
-/// （`operation_id` 必須化ガード。TASK-92・RECOVER-1）を必ず通す。フィールドを
-/// `pub` にすると、クレート外の呼び出し元が `operation_id: None` を含む値を
-/// この検証を経ずに直接組み立て、`bind_update_form`（同ゲートを再検証しない。
-/// 検証済み入力である本型の契約を信頼する設計）へそのまま渡してガードを
-/// 迂回できてしまう（codex-review 指摘・PR #985）。クレート外からはアクセサー
-/// メソッド経由で読み取る。
+/// フィールドは `pub(crate)` のまま公開しない（[`crate::sql::parser::BoundPredicateUpdate`] と同じ）。本型は
+/// `validate_update_form_tokens` 内でのみ構築され、構築前に `mode.require(shape.operation_id.as_ref())`
+/// （`operation_id` 必須化ガード）を必ず通す。`pub` にすると、クレート外の呼び出し元が `operation_id: None` を含む値を
+/// 検証を経ずに組み立て、同ゲートを再検証しない `bind_update_form` へ渡してガードを迂回できてしまう。
+/// クレート外からはアクセサーメソッド経由で読み取る。
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ValidatedPredicateUpdate {
@@ -35066,10 +34787,9 @@ mod tests {
         }
     }
 
-    // codex-review P0・PR #210 指摘の再発防止: `Internal`（`wire_code() ==
-    // "XX000"`）の `client_message()` は redb I/O エラー等の内部詳細
-    // （`detail`）を一切含まない固定文言へ丸めること。`wire-server::simple_query`
-    // は `to_string()` ではなく必ずこちらを使う契約（security.md P0）。
+    // `Internal`（`wire_code() == "XX000"`）の `client_message()` は redb I/O エラー等の内部詳細
+    // （`detail`）を含まない固定文言へ丸める。`wire-server::simple_query` は `to_string()` ではなく
+    // 必ずこちらを使う契約（security.md P0）。
     #[test]
     fn internal_error_client_message_does_not_leak_detail() {
         let err = SqlSurfaceError::Internal {
@@ -35415,10 +35135,9 @@ mod tests {
 
     #[test]
     fn folds_prefix_not_combined_with_postfix_negated_leaf() {
-        // codex-review 実機再現（PR #913）: 後置 NOT（`NOT IN`／`NOT BETWEEN`／
-        // `NOT LIKE`）が既に `WherePredicate::Not(..)` を返すため、前置 `NOT` を
-        // 単純に重ねると `Not(Not(x))` になっていた（三値論理では `x` と等価だが
-        // 「`Not` の内側が `Not` にならない」という構文段の不変条件が崩れる）。
+        // 後置 NOT（`NOT IN`／`NOT BETWEEN`／`NOT LIKE`）は既に `WherePredicate::Not(..)` を返すため、
+        // 前置 `NOT` を単純に重ねると `Not(Not(x))` になる。「`Not` の内側が `Not` にならない」という
+        // 構文段の不変条件を保つ。
         assert_eq!(
             where_predicates_of(
                 "SELECT * FROM documents WHERE NOT lang NOT IN ('ja', 'en') \
@@ -37017,8 +36736,8 @@ mod tests {
         ));
     }
 
-    /// Bugbot 指摘: 括弧付き値式の直後にパス演算子が続く `(d -> 'a') ->> 'b' = 'x'` が
-    /// BOOLEAN グループと誤分類されず、括弧なしと同じ木になる（NOT 前置の経路も含む）。
+    /// 括弧付き値式の直後にパス演算子が続く `(d -> 'a') ->> 'b' = 'x'` は BOOLEAN グループと
+    /// 誤分類されず、括弧なしと同じ木になる（NOT 前置の経路も含む）。
     #[test]
     fn parenthesized_json_path_chain_parses_as_value_group() {
         use crate::sql::udf_call::JsonAccessOp;
@@ -37439,8 +37158,8 @@ mod tests {
 
     // `hint` を列名として使う既存 SQL の後方互換性は
     // `accepts_hint_as_an_ordinary_column_name` / `accepts_hint_as_a_where_equality_column_name`
-    // で検証する（codex-review P1 指摘・AGENTS.md「公開 API・エラー契約の互換性」
-    // 対応。`HINT` は LIMIT 直後の所定位置でのみ文脈依存で認識し、予約語化はしない）。
+    // で検証する（AGENTS.md「公開 API・エラー契約の互換性」。`HINT` は LIMIT 直後の所定位置
+    // でのみ文脈依存で認識し、予約語化はしない）。
 
     // --- 未知テーブル（42P01） -----------------------------------------------
 
@@ -37674,12 +37393,10 @@ mod tests {
         assert_eq!(err.wire_code(), "42601");
     }
 
-    /// `+1`（単項プラス）は `NUMERIC` 列の符号付きリテラル（Issue #885・D6・
-    /// PR #1020 codex-review 指摘対応）を許可リストの構造段で通すために現在は
-    /// 受理し、`InsertLiteral::Number("+1")` へ正規化する（本テストでの
-    /// `catalog_with` は列型を持たないため、非 NUMERIC 列に対する拒否
-    /// （束縛段の型不一致・不正値 `22000`）はここでは検証しない。詳細は
-    /// `expect_literal` のドキュメンテーションコメント参照）。
+    /// `+1`（単項プラス）は `NUMERIC` 列の符号付きリテラルを許可リストの構造段で通すため
+    /// 受理し、`InsertLiteral::Number("+1")` へ正規化する（`catalog_with` は列型を持たないため、
+    /// 非 NUMERIC 列に対する拒否〔束縛段の型不一致・`22000`〕はここでは検証しない。
+    /// `expect_literal` の doc 参照）。
     #[test]
     fn accepts_unary_plus_number_literal_structurally() {
         let lookup = catalog_with(&["documents"]);
@@ -38989,15 +38706,11 @@ mod tests {
 
     #[test]
     fn accepts_upsert_target_column_with_mismatched_case_at_syntax_level() {
-        // `id` は列識別子であり、`ON`/`CONFLICT`/`DO` のような文脈的キーワード
-        // ではない（大文字小文字保存・区別。`parse_on_conflict_clause` の
-        // ドキュメンテーションコメント参照。cursor(Bugbot) 指摘
-        // https://github.com/Fandhe-AI/vector-db/pull/990#discussion_r4075151521）。
-        // 構文段階では任意の識別子を対象列として受理するため（Issue #1074）、
-        // `(ID)`／`(Id)` もここでは受理される。大小文字違いが実在しない列名と
-        // して最終的に `42601` になることは bind 段（`sql::parser`）の結合
-        // テストで固定する（`rejects_upsert_target_column_with_mismatched_case`
-        // 参照）。
+        // `id` は列識別子で、`ON`/`CONFLICT`/`DO` のような文脈的キーワードではない（大文字小文字を
+        // 保存・区別する。`parse_on_conflict_clause` の doc 参照）。構文段階では任意の識別子を
+        // 対象列として受理するため、`(ID)`／`(Id)` もここでは受理される。実在しない列名として
+        // 最終的に `42601` になることは bind 段（`sql::parser`）の結合テスト
+        // （`rejects_upsert_target_column_with_mismatched_case`）で固定する。
         let lookup = catalog_with(&["documents"]);
         for target in ["ID", "Id"] {
             let sql = format!(
@@ -39847,8 +39560,7 @@ mod tests {
 
     #[test]
     fn accepts_delete_statement_with_or_combined_predicate() {
-        // TASK-208・SQL-24（Issue #912）: `OR` 結合は述語つき DELETE の許可形状に
-        // 含まれるようになった（従来は `42601` で拒否していた）。
+        // `OR` 結合は述語つき DELETE の許可形状に含まれる。
         let lookup = catalog_with(&["documents"]);
         let stmt = validate_delete_statement(
             "DELETE FROM documents WHERE lang = 'ja' OR lang = 'en' USING OPERATION_ID 'op-0001'",
@@ -40347,13 +40059,9 @@ mod tests {
 
     #[test]
     fn validate_insert_default_has_no_row_count_cap() {
-        // Issue #997・オーナー判断の改訂（2026-09-27、汎用 RDB との整合）:
-        // `validate_insert`（`max_insert_rows` 未指定＝`None`）は既定で上限を
-        // 持たないため、旧既定値（`MAX_INSERT_ROWS_PER_STATEMENT`＝1,000）を
-        // 超える行数でも構造検証段では拒否されない（BREAKING CHANGE の外部
-        // 観測）。`tests/insert_multi_row.rs` の結合テストは定数値へ依存せず
-        // 「明らかに超過する規模」を使う方針のため、境界値ちょうどの検証は
-        // 本ユニットテストが担う。
+        // `validate_insert`（`max_insert_rows` 未指定＝`None`）は既定で上限を持たないため、
+        // `MAX_INSERT_ROWS_PER_STATEMENT`（1,000）を超える行数でも構造検証段では拒否されない。
+        // `tests/insert_multi_row.rs` は定数値へ依存しないため、境界値ちょうどの検証は本テストが担う。
         let lookup = catalog_with(&["documents"]);
         let rows: Vec<String> = (0..MAX_INSERT_ROWS_PER_STATEMENT + 1)
             .map(|i| format!("({i})"))
@@ -40686,7 +40394,7 @@ mod tests {
         );
     }
 
-    /// `TABLE`／`ONLY` 修飾子の直後の `cascade`／`restrict` は常に表名（レビュー指摘の回帰）。
+    /// `TABLE`／`ONLY` 修飾子の直後の `cascade`／`restrict` は常に表名。
     #[test]
     fn truncate_modifier_followed_by_cascade_word_keeps_it_as_table_name() {
         let op = "USING OPERATION_ID 'op-0001'";
@@ -40928,13 +40636,10 @@ mod tests {
 
     #[test]
     fn with_using_plan_forces_order_by_to_using_plan_variant() {
-        // codex-review P1 指摘対応（PR #266）: 公開 builder が矛盾した
-        // `ValidatedStatement`（`using_plan` は `Some` なのに `order_by` は
-        // `OrderByForm::Distance` のまま）を構築できてしまうと、
-        // `core.rs::EngineCore::execute_sql_in_session` は `using_plan()` の有無
-        // だけで分岐するため、呼び出し元が意図した `order_by` が無言で無視され
-        // 意図しない `USING PLAN` 経路が実行される事故になり得た。`with_using_plan`
-        // が `order_by` を自動的に揃えることを固定する。
+        // 公開 builder が矛盾した `ValidatedStatement`（`using_plan` は `Some` なのに `order_by` は
+        // `OrderByForm::Distance`）を構築できると、`core.rs::EngineCore::execute_sql_in_session` は
+        // `using_plan()` の有無だけで分岐するため `order_by` が無言で無視される。`with_using_plan` が
+        // `order_by` を自動的に揃えることを固定する。
         let stmt = ValidatedStatement::new(
             "documents".to_string(),
             Projection::All,
@@ -41149,12 +40854,9 @@ mod tests {
 
     #[test]
     fn using_and_set_remain_usable_as_table_and_column_identifiers() {
-        // codex-review P1 の回帰テスト: `USING`／`SET` を字句解析段階で無条件に
-        // キーワード化すると、カタログ上有効な識別子（`[A-Za-z_][A-Za-z0-9_]*`）
-        // である `using`／`set` というテーブル名・列名が `FROM`・投影・`ORDER BY`
-        // などの識別子位置で使えなくなる未告知の破壊的変更になる。`USING`／`SET` が
-        // 構文上必須の位置（`LIMIT` 直後・statement 先頭）以外では、従来どおり
-        // `Ident` として通ることを確認する。
+        // `USING`／`SET` を字句解析段階で無条件にキーワード化すると、カタログ上有効な識別子
+        // （`[A-Za-z_][A-Za-z0-9_]*`）の `using`／`set` が識別子位置で使えなくなる。構文上必須の位置
+        // （`LIMIT` 直後・statement 先頭）以外では `Ident` として通ることを確認する。
         let lookup = catalog_with(&["using", "set"]);
 
         // テーブル名としての `using`／`set`（FROM 句の識別子位置）。
@@ -42352,7 +42054,7 @@ mod tests {
         }
     }
 
-    /// `ARRAY[...]`・添字の角括弧内の `,` を項目終端と誤認しない（Issue #1811 レビュー指摘）。
+    /// `ARRAY[...]`・添字の角括弧内の `,` を項目終端と誤認しない。
     #[test]
     fn aggregate_call_detected_after_comma_inside_brackets() {
         for sql in [
@@ -42511,14 +42213,11 @@ mod tests {
 
     #[test]
     fn accepts_select_distinct_column_with_alias_in_group_by_projection() {
-        // PR #1098 レビュー対応（codex/review P1）: `is_distinct_modifier` が
-        // 次トークンを任意の `Ident` とみなして `DISTINCT` 修飾子と誤判定すると、
-        // `distinct` という列名に `AS <alias>` を付けた既存の集計 SELECT リスト
-        // 項目（[`Parser::parse_aggregate_select_item`] が受理する「裸の識別子
-        // ＋ 任意の `AS <alias>`」の形。GROUP BY 対象列として使う場合に現れる）
-        // まで `parse_distinct_shape` へ誤って振り分けられ `42601` で拒否されて
-        // いた。次トークンが `AS` の場合は列名側へ振り分けることで、この形状が
-        // 引き続き受理されることを固定する。
+        // `is_distinct_modifier` が次トークンを任意の `Ident` とみなして `DISTINCT` 修飾子と
+        // 判定すると、`distinct` という列名に `AS <alias>` を付けた集計 SELECT リスト項目
+        // （[`Parser::parse_aggregate_select_item`] が受理する形。GROUP BY 対象列で現れる）が
+        // `parse_distinct_shape` へ誤って振り分けられる。次トークンが `AS` の場合は列名側へ
+        // 振り分け、この形状が受理されることを固定する。
         let lookup = catalog_with(&["documents"]);
         let statement = validate_sql(
             "SELECT distinct AS d, COUNT(*) FROM documents GROUP BY distinct",
@@ -42703,13 +42402,10 @@ mod tests {
 
     #[test]
     fn accepts_select_distinct_column_named_as() {
-        // PR #1098 レビュー対応（codex/review P1・Cursor Bugbot 指摘）:
-        // `is_distinct_modifier` が次トークン `Ident("AS")` を常に列名側の目印と
-        // 誤判定すると、列名 `as`（`catalog::validate_identifier` が許可する
-        // 識別子）を対象にした `SELECT DISTINCT as ...` まで列名 `distinct` の
-        // 投影として解釈され `42601` で拒否されていた。`AS` の 1 つ先の
-        // トークンまで見て「別名なし＝列名 as に対する DISTINCT 修飾子」と
-        // 判定することで、この形状が受理されることを固定する。
+        // `is_distinct_modifier` が次トークン `Ident("AS")` を常に列名側の目印と判定すると、
+        // 列名 `as`（`catalog::validate_identifier` が許可する識別子）への `SELECT DISTINCT as ...`
+        // が列名 `distinct` の投影になる。`AS` の 1 つ先まで見て「別名なし＝列名 as に対する
+        // DISTINCT 修飾子」と判定し、この形状が受理されることを固定する。
         let lookup = catalog_with(&["documents"]);
         let statement = validate_sql("SELECT DISTINCT as FROM documents", &lookup)
             .expect("SELECT DISTINCT <column named 'as'> must be accepted");
@@ -42737,15 +42433,10 @@ mod tests {
 
     #[test]
     fn accepts_select_distinct_column_named_as_with_alias() {
-        // PR #1098 レビュー再指摘（codex/review P1）: `is_distinct_modifier` が
-        // `tokens[pos+1]` の `Ident("AS")` を見た時点で `tokens[pos+2]` が
-        // `Ident` なら無条件に「`DISTINCT` 自体が列名」と判定すると、列名 `as`
-        // （`AS` と字句上区別できない）自体に別名を付ける
-        // `SELECT DISTINCT as AS alias FROM t` まで、2 段目の `AS alias` を
-        // 余剰トークンとして `42601` で拒否していた。`tokens[pos+2]` 自体が
-        // さらに `AS` 由来で `tokens[pos+3]` が識別子（真の別名）の場合は
-        // 列名 `as` に対する `DISTINCT` 修飾子と判定することで、この形状が
-        // 受理されることを固定する。
+        // `tokens[pos+1]` が `Ident("AS")` で `tokens[pos+2]` が `Ident` のとき無条件に「`DISTINCT`
+        // 自体が列名」と判定すると、列名 `as` 自体に別名を付ける `SELECT DISTINCT as AS alias FROM t`
+        // の `AS alias` が余剰トークンになる。`tokens[pos+2]` がさらに `AS` 由来で `tokens[pos+3]` が
+        // 真の別名の場合は列名 `as` に対する `DISTINCT` 修飾子と判定し、この形状が受理されることを固定する。
         let lookup = catalog_with(&["documents"]);
         let statement = validate_sql("SELECT DISTINCT as AS alias FROM documents", &lookup)
             .expect("SELECT DISTINCT <column named 'as'> AS <alias> must be accepted");
@@ -44403,10 +44094,8 @@ mod tests {
         }
     }
 
-    /// Cursor Bugbot 指摘（PR #1050）に対する回帰テスト: ちょうど上限数の
-    /// 列を宣言したテーブルへ末尾で表制約 `PRIMARY KEY (...)` を付けても、
-    /// 表制約は `columns` を消費しないため受理される（先頭・中間に置いた
-    /// 場合と対称な挙動になることを固定する）。
+    /// ちょうど上限数の列を宣言したテーブルへ末尾で表制約 `PRIMARY KEY (...)` を付けても、
+    /// 表制約は `columns` を消費しないため受理される（先頭・中間に置いた場合と対称）。
     #[test]
     fn create_table_accepts_trailing_primary_key_constraint_at_max_columns() {
         let cols: Vec<String> = (0..MAX_COLUMN_COUNT)
@@ -44466,7 +44155,7 @@ mod tests {
         for sql in [
             // 超過列が UNIQUE の前。
             format!("CREATE TABLE t ({all}, {extra}, UNIQUE (c0))"),
-            // 超過列が UNIQUE の後ろ（かつ最後の列）。レビュー指摘の再現形。
+            // 超過列が UNIQUE の後ろ（かつ最後の列）。
             format!("CREATE TABLE t ({all}, UNIQUE (c0), {extra})"),
             // 超過列が 2 つの表制約の間。
             format!("CREATE TABLE t ({all}, UNIQUE (c0), {extra}, UNIQUE (c1))"),
@@ -45291,7 +44980,7 @@ mod tests {
         }
     }
 
-    // ---------- 集合演算検出の誤検出防止（Issue #929 最終レビュー指摘の回帰） ----------
+    // ---------- 集合演算検出の誤検出防止 ----------
 
     /// `looks_like_set_operation` は `union`/`intersect`/`except` を
     /// 宣言的 UDF・組み込み関数の呼び出し（`union(score)` のように呼び出し括弧が
@@ -45336,8 +45025,8 @@ mod tests {
         ));
     }
 
-    /// Issue #1191 レビュー指摘: 非予約語 `offset` を列名・別名に持つ枝は paging 句付きと
-    /// 誤認せず、`OFFSET <数値>` のみを paging 句として扱う。
+    /// 非予約語 `offset` を列名・別名に持つ枝は paging 句付きと誤認せず、`OFFSET <数値>` のみを
+    /// paging 句として扱う。
     #[test]
     fn offset_identifier_is_not_treated_as_paging_clause() {
         let limited = |sql: &str| {
@@ -45593,11 +45282,9 @@ mod tests {
 
     #[test]
     fn select_item_named_case_or_null_without_when_is_a_plain_column_reference() {
-        // codex-review P1 指摘対応（Issue #921）: `CASE`／`NULL` を先読み無しで
-        // 常に式のトリガーにすると、既存の列名 `case`／`null` を投影する
-        // `SELECT case, null FROM t` が構文エラー化する破壊的変更になっていた。
-        // `CASE` は直後が `WHEN` のときのみ式として扱い、`NULL` は列名としての
-        // 後方互換を優先して式トリガーに含めない（`parse_select_item` 参照）。
+        // `CASE`／`NULL` を先読み無しで常に式のトリガーにすると、列名 `case`／`null` を投影する
+        // `SELECT case, null FROM t` が構文エラーになる。`CASE` は直後が `WHEN` のときのみ式として
+        // 扱い、`NULL` は列名としての後方互換を優先して式トリガーに含めない（`parse_select_item` 参照）。
         let lookup = catalog_with(&["documents"]);
         let stmt = validate_statement(
             "SELECT case, null FROM documents ORDER BY embedding <=> '[0.1,0.2]' LIMIT 10",
@@ -45614,17 +45301,10 @@ mod tests {
 
     #[test]
     fn call_argument_named_case_or_null_without_when_is_a_plain_column_reference() {
-        // codex-review P1 指摘対応（Issue #921 PR #1101）:
-        // `select_item_named_case_or_null_without_when_is_a_plain_column_reference`
-        // は `parse_select_item` の頂点位置のみを検証しており、`parse_primary_expr`
-        // （関数呼び出し引数・WHERE 式述語などの一般式位置）には先読み無しの
-        // 無条件トリガーが残っていた。既存の VECTOR 列名 `case`／`null` を引数に
-        // 渡す `vec_norm(case)`／`vec_norm(null)` が「列参照として束縛されず
-        // 破壊的変更になる」（`case`）・「構文エラーになる」（実際は
-        // `Expr::Null` へ変換された後 `bind_expr_in` で `0A000` へ落ちる。
-        // `null`）を防ぐ回帰テスト。`vec_norm` は SELECT 式項目の頂点では
-        // `ident '('` 形として `parse_call_expr` を経由するため、
-        // `parse_primary_expr` の `CASE`／`NULL` 分岐を直接踏む。
+        // `parse_primary_expr`（関数呼び出し引数・WHERE 式述語などの一般式位置）でも、`CASE`／`NULL` を
+        // 先読み無しの無条件トリガーにしない。VECTOR 列名 `case`／`null` を引数に渡す
+        // `vec_norm(case)`／`vec_norm(null)` が列参照として束縛されることを確認する（`vec_norm` は
+        // `ident '('` 形として `parse_call_expr` を経由し、`parse_primary_expr` の `CASE`／`NULL` 分岐を直接踏む）。
         let lookup = catalog_with(&["documents"]);
         let stmt = validate_statement(
             "SELECT vec_norm(case), vec_norm(null) FROM documents \
@@ -46352,7 +46032,7 @@ mod tests {
     }
 
     /// 検索形 CASE の結果式にある列名 `case` の直後に演算子があっても、外側の `WHEN` まで
-    /// 先読みして単純形と取り違えない（Issue #3279 のレビュー指摘。従来どおり受理）。
+    /// 先読みして単純形と取り違えない。
     #[test]
     fn searched_case_result_may_use_column_named_case_with_operator() {
         let lookup = catalog_with(&["documents"]);
@@ -46368,7 +46048,7 @@ mod tests {
         ));
     }
 
-    /// 括弧内の列名 `case` は入れ子の CASE と取り違えない（Issue #3279 のレビュー指摘）。
+    /// 括弧内の列名 `case` は入れ子の CASE と取り違えない。
     #[test]
     fn simple_case_operand_may_mention_column_named_case_or_end() {
         let lookup = catalog_with(&["documents"]);
@@ -46621,17 +46301,12 @@ mod tests {
 
     #[test]
     fn accepts_many_definitions_referencing_a_shared_chain_within_documented_limits() {
-        // Issue #928 レビュー指摘の回帰テスト: 定義数（<= MAX_CTE_DEFINITIONS =
-        // 16）・連鎖の深さ（主クエリが参照する d11 の解決は d11→c2→c1→c0→
-        // documents の 4 回のリレー、すなわち MAX_CTE_NESTING_DEPTH = 4 の
-        // 境界ちょうど）のどちらも文書化された上限内に収まる有効なクエリが、
-        // 事前検証ループでの参照回数の誤積算により `54000`（"CTE reference
-        // count exceeds limit"）へ誤って拒否されないことを確認する。
-        // c0..c2 の 3 段連鎖に加え、末尾の c2 を直接参照する d0..d11 の
-        // 12 定義（計 15 定義）を用意する。事前検証ループは各 d_i の FROM を
-        // 独立に解決し（c2→c1→c0 の 3 回の CTE 名マッチ）、ResolveBudget が
-        // 文全体で 1 つに共有されていた旧実装では d_i 12 件分だけで 36 回
-        // （> MAX_CTE_REFERENCES = 32）を消費し誤って拒否されていた。
+        // 定義数（<= MAX_CTE_DEFINITIONS = 16）・連鎖の深さ（d11→c2→c1→c0→documents の 4 回で
+        // MAX_CTE_NESTING_DEPTH = 4 の境界ちょうど）がともに上限内の有効なクエリが、事前検証ループ
+        // での参照回数の誤積算により `54000` で拒否されないことを確認する。c0..c2 の 3 段連鎖に加え
+        // c2 を直接参照する d0..d11 の 12 定義（計 15 定義）を用意する。各 d_i の FROM は独立に
+        // （3 回の CTE 名マッチで）解決され、`ResolveBudget` を文全体で共有すると 36 回
+        // （> MAX_CTE_REFERENCES = 32）になってしまう。
         let lookup = catalog_with(&["documents"]);
         let mut defs = vec!["c0 AS (SELECT id FROM documents)".to_string()];
         for i in 1..3 {
@@ -47007,7 +46682,7 @@ mod tests {
         }
     }
 
-    /// 採番方式（疑似列 `id` なし・実列 `id` 未宣言）の表を模すフェイク（Issue #1875 レビュー指摘）。
+    /// 採番方式（疑似列 `id` なし・実列 `id` 未宣言）の表を模すフェイク。
     struct AllocatedCatalog;
 
     impl TableLookup for AllocatedCatalog {
@@ -47235,12 +46910,10 @@ mod tests {
 
     #[test]
     fn rejects_unreferenced_cte_projecting_column_outside_preceding_ctes_exposed_set() {
-        // Issue #928 レビュー指摘の回帰テスト（Codex P1・Cursor Bugbot Low、
-        // 同一欠陥）: 先行 CTE `x` が `id` のみを公開していても、後続 CTE
-        // `unused` がどこからも参照されない（`compose` を通らない）ことを
-        // 悪用して非公開列を射影・条件に使う文を通してはならない。事前検証
-        // ループは各定義の FROM 解決結果に対して定義自身の射影・`WHERE` も
-        // 検証すること（`check_columns_within_view` 相当）。
+        // 先行 CTE `x` が `id` のみを公開していても、後続 CTE `unused` がどこからも参照されない
+        // （`compose` を通らない）ことを悪用して非公開列を射影・条件に使う文を通してはならない。
+        // 事前検証ループは各定義の FROM 解決結果に対して定義自身の射影・`WHERE` も検証する
+        // （`check_columns_within_view` 相当）。
         let lookup = catalog_with(&["documents"]);
         let err = validate_sql(
             "WITH x AS (SELECT id FROM documents), unused AS (SELECT body FROM x) SELECT * FROM documents LIMIT 10",
@@ -47257,10 +46930,8 @@ mod tests {
         assert_eq!(err.wire_code(), "42703");
     }
 
-    /// `table_columns` を実装するフェイク（PR #1100 追加レビュー指摘の
-    /// 回帰テスト専用）。既存の `FakeCatalog` は `table_columns` 未実装
-    /// （既定実装 `Ok(None)` のまま）で、それらのテストは本回帰の対象外
-    /// （後方互換の確認を兼ねる）。
+    /// `table_columns` を実装するフェイク。既存の `FakeCatalog` は `table_columns` 未実装
+    /// （既定実装 `Ok(None)`）で、後方互換の確認を兼ねる。
     struct SchemaCatalog {
         tables: std::collections::HashMap<&'static str, &'static [&'static str]>,
     }
@@ -47284,12 +46955,9 @@ mod tests {
 
     #[test]
     fn rejects_unreferenced_cte_projecting_unknown_real_table_column() {
-        // PR #1100 追加レビュー指摘の回帰テスト（Codex P1・Cursor Bugbot Low、
-        // 同一欠陥）: 事前検証ループは `Resolved::Table`（FROM が実テーブル）の
-        // 場合に公開列集合を `None` のまま `check_columns_within_view` へ渡して
-        // いたため、実テーブルに存在しない列を射影・条件に使う未参照 CTE も
-        // 検査をすり抜けて受理していた。`TableLookup::table_columns` で実テーブル
-        // のスキーマへ問い合わせて検証すること。
+        // 事前検証ループは `Resolved::Table`（FROM が実テーブル）の場合、公開列集合 `None` のまま
+        // `check_columns_within_view` へ渡すと、実テーブルに存在しない列を使う未参照 CTE が検査を
+        // すり抜ける。`TableLookup::table_columns` で実テーブルのスキーマへ問い合わせて検証する。
         let lookup = SchemaCatalog {
             tables: [("documents", ["id", "body"].as_slice())].into(),
         };
