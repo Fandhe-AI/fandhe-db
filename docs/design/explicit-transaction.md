@@ -2948,7 +2948,7 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 | `null` | `QuotedNull` | PG17 は作成・DML とも成功。本実装は作成が `0A000`、後続の DML は表が無く `42P01`（RFQ は `I`） | PG17 は成功（RFQ `T`）。本実装は `0A000` で RFQ が `E` | 同（public へは作れる） | PG17 は `s` の行 1 と public の行 6 が見える。本実装は `s` に表が無く public の行 6 だけ |
 | `current_date`・`current_timestamp` | `QuotedNull`（値関数語） | `null` と同じ | `null` と同じ | 同 | `null` と同じ |
 
-- 差が出るのは `QuotedNull` になる 3 名（`null`・`current_date`・`current_timestamp`）だけ。`true`・`false`・`user`・`current_user`・`session_user` の 5 名は全節で一致した（8 名のうち残りの 3 名が差の出る名前）。
+- 測った 8 名のうち、`true`・`false`・`user`・`current_user`・`session_user` の 5 名は全節で PG17 と一致し、`QuotedNull` になる `null`・`current_date`・`current_timestamp` の 3 名だけに差が出た。この結論は測った 8 名の範囲に限る。`is_value_function_keyword` の一覧にある残りの 3 語（`current_time`・`localtime`・`localtimestamp`）は未測定で、同じく `QuotedNull` になる見込みだが確かめていない。#3729 で扱いを決めるときの確認事項とする。
 - 差は SCHEMA 配下への作成に限る。public への作成（節 D）と、public の表への DML は PG17 と同じ。
 - `0A000` は autocommit（節 A。RFQ `I`）と Tx 内（節 B・C。RFQ `E`）のどちらでも同じ文言で出る。Tx の DDL 済みか否か（節 B と C）で結果は変わらず、Tx 内の判定が出どころではない。`search_path.rs` の `resolve_creation_name` が `Token::Ident` でない作成名を書き換えず（`None`）、裸の名前のまま実行腕へ届いた作成を `core.rs` の `require_creation_target` が、作成先が SCHEMA のときに固定文言で拒否する（fail-closed）経路と整合する。
 - 節 A の後続の DML が `42P01` になるのは作成が失敗したためで、別の差ではない。
