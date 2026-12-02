@@ -46,6 +46,14 @@ fn session_for(tenant: &str) -> SessionState {
 
 const CREATE_T: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)";
 
+/// 解決テナントを束縛しない、DDL 権限だけのセッション。wire-server の接続は認証後に必ず束縛するため、
+/// engine を直接使う経路でだけ作れる（Issue #3817）。
+fn unbound_session() -> SessionState {
+    let mut session = SessionState::default();
+    session.allow_ddl();
+    session
+}
+
 fn simple<'a>(
     core: &'a EngineCore,
     tenant: &str,
@@ -945,8 +953,10 @@ fn extended_statements_reading_a_dropped_table_fail_with_42p01() {
 
 /// 一時表の経路の準備済み文は版を刻まないため、DDL 済みの Tx の Execute は再 Bind しても拒否される。
 /// 一時表の文が永続表も参照しうるので受理せず拒否したまま（fail-closed）。文言は実態（再 Bind では直らない）に合わせる。
+/// 意図的な拒否（Issue #3817。wire から到達する）。代替は簡易クエリで、同じ文が DDL 済みの Tx でも通ることを末尾で固定する。
 #[test]
-// tracked: #3533
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3817 の実装記録」の (1)
 fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     let (core, _guard) = new_core("sql3551-temp-route");
     let mut session = session_for("alice");
@@ -968,6 +978,100 @@ fn temp_table_route_statement_after_ddl_is_rejected_with_an_accurate_message() {
     assert!(!message.contains("bind it again"), "{message}");
     assert_eq!(txn.status(), TransactionStatus::Failed);
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // 代替: 簡易クエリなら同じ文が DDL 済みの Tx でも通る。
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    simple_ok(&core, "alice", &mut session, &mut txn, CREATE_T);
+    assert_eq!(
+        rows(simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT k FROM tt"
+        )),
+        0
+    );
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+}
+
+/// 解決テナントを束縛しないセッションで Parse した文は、Parse の後に同じ Tx で DDL が入って版が変わると、
+/// Bind・Describe(S) の `refresh_prepared_in_txn` で固定文言の `0A000` になる（Issue #3817。SQL-80 のポインタ）。
+/// 再 Parse の入力（`path_stamp`）が無く、公告済みの列・`$n` と照合できないため（fail-closed の過剰拒否）。
+/// wire-server は認証後に必ず解決テナントを束縛する（`handshake.rs`）ので、この形は wire からは到達しない。
+/// 文言は表名・テナント名・存在の有無を含まない（完全一致で固定する）。
+#[test]
+// intentional: docs/design/explicit-transaction.md
+// 根拠の節: 「#3817 の実装記録」の (3)
+fn unbound_resolution_tenant_statement_parsed_before_ddl_is_rejected_with_a_fixed_message() {
+    const WANT: &str = "feature not supported: cached plan must not change result type or parameter types; re-prepare the statement";
+    let (core, _guard) = new_core("sql3817-unbound-parse");
+    let mut bound = session_for("alice");
+    core.execute_sql_in_session(&ctx("alice"), &mut bound, CREATE_T)
+        .expect("create t");
+    let mut session = unbound_session();
+    let mut txn = core.new_session_transaction();
+    simple_ok(&core, "alice", &mut session, &mut txn, "BEGIN");
+    // 確定済みの表・同じ Tx で作る表・存在しない名前の 3 文。拒否の文言は名前にも存在にも依らない。
+    let on_committed = parse(&core, &session, &txn, "SELECT id FROM t").expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE TABLE made_here (n BIGINT)",
+    );
+    let on_tx_local =
+        parse(&core, &session, &txn, "SELECT n FROM made_here").expect("parse tx-local");
+    // DDL の後の Parse は版が一致するので、拒否は「版が変わった」ことだけに依る。
+    let after_ddl = ext(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "SELECT id FROM t",
+        &[],
+    );
+    assert_eq!(rows(after_ddl.expect("parse after ddl is accepted")), 0);
+    simple_ok(
+        &core,
+        "alice",
+        &mut session,
+        &mut txn,
+        "CREATE INDEX t_body ON t (body)",
+    );
+    let mut seen = Vec::new();
+    for prepared in [on_committed, on_tx_local] {
+        let err = bind(&core, &session, &txn, &prepared, &[]).expect_err("rejected at bind");
+        seen.push((err.wire_code(), err.to_string()));
+    }
+    assert_eq!(seen.len(), 2);
+    for (code, message) in &seen {
+        assert_eq!((*code, message.as_str()), ("0A000", WANT));
+    }
+    // 存在しない名前は Parse 自体が拒否する（簡易クエリと同じ。Parse の段では版の話にならない）。
+    let missing = parse(&core, &session, &txn, "SELECT x FROM no_such_table");
+    assert!(missing.is_err_and(|e| !e.to_string().contains("re-prepare")));
+    simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    // 対照: 解決テナントを束縛したセッションは同じ順序（Parse → DDL → Bind）で受理され、行が返る。
+    let mut other = core.new_session_transaction();
+    let mut bound = session_for("alice");
+    simple_ok(&core, "alice", &mut bound, &mut other, "BEGIN");
+    let prepared = parse(&core, &bound, &other, "SELECT id FROM t").expect("parse");
+    simple_ok(
+        &core,
+        "alice",
+        &mut bound,
+        &mut other,
+        "CREATE INDEX t_body_bound ON t (body)",
+    );
+    let portal = bind(&core, &bound, &other, &prepared, &[]).expect("bound session is accepted");
+    assert_eq!(
+        rows(execute(&core, "alice", &mut bound, &mut other, &portal).expect("execute")),
+        0
+    );
+    simple_ok(&core, "alice", &mut bound, &mut other, "ROLLBACK");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
 /// Issue #3695 レビュー指摘: 一時表を持つセッションの DDL 済みの Tx で、一時表を挿入先にした `INSERT ... SELECT` は
