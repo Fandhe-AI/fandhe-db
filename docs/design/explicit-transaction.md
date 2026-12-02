@@ -695,7 +695,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
   - **#3548・#3549 との統合**: 拡張クエリの Describe は `bind_insert_select` を `writer` なしで呼ぶため、`INSERT ... SELECT` の挿入先スキーマも `describe_schema_overlaid`（重ね見があれば write txn、無ければ確定済み）で読む（内側 SELECT の列導出と同じ読み取り源。確定済みの古い表で束縛すると、同じ Tx の `ADD COLUMN` を `42703` にしてしまう）。`ON CONFLICT ON CONSTRAINT` は Describe（`writer` なし）では重ね見の区間を `0A000` で拒否したまま（索引名の判定を write txn で行えないため。受け皿 #3533）。`dropped` の Tx の Execute は `execute_parsed_in_txn_inner` の `check_post_ddl_statement`・`check_post_ddl_triggers` を通るためトリガ判定を素通りしない。`dropped` の Tx での重ね見の入口（`enter_for_prepared`）は文の字句を見られないので、非表の関係のキーを常に走査する（安全側）。消えた表・ビューへの参照は Parse・Bind・Describe・Execute のいずれでも `42P01`。
   - **解消済み（Describe と Execute の食い違い。#3717）**: DDL 済みの Tx で `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`・データ変更 CTE を Describe しても、Execute と同じ `check_post_ddl_statement` で固定文言の `0A000` にする。受理は #3691（`UPDATE ... FROM` の簡易クエリは #3718 で受理し、Describe は `check_simple_query_only_after_ddl` で閉じたまま。受け皿は #3697）。
   - **エラーの scrub**: 拡張クエリの公開入口（Parse・Bind・再検査・同一性の取得）は、返すエラーを解決テナントで scrub してから返す（`scrub_for_session`。内部キー `#<id>.<name>` を `<schema>.<name>` へ戻す。二重に scrub しても結果は変わらない）。Describe・Execute・refresh は従来から出口で scrub する。
-  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3697。`sql3551_txn_extended_after_ddl.rs` が固定し、段ごとの現状は「#3745 の実装記録」の表にある）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測した（再計画しない形は `0A000`、PG17 は再計画または `42703`・`55006`）
+  - **PG17 との差**: `ALTER COLUMN TYPE` で `$n` の推論型が変わる形・列が消えて推論型が `Text` へ倒れる INSERT は PG17 なら透過に再計画する（または `42703`）が、本実装は再 Parse の照合で `0A000`（fail-closed。受け皿は #3697。`sql3551_txn_extended_after_ddl.rs` が固定し、段ごとの現状は「#3745 の実装記録」の表にある）。Bind の後に DDL が入った portal を Execute の時点で再計画することもしない（PG17 は再計画する）。PG17 の実機での挙動は「PG17 との差（Issue #3698）」節で実測し、位置・型・列の消え方・portal の形を #3815 で広げた（再計画しない形は `0A000`、PG17 は再計画または `42703`・`42804`・`42883`・`55006`・`34000`。形ごとの表は同節の「後続の記録（#3815）」）
 
 ### writer の取得
 
@@ -2711,6 +2711,7 @@ Tx 内 DDL の実装（#3546〜#3554 ほか）が「未検証」のまま残し�
 | 本実装 | 照合時点の main（`77adbc3f`）の wire-server（release）。`--ddl-allowed-users` つき・単一テナントのユーザー |
 | 隔離 | 件（シナリオ 1 ファイル）ごとに PG は `CREATE DATABASE ... TEMPLATE template0`、本実装は新しい `--db` で起動し直す。コンテナは loopback の一時ポートだけに公開する使い捨て。パスワードは実行ごとの乱数で、ファイル・出力に残さない |
 | 決定性 | 全シナリオを 2 回流し、両側の記録が完全に一致することを確かめた |
+| #3815 の実測 | 同じ `postgres:17.11`（同じイメージ ID）と、main の `a1c5f71b` の wire-server（release）。新しい 7 ファイル（`param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal`）だけを流し、PG17 と本実装の記録（`PG17_KEEP_OUT`）を 2 回流して完全に一致することを確かめた。既存シナリオは流し直していない |
 
 ### 手順
 
@@ -2813,6 +2814,114 @@ PG17 の列は実測値。「同」は本実装も同じ。差の後続（同じ
 | `INSERT ... SELECT` の内側の再帰 CTE | 成功 | `0A000` | (a) #3533（内側の形の拡張。専用の Issue は無い） |
 | `INSERT ... SELECT` の内側の組み込み関数（`abs`）・ビュー経由 | 成功 | 組み込み関数は同。`CREATE VIEW ... AS SELECT id + 300 AS id` は `42601` | (c) #3799（式つき列のビュー定義） |
 | Tx 内の `CREATE MATERIALIZED VIEW` を同じ Tx で読む | 成功 | `42P01` | (a) #3769 |
+
+#### 後続の記録（#3815）: 型変更・列削除・Bind 済み portal・`UPDATE ... FROM` の拡張クエリ
+
+P1（#3822）・P3（#3823）・P4（#3824）・#3827 が参照する期待値の正本はこの小節の表である。PG17 の列は 7 ファイル（`scripts/pg17_compare/txn_ddl/` の `param_type_change`・`result_column_type`・`vanished_column`・`rewind_positions`・`autocommit_after_commit`・`update_from`・`bound_portal`）の実測値だけを書く。1 形 1 Tx で、Describe(S) の観測と Bind・Execute の観測は別の Tx にした。「同」は本実装も同じ。
+
+PG17 の観測の要点:
+
+- Describe(S) は、DDL の後も **Parse 時の引数 OID をそのまま返す**（`ALTER COLUMN TYPE`・`DROP COLUMN`・`ROLLBACK TO` のどれでも）。再計画で失敗する形（`WHERE` の型の食い違い）だけが `ParameterDescription` の後に `ErrorResponse` を返す。結果列の型が変わる文は `ParameterDescription` の後に `0A000`。
+- 再計画は Bind の時点で起き、**引数の型は Parse 時に確定した OID のまま**再解析される。そのため、宣言なしで Parse した文の PG17 の応答は、同じ OID を宣言した Parse の応答と同じ扱いにできる（下の「宣言つきの行」）。
+- 本実装の拡張クエリは、DDL を積んだ Tx で再 Parse の照合に外れる形を Describe・Bind の段で `0A000` にする（#3745 の実装記録）。
+
+**宣言つきの行の根拠**: ドライバの `P` は宣言 OID を送れない（宣言なしの Parse）。#3745 が固定した宣言型（`id` 系は Int8、対象列は変更前の型、消えた列・足し直しは Text）と、宣言なしの Parse 直後の Describe(S) の引数 OID を全形で比べた。一致したので、宣言ありの行の PG17 の期待値には宣言なしの PG17 の応答を使う。一致した OID は INTEGER 列が `23`、BIGINT 列が `20`、TEXT 列・消えた列が `25`、`id` が `20`。ドライバは変更していない。
+
+##### `param_type_change`: `ALTER COLUMN TYPE` の後の引数型（位置 × 列。宣言なし）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `ni` INTEGER→BIGINT の `INSERT`・`UPDATE SET`・`WHERE` の Describe | 引数 OID は Parse 時のまま（`20,23`・`23,20`・`23`） | `0A000`（`ParameterDescription` 無し） | (a) #3823 |
+| 同上の Bind・Execute | 受理（`INSERT 0 1`・`UPDATE 1`・`SELECT 0`）。値は新しい型の列に入る | `0A000`。Tx は `25P02` | (a) #3823 |
+| `st` TEXT→BIGINT（`USING`）の `INSERT`・`UPDATE SET` の Describe | 引数 OID は `20,25`・`25,20` | `0A000` | (a) #3823 |
+| 同上の Bind・Execute（宣言なし） | `42804`（Bind の段。`BindComplete` が出ない） | `0A000` | (a) #3823 |
+| 同上の Bind・Execute（`Text` 宣言。本実装は #3745 の固定値） | `42804` | `42804` | 一致 |
+| `st` TEXT→BIGINT の `WHERE` の Describe | 引数 OID `25` の後に `42883` | `0A000` | (a) #3823 |
+| 同上の Bind・Execute（宣言なし・`Text` 宣言とも） | `42883` | 宣言なし `0A000`・`Text` 宣言 `42883` | 宣言なしは (a) #3823。`Text` 宣言は一致 |
+| `bt` BIGINT→TEXT の `INSERT`・`UPDATE SET` の Describe | 引数 OID は `20,20`・`20,20` | `0A000` | (a) #3823 |
+| 同上の Bind・Execute | 受理（`INSERT 0 1`・`UPDATE 1`）。列は TEXT で `COLS id:20,bt:25` | `0A000` | (a) #3823 |
+| `bt` BIGINT→TEXT の `WHERE` の Describe・Bind・Execute | Describe は引数 OID `20` の後に `42883`。Bind は `42883` | `0A000`（`Int8` 宣言は `42883`） | 宣言なしは (a) #3823。`Int8` 宣言は一致 |
+| 簡易クエリの対照: `bt` BIGINT→TEXT の `INSERT ... VALUES (2, 5)`・`UPDATE SET bt = 5` | 受理（整数リテラルは代入キャストで TEXT へ） | `22000` | (a) #3823 |
+| 簡易クエリの対照: 他の型変更の `INSERT`・`UPDATE`・`WHERE` | 受理または `42883`（`bt` の `WHERE`） | 同 | 一致 |
+| `ON CONFLICT ... SET col = t.col + $n`（修飾あり） | `ni` は Parse が通り、`INSERT 0 1`。`st` は Parse で `42883`、`bt` は DDL の後の Bind で `42883` | Parse の段で `42601`（修飾つきの列を `$n` と使う形。簡易クエリのリテラルは同じ結果） | (a) #3697 |
+| `ON CONFLICT ... SET col = col + $n`（修飾なし。#3745 の形） | 列名が曖昧で Parse が `42702`（INSERT 先の列と `excluded` の列） | Parse は通り、`ni` は `0A000`、`bt` は `42883`、`st` は Parse で `42883` | (a) #3697 |
+| 簡易クエリの対照: 修飾なしの `ON CONFLICT ... SET col = col + 5` | `42702` | 受理（`bt` は `42883`） | (a) #3697 |
+
+`RETURNING` 句の `$n` は本実装が Parse の段で `42601` になる既知の差で、この表には入れていない（受け皿 #3697）。修飾なしの `ON CONFLICT` の形は、PG17 が列名の曖昧さで拒否するため、#3745 の `ON CONFLICT`（`col + $n`）の行は PG17 の期待値としては使えない。上の「修飾あり」の行を使う。本実装が PG17 より寛容な行（修飾なし・受理）は、同じ表の同じテナントの列だけを使う算術で、テナント境界・権限には影響しない。
+
+##### `result_column_type`: 結果列の型が変わる文
+
+| 形（`ni` INTEGER→BIGINT の後） | PG17 | 本実装 | 扱い |
+| ------------------------------ | ---- | ------ | ---- |
+| `SELECT ni FROM t`・`SELECT * FROM t` の Describe | `ParameterDescription`（引数なし）の後に `0A000` | `0A000`（`ParameterDescription` 無し） | `ParameterDescription` の有無だけの差。(a) #3697 |
+| `INSERT ... RETURNING ni`・`UPDATE ... RETURNING ni` の Describe | 引数 OID（`20,23`・`25,20`）の後に `0A000` | `0A000`（`ParameterDescription` 無し） | 同上 |
+| 上の 4 文の Bind・Execute | `0A000` | 同 | 一致 |
+| 型の変わらない列だけを読む `SELECT id, st` | Describe は `COLS id:20,st:25`。Bind・Execute は受理 | 同 | 一致 |
+| `INSERT ... (id, st) ... RETURNING id` | Describe は `PARAMS 20,25` と `COLS id:20`。Bind・Execute は受理 | 同 | 一致 |
+
+##### `vanished_column`: 消えた列を指す `INSERT`・`UPDATE`
+
+消え方は `DROP COLUMN`・`DROP COLUMN` の後の足し直し（BIGINT）・列を足した後の `ROLLBACK TO`・同じ後の足し直し（BIGINT）の 4 種。文が指す列は TEXT で Parse した。`INSERT`・`UPDATE` で結果は同じ。
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| 4 種の Describe | 引数 OID は Parse 時のまま（`20,25`・`25,20`）で成功 | `0A000` | (a) #3824 |
+| `DROP COLUMN`・`ROLLBACK TO` の後（足し直し無し）の Bind・Execute | `42703` | `0A000` | (a) #3824（SQLSTATE を `42703` へ） |
+| 足し直し（BIGINT）の後の Bind・Execute（TEXT で Parse） | `42804` | `0A000`（`Text` 宣言は #3745 の固定値の `42804`） | 宣言なしは (a) #3824。`Text` 宣言は一致 |
+| 簡易クエリの対照（足し直し無し・足し直しあり） | `42703`・`22P02` | 同 | 一致 |
+| 上の失敗の後の Tx | `25P02` | 同 | 一致 |
+
+##### `rewind_positions`: `ROLLBACK TO`・`ROLLBACK` の位置（`ni` INTEGER→BIGINT の `INSERT`）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| DDL より前の SAVEPOINT へ `ROLLBACK TO` した後の Bind・Execute | 受理（列は INTEGER のまま） | 同 | 一致 |
+| DDL より後の SAVEPOINT へ `ROLLBACK TO` した後 | 受理（列は BIGINT。`COLS id:20,ni:20`） | `0A000` | (a) #3823 |
+| 戻した後に再び DDL を積んだ後 | 受理 | `0A000` | (a) #3823 |
+| `ROLLBACK` の後の autocommit | 受理（列は INTEGER のまま） | 同 | 一致 |
+| Execute の失敗（重複キー）の後に `ROLLBACK TO` | Bind は成功し Execute が `23505`。`ROLLBACK TO` の後に部分適用は無い | `0A000`（Execute に届かない）。`ROLLBACK TO` の後に部分適用は無い | 失敗の種類だけの差。(a) #3823 |
+| Parse を DDL の窓で行い、`ROLLBACK`・`ROLLBACK TO` の後に Bind・Execute | 受理（`INSERT 0 1`。行は書かれる） | `0A000`（行は書かれない） | (a) #3822（P1。`ROLLBACK` で戻す形） |
+
+##### `autocommit_after_commit`: COMMIT の後の autocommit（Parse の位置は BEGIN の前・後）
+
+形ごとに専用の表を使った。Describe は COMMIT の前後とも引数 OID が同じで、両側が一致した。
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| `ni` INTEGER→BIGINT の `INSERT` | 受理 | 同 | 一致 |
+| `bt` BIGINT→TEXT の `INSERT`（値 `5`） | 受理（`bt` は `5`） | Bind は成功し Execute が `22000`。行は書かれない | (a) #3823 |
+| `st` TEXT→BIGINT の `INSERT`（値 `abc`） | Bind の段で `42804` | Bind は成功し Execute が `22P02` | 失敗の段と SQLSTATE の差。(a) #3823 |
+| `DROP COLUMN k` の後の `k` への `INSERT` | Bind の段で `42703` | Bind は成功し Execute が `42703` | 失敗の段だけの差。(a) #3824 |
+
+PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（`BindComplete` が出ない）。本実装は COMMIT の後の autocommit の形を Execute の段で失敗させる。
+
+##### `update_from`: DDL 済みの Tx の `UPDATE ... FROM`
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| 簡易クエリ: 同じ Tx で作った表を FROM に・`ADD COLUMN` した列を参照・`RETURNING` つき | 受理 | 同（結果・タグとも一致） | 一致 |
+| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | `0A000` | (a) #3827 |
+| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | `0A000`。Tx は `25P02` | (a) #3827 |
+| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | `0A000` | (a) #3827 |
+| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | `0A000` | (a) #3827 |
+| 対照: DDL の無い Tx の同じ拡張クエリ | 受理 | 同 | 一致 |
+
+##### `bound_portal`: Bind 済み portal の Execute（`55006`・`34000` の再確認）
+
+| 形 | PG17 | 本実装 | 扱い |
+| -- | ---- | ------ | ---- |
+| (a) SELECT の portal を Bind した後の `ADD COLUMN`・`ALTER COLUMN TYPE`・`DROP COLUMN`・`CREATE INDEX` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。後の Execute が `0A000` | (a) #3822 |
+| (b) INSERT の portal（未 Execute）を Bind した後の DDL | DDL は成功（`55006` にならない）。`ADD COLUMN`・`ALTER COLUMN TYPE` とも Execute が `42804` | DDL は成功。Execute が `0A000` | (a) #3822 |
+| (c) UPDATE の portal（未 Execute）を Bind した後の DDL | DDL は成功。Execute は `ADD COLUMN` で `UPDATE 1`、`ALTER COLUMN TYPE` で `42804` | DDL は成功。Execute が `0A000` | (a) #3822 |
+| (d) `E pX 1` で途中まで読んだ（PortalSuspended の）SELECT の portal の後の `ADD COLUMN` | DDL が `55006`。後の Execute は `25P02` | DDL は成功。続きの行を返す | (a) #3822 |
+| (e) SELECT の portal を Bind した後の、別の表 `o` への `ADD COLUMN` | DDL は成功。Execute は全行を返す | DDL は成功。Execute が `0A000` | (a) #3822 |
+| (g) `SAVEPOINT` の後に Bind した portal を、DDL なしの `ROLLBACK TO` の後に Execute | `34000` | 全行を返す | (a) #3822 |
+| (h) `SAVEPOINT` の前に Bind した portal。savepoint の中の DDL の後に `ROLLBACK TO` して Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は全行を返す | DDL は成功。`ROLLBACK TO` の後の Execute は全行を返す | DDL の段だけの差。(a) #3822 |
+| (i) `SAVEPOINT` → Bind → DDL → `ROLLBACK TO` → Execute | DDL が `55006`。`ROLLBACK TO` の後の Execute は `34000` | DDL は成功。Execute は全行を返す | (a) #3822 |
+
+- (a)・(i) は、#3698 の系統 3 の「Bind した名前つき portal がある状態での `ALTER TABLE`」と「`SAVEPOINT` 後に Bind した portal がある状態での `ALTER TABLE`」の行と同じ値だった。系統 3 の表は直していない。
+- 名前なしの portal は、ドライバの `B` が portal 名を必須とするため表せず、照合しなかった（受け皿 #3822 の着手時に、必要ならドライバへ足す）。
+- 本実装が PG17 より寛容な (g)・(i) の Execute と (d) の続きの読み出しは、同じ portal が元の Bind の時点の計画で返す行で、テナント境界・権限には影響しない。
 
 ### 新しく起票した受け皿
 
@@ -3000,18 +3109,18 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
 
 | 形 | 宣言 | Describe(S)・Bind | Execute | PG17 |
 | -- | ---- | ----------------- | ------- | ---- |
-| INTEGER→BIGINT の INSERT・UPDATE・WHERE・ON CONFLICT（`col + $n`） | なし・旧型 | 固定文言の `0A000` | 進まない | INSERT は再計画して受理（#3698 の系統 3）。他の位置は未照合（受け皿 #3697） |
-| TEXT→BIGINT の INSERT・UPDATE・WHERE | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
-| TEXT→BIGINT の INSERT・UPDATE・WHERE | `Text` 宣言 | 型の食い違いの `42804`（INSERT・UPDATE）・`42883`（WHERE）。文言に名前を含まない | 進まない | 未照合（受け皿 #3697） |
-| BIGINT→TEXT の INSERT・UPDATE | なし・旧型 | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
-| BIGINT→TEXT の WHERE | `Int8` 宣言 | `42883`（`text and bigint`） | 進まない | 未照合（受け皿 #3697） |
-| BIGINT→TEXT の ON CONFLICT（`col + $n`） | なし・旧型 | `42883`（`+` が使えない列型） | 進まない | 未照合（受け皿 #3697） |
-| 結果列の型が変わる `SELECT`・`SELECT *`・`RETURNING` | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697）。Describe の引数 OID は Parse 時の型のままという実測は #3698 の系統 3 |
-| 型の変わらない列だけを読む文 | なし | 受理 | 実行される | 未照合（受け皿 #3697） |
-| 消えた列（`DROP COLUMN`・列を足した後の `ROLLBACK TO`）を指す INSERT・UPDATE | なし・`Text` 宣言 | 固定文言の `0A000` | 進まない | `DROP COLUMN` の後の INSERT は `42703`（#3698 の系統 3）。`ROLLBACK TO` は未照合（受け皿 #3697） |
-| 同名の列を BIGINT で足し直した INSERT・UPDATE | なし | 固定文言の `0A000` | 進まない | 未照合（受け皿 #3697） |
-| 同上 | `Text` 宣言 | `42804` | 進まない | 未照合（受け皿 #3697） |
-| COMMIT の後の autocommit（版が `None`）で、DDL より前に Parse した INSERT | なし・旧型 | 受理 | INTEGER→BIGINT は受理されて行を書く。BIGINT→TEXT は `22000`、TEXT→BIGINT は `22P02`、列の削除は `42703`。いずれも行を書かない | 再計画して受理される見込み。未照合（受け皿 #3697） |
+| INTEGER→BIGINT の INSERT・UPDATE・WHERE・ON CONFLICT（`col + $n`） | なし・旧型 | 固定文言の `0A000` | 進まない | 再計画して受理（INSERT・UPDATE・WHERE。#3698 の系統 3 と #3815 の `param_type_change`）。`ON CONFLICT` は #3815 の表を参照 |
+| TEXT→BIGINT の INSERT・UPDATE・WHERE | なし | 固定文言の `0A000` | 進まない | INSERT・UPDATE は `42804`、WHERE は `42883`（#3815） |
+| TEXT→BIGINT の INSERT・UPDATE・WHERE | `Text` 宣言 | 型の食い違いの `42804`（INSERT・UPDATE）・`42883`（WHERE）。文言に名前を含まない | 進まない | 同じ SQLSTATE（#3815。宣言なしの PG17 の引数 OID が宣言型と一致） |
+| BIGINT→TEXT の INSERT・UPDATE | なし・旧型 | 固定文言の `0A000` | 進まない | 受理（代入キャスト。#3815） |
+| BIGINT→TEXT の WHERE | `Int8` 宣言 | `42883`（`text and bigint`） | 進まない | 同じ SQLSTATE `42883`（#3815） |
+| BIGINT→TEXT の ON CONFLICT（`col + $n`） | なし・旧型 | `42883`（`+` が使えない列型） | 進まない | 修飾ありは `42883`、修飾なしは Parse が `42702`（#3815） |
+| 結果列の型が変わる `SELECT`・`SELECT *`・`RETURNING` | なし | 固定文言の `0A000` | 進まない | `0A000`（Bind・Execute）。Describe は引数 OID の後に `0A000`（#3815 の `result_column_type`） |
+| 型の変わらない列だけを読む文 | なし | 受理 | 実行される | 受理（一致。#3815） |
+| 消えた列（`DROP COLUMN`・列を足した後の `ROLLBACK TO`）を指す INSERT・UPDATE | なし・`Text` 宣言 | 固定文言の `0A000` | 進まない | Bind で `42703`（`DROP COLUMN`・`ROLLBACK TO` とも。#3698 の系統 3 と #3815） |
+| 同名の列を BIGINT で足し直した INSERT・UPDATE | なし | 固定文言の `0A000` | 進まない | `42804`（#3815） |
+| 同上 | `Text` 宣言 | `42804` | 進まない | 同じ SQLSTATE `42804`（#3815） |
+| COMMIT の後の autocommit（版が `None`）で、DDL より前に Parse した INSERT | なし・旧型 | 受理 | INTEGER→BIGINT は受理されて行を書く。BIGINT→TEXT は `22000`、TEXT→BIGINT は `22P02`、列の削除は `42703`。いずれも行を書かない | INTEGER→BIGINT は受理（一致）。BIGINT→TEXT は受理（本実装は `22000`）、TEXT→BIGINT は Bind で `42804`（本実装は Execute で `22P02`）、列の削除は Bind で `42703`。表は #3815 の `autocommit_after_commit` |
 
 - **COMMIT の後の拡幅の受理**: 列が INTEGER から BIGINT へ拡がる INSERT だけは、COMMIT の後の autocommit で古い公告型のまま Execute が受理し、行を書く。既存の挙動を固定したもので、意図的な差としては記録しない（PG17 の再計画・暗黙の型変換と同じ結果になる見込み）。この形以外に、別の型として受理される経路や行を書く経路は観測されなかった。
 - **`$n` を置けない位置**: `RETURNING` 句の式の `$n`、TEXT 列への `ON CONFLICT ... SET col = col + $n` は Parse の段（ALTER の前）で `42601`・`42883` になる。ALTER の後の再 Parse の照合には届かない。
@@ -3019,7 +3128,7 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
 - **テナント境界**: alice の文は bob・carol の同じキーの行を読み書きしない。他テナントの SCHEMA `s` を指す文は、誰も `s` を持たない世界と同じ `3F000` と文言になる。bob・carol の行・SCHEMA の有無で alice の観測（段・文言・状態・行）は変わらない。
 - **拒否の文言**: 再 Parse の照合の拒否は固定文言で、表名・列名・SCHEMA 名・値・件数を含まない。対象の有無で文言は変わらない（`to_string()` の完全一致で固定）。
 - **固定したテスト**: engine は `sql3745_param_type_matrix.rs`（位置 × 型 × 宣言の 30 セル）・`sql3745_scenarios.rs`（結果列・消えた列・COMMIT の後の autocommit・巻き戻し・`Failed` の後の `ROLLBACK TO`）・`sql3745_tenants.rs`、共有部品は `sql3745_common.rs`。wire-server は `sql3745_txn_param_type_change.rs`。`sql3551_txn_extended_after_ddl.rs` の 2 テストの注記は `tracked: #3697` へ付け替えた。
-- **未照合の PG17**: 上の表のうち、#3698 の系統 3 で実測した形（Tx 内の `ALTER COLUMN TYPE` の後の INSERT の Describe と Bind・Execute、`DROP COLUMN` の後の INSERT）以外は PG17 の実機で照合していない。照合は `scripts/pg17_compare.sh` の形を足して #3697 で行う。ENUM を列型にする `ALTER COLUMN TYPE` は対象外（#3714）。
+- **PG17 との照合**: 上の表の形は #3815 で PG17 の実機と照合した（「PG17 との差」節の「後続の記録（#3815）」。期待値の正本はその表）。残る未照合の形は、`RETURNING` 句の `$n`（本実装は Parse で `42601`。受け皿 #3697）と、ENUM を列型にする `ALTER COLUMN TYPE`（#3714）。
 
 ## #3718 の実装記録（DDL 済みの Tx の `UPDATE ... FROM`。実表・簡易クエリのみ。SQL-80 のポインタ。親 #3691）
 
@@ -3046,7 +3155,7 @@ production コードの変更なし。DDL 済みの Tx の拡張クエリ（V7�
 - **入れ子の入口**: `DO`・`CALL` は DDL 済みの Tx の許可リストで拒否される（`DO` 内の `UPDATE ... FROM` も `0A000`。結合テストで固定）。`EXPLAIN ANALYZE UPDATE ... FROM` は外側の許可で拒否。トリガ本体の許可リストは `UpdateFrom` を含まない。
 - **テナント境界**: FROM 側の走査は従来どおり `PolicyContext`（RLS の暗黙適用）で行う。3 テナントで、他テナントの結合相手・行・存在・エラー文言が見えないことを固定した。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3718_txn_update_from.rs`（受理の行列 16 種のオラクル一致・行の更新の実効・COMMIT／ROLLBACK／SAVEPOINT・世代の再利用・トリガ・残る拒否・拡張クエリ・3 テナント・束縛ロール）と `crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（実ソケットの簡易クエリの受理・複数文メッセージ）。更新した固定: `sql80_txn_table_ddl.rs`（`dml_forms_still_rejected_after_ddl`・トリガ行列）・`sql3551_txn_extended_after_ddl.rs`（簡易は受理・拡張は `0A000` の 2 列）・`sql3717_txn_describe_rejected_forms.rs`。
-- **対象外**: PG17 実機の照合シナリオへの `UPDATE ... FROM` の追加（受け皿 #3533）。
+- **対象外**: PG17 実機の照合シナリオへの `UPDATE ... FROM` の追加（受け皿 #3533）。→ #3815 で追加・実測した（`scripts/pg17_compare/txn_ddl/update_from.scn`。簡易クエリは一致、拡張クエリは PG17 が受理・本実装が `0A000` で、受け皿は #3827）。
 
 ## #3728 の実装記録（VIEW の事前検査を write txn の読み取り元でも行えるようにする。SQL-80 のポインタ。親 #3701）
 
