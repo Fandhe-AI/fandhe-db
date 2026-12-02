@@ -584,7 +584,7 @@ struct TxnDdlState {
     /// Issue #3317）。
     started: bool,
     /// 名前が消える・入れ替わる DDL のうち、後続の参照をまだ結線していない形（`ALTER SEQUENCE ... RENAME TO`・
-    /// `DROP TYPE`・`RENAME TO`・`RENAME COLUMN`、matview を
+    /// `RENAME TO`・`RENAME COLUMN`、matview を
     /// 道連れにした `DROP TABLE`・`DROP VIEW ... CASCADE`、同じ Tx で消した名前の再作成）を積んだか。確定済みカタログで行う後続文の
     /// 解析・ビュー展開・`nextval` が古い名前・定義を見るため、この間は DDL 以外の文を `0A000` にする
     /// （暫定。受け皿は #3533）。

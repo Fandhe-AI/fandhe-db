@@ -1109,3 +1109,61 @@ fn drop_table_owned_sequence_interrupt_recovers_via_rollback_to_and_redrops() {
     }
     panic!("the statement never completed within 5000 checks");
 }
+/// Issue #3781: `DROP TYPE` の後に作り直した型を引く `CREATE TABLE`（型名の解決は共有 write txn の
+/// `get_enum_type_in_shared_txn` の確認点を通る）を各確認点で中断させ、`ROLLBACK TO` で復帰して積み直せること。
+/// 中断した試行の部分適用（表の欠落・印）が残らず、積み直した表は新しい定義の列を持つ。`DROP TYPE` は印を立てない。
+#[test]
+fn create_table_with_recreated_type_interrupt_recovers_via_rollback_to() {
+    let (core, _g) = setup_drop("drop-type-recover");
+    let mut session = operator();
+    core.execute_sql_in_session(
+        &ctx("tenant-a"),
+        &mut session,
+        "CREATE TYPE mood AS ENUM ('a', 'b')",
+    )
+    .expect("create type");
+    let create = "CREATE TABLE x781 (id BIGINT PRIMARY KEY, c mood)";
+    let mut fired_any = false;
+    for n in 0..5000u32 {
+        let mut txn = core.new_session_transaction();
+        run_in_txn(&core, &mut session, &mut txn, "BEGIN").expect("begin");
+        run_in_txn(&core, &mut session, &mut txn, "DROP TYPE mood").expect("drop type");
+        run_in_txn(&core, &mut session, &mut txn, "SAVEPOINT a").expect("savepoint a");
+        let recreate = "CREATE TYPE mood AS ENUM ('z', 'y')";
+        run_in_txn(&core, &mut session, &mut txn, recreate).expect("recreate");
+        run_in_txn(&core, &mut session, &mut txn, "SAVEPOINT b").expect("savepoint b");
+        let _ = take_site_log();
+        let g = install_fire_at_nth_check(n);
+        let r = run_in_txn(&core, &mut session, &mut txn, create);
+        drop(g);
+        let _ = take_site_log();
+        let completed = match r {
+            Ok(_) => true,
+            Err(e) if e.wire_code() == "57014" => {
+                fired_any = true;
+                assert_eq!(txn.status(), TransactionStatus::Failed, "n={n}");
+                run_in_txn(&core, &mut session, &mut txn, "ROLLBACK TO b").expect("rollback to");
+                assert_eq!(txn.status(), TransactionStatus::InTransaction, "n={n}");
+                run_in_txn(&core, &mut session, &mut txn, create).expect("redo");
+                false
+            }
+            Err(e) => panic!("probe n={n}: {e:?}"),
+        };
+        assert!(!txn.ddl_removed() && !txn.ddl_dropped(), "n={n}");
+        let insert = "INSERT INTO x781 (id, c) VALUES (1, 'z') USING OPERATION_ID 'i781'";
+        run_in_txn(&core, &mut session, &mut txn, insert).expect("new label accepted");
+        run_in_txn(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+        // 確定済みの世界には表も新しい型も残らない。
+        run_in_txn(&core, &mut session, &mut txn, "BEGIN").expect("begin");
+        assert!(
+            run_in_txn(&core, &mut session, &mut txn, "SELECT id FROM x781").is_err(),
+            "n={n}"
+        );
+        run_in_txn(&core, &mut session, &mut txn, "ROLLBACK").expect("rollback");
+        if completed {
+            assert!(fired_any, "at least one checkpoint fired");
+            return;
+        }
+    }
+    panic!("the statement never completed within 5000 checks");
+}

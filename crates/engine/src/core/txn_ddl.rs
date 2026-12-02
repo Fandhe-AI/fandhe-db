@@ -505,7 +505,7 @@ pub(super) fn check_post_ddl_statement(
         ParsedSql::Insert(_) => !removed && !schema_changed,
         // Issue #3702: `setval`・`lastval` の実行本体は定義・ACL・存在を共有 write txn から読む（`sql::sequence_fn`）。
         // RESTART 済みの ID は Tx カーソルで更新するため（`catalog::sequence`）、`removed`（SEQUENCE の
-        // `RENAME TO`〔受け皿は #3782〕・他の `RENAME`・`DROP TYPE`。受け皿は #3693）。`DROP SEQUENCE`・RESTART の無いオプション変更は
+        // `RENAME TO`〔受け皿は #3782〕・他の `RENAME`。受け皿は #3693）。`DROP SEQUENCE`・RESTART の無いオプション変更は
         // Issue #3779 で受理した（`DROP SEQUENCE` は `dropped`）と `schema_changed`（#3700）の間だけ拒否する。
         // `guarded` の Tx は上の分岐で閉じたまま（権限の判定が確定済みカタログを読む。受け皿は #3713）。
         ParsedSql::SequenceFunction(_) => !removed && !schema_changed,

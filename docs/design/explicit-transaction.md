@@ -1776,7 +1776,8 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | `DROP VIEW`（CASCADE で matview が消える形を除く。#3720） | `dropped` |
 | `DROP SEQUENCE`（#3779） | `dropped`（`ddl_evict` を積む。同名の再作成は厳格側） |
 | `ALTER SEQUENCE` の RESTART・オプション変更（#3779） | 印なし |
-| `DROP VIEW`（CASCADE で matview が消える）・`ALTER SEQUENCE ... RENAME TO`（#3782）・`DROP TYPE`・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
+| `DROP TYPE`（`public` の ENUM。#3781） | 印なし（`CREATE TYPE` と同じ。型は関係と名前空間が別） |
+| `DROP VIEW`（CASCADE で matview が消える）・`ALTER SEQUENCE ... RENAME TO`（#3782）・`RENAME TO`・`RENAME COLUMN` | `removed`（従来どおり。受け皿 #3693。`DROP CONSTRAINT` は #3740 で plain な DDL 済み Tx へ） |
 | `dropped` の Tx での `CREATE TABLE`・`CREATE VIEW`・`CREATE SEQUENCE` が、確定済みカタログに在る名前の再作成 | `removed`（受け皿 #3533） |
 
 - **ビュー**: `dropped` の Tx は、名前を解決しうる文で write txn の非表の関係のキーを走査する（`non_table_scanned`。`view_definition` は writer を受け取れないため点照会にできず、この走査だけが残る。受け皿は #3533）。確定済みカタログに在り write txn に無いビューは同じ Tx で消えているため、`TableLookup::view_definition` は `Ok(None)` を返し、呼び出し元が表として引き直して `42P01` になる。走査していない・write txn に在るビューは従来どおり `0A000`。
@@ -2340,7 +2341,7 @@ crash 道具 `crates/engine/examples/crash_tool_cross_table.rs` の `txn` モー
 | トリガ本体が読むビュー（`TableLookup for Storage` の `view_definition`・`overlay_view_absent`。#3772 で棚卸し） | 確定済みカタログ。重ね見の区間では、生きているビューは固定文言の `0A000`、同じ Tx で消したビューは不在（`42P01`）、同じ Tx で作ったビューは確定済みに無く `42P01` | 変更なし。plain・`dropped` の印: DROP 済みのビューは両世界で `42P01`（古い定義で通さない）、生きているビューと同じ Tx で作ったビューは拒否（受け皿 #3769。比較対象は受理）。`removed`・guarded・`schema_changed` は起点の文が本体より前に閉じる。固定: `sql3772_body_catalog_reads` の `body_reads_match_the_committed_ddl_oracle`（`dropped-view`）・`live_view_read_in_body_after_ddl_stays_rejected` |
 | トリガ関数の定義（`TriggerWriteHandle::function_def`）と、本体からのルーチン呼び出し（#3772） | 定義は write txn。ルーチン呼び出しは派生セッションの UDF 登録が空で、解析の段で不在 | 変更なし。定義の置換は #3737 の `sql3737_function_replace` が固定済み。本体の `h()` は DDL の有無によらず `42883`（両世界で一致）。固定: `body_reads_match_the_committed_ddl_oracle`（`routine-call`）。受理するかの判断は #3729 |
 | トリガ本体の採番（`SequenceScope::enter`・`nextval`。#3772） | 採番器は確定済みの割り当て器。SEQUENCE の存在・定義は write txn の重ね見を通る | 変更なし。plain の印で同じ Tx で作った SEQUENCE を本体が読む形は両世界で一致（採番値 1）。`DROP SEQUENCE` は `removed` で起点の文が本体より前に固定文言の `0A000` で閉じ、採番を消費しない（受け皿 #3779）。固定: `new-sequence`・`removed_marks_close_the_tx_before_the_body_runs` |
-| トリガ本体が書く ENUM 型の列と型の語彙（`TableSchema` の `EnumTypeDef`。#3772） | 表スキーマ（write txn）に語彙が埋め込まれている | 変更なし。同じ Tx で作った ENUM 型と、その列の表への本体の INSERT は両世界で一致し、語彙外のラベルは両世界で `22P02`。本体内の `'a'::mood` は比較対象の世界でも `42704`（両世界で一致。今回の範囲では変えない）。`DROP TYPE` は `removed` で閉じる（受け皿 #3693）。固定: `enum-column`・`enum-bad-label`・`enum-cast` |
+| トリガ本体が書く ENUM 型の列と型の語彙（`TableSchema` の `EnumTypeDef`。#3772） | 表スキーマ（write txn）に語彙が埋め込まれている | 変更なし。同じ Tx で作った ENUM 型と、その列の表への本体の INSERT は両世界で一致し、語彙外のラベルは両世界で `22P02`。本体内の `'a'::mood` は比較対象の世界でも `42704`（両世界で一致。今回の範囲では変えない）。`DROP TYPE` は #3781 で受理した。固定: `enum-column`・`enum-bad-label`・`enum-cast` |
 | `dropped` の `INSERT ... VALUES`・`INSERT ... SELECT` 起点（#3770・#3771。#3772 で棚卸し） | write txn（トリガの計画・本体の名前解決・子表の走査） | 変更なし。UPDATE・DELETE・INSERT VALUES・INSERT SELECT の 4 起点 × 本体 9 形 × `dropped` の有無を、簡易・拡張クエリでオラクルと一致させて固定（`body_reads_match_the_committed_ddl_oracle`） |
 
 ### 中断の確認点
@@ -3368,7 +3369,7 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 
 - **目的**: DDL 済みの Tx で発火するトリガの本体が、同じ Tx の DDL の後の列・表・ビュー・SEQUENCE・ENUM 型・関数を読むことを棚卸しして固定し、トリガ系の拒否固定テストの `tracked: #3533` を仕分ける。#3737 の棚卸し表（「発火経路の読み取り元の棚卸し」）へ 5 行を足した。
 - **棚卸しの結論: 食い違いなし（src は変更しない）**。起点 4 種（UPDATE・DELETE・INSERT VALUES・INSERT SELECT）× 本体 9 形（同じ Tx で足した列・落とした列・DROP 済みの表・DROP 済みのビュー・同じ Tx で作った SEQUENCE・同じ Tx で作った ENUM 型と列の表・語彙外のラベル・本体内の ENUM キャスト・ルーチン呼び出し）× `dropped`（DROP TABLE を足した形）の全組み合わせで、簡易・拡張クエリとも、比較対象の世界（同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx）と結果・タグ・SQLSTATE・Tx 内の観測・終端後の状態が一致した。古いカタログを読んで受理する経路は見つからなかった。確認として、`overlay_view_absent` を常に偽にする変異で `body_reads_match_the_committed_ddl_oracle` が落ちることを確かめた（コミットしない）。
-- **比較対象と一致しない形（拒否側。受け皿つきで固定）**: 生きているビューを読む本体（固定文言の `0A000`。比較対象は受理）と同じ Tx で作ったビューを読む本体（`42P01`）は #3769、`DROP SEQUENCE` の後は #3779、`DROP TYPE` の後は #3693（いずれも `removed` で起点の文が本体より前に `0A000` で閉じ、部分適用・採番の消費なし）。
+- **比較対象と一致しない形（拒否側。受け皿つきで固定）**: 生きているビューを読む本体（固定文言の `0A000`。比較対象は受理）と同じ Tx で作ったビューを読む本体（`42P01`）は #3769、`DROP SEQUENCE` の後は #3779（いずれも `removed` で起点の文が本体より前に `0A000` で閉じ、部分適用・採番の消費なし）。`DROP TYPE` の後は #3781 で受理した。
 - **実測で分かったこと**: PL/pgSQL の本体の埋め込み SQL は、スキーマ修飾名（`INSERT INTO s.par ...`）と `nextval('bs.sq')` を `CREATE FUNCTION` の段で拒否する。他テナントの SCHEMA を指す本体は、`search_path` に SCHEMA を足した未修飾名で書く（`sql3719` の作法と同じ）。本体内の ENUM キャスト（`'a'::mood`）は DDL の有無によらず `42704`。`BEFORE ROW` トリガ本体が `RETURN NULL` だと行の更新が取り消される（テストの本体は `NEW` を返す）。
 - **注記の仕分け**（`tracked: #3533` の付け替え。Issue 本文が受け皿に挙げた #3718・#3735 は close 済みのため、`UPDATE ... FROM`・`DELETE ... USING` の発火の受け皿は #3718・#3735 の実装記録どおり #3692 を使う）:
 
@@ -3450,3 +3451,32 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 - **変異確認**: 厳格側の条件へ `!evict.is_empty()` を戻すと比較対象の世界との一致テストが落ちる（フリップ時に既存の 3 件が落ちたことでも確認）。
 - テスト: `sql3780_txn_drop_owned_sequence.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・依存 DEFAULT の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断から `ROLLBACK TO` で復帰し積み直す）。`sql3549`・`sql3773`・`sql3774` の拒否の代表を `ALTER TABLE ... RENAME TO`（#3782）等へ仕分けた。
 - **対象外**: #3786（matview の CASCADE）・#3693・#3700（SCHEMA 配下）・#3784・#3785（再作成）・#3697・#3694・#3763・#3787。PG17 の実機照合は行わない。
+
+## #3781 の実装記録（`public` の ENUM 型の `DROP TYPE` の後の参照。SQL-80・SQL-23・TABLE-14・TABLE-27・TASK-349 のポインタ。親 #3693）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **印の変更**（`core/txn_ddl_objects.rs` の `DropType` の腕）: `removed` をやめ、`removed` も `dropped` も立てない（`CREATE TYPE` と同じ）。`IF EXISTS` で何も消さない場合に DDL の印を巻き戻す処理は従来どおり。
+  - 印なしにする理由: ENUM 型は `ENUM_TYPES_TABLE` にあり、関係（表・ビュー・SEQUENCE・索引）と名前空間が別。`dropped` が働かせる検出（`reuses_dropped_name`・`auto_names_reuse_dropped`・索引の再作成判定）は関係名と SEQUENCE 名しか照会しないので、立てても型名には効かず、拡張クエリの `COPY` を閉じる副作用だけが出る。同名の型の再作成は受理する（新しい定義を指す）。
+- **型名の解決**: 後続の型名の解決は #3547・#3552・#3621 で write txn を読む結線が済んでおり、本件で足した読み取りは無い。表スキーマのデコードは、dirty な表は write txn（`get_enum_type_in_write_txn`）、未変更の確定済みの表は確定済みカタログを読む。成功した `DROP TYPE` の後に消えた型へ依存する列は無い（依存があれば `2BP01`）ので、旧定義を引く経路にならない。
+- **読み取り箇所の表**（`removed` が外れて write txn を読む側に入る箇所）:
+
+| 関数・経路 | 読み取り元 | 根拠 |
+| ---- | ---- | ---- |
+| `check_post_ddl_statement` が通す INSERT・UPDATE・DELETE・TRUNCATE・読み取り・EXPLAIN・`SequenceFunction` の実行本体 | write txn | 既存の印なしの DDL 済み Tx と同じ経路（#3546・#3548・#3550・#3702・#3718・#3735・#3736） |
+| `check_post_ddl_copy` | write txn | #3550・#3723 |
+| `insert_select_writer` | write txn | #3695 |
+| `CreateView` の事前検査 | write txn | #3750 |
+| `build_table_schema_with`（`EnumTypeSource::WriteTxn`） | write txn | #3547 |
+| `ADD COLUMN`・`ALTER COLUMN TYPE` の目標型 | write txn | #3552・#3621（受理範囲は #3714） |
+| `search_path` の型名（`uses_writer_type_resolution` が真の文） | write txn | `CREATE TABLE`・`DROP TYPE`・`ADD COLUMN` |
+| 同（それ以外の文の型名の位置） | 確定済み | キャスト等は `42704` で比較対象の世界と一致。`search_path` の後順位の SCHEMA に同名の型がある形を含めてテストで固定 |
+| `EnumTypeSource::Committed`（CTAS・要素つき `CREATE SCHEMA`） | 確定済み | DDL 済みの Tx では到達しない（CTAS は `check_post_ddl_statement` の `_ => false`、要素つき `CREATE SCHEMA` は DDL を積む前に限る） |
+
+- **テナント**: `public` の型の名前空間はテナント間で共有される（他テナントが同名を作ると `42710`）。越境の軸は、bob・carol の行と、各テナントの SCHEMA 配下の同名の型。alice の応答は両者の有無で変わらない。
+- **残す拒否**（固定文言の `0A000`）: SCHEMA 配下の `DROP TYPE`（#3699）、`RENAME TO`（#3782）、matview の CASCADE（#3786）、DDL の前に Parse・Bind した portal（#3697）。文言は対象の名前・存在を含まず、対象の有無で一致する。
+- **中断の確認点**: 型名の解決は `get_enum_type_in_shared_txn` の確認点 `table_listing_enum` を通る。各確認点で `57014` を起こしても `ROLLBACK TO` で復帰して積み直せる。`search_path` の存在確認には確認点を増やしていない。
+- **V4**: 世代を鍵にするキャッシュへ write txn の内容を載せる経路は足していない。ROLLBACK を繰り返しても別セッションに write txn の内容が漏れないことをテストで固定した。
+- **変異確認**: `DropType` の腕を `mark_ddl_done(!outcome.skipped(), ..)` に戻すと、engine の一致テスト 5 件と wire のテスト 6 件が落ちる。
+- テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
+- **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。

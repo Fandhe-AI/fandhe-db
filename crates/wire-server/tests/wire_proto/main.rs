@@ -23,6 +23,7 @@ mod sql3770_txn_dropped_insert_triggers;
 mod sql3773_txn_dropped_copy_from;
 mod sql3774_txn_dropped_copy_to;
 mod sql3780_txn_drop_owned_sequence;
+mod sql3781_txn_drop_type;
 mod sql38_set_transaction;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
