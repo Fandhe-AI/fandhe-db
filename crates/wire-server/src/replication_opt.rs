@@ -1,34 +1,23 @@
 //! `--replication-*` CLI 引数の受理判定と、レプリケーション専用の認証ロール・許可リストの読み込み
-//! （Issue #2173・親 #2171・RECOVER-15 ポインタ。方式の記録は `docs/design/replication-streaming.md`）。
+//! （RECOVER-15 ポインタ。方式は `docs/design/replication-streaming.md`）。untrusted な CLI 文字列・資格情報
+//! ファイルを検証済みの [`ReplicationSettings`] に変換するところまでを担い、接続の受け付けと送信は
+//! [`crate::replication`] が担う。`main.rs::run_server` が DB を開く前に [`ReplicationArgs::resolve`] を呼ぶ。
 //!
-//! 責務境界: untrusted な CLI 文字列・資格情報ファイルを検証済みの [`ReplicationSettings`] に変換する
-//! ところまで。接続の受け付けと送信は [`crate::replication`] が担い、`main.rs::run_server` が DB を開く前に
-//! [`ReplicationArgs::resolve`] を呼ぶ（不正値・組み合わせの不備は listen へ進まず起動拒否にする）。
+//! - `--replication-bind <addr>`: 専用リスナーのアドレス。テナント向けの `--bind` とは別のポートで、テナントの
+//!   セッションは受け付けない。TLS 未構成なら**ループバックだけ**（非ループバックの平文は起動拒否）
+//! - `--replication-tls-cert <pem>`／`--replication-tls-key <pem>`（両方指定か両方なし）: 専用の TLS 1.3 の
+//!   証明書・秘密鍵（Ed25519。`--tls-cert`／`--tls-key` とは独立）。構成すると**全接続が TLS 必須**になり、
+//!   平文は何も返さず閉じる。受信側は同じ証明書を `--primary-tls-cert` でピン留めする
+//! - `--replication-roles <file>`: 認証ロールの資格情報ファイル（`name:phc` の行。`--users` とは別の名前空間）
+//! - `--replication-allow <ip|cidr>`: 接続を受け付ける送信元（繰り返し可。1 つ以上が必須）
+//! - `--replication-max-connections`／`--replication-max-unacked-bytes`／`--replication-ack-timeout-secs`:
+//!   同時接続数・未確認量の上限・ack が進まないときに切るまでの秒数
+//! - `--replication-sync-standby <role>`（繰り返し可）: 同期レプリケーションの対象ロール。指定すると commit の
+//!   成功応答前に全ロールの確認を待つ（未指定は非同期）。ロールは `--replication-roles` に存在すること。
+//!   `--replication-sync-commit <remote_write|on|remote_apply>`（既定 `on`）・`--replication-sync-timeout-secs`
+//!   （既定は無期限）・`--replication-sync-on-timeout <degrade|reject>`（timeout 指定時は必須、無ければ指定不可）
 //!
-//! - `--replication-bind <addr>`: レプリケーション専用リスナーのアドレス。テナント向けの `--bind` とは
-//!   別のポートで、テナントのセッションは一切受け付けない。TLS を構成しない場合は**ループバックだけ**
-//!   （非ループバックの平文は fail-closed に起動拒否する）。TLS を構成すれば非ループバックも使える
-//! - `--replication-tls-cert <pem>`／`--replication-tls-key <pem>`（Issue #2177・RECOVER-15 (3)・WIRE-9
-//!   ポインタ。両方指定か両方なし）: レプリケーション専用の TLS 1.3 の証明書・秘密鍵（Ed25519。テナント向けの
-//!   `--tls-cert`／`--tls-key` とは独立）。構成すると**全接続が TLS 必須**になり（ループバックの送信元も平文に
-//!   降格しない）、平文の接続は何も返さずに閉じる。受信側は同じ証明書を `--primary-tls-cert` でピン留めする
-//! - `--replication-roles <file>`: 認証ロールの資格情報ファイル（`name:phc` の行。`--users` とは別の
-//!   名前空間で、テナントのロールではレプリケーションに接続できない）
-//! - `--replication-allow <ip|cidr>`: 接続を受け付けるレプリカの送信元アドレス（繰り返し指定可。1 つ以上が必須）
-//! - `--replication-max-connections <n>`: 同時接続数の上限
-//! - `--replication-max-unacked-bytes <n>`: 送信済みで未確認の量の上限（バックプレッシャ）
-//! - `--replication-ack-timeout-secs <n>`: 上限に達したまま確認応答が進まない場合に切断するまでの秒数
-//!
-//! - `--replication-sync-standby <role>`（Issue #2245・繰り返し可）: 同期レプリケーション（オプション）の対象に
-//!   するレプリケーションのロール。指定すると、commit の成功応答を返す前に、指定した全ロールのレプリカの
-//!   確認を待つ（指定しなければ非同期のまま）。ロールは `--replication-roles` に存在すること
-//! - `--replication-sync-commit <remote_write|on|remote_apply>`: 待つ確認の段階（既定 `on`。実装既定値）
-//! - `--replication-sync-timeout-secs <n>`: 確認待ちの上限（既定は無期限。実装既定値）
-//! - `--replication-sync-on-timeout <degrade|reject>`: 上限超過時の扱い（`--replication-sync-timeout-secs` を
-//!   指定したときは必須。指定しなければ指定できない）
-//!
-//! 重複指定・不正値・組み合わせの不備は起動拒否で、エラー文は固定の英語（パス・値・資格情報を含まない）。
-//! すべて `--change-log` が前提（変更ログが送信元）。
+//! 重複・不正値・組み合わせの不備は起動拒否（エラー文は固定の英語でパス・値・資格情報を含まない）。すべて `--change-log` が前提。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

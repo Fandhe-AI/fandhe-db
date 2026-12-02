@@ -1,36 +1,21 @@
-//! ストリーミングレプリケーションの受信側（レプリカ）の適用ループ（Issue #2174・親 #2171・RECOVER-15
-//! ポインタ。方式の記録は `docs/design/replication-streaming.md` の「実装判断（Issue #2174）」）。
-//!
-//! 責務境界: `wire-server replica`（`main.rs::run_replica`）から呼ばれ、プライマリの送信側
-//! （[`crate::replication`]）へ接続して、受け取った変更ログのレコードを engine の
-//! `EngineCore::apply_replicated_records` で commit 番号（LSN）順に原子的に適用する。レコードの検査・適用・
+//! ストリーミングレプリケーションの受信側（レプリカ）の適用ループ（RECOVER-15。方式は
+//! `docs/design/replication-streaming.md`）。`wire-server replica`（`main.rs::run_replica`）から呼ばれ、
+//! プライマリの送信側（[`crate::replication`]。フレームの型・コードはその定数を再利用）へ接続して、受け取った
+//! レコードを engine の `EngineCore::apply_replicated_records` で LSN 順に原子的に適用する。検査・適用・
 //! 適用位置の永続化は engine が担い、本モジュールは接続・フレーム・バッチ化・ack・再接続・停止の分類だけを担う。
-//! フレームの型・コードは送信側の定数を再利用する（プロトコルの記述は [`crate::replication`] の先頭）。
 //!
-//! ループの流れ: Hello → Identity（ローカルの識別子と照合。不一致なら Start を送らず報告して停止）→
-//! Start（適用済み LSN = DB の世代）→ Ok → Record／Heartbeat を受信。Record は溜めてバッチで適用し、
-//! **commit（`Immediate`）が済んでから** Ack を送る（前進時のみ・単調増加）。クラッシュ後は Start の
-//! 適用済み LSN から再送されるので二重適用は起きない。
+//! 流れ: Hello → Identity（ローカルの識別子と照合。不一致なら Start を送らず報告して停止）→ Start（適用済み
+//! LSN）→ Ok → Record／Heartbeat。Record はバッチで適用し、**commit が済んでから** Ack を送る（前進時のみ・
+//! 単調増加）。再送は Start の LSN からなので二重適用は起きない。停止の分類（終了コードは [`crate::replica_opt`]）:
 //!
-//! 停止の分類（固定終了コードは [`crate::replica_opt`]）:
+//! - **適用停止**（`EXIT_APPLY_HALTED`）: 順序違反・欠番・チェックサム不正・識別子／timeline／版数の不一致・適用不能・分岐。飛ばさない
+//! - **要報告**（`EXIT_PRIMARY_REJECTED`）: `FOREIGN`・`RESYNC_REQUIRED`・`AHEAD`・認証失敗・Identity 不一致。再同期は `replica-resync`
+//! - **一時障害**: 切断・タイムアウト・I/O エラー・ハートビート途絶・`BUSY`／`INTERNAL`。指数バックオフで再接続し、再開位置は DB の世代から取り直す
 //!
-//! - **適用停止**（`EXIT_APPLY_HALTED`）: 順序違反・欠番・チェックサム不正・識別子／timeline／版数の不一致・
-//!   適用不能なレコード・分岐。再接続して飛ばして進めない
-//! - **要報告**（`EXIT_PRIMARY_REJECTED`）: プライマリからの `FOREIGN`・`RESYNC_REQUIRED`・`AHEAD`・認証失敗・
-//!   Identity 不一致。適用を止めて報告するだけで、再同期の実行は `replica-resync`（Issue #2176。
-//!   `RESYNC_REQUIRED` のときだけ固有の文言を標準エラーへ出す）
-//! - **一時障害**: 切断・タイムアウト・I/O エラー・ハートビート途絶・プライマリの `BUSY`／`INTERNAL`。
-//!   上限つき指数バックオフ（抖動つき）で再接続し、再開位置は常に DB の世代から取り直す
-//!
-//! TLS（Issue #2177・RECOVER-15 (3)・WIRE-9 ポインタ）: `--primary-tls-cert`（[`crate::replica_opt`]）でピンを
-//! 渡すと、接続直後に TLS 1.3 のハンドシェイクを行い（[`crate::tls::client_handshake`]）、プライマリの証明書が
-//! ピンと一致して初めて Hello（ロール名・パスワード）を書く。ピン不一致・検証失敗・不正な応答は**要報告**
-//! （中間者の疑いなので再試行し続けない）、接続・I/O の失敗は一時障害。平文・TLS の差は
-//! [`crate::replication_conn`] の読み書きの半分が吸収する。
-//!
-//! 入力（プライマリから届くフレーム）も untrusted: 本体長は確保前に上限検証し、受信データの経路で
-//! `unwrap`／`expect`／添字アクセスを使わない。資格情報・LSN 以外の内容をログへ出さない（進捗の LSN は
-//! 運用者向けの標準エラーだけで、テナントのセッションからは参照できない）。
+//! TLS: `--primary-tls-cert` でピンを渡すと TLS 1.3 を行い（[`crate::tls::client_handshake`]）、プライマリの証明書が
+//! ピンと一致して初めて Hello（ロール名・パスワード）を書く。ピン不一致・検証失敗・不正な応答は中間者の疑いなので
+//! **要報告**（再試行し続けない）、接続・I/O の失敗は一時障害。入力（プライマリのフレーム）も untrusted: 本体長は
+//! 確保前に上限検証し、受信経路で `unwrap`／`expect`／添字アクセスを使わない。資格情報・LSN 以外をログへ出さない。
 #![cfg(unix)]
 
 use std::io::{Read, Write};
