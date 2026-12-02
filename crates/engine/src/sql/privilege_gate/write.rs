@@ -1,27 +1,22 @@
 //! 書き込み系の文（INSERT／UPDATE／DELETE／UPSERT／TRUNCATE とそのビュー・データ変更 CTE・
-//! `EXPLAIN ... PARTITIONED`）の表単位権限検査（SQL-40・RLS-12・SQL-19・SQL-22 ポインタ。Issue #1968。
+//! `EXPLAIN ... PARTITIONED`）の表単位権限検査（SQL-40・RLS-12・SQL-19・SQL-22。
 //! 設計は `docs/design/role-privilege-model.md` §17、経路一覧は `docs/design/privilege-check-paths.md`）。
 //!
-//! 役割: 検証済みの文から「書き込み先 relation とその必要ビット」を分類し（[`classify_write`]）、文が参照する
-//! 読み取り側の relation（INSERT ... SELECT の元・UPDATE ... FROM・サブクエリ等）に SELECT を課して、
-//! 共通ゲート [`super::check`] へ渡す。判定そのものは `privilege_gate.rs`、ACL 照会は `read.rs` の
-//! [`super::read::require_relations_bits`] に一本化し、本ファイルは「何を・どの権限で」だけを決める。
+//! 検証済みの文から「書き込み先 relation とその必要ビット」を分類し（[`classify_write`]）、読み取り側の relation
+//! （INSERT ... SELECT の元・UPDATE ... FROM・サブクエリ等）に SELECT を課して共通ゲート [`super::check`] へ渡す。
+//! 判定そのものは `privilege_gate.rs`、ACL 照会は [`super::read::require_relations_bits`] に一本化する。
+//! 呼び出し元: `core::EngineCore::parse_tokens_gated`、`core/temp_route` の拡張クエリ、分割実行 DML の
+//! チャンクごとの再判定（[`RelationPrivilegeRecheck`]）と TRUNCATE の CASCADE 閉包の再判定。
 //!
-//! 呼び出し元: `core::EngineCore::parse_tokens_gated`（構文解析成功後。簡易クエリ・明示 Tx・PL/pgSQL の
-//! 埋め込み SQL）、`core/temp_route` の拡張クエリ Parse・Bind・Describe、分割実行 DML のチャンクごとの再判定
-//! （[`RelationPrivilegeRecheck`]）と TRUNCATE の CASCADE 閉包の再判定。
-//!
-//! 契約:
-//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない（従来と同一）。
-//! - 列単位の付与（Issue #2083。`columns.rs`）: `INSERT`／`UPDATE` は列リスト・`SET` 対象の列への列単位の付与で
-//!   満たせ、`SELECT` は文が名指しする列（上位近似）への付与で満たせる。精密化するのは単一 relation の
-//!   `INSERT ... VALUES`・述語形／`id` 指定形の `UPDATE`／`DELETE` だけで、それ以外の形（`ON CONFLICT` の
-//!   `UPDATE`・`INSERT ... SELECT`・`UPDATE ... FROM`・データ変更 CTE・`PARTITIONED`・EXPLAIN 形）は全列を要求する。
-//!   `DELETE`・`TRUNCATE` は常に表単位。
+//! - 現在ロール未束縛、または運用者権限のセッションは、トークン走査も ACL の照会もしない。
+//! - 列単位の付与（`columns.rs`）: `INSERT`／`UPDATE` は列リスト・`SET` 対象の列への付与で、`SELECT` は名指しする列
+//!   （上位近似）への付与で満たせる。精密化するのは単一 relation の `INSERT ... VALUES`・述語形／`id` 指定形の
+//!   `UPDATE`／`DELETE` だけで、それ以外（`ON CONFLICT` の `UPDATE`・`INSERT ... SELECT`・`UPDATE ... FROM`・
+//!   データ変更 CTE・`PARTITIONED`・EXPLAIN 形）は全列を要求する。`DELETE`・`TRUNCATE` は常に表単位。
 //! - 判別できない式（SET 右辺の式・ON CONFLICT 句）は SELECT を要求する側（厳しい側）に倒す。
 //! - ビューへの DML はビュー自身の権限だけを判定する（基底表はビュー所有者の権限で書く扱い）。
-//! - `SHOW`／`CANCEL PARTITIONED DML` はジョブ表だけを触り利用者の行に触れないので対象外。一時表だけを
-//!   対象にする文はセッションの所有物なので対象外。`COPY` は `copy.rs`（#1969）、`LOCK` は対象外。
+//! - `SHOW`／`CANCEL PARTITIONED DML`（ジョブ表だけを触り利用者の行に触れない）、一時表だけを対象にする文
+//!   （セッションの所有物）、`LOCK` は対象外。`COPY` は `copy.rs`。
 //! - エラーは固定文言の `42501`。表名・ロール ID・テナントを含めない。
 
 use crate::catalog::privilege::{

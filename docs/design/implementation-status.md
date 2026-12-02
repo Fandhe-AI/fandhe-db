@@ -2547,6 +2547,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記 `tracked: #3729`）。
 - production の挙動・依存・`unsafe`・公開 API・CI 構成の変更なし。#3857 には着手せず、扱いを #3729 でオーナー判断へ諮る。PG17 の実機照合は未実測。
 
+**Issue #3850（docs(design): matview の実体化の実行境界（実行者への同期応答と他文脈の実体化の分離）の設計記録を起草する。親 #3632。TABLE-42 のポインタ。詳細は [matview-materialization-boundary.md](matview-materialization-boundary.md)）**: docs だけの変更。production・テスト・依存・`unsafe`・公開 API・CI 構成は無変更。
+
+- ステータス: Proposed（オーナーの承認は #3632 で行う。実装 Issue は承認後に起票）。
+- 内容: 現状の整理、同期応答と別の境界の分離、非観測の契約、旧実体の掃除、Tx 内の経路の棚卸し、受理を広げる順序、#3730 案 A との整合、未決事項、実装 Issue の分割案。
+- spec の確認: TABLE-42 を確認した。食い違いの可能性は 2 項目（実体化の時点の項、更新待ちの文脈が旧実体を返す点と世代で実体を分ける点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
+
 **Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 - 本体 `create_table_as_body` は呼び出し元の write txn を受け取り begin・commit をしない。autocommit の包みが writer の取得と commit（効果が `Nothing` 以外で 1 回）を担う。write txn は 1 つだけ開く（旧 `record_ctas_noop` の 2 本目をやめた）。
@@ -2579,3 +2585,10 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 内側の `now()` は Tx 開始時刻に揃えた。期限は行ループで効くことを確認点の掃引で固定した。
 - CTAS を未対応の例にしていた拒否固定 4 本は `DROP MATERIALIZED VIEW IF EXISTS`（受け皿 #3703）へ差し替えた。
 - 対象外: #3859・#3860・#3861・#3863・#3703。一時表の CTAS は autocommit でも未対応で `intentional:` とした。
+
+**Issue #3859（feat(engine): Tx 内の CREATE TABLE ... AS で USING OPERATION_ID・IF NOT EXISTS・WITH NO DATA を受理する。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3859 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/txn_ctas.rs` の入口で 3 つの形の `0A000` を外した。writer の後に台帳の事前照合（`42P07` より前）・write txn 上の名前の確認を行い、効果（`Created`・`LedgerOnly`・`Nothing`）ごとに Tx の印を立てる。`LedgerOnly` は `has_writes` を立てて COMMIT で台帳を残す。
+- `parsed_operation_id` に CTAS を足した。同じ Tx 内の `operation_id` の再利用は `25000`（Issue 本文の字句とのずれ。オーナー確認事項）。
+- テスト: `sql80_txn_ctas_ledger.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`WITH NO DATA`・0 行・`IF NOT EXISTS`・台帳モード・3 テナント・判定順・暗黙 Tx）と `ctas_exec.rs` の単体テスト（対象が消えた場合）。
+- 対象外: #3860・#3861・#3863・#3703。
