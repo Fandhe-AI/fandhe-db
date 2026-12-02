@@ -1,11 +1,8 @@
 //! `setval` と `lastval`（TABLE-24・SQL-23、Issue #1691）の結合テスト。
 //! ポインタ: `docs/spec/04-behavior/data-model.md` TABLE-24 (1)(2)(4)、
-//! `docs/spec/04-behavior/error-format.md` ERR-6。設計記録は
-//! `docs/design/sequence-namespace-and-ledger.md` §10。
-//!
-//! 実 `Storage` ＋ `CpuScalarProvider`、`EngineCore::execute_sql_in_session`／
-//! `execute_sql_in_txn` を production 経路として使う。期待値は PostgreSQL 17 の挙動
-//! （`do_setval`／`lastval`）に揃える。
+//! `docs/spec/04-behavior/error-format.md` ERR-6。設計記録: `docs/design/sequence-namespace-and-ledger.md` §10。
+//! 実 `Storage` ＋ `CpuScalarProvider`、`EngineCore::execute_sql_in_session`／`execute_sql_in_txn` を
+//! production 経路として使い、期待値は PostgreSQL 17 の挙動（`do_setval`／`lastval`）に揃える。
 //!
 //! | 手順 | 期待 |
 //! | ---- | ---- |
@@ -15,8 +12,7 @@
 //! | `MAXVALUE 3` の SEQUENCE へ `setval(3)` | 次の nextval は `2200H`（CYCLE なら 1） |
 //! | 範囲外（MIN 未満・MAX 超過・i64 範囲外） | `22003` |
 //! | `setval('s', 10)` → `currval('s')` | 10 |
-//! | `setval('s', 10, false)` のみ → `currval('s')` | `55000` |
-//! | `setval` のみ → `lastval()` | `55000` |
+//! | `setval('s', 10, false)` のみ → `currval('s')`、`setval` のみ → `lastval()` | `55000` |
 //! | `nextval('a')` → `nextval('b')` → `lastval()` | b の値 |
 //! | `nextval('s')` → `setval('s', 50)` → `lastval()` | 50 |
 //! | nextval → DROP SEQUENCE → `lastval()` | `55000`（同名で作り直しても `55000`） |
