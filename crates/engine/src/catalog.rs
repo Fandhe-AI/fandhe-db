@@ -19786,7 +19786,7 @@ impl Storage {
     /// 対象の解決は本体（`drop_tables_collecting_sequences` の Phase 1）と同じ順序・同じ誤りで行い、
     /// 種別違いは `WrongObjectKind`（`42809`）、`IF EXISTS` なしの不在は `TableNotFound`（`42P01`）で返す
     /// （matview の事前拒否の `0A000` が autocommit と同じ SQLSTATE を隠さないため）。`IF EXISTS` の不在だけを読み飛ばす。
-    /// 閉包は本体と同じ `enumerate_drop_dependents_with`（中断確認つき）で取る。依存を正確に検証できない
+    /// 標準形の関数が参照する表は閉包の前に `2BP01` で返す。閉包は本体と同じ `enumerate_drop_dependents_with`（中断確認つき）で取る。依存を正確に検証できない
     /// （`conservative`）ときは本体が `2BP01` にするため偽を返す。列挙の失敗は呼び出し元が本体と同じ写像で伝える。何も書かない。
     pub(crate) fn drop_tables_cascade_reaches_matview_in_txn(
         &self,
@@ -19817,6 +19817,15 @@ impl Storage {
         }
         if roots.is_empty() {
             return Ok(false);
+        }
+        // 標準形の関数本体が参照する表は閉包の列挙より先に `2BP01` で拒否する（本体と同じ優先順位。matview の
+        // `0A000` が autocommit の `2BP01` を隠さないため。読み取り専用）。
+        for root in &roots {
+            if let dependency::DropTarget::Table(name) = root {
+                crate::interrupt::check_reason_at("drop_table_fn_deps")
+                    .map_err(CatalogError::Interrupted)?;
+                reject_relation_with_function_dependents_in_txn(write_txn, name)?;
+            }
         }
         let closure = dependency::enumerate_drop_dependents_with(write_txn, &roots, true)?;
         if closure.conservative {

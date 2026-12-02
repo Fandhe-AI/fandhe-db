@@ -212,6 +212,7 @@ fn cascade_reaching_a_matview_is_rejected_without_writes() {
 
 /// matview の事前拒否が対象解決の誤りを隠さない: 不在（`IF EXISTS` なし）は `42P01`、種別違い（ビュー）は `42809` を
 /// autocommit と同じ SQLSTATE で返す。`IF EXISTS` の不在は読み飛ばし、matview の道連れだけが `0A000` になる。
+// tracked: #3703
 #[test]
 fn cascade_precheck_keeps_name_resolution_errors() {
     let (core, _g) = new_core("sql3746-matview-resolve");
@@ -241,6 +242,27 @@ fn cascade_precheck_keeps_name_resolution_errors() {
         "DROP TABLE IF EXISTS s.nosuch, s.t CASCADE",
     );
     assert_eq!(shown(&r), format!("0A000: {MSG_MATVIEW}"));
+}
+
+/// matview の事前拒否が標準形の関数依存の `2BP01` を隠さない（本体は閉包の列挙前に関数依存を検査する）。
+/// `s.t` に matview、`public.p` に標準形の関数が依存するとき、Tx 内も autocommit と同じ `2BP01` を返す。
+// tracked: #3703
+#[test]
+fn cascade_precheck_reports_function_dependents_before_matview() {
+    let (core, _g) = new_core("sql3746-matview-fn");
+    prepare(&core);
+    auto_ok(&core, "CREATE MATERIALIZED VIEW s.mv AS SELECT id FROM s.t");
+    auto_ok(
+        &core,
+        "CREATE FUNCTION fp(x BIGINT) RETURNS BIGINT BEGIN ATOMIC SELECT count(*) FROM public.p; END",
+    );
+    let sql = "DROP TABLE s.t, public.p CASCADE";
+    let base = shown(&auto_as(&core, "alice", sql));
+    assert!(base.starts_with("2BP01"), "{base}");
+    let (mut session, mut txn) = begin_session(&core, Some("s, public"));
+    let r = tx(&core, &mut session, &mut txn, sql);
+    assert_eq!(shown(&r), base);
+    tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
 /// 同じ Tx で作った SCHEMA 配下の表も DROP でき、COMMIT 後には何も残らない。
