@@ -1,12 +1,12 @@
-//! DDL を積んだ明示 Tx で、データ変更 CTE（と、受理に変わった `MERGE`・`UPDATE ... FROM`・`DELETE ... USING`）の Describe(S)・Bind が
-//! Execute と同じ `0A000` で拒否されること（Issue #3717。SQL-80 のポインタ。設計記録:
+//! DDL を積んだ明示 Tx で、データ変更 CTE（簡易クエリは Issue #3967 で受理。`MERGE`・`UPDATE ... FROM`・`DELETE ... USING` は拡張クエリも受理）の
+//! 拡張クエリの Describe(S)・Bind が `0A000` で拒否されること（Issue #3717。SQL-80 のポインタ。設計記録:
 //! `docs/design/explicit-transaction.md` V7）を、生バイトの wire クライアント越しに固定する結合テスト。
 //! 拒否された拡張クエリの段は ErrorResponse の後に Sync で `ReadyForQuery`（`E`）へ戻り、RowDescription は送られない。
 //! DDL を積んでいない Tx では従来どおり RowDescription を返す。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリの実行を、Issue #3827 で拡張クエリ（Describe・Bind・Execute）も受理した
 //! （下の `extended_update_from_is_accepted_after_ddl`）。`DELETE ... USING`（実表のみ）も Issue #3828 で同じく受理した
-//! （`extended_delete_using_is_accepted_after_ddl`）。`MERGE`（実表どうし）も Issue #3829 で受理した（`extended_merge_is_accepted_after_ddl`）。残る形（データ変更 CTE）の Describe(S)・Bind は拒否のまま（受け皿は #3691）。
+//! （`extended_delete_using_is_accepted_after_ddl`）。`MERGE`（実表どうし）も Issue #3829 で受理した（`extended_merge_is_accepted_after_ddl`）。データ変更 CTE は Issue #3967 で簡易クエリの実行を受理し、拡張クエリの Describe(S)・Bind は拒否のまま（受け皿は #3691）。
 
 use crate::common;
 use crate::temp_db;
@@ -99,7 +99,7 @@ fn begin_with_ddl(stream: &mut std::net::TcpStream) {
     );
 }
 
-// tracked: #3691, #3829
+// tracked: #3691
 #[test]
 fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -115,7 +115,7 @@ fn describe_statement_of_rejected_forms_is_0a000_after_ddl() {
     }
 }
 
-// tracked: #3691, #3829
+// tracked: #3691
 #[test]
 fn bind_of_rejected_forms_is_0a000_after_ddl() {
     for sql in FORMS {
@@ -130,21 +130,48 @@ fn bind_of_rejected_forms_is_0a000_after_ddl() {
     }
 }
 
-// tracked: #3691
+// 簡易クエリのデータ変更 CTE は、DDL 済みの Tx（同じ Tx で足した列を `RETURNING` で返し、外側で参照する形）で受理される
+// （Issue #3967。拡張クエリの Describe(S)・Bind は上のとおり拒否のまま）。RowDescription・DataRow・`SELECT n` を返し、Tx は `T` のまま。
 #[test]
-fn simple_query_gives_the_same_sqlstate_after_ddl() {
-    // `UPDATE ... FROM`・`DELETE ... USING`（Issue #3735）・`MERGE`（Issue #3736）は簡易クエリでは受理される
-    // （下の `simple_*_is_accepted_after_ddl`）。
-    for sql in FORMS.iter().filter(|s| {
-        !s.starts_with("UPDATE ") && !s.starts_with("DELETE ") && !s.starts_with("MERGE ")
-    }) {
-        let (mut stream, _guard) = connect();
-        begin_with_ddl(&mut stream);
-        send_simple_query(&mut stream, &format!("{sql};"));
-        expect_error_response_with_sqlstate(&mut stream, "0A000");
-        assert_eq!(read_ready_for_query_status(&mut stream), b'E', "{sql}");
-        expect_tag(&mut stream, "ROLLBACK;", "ROLLBACK", b'I');
+fn simple_data_modifying_cte_is_accepted_after_ddl() {
+    let (mut stream, _guard) = connect();
+    begin_with_ddl(&mut stream);
+    expect_tag(
+        &mut stream,
+        "INSERT INTO t (id, body) VALUES (1, 'a') USING OPERATION_ID 'wire-dm1';",
+        "INSERT 0 1",
+        b'T',
+    );
+    send_simple_query(
+        &mut stream,
+        "WITH d AS (UPDATE t SET extra = body || '!' WHERE id >= 1 AND id <= 1 RETURNING id, extra) SELECT extra FROM d LIMIT 10;",
+    );
+    assert_eq!(read_row_description(&mut stream), vec!["extra".to_string()]);
+    let (kind, _) = read_message(&mut stream);
+    assert_eq!(kind, b'D', "DataRow");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'T');
+    expect_tag(&mut stream, "COMMIT;", "COMMIT", b'I');
+}
+
+// 複数文の簡易クエリ（暗黙 Tx）でも、同じメッセージ内の DDL の後のデータ変更 CTE が受理される（Issue #3967）。
+#[test]
+fn multi_statement_message_accepts_data_modifying_cte_after_ddl() {
+    let (mut stream, _guard) = connect();
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT);",
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, body TEXT);",
+    ] {
+        expect_tag(&mut stream, sql, "CREATE TABLE", b'I');
     }
+    send_simple_query(
+        &mut stream,
+        "ALTER TABLE t ADD COLUMN extra TEXT; WITH d AS (UPDATE t SET extra = 'x' WHERE id >= 1 AND id <= 1 RETURNING extra) SELECT extra FROM d LIMIT 10;",
+    );
+    assert_eq!(read_command_complete(&mut stream), "ALTER TABLE");
+    assert_eq!(read_row_description(&mut stream), vec!["extra".to_string()]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 0");
+    assert_eq!(read_ready_for_query_status(&mut stream), b'I');
 }
 
 // 簡易クエリの `UPDATE ... FROM` は、DDL 済みの Tx（同じ Tx で足した列を使う形）で受理される（Issue #3718）。

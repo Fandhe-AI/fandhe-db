@@ -2713,3 +2713,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 共有の述語 `post_ddl_materialized_cte_allowed` で、DDL 済みの Tx の具体化 CTE・再帰 CTE の素の `SELECT`・`EXPLAIN`・`EXPLAIN ANALYZE` と、CTE／派生表を入力にする JOIN の `EXPLAIN [ANALYZE]` を受理する。結果列の導出・走査分類は共有 write txn から読む。ビュー・matview・`removed`・`schema_changed`・guarded と、これらの形の `EXPLAIN (VERBOSE)` は固定文言の `0A000` のまま。
 - 新設テストは `sql3776_txn_explain_cte.rs`（engine）・`sql3776_txn_explain_cte.rs`（wire-server）。設計記録は `explicit-transaction.md` の「#3776 の実装記録」。
 - 対象外: VERBOSE と PG17 照合は #3694、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
+
+## Issue #3967（DDL 済みの Tx のデータ変更 CTE。簡易クエリのみ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- DDL 済みの Tx のデータ変更 CTE を簡易クエリで受理する。事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）の表スキーマを共有 write txn から読み（`ddl_writer`）、DDL なしの Tx・autocommit・Describe は従来どおり確定済みカタログを読む。基準の世界（同じ DDL を autocommit で確定した世界）と結果・SQLSTATE・文言を一致させる。
+- 拡張クエリは `simple_query_only_after_ddl_form` で、副文の対象表・波及先のトリガは `check_post_ddl_triggers` で、固定文言の `0A000` のまま閉じる（許可リストと同じコミット）。
+- 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
+- 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
