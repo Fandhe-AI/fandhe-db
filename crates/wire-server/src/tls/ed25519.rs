@@ -1,36 +1,22 @@
-//! Ed25519 署名生成・検証（RFC 8032 §5.1。TASK-228・WIRE-9・HTTP-10
-//! ポインタ。Issue #961・親 #941）。
+//! Ed25519 署名生成・検証（RFC 8032 §5.1。TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! 呼び出し元は [`super::certificate_verify`]（`CertificateVerify` の署名
-//! 対象組み立て。Issue #961）と、後続の起動経路（鍵読み込み → 公開鍵導出。
-//! Issue #967）。呼び出し先は [`super::field25519`]（GF(2^255-19) の定数時間
-//! フィールド算術。X25519（Issue #955）と共有する）・[`super::sha512`]
-//! （鍵展開・nonce・チャレンジ値のハッシュ計算。Issue #960）・
-//! [`super::pkcs8::Ed25519Seed`]（正規の鍵入力。Issue #962）。
+//! 呼び出し元は [`super::certificate_verify`]（署名対象の組み立て）と起動経路（鍵読み込み →
+//! 公開鍵導出）。呼び出し先は [`super::field25519`]（GF(2^255-19) の定数時間算術。X25519 と
+//! 共有）・[`super::sha512`]（鍵展開・nonce・チャレンジ値）・[`super::pkcs8::Ed25519Seed`]
+//! （正規の鍵入力）。
 //!
-//! **表現**: 曲線点は拡張座標 `(X:Y:Z:T)`（`x=X/Z`・`y=Y/Z`・`xy=T/Z`）で
-//! 保持する。加算式（RFC 8032 §5.1.4 の統一加算式。twisted Edwards
-//! `a=-1` に対して完全（complete）であり、単位元・自己加算でも例外分岐が
-//! 不要）・doubling 式はいずれも数値的に affine 参照実装と照合済みの
-//! 公知の手法（curve25519 系実装で広く使われる add-2008-hwcd 系の式）。
-//!
-//! **定数時間性**: 秘密値（クランプ済みスカラー `a`・nonce `r`）が通る
-//! 経路（[`scalar_mul`]・mod L のスカラー演算 [`scalar`]）は、秘密値に
-//! 依存する分岐・配列添字・テーブル参照を持たない。[`scalar_mul`] は
-//! 256 回固定の double-and-add-always（ビット抽出は公開のループカウンタ
-//! のみを添字に使う）、mod L の還元・乗算はビット単位 Horner 法
-//! （[`scalar`] モジュール）で行う。点復元（[`EdwardsPoint::decompress`]）・
-//! 署名検証は公開値（自分の公開鍵・検証対象の署名）にのみ実行されるため
-//! 分岐があってもよい（各関数のコメントに明記する）。
-//!
-//! **ゼロ化の限界**: [`SigningKey`] の `Drop`・[`SigningKey::wipe`] は
-//! `unsafe`（`write_volatile` 等）を使わない best-effort であり、最適化に
-//! よる消去省略が起きない保証はない（[`super::hkdf`]・[`super::sha512`]・
-//! [`super::pkcs8::Ed25519Seed`] と同じ限界）。
-//!
-//! **対象外**: alert の実送出・接続への結線（#965・#967 の担当）。
-//! クライアント証明書・クライアント側 CertificateVerify（親 #941 の対象外）。
-//! 可変時間の高速検証・バッチ検証（不要）。
+//! - 表現: 曲線点は拡張座標 `(X:Y:Z:T)`（`x=X/Z`・`y=Y/Z`・`xy=T/Z`）。加算式は RFC 8032
+//!   §5.1.4 の統一加算式（`a=-1` に対して完全で、単位元・自己加算でも例外分岐が不要）、
+//!   doubling は add-2008-hwcd 系で、いずれも affine 参照実装と照合済み。
+//! - 定数時間性: 秘密値（クランプ済みスカラー `a`・nonce `r`）が通る [`scalar_mul`] と
+//!   mod L のスカラー演算（[`scalar`]）は、秘密値に依存する分岐・添字・テーブル参照を持たない。
+//!   [`scalar_mul`] は 256 回固定の double-and-add-always（添字は公開のループカウンタのみ）、
+//!   mod L はビット単位 Horner 法。点復元（[`EdwardsPoint::decompress`]）・署名検証は公開値
+//!   にのみ実行されるため分岐があってもよい（各関数のコメントに明記）。
+//! - ゼロ化の限界: [`SigningKey`] の `Drop`・[`SigningKey::wipe`] は `unsafe` を使わない
+//!   best-effort で、最適化による消去省略が起きない保証はない（[`super::hkdf`] と同じ限界）。
+//! - 対象外: alert の実送出・接続への結線（#965・#967）、クライアント証明書・クライアント側
+//!   CertificateVerify、可変時間の高速検証・バッチ検証。
 
 use super::field25519::Fe;
 use super::hkdf::zeroize;

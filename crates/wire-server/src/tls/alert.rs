@@ -93,9 +93,8 @@ pub enum ReceivedAlert {
     /// `close_notify`。相手の送信方向の正常終了として扱う。
     Closed,
     /// `user_canceled`。RFC 8446 §6.1 により後続に `close_notify` が続く
-    /// 通知であり、この時点では接続を終了しない（PR #1046 レビュー指摘:
-    /// 従来は `close_notify` と同じ `Closed` に分類していたため、後続の
-    /// `close_notify` を読まずに切断していた）。受信側の扱いは
+    /// 通知であり、この時点では接続を終了しない（`Closed` と同一視すると後続の
+    /// `close_notify` を読まずに切断する）。受信側の扱いは
     /// [`super::server_handshake`] が担う。
     UserCanceled,
     /// 上記以外（未知の description を含む）。エラー alert として扱う。
@@ -155,9 +154,8 @@ mod tests {
         assert_eq!(classify_received(close), ReceivedAlert::Closed);
     }
 
-    /// PR #1046 レビュー指摘の回帰: `user_canceled` は `close_notify` と
-    /// 同じ終了通知ではなく、後続の `close_notify` を待つ取り消し通知として
-    /// 分類する（level に依らない）。
+    /// `user_canceled` の分類の確認: `close_notify` と同じ終了通知ではなく、
+    /// 後続の `close_notify` を待つ取り消し通知として扱う（level に依らない）。
     #[test]
     fn classifies_user_canceled_as_notification_not_closure() {
         for level in [AlertLevel::Warning, AlertLevel::Fatal] {

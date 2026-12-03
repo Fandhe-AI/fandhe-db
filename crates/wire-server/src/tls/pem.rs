@@ -1,32 +1,20 @@
 //! PEM（RFC 7468）ブロックのデコードと、鍵・証明書ファイルの上限付き読み込み
-//! （TASK-228・WIRE-9・HTTP-10 ポインタ。Issue #962・親 #941）。
+//! （TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! 自作 TLS 1.3 サーバー（[`super`] を参照）が運用者から受け取るサーバー
-//! 秘密鍵・証明書チェーンのファイルは、いずれも PEM テキストとして渡される
-//! ことを前提にする。本モジュールはその外側の皮（base64 でエンコードされた
-//! バイト列を BEGIN/END ラベルで区切る構文）だけを解く。PKCS#8 の DER
-//! パースは [`super::pkcs8`]、X.509 証明書の DER パース・Certificate
-//! メッセージへの組み込みは #963 の担当であり、いずれも本モジュールへは
-//! 依存しない（本モジュールが返すのはデコード済みの生 DER バイト列のみ）。
+//! 運用者が渡すサーバー秘密鍵・証明書チェーンの PEM テキストについて、外側の皮（base64 を
+//! BEGIN/END ラベルで区切る構文）だけを解き、デコード済みの生 DER バイト列を返す。
+//! PKCS#8 のパースは [`super::pkcs8`]、X.509 のパースは [`super::x509`] の担当で、
+//! 本モジュールへは依存しない。
 //!
-//! ## lax／strict の線引き
-//!
-//! - 改行は LF・CRLF のいずれも受け付け、行の長さは強制しない
-//!   （RFC 8410 §10.2 の証明書例が 66 文字行を使うため、64 文字固定にすると
-//!   公開テストベクタ自体が通らなくなる）
-//! - ブロックの外側に許すのは空白・改行のみで、`Bag Attributes` のような
-//!   説明文は受け付けない（fail-closed を優先する意図的な選択）
-//! - 本文中に `:` を含む行（RFC 1421 形式の暗号化ヘッダ）があれば拒否する
-//! - ASCII 範囲外のバイトが 1 つでもあれば拒否する
-//!
-//! ## 定数時間 base64 デコード
-//!
-//! 秘密鍵（`PRIVATE KEY` ブロック）の base64 は、既存の `auth::base64_std`・
-//! `http::query::base64_std`（いずれも文字ごとの `match` 分岐でデコードする）
-//! とは意図的に別実装にし、sextet 値を算術マスクで求める（秘密鍵バイト由来の
-//! base64 文字に依存する分岐・テーブル参照を作らない。[`.claude/rules/coding-rust.md`]
-//! の「untrusted 入力の扱い」および本 Issue の共通条件）。証明書（公開データ）
-//! にも同じデコーダを使い、実装を 1 つに保つ。
+//! - lax／strict: 改行は LF・CRLF とも受け付け、行長は強制しない（RFC 8410 §10.2 の証明書例が
+//!   66 文字行のため）。ブロック外に許すのは空白・改行のみで、`Bag Attributes` のような説明文は
+//!   fail-closed に拒否する。本文中に `:` を含む行（RFC 1421 形式の暗号化ヘッダ）と
+//!   ASCII 範囲外のバイトも拒否する。
+//! - 定数時間 base64: 秘密鍵（`PRIVATE KEY`）の base64 は、文字ごとの `match` 分岐を使う
+//!   `auth::base64_std`・`http::query::base64_std` とは別実装にし、sextet 値を算術マスクで
+//!   求める（秘密鍵由来の base64 文字に依存する分岐・テーブル参照を作らない。
+//!   `.claude/rules/coding-rust.md` の「untrusted 入力の扱い」）。証明書（公開データ）にも
+//!   同じデコーダを使い、実装を 1 つに保つ。
 
 use std::fmt;
 use std::fs::File;
@@ -52,9 +40,8 @@ pub const MAX_CERTIFICATE_CHAIN_LEN: usize = 8;
 /// `decode_ed25519_private_key_pem`）は `pub` API であり、
 /// `load_certificate_chain_file`／`load_private_key_file` が課す
 /// [`read_bounded_file`] 由来の上限（呼び出し元側の防御）を経由しない
-/// 直接呼び出しに対しては、これまでファイルサイズ上限が一切存在しなかった
-/// （PR #1030 codex-review P1 指摘）。本モジュールが正当に扱う最大の入力は
-/// 証明書チェーン PEM（[`MAX_CERTIFICATE_FILE_LEN`]）であるため、
+/// 直接呼び出しに対してもサイズ上限を課すための値。本モジュールが正当に
+/// 扱う最大の入力は証明書チェーン PEM（[`MAX_CERTIFICATE_FILE_LEN`]）であるため、
 /// `scan_blocks` 自体の入口でこの値を上限として fail-closed に拒否する。
 pub const MAX_PEM_SCAN_INPUT_LEN: usize = MAX_CERTIFICATE_FILE_LEN as usize;
 
@@ -63,11 +50,10 @@ pub const MAX_PEM_SCAN_INPUT_LEN: usize = MAX_CERTIFICATE_FILE_LEN as usize;
 /// 証明書チェーンの意味的な上限（[`MAX_CERTIFICATE_CHAIN_LEN`]）は
 /// 走査完了後に `decode_certificate_chain_pem` が判定するため、走査自体は
 /// ここでブロック数を独立に打ち切らないと、短い空ブロックを大量に並べる
-/// ことで「入力サイズ × ブロック数」規模のメモリ確保を誘発できてしまう
-/// （PR #1030 codex-review P1 指摘）。秘密鍵は 1 ブロックしか許さないため、
-/// 証明書チェーンの上限より十分大きい値を汎用の走査時上限として設定し、
-/// 既存の意味的上限（証明書チェーン 8 本・秘密鍵 1 本）の挙動・エラー
-/// メッセージは変えない。
+/// ことで「入力サイズ × ブロック数」規模のメモリ確保を誘発できてしまう。
+/// 秘密鍵は 1 ブロックしか許さないため、証明書チェーンの上限より十分大きい値を
+/// 汎用の走査時上限として設定し、既存の意味的上限（証明書チェーン 8 本・
+/// 秘密鍵 1 本）の挙動・エラーメッセージは変えない。
 const MAX_PEM_BLOCKS_PER_SCAN: usize = 64;
 
 /// 秘密値（ファイルバッファ・base64 除去後テキスト・デコード後の DER）を
@@ -582,7 +568,7 @@ fn scan_blocks(text: &[u8]) -> Result<Vec<RawBlock>, PemError> {
     // `text` は `pub` API（`decode_certificate_chain_pem`・
     // `decode_private_key_pem`）へ直接渡されうるため、呼び出し元
     // （`read_bounded_file` 経由の `load_*_file`）を経由しない大入力にも
-    // ここで fail-closed に上限を課す（PR #1030 codex-review P1 指摘）。
+    // ここで fail-closed に上限を課す。
     if text.len() > MAX_PEM_SCAN_INPUT_LEN {
         return Err(PemError::InputTooLarge {
             max: MAX_PEM_SCAN_INPUT_LEN,
@@ -624,7 +610,7 @@ fn scan_blocks(text: &[u8]) -> Result<Vec<RawBlock>, PemError> {
             // ブロック本体の確保（下記）を行う前に上限を検査する
             // （検査を走査完了後まで遅延させると、短い空ブロックを大量に
             // 並べるだけで「入力サイズ × ブロック数」規模のメモリ確保を
-            // 誘発できてしまう。PR #1030 codex-review P1 指摘）。
+            // 誘発できてしまう）。
             block_count += 1;
             if block_count > MAX_PEM_BLOCKS_PER_SCAN {
                 return Err(PemError::TooManyBlocksInScan {
@@ -800,7 +786,7 @@ mod tests {
     fn scan_blocks_rejects_input_over_max_scan_len() {
         // `text` は `pub` API へ直接渡されうるため、`read_bounded_file` を
         // 経由しない呼び出しでも `MAX_PEM_SCAN_INPUT_LEN` で拒否される
-        // ことを固定する（PR #1030 codex-review P1 指摘）。
+        // ことを固定する。
         let oversized = vec![b'a'; MAX_PEM_SCAN_INPUT_LEN + 1];
         assert_eq!(
             decode_certificate_chain_pem(&oversized),
@@ -814,11 +800,10 @@ mod tests {
     fn scan_blocks_rejects_many_short_blocks_before_reserving_per_block_memory() {
         // 短い（本文なしの）BEGIN/END ブロックを大量に並べても、
         // ブロック数上限が走査完了を待たずに発火することを固定する。
-        // 修正前は `decode_certificate_chain_pem` の
-        // `chain.len() > MAX_CERTIFICATE_CHAIN_LEN` 判定が走査完了後にしか
-        // 行われず、各ブロックが `text.len()` バイトを確保していたため、
+        // `chain.len() > MAX_CERTIFICATE_CHAIN_LEN` 判定は走査完了後なので、
+        // 走査時上限が無いと各ブロックが `text.len()` バイトを確保し、
         // 1 MiB 以下の入力でも「入力サイズ × ブロック数」規模のメモリ
-        // 確保を誘発できた（PR #1030 codex-review P1 指摘）。
+        // 確保を誘発できる。
         let mut text = String::new();
         for _ in 0..(MAX_PEM_BLOCKS_PER_SCAN + 1) {
             text.push_str("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n");

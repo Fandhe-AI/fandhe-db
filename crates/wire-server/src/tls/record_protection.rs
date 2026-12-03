@@ -1,52 +1,23 @@
-//! TLS 1.3 レコード保護層（RFC 8446 §5.2〜§5.5。TASK-228・WIRE-9・HTTP-10
-//! ポインタ。Issue #959・親 #941）。
+//! TLS 1.3 レコード保護層（RFC 8446 §5.2〜§5.5。TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! [`super::record`]（鍵・暗号・状態を持たないフレーミング）・
-//! [`super::key_schedule`]（traffic secret → `TrafficKeys` の導出）・
-//! [`super::aes_gcm`]（鍵一つ分の AEAD 暗号化／復号）の 3 モジュールを
-//! つなぎ、以下を担う:
+//! [`super::record`]（フレーミング）・[`super::key_schedule`]（`TrafficKeys`）・
+//! [`super::aes_gcm`]（鍵一つ分の AEAD）をつなぎ、次を担う:
 //! - per-record nonce（iv XOR シーケンス番号）の導出とシーケンス番号の管理
 //!   （wrap 防止・RFC 8446 §5.5 の AEAD 使用上限）
-//! - `TLSInnerPlaintext`（内容型の付加・ゼロパディング）の組み立て・復元
-//! - AAD（外側レコードヘッダ 5 バイト）の構成
-//! - handshake 鍵 → application 鍵への、送信・受信それぞれ独立したタイミング
-//!   での切替（[`Sealer`]・[`Opener`]）
+//! - `TLSInnerPlaintext`（内容型・ゼロパディング）の組み立て・復元と AAD の構成
+//! - handshake 鍵 → application 鍵への送信・受信独立の切替（[`Sealer`]・[`Opener`]）
 //!
-//! # 対象外の範囲
+//! 対象外: 切替タイミングの判断（#965。ここは `install_*_keys` による遷移の強制のみ）・
+//! transcript hash と Finished（#964）・alert の実送出・`KeyUpdate`・0-RTT・パディング方針。
+//! application epoch の内側 Handshake は [`Opener::open`] が `unexpected_message` で、
+//! [`Sealer`] が [`ProtectionError::SendContractViolation`] で拒否する（対称）。
 //!
-//! - 「いつ切り替えるか」の判断（server Finished を送った直後・client
-//!   Finished を受け取った直後、という具体的なタイミング）は [`Sealer`]・
-//!   [`Opener`] の呼び出し元＝#965 の状態機械が担う。本モジュールは切替の
-//!   仕組み（`install_handshake_keys`／`install_application_keys` による
-//!   状態遷移の強制）だけを提供する
-//! - transcript hash・Finished の verify_data 計算/検証（#964）
-//! - alert の実送出・接続への結線（#965・#966 以降）
-//! - `KeyUpdate` による rekey・0-RTT・送信パディング方針の決定（対象外。
-//!   [`Opener::open`] は application epoch で内側 Handshake 型を受理せず
-//!   `unexpected_message` で拒否するため、`KeyUpdate`（type 24）を含む
-//!   post-handshake Handshake メッセージは構造的に受理できない。送信側も
-//!   [`Sealer`]（`seal`／`seal_fragmented`／`seal_detached`）が application
-//!   epoch の内側 Handshake を [`ProtectionError::SendContractViolation`]
-//!   で拒否し、送受信で対称にしている）
-//!
-//! # 定数時間についての整理
-//!
-//! - `TLSInnerPlaintext` の末尾パディング除去（[`decode_inner_plaintext`]）は
-//!   復号後の平文全体を固定長で 1 回走査し、各バイトが非ゼロかどうかの
-//!   マスク演算だけで「末尾の非ゼロバイト（内容型）の位置」を選び出す。
-//!   秘密値（平文の中身）に依存する分岐・添字は使わない
-//! - 走査後に分岐するのは、公開してよい結果（全ゼロで拒否するか、
-//!   切り詰め後の長さ）だけである。切り詰め後の長さはこの後の処理
-//!   （呼び出し元へ渡す `Vec` の長さ）で結局公開されるため、走査自体を
-//!   定数時間にする意味は「パディング長そのもの」を計算時間差から
-//!   推測できないようにする点にある
-//! - nonce の XOR（[`RecordCipher::nonce`]）も分岐なし
-//! - AEAD のタグ検証・復号は [`super::aes_gcm::Aes128Gcm`] の契約
-//!   （検証成功時のみ復号する）にそのまま従う
-//!
-//! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず `get()`・
-//! `checked_*`・マスク演算で処理する（`.claude/rules/coding-rust.md` P0）。
-//! `unsafe` は使わない。
+//! 定数時間: [`decode_inner_plaintext`] は平文全体を固定長で 1 回走査しマスク演算だけで内容型の
+//! 位置を選ぶ（パディング長を計算時間差から推測させない）。秘密値に依存する分岐・添字は無く、
+//! 分岐するのは公開してよい結果（全ゼロで拒否か切り詰め後の長さ）だけ。nonce の XOR も分岐なし。
+//! タグ検証・復号は [`super::aes_gcm::Aes128Gcm`] の契約（検証成功時のみ復号）に従う。
+//! 受信経路のため `unwrap`／`expect`／添字アクセスを使わず `get()`・`checked_*` で処理し
+//! （`.claude/rules/coding-rust.md` P0）、`unsafe` は使わない。
 
 use super::aes_gcm::{AeadError, Aes128Gcm, TAG_LEN};
 use super::hkdf::zeroize;
@@ -460,11 +431,10 @@ impl Sealer {
     /// 現在の epoch に応じて、呼び出し元が [`super::record::Record::
     /// serialize_into`] へ渡すべき [`RecordKind`] を返す（`Plaintext` epoch
     /// は [`RecordKind::Plaintext`]、それ以外は [`RecordKind::Ciphertext`]）。
-    /// [`Opener::record_kind`] とは独立した送信側（seal 済みデータ）の値
-    /// であり、両者を混同しない（#965 レビュー指摘。本実装は
-    /// [`Sealer`]／[`Opener`] が常に同時に鍵切替する構成のため現状は
-    /// 両者が同値になるが、将来非対称な鍵切替が入っても書き込み側の検証が
-    /// 誤った epoch を参照しないよう区別する）。
+    /// [`Opener::record_kind`] とは独立した送信側（seal 済みデータ）の値で、
+    /// 両者を混同しない。現状は [`Sealer`]／[`Opener`] が常に同時に鍵切替する
+    /// ため同値になるが、将来非対称な鍵切替が入っても書き込み側の検証が
+    /// 誤った epoch を参照しないよう区別する。
     pub fn record_kind(&self) -> RecordKind {
         match self.epoch {
             Epoch::Plaintext => RecordKind::Plaintext,
@@ -473,20 +443,14 @@ impl Sealer {
     }
 
     /// `content` を 1 レコード分 seal する。`padding_len` は呼び出し側が
-    /// 明示的に指定するパディング長（通常呼び出しは 0 を渡す。パディング
-    /// 方針を決める仕組みはこのモジュールでは提供しない）。
+    /// 明示的に指定するパディング長（通常は 0。パディング方針を決める仕組みは
+    /// このモジュールでは提供しない）。
     ///
-    /// `Plaintext` epoch では `Handshake`／`Alert` の平文レコードだけを
-    /// 許可する（`ApplicationData`・`ChangeCipherSpec` はこの epoch では
-    /// 送信できない。CCS は鍵状態を持たない固定レコードのため、呼び出し
-    /// 元がこの `Sealer` を経由せず直接組み立てる契約とする）。
-    /// `Handshake` epoch でも `ApplicationData` は送信できない
-    /// （[`ProtectionError::SendContractViolation`]。0-RTT 非対応の本実装
-    /// では Finished 完了前のアプリケーションデータ送信を認めないため）。
-    ///
-    /// epoch ごとに送出できる内側 content type は次のとおり（CCS は
-    /// `Plaintext` で `SendContractViolation`、保護 epoch で
-    /// `ForbiddenInnerType`）。
+    /// epoch ごとに送出できる内側 content type は次のとおり。CCS は固定
+    /// レコードのため呼び出し元が直接組み立てる契約で、`Plaintext` では
+    /// `SendContractViolation`、保護 epoch では `ForbiddenInnerType` になる。
+    /// `Handshake` epoch の `ApplicationData` は、0-RTT 非対応で Finished 完了前の
+    /// アプリケーションデータ送信を認めないため拒否する。
     ///
     /// | epoch | 許可 | 拒否（`SendContractViolation`） |
     /// | ----- | ---- | ------------------------------ |
@@ -494,11 +458,9 @@ impl Sealer {
     /// | `Handshake` | `Handshake`／`Alert` | `ApplicationData` |
     /// | `Application` | `Alert`／`ApplicationData` | `Handshake` |
     ///
-    /// `Application` epoch の内側 Handshake は、受信側 [`Opener::open`] が
-    /// 同 epoch の内側 Handshake を拒否する（post-handshake の
-    /// NewSessionTicket・KeyUpdate 非対応）のと対称に、送信側でも拒否する。
-    /// 拒否はシーケンス番号の消費・nonce 導出・暗号化より前に行うため、
-    /// 拒否後も seq は進まない。
+    /// `Application` epoch の内側 Handshake は、受信側 [`Opener::open`] が拒否する
+    /// （NewSessionTicket・KeyUpdate 非対応）のと対称に送信側でも拒否する。
+    /// 拒否はシーケンス番号の消費・nonce 導出・暗号化より前に行うため、seq は進まない。
     pub fn seal(
         &mut self,
         content_type: ContentType,
@@ -602,30 +564,25 @@ impl Sealer {
         }
     }
 
-    /// `content` を現在の送信 seq で seal するが、[`RecordCipher::advance`]
-    /// を呼ばずシーケンス番号を消費しない（detached seal）。RECOVER-6
-    /// （緊急応答。Issue #1080）の panic フックが `TlsStream` 越しに
-    /// 緊急応答を送出するため、`tls::stream::TlsStream::
-    /// emergency_response_channel` がクエリ実行前に呼ぶ。
+    /// `content` を現在の送信 seq で seal するが、[`RecordCipher::advance`] を呼ばず
+    /// シーケンス番号を消費しない（detached seal）。RECOVER-6 の panic フックが
+    /// 緊急応答を送出するため、`TlsStream::emergency_response_channel` が呼ぶ。
     ///
     /// # 不変条件（nonce 再利用の防止）
     ///
-    /// 返した暗号文は、呼び出し時点でこの `Sealer` が次に使う seq と同じ
-    /// nonce を用いる。したがって「この暗号文」と「呼び出し後に
-    /// [`Sealer::seal`]／[`Sealer::seal_fragmented`] で送信される次の
-    /// 通常レコード」は同じ nonce を共有し、**両方が実際に送出されると
-    /// nonce 再利用（AES-GCM の機密性・完全性が崩れる）になる**。
-    /// 呼び出し元は、この暗号文を送出する経路（panic フック）と通常の
-    /// 送信経路が排他的であること（例: 呼び出しから送出判断までの区間で
-    /// `stream` を `&mut` 排他借用し、その区間の外側でしか通常送信が
-    /// 起きない・かつ両者が競合し得る箇所では必ず abort する）を担保する
-    /// 責務を負う。将来この区間の panic を捕捉して処理を継続する変更を
-    /// 入れると、この不変条件が壊れて nonce 再利用になる。
+    /// 返した暗号文は、この `Sealer` が次に使う seq と同じ nonce を用いる。
+    /// したがって「この暗号文」と「呼び出し後に [`Sealer::seal`]／
+    /// [`Sealer::seal_fragmented`] で送信される次の通常レコード」は nonce を
+    /// 共有し、**両方が実際に送出されると nonce 再利用（AES-GCM の機密性・
+    /// 完全性が崩れる）になる**。呼び出し元は、この暗号文を送出する経路
+    /// （panic フック）と通常の送信経路が排他的であること（例: 呼び出しから
+    /// 送出判断までの区間で `stream` を `&mut` 排他借用し、両者が競合し得る
+    /// 箇所では必ず abort する）を担保する責務を負う。この区間の panic を
+    /// 捕捉して処理を継続する変更を入れると、この不変条件が壊れる。
     ///
-    /// `Application` epoch でのみ許可する（`Plaintext`／`Handshake` では
-    /// [`ProtectionError::SendContractViolation`]）。内側 content type は
-    /// `Alert`／`ApplicationData` のみで、`Handshake` は [`Sealer::seal`] と
-    /// 同じく `SendContractViolation` で拒否する。
+    /// `Application` epoch でのみ許可し、`Plaintext`／`Handshake` と内側 `Handshake` は
+    /// [`ProtectionError::SendContractViolation`] で拒否する（内側は `Alert`／
+    /// `ApplicationData` のみ。[`Sealer::seal`] と同じ）。
     pub fn seal_detached(
         &self,
         content_type: ContentType,
@@ -1521,7 +1478,7 @@ mod tests {
         assert_eq!(cipher.advance(), Err(ProtectionError::SequenceExhausted));
     }
 
-    // ---- 受信側 InnerOverflow（Issue #959 レビュー指摘 1） ----
+    // ---- 受信側 InnerOverflow ----
 
     /// `Sealer` は送信前に `MAX_INNER_PLAINTEXT_LEN` 超過を弾くため、この
     /// 受信側分岐（`decode_inner_plaintext` の長さ検査）を経由できない。
@@ -1554,7 +1511,7 @@ mod tests {
         assert_eq!(opener.open(&record), Err(ProtectionError::InnerOverflow));
     }
 
-    // ---- Plaintext epoch の Sealer/Opener（Issue #959 レビュー指摘 2） ----
+    // ---- Plaintext epoch の Sealer/Opener ----
 
     #[test]
     fn plaintext_epoch_seal_then_open_roundtrips_handshake_and_alert() {
