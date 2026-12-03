@@ -1,82 +1,23 @@
-//! TASK-112・TASK-113（対象ビヘイビア: PLAN-1, PLAN-2, PLAN-3。ポインタ: `docs/spec/
-//! 05-tasks.md` TASK-112・TASK-113・`docs/spec/04-behavior/query-planning.md`
-//! PLAN-1, PLAN-2, PLAN-3）。
+//! TASK-112・TASK-113（PLAN-1, PLAN-2, PLAN-3。ポインタ: `docs/spec/05-tasks.md`・
+//! `docs/spec/04-behavior/query-planning.md`）。クエリ展開（`query_planner.rs`）の
+//! [`QueryExpansion`] が検索 Recall@20 を改善するかを実測する回帰テスト。`rerank_recall.rs`
+//! と同型（決定的合成コーパス・2 層構成）で、production コードは変更しない。
 //!
-//! TASK-110（クエリ展開クライアント `crates/engine/src/query_planner.rs`）が返す
-//! [`QueryExpansion`] が、実際に検索 Recall@20 を改善するかどうかを実測する受け入れ
-//! 基準の回帰テスト。`crates/engine/tests/rerank_recall.rs`（TASK-108）と同型の
-//! 構成（決定的合成コーパス・[`RecallResult`] 相当・2 層構成）を踏襲する
-//! （「複製・踏襲」方式。既存テストの固定値アサーションへは手を入れない）。
-//! production コード（`crates/engine/src/`）は変更しない。
+//! QA は同じ潜在キーワードペアから生成し正解集合を共有する 2 カテゴリ。**direct** はクエリ語が
+//! 内容語（`kw_XXXX`）と一致、**intent** は語彙と重ならない言い換え（`syn_XXXX`）のみ。
+//! baseline はクエリ語をそのまま `hybrid_search` へ渡した Recall@20、after は
+//! [`MockLlmClient`] の出力を `parse_expansion`（fail-closed 検証）に通した
+//! [`QueryExpansion::search_terms`] で再構成したクエリの Recall@20（分母は理論上限 `ceil20`）。
 //!
-//! **2 カテゴリの QA**（いずれも同じ潜在キーワードペア `(a, b)` から生成し、
-//! 正解集合 `correct` を共有する。カテゴリ間で難易度以外の条件を揃えるため）:
-//! - **direct**: クエリ語がコーパスの内容語トークン（`kw_XXXX`）と一致する（`hybrid_recall.rs`/
-//!   `rerank_recall.rs` の QA と同じ構成）
-//! - **intent**: クエリ語がコーパス語彙と重ならない「言い換え語彙」（`syn_XXXX`）のみで
-//!   構成される。展開なしの baseline は疎チャネル（トークン不一致）・密チャネル（対応する
-//!   ベクトル信号を持たない = ゼロベクトル）のいずれからも手がかりを得られない構成にし、
-//!   「クエリ展開なしでは初見の言い換えに対応できない」状況を模する
+//! 実測値は数値でコード・CI ログに残さない（`.claude/rules/spec-confidentiality.md`）。
+//! - 層 A（`#[test]`）: 相対関係のみ（intent は after > baseline、direct は下回らない）。
+//! - 層 B（`#[ignore]`・`make query-planning-regression`）: `QUERY_PLANNING_RECALL_MIN_*`
+//!   （`recall.yml` が注入）との閾値ゲート。`..._REQUIRE_THRESHOLDS=1` で未設定を fail-closed。
+//!   出力は pass/fail のみで、`RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下は拒否）時だけ `value=`
+//!   を出す。oracle 写像だけでは展開品質の劣化を検出できないため、[`NoisyLlmClient`] の
+//!   劣化展開は独立の第 3 の下限とする。大規模段（PLAN-3。`direct` 限定）も同構成。
 //!
-//! **展開なし / 展開あり の比較**（production API のみを使用。BM25/RRF/JSON パースの
-//! 再実装はテスト内で行わない）:
-//! - **baseline（展開なし）**: 各カテゴリのクエリ語をそのまま `hybrid::hybrid_search`
-//!   （`RrfConfig::default()`）へ渡した Recall@20
-//! - **after（展開あり）**: [`MockLlmClient`]（決定的な同義語対応表で `syn_XXXX` を
-//!   `kw_XXXX` へ写像し、他の語はそのまま通す）を `query_planner::render_full_prompt`
-//!   （固定接頭辞は空文字列。接頭辞レンダリング自体は `tests/query_planner.rs` が
-//!   別途検証済みのため本ファイルの対象外）→ `LlmClient::complete` → `query_planner::
-//!   parse_expansion` の一連（LLM 出力の fail-closed 検証経路を含む）に通して得た
-//!   [`QueryExpansion::search_terms`] からクエリを再構成し、同じ `hybrid_search` で
-//!   測定した Recall@20（`path_hint`/`kind_hint` を用いたソフトブースト経路は
-//!   `tests/soft_boost.rs` が別途検証済みのため本ファイルの対象外）
-//!
-//! Recall@20 は `hybrid_recall.rs::RecallResult` と同じ理由で、分母に正解集合の
-//! 総数ではなく理論上限 `ceil20`（Σmin(20,\|correct_q\|)）を使う。
-//!
-//! 2 層構成（`rerank_recall.rs` と同方針。ただし本ファイルは合成コーパスの実測値
-//! （Recall・hit 数等）をコード・CI ログのいずれにも数値として残さない
-//! （`.claude/rules/spec-confidentiality.md`／AGENTS.md「数値基準・実測値・spec
-//! 本文の転記は引き続き P0」）:
-//! - 層 A（`#[test]`・PR CI 常時実行）: baseline/after の hits をカテゴリ間・
-//!   before/after 間の相対関係（不等号・等号）のみで回帰トラッキングする（絶対数値の
-//!   固定値アサーション・数値の標準出力は行わない）。「intent は after が baseline を
-//!   上回る」「direct は after が baseline を下回らない（展開が既存の強みを破壊
-//!   しない）」ことを独立にアサートする
-//! - 層 B（`#[ignore]`・`make query-planning-regression` 経由）: spec 由来の下限
-//!   （`QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`＝intent の改善幅下限・
-//!   `QUERY_PLANNING_RECALL_MIN_R20_DIRECT`＝direct の絶対下限・
-//!   `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED`＝[`NoisyLlmClient`]
-//!   （非 oracle・劣化展開品質）による intent 改善幅下限。`.github/workflows/
-//!   recall.yml` が environment `recall-gate` の Actions variables から注入）と
-//!   実測値を比較する閾値ゲート。`QUERY_PLANNING_RECALL_REQUIRE_THRESHOLDS=1`
-//!   （`recall.yml` の Run step からのみ注入）で未設定を fail-closed にする strict
-//!   モードを持つ（`rerank_recall.rs::resolve_gate_threshold` と同型。ログには
-//!   pass/fail のみを出力し、注入された閾値・実測値のいずれの数値も出力しない。
-//!   `RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下では拒否。Issue #303）の opt-in 時のみ
-//!   ローカル診断用に実測値〔`value=`〕を追加出力する。他ハーネスとの方針統一が
-//!   目的であり既定出力は変更しない）。
-//!   `MockLlmClient`（完全 oracle 写像）の下限のみでは production の展開品質劣化を
-//!   検出できない（codex-review・PR #265・P1 指摘）ため、[`NoisyLlmClient`] による
-//!   劣化展開の実測を、oracle 写像の下限とは独立の第 3 の下限として同一ゲートへ
-//!   接続する（既存 2 下限のオーバーロードによる誤検知は既に実測で確認済み・
-//!   `docs/design/query-planning-recall-regression.md` 参照。値そのものは
-//!   引き続き spec・オーナー側の判断事項）
-//!
-//! **大規模段**（TASK-113・PLAN-3。数万チャンク規模の合成コーパスに対する `direct`
-//! カテゴリ限定の Recall 回帰。intent の大規模測定はスコープ外）も同じ 2 層構成を
-//! 踏襲する: 層 A（[`query_planning_recall_large_scale_regression`]）は相対関係
-//! のみをアサートし、層 B（[`query_planning_recall_large_scale_threshold_gate`]）は
-//! `QUERY_PLANNING_RECALL_MIN_R20_DIRECT_LARGE`（`docs/spec/04-behavior/search.md`
-//! SEARCH-2 のスケール条件付き基準に対応する絶対下限）と比較する。
-//!
-//! 既知の制約（スコープ外・フォローアップ）:
-//! - 実 Ollama 接続での実測は対象外（TASK-110 時点からの継続制約。本テストは
-//!   決定的スタブ `LlmClient` で LLM 出力の受理契約のみを固定する）
-//! - `search_query:` プレフィックス再埋め込み（TASK-114）は未実装のため、本テストの
-//!   再構成クエリは埋め込みの使い回しではなく合成 one-hot ベクトルの再合成で代替する
-//! - 合成コーパスによる暫定測定であり、実コーパスでの評価は未了（`hybrid_recall.rs`
-//!   と同種の制約）
+//! 制約: 実 Ollama での実測・`search_query:` 再埋め込み（TASK-114）・実コーパス評価は未対応。
 
 use engine::hybrid::{hybrid_search, RrfConfig};
 use engine::kernel::SearchInput;
@@ -452,19 +393,12 @@ impl LlmClient for MockLlmClient {
     }
 }
 
-/// [`MockLlmClient`]（完全 oracle 写像）よりも劣化した展開品質を模する決定的スタブ
-/// `LlmClient`。言い換え語彙のうち半数（インデックス偶奇で決定的に選出）だけを
-/// コーパス内容語へ正しく写像し、残り半数は写像に失敗した production LLM を模して
-/// 元の言い換え語彙のまま通す（= 密チャネル・疎チャネルいずれからも手がかりを
-/// 得られない語として残る）。codex-review（PR #265・P2）が指摘した「層 B の受け入れ
-/// ゲートが `MockLlmClient` の完全 oracle 写像に依存し、展開品質の劣化を検出できない」
-/// という制約に対応するため、[`query_planning_recall_detects_degraded_expansion_quality`]
-/// （層 A）でこの劣化構成を実測し完全写像との Recall@20 差を独立にアサートするのに
-/// 加え、[`query_planning_recall_threshold_gate`]（層 B）でも独立の下限
-/// `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED` と比較する
-/// （codex-review・PR #265・P1 指摘への対応。既存の oracle 写像下限を非 oracle
-/// スタブへ流用すると誤検知することが実測済みのため、専用の下限を別変数として
-/// 独立に解決する。`docs/design/query-planning-recall-regression.md` 参照）。
+/// [`MockLlmClient`]（完全 oracle 写像）より劣化した展開品質を模する決定的スタブ
+/// `LlmClient`。言い換え語彙のうち半数（インデックス偶奇で選出）だけをコーパス内容語へ
+/// 写像し、残りは元の語彙のまま通す（密・疎どちらのチャネルからも手がかりを得られない
+/// 語として残る）。層 A [`query_planning_recall_detects_degraded_expansion_quality`] が
+/// 完全写像との Recall@20 差を、層 B [`query_planning_recall_threshold_gate`] が専用の
+/// 下限 `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED` との比較を担う。
 struct NoisyLlmClient;
 
 impl LlmClient for NoisyLlmClient {
@@ -808,15 +742,11 @@ fn query_planning_recall_regression() {
     );
 }
 
-/// TASK-112（PLAN-1, PLAN-2）層 A 追補: codex-review（PR #265・P2）が指摘した
-/// 「層 B の受け入れゲートが `MockLlmClient` の完全 oracle 写像に依存し、production
-/// の LLM 応答品質・展開戦略の劣化を検出できない」という制約に対応する。[`MockLlmClient`]
-/// （言い換え語彙を完全に写像）と [`NoisyLlmClient`]（半数だけ写像し、残り半数は
-/// 未写像のまま通す＝展開品質が劣化した production LLM を模する）の両方で intent
-/// カテゴリの Recall@20 を実測し、劣化側が完全写像側を厳密に下回ることを独立に
-/// アサートする。これにより、本ハーネスは「`MockLlmClient` が返す固定値をなぞる」
-/// だけでなく、展開品質そのものの劣化を検出できることを回帰保証する（oracle 写像に
-/// 依存しない展開品質評価の追加）。
+/// TASK-112（PLAN-1, PLAN-2）層 A 追補: 展開品質の劣化を検出できることの回帰保証。
+/// [`MockLlmClient`]（言い換え語彙を完全に写像）と [`NoisyLlmClient`]（半数だけ写像し、
+/// 残りは未写像のまま通す）の両方で intent カテゴリの Recall@20 を実測し、劣化側が
+/// 完全写像側を厳密に下回ることを独立にアサートする（`MockLlmClient` の固定値をなぞる
+/// だけにしない）。
 #[test]
 fn query_planning_recall_detects_degraded_expansion_quality() {
     let (docs, pairs) = generate_corpus(SEED, NUM_DOCS, NUM_PAIRS, VOCAB_SIZE);
@@ -894,8 +824,7 @@ fn query_planning_recall_large_scale_regression() {
         LARGE_VOCAB_SIZE,
     );
     assert_corpus_within_limits(&docs);
-    // `pairs` が空でないことだけでは、生成ロジックやフィクスチャ分布の変更で
-    // QA セットが例えば 1 件まで縮小しても検出できない（PR #268 レビュー指摘）。
+    // `pairs` が空でないだけでは QA セットが 1 件まで縮小しても検出できない。
     // 要求件数 `LARGE_NUM_PAIRS` と突き合わせ、大規模段の回帰カバレッジ縮小を検出する。
     assert_eq!(
         pairs.len(),
@@ -1150,29 +1079,23 @@ mod verbose_gate_tests {
     }
 }
 
-/// TASK-112（PLAN-1, PLAN-2）層 B: intent カテゴリの改善幅（after − baseline）が
-/// `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT` 以上、direct カテゴリの
-/// after Recall@20 が `QUERY_PLANNING_RECALL_MIN_R20_DIRECT`（絶対下限）以上、かつ
-/// [`NoisyLlmClient`]（非 oracle・劣化展開品質）による intent カテゴリの改善幅が
-/// `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED` 以上であることを確認する
-/// 閾値ゲート。契約は `rerank_recall.rs::rerank_recall_large_scale_threshold_gate` と
-/// 同型（各下限を独立に解決し、設定済みの下限のみ判定する。3 つとも未設定かつ非
-/// strict の場合のみコーパス生成前に早期 return して成功終了する。strict モードでは
-/// [`resolve_gate_threshold_with`] が未設定を検出した時点で fail-closed になる）。
-/// ログには pass/fail のみを出力し、注入された閾値・実測値のいずれの数値も出力しない
-/// （`RECALL_VERBOSE=1`〔`GITHUB_ACTIONS` 下では拒否。Issue #303〕の opt-in 時のみ
-/// ローカル診断用に `value=` を追加出力する。既定出力は変更しない）。
+/// TASK-112（PLAN-1, PLAN-2）層 B: 閾値ゲート。
 ///
-/// **3 番目の下限を独立変数にする理由**（codex-review・PR #265・P1 指摘への対応）:
-/// `MockLlmClient`（完全 oracle 写像）専用に較正された既存 2 下限を
-/// `NoisyLlmClient`（非 oracle・劣化展開）の実測へそのまま適用する変更を一度試み
-/// たところ、両クライアントで pass/fail が分かれる閾値域が実測により確認された
-/// （`docs/design/query-planning-recall-regression.md` 参照）。oracle 写像基準の
-/// 下限を非 oracle スタブへ流用すると、production の展開品質が劣化していなくても
-/// 誤って fail しうるため、劣化シナリオ専用の下限を別の Actions variable として
-/// 独立に解決し、それが未設定の間は（strict モードでない限り）この副検査を
-/// 「対象外」として no-op にする（他の 2 下限のいずれかが設定済みなら、それらの
-/// 判定は独立に継続する）。
+/// - intent カテゴリの改善幅（after − baseline）が `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT`
+///   以上。
+/// - direct カテゴリの after Recall@20 が `QUERY_PLANNING_RECALL_MIN_R20_DIRECT`（絶対下限）以上。
+/// - [`NoisyLlmClient`]（非 oracle・劣化展開）の intent 改善幅が
+///   `QUERY_PLANNING_RECALL_MIN_INTENT_IMPROVEMENT_DEGRADED` 以上。
+///
+/// 契約は `rerank_recall.rs::rerank_recall_large_scale_threshold_gate` と同型（各下限を独立に
+/// 解決し、設定済みのものだけ判定する。3 つとも未設定かつ非 strict ならコーパス生成前に
+/// 成功終了し、strict では [`resolve_gate_threshold_with`] が未設定で fail-closed）。ログは
+/// pass/fail のみで、`RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下は拒否）時だけ `value=` を出す。
+///
+/// 劣化展開の下限を独立変数にする理由: oracle 写像用に較正した既存 2 下限を劣化展開へ流用
+/// すると、展開品質が劣化していなくても fail しうる閾値域がある
+/// （`docs/design/query-planning-recall-regression.md`）。未設定の間（非 strict）は
+/// この副検査だけ no-op とし、他の下限の判定は独立に継続する。
 #[test]
 #[ignore = "spec 閾値（Actions variables 由来）が必要なため既定では実行しない。make query-planning-regression で実行する"]
 fn query_planning_recall_threshold_gate() {

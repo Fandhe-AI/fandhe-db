@@ -54,7 +54,7 @@ fn setup_lang_corpus(storage: &Storage) {
     ];
     for (id, emb, lang) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -193,7 +193,7 @@ fn setup_multi_tenant_table(storage: &Storage) {
     ];
     for (id, tenant, visibility) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
@@ -326,7 +326,7 @@ fn hybrid_search_succeeds_and_stays_rls_clean_across_all_six_orders() {
             None => Value::Null,
         };
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities(row.tenant, [Visibility::Public, Visibility::Private])

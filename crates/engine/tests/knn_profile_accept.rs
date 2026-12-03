@@ -172,7 +172,7 @@ fn decode_row_reimpl_rejects_unsupported_version() {
     assert!(matches!(err, KnnProfileError::Codec(_)));
 }
 
-// --- 検証契約の突き合わせ（codex-review 指摘 #2・PR #378）-------------------
+// --- 検証契約の突き合わせ -------------------------------------------------
 //
 // 以下は `storage.rs::decode_row_header`／`decode_row_embedding_and_metadata_into`
 // が拒否する不正入力（未知 visibility・空/過長 tenant_id・metadata の切断/末尾
@@ -440,23 +440,22 @@ fn render_kernel_isa_line_rejects_empty_field_by_not_collapsing_prefix() {
     assert!(line.starts_with("knn_profile_bench: kernel_isa "));
 }
 
-// --- requires_hnsw_stats_check (Issue #516・codex P1 指摘対応) --------------
+// --- requires_hnsw_stats_check ---------------------------------------------
 
 #[test]
 fn requires_hnsw_stats_check_covers_hnsw_and_hnsw_f16() {
     // hnsw・hnsw_f16 はいずれも `sql::hnsw_cache::HnswIndexCacheStats`
     // （精度非依存の単一型）を返す設計のため、非 vacuous 検証・Subset 系
     // カウンタ検証・builds_delta 契約検査のいずれも両エンジンで有効である
-    // べき（codex P1 指摘: hnsw_f16 だけ検証が省略され observed=n/a
-    // (brute_force engine) という実体と異なるラベルが出力されていた）。
+    // べき（hnsw_f16 の検証を省略すると observed=n/a (brute_force engine) という
+    // 実体と異なるラベルが出力されてしまう）。
     assert!(requires_hnsw_stats_check("hnsw"));
     assert!(requires_hnsw_stats_check("hnsw_f16"));
 }
 
 #[test]
 fn requires_hnsw_stats_check_covers_hnsw_i8() {
-    // Issue #523: I8（SQ8）常駐でも `hnsw`／`hnsw_f16` と同型に非 vacuous 検証
-    // 対象であるべき（`hnsw_f16` と同じ codex P1 指摘の再発防止）。
+    // I8（SQ8）常駐でも `hnsw`／`hnsw_f16` と同型に非 vacuous 検証対象であるべき。
     assert!(requires_hnsw_stats_check("hnsw_i8"));
 }
 

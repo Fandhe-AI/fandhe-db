@@ -234,9 +234,9 @@ fn delete_response_is_identical_for_other_tenant_row_and_nonexistent_id() {
     }
     assert_eq!(outcome_other_tenant, outcome_nonexistent);
 
-    // 0 行 DELETE でも台帳へ commit される（codex-review P1 指摘・PR #983 対応。
-    // `tenant::delete_row_ledgered_unchecked` ドキュメント参照）ため、同一 id
-    // への再送は内容一致で `23505` になる（0 行成功の再現ではない）。
+    // 0 行 DELETE でも台帳へ commit される（`tenant::delete_row_ledgered_unchecked`
+    // ドキュメント参照）ため、同一 id への再送は内容一致で `23505` になる
+    // （0 行成功の再現ではない）。
     let err_same_id_resend = core
         .execute_sql_in_session(
             &alice,
@@ -260,8 +260,7 @@ fn delete_response_is_identical_for_other_tenant_row_and_nonexistent_id() {
     assert_eq!(err_other_tenant_id_mismatch.wire_code(), "22023");
 }
 
-/// codex-review P1 指摘（PR #983）の再現シナリオの回帰: 0 行 DELETE の
-/// `operation_id` を、対象 `id` へ後から INSERT した後に再送しても、実削除
+/// 0 行 DELETE の `operation_id` を、対象 `id` へ後から INSERT した後に再送しても、実削除
 /// ではなく台帳照合による `23505`（同一内容）で拒否される。
 ///
 /// (a) alice 自身のテナント内で対象 id が未存在 → 後から同じ id へ INSERT。

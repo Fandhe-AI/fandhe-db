@@ -362,7 +362,7 @@ fn quoted_null_identifier_is_rejected_and_row_unchanged() {
 }
 
 /// 同一 `operation_id` で NULL 割当だけが異なる単一行 UPDATE は内容不一致（`22023`）になる
-/// （RECOVER-10。Issue #1524 レビュー指摘: NULL 列が内容照合ハッシュから脱落しない）。
+/// （RECOVER-10。NULL 列が内容照合ハッシュから脱落しない）。
 #[test]
 fn same_operation_id_with_different_null_assignment_is_content_mismatch() {
     let (core, _g) = setup("upd-null-hash");
@@ -383,8 +383,8 @@ fn same_operation_id_with_different_null_assignment_is_content_mismatch() {
 }
 
 /// `EXPLAIN UPDATE ... PARTITIONED` でも引用付き `"NULL"` は NULL 定数として受理せず
-/// 列参照として束縛を試みて `42703`（実行時の UPDATE と同じ契約。Issue #1524 レビュー指摘、
-/// Issue #1544 で `42601` から変更）。引用なしの `NULL` は従来どおり EXPLAIN を受理する。
+/// 列参照として束縛を試みて `42703`（実行時の UPDATE と同じ契約）。
+/// 引用なしの `NULL` は EXPLAIN を受理する。
 #[test]
 fn explain_partitioned_update_distinguishes_quoted_null() {
     let (core, _g) = setup("upd-null-explain");

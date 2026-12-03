@@ -602,7 +602,7 @@ fn delete_returning_is_rejected_on_nonsession_entry_without_consuming_the_ledger
 }
 
 // ---------------------------------------------------------------------
-// codex-review Low 指摘（Issue #873）: `RETURNING` 付き複数行 INSERT
+// Issue #873: `RETURNING` 付き複数行 INSERT
 // （`execute_insert_returning_form` の `RowBatch` 分岐）が、非 `RETURNING`
 // 経路（`insert_multi_row.rs`）と同一の `self.batch_limits`（INDEX-4・
 // `EngineCore::validate_insert_row_batch_limits`）を共有していることを固定する。

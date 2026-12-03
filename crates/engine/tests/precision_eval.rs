@@ -1,60 +1,23 @@
-//! TASK-163（対象ビヘイビア: SEARCH-10。ポインタ: `docs/spec/05-tasks.md` TASK-163・
-//! `docs/spec/04-behavior/search.md` SEARCH-10・`docs/spec/06-roadmap.md` MS-3）。
+//! TASK-163（SEARCH-10。ポインタ: `docs/spec/05-tasks.md`・`docs/spec/04-behavior/search.md`）。
+//! `precision` モード（`crates/engine/src/precision.rs`）の評価基準を実測するハーネス。
 //!
-//! `precision` モード（TASK-162。`crates/engine/src/precision.rs`）の評価基準を
-//! 実測する評価ハーネス。`tests/hybrid_recall.rs`（TASK-104）・
-//! `tests/rerank_recall.rs`（TASK-108）の決定的合成コーパス方式を踏襲しつつ、
-//! 2 層構成は「層 A 構造不変条件／層 B 閾値ゲート」とする。
+//! **SEARCH-10 の指標の実測値・目標値は public な本リポジトリに一切記録しない**
+//! （`.claude/rules/spec-confidentiality.md`。記録先は spec 側）。品質の回帰判定は層 B の
+//! `PRECISION_EVAL_*` 環境変数で注入された閾値との比較だけが行う。
 //!
-//! **SEARCH-10 の評価指標の実測値は public な本リポジトリに一切記録しない**
-//! （`.claude/rules/spec-confidentiality.md`。PR #212 codex-review P0）。実測値・
-//! パラメータ感度・目標値確定の判断材料の記録先は spec 側（上記ポインタ）であり、
-//! 本ファイル・`docs/design/precision-eval-regression.md` には具体値を書かない。
-//! 品質の回帰判定は層 B の `PRECISION_EVAL_*` 環境変数で注入された閾値との比較
-//! だけが行う。
+//! 測定は production の SQL 経路（`EngineCore::execute_sql`）だけで行う（`apply_gate` 直呼びは
+//! 配線の再実装で乖離しうる）。hybrid を主、dense を副に併測する。
+//! - 層 A（`#[test]`）: 構造不変条件（カウンタの上下関係・`max_results` の遵守・指標が
+//!   `[0.0, 1.0]`）と決定性のみ。実測値はアサートも出力もしない。
+//! - 層 B（`#[ignore]`・`make precision-regression`）: `PRECISION_EVAL_MIN_TOP1_ACC`・
+//!   `PRECISION_EVAL_MIN_MRR10`・`PRECISION_EVAL_MAX_FALSE_RETURN` の閾値ゲート。未設定なら
+//!   評価だけ実行（`PRECISION_EVAL_REQUIRE_THRESHOLDS=1` で fail-closed）。出力は pass/fail
+//!   のみで、`RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下は拒否）の opt-in 時だけ `value=` を出す。
+//! - レポート・感度スイープ（`#[ignore]`）: 実測値を出すため `make precision-report` の
+//!   ローカル専用（`GITHUB_ACTIONS` 検出時は拒否）。
 //!
-//! # 測定経路
-//!
-//! production の SQL 経路（`EngineCore::execute_sql`。`crates/engine/tests/
-//! sql_precision_mode.rs` と同じ流儀の実 `Storage`＋`CpuScalarProvider`）を使う。
-//! `precision::apply_gate` を直接呼ぶとゲートを起動する側の配線（`sql/exec.rs` の
-//! `k_eff` 拡張・正規化 RRF 適用）をテスト側で再実装することになり production と
-//! 乖離しうるため、production コード（`crates/engine/src/`）は変更せず SQL 経由のみで
-//! 測定する。ランキングは **hybrid**（`hybrid_rrf(embedding, ..., body, ...)`）を主、
-//! **dense**（`embedding <=> ...`）を副として同一コーパスで併測する
-//! （`PrecisionPolicy` が dense/hybrid 別閾値を持つため）。
-//!
-//! # 2 層構成
-//!
-//! - 層 A（`#[test]`・`make ci` 対象）: 評価を production の SQL 経路で通しで実行し、
-//!   構造不変条件（カウンタの上下関係・`PrecisionPolicy::max_results` の遵守・
-//!   指標が `[0.0, 1.0]` に収まること）と測定の決定性のみを検査する。指標の実測値は
-//!   アサートも出力もしない（値が public な Actions ログ・テストコードに残らない）。
-//! - 層 B（`#[ignore]`・`make precision-regression`。pass/fail のみ出力）: `PRECISION_EVAL_MIN_TOP1_ACC`・
-//!   `PRECISION_EVAL_MIN_MRR10`・`PRECISION_EVAL_MAX_FALSE_RETURN` 環境変数
-//!   （`hybrid_recall.rs::resolve_gate_threshold` と同型の解決規則）による閾値ゲート。
-//!   未設定時は「評価は実行するが判定はスキップ」（`PRECISION_EVAL_REQUIRE_THRESHOLDS=1`
-//!   の strict モードでは fail-closed）。`.github/workflows/recall.yml` への接続は
-//!   本タスクでは行わない（README 参照）。`RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下では
-//!   拒否。Issue #303）の opt-in 時のみローカル診断用に実測値〔`value=`〕を追加出力
-//!   する（`hybrid_recall.rs` 等と方針統一。既定出力は変更しない）。
-//! - 判断材料レポート（`#[ignore]`・アサートなし）: 既定ポリシーでの hybrid・dense
-//!   双方の指標を出力する。実測値を標準出力へ出すため**ローカル専用**の
-//!   `make precision-report` からのみ実行し、CI・GitHub Actions からは実行しない
-//!   （`GITHUB_ACTIONS` 検出時は測定前に fail-closed で拒否する。Issue #303）。
-//! - 感度スイープ（`#[ignore]`・アサートなし）: `PrecisionPolicy::new` の閾値を
-//!   小さな格子で差し替え、hybrid 系列・dense 系列それぞれの指標の変化を `println!`
-//!   で表示する（目標値確定の判断材料。production の既定値は変更しない。結果の
-//!   記録先は spec 側）。
-//!
-//! # TASK-158（性能計測プロトコル基盤）準拠
-//!
-//! 合成コーパスの疑似乱数は `harness::rng::DeterministicRng`（`#[path]` で
-//! `benches/harness/mod.rs` を取り込む。`tests/bench_harness.rs`・`tests/
-//! bench_accept.rs` と同一方式）を使う。決定的コーパス上の指標は入力の決定的関数
-//! であり、同一シードから常に同一値が再現される（層 A の決定性検査がその保証を
-//! 兼ねる）ため、warmup／計測回数・中央値等の時間計測プロトコルはレイテンシ基準を
-//! 持たない本タスクでは適用対象外とする。
+//! 疑似乱数は `harness::rng::DeterministicRng`。指標は入力の決定的関数なので時間計測
+//! プロトコル（TASK-158）は適用対象外。
 
 #[allow(dead_code)]
 #[path = "../benches/harness/mod.rs"]
@@ -578,10 +541,9 @@ fn measure(
         }
 
         // MRR@10 も `precision` モードの返却列（`precision_sql`）から算出する。
-        // `recall` モードの結果で測ると確信度ゲート・`PrecisionPolicy` が指標に
-        // 反映されず、`PRECISION_EVAL_MIN_MRR10` が別モードの品質を判定してしまう
-        // （PR #212 codex-review P1）。ゲートが空集合へ倒したクエリ・正解を含まない
-        // クエリは順位を記録せず、寄与 0 として分母 `n_qplus` に算入する。
+        // `recall` モードで測ると確信度ゲート・`PrecisionPolicy` が反映されず、
+        // `PRECISION_EVAL_MIN_MRR10` が別モードの品質を判定してしまう。ゲートが空集合へ
+        // 倒したクエリ・正解を含まないクエリは寄与 0 として分母 `n_qplus` に算入する。
         if let Some(rank) = precision_ids
             .iter()
             .position(|id| case.correct.contains(id))
@@ -688,7 +650,7 @@ fn build_fixture() -> (
 /// 検査しない）。`EvalResult` の各カウンタは定義上の上下関係と `PrecisionPolicy`
 /// の返却行数上限に従うはずであり、これを破るのはハーネス・ゲート配線のバグ。
 /// 品質の良し悪しの判定は層 B（`PRECISION_EVAL_*` 閾値ゲート）だけが行う
-/// （SEARCH-10 の実測値・目標値は spec 側で管理する。PR #212 codex-review P0）。
+/// （SEARCH-10 の実測値・目標値は spec 側で管理する）。
 fn assert_structural_invariants(r: &EvalResult, max_results: usize) {
     assert!(r.n_qplus > 0 && r.n_qzero > 0, "評価セットが空");
     assert!(
@@ -1013,7 +975,7 @@ fn precision_eval_threshold_gate() {
     // 閾値の設定状況に関わらず、まず評価を production の SQL 経路で通しで実行する。
     // 「閾値未設定でも評価は実行し、判定だけをスキップする」契約（README・
     // `docs/design/precision-eval-regression.md`）を満たし、fixture・SQL 経路の破損を
-    // 未設定状態の実行でも検出できるようにするため（PR #212 codex-review P1）。
+    // 未設定状態の実行でも検出できるようにするため。
     let (core, _guard, ctx, qa, no_answer) = build_fixture();
     let r = measure(&core, &ctx, Ranking::Hybrid, &qa, &no_answer);
 
@@ -1024,14 +986,11 @@ fn precision_eval_threshold_gate() {
         return;
     }
 
-    // 出力は既定では指標名と pass/fail のみ。閾値の数値も実測値も出さない——本テストは
-    // `make precision-regression` を通じて将来 public runner（`recall.yml`）から
-    // 実行されうるため、Actions ログに非公開値を残さない
-    // （`.claude/rules/spec-confidentiality.md`。PR #212 codex-review P0）。
-    // `RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下では拒否）の opt-in 時のみローカル
-    // 診断用に `value=` を追加出力する（Issue #303）。判断材料としての実測値出力は
-    // 引き続きローカル専用の `make precision-report`
-    // （[`precision_eval_report`]・[`precision_eval_policy_sweep`]）が担う。
+    // 出力は既定では指標名と pass/fail のみ（閾値も実測値も出さない）。本テストは将来
+    // public runner（`recall.yml`）から実行されうるため、Actions ログに非公開値を残さない
+    // （`.claude/rules/spec-confidentiality.md`）。`RECALL_VERBOSE=1`（`GITHUB_ACTIONS` 下は
+    // 拒否）の opt-in 時のみ `value=` を追加出力する。実測値の出力はローカル専用の
+    // `make precision-report`（[`precision_eval_report`]・[`precision_eval_policy_sweep`]）が担う。
     let mut pass = true;
     if let Some(min) = min_top1 {
         let value = r.top1_accuracy();

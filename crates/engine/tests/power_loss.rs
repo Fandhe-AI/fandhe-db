@@ -1,45 +1,22 @@
 //! 電源断シミュレーションによるクラッシュ耐性の再検証テスト（TASK-145、ポインタ:
-//! `docs/spec/05-tasks.md`）。関連ビヘイビア: PERSIST-1・PERSIST-3（ポインタ:
-//! `docs/spec/04-behavior/persistence.md`）。検証対象の契約内容は上記ポインタ先を
-//! 参照。詳細は `docs/design/crash-tolerance-reverification.md` を参照。
+//! `docs/spec/05-tasks.md`）。関連ビヘイビア: PERSIST-1・PERSIST-3。詳細は
+//! `docs/design/crash-tolerance-reverification.md` を参照。
 //!
-//! 実機の電源断は CI で再現できないため、`redb::StorageBackend`（`redb =4.2.0`。
-//! `crates/engine/Cargo.toml` の既承認済み依存。新規依存は追加しない）をテストスコープで
-//! 実装し、OS の page cache（sync 前の書き込みがメモリ上にのみ存在し、電源断で消失し得る
-//! 状態）を決定論的にシミュレーションする（[`PowerLossBackend`]）。乱数は `rand` 等を
-//! 追加せず、固定シードの xorshift（[`xorshift64`]）で代替する（dependency-policy.md 準拠）。
+//! 実機の電源断は CI で再現できないため、`redb::StorageBackend`（`redb =4.2.0`。新規依存なし）
+//! をテストスコープで実装し、sync 前の書き込みが電源断で消える page cache を決定論的に
+//! 模擬する（[`PowerLossBackend`]）。乱数は固定シードの xorshift（[`xorshift64`]）を使う。
 //!
-//! ## モデルの限界（レポート `docs/design/crash-tolerance-reverification.md` 参照）
+//! ## モデルの限界
+//! ユーザー空間での近似で、実デバイスの書き込みキャッシュ・並べ替えは対象外（発行順の任意
+//! 部分集合が反映されると単純化し、`set_len` は即時 durable）。シナリオ 3
+//! （[`run_partial_writeback_search`]）が探索するのは abort されたトランザクションの
+//! `write()` ログだけで、`redb` の copy-on-write により新規割当ページにしか行かない。
+//! よってコミット済みツリーへは構造的に干渉せず `reopen_from_image` の `Err` 分岐には
+//! 到達しない（redb の頑健性の実証ではなく探索空間の限界）。拒否の検出能力は
+//! `power_loss_scenario3_corrupted_durable_image_is_rejected` が直接バイト破損で確認する。
 //!
-//! 本シミュレーションはユーザー空間での近似であり、以下は対象外:
-//! - 実デバイス（SSD/HDD）のファームウェアレベルの書き込みキャッシュ・並べ替え
-//! - OS カーネルの page cache の実際の write-back 順序（本モデルは「発行順の任意部分集合が
-//!   反映される」という単純化で近似する）
-//! - `set_len`（ファイル長変更）はメタデータ操作として即時 durable 化する単純化を置く
-//!   （多くのファイルシステムでメタデータジャーナリングは別経路のため、単純化として妥当と判断）
-//! - シナリオ 3（[`run_partial_writeback_search`]）が探索する「部分集合」は、abort された
-//!   トランザクションの `write()` ログに限られる。`redb` は copy-on-write B-tree のため、
-//!   コミットに到達しなかったトランザクションの書き込みは新規割当ページ（既存のコミット済み
-//!   ルートが一切参照しない領域）にしか行かれない。したがって本モデルの部分集合探索は
-//!   **構造的に** コミット済みツリーへ干渉できず、`reopen_from_image` の `Err` 分岐へは
-//!   到達し得ない（これは `redb` の頑健性の実証ではなく、本ハーネスの探索空間の限界である）。
-//!   ハーネス自体が拒否を検出できることは、コミット済み像への直接バイト破損を用いた
-//!   `power_loss_scenario3_corrupted_durable_image_is_rejected`（否定コントロール）で
-//!   別途確認する。
-//!
-//! `Storage`（`crates/engine/src/storage.rs`）の公開 API（`Storage::open`）は
-//! `redb::Database::create` 固定で `StorageBackend` を差し替えられないため、
-//! バックエンド差し替え済みの `redb::Database` 自体は `redb::Builder::create_with_backend`
-//! で raw に開く（本ファイルのシナリオ 1・2・3 はこの raw `redb::Database` を直接操作
-//! する。`tests/persistence.rs` と同じ前提）。本番の `Storage::put`/`Storage::get`
-//! （＝実際の `encode_row`/`decode_row`）経由での電源断シナリオ（旧シナリオ 4）は
-//! `crates/engine/src/storage.rs` 内の `#[cfg(test)]` ユニットテストへ移設した
-//! （`Storage` の private フィールドへ crate 内から直接アクセスすることで、
-//! 公開 API へバックエンド差し替え用のコンストラクタを増やさないため）。
-//! `BackendState`/`PowerLossBackend` の基本実装（commit/sync 契約のモデル本体）は
-//! 両テストで共有する必要があるため `crate::storage::power_loss_model` へ分離し、
-//! 本ファイルは `#[path]` で同一ソースを取り込んだ上で、部分 write-back 固有の
-//! 探索（`apply_subset`/`crash_image`）だけを拡張 `impl` として追加している。
+//! `Storage::open` は `StorageBackend` を差し替えられないため、`redb::Builder::
+//! create_with_backend` で raw な `redb::Database` を直接開く。
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、
 // 永続内容の検査・破壊・裏口の対照を行う。変更ログの捕捉（`storage::change_log`）を通す

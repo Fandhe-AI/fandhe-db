@@ -348,12 +348,11 @@ fn check_constraint_using_length_enforces_at_write_time_and_treats_null_as_satis
     assert_eq!(err.wire_code(), "23514");
 }
 
-/// codex-review（Cursor Bugbot）P1 指摘の回帰テスト: `POSITION` は組み込み関数の
-/// 中で唯一カンマ区切りでない特殊構文（`POSITION(needle IN haystack)`）を持つ。
-/// `sql::check_constraint::render_expr` が汎用のカンマ形（`POSITION(a, b)`。
-/// 構文段が `42601` で拒否する形）で出力すると、`CHECK` 定義の永続化時点の
-/// 往復検証（`validate_and_build` の設計 D2）が再パース不一致として
-/// fail-closed に拒否し、`CREATE TABLE` 自体が失敗していた。
+/// `POSITION` は組み込み関数の中で唯一カンマ区切りでない特殊構文
+/// （`POSITION(needle IN haystack)`）を持つ。`sql::check_constraint::render_expr` が
+/// 汎用のカンマ形（`POSITION(a, b)`。構文段が `42601` で拒否する形）で出力すると、
+/// `CHECK` 定義の永続化時点の往復検証（`validate_and_build` の設計 D2）が再パース不一致
+/// として fail-closed に拒否し、`CREATE TABLE` 自体が失敗する。
 ///
 /// `tests/uuid_column.rs::uuid_column_roundtrips_through_storage_reopen` と
 /// 同じ「`Storage` を閉じて同じパスで再オープンする」流儀で、`CHECK` 定義
@@ -432,18 +431,16 @@ fn check_constraint_using_position_round_trips_through_storage_reopen() {
     assert_eq!(err.wire_code(), "23514");
 }
 
-// --- codex-review（Cursor Bugbot）High 指摘の回帰テスト: COALESCE/NULLIF/CASE
-// と NULL の TEXT 列の相互作用（`sql::expr_program::ExprStep::JumpIfNotNull` が
-// `StackValue::TextColumnRef` を解決せず非 NULL 扱いしていた不具合。§3-7 に
-// 追記済みのため対象ビヘイビアは引き続き SQL-26／Issue #919・#921）
+// --- COALESCE/NULLIF/CASE と NULL の TEXT 列の相互作用（対象ビヘイビア: SQL-26）
+// `sql::expr_program::ExprStep::JumpIfNotNull` は `StackValue::TextColumnRef` を
+// 解決して NULL を判定しなければならない。
 // ---------------------------------------------------------------------------
 //
 // `seed()` のコーパス（id=1 label="Hello"・id=2 label="world"・id=3 label=NULL）
 // をそのまま使う。`COALESCE`/`NULLIF`/`CASE` はいずれも構文段のトップレベル
-// 式評価（投影・`WHERE`）でコンパイル済みステップ列（`ExprProgram`）を経由する
-// ため、修正前は id=3（label が NULL）の行で `COALESCE(label, ...)` が
-// フォールバック値ではなく NULL を返す・`WHERE COALESCE(...) = ...` が
-// 誤って非該当になる、という回帰が投影・WHERE の両方で再現していた。
+// 式評価（投影・`WHERE`）でコンパイル済みステップ列（`ExprProgram`）を経由するため、
+// id=3（label が NULL）の行で `COALESCE(label, ...)` がフォールバック値を返し、
+// `WHERE COALESCE(...) = ...` が投影・WHERE の両方で正しく評価されることを固定する。
 
 #[test]
 fn coalesce_with_null_text_column_falls_back_in_projection() {
@@ -528,11 +525,9 @@ fn nullif_accepts_text_operands_and_propagates_null_through_text_column() {
     let core = new_core(&path);
     let ctx = ctx_for("tenant-a");
 
-    // codex-review／Cursor Bugbot 指摘対応: `=` 演算子が `(Text, Text) =>
-    // Bool` を新たに受理するようになったことに合わせ、`NULLIF` も PostgreSQL
-    // 互換（`docs/spec/04-behavior/sql-surface.md` SQL-26）で TEXT 同士の
-    // 組を受理する（`bind_nullif`／`eval_nullif` 参照）。旧実装は `Scalar`
-    // 限定で `42804` 拒否していたが、本回帰テストは受理・NULL 伝播を固定する。
+    // `=` 演算子が `(Text, Text) => Bool` を受理するのに合わせ、`NULLIF` も PostgreSQL
+    // 互換（`docs/spec/04-behavior/sql-surface.md` SQL-26）で TEXT 同士の組を受理する
+    // （`bind_nullif`／`eval_nullif` 参照）。受理と NULL 伝播を固定する。
     let result = core
         .execute_sql(&ctx, "SELECT id, nullif(label, 'Hello') FROM docs LIMIT 10")
         .expect("NULLIF must accept TEXT operands (PostgreSQL-compatible)");
@@ -610,16 +605,12 @@ fn concat_with_null_literal_argument_via_sql_text_treats_null_as_empty_string() 
     let core = new_core(&path);
     let ctx = ctx_for("tenant-a");
 
-    // codex-review／Cursor Bugbot 指摘対応: `sql::udf_call::bind_concat` を
-    // `bind_null_aware` へ切り替えただけでは不十分だった。通常の関数呼び出し
-    // 引数の構文解析（`sql::allowlist::Parser::parse_call_expr`）は
-    // `allow_null_literal` を常に `false` へ戻すため、実際の SQL テキスト
-    // `CONCAT(NULL, ...)` の裸の `NULL` トークンは（`bind_concat` 側の
-    // 修正とは無関係に）列参照として解析され、束縛段で「unknown column:
-    // NULL」として拒否されていた（AST を直接組み立てる単体テストだけでは
-    // 検出できない不具合のクラス。本テストは実際の SQL テキストを経由して
-    // 固定する）。`CONCAT` の引数解析に限り `allow_null_literal` を `true`
-    // にする構文段の修正を追加した。
+    // `bind_concat`（`sql::udf_call`）が `bind_null_aware` を使うだけでは足りない。通常の
+    // 関数呼び出し引数の構文解析（`sql::allowlist::Parser::parse_call_expr`）は
+    // `allow_null_literal` を常に `false` へ戻すため、`CONCAT` の引数解析に限り
+    // `true` にしないと、`CONCAT(NULL, ...)` の裸の `NULL` が列参照として解析され
+    // 束縛段で「unknown column: NULL」になる。AST を直接組む単体テストでは
+    // 検出できないため、実際の SQL テキストを経由して固定する。
     let result = core
         .execute_sql(&ctx, "SELECT id, concat(NULL, label) FROM docs LIMIT 10")
         .expect("CONCAT(NULL, label) must parse and bind successfully via SQL text");
@@ -637,15 +628,11 @@ fn position_argument_parsing_does_not_leak_null_literal_permission() {
     let core = new_core(&path);
     let ctx = ctx_for("tenant-a");
 
-    // codex-review／Cursor Bugbot 指摘対応: `POSITION` 専用構文の解析
-    // （`sql::allowlist::Parser::parse_call_expr` の `position` 分岐）が
-    // `parse_value_expr` を直接呼んでいたため、外側が `COALESCE` の中で
-    // ネストして呼ばれた場合に `allow_null_literal == true` の文脈を
-    // そのまま引き継ぎ、`POSITION` 自身の `needle`／`haystack` で `NULL`
-    // リテラルを誤って受理してしまっていた。通常の関数呼び出し引数
-    // （`LOWER(NULL)` 等）と同じエラーコードで拒否されることを固定する
-    // （具体的な wire_code の値をハードコードせず、通常関数と同一である
-    // ことだけを検証する）。
+    // `POSITION` 専用構文の解析（`sql::allowlist::Parser::parse_call_expr` の `position`
+    // 分岐）は、外側が `COALESCE` のようにネストしていても `allow_null_literal == true`
+    // の文脈を引き継がず、`needle`／`haystack` の `NULL` リテラルを受理しない。通常の
+    // 関数呼び出し引数（`LOWER(NULL)` 等）と同じエラーコードで拒否されることを固定する
+    // （wire_code の値は決め打ちせず、通常関数と同一であることだけを検証する）。
     let baseline_err = core
         .execute_sql(&ctx, "SELECT coalesce(lower(NULL), 'x') FROM docs LIMIT 10")
         .expect_err("ordinary function call must reject bare NULL as an unknown column");

@@ -45,6 +45,7 @@ mod wire14_binary_typed_columns;
 mod wire15_cursor;
 mod wire15_cursor_portal_binding;
 mod wire16_implicit_transaction;
+mod wire16_implicit_txn_ctas;
 mod wire16_multi_statement;
 mod wire1798_limit_omitted_streaming;
 mod wire17_copy;

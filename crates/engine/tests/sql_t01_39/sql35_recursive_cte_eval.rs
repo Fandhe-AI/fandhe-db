@@ -829,7 +829,7 @@ fn work_table_type_mapping_is_consistent() {
 }
 
 /// 行 id が `i64::MAX` を超えても、再帰を経た結果列の公告（numeric）と値（`u64`）が一致して保たれる
-/// （作業表で BIGINT へ写して値を壊さない。Issue #1870 レビュー指摘）。
+/// （作業表で BIGINT へ写して値を壊さない）。
 #[test]
 fn row_id_above_i64_max_survives_the_working_table() {
     let big: u64 = u64::MAX - 5;

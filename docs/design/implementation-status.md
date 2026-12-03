@@ -2621,3 +2621,15 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `QuotedNull` になる名前（`"null"`・`"current_date"` など）を SCHEMA 配下の表名にする `CREATE TABLE` の `0A000` を、実装せず意図的な拒否（fail-closed。PG17 は受理）として確定した。
 - `sql80_txn_table_ddl.rs` の `quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl` の注記を `tracked: #3729` から `intentional:` へ付け替えた（テスト本体は不変）。
 - 対象外: なし。
+
+### Issue #3863: 暗黙 Tx・複数文メッセージの `CREATE TABLE ... AS`（wire）
+
+依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし（テストの追加のみ。WIRE-16・SQL-52・SQL-80・SQL-31 のポインタ）。
+
+- テスト: `wire_proto/wire16_implicit_txn_ctas.rs`。簡易クエリの 1 メッセージ（暗黙 Tx）で次を固定した。
+  - `INSERT; CREATE TABLE ... AS` の応答列は autocommit の CTAS と同形（`SELECT <n>`。`WITH NO DATA` は `CREATE TABLE AS`。`IF NOT EXISTS` の no-op は Notice の有無を含め一致）
+  - CTAS の後の文の失敗でメッセージ全体が戻り（行・表・台帳が残らない）、接続は `'I'` のまま。同じメッセージの再送が通る
+  - 確定後の再送は `23505`、別の文での `operation_id` の再利用は `22023`（autocommit の単文と一致）
+  - 3 テナントの境界（public の作成先は他テナントから行が見えない。同名の SCHEMA 配下は互いを妨げない。台帳はテナント単位。失敗応答はテナントによらず同一）
+- 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
+- 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。

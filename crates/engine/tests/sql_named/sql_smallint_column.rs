@@ -217,8 +217,8 @@ fn upsert_is_range_checked_on_both_sides() {
     assert!(rows(&core, "SELECT id, n FROM t LIMIT 10")[0].contains("SignedInteger(5)"));
 }
 
-/// 配列要素としての `SMALLINT[]`／`INT2[n]` は専用の要素型として受理し（Issue #3230。
-/// 以前は `0A000` で固定していた）、INTEGER 扱いで黙って丸めない。述語・集計・
+/// 配列要素としての `SMALLINT[]`／`INT2[n]` は専用の要素型として受理し（Issue #3230）、
+/// INTEGER 扱いで黙って丸めない。述語・集計・
 /// ORDER BY／GROUP BY・SET 式は #1559、PK／UNIQUE・型変更は #1560 で解禁済み
 /// （`sql_smallint_query.rs`・`sql_smallint_widening.rs`）。詳細は `sql_smallint_array.rs`。
 #[test]

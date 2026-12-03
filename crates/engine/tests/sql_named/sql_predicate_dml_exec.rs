@@ -469,13 +469,10 @@ fn execute_sql_without_session_still_rejects_predicate_delete_and_update() {
     assert_eq!(err.wire_code(), "42601");
 }
 
-/// Issue #997・オーナー判断の改訂（2026-09-27、汎用 RDB との整合）:
-/// `EngineCore::dml_limits.max_affected_rows` を明示設定しない既定構成
-/// （`None`＝上限なし）では、旧既定値（1,000）を超える一致でも述語つき
-/// `DELETE` は成功する（BREAKING CHANGE の外部観測。旧オーナー判断に基づく
-/// 「既定 1,000 件超は `54000`」という契約はもう成立しない）。資源上限は
-/// `tenant::MAX_SCANNED_ROWS`（1 文あたり総走査行数上限。1,000,000）が
-/// 引き続き担保する（`predicate_delete_over_scan_limit_is_rejected_with_no_side_effects`
+/// Issue #997: `EngineCore::dml_limits.max_affected_rows` を明示設定しない既定構成
+/// （`None`＝上限なし）では、1,000 件を超える一致でも述語つき `DELETE` は成功する。
+/// 資源上限は `tenant::MAX_SCANNED_ROWS`（1 文あたり総走査行数上限。1,000,000）が
+/// 担保する（`predicate_delete_over_scan_limit_is_rejected_with_no_side_effects`
 /// が固定）。設定した上限を超えた場合の `54000`・副作用ゼロの契約自体は
 /// [`predicate_delete_respects_configured_lower_affected_rows_limit`]／
 /// [`predicate_delete_respects_configured_higher_affected_rows_limit`] が固定する。
@@ -708,9 +705,8 @@ fn predicate_update_set_vector_column_with_non_vector_value_is_rejected_with_220
 }
 
 /// DELETE 側（[`predicate_delete_default_has_no_affected_rows_cap`]）と同じ
-/// 契約が述語つき UPDATE 側にも成立することを固定する（Issue #997・オーナー
-/// 判断の改訂 2026-09-27。既定 `None`＝上限なしでは旧既定値〔1,000〕超の
-/// 一致でも成功する。BREAKING CHANGE の外部観測）。
+/// 契約が述語つき UPDATE 側にも成立することを固定する（Issue #997。既定
+/// `None`＝上限なしでは 1,000 件超の一致でも成功する）。
 #[test]
 fn predicate_update_default_has_no_affected_rows_cap() {
     let (core, path) = new_core_with_table();
@@ -737,7 +733,7 @@ fn predicate_update_default_has_no_affected_rows_cap() {
     }
 }
 
-/// Issue #997（オーナー判断 2026-09-27）: 起動時 CLI 設定値
+/// Issue #997: 起動時 CLI 設定値
 /// （`EngineCore::dml_limits.max_affected_rows`）を既定値（1,000）より低く
 /// 絞った場合、既定値では拒否されない少数行でも `54000`・副作用ゼロになる
 /// （[`predicate_delete_over_limit_is_rejected_with_no_side_effects`] と同じ
@@ -896,7 +892,7 @@ fn predicate_update_respects_configured_lower_affected_rows_limit() {
 /// [`enumerate_dml_candidates`]（`UPDATE`／`DELETE` 両経路が共有する候補列挙本体。
 /// `crate::tenant`）の総走査行数上限（`tenant::MAX_SCANNED_ROWS`＝1,000,000。
 /// `visible_rows` と同じ値・同じ判断）が独立して効くことを固定する
-/// （codex-review P1 指摘・Issue #871）。一致件数上限（`MAX_DML_AFFECTED_ROWS`）は
+/// （Issue #871）。一致件数上限（`MAX_DML_AFFECTED_ROWS`）は
 /// 述語に一致した行にしか作用しないため、一致行が 0 件のままだと `limit` には
 /// 到達しない。この総走査上限が無いと、他テナントを含む任意規模の全表走査を
 /// 単一 writer を占有したまま繰り返せてしまう。
@@ -1034,14 +1030,11 @@ fn predicate_update_over_scan_limit_is_rejected_with_no_side_effects() {
     assert_eq!(err_again.wire_code(), "54000");
 }
 
-/// codex-review P0 対応（Issue #871）: [`enumerate_dml_candidates`] の総走査
-/// 行数上限は対象テナントの物理キー名前空間内でのみ計数される。他テナント
-/// （bob）が [`tenant::MAX_SCANNED_ROWS`] を超える行を保持していても、対象
-/// テナント（alice）自身の行数が少なければ述語つき `DELETE ... WHERE` は
-/// `54000` にならず成功し、bob の行は一切変化しない（bob の行数超過の有無を
-/// alice への応答から推測できないことの回帰固定。修正前は他テナントの行も
-/// `is_owner` 判定前に総走査カウンタへ加算していたため、この呼び出しは誤って
-/// `54000` になっていた）。
+/// Issue #871: [`enumerate_dml_candidates`] の総走査行数上限は対象テナントの物理キー
+/// 名前空間内でのみ計数される。他テナント（bob）が [`tenant::MAX_SCANNED_ROWS`] を
+/// 超える行を保持していても、対象テナント（alice）自身の行数が少なければ述語つき
+/// `DELETE ... WHERE` は `54000` にならず成功し、bob の行は一切変化しない
+/// （bob の行数超過の有無を alice への応答から推測できない）。
 #[test]
 fn predicate_delete_succeeds_when_only_other_tenant_exceeds_scan_limit() {
     let bob = ctx_for("bob", true);
@@ -1125,17 +1118,12 @@ fn predicate_update_succeeds_when_only_other_tenant_exceeds_scan_limit() {
     );
 }
 
-/// codex-review P0 対応（Issue #871・[`enumerate_dml_candidates`] の range 終端を
-/// `Bound::Unbounded` から対象テナントの閉区間へ限定した修正の回帰固定）:
-/// 対象テナント（alice）が `TABLE` に行を 1 件も持たず、かつ物理キー順で
-/// alice より後ろに位置するテナント（bob。文字列比較で `"alice" < "bob"`）が
-/// [`tenant::MAX_SCANNED_ROWS`] を超える行を保持している場合でも、述語つき
-/// `DELETE ... WHERE` は alice の空の名前空間だけを走査して `54000` にならず
-/// 成功し（0 件一致）、bob の行は一切変化しない。修正前は `range` の終端が
-/// `Unbounded` だったため、alice の名前空間走査が 0 件のまま尽きた直後の
-/// 反復で辞書順で後続する bob の先頭エントリを取得してしまい、`key_tenant
-/// != tenant` の break 判定に至る前に bob 領域のキー・値へ触れていた
-/// （「他テナント領域のキー・値に一切触れない」契約への抵触）。
+/// Issue #871: [`enumerate_dml_candidates`] の `range` 終端は対象テナントの閉区間に限る。
+/// 対象テナント（alice）が `TABLE` に行を持たず、物理キー順で後ろに位置するテナント
+/// （bob。`"alice" < "bob"`）が [`tenant::MAX_SCANNED_ROWS`] を超える行を保持していても、
+/// 述語つき `DELETE ... WHERE` は alice の空の名前空間だけを走査して `54000` にならず
+/// 成功し（0 件一致）、bob の行は一切変化しない。終端が `Unbounded` だと後続する bob の
+/// 先頭エントリを取得して他テナント領域のキー・値へ触れてしまう。
 #[test]
 fn predicate_delete_succeeds_when_target_tenant_has_no_rows_and_following_tenant_exceeds_scan_limit(
 ) {

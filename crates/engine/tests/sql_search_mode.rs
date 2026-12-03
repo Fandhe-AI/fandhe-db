@@ -58,8 +58,7 @@ fn new_core_with_docs() -> (EngineCore, CleanupGuard) {
     ];
     for (id, emb) in &corpus {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
-        // `PolicyContext` から導出される）。
+        // `pub(crate)`。`tenant_id` は `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
                 .expect("valid tenant");

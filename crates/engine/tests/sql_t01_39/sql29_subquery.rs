@@ -40,21 +40,18 @@ fn docs_schema(mood_def: Arc<EnumTypeDef>) -> TableSchema {
         vec![
             ColumnDef::new("embedding", ColumnType::Vector(2), false),
             ColumnDef::new("lang", ColumnType::Text, false),
-            // INTEGER/BIGINT 列を対象にした `IN (SELECT ...)`（レビュー指摘対応。
-            // `sql::subquery::cell_to_equality_predicate` の `Cell::SignedInteger`
-            // 分岐が `WherePredicate::Equality` 経由で常に失敗していたバグの
-            // 回帰テスト用。`insert_doc` は指定しないため NULL 許容にする）。
+            // INTEGER/BIGINT 列を対象にした `IN (SELECT ...)` 用
+            // （`sql::subquery::cell_to_equality_predicate` の `Cell::SignedInteger`
+            // 分岐を通す）。`insert_doc` は指定しないため NULL 許容にする。
             ColumnDef::new("priority", ColumnType::BigInt, true),
-            // ENUM 列を対象にした `IN (SELECT ...)`（PR #1103 追加 codex-review
-            // P1 指摘対応。`sql::subquery::validate_in_target_column` は ENUM
-            // 列を対象として許可するが、内側の投影値が語彙外のラベルを含む
-            // 場合の回帰テスト用。`insert_doc` は指定しないため NULL 許容
-            // にする）。
+            // ENUM 列を対象にした `IN (SELECT ...)` 用（`sql::subquery::
+            // validate_in_target_column` は ENUM 列を対象として許可するが、内側の
+            // 投影値が語彙外のラベルを含む場合を試す）。`insert_doc` は指定しない
+            // ため NULL 許容にする。
             ColumnDef::new("mood", ColumnType::Enum(mood_def), true),
-            // BOOLEAN 列を対象にした `IN (SELECT ...)`（PR #1103 再々レビュー
-            // codex-review P1 指摘対応: 対象列・内側投影列の型組合せ検証の
-            // 正当な組合せ側〔BOOLEAN↔BOOLEAN〕の回帰テスト用。`insert_doc`
-            // は指定しないため NULL 許容にする）。
+            // BOOLEAN 列を対象にした `IN (SELECT ...)` 用（対象列・内側投影列の
+            // 型組合せ検証の正当な組合せ側〔BOOLEAN↔BOOLEAN〕）。`insert_doc` は
+            // 指定しないため NULL 許容にする。
             ColumnDef::new("active", ColumnType::Boolean, true),
         ],
     )
@@ -81,8 +78,7 @@ fn visits_schema() -> TableSchema {
         VISITS,
         vec![
             ColumnDef::new("note", ColumnType::Text, false),
-            // BOOLEAN↔BOOLEAN の正当な組合せ検証用（PR #1103 再々レビュー
-            // codex-review P1 指摘対応）。`insert_visit` は指定しないため
+            // BOOLEAN↔BOOLEAN の正当な組合せ検証用。`insert_visit` は指定しないため
             // NULL 許容にする。
             ColumnDef::new("flag", ColumnType::Boolean, true),
         ],
@@ -391,13 +387,10 @@ fn in_subquery_select_star_projection_is_rejected() {
     ));
 }
 
-// PR #1103 codex-review P1 指摘の回帰テスト（2 スレッド・同一趣旨）:
-// `<col> IN (SELECT ...)` の対象列 `<col>` が存在しない・非対応型の場合でも、
-// 内側サブクエリの結果が 0 行または NULL のみだと、以前は列名・型検証を
-// 一切通らずに空の `Or`（常に偽）へ静かに書き換わり「空結果で成功」して
-// いた（列名・型検証は内側の結果行から変換された葉が実際に束縛される時点
-// でしか働かなかったため）。内側の結果行数・NULL 有無に関わらず必ず
-// `22000` で拒否されることを固定する。
+// `<col> IN (SELECT ...)` の対象列 `<col>` が存在しない・非対応型の場合は、内側サブクエリの
+// 結果が 0 行または NULL のみでも列名・型検証を通り、必ず `22000` で拒否される
+// （空の `Or`〔常に偽〕へ静かに書き換えて「空結果で成功」してはならない）。
+// 内側の結果行数・NULL 有無に関わらず `22000` になることを固定する。
 
 #[test]
 fn in_subquery_unknown_column_with_empty_inner_result_is_rejected() {
@@ -495,9 +488,8 @@ fn in_subquery_unsupported_type_column_with_null_only_inner_result_is_rejected()
 
 // Issue #1165: `IN (SELECT ...)` は distinct 値を 256 件以下のチャンクごとの
 // `InList`（既存評価器の集合照合）へ書き換えるため、旧方式の 256 葉上限を
-// 超える distinct 値でも成功し、独立オラクルと一致する。
-// PR #1103 codex-review P1 指摘（DoS）の趣旨は、文全体で共有する distinct 値
-// 予算 `sql::subquery::MAX_SUBQUERY_IN_VALUES`（10,000）で維持する。
+// 超える distinct 値でも成功し、独立オラクルと一致する。DoS 対策は、文全体で共有する
+// distinct 値予算 `sql::subquery::MAX_SUBQUERY_IN_VALUES`（10,000）で維持する。
 #[test]
 fn in_subquery_distinct_values_beyond_legacy_leaf_limit_match_oracle() {
     let (core, path) = new_core();
@@ -632,7 +624,7 @@ fn in_subquery_distinct_values_exceeding_statement_budget_is_rejected() {
     ));
 }
 
-// Cursor Bugbot 指摘（Medium）の回帰テスト: `IN` は集合所属の判定であり、
+// `IN` は集合所属の判定であり、
 // 同じ値の内側行が何件あっても distinct 値予算を消費するのは 1 件分だけ
 // （重複除去は予算消費より前）。同一値 1,000 件でも成功する。
 #[test]
@@ -657,13 +649,10 @@ fn in_subquery_duplicate_values_do_not_exhaust_value_budget() {
     assert_eq!(ids, vec![1]);
 }
 
-// PR #1103 追加 codex-review P1 指摘の回帰テスト: 対象列が ENUM の場合、
-// 内側の投影値に語彙外のラベルが混ざっていても、それは「一致しない値」
-// として展開対象から除外するだけで、文全体を失敗させてはならない
-// （除外せず `Equality` 葉として残すと、後段の `DeclarativeFilter::bind`
-// が語彙外ラベルを `22000` で拒否し、`IN` が本来「照合不一致」になる
-// べき場面で文全体が失敗してしまっていた）。`mood` 列の語彙は
-// `enum_labels()`（"happy"・"sad"）。
+// 対象列が ENUM の場合、内側の投影値に語彙外のラベルが混ざっていても、それは
+// 「一致しない値」として展開対象から除外するだけで、文全体を失敗させてはならない
+// （`Equality` 葉として残すと後段の `DeclarativeFilter::bind` が語彙外ラベルを
+// `22000` で拒否してしまう）。`mood` 列の語彙は `enum_labels()`（"happy"・"sad"）。
 
 #[test]
 fn in_subquery_enum_target_mixed_vocabulary_matches_only_valid_labels() {
@@ -731,13 +720,11 @@ fn in_subquery_enum_target_within_vocabulary_matches_independent_oracle() {
     assert_eq!(ids, vec![1, 3]);
 }
 
-// PR #1103 再々レビュー codex-review P1 指摘の回帰テスト: `<TEXT 列> IN
-// (SELECT id FROM ...)`（内側投影が疑似列 `id`＝`Cell::Integer`）は、以前は
-// `Cell::Integer` を無条件に文字列化して `WherePredicate::Equality` へ
-// 変換していたため、外側 TEXT 列の値が `id` の文字列表現と偶然一致する
-// 行が誤って一致してしまっていた（型の異なる値の暗黙同一視）。内側の
-// 結果行数に関わらず、対象列・内側投影列の型組合せを検証し `22000` で
-// 拒否することを固定する。
+// `<TEXT 列> IN (SELECT id FROM ...)`（内側投影が疑似列 `id`＝`Cell::Integer`）で
+// `Cell::Integer` を文字列化して `WherePredicate::Equality` へ変換すると、外側 TEXT 列の
+// 値が `id` の文字列表現と偶然一致する行が誤って一致する（型の異なる値の暗黙同一視）。
+// 内側の結果行数に関わらず、対象列・内側投影列の型組合せを検証し `22000` で拒否する
+// ことを固定する。
 
 #[test]
 fn in_subquery_text_target_against_id_projection_is_rejected() {
@@ -859,20 +846,17 @@ fn exists_subquery_combined_with_and_matches_independent_oracle() {
     assert_eq!(ids, vec![1]);
 }
 
-// PR #1103 追加 codex-review P1 指摘の回帰テスト: `EXISTS (SELECT ...)` は
-// 可視行が 1 件以上存在するかどうかしか使わないため、内側を実質 `LIMIT 1`・
-// 投影不要で評価する（`sql::subquery::InnerScanIntent::ExistenceOnly`）。
-// 以前はユーザー指定の投影（`SELECT *` 等）・`LIMIT` をそのまま使っていた
-// ため、幅広い投影×大きい `LIMIT` の組合せでは可視行があっても
-// `execute_scan` の結果バイト上限に達し `EXISTS` 文全体が失敗しえた。
-// 大きな TEXT 列を持つ内側 `SELECT *` で、この経路（真・偽・RLS 境界）が
+// `EXISTS (SELECT ...)` は可視行が 1 件以上存在するかどうかしか使わないため、内側を
+// 実質 `LIMIT 1`・投影不要で評価する（`sql::subquery::InnerScanIntent::ExistenceOnly`）。
+// ユーザー指定の投影（`SELECT *` 等）・`LIMIT` をそのまま使うと、幅広い投影×大きい
+// `LIMIT` で可視行があっても `execute_scan` の結果バイト上限に達し `EXISTS` 文全体が
+// 失敗しうる。大きな TEXT 列を持つ内側 `SELECT *` で、この経路（真・偽・RLS 境界）が
 // 資源上限に当たらず正しく動作することを固定する。
 
 fn large_text_value() -> String {
     // 単一セルとしては大きいが、テスト実行時間・メモリを圧迫しない範囲
     // （数百 KB オーダー）の TEXT 値。行数×投影列数に比例してバイト予算を
-    // 消費する旧実装では、`LIMIT` が大きいほど資源上限へ近づく設計だった
-    // ことの再現に十分な大きさ。
+    // 消費する経路で、`LIMIT` が大きいほど資源上限へ近づくのに十分な大きさ。
     "x".repeat(500_000)
 }
 
@@ -935,14 +919,12 @@ fn exists_subquery_select_star_with_large_text_column_is_false_for_other_tenant_
     );
 }
 
-// PR #1103 再々レビュー codex-review P1 指摘の回帰テスト: `EXISTS` の内側を
-// `InnerScanIntent::ExistenceOnly`（投影を空へ差し替え）で評価する際、投影の
-// 差し替えは元の投影を束縛・検証した**後**に行う。差し替えを先に行うと、
-// `EXISTS (SELECT <存在しない列> FROM ... LIMIT 1)` のような不正な内側
-// クエリが、実際には使わないという理由だけで列検証をすり抜け、可視行の
-// 有無だけで成否が決まってしまう（列検証・エラー契約を破る）。可視行の
-// 有無に関わらず（0 行・1 行以上のいずれでも）、通常の `SELECT` の
-// 未知列と同じ `22000`（`unknown column`）で拒否されることを固定する。
+// `EXISTS` の内側を `InnerScanIntent::ExistenceOnly`（投影を空へ差し替え）で評価する際、
+// 投影の差し替えは元の投影を束縛・検証した**後**に行う。先に差し替えると、
+// `EXISTS (SELECT <存在しない列> FROM ... LIMIT 1)` のような不正な内側クエリが列検証を
+// すり抜け、可視行の有無だけで成否が決まってしまう（列検証・エラー契約を破る）。
+// 可視行の有無に関わらず（0 行・1 行以上のいずれでも）、通常の `SELECT` の未知列と
+// 同じ `22000`（`unknown column`）で拒否されることを固定する。
 
 #[test]
 fn exists_subquery_unknown_column_projection_is_rejected_without_visible_rows() {
@@ -1154,8 +1136,8 @@ fn exists_subquery_over_extended_query_protocol_is_rejected() {
     ));
 }
 
-/// PR #1217 レビュー指摘: `$n` を含まないサブクエリ文は従来の `parse_sql` と
-/// 同様に拡張クエリの Parse でも受理される（`param_count() == 0`）。
+/// `$n` を含まないサブクエリ文は `parse_sql` と同様に拡張クエリの Parse でも受理される
+/// （`param_count() == 0`）。
 #[test]
 fn unparameterized_subquery_over_extended_query_protocol_is_accepted() {
     let (core, path) = new_core();

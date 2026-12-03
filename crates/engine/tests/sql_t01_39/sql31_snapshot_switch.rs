@@ -625,7 +625,7 @@ fn fetch_rows(a: &mut Tx<'_>, sql: &str) -> Vec<String> {
     }
 }
 
-/// WIRE-15（2026-10-16 改訂注記）・SQL-19・SQL-31・Issue #2411: writer 取得後に宣言したカーソルは
+/// WIRE-15・SQL-19・SQL-31: writer 取得後に宣言したカーソルは
 /// 取得時点の最新の確定状態に自分の未 commit 変更を加えた行集合で確定し、他テナントの行は入らない。
 #[test]
 fn cursor_declared_after_writer_acquire_sees_acquire_time_snapshot_and_own_writes() {

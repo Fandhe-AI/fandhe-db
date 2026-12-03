@@ -868,7 +868,7 @@ fn distinct_on_returns_first_row_per_group_across_tenants() {
 }
 
 /// 関数の暗黙の出力名（`lower`）を ON／ORDER BY キーに書いても、物理列 `lower` ではなく
-/// 投影式 `lower(lang)` へ束縛される（Issue #3261 のレビュー指摘。物理列が無くても 42703 にならない）。
+/// 投影式 `lower(lang)` へ束縛される（物理列が無くても 42703 にならない）。
 #[test]
 fn distinct_on_implicit_function_output_name_binds_to_expression() {
     let path = unique_db_path("sql25-distinct-on-implicit-name");

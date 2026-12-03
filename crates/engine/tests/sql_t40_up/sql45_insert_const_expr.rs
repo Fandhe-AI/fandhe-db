@@ -146,7 +146,7 @@ fn column_references_and_boundaries_are_rejected() {
     assert_eq!(err.wire_code(), "42601");
 }
 
-/// レビュー指摘: NULL 伝播は反対側の評価エラーを消さず、関数引数の NULL も定数として扱う。
+/// NULL 伝播は反対側の評価エラーを消さず、関数引数の NULL も定数として扱う。
 #[test]
 fn null_operand_keeps_eval_errors_and_function_null_args() {
     let (core, path, mut session) = setup("sql45-null-err");

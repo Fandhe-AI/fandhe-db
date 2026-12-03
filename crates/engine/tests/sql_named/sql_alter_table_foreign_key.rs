@@ -460,10 +460,9 @@ fn add_foreign_key_rejects_name_collision_with_existing_unique() {
 /// 明示制約名が既存の CHECK 制約名と衝突する場合も `42710`（設計 F1。UNIQUE・
 /// CHECK・FOREIGN KEY はテーブル単位の名前空間を共有する。
 /// `add_foreign_key_rejects_name_collision_with_existing_unique` の CHECK 版。
-/// Cursor Bugbot 指摘・PR #1156 の対称チェック——UNIQUE 追加側の欠落は
+/// UNIQUE 追加側の対称は
 /// `sql_alter_table_unique_constraint.rs::add_unique_rejects_name_collision_with_existing_foreign_key`
-/// で回帰済みだが、逆方向（FK 追加が CHECK 名と衝突する経路）の回帰が
-/// 未整備だったため追加する）。
+/// が担い、本テストは逆方向（FK 追加が CHECK 名と衝突する経路）を固定する）。
 #[test]
 fn add_foreign_key_rejects_name_collision_with_existing_check() {
     let (core, path) = new_core("alter-fk-add-name-collision-check");
