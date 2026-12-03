@@ -197,7 +197,7 @@
 | FK の参照アクションが、該当イベントのトリガを持つ子表に及ぶ形 | 子表の ROW トリガは子行ごとに発火（Issue #3284。親にトリガが無くても。NoSQL の単一行／述語形 `update`・`delete` も同じ経路で発火する。`constraint/referential_triggers.rs`）。結線の無い経路（結合形の RETURNING 付き・分割実行・UPSERT の `DO UPDATE`・NoSQL の `RETURNING`／分割実行／UPSERT・生の行 API）と、子表の FOR EACH STATEMENT トリガは `0A000` |
 | `COPY ... FROM STDIN`（永続表） | 結線（#3281）。セッション入口 `commit_copy_in_txn_in_session` だけが主体の写しと通過証を渡す。セッションなしの公開入口（`commit_copy_in`・ダンプ復元）は `0A000` のまま |
 | NoSQL（HTTP）表層の `insert`・単一行／述語形の `update`・`delete`（Issue #3282） | 結線済み。入口が `Some(&runtime.bind(self))` と発火元の主体の写し（`TriggerSubjectScope`）を渡す。`RETURNING` 付き・分割実行・UPSERT は未結線で `0A000`（SQL 表層の `RETURNING` 付きは Issue #3192 で結線済み） |
-| ビュー経由の書き込み・データ変更 CTE の副文 | 初版はガードにより `0A000`。結線は追跡候補 |
+| ビュー経由の書き込み | 初版はガードにより `0A000`。結線は追跡候補（データ変更 CTE の副文は共有のフォーム関数を通って発火する。#3968 の実測） |
 | `ALTER TABLE` による行の書き換え・CTAS・マテリアライズドビューの更新 | 発火しない（PG と同じ。ガード対象外と明示） |
 
 - UPSERT の順序（PG と同じ）: INSERT の BEFORE ROW を呼んでから衝突を判定し、衝突すれば
@@ -312,7 +312,7 @@
 | 参照アクションが及ぶ子表の FOR EACH STATEMENT トリガは `0A000` | PG は RI の内部クエリごとに文トリガを発火させ、親の行数に比例して回数が変わる。この回数を再現できないため ROW だけを対象にする（Issue #3284）。拒否は明示 Tx の DDL の有無によらず、書き込みの前（起点の対象が 0 行でも）に固定文言で行い、部分適用を残さない（Issue #3772。固定テスト: `sql3737_fk_ddl_misc`・`sql3737_boundary_texts`・`sql80_txn_table_ddl`） |
 | 子表の AFTER ROW は、参照アクションの連鎖と事後検証がすべて済んだ後に適用順で発火する（子の AFTER が親の AFTER より先） | 単一検査点の維持（#3284） |
 | 子表の BEFORE ROW が `NULL` を返して子行が残ると、事後検証が `23503` で文全体を取り消す | 孤児を黙って残さない fail-closed。専用の `wire_code` は足さない。PG 17 の実測は未実施で、差分の有無は未確認（#3284） |
-| ビュー経由・データ変更 CTE の経路と、NoSQL の `RETURNING`・結合形の `RETURNING`・UPSERT・生の行 API は `0A000` | 黙って発火しない経路を作らない（D8）。追跡候補 |
+| ビュー経由の経路と、NoSQL の `RETURNING`・結合形の `RETURNING`・UPSERT・生の行 API は `0A000` | 黙って発火しない経路を作らない（D8）。追跡候補 |
 | 分割実行 DML では文トリガは `0A000`（行トリガは発火。Issue #3283） | 文の途中 commit で原子性を保てない |
 | 0 行の COPY では文トリガが発火しない（`finish()` が `22000` で拒否するため。PG は 0 行でも発火） | 既存の空 COPY 拒否を変えない（#3281）。追跡候補 |
 | ビューの文トリガ・一時表へのトリガは `0A000` | 初版の範囲外。追跡候補 |
@@ -336,7 +336,6 @@
 
 - ビュー経由の経路の結線
 - NoSQL（HTTP）表層から SCHEMA 修飾の表を指定する手段（HTTP の `table` は裸の識別子だけで、共有 `public` 表へのトリガ定義は定義時に `0A000` のため、HTTP から実際にトリガ付き表へ到達できる経路は現状ほぼ無い。結線は engine 入口で完結し、engine の in-process テストが内部キー直渡しで検証する）
-- データ変更 CTE の副文での発火
 - 参照アクションが及ぶ子表の文トリガの発火（ROW は #3284 で結線済み）
 - 一時表・ビューの文トリガ
 - `WHEN` での関数呼び出しの拡大

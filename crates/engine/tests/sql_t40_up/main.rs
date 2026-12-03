@@ -113,6 +113,7 @@ mod sql3824_vanished_column;
 mod sql3860_txn_ctas_after_ddl;
 mod sql3861_txn_ctas_schema_target;
 mod sql3967_txn_data_modifying_cte;
+mod sql3968_txn_dm_cte_triggers;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;
