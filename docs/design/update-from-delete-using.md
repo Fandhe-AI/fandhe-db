@@ -150,7 +150,7 @@ SQL の入口を結合実行器（`execute_joined_dml_in`）へ結線した。�
 - **RLS（P0）**: ビュー定義はテナント情報を持たないため、作成者の可視性は引き継がない。基底表は書き込むセッションの `PolicyContext` で走査され、他テナントの行はビュー経由でも結合に入らない。ビュー述語は絞り込みで、セキュリティ境界ではない
 - **自己結合**: ビューの基底表が target と同じ表でもよい（source の走査は書き込みより前に完了する既存の規約）
 - **権限**: `classify_write` は従来どおり target のビットだけを課し、source のビュー名はトークン走査の読み取りゲートで判定される。準備済み文の陳腐化はトークン列に現れる名前の同一性検査が覆う
-- **一時表だけの形**: `is_routable` が `UpdateFrom`／`DeleteUsing` を受理し、`temp_dispatch` が一時コアの `execute_update_from_on`／`execute_delete_using_on` を呼ぶ。総バイト数の上限（`54000`）・明示 Tx・Describe は既存の一時表経路に乗る
+- **一時表だけの形**: `is_routable` が `UpdateFrom`／`DeleteUsing` を受理し、`temp_dispatch` が一時コアの `execute_update_from_on`／`execute_delete_using_on` を呼ぶ。総バイト数の上限（`54000`）・明示 Tx・Describe は既存の一時表経路に乗る。DDL 済みの明示 Tx でも受理する（Issue #3970。`explicit-transaction.md` の「#3970 の実装記録」）。
 
 ## 非等値・OR をまたぐ述語（Issue #3295）
 
