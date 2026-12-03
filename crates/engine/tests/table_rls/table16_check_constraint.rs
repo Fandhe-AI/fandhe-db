@@ -1217,7 +1217,7 @@ fn drop_column_referenced_by_check_is_rejected() {
         .expect("dropping an unreferenced column must succeed");
 }
 
-// --- ファイル形 INSERT（codex-review 指摘・Issue #906 レビュー対応） ------
+// --- ファイル形 INSERT ----------------------------------------------------
 
 /// `tests/recovery_content_hash.rs::new_file_core` と同じ流儀（`HashingEmbedder`・
 /// `IncrementalConfig`）で、`path` 列に CHECK 制約を持つテーブルを用意する。
@@ -1250,13 +1250,12 @@ fn file_insert_sql(path: &str, body: &str, op_id: &str) -> String {
     )
 }
 
-/// codex-review 指摘（Issue #906）: ファイル形 INSERT
-/// （`sql::exec::execute_file_insert` → `incremental::index_file` →
+/// ファイル形 INSERT（`sql::exec::execute_file_insert` → `incremental::index_file` →
 /// `tenant::replace_typed_rows_by_text_key`）は型付き値列 `rows: &[Vec<Value>]`
 /// を受け取る構造化 API であり、生 `RowInput` 経路と異なり CHECK を強制しても
 /// 非構造化 metadata 契約と衝突しない。この経路が CHECK を回避できないことを
 /// 固定する（再現シナリオ: `path LIKE 'allowed/%'` のテーブルへ
-/// `path = 'forbidden/x'` のファイル形 INSERT を送る）。
+/// `path = 'forbidden/x'` のファイル形 INSERT を送る。Issue #906）。
 #[test]
 fn file_insert_violating_check_is_rejected_with_no_side_effects() {
     let (core, path) =
@@ -1412,7 +1411,7 @@ fn copy_from_stdin_violating_check_rejects_whole_batch() {
 }
 
 /// Rust API の生 `RowInput` 経路（`tenant::insert_row`）も同じ検査点を通る
-/// （旧実装では対象外だったギャップを、書き込み後の読み戻し検査により解消）。
+/// （書き込み後の読み戻し検査で強制する）。
 #[test]
 fn raw_row_input_api_is_checked() {
     use engine::recovery::required_op_id::OperationId;
@@ -1497,7 +1496,7 @@ fn check_is_evaluated_before_unique() {
     assert_eq!(err.wire_code(), "23514");
 }
 
-/// 回帰（PR レビュー指摘 Medium）: 列 `constraint` の定義とも、制約名 `TEXT` の
+/// 回帰: 列 `constraint` の定義とも、制約名 `TEXT` の
 /// 表制約とも読める `CREATE TABLE` は、列を黙って消した別スキーマを作らず
 /// `42601` で拒否する（テーブルも作られない）。
 #[test]
@@ -1725,11 +1724,11 @@ fn single_row_update_violating_numeric_check_is_rejected() {
 }
 
 /// 評価エラー（0 除算）は違反（`23514`）にも通過にも丸めず、fail-closed に
-/// 拒否する（設計 D-4。行の値・id・テナントを含まない固定文言）。オーナー判断
-/// （2026-09-28・Issue #1075、ERR-6・SQL-26・TABLE-16 ポインタ）: `wire_code`
-/// は `XX000` 固定ではなく、通常の式評価（`WHERE`／`SELECT` と共有する
-/// `sql::expr_program::ExprProgram`）と同じ `22000` になる。PostgreSQL と
-/// 同様、CHECK 評価中のエラーは制約違反ではなく式評価エラーとして返す。
+/// 拒否する（設計 D-4。行の値・id・テナントを含まない固定文言）。`wire_code` は
+/// `XX000` 固定ではなく、通常の式評価（`WHERE`／`SELECT` と共有する
+/// `sql::expr_program::ExprProgram`）と同じ `22000` になる（Issue #1075、
+/// ERR-6・SQL-26・TABLE-16 ポインタ）。PostgreSQL と同様、CHECK 評価中のエラーは
+/// 制約違反ではなく式評価エラーとして返す。
 #[test]
 fn insert_triggering_division_by_zero_in_check_returns_same_sqlstate_as_normal_expr_eval() {
     let (core, path) = new_core("check-integer-div-zero");
@@ -1759,7 +1758,7 @@ fn insert_triggering_division_by_zero_in_check_returns_same_sqlstate_as_normal_e
 
 /// UPDATE が CHECK の式評価エラーを起こす経路（`enforce_row_constraints_in_txn`
 /// の共通検査点は INSERT と同一）でも、同じ `22000` を返し副作用ゼロを保つ
-/// ことを固定する（オーナー判断 2026-09-28・Issue #1075）。
+/// ことを固定する（Issue #1075）。
 #[test]
 fn update_triggering_division_by_zero_in_check_returns_same_sqlstate_as_normal_expr_eval() {
     let (core, path) = new_core("check-integer-div-zero-update");
@@ -1795,8 +1794,7 @@ fn update_triggering_division_by_zero_in_check_returns_same_sqlstate_as_normal_e
 
 /// `ON CONFLICT (id) DO UPDATE` が CHECK の式評価エラーを起こす経路
 /// （`tenant::upsert_typed_row` 経由でも同じ `enforce_row_constraints_in_txn`
-/// を通る）でも同じ `22000` を返し副作用ゼロを保つ（オーナー判断
-/// 2026-09-28・Issue #1075）。
+/// を通る）でも同じ `22000` を返し副作用ゼロを保つ（Issue #1075）。
 #[test]
 fn upsert_do_update_triggering_division_by_zero_in_check_returns_same_sqlstate_as_normal_expr_eval()
 {
