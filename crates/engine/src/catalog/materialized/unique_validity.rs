@@ -5,7 +5,7 @@
 //! 親モジュール（`materialized.rs`）の実体の書き込み・全削除と、`catalog.rs` の `drop_index_body` が消去を結線し、
 //! 実体の書き込み（実体化・REFRESH・全置換）が [`set_context_unique_validity_in_txn`] で、`CREATE UNIQUE INDEX` が
 //! [`mark_index_valid_for_materialized_contexts_in_txn`] で「有効」を書く（#3862）。`REFRESH ... CONCURRENTLY` の
-//! 適格判定（#3864）が [`read_unique_validity`] で読む（読む経路はまだ無く、SQL から見える挙動は不変）。
+//! 適格判定（`concurrent_refresh_eligible_in_txn`。#3864）が実行者の文脈について [`read_unique_validity`] で読む。
 //!
 //! 保存形式: キーは実体メタ表と同じ (matview 名, [`ContextKey`] のバイト列)。値は v1 の
 //! `[版 u8][件数 u32][各: 索引名 str, 列数 u32, 列名 str × 列数]`。載せるのは「有効」のエントリだけで、
@@ -42,7 +42,6 @@ const MATVIEW_UNIQUE_VALIDITY_TABLE: TableDefinition<(&str, &[u8]), &[u8]> =
 const VALIDITY_FORMAT_VERSION: u8 = 1;
 
 /// 文脈 × UNIQUE 索引の一意性の有効性（二値）。
-#[cfg_attr(not(test), allow(dead_code))] // 読み取り側は #3864 が結線する。それまではテストだけが使う
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UniqueValidity {
     /// 完全に decode でき、宣言と一致し、実体メタもある。
@@ -122,7 +121,6 @@ fn is_eligible_declaration(def: &IndexDef) -> bool {
 /// `Valid` は 3 条件がすべて成り立つときだけ: 宣言が適格、その文脈の実体メタがある、状態が完全に
 /// decode でき同名のエントリの列リストが宣言と完全一致する。それ以外は `Ok(Invalid)`。
 /// `Err` は redb の I/O エラーだけ。
-#[cfg_attr(not(test), allow(dead_code))] // #3864 が結線する。それまではテストだけが呼ぶ
 pub(crate) fn read_unique_validity<S: ReadSource>(
     src: &S,
     def: &IndexDef,
@@ -152,7 +150,7 @@ pub(crate) fn read_unique_validity<S: ReadSource>(
 /// 前提（索引宣言がある・適格・`table == name`・同じ文脈の実体メタがある）を満たさなければ
 /// `Err` で何も書かない。既存の値が壊れていれば空として扱い、新しいエントリだけを書く
 /// （他の索引は無効に倒れる）。commit・世代の bump は呼び出し元（#3862）が担う。
-#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3864・#3865 が結線する。それまではテストだけが呼ぶ
+#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3865 が結線する。それまではテストだけが呼ぶ
 pub(crate) fn mark_unique_valid_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -199,7 +197,7 @@ pub(crate) fn mark_unique_valid_in_txn(
 
 /// 自文脈の `index_name` を「無効」にする（エントリを外し、空になればキーごと消す）。表が無ければ何もしない。
 /// 既存の値が壊れていればキーごと消す（どちらにせよ無効）。
-#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3864・#3865 が結線する。それまではテストだけが呼ぶ
+#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3865 が結線する。それまではテストだけが呼ぶ
 pub(crate) fn mark_unique_invalid_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,

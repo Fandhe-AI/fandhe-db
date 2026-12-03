@@ -8,7 +8,8 @@
 //! - 実行者の文脈の違反は `23505` で、旧実体と旧状態が残る
 //! - 明示 Tx の ROLLBACK・`ROLLBACK TO` では記録が残らない
 //!
-//! 読み取りは `read_unique_validity`（#3864 が本番で結線するまでは、テストだけが呼ぶ）。
+//! `REFRESH ... CONCURRENTLY` の適格判定（#3864）は実行者の文脈の有効性だけを読む。末尾のテストが、
+//! 無効・印なしでの `55000` と plain REFRESH による回復、他文脈の状態に応答が依存しないことを固定する。
 
 use super::EngineCore;
 use crate::catalog::materialized::unique_validity::{read_unique_validity, UniqueValidity};
@@ -255,4 +256,128 @@ fn txn_rollback_to_savepoint_discards_the_index_validity() {
         SqlOutcome::Query(_)
     ));
     assert_eq!(alice_validities(&core), [Invalid, Invalid]);
+}
+
+const CONCURRENTLY: &str = "REFRESH MATERIALIZED VIEW CONCURRENTLY mv";
+
+/// 文脈 `tenant` の有効性の状態を直接消す（印なし相当）。
+fn drop_state(core: &EngineCore, tenant: &str) {
+    let txn = core.storage.begin_write_txn().expect("txn");
+    crate::catalog::materialized::unique_validity::remove_context_unique_validity_in_txn(
+        &txn,
+        "mv",
+        &ContextKey::from_context(&ctx(tenant)),
+    )
+    .expect("remove state");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+/// 状態の表ごと消す（既存 DB・ダンプ復元後相当）。
+fn drop_all_state(core: &EngineCore) {
+    let txn = core.storage.begin_write_txn().expect("txn");
+    crate::catalog::materialized::unique_validity::remove_all_unique_validity_with(
+        &txn, "mv", false,
+    )
+    .expect("remove all state");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+fn alice_row_count(core: &EngineCore) -> usize {
+    match exec_ok(core, "alice", "SELECT body FROM mv LIMIT 3") {
+        SqlOutcome::Query(r) => r.rows.len(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// 実行者の印なし・状態の表ごと無しは `55000`（固定文言）で旧実体が残り、plain REFRESH で回復する。
+#[test]
+fn concurrently_is_55000_when_refreshers_state_is_missing_until_a_plain_refresh() {
+    for whole_table in [false, true] {
+        let (core, _g) = prepared("uv-sql-recover");
+        if whole_table {
+            drop_all_state(&core);
+        } else {
+            drop_state(&core, "alice");
+        }
+        let err = exec(&core, "alice", CONCURRENTLY).expect_err("ineligible");
+        assert_eq!(err.wire_code(), "55000");
+        let text = format!("{err:?}");
+        assert!(
+            !text.contains("alice") && !text.contains("mv_body") && !text.contains("mv"),
+            "固定文言: {text}"
+        );
+        assert_eq!(alice_row_count(&core), 1, "旧実体が読める");
+        assert_eq!(
+            validity_of(&core, &index_def(&core), &ctx("alice")),
+            Invalid
+        );
+        // 回復: plain REFRESH を 1 回。
+        exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+        assert_eq!(validity_of(&core, &index_def(&core), &ctx("alice")), Valid);
+        match exec_ok(&core, "alice", CONCURRENTLY) {
+            SqlOutcome::RefreshMaterializedView(o) => assert!(o.populated()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// `WITH NO DATA` 後（未実体化・全文脈が無効）は、適格判定の `55000` より未実体化の `0A000` が先に返る
+/// （判定順は従来どおり）。
+///
+// intentional: docs/design/matview-materialization-boundary.md
+// 前提検査（未実体化の `0A000`）を適格判定より前に置く判定順は、設計記録の `CONCURRENTLY` の前提検査の節で固定。
+#[test]
+fn concurrently_keeps_the_earlier_unpopulated_gate_before_eligibility() {
+    let (core, _g) = prepared("uv-sql-order");
+    exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv WITH NO DATA");
+    assert_eq!(code(&core, "alice", CONCURRENTLY), "0A000");
+}
+
+/// 実行者 alice の応答（成否・SQLSTATE・文言）が、bob・carol の状態の違いで変わらない。
+/// 他文脈の状態は `CREATE UNIQUE INDEX` ではなく REFRESH と状態の直接操作で作る。
+#[test]
+fn refreshers_response_does_not_depend_on_other_contexts() {
+    // 構成ごとに core を作り、alice を有効（valid_alice=true）または印なしにして応答を取る。
+    let responses = |valid_alice: bool| -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, config) in ["all-valid", "bob-invalid-carol-unmarked", "no-entities"]
+            .iter()
+            .enumerate()
+        {
+            let label = format!("uv-sql-indep-{valid_alice}-{i}");
+            let contexts = if *config == "no-entities" {
+                vec![ctx("alice")]
+            } else {
+                vec![ctx("alice"), ctx("bob"), ctx("carol")]
+            };
+            let (core, _g) = new_core(&label, contexts);
+            exec_ok(&core, "alice", MV);
+            exec_ok(&core, "alice", INDEX);
+            if *config == "bob-invalid-carol-unmarked" {
+                seed(&core.storage, "bob", 11, "b1");
+                exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+                drop_state(&core, "carol");
+            }
+            if !valid_alice {
+                drop_state(&core, "alice");
+            }
+            let r = exec(&core, "alice", CONCURRENTLY);
+            out.push(match r {
+                Ok(SqlOutcome::RefreshMaterializedView(o)) => {
+                    format!("ok populated={}", o.populated())
+                }
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => format!("{} {e:?}", e.wire_code()),
+            });
+        }
+        out
+    };
+    for valid_alice in [true, false] {
+        let r = responses(valid_alice);
+        assert!(r.iter().all(|x| x == &r[0]), "構成によらず同一: {r:?}");
+        assert_eq!(r[0].starts_with("ok"), valid_alice, "{r:?}");
+        if !valid_alice {
+            assert!(r[0].starts_with("55000"), "{r:?}");
+        }
+    }
 }
