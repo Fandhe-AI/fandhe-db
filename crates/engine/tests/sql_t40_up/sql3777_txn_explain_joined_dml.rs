@@ -3,7 +3,7 @@
 //! 「#3777 の実装記録」）の結合テスト。
 //!
 //! 基準（オラクル）は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」。両世界の一致に加え、
-//! 行の値・件数・SQLSTATE を絶対値でも固定する。残る拒否（MERGE・VERBOSE・removed・SCHEMA・guarded）は
+//! 行の値・件数・SQLSTATE を絶対値でも固定する。残る拒否（VERBOSE・removed・SCHEMA・guarded）は
 //! 固定文言の `0A000` のままで、各行に受け皿を `tracked:` で付ける。
 
 use engine::core::EngineCore;
@@ -301,10 +301,10 @@ fn analyze_effects_match_the_plain_statement_and_roll_back() {
     assert_eq!(auto_obs(&core, "alice", READ_T), before);
 }
 
-// tracked: #3782, #3700, #3713, #3778, #3694
+// tracked: #3782, #3700, #3713, #3694
 #[test]
 fn remaining_rejections_are_fixed_0a000_without_leaking() {
-    let cases: [(&str, &[&str], &str, &str); 5] = [
+    let cases: [(&str, &[&str], &str, &str); 4] = [
         // tracked: #3782
         (
             "removed",
@@ -325,13 +325,6 @@ fn remaining_rejections_are_fixed_0a000_without_leaking() {
             &[],
             "CREATE ROLE rx",
             "EXPLAIN UPDATE t SET body = u.body FROM u WHERE t.id = u.id",
-        ),
-        // tracked: #3778
-        (
-            "merge",
-            &[],
-            "ALTER TABLE t ADD COLUMN extra TEXT",
-            "EXPLAIN MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
         ),
         // tracked: #3694
         (

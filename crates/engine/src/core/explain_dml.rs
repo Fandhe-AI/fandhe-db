@@ -97,14 +97,8 @@ impl EngineCore {
         schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
-        // `MERGE` は独自の read txn（確定済みカタログ）を開くため、DDL を積んだ Tx では未結線
-        // （受け皿は #3778。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
-        // 結合形は Issue #3777 で write txn から計画・束縛する。
-        if schema_txn.is_some() && matches!(explain, ExplainDml::Merge(_)) {
-            return Err(SqlSurfaceError::transaction_feature_not_supported(
-                "this statement is not supported after DDL inside a transaction block yet",
-            ));
-        }
+        // 結合形（Issue #3777）・`MERGE`（Issue #3778）は write txn から束縛・計画する。`MERGE` の元が部分クエリの形は
+        // `merge_explain_outcome` が多重防御として固定文言で拒否する（入口の許可リストが先に拒否する）。
         let load_schema = |table: &str| match schema_txn {
             Some(w) => self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), table),
             None => self.load_table_schema_for_dml(table),
@@ -163,7 +157,9 @@ impl EngineCore {
                     udfs,
                 );
             }
-            ExplainDml::Merge(stmt) => return self.merge_explain_outcome(session, stmt),
+            ExplainDml::Merge(stmt) => {
+                return self.merge_explain_outcome(session, stmt, schema_txn)
+            }
             ExplainDml::DeleteUsing(stmt) => {
                 if let Some(w) = schema_txn {
                     let plan = Self::plan_delete_using_stmt_in_writer(w, stmt, udfs)?;
