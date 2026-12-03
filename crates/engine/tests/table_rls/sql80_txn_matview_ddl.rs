@@ -1136,6 +1136,58 @@ fn ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table
         }
     }
 }
+/// 確定済みの matview を持つ public の表を、Tx 内で `DROP TABLE ... CASCADE` した後の応答を固定する
+/// （設計記録 `matview-materialization-boundary.md` の 6 節の表の該当行の根拠。TABLE-42・SQL-80。#3951）。
+/// 6.1 の (a)（現状のまま受理）を固定するもので、拒否の固定ではない。
+/// アサーションは利用者から見える結果（SQLSTATE・読み取った行）だけに限り、実体の物理的な有無や
+/// 掃除要求の有無には依存しない（連鎖削除の置き換え #3947 の後も変えずに通る）。
+/// Tx 内では DROP と終了だけを実行し、読み取りは Tx の外で行う。
+#[test]
+fn drop_base_table_cascade_in_a_transaction_removes_a_committed_matview() {
+    for (shape, end, end_outcome) in [
+        ("commit", "COMMIT", SqlOutcome::Commit),
+        ("rollback", "ROLLBACK", SqlOutcome::Rollback),
+    ] {
+        let (core, _g) = new_cross_tenant_core(&format!("s80-mv-drop-base-cascade-{shape}"));
+        auto_ok(&core, "alice", MV_BODY);
+        let before: Vec<Vec<String>> = ["alice", "bob", "carol"]
+            .iter()
+            .map(|t| texts(&core, t, READ_MV))
+            .collect();
+        for (i, rows) in before.iter().enumerate() {
+            assert_eq!(rows.len(), 1, "{shape}: tenant #{i}");
+            for (j, other) in before.iter().enumerate().filter(|(j, _)| *j != i) {
+                assert_ne!(rows, other, "{shape}: tenant #{i} vs #{j}");
+            }
+        }
+
+        let mut session = ddl_session();
+        let mut txn = core.new_session_transaction();
+        begin(&core, &mut session, &mut txn);
+        tx_ok(&core, &mut session, &mut txn, "DROP TABLE docs CASCADE");
+        assert_eq!(
+            tx_ok(&core, &mut session, &mut txn, end),
+            end_outcome,
+            "{shape}"
+        );
+
+        if shape == "commit" {
+            for tenant in ["alice", "bob", "carol"] {
+                assert_eq!(auto_code(&core, tenant, READ_MV), "42P01", "{tenant}");
+                assert_eq!(
+                    auto_code(&core, tenant, "SELECT body FROM docs"),
+                    "42P01",
+                    "{tenant}"
+                );
+            }
+        } else {
+            for (tenant, rows) in ["alice", "bob", "carol"].iter().zip(&before) {
+                assert_eq!(&texts(&core, tenant, READ_MV), rows, "{tenant}");
+                assert_eq!(texts(&core, tenant, "SELECT body FROM docs").len(), 1);
+            }
+        }
+    }
+}
 /// alice の可視行を `rows` 件足す（1 文の複数行 INSERT。operation id は `op` で一意にする）。
 fn seed_alice_rows(core: &EngineCore, rows: u64, op: &str) {
     // 1 文のトークン数に上限があるため、1000 行ずつの INSERT に分ける。

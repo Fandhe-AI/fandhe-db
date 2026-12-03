@@ -513,7 +513,7 @@ fn autocommit_single_action_is_accepted_and_failures_leave_nothing() {
     assert!(!seq_present(&core, "t_k_seq"));
 }
 
-// tracked: #3606
+// tracked: #3699
 // SCHEMA 配下の表の Tx 内 ALTER が `0A000` のままである点の固定（autocommit は受理する）。
 #[test]
 fn autocommit_add_to_a_table_in_a_schema_creates_the_sequence_in_the_same_schema() {
@@ -541,7 +541,7 @@ fn autocommit_add_to_a_table_in_a_schema_creates_the_sequence_in_the_same_schema
         auto_code(&core, "alice", "DROP SEQUENCE public.t_n_seq"),
         "42P01"
     );
-    // SCHEMA 配下の表の Tx 内 ALTER は従来どおり `0A000`（受け皿 #3606）。
+    // SCHEMA 配下の表の Tx 内 ALTER は従来どおり `0A000`（受け皿 #3699）。
     let mut session = ddl_session();
     let mut txn = core.new_session_transaction();
     begin(&core, &mut session, &mut txn);

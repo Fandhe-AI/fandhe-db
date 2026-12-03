@@ -1,53 +1,23 @@
-//! NoSQL 表層の production ルータ（Issue #752・#753・#754・#758 の範囲。
-//! TASK-171・TASK-179／HTTP-1・HTTP-2・HTTP-8。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-171・TASK-179・
-//! `docs/spec/04-behavior/http-transport.md` HTTP-1, HTTP-2, HTTP-6, HTTP-8・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-1）。
+//! NoSQL 表層の production ルータ（TASK-171・TASK-179／HTTP-1・HTTP-2・HTTP-8。ポインタ:
+//! `docs/spec/04-behavior/http-transport.md`・`docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! [`crate::http::conn::handle_connection_with`]（Issue #747）へ注入する
-//! [`crate::http::conn::RequestHandler`] 実装。[`resolve_target`] が
-//! `target` を閉じた語彙 [`Route`] へ**バイト厳密一致のみ**で分類し
-//! ディスパッチする（大文字小文字の畳み込み・パーセントデコード・
-//! 正規化は行わない。`/V1/QUERY`・`//v1/query`・`/v1/query/`・
-//! `/v1/session?x=1` 等は等しく [`Route::Unknown`] になる）。
-//! `/v1/session`・`/v1/session/close`・`/v1/query` 以外はすべて
-//! [`crate::http::conn::unknown_target_response`] により
-//! [`crate::http::conn::PlaceholderRouter`] と同一バイト列（`08P01`）で
-//! 拒否する。
+//! [`crate::http::conn::handle_connection_with`] へ注入する [`crate::http::conn::RequestHandler`] 実装。
+//! [`resolve_target`] が `target` を閉じた語彙 [`Route`] へ**バイト厳密一致のみ**で分類する（正規化・
+//! パーセントデコード・大文字小文字の畳み込みはしない。`/V1/QUERY`・`/v1/query/`・`/v1/session?x=1` 等は
+//! [`Route::Unknown`]）。`/v1/session`・`/v1/session/close`・`/v1/query` 以外は
+//! [`crate::http::conn::unknown_target_response`]（`PlaceholderRouter` と同一バイト列の `08P01`）で拒否する。
 //!
 //! # 判定順序（契約の一部）
+//! 1. メソッド・要求行・ヘッダ・本文長・`Content-Type` の検証は [`crate::http::conn`] で完了済み（`08P01`／`54000`）。
+//! 2. 本ルータ: [`resolve_target`] によるパス分類（**認証より前**。未知パスは `Authorization` の有無・
+//!    本文内容にかかわらず `08P01`。セッション枠を消費しない）。
+//! 3. [`Endpoint::Query`] のみ [`crate::http::session::middleware::authenticate`]（`28000`）→ `query::gate::handle`。
 //!
-//! 1. メソッド・要求行・ヘッダ・本文長・`Content-Type` の検証は
-//!    接続ハンドラ（[`crate::http::conn`]）で完了済み（`08P01`／`54000`）。
-//! 2. 本ルータ: [`resolve_target`] によるパス分類（**認証より前**。
-//!    未知パスは `Authorization` ヘッダの有無・本文内容にかかわらず
-//!    `08P01`。セッション枠を消費しない）。
-//! 3. [`Endpoint::Query`] のみ
-//!    [`crate::http::session::middleware::authenticate`]（Bearer 検証。
-//!    失敗は `28000`）→ [`crate::http::query::gate::handle`]（Issue #754・
-//!    HTTP-5・HTTP-6・HTTP-7）。
-//!
-//! # 優先規則（`/v1/query` 配下の tenant マーカーと未知パスの衝突）
-//!
-//! `/v1/query` 接頭辞配下にクライアント自己申告の `tenant_id` 相当が
-//! 現れた場合（[`Route::QueryTenantMarker`]。Issue #754・HTTP-7）は、
-//! 汎用の未知ターゲット `08P01`（HTTP-2・NOSQL-1）より**優先**して
-//! `42601` を返す。両者の優先順位は本リポの実装上の判断であり、
-//! spec 側での明文化は申し送り事項とする（Issue #758 実装記録参照）。
-//!
-//! op 許可リストの正式化（Issue #759）は完了済み。`search`（TASK-186・
-//! NOSQL-2・Issue #764）・`scan`（TASK-186・NOSQL-3・Issue #766）・
-//! `aggregate`（Issue #768）・`insert`（Issue #771・#772）の 4 op すべての
-//! 束縛・実行は [`crate::http::query::gate::handle`] へ `engine` を渡すことで
-//! 結線済み（`engine` 未接続の [`Router::new`] 経由時のみ全 op が暫定
-//! `0A000`／501 を返す）。
-//!
-//! メソッドは [`crate::http::conn`] が要求行パース時点で既に絞り込み済み
-//! （`POST` と、`GET /v1/openapi.json` のバイト厳密一致のみ。`GET` の例外は
-//! パーサ側にあり、他パスへの `GET` はここへ到達しない）。`Router::handle` でも
-//! `(Method, Route)` の網羅 match により再検査する（`GET /v1/openapi.json` は
-//! Bearer 認証の後に埋め込み文書を返し〔Issue #2244・NOSQL-20 (3)〕、`POST` の
-//! `/v1/openapi.json` と `GET` のその他は認証せず未知パスと同一の `08P01`）。
+//! `/v1/query` 配下にクライアント自己申告の `tenant_id` 相当が現れた場合（[`Route::QueryTenantMarker`]。HTTP-7）は
+//! 未知ターゲット `08P01` より**優先**して `42601` を返す。op は `engine` を渡して結線済み（`engine` 未接続の
+//! [`Router::new`] 経由時のみ全 op が暫定 `0A000`／501）。メソッドは [`crate::http::conn`] が `POST` と
+//! `GET /v1/openapi.json` に絞り済みで、`Router::handle` も `(Method, Route)` の網羅 match で再検査する
+//! （`GET /v1/openapi.json` は Bearer 認証の後に文書を返し、`POST` のそれと他パスの `GET` は未認証で `08P01`）。
 
 use std::time::{Instant, SystemTime};
 

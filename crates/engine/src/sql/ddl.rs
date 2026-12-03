@@ -3119,7 +3119,7 @@ fn resolve_alter_target_type(
 /// `Invalid` は `42601`、依存オブジェクト（PK・UNIQUE・CHECK・FK）は `2BP01`、
 /// 非互換な型変更は `42804`。文言に含めるのは列名と型タグのみ（行値・テナント情報なし）。
 /// 全 variant を明示列挙しワイルドカード腕を置かない（fail-closed）。
-fn map_drop_alter_column_error(e: CatalogError) -> SqlSurfaceError {
+pub(crate) fn map_drop_alter_column_error(e: CatalogError) -> SqlSurfaceError {
     if let Some(mapped) = map_alter_shared_user_errors(&e) {
         return mapped;
     }

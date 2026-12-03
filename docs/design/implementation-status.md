@@ -2643,6 +2643,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
 - 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。
 
+### Issue #3747: Tx 内の SCHEMA 配下の `ALTER TABLE`
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3747 の実装記録」（SQL-80・TABLE-27 のポインタ）。
+
+- `core/txn_ddl.rs` の SCHEMA 配下への一律 `0A000` を、正の許可リスト → write txn での再判定 → 本体に置き換えた。改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・SERIAL・IDENTITY・ENUM 型の列は従来どおり固定文言の `0A000`。
+- テスト: `sql_t40_up/sql3747_matrix.rs`、`schema_recheck_tests.rs`。
+- 対象外: 入口別（拡張クエリ・COPY・wire）の網羅、束縛ロール 4 主体、中断（`57014`）、キャッシュ再利用の固定、所有 SEQUENCE の DROP COLUMN の固定は #3699 配下の後続で扱う。
+
 **Issue #3858（feat(engine): matview の UNIQUE 索引について文脈ごとの一意性の有効性を永続状態として保持する。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「一意性の有効性の状態（#3858）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。本番の挙動は不変（状態を書く本番経路は #3862、読む経路は #3864）。
 
 - 追加: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`。実体メタ表と同じ型の組で、変更ログ・バックアップ・レプリカ・整合検査の型の組の一覧は変更なし）。読み取りは二値で fail-closed（欠落・破損・不一致はすべて無効）
@@ -2662,3 +2670,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 決定（2026-12-03・オーナー判断）: 受理には変えず意図的な拒否とする。`plpgsql-subset.md` D5 に、拒否する形・`0A000` と固定文言・理由・PG17 との差（PG17 は受理）・受理に変える場合は別 Issue でオーナー判断、を追記した。「既知の制限」の呼び出し位置の記述はこの決定を指す形に整えた。
 - 注記の付け替え: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_after_ddl_is_rejected`（`tracked: #3857`）と `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（`tracked: #3729`）を `intentional: docs/design/plpgsql-subset.md` へ。テスト本体・アサーションは不変。同じ拒否を `tracked:` で固定するほかのテストは無い。
 - `explicit-transaction.md` の「#3852 の確認記録」に決定を追記した。
+
+## Issue #3951（Tx 内の public の DROP TABLE ... CASCADE が確定済みの matview を消す経路の固定。TABLE-42・SQL-80 のポインタ。親 #3632）
+
+production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（テストとドキュメントのみ）。
+
+- 追加: `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview`。Tx の前に確定した matview がある状態で Tx 内の `DROP TABLE ... CASCADE` は受理し、COMMIT 後は alice・bob・carol とも読み取りが `42P01`、ROLLBACK 後は各テナントの実体と自分の行が残る。
+- アサーションは利用者から見える結果（SQLSTATE・読み取った行）に限り、実体の物理的な有無・掃除要求の有無には依存させない（#3947 の後も変えずに通る）。Tx 内の読み取りは DROP 後に Tx が制限されるため Tx の外で行う。
+- 実測は設計記録の表の想定（受理）と一致したため、表の応答は変えず根拠のテスト名だけを更新した（`matview-materialization-boundary.md` の 6 節・`explicit-transaction.md` の調査記録）。拒否の固定ではないため `tracked:`・`intentional:` の注記は付けていない。
+- 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装と Tx 内の受理の拡張は #3632・#3703。PG17 照合は未実施。

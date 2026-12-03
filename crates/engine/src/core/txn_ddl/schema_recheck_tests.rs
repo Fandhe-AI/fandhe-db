@@ -240,3 +240,19 @@ fn drop_target_schema_keys_dedups_per_schema_in_order() {
     );
     assert!(super::drop_target_schema_keys(&["plain".to_string()]).is_empty());
 }
+
+/// `ALTER TABLE`（SCHEMA 配下）の SCHEMA 生存確認の失敗の写像（Issue #3747）。不在だけが番兵になり、
+/// 列の不在などは番兵にしない（fail-closed）。中断の `57014` は結合テストが固定する。
+#[test]
+fn alter_table_recheck_error_mapping() {
+    use crate::catalog::CatalogError;
+    use crate::sql::allowlist::SqlSurfaceError;
+    assert!(matches!(
+        super::map_alter_table_schema_recheck_error(CatalogError::TableNotFound("x".into())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+    assert!(!matches!(
+        super::map_alter_table_schema_recheck_error(CatalogError::ColumnNotFound("x".into())),
+        SqlSurfaceError::UndefinedObject { .. }
+    ));
+}
