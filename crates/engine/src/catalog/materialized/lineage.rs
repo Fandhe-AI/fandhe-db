@@ -190,6 +190,13 @@ pub(crate) fn to_v1_layout_within_budget(bytes: &[u8], budget: usize) -> Result<
     let populated = *bytes
         .get(1)
         .ok_or_else(|| corrupt("materialized view definition truncated"))?;
+    // v2 は除く世代・版の範囲を先に検証する（0 などの破損を v1 へ写して見逃さない）。
+    if body_start == V2_HEADER_LEN {
+        let raw = bytes
+            .get(V1_HEADER_LEN..V2_HEADER_LEN)
+            .ok_or_else(|| corrupt("materialized view definition truncated"))?;
+        decode_v2_fields(raw)?;
+    }
     let body = bytes
         .get(body_start..)
         .ok_or_else(|| corrupt("materialized view definition truncated"))?;

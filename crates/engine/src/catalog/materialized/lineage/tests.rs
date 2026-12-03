@@ -350,6 +350,29 @@ fn v1_layout_mapping_matches_the_v1_encoding_and_is_bounded() {
 }
 
 #[test]
+fn v1_layout_mapping_rejects_out_of_range_v2_lineage() {
+    let v2 = encode_materialized_view_def(
+        &def("m"),
+        MatviewLineage {
+            generation: 5,
+            version: 3,
+        },
+    )
+    .expect("encode");
+    // 世代・版のどちらが 0 でも v1 へ写さず拒否する（指紋の一致で破損を見逃さない）。
+    for start in [V1_HEADER_LEN, V1_HEADER_LEN + 8] {
+        let mut broken = v2.clone();
+        for b in &mut broken[start..start + 8] {
+            *b = 0;
+        }
+        assert!(matches!(
+            to_v1_layout_within_budget(&broken, usize::MAX),
+            Err(CatalogError::CorruptSchema(_))
+        ));
+    }
+}
+
+#[test]
 fn lineage_changes_and_refresh_keep_fingerprint_identity_and_revision() {
     let (_g, s) = open("lineage-fingerprint");
     s.create_materialized_view(&def("m")).expect("m");
