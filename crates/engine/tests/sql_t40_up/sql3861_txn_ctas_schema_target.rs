@@ -269,7 +269,7 @@ fn dropped_schema_is_refused_in_the_write_txn_before_the_ledger_check() {
 #[test]
 fn decision_order_matches_create_table() {
     let (core, _g) = world("sql3861-order", None);
-    for schema in ["s"] {
+    {
         let mut s = SessionState::default();
         let mut t = core.new_session_transaction();
         tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
@@ -278,9 +278,9 @@ fn decision_order_matches_create_table() {
             "alice",
             &mut s,
             &mut t,
-            &format!("CREATE TABLE {schema}.dst AS SELECT id FROM src"),
+            "CREATE TABLE s.dst AS SELECT id FROM src",
         );
-        assert_eq!(code(r), "42501", "{schema}");
+        assert_eq!(code(r), "42501");
         tx_ok(&core, "alice", &mut s, &mut t, "ROLLBACK");
     }
     let mut s = ddl_session();
