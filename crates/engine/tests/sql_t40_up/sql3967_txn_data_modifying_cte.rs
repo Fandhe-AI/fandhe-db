@@ -3,8 +3,9 @@
 //!
 //! 事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの
 //! 読み取りはすべて共有 write txn を読む。オラクルは「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、
-//! 結果・コマンドタグ・SQLSTATE・文言・事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・
-//! 一時表・removed・SCHEMA・guarded）は固定文言の `0A000` のままで、各テストに受け皿を注記で付ける。
+//! 結果・コマンドタグ・SQLSTATE・文言・事後の状態が一致することを固定する。残る拒否（ビュー・
+//! 一時表・removed・SCHEMA・guarded）は固定文言の `0A000` のままで、各テストに受け皿を注記で付ける。副文のトリガの発火は
+//! `sql3968_txn_dm_cte_triggers.rs`（Issue #3968）が固定する。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -23,8 +24,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
@@ -685,102 +684,6 @@ fn rolled_back_data_modifying_cte_leaves_no_trace_in_later_reads() {
     run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
     assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 1);
     assert_eq!(count(&core, &mut s, "SELECT id, extra FROM t"), 1);
-}
-
-/// トリガの世界: SCHEMA `s` 配下の親子 `p`/`c`（参照アクションは `action`）と `s.tt`、`audit` へ 1 行入れるトリガ関数 `trg()`。
-fn trigger_world(core: &EngineCore, action: &str, trigger_ddl: &str) {
-    let mut s = ddl_session();
-    let child =
-        format!("CREATE TABLE s.c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES s.p {action})");
-    for sql in [
-        "CREATE SCHEMA s",
-        "CREATE TABLE audit (n INTEGER)",
-        "CREATE TABLE s.tt (id BIGINT PRIMARY KEY, body TEXT)",
-        "CREATE TABLE s.p (id BIGINT PRIMARY KEY, v TEXT)",
-        child.as_str(),
-        "INSERT INTO s.tt (id, body) VALUES (1, 'orig') USING OPERATION_ID 'seed-tt1'",
-        "INSERT INTO s.p (id, v) VALUES (1, 'pv') USING OPERATION_ID 'seed-p1'",
-        "INSERT INTO s.c (id, pid) VALUES (1, 1) USING OPERATION_ID 'seed-c1'",
-        "CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (n) VALUES (1); RETURN NULL; END $$",
-        trigger_ddl,
-    ] {
-        auto_ok(core, "alice", &mut s, sql);
-    }
-}
-
-/// 文の結果の表示・`audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。
-fn trigger_run(i: usize, action: &str, trigger: &str, sql: &str) -> (String, usize, usize, usize) {
-    let (core, _g) = new_core(&format!("sql3967-trg-{i}"));
-    seed(&core);
-    trigger_world(&core, action, trigger);
-    let mut s = ddl_session();
-    let mut txn = core.new_session_transaction();
-    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-    let e = show(run(&core, "alice", &mut s, &mut txn, sql));
-    let failed = txn.status() == TransactionStatus::Failed;
-    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-    let audit = count(&core, &mut s, "SELECT n FROM audit");
-    let parents = count(&core, &mut s, "SELECT id FROM s.p");
-    let tts = count(&core, &mut s, "SELECT id FROM s.tt");
-    assert_eq!(failed, e.starts_with("ERR"), "{trigger} / {sql}");
-    (e, audit, parents, tts)
-}
-
-// tracked: #3968
-#[test]
-fn triggers_on_substatement_targets_reject_before_any_write() {
-    let cascade = "ON DELETE CASCADE";
-    let setnull = "ON DELETE SET NULL";
-    let upd_cascade = "ON UPDATE CASCADE";
-    let noact = "";
-    let wrap = |body: &str| format!("WITH d AS ({body}) SELECT id FROM d LIMIT 10");
-    let del_tt = wrap("DELETE FROM s.tt WHERE id >= 1 AND id <= 1 RETURNING id");
-    let upd_tt0 = wrap("UPDATE s.tt SET body = 'q' WHERE id >= 99 AND id <= 99 RETURNING id");
-    let ins_tt = wrap("INSERT INTO s.tt (id, body) VALUES (7, 'n') RETURNING id");
-    let upsert_tt = wrap(
-        "INSERT INTO s.tt (id, body) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET body = 'n' RETURNING id",
-    );
-    let del_p0 = wrap("DELETE FROM s.p WHERE id >= 99 AND id <= 99 RETURNING id");
-    let upd_p0 = wrap("UPDATE s.p SET id = 5 WHERE id >= 99 AND id <= 99 RETURNING id");
-    let ins_p = wrap("INSERT INTO s.p (id, v) VALUES (9, 'n') RETURNING id");
-    let two = "WITH a AS (INSERT INTO s.p (id, v) VALUES (9, 'n') RETURNING id), b AS (DELETE FROM s.tt WHERE id >= 99 AND id <= 99 RETURNING id) SELECT id FROM a LIMIT 10".to_string();
-    let upd_tt_row = wrap("UPDATE s.tt SET body = 'q' WHERE id >= 1 AND id <= 1 RETURNING id");
-    let trg = |ev: &str, tbl: &str| {
-        format!("CREATE TRIGGER g AFTER {ev} ON {tbl} FOR EACH ROW EXECUTE FUNCTION trg()")
-    };
-    // (参照アクション, トリガ DDL, 文, 拒否されるか)
-    let cases: Vec<(&str, String, String, bool)> = vec![
-        (noact, trg("DELETE", "s.tt"), del_tt, true),
-        (
-            noact,
-            "CREATE TRIGGER g BEFORE UPDATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()"
-                .to_string(),
-            upd_tt0,
-            true,
-        ),
-        (noact, trg("INSERT", "s.tt"), ins_tt, true),
-        (noact, trg("UPDATE", "s.tt"), upsert_tt, true),
-        (cascade, trg("DELETE", "s.c"), del_p0.clone(), true),
-        (setnull, trg("UPDATE", "s.c"), del_p0.clone(), true),
-        (upd_cascade, trg("UPDATE", "s.c"), upd_p0, true),
-        // 副文が 2 つ: 片方の対象表のトリガも拒否する（副文の和で数える）。
-        (noact, trg("DELETE", "s.tt"), two, true),
-        // 文に現れないイベントのトリガ・波及しない形は拒否しない。
-        (noact, trg("INSERT", "s.tt"), upd_tt_row, false),
-        (noact, trg("DELETE", "s.c"), del_p0, false),
-        (cascade, trg("DELETE", "s.c"), ins_p, false),
-    ];
-    for (i, (action, trigger, sql, rejected)) in cases.iter().enumerate() {
-        let (e, audit, parents, tts) = trigger_run(i, action, trigger, sql);
-        if *rejected {
-            assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger} / {sql}");
-            assert_eq!(audit, 0, "no trigger fired: {trigger} / {sql}");
-            assert_eq!((parents, tts), (1, 1), "rows untouched: {trigger} / {sql}");
-        } else {
-            assert!(!e.starts_with("ERR"), "{trigger} / {sql}: {e}");
-        }
-    }
 }
 
 // 残る拒否（removed・SCHEMA・guarded・ビューを読む主クエリ）は固定文言の `0A000`。

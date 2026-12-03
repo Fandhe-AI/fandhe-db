@@ -663,7 +663,7 @@ pub(super) fn check_post_ddl_statement(
         // [`post_ddl_read_allowed`] に通す（ビューを読む形は解析の段の重ね見のゲートで `0A000`。受け皿は #3769）。
         // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは Issue #3969 で受理する
         // （Describe は `describe_dm_cte_in_txn_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
-        // 副文の対象表・波及先のトリガは [`check_post_ddl_triggers`] で閉じる。`guarded`・`schema_changed` は上の分岐で閉じたまま。
+        // 副文の対象表・波及先のトリガは Issue #3968 で実行本体の発火に任せる。`guarded`・`schema_changed` は上の分岐で閉じたまま。
         ParsedSql::DataModifyingCte(v) => {
             !removed
                 && !schema_changed
@@ -851,6 +851,8 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
 /// DDL 済みの Tx の `UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
 /// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。結合実行器・MERGE の発火は未検証のため残す（fail-open 回避）。
 /// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
+/// データ変更 CTE の副文は Issue #3968 で外した（副文は単独の DML と同じフォーム関数を共有 write txn で通り、発火は実行本体に
+/// 任せて DDL なしの Tx と同じ結果になる）。
 /// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
 /// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
 /// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
@@ -901,22 +903,6 @@ pub(super) fn check_post_ddl_triggers(
             vec![v.target_table().to_string()],
             super::merge_exec::merge_trigger_event_bits(v),
         ),
-        // Issue #3967: データ変更 CTE も同様（受け皿は #3968）。副文の対象表（重複なし）と、副文のイベントの和
-        // （保守的。INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE）で数える。参照アクションの子表の
-        // 走査は下の UPDATE・DELETE の成分ごとの走査が担う。発火は検証していないため、この腕が無いと許可リストを
-        // 開いた瞬間にトリガ付きの表が素通りする（P0）。
-        ParsedSql::DataModifyingCte(v) => {
-            let mut tables: Vec<String> = Vec::new();
-            for body in &v.dm_ctes {
-                if !tables.contains(&body.target_table) {
-                    tables.push(body.target_table.clone());
-                }
-            }
-            (
-                tables,
-                super::dm_cte_exec::data_modifying_cte_trigger_event_bits(v),
-            )
-        }
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;

@@ -4,7 +4,7 @@
 //! Describe(S)・Bind 側の Describe(P)・Execute は、結果列を共有 write txn から導く（Execute の事前 3 段と同じ読み取り元）。
 //! オラクルは「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx の簡易クエリ」で、Describe の列・Execute の
 //! 結果列・行・件数・コマンドタグ・SQLSTATE・文言・事後の状態が一致することを固定する。残る拒否（removed・SCHEMA・
-//! guarded・一時表・ビューを読む主クエリ・トリガの発火）は固定文言の `0A000` のままで、各テストに受け皿を注記で付ける。
+//! guarded・一時表・ビューを読む主クエリ）は固定文言の `0A000` のままで、各テストに受け皿を注記で付ける。
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
 use engine::sql::mode::SessionState;
-use engine::sql::transaction::{SessionTransaction, TransactionStatus};
+use engine::sql::transaction::SessionTransaction;
 use engine::sql::SqlOutcome;
 use engine::storage::{Storage, Visibility};
 
@@ -25,8 +25,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
 const CACHED_PLAN_MSG: &str =
     "cached plan must not change result type or parameter types; re-prepare the statement";
 
@@ -729,14 +727,13 @@ fn trigger_world(core: &EngineCore) {
     }
 }
 
-// 副文の対象表にトリガがあるとき、Describe・Bind は列を返し、Execute だけが書き込みの前に簡易クエリと同じ文言の
-// `0A000` で拒否する（Tx は Failed。書き込み・発火は起きない）。
-// tracked: #3968
+// 副文の対象表にトリガがあるとき、拡張クエリの Execute も簡易クエリと同じく実行本体の発火に任せて受理する
+// （Issue #3968 で簡易クエリの事前拒否を外した）。結果・事後の状態が簡易クエリと一致する。
 #[test]
-fn extended_dm_cte_on_trigger_table_is_rejected_only_at_execute() {
+fn extended_dm_cte_on_trigger_table_fires_like_simple_query() {
     let sql = "WITH d AS (DELETE FROM s.tt WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d LIMIT 10";
-    // 簡易クエリの文言
-    let simple = {
+    // 簡易クエリの結果と事後の状態
+    let (simple, simple_rows, simple_audit) = {
         let (core, _g) = new_core("sql3969-trg-simple");
         seed(&core);
         trigger_world(&core);
@@ -744,9 +741,16 @@ fn extended_dm_cte_on_trigger_table_is_rejected_only_at_execute() {
         let mut txn = core.new_session_transaction();
         run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
         run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-        show(run(&core, "alice", &mut s, &mut txn, sql))
+        let out = show(run(&core, "alice", &mut s, &mut txn, sql));
+        assert!(!out.starts_with("ERR"), "{out}");
+        run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+        (
+            out,
+            count(&core, &mut s, "SELECT id FROM s.tt"),
+            count(&core, &mut s, "SELECT n FROM audit"),
+        )
     };
-    assert_eq!(simple, format!("ERR 0A000: {TRIGGER_MSG}"));
+    assert_eq!((simple_rows, simple_audit), (0, 1));
 
     let (core, _g) = new_core("sql3969-trg");
     seed(&core);
@@ -768,14 +772,13 @@ fn extended_dm_cte_on_trigger_table_is_rejected_only_at_execute() {
         .describe_parsed_in_txn(&s, &txn, &parsed)
         .expect("describe(P)")
         .is_some());
-    let e = core
+    let out = core
         .execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed)
-        .expect_err("trigger rejected at execute");
-    assert_eq!(format!("ERR {}: {e}", e.wire_code()), simple);
-    assert_eq!(txn.status(), TransactionStatus::Failed);
-    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-    assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), 1);
-    assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), 0);
+        .expect("trigger fires at execute");
+    let _ = (out, &simple);
+    run_ok(&core, "alice", &mut s, &mut txn, "COMMIT");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), simple_rows);
+    assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), simple_audit);
 }
 
 // 3 テナントの越境の試行。他テナントの同名の表・行の有無で、alice の拡張クエリの Describe の列・Execute の件数・

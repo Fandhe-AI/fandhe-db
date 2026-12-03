@@ -2745,4 +2745,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - DDL 済みの Tx のデータ変更 CTE の拡張クエリ（Describe(S)・Describe(P)・Bind の再解決・Execute）を受理する。Describe の導出を共有 write txn にそろえ（`describe_dm_cte_in_txn_writer`。書き込み・台帳・世代キャッシュへの登録なし）、Parse の基準列も同じ導出で刻印する。writer を返さない Tx は固定文言の `0A000`（fail-closed）。
 - `simple_query_only_after_ddl_form` の対象を外した（ゲートの解除と writer 結線は同じコミット）。
 - 新設テストは `sql3969_txn_dm_cte_extended.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3969 の実装記録」。
-- 対象外: トリガの発火の受理は #3968、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、一時表の経路は #3691。PG17 実機照合は未実施。
+- 対象外: トリガの発火は #3968 で受理済み、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、一時表の経路は #3691。PG17 実機照合は未実施。
+
+## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers` のデータ変更 CTE の腕（と `data_modifying_cte_trigger_event_bits`）を外した。副文の対象表のトリガと参照アクションで波及する子表のトリガは、実行本体の発火に任せて DDL なしの Tx（比較対象）と同じ順序・回数・結果で発火する。比較対象も拒否する形（`RETURNING` 付き UPSERT・子表の文トリガ）は同じ文言で拒否される。
+- 許可リスト・`simple_query_only_after_ddl_form` は変えていない（`removed`・`schema_changed`・guarded・一時表は固定文言の `0A000` のまま）。
+- 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
+- 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
