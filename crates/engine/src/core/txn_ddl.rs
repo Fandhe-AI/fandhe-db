@@ -854,9 +854,10 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// DDL 済みの Tx の `DELETE ... USING`（#3735）・`MERGE`（#3736。受け皿は #3692）が、
-/// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。結合実行器・MERGE の発火は未検証のため残す（fail-open 回避）。
-/// `UPDATE ... FROM`（#3718）の事前拒否は Issue #3979 で外した（実行本体の発火に任せる）。
+/// DDL 済みの Tx の `MERGE`（#3736。受け皿は #3692）が、
+/// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。MERGE の発火は未検証のため残す（fail-open 回避）。
+/// `UPDATE ... FROM`（#3718）の事前拒否は Issue #3979 で、`DELETE ... USING`（#3735）の事前拒否は Issue #3980 で外した
+/// （実行本体の発火に任せる）。
 /// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
 /// データ変更 CTE の副文は Issue #3968 で外した（副文は単独の DML と同じフォーム関数を共有 write txn で通り、発火は実行本体に
 /// 任せて DDL なしの Tx と同じ結果になる）。
@@ -899,9 +900,9 @@ pub(super) fn check_post_ddl_triggers(
         // 事前拒否せず、実行本体の発火に任せる（`insert_select_exec` の書き込みは write txn を読む）。
         // Issue #3979: `UPDATE ... FROM` は事前拒否せず、実行本体の発火に任せる（結合実行器も素の `UPDATE` と同じ
         // `plan_update_triggers`・`update_rows_with_triggers` を共有 write txn で通り、確定させた世界と同じ結果になる）。
-        // Issue #3735: `DELETE ... USING` も同様（受け皿は #3692）。DELETE のビットで、CASCADE の子の DELETE と
-        // SET NULL／SET DEFAULT の子の UPDATE のトリガを子表の走査が数える。結合実行器での発火は検証していない。
-        ParsedSql::DeleteUsing(v) => (vec![v.target_table().to_string()], TriggerEvents::DELETE),
+        // Issue #3980: `DELETE ... USING` も事前拒否せず、実行本体の発火に任せる（結合実行器も素の `DELETE` と同じ
+        // `delete_rows_where_with_triggers`・`trigger_dml::delete_rows_with_triggers` を共有 write txn で通り、確定させた
+        // 世界と同じ結果になる。`RETURNING` 付き・参照アクションの子表の文トリガは DDL の有無によらず実行本体が拒否する）。
         // Issue #3736: `MERGE` も同様（受け皿は #3692）。WHEN 句に現れたイベント（DO NOTHING は含まない）のトリガを
         // 対象表と参照アクションの波及先で数える。この腕が無いと許可リストを開いた瞬間にトリガ付きの表が素通りする（P0）。
         ParsedSql::Merge(v) => (
