@@ -6387,8 +6387,7 @@ impl EngineCore {
         txn: &'t crate::sql::transaction::SessionTransaction<'_>,
     ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
         if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
-            || !txn.ddl_schema_added()
-            || txn.ddl_schema_reshaped()
+            || !txn.ddl_schema_added_only()
         {
             return Ok(None);
         }

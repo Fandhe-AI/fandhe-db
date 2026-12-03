@@ -102,7 +102,7 @@ impl NonTableProbe for SessionTransaction<'_> {
     }
 
     fn qualified_schema_writer(&self) -> Option<&redb::WriteTransaction> {
-        if self.ddl_schema_added() && !self.ddl_schema_reshaped() {
+        if self.ddl_schema_added_only() {
             self.write_txn()
         } else {
             None

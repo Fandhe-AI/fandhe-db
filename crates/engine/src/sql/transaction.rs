@@ -2227,6 +2227,16 @@ impl<'e> SessionTransaction<'e> {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_added)
     }
 
+    /// 空の SCHEMA の追加だけを積んだ Tx か（`schema_added` のみ。`schema_reshaped`・`guarded`・`removed` を伴わない。Issue #3748）。
+    /// 共有 write txn を修飾名の解決へ公開してよいのはこの形だけ（それ以外は許可ゲートが固定の `0A000` で閉じる文脈のため、
+    /// 解決で別の SQLSTATE を返さない）。
+    pub(crate) fn ddl_schema_added_only(&self) -> bool {
+        self.ddl_schema_added()
+            && !self.ddl_schema_reshaped()
+            && !self.has_guarded_ddl()
+            && !self.ddl_removed()
+    }
+
     /// SCHEMA を削除・改名したか、要素つきで作ったか（[`TxnDdlState::schema_reshaped`]）。`Active` 以外では `false`。
     pub(crate) fn ddl_schema_reshaped(&self) -> bool {
         matches!(&self.state, TxnState::Active(a) if a.ddl.schema_reshaped)

@@ -507,6 +507,20 @@ fn dml_sources_are_tables(sources: &[crate::sql::allowlist::DmlFromSource]) -> b
         .all(|s| matches!(s, crate::sql::allowlist::DmlFromSource::Table))
 }
 
+/// 定数 SELECT で `current_schema()`・`current_schemas()` を使うか（Issue #3748。`INSERT ... SELECT` の内側の判定用）。
+fn stmt_uses_schema_fn(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::ConstSelect(v) if crate::sql::const_select::uses_schema_fn(v))
+}
+
+/// `EXPLAIN [ANALYZE] INSERT` の内側 SELECT が `current_schema()`・`current_schemas()` を含むか（Issue #3748）。
+fn explain_insert_uses_schema_fn(t: &crate::sql::insert_explain::ExplainInsertTarget) -> bool {
+    use crate::sql::insert_explain::ExplainInsertTarget;
+    match t {
+        ExplainInsertTarget::Values(_) => false,
+        ExplainInsertTarget::Select { insert, .. } => stmt_uses_schema_fn(&insert.query),
+    }
+}
+
 /// 空の SCHEMA を足しただけの Tx（`schema_added` のみ。削除・改名・要素つき作成・保護対象 DDL・名前を消す DDL を
 /// 伴わない）で受理する形の許可ゲート（Issue #3748。SQL-80・TABLE-27 のポインタ。親 #3700）。
 ///
@@ -528,17 +542,19 @@ fn schema_added_allows(session: &SessionState, parsed: &ParsedSql) -> bool {
         | ParsedSql::Transaction(_)
         | ParsedSql::SetTransaction(_)
         | ParsedSql::Insert(_)
-        | ParsedSql::InsertSelect(_)
         | ParsedSql::Update(_)
         | ParsedSql::Delete(_)
         | ParsedSql::Truncate(_)
-        | ParsedSql::ExplainInsert(_)
         | ParsedSql::ExplainAnalyze(_)
         | ParsedSql::Statement(Statement::Explain(_)) => true,
+        // 内側が `current_schema()`・`current_schemas()` を含む定数 SELECT の `INSERT ... SELECT`・`EXPLAIN INSERT`
+        // も、確定済みカタログの古い答えを返さないよう拒否する（fail-closed）。
+        ParsedSql::InsertSelect(v) => !stmt_uses_schema_fn(&v.query),
+        ParsedSql::ExplainInsert(t) => !explain_insert_uses_schema_fn(t),
         ParsedSql::ExplainDml(d) => dml_simple(d),
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => dml_simple(d),
-            ExplainAnalyzeDmlTarget::Insert(_) => true,
+            ExplainAnalyzeDmlTarget::Insert(t) => !explain_insert_uses_schema_fn(t),
         },
         ParsedSql::ExplainJson(inner) | ParsedSql::ExplainVerbose(inner) => {
             schema_added_allows(session, inner)
