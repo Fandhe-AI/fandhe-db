@@ -1,34 +1,22 @@
-//! `POST /v1/query` の op 許可リスト（`search`／`scan`／`aggregate`／
-//! `insert`／`update`／`delete` の閉じた 6 値。Issue #2086 で `upsert` が加わり
-//! 語彙は計 12 値。`upsert` は実行未結線で専用文言の `0A000`）を、production ルータ経由
-//! （生バイトクライアント）で検証する層 A 結合テスト（Issue #759・
-//! TASK-179。`update`／`delete` の追加は Issue #875。対象ビヘイビア
-//! NOSQL-1・NOSQL-9・NOSQL-12。ポインタ: `docs/spec/05-tasks.md` TASK-179・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-1・NOSQL-9・NOSQL-12）。
+//! `POST /v1/query` の op 許可リスト（`search`／`scan`／`aggregate`／`insert`／`update`／
+//! `delete` の 6 値。`upsert` は実行未結線で専用文言の `0A000`。語彙は計 12 値）を
+//! production ルータ経由（生バイトクライアント）で検証する層 A 結合テスト（TASK-179。
+//! 対象ビヘイビア NOSQL-1・NOSQL-9・NOSQL-12。ポインタ:
+//! `docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! `wire_server::http::query::op` の単体テストは crate 内部から `Op::parse`
-//! を直接叩くが、本ファイルは `nosql1_endpoint_routing.rs` と同じ流儀で
-//! production ルータ（[`wire_server::http::router::Router`]）へ実際に
-//! `POST /v1/query` を送り、HTTP 応答（ステータス・`wire_code`・
-//! エラーコード・メッセージ）を確認する。
+//! `wire_server::http::query::op` の単体テストは crate 内部から `Op::parse` を直接叩く。
+//! 本ファイルは `nosql1_endpoint_routing.rs` と同じ流儀で production ルータ
+//! （[`wire_server::http::router::Router`]）へ `POST /v1/query` を送り、HTTP 応答を確認する。
 //!
-//! 許可リストの `search`／`scan`／`aggregate`／`insert`／`update`（`where`
-//! 形・`filter` 形の両方）／`delete`（同左）の 6 op はいずれも実行結線済み
-//! （TASK-186・NOSQL-2〜6・NOSQL-12・Issue #764・#766・#768・#772・#876・
-//! `filter`〔述語形〕は #1062）のため、`engine` 接続済みでは暫定
-//! `0A000`／501（[`wire_server::http::query::gate::PLACEHOLDER_MESSAGE`]）を
-//! 返さず、存在しないテーブルへの到達を示す `42P01`／404 で「認証 →
-//! op 許可リスト → スキーマ検証 → engine 呼び出し」が走ったことを確認する。
-//! 一方 `update`／`delete` の `filter: []`（空配列）は SQL 表層の `WHERE`
-//! 句省略とのパリティで `42601`（engine を一切呼ばない。Issue #1062）に
-//! 留まる（本ファイルでは実行結線 6 op と分けて確認する）。語彙外拒否は
-//! HTTP 501・`wire_code` `0A000`・`code` `FEATURE_NOT_SUPPORTED` で status
-//! だけでは区別できないため、必ず `error_message_of` で
+//! 許可リストの 6 op は（`update`／`delete` は `where` 形・`filter` 形とも）実行結線済みのため、
+//! `engine` 接続済みでは暫定 `0A000`／501（[`wire_server::http::query::gate::PLACEHOLDER_MESSAGE`]）
+//! を返さず、存在しないテーブルへの到達を示す `42P01`／404 で「認証 → op 許可リスト →
+//! スキーマ検証 → engine 呼び出し」が走ったことを確認する。`update`／`delete` の
+//! `filter: []`（空配列）は SQL の `WHERE` 句省略とのパリティで engine を呼ばず `42601` に留まる。
+//! 語彙外拒否は HTTP 501・`wire_code` `0A000`・`code` `FEATURE_NOT_SUPPORTED` で status だけでは
+//! 区別できないため、必ず `error_message_of` で
 //! [`wire_server::http::query::gate::UNSUPPORTED_OP_MESSAGE`] を突き合わせる。
-//!
-//! 役割分担（Issue #774）: seed 済み 2 テナント fixture 上での 4 op **成功
-//! 応答**・RLS-5／RLS-7／RLS-8 系の検証は `nosql1_op_vocabulary.rs` が担う。
-//! 本ファイルはスローアウェイ core 上の到達判定（本 doc 上記）に閉じる。
+//! seed 済み fixture 上の成功応答・RLS 系は `nosql1_op_vocabulary.rs` が担う。
 
 use crate::common;
 use crate::http_common;

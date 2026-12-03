@@ -65,11 +65,9 @@ impl LlmClient for StubLlmClient {
 
 /// プロンプト（辞書スナップショットを含む展開入力）を記録する決定的スタブ
 /// （`crates/engine/tests/core_explain_plan_entry.rs::RecordingLlmClient` と
-/// 同構成）。`StubLlmClient` は固定応答のみを返しプロンプト内容を無視する
-/// ため、RLS 非漏えいの確認には「応答に他テナント語彙が現れないこと」しか
-/// 固定できない（codex-review 指摘 PR #828）。本スタブは wire 経由でも
-/// `EngineCore` へ実際に渡されたプロンプトそのものへ他テナント語彙が
-/// 混入していないことを固定するために使う。
+/// 同構成）。`StubLlmClient` は固定応答のみを返しプロンプト内容を無視するため、
+/// RLS 非漏えいは「応答に他テナント語彙が現れないこと」しか固定できない。本スタブは
+/// wire 経由でも `EngineCore` へ渡されたプロンプトそのものへの混入が無いことを固定する。
 struct RecordingLlmClient {
     response: &'static str,
     seen_prompts: Arc<Mutex<Vec<String>>>,
@@ -347,12 +345,10 @@ fn explain_true_matches_sql_explain_rows_with_mode() {
 }
 
 /// 未知テーブル＋`mode` 値不正は `explain: true` 経路でも `42P01` が
-/// `22000` より優先される（Cursor Bugbot 指摘対応・PR #828 レビュー。
-/// `explain_bound_plan_in_session` がテーブル解決より先に `mode` リテラルを
-/// 解析すると、テーブル未存在＋ mode 値不正の要求で `42P01` より先に
-/// `22000` が確定してしまう回帰。通常の `search`（`nosql2_search.rs::
-/// undefined_table_rejects_with_42p01_before_invalid_mode_on_plan_path`）
-/// と同じ優先順位を `explain: true` 経路でも保証する）。
+/// `22000` より優先される（`explain_bound_plan_in_session` がテーブル解決より先に
+/// `mode` リテラルを解析すると `22000` が先に確定してしまう。通常の `search`
+/// 〔`nosql2_search.rs::undefined_table_rejects_with_42p01_before_invalid_mode_on_plan_path`〕
+/// と同じ優先順位を保証する）。
 #[test]
 fn undefined_table_rejects_with_42p01_before_invalid_mode_with_explain_true() {
     let (core, _guard) = new_core();
@@ -366,13 +362,11 @@ fn undefined_table_rejects_with_42p01_before_invalid_mode_with_explain_true() {
 
 /// 未知テーブル＋`mode` の**識別子形状**不正（先頭が ASCII 英字／`_` 以外）
 /// は `explain: true` 経路でも `42P01` が形状違反の `42601` より優先される
-/// （codex-review P1 指摘・PR #828。上の
-/// `undefined_table_rejects_with_42p01_before_invalid_mode_with_explain_true`
-/// が使う `"fuzzy"` は識別子として正しい形状のため語彙エラー（`SearchMode::
-/// parse_literal` 由来の `22000`）の優先順位しか固定できていなかった。本
-/// テストは `ident::check_identifier` 自身が拒否する形状（数字始まり）を
-/// 使い、`explain::execute` がテーブル解決より前に `mode` の識別子形状検査
-/// を行っていないことを固定する）。
+/// （上の `undefined_table_rejects_with_42p01_before_invalid_mode_with_explain_true`
+/// の `"fuzzy"` は形状として正しく、語彙エラー〔`SearchMode::parse_literal` 由来の
+/// `22000`〕の優先順位しか固定できない。本テストは `ident::check_identifier` が
+/// 拒否する形状〔数字始まり〕を使い、`explain::execute` がテーブル解決より前に
+/// 形状検査を行っていないことを固定する）。
 #[test]
 fn undefined_table_rejects_with_42p01_before_malformed_mode_shape_with_explain_true() {
     let (core, _guard) = new_core();
@@ -385,12 +379,10 @@ fn undefined_table_rejects_with_42p01_before_malformed_mode_shape_with_explain_t
 }
 
 /// 未知テーブル＋`plan` 欠落は `explain: true` 経路でも `42P01` が `plan`
-/// 欠落の `42601` より優先される（codex-review P1 指摘・PR #828。
-/// `explain::execute` が `plan` 欠落判定をテーブル解決前に行うと、未知
-/// テーブル＋ `plan` 欠落の要求で `42P01` より先に `42601` が確定して
-/// しまう回帰。`super::search::execute` が `vector`／`plan` 両方欠落の
-/// 判定をテーブル解決後の `bind_search` へ委ねるのと同じ優先順位を
-/// `explain: true` 経路でも保証する）。
+/// 欠落の `42601` より優先される（`explain::execute` が `plan` 欠落判定を
+/// テーブル解決前に行うと `42601` が先に確定してしまう。
+/// `super::search::execute` が `vector`／`plan` 両方欠落の判定をテーブル解決後の
+/// `bind_search` へ委ねるのと同じ優先順位を保証する）。
 #[test]
 fn undefined_table_rejects_with_42p01_before_missing_plan_with_explain_true() {
     let (core, _guard) = new_core();
@@ -402,11 +394,10 @@ fn undefined_table_rejects_with_42p01_before_missing_plan_with_explain_true() {
 }
 
 /// 未知テーブル＋`limit` 範囲外は `explain: true` 経路でも `limit` の
-/// 範囲検証（`22000`）がテーブル解決（`42P01`）より優先される（codex-review
-/// P1 指摘・PR #828。対応する SQL `EXPLAIN`〔`core.rs` の `Statement::
-/// Explain` アーム〕が `run_explain_plan` 呼び出し前〔テーブル解決前〕に
-/// `validate_search_limit` を呼ぶのと同一の優先順位を、通常の `plan` 検索
-/// 〔`search.rs::execute`〕と同様に `explain: true` 経路でも保証する）。
+/// 範囲検証（`22000`）がテーブル解決（`42P01`）より優先される（対応する SQL
+/// `EXPLAIN`〔`core.rs` の `Statement::Explain` アーム〕が `run_explain_plan`
+/// 呼び出し前に `validate_search_limit` を呼ぶのと同一の優先順位を、通常の
+/// `plan` 検索〔`search.rs::execute`〕と同様に保証する）。
 #[test]
 fn limit_out_of_range_rejects_with_22000_before_undefined_table_with_explain_true() {
     let (core, _guard) = new_core();
@@ -419,11 +410,10 @@ fn limit_out_of_range_rejects_with_22000_before_undefined_table_with_explain_tru
 }
 
 /// 既存テーブル＋`plan` 欠落＋`mode` 値不正が同時に揃う要求では `plan`
-/// 欠落（`42601`）が `mode` 値不正（`22000`）より優先される（Cursor
-/// Bugbot 指摘対応・PR #828 レビュー。`core.rs::run_explain_plan` が
-/// `mode_literal` を `bind`（`plan` 欠落判定を含む束縛 closure）より後で
-/// 解析するよう順序を修正。`vector`／`plan` の排他判定を `mode` 解析より
-/// 先に行う `search::bind_search`〔`vector` 指定検索〕と同一の優先順位）。
+/// 欠落（`42601`）が `mode` 値不正（`22000`）より優先される
+/// （`core.rs::run_explain_plan` は `mode_literal` を `plan` 欠落判定を含む
+/// `bind` より後で解析する。`vector`／`plan` の排他判定を `mode` 解析より先に
+/// 行う `search::bind_search` と同一の優先順位）。
 #[test]
 fn missing_plan_rejects_with_42601_before_invalid_mode_on_existing_table_with_explain_true() {
     let (core, _guard) = new_core();
@@ -563,11 +553,9 @@ fn other_tenant_row_content_does_not_leak_into_explain_response() {
     assert!(!joined.contains("docs/b-secret.md"));
     assert!(!joined.contains("tenant-b"));
 
-    // `RecordingLlmClient` は固定応答を無視せず実際に wire 経由で
-    // `EngineCore` へ渡されたプロンプトを記録するため、辞書スナップショット
-    // を含む展開入力そのものに他テナント語彙が混入していないことも固定する
-    // （codex-review 指摘 PR #828: 固定応答スタブでは応答側しか検証できず、
-    // プロンプト側の混入は見逃せる）。
+    // `RecordingLlmClient` は wire 経由で `EngineCore` へ実際に渡されたプロンプトを
+    // 記録するため、辞書スナップショットを含む展開入力そのものに他テナント語彙が
+    // 混入していないことも固定する（固定応答スタブでは応答側しか検証できない）。
     let prompts = seen_prompts.lock().expect("recording stub lock poisoned");
     assert!(
         !prompts.is_empty(),

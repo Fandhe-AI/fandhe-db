@@ -1,37 +1,16 @@
 //! wire-server crate の複数の結合テスト・ベンチから `#[path = "common/mod.rs"]`
 //! （または `../tests/common/mod.rs`）で include される共有ヘルパー集。
-//! 元は `tests/wire_extended_query.rs`（TASK-71・WIRE-8）専用として作られたが
-//! （`tests/wire_auth.rs` 側の同種ヘルパーとの統合は見送られたまま）、その後
-//! 多数の wire テスト・ベンチが in-process サーバースレッド起動・pg wire
-//! クライアントヘルパーとして共有するに至っている。
+//! in-process サーバースレッド起動と pg wire クライアントのヘルパーを提供する。
 //!
-//! 本ファイル末尾の節（Issue #736・TASK-171／HTTP-1・HTTP-9）は、実
-//! `wire-server` バイナリを子プロセスとして起動し CLI 引数の受理・拒否・
-//! 選択表層のリスナー分岐を外形的に検証するテスト
-//! （`tests/http1_surface_select.rs`）向けの独立したヘルパー群であり、
-//! 上記の in-process ヘルパーとは前提を共有しない（`#[path]` で include する
-//! 各ファイルはそれぞれ独立にコンパイルされるモジュールになるため、
-//! 同一ファイル内に共存させても他ファイルとのシンボル衝突は起きない）。
+//! 末尾の節（HTTP-1・HTTP-9）は、実 `wire-server` バイナリを子プロセスとして
+//! 起動し CLI 引数の受理・拒否・選択表層のリスナー分岐を外形的に検証する
+//! テスト（`tests/http1_surface_select.rs`）向けで、in-process ヘルパーとは
+//! 前提を共有しない。
 //!
 //! 同節の [`drain_stderr`]／[`wait_for_listening`]／
-//! [`wait_for_listening_addr_and_lines`] は、子プロセス（`wire-server`）の
-//! stderr を listen 行到達後も EOF まで読み続ける共通ヘルパーであり
-//! （Issue #1082）、`tests/wire_fault_injection_cli.rs`・`wire7_bind_guard.rs`・
-//! `wire_durability_cli.rs`・`wire_search_engine_cli.rs`・
-//! `wire_ddl_permission_cli.rs`・`wire_scram_mock_key_file_size.rs`・
-//! `http_insert_response_boundary.rs` の 7 ファイルが個別に持っていた同型の
-//! ローカル実装（listen 行到達後に受信側を破棄すると読み取りスレッドが
-//! 送信失敗でループを抜け、パイプの読み口を閉じてしまう形）を集約したもの。
-//! `three_client_e2e.rs::ServerGuard` と同じ理由による是正（Issue #943／
-//! #1081 で先に是正済み）: #1081 以前は読み口を閉じたままサーバーが接続
-//! エラー等を stderr へ複数行書くと `EPIPE` で `eprintln!` が panic し、panic
-//! フック（TASK-97・RECOVER-6／TASK-99・RECOVER-8）経由で SIGABRT 終了して
-//! いた。#1081 でサーバー側の診断ログが `engine::log_stderr!`（書き込み失敗を
-//! 無視する）へ置き換わったため、読み口を閉じてもサーバー側は abort しなく
-//! なったが、読み口を閉じると listen 後の診断行（接続エラー等）が失われる
-//! ため、本節は引き続き EOF まで読み続けて診断行を tail へ保持する。
-//! `wire_search_engine_cli.rs` はかつて本集約の対象外として申し送られて
-//! いたが、Issue #1082 で対象に含めた。
+//! [`wait_for_listening_addr_and_lines`] は、子プロセスの stderr を listen 行
+//! 到達後も EOF まで読み続ける。読み口を閉じると listen 後の診断行
+//! （接続エラー等）が失われるため、診断行を tail へ保持する。
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -166,8 +145,7 @@ pub fn send_startup_message(stream: &mut TcpStream, username: &str, database: &s
 /// ことが「スロット未解放」の確実な合図になる。逆に 'N' が読めれば
 /// `ConnectionLimiter` の枠を確保できたことの証拠であり、拒否された接続の
 /// write-side shutdown（drain 開始時の EOF）を誤ってスロット解放の証拠として
-/// 扱う競合を避けられる（`wire8_rejection_releases_connection_slot` のレビュー
-/// 是正）。
+/// 扱う競合を避けられる（`wire8_rejection_releases_connection_slot` 参照）。
 pub fn connect_after_slot_available(
     addr: std::net::SocketAddr,
     total_timeout: Duration,
@@ -512,7 +490,7 @@ pub fn read_row_description(stream: &mut TcpStream) -> Vec<String> {
 
 /// `RowDescription`（'T'）を読み、列名と型 OID（`pg_type.oid`）の組のリストを
 /// 返す（`read_row_description` の型情報付き版。`INTEGER`／`BIGINT` 列の
-/// `int4`／`int8` 写像を wire 越しに検証する用途。Issue #903 レビュー指摘）。
+/// `int4`／`int8` 写像を wire 越しに検証する用途）。
 pub fn read_row_description_with_oids(stream: &mut TcpStream) -> Vec<(String, i32)> {
     let mut header = [0u8; 1];
     stream.read_exact(&mut header).expect("read type");
@@ -709,18 +687,14 @@ pub fn read_ready_for_query_status(stream: &mut TcpStream) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// 子プロセス起動ヘルパー（Issue #736・TASK-171／HTTP-1・HTTP-9）。
+// 子プロセス起動ヘルパー（TASK-171／HTTP-1・HTTP-9）。
 //
 // `tests/http1_surface_select.rs` から使われる。実バイナリ
 // （`env!("CARGO_BIN_EXE_wire-server")`）を子プロセスとして起動し、CLI 引数の
 // 受理・拒否（fail-closed）・選択表層に応じたリスナー分岐を stderr の外形
-// 観測だけで検証する結合テストの土台。旧 `tests/wire_surface_cli.rs` に
-// 個別実装されていた同型ヘルパーをここへ集約する（PR #795 で本ファイルへの
-// 共通化が「対象外」として申し送られた分）。stderr の EOF までの読み取り
+// 観測だけで検証する結合テストの土台。stderr の EOF までの読み取り
 // （`StderrDrain`・`drain_stderr`・`wait_for_listening`・
-// `wait_for_listening_addr_and_lines`）は Issue #1082 で 7 ファイル分を
-// 本節へ集約した（`wire_search_engine_cli.rs` もこの集約に含む。旧版の本
-// コメントでは対象外としていたが、Issue #1082 で解消済み）。
+// `wait_for_listening_addr_and_lines`）も本節に集約している。
 // ---------------------------------------------------------------------------
 
 /// 子プロセス用フィクスチャの一時ディレクトリ名が他テスト・他プロセスと
@@ -809,16 +783,9 @@ fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
 /// 場合のみ）へ上限付きで蓄積し続ける。いずれの場合も EOF（子プロセス終了）
 /// まで読み取りを止めない。
 ///
-/// `read_until` + `from_utf8_lossy` を使い、`BufRead::read_line` の
-/// `unwrap_or(0)` とは異なり非 UTF-8 バイト列が混じってもループを抜けない
-/// （Issue #1082。旧実装は送信失敗・非 UTF-8 のいずれでもループを抜けて
-/// パイプの読み口を閉じていた。読み口を閉じたまま以降にサーバーが stderr へ
-/// 書くと、#1081 以前は `EPIPE` で `eprintln!` が panic し panic フック
-/// 〔TASK-97・RECOVER-6／TASK-99・RECOVER-8〕経由で SIGABRT 終了しうる問題が
-/// あった。#1081 でサーバー側の診断ログが `engine::log_stderr!`〔書き込み
-/// 失敗を無視する〕へ置き換わったため、現在は読み口を閉じてもサーバー側は
-/// abort しないが、読み口を閉じると listen 後の診断行が失われる。EOF まで
-/// 読み続けることで診断行の欠落を防ぐ）。
+/// `read_until` + `from_utf8_lossy` を使うので、非 UTF-8 バイト列が混じっても
+/// ループを抜けない。読み口を閉じると listen 後の診断行が失われるため、EOF まで
+/// 読み続ける。
 fn spawn_stderr_reader(
     stderr: ChildStderr,
     tx: mpsc::Sender<String>,
@@ -849,16 +816,11 @@ fn spawn_stderr_reader(
     })
 }
 
-/// [`StderrDrain`] の内部状態（Issue #1082）。listen 待ち受け中に読み取った
-/// 行の待ち行列 `pending` と、listen 到達後・タイムアウト後の診断行の
-/// 上限付き蓄積 `tail` を同一の `Mutex` で保護する。両者間の切り替え
-/// （[`StderrDrain::wait_for_listening`] が listen 行を見つけて以降を
-/// `tail` 経路へ切り替える操作）を読み取りスレッドと同じロック区間内で
-/// 行うため、切り替えを跨いで行を取りこぼす競合が起きない（旧実装は
-/// `mpsc::channel` の送信失敗〔受信側 drop〕で切り替えを検知していたため、
-/// listen 行受信直後に読み取りスレッドが次の行を送信済みでチャネル内に
-/// 残ると、その行はどちらの経路にも回収されず失われ得た。codex review
-/// 指摘）。
+/// [`StderrDrain`] の内部状態。listen 待ち受け中に読み取った行の待ち行列
+/// `pending` と、listen 到達後・タイムアウト後の診断行の上限付き蓄積 `tail` を
+/// 同一の `Mutex` で保護する。[`StderrDrain::wait_for_listening`] が listen 行を
+/// 見つけて以降を `tail` 経路へ切り替える操作を読み取りスレッドと同じロック区間内で
+/// 行うため、切り替えを跨いで行を取りこぼす競合が起きない。
 struct StderrDrainState {
     /// `Some` の間は listen 待ち受け中（未消費の行がここへ積まれる）。
     /// listen 到達・タイムアウトのいずれかで `None` に切り替わり、以降の
@@ -866,10 +828,8 @@ struct StderrDrainState {
     pending: Option<VecDeque<String>>,
     tail: VecDeque<String>,
     /// 読み取りスレッドが EOF（子プロセス終了）に達したら立てる。
-    /// `wait_for_listening` はこれを見て即座に待ち受けを打ち切る
-    /// （立てずに `condvar` の通知任せにすると、旧 `mpsc` 実装が
-    /// `rx.recv_timeout` の `Err(Disconnected)` で即時検知していた
-    /// 早期終了を、新実装ではタイムアウト満了まで検知できなくなる）。
+    /// `wait_for_listening` はこれを見て即座に待ち受けを打ち切る（立てないと
+    /// `condvar` の通知任せになり、早期終了をタイムアウト満了まで検知できない）。
     eof: bool,
 }
 

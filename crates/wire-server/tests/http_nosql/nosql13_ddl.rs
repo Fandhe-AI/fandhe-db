@@ -626,12 +626,10 @@ fn cascade_delete_does_not_cross_tenant_boundary_via_nosql() {
     // `children` へ書き込んだ行が `tenant_id` で分離されることを見る。
 
     // alice と bob で同じ `id`／`parent_id` の値を使う（operation_id のみ
-    // テナントごとに変える）。テナントを跨いだ一意性の前提を置くためでは
-    // なく、逆に「値が一致していても tenant_id で分離される」ことを見る
-    // ため。ここで id／parent_id をテナントごとに変えてしまうと、連鎖削除が
-    // 値一致だけで検索し tenant_id フィルタを取り違えてテナント境界を
-    // 越えてしまう不具合があっても bob 側の値と一致せず検出できない
-    // （codex レビュー指摘。PR #1157）。
+    // テナントごとに変える）。「値が一致していても tenant_id で分離される」ことを
+    // 見るため。値をテナントごとに変えると、連鎖削除が値一致だけで検索し tenant_id
+    // フィルタを取り違えてテナント境界を越える不具合があっても bob 側の値と一致せず
+    // 検出できない。
     let insert_parent_alice = br#"{"op":"insert","table":"parents","rows":[{"id":1,"name":"p1"}],"operation_id":"n13-tenant-parent-alice"}"#;
     assert_eq!(query(&alice, insert_parent_alice).status, 200);
     let insert_parent_bob = br#"{"op":"insert","table":"parents","rows":[{"id":1,"name":"p1"}],"operation_id":"n13-tenant-parent-bob"}"#;
@@ -656,10 +654,10 @@ fn cascade_delete_does_not_cross_tenant_boundary_via_nosql() {
         "bob's tenant must be unaffected by alice's cascade delete"
     );
 
-    // alice の削除操作は `parents` の id=1 という値自体も指定しており、
-    // bob 側にも同じ値の行が存在する。親行についても bob 側が残存する
-    // ことまで確認し、値一致のみで検索し tenant_id フィルタを取り違える
-    // 経路が無いことを親・子の両方で担保する（codex レビュー指摘。PR #1157）。
+    // alice の削除操作は `parents` の id=1 という値自体も指定しており、bob 側にも
+    // 同じ値の行が存在する。親行についても bob 側が残存することまで確認し、
+    // 値一致のみで検索し tenant_id フィルタを取り違える経路が無いことを親・子の
+    // 両方で担保する。
     let scan_parents = br#"{"op":"scan","table":"parents","limit":10}"#;
     assert_eq!(scan_row_count(&query(&alice, scan_parents)), 0);
     assert_eq!(

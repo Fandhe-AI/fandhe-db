@@ -38,10 +38,9 @@ fn spawn_http_server(
 /// `stream.read` が実際に EOF（`Ok(0)`）で終わったことを確認する。
 ///
 /// `read(...).unwrap_or(0)` は、クライアント側の read が `WouldBlock`／
-/// `TimedOut` で終わった場合も `Ok(0)`（EOF）と同一視してしまい、
-/// 「サーバーの `read_timeout` 超過後に接続が閉じる」という検証対象の
-/// 契約が破れていてもテストを通してしまう（codex-review 指摘）。
-/// ここでは `Ok(0)` のみを合格とし、それ以外（`WouldBlock`／`TimedOut`
+/// `TimedOut` で終わった場合も `Ok(0)`（EOF）と同一視し、「サーバーの
+/// `read_timeout` 超過後に接続が閉じる」という契約が破れていてもテストを通して
+/// しまう。ここでは `Ok(0)` のみを合格とし、それ以外（`WouldBlock`／`TimedOut`
 /// を含む）はテスト失敗として明示する。
 fn assert_eof(stream: &mut TcpStream) {
     let mut buf = [0u8; 8];

@@ -1,30 +1,19 @@
-//! HTTP 表層（`--surface nosql`）の結合テスト共通ヘルパー（Issue #748・
-//! TASK-173／HTTP-2, HTTP-3, HTTP-11）。
+//! HTTP 表層（`--surface nosql`）の結合テスト共通ヘルパー（TASK-173／HTTP-2,
+//! HTTP-3, HTTP-11。ポインタ: `docs/spec/05-tasks.md`）。
 //!
-//! `tests/common/mod.rs` は pg wire（SSLRequest／Startup）を前提にした
-//! ヘルパー群であり、HTTP 表層のテスト（本ファイル・`http2_framing.rs`・
-//! `http3_content_type.rs`・`http11_limits.rs`、および以後 HTTP 表層を扱う
-//! テスト全般）には流用できない。本モジュールはそれらが共通して必要とする
-//! 「リスナー起動・生バイト送受信・応答エンベロープ解析・`wire_code`／
-//! `message` 抽出・拒否応答のアサーション」を 1 箇所へ集約する
+//! `tests/common/mod.rs` は pg wire 前提のため HTTP 表層のテストには流用できない。
+//! 本モジュールは「リスナー起動・生バイト送受信・応答エンベロープ解析・
+//! `wire_code`／`message` 抽出・拒否応答のアサーション」を集約する
 //! （`#[path = "http_common/mod.rs"] mod http_common;` で include する）。
 //!
-//! 本モジュールのヘルパーが起動する入口は
-//! [`wire_server::http::listener::accept_loop_with_limiter`] であり、これは
-//! 内部で [`wire_server::http::conn::PlaceholderRouter`]（`pub(crate)`。
-//! 全パスを `08P01`／`"unknown request target"` で拒否する固定応答）を
-//! 使う。これはフレーミング層（要求行・ヘッダ・本文検証）のテストを
-//! production ルータ（[`wire_server::http::router::Router`]。Issue #752・
-//! #758 で 3 エンドポイント限定化まで実装済み）から意図的に切り離すための
-//! 設計であり、`PlaceholderRouter` は撤去しない。production ルータの未知
-//! パス応答は `conn::unknown_target_response` を共有するため
-//! `PlaceholderRouter` と同一バイト列になる（Issue #758）。
-//! したがって「要求が受理されパースを通ってハンドラへ到達した」ことは、
-//! 本モジュール経由では常にこの固定応答としてしか観測できない。
-//! [`assert_reached_router`] はその観測境界を 1 箇所へ閉じ込めている。
-//!
-//! 対応: TASK-173（ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア HTTP-2,
-//! HTTP-3, HTTP-11）。
+//! 起動する入口は [`wire_server::http::listener::accept_loop_with_limiter`] で、
+//! 内部で [`wire_server::http::conn::PlaceholderRouter`]（全パスを `08P01`／
+//! `"unknown request target"` で拒否する固定応答）を使う。これはフレーミング層
+//! のテストを production ルータ（[`wire_server::http::router::Router`]）から切り
+//! 離す設計で、未知パス応答は `conn::unknown_target_response` を共有するため
+//! 両者は同一バイト列になる。「要求が受理されハンドラへ到達した」ことは
+//! 常にこの固定応答としてしか観測できず、[`assert_reached_router`] がその観測
+//! 境界を 1 箇所へ閉じ込めている。
 #![allow(dead_code)]
 
 use std::io::{ErrorKind, Read, Write};
@@ -174,10 +163,9 @@ pub enum AfterWrite {
 /// close を RST として観測しうる（`crate::http::conn` 自身の単体テスト
 /// `assert_closed_without_hanging` と同じ事情）ため、少なくとも 1 バイト
 /// 受信済みであれば `ConnectionReset` も終端として許容する。`WouldBlock`／
-/// `TimedOut`（クライアント側の読み取りタイムアウト超過）は許容せず
-/// 明示的な失敗とする（「サーバーが応答してクローズする」契約が壊れていても
-/// テストが通ってしまう事態を避けるため。`tests/http_limits.rs::assert_eof`
-/// と同じ codex-review 由来の方針）。
+/// `TimedOut`（クライアント側の読み取りタイムアウト超過）は許容せず明示的な失敗
+/// とする（「サーバーが応答してクローズする」契約が壊れていてもテストが通ってしまう
+/// 事態を避けるため。`tests/http_limits.rs::assert_eof` と同じ方針）。
 pub fn send_raw(addr: SocketAddr, request: &[u8], after: AfterWrite) -> Vec<u8> {
     let mut stream = TcpStream::connect(addr).expect("connect to http listener");
     stream

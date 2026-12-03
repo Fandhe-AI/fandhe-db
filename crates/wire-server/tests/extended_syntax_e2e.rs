@@ -1,39 +1,19 @@
-//! TASK-82（対象ビヘイビア: SQL-5, SQL-6, SQL-7, SQL-9, SQL-10）の層 B: 無改造の
-//! 実クライアント 3 種（psql／Python `psycopg`／Node.js `pg`）から `wire-server`
-//! バイナリへ実接続し、拡張構文（`USING PLAN`／`EXPLAIN`／`HINT ORDER`／
-//! `CREATE FUNCTION` 呼び出し／`USING OPERATION_ID` 付き `INSERT`）を実行する
-//! 統合テスト。ポインタ: `docs/spec/05-tasks.md` TASK-82・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-5〜7, SQL-9, SQL-10。
+//! TASK-82（SQL-5, SQL-6, SQL-7, SQL-9, SQL-10）の層 B: 無改造の実クライアント 3 種
+//! （psql／Python `psycopg`／Node.js `pg`）から `wire-server` バイナリへ実接続し、
+//! 拡張構文（`USING PLAN`／`EXPLAIN`／`HINT ORDER`／`CREATE FUNCTION` 呼び出し／
+//! `USING OPERATION_ID` 付き `INSERT`）を実行する統合テスト。
+//! ポインタ: `docs/spec/04-behavior/sql-surface.md`。
 //!
-//! 責務境界: 各構文の規則そのものは engine 側の in-process 結合テスト
-//! （`crates/engine/tests/sql_using_plan.rs`・`sql_explain.rs`・
-//! `sql_evaluation_order.rs`・`sql_udf_call.rs`・`sql_operation_id.rs`）と wire
-//! 層 A（`tests/wire_using_plan.rs`・`wire_explain.rs`・`wire_hint_order.rs`・
-//! `wire_udf_call.rs`・`wire_insert_operation_id.rs`、いずれも常時 `make ci`）が
-//! 確定オラクルとして検証済みのため、本ファイルは同じバイト列が無改造クライアント
-//! 経由でも観測できることの代表ケース確認に徹する（`tests/three_client_e2e.rs`
-//! と同じ流儀・同じヘルパー構成。ローカル・Docker 開発コンテナには
-//! `psql`／`psycopg`／`pg` が導入されていないため `#[ignore]` とし、
-//! `make e2e-three-client` から明示的に実行する。ADR:
-//! `docs/design/three-client-e2e-harness.md`）。
+//! 各構文の規則そのものは engine の結合テストと wire 層 A が検証済み。本ファイルは
+//! 同じバイト列が無改造クライアント経由でも観測できることの代表ケース確認に徹する
+//! （`tests/three_client_e2e.rs` と同じ流儀。クライアント未導入の環境では `#[ignore]`、
+//! `make e2e-three-client` で実行。ADR: `docs/design/three-client-e2e-harness.md`）。
 //!
-//! `USING PLAN`／`EXPLAIN`（SQL-5・SQL-6）は `wire-server` バイナリへの
-//! `--planner-endpoint`／`--planner-model`／`--embedder-hashing-dim` opt-in
-//! 注入（TASK-117）を要する。本ファイルはプロセス内 HTTP スタブ
-//! （Ollama `/api/generate` 互換の最小応答）を子プロセスの起動前に立て、
-//! `--planner-endpoint 127.0.0.1:<stub port>` として渡す（実 Ollama への疎通は
-//! 対象外。`crates/engine/src/query_planner.rs` の `spawn_stub_server` 単体テスト
-//! と同型の構成）。埋め込みは `engine::embedding::HashingEmbedder`
-//! （`--embedder-hashing-dim`。決定的・ネットワーク不要な検証用参照実装）を使う。
-//!
-//! `HINT ORDER`／`CREATE FUNCTION`／`INSERT`（SQL-7・SQL-9・SQL-10）は追加の
-//! 注入を要さないため、`tests/three_client_e2e.rs::spawn_wire_server` と同型の
-//! 素の `wire-server` 起動で足りる。
-//!
-//! ツール未検出・クライアントスクリプトの非 0 終了はいずれも `panic!` で
-//! 失敗させ、silent skip はしない（`.claude/rules/coding-rust.md`・実行規約
-//! 「テストの skip・ignore・アサーション弱体化で CI を通さない」の精神を、
-//! 明示的に選択実行するこの導線でも維持する）。
+//! `USING PLAN`／`EXPLAIN` は `--planner-endpoint`／`--planner-model`／
+//! `--embedder-hashing-dim` の opt-in 注入（TASK-117）を要する。プロセス内 HTTP
+//! スタブ（Ollama 互換の最小応答）を子プロセス起動前に立てて渡し、埋め込みは
+//! `engine::embedding::HashingEmbedder` を使う。
+//! ツール未検出・スクリプトの非 0 終了は `panic!` で失敗させ、silent skip しない。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -96,14 +76,9 @@ fn spawn_wire_server(users_path: &Path, db_path: &Path, extra_args: &[String]) -
 
     let stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::channel::<String>();
-    // EOF（子プロセス終了）まで読み続ける（Issue #943）。#1081 以前は、listen
-    // 行の待ち受けが終わって受信側が破棄された後に読み取りを止めるとパイプの
-    // 読み口が閉じ、サーバーが接続エラー等を stderr へ書いた時点で `EPIPE` に
-    // より `eprintln!` が panic し、panic フック（TASK-99・RECOVER-8）経由で
-    // SIGABRT 終了してしまっていた。Issue #1081 でサーバー側の診断ログを
-    // `engine::log_stderr!`（書き込み失敗を無視する RECOVER-8 の例外）へ
-    // 置き換えたため abort はしなくなったが、失敗時診断のため読み続ける仕組みは
-    // 残す（`tests/three_client_e2e.rs::ServerGuard` 参照）。
+    // EOF（子プロセス終了）まで読み続ける。受信側破棄後に読み口を閉じると、
+    // サーバーが接続エラー等を stderr へ書いた診断行が失われるため
+    // （`tests/three_client_e2e.rs::ServerGuard` 参照）。
     thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -640,11 +615,9 @@ fn three_clients_run_create_function_then_call() {
     let create_sql = "CREATE FUNCTION udf_norm(v) AS vec_norm(v)";
     let call_sql = "SELECT id FROM docs WHERE udf_norm(embedding) < 1.5 \
                     ORDER BY embedding <=> '[1.0,0.0]' LIMIT 3";
-    // 単一接続セッション内で複数文を送る（`run_*_session` 系の prelude 経由。
-    // `three_client_e2e.rs` と同じ複数文セッション方式）。3 クライアントいずれも
-    // `CREATE FUNCTION` を先行実行してから同一接続で本体クエリを送ることを
-    // 検証する（psql のみを検証しているとの指摘・PR #271 Bugbot コメントを
-    // 踏まえ psycopg・pg も同一セッション経路で確認する）。
+    // 単一接続セッション内で複数文を送る（`run_*_session` 系の prelude 経由）。
+    // 3 クライアントとも `CREATE FUNCTION` を先行実行してから同一接続で
+    // 本体クエリを送ることを検証する。
     // `[1, 3, 2]`: 3 行とも `vec_norm(embedding) < 1.5` を満たす
     // （id=1≈0.906・id=2=1.0・id=3≈0.906）ため件数では判別できないが、順序
     // （`ORDER BY embedding <=> '[1.0,0.0]'`）は in-process engine オラクルで
