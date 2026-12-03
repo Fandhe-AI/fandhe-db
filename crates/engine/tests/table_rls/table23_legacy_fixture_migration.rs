@@ -2,31 +2,22 @@
 //! 結合テスト（Issue #2202。ポインタ: TABLE-23・TABLE-12・TABLE-16・TABLE-17、RLS-9・RLS-10、
 //! RECOVER-10〜12、PERSIST-1。設計記録: `docs/design/rowid-primary-key-separation.md` §14）。
 //!
-//! 役割: `table23_legacy_id_migration.rs`（Issue #2200）は現行バイナリが作った従来方式の表を閉じて
-//! 開き直すだけで、「旧バイナリが書いたファイル」からの移行を検証していない。本ファイルは、
-//! 物理キーを非公開の rowid へ切り替える前のコミット（`c42f7735`。直後の `7af39885` が切り替え）の
-//! バイナリで生成した `tests/fixtures/table23_legacy_pre_rowid.redb`（約 190 KiB。コミット済みの
-//! バイナリ）をコピーして開き、移行の前後で次が変わらないことを固定する。
-//!
-//! 固定する内容: 両テナント（同一 `id` を持つ）の `SELECT`・`WHERE id = n`・集約・ENUM／ベクトル／
-//! DEFAULT／ビュー／SEQUENCE／墓標列の読み取り、`id` 重複（`23505`）・FK 違反（`23503`）・UNIQUE 重複・
-//! `operation_id` の再送の応答、移行後の書き込み（`ON CONFLICT (id)`・`ON CONFLICT (<宣言 PK>)`・
-//! `id` 指定の UPDATE／DELETE・参照アクション・SEQUENCE の継続）と他テナントの行の不変。
+//! 物理キーを非公開の rowid へ切り替える前のコミット（`c42f7735`）のバイナリで生成した
+//! `tests/fixtures/table23_legacy_pre_rowid.redb`（約 190 KiB）をコピーして開き、移行の前後で
+//! 次が変わらないことを固定する。両テナント（同一 `id`）の読み取り、`id` 重複（`23505`）・
+//! FK 違反（`23503`）・UNIQUE 重複・`operation_id` 再送の応答、移行後の書き込みと他テナントの行の不変。
 //! **期待値は現行バイナリの出力ではなく、同じ問い合わせを旧バイナリで実行して記録した結果**
 //! （下の `EXPECTED_*`）で、現行側の変更で期待値が一緒に動いて空振りすることを避ける。
 //!
-//! フィクスチャの再現手順（成果物には含めない生成作業）:
-//! 1. `git worktree add --detach <dir> c42f7735`（物理キー切り替え前のコミット）
+//! フィクスチャの再現手順:
+//! 1. `git worktree add --detach <dir> c42f7735`
 //! 2. 旧バイナリの `EngineCore::open`＋`execute_sql_in_session` で下の `FIXTURE_SQL` を順に実行する
-//!    （DDL は DDL 許可セッション。SQL `INSERT` は可視性 Private 固定のため、Public 行
-//!    `plain` の `id` 10・11 は `engine::tenant::insert_typed_row` で別途 1 行ずつ追加した）
+//!    （DDL は DDL 許可セッション。Public 行 `plain` の `id` 10・11 は
+//!    `engine::tenant::insert_typed_row` で別途追加した）
 //! 3. 閉じたあと `redb::Database::compact()` で詰めてコミットする
 //!
-//! カタログ版 v2〜v14 を網羅していること、移行後に全表が移行済みでスキーマ本体が不変なことは
-//! `crates/engine/src/catalog/legacy_id_migration.rs` の単体テストが担当する。
-//!
-//! 対象外: 旧バイナリからの移行中に open 自体を中断する故障注入（同単体テストの
-//! `interrupted_migration_converges_without_partial_state` が担当）、NoSQL 表層。
+//! カタログ版の網羅と移行後のスキーマ不変は `crates/engine/src/catalog/legacy_id_migration.rs` の
+//! 単体テストが担当する。対象外: 移行中の open 中断の故障注入、NoSQL 表層。
 
 use engine::core::EngineCore;
 use engine::policy::PolicyContext;
