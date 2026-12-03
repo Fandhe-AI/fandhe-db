@@ -88,15 +88,6 @@ fn merge_trigger_events(stmt: &ValidatedMerge) -> Vec<u8> {
     events
 }
 
-/// `MERGE` の WHEN 句に現れた操作の種類のイベントビットの和（DO NOTHING は足さない。Issue #3736）。
-/// DDL 済みの Tx の事前拒否（`txn_ddl::check_post_ddl_triggers`）が、対象表と外部キーの参照アクションで波及する
-/// 子表のトリガを数えるときに使う。判定を [`merge_trigger_events`] と 2 か所に持たないための共有口。
-pub(super) fn merge_trigger_event_bits(stmt: &ValidatedMerge) -> u8 {
-    merge_trigger_events(stmt)
-        .iter()
-        .fold(0u8, |acc, b| acc | *b)
-}
-
 /// INSTEAD OF トリガを持つビューを対象にした `MERGE` を拒否する固定文言（対応しない。設計記録 D14・§11）。
 const INSTEAD_OF_TARGET_UNSUPPORTED: &str =
     "MERGE into a view with INSTEAD OF triggers is not supported";
