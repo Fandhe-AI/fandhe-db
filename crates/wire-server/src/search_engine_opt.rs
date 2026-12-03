@@ -1,43 +1,22 @@
-//! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--search-engine`
-//! opt-in CLI 引数の閉じた語彙パーサ（Issue #656）。
+//! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--search-engine` opt-in CLI 引数の閉じた語彙パーサ。
 //!
-//! `--planner-endpoint`／`--planner-model`／`--embedder-hashing-dim`
-//! （TASK-117・PLAN-9）と同型の「プロセス起動時にのみ明示指定する注入点」で
-//! あり、`engine::search_engine::SearchEngineKind`（Issue #407。ANN opt-in の
-//! 選択は `EngineCore::open`／`open_with_engine` の呼び出し元がコード上で
-//! 明示指定する以外の経路を持たない設計。同モジュールドキュメント参照）へ
-//! untrusted な CLI 文字列から到達する唯一の入口を本モジュールに置く。
+//! `--planner-endpoint`／`--planner-model`／`--embedder-hashing-dim` と同型の「プロセス起動時にのみ明示指定する
+//! 注入点」で、untrusted な CLI 文字列から `engine::search_engine::SearchEngineKind` へ到達する唯一の入口。
+//! `engine::search_engine` は意図的に `FromStr` を持たない（`docs/design/hnsw-search-engine-wiring.md`）ため、
+//! 本モジュールが **wire-server 側のみで閉じた 4 値の語彙**として判定し、通過した値だけを
+//! `engine::search_engine::hnsw_kind`（未検証 `HnswParams` からの唯一の検証入口）・
+//! `ValidatedHnswParams::with_resident_precision`（索引ノード常駐精度の opt-in）へ渡す。
 //!
-//! `engine::search_engine` は意図的に `FromStr` を持たない
-//! （`docs/design/hnsw-search-engine-wiring.md`「`FromStr`／設定文字列
-//! パーサは追加しない」節）。本モジュールは untrusted な文字列を **wire-server
-//! 側のみで閉じた 4 値の語彙**として判定し、通過した値だけを
-//! `engine::search_engine::hnsw_kind`（Issue #407 が守る「未検証 `HnswParams`
-//! からの唯一の検証入口」）・`ValidatedHnswParams::with_resident_precision`
-//! （Issue #514・#521。索引ノード常駐精度の opt-in）へ渡す。
+//! フィルタ付き ANN の探索パラメータは次の 3 つだけを opt-in 露出する（`m`／`ef_*` は既定値のまま）:
+//! - `--hnsw-full-scan-ratio`: 可視カーディナリティ切替の閾値比（`full_scan_ratio`。既定 1/10）
+//! - `--hnsw-acorn-max-visible-ratio`: ACORN-1 の 2-hop 展開を有効化する可視比率の上限（既定 `None`＝無効）
+//! - `--hnsw-sparse-visited-max`: visited 集合の実装切替閾値（`sparse_visited_max`。既定 0＝常に dense）
 //!
-//! フィルタ付き ANN の探索パラメータ opt-in（Issue #657。親 Issue #656 の
-//! 「対象外」節で持ち越された 3 パラメータ）: `full_scan_ratio`
-//! （Issue #409。可視カーディナリティ切替の閾値比。既定 1/10）・
-//! `acorn_max_visible_ratio`（Issue #501。ACORN-1 の 2-hop 展開を有効化する
-//! 可視比率の上限。既定 `None`＝無効）・`sparse_visited_max`（Issue #497。
-//! visited 集合の実装切替閾値。既定 0＝常に dense）の 3 つを
-//! `--hnsw-full-scan-ratio`／`--hnsw-acorn-max-visible-ratio`／
-//! `--hnsw-sparse-visited-max` として opt-in 露出する。`m`／`ef_*` の CLI 露出は
-//! 引き続き対象外（既定値のまま）。
-//!
-//! 意味検証（分母 0・`num > den`・`acorn < full_scan_ratio` 等）は
-//! `ValidatedHnswParams::with_full_scan_ratio`／`with_acorn_max_visible_ratio`
-//! （engine 側の唯一の検証入口）へ一本化し、本モジュールでは形状（`<num>/<den>`
-//! の `u32`／`u32`、`sparse_visited_max` の `usize`）のみを厳密パースする
-//! （二重実装しない）。[`HnswTuning::is_empty`] が偽（＝ 1 つ以上指定）なのに
-//! `SearchEngineChoice::Default` の場合は fail-closed で拒否する
-//! （`--search-engine` 未指定／`default` のまま `--hnsw-*` を指定すると
-//! 黙って無視され「ANN チューニングが効いている」と誤認したまま brute-force
-//! 経路が走る事故を防ぐ）。テナント存在情報に繋がる `full_scan_ratio`／
-//! `acorn_max_visible_ratio` は `EXPLAIN` の `hnsw_params:` 行へ出さない現行方針
-//! （Issue #411）を維持する（`sparse_visited_max=` は Issue #497 で既に露出済み
-//! の静的閾値区分のため現状維持）。
+//! 意味検証（分母 0・`num > den`・`acorn < full_scan_ratio` 等）は engine 側の `with_full_scan_ratio`／
+//! `with_acorn_max_visible_ratio` へ一本化し、本モジュールは形状（`<num>/<den>` の `u32`／`u32`、`usize`）だけを
+//! 厳密パースする。[`HnswTuning::is_empty`] が偽なのに `SearchEngineChoice::Default` なら fail-closed で拒否する
+//! （黙って無視され brute-force 経路が走る誤認を防ぐ）。テナント存在情報に繋がる `full_scan_ratio`／
+//! `acorn_max_visible_ratio` は `EXPLAIN` の `hnsw_params:` 行へ出さない（`sparse_visited_max=` は露出済み）。
 
 use engine::hnsw::{HnswParams, Ratio, ResidentPrecision, ValidatedHnswParams};
 use engine::search_engine::SearchEngineKind;

@@ -1,102 +1,56 @@
-//! 簡易クエリプロトコルの応答メッセージ（`RowDescription`/`DataRow`/
-//! `CommandComplete`/`EmptyQueryResponse`）のバイト列生成を担う。
+//! 簡易クエリプロトコルの応答メッセージ（`RowDescription`/`DataRow`/`CommandComplete`/`EmptyQueryResponse`）の
+//! バイト列生成を担う。
 //!
-//! 責務境界: 本モジュールは純関数のみを持ち、I/O を一切行わない
-//! （`Vec<u8>` を返すのみ）。呼び出し元の [`crate::simple_query`] が
-//! `TcpStream` への書き込みを担当する。`engine::sql::exec::{ColumnMeta, Cell,
-//! ResultRow}` から wire v3 の text/binary フォーマットへの写像がここに閉じる
-//! （TASK-73・WIRE-1・WIRE-14）。
+//! 責務境界: 純関数のみで I/O を行わない（`Vec<u8>` を返すのみ）。呼び出し元の [`crate::simple_query`] が
+//! `TcpStream` への書き込みを担当する。`engine::sql::exec::{ColumnMeta, Cell, ResultRow}` から wire v3 の
+//! text/binary フォーマットへの写像がここに閉じる（WIRE-1・WIRE-14）。
 //!
-//! 型写像。単一情報源は [`WireType`]（本モジュール `pub(crate)`）で、
-//! `crate::http::query::response`（NoSQL 表層の JSON 応答スキーマ
-//! `columns[].type`。Issue #762・NOSQL-11）もこの enum を経由して同じ写像を
-//! 参照する（2 箇所に写像表を持たない）:
-//! - `ColumnMeta::Id` → `numeric`（OID 1700, typlen -1）。engine の行 ID は
-//!   `u64` 全域（`u64::MAX` を含む）を有効値とするため、符号付き 64bit の
-//!   `int8`（OID 20）では `i64::MAX` を超える正当な ID を表現できない
-//!   （PR #210 レビュー指摘）。10進テキスト表現は `int8`/`numeric` のどちらでも
-//!   同一であり、`numeric` として公告することで値域制限なく全 `u64` 値を
-//!   そのまま送出できる
-//! - `ColumnMeta::Scalar{ty: Text}` → `text`（OID 25, typlen -1）
-//! - `ColumnMeta::Scalar{ty: Varchar}` → `varchar`（OID 1043, typlen -1。TABLE-31・
-//!   Issue #2305）
-//! - `ColumnMeta::Scalar{ty: Bpchar(n)}` → `bpchar`（OID 1042, typlen -1。TABLE-31・
-//!   Issue #1565）
-//! - 型修飾子（RowDescription の typmod）は `VARCHAR(n)`／`CHAR(n)` が `n + 4`
-//!   （PostgreSQL の VARHDRSZ 加算。[`column_type_modifier`]）、`BIT(n)` が `n`、それ以外は常に -1
-//! - `ColumnMeta::Scalar{ty: Vector(_)}` → `text`（OID 25。値は `[v1,v2,...]` 形式。
-//!   `VECTOR` 独自のバイナリ表現は定義しないため引き続き text 固定・受入基準 3）
-//! - `ColumnMeta::Scalar{ty: Boolean}` → `bool`（OID 16, typlen 1。値は `t`/`f`。
-//!   WIRE-13・TASK-200・Issue #895）
-//! - `ColumnMeta::Scalar{ty: SmallInt}` → `int2`（OID 21, typlen 2。TABLE-30・
-//!   Issue #1561。バイナリは 2 バイト BE）
-//! - `ColumnMeta::Scalar{ty: Integer}` → `int4`（OID 23, typlen 4。TABLE-13・
-//!   TASK-196・Issue #881・#903 レビュー指摘。`Cell::SignedInteger` が送出する
-//!   10進テキストは `int4` の表現とそのまま一致する）
-//! - `ColumnMeta::Scalar{ty: BigInt}` → `int8`（OID 20, typlen 8。同上）
-//! - `ColumnMeta::Scalar{ty: Real}` → `float4`（OID 700, typlen 4。WIRE-13・
-//!   TASK-200・Issue #895）
-//! - `ColumnMeta::Scalar{ty: Double}` → `float8`（OID 701, typlen 8。同上）
-//! - `ColumnMeta::Scalar{ty: Date}` → `date`（OID 1082, typlen 4。同上）
-//! - `ColumnMeta::Scalar{ty: Timestamp}` → `timestamp`（OID 1114, typlen 8。同上）
-//! - `ColumnMeta::Scalar{ty: Time}` → `time`（OID 1083, typlen 8。TABLE-32・WIRE-13・
-//!   WIRE-14・Issue #1571。バイナリは 0 時起点マイクロ秒の 8 バイト BE 整数）
-//! - `ColumnMeta::Scalar{ty: TimestampTz}` → `timestamptz`（OID 1184, typlen 8。TABLE-33・
-//!   WIRE-13・WIRE-14・Issue #1577。バイナリは 2000-01-01 00:00:00 UTC 起点マイクロ秒の
-//!   8 バイト BE 整数。テキストは UTC 固定の offset 付き ISO 表記）
-//! - `ColumnMeta::Scalar{ty: Interval}`／集計結果の INTERVAL → `interval`（OID 1186,
-//!   typlen 16。TABLE-34・WIRE-13・WIRE-14・Issue #1583。バイナリは time i64・day i32・
-//!   month i32 の計 16 バイト BE。テキストは IntervalStyle=postgres）
-//! - `ColumnMeta::Scalar{ty: Bit(n)}` → `bit`（OID 1560, typlen -1, typmod `n`。TABLE-48・
-//!   Issue #2021。テキストは `0`／`1` の文字列。バイナリは対象外で `0A000`）
-//! - `ColumnMeta::Scalar{ty: Bytea}` → `bytea`（OID 17, typlen -1。同上）
-//! - `ColumnMeta::Scalar{ty: Uuid}` → `uuid`（OID 2950, typlen 16。同上）
-//! - `ColumnMeta::Scalar{ty: Json}` → `json`（OID 114, typlen -1。同上）
-//! - `ColumnMeta::Scalar{ty: Jsonb}` → `jsonb`（OID 3802, typlen -1。同上）
-//! - `ColumnMeta::Scalar{ty: Array(<要素型>)}`／式の配列結果 → PostgreSQL の配列型 OID
-//!   （`_int4`=1007・`_text`=1009 など 16 種。typlen -1。次元数は OID に影響しない。
-//!   テキスト形式のみで、バイナリは `0A000`。TABLE-35・WIRE-13・WIRE-14・Issue #1606）
-//! - `ColumnMeta::Scalar{ty: Enum(_)}`／`Array(<ENUM>)` → `text`
-//!   （OID 25。ENUM は組み込み OID を持たない据え置き判断。WIRE-13・TASK-200・Issue #895）
-//! - `ColumnMeta::Scalar{ty: Numeric{..}}` → `numeric`（OID 1700, typlen -1。
-//!   値は `Cell::Numeric`（`Decimal` の正規テキスト）のテキスト表現。
-//!   バイナリ形式は PostgreSQL の `numeric_send` 形式〔TASK-197・Issue #885・
-//!   Issue #2442・WIRE-14〕）
-//! - `ColumnMeta::Computed{ty: Some(t)}` → `Scalar{ty: t}` と同じ写像（集計結果・
-//!   式列の静的な結果型。`COUNT` → `int8`・`SUM(REAL)` → `float4` など。Issue #1173・
-//!   WIRE-13・TABLE-13 のポインタ）。`Computed{ty: None}`（ベクトル式など静的型を
-//!   持たない列）は `text`（OID 25）へフォールバックする
-//! - `REAL`（`float4`）列のテキスト値は PostgreSQL の float4 出力形式
-//!   （`0.1` → `0.1`・`1e6` → `1e+06`。[`engine::scalar_float::format_real`]）で出す
-//!   （[`cell_to_text_for_column`]）。`DOUBLE PRECISION` は float8 出力形式
-//!   （`1e20` → `1e+20`。[`engine::scalar_float::format_double`]。Issue #1343）
+//! 型写像。単一情報源は [`WireType`]（`pub(crate)`）で、`crate::http::query::response`（NoSQL 表層の JSON 応答
+//! `columns[].type`。NOSQL-11）もこの enum を経由して同じ写像を参照する（写像表を 2 箇所に持たない）。
+//! 括弧内は（OID, typlen）。`ColumnMeta::Scalar{ty: ..}` は `ty` だけを書く:
+//! - `ColumnMeta::Id` → `numeric`（1700, -1）。engine の行 ID は `u64` 全域を有効値とし、符号付き 64bit の
+//!   `int8`（20）では `i64::MAX` を超える ID を表現できない。10進テキスト表現は `int8`/`numeric` で同一なので、
+//!   `numeric` として公告して全 `u64` 値をそのまま送出する
+//! - `Text` → `text`（25, -1）、`Varchar` → `varchar`（1043, -1）、`Bpchar(n)` → `bpchar`（1042, -1）
+//! - 型修飾子（RowDescription の typmod）は `VARCHAR(n)`／`CHAR(n)` が `n + 4`（PostgreSQL の VARHDRSZ 加算。
+//!   [`column_type_modifier`]）、`BIT(n)` が `n`、それ以外は常に -1
+//! - `Vector(_)` → `text`（25。値は `[v1,v2,...]` 形式。`VECTOR` 独自のバイナリ表現は定義しないため text 固定）
+//! - `Boolean` → `bool`（16, 1。値は `t`/`f`）、`SmallInt` → `int2`（21, 2。バイナリは 2 バイト BE）
+//! - `Integer` → `int4`（23, 4）、`BigInt` → `int8`（20, 8）。`Cell::SignedInteger` の10進テキストは `int4` の表現と一致する
+//! - `Real` → `float4`（700, 4）、`Double` → `float8`（701, 8）、`Date` → `date`（1082, 4）、`Timestamp` → `timestamp`（1114, 8）
+//! - `Time` → `time`（1083, 8。バイナリは 0 時起点マイクロ秒の 8 バイト BE 整数）
+//! - `TimestampTz` → `timestamptz`（1184, 8。バイナリは 2000-01-01 00:00:00 UTC 起点マイクロ秒の 8 バイト BE 整数。
+//!   テキストは UTC 固定の offset 付き ISO 表記）
+//! - `Interval`／集計結果の INTERVAL → `interval`（1186, 16。バイナリは time i64・day i32・month i32 の計 16 バイト BE。
+//!   テキストは IntervalStyle=postgres）
+//! - `Bit(n)` → `bit`（1560, -1, typmod `n`。テキストは `0`／`1` の文字列。バイナリは対象外で `0A000`）
+//! - `Bytea` → `bytea`（17, -1）、`Uuid` → `uuid`（2950, 16）、`Json` → `json`（114, -1）、`Jsonb` → `jsonb`（3802, -1）
+//! - `Array(<要素型>)`／式の配列結果 → PostgreSQL の配列型 OID（`_int4`=1007・`_text`=1009 など 16 種。typlen -1。
+//!   次元数は OID に影響しない。テキスト形式のみで、バイナリは `0A000`）
+//! - `Enum(_)`／`Array(<ENUM>)` → `text`（25。ENUM は組み込み OID を持たない据え置き判断。WIRE-13）
+//! - `Numeric{..}` → `numeric`（1700, -1。値は `Cell::Numeric`〔`Decimal` の正規テキスト〕。
+//!   バイナリは PostgreSQL の `numeric_send` 形式）
+//! - `ColumnMeta::Computed{ty: Some(t)}` → `Scalar{ty: t}` と同じ写像（集計結果・式列の静的な結果型。`COUNT` → `int8`・
+//!   `SUM(REAL)` → `float4` など）。`Computed{ty: None}`（ベクトル式など静的型を持たない列）は `text`（25）へフォールバックする
+//! - `REAL`（`float4`）列のテキスト値は PostgreSQL の float4 出力形式（`0.1` → `0.1`・`1e6` → `1e+06`。
+//!   [`engine::scalar_float::format_real`]）で出す（[`cell_to_text_for_column`]）。`DOUBLE PRECISION` は float8 出力形式
+//!   （`1e20` → `1e+20`。[`engine::scalar_float::format_double`]）
 //!
-//! バイナリ形式（format code 1・WIRE-14・TASK-218・Issue #936）: 列ごとに
-//! テキスト／バイナリを要求できる（PostgreSQL の Bind 規則。[`ResultFormats`]）。
-//! 対応型は `TEXT`（UTF-8 生バイト）と、Issue #1172 で追加した `SMALLINT`・`INTEGER`・
-//! `BIGINT`・`REAL`・`DOUBLE PRECISION`・`BOOLEAN`・`BYTEA`・`UUID`（PostgreSQL の
-//! send 形式。`Computed{ty: Some(t)}`〔集計・式列・ウィンドウ関数の結果列〕も `t` が
-//! 対応型ならバイナリ可。Issue #1407。結線は
-//! [`encode_data_row_into_with_columns`]）と、`NUMERIC`（`id`・別名付き `id`・
-//! NUMERIC 列・整数 AVG/SUM の結果列を含む。`numeric_send` 形式。Issue #2442）で、
-//! `Vector`（text 表現だが値はベクトル）・静的型を持たない `Computed{ty: None}` は
-//! バイナリ非対応として事前検査（[`validate_binary_formats`]）で
-//! `0A000` に拒否する（spec の WIRE-14 が定める対応範囲。`VECTOR` 列の独自
-//! バイナリ表現は定義しない）。`DATE`・
-//! `TIMESTAMP`・`JSON`・`JSONB`・配列・`ENUM` も `0A000` のまま。
+//! バイナリ形式（format code 1・WIRE-14）: 列ごとにテキスト／バイナリを要求できる（PostgreSQL の Bind 規則。
+//! [`ResultFormats`]）。対応型は `TEXT`（UTF-8 生バイト）と `SMALLINT`・`INTEGER`・`BIGINT`・`REAL`・`DOUBLE PRECISION`・
+//! `BOOLEAN`・`BYTEA`・`UUID`・`TIME`・`TIMESTAMPTZ`・`INTERVAL`（PostgreSQL の send 形式。`Computed{ty: Some(t)}`〔集計・式列・ウィンドウ関数の結果列〕も
+//! `t` が対応型ならバイナリ可。結線は [`encode_data_row_into_with_columns`]）と、`NUMERIC`（`id`・別名付き `id`・NUMERIC 列・
+//! 整数 AVG/SUM の結果列を含む。`numeric_send` 形式）で、`Vector`（text 表現だが値はベクトル）・静的型を持たない
+//! `Computed{ty: None}` はバイナリ非対応として事前検査（[`validate_binary_formats`]）で `0A000` に拒否する
+//! （spec の WIRE-14 が定める対応範囲）。`DATE`・`TIMESTAMP`・`JSON`・`JSONB`・配列・`ENUM` も `0A000` のまま。
 //!
-//! Bind の結果形式コードから本 API への結線は
-//! [`crate::extended_query::handle_bind`]（[`ResultFormats::resolve`]／
-//! [`validate_binary_formats`] を呼ぶ）・Describe(Portal) の
-//! `RowDescription`（[`encode_row_description_with_formats`]）・Execute の
-//! `DataRow`（[`encode_data_row_into_with_formats`]）が担う（#934・WIRE-11・
-//! WIRE-14）。パラメータ側（Bind が受け取る `$n` の binary 入力）は
-//! `$n` 束縛そのものが WIRE-12・#935 未実装のため対象外のまま。
+//! Bind の結果形式コードから本 API への結線は [`crate::extended_query::handle_bind`]（[`ResultFormats::resolve`]／
+//! [`validate_binary_formats`] を呼ぶ）・Describe(Portal) の `RowDescription`（[`encode_row_description_with_formats`]）・
+//! Execute の `DataRow`（[`encode_data_row_into_with_formats`]）が担う（WIRE-11・WIRE-14）。パラメータ側（Bind が受け取る
+//! `$n` の binary 入力）は `$n` 束縛そのものが WIRE-12 で未実装のため対象外のまま。
 //!
-//! サイズ安全: フレーム長は `i32::try_from`/`checked_add` で算出し、超過は
-//! `Err(EncodeError::FrameTooLarge)` とする（`.claude/rules/coding-rust.md`
-//! 「untrusted 入力の扱い」。応答側だが同じ規律を踏襲し `as i32` によるオーバー
-//! フローを避ける）。
+//! サイズ安全: フレーム長は `i32::try_from`/`checked_add` で算出し、超過は `Err(EncodeError::FrameTooLarge)` とする
+//! （`.claude/rules/coding-rust.md`「untrusted 入力の扱い」。応答側だが同じ規律を踏襲し `as i32` によるオーバーフローを避ける）。
 
 use engine::error_format::ErrorClass;
 use engine::sql::exec::{Cell, ColumnMeta, ResultRow};
@@ -249,8 +203,8 @@ pub mod binary {
     pub const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
 
     /// `timestamptz` のバイナリ表現（2000-01-01 00:00:00 UTC 起点マイクロ秒の 8 バイト・
-    /// ビッグエンディアン。PostgreSQL の `timestamptz_send` と同形。TABLE-33・WIRE-14・
-    /// Issue #1577）。引数は engine 内部の Unix epoch 起点 µs。減算がオーバーフローする
+    /// ビッグエンディアン。PostgreSQL の `timestamptz_send` と同形。TABLE-33・WIRE-14）。
+    /// 引数は engine 内部の Unix epoch 起点 µs。減算がオーバーフローする
     /// 場合は `EncodeError`（呼び出し側で範囲検査済みなら起きない防御）。
     pub fn timestamptz(unix_micros: i64) -> Result<[u8; 8], super::EncodeError> {
         unix_micros
@@ -436,14 +390,10 @@ pub mod binary {
 
 /// [`WireType`] の enum 定義と [`WireType::ALL`]（全 variant 列挙）を単一の
 /// variant トークン列から同時生成するマクロ。手動保守の配列に variant を
-/// 追加し忘れる余地を構造的に無くす（PR #1037 codex-review 指摘の是正。
-/// 旧実装は `ALL: [WireType; 13]` という配列サイズの明示一致だけに頼って
-/// おり、「variant を追加したのに `ALL` への追加を怠る」ケースでも配列長
-/// リテラル `13` を書き換えなければコンパイル・[`wire_type_all_is_exhaustive`]
-/// の双方を素通りしてしまっていた（`docs/design/wire-type-oid-mapping.md`
-/// の同種の誤った保証の記載も本 Issue で修正済み）。`ALL` の要素は enum
-/// 定義に渡した variant トークン列からそのまま生成されるため、enum へ
-/// variant を追加すれば `ALL` にも必ず反映される。
+/// 追加し忘れる余地を構造的に無くす（`ALL` を配列サイズの明示一致だけに頼ると、variant を追加しても
+/// `ALL` への追加漏れがコンパイル・[`wire_type_all_is_exhaustive`] の双方を素通りしうる）。`ALL` の要素は
+/// enum 定義に渡した variant トークン列からそのまま生成されるため、enum へ variant を追加すれば
+/// `ALL` にも必ず反映される。
 macro_rules! wire_type_enum {
     (
         $(#[$enum_meta:meta])*
@@ -492,10 +442,9 @@ wire_type_enum! {
     enum WireType {
         /// `ColumnMeta::Id`。engine の行 ID は `u64` 全域（`u64::MAX` を含む）を
         /// 有効値とするため、符号付き 64bit の `int8`（OID 20）では表現できない
-        /// 値が生じる（PR #210 レビュー指摘）。`ColumnMeta::Scalar{ty:
-        /// Numeric{..}}`（TASK-197・Issue #885）も同じ OID 1700 を公告する
+        /// 値が生じる。`ColumnMeta::Scalar{ty: Numeric{..}}` も同じ OID 1700 を公告する
         /// （値の実体は別途 `Cell::Numeric` の正規テキスト表現）。`id` を `int8`
-        /// へ変更しない据え置き判断は WIRE-13・TASK-200・Issue #895 参照。
+        /// へ変更しない据え置き判断は WIRE-13 参照。
         Numeric,
         /// `ColumnMeta::Scalar{ty: Text}`／`Scalar{ty: Vector(_)}`／
         /// `Scalar{ty: Array(<ENUM>)}`／`Scalar{ty: Enum(_)}`／`Computed{ty: None}`。
@@ -510,11 +459,10 @@ wire_type_enum! {
         /// `Text` と同一（UTF-8 恒等のバイナリ送出を含む）で、公告 OID は 1042（`bpchar`）。
         /// 長さ n は typmod（[`column_type_modifier`]）で伝える。
         Bpchar,
-        /// `ColumnMeta::Scalar{ty: SmallInt}`（`SMALLINT`／`INT2`。TABLE-30・WIRE-13・
-        /// Issue #1561）。`i16` 全域を表現する。
+        /// `ColumnMeta::Scalar{ty: SmallInt}`（`SMALLINT`／`INT2`。TABLE-30・WIRE-13）。
+        /// `i16` 全域を表現する。
         Int2,
-        /// `ColumnMeta::Scalar{ty: Integer}`（`INTEGER`。TABLE-13・TASK-196・
-        /// Issue #881・#903 レビュー指摘）。`i32` 全域を表現する。
+        /// `ColumnMeta::Scalar{ty: Integer}`（`INTEGER`。TABLE-13）。`i32` 全域を表現する。
         Int4,
         /// `ColumnMeta::Scalar{ty: BigInt}`（`BIGINT`。同上）。`i64` 全域を表現する。
         Int8,
@@ -537,7 +485,7 @@ wire_type_enum! {
         /// `ColumnMeta::Scalar{ty: Time}`（TABLE-32・WIRE-13・WIRE-14・Issue #1571）。
         /// テキスト表現は `HH:MM:SS[.ffffff]`、バイナリは 0 時起点マイクロ秒の 8 バイト BE。
         Time,
-        /// `ColumnMeta::Scalar{ty: TimestampTz}`（TABLE-33・WIRE-13・WIRE-14・Issue #1577）。
+        /// `ColumnMeta::Scalar{ty: TimestampTz}`（TABLE-33・WIRE-13・WIRE-14）。
         /// テキスト表現は offset 付き ISO 表記、バイナリは 2000-01-01 00:00:00 UTC 起点
         /// マイクロ秒の 8 バイト BE。
         TimestampTz,
@@ -871,11 +819,11 @@ impl WireType {
             | WireType::Float8
             | WireType::Bytea
             | WireType::Uuid
-            // `time` は 0 時起点 µs の 8 バイト BE（Issue #1571）。
+            // `time` は 0 時起点 µs の 8 バイト BE。
             | WireType::Time
-            // `timestamptz` は 2000-01-01 UTC 起点 µs の 8 バイト BE（Issue #1577）。
+            // `timestamptz` は 2000-01-01 UTC 起点 µs の 8 バイト BE。
             | WireType::TimestampTz
-            // `interval` は time i64・day i32・month i32 の 16 バイト BE（Issue #1583）。
+            // `interval` は time i64・day i32・month i32 の 16 バイト BE。
             | WireType::Interval => true,
             // `DATE`／`TIMESTAMP`／`JSON`／`JSONB` は WIRE-14 の非対応型のまま
             // fail-closed で `0A000` に拒否する。
@@ -1094,11 +1042,9 @@ pub(crate) fn column_wire_type(meta: &ColumnMeta) -> WireType {
 #[deny(clippy::wildcard_enum_match_arm)]
 fn scalar_wire_type(ty: &engine::catalog::ColumnType) -> WireType {
     match ty {
-        // `NUMERIC` 列（TABLE-13〔検討中〕・TASK-197、Issue #885）は値の実体が
-        // `Cell::Numeric`（`Decimal` の正規テキスト）であり、`supports_binary`
-        // が fail-closed に非対応とするのはバイナリ表現のみ。RowDescription／
-        // HTTP 応答の型メタデータ（OID 1700・`"numeric"`）自体はテキスト形式
-        // でも正しく公告できる（PR #1020 codex-review 指摘）。
+        // `NUMERIC` 列（TABLE-13〔検討中〕）は値の実体が `Cell::Numeric`（`Decimal` の正規テキスト）であり、
+        // `supports_binary` が fail-closed に非対応とするのはバイナリ表現のみ。RowDescription／HTTP 応答の
+        // 型メタデータ（OID 1700・`"numeric"`）自体はテキスト形式でも正しく公告できる。
         engine::catalog::ColumnType::Numeric { .. } => WireType::Numeric,
         // 以下は WIRE-13・TASK-200・Issue #895 の型写像表（本モジュール先頭
         // ドキュメント参照）。`ARRAY`・`ENUM` は専用 OID を持たない据え置き
@@ -1341,12 +1287,10 @@ fn record_cell_text(
 
 /// `Cell` の text フォーマット表現。`Null` は `None`（`DataRow` の -1 長へ写像）。
 ///
-/// `Cell::Integer` は `u64` 全域（`u64::MAX` を含む）を保持しうる。本モジュール
-/// は `id` 列を `numeric`（OID 1700, 型写像表参照）として公告しており、
-/// `numeric` の text 表現は符号無し10進整数をそのまま送出してよい（`int8` の
-/// ような signed 64bit 制約が無い）ため、`i64` への変換は行わず値域制限なく
-/// `to_string()` する（PR #210 レビュー指摘: 旧実装は `i64::try_from` で
-/// `i64::MAX` 超の正当な ID を `EncodeError`/`XX000` にしていた）。
+/// `Cell::Integer` は `u64` 全域（`u64::MAX` を含む）を保持しうる。本モジュールは `id` 列を `numeric`
+/// （OID 1700, 型写像表参照）として公告しており、`numeric` の text 表現は符号無し10進整数をそのまま送出してよい
+/// （`int8` のような signed 64bit 制約が無い）ため、`i64` への変換は行わず値域制限なく `to_string()` する
+/// （`i64::try_from` で変換すると `i64::MAX` 超の正当な ID が `EncodeError`/`XX000` になる）。
 ///
 /// 列の型に依存しない基本表現で、[`cell_to_text_for_column`] が `float4` 以外の
 /// 列で委譲する。
@@ -1370,10 +1314,9 @@ fn cell_to_text(
         // 呼び出し元 `cell_to_text_for_column` が先に `format_real` で処理する。
         Cell::Float(f) => Ok(Some(engine::scalar_float::format_double(*f))),
         Cell::Bool(b) => Ok(Some(if *b { "t".to_string() } else { "f".to_string() })),
-        // `INTEGER`／`BIGINT` 列の投影結果（Issue #881・TABLE-13・TASK-196）。
-        // `RowDescription` の OID 写像は `int4`／`int8`（Issue #903 レビュー指摘で
-        // 是正。`column_wire_type` 参照）で、10進テキスト表現はどちらの OID とも
-        // 一致するためここでは値そのものの変換のみ行う。
+        // `INTEGER`／`BIGINT` 列の投影結果（TABLE-13）。`RowDescription` の OID 写像は `int4`／`int8`
+        // （`column_wire_type` 参照）で、10進テキスト表現はどちらの OID とも一致するためここでは
+        // 値そのものの変換のみ行う。
         Cell::SignedInteger(v) => Ok(Some(v.to_string())),
         // ISO テキストへ整形する（`engine::datetime` が単一情報源。TABLE-13・
         // TASK-197、Issue #884。RowDescription の OID は `date`（1082）／
@@ -1417,35 +1360,22 @@ fn cell_to_text(
     }
 }
 
-/// `DataRow`（'D'）を `out` の末尾へ追記する（Issue #481。行ごとに新規
-/// `Vec<u8>` を確保していた旧 [`encode_data_row`] を、呼び出し元
-/// （`crate::response_buffer::ResponseBuffer` 経由の
-/// `crate::simple_query::respond_query_result`）が持つ 1 個のバッファへ
-/// 直接組み立てる形へ置き換えたもの。`row.cells` は呼び出し元の
+/// `DataRow`（'D'）を `out` の末尾へ追記する。呼び出し元
+/// （`crate::response_buffer::ResponseBuffer` 経由の `crate::simple_query::respond_query_result`）が持つ
+/// 1 個のバッファへ直接組み立て、行ごとに新規 `Vec<u8>` を確保しない。`row.cells` は呼び出し元の
 /// `QueryResult::columns` と同じ順序・同じ長さであることを engine 側が保証する
-/// （`sql::exec::execute_statement` の投影順。ポインタ: TASK-75・SQL-1〜4）。
+/// （`sql::exec::execute_statement` の投影順。ポインタ: SQL-1〜4）。
 ///
-/// 長さフィールド（フレーム先頭 4 バイト）は本体を書き終えるまで値が
-/// 定まらないため、まずプレースホルダを push してから最後に
-/// `out.get_mut` で backpatch する（`unwrap`/`[]` を使わない。取得できない
-/// ことは有り得ないが、regression で `out` の構造が壊れた場合に panic では
-/// なく `EncodeError` へ倒す）。
+/// 長さフィールド（フレーム先頭 4 バイト）は本体を書き終えるまで値が定まらないため、プレースホルダを push
+/// してから最後に `out.get_mut` で backpatch する（`unwrap`/`[]` を使わない。取得できないことは有り得ないが、
+/// `out` の構造が壊れた場合は panic ではなく `EncodeError` へ倒す）。
 ///
-/// **失敗時は `out` を呼び出し前の長さへ必ず `truncate` してから返す**
-/// （呼び出し元が完成済みフレームだけを送出できるようにするための契約。
-/// 部分フレームを絶対に残さない）。
+/// **失敗時は `out` を呼び出し前の長さへ必ず `truncate` してから返す**（呼び出し元が完成済みフレームだけを
+/// 送出できるようにするための契約。部分フレームを残さない）。
 ///
-/// 全列テキスト形式（format code 0）の薄いラッパーで、
-/// [`encode_data_row_body`] を「全列テキスト」の形式解決関数付きで呼ぶ
-/// （既存呼び出し元・テストとの互換のため残す。生成バイト列は完全に同一。
-/// WIRE-14・Issue #936）。
-///
-/// 呼び出しのたびに `formats` 用の `Vec<FormatCode>` を新規確保していた
-/// 旧実装（[`encode_data_row_into_with_formats`] 経由）は、結果行数に
-/// 比例したヒープ確保を発生させ「行ごとの `Vec<u8>` 確保を避ける」
-/// （Issue #481）の最適化を損なっていたため、形式コードを列インデックスから
-/// 直接解決する [`encode_data_row_body`] を共有する形へ変更した
-/// （codex-review 指摘・PR #998）。
+/// 全列テキスト形式（format code 0）・セッション TimeZone は UTC の薄いラッパーで、[`encode_data_row_body`] を
+/// 「全列テキスト」の形式解決関数付きで呼ぶ（WIRE-14）。形式コードは列インデックスから直接解決し、呼び出しごとに
+/// `formats` 用の `Vec<FormatCode>` を確保しない。
 pub fn encode_data_row_into(
     columns: &[ColumnMeta],
     row: &ResultRow,
@@ -1809,9 +1739,8 @@ pub fn encode_command_complete(tag: &str) -> Result<Vec<u8>, EncodeError> {
 
 /// `ReadyForQuery`（'Z'）。固定長 6 バイト（タグ 1 + 長さ 4 + トランザクション
 /// 状態 1）。`crate::handshake::write_ready_for_query` から使う唯一のレイアウト
-/// 実体（Issue #481。以前は同モジュール内にバイト列組み立てが個別に存在し、
-/// `crate::response_buffer::ResponseBuffer` へ他フレームと同じ形で積める
-/// フレームが無かった）。状態バイトは `status`（[`engine::sql::transaction::
+/// 実体（`crate::response_buffer::ResponseBuffer` へ他フレームと同じ形で積める）。
+/// 状態バイトは `status`（[`engine::sql::transaction::
 /// SessionTransaction::status`] が返す接続単位の明示トランザクション状態。
 /// SQL-31・TASK-221・WIRE-19）をそのまま `'I'`（idle）／`'T'`（in transaction）／
 /// `'E'`（failed transaction）へ写像する。呼び出し元が明示トランザクションを
@@ -1915,19 +1844,14 @@ pub fn encode_portal_suspended() -> [u8; 5] {
 /// 3 フィールドを `body` へ書き込む。フィールド終端（末尾の NUL）・フレーム化
 /// （`E` タグ・長さ）は呼び出し元が行う。
 ///
-/// `severity` は呼び出し元が明示的に決定した値をそのまま書き込む（本関数自身は
-/// `ErrorClass` 等から severity を判定しない）。接続を閉じる契約の分類
-/// （`ErrorClass::ConnectionLimitExceeded`＝`53300`）は `FATAL`、それ以外は
-/// `ERROR` を渡す契約（codex-review P1 指摘対応・PR #258。`crate::error_response`
-/// の呼び出し元が `severity_for` で決定し本関数へ渡す。写像を本関数側で持たせると
-/// `limits.rs::reject_too_many_connections` の独自実装〔`FATAL` 固定〕と分類の
-/// 判定基準が 2 箇所に分散するため、判定は呼び出し元に閉じる）。
+/// `severity` は呼び出し元が明示的に決定した値をそのまま書き込む（本関数自身は `ErrorClass` 等から severity を
+/// 判定しない）。接続を閉じる契約の分類（`ErrorClass::ConnectionLimitExceeded`＝`53300`）は `FATAL`、それ以外は
+/// `ERROR` を渡す（`crate::error_response` の呼び出し元が `severity_for` で決定する。写像を本関数側で持たせると
+/// `limits.rs::reject_too_many_connections` の独自実装〔`FATAL` 固定〕と判定基準が 2 箇所に分散するため、
+/// 判定は呼び出し元に閉じる）。
 ///
-/// [`encode_error_response`] と `crate::error_response::encode`（TASK-153・ERR-1。
-/// `ErrorClass` から severity/SQLSTATE を一元的に決定する横断写像）が共有する
-/// 唯一のレイアウト実体（codex-review Low 指摘対応・PR #101。以前は両者が同じ
-/// S/C/M 書き込みをそれぞれ自前で複製しており、フィールドレイアウト変更時に
-/// 乖離しうる状態だった）。crate 内に限り公開する。
+/// [`encode_error_response`] と `crate::error_response::encode`（`ErrorClass` から severity/SQLSTATE を一元的に
+/// 決定する横断写像）が共有する唯一のレイアウト実体。crate 内に限り公開する。
 pub(crate) fn push_s_c_m_fields(body: &mut Vec<u8>, severity: &str, sqlstate: &str, message: &str) {
     body.push(b'S');
     body.extend_from_slice(severity.as_bytes());
@@ -1967,15 +1891,12 @@ pub(crate) fn push_field(body: &mut Vec<u8>, tag: u8, value: &str) {
 /// `ErrorResponse`（'E'）を `S`/`C`/`M` の 3 フィールドのみ、severity `ERROR`
 /// 固定で組み立てる（`sqlstate`/`message`。他テナント・存在情報は含めない）。
 ///
-/// **本 crate の通常・緊急いずれの送出経路もこの関数は経由しない**
-/// （TASK-153・ERR-1・codex-review P1 指摘対応・PR #258）。`handshake.rs::
-/// write_error_response`・`crate::simple_query::build_emergency_response_bytes`
-/// はいずれも `crate::error_response::encode`（`ErrorClass` から severity・
-/// SQLSTATE を一元的に決定する横断写像。severity は分類ごとに変わりうるため、
-/// 本関数の `ERROR` 固定では `ErrorClass::ConnectionLimitExceeded` の `FATAL`
-/// 契約を表現できない）を使う。フィールド書き込みの実体
-/// （[`push_s_c_m_fields`]）は共有するため、`sqlstate`/`message` を直接受け取る
-/// 薄い公開 API として残す（severity を常に `ERROR` に固定できる用途向け）。
+/// **本 crate の通常・緊急いずれの送出経路もこの関数は経由しない**。`handshake.rs::
+/// write_error_response`・`crate::simple_query::build_emergency_response_bytes` はいずれも
+/// `crate::error_response::encode`（`ErrorClass` から severity・SQLSTATE を一元的に決定する横断写像。
+/// severity は分類ごとに変わりうるため、本関数の `ERROR` 固定では `ErrorClass::ConnectionLimitExceeded`
+/// の `FATAL` 契約を表現できない）を使う。フィールド書き込みの実体（[`push_s_c_m_fields`]）は共有するため、
+/// `sqlstate`/`message` を直接受け取る薄い公開 API として残す（severity を常に `ERROR` に固定できる用途向け）。
 ///
 /// フレーム長の算出は既存 encoder（[`encode_command_complete`] 等）と同じ
 /// `checked` 方式（[`frame_len`]）を使い、`as i32` によるオーバーフローを
@@ -2233,9 +2154,8 @@ mod tests {
 
     #[test]
     fn row_description_encodes_integer_and_bigint_columns_as_int4_int8() {
-        // Issue #903 レビュー指摘: `INTEGER`／`BIGINT` 列を一律 `text`（OID 25）
-        // で公告すると psql・ドライバ・ORM が整数列を文字列として扱ってしまう
-        // ため、`int4`（OID 23）／`int8`（OID 20）へ正しく写像することを固定する。
+        // `INTEGER`／`BIGINT` 列を一律 `text`（OID 25）で公告すると psql・ドライバ・ORM が整数列を
+        // 文字列として扱ってしまうため、`int4`（OID 23）／`int8`（OID 20）へ正しく写像することを固定する。
         let columns = vec![
             ColumnMeta::Scalar {
                 name: "n".to_string(),
@@ -2414,10 +2334,9 @@ mod tests {
 
     #[test]
     fn data_row_integer_cell_beyond_i64_max_encodes_as_decimal() {
-        // `id` 列は `numeric`（OID 1700）として公告するため（型写像表参照）、
-        // `i64::MAX` を超える正当な `u64` 行 ID も値域制限なくそのまま10進
-        // テキストで送出できる（PR #210 レビュー指摘: 旧実装は int8 前提で
-        // `EncodeError`/`XX000` にしていた）。
+        // `id` 列は `numeric`（OID 1700）として公告するため（型写像表参照）、`i64::MAX` を超える
+        // 正当な `u64` 行 ID も値域制限なくそのまま10進テキストで送出できる
+        // （`int8` 前提だと `EncodeError`/`XX000` になる）。
         let row = ResultRow {
             id: u64::MAX,
             score: 0.0,
@@ -2503,7 +2422,7 @@ mod tests {
         assert_eq!(msg, vec![b'I', 0, 0, 0, 4]);
     }
 
-    // --- encode_error_response（TASK-97・RECOVER-6、codex-review P1・PR #253 指摘対応）---
+    // --- encode_error_response（RECOVER-6）---
 
     #[test]
     fn error_response_contains_s_c_m_fields_and_terminator_only() {
@@ -2619,8 +2538,7 @@ mod tests {
 
     #[test]
     fn validate_binary_formats_rejects_formats_shorter_than_columns() {
-        // `.zip()` の共通部分のみ検査すると formats が短い（列数不足）場合に
-        // 素通りしてしまう（codex-review 指摘・Issue #936 PR #998）。
+        // `.zip()` の共通部分のみ検査すると formats が短い（列数不足）場合に素通りしてしまう。
         // 事前検査という契約どおり `08P01` で拒否する。
         let columns = vec![
             ColumnMeta::Scalar {
@@ -2950,13 +2868,10 @@ mod tests {
         assert_eq!(err.error_class().wire_code(), "0A000");
     }
 
-    /// `NUMERIC` 列（TABLE-13〔検討中〕・TASK-197、Issue #885）は値の実体が
-    /// `Cell::Numeric` であり、他の `Scalar` 列（`text` 固定）とは異なる
-    /// `WireType::Numeric`（OID 1700・`"numeric"`）を公告しなければならない
-    /// （PR #1020 codex-review 指摘。RowDescription の OID・
-    /// `pg_type_name()` の双方を固定する。バイナリ非対応は
-    /// `column_binary_support_matrix` 相当で別途保証されるためここでは
-    /// 対象外）。
+    /// `NUMERIC` 列（TABLE-13〔検討中〕）は値の実体が `Cell::Numeric` であり、他の `Scalar` 列
+    /// （`text` 固定）とは異なる `WireType::Numeric`（OID 1700・`"numeric"`）を公告しなければならない
+    /// （RowDescription の OID・`pg_type_name()` の双方を固定する。バイナリ非対応は
+    /// `column_binary_support_matrix` 相当で別途保証されるためここでは対象外）。
     #[test]
     fn numeric_scalar_column_wire_type_is_numeric_oid_1700_not_text() {
         let meta = ColumnMeta::Scalar {
@@ -3005,13 +2920,10 @@ mod tests {
         assert_eq!(sorted_names.len(), names.len(), "型名が重複している");
     }
 
-    /// `WireType::ALL` の要素数が [`WireType`] の variant 数（14）と一致する
-    /// ことを固定する（実測値の回帰検知が目的。`ALL` 自体は
-    /// [`wire_type_enum!`] マクロが enum 定義と同一の variant トークン列から
-    /// 生成するため、`ALL` への追加漏れは PR #1037 codex-review 指摘の是正で
-    /// 構造的に発生し得なくなった。このテストは「14 個という現在の想定数」
-    /// が変わったことを検知する回帰テストであり、`ALL` の網羅性そのものの
-    /// 保証はマクロが担う）。
+    /// `WireType::ALL` の要素数が [`WireType`] の variant 数（14）と一致することを固定する
+    /// （実測値の回帰検知が目的。`ALL` は [`wire_type_enum!`] マクロが enum 定義と同一の variant
+    /// トークン列から生成するため追加漏れは構造的に起きず、網羅性そのものの保証はマクロが担う。
+    /// このテストは「14 個」という想定数が変わったことを検知する）。
     #[test]
     fn wire_type_all_is_exhaustive() {
         assert_eq!(WireType::ALL.len(), 42);
@@ -3958,7 +3870,7 @@ mod tests {
         }
     }
 
-    /// Issue #1577: TIMESTAMPTZ は timestamptz（OID 1184・typlen 8）を公告し、text は UTC の
+    /// TIMESTAMPTZ は timestamptz（OID 1184・typlen 8）を公告し、text は UTC の
     /// ISO 形式、バイナリは 2000-01-01 UTC 起点 µs の 8 バイト BE で出す。範囲外は fail-closed。
     #[test]
     fn timestamptz_column_is_advertised_as_timestamptz_with_text_and_binary() {

@@ -1,26 +1,22 @@
 //! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--reranker`／`--rerank-window`／
-//! `--rerank-model`／`--rerank-tokenizer`／`--rerank-timeout-ms` の opt-in CLI 引数のパーサ
-//! （Issue #2142・#2144。ビヘイビア SEARCH-15 のポインタ。設計記録:
-//! `docs/design/rerank-wiring-policy.md` D1・D2・D5）。
+//! `--rerank-model`／`--rerank-tokenizer`／`--rerank-timeout-ms`／`--rerank-mmr-lambda` の opt-in CLI 引数の
+//! パーサ（SEARCH-15 のポインタ。設計記録: `docs/design/rerank-wiring-policy.md` D1・D2・D5）。
 //!
-//! `search_engine_opt`・`statement_timeout_opt` と同型の「プロセス起動時にのみ明示指定する
-//! 注入点」。語彙（`off`／`lexical`／`mmr`／`cross_encoder` の閉じた 4 語）はここで厳密一致
-//! だけで判定し（engine 側は `FromStr` を持たない）、窓幅・期限の範囲判定は engine の単一情報源
-//! （`validate_rerank_window`・`validate_rerank_timeout_ms`）に委ねる。解決結果は `main.rs` が
-//! bind・ユーザーストア読込より前に [`resolve`] で確定し、`EngineCore::with_rerank` へ 1 回だけ
-//! 注入する（セッション・SQL・NoSQL からは変更できない）。
+//! `search_engine_opt`・`statement_timeout_opt` と同型の「プロセス起動時にのみ明示指定する注入点」。
+//! 語彙（`off`／`lexical`／`mmr`／`cross_encoder` の閉じた 4 語）はここで厳密一致だけで判定し、窓幅・期限の
+//! 範囲判定は engine の単一情報源（`validate_rerank_window`・`validate_rerank_timeout_ms`）に委ねる。
+//! 解決結果は `main.rs` が bind・ユーザーストア読込より前に [`resolve`] で確定し、`EngineCore::with_rerank` へ
+//! 1 回だけ注入する（セッション・SQL・NoSQL からは変更できない）。
 //!
-//! `mmr` は Issue #2143 で解禁した（λ は `--rerank-mmr-lambda`。既定 0.5・範囲 `0..=1` は engine の
-//! [`engine::rerank::validate_mmr_lambda`] で判定し、書式は `^[0-9]+(\.[0-9]+)?$` の厳密な 10 進に
-//! 限る。`mmr` 以外での指定は起動エラー）。`cross_encoder`（Issue #2144）は
-//! `--rerank-model`／`--rerank-tokenizer`（必須）と `--rerank-timeout-ms`（`1..=60000`、既定
-//! 1000）を伴い、engine の `cross-encoder` feature 付きビルドでのみ受理する（無効ビルドでは
-//! 固定文言で起動拒否）。モデルのパス検証・サイズ上限・読み込みは engine の
-//! `onnx_cross_encoder_method` に一本化し、失敗は起動エラーにする。`off`（または未指定）
-//! のまま `--rerank-window` を指定する、`cross_encoder` 以外でモデル系フラグを指定する、
-//! 語彙外の値、範囲外・非数値・先頭 `+`・空白付きの値も fail-closed で起動エラー。
-//! エラー文に含めるのはフラグ名・入力値（窓幅・期限・λ のみ）・範囲だけで、パスとファイルの
-//! 中身は出さない。
+//! - `mmr`: λ は `--rerank-mmr-lambda`（既定 0.5。範囲 `0..=1` は [`engine::rerank::validate_mmr_lambda`] で判定し、
+//!   書式は `^[0-9]+(\.[0-9]+)?$` の厳密な 10 進に限る）。`mmr` 以外での指定は起動エラー
+//! - `cross_encoder`: `--rerank-model`／`--rerank-tokenizer`（必須）と `--rerank-timeout-ms`（`1..=60000`、既定
+//!   1000）を伴い、engine の `cross-encoder` feature 付きビルドでのみ受理する（無効ビルドは固定文言で起動拒否）。
+//!   モデルのパス検証・サイズ上限・読み込みは engine の `onnx_cross_encoder_method` に一本化し、失敗は起動エラー
+//!
+//! `off`（または未指定）での `--rerank-window`、`cross_encoder` 以外でのモデル系フラグ、語彙外の値、範囲外・
+//! 非数値・先頭 `+`・空白付きの値も fail-closed で起動エラー。エラー文に含めるのはフラグ名・入力値（窓幅・期限・
+//! λ のみ）・範囲だけで、パスとファイルの中身は出さない。
 
 use std::path::Path;
 
