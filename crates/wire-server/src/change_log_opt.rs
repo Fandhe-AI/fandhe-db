@@ -1,26 +1,22 @@
-//! `--change-log` 系 CLI 引数の受理判定と起動時の固定文言（Issue #3067・#3069・#2167・親 #2166／#2164・
-//! RECOVER-14 ポインタ。設計は `docs/design/change-log-pitr.md` の D8・D11・D6）。
+//! `--change-log` 系 CLI 引数の受理判定と起動時の固定文言（RECOVER-14。設計は
+//! `docs/design/change-log-pitr.md` の D8・D11・D6）。
 //!
-//! 永続変更ログ（増分バックアップ・PITR の土台）は opt-in の値なしスイッチ `--change-log` で有効にする
-//! （`main.rs` の `open_engine_core_with_change_log` が engine の `Storage::enable_change_log` へ結線）。
+//! 永続変更ログ（増分バックアップ・PITR の土台）は opt-in の値なしスイッチ `--change-log` で有効にする。
 //! 本ファイルの責務は untrusted な CLI 文字列を検証済みの設定に変換するところまで:
 //!
 //! - `--change-log`: 値なしスイッチ。値は読まず・echo しない。重複指定は last-wins にせず拒否する
-//! - `--change-log-archive-dir <dir>`: アーカイブ先（既存のディレクトリ）。指定するとセグメントの書き出しを
-//!   常駐スレッド（`change_log_archive`）が周期的に行う。`--change-log` なしは起動拒否
-//! - `--change-log-retain-records <n>`: アーカイブ済みのレコードのうち新しい `n` 件を DB に残して、より古い
-//!   ものを刈り込む。指定しなければ刈り込まない（既定）。`--change-log-archive-dir` なしは起動拒否
-//! - `--change-log-archive-interval-secs <n>`: 書き出しの周期（秒）。`--change-log-archive-dir` なしは起動拒否
-//! - `--change-log-max-unarchived-bytes <n>`・`--change-log-max-unarchived-records <n>`: 未アーカイブの変更ログ量の
-//!   上限（1 以上。Issue #3091・RECOVER-14 (2) ポインタ）。超過すると利用者の書き込みを `54000` で拒否し、
-//!   アーカイブが進めば再開する。`--change-log-archive-dir` なしは起動拒否。アーカイブ先を指定した起動では
+//! - `--change-log-archive-dir <dir>`: アーカイブ先（既存のディレクトリ）。セグメントの書き出しを
+//!   常駐スレッド（`change_log_archive`）が周期的に行う
+//! - `--change-log-retain-records <n>`: アーカイブ済みのうち新しい `n` 件を DB に残して古いものを刈り込む（未指定なら刈り込まない）
+//! - `--change-log-archive-interval-secs <n>`: 書き出しの周期（秒）
+//! - `--change-log-max-unarchived-bytes <n>`・`--change-log-max-unarchived-records <n>`: 未アーカイブの変更ログ量の上限
+//!   （1 以上）。超過すると利用者の書き込みを `54000` で拒否し、アーカイブが進めば再開する。アーカイブ先を指定した起動では
 //!   バイト上限に実装既定値（[`DEFAULT_MAX_UNARCHIVED_BYTES`]。spec 由来ではない）を適用する
-//! - `change-log-verify` サブコマンド: アーカイブの欠落・改ざんの検査（[`parse_verify`]）
-//! - `change-log-disable` サブコマンド: 停止中の DB の変更ログの無効化（[`parse_disable`]。Issue #3093・D13）
+//! - `change-log-verify`（[`parse_verify`]）・`change-log-disable`（[`parse_disable`]）: アーカイブの検査・停止中 DB の変更ログ無効化
 //!
-//! 重複指定・不正値・組み合わせの不備は起動拒否で、エラー文は固定の英語（パス・値を含まない）。
-//! 一度有効にした DB をフラグなしで起動すると、レコードが欠けたまま世代が進む（LSN の欠落）ため、
-//! 起動を [`REQUIRED_MESSAGE`] で拒否する（fail-closed。engine も同じ状態の書き込みを `54000` で拒否する）。
+//! 起動拒否: 重複指定・不正値・前提の欠落（`--change-log-archive-dir` は `--change-log` なし、他の `--change-log-*` は
+//! `--change-log-archive-dir` なし）。エラー文は固定の英語（パス・値を含まない）。一度有効にした DB をフラグなしで起動すると
+//! LSN の欠落になるため、起動を [`REQUIRED_MESSAGE`] で拒否する（fail-closed。engine も同じ状態の書き込みを `54000` で拒否する）。
 
 use std::path::{Component, PathBuf};
 use std::time::Duration;

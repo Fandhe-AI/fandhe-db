@@ -1,24 +1,22 @@
 //! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--hnsw-scope`
-//! CLI 引数の閉じた語彙パーサ（Issue #1065・オーナー判断 2026-09-28）。
+//! CLI 引数の閉じた語彙パーサ。
 //!
-//! `--durability`（`durability_opt`）・`--search-engine`（`search_engine_opt`）と
-//! 同型の「プロセス起動時にのみ明示指定する注入点」であり、
-//! `engine::search_engine::HnswScope`（HNSW opt-in 時に HNSW 経路を使う
-//! テーブルの範囲。`engine::core::EngineCore::with_hnsw_scope` へ渡す）へ
-//! untrusted な CLI 文字列から到達する唯一の入口を本モジュールに置く。
+//! `--durability`（`durability_opt`）・`--search-engine`（`search_engine_opt`）と同型の注入点で、
+//! `engine::search_engine::HnswScope`（HNSW opt-in 時に HNSW 経路を使うテーブルの範囲。
+//! `EngineCore::with_hnsw_scope` へ渡す）へ untrusted な CLI 文字列から到達する唯一の入口を
+//! 本モジュールに置く。
 //!
 //! - `all`（既定）: HNSW opt-in 時は全テーブル HNSW（`USING hnsw` 宣言は
-//!   カタログへ記録されるだけで経路を変えない。宣言導入前と同一の挙動）
+//!   カタログへ記録されるだけで経路を変えない）
 //! - `declared`: `CREATE INDEX ... USING hnsw` を宣言したテーブルだけ HNSW、
 //!   未宣言テーブルは厳密（brute-force）
 //!
-//! HNSW opt-in（`--search-engine hnsw*`）が無効な構成では値は参照されず
-//! （全テーブル厳密のまま）、組合せによる起動エラーにもしない（オーナー判断:
-//! opt-in 無効時は scope は無関係）。判定の詳細は `docs/design/
-//! index-declaration-effects.md`「HNSW（テーブル単位）」参照。
+//! HNSW opt-in（`--search-engine hnsw*`）が無効な構成では値は参照されず（全テーブル厳密のまま）、
+//! 組合せによる起動エラーにもしない。判定の詳細は `docs/design/index-declaration-effects.md`
+//! 「HNSW（テーブル単位）」参照。
 //!
-//! `HnswScope` に variant が追加される場合は本モジュールの [`TOKENS`]・
-//! [`parse`]・[`token_for`] の `match` を明示的に更新する契約とする。
+//! `HnswScope` に variant が追加される場合は本モジュールの [`TOKENS`]・[`parse`]・[`token_for`] の
+//! `match` を明示的に更新する契約とする。
 
 use engine::search_engine::HnswScope;
 

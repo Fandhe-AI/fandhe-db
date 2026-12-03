@@ -1,31 +1,23 @@
 //! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--max-dml-affected-rows`・
-//! `--max-insert-rows` opt-in CLI 引数のパーサ（Issue #997）。あわせて
-//! `--batch-max-files`（Issue #1166。`batch_limits.max_files_per_batch`。
-//! 優先順位は CLI 明示 > 環境変数 `FANDHE_DB_BATCH_MAX_FILES` > 既定 64）の
-//! 解決 [`resolve_batch_limits`] も本モジュールが担う。
+//! `--max-insert-rows` opt-in CLI 引数のパーサ。あわせて `--batch-max-files`
+//! （`batch_limits.max_files_per_batch`。優先順位は CLI 明示 > 環境変数
+//! `FANDHE_DB_BATCH_MAX_FILES` > 既定 64）の解決 [`resolve_batch_limits`] も本モジュールが担う。
 //!
-//! オーナー判断の改訂（2026-09-27、前回のオーナー判断を置き換え）: 汎用 RDB
-//! （PostgreSQL 等）の挙動に合わせ、述語形 UPDATE／DELETE の 1 文あたり影響行数
-//! 上限・複数行 `VALUES` の 1 文あたり行数上限は**既定で無効（上限なし）**と
-//! する。プロセス全体に対して起動時 CLI フラグで明示指定した場合のみ有効に
-//! なる（セッション・テナント単位の設定は対象外）。資源上限は既存の
-//! SQL 文長上限・1 文あたり総走査行数上限（`engine::tenant::MAX_SCANNED_ROWS`。
-//! `--max-scanned-rows` で下げる方向のみ設定可、既定はハード上限。
-//! `scan_limits_opt`）で引き続き担保する
-//! （[`engine::sql::parser::DmlLimits`] ドキュメント・`docs/design/
-//! predicate-dml-exec.md` §6 参照）。
+//! 汎用 RDB（PostgreSQL 等）の挙動に合わせ、述語形 UPDATE／DELETE の 1 文あたり影響行数上限・
+//! 複数行 `VALUES` の 1 文あたり行数上限は**既定で無効（上限なし）**で、起動時 CLI フラグで
+//! 明示指定した場合のみプロセス全体で有効になる（セッション・テナント単位の設定は対象外）。
+//! 資源上限は SQL 文長上限・1 文あたり総走査行数上限（`engine::tenant::MAX_SCANNED_ROWS`。
+//! `--max-scanned-rows` で下げる方向のみ設定可。`scan_limits_opt`）で担保する
+//! （[`engine::sql::parser::DmlLimits`]・`docs/design/predicate-dml-exec.md` §6 参照）。
 //!
-//! `--durability`（`durability_opt`）・`--search-engine`（`search_engine_opt`）と
-//! 同型の「プロセス起動時にのみ明示指定する注入点」。数値の妥当な範囲
-//! （`MIN_DML_ROW_LIMIT..=MAX_DML_ROW_LIMIT`）の判定は engine 側の単一情報源
-//! [`engine::sql::parser::validate_dml_row_limit`] に委ね、本モジュールは
-//! untrusted な CLI 文字列を厳密パースして渡すのみ（`search_engine_opt::
-//! parse_strict_decimal` と同じ「先頭 `+`・空白・全角数字を弾く」方針。
-//! 各モジュールが独立した小さい下請けを持つ既存の流儀を踏襲し、共有ヘルパー
-//! モジュールへの切り出しは行わない）。
+//! `--durability`（`durability_opt`）・`--search-engine`（`search_engine_opt`）と同型の注入点。
+//! 数値の妥当な範囲（`MIN_DML_ROW_LIMIT..=MAX_DML_ROW_LIMIT`）の判定は engine 側の単一情報源
+//! [`engine::sql::parser::validate_dml_row_limit`] に委ね、本モジュールは untrusted な CLI 文字列を
+//! 厳密パースして渡すのみ（`search_engine_opt::parse_strict_decimal` と同じ「先頭 `+`・空白・
+//! 全角数字を弾く」方針）。
 //!
-//! `main.rs` の引数走査ループは他の閉じた語彙フラグ（`--search-engine` 等）と
-//! 同じ理由で 2 回目以降の指定を fail-closed に拒否する（last-wins にしない）。
+//! `main.rs` の引数走査ループは他の閉じた語彙フラグ（`--search-engine` 等）と同じ理由で
+//! 2 回目以降の指定を fail-closed に拒否する（last-wins にしない）。
 
 use engine::sql::parser::{DmlLimits, PartitionedDmlLimits};
 use std::num::NonZeroUsize;
@@ -236,13 +228,13 @@ fn parse_limit(flag: &str, raw: &str) -> Result<NonZeroUsize, String> {
     engine::sql::parser::validate_dml_row_limit(value).map_err(|e| format!("{flag}: {e}"))
 }
 
-/// `--max-dml-affected-rows`／`--max-insert-rows` の未パース値（Issue #997）から
+/// `--max-dml-affected-rows`／`--max-insert-rows` の未パース値から
 /// [`DmlLimits`] を解決する。純関数として切り出し、`std::env::args()` を直接
 /// 読まずに単体テストできるようにする（`resolve_durability`・`resolve_surface`
 /// と同じ流儀）。`raw` がいずれも `None`（フラグ未指定）は
 /// `DmlLimits { max_affected_rows: None, max_insert_rows_per_statement: None }`
-/// （既定・上限なし。オーナー判断の改訂 2026-09-27）、範囲外・不正値は
-/// いずれも `Err`（fail-closed。既定へ黙って読み替えない）。
+/// （既定・上限なし）、範囲外・不正値はいずれも `Err`
+/// （fail-closed。既定へ黙って読み替えない）。
 pub fn resolve(
     max_affected_rows_raw: Option<&str>,
     max_insert_rows_raw: Option<&str>,
@@ -264,17 +256,16 @@ pub fn resolve(
 /// 行の形の一括投入（複数行 `VALUES`・UPSERT・NoSQL `rows[]`・COPY FROM）の行数は、
 /// 本モジュールの `max_insert_rows_per_statement`（`Some` のときのみ判定）に加え、
 /// 独立した別上限 `engine::batch_limits::BatchLimits::max_batch_chunks`（④。既定
-/// 4096。1 行 = 1 チャンク）でも判定される。`max_files_per_batch`（①）は Issue
-/// #3308・#3309 以降ファイル形の一括投入にだけ効き、行の形には効かないため、実効行数
-/// 上限は「`--max-insert-rows`（指定時）と ④ の小さい方」である。
-/// `--max-insert-rows` が ④ を超えると引き上げが黙って無効化されるため（codex-review
-/// P1 指摘・PR #1122）、`--max-insert-rows` を**明示指定**した場合に限り起動ログへ
-/// 英語の `WARNING` 行を出す（`--durability none` と同じ「明示選択した非既定値の
-/// 安全上の含意を見落とさせない」設計判断。エラーにはしない）。`None`（未指定・既定）
-/// の場合は警告しない。文長・トークン数・1 メッセージの上限は列数に依存し見積もれない
-/// ため警告の対象外（README 参照）。`batch_limits` には main.rs が
-/// `EngineCore::with_batch_limits` へ渡すのと**同じ解決済みの値**を渡すこと
-/// （Issue #3310 で ① を判定から外した）。
+/// 4096。1 行 = 1 チャンク）でも判定される。`max_files_per_batch`（①）はファイル形の
+/// 一括投入にだけ効き、行の形には効かないため、実効行数上限は
+/// 「`--max-insert-rows`（指定時）と ④ の小さい方」である。
+/// `--max-insert-rows` が ④ を超えると引き上げが黙って無効化されるため、
+/// `--max-insert-rows` を**明示指定**した場合に限り起動ログへ英語の `WARNING` 行を出す
+/// （`--durability none` と同じ「明示選択した非既定値の安全上の含意を見落とさせない」
+/// 設計判断。エラーにはしない）。`None`（未指定・既定）の場合は警告しない。文長・
+/// トークン数・1 メッセージの上限は列数に依存し見積もれないため警告の対象外
+/// （README 参照）。`batch_limits` には main.rs が `EngineCore::with_batch_limits` へ
+/// 渡すのと**同じ解決済みの値**を渡すこと。
 pub fn insert_rows_cap_warning(
     limits: &DmlLimits,
     batch_limits: &engine::batch_limits::BatchLimits,
@@ -672,7 +663,7 @@ mod tests {
 
     #[test]
     fn insert_rows_cap_warning_ignores_files_cap() {
-        // ① が小さくても警告は出ない（回帰: 旧実装は 100 > 64 で警告していた）。
+        // ① が小さくても警告は出ない（① は警告の判定に使わない）。
         let batch_limits = engine::batch_limits::BatchLimits {
             max_files_per_batch: 64,
             max_batch_chunks: 4096,

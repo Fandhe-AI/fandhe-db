@@ -36,11 +36,10 @@ pub const RECOMMENDED_PARAMS: Params = Params {
     p_cost: 1,
 };
 
-/// `m_cost_kib` の上限（256 MiB）。旧上限（2 GiB）は「範囲内の構文的に正しい PHC」
-/// でのログイン試行 1 回が数百 MiB 〜 2 GiB を一括確保しうる値で、確保失敗時は
-/// abort に至りうる／同時ログイン試行が重なるだけでプロセス全体を圧迫しうる
-/// （review 指摘）。[`RECOMMENDED_PARAMS`]（OWASP 推奨・約 19 MiB）の十数倍程度を
-/// 目安に引き下げ、1 回の確保を数百 MiB 級に抑える。
+/// `m_cost_kib` の上限（256 MiB）。上限が高いと「範囲内の構文的に正しい PHC」での
+/// ログイン試行 1 回が数百 MiB 〜 GiB 級を一括確保し、確保失敗時の abort や同時ログイン
+/// 試行によるプロセス圧迫を招く。[`RECOMMENDED_PARAMS`]（OWASP 推奨・約 19 MiB）の
+/// 十数倍程度に抑え、1 回の確保を数百 MiB 級にする。
 pub const MAX_M_COST_KIB: u32 = 256 * 1024;
 /// `t_cost`（パス数）の上限。CPU 時間の異常な引き伸ばしを防ぐ。
 pub const MAX_T_COST: u32 = 64;
@@ -62,7 +61,7 @@ pub const MAX_TOTAL_WORK_KIB: u64 =
 /// `verify_phc` はそれをそのまま `hash_raw` の `out_len` として渡す。上限がないと、
 /// 認証試行のたびに [`h_prime`]（可変長ハッシュ関数。`out_len` に比例した `Vec` を
 /// 確保して繰り返しハッシュする）へ大きな出力長を渡し続けることになり、m_cost と
-/// 同様にメモリ/CPU を消費し続ける経路になる（review 指摘）。生成形式の 2 倍の余裕
+/// 同様にメモリ/CPU を消費し続ける経路になる。生成形式の 2 倍の余裕
 /// （64 バイト）を上限とし、これを超える PHC は起動時に fail-closed で拒否する。
 pub const MAX_HASH_LEN: usize = 64;
 
@@ -70,7 +69,7 @@ pub const MAX_HASH_LEN: usize = 64;
 /// のは 16 バイトだが、salt も hash と同じく decode 後の untrusted 値であり、
 /// `compute_h0` は認証試行のたびに `salt.len()` に比例した `Vec` を確保する
 /// （`hash_raw` の呼び出し経路上、salt 長を検証せずに通すと hash 長と同じ形の
-/// リソース消費経路になる。review 指摘）。[`MAX_HASH_LEN`] と同じ 64 バイトを
+/// リソース消費経路になる）。[`MAX_HASH_LEN`] と同じ 64 バイトを
 /// 上限とし、これを超える PHC は起動時に fail-closed で拒否する。
 ///
 /// [`generate_salt`]: super::generate_salt
@@ -80,7 +79,7 @@ pub const MAX_SALT_LEN: usize = 64;
 /// `hash_raw` は最大 [`MAX_M_COST_KIB`]（256 MiB）を確保しうるため、上限なしに
 /// 同時実行を許すと、最大同時接続数（`limits::MAX_CONNECTIONS` の既定値）
 /// に比例して理論上 64 接続 × 256 MiB = 16 GiB の同時確保が起こりうる
-/// （review 指摘）。最悪ケースの累積メモリ = `MAX_CONCURRENT_ARGON2_KDF` ×
+/// 。最悪ケースの累積メモリ = `MAX_CONCURRENT_ARGON2_KDF` ×
 /// `MAX_M_COST_KIB`（8 × 256 MiB = 2 GiB）に抑える。上限超過時は
 /// [`Argon2KdfSemaphore::acquire`] がブロッキング待機する（公平性は問わない
 /// 簡素な実装でよい。認証は 1 接続あたり 1 回のみで再試行させない契約
@@ -90,7 +89,7 @@ pub const MAX_SALT_LEN: usize = 64;
 /// テスト等、任意の `Params` を渡しうる経路）を対象にした理論上の最悪値。
 /// `auth::verify` の認証パス限定では、`UserStore::load_from_file` が
 /// `RECOMMENDED_PARAMS`（m ≈ 19 MiB）への完全一致以外のレコードを起動時に
-/// 拒否する（P0 review 指摘: タイミング側チャネル対策）ため、実際の最悪ケースは
+/// 拒否する（タイミング側チャネル対策）ため、実際の最悪ケースは
 /// 8 × 19 MiB ≈ 152 MiB に収まる。
 pub const MAX_CONCURRENT_ARGON2_KDF: usize = 8;
 
@@ -707,7 +706,7 @@ pub fn encode_phc(password: &[u8], salt: &[u8], params: &Params) -> Result<Strin
 /// 構築すると構築時に 1 回・照合時（`verify_phc`）にもう 1 回、合計 2 回分の
 /// Argon2id 計算コストがかかり、コールドスタート直後の未知ユーザー試行だけ実ユーザー
 /// の失敗経路（`verify_phc` 1 回分）の約 2 倍のコストになってタイミング均一性が
-/// 崩れる（review 指摘）。本関数はハッシュ計算を行わないため、ダミー PHC の構築自体は
+/// 崩れる。本関数はハッシュ計算を行わないため、ダミー PHC の構築自体は
 /// 無視できるコストで済み、実際の Argon2id 計算は照合時の 1 回のみになる。
 pub fn synthesize_phc_without_hashing(params: &Params, salt: &[u8], hash: &[u8]) -> String {
     format!(
@@ -766,20 +765,17 @@ pub fn parse_phc(phc: &str) -> Result<(Params, Vec<u8>, Vec<u8>), Argon2Error> {
     // `hash_raw` は RFC 9106 の H'（可変長ハッシュ）呼び出し前提として `out_len >= 4`
     // を要求する（下記 `out_len < 4` チェック参照）。この下限を decode 後の hash
     // フィールドにも起動時（`auth.rs::load_from_file`）に適用しないと、3 バイト以下に
-    // decode される構文的に正しい PHC が load 時には通過し、`verify_phc` 呼び出し
-    // （毎回の認証試行時）で `hash_raw` が `InvalidParam` を返し続けて恒久的な
-    // ログイン不能を招く（fail-closed だが検出が遅すぎるレビュー指摘）。
+    // decode される構文的に正しい PHC が load 時には通過し、`verify_phc`（毎回の認証
+    // 試行時）で `hash_raw` が `InvalidParam` を返し続けて恒久的なログイン不能を招く
+    // （fail-closed だが検出が遅すぎる）。
     //
-    // salt は RFC 9106 §3.1 の推奨下限（8 バイト以上）に加え上限（[`MAX_SALT_LEN`]）
-    // も decode 後に検証する。空 salt だけを拒否していると、8 バイト未満の弱い salt
-    // を含む構文的に正しい PHC が起動時ロードを通過してしまう（review 指摘）。上限が
-    // ないと、`compute_h0` が認証試行のたびに `salt.len()` に比例した `Vec` を
-    // 確保し続ける（hash と同じ形のリソース消費経路。review 指摘）。
+    // salt は RFC 9106 §3.1 の推奨下限（8 バイト以上）に加え上限（[`MAX_SALT_LEN`]）も
+    // decode 後に検証する。下限がないと弱い salt を含む PHC が起動時ロードを通過し、上限が
+    // ないと `compute_h0` が認証試行のたびに `salt.len()` に比例した `Vec` を確保し続ける。
     //
     // hash も下限（4 バイト）に加え上限（[`MAX_HASH_LEN`]）を検証する。上限がないと
-    // 巨大な hash フィールドを持つ構文的に正しい PHC が起動時ロードを通過し、
-    // 認証試行のたびに `hash_raw`/`h_prime` が大きな出力バッファを確保し続ける
-    // （review 指摘。m_cost 同様のリソース消費経路）。
+    // 巨大な hash フィールドを持つ PHC が起動時ロードを通過し、認証試行のたびに
+    // `hash_raw`/`h_prime` が大きな出力バッファを確保し続ける（m_cost 同様のリソース消費経路）。
     if salt.len() < 8 || salt.len() > MAX_SALT_LEN || hash.len() < 4 || hash.len() > MAX_HASH_LEN {
         return Err(Argon2Error::MalformedPhc);
     }
@@ -889,7 +885,7 @@ mod tests {
         );
     }
 
-    /// レビュー指摘の再現ケース: 構文的には正しいが hash フィールドが decode 後
+    /// 構文的には正しいが hash フィールドが decode 後
     /// 4 バイト未満の PHC を `parse_phc` 単体で拒否すること。salt は下限（8 バイト）
     /// 以上の有効値にし、hash 長のチェックだけを分離してピン留めする
     /// （`auth.rs::load_from_file_rejects_hash_shorter_than_4_bytes` は
@@ -903,7 +899,7 @@ mod tests {
         assert_eq!(parse_phc(&phc), Err(Argon2Error::MalformedPhc));
     }
 
-    /// レビュー指摘の再現ケース: 構文的には正しいが salt フィールドが decode 後
+    /// 構文的には正しいが salt フィールドが decode 後
     /// RFC 9106 §3.1 の推奨下限（8 バイト）未満の PHC を `parse_phc` 単体で
     /// 拒否すること。hash は下限（4 バイト）以上の有効値にし、salt 長のチェックだけを
     /// 分離してピン留めする。
@@ -915,7 +911,7 @@ mod tests {
         assert_eq!(parse_phc(&phc), Err(Argon2Error::MalformedPhc));
     }
 
-    /// レビュー指摘の再現ケース: hash フィールドが decode 後 [`MAX_HASH_LEN`]
+    /// hash フィールドが decode 後 [`MAX_HASH_LEN`]
     /// （64 バイト）を超える PHC を `parse_phc` 単体で拒否すること。salt は下限以上の
     /// 有効値にし、hash 上限のチェックだけを分離してピン留めする。
     #[test]
@@ -936,7 +932,7 @@ mod tests {
         assert!(parse_phc(&phc).is_ok());
     }
 
-    /// レビュー指摘の再現ケース: salt フィールドが decode 後 [`MAX_SALT_LEN`]
+    /// salt フィールドが decode 後 [`MAX_SALT_LEN`]
     /// （64 バイト）を超える PHC を `parse_phc` 単体で拒否すること。hash は下限以上
     /// 上限以下の有効値にし、salt 上限のチェックだけを分離してピン留めする。
     #[test]
@@ -970,8 +966,7 @@ mod tests {
         );
     }
 
-    /// レビュー指摘: `MAX_M_COST_KIB` を 2 GiB から 256 MiB へ引き下げた回帰確認。
-    /// 旧上限では許容されていた値が新上限で拒否されること。
+    /// `MAX_M_COST_KIB` を 1 超える `m_cost_kib` が拒否されること。
     #[test]
     fn validate_params_rejects_m_cost_above_reduced_ceiling() {
         let params = Params {
@@ -985,7 +980,7 @@ mod tests {
         );
     }
 
-    /// レビュー指摘: `m_cost_kib` 単体は上限内でも、`t_cost` との積が
+    /// `m_cost_kib` 単体は上限内でも、`t_cost` との積が
     /// `MAX_TOTAL_WORK_KIB` を超える組み合わせを拒否すること。
     #[test]
     fn validate_params_rejects_total_work_above_ceiling() {
@@ -1022,12 +1017,11 @@ mod tests {
         assert_eq!(validate_params(&params), Ok(()));
     }
 
-    /// レビュー指摘: RFC 9106 KAT（m=32, p=4 → seg_len=2）は `fill_segment` の
-    /// data-independent アドレッシングにおける `i % 128 == 0` のアドレスブロック
-    /// 再生成分岐（seg_len > 128 で複数回踏む経路。本番 `RECOMMENDED_PARAMS` 相当）を
-    /// 通過しない。m=576, p=1 → seg_len=144(>128) の round-trip 検証でこの分岐を
-    /// カバーする（数値 KAT ではなく、暗号処理が完走し一致・不一致を正しく判定する
-    /// ことを確認する機能テスト）。
+    /// RFC 9106 KAT（m=32, p=4 → seg_len=2）は `fill_segment` の data-independent
+    /// アドレッシングにおける `i % 128 == 0` のアドレスブロック再生成分岐（seg_len > 128 で
+    /// 複数回踏む経路。本番 `RECOMMENDED_PARAMS` 相当）を通過しない。m=576, p=1 →
+    /// seg_len=144(>128) の round-trip 検証でこの分岐をカバーする（数値 KAT ではなく、
+    /// 暗号処理が完走し一致・不一致を正しく判定することを確認する機能テスト）。
     #[test]
     fn hash_raw_covers_large_seg_len_address_block_regeneration() {
         let params = Params {
@@ -1057,7 +1051,7 @@ mod tests {
         }
     }
 
-    /// レビュー指摘の再現ケース: `hash_raw` を要求上限（[`MAX_CONCURRENT_ARGON2_KDF`]）
+    /// `hash_raw` を要求上限（[`MAX_CONCURRENT_ARGON2_KDF`]）
     /// より多いスレッドから同時に呼んでも、実際に計算資源を確保している同時実行数が
     /// 上限を超えないこと。[`peak_concurrent_kdf_for_test`] のカウンタ計装で検証する
     /// （タイミング依存を避けるため、上限を「超えない」ことのみを厳密にアサートし、
