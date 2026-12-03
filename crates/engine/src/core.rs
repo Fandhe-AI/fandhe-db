@@ -7390,13 +7390,12 @@ impl EngineCore {
             // Issue #3827・#3828: `UPDATE ... FROM`・`DELETE ... USING` も同じ扱い。DDL の前に Parse した文は同じ Tx で作る表・足す列を解決できず基準が
             // 無いことがあるが、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`RETURNING` つきは `0A000`）。
             None if insert_select_writer.is_some()
-                && matches!(
+                && (matches!(
                     reparsed.dummy_parsed,
                     ParsedSql::InsertSelect(_)
                         | ParsedSql::UpdateFrom(_)
                         | ParsedSql::DeleteUsing(_)
-                        | ParsedSql::Merge(_)
-                )
+                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some())
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ

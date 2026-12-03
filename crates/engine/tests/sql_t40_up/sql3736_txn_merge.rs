@@ -1275,3 +1275,33 @@ fn three_tenants_do_not_cross_through_extended_merge() {
     assert_eq!(results[0], results[2]);
     assert_eq!(results[1], results[3]);
 }
+
+// Issue #3829: 一時表を持つセッションでも、永続 MERGE（`RETURNING` 無し）は DDL の前に Parse した文の再解決を
+// 基準なしで通す（`SessionRouted` の永続側の包みを外して MERGE と判定する）。
+#[test]
+fn extended_merge_parsed_before_ddl_passes_in_session_with_temp_table() {
+    let (core, _g) = new_core("sql3829-temp-session");
+    seed(&core);
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    auto_ok(
+        &core,
+        "alice",
+        &mut s,
+        "CREATE TEMP TABLE tmp_m (id BIGINT)",
+    );
+    // Tx の外で Parse した文は基準列を持たない（write txn が無い）。
+    let prepared = Arc::new(
+        core.parse_sql_prepared_with_declared_in_session(
+            &s,
+            "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body",
+            &[],
+        )
+        .expect("parse"),
+    );
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    let o = ext_exec(&core, &mut s, &mut txn, &prepared).expect("must not hit cached-plan 0A000");
+    assert_eq!(affected(o), 2);
+}
