@@ -210,11 +210,18 @@ impl ExecutorState {
     }
 
     /// 期限が来ていない項目のうち最も早い期限。
+    /// 容量に余地が無く展開できない未展開項目の期限は数えない（数えると待機が 0 になり空回りする）。
     fn next_due(&self) -> Option<Instant> {
+        let expandable = self.load() + MAX_MARK_PAGE <= MAX_PENDING_JOBS;
         self.jobs
             .iter()
             .map(|j| j.not_before)
-            .chain(self.batches.iter().map(|b| b.not_before))
+            .chain(
+                self.batches
+                    .iter()
+                    .filter(move |_| expandable)
+                    .map(|b| b.not_before),
+            )
             .chain(self.transitions.iter().map(|t| t.not_before))
             .min()
     }
@@ -443,23 +450,21 @@ impl EngineCore {
             Ok(p) => p,
             Err(()) => {
                 st.log(LOG_SCAN_FAILED);
-                // 一時障害で印を取りこぼさないよう、上限までバックオフ付きで保持して再試行する。
-                // 上限を超えたら捨てる（印は待ちのまま残り、次の enqueue・再起動後の再開が拾う）。
+                // 一時障害で印を取りこぼさないよう、成功するまでバックオフ（上限で固定）付きで保持する。
+                // 走査は評価ジョブの再試行上限の対象にしない（回復後に Pending の印を処理できるようにする）。
                 let attempts = batch.attempts.saturating_add(1);
-                if attempts <= self.materialization_job_limits.max_retries {
-                    let mut again = batch;
-                    again.attempts = attempts;
-                    again.not_before = due_after(
-                        Instant::now(),
-                        self.materialization_job_limits.backoff_after(attempts),
-                    );
-                    let dup = st
-                        .batches
-                        .iter()
-                        .any(|b| b.name == again.name && b.generation == again.generation);
-                    if !dup {
-                        st.batches.push_back(again);
-                    }
+                let mut again = batch;
+                again.attempts = attempts;
+                again.not_before = due_after(
+                    Instant::now(),
+                    self.materialization_job_limits.backoff_after(attempts),
+                );
+                let dup = st
+                    .batches
+                    .iter()
+                    .any(|b| b.name == again.name && b.generation == again.generation);
+                if !dup {
+                    st.batches.push_back(again);
                 }
                 return;
             }
@@ -585,15 +590,14 @@ impl EngineCore {
             }
             Ok(Err(JobFailure::Storage)) => {
                 st.log(LOG_FAIL_MARK_FAILED);
-                // 再試行可能な保存の失敗は、上限までバックオフ付きで保持する（印が待ちのまま残らないように）。
+                // 保存要求には評価ジョブの再試行上限を適用せず、成功するまでバックオフ付きで保持する
+                // （元ジョブは除去済みで、捨てると印が待ちのまま残るため。取り出し済みの枠を引き継ぐ）。
                 let attempts = item.attempts.saturating_add(1);
                 let limits = self.materialization_job_limits;
-                if attempts <= limits.max_retries {
-                    let mut again = item;
-                    again.attempts = attempts;
-                    again.not_before = due_after(Instant::now(), limits.backoff_after(attempts));
-                    st.transitions.push_back(again);
-                }
+                let mut again = item;
+                again.attempts = attempts;
+                again.not_before = due_after(Instant::now(), limits.backoff_after(attempts));
+                st.transitions.push_back(again);
             }
             Ok(Err(_)) | Err(_) => st.log(LOG_FAIL_MARK_FAILED),
         }
