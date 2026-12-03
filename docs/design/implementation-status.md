@@ -2747,3 +2747,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 設計記録: `create-view.md`（索引・REFRESH CONCURRENTLY の方式・テスト）・`explicit-transaction.md`（VIEW の行）・`matview-materialization-boundary.md` の「#3866 の整合の確認結果」。#3850 の実行境界との整合を同節に記録した。
 - セキュリティ監査: テナント境界・漏えい・fail-closed・DoS・spec の転記の観点の確認結果は PR 本文に記録する。
 - 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定。`tracked: #3632`）、世代導入時の状態の世代化は #3632。
+
+## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers` のデータ変更 CTE の腕（と `data_modifying_cte_trigger_event_bits`）を外した。副文の対象表のトリガと参照アクションで波及する子表のトリガは、実行本体の発火に任せて DDL なしの Tx（比較対象）と同じ順序・回数・結果で発火する。比較対象も拒否する形（`RETURNING` 付き UPSERT・子表の文トリガ）は同じ文言で拒否される。
+- 許可リスト・`simple_query_only_after_ddl_form` は変えていない（`removed`・`schema_changed`・guarded・一時表は固定文言の `0A000` のまま）。
+- 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
+- 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。

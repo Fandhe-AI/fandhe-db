@@ -3991,7 +3991,7 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **同じコミットで閉じた 3 か所**:
   1. 許可リスト（上）。
   2. `simple_query_only_after_ddl_form`: データ変更 CTE を簡易クエリ専用の形にし、Describe・Bind・Execute（portal）を固定文言の `0A000` にする。確定済みカタログから列を公告しない。
-  3. `check_post_ddl_triggers`: 副文の対象表（重複なし）と、参照アクションで波及する子表に、副文のイベント（INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE の和。`data_modifying_cte_trigger_event_bits`）のトリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否。他テナントの定義・行に依らない）。発火の検証は #3691 の後続。
+  3. `check_post_ddl_triggers`: 副文の対象表（重複なし）と、参照アクションで波及する子表に、副文のイベント（INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE の和）のトリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否。他テナントの定義・行に依らない）。この事前拒否は #3968 で外した（下の「#3968 の実装記録」）。
 - **カタログの読み取り箇所**:
 
   | 箇所 | 読み取り元 |
@@ -4001,8 +4001,24 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
   | 副文・台帳・主クエリ | 共有 write txn |
   | Describe | 確定済みカタログ（DDL 済みの Tx ではゲートが先に拒否するため到達しない） |
 
-- **残る拒否**（固定文言の `0A000`）: 拡張クエリ・トリガ付きの表（#3691）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`・一時表の経路（既存の受け皿 #3533・#3782・#3713）。副文が 2 つ以上で参照アクションの参照先を対象にする形は、DDL なしの世界と同じ #1877 の実行形のゲートの拒否（意図的。`data-modifying-cte.md`）。
+- **残る拒否**（固定文言の `0A000`）: 拡張クエリ（#3691。トリガ付きの表は #3968 で受理）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`・一時表の経路（既存の受け皿 #3533・#3782・#3713）。副文が 2 つ以上で参照アクションの参照先を対象にする形は、DDL なしの世界と同じ #1877 の実行形のゲートの拒否（意図的。`data-modifying-cte.md`）。
 - **テナント**: 他テナントの行・同名の表・定義は結果・件数・エラーに現れず、存在しない表名は他テナントの有無に依らず同じ `42P01`（3 テナントの結合テストで固定）。未コミットの変更は他セッションから見えない。
 - テスト: `sql3967_txn_data_modifying_cte.rs`（DDL × 形の行列を基準の世界と一致で固定、絶対値、`USING OPERATION_ID` の再送・再利用、SAVEPOINT・ROLLBACK TO・COMMIT・ROLLBACK、トリガ、残る拒否、拡張クエリ、3 テナント、ROLLBACK 後の読み取り）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。簡易クエリを受理側へ。拡張クエリは拒否のまま）。
 - 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
 - **対象外**: データ変更 CTE の拡張クエリ・トリガの発火の検証（#3691）、ビューを読む主クエリ（#3769）、`removed`・`schema_changed`・`guarded`（#3533・#3782・#3713）。
+
+## #3968 の実装記録（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+- **原則**: #3967 が置いた事前拒否（`check_post_ddl_triggers` の `ParsedSql::DataModifyingCte` の腕）を、発火が比較対象（同じ DDL を autocommit で先に確定させた世界の、DDL なしの Tx）と一致することを確かめたうえで外した。副文は単独の DML と同じフォーム関数（`execute_*_form`・`execute_*_returning_form`）を `WriteTarget::InTxn` で通り、いずれも `Some(&trigger_runtime.bind(self))` を渡す。トリガの計画・本体の束縛・子表の走査は共有 write txn を読む（素の UPDATE・DELETE 起点は #3737、INSERT 起点は #3719・#3770・#3771、本体の読み取り元は #3772 の棚卸しのとおり）。
+- **変更**: `check_post_ddl_triggers` の腕と、その専用関数 `data_modifying_cte_trigger_event_bits` を削除した。許可リスト `check_post_ddl_statement`・`simple_query_only_after_ddl_form` は変えていない（`removed`・`schema_changed`・`guarded`・一時表は固定文言の `0A000` のまま。許可リストがトリガの判定より先に作用する）。
+- **比較対象の実測**（BEFORE・AFTER × ROW・STATEMENT × INSERT・UPDATE・DELETE、副文の形 19 種、トリガの組 29 種の行列）: DDL を積んだ世界と比較対象の世界で、文の結果・Tx 内の観測・COMMIT 後の観測が全組み合わせで一致した（DDL は `ADD COLUMN`・`CREATE TABLE`・`ADD CHECK`・`DROP TABLE`〔`dropped`〕の 4 種）。主な分類は次のとおり。
+  - 発火する: 対象表の ROW・STATEMENT トリガ（0 行の文トリガ・副文ごとに 1 回を含む）、複数副文は定義順、BEFORE ROW の NEW の書き換えは `RETURNING` に反映、BEFORE ROW の `RETURN NULL` は行を取り消す、参照アクション（CASCADE・SET NULL・SET DEFAULT・`ON UPDATE CASCADE`）で波及する子表の ROW トリガ、`ON CONFLICT` の `RETURNING` なしの形。
+  - 比較対象も拒否する（同じ文言・部分適用なし。意図的）: `RETURNING` 付きの UPSERT 副文（トリガのある表。`trigger-execution-model.md`）、参照アクションで波及する子表の文トリガ（同）。
+  - 実測の差: 旧記述（`trigger-before-insert.md`・`trigger-after-insert.md`・`trigger-execution-model.md` の「データ変更 CTE の副文は `0A000`」）は実測と食い違っていたため、実測に合わせて直した。
+- **変異確認**: 腕を復活させると新設テスト 11 件のうち 10 件が落ちる（残る 1 件は許可リストが先に作用する拒否の固定で、腕の有無に依らない）。
+- **巻き戻し・中断**: COMMIT・ROLLBACK・DDL の前後の SAVEPOINT への `ROLLBACK TO`・積み直し・副文の失敗・トリガ本体の `23505` の後に、トリガが書いた行・監査行が Tx の中と終端後の autocommit の両方で残らない。確認点の通過回数を 0 から全回数まで掃引した中断（`57014`）と、poll の N 回目のキャンセルでも部分適用が無く、`ROLLBACK TO` で復帰できる。
+- **テナント**: トリガは自テナントの定義だけを引く。bob・carol が全イベント・全レベルのトリガを持つ世界でも alice の応答は変わらず、bob・carol の状態も変わらない。alice の未コミットの監査行は他テナントから見えない。
+- **本体の読み取り元**: 本体が同じ Tx で足した列を読む・書く形、作った表へ書く形は比較対象と一致する。`DROP TABLE` 済みの表を読む本体は両世界で `42P01`。
+- テスト: `sql3968_txn_dm_cte_triggers.rs`（行列・絶対値・本体の読み取り元・拒否・巻き戻し・中断・3 テナント・残る拒否）。`sql3967_txn_data_modifying_cte.rs` の事前拒否の固定は新テストへ置き換えた。
+- 変えていないもの: 許可リスト・`TriggerWrittenTablesScope`（データ変更 CTE の腕は張っておらず、トリガが書いた表の遅延 FK は文末に即時検査される。DDL の有無によらない既存の挙動）・依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: 拡張クエリの受理と発火の固定は #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・`guarded` は #3533・#3782・#3713。

@@ -476,24 +476,3 @@ impl EngineCore {
         Ok((SqlOutcome::Query(processed), written))
     }
 }
-
-/// データ変更 CTE の全副文のトリガのイベントのビット和（Issue #3967）。DDL 済みの Tx の事前拒否
-/// （`txn_ddl::check_post_ddl_triggers`）が、副文の対象表と参照アクションで波及する子表のトリガを数えるときに使う。
-/// 表ごとではなく副文の和で数える保守的な判定（拒否が増える側）。`INSERT ... ON CONFLICT DO UPDATE` は UPDATE も足す。
-pub(super) fn data_modifying_cte_trigger_event_bits(stmt: &ValidatedDataModifyingCte) -> u8 {
-    use crate::catalog::trigger::TriggerEvents;
-    use crate::sql::allowlist::OnConflictAction;
-    stmt.dm_ctes.iter().fold(0u8, |acc, body| {
-        acc | match &body.statement {
-            DmlStatement::Insert(v) => {
-                let upsert = matches!(
-                    v.on_conflict.as_ref().map(|c| &c.action),
-                    Some(OnConflictAction::DoUpdate { .. })
-                );
-                TriggerEvents::INSERT | if upsert { TriggerEvents::UPDATE } else { 0 }
-            }
-            DmlStatement::Update(_) => TriggerEvents::UPDATE,
-            DmlStatement::Delete(_) => TriggerEvents::DELETE,
-        }
-    })
-}
