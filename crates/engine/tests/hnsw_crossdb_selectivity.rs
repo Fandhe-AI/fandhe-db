@@ -1,40 +1,22 @@
-//! 選択率 33%（crossdb fixture 相当）での `ann_masked` 到達実測ハーネス
-//! （Issue #659・親 #651）。
+//! 選択率 33%（crossdb fixture 相当）での `ann_masked` 到達実測ハーネス。
 //!
-//! 背景（ポインタのみ）: Issue #487 の可視比率スイープ（均等分散 `id % N`
-//! マスク・一様乱数ベクトル）は 1/2〜1/10 の全点で `mask_splits_graph`
-//! （連結性検査による plain scan 縮退）に落ち `ann_masked` を一度も観測
-//! できなかった。Issue #658（PR）は `lang='ja'`（crossdb fixture・可視
-//! 23,000 行中 7,621 行 ≒ 33.1%）が `full_scan_ratio`（既定 1/10）を超える
-//! ため `mask_splits_graph` 縮退が有力な要因と**推測**したが、
-//! `hnsw_index_cache_stats()` は wire 非露出のため確認できないまま本 Issue
-//! へ申し送られた。本ファイルはその確認を担う。
+//! 均等分散マスク（`id % N`）・一様乱数ベクトルの可視比率スイープは全点で `mask_splits_graph`
+//! （連結性検査による plain scan 縮退）に落ち、`ann_masked` を観測できなかった。`lang='ja'`
+//! （可視 23,000 行中 7,621 行 ≒ 33.1%）が `full_scan_ratio`（既定 1/10）を超えるため同縮退が
+//! 有力と**推測**するが、`hnsw_index_cache_stats()` は wire 非露出のため本ハーネスのカウンタで確認する。
 //!
-//! - A1: `default`（既定 `full_scan_ratio=1/10`）で `ann_masked` /
-//!   `mask_splits_graph` / plain scan のどれを通るかをカウンタで確定する。
-//! - A2: ACORN-1 opt-in（`acorn_max_visible_ratio`）の有無で到達可否が
-//!   変わるかを比較する。
-//! - A4: 既定エンジン（brute-force）対照の Recall@k（k=10・200。層 B は
-//!   両方を計測し、k に応じた実質 Recall@k を記録する）が劣化しないこと
-//!   を確認する。
+//! - A1: 既定（`full_scan_ratio=1/10`）で `ann_masked`／`mask_splits_graph`／plain scan のどれを通るか確定する。
+//! - A2: ACORN-1 opt-in（`acorn_max_visible_ratio`）の有無で到達可否が変わるかを比較する。
+//! - A4: 既定エンジン（brute-force）対照の Recall@k（k=10・200）が劣化しないことを確認する。
 //!
-//! 判定規則（実測前に事前登録。`docs/design/hnsw-rls-cardinality-switch.md`
-//! 「Issue #659」節と同一）:
-//! - arm 分類は `crates/engine/benches/knn_profile_bench.rs::observed_arm_label`
-//!   と同一の優先順位（acorn > subset > plain_scan_ratio > mask_splits_graph
-//!   > masked_short > none）。全カウンタ 0 は vacuous として fail。
-//! - `ann_masked` / `ann_masked_two_hop` に到達した arm は、同 arm の
-//!   フィルタなし Recall@k に対し `filtered >= unfiltered - 0.02` である
-//!   こと（フィルタ付き ANN がフィルタなし ANN より悪化しないことの検証）。
-//! - 縮退（plain scan）した arm は既定エンジンと厳密一致（Recall 1.0）で
-//!   あること。
+//! 判定規則（実測前に事前登録。`docs/design/hnsw-rls-cardinality-switch.md`「Issue #659」節）:
+//! - arm 分類は `knn_profile_bench.rs::observed_arm_label` と同一の優先順位（acorn > subset >
+//!   plain_scan_ratio > mask_splits_graph > masked_short > none）。全カウンタ 0 は vacuous として fail。
+//! - `ann_masked`／`ann_masked_two_hop` に到達した arm は `filtered >= unfiltered - 0.02`。
+//!   縮退（plain scan）した arm は既定エンジンと厳密一致（Recall 1.0）。
 //!
-//! 層 A（常時実行・`make ci` 対象・fixture 不要）は分類関数・抽出器・
-//! ハーネス本体（縮小フィクスチャ）を回帰として固定する。層 B
-//! （`#[ignore]`・`make hnsw-crossdb-selectivity`・release・
-//! `CROSSDB_DIR` 必須）は crossdb fixture の実体（`docs25k.redb`・
-//! `queries200.jsonl`）で arm 表を標準出力へ記録する。
-//!
+//! 層 A（常時実行・`make ci`・fixture 不要）は分類関数・抽出器・縮小フィクスチャを固定し、層 B
+//! （`#[ignore]`・`make hnsw-crossdb-selectivity`・`CROSSDB_DIR` 必須）は crossdb fixture 実体の arm 表を出力する。
 //! production コード（`crates/engine/src/`）は無変更・テスト専任。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
@@ -709,8 +691,7 @@ mod layer_b {
                 // 到達分類（`label`）に応じて適用する。`force_plain` に限定すると
                 // 他の 4 arm が実行時に到達方式を変えても（例えばフィクスチャ・
                 // パラメータの変更で `ann_masked` へ到達するようになっても）
-                // 判定規則が働かないまま vacuous に近い pass になり得るため
-                // （PR #671 codex-review 指摘）。
+                // 判定規則が働かないまま vacuous に近い pass になり得るため。
                 match label {
                     "ann_masked" | "ann_masked_two_hop" => {
                         // フィルタ付き ANN がフィルタなし ANN より悪化しないこと。

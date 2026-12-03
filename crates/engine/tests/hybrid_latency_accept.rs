@@ -119,8 +119,8 @@ fn generate_corpus_texts_are_identical_across_quantize_modes() {
     // A/B 比較（`hybrid_latency_bench.rs`）が密チャネルの再取得ループ以外の変数を
     // 持たないための前提: 同一 `(seed, num_docs, vocab_size)` なら `quantize_levels`
     // の値（`None`/`Some(n)`）に関わらず `texts`（疎チャネル）は完全に一致しなければ
-    // ならない（codex-review P1 指摘・PR #325。`quantize_levels` はベクトル生成のみに
-    // 影響し、疎チャネルへ波及してはいけない契約を固定する）。
+    // ならない（`quantize_levels` はベクトル生成のみに影響し、疎チャネルへ波及しては
+    // いけない契約を固定する）。
     let continuous = generate_corpus(11, 200, 16, 4, None).expect("corpus ok");
     let quantized_a = generate_corpus(11, 200, 16, 4, Some(3)).expect("corpus ok");
     let quantized_b = generate_corpus(11, 200, 16, 4, Some(7)).expect("corpus ok");

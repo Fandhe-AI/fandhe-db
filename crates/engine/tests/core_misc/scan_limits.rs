@@ -195,7 +195,7 @@ fn other_tenant_rows_do_not_count_toward_the_limit() {
     assert_eq!(count_star(&core, &bob), (N * 3) as u64);
 }
 /// ファイル形 INSERT の置換前走査が上限を超えた場合も、述語形 DML と同じ固定文言の
-/// `54000` になる（`XX000` へ丸められない。codex-review P1 指摘・PR #2316）。
+/// `54000` になる（`XX000` へ丸められない）。
 /// 上限 1 で自テナント行が 2 件ある状態の 3 件目の投入が再現条件。
 #[test]
 fn file_insert_replace_scan_over_limit_is_54000() {

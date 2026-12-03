@@ -37,9 +37,8 @@ fn median_duration_odd_count_picks_middle_value() {
 #[test]
 fn median_duration_even_count_interpolates_middle_pair() {
     // 4 要素ソート後 [10, 20, 30, 40] の中央値は中央 2 件 (20, 30) の線形補間
-    // (`stats::summarize` と同一の規則) で 25ms になる（codex-review P2
-    // 指摘・PR #445: 従来は中央 2 件の上側 30ms を採用しており、`total` の
-    // 中央値〔`stats::summarize` 経由・補間あり〕と定義が食い違っていた）。
+    // (`stats::summarize` と同一の規則) で 25ms になる（`total` の中央値
+    // 〔`stats::summarize` 経由・補間あり〕と定義を揃える）。
     let values = vec![
         Duration::from_millis(40),
         Duration::from_millis(10),
@@ -227,8 +226,7 @@ fn pick_representative_selects_profile_closest_to_median_total() {
     // 中央値 (4 要素・線形補間) は sorted [10, 20, 21, 100] の中央 2 件 (20, 21)
     // の補間で 20.5ms。20ms・21ms が同じ距離 (0.5ms) で並ぶため、入力順で
     // 先に現れる 20ms を代表実行として選ぶ（`min_by_key` の決定的タイブレーク。
-    // codex-review P2 指摘・PR #445 で `median_duration` を補間規則へ統一した
-    // ことに伴う期待値更新）。
+    // `median_duration` は補間規則）。
     let picked = pick_representative(&profiles).unwrap();
     assert_eq!(picked.total, Duration::from_millis(20));
 }
@@ -245,8 +243,7 @@ fn measured_tail_excludes_leading_warmup_samples() {
     // `protocol::run` は warmup → 計測の順に `workload` を呼ぶため、蓄積列は
     // 先頭が warmup 標本・末尾が計測標本になる（`harness/protocol.rs::run`
     // モジュールコメント参照）。ここでは warmup 3 件・計測 2 件を模した
-    // 合計 5 件の列から、末尾 2 件だけが返ることを固定する
-    // （codex-review P1 指摘・PR #445）。
+    // 合計 5 件の列から、末尾 2 件だけが返ることを固定する。
     let all: Vec<u32> = vec![
         1, // warmup
         2, // warmup
@@ -325,9 +322,8 @@ fn lock_wait_share_zero_busy_is_none() {
 #[test]
 fn parallel_vs_control_ceiling_normalizes_linear_scaling_to_one() {
     // 並列側・対照側とも同一基準で線形スケールしている場合、ceiling は
-    // 1.0（頭打ちなし）になるべき（codex-review P1 指摘・PR #445: 従来は
-    // 基準スレッド数が異なっていたため線形スケール時でも 0.5 に系統的に
-    // ずれていた）。
+    // 1.0（頭打ちなし）になるべき（基準スレッド数が異なると線形スケール時でも
+    // 0.5 に系統的にずれる）。
     let ceiling = parallel_vs_control_ceiling(Some(2.0), Some(2.0)).unwrap();
     assert!((ceiling - 1.0).abs() < 1e-9, "ceiling={ceiling}");
 }

@@ -1,95 +1,22 @@
-//! TASK-104（対象ビヘイビア: SEARCH-1, SEARCH-2。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-104・`docs/spec/04-behavior/search.md`）。ハイブリッド検索カーネル
-//! （疎 BM25 = TASK-102 / RRF 融合 = TASK-103 / CJK ストップワード除去 = TASK-105）の
-//! Recall 受け入れ基準を自動チェックする回帰テスト。
+//! TASK-104（SEARCH-1・SEARCH-2。`docs/spec/05-tasks.md`・`docs/spec/04-behavior/search.md`）。
+//! ハイブリッド検索（疎 BM25・RRF 融合・CJK ストップワード除去）の Recall 受け入れ基準の回帰テスト。
+//! `cjk_tokenizer_impact.rs` と同方式（決定的合成コーパス・固定値アサーション）。正解は潜在トピック集合
+//! （[`Doc::keywords`]）から独立に構築し、疎・密チャネルはその非完全な観測（[`generate_corpus`]）なので
+//! Recall は 1.0 に張り付かない。小規模段は Recall@20、大規模段は Recall@20・@100 を測る。
 //!
-//! `crates/engine/tests/cjk_tokenizer_impact.rs`（TASK-106）の決定的合成コーパス生成
-//! （自前 xorshift64*・外部クレート不使用）＋ Recall 実測＋固定値アサーションによる
-//! 回帰トラッキング方式を踏襲する。正解判定は文書の潜在トピック集合
-//! （[`Doc::keywords`]）から独立に構築し、疎チャネル（テキスト）・密チャネル
-//! （ベクトル）はいずれもその非完全な観測（lossy view）として生成する
-//! （[`generate_corpus`] のドキュメント参照）。これにより疎のみ／密のみでしか
-//! 見つからない正解例が構造的に生まれ、Recall が 1.0（理論上限への 100% 到達）に
-//! 機械的に張り付かない。`engine::hybrid::hybrid_search`（密・疎の RRF 融合）を
-//! 通しで測定する。測定は production API（[`SparseIndex::build`]・
-//! [`ParallelSearchProvider`]・[`hybrid_search`]＋[`RrfConfig::default`]）のみを
-//! 使用し、production コード（`crates/engine/src/`）は変更しない。
-//!
-//! 2 段のスケール条件（小規模・大規模）を持つ:
-//! - 小規模段（`SMALL_NUM_DOCS` 件オーダ）: Recall@20（SEARCH-1 対応）
-//! - 大規模段（`LARGE_NUM_DOCS` 件オーダ）: Recall@20・Recall@100（SEARCH-2 対応）
-//!
-//! 2 層構成（PR CI と閾値ゲートの分離）:
-//! - 層 A（`#[test]`・常時 `cargo test` 対象）: 決定的コーパスでのヒット数を固定値
-//!   アサーションで回帰トラッキングする（`cjk_tokenizer_impact.rs` と同方式）。
-//!   spec の数値基準は使わないため public 資産に閾値を持ち込まない
-//!   （`.claude/rules/spec-confidentiality.md`）。
-//! - 層 B（`#[ignore]`・`make recall-regression` 経由）: spec 由来の Recall 下限
-//!   （`HYBRID_RECALL_MIN_*` 環境変数。`.github/workflows/recall.yml` が
-//!   environment `recall-gate` の Actions variables から注入）と実測値を比較する
-//!   閾値ゲート。既定（非 strict）では未設定・空文字列を「ゲート未設定＝明示的に
-//!   対象外」として成功終了する（silent skip にはしない。
-//!   `simd_bench.rs::core5_requested_from_env` と同じ opt-in 方式）。
-//!   `HYBRID_RECALL_REQUIRE_THRESHOLDS=1`（`recall.yml` からの実行（dispatch /
-//!   schedule）時のみ注入される strict モードフラグ）が立っている場合は、未設定も
-//!   非数値・範囲外と同様に fail-closed でテスト失敗とする——environment 作成漏れ・
-//!   variable 名の誤り・variable の誤削除により「一度も評価していない run」が
-//!   基準を満たした run と同じ green になる事故を防ぐ（PR #147 codex-review P1
-//!   継続指摘対応。[`GateThreshold`]・[`resolve_gate_threshold`] 参照）。ログには
-//!   対象名と pass/fail のみを出力し、実測値は `RECALL_VERBOSE=1`（`GITHUB_ACTIONS`
-//!   下では拒否。Issue #303）の opt-in 時のみ追加出力する（`crates/engine/benches/
-//!   batch_bench.rs::verbose_requested_from_env`・Issue #277〜#279 と同方針。
-//!   [`resolve_verbose`]・[`verbose_requested_from_env`]・[`render_gate_line`] 参照）。
-//!   実測値（Recall@k）は
-//!   [`RecallResult::recall20`]/[`RecallResult::recall100`] が定義するとおり
-//!   理論上限（`ceil20`/`ceil100`）を分母とする到達率であり、正解集合の総数
-//!   （`total_correct`）を分母にしない（層 A と分母の意味を揃える）。
-//!
-//! クエリ展開の結線（Issue #306。codex-review P1 対応は PR #308）: 大規模段の
-//! 層 B（[`hybrid_recall_large_scale_threshold_gate`]）は TASK-110〜113
-//! （`crates/engine/tests/query_planning_recall.rs`）で確立した決定的スタブ
-//! `LlmClient`（[`MockLlmClient`]。`query_planning_recall.rs::MockLlmClient` と
-//! 同一実装。`tests/` 直下は独立 test crate で共有モジュールを持たないためこの
-//! ファイルへ複製する）による展開ありの経路（[`QuerySource::Expanded`]・
-//! [`measure_recall_with`]）で Recall@20・Recall@100 を測定し、spec の SEARCH-2
-//! （クエリ展開ありを前提とするビヘイビア）の測定前提に揃える。QA セットは
-//! `direct` カテゴリ（コーパス語彙 `kw_XXXX` に一致するクエリ）から生成するが、
-//! そのまま展開経路へ渡すと `MockLlmClient` は `kw_` 形式の語を無変換で通すため
-//! 展開ありの実測値が展開なしと構造的に一致してしまい、production の展開結線が
-//! 欠落・破損してもゲートが通過してしまう（PR #308 codex-review P1 指摘）。
-//! [`to_intent_query`] でクエリテキストのみを `intent` 形（`syn_XXXX` 形式。
-//! コーパス語彙とは一致しない）へ書き換えたうえで展開経路に通すことで、
-//! `MockLlmClient` の同義語写像（展開結果を検索入力へ反映する経路）を経由して
-//! 初めて Recall が出る非恒等なゲートにする（正解集合は変更しないため既存の
-//! 閾値の較正・意味は変わらない）。層 A（[`hybrid_recall_large_scale_regression`]）
-//! は従来どおり `direct` 形クエリのままの展開あり経路とのパススルー等式を
-//! 検証し続ける（`docs/design/hybrid-recall-regression.md`
-//! 「クエリ展開の結線（Issue #306）」節も参照）。小規模段の層 B・層 A の主測定は
-//! 引き続き展開なし（[`QuerySource::Baseline`]）で行う。
-//!
-//! `plan_query` 結線の production 経由化（Issue #306・PR #308 codex-review P1
-//! 継続指摘対応）: [`to_intent_query`] だけでは、展開経路（[`expand_and_reconstruct_with`]）
-//! が [`query_planner::render_full_prompt`]/[`query_planner::parse_expansion`] を
-//! 固定接頭辞 `""` で直接呼ぶ手組みのままだったため、[`EngineCore::plan_query`]・
-//! `with_query_planner`・辞書スナップショット（`dictionary_snapshot` →
-//! `render_prompt_prefix`）という production の結線自体が欠落・破損しても検出でき
-//! なかった。[`PlannerFixture`]（`path`/`body` 各 1 行のみの最小テーブルを持つ
-//! `EngineCore`）を介して [`EngineCore::plan_query`] を実際に呼ぶよう
-//! [`expand_and_reconstruct_with`] を書き換え、辞書スナップショットに含めた
-//! センチネル値（[`DICTIONARY_WIRING_SENTINEL_PATH`]）が展開時のプロンプトに
-//! 現れなければ [`MockLlmClient::complete`] が `Err(PlanError::InvalidResponse)` を
-//! 返して展開自体を失敗させる（`plan_query`/`with_query_planner`/辞書スナップショット
-//! 結線のいずれが壊れても検出可能。再埋め込み〔`plan_and_embed_query`〕・`USING PLAN`
-//! SQL 表層は対象外のまま）。
-//!
-//! 既知の制約（スコープ外・フォローアップ）:
-//! - 合成コーパスによる暫定測定であり、実コーパスでの評価は未了
-//!   （`docs/design/hybrid-recall-regression.md` 参照。`cjk_tokenizer_impact.rs` と同種の制約）
-//! - 大規模段層 B の展開結線検証は [`to_intent_query`] による疑似 `intent` 形
-//!   クエリ（`syn_XXXX`。QA の正解集合・fixture 自体は `direct` カテゴリ由来）で
-//!   行っており、TASK-113（PLAN-3）が定義する `intent` カテゴリ（言い換え語彙の
-//!   QA セット）自体の大規模測定はこのハーネスのスコープ外のまま
-//!   （フォローアップ候補。Issue 起票はユーザー判断待ち）
+//! - 層 A（`#[test]`・常時）: 決定的コーパスのヒット数を固定値で固定する。spec の数値基準は使わず、
+//!   public 資産に閾値を持ち込まない（`.claude/rules/spec-confidentiality.md`）。
+//! - 層 B（`#[ignore]`・`make recall-regression`）: spec 由来の下限（`HYBRID_RECALL_MIN_*`。`recall.yml`
+//!   が environment `recall-gate` の variables から注入）と比較する閾値ゲート。非 strict は未設定を
+//!   「対象外」として成功終了し、`HYBRID_RECALL_REQUIRE_THRESHOLDS=1`（`recall.yml` 実行時のみ）では
+//!   未設定も fail-closed で失敗させる（未評価の run が green になる事故の防止。[`GateThreshold`]・
+//!   [`resolve_gate_threshold`]）。ログは対象名と pass/fail のみで、実測値は `RECALL_VERBOSE=1`
+//!   （`GITHUB_ACTIONS` 下では拒否）の opt-in 時のみ出す。Recall@k の分母は理論上限（`ceil20`/`ceil100`）。
+//! - クエリ展開: 大規模段の層 B は決定的スタブ [`MockLlmClient`] の展開あり（[`QuerySource::Expanded`]）を測る。
+//!   `kw_` 語は無変換で通るため [`to_intent_query`] で `syn_XXXX` 形へ書き換え、展開は [`PlannerFixture`] 経由の
+//!   [`EngineCore::plan_query`] を呼ぶ（結線の欠落・破損は [`DICTIONARY_WIRING_SENTINEL_PATH`] の不在で失敗）。
+//!   小規模段と層 A は展開なし（[`QuerySource::Baseline`]）。`docs/design/hybrid-recall-regression.md` 参照。
+//! - 既知の制約: 合成コーパスによる暫定測定で、TASK-113 の `intent` カテゴリ QA の大規模測定は対象外。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::{CoreError, EngineCore};
@@ -172,8 +99,7 @@ fn parse_topic_index(token: &str) -> Option<usize> {
 /// `None`（想定外の語は写像しない = そのまま通す。[`MockLlmClient::complete`]
 /// 参照）。`query_planning_recall.rs::parse_synonym_index` と同一実装を複製し
 /// `MockLlmClient` を同一契約に保つ。[`hybrid_recall_large_scale_threshold_gate`]
-/// が [`to_intent_query`] で構成する `syn_XXXX` 形クエリの展開時にも使われる
-/// （Issue #306 codex-review P1 対応・PR #308）。
+/// が [`to_intent_query`] で構成する `syn_XXXX` 形クエリの展開時にも使われる。
 fn parse_synonym_index(token: &str) -> Option<usize> {
     token.strip_prefix("syn_")?.parse().ok()
 }
@@ -181,8 +107,7 @@ fn parse_synonym_index(token: &str) -> Option<usize> {
 /// トピック `idx` に対応する「言い換え語彙」トークン（[`topic_token`] の同義語版。
 /// コーパス語彙とは重ならない形式）。`query_planning_recall.rs::synonym_token` と
 /// 同一実装を複製する。[`to_intent_query`] が `direct` カテゴリの QA クエリ
-/// （`kw_XXXX` 形式）を `intent` 形（`syn_XXXX` 形式）へ書き換える際に使う
-/// （Issue #306 codex-review P1 対応・PR #308）。
+/// （`kw_XXXX` 形式）を `intent` 形（`syn_XXXX` 形式）へ書き換える際に使う。
 fn synonym_token(idx: usize) -> String {
     format!("syn_{idx:04}")
 }
@@ -200,7 +125,7 @@ const FILLER_WORDS: [&str; 10] = [
 /// 正解判定そのものには使わない。正解集合の生成（`keywords`）と検索特徴量
 /// （`text`・`vector`）を分離することで、疎のみ／密のみでしか見つからない
 /// 正解例・どちらからも見つけにくい正解例が構造的に生まれ、Recall が
-/// 天井（1.0）に張り付かない現実的な分布になる（codex-review 指摘対応）。
+/// 天井（1.0）に張り付かない現実的な分布になる。
 struct Doc {
     id: u64,
     text: String,
@@ -380,7 +305,7 @@ fn generate_corpus(
 /// の lossy view はドキュメント側にのみ適用する）。
 ///
 /// 正規化済み語ペア（`(min(a,b), max(a,b))`）を [`BTreeSet`] で追跡し、同一ペアの
-/// 重複登録を除外する（codex-review 指摘対応。重複を許すと Recall が特定の語ペアへ
+/// 重複登録を除外する（重複を許すと Recall が特定の語ペアへ
 /// 偏り、少数の「簡単な」クエリの繰り返しで指標が水増しされるため）。重複除外の結果
 /// `qa.len()` は `num_queries` を下回りうる（コーパス中のユニークな語ペア数が上限のため）。
 fn generate_qa_set(
@@ -471,8 +396,7 @@ impl RecallResult {
 /// 含める、`plan_query` 結線の生死を判定するためのセンチネル値（`path` 列に
 /// 1 行だけ挿入する。`render_prompt_prefix` は `dictionary.file_tree.paths` を
 /// そのまま出力するため、`Files` 節の 1 行としてバイト同一に現れる契約
-/// （`query_planner.rs::render_prompt_prefix` 参照）。codex-review P1 対応
-/// （Issue #306・PR #308）: これが `prompt` に現れない場合は
+/// （`query_planner.rs::render_prompt_prefix` 参照）。これが `prompt` に現れない場合は
 /// [`EngineCore::plan_query`]（`with_query_planner`／辞書スナップショットの結線）
 /// が壊れている signal であり、[`MockLlmClient::complete`] はここで
 /// `Err(PlanError::InvalidResponse)` を返して展開自体を失敗させる。
@@ -486,10 +410,8 @@ const DICTIONARY_WIRING_SENTINEL_PATH: &str = "hybrid-recall-wiring-sentinel/mar
 /// `complete` に渡される `prompt` は [`EngineCore::plan_query`]（[`PlannerFixture`]
 /// 経由）が `dictionary_snapshot` → `render_prompt_prefix` → `render_full_prompt` の
 /// production 結線で組み立てたものであり、本ファイルが直接 `render_full_prompt` を
-/// 呼んで手組みすることはしない（codex-review P1 対応・Issue #306・PR #308。
-/// 以前はここを手組みプロンプトに固定接頭辞 `""` を渡していたため
-/// `EngineCore::plan_query`／`with_query_planner`／辞書スナップショットの結線が
-/// 欠落・破損してもこのゲートは検出できなかった）。
+/// 呼んで手組みすることはしない（手組みでは `EngineCore::plan_query`／`with_query_planner`／
+/// 辞書スナップショットの結線の欠落・破損をこのゲートが検出できないため）。
 struct MockLlmClient;
 
 impl LlmClient for MockLlmClient {
@@ -538,8 +460,8 @@ impl LlmClient for MockLlmClient {
 /// 検索対象コーパス（[`SearchFixture`]）とは無関係の、`EngineCore::plan_query`
 /// （TASK-110。`with_query_planner`・`dictionary_snapshot` の production 結線）を
 /// 実際に経由するためだけの最小構成（`path`/`body` 各 1 行のみのテーブル）を保持する
-/// （codex-review P1 対応・Issue #306・PR #308。`tests/sql_using_plan.rs` の
-/// `EngineCore::from_storage(..).with_query_planner(..)` 流儀を踏襲）。
+/// （`tests/sql_using_plan.rs` の `EngineCore::from_storage(..).with_query_planner(..)`
+/// 流儀を踏襲）。
 struct PlannerFixture {
     core: EngineCore,
     ctx: PolicyContext,
@@ -609,8 +531,7 @@ impl PlannerFixture {
 /// `QueryExpansion::search_terms` から再構成クエリ（疎チャネル用テキスト・密
 /// チャネル用 one-hot ベクトル）を組み立てる。再埋め込み（`plan_and_embed_query`・
 /// `USING PLAN` SQL 表層）は対象外——本ハーネスは密チャネルの再構成に
-/// [`one_hot_sum`] を使う既存契約を維持する（codex-review P1 対応・Issue #306・
-/// PR #308）。
+/// [`one_hot_sum`] を使う既存契約を維持する。
 fn expand_and_reconstruct_with(
     fixture: &PlannerFixture,
     vocab_size: usize,
@@ -628,8 +549,7 @@ fn expand_and_reconstruct_with(
 }
 
 /// `direct` カテゴリの QA ケース（`query_text` が `kw_XXXX kw_XXXX` 形式）を
-/// `intent` 形（`syn_XXXX syn_XXXX` 形式）へ書き換える（Issue #306 codex-review
-/// P1 対応・PR #308）。`kw_XXXX` のまま [`expand_and_reconstruct_with`] へ渡すと
+/// `intent` 形（`syn_XXXX syn_XXXX` 形式）へ書き換える。`kw_XXXX` のまま [`expand_and_reconstruct_with`] へ渡すと
 /// [`MockLlmClient`] は `parse_synonym_index` が `kw_` 接頭辞を認識せず無変換で
 /// 通すため、展開経路が実際に検索結果へ寄与しているかをゲートが検出できない
 /// （`direct` のまま展開しても展開なしと構造的に同じ検索が行われてしまう）。
@@ -671,8 +591,7 @@ enum QuerySource<'a> {
     /// 展開あり（[`expand_and_reconstruct_with`] で再構成したクエリを使う）。
     /// 大規模段層 B（[`hybrid_recall_large_scale_threshold_gate`]）が使う。
     /// [`EngineCore::plan_query`] の production 結線を実際に経由するため
-    /// `&dyn LlmClient` ではなく [`PlannerFixture`] を保持する（codex-review P1
-    /// 対応・Issue #306・PR #308）。
+    /// `&dyn LlmClient` ではなく [`PlannerFixture`] を保持する。
     Expanded(&'a PlannerFixture),
 }
 
@@ -1000,25 +919,15 @@ fn hybrid_recall_small_scale_regression() {
     }
 
     // 疎（テキスト）・密（ベクトル）の各チャネルは正解トピック集合の非完全な観測
-    // （[`generate_corpus`] のドロップアウト／デコイ）であるため、Recall@20 は 1.0
-    // （理論上限 `ceil20` への 100% 到達）に張り付かない。`total_correct`/`ceil20`/
-    // `hits20` を固定値で回帰トラッキングする（検索カーネルやフィクスチャの変更で
-    // 数値が変化した場合はこのテストが失敗する。数値基準・実測値の public 記載は
-    // オーナー判断で許可済み・`.claude/rules/spec-confidentiality.md` 参照）。
-    // Issue #310（RRF 融合の同点順位規約 `TieRank::GroupEnd`・密プール境界の同点
-    // グループ完全化）適用前の `hits20` は 171（`docs/design/
-    // hybrid-recall-regression.md`「Issue #310: engine 側改善」節参照）。
-    // Issue #320 大規模段追加調査で導入した非正スコア候補の順位付け除外
-    // （`hybrid.rs::trim_non_positive_score_tail`）は、取得列が exhaustive
-    // （可視集合全体を覆い切っている）場合には適用しない契約へ改めた
-    // （`hybrid.rs::resolve_boundary_tie_group` 参照。`sql_precision_mode` の
-    // 密・疎順位不一致 → RRF 同点 → 空集合契約〔SEARCH-9〕がスコア 0 の候補にも
-    // 依存するため）。この小規模コーパスでは取得列が exhaustive になるケースが
-    // 多く、非正スコア候補が除外対象から外れた結果 `hits20` は 180 から 182 へ
-    // 戻った。さらに Issue #320 codex-review P1 指摘対応で、非 exhaustive 時の
-    // 除外自体を疎（BM25）チャネル限定へ改めた（密の 0・負値は有効な相対順位
-    // であり無シグナルではないため）。この変更では本フィクスチャの `hits20` は
-    // 変化しない。
+    // （[`generate_corpus`] のドロップアウト／デコイ）であるため、Recall@20 は 1.0 に張り付かない。
+    // `total_correct`/`ceil20`/`hits20` を固定値で回帰トラッキングする（検索カーネルや
+    // フィクスチャの変更で数値が変わればこのテストが失敗する。数値基準・実測値の public 記載は
+    // 許可済み: `.claude/rules/spec-confidentiality.md` 参照）。
+    // 非正スコア候補の除外（`hybrid.rs::trim_non_positive_score_tail`）は、取得列が exhaustive
+    // （可視集合全体を覆い切っている）場合は適用せず、非 exhaustive 時も疎（BM25）チャネル限定
+    // （密の 0・負値は有効な相対順位。`hybrid.rs::resolve_boundary_tie_group` 参照。
+    // `sql_precision_mode` の密・疎順位不一致 → RRF 同点 → 空集合契約〔SEARCH-9〕もスコア 0 の
+    // 候補に依存する）。この小規模コーパスでは取得列が exhaustive になることが多く `hits20` は 182。
     assert_eq!(r.total_correct, 202, "正解集合の総数が変化した");
     assert_eq!(r.ceil20, 202, "Recall@20 の理論上限が変化した");
     assert_eq!(r.hits20, 182, "小規模段の Recall@20 hit 数が変化した");
@@ -1184,17 +1093,14 @@ impl SearchProvider for MaxKTrackingProvider {
     }
 }
 
-/// TASK-104（SEARCH-2）Issue #320 codex-review P1 指摘対応の直接固定:
-/// 非正スコア（無シグナル）候補の境界同点グループ完全化からの除外
-/// （`hybrid.rs::trim_non_positive_score_tail`）は疎（BM25）チャネル限定へ
-/// 改めたため、密側の再取得ループが可視集合全体（[`LARGE_NUM_DOCS`] =
-/// 20,000 件）まで到達するクエリが 0 件でなくなること自体は許容する
-/// （密の 0・負値も有効な相対順位であり、除外すると recall が落ちるため。
-/// `resolve_boundary_tie_group` ドキュメント参照）。本テストは代わりに
-/// 密側の再取得ループが常に可視集合サイズ（このフィクスチャでは
-/// `MAX_FETCH_K` > `LARGE_NUM_DOCS` のため実質的な上限＝
-/// `dense_cap = MAX_FETCH_K.min(visible_ids.len())`）を超えて要求しない
-/// （＝再取得ループが無限に伸び続けない）ことを固定する。
+/// TASK-104（SEARCH-2）: 非正スコア（無シグナル）候補の境界同点グループ完全化からの除外
+/// （`hybrid.rs::trim_non_positive_score_tail`）は疎（BM25）チャネル限定のため、密側の再取得
+/// ループが可視集合全体（[`LARGE_NUM_DOCS`] = 20,000 件）まで到達するクエリが 0 件でなくなる
+/// こと自体は許容する（密の 0・負値も有効な相対順位であり、除外すると recall が落ちるため。
+/// `resolve_boundary_tie_group` ドキュメント参照）。本テストは代わりに、密側の再取得ループが
+/// 常に可視集合サイズ（このフィクスチャでは `MAX_FETCH_K` > `LARGE_NUM_DOCS` のため実質的な
+/// 上限＝`dense_cap = MAX_FETCH_K.min(visible_ids.len())`）を超えて要求しない（再取得ループが
+/// 無限に伸び続けない）ことを固定する。
 #[test]
 fn hybrid_recall_large_scale_dense_refetch_is_bounded_by_visible_set_size() {
     let verbose = verbose_requested_from_env();
@@ -1257,9 +1163,7 @@ fn hybrid_recall_large_scale_dense_refetch_is_bounded_by_visible_set_size() {
          算出自体が壊れていない限り本来到達しない構造的な保証の固定）"
     );
     // 決定的コーパス・QA セットに対する実測値を固定値で回帰トラッキングする
-    // （本ハーネスの他アサーションと同じ方針。codex-review P1 指摘対応前は
-    // 密チャネルの非正スコア除外により 0 件、Issue #310 時点（境界完全化導入
-    // 前）は 53 件だった）。
+    // （本ハーネスの他アサーションと同じ方針）。
     assert_eq!(
         reached_visible_set, 40,
         "密チャネルの再取得ループが可視集合全体まで到達したクエリ数が変化した"
@@ -1307,7 +1211,7 @@ fn recall_threshold_from_env(var: &str) -> Result<GateThreshold, String> {
 
 /// `HYBRID_RECALL_REQUIRE_THRESHOLDS` 環境変数（`"1"` のときのみ true）。
 /// `.github/workflows/recall.yml` からの実行（dispatch / schedule）時のみ
-/// 注入される strict モードフラグ（PR #147 codex-review P1 継続指摘対応）。
+/// 注入される strict モードフラグ。
 ///
 /// strict モードが無効（ローカル `make recall-regression`・仮に PR 経由で
 /// `--ignored` を明示指定して実行した場合）は、閾値未設定を「対象外」として
@@ -1318,7 +1222,7 @@ fn recall_threshold_from_env(var: &str) -> Result<GateThreshold, String> {
 /// 非数値・範囲外と同様に fail-closed でテスト失敗とする。これにより
 /// environment 作成漏れ・variable 名の打ち間違い・variable の誤削除で
 /// `HYBRID_RECALL_MIN_*` が読めなくなった週次 run が、実際に基準を満たした
-/// run と同じ green として埋もれる事故を防ぐ（PR #147 codex-review P1 指摘対応）。
+/// run と同じ green として埋もれる事故を防ぐ。
 fn strict_thresholds_required() -> bool {
     std::env::var("HYBRID_RECALL_REQUIRE_THRESHOLDS")
         .map(|v| v.trim() == "1")
@@ -1515,42 +1419,22 @@ fn hybrid_recall_small_scale_threshold_gate() {
 /// TASK-104（SEARCH-2）層 B: 大規模段 Recall@20・Recall@100 がそれぞれ
 /// `HYBRID_RECALL_MIN_R20_LARGE`・`HYBRID_RECALL_MIN_R100_LARGE` 以上であることを
 /// 確認する閾値ゲート。契約は [`hybrid_recall_small_scale_threshold_gate`] と同一だが、
-/// 2 つの下限を独立に解決する（片方のみ設定済みの場合は設定済みの側だけを判定し、
-/// 未設定側は既定では「対象外」を出力する。両方未設定かつ非 strict の場合のみ
-/// コーパス生成前に早期 return して成功終了する。strict モードでは
+/// 2 つの下限を独立に解決する（片方のみ設定済みなら設定済みの側だけを判定し、両方未設定かつ
+/// 非 strict の場合のみコーパス生成前に早期 return して成功終了する。strict では
 /// [`resolve_gate_threshold`] が未設定を検出した時点で fail-closed になる）。
 ///
-/// Issue #306: 測定は展開あり経路（[`QuerySource::Expanded`]・[`MockLlmClient`]。
-/// TASK-110〜113 の決定的スタブ `LlmClient` による production のクエリ展開経路）で
-/// 行い、SEARCH-2 の測定前提（クエリ展開あり）に揃える。fixture パラメータ・
-/// 閾値・環境変数名・出力形式は変更しない。
+/// 測定は展開あり経路（[`QuerySource::Expanded`]・[`MockLlmClient`]）で行い、SEARCH-2 の
+/// 測定前提（クエリ展開あり）に揃える。次の 2 点で非恒等なゲートにする:
+/// 1. QA を `direct`（`kw_XXXX`）のまま渡すと `MockLlmClient` が無変換で通し、実測値が展開なしと
+///    一致する。[`to_intent_query`] で `query_text` のみを `syn_XXXX` 形へ書き換え、同義語写像を
+///    経由して初めて Recall が出るようにする（`correct`・fixture・閾値は `direct` のまま不変）。
+/// 2. 展開は [`PlannerFixture`] 経由の [`EngineCore::plan_query`] を呼び、辞書スナップショットの
+///    センチネル（[`DICTIONARY_WIRING_SENTINEL_PATH`]）が展開時のプロンプトに無ければ `Err` で
+///    失敗させる。`plan_query`・`with_query_planner`・辞書スナップショットの結線が壊れても
+///    Recall が崩壊しテストが失敗する。
 ///
-/// codex-review P1 対応（Issue #306・PR #308。2 段構成）:
-/// 1. QA を `direct` カテゴリのまま（`kw_XXXX` 形式）展開経路へ渡すと
-///    `MockLlmClient` は無変換で通し、実測値が展開なしと構造的に一致してしまう
-///    問題を [`to_intent_query`] で解消する。`intent` 形（`syn_XXXX` 形式。
-///    コーパス語彙とは一致しない）へ書き換えたクエリを使うことで、
-///    `MockLlmClient` の同義語写像（展開結果を実際の検索入力へ反映する経路）を
-///    経由して初めて Recall が出る非恒等なゲートにする。正解集合・fixture
-///    パラメータ・閾値は `direct` カテゴリのものをそのまま使う
-///    （[`to_intent_query`] は `query_text` のみを書き換え、`correct` は
-///    変更しない）ため、既存の `HYBRID_RECALL_MIN_R20_LARGE`/
-///    `HYBRID_RECALL_MIN_R100_LARGE` の較正・意味は変わらない。
-/// 2. (1) は展開経路自体（[`expand_and_reconstruct_with`]）が
-///    `query_planner::render_full_prompt`/`parse_expansion` を固定接頭辞 `""` で
-///    直接呼ぶ手組みのままだったため、`EngineCore::plan_query`・
-///    `with_query_planner`・辞書スナップショットという production の結線自体が
-///    欠落・破損しても検出できない継続指摘を受けた（[`PlannerFixture`] の
-///    ドキュメント参照）。展開経路を [`PlannerFixture`] 経由の
-///    [`EngineCore::plan_query`] へ置き換え、辞書スナップショットに含めた
-///    センチネル（[`DICTIONARY_WIRING_SENTINEL_PATH`]）が展開時のプロンプトに
-///    現れない場合は展開自体を `Err` で失敗させることで、(1)（`syn_XXXX` の
-///    同義語写像）と (2)（`plan_query`/`with_query_planner`/辞書スナップショット
-///    の結線）の両方が壊れれば Recall 崩壊・テスト失敗する二重の非恒等ゲートに
-///    なる。小規模段の層 B・層 A の主測定は引き続き展開なし
-///    （[`QuerySource::Baseline`]）で行う。層 A のパススルー等式ガード
-///    （[`hybrid_recall_large_scale_regression`]）は `direct` 形クエリのままの
-///    展開あり経路を検証対象とし続けるため無変更。
+/// 小規模段の層 B・層 A の主測定は展開なし（[`QuerySource::Baseline`]）。層 A のパススルー等式
+/// ガード（[`hybrid_recall_large_scale_regression`]）は `direct` 形クエリの展開あり経路を検証する。
 #[test]
 #[ignore = "spec 閾値（Actions variables 由来）が必要なため既定では実行しない。make recall-regression で実行する"]
 fn hybrid_recall_large_scale_threshold_gate() {

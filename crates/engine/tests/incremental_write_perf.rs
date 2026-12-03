@@ -1,32 +1,19 @@
-//! `engine::storage::Storage` の性能回帰テスト（TASK-143、対象ビヘイビア: PERSIST-2。
-//! ポインタ: `docs/spec/04-behavior/persistence.md`）。
+//! `engine::storage::Storage` の性能回帰テスト（TASK-143、PERSIST-2。
+//! `docs/spec/04-behavior/persistence.md`）。
 //!
-//! `crates/engine/tests/persistence.rs`（TASK-140/141）は PERSIST-2 の正しさ（既存行が
-//! 増分書き込みで破壊されないこと）のみを検証し、性能基準の回帰測定は TASK-143 に
-//! 切り出されていた。本ファイルはその回帰テストを追加し、
-//! 「既存データを持つ DB への増分書き込みが、全体再構築より十分速いこと」を
-//! CI で検出可能にする。
+//! `persistence.rs` は PERSIST-2 の正しさのみを検証するため、「既存データを持つ DB への増分書き込みが
+//! 全体再構築より十分速いこと」を本ファイルで CI 検出可能にする。計測方針:
+//! - 計測対象は `put_batch` 1 回（encode＋トランザクション＋commit）のみで、`Storage::open` は
+//!   両側とも除外する（増分・全体再構築に共通で比較の本質と無関係なため）。
+//! - ウォームアップ 1 回の後、増分・全体再構築をラウンドごとに交互（ABAB）に複数回計測し、
+//!   加算的ノイズに強い最小値同士で比較して共有 CI ランナーのノイズを吸収する。
+//! - 増分側の各ラウンドは素のベースライン DB ファイルを都度複製して計測する。1 つの DB に増分を
+//!   積み上げると既存行数がラウンドごとに変わり、固定総行数の全体再構築側と条件がずれるため
+//!   （増分後の総行数と全体再構築の総行数を毎ラウンド一致させることが比較契約）。
+//! - 判定閾値・ワークロード規模は本テスト固有の計測パラメータで、debug/release いずれでも通るよう
+//!   マージンを持たせてある（spec 所定の完了条件の値ではなく、実測値・spec 本文も転記しない）。
 //!
-//! 計測方針:
-//! - 計測対象は `put_batch` 1 回（encode＋トランザクション＋commit）の所要時間のみとし、
-//!   `Storage::open` の時間は両側とも計測から除外する（DB ファイルオープンのコストは
-//!   増分・全体再構築の両方に共通で、比較の本質と無関係なため）。
-//! - 共有 CI ランナーのノイズを吸収するため、ウォームアップ 1 回の後、増分・全体再構築を
-//!   ラウンドごとに交互（ABAB）に複数回計測し、加算的ノイズに強い最小値同士で比較する
-//!   （Issue #1164。判定閾値は据え置き、負荷が片側だけに乗る計測順と推定量のみ改めた）。
-//! - 増分側の各ラウンドは、素の（ウォームアップ未適用の）ベースライン DB ファイルを
-//!   都度複製した上で計測する。1 つの DB に増分をラウンドをまたいで積み上げていくと、
-//!   計測時点の既存行数がラウンドごとに変化してしまい、全ラウンド固定の総行数で
-//!   計測する全体再構築側と比較条件がずれるため（増分後の総行数と全体再構築の総行数を
-//!   毎ラウンド一致させることが本テストの比較契約）。
-//! - 判定閾値・ワークロード規模はいずれも本テスト固有の計測パラメータであり、
-//!   debug/release いずれのビルド設定でも安定して通るようマージンを持たせている
-//!   （spec 所定の完了条件の値そのものではなく、実測値・spec 本文も転記しない。
-//!   対象ビヘイビアは TASK-143／PERSIST-2／`docs/spec/04-behavior/persistence.md` を参照）。
-//!
-//! `tests/persistence.rs` とのヘルパ（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-//! `crates/engine/src/test_util/temp_db.rs` へ一本化した。行生成ヘルパはこのファイル固有の
-//! ままとし、小さく複製するに留める（既存ファイルへの変更を避けスコープを最小化する意図）。
+//! 行生成ヘルパは本ファイル固有のまま小さく複製する（`unique_db_path` / `CleanupGuard` は共有）。
 
 use std::time::{Duration, Instant};
 
@@ -37,12 +24,10 @@ mod temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
 // 本テストの計測（`put_batch` の実処理時間）は実プロセスの CPU 時間に依存するため、
-// 並走する他の計測系テストの負荷から隔離する（Issue #281 codex-review P2 指摘。
-// `tests/incremental_recall.rs` が持つタイミングロックを本ファイルが取得しないため、
-// `cargo test` が別プロセスとして並列起動するそちらのバイナリと計測区間が並走し
-// 得た）。同じロックファイルパスを共有する
-// `crates/engine/src/test_util/timing_lock.rs` へ `#[path]` で相乗りし、バイナリを
-// またいだ直列化を成立させる（同モジュールのドキュメンテーションコメント参照）。
+// 並走する他の計測系テストの負荷から隔離する。`tests/incremental_recall.rs` と同じ
+// ロックファイルパスを共有する `crates/engine/src/test_util/timing_lock.rs` へ
+// `#[path]` で相乗りし、バイナリをまたいだ直列化を成立させる
+// （同モジュールのドキュメンテーションコメント参照）。
 #[path = "../src/test_util/timing_lock.rs"]
 mod timing_lock;
 use timing_lock::acquire_timing_lock;
@@ -189,7 +174,7 @@ fn persist2_incremental_write_completes_within_ratio_threshold_of_full_rebuild()
     //    増分後の総行数（BASELINE_ROWS + INCREMENTAL_ROWS）が全体再構築側の総行数と一致し、
     //    比較条件がラウンドをまたいでずれない。全体再構築側は毎ラウンド同じ総行数を新規 DB へ
     //    一括で書き込む。片側の全ラウンドを先に回すと一時的な負荷が片側だけに乗って
-    //    比が歪むため、交互にして負荷変動を両側へ均等に乗せる（Issue #1164）。
+    //    比が歪むため、交互にして負荷変動を両側へ均等に乗せる。
     let mut incremental_durations = Vec::with_capacity(MEASUREMENT_ROUNDS);
     let mut full_durations = Vec::with_capacity(MEASUREMENT_ROUNDS);
     for round in 0..MEASUREMENT_ROUNDS as u64 {
