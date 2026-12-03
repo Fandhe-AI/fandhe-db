@@ -702,6 +702,10 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 - 観測経路の解消（#3865）: `CREATE UNIQUE INDEX` の走査と記録は実行者の文脈のキー範囲・点アクセスだけで、他テナントの実体の内容・量・破損・文脈数は
   実行者の成否・SQLSTATE・文言・確認点の数に出ない。他文脈は触らず無効（欠落）のままで、その文脈の `SELECT` の結果は変わらない。
   `DROP INDEX` は全文脈から当該索引を外すので、作り直しで他文脈の古い「有効」を引き継がない。
+- 3 テナントの越境の固定（#3866）: `table_rls/table42_matview_unique_cross_tenant.rs` が、bob の文脈の重複・量（bob が一意・重複・多数行・注入されない世界）によらず、
+  alice の `CREATE UNIQUE INDEX` の成否・SQLSTATE・文言・応答・確認点の数が「bob の実体が無い世界」と一致することを、autocommit と明示 Tx で固定する。
+  alice の文脈の重複は固定文言の `23505`（値・テナント名・件数を含まない）。期限と切断は全位置を掃引し、`57014` の出方が実行者の文脈だけで決まることを固定する。
+  Tx 内の形は「確定済み matview への `CREATE UNIQUE INDEX`」だけが他テナントの実体と共存する（3 テナント構成の Tx 内の `CREATE MATERIALIZED VIEW` は `42501`。#3629）。
 - テスト（#3862）: `catalog/materialized/unique_validity/tests.rs`（0・1 件の文脈・適格な宣言だけの記録・壊れた値と古いエントリの剪定・宣言なしで表を作らない）と
   `core/matview_unique_validity_tests.rs`（alice 有効・bob 無効・carol 無効、`CONCURRENTLY`、実行者の違反 `23505`、`WITH NO DATA`、Tx の COMMIT・ROLLBACK・`ROLLBACK TO`）。
 - テスト: `catalog/materialized/unique_validity/tests.rs`（既存 DB 相当・3 文脈の独立・不正な印・txn 破棄・前提違反・DROP INDEX・DROP・CASCADE・実体の書き換え・変更ログ・整合検査）。
@@ -726,6 +730,12 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   wire-server はセッションの文脈と実体化対象を同じ導出点から作るので該当しない。
 - matview の UNIQUE 宣言を `ON CONFLICT` の裁定など他の一意性判断に読む経路は無い（matview への書き込みは `42809`。
   `ON CONFLICT` の 4 形を `table42_create_materialized_view.rs` で固定）。将来読むなら同じ関数を通す。
+- 3 テナントでの固定（#3866）: carol の `CONCURRENTLY` は alice の索引の直後に `55000`（文言・確認点の数が bob の状態によらず一致）、carol の plain REFRESH の後に通る。
+  bob が一意でない世界では、他者の plain REFRESH の後も bob 自身の plain REFRESH（`23505`）の後も、bob の `CONCURRENTLY` は `55000` のまま。
+  認証構成から外した文脈の旧実体が残っても、実行者の成否・応答・確認点の数に現れない。他文脈だけが行数の上限を超えても実行者へ現れず、その文脈が未実体化（`55000`）になる。
+  文脈数の上限は認証構成だけで決まる（`54000`・固定文言）。`ON CONFLICT` は有効・無効が混在しても 3 テナントとも `42809`。
+- 残る観測経路（#3632 の実行境界の範囲）: 適格判定を通った後の REFRESH 本体は実行者の文の中で全注入文脈を評価し、旧実体の消去は外した文脈を含む全文脈に及ぶ。
+  成功経路の所要時間と `57014` の出方は他文脈の量・注入順に依存しうる。`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定する（`tracked: #3632`）。
 - 差分適用は採らず全置換のままにした。理由: (a) MVCC により読み手は CONCURRENTLY の有無に
   よらず元からブロックされない、(b) 行キーが文脈キーと連番の組で、差分適用でも振り直しが要り
   利点が無い、(c) 書き込みプリミティブを二重化するとテナント境界のリスクだけが増える。
@@ -767,7 +777,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - `crates/engine/tests/table42_create_materialized_view.rs`・
   `table42_refresh_materialized_view.rs`・`table42_refresh_concurrently_reads.rs`
-  （`test-sync-points`）・`table42_matview_index_drop.rs`
+  （`test-sync-points`）・`table42_matview_index_drop.rs`・`table42_matview_unique_cross_tenant.rs`（3 テナントの越境の通し。#3866）
 - `crates/wire-server/tests/wire_create_materialized_view.rs`
 - `catalog::materialized::tests`・`sql::matview`・`sql::allowlist` の単体テスト
 
