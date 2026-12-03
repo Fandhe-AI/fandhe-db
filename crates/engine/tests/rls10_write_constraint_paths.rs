@@ -1,62 +1,22 @@
-//! 書き込み経路（UPDATE／DELETE／UPSERT／TRUNCATE／複数行 INSERT／COPY FROM／
-//! RETURNING）と制約検査（UNIQUE／PRIMARY KEY／FOREIGN KEY と参照動作）を
-//! 横断する RLS 境界の 3 テナント一括機械検証（Issue #1202。ポインタ: RLS-10
-//! (a)・(c)、RLS-9、RECOVER-4、TABLE-12・TABLE-16・TABLE-17、ERR-2）。
+//! 書き込み経路（UPDATE／DELETE／UPSERT／TRUNCATE／複数行 INSERT／COPY FROM／RETURNING）と
+//! 制約検査（UNIQUE／PRIMARY KEY／FOREIGN KEY と参照動作）を横断する RLS 境界の 3 テナント
+//! 一括機械検証（Issue #1202。ポインタ: RLS-10 (a)・(c)、RLS-9、SQL-31・RECOVER-12）。
+//! `rls10_relational_paths.rs`（読み取り経路）と対をなす。閲覧テナント 3 つ×可視性 2 モード×全経路×実行経路 2 つ（autocommit／
+//! 明示トランザクション。後者は読み取り源を共有書き込みトランザクションへ切り替えるため越境の
+//! 取りこぼしが現れうる）。production の可視性判定はオラクル側で呼ばない。
 //!
-//! 役割: `tests/rls10_relational_paths.rs`（Issue #931、RLS-10 (b) 読み取り経路）と
-//! 対をなし、その対象外だった (a) 書き込み経路と (c) 制約検査を単一のマトリクスで
-//! 固定する。各機能のテスト（`sql_update_single_row.rs`・`sql_predicate_dml_exec.rs`・
-//! `unique_constraint.rs`・`table17_foreign_key.rs`・`fk_referential_actions.rs`・
-//! `copy_from.rs`・`sql_returning.rs`・`truncate_table.rs`）は機能単位で 1〜3 件の
-//! 越境テストを持つが、本ファイルは閲覧テナント 3 つ（tenant-a/b/c を順に閲覧側に
-//! する）×可視性 2 モード（`PolicyContext::new`／`with_visibilities`）×全経路の統一
-//! マトリクスとして、次を固定する。production の可視性判定
-//! （`PolicyContext::is_visible`／`is_owner`）はオラクル側で一切呼ばない。
+//! - T0 受理ゲート: 陽性対照（影響行あり／期待どおりの制約違反）が実際に発生する
+//! - T1 独立オラクル: 真実値（影響行数・`wire_code`）と照合し、他テナントのトークンが混入しない
+//! - T2 応答の不変性: baseline（閲覧テナントの行のみ）と flooded（他 2 テナントの行を衝突を
+//!   意図して追加）で、応答と自テナントの事後物理状態が完全一致する
+//! - T3 他テナントの物理不変: flooded の他 2 テナントの行が全表（連鎖先の子表を含む）で一致する
+//! - T4 FK／UNIQUE の存在情報秘匿: 他テナントにだけ親・値がある場合の応答がどこにも無い場合と一致
+//! - T5 試行総数の固定、T6 負の対照、T7 autocommit と明示トランザクションの応答・事後状態の一致
 //!
-//! - T0 受理ゲート: 各モード・各軸で陽性対照（影響行あり／期待どおりの制約違反）が
-//!   実際に発生していること（空虚に通らない）
-//! - T1 独立オラクル: テスト側の真実値（期待影響行数・期待 `wire_code`）との照合と、
-//!   応答・読み戻しに他テナントのトークンが混入しないこと
-//! - T2 応答の不変性: 同一文を baseline（閲覧テナントの行のみ）と flooded
-//!   （他 2 テナントの Public／Private 行を衝突を意図して追加）で実行し、応答
-//!   （影響行数・RETURNING・`wire_code`・`client_message`）と自テナントの事後の
-//!   物理状態が完全一致すること
-//! - T3 他テナントの物理不変: flooded の他 2 テナントの行が全テーブルで事前・事後
-//!   一致すること（連鎖先の子テーブルを含む。構造同値＋FNV フィンガープリント）
-//! - T4 FK／UNIQUE の存在情報秘匿: 他テナントにだけ親・値がある場合の応答が、どこ
-//!   にも無い場合（baseline）と一致すること
-//! - T5 3 テナント回転と試行総数の固定（ループの空回り防止）
-//! - T6 負の対照: 捏造した違反を検査器が検出できること
-//! - T7 経路間パリティ: 同一形状の応答と自テナントの事後物理状態が autocommit と
-//!   明示トランザクションで完全一致すること
-//!
-//! 実行経路（Issue #1355。ポインタ: SQL-31・RECOVER-12）: 全形状を autocommit
-//! （`execute_sql_in_session`／`begin_copy`＋`commit_copy_in`）と、明示トランザクション
-//! （`BEGIN` → 形状 → 成功なら同一トランザクション内の読み戻し → `COMMIT`。エラー時は
-//! `Failed` 遷移・`COMMIT` の `25P02` 拒否・`ROLLBACK`。`execute_sql_in_txn`／
-//! `begin_copy_in_txn`／`commit_copy_in_txn`）の 2 経路で実行し、T0〜T6 の同一オラクルを
-//! 両経路へ適用する。明示トランザクション経路は書き込み本体を共有しつつ読み取り源を
-//! 共有書き込みトランザクションへ切り替えるため、越境の取りこぼしがここに現れうる。
-//!
-//! 可視性モードと書き込み対象: `docs` の Private 行（偶数 id）は、`id` 完全一致形の
-//! UPDATE では Public のみモードで対象外（0 行。SQL-17・RLS-10 (a) の可視集合どおり）。
-//! 述語形 UPDATE／DELETE も両モードで書き込み候補は「所有 ∩ 可視」であり、Public のみ
-//! モードでは自テナントの Private 行は対象外（SQL-19・RLS-10 (a)。#1253 で是正済み）。
-//! 影響行数・返却行は両モードとも完全一致で検査する。
-//! いずれの場合も他テナントの行は候補に入らない点は共通で、本ファイルの主張の中心。
-//!
-//! baseline／flooded の定義: 書き込み候補は `is_owner && is_visible` の行に限られる
-//! ため、`rls10_relational_paths.rs`（他テナントの Public 行が読み取りで可視）とは
-//! 異なり、baseline は「閲覧テナントの行のみ」、flooded は「それに他 2 テナントの
-//! 行（同一 `id`・同一 UNIQUE 値・同一 FK 親キー・同一 `lang`）を加えたもの」とする。
-//! 書き込みは状態を変えるため、実行ごとに seed 済みテンプレート DB のファイル複製を
-//! 新規に開く（失敗の連鎖と実行時間の両方を避ける）。
-//!
-//! 対象外: レイテンシ分布の統計的区別不能性（共有 CI では不安定になるため専有環境
-//! 計測の担当）、`INITIALLY DEFERRED` の FK（COMMIT 時検査。`table17_foreign_key.rs`・
-//! `sql31_txn_dml.rs` の担当）、暗黙トランザクション（WIRE-16）、NoSQL 表層の越境
-//! （同一実行器へ写像されるため本ファイルの不変性で代替。NoSQL 固有の影響行数上限は
-//! `crates/wire-server/tests/nosql12_affected_rows_limit.rs` の担当）。
+//! 書き込み候補は `is_owner && is_visible` の行に限られ、他テナントの行は候補に入らない
+//! （本ファイルの主張の中心）。Public のみモードでは自テナントの Private 行も対象外（SQL-17・
+//! SQL-19）。書き込みは状態を変えるため、実行ごとに seed 済みテンプレート DB の複製を開く。
+//! 対象外: レイテンシの統計的区別不能性・`INITIALLY DEFERRED` の FK・暗黙トランザクション・NoSQL。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

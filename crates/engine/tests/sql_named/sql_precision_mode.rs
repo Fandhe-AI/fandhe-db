@@ -445,15 +445,13 @@ fn precision_gate_applies_after_distance_first_scalar_postfilter() {
 
 #[test]
 fn precision_gate_fail_closed_when_postfilter_survivors_exceed_limit_based_k_eff() {
-    // codex-review / Bugbot 指摘の回帰テスト: SCALAR 事後フィルタ（DISTANCE 先行）
-    // 経路で、WHERE を満たす Top-2 が `bound.limit`（ここでは `LIMIT 1`）由来の
-    // 狭い取得件数の外側に位置するケース。修正前は DISTANCE 段が
-    // `bound.limit.max(2) == 2` 件しか取得せず、WHERE 不一致の Top-1（id1）を
-    // 除去した後に残る候補が id2 の 1 件のみになり、「Top-2 が存在しない」＝
-    // マージン条件成立と誤判定して fail-open に id2 を返していた
-    // （id2・id3 の確信度差は既定マージン閾値 0.05 未満で本来は空集合が正しい）。
-    // 事後フィルタ経路の `k_eff` を可視集合全体まで広げた修正後は、WHERE を
-    // 満たす完全な順位列（id2, id3）に対してマージン判定が行われ、空集合になる。
+    // SCALAR 事後フィルタ（DISTANCE 先行）経路で、WHERE を満たす Top-2 が
+    // `bound.limit`（ここでは `LIMIT 1`）由来の狭い取得件数の外側に位置するケース。
+    // 取得が `bound.limit.max(2)` 件だと、WHERE 不一致の Top-1（id1）を除去した後の候補が
+    // id2 の 1 件のみになり、「Top-2 が存在しない」＝マージン条件成立と誤判定して
+    // fail-open に id2 を返してしまう（id2・id3 の確信度差は既定マージン閾値 0.05 未満
+    // で、正しくは空集合）。事後フィルタ経路の `k_eff` を可視集合全体まで広げ、WHERE を
+    // 満たす完全な順位列（id2, id3）に対してマージン判定を行うため空集合になる。
     let path = unique_db_path("precision-hint-order-beyond-k-eff");
     let _guard = CleanupGuard(path.clone());
     let storage = open_storage(&path);

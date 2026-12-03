@@ -374,7 +374,7 @@ fn narrowing_checks_column_default_range() {
 }
 
 /// `BIGINT→INTEGER` などの一般の縮小・異種変換は、代入変換のある組として全行変換で受理される
-/// （TABLE-40・Issue #1636。以前は `42804`）。代入変換の無い組は引き続き `42804`。
+/// （TABLE-40・Issue #1636）。代入変換の無い組は `42804`。
 #[test]
 fn general_narrowing_is_accepted_by_value_conversion() {
     let (_p, _g, core) = open("sw-general");

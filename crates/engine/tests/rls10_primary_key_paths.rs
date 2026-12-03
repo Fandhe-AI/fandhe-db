@@ -1,41 +1,23 @@
 //! PK 分離後（採番方式の表・移行済みの表）の PK 点検索・UPSERT・FK のテナント越境を 3 テナント
-//! 一括で機械検証する回帰テスト（Issue #2202。ポインタ: TABLE-23、関連 TABLE-12・TABLE-16・
-//! TABLE-17・RLS-9・RLS-10）。
+//! 一括で機械検証する回帰テスト（Issue #2202。ポインタ: TABLE-23、関連 RLS-9・RLS-10）。
 //!
-//! 役割: `rls10_relational_paths.rs`／`rls10_write_constraint_paths.rs` は表をすべて従来方式
-//! （暗黙の `id` あり。`LegacyExec`）で作るため、採番方式（`RowIdentity::Allocated`。SQL `CREATE
-//! TABLE` が作る表）と、既存 DB を開いた時点で移行された表（`MigratedId`）が RLS 境界の対象に
-//! 入っていない。本ファイルはその 2 種類の表について、閲覧テナント 3 つ（tenant-a/b/c を順に
-//! 閲覧側にする）×可視性 2 モード×実行経路 2 つ（autocommit／明示トランザクション）×全形状の
-//! 統一マトリクスで次を固定する。production の可視性判定（`PolicyContext::is_visible`／
-//! `is_owner`）はオラクル側で一切呼ばない。
+//! 他の rls10 テストは表を従来方式（`LegacyExec`）で作るため、採番方式（`RowIdentity::Allocated`。
+//! SQL `CREATE TABLE` が作る表）と移行済みの表（`MigratedId`）が RLS 境界の対象外だった。
+//! 閲覧テナント 3 つ×可視性 2 モード×実行経路 2 つ（autocommit／明示トランザクション）×全形状の
+//! 統一マトリクスで固定する。production の可視性判定はオラクル側で呼ばない。
 //!
-//! - T0 受理ゲート: 各（閲覧側, モード, 実行経路）で陽性対照（影響行あり・期待どおりの制約違反）
-//!   が実際に発生していること（空虚に通らない）
-//! - T1 独立オラクル: テスト側の真実値（期待件数・期待 `wire_code`）との照合と、応答・読み戻し・
-//!   エラー文面に他テナントのトークンや内部 rowid が混入しないこと
-//! - T2 応答の不変性: 同一文を baseline（閲覧テナントの行のみ）と flooded（他 2 テナントが同一
-//!   PK 値・同一 FK 親キーを持つ行を、閲覧テナントの INSERT の間に挟んで追加したもの）で実行し、
-//!   応答と自テナントの事後状態が完全一致すること（rowid 採番がテナント間で混ざっても不変）
-//! - T3 他テナントの事後状態が事前と完全一致すること（連鎖先の子表を含む）
-//! - T4 FK／PK の存在情報秘匿: 他テナントにだけ親がある場合の応答が、どこにも無い場合と一致
-//! - T5 3 テナント回転×2 モード×2 実行経路×全形状の試行総数の固定
-//! - T6 負の対照: 捏造した違反を検査器が検出できること
-//! - T7 autocommit と明示トランザクション（`BEGIN` → 形状 → `COMMIT`／エラー時 `25P02` →
-//!   `ROLLBACK`）の応答・事後状態の一致
+//! - T0 受理ゲート: 陽性対照（影響行あり・期待どおりの制約違反）が実際に発生する
+//! - T1 独立オラクル: 真実値と照合し、応答・エラー文面に他テナントのトークンや rowid が混入しない
+//! - T2 応答の不変性: baseline と flooded（他 2 テナントが同一 PK 値・FK 親キーの行を挟む）で
+//!   応答と自テナントの事後状態が完全一致する（rowid 採番が混ざっても不変）
+//! - T3 他テナントの事後状態が事前と完全一致する（連鎖先の子表を含む）
+//! - T4 FK／PK の存在情報秘匿: 他テナントにだけ親がある場合の応答がどこにも無い場合と一致する
+//! - T5 試行総数の固定、T6 負の対照、T7 autocommit と明示トランザクションの応答・事後状態の一致
 //!
-//! 可視性軸の判断: 採番方式の表は SQL `INSERT` が可視性を Private に固定し、Rust API の行 API
-//! （`insert_typed_row`）は `0A000` で拒否するため Public 行を作れない。このため採番方式の表は
-//! `with_visibilities(Public, Private)` を主軸とし、`PolicyContext::new`（Public のみ）では読み取りが
-//! 常に 0 行であることと、応答・事後状態が baseline／flooded で不変であることを検査する。Public
-//! 行を含む検査は、Rust API で Public／Private 行を seed してから開き直して移行した表で行う。
-//!
-//! 採番方式の親の `id` 列を参照する FK（`id_parents`・`id_children*`・`id_tree`。Issue #3182。
-//! 親 #3177 ツリーの #3178〜#3181 で解禁された形）も同じ統一マトリクスの形状（`fk_id_*`）として含める。
-//! 設計記録は `docs/design/rowid-primary-key-separation.md` §15。
-//!
-//! 対象外: NoSQL 表層（`crates/wire-server/tests/table23_nosql_pk_row_address.rs` の担当）、
-//! 他テナントの Public 行を含む読み取りの可視性（`rls10_relational_paths.rs` の担当）。
+//! 可視性軸: 採番方式の表は SQL `INSERT` が可視性を Private に固定し、行 API は拒否するため
+//! Public 行を作れない。`with_visibilities(Public, Private)` を主軸とし、`PolicyContext::new` では
+//! 読み取りが常に 0 行で不変であることを検査する。親 `id` を参照する FK（`fk_id_*`）も含める
+//! （`docs/design/rowid-primary-key-separation.md` §15）。対象外: NoSQL 表層。
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

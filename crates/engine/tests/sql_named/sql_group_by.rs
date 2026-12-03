@@ -510,7 +510,7 @@ fn rejects_limit_out_of_range_on_group_by() {
     assert_eq!(err.wire_code(), "22000");
 }
 
-// --- PR #230 codex-review/Bugbot 指摘の回帰テスト ----------------------------------
+// --- GROUP BY の境界の回帰テスト ----------------------------------------------
 
 // NULL グループは既定の昇順（`ORDER BY` 未指定）で常に末尾に来る（`GroupKey` の
 // `Ord` が `Option<String>` の派生 `Ord`（`None` が先頭）のままだと、この
@@ -601,10 +601,9 @@ fn order_by_accepts_group_key_alias() {
 }
 
 // `GROUP BY` 列を SELECT リストで複数回・別名で射影した場合、いずれのエイリアス
-// も `ORDER BY` から参照できる（PR #230 codex-review P1 指摘対応: `group_key_alias`
-// が単一 `Option<String>` で実装されていると `GroupKey` 項目を処理するたびに
-// 上書きされ、先に指定したエイリアス（この例では `a`）が `unknown GROUP BY
-// reference` として不当に `22000` 拒否されていた）。
+// も `ORDER BY` から参照できる（`group_key_alias` が単一 `Option<String>` だと
+// `GroupKey` 項目ごとに上書きされ、先に指定したエイリアス〔この例では `a`〕が
+// `unknown GROUP BY reference` として不当に `22000` 拒否されてしまう）。
 #[test]
 fn order_by_accepts_any_of_multiple_group_key_aliases() {
     let path = unique_db_path("group-by-order-by-multi-alias");
@@ -650,8 +649,8 @@ fn order_by_accepts_any_of_multiple_group_key_aliases() {
 
 // クエリ全体での `MIN`/`MAX(<TEXT 列>)` 集計状態の累計バイト数は
 // `MAX_TEXT_ACCUMULATOR_TOTAL_BYTES` で頭打ちにされ、超過は `54000`
-// （codex-review P1 指摘対応: グループ数×項目数分の `TextMin`/`TextMax` が
-// 無制限にメモリを確保しないことを確認する）。
+// （グループ数×項目数分の `TextMin`/`TextMax` が無制限にメモリを確保しないこと
+// を確認する）。
 #[test]
 fn text_min_max_accumulator_total_size_over_budget_is_rejected() {
     let path = unique_db_path("group-by-text-accumulator-budget");
@@ -700,10 +699,9 @@ fn text_min_max_accumulator_total_size_over_budget_is_rejected() {
 }
 
 // `MIN`/`MAX(<TEXT 列>)` の累計バイト数予算は「増加のみ加算」ではなく
-// 「増加/縮小の両方向」を反映しなければならない（PR #230 codex-review P1
-// 指摘対応）。より短い極値へ更新された場合に減算しないと、実際の保持量が
-// 予算内でも過去の増加量が累積し続け、正常なクエリを誤って `54000` で
-// 拒否してしまう。同一グループ内で「大きい文字列→より小さい文字列」の
+// 「増加/縮小の両方向」を反映しなければならない。より短い極値へ更新された場合に
+// 減算しないと、実際の保持量が予算内でも過去の増加量が累積し続け、正常なクエリを
+// 誤って `54000` で拒否してしまう。同一グループ内で「大きい文字列→より小さい文字列」の
 // 更新（MIN の縮小）を複数グループに渡って繰り返し、縮小を差し引けば
 // 予算内に収まるが、差し引かなければ予算超過になる規模で検証する。
 #[test]
@@ -774,7 +772,7 @@ fn text_min_max_accumulator_shrink_direction_is_subtracted_from_budget() {
     assert_eq!(result.rows.len(), GROUPS as usize);
 }
 
-// PR #603 codex-review P1 指摘対応: `WHERE` なしの `GROUP BY`（索引経由の
+// `WHERE` なしの `GROUP BY`（索引経由の
 // キー順列挙形。Issue #475）は、全走査（`user_rows/{table}` の物理行順）と
 // 処理順序が異なるため、`MIN(<TEXT 列>)` の縮小方向更新を含む TEXT 集計の
 // 一時的な累計バイト数がキー順・物理行順で異なりうる。全走査なら
@@ -959,9 +957,8 @@ fn group_by_desc_order_places_null_group_first_for_limit() {
 }
 
 // `HAVING` は `SUM(id)` のように `2^53` を超えうる整数集計値を精度損失なく比較
-// する（PR #230 codex-review P1 指摘対応: 以前は `Cell::Integer(u64)` を無条件に
-// `f64` へキャストしていたため、`2^53` 超の集計値が丸められ等号・不等号比較が
-// 誤判定し得た）。HAVING リテラル自体は束縛段で `2^53` 以下に制限されるため、
+// する（`Cell::Integer(u64)` を無条件に `f64` へキャストすると `2^53` 超の集計値が
+// 丸められ、等号・不等号比較を誤判定し得る）。HAVING リテラル自体は束縛段で `2^53` 以下に制限されるため、
 // ここでは集計値側（`SUM(id)`）を `2^53` 超にして検証する。
 #[test]
 fn having_compares_large_integer_sum_without_precision_loss() {

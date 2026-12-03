@@ -356,7 +356,7 @@ fn on_update_cascade_with_mixed_types() {
 }
 
 /// ON UPDATE CASCADE: 参照する子行が無い親キーは、子の列に収まらない値へも更新できる
-/// （値域検査は子行へ伝播する場合にだけ行う。codex-review 指摘・PR #1414）。
+/// （値域検査は子行へ伝播する場合にだけ行う）。
 #[test]
 fn on_update_cascade_allows_out_of_child_range_when_no_child_row() {
     let (core, path) = setup_parent_child("akc-upd2", "INTEGER", "INTEGER", " ON UPDATE CASCADE");
@@ -729,7 +729,7 @@ fn widening_real_unique_column_preserves_values_and_uniqueness_per_tenant() {
 }
 
 /// `id` 疑似列を参照する FK の参照元列を USING 付き一般変換で書き換え、親に存在しない値
-/// （孤児）が生じる場合は `23503` で拒否する（Issue #1637 レビュー指摘）。
+/// （孤児）が生じる場合は `23503` で拒否する。
 #[test]
 fn general_conversion_on_id_referencing_fk_rejects_orphans() {
     let (core, path) = new_core("akc-idfk");

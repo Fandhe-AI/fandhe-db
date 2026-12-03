@@ -479,7 +479,7 @@ fn add_check_succeeds_after_fixing_the_violating_row() {
 
 /// 既存行の評価自体が失敗する場合（0 除算）は、制約違反（`23514`）ではなく
 /// 通常の式評価エラーと同じ `wire_code`（`22000`）で拒否し、副作用ゼロを保つ
-/// （オーナー判断 2026-09-28・Issue #1075 と同じ契約。設計 D4）。
+/// （Issue #1075 と同じ契約。設計 D4）。
 #[test]
 fn add_check_existing_row_evaluation_error_returns_22012_with_no_side_effect() {
     let (core, path) = new_core("alter-check-eval-error");
