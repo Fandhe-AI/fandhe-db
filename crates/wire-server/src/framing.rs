@@ -84,9 +84,9 @@ impl FrameError {
 
     /// [`sqlstate`](Self::sqlstate) と同じ分岐を `engine::error_format::ErrorClass`
     /// で返す版。`handshake::respond_and_close` が `crate::error_response::encode`
-    /// （`ErrorClass` 入力）へ横断写像を接続するために使う（codex-review P1 指摘
-    /// 対応・PR #258。`sqlstate()` の `&str` 定数は `ErrorClass::wire_code()` 由来
-    /// のため、写像の分岐自体は本メソッドと重複させず同じ `match` を保つ）。
+    /// （`ErrorClass` 入力）へ横断写像を接続するために使う（`sqlstate()` の `&str` 定数は
+    /// `ErrorClass::wire_code()` 由来のため、写像の分岐自体は本メソッドと重複させず
+    /// 同じ `match` を保つ）。
     pub fn error_class(&self) -> Option<engine::error_format::ErrorClass> {
         match self {
             FrameError::TooLarge { .. } => Some(engine::error_format::ErrorClass::PayloadTooLarge),
@@ -138,8 +138,7 @@ thread_local! {
     static FRAME_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// フレーム（長さフィールド・本文）の受信全体に期限を課すガード（SQL-31・
-/// TASK-221。PR #1041 レビュー指摘）。
+/// フレーム（長さフィールド・本文）の受信全体に期限を課すガード（SQL-31・TASK-221）。
 ///
 /// `handshake::post_auth_loop` が、明示トランザクションが `Active`（単一ライタを
 /// 保持中）の間だけ、型バイトを受信した直後に「持続時間上限（と接続の読み取り
@@ -174,7 +173,7 @@ thread_local! {
     static CONNECTION_BASE_TIMEOUT: Cell<Option<Option<Duration>>> = const { Cell::new(None) };
 }
 
-/// 接続本来の読み取りタイムアウトをスレッドローカルへ設定するガード（Issue #1773 レビュー指摘）。
+/// 接続本来の読み取りタイムアウトをスレッドローカルへ設定するガード。
 /// `post_auth_loop` が一時的にソケットの読み取りタイムアウトを短い poll 値へ変える間も、
 /// `copy::run_copy_from` が COPY 受信予算として本来の値を引けるようにする（1 接続 1 スレッド）。
 pub(crate) struct ConnectionBaseTimeoutGuard {
@@ -294,7 +293,7 @@ pub fn read_length_prefixed_body<R: Read>(
 /// 未対応の型バイトであっても、宣言長を検証せずに固定応答（`0A000`）を返すと、
 /// 長さフィールド欠落・範囲外の malformed frame まで「未対応機能」として扱って
 /// しまい、既存の framing/protocol error 契約（`54000`/`08P01`）を迂回してしまう
-/// （レビュー指摘の回帰防止。ポインタ: TASK-71・WIRE-8）。
+/// （ポインタ: TASK-71・WIRE-8）。
 pub fn validate_typed_message_length_prefix<R: Read>(
     reader: &mut R,
     min_total: usize,
@@ -330,8 +329,7 @@ pub fn validate_typed_message_length_prefix<R: Read>(
 /// 完了する（`std::io::Take` の仕様）。この戻り値を確認せず捨てると、
 /// 宣言された `len` より短い本文で接続が切断された場合に、フレームが
 /// 途中で切り詰められた事実を見逃し正規の読み捨てとして受理してしまう
-/// （AGENTS.md P0「wire プロトコル入力の未検証処理」・codex P0 指摘・
-/// PR #1013）。ここでは実コピー長を `len` と照合し、一致しなければ
+/// （AGENTS.md P0「wire プロトコル入力の未検証処理」）。ここでは実コピー長を `len` と照合し、一致しなければ
 /// [`FrameError::Truncated`] へ fail-closed に写像する。
 pub fn discard_body<R: Read>(reader: &mut R, len: usize) -> Result<(), FrameError> {
     // フレーム受信期限（[`FrameDeadlineGuard`]）の設定中は、期限を確認しながら
@@ -415,10 +413,8 @@ pub fn read_typed_frame_header<R: Read>(reader: &mut R) -> Result<Option<u8>, Fr
         match reader.read(&mut type_byte) {
             Ok(0) => return Ok(None),
             Ok(_) => return Ok(Some(type_byte[0])),
-            // シグナル割り込み等による `Interrupted` は接続断ではないため、
-            // `read_exact` 系の他経路（`post_auth_loop` / `read_password_message`）
-            // と同様にリトライする（Bugbot 指摘: type byte 読み取りのみ再試行が
-            // 抜けていた）。
+            // シグナル割り込み等による `Interrupted` は接続断ではないため、`read_exact` 系の
+            // 他経路（`post_auth_loop` / `read_password_message`）と同様にリトライする。
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -558,12 +554,10 @@ mod tests {
         assert_eq!(err.sqlstate(), None);
     }
 
-    /// codex P0 指摘（PR #1013）の回帰防止: `discard_body` は宣言長どおりの
-    /// バイト数を読み捨てた場合のみ成功し、`Read::take` が基底 reader の
-    /// EOF で切り詰められた場合（宣言長より短い本文で接続が切断された場合）
-    /// は `FrameError::Truncated` へ fail-closed に写像する。`io::copy` の
-    /// 戻り値（実コピー長）を確認しないと、この切り詰めが正常な読み捨てと
-    /// して受理されてしまう。
+    /// `discard_body` は宣言長どおりのバイト数を読み捨てた場合のみ成功し、`Read::take` が基底 reader の
+    /// EOF で切り詰められた場合（宣言長より短い本文で接続が切断された場合）は `FrameError::Truncated` へ
+    /// fail-closed に写像する。`io::copy` の戻り値（実コピー長）を確認しないと、この切り詰めが
+    /// 正常な読み捨てとして受理されてしまう。
     #[test]
     fn discard_body_accepts_exact_length() {
         let mut cursor = Cursor::new(vec![0u8; 10]);
@@ -611,10 +605,9 @@ mod tests {
         assert_eq!(result, None);
     }
 
-    /// Bugbot 指摘: `read_typed_frame_header` はシグナル割り込み相当の
-    /// `ErrorKind::Interrupted` を再試行し、接続を切断しないこと
-    /// （`post_auth_loop` / `read_password_message` の `read_exact` 経路と同様の
-    /// リトライ挙動を type byte 読み取りにも揃える）。
+    /// `read_typed_frame_header` はシグナル割り込み相当の `ErrorKind::Interrupted` を
+    /// 再試行し、接続を切断しないこと（`post_auth_loop` / `read_password_message` の
+    /// `read_exact` 経路と同様のリトライ挙動を type byte 読み取りにも揃える）。
     #[test]
     fn typed_header_retries_on_interrupted() {
         struct InterruptOnceThenByte {

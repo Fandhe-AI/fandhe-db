@@ -23,7 +23,7 @@ use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 /// （`non_exhaustive` が抑制するのは他 crate からの exhaustive match のみ）ため、
 /// 上記の内部強制目的を損なわずに付与できる。本 enum は `pub mod bind_guard` 経由で
 /// crate 外にも公開されており、付けないと将来 variant 追加時に下流クレートの
-/// exhaustive match を破壊しうる（PR #182 レビュー指摘）ため付与する。
+/// exhaustive match を破壊しうるため付与する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportSecurity {
