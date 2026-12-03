@@ -4184,3 +4184,54 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
 - **未実施**: 文の途中のキャンセル・期限切れ（`57014`）、世代キャッシュの再利用、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
 - **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
+
+## #3748 の実装記録（CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理。SQL-80・TABLE-27 のポインタ。親 #3700）
+
+### 目的と根拠
+
+- #3726 で印を `schema_added`（空の SCHEMA を足しただけ）と `schema_reshaped`（削除・改名・要素つき作成）に分けた。本 Issue は `schema_added` だけの Tx で、SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN（ANALYZE を含む）・COPY を、SCHEMA の DDL を積んでいない Tx と同じ判定で受理する。
+- 受理してよい根拠は 2 つ。(1) 新しい SCHEMA は空なので、既存の関係の `search_path` 解決は確定済みカタログのままで変わらない。(2) この Tx が writer を持つ間は他のセッションが commit できない（単一 writer。他セッションの DDL は `55P03`）ため、確定済みカタログは「write txn から自 Tx の変更を除いたもの」と等しい。
+- 食い違いが残る 3 点を個別に手当てした。修飾名 `s.t`（確定済みで引くと `3F000`、autocommit で空の `s` を作った世界では `42P01`）、`current_schema()`・`current_schemas()`（確定済みの古い答えを返しうる）、`INSERT ... SELECT` の Describe・Bind の読み取り元（R4）。
+
+### 許可ゲート（`schema_added_allows`）
+
+- `schema_added` のみで `guarded`・`removed` を伴わない Tx に限り、`check_post_ddl_statement` の早期拒否を、列挙した形だけを通すゲートに替えた。通した文は後続の判定（`schema_relations_dropped`・`dropped`・形ごとの判定）へ進む。
+- 開いた形: SCHEMA の DDL・Tx 制御・セッション変数の `SET`/`SHOW`・`INSERT`・`INSERT ... SELECT`・`UPDATE`・`DELETE`・`TRUNCATE`・最上位の読み取り・EXPLAIN 系（対象が `UPDATE`/`DELETE`/INSERT・読み取りのとき。`EXPLAIN (VERBOSE)`・`EXPLAIN (FORMAT JSON)` は中身へ再帰）。
+- 開けなかった形（従来どおり固定文言の `0A000`。受け皿は #3700）: `UPDATE ... FROM`・`DELETE ... USING`・`MERGE`・データ変更 CTE・`setval`/`lastval`・CTAS と、それらの EXPLAIN。SCHEMA 以外のすべての DDL は #3749、権限系 DDL は #3713。
+- `schema_reshaped`、または `schema_added` と `guarded`／`removed` が両方立つ Tx は、従来の早期拒否（SCHEMA の文言）のまま。文言の固定テスト（`sql3737`・`sql3743` ほか）は変わらない。
+- `current_schema()`・`current_schemas()` を含む FROM なし SELECT は、ゲートで固定文言の `0A000` にする（確定済みの古い答えを返さない。write txn から値を返す配線は #3700）。
+
+### カタログの読み取り箇所
+
+| 関数 | 読み取り元 | 根拠 |
+| ---- | ---------- | ---- |
+| `check_post_ddl_statement` | Tx の印 | — |
+| `check_post_ddl_copy` | Tx の印（`schema_reshaped` のみ拒否） | 空の SCHEMA は COPY の名前解決を変えない |
+| `check_extended_execute_after_ddl` | Tx の印（和） | 版が食い違う portal・刻印の無い文は拒否を維持する |
+| `insert_select_writer`（R4） | write txn | 実行本体と揃える（`schema_reshaped` のみ除外） |
+| 修飾名の SCHEMA 解決（簡易・COPY の `schema_resolver_for_src`、拡張 Parse の `qualified_schema_writer`） | write txn（自テナントのキーだけ） | 新しい SCHEMA を知る必要がある。他テナントの同名 SCHEMA へは解決されず、不在と同じ |
+| `with_search_path_lookup_src`（R5・R6） | 確定済み＋重ね見の点照会 | 新 SCHEMA は空で単一 writer のため結果が同じ（作成先の解決は #3749） |
+| `schema_visible_for` | 確定済み | `current_schema` 系はゲートで閉じる |
+| 実行本体（`dml_table_schema`・`run_explain_dml`・`validate_copy_tokens` の Writer 腕） | write txn | — |
+
+- 拡張クエリの修飾名は、DDL 済みの Tx の重ね見の窓口（`NonTableProbe`）に `qualified_schema_writer` を足して渡す。`SessionTransaction` が窓口を実装し、`schema_added` のみの Tx だけが write txn を返す（それ以外は既定の `None` で確定済みカタログ）。Parse・再 Parse・Bind の再解決が同じ入口を通る。
+
+### 拡張クエリの決定
+
+- DDL の後に Parse・Bind した portal の Describe・Execute は受理する（`check_post_ddl_statement` を簡易クエリと共有）。
+- CREATE SCHEMA の前に Bind した portal・`ROLLBACK TO` を挟んだ portal は、版の食い違いとして `0A000`（Bind し直す）のまま。
+- ACL の照会が要る束縛ロールの拡張クエリは従来どおり `0A000`（受け皿は #3713）。
+
+### `ROLLBACK TO`
+
+- 印は戻さない（安全側）。取り消した後も閉じた形は閉じたままで、許可は広がらない。印が残っても、取り消した SCHEMA は write txn から消えているため、修飾名は `3F000`（`s` の無い世界と同じ）になる。
+
+### 既知の差（文言のみ）
+
+- 新 SCHEMA 配下の名前の `42P01` は、autocommit の世界が `undefined table: s.t` と出すのに対し、本 Tx は `undefined table: t` と出る。エラー文言の表示用の逆引き（`scrub_error_for_tenant`）が確定済みカタログの SCHEMA 名を引くため。名前を増やさず減らす側で、SQLSTATE は一致する。逆引きを write txn から引く配線は #3700 で追跡する。
+
+### 固定したテスト
+
+- `sql_t40_up`: `sql3748_matrix.rs`（簡易・拡張 × path 3 形 × 文の形のオラクル一致と絶対値）・`sql3748_rejections.rs`（閉じたままの形・順序・組み合わせ・文言）・`sql3748_rewind.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・積み直し・失敗）・`sql3748_boundaries.rs`（3 テナント・可視性・世代キャッシュ・COPY 簡易／拡張・束縛ロール・版の食い違う portal）・`sql3748_common.rs`。
+- `wire_proto`: `sql3748_txn_schema_added.rs`（psql 形のタグと ReadyForQuery の状態・3 テナント）。
+- 既存 pin の更新: `sql3726`（印は閉じた DDL で観測）・`sql3550`・`sql3723`・`sql3737`・`sql3743`・`sql3774`（受理に変わった形を、要素つき作成または `DROP SCHEMA` の形へ移した）・`sql80_txn_schema_table`（`3F000` から `0A000` へ）。

@@ -552,7 +552,8 @@ fn unwired_forms_after_ddl_are_rejected_with_0a000() {
         .expect("create");
     // (ラベル, 積む DDL)。
     let setups: [(&str, &[&str]); 2] = [
-        ("schema", &["CREATE SCHEMA sx"]),
+        // 要素つき作成は `schema_reshaped`（空の SCHEMA を足しただけの形は Issue #3748 で受理に変わった）。
+        ("schema", &["CREATE SCHEMA sx CREATE TABLE sxt (k INTEGER)"]),
         ("guarded", &["CREATE ROLE rx"]),
     ];
     core.execute_sql_in_session(

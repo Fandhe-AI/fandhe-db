@@ -85,6 +85,27 @@ fn assert_schema_gate<'a>(
     assert_eq!(txn.status(), TransactionStatus::Failed, "{sql}");
 }
 
+/// 空の SCHEMA を足しただけの Tx は Issue #3748 で INSERT・SELECT を受理する。印が残ることは、まだ閉じている
+/// 形（SCHEMA 以外の DDL。受け皿は #3749）の拒否で観測する。
+const STILL_CLOSED_DDL: &str = "CREATE TABLE q3726 (id BIGINT PRIMARY KEY)";
+
+/// 印を観測する。`added` の形は受理側（`accepted`）を確かめた後、閉じたままの DDL を拒否する。削除・改名側の形は
+/// `accepted` 自体が拒否される。
+fn observe<'a>(
+    core: &'a EngineCore,
+    session: &mut SessionState,
+    txn: &mut SessionTransaction<'a>,
+    schema_ddl: &str,
+    accepted: &str,
+) {
+    if ADDED_FORMS.contains(&schema_ddl) {
+        tx_ok(core, session, txn, accepted);
+        assert_schema_gate(core, session, txn, STILL_CLOSED_DDL);
+    } else {
+        assert_schema_gate(core, session, txn, accepted);
+    }
+}
+
 /// 追加のみの形（要素なしの `CREATE SCHEMA`）。
 const ADDED_FORMS: &[&str] = &["CREATE SCHEMA s3726"];
 /// 削除・改名側の形。要素つき作成は DDL の前でしか受理されないので `RESHAPED_WITH_ELEMENTS` で別に見る。
@@ -101,7 +122,7 @@ fn pattern_a(schema_ddl: &str) {
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT a");
     tx_ok(&core, &mut session, &mut txn, schema_ddl);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
-    assert_schema_gate(&core, &mut session, &mut txn, INSERT_P);
+    observe(&core, &mut session, &mut txn, schema_ddl, INSERT_P);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
     // 取り消した SCHEMA の DDL は確定しない。
     assert_eq!(auto_code(&core, "DROP SCHEMA s3726"), "3F000");
@@ -117,7 +138,7 @@ fn pattern_b(schema_ddl: &str) {
     tx_ok(&core, &mut session, &mut txn, schema_ddl);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO a");
     tx_ok(&core, &mut session, &mut txn, CREATE_P);
-    assert_schema_gate(&core, &mut session, &mut txn, INSERT_P);
+    observe(&core, &mut session, &mut txn, schema_ddl, INSERT_P);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
@@ -130,11 +151,11 @@ fn pattern_c(schema_ddl: &str) {
     tx_ok(&core, &mut session, &mut txn, schema_ddl);
     tx_ok(&core, &mut session, &mut txn, "SAVEPOINT b");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK TO b");
-    assert_schema_gate(&core, &mut session, &mut txn, "SELECT 1");
+    observe(&core, &mut session, &mut txn, schema_ddl, "SELECT 1");
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
-// tracked: #3748
+// tracked: #3749
 #[test]
 fn added_only_mark_survives_rollback_to() {
     for sql in ADDED_FORMS {
