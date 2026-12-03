@@ -1,40 +1,23 @@
-//! NoSQL 表層のセッション認証（TASK-174・HTTP-4・HTTP-5）が使う、
-//! 発行済み [`SessionToken`] → `engine::policy::PolicyContext` の対応を
-//! プロセス内メモリだけで保持するストア。
+//! NoSQL 表層のセッション認証（TASK-174・HTTP-4・HTTP-5）が使う、発行済み
+//! [`SessionToken`] → `engine::policy::PolicyContext` の対応をプロセス内メモリだけで保持するストア。
 //!
-//! 呼び出し文脈: `POST /v1/session`（Issue #752）が認証成功時に [`SessionStore::issue`]
-//! を呼びトークンを発行し、以後のリクエストで `Authorization: Bearer <token>`
-//! （Issue #753・#754）を検証するミドルウェアが [`SessionStore::lookup`] を、
-//! `POST /v1/session/close`（Issue #753）が [`SessionStore::close`] を呼ぶ。
-//! 本モジュールはこの 3 メソッドと保持契約（TTL・上限）を提供するのみで、
-//! HTTP 側の受理点（ヘッダ解析・`28000` の送出）はいずれも後続 Issue の担当。
+//! 呼び出し文脈: `POST /v1/session`（Issue #752）が [`SessionStore::issue`]、Bearer 検証ミドルウェア
+//! （Issue #754）が [`SessionStore::lookup`]、`POST /v1/session/close`（Issue #753）が
+//! [`SessionStore::close`] を呼ぶ。本モジュールは 3 メソッドと保持契約を提供するのみで、
+//! ヘッダ解析・`28000` の送出は HTTP 側の担当。
 //!
 //! ## 保持契約
-//! - TTL は [`crate::limits::SESSION_TTL`] 固定（発行時刻起点。`lookup` で
-//!   延長しない）。期限切れは参照時（`lookup`／`close`／枠不足時の `issue`）に
-//!   失効扱いとし、バックグラウンドの掃除スレッドは持たない
-//! - 同時有効数は [`crate::limits::SessionLimiter`]（[`crate::limits::MAX_SESSIONS`]）
-//!   で有界化する。エントリは permit 取得後にしか挿入されないため、常に
-//!   エントリ数 ≤ 上限が構造的に保証される
-//! - ディスク・環境変数・ログへトークン／`PolicyContext` を書き出さない
-//!   （`Debug` は件数のみ）
+//! - TTL は [`crate::limits::SESSION_TTL`] 固定（発行時刻起点。`lookup` で延長しない）。期限切れは参照時
+//!   （`lookup`／`close`／枠不足時の `issue`）に失効扱いとし、バックグラウンドの掃除スレッドは持たない
+//! - 同時有効数は [`crate::limits::SessionLimiter`]（[`crate::limits::MAX_SESSIONS`]）で有界化する。
+//!   エントリは permit 取得後にしか挿入されないため、エントリ数 ≤ 上限が構造的に保証される
+//! - ディスク・環境変数・ログへトークン／`PolicyContext` を書き出さない（`Debug` は件数のみ）
 //!
-//! ## 時刻注入
-//! `Instant::now()` を一切呼ばず、全メソッドが `now: Instant` を引数で受け取る
-//! （単調時計。`SystemTime` は使わない）。production では後続 Issue の router が
-//! `Instant::now()` を渡す。テストは任意の `now` を注入して境界（TTL ちょうど）
-//! を決定的に検証できる。
-//!
-//! ## トークン照合の比較方式
-//! `HashMap<SessionToken, Entry>` を採用する（[`token`](super::token) モジュール
-//! doc の「定数時間比較は #751／#754 の設計事項」に対する本 Issue の決定）。
-//! `HashMap` の `RandomState` はプロセスごとにランダムな `SipHash` 鍵を使うため、
-//! 攻撃者がハッシュ衝突（バケット一致）まで到達するには鍵を知る必要があり、
-//! バケット一致後の `[u8; 32]::eq` の短絡比較は実質的な側チャネルにならないと
-//! 判断する。この判断はプロセス起動ごとに鍵が変わる `HashMap` の性質に依存する
-//! ため、Bearer 受理点を実装する #754 で再評価対象としていたが、
-//! `session::middleware`（Issue #754）のモジュール doc で現状維持
-//! （定数時間比較への置換は行わない）と結論済み。
+//! ## 時刻注入・照合方式
+//! `Instant::now()` を呼ばず、全メソッドが `now: Instant` を引数で受け取る（単調時計）。
+//! 照合は `HashMap<SessionToken, Entry>`。`RandomState` の `SipHash` 鍵はプロセスごとにランダムで、
+//! 攻撃者がバケット一致へ到達できないため `[u8; 32]::eq` の短絡比較は実質的な側チャネルにならない
+//! と判断する（定数時間比較へは置換しない。`session::middleware` のモジュール doc 参照）。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -380,8 +363,7 @@ impl SessionStore {
     /// 有効期限）。応答の `expires_in` 等、呼び出し元が実際の保持契約値を
     /// 参照する必要がある箇所は [`crate::limits::SESSION_TTL`] 定数を直接
     /// 使わずこのアクセサーを経由する（[`SessionStore::with_limits`] で
-    /// 既定と異なる TTL を注入したストアとの乖離を防ぐため。Issue #813
-    /// codex-review P2 指摘）。
+    /// 既定と異なる TTL を注入したストアとの乖離を防ぐため）。
     pub fn ttl(&self) -> Duration {
         self.ttl
     }

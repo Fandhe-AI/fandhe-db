@@ -1,40 +1,23 @@
-//! `POST /v1/session/close` のワンタイム失効パイプライン本体（Issue #753・
-//! TASK-174・HTTP-8。関連 HTTP-5・HTTP-6。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-174・`docs/spec/04-behavior/http-transport.md` HTTP-8）。
+//! `POST /v1/session/close` のワンタイム失効パイプライン本体（Issue #753・TASK-174・HTTP-8。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-174・`docs/spec/04-behavior/http-transport.md`）。
 //!
-//! 呼び出し文脈: [`crate::http::router::Router`] が `target ==
-//! "/v1/session/close"` を一致させたときにのみ [`handle`] を呼ぶ。
-//! [`crate::http::session::issue::handle`] と同型の純関数として実装する
-//! （ソケット I/O を持たず、ヘッダ・本文バイト列・時刻 2 種だけを受け取り
-//! 応答バイト列を返す。直接単体テストできるようにするための設計）。
+//! [`crate::http::router::Router`] が `/v1/session/close` でのみ [`handle`] を呼ぶ。
+//! [`crate::http::session::issue::handle`] と同型の、ソケット I/O を持たない純関数。
 //!
 //! 手順（fail-closed。順序は契約の一部）:
-//! 1. [`crate::http::session::bearer::extract_bearer_token`] で
-//!    `Authorization: Bearer` を検証し [`crate::http::session::token::
-//!    SessionToken`] を取り出す（失敗はすべて `28000`）。**本文を読む前に
-//!    行う**——本ハンドラ内の本文検証（UTF-8・JSON・[`CLOSE_REQUEST_SCHEMA`]
-//!    のスキーマ）に限り、不正な本文を送りつけて `42601` に落とすことで
-//!    トークンの有無を推測させない（AC 2 の「Bearer 欠落は常に `28000`」を
-//!    本文の正しさに依存させない）。接続ハンドラ層（Issue #742。
-//!    `Content-Type` 不一致は `08P01`・`Content-Length` 上限超過は
-//!    `54000`）はこのハンドラより前段でルーティング前に確定するため、
-//!    その場合は Bearer 欠落であっても `28000` にはならず別コードで
-//!    先に落ちる契約であり、この保証の対象外
-//! 2. 本文を検証する。空本文（`Content-Length: 0`）、または
-//!    [`CLOSE_REQUEST_SCHEMA`]（フィールドを 1 つも持たない
-//!    [`crate::http::query::schema::ObjectSchema`]）を満たす JSON
-//!    オブジェクトのみを受理する（違反は `42601`）
-//! 3. [`crate::http::session::store::SessionStore::close`] を 1 回だけ呼ぶ
-//!    （`lookup` → `close` の 2 段にしない。ロック 2 回取得・TOCTOU の回避）。
-//!    `false`（未知・期限切れ・二重 close のいずれも区別しない）は `28000`
+//! 1. [`crate::http::session::bearer::extract_bearer_token`] で `Authorization: Bearer` を検証する
+//!    （失敗はすべて `28000`）。**本文を読む前に行う**。不正な本文で `42601` に落とさせてトークンの
+//!    有無を推測させないため。接続ハンドラ層（`Content-Type` 不一致は `08P01`・`Content-Length` 上限超過は
+//!    `54000`）はルーティング前に確定するので、その場合は Bearer 欠落でも `28000` にならず保証の対象外
+//! 2. 本文を検証する。空本文（`Content-Length: 0`）か、[`CLOSE_REQUEST_SCHEMA`]（フィールドを持たない
+//!    オブジェクト）を満たす JSON のみ受理（違反は `42601`）。不正本文でトークンを消費しないよう、
+//!    `SessionStore::close` より前に完了させる
+//! 3. [`crate::http::session::store::SessionStore::close`] を 1 回だけ呼ぶ（`lookup` → `close` の 2 段に
+//!    しない。ロック 2 回取得・TOCTOU の回避）。`false`（未知・期限切れ・二重 close を区別しない）は `28000`
 //! 4. 成功時は `200 OK`（[`SUCCESS_BODY`]）
 //!
-//! 不正本文で誤ってトークンを消費しないよう、本文検証は `SessionStore::close`
-//! より前に完了させる（手順 2 → 3 の順序）。
-//!
 //! いずれの応答にもテナント ID・トークンを含めない
-//! （`.claude/rules/security.md`「エラー・ログ経由で他テナントのデータ・
-//! 存在情報を漏らさない」）。
+//! （`.claude/rules/security.md`「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」）。
 
 use std::time::{Instant, SystemTime};
 

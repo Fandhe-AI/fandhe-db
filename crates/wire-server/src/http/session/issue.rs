@@ -1,35 +1,20 @@
-//! `POST /v1/session` の発行パイプライン本体（Issue #752・TASK-174・
-//! HTTP-4・HTTP-6。関連 HTTP-5・HTTP-7。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-174・`docs/spec/04-behavior/http-transport.md` HTTP-4・HTTP-6）。
+//! `POST /v1/session` の発行パイプライン本体（Issue #752・TASK-174・HTTP-4・HTTP-6。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-174・`docs/spec/04-behavior/http-transport.md`）。
 //!
-//! 呼び出し文脈: [`crate::http::router::Router`]（新設ルータ）が `target ==
-//! "/v1/session"` を一致させたときにのみ [`handle`] を呼ぶ。本モジュールは
-//! ソケット I/O を一切持たず、本文バイト列（[`crate::http::conn::Request::body`]
-//! 由来）と時刻 2 種（単調時計・壁時計）だけを受け取り、応答バイト列
-//! （[`Vec<u8>`]）を返す純粋な関数として実装する（`handle` を直接単体テストできる
-//! ようにするための設計）。
+//! [`crate::http::router::Router`] が `/v1/session` でのみ [`handle`] を呼ぶ。ソケット I/O を持たず、
+//! 本文バイト列と時刻 2 種（単調・壁時計）から応答バイト列を返す純粋な関数。
 //!
 //! 手順（fail-closed。順序は契約の一部）:
-//! 1. [`crate::http::body::body_as_utf8`] で本文を UTF-8 文字列へ昇格（不正なら
-//!    `42601`）
-//! 2. [`engine::json::parse_json`] で構文解析（不正なら `42601`）
-//! 3. [`SESSION_REQUEST_SCHEMA`]（`user`・`password` の 2 つの必須文字列
-//!    フィールドのみを許可する [`crate::http::query::schema::ObjectSchema`]）で
-//!    意味検証。必須欠落・未知キー・型不一致はいずれも `42601`（未知キーの拒否
-//!    により、クライアント自己申告の `tenant_id` 等も無視せず拒否する）
-//!    続けて任意キー `scope` を [`scope::parse_scope`] で検証する（形の不正は `42601`、表名件数の
-//!    超過は `54000`。HTTP-15・Issue #2100）。妥当なスコープはトークンへ束縛して発行し、要求ごとの
-//!    強制は `POST /v1/query` 側（Issue #2101）が担う（判定順は 42601／54000→認証 28P01）
-//! 4. [`crate::auth::verify`] で Argon2id 照合。失敗は `28P01`（HTTP 401）で、
-//!    固定遅延・ダミー KDF による対称性は `verify` 内部が担う（本モジュールは
-//!    追加の `sleep` を行わない）
-//! 5. 認証成功後にのみ [`SessionStore::issue`] を呼びトークンを発行する
-//!    （認証成功より前にセッション上限の判定を行わない。未認証クライアントへ
-//!    KDF を経ない高速経路・セッション数のオラクルを与えないための順序）。
-//!    上限超過等は [`IssueError::error_class`] が返す分類（`53300`／`XX000`）
-//!    へ写像する
-//! 6. 成功時は `{"token":"<...>","expires_in":<SESSION_TTL の秒数>}` を
-//!    `200 OK` で返す
+//! 1. [`crate::http::body::body_as_utf8`] と [`engine::json::parse_json`] で解析（不正なら `42601`）
+//! 2. [`SESSION_REQUEST_SCHEMA`]（必須文字列 `user`・`password` のみ許可）で意味検証。必須欠落・未知キー
+//!    （自己申告の `tenant_id` 等も拒否）・型不一致は `42601`。任意キー `scope` は [`scope::parse_scope`] で
+//!    検証し（形の不正は `42601`、表名件数の超過は `54000`。HTTP-15）、妥当ならトークンへ束縛する
+//!    （強制は `POST /v1/query` 側。判定順は 42601／54000→認証 28P01）
+//! 3. [`crate::auth::verify`] で Argon2id 照合。失敗は `28P01`（HTTP 401）。遅延の対称性は `verify` 内部が担う
+//! 4. 認証成功後にのみ [`SessionStore::issue`] を呼ぶ（認証前にセッション上限を判定すると、KDF を経ない
+//!    高速経路・セッション数のオラクルを与えるため）。上限超過等は [`IssueError::error_class`]
+//!    （`53300`／`XX000`）へ写像する
+//! 5. 成功時は `{"token":"<...>","expires_in":<SESSION_TTL の秒数>}` を `200 OK` で返す
 //!
 //! いずれの応答（成功・失敗）にもテナント ID・ユーザー名を含めない
 //! （security.md「エラー・ログ経由で他テナントのデータ・存在情報を漏らさない」）。
@@ -100,10 +85,10 @@ impl HandleError {
 /// `now_mono` は [`SessionStore::issue`] の TTL 起点（単調時計）を取得する
 /// サンク（`Fn() -> Instant`）で、本文パース・スキーマ検証・Argon2id 照合が
 /// すべて成功した**後**、`SessionStore::issue` を呼ぶ直前にのみ 1 回呼ぶ
-/// （即値 `Instant` ではなくサンクにするのは、呼び出し元が要求受理時点の
-/// 時刻を先取りして渡すと、Argon2id 計算・セマフォ待機の時間ぶん TTL 起点が
-/// 早まり「発行時刻起点で TTL 開始」という `SessionStore` の契約より実質的に
-/// 短い TTL になってしまうため。Issue #813 codex-review P1 指摘）。
+/// （即値 `Instant` ではなくサンクにするのは、要求受理時点の時刻を先取りして
+/// 渡すと、Argon2id 計算・セマフォ待機の時間ぶん TTL 起点が早まり
+/// 「発行時刻起点で TTL 開始」という `SessionStore` の契約より短い TTL に
+/// なってしまうため）。
 /// `now_wall` は応答の `Date` ヘッダ（壁時計）に使う。production は
 /// `Instant::now`（関数参照）／`SystemTime::now()` を渡し、決定的単体テストは
 /// 固定時刻を返すクロージャを注入できる。
@@ -250,8 +235,7 @@ fn issue_error_message(e: &session::store::IssueError) -> &'static str {
 /// [`SessionStore`] の [`SessionStore::ttl`] から取る。固定定数
 /// `crate::limits::SESSION_TTL` を直接使わないのは、[`SessionStore::with_limits`] で
 /// 既定と異なる TTL を注入したストアを `Router::new` が受け取った場合に
-/// 応答の `expires_in` と実際の失効時刻が乖離しないようにするため
-/// （Issue #813 codex-review P2 指摘）。
+/// 応答の `expires_in` と実際の失効時刻が乖離しないようにするため。
 fn success_body(token_encoded: &str, ttl: std::time::Duration) -> String {
     let mut out = String::with_capacity(64);
     out.push('{');

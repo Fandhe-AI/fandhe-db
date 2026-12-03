@@ -1,55 +1,23 @@
-//! NoSQL 表層（HTTP/1.1 最小サブセット）の TLS 終端（Issue #968・親 #941・
-//! TASK-228。対象ビヘイビア WIRE-9・HTTP-9・HTTP-10）。
+//! NoSQL 表層（HTTP/1.1 最小サブセット）の TLS 終端（Issue #968。WIRE-9・HTTP-9・HTTP-10）。
 //!
-//! `crate::http::listener::accept_loop_with_handler` が TLS 構成を持つ場合
-//! （`main.rs::run_server` の nosql 分岐が `--tls-cert`／`--tls-key` を渡した
-//! とき）に、接続 1 本ごとに [`serve_connection`] を呼ぶ。HTTP には pg wire の
-//! `SSLRequest` のような明示ネゴシエーションが無いため、接続受理直後の
-//! 先頭 1 バイトを `peek` して TLS レコード（`0x16`）か平文 HTTP かを判定する
-//! （[`classify_first_byte`]）。TLS と判定した接続は
-//! [`crate::tls::server_handshake::perform_server_handshake`] でハンドシェイク
-//! してから [`crate::tls::stream::TlsStream`] へ包み、それ以外は平文のまま、
-//! いずれも同じ [`crate::http::conn::handle_connection_with`]（`S:
-//! crate::wire_stream::WireStream` に一般化済み）へ委譲する。要求の解析・
-//! 応答の組み立てはここでは一切行わない（本モジュールの責務はトランスポート
-//! 層の終端のみ）。
+//! `crate::http::listener::accept_loop_with_handler` が TLS 構成を持つ場合、接続ごとに
+//! [`serve_connection`] を呼ぶ。HTTP には `SSLRequest` 相当が無いため、先頭 1 バイトを `peek` して
+//! TLS レコード（`0x16`）か平文かを判定する（[`classify_first_byte`]）。TLS は
+//! [`crate::tls::server_handshake::perform_server_handshake`] 後に [`crate::tls::stream::TlsStream`]
+//! へ包み、いずれも [`crate::http::conn::handle_connection_with`] へ委譲する。要求の解析・応答の組み立ては行わない。
 //!
-//! fail-closed の設計判断（設計記録: `docs/design/tls-wire-connection.md`
-//! 「HTTPS 表層（#968）」節。H1〜H7 として番号を振っている）:
-//! - H1: 先頭バイト判定は `0x16`（TLS ハンドシェイクレコード）のみを TLS と
-//!   みなす。HTTP 要求行の先頭にこのバイトは現れないため曖昧さは無い。
-//! - H2: `--tls-mode require` は平文と判定した接続を要求を一切解釈せず
-//!   即座に閉じる。`allow` は平文ハンドラへそのまま進む。
-//! - H3: ハンドシェイクの絶対期限は `perform_server_handshake` が使う
-//!   `HANDSHAKE_READ_TIMEOUT`（SQL wire の TLS 経路と同じ定数。Issue #966）
-//!   に委ねる。前後で接続のタイムアウト設定を退避・復元する
-//!   （`crate::handshake::handle_tls_upgrade` と同型）。
-//! - H4: TLS 構成時の同時接続数上限超過は `--tls-mode` で分岐する
-//!   （codex-review 指摘・Issue #968 是正。旧実装は `tls.is_some()` のみで
-//!   無応答クローズしており、`allow` 下の平文クライアントへも既存の
-//!   503／`53300` 応答が返らなくなる回帰があった）。`require` は平文と
-//!   TLS レコードのどちらであっても要求を解釈せず即座に閉じる（TLS
-//!   ハンドシェイクをしていないクライアントに平文 503 を送ると `require`
-//!   下での平文送出になり `--tls-mode require` の意図に反するため）。
-//!   `allow` は [`reject_or_close_over_limit`] が `RejectWorkerLimiter` の
-//!   枠の中で先頭バイトを期限付きで `peek` し、平文なら既存の 503／
-//!   `53300` 応答（[`conn::reject_too_many_connections`]）を返す。TLS
-//!   レコードと判定した場合も（codex-review 再指摘・同 Issue 是正）
-//!   ハンドシェイクを完了したうえで同じ応答を TLS 上で返す（拒否応答が
-//!   `write_all` 直後の `shutdown(Both)` で未読データを残したまま閉じて
-//!   TCP RST になり応答を読めなくなる回帰は、[`conn::
-//!   reject_too_many_connections_on`] 側の有界 lingering close で対処
-//!   済み）。呼び出し元（`listener::accept_loop_with_handler`）が `tls`
-//!   の有無と `--tls-mode` で分岐する。
-//! - H5: `--tls-scram-channel-binding enable` × nosql は起動を拒否せず
-//!   no-op として受理する（`main.rs` 側の判断。NoSQL 表層は SASL 往復を
-//!   持たないため実際には提示されない）。本モジュールに直接の関与は無い。
-//! - H6: `close_notify` を経ない TLS 下層 EOF は `TlsStream` が
-//!   `UnexpectedEof`／`InvalidData` を返すため、平文なら「宣言長より短い
-//!   本文」として `08P01` 応答になる経路が TLS では無応答クローズになる
-//!   （失敗した TLS ストリームへは応答を書けないため許容する）。
-//! - H7: 終端は `graceful_close`（TLS では `close_notify` 送出。平文では
-//!   no-op）してから `shutdown_both` する。
+//! fail-closed の設計判断（`docs/design/tls-wire-connection.md`「HTTPS 表層（#968）」節の H1〜H7）:
+//! - H1・H2: `0x16` のみを TLS とみなす（HTTP 要求行の先頭に現れない）。`--tls-mode require` は平文と
+//!   判定した接続を、要求を解釈せず閉じる。`allow` は平文ハンドラへ進む。
+//! - H3: ハンドシェイクの絶対期限は `HANDSHAKE_READ_TIMEOUT`（SQL wire の TLS 経路と同じ定数）に委ね、
+//!   前後で接続のタイムアウト設定を退避・復元する（`crate::handshake::handle_tls_upgrade` と同型）。
+//! - H4: TLS 構成時の同時接続数上限超過は `--tls-mode` で分岐する。`require` は平文・TLS を問わず要求を
+//!   解釈せず閉じる（未ハンドシェイクのクライアントへ平文 503 を送ると意図に反する）。`allow` は
+//!   [`reject_or_close_over_limit`] が先頭バイトを期限付き `peek` し、平文なら既存の 503／`53300`
+//!   （[`conn::reject_too_many_connections`]）、TLS ならハンドシェイク後に TLS 上で同じ応答を返す。
+//! - H5: `--tls-scram-channel-binding enable` × nosql は no-op（NoSQL 表層は SASL 往復を持たない）。
+//! - H6: `close_notify` を経ない TLS 下層 EOF は、平文なら `08P01` 応答になる経路でも無応答クローズになる。
+//! - H7: 終端は `graceful_close`（TLS は `close_notify` 送出、平文は no-op）してから `shutdown_both` する。
 
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -147,33 +115,19 @@ pub(crate) fn serve_connection<H: RequestHandler>(
 
 /// [`crate::http::listener::accept_loop_with_handler`] の同時接続数上限超過
 /// 経路（`--tls-mode allow` の場合）から呼ばれる、拒否応答ワーカースレッド内
-/// 専用の分岐（Issue #968 codex-review P1 是正）。
+/// 専用の分岐（H4）。
 ///
-/// `tls.is_some()` だけで無応答クローズすると、`--tls-mode allow` で本来
-/// 受理されるはずの平文 HTTP クライアントに対しても、TLS 未構成時と同じ
-/// 既存の 503／`wire_code` 53300 応答（[`conn::reject_too_many_connections`]）
-/// が返らなくなり、AGENTS.md の「公開 API・エラー契約の互換性（P1）」に反する
-/// 退行になる。`allow` は平文接続を受理するモードのため、上限超過時も
-/// 平文なら既存の拒否応答を維持する（`require` は `listener::
-/// accept_loop_with_handler` 側で本関数を経由せず常に無応答クローズする。
-/// TLS のみ受理するモードで平文へ応答を返す理由が無いため）。
-///
-/// 先頭バイトが TLS レコードの場合も、[`crate::tls::server_handshake::
-/// perform_server_handshake`] でハンドシェイクを完了したうえで同じ 503／
-/// `53300` 応答を TLS 上で返す（codex-review 再指摘・Issue #968 是正: 旧
-/// 実装はハンドシェイクをせず無応答クローズしており、`allow` の下でも
-/// HTTPS クライアントだけがこのエラー契約から取り残されていた）。
-/// `RejectWorkerLimiter` は本関数の呼び出し 1 回＝1 スレッドで既に有界化
-/// 済みのため、ハンドシェイク自体の絶対期限（`HANDSHAKE_READ_TIMEOUT`。
-/// `serve_tls_connection` と同じ）がそのままこの拒否ワーカーの専有時間の
-/// 上限になる（`read_timeout` は `--read-timeout-secs` 由来で、ハンドシェイク
-/// の絶対期限として渡す）。
-///
-/// 先頭 1 バイトの `peek` には [`crate::limits::REJECT_TLS_PROBE_TIMEOUT`]
-/// を読み取りタイムアウトとして適用する（`RejectWorkerLimiter` の枠を
-/// 無期限に占有しない。`peek` が `Ok(0)`／`Err`（タイムアウト超過含む）の
-/// 場合は TLS ハンドシェイクをしていないクライアントへ応答を書く根拠が
-/// 無いため、`serve_connection` と同じく応答を書かずに閉じる）。
+/// - 平文: `allow` は平文を受理するモードのため、上限超過時も既存の 503／
+///   `wire_code` 53300 応答（[`conn::reject_too_many_connections`]）を返す
+///   （エラー契約の互換性。`require` は呼び出し元が本関数を経由せず常に
+///   無応答クローズする）。
+/// - TLS レコード: [`crate::tls::server_handshake::perform_server_handshake`]
+///   を完了したうえで同じ応答を TLS 上で返す。ハンドシェイクの絶対期限
+///   （`HANDSHAKE_READ_TIMEOUT`。`read_timeout` はその期限として渡す）が
+///   `RejectWorkerLimiter` の枠の専有時間の上限になる。
+/// - 先頭 1 バイトの `peek` は [`crate::limits::REJECT_TLS_PROBE_TIMEOUT`] で
+///   期限を付ける。`Ok(0)`／`Err`（タイムアウト含む）の場合は応答を書く根拠が
+///   無いため、`serve_connection` と同じく応答を書かずに閉じる。
 pub(crate) fn reject_or_close_over_limit(
     stream: TcpStream,
     config: Arc<TlsServerConfig>,

@@ -1,29 +1,18 @@
-//! `Authorization: Bearer <token>` ヘッダの受信データ経路（Issue #753・
-//! TASK-174・HTTP-8。関連 HTTP-5・HTTP-6。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-174・`docs/spec/04-behavior/http-transport.md` HTTP-8）。
+//! `Authorization: Bearer <token>` ヘッダの受信データ経路（Issue #753・TASK-174・HTTP-8。
+//! ポインタ: `docs/spec/05-tasks.md` TASK-174・`docs/spec/04-behavior/http-transport.md`）。
 //!
-//! 呼び出し文脈: [`crate::http::session::close::handle`] が要求本文を読む前に
-//! [`extract_bearer_token`] を呼び、`Authorization` ヘッダから
-//! [`crate::http::session::token::SessionToken`] を取り出す。
-//! `POST /v1/query` 前段の認証ミドルウェア（`session::middleware::
-//! authenticate`。Issue #754）も本モジュールを再利用する共有 seam であり、
-//! `close` モジュールへインライン化しない。
+//! [`crate::http::session::close::handle`] が本文を読む前に [`extract_bearer_token`] を呼び、
+//! [`crate::http::session::token::SessionToken`] を取り出す。`POST /v1/query` 前段の認証ミドルウェア
+//! （`session::middleware::authenticate`）も再利用する共有 seam なので `close` へインライン化しない。
 //!
-//! 受信データ経路のため `unwrap`／`expect`／添字アクセス（`[]`）を用いず、
-//! [`crate::http::headers::Headers::get_single`]・`from_utf8`・
-//! [`crate::http::session::token::SessionToken::parse`] の順にフォリブルに
-//! 処理する。
+//! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず、[`crate::http::headers::Headers::get_single`]・
+//! `from_utf8`・[`crate::http::session::token::SessionToken::parse`] の順にフォリブルに処理する。
 //!
 //! ## 失敗の集約（存在オラクル非公開設計）
-//!
-//! ヘッダ欠落・重複・スキーム不一致・トークン長不正・base64url 不正・
-//! 非正準表現のいずれも、区別可能な情報を一切外へ出さず
-//! [`ErrorClass::AuthRequired`]（`28000`）へ一様に写像する。`client_message`
-//! は variant によらず単一の固定文言を返す。重複 `Authorization` ヘッダを
-//! `08P01`（`headers.rs` の一般則）ではなく本モジュールの `28000` として
-//! 扱うのは、`Authorization` の受理判定はすべて認証エラーへ収束させ、
-//! `POST /v1/query` 前段ミドルウェア（#754）とも単一の出口を共有するための
-//! 意図的な差別化である。
+//! ヘッダ欠落・重複・スキーム不一致・トークン長不正・base64url 不正・非正準表現のいずれも、区別可能な
+//! 情報を外へ出さず [`ErrorClass::AuthRequired`]（`28000`）へ一様に写像する。`client_message` は variant に
+//! よらず固定文言。重複 `Authorization` を `08P01`（`headers.rs` の一般則）ではなく `28000` とするのは、
+//! 受理判定をすべて認証エラーへ収束させ、ミドルウェアと単一の出口を共有するための意図的な差別化である。
 
 use crate::http::headers::Headers;
 use crate::http::session::token::{SessionToken, TokenError};
