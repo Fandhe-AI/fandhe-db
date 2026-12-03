@@ -102,14 +102,14 @@ fn read(s: &Storage, index: &str, tenant: &str) -> UniqueValidity {
     read_unique_validity(&rt, &d, &key(tenant)).expect("read validity")
 }
 
-fn commit(s: &Storage, f: impl FnOnce(&redb::WriteTransaction)) {
+fn apply_txn(s: &Storage, f: impl FnOnce(&redb::WriteTransaction)) {
     let txn = s.begin_write_txn().expect("txn");
     f(&txn);
     crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
 fn mark(s: &Storage, index: &str, tenant: &str) {
-    commit(s, |t| {
+    apply_txn(s, |t| {
         mark_unique_valid_in_txn(t, "mv", &key(tenant), index).expect("mark")
     });
 }
@@ -136,7 +136,7 @@ fn raw_of(s: &Storage, tenant: &str) -> Option<Vec<u8>> {
 }
 
 fn put_raw(s: &Storage, tenant: &str, bytes: &[u8]) {
-    commit(s, |t| {
+    apply_txn(s, |t| {
         let mut tbl = t
             .open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)
             .expect("open");
@@ -154,7 +154,7 @@ fn legacy_database_without_state_reads_invalid() {
     }
     // 表があってもエントリが無ければ無効。
     mark(&s, "ux", "alice");
-    commit(&s, |t| {
+    apply_txn(&s, |t| {
         mark_unique_invalid_in_txn(t, "mv", &key("alice"), "ux").expect("invalid")
     });
     assert!(raw(&s).is_empty());
@@ -180,7 +180,7 @@ fn three_contexts_are_independent() {
     );
     mark(&s, "ux", "carol");
     let bob = raw_of(&s, "bob");
-    commit(&s, |t| {
+    apply_txn(&s, |t| {
         mark_unique_invalid_in_txn(t, "mv", &key("carol"), "ux").expect("invalid")
     });
     assert_eq!(raw_of(&s, "alice"), alice);
@@ -188,7 +188,7 @@ fn three_contexts_are_independent() {
     assert_eq!(raw_of(&s, "carol"), None);
     assert_eq!(read(&s, "ux", "carol"), UniqueValidity::Invalid);
     // 文脈単位の消去も他文脈に触れない。
-    commit(&s, |t| {
+    apply_txn(&s, |t| {
         remove_context_unique_validity_in_txn(t, "mv", &key("bob")).expect("remove")
     });
     assert_eq!(raw_of(&s, "alice"), alice);
