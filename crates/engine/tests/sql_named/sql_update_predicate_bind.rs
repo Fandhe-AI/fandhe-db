@@ -149,11 +149,9 @@ fn where_clause_omission_binds_with_empty_filters() {
 }
 
 /// [`engine::sql::parser::check_dml_affected_rows_with_limit`] が公開 API として
-/// 到達可能であることを固定する（実行結線〔Issue #871〕が対象行集合確定後・
-/// 変更開始前に呼ぶ契約。計画 §2.4）。Issue #997・オーナー判断の改訂
-/// （2026-09-27）で唯一の上限判定 API となった：`limit` が `None`（既定・
-/// 上限なし）なら常に成功、`Some(limit)`（CLI 明示指定時）なら超過を
-/// `54000` で拒否する。
+/// 到達可能であることを固定する（実行結線が対象行集合確定後・変更開始前に呼ぶ契約。
+/// 計画 §2.4）。唯一の上限判定 API で、`limit` が `None`（既定・上限なし）なら常に成功、
+/// `Some(limit)`（CLI 明示指定時）なら超過を `54000` で拒否する。
 #[test]
 fn check_dml_affected_rows_with_limit_is_reachable() {
     assert!(engine::sql::parser::check_dml_affected_rows_with_limit(1_000_000, None).is_ok());

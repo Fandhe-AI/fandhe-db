@@ -127,7 +127,7 @@ fn lowered_limit_applies_to_prepared_statements() {
     );
 }
 
-/// 構文解析時の定数式評価（INSERT VALUES・列 DEFAULT）にも下げた上限が効く（Issue #2125 レビュー指摘）。
+/// 構文解析時の定数式評価（INSERT VALUES・列 DEFAULT）にも下げた上限が効く。
 #[test]
 fn lowered_limit_applies_to_parse_time_const_folding() {
     let (_g, core) = open_with("tshl-fold", Some(HeadlineLimits::new(OUT.len() - 1, 1)));
@@ -159,7 +159,7 @@ fn default_core_uses_hard_limits() {
     assert_eq!(out.len(), doc.len() + "<b></b>".len());
 }
 
-/// 拡張クエリ（Parse/Bind）経路の INSERT VALUES 定数畳み込みにも下げた上限が効く（Issue #2125 レビュー指摘）。
+/// 拡張クエリ（Parse/Bind）経路の INSERT VALUES 定数畳み込みにも下げた上限が効く。
 #[test]
 fn lowered_limit_applies_to_extended_query_const_folding() {
     let (_g, core) = open_with("tshl-ext-fold", Some(HeadlineLimits::new(OUT.len() - 1, 8)));

@@ -2147,7 +2147,7 @@ fn index_name_outcomes<'a>(
     (a, b)
 }
 
-/// codex P1（#3734）: `DROP INDEX i` の後に `i` を書き込み・EXPLAIN の対象にした文は、拡張クエリの Parse でも
+/// `DROP INDEX i` の後に `i` を書き込み・EXPLAIN の対象にした文は、拡張クエリの Parse でも
 /// 簡易クエリと同じ `42P01`（DROP を確定させた世界と一致）になる。確定済みの索引（DROP していない）・
 /// `ROLLBACK TO` で戻った索引・無関係な DDL だけを積んだ Tx は `42809` のまま。
 #[test]

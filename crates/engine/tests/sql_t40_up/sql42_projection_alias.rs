@@ -375,7 +375,7 @@ fn aliased_columns_inside_subqueries() {
 }
 
 /// 別名付き疑似列 `id` を内側投影にしても、別名なしと同じ整数族として `IN`・スカラー比較が
-/// 通る（codex-review P1 指摘対応。別名で値や型の扱いを変えない）。
+/// 通る（別名で値や型の扱いを変えない）。
 #[test]
 fn aliased_id_keeps_integer_family_in_subqueries() {
     let (core, ctx, _g) = setup();

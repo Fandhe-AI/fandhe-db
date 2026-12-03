@@ -137,8 +137,7 @@ fn count_star_hits_cache_on_second_query_within_same_generation() {
 /// `SUM`/`MIN`/`MAX` の「cold」呼び出しが実際には既存キャッシュへヒットして
 /// しまい cold/hot 比較が成立しない。集計ごとに新しい `EngineCore`（＝新しい
 /// 空のキャッシュ）を使うことで、各集計の cold 呼び出しが真に
-/// `VisibleBitmapCache` を経由しない通常走査であることを保証する
-/// （codex-review 指摘対応）。
+/// `VisibleBitmapCache` を経由しない通常走査であることを保証する。
 #[test]
 fn id_aggregates_match_between_cold_and_hot_cache() {
     for sql in [
