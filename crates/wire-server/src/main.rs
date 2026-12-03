@@ -1,8 +1,6 @@
-//! wire-server: PostgreSQL wire プロトコル v3 互換の自作実装を持つバイナリ層。
-//!
-//! 責務境界: クライアント接続の受け付け・wire プロトコルのパース/応答整形を担い、
-//! クエリの実処理は `engine` クレート（コアロジック層）へ委譲する（TASK-73 で
-//! 簡易クエリプロトコルを `engine::core::EngineCore` へ接続した）。
+//! wire-server: PostgreSQL wire プロトコル v3 互換の自作実装を持つバイナリ層。クライアント接続の受け付け・
+//! wire プロトコルのパース/応答整形を担い、クエリの実処理は `engine` クレート（コアロジック層）へ委譲する。
+//! 仕様のポインタは `docs/spec/05-tasks.md`。
 //!
 //! CLI: `wire-server --users <path> --db <path> [--bind <addr:port>]
 //! [--surface sql|nosql]
@@ -21,594 +19,345 @@
 //! [--tls-cert <pem> --tls-key <pem> [--tls-mode require|allow]
 //!  [--tls-scram-channel-binding enable|disable]]
 //! [--fault-inject post-commit-panic]`
-//! （既定 bind: `127.0.0.1:5432`）。`--db` は必須（省略時は fail-closed で
-//! 非 0 終了。匿名・揮発 DB の暗黙生成はしない。TASK-73・WIRE-1）。
+//! （既定 bind: `127.0.0.1:5432`）。`--db` は必須（省略時は fail-closed で非 0 終了。匿名・揮発 DB の
+//! 暗黙生成はしない）。
 //!
-//! `--surface`（Issue #734・#735・TASK-171／HTTP-1・HTTP-9）: クエリ
-//! インターフェースを SQL 表層（現行の PostgreSQL wire プロトコル）／NoSQL
-//! 表層（HTTP/1.1 最小サブセット。TASK-172 以降）の 2 択で排他選択する
-//! opt-in 注入点。未指定は `sql`（既定・現行経路のままビット同一）。値の
-//! 解決は `surface::parse` に一本化し、不正な値・値欠落・2 回目以降の
-//! 重複指定はいずれも fail-closed で起動エラー（既定へ黙って読み替えない）。
-//! 両表層とも `GuardedBindAddrs::resolve`／`bind()` を共有した**後**に
-//! accept ループだけを分岐する（HTTP-9: nosql 選択時も WIRE-7 と同じ bind
-//! ガードを通る）。`sql` は `server::accept_loop_with_engine`、`nosql` は
-//! `http::listener::accept_loop_with_router`（Issue #743・#747・#752。読み取り
-//! 30 秒タイムアウト・同時接続数 64 の共有リミッターを SQL wire と同一契約で
-//! 適用したうえで、接続ハンドラ本体〔`http::conn::handle_connection_with`〕
-//! を呼ぶ。要求パース・panic 非伝播は Issue #747、ルーティング（`/v1/session`
-//! を `http::session::issue::handle` へ、`/v1/session/close` を
-//! `http::session::close::handle` へ、`/v1/query` を
-//! `http::session::middleware::authenticate` 経由で `http::query::gate::
-//! handle` へディスパッチ・他パスは `08P01`）は Issue #752・#753・#754・
-//! #758 で実装済み（3 エンドポイント限定・未知パス／非 POST の網羅は
-//! #758）。`/v1/query` の op 束縛・実行は Issue #759 以降が追記する）を
-//! 呼ぶ。いずれも `match surface` の前に
-//! 1 回だけ構築した同一の
-//! `limits::ConnectionLimiter` インスタンスを受け取る。選ばれていない
-//! 側のリスナーは構造的に bind されない（HTTP-1 の排他方針）。
-//! `--fault-inject post-commit-panic`（Issue #705。feature `fault-injection`
-//! 有効ビルド限定・**テスト専用**）: `INSERT` の commit 成功直後に自プロセスを
-//! 1 回だけ panic させ、TASK-97・RECOVER-6 の緊急応答
-//! （`C`=`XX000`・`D`=`state=may_be_committed`。ERR-5）と後続の abort を外部
-//! クライアントから観測できるようにする。既定ビルド（feature 無効）では
-//! このフラグ自体が存在せず `unknown argument: --fault-inject` で非 0 終了する
-//! （fail-closed）。値欠落・不正値・重複指定も同様に起動エラー。詳細は
-//! `wire_server::fault_injection` モジュールドキュメント・
-//! `docs/design/three-client-e2e-harness.md`「Issue #705」節参照。
+//! 共通契約: 値を取るフラグは原則として、不正な値・値欠落・2 回目以降の重複指定・前提フラグの欠落をすべて
+//! fail-closed で起動エラーにし、既定へ黙って読み替えない。値の解決は各 `wire_server::*_opt` モジュールに
+//! 一本化し、`EngineCore::with_*` へ起動時に 1 回だけ注入する（セッション・SQL・HTTP からは変更できない）。
+//! 下記の `--max-*` 系は、特記が無ければプロセス全体の上限を起動時に**下げる方向だけ**設定できる opt-in
+//! で、未指定はハード上限と同値（挙動不変）。各フラグの詳細は `docs/design/` の対応する設計文書にある。
 //!
-//! `--search-engine`（Issue #656）: `--planner-endpoint` 等（TASK-117）と同型の
-//! opt-in 注入点。未指定または `default` は現行どおり `EngineCore::open`
-//! （既定＝ブルートフォース）をそのまま呼び、`hnsw`／`hnsw_f16`／`hnsw_i8` は
-//! `EngineCore::open_with_engine`（Issue #402〜#413・#513・#520 系の HNSW opt-in
-//! 経路。索引ノード常駐精度は f32／f16／I8）へ分岐する。値の解決は
-//! `search_engine_opt::parse`／`to_engine_kind_with` に一本化し（untrusted な
-//! CLI 文字列から `engine::search_engine::SearchEngineKind` へ到達する唯一の
-//! 入口）、不正な値・値欠落・2 回目以降の重複指定はいずれも fail-closed で
-//! 起動エラー（既定へ黙って読み替えない）。選択結果は `EXPLAIN` の
-//! `engine:`／`hnsw_params:` 行（Issue #411）で確認できる。
+//! `--surface`（HTTP-1・HTTP-9）: クエリインターフェースを SQL 表層（PostgreSQL wire）／NoSQL 表層
+//! （HTTP/1.1 最小サブセット）から排他選択する。未指定は `sql`。解決は `surface::parse`。両表層とも
+//! `GuardedBindAddrs::resolve`／`bind()` を共有した**後**に accept ループだけを分岐する（nosql でも WIRE-7 の
+//! bind ガードを通る）。`sql` は `server::accept_loop_with_engine`、`nosql` は
+//! `http::listener::accept_loop_with_router`（読み取り 30 秒タイムアウト・同時接続数 64 の共有リミッターを
+//! SQL wire と同一契約で適用し、`http::conn::handle_connection_with` を呼ぶ）。どちらも `match surface` の前に
+//! 1 回だけ構築した同一の `limits::ConnectionLimiter` を受け取り、選ばれていない側のリスナーは bind されない。
 //!
-//! `--hnsw-full-scan-ratio`／`--hnsw-acorn-max-visible-ratio`／
-//! `--hnsw-sparse-visited-max`（Issue #657。親 Issue #656「対象外」節で
-//! 持ち越された探索パラメータの opt-in 露出）: `--search-engine` が `hnsw`／
-//! `hnsw_f16`／`hnsw_i8` のいずれかのときのみ指定できる（`default`／未指定と
-//! 同時指定・値欠落・形状不正（`<num>/<den>` 以外・非負整数以外）・意味不正
-//! （分母 0・`num > den`・`acorn_max_visible_ratio < full_scan_ratio`）・
-//! 重複指定はいずれも fail-closed で起動エラー。パースは
+//! `--fault-inject post-commit-panic`（feature `fault-injection` 有効ビルド限定・**テスト専用**）:
+//! `INSERT` の commit 成功直後に自プロセスを 1 回だけ panic させ、緊急応答（`C`=`XX000`・
+//! `D`=`state=may_be_committed`。ERR-5）と後続の abort を外部クライアントから観測できるようにする。
+//! 既定ビルドではフラグ自体が存在せず `unknown argument: --fault-inject` で非 0 終了する（fail-closed）。
+//! `wire_server::fault_injection`・`docs/design/three-client-e2e-harness.md` 参照。
+//!
+//! `--search-engine`: 未指定または `default` は `EngineCore::open`（既定＝ブルートフォース）、
+//! `hnsw`／`hnsw_f16`／`hnsw_i8` は `EngineCore::open_with_engine`（索引ノード常駐精度は f32／f16／I8）へ分岐する。
+//! 解決は `search_engine_opt::parse`／`to_engine_kind_with`（untrusted な CLI 文字列から
+//! `engine::search_engine::SearchEngineKind` へ至る唯一の入口）。選択結果は `EXPLAIN` の
+//! `engine:`／`hnsw_params:` 行で確認できる。
+//!
+//! `--hnsw-full-scan-ratio`／`--hnsw-acorn-max-visible-ratio`／`--hnsw-sparse-visited-max`: `--search-engine` が
+//! `hnsw*` のときのみ指定できる（`default`／未指定との同時指定、形状不正〔`<num>/<den>` 以外・非負整数以外〕、
+//! 意味不正〔分母 0・`num > den`・`acorn_max_visible_ratio < full_scan_ratio`〕は起動エラー）。パースは
 //! `search_engine_opt::parse_ratio`／`parse_sparse_visited_max`、意味検証は
-//! `ValidatedHnswParams::with_full_scan_ratio`／`with_acorn_max_visible_ratio`
-//! に一本化する）。既定値（`full_scan_ratio`=1/10・`acorn_max_visible_ratio`=
-//! none・`sparse_visited_max`=0）は未指定時のまま不変（R2）。`m`／`ef_*` の CLI
-//! 露出は引き続き対象外。`full_scan_ratio`／`acorn_max_visible_ratio` は
-//! テナント存在情報に繋がるため `EXPLAIN` の `hnsw_params:` 行へは出さない
-//! （Issue #411 の方針を維持。`sparse_visited_max=` は Issue #497 で既に
-//! 露出済み）。
+//! `ValidatedHnswParams::with_full_scan_ratio`／`with_acorn_max_visible_ratio`。既定値（`full_scan_ratio`=1/10・
+//! `acorn_max_visible_ratio`=none・`sparse_visited_max`=0）は未指定時のまま不変。`m`／`ef_*` の CLI 露出は対象外。
+//! `full_scan_ratio`／`acorn_max_visible_ratio` はテナント存在情報に繋がるため `EXPLAIN` の `hnsw_params:` 行へ出さない。
 //!
-//! `--durability`（Issue #850。親 Issue #849 が公開した
-//! `engine::storage::WriteDurability`・`EngineCore::open_with_durability` へ
-//! `--search-engine`（Issue #656）と同型の opt-in CLI から到達する）:
-//! `immediate`／`none` の閉じた語彙のみを受理し、未指定は `immediate`
-//! （既定・既存挙動とビット同一）のまま不変。不正な値・値欠落・2 回目以降の
-//! 重複指定はいずれも fail-closed で起動エラー（既定へ黙って読み替えない）。
-//! `none` を明示選択すると commit 成功応答は永続を保証しなくなる
-//! （損失ウィンドウの詳細は `docs/design/ingest-write-path.md`「Issue #849
-//! 追記」節参照）ため、`none` 選択時のみ起動ログへ英語の警告を 1 行出す
-//! （`durability_opt::token_for` で診断用トークンへ変換）。値の解決は
-//! `durability_opt::parse` に一本化し、`--search-engine` との組合せは
-//! `open_engine_core` の 4 分岐（既定 durability × エンジン有無・非既定
-//! durability × エンジン有無）で処理する（`EngineCore::from_storage` は
-//! `search_engine_kind()` が構造的に `None` になり `EXPLAIN` の `engine:` 行が
-//! divergent するため使わない。`open_engine_core` のドキュメント参照）。
-//! `EXPLAIN` への durability 設定の露出は対象外。
+//! `--durability`: `immediate`／`none` の閉じた語彙のみ。未指定は `immediate`（既定）。`none` は commit 成功応答が
+//! 永続を保証しなくなる（損失ウィンドウは `docs/design/ingest-write-path.md`）ため、選択時のみ起動ログへ英語の警告を
+//! 1 行出す（`durability_opt::token_for`）。解決は `durability_opt::parse`。`--search-engine` との組合せは
+//! `open_engine_core` の 4 分岐（既定 durability × エンジン有無・非既定 durability × エンジン有無）で処理する
+//! （`EngineCore::from_storage` は `search_engine_kind()` が `None` になり `EXPLAIN` の `engine:` 行が
+//! divergent するため使わない）。`EXPLAIN` への durability 設定の露出は対象外。
 //!
-//! `--ddl-allowed-users`（Issue #902・SQL-23・TASK-203。`DROP TABLE` の DDL
-//! 実行権限ゲート `engine::sql::ddl::require_ddl_permission` へ untrusted な
-//! CLI 文字列から到達する唯一の入口）: カンマ区切りの username 列挙を
-//! `--users` で読み込んだユーザーストアへ照合し、認証成功後の handshake が
-//! それらの username に限り接続の `SessionState::allow_ddl` を呼ぶ（他の
-//! opt-in と同じく起動後に変更できない構成値。値欠落・空要素・重複要素・
-//! 未知 username・フラグの重複指定はいずれも fail-closed で起動エラー）。
-//! 未指定は DDL 実行権限を持つユーザーが 0 人のまま（全 DDL 文が `42501`
-//! で拒否される既定）。値の解決は `ddl_permission_opt::parse`・
-//! `UserStore::with_ddl_allowed_users` に一本化する。
+//! `--ddl-allowed-users`（SQL-23。`engine::sql::ddl::require_ddl_permission` へ至る唯一の入口）: カンマ区切りの
+//! username 列挙を `--users` のユーザーストアへ照合し、認証成功後の handshake がそれらの username に限り
+//! `SessionState::allow_ddl` を呼ぶ。空要素・重複要素・未知 username も起動エラー。未指定は DDL 実行権限を持つ
+//! ユーザーが 0 人のまま（全 DDL 文が `42501` で拒否される）。解決は `ddl_permission_opt::parse`・
+//! `UserStore::with_ddl_allowed_users`。
 //!
-//! `--users` ファイルは**初期ブートストラップ専用**（Issue #2238・SQL-39 (3)(5)）: 起動時に、ロールが
-//! 無いテナントでだけファイルの行から初期ロール（`LOGIN`・`CREATEROLE`・テナントのオブジェクトへの
-//! 全権限）を作る。以後の認証・権限はカタログが正で、ファイルの書き換え・`--ddl-allowed-users` の
-//! 後からの追加では権限が広がらない（`--ddl-allowed-users` は初回の写像と、以後は永続の DDL 権限との積）。
-//! 食い違いは起動ログの警告に出す。ユーザーの追加・パスワードの変更は `CREATE ROLE`／`ALTER ROLE` で行う。
+//! `--users` ファイルは**初期ブートストラップ専用**（SQL-39 (3)(5)）: 起動時に、ロールが無いテナントでだけ
+//! ファイルの行から初期ロール（`LOGIN`・`CREATEROLE`・テナントのオブジェクトへの全権限）を作る。以後の認証・
+//! 権限はカタログが正で、ファイルの書き換え・`--ddl-allowed-users` の後からの追加では権限が広がらない
+//! （`--ddl-allowed-users` は初回の写像と、以後は永続の DDL 権限との積）。食い違いは起動ログの警告に出す。
+//! ユーザーの追加・パスワードの変更は `CREATE ROLE`／`ALTER ROLE` で行う。
 //!
-//! `--max-table-columns`／`--max-array-elements`／`--max-enum-labels`（Issue #1548。
-//! SQL-46）: 1 テーブルの列数（`1`〜`256`）・配列列 1 個の要素数（`1`〜`1024`）・
-//! ENUM 型 1 個のラベル数（`1`〜`256`）の上限を、プロセス全体に対して起動時に
-//! **下げる方向だけ**設定できる opt-in 注入点（未指定は現行のハード上限と同値＝
-//! 挙動不変）。設定値は定義が増える DDL（`CREATE TABLE`・`ADD COLUMN`・
-//! `CREATE TYPE`）にだけ効き、永続化済みスキーマの読み出しには効かない。
-//! 範囲外・非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::schema_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_schema_limits` へ 1 回だけ注入する
-//! （`docs/design/schema-limits-cli.md`）。
+//! スキーマ・走査・集計・JOIN 等の上限フラグ（範囲外・非数値・値欠落・重複指定は起動エラー。超過時の SQLSTATE は
+//! 下記。`wire_server::<名>_opt::resolve` で解決し、`EngineCore::with_<名>` へ注入する）:
 //!
-//! `--max-scanned-rows`（Issue #1549。SQL-46）: 1 文あたりの総走査行数上限
-//! （範囲 `1`〜`1,000,000`）を、プロセス全体に対して起動時に**下げる方向だけ**設定
-//! できる opt-in 注入点（未指定は現行のハード上限と同値＝挙動不変）。原子経路の
-//! 述語形 `UPDATE`／`DELETE`・辞書スナップショット・ファイル形 `INSERT` の置換走査に
-//! 効き、分割実行 DML の `--partitioned-dml-scan-budget` とは連動しない。範囲外・
-//! 非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::scan_limits_opt::resolve` に一本化し、`EngineCore::with_scan_limits`
-//! へ 1 回だけ注入する（`docs/design/scan-limits-cli.md`）。
+//! - `--max-table-columns`（`1`〜`256`）・`--max-array-elements`（`1`〜`1024`）・`--max-enum-labels`（`1`〜`256`）:
+//!   列数・配列列 1 個の要素数・ENUM 型 1 個のラベル数。定義が増える DDL（`CREATE TABLE`・`ADD COLUMN`・
+//!   `CREATE TYPE`）にだけ効き、永続化済みスキーマの読み出しには効かない（`schema_limits_opt`。
+//!   `docs/design/schema-limits-cli.md`）
+//! - `--max-scanned-rows`（`1`〜`1,000,000`）: 1 文あたりの総走査行数。原子経路の述語形 `UPDATE`／`DELETE`・
+//!   辞書スナップショット・ファイル形 `INSERT` の置換走査に効き、`--partitioned-dml-scan-budget` とは連動しない
+//!   （`scan_limits_opt`。`docs/design/scan-limits-cli.md`）
+//! - `--max-group-by-columns`（`1`〜`8`）・`--max-groups`（`1`〜`10000`）: `GROUP BY` のキー列数・1 クエリの
+//!   グループ数。集計の実行段（単一表・`SELECT DISTINCT`・集合演算の集計枝・ビュー・JOIN）にだけ効き、超過は
+//!   `54000`（`group_by_limits_opt`。`docs/design/group-by-limits-cli.md`）
+//! - `--max-temp-tables`（`1`〜`64`）・`--max-temp-bytes`（`1`〜`67108864`。確保済みページ総量）: 一時表
+//!   （`CREATE TEMP TABLE`）のセッションあたりの件数・総バイト数。超過は `54000`。メモリの最悪値は
+//!   「最大接続数 × バイト上限」（`temp_table_limits_opt`）
+//! - `--max-functions`（`1`〜`64`）: UDF（`CREATE FUNCTION`）の件数。DDL 権限ありのカタログ（テナントごと。型付き
+//!   引数・RETURNS 付きを含む）の件数に効き、超過は `54000`（権限なしの `CREATE`／`DROP FUNCTION` は `42501`）。
+//!   起動時のロードには適用しない（下げても既存の関数は呼べる。`function_limits_opt`）
+//! - `--max-jsonpath-steps`（`1`〜`4000000`）・`--max-jsonpath-depth`（`1`〜`1024`）: jsonpath 評価器の
+//!   ステップ数・再帰深さ。超過は `54000`（`silent` でも抑止されない。`jsonpath_limits_opt`。
+//!   `docs/design/jsonpath-limits-cli.md`）
+//! - `--max-regex-pattern-len`（`1`〜`4096` バイト）・`--max-regex-input-len`（`1`〜`4194304` バイト）・
+//!   `--max-regex-compiled-size`（`1`〜`10485760` バイト）: 正規表現マッチャのパターン長・入力長・
+//!   コンパイル後サイズ。超過は `54000`（`silent` でも抑止されない。`regex_limits_opt`。
+//!   `docs/design/regex-limits-cli.md`）
+//! - `--max-text-query-terms`・`--max-text-query-prefix-expansions`（いずれも `1`〜`1024`）: 全文検索クエリの
+//!   項数（グループごとの一意な語の総和）・前方一致の展開語数（可視集合で df > 0 の語）。超過は `54000`
+//!   （`text_query_limits_opt`。`docs/design/text-query-limits-cli.md`）
+//! - `--max-sparsevec-nnz`（`1`〜`16000`）: `SPARSEVEC(N)` 列へ書き込む値の非ゼロ要素数。超過は `54000`
+//!   （`sparsevec_limits_opt`。`docs/design/sparsevec-limits-cli.md`）
+//! - `--max-ts-headline-bytes`（`1`〜`4194304`）・`--max-ts-headline-fragments`（`1`〜`1024`）: `ts_headline` の
+//!   出力バイト長・`MaxFragments` オプション。超過は切り詰めずに `54000`（`headline_limits_opt`。
+//!   `docs/design/ts-headline-limits-cli.md`）
+//! - `--max-subquery-depth`（`1`〜`4`）・`--max-subquery-executions`（`1`〜`16`）・`--max-cte-definitions`
+//!   （`1`〜`16`）・`--max-cte-nesting-depth`（`1`〜`4`）: サブクエリの入れ子深さ・1 文あたりの内側サブクエリ
+//!   実行回数・CTE 定義数・CTE 連鎖深さ。構文解析段とサブクエリ解決段に効き、超過は `54000`（格納済みビュー本文の
+//!   再パースはハード上限のまま。`nesting_limits_opt`。`docs/design/nesting-limits-cli.md`）
+//! - `--max-window-keys`（`1`〜`8`）: 窓の `PARTITION BY`／`ORDER BY` のキー数。構文解析段に効き、超過は `54000`
+//!   （格納済みビュー本文の再パースはハード上限のまま。`window_limits_opt`。`docs/design/window-limits-cli.md`）
+//! - `--max-trigger-depth`（`1`〜`16`）: トリガ呼び出しの入れ子（再帰）深さ。超過は `54001` で文全体を拒否する
+//!   （`trigger_limits_opt`。`docs/design/trigger-depth-limit-cli.md`）
+//! - `--max-join-relations`（`2`〜`8`）・`--max-join-input-rows`・`--max-join-output-rows`（いずれも `1`〜`100000`）:
+//!   JOIN のリレーション数・1 辺の可視入力行数・結合の出力行数。JOIN の実行段にだけ効き、超過は `54000`
+//!   （`join_limits_opt`。`docs/design/join-limits-cli.md`）
+//! - `--max-correlated-reevaluations`（`1`〜`100000`）: 相関サブクエリの再評価回数（残余述語を評価する外側の行
+//!   1 行ぶん。非集計形の相関スカラーの行ごとの引き当てを含む）の 1 文あたりの上限。超過は `54000`
+//!   （`correlated_limits_opt`。`docs/design/sql-subquery.md`）
+//! - `--max-recursive-cte-iterations`（`1`〜`1000`）・`--max-recursive-cte-rows`（`1`〜`100000`）: 再帰 CTE の
+//!   反復回数（再帰項の実行回数）・累積行数（アンカー行を含む）。超過は `54000`（`recursive_cte_limits_opt`。
+//!   `docs/design/recursive-cte.md`）
+//! - `--max-plpgsql-statements`（`1`〜`100000`）・`--max-plpgsql-loop-iterations`（`1`〜`1000000`）・
+//!   `--max-plpgsql-nesting-depth`（`1`〜`32`）・`--max-plpgsql-body-bytes`（`1`〜`65536`）・
+//!   `--max-function-call-depth`（`1`〜`32`）: PL/pgSQL の文数・ループ反復数・入れ子深さ・本体バイト数と関数呼び出し
+//!   深さ。文数・反復の超過は `54000`、入れ子・呼び出し深さの超過は `54001`。文数と呼び出し深さの上限は
+//!   `LANGUAGE sql` 関数の本体にも同じ値が効き、入れ子の呼び出しを跨いで合算する（`plpgsql_limits_opt`。
+//!   `docs/design/plpgsql-subset.md`）
+//! - `--wasm-max-memory-bytes`（`65536`〜`8388608`）・`--wasm-max-call-duration-ms`（`100`〜`5000`。100 ms 刻みへ
+//!   切り捨て）・`--wasm-max-fuel`（`1`〜`100000000`。命令数予算）: WASM UDF サンドボックスの線形メモリ・呼び出し
+//!   1 回の実行時間・燃料。超過は `54000`。実際に効くのは engine の `wasm-udf` feature を有効にしたビルドだけ
+//!   （`wasm_limits_opt`。`docs/design/wasmtime-adoption.md`）
 //!
-//! `--max-group-by-columns`／`--max-groups`（Issue #1550。SQL-46）: `GROUP BY` の
-//! キー列数（`1`〜`8`）・1 クエリが生成できるグループ数（`1`〜`10000`）の上限を、
-//! プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in 注入点（未指定は
-//! 現行のハード上限と同値＝挙動不変）。設定値は集計の実行段（単一表・`SELECT DISTINCT`・
-//! 集合演算の集計枝・ビュー・JOIN）にだけ効き、超過は従来どおり `54000`。範囲外・
-//! 非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::group_by_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_group_by_limits` へ 1 回だけ注入する
-//! （`docs/design/group-by-limits-cli.md`）。
+//! 次のフラグは上記と違い、既定の上下どちらへも設定できる（未指定は現行の既定と同値＝挙動不変）。
 //!
-//! `--max-temp-tables`／`--max-temp-bytes`（Issue #1683。TABLE-44）: 一時表
-//! （`CREATE TEMP TABLE`）のセッションあたりの件数（`1`〜`64`）・総バイト数（確保済みページ総量）
-//! （`1`〜`67108864`）の上限を、プロセス全体に対して起動時に**下げる方向だけ**設定できる
-//! opt-in 注入点（未指定は現行のハード上限と同値＝挙動不変。メモリの最悪値は
-//! 「最大接続数 × バイト上限」）。超過は `54000`。範囲外・非数値・値欠落・重複指定は
-//! いずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::temp_table_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_temp_table_limits` へ 1 回だけ注入する。
+//! - `--max-result-rows`（`1`〜`100000`・既定 10000。SQL-34）: 明示 `LIMIT` の範囲上限と `LIMIT` 省略時の結果行数
+//!   上限。走査・kNN の `LIMIT k`・`FETCH n`・集合演算全体／JOIN 文の `LIMIT`・NoSQL の `limit` の範囲判定にだけ効き、
+//!   超過は `22000`。`OFFSET` や他の内部上限とは連動しない（`result_limits_opt`。`docs/design/result-limits-cli.md`）
+//! - `--read-timeout-secs`（`1`〜`600`・既定 30）・`--max-connections`（`1`〜`256`・既定 64）・
+//!   `--max-prepared-statements`（`1`〜`1024`・既定 64。接続あたりの名前付き prepared statement 件数）: 読み取り
+//!   タイムアウト・同時接続数上限・prepared statement 件数上限。SQL 表層・NoSQL（HTTP）表層で同じ値を共有し、
+//!   書き込みロック待機とは連動しない（`connection_limits_opt`）
+//! - `--write-lock-wait-ms`（`100`〜`60000`・既定 `30000`）: 書き込みロック（単一ライタ）の待機上限。超過は `55P03`。
+//!   autocommit 書き込み・明示トランザクションの最初の書き込み文（`BEGIN` では待たない）・分割実行 DML のチャンクに
+//!   効く（`write_lock_wait_opt`。`docs/design/write-lock-wait-cli.md`）
+//! - `--statement-timeout-ms`（`0`〜`2147483647`・既定 `0`＝無効。SQL-71）: 全セッションの `statement_timeout` の
+//!   既定値。セッションは `SET statement_timeout` で上書きでき、`RESET` は本値へ戻る。超過した文は `57014`
+//!   （`statement_timeout_opt`。`EngineCore::with_default_statement_timeout`）
+//! - `--max-transaction-duration-ms`（`100`〜`60000`・既定 20000）・`--max-transaction-statements`（`1`〜`10000`・
+//!   既定 1000）: 明示トランザクション（暗黙トランザクションにも同じ値が効く）の最大持続時間・最大文数。超過は
+//!   `54000`。明示指定した持続時間が書き込みロック待ち上限（30 秒）を超える場合は起動ログに `WARNING` 行を出す
+//!   （`transaction_limits_opt`。`docs/design/transaction-limits-cli.md`）
 //!
-//! `--max-functions`（Issue #1922。SQL-66 (5)）: UDF（`CREATE FUNCTION`）の件数上限（`1`〜`64`）を、
-//! プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in 注入点（未指定は現行の
-//! ハード上限 `64` と同値＝挙動不変）。DDL 権限ありのカタログ（テナントごと）の件数に効き（型付き引数・RETURNS 付きを含む）、超過は `54000`
-//! （権限なしの `CREATE`／`DROP FUNCTION` は `42501`）。起動時のロードには適用しない（下げても既存の関数は呼べる）。
-//! 範囲外・非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::function_limits_opt::resolve` に一本化し、`EngineCore::with_function_limits` へ
-//! 1 回だけ注入する。
+//! `--max-dml-affected-rows`／`--max-insert-rows`: 述語形 `UPDATE`／`DELETE` の 1 文あたり影響行数上限・複数行
+//! `VALUES` の 1 文あたり行数上限（`1`〜`1,000,000`＝`MAX_DML_ROW_LIMIT`）。**汎用 RDB の挙動に合わせ、未指定時は
+//! 上限なし**（`engine::sql::parser::DmlLimits::default`＝両フィールドとも `None`）。未指定でも SQL 文長上限・
+//! 総走査行数上限（`MAX_SCANNED_ROWS`。`--max-scanned-rows` で下げられる）は機能する。行の形の一括投入
+//! （複数行 `VALUES`・UPSERT・NoSQL `rows[]`・COPY FROM）は別上限 `batch_limits.max_batch_chunks`（④。既定 4096・
+//! 環境変数 `FANDHE_DB_BATCH_MAX_CHUNKS`）も通り、実効上限は本フラグ（指定時）と ④ の小さい方。SQL テキストでは
+//! 1 メッセージ 1 MiB・トークン数・文長の上限が先に効きうる。`--max-insert-rows` を明示して ④ を超える場合のみ
+//! 起動ログへ `WARNING` 行を出す（`dml_limits_opt::insert_rows_cap_warning`）。解決は
+//! `dml_limits_opt::resolve`、注入は `EngineCore::with_dml_limits`（`docs/design/predicate-dml-exec.md` §6）。
 //!
-//! `--max-jsonpath-steps`／`--max-jsonpath-depth`（Issue #2184。TABLE-25）: jsonpath 評価器の
-//! ステップ数（`1`〜`4000000`）・再帰深さ（`1`〜`1024`）の上限を、プロセス全体に対して
-//! 起動時に**下げる方向だけ**設定できる opt-in 注入点（未指定は評価器のハード上限と同値）。
-//! 超過は `54000`（`silent` でも抑止されない）。範囲外・非数値・値欠落・重複指定は
-//! いずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::jsonpath_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_jsonpath_limits` へ 1 回だけ注入する
-//! （`docs/design/jsonpath-limits-cli.md`。SQL 表層からの利用は Issue #2185 以降）。
+//! `--batch-max-files <N>`: `batch_limits.max_files_per_batch`（ファイル形の一括投入にだけ効く 1 バッチ件数上限。
+//! 複数行 `VALUES`・UPSERT・NoSQL `rows[]`・COPY FROM には効かない）。優先順位は **CLI 明示 > 環境変数
+//! `FANDHE_DB_BATCH_MAX_FILES` > 既定 64**。範囲は `1`〜`1,000,000`（`engine::batch_limits::MAX_BATCH_MAX_FILES`）。
+//! 解決は `dml_limits_opt::resolve_batch_limits` に一本化し、同じ値を `EngineCore::with_batch_limits` と
+//! `insert_rows_cap_warning` の両方へ渡す（警告は ④ だけを見る）。
 //!
-//! `--max-regex-pattern-len`／`--max-regex-input-len`／`--max-regex-compiled-size`（Issue #1786。
-//! SQL-55）: 正規表現マッチャのパターン長（`1`〜`4096` バイト）・入力長（`1`〜`4194304` バイト）・
-//! コンパイル後サイズ（`1`〜`10485760` バイト）の上限を、プロセス全体に対して起動時に
-//! **下げる方向だけ**設定できる opt-in 注入点（未指定はハード上限と同値）。超過は `54000`
-//! （`silent` でも抑止されない）。範囲外・非数値・値欠落・重複指定はいずれも fail-closed で
-//! 起動エラー。値の解決は `wire_server::regex_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_regex_limits` へ 1 回だけ注入する（`docs/design/regex-limits-cli.md`。
-//! SQL 表層からの利用は Issue #1787 以降）。
+//! `--partitioned-dml-chunk-rows`・`--partitioned-dml-scan-budget`・`--partitioned-dml-max-hold-ms`・
+//! `--partitioned-dml-max-jobs-per-tenant`・`--partitioned-dml-max-jobs`・`--partitioned-dml-max-interrupted-records`・
+//! `--partitioned-dml-chunk-interval-ms`・`--partitioned-dml-max-run-ms`（`docs/design/partitioned-dml.md` §15.2）:
+//! 述語形 `UPDATE`／`DELETE ... PARTITIONED` の分割実行の設定。1 チャンクの適用行数（既定 1,000・`1..=1,000,000`）・
+//! 走査予算（既定 100,000・`1..=1,000,000`）・writer 保持時間の上限（既定 1,000 ms・`100..=5,000`）・テナント単位の
+//! 同時実行数（既定 1・`1..=64`・全体の上限以下）・プロセス全体の同時実行数（既定 4・`1..=64`）・`(tenant, table)`
+//! 単位の中断記録数の上限（既定 1,000・`1..=1,000,000`）・チャンク commit 後の待機（既定 0＝待たない・
+//! `0..=60,000` ms）・1 回の実行の時間上限（既定 0＝無効・`0..=86,400,000` ms。ジョブ全体ではなく 1 回の実行にかかる）。
+//! 環境変数は設けない。組合せ違反（テナント単位 > 全体）も起動エラー。解決は
+//! `dml_limits_opt::resolve_partitioned_dml_limits`、注入は `EngineCore::with_partitioned_dml_limits`。
 //!
-//! `--max-text-query-terms`／`--max-text-query-prefix-expansions`（Issue #2115。SEARCH-12）:
-//! 全文検索クエリの項数（グループごとの一意な語の総和。`1`〜`1024`）・前方一致の展開語数
-//! （可視集合で df > 0 の語。`1`〜`1024`）の上限を、プロセス全体に対して起動時に**下げる方向だけ**
-//! 設定できる opt-in 注入点（未指定はハード上限と同値）。超過は `54000`。範囲外・非数値・値欠落・
-//! 重複指定は fail-closed で起動エラー。値の解決は `wire_server::text_query_limits_opt::resolve` に
-//! 一本化し、`EngineCore::with_text_query_limits` へ 1 回だけ注入する
-//! （`docs/design/text-query-limits-cli.md`。SQL／NoSQL 表層からの利用は Issue #2116 以降）。
+//! `--hnsw-scope`: HNSW opt-in（`--search-engine hnsw*`）時に HNSW 経路を使うテーブルの範囲を選ぶ（`all`＝全テーブル
+//! 〔既定〕／`declared`＝`CREATE INDEX ... USING hnsw` を宣言したテーブルのみ、未宣言テーブルは厳密）。閉じた語彙のみ
+//! 受理し、HNSW opt-in が無効な構成では値は参照されない（組合せエラーにもしない）。解決は `hnsw_scope_opt::parse`、
+//! 注入は `EngineCore::with_hnsw_scope`（`docs/design/index-declaration-effects.md`）。
 //!
-//! `--max-sparsevec-nnz`（Issue #2027。TABLE-47 (2)・SQL-46）: `SPARSEVEC(N)` 列へ書き込む値の
-//! 非ゼロ要素数の上限（`1`〜`16000`）を、プロセス全体に対して起動時に**下げる方向だけ**設定できる
-//! opt-in 注入点（未指定はハード上限と同値）。超過は `54000`。範囲外・非数値・値欠落・重複指定は
-//! fail-closed で起動エラー。値の解決は `wire_server::sparsevec_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_sparsevec_limits` へ 1 回だけ注入する（`docs/design/sparsevec-limits-cli.md`）。
+//! `--require-operation-id`（RECOVER-1）: 値を取らないスイッチ。指定すると書き込み文の `USING OPERATION_ID` 省略を
+//! `23502` で拒否する必須契約で起動する。重複指定・`=` 連結形・後続の値（未知引数として扱われる）は起動エラー。
+//! 解決は `require_operation_id_opt::resolve`、注入は `EngineCore::with_ledger_mode`。未指定時は operation_id 任意
+//! （省略した書き込みは台帳に記録しない通常の書き込み。分割実行 DML のみ常に必須。
+//! `docs/design/operation-id-optional.md`）。
 //!
-//! `--max-ts-headline-bytes`／`--max-ts-headline-fragments`（Issue #2125。SEARCH-14 ポインタ）:
-//! `ts_headline` の出力バイト長（`1`〜`4194304`）と `MaxFragments` オプションの上限（`1`〜`1024`）を、
-//! プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in 注入点（未指定はハード上限と同値）。
-//! 超過は切り詰めずに `54000`。範囲外・非数値・値欠落・重複指定は fail-closed で起動エラー。
-//! 値の解決は `wire_server::headline_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_headline_limits` へ 1 回だけ注入する（`docs/design/ts-headline-limits-cli.md`）。
+//! `--stopwords-file <path>`／`--synonyms-file <path>`（SEARCH-16）: 疎検索（BM25）のストップワード一覧・同義語辞書。
+//! 読めない／上限超過／不正な内容は起動エラー（エラー文にファイルの中身を出さない）。解決は
+//! `text_analysis_opt::resolve`、注入は `EngineCore::with_text_analysis`。未指定時は辞書なし
+//! （`docs/design/stopword-synonym-files.md`）。
 //!
-//! `--max-subquery-depth`／`--max-subquery-executions`／`--max-cte-definitions`／
-//! `--max-cte-nesting-depth`（Issue #1552。SQL-46）: サブクエリの入れ子深さ（`1`〜`4`）・
-//! 1 文あたりの内側サブクエリ実行回数（`1`〜`16`）・CTE 定義数（`1`〜`16`）・CTE 連鎖深さ
-//! （`1`〜`4`）の上限を、プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in
-//! 注入点（未指定は現行のハード上限と同値＝挙動不変）。設定値は構文解析段とサブクエリ解決段に
-//! 効き、超過は従来どおり `54000`（格納済みビュー本文の再パースはハード上限のまま）。範囲外・
-//! 非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::nesting_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_nesting_limits` へ 1 回だけ注入する
-//! （`docs/design/nesting-limits-cli.md`）。
+//! `--reranker <off|lexical|mmr|cross_encoder>`／`--rerank-window <N>`（SEARCH-15）: ハイブリッド検索の後段の
+//! リランカーと、リランク対象の窓幅 `W`（`1..=10000`・既定 200）。既定は `off`（従来経路。結果もレイテンシも
+//! 変わらない）。`mmr` は多様性を考慮し、`--rerank-mmr-lambda <0..1>`（既定 0.5。`mmr` 以外での指定は拒否）で
+//! 関連度と多様性を釣り合わせる。`cross_encoder` は `--rerank-model`／`--rerank-tokenizer`（必須）と
+//! `--rerank-timeout-ms`（`1..=60000`・既定 1000。超過時は検索を拒否せずリランキング前の順位へ縮退）を伴い、engine の
+//! `cross-encoder` feature 付きビルド（`--features engine/cross-encoder`）でのみ受理する。`off` のままの
+//! `--rerank-window` も起動エラー。リランカーの契約違反は検索を拒否せずリランキング前の順位で応答し、縮退は実行ログと
+//! カウンタに残る。解決は `rerank_opt::resolve`、注入は `EngineCore::with_rerank`
+//! （`docs/design/rerank-wiring-policy.md`）。
 //!
-//! `--max-window-keys`（Issue #1900。SQL-46・SQL-64）: 窓の `PARTITION BY`／`ORDER BY` の
-//! キー数上限（`1`〜`8`）を、プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in
-//! 注入点（未指定は現行のハード上限 8 と同値＝挙動不変）。設定値は構文解析段に効き、超過は
-//! 従来どおり `54000`（格納済みビュー本文の再パースはハード上限のまま）。範囲外・非数値・
-//! 値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::window_limits_opt::resolve` に一本化し、`EngineCore::with_window_limits` へ
-//! 1 回だけ注入する（`docs/design/window-limits-cli.md`）。
+//! `--english-stemmer`（SEARCH-16）: 値を取らないスイッチ。`--features engine/english-stemmer` でビルドしたときだけ
+//! 受理し（索引・クエリの英語語形をそろえる。起動時固定）、既定ビルドでは固定文言で起動エラーにする（fail-closed。
+//! `english_stemmer_opt`。`docs/design/stemming-crate-adoption.md`）。
 //!
-//! `--max-trigger-depth`（Issue #1727。TABLE-45 (5)・SQL-46）: トリガ呼び出しの入れ子（再帰）
-//! 深さの上限（`1`〜`16`）を、プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in
-//! 注入点（未指定は既定のハード上限 16）。超過は `54001` で文全体を拒否する。範囲外・非数値・
-//! 値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::trigger_limits_opt::resolve` に一本化し、`EngineCore::with_trigger_limits` へ
-//! 1 回だけ注入する（`docs/design/trigger-depth-limit-cli.md`）。
+//! `--change-log`（RECOVER-14）: 値を取らないスイッチ。永続変更ログ（増分バックアップ・PITR の土台）の opt-in。
+//! engine の `Storage::enable_change_log` で有効にする。一度有効にした DB をフラグなしで起動すると、LSN の欠落を
+//! 作らないよう固定文言で起動エラーにする（fail-closed。`change_log_opt`。`docs/design/change-log-pitr.md`）。
 //!
-//! `--max-join-relations`／`--max-join-input-rows`／`--max-join-output-rows`（Issue #1551。
-//! SQL-46）: JOIN のリレーション数（`2`〜`8`）・1 辺の可視入力行数（`1`〜`100000`）・
-//! 結合の出力行数（`1`〜`100000`）の上限を、プロセス全体に対して起動時に**下げる方向だけ**
-//! 設定できる opt-in 注入点（未指定は現行のハード上限と同値＝挙動不変）。設定値は JOIN の
-//! 実行段にだけ効き、超過は従来どおり `54000`。範囲外・非数値・値欠落・重複指定は
-//! いずれも fail-closed で起動エラー。値の解決は `wire_server::join_limits_opt::resolve` に
-//! 一本化し、`EngineCore::with_join_limits` へ 1 回だけ注入する
-//! （`docs/design/join-limits-cli.md`）。
+//! `--change-log-archive-dir <dir>`・`--change-log-retain-records <n>`・`--change-log-archive-interval-secs <n>`:
+//! 変更ログのアーカイブ先・保持件数・書き出し周期。`--change-log` が前提で、保持・周期はアーカイブ先が前提。保持の
+//! 既定は刈り込まない。常駐スレッドが周期的に書き出し（`change_log_archive`）、`change-log-verify` サブコマンドが
+//! アーカイブを検査する。`change-log-disable --db <path> [--discard-unarchived]` は停止中の DB の変更ログを
+//! 無効化する（未アーカイブのレコードが在ると既定では拒否する）。
 //!
-//! `--max-correlated-reevaluations <1-100000>`（Issue #1847。SQL-61）: 相関サブクエリの再評価回数
-//! （残余述語を評価する外側の行 1 行ぶん。非集計形の相関スカラーの行ごとの引き当てを含む）の
-//! 1 文あたりの上限を、プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in 注入点
-//! （未指定は現行のハード上限 `100000` と同値＝挙動不変）。超過は `54000`。範囲外・非数値・値欠落・
-//! 重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::correlated_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_correlated_limits` へ 1 回だけ注入する（`docs/design/sql-subquery.md`）。
-//!
-//! `--max-recursive-cte-iterations <1-1000>`・`--max-recursive-cte-rows <1-100000>`
-//! （Issue #1871。SQL-35 (3)・SQL-46）: 再帰 CTE の反復回数（再帰項の実行回数）と累積行数
-//! （アンカー行を含む）の上限を、プロセス全体に対して起動時に**下げる方向だけ**設定できる
-//! opt-in 注入点（未指定は現行のハード上限と同値＝挙動不変）。超過は `54000`。範囲外・非数値・
-//! 値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::recursive_cte_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_recursive_cte_limits` へ 1 回だけ注入する（`docs/design/recursive-cte.md`）。
-//!
-//! `--max-plpgsql-statements <1-100000>`・`--max-plpgsql-loop-iterations <1-1000000>`・
-//! `--max-plpgsql-nesting-depth <1-32>`・`--max-plpgsql-body-bytes <1-65536>`・
-//! `--max-function-call-depth <1-32>`（Issue #2225。SQL-68）: PL/pgSQL の文数・ループ反復数・
-//! 入れ子の深さ・本体バイト数・関数呼び出しの深さの上限を、プロセス全体に対して起動時に**下げる方向
-//! だけ**設定できる opt-in 注入点（未指定は現行のハード上限と同値＝挙動不変）。文数・反復の超過は
-//! `54000`、入れ子・呼び出し深さの超過は `54001`。範囲外・非数値・値欠落・重複指定はいずれも
-//! fail-closed で起動エラー。値の解決は `wire_server::plpgsql_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_plpgsql_limits` へ 1 回だけ注入する（`docs/design/plpgsql-subset.md`）。
-//! 文数と呼び出し深さの上限は `LANGUAGE sql` 関数の本体にも同じ値が効き、入れ子の呼び出しを
-//! 跨いで合算する（Issue #2218。新しいフラグは無い）。
-//!
-//! `--wasm-max-memory-bytes <65536-8388608>`・`--wasm-max-call-duration-ms <100-5000>`・
-//! `--wasm-max-fuel <1-100000000>`（Issue #1927。EXT-6／EXT-9）: WASM UDF サンドボックスの
-//! 線形メモリ・呼び出し 1 回の実行時間（100 ms 刻みへ切り捨て）・燃料（命令数予算）の上限を、
-//! プロセス全体に対して起動時に**下げる方向だけ**設定できる opt-in 注入点（未指定は現行の
-//! ハード上限と同値）。超過は `54000`。範囲外・非数値・値欠落・重複指定はいずれも fail-closed で
-//! 起動エラー。値の解決は `wire_server::wasm_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_wasm_limits` へ 1 回だけ注入する。実際に効くのは engine の `wasm-udf`
-//! feature を有効にしたビルドだけ（`docs/design/wasmtime-adoption.md`）。
-//!
-//! `--max-result-rows`（Issue #1555・#2211。SQL-34・SQL-46）: 明示 `LIMIT` の範囲上限と `LIMIT` 省略時の結果行数上限
-//! （`1`〜`100000`・既定 10000）を、プロセス全体に対して起動時に**上げ下げ両方向**へ設定できる
-//! opt-in 注入点（未指定は従来の 10000 と同値＝挙動不変）。走査・kNN の `LIMIT k`・`FETCH n`・
-//! 集合演算全体／JOIN 文の `LIMIT`・NoSQL の `limit` の範囲判定にだけ効き、超過は従来どおり
-//! `22000`。`OFFSET` や他の内部上限とは連動しない。範囲外・非数値・値欠落・重複指定は
-//! いずれも fail-closed で起動エラー。値の解決は `wire_server::result_limits_opt::resolve` に
-//! 一本化し、`EngineCore::with_result_limits` へ 1 回だけ注入する
-//! （`docs/design/result-limits-cli.md`）。
-//!
-//! `--read-timeout-secs <1-600>`・`--max-connections <1-256>`・
-//! `--max-prepared-statements <1-1024>`（Issue #2454。WIRE-25 ポインタ。範囲は
-//! CLI 設計メモ #2453 の確定値）: 読み取りタイムアウト（既定 30 秒）・同時接続数上限
-//! （既定 64）・接続あたりの名前付き prepared statement 件数上限（既定 64）を起動時に
-//! 設定する。SQL 表層・NoSQL（HTTP）表層で同じ値を共有し、範囲外・非数値・値欠落・
-//! 重複指定は起動エラー（fail-closed）。解決は
-//! `wire_server::connection_limits_opt::resolve` に一本化し、書き込みロック待機
-//! （`--write-lock-wait-ms`）とは連動しない。
-//!
-//! `--write-lock-wait-ms`（Issue #1554。SQL-46）: 書き込みロック（単一ライタ）の待機上限を
-//! ミリ秒（`100`〜`60000`。既定 `30000`）で、プロセス全体に対して起動時に設定できる
-//! opt-in 注入点（未指定は現行の 30 秒と同値＝挙動不変）。超過は従来どおり `55P03`。
-//! autocommit 書き込み・明示トランザクションの最初の書き込み文（`BEGIN` では待たない）・分割実行 DML のチャンクに効く。
-//! 範囲外・非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::write_lock_wait_opt::resolve` に一本化し、
-//! `EngineCore::with_write_lock_wait` へ 1 回だけ注入する
-//! （`docs/design/write-lock-wait-cli.md`）。
-//!
-//! `--statement-timeout-ms`（Issue #1954。SQL-71・SQL-46）: 全セッションの `statement_timeout` の
-//! 既定値をミリ秒（`0`〜`2147483647`。既定 `0`＝無効）で起動時に設定する opt-in 注入点。セッションは
-//! `SET statement_timeout` で上書きでき、`RESET` は本値へ戻る。超過した文は `57014`。範囲外・非数値・
-//! 値欠落・重複指定は fail-closed で起動エラー。値の解決は `wire_server::statement_timeout_opt::resolve`
-//! に一本化し、`EngineCore::with_default_statement_timeout` へ 1 回だけ注入する。
-//!
-//! `--max-transaction-duration-ms`／`--max-transaction-statements`（Issue #1553。SQL-46）:
-//! 明示トランザクション（暗黙トランザクションにも同じ値が効く）の最大持続時間
-//! （`100`〜`60000` ミリ秒・既定 20000）と最大文数（`1`〜`10000`・既定 1000）を、
-//! プロセス全体に対して起動時に設定できる opt-in 注入点（未指定は現行の既定と同値＝挙動不変。
-//! 兄弟フラグと違い既定の上下どちらへも設定できる）。超過は従来どおり `54000`。範囲外・
-//! 非数値・値欠落・重複指定はいずれも fail-closed で起動エラー。値の解決は
-//! `wire_server::transaction_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_transaction_limits` へ 1 回だけ注入する。明示指定した持続時間が書き込み
-//! ロック待ち上限（30 秒）を超える場合は起動ログに `WARNING` 行を出す
-//! （`docs/design/transaction-limits-cli.md`）。
-//!
-//! `--max-dml-affected-rows`／`--max-insert-rows`（Issue #997。オーナー判断の
-//! 改訂・2026-09-27。前回のオーナー判断を置き換え）: 述語形 `UPDATE`／
-//! `DELETE` の 1 文あたり影響行数上限・複数行 `VALUES` の 1 文あたり行数上限
-//! を、プロセス全体に対して起動時に設定する opt-in 注入点（`--search-engine`／
-//! `--durability` と同型。セッション・テナント単位の設定は対象外）。**汎用
-//! RDB（PostgreSQL 等）の挙動に合わせ、未指定時は既定で上限なし**
-//! （`engine::sql::parser::DmlLimits::default`＝両フィールドとも `None`。
-//! BREAKING CHANGE: 旧実装既定値〔1,000〕を超える行数でも、本フラグを
-//! 指定しない限り成功する）。指定可能範囲は `1`〜`1,000,000`
-//! （`engine::sql::parser::MAX_DML_ROW_LIMIT`＝総走査行数上限と同値）。
-//! 範囲外・非数値・値欠落・2 回目以降の重複指定はいずれも fail-closed で
-//! 起動エラー。値の解決は `wire_server::dml_limits_opt::resolve` に一本化し、
-//! `EngineCore::with_dml_limits` へ 1 回だけ注入する（`docs/design/
-//! predicate-dml-exec.md` §6 参照）。上限を指定しない場合でも、既存の
-//! SQL 文長上限・1 文あたり総走査行数上限（`MAX_SCANNED_ROWS`。既定はハード上限で、
-//! `--max-scanned-rows` により下げる方向にのみ設定できる）が機能するため資源上限は
-//! 引き続き機能する。行の形の一括投入（複数行 `VALUES`・UPSERT・NoSQL `rows[]`・COPY
-//! FROM）は本上限に加えて独立した別上限 `batch_limits.max_batch_chunks`（④。既定 4096・
-//! 環境変数 `FANDHE_DB_BATCH_MAX_CHUNKS`）も通る。`batch_limits.max_files_per_batch`（①）は
-//! Issue #3308・#3309 以降これらに効かないため、実効行数上限は本フラグ（指定時）と ④ の
-//! 小さい方である。SQL テキストでは 1 メッセージ 1 MiB・トークン数・文長の上限が先に
-//! 効きうる（README 参照）。`--max-insert-rows` を明示指定して ④ を超える場合のみ起動
-//! ログへ `WARNING` 行を出す（未指定〔既定〕では出さない。
-//! `wire_server::dml_limits_opt::insert_rows_cap_warning`。Issue #3310）。
-//!
-//! `--batch-max-files <N>`（Issue #1166）: `batch_limits.max_files_per_batch`
-//! （ファイル形の一括投入にだけ効く 1 バッチ件数上限。複数行 `VALUES`・UPSERT・
-//! NoSQL `rows[]`・COPY FROM には効かない。Issue #3308・#3309）をプロセス全体に対して
-//! 起動時に設定する。
-//! 優先順位は **CLI 明示 > 環境変数 `FANDHE_DB_BATCH_MAX_FILES` > 既定 64**。
-//! 指定可能範囲は `1`〜`1,000,000`
-//! （`engine::batch_limits::MAX_BATCH_MAX_FILES`）。範囲外・非数値・値欠落・
-//! 2 回目以降の重複指定は fail-closed で起動エラー。解決は
-//! `wire_server::dml_limits_opt::resolve_batch_limits` に一本化し、同じ値を
-//! `EngineCore::with_batch_limits` と `insert_rows_cap_warning` の両方へ渡す
-//! （警告は ④ だけを見る）。
-//!
-//! `--partitioned-dml-chunk-rows <N>`／`--partitioned-dml-scan-budget <N>`／
-//! `--partitioned-dml-max-hold-ms <MS>`／`--partitioned-dml-max-jobs-per-tenant <N>`／
-//! `--partitioned-dml-max-jobs <N>`／`--partitioned-dml-max-interrupted-records <N>`／
-//! `--partitioned-dml-chunk-interval-ms <MS>`／`--partitioned-dml-max-run-ms <MS>`
-//! （Issue #2073 で後 2 つを追加。チャンク commit 後の待機は既定 0＝待たない・範囲
-//! `0..=60,000`、1 回の実行の時間上限は既定 0＝無効・範囲 `0..=86,400,000` でジョブ全体
-//! ではなく 1 回の実行にかかる。Issue #1128 で導入、Issue #1129 でフラグ名を確定。ADR `docs/design/
-//! partitioned-dml.md` §15.2）: 述語形 `UPDATE`／`DELETE ... PARTITIONED` の分割実行の
-//! 1 チャンクの適用行数（既定 1,000・範囲 `1..=1,000,000`）・走査予算（既定 100,000・
-//! 範囲 `1..=1,000,000`）・writer 保持時間の上限（既定 1,000 ms・範囲 `100..=5,000`）・
-//! テナント単位の同時実行数（既定 1・範囲 `1..=64`・全体の上限以下）・プロセス全体の
-//! 同時実行数（既定 4・範囲 `1..=64`）・`(tenant, table)` 単位の中断記録数の上限
-//! （既定 1,000・範囲 `1..=1,000,000`）をプロセス全体に対して起動時に設定する。
-//! 環境変数は設けない。範囲外・非数値・値欠落・2 回目以降の重複指定・組合せ違反
-//! （テナント単位 > 全体）は fail-closed で起動エラー。解決は
-//! `wire_server::dml_limits_opt::resolve_partitioned_dml_limits` に一本化し、
-//! `EngineCore::with_partitioned_dml_limits` へ 1 回だけ注入する。
-//!
-//! `--hnsw-scope`（Issue #1065・オーナー判断 2026-09-28）: HNSW opt-in
-//! （`--search-engine hnsw*`）時に HNSW 経路を使うテーブルの範囲を選ぶ
-//! （`all`＝全テーブル〔既定・既存挙動とビット同一〕／`declared`＝`CREATE
-//! INDEX ... USING hnsw` を宣言したテーブルのみ、未宣言テーブルは厳密）。
-//! 閉じた語彙のみを受理し、不正な値・値欠落・2 回目以降の重複指定はいずれも
-//! fail-closed で起動エラー。HNSW opt-in が無効な構成では値は参照されない
-//! （全テーブル厳密のまま。組合せエラーにもしない）。値の解決は
-//! `wire_server::hnsw_scope_opt::parse` に一本化し、
-//! `EngineCore::with_hnsw_scope` へ 1 回だけ注入する（`docs/design/
-//! index-declaration-effects.md` 参照）。
-//!
-//! `--require-operation-id`（Issue #1703・親 #1701・RECOVER-1 ポインタ）: 値を
-//! 取らないスイッチ。指定すると書き込み文の `USING OPERATION_ID` 省略を `23502`
-//! で拒否する従来の必須契約で起動する。2 回目以降の重複指定・`=` 連結形・後続の
-//! 値（未知引数として扱われる）はいずれも fail-closed で起動エラー。解決は
-//! `wire_server::require_operation_id_opt::resolve` に一本化し、
-//! `EngineCore::with_ledger_mode` へ 1 回だけ注入する（セッション・SQL からは
-//! 変更できない）。未指定時は operation_id 任意（Issue #1704。省略した書き込みは
-//! 台帳に記録しない通常の書き込み。分割実行 DML のみ常に必須。
-//! `docs/design/operation-id-optional.md` 参照）。
-//!
-//! `--stopwords-file <path>`／`--synonyms-file <path>`（Issue #2130・SEARCH-16 ポインタ）:
-//! 疎検索（BM25）のストップワード一覧・同義語辞書。値欠落・重複指定・読めない／上限超過／
-//! 不正な内容は fail-closed で起動エラー（エラー文にファイルの中身を出さない）。解決は
-//! `wire_server::text_analysis_opt::resolve` に一本化し、`EngineCore::with_text_analysis` へ
-//! 1 回だけ注入する（セッション・SQL・HTTP からは変更できない）。未指定時は従来どおり
-//! （`docs/design/stopword-synonym-files.md` 参照）。
-//!
-//! `--reranker <off|lexical|mmr|cross_encoder>`／`--rerank-window <N>`（Issue #2142・SEARCH-15
-//! ポインタ）: ハイブリッド検索の後段のリランカーと、リランク対象の窓幅 `W`（`1..=10000`、
-//! 既定 200）。既定は `off`（従来経路。結果もレイテンシも変わらない）。`mmr`（Issue #2143）は
-//! 多様性を考慮するリランカーで、`--rerank-mmr-lambda <0..1>`（既定 0.5。範囲外・不正な書式は起動
-//! エラー。`mmr` 以外での指定も拒否）で関連度と多様性を釣り合わせる。`cross_encoder`（Issue #2144）は
-//! `--rerank-model`／`--rerank-tokenizer`（必須）と `--rerank-timeout-ms`（`1..=60000`、既定
-//! 1000。超過時は検索を拒否せずリランキング前の順位へ縮退）を伴い、engine の `cross-encoder`
-//! feature 付きビルド（`--features engine/cross-encoder`）でのみ受理する。語彙外・範囲外・非数値・
-//! 重複指定・`off` のままの `--rerank-window` も fail-closed で起動エラー。リランカーの契約違反は
-//! 検索を拒否せずリランキング前の順位で応答し、縮退は実行ログとカウンタに残る。解決は
-//! `wire_server::rerank_opt::resolve` に一本化し、`EngineCore::with_rerank` へ 1 回だけ注入する
-//! （`docs/design/rerank-wiring-policy.md` 参照）。
-//!
-//! `--english-stemmer`（Issue #2129・#3050・SEARCH-16 ポインタ）: 値を取らないスイッチ。
-//! `--features engine/english-stemmer` でビルドしたときだけ受理し（索引・クエリの英語語形を
-//! そろえる。起動時固定）、既定ビルドでは固定文言で起動エラーにする（fail-closed。
-//! `wire_server::english_stemmer_opt`。`docs/design/stemming-crate-adoption.md` 参照）。
-//!
-//! `--change-log`（Issue #3067・#3069・親 #2166・RECOVER-14 ポインタ）: 値を取らないスイッチ。永続変更ログ
-//! （増分バックアップ・PITR の土台）の opt-in。指定すると engine の `Storage::enable_change_log` で有効に
-//! し、重複指定は起動エラー。一度有効にした DB をフラグなしで起動すると、LSN の欠落を作らないよう固定文言で
-//! 起動エラーにする（fail-closed。`wire_server::change_log_opt`。`docs/design/change-log-pitr.md` 参照）。
-//!
-//! `--change-log-archive-dir <dir>`・`--change-log-retain-records <n>`・`--change-log-archive-interval-secs <n>`
-//! （Issue #2167・RECOVER-14 ポインタ）: 変更ログのアーカイブ先・保持件数・書き出し周期。`--change-log` が前提で、
-//! 保持・周期はアーカイブ先が前提（欠落・重複・不正値は起動エラー）。保持の既定は刈り込まない。常駐スレッドが
-//! 周期的に書き出し（`wire_server::change_log_archive`）、`change-log-verify` サブコマンドがアーカイブを検査する。
-//! `change-log-disable --db <path> [--discard-unarchived]`（Issue #3093）は停止中の DB の変更ログを無効化する
-//! （未アーカイブのレコードが在ると既定では拒否する）。
-//! PITR の復元は後続の Issue。
-//!
-//! `--change-log-max-unarchived-bytes <n>`・`--change-log-max-unarchived-records <n>`（Issue #3091・RECOVER-14 (2)
-//! ポインタ）: 未アーカイブの変更ログ量の上限（1 以上）。超過すると利用者の書き込みを `54000` で拒否し、
-//! アーカイブが進めば再開する。`--change-log-archive-dir` が前提（欠落・重複・0・不正値は起動エラー）。
-//! アーカイブ先を指定した起動ではバイト上限に実装既定値（4 GiB）を適用する。
+//! `--change-log-max-unarchived-bytes <n>`・`--change-log-max-unarchived-records <n>`（RECOVER-14 (2)）: 未アーカイブの
+//! 変更ログ量の上限（1 以上）。超過すると利用者の書き込みを `54000` で拒否し、アーカイブが進めば再開する。
+//! `--change-log-archive-dir` が前提（0 も起動エラー）。アーカイブ先を指定した起動ではバイト上限に実装既定値
+//! （4 GiB）を適用する。
 //!
 //! `--replication-bind <addr>`・`--replication-roles <file>`・`--replication-allow <ip|cidr>`・
-//! `--replication-max-connections <n>`・`--replication-max-unacked-bytes <n>`・
-//! `--replication-ack-timeout-secs <n>`・`--replication-max-lag-records <n>`（Issue #2173・RECOVER-15・WIRE-9 ポインタ）: ストリーミング
-//! レプリケーションの送信側（プライマリ）の opt-in。テナント向けとは別のリスナーを作り、専用ロールで認証した
-//! 許可リスト内のレプリカへ変更ログを送る。`--change-log` が前提で、bind は TLS 未構成ならループバックだけ
-//! （非ループバックは起動エラー）。重複指定・不正値・前提の欠落は DB を開く前に起動エラー
-//! （`wire_server::replication_opt`・`wire_server::replication`。`docs/design/replication-streaming.md` 参照）。
+//! `--replication-max-connections <n>`・`--replication-max-unacked-bytes <n>`・`--replication-ack-timeout-secs <n>`・
+//! `--replication-max-lag-records <n>`（RECOVER-15・WIRE-9）: ストリーミングレプリケーションの送信側（プライマリ）の
+//! opt-in。テナント向けとは別のリスナーを作り、専用ロールで認証した許可リスト内のレプリカへ変更ログを送る。
+//! `--change-log` が前提で、bind は TLS 未構成ならループバックだけ（非ループバックは起動エラー）。不正値・前提の
+//! 欠落は DB を開く前に起動エラー（`replication_opt`・`replication`。`docs/design/replication-streaming.md`）。
 //!
-//! `--replication-tls-cert <pem>`・`--replication-tls-key <pem>`（Issue #2177・RECOVER-15 (3)・WIRE-9 ポインタ。
-//! 両方指定か両方なし）: レプリケーション専用の TLS 1.3（Ed25519 の証明書・鍵。テナント向けの `--tls-*` とは独立）。
-//! 構成すると全接続が TLS 必須になり、非ループバックの bind が使える（平文の接続は何も返さず閉じる）。
-//! 受信側は `--primary-tls-cert <pem>`（`replica`・`replica-resync`）／`--replica-primary-tls-cert <pem>`（読み取り
-//! レプリカモード）で同じ証明書をピン留めし、一致を確かめてから資格情報を送る。ピンなしの非ループバックは起動拒否。
+//! `--replication-tls-cert <pem>`・`--replication-tls-key <pem>`（両方指定か両方なし）: レプリケーション専用の
+//! TLS 1.3（Ed25519 の証明書・鍵。テナント向けの `--tls-*` とは独立）。構成すると全接続が TLS 必須になり、
+//! 非ループバックの bind が使える（平文の接続は何も返さず閉じる）。受信側は `--primary-tls-cert <pem>`（`replica`・
+//! `replica-resync`）／`--replica-primary-tls-cert <pem>`（読み取りレプリカモード）で同じ証明書をピン留めし、一致を
+//! 確かめてから資格情報を送る。ピンなしの非ループバックは起動拒否。
 //!
 //! `--replication-sync-standby <role>`（繰り返し可）・`--replication-sync-commit <remote_write|on|remote_apply>`・
-//! `--replication-sync-timeout-secs <n>`・`--replication-sync-on-timeout <degrade|reject>`（Issue #2245・
-//! RECOVER-15 ポインタ）: 同期レプリケーション（オプション）。指定したロールのレプリカの確認を待ってから commit の
-//! 成功応答を返す（既定は非同期）。`--replication-bind` が前提で、ロールは `--replication-roles` に存在すること。
-//! 上限を指定したときは超過時の扱い（`degrade`／`reject`）が必須。起動時に調停役を `EngineCore::with_sync_commit` へ
-//! 1 回だけ注入し、テナントのセッション・SQL・HTTP からは水準を変えられない
-//! （`wire_server::sync_commit_wait`。`docs/design/replication-streaming.md` 参照）。
+//! `--replication-sync-timeout-secs <n>`・`--replication-sync-on-timeout <degrade|reject>`: 同期レプリケーション
+//! （オプション。既定は非同期）。指定したロールのレプリカの確認を待ってから commit の成功応答を返す。
+//! `--replication-bind` が前提で、ロールは `--replication-roles` に存在すること。上限を指定したときは超過時の扱い
+//! （`degrade`／`reject`）が必須。調停役を `EngineCore::with_sync_commit` へ 1 回だけ注入する
+//! （`sync_commit_wait`。`docs/design/replication-streaming.md`）。
 //!
-//! `replica --db <path> --primary <ip:port> --credentials <file>`（Issue #2174・RECOVER-15 ポインタ）:
-//! ストリーミングレプリケーションの受信側のサブコマンド。ベースのコピーをプライマリの `--replication-bind` に
-//! 追従させ、変更を commit 番号順に原子的に適用する（`wire_server::replica_opt`・`wire_server::replica`）。
-//! 接続先は `--primary-tls-cert` なしではループバックのみ。終了コード 10＝適用停止、11＝プライマリの拒否（TLS
-//! 証明書のピン不一致を含む）、2＝引数の不備。
+//! `replica --db <path> --primary <ip:port> --credentials <file>`: ストリーミングレプリケーションの受信側サブコマンド。
+//! ベースのコピーをプライマリの `--replication-bind` に追従させ、変更を commit 番号順に原子的に適用する
+//! （`replica_opt`・`replica`）。接続先は `--primary-tls-cert` なしではループバックのみ。終了コード 10＝適用停止、
+//! 11＝プライマリの拒否（TLS 証明書のピン不一致を含む）、2＝引数の不備。
 //!
-//! `replica-resync --socket <path> --out <path> --primary <ip:port> --credentials <file>`（Issue #2176・
-//! RECOVER-15 ポインタ）: レプリカの再同期。プライマリのバックアップソケットからフルバックアップを取り、整合・
-//! 変更ログの連続性・プライマリへの確認を通ったものだけを新しいレプリカ DB として公開する
-//! （`wire_server::replica_resync_opt`・`wire_server::replica_resync`）。
+//! `replica-resync --socket <path> --out <path> --primary <ip:port> --credentials <file>`: レプリカの再同期。プライマリの
+//! バックアップソケットからフルバックアップを取り、整合・変更ログの連続性・プライマリへの確認を通ったものだけを
+//! 新しいレプリカ DB として公開する（`replica_resync_opt`・`replica_resync`）。
 //!
-//! `replica-promote --db <path>`（Issue #3132・RECOVER-15 (4)(5) ポインタ）: 停止中のレプリカ DB を運用者の明示操作で
-//! 昇格する（自動フェイルオーバーではない）。整合検査の後に timeline を分岐させ、確定した適用済みの commit 番号と
-//! 失われる範囲を標準出力へ出す。昇格した DB は `--change-log` 付きの通常起動でプライマリになる
-//! （`wire_server::replica_promote_opt`。終了コードは `replica-resync` と揃える）。
+//! `replica-promote --db <path>`（RECOVER-15 (4)(5)）: 停止中のレプリカ DB を運用者の明示操作で昇格する（自動
+//! フェイルオーバーではない）。整合検査の後に timeline を分岐させ、確定した適用済みの commit 番号と失われる範囲を
+//! 標準出力へ出す。昇格した DB は `--change-log` 付きの通常起動でプライマリになる（`replica_promote_opt`。
+//! 終了コードは `replica-resync` と揃える）。
+//!
 //! `--replica-primary <ip:port>`・`--replica-credentials <file>`（任意で `--replica-max-backoff-secs`・
-//! `--replica-batch-records`・`--replica-batch-bytes`。Issue #2175・RECOVER-15 ポインタ）: 読み取りレプリカモード。
-//! 通常のテナント向けリスナーと `replica` サブコマンドの適用ループを同じプロセスで動かし、書き込み・DDL・`COPY FROM` は
-//! `25006` で拒否する。`--change-log`・`--replication-*`・`--backup-socket` との併用とベースでない DB は起動拒否。
-//! 適用が停止したらプロセスを終了する（終了コード 10・11）。判断は `docs/design/replication-streaming.md`。
+//! `--replica-batch-records`・`--replica-batch-bytes`）: 読み取りレプリカモード。通常のテナント向けリスナーと
+//! `replica` サブコマンドの適用ループを同じプロセスで動かし、書き込み・DDL・`COPY FROM` は `25006` で拒否する。
+//! `--change-log`・`--replication-*`・`--backup-socket` との併用とベースでない DB は起動拒否。適用が停止したら
+//! プロセスを終了する（終了コード 10・11。`docs/design/replication-streaming.md`）。
 //!
-//! `--require-where-for-dml`（Issue #2210・SQL-36 ポインタ）: 値を取らないスイッチ。
-//! 指定すると `WHERE` 省略の SQL `UPDATE`／`DELETE` を変更開始前に `42601` で拒否する
-//! （明示した述語は受理。MySQL の `sql_safe_updates` 相当）。重複指定・`=` 連結形・後続の値は
-//! fail-closed で起動エラー。解決は `wire_server::require_where_for_dml_opt::resolve` に
-//! 一本化し、`EngineCore::with_require_where_for_dml` へ 1 回だけ注入する（セッション・SQL・
-//! HTTP からは変更できない）。NoSQL 表層は対象外。未指定時は `WHERE` 省略を受理する
-//! （`docs/design/require-where-for-dml-cli.md` 参照）。
+//! `--require-where-for-dml`（SQL-36）: 値を取らないスイッチ。指定すると `WHERE` 省略の SQL `UPDATE`／`DELETE` を
+//! 変更開始前に `42601` で拒否する（明示した述語は受理。MySQL の `sql_safe_updates` 相当）。重複指定・`=` 連結形・
+//! 後続の値は起動エラー。解決は `require_where_for_dml_opt::resolve`、注入は
+//! `EngineCore::with_require_where_for_dml`。NoSQL 表層は対象外。未指定時は `WHERE` 省略を受理する
+//! （`docs/design/require-where-for-dml-cli.md`）。
 //!
-//! `--tls-cert`／`--tls-key`／`--tls-mode`（Issue #967・親 #941・TASK-228。
-//! WIRE-7, WIRE-9 ポインタ）: TLS opt-in の唯一の入口。`--tls-cert`（証明書
-//! チェーン PEM）・`--tls-key`（Ed25519 PKCS#8 秘密鍵 PEM）は両方揃って
-//! 初めて意味を持つ（`--planner-endpoint`／`--planner-model` と同じ設計。
-//! 片方のみの指定は fail-closed で起動エラー）。読み込み・検証は
-//! `wire_server::tls_opt::load_server_config`（`crate::tls::server_handshake::
-//! TlsServerConfig`）に一本化し、鍵・証明書の内容・長さはエラーメッセージへ
-//! 出さない。`--tls-mode`（`require`／`allow`。未指定時の既定は `require`。
-//! 安全側）は `--tls-cert`／`--tls-key` を指定したときのみ意味を持ち、単独
-//! 指定は組合せ不正として fail-closed 拒否する（`--hnsw-*` が
-//! `--search-engine` を要求するのと同じ設計）。`--surface nosql` との併用も
-//! 同じ意味で受理する（Issue #968。HTTP リスナーも先頭バイトで TLS／平文を
-//! 判定し HTTPS として終端する。`wire_server::http::tls_transport` 参照。
-//! `require` の下では平文 HTTP 接続へ一切応答せず切断する）。`bind_guard::
-//! TransportSecurity` は TLS 未指定時 `Cleartext`、`require` 選択時
-//! `TlsRequired`（非ループバック bind を許可。WIRE-9 を満たす）、`allow` 選択時
-//! `TlsOptional`（`Cleartext` と同じくループバック限定。D1: `allow` は平文
-//! 接続を受理する以上、非ループバックでは WIRE-9 を満たせないため警告のみで
-//! 済ませず起動を拒否する。`docs/design/tls-wire-connection.md` 参照）。
-//! TLS 有効時は起動ログへ `TLS enabled (mode=...)` の 1 行のみを出す
-//! （鍵・証明書の内容は出さない）。
+//! `--tls-cert`／`--tls-key`／`--tls-mode`（WIRE-7・WIRE-9）: TLS opt-in の唯一の入口。`--tls-cert`（証明書チェーン
+//! PEM）・`--tls-key`（Ed25519 PKCS#8 秘密鍵 PEM）は両方揃って意味を持ち、片方のみは起動エラー。読み込み・検証は
+//! `tls_opt::load_server_config`（`TlsServerConfig`）に一本化し、鍵・証明書の内容・長さはエラーへ出さない。
+//! `--tls-mode`（`require`／`allow`。既定は安全側の `require`）は `--tls-cert`／`--tls-key` 指定時のみ意味を持ち、
+//! 単独指定は組合せ不正として拒否する。`--surface nosql` でも同じ意味で受理し、HTTP リスナーも先頭バイトで
+//! TLS／平文を判定して HTTPS として終端する（`wire_server::http::tls_transport`。`require` では平文 HTTP 接続へ
+//! 一切応答せず切断する）。`bind_guard::TransportSecurity` は TLS 未指定で `Cleartext`、`require` で `TlsRequired`
+//! （非ループバック bind を許可し WIRE-9 を満たす）、`allow` で `TlsOptional`（平文を受理する以上 WIRE-9 を満たせない
+//! ため、警告だけで済ませず `Cleartext` と同じくループバック限定にして起動を拒否する）。TLS 有効時は起動ログへ
+//! `TLS enabled (mode=...)` の 1 行のみを出す（鍵・証明書の内容は出さない。`docs/design/tls-wire-connection.md`）。
 //!
-//! `--tls-scram-channel-binding`（`enable`／`disable`。未指定時の既定は
-//! `disable`。Issue #970・#1088・WIRE-9・WIRE-18 ポインタ）: SCRAM-SHA-256-
-//! PLUS（`p=tls-server-end-point`）を機構リストへ提示するか
-//! （`TlsServerConfig::with_scram_channel_binding`）を選ぶ CLI からの
-//! 唯一の入口。`--tls-mode` と同じく `--tls-cert`／`--tls-key` を指定した
-//! ときのみ意味を持ち、単独指定は組合せ不正として fail-closed 拒否する。
-//! `enable` を選び、かつ葉証明書の署名アルゴリズムに RFC 5929 が定義する
-//! ハッシュが無い（Ed25519 など。libpq の既定設定 `channel_binding=prefer`・
-//! `channel_binding=require` が TLS 確立後の SCRAM 交換で `could not find
-//! digest for NID UNDEF` により失敗しうる。実測結果は `docs/design/
-//! tls-channel-binding.md` 参照）場合は、`tls_opt::
-//! check_scram_channel_binding` により起動時に非 0 終了で拒否する
-//! （黙って PLUS 非提示へ縮退させない。fail-closed）。RSA／ECDSA の CA が
-//! 署名した葉証明書であれば `enable` は受理され、起動ログへ運用上の注意を
-//! 1 行追加で出す（後述）。**この拒否判定は SQL 表層（`--surface sql`。
-//! 既定）に限る**。NoSQL 表層は SASL 往復自体を持たないため、`enable` は
-//! 葉証明書の署名アルゴリズムに関わらず無条件で no-op として受理する
-//! （H5・Issue #968。Issue #1088 の実装が表層分岐より前にこの判定を
-//! 実行しており nosql まで拒否してしまっていた回帰を、codex-review
-//! PR #1089 P1 是正で表層限定へ修正した）。
+//! `--tls-scram-channel-binding`（`enable`／`disable`。既定 `disable`。WIRE-9・WIRE-18）: SCRAM-SHA-256-PLUS
+//! （`p=tls-server-end-point`）を機構リストへ提示するか（`TlsServerConfig::with_scram_channel_binding`）を選ぶ唯一の
+//! 入口。`--tls-mode` と同じく `--tls-cert`／`--tls-key` 指定時のみ意味を持ち、単独指定は組合せ不正として拒否する。
+//! `enable` で葉証明書の署名アルゴリズムに RFC 5929 が定義するハッシュが無い場合（Ed25519 など。libpq の
+//! `channel_binding=prefer`／`require` が `could not find digest for NID UNDEF` で失敗しうる。実測は
+//! `docs/design/tls-channel-binding.md`）は、`tls_opt::check_scram_channel_binding` により起動時に非 0 終了で拒否する
+//! （PLUS 非提示へ黙って縮退させない）。RSA／ECDSA の CA が署名した葉証明書なら受理し、起動ログへ運用上の注意を
+//! 1 行追加で出す。**この拒否判定は SQL 表層（既定）に限る**。NoSQL 表層は SASL 往復自体を持たないため、`enable` は
+//! 葉証明書の署名アルゴリズムに関わらず無条件で no-op として受理する（H5）。
 //!
 //! `wire-server login-identifier --tenant <id> --role <name>` サブコマンドは、カタログのロール
-//! （`CREATE ROLE ... LOGIN PASSWORD`）で SCRAM 接続するときの user（ログイン識別子）を表示する
-//! （Issue #2233・WIRE-18。DB は開かない）。
+//! （`CREATE ROLE ... LOGIN PASSWORD`）で SCRAM 接続するときの user（ログイン識別子）を表示する（WIRE-18。DB は開かない）。
 //!
-//! `--backup-socket <path>`（Issue #2152・opt-in。既定は作らない。unix 限定）は、稼働中のサーバーから
-//! 書き込みを止めずに書き出すための運用者専用 Unix ドメインソケットを作る（親ディレクトリが自分の
-//! 所有で 0700 相当でなければ起動拒否。ソケットは 0600。詳細は `wire_server::backup_socket`）。
-//! `wire-server backup --socket <path> --out <path>` がそこへ依頼する（`--db` と排他）。
-//! `wire-server backup --db <path> --out <path>` サブコマンドは、**停止中**の DB ファイルを開いて
-//! 一貫スナップショットを新規ファイルへ書き出す（Issue #2152・RECOVER-13 ポインタ。方式は
-//! `docs/design/backup-snapshot.md`）。稼働中のサーバーが同じ `--db` を開いている間は
-//! `DatabaseAlreadyOpen` で fail-closed に非 0 終了し、稼働中のプロセスとデータには影響しない。
-//! 終了コード: 0=成功、1=実行時の失敗、2=引数／出力先パスの拒否、3=出力は公開済みだが後始末を
-//! 確かめられなかった（バックアップは存在する。検証してから使う）。`--users` ファイルは対象外。
+//! `--backup-socket <path>`（opt-in。既定は作らない。unix 限定）は、稼働中のサーバーから書き込みを止めずに書き出す
+//! ための運用者専用 Unix ドメインソケットを作る（親ディレクトリが自分の所有で 0700 相当でなければ起動拒否。ソケットは
+//! 0600。詳細は `backup_socket`）。`wire-server backup --socket <path> --out <path>` がそこへ依頼する（`--db` と排他）。
+//! `wire-server backup --db <path> --out <path>` は、**停止中**の DB ファイルを開いて一貫スナップショットを新規
+//! ファイルへ書き出す（RECOVER-13。方式は `docs/design/backup-snapshot.md`）。稼働中のサーバーが同じ `--db` を
+//! 開いている間は `DatabaseAlreadyOpen` で fail-closed に非 0 終了し、稼働中のプロセスとデータには影響しない。
+//! 終了コード: 0=成功、1=実行時の失敗、2=引数／出力先パスの拒否、3=出力は公開済みだが後始末を確かめられなかった
+//! （バックアップは存在する。検証してから使う）。`--users` ファイルは対象外。
 //!
-//! `wire-server verify --db <path> [--memory-budget-bytes <n>]` サブコマンドは、**停止中**の DB を
-//! 開いて整合検査（行・索引は読み取りだけ。open 自体がヘッダを書き換えうる。読み取り専用の open は #3074）を実行し、結果を `key=value` 行で標準出力へ出す（Issue #2156・
-//! RECOVER-13 (6) ポインタ）。終了コード: 0=整合（Warning のみを含む）、1=実行時の失敗（稼働中の
-//! サーバーが使用中を含む）、2=引数／パスの拒否、4=矛盾あり、5=検査できなかった項目のみ
-//! （3=検査は完了したが一時コピーを消せなかった。失敗時は本来のコード）。詳細は `wire_server::verify_opt`。
-//! `wire-server restore --from <backup> --db <new path> [--incremental <file>]...` サブコマンドは、
-//! バックアップを一時名へコピーして検査し、通った場合だけ新規パスへ公開する（既存の出力先は上書きしない。
-//! 通らなければ何も公開せず 4 または 5 で終了。詳細は `wire_server::restore_opt`）。`--incremental` を
-//! 指定すると、検査の前に増分バックアップ（古い順）を一時コピーへ適用する（連鎖が切れていれば何も公開せず 1 で終了）。
-//! さらに `--change-log-archive-dir <dir>` と `--until-lsn <n>`（または `--until-time <RFC 3339・ゾーン必須>`）を
-//! 指定すると、アーカイブの変更ログを指定点のコミット境界まで適用する（PITR。Issue #2169・RECOVER-14 ポインタ。
-//! 範囲外・欠落・破損は何も公開せず 1 で終了。`--until-*` の組み合わせの不正は DB に触れる前に 2 で終了）。
-//! `--generation-state <path>` を指定すると、復元をまたぐ世代の高水位を状態ファイルに持ち、繰り返し復元でも
-//! 世代が単調に増える（Issue #3105・RECOVER-17 ポインタ。保持できなければ何も公開せず 1、引数の不正は 2 で終了）。
+//! `wire-server verify --db <path> [--memory-budget-bytes <n>]` は、**停止中**の DB を開いて整合検査を実行し、結果を
+//! `key=value` 行で標準出力へ出す（RECOVER-13 (6)。行・索引は読み取りだけ。open 自体がヘッダを書き換えうる）。
+//! 終了コード: 0=整合（Warning のみを含む）、1=実行時の失敗（稼働中のサーバーが使用中を含む）、2=引数／パスの拒否、
+//! 4=矛盾あり、5=検査できなかった項目のみ（3=検査は完了したが一時コピーを消せなかった。失敗時は本来のコード）。
+//! 詳細は `verify_opt`。
 //!
-//! `wire-server backup-incremental --socket <path> --base <path> --out <path>`（Issue #3098）は、稼働中のサーバーの
-//! 運用者専用ソケットへ増分を依頼する（`--db` と排他。ベースの終点は CLI が読んで送る）。
-//! `wire-server backup-incremental --db <path> --base <path> --out <path>` サブコマンドは、**停止中**の DB から、
+//! `wire-server restore --from <backup> --db <new path> [--incremental <file>]...` は、バックアップを一時名へ
+//! コピーして検査し、通った場合だけ新規パスへ公開する（既存の出力先は上書きしない。通らなければ何も公開せず 4 または
+//! 5 で終了。詳細は `restore_opt`）。`--incremental` を指定すると、検査の前に増分バックアップ（古い順）を一時コピーへ
+//! 適用する（連鎖が切れていれば何も公開せず 1 で終了）。`--change-log-archive-dir <dir>` と `--until-lsn <n>`
+//! （または `--until-time <RFC 3339・ゾーン必須>`）を指定すると、アーカイブの変更ログを指定点のコミット境界まで
+//! 適用する（PITR。RECOVER-14。範囲外・欠落・破損は何も公開せず 1。`--until-*` の組み合わせの不正は DB に触れる前に
+//! 2 で終了）。`--generation-state <path>` を指定すると、復元をまたぐ世代の高水位を状態ファイルに持ち、繰り返し
+//! 復元でも世代が単調に増える（RECOVER-17。保持できなければ何も公開せず 1、引数の不正は 2 で終了）。
+//!
+//! `wire-server backup-incremental --socket <path> --base <path> --out <path>` は、稼働中のサーバーの運用者専用
+//! ソケットへ増分を依頼する（`--db` と排他。ベースの終点は CLI が読んで送る）。`--db <path>` 形は**停止中**の DB から、
 //! 直前のベース（フルバックアップまたは前回の増分）が終わった commit の次から最新までのログ区間を増分
-//! バックアップとして書き出す（Issue #2168・RECOVER-13・RECOVER-14 ポインタ。変更ログ `--change-log` を有効にした
-//! DB に限る）。終了コード: 0=成功、1=実行時の失敗（連鎖の切断・別 DB・区間が空・稼働中を含む）、2=引数／
-//! 出力先の拒否。`--change-log-archive-dir <dir>` を足すと、保持設定で刈り込まれた区間をアーカイブから補う
-//! （Issue #3099・RECOVER-14 ポインタ。欠落・改ざんは何も公開せず 1）。詳細は `wire_server::incremental_opt`。
+//! バックアップとして書き出す（RECOVER-13・RECOVER-14。`--change-log` を有効にした DB に限る）。終了コード:
+//! 0=成功、1=実行時の失敗（連鎖の切断・別 DB・区間が空・稼働中を含む）、2=引数／出力先の拒否。
+//! `--change-log-archive-dir <dir>` を足すと、保持設定で刈り込まれた区間をアーカイブから補う（欠落・改ざんは
+//! 何も公開せず 1）。詳細は `incremental_opt`。
 //!
 //! `wire-server dump --db <path> --out <file> (--tenant <id> | --shared-only) [--schema-only | --data-only]
-//! [--format copy|insert]` サブコマンドは、**停止中**の DB から論理ダンプ（SQL スクリプト形式）を新規ファイルへ
-//! 書き出す（Issue #2162・RECOVER-16 ポインタ。方式は `docs/design/logical-dump.md` の第 12 節）。
-//! `--tenant` は共有の定義に指定テナントの固有分と行を足した範囲、`--shared-only` は共有の定義だけ
-//! （どちらかが必須。全テナントを暗黙に書き出さない）。出力は 0600 の一時名へ書き、成功したときだけ公開する。
-//! `wire-server dump-restore --from <file> --db <new path> [--expect-tenant <id>]` サブコマンドは、ダンプを一時名の新規 DB へ流し込み、
-//! 整合検査に通ったときだけ新規パスへ公開する（既存の復元先は拒否＝空の DB のみ。途中の失敗は何も公開しない）。
-//! 終了コード: 0=成功、1=実行時の失敗、2=引数／パスの拒否、3=公開済みだが後始末を確かめられなかった、
-//! 4=ダンプファイルの拒否（`dump-restore` のみ）、5=復元結果の整合検査の失敗（`dump-restore` のみ）。
-//! 詳細は `wire_server::dump_opt`・`dump_run`・`dump_restore`。
+//! [--format copy|insert]` は、**停止中**の DB から論理ダンプ（SQL スクリプト形式）を新規ファイルへ書き出す
+//! （RECOVER-16。方式は `docs/design/logical-dump.md` 第 12 節）。`--tenant` は共有の定義に指定テナントの固有分と行を
+//! 足した範囲、`--shared-only` は共有の定義だけ（どちらかが必須。全テナントを暗黙に書き出さない）。出力は 0600 の
+//! 一時名へ書き、成功したときだけ公開する。`wire-server dump-restore --from <file> --db <new path>
+//! [--expect-tenant <id>]` は、ダンプを一時名の新規 DB へ流し込み、整合検査に通ったときだけ新規パスへ公開する
+//! （既存の復元先は拒否＝空の DB のみ。途中の失敗は何も公開しない）。終了コード: 0=成功、1=実行時の失敗、
+//! 2=引数／パスの拒否、3=公開済みだが後始末を確かめられなかった、4=ダンプファイルの拒否（`dump-restore` のみ）、
+//! 5=復元結果の整合検査の失敗（`dump-restore` のみ）。詳細は `dump_opt`・`dump_run`・`dump_restore`。
 //!
-//! `wire-server hash-password` サブコマンドはユーザーストア（`username:tenant_id:phc`）
-//! に登録する 1 行を生成する補助コマンド（stdin からパスワードを読み、平文を
-//! ログ・引数に残さない）。
+//! `wire-server hash-password` は、ユーザーストア（`username:tenant_id:phc`）に登録する 1 行を生成する補助コマンド
+//! （stdin からパスワードを読み、平文をログ・引数に残さない）。
 //!
-//! `--planner-endpoint`／`--planner-model`（TASK-117・PLAN-9）: 両方指定時のみ
-//! `engine::query_planner::OllamaClient` を構築して `EngineCore::with_query_planner`
-//! へ注入する（未指定が既定＝`CoreError::QueryPlannerUnavailable` で `USING PLAN`
-//! を fail-closed 拒否する現行契約を維持。片方だけの指定は起動時エラー）。
-//! `--embedder-hashing-dim`（同 TASK-117）は `engine::embedding::HashingEmbedder`
-//! （決定的・ネットワーク不要な**検証用参照実装**であり意味的埋め込みではない。
-//! 同モジュールドキュメント参照）を opt-in 注入する。いずれも wire 経由での
-//! `USING PLAN` 受け入れ検証（PLAN-9 確定化）のための注入点であり、実運用の
-//! 埋め込み/プランナー接続先は別途の構成を要する。
+//! `--planner-endpoint`／`--planner-model`（PLAN-9）: 両方指定時のみ `engine::query_planner::OllamaClient` を構築して
+//! `EngineCore::with_query_planner` へ注入する（未指定が既定＝`CoreError::QueryPlannerUnavailable` で `USING PLAN` を
+//! fail-closed 拒否する。片方だけの指定は起動時エラー）。`--embedder-hashing-dim` は `engine::embedding::HashingEmbedder`
+//! （決定的・ネットワーク不要な**検証用参照実装**であり意味的埋め込みではない）を opt-in 注入する。いずれも wire 経由の
+//! `USING PLAN` 受け入れ検証のための注入点で、実運用の埋め込み/プランナー接続先は別途の構成を要する。
 //!
-//! 対応: TASK-67（ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア WIRE-1, WIRE-2, WIRE-3）・
-//! TASK-69（対象ビヘイビア WIRE-5, WIRE-6）・TASK-70（対象ビヘイビア WIRE-7）・
-//! TASK-99（対象ビヘイビア RECOVER-8。`engine::recovery::fail_fast::install` を
-//! 起動時に結線し、panic を経路・スレッド問わずプロセス終了へ統一する）。
-//! `--bind` は [`wire_server::bind_guard::GuardedBindAddrs::resolve`] により、通信路の
-//! 保護状態（[`wire_server::bind_guard::TransportSecurity`]。TLS 未構成なら
-//! `Cleartext`、`--tls-mode require` なら `TlsRequired`、`allow` なら `TlsOptional`。
-//! Issue #967）に応じて非ループバックアドレスを起動時に fail-closed で拒否したうえで、
-//! 検証済みの数値アドレスへ直接 bind する（TLS 未構成・`allow` 選択時は平文パスワードを
-//! 非ループバックへ公開しない。ホスト名の再解決による TOCTOU も作らない。TASK-67
-//! review 是正・TASK-70 で移設）。同時接続数上限・認証前後の読み取りタイムアウトは
+//! `--bind` は [`wire_server::bind_guard::GuardedBindAddrs::resolve`] により、通信路の保護状態
+//! （[`wire_server::bind_guard::TransportSecurity`]。TLS 未構成なら `Cleartext`、`--tls-mode require` なら
+//! `TlsRequired`、`allow` なら `TlsOptional`）に応じて非ループバックアドレスを起動時に fail-closed で拒否したうえで、
+//! 検証済みの数値アドレスへ直接 bind する（TLS 未構成・`allow` 選択時は平文パスワードを非ループバックへ公開しない。
+//! ホスト名の再解決による TOCTOU も作らない）。同時接続数上限・認証前後の読み取りタイムアウトは
 //! [`wire_server::limits`] の契約値を [`wire_server::server::accept_loop_with_limiter`]／
-//! [`wire_server::server::accept_loop_with_tls_mode`] が適用する（TASK-69）。
+//! [`wire_server::server::accept_loop_with_tls_mode`] が適用する。起動時に `engine::recovery::fail_fast::install` を
+//! 結線し、panic を経路・スレッド問わずプロセス終了へ統一する（RECOVER-8）。
 
 // RECOVER-8（fail_fast）の例外は engine 側 `recovery::stderr_log::write_line`／
 // `engine::log_stderr!` に一本化する（Issue #1081）。CLI 診断出力・起動ログを
@@ -3338,7 +3087,7 @@ fn run_server(args: &[String]) -> ExitCode {
                 *scram_channel_binding,
             ) {
                 Ok(cfg) => {
-                    // Issue #1088: 読み込み・証明書/鍵の整合性検査を通った
+                    // 読み込み・証明書/鍵の整合性検査を通った
                     // 構成でも、`enable` と RFC 5929 が定義するハッシュを
                     // 持たない署名アルゴリズムの葉証明書（Ed25519 など）の
                     // 組合せは libpq と相互運用できないため、bind 検証・
@@ -3350,7 +3099,7 @@ fn run_server(args: &[String]) -> ExitCode {
                     // docs/design/implementation-status.md「NoSQL 表層…H5」）。
                     // ここで surface を分岐しないと、Ed25519 葉証明書を使う
                     // 既存の nosql 構成が `enable` 指定だけで起動不能になり、
-                    // H5 の契約を破る（codex-review PR #1089 P1 是正）。
+                    // H5 の契約を破る。
                     // fail-closed の既定は「チェックを実行する」側とし、
                     // SASL 往復を持たないと分かっている nosql の場合のみ
                     // 明示的に除外する（`!= Nosql` であって `== Sql` ではない。
@@ -3845,7 +3594,7 @@ fn run_server(args: &[String]) -> ExitCode {
         );
     }
 
-    // Issue #997（codex-review P1 指摘・PR #1122）・Issue #3310: `--max-insert-rows` を
+    // `--max-insert-rows` を
     // `batch_limits.max_batch_chunks`（④）超に設定した場合、行の形の一括投入は引き続き
     // ④ で `54000` になり CLI の引き上げが黙って無効化される。`--durability none` の
     // `WARNING` 行と同じ「安全上の含意を見落とさせない」設計判断でログへ出す
@@ -3857,7 +3606,7 @@ fn run_server(args: &[String]) -> ExitCode {
         engine::log_stderr!("wire-server: WARNING: {warning}");
     }
 
-    // Issue #1553: 明示指定した最大持続時間が書き込みロック待ち上限を超える場合、ほかの
+    // 明示指定した最大持続時間が書き込みロック待ち上限を超える場合、ほかの
     // セッションの書き込みが `55P03` を受け得るため `WARNING` 行で知らせる（エラーにはしない。
     // `transaction_limits_opt::duration_over_write_lock_wait_warning` ドキュメント参照）。
     if let Some(warning) =
@@ -3900,7 +3649,7 @@ fn run_server(args: &[String]) -> ExitCode {
         // 持たず本文言の対象外（「only takes effect for scram-sha-256
         // authentication」）なので実害はない。
         if *scram_channel_binding {
-            // codex-review PR #1087 P2 是正: この行は `--tls-scram-channel-binding
+            // この行は `--tls-scram-channel-binding
             // enable` 指定の事実のみを示す（「実際に提示された」という確定的な
             // 主張はしない）。実際の提示は `--auth-method scram-sha-256` の
             // 接続に限る（`--auth-method cleartext` では SASL 自体を送らない
@@ -5322,11 +5071,10 @@ fn run_backup_via_socket(_sock: &std::path::Path, _out: &std::path::Path) -> Exi
 /// `hash-password` サブコマンド: stdin からパスワードを 1 行読み、新規 salt を
 /// 生成して PHC 文字列を stdout へ出力する。パスワードを引数・ログに残さない。
 /// `hash-password [--with-scram-sha-256]` サブコマンド。既定は従来どおり PHC
-/// のみを出力する。`--with-scram-sha-256`（Issue #940・WIRE-18・TASK-222）を
+/// のみを出力する。`--with-scram-sha-256`（WIRE-18）を
 /// 付けると、ユーザーストアの 4 番目のフィールド（`username:tenant_id:` より
 /// 後ろの部分。`phc:scram_verifier`）を出力する。未知の追加引数は fail-closed
-/// に拒否する（以前は黙って無視していたが、typo で `--with-scram-sha-256` の
-/// つもりが無視される事故を防ぐため）。
+/// に拒否する（typo で `--with-scram-sha-256` のつもりが無視される事故を防ぐため）。
 fn run_hash_password(args: &[String]) -> ExitCode {
     let mut with_scram = false;
     for arg in args {
