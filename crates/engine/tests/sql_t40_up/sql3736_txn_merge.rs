@@ -3,7 +3,7 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は
+//! 事後の状態が一致することを固定する。残る拒否（ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は
 //! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
 //! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
 //! 元が部分クエリの形は Issue #3972 で、内側が最上位の読み取りと同じ判定を通る形（実表・結合・集計・集合演算・定数式）に限り
@@ -28,8 +28,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
@@ -615,28 +613,55 @@ fn trigger_world(core: &EngineCore, action: &str, trigger_ddl: &str) {
     }
 }
 
-/// 文の結果の表示・`audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。
-fn trigger_run(i: usize, action: &str, trigger: &str, sql: &str) -> (String, usize, usize, usize) {
-    let (core, _g) = new_core(&format!("sql3736-trg-{i}"));
+/// 文の結果の表示・文の直後（Tx の中）の `audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。`ddl_in_tx` が偽なら
+/// DDL（`ADD_EXTRA`）を自動コミットで先に確定させた世界（比較対象）で流す。文が失敗した Tx は 0 を返し、`ROLLBACK` の後に
+/// 部分適用が無いこと（`audit` が 0 行・`s.p`／`s.tt` が初期の 1 行）を確かめる。
+fn trigger_run(
+    i: usize,
+    ddl_in_tx: bool,
+    action: &str,
+    trigger: &str,
+    sql: &str,
+) -> (String, usize, usize, usize) {
+    let (core, _g) = new_core(&format!("sql3736-trg-{i}-{ddl_in_tx}"));
     seed(&core);
     trigger_world(&core, action, trigger);
     let mut s = ddl_session();
+    if !ddl_in_tx {
+        auto_ok(&core, "alice", &mut s, ADD_EXTRA);
+    }
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    if ddl_in_tx {
+        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    }
     let e = show(run(&core, "alice", &mut s, &mut txn, sql));
     let failed = txn.status() == TransactionStatus::Failed;
-    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-    let audit = count(&core, &mut s, "SELECT n FROM audit");
-    let parents = count(&core, &mut s, "SELECT id FROM s.p");
-    let tts = count(&core, &mut s, "SELECT id FROM s.tt");
     assert_eq!(failed, e.starts_with("ERR"), "{trigger} / {sql}");
-    (e, audit, parents, tts)
+    let counts = if failed {
+        (0, 0, 0)
+    } else {
+        (
+            count_in_tx(&core, &mut s, &mut txn, "SELECT n FROM audit"),
+            count_in_tx(&core, &mut s, &mut txn, "SELECT id FROM s.p"),
+            count_in_tx(&core, &mut s, &mut txn, "SELECT id FROM s.tt"),
+        )
+    };
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    // ROLLBACK の後は、発火の効果も文の効果も残らない。
+    assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), 0, "{sql}");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.p"), 1, "{sql}");
+    assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), 1, "{sql}");
+    (e, counts.0, counts.1, counts.2)
 }
 
-// tracked: #3692
+/// 文の直後の (audit の行数, s.p の行数, s.tt の行数)。
+type Counts = (usize, usize, usize);
+
+/// WHEN 句に現れたイベントのトリガ（対象表と、外部キーの参照アクションで波及する子表）は、DDL を積んだ Tx でも発火し、
+/// 発火の件数・行数が DDL を自動コミットで先に確定させた世界と一致する（絶対値も固定する）。
 #[test]
-fn triggers_for_events_in_when_clauses_reject_before_any_write() {
+fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     let cascade = "ON DELETE CASCADE";
     let setnull = "ON DELETE SET NULL";
     let noact = "";
@@ -648,88 +673,104 @@ fn triggers_for_events_in_when_clauses_reject_before_any_write() {
     let nothing_tt = "MERGE INTO s.tt AS x USING u ON x.id = u.id WHEN MATCHED THEN DO NOTHING";
     let del_p0 =
         "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED THEN DELETE";
-    // UPDATE と DELETE が同居する WHEN 句（ビット和で DELETE の走査が落ちないことの固定。Issue #3832 の指摘）。
+    let del_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN MATCHED THEN DELETE";
+    // UPDATE と DELETE が同居する WHEN 句（DELETE 側の子表の発火が落ちないことの固定。Issue #3832 の指摘の形）。
     let upd_del_p0 = "MERGE INTO s.p AS x USING u ON x.id = u.id AND u.id = 99 WHEN MATCHED AND u.id > 1000 THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
+    let upd_del_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN MATCHED AND u.id > 1000 THEN UPDATE SET v = 'q' WHEN MATCHED THEN DELETE";
     let ins_p = "MERGE INTO s.p AS x USING u ON x.id = u.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (u.id, u.body)";
-    // (ON DELETE, トリガ DDL, 文, 拒否されるか)
-    let cases: &[(&str, &str, &str, bool)] = &[
+    // (ON DELETE, トリガ DDL, 文, 文の直後の (audit の行数, s.p の行数, s.tt の行数))
+    let cases: &[(&str, &str, &str, Counts)] = &[
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             del_tt,
-            true,
+            (1, 1, 0),
         ),
         (
             noact,
             "CREATE TRIGGER g BEFORE UPDATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
             upd_tt0,
-            true,
+            (1, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             ins_tt,
-            true,
+            (1, 1, 2),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             setnull,
             "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_del_p0,
-            true,
+            (0, 1, 1),
         ),
         (
             setnull,
             "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_del_p0,
-            true,
+            (0, 1, 1),
         ),
-        // 文に現れないイベントのトリガ・DO NOTHING・波及しない形は拒否しない。
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            del_p,
+            (1, 0, 1),
+        ),
+        (
+            setnull,
+            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            del_p,
+            (1, 0, 1),
+        ),
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            upd_del_p,
+            (1, 0, 1),
+        ),
         (
             noact,
             "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             upd_tt,
-            false,
+            (0, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             nothing_tt,
-            false,
+            (0, 1, 1),
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             del_p0,
-            false,
+            (0, 1, 1),
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             ins_p,
-            false,
+            (0, 2, 1),
         ),
     ];
-    for (i, (action, trigger, sql, rejected)) in cases.iter().enumerate() {
-        let (e, audit, parents, tts) = trigger_run(i, action, trigger, sql);
-        if *rejected {
-            assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger} / {sql}");
-        } else {
-            assert!(!e.starts_with("ERR"), "{trigger} / {sql}: {e}");
-        }
-        assert_eq!(audit, 0, "no trigger fired: {trigger} / {sql}");
-        assert_eq!((parents, tts), (1, 1), "rows untouched: {trigger} / {sql}");
+    for (i, (action, trigger, sql, want)) in cases.iter().enumerate() {
+        let got = trigger_run(i, true, action, trigger, sql);
+        let oracle = trigger_run(i, false, action, trigger, sql);
+        assert_eq!(got, oracle, "{trigger} / {sql}: DDL in Tx vs committed DDL");
+        assert!(!got.0.starts_with("ERR"), "{trigger} / {sql}: {}", got.0);
+        assert_eq!((got.1, got.2, got.3), *want, "{trigger} / {sql}");
     }
 }
 
@@ -1083,10 +1124,12 @@ fn extended_forms_that_stay_rejected_after_ddl() {
     }
 }
 
-// Issue #3829: トリガのある表は、Describe・Bind は列を返し、Execute だけが書き込みの前に拒否する（Tx は Failed）。
-// tracked: #3692
+// Issue #3829・#3981: `RETURNING` 付きでトリガのある表への `MERGE` は、DDL の有無によらず実行本体が拒否する
+// （`MERGE with RETURNING on a table with triggers is not supported`）。Describe・Bind は列を返し、Execute だけが書き込みの
+// 前に拒否する（Tx は Failed。部分適用なし）。
+// intentional: docs/design/sql-merge.md
 #[test]
-fn extended_merge_on_trigger_table_is_rejected_only_at_execute() {
+fn extended_merge_returning_on_trigger_table_is_rejected_only_at_execute() {
     let (core, _g) = new_core("sql3736-xtrg");
     seed(&core);
     trigger_world(
@@ -1118,7 +1161,7 @@ fn extended_merge_on_trigger_table_is_rejected_only_at_execute() {
         .expect_err("trigger rejected at execute");
     assert_eq!(
         format!("ERR {}: {e}", e.wire_code()),
-        format!("ERR 0A000: {TRIGGER_MSG}")
+        "ERR 0A000: feature not supported: MERGE with RETURNING on a table with triggers is not supported"
     );
     assert_eq!(txn.status(), TransactionStatus::Failed);
     run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
@@ -1770,18 +1813,15 @@ fn three_tenants_do_not_cross_through_merge_subquery_source() {
     }
 }
 
-// トリガ付きの対象表へ、元が部分クエリの MERGE を流すと、書き込みの前に拒否される（発火しない）。
-// tracked: #3692
+// トリガ付きの対象表へ、元が部分クエリの MERGE を流すと、DDL を積んだ Tx でも発火し、比較対象の世界と一致する。
 #[test]
-fn subquery_source_on_trigger_table_is_rejected_before_any_write() {
+fn subquery_source_on_trigger_table_matches_the_committed_ddl_oracle() {
     let sql = "MERGE INTO s.tt AS x USING (SELECT id, body FROM u) AS q ON x.id = q.id \
                WHEN MATCHED THEN UPDATE SET body = q.body";
-    let (e, audit, parents, tts) = trigger_run(
-        9001,
-        "",
-        "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
-        sql,
-    );
-    assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"));
-    assert_eq!((audit, parents, tts), (0, 1, 1));
+    let trigger = "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()";
+    let got = trigger_run(9001, true, "", trigger, sql);
+    assert_eq!(got, trigger_run(9001, false, "", trigger, sql));
+    assert_eq!(got.1, 1, "fired once for the matched row");
+    assert!(!got.0.starts_with("ERR"), "{}", got.0);
+    assert_eq!((got.2, got.3), (1, 1));
 }

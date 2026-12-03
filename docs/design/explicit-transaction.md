@@ -4085,3 +4085,20 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - テスト: `sql3980_delete_using_triggers.rs` を新設。`sql3735` の 2 件（`tracked: #3692`）は発火の比較（比較対象と一致・発火件数の絶対値）と、拡張クエリの比較（`RETURNING` 付きは比較対象と同じ拒否の固定で `intentional:`）へ書き換え、`sql80` の delete-using を受理側の行列へ移し（拒否テストは削除）、`sql3772` の起点へ `DELETE ... USING` を足した。
 - PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
 - **対象外**: `MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、ビュー source は #3691。`RETURNING` 付き・参照アクションの子表の文トリガの結線は DDL の有無によらない既存の意図的な拒否（上記の設計記録）。
+
+## #3981 の実装記録（DDL 済みの Tx の `MERGE` のトリガ発火の受理。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+- **原則**: #3737・#3979・#3980 と同じ。発火の順序・回数・結果・SQLSTATE は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」と一致する（テストで固定）。
+- **根拠**: `MERGE` の束縛（`bind_merge_stmt_in_writer`）・文トリガの計画（`MergeStatementTriggers::plan`）・行トリガの計画と発火・参照アクションの子表の走査は、すべて共有 write txn を読む。したがって `check_post_ddl_triggers` の事前拒否は不要だった。
+- **変更**: `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `Merge` の腕を削除した。腕が 1 つも残らないため、関数は no-op へ縮めた（コンパイラ・clippy が要求する最小の橋渡し。関数と呼び出しの撤去は #3983）。唯一の呼び出し元を失う `merge_trigger_event_bits`（`core/merge_exec.rs`）を削除し、非テストの呼び出し元が無くなる `reject_referential_child_triggers_interruptible`（`trigger/plan.rs`）は `#[cfg(test)]` にした（`catalog/dependency.rs` の単体テストが使う。撤去は #3983）。許可リスト（`check_post_ddl_statement`）は変えず、`removed`・`schema_changed`・guarded・一時表・ビュー対象・列挙外の部分クエリの元・`EXPLAIN ANALYZE MERGE` は固定文言の `0A000` のまま。
+- **実測の分類**（比較対象の世界での実測。簡易・拡張クエリとも一致）:
+  - 発火する: 対象表の BEFORE・AFTER の行トリガ（UPDATE・DELETE・INSERT の各 WHEN 句と複数句）、複数トリガの名前順、BEFORE ROW の `RETURN NULL`（件数が減る）、`WHEN`・`UPDATE OF`、対象表の文トリガ（対象 0 行を含む）、CASCADE の子表の DELETE 行トリガ、SET NULL の子表の UPDATE 行トリガ、UPDATE と DELETE が同居する WHEN 句での子表の発火、ON UPDATE CASCADE の子表。文に現れないイベントだけのトリガと DO NOTHING だけの文は発火しない。
+  - 比較対象の世界でも拒否する（DDL の有無によらない既存の意図的な拒否。両方の世界で同じ `0A000`・文言になることだけを固定する）: トリガを持つ表への `RETURNING` 付き（`sql-merge.md`）、参照アクションで波及する子表の文トリガ（`trigger-statement-truncate.md`）。NO ACTION の子表が参照中の親を消す形の `23503` も同じ SQLSTATE・文言で、部分適用は残らない。
+- **文トリガの順序**: BEFORE STATEMENT は INSERT → UPDATE → DELETE、AFTER STATEMENT は DELETE → UPDATE → INSERT（`sql-merge.md` §11）。順序を持つ監査関数で観測し、比較対象と一致する。
+- **変異確認**（コミットしない。確認後に `src` を原本へ戻した）: 腕を戻す（トリガがあれば `MERGE` を拒否する）と、新設・更新した 14 件のテスト（`sql3981_*` の 10 件、`sql3736` の 3 件、`sql3772` の本体読み取りの行列）が落ちる。
+- **巻き戻し・中断・再送**: COMMIT・DDL の後の `ROLLBACK TO`・DDL の前の `ROLLBACK TO`（積み直しで再発火）・途中で `22012` になる形で、監査行と行の状態を Tx の中と終端後で固定した。中断は確認点の全位置と poll の全位置（自表の行トリガ・文トリガ、親の削除が同時に波及する CASCADE と SET NULL の子表のトリガ）で `57014`・部分適用なし・`ROLLBACK TO` で復帰・全回数で完了。`USING OPERATION_ID` は、同じ Tx の中での再送が同じ文でも別の文でも `25000`（比較対象と同じ）で、監査行は増えず、確定後の再送は `23505`。
+- **拡張クエリ**: Parse を DDL の前・後の両方で行い、Describe(S)・Bind・Describe(P)・Execute の Describe の列・結果・発火が比較対象と一致する。
+- **テナント境界**: bob・carol が同名の SCHEMA・表・関数・トリガ・行を持つ世界でも、alice の応答（件数・タグ・文言・監査行）は変わらず、他テナントの確定済みの状態は変わらない。公開表 `audit` は全テナント共通の名前空間のため、他テナントは作らない。
+- テスト: `sql3981_merge_triggers.rs` を新設。`sql3736` の `tracked: #3692` の 3 件は、発火の比較 2 件（WHEN 句のイベント別・部分クエリの元）と、`RETURNING` 付きの拡張クエリの拒否の固定 1 件（`intentional:`）へ書き換えた。`sql3772` の起点へ `MERGE` の 3 形（UPDATE・DELETE・INSERT）を足した。
+- PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
+- **対象外**: `check_post_ddl_triggers` の関数・呼び出しの撤去と `reject_referential_child_triggers_interruptible` の撤去は #3983、`EXPLAIN ANALYZE MERGE` は #3694、ビュー対象・ビューの元・列挙外の部分クエリの元は #3691、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。`RETURNING` 付き・参照アクションの子表の文トリガの結線は DDL の有無によらない既存の意図的な拒否（上記の設計記録）。AFTER ROW の発火時期の PG17 との差は `sql-merge.md` §11 の「対応しない」。

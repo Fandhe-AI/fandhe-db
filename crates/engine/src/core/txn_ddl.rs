@@ -646,8 +646,8 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
-        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガは
-        // `check_post_ddl_triggers` が閉じる（受け皿は #3692）。拡張クエリは Issue #3829 で受理する（Describe は
+        // `resolve_from`）が持つ多重防御。ビュー対象と、内側が列挙外の部分クエリの元は固定文言の `0A000`（受け皿は #3691）。トリガの発火は
+        // Issue #3981 で実行本体に任せた（事前拒否しない）。拡張クエリは Issue #3829 で受理する（Describe は
         // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(v) => {
             !removed
@@ -854,114 +854,20 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
     }
 }
 
-/// DDL 済みの Tx の `MERGE`（#3736。受け皿は #3692）が、
-/// トリガを発火しうるなら `0A000` で拒否する（Issue #3546）。MERGE の発火は未検証のため残す（fail-open 回避）。
-/// `UPDATE ... FROM`（#3718）の事前拒否は Issue #3979 で、`DELETE ... USING`（#3735）の事前拒否は Issue #3980 で外した
-/// （実行本体の発火に任せる）。
-/// `INSERT ... VALUES` 起点は Issue #3770、`INSERT ... SELECT` 起点は Issue #3771 で事前拒否を外した。
-/// データ変更 CTE の副文は Issue #3968 で外した（副文は単独の DML と同じフォーム関数を共有 write txn で通り、発火は実行本体に
-/// 任せて DDL なしの Tx と同じ結果になる）。
-/// `TRUNCATE` 起点は Issue #3738 で、`UPDATE`・`DELETE` 起点は Issue #3737 で事前拒否を外した: `TRUNCATE` の対象閉包・
-/// トリガの分類（`plan_truncate`）・発火は実行本体 `tenant::truncate_tables_unchecked` が同じ Tx の write txn から読み、
-/// 閉包の走査の中断の確認点も実行本体が持つ。`UPDATE`・`DELETE` 起点では
-/// トリガの計画・参照アクションの子表走査・本体の束縛と実行は同じ Tx の write txn を読む（`trigger::plan`・
-/// `TriggerWriteHandle`）ため、実行本体の発火に任せて DDL なしの Tx と同じ結果になる。`INSERT ... VALUES` 起点の発火も
-/// 本体の型解決・衝突検査・名前解決を write txn から読む（Issue #3719・#3770）。呼び出し元は `execute_in_active_txn_inner`
-/// （簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
-///
-/// 判定は書き込みの前に、共有 write txn 上のトリガ・外部キーのカタログだけで行う（対象表と、外部キーの参照アクションで
-/// 波及しうる子表〔推移的。`TRUNCATE ... CASCADE` は連鎖で加わる表〕に、該当イベントのトリガがあるか）。行数・
-/// 行の内容・他テナントや不可視の行には依存しないため、データによる応答差が出ない（0 件でも拒否する）。
-/// 外部キーの参照アクションは、トリガの実行計画と同じ規則で辿る（CASCADE は同じイベント、SET NULL・SET DEFAULT は UPDATE、
-/// NO ACTION・RESTRICT は何も起きない）。`WHEN` 付き・`UPDATE OF` 付きのトリガは、該当イベントを持てば数える（保守的）。
-/// トリガは自テナントの定義だけを引く。文言は文の種類だけで、表名・トリガの有無の詳細を含まない。
+/// DDL 済みの Tx の DML が、トリガを発火しうるときの事前拒否の入口（Issue #3546）。事前拒否の腕はすべて外した
+/// （`INSERT ... VALUES`〔#3770〕・`INSERT ... SELECT`〔#3771〕・`UPDATE`・`DELETE`〔#3737〕・`TRUNCATE`〔#3738〕・
+/// データ変更 CTE の副文〔#3968〕・`UPDATE ... FROM`〔#3979〕・`DELETE ... USING`〔#3980〕・`MERGE`〔#3981〕）。
+/// いずれも実行本体のトリガの計画・参照アクションの子表走査・本体の束縛と実行が同じ Tx の write txn を読むため、
+/// 発火は実行本体に任せて DDL なしの Tx と同じ結果になる（`MERGE` は `bind_merge_stmt_in_writer`・
+/// `MergeStatementTriggers::plan`・行トリガの計画が共有 write txn を読む。`RETURNING` 付き・参照アクションの子表の文トリガは
+/// DDL の有無によらず実行本体が拒否する）。許可リスト `check_post_ddl_statement` を通った文だけがここへ来る。
+/// 呼び出し元は `execute_in_active_txn_inner`（簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
+/// 本関数・呼び出し・外部キー走査の重なりの撤去は Issue #3983（受け皿）。
 pub(super) fn check_post_ddl_triggers(
-    tenant: &str,
-    txn: &SessionTransaction<'_>,
-    parsed: &ParsedSql,
+    _tenant: &str,
+    _txn: &SessionTransaction<'_>,
+    _parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
-    use crate::catalog::trigger::{list_triggers_in_txn, TriggerEvents};
-    if !txn.has_ddl() {
-        return Ok(());
-    }
-    // セッションの一時表へ振り分けた文は一時コアで実行する。一時表にトリガ・永続表からの外部キーは付けられないため、
-    // 永続側のトリガ判定の対象外（同名の永続表のトリガで誤って拒否しない）。
-    if let ParsedSql::SessionRouted(routed) = parsed {
-        if !routed.is_persistent() {
-            return Ok(());
-        }
-    }
-    let parsed = parsed.peel_session_route();
-    // (起点の表, 起点のイベント)
-    let (targets, op_bits): (Vec<String>, u8) = match parsed {
-        // Issue #3770: `dropped` の Tx の `INSERT ... VALUES`（`ON CONFLICT DO UPDATE` を含む）は事前拒否せず、実行本体の
-        // 発火に任せる。トリガの計画・本体の名前解決は write txn を読み（#3719）、確定させた世界と同じ結果になる。
-        // Issue #3771: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）も
-        // 事前拒否せず、実行本体の発火に任せる（`insert_select_exec` の書き込みは write txn を読む）。
-        // Issue #3979: `UPDATE ... FROM` は事前拒否せず、実行本体の発火に任せる（結合実行器も素の `UPDATE` と同じ
-        // `plan_update_triggers`・`update_rows_with_triggers` を共有 write txn で通り、確定させた世界と同じ結果になる）。
-        // Issue #3980: `DELETE ... USING` も事前拒否せず、実行本体の発火に任せる（結合実行器も素の `DELETE` と同じ
-        // `delete_rows_where_with_triggers`・`trigger_dml::delete_rows_with_triggers` を共有 write txn で通り、確定させた
-        // 世界と同じ結果になる。`RETURNING` 付き・参照アクションの子表の文トリガは DDL の有無によらず実行本体が拒否する）。
-        // Issue #3736: `MERGE` も同様（受け皿は #3692）。WHEN 句に現れたイベント（DO NOTHING は含まない）のトリガを
-        // 対象表と参照アクションの波及先で数える。この腕が無いと許可リストを開いた瞬間にトリガ付きの表が素通りする（P0）。
-        ParsedSql::Merge(v) => (
-            vec![v.target_table().to_string()],
-            super::merge_exec::merge_trigger_event_bits(v),
-        ),
-        _ => return Ok(()),
-    };
-    let write_txn = txn.write_txn().ok_or_else(internal)?;
-    let rejected = || {
-        SqlSurfaceError::transaction_feature_not_supported(
-            "this statement is not supported on a table with triggers after DDL inside a transaction block yet",
-        )
-    };
-    // 書き込み側の写像（`TriggerFailed(FeatureNotSupported)` だけを固定文言の拒否にし、中断の `57014` などは
-    // 既存の写像のまま返す）。
-    let from_write = |e: crate::tenant::TenantWriteError| match e {
-        crate::tenant::TenantWriteError::TriggerFailed(SqlSurfaceError::FeatureNotSupported {
-            ..
-        }) => rejected(),
-        // カタログ読み取りのエラー（上限超過など）は `22000` の行不正へ化けさせず、表の参照用の既存の写像で返す
-        // （中断の `57014` もここで保たれる）。
-        crate::tenant::TenantWriteError::Catalog(e) => crate::catalog::table_lookup_error(e),
-        other => crate::sql::exec::map_write_error(other, "update"),
-    };
-    // トリガがカタログに 1 つも無ければ、外部キーの走査を含め以降を行わない（性能のための早期終了。応答は変わらない）。
-    if !crate::trigger::plan::any_triggers_exist(write_txn).map_err(&from_write)? {
-        return Ok(());
-    }
-    let has_trigger = |table: &str| -> Result<bool, SqlSurfaceError> {
-        let defs = list_triggers_in_txn(write_txn, tenant, table)
-            .map_err(crate::catalog::table_lookup_error)?;
-        Ok(defs.iter().any(|d| d.events.bits() & op_bits != 0))
-    };
-    for table in &targets {
-        crate::interrupt::check()?;
-        if has_trigger(table)? {
-            return Err(rejected());
-        }
-        // 外部キーの参照アクション（CASCADE=DELETE、SET NULL／SET DEFAULT=UPDATE。NO ACTION は何も起きない）で波及する
-        // 子表は、トリガの実行計画と同じ走査（イベントごとに訪問済みを持ち、自己参照・循環で止まる）に任せる。
-        // `INSERT` 自体は子表へ波及しない（`ON CONFLICT DO UPDATE` の UPDATE 分だけが波及する）。
-        let cascade_bits = op_bits & !TriggerEvents::INSERT;
-        if cascade_bits == 0 {
-            continue;
-        }
-        // 走査関数は `event == DELETE` の一致だけで DELETE と UPDATE を分けるため、`MERGE` のように UPDATE と
-        // DELETE が同居するビット和をそのまま渡すと UPDATE 走査になり、ON DELETE CASCADE／SET NULL の子表の
-        // トリガが素通りする（fail-open）。成分ごとに別々に走査して拒否を合成する。
-        for event in [TriggerEvents::UPDATE, TriggerEvents::DELETE] {
-            if cascade_bits & event == 0 {
-                continue;
-            }
-            crate::trigger::plan::reject_referential_child_triggers_interruptible(
-                write_txn, tenant, table, event,
-            )
-            .map_err(&from_write)?;
-        }
-    }
     Ok(())
 }
 

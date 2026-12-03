@@ -525,6 +525,8 @@ pub(crate) fn reject_referential_child_triggers(
 
 /// [`reject_referential_child_triggers`] の、走査に間引き付きの中断確認（`57014`）を入れた版（Issue #3546。
 /// DDL 済みの Tx の最上位の `UPDATE`・`DELETE` が子表のトリガを発火しうるかの事前判定だけが使う。既存の経路は変えない）。
+/// 非テストの呼び出し元は Issue #3981 で無くなった（`catalog/dependency.rs` の単体テストだけが使う。撤去は Issue #3983）。
+#[cfg(test)]
 pub(crate) fn reject_referential_child_triggers_interruptible(
     write_txn: &redb::WriteTransaction,
     tenant: &str,
