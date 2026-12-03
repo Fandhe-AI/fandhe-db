@@ -18,9 +18,9 @@
 
 use super::EngineCore;
 use crate::catalog::materialized::{
-    begin_streamed_create_in_txn, begin_streamed_refresh_in_txn, finish_streamed_create_in_txn,
-    finish_streamed_refresh_in_txn, is_context_local_failure, write_context_entity_in_txn,
-    ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
+    begin_streamed_create_in_txn, clear_entities_for_refresh_in_txn, finish_streamed_create_in_txn,
+    finish_streamed_refresh_in_txn, is_context_local_failure, load_refresh_def_in_txn,
+    write_context_entity_in_txn, ContextKey, MaterializedViewDef, MAX_MATVIEW_CONTEXTS,
 };
 use crate::catalog::CatalogError;
 use crate::policy::PolicyContext;
@@ -381,8 +381,8 @@ impl EngineCore {
     /// TABLE-42 (1)(3)(4)・Issue #1665）。
     ///
     /// 判定順: 書き込みゲート → 定義のロード（無ければ `42P01`、表・ビュー・索引の名前なら
-    /// `42809`）→ （`CONCURRENTLY` なら）未実体化 `0A000` → 適格な UNIQUE 索引なし `55000`
-    /// → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
+    /// `42809`）→ （`CONCURRENTLY` なら）未実体化 `0A000` → 実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`
+    /// → 旧実体の消去 → 列形状の再検証 → 照合順序 → 文脈ごとの評価と逐次書き込み
     /// → commit（1 回だけ）。評価の読み取り源と書き込みは同一 write txn で、読み手は MVCC
     /// スナップショットで旧実体を読み続けブロックされない。
     ///
@@ -405,7 +405,7 @@ impl EngineCore {
             .begin_write_txn()
             .map_err(crate::catalog::convert_storage_error)
             .map_err(map_refresh_matview_error)?;
-        let def = match begin_streamed_refresh_in_txn(&write_txn, stmt.name()) {
+        let def = match load_refresh_def_in_txn(&write_txn, stmt.name()) {
             Ok(def) => def,
             Err(CatalogError::ViewNotFound(name)) => {
                 // 表・ビュー・索引と名前空間を共有する。存在すれば種別違い（42809）。
@@ -418,24 +418,30 @@ impl EngineCore {
             Err(e) => return Err(map_refresh_matview_error(e)),
         };
 
-        // CONCURRENTLY の前提検査（TABLE-42 (4)・Issue #1666）。判定はカタログ構造だけで決まり
-        // テナントのデータに依存しないため、成否から他テナントの情報は漏れない。ここでの Err は
-        // txn ごと破棄され、begin_streamed_refresh_in_txn が消した旧実体・定義はそのまま残る。
-        // 未実体化（0A000）を索引の有無（55000）より先に判定する（PostgreSQL と同順）。
+        // CONCURRENTLY の前提検査（TABLE-42 (4)・Issue #1666・#3864）。適格は「実行者の文脈で一意性が
+        // 有効な UNIQUE 索引があること」で、読むのは実行者の文脈の状態だけ（他文脈は読まない）。無効・印なしは
+        // 55000 で、回復は plain の REFRESH を 1 回。旧実体の消去より前に判定する（消去が状態も消すため。
+        // 副次的に、拒否の経路が文脈数に比例する消去を通らない）。Err は txn ごと破棄され旧実体が残る。
+        // 未実体化（0A000）を適格判定（55000）より先に判定する（PostgreSQL と同順）。
+        let refresher_key = ContextKey::from_context(refresher);
         if stmt.concurrently() {
             if !def.populated {
                 return Err(SqlSurfaceError::feature_not_supported(
                     "REFRESH MATERIALIZED VIEW CONCURRENTLY cannot be used when the materialized view is not populated",
                 ));
             }
-            if !crate::catalog::materialized::has_concurrent_refresh_unique_index_in_txn(
-                &write_txn, &def.name,
+            if !crate::catalog::materialized::concurrent_refresh_eligible_in_txn(
+                &write_txn,
+                &def.name,
+                &refresher_key,
             )
             .map_err(map_refresh_matview_error)?
             {
                 return Err(SqlSurfaceError::MaterializedViewNotRefreshableConcurrently);
             }
         }
+        clear_entities_for_refresh_in_txn(&write_txn, &def.name)
+            .map_err(map_refresh_matview_error)?;
 
         if !stmt.with_data() {
             finish_streamed_refresh_in_txn(&write_txn, &def, false)
@@ -467,7 +473,6 @@ impl EngineCore {
         self.check_matview_body_collations(&*write_txn, &plan.stmt)?;
 
         let contexts = self.materialization_contexts_for(refresher, &def.name)?;
-        let refresher_key = ContextKey::from_context(refresher);
         let mut seen: Vec<ContextKey> = Vec::new();
         for ctx in contexts {
             let is_refresher = ContextKey::from_context(&ctx) == refresher_key;

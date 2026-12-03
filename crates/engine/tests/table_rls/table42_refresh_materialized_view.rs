@@ -10,7 +10,7 @@
 //! 3. 他の文脈の失敗は実行者へ返さず、その文脈は `55000`（fail-closed）になる
 //! 4. `WITH NO DATA` は未実体化（`55000`）にし、以後の REFRESH で再実体化できる
 //! 5. 権限ゲートが先（`42501`）、明示トランザクション内は `0A000`、種別違いは `42809`
-//! 6. `CONCURRENTLY` は TABLE-42 (4) の前提検査（未実体化 `0A000`／適格な UNIQUE 索引なし `55000`）を
+//! 6. `CONCURRENTLY` は TABLE-42 (4) の前提検査（未実体化 `0A000`／実行者の文脈で一意性が有効な UNIQUE 索引なし `55000`。Issue #3864）を
 //!    通れば非 CONCURRENTLY と同結果（Issue #1666）、構文違反は `42601`、再オープン後も新実体
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};

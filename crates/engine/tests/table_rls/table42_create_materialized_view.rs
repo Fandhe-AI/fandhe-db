@@ -550,6 +550,44 @@ fn writes_to_a_materialized_view_are_wrong_object_type() {
     assert_eq!(e.wire_code(), "42809");
 }
 
+/// matview の UNIQUE 索引宣言を `ON CONFLICT` の裁定に読む経路が無いことの固定（#3864）。
+/// 索引の有無・有効性によらず、どの形の `ON CONFLICT` も書き込み拒否の `42809` で、実体は不変。
+/// 将来 matview の索引を裁定に読むなら、`REFRESH ... CONCURRENTLY` の適格判定と同じ規則
+/// （`concurrent_refresh_eligible_in_txn`）を通すこと。
+#[test]
+fn on_conflict_into_a_materialized_view_is_wrong_object_type_with_or_without_unique_index() {
+    let forms = [
+        "INSERT INTO mv_oc (lang, body) VALUES ('ja', 'a') ON CONFLICT DO NOTHING USING OPERATION_ID 'op-oc-1'",
+        "INSERT INTO mv_oc (lang, body) VALUES ('ja', 'a') ON CONFLICT (body) DO NOTHING USING OPERATION_ID 'op-oc-2'",
+        "INSERT INTO mv_oc (lang, body) VALUES ('ja', 'a') ON CONFLICT (body) DO UPDATE SET lang = 'x' USING OPERATION_ID 'op-oc-3'",
+        "INSERT INTO mv_oc (lang, body) VALUES ('ja', 'a') ON CONFLICT ON CONSTRAINT mv_oc_body DO NOTHING USING OPERATION_ID 'op-oc-4'",
+    ];
+    for with_index in [false, true] {
+        let (core, _g) = open_core(&format!("t42-on-conflict-{with_index}"));
+        create_ok(
+            &core,
+            "CREATE MATERIALIZED VIEW mv_oc AS SELECT lang, body FROM docs",
+        );
+        if with_index {
+            create_ok(&core, "CREATE UNIQUE INDEX mv_oc_body ON mv_oc (body)");
+        }
+        let read = |core: &EngineCore| {
+            let mut session = allowed_session();
+            match ddl(core, "alice", &mut session, "SELECT lang, body FROM mv_oc") {
+                Ok(SqlOutcome::Query(r)) => format!("{:?}", r.rows),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let before = read(&core);
+        for sql in forms {
+            let mut session = allowed_session();
+            let e = ddl(&core, "alice", &mut session, sql).expect_err("must fail");
+            assert_eq!(e.wire_code(), "42809", "{with_index}: {sql}");
+        }
+        assert_eq!(read(&core), before, "実体は不変");
+    }
+}
+
 #[test]
 fn column_derivation_rejects_unsupported_shapes() {
     let (core, _g) = open_core("t42-columns");

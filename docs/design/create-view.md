@@ -670,7 +670,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 
 - 索引宣言は全文脈で共有し、実体は文脈ごとに持つ。このため「文脈 × UNIQUE 索引」ごとに、一意性を確かめ済みか
   （有効／無効）を永続状態として持つ（#3730 案 A。実行境界との整合は [matview-materialization-boundary.md](matview-materialization-boundary.md) の 8 節）。
-  本 Issue は状態の保持・読み書き・消去の部品まで。本番で「有効」を書く経路は #3862 が結線済み（上の「有効性の記録」）で、読む経路は #3864。SQL から見える挙動は変わらない。
+  本 Issue は状態の保持・読み書き・消去の部品まで。本番で「有効」を書く経路は #3862 が結線済み（上の「有効性の記録」）で、読む経路は #3864 が結線済み（`REFRESH ... CONCURRENTLY` の適格判定。「REFRESH CONCURRENTLY の方式」）。
 - 保存方式: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`）。キーは実体メタ表と同じ
   （matview 名, 文脈キー）、値は v1 の `[版][件数][索引名・列リスト]*`。載せるのは有効なエントリだけで、欠落が無効。
   - 別表を選んだ理由: (1) 実体メタの形式（長さ 9・v1 固定）と、その読み手・既存テストを変えずに済む。
@@ -702,15 +702,31 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   `core/matview_unique_validity_tests.rs`（alice 有効・bob 無効・carol 無効、`CONCURRENTLY`、実行者の違反 `23505`、`WITH NO DATA`、Tx の COMMIT・ROLLBACK・`ROLLBACK TO`）。
 - テスト: `catalog/materialized/unique_validity/tests.rs`（既存 DB 相当・3 文脈の独立・不正な印・txn 破棄・前提違反・DROP INDEX・DROP・CASCADE・実体の書き換え・変更ログ・整合検査）。
 
-### REFRESH CONCURRENTLY の方式（#1666）
+### REFRESH CONCURRENTLY の方式（#1666・#3864）
 
-- 前提検査は定義のロード後に行う。未実体化 `0A000` → WHERE を持たない列だけの UNIQUE 索引が
-  無ければ `55000`（固定文言） → 以降は非 CONCURRENTLY と同一経路。
-- 検査はカタログ構造だけで決まり、テナントのデータに依存しない（`populated` は定義単位の
-  フラグ）ので、成否から他テナントの情報は漏れない。失敗は txn ごと破棄する。
+- 判定順: 定義のロード（`42P01`・`42809`）→ 未実体化 `0A000` → 適格な UNIQUE 索引なし `55000`（固定文言）
+  → 旧実体の消去 → 以降は非 CONCURRENTLY と同一経路。
+- 適格の規則（#3864。#3730 案 A）: 素の列だけの UNIQUE 宣言のうち、**実行者の文脈**で一意性の有効性
+  （上の「一意性の有効性の状態（#3858）」）が有効なものが 1 件以上あること。判定は
+  `concurrent_refresh_eligible_in_txn`（`catalog/materialized.rs`）の 1 関数に集約する。宣言は全文脈で共有されるが
+  実体は文脈ごとなので、宣言の有無だけでは実行者の実体が一意とは言えない。
+- 読むのは実行者の文脈の状態（キーへの点 `get`）と索引カタログの走査（全体状態でテナントのデータに依存しない）だけ。
+  他の文脈の状態・有無・実体量は読まない（読むと成否や所要時間が別の観測経路になる）。無効・印なし・判定不能
+  （既存 DB・ダンプ復元後・状態の破損・実体メタなしを含む）は「一意でない」とみなし `55000`（fail-closed）。
+  索引カタログの破損は従来どおり `Err`。
+- 回復: plain の `REFRESH` を 1 回実行して実行者の文脈が有効になれば `CONCURRENTLY` は通る。失敗は txn ごと破棄し、旧実体・旧状態は残る。
+- 前提検査は旧実体の消去より前に行う（消去は全文脈の状態も消すため、後ろだと常に無効を読む）。副次効果として、
+  `55000`・`0A000` の経路は文脈数に比例する消去を通らず、他文脈の量が所要時間に出ない。
+- 制約: 実行者の文脈が実体化対象に含まれない構成（engine 組み込みで注入集合に実行者の文脈キーが無い場合）では
+  実行者の実体が作られないため、`CONCURRENTLY` は常に `55000` で plain REFRESH でも回復しない（fail-closed）。
+  wire-server はセッションの文脈と実体化対象を同じ導出点から作るので該当しない。
+- matview の UNIQUE 宣言を `ON CONFLICT` の裁定など他の一意性判断に読む経路は無い（matview への書き込みは `42809`。
+  `ON CONFLICT` の 4 形を `table42_create_materialized_view.rs` で固定）。将来読むなら同じ関数を通す。
 - 差分適用は採らず全置換のままにした。理由: (a) MVCC により読み手は CONCURRENTLY の有無に
   よらず元からブロックされない、(b) 行キーが文脈キーと連番の組で、差分適用でも振り直しが要り
   利点が無い、(c) 書き込みプリミティブを二重化するとテナント境界のリスクだけが増える。
+- テスト（#3864）: `catalog/materialized/unique_validity/tests.rs`（集約関数の判定）と
+  `core/matview_unique_validity_tests.rs`（印なしの `55000` と plain REFRESH での回復、3 文脈で他文脈の状態が違っても実行者の応答が同一）。
 
 ### CASCADE と依存（#1667・#1663・#1664）
 
@@ -738,6 +754,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
   REFRESH は `0A000` で拒否し旧実体を残す（PostgreSQL は成功する）。
 - 明示トランザクション内の CREATE は Issue #3555 で受理する（同じ Tx で DDL を積んだ後と SCHEMA 配下は `0A000`。受け皿は #3533）。REFRESH・DROP は Tx 内では `0A000` のまま（PostgreSQL は許す。受け皿は #3555。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3555 の実装記録」）。
 - `CONCURRENTLY` と `WITH NO DATA` の併用は構文段で `42601`。
+- 宣言があっても、実行者の文脈で一意性が確かめられていなければ `CONCURRENTLY` は `55000`（PostgreSQL は索引の有無だけで判定する）。
 - CONCURRENTLY の重複行は `21000` ではなく `23505`（非 CONCURRENTLY と同結果にする方針）。
 - 単一ライタのため、REFRESH 中は基表への書き込みが待たされる。
 - NOTICE は送出しない（`IF NOT EXISTS`・`IF EXISTS`）。
@@ -760,7 +777,7 @@ Issue #1665（`REFRESH`）・#1666（`REFRESH ... CONCURRENTLY`）・#1667（索
 - 表改名・列 DDL への列単位の追随と、matview→ビュー→表の推移依存。
 - matview 索引による読み取りの高速化、`DROP INDEX ... CASCADE`。
 - DROP CASCADE のクラッシュ原子性テスト。
-- 式索引の取り込み時に、適格判定 `has_concurrent_refresh_unique_index_in_txn` から式を含む宣言を
+- 式索引の取り込み時に、適格判定 `concurrent_refresh_eligible_in_txn` から式を含む宣言を
   除く追随。
 
 ## Issue #1675 追記: 更新可能ビュー（TABLE-43）

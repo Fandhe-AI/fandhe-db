@@ -526,3 +526,64 @@ fn change_log_and_integrity_accept_the_state_table() {
         .expect("verify");
     assert!(report.is_consistent());
 }
+
+/// 集約関数（#3864）の判定。実行者 `tenant` について読み、`Err` は panic にする。
+fn eligible(s: &Storage, tenant: &str) -> bool {
+    let txn = s.begin_write_txn().expect("txn");
+    super::super::concurrent_refresh_eligible_in_txn(&txn, "mv", &key(tenant)).expect("eligible")
+}
+
+#[test]
+fn concurrent_eligibility_without_declarations_or_with_non_unique_only_is_false() {
+    let path = unique_db_path("uv-elig-none");
+    let _g = CleanupGuard(path.clone());
+    let s = Storage::open(&path).expect("open");
+    s.create_table(&base_schema()).expect("base");
+    s.create_materialized_view(&def("mv")).expect("create");
+    fill(&s);
+    assert!(!eligible(&s, "alice"));
+    let non_unique = IndexDef::new(
+        "nx".to_string(),
+        "mv".to_string(),
+        crate::catalog::IndexKind::Scalar,
+        vec!["label".to_string()],
+    );
+    s.create_index(&non_unique).expect("nx");
+    assert!(!eligible(&s, "alice"));
+}
+
+#[test]
+fn concurrent_eligibility_reads_only_the_refreshers_own_state() {
+    let (_g, s) = setup("uv-elig-own");
+    // 印なし（既存 DB 相当）は不適格。
+    assert!(!eligible(&s, "alice"));
+    // 他文脈だけが有効でも、実行者は不適格。
+    mark(&s, "ux", "bob");
+    mark(&s, "ux", "carol");
+    assert!(!eligible(&s, "alice"));
+    // 実行者が有効なら、他文脈が無効・印なしでも適格。
+    mark(&s, "ux", "alice");
+    assert!(eligible(&s, "alice"));
+    assert!(eligible(&s, "bob"));
+    apply_txn(&s, |t| {
+        remove_context_unique_validity_in_txn(t, "mv", &key("bob")).expect("remove")
+    });
+    assert!(eligible(&s, "alice"));
+    apply_txn(&s, |t| {
+        super::super::delete_all_meta_in_txn(t, "mv").expect("meta")
+    });
+    // 実体メタが無ければ、状態が残っていても不適格（fail-closed）。
+    assert!(!eligible(&s, "alice"));
+}
+
+#[test]
+fn concurrent_eligibility_treats_broken_or_mismatched_state_as_ineligible() {
+    let (_g, s) = setup("uv-elig-broken");
+    put_raw(&s, "alice", &[0xff, 0x00, 0x01]);
+    assert!(!eligible(&s, "alice"));
+    // 宣言（label）と列リストが違うエントリ。
+    let mut entries = Entries::new();
+    entries.insert("ux".to_string(), vec!["n".to_string()]);
+    put_raw(&s, "alice", &encode_entries(&entries).expect("encode"));
+    assert!(!eligible(&s, "alice"));
+}

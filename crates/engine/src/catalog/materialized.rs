@@ -713,8 +713,8 @@ fn insert_def_in_txn(
 
 /// matview `name` の UNIQUE 索引宣言の列リストを同一 write txn 内で返す（索引名順）。
 /// 索引カタログ未作成は空（表を作らない）。走査は [`MAX_INDEX_COUNT`] で打ち切り、超過・decode
-/// 失敗は `Err`（fail-closed）。`REFRESH ... CONCURRENTLY`（Issue #1666）の「WHERE を持たない
-/// UNIQUE 索引の有無」判定にも使えるよう `pub(crate)` で公開する。
+/// 失敗は `Err`（fail-closed）。`create_matview_index_in_txn` の件数上限の検査で使う。
+/// `REFRESH ... CONCURRENTLY` の適格判定には使わない（[`concurrent_refresh_eligible_in_txn`] を通す）。
 pub(crate) fn unique_index_columns_for_matview_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -753,19 +753,34 @@ fn matview_unique_index_defs_in_txn(
     Ok(out)
 }
 
-/// `REFRESH ... CONCURRENTLY` の前提（TABLE-42 (4)・Issue #1666）を満たす UNIQUE 索引が
-/// matview `name` に 1 件以上あるか。全要素が素の列（空名＝式要素でない）の宣言だけを適格とする。
-/// 部分索引の `WHERE`（INDEX-11、Issue #1654）は matview 宛てには `create_index_bound` が `0A000` で
-/// 拒否するため、matview の宣言は述語を持たない。述語や式を持つ宣言が将来加わったらここで除外すること
-/// （fail-closed）。走査上限・decode 失敗は
-/// [`unique_index_columns_for_matview_in_txn`] と同じく `Err`。
-pub(crate) fn has_concurrent_refresh_unique_index_in_txn(
+/// `REFRESH ... CONCURRENTLY` の適格判定（TABLE-42 (4)・Issue #1666・#3864）。素の列だけ（空名＝式要素でない）の
+/// UNIQUE 宣言のうち、`refresher`（実行者の文脈）で一意性の有効性が [`unique_validity::UniqueValidity::Valid`]
+/// のものが 1 件以上あれば `true`。宣言は全文脈で共有されるが実体は文脈ごとなので、宣言の有無だけでは
+/// 実行者の実体が一意とは言えない。
+///
+/// 読むのは実行者のキーへの点 `get`（[`unique_validity::read_unique_validity`]）と索引カタログの走査
+/// （全体状態でテナントのデータに依存しない）だけで、他文脈の状態・有無・実体量は読まない（読むと成否や
+/// 所要時間が別の観測経路になる）。無効・印なし・判定不能は `false`（fail-closed）。走査上限・宣言の
+/// decode 失敗は `Err`。
+///
+/// matview の UNIQUE 宣言を `ON CONFLICT` の裁定など他の一意性判断に読む変更を将来入れる場合は、
+/// この関数（または同じ規則）を通すこと。現状そのような経路は無く、matview への書き込みは `42809` で拒否される。
+/// 呼び出し元は `core/matview_exec.rs` の REFRESH 実行器だけ。
+pub(crate) fn concurrent_refresh_eligible_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
+    refresher: &ContextKey,
 ) -> Result<bool> {
-    Ok(unique_index_columns_for_matview_in_txn(write_txn, name)?
-        .iter()
-        .any(|cols| !cols.is_empty() && cols.iter().all(|c| !c.is_empty())))
+    for def in matview_unique_index_defs_in_txn(write_txn, name)? {
+        let plain = !def.columns.is_empty() && def.columns.iter().all(|c| !c.is_empty());
+        if plain
+            && unique_validity::read_unique_validity(write_txn, &def, refresher)?
+                == unique_validity::UniqueValidity::Valid
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// UNIQUE 索引宣言の列名を、matview の列位置の組へ解決する。宣言が列に解決できないのは
@@ -1104,20 +1119,39 @@ pub(crate) fn begin_streamed_create_in_txn(
     Ok(())
 }
 
-/// `REFRESH MATERIALIZED VIEW` の第 1 段（TABLE-42・Issue #1665）。呼び出し元の write txn 内で
-/// 定義を読み、全文脈の旧実体（メタと行表）を消去して定義を返す。続けて文脈ごとに
-/// [`write_context_entity_in_txn`] を呼び、最後に [`finish_streamed_refresh_in_txn`] を呼ぶ。
-/// 同じ txn 内の変更なので、commit 前に失敗して txn を破棄すれば旧実体はそのまま残る。
+/// `REFRESH MATERIALIZED VIEW` の第 1 段の前半（TABLE-42・Issue #1665）。呼び出し元の write txn 内で
+/// 定義だけを読んで返す（何も消さない）。`CONCURRENTLY` の適格判定は旧実体の有効性を読むため、
+/// 消去（[`clear_entities_for_refresh_in_txn`]）より前に行う必要がある（Issue #3864）。
 /// 定義が無ければ `ViewNotFound`（表・ビュー・索引の名前との区別は呼び出し元が行う）。
-pub(crate) fn begin_streamed_refresh_in_txn(
+pub(crate) fn load_refresh_def_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<MaterializedViewDef> {
     validate_relation_key(name)?;
-    let def = load_def_in_txn(write_txn, name)?
-        .ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))?;
+    load_def_in_txn(write_txn, name)?.ok_or_else(|| CatalogError::ViewNotFound(name.to_string()))
+}
+
+/// REFRESH の第 1 段の後半。全文脈の旧実体（メタ・一意性の有効性・行表）を消去する。続けて文脈ごとに
+/// [`write_context_entity_in_txn`] を呼び、最後に [`finish_streamed_refresh_in_txn`] を呼ぶ。
+/// 同じ txn 内の変更なので、commit 前に失敗して txn を破棄すれば旧実体はそのまま残る。
+pub(crate) fn clear_entities_for_refresh_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<()> {
     delete_all_meta_in_txn(write_txn, name)?;
     delete_rows_table_in_txn(write_txn, name)?;
+    Ok(())
+}
+
+/// 第 1 段の合成（[`load_refresh_def_in_txn`] → [`clear_entities_for_refresh_in_txn`]）。本番の REFRESH は
+/// 前提検査を挟むため 2 段を直接呼ぶ。単体テストが 1 呼び出しで第 1 段を行うために残す。
+#[cfg(test)]
+pub(crate) fn begin_streamed_refresh_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<MaterializedViewDef> {
+    let def = load_refresh_def_in_txn(write_txn, name)?;
+    clear_entities_for_refresh_in_txn(write_txn, name)?;
     Ok(def)
 }
 
