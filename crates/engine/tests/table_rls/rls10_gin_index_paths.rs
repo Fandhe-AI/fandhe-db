@@ -1,27 +1,22 @@
 //! GIN 相当索引の共有物理テーブルを経由したテナント越境を、機械的なマトリクスで固定する回帰テスト
-//! （Issue #2209。ポインタ: INDEX-8、関連 TABLE-12・RLS-9・RLS-10・SQL-27。設計は
-//! `docs/design/gin-jsonb-index.md` D10・§9.6）。
+//! （INDEX-8、関連 TABLE-12・RLS-9・RLS-10・SQL-27。設計は `docs/design/gin-jsonb-index.md` D10・§9.6）。
 //!
 //! 役割: GIN 相当索引は全テナントのポスティングを 1 本の物理テーブル `user_gin/{索引名}`（キーは
-//! `(tenant_id, subkey)`）に持つ。`sql_gin_index_dml.rs`（DML 経路ごとの監査）と
-//! `sql_scan_gin_index.rs`（演算子ごとの結果一致）が個別に確かめる境界を、本ファイルが
-//! 閲覧テナント 3 つ × 可視性 2 モード × 実行経路 2 つ（autocommit／明示トランザクション）× 演算子で
-//! 統一的に検査する。production の可視性判定（`PolicyContext::is_visible` 等）はオラクル側で呼ばない。
+//! `(tenant_id, subkey)`）に持つ。`sql_gin_index_dml.rs`・`sql_scan_gin_index.rs` が個別に確かめる境界を、
+//! 閲覧テナント 3 つ × 可視性 2 モード × 実行経路 2 つ（autocommit／明示 Tx）× 演算子で統一的に検査する。
+//! production の可視性判定（`PolicyContext::is_visible` 等）はオラクル側で呼ばない。
 //!
-//! - T0 陽性対照: EXPLAIN が `index_gin`／`gin_index_candidates` を示す（索引経路を実際に通る）。
-//!   期待集合が空でない組み合わせが十分にある
-//! - T1 独立オラクル: 結果が GIN なしの双子表 `p` とバイト単位で一致し、かつテスト側が持つ真実値
-//!   （自テナントの行と可視な他テナントの Public 行）と一致する。他テナントの Private 行が現れない
-//! - T2 flood 不変性: 他 2 テナントが同じキー・同じ id の行を足しても、閲覧側の応答・EXPLAIN・
-//!   事後状態・監査結果が完全に一致する
-//! - T3 閲覧テナントの DML（INSERT・UPDATE・DELETE・UPSERT・TRUNCATE）の前後で、他テナントの
-//!   事後状態（行と監査結果）が変わらない
-//! - T4 マーカー状態の混在（`RENAME COLUMN` の後に 1 テナントだけ書き込む）でも、結果が `p` と一致
+//! - T0 陽性対照: EXPLAIN が `index_gin`／`gin_index_candidates` を示し、期待集合が空でない組み合わせが十分ある
+//! - T1 独立オラクル: 結果が GIN なしの双子表 `p` とバイト単位で一致し、テスト側の真実値とも一致する
+//!   （他テナントの Private 行が現れない）
+//! - T2 flood 不変性: 他 2 テナントが同じキー・同じ id の行を足しても、閲覧側の応答・EXPLAIN・事後状態・監査結果が一致する
+//! - T3 閲覧テナントの DML（INSERT・UPDATE・DELETE・UPSERT・TRUNCATE）の前後で、他テナントの事後状態が変わらない
+//! - T4 マーカー状態の混在（`RENAME COLUMN` の後に 1 テナントだけ書き込む）でも、結果が `p` と一致する
 //! - T5 他テナントの UPDATE／DELETE の後に、閲覧側へその旧値が現れない（stale ポスティング）
-//! - T6 多層防御: 自テナントの範囲へ他テナントの行・存在しない行を指す偽装ポスティングを raw redb
-//!   で差し込んでも、結果は `p` と一致する
-//! - T7 エラー文面: 共有 DDL（`CREATE INDEX`）の `54000` が他テナントの値に起因しても、文面は
-//!   自分の行が原因の場合と同一で、テナント・値・件数を含まない
+//! - T6 多層防御: 自テナントの範囲へ他テナントの行・存在しない行を指す偽装ポスティングを raw redb で
+//!   差し込んでも、結果は `p` と一致する
+//! - T7 エラー文面: 共有 DDL（`CREATE INDEX`）の `54000` が他テナントの値に起因しても、文面は同一で、
+//!   テナント・値・件数を含まない
 //! - T8 試行総数の固定（空振り防止）と負の対照（捏造した違反を検査器が検出する）
 
 // 許可（clippy::disallowed_methods）: 本ファイルは engine の公開 API の外から redb を直接開き、

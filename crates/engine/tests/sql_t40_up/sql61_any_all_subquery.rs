@@ -336,7 +336,7 @@ fn quantified_compare_pseudo_id_and_numeric() {
 }
 
 /// `= ALL` の境界値が異なっても、外側列の比較型（DOUBLE × BIGINT の f64 変換）で両方と
-/// 等しくなる行は、個別比較の連言と同じく残る（Issue #1855 レビュー指摘）。
+/// 等しくなる行は、個別比較の連言と同じく残る。
 #[test]
 fn quantified_eq_all_follows_outer_comparison_type() {
     let (core, path) = new_core();
@@ -360,7 +360,7 @@ fn quantified_eq_all_follows_outer_comparison_type() {
 }
 
 /// `= ALL` の境界値が 2^53 超でも厳密性ガード（22003）に落ちず、個別比較の連言と一致する
-/// （Issue #1855 レビュー指摘。DOUBLE 外側列 × BIGINT 内側の負値・単一値・混在集合）。
+/// （DOUBLE 外側列 × BIGINT 内側の負値・単一値・混在集合）。
 #[test]
 fn quantified_eq_all_beyond_2_pow_53_matches_conjunction() {
     let (core, path) = new_core();

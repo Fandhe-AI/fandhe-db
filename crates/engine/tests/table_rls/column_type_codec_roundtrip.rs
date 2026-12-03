@@ -1,11 +1,8 @@
-//! `engine::row_codec` の型横断回帰テスト（Issue #897、対象ビヘイビア: TABLE-7・
-//! TASK-86。ポインタ: `docs/spec/04-behavior/data-model.md`）。
+//! `engine::row_codec` の型横断回帰テスト（TABLE-7・TASK-86。ポインタ: `docs/spec/04-behavior/data-model.md`）。
 //!
-//! `tests/row_codec.rs`（TASK-86 の基礎テスト）・`tests/*_column.rs`（型ごとの
-//! SQL 表層結合テスト）とは責務を分け、本ファイルは公開コーデック API
-//! （`row_codec::encode_row`／`decode_row`／`encode_scalar_columns`／
-//! `decode_scalar_columns`／`scan_scalar_columns`／`validate_scalar_columns`）を
-//! 全 16 種の `ColumnType` variant について横断的に固定する。
+//! `tests/row_codec.rs`（基礎テスト）・`tests/*_column.rs`（型ごとの SQL 表層結合テスト）とは責務を分け、
+//! 公開コーデック API（`row_codec::encode_row`／`decode_row`／`encode_scalar_columns`／`decode_scalar_columns`／
+//! `scan_scalar_columns`／`validate_scalar_columns`）を全 16 種の `ColumnType` variant について横断的に固定する。
 //!
 //! - 受け入れ条件 1（ビット単位往復）: encode→decode→re-encode のバイト列一致。
 //! - 受け入れ条件 2（境界値・NULL）: 型ごとの最小値・最大値・NULL の保持。
@@ -1331,7 +1328,7 @@ fn decode_row_rejects_invalid_utf8_in_text_and_enum() {
 #[test]
 fn decode_row_rejects_enum_label_not_in_current_vocabulary() {
     // ENUM 列は decode 時に現行語彙（`EnumTypeDef::labels`）との照合を行う
-    // （production の decode 経路コメント参照。codex-review P1 指摘対応）。
+    // （production の decode 経路コメント参照）。
     // 手作りバイト列で現行語彙に無いラベルを注入すると fail-closed に拒否される。
     let (storage, path, def) = open_with_enum();
     let _guard = CleanupGuard(path);

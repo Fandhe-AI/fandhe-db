@@ -1,29 +1,22 @@
 //! `RETURNING` の返却行数・影響行数・物理的に変わった行の 3 者一致を、全 DML 経路
-//! ×可視性 2 モードのマトリクスで固定する結合テスト（Issue #1255。ポインタ:
-//! SQL-21・RLS-7〜RLS-11・TASK-193。親 #1250、前提の是正は #1252／#1253／#1254）。
+//! ×可視性 2 モードのマトリクスで固定する結合テスト（SQL-21・RLS-7〜RLS-11・TASK-193）。
 //!
-//! 役割: `sql_returning.rs`（機能単位）・`sql_upsert.rs`（UPSERT 単体）・
-//! `rls10_write_constraint_paths.rs`（3 テナント越境の統一マトリクス）が個別に持つ
-//! 契約を、「`PolicyContext::new`（Public のみ）で engine を直接呼んでも返却と影響行数が
-//! ずれない」という 1 点に絞って横断固定する。engine 直呼びの `EngineCore::
-//! execute_sql_in_session`／`execute_sql_in_txn` が production 経路そのもので、
-//! wire-server の接続ハンドラはこの入口を呼ぶ（認証経路は RLS-11 により Public＋Private
-//! なので、本テストの A モードが代替する）。
+//! 役割: `sql_returning.rs`・`sql_upsert.rs`・`rls10_write_constraint_paths.rs` が個別に持つ契約を、
+//! 「`PolicyContext::new`（Public のみ）で engine を直接呼んでも返却と影響行数がずれない」1 点に
+//! 絞って横断固定する。`EngineCore::execute_sql_in_session`／`execute_sql_in_txn` が production 経路で、
+//! 認証経路は RLS-11 により Public＋Private なので、本テストの A モードが代替する。
 //!
-//! 検査の骨子（独立オラクル）: `rows_affected` と `result.rows.len()` は同じ書き込み経路
-//! から出るため、両者の比較だけでは「同じように誤る」退行を検出できない。そこで
-//! 事前・事後の物理スナップショット（`Storage::scan_table_page`。RLS に依存しない）の
-//! 差分を真の値とし、期待値（影響行数・`id` 集合・`wire_code`）はテスト側の定数で持つ。
+//! 独立オラクル: `rows_affected` と `result.rows.len()` は同じ書き込み経路から出るため、比較だけでは
+//! 「同じように誤る」退行を検出できない。事前・事後の物理スナップショット（`Storage::scan_table_page`。
+//! RLS に依存しない）の差分を真の値とし、期待値（影響行数・`id` 集合・`wire_code`）は定数で持つ。
 //!
-//! - 成功セル: `rows_affected == 返却行数 == 物理変更行数`、返却 `id` 集合 == 物理変更
-//!   `id` 集合（順序が定義された経路は順序も照合）
-//! - エラーセル（fail-closed）: `wire_code` 一致・物理変更 0・台帳未消費（同じ
-//!   `operation_id` を Public＋Private モードで再実行すると成功し、成功セルの判定を満たす）
-//! - 全セル: 他テナントの行は返却にも物理状態にも現れない（同一 id・同一 lang の他テナント
-//!   Public 行を置き、越境を実効的に検出する）
+//! - 成功セル: `rows_affected == 返却行数 == 物理変更行数`、返却 `id` 集合 == 物理変更 `id` 集合
+//!   （順序が定義された経路は順序も照合）
+//! - エラーセル（fail-closed）: `wire_code` 一致・物理変更 0・台帳未消費
+//!   （同じ `operation_id` を Public＋Private モードで再実行すると成功する）
+//! - 全セル: 他テナントの行は返却にも物理状態にも現れない（同一 id・同一 lang の他テナント Public 行で検出）
 //!
-//! 明示トランザクション内の `RETURNING` 付き UPSERT（Issue #1273）・UPDATE・述語形
-//! DELETE（Issue #1272）は受理され、autocommit と同じ期待値の `txn: true` セルとして含む。
+//! 明示 Tx 内の `RETURNING` 付き UPSERT・UPDATE・述語形 DELETE は、autocommit と同じ期待値の `txn: true` セルに含む。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

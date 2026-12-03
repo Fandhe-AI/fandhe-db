@@ -354,9 +354,8 @@ fn defining_a_udf_named_after_a_numeric_builtin_is_rejected() {
 
 #[test]
 fn defining_and_calling_a_udf_named_after_an_unimplemented_non_deterministic_function_succeeds() {
-    // PR #1107 codex-review P1 是正の維持: 未実装の非決定的関数名（`random`）は予約名に含めず、
-    // 従来どおり UDF として登録・呼び出せる。`now` は Issue #1586（SQL-37）で現在時刻関数
-    // （組み込み）になったため予約名となり、同名 UDF の定義は `42723`（BREAKING）。
+    // 未実装の非決定的関数名（`random`）は予約名に含めず、UDF として登録・呼び出せる。
+    // `now` は現在時刻関数（組み込み。SQL-37）で予約名のため、同名 UDF の定義は `42723`。
     let (core, _guard) = new_core_with_docs();
     let ctx = PolicyContext::new("tenant-a").expect("valid tenant");
     let mut session = SessionState::default();

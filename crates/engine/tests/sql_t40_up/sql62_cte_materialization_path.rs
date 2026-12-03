@@ -294,7 +294,7 @@ fn unreferenced_materialized_cte_is_validated_but_not_executed() {
 }
 
 /// `ORDER BY` の序数キーは評価後射影形の外側が解決できない（`42601`）ため、具体化を選ばず
-/// インライン展開へ戻り、インライン版と同じ結果で成功する（Issue #1860 レビュー指摘）。
+/// インライン展開へ戻り、インライン版と同じ結果で成功する。
 #[test]
 fn ordinal_order_by_falls_back_to_inline() {
     let (core, _g) = open_with(None);
@@ -306,8 +306,7 @@ fn ordinal_order_by_falls_back_to_inline() {
 }
 
 /// 非バイト列順の照合の列を持つ表では、具体化結果が照合を運べず実行段が `0A000` で拒否してしまう
-/// ため、順序・比較に依存する外側はインライン展開へ戻って従来どおり成功する（Issue #1860
-/// レビュー指摘）。
+/// ため、順序・比較に依存する外側はインライン展開へ戻って成功する。
 #[test]
 fn collated_table_falls_back_to_inline() {
     let path = unique_db_path("sql62-cte-mat-collation");
@@ -343,7 +342,7 @@ fn collated_table_falls_back_to_inline() {
 }
 
 /// 本文が VECTOR 列を結果に含み外側が述語で参照する形は、具体化後に参照不能列（未知列拒否）
-/// になるため、インライン展開へ戻って従来どおり成功する（Issue #1860 レビュー指摘）。
+/// になるため、インライン展開へ戻って成功する。
 #[test]
 fn vector_column_predicate_falls_back_to_inline() {
     let (core, _g) = open_with(None);
@@ -356,7 +355,7 @@ fn vector_column_predicate_falls_back_to_inline() {
 }
 
 /// 実カラム `id` を宣言する表の `SELECT *` 本文は、具体化すると外側の `id` 解決が `42702` に
-/// なるため、実カラム優先で解決するインライン展開へ戻る（Issue #1860 レビュー指摘）。
+/// なるため、実カラム優先で解決するインライン展開へ戻る。
 #[test]
 fn real_id_column_star_body_falls_back_to_inline() {
     let path = unique_db_path("sql62-cte-mat-real-id");
@@ -388,7 +387,7 @@ fn real_id_column_star_body_falls_back_to_inline() {
 }
 
 /// 先行 CTE が VECTOR 列を改名（列別名）して本文が改名後の名前で読む形も、具体化後は参照不能列に
-/// なるため、基底表の物理列へ対応づけて判定しインライン展開へ戻る（Issue #1860 レビュー指摘）。
+/// なるため、基底表の物理列へ対応づけて判定しインライン展開へ戻る。
 #[test]
 fn renamed_vector_column_through_cte_falls_back_to_inline() {
     let (core, _g) = open_with(None);
@@ -402,7 +401,7 @@ fn renamed_vector_column_through_cte_falls_back_to_inline() {
 }
 
 /// 本文が同名列を重複投影する形は、具体化すると `42702` になるためインライン展開へ戻り、
-/// `MATERIALIZED` の有無で結果が変わらない（Issue #1860 レビュー指摘）。
+/// `MATERIALIZED` の有無で結果が変わらない。
 #[test]
 fn duplicate_projection_falls_back_to_inline() {
     let (core, _g) = open_with(None);
@@ -414,7 +413,7 @@ fn duplicate_projection_falls_back_to_inline() {
 }
 
 /// 列別名つき CTE の本文が Items 投影になっても、投影しない VECTOR 列のせいで具体化が
-/// インラインへ落ちず、`--max-result-rows` の上限が適用される（Issue #1860 レビュー指摘）。
+/// インラインへ落ちず、`--max-result-rows` の上限が適用される。
 #[test]
 fn aliased_cte_still_materializes_and_is_capped() {
     let (core, _g) = open_with(Some(ResultLimits::new(5)));
@@ -425,7 +424,7 @@ fn aliased_cte_still_materializes_and_is_capped() {
 }
 
 /// 先行 CTE の重複公開列を `SELECT *` で継承する本文は、解決後の投影で重複が現れ、具体化すると
-/// `42702` になるためインライン展開へ戻る（Issue #1860 レビュー指摘）。
+/// `42702` になるためインライン展開へ戻る。
 #[test]
 fn inherited_duplicate_columns_fall_back_to_inline() {
     let (core, _g) = open_with(None);
@@ -441,7 +440,7 @@ fn inherited_duplicate_columns_fall_back_to_inline() {
 }
 
 /// VECTOR 列を含む本文でも、外側が VECTOR 列を述語等で参照しない素の列射影なら具体化され、
-/// `--max-result-rows` の上限が適用される（Issue #1860 レビュー指摘）。
+/// `--max-result-rows` の上限が適用される。
 #[test]
 fn vector_body_with_plain_outer_still_materializes_and_is_capped() {
     let (core, _g) = open_with(Some(ResultLimits::new(5)));
@@ -453,7 +452,7 @@ fn vector_body_with_plain_outer_still_materializes_and_is_capped() {
 
 /// 疑似列 `id` が `i64::MAX` を超える行でも、具体化指定の有無で結果とエラー契約が変わらない。
 /// 評価後射影形の外側は `id` を `BIGINT` として扱い `22003` になるため、本文が疑似列 `id` を
-/// 公開し外側が `*` 素通し以外で読む形はインライン展開へ戻る（Issue #1860 レビュー指摘）。
+/// 公開し外側が `*` 素通し以外で読む形はインライン展開へ戻る。
 #[test]
 fn pseudo_id_above_i64_max_falls_back_to_inline() {
     let path = unique_db_path("sql62-cte-mat-big-id");

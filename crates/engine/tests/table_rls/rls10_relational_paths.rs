@@ -1,32 +1,22 @@
-//! JOIN・サブクエリ・CTE・集合演算・ウィンドウ関数・ビューを横断する RLS 境界の
-//! 機械検証（Issue #931。ポインタ: RLS-10 (b)・RLS-7・RLS-8・RLS-9・RLS-11、
-//! SQL-28・SQL-29・SQL-30、TABLE-12・TABLE-18、TASK-212・TASK-213・TASK-214）。
+//! JOIN・サブクエリ・CTE・集合演算・ウィンドウ関数・ビューを横断する RLS 境界の機械検証
+//! （ポインタ: RLS-10 (b)・RLS-7・RLS-8・RLS-9・RLS-11、SQL-28・SQL-29・SQL-30、TABLE-12・TABLE-18、
+//! TASK-212〜TASK-214）。
 //!
-//! 既存テスト（`tests/sql28_inner_join.rs`・`tests/sql28_outer_join.rs`・
-//! `tests/sql29_subquery.rs`・`tests/sql29_cte.rs`・`tests/sql29_set_operations.rs`・
-//! `tests/sql30_window.rs`・`tests/table18_view.rs`）は各機能単位で 1〜3 件の RLS
-//! テストを持つが、本ファイルは機能を横断して以下を単一のマトリクスで固定する
+//! 既存の `tests/sql28_*.rs`・`tests/sql29_*.rs`・`tests/sql30_window.rs`・`tests/table18_view.rs` は
+//! 機能単位で 1〜3 件の RLS テストを持つ。本ファイルは機能を横断して以下を単一のマトリクスで固定する
 //! （`tests/rls_generalized.rs`（TASK-138）の流儀を関係演算経路へ一般化する）:
 //!
-//! 1. production の可視性判定（[`engine::policy::PolicyContext::is_visible`]）を
-//!    一切呼ばない独立オラクルによる照合（T1）
-//! 2. 他テナントの不可視行の有無で結果（行・順序・統計値）が変化しないことの
-//!    完全差分比較（T2。件数・集計・順位・NULL 補完件数・EXISTS の真偽を含む）
-//! 3. エラー応答（`wire_code`・`client_message`）が他テナント行の有無で変化
-//!    しないこと（静的エラー＋データ依存カナリア、T3）
-//! 4. 外部結合の NULL 補完・`EXISTS` の真偽が他テナントの行に依存しないこと（T4）
-//! 5. `PolicyContext::new`（Public のみ）と `with_visibilities`（Private 込み）の
-//!    双方（全テストが両モードで走る）
+//! 1. production の可視性判定（[`engine::policy::PolicyContext::is_visible`]）を呼ばない独立オラクルによる照合（T1）
+//! 2. 他テナントの不可視行の有無で結果（行・順序・統計値）が変化しない完全差分比較（T2。件数・集計・順位・
+//!    NULL 補完件数・EXISTS の真偽を含む）
+//! 3. エラー応答（`wire_code`・`client_message`）が他テナント行の有無で変化しない（静的エラー＋データ依存カナリア、T3）
+//! 4. 外部結合の NULL 補完・`EXISTS` の真偽が他テナントの行に依存しない（T4）
+//! 5. `PolicyContext::new`（Public のみ）と `with_visibilities`（Private 込み）の双方（全テストが両モードで走る）
 //! 6. 同一 `id`・同一結合キー・同一 `lang` を他テナントが保持する衝突（TABLE-12）
-//! 7. キャッシュ（`relation_snapshot`／`generation_key`／`visible_cache`）の温め
-//!    順序に依存しないこと（T5）
+//! 7. キャッシュ（`relation_snapshot`／`generation_key`／`visible_cache`）の温め順序に依存しない（T5）
 //!
-//! Issue #1851（親 #1849。ポインタ: RLS-10 (b)・SQL-61・SQL-62）で、相関サブクエリ
-//! （EXISTS・NOT EXISTS・IN・NOT IN・スカラーの集計形／非集計形／式埋め込み）と
-//! FROM 句の派生テーブル（単体・集計・順位・JOIN・入れ子）の軸を T0〜T3・T5 へ追加し、
-//! モード別の手計算期待値と陽性対照（T4b）・エラー文言の秘匿検査・データ依存上限
-//! カナリア（21000・再評価回数・派生表の具体化行数）を加えた。
-//!
+//! 相関サブクエリと FROM 句の派生テーブル（SQL-61・SQL-62）の軸も T0〜T3・T5 に含み、モード別の手計算期待値と
+//! 陽性対照（T4b）・エラー文言の秘匿検査・データ依存上限カナリア（21000・再評価回数・派生表の具体化行数）を加える。
 //! 判定ヘルパ自体の健全性は T6（負の対照）で固定する。
 
 use std::collections::HashSet;
@@ -454,13 +444,11 @@ enum Check {
     Token,
     /// `id` 疑似列（`ColumnMeta::Id`）が `documents` テーブルの許可 id 集合の
     /// 部分集合であることを確認する（`documents` 単独スキャン系の形）。
-    /// codex 指摘（PRRT_kwDOUAKASM6mXX2L）: 複数テナントが同一 `documents.id`
-    /// を再利用するフィクスチャでは、id 単独の部分集合検査は「別テナントの
-    /// 同一 id 行が混入した」ケースを見逃す（混入 id が閲覧テナント自身の
-    /// 許可 id 集合とたまたま一致するため）。このためこの形はすべて `title`
-    /// （一意トークン）も併せて投影し、`assert_no_leak` の禁止トークン検査
-    /// （`Token` と共通の経路）を主検出手段として使う。id の部分集合検査は
-    /// 補助（過小返却ではない不許可 id の直接検出用）に留める。
+    /// 複数テナントが同一 `documents.id` を再利用するフィクスチャでは、id 単独の部分集合検査は
+    /// 「別テナントの同一 id 行が混入した」ケースを見逃す（混入 id が閲覧テナント自身の
+    /// 許可 id 集合とたまたま一致するため）。このためこの形はすべて `title`（一意トークン）も
+    /// 併せて投影し、`assert_no_leak` の禁止トークン検査（`Token` と共通の経路）を主検出手段に使う。
+    /// id の部分集合検査は補助（過小返却ではない不許可 id の直接検出用）に留める。
     DocumentsId,
     /// 統計値のみを投影する形（T1 の混入検出は行わず、T2 の差分比較のみに
     /// 委ねる。値自体からテナント帰属を復元できないため）。
@@ -888,14 +876,9 @@ fn relational_paths_never_leak_rows_per_independent_oracle() {
         for &viewer in TENANTS.iter() {
             for allow_private in [false, true] {
                 let result = run(&core, viewer, allow_private, shape.sql);
-                // codex 指摘（PRRT_kwDOUAKASM6mXX2L）対応の回帰ガード:
-                // `Check::DocumentsId` の形は id の部分集合検査だけでは
-                // 同一 id を複数テナントが再利用するケースの混入を見逃す
-                // ため、`title`（一意トークン）も併せて投影して禁止トークン
-                // 検査（`Token` と共通の経路）で主検出させる設計にした
-                // （`shapes()` のコメント参照）。この投影が将来の編集で
-                // 誤って落とされ検査が id 単独へ静かに後退しないよう、
-                // 実クエリ結果は必ず TEXT セルを持つことを固定する。
+                // `Check::DocumentsId` の形は `title`（一意トークン）も投影して禁止トークン検査で
+                // 主検出させる（`shapes()` のコメント参照）。この投影が落とされて検査が id 単独へ
+                // 静かに後退しないよう、実クエリ結果は必ず TEXT セルを持つことを固定する。
                 if matches!(shape.check, Check::DocumentsId) {
                     assert!(
                         result.rows.iter().all(|row| !text_cells(row).is_empty()),
@@ -921,10 +904,8 @@ fn relational_paths_never_leak_rows_per_independent_oracle() {
 
 #[test]
 fn relational_results_are_identical_with_and_without_other_tenant_private_rows() {
-    // codex 指摘（PRRT_kwDOUAKASM6mXX2N）: 従来は閲覧テナントを tenant-a に
-    // 固定していたため、tenant-b・tenant-c を閲覧者とする結果不変性
-    // （他テナント Private 行の増減に対する自テナント行の不変性）が固定
-    // されていなかった。`TENANTS` 全件を閲覧テナントとして回す。
+    // 他テナント Private 行の増減に対する自テナント行の不変性を、tenant-a だけでなく
+    // `TENANTS` 全件を閲覧テナントとして回して固定する。
     for &viewer in TENANTS.iter() {
         let path_baseline = unique_db_path(&format!("rls10-t2-baseline-{viewer}"));
         let _guard_baseline = CleanupGuard(path_baseline.clone());
@@ -1816,12 +1797,10 @@ fn checker_negative_control_detects_fabricated_violation() {
         "the DocumentsId leak-detection assertion failed to catch a fabricated violation"
     );
 
-    // codex 指摘（PRRT_kwDOUAKASM6mXX2L）の収束確認: 旧オラクル（id 部分集合
-    // 検査のみ）は、混入した他テナント行の `id` が閲覧テナント自身の許可 id
-    // 集合とたまたま一致するケース（tenant-a・tenant-b の双方が id=11 の
-    // Private 行を持つ TABLE-12 衝突）を見逃していた。`title` 投影を追加した
-    // 現在の `Check::DocumentsId` 経路（禁止トークン検査が主検出手段）が、
-    // その具体的な衝突ケースを検出できることを固定する。
+    // id 部分集合検査だけでは、混入した他テナント行の `id` が閲覧テナント自身の許可 id
+    // 集合とたまたま一致するケース（tenant-a・tenant-b の双方が id=11 の Private 行を持つ
+    // TABLE-12 衝突）を見逃す。`title` 投影を持つ `Check::DocumentsId` 経路（禁止トークン検査が
+    // 主検出手段）が、その具体的な衝突ケースを検出できることを固定する。
     let collision_forbidden_token = unique_token(DOCUMENTS, TENANT_B, 11);
     let collision_result = QueryResult {
         columns: vec![

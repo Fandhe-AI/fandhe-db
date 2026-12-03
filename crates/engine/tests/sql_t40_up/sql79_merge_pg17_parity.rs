@@ -1,24 +1,18 @@
 //! `MERGE` の WHEN 句の組み合わせを PostgreSQL 17 の実測と突き合わせる結合テスト
-//! （SQL-79・Issue #3358。親 #3349、設計記録 `docs/design/sql-merge.md` §14）。
-//! ポインタ: `docs/spec/04-behavior/sql-surface.md` SQL-79、`docs/spec/05-tasks.md` TASK-352。
+//! （SQL-79。設計記録 `docs/design/sql-merge.md` §14、`docs/spec/04-behavior/sql-surface.md` SQL-79）。
 //!
-//! - `tests/data/merge_when_pg17.tsv`: PostgreSQL 17.12（Debian 17.12-1.pgdg13+1）の実測。列は
-//!   `id`・`world`（`base`／`dup`）・`stmt`・`result`（`merge:<n>`／`err:<SQLSTATE>`）・`state`（実行後の
-//!   対象 `t` の `k:x` をソートして空白区切り。NULL は `NULL`。エラー時は `n/a`）・`returning`
-//!   （`RETURNING` 行をソートして `;` 区切り。無ければ `-`）。
+//! - `tests/data/merge_when_pg17.tsv`: PostgreSQL 17.12 の実測。列は `id`・`world`（`base`／`dup`）・
+//!   `stmt`・`result`（`merge:<n>`／`err:<SQLSTATE>`）・`state`（実行後の対象 `t` の `k:x` をソートして
+//!   空白区切り。NULL は `NULL`。エラー時は `n/a`）・`returning`（行をソートして `;` 区切り。無ければ `-`）。
 //! - 世界: `t(k INTEGER, x INTEGER)` = {(1,10),(2,20),(3,30),(5,50),(NULL,60)}、
 //!   `s(k INTEGER, v INTEGER)` = {(1,100),(2,200),(4,400),(6,600),(NULL,700)}。`dup` は `s` に (2,250) を足す。
 //!   制約・索引は持たせない（適用順に依存しない入力にするため。設計記録 D6）。
 //! - ケース: 句 16 種（MATCHED／NOT MATCHED／NOT MATCHED BY SOURCE × 条件の有無 × 操作）の長さ 1 と 2 の
 //!   全順列を `base`・`dup` の両方、長さ 3（M→T→S 各 1 句）を `RETURNING` なし・ありで `base` に流す。
-//! - 再採取の手順（採取スクリプトはリポに置かない）:
-//!   1. `docker run --rm -d --name <一意名> -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17`
-//!   2. 上記の世界を DDL と INSERT で作る。
-//!   3. ケースごとに `BEGIN` → 対象文 → `SELECT k, x FROM t` → `ROLLBACK`（psycopg の既定の Tx）で流し、
-//!      `rowcount`・`RETURNING` 行・`sqlstate` を記録する。
-//! - 比較するのは件数・最終状態・`RETURNING` 行（多重集合）・SQLSTATE。文言は比較しない。
-//! - 全ケースを明示 Tx（BEGIN → MERGE → SELECT → ROLLBACK）で流し、末尾 `;` の有無でも同じ結果になることを確かめる。
-//!   失敗したケースは ROLLBACK 後の状態が初期状態のままであることも確かめる。
+//! - 再採取: `postgres:17` の使い捨てコンテナに上記の世界を作り、ケースごとに
+//!   `BEGIN` → 対象文 → `SELECT k, x FROM t` → `ROLLBACK` で `rowcount`・`RETURNING` 行・`sqlstate` を記録する。
+//! - 比較するのは件数・最終状態・`RETURNING` 行（多重集合）・SQLSTATE（文言は比較しない）。全ケースを
+//!   明示 Tx で流し、末尾 `;` の有無でも同じ結果になること、失敗後の状態が初期状態のままであることも確かめる。
 //! - 意図した差・未解消の差は [`INTENDED_DIFFS`] に明示する（engine 側の現行値も固定する）。
 
 use std::collections::BTreeMap;

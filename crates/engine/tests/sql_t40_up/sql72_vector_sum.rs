@@ -257,9 +257,9 @@ fn unsupported_shapes_stay_fail_closed() {
     }
 }
 
-/// PR #2925 レビュー指摘の回帰: 集計結果（`Computed`）のベクトル列も、重複除去を伴う集合演算
+/// 集計結果（`Computed`）のベクトル列も、重複除去を伴う集合演算
 /// （UNION/INTERSECT/EXCEPT）の型ゲートで明示的に拒否する（行キー化の `XX000` に到達させない）。
-/// `UNION ALL` は行キーを作らないため従来どおり通す。
+/// `UNION ALL` は行キーを作らないため通す。
 #[test]
 fn vector_sum_is_rejected_by_deduplicating_set_operations() {
     let (core, _g) = build_core("sql72-sum-setop", &SEEDS_A, &SEEDS_B_HUGE);
@@ -276,7 +276,7 @@ fn vector_sum_is_rejected_by_deduplicating_set_operations() {
     assert_eq!(r.rows.len(), 2);
 }
 
-/// PR #2925 レビュー指摘の回帰: VECTOR 式（`vec_div(embedding, 2)` 等）への `sum` も、
+/// VECTOR 式（`vec_div(embedding, 2)` 等）への `sum` も、
 /// 列への `sum` と同じく集合演算の型ゲートで 22000 になる（結果型の公告が VECTOR を保つ）。
 #[test]
 fn vector_expr_sum_is_rejected_by_deduplicating_set_operations() {
