@@ -1202,6 +1202,19 @@ impl EngineCore {
                     }
                 }
             }
+            // Issue #3829: DDL 済みの Tx の永続 `MERGE` の基準列は、writer 束縛の結果で**上書き**する。上の汎用の刻印
+            // （確定済みカタログでの導出）は同じ Tx で作った表・足した列を解決できず成否が食い違いうるため、残すと後の
+            // 再解決が誤って固定文言の `0A000` になる。導けない（束縛エラー等）ときは基準なしにする。
+            if let Some(r) = Self::describe_merge_in_txn_writer(
+                session,
+                txn,
+                &prepared.dummy_parsed,
+                &prepared.where_equality_dummy_flags,
+            ) {
+                if let Some(stamp) = prepared.path_stamp.as_mut() {
+                    stamp.columns = r.ok();
+                }
+            }
         }
         Ok(prepared)
     }
