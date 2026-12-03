@@ -472,8 +472,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
-    ("catalog/materialized/unique_validity/tests.rs", 108),
-    ("catalog/materialized/unique_validity/tests.rs", 304),
+    ("catalog/materialized/unique_validity/tests.rs", 118),
+    ("catalog/materialized/unique_validity/tests.rs", 314),
     // `Storage::drop_tables`（Issue #1684 で本体を `drop_tables_in_txn` へ切り出した）: 世代 bump は
     // 同一 write txn で先に呼ばれる `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で
     // 行われ、本呼び出しはその結果（`dropped > 0`）を単一 commit で確定させるだけ。`bump` が

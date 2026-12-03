@@ -1,5 +1,7 @@
 //! TABLE-42 のポインタ。matview の UNIQUE 索引の文脈ごとの一意性の有効性（Issue #3858）の読み書き・消去を
 //! Storage 水準で検証する（fail-closed の読み取り・3 文脈の独立・txn 破棄・DROP 系での消去・変更ログ・整合検査）。
+//! Issue #3862 の記録経路（実体の書き込み・全置換・`CREATE UNIQUE INDEX` の走査成功時）もここで検証する。
+//! 部品単体の検査は「状態なし」から始めるため、`setup` は準備で記録された状態を消してから返す。
 use super::super::{
     begin_streamed_refresh_in_txn, finish_streamed_refresh_in_txn, write_context_entity_in_txn,
     MaterializedViewDef,
@@ -62,7 +64,15 @@ fn setup(label: &str) -> (CleanupGuard, Storage) {
     let guard = CleanupGuard(path.clone());
     let s = Storage::open(&path).expect("open");
     prepare(&s);
+    clear_state(&s);
     (guard, s)
+}
+
+/// 準備（実体の書き込み・索引作成）で記録された状態を全文脈ぶん消す。
+fn clear_state(s: &Storage) {
+    apply_txn(s, |t| {
+        remove_all_unique_validity_with(t, "mv", false).expect("clear")
+    });
 }
 
 fn prepare(s: &Storage) {
@@ -307,6 +317,7 @@ fn commit_txn(txn: crate::storage::GatedWriteTxn) {
 #[test]
 fn drop_index_removes_only_that_index_from_every_context() {
     let (_g, s) = setup("uv-drop-index");
+    let old_ux = index_def(&s, "ux");
     for t in ["alice", "bob", "carol"] {
         mark(&s, "ux", t);
         mark(&s, "uy", t);
@@ -314,13 +325,25 @@ fn drop_index_removes_only_that_index_from_every_context() {
     s.drop_index("ux").expect("drop");
     for t in ["alice", "bob", "carol"] {
         assert_eq!(read(&s, "uy", t), UniqueValidity::Valid);
+        let rt = s.db().begin_read().expect("read");
+        assert_eq!(
+            read_unique_validity(&rt, &old_ux, &key(t)).expect("read"),
+            UniqueValidity::Invalid,
+            "DROP 後に古い宣言で読んでも有効にならない"
+        );
     }
-    // 同名・同列で作り直しても古い有効を引き継がない。
+    for v in raw(&s).values() {
+        let entries = decode_entries(v).expect("decode");
+        assert!(!entries.contains_key("ux"), "DROP 直後の状態に ux が無い");
+    }
+    // 同名・同列で作り直すと、全文脈の走査が成功するので全文脈が有効になる（Issue #3862）。
+    // 古い状態を引き継いだのではなく、走査の結果として記録される。
     s.create_index(&unique_index("ux", "mv", &["label"]))
         .expect("recreate");
     for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "ux", t), UniqueValidity::Invalid);
+        assert_eq!(read(&s, "ux", t), UniqueValidity::Valid);
     }
+    s.drop_index("ux").expect("drop ux");
     s.drop_index("uy").expect("drop uy");
     assert!(raw(&s).is_empty(), "空になったキーは消える");
 }
@@ -335,35 +358,47 @@ fn drop_materialized_view_and_cascade_remove_all_state() {
     assert!(raw(&s).is_empty());
     s.create_materialized_view(&def("mv")).expect("recreate");
     fill(&s);
+    // 宣言が無い間の実体の書き込みは状態を作らない。
+    assert!(raw(&s).is_empty());
+    // 索引を作ると、全文脈の走査が成功して全文脈が有効になる。
     s.create_index(&unique_index("ux", "mv", &["label"]))
         .expect("ux");
     for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "ux", t), UniqueValidity::Invalid);
+        assert_eq!(read(&s, "ux", t), UniqueValidity::Valid);
     }
     // 基表の DROP TABLE ... CASCADE による連鎖削除でも消える。
-    mark(&s, "ux", "alice");
     s.drop_tables(&["base".to_string()], false, DropBehavior::Cascade)
         .expect("cascade");
     assert!(raw(&s).is_empty());
 }
 
 #[test]
-fn rewriting_the_entities_clears_state() {
+fn rewriting_the_entities_judges_again_and_never_inherits() {
     let (_g, s) = setup("uv-rewrite");
-    let all = |s: &Storage| {
+    let all_valid = |s: &Storage, expected: &[&str]| {
         for t in ["alice", "bob", "carol"] {
-            mark(s, "ux", t);
+            let want = if expected.contains(&t) {
+                UniqueValidity::Valid
+            } else {
+                UniqueValidity::Invalid
+            };
+            for ix in ["ux", "uy"] {
+                assert_eq!(read(s, ix, t), want, "{ix} {t}");
+            }
         }
     };
-    all(&s);
+    // 全置換: 書いた文脈は新しい実体で判定し直されて有効になる。
     fill(&s);
-    assert!(raw(&s).is_empty(), "全置換");
-    all(&s);
+    all_valid(&s, &["alice", "bob", "carol"]);
+    // 一部の文脈だけを書く全置換: 書かなかった文脈は無効。
+    s.replace_materialized_view_entities("mv", &[(ctx("alice"), vec![row("a", 1)])], 10)
+        .expect("alice only");
+    all_valid(&s, &["alice"]);
+    // WITH NO DATA。
     s.clear_materialized_view_entities("mv").expect("clear");
     assert!(raw(&s).is_empty(), "WITH NO DATA");
     fill(&s);
-    all(&s);
-    // REFRESH の流れ（旧実体の消去 → 文脈ごとの書き込み）。
+    // REFRESH の流れ（旧実体の消去 → 文脈ごとの書き込み）。alice だけを書く。
     let txn = s.begin_write_txn().expect("txn");
     let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
     assert!(raw(&s).len() == 3, "txn 内の消去は commit まで見えない");
@@ -380,26 +415,101 @@ fn rewriting_the_entities_clears_state() {
     .expect("write");
     finish_streamed_refresh_in_txn(&txn, &d, true).expect("finish");
     commit_txn(txn);
-    assert!(raw(&s).is_empty());
-    for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "ux", t), UniqueValidity::Invalid);
-    }
-    // write_context_entity_in_txn 単独でも、書き換えた文脈の古い有効を引き継がない。
-    mark(&s, "ux", "alice");
+    all_valid(&s, &["alice"]);
+    assert_eq!(raw(&s).len(), 1);
+    // 重複する行で書き換えた文脈は一意性違反になり、txn を破棄すると旧状態が残る。
+    let before = raw(&s);
     let txn = s.begin_write_txn().expect("txn");
+    let d = begin_streamed_refresh_in_txn(&txn, "mv").expect("begin");
     let mut seen = Vec::new();
-    write_context_entity_in_txn(
+    let err = write_context_entity_in_txn(
         &txn,
         &d,
         &ctx("alice"),
-        &[row("y", 8)],
+        &[row("dup", 1), row("dup", 2)],
         &mut seen,
         10,
         false,
     )
-    .expect("write");
-    commit_txn(txn);
+    .expect_err("duplicate");
+    assert!(matches!(err, CatalogError::UniqueConstraintViolation));
+    assert!(super::super::is_context_local_failure(&err));
+    drop(txn);
+    assert_eq!(raw(&s), before);
+    all_valid(&s, &["alice"]);
+}
+
+#[test]
+fn zero_and_one_row_contexts_are_valid() {
+    let (_g, s) = setup("uv-small");
+    s.replace_materialized_view_entities(
+        "mv",
+        &[(ctx("alice"), Vec::new()), (ctx("bob"), vec![row("b", 2)])],
+        10,
+    )
+    .expect("fill");
+    for t in ["alice", "bob"] {
+        assert_eq!(read(&s, "ux", t), UniqueValidity::Valid, "{t}");
+    }
+    assert_eq!(read(&s, "ux", "carol"), UniqueValidity::Invalid);
+}
+
+#[test]
+fn only_eligible_declarations_are_recorded() {
+    let (_g, s) = setup("uv-eligible");
+    s.create_index(&IndexDef::new(
+        "plain".to_string(),
+        "mv".to_string(),
+        crate::catalog::IndexKind::Scalar,
+        vec!["label".to_string()],
+    ))
+    .expect("plain");
+    fill(&s);
+    let entries = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["ux", "uy"]
+    );
+    assert_eq!(read(&s, "plain", "alice"), UniqueValidity::Invalid);
+}
+
+#[test]
+fn create_unique_index_prunes_stale_and_survives_corrupt_values() {
+    let (_g, s) = setup("uv-prune");
+    // 壊れた値・現在の宣言に無いエントリ・列リストが食い違うエントリがあっても、
+    // CREATE UNIQUE INDEX は論理エラーにならず、新しい索引だけが（既存の一致するものと共に）有効になる。
+    put_raw(&s, "alice", &[1, 255]);
+    let mut entries = Entries::new();
+    entries.insert("ghost".to_string(), vec!["label".to_string()]);
+    entries.insert("ux".to_string(), vec!["n".to_string()]);
+    put_raw(&s, "bob", &encode_entries(&entries).expect("enc"));
+    s.create_index(&unique_index("uz", "mv", &["label", "n"]))
+        .expect("uz");
+    for t in ["alice", "bob", "carol"] {
+        assert_eq!(read(&s, "uz", t), UniqueValidity::Valid, "{t}");
+    }
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
+    assert_eq!(read(&s, "ux", "bob"), UniqueValidity::Invalid);
+    let bob = decode_entries(&raw_of(&s, "bob").expect("bob")).expect("decode");
+    assert_eq!(
+        bob.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["uz"]
+    );
+}
+
+#[test]
+fn matview_without_declarations_creates_no_state_table() {
+    let path = unique_db_path("uv-no-decl");
+    let _g = CleanupGuard(path.clone());
+    let s = Storage::open(&path).expect("open");
+    s.create_table(&base_schema()).expect("base");
+    s.create_materialized_view(&def("mv")).expect("create");
+    fill(&s);
+    let rt = s.db().begin_read().expect("read");
+    assert!(matches!(
+        rt.open_table(MATVIEW_UNIQUE_VALIDITY_TABLE),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
 }
 
 #[test]
