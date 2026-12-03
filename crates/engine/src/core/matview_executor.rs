@@ -54,6 +54,13 @@ pub(super) const LOG_SCAN_FAILED: &str =
 pub(super) const LOG_FAIL_MARK_FAILED: &str =
     "materialization failure transition failed; the mark stays pending";
 
+/// `now` に `after` を足した期限。加算が溢れるときは上限（[`MAX_BACKOFF`]）だけ先にする（panic しない）。
+fn due_after(now: Instant, after: Duration) -> Instant {
+    now.checked_add(after)
+        .or_else(|| now.checked_add(MAX_BACKOFF))
+        .unwrap_or(now)
+}
+
 /// 実体化ジョブ独自の上限（Issue #3941。設計記録 3.3 節。既定値は暫定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterializationJobLimits {
@@ -92,6 +99,9 @@ impl MaterializationJobLimits {
         if max_retries > MAX_RETRIES_HARD {
             return Err("materialization job retry limit is out of range");
         }
+        if retry_backoff > MAX_BACKOFF {
+            return Err("materialization job retry backoff is out of range");
+        }
         Ok(Self {
             max_rows_per_context,
             max_job_duration,
@@ -115,7 +125,7 @@ impl MaterializationJobLimits {
         let shift = failures.saturating_sub(1).min(16);
         self.retry_backoff
             .saturating_mul(1u32 << shift)
-            .min(MAX_BACKOFF.max(self.retry_backoff))
+            .min(MAX_BACKOFF)
     }
 }
 
@@ -473,7 +483,7 @@ impl EngineCore {
             Ok(Err(JobFailure::Busy)) => {
                 // 待機上限の超過は失敗ではない。少し置いて末尾へ積み直す（数えない）。
                 let mut again = item;
-                again.not_before = now + limits.backoff_after(1);
+                again.not_before = due_after(now, limits.backoff_after(1));
                 st.requeue_job(again);
                 return;
             }
@@ -491,13 +501,18 @@ impl EngineCore {
         if attempts <= limits.max_retries {
             let mut again = item;
             again.attempts = attempts;
-            again.not_before = now + limits.backoff_after(attempts);
+            again.not_before = due_after(now, limits.backoff_after(attempts));
             st.requeue_job(again);
             return;
         }
         st.log(LOG_RETRIES_EXHAUSTED);
         // 旧レイアウトが帰属待ちの間は「失敗」へ移さず、印は待ちのまま残す（移行の後の再開が拾う）。
         if failure != JobFailure::LegacyLayoutPending {
+            if st.transitions.len() >= MAX_PENDING_JOBS {
+                // 追加にも上限を掛ける。落とした印は待ちのまま耐久的に残り、起動時の再開（#3942）が回収する。
+                st.log(LOG_QUEUE_FULL);
+                return;
+            }
             st.transitions.push_back(TransitionItem {
                 name: item.name,
                 lineage: item.lineage,
@@ -518,13 +533,12 @@ impl EngineCore {
             Ok(Ok(())) => {}
             Ok(Err(JobFailure::Busy)) => {
                 let mut again = item;
-                again.not_before =
-                    Instant::now() + self.materialization_job_limits.backoff_after(1);
-                if st.transitions.len() < MAX_PENDING_JOBS {
-                    st.transitions.push_back(again);
-                } else {
-                    st.log(LOG_QUEUE_FULL);
-                }
+                // 取り出し済みの 1 件ぶんの枠は自分のものなので、上限を理由に捨てない（捨てると印が待ちのまま残る）。
+                again.not_before = due_after(
+                    Instant::now(),
+                    self.materialization_job_limits.backoff_after(1),
+                );
+                st.transitions.push_back(again);
             }
             Ok(Err(_)) | Err(_) => st.log(LOG_FAIL_MARK_FAILED),
         }

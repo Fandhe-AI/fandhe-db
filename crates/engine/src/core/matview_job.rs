@@ -14,8 +14,8 @@
 //! 評価の読み取り源: 書く write txn の中で評価する（CREATE・REFRESH と同じ）。評価と再確認と書き込みが writer 保持中の
 //! 1 つのスナップショットにそろうため、txn の外で評価した場合に要る「基表の DDL の有無の再確認」が自明に満たされる。
 //! 代償は 1 文脈の評価の間 writer を保持することで、文脈ごとの行数上限（`matview_eval_plan` の `cap` と
-//! [`super::matview_executor::MaterializationJobLimits`] の小さい方）で有界にし、所要時間の上限は評価の直後と commit の
-//! 直前に注入時計で明示評価する（評価の途中では打ち切らない）。writer の譲りは txn を文脈ごとに 1 つにすることと、
+//! [`super::matview_executor::MaterializationJobLimits`] の小さい方）で有界にし、所要時間の上限は評価中の確認点（ジョブ専用の期限。
+//! 実行者の取り消しとは独立）と評価の直後・commit の直前に注入時計で評価する。writer の譲りは txn を文脈ごとに 1 つにすることと、
 //! 通常の書き込みの待機中に取得を見送る入口で実現する。実行者のセッションの期限・取り消しは掛けない（[`crate::interrupt::suppressed`]）。
 //!
 //! テナント境界（P0）: 対象文脈の `PolicyContext` は注入集合から [`ContextKey`] の完全一致でだけ引く（鍵の文脈キーから
@@ -269,8 +269,9 @@ impl EngineCore {
             .min(self.materialization_job_limits.max_rows_per_context());
         self.check_matview_body_collations(&*write_txn, &plan.stmt)
             .map_err(|_| JobFailure::EvaluationFailed)?;
-        let rows = self
-            .eval_matview_body_for(
+        // 評価中も 1 試行の期限を効かせる（実行者の取り消しは抑止したまま、ジョブ専用の期限だけが確認点で効く）。
+        let eval = crate::interrupt::with_job_deadline(started + max_duration, || {
+            self.eval_matview_body_for(
                 &*write_txn,
                 ctx,
                 &session,
@@ -281,7 +282,12 @@ impl EngineCore {
                     interruptible: false,
                 },
             )
-            .map_err(|_| JobFailure::EvaluationFailed)?;
+        });
+        let rows = match eval {
+            Ok(rows) => rows,
+            Err(_) if over_budget() => return Err(JobFailure::DurationExceeded),
+            Err(_) => return Err(JobFailure::EvaluationFailed),
+        };
         if over_budget() {
             return Err(JobFailure::DurationExceeded);
         }

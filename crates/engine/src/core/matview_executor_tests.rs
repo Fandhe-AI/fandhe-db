@@ -449,7 +449,7 @@ fn bob_failure_or_stall_does_not_change_alice() {
                 usize::MAX,
                 Duration::from_secs(60),
                 3,
-                Duration::from_secs(3600),
+                Duration::from_secs(60),
             )
             .expect("limits")
         } else {
@@ -534,4 +534,5 @@ fn limits_are_validated() {
     assert!(MaterializationJobLimits::new(1, Duration::ZERO, 1, d).is_err());
     assert!(MaterializationJobLimits::new(1, d, 101, d).is_err());
     assert!(MaterializationJobLimits::new(1, d, 100, d).is_ok());
+    assert!(MaterializationJobLimits::new(1, d, 1, Duration::MAX).is_err());
 }

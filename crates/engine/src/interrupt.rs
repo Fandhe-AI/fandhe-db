@@ -193,6 +193,44 @@ struct Scope {
 thread_local! {
     static STACK: RefCell<Vec<Scope>> = const { RefCell::new(Vec::new()) };
     static SUPPRESSED: Cell<u32> = const { Cell::new(0) };
+    /// 実体化ジョブ専用の期限（Issue #3941）。[`suppressed`] の中でも効く。実行者の期限・取り消しとは独立。
+    static JOB_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// [`JOB_DEADLINE`] の時計読み出しを間引くカウンタ。
+    static JOB_DEADLINE_COUNTDOWN: Cell<u32> = const { Cell::new(0) };
+}
+
+/// 実体化ジョブ専用の期限（`deadline` は [`clock_now`] の時計）を `f` の間だけ有効にする。[`suppressed`] 中でも
+/// [`check`] 系が [`InterruptReason::StatementTimeout`] を返す（実行者の期限・取り消しは抑止したまま、ジョブが
+/// 単一 writer を長く保持し続けないための上限）。入れ子では早い方の期限を残す。
+pub(crate) fn with_job_deadline<R>(deadline: Instant, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = JOB_DEADLINE.try_with(|c| c.set(self.0));
+        }
+    }
+    let prev = JOB_DEADLINE.with(Cell::get);
+    let eff = prev.map_or(deadline, |p| p.min(deadline));
+    JOB_DEADLINE.with(|c| c.set(Some(eff)));
+    JOB_DEADLINE_COUNTDOWN.with(|c| c.set(0));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// ジョブ専用の期限を確認する。`force` が偽なら [`CHECK_STRIDE`] 回に 1 回だけ時計を読む。期限が無ければ何もしない。
+fn job_deadline_expired(force: bool) -> bool {
+    let Some(deadline) = JOB_DEADLINE.with(Cell::get) else {
+        return false;
+    };
+    if !force {
+        let left = JOB_DEADLINE_COUNTDOWN.with(Cell::get);
+        if left > 0 {
+            JOB_DEADLINE_COUNTDOWN.with(|c| c.set(left - 1));
+            return false;
+        }
+        JOB_DEADLINE_COUNTDOWN.with(|c| c.set(CHECK_STRIDE - 1));
+    }
+    clock_now() >= deadline
 }
 
 /// [`InterruptScope::install`] が返す RAII ガード。drop でスコープを外す（入れ子対応）。
@@ -277,7 +315,11 @@ pub(crate) fn check_reason() -> Result<(), InterruptReason> {
 /// `site` は確認点の名前（無名なら `None`）。結合テスト用プローブの発火位置の記録にだけ使い、判定には影響しない。
 fn check_reason_inner(force: bool, site: Option<&'static str>) -> Result<(), InterruptReason> {
     if SUPPRESSED.with(Cell::get) > 0 {
-        return Ok(());
+        return if job_deadline_expired(force) {
+            Err(InterruptReason::StatementTimeout)
+        } else {
+            Ok(())
+        };
     }
     // デッドラインは poll スタックと独立に評価する（無効時は時計を読まない）。
     if let Some(reason) = deadline::poll(force, site) {
@@ -401,7 +443,11 @@ pub(crate) fn check_now_reason() -> Result<(), InterruptReason> {
 /// （`poll` の `fire_after` 腕と同じ。Issue #3611）。それ以外は従来どおり時計で即時判定する。
 fn check_now_reason_site(site: Option<&'static str>) -> Result<(), InterruptReason> {
     if SUPPRESSED.with(Cell::get) > 0 {
-        return Ok(());
+        return if job_deadline_expired(true) {
+            Err(InterruptReason::StatementTimeout)
+        } else {
+            Ok(())
+        };
     }
     if deadline::probe_counts_immediate() {
         return match deadline::poll(true, site) {
