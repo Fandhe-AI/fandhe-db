@@ -1,109 +1,22 @@
-//! `POST /v1/query` の `filter` 配列（`search`／`scan`／`aggregate` 共通）を
-//! `engine::sql::declarative_predicate::DeclarativePredicate` 木へ写像し、
-//! `engine::sql::declarative_predicate::bind_declarative_predicates` を通して
-//! SQL 表層と同型の束縛結果（`MetadataFilter`・`BoundExpr`・`OR` 群）を得る
-//! モジュール（Issue #761・TASK-175・対象ビヘイビア NOSQL-7。Issue #896・
-//! NOSQL-17 で列型別の値レーンへ拡張。Issue #945・NOSQL-14 で範囲比較・`IN`・
-//! `OR` へ、Issue #1197・NOSQL-14 で `ne`・`between`・`like`・`is_null`／
-//! `not_null`・`not` へ拡張。ポインタ: `docs/spec/05-tasks.md` TASK-175・TASK-147・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-7・NOSQL-14・EXT-3・
-//! `sql-surface.md` SQL-24）。
+//! `POST /v1/query` の `filter` 配列（`search`／`scan`／`aggregate` 共通）を `DeclarativePredicate` 木へ写像し、
+//! `bind_declarative_predicates` で SQL 表層と同型の束縛結果（`MetadataFilter`・`BoundExpr`・`OR` 群）を得る。
+//! 第 2 の実行器は作らない（ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-7・NOSQL-14、`sql-surface.md` SQL-24）。
 //!
-//! 責務境界: 受理する `op` は `eq`・`ne`・`prefix`・`like`・`lt`・`le`・`lte`・
-//! `gt`・`ge`・`gte`・`in`・`between`・`is_null`・`not_null` の 14 語彙（`le`/`lte` と `ge`/`gte` はそれぞれ完全一致の同義語。
-//! Issue #945 の受け入れ条件と対象ビヘイビア NOSQL-14 とで表記が食い違うため、
-//! 両方を許可リストへ入れて安全側に倒す判断——表記の一本化は spec 側の
-//! オーナー判断事項）。要素は「葉」（`{"column","op","value"}`）または
-//! 「グループ」（`{"or": [<要素>, ...]}`。2 分岐以上・各分岐は葉または入れ子の
-//! グループ 1 つ。または `{"not": <要素>}`。値は葉・`or`・入れ子の `not` の
-//! オブジェクト 1 つ）のいずれかの形を取り、`filter` 配列自体・グループ内の分岐は
-//! いずれも暗黙に `AND` 結合として扱う（`or` キー以外での `OR` 表現は存在しない）。
-//! `value` は文字列・数値・真偽値（`eq`／`ne`／`prefix`／`like`／範囲比較）、
-//! 配列（`in`。要素は文字列・数値・真偽値。`between` は要素ちょうど 2 個のスカラー
-//! 配列 `[low, high]`）、配列・オブジェクト（ARRAY／JSON 列への `eq`／`ne`、および `in` の要素。Issue #1429）の
-//! いずれかを受理する。`is_null`／`not_null` は `value` を**持たない**（`null` を
-//! 含め付いていれば `42601`）。対象列の型に応じて [`bind_filter`] がレーンを
-//! 振り分ける。
-//!
-//! 否定（Issue #1197）: `ne`・`not` は SQL の `NOT col = <lit>`・`NOT ( ... )` と
-//! 同じ結果集合（NULL 行は UNKNOWN のまま除外）になるよう、否定を**葉まで押し下げて**
-//! から束縛する（[`declarative_predicate::negate_conjunction`]。二値評価器は UNKNOWN
-//! を false として扱うため、`Or`／AND 群の上に否定を置くと NULL 行が fail-open で
-//! 返る。`"op":"not"` は語彙外で `42601`）。`like` は `%`・`_`・`\` をワイルドカード
-//! とエスケープとして解釈する（`prefix` はリテラルの前方一致のまま）。
-//! `between` は `DATE`／`TIMESTAMP`／`UUID`／`BYTEA`／`NUMERIC`（宣言的レーン）と
-//! 数値型（SMALLINT 含む）（`>= low AND <= high` の式レーン 2 述語。SQL の数値リテラル
-//! `BETWEEN` の展開と同じ）を受理し、`TEXT` 等は SQL と同じく engine の
-//! `22000` へ委譲する。
-//!
-//! 型別レーン:
-//! - `eq`: `TEXT`／`ENUM`（文字列。`prefix` と同じ）・`BOOLEAN`（真偽値）・
-//!   `DATE`／`TIMESTAMP`／`UUID`／`INTERVAL`（文字列）・`BYTEA`（base64 文字列）・
-//!   `NUMERIC`（数値または数値文字列）
-//! - `lt`／`le`／`lte`／`gt`／`ge`／`gte`: `DATE`／`TIMESTAMP`／`UUID`／`INTERVAL`（文字列）・
-//!   `NUMERIC`（数値または数値文字列）・`BYTEA`（base64 文字列）。
-//!   `TEXT`／`ENUM`／`BOOLEAN`／`VECTOR`／`ARRAY`／`JSON`／`JSONB` は
-//!   engine 側の「範囲比較非対応列」判定（`22000`）へ委譲する
-//! - `in`: `TEXT`／`ENUM`（文字列配列）・`DATE`／`TIMESTAMP`／`UUID`／`INTERVAL`（文字列配列）・
-//!   `NUMERIC`（数値または数値文字列の配列）・`BYTEA`（base64 文字列配列）・
-//!   `INTEGER`／`BIGINT`／`REAL`／`DOUBLE PRECISION`（JSON 数値の配列。SQL の
-//!   数値リテラル `col IN (1, 2)` の脱糖と同じ `col = 1 OR col = 2` の式レーン。
-//!   Issue #1356）・`ARRAY`（JSON 配列の配列）・`JSON`／`JSONB`（オブジェクトか
-//!   配列の配列。NOSQL-14・Issue #1429。述語形 DML と同じ写像）。`BOOLEAN`／`VECTOR` は engine 側の「IN 非対応列」判定
-//!   （`22000`）へ委譲する
-//! - `INTEGER`／`BIGINT`／`REAL`／`DOUBLE PRECISION` 列への `eq`・範囲比較は
-//!   JSON 数値のみを受理し、式レーン（[`DeclarativePredicate::Expr`]。SQL の
-//!   `WHERE qty > 1` と同じ `udf_call::bind_expr` 束縛）へ渡す（Issue #1183・
-//!   NOSQL-14・NOSQL-17 ポインタ）。SQL と同じ束縛経路のため結果集合が構造的に
-//!   一致する。`TEXT` 列の範囲比較も同じ式レーン（バイト順比較）へ渡す。
-//!   述語形 `update`／`delete` の `filter`（[`bind_filter_where_predicates`]）も
-//!   数値列の `eq`／`ne`／`between`／範囲比較／`in` を受理し、SQL の述語形 DML と
-//!   同じ式述語の構文形へ写す（Issue #1356）
-//! - `VECTOR`／`ARRAY`／`JSON`／`JSONB` への `eq`／`prefix` は SQL 表層にも
-//!   レーンが無いため、従来どおり engine の「`TEXT` 列でない」判定（`22000`）へ
-//!   委譲する
-//!
-//! 未知列は列名だけで完結する判定のため値の種類に関わらず
-//! `DeclarativeFilter::equals(column, "")` を engine へ渡し「未定義
-//! 列」（`42703`）を得る（`bind_impl` が値の解釈より先に列解決を行う
-//! 契約に依拠）。
-//!
-//! `or` グループ内で RLS 述語名（`visible`／`visible()`）を指定することは
-//! トップレベルと同じく `42601` で拒否する（再帰的に検査する。RLS はサーバー側
-//! 暗黙適用のみで、`filter` の形に関わらずクライアントが解除できる経路を
-//! 作らない。`.claude/rules/security.md` P0「テナント境界」）。
-//!
-//! 上限（`Vec` 確保・借用より前に JSON を走査して検査する。多層防御として
-//! engine 側 `declarative_predicate::bind_declarative_predicates` も同じ上限を
-//! 再検査する）:
-//! - 葉（`Leaf`）の総数: [`engine::declarative_filter::MAX_METADATA_FILTERS`]
-//!   （256）超過は `54000`。この事前検査は JSON 上の葉を数えるため、数値列の
-//!   `between`／`ne`／`not eq` のように展開で 1 葉が 2 葉になる場合、JSON 上で
-//!   256 葉ちょうどのとき engine の事後検査だけが `54000` になりうる（拒否側に
-//!   倒れる既知の差分）。数値列の `in`（Issue #1356）も JSON 上は 1 葉だが engine の
-//!   事後検査は展開後の式を 1 個ずつ数えるため、同じ分類（拒否側）になる
-//! - `or`／`not` のネスト深さ: [`engine::sql::udf_call::MAX_EXPR_DEPTH`]（32）超過は
-//!   `54000`
-//! - `in` の要素数: [`engine::declarative_filter::MAX_IN_LIST_ITEMS`]（256）
-//!   超過は `54000`。空の `in` は `42601`
-//!
-//! SQL 表層（`sql::allowlist::Parser::parse_where`・
-//! `sql::parser::bind_where_predicates`）と**同一の** `declarative_filter`／
-//! `declarative_predicate` 束縛へ委譲する第 2 の実行器は作らない。
-//!
-//! 呼び出し文脈: `scan`／`search`／`aggregate` の各 op ハンドラが `schema`・
-//! `udfs`（UDF レジストリ。`INTEGER` 系列への式レーン用）が届く束縛 closure の内側で
-//! [`bind_filter`] を呼ぶ。
-//!
-//! 対象外: op 別ハンドラからの呼び出し結線・実行そのもの、HTTP 応答へのエラー
-//! 射影（`http::status`／`http::error_body` が別途 `ErrorClass` から写像する）。
-//! `update`／`delete` op の `filter`（述語形）は本モジュールの
-//! [`bind_filter_where_predicates`]（新設・Issue #1062）を経由し、Issue #1356 で
-//! `search` と同じ語彙（`or`・範囲比較・`in`・数値列・`ARRAY`／`JSON`／`JSONB`
-//! 列の `eq`／`ne`／`in`〔Issue #1410〕を含む）を SQL 表層の述語形 DML と同一の `WherePredicate` AST へ
-//! 写像する（`content_hash` を SQL と揃え、跨表層の台帳照合を成立させるため。
-//! RECOVER-10）。形の検査は本モジュールに集約している（`schema.rs` は要素の形を
-//! 検査しない）。
+//! - 語彙: `eq`・`ne`・`prefix`・`like`・`lt`・`le`/`lte`・`gt`・`ge`/`gte`・`in`・`between`・`is_null`・`not_null`（`le`/`lte`・`ge`/`gte` は同義語）。
+//! - 形: 要素は葉 `{"column","op","value"}` か、グループ `{"or":[<要素>, ...]}`（2 分岐以上）／`{"not": <要素>}`。`filter` 配列・グループ内の分岐は
+//!   暗黙の `AND` で、`or` キー以外の `OR` 表現は無い。`is_null`／`not_null` は `value` を持たない（`null` を含め付いていれば `42601`）。
+//! - 否定: `ne`・`not` は SQL の `NOT col = <lit>`・`NOT ( ... )` と同じ結果集合（NULL 行は UNKNOWN で除外）になるよう否定を葉まで押し下げて束縛する
+//!   （[`declarative_predicate::negate_conjunction`]。二値評価器は UNKNOWN を false とするため、`Or`／AND 群の上に否定を置くと NULL 行が fail-open で返る）。
+//! - `like` は `%`・`_`・`\` をワイルドカード／エスケープとして解釈する（`prefix` はリテラル前方一致）。`between` は `DATE`／`TIMESTAMP`／`UUID`／
+//!   `BYTEA`／`NUMERIC` と数値型（`>= low AND <= high` の式レーン 2 述語）を受理し、`TEXT` 等は engine の `22000` へ委譲する。
+//! - 型別レーン: 対象列の型に応じて [`bind_filter`] が振り分ける。数値列の `eq`・範囲比較・`in` は JSON 数値のみ受理し、SQL と同じ `udf_call::bind_expr`
+//!   束縛の式レーン（[`DeclarativePredicate::Expr`]）へ渡す。述語形 `update`／`delete` の [`bind_filter_where_predicates`] も同じ語彙を SQL の述語形 DML と
+//!   同一の `WherePredicate` へ写し、`content_hash` を表層間で揃える（RECOVER-10）。非対応列・型への組み合わせは engine の判定（`22000`）へ委譲する。
+//! - 未知列は `DeclarativeFilter::equals(column, "")` を engine へ渡して `42703` を得る（`bind_impl` が値の解釈より先に列解決する契約に依拠）。
+//! - RLS 述語名（`visible`／`visible()`）は `or` 内も含め再帰的に `42601` で拒否する（RLS はサーバー側の暗黙適用のみ。`.claude/rules/security.md` P0）。
+//! - 上限（`Vec` 確保より前に JSON を走査して検査。engine 側も再検査）: 葉の総数 [`engine::declarative_filter::MAX_METADATA_FILTERS`]（256）・
+//!   `or`／`not` の深さ [`engine::sql::udf_call::MAX_EXPR_DEPTH`]（32）・`in` の要素数 [`engine::declarative_filter::MAX_IN_LIST_ITEMS`]（256）の超過は `54000`、
+//!   空の `in` は `42601`。展開で葉が増える `between`／`ne`／数値列の `in` は、JSON 上で 256 葉ちょうどのとき engine の事後検査だけが `54000` になりうる（拒否側の既知の差分）。
 
 use std::collections::BTreeMap;
 

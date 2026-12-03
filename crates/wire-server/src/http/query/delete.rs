@@ -1,64 +1,23 @@
-//! `POST /v1/query` の `delete` op を SQL 表層の
-//! `DELETE FROM ... WHERE id = <n> USING OPERATION_ID`（SQL-18）・述語形
-//! `DELETE FROM ... WHERE <述語> USING OPERATION_ID`（SQL-19・TASK-192）と
-//! **同一の実行器**（`engine::sql::exec::execute_delete`・
-//! `execute_predicate_delete`）へ、SQL テキストを組み立てずに束縛済み計画で
-//! 到達させるモジュール（Issue #876・#1062・TASK-186・対象ビヘイビア
-//! NOSQL-6・NOSQL-12。ポインタ: `docs/spec/05-tasks.md` TASK-178・TASK-186・
-//! TASK-192・`docs/spec/04-behavior/nosql-surface.md` NOSQL-6・NOSQL-12・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-18・SQL-19）。
+//! `POST /v1/query` の `delete` op を、SQL 表層の `DELETE ... WHERE id = <n> USING
+//! OPERATION_ID`（SQL-18）・述語形（SQL-19）と同一の実行器へ、SQL テキストを組み立てず
+//! 束縛済み計画で到達させる（ポインタ: `docs/spec/04-behavior/nosql-surface.md`
+//! NOSQL-6・NOSQL-12、`sql-surface.md` SQL-18・SQL-19）。
 //!
-//! 責務境界: [`super::schema::DELETE_SCHEMA`] が形を検証済みの JSON
-//! オブジェクトから `table`／`where`（または `filter`）／`operation_id` を
-//! 取り出し、[`super::dml_target::bind_target_form`]（`where`／`filter` の
-//! 排他判定。[`super::update`] と共有）で対象行を確定したうえで、
-//! [`execute`] が単一行形は
-//! `engine::core::EngineCore::execute_bound_delete_in_session`
-//! （[`super::insert`]・[`super::update`] と同型のセッション対応エントリ）、
-//! 述語形は `execute_bound_predicate_delete_in_session`（Issue #1062）へ
-//! 委譲する。単一行形は `id` 疑似列以外の列を参照しないため
-//! `engine::sql::parser::BoundDelete` を直接構築するが、述語形は
-//! [`super::filter::bind_filter_where_predicates`]（`WHERE` 述語列を SQL 表層
-//! と同一の `WherePredicate` へ写像する。`content_hash` 一致のため必須）を
-//! 経由する。いずれも第 2 の実行器は作らない。
+//! - 入力: [`super::schema::DELETE_SCHEMA`] 検証済みの `table`／`where`（または `filter`）／
+//!   `operation_id`。`where`／`filter` の排他は [`super::dml_target::bind_target_form`] が判定する。
+//! - 実行: 単一行形は `execute_bound_delete_in_session`、述語形は
+//!   `execute_bound_predicate_delete_in_session`。述語形の `WHERE` は
+//!   [`super::filter::bind_filter_where_predicates`] で写像する（`content_hash` 一致に必須）。
+//! - 分割実行（`mode: "partitioned"`・`chunk`）は述語形のときだけ（`where` との併用は `42601`）。`VD001`／`VD002` は [`handle`] が 409 へ写像する。
+//! - 期待値条件 `if`（NOSQL-18。[`super::update`] と同じ契約）は追加の AND 条件で、不一致・
+//!   不存在・他テナント・不可視は同一の `deleted:0`。`partitioned` との併用は `42601`。
+//! - `returning`（NOSQL-22）は `gate.rs` 手順 5b の検査済みの投影を RETURNING 付き入口へ渡す。
 //!
-//! 分割実行修飾（`mode: "partitioned"`・`chunk`。Issue #1130・NOSQL-12・RECOVER-11）は
-//! `bind_target_form` の後で [`super::partitioned::parse_modifier`] が解析し、述語形
-//! （`filter`）のときだけ `EngineCore::execute_bound_partitioned_delete_in_session` へ委譲する
-//! （SQL 表層の `... PARTITIONED` と同一の共通本体。`where` との併用は `42601`）。
-//! `VD001`／`VD002` は [`handle`] が 409 と `data` 付き本文へ写像する。
-//!
-//! 期待値の条件 `if`（Issue #2098・NOSQL-18 ポインタ。[`super::update`] と同じ契約）は、対象行の指定に
-//! AND で加える追加条件として [`super::dml_target::bind_condition_predicates`] で束縛し、述語形の入口へ
-//! `[対象の述語] ++ [if の述語]` を渡す。従来の `id` 形に `if` が付くときは単一行の実行器が条件を持てない
-//! ため述語形の入口へ `id = n` の述語として流す。不一致・不存在・他テナント・不可視はいずれも `deleted:0`
-//! の同一応答で、`mode: "partitioned"` との併用は `42601`。
-//!
-//! テナントは `principal`（唯一の入口）からのみ導出する（`security.md` P0）。
-//!
-//! `operation_id` の欠落・`null`・空文字はいずれも「省略」として扱い、wire 層では拒否しない。
-//! 省略の可否は engine の `LedgerMode`（単一の真実源）が判定し、既定（任意）では台帳に
-//! 記録しない通常の書き込みとして成功し（応答本文に `operation_id` キーを含めない）、
-//! `--require-operation-id`（必須）では `23502` になる（Issue #2203・RECOVER-1・NOSQL-6
-//! ポインタ）。 同一
-//! `operation_id` への再送は台帳照合（TASK-101・RECOVER-10）により内容一致
-//! なら `23505`・不一致なら `22023` へ収束する（SQL 表層と同じ台帳キー空間
-//! `(tenant, table, operation_id)` を共有する。`insert.rs`／`update.rs` と
-//! 同じ契約）。
-//!
-//! [`execute`] は成功時 [`DeleteSuccess`] を返し、[`handle`] が
-//! [`encode_success_body`]（`{"deleted":<n>[,"operation_id":"<escaped>"]}`（`operation_id` は指定時のみ）。
-//! キー順固定・空白なし）を経由して `gate.rs` の `Op::Delete` アームへ
-//! ディスパッチ可能な応答バイト列へ写像する。他テナント所有 id・未存在 id
-//! はいずれも `deleted:0`・`200`（RLS-9。`execute_delete` のドキュメント
-//! 参照）。
-//!
-//! `returning` キー（Issue #2090・#2091・NOSQL-22）は `gate.rs` 手順 5b が検査した投影を
-//! [`handle`] が受け取り、各形の engine の RETURNING 付き入口（SQL 表層 `DELETE ... RETURNING`
-//! と同一の実行器）へ委譲する。成功本文の形は `encode_success_body_with_returning`。`filter` は `search` と同じ語彙
-//! （`or`・範囲比較・`in`・数値列を含む。Issue #1356）を `filter.rs` の
-//! `bind_filter_where_predicates` が SQL の述語形 `DELETE` と同一の構文形へ写像する
-//! （`ARRAY`／`JSON`／`JSONB` 列の `eq`／`ne`／`in` も受理する。Issue #1410）。
+//! テナントは `principal`（唯一の入口）からのみ導出する（`security.md` P0）。`operation_id` の
+//! 欠落・`null`・空文字は「省略」で、可否は engine の `LedgerMode` が判定する（必須なら `23502`）。
+//! 同一 `operation_id` の再送は台帳照合で内容一致なら `23505`・不一致なら `22023`。
+//! 成功本文は `{"deleted":<n>[,"operation_id":"<escaped>"]}`（[`encode_success_body`]）。
+//! 他テナント所有 id・未存在 id は `deleted:0`・`200`（RLS-9）。
 
 use std::fmt::Write as _;
 

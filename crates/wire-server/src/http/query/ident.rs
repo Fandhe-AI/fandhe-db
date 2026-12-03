@@ -1,27 +1,20 @@
 //! `POST /v1/query` の `table`／`aggregates[].column`（他 op でも共通に使う
-//! 識別子）の**形状**検証（Issue #768。TASK-175・NOSQL-4。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-175・`docs/spec/04-behavior/nosql-surface.md`
+//! 識別子）の**形状**検証（ポインタ: `docs/spec/04-behavior/nosql-surface.md`
 //! NOSQL-4）。
 //!
-//! SQL 表層の字句解析（`engine::sql::lexer::tokenize`）は識別子（`Token::Ident`）
-//! を「先頭が ASCII 英字または `_`、以降が ASCII 英数字または `_`」の語として
-//! 読む（それ以外の文字は字句解析自体が拒否する形状）。本モジュールは
-//! NoSQL 表層の JSON 文字列に対して同じ形状検査を行い、SQL 表層なら字句解析
-//! 段階で `42601` になる入力を NoSQL 表層でも同じ分類（`42601`）に落とす。
+//! SQL 表層の字句解析（`engine::sql::lexer::tokenize`）は識別子を「先頭が
+//! ASCII 英字または `_`、以降が ASCII 英数字または `_`」の語として読む。
+//! 本モジュールは NoSQL 表層の JSON 文字列に同じ形状検査を行い、SQL 表層なら
+//! 字句解析で `42601` になる入力を同じ分類（`42601`）に落とす。
 //!
-//! テーブル・列の実在確認（未知列 `22000`・テーブル不存在 `42P01`）は本
-//! モジュールの対象外——それらは engine 側（`resolve_aggregate_input`・
-//! `catalog::TableLookup`）が既存の SQL 経路と同一の判定を行う。ここでの
-//! 検査は「識別子として意味を持ちうる文字列か」だけを見る、形状の
-//! 事前フィルタである。
+//! テーブル・列の実在確認（未知列 `22000`・テーブル不存在 `42P01`）は対象外で、
+//! engine 側が SQL 経路と同一の判定を行う。ここは形状だけの事前フィルタである。
 //!
-//! `MAX_IDENTIFIER_LEN` は `engine::catalog` の同名の実装上限（`pub(crate)`
-//! のためクレート外から参照できない）と同じ値を採用する（この長さを超える
-//! 文字列は engine 側の `validate_identifier` を経由する DDL 上のテーブル・
-//! 列としては構造的に存在し得ないため、`Vec` 確保・schema 走査より前に
-//! `42601` で弾いてよい。JSON 文字列自体は `engine::json::MAX_JSON_STRING_CHARS`
-//! 〔1 MiB〕まで受理されうるため、この上限は untrusted な長大文字列を
-//! schema 突き合わせより前に打ち切る DoS 対策も兼ねる）。
+//! `MAX_IDENTIFIER_LEN` は `engine::catalog` の同名の実装上限（`pub(crate)` の
+//! ためクレート外から参照できない）と同じ値。これを超える文字列は DDL 上の
+//! 識別子として存在し得ないため、`Vec` 確保・schema 走査より前に `42601` で
+//! 弾く。JSON 文字列は `engine::json::MAX_JSON_STRING_CHARS`（1 MiB）まで
+//! 受理されうるので、untrusted な長大文字列の DoS 対策も兼ねる。
 
 /// `engine::catalog` の識別子長上限（`pub(crate)` のため値だけをここへ複製
 /// する。値がずれた場合の実害は「本来 engine 側で `22000`／`42P01` になる
