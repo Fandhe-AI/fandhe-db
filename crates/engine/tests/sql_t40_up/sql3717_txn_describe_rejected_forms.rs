@@ -4,7 +4,7 @@
 //! Describe・Execute）ごとに固定する結合テスト。簡易クエリの Execute をオラクルにする。
 //!
 //! `UPDATE ... FROM`（実表のみ）は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリの各入口も受理した。
-//! `DELETE ... USING`（実表のみ）も Issue #3828 で拡張クエリの各入口を受理した。`MERGE` は拡張クエリの各入口が固定文言の `0A000` のまま（受け皿は #3829）。残る形の受理は #3691。
+//! `MERGE`（実表のみ）も Issue #3829 で、`DELETE ... USING`（実表のみ）も Issue #3828 で拡張クエリの各入口を受理した（`MERGE` の Describe は共有 write txn から束縛する）。残る形の受理は #3691。
 //! DDL を積んでいない Tx・autocommit の Describe は従来どおり列を公告する。
 
 use std::sync::Arc;
@@ -92,6 +92,7 @@ const FORMS: &[&str] = &[
 
 /// `$n` を含む形（Describe(S) が束縛前の準備済み文を引く入口を通す）。
 const PARAM_FORMS: &[&str] = &[
+    "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET extra = $1 RETURNING t.id",
     "UPDATE t SET body = $1 FROM u WHERE t.id = u.id RETURNING t.id",
     "DELETE FROM t USING u WHERE t.id = u.id AND t.body = $1 RETURNING t.id",
 ];
@@ -125,10 +126,11 @@ fn simple_accepts(ddl: &str, sql: &str) -> bool {
     is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
 
-/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828。形ごとに 1 行で足す）。
+/// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829。形ごとに 1 行で足す）。
 fn extended_accepts(sql: &str) -> bool {
     (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
         || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
+        || sql.starts_with("MERGE INTO ")
 }
 
 /// 簡易クエリの結果（オラクル）を検査し、拡張クエリの各入口が返すべき結果を返す。簡易クエリが受理される組
@@ -418,7 +420,7 @@ fn describe_rejection_does_not_leak_other_tenants() {
     // 自分の表: 固定文言で、表名・テナント名を含まない。
     let (c, m) = {
         let (s, t) = begin_ddl(&core);
-        let prepared = parse(&core, &s, &t, FORMS[1]).expect("parse");
+        let prepared = parse(&core, &s, &t, FORMS[6]).expect("parse");
         coded(core.describe_prepared_in_txn(&s, &t, &prepared)).unwrap_err()
     };
     assert_eq!((c, m.as_str()), ("0A000", GENERIC));
