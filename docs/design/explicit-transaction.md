@@ -3400,7 +3400,7 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 
 - **テナント境界**: 候補列挙・元の走査は従来どおり `PolicyContext`。他テナントの同じキーの行は読まれず書かれず、他テナントの行の有無で応答が変わらない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3736_txn_merge.rs`（オラクル一致の行列・実効・SAVEPOINT・未コミットの不可視・トリガ・残る拒否・拡張クエリ・3 テナント）、`crates/wire-server/tests/wire_proto/sql3717_txn_describe_rejected_forms.rs`（簡易クエリの受理・複数文メッセージ）。更新した固定: `sql3717_txn_describe_rejected_forms.rs`（engine・wire）。
-- **対象外**: 中断（`57014`）の確認点の掃引・束縛ロールの行列・世代キャッシュの ROLLBACK 後再利用の KNN は未実装（受け皿は未作成。#3691 の関連）。ACL の対象・guarded の後は #3713。
+- **対象外**: 中断（`57014`）の確認点の掃引・束縛ロールの行列・世代キャッシュの ROLLBACK 後再利用の KNN は #3977 で固定した（下の「#3977 の実装記録」）。ACL の対象・guarded の後は #3713。
 
 ## #3816 の実装記録（ブートストラップ済みテナントの永続 DDL フラグを通した束縛ロールの拡張クエリ。SQL-80 のポインタ。親 #3696）
 
@@ -4035,3 +4035,22 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - テスト: `sql3736_txn_merge.rs` に部分クエリの行列（簡易・拡張）・絶対値・Describe と Execute の列・`$n`・SAVEPOINT・3 テナント・トリガの事前拒否を追加。`forms_that_stay_rejected_after_ddl` 系の `subquery-source` の行は、ビュー・matview・ルーチンを読む内側の行へ置き換えた。
 - PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`）。
 - **対象外**: matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` の内側・一時表・ビュー対象・ビュー元は #3691、ビューを読む内側は #3769、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## #3977 の実装記録（DDL 済みの Tx の `MERGE` の中断・束縛ロール・世代キャッシュの固定。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+- **実装は変えない**。#3736・#3829・#3972 の対象外に残っていた 3 種のテストを、新設の `sql3977_*` で固定した（束ね先 `sql_t40_up`）。実測が基準（同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx）と食い違う箇所は無かった。
+- **中断**（`sql3977_cancel.rs`）: UPDATE・DELETE・INSERT の WHEN 句と `RETURNING`・`USING OPERATION_ID` を含む `MERGE` を、DDL 済みの Tx で簡易・拡張クエリの両方から流す。
+  - 位置は、確認点の全位置・`InterruptScope` の poll の全位置・既に過ぎた期限。較正の総数は、元が数行の世界で確認点 28・poll 1（簡易・拡張とも同じ）、一致しない元の行を 1,100 行足した世界で確認点 2229・poll 3。大きい世界は位置が多いため、先頭・末尾と等間隔の位置だけを掃く。確認点の段別の内訳は取っていない。
+  - どの位置でも `57014`（確認点・期限は `statement timeout`、poll は `user request`）で、Tx は `Failed`（拡張クエリも同じ）、`ROLLBACK TO` で `InTransaction` へ戻り、行の probe は中断前と同じ。同じ operation id の `MERGE` を中断なしで再送すると、台帳の `23505` にならず通常どおり適用される（台帳に残骸が無い）。
+  - 結果は基準の世界と完全一致する。他テナントの行の有無では応答の種類が一致する。確認点の総数は他テナントの行を走査するぶん変わりうる（28 と 32）が、応答の中身には出ない。
+- **束縛ロール**（`sql3977_roles.rs`）: 主体（未束縛の運用者・運用者権限つきの束縛ロール・初期ロールの全権限・その運用者権限つき・ACL の対象）× 簡易・拡張 × 基準・DDL 済みを絶対値で固定する。
+  - 所有者相当は 4 主体とも簡易・拡張で受理（`MERGE 3`）。ACL の対象で `t` の全権限＋`u` の SELECT を持つ主体は、簡易は受理、拡張は DDL 済みの Tx で固定文言の `0A000`（#3818 の意図的な拒否）。
+  - 権限が足りない主体（UPDATE だけ・元の SELECT なし・付与なし・確定済みの `REVOKE`〔一部・全部〕の後）は、DDL の有無によらず簡易は `42501`（Tx は `Failed`）、拡張は Bind の段の `42501`（Tx は `InTransaction`）。UPDATE だけの付与は、UPDATE の句だけの `MERGE` を通す一方、INSERT・DELETE の句を含む文には広がらない。
+  - 同じ Tx の中の `REVOKE` は guarded で固定文言の `0A000`（拡張クエリは ACL の対象の一般の拒否が先に当たる）。基準（`REVOKE` を確定させた世界）は `42501`。どちらも拒否で古い権限で通らず、差は SQLSTATE だけ（受け皿 #3713）。ACL の対象が自分で DDL を積むと `42501`・`Failed` で、DDL 済みの Tx には届かない。
+- **世代キャッシュ**（`sql3977_cache_reuse.rs`）: トリガの無い公開のベクトル表を `MERGE`（UPDATE で `embedding` を書き換え・DELETE・INSERT）する。
+  - ROLLBACK の後に、同じ世代を再利用する別の書き込みを COMMIT しても、KNN の順位（絶対値）は取り消した行・並びを含まない。Tx を持ったままの間も別セッション・別テナントは確定済みの順位。`ROLLBACK TO` → COMMIT の後も `MERGE` の行は現れず、DDL の列だけが確定する。同じ Tx で作った表 `n` を ROLLBACK した後、別セッションが別のスキーマで同名の表を作っても、取り消した列・行・KNN の結果は出ない（Tx を一度も流さない世界と完全一致）。
+  - 変異確認（コミットしない。確認後に `src` を原本へ戻した）: `SqlArenaCache::lookup` の世代の一致判定を無効にすると、ケース A・B の 2 件が落ちる（ケース C のスキーマの固定は落ちない）。「書き込み txn 由来の読み取りへキャッシュを渡す」変異は取っていない。HNSW・スカラー索引のキャッシュは opt-in の core が要るため対象外（#3737 と同じ）。
+- **テナント境界**: 公開表の定義はテナント間で共有され、行だけがテナントごとに分かれる。bob・carol が同じ表・同じキーの行を持つ世界でも、alice の応答・件数・事後の行・KNN の順位は変わらず、他テナントの行は変わらない。
+- **注記**: `0A000` を含むテストには `intentional:`（#3818）・`tracked:`（#3713）を付けた（`rejection-pin-annotation.md` の D2）。
+- テスト: `sql3977_cancel.rs`・`sql3977_roles.rs`・`sql3977_cache_reuse.rs`（共通部品は `sql3977_common.rs`。入口・簡約表示は `sql3743_common.rs` を再利用）。
+- **対象外**: ビューの元は #3973、ビューを対象にする `MERGE` は #3976、トリガの発火は #3692、`EXPLAIN` は #3694、`removed`・`schema_changed` は #3533・#3782、ACL の対象・guarded は #3713。
