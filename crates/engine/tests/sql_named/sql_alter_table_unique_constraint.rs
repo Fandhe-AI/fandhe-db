@@ -309,11 +309,8 @@ fn add_unique_rejects_name_collision_with_existing_check() {
 }
 
 /// 明示名が既存の FOREIGN KEY 制約名と衝突すれば `42P07`（設計 F1。UNIQUE・
-/// CHECK・FOREIGN KEY はテーブル単位の名前空間を共有する。Cursor Bugbot 指摘・
-/// PR #1156: `alter_table_add_named_unique_constraint` の衝突検査が UNIQUE・
-/// CHECK のみを見ており FOREIGN KEY 名を占有名として扱っていなかったため、
-/// 衝突を検出できず後段の `validate_schema` で `Invalid`（`42601`）に丸められ
-/// 誤ったエラーコードが返っていた）。
+/// CHECK・FOREIGN KEY はテーブル単位の名前空間を共有する。衝突検査は FOREIGN KEY 名も
+/// 占有名として扱い、後段の `validate_schema` の `Invalid`（`42601`）に丸めない）。
 #[test]
 fn add_unique_rejects_name_collision_with_existing_foreign_key() {
     let (core, path) = new_core("alter-unique-name-collision-fk");

@@ -290,28 +290,20 @@ fn dispatched_dot_i8_length_mismatch_matches_scalar_semantics() {
     );
 }
 
-/// `isa::SimdKernel::dot_block4`（Issue #510・#511・TASK-156・CORE-14。行ブロック
-/// カーネル）が 1 行版 [`isa::SimdKernel::dot`] とビット同一であることを、
-/// 決定的シード RNG で dim 0..=129・768・1000・1536 を走査して検証する
-/// （ポインタ: `docs/design/dot-kernel-row-block.md`）。符号付きゼロ・微小値
-/// （`f32::MIN_POSITIVE` 近傍）を含む値集合もあわせて検証し、4 行それぞれで
-/// 独立した丸め誤差が生じないこと（1 行版と完全に同じ縮約経路を通ること）を
-/// 固定する。`isa::current().isa()` が実行時検出した ISA（本開発環境では
-/// x86_64 AVX2+FMA／AVX-512、aarch64 実機では Neon）で走るため、NEON 版
-/// （`neon_block4::dot_block4_neon`）の実行時ビット同一性の唯一の証跡は
-/// `.github/workflows/detect-features.yml` の `detect-apple` ジョブ（Apple
-/// Silicon 実機で本テストを実行）が担う。
+/// `isa::SimdKernel::dot_block4`（行ブロックカーネル）が 1 行版
+/// [`isa::SimdKernel::dot`] とビット同一であることを、決定的シード RNG で
+/// dim 0..=129・768・1000・1536 を走査して検証する
+/// （ポインタ: `docs/design/dot-kernel-row-block.md`）。
 ///
-/// dim>=[`isa::DOT_MULTI_ACC_MIN_DIM`]（768）でもこの契約は成立する
-/// （Issue #518）。`dot_block4` の intrinsics ブロックカーネル
-/// （`x86_block4`／`neon_block4`）自体は [`isa::dot_lanes_multi_acc`] へ
-/// 対応させていないが、`isa.rs::SimdKernel::dot_block4_impl` が
-/// dim>=[`isa::DOT_MULTI_ACC_MIN_DIM`] を「1 行版 `dot` を 4 回呼ぶ」既存の
-/// 非一様長フォールバックへ意図的に合流させているため、`CpuScalarProvider`
-/// と `ParallelSearchProvider`（`dot_block4` 経由）の Top-k が dim>=768 でも
-/// 食い違わない（`kernel.rs::dot` を共有する全 provider の Top-k 整合という
-/// 既存設計意図の維持。詳細は `docs/design/dot-kernel-multi-accumulator.md`
-/// 「Issue #518 追記」節参照）。
+/// - 値集合: 符号付きゼロ・微小値（`f32::MIN_POSITIVE` 近傍）を含め、4 行それぞれが
+///   1 行版と同じ縮約経路を通ること（独立した丸め誤差が出ないこと）を固定する。
+/// - 実行 ISA: `isa::current().isa()` が実行時検出したもの（x86_64 AVX2+FMA／
+///   AVX-512、aarch64 実機では Neon）。NEON 版の実行時ビット同一性の証跡は
+///   `.github/workflows/detect-features.yml` の `detect-apple` ジョブが担う。
+/// - dim>=[`isa::DOT_MULTI_ACC_MIN_DIM`]（768）: `dot_block4_impl` が「1 行版 `dot`
+///   を 4 回呼ぶ」フォールバックへ意図的に合流させるため、`CpuScalarProvider` と
+///   `ParallelSearchProvider` の Top-k が食い違わない
+///   （`docs/design/dot-kernel-multi-accumulator.md`）。
 #[test]
 fn dot_block4_matches_single_row_dot_bit_exact_across_dims() {
     let current_isa = isa::current().isa();
@@ -698,14 +690,10 @@ fn unsafe_is_confined_to_isa_module_with_safety_comments() {
 
     for path in &rs_files {
         let content = std::fs::read_to_string(path).expect("read source file");
-        // Issue #510: `isa/x86_block4.rs`（`isa.rs` の cfg(x86_64) サブモジュール）は
-        // `unsafe` を持たない safe fn のみで構成する契約（ADR
-        // `docs/design/simd-intrinsics-adoption.md` 決定 1）だが、それはこの検査を
-        // 弱める理由にはならない。`unsafe` を許すのは sealed トークン所持を根拠に
-        // 検証済みの `isa.rs` 本体のみとし、`isa/` 配下のサブモジュールへ `unsafe`
-        // が紛れ込んだ場合はこの検査で検出できるよう除外範囲を `isa.rs` 単体に限定
-        // する（codex-review 指摘対応。ディレクトリ一致による除外は
-        // `isa/x86_block4.rs` への `unsafe` 追加を無検査で通してしまうため撤回）。
+        // `unsafe` を許すのは sealed トークン所持を根拠に検証済みの `isa.rs` 本体のみ
+        // （ADR `docs/design/simd-intrinsics-adoption.md` 決定 1）。`isa/x86_block4.rs`
+        // 等のサブモジュールへの `unsafe` 混入を検出するため、除外範囲はディレクトリ
+        // ではなく `isa.rs` 単体に限る。
         let is_isa_module = path.file_name().and_then(|n| n.to_str()) == Some("isa.rs");
 
         if !is_isa_module {

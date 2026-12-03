@@ -65,7 +65,7 @@ fn sql1_pure_topk_matches_independent_exact_oracle() {
     ];
     for (id, emb) in &corpus {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -172,7 +172,7 @@ fn sql2_where_equality_excludes_non_matching_rows_without_under_fetch() {
     ];
     for (id, emb, lang) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -219,7 +219,7 @@ fn setup_multi_tenant_table(storage: &Storage) {
     ];
     for (id, tenant, visibility) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
@@ -320,7 +320,7 @@ fn sql4_hybrid_rrf_and_hybrid_syntax_forms_return_identical_topk() {
             None => Value::Null,
         };
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -430,7 +430,7 @@ fn sql4_hybrid_degrades_to_dense_only_when_no_visible_body_text() {
         .expect("create table");
     for (id, emb) in [(1u64, [1.0f32, 0.0]), (2, [0.0, 1.0])] {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -508,7 +508,7 @@ fn sql4_hybrid_tie_group_across_limit_boundary_is_deterministic() {
             None => Value::Null,
         };
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -608,7 +608,7 @@ fn select_star_projects_id_then_schema_column_order() {
         ))
         .expect("create table");
     // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+    // `pub(crate)` のため使えない。`tenant_id` は
     // `PolicyContext` から導出される）。
     let ctx =
         PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
@@ -647,12 +647,11 @@ fn select_star_projects_id_then_schema_column_order() {
     );
 }
 
-// --- Issue #56 レビュー指摘対応・codex P1: `decode_scalar_columns` の全列無条件
-// 確保を廃し、投影・WHERE フィルタ・hybrid 本文として必要な列だけを選択的に
-// 複製する設計への切り替え。本結合テストは `row_codec::scan_scalar_columns` の
-// 単体テスト（ポインタが `buf` 借用であること）を補完し、投影に無関係な巨大
-// `Text` 列を持つ可視行に対して、実際の SQL 実行結果（`SELECT id ...` が値を返す・
-// WHERE フィルタが投影に含まれない列でも正しく効く）が正しいことを確認する。
+// --- `decode_scalar_columns` は投影・WHERE フィルタ・hybrid 本文として必要な列だけを
+// 選択的に複製する。本結合テストは `row_codec::scan_scalar_columns` の単体テスト
+// （ポインタが `buf` 借用であること）を補完し、投影に無関係な巨大 `Text` 列を持つ
+// 可視行に対して、実際の SQL 実行結果（`SELECT id ...` が値を返す・WHERE フィルタが
+// 投影に含まれない列でも正しく効く）が正しいことを確認する。
 
 #[test]
 fn sql2_select_id_ignores_unprojected_large_text_column() {
@@ -665,8 +664,8 @@ fn sql2_select_id_ignores_unprojected_large_text_column() {
             vec![
                 ColumnDef::new("embedding", ColumnType::Vector(2), false),
                 ColumnDef::new("lang", ColumnType::Text, false),
-                // 投影にも WHERE 条件にも現れない大容量 Text 列。旧実装ではこの列も
-                // `on_visible_row` の走査ごとに無条件で `to_string()` 確保していた。
+                // 投影にも WHERE 条件にも現れない大容量 Text 列。`on_visible_row` の走査で
+                // 無条件に `to_string()` 確保されてはならない。
                 ColumnDef::new("bio", ColumnType::Text, false),
             ],
         ))
@@ -684,7 +683,7 @@ fn sql2_select_id_ignores_unprojected_large_text_column() {
     ];
     for (id, emb, lang) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
+        // `pub(crate)` のため使えない。`tenant_id` は
         // `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
