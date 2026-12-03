@@ -3951,3 +3951,23 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **残る拒否**: ビュー経由 #3769、具体化経路・再帰 CTE・CTE を入力にする JOIN #3776、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は親 #3694 の残形、`USING PLAN` 検索の VERBOSE は受け皿が未起票（要対応事項）。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらず構文の段で `0A000`。
 - **テスト**: `sql_t40_up/sql3775_txn_explain_verbose.rs`（DDL × 形の行列で基準の世界と一致、write txn 読み取り、固定文言の拒否、`ROLLBACK TO`、別セッション・他テナントへの不可視）。
 - **未検証**: 拡張クエリの Describe・wire の psql 形・中断（`57014`）の掃引・PG17 照合は本 PR では追加していない。
+
+## #3776 の実装記録（DDL 済みの Tx での具体化経路・再帰 CTE・CTE を入力にする JOIN の読み取りと `EXPLAIN [ANALYZE]`。SQL-80・SQL-75・SQL-76・SQL-62・SQL-35 のポインタ。親 #3694）
+
+- **着手時の実測（見立て）**: 実装前のコード上の拒否点は、具体化経路・再帰 CTE が `explain_target_allowed`・`post_ddl_read_allowed`（素の `SELECT`）・`run_cte_explain_in`、CTE／派生表を入力にする JOIN が `run_join_explain` の `Writer` の腕と `join_explain_node`。実装後の探索実測では、次の形がすべて受理され、読み取り元は write txn（CTE の本文は同じ Tx で足した列・作った表を読む）。
+
+  | 形 | 素の SELECT | `EXPLAIN` | `EXPLAIN ANALYZE` | `EXPLAIN (VERBOSE)` |
+  | ---- | ---- | ---- | ---- | ---- |
+  | インライン CTE・派生表 | 受理（従来） | 受理（従来） | 受理（従来） | 受理（#3775） |
+  | 具体化 CTE（LIMIT 等で強制・集計） | 受理 | 受理 | 受理 | `0A000` 固定 |
+  | 再帰 CTE（UNION ALL・UNION） | 受理 | 受理 | 受理 | `0A000` 固定 |
+  | CTE／派生表を入力にする JOIN | 受理（従来） | 受理 | 受理 | `0A000` 固定 |
+
+- **D1（素の SELECT と EXPLAIN の足並み）**: 受理は共有の述語 `post_ddl_materialized_cte_allowed`（`BufferedView` の origin が `MaterializedCte` で本文が `Scan`・`Aggregate`・`RecursiveCte`）1 つで決め、素の最上位 `SELECT`（`post_ddl_top_level_read_allowed`）と `EXPLAIN [ANALYZE]`（`explain_target_allowed`）が共有する。`INSERT ... SELECT` の内側（`post_ddl_insert_select_inner_allowed`）には開かない。ビュー・matview・集計窓関数・集合返却関数の `BufferedView` は偽のまま。
+- **D2（VERBOSE）**: 具体化経路・再帰 CTE・CTE 入力つき JOIN の `EXPLAIN (VERBOSE)` は入口（`explain_target_is_cte_route`）で固定文言の `0A000` にする。受け皿は親 #3694。
+- **D3（読み取り元）**: `EXPLAIN` 側は `ExplainReadSource::Writer` を最後まで運び、本文の結果列の導出は `describe_parsed_in_session_src(.., writer)`、再帰 CTE の計画入力（`recursive_cte_plan_inputs`・`describe_recursive_cte`）にも `writer` を足した。素の再帰 CTE の実行側の事前検証は `writer` を `None` で呼び、重ね見（`execute_sql_in_txn` が張る区間）で write txn のスキーマを読む。同じ Tx で足した列・作った表を読む再帰 CTE を探索実測し、基準の世界と一致した（`sql3776_txn_explain_cte.rs`）。`ReadSource` の trait は変えていない。
+- **D4（表示差）**: 集計・走査の `access_path` は write txn 上では全走査で表示される（V4）。比較は `visible_bitmap_cache` を `full_scan` に正規化し、それ以外は無加工で比べる（sql3721・sql3775 と同じ流儀）。
+- **V4**: write txn の読み取り源は `snapshot()` が `None` で、世代キャッシュの経路は構造的に使われない。ROLLBACK の後に同じ世代が再利用されても別セッションに漏れないことをテストで固定した。
+- **拒否の注記**: 受理に変えた形を拒否として固定していた既存テストは origin/main には無く、付け替えは不要だった（該当なし）。残る拒否の固定は新テストに `tracked: #3694`（VERBOSE）・`#3769`（ビュー）・`#3693`（`removed`）を付けた。
+- **テスト**: `sql_t40_up/sql3776_txn_explain_cte.rs`（DDL × 形 × 文の行列で基準の世界と一致、行・件数の絶対値、`42P01`、拡張クエリの Describe・Execute、`ROLLBACK TO` と積み直し、別セッション・他テナント・SCHEMA の同名、世代の再利用、期限切れ `57014`）、`wire_proto/sql3776_txn_explain_cte.rs`（簡易クエリの psql 形・暗黙 Tx）。
+- **未検証・対象外**: 他テナントとの全面的な越境行列（alice・bob・carol の public 同キー含む）は代表形のみ、PG17 実機照合は #3694、`guarded`・`schema_changed` の Tx は既存のゲートに任せ追加テストなし。ビュー・matview を含む形は #3769、`removed` は #3693、`schema_changed` は #3700、guarded は #3713。

@@ -256,8 +256,12 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
 /// - `UPDATE ... FROM`・`DELETE ... USING`（受け皿は #3694）・`MERGE`（#3533。独自の read txn を開く）
-/// - 具体化経路・再帰 CTE（#3533。本文の結果列の導出が確定済みスナップショットを要する）
-/// - `EXPLAIN (VERBOSE)` 全般（`output:` の列導出〔Describe〕が確定済みカタログを引く。#3533）
+/// - ビュー・matview を含む形（#3769）
+/// - 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN の `EXPLAIN (VERBOSE)`（#3776 の対象外。受け皿は #3694）
+///
+/// 具体化経路・再帰 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte` の具体化 CTE）と、CTE・派生表を入力にする JOIN は
+/// Issue #3776 で受理する（[`post_ddl_materialized_cte_allowed`]。素の `SELECT` と判定を共有する）。結果列の導出・走査分類は
+/// 共有 write txn から行う。
 ///
 /// `EXPLAIN INSERT ... SELECT` は、内側が本体と同じ判定（[`post_ddl_read_allowed`]）を通り、かつ `EXPLAIN SELECT` 側の
 /// 判定も通る形だけ受理する（Issue #3722。2 つの積なので本体より広がらない。内側の形は #3695 で
@@ -281,7 +285,35 @@ fn explain_target_allowed(t: &crate::sql::allowlist::ExplainTarget, analyze: boo
         | ExplainTarget::Scan(_)
         | ExplainTarget::Join(_)
         | ExplainTarget::SetOperation(_) => true,
-        ExplainTarget::Cte(v) => !matches!(v.main, CteExplainMain::Buffered(_)),
+        ExplainTarget::Cte(v) => match &v.main {
+            CteExplainMain::Buffered(view) => post_ddl_materialized_cte_allowed(view),
+            _ => true,
+        },
+    }
+}
+
+/// DDL を積んだ Tx で、具体化経路・再帰 CTE（`BufferedView` の origin が `MaterializedCte`）を write txn 上で
+/// 導出・評価してよい形か（Issue #3776。SQL-75・SQL-80・SQL-35 のポインタ）。最上位の素の `SELECT`
+/// （[`post_ddl_top_level_read_allowed`]）と `EXPLAIN [ANALYZE]`（[`explain_target_allowed`]）が共有する唯一の述語で、
+/// 「`EXPLAIN X` は X が受理される場合に限る」を保つため 2 か所に別の判定を持たない。本文が `Scan`・`Aggregate`・
+/// `RecursiveCte` の具体化 CTE だけを `true` にし、ビュー・matview・集計窓関数・集合返却関数の `BufferedView` は
+/// `false`（受け皿は #3769 ほか。fail-closed）。
+fn post_ddl_materialized_cte_allowed(view: &crate::sql::allowlist::ValidatedBufferedView) -> bool {
+    matches!(view.origin, BufferedOrigin::MaterializedCte)
+        && matches!(
+            view.body.as_ref(),
+            Statement::Scan(_) | Statement::Aggregate(_) | Statement::RecursiveCte(_)
+        )
+}
+
+/// CTE・派生表を入力にする JOIN、または具体化経路・再帰 CTE の `EXPLAIN` 対象か（Issue #3776）。
+/// `EXPLAIN (VERBOSE)` の `output:` 導出が未結線の形を、入口で固定文言の `0A000` に倒すために使う。
+fn explain_target_is_cte_route(t: &crate::sql::allowlist::ExplainTarget) -> bool {
+    use crate::sql::allowlist::{CteExplainMain, ExplainTarget};
+    match t {
+        ExplainTarget::Join(v) => v.cte_inputs.is_some(),
+        ExplainTarget::Cte(v) => matches!(v.main, CteExplainMain::Buffered(_)),
+        _ => false,
     }
 }
 
@@ -317,9 +349,11 @@ fn explain_allowed_after_ddl_inner(
         // 受理は SELECT 系と述語形 UPDATE/DELETE のみ。`USING PLAN` 検索・結合系 DML は未結線のため
         // 入口で固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。
         ParsedSql::ExplainVerbose(inner) => match &**inner {
+            // CTE・派生表を入力にする JOIN と具体化経路・再帰 CTE の VERBOSE は未結線（#3776 の対象外。受け皿は #3694）。
             ParsedSql::Statement(Statement::Explain(t)) => {
                 target_ok(t)
                     && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
+                    && !explain_target_is_cte_route(t)
             }
             ParsedSql::ExplainDml(d) => dml_ok(d),
             _ => false,
@@ -714,8 +748,9 @@ pub(super) fn check_extended_copy_after_drop(
 /// DDL を積んだ Tx で、読み取り文 `stmt` を write txn 上で束縛・評価してよい形か（Issue #3548）。最上位の読み取りと、
 /// `INSERT ... SELECT` の内側 SELECT が同じ判定を共有する（判定を 2 か所に持たない）。許可するのは `USING PLAN`
 /// を持たない `Select`・`Aggregate`・`Scan`・`Join`・`SetOperation` と、ルーチンを呼ばない `ConstSelect`。
-/// それ以外（再帰 CTE・評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN`）は
-/// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。`removed`・`schema_changed` の判定は
+/// それ以外（評価後射影形ビュー・集合返却関数・matview・ルーチン呼び出し・`USING PLAN`）は
+/// 確定済みカタログや独自の read txn を読むため `false`（受け皿は #3533）。具体化 CTE・再帰 CTE は最上位だけが
+/// [`post_ddl_top_level_read_allowed`] で受理する（#3776）。`removed`・`schema_changed` の判定は
 /// 呼び出し元が行う。
 fn post_ddl_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
@@ -785,6 +820,8 @@ pub(super) fn check_post_ddl_ctas_inner(
 fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> bool {
     match stmt {
         Statement::Select(v) if v.using_plan().is_some() => true,
+        // Issue #3776: 具体化経路・再帰 CTE。`INSERT ... SELECT` の内側には開かない（本関数は最上位専用）。
+        Statement::BufferedView(v) => post_ddl_materialized_cte_allowed(v),
         other => post_ddl_read_allowed(session, other),
     }
 }
