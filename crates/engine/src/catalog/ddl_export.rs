@@ -278,6 +278,7 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "function_deps_by_dependee",
     "function_deps_by_function",
     "matview_entities",
+    "matview_generation_entities",
     "matview_generation_counter",
     "matview_unique_validity",
     "key_index_registry",

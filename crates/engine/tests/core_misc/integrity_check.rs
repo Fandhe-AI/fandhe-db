@@ -118,6 +118,22 @@ fn corrupt(path: &Path, f: impl FnOnce(&redb::WriteTransaction)) {
     w.commit().expect("raw commit");
 }
 
+/// matview `view` の現行の世代の行表名（`matview_rows/{view}/{世代}`）。世代は製品側の払い出しなので決め打ちせず、
+/// 素の redb の表一覧から接頭辞で探す（結合テストからは `pub(crate)` の部品を呼べない。Issue #3937）。
+fn matview_rows_name(path: &Path, view: &str) -> String {
+    let db = Database::open(path).expect("raw open");
+    let r = db.begin_read().expect("read");
+    let prefix = format!("matview_rows/{view}/");
+    let mut found: Vec<String> = r
+        .list_tables()
+        .expect("list")
+        .map(|h| redb::TableHandle::name(&h).to_string())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    assert_eq!(found.len(), 1, "exactly one generation of rows: {found:?}");
+    found.remove(0)
+}
+
 /// `table` の `tenant` の最初の行（キーの rowid と値）。
 fn first_row(path: &Path, table: Rows, tenant: &str) -> (u64, Vec<u8>) {
     let db = Database::open(path).expect("raw open");
@@ -1195,7 +1211,8 @@ fn materialized_view_rows_are_checked() {
     }
     let healthy = verify(&path);
     assert!(healthy.findings.is_empty(), "{:?}", healthy.findings);
-    let mv_def = TableDefinition::<(&[u8], u64), &[u8]>::new("matview_rows/parent_codes");
+    let rows_name = matview_rows_name(&path, "parent_codes");
+    let mv_def = TableDefinition::<(&[u8], u64), &[u8]>::new(&rows_name);
     let (key, value) = {
         let db = Database::open(&path).expect("raw open");
         let r = db.begin_read().expect("read");
@@ -1263,12 +1280,11 @@ fn build_matview_db(label: &str) -> (std::path::PathBuf, CleanupGuard) {
 #[test]
 fn missing_materialized_view_rows_table_is_detected_from_the_definition() {
     let (path, _g) = build_matview_db("integrity-matview-missing");
+    let rows_name = matview_rows_name(&path, "parent_codes");
     assert!(verify(&path).findings.is_empty());
     corrupt(&path, |w| {
-        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(
-            "matview_rows/parent_codes",
-        ))
-        .expect("drop matview rows");
+        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(&rows_name))
+            .expect("drop matview rows");
     });
     let report = verify(&path);
     assert_eq!(report.total(FindingKind::RowStoreMissing), 1);
@@ -1283,14 +1299,13 @@ fn missing_materialized_view_rows_table_is_detected_from_the_definition() {
 #[test]
 fn never_populated_materialized_view_is_not_reported_missing() {
     let (path, _g) = build_matview_db("integrity-matview-unpopulated");
+    let rows_name = matview_rows_name(&path, "parent_codes");
     corrupt(&path, |w| {
         // 実体化済みの文脈（メタ行）と行表を消す: 一度も populate されていない状態と同じ。
-        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(
-            "matview_rows/parent_codes",
-        ))
-        .expect("drop rows");
+        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(&rows_name))
+            .expect("drop rows");
         w.delete_table(TableDefinition::<(&str, &[u8]), &[u8]>::new(
-            "matview_entities",
+            "matview_generation_entities",
         ))
         .expect("drop meta");
     });
@@ -1301,12 +1316,11 @@ fn never_populated_materialized_view_is_not_reported_missing() {
 #[test]
 fn materialized_view_rows_table_of_wrong_type_is_a_format_mismatch_error() {
     let (path, _g) = build_matview_db("integrity-matview-format");
+    let rows_name = matview_rows_name(&path, "parent_codes");
     corrupt(&path, |w| {
-        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(
-            "matview_rows/parent_codes",
-        ))
-        .expect("drop rows");
-        w.open_table(TableDefinition::<u8, u8>::new("matview_rows/parent_codes"))
+        w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(&rows_name))
+            .expect("drop rows");
+        w.open_table(TableDefinition::<u8, u8>::new(&rows_name))
             .expect("replace rows");
     });
     let report = verify(&path);
@@ -1317,4 +1331,118 @@ fn materialized_view_rows_table_of_wrong_type_is_a_format_mismatch_error() {
     );
     assert_eq!(report.total(FindingKind::RowStoreMissing), 0);
     assert!(!report.is_consistent());
+}
+/// 行表 `from` の全エントリを行表 `to` へ複製する（古い世代・非正規の世代・定義の無い実体の残置を再現する）。
+fn copy_rows_table(path: &Path, from: &str, to: &str) {
+    let db = Database::open(path).expect("raw open");
+    let entries: Vec<(Vec<u8>, u64, Vec<u8>)> = {
+        let r = db.begin_read().expect("read");
+        let t = r
+            .open_table(TableDefinition::<(&[u8], u64), &[u8]>::new(from))
+            .expect("source rows");
+        t.iter()
+            .expect("iter")
+            .map(|e| {
+                let (k, v) = e.expect("entry");
+                let (ctx, i) = k.value();
+                (ctx.to_vec(), i, v.value().to_vec())
+            })
+            .collect()
+    };
+    let w = db.begin_write().expect("raw write");
+    {
+        let mut t = w
+            .open_table(TableDefinition::<(&[u8], u64), &[u8]>::new(to))
+            .expect("target rows");
+        for (ctx, i, v) in &entries {
+            t.insert((ctx.as_slice(), *i), v.as_slice()).expect("copy");
+        }
+    }
+    w.commit().expect("raw commit");
+}
+
+#[test]
+fn matview_rows_of_a_stale_or_non_canonical_generation_are_orphans_reported_by_name_only() {
+    let (path, _g) = build_matview_db("integrity-matview-stale-generation");
+    let current = matview_rows_name(&path, "parent_codes");
+    // 現行の世代ではない世代・10 進の正規形でない世代の行表。どちらも定義に対応しない孤児。
+    copy_rows_table(&path, &current, "matview_rows/parent_codes/999999");
+    copy_rows_table(&path, &current, "matview_rows/parent_codes/0999");
+    let report = verify(&path);
+    assert_eq!(report.total(FindingKind::OrphanRowStore), 2);
+    assert!(report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::OrphanRowStore)
+        .all(|f| f.table.as_deref() == Some("parent_codes")));
+    // 孤児の行は監査の対象にしない（現行の世代の行だけが読まれる）。
+    assert_eq!(report.total(FindingKind::RowUndecodable), 0);
+    assert!(!report.is_consistent());
+}
+
+#[test]
+fn matview_rows_of_a_dropped_definition_are_orphans() {
+    let (path, _g) = build_matview_db("integrity-matview-no-definition");
+    let current = matview_rows_name(&path, "parent_codes");
+    copy_rows_table(&path, &current, "matview_rows/ghost/1");
+    copy_rows_table(&path, &current, "matview_rows/ghost");
+    let report = verify(&path);
+    assert_eq!(report.total(FindingKind::OrphanRowStore), 2);
+}
+
+#[test]
+fn a_healthy_database_from_before_generations_has_no_findings() {
+    // 世代の導入前の DB（定義が v1・実体が旧レイアウト）は、#3938 が帰属させるまで「帰属待ち」で、
+    // 孤児としても欠落としても報告しない。素の redb の操作で旧形式へ戻す。
+    let (path, _g) = build_matview_db("integrity-matview-pre-generation");
+    let current = matview_rows_name(&path, "parent_codes");
+    copy_rows_table(&path, &current, "matview_rows/parent_codes");
+    let db = Database::open(&path).expect("raw open");
+    let w = db.begin_write().expect("raw write");
+    {
+        let defs = TableDefinition::<&str, &[u8]>::new("materialized_views");
+        let mut t = w.open_table(defs).expect("defs");
+        let v2 = t
+            .get("parent_codes")
+            .expect("get")
+            .expect("def")
+            .value()
+            .to_vec();
+        // v2 は `[2][populated][generation u64][version u64]` + 本体。v1 は `[1][populated]` + 本体。
+        let mut v1 = vec![1u8, v2[1]];
+        v1.extend_from_slice(&v2[18..]);
+        t.insert("parent_codes", v1.as_slice()).expect("v1");
+    }
+    {
+        let gen_meta = TableDefinition::<(&str, &[u8]), &[u8]>::new("matview_generation_entities");
+        let legacy = TableDefinition::<(&str, &[u8]), &[u8]>::new("matview_entities");
+        let moved: Vec<(Vec<u8>, u64)> = {
+            let t = w.open_table(gen_meta).expect("gen meta");
+            t.iter()
+                .expect("iter")
+                .map(|e| {
+                    let (k, v) = e.expect("entry");
+                    let count = u64::from_le_bytes(v.value()[9..17].try_into().expect("count"));
+                    (k.value().1[8..].to_vec(), count)
+                })
+                .collect()
+        };
+        let mut t = w.open_table(legacy).expect("legacy meta");
+        for (ctx, count) in &moved {
+            let mut v = vec![1u8];
+            v.extend_from_slice(&count.to_le_bytes());
+            t.insert(("parent_codes", ctx.as_slice()), v.as_slice())
+                .expect("legacy meta row");
+        }
+    }
+    w.delete_table(TableDefinition::<(&[u8], u64), &[u8]>::new(&current))
+        .expect("drop generation rows");
+    w.delete_table(TableDefinition::<(&str, &[u8]), &[u8]>::new(
+        "matview_generation_entities",
+    ))
+    .expect("drop generation meta");
+    w.commit().expect("raw commit");
+    drop(db);
+    let report = verify(&path);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }

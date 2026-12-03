@@ -7,7 +7,7 @@
 //! [`mark_index_valid_for_materialized_contexts_in_txn`] で「有効」を書く（#3862）。`REFRESH ... CONCURRENTLY` の
 //! 適格判定（`concurrent_refresh_eligible_in_txn`。#3864）が実行者の文脈について [`read_unique_validity`] で読む。
 //!
-//! 保存形式: キーは実体メタ表と同じ (matview 名, [`ContextKey`] のバイト列)。値は v1 の
+//! 保存形式: キーは (matview 名, [`ContextKey`] のバイト列)（世代つきメタとは別表。関門は現行の世代のメタの存在。Issue #3937）。値は v1 の
 //! `[版 u8][件数 u32][各: 索引名 str, 列数 u32, 列名 str × 列数]`。載せるのは「有効」のエントリだけで、
 //! 無効は欠落で表す。
 //!
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use redb::{ReadableTable, TableDefinition};
 
 use super::{
-    corrupt, decode_index_def, push_count, push_str, ContextKey, Reader, MATVIEW_ENTITY_META_TABLE,
+    corrupt, decode_index_def, entity_location, push_count, push_str, ContextKey, Reader,
     MAX_COLUMN_COUNT, MAX_IDENTIFIER_LEN, MAX_MATVIEW_CONTEXTS, MAX_RELATION_KEY_LEN,
     MAX_UNIQUE_CONSTRAINTS,
 };
@@ -100,10 +100,17 @@ fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
     }
 }
 
-/// 同じ文脈の実体メタがあるか（点 `get` で存在だけを見る。decode はしない）。
+/// 同じ文脈の、現行の世代の実体メタがあるか（点 `get` で存在だけを見る。decode はしない）。
+/// 世代が進んだ後に新しい世代のメタが無い文脈・世代 0（未帰属）は無い扱い＝ Invalid（fail-closed。Issue #3937）。
 fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> Result<bool> {
-    match src.open_table(MATVIEW_ENTITY_META_TABLE) {
-        Ok(t) => Ok(t.get((name, key.as_bytes()))?.is_some()),
+    // 定義の破損（`CorruptSchema`）は「確かめ済みでない」と読む（この関数の `Err` は I/O エラーだけ）。
+    let loc = match entity_location::resolve_in(src, name) {
+        Ok(entity_location::Resolved::At(loc, _)) => loc,
+        Ok(_) | Err(CatalogError::CorruptSchema(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match src.open_table(entity_location::GENERATION_ENTITY_META_TABLE) {
+        Ok(t) => Ok(t.get((name, loc.meta_key(key).as_slice()))?.is_some()),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -275,23 +282,27 @@ pub(crate) fn mark_index_valid_for_materialized_contexts_in_txn(
         return Ok(());
     }
     let name = def.table.as_str();
+    // 現行の世代のメタを持つ文脈だけを対象にする（範囲は (名前, 世代) の接頭辞で閉じる。世代 0 は何もしない）。
+    let entity_location::Resolved::At(loc, _) = entity_location::resolve_in(write_txn, name)?
+    else {
+        return Ok(());
+    };
     let contexts = {
-        let table = match ReadSource::open_table(write_txn, MATVIEW_ENTITY_META_TABLE) {
+        let table = match ReadSource::open_table(
+            write_txn,
+            entity_location::GENERATION_ENTITY_META_TABLE,
+        ) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let mut out: Vec<Vec<u8>> = Vec::new();
-        for entry in table.range::<(&str, &[u8])>((name, &[][..])..)? {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
-            let (key, _) = entry?;
-            let (n, ctx) = key.value();
-            if n != name {
-                break;
-            }
-            if out.len() >= MAX_MATVIEW_CONTEXTS {
-                return Err(corrupt("too many materialized view entities"));
-            }
+        let raw = entity_location::collect_meta_keys(&table, name, Some(loc.generation()), || {
+            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)
+        })?;
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(raw.len());
+        for r in &raw {
+            let ctx = entity_location::context_of_generation_key(r)
+                .ok_or_else(|| corrupt("invalid materialized view entity metadata"))?;
             out.push(ctx.to_vec());
         }
         out

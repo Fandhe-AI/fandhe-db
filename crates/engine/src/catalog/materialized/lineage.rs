@@ -3,7 +3,8 @@
 //!
 //! 役割: 定義 blob（形式 v2）の固定位置に持つ 2 つの値を、払い出し・読み書き・旧形式の写像まで 1 モジュールに
 //! 閉じる。世代は実体の系列の識別子（専用の単調カウンタから払い出す）、版は世代の中の
-//! `REFRESH ... WITH DATA` の番号。本 Issue は値を持たせて払い出すだけで、実体のキーへの組み込み（#3937）・
+//! `REFRESH ... WITH DATA` の番号。#3936 は値を持たせて払い出すだけだった。実体のキーへの組み込みと読み取りの限定（#3937）は
+//! [`super::entity_location`] が [`read_lineage_in`] で世代・版を引いて結線した。
 //! 旧形式の移行（#3938）・REFRESH での版の更新（#3943）・世代の更新（#3948）は後続が [`store_lineage_in_txn`] 等で結線する。
 //!
 //! 名前の注意: ここでいう世代は、表単位の `table_generation`（`bump_table_generation_in_txn`）や
@@ -103,7 +104,6 @@ pub(super) fn decode_v2_fields(raw: &[u8]) -> Result<MatviewLineage> {
 }
 
 /// 格納 blob から世代・版を読む。v1 は 0・0（未帰属）。未知の形式・短い値・範囲外は `CorruptSchema`。
-#[cfg_attr(not(test), allow(dead_code))] // 結線は #3937・#3938 が行う
 pub(crate) fn lineage_of_bytes(bytes: &[u8]) -> Result<MatviewLineage> {
     match bytes.first().copied() {
         Some(FORMAT_V1) => Ok(MatviewLineage {
@@ -121,7 +121,6 @@ pub(crate) fn lineage_of_bytes(bytes: &[u8]) -> Result<MatviewLineage> {
 }
 
 /// `src` のスナップショットで matview `name` の世代・版を読む。定義が無ければ `None`。
-#[cfg_attr(not(test), allow(dead_code))] // 結線は #3937 が行う
 pub(crate) fn read_lineage_in<R: ReadSource>(
     src: &R,
     name: &str,
