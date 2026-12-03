@@ -1,53 +1,23 @@
-//! `POST /v1/query`（`op: "insert"`）で commit 成功直後に panic した場合、
-//! HTTP 応答境界ガード（RECOVER-5 (3)。`crate::http::conn::build_outcome` の
-//! `engine::recovery::commit_boundary::ResponseBoundaryGuard`。codex-review
-//! P1 指摘対応・PR #829）が、`catch_unwind` による通常の `500` への縮退を
-//! 構造的に防ぎ、必ずプロセス終了へ倒すことを検証する層 A 結合テスト。
+//! `POST /v1/query`（`op: "insert"`）で commit 成功直後に panic した場合、HTTP 応答
+//! 境界ガード（RECOVER-5 (3)。`crate::http::conn::build_outcome` の
+//! `engine::recovery::commit_boundary::ResponseBoundaryGuard`）が `catch_unwind` に
+//! よる通常の `500` への縮退を防ぎ、必ずプロセス終了へ倒すことを検証する層 A 結合
+//! テスト。注入点は `crate::fault_injection::maybe_panic_after_http_insert_commit`
+//! （`tests/wire_fault_injection_cli.rs` の SQL wire 版と対になる構成）。
 //!
-//! 注入点は `crate::fault_injection::maybe_panic_after_http_insert_commit`
-//! （`crate::http::query::insert::execute` の commit 成功直後から呼ばれる。
-//! `tests/wire_fault_injection_cli.rs`（SQL wire 版。Issue #705）と対になる
-//! 構成）。
+//! 2 系統のテストが観測境界を分担する。
+//! - [`post_commit_panic_during_http_insert_aborts_instead_of_downgrading_to_500`]:
+//!   実バイナリを `--surface nosql --fault-inject post-commit-panic` で起動する。
+//!   `main.rs::run_server` が導入する `fail_fast` の panic hook（TASK-99・RECOVER-8）
+//!   が unwind 前に `abort()` するためガードには到達せず、プロセス終了へ倒れる
+//!   end-to-end の回帰だけを検出する（ガード自体は判別しない）。
+//! - [`subprocess_post_commit_panic_during_http_insert_aborts_without_fail_fast_installed`]:
+//!   ガード自体を判別する側。`fail_fast::install`／`install_panic_hook` を呼ばずに
+//!   production ルータを自己再実行の子プロセス（`current_exe()` を
+//!   `--exact <テスト名> --test-threads=1` で起動）で動かす。
 //!
-//! ## 2 系統のテストが分担する観測境界（重要）
-//!
-//! - [`post_commit_panic_during_http_insert_aborts_instead_of_downgrading_to_500`]
-//!   は**実バイナリ**（`CARGO_BIN_EXE_wire-server`）を `--surface nosql
-//!   --fault-inject post-commit-panic` で子プロセス起動する。しかし `main.rs::
-//!   run_server` は起動時に無条件で `engine::recovery::fail_fast::install`
-//!   （TASK-99・RECOVER-8）を導入しており、その panic hook は unwind **前**に
-//!   `std::process::abort()` する。したがってこの経路では
-//!   `ResponseBoundaryGuard`・`build_outcome` の `catch_unwind` のいずれにも
-//!   実際には到達せず（`fail_fast` が先に介入する）、本テストは「実バイナリの
-//!   end-to-end 挙動として commit 後 panic が確実にプロセス終了へ倒れる」
-//!   ことの回帰は検出するが、**`ResponseBoundaryGuard` 自体の効果は判別しない**
-//!   （`fail_fast` を外しても・`ResponseBoundaryGuard` を外しても同じ結果になる。
-//!   実際に本 Issue 実装時に手動で確認済み）。
-//! - [`subprocess_post_commit_panic_during_http_insert_aborts_without_fail_fast_installed`]
-//!   が `ResponseBoundaryGuard` 自体を判別する側。`fail_fast::install`／
-//!   `engine::recovery::panic_hook::install_panic_hook` のいずれも呼ばない
-//!   （Rust 既定の panic hook のまま）状態で、production ルータ（`wire_server::
-//!   http::router::Router`）を **同一テストバイナリ内**（`std::env::current_exe()`
-//!   を `--exact <このテスト名> --test-threads=1` で自己再実行する子プロセス）
-//!   で起動する。これは codex-review P1 指摘が対象とする「`fail_fast` を
-//!   導入しないライブラリ利用」を直接再現し、`crates/engine/src/recovery/
-//!   commit_boundary.rs` の `subprocess_panic_after_commit_and_finish_returns_
-//!   still_aborts_within_response_boundary` 等と同型の手法（libtest 自身の
-//!   `catch_unwind` すら `ResponseBoundaryGuard` の unwind 中 Drop が先回りする
-//!   ことの実証）を HTTP 接続ハンドラの `catch_unwind`（`crate::http::conn::
-//!   handle_connection_with`）に対して適用する。
-//!
-//! HTTP 表層は RECOVER-6（緊急応答の同期送出）をまだ実装していないため
-//! （`docs/design/nosql-insert-mapping.md`「対象外」節参照）、いずれのテストも
-//! 検証するのは RECOVER-5 の安全性側（commit 後 panic が「通常応答へ縮退して
-//! 処理を継続する」経路を通らずプロセス終了へ倒れること）のみである。
-//! クライアント側は完全な応答を受け取らずに接続断のみを観測する。
-//!
-//! `--fault-inject`・`fault_injection::arm` はいずれも feature `fault-injection`
-//! 限定（`crates/wire-server/Cargo.toml`）。`make lint`／`make test` は
-//! `--all-features` のため CI でも常にコンパイル・実行される（既定ビルド側の
-//! `--fault-inject` 拒否契約は既存の `tests/wire_fault_injection_cli.rs` が
-//! 検査済みであり、本ファイルは feature 有効時のみ意味を持つため二重化しない）。
+//! HTTP 表層は RECOVER-6 を未実装（`docs/design/nosql-insert-mapping.md`「対象外」節）
+//! のため、検証は RECOVER-5 の安全性側のみ。`--fault-inject` は feature `fault-injection` 限定。
 
 #![cfg(feature = "fault-injection")]
 

@@ -1,36 +1,23 @@
-//! `POST /v1/query`（`op: aggregate`）の写像（NOSQL-4・NOSQL-5。Issue #768・
-//! #769）が、pg wire 経由の集計テスト `wire_aggregate.rs`（TASK-168・
-//! SQL-13・SQL-14）と**同一の seed**・**同一の手計算オラクル**に対して
-//! 同じ契約で振る舞うことを検証する層 A 結合テスト（Issue #770。対象
-//! ビヘイビア TASK-177・NOSQL-4・NOSQL-5。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-177・`docs/spec/04-behavior/nosql-surface.md` NOSQL-4・NOSQL-5・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-13・SQL-14・
-//! `docs/spec/04-behavior/rls.md` RLS-7・RLS-8）。
+//! `POST /v1/query`（`op: aggregate`）の写像（NOSQL-4・NOSQL-5）が、pg wire 経由の
+//! 集計テスト `wire_aggregate.rs`（TASK-168・SQL-13・SQL-14）と**同一の seed**・
+//! **同一の手計算オラクル**に対して同じ契約で振る舞うことを検証する層 A 結合テスト
+//! （対象ビヘイビア TASK-177・NOSQL-4・NOSQL-5。ポインタ: `docs/spec/04-behavior/` の
+//! nosql-surface.md・sql-surface.md SQL-13・SQL-14・rls.md RLS-7・RLS-8）。
 //!
-//! ファイル名の `4_5` は NOSQL-4・NOSQL-5 の双方を対象にすることを表す
-//! （既存の `nosql<N>_<topic>.rs` 慣例の拡張）。
+//! 個別の受理・拒否契約は `nosql4_aggregate.rs`／`nosql5_group_by.rs` が固定しているため
+//! 再検証せず、`wire_aggregate.rs` の seed（3 テナント × Public 1 行＋Private 2 行）を
+//! **そのまま複製**し、(a) 同一 `Arc<EngineCore>` 上の SQL テキスト実行
+//! （`response::encode` 経由の JSON 本文）とのバイト単位パリティ、(b) `wire_aggregate.rs`
+//! が固定した手計算オラクル値との一致、の 2 点で両表層が同一の集計契約に従うことを確認する。
+//! 固定値は手計算（`wire_aggregate.rs` で公開済みの値）のみを使い、engine 実装を読み直して
+//! 再計算しない。
 //!
-//! `nosql4_aggregate.rs`／`nosql5_group_by.rs` との役割分担: 既存 2 ファイルは
-//! それぞれ独自の小さな seed で個別の受理・拒否契約を広く固定している。
-//! 本ファイルはそれらを再検証しない。代わりに `wire_aggregate.rs` の seed
-//! （3 テナント × Public 1 行＋Private 2 行）を**そのまま複製**し、(a) 同一
-//! `Arc<EngineCore>` 上の SQL テキスト実行（`response::encode` 経由の JSON
-//! 本文）とのバイト単位パリティ、(b) `wire_aggregate.rs` が固定した手計算
-//! オラクル値との一致、の 2 点を通して pg wire・NoSQL 両表層が同一の集計
-//! 契約に従うことを確認する。
-//!
-//! オラクル方針: 固定値は本ファイル内の手計算（`wire_aggregate.rs` で既に
-//! 公開済みの値）のみを使い、engine 実装を読み直して再計算しない。
-//!
-//! RLS 注意: `wire_aggregate.rs` の seed は tenant-a・tenant-b それぞれが
-//! 自身の Private 行（id=11／id=12）を持つ。wire ログインが導出する
-//! `PolicyContext` は `Public` ＋ 自テナント `Private`（RLS-11・TASK-195・
-//! read-your-writes。`crate::auth::verify` 参照）であるため、SQL オラクルも
-//! `with_visibilities(tenant, [Public, Private])` で実行する
-//! （`nosql4_aggregate.rs`／`nosql5_group_by.rs` の `ctx_for` と同型）。
-//! tenant-a／tenant-b は COUNT=4、tenant-c（自テナント Private 行なし）は
-//! COUNT=3 になる。`tenant_a_and_b_see_own_private_row_but_not_each_others`
-//! が最初にこの整合を自己検査する。
+//! RLS 注意: `wire_aggregate.rs` の seed は tenant-a・tenant-b がそれぞれ自身の Private 行
+//! （id=11／id=12）を持つ。wire ログインの `PolicyContext` は `Public` ＋ 自テナント
+//! `Private`（RLS-11・TASK-195。`crate::auth::verify` 参照）のため、SQL オラクルも
+//! `with_visibilities(tenant, [Public, Private])` で実行する。tenant-a／tenant-b は
+//! COUNT=4、tenant-c（自テナント Private 行なし）は COUNT=3 になる。
+//! `tenant_a_and_b_see_own_private_row_but_not_each_others` が最初に整合を自己検査する。
 
 use crate::common;
 use crate::http_common;

@@ -1,52 +1,23 @@
-//! HTTP-2（要求行・ヘッダのフレーミング）の層 A 結合テスト（Issue #748・
-//! TASK-173）。`wire_server::http::listener::accept_loop_with_limiter`
-//! （production 入口。内部で `wire_server::http::conn::PlaceholderRouter` を
-//! 固定で使う）をリスナーとして起動し、`std::net::TcpStream` で生バイトを
+//! HTTP-2（要求行・ヘッダのフレーミング）の層 A 結合テスト（TASK-173。対象ビヘイビア
+//! HTTP-2, HTTP-11）。`wire_server::http::listener::accept_loop_with_limiter`
+//! （production 入口。`PlaceholderRouter` 固定）をリスナーとして起動し、生バイトを
 //! 送受信して外形契約を検証する。
 //!
-//! 各パーサの内部契約（境界値・個々の拒否理由）は
-//! `crates/wire-server/src/http/request.rs`・`headers.rs` 自身の `#[cfg(test)]`
-//! が固定済み（`pub(crate)` の内部 API を直接呼べる）。本ファイルはそれを
-//! 「TCP 経由で 1 往復すると HTTP ステータス＋`wire_code` の JSON 応答が
-//! 返り接続が閉じる」という外形まで含めて検証する（`tests/http_common/mod.rs`
-//! のモジュール doc 参照）。
+//! 各パーサの内部契約は `src/http/request.rs`・`headers.rs` 自身の `#[cfg(test)]` が固定済み。
+//! 本ファイルは 1 往復で JSON 応答が返り接続が閉じる外形を検証する。
 //!
-//! 対応: TASK-173（ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア HTTP-2,
-//! HTTP-11）。
-//!
-//! ## PR #812 codex-review 指摘（P2）への対応
-//!
-//! - 余剰本文／パイプライン 2 本目の判定
-//!   （<https://github.com/Fandhe-AI/vector-db/pull/812#discussion_r4030428050>）:
-//!   production の `read_body`（`crates/wire-server/src/http/conn.rs`）は
-//!   要求の頭の読み取り時点で本文の先頭が residual として同時に届いた場合に
-//!   限り宣言長超過を検知する。TCP がどこで頭と本文を分割するかは外部から
-//!   制御できないため、同じ入力でも「超過拒否」（08P01・独自の拒否文言）と
-//!   「宣言長ぶんちょうど読み切ってルータへ到達」（`PlaceholderRouter` の
-//!   固定応答も 08P01）のどちらに転ぶかが決定的ではない。両分岐とも
-//!   `ErrorClass::ProtocolViolation`（`crates/wire-server/src/http/status.rs`）
-//!   へ写像され status／wire_code は一致するため、本ファイルの該当 2 ケースは
-//!   両方の分岐を許容する形で status／wire_code のみを固定し「単一応答で
-//!   接続が閉じる」ことを主張する形へ改めた。余剰拒否そのものの決定的検証は
-//!   `crates/wire-server/src/http/conn.rs` 内の単体テスト
-//!   `rejects_body_longer_than_declared_content_length_within_head_buffer`
-//!   （`read_body` へ超過 residual を直接与え、この分岐に限っては当該関数が
-//!   I/O を行わないため split 非依存で決定的）が既に担っている
-//!   （`read_body`／`residual` は `pub(crate)` ですらない private 関数・
-//!   フィールドのため、本ファイル〔`tests/` 配下の結合テスト＝別クレート
-//!   扱い〕からは到達できず、この既存の内部単体テストへ分離する以上のことは
-//!   できない）。
-//! - 要求行の異常以外は完全な要求を送る
-//!   （<https://github.com/Fandhe-AI/vector-db/pull/812#discussion_r4030428059>）:
-//!   `assert_malformed_request_line` の各ケースを、検証対象の異常（要求行）
-//!   以外は `Content-Type: application/json`・`Content-Length: 0`・終端まで
-//!   含む完全な要求へ揃えた。あわせて、拒否応答の `message` が
-//!   [`REQUEST_LINE_FRAME_ERROR_MESSAGE`]（要求行パーサ自身の拒否によって
-//!   のみ出る文言）であることも固定する。これにより、要求行の検証が万一
-//!   緩んでも「ヘッダ未完了の EOF による偶発的な同一 wire_code」
-//!   （`message` は `"invalid request"`）や「ルータへ到達してしまった」
-//!   （`message` は [`ROUTER_PLACEHOLDER_MESSAGE`]）と区別できずテストが
-//!   素通りする事態を防ぐ。
+//! - 余剰本文／パイプライン 2 本目: `read_body` は頭の読み取り時点で本文先頭が residual
+//!   として同時に届いた場合に限り宣言長超過を検知する。TCP の分割は制御できず、
+//!   「超過拒否」と「宣言長ちょうど読み切ってルータへ到達」（固定応答も 08P01）の
+//!   どちらに転ぶかは決定的でない。両分岐とも `ErrorClass::ProtocolViolation` へ写像され
+//!   status／wire_code は一致するため、そこだけを固定し「単一応答で接続が閉じる」ことを
+//!   主張する。決定的検証は `conn.rs` の単体テスト
+//!   `rejects_body_longer_than_declared_content_length_within_head_buffer` が担う
+//!   （`read_body`／`residual` は private で結合テストから届かない）。
+//! - 要求行の異常以外は完全な要求を送り、拒否応答の `message` が
+//!   [`REQUEST_LINE_FRAME_ERROR_MESSAGE`]（要求行パーサ自身の拒否でのみ出る文言）で
+//!   あることも固定する。ヘッダ未完了の EOF（`"invalid request"`）やルータ到達
+//!   （[`ROUTER_PLACEHOLDER_MESSAGE`]）による偶発的な同一 wire_code と区別するため。
 
 use std::time::Duration;
 
@@ -97,7 +68,7 @@ fn accepts_empty_body_with_content_length_zero() {
 /// `PlaceholderRouter` の固定応答文言
 /// （[`http_common::ROUTER_PLACEHOLDER_MESSAGE`]）とは異なる。この 3 者を
 /// 区別することで「要求行が本当にパーサ自身によって拒否されたか」を
-/// 固定できる（モジュール doc の codex-review 指摘対応節を参照）。
+/// 固定できる。
 const REQUEST_LINE_FRAME_ERROR_MESSAGE: &str = "invalid message frame";
 
 /// `raw`（検証対象の異常を含む要求行 1 行ぶん。終端の扱いはケースごとに
@@ -321,16 +292,12 @@ fn rejects_body_shorter_than_declared_content_length() {
 ///
 /// production の `read_body`（`crate::http::conn`）は、要求の頭の読み取り
 /// 時点で本文の先頭（residual）として宣言長を超えるバイト列が同時に届いた
-/// 場合に限って超過を検知する。頭と本文がどこで分割されて `read` されるかは
-/// OS の TCP 実装に委ねられ外部から制御できないため、この 2 分岐
-/// （「超過拒否」か「宣言長ぶんちょうど読み切ってルータへ到達」か）は
-/// 決定的ではない。いずれの分岐でも `ErrorClass::ProtocolViolation` へ
-/// 写像され status／wire_code は一致する（モジュール doc の codex-review
-/// 指摘対応節を参照。余剰拒否そのものの決定的検証は
-/// `crate::http::conn` 内の単体テストへ分離済み）ため、ここでは
-/// status／wire_code の一致と、`parse_single_response` が保証する「応答が
-/// ちょうど 1 個で、その後 EOF になる」ことのみを固定する。keep-open でも、
-/// サーバー側の判断だけで応答＋クローズへ到達することを確認する。
+/// 場合に限って超過を検知する。頭と本文の分割は OS の TCP 実装に委ねられ、
+/// 「超過拒否」か「宣言長ちょうど読み切ってルータへ到達」かは決定的でない。
+/// いずれの分岐でも `ErrorClass::ProtocolViolation` へ写像され status／wire_code
+/// は一致するため、ここでは status／wire_code の一致と、`parse_single_response`
+/// が保証する「応答がちょうど 1 個で、その後 EOF になる」ことのみを固定する。
+/// keep-open でも、サーバー側の判断だけで応答＋クローズへ到達することを確認する。
 #[test]
 fn rejects_body_longer_than_declared_content_length() {
     let addr = listener();
@@ -379,14 +346,11 @@ fn response_is_connection_close_even_with_keep_alive_request_header() {
 ///
 /// 2 本目の要求バイト列は 1 本目の `Content-Length` から見れば境界の無い
 /// 余剰バイトそのものであり、`rejects_body_longer_than_declared_content_length`
-/// と同じ「読み取りの分割が OS 依存で決定不能」な事情を持つ（1 本目の本文
-/// ちょうどの直後に 2 本目の要求行が続くため、サーバーは高い確率で「本文が
-/// 宣言長を超えている」と即時検知するが、分割によっては 1 本目の本文
-/// ちょうどまでしか同時に届かず `PlaceholderRouter` へ到達する場合もある。
-/// いずれの分岐でも status／wire_code は 400／08P01 で一致する〔モジュール
-/// doc の codex-review 指摘対応節を参照〕）。「応答はちょうど 1 個（2 本目は
-/// 解釈されない）」ことは `parse_single_response` の不変条件
-/// （`Content-Length` と本文の一致・`Connection: close`）そのものが保証する
+/// と同じ「読み取りの分割が OS 依存で決定不能」な事情を持つ（サーバーは高い
+/// 確率で本文超過を即時検知するが、分割によっては `PlaceholderRouter` へ到達する
+/// 場合もあり、いずれも status／wire_code は 400／08P01 で一致する）。「応答は
+/// ちょうど 1 個（2 本目は解釈されない）」ことは `parse_single_response` の
+/// 不変条件（`Content-Length` と本文の一致・`Connection: close`）が保証する
 /// ため、ここでは単一応答＋接続終了のみを固定する。
 #[test]
 fn pipelined_second_request_is_not_interpreted() {

@@ -1,19 +1,17 @@
 //! NoSQL 表層の述語形 `update`／`delete`（`filter` 非空）が `--max-dml-affected-rows`
-//! （Issue #997）の影響行数上限を超えたとき、`54000`／HTTP 413・副作用ゼロ・台帳
-//! 未記録で fail-closed に終わることを固定する結合テスト（Issue #1202。ポインタ:
-//! NOSQL-12・RLS-10 (a)・RLS-9・RECOVER-10・ERR-2）。
+//! の影響行数上限を超えたとき、`54000`／HTTP 413・副作用ゼロ・台帳未記録で
+//! fail-closed に終わることを固定する結合テスト（ポインタ: NOSQL-12・RLS-10 (a)・
+//! RLS-9・RECOVER-10・ERR-2）。
 //!
 //! ## 役割分担（重複再検証をしない）
 //!
-//! - `crates/engine/tests/sql_predicate_dml_exec.rs`: engine 側の上限判定
-//!   （`EngineCore::with_dml_limits` 経由の `54000`・副作用ゼロ）の担当
-//! - `crates/wire-server/tests/wire_dml_limits_cli.rs`: CLI フラグ解析の外形確認の担当
-//! - `crates/wire-server/tests/nosql12_update_delete.rs`: NoSQL update／delete の
-//!   基本契約（上限なし）の担当
+//! - `crates/engine/tests/sql_predicate_dml_exec.rs`: engine 側の上限判定（`54000`・副作用ゼロ）
+//! - `crates/wire-server/tests/wire_dml_limits_cli.rs`: CLI フラグ解析の外形確認
+//! - `crates/wire-server/tests/nosql12_update_delete.rs`: 基本契約（上限なし）
 //! - 本ファイル: 上限が NoSQL 表層（HTTP ルータ経由）まで届くこと（層 A:
-//!   インプロセス）と、実バイナリの CLI フラグからも届くこと（層 B）を固定する。
-//!   加えて RLS-10 (a) との交差（他テナントの一致行が上限判定に算入されず、応答が
-//!   他テナント行の有無で変化しないこと）を、応答バイト列の同一性で固定する。
+//!   インプロセス）と、実バイナリの CLI フラグからも届くこと（層 B）、加えて
+//!   RLS-10 (a) との交差（他テナントの一致行が上限判定に算入されず、応答が他テナント行
+//!   の有無で変化しないこと）を応答バイト列の同一性で固定する。
 //!
 //! 層 A（A1〜A6）: A1 超過は 413／`54000`、A2 副作用ゼロ・再送しても `54000`
 //! （台帳未記録なら 409／`23505` にならない）、A3 ちょうど上限は成功、A4 単一行形

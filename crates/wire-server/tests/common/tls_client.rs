@@ -106,30 +106,22 @@ fn algorithm_identifier(oid: &[u8]) -> Vec<u8> {
     sequence(&[&tlv(0x06, oid)])
 }
 
-/// 実際に CA が署名した葉証明書の DER（16 進）。codex-review P2 指摘
-/// （Issue #1088）への対応: [`build_ed25519_leaf_certificate_der_with_
-/// signature_algorithm`] が組む手組み証明書は `signatureValue` が全 0 の
-/// プレースホルダで、README/ADR が案内する「RSA/ECDSA CA 署名済み葉証明書」
-/// を実際には代表していなかった。本定数は次のコマンドでオフラインに
-/// 生成した本物の署名済み DER で、リポジトリはこの DER のみを保持し
-/// CA 秘密鍵は生成後に破棄済み（本テスト資産に秘密鍵は含まれない）。
+/// 実際に CA が署名した葉証明書の DER（16 進）。
+/// [`build_ed25519_leaf_certificate_der_with_signature_algorithm`] が組む手組み
+/// 証明書は `signatureValue` が全 0 のプレースホルダで、README/ADR が案内する
+/// 「RSA/ECDSA CA 署名済み葉証明書」を代表しない。本定数はオフラインで生成した
+/// 本物の署名済み DER で、CA 秘密鍵は生成後に破棄済み（秘密鍵は含まない）。
 ///
-/// - 葉の鍵ペア: [`RFC8032_TEST1_SEED`]（Ed25519。SPKI はテスト全体で
-///   共有する既存の鍵材料と同一）
-/// - CA: 使い捨ての P-256 鍵で自己署名した検証専用ルート（`openssl req
-///   -x509 -newkey ec:<(openssl ecparam -name prime256v1)`）
-/// - 葉証明書: 上記 CA が `openssl x509 -req -sha256` で署名（P-256 鍵 +
-///   SHA-256 のため signatureAlgorithm は `ecdsa-with-SHA256` になる）
-/// - validity は既存の手組み証明書と同じ 2016〜2040 年の UTCTime 窓
-///   （`-not_before 20160801121924Z -not_after 20401231235959Z`）
+/// - 葉の鍵ペア: [`RFC8032_TEST1_SEED`]（Ed25519）
+/// - CA: 使い捨ての P-256 鍵で自己署名した検証専用ルート
+/// - 葉証明書: CA が `openssl x509 -req -sha256` で署名（signatureAlgorithm は
+///   `ecdsa-with-SHA256`）
+/// - validity: 2016〜2040 年の UTCTime 窓
 ///
-/// `crates/wire-server/src/tls/x509.rs` のモジュール doc が明記すると
-/// おり本サーバーは `signatureValue` の暗号学的検証をスコープ外とする
-/// （発行者鍵の検証はクライアントの責務）ため、この DER は「サーバーの
-/// 判定を変える」ためではなく「README/ADR が示す構成の葉証明書を実際に
-/// 生成し、パーサ・PLUS 交換が現実の CA 署名済み証明書の形状（実サイズの
-/// ECDSA 署名・subjectKeyIdentifier/authorityKeyIdentifier 拡張・非空の
-/// issuer/subject 等）でも通ることを検証する」ために使う。
+/// 本サーバーは `signatureValue` の暗号学的検証をスコープ外とする
+/// （`crates/wire-server/src/tls/x509.rs`）。この DER は、現実の CA 署名済み
+/// 証明書の形状（実サイズの ECDSA 署名・SKI/AKI 拡張・非空の issuer/subject）でも
+/// パーサ・PLUS 交換が通ることの検証に使う。
 const CA_SIGNED_ECDSA_SHA256_LEAF_CERTIFICATE_DER_HEX: &str = "3082013d3081e3a00302010202144455c282ee68a52c2bbec19a7df78840e079502e300a06082a8648ce3d04030230123110300e06035504030c07746573742d6361301e170d3136303830313132313932345a170d3430313233313233353935395a30163114301206035504030c0b746573742d697373756572302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511aa3423040301d0603551d0e041604145b27aa5589179770e47575b162a1ded97b8bfc6d301f0603551d23041830168014a3289f875b9f22d9ee38da932b312d83619a718a300a06082a8648ce3d0403020349003046022100804e11eb54191ed9cc75c71dcebe115db09caf38549d95a4ba8282f2e0ec6736022100848bf89d55fb6f4100abbd42d023259ccee9fcbdb03d7bc48fd190a9b2a73db4";
 
 /// [`CA_SIGNED_ECDSA_SHA256_LEAF_CERTIFICATE_DER_HEX`] をデコードした

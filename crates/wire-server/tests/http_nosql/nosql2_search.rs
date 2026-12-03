@@ -1,27 +1,21 @@
-//! `POST /v1/query`（`op: search`）の実行結線（NOSQL-2。Issue #764）が、
-//! SQL 表層と同一の precision fail-closed 契約（SEARCH-9）・RLS 暗黙適用
-//! （RLS-7）で振る舞うことを検証する層 A 結合テスト（対象ビヘイビア
-//! TASK-186・NOSQL-2・SEARCH-9・RLS-7。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-186・`docs/spec/04-behavior/nosql-surface.md` NOSQL-2・
-//! `docs/spec/04-behavior/search.md` SEARCH-9・
-//! `docs/spec/04-behavior/rls.md` RLS-7）。
+//! `POST /v1/query`（`op: search`）の実行結線（NOSQL-2）が、SQL 表層と同一の
+//! precision fail-closed 契約（SEARCH-9）・RLS 暗黙適用（RLS-7）で振る舞うことを
+//! 検証する層 A 結合テスト（対象ビヘイビア TASK-186・NOSQL-2・SEARCH-9・RLS-7。
+//! ポインタ: `docs/spec/04-behavior/` の nosql-surface.md・search.md・rls.md）。
 //!
-//! `nosql2_search_binding.rs`（Issue #763）との役割分担: 既存ファイルは
-//! `bind_search` の束縛規則（schema 依存の投影・フィルタ・ランキング組み立て）
-//! を SQL 表層の等価形とバイト単位で比較する単体テスト。本ファイルはそれを
-//! 再検証せず、**実行結線後**の応答（`200 OK`／`row_count`／`row_code`）・
-//! precision の空集合応答・RLS 非漏えいを、`nosql4_5_aggregate_wire_parity.rs`
-//! と同じ方式（同一 `Arc<EngineCore>` 上の SQL テキスト実行
-//! `execute_sql_in_session` → `response::encode` をオラクルとするバイト単位
-//! パリティ）で固定する。
+//! `nosql2_search_binding.rs` は `bind_search` の束縛規則を SQL 表層の等価形と
+//! バイト単位で比較する単体テスト。本ファイルはそれを再検証せず、**実行結線後**の
+//! 応答（`200 OK`／`row_count`／`row_code`）・precision の空集合応答・RLS 非漏えいを、
+//! `nosql4_5_aggregate_wire_parity.rs` と同じ方式（同一 `Arc<EngineCore>` 上の SQL
+//! テキスト実行 `execute_sql_in_session` → `response::encode` をオラクルとする
+//! バイト単位パリティ）で固定する。
 //!
 //! `plan` 指定は `wire_using_plan.rs` と同じ決定的スタブ（`DeterministicEmbedder`・
-//! `StubLlmClient`）を注入し、実 Ollama・実埋め込みサービスへの疎通は行わない
-//! （TASK-110 と同じくスコープ外）。
+//! `StubLlmClient`）を注入し、実 Ollama・実埋め込みサービスへの疎通は行わない。
 //!
-//! RLS 注意（`nosql4_5_aggregate_wire_parity.rs` と同じ誤コピー防止）: wire
-//! ログインが導出する `PolicyContext` は常に `PolicyContext::new`（Public
-//! のみ）であるため、SQL オラクルも `wire_scoped_ctx` を使う。
+//! RLS 注意: wire ログインが導出する `PolicyContext` は常に `PolicyContext::new`
+//! （Public のみ）であるため、SQL オラクルも `wire_scoped_ctx` を使う
+//! （`nosql4_5_aggregate_wire_parity.rs` と同じ誤コピー防止）。
 
 use crate::common;
 use crate::http_common;
@@ -797,11 +791,9 @@ fn undefined_table_rejects_with_42p01_before_exclusivity_check() {
 }
 
 /// 未知テーブル＋`mode` 値不正（`plan` 指定）は `42P01` が `22000` より
-/// 優先される（cursor[bot] 指摘対応・PR #827。テーブル解決より先に `mode`
-/// リテラルを解析すると、テーブル未存在＋ mode 値不正の要求で `42P01` より
-/// 先に `22000` が確定してしまう既存回帰。`vector` 指定検索（`bind_search`
-/// がテーブル解決後に `mode` を解析する）と同じ優先順位を `plan` 指定検索
-/// でも保証する）。
+/// 優先される（テーブル解決より先に `mode` リテラルを解析すると `22000` が先に
+/// 確定してしまう。`vector` 指定検索〔`bind_search` がテーブル解決後に `mode` を
+/// 解析する〕と同じ優先順位を `plan` 指定検索でも保証する）。
 #[test]
 fn undefined_table_rejects_with_42p01_before_invalid_mode_on_plan_path() {
     let (core, _guard) = new_core_seed();
@@ -841,9 +833,8 @@ fn vector_and_plan_both_present_rejects_with_42601() {
 
 /// `vector`・`plan` 両方指定に加えて `mode`（不正な識別子形状ではなく
 /// 未知リテラル）まで併指定しても、排他違反 `42601` が `mode` 解析失敗
-/// （`22000`）より優先される（codex-review P1 指摘・PR #827。修正前は
-/// `execute` の `plan_present` 分岐内でローカルな `mode` 解析が排他判定
-/// より先に走り `22000` を誤って返していた）。
+/// （`22000`）より優先される（`execute` の `plan_present` 分岐内のローカルな
+/// `mode` 解析は排他判定より後に走る）。
 #[test]
 fn vector_and_plan_both_present_with_invalid_mode_still_rejects_with_42601() {
     let (core, _guard) = new_core_seed();
@@ -855,8 +846,7 @@ fn vector_and_plan_both_present_with_invalid_mode_still_rejects_with_42601() {
 }
 
 /// `vector`・`plan` 両方指定に加えて `plan` が長さ上限を超えていても、
-/// 排他違反 `42601` が長さ超過（`54000`）より優先される（同上・codex-review
-/// P1 指摘・PR #827）。
+/// 排他違反 `42601` が長さ超過（`54000`）より優先される。
 ///
 /// 実装の上限値（engine 側の非 `pub` 定数）は転記せず、以下の 2 点だけを
 /// 満たす長さで代表させる: (1) 単体で `plan` を渡した場合に実際に長さ超過
@@ -909,10 +899,9 @@ fn explain_with_vector_is_accepted_and_routed_to_explain_handler() {
 }
 
 /// `vector` と `plan` を両方指定した要求に `explain: true` を伴っても、
-/// `explain` 専用の分類（`plan` のみ指定時は NOSQL-10・Issue #765 の
-/// `explain::handle` へ委譲）ではなく、本来の排他違反 `42601` が優先される
-/// （cursor[bot] 指摘・PR #827。`execute` が排他判定を `explain` 判定より
-/// 先に行う順序の回帰）。
+/// `explain` 専用の分類（`plan` のみ指定時は NOSQL-10 の `explain::handle` へ
+/// 委譲）ではなく、本来の排他違反 `42601` が優先される（`execute` は排他判定を
+/// `explain` 判定より先に行う）。
 #[test]
 fn vector_and_plan_both_present_with_explain_still_rejects_with_42601() {
     let (core, _guard) = new_core_seed();
@@ -923,13 +912,11 @@ fn vector_and_plan_both_present_with_explain_still_rejects_with_42601() {
     assert_eq!(http_common::wire_code_of(&resp), "42601", "resp={resp:?}");
 }
 
-/// `plan` + `explain: true` は NOSQL-10（Issue #765）の結線により
-/// `super::explain::handle` へ委譲される（`0A000` の未実装扱いではない。
-/// この検証は本ファイル作成時点〔PR #827〕でまだ NOSQL-10 が未着手だった
-/// 前提の回帰。マージ後は `nosql10_explain.rs` が実装済みの契約を検証する
-/// 単一の情報源であり、本テストはプランナー未注入の `core` でも
-/// `explain` 判定が LLM I/O より前に完結し `query_planner`／`embedder`
-/// 未注入エラー〔`XX000`〕として一貫して拒否されることのみを確認する
+/// `plan` + `explain: true` は NOSQL-10 の結線により `super::explain::handle` へ
+/// 委譲される（`0A000` の未実装扱いではない）。実装済みの契約は `nosql10_explain.rs`
+/// が検証する単一の情報源であり、本テストはプランナー未注入の `core` でも `explain`
+/// 判定が LLM I/O より前に完結し `query_planner`／`embedder` 未注入エラー〔`XX000`〕
+/// として一貫して拒否されることのみを確認する
 /// （`nosql10_explain.rs::explain_true_without_planner_fails_closed_with_xx000`
 /// と同じ core 構成での重複確認）。
 #[test]

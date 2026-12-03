@@ -3942,3 +3942,12 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **注記の切り替え**: 受理に変わった形は新しい挙動へ更新して `tracked: #3697` を外した。拒否のまま残す形（結果列の型が変わる文・共有 `$n`・版なしの autocommit・型の食い違いの行列）は `intentional: docs/design/explicit-transaction.md`（本節）へ切り替えた。
 - **PG17 照合**: 本 PR では実行していない（未検証）。期待値は #3815 の実測表を使った。
 - **対象外**: COMMIT の後の autocommit（版なし）の再計画（上の表の意図的な拒否。Bind で揃える要否はオーナー判断）、簡易クエリの整数リテラルの TEXT 列への代入キャスト（受け皿は未定で、起票はユーザー判断）、`ON CONFLICT` の修飾あり・なしの差と `RETURNING` 句の `$n`（#3697）、ENUM を列型にする `ALTER COLUMN TYPE`（#3714）、拒否のまま残る形の Describe(S) を PG17 のように成功させること（意図的）、宣言 int8 の値を TEXT 列へ置換するときの正規化（宣言つき Parse の既存挙動）。
+
+## #3775 の実装記録（DDL 済みの Tx での `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
+
+- **結線**: `core/explain_verbose_exec.rs` の `verbose_lines` が `writer`（DDL 済みの明示 Tx の共有 write txn）を受け取り、`output:` の列導出を write txn から読む。SELECT 系は Describe の writer 経路（`describe_parsed_in_session_src`）、述語形 `UPDATE`・`DELETE` の `RETURNING` は `dml_table_schema(InTxn)` と同じ写像。autocommit・DDL を積んでいない Tx は `writer` が `None` で従来どおり確定済みカタログを読む。
+- **入口のゲート**: `txn_ddl.rs` の VERBOSE の判定は、SELECT 系（`USING PLAN` の検索を除く）と述語形 `UPDATE`・`DELETE` だけを受理する。それ以外は固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` は `verbose_lines` でも `0A000` で拒否する（多重防御）。
+- **V4（世代キャッシュ）**: `output:` の導出は Describe の writer ゲートを通り、write txn の内容を世代を鍵にするキャッシュへ載せない。
+- **残る拒否**: ビュー経由 #3769、具体化経路・再帰 CTE・CTE を入力にする JOIN #3776、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は親 #3694 の残形、`USING PLAN` 検索の VERBOSE は受け皿が未起票（要対応事項）。`(ANALYZE, VERBOSE)`・`(VERBOSE, FORMAT JSON)` は DDL の有無によらず構文の段で `0A000`。
+- **テスト**: `sql_t40_up/sql3775_txn_explain_verbose.rs`（DDL × 形の行列で基準の世界と一致、write txn 読み取り、固定文言の拒否、`ROLLBACK TO`、別セッション・他テナントへの不可視）。
+- **未検証**: 拡張クエリの Describe・wire の psql 形・中断（`57014`）の掃引・PG17 照合は本 PR では追加していない。

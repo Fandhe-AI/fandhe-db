@@ -1,28 +1,23 @@
-//! `--surface`（Issue #734・#735・TASK-171／HTTP-1・HTTP-9）を実バイナリの
-//! 子プロセスとして起動し、CLI 引数の受理・拒否（fail-closed）・選択表層に
-//! 応じたリスナー分岐を外形的に検証する層 A 結合テスト（Issue #736）。
-//!
-//! 子プロセス起動・stderr 読み取りの共通ヘルパーは
-//! `tests/common/mod.rs`（Issue #736 節）を使う。
+//! `--surface`（TASK-171／HTTP-1・HTTP-9）を実バイナリの子プロセスとして起動し、CLI 引数の
+//! 受理・拒否（fail-closed）・選択表層に応じたリスナー分岐を外形的に検証する層 A 結合テスト。
+//! 共通ヘルパーは `tests/common/mod.rs` を使う。
 //!
 //! ## 観測境界
 //!
-//! 「選択表層のリスナーが 1 本だけ起動する」ことを、本ファイルでは次の
-//! 2 点の組み合わせでのみ観測する（`lsof`／`/proc/<pid>/net/tcp` による
-//! ソケット列挙は macOS/Linux 間で非移植・CI 環境依存であり、「無ければ
-//! skip」にすると vacuous pass になるため採用しない）:
+//! 「選択表層のリスナーが 1 本だけ起動する」ことを、次の 2 点の組み合わせでのみ観測する
+//! （`lsof`／`/proc/<pid>/net/tcp` によるソケット列挙は macOS/Linux 間で非移植・CI 環境
+//! 依存であり、「無ければ skip」にすると vacuous pass になるため採用しない）:
 //!
 //! 1. stderr に現れる `wire-server: listening on` 行がちょうど 1 行
 //!    （`bind()` が 1 回しか呼ばれないことの外形証跡）
 //! 2. その唯一の addr で選択表層の挙動が判別できること
 //!    （`sql`: SSLRequest → 先頭バイト `N`。`nosql`: 接続ハンドラ
-//!    〔Issue #747・`http::conn::handle_connection_with`〕へ SSLRequest の
-//!    8 バイト（HTTP 要求行として不正）を送ると、`N`／`E`（pg wire の応答
-//!    バイト）は返らず、EOF または HTTP 応答〔`HTTP/1.1 400` 先頭〕の
-//!    いずれかで判別できる）
+//!    〔`http::conn::handle_connection_with`〕へ SSLRequest の 8 バイト（HTTP 要求行として
+//!    不正）を送ると、`N`／`E`（pg wire の応答バイト）は返らず、EOF または HTTP 応答
+//!    〔`HTTP/1.1 400` 先頭〕のいずれかで判別できる）
 //!
-//! sql 側の bind ガード自体（loopback 以外の拒否）は `tests/wire7_bind_guard.rs`
-//! が担い、本ファイルは表層選択と分岐に焦点を当てる。
+//! sql 側の bind ガード自体は `tests/wire7_bind_guard.rs` が担い、本ファイルは表層選択と
+//! 分岐に焦点を当てる。
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

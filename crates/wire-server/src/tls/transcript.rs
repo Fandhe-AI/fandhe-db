@@ -1,33 +1,23 @@
-//! TLS 1.3 の transcript hash（RFC 8446 §4.4.1。TASK-228・WIRE-9・HTTP-10
-//! ポインタ。Issue #964・親 #941）。
+//! TLS 1.3 の transcript hash（RFC 8446 §4.4.1）。
 //!
-//! ハンドシェイクメッセージ列（ClientHello から Finished まで）の累積
-//! SHA-256 を、受信側の実データ（[`super::handshake::HandshakeBuffer`] が
-//! 返す [`super::handshake::RawHandshake`]）から直接構成する。メッセージ
-//! 本体をバッファせず [`engine::crypto::sha256::Sha256`]（ストリーミング・
-//! `Clone` 可）へ逐次投入するため、Certificate 長に依存しない O(1) メモリで
-//! 動作する。
+//! ハンドシェイクメッセージ列（ClientHello から Finished まで）の累積 SHA-256 を、
+//! 受信側の実データ（[`super::handshake::RawHandshake`]）から直接構成する。本体を
+//! バッファせず [`engine::crypto::sha256::Sha256`] へ逐次投入するため O(1) メモリで動作する。
 //!
-//! **更新順序の単一情報源**: [`Transcript`] はサーバー側で受理し得る
-//! ハンドシェイクメッセージの並び（ClientHello →
-//! ［HelloRetryRequest → ClientHello］→ ServerHello → EncryptedExtensions →
-//! Certificate → CertificateVerify → server Finished → client Finished）を
-//! 唯一保持する。ハンドシェイク状態機械（#965）は独自の順序表を持たず、
-//! [`Transcript::expected_next`] と各 `append_*` の `Result` のみを頼りに
-//! 遷移を判断する契約とする（poison 後は `expected_next` も `Err` を返す）。クライアント証明書・PSK／0-RTT・KeyUpdate は
-//! 親 Issue #941 の方針により対象外。
+//! **更新順序の単一情報源**: [`Transcript`] はサーバー側で受理し得るメッセージの並び
+//! （ClientHello → ［HelloRetryRequest → ClientHello］→ ServerHello →
+//! EncryptedExtensions → Certificate → CertificateVerify → server Finished →
+//! client Finished）を唯一保持する。状態機械は独自の順序表を持たず、
+//! [`Transcript::expected_next`] と各 `append_*` の `Result` だけで遷移を判断する
+//! （poison 後は `expected_next` も `Err`）。クライアント証明書・PSK／0-RTT・KeyUpdate は対象外。
 //!
-//! **HelloRetryRequest 時の transcript 再構成**（RFC 8446 §4.4.1）:
-//! HRR を経た接続では、1 回目の ClientHello を合成メッセージ
-//! `message_hash`（`msg_type=254`・3 バイト長 `0x000020`・
-//! `Hash(ClientHello1)` の 32 バイト）へ置き換えてから HRR 以降を続ける。
-//! `254` は [`super::handshake::HandshakeType`] の閉じた語彙（受信側では
-//! 拒否対象）に追加しない合成値であり、[`Transcript`] が内部でのみ書く。
+//! **HelloRetryRequest 時の再構成**（RFC 8446 §4.4.1）: HRR を経た接続では、1 回目の
+//! ClientHello を合成メッセージ `message_hash`（`msg_type=254`・3 バイト長 `0x000020`・
+//! `Hash(ClientHello1)` の 32 バイト）へ置き換えてから HRR 以降を続ける。`254` は受信側で
+//! 拒否する [`super::handshake::HandshakeType`] に追加せず、[`Transcript`] だけが書く。
 //!
-//! 順序外の append・期待外の `msg_type`・チェックポイントの時点違いは
-//! いずれも [`TranscriptError`] を返し、以後この [`Transcript`] は
-//! poison（[`super::handshake::HandshakeBuffer`] と同じ fail-closed 流儀。
-//! 一度エラーを返したら以後の呼び出しも同じ理由のエラーを返し続ける）。
+//! 順序外の append・期待外の `msg_type`・チェックポイントの時点違いは [`TranscriptError`] を
+//! 返し、以後 poison（同じエラーを返し続ける fail-closed）。
 
 use super::client_hello::HELLO_RETRY_REQUEST_RANDOM;
 use super::handshake::{HandshakeType, RawHandshake};

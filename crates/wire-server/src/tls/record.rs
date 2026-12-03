@@ -1,40 +1,23 @@
 //! TLS 1.3 レコード層（RFC 8446 §5.1）のフレーミング。
 //!
-//! 責務は「レコードヘッダ（content type・legacy_record_version・length）と
-//! 本文の parse／serialize」「宣言長の上限検査（record_overflow 相当）」
-//! 「受信バッファの組み立て（複数レコードの結合・分割受信への対応）」の
-//! 3 点のみに限定する。**鍵・暗号・コネクション状態は一切持たない**（`Vec<u8>`
-//! の入出力のみで完結する純粋な構造体とバッファ）。
+//! 責務は「ヘッダ（content type・legacy_record_version・length）と本文の
+//! parse／serialize」「宣言長の上限検査（record_overflow 相当）」「受信
+//! バッファの組み立て（複数レコードの結合・分割受信）」のみ。**鍵・暗号・
+//! コネクション状態は持たない**（`Vec<u8>` の入出力で完結する）。
 //!
-//! 呼び出し元・呼び出し先の予定（TASK-228・WIRE-9・HTTP-10。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-228）:
-//! - ハンドシェイクメッセージの結合・分割（1 メッセージが複数レコードへ
-//!   またがる場合の再構成）は #953 が本モジュールの [`Record`] を消費して担う
-//! - `ClientHello` の `supported_versions` 検査によるバージョン交渉・
-//!   TLS 1.3 以外の fail-closed 拒否は #954 が担う（本モジュールは
-//!   `legacy_record_version` を RFC の指示どおり無視して保持するだけであり、
-//!   ここでは拒否しない。理由は [`RecordHeader`] のドキュメンテーション
-//!   コメントを参照）
-//! - レコード保護（nonce・シーケンス番号・`TLSInnerPlaintext` の内側
-//!   content type・パディング・AEAD 最小長）は [`super::record_protection`]
-//!   （#959）が担う。[`RecordKind::Ciphertext`] はあくまで「このレコードに
-//!   暗号文用の長さ上限を適用するか」を表すのみで、AEAD の復号・検証は
-//!   この層の責務外
-//! - alert の送出・状態機械・middlebox 互換 `ChangeCipherSpec` の破棄判定は
-//!   #965 が担う。本モジュールは [`AlertDescription`] という定型コードの
-//!   対応表を提供するのみで、実際に alert を送出しない
-//! - 接続経路（`handshake.rs`・`server.rs`・`http::tls_transport`）への
-//!   組み込みは本 Issue（#952）の時点では未接続だったが、#966（pg wire）・
-//!   #968（NoSQL 表層）で実装済み
+//! 境界:
+//! - `legacy_record_version` は RFC の指示どおり無視して保持するだけ。
+//!   バージョン交渉と TLS 1.3 以外の fail-closed 拒否は `ClientHello` の
+//!   `supported_versions` 検査が担う（[`RecordHeader`] を参照）。
+//! - AEAD・nonce・内側 content type・パディングは [`super::record_protection`]
+//!   が担う。[`RecordKind::Ciphertext`] は暗号文用の長さ上限を適用するかを
+//!   表すのみ。
 //!
-//! 定数時間についての整理: レコードヘッダ（type・version・length）は通信路上で
-//! 公開されている値であり、それによる分岐は秘密値に依存しない。本モジュールは
-//! fragment（暗号文・鍵に関わるバイト列になりうる本文）の中身を一切解釈・
-//! 比較せず、テーブル参照にも使わない。
-//!
-//! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず `get()`・
-//! `checked_*`・配列パターン束縛で処理する（`.claude/rules/coding-rust.md` P0）。
-//! `unsafe` は使わない。
+//! 定数時間: ヘッダ（type・version・length）は公開値で、分岐は秘密値に依存
+//! しない。fragment（鍵に関わりうる本文）は解釈・比較せず、テーブル参照にも
+//! 使わない。受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず
+//! `get()`・`checked_*`・配列パターン束縛で処理する
+//! （`.claude/rules/coding-rust.md` P0）。`unsafe` は使わない。
 
 use std::io::{self, Read};
 

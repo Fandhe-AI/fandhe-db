@@ -473,7 +473,6 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
 /// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が期待値のとおりになる（2 列の期待値。
 /// 現状は全ての文で両列が同じ。`UPDATE ... FROM` は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリも受理し、`MERGE` は Issue #3829 で拡張クエリも受理した）。
 #[test]
-// tracked: #3533
 fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
     type Expect<'a> = Result<(), &'a str>;
@@ -492,8 +491,8 @@ fn extended_and_simple_paths_agree_after_ddl() {
         same("CREATE INDEX t_body_i ON t (body)", Ok(())),
         // `EXPLAIN` は #3550 で結線した形だけ受理する（簡易クエリと同じ）。
         same("EXPLAIN SELECT id FROM t", Ok(())),
-        // 拒否される形（簡易クエリと同じ SQLSTATE）。`EXPLAIN (VERBOSE)` は未結線（受け皿 #3533）。
-        same("EXPLAIN (VERBOSE) SELECT id FROM t", Err("0A000")),
+        // `EXPLAIN (VERBOSE)` も Issue #3775 で受理する（`output:` の列導出が共有 write txn を読む）。
+        same("EXPLAIN (VERBOSE) SELECT id FROM t", Ok(())),
         // `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は拡張クエリも受理する（簡易クエリと同じ）。
         same(
             "UPDATE t SET body = 'x' FROM t AS o WHERE t.id = o.id",
@@ -1851,7 +1850,7 @@ fn describe_of_join_and_union_mixes_altered_and_unchanged_tables() {
 /// 送ったときの受理・拒否（`wire_code`）が一致する（拡張クエリ経路が `EXPLAIN` の許可判定を緩めも締めもしない）。
 /// DROP の後（`dropped`。#3721 で受理）・`removed` の後も同じ。
 #[test]
-// tracked: #3693, #3694
+// tracked: #3693
 fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let setups: [&[&str]; 3] = [
         &["ALTER TABLE t ADD COLUMN extra TEXT"],
@@ -1874,7 +1873,7 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
     let pinned: std::collections::HashMap<(usize, &str), Result<(), &str>> =
         std::collections::HashMap::from([
             ((0, "EXPLAIN SELECT id FROM t"), Ok(())),
-            ((0, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
+            ((0, "EXPLAIN (VERBOSE) SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN SELECT id FROM u"), Err("42P01")),
             ((1, "EXPLAIN SELECT id FROM t"), Ok(())),
             (
@@ -1896,8 +1895,10 @@ fn explain_after_ddl_agrees_between_simple_and_extended_paths() {
             ),
             ((1, "EXPLAIN ANALYZE SELECT id FROM t"), Ok(())),
             ((1, "EXPLAIN (FORMAT JSON) SELECT id FROM t"), Ok(())),
-            ((1, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
+            ((1, "EXPLAIN (VERBOSE) SELECT id FROM t"), Ok(())),
             ((2, "EXPLAIN SELECT id FROM t"), Err("0A000")),
+            // `removed`（DROP 後の同名再作成）の後は VERBOSE も固定文言の `0A000`（#3693 の担当）。
+            ((2, "EXPLAIN (VERBOSE) SELECT id FROM t"), Err("0A000")),
         ]);
     for (i, setup) in setups.iter().enumerate() {
         for sql in statements {
