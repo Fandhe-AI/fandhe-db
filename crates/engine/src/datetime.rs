@@ -602,6 +602,19 @@ pub const INVALID_TIME_ZONE_DETAIL: &str = "invalid value for parameter \"TimeZo
 /// TimeZone 設定値の受理上限バイト長（PG の `TZ_STRLEN_MAX` 相当）。
 pub const MAX_TIMEZONE_SETTING_LEN: usize = 255;
 
+/// 永続形のタグ: 固定 offset。
+const PERSISTED_TZ_FIXED: u8 = 1;
+/// 永続形のタグ: IANA 名・POSIX 文字列。
+const PERSISTED_TZ_NAMED: u8 = 2;
+
+/// 永続形の表示値を検査して取り出す（長さ → ASCII の順。確保は検査の後）。
+fn persisted_display(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_TIMEZONE_SETTING_LEN || !raw.is_ascii() {
+        return None;
+    }
+    String::from_utf8(raw.to_vec()).ok()
+}
+
 /// 数値 offset の絶対値の上限（秒、未満で受理）。PG の `|h| < 168` に合わせる。
 const MAX_FIXED_OFFSET_SECS: i64 = 168 * 3600;
 
@@ -689,6 +702,59 @@ impl SessionTimeZone {
             // 範囲は parse_decimal_hours が `< 168h` に制限済みのため i32 に収まる。
             repr: TzRepr::Fixed(i32::try_from(secs).unwrap_or(0)),
             display: format!("<{abbr_sign}{body}>{posix_sign}{body}"),
+        }
+    }
+
+    /// 永続形へ符号化する（matview の実体化待ちの印の値が持つ。Issue #3939。設計記録:
+    /// `docs/design/matview-materialization-boundary.md` の 3.4）。内部表現は private なので本ファイルに置く。
+    /// `Fixed` は `[1][秒 i32 LE][表示値]`、`Tz` は `[2][表示値]`。表示値は復号で `parse_setting` を
+    /// 再実行して確かめる（`Fixed` は 10 進の時間で表示値から往復できない場合があるので秒を明示する）。
+    pub(crate) fn to_persisted_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5usize.saturating_add(self.display.len()));
+        match &self.repr {
+            TzRepr::Fixed(secs) => {
+                out.push(PERSISTED_TZ_FIXED);
+                out.extend_from_slice(&secs.to_le_bytes());
+            }
+            TzRepr::Tz(_) => out.push(PERSISTED_TZ_NAMED),
+        }
+        out.extend_from_slice(self.display.as_bytes());
+        out
+    }
+
+    /// [`Self::to_persisted_bytes`] の復号。長さ・ASCII・秒の範囲を確保の前に検査し、
+    /// 破損・未知のタグ・表示値の不一致はすべて `None`（fail-closed。値は反射しない）。
+    pub(crate) fn from_persisted_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&tag, rest) = bytes.split_first()?;
+        match tag {
+            PERSISTED_TZ_FIXED => {
+                let (secs, display) = rest.split_at_checked(4)?;
+                let secs = i32::from_le_bytes(secs.try_into().ok()?);
+                if i64::from(secs).abs() >= MAX_FIXED_OFFSET_SECS {
+                    return None;
+                }
+                let display = persisted_display(display)?;
+                // 表示値は秒から作る正規形（10 進の時間由来）か、`parse_setting` が同じ秒・同じ表示値で
+                // 返す裸の offset 形に限る。NUL 付加や秒と矛盾する値は拒否する（fail-closed）。
+                let canonical = Self::fixed_from_hours_setting(i64::from(secs)).display == display
+                    || Self::parse_setting(&display).ok().is_some_and(|p| {
+                        matches!(p.repr, TzRepr::Fixed(s) if s == secs) && p.display == display
+                    });
+                if !canonical {
+                    return None;
+                }
+                Some(SessionTimeZone {
+                    repr: TzRepr::Fixed(secs),
+                    display,
+                })
+            }
+            PERSISTED_TZ_NAMED => {
+                let display = persisted_display(rest)?;
+                let parsed = Self::parse_setting(&display).ok()?;
+                (matches!(parsed.repr, TzRepr::Tz(_)) && parsed.display == display)
+                    .then_some(parsed)
+            }
+            _ => None,
         }
     }
 
@@ -1969,5 +2035,79 @@ mod tests {
             assert_eq!(current_session_time_zone().display(), "Asia/Tokyo");
         }
         assert_eq!(current_session_time_zone().display(), "UTC");
+    }
+
+    /// 実体化待ちの印の TimeZone の永続形（Issue #3939）。5 分岐が表示値と offset を保って往復する。
+    #[test]
+    fn persisted_form_round_trips_all_branches() {
+        let probes = [0_i64, 1_767_225_600_000_000, 1_752_000_000_000_000];
+        for setting in [
+            "UTC",
+            "asia/tokyo",
+            "Asia/Tokyo",
+            "9",
+            "-3.5",
+            "100",
+            "-100",
+            "+09:00",
+            "<+0330>-3:30",
+            "EST5EDT",
+        ] {
+            let tz = SessionTimeZone::parse_setting(setting).unwrap();
+            let bytes = tz.to_persisted_bytes();
+            let back = SessionTimeZone::from_persisted_bytes(&bytes).unwrap();
+            assert_eq!(back.display(), tz.display(), "{setting}");
+            for t in probes {
+                assert_eq!(
+                    back.offset_seconds_at(t),
+                    tz.offset_seconds_at(t),
+                    "{setting}"
+                );
+            }
+        }
+        let utc =
+            SessionTimeZone::from_persisted_bytes(&SessionTimeZone::utc().to_persisted_bytes())
+                .unwrap();
+        assert_eq!(utc.display(), "UTC");
+    }
+
+    #[test]
+    fn persisted_form_rejects_corrupt_input() {
+        let fixed = SessionTimeZone::parse_setting("9")
+            .unwrap()
+            .to_persisted_bytes();
+        let named = SessionTimeZone::utc().to_persisted_bytes();
+        assert!(SessionTimeZone::from_persisted_bytes(&[]).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&fixed[..3]).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&fixed[..5]).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&named[..1]).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&[9, b'U']).is_none());
+        let mut bad_range = vec![1];
+        bad_range.extend_from_slice(&(168 * 3600_i32).to_le_bytes());
+        bad_range.extend_from_slice(b"x");
+        assert!(SessionTimeZone::from_persisted_bytes(&bad_range).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&[2, 0xC3, 0xA9]).is_none());
+        let mut long = vec![2];
+        long.extend(std::iter::repeat_n(b'A', MAX_TIMEZONE_SETTING_LEN + 1));
+        assert!(SessionTimeZone::from_persisted_bytes(&long).is_none());
+        // 表示値が解決できない・Tz として一致しない値は拒否する。
+        assert!(SessionTimeZone::from_persisted_bytes(&[2, b'N', b'o', b'/', b'Z']).is_none());
+        assert!(SessionTimeZone::from_persisted_bytes(&[2, b'9']).is_none());
+        // Fixed の表示値は秒と整合する正規形に限る（NUL 付加・秒と矛盾する値は拒否）。
+        let mut with_nul = fixed.clone();
+        with_nul.push(0);
+        assert!(SessionTimeZone::from_persisted_bytes(&with_nul).is_none());
+        let mut mismatch = fixed.clone();
+        mismatch[1..5].copy_from_slice(&(10 * 3600_i32).to_le_bytes());
+        assert!(SessionTimeZone::from_persisted_bytes(&mismatch).is_none());
+        for input in ["9", "-3.5", "+09:00", "-05:30"] {
+            let tz = SessionTimeZone::parse_setting(input).unwrap();
+            let back = SessionTimeZone::from_persisted_bytes(&tz.to_persisted_bytes()).unwrap();
+            assert_eq!(back.display(), tz.display());
+        }
+        // 最大の Fixed の表示値が長さ上限に収まる。
+        let max = SessionTimeZone::parse_setting("167.99").unwrap();
+        assert!(max.display().len() <= MAX_TIMEZONE_SETTING_LEN);
+        assert!(SessionTimeZone::from_persisted_bytes(&max.to_persisted_bytes()).is_some());
     }
 }
