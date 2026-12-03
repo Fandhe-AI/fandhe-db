@@ -145,6 +145,7 @@ fn schema_added_tx_accepts_select_and_dml_over_the_wire() {
 
 /// `ROLLBACK` で行も SCHEMA も残らない。新 SCHEMA 配下の名前は `42P01` で Tx は `E`。`current_schema()` は固定文言の
 /// `0A000`（確定済みの古い答えを返さない）。
+// tracked: #3700
 #[test]
 fn schema_added_tx_rolls_back_and_rejects_unwired_reads() {
     let (core, _g) = new_core();
