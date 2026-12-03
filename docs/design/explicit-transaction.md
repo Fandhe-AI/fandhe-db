@@ -3386,7 +3386,7 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
   1. `check_post_ddl_statement` の許可リストに `Merge`（元が `MergeSource::Table`、`!removed && !schema_changed && !temp_routed`）。構文の段では実表とビューを区別できないため、実表の最終判定は writer 束縛が持つ（多重防御）。
   2. `check_post_ddl_triggers` に `Merge`。WHEN 句に現れたイベント（`merge_trigger_event_bits`。DO NOTHING は足さない）のトリガを、対象表と参照アクションの波及先で数え、書き込みの前に固定文言の `0A000`（受け皿は #3692）。文に現れないイベントのトリガでは拒否しない。
   3. `simple_query_only_after_ddl_form` に `Merge`。Describe・Bind・Execute・COPY の portal は固定文言の `0A000`（受け皿は #3697）。
-- **残る拒否**: ビュー対象・ビュー元・部分クエリ元（#3691）、`EXPLAIN [ANALYZE] MERGE`（#3694）、removed・schema_changed（#3533）、guarded（#3713）、`DO` ブロック内の `MERGE`（範囲外）。いずれも固定文言で、名前・存在・件数を含まない。未存在の表名は構文の段の名前解決が先に走り `42P01` になる（他の DML と同じ）。
+- **残る拒否**: ビュー対象・ビュー元（#3691）、部分クエリ元は #3972 で受理（内側の形に制限あり）、`EXPLAIN [ANALYZE] MERGE`（#3694）、removed・schema_changed（#3533）、guarded（#3713）、`DO` ブロック内の `MERGE`（範囲外）。いずれも固定文言で、名前・存在・件数を含まない。未存在の表名は構文の段の名前解決が先に走り `42P01` になる（他の DML と同じ）。
 - **カタログの読み取り箇所**:
 
   | 関数・経路 | 読み取り元 | 根拠 |
@@ -3769,7 +3769,7 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **fail-closed**: DDL 済みの Tx の永続 `MERGE` で writer が無い（`removed`・`schema_changed`・`guarded`）場合は、確定済みカタログの束縛へ落とさず固定文言の `0A000`。`check_post_ddl_statement` が `MERGE` を受理する状態は、すべて writer を返す状態（`has_ddl && !guarded && !removed && !schema_changed`）に含まれる。
 - **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）から `Merge` を外した。簡易クエリ専用の形は残っていない（`DeleteUsing` は #3828 で外れており、関数は常に `false` を返す）。
 - **DDL の前に Parse した文**: #3827 と同じ。`RETURNING` つきで基準が無い文は固定文言の `0A000`（再 Prepare を促す。PG17 は受理）。意図的な厳しい側の差として残す。
-- **残る拒否**（固定文言の `0A000`）: ビュー対象・ビュー元・部分クエリ元・一時表（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。#3736 の記録の「同じコミットで閉じた 3 か所」のうち 3.（拡張クエリの拒否）は、本件で解除した。
+- **残る拒否**（固定文言の `0A000`）: ビュー対象・ビュー元・一時表（#3691。部分クエリ元は #3972 で受理）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。#3736 の記録の「同じコミットで閉じた 3 か所」のうち 3.（拡張クエリの拒否）は、本件で解除した。
 - **トリガ**（受け皿 #3692）: Describe(S)・Bind・Describe(P) は列を返し、Execute は書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする。
 - **テナント**: 他テナントの行は見えず・書き換わらず、存在しない表名は他テナントの定義の有無に依らず同じ `42P01`・同じ文言（3 テナントの結合テストで固定）。
 - **カタログ読み取り箇所**: #3736 の表の「到達しない経路」だった Describe の確定済みカタログでの `bind_merge_stmt` は、DDL 済みの Tx では writer 導出に置き換わった。確定済みカタログの束縛は DDL を積んでいない Tx・autocommit 専用。
@@ -4022,3 +4022,16 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - テスト: `sql3968_txn_dm_cte_triggers.rs`（行列・絶対値・本体の読み取り元・拒否・巻き戻し・中断・3 テナント・残る拒否）。`sql3967_txn_data_modifying_cte.rs` の事前拒否の固定は新テストへ置き換えた。
 - 変えていないもの: 許可リスト・`TriggerWrittenTablesScope`（データ変更 CTE の腕は張っておらず、トリガが書いた表の遅延 FK は文末に即時検査される。DDL の有無によらない既存の挙動）・依存・`unsafe`・公開 API・CI 構成。
 - **対象外**: 拡張クエリの受理と発火の固定は #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・`guarded` は #3533・#3782・#3713。
+
+## #3972 の実装記録（DDL 済みの Tx の `MERGE` の部分クエリの元。SQL-79・SQL-80 のポインタ。親 #3691）
+
+- **原則**: #3736・#3829 と同じ。元が `USING (SELECT ...) AS q` の形も、結果列の束縛を共有 write txn から導く。結果・件数・タグ・SQLSTATE・事後の状態は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」と一致する（テストで固定）。実体化（`materialize_merge_subquery`）は元から共有 write txn を読んでおり、足りなかったのは束縛と Describe だけだった。
+- **述語の共有**: 許可リストの `Merge` の腕と `bind_merge_stmt_in_writer` の多重防御は、同じ述語 `post_ddl_read_allowed`（最上位の読み取りと同じ判定）を呼ぶ。許可するのは `Aggregate`・`Scan`・`Join`・`SetOperation`・ルーチンを呼ばない `ConstSelect`。matview の葉・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect`・列挙外の形は固定文言の `0A000`（受け皿は #3691。`INSERT ... SELECT` の内側だけが足している形は、MERGE の元では比較対象との一致を検証していないため外した）。
+- **読み取り元の切り替え**: `merge_subquery_schema` が読み取り源（`Snap` は確定済みスナップショット、`Writer` は共有 write txn）を取り、合成スキーマの規則（別名・列別名・`42701`・静的な型）は 1 か所に保つ。`Writer` は `describe_parsed_in_session_src` の writer 経路（結線していない形を `0A000` にするゲート付き）で列を導く。`bind_merge_stmt_in_writer`・`describe_merge_writer`・`describe_merge_in_txn_writer` は `&self` と `session` を取る形にした。Describe(S)・Describe(P)・Bind の再解決・公告列・Parse 時の基準列・Execute が同じ入口を通る。
+- **fail-closed**: writer の無い DDL 済みの Tx（`removed`・`schema_changed`・guarded）は固定文言の `0A000` のまま（確定済みカタログへ落とさない）。許可リストの開放と束縛の結線は同じコミットで行う。
+- **ビュー**: ビューを読む部分クエリは、構文の段の重ね見のゲートで `0A000` のまま（受け皿は #3769）。
+- **トリガ**: `check_post_ddl_triggers` の `Merge` の腕は対象表だけを見る。変えない（受け皿は #3692）。
+- **テナント境界**: 元の実体化は書き込むセッションの `PolicyContext` で行う。bob・carol が同名の表・同じキーの行を持つ世界でも alice の応答・件数・事後の行は変わらず、他テナントの行は変わらない。存在しない表を読む部分クエリの応答（`42P01`）は他テナントの定義の有無に依らない。
+- テスト: `sql3736_txn_merge.rs` に部分クエリの行列（簡易・拡張）・絶対値・Describe と Execute の列・`$n`・SAVEPOINT・3 テナント・トリガの事前拒否を追加。`forms_that_stay_rejected_after_ddl` 系の `subquery-source` の行は、ビュー・matview・ルーチンを読む内側の行へ置き換えた。
+- PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`）。
+- **対象外**: matview・`GroupedWindow`・ルーチンを呼ぶ `ConstSelect` の内側・一時表・ビュー対象・ビュー元は #3691、ビューを読む内側は #3769、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
