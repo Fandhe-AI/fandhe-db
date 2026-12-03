@@ -2712,3 +2712,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - `verbose_lines` が共有 write txn から `output:` の列を導出し、DDL 済みの Tx の VERBOSE を SELECT 系・述語形 `UPDATE`・`DELETE` で受理する。`USING PLAN` 検索・結合形 DML・ビュー・`removed` 等は固定文言の `0A000` のまま。
 - `sql3550`・`sql3551` の VERBOSE の拒否固定を受理へ更新し、`tracked: #3533`（該当行）を外した。新設テストは `sql3775_txn_explain_verbose.rs`。
 - 対象外: ビュー経由 #3769、具体化経路等 #3776、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は #3694。
+
+## Issue #3776（DDL 済みの Tx での具体化経路・再帰 CTE・CTE を入力にする JOIN の読み取りと `EXPLAIN [ANALYZE]`。SQL-80・SQL-75・SQL-76 のポインタ。親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 共有の述語 `post_ddl_materialized_cte_allowed` で、DDL 済みの Tx の具体化 CTE・再帰 CTE の素の `SELECT`・`EXPLAIN`・`EXPLAIN ANALYZE` と、CTE／派生表を入力にする JOIN の `EXPLAIN [ANALYZE]` を受理する。結果列の導出・走査分類は共有 write txn から読む。ビュー・matview・`removed`・`schema_changed`・guarded と、これらの形の `EXPLAIN (VERBOSE)` は固定文言の `0A000` のまま。
+- 新設テストは `sql3776_txn_explain_cte.rs`（engine）・`sql3776_txn_explain_cte.rs`（wire-server）。設計記録は `explicit-transaction.md` の「#3776 の実装記録」。
+- 対象外: VERBOSE と PG17 照合は #3694、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
