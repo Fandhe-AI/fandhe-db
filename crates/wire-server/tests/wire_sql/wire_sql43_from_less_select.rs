@@ -363,7 +363,7 @@ fn simple_negative_limit_offset_and_non_boolean_where_are_rejected() {
 }
 
 /// 引用付き `"true"`／`"false"` は OFFSET 直前でも真偽リテラルではなく列参照として
-/// 拒否される（Issue #2329 レビュー指摘。リテラル扱いせず fail-closed の `42601`）。
+/// 拒否される（Issue #2329。リテラル扱いせず fail-closed の `42601`）。
 #[test]
 fn simple_quoted_bool_word_before_offset_is_rejected_as_column() {
     let (mut s, _g) = connect();

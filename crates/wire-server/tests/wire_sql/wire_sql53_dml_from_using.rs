@@ -138,7 +138,7 @@ fn explicit_transaction_commits_and_rolls_back() {
 }
 
 /// 非等値・`OR` をまたぐ述語・`IS NOT NULL`・数値リテラル（Issue #3295）も、末尾 `;` 付きの単独送信で
-/// 正確なタグを返す。以前は `0A000` で拒否していた形。docs = ja/en/fr、langs = ja/en。
+/// 正確なタグを返す。docs = ja/en/fr、langs = ja/en。
 #[test]
 fn residual_predicates_report_exact_tags_with_trailing_semicolon() {
     let (core, _g) = new_core();

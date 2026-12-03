@@ -316,7 +316,7 @@ fn extended_describe_matches_runtime_for_conditional_and_numeric_expressions() {
     assert_eq!(expect(&mut s, b'Z'), [b'I']);
 }
 
-/// Issue #1812（codex-review 指摘）: `NULLIF` の結果型は両辺の昇格で決まる。左辺が整数でも
+/// Issue #1812: `NULLIF` の結果型は両辺の昇格で決まる。左辺が整数でも
 /// 右辺が小数なら倍精度として扱い、後続の `/ 2` が整数除算にならない（PostgreSQL は 2.5）。
 #[test]
 fn nullif_promotes_integer_lhs_with_fractional_rhs_before_division() {
@@ -335,7 +335,7 @@ fn nullif_promotes_integer_lhs_with_fractional_rhs_before_division() {
     read_ready_for_query(&mut s);
 }
 
-/// Issue #1812（codex-review 指摘）: NUMERIC 式との算術では数値リテラルを `f64` 経由にせず
+/// Issue #1812: NUMERIC 式との算術では数値リテラルを `f64` 経由にせず
 /// `Decimal` へ直接束縛するため、2^53 を超える整数リテラルも `22003` にならない。
 #[test]
 fn numeric_arith_accepts_integer_literal_beyond_two_pow_53() {
