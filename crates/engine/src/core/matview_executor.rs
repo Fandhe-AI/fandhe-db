@@ -145,6 +145,9 @@ struct Batch {
     name: String,
     generation: u64,
     cursor: Option<MarkCursor>,
+    /// 走査の失敗の回数（再試行の上限の判定用。メモリだけ）。
+    attempts: u32,
+    not_before: Instant,
 }
 
 /// 文脈ごとのジョブの項目（再試行の回数はメモリだけ）。
@@ -169,6 +172,8 @@ struct TransitionItem {
     name: String,
     lineage: MatviewLineage,
     context: ContextKey,
+    /// 保存の失敗の回数（再試行の上限の判定用。メモリだけ）。
+    attempts: u32,
     not_before: Instant,
 }
 
@@ -209,6 +214,7 @@ impl ExecutorState {
         self.jobs
             .iter()
             .map(|j| j.not_before)
+            .chain(self.batches.iter().map(|b| b.not_before))
             .chain(self.transitions.iter().map(|t| t.not_before))
             .min()
     }
@@ -250,6 +256,9 @@ pub(crate) struct MaterializationExecutor {
     wake: Condvar,
     #[cfg(test)]
     injection: Mutex<Option<InjectionFn>>,
+    /// テスト専用: 残りの回数だけ、走査・失敗への移行を保存の失敗にする。
+    #[cfg(test)]
+    storage_faults: std::sync::atomic::AtomicU32,
 }
 
 /// テスト専用: 文脈キーごとの注入関数。
@@ -271,6 +280,8 @@ impl MaterializationExecutor {
             wake: Condvar::new(),
             #[cfg(test)]
             injection: Mutex::new(None),
+            #[cfg(test)]
+            storage_faults: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -316,6 +327,8 @@ impl EngineCore {
         {
             // 展開の途中なら、通り過ぎた文脈の印が打ち直されている可能性があるので先頭から読み直す。
             existing.cursor = None;
+            existing.attempts = 0;
+            existing.not_before = Instant::now();
         } else if st.batches.len() >= MAX_PENDING_BATCHES {
             st.log(LOG_QUEUE_FULL);
             return;
@@ -324,6 +337,8 @@ impl EngineCore {
                 name: name.to_string(),
                 generation: lineage.generation,
                 cursor: None,
+                attempts: 0,
+                not_before: Instant::now(),
             });
         }
         drop(st);
@@ -371,8 +386,8 @@ impl EngineCore {
         // ジョブの容量に 1 ページぶんの余地が無い間は展開を選ばない（選んでも読めず戻すだけで、
         // ジョブ・移行が取り出されず容量が空かないまま回り続けるため）。
         if st.load() + MAX_MARK_PAGE <= MAX_PENDING_JOBS {
-            if let Some(b) = st.batches.pop_front() {
-                return Some(Work::Batch(b));
+            if let Some(i) = st.batches.iter().position(|b| b.not_before <= now) {
+                return st.batches.remove(i).map(Work::Batch);
             }
         }
         if let Some(i) = st.transitions.iter().position(|t| t.not_before <= now) {
@@ -403,11 +418,16 @@ impl EngineCore {
                 return;
             }
         }
+        #[cfg(test)]
+        let injected = self.take_test_storage_fault();
+        #[cfg(not(test))]
+        let injected = false;
         let page = self
             .storage
             .db()
             .begin_read()
             .map_err(|_| ())
+            .and_then(|rt| if injected { Err(()) } else { Ok(rt) })
             .and_then(|rt| {
                 list_marks_page_in(
                     &rt,
@@ -423,6 +443,24 @@ impl EngineCore {
             Ok(p) => p,
             Err(()) => {
                 st.log(LOG_SCAN_FAILED);
+                // 一時障害で印を取りこぼさないよう、上限までバックオフ付きで保持して再試行する。
+                // 上限を超えたら捨てる（印は待ちのまま残り、次の enqueue・再起動後の再開が拾う）。
+                let attempts = batch.attempts.saturating_add(1);
+                if attempts <= self.materialization_job_limits.max_retries {
+                    let mut again = batch;
+                    again.attempts = attempts;
+                    again.not_before = due_after(
+                        Instant::now(),
+                        self.materialization_job_limits.backoff_after(attempts),
+                    );
+                    let dup = st
+                        .batches
+                        .iter()
+                        .any(|b| b.name == again.name && b.generation == again.generation);
+                    if !dup {
+                        st.batches.push_back(again);
+                    }
+                }
                 return;
             }
         };
@@ -454,6 +492,8 @@ impl EngineCore {
                     name: batch.name,
                     generation: batch.generation,
                     cursor: Some(next),
+                    attempts: 0,
+                    not_before: now,
                 });
             }
         }
@@ -519,6 +559,7 @@ impl EngineCore {
                 name: item.name,
                 lineage: item.lineage,
                 context: item.context,
+                attempts: 0,
                 not_before: now,
             });
         }
@@ -542,11 +583,27 @@ impl EngineCore {
                 );
                 st.transitions.push_back(again);
             }
+            Ok(Err(JobFailure::Storage)) => {
+                st.log(LOG_FAIL_MARK_FAILED);
+                // 再試行可能な保存の失敗は、上限までバックオフ付きで保持する（印が待ちのまま残らないように）。
+                let attempts = item.attempts.saturating_add(1);
+                let limits = self.materialization_job_limits;
+                if attempts <= limits.max_retries {
+                    let mut again = item;
+                    again.attempts = attempts;
+                    again.not_before = due_after(Instant::now(), limits.backoff_after(attempts));
+                    st.transitions.push_back(again);
+                }
+            }
             Ok(Err(_)) | Err(_) => st.log(LOG_FAIL_MARK_FAILED),
         }
     }
 
     fn mark_failed_in_new_txn(&self, item: &TransitionItem) -> Result<(), JobFailure> {
+        #[cfg(test)]
+        if self.take_test_storage_fault() {
+            return Err(JobFailure::Storage);
+        }
         let txn = match self.storage.begin_background_job_txn() {
             Ok(Some(t)) => t,
             Ok(None) | Err(crate::storage::StorageError::WriteTxnHeldByCurrentSession) => {
@@ -564,6 +621,24 @@ impl EngineCore {
             }
             Err(_) => Err(JobFailure::Corrupt),
         }
+    }
+
+    /// テスト専用: 残りの注入回数があれば 1 つ消費して真。
+    #[cfg(test)]
+    fn take_test_storage_fault(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.materialization_executor
+            .storage_faults
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    /// テスト専用: 次の `n` 回の走査・失敗への移行を保存の失敗にする。
+    #[cfg(test)]
+    pub(crate) fn inject_materialization_storage_faults_for_test(&self, n: u32) {
+        self.materialization_executor
+            .storage_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -654,6 +729,7 @@ impl EngineCore {
                 name: format!("fill{i}"),
                 lineage,
                 context: context.clone(),
+                attempts: 0,
                 not_before,
             });
         }

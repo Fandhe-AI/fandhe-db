@@ -568,3 +568,41 @@ fn limits_are_validated() {
     assert!(MaterializationJobLimits::new(1, d, 100, d).is_ok());
     assert!(MaterializationJobLimits::new(1, d, 1, Duration::MAX).is_err());
 }
+
+/// 走査が一時的に失敗しても未展開の項目は保持され、障害が解けたら印が実体化される。
+#[test]
+fn scan_failure_keeps_batch_and_retries() {
+    let (core, _g, lineage) = setup("exec-scan-retry", limits(3));
+    core.enqueue_materialization("mv", lineage);
+    core.inject_materialization_storage_faults_for_test(2);
+    assert_eq!(drain(&core), MaterializationCycle::Idle);
+    assert!(core
+        .materialization_log_for_test()
+        .contains(&LOG_SCAN_FAILED));
+    assert!(!mark_exists(&core, "mv", lineage.generation, "alice"));
+    assert!(select(&core, "alice").contains("a2"));
+}
+
+/// 失敗への移行が保存の失敗で落ちても要求は保持され、再試行で印が「失敗」へ移る。
+#[test]
+fn transition_storage_error_is_retried() {
+    let lim = MaterializationJobLimits::new(2, Duration::from_secs(60), 1, Duration::ZERO)
+        .expect("limits");
+    let (core, _g, lineage) = setup("exec-trans-retry", lim);
+    seed(&core.storage, "bob", 20, "b2");
+    seed(&core.storage, "bob", 21, "b3");
+    core.enqueue_materialization("mv", lineage);
+    // 走査は成功し、移行の最初の 1 回だけ保存の失敗にするため、ジョブが尽きた後に注入する。
+    while core.materialization_queue_lens_for_test().2 == 0 {
+        core.run_materialization_cycle(Duration::ZERO);
+    }
+    core.inject_materialization_storage_faults_for_test(1);
+    assert_eq!(drain(&core), MaterializationCycle::Idle);
+    assert_eq!(
+        mark_state(&core, lineage, "bob"),
+        Some((MarkState::Failed, lineage.version))
+    );
+    assert!(core
+        .materialization_log_for_test()
+        .contains(&LOG_FAIL_MARK_FAILED));
+}
