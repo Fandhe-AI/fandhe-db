@@ -123,7 +123,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_job_tests.rs", 134),
     ("core/matview_job_tests.rs", 140),
-    ("core/matview_job_tests.rs", 716),
+    ("core/matview_job_tests.rs", 715),
     // `Storage::drop_tables`（本体は `drop_tables_in_txn`）: 世代 bump は同一 write txn で先に呼ばれる
     // `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で行われ、本呼び出しはその結果
     // （`dropped > 0`）を単一 commit で確定させるだけ。`bump` が直前 60 行の外（別関数）へ移ったための許可。
