@@ -1603,7 +1603,7 @@ fn trigger_firing_after_ddl_is_tenant_scoped_and_recoverable_in_a_savepoint() {
 /// 表・索引の DDL はすべて運用者権限（`ServerDdl`）を要求し、所有者の権限で通る DDL（`DROP SCHEMA`・`ALTER SCHEMA`・
 /// `DROP FUNCTION`・`ALTER ... OWNER TO`）は、積んだ後の許可リストが UPDATE・DELETE・TRUNCATE を拒否する
 /// （SCHEMA・権限系の DDL 後）。運用者権限は所有者相当で ACL 照会の対象外（`SET ROLE` でも外れない）なので、
-/// `check_post_ddl_triggers` が書き込み権限ゲート（`42501`）より前に作用して、権限の無い主体へトリガの有無を
+/// 事前のトリガ判定が書き込み権限ゲート（`42501`）より前に作用して（判定は #3983 で撤去済み）、権限の無い主体へトリガの有無を
 /// 示す経路は無い。念のため、書き込み権限ゲートは構文解析（`parse_tokens_gated`）で本検査より先に走る。
 #[test]
 fn principals_subject_to_acl_cannot_stack_table_ddl_in_a_transaction() {
