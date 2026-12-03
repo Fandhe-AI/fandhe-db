@@ -3810,6 +3810,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・autocommit の拒否直後と各世界の ROLLBACK 後の列値（n・m）が実行前と一致すること。Tx 内の途中変更は ROLLBACK で隠れるため検証していない・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
 - **PG17 との差**: PG17 は UPDATE・DELETE の WHERE で SQL・PL/pgSQL 関数を呼べる（どの世界でも受理）。本実装は D5 により `0A000` で、DDL に依らない差である。実機照合は未実測（PG17 の既定の挙動からの見込み）。
 - **対象外**: 既存の固定の注記の付け替えと #3857 の改訂・close は、オーナーの判断の後に行う。受け皿は #3729。
+- **決定（2026-12-03・オーナー判断。#3729）**: 選択肢 (ii) 相当で、受理には変えず意図的な拒否として記録する。#3857 で `plpgsql-subset.md` D5 に決定を追記し、上記 2 テストの注記を `intentional: docs/design/plpgsql-subset.md` へ付け替えた。上の「#3857 には着手しない」「対象外」は決定前の記述である。
 
 ## #3851 の実装記録（CTAS の実行本体を共有 write txn 版と autocommit の包みに分ける。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
 
