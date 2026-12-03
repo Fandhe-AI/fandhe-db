@@ -225,10 +225,9 @@ fn schema_of_another_tenant_is_indistinguishable_from_a_missing_one() {
     assert_eq!(e.wire_code(), "42P01");
 }
 
-/// Issue #1717 で契約を更新: 自テナントの SCHEMA 配下に表が無ければ参照系は `42P01`（文言は利用者が
-/// 書いた `s1.t` のままで、内部キー・内部 ID を含まない）、作成系は成功して SCHEMA 配下に表が
-/// できる（修飾した名前が裸の `t` に化けない。以前は `0A000` で固定していた）。オブジェクトの
-/// 作成・参照・削除の網羅は `table27_schema_objects.rs`。
+/// 自テナントの SCHEMA 配下に表が無ければ参照系は `42P01`（文言は利用者が書いた `s1.t` のままで、
+/// 内部キー・内部 ID を含まない）、作成系は成功して SCHEMA 配下に表ができる（修飾した名前が裸の
+/// `t` に化けない）。オブジェクトの作成・参照・削除の網羅は `table27_schema_objects.rs`。
 #[test]
 fn own_schema_gives_42p01_for_missing_references_and_creates_in_schema() {
     let (core, _g) = new_core("t27-qualified-own");

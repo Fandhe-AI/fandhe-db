@@ -546,7 +546,7 @@ fn unknown_function_call_is_rejected_with_42883() {
 fn where_comparison_between_a_vector_and_a_scalar_is_rejected_with_42883() {
     // `<expr> <cmp> <expr>` の両辺は `Scalar` でなければならない（束縛段の型検査）。
     // `embedding`（`Vector`）を直接比較に使うと、演算子が存在しない型の組として
-    // `42883` で拒否される（Issue #1408。従来は `42804`）。
+    // `42883` で拒否される。
     let (core, _guard) = new_core_with_docs();
     let ctx = PolicyContext::new("tenant-a").expect("valid tenant");
     let mut session = SessionState::default();
@@ -754,8 +754,7 @@ fn too_many_function_parameters_is_rejected_with_54000() {
 
 #[test]
 fn order_by_accepts_scalar_expression_keys_and_rejects_vector_valued_ones() {
-    // Issue #1188・SQL-26: 広域取得の `ORDER BY` は組み込み関数呼び出しの式キーを受理する
-    // （従来は `hybrid_rrf`/`HYBRID` 以外の関数呼び出しを構文段で `42601` にしていた）。
+    // SQL-26: 広域取得の `ORDER BY` は組み込み関数呼び出しの式キーを受理する。
     // `vec_norm(embedding)` は norm 昇順（id=2: 1、id=3: √3、id=1: 5）で並ぶ。
     let (core, _guard) = new_core_with_docs();
     let ctx = PolicyContext::new("tenant-a").expect("valid tenant");

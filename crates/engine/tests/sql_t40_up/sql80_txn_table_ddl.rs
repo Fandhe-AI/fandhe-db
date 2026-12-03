@@ -1104,9 +1104,9 @@ fn operator_bound_role_can_dml_a_table_created_in_the_same_txn() {
 }
 
 /// DDL 済みの Tx の UPDATE・DELETE からルーチン（PL/pgSQL 関数）を呼ぶ文は、確定済みカタログの旧定義を
-/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。ルーチン呼び出しの受理は #3857 の追跡）。
+/// 読ませず `0A000` で拒否される（Issue #3546・PR 指摘。意図的な拒否。`docs/design/plpgsql-subset.md` D5 の「UPDATE・DELETE の WHERE のルーチン呼び出し」）。
 #[test]
-// tracked: #3857
+// intentional: docs/design/plpgsql-subset.md
 fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
     let (core, _guard) = new_core("sql80-fn-after-ddl");
     let c = ctx("alice");
@@ -1143,7 +1143,7 @@ fn routine_call_in_update_or_delete_after_ddl_is_rejected() {
 /// 通す。対照として、許可された呼び出し位置（`FROM` の無い `SELECT f(1)`）は DDL なしの Tx で受理される。
 /// 設計記録は `docs/design/explicit-transaction.md` の「#3852 の確認記録」。
 #[test]
-// tracked: #3729
+// intentional: docs/design/plpgsql-subset.md
 fn routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl() {
     const REJECT: &str = "0A000: feature not supported: calling a LANGUAGE sql or plpgsql function is not supported in this context";
     let msg = |r: Result<SqlOutcome, SqlSurfaceError>| match r {
@@ -2196,7 +2196,8 @@ fn name_free_statements_do_not_scan_the_catalog_in_a_ddl_transaction() {
 /// `"current_date"`・`"null"` 等（字句解析では `QuotedNull`）は SCHEMA 配下に表を作れず（`0A000`）、この形の統合テストにできない。
 /// 走査の要否が解決側と同じ集合になることは `catalog/dependency.rs` の単体テスト（`statements_that_resolve_names_...`）が固定する。
 #[test]
-// tracked: #3729
+// intentional: docs/design/explicit-transaction.md
+// 根拠は同文書の「決定（#3729。2026-12-03 オーナー）」。PG17 は受理するが本実装は `0A000`。
 fn quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl() {
     // SCHEMA 配下に作れない名前（`"current_date"` 等は `0A000`）は対象外。作れた名前は必ず検証し、1 つも作れなければ失敗する。
     let mut exercised: Vec<&str> = Vec::new();

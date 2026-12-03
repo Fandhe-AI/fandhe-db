@@ -145,8 +145,7 @@ fn sql61_qualified_outer_refs_in_not_exists_are_executed_as_anti_join() {
 
 #[test]
 fn sql61_outer_ref_in_order_by_expr_is_correlated() {
-    // Cursor Bugbot 指摘: 式 ORDER BY 内の外側参照も
-    // 相関として検出され、内側表上の 42703 ではなく 42601 になる。
+    // 式 ORDER BY 内の外側参照も相関として検出され、内側表上の 42703 ではなく 42601 になる。
     // 集約 HAVING・集約 ORDER BY は内側が GROUP BY 集約を受理しない（グループキー項目で
     // 項目数が 2 以上になる）ため SQL 経由では到達不能で、収集は多層防御として置く。
     let (core, ctx, _g) = setup();

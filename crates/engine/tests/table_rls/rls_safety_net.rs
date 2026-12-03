@@ -24,10 +24,9 @@ use engine::policy::PolicyContext;
 use engine::rls::RlsSafetyNet;
 use engine::storage::{RowInput, Storage, Visibility};
 
-// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-// `crates/engine/src/test_util/temp_db.rs` へ一本化した（`tests/rls_security.rs`・
-// `tests/rls_prefilter.rs` と同じ流儀。Bugbot 指摘: ローカル再定義は `process_salt`
-// と cleanup リトライを欠くため、共通モジュールに揃える）。
+// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は
+// `crates/engine/src/test_util/temp_db.rs` の共通モジュールを使う（`tests/rls_security.rs`・
+// `tests/rls_prefilter.rs` と同じ流儀。ローカル再定義は `process_salt` と cleanup リトライを欠く）。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -311,8 +310,7 @@ fn execute_sql_hint_order_rls_last_matches_default_order() {
     ];
     for (id, emb) in rows {
         // テナント境界付き API 経由で投入する（生の `Storage::insert_typed_row` は
-        // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した。`tenant_id` は
-        // `PolicyContext` から導出される）。
+        // `pub(crate)`。`tenant_id` は `PolicyContext` から導出される）。
         let ctx =
             PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
                 .expect("valid tenant");

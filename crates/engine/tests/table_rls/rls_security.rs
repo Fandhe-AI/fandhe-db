@@ -171,9 +171,9 @@ fn random_query(seed: u64) -> Vec<f32> {
 /// 自テナント分（`1/tenant_count` の確率で自テナントに属する）」の合算になる:
 /// `visible_rate = public_rate + (1 - public_rate) / tenant_count`。
 /// これを `public_rate` について解くと `(visible_rate * tenant_count - 1) / (tenant_count - 1)`
-/// となる（codex-review 指摘: 旧実装は `private_rate = 1 - visible_rate` を 2 テナントへ
-/// そのまま適用しており、Private 行の約半数が viewer 自身の行になる分だけ実可視率が
-/// 目標より高くなっていた。低可視率 10% を実際に生成するには `tenant_count >= 10` が要る）。
+/// となる（`private_rate = 1 - visible_rate` を 2 テナントへそのまま適用すると、Private 行の約半数が
+/// viewer 自身の行になる分だけ実可視率が目標より高くなる。低可視率 10% を実際に生成するには
+/// `tenant_count >= 10` が要る）。
 fn private_rate_for_visible_rate(visible_rate: f64, tenant_count: usize) -> f64 {
     let t = tenant_count as f64;
     let public_rate = ((visible_rate * t - 1.0) / (t - 1.0)).clamp(0.0, 1.0);
@@ -189,8 +189,8 @@ const RATE_MATRIX_TENANT_NAMES: [&str; 10] = [
 ];
 
 /// 許可集合の実測可視率が目標 `visible_rate` に近いことを許容誤差内で検証する
-/// （codex-review 指摘対応: 生成方法を変えただけでは目標可視率を実際に生成できて
-/// いる保証にならないため、実測比率を assertion で担保する）。
+/// （生成方法だけでは目標可視率を実際に生成できている保証にならないため、
+/// 実測比率を assertion で担保する）。
 fn assert_visible_ratio_close_to_target(
     allowed_len: usize,
     total_rows: u64,
@@ -296,7 +296,7 @@ fn assert_result_count_matches_visible_ceiling(hits: &[SearchHit], allowed_len: 
 // 判定が壊れていない限り検出できる（テナント境界の判定分岐そのものを踏む構成。
 // Public のみ許可の既定 ctx では全テナント共通で可視になり判定分岐を踏まないため
 // 採用しない）。10 テナント均等割り当てにして低可視率 10% の経路も実際に生成する
-// （[`private_rate_for_visible_rate`] 参照。codex-review 指摘対応）。
+// （[`private_rate_for_visible_rate`] 参照）。
 #[test]
 fn rls1_prefilter_no_violations_across_rate_tenant_k_matrix() {
     const NUM_ROWS: u64 = 3_000;
@@ -387,8 +387,7 @@ fn rls1_prefilter_zero_visible_tenant_returns_empty_without_error() {
 
 // 対象ビヘイビア: RLS-1。`PrefilterIndex` と同じマトリクス（可視率 × テナント視点 × k）を
 // `SearchTimeFilter::search` に対して検証する（TASK-134 経路）。10 テナント均等割り当てに
-// して低可視率 10% の経路も実際に生成する（[`private_rate_for_visible_rate`] 参照。
-// codex-review 指摘対応）。
+// して低可視率 10% の経路も実際に生成する（[`private_rate_for_visible_rate`] 参照）。
 #[test]
 fn rls1_search_time_filter_no_violations_across_rate_tenant_k_matrix() {
     const NUM_ROWS: u64 = 3_000;

@@ -452,7 +452,7 @@ fn cell_text(core: &EngineCore, ctx: &PolicyContext, s: &mut SessionState, q: &s
 fn bigint_declared_expression_is_evaluated_as_bigint() {
     let (core, _g, ctx, mut s) = setup_typed("typed-i8");
     let sql = "INSERT INTO tv (id, b) VALUES (1, $1 + 1) USING OPERATION_ID 'op-1'";
-    // int4 の上限 + 1 は bigint の算術として成功する（従来は int4 の算術で `22003`）。
+    // int4 の上限 + 1 は bigint の算術として成功する（int4 の算術なら `22003`）。
     exec_typed(&core, &ctx, &mut s, sql, &[Some(D::Int8)], &["2147483647"]).expect("bigint");
     let out = cell_text(&core, &ctx, &mut s, "SELECT b FROM tv LIMIT 10");
     assert!(out.contains("2147483648"), "{out}");

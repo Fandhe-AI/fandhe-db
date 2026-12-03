@@ -525,8 +525,8 @@ fn implicit_create_function_does_not_cross_tenants() {
     ok(&core, "bob", &mut b2, "CREATE FUNCTION dbl(x) AS x * 5");
 }
 
-/// 同一メッセージ内の標準形の関数が、先行する未 commit の関数への依存辺を記録する（Issue #2882 の
-/// レビュー指摘）。commit 後の `DROP FUNCTION` は RESTRICT・CASCADE とも `2BP01` で止まる。
+/// 同一メッセージ内の標準形の関数が、先行する未 commit の関数への依存辺を記録する。
+/// commit 後の `DROP FUNCTION` は RESTRICT・CASCADE とも `2BP01` で止まる。
 #[test]
 fn standard_body_in_same_message_records_dependency_on_uncommitted_function() {
     let path = unique_db_path("sql66-implicit-std-dep");

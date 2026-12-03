@@ -2,28 +2,21 @@
 //! ポインタ: RLS-12・SQL-40。`docs/spec/04-behavior/` 配下。設計記録は
 //! `docs/design/privilege-check-paths.md`「存在オラクルへの配慮」）。
 //!
-//! 既存の個別テスト（`sql40_*`・`sql39_*`・`table27_tenant_boundary`）は経路ごとに SQLSTATE を固定している。
-//! 本ファイルはそれらを書き直さず、#1964 配下で権限ゲートが結線された後の「現在ロールを束縛した
-//! セッション」を軸に、表・列・ロール名の 3 ケース（自テナントに在る・どこにも無い・他テナントだけに在る）を
-//! 横断して固定する。守る不変条件は次の 2 つ。
+//! 経路ごとに SQLSTATE を固定する既存の個別テスト（`sql40_*`・`sql39_*`・`table27_tenant_boundary`）を
+//! 書き直さず、「現在ロールを束縛したセッション」を軸に、表・列・ロール名の 3 ケース（A: 自テナントに在る・
+//! B: どこにも無い・C: 他テナントだけに在る）を横断して固定する。守る不変条件は次の 2 つ。
 //!
-//! - **C≡B**: 束縛ロール（非所有者・付与なし）の応答は、他テナントだけに在る名前と、どこにも無い名前で
-//!   完全一致する。「他テナントのオブジェクトが在る DB（X）」と「無い DB（Y）」の双子 DB で、観測側の
-//!   応答（SQLSTATE・`client_message`・失敗した段）をバイト一致で比べる。
+//! - **C≡B**: 束縛ロール（非所有者・付与なし）の応答は、C と B で完全一致する。双子 DB（他テナントの
+//!   オブジェクトが在る X・無い Y）で、観測側の応答（SQLSTATE・`client_message`・失敗した段）を比べる。
 //! - **ゲート前置経路**: 権限ゲートが名前解決より前にある経路（未束縛／DDL 権限なしの GRANT・REVOKE・
-//!   SET ROLE・OWNER TO・`DROP ROLE`・`ALTER ROLE`）では、3 ケース（A・B・C）が `42501` で完全一致する。
-//!   SCHEMA 修飾の表 DDL は現状 SCHEMA の名前解決が先に走るため、自テナントの SCHEMA が在る (A) だけ
-//!   `42501`、B と C は `3F000` になる。これもテナント内の区別で、B≡C だけを固定する
-//!   （`gate_first_paths_are_identical_for_all_three_cases`）。
+//!   SET ROLE・OWNER TO・`DROP ROLE`・`ALTER ROLE`）では A・B・C が `42501` で完全一致する。
+//!   SCHEMA 修飾の表 DDL は SCHEMA の名前解決が先に走るため A だけ `42501`、B と C は `3F000` になり、
+//!   B≡C だけを固定する（`gate_first_paths_are_identical_for_all_three_cases`）。
 //!
-//! 自テナントに在るが権限の無い名前（A）が束縛ロールで `42501`、どこにも無い名前（B）が `42P01` 等になる
-//! 差は、テナント内の区別であり許容する（PostgreSQL と同じ。SQL-40 (6)(c) のポインタ）。本ファイルは
-//! 許容する差を `in_tenant_denial_is_42501` で文書化するだけで、不変条件には含めない。
-//!
-//! 入口は autocommit・明示トランザクション・拡張クエリ（Parse／Describe／Bind／Execute）。
-//! テナントは 3 つを回転させ、各プローブを 10 回以上繰り返し、試行総数を末尾で固定する。陽性対照
-//! （付与で成功し取り消しで `42501` に戻る）で権限検査の空振りを防ぎ、検査器自身へ負の対照を置く。
-//! 応答時間の粗い確認は単独バイナリ `tests/rls12_privilege_oracle_latency.rs` が担う。
+//! A が `42501`、B が `42P01` 等になる差はテナント内の区別で PostgreSQL と同じため許容し、不変条件に
+//! 含めない（SQL-40 (6)(c)。`in_tenant_denial_is_42501`）。入口は autocommit・明示トランザクション・
+//! 拡張クエリ。各プローブを 10 回以上繰り返して試行総数を固定し、陽性対照と検査器への負の対照で空振りを
+//! 防ぐ。応答時間は `tests/rls12_privilege_oracle_latency.rs` が担う。
 
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;

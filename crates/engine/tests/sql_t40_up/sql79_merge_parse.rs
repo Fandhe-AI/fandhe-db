@@ -73,7 +73,7 @@ fn snapshot(core: &EngineCore) -> String {
     format!("{t}\n{s}")
 }
 
-/// 構文を通り、#3353 から実行される代表形（従来はいずれも `42601`。`WHEN MATCHED` だけ）。
+/// 構文を通り、#3353 から実行される `WHEN MATCHED` だけの代表形。
 const EXECUTED: &[&str] = &[
     "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN UPDATE SET x = s.v",
     "MERGE INTO t USING s ON t.k = s.k WHEN MATCHED THEN DELETE",

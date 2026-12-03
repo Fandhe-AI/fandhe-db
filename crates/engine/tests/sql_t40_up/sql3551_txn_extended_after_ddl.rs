@@ -847,10 +847,11 @@ fn statement_parsed_before_unique_index_is_checked_against_the_new_index() {
     assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
-/// `ALTER COLUMN TYPE` で `$n` の推論型が変わる文は、再 Parse の照合で `0A000`（fail-closed。PG17 は再計画できる差）。
+/// `ALTER COLUMN TYPE` で `$n` の推論型が変わる文は、Parse 時の型で再解析して受理する（PG17 の再計画と同じ。Issue #3823）。
+/// Tx の中で行が見え、ROLLBACK で残らない。
 #[test]
-// tracked: #3697
-fn statement_whose_parameter_type_changed_by_alter_column_type_is_rejected() {
+fn statement_whose_parameter_type_changed_by_alter_column_type_is_replanned_with_the_parse_time_types(
+) {
     let (core, _guard) = new_core("sql3551-alter-type");
     let mut session = session_for("alice");
     let mut txn = core.new_session_transaction();
@@ -877,10 +878,22 @@ fn statement_whose_parameter_type_changed_by_alter_column_type_is_rejected() {
         &mut txn,
         "ALTER TABLE t ALTER COLUMN n TYPE BIGINT",
     );
-    let err = bind(&core, &session, &txn, &insert, &[text("1"), text("2")])
-        .expect_err("parameter type changed");
-    assert_eq!(err.wire_code(), "0A000");
+    let bound = bind(&core, &session, &txn, &insert, &[text("1"), text("2")])
+        .expect("replanned with the parse-time types");
+    execute(&core, "alice", &mut session, &mut txn, &bound).expect("execute");
+    assert_eq!(
+        rows(simple_ok(
+            &core,
+            "alice",
+            &mut session,
+            &mut txn,
+            "SELECT id FROM t"
+        )),
+        1,
+        "the row is visible inside the transaction"
+    );
     simple_ok(&core, "alice", &mut session, &mut txn, "ROLLBACK");
+    assert_eq!(committed_rows(&core, "alice", "SELECT id FROM t"), Ok(0));
 }
 
 /// #3548（`INSERT ... SELECT` を write txn で束縛する）と #3551（拡張クエリの Parse・Bind・Describe・Execute）の統合:

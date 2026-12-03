@@ -1,24 +1,23 @@
 //! 利用者定義ポリシー（RLS-13）が「テナント境界の内側で狭めるだけ」であり、他テナントの行の存在を
 //! 応答から推知させないことの横断回帰（Issue #2281、ポインタ: `docs/spec/04-behavior/rls.md` RLS-13・
 //! 補助 RLS-12・ERR-4。設計記録は `docs/design/row-security-policy-composition.md`
-//! 「非漏えい試験（#2281）」節）。本ファイルは本番コードを変更せず、兄弟 Issue（#2273〜#2280）が
-//! 経路ごとに入れた個別テストを書き直さない。守る不変条件は次の 2 つ。
+//! 「非漏えい試験（#2281）」節）。本番コードは変更せず、経路ごとの個別テストも書き直さない。
+//! 守る不変条件は次の 2 つ。
 //!
 //! - **X≡Y**: 「他テナントが Private 行・自前のポリシー・RLS 状態を置いた DB（X）」と「置いていない
 //!   DB（Y）」の双子 DB で、観測側テナントの応答（結果行・件数・スコア・順位・EXPLAIN・SQLSTATE・
 //!   `client_message`・失敗した段）がバイト一致する。各プローブは 10 回以上反復し、反復間の安定性も固定する
 //! - **狭めるだけ**: 観測側が見る行集合は、テスト側の独立オラクル（Rust の真実表。production の可視性判定は
-//!   呼ばない）の「観測側の行 × ポリシー層」と一致し、他テナントの行は一度も現れず、一度も書き換わらない
+//!   呼ばない）の「観測側の行 × ポリシー層」と一致し、他テナントの行は一度も現れず書き換わらない
 //!
 //! 組合せ軸は RLS 状態（無効・ENABLE・ENABLE+FORCE・ENABLE 後 DISABLE）× ポリシー集合 × `row_security`
-//! （on・off）× 入口（autocommit・明示トランザクション・拡張クエリ）。COPY（`begin_copy`・
-//! `commit_copy_in`）は別テストで同じ双子比較を行う。
+//! （on・off）× 入口（autocommit・明示トランザクション・拡張クエリ）。COPY は別テストで同じ双子比較を行う。
 //!
-//! 到達不能な分岐の扱い: `BYPASSRLS`・所有者（`FORCE` 無しの所有者免除）の Skip 分岐は、現状 SQL から値を
-//! 供給できない（`CREATE/ALTER ROLE ... BYPASSRLS` は構文段で `42501`、所有者は未結線）。その分岐の
-//! 判定は `sql/policy_applicability.rs` の全組合せ単体テストが担い、本ファイルは SQL から到達できる
-//! 拒否応答が X/Y で一致することだけを固定する（`bypassrls_grant_is_denied_identically`）。
-//! テスト用のバイパスフックは `src/` に足さない（fail-open 経路になりうるため）。
+//! `BYPASSRLS`・所有者（`FORCE` 無しの所有者免除）の Skip 分岐は、SQL から値を供給できない
+//! （`CREATE/ALTER ROLE ... BYPASSRLS` は構文段で `42501`、所有者は未結線）。その判定は
+//! `sql/policy_applicability.rs` の単体テストが担い、本ファイルは SQL から到達できる拒否応答が X/Y で
+//! 一致することだけを固定する（`bypassrls_grant_is_denied_identically`）。テスト用のバイパスフックは
+//! fail-open 経路になりうるため `src/` に足さない。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::{CopyPlan, EngineCore};

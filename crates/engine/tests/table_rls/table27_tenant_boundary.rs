@@ -2,29 +2,22 @@
 //! ポインタ: `docs/spec/04-behavior/data-model.md` TABLE-27、関連 RLS-7・RLS-10・ERR-6。
 //! 設計記録は `docs/design/schema-tenant-namespace.md`（D3・D4・D7・D11。実装記録は §11）。
 //!
-//! `table27_*.rs` の各テストは機能単位で、他テナントの検査は 1〜数件ずつに分かれている。本ファイルは
-//! それらを書き直さず、まだ無い軸（3 テナントの回転・可視性 2 モード・独立オラクル・双子 DB との
-//! バイト一致・複数の入口・試行総数の固定・負の対照）を足す。実 `Storage` ＋ `CpuScalarProvider` を
-//! 使い、`EngineCore` の production 入口（`*_in_session`・`*_in_txn`・`begin_copy*`）を通す。
-//! 本番どおり、セッション（`SessionState`）はテナントごとに別に持つ。
-//!
-//! 検査軸:
+//! `table27_*.rs` が機能単位なのに対し、本ファイルは横断軸（3 テナントの回転・可視性 2 モード・独立オラクル・
+//! 双子 DB とのバイト一致・複数の入口・試行総数の固定・負の対照）を足す。実 `Storage` ＋ `CpuScalarProvider`
+//! で `EngineCore` の production 入口（`*_in_session`・`*_in_txn`・`begin_copy*`）を通し、セッション
+//! （`SessionState`）は本番どおりテナントごとに別に持つ。オラクルは production の `PolicyContext::is_visible`／
+//! `is_owner` を呼ばず、テスト側の真実値から期待集合を自前計算する。
 //!
 //! - T0 陽性対照: 自テナントの `s.t`／`public.t` が行を返す（空振りの防止）
-//! - T1 存在の秘匿: 他テナントの SCHEMA がある DB とどこにも無い DB で、閲覧側の応答
-//!   （SQLSTATE・文言）が完全一致する（autocommit・明示トランザクション・拡張クエリ・COPY）
+//! - T1 存在の秘匿: 他テナントの SCHEMA がある DB とどこにも無い DB で、閲覧側の応答（SQLSTATE・文言）が
+//!   完全一致する（autocommit・明示トランザクション・拡張クエリ・COPY）
 //! - T2 `search_path` に他テナントの SCHEMA 名を置いても境界を越えない（`$user` の展開を含む）
-//! - T3 修飾名・`search_path` のどちらを経由しても暗黙 RLS が外れない（独立オラクル）
-//! - T3b Public 行を持つ共有表（Rust API 作成の従来方式の表）でも同じ契約が成り立つ。なお多層防御（D3）の
-//!   物理表への他テナント行の直接差し込みは、SQL 表が採番方式で公開 API から書けないため本ファイルでは扱わない
-//! - T5 内部 ID の接頭辞（`#1.` と `#10.`）をテナントをまたいで混同しない
-//! - T6 3 テナントが同名の SCHEMA 配下に同名のオブジェクトを作っても衝突しない
+//! - T3 修飾名・`search_path` のどちらを経由しても暗黙 RLS が外れない。T3b は Public 行を持つ共有表
+//!   （Rust API 作成の従来方式の表）でも同じ契約が成り立つ。物理表への他テナント行の直接差し込み
+//!   （D3 の多層防御）は、SQL 表が公開 API から書けないため扱わない
+//! - T5 内部 ID の接頭辞（`#1.` と `#10.`）の混同、T6 3 テナントが同名 SCHEMA 配下に同名オブジェクトを作る衝突
 //! - T7 試行総数の固定（各テストの末尾）、T8 検査器自身への負の対照
-//! - T9 未修飾名（`search_path` 経由）の書き込み・DDL の存在秘匿（双子 DB）と、同名 SCHEMA・同名表の
-//!   テナント間の書き込み分離（Issue #3199）
-//!
-//! オラクルは production の `PolicyContext::is_visible`／`is_owner` を呼ばず、テスト側が持つ真実値
-//! （どのテナントが何を入れたか）から期待集合を自前で計算する。
+//! - T9 未修飾名の書き込み・DDL の存在秘匿（双子 DB）と、同名 SCHEMA・同名表のテナント間の書き込み分離
 
 use std::collections::BTreeSet;
 

@@ -106,8 +106,8 @@ fn column_n(core: &EngineCore, tenant: &str) -> Vec<i64> {
     rows.into_iter().map(|(_, n)| n).collect()
 }
 
-/// 採番の印の列は仮値 `Null` で運ばれるが、INSERT バイト量上限（INDEX-4）には固定幅で計上される
-/// （codex-review P1）。BIGINT 列だけの複数行 VALUES が上限超過で `54000` に拒否され、
+/// 採番の印の列は仮値 `Null` で運ばれるが、INSERT バイト量上限（INDEX-4）には固定幅で計上される。
+/// BIGINT 列だけの複数行 VALUES が上限超過で `54000` に拒否され、
 /// 採番（値の消費）も行の書き込みも起きない。
 #[test]
 fn nextval_columns_count_toward_insert_byte_limit() {

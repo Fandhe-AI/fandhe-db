@@ -122,9 +122,8 @@ fn insert_resend_same_content_is_23505_and_different_content_is_22023() {
 // --- 型付き INSERT（公開 API `engine::tenant::insert_typed_row` 経由）: 同一
 //     operation_id・同一内容だが visibility のみ異なる再送は、内容一致の
 //     23505 ではなく内容不一致の 22023 として区別できなければならない
-//     （codex-review P1・cursor bugbot 指摘・PR #248 の回帰固定。SQL 表層の
-//     `INSERT` 文は visibility を常に `Private` に固定するため公開 API を直接
-//     呼んで検証する。`sql::exec` のドキュメント参照）。
+//     （SQL 表層の `INSERT` 文は visibility を常に `Private` に固定するため
+//     公開 API を直接呼んで検証する。`sql::exec` のドキュメント参照）。
 #[test]
 fn typed_insert_resend_with_different_visibility_is_22023_not_23505() {
     let path = unique_db_path("content-hash-typed-insert-visibility");

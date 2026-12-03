@@ -51,8 +51,7 @@ fn expected_class(e: &TenantWriteError) -> ErrorClass {
         TenantWriteError::UniqueViolation => ErrorClass::UniqueViolation,
         TenantWriteError::CheckViolation { .. } => ErrorClass::CheckViolation,
         TenantWriteError::WithCheckOptionViolation => ErrorClass::WithCheckOptionViolation,
-        // オーナー判断（2026-09-28・Issue #1075）: 内側の `SqlSurfaceError` の
-        // 分類（通常の式評価と同じ）へ委譲する。`XX000` 固定ではなくなった。
+        // 内側の `SqlSurfaceError` の分類（通常の式評価と同じ）へ委譲する。
         TenantWriteError::CheckEvaluationFailed(inner) => inner.error_class(),
         // Issue #1649: 式索引の式の評価エラーも内側の分類へ委譲する。
         TenantWriteError::IndexExpressionEvaluationFailed(inner) => inner.error_class(),

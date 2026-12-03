@@ -353,7 +353,7 @@ fn schema_names_do_not_collide_with_relations_and_existing_behavior_is_unchanged
     ok_as(&core, "alice", &mut s, "DROP SCHEMA s");
 }
 
-/// 一時表を持つセッションでも `CREATE SCHEMA`／`DROP SCHEMA` が通る（Issue #1713 の Bugbot 指摘）。
+/// 一時表を持つセッションでも `CREATE SCHEMA`／`DROP SCHEMA` が通る。
 /// SCHEMA 名は関係名と別の名前空間のため、一時表名（`create`／`schema`／`drop` や SCHEMA 名と同名）と
 /// トークンが一致しても 0A000 にならない。simple query（トークン走査）と extended
 /// （`execute_parsed_in_session` の粗いゲート）の両経路を覆う。

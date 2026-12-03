@@ -1,24 +1,17 @@
-//! SQL 表層（`EngineCore::execute_sql_in_session`／`execute_sql`）における
-//! 型横断の拒否マトリクス（Issue #897、対象ビヘイビア: TABLE-6・TABLE-7・
-//! TASK-86。関連ポインタ: RLS-7／RLS-9・ERR-1／ERR-2）。
+//! SQL 表層（`EngineCore::execute_sql_in_session`／`execute_sql`）における型横断の拒否マトリクス
+//! （TABLE-6・TABLE-7・TASK-86。関連ポインタ: RLS-7／RLS-9・ERR-1／ERR-2）。
 //!
-//! `tests/column_type_integer.rs`・`tests/*_column.rs` と同じ流儀（実
-//! `Storage`＋`CpuScalarProvider`、`USING OPERATION_ID` 必須化）を踏襲し、
-//! 型ごとの (列, 不正リテラル, 期待 `wire_code`) を 1 つの表にまとめて横断検証する。
-//! 期待 `wire_code` は本ファイルが新しく決めるものではなく、既存の型別結合
-//! テストが固定している現行値をそのまま踏襲する（各ケースにポインタを付記）。
+//! `tests/column_type_integer.rs`・`tests/*_column.rs` と同じ流儀（実 `Storage`＋`CpuScalarProvider`、
+//! `USING OPERATION_ID` 必須化）で、型ごとの (列, 不正リテラル, 期待 `wire_code`) を 1 つの表にまとめて検証する。
+//! 期待 `wire_code` は既存の型別結合テストが固定している現行値を踏襲する（各ケースにポインタを付記）。
 //!
 //! 検証観点:
-//! - 型ごとの不正リテラルが期待 `wire_code` で拒否される
-//! - 拒否後も `COUNT(*)` が変化しない（副作用ゼロ）
-//! - 同じ `operation_id` で正しい値を再送すると成功する（台帳に記録されない
-//!   ため再送が新規操作として扱われる）
+//! - 型ごとの不正リテラルが期待 `wire_code` で拒否され、拒否後も `COUNT(*)` が変化しない（副作用ゼロ）
+//! - 同じ `operation_id` で正しい値を再送すると成功する（拒否は台帳に記録されない）
 //! - 境界ちょうどのリテラルは受理され、SELECT で読み戻せる
-//! - RLS-9: 拒否応答が他テナントの境界値行の有無で変わらない・他テナント行が
-//!   自テナントの scan／COUNT から見えない
+//! - RLS-9: 拒否応答が他テナントの境界値行の有無で変わらない・他テナント行が自テナントの scan／COUNT から見えない
 //!
-//! 値の形式不正は `22P02`、日時の書式違反は `22007`（Issue #1187・ERR-6）。
-//! 本ファイルは現行の production 応答のみを固定する。
+//! 値の形式不正は `22P02`、日時の書式違反は `22007`（ERR-6）。
 
 use engine::catalog::{ArrayElemType, ArrayType, ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;

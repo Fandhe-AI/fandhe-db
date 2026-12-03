@@ -1134,7 +1134,7 @@ fn public_table_with_schema_scoped_enum_stays_denied_in_a_txn() {
     rollback(&core, &mut session, &mut txn);
 }
 
-/// Issue #3547（codex P1）: `search_path = public, s` で `s.mood` が確定済みでも、同じ Tx で作った
+/// `search_path = public, s` で `s.mood` が確定済みでも、同じ Tx で作った
 /// `public.mood` を列型に使える。型の存在確認を確定済みカタログで引くと未確定の `public.mood` を見落とし、
 /// `s.mood` へ書き換わってスキーマ境界をまたぐ依存（`42501`）になる。
 #[test]
@@ -1180,7 +1180,7 @@ fn unqualified_type_resolves_to_the_enum_created_in_the_same_txn_before_a_later_
     );
 }
 
-/// Issue #3547（codex P1）: 拡張クエリでも同じ。Parse は確定済みカタログで `mood` を `s.mood` に解決するが、
+/// 拡張クエリでも同じ。Parse は確定済みカタログで `mood` を `s.mood` に解決するが、
 /// 同じ Tx で `public.mood` を作ったあとの Bind 前の再解決（`refresh_prepared_in_txn`）が共有 write txn を
 /// 参照し、列型を `public.mood` にする（簡易クエリと同じ結果）。
 #[test]
@@ -1235,7 +1235,7 @@ fn extended_query_resolves_the_enum_created_in_the_same_txn_before_a_later_schem
         "22P02"
     );
 }
-/// Issue #3547（codex P1）: 公開 `bind_prepared_in_txn`（再解決を内部で行う入口）も、同じ Tx で作った
+/// 公開 `bind_prepared_in_txn`（再解決を内部で行う入口）も、同じ Tx で作った
 /// `public.mood` を列型に解決する（`refresh_prepared_in_txn` と同じ読み取り源の選択）。
 #[test]
 fn bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn() {
@@ -1378,13 +1378,11 @@ fn create_table_enum_after_schema_rename_reaches_the_schema_ddl_gate() {
     rollback(&core, &mut session, &mut txn);
 }
 
-/// Issue #3547（codex P2）: Describe（`describe_prepared_in_txn`）に、Bind 前の再解決を経ていない元の準備済み文を
-/// 渡しても、Describe 自身が同じ Tx で作った `public.mood` を共有 write txn から解決して成功し（結果列なし）、
-/// 続く Bind・Execute も `public.mood` で通る。なお CREATE TABLE は結果列を持たず、`s.mood` と `public.mood` の
-/// どちらを選んでも Describe の戻り値は同じになる。選択そのものは `writer_path_src` を共有する Bind 側の
-/// テスト（`bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn`）と、Describe 側を権限の再検査結果で
-/// 固定する engine 内の単体テスト（`core::schema_acl_tests::explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind`。
-/// Issue #3619）が固定する。
+/// Describe（`describe_prepared_in_txn`）に、Bind 前の再解決を経ていない元の準備済み文を渡しても、
+/// 同じ Tx で作った `public.mood` を共有 write txn から解決して成功し（結果列なし）、続く Bind・Execute も通る。
+/// CREATE TABLE は結果列を持たないため、`s.mood` と `public.mood` のどちらを選んでも Describe の戻り値は同じ。
+/// 選択そのものは Bind 側のテスト（`bind_prepared_in_txn_resolves_the_enum_created_in_the_same_txn`）と、
+/// 権限の再検査結果で固定する単体テスト（`core::schema_acl_tests::explicit_txn_describe_resolves_enum_type_on_the_same_source_as_bind`）が固定する。
 #[test]
 fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_txn_type() {
     let (core, _g) = new_core("sql3547-describe-path");
@@ -1430,7 +1428,7 @@ fn describe_prepared_in_txn_accepts_the_original_prepared_statement_after_same_t
     );
 }
 
-/// Issue #3547（codex P1）: 同じ未修飾の型名は `CREATE TABLE` の列型と `DROP TYPE` で同じ型に解決される。
+/// 同じ未修飾の型名は `CREATE TABLE` の列型と `DROP TYPE` で同じ型に解決される。
 /// 確定済みの `s.mood` と `search_path = public, s` があり、同じ Tx で作った `public.mood` を列型に使った後の
 /// `DROP TYPE mood` は、`s.mood`（SCHEMA 配下の型 DDL の `0A000`）ではなく `public.mood` に解決され、
 /// 依存列があるため `2BP01` になる。

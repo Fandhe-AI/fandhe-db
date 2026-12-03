@@ -59,9 +59,8 @@ impl Xorshift64 {
 
 // ---------- テスト共通のセットアップ ----------
 
-// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-// `crates/engine/src/test_util/temp_db.rs` へ一本化した（Bugbot Low 指摘・PR #194:
-// このファイルにローカル複製が残っていた）。
+// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は
+// `crates/engine/src/test_util/temp_db.rs` に一本化している。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -220,8 +219,7 @@ fn seed_corpus(storage: &Storage, rows_per_tenant: u64, seed: u64) {
         }
     }
     // 投入はテナント境界付きバッチ API（`tenant::insert_rows`）経由で行う
-    // （codex-review P0 指摘・PR #194 対応で `Storage::insert_rows_into_table` は
-    // `pub(crate)` 化した）。ガード付き API は 1 バッチ内のテナント混在を
+    // （`Storage::insert_rows_into_table` は `pub(crate)`）。ガード付き API は 1 バッチ内のテナント混在を
     // `Forbidden` で拒否するため、テナントごとにバッチを分ける。
     for tenant in tenants {
         let ctx =
@@ -313,12 +311,9 @@ fn recover4_write_breach_attempts_are_all_rejected_and_data_is_unchanged() {
             &attacker,
             target,
             &row,
-            // `seed_corpus` が tenant-a 名義の正当な投入で "test-op" を既に使用済み
-            // （TASK-94・RECOVER-3 は operation_id をテナント×テーブル単位で一意化する）
-            // ため、越境試行の検証には別の未使用 operation_id を使う（PR #247
-            // codex-review 指摘対応。越境試行はいずれも所有権判定より先に拒否・abort
-            // されるため台帳へは残らないが、"test-op" を再利用すると seed 時点の
-            // 正当な記録と衝突し `DuplicateOperationId` を誤って観測してしまう）。
+            // `seed_corpus` が tenant-a 名義の投入で "test-op" を使用済み（RECOVER-3: operation_id は
+            // テナント×テーブル単位で一意）のため、別の未使用 operation_id を使う。越境試行は所有権判定
+            // より先に拒否・abort され台帳へ残らないが、再利用すると `DuplicateOperationId` を誤観測する。
             &engine::recovery::required_op_id::OperationId::parse("test-op-breach")
                 .expect("valid operation_id"),
         );
@@ -816,7 +811,6 @@ fn recover4_owner_writes_succeed_so_the_guard_is_not_vacuous() {
 
 // 対象ビヘイビア: RECOVER-4（負方向・検査器の実効性）。ガードを経由しない生の書き込み
 // （`Storage::insert_row_into_table`）で tenant-b 行を上書きした場合に `snapshot_table` の
-// 前後比較が差分を検出できることの確認は、当該 API を `pub(crate)` 化した
-// （codex-review P0 指摘・PR #194。クレート外部から到達不能にした）ことに伴い、
-// クレート内ユニットテスト（`crates/engine/src/tenant.rs` の
-// `raw_insert_row_into_table_bypasses_tenant_guard`）へ移設した。
+// 前後比較が差分を検出できることの確認は、当該 API が `pub(crate)` でクレート外部から到達できない
+// ため、クレート内ユニットテスト（`crates/engine/src/tenant.rs` の
+// `raw_insert_row_into_table_bypasses_tenant_guard`）に置いている。

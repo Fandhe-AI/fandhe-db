@@ -1,4 +1,4 @@
-//! `ALTER COLUMN TYPE` の後の拡張クエリ（拒否される文）のテナント越境（alice・bob・carol の 3 テナント。SQL-80 の
+//! `ALTER COLUMN TYPE` の後の拡張クエリ（Parse 時の型で再解析して受理する文と、拒否のまま残る文）のテナント越境（alice・bob・carol の 3 テナント。SQL-80 の
 //! ポインタ、Issue #3745。設計記録: `docs/design/explicit-transaction.md` の「#3745 の実装記録」）。
 //!
 //! 固定するのは (a) alice の文が bob・carol の行（同じキー）を読み書きしないこと、(b) 他テナントの SCHEMA の
@@ -10,7 +10,7 @@ use engine::core::EngineCore;
 
 use crate::sql3737_common::brief;
 use crate::sql3745_common::{
-    auto_ok, new_core, observe, operator, parse, probe_auto, texts, tx, tx_ok,
+    auto_ok, new_core, observe, operator, parse, probe_auto, probe_tx, texts, tx, tx_ok, Ext,
     REFRESH_INCOMPATIBLE as RI,
 };
 
@@ -73,6 +73,14 @@ fn alice_view(core: &EngineCore) -> Vec<String> {
     );
     let got = observe(core, "alice", &mut s, &mut t, &upd, &texts(&["5", "1"]));
     out.push(format!("{got:?}"));
+    // 受理した UPDATE は alice の行だけを Tx の中で書き換える（Issue #3823）。
+    out.push(probe_tx(
+        core,
+        "alice",
+        &mut s,
+        &mut t,
+        "SELECT id, ni FROM t ORDER BY id",
+    ));
     // 他テナントにだけ在る SCHEMA を指す文（Parse・簡易クエリ・DDL）。
     for sql in [
         "INSERT INTO s.t (id, ni) VALUES ($1, $2) USING OPERATION_ID 'o9'",
@@ -112,7 +120,6 @@ fn alice_view(core: &EngineCore) -> Vec<String> {
 
 /// (a)(c): bob・carol の行・SCHEMA が有る世界と無い世界で、alice の観測が完全に一致する。絶対値も固定する。
 /// (b): 他テナントの SCHEMA を指す文の SQLSTATE・文言が、誰も持たない世界と一致する。
-// tracked: #3697
 #[test]
 fn other_tenants_rows_and_schemas_never_change_alices_answer() {
     let (with, _g1) = tenants_world("sql3745-with", true);
@@ -122,10 +129,8 @@ fn other_tenants_rows_and_schemas_never_change_alices_answer() {
     assert_eq!(a, b);
     let missing = "3F000: schema does not exist: s";
     let want = vec![
-        format!(
-            "{:?}",
-            crate::sql3745_common::Ext::of(RI, RI, "skipped", "InTransaction")
-        ),
+        format!("{:?}", Ext::of("ok", "ok", "UPDATE 1", "InTransaction")),
+        "1,5".to_string(),
         format!(
             "INSERT INTO s.t (id, ni) VALUES ($1, $2) USING OPERATION_ID 'o9' => PARSE {missing}"
         ),
@@ -164,9 +169,10 @@ fn alices_statements_never_write_other_tenants_rows() {
     );
 }
 
-/// A9: 拒否の文言は固定文言で、名前・存在・件数を含まない。対象（列の型が変わった表）が有る場合の拒否と、他テナントの
-/// 表・無い表を指す場合の文言を `to_string()` で比べる。
-// tracked: #3697
+/// A9: 拒否のまま残る形（結果列の型が変わる文）の文言は固定文言で、名前・存在・件数を含まない。受理する形の応答にも
+/// 他テナントの値が出ない。対象（列の型が変わった表）が有る場合の拒否の文言を `to_string()` で比べる。
+/// 拒否は PG17 と Bind が同じ SQLSTATE（`0A000`）で、名前を含まない契約を固定する意図的な拒否。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn rejection_text_is_fixed_and_does_not_depend_on_what_exists() {
     let (core, _g) = tenants_world("sql3745-fixed-text", true);
@@ -177,7 +183,15 @@ fn rejection_text_is_fixed_and_does_not_depend_on_what_exists() {
         &core,
         &s,
         &t,
-        "INSERT INTO t (id, ni) VALUES ($1, $2) USING OPERATION_ID 'o1'",
+        "INSERT INTO t (id, ni) VALUES ($1, $2) RETURNING ni USING OPERATION_ID 'o1'",
+        &[],
+    )
+    .expect("parse");
+    let ok_insert = parse(
+        &core,
+        &s,
+        &t,
+        "INSERT INTO t (id, ni) VALUES ($1, $2) USING OPERATION_ID 'o2'",
         &[],
     )
     .expect("parse");
@@ -194,5 +208,21 @@ fn rejection_text_is_fixed_and_does_not_depend_on_what_exists() {
         "\"t\"", " t ", "ni", "alice", "bob", "carol", "10", "200", "300",
     ] {
         assert!(!got.bind.contains(forbidden), "{forbidden}: {}", got.bind);
+    }
+    // 受理する形の応答（タグ・状態）にも、他テナントの値は出ない。
+    let acc = observe(
+        &core,
+        "alice",
+        &mut s,
+        &mut t,
+        &ok_insert,
+        &texts(&["3", "7"]),
+    );
+    assert_eq!(acc.bind, "ok");
+    for forbidden in ["200", "201", "300", "301", "bob", "carol"] {
+        assert!(
+            !format!("{acc:?}").contains(forbidden),
+            "{forbidden}: {acc:?}"
+        );
     }
 }
