@@ -734,6 +734,15 @@ impl SessionTimeZone {
                     return None;
                 }
                 let display = persisted_display(display)?;
+                // 表示値は秒から作る正規形（10 進の時間由来）か、`parse_setting` が同じ秒・同じ表示値で
+                // 返す裸の offset 形に限る。NUL 付加や秒と矛盾する値は拒否する（fail-closed）。
+                let canonical = Self::fixed_from_hours_setting(i64::from(secs)).display == display
+                    || Self::parse_setting(&display).ok().is_some_and(|p| {
+                        matches!(p.repr, TzRepr::Fixed(s) if s == secs) && p.display == display
+                    });
+                if !canonical {
+                    return None;
+                }
                 Some(SessionTimeZone {
                     repr: TzRepr::Fixed(secs),
                     display,
@@ -2084,6 +2093,18 @@ mod tests {
         // 表示値が解決できない・Tz として一致しない値は拒否する。
         assert!(SessionTimeZone::from_persisted_bytes(&[2, b'N', b'o', b'/', b'Z']).is_none());
         assert!(SessionTimeZone::from_persisted_bytes(&[2, b'9']).is_none());
+        // Fixed の表示値は秒と整合する正規形に限る（NUL 付加・秒と矛盾する値は拒否）。
+        let mut with_nul = fixed.clone();
+        with_nul.push(0);
+        assert!(SessionTimeZone::from_persisted_bytes(&with_nul).is_none());
+        let mut mismatch = fixed.clone();
+        mismatch[1..5].copy_from_slice(&(10 * 3600_i32).to_le_bytes());
+        assert!(SessionTimeZone::from_persisted_bytes(&mismatch).is_none());
+        for input in ["9", "-3.5", "+09:00", "-05:30"] {
+            let tz = SessionTimeZone::parse_setting(input).unwrap();
+            let back = SessionTimeZone::from_persisted_bytes(&tz.to_persisted_bytes()).unwrap();
+            assert_eq!(back.display(), tz.display());
+        }
         // 最大の Fixed の表示値が長さ上限に収まる。
         let max = SessionTimeZone::parse_setting("167.99").unwrap();
         assert!(max.display().len() <= MAX_TIMEZONE_SETTING_LEN);
