@@ -3,11 +3,9 @@
 //! `core::matview_legacy_migration_tests`。
 use super::*;
 use crate::catalog::materialized::test_support::{
-    lineage_of, revert_to_legacy_layout, revert_to_pre_keyed_layout,
+    lineage_of, put_entity_raw, revert_to_legacy_layout, revert_to_pre_keyed_layout,
 };
-use crate::catalog::materialized::{
-    store_populated_in_txn, tenant_has_entity_in, MaterializedViewDef,
-};
+use crate::catalog::materialized::{tenant_has_entity_in, MaterializedViewDef};
 use crate::catalog::{table_generation_in_txn, ColumnDef, ColumnType, TableSchema};
 use crate::policy::PolicyContext;
 use crate::row_codec::Value;
@@ -174,19 +172,13 @@ fn an_orphan_legacy_layout_is_not_attributed_and_never_read() {
     }
     assert_eq!(migrate_matview_generations(&s).expect("migrate"), 0);
     assert_eq!(attribution(&s, "ghost"), None);
-    // 同名の matview を後から作って実体化済みにしても、孤児の旧メタは読まれない。
-    s.create_materialized_view(&def("ghost")).expect("create");
-    let txn = s.begin_write_txn().expect("w");
-    store_populated_in_txn(&txn, "ghost", true).expect("populated");
-    // commit 記録（SQL-38）: 素の書き込みは DDL として記録する（変更ログ有効のオラクル試験で記録不能にならないため）。
-    crate::storage::commit_log::note_ddl(&txn, "ghost");
-    crate::catalog::bump_table_generation_in_txn(&txn, "ghost").expect("bump");
-    crate::recovery::commit_boundary::commit(txn).expect("commit");
-    assert_eq!(
-        s.read_materialized_view("ghost", &ctx("alice"))
-            .expect("read"),
-        None
-    );
+    // 定義が無い間は、孤児の旧メタは読み取りに現れない（`ViewNotFound`）。
+    assert!(matches!(
+        s.read_materialized_view("ghost", &ctx("alice")),
+        Err(CatalogError::ViewNotFound(_))
+    ));
+    let rt = s.db().begin_read().expect("read");
+    assert!(!tenant_has_entity_in(&rt, "ghost", "alice").expect("has"));
 }
 
 #[test]
@@ -274,9 +266,6 @@ fn a_versioned_definition_with_legacy_entities_is_attributed_to_its_current_gene
     let before = raw_def(&s, "mv");
     assert_eq!(before.first(), Some(&2));
     let lin = lineage_of(&s, "mv");
-    for t in ["alice", "bob", "carol"] {
-        assert_eq!(s.read_materialized_view("mv", &ctx(t)).expect("read"), None);
-    }
     assert_eq!(migrate_matview_generations(&s).expect("migrate"), 1);
     // 定義は書き換えず（世代も払い出し直さない）、今の世代へ帰属させる。
     assert_eq!(raw_def(&s, "mv"), before);
@@ -315,4 +304,72 @@ fn a_versioned_definition_with_generation_entities_or_without_entities_is_left_a
     assert!(!touched);
     assert_eq!(attribution(&s, "empty"), None);
     assert_eq!(attribution(&s, "keyed"), None);
+}
+
+#[test]
+fn legacy_entities_are_readable_without_the_migration_having_run() {
+    // 変更ログを有効にした既存 DB は open で移行を書かない（LSN を欠落させない）。記録が無くても、帰属待ちの
+    // 状態（旧レイアウトのメタがあり世代つきのメタが無い）の旧レイアウトは今の世代の実体として読める。
+    let (_g, s) = open("mig-unit-pending-read");
+    pre_keyed_matview(&s, "mv");
+    let before = {
+        let rt = s.db().begin_read().expect("read");
+        crate::storage::current_generation_in_txn(&rt).expect("gen")
+    };
+    for t in ["alice", "bob", "carol"] {
+        let got = s
+            .read_materialized_view("mv", &ctx(t))
+            .expect("read")
+            .expect("entity");
+        assert_eq!(got.rows, vec![row(&format!("{t}-row"))], "{t}");
+    }
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("dave")).expect("read"),
+        None
+    );
+    let rt = s.db().begin_read().expect("read");
+    assert!(tenant_has_entity_in(&rt, "mv", "carol").expect("has"));
+    assert!(!tenant_has_entity_in(&rt, "mv", "dave").expect("has"));
+    assert_eq!(
+        crate::storage::current_generation_in_txn(&rt).expect("gen"),
+        before
+    );
+    drop(rt);
+    assert_eq!(attribution(&s, "mv"), None);
+}
+
+#[test]
+fn legacy_entities_are_not_read_once_a_generation_entity_exists() {
+    let (_g, s) = open("mig-unit-coexist");
+    pre_keyed_matview(&s, "mv");
+    let generation = lineage_of(&s, "mv").generation;
+    put_entity_raw(&s, "mv", generation, 1, &ctx("alice"), &[row("new")]);
+    let got = s
+        .read_materialized_view("mv", &ctx("alice"))
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("new")]);
+    // 世代つきの実体と旧レイアウトが併存する定義は、旧レイアウトを読まない（fail-closed）。
+    for t in ["bob", "carol"] {
+        assert_eq!(s.read_materialized_view("mv", &ctx(t)).expect("read"), None);
+    }
+}
+
+#[test]
+fn a_recreated_matview_does_not_revive_the_legacy_entities() {
+    let (_g, s) = open("mig-unit-recreate");
+    pre_keyed_matview(&s, "mv");
+    s.drop_materialized_view("mv").expect("drop");
+    s.create_materialized_view(&def("mv")).expect("recreate");
+    s.replace_materialized_view_entities("mv", &[(ctx("alice"), vec![row("fresh")])], 10)
+        .expect("replace");
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("bob")).expect("read"),
+        None
+    );
+    let got = s
+        .read_materialized_view("mv", &ctx("alice"))
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("fresh")]);
 }

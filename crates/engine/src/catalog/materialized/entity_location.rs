@@ -211,6 +211,16 @@ pub(super) fn meta_present_in<S: ReadSource>(
     Ok(found)
 }
 
+/// 旧レイアウトの実体が、記録の有無によらず「帰属待ちの状態」か。記録が無く、旧レイアウトのメタがあり、現行の
+/// 世代 `generation` の世代つきのメタが無いときに真。`generation` は 1 以上（0 は偽）。
+fn legacy_pending_by_state<S: ReadSource>(src: &S, name: &str, generation: u64) -> Result<bool> {
+    if generation == 0 {
+        return Ok(false);
+    }
+    Ok(meta_present_in(src, LEGACY_ENTITY_META_TABLE, name, None)?
+        && !meta_present_in(src, GENERATION_ENTITY_META_TABLE, name, Some(generation))?)
+}
+
 /// 定義の現行の世代 `generation` へ、旧レイアウトの実体を帰属させる必要があるか（#3938 の移行の判定）。
 /// 記録が無く、旧レイアウトのメタがあり、現行の世代の世代つきのメタが無いときだけ真。定義の版（v1・v2）には
 /// よらない（世代の導入後・世代つきの実体の導入前の版は、v2 の定義へ旧レイアウトへ実体を書いていた）。
@@ -222,8 +232,25 @@ pub(super) fn legacy_pending_in<S: ReadSource>(
     if generation == 0 || legacy_attributed_in(src, name, generation)? {
         return Ok(false);
     }
-    Ok(meta_present_in(src, LEGACY_ENTITY_META_TABLE, name, None)?
-        && !meta_present_in(src, GENERATION_ENTITY_META_TABLE, name, Some(generation))?)
+    legacy_pending_by_state(src, name, generation)
+}
+
+/// 旧レイアウトを今の世代の実体として読んでよいか。記録が一致するか、記録は無くても帰属待ちの状態
+/// （[`legacy_pending_by_state`]）のとき真。変更ログを有効にした既存 DB は `open` では移行を書かず
+/// （LSN を欠落させないため。`enable_change_log` が書く）、読み取りの `open` でも既存の実体を読めるようにする。
+/// 書き込みを伴わない点検だけで、世代つきの実体と旧レイアウトが併存する定義・定義の無い名前（孤児）は読まない。
+pub(super) fn legacy_readable_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    if generation == 0 {
+        return Ok(false);
+    }
+    if legacy_attributed_in(src, name, generation)? {
+        return Ok(true);
+    }
+    legacy_pending_by_state(src, name, generation)
 }
 
 /// 旧レイアウトのメタ値 v1（`[1][row_count u64 LE]`）の長さ。
@@ -283,7 +310,7 @@ pub(super) fn read_meta_in<S: ReadSource>(
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    if !legacy_attributed_in(src, name, loc.generation())? {
+    if !legacy_readable_in(src, name, loc.generation())? {
         return Ok(None);
     }
     let meta = match src.open_table(LEGACY_ENTITY_META_TABLE) {
@@ -317,7 +344,7 @@ pub(super) fn meta_exists_in<S: ReadSource>(
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(e) => return Err(e.into()),
     }
-    if !legacy_attributed_in(src, name, loc.generation())? {
+    if !legacy_readable_in(src, name, loc.generation())? {
         return Ok(false);
     }
     match src.open_table(LEGACY_ENTITY_META_TABLE) {

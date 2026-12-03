@@ -16,6 +16,7 @@ use super::{
 use crate::catalog::{Storage, TableSchema};
 use crate::policy::PolicyContext;
 use crate::row_codec::{self, Value};
+use crate::storage::change_log::CaptureWriteTxn as _;
 use crate::storage::Visibility;
 
 /// matview `name` の現行の世代・版。
@@ -98,6 +99,7 @@ pub(crate) fn remove_context_meta_raw(s: &Storage, name: &str, context: &PolicyC
 }
 
 /// `contexts` の実体を旧レイアウト（`matview_entities` の v1 値と `matview_rows/{名前}`）へ書く（定義は触らない）。
+/// 変更ログ有効の DB でも使えるよう、捕捉の包み（`*_logged`）を通して書く。
 fn put_legacy_entities(
     txn: &redb::WriteTransaction,
     name: &str,
@@ -106,8 +108,10 @@ fn put_legacy_entities(
 ) {
     let legacy_name = legacy_rows_table_name(name);
     let rows_def: MatviewRowsDef = TableDefinition::new(&legacy_name);
-    let mut rows_table = txn.open_table(rows_def).expect("rows");
-    let mut meta = txn.open_table(LEGACY_ENTITY_META_TABLE).expect("meta");
+    let mut rows_table = txn.open_table_logged(rows_def).expect("rows");
+    let mut meta = txn
+        .open_table_logged(LEGACY_ENTITY_META_TABLE)
+        .expect("meta");
     for (context, rows) in contexts {
         let key = ContextKey::from_context(context);
         for (i, values) in rows.iter().enumerate() {
@@ -138,7 +142,9 @@ pub(crate) fn revert_to_pre_keyed_layout(
     let loc = EntityLocation::at(name, generation).expect("loc");
     let txn = s.begin_write_txn().expect("w");
     {
-        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        let mut meta = txn
+            .open_table_logged(GENERATION_ENTITY_META_TABLE)
+            .expect("meta");
         let keys: Vec<Vec<u8>> = meta
             .iter()
             .expect("iter")
@@ -150,7 +156,7 @@ pub(crate) fn revert_to_pre_keyed_layout(
     }
     let rows_name = loc.rows_table_name();
     let rows_def: MatviewRowsDef = TableDefinition::new(&rows_name);
-    txn.delete_table(rows_def).expect("drop rows");
+    txn.delete_table_logged(rows_def).expect("drop rows");
     put_legacy_entities(&txn, name, &schema, contexts);
     crate::storage::commit_log::note_ddl(&txn, name);
     bump_table_generation_in_txn(&txn, name).expect("bump");

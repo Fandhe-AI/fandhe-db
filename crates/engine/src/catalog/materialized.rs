@@ -207,11 +207,11 @@ pub(crate) fn audit_matview_rows(
             audit.orphan = true;
             return Ok(audit);
         }
-        // 旧レイアウトは、世代 0（帰属待ち）か、定義の世代へ帰属済み（#3938 の記録と一致）のときだけ監査する。
-        // どちらでもない（再作成・世代の更新の後に残った）旧レイアウトは孤児（回収は #3950）。
+        // 旧レイアウトは、世代 0（帰属待ち）か、定義の世代へ帰属済み（#3938 の記録と一致）か、記録は無いが帰属待ちの
+        // 状態（変更ログ有効の DB を `enable_change_log` なしで開いた場合）のときだけ監査する。どれでもない（再作成・世代の更新の後に残った）旧レイアウトは孤児（回収は #3950）。
         RowsTableLayout::Legacy
             if lineage.generation != 0
-                && !entity_location::legacy_attributed_in(read_txn, name, lineage.generation)? =>
+                && !entity_location::legacy_readable_in(read_txn, name, lineage.generation)? =>
         {
             audit.orphan = true;
             return Ok(audit);

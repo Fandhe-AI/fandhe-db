@@ -2786,10 +2786,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 追加: `catalog/materialized/migration.rs`。`Storage::open_with_durability`（`legacy_id_migration` の直後。変更ログ有効の DB は `enable_change_log` の有効化の直後）が呼ぶ。v1 の定義ごとに 1 つの write txn で、先頭で v1 のままかを読み直し、新しい世代を払い出して v2 へ上げ、帰属の記録を 1 件書き、`note_ddl` と表単位の世代の bump を同じ txn で行って commit する。対象が無ければ write txn を開かない。
 - 対象の判定: v1 は常に対象。v2 の定義は、記録が無く・旧レイアウトのメタがあり・現行の世代の世代つきのメタが無いときだけ対象（世代の導入後・世代つきの実体の導入前の版が作った DB。世代は払い出し直さず今の世代へ帰属させ、定義は書き換えない）。
+- 書けない open: 変更ログ有効の DB は `open` で移行を書かない（LSN の欠落を作らない）。読み取り側は、記録が無くても帰属待ちの状態（旧レイアウトのメタあり・現行の世代の世代つきのメタなし）の旧レイアウトを読む（`legacy_readable_in`。書き込みを伴わない）。併存・孤児は読まない。限界は設計記録 5.2（世代 0 の定義は `enable_change_log` まで読めない）。
 - 帰属の記録: 別表 `matview_legacy_attributions`（名前 → 世代。型は既存の `TableDefinition<&str, u64>`。`NOT_SCHEMA_TABLES` に登録）。読み取り（`read_materialized_view_in`・`tenant_has_entity_in`・一意性の有効性の関門）は、世代つきのメタが無く記録の世代が定義の世代と一致するときだけ、旧レイアウトのメタ・行表を読む。書き込みは常に世代つきのレイアウト。記録は旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消える。
 - 作業量は定義の件数に比例し、行・メタ・行表は書き直さない。定義の本体 bytes と `relation_revision` は変えず、指紋・portal の同一性も変わらない。
 - 失敗の扱い: decode できない定義は移行せず残す（`CorruptSchema`）。redb の I/O・txn のエラーは open を失敗させる。文言は固定で名前・テナント・値を含めない。定義の無い名前の旧レイアウト（孤児）は帰属させず、読み取りに現れない（回収は #3950）。
 - 整合検査: 世代 0 の定義の旧レイアウトは従来どおり帰属待ちで監査し、世代 1 以上の定義で記録と一致しない旧レイアウトの行表は孤児として名前だけで報告する。
-- テスト: `materialized/migration/tests.rs`（v1・v2 の帰属・冪等・孤児・壊れた定義・commit 前後の故障注入。変更ログ有効のオラクル試験で記録不能にならないよう、素の書き込みの fixture は `note_ddl` を呼ぶ）、`core/matview_legacy_migration_tests.rs`（alice・bob・carol の移行前後の読み取りの一致・REFRESH・DROP・論理ダンプの `REFRESH`）。旧形式の DB は `test_support::revert_to_legacy_layout` で作る。
+- テスト: `materialized/migration/tests.rs`（v1・v2 の帰属・冪等・孤児・壊れた定義・commit 前後の故障注入。変更ログ有効のオラクル試験で記録不能にならないよう、素の書き込みの fixture は `note_ddl` を呼ぶ）、`core/matview_legacy_migration_tests.rs`（alice・bob・carol の移行前後の読み取りの一致・REFRESH・DROP・論理ダンプの `REFRESH`・変更ログ有効の DB を有効化せず開いた読み取りと LSN の不変）。旧形式の DB は `test_support::revert_to_legacy_layout` で作る。
 - 設計記録: `matview-materialization-boundary.md` の 5.2 に実装の記録を追記。
 - 対象外: 旧レイアウトと孤児の起動時の回収は #3950、版の更新は #3943、世代の更新は #3948。

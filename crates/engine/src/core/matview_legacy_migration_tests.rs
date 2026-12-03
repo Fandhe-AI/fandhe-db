@@ -92,18 +92,23 @@ enum Base {
 
 /// 3 テナントが実体を持つ matview を作り、旧形式へ戻して閉じる。移行前の読み取り結果（各自の行）を返す。
 fn legacy_database(label: &str, base: Base) -> (std::path::PathBuf, CleanupGuard, [String; 3]) {
-    legacy_database_in(label, base, false)
+    legacy_database_in(label, base, false, false)
 }
 
-/// `pre_keyed` が真なら main の形（定義は v2 のまま・実体は旧レイアウト）、偽なら定義も v1 の形。
+/// `pre_keyed` が真なら main の形（定義は v2 のまま・実体は旧レイアウト）、偽なら定義も v1 の形。`change_log` が
+/// 真なら、最初に変更ログを有効にした DB（以後の open は移行を書かない）。
 fn legacy_database_in(
     label: &str,
     base: Base,
     pre_keyed: bool,
+    change_log: bool,
 ) -> (std::path::PathBuf, CleanupGuard, [String; 3]) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
-    let storage = Storage::open(&path).expect("open storage");
+    let mut storage = Storage::open(&path).expect("open storage");
+    if change_log {
+        storage.enable_change_log().expect("enable change log");
+    }
     if base == Base::Api {
         storage
             .create_table(&TableSchema::new(
@@ -148,8 +153,10 @@ fn legacy_database_in(
     } else {
         revert_to_legacy_layout(&core.storage, "mv", &entries);
     }
-    // 開いている間は未帰属（移行は open で走る）。
-    assert!(read_all(&core).iter().all(|o| o.starts_with("err 55000")));
+    // 定義も v1 の形は、開いている間は未帰属（移行は open で走る）。main の形は帰属待ちの状態のまま読める。
+    if !pre_keyed {
+        assert!(read_all(&core).iter().all(|o| o.starts_with("err 55000")));
+    }
     drop(core);
     (path, guard, before)
 }
@@ -256,7 +263,7 @@ fn the_logical_dump_emits_refresh_only_for_tenants_that_hold_an_entity() {
 
 #[test]
 fn reopening_a_database_with_versioned_definitions_and_legacy_entities_keeps_reads() {
-    let (path, _g, before) = legacy_database_in("mig-prekeyed", Base::Api, true);
+    let (path, _g, before) = legacy_database_in("mig-prekeyed", Base::Api, true, false);
     assert!(before[0].contains("a1") && before[1].contains("b1") && before[2].contains("c1"));
     let core = core_over(Storage::open(&path).expect("reopen"));
     let after = read_all(&core);
@@ -273,4 +280,55 @@ fn reopening_a_database_with_versioned_definitions_and_legacy_entities_keeps_rea
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
     assert!(!tables(&core).contains(&"matview_rows/mv".to_string()));
     assert_eq!(read_all(&core), before);
+}
+
+/// 変更ログを有効にした既存 DB を `enable_change_log` なしで開く（移行は書かれない）と、読み取りも論理ダンプの
+/// `REFRESH` 判定も移行済みと同じ結果で、DB への書き込み（LSN の進み）は無い。
+fn assert_readable_without_enabling_the_change_log(pre_keyed: bool, label: &str) {
+    let (path, _g, before) = legacy_database_in(label, Base::Sql, pre_keyed, true);
+    assert!(before[0].contains("a1") && before[1].contains("b1") && before[2].contains("c1"));
+    let storage = Storage::open(&path).expect("reopen without enabling");
+    let lsn = |s: &Storage| {
+        let rt = s.db().begin_read().expect("read");
+        crate::storage::current_generation_in_txn(&rt).expect("generation")
+    };
+    let before_lsn = lsn(&storage);
+    let core = core_over(storage);
+    assert_eq!(read_all(&core), before);
+    let dump = |tenant: &str| -> String {
+        let mut out = String::new();
+        core.export_logical_dump(
+            &SchemaDdlScope::shared_and_tenant(tenant),
+            TableDataFormat::Copy,
+            |item| {
+                if let LogicalDumpItem::Schema(st) = item {
+                    out.push_str(st.sql);
+                    out.push('\n');
+                }
+                Ok::<(), Infallible>(())
+            },
+        )
+        .expect("dump");
+        out
+    };
+    for who in TENANTS {
+        assert!(
+            dump(who).contains("REFRESH MATERIALIZED VIEW \"mv\""),
+            "{who}"
+        );
+    }
+    assert!(!dump("dave").contains("REFRESH MATERIALIZED VIEW"));
+    // 読み取りだけで、何も書いていない（LSN が進まず、帰属の記録も作られない）。
+    assert_eq!(lsn(&core.storage), before_lsn);
+    let rt = core.storage.db().begin_read().expect("read");
+    assert!(!rt
+        .list_tables()
+        .expect("list")
+        .any(|t| t.name() == "matview_legacy_attributions"));
+}
+
+#[test]
+fn a_change_logged_database_opened_read_only_still_reads_versioned_definitions_with_legacy_entities(
+) {
+    assert_readable_without_enabling_the_change_log(true, "mig-cl-prekeyed");
 }
