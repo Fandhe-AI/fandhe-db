@@ -64,7 +64,7 @@ fn row<'a>(embedding: &'a [f32], metadata: &'a [u8]) -> RowInput<'a> {
 }
 
 // --- (b) 排他性: `22023` は `23505`（`UniqueViolation`）等の重複拒否系とは
-//     一致しない。`22023` は Issue #2304 以降 `InvalidParameterValue` と共有するが、
+//     一致しない。`22023` は `InvalidParameterValue` と共有するが、
 //     `from_wire_code` は ERR-3 の分類へ戻り、`code` ラベルと文言で区別される。 --------
 
 #[test]
@@ -92,8 +92,8 @@ fn err3_content_mismatch_wire_code_is_exclusive_to_its_own_class() {
     // `SqlSurfaceError::OperationIdContentMismatch` 自身の写像を明示的に検証する。
     // ここまでの検証は `ErrorClass::OperationIdContentMismatch` という値そのものに
     // 閉じており、SQL 表層の variant → `ErrorClass` の対応（TASK-152・ERR-2 の
-    // `match` 表）が誤って `UniqueViolation` 等の別分類を返しても検出できない
-    // （codex-review 指摘）。`ClassifiedError` トレイト経由で `wire_code()` /
+    // `match` 表）が誤って `UniqueViolation` 等の別分類を返しても検出できない。
+    // `ClassifiedError` トレイト経由で `wire_code()` /
     // `error_class()` の両方を突き合わせ、`UniqueViolation`（`23505`）への
     // 誤写像がないことも合わせて確認する。
     let sql_err = SqlSurfaceError::OperationIdContentMismatch;
@@ -272,8 +272,7 @@ fn err3_client_message_never_leaks_content_or_tenant_on_update() {
     // 推測しにくい operation_id を用意する。固定の短い値（"op-upd" 等）だと、
     // client_message の固定文言（例: "operation_id already recorded with
     // different content"）に偶然含まれる部分文字列と衝突しない保証がなく、
-    // operation_id 自体が client_message() に混入する回帰（codex-review 指摘）を
-    // 検出できない。
+    // operation_id 自体が client_message() に混入する回帰を検出できない。
     const SECRET_OP_ID: &str = "op-9f3ac71e2b8d4f0a9c6e5d1b7a4f2e08";
 
     core.insert_row(

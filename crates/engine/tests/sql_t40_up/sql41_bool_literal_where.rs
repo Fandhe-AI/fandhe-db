@@ -632,8 +632,8 @@ fn sql41_view_with_bool_literal_roundtrips_as_literal() {
     );
 }
 
-/// PR #2297 指摘（Bugbot）: 恒偽の単純ビュー（`LIMIT`／`ORDER BY` なし）も `CREATE VIEW` が受理され、
-/// ビュー経由の SELECT は 0 行を返す。`WHERE TRUE` 側は従来どおり全行。
+/// 恒偽の単純ビュー（`LIMIT`／`ORDER BY` なし）も `CREATE VIEW` が受理され、
+/// ビュー経由の SELECT は 0 行を返す。`WHERE TRUE` 側は全行を返す。
 #[test]
 fn sql41_simple_view_with_constant_false_is_accepted_and_returns_no_rows() {
     let (storage, path) = bool_column_storage("sql41-simple-false-view");

@@ -117,8 +117,7 @@ impl LlmClient for StubLlmClient {
     }
 }
 
-/// 常に非有限（NaN）成分を含むベクトルを返す埋め込み（Cursor Bugbot Medium
-/// 指摘の回帰用: 外部埋め込み実装の異常出力を模す）。
+/// 常に非有限（NaN）成分を含むベクトルを返す埋め込み（外部埋め込み実装の異常出力を模す）。
 struct NonFiniteEmbedder {
     dim: u32,
 }
@@ -133,10 +132,8 @@ impl Embedder for NonFiniteEmbedder {
     }
 }
 
-/// 要求 1 件に対し常に 2 件のベクトルを返す埋め込み（codex-review P1 回帰用:
-/// `EngineCore::plan_using_plan_expansion` が `embed_batch` の戻り値件数を
-/// 検証せず `into_iter().next()` で先頭 1 件のみを黙って採用していた契約違反、
-/// PR #266）。
+/// 要求 1 件に対し常に 2 件のベクトルを返す埋め込み（`EngineCore::plan_using_plan_expansion` が
+/// `embed_batch` の戻り値件数を検証する契約の回帰用）。
 struct TooManyVectorsEmbedder {
     dim: u32,
 }
@@ -159,9 +156,8 @@ impl LlmClient for FailingLlmClient {
     }
 }
 
-/// 呼び出し回数を記録するスタブ（codex-review P1 指摘対応、PR #266: 無効な
-/// `LIMIT` が高コストな LLM クエリ展開（`plan_using_plan_expansion`）より前に
-/// 拒否されることを、呼び出し回数 0 で直接確認するために使う）。
+/// 呼び出し回数を記録するスタブ（無効な `LIMIT` が高コストな LLM クエリ展開
+/// （`plan_using_plan_expansion`）より前に拒否されることを、呼び出し回数 0 で直接確認する）。
 struct CountingLlmClient {
     response: String,
     calls: std::sync::atomic::AtomicUsize,
@@ -246,12 +242,11 @@ fn using_plan_dispatch_reaches_hybrid_execution_and_returns_seeded_rows() {
 
 #[test]
 fn using_plan_reembeds_expanded_text_not_the_raw_question() {
-    // PLAN-10 ポインタ: 密側の再埋め込み対象は `query_planner::
-    // render_reembedding_text`（固定接頭辞 `search_query: ` ＋質問＋展開検索語の
-    // 決定的結合）であり、原質問だけの埋め込みを使い回さない（codex-review P1
-    // 指摘対応、PR #266。密側と疎側〔`sql::using_plan::expanded_query_text`〕は
-    // 別テキスト）。`RecordingEmbedder` が実際に渡されたテキストを記録するため、
-    // 原質問そのものとは異なることを直接確認する。
+    // PLAN-10 ポインタ: 密側の再埋め込み対象は `query_planner::render_reembedding_text`
+    // （固定接頭辞 `search_query: ` ＋質問＋展開検索語の決定的結合）であり、原質問だけの
+    // 埋め込みを使い回さない（密側と疎側〔`sql::using_plan::expanded_query_text`〕は別テキスト）。
+    // `RecordingEmbedder` が実際に渡されたテキストを記録するため、原質問そのものとは
+    // 異なることを直接確認する。
     let path = unique_db_path("sql-using-plan-reembed");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -353,17 +348,14 @@ fn using_plan_fails_closed_when_llm_response_is_unavailable() {
 
 #[test]
 fn using_plan_fails_closed_without_body_column() {
-    // `path` 列はあるが `body` 列を持たないテーブル。`USING PLAN` の LLM 展開
-    // （`plan_query`、TASK-110）が辞書抽出の前提として `path`／`body` の両方を
-    // 非 null `TEXT` 列に要求する（`core.rs::EngineCore::dictionary_snapshot`）ため、
-    // `body` 欠落は本来 LLM 呼び出し前のスキーマ事前検証
-    // （`core.rs::EngineCore::execute_sql_in_session` の `Statement::Select` アーム、
-    // `dictionary_required_columns` 経由）で `SqlSurfaceError::InvalidInput`
-    // （`22000`）として拒否されるべき通常の利用者スキーマ不備であり、LLM 呼び出し
-    // 自体の失敗（`Internal`／`XX000`）ではない（codex-review P1 指摘対応、
-    // PR #266: 事前検証を追加する前は `dictionary_snapshot` の失敗が一律
-    // `Internal` へ丸められていた）。`bind_expansion` 側の本文列解決は多層防御
-    // として `crates/engine/src/sql/using_plan.rs` の単体テストで別途固定する。
+    // `path` 列はあるが `body` 列を持たないテーブル。`USING PLAN` の LLM 展開（`plan_query`、
+    // TASK-110）は辞書抽出の前提として `path`／`body` の両方を非 null `TEXT` 列に要求する
+    // （`core.rs::EngineCore::dictionary_snapshot`）。`body` 欠落は LLM 呼び出し前のスキーマ
+    // 事前検証（`core.rs::EngineCore::execute_sql_in_session` の `Statement::Select` アーム、
+    // `dictionary_required_columns` 経由）で `SqlSurfaceError::InvalidInput`（`22000`）として
+    // 拒否されるべき利用者スキーマ不備であり、LLM 呼び出し自体の失敗（`Internal`／`XX000`）
+    // ではない。`bind_expansion` 側の本文列解決は多層防御として
+    // `crates/engine/src/sql/using_plan.rs` の単体テストで別途固定する。
     let path = unique_db_path("sql-using-plan-no-body");
     let _guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -494,11 +486,9 @@ fn using_plan_dispatch_error_variant_is_query_planning_or_dispatch_related() {
 
 #[test]
 fn using_plan_rejects_non_finite_reembedded_vector() {
-    // codex-review P1 回帰: 再埋め込みベクトルの束縛時に次元しか検証しておらず、
-    // NaN/Inf を含む値がフィルタされないまま `Ranking::Hybrid` へ渡っていた
-    // （既存のベクトルリテラル経路 `parse_vector_literal`・`EngineCore::search` の
-    // 非有限値拒否と非対称）。外部埋め込み実装が異常値を返す場合に fail-closed で
-    // 拒否されることを固定する。
+    // 再埋め込みベクトルは次元に加えて有限性も検証する。NaN/Inf を含む値を `Ranking::Hybrid`
+    // へ渡さない（ベクトルリテラル経路 `parse_vector_literal`・`EngineCore::search` の非有限値
+    // 拒否と対称）。外部埋め込み実装が異常値を返す場合に fail-closed で拒否されることを固定する。
     let path = unique_db_path("sql-using-plan-non-finite");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -519,16 +509,11 @@ fn using_plan_rejects_non_finite_reembedded_vector() {
 
 #[test]
 fn using_plan_rejects_embedder_returning_multiple_vectors_for_single_query() {
-    // codex-review P1 回帰（PR #266）: `plan_using_plan_expansion` は要求 1 件
-    // （`dense_query_text` の 1 要素スライス）に対し `embed_batch` の戻り値が
-    // 厳密に 1 件であることを確認せず、`into_iter().next()` で先頭 1 件のみを
-    // 黙って採用していた。これは `query_planner::reembed_expansion`
-    // （`vectors.len() != 1` を `EmbedError::InvalidResponse` で fail-closed に
-    // 拒否）が課す既存の防御を迂回する契約違反応答の黙認であり、`USING PLAN`
-    // 経路だけ異なる（緩い）挙動になっていた。ここでは常に 2 件のベクトルを
-    // 返す `Embedder` を注入し、`USING PLAN` が成功として扱わず fail-closed に
-    // 拒否することを固定する（修正前は本テストが `expect_err` の代わりに
-    // `Ok` を返し fail する）。
+    // `plan_using_plan_expansion` は、要求 1 件（`dense_query_text` の 1 要素スライス）に対し
+    // `embed_batch` の戻り値が厳密に 1 件であることを確認する。`query_planner::reembed_expansion`
+    // （`vectors.len() != 1` を `EmbedError::InvalidResponse` で fail-closed に拒否）と同じ防御を
+    // `USING PLAN` 経路にも課す契約。常に 2 件のベクトルを返す `Embedder` を注入し、成功扱いに
+    // せず fail-closed に拒否されることを固定する。
     let path = unique_db_path("sql-using-plan-too-many-vectors");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -549,17 +534,12 @@ fn using_plan_rejects_embedder_returning_multiple_vectors_for_single_query() {
 
 #[test]
 fn using_plan_applies_planner_mode_hint_when_no_explicit_mode_is_set() {
-    // codex-review P1 回帰: プランナーが推定した検索モード
-    // （`expansion.mode_hint`）を `resolve_mode` へ渡さず捨てていたため、明示指定
-    // （`USING MODE`／`SET search_mode`）が無い `USING PLAN` クエリではプランナーが
-    // `precision` と推定しても常に既定の `recall` になっていた
-    // （`resolve_mode_with_planner` 未使用が原因）。ここでは、明示指定なしで
-    // プランナーが `precision` を推定したクエリの結果が、同じクエリへ明示的に
-    // `USING MODE 'precision'` を付けた場合と一致する（＝プランナー推定が実際に
-    // 効いている）ことを固定する。ダミーの定数ベクトル入力に対する確信度ゲートの
-    // 通過件数自体は非決定的な前提を置かない（`using_plan_respects_using_mode_precision`
-    // 参照）ため、絶対件数ではなく「明示 `precision` と同じ結果集合になる」ことを
-    // 検証する。
+    // プランナーが推定した検索モード（`expansion.mode_hint`）は、明示指定（`USING MODE`／
+    // `SET search_mode`）が無い `USING PLAN` で `resolve_mode_with_planner` を通して効く。
+    // 明示指定なしでプランナーが `precision` を推定したクエリの結果が、同じクエリへ明示的に
+    // `USING MODE 'precision'` を付けた場合と一致することを固定する。ダミーの定数ベクトル入力
+    // では確信度ゲートの通過件数が非決定的なので（`using_plan_respects_using_mode_precision`
+    // 参照）、絶対件数ではなく「明示 `precision` と同じ結果集合」を検証する。
     let path = unique_db_path("sql-using-plan-mode-hint");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -607,14 +587,11 @@ fn using_plan_applies_planner_mode_hint_when_no_explicit_mode_is_set() {
 
 #[test]
 fn using_plan_rejects_invalid_limit_before_invoking_query_planner() {
-    // codex-review P1（PR #266）指摘の判別テスト: `LIMIT` の範囲検証（`22000`）が
-    // `plan_using_plan_expansion`（辞書スナップショット構築＋LLM クエリ展開）より
-    // 前に完結する契約（`core.rs::EngineCore::execute_sql_in_session` の
-    // `Statement::Select` アーム・`USING PLAN` 分岐ドキュメント参照）を、スタブ
-    // プランナーの呼び出し回数が 0 のままであることで直接確認する。`LIMIT 0` は
-    // 構文（`sql::allowlist`）上は受理されるが意味論検証で必ず拒否される値であり、
-    // 修正前はこの拒否より前に `plan_query`（プランナー呼び出し）が実行されて
-    // いた。
+    // `LIMIT` の範囲検証（`22000`）が `plan_using_plan_expansion`（辞書スナップショット構築＋
+    // LLM クエリ展開）より前に完結する契約（`core.rs::EngineCore::execute_sql_in_session` の
+    // `Statement::Select` アーム・`USING PLAN` 分岐参照）を、スタブプランナーの呼び出し回数が
+    // 0 のままであることで直接確認する。`LIMIT 0` は構文（`sql::allowlist`）上は受理されるが
+    // 意味論検証で必ず拒否される値。
     let path = unique_db_path("sql-using-plan-invalid-limit-zero");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -666,14 +643,12 @@ fn using_plan_rejects_out_of_range_limit_before_invoking_query_planner() {
 
 #[test]
 fn using_plan_rejects_invalid_using_mode_before_invoking_query_planner() {
-    // codex-review P1（PR #266）指摘の判別テスト: `USING MODE` リテラルの解析
-    // （`SearchMode::parse_literal`、`22000`）は構文上受理されるが必ず拒否される
-    // 値（`recall`／`precision` 以外）であり、`plan_using_plan_expansion`（辞書
-    // スナップショット構築＋LLM クエリ展開＋再埋め込み）より前に完結すべき
+    // `USING MODE` リテラルの解析（`SearchMode::parse_literal`、`22000`）は、構文上受理される
+    // が必ず拒否される値（`recall`／`precision` 以外）について、`plan_using_plan_expansion`
+    // （辞書スナップショット構築＋LLM クエリ展開＋再埋め込み）より前に完結すべき
     // （`core.rs::EngineCore::execute_sql_in_session` の `USING PLAN` 分岐が
-    // `sql::using_plan::pre_check_schema` を I/O 前に呼ぶ契約）。修正前は
-    // `plan_using_plan_expansion` 内でのみモードリテラルを解析していたため、
-    // 無効な `USING MODE` でも LLM 呼び出し・再埋め込みが先に実行されていた。
+    // `sql::using_plan::pre_check_schema` を I/O 前に呼ぶ契約）。無効な `USING MODE` で
+    // LLM 呼び出し・再埋め込みが走らないことを確認する。
     let path = unique_db_path("sql-using-plan-invalid-mode");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -698,10 +673,9 @@ fn using_plan_rejects_invalid_using_mode_before_invoking_query_planner() {
 
 #[test]
 fn using_plan_rejects_unknown_projection_column_before_invoking_query_planner() {
-    // codex-review P1（PR #266）指摘の判別テスト: 投影列（`SELECT` リスト）の
-    // 束縛（`sql::parser::bind_projection`、`22000`）も、`USING MODE` と同じく
-    // I/O 前の `pre_check_schema` で検証されるべき。未知列は構文上は受理される
-    // が束縛不能で必ず拒否される。
+    // 投影列（`SELECT` リスト）の束縛（`sql::parser::bind_projection`、`22000`）も、
+    // `USING MODE` と同じく I/O 前の `pre_check_schema` で検証されるべき。未知列は構文上は
+    // 受理されるが束縛不能で必ず拒否される。
     let path = unique_db_path("sql-using-plan-unknown-projection");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -753,24 +727,16 @@ fn using_plan_rejects_unknown_where_column_before_invoking_query_planner() {
 
 #[test]
 fn using_plan_rejects_expanded_query_text_exceeding_sparse_limits_before_reembedding() {
-    // codex-review P1（PR #266）指摘の判別テスト: `sql::using_plan::
-    // expanded_query_text`（原質問＋展開検索語の決定的結合）は疎側
-    // （`hybrid_search` の全文検索側入力）専用の文字列だが、疎側
-    // （`sparse::SparseIndex::search`/`search_within`）が課す `MAX_QUERY_BYTES`
-    // （16 KiB）を考慮せずに構成すると、CJK のような多バイト文字を多用する展開結果
-    // では受理されたクエリが再埋め込み後の `hybrid_search` でのみ失敗しうる
-    // （拒否自体は既存の `22000` 契約〔`map_hybrid_error`〕で fail-closed だが、
-    // 再埋め込みという高コスト I/O を消費した後段でしか検出できていなかった）。
+    // `sql::using_plan::expanded_query_text`（原質問＋展開検索語の決定的結合）は疎側専用の
+    // 文字列で、疎側が課す `MAX_QUERY_BYTES`（16 KiB）を考慮しないと、CJK のような多バイト
+    // 文字を多用する展開結果が再埋め込み後の `hybrid_search` でのみ失敗しうる（拒否自体は
+    // `22000`〔`map_hybrid_error`〕で fail-closed だが、高コストな再埋め込みの後でしか検出できない）。
     //
-    // 原質問（[`engine::query_planner::MAX_QUESTION_CHARS`] ちょうどの CJK）と
-    // 展開検索語（[`engine::query_planner::MAX_SEARCH_TERMS`] 件 ×
-    // [`engine::query_planner::MAX_TERM_LEN`] 文字の CJK）を両方ともそれぞれの
-    // 文字数上限ちょうどに構成し、UTF-8 での多バイト化により結合後のバイト長が
-    // （sparse 側の）バイト長上限を超えるケースを固定する（上限定数の変化に
-    // 追随できるよう、リテラルの決め打ちではなく実際の公開定数から生成する）。
-    // `CountingLlmClient` の呼び出し回数（1 回・展開自体は成功）と
-    // `RecordingEmbedder` の記録件数（0 回）を確認することで、拒否が再埋め込み
-    // より前で完結することを直接確認する。
+    // 原質問（`MAX_QUESTION_CHARS` ちょうどの CJK）と展開検索語（`MAX_SEARCH_TERMS` 件 ×
+    // `MAX_TERM_LEN` 文字の CJK）を上限ちょうどに構成し、結合後のバイト長が上限を超える
+    // ケースを固定する（上限定数の変化に追随できるよう公開定数から生成する）。
+    // `CountingLlmClient` の呼び出し回数（1 回）と `RecordingEmbedder` の記録件数（0 回）で、
+    // 拒否が再埋め込みより前で完結することを確認する。
     let path = unique_db_path("sql-using-plan-expanded-text-too-long");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);
@@ -858,22 +824,15 @@ fn using_plan_accepts_cjk_question_within_sparse_limits() {
 
 #[test]
 fn using_plan_rejects_raw_question_exceeding_sparse_query_terms_before_invoking_query_planner() {
-    // codex-review P1 + Cursor Bugbot Medium（PR #266）指摘の判別テスト:
-    // `plan_using_plan_expansion` は `plan_query`（辞書スナップショット構築＋LLM
-    // 呼び出し、高コスト I/O）を実行した後にしか疎側の入力上限
-    // （`sparse::validate_query_bounds`）を検証していなかった。展開は検索語を
-    // 追加するだけで既存の語を減らさないため、展開前の原質問
-    // （`query_planner::sanitize_question` 通過後）の時点で既に `MAX_QUERY_TERMS`
-    // を超える場合、`plan_query` を呼んでも絶対に成功しえない。
+    // 原質問が疎側の一意語数上限（`sparse::validate_query_bounds`）を超えるなら、`plan_query`
+    // （辞書スナップショット構築＋LLM 呼び出し）より前に拒否される契約。展開は検索語を
+    // 足すだけなので、展開前の原質問で既に超過していれば `plan_query` は成功しえない。
     //
-    // `MAX_QUESTION_CHARS` 以内（切り詰めなし）の CJK 質問で、`sparse::tokenize`
-    // が CJK 文字ごとに生成する unigram のみで一意語数が `MAX_QUERY_TERMS`
-    // （1024）を超えるケースを固定する（相異なる CJK 文字を `MAX_QUERY_TERMS + 1`
-    // 個並べる。バイト長は `MAX_QUERY_BYTES`〔16 KiB〕を十分下回るため、この
-    // ケースはバイト長超過ではなく一意語数超過のみで拒否されることも確認する）。
-    // `CountingLlmClient` の呼び出し回数が 0 のままであることを直接確認することで、
-    // 拒否が `plan_query`（辞書スナップショット構築・LLM 呼び出し）より前で
-    // 完結することを固定する。
+    // `MAX_QUESTION_CHARS` 以内（切り詰めなし）の CJK 質問で、`sparse::tokenize` の
+    // unigram だけで一意語数が `MAX_QUERY_TERMS`（1024）を超えるケースを固定する
+    // （バイト長は `MAX_QUERY_BYTES`〔16 KiB〕を十分下回るため、一意語数超過のみが理由になる）。
+    // `CountingLlmClient` の呼び出し回数が 0 のままであることで、拒否が `plan_query`
+    // より前で完結することを確認する。
     let path = unique_db_path("sql-using-plan-raw-question-too-many-terms");
     let _guard = CleanupGuard(path.clone());
     let storage = seeded_storage(&path);

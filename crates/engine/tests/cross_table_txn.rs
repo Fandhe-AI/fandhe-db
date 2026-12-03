@@ -11,8 +11,8 @@
 //!
 //! `BatchWriteTxn` は TABLE-10 専用の型で、バッチ台帳を使わない TABLE-3 の素の複数行
 //! コミット（`engine::txn::WriteTxn`）は `crates/engine/tests/txn_isolation.rs` が
-//! 別途カバーする（PR #129 codex レビュー PRRT_kwDOUAKASM6bbyWf 対応で型を分離した。
-//! `txn.rs` の `BatchWriteTxn` ドキュメントコメント「型分離の理由」参照）。
+//! 別途カバーする（型を分離した理由は `txn.rs` の `BatchWriteTxn` ドキュメントコメント
+//! 「型分離の理由」参照）。
 
 use engine::storage::{RowInput, Storage, Visibility};
 
@@ -151,8 +151,8 @@ fn table10_batch_totals_match_row_count_and_survive_reopen() {
 
 // 対象ビヘイビア: TABLE-10。既存 batch_seq への 2 度目の log_batch は
 // `StorageError::DuplicateBatchSeq` で拒否され、既存エントリを黙って上書きしないこと
-// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbFyu 対応）。呼び出し元の採番バグ・
-// 再試行ミスがあっても台帳の不変条件（batch_seq ごとに 1 エントリ）を守る。
+// 呼び出し元の採番バグ・再試行ミスがあっても台帳の不変条件（batch_seq ごとに
+// 1 エントリ）を守る。
 #[test]
 fn table10_log_batch_rejects_duplicate_seq_and_preserves_existing_entry() {
     let path = unique_db_path("duplicate-batch-seq-rejected");
@@ -193,8 +193,7 @@ fn table10_log_batch_rejects_duplicate_seq_and_preserves_existing_entry() {
 
 // 対象ビヘイビア: TABLE-10。log_batch はもう引数で row_count を受け取らず、直近の
 // log_batch 以降に実際に put した件数だけを記録する。呼び出し元が put の件数と
-// 無関係な値を台帳へ書き込む経路が存在しないことを確認する
-// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbQ7l 対応）。
+// 無関係な値を台帳へ書き込む経路が存在しないことを確認する。
 #[test]
 fn table10_log_batch_records_actual_put_count_not_caller_supplied_value() {
     let path = unique_db_path("log-batch-tracks-actual-puts");
@@ -220,8 +219,7 @@ fn table10_log_batch_records_actual_put_count_not_caller_supplied_value() {
 }
 
 // 対象ビヘイビア: TABLE-10。BatchWriteTxn は log_batch を一度も呼ばない commit を
-// 一切許さない（PR #129 codex レビュー PRRT_kwDOUAKASM6bbnm4・PRRT_kwDOUAKASM6bbyWf
-// 対応。put した行がある限り、log_batch で台帳へ記録しないと commit できない）。
+// 一切許さない（put した行がある限り、log_batch で台帳へ記録しないと commit できない）。
 // 台帳を使わない「素の複数行コミット」用途（TABLE-3）は型ごと分離した
 // `engine::txn::WriteTxn`（`crates/engine/tests/txn_isolation.rs` がカバー）の責務であり、
 // `BatchWriteTxn` はこの検証を無条件に適用してよい。
@@ -251,8 +249,7 @@ fn table10_batch_write_txn_rejects_commit_of_unlogged_put_even_without_any_log_b
     ));
 }
 
-// 対象ビヘイビア: TABLE-10。既知の制限を明文化する回帰テスト
-// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbyWf 対応）。`engine::txn::WriteTxn`
+// 対象ビヘイビア: TABLE-10。既知の制限を明文化する回帰テスト。`engine::txn::WriteTxn`
 // （TABLE-3・台帳を経由しない）と `BatchWriteTxn`（TABLE-10）を同一 DB・同一
 // `ROWS_TABLE` に対して混在させると、型分離だけでは「台帳の row_count 合計 ==
 // 行総数」という不変条件を強制できない。`Storage::put`・`Storage::put_batch` も
@@ -387,7 +384,7 @@ fn table10_storage_put_after_batch_write_txn_leaves_ledger_unchanged() {
 
 // 対象ビヘイビア: TABLE-10。直近の log_batch（または WriteTxn 生成）以降 1 件も put
 // していない状態で log_batch を呼ぶと EmptyBatch で拒否され、ゼロ件エントリを台帳へ
-// 残さないこと（PR #129 codex レビュー PRRT_kwDOUAKASM6bbnm7 対応）。
+// 残さないこと。
 #[test]
 fn table10_log_batch_with_no_prior_put_is_rejected_as_empty_batch() {
     let path = unique_db_path("log-batch-empty-batch-rejected");
@@ -410,8 +407,7 @@ fn table10_log_batch_with_no_prior_put_is_rejected_as_empty_batch() {
 
 // 対象ビヘイビア: TABLE-10。log_batch を 1 回以上呼んで TABLE-10 の契約に参加した
 // トランザクションで、log_batch 後に put した行を再び log_batch せず commit すると
-// UnloggedRows で拒否され、未台帳行が確定しないこと
-// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbnm4 対応）。
+// UnloggedRows で拒否され、未台帳行が確定しないこと。
 #[test]
 fn table10_commit_rejects_rows_put_after_last_log_batch() {
     let path = unique_db_path("commit-rejects-unlogged-rows");
@@ -447,7 +443,7 @@ fn table10_commit_rejects_rows_put_after_last_log_batch() {
 
 // 対象ビヘイビア: TABLE-10。同一トランザクション内で同じ行 ID へ 2 回 put（upsert に
 // よる上書き）しても、log_batch が記録する行数は実在する行数（新規挿入数）のままで
-// あり、put 回数と一致しないこと（PR #129 codex レビュー PRRT_kwDOUAKASM6bbc_I 対応）。
+// あり、put 回数と一致しないこと。
 // `redb::Table::insert` は既存 ID を上書きできるため、上書きも新規挿入と同様にカウント
 // すると「台帳の row_count 合計 == 行総数」という契約を公開 API だけで破れてしまう。
 #[test]

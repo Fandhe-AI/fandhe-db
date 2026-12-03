@@ -189,7 +189,7 @@ fn mismatches_count_baseline_ids_above_boundary_missing_from_candidate() {
 fn mismatches_do_not_double_count_extras_or_duplicates_within_excess() {
     let baseline = vec![(1u64, 3.0f32), (2, 2.0), (3, 1.0)];
     // 境界未満の余分な 1 件（`extra`）で候補が長くなった場合、超過分として
-    // 二重に数えない（Bugbot 指摘）。
+    // 二重に数えない。
     let candidate = vec![(1u64, 3.0f32), (2, 2.0), (3, 1.0), (9, 0.5)];
     assert_eq!(count_boundary_tolerant_mismatches(&baseline, &candidate), 1);
     // 重複で候補が長くなった場合も同様に 1 件のみ。
@@ -210,9 +210,9 @@ fn mismatches_count_duplicate_ids_in_candidate() {
 
 #[test]
 fn mismatches_count_excess_candidates_beyond_baseline_length() {
-    // codex-review P2: baseline の全件を含み境界同点の id=4 を 1 件追加しただけの
-    // candidate（境界スコア未満ではないため `extra` に捕捉されない）が、件数超過
-    // チェック無しでは不一致 0 になっていた。件数超過は不一致として計上する。
+    // baseline の全件を含み境界同点の id=4 を 1 件追加しただけの candidate
+    // （境界スコア未満ではないため `extra` に捕捉されない）も、件数超過は
+    // 不一致として計上する。
     let baseline = vec![(1u64, 3.0f32), (2, 2.0), (3, 1.0)];
     let candidate = vec![(1u64, 3.0f32), (2, 2.0), (3, 1.0), (4, 1.0)];
     assert_eq!(count_boundary_tolerant_mismatches(&baseline, &candidate), 1);
@@ -498,8 +498,7 @@ fn parse_query_f16_exact_rejects_other_values_fail_closed() {
 }
 
 // ---------------------------------------------------------------------
-// Issue #540 追記（codex-review P2 指摘対応・PR #611）: 同一クエリでの
-// シェーダ単体比較 opt-in（`BENCH_GPU_SCALING_SHADER_AB`）
+// 同一クエリでのシェーダ単体比較 opt-in（`BENCH_GPU_SCALING_SHADER_AB`）
 // ---------------------------------------------------------------------
 
 #[test]

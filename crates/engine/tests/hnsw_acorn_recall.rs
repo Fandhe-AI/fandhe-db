@@ -1,25 +1,16 @@
-//! ACORN-1（Issue #501・親 #500）の可視比率別 Recall・レイテンシ前後比較
-//! （Issue #502）専用の SQL 表層結合テスト。`tests/hnsw_cache.rs` の
-//! `seed_acorn_fixture`（選択率 20%・単一固定点）を一般化し、可視比率
-//! 1/N（N ∈ {2,4,5,10}）を横断して `TraversalRegime`（`sql::hnsw_cache`。
-//! `PlainScan`／`OneHop`／`TwoHop`）の切替と各点での既定エンジン対照
-//! Recall@10 を固定する。
+//! ACORN-1 の可視比率別 Recall・レジーム切替の SQL 表層結合テスト。`tests/hnsw_cache.rs` の
+//! `seed_acorn_fixture`（選択率 20%・単一固定点）を一般化し、可視比率 1/N（N ∈ {2,4,5,10}）を
+//! 横断して `TraversalRegime`（`PlainScan`／`OneHop`／`TwoHop`。`sql::hnsw_cache`）の切替と
+//! 既定エンジン対照 Recall@10 を固定する。
 //!
-//! 層 A（常時実行・`make ci` 対象）は縮小フィクスチャ（1,200 行・dim16）で
-//! レジーム切替・Recall・テナント非漏えい・非 vacuous 性を回帰として固定する。
-//! 層 B（`#[ignore]`・`make hnsw-acorn-recall`）は 25,000 行・dim128 の
-//! より現実的な規模で同じ判定を実測値付きで標準出力へ記録する
-//! （`docs/design/benchmark-judgement-policy.md` は対象外——本テストは
-//! Recall・レジーム分類の正しさを固定する回帰テストであり、レイテンシの
-//! 前後比較〔`make bench-knn-visible-ratio SWEEP_CANDIDATES=acorn`〕とは
-//! 別の関心事）。
-//!
-//! Issue #679（親 #502）: 上記の均等分散マスク（`id % N == 0`）は 25,000 行
-//! 規模（並列 HNSW 構築）で TwoHop 到達が run 依存になることが判明したため、
-//! `MaskShape`（クラスタ丸ごと可視・「縞」の 2 族）・`HopArm`・
-//! `run_cluster_mask_arm` 以降を追加し、確実に到達する決定的フィクスチャで
-//! hop モード別 Recall・`acorn_expansions` を記録する（改善は #680・
-//! 展開過多時の fail-closed 縮退は #681 の担当）。
+//! - 層 A（常時実行・`make ci` 対象）: 縮小フィクスチャ（1,200 行・dim16）でレジーム切替・
+//!   Recall・テナント非漏えい・非 vacuous 性を回帰として固定する。
+//! - 層 B（`#[ignore]`・`make hnsw-acorn-recall`）: 25,000 行・dim128 で同じ判定を実測値付きで
+//!   標準出力へ記録する。レイテンシ前後比較（`make bench-knn-visible-ratio
+//!   SWEEP_CANDIDATES=acorn`）は別の関心事で、`docs/design/benchmark-judgement-policy.md` は対象外。
+//! - 均等分散マスク（`id % N == 0`）は 25,000 行規模（並列 HNSW 構築）で TwoHop 到達が run 依存に
+//!   なるため、`MaskShape`（クラスタ丸ごと可視・「縞」の 2 族）・`HopArm`・`run_cluster_mask_arm`
+//!   以降で、確実に到達する決定的フィクスチャの hop モード別 Recall・`acorn_expansions` を記録する。
 //!
 //! production コード〔`crates/engine/src/`〕は無変更・テスト専任。
 
@@ -297,7 +288,7 @@ fn run_regime_sweep(
     // `gen_clustered_corpus` が割り当てるクラスタ数（`seed_bucketed_fixture`
     // の呼び出しに合わせた固定値）。可視集合内の行を「等間隔の行番号」で
     // 選ぶと `rows / QUERIES` がクラスタ数の倍数になりやすく、全クエリが
-    // 単一クラスタへ偏る（codex-review 指摘）。可視な行をクラスタ別に
+    // 単一クラスタへ偏る。可視な行をクラスタ別に
     // 集計しラウンドロビンで選ぶことで、可視クラスタを横断した決定的な
     // クエリ選択にする。
     const CLUSTERS: usize = 6;
@@ -813,7 +804,7 @@ fn acorn_disabled_by_default_keeps_regime_sweep_unaffected() {
 /// 層 B（`#[ignore]`・`make hnsw-acorn-recall`）: 25,000 行・dim128 の
 /// より現実的な規模で可視比率 1/2・1/4・1/5・1/10 を横断し、`acorn_max_
 /// visible_ratio = 4/10` opt-in のもとでの Recall@10・レジーム分類を表として
-/// 標準出力へ記録する（実測値はオーナー判断〔2026-08-29〕により公開可・
+/// 標準出力へ記録する（実測値は公開可・
 /// `docs/design/hnsw-rls-cardinality-switch.md`「Issue #502」節へ転記する
 /// ことを想定）。
 #[test]
@@ -1309,7 +1300,7 @@ fn acorn_expansion_guard_is_inert_without_two_hop() {
 /// フォールバック方針に従い主 variant を `Whole{1}` 単独へ絞った。詳細は
 /// `docs/design/hnsw-rls-cardinality-switch.md`「Issue #679」節参照）とする。
 /// `Whole{3}`（対照点）は時間節約のため層 A のみで確認済み。実測値は同節へ
-/// 転記することを想定する（オーナー判断〔2026-08-29〕により公開可）。
+/// 転記することを想定する（実測値は公開可）。
 #[test]
 #[ignore]
 fn layer_b_25k_dim128_cluster_mask_hop_mode_report() {

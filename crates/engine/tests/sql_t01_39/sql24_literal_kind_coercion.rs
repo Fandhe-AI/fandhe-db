@@ -295,7 +295,7 @@ fn real_double_string_literal_trailing_dot_matches_numeric_form() {
 }
 
 /// 公開上限（`MAX_IN_LIST_ITEMS` = 256）ちょうどの数値列 `IN`／`NOT IN`（文字列リテラル）は
-/// 式ノード予算で拒否されず、数値リテラル形の補集合と一致する（codex P1・PR #1420）。
+/// 式ノード予算で拒否されず、数値リテラル形の補集合と一致する。
 #[test]
 fn string_literal_not_in_at_published_limit_is_accepted() {
     let (core, path) = new_core();
@@ -318,7 +318,7 @@ fn string_literal_not_in_at_published_limit_is_accepted() {
 }
 
 /// 公開上限ちょうどの `NOT IN`（文字列リテラル）を複数の WHERE 葉へ並べても、書き換え後の
-/// 式の総量は文単位で有界に保たれ、`54000` で fail-closed する（codex P1・PR #1420）。
+/// 式の総量は文単位で有界に保たれ、`54000` で fail-closed する。
 #[test]
 fn string_literal_not_in_repeated_leaves_hit_statement_budget() {
     let (core, path) = new_core();

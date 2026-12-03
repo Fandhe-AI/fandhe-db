@@ -181,13 +181,11 @@ fn recall_at_10(
 /// I8 常駐から `oversample_k`（`>= 10`）件を候補として取得し、各候補を
 /// **元の f32 ベクトル**（量子化前）で `query` との内積を再計算してから
 /// 上位 10 件を選び直した Recall@10 を brute-force 対照で計測する
-/// （codex-review 指摘対応・PR #621。`ef` 掃引〔候補幅＝探索の到達範囲〕と
-/// oversampling＋再採点〔量子化スコアで丸めた順位を f32 で引き直す〕は
-/// 別の操作であり、`recall_at_10` の固定 `k=10` 呼び出しだけでは
-/// 「探索経路が量子化ノイズで候補そのものを取りこぼしているのか」
-/// 「取得できた候補の中で量子化スコアの順位が f32 の真の順位と食い違って
-/// いるだけなのか」を区別できない。本関数は後者（順位の食い違い）を
-/// f32 再採点で解消できるかを見る）。
+/// （`ef` 掃引〔候補幅＝探索の到達範囲〕と oversampling＋再採点〔量子化スコアで丸めた順位を
+/// f32 で引き直す〕は別の操作であり、固定 `k=10` の `recall_at_10` だけでは「探索経路が
+/// 量子化ノイズで候補を取りこぼしているのか」「取得できた候補内で量子化スコアの順位が
+/// f32 の真の順位と食い違うだけなのか」を区別できない。本関数は後者を f32 再採点で
+/// 解消できるかを見る）。
 fn recall_at_10_oversample_rescored(
     index: &HnswIndex,
     vectors: &[f32],
@@ -357,15 +355,12 @@ fn ef_sweep_recall_table_clustered_and_uniform_corpus() {
         );
     }
 
-    // oversampling（候補数を増やし元の f32 ベクトルで再採点）が Recall@10 の
-    // ギャップを縮められるかを、`ef` 掃引とは独立に見る（codex-review 指摘
-    // 対応・PR #621）。呼び出し引数の `ef` は 64 で固定するが、
-    // `HnswIndex::search` 内部は探索幅を `ef.max(k)`（本関数の `k` は
-    // `oversample_k`）へ引き上げるため、`oversample_k > 64` の測定点
-    // （`oversample_k=100`）は実効探索幅が 100 になり、`ef=64` 単独の
-    // 効果とは切り分けられない（codex-review 指摘対応・PR #621）。表には
-    // 「引数 ef」に加え実効探索幅 `ef_eff = ef.max(oversample_k)` を明示し、
-    // この点を明確にする。
+    // oversampling（候補数を増やし元の f32 ベクトルで再採点）が Recall@10 のギャップを
+    // 縮められるかを、`ef` 掃引とは独立に見る。呼び出し引数の `ef` は 64 で固定するが、
+    // `HnswIndex::search` 内部は探索幅を `ef.max(k)`（本関数の `k` は `oversample_k`）へ
+    // 引き上げるため、`oversample_k > 64` の測定点（`oversample_k=100`）は実効探索幅が 100 に
+    // なり `ef=64` 単独の効果と切り分けられない。表には実効探索幅
+    // `ef_eff = ef.max(oversample_k)` も明示する。
     println!(
         "oversample_rescore_table: rows={rows} dim={dim} clusters={clusters} ef_arg=64 \
          (candidates rescored with original f32 vectors; ef_eff = ef_arg.max(oversample_k) \

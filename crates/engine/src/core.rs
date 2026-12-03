@@ -7364,14 +7364,26 @@ impl EngineCore {
                 &self.result_limits,
                 w,
             ),
-            _ => self.describe_parsed_in_session_snap(
-                session,
-                &reparsed.dummy_parsed,
-                &reparsed.literal_skip,
-                &reparsed.where_equality_dummy_flags,
-                &self.result_limits,
-                read_snap,
-            ),
+            // Issue #3829: DDL 済みの Tx の永続 `MERGE` は、公告列も共有 write txn から導く（Describe と同じ読み取り源）。
+            _ => match (
+                insert_select_writer,
+                Self::merge_writer_target(&reparsed.dummy_parsed),
+            ) {
+                (Some(w), Some(stmt)) => Self::describe_merge_writer(
+                    w,
+                    stmt,
+                    session.udfs(),
+                    &reparsed.where_equality_dummy_flags,
+                ),
+                _ => self.describe_parsed_in_session_snap(
+                    session,
+                    &reparsed.dummy_parsed,
+                    &reparsed.literal_skip,
+                    &reparsed.where_equality_dummy_flags,
+                    &self.result_limits,
+                    read_snap,
+                ),
+            },
         };
         // Issue #3695: DDL 済みの Tx の `INSERT ... SELECT` は、Parse の入口が共有 write txn から基準の列を刻印へ保存する
         // （`parse_sql_prepared_with_declared_in_txn_unscrubbed`）。それでも基準が無い文（Parse 時に束縛できなかった・
@@ -7384,12 +7396,12 @@ impl EngineCore {
             // Issue #3827・#3828: `UPDATE ... FROM`・`DELETE ... USING` も同じ扱い。DDL の前に Parse した文は同じ Tx で作る表・足す列を解決できず基準が
             // 無いことがあるが、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`RETURNING` つきは `0A000`）。
             None if insert_select_writer.is_some()
-                && matches!(
+                && (matches!(
                     reparsed.dummy_parsed,
                     ParsedSql::InsertSelect(_)
                         | ParsedSql::UpdateFrom(_)
                         | ParsedSql::DeleteUsing(_)
-                )
+                ) || Self::merge_writer_target(&reparsed.dummy_parsed).is_some())
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
@@ -7524,6 +7536,51 @@ impl EngineCore {
             ParsedSql::InsertSelect(stmt) => Some((stmt, write_txn)),
             _ => None,
         }
+    }
+
+    /// Issue #3829: Describe の 3 経路（Describe(P)・Describe(S)・Bind の再解決の公告列導出）が共有する、
+    /// 共有 write txn から束縛する `MERGE` の取り出し。[`Self::insert_select_writer_target`] と同じ型で、永続側の文
+    /// （`SessionRouted` の永続側の包みは外す）が `MERGE` のときだけ `Some(文)`。一時側へ振り分けた文は `None`
+    /// （一時表を永続カタログで束縛しない）。writer の有無は呼び出し側が [`Self::insert_select_writer`] で決める。
+    fn merge_writer_target(parsed: &ParsedSql) -> Option<&crate::sql::allowlist::ValidatedMerge> {
+        let persistent_inner = match parsed {
+            ParsedSql::SessionRouted(routed) if routed.is_persistent() => routed.inner(),
+            ParsedSql::SessionRouted(_) => return None,
+            other => other,
+        };
+        match persistent_inner {
+            ParsedSql::Merge(stmt) => Some(stmt),
+            _ => None,
+        }
+    }
+
+    /// Issue #3829: DDL 済みの Tx の永続 `MERGE` の Describe 用の解決。`Some(結果)` なら writer 束縛の結果をそのまま返す。
+    /// `None` は MERGE でない（または DDL 済みでない・一時側）ので従来経路へ進む。
+    /// DDL 済みの Tx で writer が無い（`removed`・`schema_changed`・`guarded`）永続 MERGE は、確定済みカタログへ落とさず
+    /// 固定文言の `0A000` にする（fail-closed）。`check_post_ddl_statement` が MERGE を受理する状態は、すべて
+    /// [`Self::insert_select_writer`] が writer を返す状態（`has_ddl && !guarded && !removed && !schema_changed`）に含まれる。
+    fn describe_merge_in_txn_writer(
+        session: &crate::sql::mode::SessionState,
+        txn: &crate::sql::transaction::SessionTransaction<'_>,
+        parsed: &ParsedSql,
+        dummy_flags: &[bool],
+    ) -> Option<
+        Result<Option<Vec<crate::sql::exec::ColumnMeta>>, crate::sql::allowlist::SqlSurfaceError>,
+    > {
+        let stmt = Self::merge_writer_target(parsed)?;
+        if !txn.has_ddl() {
+            return None;
+        }
+        Some(match Self::insert_select_writer(txn) {
+            Some(write_txn) => {
+                Self::describe_merge_writer(write_txn, stmt, session.udfs(), dummy_flags)
+            }
+            None => Err(
+                crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
+                    "this statement is not supported after DDL inside a transaction block yet",
+                ),
+            ),
+        })
     }
 
     /// Issue #3695: `INSERT ... SELECT` を共有 write txn から束縛し、`RETURNING` の列メタ（無ければ `None`）を返す。
@@ -13211,6 +13268,10 @@ impl EngineCore {
                 write_txn,
             );
         }
+        // Issue #3829: DDL 済みの Tx の永続 `MERGE` も同じく、列を共有 write txn から導く（Execute と同じ束縛）。
+        if let Some(r) = Self::describe_merge_in_txn_writer(session, txn, parsed, &[]) {
+            return r;
+        }
         self.describe_parsed_in_session_snap(
             session,
             parsed,
@@ -13402,6 +13463,15 @@ impl EngineCore {
                     &self.result_limits,
                     w,
                 );
+            }
+            // Issue #3829: DDL 済みの Tx の永続 `MERGE` は列を共有 write txn から導く（`$n` のダミーフラグを渡す）。
+            if let Some(r) = Self::describe_merge_in_txn_writer(
+                session,
+                txn,
+                parsed,
+                &prepared.where_equality_dummy_flags,
+            ) {
+                return r;
             }
             self.describe_parsed_in_session_src(
                 session,
@@ -14465,6 +14535,8 @@ impl EngineCore {
             // 束縛に成功した `RETURNING` なしの形は結果列なし（`None`。拡張クエリの Parse／Describe が
             // ParameterDescription を返せる）。`RETURNING` つき（Issue #3356）は Execute の
             // `QueryResult.columns` と同じ列（`merge_action()` を含む）を束縛結果から返す。
+            // Issue #3829: DDL 済みの明示 Tx では上流（`describe_merge_in_txn_writer`）が共有 write txn からの束縛へ分岐するため、
+            // この腕は確定済みカタログ（DDL を積んでいない Tx・autocommit）専用。
             ParsedSql::Merge(stmt) => {
                 let bound = self.bind_merge_stmt(
                     session,

@@ -1,25 +1,18 @@
 //! 多グループの検索語（`alpha or beta` 等）で `HYBRID(...)`／`hybrid_rrf(...)` を SQL 経由で流し、
-//! 結果が「旧 BTreeMap 累積を再現したオラクル」とビット一致することの結合テスト
-//! （Issue #3587・親 #3218・#3219。SEARCH-12・RLS-8 のポインタ。PR #3537 の `sql3220_dense_id_check_paths`
-//! の比較形に倣う）。
-//!
-//! ## 本テストが固定するもの・しないもの
+//! 結果が「入力順に `BTreeMap` へ加算するオラクル」とビット一致することの結合テスト
+//! （SEARCH-12・RLS-8 のポインタ。`sql3220_dense_id_check_paths` の比較形に倣う）。
 //!
 //! - 固定するもの: 行数・行順・id・`row.score` と `hybrid_score()` の `to_bits`・`hybrid_dense_rank()`・
 //!   `hybrid_sparse_rank()`・列メタ。多グループの累積（`sparse::text_eval::score_text_query_within` の
 //!   `doc_idx` 昇順 run の 2 ポインタマージ加算）が、疎側の順位・同点群（GroupEnd）・RRF score を通して
-//!   観測できる範囲で、旧方式（BTreeMap への入力順加算）と一致すること。
-//! - 固定しないもの: BM25 の値そのもののビット。SQL のどの投影にも BM25 値は出ず、順位と同点群を
-//!   通してしか見えない。BM25 のビット一致は単体テスト `sparse_text_eval_accumulation_matches_per_group_oracle`
-//!   が固定している。2 グループの加算 `a + b` は可換なので、加算順の感度は 3 グループ以上の形が担う。
-//!
-//! ## オラクル
-//!
-//! 公開 API だけで組む。alice の可視行を id 昇順に並べた位置をスロット（`DocId`、`sql/exec.rs` の疎コーパスと
-//! 同じ。NULL 本文の行もスロットを消費するが疎コーパスには入らない）とし、各グループを単独に評価して
-//! `BTreeMap` へ入力順に加算し、`engine::hybrid::rrf_fuse` で融合する。融合段は #3219 の変更対象外で従来から
-//! 共通の公開 API。全行の埋め込みを同一にして密側の距離を同点（GroupEnd 順位 = 可視行数）にし、
-//! 結果の順序を疎側の順位だけで決める。可視行は既定の窓（200）より十分少なく 1 ラウンドで確定する。
+//!   観測できる範囲で入力順加算と一致すること。
+//! - 固定しないもの: BM25 値そのもののビット（SQL の投影に出ない。単体テスト
+//!   `sparse_text_eval_accumulation_matches_per_group_oracle` が固定する）。加算順の感度は 3 グループ以上が担う。
+//! - オラクル: 公開 API だけで組む。alice の可視行を id 昇順に並べた位置をスロット（`DocId`、`sql/exec.rs` の
+//!   疎コーパスと同じ。NULL 本文の行もスロットを消費するが疎コーパスには入らない）とし、各グループを
+//!   単独に評価して `BTreeMap` へ入力順に加算し、`engine::hybrid::rrf_fuse` で融合する。全行の埋め込みを
+//!   同一にして密側の距離を同点（GroupEnd 順位 = 可視行数）にし、結果の順序を疎側の順位だけで決める。
+//!   可視行は既定の窓（200）より十分少なく 1 ラウンドで確定する。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -557,7 +550,7 @@ fn polluted(q: &str) -> Vec<Expect> {
 }
 
 /// 3 グループの加算順を入れ替えると疎順位・同点群が変わる fixture で、SQL 結果が「入力順加算」の
-/// オラクルと一致し、評価器がグループを並べ替えていないことを固定する（レビュー指摘 P2）。
+/// オラクルと一致し、評価器がグループを並べ替えていないことを固定する。
 #[test]
 fn sql3219_group_addition_order_is_preserved_through_sql() {
     let bodies = order_bodies();

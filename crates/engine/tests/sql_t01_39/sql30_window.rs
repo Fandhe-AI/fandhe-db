@@ -370,7 +370,7 @@ fn offset_skips_output_rows_but_window_values_reflect_full_population() {
 
 // ---------- NULL 契約・主要スカラー型のキー・集計引数 ----------
 //
-// レビュー指摘（Issue #930 最終レビュー 1）: `WindowKeyValue`／`cmp_window_key`／
+// `WindowKeyValue`／`cmp_window_key`／
 // `partition_key_bytes`（`sql::window`）の NULL 契約（PARTITION BY で NULL 同値化・
 // ORDER BY で NULL は ASC 末尾・DESC 先頭。peer 決定性の詳細は
 // `docs/design/window-functions.md` 参照）と、DATE/TIMESTAMP/NUMERIC/UUID/
@@ -862,7 +862,7 @@ fn expect_rejected(core: &EngineCore, ctx: &PolicyContext, sql: &str, wire_code:
 #[test]
 fn group_by_combined_with_window_runs_over_grouped_rows() {
     // SQL-64・Issue #1898: 窓の母集合は集計後の結果行（1 グループ = 1 行）。
-    // 従来は一律 42601 で拒否していた形を、グループ数（ja・en の 2 つ）を母集合に評価する。
+    // グループ数（ja・en の 2 つ）を母集合に評価する。
     let path = unique_db_path("window-group-by");
     let _guard = CleanupGuard(path.clone());
     let storage = open_storage(&path);
@@ -1367,17 +1367,14 @@ fn window_values_are_invariant_to_other_tenants_rows() {
 
 #[test]
 fn window_values_stay_correct_when_multiple_tenants_share_the_same_row_id() {
-    // レビュー指摘（P1・テナント境界）: 行の物理キーは `(tenant_id, id)` だが、
-    // 以前の実装はウィンドウ値を疑似列 `id` だけをキーにした `HashMap` に
-    // 保存・取得していた。`PolicyContext::is_visible` は他テナントの
-    // `Public` 行も可視にするため、異なるテナントに同じ `id` の可視行が
-    // あると値が上書きされ、順位・集計値が誤った行に付いてしまう。
+    // テナント境界: 行の物理キーは `(tenant_id, id)` なので、ウィンドウ値を疑似列 `id` だけを
+    // キーに保持してはならない。`PolicyContext::is_visible` は他テナントの `Public` 行も
+    // 可視にするため、異なるテナントに同じ `id` の可視行があると値が上書きされ、順位・集計値が
+    // 誤った行に付く。
     //
-    // テナント A・B にそれぞれ `id=1` の `Public` 行を、score を違えて置く
-    // （テナント A から見るとどちらも可視で `id` が重複した 2 行になる）。
-    // 修正前は評価段の `HashMap<u64, Cell>` が `id=1` の 1 エントリしか
-    // 持てず、`ORDER BY score` で最後に処理された行の row_number で
-    // 上書きされ、2 行とも同じ row_number（2）になっていた。
+    // テナント A・B にそれぞれ `id=1` の `Public` 行を、score を違えて置く（テナント A から
+    // 見るとどちらも可視で `id` が重複した 2 行になる）。`ORDER BY score` の row_number が
+    // 2 行で異なる値（1・2）になることを固定する。
     let path = unique_db_path("window-tenant-id-collision");
     let _guard = CleanupGuard(path.clone());
     let storage = open_storage(&path);

@@ -184,13 +184,11 @@ fn too_many_files_rejected_with_54000_and_no_side_effects() {
     }
 }
 
-/// codex-review 指摘（PR #242）の回帰テスト: embedder 未構成の `EngineCore` に
-/// ②（1 ファイルあたり最大本文サイズ）超過のバッチを渡した場合でも、embedder
-/// 未構成由来の `Internal`（`XX000` 相当）ではなく上限超過の `54000` が返ることを
-/// 確認する（②③ の判定は各文の束縛後に逐次行われるため、embedder 取得を
-/// ①②③ 完了より前に置くと ② 違反より先に embedder 未構成が検出されてしまう。
-/// 「上限超過は常に `54000`」というエラー契約を embedder 構成の有無に関わらず
-/// 維持する）。
+/// 回帰テスト: embedder 未構成の `EngineCore` に ②（1 ファイルあたり最大本文
+/// サイズ）超過のバッチを渡しても、embedder 未構成由来の `Internal`（`XX000` 相当）
+/// ではなく上限超過の `54000` が返ることを確認する（②③ の判定は各文の束縛後に
+/// 逐次行われるため、embedder 取得を ①②③ 完了より前に置くと ② 違反より先に
+/// 未構成が検出される。「上限超過は常に `54000`」を構成の有無に関わらず維持する）。
 #[test]
 fn single_file_body_over_limit_rejected_with_54000_even_without_embedder_configured() {
     let path = unique_db_path("batch-limits-file-body-too-large-no-embedder");
@@ -296,13 +294,11 @@ fn single_file_body_over_limit_rejected_with_54000_and_no_side_effects() {
     assert_eq!(row_count_for_path(&core, &read_ctx, "docs/big.txt"), 0);
 }
 
-/// codex-review P1 指摘の回帰テスト（PR #242・`batch_limits::validate_raw_sql_len`）:
-/// 束縛（`validate_insert` の `lexer::tokenize`・`bind_insert_form` の文字列複製）
-/// より前に、生 SQL テキスト長だけで極端に巨大な単一文を拒否できることを、存在
-/// しないテーブル名を使って確認する（テーブル存在検証は `validate_insert` 内部
-/// （束縛前）で行われるため、もし本ガードが束縛より前に効いていなければ
-/// `UndefinedTable`（`42P01`）が先に返るはずだが、本ガードにより `54000` が
-/// 先に返ることを確認する）。
+/// 回帰テスト（`batch_limits::validate_raw_sql_len`）: 束縛（`validate_insert` の
+/// `lexer::tokenize`・`bind_insert_form` の文字列複製）より前に、生 SQL テキスト長
+/// だけで極端に巨大な単一文を拒否できることを、存在しないテーブル名で確認する。
+/// テーブル存在検証は束縛前に行われるため、ガードが束縛より前に効いていなければ
+/// `UndefinedTable`（`42P01`）が先に返るはずだが、`54000` が先に返ることを確認する。
 #[test]
 fn oversized_single_statement_rejected_before_parsing_with_54000_even_for_undefined_table() {
     let path = unique_db_path("batch-limits-raw-sql-too-large");
@@ -341,8 +337,7 @@ fn oversized_single_statement_rejected_before_parsing_with_54000_even_for_undefi
     );
 }
 
-/// 生 SQL テキスト長ガードのバッチ累計側（codex-review P1 指摘の回帰テスト・
-/// PR #242）: 個々の文は②（1 ファイルあたり最大本文サイズ）の予算内でも、複数文
+/// 生 SQL テキスト長ガードのバッチ累計側の回帰テスト: 個々の文は②（1 ファイルあたり最大本文サイズ）の予算内でも、複数文
 /// の生テキスト長合計が③由来の予算を超えれば、全文の束縛を終える前に拒否される
 /// ことを確認する（存在しないテーブル名で、束縛より前に効いていることを検証）。
 #[test]
@@ -362,8 +357,7 @@ fn raw_sql_batch_total_over_budget_rejected_before_parsing_later_statements() {
     let write_ctx = PolicyContext::new("tenant-a").expect("valid tenant");
 
     // 文単位予算（per_file_budget） = 2 * 5_000 + 4_096 = 14_096。
-    // バッチ累計予算（batch_raw_sql_len_budget、codex P1 追加指摘・PR #242 対応で
-    // 文数分の構文オーバーヘッドを含めるよう修正）
+    // バッチ累計予算（batch_raw_sql_len_budget。文数分の構文オーバーヘッドを含む）
     // = 2 * 5_000 + max_files_per_batch(3) * 4_096 = 22_288。
     // 各文は本文 7_800 バイト（生 SQL 長は framing 込みで概ね 7_900 前後）で
     // per_file_budget を大きく下回るが、3 文合計は概ね 23_700〜23_850 前後となり

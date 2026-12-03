@@ -301,8 +301,7 @@ fn l2_normalize_corpus_rejects_zero_norm_row() {
 #[test]
 fn l2_normalize_corpus_rejects_zero_dimension() {
     // `dim == 0` を許すと 0 除算・空行の反復という未定義な挙動を招くため
-    // fail-closed で拒否する契約（codex-review 指摘。是正前は `dim.max(1)`
-    // で黙って 1 次元コーパス扱いへ丸められていた）。
+    // fail-closed で拒否する契約（`dim.max(1)` で黙って 1 次元扱いにしない）。
     let vectors: Vec<f32> = vec![1.0, 2.0, 3.0];
     let err = l2_normalize_corpus(&vectors, 0).unwrap_err();
     assert_eq!(err, HnswCompareBenchError::ZeroDimension);
