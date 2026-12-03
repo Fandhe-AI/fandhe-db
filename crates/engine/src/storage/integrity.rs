@@ -11,7 +11,8 @@
 //! （式・部分を含む）の重複（行だけから判定）。(5) 永続一意索引・GIN 相当索引（`gin_index::audit_tenant_streaming`）
 //! と行の双方向の突き合わせ。(6) `FOREIGN KEY` の孤児行。(7) 採番方式の表の rowid 採番状態が既存の最大 rowid
 //! より進んでいること。(8) カタログを経ない行ストア（`rows` 表と `matview_rows/<名前>`）の行の復号・テナント一致・
-//! 定義の無い実体（孤児）。(9) 索引カタログのエントリ単位の復号。
+//! 定義の無い実体（孤児）。(9) 索引カタログのエントリ単位の復号。(10) matview の実体化待ちの印（Issue #3939）の、
+//! 定義の無い印・復号できない印・定義の現行より新しい世代（同じ世代の新しい版を含む）の印（現行より古い世代の印は報告しない）。
 //!
 //! 対象外: 行から導出できる不変条件が無いもの（シーケンスの現在値・値が行形式でない表・各種台帳とカウンタ）、
 //! マテリアライズドビューと導出元の照合（クエリの再実行が要る）、一時表（永続ファイルに無い）、設計上の遅延構築・
@@ -129,6 +130,12 @@ pub enum FindingKind {
     /// 従来方式・移行済みの表の行ストアが無く、行を書いた証拠も無い（作成直後の表と区別できない）。
     /// 消失の検出ではなく、運用者に見せるための警告。
     RowStoreAbsentUnverified,
+    /// matview の実体化待ちの印に対応する定義が無い。
+    MaterializationMarkOrphan,
+    /// matview の実体化待ちの印（鍵の文脈・世代、または値）を復号できない。
+    MaterializationMarkUndecodable,
+    /// matview の実体化待ちの印が、定義の現行の世代・版より進んでいる。
+    MaterializationMarkAheadOfDefinition,
     /// 未対応の表（multimap、または型の組の一覧にない型）。
     UnsupportedTableType,
     /// 表の全エントリを読めなかった。
@@ -159,7 +166,10 @@ impl FindingKind {
             | GinIndexEntryMissing
             | ForeignKeyOrphanRow
             | ForeignKeyParentMissing
-            | RowIdAllocatorBehind => Severity::Error,
+            | RowIdAllocatorBehind
+            | MaterializationMarkOrphan
+            | MaterializationMarkUndecodable
+            | MaterializationMarkAheadOfDefinition => Severity::Error,
             UniqueIndexEntryDangling
             | GinIndexEntryDangling
             | IndexRebuildPending
@@ -191,6 +201,9 @@ impl FindingKind {
             ForeignKeyParentMissing => "foreign_key_parent_missing",
             RowIdAllocatorBehind => "row_id_allocator_behind",
             RowStoreAbsentUnverified => "row_store_absent_unverified",
+            MaterializationMarkOrphan => "materialization_mark_orphan",
+            MaterializationMarkUndecodable => "materialization_mark_undecodable",
+            MaterializationMarkAheadOfDefinition => "materialization_mark_ahead_of_definition",
             UnsupportedTableType => "unsupported_table_type",
             TableUnreadable => "table_unreadable",
             CheckUnavailable => "check_unavailable",
@@ -503,6 +516,34 @@ fn check_matview_definitions(read: &ReadTransaction, c: &mut Collector) {
     }
 }
 
+/// matview の実体化待ちの印（`matview_materialization_marks`）を検査する。報告は固定の表名・種類・件数だけで、
+/// matview 名・テナント・文脈キーは含めない。表が無ければ何もしない。
+fn check_materialization_marks(read: &ReadTransaction, c: &mut Collector) {
+    use catalog::materialized::materialization_marks as marks;
+    match marks::audit_materialization_marks(read) {
+        Ok(a) => {
+            let t = Some(marks::MARKS_TABLE_NAME);
+            c.add(FindingKind::MaterializationMarkOrphan, t, a.orphan);
+            c.add(
+                FindingKind::MaterializationMarkUndecodable,
+                t,
+                a.undecodable,
+            );
+            c.add(
+                FindingKind::MaterializationMarkAheadOfDefinition,
+                t,
+                a.ahead,
+            );
+            c.add(FindingKind::CheckUnavailable, t, a.unavailable);
+        }
+        Err(_) => c.add(
+            FindingKind::TableUnreadable,
+            Some(marks::MARKS_TABLE_NAME),
+            1,
+        ),
+    }
+}
+
 /// カタログを経ない行ストアの 1 つ、マテリアライズドビューの実体（`matview_rows/<名前>`）の行を検査する。
 fn check_matview_rows(
     read: &ReadTransaction,
@@ -589,6 +630,7 @@ fn check_catalog(
         Err(_) => c.add(FindingKind::CheckUnavailable, None, 1),
     }
     check_matview_definitions(read, c);
+    check_materialization_marks(read, c);
     let mut after: Option<String> = None;
     loop {
         let key = match catalog::next_catalog_key_after(read, after.as_deref()) {
