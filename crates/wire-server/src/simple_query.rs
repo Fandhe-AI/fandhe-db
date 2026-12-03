@@ -1,59 +1,37 @@
-//! 簡易クエリプロトコル（'Q'）本文の実行と応答整形を担う（TASK-73・WIRE-1）。
+//! 簡易クエリプロトコル（'Q'）本文の実行と応答整形を担う（WIRE-1）。
 //!
-//! 呼び出し文脈: `handshake::post_auth_loop` が UTF-8 検証済みの `'Q'` 本文を
-//! 受け取った直後にここへ委譲する。責務境界は
-//! (1) `engine::core::EngineCore::execute_sql_in_session` 呼び出し、
-//! (2) 成功／失敗結果の wire メッセージへの整形（実バイト列生成は
-//! [`crate::result_encoder`] に委譲）、(3) 接続単位 `SessionState` の
-//! 受け渡しのみ。SQL の構文解釈・許可リスト判定・RLS 適用はすべて engine 側
-//! （`engine::sql::allowlist::validate_sql`）に委ねる。
+//! 呼び出し文脈: `handshake::post_auth_loop` が UTF-8 検証済みの `'Q'` 本文を受け取った直後にここへ委譲する。
+//! 責務境界は (1) `engine::core::EngineCore::execute_sql_in_session` 呼び出し、(2) 成功／失敗結果の wire メッセージ
+//! への整形（実バイト列生成は [`crate::result_encoder`] に委譲）、(3) 接続単位 `SessionState` の受け渡しのみ。
+//! SQL の構文解釈・許可リスト判定・RLS 適用はすべて engine 側（`engine::sql::allowlist::validate_sql`）に委ねる。
 //!
-//! **セミコロン区切りの複数文実行（WIRE-16・TASK-219・Issue #938）**: 1 つの
-//! `'Q'` 本文にセミコロン区切りで複数の SQL 文が含まれる場合、
-//! [`engine::sql::statement_splitter::split_statements`] へ分割を委譲する
-//! （wire 層は SQL の字句知識を一切持たない）。各文は `RowDescription`／
-//! `DataRow`*／`CommandComplete` を順に送出し、最後の文の応答にのみ
-//! `ReadyForQuery` を付ける（[`run_statement`] の `finish` 引数）。途中の文が
-//! エラーになった場合はそこで打ち切り、ErrorResponse＋`ReadyForQuery` を返して
-//! 残りの文は実行しない。
+//! **セミコロン区切りの複数文実行（WIRE-16）**: 1 つの `'Q'` 本文に複数の SQL 文が含まれる場合、
+//! [`engine::sql::statement_splitter::split_statements`] へ分割を委譲する（wire 層は SQL の字句知識を持たない）。
+//! 各文は `RowDescription`／`DataRow`*／`CommandComplete` を順に送出し、最後の文の応答にのみ `ReadyForQuery` を
+//! 付ける（[`run_statement`] の `finish` 引数）。途中の文がエラーになればそこで打ち切り、ErrorResponse＋
+//! `ReadyForQuery` を返して残りの文は実行しない。
 //!
-//! 実行方式は `engine::sql::statement_splitter::plan_multi_statement` が選ぶ
-//! （Issue #1175）。書き込み系文（`INSERT`／`UPDATE`／`DELETE`／`TRUNCATE`。
-//! `StatementEffect::Write`）が最後の 1 文だけ、または `BEGIN`／`COMMIT`／
-//! `ROLLBACK` を含むメッセージ・トランザクション中のセッションは文ごとに順次実行し
-//! （[`run_sequential_statements`]。従来どおり `check_write_placement` が書き込み位置を
-//! 検査し、違反は `0A000`）、書き込みが最後以外にあるメッセージはメッセージ全体を
-//! 1 つの暗黙トランザクションで原子的に実行する（[`run_implicit_transaction`]。
-//! 途中でエラーになれば先行する書き込みも残らず、接続は `ReadyForQuery('I')` のまま）。
-//! 詳細・既知の逸脱は `docs/design/wire-multi-statement.md` 参照。
-//! 途中でエラーになった場合はセッション状態（`SET`／`CREATE FUNCTION` 等）も
-//! メッセージ受信前の値へ巻き戻す（`SessionState` の `clone` を保持し、
-//! 失敗時に復元する）。ただし順次実行でメッセージ内の明示トランザクションの境界
-//! （`BEGIN`/`COMMIT`/`ROLLBACK`）を跨いだ場合、巻き戻し先はその境界の時点の
-//! 状態へ更新する（SQL-31・TASK-221。`MessageSnapshot` 参照）。
+//! 実行方式は `engine::sql::statement_splitter::plan_multi_statement` が選ぶ。書き込み系文（`INSERT`／`UPDATE`／
+//! `DELETE`／`TRUNCATE`。`StatementEffect::Write`）が最後の 1 文だけ、または `BEGIN`／`COMMIT`／`ROLLBACK` を含む
+//! メッセージ・トランザクション中のセッションは文ごとに順次実行し（[`run_sequential_statements`]。
+//! `check_write_placement` が書き込み位置を検査し、違反は `0A000`）、書き込みが最後以外にあるメッセージは全体を
+//! 1 つの暗黙トランザクションで原子的に実行する（[`run_implicit_transaction`]。途中でエラーになれば先行する書き込みも
+//! 残らず、接続は `ReadyForQuery('I')` のまま）。詳細・既知の逸脱は `docs/design/wire-multi-statement.md` 参照。
+//! 途中でエラーになった場合はセッション状態（`SET`／`CREATE FUNCTION` 等）もメッセージ受信前の値へ巻き戻す
+//! （`SessionState` の `clone` を保持し失敗時に復元する）。ただし順次実行でメッセージ内の明示トランザクションの境界
+//! （`BEGIN`/`COMMIT`/`ROLLBACK`）を跨いだ場合、巻き戻し先はその境界の時点の状態へ更新する（SQL-31。`MessageSnapshot` 参照）。
 //!
-//! `COPY`（WIRE-17）は文単位で [`run_copy_statement`] が扱い、複数文メッセージの
-//! 2 文目以降の `COPY` も CopyIn／CopyOut サブプロトコルへ入る（Issue #1175）。
+//! `COPY`（WIRE-17）は文単位で [`run_copy_statement`] が扱い、複数文メッセージの 2 文目以降の `COPY` も
+//! CopyIn／CopyOut サブプロトコルへ入る。`INSERT` は wire 経由で受理し（SQL-10。`EngineCore::execute_sql_in_session` が
+//! `execute_insert_sql` へ委譲し `SqlOutcome::Insert` を返す）、`RETURNING` 句付きの `INSERT`／`DELETE`／`UPDATE`／UPSERT は
+//! `SqlOutcome::Returning` を返し、`respond_rows_with_tag` が `RowDescription`／`DataRow`* に続けて `rows_affected`
+//! （`result.rows.len()` とは独立）由来の `CommandComplete` タグを送出する（SQL-21）。
 //!
-//! `INSERT` は wire 経由で受理する（TASK-82・SQL-10。`EngineCore::
-//! execute_sql_in_session` が先頭トークンを見て `execute_insert_sql`（TASK-80）
-//! へ委譲し `SqlOutcome::Insert` を返す。`crates/engine/src/core.rs` 参照）。
-//! `INSERT`／`DELETE`／`UPDATE`／UPSERT に `RETURNING` 句を付けた場合は `SqlOutcome::
-//! Returning` を返し、`respond_rows_with_tag` が `RowDescription`／`DataRow`*
-//! に続けて `rows_affected`（`result.rows.len()` とは独立）由来の
-//! `CommandComplete` タグを送出する（Issue #873・SQL-21）。
-//! engine 側の `INSERT`（`sql::exec::execute_insert`）は行を常に
-//! `Visibility::Private` で書き込む固定仕様であり、wire 認証経由の
-//! `PolicyContext`（`auth::verify`）は `Public` ＋ 自テナントの `Private` を
-//! 許可可視性とする（RLS-11・TASK-195。read-your-writes: 書いた本人が
-//! 同一テナントの別セッションも含めて commit 済みの自分の行を読み戻せる）。
-//! 他テナントの `Private` 行は引き続き不可視のまま
-//! （`wire1_three_tenant_visibility_public_shared_own_private_visible` が
-//! 回帰確認）。wire 経由で書いた `Private` 行は同一 wire セッションの
-//! `SELECT` でも可視であり、書いた本人がその場で読み戻せる
-//! （`wire1_insert_is_accepted_and_row_is_visible_over_wire_select_to_own_tenant`
-//! が契約を固定する。永続化自体は engine API 側の `Private` 可視
-//! `PolicyContext` からも同じく確認できる）。
+//! engine 側の `INSERT` は行を常に `Visibility::Private` で書き込む固定仕様で、wire 認証経由の `PolicyContext`
+//! （`auth::verify`）は `Public` ＋ 自テナントの `Private` を許可可視性とする（RLS-11。read-your-writes: 書いた本人が
+//! 同一テナントの別セッションも含めて commit 済みの自分の行を読み戻せる）。他テナントの `Private` 行は不可視のまま
+//! （`wire1_three_tenant_visibility_public_shared_own_private_visible` が回帰確認、
+//! `wire1_insert_is_accepted_and_row_is_visible_over_wire_select_to_own_tenant` が契約を固定する）。
 
 use std::io;
 
@@ -77,7 +55,7 @@ fn write_all<S: WireStream>(stream: &mut S, msg: &[u8]) -> io::Result<()> {
 /// 維持する。WIRE-8 の「切断」は拡張クエリプロトコル限定の既存契約であり、ここは
 /// 変更しない）。`class` は `crate::handshake::write_error_response_io`（実体は
 /// `crate::error_response::encode`）へそのまま渡り、severity・SQLSTATE の決定を
-/// 横断写像へ一元化する（TASK-153・ERR-1・codex-review P1 指摘対応・PR #258）。
+/// 横断写像へ一元化する（ERR-1）。
 fn respond_error<S: WireStream>(
     stream: &mut S,
     class: ErrorClass,
@@ -99,7 +77,7 @@ fn respond_sql_error<S: WireStream>(
     write_all(stream, &frame)
 }
 
-/// 失敗応答の `ReadyForQuery` を書く（Issue #1575 レビュー指摘）。ErrorResponse の送出後に
+/// 失敗応答の `ReadyForQuery` を書く。ErrorResponse の送出後に
 /// 呼び出し元がセッション復元（`MessageSnapshot`／暗黙トランザクションのスナップショット）を
 /// 済ませてから呼ぶことで、復元後の TimeZone の `ParameterStatus` が必ず `ReadyForQuery`
 /// より前に送られる（TABLE-33）。
@@ -166,7 +144,7 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
     sql: &str,
 ) -> io::Result<LoopSignal> {
     // commit 成功から本関数が応答を書き終える（`ReadyForQuery` 送出含む）までの
-    // 区間全体を覆う RAII ガード（RECOVER-5 (3)・codex-review P1・PR #246 指摘対応）。
+    // 区間全体を覆う RAII ガード（RECOVER-5 (3)）。
     // 区間内で engine 側の書き込み系 commit が成功すると
     // `engine::recovery::commit_boundary` 内部のスレッドローカルフラグが立ち、
     // 本関数の全 return 経路（正常 return・panic 伝播いずれも）でこのガードが
@@ -192,8 +170,8 @@ pub(crate) fn execute_and_respond<'e, S: WireStream>(
     match engine::sql::statement_splitter::split_statements(sql) {
         Err(e) => {
             // 分割・位置検証のエラーも、明示トランザクション中なら `Failed` へ
-            // 遷移させる（SQL-31・TASK-221。PR #1041 レビュー指摘: `Active` の
-            // まま残すと後続の `COMMIT` が先行する書き込みを永続化してしまう）。
+            // 遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が
+            // 先行する書き込みを永続化してしまう）。
             respond_splitter_error(stream, session, txn, &e)?;
             Ok(LoopSignal::Continue)
         }
@@ -287,7 +265,7 @@ fn run_sequential_statements<'e, S: WireStream>(
     // へ遷移したまま残り、次の `ROLLBACK` で閉じる契約
     // （`sql::transaction` モジュールドキュメント参照）。巻き戻し先は
     // メッセージ内の直近のトランザクション境界へ更新する
-    // （[`MessageSnapshot`] 参照。PR #1041 レビュー指摘）。
+    // （[`MessageSnapshot`] 参照）。
     let mut snapshot = MessageSnapshot::new(session);
     let last_index = stmts.len().saturating_sub(1);
     for (i, stmt) in stmts.iter().enumerate() {
@@ -440,12 +418,9 @@ fn run_implicit_statements<'e, S: WireStream>(
     Ok(LoopSignal::Continue)
 }
 
-/// 分割済みの `COPY` 1 文を実行する（Issue #1175。従来は `handshake::post_auth_loop` が
-/// メッセージ全文を覗いて `crate::copy::run` へ分岐していたが、複数文メッセージの
-/// 2 文目以降の `COPY` を扱うため文単位へ移した）。
+/// 分割済みの `COPY` 1 文を実行する（複数文メッセージの 2 文目以降の `COPY` も扱うため文単位）。
 ///
-/// セッションの状態に応じて分岐する（SQL-31・TASK-221。PR #1041 レビュー指摘:
-/// `Failed` 中の COPY も autocommit として実行させない）:
+/// セッションの状態に応じて分岐する（SQL-31。`Failed` 中の COPY も autocommit として実行させない）:
 /// - `Idle`・明示トランザクション中の `InTransaction`（Issue #1179）:
 ///   [`crate::copy::run`] へ委譲する。
 /// - 暗黙トランザクション中の `InTransaction`: 本関数（`Standalone`）では未対応で
@@ -524,7 +499,7 @@ pub(crate) fn run_copy_statement_as<'e, S: WireStream>(
     }
 }
 /// 複数文メッセージ（WIRE-16）の途中エラー時に巻き戻すセッション状態の
-/// スナップショット（SQL-31・TASK-221。PR #1041 レビュー指摘）。
+/// スナップショット（SQL-31）。
 ///
 /// メッセージ受信前の状態を無条件に復元すると、同じメッセージ内の `ROLLBACK`
 /// （または失敗した `COMMIT`）が `BEGIN` 時点の状態へ戻した後に後続文が失敗した
@@ -575,11 +550,9 @@ impl MessageSnapshot {
     }
 }
 
-/// 複数文メッセージの分割・位置検証エラーの応答（SQL-31・TASK-221）。
-/// 明示トランザクションが `Failed` なら、個々の文と同じく `25P02`（期限切れの
-/// 未報告分があれば `54000`）を返す。`Active` なら `Failed` へ遷移させてから
-/// 元のエラーを返す（`Active` のまま残すと後続の `COMMIT` が先行する書き込みを
-/// 永続化してしまう。PR #1041 レビュー指摘）。
+/// 複数文メッセージの分割・位置検証エラーの応答（SQL-31）。明示トランザクションが `Failed` なら、個々の文と同じく
+/// `25P02`（期限切れの未報告分があれば `54000`）を返す。`Active` なら `Failed` へ遷移させてから元のエラーを返す
+/// （`Active` のまま残すと後続の `COMMIT` が先行する書き込みを永続化してしまう）。
 fn respond_splitter_error<S: WireStream>(
     stream: &mut S,
     session: &SessionState,
@@ -596,37 +569,22 @@ fn respond_splitter_error<S: WireStream>(
     finish_failed(stream, session, txn)
 }
 
-/// 複数文実行の 1 文を実行し、応答（`finish` に応じた `ReadyForQuery` の有無）を
-/// 書き切る。[`execute_and_respond`] の「outcome を決定する区間」（TASK-97・
-/// RECOVER-6・ERR-1）をここへ抽出したもの ―― 単一文経路（`SplitOutcome::Single`）
-/// でも複数文経路でも 1 文につき 1 回呼ばれ、緊急応答の登録・panic 注入点の
-/// 位置関係は移設前と同一のまま保たれる。
+/// 複数文実行の 1 文を実行し、応答（`finish` に応じた `ReadyForQuery` の有無）を書き切る。
+/// [`execute_and_respond`] の「outcome を決定する区間」（RECOVER-6・ERR-1）を抽出したもので、単一文経路
+/// （`SplitOutcome::Single`）でも複数文経路でも 1 文につき 1 回呼ばれ、緊急応答の登録・panic 注入点の位置関係は保たれる。
 ///
-/// TASK-97（対象ビヘイビア: RECOVER-6・ERR-1、codex-review Medium 指摘対応・
-/// PR #90）: 登録はブロックスコープで「outcome を決定する区間」だけを覆う
-/// ―― ブロック終端（`engine.execute_sql_in_session` の呼び出し直後）で
-/// レキシカルに drop され、以降の応答書き込み（`match outcome { .. }` 側）
-/// には一切及ばない。これは構造的な安全境界であり、外してはならない ――
-/// 将来 commit を伴う書き込み経路が接続された場合、応答書き込みの途中
-/// （例: `respond_query_result` が行を書き出している最中）で panic すると、
-/// その時点で commit は既に pending 済みのため、もし登録がまだ有効なら
-/// 緊急応答バイト列が「書きかけの通常応答フレームの上に」追記されてしまう
-/// （[`EmergencyResponseRegistration`] のドキュメントが警告する
-/// 「フレーム途中への緊急応答混入・二重応答」そのもの）。`must_use` の
-/// 束縛忘れ検出を利用し、`let _ =` に書き換えて即座に drop してしまう事故を
-/// 防ぐため、束縛名を `_emergency_registration` とし、`drop()` の明示呼び出し
-/// には頼らずブロックの終わりに任せる（呼び出し忘れの手動 `drop` はその後に
-/// コードが追加されると孤立しうるが、ブロックスコープはコードの追加位置に
-/// 関わらず構造的に保たれる）。
+/// 登録はブロックスコープで「outcome を決定する区間」だけを覆い、ブロック終端（`engine.execute_sql_in_session` の
+/// 呼び出し直後）でレキシカルに drop され、以降の応答書き込み（`match outcome { .. }` 側）には及ばない。これは構造的な
+/// 安全境界で、外してはならない。応答書き込みの途中（例: `respond_query_result` が行を書き出している最中）で panic すると
+/// commit は既に pending 済みのため、登録が有効なままだと緊急応答バイト列が「書きかけの通常応答フレームの上に」
+/// 追記されてしまう（[`EmergencyResponseRegistration`] のドキュメントが警告する「フレーム途中への緊急応答混入・二重応答」）。
+/// `must_use` の束縛忘れ検出を利用するため束縛名を `_emergency_registration` とし、`let _ =` による即時 drop や
+/// 手動 `drop()`（後からコードが追加されると孤立しうる）には頼らず、ブロックの終わりに任せる。
 ///
-/// 登録（eager）と送出（emergency_send_decision による commit 成功フラグの
-/// 世代一致判定）は別軸である ―― ここでの登録はブロック内で panic が
-/// 起きたら常に送られることを意味しない。詳細は
-/// [`build_emergency_response_bytes`] のドキュメント参照。
-///
-/// `INSERT` 等の分岐先決定は engine 側（`EngineCore::execute_sql_in_session`。
-/// TASK-82・SQL-10）に一元化する。wire 層はここで構文種別ごとに分岐しない
-/// （モジュール冒頭コメント参照）。
+/// 登録（eager）と送出（`emergency_send_decision` による commit 成功フラグの世代一致判定）は別軸で、ここでの登録は
+/// ブロック内で panic したら常に送られることを意味しない。詳細は [`build_emergency_response_bytes`] 参照。
+/// `INSERT` 等の分岐先決定は engine 側（`EngineCore::execute_sql_in_session`。SQL-10）に一元化し、wire 層は構文種別
+/// ごとに分岐しない（モジュール冒頭コメント参照）。
 fn run_statement<'e, S: WireStream>(
     stream: &mut S,
     engine: &'e EngineCore,
@@ -741,7 +699,7 @@ fn run_statement_as<'e, S: WireStream>(
             // `execute_parsed_in_txn` はエラー時に必ず `txn` の状態を確定させて
             // から返す（`Active` 中は `fail()` 済み・`Failed` 中の再エラーは
             // 据え置き）ため、ここで読む `txn.status()` は直前のエラーを反映
-            // 済み（WIRE-19・SQL-31・TASK-221・PR #1041 レビュー指摘 P1）。
+            // 済み（WIRE-19・SQL-31）。
             respond_sql_error(stream, &e)?;
             Ok(StatementStatus::Failed)
         }
@@ -772,19 +730,12 @@ pub(crate) fn register_emergency_response<S: WireStream + ?Sized>(
     )
 }
 
-/// TASK-97（対象ビヘイビア: RECOVER-6・ERR-1、codex-review Medium 指摘対応・
-/// PR #90）の「登録ブロック」を関数として切り出したもの（Issue #934・#933 の
-/// Execute（拡張クエリプロトコル）が [`engine::core::EngineCore::
-/// execute_parsed_in_session`] 呼び出しでも同じ緊急応答登録・panic 注入点の
-/// 位置関係を再利用するための共有本体。簡易クエリ（[`run_statement`]）・
-/// 拡張クエリの Execute（`crate::extended_query::handle_execute`）はいずれも
-/// 「outcome を決定する区間」をこの関数の `f` 引数へ委譲することで、登録
-/// （eager）と panic 注入位置の契約を 1 箇所に保つ——`f` の呼び出し完了直後
-/// （ブロック終端）で `_emergency_registration` がレキシカルに drop されるため、
-/// 呼び出し元がこの関数から返った outcome を使って応答を組み立てている間は
-/// 緊急応答チャネルへの登録が既に外れている（[`run_statement`] 旧実装の
-/// コメントが警告していた「書きかけの通常応答フレームへの緊急応答混入」を
-/// 防ぐ構造は不変のまま）。
+/// 「登録ブロック」（RECOVER-6・ERR-1）を関数として切り出した共有本体。簡易クエリ（[`run_statement`]）と拡張クエリの
+/// Execute（`crate::extended_query::handle_execute`。[`engine::core::EngineCore::execute_parsed_in_session`] 呼び出し）は
+/// いずれも「outcome を決定する区間」を `f` 引数へ委譲し、登録（eager）と panic 注入位置の契約を 1 箇所に保つ。
+/// `f` の呼び出し完了直後（ブロック終端）で `_emergency_registration` がレキシカルに drop されるため、呼び出し元が
+/// 返った outcome で応答を組み立てている間は緊急応答チャネルへの登録が既に外れている
+/// （書きかけの通常応答フレームへの緊急応答混入を防ぐ構造）。
 pub(crate) fn execute_with_emergency_registration<S: WireStream>(
     stream: &mut S,
     f: impl FnOnce() -> Result<SqlOutcome, engine::sql::allowlist::SqlSurfaceError>,
@@ -1191,8 +1142,7 @@ fn respond_command_complete<S: WireStream>(
 /// エンコード失敗は、文自体は実行済み（`INSERT`／`TRUNCATE` 等の書き込みが共有
 /// 書き込みトランザクションに積まれている）のにクライアントへはエラーを返す
 /// 経路であるため、`respond_rows_with_tag` と同じく明示トランザクション中なら
-/// `Failed` へ遷移させる（SQL-31・TASK-221。PR #1041 レビュー指摘: `Active` の
-/// まま残すと後続の `COMMIT` が書き込みを永続化してしまう）。
+/// `Failed` へ遷移させる（SQL-31。`Active` のまま残すと後続の `COMMIT` が書き込みを永続化してしまう）。
 fn respond_command_complete_with<S: WireStream>(
     stream: &mut S,
     tag: &str,
@@ -1224,50 +1174,27 @@ fn respond_command_complete_with<S: WireStream>(
     }
 }
 
-/// 緊急応答（TASK-97・RECOVER-6、対象ビヘイビア ERR-1）の事前エンコード済み
-/// バイト列を組み立てる。
+/// 緊急応答（RECOVER-6、対象ビヘイビア ERR-1）の事前エンコード済みバイト列を組み立てる。
 ///
-/// `crate::error_response::encode_with_detail`（TASK-153・ERR-1・ERR-5）で
-/// 通常応答と同じ `S`/`C`/`M` に加え `D`（detail）＝
-/// `crate::error_response::MAY_BE_COMMITTED_DETAIL` を組み立てる。クライアントは
-/// commit 成功後の panic を「サイレントな接続断」ではなく同期的な ErrorResponse
-/// として観測でき（RECOVER-6 が防ぐ範囲）、`D` フィールドにより「commit は
-/// 成功しているかもしれない」という状態情報も併せて受け取れる（ERR-5・
-/// 2026-09-14 確定・`fandhe-db-spec#15`。`crate::error_response` モジュール
-/// ドキュメント参照）。
+/// `crate::error_response::encode_with_detail`（ERR-1・ERR-5）で通常応答と同じ `S`/`C`/`M` に加え
+/// `D`（detail）＝ `crate::error_response::MAY_BE_COMMITTED_DETAIL` を組み立てる。クライアントは commit 成功後の
+/// panic を、サイレントな接続断ではなく同期的な ErrorResponse として観測でき、「commit は成功しているかもしれない」
+/// という状態情報も受け取れる（ERR-5・`fandhe-db-spec#15`。`crate::error_response` モジュールドキュメント参照）。
+/// `internal_error` は呼び出し元が構築済みの `WireError::internal()` を渡す契約（通常経路と同じ固定文言・`wire_code`
+/// を使い、文言を二重に持たない）。
 ///
-/// `internal_error` は呼び出し元が構築済みの `WireError::internal()` を渡す契約
-/// （通常経路の内部エラー応答と同じ固定文言・`wire_code` を使い、文言を二重に
-/// 持たない）。
-///
-/// **本関数はバイト列を組み立てるだけで、送信するかどうかには一切関与しない**
-/// （codex-review P1 指摘対応・PR #258）。この事前エンコード済みバイト列は
-/// [`cached_emergency_response_bytes`] を経由して `execute_and_respond` の
-/// 「outcome を決定する区間」（`engine.execute_sql_in_session` 呼び出しを
-/// 含むブロック）の**開始前**に登録されるが、実際に panic フックが
-/// これをソケットへ書き込む（送出する）かどうかは
-/// `engine::recovery::panic_hook::emergency_send_decision` が別途判定する。
-/// 同関数は「このスレッドが commit 成功後・応答未確定の区間にあるか
-/// （`engine::recovery::commit_boundary::active_commit_pending_generation` が
-/// `Some`）」かつ「その世代が登録時に捕捉した世代と一致するか」の両方を
-/// 満たす場合にのみ真を返す。`execute_sql_in_session` の読み取り専用 5 分岐
-/// （`SetSearchMode`・`CreateFunction`・`Select`・`Aggregate`・`Explain`）はいずれも
-/// `engine::recovery::commit_boundary::commit`／`commit_and_finish` を呼ばない
-/// ため、これらの区間で panic しても commit-pending 世代は立たず
-/// `emergency_send_decision` は偽となる ―― 登録は存在するが送出されない
-/// （前段フック `previous_hook` へ委譲され、TASK-97 以前と同じ「接続断のみ」に
-/// 倒れる）。一方 `Insert`（TASK-82・SQL-10）は `execute_insert_sql` 経由で
-/// `commit_boundary::commit` を実際に呼ぶ commit を伴う分岐であり、この区間で
-/// 該当世代の commit が成功した後に panic すれば `emergency_send_decision` は
-/// 真となり緊急応答が送出される（`engine::recovery::panic_hook` モジュール
-/// ドキュメント・`engine/tests/recover6_panic_hook.rs` の
-/// `EngineCore::insert_row` 経由の検証がこの commit 境界機構自体の契約を
-/// 既に固定している。本ファイルはその機構を SQL 表層の `INSERT` 経路へ
-/// 接続するのみで、機構自体を新設しない）。すなわち「事前に登録される」ことと
-/// 「実際に送出される」ことは別軸であり、送出可否の唯一の判断材料は panic
-/// 発生時点の commit 成功フラグ（世代一致）である。回帰テストは
-/// `engine::recovery::panic_hook::tests::
-/// try_send_emergency_response_returns_false_when_not_pending_even_if_registered`
+/// **本関数はバイト列を組み立てるだけで、送信するかどうかには一切関与しない。** このバイト列は
+/// [`cached_emergency_response_bytes`] 経由で `execute_and_respond` の「outcome を決定する区間」
+/// （`engine.execute_sql_in_session` 呼び出しを含むブロック）の**開始前**に登録されるが、panic フックが実際に送出するかは
+/// `engine::recovery::panic_hook::emergency_send_decision` が別途判定する。同関数は、このスレッドが commit 成功後・
+/// 応答未確定の区間にあり（`engine::recovery::commit_boundary::active_commit_pending_generation` が `Some`）、かつその
+/// 世代が登録時に捕捉した世代と一致する場合にのみ真を返す。読み取り専用 5 分岐（`SetSearchMode`・`CreateFunction`・
+/// `Select`・`Aggregate`・`Explain`）は `commit_boundary::commit`／`commit_and_finish` を呼ばないため、panic しても
+/// 登録はあっても送出されず、前段フック `previous_hook` へ委譲され「接続断のみ」になる。`Insert` は `execute_insert_sql`
+/// 経由で `commit_boundary::commit` を呼ぶため、該当世代の commit 成功後の panic では緊急応答が送出される（この機構の契約は
+/// `engine/tests/recover6_panic_hook.rs` が固定）。「登録される」と「送出される」は別軸で、送出可否の唯一の判断材料は
+/// panic 発生時点の commit 成功フラグ（世代一致）である。回帰テストは
+/// `engine::recovery::panic_hook::tests::try_send_emergency_response_returns_false_when_not_pending_even_if_registered`
 /// を参照。
 fn build_emergency_response_bytes(
     internal_error: &engine::error_format::WireError,
@@ -1310,41 +1237,24 @@ pub fn emergency_response_bytes() -> Option<&'static [u8]> {
     cached_emergency_response_bytes().map(Vec::as_slice)
 }
 
-/// 検索 SELECT（`command_tag` = `"SELECT"`）・`EXPLAIN`（`command_tag` =
-/// `"EXPLAIN"`。TASK-78・SQL-6）いずれの応答整形にも使う共通経路。行の
-/// `RowDescription`/`DataRow` エンコードは両者で共通（`ColumnMeta`/`ResultRow`
-/// の汎用性による）。`EXPLAIN` の CommandComplete タグは pg 互換で行数を
-/// 付けない（`"EXPLAIN"` 固定。検索 SELECT は既存どおり `"SELECT <行数>"`）。
+/// 検索 SELECT（`command_tag` = `"SELECT"`）・`EXPLAIN`（`command_tag` = `"EXPLAIN"`。SQL-6）いずれの応答整形にも
+/// 使う共通経路。行の `RowDescription`/`DataRow` エンコードは両者で共通（`ColumnMeta`/`ResultRow` の汎用性による）。
+/// `EXPLAIN` の CommandComplete タグは pg 互換で行数を付けない（`"EXPLAIN"` 固定。検索 SELECT は `"SELECT <行数>"`）。
 ///
-/// Issue #481: 以前は `RowDescription`・各 `DataRow`・`CommandComplete`・
-/// `ReadyForQuery` をそれぞれ個別の `write_all`（行数 + 3 回のシステムコール）
-/// で送出しており、`docs/design/knn-wire-stage-profile.md`「スコープ外・
-/// 申し送り」でこの点が先送りされていた。`crate::response_buffer::
-/// ResponseBuffer` へ全フレームを積み、上限
-/// （`crate::limits::MAX_RESPONSE_BUFFER_BYTES`）を超えない限り最後に一括
-/// `flush` することで、応答一式が上限以下に収まる大半のケースでは
-/// 1 回の `write_all` になる。上限超過時はフレーム境界で分割送出する
-/// （`ResponseBuffer` のドキュメント参照。「拒否」ではなくバッファ有界化の
-/// ためのフラッシュ閾値）。
+/// `crate::response_buffer::ResponseBuffer` へ全フレームを積み、上限（`crate::limits::MAX_RESPONSE_BUFFER_BYTES`）を
+/// 超えない限り最後に一括 `flush` するため、応答一式が上限以下なら 1 回の `write_all` になる。上限超過時は
+/// フレーム境界で分割送出する（「拒否」ではなくバッファ有界化のためのフラッシュ閾値。`ResponseBuffer` 参照）。
 ///
-/// `_response_boundary`（RECOVER-5 (3)）・`_emergency_registration`
-/// （RECOVER-6）との関係: 本関数はいずれも `run_statement` が
-/// 「outcome を決定する区間」を抜けた後（`_emergency_registration` の
-/// スコープ外）に呼ばれ、`_response_boundary` の生存区間内で完結する。
-/// バッファ組み立て自体はメモリ上の操作でしかなく、commit 成功境界・
-/// 応答一意性の契約（`_response_boundary`）には影響しない。
+/// `_response_boundary`（RECOVER-5 (3)）・`_emergency_registration`（RECOVER-6）との関係: 本関数は `run_statement` が
+/// 「outcome を決定する区間」を抜けた後（`_emergency_registration` のスコープ外）に呼ばれ、`_response_boundary` の
+/// 生存区間内で完結する。バッファ組み立てはメモリ上の操作でしかなく、commit 成功境界・応答一意性の契約には影響しない。
 ///
-/// WIRE-16: `finish` が [`Finish::Continue`] のときは `ReadyForQuery` を送らず
-/// 次の文へ制御を返す（[`StatementStatus::Completed`]）。エラーに切り替わる
-/// 経路は `finish` に関係なく常に ErrorResponse＋`ReadyForQuery` を送り
-/// [`StatementStatus::Failed`] を返す（途中エラーで打ち切るため、その時点で
-/// 応答を確定する）。
+/// WIRE-16: `finish` が [`Finish::Continue`] のときは `ReadyForQuery` を送らず次の文へ制御を返す
+/// （[`StatementStatus::Completed`]）。エラーに切り替わる経路は `finish` に関係なく常に ErrorResponse＋`ReadyForQuery` を
+/// 送り [`StatementStatus::Failed`] を返す（途中エラーで打ち切るため、その時点で応答を確定する）。
 ///
-/// Issue #934: `run_statement` は `map_outcome`／`TagShape` 経由で直接
-/// `respond_rows_with_tag` を呼ぶようになったため、本関数は production 経路では
-/// 使われなくなった（`TagShape` が `SELECT`/`EXPLAIN` のタグ組み立てを一元化した
-/// ため）。バイト列契約の回帰テスト（`respond_query_result_matches_*`）専用の
-/// ヘルパーとして残す。
+/// `run_statement` は `map_outcome`／`TagShape` 経由で直接 `respond_rows_with_tag` を呼ぶため、本関数は production 経路では
+/// 使われず、バイト列契約の回帰テスト（`respond_query_result_matches_*`）専用のヘルパーとして残す。
 #[cfg(test)]
 fn respond_query_result<S: WireStream>(
     stream: &mut S,
@@ -1439,7 +1349,7 @@ fn respond_rows_with_tag<S: WireStream>(
                 buffer.truncate_to(start);
                 buffer.flush(stream)?;
                 // 行エンコード失敗も上記と同じ理由で `Active` を `Failed` へ
-                // 強制遷移させる（SQL-31・PR #1041 レビュー指摘 P1）。
+                // 強制遷移させる（SQL-31）。
                 txn.fail_unrecoverable();
                 respond_error(
                     stream,
@@ -1468,8 +1378,7 @@ fn respond_rows_with_tag<S: WireStream>(
         }
         Err(_) => {
             buffer.flush(stream)?;
-            // `CommandComplete` エンコード失敗も同様に `Failed` へ遷移させる
-            // （SQL-31・PR #1041 レビュー指摘 P1）。
+            // `CommandComplete` エンコード失敗も同様に `Failed` へ遷移させる（SQL-31）。
             txn.fail_unrecoverable();
             respond_error(
                 stream,
@@ -1667,12 +1576,10 @@ mod tests {
         );
     }
 
-    /// SQL-31（PR #1041 レビュー指摘 P1）: 明示 `BEGIN` で `Active` 中に
-    /// `respond_rows_with_tag` が応答エンコードへ失敗した場合、`ErrorResponse` を
-    /// 返すだけでなく `txn` 自身を `Failed` へ強制遷移させること。遷移させないと
-    /// クライアントにはエラーが返る一方で、先行する書き込みが後続の `COMMIT` で
-    /// 誤って確定してしまう（`respond_error_and_ready` の `ReadyForQuery` にも
-    /// 遷移後の `Failed`＝`'E'` が反映されることまで固定する）。
+    /// 明示 `BEGIN` で `Active` 中に `respond_rows_with_tag` が応答エンコードへ失敗した場合、`ErrorResponse` を
+    /// 返すだけでなく `txn` 自身を `Failed` へ強制遷移させること（SQL-31）。遷移させないとクライアントには
+    /// エラーが返る一方で、先行する書き込みが後続の `COMMIT` で誤って確定してしまう（`respond_error_and_ready` の
+    /// `ReadyForQuery` にも遷移後の `Failed`＝`'E'` が反映されることまで固定する）。
     #[test]
     fn respond_rows_with_tag_fails_active_transaction_on_encode_error() {
         let path = temp_db::unique_db_path("respond-rows-with-tag-active-txn-fail");
@@ -1737,10 +1644,9 @@ mod tests {
         );
     }
 
-    /// SQL-31・TASK-221（PR #1041 レビュー指摘）: `CommandComplete` 単独応答の
-    /// エンコードが失敗した場合も、`Active` な明示トランザクションを `Failed` へ
-    /// 強制遷移させること（`Active` のまま残すと、クライアントにはエラーが返る
-    /// 一方で直前の `INSERT`／`TRUNCATE` が後続の `COMMIT` で確定してしまう）。
+    /// `CommandComplete` 単独応答のエンコードが失敗した場合も、`Active` な明示トランザクションを `Failed` へ
+    /// 強制遷移させること（SQL-31。`Active` のまま残すと、クライアントにはエラーが返る一方で直前の
+    /// `INSERT`／`TRUNCATE` が後続の `COMMIT` で確定してしまう）。
     /// `ReadyForQuery` にも遷移後の `Failed`（`'E'`）が反映されることまで固定する。
     #[test]
     fn respond_command_complete_fails_active_transaction_on_encode_error() {
@@ -1868,9 +1774,8 @@ mod tests {
         )
     }
 
-    /// SQL-31・TASK-221（PR #1041 レビュー指摘）: 同じメッセージ内の `ROLLBACK`
-    /// が `BEGIN` 時点の状態へ戻した後に後続文が失敗しても、メッセージ受信前
-    /// （トランザクション中）の `SET` を復活させないこと。
+    /// 同じメッセージ内の `ROLLBACK` が `BEGIN` 時点の状態へ戻した後に後続文が失敗しても、メッセージ受信前
+    /// （トランザクション中）の `SET` を復活させないこと（SQL-31）。
     #[test]
     fn failure_after_rollback_in_same_message_keeps_rolled_back_session_state() {
         use engine::sql::mode::SearchMode;

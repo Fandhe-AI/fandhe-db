@@ -1,46 +1,21 @@
-//! `ClientHello`（`super::handshake::ClientHello`。構造のみ parse 済み）を
-//! 入力に、拡張の意味解釈と TLS 1.3 以外の拒否を行う純粋関数層（親 Issue
-//! #941・TASK-228・WIRE-9・HTTP-10 ポインタ。本モジュールは #954 の担当）。
+//! `ClientHello`（`super::handshake::ClientHello`。構造のみ parse 済み）を入力に、
+//! 拡張の意味解釈と TLS 1.3 以外の拒否を行う純粋関数層（TASK-228・WIRE-9・
+//! HTTP-10 ポインタ）。`cipher_suites` と拡張 `supported_versions`(43)・`key_share`(51)・
+//! `signature_algorithms`(13)・`server_name`(0)・`supported_groups`(10) を検査する。
 //!
-//! 対象拡張: `supported_versions`(43)・`key_share`(51)・
-//! `signature_algorithms`(13)・`server_name`(0)・`supported_groups`(10)。
-//! 本体フィールドの `cipher_suites` もあわせて検査する。
-//!
-//! # 責務境界（後続 sub-issue との分担）
-//!
-//! 本モジュールは**状態を持たない**判定関数と HelloRetryRequest（HRR）の
-//! 構築のみを担う。
-//! - #965（状態機械・alert 送出）: 「HRR を送ったか」の状態保持と alert の
-//!   実送出・切断を担う。本モジュールは 1 回目の `ClientHello`（`Option`。
-//!   HRR 未送出なら `None`）を引数で受け取るだけで状態は一切持たない
-//!   （#965 が「HRR を送ったか」と共に 1 回目の `ClientHello` を保持し、
-//!   2 回目の呼び出しへそのまま渡す）。「HRR は 1 回のみ」の判定・2 回目
-//!   `ClientHello` が 1 回目と（許可された差分を除き）同一であることの
-//!   検証（RFC 8446 §4.1.2）はいずれも本モジュールが単一情報源として持ち、
-//!   #965 側で再実装しない
-//! - [`super::transcript`]（Issue #964。transcript hash）: HRR 時の
-//!   `message_hash` 置換を担う。本モジュールは関与しない
-//! - #955（X25519）: 共有秘密の計算・全ゼロ検出を担う。本モジュールは
-//!   client 公開鍵 32 バイトを取り出して渡すだけ
-//! - #959／#965（0-RTT）: 0-RTT を受理した場合の早期 application_data
-//!   レコードの処理を担う。本モジュールは PSK／0-RTT を受理せず、
-//!   `pre_shared_key`・`psk_key_exchange_modes` は RFC 8446 §4.2.11・§4.2.9
-//!   の MUST（位置・併存）を、`early_data` は RFC 8446 §4.2.10 の MUST
-//!   （`pre_shared_key` との併存）を検査するのみで中身は解釈しない
-//!   （0-RTT データの送出自体は行わない）
-//! - 通常の（HRR でない）`ServerHello` の組み立て（サーバー鍵を含む）は
-//!   #965 が #955 の鍵生成と組み合わせて行う。本モジュールでは作らない
-//!
-//! # 定数時間についての整理
-//!
-//! `ClientHello` の全フィールドは通信路上に平文で流れる公開値であり、
-//! 本モジュールでは秘密値として扱わない。長さ・値による分岐は公開値にのみ
-//! 依存する。client x25519 公開鍵はコピーするだけで、DH は #955 が
-//! 定数時間実装で担う。
-//!
-//! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず `get()`・
-//! `checked_*`・配列パターン束縛・`try_into()` で処理する
-//! （`.claude/rules/coding-rust.md` P0）。`unsafe` は使わない。
+//! - 状態を持たない: HRR 送出の有無・alert の実送出・切断は #965 の担当。1 回目の
+//!   `ClientHello`（`Option`。HRR 未送出なら `None`）は引数で受け取る。「HRR は 1 回のみ」
+//!   と、2 回目が 1 回目と（許可された差分を除き）同一であることの検証（RFC 8446 §4.1.2）は
+//!   本モジュールが単一情報源として持つ。HRR 時の `message_hash` 置換は
+//!   [`super::transcript`]、共有秘密の計算は X25519 側の担当。
+//! - PSK／0-RTT は受理しない: `pre_shared_key`・`psk_key_exchange_modes` は RFC 8446
+//!   §4.2.11・§4.2.9 の MUST（位置・併存）を、`early_data` は §4.2.10 の MUST
+//!   （`pre_shared_key` との併存）を検査するのみで、中身は解釈しない。
+//! - 通常の `ServerHello` の組み立て（サーバー鍵を含む）は #965 が行い、本モジュールは作らない。
+//! - 定数時間: `ClientHello` の全フィールドは平文で流れる公開値で、分岐は公開値にのみ
+//!   依存する。受信データ経路のため `unwrap`／`expect`／添字アクセスを使わず `get()`・
+//!   `checked_*`・`try_into()` で処理し（`.claude/rules/coding-rust.md` P0）、
+//!   `unsafe` は使わない。
 
 use super::handshake::{self, HandshakeError, Reader};
 use super::record::AlertDescription;
@@ -64,27 +39,21 @@ const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const EXT_KEY_SHARE: u16 = 51;
 
-/// HelloRetryRequest 後の 2 回目 `ClientHello` で、他拡張との型・値の
-/// 完全一致比較（[`check_hrr_consistency`]）から除外する拡張（RFC 8446
-/// §4.1.2 が列挙する 4 種）。ただし「比較から除外」＝「何でも許可」では
-/// ない非対称な拡張が含まれる点に注意（各拡張の実際の制約は
-/// [`check_hrr_consistency`] 側の追加検査を参照）:
+/// HelloRetryRequest 後の 2 回目 `ClientHello` で完全一致比較
+/// （[`check_hrr_consistency`]）から除外する拡張（RFC 8446 §4.1.2 の 4 種）。
+/// 「除外」は「何でも許可」ではなく、拡張ごとに制約がある:
 /// - `key_share`: 要求したグループ 1 件のみへの**置き換え**が必須
-///   （[`find_x25519_key_share`] が担う）
-/// - `early_data`: HRR 後の 0-RTT は禁止のため、1 回目にあったかどうかに
-///   関わらず 2 回目には**含まれてはならない**（削除のみ許可・追加や
-///   維持は許可されない。[`check_hrr_consistency`] が明示的に拒否する）
-/// - `pre_shared_key`: binder の再計算・非互換 PSK の削除（全削除を含む）
-///   のみ許可。本モジュールは PSK／0-RTT を受理しないため内容は解釈せず
-///   位置検査（RFC 8446 §4.2.11）のみ行う
-/// - `padding`: 追加・削除・長さ変更いずれも自由
+///   （[`find_x25519_key_share`]）
+/// - `early_data`: HRR 後の 0-RTT は禁止のため 2 回目には**含まれてはならない**
+///   （[`check_hrr_consistency`] が明示的に拒否する）
+/// - `pre_shared_key`: binder の再計算と非互換 PSK の削除（全削除を含む）のみ許可。
+///   PSK を受理しないため内容は解釈せず位置検査（§4.2.11）のみ行う
+/// - `padding`: 追加・削除・長さ変更とも自由
 ///
-/// `cookie`（44）は「HRR が `cookie` を提供していた場合にのみ追加して
-/// よい」対象だが、本モジュールの `build_hello_retry_request` は
-/// `cookie` を送出しないため、2 回目に `cookie` が現れることは許可された
-/// 差分ではなく `IllegalParameter` のまま拒否する（fail-closed）。
-/// `psk_key_exchange_modes` は RFC の例外一覧に含まれない（`pre_shared_key`
-/// と併存する側の拡張であり、値の更新は許可されていない）ため対象外。
+/// `cookie`(44) は HRR が提供した場合のみ追加できるが、`build_hello_retry_request` は
+/// 送出しないため、2 回目の `cookie` は許可された差分ではなく `IllegalParameter` で
+/// 拒否する（fail-closed）。`psk_key_exchange_modes` は RFC の例外一覧に無く、値の
+/// 更新も許可されないため対象外。
 const HRR_MUTABLE_EXTENSIONS: [u16; 4] = [
     EXT_KEY_SHARE,
     EXT_PADDING,
@@ -204,11 +173,9 @@ impl From<HandshakeError> for ClientHelloError {
 
 /// 拡張列から重複を検出しつつ、対象 5 拡張の `extension_data` への
 /// 参照を集める。未知の拡張は中身を見ずに無視する（RFC 8446 §4.2・§4.1.2）。
-/// PSK を採用しない場合でも、受理判定に使う `pre_shared_key`・
-/// `psk_key_exchange_modes`・`early_data` はここで完全に構造解析する
-/// （codex-review PR #1022 P0 指摘。値だけを見て構造を検証しないまま
-/// 受理すると、binder 欠落・切断・余剰データを含む不正な拡張を
-/// 通してしまう）。
+/// PSK を採用しなくても `pre_shared_key`・`psk_key_exchange_modes`・
+/// `early_data` はここで完全に構造解析する（値だけで受理すると、binder 欠落・
+/// 切断・余剰データを含む不正な拡張を通してしまう）。
 struct ParsedExtensions<'a> {
     supported_versions: Option<&'a [u8]>,
     key_share: Option<&'a [u8]>,
@@ -299,7 +266,7 @@ fn parse_extensions(
                 // （件数一致・各 binder 長 32..=255・余剰データ無し）を
                 // ここで構造解析して確定させる（RFC 8446 §4.2.11）。
                 // 結果（identities）は本関数では使わず捨てるが、構造検証
-                // 自体が目的（codex-review PR #1022 P0 指摘）。
+                // 自体が目的。
                 parse_pre_shared_key(&ext.extension_data)?;
             }
             EXT_PSK_KEY_EXCHANGE_MODES => {
@@ -335,7 +302,7 @@ fn parse_extensions(
     // psk_key_exchange_modes が pre_shared_key に対して必須拡張として
     // 扱われている（上記 §4.2.9 の分岐）のと同型の「拡張 A の提示が
     // 拡張 B の必須化を意味する」依存関係のため、同じ missing_extension
-    // （RFC 8446 §9.2）として扱う（codex-review PR #1022 指摘）。
+    // （RFC 8446 §9.2）として扱う。
     if out.has_early_data && !out.has_pre_shared_key {
         return Err(ClientHelloError::MissingExtension(
             "early_data extension requires a pre_shared_key extension to be present",
@@ -517,8 +484,7 @@ fn find_x25519_key_share(
 /// `IllegalParameter`（RFC 6066 §3「同一 name_type は 1 つまで」は
 /// `host_name` 限定の制約ではない）。未知の name_type は不透明データとして
 /// 読み飛ばす。`host_name` は [`validate_host_name`] で構文検証してから
-/// 返す（受理したまま未検証のバイト列を上位へ渡さない。codex-review
-/// PR #1022 P1 指摘）。
+/// 返す（未検証のバイト列を上位へ渡さない）。
 fn parse_server_name(data: &[u8]) -> Result<Option<Vec<u8>>, ClientHelloError> {
     let mut r = Reader::new(data);
     let list = r.vec_u16_len(1, 0xFFFF)?;
@@ -546,9 +512,8 @@ fn parse_server_name(data: &[u8]) -> Result<Option<Vec<u8>>, ClientHelloError> {
 /// RFC 6066 §3 は「literal IPv4 and IPv6 addresses are not permitted in
 /// "HostName"」と明記しており、DNS ホスト名として無効な値（IP リテラル・
 /// 空ラベル・ラベル内の許可されない文字・全長超過等）は fail-closed に
-/// `IllegalParameter` として拒否する（codex-review PR #1022 P1 指摘。
-/// 未検証のバイト列を選択・ログ出力に使わない設計自体は不変。
-/// [`NegotiatedClientHello::server_name`] のドキュメントコメント参照）。
+/// `IllegalParameter` として拒否する（未検証のバイト列を選択・ログ出力に
+/// 使わない設計は不変。[`NegotiatedClientHello::server_name`] 参照）。
 fn validate_host_name(name: &[u8]) -> Result<(), ClientHelloError> {
     if name.is_empty() || name.len() > 253 {
         return Err(ClientHelloError::IllegalParameter(
@@ -706,24 +671,16 @@ struct PreSharedKey {
 /// PskBinderEntry: opaque binder<32..255>;
 /// ```
 ///
-/// PSK を採用しない場合でも、以下をすべて検証してから `identities` を
-/// 返す（未検証のまま受理すると binder 欠落・切断・余剰データを含む
-/// 不正な `pre_shared_key` を通してしまう。codex-review PR #1022 P0 指摘）:
-/// - `identities`・`binders` それぞれのベクタ長・各エントリの境界
-///   （`vec_u16_len`／`vec_u8_len` の範囲検査が担う）
-/// - 拡張全体の終端（`identities` と `binders` の 2 ベクタ以外の余剰
-///   バイトが無いこと。`r.expect_end()`）
-/// - `identities` と `binders` の件数が一致すること（RFC 8446 §4.2.11
+/// PSK を採用しなくても、以下をすべて検証してから `identities` を返す
+/// （未検証だと binder 欠落・切断・余剰データを含む不正な拡張を通してしまう）:
+/// - 各ベクタ長・エントリ境界（`vec_u16_len`／`vec_u8_len` の範囲検査が担う）
+/// - 拡張全体の終端（余剰バイトが無いこと。`r.expect_end()`）
+/// - `identities` と `binders` の件数一致（RFC 8446 §4.2.11
 ///   「total number of identities and binders MUST be equal」）
 ///
-/// `obfuscated_ticket_age` はここで読み進めて構造を検証するが、値そのものは
-/// 戻り値に含めない（HRR 後の 2 回目 ClientHello では、ticket 発行からの
-/// 経過時間が変化するため、クライアントは同一 PSK に対しても age を
-/// 再計算してよい。RFC 8446 §4.1.2。[`check_hrr_psk_identities`] の同一性
-/// 比較は identity 値のみで行い、age の一致は要求しない。Cursor Bugbot
-/// 指摘・PR #1022）。`binders` の中身（バイト列そのもの）も同様に比較対象に
-/// しない（binder の再計算が許可されているため）ので読み進めるだけで
-/// 保持しない。
+/// `obfuscated_ticket_age` と `binders` の中身は構造検証のため読み進めるだけで保持しない。
+/// HRR 後の 2 回目では age の再計算と binder の再計算が許可されている（RFC 8446
+/// §4.1.2）ため、[`check_hrr_psk_identities`] の同一性比較は identity 値のみで行う。
 fn parse_pre_shared_key(data: &[u8]) -> Result<PreSharedKey, ClientHelloError> {
     let mut r = Reader::new(data);
     let identities_data = r.vec_u16_len(7, 0xFFFF)?;
@@ -1227,8 +1184,7 @@ mod tests {
         // 拡張」の一覧に含まれない（key_share／early_data／pre_shared_key／
         // padding のみが対象）ため、値の変更は illegal_parameter。
         // pre_shared_key は構造上有効な値にする（`ch` 自身の
-        // `negotiate` 呼び出しが冒頭で構造検証するため。
-        // codex-review PR #1022 P0 指摘）。
+        // `negotiate` 呼び出しが冒頭で構造検証するため）。
         let first = push_extension(
             with_ed25519_sig_alg(rfc8448_client_hello()),
             EXT_PRE_SHARED_KEY,
@@ -1259,13 +1215,10 @@ mod tests {
         // early_data は「比較除外＝自由に追加してよい」対象ではない。
         // 1 回目に無かった early_data を 2 回目で新たに加えるのは、
         // 0-RTT が HRR 後に許可されないという RFC 8446 §4.1.2 の制約に
-        // 反するため illegal_parameter（finding #3 の一部。key_share 等と
-        // 同列に一律除外していた旧実装の穴）。early_data は
-        // pre_shared_key を伴わないとそれ自体が missing_extension（PR
-        // #1022 追指摘）になり本 HRR 固有の検査に到達できないため、この
-        // HRR 固有の規則を単独で検証できるよう pre_shared_key を伴わせる
-        // （pre_shared_key は末尾でなければならないため、early_data は
-        // その手前へ挿入する）。
+        // 反するため illegal_parameter。early_data は pre_shared_key を
+        // 伴わないとそれ自体が missing_extension になり本 HRR 固有の検査に
+        // 到達できないため、pre_shared_key を伴わせる（末尾でなければならない
+        // ので early_data はその手前へ挿入する）。
         let first = client_hello_with_psk(&[(b"alice", 100)]);
         let mut ch = first.clone();
         let psk_index = ch.extensions.len() - 1;
@@ -1327,7 +1280,7 @@ mod tests {
     #[test]
     fn hrr_second_hello_offering_extra_group_alongside_x25519_is_illegal_parameter() {
         // x25519 に加えて別グループも提示する 2 回目の key_share は
-        // 「要求した唯一のグループのみ」の制約に反する（finding #2 後半）。
+        // 「要求した唯一のグループのみ」の制約に反する。
         let first = with_ed25519_sig_alg(rfc8448_client_hello());
         let mut entry_x25519 = Vec::new();
         entry_x25519.extend_from_slice(&GROUP_X25519.to_be_bytes());
@@ -1370,7 +1323,7 @@ mod tests {
     #[test]
     fn key_share_two_non_x25519_entries_same_group_is_illegal_parameter() {
         // x25519 以外のグループでも同一グループの重複エントリは
-        // illegal_parameter（finding #3。x25519 限定だった旧実装の穴）。
+        // illegal_parameter。
         let mut entry = Vec::new();
         entry.extend_from_slice(&0x0017u16.to_be_bytes());
         entry.extend_from_slice(&65u16.to_be_bytes());
@@ -1389,8 +1342,8 @@ mod tests {
 
     #[test]
     fn server_name_duplicate_unknown_name_type_is_illegal_parameter() {
-        // name_type=0（host_name）限定だった旧実装の穴（finding #4）。
-        // 未知の name_type（0x07）が重複していても illegal_parameter。
+        // 未知の name_type（0x07）が重複していても illegal_parameter
+        // （name_type=0〔host_name〕に限らない）。
         let data = {
             let mut entry = Vec::new();
             entry.push(0x07); // 未知の name_type
@@ -1431,8 +1384,7 @@ mod tests {
         ))
     }
 
-    // ---- codex-review PR #1022 P1 指摘の回帰テスト
-    //      （server_name host_name の RFC 6066 §3 構文検証） ----
+    // ---- server_name host_name の RFC 6066 §3 構文検証 ----
 
     #[test]
     fn host_name_ipv4_literal_is_illegal_parameter() {
@@ -1530,7 +1482,7 @@ mod tests {
 
     #[test]
     fn malformed_server_name_is_rejected_even_when_retry_would_otherwise_apply() {
-        // finding #5（cursor）: server_name の構造検証は Accept 経路の後で
+        // server_name の構造検証は Accept 経路の後で
         // 遅延実行してはならない。key_share が空（本来なら
         // RetryRequestX25519 になる状況）でも、server_name が不正なら
         // decode_error で拒否し、RetryRequestX25519 を返してはならない。
@@ -1696,8 +1648,7 @@ mod tests {
         // 位置検査（末尾でなければならない）を単独で検証するため、
         // pre_shared_key 自体は構造上有効な値にする（binder 件数一致・
         // 各エントリ長 32..=255 等の構造検証を満たさないと、この検査に
-        // 到達する前に decode_error になってしまうため。
-        // codex-review PR #1022 P0 指摘）。
+        // 到達する前に decode_error になってしまうため）。
         let ch = push_extension(base, EXT_PRE_SHARED_KEY, psk_extension_data(&[(b"a", 0)]));
         let ch = push_extension(ch, EXT_PSK_KEY_EXCHANGE_MODES, vec![0x01, 0x01]);
         assert_rejected(&ch, AlertDescription::IllegalParameter);
@@ -1740,9 +1691,8 @@ mod tests {
         out
     }
 
-    // ---- codex-review PR #1022 P0 指摘の回帰テスト
-    //      （pre_shared_key の binders・psk_key_exchange_modes・
-    //      early_data の完全な構造検証） ----
+    // ---- pre_shared_key の binders・psk_key_exchange_modes・early_data の
+    //      完全な構造検証 ----
 
     #[test]
     fn pre_shared_key_binder_count_fewer_than_identities_is_decode_error() {
@@ -2048,11 +1998,11 @@ mod tests {
         ));
     }
 
-    // ---- codex-review 指摘の回帰テスト（PR #1022） ----
+    // ---- 構造検証の回帰テスト ----
 
     #[test]
     fn early_data_without_pre_shared_key_is_missing_extension() {
-        // finding #2 (PR #1022 追指摘): early_data は pre_shared_key を
+        // early_data は pre_shared_key を
         // 伴わずに提示できない（RFC 8446 §4.2.10）。psk_key_exchange_modes
         // が pre_shared_key に対して必須拡張として扱われるのと同型の
         // 依存関係のため missing_extension（RFC 8446 §9.2）で拒否する。
@@ -2067,7 +2017,7 @@ mod tests {
 
     #[test]
     fn supported_groups_duplicate_named_group_is_illegal_parameter() {
-        // finding #3: supported_groups 内の同一 NamedGroup の重複列挙は
+        // supported_groups 内の同一 NamedGroup の重複列挙は
         // key_share と同様に illegal_parameter（RFC 8446 §4.2.7）。
         let data = {
             let mut list = Vec::new();
@@ -2101,9 +2051,8 @@ mod tests {
 
     #[test]
     fn key_share_entry_group_absent_from_supported_groups_is_illegal_parameter() {
-        // finding #4: x25519 に限らずすべての KeyShareEntry のグループが
-        // supported_groups に含まれていなければならない（RFC 8446
-        // §4.2.8）。x25519 限定だった旧実装の穴。
+        // x25519 に限らずすべての KeyShareEntry のグループが supported_groups に
+        // 含まれていなければならない（RFC 8446 §4.2.8）。
         let ch = with_ed25519_sig_alg(replace_extension_data(
             rfc8448_client_hello(),
             EXT_KEY_SHARE,
@@ -2113,10 +2062,9 @@ mod tests {
     }
 
     /// `pre_shared_key`（ClientHello 形）の完全な構造（`identities`・
-    /// `binders`）を構築するテスト専用ヘルパー。`binders` の中身
-    /// （バイト列そのもの）は本実装が比較対象にしないため全て 0 で埋める
-    /// が、件数は `identities` と一致させ・各エントリは最小長 32 バイトと
-    /// する（構造検証〔codex-review PR #1022 P0 指摘〕を満たすため）。
+    /// `binders`）を構築するテスト専用ヘルパー。`binders` の中身は比較対象に
+    /// ならないため全て 0 で埋めるが、件数は `identities` と一致させ、各エントリは
+    /// 最小長 32 バイトとする（構造検証を満たすため）。
     fn psk_extension_data(identities: &[(&[u8], u32)]) -> Vec<u8> {
         let mut ids = Vec::new();
         for (identity, age) in identities {
@@ -2153,7 +2101,7 @@ mod tests {
 
     #[test]
     fn hrr_second_hello_psk_identity_added_is_illegal_parameter() {
-        // finding #1: HRR 後に許可されるのは非互換 PSK の削除のみであり、
+        // HRR 後に許可されるのは非互換 PSK の削除のみであり、
         // 1 回目に無かった identity を新規追加するのは illegal_parameter。
         let first = client_hello_with_psk(&[(b"alice", 100)]);
         let second = client_hello_with_psk(&[(b"alice", 100), (b"bob", 200)]);
@@ -2165,7 +2113,7 @@ mod tests {
 
     #[test]
     fn hrr_second_hello_psk_identity_reordered_is_illegal_parameter() {
-        // finding #1: 削除のみが許可され、並べ替えは許可されない
+        // 削除のみが許可され、並べ替えは許可されない
         // （順序保存部分列でなければならない）。
         let first = client_hello_with_psk(&[(b"alice", 100), (b"bob", 200)]);
         let second = client_hello_with_psk(&[(b"bob", 200), (b"alice", 100)]);
@@ -2177,7 +2125,7 @@ mod tests {
 
     #[test]
     fn hrr_second_hello_psk_identity_removed_is_accepted() {
-        // finding #1: 非互換になった PSK identity の削除（部分列を維持した
+        // 非互換になった PSK identity の削除（部分列を維持した
         // まま先頭以外を削る）は RFC 8446 §4.1.2 が明示的に許可する差分。
         let first = client_hello_with_psk(&[(b"alice", 100), (b"bob", 200)]);
         let second = client_hello_with_psk(&[(b"bob", 200)]);
@@ -2189,11 +2137,9 @@ mod tests {
 
     #[test]
     fn hrr_second_hello_psk_identity_with_updated_age_is_accepted() {
-        // Cursor Bugbot 指摘（PR #1022）: RFC 8446 §4.1.2 により、クライアン
-        // トは HRR 後の 2 回目 ClientHello で obfuscated_ticket_age を
-        // 再計算してよい（ticket 発行からの経過時間が変化するため）。
-        // identity 値が同一であれば age が変化していても illegal_parameter
-        // にしてはならない。
+        // RFC 8446 §4.1.2: クライアントは HRR 後の 2 回目 ClientHello で
+        // obfuscated_ticket_age を再計算してよい。identity 値が同一であれば
+        // age が変化していても illegal_parameter にしてはならない。
         let first = client_hello_with_psk(&[(b"alice", 100), (b"bob", 200)]);
         let second = client_hello_with_psk(&[(b"alice", 150), (b"bob", 250)]);
         assert!(matches!(
@@ -2216,7 +2162,7 @@ mod tests {
 
     #[test]
     fn hrr_second_hello_adding_pre_shared_key_absent_from_first_is_illegal_parameter() {
-        // finding #1 関連: 1 回目に無かった pre_shared_key を 2 回目で
+        // 1 回目に無かった pre_shared_key を 2 回目で
         // 新規追加するのは「更新」ではなく新規提示であり許可されない。
         // RFC 8448 §3 のベクタは既に psk_key_exchange_modes(002d) を含む。
         let first = with_ed25519_sig_alg(rfc8448_client_hello());

@@ -1,27 +1,20 @@
-//! 簡易クエリ応答（`RowDescription`/`DataRow`×N/`CommandComplete`/
-//! `ReadyForQuery`）を上限付きバッファへ束ね、行数に比例しない回数の
-//! `write_all` で送出するための組み立て器（Issue #481）。
+//! 簡易クエリ応答（`RowDescription`/`DataRow`×N/`CommandComplete`/`ReadyForQuery`）を上限付きバッファへ
+//! 束ね、行数に比例しない回数の `write_all` で送出するための組み立て器。
 //!
-//! 呼び出し文脈: [`crate::simple_query::respond_query_result`] が
-//! `RowDescription` を皮切りに各行を [`ResponseBuffer::push_frame`] へ渡し、
-//! `CommandComplete`/`ReadyForQuery` まで積んでから最後に一度
-//! [`ResponseBuffer::flush`] する。以前は各フレームをそれぞれ個別の
-//! `write_all` で送出しており（`docs/design/knn-wire-stage-profile.md`
-//! 「スコープ外・申し送り」で先送りされていた点）、行数分のシステムコールが
-//! wire 応答レイテンシに比例して乗っていた。
+//! 呼び出し文脈: [`crate::simple_query::respond_query_result`] が `RowDescription` を皮切りに各行を
+//! [`ResponseBuffer::push_frame`] へ渡し、`CommandComplete`/`ReadyForQuery` まで積んでから最後に一度
+//! [`ResponseBuffer::flush`] する。行数分のシステムコールを避け、wire 応答レイテンシが行数に比例しない
+//! ようにする（背景: `docs/design/knn-wire-stage-profile.md`）。
 //!
-//! 上限（[`crate::limits::MAX_RESPONSE_BUFFER_BYTES`]）は「拒否」ではなく
-//! 「フラッシュ閾値」である ―― バッファがこの値を超えそうになったら、まず
-//! 溜まっている分を送出してから続ける（分割送出）。これにより 1 接続あたりの
-//! 追加常駐メモリを上限値 + フレーム 1 個ぶんに有界化しつつ、応答全体が
-//! 上限以下に収まる（大半のケース）では真に 1 回の `write_all` になる。
+//! 上限（[`crate::limits::MAX_RESPONSE_BUFFER_BYTES`]）は「拒否」ではなく「フラッシュ閾値」である。超えそうに
+//! なったら溜まっている分を先に送出してから続け（分割送出）、1 接続あたりの追加常駐メモリを上限値 + フレーム
+//! 1 個ぶんに有界化する。応答全体が上限以下なら 1 回の `write_all` になる。
 //!
-//! フレームは常に境界単位で扱う（分割してバッファへまたがせない）。1
-//! フレーム自体が上限を超える場合はバッファを経由せず直接 `write_all` する
-//! （コピーを増やさない）。
+//! フレームは常に境界単位で扱い、バッファへまたがせない。1 フレーム自体が上限を超える場合はバッファを経由
+//! せず直接 `write_all` する（コピーを増やさない）。
 //!
-//! untrusted 入力の扱い（`.claude/rules/coding-rust.md`）: 添字アクセス
-//! （`[]`）・`unwrap`/`expect` は使わない。長さ演算はすべて `checked_*`。
+//! untrusted 入力の扱い（`.claude/rules/coding-rust.md`）: 添字アクセス（`[]`）・`unwrap`/`expect` は使わない。
+//! 長さ演算はすべて `checked_*`。
 
 use std::io::{self, Write};
 

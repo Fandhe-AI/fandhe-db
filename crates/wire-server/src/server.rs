@@ -1,24 +1,16 @@
 //! TCP 接続の受け付け・bind アドレスの通信路保護要件検証を担う。
 //!
-//! `main.rs::run_server` から呼ばれる（`tests/` からの結合テストが同じ挙動を
-//! 直接検証できるよう lib.rs 経由で公開する）。responsibility はソケットレベルの
-//! 防御（accept ループ・接続の受理／拒否）に限り、bind アドレスの通信路保護要件
-//! 検証（TLS 未構成時は loopback 限定。TASK-70・WIRE-7）は [`crate::bind_guard`]
-//! へ、同時接続数の有界化・読み取りタイムアウトの契約値は [`crate::limits`]
-//! （TASK-69・WIRE-5, WIRE-6）へ、wire プロトコルそのものの解釈は
-//! [`crate::handshake::handle_connection_bounded`] へそれぞれ委譲する。
+//! `main.rs::run_server` から呼ばれる（`tests/` の結合テストが同じ挙動を検証できるよう lib.rs 経由で公開する）。
+//! ソケットレベルの防御（accept ループ・接続の受理／拒否）に限り、bind アドレスの通信路保護要件検証
+//! （TLS 未構成時は loopback 限定。WIRE-7）は [`crate::bind_guard`]、同時接続数の有界化・読み取りタイムアウトの
+//! 契約値（WIRE-5, WIRE-6）は [`crate::limits`]、wire プロトコルの解釈は
+//! [`crate::handshake::handle_connection_bounded`] へ委譲する。
 //!
-//! 対応: TASK-67 の review 是正（loopback bind の TOCTOU 排除。TASK-70 で
-//! [`crate::bind_guard`] へ移設・拡張）。TASK-69（WIRE-5, WIRE-6。接続資源保護）。
-//!
-//! ソケットオプション方針: accept 直後に全接続へ `TCP_NODELAY` を設定し、
-//! Nagle アルゴリズムを無効化する。簡易クエリ応答は原則
-//! `crate::response_buffer::ResponseBuffer` により 1 回の `write_all` へ
-//! 束ねられる（Issue #481）が、応答合計が
-//! `crate::limits::MAX_RESPONSE_BUFFER_BYTES` を超える場合の分割送出・
-//! `SET`/`INSERT` 等の `CommandComplete` + `ReadyForQuery`（2 write。本 Issue の
-//! 対象外）では引き続き複数 `write_all` に分かれるため、delayed ACK との
-//! 相互作用による遅延を避ける本設定を維持する。
+//! ソケットオプション方針: accept 直後に全接続へ `TCP_NODELAY` を設定し、Nagle アルゴリズムを無効化する。
+//! 簡易クエリ応答は原則 `crate::response_buffer::ResponseBuffer` により 1 回の `write_all` へ束ねられるが、
+//! 応答合計が `crate::limits::MAX_RESPONSE_BUFFER_BYTES` を超える分割送出や `SET`/`INSERT` 等の
+//! `CommandComplete` + `ReadyForQuery`（2 write）は複数 `write_all` に分かれるため、delayed ACK との
+//! 相互作用による遅延を避ける。
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -29,28 +21,18 @@ use crate::bind_guard::{GuardedBindAddrs, TransportSecurity};
 use crate::limits::{self, ConnectionLimiter, RejectWorkerLimiter};
 use engine::core::EngineCore;
 
-/// 旧 TASK-67 review 是正時点の公開 API との後方互換ラッパー。
+/// 公開 API の後方互換ラッパー。
 ///
-/// TASK-70（WIRE-7）で本体の実装は [`crate::bind_guard::GuardedBindAddrs`]
-/// （TLS 有無に応じた通信路保護要件を型で表現できる形）へ移設・拡張したが、
-/// 本関数はすでに公開 API（`pub fn bind_loopback`）として利用側に届いている
-/// ため、AGENTS.md の「公開 API・エラー契約の互換性（P1）」に従い削除せず
-/// 残す。内部では [`GuardedBindAddrs::resolve`]（[`TransportSecurity::Cleartext`]
-/// 固定 = 従来どおり loopback 限定）を呼ぶだけの薄いラッパーであり、挙動・
-/// エラーメッセージ文言は旧実装と同一（[`crate::bind_guard::BindGuardError`]
-/// の `Display` が旧 `validate_loopback_bind` と同じ文言を維持している）。
+/// 本体は [`crate::bind_guard::GuardedBindAddrs`]（TLS 有無に応じた通信路保護要件を型で表現できる形）へ移設して
+/// いるが、`pub fn bind_loopback` は公開 API として利用側に届いているため、AGENTS.md の「公開 API・エラー契約の
+/// 互換性（P1）」に従い削除しない。内部では [`GuardedBindAddrs::resolve`]（[`TransportSecurity::Cleartext`] 固定
+/// = loopback 限定）を呼ぶだけで、`TransportSecurity` の variant が増えても cleartext 固定の意味論を変えない。
+/// 新規コードは `GuardedBindAddrs::resolve` を直接呼ぶこと。
 ///
-/// 新規コードは `GuardedBindAddrs::resolve` を直接呼ぶこと（TLS 導入時に
-/// `TransportSecurity` へ variant が増えても、本ラッパーは cleartext 固定の
-/// 意味論を変えない）。
-///
-/// 対応: PR #182 レビュー是正。[`crate::bind_guard::BindGuardError`] の
-/// `Display` は新 API 向けに `bind_addr` を含む文脈情報を足しており
-/// （`NonLoopback` に `(from {bind_addr})` 等）、旧 `validate_loopback_bind` /
-/// `bind_loopback` のエラー文言とは異なる。本ラッパーは呼び出し側が診断・
-/// 照合に利用しうる旧文言（`failed to bind {bind_addr} ({addrs:?}): {e}` /
-/// `refusing to bind non-loopback address {addr}: ...`）を `BindGuardError`
-/// の `Display` に委譲せず個別に再現し、公開 API の互換性を保つ。
+/// エラー文言: [`crate::bind_guard::BindGuardError`] の `Display` は新 API 向けに `bind_addr` などの文脈を足して
+/// おり（`NonLoopback` の `(from {bind_addr})` 等）旧文言とは異なる。本ラッパーは呼び出し側が診断・照合に使いうる
+/// 旧文言（`failed to bind {bind_addr} ({addrs:?}): {e}` / `refusing to bind non-loopback address {addr}: ...`）を
+/// `Display` に委譲せず個別に再現する。
 #[deprecated(
     since = "0.1.0",
     note = "use crate::bind_guard::GuardedBindAddrs::resolve(..., TransportSecurity::Cleartext) instead"
@@ -83,33 +65,20 @@ pub fn bind_loopback(bind_addr: &str) -> Result<TcpListener, String> {
 /// 接続受け付けループ本体。1 接続 1 スレッドで処理するが、以下の防御を課す
 /// （WIRE-5, WIRE-6。契約値・実装は [`crate::limits`] に集約）:
 ///
-/// - `limiter` の枠を確保できない接続は [`crate::handshake::handle_connection_bounded`] へ
-///   進ませず、`limiter` の枠も消費しない短命な使い捨てスレッドへ
-///   [`limits::reject_too_many_connections`] を委譲し、`53300`
-///   （too_many_connections）の ErrorResponse を返してから即座にクローズする。
-///   拒否応答の書き込み（最大 `REJECT_WRITE_TIMEOUT` の同期 `write_all`）を
-///   accept ループ本体でブロックさせないことで、受信ウィンドウを閉じた相手を
-///   繰り返し接続させて待受自体を止める経路（資源枯渇防御自体が新たな DoS
-///   経路になる問題）を避ける。この拒否スレッド自体も
-///   [`limits::RejectWorkerLimiter`]（`MAX_REJECT_WORKERS`）で別枠に有界化し、
-///   上限到達後は応答を書かずに即座にクローズする（review 是正: 拒否経路の
-///   無制限 `thread::spawn` によるスレッド／スタック枯渇 DoS を防ぐ）
-/// - 受理した接続には読み取り・書き込み双方に `read_timeout` を一度だけ設定してから
-///   ハンドシェイクへ渡す（認証前後を問わず同一値を維持する。WIRE-5）。超過時は
-///   `handle_connection_bounded` が応答を書かずに `Err` を返し、スレッド終了で枠が解放される
+/// - `limiter` の枠を確保できない接続は [`crate::handshake::handle_connection_bounded`] へ進ませず、枠を
+///   消費しない短命な使い捨てスレッドへ [`limits::reject_too_many_connections`] を委譲し、`53300`
+///   （too_many_connections）の ErrorResponse を返してから即座にクローズする。拒否応答の書き込み
+///   （最大 `REJECT_WRITE_TIMEOUT` の同期 `write_all`）を accept ループ本体でブロックさせないのは、受信ウィンドウを
+///   閉じた相手で待受自体を止められる（資源枯渇防御が DoS 経路になる）のを避けるため。この拒否スレッドも
+///   [`limits::RejectWorkerLimiter`]（`MAX_REJECT_WORKERS`）で別枠に有界化し、上限到達後は応答を書かずに即クローズする
+/// - 受理した接続には読み取り・書き込み双方に `read_timeout` を一度だけ設定してからハンドシェイクへ渡す（認証前後を
+///   問わず同一値。WIRE-5）。超過時は `handle_connection_bounded` が応答を書かずに `Err` を返し、スレッド終了で枠が解放される
 ///
-/// 各スレッドの join ハンドルは無視するが、これは panic をプロセスへ波及させない
-/// ための隔離を意図したものではない（`std::thread::spawn` の join ハンドル無視
-/// 自体は panic の伝播経路に関与しない）。実際には `main.rs::run_server` が起動時に
-/// 導入する `engine::recovery::fail_fast::install`（TASK-99・RECOVER-8）により、
-/// どの接続スレッドで panic が起きてもプロセス全体を fail-fast で終了させる
-/// （panic 発生時点で「共有状態が汚染された可能性がある」ことを安全側に倒すため。
-/// 他接続の継続稼働より優先する）。
+/// 各スレッドの join ハンドルは無視するが、panic の隔離を意図したものではない。`main.rs::run_server` が導入する
+/// `engine::recovery::fail_fast::install`（RECOVER-8）により、どの接続スレッドの panic もプロセス全体を fail-fast で
+/// 終了させる（共有状態が汚染された可能性を安全側に倒すため、他接続の継続稼働より優先する）。
 ///
-/// 対応: TASK-69（WIRE-5, WIRE-6）。旧 5 引数シグネチャ（`max_connections` を
-/// 直接受け取る形）は [`accept_loop`]（deprecated 互換ラッパー）として維持する
-/// （codex-review / Cursor Bugbot 再指摘: 別名ラッパーでは後方互換にならず、
-/// 旧名・旧シグネチャをそのまま残す必要がある）。
+/// 旧 5 引数シグネチャ（`max_connections` を直接受け取る形）は [`accept_loop`]（deprecated 互換ラッパー）として維持する。
 pub fn accept_loop_with_limiter(
     listener: TcpListener,
     store: Arc<UserStore>,
@@ -395,25 +364,15 @@ pub const CONNECTION_IO_TIMEOUT: Duration = limits::READ_TIMEOUT;
 )]
 pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
-/// 旧 `(listener, store, max_connections, io_timeout, post_auth_idle_timeout)`
-/// 5 引数シグネチャとの後方互換ラッパー（**旧名・旧シグネチャをそのまま維持**。
-/// codex-review / Cursor Bugbot 再指摘: 別名のラッパーを追加するだけでは
-/// 呼び出し元のコンパイルが通らず後方互換にならないため、新実装は
-/// [`accept_loop_with_limiter`] という別名へ移し、この名前・シグネチャの方を
-/// 互換層として残す）。
+/// 旧 `(listener, store, max_connections, io_timeout, post_auth_idle_timeout)` 5 引数シグネチャの
+/// 後方互換ラッパー（旧名・旧シグネチャをそのまま維持する。新実装は [`accept_loop_with_limiter`]）。
 ///
-/// TASK-69（WIRE-5, WIRE-6）で本体の実装は
-/// `(listener, store, limiter: ConnectionLimiter, read_timeout)` の 4 引数へ
-/// 移行し、認証前後で読み取りタイムアウトを切り替える経路も廃止した（WIRE-5:
-/// 接続全体に同一の期限を適用する単一値方式）。本関数はすでに公開 API として
-/// 利用側に届いている可能性のある旧シグネチャを維持しつつ、内部では新実装
-/// （[`accept_loop_with_limiter`] と [`ConnectionLimiter::new`]）へ委譲する
-/// （[`bind_loopback`] と同じ後方互換方針）。
+/// 公開 API として届いている可能性のある旧シグネチャを維持しつつ、内部では新実装
+/// （[`accept_loop_with_limiter`] と [`ConnectionLimiter::new`]）へ委譲する（[`bind_loopback`] と同じ後方互換方針）。
 ///
-/// `post_auth_idle_timeout` は WIRE-5 の単一タイムアウト契約により**無視**する
-/// （認証前後で値を切り替える経路自体が存在しないため、渡された値を使う先が
-/// ない）。新規コードは `accept_loop_with_limiter` を `ConnectionLimiter` と
-/// ともに直接呼ぶこと。
+/// `post_auth_idle_timeout` は WIRE-5 の単一タイムアウト契約（接続全体に同一の期限を適用する）により**無視**する
+/// （認証前後で値を切り替える経路が存在しない）。新規コードは `accept_loop_with_limiter` を
+/// `ConnectionLimiter` とともに直接呼ぶこと。
 #[deprecated(
     since = "0.1.0",
     note = "use accept_loop_with_limiter(listener, store, ConnectionLimiter::new(max_connections), read_timeout) instead; post_auth_idle_timeout is ignored (WIRE-5 uses a single read_timeout for the whole connection)"
@@ -478,7 +437,7 @@ mod tests {
         );
     }
 
-    /// レビュー指摘の再現ケース: 同時接続数の上限を超える接続は、ハンドシェイクへ
+    /// 同時接続数の上限を超える接続は、ハンドシェイクへ
     /// 進ませずに `53300` の ErrorResponse を受け取った後クローズされること
     /// （Slowloris 対策・WIRE-6）。
     #[test]
@@ -538,7 +497,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// レビュー指摘の再現ケース: StartupMessage を送らない接続は読み取りタイムアウト
+    /// StartupMessage を送らない接続は読み取りタイムアウト
     /// で応答なしに切断され、接続枠が解放されて後続接続を受け付けられること（WIRE-5）。
     #[test]
     fn accept_loop_releases_permit_after_read_timeout() {
@@ -609,12 +568,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// P1 review 再指摘（codex-review / Cursor Bugbot: 別名ラッパーでは
-    /// 後方互換にならない）の再現ケース: 旧名・旧 5 引数シグネチャの
-    /// [`accept_loop`]（deprecated）を経由しても、新実装（[`accept_loop_with_limiter`]）
-    /// と同じ fail-closed 挙動（上限超過接続への `53300` 応答）が得られること。
-    /// `post_auth_idle_timeout` 引数は無視される契約のため、呼び出し時の値
-    /// そのものは検証しない。
+    /// 旧名・旧 5 引数シグネチャの [`accept_loop`]（deprecated）を経由しても、新実装
+    /// （[`accept_loop_with_limiter`]）と同じ fail-closed 挙動（上限超過接続への `53300` 応答）が
+    /// 得られること。`post_auth_idle_timeout` 引数は無視される契約のため、呼び出し時の値そのものは検証しない。
     #[test]
     #[allow(deprecated)]
     fn accept_loop_compat_wrapper_enforces_connection_limit() {

@@ -1,31 +1,21 @@
 //! RFC 5929 §4 の `tls-server-end-point` チャネルバインディング値の算出
-//! （TASK-228・WIRE-9・WIRE-18・HTTP-10 ポインタ。Issue #970・親 #941）。
+//! （TASK-228・WIRE-9・WIRE-18・HTTP-10 ポインタ）。
 //!
-//! SCRAM-SHA-256-PLUS（[`super::super::auth::scram`]。WIRE-18）がチャネル
-//! バインディングとして提示・検証する値は、TLS サーバー証明書（葉）の
-//! `signatureAlgorithm` に応じたハッシュ関数で、葉証明書の DER 全体を
-//! ハッシュしたものである（RFC 5929 §4.1）。本モジュールはこの算出のみを
-//! 担う純粋関数層で、TLS 接続状態・SCRAM の交渉判定は一切持たない。
+//! SCRAM-SHA-256-PLUS（[`super::super::auth::scram`]）が提示・検証する値は、葉証明書の
+//! `signatureAlgorithm` に応じたハッシュで葉証明書の DER 全体をハッシュしたもの
+//! （RFC 5929 §4.1）。本モジュールはこの算出だけを担う純粋関数層で、TLS 接続状態・
+//! SCRAM の交渉判定は持たない。
 //!
-//! `TlsServerConfig::new`（[`super::server_handshake`]。#967 が起動時に
-//! 構築する接続点）が起動時に 1 回だけ呼び出し、結果を [`super::server_handshake::
-//! TlsSession`]／[`super::stream::TlsStream`]／[`crate::wire_stream::WireStream`]
-//! へ伝搬する。非対応の署名アルゴリズムは呼び出し元が起動失敗にはせず
-//! `None`（チャネルバインディング非提供）へ縮退させる契約とする
-//! （`docs/design/tls-channel-binding.md` 参照）。
-//!
-//! ただし CLI の `--tls-scram-channel-binding enable`
-//! （[`crate::tls_opt::check_scram_channel_binding`]。Issue #1088・
-//! WIRE-9・TASK-228）は、この縮退に頼らず起動時に拒否する。
-//! [`has_rfc5929_defined_hash`] はその判定に使う「RFC 5929 が定義する
-//! ハッシュを持つ署名アルゴリズムか」だけを返す純粋関数で、実際の
-//! ハッシュ選択（[`tls_server_end_point`]）や起動拒否の判断そのものは
-//! 行わない。
-//!
-//! ## 定数時間性
-//!
-//! 証明書は公開データであり、`signatureAlgorithm` の OID による分岐は
-//! 秘密値に依存しない（[`super::x509`] の「定数時間性」節と同じ整理）。
+//! - 呼び出し: `TlsServerConfig::new`（[`super::server_handshake`]）が起動時に 1 回呼び、
+//!   結果を [`super::server_handshake::TlsSession`]／[`super::stream::TlsStream`]／
+//!   [`crate::wire_stream::WireStream`] へ伝搬する。
+//! - 非対応の署名アルゴリズム: 呼び出し元は起動失敗にせず `None`（チャネルバインディング
+//!   非提供）へ縮退させる（`docs/design/tls-channel-binding.md`）。ただし CLI の
+//!   `--tls-scram-channel-binding enable`（[`crate::tls_opt::check_scram_channel_binding`]）
+//!   は縮退に頼らず起動時に拒否する。[`has_rfc5929_defined_hash`] はその判定用に
+//!   「RFC 5929 が定義するハッシュを持つか」だけを返す。
+//! - 定数時間性: 証明書は公開データで、`signatureAlgorithm` の OID による分岐は秘密値に
+//!   依存しない（[`super::x509`] の「定数時間性」節と同じ整理）。
 
 use super::x509::MAX_CERTIFICATE_DER_LEN;
 use crate::tls::der::{DerError, DerReader};
@@ -224,8 +214,8 @@ pub fn tls_server_end_point(cert_der: &[u8]) -> Result<TlsServerEndPoint, Channe
 }
 
 /// [`rfc5929_hash_gap`] が返す、`--tls-scram-channel-binding enable` を
-/// 拒否すべき理由の分類（Issue #1088 の是正・Issue #1089 レビュー指摘）。
-/// `tls_opt::check_scram_channel_binding` がこれを見て、運用者へ提示する
+/// [`rfc5929_hash_gap`] が返す、`--tls-scram-channel-binding enable` を
+/// 拒否すべき理由の分類。
 /// 拒否理由を「証明書を別の CA で再発行すべきケース」（RFC 5929 に単一
 /// ハッシュの定義が無い）と「本実装側の制約であるケース」（RFC 5929 は
 /// ハッシュを定義しているが自作実装が未対応）とで区別する。

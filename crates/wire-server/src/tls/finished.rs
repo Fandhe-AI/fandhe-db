@@ -1,25 +1,17 @@
-//! TLS 1.3 の Finished（RFC 8446 §4.4.4。TASK-228・WIRE-9・HTTP-10 ポインタ。
-//! Issue #964・親 #941）。
+//! TLS 1.3 の Finished（RFC 8446 §4.4.4。TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! `verify_data = HMAC(finished_key, Transcript-Hash(Handshake Context))` の
-//! 計算・検証本体。`finished_key` の導出自体は
-//! [`super::key_schedule::TrafficSecret::finished_key`] が担い、
-//! transcript hash（引数の `[u8; 32]`）は [`super::transcript::Transcript`]
-//! の名前付きチェックポイントから得る契約（呼び出し元がどちらを渡すかを
-//! 誤らないよう、本モジュールは `Transcript` 自体には依存しない）。
+//! `verify_data = HMAC(finished_key, Transcript-Hash(Handshake Context))` の計算・検証本体。
+//! `finished_key` の導出は [`super::key_schedule::TrafficSecret::finished_key`] が担い、
+//! transcript hash（引数の `[u8; 32]`）は [`super::transcript::Transcript`] の名前付き
+//! チェックポイントから得る契約（`Transcript` 自体には依存しない）。秘密値を扱うコードを
+//! [`super::transcript`] と分離するため独立モジュールとする。
 //!
-//! 秘密値（finished key・期待 verify_data）を扱うコードを [`super::transcript`]
-//! と視覚的に分離するため、独立モジュールとして置く。
-//!
-//! **定数時間方針**: client Finished の検証は [`super::hkdf::ct_eq`]
-//! （GCM タグ検証・本モジュールが共有する唯一の定数時間比較）のみで行う。
-//! `ct_eq` 自体は長さ不一致を早期 return で弾くが、`received.verify_data` は
-//! [`handshake::Finished::parse`] が常に厳密 32 バイトへ正規化してから
-//! 渡すためこの経路では到達せず、受信値のビットに依存する分岐は実質
-//! 最終判定の 1 箇所のみになる。
-//!
-//! **対象外**: alert の実送出・ハンドシェイク状態機械（#965 の担当）。
-//! 本モジュールは失敗理由を [`FinishedError`] へ写像するところまでを担う。
+//! - 定数時間: client Finished の検証は [`super::hkdf::ct_eq`]（GCM タグ検証と共有する唯一の
+//!   定数時間比較）のみで行う。`ct_eq` は長さ不一致を早期 return するが、`received.verify_data` は
+//!   [`handshake::Finished::parse`] が常に厳密 32 バイトへ正規化してから渡すためこの経路では
+//!   到達せず、受信値のビットに依存する分岐は最終判定の 1 箇所のみになる。
+//! - 対象外: alert の実送出・ハンドシェイク状態機械（#965）。失敗理由を [`FinishedError`] へ
+//!   写像するところまでを担う。
 
 use super::handshake;
 use super::hkdf::{ct_eq, hmac_sha256, HkdfError, Secret32};
