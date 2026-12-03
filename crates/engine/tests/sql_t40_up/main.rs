@@ -118,6 +118,7 @@ mod sql3977_cache_reuse;
 mod sql3977_cancel;
 mod sql3977_common;
 mod sql3977_roles;
+mod sql3979_update_from_triggers;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

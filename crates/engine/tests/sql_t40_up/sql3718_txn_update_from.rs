@@ -3,7 +3,7 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3827 で受理する。残る拒否（トリガ・ビュー・removed・SCHEMA・
+//! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3827 で受理する。残る拒否（ビュー・removed・SCHEMA・
 //! guarded・EXPLAIN）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
@@ -25,8 +25,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
@@ -591,10 +589,27 @@ fn trigger_world(core: &EngineCore, trigger_ddl: &str) {
     }
 }
 
-// tracked: #3692
+/// 比較対象の世界（同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx）で文を流した結果（`show` 形式）。
+fn oracle_result(trigger: &str, sql: &str, label: &str) -> String {
+    let (core, _g) = new_core(&format!("sql3718-oracle-{label}"));
+    seed(&core);
+    trigger_world(&core, trigger);
+    let mut s = ddl_session();
+    auto_ok(
+        &core,
+        "alice",
+        &mut s,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    show(run(&core, "alice", &mut s, &mut txn, sql))
+}
+
+// 対象表・外部キーの ON UPDATE CASCADE で波及する子表の行トリガは、0 件でも DDL 済みの Tx で受理され
+// （Issue #3979 で事前拒否を外した）、比較対象の世界と同じ結果になる。
 #[test]
-fn update_triggers_reject_before_any_write_even_with_zero_rows() {
-    // (トリガ DDL, 文)。対象表の行・文トリガ、外部キーの ON UPDATE CASCADE で波及する子表のトリガは、0 件でも拒否する。
+fn update_row_triggers_fire_like_the_committed_ddl_oracle() {
     let cases: &[(&str, &str)] = &[
         (
             "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
@@ -602,10 +617,6 @@ fn update_triggers_reject_before_any_write_even_with_zero_rows() {
         ),
         (
             "CREATE TRIGGER g BEFORE UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
-            "UPDATE s.tt AS x SET body = u.body FROM u WHERE x.id = u.id AND u.id = 99",
-        ),
-        (
-            "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
             "UPDATE s.tt AS x SET body = u.body FROM u WHERE x.id = u.id AND u.id = 99",
         ),
         (
@@ -627,10 +638,44 @@ fn update_triggers_reject_before_any_write_even_with_zero_rows() {
             &mut txn,
             "ALTER TABLE t ADD COLUMN extra TEXT",
         );
-        let e = show(run(&core, "alice", &mut s, &mut txn, sql));
-        assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger} / {sql}");
-        assert_failed_and_clean(&core, &mut s, &mut txn);
+        let got = show(run(&core, "alice", &mut s, &mut txn, sql));
+        assert!(!got.starts_with("ERR"), "{trigger} / {sql}: {got}");
+        assert_eq!(
+            got,
+            oracle_result(trigger, sql, &i.to_string()),
+            "{trigger} / {sql}"
+        );
+        assert_eq!(txn.status(), TransactionStatus::InTransaction);
     }
+}
+
+// 結合形 UPDATE の文トリガは、DDL の有無によらず同じ文言の `0A000` で拒否される（0 件でも。比較対象の世界と一致）。
+// Tx は `Failed` になり、部分適用を残さない。
+// intentional: docs/design/trigger-statement-truncate.md
+#[test]
+fn update_statement_triggers_reject_like_the_committed_ddl_oracle() {
+    let trigger = "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()";
+    let sql = "UPDATE s.tt AS x SET body = u.body FROM u WHERE x.id = u.id AND u.id = 99";
+    let (core, _g) = new_core("sql3718-trg-stmt");
+    seed(&core);
+    trigger_world(&core, trigger);
+    let mut s = ddl_session();
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    run_ok(
+        &core,
+        "alice",
+        &mut s,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    let got = show(run(&core, "alice", &mut s, &mut txn, sql));
+    assert_eq!(
+        got,
+        "ERR 0A000: feature not supported: statement-level triggers are not supported for this write path"
+    );
+    assert_eq!(got, oracle_result(trigger, sql, "stmt"));
+    assert_failed_and_clean(&core, &mut s, &mut txn);
 }
 
 #[test]
@@ -987,10 +1032,11 @@ fn extended_update_from_with_params_after_ddl() {
     assert!(dump.contains("zz"), "{dump}");
 }
 
-// トリガのある表: Describe・Bind は列を返し、Execute は書き込みの前に固定文言の `0A000` で拒否する。
-// tracked: #3692
+// トリガのある表の `RETURNING` 付き結合形 UPDATE: Describe・Bind は列を返し、Execute は比較対象の世界と同じ
+// `0A000`（結合形の `RETURNING` はトリガの通過証が無い）で拒否する（Issue #3979 で DDL 済み固有の事前拒否を外した）。
+// intentional: docs/design/trigger-execution-model.md
 #[test]
-fn extended_update_from_on_a_table_with_triggers_is_rejected_only_at_execute() {
+fn extended_update_from_returning_on_a_table_with_triggers_matches_the_oracle_rejection() {
     let (core, _g) = new_core("sql3718-ext-trg");
     seed(&core);
     trigger_world(
@@ -1024,7 +1070,18 @@ fn extended_update_from_on_a_table_with_triggers_is_rejected_only_at_execute() {
     core.describe_parsed_in_txn(&s, &txn, &parsed)
         .expect("bind describe");
     let e = show(core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed));
-    assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"));
+    assert_eq!(
+        e,
+        "ERR 0A000: feature not supported: triggers are not supported for this write path"
+    );
+    assert_eq!(
+        e,
+        oracle_result(
+            "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
+            "UPDATE s.tt AS x SET body = u.body FROM u WHERE x.id = u.id RETURNING x.id",
+            "ext",
+        )
+    );
     assert_failed_and_clean(&core, &mut s, &mut txn);
 }
 

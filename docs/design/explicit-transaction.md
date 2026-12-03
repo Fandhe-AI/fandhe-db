@@ -4054,3 +4054,18 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **注記**: `0A000` を含むテストには `intentional:`（#3818）・`tracked:`（#3713）を付けた（`rejection-pin-annotation.md` の D2）。
 - テスト: `sql3977_cancel.rs`・`sql3977_roles.rs`・`sql3977_cache_reuse.rs`（共通部品は `sql3977_common.rs`。入口・簡約表示は `sql3743_common.rs` を再利用）。
 - **対象外**: ビューの元は #3973、ビューを対象にする `MERGE` は #3976、トリガの発火は #3692、`EXPLAIN` は #3694、`removed`・`schema_changed` は #3533・#3782、ACL の対象・guarded は #3713。
+
+## #3979 の実装記録（DDL 済みの Tx の `UPDATE ... FROM` のトリガ発火の受理。SQL-53・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+- **原則**: #3737・#3968 と同じ。発火の順序・回数・結果・SQLSTATE は「同じ DDL を autocommit で先に確定させた世界の、DDL を積んでいない Tx」と一致する（テストで固定）。
+- **根拠**: 結合形の UPDATE も素の `UPDATE` と同じ部品（`plan_update_triggers`・`trigger_dml::update_rows_with_triggers`）を共有 write txn の上で呼ぶ。トリガの計画・束縛・本体・子表の走査・`mark_written` はすべて write txn を読み、DDL 済みの Tx の束縛は `plan_update_from_stmt_in_writer` が write txn から導く（#3718）。したがって `check_post_ddl_triggers` の事前拒否は不要だった。
+- **変更**: `check_post_ddl_triggers` の `UpdateFrom` の腕を削除しただけ。許可リスト（`check_post_ddl_statement`）は変えず、`removed`・`schema_changed`・guarded・一時表の経路は固定文言の `0A000` のまま。`DeleteUsing`・`Merge` の腕は残す（受け皿は #3980・#3981・#3983）。
+- **実測の分類**（比較対象の世界での実測。簡易・拡張クエリとも一致）:
+  - 発火する: 対象表の BEFORE・AFTER の行トリガ（0 行・複数行・同じ行への多重一致を含む）、複数トリガの名前順、BEFORE ROW での NEW の書き換えと `RETURN NULL`（`UPDATE 0`）、`WHEN`、`UPDATE OF`（リテラルの SET・FROM 由来の SET の両方）、ON UPDATE CASCADE で波及する子表の行トリガ。
+  - 比較対象の世界でも拒否する（DDL の有無によらない既存の意図的な拒否。両方の世界で同じ `0A000`・文言になることだけを固定する）: 結合形 UPDATE の文トリガ（0 行を含む。`trigger-statement-truncate.md`）、`RETURNING` 付き（`trigger-execution-model.md`）、参照アクションで波及する子表の文トリガ。
+- **変異確認**（コミットしない。確認後に `src` を原本へ戻した）: 腕を戻すと、新設・更新した 10 件のテスト（`sql3979_*` の 5 件、`sql3718` の 3 件、`sql80` の行列、`sql3772` の本体読み取りの行列）が落ちる。
+- **巻き戻し・中断**: COMMIT・DDL の後の `ROLLBACK TO`・DDL の前の `ROLLBACK TO`（積み直しで再発火）・途中で `23505` になる形で、監査行と行の状態を Tx の中と終端後で固定した。中断は確認点の全位置と poll の全位置（自表のトリガ・CASCADE の子表のトリガ）で `57014`・部分適用なし・`ROLLBACK TO` で復帰・全回数で完了。
+- **テナント境界**: bob・carol が同名の SCHEMA・表・関数・トリガ・行を持つ世界でも、alice の応答（件数・タグ・文言・監査行）は変わらず、他テナントの確定済みの状態は変わらない。公開表 `audit` は全テナント共通の名前空間のため、他テナントは作らない。
+- テスト: `sql3979_update_from_triggers.rs` を新設。`sql3718` の 2 件（`tracked: #3692`）は受理（行トリガ）と、比較対象と同じ拒否の固定（`intentional:`）へ仕分け、`sql80` の update-from を受理側の行列へ移し、`sql3772` の起点へ `UPDATE ... FROM` を足した。
+- PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
+- **対象外**: `DELETE ... USING` は #3980、`MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。結合形 UPDATE の文トリガ・`RETURNING` の結線は DDL の有無によらない既存の意図的な拒否（上記の設計記録）。
