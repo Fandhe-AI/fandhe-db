@@ -2834,3 +2834,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `Merge` の腕を削除し、発火を実行本体に任せた。腕が無くなった関数は no-op へ縮め、`merge_trigger_event_bits` を削除し、`reject_referential_child_triggers_interruptible` を `#[cfg(test)]` にした。許可リストは不変。
 - 新設テストは `sql_t40_up` 束ね先の `sql3981_merge_triggers.rs`（発火の行列・文トリガの順序・子表・比較対象と同じ拒否・拡張クエリの Parse 前後・巻き戻し・中断・再送・3 テナント）。`sql3736`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3981 の実装記録」。
 - 対象外: `check_post_ddl_triggers` 等の撤去は #3983、`EXPLAIN ANALYZE MERGE` は #3694、ビュー・列挙外の部分クエリの元は #3691。
+
+## Issue #3982（`dropped` の Tx の `INSERT`・`INSERT ... SELECT` のトリガ発火の中断・世代キャッシュ・束縛ロール・wire の固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3982_cancel.rs`（文 5 形 × 簡易・拡張の確認点・poll・期限切れの全位置の掃引と基準の世界との一致）・`sql3982_roles.rs`（束縛ロールの行列・RLS・同じ Tx の `REVOKE`）・`sql3982_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`（`INSERT ... SELECT`・拡張クエリ・3 テナント）。設計記録は `explicit-transaction.md` の「#3982 の実装記録」。
+- 対象外: `check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE INSERT` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
