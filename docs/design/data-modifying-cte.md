@@ -81,6 +81,7 @@ CTE 本文に単一表の `INSERT ... VALUES`・`UPDATE`・`DELETE`（各 `RETUR
   autocommit では原子的にならず、`WriteTarget::InTxn` を直接使うと遅延 `FOREIGN KEY` 検査が抜けるため、
   `commit_implicit` を通す。明示・暗黙トランザクションは共有 write txn 上で実行し、書いた全表へ `mark_written` する
 - 失敗（副文の制約違反・主クエリのエラー・行数上限超過）は txn の abort で全体が破棄される
+- DDL を積んだ明示 Tx では、事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決の表スキーマも共有 write txn から読む（簡易クエリのみ。Issue #3967。`explicit-transaction.md` の「#3967 の実装記録」）。
 
 ### 台帳（文単位 1 エントリ）
 
