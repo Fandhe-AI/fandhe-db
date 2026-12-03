@@ -1,24 +1,19 @@
-//! セッション発行・失効・上限のライフサイクル結合テスト（Issue #756・
-//! TASK-174。対象ビヘイビア HTTP-4・HTTP-5・HTTP-8。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-174・`docs/spec/04-behavior/http-transport.md`
-//! HTTP-4, HTTP-5, HTTP-8）。
+//! セッション発行・失効・上限のライフサイクル結合テスト（Issue #756。
+//! 対象ビヘイビア HTTP-4・HTTP-5・HTTP-8。仕様:
+//! `docs/spec/04-behavior/http-transport.md`）。
 //!
-//! `http4_session_issue.rs`（`POST /v1/session` 単体の入力検証・#752）・
-//! `http5_query_bearer.rs`（`/v1/query` 前段 Bearer 検証・#754）・
-//! `http8_session_close.rs`（`POST /v1/session/close` 単体・#753）とは
-//! 対象が異なる: 本ファイルは発行トークンの**形式**（43 文字・base64url
-//! アルファベット限定・32 バイト復号）・**TTL 失効**（wire 経由の `28000`
-//! 収束・`issue` 時の一括回収）・**同時有効数 256 上限**（接続数上限とは
-//! 独立なセッション数カウンタ）・**close ライフサイクル**（login→query→
-//! close→再クエリ拒否→再 close 拒否→再 login）という、上記 3 ファイルには
-//! 無い横断的なライフサイクル契約を層 A（`cargo test`・`make ci` 対象）で
-//! 固定する。
+//! `http4_session_issue.rs`（`POST /v1/session` 単体）・`http5_query_bearer.rs`
+//! （`/v1/query` 前段 Bearer 検証）・`http8_session_close.rs`（`/v1/session/close`
+//! 単体）に無い横断契約を層 A（`cargo test`・`make ci` 対象）で固定する:
+//! 発行トークンの**形式**（43 文字・base64url・32 バイト復号）・**TTL 失効**
+//! （wire 経由の `28000` 収束・`issue` 時の一括回収）・**同時有効数 256 上限**
+//! （接続数上限とは独立なセッション数カウンタ）・**close ライフサイクル**
+//! （login→query→close→再クエリ拒否→再 close 拒否→再 login）。
 //!
-//! `wire_server::http::router::Router` は `Instant::now`（単調時計）を
-//! 呼び出しのたびに固定で渡す（時計注入 seam を持たない）ため、TTL 系の
-//! テストは `SessionStore::with_limits` の短い TTL と実際の `sleep` で
-//! 観測する（production コードへの時計注入 seam 追加はスコープ外。
-//! CLAUDE.md の対象外一覧参照）。
+//! `Router` は `Instant::now`（単調時計）を呼び出しのたびに固定で渡し時計注入
+//! seam を持たないため、TTL 系のテストは `SessionStore::with_limits` の短い
+//! TTL と実際の `sleep` で観測する（seam 追加はスコープ外。CLAUDE.md の
+//! 対象外一覧参照）。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -151,11 +146,10 @@ const EXPIRY_WAIT: Duration = Duration::from_millis(3_000);
 /// は本番同様の Argon2id とプロセス全体の KDF セマフォ
 /// （`argon2id::MAX_CONCURRENT_ARGON2_KDF`）を使うため、同一バイナリ内で
 /// 並行実行される他テストのログインとキューイングを共有しうる。
-/// [`SHORT_TTL`]（1.5 秒）のままだとこのキューイング遅延次第で alice の
+/// [`SHORT_TTL`]（1.5 秒）だとこのキューイング遅延次第で alice の
 /// セッションが carol の 2 回目のログイン要求より先に TTL 失効し、期待
-/// する `53300` が `200` に化ける flaky window があった
-/// （PR #817 Bugbot 指摘）。KDF セマフォの競合下でも 2 回の逐次ログインが
-/// 確実に収まる余裕を持たせるため、他の TTL テストより大幅に長い専用値を
+/// する `53300` が `200` に化けうる。KDF セマフォの競合下でも 2 回の
+/// 逐次ログインが確実に収まるよう、他の TTL テストより大幅に長い専用値を
 /// 使う。
 const SWEEP_WITHOUT_LOOKUP_TTL: Duration = Duration::from_secs(6);
 /// [`SWEEP_WITHOUT_LOOKUP_TTL`] の 1.5 倍以上の余裕を持つ待機時間。
@@ -282,20 +276,14 @@ fn expired_token_is_rejected_on_query_and_close_with_28000_identically_to_unknow
         SessionStore::with_limits(MAX_SESSIONS, SHORT_TTL),
     );
     // query 用・close 用に別トークンを発行する。同一トークンで query →
-    // close の順に呼ぶと、query が `lookup` で期限切れエントリを既に
-    // 削除してしまい、後続の close 呼び出しは実質「未知トークンの拒否」
-    // しか検証できず close 経路自身の TTL 失効判定を確認できない
-    // （PR #817 codex-review 指摘）。
+    // close の順に呼ぶと、query が `lookup` で期限切れエントリを削除して
+    // しまい、close は「未知トークンの拒否」しか検証できず close 経路自身の
+    // TTL 失効判定を確認できない。
     //
-    // 各トークンの有効性確認（1 回だけのプローブ）は、そのトークンの
-    // `login` 呼び出し直後・次の `login` を呼ぶ前に行う（発行 → 即プローブ
-    // → 次の発行、の順に直列化する）。2 回の `login` を先に済ませてから
-    // まとめてプローブすると、本番と共通の Argon2id KDF セマフォ（並行
-    // ログイン数を絞る待ち行列）の混雑度合い次第で 2 回目の `login` 完了
-    // までに [`SHORT_TTL`]（1.5 秒）の大半〜全部を消費し、token_for_query
-    // に対する「発行直後は有効」という前提が本番相当の実装でも崩れて
-    // テストが不安定化しうる（PR #817 codex-review 指摘）。発行直後に
-    // プローブすることでこの依存を断つ。
+    // 各トークンの有効性確認（1 回のプローブ）は、その `login` 直後・次の
+    // `login` の前に行う（発行 → 即プローブ → 次の発行）。2 回の `login` を
+    // 先に済ませると、Argon2id KDF セマフォの混雑次第で [`SHORT_TTL`]（1.5 秒）
+    // の大半を消費し、「発行直後は有効」という前提が崩れて不安定化しうる。
     let token_for_query = login(addr, "alice", "pw-alice");
     assert_query_accepted(&query_with_bearer(addr, &token_for_query));
     let token_for_close = login(addr, "alice", "pw-alice");

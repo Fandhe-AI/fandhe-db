@@ -1,26 +1,21 @@
 //! RFC 8448 §3（Simple 1-RTT Handshake）のトレースを、`wire_server::tls`
-//! （レコード保護層。Issue #959・TASK-228・WIRE-9・HTTP-10 ポインタ）の
-//! **公開 API のみ**を通しで使って再現する結合テスト。
+//! （レコード保護層。Issue #959・TASK-228・WIRE-9・HTTP-10）の**公開 API のみ**を
+//! 通しで使って再現する結合テスト。
 //!
-//! `crates/wire-server/src/tls/record_protection.rs` の単体テストは
-//! 決定的なダミー鍵で各契約（nonce・パディング・エラー分類・上限）を
-//! 個別に検証するが、本テストは
-//! X25519 鍵交換 → 鍵スケジュール（`tls::key_schedule`） →
-//! client handshake traffic key/iv → `Opener::install_handshake_keys` →
-//! 実際のワイヤ上のレコード（[`record::read_record`]）を `Opener::open`
-//! で復号、という利用者視点の一連の流れを 1 本の呼び出し列として固定する。
+//! `crates/wire-server/src/tls/record_protection.rs` の単体テストは決定的なダミー鍵で
+//! 各契約（nonce・パディング・エラー分類・上限）を個別に検証する。本テストは
+//! X25519 鍵交換 → 鍵スケジュール（`tls::key_schedule`）→ client handshake traffic
+//! key/iv → `Opener::install_handshake_keys` → 実際のワイヤ上のレコード
+//! （[`record::read_record`]）を `Opener::open` で復号、という利用者視点の一連の流れを
+//! 1 本の呼び出し列として固定する。
 //!
-//! `crates/wire-server/src/tls/record.rs` の単体テストが既に固定している
-//! RFC 8448 の client Finished 暗号化レコード（58 octets）を用いる。この
-//! レコードの鍵・iv は `tls_key_schedule_rfc8448.rs` が固定した client
-//! handshake traffic key/iv（`dbfaa693…`／`5bd3c71b…`）と同じ導出経路で
-//! 得られる。verify_data（Finished メッセージの中身）そのものは
-//! `docs/spec`（private）の内容ではなく単に本テストでは決め打ちしないが、
-//! 復号結果が RFC 8446 §4.4.4 の Finished メッセージ構造
-//! （`type(1) || length(3) || verify_data(32)` = 36 オクテット、
-//! `type == 0x14`）と一致することを確認することで、AEAD タグ検証・
-//! 復号・`TLSInnerPlaintext` の内容型復元がすべて正しく機能していることを
-//! 固定する。
+//! 用いるのは `crates/wire-server/src/tls/record.rs` の単体テストが固定している RFC 8448
+//! の client Finished 暗号化レコード（58 octets）。鍵・iv は `tls_key_schedule_rfc8448.rs`
+//! が固定した client handshake traffic key/iv（`dbfaa693…`／`5bd3c71b…`）と同じ導出経路で
+//! 得られる。verify_data の中身は決め打ちせず、復号結果が RFC 8446 §4.4.4 の Finished
+//! メッセージ構造（`type(1) || length(3) || verify_data(32)` = 36 オクテット、
+//! `type == 0x14`）と一致することで、AEAD タグ検証・復号・`TLSInnerPlaintext` の内容型
+//! 復元が正しく機能することを固定する。
 
 use std::io::Cursor;
 use wire_server::tls::key_schedule::EarlySecret;

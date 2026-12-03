@@ -1752,13 +1752,22 @@ fn fingerprint_normalizes_populated_without_the_creation_time_validation() {
         columns: vec![ColumnDef::new("x", ColumnType::Text, true)],
         populated: true,
     };
-    let on = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    use crate::catalog::materialized::lineage::{to_v1_layout_within_budget, MatviewLineage};
+    let lin = MatviewLineage {
+        generation: 3,
+        version: 2,
+    };
+    let enc = crate::catalog::materialized::encode_materialized_view_def;
+    let on = enc(&def, lin).expect("encode");
     def.populated = false;
-    let off = crate::catalog::materialized::encode_materialized_view_def(&def).expect("encode");
+    let off = enc(&def, lin).expect("encode");
     assert_ne!(on, off);
+    // 同一性の生成点が写す v1 レイアウト（世代・版なし）から、`populated` を落としたものが `populated` 偽の写像と一致する。
+    let on_v1 = to_v1_layout_within_budget(&on, usize::MAX).expect("v1");
+    let off_v1 = to_v1_layout_within_budget(&off, usize::MAX).expect("v1");
     assert_eq!(
-        normalize_materialized_definition(on.clone()).expect("normalize"),
-        off
+        normalize_materialized_definition(on_v1).expect("normalize"),
+        off_v1
     );
 
     let (_g, s) = open("priv-fp-populated");

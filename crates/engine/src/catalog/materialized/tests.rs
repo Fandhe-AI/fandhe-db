@@ -56,7 +56,11 @@ fn table_names(s: &Storage) -> Vec<String> {
 fn def_codec_roundtrips_and_rejects_corruption() {
     let mut d = def("mv");
     d.column_aliases = vec!["a".to_string(), "b".to_string()];
-    let bytes = encode_materialized_view_def(&d).expect("encode");
+    let lin = MatviewLineage {
+        generation: 7,
+        version: 1,
+    };
+    let bytes = encode_materialized_view_def(&d, lin).expect("encode");
     assert_eq!(
         decode_materialized_view_def("mv", &bytes).expect("decode"),
         d
@@ -76,7 +80,7 @@ fn def_codec_roundtrips_and_rejects_corruption() {
     let mut huge = d.clone();
     huge.body_sql = "x".repeat(MAX_VIEW_BODY_BYTES + 1);
     assert!(matches!(
-        encode_materialized_view_def(&huge),
+        validate_encode_def_v1_layout(&huge),
         Err(CatalogError::ViewLimitExceeded(_))
     ));
 }
@@ -99,7 +103,7 @@ fn enum_and_enum_array_columns_are_rejected_on_save() {
         let mut d = def("mv");
         d.columns.push(ColumnDef::new("e", ty, true));
         assert!(matches!(
-            encode_materialized_view_def(&d),
+            validate_encode_def_v1_layout(&d),
             Err(CatalogError::Invalid(_))
         ));
     }

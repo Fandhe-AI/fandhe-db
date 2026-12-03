@@ -2688,6 +2688,16 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 実測は設計記録の表の想定（受理）と一致したため、表の応答は変えず根拠のテスト名だけを更新した（`matview-materialization-boundary.md` の 6 節・`explicit-transaction.md` の調査記録）。拒否の固定ではないため `tracked:`・`intentional:` の注記は付けていない。
 - 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装と Tx 内の受理の拡張は #3632・#3703。PG17 照合は未実施。
 
+## Issue #3936（matview の定義へ世代と版を持たせ、専用の単調カウンタから世代を払い出す。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API（`core_api.snapshot`）の変更なし。利用者から見える挙動は変えない。
+
+- 追加: `catalog/materialized/lineage.rs`。定義 blob を形式 v2（世代・版を固定位置に持つ）にし、旧形式 v1 も decode できる（世代・版は 0＝未帰属と読む）。別表 `matview_generation_counter`（1 始まり・`checked_add`・遅延作成・`open_table_logged`。`NOT_SCHEMA_TABLES` に登録）から、CREATE の 3 経路が定義の挿入（検査の後）で世代を払い出す。初期の版は 1
+- 指紋・同一性: 同一性の生成点（`privilege.rs`）で世代・版を除いた v1 レイアウトへ写すので、世代・版の変化と REFRESH で変わらない。`relation_revision` は REFRESH で進めない現状のまま
+- テスト: `materialized/lineage/tests.rs`（払い出し・溢れ・ROLLBACK・codec・固定位置・指紋）、`core/matview_lineage_tests.rs`（alice・bob・carol の非観測と非開示）
+- 設計記録: `matview-materialization-boundary.md` のステータスを承認済みへ更新し、5.1 に実装の記録を追記
+- 対象外: 実体のキーへの世代の組み込みと読み取りの限定は #3937、旧形式（世代 0）の移行は #3938、`REFRESH ... WITH DATA` での版の更新は #3943、`WITH NO DATA` での世代の更新と掃除要求は #3948。
+
 ## Issue #3775（DDL 済みの Tx での `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。

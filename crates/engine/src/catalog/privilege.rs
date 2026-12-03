@@ -958,10 +958,11 @@ fn relation_identity_scoped_in_txn<R: ReadSource>(
     match src.open_table(super::materialized::MATERIALIZED_VIEWS_TABLE) {
         Ok(t) => {
             if let Some(v) = t.get(key)? {
-                return Ok(RelationIdentity::MaterializedView(copy_within_budget(
-                    v.value(),
-                    budget,
-                )?));
+                // 世代・版（Issue #3936）を除いた v1 レイアウトへ写して保持する。同一性・指紋が世代・版の
+                // 変化で変わらず、旧形式（v1）から v2 への書き換えでも変わらない。予算は写した後の長さで判定する。
+                return Ok(RelationIdentity::MaterializedView(
+                    super::materialized::lineage::to_v1_layout_within_budget(v.value(), budget)?,
+                ));
             }
         }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
@@ -1204,7 +1205,8 @@ pub(crate) struct RelationFingerprintEntry {
 }
 
 /// matview の定義バイト列から共有フラグ `populated` を落とす（`REFRESH` で変わる行の状態を指紋へ入れない）。
-/// 所有済みの格納バイト列の `populated` のバイトをその場で 0 にする。格納形式は先頭が `[版, populated, ...]` の固定位置で、版は 1 つだけ。
+/// 所有済みのバイト列の `populated` のバイトをその場で 0 にする。入力は常に v1 レイアウト（`[1, populated, ...]`。
+/// [`relation_identity_scoped_in_txn`] が世代・版を除いて写した値）で、`populated` は添字 1 の固定位置。
 /// 閉包（`held_cursor_definition_identity_in_txn`）が各 matview を既に復号して検証済みのため、ここでは復号し直さず、
 /// 作成時の検証つきの再エンコードも通さない（重複した基底表名などの保存値でも指紋を取るため）。短すぎる値は破損。
 fn normalize_materialized_definition(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
