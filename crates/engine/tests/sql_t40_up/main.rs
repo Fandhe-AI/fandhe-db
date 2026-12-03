@@ -99,6 +99,7 @@ mod sql3772_common;
 mod sql3772_tenants_rewind_cancel;
 mod sql3773_txn_dropped_copy_from;
 mod sql3774_txn_dropped_copy_to;
+mod sql3775_txn_explain_verbose;
 mod sql3779_txn_after_sequence_ddl;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
