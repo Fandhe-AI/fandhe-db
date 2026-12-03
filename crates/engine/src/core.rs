@@ -61,6 +61,8 @@ pub use temp_route::{PreparedRelationIdentity, SessionRoutedSql};
 mod ctas_exec;
 // 要素つき `CREATE SCHEMA` の実行本体（TABLE-27・Issue #3286）。
 mod matview_exec;
+// 1 文脈の実体化ジョブの本体（TABLE-42・Issue #3940。結線は #3941）。
+mod matview_job;
 // 準備済み文の再 Parse が `$n` の型の食い違いを見つけたときの SQLSTATE 診断（Issue #3824）。
 mod refresh_param_diag;
 mod row_lock_exec;
@@ -107,6 +109,9 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// 1 文脈の実体化ジョブを 3 テナントで検証する（TABLE-42・Issue #3940）。
+#[cfg(test)]
+mod matview_job_tests;
 // matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
 #[cfg(test)]
 mod matview_lineage_tests;

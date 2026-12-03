@@ -3,6 +3,7 @@
 //! Issue #1664〜#1667）。
 use super::test_support::{
     current_rows_table, lineage_of, put_entity_raw, revert_to_legacy_layout,
+    revert_to_pre_keyed_layout,
 };
 use super::*;
 use crate::catalog::{ArrayType, CascadedObject, DropBehavior, EnumTypeDef, IndexDef, IndexKind};
@@ -1487,4 +1488,77 @@ fn create_unique_index_marks_validity_only_for_contexts_with_current_generation_
     };
     assert_eq!(validity(&a), UniqueValidity::Valid);
     assert_eq!(validity(&b), UniqueValidity::Invalid);
+}
+
+/// Issue #3940: 1 文脈の入れ替えは、その文脈の旧実体（縮小しても旧行を残さない）だけを置き換え、
+/// 他文脈のメタ・行・版には触れない。
+#[test]
+fn replace_context_entity_swaps_one_context_and_leaves_others_untouched() {
+    let (_g, _p, s) = open("mv-replace-one");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b, c) = (ctx("alice"), ctx("bob"), ctx("carol"));
+    let three = vec![row("x", 1), row("y", 2), row("z", 3)];
+    s.replace_materialized_view_entities(
+        "mv",
+        &[
+            (a.clone(), three.clone()),
+            (b.clone(), three.clone()),
+            (c.clone(), three.clone()),
+        ],
+        10,
+    )
+    .expect("populate");
+    let d = s
+        .materialized_view_definition("mv")
+        .expect("d")
+        .expect("def");
+    let txn = s.begin_write_txn().expect("txn");
+    replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10).expect("replace");
+    assert_eq!(
+        context_entity_version_in(&*txn, "mv", &ContextKey::from_context(&a)).expect("version"),
+        Some(lineage_of(&s, "mv").version)
+    );
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let ea = s
+        .read_materialized_view("mv", &a)
+        .expect("read")
+        .expect("a");
+    assert_eq!(ea.rows, vec![row("new", 9)]);
+    for other in [&b, &c] {
+        let e = s
+            .read_materialized_view("mv", other)
+            .expect("read")
+            .expect("entity");
+        assert_eq!(e.rows, three);
+    }
+}
+
+/// Issue #3940: 旧レイアウトが帰属待ちの状態では、書かずに固定文言の `CorruptSchema` で拒否する
+/// （1 文脈だけ世代つきのメタを書いて他の全文脈の旧実体を読めなくしない）。
+#[test]
+fn replace_context_entity_refuses_while_legacy_layout_is_pending() {
+    let (_g, _p, s) = open("mv-replace-pending");
+    s.create_materialized_view(&def("mv")).expect("create");
+    let (a, b) = (ctx("alice"), ctx("bob"));
+    s.replace_materialized_view_entities(
+        "mv",
+        &[
+            (a.clone(), vec![row("x", 1)]),
+            (b.clone(), vec![row("y", 2)]),
+        ],
+        10,
+    )
+    .expect("populate");
+    revert_to_pre_keyed_layout(&s, "mv", &[(&a, &[row("x", 1)]), (&b, &[row("y", 2)])]);
+    let d = s
+        .materialized_view_definition("mv")
+        .expect("d")
+        .expect("def");
+    let txn = s.begin_write_txn().expect("txn");
+    let generation = lineage_of(&s, "mv").generation;
+    assert!(legacy_layout_pending_in(&*txn, "mv", generation).expect("pending"));
+    let res = replace_context_entity_in_txn(&txn, &d, &a, &[row("new", 9)], 10);
+    assert!(matches!(&res, Err(CatalogError::CorruptSchema(m))
+        if m == "materialized view entities are pending legacy attribution"));
+    drop(txn);
 }

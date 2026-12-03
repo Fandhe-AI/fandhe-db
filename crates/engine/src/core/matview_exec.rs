@@ -73,20 +73,20 @@ impl MatviewTargets {
 }
 
 /// 実行可能な本文 1 件と、その評価に渡す結果行数上限。
-struct EvalPlan {
-    stmt: Statement,
+pub(super) struct EvalPlan {
+    pub(super) stmt: Statement,
     limits: ResultLimits,
     /// 1 文脈あたりの行数上限（超過は `54000`）。
-    cap: usize,
+    pub(super) cap: usize,
 }
 
 /// `eval_matview_body_for` の上限と中断確認の指定（引数の数を抑えるための束ね）。
 /// `cap` は文脈ごとの行数上限、`interruptible` は変換ループの行ごとの中断確認の有無
 /// （Tx 内の CREATE だけ真。Issue #3555）。
 #[derive(Clone, Copy)]
-struct EvalLimits {
-    cap: usize,
-    interruptible: bool,
+pub(super) struct EvalLimits {
+    pub(super) cap: usize,
+    pub(super) interruptible: bool,
 }
 
 impl EngineCore {
@@ -163,7 +163,7 @@ impl EngineCore {
     /// そのものを上限とする。受理されない形だけ `LIMIT cap+1` を注入して超過を検出する
     /// （ハード上限の 1 つ手前へ丸める）。評価後射影形（集計・LIMIT・JOIN 等）は検証済みの文をそのまま使い、
     /// 評価上限は既定値と `cap+1` の大きい方（設定値を上げれば本文の暗黙上限も上がる）。
-    fn matview_eval_plan(&self, body_sql: &str) -> Result<EvalPlan, SqlSurfaceError> {
+    pub(super) fn matview_eval_plan(&self, body_sql: &str) -> Result<EvalPlan, SqlSurfaceError> {
         let invalid_body = || SqlSurfaceError::Internal {
             detail: "invalid materialized view definition".to_string(),
         };
@@ -457,12 +457,7 @@ impl EngineCore {
         // 列形状の再検証。単純形本文の `*` は展開されず保存されるため、基表への `ADD COLUMN` で
         // 出力列が保存済みの列とずれうる。カタログ構造だけに依存しテナントのデータに依存しないため、
         // 実行者へ返しても他テナントの情報は漏れない。ずれたら旧実体を残して拒否する。
-        let current = {
-            let view_columns =
-                self.view_output_columns(session, &def.body_sql, &def.column_aliases)?;
-            crate::sql::matview::column_defs_from_view_columns(&view_columns)?
-        };
-        if current != def.columns {
+        if !self.matview_columns_still_match(session, &def)? {
             return Err(SqlSurfaceError::feature_not_supported(
                 "materialized view definition no longer matches its source columns",
             ));
@@ -516,6 +511,20 @@ impl EngineCore {
         Ok(RefreshMaterializedViewOutcome { populated: true })
     }
 
+    /// 本文の現在の出力列が、保存済みの定義の列と一致するか（REFRESH と 1 文脈の実体化ジョブ〔#3940〕が共有する
+    /// 再検証。単純形本文の `*` は展開されず保存されるため、基表への `ADD COLUMN` で出力列がずれうる）。
+    /// 確定済みカタログだけを読み、書き手が write txn で何も書く前に呼ぶと write txn の起点と一致する。
+    /// 列はカタログ構造だけで決まり、テナントのデータに依存しない。
+    pub(super) fn matview_columns_still_match(
+        &self,
+        session: &SessionState,
+        def: &crate::catalog::materialized::MaterializedViewDef,
+    ) -> Result<bool, SqlSurfaceError> {
+        let view_columns = self.view_output_columns(session, &def.body_sql, &def.column_aliases)?;
+        let current = crate::sql::matview::column_defs_from_view_columns(&view_columns)?;
+        Ok(current == def.columns)
+    }
+
     /// 非バイト順照合の列を持つ表を本文が読むなら `0A000`（`check_buffered_view_collations` と同じ判定）。
     pub(super) fn check_matview_body_collations(
         &self,
@@ -546,7 +555,7 @@ impl EngineCore {
     /// 呼び出し元は `create_materialized_view_body`（Tx 内の CREATE のみ真）と
     /// `execute_refresh_materialized_view`（常に偽）。autocommit は main の確認点のまま（扱いは #3632）。
     /// 検出した `57014`・`54000` は呼び出し元が Tx 内では文脈によらず伝播する。
-    fn eval_matview_body_for(
+    pub(super) fn eval_matview_body_for(
         &self,
         read_txn: &impl crate::storage::read_source::ReadSource,
         ctx: &PolicyContext,
