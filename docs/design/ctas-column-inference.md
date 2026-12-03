@@ -60,7 +60,7 @@ redb の単一 commit が保証する）。CTAS が作る表は FK・DEFAULT・S
 | 配列列 | `WITH DATA` では評価の前に `0A000`（代入変換が未対応。0 行のときだけ成功する結果のぶれを避ける） |
 | 照合順序 | 作る表は照合を引き継がないため、非バイト順の照合を持つ表を読む問い合わせは `0A000` |
 | 一時表 | `0A000`（`CREATE TEMP TABLE ... AS`。構文段で writer・カタログに触れず拒否する。autocommit でも未対応で、一時表は永続の write txn に載らないことによる意図的な拒否） |
-| 明示・暗黙トランザクション | DDL を積む前・積んだ後（#3856・#3859・#3860）の CTAS（`USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` を含む。作成先が public）は受理。台帳は共有 write txn に積み、同じ Tx 内の `operation_id` の再利用は `25000`。残る形は `0A000`（受け皿 #3861） |
+| 明示・暗黙トランザクション | DDL を積む前・積んだ後（#3856・#3859・#3860）の CTAS（`USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` を含む。作成先が public・SCHEMA 配下〔#3861〕）は受理。台帳は共有 write txn に積み、同じ Tx 内の `operation_id` の再利用は `25000`。残る形は `0A000` |
 | `$n` | `0A000` |
 | 応答タグ | 投入した場合は `SELECT <n>`（自セッションの文脈で挿入した件数）。`WITH NO DATA`・no-op は `CREATE TABLE AS` |
 | 破壊的変更 | `ParsedSql`・`SqlOutcome` に variant を追加 |

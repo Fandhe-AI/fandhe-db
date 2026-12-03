@@ -2599,3 +2599,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `parsed_operation_id` に CTAS を足した。同じ Tx 内の `operation_id` の再利用は `25000`（Issue 本文の字句とのずれ。オーナー確認事項）。
 - テスト: `sql80_txn_ctas_ledger.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`WITH NO DATA`・0 行・`IF NOT EXISTS`・台帳モード・3 テナント・判定順・暗黙 Tx）と `ctas_exec.rs` の単体テスト（対象が消えた場合）。
 - 対象外: #3860・#3861・#3863・#3703。
+
+### Issue #3861: Tx 内の `CREATE TABLE ... AS` で SCHEMA 配下を作成先にする形
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3861 の実装記録」（SQL-52・SQL-80 のポインタ）。
+
+- `core/txn_ctas.rs` の SCHEMA 配下の `0A000` を外し、writer の後に write txn 上の作成先の再判定（`CREATE TABLE` の腕と共有）を通す。`Created` のときだけ `schema_relations_created` の印を立てる。
+- テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`search_path`・別セッションの DROP・判定順・3 テナント・残す拒否）。
+- 対象外: #3700・#3713・#3697・#3863。
