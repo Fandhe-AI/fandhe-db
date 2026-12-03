@@ -2962,6 +2962,20 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 | 実装する | (1) `resolve_creation_name` が `QuotedNull` を作成名として受け、内部キー `#<id>.<name>` へ書き換える（`collides_with_syntax_word` との兼ね合いを確かめる）。(2) 未修飾名の解決（`relation_positions`・DML の表名の読み取り）が引用つきの `QuotedNull` を表名として受ける。(3) DDL 済みの Tx の重ね見で同じ名前が解決できることを確かめる。(4) 引用つきの修飾名 `s."x"` の字句解析は別件で、扱うなら #3729 で切り出し方を決める。(5) 統合テストの読み飛ばしを外し、名前ごとに検証する。見積りは字句・解決で 4〜6h、テスト 2〜3h（未検証の見積り） |
 | 意図的な拒否にする | 根拠の案: fail-closed の `0A000` で黙って public へ作らず、他テナント・他 SCHEMA の存在情報も漏らさない。予約語の表名は実運用で稀で、public へは作れる（節 D で実測）。決めた場合は固定文言を設計記録へ書き、既存テストの `tracked: #3533` を `intentional:` へ切り替える（別 PR） |
 
+#### 決定（#3729。2026-12-03 オーナー）: 意図的な拒否（fail-closed）
+
+上の選択肢のうち「意図的な拒否にする」を採る。実装しない。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 拒否する形 | 字句解析で `QuotedNull` になる引用符つきの名前（`"null"`・`"current_date"`・`"current_timestamp"` など）を、SCHEMA 配下の表名にする `CREATE TABLE s."null"`、または `search_path` の先頭が SCHEMA のときの裸の `CREATE TABLE "null"`（autocommit・Tx 内とも） |
+| SQLSTATE・固定文言 | `0A000`: `creating relations inside a schema is not supported for this statement`（`core.rs` の `require_creation_target`） |
+| PG17 との差 | PG17 は受理する（#3855・PR #3890 で実測）。本実装が厳しい側の意図的な差 |
+| 意図的である理由 | (1) 予約語を引用符で表名にする形は実運用でまれで、`public` へは作れる（節 D）。(2) 拒否は fail-closed で、`public` へ黙って作らず、他テナント・他 SCHEMA の存在情報も漏らさない。(3) 受理するには字句解析（`QuotedNull`）と未修飾名の解決を変える必要があり、他の経路へ波及しうる |
+| 変更する場合 | 受理に変えるかは別 Issue でオーナーが判断する。その際は上の「実装する」案の (1)〜(5) を使い、テストの注記を外して名前ごとに検証する |
+
+`quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl`（`sql80_txn_table_ddl.rs`）の注記は、この決定に合わせて `intentional: docs/design/explicit-transaction.md` へ付け替えた。
+
 実測にない記述は書いていない。docker を使えなかった項目は無い。
 
 ### 新しく起票した受け皿
