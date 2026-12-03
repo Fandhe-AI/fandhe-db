@@ -3593,9 +3593,11 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **根拠**: INSERT 起点のトリガの計画（`plan_insert`・`plan_upsert_triggers`・`plan_row_triggers`）・型解決・衝突検査・本体の名前解決は、同じ Tx の write txn を読む（#3719）。`ON CONFLICT DO UPDATE` が波及させる子表の走査は実行本体の 1 回だけになり、事前判定の走査との重なりは無くなる。`dropped` でない DDL 済みの Tx の INSERT は元から判定しない。
 - **残した腕**: `INSERT ... SELECT`（#3771）・`UPDATE ... FROM`・`DELETE ... USING`・`MERGE`（#3692）は、結合実行器・MERGE の発火を検証していないため事前拒否のまま残す（外すと検証の無い fail-open になる）。`COPY FROM` の `dropped` の拒否は #3773 で外した（「#3773 の実装記録」）。子表の STATEMENT トリガは autocommit と同じ固定文言の `0A000`（注記の仕分けは #3772）。
 - **要対応**: #3771 は `check_post_ddl_triggers` を関数ごと撤去する計画だが、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の発火を担う open の受け皿は #3692 のみ。撤去の前に 3 形の発火の検証が要る。
+- （追記: #3983 で解消）3 形の発火は #3979〜#3981 で検証・受理し、関数・呼び出しは #3983 で撤去した。
 - **テナント境界・権限**: トリガは自テナントの定義だけを引く。権限ゲート（`42501`）が先に作用する順序は変えていない。未コミットの INSERT・監査行は別テナントに見えない。
 - **テスト**: `crates/engine/tests/sql_t40_up/sql3770_txn_dropped_insert_triggers.rs`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、`ON CONFLICT DO UPDATE` の発火件数、NEW の書き換え・DO NOTHING・同 Tx の再送、トリガ無しの回帰、ROLLBACK・SAVEPOINT、失敗した文、3 テナント。簡易・拡張クエリを DROP 確定済みの世界のオラクルと突き合わせる）、`crates/wire-server/tests/wire_proto/sql3770_txn_dropped_insert_triggers.rs`（psql 形の COMMIT・ROLLBACK のタグ、暗黙 Tx の巻き戻し、別テナントの不可視）。更新した固定: `sql3549_txn_after_drop.rs`（INSERT トリガ付きの拒否の段を削除）、`sql3721_txn_explain_after_drop.rs`（`EXPLAIN ANALYZE INSERT` を発火・オラクル一致へ）。
 - **対象外**: 束縛ロールの行列・中断（`57014`）の確認点の掃引・世代キャッシュの ROLLBACK 後再利用・poll 回数の一致の固定は本 PR では未実装（受け皿は #3692）。
+- （追記: #3983 で解消）束縛ロール・中断・世代キャッシュ・poll 回数は #3982 と #3983（`trigger_walk_overlap`）で固定した。
 
 ## #3773 の実装記録（`dropped` の Tx の `COPY ... FROM STDIN`。簡易クエリのみ。SQL-80 のポインタ。親 #3694）
 
@@ -3613,9 +3615,11 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **目的**: `dropped` の Tx の `INSERT ... SELECT`（`ON CONFLICT DO UPDATE`・`EXPLAIN ANALYZE` を含む）は、対象表に INSERT（`DO UPDATE` なら UPDATE も）のトリガがあると `check_post_ddl_triggers` が書き込みの前に固定文言の `0A000` で拒否していた。この腕を外し、実行本体の発火に任せる。
 - **根拠**: `insert_select_exec` の書き込みは `WriteTarget::InTxn(write_txn)` で、トリガの計画・本体の名前解決・子表の走査は同じ Tx の write txn を読む（#3719・#3770）。`ON CONFLICT DO UPDATE` の子表走査は実行本体の 1 回だけになる。
 - **撤去しなかったもの（意図的に未達の受入基準）**: `check_post_ddl_triggers` の関数・呼び出し、`reject_referential_child_triggers_interruptible`、`catalog/dependency.rs` の単体テストは残す。`UPDATE ... FROM`（#3718）・`DELETE ... USING`（#3735）・`MERGE`（#3736）の腕は、結合実行器・MERGE の発火を検証しないまま足した事前拒否で、外すと検証の無い fail-open になる（P0）。3 形の発火の検証と関数の撤去の受け皿は #3692。
+- （追記: #3983 で解消）関数・呼び出し・`reject_referential_child_triggers_interruptible` は #3983 で撤去し、`dependency.rs` の単体テストは `trigger/plan_walk_tests.rs` へ移した。
 - **テナント境界・権限**: トリガは自テナントの定義だけを引く。権限ゲート（`42501`）の順序は変えていない。未コミットの挿入・監査行は別テナントに見えない。
 - **テスト**: `sql3771_txn_dropped_insert_select_triggers.rs`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、0 行の文トリガ、`DO UPDATE` の発火件数、NEW の書き換え、ROLLBACK・SAVEPOINT、失敗した文、3 テナント、子表への波及。簡易・拡張クエリを DROP 確定済みの世界のオラクルと突き合わせる）。更新した固定: `sql3549_txn_after_drop.rs`・`sql3722_txn_explain_insert_select.rs`（拒否から発火・オラクル一致へ。`tracked:` を外した）。
 - **対象外**: 3 形の発火の検証と関数の撤去（#3692）、トリガ本体のカタログの棚卸しと子表の STATEMENT トリガの注記の仕分け（#3772）、`COPY FROM`（#3773）、中断（`57014`）の確認点の掃引・世代キャッシュ・wire の補強（#3692）。
+- （追記: #3983 で解消）3 形の発火は #3979〜#3981 で検証・受理し、関数・呼び出し・`reject_referential_child_triggers_interruptible` は #3983 で撤去した。`dependency.rs` の単体テストは `trigger/plan_walk_tests.rs` へ移した。中断・世代キャッシュ・wire の固定は #3982、走査の重なりの固定は #3983（`trigger_walk_overlap`）。
 
 ## #3772 の実装記録（トリガ本体・参照アクションが読むカタログの棚卸しと固定、トリガ系の拒否の注記の仕分け。SQL-80・TABLE-45・RLS のポインタ。親 #3692）
 
@@ -3636,6 +3640,8 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 | `sql3737_fk_ddl_misc` の `statement_trigger_on_a_referential_child_fails_the_tx_without_partial_effects` | `tracked: #3533` | `intentional: docs/design/trigger-execution-model.md` | 上と同じ根拠 |
 | `sql3737_boundary_texts` の `fixed_rejection_texts_do_not_vary_with_the_target` | `tracked: #3533` | `intentional: docs/design/trigger-execution-model.md, docs/design/trigger-statement-truncate.md` | 子表の文トリガは前者、`RESTART IDENTITY` と TRUNCATE トリガの組み合わせは後者が根拠 |
 | `sql3719` の `do_block_and_routine_after_ddl_stay_rejected` | `tracked: #3533` | `tracked: #3729` | `DO`・ルーチンの読み取り元の判断は #3729 |
+
+（追記: #3983 で確認）上の表の `update_from_and_delete_using_with_triggers_after_ddl_stay_rejected`（`tracked: #3692`）は #3979・#3980 で受理側へ更新済みで、現在の `crates/` に `tracked: #3692` の注記は無い。
 
 - **根拠の文書の確認**: `trigger-execution-model.md`「PostgreSQL との差分」の子表の文トリガの行に、DDL の有無によらず書き込みの前（対象が 0 行でも）に固定文言で拒否し部分適用を残さない旨を追記した。
 - **越境・巻き戻し・中断**: `sql3772_tenants_rewind_cancel.rs`。alice の本体は bob・carol の行・定義（同名の SCHEMA・表・ビュー・SEQUENCE・ENUM 型・関数）を読み書きせず、他テナントの SCHEMA のオブジェクトを指す本体の応答（`42P01`・`42883` と文言）は誰も持たない世界と一致する。巻き戻し 6 形（COMMIT・ROLLBACK・DDL の前の SAVEPOINT への `ROLLBACK TO`・DDL の後の SAVEPOINT への `ROLLBACK TO`・積み直し・起点が途中で失敗する形）を Tx の中と終端後の autocommit の両方で固定。中断は確認点・poll の全位置と既に過ぎた期限で `57014`・部分適用なし・`ROLLBACK TO` で復帰。
@@ -4129,3 +4135,30 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - テスト: `sql_t40_up` 束ね先の `sql3982_cancel.rs`・`sql3982_cache_reuse.rs`・`sql3982_roles.rs`・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`。
 - PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
 - **対象外**: `check_post_ddl_triggers` の関数・呼び出しの撤去は #3983、`EXPLAIN ANALYZE INSERT` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、HNSW・スカラー索引のキャッシュは opt-in の core が要るため対象外（#3737・#3977 と同じ）。
+
+## #3983 の実装記録（DDL 済みの Tx のトリガの事前拒否 `check_post_ddl_triggers` の撤去と外部キー走査の重なりの固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。上の #3546・#3735・#3736・#3737・#3738・#3770・#3771・#3772 の記録にある事前拒否の記述は過去の記録として残す。事前拒否は #3737・#3738・#3770・#3771・#3968・#3979〜#3981 で外し、関数は #3983 で撤去した。
+
+- **着手時の確認**: `check_post_ddl_triggers` は腕が 1 つも無い no-op、`merge_trigger_event_bits` は `crates/` に無く、`tracked: #3692` の注記は 0 件だった（腕が残っていれば着手しない前提）。
+- **撤去したもの**: `check_post_ddl_triggers`（`core/txn_ddl.rs`）とその呼び出し（`execute_in_active_txn_inner`）、`trigger::plan::reject_referential_child_triggers_interruptible`（テスト専用になっていた）。**残したもの**: 分割実行 DML が使う `reject_referential_child_triggers`、未結線の経路の `guard_referential_children`、実行本体の `inspect_referential_children`。`walk_referential_children` の引数（`interruptible` と `mode` の冗長）は挙動不変を優先して変えない。
+- **中断テストの移設**: `catalog/dependency.rs` の `referential_trigger_walk_is_interruptible_only_in_the_new_variant` を `trigger/plan_walk_tests.rs` へ移した。旧版の比較（テスト専用の組み合わせ）を、本番の唯一の中断可能な経路（`FireRow`）が `trigger_walk` で `57014` になり、分割実行専用の `reject_referential_child_triggers` は確認せず固定の `0A000` のままであることの固定へ置き換えた。子表の文トリガの `0A000` も固定した。注記は、分割実行の意図的な拒否に `// intentional: docs/design/trigger-partitioned-dml.md`、文トリガに `// intentional: docs/design/trigger-execution-model.md` を付けた。
+- **走査の重なりの固定**: lib 単体テスト `core/trigger_walk_overlap_tests.rs`（`trigger_walk_overlap`）。祖父・親・CASCADE の子・SET NULL の子の 3 段に行トリガを置き、簡易クエリの 6 形（素の `UPDATE`・`DELETE`、`UPDATE ... FROM`、`DELETE ... USING`、`MERGE`〔UPDATE・DELETE の 2 腕〕、データ変更 CTE の副文〔DELETE・UPDATE〕）を、DDL（`CREATE TABLE`〔`dropped` でない〕・無関係な表の `DROP TABLE`〔`dropped`〕）を同じ Tx に積んだ世界と、先に確定させた世界の Tx とで流し、確認点（`trigger_walk`・`referencing_fks_scan`・`referencing_fks_decode`）の通過回数・文の結果・監査表の行が一致することを固定する。確認点の総数は比べない（DDL 済みの Tx は計画・世代の再照合で多い。#3982）。
+- **実測値**（2 つの世界で一致。`trigger_walk` は絶対値でも固定）:
+
+| 形 | `trigger_walk` | `referencing_fks_scan`（`CREATE`／`DROP`） |
+| -- | -------------- | ------------------------------------------ |
+| `UPDATE` | 4 | 32／24 |
+| `DELETE` | 4 | 32／24 |
+| `UPDATE ... FROM` | 8 | 64／48 |
+| `DELETE ... USING` | 4 | 32／24 |
+| `MERGE`（UPDATE） | 12 | 96／72 |
+| `MERGE`（DELETE） | 8 | 64／48 |
+| データ変更 CTE（DELETE・UPDATE） | 4 | 32／24 |
+
+走査 1 回は祖父から孫までの 4 表を辿るので 4 回。`UPDATE ... FROM`・`MERGE` の倍数は、DDL を積まない世界でも同じ実行本体の走査の回数で、DDL による重なりではない（`referencing_fks_decode` は `referencing_fks_scan` と同数）。
+
+- **変異確認**（コミットしない。確認後に戻した）: DDL 済みの Tx のときだけ `trigger_walk` の確認点を 1 回余分に通す呼び出しを `execute_in_active_txn_inner` へ一時的に足すと、`trigger_walk_overlap` が最初の形（`update`／`create`）で落ちる（5 回対 4 回）。
+- **結合テストの不変**: 撤去の前後で `sql_t40_up` の `sql3718`・`sql3735`・`sql3736`・`sql3737`・`sql3770`・`sql3771`・`sql3772`・`sql80_txn_table_ddl` と、`sql3968`・`sql3979`〜`sql3982`、`wire_proto` の対応する束ねを流し、結果が変わらない。
+- **突合**: `scripts/check_issue_closeout.sh 3692` の結果は `implementation-status.md` の #3983 の節に記録する。
+- **対象外**: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。

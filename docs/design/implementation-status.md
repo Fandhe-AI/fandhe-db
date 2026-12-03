@@ -2859,3 +2859,14 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 本番の呼び出し元（入口を呼ぶ箇所）は未結線で、#3943〜#3945 が担う。設計記録は `matview-materialization-boundary.md` の 3.2・3.3 の「実装の記録（Issue #3941）」。panic の閉じ込めと RECOVER-8 の fail-fast フックの関係は同記録に明記した（オーナー判断の事項）。
 - 新設テストは `core/matview_executor_tests.rs`（3 テナント・合流と上限・Busy の非計数・失敗への移行の比較・打ち直し・panic・bob の失敗や停止で alice が不変・固定文言のログ）、`storage.rs` の譲る入口の単体テスト、wire-server の起動判定の単体テスト。`table_generation_bump_coverage` の許可リストに「失敗」への移行の commit を足した（印の表だけを書き、表世代の対象外）。
 - 対象外: 入口の呼び出しの結線は #3943・#3944・#3945、起動時の再開・溢れた印の回収・「失敗」の再試行の要否は #3942、掃除は #3946〜#3950、上限の CLI フラグ化は対応しない（既定値と Rust の builder で足りる）。
+
+## Issue #3983（DDL 済みの Tx のトリガの事前拒否 `check_post_ddl_triggers` の撤去と外部キー走査の重なりの固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 腕の無い no-op だった `check_post_ddl_triggers`（`core/txn_ddl.rs`）と呼び出し、テスト専用だった `reject_referential_child_triggers_interruptible` を撤去した。`reject_referential_child_triggers`（分割実行 DML）は残した。
+- `dependency.rs` の中断テストを `trigger/plan_walk_tests.rs` へ移した（本番の `FireRow` の走査の中断と、分割実行専用の拒否の固定）。
+- 新設テスト `core/trigger_walk_overlap_tests.rs`: UPDATE・DELETE 起点の 6 形で、DDL 済みの Tx の子表走査の確認点の回数が DDL なしの Tx と一致し、実行本体の 1 回分であることを固定した。実測値と変異確認は `explicit-transaction.md` の「#3983 の実装記録」。
+- 古くなったコメントと結合テストの `//!` を現状へ直した。過去の設計記録には解消した旨を追記した。
+- 親 #3692 の突合（`scripts/check_issue_closeout.sh 3692`）の結果: 終了コード 1（検出あり）。UNTRACKED 28 件・CLOSED-ONLY 37 件・CYCLE 3 件（#3737 と #3738、#3770 と #3771、#3979 と #3980）、`note: issue #3983 is still open`（本 Issue のマージ前のため想定どおり）。検出は close 済みの子 Issue の PR 本文の対象外節にあり、本 Issue では書き換えない。UNTRACKED・CLOSED-ONLY は人が判断し、親 #3692 を close する前に確認する（親へのコメントはユーザー承認が要るため未投稿）。
+- 対象外: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
