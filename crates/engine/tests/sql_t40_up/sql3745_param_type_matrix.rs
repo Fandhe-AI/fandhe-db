@@ -6,13 +6,14 @@
 //! 入口の再 Parse の照合）・SQLSTATE・文言、(2) Execute へ進まず行を書かないこと、(3) engine の Tx の状態（Parse・
 //! Bind・Describe の拒否では `InTransaction` のまま。`Failed` にするのは Execute の失敗だけで、wire-server が
 //! ReadyForQuery の `E` へ運ぶ）、(4) 同じ文を簡易クエリで流した結果、(5) 新しい型を前提に再 Parse・再 Bind した対照。
-//! 再計画して通す実装は #3697 が担う。
+//! Issue #3823 以降、PostgreSQL と同じく Parse 時の型で再解析して受理する形は、基準の世界（同じ Tx の ALTER の後に
+//! Parse 時の型を宣言して Parse し直した文）と Describe(S)・Bind・Execute の結果が一致することを固定する。
 
 use engine::sql::params::DeclaredParamType as D;
 
 use crate::sql3737_common::brief;
 use crate::sql3745_common::{
-    auto_ok, new_core, observe, operator, parse, probe_auto, texts, tx, tx_ok, REFRESH_INCOMPATIBLE,
+    auto_ok, new_core, observe, operator, parse, probe_auto, texts, tx, tx_ok,
 };
 
 const CT: &str = "CREATE TABLE t (id BIGINT PRIMARY KEY, ni INTEGER, st TEXT, bt BIGINT)";
@@ -91,6 +92,9 @@ struct Cell {
     simple: Option<String>,
     /// 新しい型を前提に再 Parse・再 Bind して流した結果の簡約表示（対照）。
     control: Option<String>,
+    /// 基準の世界（ALTER の後に Parse 時の型を全スロット宣言して Parse し直した文）の `describe|bind|execute`
+    /// （Parse が拒否したら `PARSE <エラー>`。Issue #3823）。
+    oracle: Option<String>,
     /// ROLLBACK の後の確定済みの行（書き込みが無いこと）。
     committed: String,
 }
@@ -111,6 +115,7 @@ fn run_cell(col: usize, pos: usize, declared: bool) -> Cell {
         after: None,
         simple: None,
         control: None,
+        oracle: None,
         committed: String::new(),
     };
     // 基準と ALTER 後の観測（同じ Tx の中。基準の文は別の世界で流す）。
@@ -186,6 +191,27 @@ fn run_cell(col: usize, pos: usize, declared: bool) -> Cell {
             }
         });
     }
+    // 基準の世界: ALTER の後に、Parse 時の型を全スロット宣言して Parse し直した文（Issue #3823）。
+    {
+        let (core, _g) = world();
+        let mut s = operator("alice");
+        let mut t = core.new_session_transaction();
+        tx_ok(&core, "alice", &mut s, &mut t, "BEGIN");
+        tx_ok(
+            &core,
+            "alice",
+            &mut s,
+            &mut t,
+            &format!("ALTER TABLE t ALTER COLUMN {c} TYPE {alter}"),
+        );
+        cell.oracle = Some(match parse(&core, &s, &t, &sql, &declared_for(name, old)) {
+            Err(e) => format!("PARSE {e}"),
+            Ok(p) => {
+                let o = observe(&core, "alice", &mut s, &mut t, &p, &texts(vals));
+                format!("{}|{}|{}", o.describe_s, o.bind, o.execute)
+            }
+        });
+    }
     cell
 }
 
@@ -194,35 +220,38 @@ const PARAM_MISSING: &str =
 const PLUS_ON_TEXT: &str =
     "42883: undefined function: operator does not exist: + for the column type";
 
-/// ALTER の後に Describe(S)・Bind が返す拒否（両段で同じ）。Parse 時の型を宣言として再解析した結果が型の食い違い
-/// （`42804`・`42883`）になる形は、宣言の有無を問わず PG17 と同じ SQLSTATE で返す（Issue #3824）。再解析が成功する形
-/// （拡がる変更など）は固定文言の `0A000` のまま（受理は #3823）。
-fn expected_after(col: &str, pos: &str, declared: bool) -> &'static str {
-    match (col, pos, declared) {
-        ("st", "insert_values", _) => {
-            "42804: datatype mismatch: parameter $2 of type text cannot be assigned to a column of type bigint"
-        }
-        ("st", "update_set", _) => {
-            "42804: datatype mismatch: parameter $1 of type text cannot be assigned to a column of type bigint"
-        }
-        ("st", "where", _) => {
-            "42883: undefined function: operator does not exist: bigint and text (parameter $1)"
-        }
-        ("bt", "where", _) => {
-            "42883: undefined function: operator does not exist: text and bigint (parameter $1)"
-        }
-        ("bt", "on_conflict", _) => PLUS_ON_TEXT,
-        _ => REFRESH_INCOMPATIBLE,
+/// ALTER の後に Describe(S)・Bind が返す拒否（両段で同じ）。`None` は Parse 時の型で再解析して受理する形（Issue #3823）。
+/// Parse 時の型を宣言として再解析した結果が型の食い違い（`42804`・`42883`）になる形は、宣言の有無を問わず PG17 と
+/// 同じ SQLSTATE で返す（Issue #3824）。
+fn expected_after(col: &str, pos: &str) -> Option<&'static str> {
+    match (col, pos) {
+        ("st", "insert_values") => Some(
+            "42804: datatype mismatch: parameter $2 of type text cannot be assigned to a column of type bigint",
+        ),
+        ("st", "update_set") => Some(
+            "42804: datatype mismatch: parameter $1 of type text cannot be assigned to a column of type bigint",
+        ),
+        ("st", "where") => Some(
+            "42883: undefined function: operator does not exist: bigint and text (parameter $1)",
+        ),
+        ("bt", "where") => Some(
+            "42883: undefined function: operator does not exist: text and bigint (parameter $1)",
+        ),
+        ("bt", "on_conflict") => Some(PLUS_ON_TEXT),
+        _ => None,
     }
 }
 
-/// 位置 × 型 × 宣言の全セル。拒否は Describe(S)・Bind の入口で、Execute へ進まず、Tx は `InTransaction` のまま
-/// （`Failed` は Execute の失敗だけ）。行は書かれず、同じ文の簡易クエリ・再 Parse の対照は新しい型で通る。
-// tracked: #3697
+/// 位置 × 型 × 宣言の全セル。受理する形（`ni` の 4 位置・`bt` の INSERT・UPDATE）は Describe(S)・Bind・Execute が基準の世界と
+/// 一致し、Tx の中で行を書き、ROLLBACK の後に残らない。拒否する形は Describe(S)・Bind の入口で、Execute へ進まず、
+/// Tx は `InTransaction` のまま（`Failed` は Execute の失敗だけ）で行を書かない。拒否は PG17 と Bind が一致し、
+/// Describe(S) だけが意図的な差（PG17 は引数 OID を返した後に拒否する。理由は設計記録の #3823 の節）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 #[allow(clippy::needless_range_loop)] // 添字は `run_cell` へそのまま渡す
-fn every_position_and_type_is_rejected_before_execute_and_writes_nothing() {
+fn every_position_and_type_follows_the_parse_time_types_after_alter() {
     let mut parse_rejected = 0;
+    let mut accepted = 0;
     let mut rejected = 0;
     for col in 0..COLS.len() {
         for pos in 0..POSITIONS.len() {
@@ -247,12 +276,28 @@ fn every_position_and_type_is_rejected_before_execute_and_writes_nothing() {
                 assert_eq!(base.bind, "ok", "{label}");
                 assert_eq!(base.status, "InTransaction", "{label}");
                 let after = cell.after.expect("after");
-                let want = expected_after(c, name, declared);
-                assert_eq!(after.describe_s, want, "{label}");
-                assert_eq!(after.bind, want, "{label}");
-                assert_eq!(after.execute, "skipped", "{label}");
-                assert_eq!(after.status, "InTransaction", "{label}");
                 assert_eq!(cell.committed, "1,NULL,NULL,NULL", "{label}");
+                match expected_after(c, name) {
+                    Some(want) => {
+                        assert_eq!(after.describe_s, want, "{label}");
+                        assert_eq!(after.bind, want, "{label}");
+                        assert_eq!(after.execute, "skipped", "{label}");
+                        assert_eq!(after.status, "InTransaction", "{label}");
+                        rejected += 1;
+                    }
+                    None => {
+                        let oracle = cell.oracle.expect("oracle");
+                        assert_eq!(
+                            format!("{}|{}|{}", after.describe_s, after.bind, after.execute),
+                            oracle,
+                            "{label}"
+                        );
+                        assert_eq!(after.describe_s, "ok", "{label}");
+                        assert_eq!(after.bind, "ok", "{label}");
+                        assert_eq!(after.execute, base.execute, "{label}");
+                        accepted += 1;
+                    }
+                }
                 // 簡易クエリ・再 Parse の対照は、列型を変えた後の新しい型で通る（`+` が使えない列型だけは同じ拒否）。
                 let (want_simple, want_control) = if (*c, name) == ("bt", "on_conflict") {
                     (PLUS_ON_TEXT.to_string(), format!("PARSE {PLUS_ON_TEXT}"))
@@ -261,15 +306,14 @@ fn every_position_and_type_is_rejected_before_execute_and_writes_nothing() {
                 };
                 assert_eq!(cell.simple.expect("simple"), want_simple, "{label}");
                 assert_eq!(cell.control.expect("control"), want_control, "{label}");
-                rejected += 1;
             }
         }
     }
-    // 3 型 × 5 位置 × 宣言 2 通り = 30 セル。Parse の段で拒否される 8 セルを除く 22 セルが ALTER 後の拒否。
+    // 3 型 × 5 位置 × 宣言 2 通り = 30 セル。Parse の段で拒否される 8 セルを除く 22 セルのうち、12 セルが受理、10 セルが拒否。
     assert_eq!(parse_rejected, 8);
-    assert_eq!(rejected, 22);
+    assert_eq!(accepted, 12);
+    assert_eq!(rejected, 10);
 }
-
 /// 受理される基準（ALTER 前）の文の絶対値。拒否が「元から通らない文」ではないことの根拠。
 #[test]
 fn baselines_before_alter_are_accepted_with_exact_outcomes() {

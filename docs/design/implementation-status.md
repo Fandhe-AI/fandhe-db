@@ -2614,6 +2614,15 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`search_path`・別セッションの DROP・判定順・3 テナント・残す拒否）。
 - 対象外: #3700・#3713・#3697・#3863。
 
+### Issue #3823: `ALTER COLUMN TYPE` で `$n` の推論型が変わる文を Parse 時の型で再解析して受理する
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3823 の実装記録」（SQL-80 のポインタ。親 #3697）。
+
+- `core/refresh_param_diag.rs` の診断を、再解析の結果を「受理または拒否」で返す形（`resolve_param_type_change`）へ広げた。`view_stale` のときだけ、型の変わったスロットにだけ Parse 時の型を宣言して再解析し、成功して受理のガード（route・件数・型の変わったスロットが列型のまま）を通れば `refresh_prepared_src_view` の後段へ進める。ガード違反・消えた列・写せない型は従来の拒否（`0A000`・`42703`）で、型の食い違いは #3824 の `42804`・`42883`。結果列の型が変わる文は結果列の比較で `0A000` のまま。
+- wire-server の production コードの変更は無い（引数 OID・バイナリ値の幅は Parse 時の `slots` のまま）。
+- テスト: `sql3823_param_type_replan.rs` の新設、`sql3745_*`・`sql3551_txn_extended_after_ddl.rs`・`sql3824_vanished_column.rs` と `wire_proto/sql3745_txn_param_type_change.rs` の更新。`tracked: #3697` は受理に変わった形で外し、拒否のまま残す形は `intentional:` へ切り替えた。PG17 照合は未実施。
+- 対象外: COMMIT の後の autocommit（版なし）の再計画（意図的）・簡易クエリの整数リテラルの TEXT 列への代入キャスト（受け皿は未定）・#3697・#3714。
+
 ### Issue #3863: 暗黙 Tx・複数文メッセージの `CREATE TABLE ... AS`（wire）
 
 依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし（テストの追加のみ。WIRE-16・SQL-52・SQL-80・SQL-31 のポインタ）。

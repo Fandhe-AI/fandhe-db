@@ -2,8 +2,8 @@
 //! ポインタ。設計記録: `docs/design/explicit-transaction.md` の「#3745 の実装記録」）。
 //!
 //! 結果列の型が変わる文、消えた列を指す INSERT・UPDATE（同名の列を別の型で足し直した形を含む）、COMMIT・ROLLBACK の後の
-//! autocommit、`ROLLBACK TO` の各形を、拒否の段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定する。再計画して通す
-//! 実装は #3697 が担う。engine で Tx を `Failed` にするのは Execute の失敗だけで、Parse・Bind・Describe の拒否は
+//! autocommit、`ROLLBACK TO` の各形を、拒否の段・SQLSTATE・文言・Tx の状態・行の有無の絶対値で固定する。Parse 時の型で再解析して通す
+//! 受理は Issue #3823。engine で Tx を `Failed` にするのは Execute の失敗だけで、Parse・Bind・Describe の拒否は
 //! `InTransaction` のまま（wire-server は Sync で `Failed` に落とす。`wire_proto` の `sql3745_txn_param_type_change`）。
 
 use engine::core::EngineCore;
@@ -46,7 +46,7 @@ fn ok<'a>(core: &'a EngineCore, s: &mut SessionState, t: &mut SessionTransaction
 
 /// 結果列の型が変わる `SELECT`・`RETURNING` は、Describe(S)・Bind の入口で固定文言の `0A000`。Execute へ進まず、行は
 /// 書かれない。再 Parse・再 Bind すれば新しい型で通る。
-// tracked: #3697
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn statements_whose_result_column_type_changed_are_rejected() {
     let cases: [(&str, &[&str]); 4] = [
@@ -311,7 +311,6 @@ const AFTER_COMMIT: [(&str, &str, [&str; 2], [D; 2]); 4] = [
 /// - INTEGER から BIGINT へ拡がる INSERT は受理され、行を書く（現状の受理。意図的な差とは記録しない）
 /// - BIGINT から TEXT は `22000`、TEXT から BIGINT は `22P02`、列の削除は `42703`。いずれも行を書かない
 /// - 列の削除は SQLSTATE が PG17（Bind で `42703`）と一致し、差は段だけ（Issue #3824 の意図的な差）
-// tracked: #3697
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
@@ -339,18 +338,34 @@ fn autocommit_after_commit_runs_a_statement_parsed_before_the_ddl() {
                 }
                 let p = p.expect("prepared");
                 ok(&core, &mut s, &mut t, ddl);
-                // DDL 済みの Tx の中では、Bind の入口で拒否される（行は書かれず、Tx は生きたまま）。
+                // DDL 済みの Tx の中（Issue #3823）。拡がる型変更（ni）と bt は Parse 時の型で再解析して受理し行を書く
+                // （後段の COMMIT の後の観測と衝突しないよう、SAVEPOINT へ戻して行を取り消す）。st は `42804`、列の削除は
+                // `42703` で Bind の入口で拒否され、行を書かない。
+                ok(&core, &mut s, &mut t, "SAVEPOINT sp_inside");
                 let inside = observe(&core, "alice", &mut s, &mut t, &p, &texts(&vals));
-                assert_eq!(inside.execute, "skipped", "{label}");
-                assert_eq!(inside.describe_s, inside.bind, "{label}");
-                assert_eq!(inside.status, "InTransaction", "{label}");
-                assert!(
-                    inside.bind.starts_with("0A000")
-                        || inside.bind.starts_with("42804")
-                        || inside.bind.starts_with("42703"),
-                    "{label}: {}",
-                    inside.bind
-                );
+                match col {
+                    "ni" | "bt" => {
+                        assert_eq!(
+                            inside,
+                            Ext::of("ok", "ok", INS1, "InTransaction"),
+                            "{label}"
+                        )
+                    }
+                    "st" => {
+                        let want = "42804: datatype mismatch: parameter $2 of type text cannot be assigned to a column of type bigint";
+                        assert_eq!(
+                            inside,
+                            Ext::of(want, want, "skipped", "InTransaction"),
+                            "{label}"
+                        )
+                    }
+                    _ => assert_eq!(
+                        inside,
+                        Ext::of(VANISHED_COLUMN, VANISHED_COLUMN, "skipped", "InTransaction"),
+                        "{label}"
+                    ),
+                }
+                ok(&core, &mut s, &mut t, "ROLLBACK TO sp_inside");
                 ok(&core, &mut s, &mut t, "COMMIT");
                 let after = observe(&core, "alice", &mut s, &mut t, &p, &texts(&vals));
                 let committed = probe_auto(
@@ -426,7 +441,6 @@ fn simple_query_after_commit_matches_the_extended_execute() {
 // ---- 巻き戻し ----
 
 /// 巻き戻しの形ごとの現状。Parse 済みの文（ALTER の前に Parse）を、巻き戻しの直後の Tx の中と、Tx の後の autocommit で流す。
-// tracked: #3697
 #[test]
 fn rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it() {
     let insert = "INSERT INTO t (id, ni) VALUES ($1, $2) USING OPERATION_ID 'o1'";
@@ -441,7 +455,7 @@ fn rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it() {
         let p = parse(&core, &s, &t, insert, &[]).expect("parse");
         ok(&core, &mut s, &mut t, alter);
         let inside = observe(&core, "alice", &mut s, &mut t, &p, &vals);
-        assert_eq!(inside, Ext::of(RI, RI, "skipped", "InTransaction"));
+        assert_eq!(inside, Ext::of("ok", "ok", INS1, "InTransaction"));
         ok(&core, &mut s, &mut t, "ROLLBACK TO sp");
         let back = observe(&core, "alice", &mut s, &mut t, &p, &vals);
         assert_eq!(back, Ext::of("ok", "ok", INS1, "InTransaction"));
@@ -451,7 +465,7 @@ fn rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it() {
             "1,NULL"
         );
     }
-    // (2) DDL より後の SAVEPOINT への ROLLBACK TO: DDL は残り、拒否のまま。
+    // (2) DDL より後の SAVEPOINT への ROLLBACK TO: DDL は残り、Parse 時の型で再解析して受理する（Issue #3823）。
     {
         let (core, _g) = world("sql3745-rewind-after");
         let (mut s, mut t) = begin(&core);
@@ -460,14 +474,14 @@ fn rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it() {
         ok(&core, &mut s, &mut t, "SAVEPOINT sp");
         ok(&core, &mut s, &mut t, "ROLLBACK TO sp");
         let inside = observe(&core, "alice", &mut s, &mut t, &p, &vals);
-        assert_eq!(inside, Ext::of(RI, RI, "skipped", "InTransaction"));
+        assert_eq!(inside, Ext::of("ok", "ok", INS1, "InTransaction"));
         ok(&core, &mut s, &mut t, "ROLLBACK");
         assert_eq!(
             probe_auto(&core, "alice", "SELECT id, ni FROM t ORDER BY id"),
             "1,NULL"
         );
     }
-    // (3) 戻した後に同じ DDL を積み直す: 拒否のまま。
+    // (3) 戻した後に同じ DDL を積み直す: 受理（Issue #3823）。
     {
         let (core, _g) = world("sql3745-rewind-restack");
         let (mut s, mut t) = begin(&core);
@@ -477,8 +491,12 @@ fn rewind_shapes_inside_the_tx_and_in_the_autocommit_after_it() {
         ok(&core, &mut s, &mut t, "ROLLBACK TO sp");
         ok(&core, &mut s, &mut t, alter);
         let inside = observe(&core, "alice", &mut s, &mut t, &p, &vals);
-        assert_eq!(inside, Ext::of(RI, RI, "skipped", "InTransaction"));
+        assert_eq!(inside, Ext::of("ok", "ok", INS1, "InTransaction"));
         ok(&core, &mut s, &mut t, "ROLLBACK");
+        assert_eq!(
+            probe_auto(&core, "alice", "SELECT id, ni FROM t ORDER BY id"),
+            "1,NULL"
+        );
     }
     // (4) ROLLBACK の後の autocommit: ALTER は取り消されたので、Parse 時と同じ型で受理され、行を書く。
     {
