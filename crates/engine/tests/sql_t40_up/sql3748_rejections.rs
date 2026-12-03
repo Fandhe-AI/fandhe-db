@@ -177,3 +177,45 @@ fn guarded_and_removed_combinations_stay_closed() {
     );
     assert_eq!(got, closed(SCHEMA_TEXT));
 }
+
+/// `current_schema()`・`current_schemas()` を内側に持つ `INSERT ... SELECT`・`EXPLAIN [ANALYZE] INSERT ... SELECT` も、
+/// 確定済みカタログの古い答えを返さないよう固定文言の `0A000` で拒否する。
+// tracked: #3700
+#[test]
+fn schema_functions_inside_insert_select_are_closed() {
+    for stmt in [
+        "INSERT INTO t (id, body) SELECT 9, current_schema()",
+        "INSERT INTO t (id, body) SELECT 9, current_schemas(false)::text",
+        "EXPLAIN INSERT INTO t (id, body) SELECT 9, current_schema()",
+        "EXPLAIN ANALYZE INSERT INTO t (id, body) SELECT 9, current_schema()",
+    ] {
+        let got = run("sql3748-fn", &["CREATE SCHEMA s"], stmt, false);
+        assert_eq!(got, closed(SCHEMA_TEXT), "{stmt}");
+    }
+}
+
+/// `guarded`・`removed` と組み合わさった Tx では、新しい SCHEMA 配下の修飾名の解決に共有 write txn を使わない
+/// （`42501` 等が出ない。固定文言の `0A000` か、確定済みカタログの `3F000` のどちらか）。
+// tracked: #3713
+#[test]
+fn guarded_and_removed_do_not_expose_the_writer_to_qualified_names() {
+    let cases: &[(&str, &[&str])] = &[
+        ("guarded", &["CREATE ROLE rg", "CREATE SCHEMA s"]),
+        (
+            "removed",
+            &[
+                "CREATE TABLE u (id BIGINT PRIMARY KEY)",
+                "ALTER TABLE u RENAME TO u2",
+                "CREATE SCHEMA s",
+            ],
+        ),
+    ];
+    for (name, prelude) in cases {
+        let got = run("sql3748-qual", prelude, "SELECT id FROM s.t", false);
+        assert!(
+            got.starts_with("0A000|") || got.starts_with("3F000|"),
+            "{name}: {got}"
+        );
+        assert!(got.ends_with("[Failed]"), "{name}: {got}");
+    }
+}
