@@ -1,25 +1,19 @@
 //! HMAC-SHA-256（RFC 2104）・HKDF-Extract/Expand（RFC 5869）・TLS 1.3 の
 //! `HKDF-Expand-Label`／`Derive-Secret`（RFC 8446 §7.1）の原始操作
-//! （TASK-228・WIRE-9・HTTP-10 ポインタ。Issue #956・親 #941）。
+//! （TASK-228・WIRE-9・HTTP-10 ポインタ）。
 //!
-//! 対象暗号スイートは `TLS_AES_128_GCM_SHA256` のみ（親 Issue #941 の方針）の
-//! ため、ハッシュ関数は SHA-256（[`engine::crypto::sha256`]）に固定する。
-//! SHA-256 の実体は SCRAM-SHA-256 認証（Issue #940・WIRE-18）が engine の
-//! 公開 API へ切り出し済みのものをそのまま再利用し、本モジュールが独自の
-//! SHA-256 実装を持つことはない。ここでは原始操作のみを置き、TLS 1.3 の
-//! 鍵スケジュール本体（Early/Handshake/Master secret の遷移・traffic
-//! secret／key／iv の導出）は [`super::key_schedule`] が担う。
+//! 対象暗号スイートは `TLS_AES_128_GCM_SHA256` のみのため、ハッシュは SHA-256
+//! （[`engine::crypto::sha256`]。SCRAM-SHA-256 認証と共有）に固定し、独自実装は持たない。
+//! 鍵スケジュール本体（secret の遷移・traffic secret／key／iv の導出）は [`super::key_schedule`]。
 //!
 //! 定数時間性の設計:
-//! - ラウンド数・ブロック数・出力長はすべて呼び出し時点で確定する公開値
-//!   （鍵長・データ長・`L`）であり、秘密値のビットに依存する分岐・ループ回数は
-//!   持たない。
-//! - 秘密値どうしの比較は [`ct_eq`] に集約する。GCM のタグ検証（#958）と
-//!   Finished の verify_data 検証（#964）の双方がこの関数を共有し、
-//!   モジュールごとに独立した定数時間比較を持たない。
-//! - 秘密値の保持型 [`Secret32`] は Drop 時に best-effort でゼロ化するが、
-//!   `unsafe`（`write_volatile` 等）を使わないため最適化により消去が省略され
-//!   ない保証はない（[`super::x25519::SharedSecret`] と同じ限界）。
+//! - ラウンド数・ブロック数・出力長はすべて呼び出し時点で確定する公開値（鍵長・データ長・`L`）
+//!   で、秘密値のビットに依存する分岐・ループ回数は持たない。
+//! - 秘密値どうしの比較は [`ct_eq`] に集約する。GCM のタグ検証と Finished の verify_data 検証が
+//!   この関数を共有し、モジュールごとに独立した定数時間比較を持たない。
+//! - 秘密値の保持型 [`Secret32`] は Drop 時に best-effort でゼロ化するが、`unsafe`
+//!   （`write_volatile` 等）を使わないため最適化により消去が省略されない保証はない
+//!   （[`super::x25519::SharedSecret`] と同じ限界）。
 
 use engine::crypto::sha256::{digest, Sha256};
 use std::fmt;
