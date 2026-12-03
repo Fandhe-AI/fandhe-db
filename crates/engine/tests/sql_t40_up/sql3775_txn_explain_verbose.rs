@@ -211,7 +211,7 @@ fn unwired_forms_stay_fixed_0a000_without_leaking() {
             ],
             "EXPLAIN (VERBOSE) SELECT id FROM u",
         ),
-        // 結合系 DML。
+        // 結合系 DML。tracked: #3694
         (
             &["ALTER TABLE t ADD COLUMN extra TEXT"],
             "EXPLAIN (VERBOSE) UPDATE t SET n = 1 FROM u WHERE t.id = u.id",

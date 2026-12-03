@@ -5,7 +5,7 @@
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
 //! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3828 で受理する（Describe は
 //! 重ね見で列を導く）。トリガの発火は Issue #3980 で受理した（`sql3980_delete_using_triggers` と、本ファイルの比較）。残る拒否（ビュー・removed・
-//! SCHEMA・guarded・EXPLAIN）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
+//! SCHEMA・guarded）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
 
@@ -628,20 +628,6 @@ fn forms_that_stay_rejected_after_ddl() {
             Some(SCHEMA_MSG),
         ),
         ("guarded", &[], "CREATE ROLE rx", del, Some(GUARDED_MSG)),
-        (
-            "explain",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN DELETE FROM t USING u WHERE t.id = u.id",
-            None,
-        ),
-        (
-            "explain-analyze",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN ANALYZE DELETE FROM t USING u WHERE t.id = u.id",
-            None,
-        ),
         (
             "plpgsql-block",
             &[],

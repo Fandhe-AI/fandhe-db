@@ -255,7 +255,8 @@ fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTabl
 /// 結線済みの形（`EngineCore::execute_explain_in_writer`・`run_insert_explain`・`run_explain_dml` の `Writer` 経路）だけを
 /// 列挙する。呼び出し元（[`check_post_ddl_statement`]）が `!removed && !schema_changed`（2 つの印の和。#3726）を別に要求する。結線していない形は
 /// `false`（`0A000`。fail-closed）:
-/// - `UPDATE ... FROM`・`DELETE ... USING`（受け皿は #3694）・`MERGE`（#3533。独自の read txn を開く）
+/// - `MERGE`（#3778。独自の read txn を開く）・`EXPLAIN (VERBOSE)` の結合形（#3694）。素の `EXPLAIN [ANALYZE]` の
+///   `UPDATE ... FROM`・`DELETE ... USING` は実表 source のみ Issue #3777 で受理する
 /// - ビュー・matview を含む形（#3769）
 /// - 具体化経路・再帰 CTE・CTE／派生表を入力にする JOIN の `EXPLAIN (VERBOSE)`（#3776 の対象外。受け皿は #3694）
 ///
@@ -326,7 +327,17 @@ fn explain_allowed_after_ddl_inner(
     use crate::sql::explain_dml::ExplainDml;
     use crate::sql::insert_explain::ExplainInsertTarget;
     let target_ok = |t: &crate::sql::allowlist::ExplainTarget| explain_target_allowed(t, analyze);
-    let dml_ok = |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
+    // Issue #3777: 素の `EXPLAIN`・`EXPLAIN ANALYZE` は結合形（実表 source のみ）も受理する。`EXPLAIN (VERBOSE)` は
+    // `verbose_lines` が確定済みカタログを読むため述語形だけ（`dml_verbose_ok`。受け皿は #3694）。
+    let dml_ok = |d: &ExplainDml| match d {
+        ExplainDml::Update(_) | ExplainDml::Delete(_) => true,
+        ExplainDml::UpdateFrom(v) => dml_sources_are_tables(&v.sources),
+        ExplainDml::DeleteUsing(v) => dml_sources_are_tables(&v.sources),
+        // `EXPLAIN MERGE` の受け皿は #3778。
+        ExplainDml::Merge(_) => false,
+    };
+    let dml_verbose_ok =
+        |d: &ExplainDml| matches!(d, ExplainDml::Update(_) | ExplainDml::Delete(_));
     // Issue #3722: `INSERT ... SELECT` は内側 SELECT が本体と同じ許可判定を通る形だけ受理する。
     let insert_ok = |t: &ExplainInsertTarget, analyze: bool| match t {
         ExplainInsertTarget::Values(_) => true,
@@ -355,7 +366,7 @@ fn explain_allowed_after_ddl_inner(
                     && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
                     && !explain_target_is_cte_route(t)
             }
-            ParsedSql::ExplainDml(d) => dml_ok(d),
+            ParsedSql::ExplainDml(d) => dml_verbose_ok(d),
             _ => false,
         },
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
