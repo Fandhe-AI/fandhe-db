@@ -1,43 +1,22 @@
-//! `--search-engine` opt-in（Issue #656）の wire 経由・実行契約検証
-//! （in-process。生バイトクライアント）。
+//! `--search-engine` opt-in（Issue #656）・`--hnsw-*` 探索パラメータ opt-in（Issue #657）の wire 経由・実行契約検証（in-process。生バイトクライアント）。
 //!
-//! `crates/wire-server/src/search_engine_opt.rs` が閉じた語彙 4 値
-//! （`default`／`hnsw`／`hnsw_f16`／`hnsw_i8`）から
-//! `engine::search_engine::SearchEngineKind` を解決する経路そのものは
-//! `crates/wire-server/src/main.rs` の `#[cfg(test)]`（`resolve_search_engine`）
-//! が固定する。本ファイルは、その解決結果を `EngineCore::from_storage`／
-//! `from_storage_with_engine` で構築した `EngineCore` へ実際に渡したときの
-//! **wire 経由の観測結果** に絞って固定する:
+//! 閉じた語彙 4 値の解決（`crates/wire-server/src/main.rs` の `resolve_search_engine`）は
+//! main.rs の `#[cfg(test)]` が固定する。本ファイルは解決結果を `EngineCore` へ渡したときの
+//! **wire 経由の観測結果** を固定する。production の `search_engine_opt::parse`／
+//! `to_engine_kind_with` を直接呼び、untrusted 入力の唯一の検証入口
+//! （`ValidatedHnswParams::new` 等）を迂回しない。CLI 引数パース・起動可否は
+//! `tests/wire_search_engine_cli.rs` が担う。
 //!
-//! - R4: 選択結果が `EXPLAIN` の `engine:`／`hnsw_params:` 行（Issue #411）と
-//!   一致すること（`tests/wire_explain.rs::
-//!   explain_reports_hnsw_engine_and_full_visible_ann_plan` と同型の構成を
-//!   4 エンジン分へ拡張する）
-//! - R5: RLS 相当のテナント境界が選択エンジンによらず不変であること
-//!   （3 テナント・`Public`/`Private` 混在コーパスで、他テナントの `Private`
-//!   行の非漏えい・自テナントの `Private` 行の可視（RLS-11・TASK-195・
-//!   read-your-writes）・3 テナントの Public 可視結果一致・HNSW opt-in 3 種は
-//!   非 vacuous な索引構築（`hnsw_index_cache_stats()`）まで固定する）
+//! - R4: 選択結果が `EXPLAIN` の `engine:`／`hnsw_params:` 行（Issue #411）と一致する。
+//!   `--hnsw-*` 指定時も `hnsw_params:` 行は `sparse_visited_max=` のみ反映し、
+//!   `full_scan_ratio`／`acorn_max_visible_ratio` の値・キー名は出力に現れない
+//!   （テナント存在情報の非露出方針）
+//! - R5: RLS 相当のテナント境界が選択エンジン・`--hnsw-*` 指定によらず不変である
+//!   （3 テナント・`Public`/`Private` 混在コーパスで他テナントの `Private` 行の非漏えい・
+//!   自テナントの `Private` 行の可視〔RLS-11・read-your-writes〕・Public 可視結果の一致・
+//!   HNSW opt-in 3 種の非 vacuous な索引構築〔`hnsw_index_cache_stats()`〕）
 //!
-//! Issue #657（フィルタ付き ANN の探索パラメータ opt-in 露出）分:
-//!
-//! - R4 拡張: `--hnsw-*` 探索パラメータ opt-in（`full_scan_ratio`／
-//!   `acorn_max_visible_ratio`／`sparse_visited_max`）を指定しても
-//!   `EXPLAIN` の `hnsw_params:` 行は `sparse_visited_max=` のみ反映し
-//!   `full_scan_ratio`／`acorn_max_visible_ratio` の値・キー名は一切出力へ
-//!   現れないこと（Issue #411 のテナント存在情報非露出方針の維持を機械的に
-//!   固定する）
-//! - R5 拡張: `--hnsw-*` チューニング指定時も RLS 境界・非 vacuous な索引構築
-//!   が不変であること
-//!
-//! `EXPLAIN` は `USING PLAN` 形のみ受理する契約（`sql::allowlist`）のため、
-//! 決定的スタブ `LlmClient` を注入する（`wire_explain.rs` と同じ構成）。
-//! バイナリ子プロセス経由の CLI 引数パース・起動可否は
-//! `tests/wire_search_engine_cli.rs` が担う。本ファイルは production の
-//! `search_engine_opt::parse`／`to_engine_kind_with`（`main.rs::
-//! resolve_search_engine` と同じ経路）を直接呼び、untrusted 入力の唯一の
-//! 検証入口（`ValidatedHnswParams::new`・`with_full_scan_ratio`・
-//! `with_acorn_max_visible_ratio`）を迂回しない。
+//! `EXPLAIN` は `USING PLAN` 形のみ受理する契約（`sql::allowlist`）のため、決定的スタブ `LlmClient` を注入する（`wire_explain.rs` と同じ構成）。
 
 use crate::common;
 

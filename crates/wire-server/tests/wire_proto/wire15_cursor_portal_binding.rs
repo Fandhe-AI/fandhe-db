@@ -2,9 +2,7 @@
 //! portal が中断保持（`PortalState::Suspended`）へ回った場合に、その後の
 //! `CLOSE`／`COMMIT`／`ROLLBACK`（いずれも同一 Sync サイクル内。named portal
 //! は Sync でのみ破棄されるため、Sync を跨がなければ生き残る）を挟んでから
-//! 再 Execute しても、保持済みの行を送出しないことを固定する
-//! （PR #1049 レビュー指摘・codex P1「終了したカーソルの FETCH portal から
-//! 行を送出できる」の回帰防止）。
+//! 再 Execute しても、保持済みの行を送出しないことを固定する。
 //!
 //! `wire942_extended_transaction.rs`（トランザクション期限切れ後の portal
 //! 拒否）・`wire11_bind_execute_sync.rs`（`max_rows` 分割送出）と同じ流儀
@@ -162,8 +160,7 @@ fn assert_resume_rejected_without_leaking_rows(stream: &mut std::net::TcpStream)
 }
 
 /// `CLOSE c` を挟んでから中断保持中の `pf`（`FETCH ... FROM c`）を再 Execute
-/// しても、`CLOSE` 後の行は一切送出されない（PR #1049 レビュー指摘の再現
-/// 条件そのもの）。
+/// しても、`CLOSE` 後の行は一切送出されない。
 #[test]
 fn suspended_fetch_portal_is_rejected_after_cursor_close() {
     let (core, _guard) = new_core_with_documents_table();
@@ -258,7 +255,7 @@ fn suspended_fetch_portal_is_rejected_after_cursor_redeclare_with_same_name() {
 }
 
 /// 対照: `CLOSE`／`COMMIT`／`ROLLBACK` を挟まなければ、中断保持中の `pf` は
-/// 従来どおり残り行を正しく送出できる（上記の拒否が過剰でないことの確認）。
+/// 残り行を正しく送出できる（上記の拒否が過剰でないことの確認）。
 #[test]
 fn suspended_fetch_portal_still_resumes_without_intervening_close_or_commit() {
     let (core, _guard) = new_core_with_documents_table();
@@ -375,8 +372,7 @@ fn suspended_fetch_portal_resumes_after_rollback_to_for_older_cursor() {
     simple_ok(&mut stream, "ROLLBACK", "ROLLBACK");
 }
 
-// --- 完了済み（Done）FETCH portal の再 Execute（PR #1049 レビュー指摘 Cursor
-// Bugbot Low の回帰防止） ------------------------------------------------------
+// --- 完了済み（Done）FETCH portal の再 Execute ------------------------------------------------------
 //
 // 束縛検証は保持行を送出し得る `Suspended` のみが対象。全行送出済みの `Done`
 // portal は `CLOSE`／`COMMIT`／`ROLLBACK` を挟んでも、`FETCH` 以外の portal と
@@ -483,7 +479,7 @@ fn done_fetch_portal_replays_completion_after_rollback() {
     assert_done_replay_resends_tag_only(&mut stream, &tag);
 }
 
-// --- FETCH の応答生成失敗後に行を飛ばさない（PR #1049 レビュー指摘 codex P1） ---
+// --- FETCH の応答生成失敗後に行を飛ばさない ---
 
 /// `ErrorResponse`（'E'）を読み、SQLSTATE（`C` フィールド）を返す。
 fn read_error_sqlstate(stream: &mut std::net::TcpStream) -> String {
@@ -628,7 +624,7 @@ fn suspended_fetch_portal_resumes_across_sync_inside_transaction() {
     assert_eq!(kind, b'Z');
 }
 
-/// Sync を越えた `FETCH` portal でも、Sync 後に `CLOSE c` を挟めば従来どおり
+/// Sync を越えた `FETCH` portal でも、Sync 後に `CLOSE c` を挟めば
 /// `34000` で拒否され、行は送出されない（世代・識別子の照合を維持）。
 #[test]
 fn fetch_portal_kept_across_sync_is_rejected_after_cursor_close() {
@@ -652,7 +648,7 @@ fn fetch_portal_kept_across_sync_is_rejected_after_cursor_close() {
 
 // --- writer 取得前後のカーソルのスナップショット（Issue #2411。WIRE-15・SQL-19・SQL-31） ---
 
-/// WIRE-15（2026-10-16 改訂注記）・SQL-19・SQL-31・Issue #2411: writer 取得後に宣言したカーソルを
+/// WIRE-15 改訂注記・SQL-19・SQL-31・Issue #2411: writer 取得後に宣言したカーソルを
 /// 拡張クエリの portal で `max_rows` 分割して払い出しても、行集合は取得時点の最新の確定状態
 /// （他接続の commit）に自分の未 commit 変更を加えたものになる。
 #[test]

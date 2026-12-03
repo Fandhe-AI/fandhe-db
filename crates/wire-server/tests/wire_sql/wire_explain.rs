@@ -119,7 +119,7 @@ fn explain_returns_query_plan_column_and_expected_rows() {
         "mode_source: default",
         // Issue #411: `new_core_with_docs_table` は `EngineCore::from_storage`
         // （provider 直接注入・`kind` 不明）経由のため `engine: (custom_provider)`。
-        // codex-review P1 指摘対応（PR #437）: 実行方式を判別できないため
+        // 実行方式を判別できないため
         // `ann_plan:` も `unknown_custom_provider`。
         "engine: (custom_provider)",
         "ann_plan: unknown_custom_provider",

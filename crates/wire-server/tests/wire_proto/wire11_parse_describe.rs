@@ -1,24 +1,19 @@
 //! 拡張クエリプロトコルの Parse（'P'）・Describe（'D' 種別 S・P）の結合テスト
 //! （Issue #933・#934・TASK-71・WIRE-11。`crate::extended_query` が受理する経路）。
 //!
-//! `engine: None`（`handle_connection_bounded` 経由の後方互換パス）での
-//! Parse・Describe が従来どおり `0A000` + 切断のまま（`crate::extended_query`
-//! に到達しない）ことは `tests/wire_extended_query.rs` が担う。本ファイルは
-//! engine 接続済みの経路（`accept_loop_with_engine`）を対象にする。
+//! `engine: None`（`handle_connection_bounded` 経由の後方互換パス）での Parse・Describe は
+//! `0A000` + 切断のまま（`crate::extended_query` に到達しない）で、`tests/wire_extended_query.rs`
+//! が担う。本ファイルは engine 接続済みの経路（`accept_loop_with_engine`）を対象にする。
 //!
-//! `Describe` が返す `RowDescription` が、同一 SQL を簡易クエリ（'Q'）で実行
-//! した場合の `RowDescription` と列名が一致すること（受け入れ条件 3）と、
-//! Parse／Describe が実行を伴わない（受け入れ条件 1・簡易クエリ経路の挙動が
-//! 不変であること。受け入れ条件 4）を検証する。
+//! `Describe` が返す `RowDescription` が、同一 SQL を簡易クエリ（'Q'）で実行した場合の
+//! `RowDescription` と列名が一致すること（受け入れ条件 3）と、Parse／Describe が実行を伴わない
+//! （受け入れ条件 1・簡易クエリ経路の挙動が不変であること。受け入れ条件 4）を検証する。
 //!
-//! Issue #934 で Bind／Execute／Sync／Close／Flush が受理されるようになった
-//! ことに伴い、Parse／Describe のエラーはもはや接続を閉じず、ErrorResponse
-//! 送出後は Sync（'S'）まで後続メッセージを読み捨てて `ReadyForQuery` を
-//! 返す「同期回復」へ収束する（`crate::extended_query` モジュールドキュメント
-//! 「エラー後の同期回復」節）。本ファイルの `*_and_recovers` 系テストは
-//! [`assert_error_then_recovers`] でこの契約を固定する。Bind／Execute／
-//! Sync／Close／Flush 自体の受理・実行契約は `tests/wire11_bind_execute_sync.rs`
-//! が担う。
+//! Parse／Describe のエラーは接続を閉じず、ErrorResponse 送出後は Sync（'S'）まで後続メッセージを
+//! 読み捨てて `ReadyForQuery` を返す「同期回復」へ収束する（`crate::extended_query`
+//! モジュールドキュメント「エラー後の同期回復」節）。`*_and_recovers` 系テストは
+//! [`assert_error_then_recovers`] でこの契約を固定する。Bind／Execute／Sync／Close／Flush
+//! 自体の受理・実行契約は `tests/wire11_bind_execute_sync.rs` が担う。
 
 use crate::common;
 
@@ -389,7 +384,7 @@ fn parse_with_declared_param_types_is_accepted_and_echoed() {
 }
 
 /// 空文の Parse でも、型宣言 1 個以上は過剰宣言として `08P01`（fail-closed）。
-/// 宣言 0 個は従来どおり成功する。
+/// 宣言 0 個は成功する。
 #[test]
 fn parse_of_empty_query_with_declared_param_types_returns_08p01_and_recovers() {
     let (core, _guard) = new_core_with_documents_table();

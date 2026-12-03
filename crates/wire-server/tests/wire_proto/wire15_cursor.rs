@@ -212,7 +212,7 @@ fn wire15_cursor_statements_outside_transaction_are_rejected() {
     read_ready_for_query(&mut stream);
 }
 
-/// PR #1049 レビュー指摘（P1）の wire 経由回帰: トランザクション外の
+/// wire 経由: トランザクション外の
 /// `DECLARE` は、内側 SELECT が存在しないテーブルを指していても `25P01` を
 /// 返す（テーブル存在確認〔`UndefinedTable`〕がトランザクション状態の判定
 /// より先に走ってはならない）。
@@ -608,7 +608,7 @@ fn fetch_all(stream: &mut std::net::TcpStream, cursor: &str) -> (Vec<String>, St
     (ids, tag)
 }
 
-/// WIRE-15（2026-10-16 改訂注記）・SQL-19・SQL-31・Issue #2411: 読み取りだけの区間（writer 取得前）に
+/// WIRE-15 改訂注記・SQL-19・SQL-31・Issue #2411: 読み取りだけの区間（writer 取得前）に
 /// 宣言したカーソルは `BEGIN` 時点の行集合で確定し、`BEGIN` 後・`DECLARE` 前に他接続が commit した
 /// 行を含まない。
 #[test]
@@ -1367,7 +1367,7 @@ fn wire27_rollback_to_keeps_older_scroll_cursor_and_closes_newer_one() {
 }
 
 /// 区切り語必須の拒否の ErrorResponse のメッセージは main と同じ（Issue #3556）。区切り語を省いても
-/// 受理されない形（引用付き識別子・余剰トークン）の文言が従来のまま。
+/// 受理されない形（引用付き識別子・余剰トークン）の文言が main と同じ。
 #[test]
 fn wire27_rejected_delimiter_forms_keep_main_error_messages() {
     let (core, _guard) = new_core_with_rows();

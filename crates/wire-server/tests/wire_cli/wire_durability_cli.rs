@@ -1,28 +1,21 @@
 //! `--durability` opt-in（Issue #850）をバイナリ子プロセスとして起動し、
 //! CLI 引数の受理・拒否（fail-closed）・既定不変・起動ログ警告を外形的に
-//! 検証する結合テスト。
-//!
-//! `tests/wire_search_engine_cli.rs`（Issue #656）・
-//! `tests/wire_fault_injection_cli.rs`（Issue #705）と同じ流儀（実バイナリを
-//! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、stderr の
-//! `listening on` 行または非 0 終了・エラーメッセージを外形的に確認する）。
+//! 検証する結合テスト。実バイナリを `Command::new(env!("CARGO_BIN_EXE_wire-server"))`
+//! で起動し、stderr の `listening on` 行または非 0 終了・エラーメッセージを
+//! 確認する（`tests/wire_search_engine_cli.rs` と同じ流儀）。
 //!
 //! - R1: `immediate`／`none` のいずれも `listening on` に到達すること
 //! - R2: 未指定と `--durability immediate` の 2 プロセスで、同一 C1 クエリの
 //!   受信バイト列（`RowDescription`〜`ReadyForQuery`）が完全一致すること
-//!   （既定経路がコード上も無変更であることの実測面の裏付け）
 //! - R3: 不正値・値欠落・重複指定は非 0 終了・stderr に `--durability` を
 //!   含む説明が出ること
 //! - R4: `--durability none` のみ起動ログに `WARNING` を含む行が出現し、
 //!   未指定・`--durability immediate` では出現しないこと
 //! - R5: `--durability none --search-engine hnsw` の組合せでも
-//!   `listening on` に到達すること（非既定 durability × ANN opt-in の
-//!   組合せセルが動作することの外形確認）
+//!   `listening on` に到達すること
 //!
-//! `Storage::write_txn_creations`（engine クレート `#[cfg(test)]` 限定）が
-//! 実際に fsync 相当を省略したかどうかの非 vacuous な実測は本ファイルの対象
-//! 外（wire-server 側からは観測できない。durability 別の性能実測は別 Issue の
-//! 担当）。
+//! fsync 相当の省略自体（`Storage::write_txn_creations`、engine クレートの
+//! `#[cfg(test)]` 限定）は wire-server 側から観測できず、本ファイルの対象外。
 
 use crate::common;
 

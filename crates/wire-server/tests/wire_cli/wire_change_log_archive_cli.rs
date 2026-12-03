@@ -352,7 +352,7 @@ fn recover14_startup_sweeps_stale_archive_temp_names_only() {
     }
 }
 
-/// Issue #3094（Codex P1）: 通常起動の `--db`・`--users` に予約名（掃除が消す一時名の形式）を渡すと、
+/// 通常起動の `--db`・`--users` に予約名（掃除が消す一時名の形式）を渡すと、
 /// 新規・既存・シンボリックリンク経由のいずれでも終了コード 2 で拒否され、何も作られず既存の中身も変わらない。
 #[test]
 fn recover14_normal_startup_rejects_reserved_names_for_persistent_files() {

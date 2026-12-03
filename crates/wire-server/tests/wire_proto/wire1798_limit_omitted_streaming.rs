@@ -263,7 +263,7 @@ fn client_disconnect_during_scan_releases_the_slot() {
 }
 
 /// 切断（ベストエフォート）: Execute と Sync を続けて送り、未読の Sync を残したまま閉じても
-/// 接続スロットが返る（未読バイトがあっても FIN を検出する。Issue #1798 の Codex P1）。
+/// 接続スロットが返る（未読バイトがあっても FIN を検出する）。
 #[test]
 fn pipelined_execute_sync_then_disconnect_releases_the_slot() {
     let (core, _g) = new_core("wire1798-disconnect-pipelined", 100_000);

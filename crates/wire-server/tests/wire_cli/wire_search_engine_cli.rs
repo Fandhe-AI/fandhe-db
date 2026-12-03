@@ -1,39 +1,22 @@
-//! `--search-engine` opt-in（Issue #656）をバイナリ子プロセスとして起動し、
-//! CLI 引数の受理・拒否（fail-closed）を外形的に検証する結合テスト。
+//! `--search-engine` opt-in（Issue #656）と `--hnsw-*` 探索パラメータ opt-in（Issue #657）を
+//! バイナリ子プロセスとして起動し、CLI 引数の受理・拒否（fail-closed）を外形的に検証する
+//! 結合テスト（`tests/wire7_bind_guard.rs` と同じ流儀。stderr の `listening on` 行または
+//! 非 0 終了・エラーメッセージを確認する）。
 //!
-//! `tests/wire7_bind_guard.rs`（TASK-70・WIRE-7）・
-//! `tests/three_client_e2e.rs::spawn_wire_server` と同じ流儀（実バイナリを
-//! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、stderr の
-//! `listening on` 行または非 0 終了・エラーメッセージを外形的に確認する）。
+//! `EXPLAIN` の `engine:`／`hnsw_params:` 行はクエリプランナー注入（実 Ollama 前提）が必須で
+//! CLI からは検証できないため、R4 の wire 経由観測は `tests/wire_search_engine_opt.rs`
+//! （in-process。決定的スタブ `LlmClient`）が担う。
 //!
-//! `EXPLAIN`（Issue #411 の `engine:`／`hnsw_params:` 行）はクエリプランナー
-//! 注入（`--planner-endpoint`／`--planner-model`。TASK-117）が必須で、実
-//! Ollama 前提の CLI からは検証できないため、R4 の wire 経由観測は
-//! `tests/wire_search_engine_opt.rs`（in-process。決定的スタブ `LlmClient`）が
-//! 担う。本ファイルは:
-//!
-//! - R1: 4 トークン（`default`／`hnsw`／`hnsw_f16`／`hnsw_i8`）いずれも
-//!   `listening on` に到達すること
-//! - R2: 未指定と `--search-engine default` の 2 プロセスで、同一 C1 クエリの
-//!   受信バイト列（`RowDescription`〜`ReadyForQuery`）が完全一致すること
-//!   （既定経路がコード上も無変更であることの実測面の裏付け）
-//! - R3: 不正値・値欠落・重複指定は非 0 終了・stderr に `--search-engine` を
-//!   含む説明が出ること
-//!
-//! に加え、Issue #657（フィルタ付き ANN の探索パラメータ opt-in 露出）分の
-//!
-//! - R6: `--hnsw-full-scan-ratio`／`--hnsw-acorn-max-visible-ratio`／
-//!   `--hnsw-sparse-visited-max` を正常値で指定した 3 エンジントークンいずれも
-//!   `listening on` に到達すること
-//! - R7: 値欠落・形状不正・意味不正・重複指定・D1（`--search-engine`
-//!   未指定／`default` との組合せ）はいずれも非 0 終了・該当フラグ名を含む
-//!   stderr が出ること
-//! - R8: `--search-engine hnsw` 単独と、既定値を明示した
-//!   `--hnsw-full-scan-ratio 1/10 --hnsw-sparse-visited-max 0` を加えた
-//!   プロセスとで、同一 C1 クエリの受信バイト列が完全一致すること
-//!   （未指定＝既定値の裏付け）
-//!
-//! を固定する。
+//! - R1: 4 トークン（`default`／`hnsw`／`hnsw_f16`／`hnsw_i8`）いずれも `listening on` に到達すること
+//! - R2: 未指定と `--search-engine default` の 2 プロセスで、同一 C1 クエリの受信バイト列
+//!   （`RowDescription`〜`ReadyForQuery`）が完全一致すること
+//! - R3: 不正値・値欠落・重複指定は非 0 終了・stderr に `--search-engine` を含む説明が出ること
+//! - R6: `--hnsw-full-scan-ratio`／`--hnsw-acorn-max-visible-ratio`／`--hnsw-sparse-visited-max` を
+//!   正常値で指定した 3 エンジントークンいずれも `listening on` に到達すること
+//! - R7: 値欠落・形状不正・意味不正・重複指定・D1（`--search-engine` 未指定／`default` との組合せ）は
+//!   非 0 終了・該当フラグ名を含む stderr が出ること
+//! - R8: `--search-engine hnsw` 単独と、既定値を明示した `--hnsw-full-scan-ratio 1/10
+//!   --hnsw-sparse-visited-max 0` 付きとで、同一 C1 クエリの受信バイト列が完全一致すること
 
 use crate::common;
 

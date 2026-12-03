@@ -1138,7 +1138,7 @@ fn intermediate_spki_algorithm_identifier_with_trailing_excess_element_is_reject
     // parameters を超える余剰の 2 個目の要素を付けた不正な形。葉証明書側の
     // Ed25519 判定（OID 完全一致・parameters 不在）は index 0 にしか
     // 適用されないため、この不正な形が中間証明書側でも構造検査自体で
-    // 拒否されることを固定する（Issue #963 レビュー指摘）。
+    // 拒否されることを固定する。
     let leaf_der = build_ed25519_leaf_certificate_der(
         &RFC8410_10_1_ED25519_PUBLIC_KEY,
         "160801121924Z",
@@ -1236,7 +1236,7 @@ fn intermediate_spki_algorithm_identifier_with_truncated_oid_is_rejected() {
 #[test]
 fn issuer_name_with_primitive_set_is_rejected() {
     // issuer Name 内の RDN を表す SET（0x31）を primitive の 0x11 へ
-    // 置き換えた不正 DER（PR #1036 codex-review P1 指摘その 1）。
+    // 置き換えた不正 DER。
     // DER は SEQUENCE／SET を常に constructed で符号化することを要求する。
     let issuer_with_primitive_set = sequence(&[&tlv(0x11, &[])]);
 
@@ -1279,10 +1279,9 @@ fn issuer_name_with_primitive_set_is_rejected() {
 #[test]
 fn subject_name_with_rdn_encoded_as_sequence_instead_of_set_is_rejected() {
     // RDNSequence の要素（RelativeDistinguishedName）が SET（0x31）ではなく
-    // SEQUENCE（0x30）で符号化された不正な subject Name
-    // （PR #1036 codex-review P1 指摘その 2。generic な DER 構造検証だけでは
-    // universal 型の primitive/constructed 制約しか見ないため、この
-    // タグ固有の構造違反は見逃されていた）。
+    // SEQUENCE（0x30）で符号化された不正な subject Name。generic な DER
+    // 構造検証は universal 型の primitive/constructed 制約しか見ないため、この
+    // タグ固有の構造違反は専用の検査で拒否する。
     let attribute_type_and_value = sequence(&[&tlv(0x06, &OID_ED25519_BYTES), &tlv(0x05, &[])]);
     let subject_with_rdn_as_sequence = sequence(&[&attribute_type_and_value]);
 
@@ -1325,7 +1324,7 @@ fn subject_name_with_rdn_encoded_as_sequence_instead_of_set_is_rejected() {
 #[test]
 fn extensions_wrapper_with_trailing_data_is_rejected() {
     // extensions [3] EXPLICIT の中身が Extensions（SEQUENCE）1 個の後に
-    // 余剰バイトを持つ不正 DER（PR #1036 codex-review P1 指摘その 2）。
+    // 余剰バイトを持つ不正 DER。
     let extension = sequence(&[&tlv(0x06, &[0x55, 0x1d, 0x0f]), &tlv(0x04, &[0x00])]);
     let extensions_seq = sequence(&[&extension]);
     let mut extensions_wrapper_value = extensions_seq.clone();
@@ -1371,7 +1370,7 @@ fn extensions_wrapper_with_trailing_data_is_rejected() {
 
 /// テスト専用: issuer／subject Name と任意の extensions `[3]` フィールドを
 /// 差し替えた Ed25519 葉証明書の DER を手組みする（RDN の SET OF 順序・
-/// Extension 構文の回帰テスト用。PR #1036 codex-review P1 指摘）。
+/// Extension 構文の回帰テスト用）。
 fn build_ed25519_leaf_with_names_and_extensions(
     issuer: &[u8],
     subject: &[u8],
@@ -1488,8 +1487,7 @@ fn extensions_with_valid_extension_syntax_are_accepted() {
 #[test]
 fn extension_with_invalid_internal_syntax_is_rejected() {
     // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
-    // extnValue OCTET STRING } に反する各形状（PR #1036 codex-review P1
-    // 指摘: 従来は各要素が SEQUENCE であることしか見ていなかった）。
+    // extnValue OCTET STRING } に反する各形状。
     let extn_value = octet_string_extn_value();
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("empty extension", Vec::new()),
@@ -1588,8 +1586,7 @@ fn multi_valued_rdn_in_der_ascending_order_is_accepted() {
 
 #[test]
 fn multi_valued_rdn_in_descending_order_is_rejected() {
-    // 上と同じ 2 要素を逆順（降順）に並べた非正規 BER（PR #1036
-    // codex-review P1 指摘: SET OF の DER 順序を検査していなかった）。
+    // 上と同じ 2 要素を逆順（降順）に並べた非正規 BER（SET OF の DER 順序違反）。
     let cn = attribute_type_and_value(0x03, "a");
     let org = attribute_type_and_value(0x0a, "a");
     let reversed = sequence(&[&tlv(0x31, &[org.as_slice(), &cn].concat())]);
@@ -1671,9 +1668,7 @@ fn leaf_and_intermediate_result(
 
 #[test]
 fn intermediate_spki_bit_string_with_invalid_shape_is_rejected() {
-    // 中間証明書（index 1）の SPKI BIT STRING の形状違反（PR #1036
-    // codex-review P1 指摘: 従来は葉の check_leaf_public_key だけが検査して
-    // いたため、中間ではこれらが from_der_chain を通過していた）。DER 形状の
+    // 中間証明書（index 1）の SPKI BIT STRING の形状違反。DER 形状の
     // 違反は構造検証（全階層の BIT STRING 正規形検査）で Malformed、DER と
     // しては正当だが鍵の内容が 0 バイトのものは InvalidPublicKey になる。
     let cases: [(&str, Vec<u8>, X509Error); 5] = [
@@ -1778,7 +1773,7 @@ fn leaf_spki_bit_string_with_invalid_shape_is_rejected_as_invalid_public_key() {
 #[test]
 fn empty_issuer_name_is_rejected_and_empty_subject_is_accepted() {
     // RFC 5280 §4.1.2.4: issuer は空でない DN を含まなければならない
-    // （PR #1036 codex-review P1 指摘: 従来は RDN 0 個の issuer を受理していた）。
+    // （RDN 0 個の issuer は拒否する）。
     assert_leaf_rejected_as_malformed(build_ed25519_leaf_with_names_and_extensions(
         &empty_name(),
         &empty_name(),
@@ -1861,7 +1856,7 @@ fn duplicate_extension_ids_are_rejected() {
 fn constructed_only_universal_type_in_name_value_follows_x690() {
     // AttributeTypeAndValue の value（ANY）に EXTERNAL（tag 8）を置く。
     // X.690 上 EXTERNAL は constructed 必須のため、constructed（0x28）は
-    // 受理し primitive（0x08）は拒否する（PR #1036 codex-review P2 指摘）。
+    // 受理し primitive（0x08）は拒否する。
     let name_with_value = |value: &[u8]| {
         let atv = sequence(&[&tlv(0x06, &[0x55, 0x04, 0x03]), value]);
         sequence(&[&tlv(0x31, &atv)])
@@ -1941,8 +1936,7 @@ fn build_leaf_with_signature_algorithm(algorithm: &[u8]) -> Vec<u8> {
 #[test]
 fn non_canonical_bit_string_in_algorithm_parameters_is_rejected() {
     // AlgorithmIdentifier の parameters（ANY。意味は解釈しない）に置いた
-    // BIT STRING も DER の正規形で検査する（PR #1036 codex-review P1 指摘:
-    // `03 02 08 00`〔未使用ビット数 8〕が受理されていた）。
+    // BIT STRING も DER の正規形で検査する（`03 02 08 00`〔未使用ビット数 8〕は拒否）。
     let with_params = |parameters: &[u8]| sequence(&[&tlv(0x06, &OID_ED25519_BYTES), parameters]);
     for rejected in [
         tlv(0x03, &[0x08, 0x00]),

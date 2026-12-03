@@ -257,7 +257,7 @@ fn wire_schema_reference_without_usage_is_rejected_on_every_step() {
         assert_eq!(described, bind_denied, "{sql}: describe and bind wording");
     }
     // カーソル文（DECLARE）は解決結果を使い回す Describe の分岐を通る。そこでも Bind と同じ `42501`
-    // （以前は NoData を返し、Bind だけが拒否していた）。
+    // を返す（NoData ではない）。
     let declare = "DECLARE c CURSOR FOR SELECT id FROM s.t";
     let declare_denied = expect_error_at(
         declare,
@@ -316,7 +316,7 @@ fn wire_schema_reference_without_usage_is_rejected_on_every_step() {
         b"12TDCZ".to_vec(),
         "describe portal"
     );
-    // USAGE があっても表の SELECT 権限が無ければ従来どおり Parse で `42501`。
+    // USAGE があっても表の SELECT 権限が無ければParse で `42501`。
     expect_error_at(su, &parse_bind_execute(&mut a, su, None), b"EZ", "42501");
 }
 

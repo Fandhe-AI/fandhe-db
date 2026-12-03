@@ -50,9 +50,8 @@ fn spawn_with_alice(core: Arc<EngineCore>) -> std::net::TcpStream {
 
 /// `DataRow` は `INTEGER`／`BIGINT` 列を 10 進テキストとしてそのまま送出し、
 /// `RowDescription` はそれぞれ `int4`（OID 23）／`int8`（OID 20）として公告する
-/// （Issue #903 レビュー指摘: 一律 `text`（OID 25）で公告すると psql・ドライバ・
-/// ORM が整数列を文字列として扱ってしまうため是正。`result_encoder.rs::
-/// column_wire_type` が単一情報源）。
+/// （一律 `text`（OID 25）で公告すると psql・ドライバ・ORM が整数列を文字列として
+/// 扱ってしまうため。Issue #903。`result_encoder.rs::column_wire_type` が単一情報源）。
 #[test]
 fn wire_select_returns_integer_and_bigint_as_decimal_text() {
     let (core, _guard) = new_core_with_integer_table();
@@ -197,8 +196,7 @@ fn nosql_insert_with_json_number_for_integer_column_succeeds_and_round_trips() {
 
 /// NoSQL 表層 `POST /v1/query`（`op: insert`）の `BIGINT` 列へ `u64`/`i64` の
 /// いずれにも収まらない整数リテラル（`18446744073709551616` = `u64::MAX + 1`）
-/// を渡すと `22003`（範囲外）として拒否される（Issue #896・NOSQL-17 codex
-/// レビュー指摘対応）。`engine::json::parse_number` はこの値を小数点・指数部
+/// を渡すと `22003`（範囲外）として拒否される（Issue #896・NOSQL-17）。`engine::json::parse_number` はこの値を小数点・指数部
 /// を含まない `JsonNumber::Float` へフォールバックさせるが、
 /// `typed_json::map_json_to_literal` はこれを整数リテラルとして
 /// `engine::sql::parser::bind_insert` へ委譲し、範囲判定は SQL 表層と同じ

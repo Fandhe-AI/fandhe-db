@@ -471,7 +471,7 @@ fn verify_sweeps_stale_verify_work_dirs_and_temp_names_only() {
     assert!(!wd.exists());
     assert!(dir.join(wide).exists() && dir.join(decoy).exists() && dir.join(other).exists());
 }
-/// Issue #3094（Codex P1）: 掃除が消す一時名の形式を永続ファイルの出力先に使うことは、fail-closed で
+/// 掃除が消す一時名の形式を永続ファイルの出力先に使うことは、fail-closed で
 /// 引数エラー（終了コード 2）として拒否する。拒否時は何も作らず、同じ親の既存ファイルにも触れない。
 #[test]
 fn restore_and_backup_reject_reserved_temp_names_as_outputs() {
@@ -508,7 +508,7 @@ fn restore_and_backup_reject_reserved_temp_names_as_outputs() {
         assert_eq!(code(&o), Some(2), "backup {name}: {}", stderr(&o));
         assert!(!out.exists(), "{name} must not be created");
     }
-    // 形式に一致しない名前は従来どおり受け付ける。
+    // 形式に一致しない名前は受け付ける。
     let ok = dir.join(".fandhe-restore-decoy.tmp");
     let o = restore(&snap_s, ok.to_str().expect("utf-8 path"));
     assert_eq!(code(&o), Some(0), "stderr: {}", stderr(&o));

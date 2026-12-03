@@ -338,7 +338,7 @@ fn indeterminate_expression_binds_in_text_and_binary() {
 }
 
 /// 宣言 float8 の `$1 / $2` は text／binary のどちらでも整数値（`1`・`2`）を浮動小数として
-/// 置換し、整数除算（0）にならず 0.5 が保存される（Issue #2436 codex P1）。
+/// 置換し、整数除算（0）にならず 0.5 が保存される（Issue #2436）。
 #[test]
 fn float8_division_keeps_fraction_in_text_and_binary() {
     let (core, _g) = new_core();
@@ -377,7 +377,7 @@ fn float8_division_keeps_fraction_in_text_and_binary() {
 }
 
 /// 宣言 timestamptz（1184）・interval（1186）の binary Bind は、列スロットと同じ復号器で
-/// 受理される（未参照番号の宣言型スロット。Bugbot 指摘）。不正長は fail-closed で拒否する。
+/// 受理される（未参照番号の宣言型スロット）。不正長は fail-closed で拒否する。
 #[test]
 fn declared_timestamptz_and_interval_binary_are_accepted() {
     let (core, _g) = new_core();
@@ -612,7 +612,7 @@ fn unconvertible_declaration_is_rejected_and_connection_survives() {
     expect_kind(&mut s, b'Z');
 }
 
-/// 変換できる宣言は従来どおり受理され、実行まで通って値が保存される。
+/// 変換できる宣言は受理され、実行まで通って値が保存される。
 #[test]
 fn convertible_declaration_executes_and_stores() {
     let (core, _g) = new_core();

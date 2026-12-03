@@ -168,14 +168,12 @@ fn spawn_server_with_max_connections(
     (addr, limiter)
 }
 
-/// 全クライアントスレッド分の接続枠が解放されるまで待つ（Cursor Bugbot
-/// 指摘対応: N 本のワーカースレッドが `stream` を drop した直後は、
-/// accept ループ側の `ConnectionPermit` 解放〔TCP close の検出〕がまだ
-/// 完了していないことがあり、その状態で新規接続を開くと accept ループが
-/// まだ `MAX_CONNECTIONS` を維持していて `53300` 拒否になるレースがある。
-/// ここでは実際に `limiter.active() == 0` を確認できるまでポーリングし、
-/// タイムアウトした場合は明示的に panic させる（本ハーネスは `#[ignore]`
-/// の手動専用でありプロセス終了で構わない）。
+/// 全クライアントスレッド分の接続枠が解放されるまで待つ。N 本のワーカースレッドが
+/// `stream` を drop した直後は、accept ループ側の `ConnectionPermit` 解放〔TCP close の
+/// 検出〕がまだ完了していないことがあり、その状態で新規接続を開くと
+/// `MAX_CONNECTIONS` が維持されたまま `53300` 拒否になるレースがある。ここでは実際に
+/// `limiter.active() == 0` を確認できるまでポーリングし、タイムアウトした場合は明示的に
+/// panic させる（本ハーネスは `#[ignore]` の手動専用でありプロセス終了で構わない）。
 fn wait_for_all_permits_released(limiter: &ConnectionLimiter, timeout: std::time::Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -277,10 +275,9 @@ fn wire_concurrency_throughput_measurement() {
     // 全クライアントスレッドを揃って開始させ、接続確立の裾を計測区間から
     // 除く（`Barrier` は std のみ・依存追加なし）。ウォームアップ後にも
     // 第 2 の `Barrier` で再同期し、計測区間そのものの共通開始時刻を
-    // `Instant` で揃える（codex-review P2 指摘対応: 各スレッドの往復時間
-    // 合計の最大値では実時間にならず QPS を過大評価するため、共通区間の
-    // 実壁時計〔開始 = 全スレッドが測定ラウンドへ入った時刻の最小値、
-    // 終了 = 全スレッドが測定ラウンドを終えた時刻の最大値〕を分母にする）。
+    // `Instant` で揃える。各スレッドの往復時間合計の最大値では実時間にならず QPS を
+    // 過大評価するため、共通区間の実壁時計〔開始 = 全スレッドが測定ラウンドへ入った時刻の
+    // 最小値、終了 = 全スレッドが測定ラウンドを終えた時刻の最大値〕を分母にする。
     let start_barrier = Arc::new(Barrier::new(n));
     let measure_barrier = Arc::new(Barrier::new(n));
     let total_queries = Arc::new(AtomicU64::new(0));
@@ -343,7 +340,7 @@ fn wire_concurrency_throughput_measurement() {
     };
 
     // 参照区間の計測に入る前に、全クライアントスレッドが占有していた接続枠が
-    // 解放済みであることを確認する（Cursor Bugbot 指摘対応。上記
+    // 解放済みであることを確認する（上記
     // `wait_for_all_permits_released` 参照）。N=MAX_CONNECTIONS 実行時は
     // ここで解放を待たずに新規接続を開くと accept ループがまだ枠を
     // `MAX_CONNECTIONS` 占有中とみなし `53300` 拒否になり得る。

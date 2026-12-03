@@ -7,8 +7,7 @@
 //! 固定する。加えて、`perform_server_handshake_with_timeout`（#966 が
 //! 実接続へ結線する blocking driver 本体）自身の成功経路（loopback
 //! `TcpStream` 越しのフルハンドシェイク＋アプリケーションデータ往復）も
-//! 固定する（#965 レビュー指摘。従来はタイムアウト系の 1 テストでしか
-//! driver を経由していなかった）。
+//! 固定する。
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -389,7 +388,7 @@ fn handshake_times_out_without_sending_any_alert() {
     }
 }
 
-/// #965 レビュー指摘の回帰: ハンドシェイク全体のタイムアウトは個々の
+/// ハンドシェイク全体のタイムアウトは個々の
 /// 読み取り呼び出し単位ではなく絶対期限として働かなければならない。
 /// クライアントが個々の読み取りタイムアウトを常に下回る間隔で 1 バイト
 /// ずつ送り続けても、ハンドシェイク全体は `overall_timeout` の数倍以内で
@@ -438,7 +437,7 @@ fn handshake_absolute_deadline_bounds_slow_drip_client() {
     );
 }
 
-/// PR #1046 レビュー指摘の回帰（driver 経由）: ClientHello を送ったあと
+/// driver 経由: ClientHello を送ったあと
 /// 受信を止めた相手に対しても、server flight（ServerHello・証明書等）の
 /// 送出はハンドシェイク全体の絶対期限内に `Err` で打ち切られ、受信側の
 /// 期限超過と同じく接続が shutdown されること。
@@ -547,7 +546,7 @@ fn plaintext_alert_record(description: AlertDescription) -> Record {
     }
 }
 
-/// PR #1046 レビュー指摘の回帰: `user_canceled` は `close_notify` と同じ
+/// `user_canceled` は `close_notify` と同じ
 /// 終了通知ではない（RFC 8446 §6.1）。受信してもその時点では
 /// `ClosedByPeer` を返さずハンドシェイクを中断し、後続の ClientHello 等は
 /// 解釈せずに読み捨て（ServerHello を送らない）、`close_notify` を受けて
@@ -609,7 +608,7 @@ fn server_canceled_inside_ccs_window() -> ServerHandshake {
     hs
 }
 
-/// PR #1046 レビュー指摘の回帰: `user_canceled` 受信後もダミー CCS の
+/// `user_canceled` 受信後もダミー CCS の
 /// 検証は通常時と同じ。受理窓内の値 `[0x01]` は読み捨て、値・長さの違反は
 /// `unexpected_message` で拒否する。
 #[test]
@@ -638,7 +637,7 @@ fn dummy_ccs_after_user_canceled_is_still_validated() {
     }
 }
 
-/// PR #1046 レビュー指摘の回帰: 受理窓外（ClientHello 受信前）で
+/// 受理窓外（ClientHello 受信前）で
 /// `user_canceled` を受けた後のダミー CCS は、通常時と同じく時期外として
 /// `unexpected_message` で拒否する。
 #[test]
@@ -652,7 +651,7 @@ fn dummy_ccs_after_user_canceled_outside_window_is_rejected() {
     assert_eq!(err, ServerHandshakeError::UnexpectedMessage);
 }
 
-/// PR #1046 レビュー指摘の回帰（driver 経由）: `user_canceled` の後に
+/// driver 経由: `user_canceled` の後に
 /// `close_notify` が届けば `ClosedByPeer` で正常終了する。
 #[test]
 fn driver_closes_on_close_notify_following_user_canceled() {
@@ -690,7 +689,7 @@ fn driver_closes_on_close_notify_following_user_canceled() {
     );
 }
 
-/// PR #1046 レビュー指摘の回帰（driver 経由）: `user_canceled` の後に
+/// driver 経由: `user_canceled` の後に
 /// `close_notify` を送らず沈黙する相手に対しても、`close_notify` 待ちは
 /// ハンドシェイク全体の絶対期限で打ち切られ（無期限待機しない）、
 /// 正常終了（`ClosedByPeer`）とは扱わない。
@@ -918,8 +917,7 @@ impl TestClient {
 /// フルハンドシェイクを純粋 API（`handle_record` 直結）で完了させ、
 /// application epoch まで切り替えた `TestClient` と、サーバー側の
 /// `TlsSession` を返す。application data・`close_notify`・poison 状態を
-/// 検証する各テストが共有するセットアップ（#965 レビュー指摘対応で
-/// `full_handshake_round_trip_over_pure_api` から切り出した）。
+/// 検証する各テストが共有するセットアップ。
 fn establish_session_for_tests() -> (
     TestClient,
     Box<wire_server::tls::server_handshake::TlsSession>,
@@ -1120,7 +1118,7 @@ fn full_handshake_round_trip_over_pure_api() {
     }
 }
 
-/// #965 レビュー指摘の回帰: 自ら `close_notify` を送出した後は、RFC 8446
+/// 自ら `close_notify` を送出した後は、RFC 8446
 /// §6.1 によりこの接続でこれ以上データを送ってはならないため、以後の
 /// 送信操作（`seal_application_data`／`close_notify`）は `Poisoned` で
 /// 拒否される（受信側の扱いは
@@ -1140,7 +1138,7 @@ fn close_notify_poisons_the_session_against_further_data() {
     assert_eq!(session.close_notify(), Err(TlsSessionError::Poisoned));
 }
 
-/// #965 レビュー指摘の回帰: `close_notify` を受信した後も、この接続で
+/// `close_notify` を受信した後も、この接続で
 /// アプリケーションデータの送受信を続けられてはならない。
 #[test]
 fn receiving_close_notify_poisons_the_session_against_further_data() {
@@ -1174,7 +1172,7 @@ fn receiving_close_notify_poisons_the_session_against_further_data() {
     );
 }
 
-/// PR #1046 レビュー指摘の回帰: `close_notify` は送信方向の終了にすぎない
+/// `close_notify` は送信方向の終了にすぎない
 /// （RFC 8446 §6.1）。自ら送出した後も、相手のアプリケーションデータと
 /// `close_notify` は受信でき、相手の `close_notify` 受信後に初めて受信側も
 /// 拒否される。
@@ -1232,7 +1230,7 @@ fn sent_close_notify_still_allows_receiving_peer_data_and_close_notify() {
     );
 }
 
-/// PR #1046 レビュー指摘の回帰: 相手の `close_notify` 受信は受信方向だけを
+/// 相手の `close_notify` 受信は受信方向だけを
 /// 終了させるため、応答としての自らの `close_notify` 送出は成功し、相手が
 /// それを `close_notify` として開けること。
 #[test]
@@ -1271,7 +1269,7 @@ fn received_close_notify_still_allows_sending_our_close_notify() {
     assert_eq!(session.close_notify(), Err(TlsSessionError::Poisoned));
 }
 
-/// PR #1046 レビュー指摘の回帰: ハンドシェイク完了後に受けた
+/// ハンドシェイク完了後に受けた
 /// `user_canceled` は受信方向を終了させない。以後のアプリケーション
 /// データは RFC 8446 §6.1 により内容を返さずに読み捨て（`Ignored`）、
 /// 後続の `close_notify` で受信方向が終了する。
@@ -1309,7 +1307,7 @@ fn user_canceled_after_handshake_ignores_data_until_close_notify() {
     );
 }
 
-/// #965 レビュー指摘の回帰: 復号（`bad_record_mac`）・alert 解析の失敗は
+/// 復号（`bad_record_mac`）・alert 解析の失敗は
 /// いずれもこの接続を終端させ、以後の `seal_application_data` を含む
 /// すべての操作を拒否する（破損した TLS 接続での送受信継続を防ぐ）。
 #[test]
@@ -1494,12 +1492,11 @@ fn drive_client_handshake_over_socket(client_socket: &mut std::net::TcpStream) -
 /// 完了とアプリケーションデータの双方向往復までを確認する。
 ///
 /// `full_handshake_round_trip_over_pure_api` は `handle_record` を直接
-/// 呼ぶ経路（driver をバイパス）でのみ全体往復を検証していたため、
-/// driver 自身が結線する唯一の入口（`perform_server_handshake_with` の
-/// read/write ループ）を実ソケットで一度も通していなかった（#965 レビュー
-/// 指摘）。クライアント側は乱数を固定できない（driver は常に `OsEntropy`
-/// を使う）ため、`TestClient`／鍵導出はすべて実際に受信した ServerHello・
-/// server flight のバイト列から独立に計算する。
+/// 呼ぶ経路（driver をバイパス）でのみ全体往復を検証するため、driver 自身が
+/// 結線する唯一の入口（`perform_server_handshake_with` の read/write ループ）を
+/// 実ソケットで通すのが本テストである。クライアント側は乱数を固定できない
+/// （driver は常に `OsEntropy` を使う）ため、`TestClient`／鍵導出はすべて実際に受信した
+/// ServerHello・server flight のバイト列から独立に計算する。
 #[test]
 fn full_handshake_round_trip_over_driver_with_loopback_stream() {
     use std::net::{TcpListener, TcpStream};
@@ -1518,7 +1515,7 @@ fn full_handshake_round_trip_over_driver_with_loopback_stream() {
                 )
                 .expect("handshake must complete over the driver");
 
-            // #965 レビュー指摘の回帰: ハンドシェイク中に `DeadlineReader` が
+            // ハンドシェイク中に `DeadlineReader` が
             // 残り時間で設定した読み取りタイムアウト（注入した overall
             // timeout=5s 由来。`limits::READ_TIMEOUT`=30s とは異なる値）が、
             // 成功時に通常運用値へ戻されていることを確認する。ここで戻して
@@ -1621,7 +1618,7 @@ fn full_handshake_round_trip_over_driver_with_loopback_stream() {
     );
 }
 
-/// PR #1046 レビュー指摘の回帰（driver 経由）: client Finished 受理後の
+/// driver 経由: client Finished 受理後の
 /// 読み書きタイムアウトの通常値への復元に失敗した場合は、確立済みの
 /// `TlsSession` を返さず、他の driver 失敗経路と同じく接続を shutdown
 /// してから `Err` を返す。実ソケットでは `set_*_timeout(Some(非ゼロ))` を
@@ -1877,7 +1874,7 @@ fn dummy_ccs_before_client_hello_is_rejected() {
 
 /// ClientHello 受信後（`ExpectClientFinished`）に届くダミー CCS は
 /// 読み捨てられ、出力・状態遷移は起きない。RFC 8446 §5 は件数の上限を
-/// 設けず単純に読み捨てることを要求するため（#965 レビュー指摘。付録
+/// 設けず単純に読み捨てることを要求するため（付録
 /// D.4 の HelloRetryRequest 経由 middlebox 互換フローでは 2 回届き
 /// 得る）、複数個連続で届いても読み捨て続けることを固定する。
 #[test]

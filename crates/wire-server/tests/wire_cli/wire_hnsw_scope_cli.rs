@@ -1,4 +1,4 @@
-//! `--hnsw-scope`（Issue #1065・オーナー判断 2026-09-28）をバイナリ子プロセス
+//! `--hnsw-scope`（Issue #1065）をバイナリ子プロセス
 //! として起動し、CLI 引数の受理・拒否（fail-closed）を外形的に検証する結合
 //! テスト。`tests/wire_durability_cli.rs`（Issue #850）と同じ流儀（実バイナリを
 //! `Command::new(env!("CARGO_BIN_EXE_wire-server"))` で起動し、stderr の
