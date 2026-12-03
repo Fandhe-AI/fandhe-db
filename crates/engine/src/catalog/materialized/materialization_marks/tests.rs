@@ -639,3 +639,46 @@ fn change_log_and_integrity_accept_the_marks_table() {
         .expect("verify");
     assert!(report.is_consistent());
 }
+
+/// Issue #3940: 点読みは鍵（名前・世代・文脈）の印だけを返し、表が無い・印が無い・他文脈では `None`。
+/// decode できない値は固定文言の `CorruptSchema`。表を作らない。
+#[test]
+fn read_mark_in_reads_only_the_exact_key() {
+    let (_g, s) = open("marks-read-point");
+    let lin = lineage(&s);
+    let rt = s.db().begin_read().expect("read");
+    assert!(read_mark_in(&rt, "mv", lin.generation, &key("alice"))
+        .expect("read")
+        .is_none());
+    drop(rt);
+    assert!(raw(&s).is_none(), "reading must not create the table");
+    stamp(&s, lin, &key("alice"));
+    let rt = s.db().begin_read().expect("read");
+    let m = read_mark_in(&rt, "mv", lin.generation, &key("alice"))
+        .expect("read")
+        .expect("mark");
+    assert_eq!(m.version, lin.version);
+    assert_eq!(m.state, MarkState::Pending);
+    assert!(read_mark_in(&rt, "mv", lin.generation, &key("bob"))
+        .expect("read")
+        .is_none());
+    assert!(read_mark_in(&rt, "mv", lin.generation + 1, &key("alice"))
+        .expect("read")
+        .is_none());
+    assert!(read_mark_in(&rt, "mv", 0, &key("alice")).is_err());
+    drop(rt);
+    txn_commit(&s, |t| {
+        let mut table = t
+            .open_table_logged(MATVIEW_MATERIALIZATION_MARKS_TABLE)
+            .expect("table");
+        let ctx = mark_context_part(lin.generation, &key("alice"));
+        table
+            .insert(("mv", ctx.as_slice()), [9u8, 9].as_slice())
+            .expect("insert");
+    });
+    let rt = s.db().begin_read().expect("read");
+    let err = read_mark_in(&rt, "mv", lin.generation, &key("alice")).expect_err("corrupt");
+    assert!(
+        matches!(err, CatalogError::CorruptSchema(m) if m == "materialization mark is corrupt")
+    );
+}

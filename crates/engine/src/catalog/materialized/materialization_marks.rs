@@ -5,7 +5,7 @@
 //! 鍵は (matview 名, `[世代 u64 BE][ContextKey のバイト列]`)、値は版・状態（待ち／失敗）・その版を評価する
 //! TimeZone。部品は (世代・版) の比較つきで動き、古い版のジョブが、打ち直された新しい版の印を消したり
 //! 失敗へ移したりしない（3.4）。本 Issue は部品と整合検査だけを入れ、誰も呼ばない。結線は
-//! #3940（1 文脈のジョブ）・#3941（実行器）・#3942（起動時の再開）・#3943（REFRESH の打ち直し）・
+//! #3940（1 文脈のジョブ。点読み・比較つき削除は結線済み）・#3941（実行器）・#3942（起動時の再開）・#3943（REFRESH の打ち直し）・
 //! #3944・#3945（CREATE）が行う。
 //!
 //! 値 v1: `[形式=1][状態 u8: 1=待ち, 2=失敗][版 u64 LE][TimeZone の永続形]`。版 0・未知の形式・状態・
@@ -198,7 +198,7 @@ fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
 /// 「待ち・版・TimeZone」を書く（打ち直しでは既存の値を待ち・失敗によらず上書きする）。
 /// 定義なし・不一致・世代版 0・既存の印より古い版は `Err` で何も書かない（孤児・先行世代の印を作らない）。
 /// 既存の値が decode できなければ新しい待ちで置き換える（ジョブの再確認が守る）。表を作るのはこの部品だけ。
-/// 結線先: #3940・#3943・#3944・#3945。
+/// 結線先: #3943・#3944・#3945（#3940 のジョブは立てない）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn stamp_pending_mark_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -270,7 +270,7 @@ fn cas_in_txn(
 
 /// 比較つき削除: 印があり版が一致するときだけ消す。不一致は `VersionMismatch`、無しは `Absent`
 /// （どちらも書かない）。表が無ければ表を作らず `Absent`。値が decode できなければ書かずに `Err`。
-/// 結線先: #3940（ジョブの成功）・#3942（起動時の掃除）。
+/// 結線先: #3940（ジョブの成功・捨てる経路。結線済み）・#3942（起動時の掃除）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remove_mark_if_matches_in_txn(
     write_txn: &redb::WriteTransaction,
@@ -279,6 +279,29 @@ pub(crate) fn remove_mark_if_matches_in_txn(
     key: &ContextKey,
 ) -> Result<MarkCas> {
     cas_in_txn(write_txn, name, lineage, key, |_| None, |_| false)
+}
+
+/// 点読み: 鍵（名前・世代・文脈）の印を `get` 1 回で読む。表が無い・印が無ければ `None`（表を作らない）。
+/// decode できない値は `CorruptSchema`（固定文言。ジョブは書かずに失敗にする）。他文脈の鍵は読まない。
+/// 結線先: #3940（ジョブが評価の TimeZone と版の一致を、書く txn の中で印から読む）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_mark_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+    key: &ContextKey,
+) -> Result<Option<MaterializationMark>> {
+    if generation == 0 {
+        return Err(invalid("materialization mark lineage out of range"));
+    }
+    let table = match src.open_table(MATVIEW_MATERIALIZATION_MARKS_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ctx = mark_context_part(generation, key);
+    let found = table.get((name, ctx.as_slice()))?;
+    found.map(|g| decode_mark(g.value())).transpose()
 }
 
 /// 失敗への移行: 比較は削除と同じ。版が一致し「待ち」なら状態だけを「失敗」へ書き換える（版・TimeZone は保持）。

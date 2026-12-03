@@ -1462,6 +1462,141 @@ pub(crate) fn write_context_entity_in_txn(
     Ok(())
 }
 
+/// 現行の世代 `generation` に対し、旧レイアウトの実体が「帰属待ちの状態」か（記録が無く、旧レイアウトのメタが
+/// あり、世代つきのメタが 1 件も無い）。1 文脈のジョブ（#3940）が書く前に判定する。この状態で 1 文脈だけ世代つきの
+/// メタを書くと判定が偽へ変わり、他の全文脈の旧実体が読めなくなる（`55000`）ため、ジョブは書かずに失敗にして
+/// 移行（#3938）を待つ。世代 0 は偽。
+pub(crate) fn legacy_layout_pending_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    entity_location::legacy_pending_in(src, name, generation)
+}
+
+/// 現行の世代の、文脈 `key` の世代つきメタの版（無ければ `None`）。1 文脈のジョブ（#3940）が、実体が自分の版より
+/// 新しいかを判定する（TABLE-42 のポインタ）。他文脈のキーには触れない。形式の違反は `CorruptSchema`。
+pub(crate) fn context_entity_version_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    key: &ContextKey,
+) -> Result<Option<u64>> {
+    match resolve_in(src, name)? {
+        Resolved::At(loc, _) => {
+            entity_location::read_generation_meta_version_in(src, name, loc, key)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 1 文脈の旧実体の行表の範囲（`(key, 0)..=(key, u64::MAX)`）を消す。範囲の件数は
+/// [`MAX_RESULT_ROWS_HARD_CAP`] で有界にし、超過は `CorruptSchema`（他文脈の行には触れない）。表が無ければ何もしない。
+fn remove_context_rows_in_txn(
+    write_txn: &redb::WriteTransaction,
+    table_name: &str,
+    key: &ContextKey,
+) -> Result<()> {
+    let rows_def: MatviewRowsDef = TableDefinition::new(table_name);
+    let present = {
+        let table = match ReadSource::open_table(write_txn, rows_def) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut n = 0usize;
+        for item in table.range((key.as_bytes(), 0u64)..=(key.as_bytes(), u64::MAX))? {
+            item?;
+            n = n.saturating_add(1);
+            if n > MAX_RESULT_ROWS_HARD_CAP {
+                return Err(corrupt("materialized view entity row count out of range"));
+            }
+        }
+        n > 0
+    };
+    if present {
+        let mut table = write_txn.open_table_logged(rows_def)?;
+        table.retain_in(
+            (key.as_bytes(), 0u64)..=(key.as_bytes(), u64::MAX),
+            |_, _| false,
+        )?;
+    }
+    Ok(())
+}
+
+/// 文脈 `key` の現行の世代の旧実体（メタ・行・一意性の有効性。記録が現行の世代と一致するときは旧レイアウトの
+/// 同じ文脈ぶんも）だけを消す。全文脈を消す [`delete_all_meta_in_txn`]・[`delete_rows_table_in_txn`] は呼ばない
+/// （他文脈のメタ・行・有効性に触れない。TABLE-42・#3940）。削除量はこの文脈の旧実体の行数で、
+/// [`MAX_RESULT_ROWS_HARD_CAP`] で有界。
+fn delete_context_entity_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    loc: entity_location::EntityLocation<'_>,
+    key: &ContextKey,
+) -> Result<()> {
+    unique_validity::remove_context_unique_validity_in_txn(write_txn, name, key)?;
+    let meta_present = match ReadSource::open_table(write_txn, GENERATION_ENTITY_META_TABLE) {
+        Ok(t) => t.get((name, loc.meta_key(key).as_slice()))?.is_some(),
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if meta_present {
+        let mut meta = write_txn.open_table_logged(GENERATION_ENTITY_META_TABLE)?;
+        meta.remove((name, loc.meta_key(key).as_slice()))?;
+    }
+    remove_context_rows_in_txn(write_txn, &loc.rows_table_name(), key)?;
+    // 旧レイアウトが現行の世代へ帰属済みなら、同じ文脈の旧メタ・旧行も消す（世代つきのメタが先に勝つので
+    // 読み取りは変わらないが、後で世代つきのメタだけが消えたときの旧実体の復活を防ぐ）。
+    if entity_location::recorded_attribution_in(write_txn, name)? == Some(loc.generation()) {
+        let legacy_present = match ReadSource::open_table(write_txn, LEGACY_ENTITY_META_TABLE) {
+            Ok(t) => t.get((name, key.as_bytes()))?.is_some(),
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if legacy_present {
+            let mut meta = write_txn.open_table_logged(LEGACY_ENTITY_META_TABLE)?;
+            meta.remove((name, key.as_bytes()))?;
+        }
+        remove_context_rows_in_txn(write_txn, &legacy_rows_table_name(name), key)?;
+    }
+    Ok(())
+}
+
+/// 1 文脈の実体を入れ替える（TABLE-42 のポインタ。#3940）。この文脈の現行の世代の旧実体だけを消してから、
+/// 既存の [`write_context_entity_in_txn`] で新しい実体を書く（第 2 の書き込み経路を作らない。一意性の検査と
+/// 有効性の記録も同じ txn で掛かる）。他文脈のメタ・行・有効性・印には触れない。呼び出し元（1 文脈のジョブ）は、
+/// 評価・再確認と同じ write txn で呼び、commit・破棄は呼び出し元が担う。
+/// 旧レイアウトが「帰属待ちの状態」のとき（[`legacy_layout_pending_in`]）は、書かずに固定文言の `CorruptSchema`
+/// （他の全文脈の旧実体を読めなくしない）。世代 0・定義なしも `CorruptSchema`（書く前に判定する）。
+///
+/// 注意: `Err` を返した時点で、旧実体の削除が txn に残っていることがある（削除の後の検査・符号化・一意性の
+/// 失敗）。呼び出し元は `Err` では必ず txn を破棄する。REFRESH の他文脈のように
+/// [`is_context_local_failure`] を「飛ばしてよい」と扱って commit に進むと、旧実体の削除だけが確定する。
+pub(crate) fn replace_context_entity_in_txn(
+    write_txn: &redb::WriteTransaction,
+    def: &MaterializedViewDef,
+    ctx: &PolicyContext,
+    rows: &[Vec<Value>],
+    max_rows_per_context: usize,
+) -> Result<()> {
+    let (loc, _) = resolve_for_write(write_txn, &def.name)?;
+    if entity_location::legacy_pending_in(write_txn, &def.name, loc.generation())? {
+        return Err(corrupt(
+            "materialized view entities are pending legacy attribution",
+        ));
+    }
+    let key = ContextKey::from_context(ctx);
+    delete_context_entity_in_txn(write_txn, &def.name, loc, &key)?;
+    write_context_entity_in_txn(
+        write_txn,
+        def,
+        ctx,
+        rows,
+        &mut Vec::new(),
+        max_rows_per_context,
+        false,
+    )
+}
+
 /// 逐次書き込みの最終段。表単位の世代を同じ txn 内で bump する。
 pub(crate) fn finish_streamed_create_in_txn(
     write_txn: &redb::WriteTransaction,

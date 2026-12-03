@@ -257,7 +257,7 @@ pub(super) fn legacy_readable_in<S: ReadSource>(
 }
 
 /// 帰属の記録（名前 → 記録された世代）を点 `get` で読む。表が無い・記録が無ければ `None`。
-fn recorded_attribution_in<S: ReadSource>(src: &S, name: &str) -> Result<Option<u64>> {
+pub(super) fn recorded_attribution_in<S: ReadSource>(src: &S, name: &str) -> Result<Option<u64>> {
     let table = match src.open_table(LEGACY_ATTRIBUTION_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -398,9 +398,9 @@ pub(super) fn encode_meta_v2(version: u64, row_count: u64) -> Vec<u8> {
     out
 }
 
-/// メタ値 v2 を検証して件数を返す。長さ・形式番号・版（0、または定義の版より大きい）・件数の上限の
-/// どれかに当たれば `CorruptSchema`（行を返さない）。
-pub(super) fn decode_meta_v2(bytes: &[u8], definition_version: u64) -> Result<u64> {
+/// メタ値 v2 の形式・長さ・版（0 を拒否）・件数の上限を検証して (版, 件数) を返す。定義の版との大小は
+/// 見ない（読み取りは [`decode_meta_v2`] が上乗せし、1 文脈のジョブ〔#3940〕の版の比較は呼び出し元が行う）。
+fn parse_meta_v2(bytes: &[u8]) -> Result<(u64, u64)> {
     let bad = || corrupt("invalid materialized view entity metadata");
     if bytes.len() != META_V2_LEN || bytes.first() != Some(&META_FORMAT_V2) {
         return Err(bad());
@@ -417,13 +417,44 @@ pub(super) fn decode_meta_v2(bytes: &[u8], definition_version: u64) -> Result<u6
             .and_then(|s| s.try_into().ok())
             .ok_or_else(bad)?,
     );
-    if version == 0 || version > definition_version {
+    if version == 0 {
         return Err(bad());
     }
     if row_count > MAX_RESULT_ROWS_HARD_CAP as u64 {
         return Err(corrupt("materialized view entity row count out of range"));
     }
+    Ok((version, row_count))
+}
+
+/// メタ値 v2 を検証して件数を返す。長さ・形式番号・版（0、または定義の版より大きい）・件数の上限の
+/// どれかに当たれば `CorruptSchema`（行を返さない）。
+pub(super) fn decode_meta_v2(bytes: &[u8], definition_version: u64) -> Result<u64> {
+    let (version, row_count) = parse_meta_v2(bytes)?;
+    if version > definition_version {
+        return Err(corrupt("invalid materialized view entity metadata"));
+    }
     Ok(row_count)
+}
+
+/// 現行の世代の、文脈 `key` の世代つきメタの版を点 `get` で読む（1 文脈のジョブが「実体の版が自分の版より
+/// 新しいか」を判定する。#3940）。無ければ `None`（旧レイアウトは見ない）。形式の違反は `CorruptSchema`。
+/// 定義の版より大きい値も返す（呼び出し元が「新しい実体を上書きしない」と扱う）。他文脈のキーには触れない。
+pub(super) fn read_generation_meta_version_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    loc: EntityLocation<'_>,
+    key: &ContextKey,
+) -> Result<Option<u64>> {
+    let table = match src.open_table(GENERATION_ENTITY_META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = table.get((name, loc.meta_key(key).as_slice()))?;
+    match found {
+        Some(g) => Ok(Some(parse_meta_v2(g.value())?.0)),
+        None => Ok(None),
+    }
 }
 
 /// 旧レイアウトのメタ値 v1（`[1][row_count u64 LE]`）。旧 DB を再現するテストだけが使う。

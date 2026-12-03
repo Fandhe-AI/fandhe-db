@@ -2835,6 +2835,15 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql_t40_up` 束ね先の `sql3981_merge_triggers.rs`（発火の行列・文トリガの順序・子表・比較対象と同じ拒否・拡張クエリの Parse 前後・巻き戻し・中断・再送・3 テナント）。`sql3736`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3981 の実装記録」。
 - 対象外: `check_post_ddl_triggers` 等の撤去は #3983、`EXPLAIN ANALYZE MERGE` は #3694、ビュー・列挙外の部分クエリの元は #3691。
 
+## Issue #3940（1 文脈の実体化ジョブの本体。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `core/matview_job.rs` を新設し、1 文脈の実体化ジョブ（書く txn の中の再確認と、印の比較つきの消し込み）を入れた。`catalog/materialized.rs` に 1 文脈の入れ替え（`replace_context_entity_in_txn`）、`materialization_marks.rs` に印の点読み（`read_mark_in`）、`entity_location.rs` に世代つきメタの版の読み取りを足した。列の再検証は `matview_columns_still_match` へ切り出して REFRESH と共有した（挙動は不変）。
+- 本番からの呼び出しは無い（実行器は #3941）。設計記録は `matview-materialization-boundary.md` の 3.4・3.8 の「実装の記録（Issue #3940）」。
+- 新設テストは `core/matview_job_tests.rs`（3 テナント・再確認 4 条件・版の比較・縮小・列の不一致・行数上限・中断の抑止・SCHEMA 配下・commit 記録の `40001`）と、`catalog/materialized` 配下の入れ替え・点読みの単体テスト。
+- 対象外: 実行器は #3941、起動時の再開は #3942、REFRESH の版の打ち直しは #3943、CREATE の結線は #3944・#3945、掃除は #3946〜#3950。
+
 ## Issue #3982（`dropped` の Tx の `INSERT`・`INSERT ... SELECT` のトリガ発火の中断・世代キャッシュ・束縛ロール・wire の固定。SQL-80・TABLE-45 のポインタ。親 #3692）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
