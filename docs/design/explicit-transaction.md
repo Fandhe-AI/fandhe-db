@@ -2968,7 +2968,8 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 
 | 項目 | 内容 |
 | ---- | ---- |
-| 拒否する形 | 字句解析で `QuotedNull` になる引用符つきの名前（`"null"`・`"current_date"`・`"current_timestamp"` など）を、SCHEMA 配下の表名にする `CREATE TABLE s."null"`、または `search_path` の先頭が SCHEMA のときの裸の `CREATE TABLE "null"`（autocommit・Tx 内とも） |
+| 拒否する形 | 字句解析で `QuotedNull` になる引用符つきの名前（`"null"`・`"current_date"`・`"current_timestamp"` など）を、`search_path` の先頭が SCHEMA のときに未修飾の表名として作る `CREATE TABLE "null"`（autocommit・Tx 内とも） |
+| 対象外（別の構文制約） | 引用つきの修飾名 `CREATE TABLE s."null"` は字句解析を通らず、`require_creation_target` に届く前に拒否される。この決定の `0A000` の対象ではない（上の「実装する」案の (4) と同じく別件） |
 | SQLSTATE・固定文言 | `0A000`: `creating relations inside a schema is not supported for this statement`（`core.rs` の `require_creation_target`） |
 | PG17 との差 | PG17 は受理する（#3855・PR #3890 で実測）。本実装が厳しい側の意図的な差 |
 | 意図的である理由 | (1) 予約語を引用符で表名にする形は実運用でまれで、`public` へは作れる（節 D）。(2) 拒否は fail-closed で、`public` へ黙って作らず、他テナント・他 SCHEMA の存在情報も漏らさない。(3) 受理するには字句解析（`QuotedNull`）と未修飾名の解決を変える必要があり、他の経路へ波及しうる |
