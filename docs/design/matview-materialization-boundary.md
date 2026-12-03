@@ -242,12 +242,12 @@
 | 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま） |
 | 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま） |
 | `DROP TABLE ... CASCADE`（public。同じ Tx で作った matview） | 受理（matview も消える） | 同上の drop base CASCADE の行 | **食い違い** |
-| `DROP TABLE ... CASCADE`（public。確定済み matview） | 受理（コードの読み取りのみ） | 専用の固定テストは未確認 | **食い違い** |
+| `DROP TABLE ... CASCADE`（public。確定済み matview） | 受理（matview も消える） | `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview` | **食い違い** |
 | `DROP VIEW ... CASCADE`（matview を連鎖） | DROP 自身は受理。後続の読み取りは `0A000` | `cascade_removing_matview_stays_strict` | **食い違い** |
 | SCHEMA 配下の `DROP TABLE ... CASCADE` | `0A000`（何も書かない） | `cascade_reaching_a_matview_is_rejected_without_writes` | 決定どおり |
 | `DROP SCHEMA ... CASCADE`（matview を含む） | `0A000`（何も書かない） | `drop_schema_cascade_with_a_materialized_view_is_rejected_and_drops_nothing` | 決定どおり |
 
-「コードの読み取りのみ」のセルは、11 節の 9 で固定テストにする。
+「コードの読み取りのみ」だったセルは、11 節の 9（#3951）で固定テストにした。
 
 ### 6.1 閉じる範囲の選択肢（決定はオーナーに残す）
 
