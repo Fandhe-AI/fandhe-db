@@ -1678,7 +1678,7 @@ impl EngineCore {
                     txn.mark_ddl_started();
                 }
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, ctx, stmt)?;
                 // Issue #3720: 同じ Tx で `DROP VIEW` した名前を索引名として取り直す形は、ビューの ACL・ポリシー等が
                 // 確定済みカタログに名前で残るため厳格側（`removed`）に倒す。`DROP INDEX i` → `CREATE INDEX i` のような
                 // 確定済みカタログにビューが無い名前は対象外（受理のまま）。

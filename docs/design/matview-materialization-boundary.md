@@ -290,7 +290,7 @@ Issue #3703 の手順へ次の順で接続する。
 - 有効性は、各文脈の実体化ジョブ・REFRESH の時点で判定して記録する（#3858・#3862）
 - 判定できない文脈・初回待ちの文脈（旧実体が無い）は「一意でない」とみなし、`ON CONFLICT`・`REFRESH CONCURRENTLY` の適格から外す（#3864）
 - 更新待ち・更新失敗の文脈（旧実体がある）は、旧実体の時点で記録済みの有効性を保つ。入れ替えの txn で、新しい実体と有効性を一緒に更新する。旧実体の有効性が「一意」でも、待ちの間の `ON CONFLICT`・`REFRESH CONCURRENTLY` の適格は、旧実体を返す 3.6 の契約と食い違わない範囲で実装 Issue が決める（#3864）
-- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。`existing_entities_violate_unique_in_txn`）
+- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。実装済み。`executor_entity_violates_unique_in_txn`）
 - 整合の要点: 有効性の判定を実体化と同じジョブ（同じ txn）の中で行う。実体と有効性が食い違う状態を作らない
 - 有効性の保持形式・消去の結線は #3858 で実装した（[create-view.md](create-view.md) の「一意性の有効性の状態（#3858）」）。世代の導入時は、状態のキーまたは値へ世代を含めるか、世代の更新と同じ txn で消す
 

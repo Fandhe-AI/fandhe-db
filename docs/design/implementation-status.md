@@ -2671,6 +2671,13 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `catalog/materialized/unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`・`table_rls/table42_create_materialized_view.rs`（matview への `ON CONFLICT` 4 形が `42809` のままであることの固定）。既存の CONCURRENTLY テストは無変更で通る
 - 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
 
+**Issue #3865（fix(engine): matview への CREATE UNIQUE INDEX の既存実体の走査を実行者の文脈だけに限る。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」）**: 依存・`unsafe`・公開 API（`Storage::create_index` のシグネチャ）・CI 構成は無変更。
+
+- 変更: `create_matview_index_in_txn` が実行者の `ContextKey` を受け取り、行表を実行者のキー範囲だけで走査し、有効性も実行者の文脈だけに記録する（`mark_index_valid_for_context_in_txn`）。他文脈の行・状態・文脈数には触れず、欠落を無効と読む。実行者の文脈が無い呼び出し（公開 API）は宣言だけを保存し全文脈が無効のまま。`execute_create_index`・`execute_create_index_in_txn` に `ctx` を足した
+- 挙動差: 他テナントに重複があっても実行者の `CREATE UNIQUE INDEX` は成功し、そのテナントは無効のまま（`CONCURRENTLY` は plain REFRESH まで `55000`）。実行者の文脈に重複があれば従来どおり `23505`。Tx 内の 2 経路は受理のまま（設計記録 6.1 は決定 (a)）
+- テスト: `table_rls/table42_matview_index_drop.rs`（他文脈の重複の非影響・実行者の違反の固定文言と他テナント非依存・作り直しの非継承）・`catalog/materialized/tests.rs`（他文脈の破損行・実行者なし）・`unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`（期待を実行者のみ有効へ更新）
+- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+
 ## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
 
 production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（ドキュメントとテストの注記のみ）。
