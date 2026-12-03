@@ -1,28 +1,18 @@
-//! `POST /v1/query` の `insert`／`update`／`filter` が共有する
-//! 「JSON 値 → `engine::sql::allowlist::InsertLiteral`」写像を集約するモジュール
-//! （Issue #896・対象ビヘイビア NOSQL-17。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-175〜TASK-178・`docs/spec/04-behavior/nosql-surface.md` NOSQL-17）。
+//! `POST /v1/query` の `insert`／`update`／`filter` が共有する「JSON 値 → `engine::sql::allowlist::InsertLiteral`」
+//! 写像を集約するモジュール（NOSQL-17。ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-17）。
 //!
-//! 責務境界: JSON の種別（数値・文字列・真偽値・配列・オブジェクト）と列型の
-//! 対応判定、および wire 表層固有の符号化（BYTEA の base64 ⇄ hex テキスト、
-//! `ARRAY` 列の JSON 配列 ⇄ `{...}` テキスト、`JSON`／`JSONB` 列の正規化）
-//! だけを担う。値そのものの解析・範囲検証（整数のオーバーフロー・
-//! `NUMERIC` の桁あふれ・`DATE`／`TIMESTAMP` の暦上妥当性・`UUID` の文法等）は
-//! 一切行わず、`InsertLiteral` として `engine::sql::parser::bind_insert`／
-//! `bind_update`（SQL 表層と同一の束縛経路。`docs/design/
-//! nosql-typed-json-binding.md` 参照）へ委譲する。第 2 の実行器を作らない
-//! 設計方針は `insert.rs`／`update.rs` と同じ。
+//! 責務境界: JSON の種別と列型の対応判定、および wire 表層固有の符号化（BYTEA の base64 ⇄ hex テキスト、
+//! `ARRAY` 列の JSON 配列 ⇄ `{...}` テキスト、`JSON`／`JSONB` 列の正規化）だけを担う。値そのものの解析・範囲検証
+//! （整数オーバーフロー・`NUMERIC` の桁あふれ・`DATE`／`TIMESTAMP` の暦上妥当性・`UUID` の文法等）は行わず、
+//! `InsertLiteral` として `engine::sql::parser::bind_insert`／`bind_update`（SQL 表層と同一の束縛経路。
+//! `docs/design/nosql-typed-json-binding.md`）へ委譲する（第 2 の実行器を作らない）。
 //!
-//! 数値は `f64` を経由しない（[`engine::json::JsonNumber::PosInt`]／`NegInt` は
-//! `to_string()`、`Float` は保持済みの生テキストをそのまま使う）。SQL 表層の
-//! リテラルパーサーと同一の「テキストから直接解釈する」経路に載せることで、
-//! 表層を跨いだ `content_hash`（TASK-101・RECOVER-10）の一致を保つ
-//! （`update.rs::vector_literal_text` が既に確立していた設計をここへ集約する）。
+//! 数値は `f64` を経由しない（[`engine::json::JsonNumber::PosInt`]／`NegInt` は `to_string()`、`Float` は保持済みの
+//! 生テキストをそのまま使う）。SQL 表層のリテラルパーサーと同じ「テキストから直接解釈する」経路に載せ、
+//! 表層を跨いだ `content_hash`（TASK-101・RECOVER-10）の一致を保つ。
 //!
-//! `TypedJsonError` の文言は untrusted な値・列名を埋め込まない固定文言
-//! （`security.md` P0「情報漏えい」対応）。唯一の例外は ENUM 語彙外ラベル
-//! （クライアント自身が送った値そのものであり、他テナントの情報を含まない。
-//! `insert.rs::InsertError::InvalidEnumLabel` の既存判断を踏襲）。
+//! `TypedJsonError` の文言は untrusted な値・列名を埋め込まない固定文言（`security.md` P0「情報漏えい」）。
+//! 唯一の例外は ENUM 語彙外ラベル（クライアント自身が送った値そのもので、他テナントの情報を含まない）。
 
 use engine::catalog::{ArrayElemType, ArrayType, ColumnDef, ColumnType};
 use engine::error_format::{ClassifiedError, ErrorClass};
@@ -62,7 +52,7 @@ pub enum TypedJsonError {
     /// TABLE-49・Issue #2018）。範囲外（`22003`）・次元不一致は engine の束縛に一本化する。
     InvalidInt8VecText(&'static str),
     /// `INT8VEC` 列の要素が整数表記だが `i64`／`u64` に収まらない（`22003`。SQL テキスト入力の
-    /// 範囲外分類と一致させる。Issue #2018 レビュー指摘）。
+    /// 範囲外分類と一致させる）。
     Int8VecOutOfRange(&'static str),
 }
 
@@ -136,23 +126,17 @@ pub fn number_literal_text(n: &JsonNumber) -> String {
     }
 }
 
-/// `VECTOR` 列向け配列 → `f32` 要素列（`update.rs::vector_literal_text` の
-/// 移設・Issue #896 レビュー指摘〔PR #1038〕による再設計）。旧実装は
-/// `[f1,f2,...]` 形のテキストへ直列化し `InsertLiteral::String` として
-/// `engine::sql::parser::parse_vector_literal`（64 KiB のテキスト長上限）を
-/// 経由していたため、宣言次元が大きく JSON 配列自体は妥当でもテキスト表現が
-/// 64 KiB を超える正当なベクトルを誤って拒否していた（`54000`）。本関数は
-/// 旧経路（Issue #896 以前の `insert.rs::bind_row`）と同じ直接構築方式へ
-/// 戻し、次元一致を**アロケーション前**に検査してから（`security.md`
-/// 「不安全な設計」対応。`dim` は `catalog::validate_vector_dim` で
-/// `MAX_VECTOR_DIM` 以下と CREATE TABLE 時点で保証済みのため安全な上限として
-/// 使える）`Vec<f32>` を構築する。各要素は [`JsonNumber::as_f32`] が有限値と
-/// して解釈できることを要求する（SQL 表層 `parse_vector_literal` の
-/// `str -> f32` 単一丸めと同一実装を経由するため表層横断で `content_hash` が
-/// 一致する。Issue #771 レビュー指摘対応の設計を踏襲）。`VECTOR` は旧来型の
-/// ため要素の型不一致・非有限・次元不一致のいずれも `LegacyMismatch`
-/// （`22000`）で統一する（`insert.rs::bind_rows_rejects_non_finite_vector_element`
-/// の既存契約）。
+/// `VECTOR` 列向け配列 → `f32` 要素列。
+///
+/// `[f1,f2,...]` テキストへ直列化して `parse_vector_literal`（64 KiB のテキスト長上限）へ
+/// 通さず直接構築する（宣言次元が大きく JSON 配列が妥当でも、テキスト表現が 64 KiB を超える
+/// 正当なベクトルを `54000` で誤拒否しないため）。次元一致を**アロケーション前**に検査する
+/// （`security.md`「不安全な設計」。`dim` は `catalog::validate_vector_dim` で `MAX_VECTOR_DIM`
+/// 以下と CREATE TABLE 時点で保証済み）。各要素は [`JsonNumber::as_f32`] が有限値として
+/// 解釈できることを要求する（SQL 表層 `parse_vector_literal` の `str -> f32` 単一丸めと
+/// 同一実装のため、表層横断で `content_hash` が一致する）。`VECTOR` は旧来型のため要素の
+/// 型不一致・非有限・次元不一致のいずれも `LegacyMismatch`（`22000`）で統一する
+/// （`insert.rs::bind_rows_rejects_non_finite_vector_element` の既存契約）。
 pub fn vector_literal_values(items: &[JsonValue], dim: u32) -> Result<Vec<f32>, TypedJsonError> {
     if items.len() != dim as usize {
         return Err(TypedJsonError::LegacyMismatch(
@@ -408,11 +392,10 @@ pub fn json_literal_text(raw: &JsonValue) -> Result<String, TypedJsonError> {
 ///   は列を省略する。`update` op はそのまま [`InsertLiteral::Null`] を engine
 ///   （`bind_set_assignments`）の nullable 判定へ委ねる）ため、本関数は
 ///   `JsonValue::Null` を `InsertLiteral::Null` へ写像するのみで nullable
-///   検査は行わない——ただし `TEXT`／`ENUM` 列は例外で、Issue #896 以前の
-///   `update` op が列の `nullable` 属性に関わらず一律拒否していた契約を
-///   維持するため、`null` は列型を問わず（nullable 列でも）ここで拒否する
-///   （PR #1038 レビュー指摘。契約変更が必要ならオーナー承認・spec 改訂を
-///   別途経る）。
+///   検査は行わない——ただし `TEXT`／`ENUM` 列は例外で、`update` op が列の
+///   `nullable` 属性に関わらず一律拒否する契約を維持するため、`null` は
+///   列型を問わず（nullable 列でも）ここで拒否する
+///   （契約変更が必要ならオーナー承認・spec 改訂を別途経る）。
 /// - 列名の識別子形状検査（[`super::ident::check_identifier`]）は呼び出し元が
 ///   先に済ませておくこと（本関数はエラー文言に列名を含めないため直接には
 ///   影響しないが、多層防御の判定順序は呼び出し元の責務）。
@@ -420,15 +403,12 @@ pub fn map_json_to_literal(
     column: &ColumnDef,
     raw: &JsonValue,
 ) -> Result<InsertLiteral, TypedJsonError> {
-    // TEXT／ENUM 列は Issue #896 以前の `update` op が `null` を列の
-    // `nullable` 属性に関わらず一律拒否していた契約を維持する（PR #1038
-    // レビュー指摘。`map_json_to_literal` が `null` を列型を問わず一律
-    // `InsertLiteral::Null` へ写像し `bind_update` の nullable 判定へ
-    // 委譲する一般化〔`docs/design/nosql-typed-json-binding.md`「null の
-    // 扱い」節〕は、nullable な TEXT／ENUM 列への `null` 受理拡大という
-    // 契約変更を伴い、同 doc 自身も未確定事項〔オーナー確認要〕と記載して
-    // いた。契約確定までは安全側として従来の拒否を維持し、他の型
-    // （nullable 判定を `bind_update` へ委譲する設計自体）には影響しない。
+    // `TEXT`／`ENUM` 列は `null` を列の `nullable` 属性に関わらず一律拒否する。
+    // `null` を列型を問わず `InsertLiteral::Null` へ写像し `bind_update` の
+    // nullable 判定へ委譲する一般化（`docs/design/nosql-typed-json-binding.md`
+    // 「null の扱い」節）は、nullable な TEXT／ENUM 列への `null` 受理拡大という
+    // 契約変更を伴い、同 doc でも未確定事項（オーナー確認要）である。
+    // 契約確定までは安全側として拒否を維持し、他の型には影響しない。
     match (&column.ty, raw) {
         (ColumnType::Text | ColumnType::Varchar(_), JsonValue::Null) => {
             return Err(TypedJsonError::LegacyMismatch(
@@ -569,8 +549,8 @@ pub fn map_json_to_literal(
         // VECTOR も同じく旧来型のため `LegacyMismatch`（`22000`）を維持する。
         // 配列要素自体の型不一致・次元不一致は [`vector_literal_values`] が
         // 同じ `LegacyMismatch` で返すため、ここでは列トップレベルの型不一致
-        // （配列でない）のみを対象とする。`InsertLiteral::Vector`（Issue #896
-        // レビュー指摘・PR #1038）として直接構築し、テキストリテラル経由の
+        // （配列でない）のみを対象とする。`InsertLiteral::Vector`
+        // として直接構築し、テキストリテラル経由の
         // 64 KiB 上限を経由しない（`vector_literal_values` のドキュメント
         // コメント参照）。
         ColumnType::Vector(dim) => match raw {
@@ -747,8 +727,7 @@ mod tests {
         assert_eq!(lit, InsertLiteral::Null);
     }
 
-    // PR #1038 レビュー指摘: `TEXT`／`ENUM` 列は Issue #896 以前の `update` op
-    // が `null` を `nullable` 属性に関わらず一律拒否していた契約を維持する
+    // `TEXT`／`ENUM` 列は `null` を `nullable` 属性に関わらず一律拒否する
     // （nullable 列でも拒否する。上記の「他の列型は列型を問わず
     // `InsertLiteral::Null` へ写像する」一般化からの意図的な例外）。
     #[test]

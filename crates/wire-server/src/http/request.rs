@@ -1,26 +1,17 @@
-//! HTTP 要求行（`<method> SP <target> SP <version> CRLF`）の解析。
+//! HTTP 要求行（`<method> SP <target> SP <version> CRLF`）の解析（HTTP-2・HTTP-11。
+//! ポインタ: `docs/spec/04-behavior/http-transport.md`）。
 //!
-//! [`crate::http`] の転送路のうち、TCP から読み取ったバイト列の先頭を
-//! 「メソッド・ターゲット・バージョン」へ分解する純関数だけを提供する。
-//! ストリームからの有界読み取り・EOF 判断は呼び出し元（Issue #747 の接続
-//! ハンドラ）が担い、[`consumed`](RequestLineParse::Complete) が指す
-//! オフセット以降を後続のヘッダパーサ（Issue #741）へ渡す想定である。
+//! TCP から読み取ったバイト列の先頭を「メソッド・ターゲット・バージョン」へ分解する純関数だけを提供する。
+//! ストリームからの有界読み取り・EOF 判断は呼び出し元の接続ハンドラが担い、
+//! [`consumed`](RequestLineParse::Complete) が指すオフセット以降を後続のヘッダパーサへ渡す。
 //!
-//! 受理するのは `POST` メソッドと `GET /v1/openapi.json`（Issue #2244。GET は
-//! パスと一体で判定する唯一の例外）・`HTTP/1.1` のみ（閉じた語彙）で、それ以外
-//! （非対応メソッド・非対応バージョン・CRLF 以外の行終端・4 KiB 超過・トークン
-//! 数不正等）はすべて [`FrameError::Malformed`] として拒否する（fail-closed）。
-//! `FrameError` は `crate::framing` が pg wire 経路向けに定義した型をそのまま
-//! 流用し、`error_class()` は `08P01`（`ErrorClass::ProtocolViolation`）へ
-//! 写像される（`.claude/rules/coding-rust.md` の fail-closed 方針を HTTP 経路
-//! でも共有する）。
+//! 受理するのは `POST` メソッドと `GET /v1/openapi.json`（GET はパスと一体で判定する唯一の例外）・`HTTP/1.1` のみ
+//! （閉じた語彙）で、それ以外（非対応メソッド・非対応バージョン・CRLF 以外の行終端・4 KiB 超過・トークン数不正等）は
+//! すべて [`FrameError::Malformed`] として拒否する（fail-closed）。`FrameError` は `crate::framing` が pg wire 経路向けに
+//! 定義した型を流用し、`error_class()` は `08P01`（`ErrorClass::ProtocolViolation`）へ写像される。
 //!
-//! 受信データ経路のため `unwrap`/`expect`/添字アクセス（`[]`）を用いず、
-//! `get()`・`first()`・`checked_*` で処理する。ヒープ確保も行わない
-//! （[`RequestLine::target`] は入力バッファからの借用）。
-//!
-//! 対応: TASK-173（ポインタ: `docs/spec/05-tasks.md`。対象ビヘイビア HTTP-2,
-//! HTTP-11）。
+//! 受信データ経路のため `unwrap`/`expect`/添字アクセス（`[]`）を用いず、`get()`・`first()`・`checked_*` で処理する。
+//! ヒープ確保も行わない（[`RequestLine::target`] は入力バッファからの借用）。
 
 use crate::framing::FrameError;
 

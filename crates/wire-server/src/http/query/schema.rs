@@ -1,48 +1,23 @@
 //! `POST /v1/query` の JSON クエリオブジェクトに対する意味的検証ヘルパー
-//! （Issue #760。対象ビヘイビア TASK-175・NOSQL-8・HTTP-7。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-175・`docs/spec/04-behavior/nosql-surface.md`
-//! NOSQL-2〜NOSQL-10）。
+//! （NOSQL-8・HTTP-7。ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-2〜NOSQL-10）。
 //!
-//! 責務境界: `engine::json::parse_json` は構文解析（untrusted テキスト →
-//! [`engine::json::JsonValue`]）までが責務で、「意味的な検証は呼び出し元が
-//! 行う」契約になっている（`json.rs` モジュールドキュメント参照）。本モジュール
-//! はその呼び出し元側の共通部品で、op ごとに宣言した [`ObjectSchema`] に照らし
-//! 「必須キー欠落」「未知キー」「型不一致（`null` を含む）」の 3 類型を検査する。
-//! いずれも [`SchemaError`] として `42601`（`UnsupportedSqlSyntax`）へ fail-closed
-//! に写像する（`engine::json::JsonError` と同じ分類。構文エラー・意味エラーが
-//! クライアントには同じ `wire_code` として収束する）。
-//!
-//! op 名の許可リスト・未知 op の `0A000` 判定は [`super::op::Op`]
-//! （Issue #759・TASK-179・NOSQL-1・NOSQL-9）が担い、[`schema_for`] は
+//! 責務境界: `engine::json::parse_json` は構文解析までが責務で、意味的な検証は呼び出し元が行う契約。
+//! 本モジュールは op ごとの [`ObjectSchema`] に照らして「必須キー欠落」「未知キー」「型不一致
+//! （`null` を含む）」を検査し、いずれも [`SchemaError`] として `42601` へ fail-closed に写像する。
+//! op 名の許可リスト・未知 op の `0A000` 判定は [`super::op::Op`] が担い、[`schema_for`] は
 //! `super::op::Op::parse` へ委譲する薄い表引きに留まる。
 //!
-//! 対象外（後続 Issue の担当。二重実装しない）:
-//! - フィールド値の**語彙・範囲**検査（`filter[].op` の `eq`／`prefix`、
-//!   `aggregates[].fn`／`having[].fn`／`having[].op` の関数名・演算子語彙、
-//!   `limit` の非負性等。#761・#763・#766・#768。`group_by`／`having` の
-//!   意味検証は [`super::aggregate`]（#769）が担う。`scan` の `sort[].dir`
-//!   語彙〔`"asc"`／`"desc"` 以外の拒否〕は [`super::scan`]（Issue #946・
-//!   NOSQL-15）が担う）
+//! 対象外（他モジュールの担当。二重実装しない）:
+//! - フィールド値の語彙・範囲検査（`filter[].op`、`aggregates[].fn`／`having[].fn`／`having[].op`、
+//!   `limit` の非負性等）。`group_by`／`having` は [`super::aggregate`]、`sort[].dir` は [`super::scan`]。
+//! - `insert`／`update`／`delete` の `operation_id` の可否（構成依存。既定は省略として受理、
+//!   `--require-operation-id` と分割実行は `23502`）・列検証・束縛・実行。`update` の `set` 禁止列
+//!   （`id`／`tenant_id`／`visibility`）検査も [`super::insert`]・[`super::update`]・[`super::delete`]・
+//!   [`super::dml_target`] 側で、ここは `UPDATE_SCHEMA`（`set` は [`FieldType::AnyObject`] の型のみ）の宣言に留める。
+//! - 任意キー `returning` の値の意味検査・分割実行との併用拒否（[`super::returning`]）。型のみここで検査する。
 //!
-//! `insert` op の `operation_id` 欠落／`null`／空文字の可否は構成依存（既定は省略として受理・`--require-operation-id` と分割実行は `23502`。Issue #2203）・`rows[*]` の
-//! 列検証・engine への束縛・実行は [`super::insert`]（Issue #771・NOSQL-6）が担う。
-//!
-//! `update`／`delete` op（Issue #875・NOSQL-12）の `set` 禁止列（`id`／
-//! `tenant_id`／`visibility`）検査・`where`／`filter` の排他判定・列名解決・
-//! `operation_id` 欠落／`null`／空文字の可否は構成依存（既定は省略として受理・`--require-operation-id` と分割実行は `23502`。Issue #2203）・engine への束縛・実行は
-//! [`super::update`]・[`super::delete`]・[`super::dml_target`]（Issue
-//! #876・TASK-186・NOSQL-6・NOSQL-12）が担う。本モジュールでは
-//! `UPDATE_SCHEMA`（`set` を任意キーのオブジェクトとして型のみ検査する
-//! [`FieldType::AnyObject`]）・`DELETE_SCHEMA` の宣言に留める。
-//!
-//! `insert`／`update`／`delete` の任意キー `returning`（Issue #2090・NOSQL-22）は
-//! 型（文字列または文字列配列）のみ本モジュールが検査し、値（`"*"`／列名配列）の
-//! 意味検査・分割実行との併用拒否は [`super::returning`] が担う。
-//!
-//! 未知キーは無視せず拒否する（NOSQL-8 の一般則。クライアント自己申告の
-//! `tenant_id`（HTTP-7）・`HINT ORDER`／`SET search_mode` 相当フィールド
-//! （NOSQL-9）・`scan` への `vector`／`plan`／`mode`／`hybrid` 付与拒否
-//! （NOSQL-3）は、いずれもこの一般則で自然に成立する）。
+//! 未知キーは無視せず拒否する（NOSQL-8 の一般則）。自己申告の `tenant_id`（HTTP-7）・`HINT ORDER`／
+//! `SET search_mode` 相当（NOSQL-9）・`scan` への `vector`／`plan`／`mode`／`hybrid` 付与（NOSQL-3）も同じ。
 
 use std::collections::BTreeMap;
 

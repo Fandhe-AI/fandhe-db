@@ -1,27 +1,20 @@
-//! `POST /v1/query` の分割実行 DML 語彙（Issue #1130・TASK-186 系・対象ビヘイビア
-//! NOSQL-12・ERR-1／2／4・RLS-9／10・RECOVER-11。ポインタ: ADR
-//! `docs/design/partitioned-dml.md` 10 節）。
+//! `POST /v1/query` の分割実行 DML 語彙（対象ビヘイビア NOSQL-12・ERR-1／2／4・
+//! RLS-9／10・RECOVER-11。ポインタ: ADR `docs/design/partitioned-dml.md` 10 節）。
 //!
-//! 責務境界（wire 層は JSON の形と値の検証・engine 呼び出し・応答写像だけを担い、
-//! 実行器・内容照合ハッシュ・上限・失敗写像は engine 側の共有本体に一任する）:
+//! 責務境界: wire 層は JSON の形と値の検証・engine 呼び出し・応答写像だけを担い、実行器・内容照合ハッシュ・上限・失敗写像は engine 側に一任する。
 //!
-//! - [`parse_modifier`]: `update`／`delete` op の分割実行修飾（`mode`・`chunk`）の解析。
-//!   [`super::update`]・[`super::delete`] の `execute` が `bind_target_form` の後で呼ぶ。
-//!   `mode` は `"partitioned"` だけを受理し（それ以外は黙って原子実行へ切り替えず `42601`）、
-//!   `chunk` は `mode` 指定時だけ有効（SQL で `PARTITIONED` 無しの `CHUNK` が構文エラーに
-//!   なるのと同じ）。`chunk` の値は SQL 字句解析とのパリティ（`0`・小数・`usize` 超過は
-//!   `22000`、負数は `42601`）。サーバー幅超過の `22000` は engine の
+//! - [`parse_modifier`]: `update`／`delete` op の分割実行修飾（`mode`・`chunk`）の解析。[`super::update`]・[`super::delete`] の
+//!   `execute` が `bind_target_form` の後で呼ぶ。`mode` は `"partitioned"` だけを受理し（それ以外は黙って原子実行へ切り替えず `42601`）、
+//!   `chunk` は `mode` 指定時だけ有効（SQL で `PARTITIONED` 無しの `CHUNK` が構文エラーになるのと同じ）。`chunk` の値は SQL 字句解析との
+//!   パリティ（`0`・小数・`usize` 超過は `22000`、負数は `42601`）。サーバー幅超過の `22000` は engine の
 //!   `EngineCore::execute_bound_partitioned_*_in_session` が判定する。
-//! - [`check_target_form`]: 修飾は述語形（`filter`）のときだけ受理する（`where` との組合せは
-//!   `42601`）。
-//! - `show_partitioned_dml`／`cancel_partitioned_dml` op の [`execute_show`]／
-//!   [`execute_cancel`]／[`handle_show`]／[`handle_cancel`]: SQL 表層の
-//!   `SHOW`／`CANCEL PARTITIONED DML` と同じ engine 実行本体へ委譲する。応答は engine が返す
-//!   `QueryResult` をそのまま [`super::response::encode`] へ渡す（該当なしは 0 行。
-//!   ジョブなし・他テナント・テーブルなし・見えないテーブルは応答バイト同一。RLS-9）。
+//! - [`check_target_form`]: 修飾は述語形（`filter`）のときだけ受理する（`where` との組合せは `42601`）。
+//! - `show_partitioned_dml`／`cancel_partitioned_dml` op の [`execute_show`]／[`execute_cancel`]／
+//!   [`handle_show`]／[`handle_cancel`]: SQL 表層の `SHOW`／`CANCEL PARTITIONED DML` と同じ
+//!   engine 実行本体へ委譲し、`QueryResult` をそのまま [`super::response::encode`] へ渡す
+//!   （該当なしは 0 行。ジョブなし・他テナント・テーブルなし・見えないテーブルは応答バイト同一。RLS-9）。
 //! - [`encode_engine_error`]: `VD001`（部分完了）・`VD002`（取り消し）を HTTP 409 と
-//!   `data.committed`・`data.operation_id` 付きの本文へ写像する。それ以外の分類は通常の
-//!   エラー応答のまま。
+//!   `data.committed`・`data.operation_id` 付きの本文へ写像する。それ以外は通常のエラー応答。
 //!
 //! テナントは `principal`（唯一の入口）からのみ導出する（`security.md` P0）。JSON・ヘッダの
 //! `tenant_id` 自己申告は gate のスキーマ検証が未知キーとして `42601` にする。
