@@ -64,6 +64,9 @@ pub(crate) struct TableFootprint {
     pub(crate) public: bool,
     /// `Private` 行を書き換えたテナントの集合（畳まない）。
     pub(crate) private_tenants: BTreeSet<Box<str>>,
+    /// matview の文脈の実体を書き換えたテナントの集合（畳まない）。そのテナントの読み手には、許可する可視性に
+    /// 関わらず可視（Public だけを許す文脈の読み手にも伝える）。他テナントの読み手には不可視。
+    pub(crate) context_tenants: BTreeSet<Box<str>>,
     /// 表のスキーマやカタログを変えたか。
     pub(crate) ddl: bool,
 }
@@ -74,6 +77,7 @@ impl TableFootprint {
         1usize
             .saturating_add(usize::from(self.public))
             .saturating_add(self.private_tenants.len())
+            .saturating_add(self.context_tenants.len())
     }
 
     /// この足跡が `ctx` のセッションから見て衝突の原因になるか（#2405）。
@@ -87,11 +91,18 @@ impl TableFootprint {
                 .private_tenants
                 .iter()
                 .any(|t| ctx.is_visible(t, Visibility::Private))
+            || self
+                .context_tenants
+                .iter()
+                .any(|t| t.as_bytes() == ctx.tenant_id().as_bytes())
     }
 
     /// 行の足跡が 1 つも無く DDL でもないか（0 行更新で表だけを触った場合）。
     fn is_empty(&self) -> bool {
-        !self.public && self.private_tenants.is_empty() && !self.ddl
+        !self.public
+            && self.private_tenants.is_empty()
+            && self.context_tenants.is_empty()
+            && !self.ddl
     }
 }
 
@@ -429,6 +440,8 @@ enum Undo {
     Public(Box<str>),
     /// 表の Private 行の足跡にテナントが加わった（要素 +1）。
     Private(Box<str>, Box<str>),
+    /// 表の文脈の実体の足跡にテナントが加わった（要素 +1）。
+    Context(Box<str>, Box<str>),
     /// DDL 印が false から true に変わった（要素数は変えない）。
     Ddl(Box<str>),
 }
@@ -531,6 +544,23 @@ impl Frame {
         self.check_overflow(&mut st);
     }
 
+    /// matview の文脈の実体の書き換えを足跡へ積む（そのテナントの読み手にだけ可視。可視性の許可に依らない）。
+    fn add_context_entity(&self, table: &str, tenant: &str) {
+        let table = lower(table);
+        let mut st = self.lock();
+        if st.overflow {
+            return;
+        }
+        if let Some((fp, elements, undo)) = Self::entry_mut(&mut st, &table) {
+            if !fp.context_tenants.contains(tenant) {
+                fp.context_tenants.insert(tenant.into());
+                *elements = elements.saturating_add(1);
+                undo.push(Undo::Context(table.as_ref().into(), tenant.into()));
+            }
+        }
+        self.check_overflow(&mut st);
+    }
+
     fn add_ddl(&self, table: &str) {
         let table = lower(table);
         let mut st = self.lock();
@@ -577,6 +607,12 @@ impl Frame {
                 Undo::Private(name, tenant) => {
                     if let Some(fp) = st.tables.get_mut(&name) {
                         fp.private_tenants.remove(&tenant);
+                    }
+                    st.elements = st.elements.saturating_sub(1);
+                }
+                Undo::Context(name, tenant) => {
+                    if let Some(fp) = st.tables.get_mut(&name) {
+                        fp.context_tenants.remove(&tenant);
                     }
                     st.elements = st.elements.saturating_sub(1);
                 }
@@ -677,6 +713,14 @@ pub(crate) fn note_row(
 ) {
     if let Some(frame) = frame_for(write_txn) {
         frame.add_row(table, tenant, visibility);
+    }
+}
+
+/// matview の文脈の実体（テナント `tenant` の文脈の分）を書き換えることを足跡へ積む。`note_row` と違い、
+/// 文脈が Private を許さない（Public だけの）場合も、同じテナントの読み手には競合が伝わる。他テナントには不可視。
+pub(crate) fn note_context_entity(write_txn: &redb::WriteTransaction, table: &str, tenant: &str) {
+    if let Some(frame) = frame_for(write_txn) {
+        frame.add_context_entity(table, tenant);
     }
 }
 
@@ -1292,6 +1336,17 @@ mod tests {
         assert!(!conflicts_with(&read_set_of(&[]), &[rec(1, "a")], &me));
         // 大文字小文字は畳まれる。
         assert!(conflicts_with(&read_set_of(&["T"]), &[rec(1, "a")], &me));
+    }
+
+    /// 文脈の実体の足跡は、同じテナントの読み手には可視性の許可に依らず可視で、他テナントには不可視。
+    #[test]
+    fn context_entity_footprint_is_visible_only_to_its_tenant() {
+        let mut fp = TableFootprint::default();
+        fp.context_tenants.insert("a".into());
+        assert!(fp.visible_to(&pctx("a", &[Visibility::Public])));
+        assert!(fp.visible_to(&pctx("a", &[Visibility::Private])));
+        assert!(!fp.visible_to(&pctx("b", &[Visibility::Public, Visibility::Private])));
+        assert!(!fp.is_empty());
     }
 
     #[test]

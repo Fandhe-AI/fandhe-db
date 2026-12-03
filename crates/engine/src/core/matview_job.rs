@@ -42,7 +42,7 @@ use crate::catalog::materialized::{
 };
 use crate::catalog::{bump_table_generation_in_txn, CatalogError};
 use crate::sql::mode::SessionState;
-use crate::storage::{StorageError, Visibility};
+use crate::storage::StorageError;
 
 /// 1 文脈の実体化ジョブの入力。印の鍵（名前・世代・文脈）と版そのもので、評価に要る値（TimeZone 等）は書く txn の
 /// 中で印から読む。`Debug` は実装しない（文脈キーにテナント ID が含まれ、ログへ出さないため）。
@@ -278,12 +278,7 @@ impl EngineCore {
             Ok(MarkCas::Absent | MarkCas::VersionMismatch) => return Err(JobFailure::Corrupt),
             Err(e) => return Err(read_failure(&e)),
         }
-        crate::storage::commit_log::note_row(
-            &write_txn,
-            name,
-            ctx.tenant_id(),
-            Visibility::Private,
-        );
+        crate::storage::commit_log::note_context_entity(&write_txn, name, ctx.tenant_id());
         bump_table_generation_in_txn(&write_txn, name).map_err(|_| JobFailure::Storage)?;
         crate::recovery::commit_boundary::commit(write_txn).map_err(|_| JobFailure::Storage)?;
         Ok(MaterializationJobOutcome::Materialized)

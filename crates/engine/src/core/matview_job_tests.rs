@@ -696,11 +696,10 @@ fn attributed_legacy_layout_replaces_only_the_target_context() {
     assert!(c.contains("c1") && !c.contains("a1"), "{c}");
 }
 
-/// 既知の限界の固定: Private を許さない（Public だけの）文脈の読み手は、自分の実体を書き換えるジョブの commit
-/// でも `40001` にならない。足跡が `(テナント, Private)` で、その読み手には不可視のため（偽陰性。内容・件数は
-/// 出ない。設計記録 3.4 の実装の記録）。
+/// Private を許さない（Public だけの）文脈の読み手も、自分の実体を書き換えるジョブの commit で `40001` になる
+/// （足跡は可視性の許可に依らず、文脈のテナントの読み手に可視。他テナントには不可視は別のテストで固定）。
 #[test]
-fn public_only_reader_is_not_failed_by_its_own_context_job() {
+fn public_only_reader_is_failed_by_its_own_context_job() {
     let path = unique_db_path("job-public-only");
     let _g = CleanupGuard(path.clone());
     let public_only =
@@ -733,7 +732,7 @@ fn public_only_reader_is_not_failed_by_its_own_context_job() {
         "INSERT INTO other (id, embedding, n) VALUES (1, '[1.0, 0.0]', 1) USING OPERATION_ID 'job-pubco'",
     );
     assert!(
-        !matches!(r, Err(SqlSurfaceError::SerializationFailure)),
+        matches!(r, Err(SqlSurfaceError::SerializationFailure)),
         "{r:?}"
     );
 }
