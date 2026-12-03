@@ -622,7 +622,7 @@ fn distinct_and_order_by_work_for_comparable_column_types() {
     ));
 }
 
-/// `smallint` 列は `smallint[]`（専用の要素型）を返す（Issue #3230。以前は `0A000`）。
+/// `smallint` 列は `smallint[]`（専用の要素型）を返す。
 #[test]
 fn smallint_column_yields_a_smallint_array() {
     let (core, path) = build_core("sql57-arr-smallint");
@@ -639,7 +639,7 @@ fn smallint_column_yields_a_smallint_array() {
     );
 }
 
-/// `time` 列は `time[]`（専用の要素型）を返す（Issue #3232。以前は `0A000`）。
+/// `time` 列は `time[]`（専用の要素型）を返す。
 #[test]
 fn time_column_yields_a_time_array() {
     let (core, path) = build_core("sql57-arr-time");
@@ -985,7 +985,7 @@ fn distinct_and_order_by_accept_uuid_expressions_like_columns() {
     }
 }
 
-/// Bugbot 指摘: `DISTINCT` の直後が符号付き数値・`NULL` でも修飾子として読む（`distinct` 列からの
+/// `DISTINCT` の直後が符号付き数値・`NULL` でも修飾子として読む（`distinct` 列からの
 /// 減算と取り違えない）。
 #[test]
 fn distinct_modifier_is_recognized_before_signed_literals_and_null() {

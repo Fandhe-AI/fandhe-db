@@ -77,17 +77,11 @@ fn extended_schema(enum_def: std::sync::Arc<engine::catalog::EnumTypeDef>) -> Ta
             ),
             ColumnDef::new("blob", ColumnType::Bytea, true),
             ColumnDef::new("mood", ColumnType::Enum(enum_def), true),
-            // `JSON`／`JSONB` 列（Issue #939 レビュー指摘: `bind_copy_record`・
-            // `bound_insert_byte_len` の `Value`／`ColumnType` 網羅 match が
-            // origin/main の JSON/JSONB 追加（Issue #889）に追随しておらず
-            // `E0004`（non-exhaustive patterns）でビルド不能だった。本テーブルで
-            // COPY 経由の束縛を固定する）。
+            // `JSON`／`JSONB` 列（`bind_copy_record`・`bound_insert_byte_len` の
+            // `Value`／`ColumnType` 網羅 match の対象。本テーブルで COPY 経由の束縛を固定する）。
             ColumnDef::new("doc", ColumnType::Json, true),
             ColumnDef::new("docb", ColumnType::Jsonb, true),
-            // `NUMERIC`／`UUID` 列（PR #1018 レビュー指摘対応時に発覚: origin/main
-            // で追加された NUMERIC（Issue #885）・UUID（Issue #887）へ
-            // `bind_copy_record`・`bound_insert_byte_len` の網羅 match が追随
-            // しておらず `E0004`（non-exhaustive patterns）でビルド不能だった。
+            // `NUMERIC`／`UUID` 列（`bind_copy_record`・`bound_insert_byte_len` の網羅 match の対象。
             // 本テーブルで COPY 経由の束縛を固定する）。
             ColumnDef::new(
                 "price",
@@ -128,9 +122,8 @@ fn select_ext_cells(core: &EngineCore, tenant: &str, id: u64, columns: &str) -> 
     select_cells(core, tenant, EXT_TABLE, id, columns)
 }
 
-/// `select_ext_cells` の一般化版（テーブル名を引数化）。Cursor Bugbot 指摘
-/// （末尾 `\r`（CRLF ではない単独 CR）の COPY 行終端未除去）の回帰テストで
-/// `TABLE`（`docs`）の `note` 列を検証するために追加。
+/// `select_ext_cells` の一般化版（テーブル名を引数化）。末尾 `\r`（CRLF ではない単独 CR）の
+/// 回帰テストで `TABLE`（`docs`）の `note` 列を検証するために使う。
 fn select_cells(core: &EngineCore, tenant: &str, table: &str, id: u64, columns: &str) -> Vec<Cell> {
     let policy = ctx(tenant);
     let mut session = SessionState::default();
@@ -400,19 +393,13 @@ fn copy_from_stdin_csv_format_distinguishes_null_and_empty_and_quoted_comma() {
 
 /// CopyDone が「CRLF ではなく単独の `\r`」の直後に到達した場合（末尾行が
 /// `\n` を伴わずにストリームが終わる）、その `\r` を除去も保持もせず
-/// `22000` で fail-closed に拒否することを固定する（PostgreSQL の `COPY`
-/// が text 形式の裸 CR を `literal carriage return found in data`、CSV
-/// 形式の引用符なしフィールド中の裸 CR を `unquoted carriage return found
-/// in data` として拒否する契約に合わせる。codex-review 指摘
-/// PRRT_kwDOUAKASM6l0EjU: 「LF の無い CR は行終端と確定できず、無条件の
-/// 除去は入力の無言改変になる」との指摘を受け、以前の Cursor Bugbot 対応
-/// （`value\r\n` と `value\r` の格納値不一致を解消するための無条件除去）を
-/// 撤回し、両レビューを満たす fail-closed 拒否へ置き換えた）。text 形式は
-/// `RecordSplitter::finish`、CSV 形式（引用符なしフィールド）は
-/// `CsvRecordScanner::finish` の対応する分岐を検証する。引用符付き
-/// フィールド中の未終端 CRLF（`AfterQuoteCr` 状態のまま CopyDone）は
-/// 既存の `copy_from_stdin_rejects_...` 系テストが fail-closed 拒否を
-/// 固定済みで、本テストの対象ではない。
+/// `22000` で fail-closed に拒否することを固定する（PostgreSQL の `COPY` が text 形式の裸 CR を
+/// `literal carriage return found in data`、CSV 形式の引用符なしフィールド中の裸 CR を
+/// `unquoted carriage return found in data` として拒否する契約に合わせる。LF の無い CR は
+/// 行終端と確定できず、除去は入力の無言改変になるため拒否する）。text 形式は
+/// `RecordSplitter::finish`、CSV 形式（引用符なしフィールド）は `CsvRecordScanner::finish` の
+/// 対応する分岐を検証する。引用符付きフィールド中の未終端 CRLF（`AfterQuoteCr` 状態のまま
+/// CopyDone）は既存の `copy_from_stdin_rejects_...` 系テストが固定済みで、本テストの対象ではない。
 #[test]
 fn copy_from_stdin_rejects_lone_trailing_cr_on_final_unterminated_line() {
     let (core, path) = open_engine("copy-from-text-lone-cr-finish");
@@ -462,8 +449,7 @@ fn copy_from_stdin_rejects_lone_trailing_cr_on_final_unterminated_line() {
 
 /// mid-stream（レコード終端の直前ではない位置）に裸の `\r` が現れ、直後に
 /// `\n` が続かない場合も同じ `22000` で拒否し、レコード末尾での挙動と
-/// 一貫させることを固定する（codex-review 指摘 PRRT_kwDOUAKASM6l0EjU
-/// が求めた一貫性確認）。text 形式はフィールド途中の裸 CR、CSV 形式は
+/// 一貫させることを固定する。text 形式はフィールド途中の裸 CR、CSV 形式は
 /// カンマ直前・引用符なしフィールド途中の裸 CR をそれぞれ検証する。
 #[test]
 fn copy_from_stdin_rejects_bare_carriage_return_mid_field() {
@@ -861,7 +847,7 @@ fn copy_to_stdout_rejects_table_form_to_file() {
 }
 
 // ---------------------------------------------------------------------
-// `WITH` 句の丸括弧必須化（Issue #939 codex-review 指摘の是正）:
+// `WITH` 句の丸括弧必須化:
 // `WITH` を消費した直後に `(FORMAT ...)` が続かない場合、既定 `Text` として
 // 誤受理せず `42601` で拒否することを固定する。
 // ---------------------------------------------------------------------
@@ -897,9 +883,7 @@ fn copy_from_stdin_rejects_with_clause_without_parens() {
 }
 
 // ---------------------------------------------------------------------
-// FROM STDIN: BOOLEAN／ARRAY／BYTEA／ENUM 列の束縛
-// （Issue #939 レビュー指摘: cc232e6 で `bind_copy_record` へ追加した該当
-// match アームがどのテストからもカバーされていなかったため追加）
+// FROM STDIN: BOOLEAN／ARRAY／BYTEA／ENUM 列の束縛（`bind_copy_record` の該当 match アーム）
 // ---------------------------------------------------------------------
 
 #[test]
@@ -967,8 +951,7 @@ fn copy_from_stdin_csv_format_binds_boolean_array_bytea_enum_columns() {
 }
 
 /// `JSON`／`JSONB` 列を COPY FROM STDIN で束縛できることを固定する
-/// （Issue #939 レビュー指摘。`docs/spec` の JSON 列ビヘイビア ID は
-/// TABLE-14・TASK-198・Issue #889 を参照）。`JSON` は入力テキストを
+/// （`docs/spec` の JSON 列ビヘイビア ID は TABLE-14・TASK-198 を参照）。`JSON` は入力テキストを
 /// そのまま保持し、`JSONB` はキー順を辞書順へ正規化・空白を除去して
 /// 保持する契約（`crate::json::canonicalize_jsonb_text`）を COPY 経路でも
 /// 維持することを確認する。
@@ -1002,9 +985,8 @@ fn copy_from_stdin_text_format_binds_json_and_jsonb_columns() {
 }
 
 /// `NUMERIC`／`UUID` 列を COPY FROM STDIN で束縛できることを固定する
-/// （PR #1018 レビュー指摘対応時に発覚した origin/main マージ由来の
-/// `bind_copy_record`／`bound_insert_byte_len` 網羅漏れの回帰テスト。
-/// TABLE-13〔検討中〕・TASK-197・Issue #885・#887）。
+/// （`bind_copy_record`／`bound_insert_byte_len` の網羅 match の回帰テスト。
+/// TABLE-13〔検討中〕・TASK-197）。
 #[test]
 fn copy_from_stdin_text_format_binds_numeric_and_uuid_columns() {
     let (core, path) = open_engine_ext("copy-from-ext-numeric-uuid");

@@ -250,7 +250,7 @@ fn tail_cte_derived_from_a_plain_cte_in_a_join() {
 }
 
 /// 導出層（先行 CTE を読む tail CTE）の序数 `ORDER BY` は本文の投影位置の列へ解決される
-/// （PR #2733 レビュー指摘。`plan_rows` が序数を `42601` で拒否していた）。
+/// （`plan_rows` は序数を拒否せず投影位置で解決する）。
 #[test]
 fn derived_tail_cte_resolves_ordinal_order_by_in_a_join() {
     let (core, _g) = open_with(None);
@@ -361,7 +361,7 @@ fn inline_only_context_rejects_tail_cte() {
 }
 
 /// 導出層（先行 CTE を読む tail CTE）の `LIMIT` 省略は、単一表経路と同じく `OFFSET` 適用後の件数で
-/// 結果行数上限を判定する（PR #2733 レビュー指摘）。alice の可視行は 6 行・上限 5。
+/// 結果行数上限を判定する。alice の可視行は 6 行・上限 5。
 #[test]
 fn derived_tail_cte_without_limit_is_capped_after_offset() {
     let (core, _g) = open_with(Some(ResultLimits::new(5)));
@@ -388,8 +388,8 @@ fn derived_tail_cte_star_ordinal_order_by_is_unsupported() {
 }
 
 /// 導出層（先行 CTE を読む tail CTE）の明示 `LIMIT` は `ORDER BY`／`LIMIT` 適用後の件数で判定し、
-/// 非共有の親が暗黙の行数上限を超えていても成功する（PR #2733 レビュー指摘。単一表経路との整合）。
-/// `LIMIT` なしの本文は従来どおり `54000`。alice の可視行は 6 行・上限 5。
+/// 非共有の親が暗黙の行数上限を超えていても成功する（単一表経路と同じ）。
+/// `LIMIT` なしの本文は `54000`。alice の可視行は 6 行・上限 5。
 #[test]
 fn derived_tail_cte_explicit_limit_is_not_capped_by_the_parent() {
     let (core, _g) = open_with(Some(ResultLimits::new(5)));

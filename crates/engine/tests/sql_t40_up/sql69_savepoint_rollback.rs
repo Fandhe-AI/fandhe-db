@@ -294,8 +294,7 @@ fn rollback_to_does_not_touch_other_tenants_committed_rows() {
     assert_eq!(committed_rows(&core, &a), 0);
 }
 
-/// savepoint より後に宣言したカーソルは `ROLLBACK TO` で閉じられ、取り消した行を返さない
-/// （PR #2863 レビュー指摘）。
+/// savepoint より後に宣言したカーソルは `ROLLBACK TO` で閉じられ、取り消した行を返さない。
 #[test]
 fn rollback_to_closes_cursors_declared_after_savepoint() {
     let (core, _g) = new_core("sql69-rb-cursor");

@@ -2,13 +2,17 @@
 //! 拒否の SQLSTATE を PostgreSQL の再計画に揃えて細かくする診断（Issue #3824・SQL-80 のポインタ。設計記録:
 //! `docs/design/explicit-transaction.md`）。
 //!
-//! 呼び出し元は `refresh_prepared_src_view` の `param_types` 食い違いの分岐だけで、Bind・Describe(S) が通る。
-//! ここは拒否を別の拒否へ置き換えるだけで、受理は一切広げない（fail-closed）。判定順は次のとおり。
+//! 呼び出し元は `refresh_prepared_src_view` の `param_types` 食い違いの分岐（版が食い違うときだけ）で、Bind・Describe(S) が通る。
+//! Issue #3823 で、Parse 時の型を宣言にした再解析が成功しガードを通る形に限り受理する（PostgreSQL は Bind で引数の型を
+//! Parse 時のまま再計画する）。それ以外は拒否のまま（fail-closed）。判定順は次のとおり。
 //!
 //! 1. Parse 時に列へ解決していた `$n` が再 Parse で列に解決できなくなった（列を引けない出現がある）なら、名前を含まない
 //!    固定文言の `42703`（[`SqlSurfaceError::PreparedColumnVanished`]）。
 //! 2. Parse 時の型を宣言として再 Parse し直し、返ったエラーが型の食い違い（`42804`・`42883`）ならそれを返す。
-//! 3. それ以外（再 Parse が成功する・許可リスト外のエラー・宣言へ写せない型）は従来どおり `0A000`。
+//! 3. 再 Parse が成功し、route が Plain・件数一致・型の変わった各スロットが列型のまま（共有 `$n` の統合失敗などで
+//!    `Text`・`Declared` へ倒れていない）なら受理する。型の変わったスロットだけを宣言にする（無関係なスロットに
+//!    値検証を足さない）。
+//! 4. それ以外（許可リスト外のエラー・宣言へ写せない型・ガード違反）は従来どおり `0A000`。
 //!
 //! 判定に使うのは再 Parse が自テナントの重ね見で計算した結果だけで、新しいカタログ照会を足さない
 //! （他テナントの存在情報を応答へ出さない）。
@@ -87,11 +91,51 @@ pub(super) fn is_passthrough_type_error(e: &SqlSurfaceError) -> bool {
     )
 }
 
+/// 型の変わった `$n` の再解析の結果（[`EngineCore::resolve_param_type_change`] の返り値）。
+pub(super) enum ParamTypeChangeOutcome {
+    /// Parse 時の型を宣言にした再解析が成功し、受理のガードも通った。呼び出し元は再 Parse した文を後段へ進める。
+    Accept(Box<PreparedSql>),
+    /// 従来どおりの拒否（`0A000`・`42703`・`42804`・`42883`）。
+    Reject(SqlSurfaceError),
+}
+
+/// 再解析の宣言列を組む。Parse 時と型が変わったスロットにだけ Parse 時の型を宣言として写し、
+/// 変わっていないスロットは元の宣言のままにする（型の変わらないスロットへ Bind の値検証を新しく加えない）。
+/// 変わったスロットが宣言へ写せない型（ベクトル・配列・ENUM 等）なら `None`（`0A000` に倒す）。
+pub(super) fn replan_declarations(
+    old: &[PreparedParamType],
+    new: &[PreparedParamType],
+    declared: &[Option<DeclaredParamType>],
+) -> Option<Vec<Option<DeclaredParamType>>> {
+    if old.len() != new.len() || old.len() != declared.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(old.len());
+    for ((o, n), d) in old.iter().zip(new).zip(declared) {
+        if o == n {
+            out.push(*d);
+        } else {
+            out.push(Some(declared_from_advertised(o, *d)?));
+        }
+    }
+    Some(out)
+}
+
+/// 受理のガード。変わった各スロットが再解析後も 1 つの列型へ推論できていること、かつ件数が同じであること。
+/// `Text`・`VectorText`・`Declared` への倒れ（共有 `$n` の統合失敗など）は受理しない（fail-closed）。
+pub(super) fn replan_guard_passes(old: &[PreparedParamType], new: &[PreparedParamType]) -> bool {
+    old.len() == new.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(o, n)| o == n || matches!(n, PreparedParamType::Column(_)))
+}
+
 impl EngineCore {
-    /// `$n` の型が Parse 時から変わった準備済み文の拒否を、PostgreSQL の再計画に揃えた SQLSTATE にする。
-    /// `fallback` は従来の拒否（`0A000`）。受理へは倒さない。
+    /// `$n` の型が Parse 時から変わった準備済み文を、Parse 時の型で再解析して受理するか拒否する（Issue #3823・#3824）。
+    /// `fallback` は従来の拒否（`0A000`）。受理は「再解析が成功し、ガードを通る」ときだけ（fail-closed）。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn diagnose_param_type_change(
+    pub(super) fn resolve_param_type_change(
         &self,
         session: &SessionState,
         prepared: &PreparedSql,
@@ -101,32 +145,34 @@ impl EngineCore {
         path_src: Option<PathSnap<'_>>,
         probe: Option<&dyn NonTableProbe>,
         fallback: SqlSurfaceError,
-    ) -> SqlSurfaceError {
+    ) -> ParamTypeChangeOutcome {
+        use ParamTypeChangeOutcome::{Accept, Reject};
         if vanished_param_column(&prepared.param_types, new_types, new_unresolved) {
-            return SqlSurfaceError::PreparedColumnVanished;
+            return Reject(SqlSurfaceError::PreparedColumnVanished);
         }
-        if prepared.param_types.len() != prepared.declared.len() {
-            return fallback;
-        }
-        let mut parse_time = Vec::with_capacity(prepared.param_types.len());
-        for (adv, decl) in prepared.param_types.iter().zip(&prepared.declared) {
-            match declared_from_advertised(adv, *decl) {
-                Some(d) => parse_time.push(Some(d)),
-                None => return fallback,
-            }
-        }
+        let Some(decl) = replan_declarations(&prepared.param_types, new_types, &prepared.declared)
+        else {
+            return Reject(fallback);
+        };
         let _session_tz_scope =
             crate::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
         match self.parse_sql_prepared_in_session_inner(
             session,
             source_sql,
-            &parse_time,
+            &decl,
             path_src,
             probe,
             &std::cell::Cell::new(false),
         ) {
-            Err(e) if is_passthrough_type_error(&e) => e,
-            _ => fallback,
+            Err(e) if is_passthrough_type_error(&e) => Reject(e),
+            Ok(re)
+                if matches!(re.route, crate::core::temp_route::PreparedRoute::Plain)
+                    && re.param_count == prepared.param_count
+                    && replan_guard_passes(&prepared.param_types, &re.param_types) =>
+            {
+                Accept(Box::new(re))
+            }
+            _ => Reject(fallback),
         }
     }
 }
@@ -235,5 +281,53 @@ mod tests {
         assert!(!is_passthrough_type_error(
             &EngineCore::refresh_incompatible()
         ));
+    }
+
+    #[test]
+    fn replan_declarations_cover_only_changed_slots() {
+        use DeclaredParamType as D;
+        let old = [scalar(ColumnType::Integer), scalar(ColumnType::Text)];
+        let new = [scalar(ColumnType::BigInt), scalar(ColumnType::Text)];
+        assert_eq!(
+            replan_declarations(&old, &new, &[None, None]),
+            Some(vec![Some(D::Int4), None])
+        );
+        // 変わっていないスロットの宣言は保つ。変わったスロットは元の宣言を優先する。
+        assert_eq!(
+            replan_declarations(&old, &new, &[Some(D::Int8), Some(D::Text)]),
+            Some(vec![Some(D::Int8), Some(D::Text)])
+        );
+        // 変わったスロットが写せない型なら None。
+        let vec_old = [scalar(ColumnType::Vector(3))];
+        assert_eq!(
+            replan_declarations(&vec_old, &[scalar(ColumnType::Text)], &[None]),
+            None
+        );
+        assert_eq!(replan_declarations(&old, &new[..1], &[None, None]), None);
+    }
+
+    #[test]
+    fn replan_guard_requires_changed_slots_to_stay_column_typed() {
+        let old = [scalar(ColumnType::Integer), scalar(ColumnType::Text)];
+        assert!(replan_guard_passes(
+            &old,
+            &[scalar(ColumnType::BigInt), scalar(ColumnType::Text)]
+        ));
+        assert!(!replan_guard_passes(
+            &old,
+            &[PreparedParamType::Text, scalar(ColumnType::Text)]
+        ));
+        assert!(!replan_guard_passes(
+            &old,
+            &[
+                PreparedParamType::Declared(DeclaredParamType::Int4),
+                scalar(ColumnType::Text)
+            ]
+        ));
+        assert!(!replan_guard_passes(
+            &old,
+            &[PreparedParamType::VectorText, scalar(ColumnType::Text)]
+        ));
+        assert!(!replan_guard_passes(&old, &old[..1]));
     }
 }

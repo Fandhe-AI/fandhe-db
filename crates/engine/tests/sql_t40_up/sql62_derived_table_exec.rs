@@ -354,8 +354,8 @@ fn unsupported_shapes_stay_fail_closed() {
     assert_eq!(code(&core, "alice", sql), "42601", "{sql}");
 }
 
-/// Issue #3321: 外側参照の無い `FROM LATERAL (SELECT ...)` は通常の派生表と同じ結果になる
-/// （以前は固定 `0A000`。外側参照のある形は `sql62_lateral_bind.rs`）。
+/// 外側参照の無い `FROM LATERAL (SELECT ...)` は通常の派生表と同じ結果になる
+/// （外側参照のある形は `sql62_lateral_bind.rs`）。
 #[test]
 fn lateral_without_outer_reference_runs_like_a_derived_table() {
     let (core, _g) = open_seeded();

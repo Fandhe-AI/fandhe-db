@@ -332,12 +332,10 @@ fn count_of_nullif_counts_only_non_null_values() {
 
 #[test]
 fn count_distinct_of_nullif_counts_only_non_null_distinct_values() {
-    // Cursor Bugbot（PR #1101 レビュー指摘）: `COUNT(DISTINCT NULLIF(...))` の
-    // ような、NULL を返しうるスカラー式を `COUNT(DISTINCT expr)` に渡すと、
-    // `sql::aggregate` の distinct 観測経路が `ExprValue::Null` を「実装バグ」
-    // 扱いして internal error（`accumulator_bug`）になっていた。非 distinct の
-    // `COUNT(NULLIF(...))`（上の `count_of_nullif_counts_only_non_null_values`）
-    // と同じ「NULL は対象から除外する」契約を distinct 側でも成立させる。
+    // NULL を返しうるスカラー式（`COUNT(DISTINCT NULLIF(...))`）を渡しても、
+    // `sql::aggregate` の distinct 観測経路は `ExprValue::Null` を internal error にしない。
+    // 非 distinct の `COUNT(NULLIF(...))`（`count_of_nullif_counts_only_non_null_values`）と
+    // 同じ「NULL は対象から除外する」契約を distinct 側でも守る。
     let (core, _guard) = new_core_with_docs();
     let mut session = SessionState::default();
     let outcome = core
@@ -378,7 +376,7 @@ fn invisible_row_with_division_by_zero_in_case_does_not_error() {
 
 // --- 拒否経路（wire_code の決定性） --------------------------------------------
 
-/// 単純 CASE（Issue #3279。以前は `42601` で拒否していた）は受理され、同値の検索形と
+/// 単純 CASE は受理され、同値の検索形と
 /// 同じ結果になる。結果値は Rust 側の独立オラクル（`id == 2` の行だけ 20、他は ELSE の 0）で固定する。
 #[test]
 fn simple_case_form_is_accepted_and_matches_searched_form() {

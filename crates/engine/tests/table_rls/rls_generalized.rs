@@ -162,7 +162,7 @@ fn seed_corpus(storage: &Storage) -> Vec<RowTruth> {
                 // lang は visibility（i % 2）と独立な乱数で決める。両者を同じ i % 2 から
                 // 導出すると lang='ja' 述語が Public 行と完全一致してしまい、RLS を
                 // バイパスして述語だけで絞り込む実装バグを lang 述語つき shape では
-                // 検出できなくなる（codex-review 指摘）。
+                // 検出できなくなる。
                 let lang_is_ja = rng.next_u64().is_multiple_of(2);
                 let ctx = PolicyContext::with_visibilities(
                     tenant,
@@ -447,9 +447,8 @@ fn udf_reads_only_reach_visible_rows_across_tables_and_sessions() {
     for t in TABLES.iter() {
         for &tenant in TENANTS.iter() {
             // allow_private=false（Public-only 利用者）でも UDF 経路が自テナントの
-            // Private 行を誤って評価・返却しないことを固定する（codex-review 指摘。
-            // 従来は allow_private=true 固定だったため Public-only 時の回帰を
-            // 検出できなかった）。
+            // Private 行を誤って評価・返却しないことを固定する
+            // （allow_private=true だけでは Public-only 時の回帰を検出できない）。
             for allow_private in [false, true] {
                 let ctx = ctx_for(tenant, allow_private);
                 let mut session = SessionState::default();
@@ -526,7 +525,7 @@ fn udf_reads_only_reach_visible_rows_across_tables_and_sessions() {
                 // の両方を検証しないと「常に評価されない」実装でも通ってしまう）。
                 // 不可視（allow_private=false・Public-only）なら RLS が行自体を除外して
                 // UDF まで到達しないため、0 除算エラーにならず空結果になることを固定する
-                // （codex-review 指摘: Public-only 経路の UDF 未評価を検証）。
+                // （Public-only 経路の UDF 未評価を検証）。
                 let canary = truths
                     .iter()
                     .find(|r| r.table == t.name && r.tenant == tenant && r.is_zero_canary)
@@ -668,9 +667,8 @@ fn get_row_is_not_found_for_every_disallowed_row_and_ok_for_every_allowed_row() 
     for t in TABLES.iter() {
         for &viewer in TENANTS.iter() {
             // allow_private=false（既定の Public-only 権限）でも自テナントの Private
-            // 行が NotFound になることを固定する（codex-review 指摘。従来は
-            // allow_private=true 固定だったため、既定権限下での get_row 経由の
-            // 自テナント Private 行漏えい回帰を検出できなかった）。
+            // 行が NotFound になることを固定する（allow_private=true だけでは、
+            // 既定権限下での get_row 経由の自テナント Private 行漏えい回帰を検出できない）。
             for allow_private in [false, true] {
                 let ctx = ctx_for(viewer, allow_private);
                 for truth in truths.iter().filter(|r| r.table == t.name) {

@@ -189,9 +189,8 @@ fn vanished_column_forms_are_rejected_with_pg17_sqlstates_and_leave_no_partial_w
     }
 }
 
-/// 対照（fail-closed の確認）。拡がる型変更（消えていない）は従来どおり固定文言の `0A000` のまま、消えた列を含まない文は
-/// 受理される。消えた列へ `$n` を当てない形（リテラル）は Bind を通り、Execute で `42703`（段の差。行は書かない）。
-// tracked: #3697
+/// 対照。拡がる型変更（消えていない）は Parse 時の型で再解析して受理され（Issue #3823）、消えた列を含まない文も受理される。
+/// 消えた列へ `$n` を当てない形（リテラル）は Bind を通り、Execute で `42703`（段の差。行は書かない）。
 #[test]
 fn controls_keep_the_existing_rejection_and_acceptance() {
     let (core, _g) = world("sql3824-controls", false);
@@ -237,7 +236,7 @@ fn controls_keep_the_existing_rejection_and_acceptance() {
         "ALTER TABLE t DROP COLUMN k",
     );
     let a = observe(&core, "alice", &mut s, &mut t, &widen, &texts(&["2", "5"]));
-    assert_eq!(a, Ext::of(RI, RI, "skipped", "InTransaction"));
+    assert_eq!(a, Ext::of("ok", "ok", INS1, "InTransaction"));
     let b = observe(&core, "alice", &mut s, &mut t, &id_only, &texts(&["3"]));
     assert_eq!(b, Ext::of("ok", "ok", INS1, "InTransaction"));
     let c = observe(&core, "alice", &mut s, &mut t, &literal, &texts(&["4"]));
@@ -254,7 +253,9 @@ fn controls_keep_the_existing_rejection_and_acceptance() {
 
 /// 共有 `$1` が 2 つの整数列を参照して 1 つの列へ統合されている文で、片方の列だけを別の型種別へ変えても、列は在るので
 /// 消失（固定文言の `42703`）とは診断せず、従来の `0A000` のまま拒否する（統合失敗による `Text` への倒れを消失と誤認しない）。
-// tracked: #3697
+/// PG17 は再計画して受理する見込みだが、本実装は受理のガード（型の変わった `$n` が 1 つの列型へ再推論できること）に
+/// 掛かるため `0A000` のまま（Issue #3823。共有 `$n` を別の型で通す経路を作らない fail-closed）。
+// intentional: docs/design/explicit-transaction.md
 #[test]
 fn shared_param_over_two_columns_is_not_reported_as_vanished() {
     let (core, _g) = new_core("sql3824-shared");
