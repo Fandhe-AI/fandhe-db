@@ -2782,3 +2782,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 新設テストは `sql_t40_up` 束ね先の `sql3977_cancel.rs`（確認点・poll・期限切れの全位置の掃引）・`sql3977_roles.rs`（束縛ロールの行列・同じ Tx の `REVOKE`）・`sql3977_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3977_common.rs`。いずれも 3 テナントの越境を含む。設計記録は `explicit-transaction.md` の「#3977 の実装記録」。
 - 対象外: ビューの元・ビュー対象は #3973・#3976、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3979（DDL 済みの Tx の `UPDATE ... FROM` のトリガ発火の受理。SQL-53・SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_triggers`（`core/txn_ddl.rs`）の `UpdateFrom` の腕を削除し、発火を実行本体に任せた。許可リストは不変。
+- 新設テストは `sql_t40_up` 束ね先の `sql3979_update_from_triggers.rs`（発火の行列・比較対象と同じ拒否・巻き戻し・中断・3 テナント）。`sql3718`・`sql80`・`sql3772` の既存テストを受理側へ更新。設計記録は `explicit-transaction.md` の「#3979 の実装記録」。
+- 対象外: `DELETE ... USING` は #3980、`MERGE` は #3981、`check_post_ddl_triggers` の撤去は #3983、`EXPLAIN` は #3694。
