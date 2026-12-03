@@ -4,8 +4,8 @@
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
 //! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3828 で受理する（Describe は
-//! 重ね見で列を導く）。残る拒否（トリガ・ビュー・removed・SCHEMA・guarded・EXPLAIN）は固定文言の `0A000` の
-//! ままで、各テストに受け皿を `tracked:` で付ける。
+//! 重ね見で列を導く）。トリガの発火は Issue #3980 で受理した（`sql3980_delete_using_triggers` と、本ファイルの比較）。残る拒否（ビュー・removed・
+//! SCHEMA・guarded・EXPLAIN）は固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
 
@@ -26,9 +26,6 @@ const SCHEMA_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after SCHEMA DDL inside a transaction block yet";
 const GUARDED_MSG: &str =
     "not supported inside an explicit transaction: this statement is not supported after privilege, policy, role or trigger DDL inside a transaction block yet";
-const TRIGGER_MSG: &str =
-    "not supported inside an explicit transaction: this statement is not supported on a table with triggers after DDL inside a transaction block yet";
-
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = Storage::open(&path).expect("open storage");
@@ -469,100 +466,129 @@ fn trigger_world(core: &EngineCore, action: &str, trigger_ddl: &str) {
     }
 }
 
-/// 文の結果の表示・`audit` の行数（発火の有無）・`s.p`／`s.tt` の行数を返す。
-fn trigger_run(i: usize, action: &str, trigger: &str, sql: &str) -> (String, usize, usize, usize) {
-    let (core, _g) = new_core(&format!("sql3735-trg-{i}"));
+/// 文の結果の表示・Tx 内の `audit` の行数（発火の有無）・ROLLBACK の後の `audit`／`s.p`／`s.tt` の行数を返す。
+/// `committed_ddl` が真なら `ADD_EXTRA` を先に確定させた世界（DDL を積まない Tx。比較対象）。
+fn trigger_run(
+    i: usize,
+    action: &str,
+    trigger: &str,
+    sql: &str,
+    committed_ddl: bool,
+) -> (String, usize, usize, usize, usize) {
+    let (core, _g) = new_core(&format!("sql3735-trg-{i}-{committed_ddl}"));
     seed(&core);
     trigger_world(&core, action, trigger);
     let mut s = ddl_session();
+    if committed_ddl {
+        auto_ok(&core, "alice", &mut s, ADD_EXTRA);
+    }
     let mut txn = core.new_session_transaction();
     run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-    run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    if !committed_ddl {
+        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    }
     let e = show(run(&core, "alice", &mut s, &mut txn, sql));
     let failed = txn.status() == TransactionStatus::Failed;
-    // 受理された形も ROLLBACK して、行の事後状態は拒否の有無だけで判定する。
+    let in_tx = if failed {
+        0
+    } else {
+        count_in_tx(&core, &mut s, &mut txn, "SELECT n FROM audit")
+    };
+    // 受理された形も ROLLBACK して、行の事後状態を比べる。
     run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
     let audit = count(&core, &mut s, "SELECT n FROM audit");
     let parents = count(&core, &mut s, "SELECT id FROM s.p");
     let tts = count(&core, &mut s, "SELECT id FROM s.tt");
     assert_eq!(failed, e.starts_with("ERR"), "{trigger} / {sql}");
-    (e, audit, parents, tts)
+    (e, in_tx, audit, parents, tts)
 }
 
-// tracked: #3692
+/// トリガのある表・参照アクションの子表への `DELETE ... USING` は、DDL 済みの Tx でも比較対象の世界（同じ DDL を確定させた
+/// Tx）と同じ結果・同じ発火件数になる（Issue #3980。以前は書き込みの前に固定文言の `0A000` で拒否していた）。
+/// 発火件数（Tx 内の監査行数）は絶対値で固定し、ROLLBACK の後は何も残らない。
 #[test]
-fn delete_triggers_reject_before_any_write_even_with_zero_rows() {
+fn delete_triggers_fire_like_the_committed_ddl_oracle() {
     let cascade = "ON DELETE CASCADE";
     let setnull = "ON DELETE SET NULL";
     let noact = "";
     let on_tt = "DELETE FROM s.tt AS x USING u WHERE x.id = u.id";
+    let on_p = "DELETE FROM s.p AS x USING u WHERE x.id = u.id";
     let on_p0 = "DELETE FROM s.p AS x USING u WHERE x.id = u.id AND u.id = 99";
-    // (ON DELETE, トリガ DDL, 文, 拒否されるか)
-    let cases: &[(&str, &str, &str, bool)] = &[
+    // (ON DELETE, トリガ DDL, 文, Tx 内の監査行数)
+    let cases: &[(&str, &str, &str, usize)] = &[
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             on_tt,
-            true,
+            1,
         ),
         (
             noact,
             "CREATE TRIGGER g BEFORE DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             "DELETE FROM s.tt AS x USING u WHERE x.id = u.id AND u.id = 99",
-            true,
+            0,
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH STATEMENT EXECUTE FUNCTION trg()",
             "DELETE FROM s.tt AS x USING u WHERE x.id = u.id AND u.id = 99",
-            true,
+            1,
+        ),
+        (
+            cascade,
+            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            on_p,
+            1,
+        ),
+        (
+            setnull,
+            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            on_p,
+            1,
         ),
         (
             cascade,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             on_p0,
-            true,
-        ),
-        (
-            setnull,
-            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
-            on_p0,
-            true,
+            0,
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             on_p0,
-            false,
+            0,
         ),
         (
             setnull,
             "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
             on_p0,
-            false,
+            0,
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER UPDATE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             on_tt,
-            false,
+            0,
         ),
         (
             noact,
             "CREATE TRIGGER g AFTER INSERT ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
             on_tt,
-            false,
+            0,
         ),
     ];
-    for (i, (action, trigger, sql, rejected)) in cases.iter().enumerate() {
-        let (e, audit, parents, tts) = trigger_run(i, action, trigger, sql);
-        if *rejected {
-            assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger} / {sql}");
-        } else {
-            assert!(!e.starts_with("ERR"), "{trigger} / {sql}: {e}");
-        }
-        assert_eq!(audit, 0, "no trigger fired: {trigger} / {sql}");
-        assert_eq!((parents, tts), (1, 1), "rows untouched: {trigger} / {sql}");
+    for (i, (action, trigger, sql, fired)) in cases.iter().enumerate() {
+        let got = trigger_run(i, action, trigger, sql, false);
+        let want = trigger_run(i, action, trigger, sql, true);
+        assert_eq!(got, want, "{trigger} / {sql}: committed-DDL oracle");
+        assert!(!got.0.starts_with("ERR"), "{trigger} / {sql}: {}", got.0);
+        assert_eq!(got.1, *fired, "fired audit rows: {trigger} / {sql}");
+        // ROLLBACK の後は何も残らない（監査行なし・親子表の行は初期のまま）。
+        assert_eq!(
+            (got.2, got.3, got.4),
+            (0, 1, 1),
+            "rolled back: {trigger} / {sql}"
+        );
     }
 }
 
@@ -865,53 +891,125 @@ fn extended_delete_using_with_params_after_ddl() {
     );
 }
 
-// トリガのある表: Describe・Bind は列を返し、Execute は書き込みの前に固定文言の `0A000` で拒否する。
-// 親の削除が波及する子表のトリガも同じ。
-// tracked: #3692
+/// トリガのある表への拡張クエリ（Parse → Describe(S) → Bind → Describe(P) → Execute）の観測: (Describe の列, Execute の結果,
+/// Tx 内の監査行数, ROLLBACK の後の監査行数・親・対象表の行数)。`committed_ddl` が真なら DDL を先に確定させた比較対象の世界。
+fn ext_trigger_run(
+    i: usize,
+    action: &str,
+    trigger: &str,
+    sql: &str,
+    committed_ddl: bool,
+    parse_before_ddl: bool,
+) -> (String, String, usize, (usize, usize, usize)) {
+    let (core, _g) = new_core(&format!(
+        "sql3735-ext-trg-{i}-{committed_ddl}-{parse_before_ddl}"
+    ));
+    seed(&core);
+    trigger_world(&core, action, trigger);
+    let mut s = ddl_session();
+    assert!(s.bind_resolution_tenant("alice"));
+    if committed_ddl {
+        auto_ok(&core, "alice", &mut s, ADD_EXTRA);
+    }
+    let mut txn = core.new_session_transaction();
+    run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
+    let before = parse_before_ddl.then(|| parse(&core, &s, &txn, sql).expect("parse"));
+    if !committed_ddl {
+        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
+    }
+    let prepared = before.unwrap_or_else(|| parse(&core, &s, &txn, sql).expect("parse"));
+    let described = format!(
+        "{:?}",
+        core.describe_prepared_in_txn(&s, &txn, &prepared)
+            .expect("describe")
+    );
+    let r = core
+        .refresh_prepared_in_txn(&s, &txn, &prepared)
+        .expect("refresh");
+    let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
+    core.describe_parsed_in_txn(&s, &txn, &parsed)
+        .expect("bind describe");
+    let e = show(core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed));
+    let in_tx = if txn.status() == TransactionStatus::Failed {
+        0
+    } else {
+        count_in_tx(&core, &mut s, &mut txn, "SELECT n FROM audit")
+    };
+    run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
+    let after = (
+        count(&core, &mut s, "SELECT n FROM audit"),
+        count(&core, &mut s, "SELECT id FROM s.p"),
+        count(&core, &mut s, "SELECT id FROM s.tt"),
+    );
+    (described, e, in_tx, after)
+}
+
+/// トリガのある表（参照アクションで波及する子表を含む）への拡張クエリは、Parse が DDL の前でも後でも、比較対象の世界と
+/// Describe の列・Execute の結果・発火件数が一致する（Issue #3980）。`RETURNING` なしは発火し、`RETURNING` 付きは DDL の有無によらない
+/// 既存の拒否（結合形の `RETURNING` は通過証を持たない）が比較対象と同じ文言で残る。
+// intentional: docs/design/trigger-execution-model.md
 #[test]
-fn extended_delete_using_on_a_table_with_triggers_is_rejected_only_at_execute() {
-    let cases: &[(&str, &str, &str)] = &[
+fn extended_delete_using_on_a_table_with_triggers_matches_the_oracle() {
+    let tt_trg = "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()";
+    let cascade_trg = "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()";
+    let setnull_trg = "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()";
+    // (ON DELETE, トリガ DDL, 文, Tx 内の監査行数、または比較対象でも拒否される形の文言)
+    let cases: &[(&str, &str, &str, Result<usize, &str>)] = &[
         (
             "",
-            "CREATE TRIGGER g AFTER DELETE ON s.tt FOR EACH ROW EXECUTE FUNCTION trg()",
-            "DELETE FROM s.tt AS x USING u WHERE x.id = u.id RETURNING x.id",
+            tt_trg,
+            "DELETE FROM s.tt AS x USING u WHERE x.id = u.id",
+            Ok(1),
         ),
         (
             "ON DELETE CASCADE",
-            "CREATE TRIGGER g AFTER DELETE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
-            "DELETE FROM s.p AS x USING u WHERE x.id = u.id RETURNING x.id",
+            cascade_trg,
+            "DELETE FROM s.p AS x USING u WHERE x.id = u.id",
+            Ok(1),
         ),
         (
             "ON DELETE SET NULL",
-            "CREATE TRIGGER g AFTER UPDATE ON s.c FOR EACH ROW EXECUTE FUNCTION trg()",
+            setnull_trg,
+            "DELETE FROM s.p AS x USING u WHERE x.id = u.id",
+            Ok(1),
+        ),
+        (
+            "",
+            tt_trg,
+            "DELETE FROM s.tt AS x USING u WHERE x.id = u.id RETURNING x.id",
+            Err("triggers are not supported for this write path"),
+        ),
+        (
+            "ON DELETE CASCADE",
+            cascade_trg,
             "DELETE FROM s.p AS x USING u WHERE x.id = u.id RETURNING x.id",
+            Err("triggers on tables affected by referential actions are not supported"),
         ),
     ];
-    for (i, (action, trigger, sql)) in cases.iter().enumerate() {
-        let (core, _g) = new_core(&format!("sql3735-ext-trg-{i}"));
-        seed(&core);
-        trigger_world(&core, action, trigger);
-        let mut s = ddl_session();
-        assert!(s.bind_resolution_tenant("alice"));
-        let mut txn = core.new_session_transaction();
-        run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-        let prepared = parse(&core, &s, &txn, sql).expect("parse");
-        core.describe_prepared_in_txn(&s, &txn, &prepared)
-            .expect("describe");
-        let r = core
-            .refresh_prepared_in_txn(&s, &txn, &prepared)
-            .expect("refresh");
-        let parsed = core.bind_refreshed_in_txn(&s, &txn, &r, &[]).expect("bind");
-        core.describe_parsed_in_txn(&s, &txn, &parsed)
-            .expect("bind describe");
-        let e = show(core.execute_prepared_in_txn(&ctx("alice"), &mut s, &mut txn, &r, &parsed));
-        assert_eq!(e, format!("ERR 0A000: {TRIGGER_MSG}"), "{trigger}");
-        assert_eq!(txn.status(), TransactionStatus::Failed, "{trigger}");
-        run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-        assert_eq!(count(&core, &mut s, "SELECT n FROM audit"), 0, "{trigger}");
-        assert_eq!(count(&core, &mut s, "SELECT id FROM s.p"), 1, "{trigger}");
-        assert_eq!(count(&core, &mut s, "SELECT id FROM s.tt"), 1, "{trigger}");
+    for (i, (action, trigger, sql, fired)) in cases.iter().enumerate() {
+        let want = ext_trigger_run(i, action, trigger, sql, true, false);
+        for parse_before_ddl in [false, true] {
+            let got = ext_trigger_run(i, action, trigger, sql, false, parse_before_ddl);
+            assert_eq!(
+                got, want,
+                "{trigger} / {sql}: parse_before_ddl={parse_before_ddl}"
+            );
+            match fired {
+                Ok(n) => {
+                    assert!(!got.1.starts_with("ERR"), "{trigger} / {sql}: {}", got.1);
+                    assert_eq!(got.2, *n, "fired audit rows: {trigger} / {sql}");
+                }
+                Err(msg) => {
+                    assert_eq!(
+                        got.1,
+                        format!("ERR 0A000: feature not supported: {msg}"),
+                        "{trigger} / {sql}"
+                    );
+                }
+            }
+            // ROLLBACK の後は何も残らない。
+            assert_eq!(got.3, (0, 1, 1), "{trigger} / {sql}");
+        }
     }
 }
 

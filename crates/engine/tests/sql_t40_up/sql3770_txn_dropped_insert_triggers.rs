@@ -4,7 +4,8 @@
 //! 同じ DDL を autocommit で先に確定させた世界（DDL を積まない Tx）をオラクルとし、簡易・拡張クエリの結果・
 //! コマンドタグ・SQLSTATE・Tx 内の観測・終端後の確定済みの状態の一致を `sql3737_common::assert_oracle_ddl` で固定する。
 //! あわせて監査表の行を絶対値でも固定する。本体が別のトリガ付き表へ INSERT する連鎖形（オラクルと同じ `0A000` 拒否）と、
-//! `ON CONFLICT DO UPDATE` が外部キーの参照アクションで子表へ波及し子表のトリガが発火する形も固定する。`INSERT ... SELECT`（#3771）・`UPDATE ... FROM`・`DELETE ... USING`・
+//! `ON CONFLICT DO UPDATE` が外部キーの参照アクションで子表へ波及し子表のトリガが発火する形も固定する。`INSERT ... SELECT`（#3771）・`UPDATE ... FROM`（#3979）・
+//! `DELETE ... USING`（#3980）は事前拒否を外した。
 //! `MERGE`（#3692）・`COPY`（#3773）の拒否は別 Issue の受け皿のままで、本ファイルの対象外。
 
 use crate::sql3737_common::{assert_oracle_ddl, probe_auto, Run, PROBE_SET};
