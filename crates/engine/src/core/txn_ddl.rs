@@ -359,8 +359,8 @@ fn explain_allowed_after_ddl_inner(
             _ => false,
         },
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
-        // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement`・`check_post_ddl_triggers` を
-        // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。
+        // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement` だけを再適用する。
+        // トリガは事前に判定せず実行本体が発火する（Issue #3737・#3979〜#3981。事前拒否の関数は #3983 で撤去）。
         ParsedSql::ExplainAnalyzeDml(ea) => match &ea.target {
             ExplainAnalyzeDmlTarget::Dml(d) => dml_ok(d),
             ExplainAnalyzeDmlTarget::Insert(t) => insert_ok(t, true),
@@ -639,8 +639,8 @@ pub(super) fn check_post_ddl_statement(
             !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
-        // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が
-        // 書き込みの前に拒否する（受け皿は #3692）。
+        // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは事前に判定せず、
+        // 実行本体が発火する（Issue #3980。事前拒否の関数は #3983 で撤去）。
         ParsedSql::DeleteUsing(v) => {
             !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
@@ -852,23 +852,6 @@ fn post_ddl_top_level_read_allowed(session: &SessionState, stmt: &Statement) -> 
         Statement::BufferedView(v) => post_ddl_materialized_cte_allowed(v),
         other => post_ddl_read_allowed(session, other),
     }
-}
-
-/// DDL 済みの Tx の DML が、トリガを発火しうるときの事前拒否の入口（Issue #3546）。事前拒否の腕はすべて外した
-/// （`INSERT ... VALUES`〔#3770〕・`INSERT ... SELECT`〔#3771〕・`UPDATE`・`DELETE`〔#3737〕・`TRUNCATE`〔#3738〕・
-/// データ変更 CTE の副文〔#3968〕・`UPDATE ... FROM`〔#3979〕・`DELETE ... USING`〔#3980〕・`MERGE`〔#3981〕）。
-/// いずれも実行本体のトリガの計画・参照アクションの子表走査・本体の束縛と実行が同じ Tx の write txn を読むため、
-/// 発火は実行本体に任せて DDL なしの Tx と同じ結果になる（`MERGE` は `bind_merge_stmt_in_writer`・
-/// `MergeStatementTriggers::plan`・行トリガの計画が共有 write txn を読む。`RETURNING` 付き・参照アクションの子表の文トリガは
-/// DDL の有無によらず実行本体が拒否する）。許可リスト `check_post_ddl_statement` を通った文だけがここへ来る。
-/// 呼び出し元は `execute_in_active_txn_inner`（簡易クエリ・拡張 Execute・`EXPLAIN ANALYZE <DML>` の内側が共有）。
-/// 本関数・呼び出し・外部キー走査の重なりの撤去は Issue #3983（受け皿）。
-pub(super) fn check_post_ddl_triggers(
-    _tenant: &str,
-    _txn: &SessionTransaction<'_>,
-    _parsed: &ParsedSql,
-) -> Result<(), SqlSurfaceError> {
-    Ok(())
 }
 
 /// DDL を積んだ Tx で、刻印（Tx の版）を持たない文・版が食い違う文を実行してよいか判定する安全弁

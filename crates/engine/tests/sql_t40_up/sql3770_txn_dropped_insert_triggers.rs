@@ -6,7 +6,7 @@
 //! あわせて監査表の行を絶対値でも固定する。本体が別のトリガ付き表へ INSERT する連鎖形（オラクルと同じ `0A000` 拒否）と、
 //! `ON CONFLICT DO UPDATE` が外部キーの参照アクションで子表へ波及し子表のトリガが発火する形も固定する。`INSERT ... SELECT`（#3771）・`UPDATE ... FROM`（#3979）・
 //! `DELETE ... USING`（#3980）は事前拒否を外した。
-//! `MERGE`（#3692）・`COPY`（#3773）の拒否は別 Issue の受け皿のままで、本ファイルの対象外。
+//! `MERGE` は #3981 で受理した。`COPY`（#3773）は別 Issue の対象で、本ファイルの対象外。
 
 use crate::sql3737_common::{assert_oracle_ddl, probe_auto, Run, PROBE_SET};
 use crate::sql3737_txn_update_delete_triggers::{auto, ddl_session, new_core, tx_ok, SETUP};

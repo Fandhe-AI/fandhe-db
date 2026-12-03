@@ -150,6 +150,9 @@ mod txn_enum_path_lookup_tests;
 // Tx 内の search_path の SCHEMA 解決（sid・usage）で内部表の存在確認を共有する（SQL-80・Issue #3673）。
 #[cfg(test)]
 mod txn_schema_path_lookup_tests;
+// DDL 済みの Tx の UPDATE・DELETE 起点の 6 形で、外部キーの子表走査が実行本体の 1 回だけであることの固定（SQL-80・Issue #3983）。
+#[cfg(test)]
+mod trigger_walk_overlap_tests;
 // Tx 内の名前解決の残る内部表の走査・存在確認（重ね見のキー走査・修飾名の SCHEMA・ENUM）の共有（SQL-80・Issue #3706）。
 #[cfg(test)]
 mod txn_name_resolution_share_tests;
@@ -7927,7 +7930,7 @@ impl EngineCore {
     ///
     /// - `prepared` の版が現在の Tx の版と一致する: 簡易クエリと同じ受理範囲で実行する。DDL 済みの Tx の
     ///   重ね見（write txn 上の表スキーマ）を実行区間に張り、受理の判定は `execute_in_active_txn_inner` の
-    ///   `check_post_ddl_statement`・`check_post_ddl_triggers` が簡易クエリと同じ関数で行う。
+    ///   `check_post_ddl_statement` が簡易クエリと同じ関数で行う。
     /// - 版が食い違う（Bind の後に同じ Tx で DDL・`ROLLBACK TO` があった）portal、または DDL 済みの Tx で ACL の照会が要る主体の
     ///   文（#3744。運用者権限つきの束縛ロールは対象外）: DDL・Tx 制御・`SET`/`SHOW` 以外は固定文言の `0A000` で Tx を失敗にする
     ///   （古いスキーマで束縛した文を黙って実行しない。fail-closed）。
@@ -12184,9 +12187,7 @@ impl EngineCore {
         // SQL-80・Issue #3313: 表・索引の DDL を積んだ Tx は、結線を済ませた種類の文だけを実行する
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
-        // Issue #3546: 事前拒否する形は Issue #3981 で無くなった（発火は実行本体に任せる）。関数と本呼び出しの撤去は
-        // Issue #3983。
-        txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
+        // トリガは事前に判定せず実行本体が発火する（Issue #3546 の事前拒否は #3737〜#3981 で外し、#3983 で撤去した）。
 
         // SQL-37（Issue #1586）: 読み取り文は文の開始時刻とトランザクション開始時刻を確定する
         // （`Active` なのに開始時刻が無い場合は fail-closed の `Internal`）。

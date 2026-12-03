@@ -2850,3 +2850,14 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 新設テストは `sql_t40_up` 束ね先の `sql3982_cancel.rs`（文 5 形 × 簡易・拡張の確認点・poll・期限切れの全位置の掃引と基準の世界との一致）・`sql3982_roles.rs`（束縛ロールの行列・RLS・同じ Tx の `REVOKE`）・`sql3982_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`（`INSERT ... SELECT`・拡張クエリ・3 テナント）。設計記録は `explicit-transaction.md` の「#3982 の実装記録」。
 - 対象外: `check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE INSERT` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3983（DDL 済みの Tx のトリガの事前拒否 `check_post_ddl_triggers` の撤去と外部キー走査の重なりの固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 腕の無い no-op だった `check_post_ddl_triggers`（`core/txn_ddl.rs`）と呼び出し、テスト専用だった `reject_referential_child_triggers_interruptible` を撤去した。`reject_referential_child_triggers`（分割実行 DML）は残した。
+- `dependency.rs` の中断テストを `trigger/plan_walk_tests.rs` へ移した（本番の `FireRow` の走査の中断と、分割実行専用の拒否の固定）。
+- 新設テスト `core/trigger_walk_overlap_tests.rs`: UPDATE・DELETE 起点の 6 形で、DDL 済みの Tx の子表走査の確認点の回数が DDL なしの Tx と一致し、実行本体の 1 回分であることを固定した。実測値と変異確認は `explicit-transaction.md` の「#3983 の実装記録」。
+- 古くなったコメントと結合テストの `//!` を現状へ直した。過去の設計記録には解消した旨を追記した。
+- 親 #3692 の突合（`scripts/check_issue_closeout.sh 3692`）の結果: 終了コード 1（検出あり）。UNTRACKED 28 件・CLOSED-ONLY 37 件・CYCLE 3 件（#3737 と #3738、#3770 と #3771、#3979 と #3980）、`note: issue #3983 is still open`（本 Issue のマージ前のため想定どおり）。検出は close 済みの子 Issue の PR 本文の対象外節にあり、本 Issue では書き換えない。UNTRACKED・CLOSED-ONLY は人が判断し、親 #3692 を close する前に確認する（親へのコメントはユーザー承認が要るため未投稿）。
+- 対象外: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
