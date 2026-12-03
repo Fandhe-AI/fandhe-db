@@ -1,42 +1,23 @@
-//! 疎索引テーブル世代整合キャッシュ（Issue #357・`sql::sparse_cache::SparseIndexCache`）
-//! 導入後の Recall 非劣化・RRF 同点順位規約の不変を SQL 表層（`EngineCore::
-//! execute_sql`）経由で検証する回帰テスト（Issue #358）。
+//! 疎索引テーブル世代整合キャッシュ（`sql::sparse_cache::SparseIndexCache`。Issue #357）導入後の
+//! Recall 非劣化・RRF 同点順位規約の不変を、SQL 表層（`EngineCore::execute_sql`）経由で検証する
+//! 回帰テスト（Issue #358。対応 spec ビヘイビア: SEARCH-1, SEARCH-2, SEARCH-3）。
 //!
-//! **既存 Recall ゲートとの関係**: `tests/hybrid_recall.rs`・`tests/rerank_recall.rs`・
-//! `tests/query_planning_recall.rs` は `SparseIndex::build` + `hybrid::hybrid_search`
-//! を直接呼び出し、SQL 表層の `execute_statement`（`SparseIndexCache` が結線されている
-//! 唯一の経路）を通らない。したがってこれら既存ゲートはキャッシュ導入に対して
-//! 構造的に不変であり、それ自体はキャッシュ経路の非劣化を証明しない。本ファイルは
-//! その空白を埋める SQL 表層専用の検証であり、既存ゲートを置き換えない
-//! （`docs/design/sparse-index-cache-verification.md` 参照）。
+//! 既存の Recall ゲート（`hybrid_recall.rs`・`rerank_recall.rs`・`query_planning_recall.rs`）は
+//! `SparseIndex::build` + `hybrid::hybrid_search` を直接呼び、キャッシュが結線された唯一の経路
+//! （SQL 表層の `execute_statement`）を通らない。本ファイルはその空白を埋める専用の検証で、
+//! 既存ゲートは置き換えない（`docs/design/sparse-index-cache-verification.md`）。
 //!
-//! **検証の核心**: 「cold（クエリごとに `EngineCore` を再オープンしキャッシュを
-//! 素通りさせる = キャッシュ導入前と同じ build-per-query 経路）」と「hot（単一
-//! `EngineCore` でクエリを連続実行しキャッシュヒットさせる）」で Top-K の id 列が
-//! 完全一致することを検証する。このとき `sparse_index_cache_stats()` で
-//! hot 側が実際に `hits > 0` を記録していることも同時にアサートする——cold/hot の
-//! 結果が一致するだけでは、キャッシュが一度も参照されず退化した比較（例えば
-//! いずれも 0 件ヒット）でも通ってしまう vacuous pass になりうるため
-//! （Issue #281 で回帰実測モデルの vacuous pass を問題視した教訓と同方針）。
+//! **検証の核心**: cold（クエリごとに `EngineCore` を再オープンしキャッシュを素通りさせる）と
+//! hot（単一 `EngineCore` でクエリを連続実行しキャッシュヒットさせる）で Top-K の id 列が完全
+//! 一致することを検証する。あわせて `sparse_index_cache_stats()` で hot 側が `hits > 0` を記録
+//! していることもアサートする（一致だけではキャッシュが一度も参照されない vacuous pass になりうる）。
 //!
-//! **フィクスチャの複製について**: `tests/hybrid_recall.rs` の決定的コーパス
-//! 生成器（`Xorshift64`・トピック語彙・Zipf 分布）を共有 fixture へ切り出す案を
-//! 検討したが、同ファイルの層 A 固定値アサーション（qa 60 件・hits20=182 等）が
-//! 生成過程の 1 ビットの変化にも敏感な決定的乱数ストリームに依存しており、
-//! 切り出しによる巻き添え変化のリスクがそれ自体の価値（コード重複の削減）を
-//! 上回ると判断した。本ファイルは `Xorshift64`・トピック語彙のごく最小部分集合を
-//! 独立に複製する（`tests/hybrid_recall.rs`・`query_planning_recall.rs` が
-//! 既に同一実装を複製し合っている前例と同方針）。生成規則自体は簡略化しており
-//! `hybrid_recall.rs` の Recall 実測値とは無関係（本ファイルの目的は Recall の
-//! 絶対値ではなく cold/hot 等価性の検証）。
+//! 転置索引化後も等価性が維持されることを、可視集合が全体の一部になる RLS ケース・未知語のみの
+//! クエリ・空クエリで追加検証する（`docs/design/sparse-inverted-index-recall-verification.md`）。
 //!
-//! **Issue #393 での拡張**: 転置索引化（Issue #386 Phase 1・#388〜#392）後も上記の
-//! cold/hot 等価性が維持されることを、(a) 可視集合が全体の一部になる RLS ケース、
-//! (b) 未知語のみのクエリ、(c) 空クエリの 3 ケースで追加検証する
-//! （`docs/design/sparse-inverted-index-recall-verification.md` 参照。既存ケースは
-//! 無変更のまま追加する）。
-//!
-//! 対応 spec ビヘイビア（ポインタのみ・本文非転記）: SEARCH-1, SEARCH-2, SEARCH-3。
+//! フィクスチャ: `hybrid_recall.rs` の層 A 固定値が乱数ストリームの 1 ビットの変化にも敏感なため、
+//! 生成器の共有化はせず `Xorshift64`・トピック語彙の最小部分集合を複製する。生成規則は簡略化して
+//! おり Recall の絶対値とは無関係（目的は cold/hot 等価性）。
 
 use std::collections::BTreeSet;
 
@@ -796,17 +777,12 @@ fn cold_and_hot_hybrid_results_match_for_unknown_terms_only_query() {
     );
 }
 
-// --- 2.5（Issue #393）: 空クエリ文字列。実測した契約は `Ok`（`sparse.rs::tokenize`
-// が空トークン列 → 疎側無信号 → 密のみへ縮退）であり、本テストは cold/hot で
-// 同一の結果になることを固定する。契約は `Ok` 必須として `expect` し、`Err` への
-// 退行（拒否側への契約変更）が起きた場合はテスト失敗で検出する（codex-review
-// 指摘・PR #428: cold/hot 双方が同一 `Err` を返せば成功してしまう分岐は削除した）。
-// あわせて `sparse_index_cache_stats()` で 1 回目 miss・2 回目 hit を確認し、
-// 空クエリがキャッシュ経路を実際に迂回していないこと（vacuous pass 防止）も
-// 固定する。さらに結果件数（LIMIT 20 を満たす）と純密クエリの Top-20 id 列との
-// 一致を明示的にアサートし、「dense-only ランキングへのフォールバック」自体を
-// 固定する（codex-review 指摘・PR #428: Empty query result not pinned。空の
-// `Ok`（0 件）でも通ってしまう分岐を解消した）。
+// --- 2.5（Issue #393）: 空クエリ文字列。契約は `Ok`（`sparse.rs::tokenize` が空トークン列
+// → 疎側無信号 → 密のみへ縮退）で、cold/hot で同一の結果になることを固定する。`Ok` 必須として
+// `expect` するため、`Err` への契約変更はテスト失敗で検出する。あわせて
+// `sparse_index_cache_stats()` で 1 回目 miss・2 回目 hit を確認し（vacuous pass 防止）、結果件数
+// （LIMIT 20 を満たす）と純密クエリの Top-20 id 列との一致で「dense-only ランキングへの
+// フォールバック」自体を固定する。
 
 #[test]
 fn cold_and_hot_hybrid_results_match_for_empty_query_text() {
@@ -876,10 +852,9 @@ fn cold_and_hot_hybrid_results_match_for_empty_query_text() {
         "空クエリ: hot の 1st と 2nd（キャッシュヒット後）が乖離した"
     );
 
-    // `Ok`・cold/hot 一致のみでは空の `Ok`（0 件）でも通ってしまい、コメントで
-    // 主張している「密のみへの縮退」自体は固定されない（codex-review 指摘・
-    // PR #428: Empty query result not pinned）。件数と、純密クエリの Top-20 id 列
-    // との一致を明示的にアサートし、dense-only フォールバックの契約を固定する。
+    // `Ok`・cold/hot 一致のみでは空の `Ok`（0 件）でも通ってしまい「密のみへの縮退」
+    // 自体は固定されない。件数と純密クエリの Top-20 id 列との一致を明示的にアサートし、
+    // dense-only フォールバックの契約を固定する。
     assert_eq!(
         cold_ids.len(),
         20,

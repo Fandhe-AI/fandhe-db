@@ -910,7 +910,7 @@ fn m2_quantization_error_against_f32_reference() {
     }
 }
 
-/// Issue #2953 レビュー指摘: 明示 LIMIT + OFFSET が結果行数上限を超える INT8VEC kNN は
+/// 明示 LIMIT + OFFSET が結果行数上限を超える INT8VEC kNN は
 /// Execute・Describe・EXPLAIN のすべてで `54000` で拒否し、上限ちょうどは受理する。
 #[test]
 fn limit_plus_offset_over_result_row_limit_fails_closed() {
@@ -936,7 +936,7 @@ fn limit_plus_offset_over_result_row_limit_fails_closed() {
     );
 }
 
-/// Issue #2953 レビュー指摘: Describe の検証省略は `$n` 由来の距離式だけに限る。WHERE・投影の
+/// Describe の検証省略は `$n` 由来の距離式だけに限る。WHERE・投影の
 /// 実リテラル（範囲外・次元不一致）は `$n` が ORDER BY にあっても Describe で拒否する。
 #[test]
 fn describe_validates_real_literals_next_to_placeholders() {
@@ -973,9 +973,9 @@ fn describe_validates_real_literals_next_to_placeholders() {
     }
 }
 
-/// Issue #2953 Bugbot 指摘: WHERE の半径述語（`v <-> $n < r`）に `$n` を持つ INT8VEC kNN も
-/// Parse → Describe が通る（`$n` 由来のダミー値を距離リテラルとして解析しない）。
-/// 同じ文の実リテラルは従来どおり Describe で検証する。
+/// WHERE の半径述語（`v <-> $n < r`）に `$n` を持つ INT8VEC kNN も Parse → Describe が
+/// 通る（`$n` 由来のダミー値を距離リテラルとして解析しない）。同じ文の実リテラルは
+/// Describe で検証する。
 #[test]
 fn describe_accepts_where_radius_placeholder() {
     let (_g, core) = open("ivd-describe-where");

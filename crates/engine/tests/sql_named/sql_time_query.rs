@@ -784,7 +784,7 @@ fn prepared_where_on_time_describes_and_executes() {
 }
 
 /// INSERT VALUES の定数式で、裸の `NULL` と TIME の比較は NULL 伝播して ELSE 側を返す
-/// （42883 にならない）。DATE／TIMESTAMP と同じ扱い（PR #2392 レビュー指摘の回帰）。
+/// （42883 にならない）。DATE／TIMESTAMP と同じ扱い。
 #[test]
 fn bare_null_compared_with_time_propagates_in_const_expr() {
     let (core, _guard) = open_core("time-bare-null");

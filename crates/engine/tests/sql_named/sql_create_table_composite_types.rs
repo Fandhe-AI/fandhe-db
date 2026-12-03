@@ -126,8 +126,7 @@ fn unknown_and_invalid_types_are_rejected_with_42601() {
     ] {
         assert_eq!(code(&core, &mut s, sql), "42601", "{sql}");
     }
-    // Issue #1796: `LIMIT` 省略が構文上有効になったため、添字付き投影は構文段を通り、
-    // 存在しない表の解決で止まる（従来は `LIMIT` 欠落の 42601 で見かけ上拒否されていた）。
+    // `LIMIT` 省略は構文上有効なため、添字付き投影は構文段を通り、存在しない表の解決で止まる。
     assert_eq!(code(&core, &mut s, "SELECT a[1] FROM t"), "42P01");
     // NUMERIC の精度・位取りが範囲外の配列要素は 42601（Issue #1357 で NUMERIC 要素は受理）。
     assert_eq!(
