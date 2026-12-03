@@ -168,9 +168,11 @@ fn core_over(storage: Storage, spec: &Spec) -> EngineCore {
     core.with_materialization_contexts(spec.injected.iter().map(|t| ctx(t)).collect::<Vec<_>>())
 }
 
-fn world(label: &str, spec: &Spec) -> (EngineCore, CleanupGuard) {
+/// 先頭が `CleanupGuard`: 呼び出し側は `let (_g, core) = world(..)` と束縛し、ローカルの逆順 drop で
+/// `EngineCore`（redb 保持）が先に落ち、一時 DB の unlink が最後になるようにする。
+fn world(label: &str, spec: &Spec) -> (CleanupGuard, EngineCore) {
     let (storage, _path, guard) = build_storage(label, spec);
-    (core_over(storage, spec), guard)
+    (guard, core_over(storage, spec))
 }
 
 /// 実行者から見える観測値。成否・SQLSTATE・文言・応答と、確認点の通過回数（所要時間の決定的な代替）。
@@ -277,7 +279,7 @@ fn read(core: &EngineCore, tenant: &str) -> Result<Vec<String>, &'static str> {
 fn alice_unique_index_matches_the_world_without_bob_entity_in_autocommit() {
     let mut base: Option<Observed> = None;
     for (name, spec) in Spec::all() {
-        let (core, _g) = world(&format!("t42x-auto-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-auto-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let seen = auto(&core, "alice", INDEX);
         assert!(seen.result.is_ok(), "{name}: {seen:?}");
@@ -296,7 +298,7 @@ fn alice_unique_index_matches_the_world_without_bob_entity_in_autocommit() {
 fn alice_unique_index_matches_the_world_without_bob_entity_in_a_transaction() {
     let mut base: Option<(Vec<Observed>, TransactionStatus)> = None;
     for (name, spec) in Spec::all() {
-        let (core, _g) = world(&format!("t42x-txn-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-txn-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let seen = index_in_txn(&core);
         assert_eq!(seen.1, TransactionStatus::InTransaction, "{name}");
@@ -322,7 +324,7 @@ fn alice_duplicate_is_23505_with_a_fixed_message_in_every_world() {
             ..spec
         };
         // autocommit
-        let (core, _g) = world(&format!("t42x-dup-auto-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-dup-auto-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let seen = auto(&core, "alice", INDEX);
         assert_eq!(seen.code(), Some("23505"), "{name}: {seen:?}");
@@ -338,7 +340,7 @@ fn alice_duplicate_is_23505_with_a_fixed_message_in_every_world() {
         auto_ok(&core, "alice", "CREATE INDEX ux_body ON mv (body)");
 
         // 明示 Tx
-        let (core, _g2) = world(&format!("t42x-dup-tx-{name}"), &spec);
+        let (_g2, core) = world(&format!("t42x-dup-tx-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let mut session = ddl_session();
         let mut txn = core.new_session_transaction();
@@ -368,7 +370,7 @@ fn bob_and_carol_concurrently_depend_only_on_their_own_validity() {
     let mut base_55000: Option<Observed> = None;
     let mut base_ok: Option<Summary> = None;
     for (name, spec) in Spec::all() {
-        let (core, _g) = world(&format!("t42x-conc-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-conc-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         auto_ok(&core, "alice", INDEX);
         // intentional: docs/design/create-view.md
@@ -399,7 +401,7 @@ fn bob_and_carol_concurrently_depend_only_on_their_own_validity() {
 #[test]
 fn non_unique_entity_is_never_read_as_unique() {
     for (name, spec) in [("w2", Spec::w2()), ("w3", Spec::w3())] {
-        let (core, _g) = world(&format!("t42x-nonuniq-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-nonuniq-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         auto_ok(&core, "alice", INDEX);
         let bob_rows = read(&core, "bob").expect("bob entity readable before");
@@ -448,7 +450,7 @@ fn non_unique_entity_is_never_read_as_unique() {
 /// `concurrent_refresh_eligible_in_txn` と同じ規則を通すこと。
 #[test]
 fn on_conflict_into_a_matview_is_wrong_object_type_for_every_tenant() {
-    let (core, _g) = world("t42x-on-conflict", &Spec::w2());
+    let (_g, core) = world("t42x-on-conflict", &Spec::w2());
     auto_ok(&core, "alice", MV);
     auto_ok(&core, "alice", INDEX);
     auto_ok(&core, "carol", PLAIN);
@@ -485,7 +487,7 @@ fn on_conflict_into_a_matview_is_wrong_object_type_for_every_tenant() {
 #[test]
 fn removed_context_old_entity_is_invisible_to_executors() {
     // 基準: bob の実体が無い世界。
-    let (base_core, _bg) = world("t42x-removed-base", &Spec::w0());
+    let (_bg, base_core) = world("t42x-removed-base", &Spec::w0());
     auto_ok(&base_core, "alice", MV);
     let base_index = auto(&base_core, "alice", INDEX);
     let base_conc = auto(&base_core, "carol", CONCURRENTLY);
@@ -542,15 +544,34 @@ fn deadline_at_every_check_point_depends_only_on_the_executor_context() {
     let mut base: Option<(Sweep, Sweep, Sweep)> = None;
     for (name, spec) in [("w0", Spec::w0()), ("w3", Spec::w3())] {
         // 較正: 発火させず確認点の総数を数える。
-        let (core, _g) = world(&format!("t42x-dl-cal-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-dl-cal-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let total = auto(&core, "alice", INDEX).checks;
         assert!(total > 0, "{name}");
+        // Tx 経路は暗黙の write txn の開始・確定が無く確認点の数が異なり得る（`checks_seen` も Tx 経路では
+        // 文の確認点を数えない）ため、期限を位置 k で発火させ、最初に発火しない k を総数として別途較正する。
+        let mut ttotal = 0;
+        loop {
+            let (_gt, core) = world(&format!("t42x-dl-calt-{name}"), &spec);
+            auto_ok(&core, "alice", MV);
+            let mut session = ddl_session();
+            let mut txn = core.new_session_transaction();
+            tx(&core, "alice", &mut session, &mut txn, "BEGIN");
+            let r = with_deadline_at(ttotal, || {
+                core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, INDEX)
+            });
+            if r.0 != Some("57014") {
+                break;
+            }
+            ttotal += 1;
+            assert!(ttotal < 10_000, "{name}: unbounded check points");
+        }
+        assert!(ttotal > 0, "{name} {ttotal}");
 
         let mut auto_sweep: Sweep = Vec::new();
         let mut tx_sweep: Sweep = Vec::new();
         for k in 0..=total {
-            let (core, _g) = world(&format!("t42x-dl-a-{name}"), &spec);
+            let (_g, core) = world(&format!("t42x-dl-a-{name}"), &spec);
             auto_ok(&core, "alice", MV);
             let mut session = ddl_session();
             let r = with_deadline_at(k, || {
@@ -564,8 +585,9 @@ fn deadline_at_every_check_point_depends_only_on_the_executor_context() {
                 assert_eq!(r.0, None, "{name} auto k={k}");
             }
             auto_sweep.push(r);
-
-            let (core, _g) = world(&format!("t42x-dl-t-{name}"), &spec);
+        }
+        for k in 0..=ttotal {
+            let (_g, core) = world(&format!("t42x-dl-t-{name}"), &spec);
             auto_ok(&core, "alice", MV);
             let mut session = ddl_session();
             let mut txn = core.new_session_transaction();
@@ -573,7 +595,7 @@ fn deadline_at_every_check_point_depends_only_on_the_executor_context() {
             let r = with_deadline_at(k, || {
                 core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, INDEX)
             });
-            if k < total {
+            if k < ttotal {
                 assert_eq!(r.0, Some("57014"), "{name} tx k={k}");
                 assert_eq!(txn.status(), TransactionStatus::Failed, "{name} k={k}");
                 tx(&core, "alice", &mut session, &mut txn, "ROLLBACK");
@@ -586,7 +608,7 @@ fn deadline_at_every_check_point_depends_only_on_the_executor_context() {
         }
 
         // carol の CONCURRENTLY（`55000` の適格判定）。失敗は副作用が無く、同じ core で掃引できる。
-        let (core, _g) = world(&format!("t42x-dl-c-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-dl-c-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         auto_ok(&core, "alice", INDEX);
         let ctotal = auto(&core, "carol", CONCURRENTLY).checks;
@@ -615,7 +637,7 @@ fn client_gone_at_every_poll_depends_only_on_the_executor_context() {
     let mut base: Option<(u32, Vec<Option<&'static str>>)> = None;
     for (name, spec) in [("w0", Spec::w0()), ("w3", Spec::w3())] {
         let run = |n: u32| {
-            let (core, _g) = world(&format!("t42x-gone-{name}"), &spec);
+            let (_g, core) = world(&format!("t42x-gone-{name}"), &spec);
             auto_ok(&core, "alice", MV);
             let calls = Rc::new(Cell::new(0u32));
             let seen = Rc::clone(&calls);
@@ -663,7 +685,7 @@ fn row_limit_of_other_contexts_does_not_reach_the_executor() {
             limit: Some(3),
             ..Spec::w1()
         };
-        let (core, _g) = world(&format!("t42x-limit-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-limit-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         assert_eq!(read(&core, "bob").is_ok(), bob_readable, "{name}");
         let index = auto(&core, "alice", INDEX);
@@ -728,7 +750,7 @@ fn refresh_body_still_evaluates_other_contexts_in_the_executors_statement() {
             bob: (0..bob_rows).map(|i| format!("b{i}")).collect(),
             ..Spec::w0()
         };
-        let (core, _g) = world(&format!("t42x-residual-{name}"), &spec);
+        let (_g, core) = world(&format!("t42x-residual-{name}"), &spec);
         auto_ok(&core, "alice", MV);
         let refresh = auto(&core, "alice", PLAIN);
         assert!(refresh.result.is_ok(), "{name}: {refresh:?}");
