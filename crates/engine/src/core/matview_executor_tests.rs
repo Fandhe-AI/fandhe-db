@@ -263,6 +263,19 @@ fn duration_limit_counts_as_failure() {
     );
 }
 
+/// 極端に大きい所要時間の上限でも Instant の加算が溢れて panic せず、期限なし扱いで実体化できる。
+#[test]
+fn huge_duration_limit_does_not_panic() {
+    let lim = MaterializationJobLimits::new(usize::MAX, Duration::MAX, 0, Duration::ZERO)
+        .expect("limits");
+    let (core, _g, lineage) = setup("exec-huge-duration", lim);
+    let job = super::matview_job_tests::job("mv", lineage, "alice");
+    assert_eq!(
+        core.run_materialization_job(&job),
+        Ok(super::matview_job::MaterializationJobOutcome::Materialized)
+    );
+}
+
 /// `ContextLimit` は印に触らず諦める。旧レイアウト待ちは上限を超えても「失敗」へ移さず待ちのまま残す。
 #[test]
 fn context_limit_and_legacy_pending_do_not_mark_failed() {

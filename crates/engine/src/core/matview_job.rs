@@ -270,7 +270,8 @@ impl EngineCore {
         self.check_matview_body_collations(&*write_txn, &plan.stmt)
             .map_err(|_| JobFailure::EvaluationFailed)?;
         // 評価中も 1 試行の期限を効かせる（実行者の取り消しは抑止したまま、ジョブ専用の期限だけが確認点で効く）。
-        let eval = crate::interrupt::with_job_deadline(started + max_duration, || {
+        // 期限は checked_add で作る（Duration::MAX 等で Instant が溢れても panic せず、期限なし扱いで評価する）。
+        let run_eval = || {
             self.eval_matview_body_for(
                 &*write_txn,
                 ctx,
@@ -282,7 +283,11 @@ impl EngineCore {
                     interruptible: false,
                 },
             )
-        });
+        };
+        let eval = match started.checked_add(max_duration) {
+            Some(deadline) => crate::interrupt::with_job_deadline(deadline, run_eval),
+            None => run_eval(),
+        };
         let rows = match eval {
             Ok(rows) => rows,
             Err(_) if over_budget() => return Err(JobFailure::DurationExceeded),
