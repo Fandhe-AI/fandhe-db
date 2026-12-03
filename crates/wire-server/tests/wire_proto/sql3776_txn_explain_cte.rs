@@ -101,6 +101,7 @@ const MATERIALIZED: &str =
     "WITH c AS (SELECT id, extra FROM t ORDER BY id LIMIT 2) SELECT id, extra FROM c";
 const JOINED: &str = "WITH c AS (SELECT id, extra FROM t) SELECT c.id FROM c JOIN t ON c.id = t.id";
 
+// tracked: #3694
 #[test]
 fn psql_style_cte_reads_and_explain_after_alter_table() {
     let (core, _guard) = new_core();
