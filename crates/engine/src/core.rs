@@ -107,6 +107,9 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// matview の世代・版が他テナントの CREATE で変わらず、利用者へ出ないこと（Issue #3936）。
+#[cfg(test)]
+mod matview_lineage_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;

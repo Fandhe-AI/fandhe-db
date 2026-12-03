@@ -4,6 +4,9 @@
 //! 保持し、問い合わせ結果の実体を文脈（[`PolicyContext`]）ごとに redb 上へ確保する。PostgreSQL は 1 つの
 //! 実体を全読者へ返すが、本 DB は行単位のテナント境界を保つため、実体を文脈キー（[`ContextKey`]）で分ける。
 //!
+//! 世代と版: 定義 blob（形式 v2）は実体の系列の識別子（世代）と世代の中の更新番号（版）を固定位置に持つ（[`lineage`]。
+//! Issue #3936）。値は利用者へ返さず、`MaterializedViewDef` にも載せない。
+//!
 //! 専用表の理由: `VIEWS_TABLE` の読み手は「その場で展開できるビュー」を前提にするため、混ぜると未実体化の
 //! matview がビューとして展開される。専用表なら既存の読み手には存在しない名前（`42P01`）に見え fail-closed を
 //! 保てる。名前空間の衝突検査は呼び出し元（`catalog.rs` の各 DDL）が [`Storage`] の write txn 内で併記する。
@@ -40,7 +43,10 @@ use crate::row_codec::{self, Value};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Visibility;
 
+pub(crate) mod lineage;
 pub(crate) mod unique_validity;
+
+use lineage::{MatviewLineage, FORMAT_V1, FORMAT_V2};
 
 /// matview 定義を格納する専用カタログ表。キーは matview 名（表・ビュー・索引と名前空間を
 /// 共有する）、値は [`encode_materialized_view_def`] の blob。
@@ -64,8 +70,8 @@ pub(crate) const MAX_MATVIEW_CONTEXTS: usize = MAX_LIST_TABLES;
 /// matview が直接参照できるリレーション数の上限（JOIN に備えた複数参照用。実装既定値）。
 const MAX_MATVIEW_BASE_RELATIONS: usize = 64;
 
-/// 定義 blob の版。
-const DEF_FORMAT_VERSION: u8 = 1;
+/// 定義 blob の現行の版（v2。世代・版を固定位置に持つ。[`lineage`]）。旧形式 v1 も decode できる。
+const DEF_FORMAT_VERSION: u8 = FORMAT_V2;
 /// メタ値の版。
 const META_FORMAT_VERSION: u8 = 1;
 /// 文脈キーの版。
@@ -410,8 +416,26 @@ fn validate_def_shape(def: &MaterializedViewDef) -> Result<()> {
     Ok(())
 }
 
-/// [`MaterializedViewDef`] の blob 化。名前はキーが持つため含めない。
-pub(crate) fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<Vec<u8>> {
+/// [`MaterializedViewDef`] の blob 化（現行の v2。世代・版は 1 以上）。名前はキーが持つため含めない。
+/// 保存する blob を作るのは [`insert_def_in_txn`] だけ。
+pub(crate) fn encode_materialized_view_def(
+    def: &MaterializedViewDef,
+    lineage: MatviewLineage,
+) -> Result<Vec<u8>> {
+    let header = lineage::encode_v2_header(def.populated, lineage)?;
+    let v1 = validate_encode_def_v1_layout(def)?;
+    let body = v1
+        .get(lineage::V1_HEADER_LEN..)
+        .ok_or_else(|| corrupt("truncated materialized view definition"))?;
+    let mut out = header;
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// 形状検証・スキーマ検証・上限の検査を掛けつつ、世代・版を含まない v1 レイアウトへ符号化する。
+/// 世代・版に依存しない検査の唯一の実装で、CREATE の書き込み前の検証と [`store_populated_in_txn`] の
+/// 掛け直しが使う（旧形式を復号した世代 0 でも `Err` にならない。結果のバイト列は捨てる）。
+pub(super) fn validate_encode_def_v1_layout(def: &MaterializedViewDef) -> Result<Vec<u8>> {
     validate_def_shape(def)?;
     let schema_blob = encode_schema(&TableSchema::new(def.name.clone(), def.columns.clone()))?;
     if schema_blob.len() > MAX_SCHEMA_BLOB_BYTES {
@@ -419,7 +443,7 @@ pub(crate) fn encode_materialized_view_def(def: &MaterializedViewDef) -> Result<
             "materialized view columns too large".to_string(),
         ));
     }
-    let mut out = vec![DEF_FORMAT_VERSION, u8::from(def.populated)];
+    let mut out = vec![FORMAT_V1, u8::from(def.populated)];
     push_str(&mut out, &def.body_sql)?;
     push_count(&mut out, def.base_relations.len())?;
     for rel in &def.base_relations {
@@ -441,7 +465,8 @@ pub(crate) fn decode_materialized_view_def(
     bytes: &[u8],
 ) -> Result<MaterializedViewDef> {
     let mut r = Reader { bytes, offset: 0 };
-    if r.u8()? != DEF_FORMAT_VERSION {
+    let format = r.u8()?;
+    if format != FORMAT_V1 && format != FORMAT_V2 {
         return Err(corrupt("unknown materialized view definition version"));
     }
     let populated = match r.u8()? {
@@ -449,6 +474,10 @@ pub(crate) fn decode_materialized_view_def(
         1 => true,
         _ => return Err(corrupt("invalid materialized view populated flag")),
     };
+    // v2 の世代・版は形だけ検証する（0 は範囲外）。値は構造体へ載せず、読む側は [`lineage`] の API を使う。
+    if format == FORMAT_V2 {
+        lineage::decode_v2_fields(r.take(16)?)?;
+    }
     let body_sql = r.string(MAX_VIEW_BODY_BYTES)?;
     let base_count = r.count(MAX_MATVIEW_BASE_RELATIONS)?;
     let mut base_relations = Vec::new();
@@ -524,14 +553,15 @@ pub(crate) fn load_def_in_txn(
 }
 
 /// 定義の `populated` だけを書き戻す（`REFRESH`・実体の書き込み・`WITH NO DATA` の各経路が呼ぶ）。
-/// 格納済みのバイト列の `populated` のバイト（先頭が `[版, populated, ...]` の固定位置）だけを差し替え、
+/// 格納済みのバイト列の `populated` のバイト（v1・v2 のどちらも先頭が `[版, populated, ...]` の固定位置）だけを差し替え、
+/// 形式は変えず（v1 を v2 へ勝手に上げない）世代・版も保つ。
 /// 再符号化した結果は書かない。再符号化すると、旧形式の列定義（例: VECTOR 列の旧フラグ）が新形式へ
 /// 書き換わり、意味の変わらない `REFRESH` で `WITH HOLD` カーソルの定義の指紋（Issue #3581）が変わってしまう。
 /// 一方で従来の再符号化が暗黙に掛けていた検査（[`validate_def_shape`]・列定義のスキーマ検証・上限）は、
-/// 復号した定義を [`encode_materialized_view_def`] へ通して同じ関数で掛け直す（2 重管理にしない。結果のバイト列は捨てる）。
+/// 復号した定義を [`validate_encode_def_v1_layout`] へ通して同じ関数で掛け直す（2 重管理にしない。結果のバイト列は捨てる）。
 /// 不正な保存済み定義は `Err` となり、呼び出し元の Tx が破棄されて実体の削除などは確定しない。
 /// 定義が無い・版が不明・短すぎる値も fail-closed で `Err`。
-fn store_populated_in_txn(
+pub(super) fn store_populated_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
     populated: bool,
@@ -541,10 +571,10 @@ fn store_populated_in_txn(
         Some(g) => g.value().to_vec(),
         None => return Err(CatalogError::ViewNotFound(name.to_string())),
     };
-    if bytes.first() != Some(&DEF_FORMAT_VERSION) {
+    if !matches!(bytes.first(), Some(&FORMAT_V1) | Some(&FORMAT_V2)) {
         return Err(corrupt("unknown materialized view definition version"));
     }
-    encode_materialized_view_def(&decode_materialized_view_def(name, &bytes)?)?;
+    validate_encode_def_v1_layout(&decode_materialized_view_def(name, &bytes)?)?;
     match bytes.get_mut(1) {
         Some(flag) => *flag = u8::from(populated),
         None => return Err(corrupt("truncated materialized view definition")),
@@ -673,12 +703,10 @@ pub(crate) fn load_materialized_view_bases_in_txn(
 }
 
 /// 定義 1 件の挿入（write txn 内）。判定順は名前の衝突（`TableAlreadyExists`）→ 参照先の存在
-/// （`TableNotFound`）→ 件数上限（`ViewLimitExceeded`）→ 保存。世代の bump は呼び出し元が行う。
-fn insert_def_in_txn(
-    write_txn: &redb::WriteTransaction,
-    def: &MaterializedViewDef,
-    encoded: &[u8],
-) -> Result<()> {
+/// （`TableNotFound`）→ 件数上限（`ViewLimitExceeded`）→ 世代の払い出し → v2 の符号化・保存。
+/// 払い出しは検査の後に置く（`IF NOT EXISTS` の skip・`42P07` で終わる文がカウンタ表を作らないため）。
+/// 形状検証は呼び出し元が write txn の前に済ませる。表単位の世代の bump も呼び出し元が行う。
+fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewDef) -> Result<()> {
     if super::table_exists_in_txn(write_txn, &def.name)?
         || super::view_exists_in_txn(write_txn, &def.name)?
         || super::index_name_exists_in_txn(write_txn, &def.name)?
@@ -701,7 +729,12 @@ fn insert_def_in_txn(
             "too many materialized views".to_string(),
         ));
     }
-    table.insert(def.name.as_str(), encoded)?;
+    let lineage = MatviewLineage {
+        generation: lineage::stamp_matview_generation_in_txn(write_txn)?,
+        version: lineage::INITIAL_VERSION,
+    };
+    let encoded = encode_materialized_view_def(def, lineage)?;
+    table.insert(def.name.as_str(), encoded.as_slice())?;
     drop(table);
     // 定義の版（Issue #3581）。REFRESH は `store_populated_in_txn` で `populated` のバイトだけを変えるため進めない。
     super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
@@ -1039,9 +1072,9 @@ pub(crate) fn create_materialized_view_in_txn(
         Some(e) => check_entities(e, max_rows_per_context)?,
         None => Vec::new(),
     };
-    let encoded = encode_materialized_view_def(&def)?;
+    validate_encode_def_v1_layout(&def)?;
     super::namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
-    insert_def_in_txn(write_txn, &def, &encoded)?;
+    insert_def_in_txn(write_txn, &def)?;
     if let Some(e) = entities {
         write_entities_in_txn(write_txn, &def.name, &def.columns, e, &keys)?;
     }
@@ -1060,10 +1093,10 @@ pub(crate) fn begin_streamed_create_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &MaterializedViewDef,
 ) -> Result<()> {
-    let encoded = encode_materialized_view_def(def)?;
+    validate_encode_def_v1_layout(def)?;
     // 解析と書き込みの間に SCHEMA が消えた場合の孤児を防ぐ（内部キーの作成先。Issue #3287）。
     super::namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
-    insert_def_in_txn(write_txn, def, &encoded)?;
+    insert_def_in_txn(write_txn, def)?;
     if def.populated {
         delete_all_meta_in_txn(write_txn, &def.name)?;
         delete_rows_table_in_txn(write_txn, &def.name)?;
@@ -1307,11 +1340,11 @@ impl Storage {
     pub(crate) fn create_materialized_view(&self, def: &MaterializedViewDef) -> Result<()> {
         let mut def = def.clone();
         def.populated = false;
-        let encoded = encode_materialized_view_def(&def)?;
+        validate_encode_def_v1_layout(&def)?;
         let write_txn = self
             .begin_write_txn()
             .map_err(super::convert_storage_error)?;
-        insert_def_in_txn(&write_txn, &def, &encoded)?;
+        insert_def_in_txn(&write_txn, &def)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログ・実体を変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &def.name);
         bump_table_generation_in_txn(&write_txn, &def.name)?;
