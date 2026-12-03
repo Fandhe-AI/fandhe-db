@@ -8,8 +8,8 @@
 //!
 //! 判定順（権限の無い主体へ表の有無を返さない）: READ ONLY（`25006`。入口の前段）→ 同じ Tx 内の `operation_id` の
 //! 再利用（`25000`。`core.rs` の `check_and_register_statement`）→ DDL 権限（`42501`）→ 作成先の検査 →
-//! SCHEMA 配下・DDL 済みで閉じる形の `0A000`（writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→
-//! 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ 名前の存在確認
+//! DDL 済みで閉じる形の `0A000`（writer を取る前・カタログを読む前）→ writer の取得（`55P03`・`40001`）→
+//! SCHEMA 配下なら write txn 上の作成先の再判定（生存 → USAGE → CREATE。#3861）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ 名前の存在確認
 //! （write txn 上。既存なら `42P07`・no-op・台帳だけの記録）→ 内側の問い合わせの検証・台帳必須モードの `23502` →
 //! DDL 済みなら内側の形のゲート → DDL の印 → 本体。本体が失敗した Tx は `Failed` になる（前の savepoint への
 //! `ROLLBACK TO` を除く）。
@@ -21,7 +21,7 @@
 //! だけ通し、成功応答の行数は実行者自身の文脈の行数だけ。台帳の鍵はテナント単位で、他テナントの `operation_id`・
 //! 台帳の有無は結果に影響しない。write txn の内容を世代を鍵にするキャッシュへ載せない（本体の読み取りは `snapshot()` が無い）。
 //!
-//! 未対応の形（fail-closed の `0A000`）: SCHEMA 配下の作成先（#3861）、DDL 済みの Tx の権限・SCHEMA・名前が消える DDL の後と、
+//! 未対応の形（fail-closed の `0A000`）: DDL 済みの Tx の権限・SCHEMA・名前が消える DDL の後と、
 //! 結線していない内側の形。一時表の CTAS は構文段で、PL/pgSQL・`DO` の中は `plpgsql_host` で、それぞれ拒否済み。
 
 use super::ctas_exec::CtasTxnEffect;
@@ -70,11 +70,7 @@ impl EngineCore {
         };
         require_ddl(session, DdlStatementKind::CreateTableAs)?;
         self.require_creation_target(ctx, session, stmt.public_qualified, stmt.table_name())?;
-        if is_schema_key(stmt.table_name()) {
-            return Err(unsupported(
-                "CREATE TABLE AS inside a schema is not supported inside a transaction block yet",
-            ));
-        }
+        let in_schema = is_schema_key(stmt.table_name());
         // DDL を積んだ Tx。許可リスト（`check_post_ddl_statement`）が先に閉じる形（権限・SCHEMA・名前が消える DDL）を、
         // ここでも再確認する（多重防御。この入口へ別経路から届いても確定済みカタログで読まない）。
         let after_ddl = txn.has_ddl();
@@ -91,6 +87,12 @@ impl EngineCore {
         // 暗黙 Tx は開始時に writer 取得済み。待機超過は `55P03`、読んだ表の更新は `40001`。
         txn.ensure_writer(ctx)?;
         let write_txn = txn.write_txn().ok_or_else(internal)?;
+        // SCHEMA 配下は、作成先の生存・USAGE・CREATE を write txn 上で判定し直す（同じ Tx の変更と別セッションの確定を
+        // 反映する）。台帳・名前の判定より前に置き、消えた・権限の無い SCHEMA について台帳や表の有無を返さない
+        // （`CREATE TABLE` の腕と同じ順）。
+        if in_schema {
+            self.recheck_schema_creation_in_write_txn(ctx, session, write_txn, stmt.table_name())?;
+        }
         // 台帳の照合は表の重複判定より前（再送は `42P07` ではなく `23505`／`22023`）。writer を保持するため、
         // 以降に別の writer が同じ文を commit することはなく、再照合は不要。
         if stmt.operation_id().is_some() {
@@ -150,6 +152,11 @@ impl EngineCore {
             CtasTxnEffect::Created => {
                 // 同じ Tx で DROP した名前の再作成は `removed` の印を立てる（`CREATE TABLE` と同じ。省くと fail-open）。
                 let reused = after_ddl && self.reuses_dropped_name(txn, stmt.table_name())?;
+                // SCHEMA 配下に作った印（`ROLLBACK TO` で戻さない安全側の印。拡張 Execute の再解決が public の
+                // 同名の表へ向く fail-open を防ぐ。`Created` のときだけ立てる）。
+                if in_schema {
+                    txn.mark_schema_relation_created();
+                }
                 txn.mark_ddl_done(reused, Vec::new());
                 // 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。
                 txn.mark_written(ctx.tenant_id(), stmt.table_name());

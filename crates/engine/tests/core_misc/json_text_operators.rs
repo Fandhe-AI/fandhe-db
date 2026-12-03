@@ -499,7 +499,7 @@ fn bare_null_literal_arguments_are_accepted_by_json_functions() {
         cell(&core, &alice, "json_build_object('a', NULL)"),
         json(r#"{"a" : null}"#)
     );
-    // NULL のキーは 22004（jsonb_build_object と同じ分類。回帰: 以前は 22023）。
+    // NULL のキーは 22004（jsonb_build_object と同じ分類）。
     assert_eq!(code(&core, &alice, "json_build_object(NULL, 1)"), "22004");
 }
 

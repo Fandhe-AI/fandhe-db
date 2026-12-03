@@ -1,10 +1,9 @@
 //! 索引宣言（`CREATE INDEX`／`DROP INDEX`）が `ScalarIndex`・`HnswIndexCache`
-//! の構築対象へ実際に反映されることの結合テスト（Issue #1065・TASK-206・
-//! INDEX-7。ポインタ: `docs/design/index-declaration-effects.md`）。
+//! の構築対象へ実際に反映されることの結合テスト（TASK-206・INDEX-7。
+//! ポインタ: `docs/design/index-declaration-effects.md`）。
 //!
-//! `tests/sql_index_ddl.rs`（宣言の永続化・構文検証・既定エンジンでの結果
-//! 不変性）・`tests/hnsw_cache.rs`（HNSW opt-in の Recall・キャッシュ結線）の
-//! 両フィクスチャ流儀を組み合わせ、以下を固定する:
+//! `tests/sql_index_ddl.rs`・`tests/hnsw_cache.rs` の両フィクスチャ流儀を
+//! 組み合わせ、以下を固定する:
 //!
 //! - 起動時 opt-in（`SearchEngineKind::Hnsw`）なしでは、索引宣言の有無に
 //!   関わらずスカラー索引・HNSW とも現行の自動挙動のまま変わらないこと
@@ -146,7 +145,7 @@ fn allowed_session() -> SessionState {
     session
 }
 
-/// スカラー宣言（Issue #1065）が opt-in なしでは無効果（Auto のまま）である
+/// スカラー宣言が opt-in なしでは無効果（Auto のまま）である
 /// ことを固定する。opt-in なしの既定エンジンで `CREATE INDEX` を宣言しても、
 /// `WHERE lang = ...` は宣言前と同じ索引経路のまま（`index_scans` が増える）
 /// で、`plain_scan_fallbacks` は増えない。
@@ -178,8 +177,7 @@ fn scalar_declaration_has_no_effect_without_hnsw_opt_in() {
     // SCALAR 段でのみ消費される（`sql::scan::execute_scan` は `WHERE` のみの
     // クエリを別経路で処理しこのキャッシュを一切参照しない）。宣言（`lang`
     // のみ）の非適用を `plain_scan_fallbacks` で固定するには、宣言外の
-    // `topic` 述語も DISTANCE クエリで観測しなければ検証にならない
-    // （`tests/index_declaration_targets.rs` レビュー指摘: PR #1124）。
+    // `topic` 述語も DISTANCE クエリで観測しなければ検証にならない。
     core.execute_sql(
         &ctx("tenant-a"),
         "SELECT id FROM docs WHERE topic = 'alpha' ORDER BY embedding <=> '[0,0,0,0,0,0,0,0]' LIMIT 5",
@@ -356,8 +354,7 @@ struct Observed {
 /// `table` を SQL 表層・Rust API・`EXPLAIN` の 3 経路で 1 回ずつ問い合わせ、
 /// SQL 表層・Rust API がそれぞれ HNSW 経路を使った（`expect_hnsw == true`）／
 /// 使わなかった（`false`。`HnswIndexCache` へ一切照会しない）ことを確認して
-/// 観測結果を返す。戻り値の 2 つ目は `ann_plan:` の生の行（索引名注記
-/// 〔Issue #1066〕を含む）。`Observed`（1 つ目）はトークン部分のみを持ち、
+/// 観測結果を返す。戻り値の 2 つ目は `ann_plan:` の生の行（索引名注記を含む）。`Observed`（1 つ目）はトークン部分のみを持ち、
 /// 索引名注記の有無に関わらず経路・Top-k が不変であることの比較
 /// （`assert_eq!(a_declared, a_before)` 等）に使う。
 fn observe(
@@ -421,7 +418,7 @@ fn observe(
             .unwrap_or_else(|| panic!("{label}: explain must report an ann_plan: line")),
         other => panic!("{label}: expected SqlOutcome::Explain, got {other:?}"),
     };
-    // Issue #1066: `ann_plan:` 行は索引経路使用時 ` index=<name>[,<name>...]`
+    // `ann_plan:` 行は索引経路使用時 ` index=<name>[,<name>...]`
     // を条件付きで追記する（安定契約。既存トークンの末尾への追記のみ）。
     // トークン部分だけを切り出し、経路・Top-k 比較（`Observed`）には索引名
     // 注記の有無を混ぜない。
@@ -445,12 +442,11 @@ fn observe(
 /// `--hnsw-scope all`（既定。`HnswScope::All`）: opt-in 時は全テーブル HNSW で、
 /// `table_a` に HNSW 宣言を追加・削除しても、宣言のない `table_b` の検索経路
 /// （HNSW）と Top-k 結果（SQL 表層・Rust API・`EXPLAIN` の `ann_plan:`）が一切
-/// 変わらないことを固定する（Issue #1065 の「クエリ結果が宣言の有無で変わら
-/// ない」受け入れ条件。旧カタログ全体単位ゲートでは `table_a` への宣言で
-/// `table_b` が近似〔HNSW〕から厳密〔brute-force〕へ切り替わり Top-k が変わり
-/// 得た回帰の防止）。宣言した `table_a` 自身も宣言前と同じく HNSW のまま。
-/// `HnswScope::All` は適格性が宣言に依存しないため、宣言後も索引名注記は
-/// 付かない（Issue #1066 PR #1155・codex-review P1 指摘対応）。
+/// 変わらないことを固定する（クエリ結果が宣言の有無で変わらない受け入れ条件。
+/// カタログ全体単位のゲートだと `table_a` への宣言で `table_b` が近似〔HNSW〕から
+/// 厳密〔brute-force〕へ切り替わり Top-k が変わり得る）。宣言した `table_a` 自身も
+/// 宣言前と同じく HNSW のまま。`HnswScope::All` は適格性が宣言に依存しないため、
+/// 宣言後も索引名注記は付かない。
 #[test]
 fn scope_all_declaration_on_one_table_does_not_change_any_table_results_or_path() {
     let (core, _guard, vectors_a, vectors_b) =
@@ -461,7 +457,7 @@ fn scope_all_declaration_on_one_table_does_not_change_any_table_results_or_path(
 
     let (a_before, a_before_line) = observe(&core, "table_a", &vectors_a[0], true, "before");
     let (b_before, b_before_line) = observe(&core, "table_b", &vectors_b[0], true, "before");
-    // Issue #1066: 宣言前はどのテーブルにも索引名注記が無い。
+    // 宣言前はどのテーブルにも索引名注記が無い。
     assert!(!a_before_line.contains("index="), "{a_before_line}");
     assert!(!b_before_line.contains("index="), "{b_before_line}");
 
@@ -481,7 +477,7 @@ fn scope_all_declaration_on_one_table_does_not_change_any_table_results_or_path(
         b_declared, b_before,
         "scope all: a declaration on table_a must not change table_b results"
     );
-    // codex-review P1 指摘対応（Issue #1066 PR #1155）: `HnswScope::All` は
+    // `HnswScope::All` は
     // `hnsw_targeted_in_txn` が宣言の有無を見ず常に適格とするため、宣言の
     // 追加・削除は経路を一切変えない（上記アサーションのとおり）。索引名
     // 注記は「実際に使われた索引」を示す契約であり、この scope では宣言が
@@ -501,7 +497,7 @@ fn scope_all_declaration_on_one_table_does_not_change_any_table_results_or_path(
     let (b_dropped, b_dropped_line) = observe(&core, "table_b", &vectors_b[0], true, "dropped");
     assert_eq!(a_dropped, a_before);
     assert_eq!(b_dropped, b_before);
-    // Issue #1066: `DROP INDEX` 後は索引名注記が消える。
+    // `DROP INDEX` 後は索引名注記が消える。
     assert!(!a_dropped_line.contains("index="), "{a_dropped_line}");
     assert!(!b_dropped_line.contains("index="), "{b_dropped_line}");
 }
@@ -510,8 +506,7 @@ fn scope_all_declaration_on_one_table_does_not_change_any_table_results_or_path(
 /// hnsw` を宣言した `table_a` だけが HNSW 経路（SQL 表層・Rust API・`EXPLAIN`
 /// の `ann_plan:` とも）を使い、未宣言の `table_b` は宣言の前後を通じて厳密
 /// （brute-force）のまま経路・結果が一切変わらないこと、`DROP INDEX` で
-/// `table_a` が厳密へ戻り宣言前と同一の結果を返すことを固定する（Issue #1065・
-/// オーナー判断 2026-09-28。判定はテーブル単位）。
+/// `table_a` が厳密へ戻り宣言前と同一の結果を返すことを固定する（判定はテーブル単位）。
 #[test]
 fn scope_declared_uses_hnsw_only_on_declared_table_and_drop_returns_to_exact() {
     let (core, _guard, vectors_a, vectors_b) =
@@ -531,7 +526,7 @@ fn scope_declared_uses_hnsw_only_on_declared_table_and_drop_returns_to_exact() {
     )
     .expect("declare hnsw index on table_a only");
     // 宣言した `table_a` だけ HNSW（宣言テーブル自身の経路は変わる）。
-    // Issue #1066: 宣言テーブルの `ann_plan:` には索引名が付く。
+    // 宣言テーブルの `ann_plan:` には索引名が付く。
     let (_, a_declared_line) = observe(&core, "table_a", &vectors_a[0], true, "declared");
     assert_eq!(
         a_declared_line, "ann_plan: hnsw_full_visible index=idx_vec_a",

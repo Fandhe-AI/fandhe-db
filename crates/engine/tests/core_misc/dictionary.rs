@@ -380,7 +380,7 @@ fn dictionary_snapshot_rejects_table_without_body_column() {
 }
 
 /// `path`/`body` という列名が存在しても `ColumnType::Text` でなければ拒否する
-/// （PR #249 codex-review P1 指摘の回帰テスト）。列名一致だけで受理すると、
+/// （回帰テスト）。列名一致だけで受理すると、
 /// 後段の `Value::Text` match が全行を黙ってスキップし、成功応答の空/不完全な
 /// 辞書を返してしまう。ここでは `path` 列を `Vector` 型にして型不一致を再現する。
 #[test]
@@ -430,8 +430,7 @@ fn dictionary_snapshot_rejects_non_text_body_column() {
     assert!(format!("{err}").contains("body column"));
 }
 
-/// `path` 列が nullable な Text 型の場合も拒否する（PR #249 codex-review P1
-/// 指摘の回帰テスト）。nullable を許すと、NULL の `path` を持つ行が
+/// `path` 列が nullable な Text 型の場合も拒否する（回帰テスト）。nullable を許すと、NULL の `path` を持つ行が
 /// `Value::Null` に一致して黙ってスキップされ、成功応答の空/不完全な辞書を
 /// 返してしまう。スキーマ検証の時点で non-nullable を必須化する。
 #[test]
