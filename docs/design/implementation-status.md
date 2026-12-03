@@ -2850,3 +2850,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 新設テストは `sql_t40_up` 束ね先の `sql3982_cancel.rs`（文 5 形 × 簡易・拡張の確認点・poll・期限切れの全位置の掃引と基準の世界との一致）・`sql3982_roles.rs`（束縛ロールの行列・RLS・同じ Tx の `REVOKE`）・`sql3982_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`（`INSERT ... SELECT`・拡張クエリ・3 テナント）。設計記録は `explicit-transaction.md` の「#3982 の実装記録」。
 - 対象外: `check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE INSERT` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3941（実体化ジョブの実行器。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・CI 構成の変更なし。公開 API の追加あり（`EngineCore` の `with_materialization_job_limits`・`materialization_executor_enabled`・`run_materialization_cycle` と、型 `MaterializationJobLimits`・`MaterializationCycle`）。
+
+- `core/matview_executor.rs` を新設し、commit 後に積む入口（`enqueue_materialization`）・(名前, 世代) の合流と印からの展開・文脈ごとのジョブの実行・再試行と上限・比較つきの「失敗」への移行・固定文言のログ・同期サイクル（`run_materialization_cycle`）を入れた。`Storage::begin_background_job_txn`（通常の書き込みの待機中は譲る入口）を足し、ジョブ本体（`matview_job.rs`）の writer の取得をこれへ切り替え、所要時間の上限の明示評価（`DurationExceeded`）と行数上限の小さい方の採用を足した。wire-server に常駐スレッド（`matview_executor.rs`。注入集合が無い構成・読み取りレプリカでは起動しない）を足し、`main.rs` が `Arc` 化の直後に起動する。
+- 本番の呼び出し元（入口を呼ぶ箇所）は未結線で、#3943〜#3945 が担う。設計記録は `matview-materialization-boundary.md` の 3.2・3.3 の「実装の記録（Issue #3941）」。panic の閉じ込めと RECOVER-8 の fail-fast フックの関係は同記録に明記した（オーナー判断の事項）。
+- 新設テストは `core/matview_executor_tests.rs`（3 テナント・合流と上限・Busy の非計数・失敗への移行の比較・打ち直し・panic・bob の失敗や停止で alice が不変・固定文言のログ）、`storage.rs` の譲る入口の単体テスト、wire-server の起動判定の単体テスト。`table_generation_bump_coverage` の許可リストに「失敗」への移行の commit を足した（印の表だけを書き、表世代の対象外）。
+- 対象外: 入口の呼び出しの結線は #3943・#3944・#3945、起動時の再開・溢れた印の回収・「失敗」の再試行の要否は #3942、掃除は #3946〜#3950、上限の CLI フラグ化は対応しない（既定値と Rust の builder で足りる）。

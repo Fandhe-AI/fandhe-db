@@ -33,19 +33,19 @@ use crate::storage::{Storage, Visibility};
 use crate::test_util::temp_db::{unique_db_path, CleanupGuard};
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 
-const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
-const TENANTS: [&str; 3] = ["alice", "bob", "carol"];
+pub(super) const MV: &str = "CREATE MATERIALIZED VIEW mv AS SELECT body FROM docs";
+pub(super) const TENANTS: [&str; 3] = ["alice", "bob", "carol"];
 
-fn ctx(tenant: &str) -> PolicyContext {
+pub(super) fn ctx(tenant: &str) -> PolicyContext {
     PolicyContext::with_visibilities(tenant, [Visibility::Public, Visibility::Private])
         .expect("valid tenant")
 }
 
-fn key(tenant: &str) -> ContextKey {
+pub(super) fn key(tenant: &str) -> ContextKey {
     ContextKey::from_context(&ctx(tenant))
 }
 
-fn seed(storage: &Storage, tenant: &str, id: u64, body: &str) {
+pub(super) fn seed(storage: &Storage, tenant: &str, id: u64, body: &str) {
     crate::tenant::insert_typed_row(
         storage,
         "docs",
@@ -62,7 +62,7 @@ fn seed(storage: &Storage, tenant: &str, id: u64, body: &str) {
 }
 
 /// `injected` の文脈を実体化対象にした core（`None` は注入なし）。各テナントに private 行を 1 件ずつ置く。
-fn new_core_with(label: &str, injected: Option<&[&str]>) -> (EngineCore, CleanupGuard) {
+pub(super) fn new_core_with(label: &str, injected: Option<&[&str]>) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
     let storage = seeded_storage(&path);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
@@ -74,7 +74,7 @@ fn new_core_with(label: &str, injected: Option<&[&str]>) -> (EngineCore, Cleanup
 }
 
 /// 基表 `docs`・`other` と、各テナントの private 行 1 件を持つ storage。
-fn seeded_storage(path: &std::path::Path) -> Storage {
+pub(super) fn seeded_storage(path: &std::path::Path) -> Storage {
     let storage = Storage::open(path).expect("open storage");
     storage
         .create_table(&TableSchema::new(
@@ -100,11 +100,11 @@ fn seeded_storage(path: &std::path::Path) -> Storage {
     storage
 }
 
-fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
+pub(super) fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
     new_core_with(label, Some(&TENANTS))
 }
 
-fn run(core: &EngineCore, tenant: &str, sql: &str) -> String {
+pub(super) fn run(core: &EngineCore, tenant: &str, sql: &str) -> String {
     let mut session = SessionState::default();
     session.allow_ddl();
     match core.execute_sql_in_session(&ctx(tenant), &mut session, sql) {
@@ -113,34 +113,34 @@ fn run(core: &EngineCore, tenant: &str, sql: &str) -> String {
     }
 }
 
-fn run_ok(core: &EngineCore, tenant: &str, sql: &str) {
+pub(super) fn run_ok(core: &EngineCore, tenant: &str, sql: &str) {
     let out = run(core, tenant, sql);
     assert!(out.starts_with("ok"), "{sql}: {out}");
 }
 
-fn tz() -> crate::datetime::SessionTimeZone {
+pub(super) fn tz() -> crate::datetime::SessionTimeZone {
     SessionState::default().time_zone().clone()
 }
 
 /// 現行の世代・版で `tenant` の印を立てる。
-fn stamp(core: &EngineCore, name: &str, tenant: &str) {
+pub(super) fn stamp(core: &EngineCore, name: &str, tenant: &str) {
     let lineage = lineage_of(&core.storage, name);
     stamp_at(core, name, lineage, tenant);
 }
 
-fn stamp_at(core: &EngineCore, name: &str, lineage: MatviewLineage, tenant: &str) {
+pub(super) fn stamp_at(core: &EngineCore, name: &str, lineage: MatviewLineage, tenant: &str) {
     let txn = core.storage.begin_write_txn().expect("writer");
     stamp_pending_mark_in_txn(&txn, name, lineage, &key(tenant), &tz()).expect("stamp");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
-fn set_lineage(core: &EngineCore, name: &str, lineage: MatviewLineage) {
+pub(super) fn set_lineage(core: &EngineCore, name: &str, lineage: MatviewLineage) {
     let txn = core.storage.begin_write_txn().expect("writer");
     store_lineage_in_txn(&txn, name, lineage).expect("store lineage");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
-fn job(name: &str, lineage: MatviewLineage, tenant: &str) -> MaterializationJob {
+pub(super) fn job(name: &str, lineage: MatviewLineage, tenant: &str) -> MaterializationJob {
     MaterializationJob {
         name: name.to_string(),
         lineage,
@@ -148,7 +148,7 @@ fn job(name: &str, lineage: MatviewLineage, tenant: &str) -> MaterializationJob 
     }
 }
 
-fn mark_exists(core: &EngineCore, name: &str, generation: u64, tenant: &str) -> bool {
+pub(super) fn mark_exists(core: &EngineCore, name: &str, generation: u64, tenant: &str) -> bool {
     let rt = core.storage.db().begin_read().expect("read");
     read_mark_in(&rt, name, generation, &key(tenant))
         .expect("read mark")
@@ -156,7 +156,7 @@ fn mark_exists(core: &EngineCore, name: &str, generation: u64, tenant: &str) -> 
 }
 
 /// 文脈キーのバイト列にテナント名を含む項目だけを (キー, 値) で集める。表が無ければ空。
-fn dump_pairs(core: &EngineCore, table: &str, tenant: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(super) fn dump_pairs(core: &EngineCore, table: &str, tenant: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     let rt = core.storage.db().begin_read().expect("read");
     let def: TableDefinition<(&str, &[u8]), &[u8]> = TableDefinition::new(table);
     let Ok(t) = rt.open_table(def) else {
@@ -178,7 +178,11 @@ fn dump_pairs(core: &EngineCore, table: &str, tenant: &str) -> Vec<(Vec<u8>, Vec
     out
 }
 
-fn dump_rows(core: &EngineCore, name: &str, tenant: &str) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+pub(super) fn dump_rows(
+    core: &EngineCore,
+    name: &str,
+    tenant: &str,
+) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
     let rt = core.storage.db().begin_read().expect("read");
     let table_name = current_rows_table(&core.storage, name);
     let def: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new(&table_name);
@@ -197,14 +201,14 @@ fn dump_rows(core: &EngineCore, name: &str, tenant: &str) -> Vec<(Vec<u8>, u64, 
 }
 
 /// 1 テナントぶんの実体・印・有効性の生の状態（バイト列）。
-type RawState = (
+pub(super) type RawState = (
     Vec<(Vec<u8>, Vec<u8>)>,
     Vec<(Vec<u8>, u64, Vec<u8>)>,
     Vec<(Vec<u8>, Vec<u8>)>,
     Vec<(Vec<u8>, Vec<u8>)>,
 );
 
-fn raw_state(core: &EngineCore, name: &str, tenant: &str) -> RawState {
+pub(super) fn raw_state(core: &EngineCore, name: &str, tenant: &str) -> RawState {
     (
         dump_pairs(core, "matview_generation_entities", tenant),
         dump_rows(core, name, tenant),
@@ -213,12 +217,12 @@ fn raw_state(core: &EngineCore, name: &str, tenant: &str) -> RawState {
     )
 }
 
-fn select(core: &EngineCore, tenant: &str) -> String {
+pub(super) fn select(core: &EngineCore, tenant: &str) -> String {
     run(core, tenant, "SELECT body FROM mv")
 }
 
 /// alice・bob・carol の実体化済みの mv と、alice の追加行（a2）を用意する。
-fn prepared(label: &str) -> (EngineCore, CleanupGuard, MatviewLineage) {
+pub(super) fn prepared(label: &str) -> (EngineCore, CleanupGuard, MatviewLineage) {
     let (core, g) = new_core(label);
     run_ok(&core, "alice", MV);
     seed(&core.storage, "alice", 10, "a2");

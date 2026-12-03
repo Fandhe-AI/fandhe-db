@@ -1440,6 +1440,22 @@ impl Storage {
         self.wrap_gated(txn, permit).map(Some)
     }
 
+    /// 実体化ジョブ（matview の他文脈の実体化。Issue #3941・TABLE-42 のポインタ）専用の書き込みトランザクション。
+    /// 通常の書き込みが待機している間はゲートを譲り、構成値の待機上限（[`Self::write_lock_wait`]）を超えたら
+    /// `None`（失敗に数えず、実行器が次の機会へ回す）。実行者の文の期限は持ち込まない（`effective_lock_wait` を通さない）。
+    /// 同じスレッドがゲートを保持している場合は `WriteTxnHeldByCurrentSession`。
+    pub(crate) fn begin_background_job_txn(&self) -> Result<Option<GatedWriteTxn>> {
+        let permit = match self.writer_gate.acquire_yielding(self.write_lock_wait) {
+            Ok(p) => p,
+            Err(writer_gate::GateError::Timeout) => return Ok(None),
+            Err(writer_gate::GateError::HeldByCurrentThread) => {
+                return Err(StorageError::WriteTxnHeldByCurrentSession)
+            }
+        };
+        let txn = self.begin_write_txn_raw()?;
+        self.wrap_gated(txn, permit).map(Some)
+    }
+
     /// レプリカの適用専用の書き込みトランザクション（RECOVER-15・Issue #2174）。
     /// [`Self::wrap_gated`] の `DisabledOnEnabledDb` 検査を通らない唯一の入口で、
     /// `change_log::replica_apply` だけが呼ぶ（利用者の書き込みはこの入口に到達できない）。
@@ -4256,6 +4272,77 @@ mod tests {
         // 解放後は取得できる。
         let txn = storage.begin_write_txn().expect("write txn after release");
         txn.abort().expect("abort");
+    }
+
+    /// 実体化ジョブ用の入口（Issue #3941）: ゲート保持中は待機上限で `None`（失敗ではない）、同じスレッドの保持は
+    /// `WriteTxnHeldByCurrentSession`、解放後は取得できる。
+    #[test]
+    fn background_job_txn_times_out_with_none_and_rejects_reentry() {
+        let path = unique_db_path("bg-job-none");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path)
+            .expect("open")
+            .with_write_lock_wait(std::time::Duration::from_millis(30));
+        std::thread::scope(|s| {
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let st = &storage;
+            let holder = s.spawn(move || {
+                let txn = st.begin_write_txn().expect("holder");
+                held_tx.send(()).expect("signal");
+                release_rx.recv().expect("release");
+                txn.abort().expect("abort");
+            });
+            held_rx.recv().expect("held");
+            assert!(matches!(storage.begin_background_job_txn(), Ok(None)));
+            release_tx.send(()).expect("release");
+            holder.join().expect("join");
+        });
+        let txn = storage
+            .begin_background_job_txn()
+            .expect("txn")
+            .expect("acquired");
+        assert!(matches!(
+            storage.begin_background_job_txn(),
+            Err(StorageError::WriteTxnHeldByCurrentSession)
+        ));
+        txn.abort().expect("abort");
+    }
+
+    /// 実体化ジョブ用の入口は、通常の書き込みが待機している間は譲る（待機した通常の書き込みが先にゲートを得る）。
+    #[test]
+    fn background_job_txn_yields_to_waiting_normal_writer() {
+        let path = unique_db_path("bg-job-yield");
+        let _guard = CleanupGuard(path.clone());
+        let storage = Storage::open(&path)
+            .expect("open")
+            .with_write_lock_wait(std::time::Duration::from_secs(20));
+        let order = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let holder_txn = storage.begin_write_txn().expect("holder");
+        std::thread::scope(|s| {
+            let st = &storage;
+            let ord = &order;
+            let normal = s.spawn(move || {
+                let txn = st.begin_write_txn().expect("normal");
+                ord.lock().expect("order").push("normal");
+                txn.abort().expect("abort");
+            });
+            while storage.writer_gate.waiting_normal_for_test() == 0 {
+                std::thread::yield_now();
+            }
+            let bg = s.spawn(move || {
+                let txn = st
+                    .begin_background_job_txn()
+                    .expect("bg")
+                    .expect("acquired");
+                ord.lock().expect("order").push("job");
+                txn.abort().expect("abort");
+            });
+            holder_txn.abort().expect("abort holder");
+            normal.join().expect("normal join");
+            bg.join().expect("bg join");
+        });
+        assert_eq!(*order.lock().expect("order"), vec!["normal", "job"]);
     }
 }
 

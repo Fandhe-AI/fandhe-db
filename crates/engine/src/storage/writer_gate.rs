@@ -136,7 +136,7 @@ impl WriterGate {
 
     /// テスト同期用: 現在の通常待機者数。
     #[cfg(test)]
-    fn waiting_normal_for_test(&self) -> usize {
+    pub(in crate::storage) fn waiting_normal_for_test(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
