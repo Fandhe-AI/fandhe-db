@@ -1,42 +1,23 @@
-//! `POST /v1/query` の op 語彙検証・拒否契約（Issue #774。対象ビヘイビア
-//! TASK-179・NOSQL-1・NOSQL-9。ポインタ: `docs/spec/05-tasks.md` TASK-179・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-1・NOSQL-9）の層 A テスト
-//! 群。4 op（`search`／`scan`／`aggregate`／`insert`）はいずれも実行結線済み
-//! （TASK-186・NOSQL-2〜6・Issue #764・#766・#768・#772）のため、本ファイルは
-//! **seed 済み 2 テナント fixture** 上で以下を固定する。
+//! `POST /v1/query` の op 語彙検証・拒否契約（対象ビヘイビア TASK-179・NOSQL-1・
+//! NOSQL-9。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）の層 A テスト群。
+//! 4 op（`search`／`scan`／`aggregate`／`insert`）は実行結線済みのため、**seed 済み
+//! 2 テナント fixture** 上で次の 4 点を固定する。
+//! - (a) 4 op の**成功応答**（受理の非 vacuous 証跡）
+//! - (b) 語彙外 op の `0A000` が seed 済み・実行可能な状態でも不変で副作用を持たないこと
+//! - (c) RLS 段を狙う JSON 上の各フィールドが `42601` で拒否され、同じ本文からそのキーだけを
+//!   外した対照が 200 かつ RLS clean であること（拒否がキー起因である非 vacuous 証跡）
+//! - (d) 拒否要求がセッションを消費・失効させないこと
 //!
-//! ## 既存テストとの役割分担
+//! 既存テストとの分担: `nosql9_op_allowlist.rs`（語彙外 `0A000`・未知キー `42601`・op 判定の
+//! 順序・非漏えい）、`nosql1_endpoint_routing.rs`（3 エンドポイント限定・ルーティング順序）、
+//! `nosql2_search.rs`・`nosql3_*`・`nosql4_*`・`nosql6_*`（各 op の写像意味論）。
 //!
-//! - `nosql9_op_allowlist.rs`（Issue #759）: スローアウェイ core 上で 4 op の
-//!   engine 到達（`42P01`）・語彙外 16 ケースの `0A000`・op 判定がスキーマ
-//!   検証より先であること・未知キー 15 ケースの `42601`・`op` 欠落／非文字列／
-//!   非オブジェクトの回帰・非漏えいを固定する。本ファイルはこれらを再検証
-//!   しない
-//! - `nosql1_endpoint_routing.rs`: NOSQL-1 の 3 エンドポイント限定・未知パス／
-//!   非 `POST` の `08P01`・ルーティングと認証／本文検証の順序
-//! - `nosql2_search.rs`・`nosql3_*`・`nosql4_*`・`nosql6_*`: 各 op の写像意味論
-//!   （SQL パリティ・precision・`operation_id` 契約 等）
-//!
-//! 本ファイルが新たに固定するのは、(a) seed 済み fixture での 4 op **成功
-//! 応答**（受理の非 vacuous 証跡）、(b) 語彙外 op の `0A000` が seed 済み・
-//! 実行可能な状態でも不変で副作用を持たないこと、(c) RLS 段を狙う JSON 上の
-//! 各フィールドが `42601` で拒否され、同じ本文からそのキーだけを外した対照が
-//! 200 かつ RLS clean であること（拒否がキー起因である非 vacuous 証跡）、
-//! (d) 拒否要求がセッションを消費・失効させないこと、の 4 点。
-//!
-//! ## RLS-5 の観測境界
-//!
-//! NoSQL 表層には `HINT ORDER` を受理する経路が存在しない（宣言していない
-//! フィールドは [`crate::http::query::schema::ObjectSchema`] の未知キー検証
-//! により `42601` で拒否される）ため、engine 側の安全網本体
-//! （`crates/engine/src/rls.rs::RlsSafetyNet`・`sql/exec.rs` の無条件適用。
-//! 対象ビヘイビア RLS-5・RLS-7・RLS-8）を wire 越しに単独で発火させることは
-//! できない。本ファイルは「RLS 段を狙いうる JSON 上のすべてのつまみが
-//! `42601` で拒否される、または受理されても不可視行が一切混入しない（RLS
-//! clean）」ことのみを固定する。安全網そのものの確定オラクルは engine 側
-//! （`crates/engine/tests/sql_evaluation_order.rs`・`rls.rs` の
-//! `RlsSafetyNet` テスト）と SQL 表層 wire テスト（`tests/wire_hint_order.rs`）
-//! に委ねる（`nosql3_scan_wire_parity.rs` の早期終了に関する書き方と同型）。
+//! RLS-5 の観測境界: NoSQL 表層には `HINT ORDER` を受理する経路が無く（未知キーは
+//! [`crate::http::query::schema::ObjectSchema`] が `42601` で拒否）、engine 側の安全網
+//! （`crates/engine/src/rls.rs::RlsSafetyNet`。RLS-5・RLS-7・RLS-8）を wire 越しに単独で
+//! 発火できない。本ファイルは「RLS 段を狙いうる JSON 上のすべてのつまみが `42601` で
+//! 拒否される、または受理されても不可視行が混入しない」ことのみを固定し、安全網の確定
+//! オラクルは `crates/engine/tests/sql_evaluation_order.rs` と `tests/wire_hint_order.rs` に委ねる。
 
 use crate::common;
 use crate::http_common;
@@ -324,7 +305,7 @@ fn all_four_ops_succeed_against_seeded_fixture_with_distinct_bodies() {
     let addr = spawn(Arc::clone(&core));
 
     // `columns` に `scan_resp`（`["id"]` のみ）と異なる列集合 `["id","lang"]`
-    // を指定する。scan は順序保証のない契約（Issue #831 レビュー指摘）のため、
+    // を指定する。scan は順序保証のない契約のため、
     // 行順序だけに頼った `assert_ne!` は「scan がたまたま search と同じ順序を
     // 返す」正当な実装でも失敗しうる。列集合そのものを変えることで、行順序に
     // 依存せず本文が構造的に異なることを保証する。

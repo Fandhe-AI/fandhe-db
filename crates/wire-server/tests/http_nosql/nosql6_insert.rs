@@ -1,60 +1,23 @@
-//! `POST /v1/query`（`op: "insert"`）の契約全体（`operation_id` 必須化・
-//! 台帳照合による再送判定・INDEX-4 処理量上限・TABLE-12 同一テナント内 `id`
-//! 衝突・RLS-9 秘匿）を production ルータ経由（生バイトクライアント）で
-//! 固定する層 A 結合テスト（Issue #773・TASK-178。対象ビヘイビア:
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-6・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-10・
-//! `docs/spec/04-behavior/indexing.md` INDEX-4・
-//! `docs/spec/04-behavior/recovery.md` RECOVER-1・RECOVER-10・
-//! `docs/spec/04-behavior/data-model.md` TABLE-12・
-//! `docs/spec/04-behavior/rls.md` RLS-9）。
+//! `POST /v1/query`（`op: "insert"`）の契約全体（`operation_id` 必須化・台帳照合による
+//! 再送判定・INDEX-4 処理量上限・TABLE-12 同一テナント内 `id` 衝突・RLS-9 秘匿）を
+//! production ルータ経由（生バイトクライアント）で固定する層 A 結合テスト（TASK-178。対象
+//! ビヘイビア: NOSQL-6・SQL-10・INDEX-4・RECOVER-1・RECOVER-10・TABLE-12・RLS-9。ポインタ:
+//! `docs/spec/04-behavior/`）。
 //!
-//! ## 役割分担（重複再検証をしない）
+//! 役割分担（重複再検証をしない）:
+//! - `src/http/query/insert.rs` の unit tests: `bind_rows` 境界・`23502`／`23505`／`22023`。
+//!   本ファイルは **wire 越し**（ルータ・HTTP フレーミング経由）の観測に徹する。
+//! - `tests/nosql6_tenant_row_id_scope.rs`: 成功応答の形・RLS-9 成功経路のバイト同一性。
+//!   本ファイルは**エラー経路**の RLS-9 バイト同一性を補完する。
+//! - `tests/wire_insert_operation_id.rs`（SQL wire 版）と同じ seed・SQL 文で `wire_code`・
+//!   `message` のパリティを固定する。SQL 複数行 `VALUES`（SQL-16）とは書き込み経路を共有する
+//!   ため、両方向の再送判定（`23505`／`22023`）も固定する。
+//! - `crates/engine/tests/batch_limits.rs` ほか: INDEX-4 各上限の確定オラクル。本ファイルは
+//!   NoSQL 側の `54000` と `wire_code` 一致・副作用なしに限定する。
 //!
-//! - `crates/wire-server/src/http/query/insert.rs` 内の unit tests: `bind_rows`
-//!   境界・`execute` レベルの `23502`／`23505`／`22023` を検証済み。本ファイルは
-//!   ルータ・HTTP フレーミングを経由した **wire 越し** の観測に徹する
-//!   （`wire_insert_operation_id.rs` ⇄ `sql_operation_id.rs` と同じ関係）。
-//! - `tests/nosql6_tenant_row_id_scope.rs`（Issue #772）: 成功応答の形・複数行
-//!   件数・RLS-9 成功経路のバイト同一性・TABLE-12 同一テナント重複の `23505`
-//!   （非漏えい込み）を固定済み。本ファイルは再検証せず、**エラー経路**の
-//!   RLS-9 バイト同一性（他テナント seed 有無で `23505` 応答が不変）を補完する。
-//! - `tests/wire_insert_operation_id.rs`: SQL wire 版の `23502`／`23505`／
-//!   `22023`／`42601`。本ファイルは同じ seed・SQL 文を NoSQL 側の対として流用し、
-//!   両表層のパリティ（`wire_code`・`message` 一致）を固定する。
-//! - `crates/engine/tests/sql_insert_batch_public_api.rs`・`batch_limits.rs`:
-//!   INDEX-4 各上限・判定順序（engine 公開 API）の確定オラクル。本ファイルは
-//!   NoSQL 側の `54000` と `wire_code` 一致・副作用なしを固定する。
-//!
-//! **対象外**: NoSQL 版のレイテンシ分布区別不能性（層 B。
-//! `wire_tenant_row_id_scope.rs::judge` 相当）は別 Issue（design doc 申し送り）。
-//! `explain` フィールド（NOSQL-10・#765）。
-//!
-//! ## 役割分担の補足（SQL-16 結線後・Issue #863）
-//!
-//! SQL 表層へ複数行 `VALUES`（SQL-16・TASK-190・PR #978）が結線された後は、
-//! HTTP `rows[]` と SQL 複数行 `VALUES` の両方が `sql::exec::
-//! execute_insert_batch_with_schema` を共有する（第 2 の書き込み経路を作らない
-//! 設計。`crates/engine/tests/insert_multi_row.rs` モジュール doc 参照）ため、
-//! 本ファイルは両表層間の再送判定パリティ（SQL 複数行 → HTTP `rows[]`・
-//! その逆方向の `23505`／`22023`）も固定する。INDEX-4 ②③④（1 行あたり・
-//! バッチ合計のバイト量・チャンク総量）の SQL 経路固有テストは
-//! `crates/engine/tests/insert_multi_row.rs` が担う（本ファイルは NoSQL 側の
-//! `54000` と `wire_code` 一致・副作用なしに限定する）。
-//!
-//! ## RLS 注意（誤コピー防止）
-//!
-//! 読み戻しオラクル（[`read_back_ids`]）は必ず
-//! `PolicyContext::with_visibilities(TENANT_A, [Public, Private])` を使う。
-//! HTTP 経由の `insert` は常に `Private` 固定で書き込まれる。wire-server の
-//! 認証導出点（`auth.rs::session_policy_context`）は pg wire・HTTP セッション
-//! 発行の双方で `Public` ＋ 自テナントの `Private` を許可可視性とする
-//! （RLS-11・TASK-195。read-your-writes）ため、production の SQL wire
-//! セッションからも同一テナントであれば読み戻せる——本ファイルの
-//! `read_back_ids` は wire を経由しない engine API 直呼び出しのオラクルで
-//! あり、production の SQL wire 経路とは別の検証経路であることに注意する
-//! （production の SQL wire 経由読み戻しは `crates/wire-server/tests/
-//! rls11_read_your_writes.rs` が担う）。
+//! RLS 注意（誤コピー防止）: 読み戻しオラクル（[`read_back_ids`]）は必ず
+//! `PolicyContext::with_visibilities(TENANT_A, [Public, Private])` を使う（HTTP `insert` は
+//! 常に `Private` 書き込み。RLS-11・TASK-195）。SQL wire 経由の読み戻しは別ファイルが担う。
 
 use crate::common;
 use crate::http_common;
@@ -761,11 +724,11 @@ fn rows_over_max_file_body_bytes_is_54000_without_side_effects() {
     // ②（1 行あたり最大本文サイズ）は `execute_bound_insert_in_session` 判定 6 が
     // 行ごとのバイト量（`embedding VECTOR(3)` = 12 バイト/行。`lang` 省略で
     // 0 バイト寄与）を `(0, row_bytes)` として `batch_limits::validate_batch_shape`
-    // へ渡すことで行形にも適用される（`core.rs` 判定 6 のドキュメント参照。
-    // codex-review 指摘: 他の C1〜C4 テストは max_file_body_bytes を 10_000 と
-    // 十分大きく固定しているため②単体では発火しない。本テストは③④を
+    // へ渡すことで行形にも適用される（`core.rs` 判定 6 のドキュメント参照）。
+    // 他の C1〜C4 テストは max_file_body_bytes を 10_000 と十分大きく固定して
+    // いるため②単体では発火しない。本テストは③④を
     // 十分大きくして②のみを発火させ、上限ちょうど（12）は成功・
-    // 上限未満（11）は拒否・副作用なしであることを固定する）。
+    // 上限未満（11）は拒否・副作用なしであることを固定する。
     let (core, _guard) = new_core(Some(limits(10, 11, 10_000, 10_000)));
     let (both, _sql) = spawn_both(core.clone());
 

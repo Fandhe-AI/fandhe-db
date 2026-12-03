@@ -1,18 +1,13 @@
 //! 拡張クエリプロトコル経由の明示トランザクション `BEGIN`/`COMMIT`/`ROLLBACK`
-//! （SQL-31・TASK-221）の結合テスト（Issue #942 codex-review 指摘対応）。
+//! （SQL-31・TASK-221）の結合テスト（Issue #942）。
 //!
-//! 以前は `extended_query::handle_execute`/`execute_portal` が
-//! `engine::execute_parsed_in_session`（トランザクション文脈を持たない
-//! autocommit 専用の入口）を呼んでいたため、拡張クエリプロトコル経由で
-//! `BEGIN` を Parse/Bind/Execute しても `Idle` から進めず常に `0A000`
-//! （`transaction_feature_not_supported`）で拒否されていた——コミット
-//! メッセージ・`docs/design/explicit-transaction.md`・
-//! `crates/engine/src/sql/transaction.rs` のモジュールドキュメントはいずれも
-//! 「簡易クエリ・拡張クエリの両経路で受理する」と述べていたが、実装は
-//! 簡易クエリ（`crate::simple_query`）経由のみ結線済みで、拡張クエリ経由は
-//! 未結線のまま不一致だった。本ファイルは `handshake::post_auth_loop` が
-//! 保持する接続単位の `SessionTransaction` を拡張クエリ経路でも共有する
-//! ように結線した後の受理を固定する。
+//! 簡易クエリ・拡張クエリの両経路で明示トランザクションを受理する契約
+//! （`docs/design/explicit-transaction.md`・
+//! `crates/engine/src/sql/transaction.rs` のモジュールドキュメント）を固定する。
+//! `handshake::post_auth_loop` が保持する接続単位の `SessionTransaction` を
+//! 拡張クエリ経路（`extended_query::handle_execute`/`execute_portal`）でも共有し、
+//! `BEGIN` を Parse/Bind/Execute しても `0A000`
+//! （`transaction_feature_not_supported`）で拒否されず受理されることを確かめる。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -60,8 +55,8 @@ fn assert_ready_for_query(stream: &mut std::net::TcpStream) {
 }
 
 /// `ReadyForQuery` を読み、トランザクション状態バイト（`'I'`／`'T'`／`'E'`）が
-/// `expected` と一致することを検証する（WIRE-19・PR #1041 レビュー指摘 P1の
-/// 回帰: 以前は明示トランザクションの状態に関わらず常に `'I'` を送出していた）。
+/// `expected` と一致することを検証する（WIRE-19。明示トランザクションの状態に
+/// 関わらず常に `'I'` を送出してはならない）。
 fn assert_ready_for_query_status(stream: &mut std::net::TcpStream, expected: u8) {
     let (kind, body) = read_message(stream);
     assert_eq!(kind, b'Z', "expected ReadyForQuery");
@@ -95,9 +90,8 @@ fn execute_and_read_command_complete(stream: &mut std::net::TcpStream, portal: &
     String::from_utf8_lossy(&tag[..tag.len() - 1]).into_owned()
 }
 
-/// Issue #942 codex-review 指摘対応の中心テスト: Parse/Bind/Execute で
-/// `BEGIN` すると（以前のように `0A000` へ落ちず）`CommandComplete BEGIN` が
-/// 返ること、続けて同一トランザクション内で `INSERT` を Execute し
+/// 中心テスト: Parse/Bind/Execute で `BEGIN` すると `0A000` へ落ちず
+/// `CommandComplete BEGIN` が返ること、続けて同一トランザクション内で `INSERT` を Execute し
 /// `COMMIT` すると commit されて可視になること、`ROLLBACK` すると破棄される
 /// ことを固定する。
 #[test]
@@ -107,9 +101,7 @@ fn begin_insert_commit_over_extended_protocol_is_accepted_and_visible() {
     let addr = spawn_server_with_engine(&users_path, Arc::clone(&core));
     let mut stream = authenticate_to_ready_for_query(addr, "alice", "correct-horse");
 
-    // BEGIN。以前は `execute_parsed_in_session`（autocommit 専用）が
-    // `ParsedSql::Transaction` を無条件に `0A000` で拒否していたため、拡張
-    // クエリプロトコル経由では `CommandComplete` に到達できなかった。
+    // BEGIN。拡張クエリプロトコル経由でも `CommandComplete` に到達する。
     parse_and_bind(&mut stream, "begin1", "pb1", "BEGIN");
     let tag = execute_and_read_command_complete(&mut stream, "pb1");
     assert_eq!(
@@ -325,7 +317,7 @@ fn expect_commit_rejected_then_rollback(stream: &mut std::net::TcpStream) {
 }
 
 /// 簡易クエリの構文エラーでもトランザクションが `Failed` へ遷移し、後続の
-/// `COMMIT` が先行する `INSERT` を永続化しないこと（PR #1041 レビュー指摘）。
+/// `COMMIT` が先行する `INSERT` を永続化しないこと。
 #[test]
 fn simple_query_parse_error_inside_transaction_blocks_commit() {
     let (core, _guard) = new_core_with_documents_table();
@@ -343,7 +335,7 @@ fn simple_query_parse_error_inside_transaction_blocks_commit() {
 }
 
 /// 複数文メッセージの分割エラー（文数上限超過 `54000`）でもトランザクションが
-/// `Failed` へ遷移すること（PR #1041 レビュー指摘の横断確認）。
+/// `Failed` へ遷移すること。
 #[test]
 fn simple_query_split_error_inside_transaction_blocks_commit() {
     let (core, _guard) = new_core_with_documents_table();
@@ -387,7 +379,7 @@ fn extended_parse_error_inside_transaction_blocks_commit() {
 }
 
 /// `Failed` 中の COPY が autocommit として実行されず `25P02` で拒否されること
-/// （PR #1041 レビュー指摘）。CopyInResponse へ進まずに ErrorResponse が返る。
+/// CopyInResponse へ進まずに ErrorResponse が返る。
 #[test]
 fn copy_while_transaction_failed_is_rejected_with_in_failed_sql_transaction() {
     let (core, _guard) = new_core_with_documents_table();
@@ -417,7 +409,7 @@ fn copy_while_transaction_failed_is_rejected_with_in_failed_sql_transaction() {
 /// 期限切れ後は SQL を伴わない要求（Sync）でも書き込みトランザクションが
 /// abort されライタが解放されること。解放されていなければ別接続の autocommit
 /// `INSERT` は書き込みゲートの待機上限で `55P03` になる。元の接続の `COMMIT` には
-/// 上限超過の `54000` が返る（PR #1041 レビュー指摘）。
+/// 上限超過の `54000` が返る。
 #[test]
 fn expired_transaction_releases_writer_on_next_protocol_message() {
     let path = temp_db::unique_db_path("wire942-expired-transaction");
@@ -484,8 +476,8 @@ fn expired_transaction_releases_writer_on_next_protocol_message() {
 
 /// BEGIN 後にクライアントが一切送信しない（無通信）場合も、持続時間の上限に
 /// 達した時点で書き込みトランザクションが abort されライタが解放されること
-/// （PR #1041 レビュー指摘: 以前は次の要求を受信するまで期限を検査しなかった
-/// ため、接続の読み取りタイムアウト〔既定 30 秒〕までライタを占有し続けた）。
+/// （次の要求の受信を待たずに期限を検査する。待つと接続の読み取りタイムアウト
+/// 〔既定 30 秒〕までライタを占有し続ける）。
 /// 解放されていなければ別接続の autocommit `INSERT` は書き込みゲートの待機上限
 /// （ここでは上限の数倍）で `55P03` になる。接続は切断されず、元の接続の
 /// `COMMIT` には上限超過の `54000` が返り、`ROLLBACK` で `Idle` へ戻れる。
@@ -606,9 +598,8 @@ fn stalled_copy_inside_transaction_releases_writer_at_the_deadline() {
 
 /// 持続時間の上限で `Failed` へ遷移した後は、実行を開始済みの portal
 /// （`Suspended`：残り行あり／`Done`：完了済み）への Execute も成功に見せず、
-/// 期限切れの `54000` を返すこと（PR #1041 レビュー指摘: 以前は `Ready` 以外の
-/// portal が `execute_parsed_in_txn` を通らず、abort 後も残り行の送出や
-/// `CommandComplete` の再送を続けていた）。
+/// 期限切れの `54000` を返すこと（abort 後に残り行の送出や `CommandComplete` の
+/// 再送を続けてはならない）。
 fn run_started_portal_after_expiry_case(fully_consume_first: bool, label: &str) {
     let path = temp_db::unique_db_path(label);
     let _guard = temp_db::CleanupGuard(path.clone());
@@ -695,9 +686,7 @@ fn completed_portal_is_rejected_after_transaction_expiry() {
 
 /// BEGIN 後にクライアントが 1 つのフレームの本文を少しずつ送り続けても、持続
 /// 時間の上限でフレームの受信を打ち切り、接続を閉じてライタを解放すること
-/// （PR #1041 レビュー指摘: 以前は型バイト受信後に読み取りタイムアウトを戻して
-/// いたため、読み取りタイムアウト未満の間隔で送り続ければ上限後もライタを
-/// 保持できた）。
+/// （読み取りタイムアウト未満の間隔で送り続けても上限後にライタを保持できない）。
 #[test]
 fn expired_transaction_releases_writer_while_client_drips_a_frame_body() {
     let path = temp_db::unique_db_path("wire942-expired-drip-transaction");
@@ -785,8 +774,7 @@ fn send_expect_error_then_sync(stream: &mut std::net::TcpStream, type_byte: u8, 
 }
 
 /// 拡張クエリプロトコルの Bind エラーでも明示トランザクションが `Failed` へ
-/// 遷移し、後続の `COMMIT` が先行する `INSERT` を永続化しないこと（PR #1041
-/// レビュー指摘）。
+/// 遷移し、後続の `COMMIT` が先行する `INSERT` を永続化しないこと。
 #[test]
 fn extended_bind_error_inside_transaction_blocks_commit() {
     let (core, _guard) = new_core_with_documents_table();
@@ -803,8 +791,7 @@ fn extended_bind_error_inside_transaction_blocks_commit() {
 }
 
 /// 拡張クエリプロトコルの Describe エラーでも明示トランザクションが `Failed` へ
-/// 遷移し、後続の `COMMIT` が先行する `INSERT` を永続化しないこと（PR #1041
-/// レビュー指摘）。
+/// 遷移し、後続の `COMMIT` が先行する `INSERT` を永続化しないこと。
 #[test]
 fn extended_describe_error_inside_transaction_blocks_commit() {
     let (core, _guard) = new_core_with_documents_table();
@@ -839,7 +826,7 @@ fn begin_insert_commit_over_simple_query_persists_the_row() {
 }
 
 /// `Failed` 中は構文エラーの文も parse より前に `25P02` で拒否され、`ROLLBACK`
-/// だけは受理されること（PR #1041 レビュー指摘）。
+/// だけは受理されること。
 #[test]
 fn syntax_error_while_failed_is_rejected_with_in_failed_sql_transaction() {
     let (core, _guard) = new_core_with_documents_table();
@@ -864,8 +851,7 @@ fn syntax_error_while_failed_is_rejected_with_in_failed_sql_transaction() {
 
 /// 拡張クエリプロトコルでも `Failed` 中は `ROLLBACK` 以外の Parse・Bind を
 /// `25P02` で拒否し、`ROLLBACK` の Parse/Bind/Execute は受理すること
-/// （`Failed` になる前に Parse 済みのステートメントの Bind も拒否する。PR #1041
-/// レビュー指摘）。
+/// （`Failed` になる前に Parse 済みのステートメントの Bind も拒否する）。
 #[test]
 fn extended_parse_and_bind_while_failed_are_rejected_except_rollback() {
     let (core, _guard) = new_core_with_documents_table();
@@ -915,9 +901,9 @@ fn extended_parse_and_bind_while_failed_are_rejected_except_rollback() {
 }
 
 /// `Failed` 中は、フレーム本体の構造検証の後、機能・対象の検証より先に状態を
-/// 判定し `25P02` を返すこと（PR #1041 レビュー指摘: 以前は Parse のパラメータ
-/// 型 OID 指定が `0A000`、Bind の不正な format code・未登録ステートメント、
-/// Execute の未登録 portal がそれぞれ別のエラーを先に返していた）。
+/// 判定し `25P02` を返すこと（Parse のパラメータ型 OID 指定・Bind の不正な
+/// format code・未登録ステートメント・Execute の未登録 portal が、それぞれ
+/// 別のエラーを先に返してはならない）。
 #[test]
 fn extended_functional_errors_while_failed_are_reported_as_in_failed_sql_transaction() {
     let (core, _guard) = new_core_with_documents_table();
@@ -991,7 +977,7 @@ fn extended_functional_errors_while_failed_are_reported_as_in_failed_sql_transac
 }
 
 /// `Failed` 中は複数文メッセージの分割エラーも `25P02` で拒否すること
-/// （個々の文と同じ扱い。PR #1041 レビュー指摘）。
+/// （個々の文と同じ扱い）。
 #[test]
 fn split_error_while_failed_is_rejected_with_in_failed_sql_transaction() {
     let (core, _guard) = new_core_with_documents_table();
@@ -1016,12 +1002,10 @@ fn split_error_while_failed_is_rejected_with_in_failed_sql_transaction() {
     assert_eq!(visible_rows_with_id(&core, 45), 0);
 }
 
-/// PR #1041 レビュー指摘（P1）の回帰: 簡易クエリプロトコル経由の
-/// `ReadyForQuery` 状態バイトが、明示トランザクションの状態
-/// （`Idle`/`Active`/`Failed`）に応じて `'I'`/`'T'`/`'E'` へ正しく写像される
-/// こと（WIRE-19）。以前は `SessionTransaction` 導入後も常に `'I'` を固定
-/// 送出しており、`BEGIN` 後もクライアントからトランザクションが終了した
-/// ように見えていた。
+/// 簡易クエリプロトコル経由の `ReadyForQuery` 状態バイトが、明示トランザクションの
+/// 状態（`Idle`/`Active`/`Failed`）に応じて `'I'`/`'T'`/`'E'` へ写像されること
+/// （WIRE-19）。常に `'I'` だと `BEGIN` 後もクライアントからトランザクションが
+/// 終了したように見える。
 #[test]
 fn simple_query_ready_for_query_status_reflects_transaction_state() {
     let (core, _guard) = new_core_with_documents_table();
@@ -1057,8 +1041,7 @@ fn simple_query_ready_for_query_status_reflects_transaction_state() {
 }
 
 /// 上と同じ契約（WIRE-19）を拡張クエリプロトコルの Sync（'S'）経由で固定する
-/// （PR #1041 レビュー指摘 P1。`extended_query::handle_sync` は以前
-/// `SessionTransaction` の状態を一切参照せず常に `'I'` を送出していた）。
+/// （`extended_query::handle_sync` が `SessionTransaction` の状態を反映する）。
 #[test]
 fn extended_query_sync_ready_for_query_status_reflects_transaction_state() {
     let (core, _guard) = new_core_with_documents_table();

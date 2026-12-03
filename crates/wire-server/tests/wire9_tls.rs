@@ -1,31 +1,18 @@
-//! TLS 1.3 越しの 3 クライアント接続テストと負のテスト（Issue #969・
-//! WIRE-9・WIRE-1、親 #941・TASK-228。ポインタ: `docs/spec/05-tasks.md`
-//! TASK-73・TASK-228、`docs/spec/04-behavior/wire-protocol.md` WIRE-1・
-//! WIRE-9）。
+//! TLS 1.3 越しの 3 クライアント接続テストと負のテスト（Issue #969・WIRE-9・WIRE-1・
+//! TASK-228。`docs/spec/05-tasks.md` TASK-73・TASK-228、
+//! `docs/spec/04-behavior/wire-protocol.md` WIRE-1・WIRE-9）。
 //!
-//! 責務境界:
-//! - 層 A（常時 `make ci`）: 内製の TLS 1.3 最小クライアント
-//!   （`tests/common/tls_client.rs`）で、TLS 越しの C1〜C4（TASK-73／WIRE-1）・
-//!   RLS 3 テナント分離・`--tls-mode require` の平文拒否を回帰保護する。
-//!   加えて、TLS 1.2 しか提示しない ClientHello・改ざんレコード・
-//!   長さ超過レコード・切り詰めハンドシェイクの 7 種が fail-closed で
-//!   切断され、かつ同一サーバープロセスが後続の正規接続を完走できる
-//!   （1 接続の失敗がプロセス全体を落とさない）ことを固定する
-//! - 層 B（`#[ignore]`。`make e2e-three-client-tls` から明示実行）: 無改造の
-//!   実クライアント 3 種（psql／psycopg／node pg）が `--tls-mode require`
-//!   越しに C1〜C4・RLS 分離を完走すること、psql の TLS 1.2 上限指定が
-//!   拒否されることを検証する
+//! - 層 A（常時 `make ci`）: 内製の TLS 1.3 最小クライアント（`tests/common/tls_client.rs`）
+//!   で TLS 越しの C1〜C4・RLS 3 テナント分離・`--tls-mode require` の平文拒否を保護する。
+//!   TLS 1.2 しか提示しない ClientHello・改ざん・長さ超過・切り詰めハンドシェイクの
+//!   7 種は fail-closed で切断され、同一サーバープロセスが後続の正規接続を完走する。
+//! - 層 B（`#[ignore]`。`make e2e-three-client-tls`）: 無改造の実クライアント 3 種
+//!   （psql／psycopg／node pg）が C1〜C4・RLS 分離を完走し、psql の TLS 1.2 上限指定が
+//!   拒否されることを検証する。
 //!
-//! `tests/three_client_e2e.rs`（層 B の psql／psycopg／pg 実行ヘルパー）・
-//! `tests/wire_tls_cli.rs`（TLS CLI 起動・pg wire バイト列ヘルパー）とは
-//! 意図的にヘルパーを重複させる（`tls_client.rs` 冒頭コメントと同じ方針。
-//! 既存ファイルの大規模な相互依存を崩さずに新規結合テストを追加するため、
-//! 本 Issue の範囲では共有モジュールへの一本化は行わない。重複解消は
-//! 対象外＝別 Issue 候補）。
-//!
-//! TLS 証明書・鍵は RFC 8032 §7.1 TEST 1 の公開テストベクタ
-//! （`tls_client::RFC8032_TEST1_SEED`）から実行時に一時ディレクトリへ生成し、
-//! リポジトリには置かない（security.md P0）。
+//! ヘルパーは `three_client_e2e.rs`・`wire_tls_cli.rs` と意図的に重複させる（`tls_client.rs`
+//! 冒頭と同じ方針）。TLS 証明書・鍵は RFC 8032 §7.1 TEST 1 の公開テストベクタ
+//! （`tls_client::RFC8032_TEST1_SEED`）から実行時に生成し、リポジトリには置かない（security.md P0）。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -356,8 +343,7 @@ fn run_simple_query_collect_rows(channel: &mut impl ReadWrite, sql: &str) -> Vec
             // DataRow を返した後でもクエリが ErrorResponse で終わる経路
             // （例: LIMIT 節評価中のエラー等）を「成功」として握りつぶさない。
             // ReadyForQuery まで読み進めて接続を安定状態に戻したうえで
-            // sqlstate 付きで panic させ、握りつぶしを検出可能にする
-            // （codex #969 PR #1090 レビュー指摘）。
+            // sqlstate 付きで panic させ、握りつぶしを検出可能にする。
             b'E' => {
                 let sqlstate = extract_sqlstate(&body);
                 drain_to_ready_for_query(channel);
@@ -1185,16 +1171,13 @@ fn three_clients_run_c1_through_c4_over_tls() {
     }
 
     // 非 vacuous 性: sslmode=disable は --tls-mode require により拒否される。
-    // 実行するクエリは他ケースと同じ実在オラクル（C1 相当。結果 "1"）を
-    // 使う。裸の `SELECT 1` は本エンジンの SQL 表層が受理しないため、万一
-    // TLS 必須ポリシーが機能せず平文接続がそのまま認証・クエリ実行まで
-    // 進んでも「クエリ自体の失敗」で非 0 終了して見えてしまい
-    // （Vacuous rejection。codex/cursor #969 PR #1090 レビュー指摘）、TLS
-    // 拒否の証拠にならない。実在クエリへ差し替えたうえで、(i) 終了コード
-    // 非 0 に加え (ii) 認証前に平文 startup を拒否する `08P01` の実装
-    // エラー文言が stderr に現れること (iii) 行データが一切標準出力に
-    // 出ないことの 3 点を確認し、平文接続が起動応答すら受け取れずに拒否
-    // されたことを積極的に検証する。
+    // 実行するクエリは他ケースと同じ実在オラクル（C1 相当。結果 "1"）を使う。
+    // 裸の `SELECT 1` は本エンジンの SQL 表層が受理せず、TLS 必須ポリシーが
+    // 機能しなくても「クエリ自体の失敗」で非 0 終了して見えるため、TLS 拒否の
+    // 証拠にならない。(i) 終了コード非 0・(ii) 認証前に平文 startup を拒否する
+    // `08P01` のエラー文言が stderr に現れること・(iii) 行データが標準出力に
+    // 一切出ないことの 3 点で、平文接続が起動応答すら受け取れずに拒否された
+    // ことを積極的に検証する。
     let psql = resolve_tool("PSQL_BIN", "psql");
     let conninfo =
         format!("host=127.0.0.1 port={port} user=alice dbname=irrelevant-db-name sslmode=disable");
@@ -1316,15 +1299,13 @@ fn psql_with_tls12_max_protocol_is_rejected() {
         &key_path,
     );
 
-    // 非 vacuous 性: `SELECT 1` は本エンジンの SQL 表層が受理しない裸の
-    // SELECT のため、万一 `ssl_max_protocol_version=TLSv1.2` の制限が効かず
-    // ハンドシェイクがそのまま成立して認証・クエリ実行まで進んでも
-    // 「クエリ自体の失敗」で非 0 終了して見えてしまい、TLS 拒否の証拠に
-    // ならない（codex/cursor #969 PR #1090 レビュー指摘）。他ケースと同じ
-    // 実在オラクル（C1 相当。結果 "1"）に差し替え、終了コード非 0 に加え
-    // 標準出力に行データが一切出ないことも確認する。ハンドシェイク自体が
-    // 成立しなければクエリは送信すらされないため、この 2 点が揃って初めて
-    // 「TLS 1.2 上限が実際にネゴシエーションを拒否した」ことの証拠になる。
+    // 非 vacuous 性: 裸の `SELECT 1` は本エンジンの SQL 表層が受理せず、
+    // 制限が効かずハンドシェイクが成立しても「クエリ自体の失敗」で非 0 終了して
+    // 見えるため、TLS 拒否の証拠にならない。他ケースと同じ実在オラクル
+    // （C1 相当。結果 "1"）を使い、終了コード非 0 に加え標準出力に行データが
+    // 一切出ないことも確認する。ハンドシェイクが成立しなければクエリは送信
+    // すらされないため、この 2 点が揃って初めて「TLS 1.2 上限が実際に
+    // ネゴシエーションを拒否した」ことの証拠になる。
     let psql = resolve_tool("PSQL_BIN", "psql");
     let conninfo = format!(
         "host=127.0.0.1 port={port} user=alice dbname=irrelevant-db-name \
