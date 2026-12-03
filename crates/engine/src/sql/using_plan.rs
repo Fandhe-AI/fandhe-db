@@ -1,30 +1,25 @@
-//! `USING PLAN('<query>')` 文末句（`ORDER BY` の代替。TASK-77、対象ビヘイビア:
-//! SQL-5。ポインタ: `docs/spec/05-tasks.md` TASK-77・
+//! `USING PLAN('<query>')` 文末句（`ORDER BY` の代替。TASK-77、SQL-5。
 //! `docs/spec/04-behavior/sql-surface.md` SQL-5）の実行時ディスパッチ。
 //!
-//! 責務境界: `sql::allowlist` が構造受理した自然言語クエリ
-//! （[`ValidatedStatement::using_plan`]）を、既存の LLM クエリ展開ロジック
-//! （`core.rs::EngineCore::plan_query`、TASK-110・PLAN-1）が返した
-//! [`QueryExpansion`] から、既存 C4 ハイブリッド実行形（`sql::parser::Ranking::
-//! Hybrid`）を持つ [`BoundStatement`] へ**一意に**束縛するところまでを担う。
+//! `sql::allowlist` が構造受理した自然言語クエリ（[`ValidatedStatement::using_plan`]）を、
+//! LLM クエリ展開（`core.rs::EngineCore::plan_query`）が返した [`QueryExpansion`] から、
+//! 既存 C4 ハイブリッド実行形（`sql::parser::Ranking::Hybrid`）を持つ
+//! [`BoundStatement`] へ**一意に**束縛するところまでを担う（純粋な束縛ロジックのみ）。
 //!
-//! `EngineCore` の `embedder`／`query_planner` フィールドは private（クレート内
-//! 他モジュールからも不可視）のため、LLM 呼び出し・再埋め込みの実行自体は
-//! 呼び出し元（`core.rs::EngineCore::execute_sql_in_session`）が行い、本モジュールへは
-//! 展開結果 [`QueryExpansion`] と埋め込み済みクエリベクトルを渡す（本モジュールは
-//! 束縛の純粋なロジックのみを持つ）。束縛後の実行（RLS 暗黙適用・`USING MODE`/
-//! `SET search_mode` のモード解決）は既存の `sql::exec::execute_statement` を
-//! そのまま再利用し、呼び出し元がそちらへ委譲する（本モジュールは複製しない）。
+//! LLM 呼び出し・再埋め込みは `EngineCore` の private フィールド（`embedder`／
+//! `query_planner`）を要するため、呼び出し元（`core.rs::EngineCore::
+//! execute_sql_in_session`）が行い、展開結果と埋め込み済みクエリベクトルを渡す。
+//! 束縛後の実行（RLS 暗黙適用・`USING MODE`/`SET search_mode` のモード解決）は
+//! 既存の `sql::exec::execute_statement` へ委譲する。
 //!
-//! fail-closed: 本文列（規約列 [`BODY_COLUMN_NAME`]。増分インデックス
-//! （TASK-120）のファイル形 `INSERT` の `path`/`body` 列規約と整合）の欠落・型
-//! 不一致は [`SqlSurfaceError::invalid_input`]（`22000`）で拒否する。
-//! プランナー未注入・埋め込み未注入・LLM 応答異常は呼び出し元（`core.rs`）が
-//! 既存分類（`XX000`・`SqlSurfaceError::Internal`）のみで拒否し、新規分類は
-//! 追加しない（ERR-2、TASK-152 の単一真実源を保つ）。エラーへプロンプト本文・
-//! LLM 応答本文を含めない（`query_planner.rs` の P0 方針を維持。`PlanError`/
-//! `EmbedError` の `Display` はいずれも固定文言のみを持つため、そのまま
-//! `SqlSurfaceError::Internal` の detail に使っても入力・応答本文は含まれない）。
+//! fail-closed: 本文列（規約列 [`BODY_COLUMN_NAME`]。増分インデックス（TASK-120）の
+//! ファイル形 `INSERT` の `path`/`body` 列規約と整合）の欠落・型不一致は
+//! [`SqlSurfaceError::invalid_input`]（`22000`）で拒否する。プランナー未注入・
+//! 埋め込み未注入・LLM 応答異常は呼び出し元（`core.rs`）が既存分類（`XX000`・
+//! `SqlSurfaceError::Internal`）のみで拒否し、新規分類は追加しない（ERR-2、TASK-152）。
+//! エラーへプロンプト本文・LLM 応答本文を含めない（`query_planner.rs` の P0 方針。
+//! `PlanError`/`EmbedError` の `Display` は固定文言のみのため、そのまま
+//! `SqlSurfaceError::Internal` の detail に使っても本文は含まれない）。
 
 use crate::catalog::{ColumnType, TableSchema};
 use crate::query_planner::QueryExpansion;
@@ -43,22 +38,18 @@ pub(crate) const BODY_COLUMN_NAME: &str = "body";
 /// `sql::exec` が `sparse::SparseIndex::search`/`search_within` へそのまま渡す）
 /// に使う単一のテキストを決定的に構成する。
 ///
-/// 密側（再埋め込みベクトル）には本関数の戻り値を使わない
-/// （codex-review P1 指摘対応、PR #266）。密側は
-/// [`crate::query_planner::render_reembedding_text`] が課す既存の再埋め込み規則
-/// （固定接頭辞・検索語の防御的上限）に従う必要があり、`expanded_query_text` の
-/// 単純結合（接頭辞なし・検索語件数の上限なし）とは意図的に異なる文字列になる。
-/// 疎側は全文検索の一致判定に使うだけであり、同じ防御的上限を課す必要はないため、
-/// 単純結合のままでよい（呼び出し元 `core.rs::EngineCore::
-/// plan_using_plan_expansion` は疎側テキストにも `sparse::validate_query_bounds`
-/// による長さ上限検証を別途課している）。
+/// 密側（再埋め込みベクトル）には本関数の戻り値を使わない。密側は
+/// [`crate::query_planner::render_reembedding_text`] の再埋め込み規則（固定接頭辞・
+/// 検索語の防御的上限）に従うため、単純結合の本関数とは意図的に異なる文字列になる。
+/// 疎側は一致判定にだけ使うので単純結合のままでよい（呼び出し元
+/// `core.rs::EngineCore::plan_using_plan_expansion` が `sparse::validate_query_bounds`
+/// で長さ上限を別途検証する）。
 ///
 /// `question` は [`crate::query_planner::sanitize_question`] で `plan_query` が
-/// LLM プロンプトへ組み込んだのと**同一の切り詰め結果**へ正規化してから使う
-/// （呼び出し元がここで別の切り詰め規則を使うと、LLM が実際に見た質問テキストと
-/// 検索に使う質問テキストが食い違い、`54000`〔クエリ句の生バイト長上限〕→
-/// `MAX_QUESTION_CHARS`〔意味論側の決定的切り詰め〕→検索語件数上限、という
-/// 有界化の連鎖が検索テキスト側で途切れてしまう）。
+/// LLM プロンプトへ組み込んだのと**同一の切り詰め結果**へ正規化してから使う。
+/// 別の規則を使うと LLM が見た質問と検索に使う質問が食い違い、
+/// `54000`〔クエリ句の生バイト長上限〕→`MAX_QUESTION_CHARS`〔決定的切り詰め〕→
+/// 検索語件数上限という有界化の連鎖が検索テキスト側で途切れる。
 pub(crate) fn expanded_query_text(question: &str, expansion: &QueryExpansion) -> String {
     let sanitized = crate::query_planner::sanitize_question(question);
     let mut parts: Vec<String> = Vec::with_capacity(1 + expansion.search_terms.len());
@@ -125,26 +116,21 @@ pub(crate) fn body_column_index(schema: &TableSchema) -> Result<usize, SqlSurfac
 
 /// `plan_using_plan_expansion`（辞書スナップショット構築・LLM クエリ展開・
 /// 再埋め込みという高コスト I/O）より**前**に、`stmt` がスキーマ `schema` 上で
-/// 構造的に束縛可能であることを検証する（codex-review P1 指摘対応、PR #266）。
+/// 構造的に束縛可能であることを検証する。
 ///
-/// 従来 `USING MODE` リテラルの解析・`VECTOR` 列の存在・投影列（`SELECT`
-/// リスト）／`WHERE` 述語の束縛は、いずれも I/O 完了後の [`bind_expansion`]
-/// 内でのみ行われていた。`USING MODE 'invalid'` や未知列参照のように構文上は
-/// 受理されるが必ず拒否される入力でも、拒否より先に LLM 呼び出し・再埋め込みが
-/// 実行されてしまい、untrusted クエリによるリソース増幅になっていた
-/// （`LIMIT` 範囲検証・辞書用 `path`/`body` 列検証を I/O 前へ前倒しした既存対応
-/// と同種の指摘）。
+/// `USING MODE 'invalid'` や未知列参照のように構文上は受理されるが必ず拒否される
+/// 入力で、LLM 呼び出し・再埋め込みを走らせない（untrusted クエリによる
+/// リソース増幅の防止）。検証対象は `USING MODE` リテラル・`VECTOR` 列の存在・
+/// 投影列・`WHERE` 述語の束縛。
 ///
-/// 束縛結果自体は破棄する（呼び出し元 `core.rs::EngineCore::
-/// execute_sql_in_session` は I/O 完了後に最新スナップショットを取得し直し、
-/// [`bind_expansion`] で改めて束縛する。I/O 中の DDL によるスキーマ食い違いを
-/// 避ける既存方針を維持するため、ここでの結果を実行に使い回さない）。
+/// 束縛結果は破棄する。呼び出し元（`core.rs::EngineCore::execute_sql_in_session`）は
+/// I/O 後に最新スナップショットで [`bind_expansion`] を再実行し、I/O 中の DDL による
+/// スキーマ食い違いを避ける（ここでの結果を実行に使い回さない）。
 ///
-/// fail-closed: 各検証はいずれも既存の関数（[`crate::sql::mode::SearchMode::
-/// parse_literal`]・[`parser::vector_column`]・[`parser::bind_projection`]・
-/// [`parser::bind_where_predicates`]）をそのまま呼ぶだけで、エラーの
-/// `wire_code`・メッセージは変えない（多層防御: I/O 後の [`bind_expansion`] も
-/// 同一スキーマ上で再度同じ検証を行う）。
+/// fail-closed: 既存の検証関数（[`crate::sql::mode::SearchMode::parse_literal`]・
+/// [`parser::vector_column`]・[`parser::bind_projection`]・
+/// [`parser::bind_where_predicates`]）をそのまま呼び、`wire_code`・メッセージは
+/// 変えない（多層防御: [`bind_expansion`] も同一スキーマで同じ検証を行う）。
 pub(crate) fn pre_check_bindable(
     stmt: &ValidatedStatement,
     schema: &TableSchema,
@@ -223,11 +209,10 @@ pub(crate) fn bind_expansion(
         )));
     }
 
-    // 次元検証と同じ位置で非有限（NaN・Inf）値も拒否する（codex-review P1 指摘
-    // 対応。次元しか検証しないと、外部埋め込み実装が異常値を返した場合に
-    // `Ranking::Hybrid` へそのまま渡り、既存のベクトルリテラル経路
-    // （`parser::parse_vector_literal`）や `EngineCore::search` が課している
-    // 非有限値拒否と非対称になり、リソース増幅を許してしまう）。
+    // 次元検証と同じ位置で非有限（NaN・Inf）値も拒否する。次元しか見ないと、
+    // 外部埋め込み実装の異常値が `Ranking::Hybrid` へ渡り、既存のベクトルリテラル経路
+    // （`parser::parse_vector_literal`）や `EngineCore::search` の非有限値拒否と
+    // 非対称になり、リソース増幅を許す。
     if query_vector.iter().any(|v| !v.is_finite()) {
         return Err(SqlSurfaceError::invalid_input(
             "USING PLAN re-embedded vector must not contain NaN/Inf".to_string(),
@@ -249,7 +234,7 @@ pub(crate) fn bind_expansion(
     // `plan_using_plan_expansion`（高コスト I/O）より前に同じ検証
     // （[`parser::validate_search_limit`]）を既に一度通しているが、本関数は
     // `pub(crate)` として他呼び出し元（単体テスト等）からも呼ばれうるため、
-    // ここでも検証する（多層防御。codex-review P1 指摘対応、PR #266）。
+    // ここでも検証する（多層防御）。
     let limit = parser::validate_search_limit_with(stmt.limit(), result_limits)?;
 
     let query_text = expanded_query_text(question, expansion);

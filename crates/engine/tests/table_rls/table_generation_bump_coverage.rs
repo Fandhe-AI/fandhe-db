@@ -93,32 +93,32 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // `catalog/*.rs` の各エントリも同じ理由で移動している）。
     // Issue #3069（`change_log_on_disk`・連続性検査・保留した移行の追加）で行番号が移動したための追随。
     // Issue #2167（アーカイブ・保持の公開 API と `begin_maintenance_txn` の追加。+44 行）で追随（旧: 1348／1382）。
-    ("storage.rs", 1617), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1614）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1611）。 Issue #3132（PromoteError 等の再公開。+1 行）で追随（旧: 1610）。 Issue #3101（panic_boundary 追加。+10 行）で追随（旧: 1600）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3094 で +4 行追随（旧: 1592）。 base 取り込み（Issue #3125 系の +3 行）で追随（旧: 1589）。Issue #3099（export_incremental_with_archive。+22 行）で追随（旧: 1567）。Issue #3093 で追随（旧: 1566）。Issue #3092 で追随（旧: 1543）。Issue #3091 で追随（旧: 1477）。Issue #2174（begin_replica_apply_txn 等。+22 行）で追随（旧: 1420／1454）
+    ("storage.rs", 1598), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1614）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1611）。 Issue #3132（PromoteError 等の再公開。+1 行）で追随（旧: 1610）。 Issue #3101（panic_boundary 追加。+10 行）で追随（旧: 1600）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3094 で +4 行追随（旧: 1592）。 base 取り込み（Issue #3125 系の +3 行）で追随（旧: 1589）。Issue #3099（export_incremental_with_archive。+22 行）で追随（旧: 1567）。Issue #3093 で追随（旧: 1566）。Issue #3092 で追随（旧: 1543）。Issue #3091 で追随（旧: 1477）。Issue #2174（begin_replica_apply_txn 等。+22 行）で追随（旧: 1420／1454）
     // Issue #2175（読み取りレプリカの `read_replica` フラグ等。+35 行）で追随（旧: 1442／1476／1200）。対象は変わらない。
-    ("storage.rs", 1651), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1648）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1645）。 Issue #3132 で追随（旧: 1644）。 Issue #3101 で追随（旧: 1634）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3094 で +4 行追随（旧: 1626）。 base 取り込み（Issue #3125 系の +3 行）で追随（旧: 1623）。Issue #3099 で追随（旧: 1601）。Issue #3093 で追随（旧: 1600）。Issue #3092 で追随（旧: 1577）。Issue #3091 で追随（旧: 1511）
+    ("storage.rs", 1632), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1648）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1645）。 Issue #3132 で追随（旧: 1644）。 Issue #3101 で追随（旧: 1634）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3094 で +4 行追随（旧: 1626）。 base 取り込み（Issue #3125 系の +3 行）で追随（旧: 1623）。Issue #3099 で追随（旧: 1601）。Issue #3093 で追随（旧: 1600）。Issue #3092 で追随（旧: 1577）。Issue #3091 で追随（旧: 1511）
     // Issue #3067: `Storage::enable_change_log` が DB 識別子の永続化に使う保守 commit
     // （`commit_boundary::commit_maintenance`）。書き込むのは `change_log_meta` 表だけで、`CATALOG_TABLE`・
     // `user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
     // Issue #2174（`begin_replica_apply_txn` の追加。+1 行）で追随（旧: 1199）。
-    ("storage.rs", 1291), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1288）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1285）。 Issue #3132 で追随（旧: 1284）。 Issue #3101 で追随（旧: 1274）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3093 で追随（旧: 1265）。Issue #3092 で追随（旧: 1257）。Issue #3091（`enable_change_log_with_unarchived_limit` の追加）で追随（旧: 1224） // Issue #3094 で +4 行追随
+    ("storage.rs", 1272), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1288）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1285）。 Issue #3132 で追随（旧: 1284）。 Issue #3101 で追随（旧: 1274）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3093 で追随（旧: 1265）。Issue #3092 で追随（旧: 1257）。Issue #3091（`enable_change_log_with_unarchived_limit` の追加）で追随（旧: 1224） // Issue #3094 で +4 行追随
     // Issue #3091: `Storage::apply_unarchived_limit` が未アーカイブ量の数え値の数え直しを書く保守 commit。
     // 書き込むのは変更ログのメタ表（数え値）だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage.rs", 1332), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1329）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1326）。 Issue #3132 で追随（旧: 1325）。 Issue #3101 で追随（旧: 1315）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3093 で追随（旧: 1306）。Issue #3092 で追随（旧: 1298） // Issue #3094 で +4 行追随
+    ("storage.rs", 1313), // Issue #3135（作業ディレクトリの宣言と予約名判定の再公開。+2 行）で追随（旧: 1329）。 Issue #3136（再公開の追加。+3 行）で追随（旧: 1326）。 Issue #3132 で追随（旧: 1325）。 Issue #3101 で追随（旧: 1315）。 予約名判定の公開（+3 行）で追随。 Issue #2176（+1）で追随。 Issue #3093 で追随（旧: 1306）。Issue #3092 で追随（旧: 1298） // Issue #3094 で +4 行追随
     // Issue #3067: `storage/change_log.rs` のテスト内の commit 入口（`commit_result`・`commit_maint`）。
     // 変更ログの `change_log` 表・メタ表と任意の試験用 redb 表だけを書くテスト fixture で、
     // `user_rows/{table_name}` を経由しないため対象外。
     // Issue #2167: `storage/change_log/archive.rs` の保守 commit（アーカイブ済み水位の更新と水位以下の
     // 刈り込み）。書き込むのは `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/change_log/archive.rs", 1306), // 確認用ファイル名の移設（-10 行）で追随。 Issue #3094（一時名の掃除の追加）で追随（旧: 1170）。Issue #3103（SegmentReader::open の fd 基準化）で追随（旧: 1219）。base 取り込みで +1 行（1226 から）
+    ("storage/change_log/archive.rs", 1303), // 確認用ファイル名の移設（-10 行）で追随。 Issue #3094（一時名の掃除の追加）で追随（旧: 1170）。Issue #3103（SegmentReader::open の fd 基準化）で追随（旧: 1219）。base 取り込みで +1 行（1226 から）
     // Issue #3093: `Storage::disable_change_log` の保守 commit。削除するのは `change_log`・`change_log_meta`
     // 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）。
-    ("storage/change_log/disable.rs", 165),
+    ("storage/change_log/disable.rs", 163),
     // Issue #3132: `Storage::promote_replica` の保守 commit（レプリカ昇格）。書き込むのは timeline 分岐に伴う
     // `change_log_meta`・`change_log` 表だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない
     // （バンプ対象の表が構造的に存在しない。表データを変えず capture 対象外）。
-    ("storage/change_log/promote.rs", 131),
+    ("storage/change_log/promote.rs", 124),
     // Issue #2448（復元の世代番号。RECOVER-17）: `Storage::advance_restore_generation` の保守 commit。
     // 書き込むのは `restore_generation` 専用表だけで、`CATALOG_TABLE`・`user_rows` には触れず、
     // 世代も進めない（バンプ対象の表が構造的に存在しない）。
@@ -129,12 +129,12 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // テーブル世代もプライマリ側のバンプ結果が同じレコードに含まれて複製される。レプリカ側で
     // 独自にバンプするとプライマリとの世代が食い違うため、ここでは呼ばない（`user_rows/{table}` の変更は
     // 必ず同じレコードの世代更新を伴う。伴わない場合の検出はプライマリ側の本テストが担う）。
-    ("storage/change_log/replica_apply.rs", 219), // Issue #2176 で追随（旧: 214）
-    ("storage/change_log.rs", 1989), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
-    ("storage/change_log.rs", 1997), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
-    ("recovery/panic_hook.rs", 404),
-    ("txn.rs", 211),
-    ("txn.rs", 388),
+    ("storage/change_log/replica_apply.rs", 213), // Issue #2176 で追随（旧: 214）
+    ("storage/change_log.rs", 1973), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
+    ("storage/change_log.rs", 1981), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
+    ("recovery/panic_hook.rs", 376),
+    ("txn.rs", 203),
+    ("txn.rs", 340),
     // `Storage::create_enum_type`（TABLE-14・TASK-198、Issue #890）: 新規
     // ENUM 型の登録は [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない。新規
@@ -550,13 +550,13 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #3607（SCHEMA 配下の表の Tx 内 CREATE TABLE の印の追加。+17 行）でさらに移動（旧: 2942）。同上。
     // Issue #3726（schema_changed の印を追加のみと削除・改名に分ける。+27 行）でさらに移動（旧: 2979）。書き込み内容・commit の意味は不変。
     // Issue #3709（ROLLBACK TO の取り込み状態の復元。+1 行）でさらに移動（旧: 3006）。同上。
-    ("sql/transaction.rs", 3027),
+    ("sql/transaction.rs", 2991),
     // TABLE-44・Issue #1684: 一時表ストア（セッション専用のインメモリ DB。永続 DB とは別インスタンス）の
     // 書き込みトランザクションの確定口（`TempRowStore::commit`）。確定するのは、一時コアの書き込み本体
     // （`tenant::*`・`catalog::*`。いずれも自分の DB の表世代を `bump_table_generation_in_txn` で進める）が
     // 開いているトランザクションに積んだ変更だけで、本箇所自体は新たな `user_rows/{table}` 書き込みを
     // 行わない。一時 DB の世代は一時コア専用のキャッシュ（永続コアと共有しない）だけが読む。 Issue #2879（`committed_read` の追加。+8 行）の行追加で移動（旧: 264）。
-    ("sql/temp_rows.rs", 272),
+    ("sql/temp_rows.rs", 221),
     // Issue #1129（分割実行 DML の取り消し）: 取り消し済み記録への縮小（`partitioned_job::
     // cancel_in_txn`）はジョブ表（`PARTITIONED_JOB_TABLE`・索引表）だけを書き、
     // `CATALOG_TABLE`／`user_rows/{table}` のいずれにも触れない（commit 済みチャンクの行は
@@ -565,8 +565,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 文（`sql/partitioned.rs::execute_cancel`）の 2 箇所。
     // Issue #1544（`Kind::Update` への `set_exprs` 追加）で行が移動したための追随（旧: 254）。
     // Issue #2072（実行時間上限の停止原因追加。+10／+14 行）の行追加で移動（旧: 304／340）。
-    ("tenant/partitioned_dml.rs", 325),
-    ("sql/partitioned.rs", 355),
+    ("tenant/partitioned_dml.rs", 289),
+    ("sql/partitioned.rs", 347),
     // `tenant::WriteTarget::with_txn`（SQL-31・TASK-221。`insert_row_unchecked`・
     // `insert_rows_unchecked`・`insert_typed_row_unchecked`・
     // `truncate_tables_unchecked` が autocommit／明示トランザクションの本体を
@@ -604,7 +604,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // Issue #1723（`TenantWriteError::TriggerFailed` の追加）で現行行へ追随（commit 対象は変わらない）。
     // Issue #2277 の追加と Issue #2276 の追随で現行行へ更新（commit 対象は変わらない）。
     // Issue #1953（書き込み経路のデッドライン確認結線）の行追加で追随（旧: 659。commit 対象は変わらない）。
-    ("tenant.rs", 688),
+    ("tenant.rs", 664),
     // Issue #1688（SEQUENCE のカタログ）: `catalog/sequence.rs` の `create_sequence`／`drop_sequence` は
     // SEQUENCE の定義表・状態表・ID カウンタだけを書く。表の行スキーマ（`user_rows/{table}`）も
     // 表のスキーマ世代も変えないため、`bump_table_generation_in_txn` を伴わない。Issue #1690 の
@@ -733,14 +733,14 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 既存の `sql::exec::execute_insert_*_in` 経路が同じ txn 内で済ませており、ここで追加の bump は不要。
     ("core/insert_select_exec.rs", 1041),
     ("core/insert_select_exec.rs", 1173),
-    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 171 行は `finish_ctas_txn` の commit。
+    // Issue #1679・#3851（CTAS の共有 commit）: `core/ctas_exec.rs` の 189 行は `finish_ctas_txn` の commit。
     // 表を作る経路の世代 bump は実行本体（`create_table_as_body`）が同じ write txn 内で commit の前に済ませている。
     // `Nothing`（`IF NOT EXISTS` の no-op）は commit せず破棄する。`operation_id` の台帳だけを記録する commit は
     // 表の中身・定義を変えないため世代 bump は不要。
-    ("core/ctas_exec.rs", 171),
-    // 同ファイルの 649 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
+    ("core/ctas_exec.rs", 189),
+    // 同ファイルの 680 行は `#[cfg(test)]` 内で、本体を呼んだ共有 write txn を commit して可視性を確かめるだけの呼び出し。
     // 世代 bump は本体が同じ txn 内で済ませており、ここで追加の bump は不要。
-    ("core/ctas_exec.rs", 649),
+    ("core/ctas_exec.rs", 680),
     // Issue #3193（ビューへの INSTEAD OF ROW トリガ）: `core/view_instead_of.rs` の autocommit 腕の commit。
     // ビューは行ストア・世代を持たないため bump しない。トリガ本体が書いた表（1 つ以上書いたときだけ commit
     // する）の世代は、本体の書き込み経路（`TriggerWriteHandle` 経由の既存の INSERT／UPDATE／DELETE）が同じ

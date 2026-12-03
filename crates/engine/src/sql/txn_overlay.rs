@@ -86,7 +86,7 @@ impl NonTableProbe for redb::WriteTransaction {
 }
 
 /// 1 回の名前解決の呼び出しの中で、内部表の存在確認（一覧の走査）を最初の点照会で 1 回だけ行って共有する窓口。
-/// 候補キーの数・`search_path` の要素数によらず走査は高々 1 回になる（Issue #3633 のレビュー指摘）。
+/// 候補キーの数・`search_path` の要素数によらず走査は高々 1 回になる。
 /// 呼び出しをまたいで持ち越さない（同じ Tx の DDL で答えが変わるため）。
 pub(crate) struct CachedProbe<'a> {
     inner: &'a dyn NonTableProbe,

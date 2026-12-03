@@ -1,44 +1,22 @@
-//! TASK-97（対象ビヘイビア: RECOVER-6。ポインタ: `docs/spec/05-tasks.md` TASK-97・
-//! `docs/spec/04-behavior/recovery.md` RECOVER-6・`docs/spec/04-behavior/
-//! error-format.md` ERR-1）の観測可能性側の実装。
+//! commit 成功後の panic で、クライアントへ ERR-1 応答を返してから終了する経路
+//! （RECOVER-6。ポインタ: `docs/spec/04-behavior/recovery.md`・`error-format.md`）。
 //!
-//! 背景（責務境界）: [`crate::recovery::commit_boundary`] の各ガード
-//! （`ResponseBoundaryGuard`・`PostCommitPanicGuard`）は、commit 成功後に panic が
-//! 起きた場合に `std::process::abort()` して「成功応答を誤って返さない」安全性側
-//! を担う。しかしこの abort だけでは、クライアントは接続断のみを観測し、
-//! 「commit は成功しているかもしれない（may_be_committed）」という情報を一切
-//! 得られない。本モジュールはこの観測可能性側 ―― panic フック内での同期的な
-//! ソケット書き込みにより、送信を観測できた場合に限り ERR-1 応答を唯一の応答
-//! として返してから終了する経路 ―― を提供する。
+//! [`crate::recovery::commit_boundary`] のガードは commit 後の panic で abort して成功応答を
+//! 誤って返さないが、クライアントは接続断しか観測できず「commit 済みかもしれない
+//! （may_be_committed）」を知れない。本モジュールは panic フック内の同期的なソケット書き込みで
+//! 送信を観測できた場合に限り、ERR-1 応答を唯一の応答として返す。
 //!
-//! 呼び出し文脈: `wire-server::main`（`run_server` 起動時）が [`install_panic_hook`]
-//! を 1 回呼ぶ。`wire-server::simple_query::execute_and_respond` が
-//! 「outcome を決定する区間」（`engine.execute_sql_in_session` の呼び出しを含む
-//! ブロック）を [`EmergencyResponseRegistration`] で包み、事前エンコード済みの
-//! ErrorResponse バイト列・`TcpStream` のクローン・緊急応答書き込み用の write
-//! timeout を登録する。登録はブロック終端でレキシカルに drop され、応答の組み
-//! 立て・送信区間には及ばない（[`EmergencyResponseRegistration`] のドキュメント
-//! 参照 ―― 応答書き込み中の panic で緊急応答を書きかけの通常応答フレームへ
-//! 追記してしまう事故を構造的に防ぐ）。
-//!
-//! 設計上の分離（テスト容易性）: 「送信してよいか」の判定は
-//! [`emergency_send_decision`] という純関数へ分離し、`abort()` を伴わない
-//! ユニットテストで全分岐を検証できるようにする。フック本体はこの判定結果に
-//! 従って実際の書き込みを行うだけの薄い層に留める。
-//!
-//! abort の単一 choke point: 本モジュール自身は `std::process::abort()` を
-//! 呼ばない。緊急応答の送信可否に関わらず、パニックはそのまま unwind を続け、
-//! 最終的に [`crate::recovery::commit_boundary::ResponseBoundaryGuard`]（または
-//! `PostCommitPanicGuard`）の `Drop` が abort する（既存の RECOVER-5 バックストップ
-//! が唯一の abort 呼び出し元であり続ける）。本フックは既存の panic フック
-//! （Rust既定のフック、または他ライブラリが差し込んだフック）へチェーンする
-//! 前段フックとして動作し、緊急応答を送信できた場合はその既存フックの呼び出しを
-//! スキップする（応答は既に確定したため、フック側の stderr 出力等の副作用を
-//! 二重に発生させないため）。送信できなかった場合は必ず既存フックへ委譲する。
-//!
-//! fail-closed 方針: 判定が曖昧な場合・書き込みに失敗した場合はいずれも
-//! 「緊急応答を送らない」側（＝接続断のみ・応答なし。既存フックへ委譲）に倒す。
-//! 成功応答を返す経路は存在しない。
+//! - 呼び出し元: `wire-server::main` が [`install_panic_hook`] を 1 回呼び、
+//!   `simple_query::execute_and_respond` が outcome を決める区間を
+//!   [`EmergencyResponseRegistration`] で包む（登録はブロック終端で drop され、応答の
+//!   組み立て・送信区間には及ばない。書きかけの応答フレームへ緊急応答を追記しないため）。
+//! - 純関数 [`emergency_send_decision`] が送信可否を判定する（`abort()` を伴わずに全分岐を
+//!   テストできる）。フック本体は判定に従って書き込むだけの薄い層。
+//! - abort は本モジュールでは行わない。panic は unwind を続け、最終的に
+//!   `ResponseBoundaryGuard`（または `PostCommitPanicGuard`）の `Drop` が abort する。
+//!   緊急応答を送れた場合は既存フックを呼ばず（副作用の二重発生を避ける）、送れなければ必ず委譲する。
+//! - fail-closed: 判定が曖昧・書き込み失敗なら送らない側（接続断のみ・既存フックへ委譲）に倒す。
+//!   成功応答を返す経路は存在しない。
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -50,18 +28,12 @@ use super::commit_boundary;
 
 /// [`EMERGENCY_RESPONSE_CHANNEL`] の要素型: `(事前エンコード済み ErrorResponse
 /// バイト列, 書き込み先 TcpStream のクローン, 登録時点の ResponseBoundaryGuard
-/// 世代, 緊急応答書き込み時に適用する write timeout)`。型を独立させているのは
-/// 可読性のためだけでなく、clippy `type_complexity` を素直に満たすため（実質的な
-/// 意味は変わらない）。
+/// 世代, 緊急応答書き込み時に適用する write timeout)`。
 ///
-/// write timeout を登録時にソケットへ設定せず値のまま保持する理由（TASK-97・
-/// codex-review Medium 指摘対応・PR #90）: `TcpStream::try_clone` は同一
-/// ソケットの複製であり（`SO_SNDTIMEO` はソケット共有）、登録時に短い緊急応答用
-/// タイムアウトをソケットへ設定してしまうと、登録解除後も元の `stream`
-/// 側のタイムアウトが変わったままになる（呼び出し元が明示的に復元しない限り）。
-/// 値のまま保持し、実際に緊急応答を書き込む直前（[`try_send_emergency_response`]）
-/// にのみ適用することで、登録スコープを抜けた後の通常応答書き込みへ一切影響
-/// させず、呼び出し元にタイムアウト復元の責務を負わせない。
+/// write timeout を登録時にソケットへ設定せず値のまま保持する理由: `TcpStream::try_clone` は
+/// 同一ソケットの複製（`SO_SNDTIMEO` を共有）なので、登録時に短い緊急応答用タイムアウトを
+/// 設定すると登録解除後も元の `stream` に残る。実際に書き込む直前
+/// （[`try_send_emergency_response`]）にだけ適用し、通常応答の書き込みへ影響させない。
 type EmergencyChannelEntry = (Vec<u8>, TcpStream, Option<u64>, Duration);
 
 thread_local! {
@@ -333,9 +305,9 @@ mod tests {
     }
 
     // --- 世代不一致: 登録済みチャネルの世代と実際に pending になった世代が
-    // 異なる場合は送信しないこと（TASK-97・codex-review 指摘対応。
-    // `commit_boundary::commit` は `execute_sql_in_session` 以外の経路からも
-    // 呼ばれうるため、登録時と commit 時で世代がずれるケースを実地で再現する）。
+    // 異なる場合は送信しないこと。`commit_boundary::commit` は
+    // `execute_sql_in_session` 以外の経路からも呼ばれうるため、登録時と commit 時で
+    // 世代がずれるケースを実地で再現する。
 
     #[test]
     fn try_send_emergency_response_does_not_send_when_registered_generation_differs_from_pending() {
@@ -361,7 +333,7 @@ mod tests {
         // `std::mem::forget` によるリーク（drop 自体の回避）ではなく、
         // 単に生存スコープをテスト末尾まで広げるだけなので、
         // `EMERGENCY_RESPONSE_CHANNEL` の登録解除は本テスト関数を抜ける際に
-        // 通常の Drop 経由で必ず行われる（codex-review 指摘対応・PR #90）。
+        // 通常の Drop 経由で必ず行われる。
         let _registration;
         {
             let _guard_a = commit_boundary::ResponseBoundaryGuard::new();

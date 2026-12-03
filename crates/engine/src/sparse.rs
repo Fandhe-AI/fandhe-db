@@ -2,95 +2,40 @@
 //! ポインタ: `docs/spec/05-tasks.md` TASK-102・`docs/spec/04-behavior/search.md`）。
 //! 関連: TASK-103, TASK-104, TASK-105。
 //!
-//! 責務境界: コーパスからトークン頻度・文書長統計を持つ [`SparseIndex`] を構築し、
-//! クエリに対する BM25 スコア降順の Top-k 検索を提供する純関数的な API を提供し、
-//! storage/catalog とは結線しない。[`SparseIndex::search`] はインデックス全体
-//! （構築時のコーパス全体）を母数に統計・Top-k を計算するのに対し、
-//! [`SparseIndex::search_within`] は呼び出し元が渡す可視集合（`visible_ids`）へ
-//! 統計計算・候補選出そのものを縮約する版であり、`hybrid.rs::hybrid_search`
-//! （TASK-103）がテナント境界（RLS 相当）を保つために後者を使う（Issue #36
-//! codex-review P0 指摘対応。事後フィルタでは防げない理由は
-//! [`SparseIndex::search_within`] のドキュメントを参照）。
+//! [`SparseIndex`] はコーパスからトークン頻度・文書長統計を持ち、BM25 スコア降順の Top-k 検索を
+//! 提供する（storage/catalog とは結線しない）。[`SparseIndex::search`] は構築時のコーパス全体を
+//! 母数とし、[`SparseIndex::search_within`] は呼び出し元の可視集合（`visible_ids`）へ統計計算・
+//! 候補選出を縮約する。`hybrid.rs::hybrid_search`（TASK-103）はテナント境界を保つため後者を使う。
 //!
-//! Okapi BM25（公知のアルゴリズム）を実装する。クエリ語 `q` に対する文書 `d` のスコアは
-//! 各語 `t` について
+//! クエリ語 `q` に対する文書 `d` のスコアは次式（`k1 = 1.2`, `b = 0.75` が既定。調整は
+//! [`SparseIndex::with_params`]、クエリ時の上書きは [`Bm25Params`]／
+//! [`SparseIndex::score_within_with_params`]。SEARCH-13）:
 //!
 //! ```text
 //! score(d, q) = Σ_t idf(t) * ( f(t, d) * (k1 + 1) )
 //!                            / ( f(t, d) + k1 * (1 - b + b * |d| / avgdl) )
 //! ```
 //!
-//! で与え、`idf(t) = ln( (N - df(t) + 0.5) / (df(t) + 0.5) + 1 )` とする（`+ 1` により
-//! 常に非負となる）。`k1`・`b` は [`SparseIndex::with_params`] で調整可能とし、既定値は
-//! `k1 = 1.2`, `b = 0.75`。クエリ時の上書きは [`Bm25Params`] と
-//! [`SparseIndex::score_within_with_params`] で行い、索引（文書統計・postings）は
-//! 変えない（SEARCH-13 のクエリ時適用に対応するポインタ。Issue #2121）。
+//! `idf(t) = ln( (N - df(t) + 0.5) / (df(t) + 0.5) + 1 )`（常に非負）。トークナイズ規則は
+//! [`tokenize_with_options`]（CJK はユニグラム＋バイグラム。対応範囲外の文字は破棄され、ASCII 単語の途中なら
+//! その位置で単語が分割される）。
 //!
-//! トークナイザ（[`tokenize`]）は ASCII 英数字・アンダースコアの連続を単語トークンとし、
-//! CJK（ひらがな・カタカナ・CJK 統合漢字。カタカナ側は長音符 `ー`（U+30FC）を含むが
-//! 記号の中黒 `・`（U+30FB）は単語区切りとして除外する）はユニグラム＋文字バイグラムを
-//! 生成する（小文字化した上で処理）。既定（[`tokenize`]）ではユニグラムのうち助詞・
-//! 機能語（TASK-105・SEARCH-5 の CJK ストップワード除去。詳細は [`tokenize_with_options`]）
-//! の単独トークン化を抑制するが、CJK コンテンツ（内容語のバイグラム等）自体は保持する。
-//! 対応範囲外の文字（全角英数字・アクセント付きラテン文字・ハングル・半角カタカナ等）は
-//! 無音で破棄される。ASCII 単語の途中に出現した場合はその文字が欠落するだけでなく、
-//! その位置で単語が分割される（前後が結合されるのではない。例: `"cafés"` →
-//! `["caf", "s"]`）。この分割により生じた偽トークンは `term_freq`・`doc_freq`・
-//! `doc_len` の統計を汚染しうる。
+//! 計算量: `search`／`search_within` は文書集合を線形走査せず、クエリ語ごとの `postings[t]` だけを辿り
+//! `O(Q + Σ_{t∈Q} |postings(t)| + M log k)`（`Q`: クエリの一意語数、`M`: スコア `> 0` の一致文書数）。
+//! スコアアキュムレータの `O(N)` 確保は索引の寿命内で 1 回で、以降はスクラッチプールを再利用する。
 //!
-//! [`SparseIndex::search`]／[`SparseIndex::search_within`] はいずれも文書集合を
-//! 線形走査しない（Issue #390。可視ビットマップ＋posting 走査 1 パス化）。クエリ語の
-//! 辞書（[`TermId`]）lookup を走査に入る前に一度だけ `O(Q)` で済ませ（Issue #388・
-//! term インターニング）、共通コア（`score_by_postings`）がクエリ語ごとに転置索引
-//! （`postings[t]`。Issue #389）だけを辿ってスコアを積むため、時間計算量は
-//! `O(Q + Σ_{t∈Q} |postings(t)| + M log k)`（`Q`: クエリの一意語数、
-//! `Σ|postings(t)|`: クエリ語の出現延べ件数、`M`: スコア `> 0` の一致文書数）で
-//! あり、コーパス文書数 `N` そのものには比例しない。スコアアキュムレータ
-//! （`acc`）の確保・ゼロ初期化は索引の寿命内で 1 回だけ `O(N)` で行い、以降の
-//! 呼び出しは索引が保持するスクラッチプールを再利用するため `O(N)` の確保は
-//! 発生しない（Issue #546。詳細は [`SparseIndex::score_by_postings`]・
-//! [`SparseIndex::score_pass`] のドキュメンテーションコメント参照。Issue #390
-//! レビュー指摘の解消）。長いクエリは
-//! 走査対象の posting list 数を増幅するため、一意語数の上限を
-//! `MAX_QUERY_TERMS` で検証し、超過時は `Err` を返す（fail-closed）。ただし
-//! `tokenize()` 自体はクエリのバイト長に比例したコストを持つため、一意語数の少ない
-//! 繰り返し入力（同じ語や区切り文字の反復）はこの検証だけでは防げない。そのため
-//! クエリのバイト長にも `MAX_QUERY_BYTES` の上限を設け、`tokenize()` を呼ぶ前に
-//! 検証する。
+//! untrusted 入力: 処理は入力長に線形で、`Vec::with_capacity` は `chars()` で数えた実文字数からのみ
+//! 見積もる。上限検証はすべて fail-closed（超過は `Err`）。
+//! - クエリ: バイト長 `MAX_QUERY_BYTES`（`tokenize()` の前に検証。反復入力は語数検証だけでは防げない）・
+//!   一意語数 `MAX_QUERY_TERMS`（走査する posting list 数の増幅を防ぐ）。
+//! - 文書・コーパス: `MAX_DOC_BYTES`・`MAX_CORPUS_DOCS`・`MAX_CORPUS_BYTES` を `tokenize()` の前に、
+//!   `MAX_CORPUS_TOKENS` を直後（`term_freq`/`doc_freq` 構築前）に検証する（バイト長の上限は
+//!   トークン数＝ヒープ確保数を制限しない。詳細は [`SparseIndex::with_params`]）。
+//! - 公開関数 [`tokenize`] は上限を強制しない（呼び出し側が検証済みの入力のみを渡す契約）。演算は
+//!   `checked_*`/`saturating_*` を用い、添字アクセスはループ境界チェックで範囲内（panic しない）。
 //!
-//! [`SparseIndex::build`]/[`SparseIndex::with_params`] も同様の理由で、各文書に対して
-//! `tokenize()` を呼ぶ前に文書 1 件のバイト長（`MAX_DOC_BYTES`）とコーパスの文書数
-//! （`MAX_CORPUS_DOCS`）を検証する。この 2 つは互いに独立な検証のため、両方の上限
-//! ちょうどの組み合わせだけではコーパス全体のバイト数を有界に保てない。そのため
-//! 走査済み文書のバイト長累計にも `MAX_CORPUS_BYTES` の上限を設ける。ただしバイト長
-//! の上限は `tokenize()` が生成するトークン数（＝ヒープ確保数）を直接制限しない
-//! （CJK 入力はユニグラム＋バイグラムにより 1 文字あたり最大 2 トークンを生じる
-//! ため、バイト長に比例しない）。そのため各文書を `tokenize()` した直後にも走査済み
-//! トークン数の累計に `MAX_CORPUS_TOKENS` の上限を設ける。詳細は
-//! [`SparseIndex::with_params`] を参照。
-//!
-//! 一致スパン（バイトオフセット）算出は子モジュール [`match_span`]（Issue #2124・
-//! SEARCH-14 ポインタ）が担い、同じ分割規則（`walk_tokens`）を共有する。
-//! 検索語の構文（フレーズ・`or`・除外・前方一致）の解析は子モジュール [`text_query`]
-//! （Issue #2113・SEARCH-12 ポインタ）が担う。
-//! 索引は `postings` と並列に出現位置 `positions` を持ち（Issue #2114）、フレーズ一致は
-//! 子モジュール [`phrase`] が担う。スコア経路は位置を読まない。
-//!
-//! untrusted 入力の扱い: すべての処理を入力長に対して線形に保つ（バイグラム生成含む）。
-//! `Vec::with_capacity` は入力を `chars()` で数えた実際の文字数からのみ見積もる。
-//! クエリはバイト長を `MAX_QUERY_BYTES`、一意語数を `MAX_QUERY_TERMS` で上限検証し
-//! （詳細は [`SparseIndex::search`]）、文書はバイト長を `MAX_DOC_BYTES`、コーパスの
-//! 文書数を `MAX_CORPUS_DOCS`、コーパス全体のバイト長合計を `MAX_CORPUS_BYTES`、
-//! コーパス全体のトークン数合計を `MAX_CORPUS_TOKENS` で上限検証する（詳細は
-//! [`SparseIndex::with_params`]）。バイト長・件数の検証は `tokenize()` を呼ぶ前に
-//! バイト長・件数のみを見る `O(1)` の判定で完結し追加アロケーションを要しないが、
-//! トークン数の検証（`MAX_CORPUS_TOKENS`）だけは性質上 `tokenize()` の結果
-//! （`Vec<String>` の長さ）が必要なため、`tokenize()` の直後・`term_freq`/`doc_freq`
-//! の構築前に判定する。公開関数 [`tokenize`] 自体はこれらの上限を強制しない
-//! （呼び出し側が上限検証済みの入力のみを渡す契約とする。詳細は [`tokenize`] の
-//! ドキュメントを参照）。頻度・長さの演算はすべて `checked_*`/`saturating_*` を用い、
-//! オーバーフローを未定義動作にしない。`tokenize()` 内の添字アクセスは事前の
-//! ループ境界チェックにより範囲内が証明可能（panic しない）。
+//! 子モジュール: 一致スパン算出は [`match_span`]（SEARCH-14）、検索語の構文解析は [`text_query`]
+//! （SEARCH-12）、出現位置 `positions` を使うフレーズ一致は [`phrase`]（スコア経路は位置を読まない）。
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -202,8 +147,7 @@ const MAX_QUERY_BYTES: usize = 16 * 1024;
 /// （バイト長 [`MAX_QUERY_BYTES`]・一意語数 [`MAX_QUERY_TERMS`]）を、疎検索本体を
 /// 呼ぶ前に単独で行う（`sql::using_plan::expanded_query_text` が組み立てる疎側
 /// クエリ文字列〔`hybrid_search` の全文検索側入力〕を、密側の再埋め込み
-/// （`Embedder::embed_batch`）前に検証するための呼び出し口。codex-review P1 指摘
-/// 対応、PR #266）。
+/// （`Embedder::embed_batch`）前に検証するための呼び出し口）。
 ///
 /// 上限値・判定順序（バイト長 → `tokenize()` → 一意語数）は [`SparseIndex::
 /// search`]／[`SparseIndex::search_within`] 内の入力検証と同一の値・同一の
@@ -279,13 +223,12 @@ const _: () = assert!(MAX_DOC_BYTES <= u32::MAX as usize);
 /// [`MAX_CORPUS_BYTES`] は入力テキストのバイト数のみを制限し、`tokenize()` が
 /// 生成するトークン数を直接制限しない。CJK 文字はユニグラム＋バイグラムを生成する
 /// ため 1 文字（3 バイト）あたり最大 2 トークンとなり、64 MiB の CJK 主体の入力から
-/// 数千万規模のトークンが生じうる。トークンは term 辞書（[`TermDictionary`]。
-/// Issue #388・term インターニング）へ intern され、新出語のみが辞書内に `String` を
+/// 数千万規模のトークンが生じうる。トークンは term 辞書（[`TermDictionary`]）へ
+/// intern され、新出語のみが辞書内に `String` を
 /// 1 回だけヒープ確保する（既知語は `TermId`〔`u32`〕のコピーのみで追加確保なし）。
-/// 各文書側は `(TermId, u32)` の 8 バイトタプルとして `Vec` に保持するため、旧来の
-/// `String` キー木構造（1 トークンごとに `String` の見出し用ヒープ確保が発生する
-/// 構造）よりも実効メモリは小さくなる方向だが、新出語彙数の多い入力（CJK 一辺倒の
-/// 入力等）では辞書側の `String` 確保が支配的になりうる。800 万トークンはこの見積もり
+/// 各文書側は `(TermId, u32)` の 8 バイトタプルとして `Vec` に保持するため、`String` キーの
+/// 木構造（1 トークンごとにヒープ確保が発生する）よりも実効メモリは小さくなる方向だが、
+/// 新出語彙数の多い入力（CJK 一辺倒の入力等）では辞書側の `String` 確保が支配的になりうる。800 万トークンはこの見積もり
 /// でも実行時メモリを現実的な範囲に収めつつ、典型的な（CJK 一辺倒ではない）コーパス
 /// であれば [`MAX_CORPUS_BYTES`] に近いサイズでも許容できる規模の上限とする。
 const MAX_CORPUS_TOKENS: usize = 8_000_000;
@@ -730,34 +673,27 @@ pub fn tokenize(text: &str) -> Vec<String> {
 ///
 /// 小文字化した上で、ASCII 英数字・アンダースコアの連続を単語トークンとし、CJK 文字は
 /// 文字ユニグラム＋隣接 2 文字のバイグラムを生成する。`remove_stopwords = true` の場合、
-/// [`CJK_STOPWORD_UNIGRAMS`] に含まれる文字がユニグラムとして単独出現した際にそのユニ
-/// グラムだけを出力から除く（バイグラムは対象外）。除去有無で `SparseIndex::build`/
-/// `search` の対称性は自動的に保たれる（`tokenize()` は常に除去 ON のため index/query
-/// 間でトークナイザが一致する）。
+/// [`CJK_STOPWORD_UNIGRAMS`] に含まれる文字がユニグラムとして単独出現した際にそのユニグラム
+/// だけを出力から除く（バイグラムは対象外）。`tokenize()` は常に除去 ON で、index/query 間の
+/// トークナイザの対称性が保たれる。
 ///
-/// 既知の制約: 除去は文字一致のみで判定するため、除去対象の 1 文字自体が内容語で
-/// あるクエリ・文書は用法を区別できず該当文字が失われる。`SparseIndex` はこの除去を
-/// 常に適用する（`tokenize()` 経由）ため回避できない。この挙動を避けたい呼び出し側は
-/// `tokenize_with_options(text, false)` を直接呼ぶこと。除去有無によるランキング品質の
-/// 比較測定は `crates/engine/tests/sparse_stopwords.rs` を参照。
+/// - 既知の制約: 除去は文字一致のみで判定するため、除去対象の 1 文字自体が内容語であるクエリ・
+///   文書では該当文字が失われる。`SparseIndex` は常に除去を適用するため回避できない。避けたい
+///   呼び出し側は `tokenize_with_options(text, false)` を直接呼ぶ（品質比較は
+///   `crates/engine/tests/sparse_stopwords.rs`）。
+/// - 対応範囲は ASCII 単語文字と CJK（ひらがな・カタカナ・CJK 統合漢字）に限る。それ以外
+///   （全角英数字・アクセント付きラテン文字・ハングル・半角カタカナ・中黒 `・` U+30FB 等）は
+///   単語区切りとして無音で破棄され、ASCII 単語の途中なら**その位置で単語が分割される**
+///   （例: `"cafés"` → `["caf", "s"]`）。この偽トークンは統計（`term_freq`・`doc_freq`・
+///   `doc_len`）を汚染しうる。
+/// - 入力長に対して線形（`O(n)`）で、`Vec` の初期容量は `chars()` で数えた実際の文字数からのみ
+///   見積もる。トークンが得られない入力（空文字列・記号のみ・助詞のみ等）は空の `Vec`
+///   （呼び出し側はエラーでなく空結果として扱う）。
 ///
-/// 入力長に対して線形（`O(n)`）に処理し、`Vec` の初期容量は入力を `chars()` で数えた
-/// 実際の文字数からのみ見積もる。トークンが 1 つも得られない入力（空文字列・記号のみ・
-/// 助詞のみ等）は空の `Vec` を返す（呼び出し側はこれをエラーではなく空結果として扱う
-/// 契約とする）。
-///
-/// 対応範囲は ASCII 単語文字と CJK（ひらがな・カタカナ・CJK 統合漢字）に限る。それ以外の
-/// 文字（全角英数字・アクセント付きラテン文字・ハングル・半角カタカナ・中黒 `・`
-/// U+30FB 等）は単語区切りとして無音で破棄され、ASCII 単語の途中に出現した場合は
-/// その文字が欠落するだけでなく**その位置で単語が分割される**（前後が 1 トークンへ
-/// 結合されるのではない。例: `"cafés"` → `["caf", "s"]`）。この分割で生じる偽トークンは
-/// 統計（`term_freq`・`doc_freq`・`doc_len`）を汚染しうる。
-///
-/// 契約: この関数自体は `text` のバイト長・文字数に上限を設けない。呼び出し側
-/// （[`SparseIndex::with_params`]・[`SparseIndex::search`]）が `tokenize()` を呼ぶ前に
-/// それぞれの上限（`MAX_DOC_BYTES`・`MAX_QUERY_BYTES`）を検証する経路からのみ呼ばれる
-/// ことを前提とする。本関数を直接 untrusted 入力に対して呼ぶ場合は、呼び出し側で
-/// 同等の長さ検証を行うこと。
+/// 契約: 本関数自体は `text` のバイト長・文字数に上限を設けない。呼び出し側
+/// （[`SparseIndex::with_params`]・[`SparseIndex::search`]）が `tokenize()` の前に上限
+/// （`MAX_DOC_BYTES`・`MAX_QUERY_BYTES`）を検証する経路からのみ呼ばれる前提で、untrusted 入力へ
+/// 直接呼ぶ場合は呼び出し側で同等の長さ検証を行うこと。
 pub fn tokenize_with_options(text: &str, remove_stopwords: bool) -> Vec<String> {
     // 容量は検証済み長さの char 数のみを根拠にする（過小でも Vec は伸長する）。
     let mut tokens: Vec<String> = Vec::with_capacity(text.chars().count());
@@ -919,8 +855,7 @@ pub struct SparseIndex {
     avg_doc_len: f64,
     /// build 時に確定した語彙の term 辞書（Issue #388・term インターニング）。
     /// `search`／`search_within` はクエリ語をこの辞書で [`TermId`] へ写像し、
-    /// 未知語（辞書に存在しない語）は候補から除外する（旧実装で全文書 miss して
-    /// `continue` していたのと同じ加算結果になる）。
+    /// 未知語（辞書に存在しない語）は候補から除外する（どの文書の加算にも寄与しない）。
     terms: TermDictionary,
     /// [`TermId`] を添字とする出現文書数（`df`）。長さは常に `terms.len()` と一致する
     /// 不変条件を構築時に保証する（[`SparseIndex::with_params`] が新語の intern の
@@ -928,9 +863,8 @@ pub struct SparseIndex {
     doc_freq: Vec<u32>,
     /// `DocId` → `doc_idx`（`doc_len`/`doc_ids`/`postings` 内側要素の添字空間）の
     /// 逆引き。[`VisibleBitmap::build`] が `visible_ids`（呼び出し元の可視集合）から
-    /// 該当文書へ `O(1)` で辿るために使う（Issue #36 codex-review P0 指摘対応。
-    /// 構築時の入力順は `doc_id` でソートされていないため、この逆引きマップなしでは
-    /// 可視集合ごとに線形走査が必要になる）。値は構築時に自分自身が割り当てた
+    /// 該当文書へ `O(1)` で辿るために使う（構築時の入力順は `doc_id` でソートされておらず、
+    /// この逆引きなしでは可視集合ごとに線形走査が必要になる）。値は構築時に自分自身が割り当てた
     /// `doc_idx` のみを保持するため、参照は常に `doc_len`/`doc_ids` の範囲内である
     /// （Issue #390。`docs: Vec<DocEntry>` 撤去後は `doc_len`/`doc_ids`/`postings` が
     /// 文書ごとの一次情報であり、`id_index` はそれらへの入口を担う）。
@@ -974,8 +908,7 @@ pub struct SparseIndex {
     doc_len_class: Vec<u32>,
     /// [`Self::score_pass`] が呼び出しのたびに新規確保していた `acc: Vec<f64>`
     /// （コーパス全体の doc_idx 空間・O(N) 確保）を索引の寿命内で再利用するための
-    /// 有界プール（Issue #546。親 #545・#390 レビュー指摘「N 非依存化フォロー
-    /// アップ」への対応）。`SparseIndexCache`（`sql/sparse_cache.rs`・Issue #357）
+    /// 有界プール。`SparseIndexCache`（`sql/sparse_cache.rs`）
     /// が保持する `Arc<SparseIndex>` と寿命が一致するため、キャッシュされた索引が
     /// 世代整合を保っている間はこのプールも使い回され、索引が失効・再構築される
     /// たびにプールごと破棄される（「世代整合キャッシュ上の再利用バッファ」の
@@ -1174,8 +1107,7 @@ enum ScoreScope<'a> {
 /// 生じてもハードウェアの正準 NaN はこの専用ペイロードと一致しない。
 const LEN_NORM_UNSET_BITS: u64 = 0x7FF8_0000_DEAD_0001;
 
-/// [`SparseIndex::score_pass`] が呼び出し間で使い回すスクラッチ一式（Issue #546。
-/// 親 #545・#390 レビュー指摘「N 非依存化フォローアップ」への対応）。
+/// [`SparseIndex::score_pass`] が呼び出し間で使い回すスクラッチ一式。
 ///
 /// 不変条件（プールへ返却する時点・プールから取り出した直後のいずれでも成立）:
 /// `acc` の全要素は `0.0`、`touched`・`visible_hits`・`touched_classes` は空
@@ -1186,11 +1118,10 @@ const LEN_NORM_UNSET_BITS: u64 = 0x7FF8_0000_DEAD_0001;
 /// ⇔ 未加算」という [`SparseIndex::score_pass`] の不変条件により、`touched` に
 /// 載っていない要素は既に `0.0` であるため、全要素走査によるゼロクリアと結果は
 /// 同一）。`k1_len_norm` も同様に `touched_classes`（初めて値を書いた文書長
-/// クラスを記録した列。Issue #546 レビュー指摘・PR #565）を使い、[`ScoreScratch::
+/// クラスを記録した列）を使い、[`ScoreScratch::
 /// clear_len_norm_cache`] でタッチしたスロットにだけ番兵を書き戻すことで
 /// `O(M)`（`M` = そのパスで実際にタッチした文書長クラス数）を維持する
-/// （配列全体の埋め直しは行わない。Issue #3222: 旧 `HashMap<u32, f64>` の
-/// SipHash 計算を文書長クラス添字の配列参照へ置き換えた）。
+/// （配列全体の埋め直しは行わない。文書長クラス添字の配列参照で SipHash 計算を避ける）。
 #[derive(Debug)]
 struct ScoreScratch {
     acc: Vec<f64>,
@@ -1202,31 +1133,19 @@ struct ScoreScratch {
     /// [`ScoreScratch::new_for`] が `len_classes.len()`（<= 文書数）へ固定する。
     k1_len_norm: Vec<f64>,
     /// `k1_len_norm` へ初めて値を書いた文書長クラスを記録した列
-    /// （Issue #546 レビュー指摘・PR #565）。番兵以外のスロットの集合と
+    /// 番兵以外のスロットの集合と
     /// 常に一致し、[`ScoreScratch::clear_len_norm_cache`] が `O(M)` での
     /// 番兵復元に使う。
     touched_classes: Vec<u32>,
-    /// `doc_idx` を添字とする「このパスで既に `touched` へ記録したか」の
-    /// 世代カウンタ（`hnsw.rs::VisitedScratch` と同型の epoch 方式。codex-review
-    /// 指摘・PR #565）。`touched.push` の要否を `acc[idx] == 0.0` の判定から
-    /// 分離するために導入した。BM25 パラメータ（`k1`/`b`）は `with_params` で
-    /// 有限・非負値のみ受理するが、`k1` に極端な有限値（例: `f64::MAX` 近傍）を
-    /// 渡すと `kln`（`k1 * len_norm`）の計算が桁あふれし `f64::INFINITY` に
-    /// なり得る。この場合 `denominator = f + kln` も無限大となり
-    /// `idf * (numerator / denominator)` は有限値を無限大で割った `0.0` に
-    /// 潰れるため、「`acc[idx] == 0.0` ⇔ 未加算」という設計時の不変条件
-    /// （ドキュメンテーションコメント参照）が崩れ、同一 `doc_idx` への 2 回目
-    /// 以降の加算（別のクエリ語がヒットした場合）でも `*slot == 0.0` が
-    /// 成立し続けて `touched` へ重複記録され得る。`touched` はクエリ語数
-    /// （untrusted な `query_ids.len()`）に比例して際限なく伸び、`n` を
-    /// 超えて再確保され得る。以前（Issue #392 以前）は `ScorePass` の
-    /// 呼び出しごとに新規確保・破棄されていたためこの超過分は都度解放
-    /// されていたが、Issue #546 でスクラッチを索引の寿命内で使い回す
-    /// プール方式へ変更したことで、この超過確保分がプールに保持され
-    /// 続けてしまう（性能・保守性観点の指摘）。本フィールドは `acc` の値に
-    /// 一切依存せず `doc_idx` ごとに厳密に 1 回だけ `touched` へ記録する
-    /// ことを保証し、`touched.len()` を常に `n` 以下（[`ScoreScratch::new_for`]
-    /// が確保した容量以下）に有界化する。
+    /// `doc_idx` を添字とする「このパスで既に `touched` へ記録したか」の世代カウンタ
+    /// （`hnsw.rs::VisitedScratch` と同型の epoch 方式）。`touched.push` の要否を `acc[idx] == 0.0`
+    /// の判定から分離する。`k1` に極端な有限値（`f64::MAX` 近傍）を渡すと `kln`（`k1 * len_norm`）が
+    /// `f64::INFINITY` になり、`idf * (numerator / denominator)` が `0.0` に潰れて
+    /// 「`acc[idx] == 0.0` ⇔ 未加算」の不変条件が崩れ、同一 `doc_idx` が `touched` へ重複記録され得る
+    /// （`touched` が untrusted な `query_ids.len()` に比例して伸びて `n` を超えて再確保され、
+    /// スクラッチは索引の寿命内でプールされるため超過確保分が保持され続ける）。本フィールドは
+    /// `acc` の値に依存せず `doc_idx` ごとに厳密に 1 回だけ記録し、`touched.len()` を
+    /// [`ScoreScratch::new_for`] が確保した容量（`n`）以下に有界化する。
     visited_epoch: Vec<u64>,
     /// [`Self::visited_epoch`] の現在値。[`SparseIndex::score_pass`] の呼び出し
     /// ごとに 1 加算し、全要素を `O(N)` でクリアする代わりに世代比較で
@@ -1238,26 +1157,19 @@ struct ScoreScratch {
 }
 
 impl ScoreScratch {
-    /// 索引の文書数 `n`（`doc_ids.len()`）と文書長クラス数 `classes`
-    /// （`len_classes.len()`）に対応する全ゼロの新規スクラッチを
-    /// 確保する（[`SparseIndex::acquire_scratch`] のプール枯渇時フォールバック）。
+    /// 索引の文書数 `n`（`doc_ids.len()`）と文書長クラス数 `classes`（`len_classes.len()`）に
+    /// 対応する全ゼロの新規スクラッチを確保する（[`SparseIndex::acquire_scratch`] のプール枯渇時
+    /// フォールバック）。
     ///
-    /// `k1_len_norm` の長さは確保前に `classes <= n <= MAX_CORPUS_DOCS` を検査する
-    /// （無制限確保の禁止）。索引構築上は `len_classes` が `doc_len_by_idx` の
-    /// dedup であるため常に成立する（到達不能な防御）が、破れた場合は長さ 0 で
-    /// 確保し、ヒットループの `get_mut` が `None` となって該当ヒットを棄却する
+    /// `k1_len_norm` の長さは確保前に `classes <= n <= MAX_CORPUS_DOCS` を検査する（無制限確保の禁止）。
+    /// 索引構築上は `len_classes` が `doc_len_by_idx` の dedup のため常に成立する（到達不能な防御）が、
+    /// 破れた場合は長さ 0 で確保し、ヒットループの `get_mut` が `None` となって該当ヒットを棄却する
     /// （fail-closed）。
     ///
-    /// `touched`・`visible_hits` は `Vec::with_capacity(n)` で容量を `n` に
-    /// 固定する（codex-review 指摘・PR #565: 空 `Vec::new()` から `push` で
-    /// 成長させると標準ライブラリの倍々戦略により最終容量が要求長 `n` を
-    /// 超えうる〔`n` が 2 の冪+1 付近だと最大で概ね `2n` 弱まで〕。両フィールドの
-    /// 要素数は不変条件により常に `n` 以下（`touched` は相異なる `doc_idx` の
-    /// 集合、`visible_hits` は 1 つの posting list 長で抑えられ、いずれも
-    /// コーパス文書数 `n` を超えない）であるため、生成時に容量を `n` へ固定
-    /// すれば以後の `push` で `n` を超えて再確保されることはなく、
-    /// [`SparseIndex::approx_heap_bytes`] が計上する「容量 `n` ぶん」の
-    /// 見積もりと実際の確保量が常に一致する。
+    /// `touched`・`visible_hits` は `Vec::with_capacity(n)` で容量を `n` に固定する。空 `Vec::new()`
+    /// から `push` で成長させると倍々戦略で最終容量が `n` を超えうる（最大で概ね `2n` 弱）。両フィールドの
+    /// 要素数は不変条件により常に `n` 以下のため以後の `push` で再確保されず、
+    /// [`SparseIndex::approx_heap_bytes`] が計上する「容量 `n` ぶん」の見積もりと実確保量が一致する。
     fn new_for(n: usize, classes: usize) -> Self {
         let classes = if classes <= n && n <= MAX_CORPUS_DOCS {
             classes
@@ -1271,18 +1183,18 @@ impl ScoreScratch {
             k1_len_norm: vec![f64::from_bits(LEN_NORM_UNSET_BITS); classes],
             // 相異なる文書長クラス数（`len_classes.len()`）は文書数 `n` を
             // 超えないため、`touched`/`visible_hits` と同じ理由で容量を `n` へ
-            // 固定する（Issue #546 レビュー指摘・PR #565）。
+            // 固定する。
             touched_classes: Vec::with_capacity(classes),
             // `doc_idx` ごとに厳密 1 要素（`n` 個）の世代カウンタ。全要素 `0`
             // 初期化のため `epoch` の初期値 `0` とは呼び出し前の
-            // `wrapping_add(1)` で確実に区別する（codex-review 指摘・PR #565）。
+            // `wrapping_add(1)` で確実に区別する。
             visited_epoch: vec![0; n],
             epoch: 0,
         }
     }
 
     /// `k1_len_norm` を、`touched_classes` に記録された文書長クラスのスロットだけ
-    /// 番兵へ戻すことでクリアする（Issue #546 レビュー指摘・PR #565・Issue #3222）。
+    /// 番兵へ戻すことでクリアする。
     /// 配列全体の埋め直しは `len_classes.len()` に比例するため行わず、実際に
     /// タッチしたクラス集合（`O(M)`）だけを復元する。`touched_classes` は番兵
     /// 以外のスロット集合と 1 対 1 に対応する（書き込みはヒットループの 1 箇所で、
@@ -1388,9 +1300,8 @@ impl SparseIndex {
     /// 不変条件を回復）、`touched`/`visible_hits` は `clear()`（capacity は
     /// 維持し次回確保コストを避ける）。`k1_len_norm` は
     /// [`ScoreScratch::clear_len_norm_cache`] で `touched_classes` に記録された
-    /// スロットのみを番兵へ戻す（Issue #546 レビュー指摘・PR #565・Issue #3222:
-    /// 配列全体の埋め直しは文書長クラス数に比例するため行わない）。プールが [`MAX_SCORE_SCRATCH_POOL`] に
-    /// 達していれば返却せず破棄する（有界プール）。ロックは push のみの短時間
+    /// スロットのみを番兵へ戻す（配列全体の埋め直しは文書長クラス数に比例するため行わない）。
+    /// プールが [`MAX_SCORE_SCRATCH_POOL`] に達していれば返却せず破棄する（有界プール）。ロックは push のみの短時間
     /// 保持。
     fn release_scratch(&self, mut scratch: ScoreScratch) {
         for &doc_idx in &scratch.touched {
@@ -1433,25 +1344,19 @@ impl SparseIndex {
     /// `k1`・`b` を明示してインデックスを構築する。
     ///
     /// `k1`・`b` は構築時に検証する（有限値かつ `k1 >= 0.0`・`b` は `[0.0, 1.0]`）。
-    /// 不正値は `search()` 内で NaN 伝播・ガード節（`if score > 0.0` 等）により
-    /// サイレントな空結果へ落ちてしまい fail-open になるため、ここで拒否して
-    /// fail-closed を保つ（`.claude/rules/coding-rust.md`）。
+    /// 不正値は `search()` 内で NaN 伝播・ガード節（`if score > 0.0` 等）によりサイレントな
+    /// 空結果へ落ちて fail-open になるため、ここで拒否して fail-closed を保つ
+    /// （`.claude/rules/coding-rust.md`）。
     ///
-    /// `docs` はコーパス全体のサイズを制限する 4 段の上限検証を行う
-    /// （`.claude/rules/coding-rust.md`: untrusted 入力の長さは上限検証してから
-    /// 処理する）。文書数が [`MAX_CORPUS_DOCS`] を超える場合は走査に入る前に
-    /// [`SparseError::TooManyDocs`] で拒否し、各文書のバイト長が [`MAX_DOC_BYTES`]
-    /// を超える場合は該当文書の `tokenize()`（アロケーションを伴う）を呼ぶ前に
-    /// [`SparseError::DocTooLong`] で拒否する。[`MAX_DOC_BYTES`]・[`MAX_CORPUS_DOCS`]
-    /// は互いに独立な検証のため、それらの組み合わせだけでは総入力サイズを有界に
-    /// 保てない（[`MAX_CORPUS_BYTES`] のコメント参照）。そのため、これまでに走査した
-    /// 文書のバイト長の累計を `saturating_add` で求め、[`MAX_CORPUS_BYTES`] を超えた時点で
-    /// 該当文書の `tokenize()` を呼ぶ前に [`SparseError::CorpusTooLarge`] で拒否する。
-    /// さらに、バイト長上限は `tokenize()` が生成するトークン数（CJK 入力では
-    /// バイト長に比例しない。[`MAX_CORPUS_TOKENS`] のコメント参照）を直接制限しない
-    /// ため、該当文書の `tokenize()` を呼んだ直後（`term_freq`・`doc_freq` を構築する
-    /// 前）に、それまでのトークン数の累計を `saturating_add` で求め、
-    /// [`MAX_CORPUS_TOKENS`] を超えた時点で [`SparseError::TooManyTokens`] で拒否する。
+    /// `docs` には 4 段の上限検証を課す（untrusted 入力の長さは上限検証してから処理する。
+    /// `.claude/rules/coding-rust.md`）。検証は `tokenize()` の前に行う（トークン数だけは直後・
+    /// `term_freq`/`doc_freq` 構築前）。
+    /// - 文書数が [`MAX_CORPUS_DOCS`] 超: [`SparseError::TooManyDocs`]。
+    /// - 文書のバイト長が [`MAX_DOC_BYTES`] 超: [`SparseError::DocTooLong`]。
+    /// - 走査済みバイト長の累計（`saturating_add`）が [`MAX_CORPUS_BYTES`] 超: [`SparseError::CorpusTooLarge`]
+    ///   （上 2 者は独立で、組み合わせだけでは総入力サイズを有界にできない）。
+    /// - トークン数の累計（`saturating_add`）が [`MAX_CORPUS_TOKENS`] 超: [`SparseError::TooManyTokens`]
+    ///   （バイト長上限は CJK 入力でトークン数を制限しない）。
     pub fn with_params(docs: &[(DocId, &str)], k1: f64, b: f64) -> Result<Self, SparseError> {
         Self::with_params_and_analysis(docs, k1, b, Arc::new(TextAnalysis::default()))
     }
@@ -1696,37 +1601,23 @@ impl SparseIndex {
 
     /// クエリに対する BM25 スコア降順の Top-k を返す。
     ///
-    /// クエリからトークンが 1 つも得られない場合（空文字列・記号のみ等）は空の `Vec` を
-    /// 返す仕様とする（エラーにはしない。決定的な空結果への fail-closed 寄りの挙動）。
-    /// `k == 0` の場合、または `k` がコーパスの文書数を上回る場合もそれぞれ空/全件で
-    /// 決定的に扱う。スコア同点時は `doc_id` 昇順でタイブレークする（再現性確保）。
+    /// クエリからトークンが 1 つも得られない場合（空文字列・記号のみ等）は空の `Vec` を返す
+    /// （エラーにはしない）。`k == 0`、`k` がコーパスの文書数を上回る場合も空/全件で決定的に扱う。
+    /// スコア同点時は `doc_id` 昇順でタイブレークする。
     ///
-    /// 契約: 入力検証（クエリのバイト長・一意語数の上限検証）は `k == 0` の早期 return
-    /// より常に優先される。すなわち `k == 0` であっても、クエリが [`MAX_QUERY_BYTES`]・
-    /// [`MAX_QUERY_TERMS`] を超えていれば空の `Vec` ではなく `Err` を返す（fail-closed の
-    /// 原則を優先し、入力検証の可否が `k` の値に依存しない統一された契約とする）。
-    /// 実装上もバイト長検証 → `tokenize()` → 一意語数検証の全経路を終えてから
-    /// `k == 0` を判定する順序を維持する。
+    /// 契約: 入力検証（クエリのバイト長・一意語数の上限）は `k == 0` の早期 return より常に優先される。
+    /// `k == 0` でも [`MAX_QUERY_BYTES`]・[`MAX_QUERY_TERMS`] を超えるクエリは空の `Vec` ではなく
+    /// `Err` を返す（fail-closed。検証の可否が `k` に依存しない）。実装も、バイト長検証 →
+    /// `tokenize()` → 一意語数検証を終えてから `k == 0` を判定する。
     ///
-    /// 計算量（Issue #390。可視ビットマップ＋posting 走査 1 パス化）: クエリ語の辞書
-    /// lookup（[`TermId`] への写像）を走査に入る前に一度だけ `O(Q)` で行い
-    /// （Issue #388・term インターニング）、その後は文書を線形走査せずクエリ語ごとに
-    /// [`Self::postings`] だけを辿る（[`Self::score_by_postings`]）ため
-    /// `O(Q + Σ_{t∈Q} |postings(t)| + M log k)`（`Σ|postings(t)|`: クエリ語の出現
-    /// 延べ件数、`M`: スコア `> 0` の一致文書数）。クエリの一意語数 `Q` が大きいほど
-    /// 走査対象の posting list 数が増えるため、`Q` が [`MAX_QUERY_TERMS`] を超える
-    /// 場合は走査に入る前に [`SparseError::TooManyQueryTerms`] で拒否する。また
-    /// `tokenize()` はクエリ全体を走査してアロケーションを行うため、一意語数の少ない
-    /// 繰り返し入力（同じ語や区切り文字の反復）でもバイト長に比例したコストがかかる。
-    /// そのためクエリのバイト長が [`MAX_QUERY_BYTES`] を超える場合は、`tokenize()` を
-    /// 呼ぶ前に [`SparseError::QueryTooLong`] で拒否する（両者とも fail-closed。
-    /// `.claude/rules/coding-rust.md`: untrusted 入力の長さは上限検証してから処理する）。
-    /// 上記はスコア計算対象の走査量に関する計算量であり、[`Self::score_by_postings`]
-    /// が使うスコアアキュムレータの確保・ゼロ初期化（`O(N)`。コーパス文書数）は
-    /// 索引の寿命内で 1 回だけ発生し、以降の呼び出しは索引が保持するスクラッチ
-    /// プールを再利用する（Issue #546。詳細は [`Self::score_by_postings`]・
-    /// [`Self::score_pass`] のドキュメンテーションコメントを参照。Issue #390
-    /// レビュー指摘の解消）。
+    /// 計算量: クエリ語の辞書 lookup（[`TermId`] への写像）を走査前に一度だけ `O(Q)` で行い、
+    /// 以降は文書を線形走査せずクエリ語ごとに [`Self::postings`] だけを辿る
+    /// （[`Self::score_by_postings`]）ため `O(Q + Σ_{t∈Q} |postings(t)| + M log k)`
+    /// （`M`: スコア `> 0` の一致文書数）。走査量の増幅を防ぐため、`Q` が [`MAX_QUERY_TERMS`] を
+    /// 超えれば走査前に [`SparseError::TooManyQueryTerms`]、バイト長が [`MAX_QUERY_BYTES`] を超えれば
+    /// `tokenize()` の前に [`SparseError::QueryTooLong`] で拒否する（untrusted 入力の長さは上限検証してから
+    /// 処理する。`.claude/rules/coding-rust.md`）。スコアアキュムレータの `O(N)` 確保は索引の寿命内で
+    /// 1 回で、以降はスクラッチプールを再利用する（[`Self::score_by_postings`]・[`Self::score_pass`] 参照）。
     pub fn search(&self, query: &str, k: usize) -> Result<Vec<ScoredDoc>, SparseError> {
         // アロケーションを伴う `tokenize()` を呼ぶ前に、バイト長（`str::len()`。文字列を
         // 走査しない `O(1)` 操作）で untrusted なクエリを検証する。一意語数の検証
@@ -1763,15 +1654,13 @@ impl SparseIndex {
             return Ok(Vec::new());
         }
 
-        // クエリ語を辞書で `TermId` へ写像する（Issue #388・term インターニング）。
-        // `unique_terms`（`String` 辞書順）の走査順をそのまま保つ `Vec<TermId>` を
-        // 作ることで、下記スコア加算のループ順序＝f64 の加算順が旧実装（`BTreeMap<String,_>`
-        // を辞書順走査）とビット一致する（スコアのビット一致は本モジュールの不変条件。
+        // クエリ語を辞書で `TermId` へ写像する。`unique_terms`（`String` 辞書順）の走査順を
+        // そのまま保つ `Vec<TermId>` にすることで、下記スコア加算のループ順序＝f64 の加算順が
+        // 辞書順に固定される（スコアのビット一致は本モジュールの不変条件。
         // `make bench-hybrid-profile` の `replica_matches_real` 完全一致検証・
         // `sparse_cache_recall.rs` の cold/hot 等価性・Recall ゲート層 A の固定値
         // アサーションが依存する）。辞書に存在しない語（未知語）はここで除外する
-        // （旧実装では全文書で `term_freq.get` が miss して `continue` していたのと
-        // 加算結果は同一であり、フィルタ後にコーパス側で改めて miss 判定する必要はない）。
+        // （どの文書の加算にも寄与せず、コーパス側で改めて miss 判定する必要はない）。
         let query_ids: Vec<TermId> = unique_terms
             .keys()
             .filter_map(|t| self.terms.lookup(t))
@@ -1795,42 +1684,28 @@ impl SparseIndex {
         ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
     }
 
-    /// [`Self::search`] の可視性縮約版（Issue #36 codex-review P0 指摘対応）。
+    /// [`Self::search`] の可視性縮約版。
     ///
-    /// `search()` は文書数（N）・逆文書頻度（df）をインデックス全体（構築時の
-    /// コーパス全体）から計算するため、呼び出し元が結果を `visible_ids` で事後
-    /// フィルタするだけでは (a) `visible_ids` 外の文書が Top-k のヒープ選出枠
-    /// （`k` 件のプール）を占有して可視文書を押し出す、(b) `doc_count`/`doc_freq`
-    /// を通じて可視集合外の文書の内容・存在が可視文書の IDF・順位へ影響する、
-    /// という 2 つの経路でテナント境界（RLS 相当）を弱める。件数・順位の違いから
-    /// 他テナントの存在情報を推測できてしまうため、事後フィルタでは防げない
-    /// （統計計算・候補選出そのものを可視集合へ限定する必要がある）。
+    /// `search()` は文書数（N）・逆文書頻度（df）をインデックス全体から計算するため、結果を
+    /// `visible_ids` で事後フィルタするだけでは (a) `visible_ids` 外の文書が Top-k のヒープ選出枠を
+    /// 占有して可視文書を押し出す、(b) `doc_count`/`doc_freq` を通じて可視集合外の文書の内容・存在が
+    /// 可視文書の IDF・順位へ影響する、という 2 経路でテナント境界（RLS 相当）を弱める（件数・順位の
+    /// 違いから他テナントの存在情報を推測できる）。統計計算・候補選出そのものを可視集合へ限定する
+    /// 必要がある。
     ///
-    /// 本メソッドは統計（文書数・平均文書長・df）と Top-k のヒープ選出の両方を
-    /// `visible_ids` に含まれる文書だけへ限定して計算し直す（Issue #390。可視
-    /// ビットマップ [`VisibleBitmap`] へ縮約したうえで [`Self::score_by_postings`]
-    /// を [`ScoreScope::Visible`] で呼び、`self.doc_count`/`self.avg_doc_len`/
-    /// `self.doc_freq`〔インデックス全体の統計〕を一切参照しない）。`visible_ids` に
-    /// 含まれるがインデックス構築時のコーパスに存在しない id は無視する
-    /// （該当文書が単に存在しないものとして扱うだけであり、可視性判定そのものを
-    /// 緩めるものではない。可視性判定自体は `visible_ids` を渡す呼び出し元
-    /// （`hybrid.rs::hybrid_search`）の責務のまま変わらない）。
+    /// 本メソッドは統計（文書数・平均文書長・df）と Top-k の選出の両方を `visible_ids` に含まれる
+    /// 文書だけへ限定して計算し直す（可視ビットマップ [`VisibleBitmap`] へ縮約して
+    /// [`Self::score_by_postings`] を [`ScoreScope::Visible`] で呼び、`self.doc_count`/
+    /// `self.avg_doc_len`/`self.doc_freq` を一切参照しない）。`visible_ids` にあるが構築時の
+    /// コーパスに無い id は無視する（可視性判定を緩めるものではなく、判定自体は `visible_ids` を渡す
+    /// 呼び出し元 `hybrid.rs::hybrid_search` の責務）。
     ///
-    /// クエリのバイト長・一意語数検証、`k == 0`・無トークンクエリでの空結果、
-    /// 同点 `doc_id` 昇順のタイブレークといった契約は [`Self::search`] と同一。
-    ///
-    /// 計算量（Issue #390）: [`VisibleBitmap::build`] が可視集合を `doc_idx`
-    /// ビットマップへ変換する `O(|visible_ids|)` に加え、[`Self::score_by_postings`]
-    /// がクエリ語ごとに [`Self::postings`] を辿って可視ビットで絞り込むため
-    /// `O(|visible_ids| + Σ_{t∈Q} |postings(t)| + M log k)`（[`Self::search`] の
-    /// 計算量コメント参照）。可視集合の大きさに関わらずビットマップの確保量は
-    /// インデックス側の文書数（[`MAX_CORPUS_DOCS`] 以下）で有界。
-    /// [`Self::score_by_postings`] のスコアアキュムレータ確保・ゼロ初期化
-    /// （`O(N)`）は索引の寿命内で 1 回だけ発生し、以降の呼び出しは索引が保持する
-    /// スクラッチプールを再利用する（Issue #546）ため、`search_within` が hybrid
-    /// の疎側再取得ループから 1 クエリあたり複数回呼ばれても（Issue #387）
-    /// この確保は繰り返し発生しない（詳細は同メソッド・[`Self::score_pass`] の
-    /// ドキュメンテーションコメント参照。Issue #390 レビュー指摘の解消）。
+    /// クエリのバイト長・一意語数検証、`k == 0`・無トークンクエリでの空結果、同点 `doc_id` 昇順の
+    /// タイブレークは [`Self::search`] と同一。計算量は
+    /// `O(|visible_ids| + Σ_{t∈Q} |postings(t)| + M log k)`（ビットマップの確保量は可視集合の大きさに
+    /// 関わらずインデックス側の文書数〔[`MAX_CORPUS_DOCS`] 以下〕で有界）。スコアアキュムレータの
+    /// `O(N)` 確保は索引の寿命内で 1 回で、hybrid の疎側再取得ループから複数回呼ばれても繰り返さない
+    /// （[`Self::score_pass`] 参照）。
     pub fn search_within(
         &self,
         query: &str,
@@ -1890,29 +1765,19 @@ impl SparseIndex {
         Ok(self.score_by_postings(&query_ids, ScoreScope::Visible(&bitmap), k))
     }
 
-    /// [`Self::search_within`] の「スコアリングと Top-k 選出を分離した」版
-    /// （Issue #392）。呼び出し元が渡す `k` に対して 1 回限りの Top-k を返す
-    /// `search_within` とは異なり、本メソッドは可視集合に縮約したスコア
-    /// `> 0` の全候補を 1 回のスコア計算（[`Self::score_pass`]）で確定させた
-    /// [`SparseScored`] を返し、呼び出し元は [`SparseScored::top`] を複数回
-    /// 呼んで `k` を伸ばしながら Top-k を切り出せる。
+    /// [`Self::search_within`] の「スコアリングと Top-k 選出を分離した」版。可視集合に縮約した
+    /// スコア `> 0` の全候補を 1 回のスコア計算（[`Self::score_pass`]）で確定させた
+    /// [`SparseScored`] を返し、呼び出し元は [`SparseScored::top`] を複数回呼んで `k` を伸ばしながら
+    /// Top-k を切り出せる。
     ///
-    /// `hybrid.rs::sparse_refetch_loop`（疎側再取得ループ。境界の同点グループ
-    /// 完全化のため `fetch_k` を倍増させながら同じクエリを再評価する）向けの
-    /// 最適化であり、`search_within` を単体で使う既存の呼び出し元
-    /// （`tests/hybrid.rs` の独立オラクル等）はそのまま `search_within` を
-    /// 使い続けられる（両者は別経路のまま残し、出力の一致は単体テストで
-    /// 固定する。両経路とも [`Self::score_pass`] を共有するため、ロジックの
-    /// 二重実装ではない）。
+    /// `hybrid.rs::sparse_refetch_loop`（境界の同点グループ完全化のため `fetch_k` を倍増させて同じ
+    /// クエリを再評価する疎側再取得ループ）向け。`search_within` とは別経路のまま残し（出力の一致は
+    /// 単体テストで固定）、両者とも [`Self::score_pass`] を共有する。
     ///
-    /// 入力検証（クエリのバイト長・一意語数上限）・空結果ケース
-    /// （無トークンクエリ・空可視集合）・RLS 相当のテナント境界縮約契約
-    /// （統計母数・候補選出を `visible_ids` へ限定し、インデックス全体の
-    /// `self.doc_count`/`self.avg_doc_len`/`self.doc_freq` を参照しない）は
-    /// [`Self::search_within`] と同一（同メソッドのドキュメンテーション
-    /// コメント参照）。`k == 0` 判定は本メソッドには存在しない
-    /// （`k` を受け取らないため。[`SparseScored::top`] 側が `k == 0` を
-    /// 空 `Vec` として扱う）。
+    /// 入力検証・空結果ケース（無トークンクエリ・空可視集合）・テナント境界縮約契約（統計母数・
+    /// 候補選出を `visible_ids` へ限定し、インデックス全体の `self.doc_count`/`self.avg_doc_len`/
+    /// `self.doc_freq` を参照しない）は [`Self::search_within`] と同一。`k == 0` 判定は本メソッドに
+    /// 無く（`k` を受け取らない）、[`SparseScored::top`] 側が `k == 0` を空 `Vec` として扱う。
     pub fn score_within(
         &self,
         query: &str,
@@ -2055,54 +1920,27 @@ impl SparseIndex {
         })
     }
 
-    /// `search`/`search_within` が共有する 1 パススコアリングコア（Issue #390。
-    /// 旧実装は可視部分集合へ縮約した文書配列を全件線形走査し、クエリ語ごとに
-    /// 各文書の `term_freq` を二分探索していたが、本関数はクエリ語ごとに
+    /// `search`/`search_within` が共有する 1 パススコアリングコア。クエリ語ごとに
     /// [`Self::postings`]（該当語が実際に出現する文書だけの一覧）だけを辿る。
     ///
-    /// `scope` が [`ScoreScope::All`] なら `search()`（インデックス全体を母数）、
-    /// [`ScoreScope::Visible`] なら `search_within()`（可視ビットマップに縮約した
-    /// 部分集合を母数。RLS 相当のテナント境界縮約契約）として振る舞う。
-    ///
-    /// スコアのビット一致契約: 文書ごとの加算順は「クエリ語の辞書順・その文書に
-    /// 実際に出現した語のみ」であり、これは旧実装（文書を外側ループ・クエリ語を
-    /// 内側ループで辞書順走査）と同一の加算列になるため f64 の結果はビット一致
-    /// する（`query_ids` は呼び出し元で辞書順に構築済み。本関数はクエリ語を
-    /// 外側ループにするが、各文書のアキュムレータへは term 発生順に足し込むため、
-    /// 1 文書内で見た加算順序自体は変わらない）。
-    ///
-    /// 計算量（Issue #390 レビュー指摘・Issue #546 で解消）: 走査そのものは
-    /// `postings`/可視ビットマップだけを辿るため `search`/`search_within` の
-    /// ドキュメンテーションコメントが述べる `O(Q + Σ|postings(t)| + M log k)` に
-    /// 従う。`acc`（doc_idx を添字とするスコアアキュムレータ）はコーパス全体の
-    /// 文書数 `N`（`self.doc_ids.len()`）で確保・ゼロ初期化する必要があるが、
-    /// これは索引の寿命内で 1 回だけ発生する（[`SparseIndex::score_pass`] が
-    /// `&self`（非 `&mut self`）シグネチャを維持したまま索引が保持する有界
-    /// スクラッチプール〔[`ScoreScratch`]〕を呼び出し間で使い回し、`touched` で
-    /// タッチ済み要素のみをゼロ戻しして返却する）。`search_within` は hybrid の
-    /// 疎側再取得ループから 1 クエリあたり複数回呼ばれる（Issue #387）が、
-    /// 2 回目以降の呼び出しでは `O(N)` の確保・ゼロ初期化は発生しない。詳細・
-    /// 設計判断は [`SparseIndex::scratch_pool`] のドキュメンテーションコメント・
-    /// `docs/design/hybrid-rrf-latency-breakdown.md`「Issue #546」節を参照
-    /// （旧来の申し送り〔Issue #390 レビュー指摘・#392 領域〕はこの Issue で
-    /// 解消した）。
-    ///
-    /// BM25 文書長正規化項のテーブル化・Top-k 選出方式（Issue #391。テーブル化を
-    /// 遅延キャッシュ方式へ改めた経緯は PR #426 の codex-review 指摘参照）:
-    /// ヒットごとの `len_norm`（`1-b+b*doc_len/avgdl` 由来の `k1 * len_norm`）は
-    /// クエリ内で `avgdl`（母数 `n`／`avg_doc_len`。[`ScoreScope`] により変わる）が
-    /// 確定した後は文書長のみに依存するため、文書長クラス（[`Self::len_classes`]）
-    /// ごとに実際にヒットループでタッチした時点で 1 回だけ計算し、クラス添字の配列へ
-    /// キャッシュする（tantivy の fieldnorm 量子化に相当。ただし本実装はロッシー
-    /// 量子化をせず「相異なる文書長 = クラス」の厳密写像とする。式・演算順は旧来の
-    /// インライン計算と完全に同一であるため `denominator` は旧実装とビット一致
-    /// する）。`len_classes` 全体を走査前に事前構築する方式では実際にヒットする
-    /// クラス数（<= M）に関わらず `len_classes.len()`（最悪 `O(N)`）分の計算が
-    /// 毎クエリ発生し、選択性の高いクエリで本関数の計算量契約から外れるため、
-    /// 遅延計算へ変更した。Top-k 選出は [`TopKSelector`]（2k バッファ＋
-    /// `select_nth_unstable_by`）を使う。いずれも `Candidate` の全順序によって
-    /// 出力集合・順序が一意に決まるため、旧実装（インライン計算＋
-    /// `BinaryHeap<Reverse<Candidate>>`）とは出力がビット一致・集合一致する。
+    /// - `scope`: [`ScoreScope::All`] は `search()`（インデックス全体を母数）、
+    ///   [`ScoreScope::Visible`] は `search_within()`（可視ビットマップに縮約した部分集合を
+    ///   母数。RLS 相当のテナント境界縮約契約）。
+    /// - スコアのビット一致: 文書ごとの加算順は「クエリ語の辞書順・その文書に実際に出現した
+    ///   語のみ」（`query_ids` は呼び出し元で辞書順に構築済み。クエリ語を外側ループにしても
+    ///   1 文書内の加算順は変わらない）で、f64 の結果が決定的になる。
+    /// - 計算量: `O(Q + Σ|postings(t)| + M log k)`。`acc`（doc_idx を添字とするアキュムレータ）の
+    ///   `O(N)` 確保・ゼロ初期化は索引の寿命内で 1 回だけで、[`SparseIndex::score_pass`] が索引保持の
+    ///   有界スクラッチプール（[`ScoreScratch`]）を使い回し、`touched` のタッチ済み要素だけをゼロ戻し
+    ///   する（`search_within` は hybrid の疎側再取得ループから複数回呼ばれる）。設計は
+    ///   [`SparseIndex::scratch_pool`]・`docs/design/hybrid-rrf-latency-breakdown.md` 参照。
+    /// - 文書長正規化項: ヒットごとの `k1 * len_norm`（`1-b+b*doc_len/avgdl` 由来）は `avgdl`
+    ///   （母数 `n`／`avg_doc_len`。[`ScoreScope`] により変わる）の確定後は文書長のみに依存するため、
+    ///   文書長クラス（[`Self::len_classes`]。量子化しない「相異なる文書長 = クラス」の厳密写像）ごとに
+    ///   ヒットループでタッチした時点で 1 回だけ計算してキャッシュする。事前構築だと選択性の高い
+    ///   クエリでも最悪 `O(N)` かかり、上記の計算量契約から外れる。
+    /// - Top-k 選出は [`TopKSelector`]（2k バッファ＋`select_nth_unstable_by`）。`Candidate` の
+    ///   全順序により出力集合・順序が一意に決まる。
     fn score_by_postings(
         &self,
         query_ids: &[TermId],
@@ -2167,54 +2005,30 @@ impl SparseIndex {
             }
         };
 
-        // 索引の寿命内で使い回すスクラッチを取り出す（Issue #546）。
-        // [`Self::acquire_scratch`]/[`Self::release_scratch`] の不変条件により
-        // `acc` は全要素 `0.0`・`touched`/`visible_hits` は空・`k1_len_norm` は
-        // 全要素番兵の状態で渡ってくるが、防御的に（呼び出し元・プール実装の変更に対する
-        // 縮退耐性として）ここでも軽量なフィールド（`touched`/`visible_hits`/
-        // `k1_len_norm`。全要素走査を要する `acc` は対象外）を明示的に
-        // クリアし、母数の異なる前回パスの値が混入しないことを構造的に保証する
-        // （テナント縮約契約〔RLS 相当〕を壊さないための多重防御）。
-        // `k1_len_norm` は全体の埋め直しではなく
-        // [`ScoreScratch::clear_len_norm_cache`]（`touched_classes` に記録した
-        // スロットのみ番兵へ復元）を使う（Issue #546 レビュー指摘・PR #565・
-        // Issue #3222: この防御的クリアはパス毎に必ず実行されるため、配列全体の
-        // 走査では文書長クラス数に比例するコストを毎クエリ払ってしまう）。
+        // 索引の寿命内で使い回すスクラッチを取り出す。`acquire_scratch`/`release_scratch` の不変条件で
+        // `acc` は全要素 `0.0`・他は空・`k1_len_norm` は全要素番兵だが、母数の異なる前回パスの値が混入
+        // しない（RLS 相当のテナント縮約契約）よう、軽量なフィールドはここでも防御的にクリアする
+        // （全要素走査を要する `acc` は対象外）。`k1_len_norm` は `clear_len_norm_cache`
+        // （`touched_classes` のスロットだけ復元）で、文書長クラス数に比例するコストを毎クエリ払わない。
         let mut scratch = self.acquire_scratch();
         scratch.touched.clear();
         scratch.visible_hits.clear();
         scratch.clear_len_norm_cache();
 
-        // BM25 の `k1 * (k1+1)` 側の定数。
-        // 文書長クラス別 `k1 * len_norm` テーブル値はクエリ内で `avgdl` が確定した
-        // 後は文書長のみに依存するため以前は `len_classes` 全体を走査して事前構築
-        // していたが（Issue #391）、これは実際にヒットする文書長クラス数（<= M）に
-        // 関わらず `len_classes.len()`（コーパス中の相異なる文書長数。最悪 `O(N)`）
-        // 分の計算を常に行ってしまい、選択性の高いクエリで `search`/`search_within`
-        // の `O(Q + Σ|postings(t)| + M log k)` 契約から外れるという codex-review
-        // 指摘（PR #426）に対応し、ヒットループ内で実際にタッチしたクラスのみを
-        // 遅延計算してキャッシュする方式へ変更した。式・演算順（`k1_len_norm[c]`
-        // は旧実装の `self.k1 * len_norm` と同一算出）は不変のため `denominator` は
-        // 引き続きビット一致する。配列スロットの値は決定的に定まる（`class` →
-        // 一意な `f64`）ためスコア自体の決定性に影響しない。
+        // BM25 の `k1 * (k1+1)` 側の定数。文書長クラス別の `k1 * len_norm` は `avgdl` の確定後は文書長
+        // のみに依存する。`len_classes` 全体を事前構築するとヒットしたクラス数（<= M）に関わらず最悪
+        // `O(N)` かかり `O(Q + Σ|postings(t)| + M log k)` 契約から外れるため、ヒットループでタッチした
+        // クラスだけを遅延計算してキャッシュする（スロット値は `class` から決定的に定まる）。
         let k1_plus_1 = params.k1 + 1.0;
 
-        // `doc_idx` を添字とするスコアアキュムレータ（f64。ビット一致契約のため
-        // f32 化はしない）。`idf`・分子は数学的には常に正で `denominator > 0.0`
-        // ガードを満たす限り各項の加算は正の寄与を持つ想定だったが（Issue #390
-        // 設計判断）、極端な BM25 パラメータでは寄与が `0.0` へ丸め込まれ得る
-        // ため（[`ScoreScratch::visited_epoch`] ドキュメンテーションコメント
-        // 参照。codex-review 指摘・PR #565）、`touched` への記録要否は
-        // `acc[idx] == 0.0` ではなく `visited_epoch` の世代比較で判定する。
-        // これにより `touched` へ初めて触れた doc_idx だけを記録し、最終的な
-        // Top-k 選出をヒットした文書（`M` 件）だけへ限定する。
+        // `doc_idx` を添字とするスコアアキュムレータ（f64。ビット一致契約のため f32 化しない）。
+        // 極端な BM25 パラメータでは加算の寄与が `0.0` へ丸め込まれ得るため
+        // （[`ScoreScratch::visited_epoch`] 参照）、`touched` への記録要否は `acc[idx] == 0.0` ではなく
+        // `visited_epoch` の世代比較で判定する。これにより Top-k 選出をヒットした文書（`M` 件）へ限定する。
         //
-        // 索引の寿命内で使い回すスクラッチ（[`ScoreScratch`]。Issue #546）の
-        // フィールドを直接使う。取り出した時点で全要素 `0.0`（Issue #390 の
-        // 不変条件と同一）であり、以前は呼び出しのたびに `vec![0.0; N]` で
-        // 新規確保・ゼロ初期化していた（`O(N)`）ものを、索引と同寿命のバッファ
-        // 再利用へ置換した（詳細は [`SparseIndex::scratch_pool`] のドキュメント
-        // コメント参照）。
+        // 索引と同寿命のスクラッチ（[`ScoreScratch`]）のフィールドを直接使う。取り出した時点で全要素
+        // `0.0` のため、呼び出しごとの `vec![0.0; N]` 確保（`O(N)`）を避けられる
+        // （[`SparseIndex::scratch_pool`] 参照）。
         let ScoreScratch {
             acc,
             touched,
@@ -2225,11 +2039,9 @@ impl SparseIndex {
             epoch,
         } = &mut scratch;
 
-        // このパス専用の世代へ進める（[`ScoreScratch::visited_epoch`]
-        // ドキュメンテーションコメント参照。codex-review 指摘・PR #565）。
-        // `wrapping_add` により `u64` を使い切っても panic せず次の世代へ
-        // 循環する（到達しない分岐だが `.claude/rules/coding-rust.md` の
-        // 整数演算規約に従い明示する）。
+        // このパス専用の世代へ進める（[`ScoreScratch::visited_epoch`] 参照）。`wrapping_add` により
+        // `u64` を使い切っても panic せず循環する（到達しない分岐だが、整数演算規約
+        // `.claude/rules/coding-rust.md` に従い明示する）。
         *epoch = epoch.wrapping_add(1);
         let current_epoch = *epoch;
 
@@ -2267,11 +2079,10 @@ impl SparseIndex {
                 let Some(&len) = self.len_classes.get(class as usize) else {
                     continue;
                 };
-                // 文書長クラス添字の配列スロットが番兵のときだけ計算して書き込み、
-                // その場で `touched_classes` へ記録する（Issue #546 レビュー指摘・
-                // PR #565・Issue #3222）。`touched_classes` が番兵以外のスロット
-                // 集合と 1 対 1 に対応するのはこの 1 箇所だけが書き込み経路で
-                // あるため。範囲外は fail-closed で当該ヒットを棄却する。
+                // 文書長クラス添字の配列スロットが番兵のときだけ計算して書き込み、その場で
+                // `touched_classes` へ記録する（書き込み経路がこの 1 箇所だけなので、
+                // `touched_classes` が番兵以外のスロット集合と 1 対 1 に対応する）。
+                // 範囲外は fail-closed で当該ヒットを棄却する。
                 let Some(slot) = k1_len_norm.get_mut(class as usize) else {
                     continue;
                 };
@@ -2296,17 +2107,12 @@ impl SparseIndex {
                     let Some(slot) = acc.get_mut(idx) else {
                         continue;
                     };
-                    // `touched` への記録要否は `acc[idx] == 0.0` の値そのものでは
-                    // なく `visited_epoch` の世代比較で判定する（codex-review
-                    // 指摘・PR #565。[`ScoreScratch::visited_epoch`] ドキュメン
-                    // テーションコメント参照）。`idf * (numerator / denominator)`
-                    // は数学的には常に正だが、極端な BM25 パラメータ
-                    // （`k1` が桁あふれを起こす有限値等）では `denominator` が
-                    // `f64::INFINITY` に発散し寄与が `0.0` へ丸め込まれ得るため、
-                    // `*slot == 0.0` を「未加算」の代理指標として使うと同一
-                    // `doc_idx` が複数回 `touched` へ積まれ、`n` を超えて
-                    // 再確保され得る。`visited_epoch` は `acc` の値に依存せず
-                    // `doc_idx` ごとに厳密 1 回だけ記録するためこれを防ぐ。
+                    // `touched` への記録要否は `acc[idx] == 0.0` ではなく `visited_epoch` の世代比較で
+                    // 判定する（[`ScoreScratch::visited_epoch`] 参照）。極端な BM25 パラメータ
+                    // （`k1` が桁あふれする有限値等）では `denominator` が `f64::INFINITY` に発散して
+                    // 寄与が `0.0` へ丸め込まれ、`*slot == 0.0` を「未加算」の代理にすると同一
+                    // `doc_idx` が複数回 `touched` へ積まれて `n` を超えて再確保され得る。
+                    // `visited_epoch` は `doc_idx` ごとに厳密 1 回だけ記録する。
                     let Some(epoch_slot) = visited_epoch.get_mut(idx) else {
                         continue;
                     };
@@ -2325,15 +2131,11 @@ impl SparseIndex {
         }
     }
 
-    /// `HashMap` の 1 エントリあたりのアロケータ管理領域・制御バイト分の概算
-    /// オーバーヘッド（Issue #357 レビュー指摘対応・codex-review P1:
-    /// [`Self::approx_heap_bytes`] が文字列長・キー/値サイズしか加算せず
-    /// `MAX_SPARSE_CACHE_TOTAL_BYTES` の DoS 防御を過少計上で回避できた問題への
-    /// 対応。本関数はそもそも「厳密なメモリ計測ではなく DoS 対策のための粗い
-    /// 上限判定用」（下記コメント）のため、実確保量を下回らないよう安全側に
-    /// 保守的な固定値を使う。`terms`（[`TermDictionary`]）・`id_index`
-    /// （Issue #389 で `BTreeMap` から `HashMap` へ置換）双方の `HashMap` に
-    /// 共用する）。
+    /// `HashMap` の 1 エントリあたりのアロケータ管理領域・制御バイト分の概算オーバーヘッド。
+    /// [`Self::approx_heap_bytes`] が文字列長・キー/値サイズしか加算しないと
+    /// `MAX_SPARSE_CACHE_TOTAL_BYTES` の DoS 防御を過少計上で回避できるため加算する。厳密な
+    /// メモリ計測ではなく DoS 対策の粗い上限判定用で、実確保量を下回らないよう安全側に保守的な
+    /// 固定値を使う。`terms`（[`TermDictionary`]）・`id_index` 双方の `HashMap` に共用する。
     const HASHMAP_ENTRY_OVERHEAD_BYTES: usize = 48;
 
     /// この `SparseIndex` が保持するヒープ確保分の概算バイト量（Issue #357・
@@ -2418,26 +2220,16 @@ impl SparseIndex {
             .doc_len_class
             .capacity()
             .saturating_mul(std::mem::size_of::<u32>());
-        // スクラッチプール（[`ScoreScratch`]・Issue #546）の**決定的な上限値**を
-        // 加算する。実際のプール充填率（プールが空・部分充填・満杯のいずれか）に
-        // 依存させず、常に [`MAX_SCORE_SCRATCH_POOL`] 本ぶんの最悪確保量を計上する
-        // ことで、`SparseIndexCache::insert`（`sql/sparse_cache.rs`・Issue #357）が
-        // 挿入時点で 1 回だけ評価する容量判定（`MAX_SPARSE_CACHE_TOTAL_BYTES`）が
-        // 実確保量を下回らないようにする（Issue #357 レビュー指摘・codex-review P1:
-        // 過少計上によるこの容量判定の回避を防ぐ、という本関数の既存方針を踏襲）。
-        // 1 本あたり: `acc`（`Vec<f64>`。長さ `N`）・`touched`/`visible_hits`/
-        // `touched_classes` の容量（[`ScoreScratch::new_for`] が `Vec::
-        // with_capacity(N)` で `N` に固定するため実確保量と一致する。Issue #546
-        // レビュー指摘・PR #565: 以前は空 `Vec::new()` から `push` で育てており、
-        // 標準ライブラリの倍々戦略により最終容量が `N` を超えうる〔`N` が
-        // 2 の冪+1 付近だと最大で概ね `2N` 弱まで〕過小計上の余地があった）・
-        // `visited_epoch`（8）・`k1_len_norm`（`Vec<f64>`。長さ =
-        // `len_classes.len()` で `new_for` が確保前に固定する。Issue #3222）。
-        // `N = MAX_CORPUS_DOCS`（100,000）・全文書長が相異なる最悪ケースで
-        // 1 本あたり概算 (8 + 4 + 8 + 4 + 8 + 8) × 100,000 ≈ 4.0 MB、
-        // `MAX_SCORE_SCRATCH_POOL`（4 本）で約 16 MB／索引。
-        // `MAX_SPARSE_CACHE_TOTAL_BYTES`（= `MAX_ARENA_TOTAL_BYTES` = 1 GiB）に
-        // 対し十分小さい桁に収まる。
+        // スクラッチプール（[`ScoreScratch`]）の**決定的な上限値**を加算する。実際の充填率に
+        // 依存させず常に [`MAX_SCORE_SCRATCH_POOL`] 本ぶんの最悪確保量を計上し、
+        // `SparseIndexCache::insert`（`sql/sparse_cache.rs`）が挿入時に 1 回だけ評価する容量判定
+        // （`MAX_SPARSE_CACHE_TOTAL_BYTES`）が実確保量を下回らないようにする（過少計上による回避の防止）。
+        // 1 本あたり: `acc`（`Vec<f64>`。長さ `N`）・`touched`/`visible_hits`/`touched_classes` の容量
+        // （[`ScoreScratch::new_for`] が `Vec::with_capacity(N)` で `N` に固定するため実確保量と一致）・
+        // `visited_epoch`（8）・`k1_len_norm`（`Vec<f64>`。長さ = `len_classes.len()`）。
+        // `N = MAX_CORPUS_DOCS`（100,000）・全文書長が相異なる最悪ケースで 1 本あたり概算
+        // (8 + 4 + 8 + 4 + 8 + 8) × 100,000 ≈ 4.0 MB、`MAX_SCORE_SCRATCH_POOL`（4 本）で約 16 MB／索引。
+        // `MAX_SPARSE_CACHE_TOTAL_BYTES`（= `MAX_ARENA_TOTAL_BYTES` = 1 GiB）に対し十分小さい。
         let n = self.doc_ids.len();
         let scratch_acc = n.saturating_mul(std::mem::size_of::<f64>());
         let scratch_touched = n.saturating_mul(std::mem::size_of::<u32>());
@@ -2447,9 +2239,8 @@ impl SparseIndex {
             .len()
             .min(n)
             .saturating_mul(std::mem::size_of::<u32>());
-        // `touched` への重複記録防止用の世代カウンタ（[`ScoreScratch::
-        // visited_epoch`]。codex-review 指摘・PR #565）。`touched` と同じ `n`
-        // 要素だが `u64` のため 1 要素あたり 8 バイト。
+        // `touched` への重複記録防止用の世代カウンタ（[`ScoreScratch::visited_epoch`]）。
+        // `touched` と同じ `n` 要素だが `u64` のため 1 要素あたり 8 バイト。
         let scratch_visited_epoch = n.saturating_mul(std::mem::size_of::<u64>());
         let scratch_len_norm_cache = self
             .len_classes
@@ -3068,7 +2859,7 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    // --- search_within（Issue #36 codex-review P0 指摘対応: テナント境界縮約） ---
+    // --- search_within（テナント境界縮約） ---
 
     #[test]
     fn search_within_excludes_invisible_docs_from_pool_occupation() {
@@ -3083,7 +2874,7 @@ mod tests {
         ];
         let idx = SparseIndex::build(&docs).expect("build ok");
 
-        // 旧実装が脆弱だったことの回帰確認: `search()` は k=1 で不可視の id=3 だけを
+        // 事後フィルタでは防げないことの回帰確認: `search()` は k=1 で不可視の id=3 だけを
         // 返す（呼び出し元がこれを可視集合で事後フィルタすると空になり、可視文書
         // id=1・id=2 のどちらも返せない）。
         let legacy = idx.search("cat", 1).expect("search ok");
@@ -3458,8 +3249,7 @@ mod tests {
         );
     }
 
-    // --- `validate_query_bounds`（`search`/`search_within` 呼び出し前の単独検証。
-    //     codex-review P1 指摘対応、PR #266） ---
+    // --- `validate_query_bounds`（`search`/`search_within` 呼び出し前の単独検証） ---
 
     #[test]
     fn validate_query_bounds_accepts_query_within_limits() {
@@ -3776,19 +3566,15 @@ mod tests {
 
     #[test]
     fn extreme_bm25_params_do_not_duplicate_touched_or_grow_scratch_beyond_corpus_size() {
-        // codex-review 指摘（Issue #546・PR #565）: `k1` に桁あふれを起こす
-        // 極端な有限値（`b=1.0` かつ文書長 > 平均文書長で `kln` が
-        // `f64::INFINITY` へ発散する組み合わせ）を渡すと、`idf * (numerator /
-        // denominator)` が `0.0` へ丸め込まれ、「`acc[idx] == 0.0` ⇔ 未加算」
-        // という旧来の判定方法が崩れる。この場合でも `touched`（延いては
-        // 索引の寿命内で使い回すスクラッチプールが保持する容量）が文書数
-        // `n` を超えて成長しない（`visited_epoch` による分離。[`ScoreScratch::
-        // visited_epoch`] 参照）ことと、Top-k 出力に同一 `doc_id` の重複が
-        // 生じないことを固定する。
+        // `k1` に桁あふれを起こす極端な有限値（`b=1.0` かつ文書長 > 平均文書長で `kln` が
+        // `f64::INFINITY` へ発散する組み合わせ）を渡すと、`idf * (numerator / denominator)` が
+        // `0.0` へ丸め込まれ、「`acc[idx] == 0.0` ⇔ 未加算」という判定が崩れる。この場合でも
+        // `touched`（延いてはスクラッチプールが保持する容量）が文書数 `n` を超えて成長しない
+        // （`visited_epoch` による分離。[`ScoreScratch::visited_epoch`] 参照）ことと、Top-k 出力に
+        // 同一 `doc_id` の重複が生じないことを固定する。
         let docs: Vec<(DocId, &str)> = vec![
             // 複数の相異なるクエリ語すべてが同一文書にヒットする構成
-            // （旧実装ではこの文書の doc_idx が touched へ語数分だけ重複
-            // push され得た）。
+            // （`touched` へ語数分だけ重複 push され得る構成）。
             (1, "alpha beta gamma delta epsilon zeta eta theta"),
             (2, "alpha"),
         ];
@@ -4069,11 +3855,10 @@ mod tests {
         let refs: Vec<(DocId, &str)> = corpus.iter().map(|(id, s)| (*id, s.as_str())).collect();
         let idx = SparseIndex::build(&refs).unwrap();
 
-        // 総 posting 数 == Σ 各文書の一意語数（双方向の突合の前提。旧実装〔`DocEntry`
-        // 経由〕の同名アサーションと同じ独立したグローバル件数チェックを維持する。
-        // これが無いと「余分な posting が 1 件混入し `doc_freq` も同時にズレる」
+        // 総 posting 数 == Σ 各文書の一意語数（双方向の突合の前提となる独立したグローバル
+        // 件数チェック）。これが無いと「余分な posting が 1 件混入し `doc_freq` も同時にズレる」
         // ような build のバグを、後段の per-term 突合だけでは検出できない
-        // （advisor 指摘。テスト弱体化の防止・`.claude/rules/coding-rust.md`）。
+        // （テスト弱体化の防止・`.claude/rules/coding-rust.md`）。
         let mut total_expected_tf_entries: usize = 0;
         for &(doc_id, text) in &refs {
             let doc_idx = *idx.id_index.get(&doc_id).unwrap() as u32;
@@ -4177,11 +3962,11 @@ mod tests {
         );
     }
 
-    /// 旧実装（`BTreeMap<String, u32>` によるクエリ語走査）の参照実装。Issue #388 の
-    /// term インターニング後もスコアがビット一致することを検証するための最小再実装
+    /// `BTreeMap<String, u32>` によるクエリ語走査の参照実装。term インターニング後もスコアが
+    /// ビット一致することを検証するための最小再実装
     /// （`benches/harness/hybrid_profile.rs::replica_matches_real` と同種の検証を
     /// `make ci` 経路〔単体テスト〕へ持ち込む）。
-    /// 参照実装（旧 `BTreeMap<String, u32>` 方式）が母数として参照する統計一式。
+    /// 参照実装が母数として参照する統計一式。
     /// `reference_bm25_score` の引数を集約し（`clippy::too_many_arguments` 回避）、
     /// `search`（コーパス全体を母数）・`search_within`（可視部分集合を母数）の
     /// 両方をこの 1 つの構造体で表現する。
@@ -4224,10 +4009,9 @@ mod tests {
     /// `reference_bm25_score` を全文書へ適用し、`SparseIndex::search`/
     /// `search_within` と同じ選出規約（`score > 0.0` のみ候補化・スコア降順→
     /// `doc_id` 昇順のタイブレーク・上位 `k` 件切り出し）で Top-k を再現する
-    /// （Issue #388 レビュー指摘対応: 個々の返却行のスコア一致だけでなく
-    /// `results.len()` と返却 `doc_id` 集合そのものを参照実装と突き合わせるための
-    /// ヘルパー。term インターニングによる取りこぼし・過剰ヒットの vacuous pass を
-    /// 防ぐ）。
+    /// （個々の返却行のスコア一致だけでなく `results.len()` と返却 `doc_id` 集合そのものを
+    /// 参照実装と突き合わせるためのヘルパー。term インターニングによる取りこぼし・過剰ヒットの
+    /// vacuous pass を防ぐ）。
     fn reference_search_top_k(
         query: &str,
         ref_docs: &BTreeMap<DocId, (BTreeMap<String, u32>, u32)>,
@@ -4436,7 +4220,7 @@ mod tests {
     fn len_norm_table_reproduces_inline_formula_bitwise() {
         // `score_by_postings` が構築する `k1_len_norm` テーブルはこのテストから
         // 直接は見えないため、`doc_len_class` 経由の間接参照（`len_classes[class]`）
-        // が、各文書の `doc_len` を直接使った旧来のインライン計算式
+        // が、各文書の `doc_len` を直接使ったインライン計算式
         // （`self.k1 * (1.0 - self.b + self.b * (doc_len / avgdl.max(MIN_POSITIVE)))`）
         // とビット一致することを、文書ごとに `doc_len_class` 添字を経由して固定する
         // （テーブル化の間接参照そのものを検証対象にする。式を 2 通りに書いて

@@ -1,31 +1,23 @@
 //! 構文解析済みの全文検索クエリ（除外語・前方一致・フレーズ・`or`）を可視集合の BM25
-//! スコアリングへ結線する評価経路（Issue #2115・親 #2111。対象ビヘイビア SEARCH-12 の
-//! ポインタ: `docs/spec/04-behavior/search.md`、RLS-8 のポインタ: 可視集合の縮約。設計の
-//! 根拠は公開済みの `docs/design/fulltext-query-syntax.md` の D2・D5・D6・D7）。
+//! スコアリングへ結線する評価経路（SEARCH-12・RLS-8。設計は
+//! `docs/design/fulltext-query-syntax.md` の D2・D5・D6・D7）。
 //!
-//! 責務境界: [`SparseIndex::score_text_query_within`]（構文木入口）と
-//! [`SparseIndex::score_text_query_str_within`]（文字列入口。`parse_text_query` を先に呼ぶ）を
-//! 提供する。既存の文字列 API（`search`・`score_within`・`score_within_with_params`）は変えない。
-//! HYBRID／NoSQL 表層からの呼び出しは #2116 で結線済み（`hybrid::hybrid_search_with_text_query`・
-//! `sql::exec` の `map_hybrid_text_error`）。本モジュールは [`TextSearchError::wire_code`] までを定義する。
+//! 入口は [`SparseIndex::score_text_query_within`]（構文木）と
+//! [`SparseIndex::score_text_query_str_within`]（文字列。`parse_text_query` を先に呼ぶ）。
+//! エラーは [`TextSearchError::wire_code`] まで定義する。
 //!
 //! 評価（D2・D5）: `or` で分けたグループごとに、正の語（通常語・前方一致の展開語・フレーズの
 //! 構成トークン）を既存の `score_pass`（可視集合の統計）で採点し、フレーズ一致と除外で
 //! 文書を絞ってから、グループの入力順に文書ごとへ加算する（和集合）。除外・フレーズは
-//! フィルタであり、統計（N・avgdl・df）には影響しない。結果は [`SparseScored`] で、
-//! スコア降順・同点 `doc_id` 昇順の全順序は `Candidate::Ord` が構造的に保証する。
+//! フィルタで、統計（N・avgdl・df）には影響しない。結果の全順序は `Candidate::Ord` が保証する。
 //!
-//! 上限（D7）: 検査順は既存の長さ・一意語数（`22000`）→ 項数（`54000`）→ フレーズ長
-//! （`54000`）→ 前方一致の展開数（`54000`）。項数・展開数はグループごとに数えて合算し、
-//! 同じ語や語幹を多数のグループで繰り返す入力による走査量の増幅を上限に含める。
-//! 展開数は可視集合で df > 0 の語だけを数え、不可視テナントの語の存在を上限超過の有無から
-//! 推測させない（RLS-8）。時間差のサイドチャネルは既知の制約として設計記録に残す。
+//! 上限（D7）: 検査順は長さ・一意語数（`22000`）→ 項数（`54000`）→ フレーズ長（`54000`）→
+//! 前方一致の展開数（`54000`）。項数・展開数はグループごとに数えて合算し、同じ語を多数の
+//! グループで繰り返す入力による走査量の増幅を上限に含める。展開数は可視集合で df > 0 の語だけを
+//! 数え、不可視テナントの語の存在を上限超過の有無から推測させない（RLS-8。時間差は既知の制約）。
 //!
-//! 累積: グループ 1 つは追加の累積をせず `touched` 順のまま候補にする（`0.0 + s == s`）。
-//! 複数グループは `doc_idx` 昇順 run の 2 ポインタマージで、加算順は入力順のまま。確保量は可視文書数で有界。
-//!
-//! 計算量: 前方一致の展開は語幹の範囲の和集合を 1 回だけ走査し `O(V_ascii + Σ|postings|)`
-//! （語幹の数に比例して増えない）。グループの評価は同時に `ScorePass` を 1 つだけ保持する。
+//! 累積: グループ 1 つは累積せず `touched` 順のまま候補にする（`0.0 + s == s`）。複数グループは
+//! `doc_idx` 昇順 run の 2 ポインタマージで加算順は入力順のまま、確保量は可視文書数で有界。
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -337,7 +329,7 @@ impl SparseIndex {
         }
 
         // グループの入力順に評価し、文書ごとに加算する（加算順が決定的）。
-        // グループ 1 つなら旧実装の `0.0 + s` は `s` とビット一致する（`s` は有限かつ正）ため、
+        // グループ 1 つなら `0.0 + s` は `s` とビット一致する（`s` は有限かつ正）ため、
         // 累積を挟まず `touched` 順のまま候補にする。`top` は `Candidate::Ord` で整列するので
         // 候補の並びは出力に影響しない。
         let invalid = || TextSearchError::InvalidParams {

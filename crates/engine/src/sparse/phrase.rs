@@ -1,11 +1,9 @@
-//! 位置つき転置索引によるフレーズ一致の基本関数（Issue #2114・親 #2111。対象ビヘイビア
-//! SEARCH-12 のポインタ: `docs/spec/04-behavior/search.md`、RLS-8 のポインタ: 可視集合の縮約。
-//! 設計の根拠は公開済みの `docs/design/fulltext-query-syntax.md` の D4・D7・D10）。
+//! 位置つき転置索引によるフレーズ一致の基本関数（対象ビヘイビア SEARCH-12・RLS-8:
+//! `docs/spec/04-behavior/search.md`、設計は `docs/design/fulltext-query-syntax.md` の D4・D7・D10）。
 //!
-//! 責務境界: 構文木のフレーズ（[`Phrase`]）を「必須トークンと相対位置」の
-//! [`PhrasePattern`] へ変換し、[`SparseIndex`] の位置配列から連続して一致する箇所を数える。
-//! グループの評価・BM25 との統合・前方一致の展開・`wire_code` への写像は #2115、
-//! SQL／NoSQL への結線と EXPLAIN は #2116 の責務で、本モジュールはそれらが呼ぶ下回りである。
+//! 構文木のフレーズ（[`Phrase`]）を「必須トークンと相対位置」の [`PhrasePattern`] へ変換し、
+//! [`SparseIndex`] の位置配列から連続して一致する箇所を数える。グループの評価・BM25 との統合・
+//! 前方一致の展開・`wire_code` への写像・SQL／NoSQL への結線は呼び出し側の責務。
 //! 近接演算子（D10）は対象外で、位置は隣接の評価にだけ使う。
 //!
 //! 必須トークン規則（D4）: ASCII 単語はその語、長さ 2 以上の CJK の連続はバイグラムだけ

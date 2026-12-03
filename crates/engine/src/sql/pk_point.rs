@@ -1,45 +1,22 @@
 //! 宣言 PRIMARY KEY の等価述語を永続一意索引の点検索として計画・実行する（Issue #2198）。
-//!
-//! ポインタ: `docs/spec/04-behavior/data-model.md` TABLE-23・TABLE-16、`rls.md` RLS-9・RLS-10、
-//! `sql-surface.md` SQL-27（EXPLAIN の語彙）。設計記録は `docs/design/primary-key-point-lookup.md`。
-//!
-//! # 責務境界
+//! 設計は `docs/design/primary-key-point-lookup.md`（TABLE-23・RLS-9・SQL-27）。
 //!
 //! - **静的分類**（[`classify_pk_point`]）: 束縛済みの [`BoundScan`] が「PK 構成列すべてへの
-//!   リテラル等価」を AND 連言に含むかを、スキーマと束縛結果だけから判定する。`PolicyContext`・
-//!   テナントごとの索引の状態・データには依存しない。`sql::scan` の実行経路の選択と、
-//!   `core.rs::scan_explain_result` の `EXPLAIN` 表示が**同じ関数**を呼ぶ（2 行が矛盾しない。
-//!   SQL-27 の「矛盾出力の防止」）。
-//! - **候補探査**（[`for_each_candidate`]）: 分類が [`PkPointPlan::Point`] のときに限り、
-//!   `sql::scan` が全行走査の代わりに呼ぶ。テナントごとに永続一意索引 `user_uniq/{table}` の正引きを
-//!   点照会し、候補行（高々 1 行／テナント）を呼び出し元のクロージャへ渡す。マーカーが無効な
-//!   テナントはそのテナントの物理キー範囲だけを走査して縮退する。
-//!
-//! # 正しさの不変条件
-//!
-//! 1. **偽陰性なし**: 行 R が `WHERE` の PK 等価述語を満たすなら、R の PK 値の正準キーは変換した
-//!    リテラルの正準キーと等しい。正準キーは書き込み側と同じ
-//!    [`crate::constraint::push_canonical_component`] で作る（第 2 の符号化器を持たない）。リテラルを
-//!    列の値へ完全に変換できない・判断に迷う場合は必ず [`PkPointPlan::NotApplicable`]（全走査）に倒す。
-//! 2. **偽陽性は除かれる**: 探査は候補を絞るだけで、全候補が全走査と同じ `with_visible_row`
-//!    （デコード前の `is_visible`、TABLE-12 の tenant 整合、PK 述語を含む `WHERE` 全体の再評価、
-//!    可視性の再適用）を通る。stale な正引き（`unique-index.md` D4）はここで自然に除かれる。
-//! 3. **出力の同一性**: テナントを物理キーの昇順に処理し、各テナントの候補を昇順に渡すため、
-//!    行・順序・`OFFSET` の数え方は順序なしの全走査と同一になる。
+//!   リテラル等価」を AND 連言に含むかを、スキーマと束縛結果だけから判定する。`sql::scan` と
+//!   `EXPLAIN` 表示（`core.rs::scan_explain_result`）が**同じ関数**を呼び、2 行が矛盾しない。
+//! - **候補探査**（[`for_each_candidate`]）: 分類が [`PkPointPlan::Point`] のときだけ、全行走査の
+//!   代わりにテナントごとの `user_uniq/{table}` を正引きし、候補行（高々 1 行／テナント）を渡す。
+//! - **偽陰性なし**: 正準キーは書き込み側と同じ [`crate::constraint::push_canonical_component`]
+//!   で作る。変換できない・判断に迷う場合は [`PkPointPlan::NotApplicable`]（全走査）に倒す。
+//! - **偽陽性は除かれる**: 全候補が全走査と同じ `with_visible_row`（`is_visible`・tenant 整合・
+//!   `WHERE` 全体の再評価）を通る。行・順序・`OFFSET` は全走査と同一。
 //!
 //! # テナント境界（P0）
 //!
-//! 読み取り側の候補探査は、他テナントの索引パーティション（マーカーと正引き）を**読み取り専用**で
-//! 参照する。書き込み側の一意性判定（自テナントのパーティションだけを見る）は変えない。他テナントの
-//! `Public` 行は全走査でも読まれて `is_visible` で選別されており、同じ前例に従う。可視性の判定は
-//! `PolicyContext::is_visible` だけが行い、ここでは新しいテナント比較の経路を作らない。`ctx` が
-//! 他テナントの `Public` 行を可視としない場合は、可視行が自テナントに閉じるため自テナントだけを探査する
-//! （`sql::scan` の経路 (A) と同じ判断）。索引が壊れている場合は固定文言の内部エラー（値・id・
-//! テナントを含めない）で fail-closed に拒否する。
-//!
-//! # コスト
-//!
-//! O(T・log n)（T は探査対象テナント数）。メモリはテナント数に比例せず定数（反復器でストリーム処理）。
+//! 他テナントの索引パーティションは**読み取り専用**で参照し、書き込み側の一意性判定は変えない。
+//! 可視性の判定は `PolicyContext::is_visible` だけが行い、`ctx` が他テナントの `Public` 行を
+//! 可視としない場合は自テナントだけを探査する。索引が壊れている場合は固定文言の内部エラー
+//! （値・id・テナントを含めない）で fail-closed に拒否する。
 
 use crate::catalog::{self, ColumnType, TableSchema};
 use crate::constraint::{push_canonical_component, PkIndexProbe};

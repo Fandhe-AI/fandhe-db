@@ -1,34 +1,31 @@
-//! 変更ログのアーカイブと保持管理（Issue #2167・ポインタ: RECOVER-14。設計は
-//! `docs/design/change-log-pitr.md` の D6）。
+//! 変更ログのアーカイブと保持管理（RECOVER-14。設計は `docs/design/change-log-pitr.md` の D6）。
 //!
 //! # 役割と責務境界
 //!
-//! - `change_log` 表のレコードを、LSN の連続区間ごとに外部ファイル（セグメント）へ書き出す。
-//!   セグメントは自前ヘッダ・レコード列・全体チェックサムからなり、形式は設計書 D6 に記す
-//!   （#2168・#2169 の増分・復元が同じ形式を読む）
+//! - `change_log` 表のレコードを、LSN の連続区間ごとに外部ファイル（セグメント。自前ヘッダ・
+//!   レコード列・全体チェックサム。形式は設計書 D6）へ書き出す
 //! - 書き出し済みの LSN を「アーカイブ済み水位」としてメタ表へ永続化し、保持設定があれば水位以下の
-//!   レコードだけを刈り込む。水位更新と刈り込みは同じ保守 commit（世代を進めずレコードも生まない。
-//!   `recovery::commit_boundary::commit_maintenance`）で行う
-//! - アーカイブの欠落（LSN の飛び・チェックサム不一致・別 DB／別 timeline）を、ファイル単体
-//!   （[`verify_segment_file`]）とディレクトリ全体（[`verify_archive_dir`]）の双方で検出する。
-//!   セグメントは untrusted 入力として扱い、確保の前に長さを上限検証する
+//!   レコードだけを刈り込む（同じ保守 commit〔`recovery::commit_boundary::commit_maintenance`〕で行い、
+//!   世代を進めずレコードも生まない）
+//! - アーカイブの欠落（LSN の飛び・チェックサム不一致・別 DB／別 timeline）を [`verify_segment_file`]
+//!   と [`verify_archive_dir`] で検出する。セグメントは untrusted 入力として扱い、確保の前に長さを
+//!   上限検証する
 //!
-//! 呼び出し元は `Storage::archive_change_log`（wire-server の常駐スレッドが `EngineCore` 経由で
-//! 周期的に呼ぶ）と `Storage::verify_change_log_archive`・[`verify_archive_dir`]（運用者の検証
-//! サブコマンド）。増分バックアップの出力・適用（Issue #2168）は `incremental` で、本ファイルのセグメント形式・
-//! 読み取り器（[`SegmentReader`]）・公開処理（`publish_with`）を共有する。本ファイルは書き出しと検証を持つ。
+//! 呼び出し元は `Storage::archive_change_log`（wire-server の常駐スレッドが周期的に呼ぶ）と
+//! `Storage::verify_change_log_archive`・[`verify_archive_dir`]（運用者の検証サブコマンド）。増分
+//! バックアップ（`incremental`）が本ファイルのセグメント形式・[`SegmentReader`]・`publish_with` を共有する。
 //!
 //! # fail-closed
 //!
-//! - アーカイブされていない行（水位より後）は刈り込まない。削除は水位以下に構造的に限る
+//! - 水位より後の行は刈り込まない。削除は水位以下に構造的に限る
 //! - 公開は一時名への書き出し → fsync → `hard_link` → 一時名の削除 → ディレクトリ fsync。`rename` は
 //!   既存ファイルを黙って置換するため使わず、既存のセグメントは上書きも削除もしない
-//! - 異常終了で残った一時名は、次の起動時に [`sweep_change_log_archive_temps`] が掃除する（Issue #3094）。
-//!   公開側は一時名を作る前にディレクトリへ共有 lock を取り、掃除は排他 lock が取れたときだけ、形式に
-//!   厳密一致・通常ファイル・0600 系・自分の所有のものだけを消す（詳細は `storage::stale_temp`）
+//! - 異常終了で残った一時名は、次の起動時に [`sweep_change_log_archive_temps`] が掃除する。公開側は
+//!   ディレクトリへ共有 lock、掃除は排他 lock が取れたときだけ、形式に厳密一致・通常ファイル・0600 系・
+//!   自分の所有のものだけを消す（詳細は `storage::stale_temp`）
 //! - 決定的な名前のセグメントが既に在るときは、中身が表のレコードと完全一致する場合に限り
-//!   書き直さずに採用し（再試行の収束）、一致しなければ [`ArchiveError::Conflict`] で止める
-//! - エラーの `Display` は固定文言で、パス・LSN・件数を含めない（運用者向けの詳細は列挙子の値）
+//!   採用し（再試行の収束）、一致しなければ [`ArchiveError::Conflict`] で止める
+//! - エラーの `Display` は固定文言で、パス・LSN・件数を含めない
 //!
 //! 変更ログの本体表・メタ表は記録範囲の例外であり、素の redb で開く（`clippy.toml` の許可箇所）。
 

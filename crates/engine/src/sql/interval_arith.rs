@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// 範囲外の未来年の中間値が 2007 年以前の歴史的 DST 規則を拾わない（将来規則を使う）。
-    /// 存在しない現地時刻 02:30（gap）を含む往復で元の時点へ戻る（Issue #1581 レビュー指摘）。
+    /// 存在しない現地時刻 02:30（gap）を含む往復で元の時点へ戻る（Issue #1581）。
     #[test]
     fn timestamptz_far_future_intermediate_uses_future_rules() {
         let tz = SessionTimeZone::parse_setting("America/New_York").unwrap();
@@ -593,8 +593,7 @@ mod tests {
         assert_eq!((fwd - t).rem_euclid(3_600_000_000), 0);
     }
 
-    /// 月加算後の壁時計が i64 の Unix 起点マイクロ秒を超えても、最終値が有効なら成功する
-    /// （Issue #1581 レビュー指摘）。
+    /// 月加算後の壁時計が i64 の Unix 起点マイクロ秒を超えても、最終値が有効なら成功する（Issue #1581）。
     #[test]
     fn timestamptz_intermediate_beyond_i64_micros() {
         for name in ["UTC", "America/New_York"] {

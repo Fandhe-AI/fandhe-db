@@ -103,7 +103,7 @@ fn insert_null_row(core: &EngineCore, ctx: &PolicyContext, id: u64, lang: &str, 
     .expect("insert with all-NULL optional columns should succeed");
 }
 
-// --- SUM(BIGINT) は numeric(38,0)（Issue #2271・TABLE-13・TASK-330） ---------
+// --- SUM(BIGINT) は numeric(38,0)（TABLE-13・TASK-330） ---------
 
 #[test]
 fn sum_bigint_beyond_i64_returns_numeric_instead_of_22003() {
@@ -341,7 +341,7 @@ fn avg_integer_divides_and_returns_numeric() {
     let result = core
         .execute_sql(&alice, &format!("SELECT AVG(n) FROM {TABLE}"))
         .expect("AVG(INTEGER) must succeed");
-    // Issue #2270（TABLE-13）: 整数の AVG は numeric。PG 17 の `1.5000000000000000`（小数 16 桁）。
+    // TABLE-13: 整数の AVG は numeric。PG 17 の `1.5000000000000000`（小数 16 桁）。
     assert_eq!(
         result.rows[0].cells,
         vec![Cell::Numeric(
@@ -783,11 +783,11 @@ fn group_by_order_by_signed_integer_sum_actually_sorts() {
     );
 }
 
-// --- スカラー列二次索引の候補削減経路（Issue #475）との整合 ------------------
+// --- スカラー列二次索引の候補削減経路との整合 ------------------
 
 /// `WHERE lang = 'ja'` 付きの `SUM(n)` を 2 回実行し（cold＝索引未構築・
 /// hot＝索引ヒット）、全行走査のオラクルと一致することを固定する
-/// （Issue #475 の索引経路が集計値を変えないことの回帰検出）。
+/// （索引経路が集計値を変えないことの回帰検出）。
 #[test]
 fn scalar_index_warm_path_sum_matches_full_scan_oracle() {
     let (core, path) = new_core();
@@ -823,7 +823,7 @@ fn scalar_index_warm_path_sum_matches_full_scan_oracle() {
         assert_eq!(result.rows[0].cells, vec![Cell::SignedInteger(9)]);
     }
 }
-// --- Issue #2271: SUM(BIGINT) → numeric(38,0)（TABLE-13・SQL-13・SQL-30・TASK-330）---
+// --- SUM(BIGINT) → numeric(38,0)（TABLE-13・SQL-13・SQL-30・TASK-330）---
 
 fn dec0(v: i128) -> Cell {
     Cell::Numeric(Decimal::from_parts(v, 0).unwrap())
@@ -950,7 +950,7 @@ fn sum_bigint_group_by_having_and_order_by_use_exact_numeric() {
     assert_eq!(r.rows[0].cells[0], Cell::Text("small".to_string()));
 }
 
-/// 式内での SUM(BIGINT) は numeric 算術で正確に計算される（Issue #1812。結果は numeric）。
+/// 式内での SUM(BIGINT) は numeric 算術で正確に計算される（結果は numeric）。
 #[test]
 fn sum_bigint_inside_expression_is_exact_numeric() {
     let (core, path) = new_core();
@@ -1001,7 +1001,7 @@ fn sum_bigint_excludes_other_tenant_rows() {
     assert_eq!(r.rows[0].cells, vec![dec0(10)]);
 }
 /// 浮動小数列（REAL/DOUBLE）と `SUM(BIGINT)`（scale 0 numeric）のスカラー
-/// サブクエリ比較は、変更前と同じく数値族間比較として受理される（Issue #2271）。
+/// サブクエリ比較は、数値族間比較として受理される。
 #[test]
 fn float_column_compares_with_sum_bigint_scalar_subquery() {
     let (core, path) = new_core();
@@ -1068,7 +1068,7 @@ fn in_subquery_with_sum_bigint_stays_unsupported() {
 }
 
 /// 整数列・浮動小数列の `IN`／`NOT IN` は、内側が scale 0 の numeric（`SUM(BIGINT)` と
-/// 同じ型）でも受理され、numeric 比較の意味論で照合する（Issue #2271）。
+/// 同じ型）でも受理され、numeric 比較の意味論で照合する。
 #[test]
 fn in_and_not_in_accept_scale0_numeric_inner_column() {
     let path = unique_db_path("aggregate-scale0-in");
@@ -1202,7 +1202,7 @@ fn integer_column_compares_with_huge_sum_bigint_scalar_subquery() {
 }
 
 /// 2^53 を超える `SUM(BIGINT)` と REAL／DOUBLE 列のスカラー比較は、float8 と numeric の
-/// 比較として受理される（`22003` にならない。Issue #2271。Cursor Bugbot 指摘の回帰）。
+/// 比較として受理される（`22003` にならない）。
 #[test]
 fn float_column_compares_with_sum_bigint_beyond_2_pow_53() {
     let (core, path) = new_core();

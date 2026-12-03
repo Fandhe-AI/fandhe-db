@@ -4,29 +4,20 @@
 //! `docs/spec/04-behavior/rls.md`・`docs/spec/04-behavior/core-engine.md`・
 //! `docs/spec/04-behavior/query-planning.md`）。
 //!
-//! 両機構が実際に合流するのは engine クレート内の「RLS 事前フィルタ済み候補集合
+//! 両機構が合流するのは engine クレート内の「RLS 事前フィルタ済み候補集合
 //! （`tenant::visible_rows`）→ ヒント一致判定（`hybrid::path_hint_matches`/
 //! `kind_hint_matches`）→ `BoostRule` 構築 → `hybrid::hybrid_search_boosted`」という
-//! 呼び出し列であり、本ファイルの基本経路はこの列を end-to-end で検証する
-//! （`tests/tenant_isolation.rs` の複数テナント `Storage` 構築流儀と
-//! `tests/soft_boost.rs` の合成コーパス流儀を組み合わせる）。一部のテストは
-//! `BoostRule::new` の境界のみを対象とした合成境界チェックであり、この基本経路を
-//! 通らない（各テストの docstring 参照）。`sql/exec.rs` 経由の `USING PLAN` 実行器
-//! （TASK-77）は未実装のため、SQL 表層・wire 経由の検証は対象外（engine API 層での
-//! 検証に限定する。`docs/design/rls-generalized-read-paths.md` と同じスコープ境界の
-//! 整理）。
+//! 呼び出し列であり、基本経路はこの列を end-to-end で検証する（流儀は
+//! `tests/tenant_isolation.rs`・`tests/soft_boost.rs`）。一部のテストは
+//! `BoostRule::new` の境界のみの合成境界チェックで、基本経路を通らない。
+//! `USING PLAN` 実行器（TASK-77）は未実装のため、SQL 表層・wire 経由は対象外
+//! （`docs/design/rls-generalized-read-paths.md` と同じスコープ境界）。
 //!
 //! **既知の限界（`DocMeta::path`/`kind` は production 生成経路ではない）**:
-//! `visible_rows`（RLS 事前フィルタ）以降のヒント一致判定・`BoostRule` 構築・
-//! `hybrid_search_boosted` は本物の engine API を呼ぶが、その入力である
-//! `path`/`kind` 自体は `DocMeta`（後述）が持つテスト側のグラウンドトゥルースから
-//! 得ており、production で `sql/exec.rs`（TASK-77・未実装）が可視行メタデータから
-//! これらをどう構築するかは検証していない。この空白を埋める production 経路での
-//! 回帰テストは `docs/design/plan-rls-boost-interaction.md`「`USING PLAN` 実行器
-//! （TASK-77）実装後の残課題」節で追跡する。
-//!
-//! 検証方針・各テストの観点は `docs/design/plan-rls-boost-interaction.md`（TASK-139）
-//! を参照。
+//! ヒント一致判定以降は本物の engine API を呼ぶが、入力の `path`/`kind` は
+//! `DocMeta` が持つテスト側のグラウンドトゥルースであり、production で可視行
+//! メタデータからどう構築されるかは検証していない。この空白と検証方針は
+//! `docs/design/plan-rls-boost-interaction.md`（TASK-139）で追跡する。
 
 use std::collections::BTreeSet;
 

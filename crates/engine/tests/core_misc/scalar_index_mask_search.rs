@@ -86,13 +86,13 @@ fn result_ids(result: &QueryResult) -> Vec<u64> {
 }
 
 /// `(id, score のビットパターン, 投影列の Debug 文字列)` を **`result.rows` の
-/// 順序を保ったまま** 並べたもの（codex-review 指摘対応・PR #664）。
+/// 順序を保ったまま** 並べたもの。
 ///
-/// 以前は id 昇順へ並べ替えたうえ `score` を捨てていたため、cold（redb 走査 →
-/// 複製経路）／hot（マスク経路）でスコアの丸め誤差やタイブレーク時の順位が
-/// 食い違っていても検出できなかった。`ORDER BY embedding <=> ...` の Top-k は
-/// 順序そのものが検証対象（マスク経路が複製経路と同じ規約で選出しているか）
-/// であるため、ここでは並べ替えず、スコアは `f64::to_bits()` でビット一致まで見る。
+/// cold（redb 走査 → 複製経路）／hot（マスク経路）でスコアの丸め誤差や
+/// タイブレーク時の順位が食い違っても検出できるよう、id 昇順へ並べ替えず
+/// `score` も残す。`ORDER BY embedding <=> ...` の Top-k は順序そのものが検証対象
+/// （マスク経路が複製経路と同じ規約で選出しているか）であり、スコアは
+/// `f64::to_bits()` でビット一致まで見る。
 fn result_rows_with_cells(result: &QueryResult) -> Vec<(u64, u64, String)> {
     result
         .rows
@@ -188,7 +188,7 @@ impl SearchProvider for RecordingProvider {
         engine::kernel::CpuScalarProvider.search_subset(input)
     }
 
-    // `<=>` はコサイン距離（Issue #1991）の経路を通るため、同じ記録先へ対応づける
+    // `<=>` はコサイン距離の経路を通るため、同じ記録先へ対応づける
     // （`search_cosine` が複製前提の従来経路、`search_cosine_subset` がマスク経路）。
     fn search_cosine(
         &self,
@@ -402,8 +402,8 @@ fn tie_inducing_corpus_cold_hot_matches_for_mask_path() {
 // 同点誘発コーパス（`kind='a'` の 10 行すべてが embedding `[1.0,0.0]` で同一距離
 // ＝完全同点）で `LIMIT` を候補数（10）未満に絞り、同点タイブレーク境界での
 // 選出（`id` 昇順で先頭 `LIMIT` 件を選ぶ規約）がマスク経路でも複製経路と
-// 完全一致することを検証する（codex-review 指摘対応・PR #664: `LIMIT 20`
-// （全候補以上）だけでは境界での選出そのものは未検証だった）。
+// 完全一致することを検証する（`LIMIT 20`（全候補以上）だけでは境界での選出
+// そのものは検証できない）。
 #[test]
 fn tie_inducing_corpus_cold_hot_matches_with_limit_below_candidate_count() {
     let path = unique_db_path("scalar-index-mask-tie-limit-boundary");
@@ -528,7 +528,7 @@ fn mask_path_stays_consistent_after_table_generation_bump() {
     assert_eq!(result_ids(&after_insert), result_ids(&after_insert_hot));
 }
 
-// --- Issue #660 系（Step 4）: 索引信頼マスク経路（候補への再適用省略） -------
+// --- 索引信頼マスク経路（候補への再適用省略） -------
 //
 // `classify_scalar_plan != PlainScan`（残余述語なしが静的に保証される）かつ
 // 索引↔スナップショット同一性ガード通過時に限り、候補スロットへの

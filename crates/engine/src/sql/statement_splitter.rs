@@ -1,55 +1,23 @@
-//! 簡易クエリプロトコル 1 メッセージに含まれるセミコロン区切りの複数 SQL 文を
-//! 分割する（WIRE-16・TASK-219。ポインタ: `docs/spec/04-behavior/wire-protocol.md`
-//! WIRE-16・`docs/spec/05-tasks.md` TASK-219）。
+//! 簡易クエリプロトコル 1 メッセージ内のセミコロン区切りの複数 SQL 文を分割する（WIRE-16・TASK-219。`docs/spec/04-behavior/wire-protocol.md`）。
+//! `wire-server::simple_query` が `Statements(..)` の各要素を [`crate::core::EngineCore::execute_sql_in_session`] へ 1 文ずつ渡す。
 //!
-//! 呼び出し文脈: `wire-server::simple_query::execute_and_respond`（`'Q'` 本文の
-//! オーケストレーション）が本モジュールを呼び、`Statements(..)` を得た場合は
-//! 各要素を [`crate::core::EngineCore::execute_sql_in_session`] へ 1 文ずつ渡す。
-//! wire 層は SQL の字句・構文知識を持たず、分割自体をここへ委譲する
-//! （モジュール境界: `.claude/rules/coding-rust.md`）。
-//!
-//! # 分割規則
-//!
-//! 通常状態の `;` だけを区切りとする字句走査で分割する。走査は次の 5 状態を持つ:
-//! 通常／`'...'`（`''` エスケープ）／`"..."`（`""` エスケープ）／`--` から改行
-//! （`\n` または `\r`）まで／`/* ... */`（PostgreSQL と同じく入れ子を数える）。
-//! コメント・引用の内部にある `;` は区切りとみなさない。コメントと `"..."` の終端走査は
-//! lexer（`sql::lexer::line_comment_end` 等）と同じ関数を共有し、両者の解釈が食い違わ
-//! ないようにしている。各断片は加工せず（コメントも除去せず）そのまま engine へ渡し、
-//! lexer がコメントを読み飛ばす。コメントと空白だけの断片は空文として無視する
-//! （Issue #1346）。`"..."` の中身が許可形（英数字・`_`・予約語でない）でなければ、
-//! その文だけが lexer の `42601` になる（WIRE-16 の「文ごとに独立して許可リストを
-//! 検証し、複数文であることを理由に受理範囲を変えない」に従う）。
+//! 通常状態の `;` だけを区切りとする字句走査（状態: 通常／`'...'`／`"..."`／`--` コメント／入れ子を
+//! 数える `/* */`）。引用・コメント内の `;` は区切りにせず、終端走査は lexer（`sql::lexer`）と共有する。
+//! 各断片は加工せず engine へ渡し（許可リストは文ごとに独立に検証され、複数文でも受理範囲は変わらない）、
+//! コメントと空白だけの断片は空文として無視する（Issue #1346）。
 //!
 //! SQL 標準形の関数本体（`CREATE FUNCTION ... BEGIN ATOMIC <文>; ... END`。SQL-67 (2)・Issue #2219）は、
-//! 通常状態の語を追跡して本体の内側の `;` で分割しない。文の先頭語が `CREATE` で `BEGIN` の直後が
-//! `ATOMIC` のときだけ入れ子の深さを数え始め（`CASE` で +1、`END` で -1。識別子にもなる `BEGIN` は数えない）、深さが 0 に戻るまで
-//! `;` を区切りとしない。入力の終端までに閉じない場合・深さが上限を超える場合は `Single`（fail-closed。
-//! engine が `42601` で拒否し、1 文も実行しない）。
+//! 先頭語が `CREATE` で `BEGIN` の直後が `ATOMIC` のときだけ入れ子の深さを数え（`CASE` で +1、`END`
+//! で -1。識別子の `BEGIN` は数えない）、深さが 0 に戻るまで分割しない。
 //!
-//! **PostgreSQL と分割結果が食い違いうる構文では分割しない**（fail-closed）。
-//! 未終端の `'...'`・`"..."`・`/* */`、通常状態の `$<数字>`・未終端／識別子隣接のドル引用、E 文字列の接頭辞
-//! （`E'`／`e'`）を検出した場合は [`SplitOutcome::Single`] を返し、全文を engine へ
-//! そのまま渡す（lexer が `42601` で拒否し、1 文も実行されない）。これにより
-//! 「区切りの解釈差を突いて後続の文を密輸する」経路を構造的に塞ぐ。
+//! **PostgreSQL と分割結果が食い違いうる構文では分割しない**（fail-closed）。未終端の引用・コメント、
+//! 通常状態の `$<数字>`・未終端／識別子隣接のドル引用、E 文字列の接頭辞、閉じない・深さ上限超過の
+//! 関数本体は [`SplitOutcome::Single`] で全文を engine へ渡す（`42601` で拒否され 1 文も実行されない）。
 //!
-//! # 原子性（暗黙トランザクション）の扱い
-//!
-//! [`plan_multi_statement`] が、メッセージの実行方式を選ぶ。
-//!
-//! - セッションが既にトランザクション中（`Active`／`Failed`）、またはメッセージが
-//!   `BEGIN`／`COMMIT`／`ROLLBACK` を含む場合は [`MultiStatementPlan::Sequential`]
-//!   （既存の [`check_write_placement`] を適用し、トランザクション外の書き込みは
-//!   最後の 1 文に限る）。
-//! - 書き込みが最後の 1 文だけ、または書き込みが無い場合も `Sequential`
-//!   （文ごとの autocommit。従来と同一）。
-//! - それ以外（書き込みが最後以外の位置にある）は
-//!   [`MultiStatementPlan::ImplicitTransaction`]。メッセージ全体を 1 つの暗黙
-//!   トランザクション（`sql::transaction::SessionTransaction::begin_implicit`）で
-//!   実行し、途中でエラーになれば先行する書き込みも残さない（WIRE-16・SQL-31・
-//!   RECOVER-12）。暗黙トランザクション内で使える文は明示トランザクションと同じ
-//!   許可リストであり、対応外の文は `0A000` でトランザクション全体をロールバックする
-//!   （`docs/design/wire-multi-statement.md` 参照）。
+//! 実行方式は [`plan_multi_statement`] が選ぶ。トランザクション中・`BEGIN`／`COMMIT`／`ROLLBACK` を含む・
+//! 書き込みが最後の 1 文だけ（または無い）なら [`MultiStatementPlan::Sequential`]（[`check_write_placement`]
+//! を適用）、それ以外は 1 つの暗黙トランザクションで全体を実行し、途中のエラーで先行書き込みも残さない
+//! （[`MultiStatementPlan::ImplicitTransaction`]。対応外の文は `0A000`。`docs/design/wire-multi-statement.md`）。
 
 use crate::error_format::{ClassifiedError, ErrorClass};
 use crate::sql::lexer::{
@@ -1161,7 +1129,7 @@ mod tests {
         }
     }
 
-    // 識別子位置の `BEGIN`（引数名・列名）は本体の深さに数えない（codex 指摘・P1）。
+    // 識別子位置の `BEGIN`（引数名・列名）は本体の深さに数えない。
     #[test]
     fn begin_as_identifier_does_not_unbalance_atomic_body() {
         let f = "CREATE FUNCTION f(begin int) RETURNS int BEGIN ATOMIC SELECT begin; END";

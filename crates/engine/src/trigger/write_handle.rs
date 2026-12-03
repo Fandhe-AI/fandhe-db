@@ -1,28 +1,23 @@
-//! トリガ本体が行を書くための狭い窓口（TABLE-45・Issue #1724。実行モデルの D5・D9・D10）。
+//! トリガ本体が行を書くための狭い窓口（TABLE-45。実行モデルの D5・D9・D10）。
 //!
 //! 発火側（`tenant/trigger_insert.rs`）が、外側の文と同じ write txn・同じ呼び出しテナントの
 //! `PolicyContext` を借用して作り、[`TriggerCall`](super::call::TriggerCall) に載せてトリガ関数の実体へ
 //! 渡す。実体は raw な `redb::WriteTransaction` を持たず、この窓口の [`TriggerWriteHandle::insert_row`]・
-//! `run_insert`・`run_delete`（Issue #3187）だけで書き、`with_read_source`（同 Issue）の読み取り専用の源だけで読む。
+//! `run_insert`・`run_delete` だけで書き、`with_read_source` の読み取り専用の源だけで読む。
 //!
 //! 契約（fail-closed）:
 //! - 書き込みは SQL `INSERT` と同じ `tenant::insert_typed_row_unchecked` を通る（第 2 の書き込み経路を
 //!   作らない）。呼び出し元の `PolicyContext` を差し替える手段は無く、行キーは常に呼び出しテナントの
 //!   `(tenant_id, rowid)` になる（他テナントの行は構造上書けない）
-//! - 台帳は `Disabled`（外側の文の 1 エントリだけが台帳に載る。D10。PL/pgSQL 本体の実行
-//!   〔`core::plpgsql_host`。Issue #2226〕との共通化は #2228 の担当）
+//! - 台帳は `Disabled`（外側の文の 1 エントリだけが台帳に載る。D10）
 //! - 書き込み先の表に INSERT トリガがあれば入れ子で発火する。深さは `trigger::depth` が数え、上限超過は
-//!   `54001`（Issue #1727）。通過証の無い（未結線の）経路では `0A000`
+//!   `54001`。通過証の無い（未結線の）経路では `0A000`
 //! - 表名は裸の識別子だけ受理し、SCHEMA 配下の内部キー（`#<id>.<name>`）は不在と同じ応答で拒否する
-//!   （内部 ID から他テナントの SCHEMA の表を指せない。本番の SCHEMA 修飾の解決は #2228）
+//!   （内部 ID から他テナントの SCHEMA の表を指せない）
 //! - 書いた表名を記録し、発火側が遅延 FK の検査対象にする
 //!
-//! 本番の結線（トリガ関数の本体の SQL をこの窓口経由で実行する経路）は Issue #3184 の
-//! `core::plpgsql_trigger_host`（`run_insert` で `INSERT ... VALUES` を、Issue #3186 で `run_write` から
-//! `UPDATE` も同じ契約で、`run_delete` で `DELETE` を、`with_read_source` で表を読む `SELECT` を、
-//! `function_def`・`table_schema` で同じ txn のカタログを読む。外側の行ループが進行中の表への `DELETE` は
-//! `trigger::row_loop` の暫定ガードで拒否する。通常の関数・`DO` の本体を同じ Tx で実行するホストは
-//! Issue #2226 の `core::plpgsql_host`）。
+//! 本番の結線は `core::plpgsql_trigger_host`（`run_insert`・`run_write` の `UPDATE`・`run_delete`・`with_read_source`・
+//! `function_def`／`table_schema`）。外側の行ループが進行中の表への `DELETE` は `trigger::row_loop` の暫定ガードで拒否する。
 
 use std::cell::RefCell;
 

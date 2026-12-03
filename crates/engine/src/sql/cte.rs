@@ -1,57 +1,23 @@
 //! 非再帰 `WITH` 句（CTE）の名前解決・インライン展開（SQL-29 (b)・RLS-10 (b)、
-//! TASK-213、Issue #928）。
+//! TASK-213、Issue #928）。各 CTE 定義本文（[`super::allowlist::ParsedViewBody`]。
+//! `CREATE VIEW` 本文と同じ許可パーサー）を [`resolve_relation`] で `sql::view::resolve_from`
+//! と同型の名前解決へ合流させる（第 2 の SQL パーサー・実行器は作らない）。
 //!
-//! 責務境界: `sql::allowlist::validate_sql_tokens` の `WITH` 分岐が
-//! `sql::allowlist::parse_with_clause` で切り出した各 CTE 定義本文
-//! （[`super::allowlist::ParsedViewBody`]、`CREATE VIEW` 本文と同一の許可
-//! パーサーを再利用する）を、本モジュールの [`resolve_relation`] を通じて
-//! `sql::view::resolve_from` と同型の名前解決へ合流させる。CTE は「クエリの
-//! 中だけで有効な名前なしビュー」として扱い、第 2 の SQL パーサー・実行器は
-//! 作らない。畳み込み後は既存の [`super::allowlist::ValidatedScan`] と完全に
-//! 同じ形になり、束縛・実行・RLS 適用はすべて既存経路をそのまま通る。
-//!
-//! RLS-10 (b) の不変条件: [`CteDef`] は `tenant_id`／`PolicyContext`／作成者の
-//! 情報を一切保持しない。畳み込み後の文は、参照した**セッション自身**の
-//! `PolicyContext` を使う既存の実行経路でしか評価されない。
-//!
-//! 具体化経路（SQL-62 (1)(3)(5)(6)・Issue #1860）: 明示 `MATERIALIZED` の CTE を主クエリの
-//! FROM が直接参照するとき、`sql::allowlist` の `WITH` 分岐は本文を 1 文（`Statement::Scan`）
-//! として組み、既存の評価後射影形ビュー経路（`Statement::BufferedView`）へ載せる。本文は
-//! 参照したセッション自身の `PolicyContext`・外側と同一の `read_txn`（同一スナップショット）
-//! で評価され（RLS-10 (b)）、評価済みの結果行は文のスタック上にだけ存在して文の終了で破棄
-//! される（他の文・他セッションと共有しない）。保持行数は本文が暗黙 `LIMIT` を持つため
-//! `--max-result-rows` で頭打ちとなり、超過は `54000`（SQL-34。黙って切り詰めない）。
-//! 発火はセッションの最上位 SELECT の入口だけで、ビュー本文・cursor・COPY・CTAS 等は
-//! 従来どおりインライン展開（結果は同じ）。
-//!
-//! tail CTE（SQL-62・Issue #1862）: 本文が `ORDER BY`／`LIMIT`／`OFFSET` を持つ CTE（[`CteDef::tail`]）は
-//! インライン展開が `LIMIT` を表現できないため、常に具体化経路で評価しインラインへ戻さない。
-//! 具体化の入口（単一表の `BufferedView`・JOIN の slot）以外から名前解決された場合は
-//! [`resolve_relation`] が固定 `0A000` で拒否する（連鎖・インライン専用の文脈を含む）。
-//!
-//! 集計・窓 CTE（SQL-62 (1)・Issue #1863）: 本文が集計・`GROUP BY`／`HAVING`・`SELECT DISTINCT`
-//! （[`CteBody::Aggregate`]）またはウィンドウ関数（[`CteBodyTail::window_items`]）を持つ CTE は、
-//! 外側の `WHERE` を基底表へ合成すると意味が変わるため tail CTE と同じく常に具体化経路で評価し、
-//! インラインへ戻さない（[`CteDef::requires_materialization`]。入口以外からの名前解決は
-//! [`resolve_relation`] が固定 `0A000`）。集計値・窓の値は参照者自身の `PolicyContext` で見える行
-//! だけから計算される（RLS-10 (b)）。
-//!
-//! データ変更 CTE（SQL-63、Issue #1875）: CTE 本文に単一表の `INSERT`／`UPDATE`／
-//! `DELETE`（`RETURNING` 任意）を書く形は [`CteBody::DataModifying`] として構文受理し、
-//! 本文は既存の DML 許可パーサーで解析する（第 2 の DML パーサーを作らない）。#1875 の範囲は
-//! 構文・名前・`RETURNING` の公開列の確定までで、読み取りの入口（`sql::allowlist::validate_sql_tokens`
-//! の `WITH` 分岐。cursor・COPY・ビュー・CTAS 等）は検証を通過しても固定 `0A000` で止め、書き込みを
-//! 発生させない。最上位の文だけが `sql::allowlist::validate_session_with_tokens` で実行計画を得て
-//! 書き込み経路（`core/dm_cte_exec.rs`）で実行される（SQL-63・Issue #1876）。データ変更 CTE の名前は [`resolve_relation`] で
-//! 決して表・ビューへ展開しない（同名の実表を RLS の暗黙適用を迂回して読む経路を作らない）。
-//!
-//! 名前解決の順序（PostgreSQL と同じ意味論）: CTE 名はカタログのテーブル・
-//! ビューを隠す。i 番目の CTE の本文から見えるのは 0..i-1 番目の CTE だけで、
-//! 見つからなければ [`super::view::resolve_from`]（ビュー→テーブル）へ進む。
-//! このため自己参照や循環は構造的に作れない（自己参照に見える名前は同名の
-//! 実リレーションへ解決される）。これは非再帰 CTE に限った話で、`WITH RECURSIVE` は
-//! 本モジュールへ到達せず `sql::recursive_cte` へ分岐する（SQL-35、Issue #1869。
-//! シャドーイングで自己参照が実テーブルへ解決されるのを防ぐ）。
+//! - RLS-10 (b): [`CteDef`] は `tenant_id`／`PolicyContext`／作成者の情報を保持しない。畳み込み後の文・
+//!   具体化した本文・集計値は参照した**セッション自身**の `PolicyContext` でしか評価されない
+//!   （具体化は外側と同一の `read_txn`）。
+//! - 具体化経路（SQL-62）: 明示 `MATERIALIZED`・tail CTE（`ORDER BY`／`LIMIT`／`OFFSET`
+//!   付き。[`CteDef::tail`]）・集計／窓 CTE（[`CteDef::requires_materialization`]）は
+//!   インラインへ戻さず `Statement::BufferedView` 経路で評価する。結果行は文のスタック上
+//!   だけに存在し、保持行数は `--max-result-rows` で頭打ち（超過は `54000`）。入口以外から
+//!   名前解決された場合は [`resolve_relation`] が固定 `0A000` で拒否する。
+//! - データ変更 CTE（SQL-63）: 本文の単一表 `INSERT`／`UPDATE`／`DELETE` は
+//!   [`CteBody::DataModifying`] として受理する。読み取りの入口は固定 `0A000` で止め、
+//!   最上位の文だけが `validate_session_with_tokens` の実行計画で書き込む。その名前は
+//!   決して表・ビューへ展開しない（同名の実表を RLS を迂回して読む経路を作らない）。
+//! - 名前解決順序: CTE 名はカタログのテーブル・ビューを隠す。i 番目の CTE 本文から見えるのは
+//!   0..i-1 番目だけで、無ければ [`super::view::resolve_from`] へ進む。自己参照に見える名前は
+//!   同名の実リレーションへ解決され、循環は作れない（`WITH RECURSIVE` は `sql::recursive_cte`）。
 
 use super::allowlist::{
     AggregateSelectItem, DeleteStatement, GroupByClause, ParsedViewBody, Projection,
@@ -80,7 +46,7 @@ pub(crate) const MAX_CTE_NESTING_DEPTH: u32 = 4;
 ///
 /// [`ResolveBudget`] は「文全体」ではなく「1 回のトップレベル呼び出し（1 つの
 /// CTE 定義の事前検証、または主クエリの解決）」単位でリセットして使うこと
-/// （呼び出し元の規約。Issue #928 レビュー指摘）。1 つのカウンタを文全体で
+/// （呼び出し元の規約）。1 つのカウンタを文全体で
 /// 使い回すと、事前検証ループが各定義のチェーンを再帰的に辿るたびに参照回数が
 /// 名前ごとではなく呼び出し回数分累積し、定義数（`MAX_CTE_DEFINITIONS`）・
 /// 連鎖の深さ（`MAX_CTE_NESTING_DEPTH`）のどちらも上限内の有効なクエリを

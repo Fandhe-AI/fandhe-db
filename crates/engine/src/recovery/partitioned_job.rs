@@ -1,50 +1,22 @@
 //! 分割実行 DML のジョブ状態の永続化と、プロセス内の実行中ジョブ登録簿
-//! （Issue #1127。ポインタ: ADR `docs/design/partitioned-dml.md` §4.1・§5.3・§6・
-//! §9.2・§15.2〜§15.4、`docs/spec/04-behavior/recovery.md` RECOVER-11・RECOVER-12、
-//! RLS-9・RLS-10、ERR-1・ERR-2・ERR-4、TABLE-3）。
+//! （ADR `docs/design/partitioned-dml.md`、`docs/spec/04-behavior/recovery.md` RECOVER-11・12）。
 //!
-//! 述語形 `UPDATE`／`DELETE` を「チャンクごとに commit する非原子の分割実行」へ
-//! 拡張する際の**永続化層**を担う。実行ループ（チャンクの走査・writer gate の取り直し。
-//! #1128）、SQL 構文・部分完了コード・照会／取り消し文・同時実行数の上限（#1129）は
-//! 本モジュールの対象外で、これらが乗る土台の API と不変条件だけを提供する。
-//!
-//! # 呼び出し元・呼び出し先の文脈
-//!
-//! - 呼び出し元: #1128 の実行器（チャンクの write txn 内で [`record_chunk_progress_in_txn`]
-//!   ／[`complete_in_txn`] を呼び、commit は呼び出し元が 1 回だけ行う）、#1129 の
-//!   照会・取り消し（[`JobRegistry`]・[`cancel_in_txn`]・[`derive_status`]）、
-//!   [`crate::recovery::ledger`]（通常 DML の台帳照合でジョブ表を引く）、
-//!   [`crate::catalog::Storage::drop_table`]（[`delete_table_in_txn`]）。
-//! - 呼び出し先: [`crate::recovery::ledger::record_partitioned_completion_in_txn`]
-//!   （完了時の台帳記録。台帳値のフォーマットは変えない）。
-//!
-//! # 永続化する状態と導出する状態
-//!
-//! 永続化するのは [`JobRecord`] の 3 状態（`Running`＝カーソルを持つ・`Cancelled`＝
-//! 固定長・`Completed`＝固定長）だけである。照会時の見かけの状態（実行中／中断）は
-//! 永続化せず、[`derive_status`] が「`Running` 記録かつ [`JobRegistry`] に登録あり
-//! ＝実行中、登録なし＝中断」と導出する。再起動で登録簿が空になるため「再起動後は
-//! 中断とみなす（自動再開しない。ADR §9.2）」が追加の書き込みなしに成り立つ。
+//! 実行ループ・SQL 構文・照会／取り消し文・同時実行数の上限は範囲外。ここは土台の API と
+//! 不変条件だけを提供する。永続化する状態は [`JobRecord`] の 3 状態（`Running`・
+//! `Cancelled`・`Completed`）だけで、見かけの状態は [`derive_status`] が「`Running` 記録かつ
+//! [`JobRegistry`] に登録あり＝実行中、なし＝中断」と導出する（再起動後は自動再開しない）。
 //!
 //! # 不変条件
 //!
-//! 1. キーのテナントはサーバー側導出（[`crate::policy::PolicyContext::tenant_id`]）に
-//!    限る（[`JobKey::for_context`]。security.md P0・RLS-9）。他テナントのジョブは
-//!    「記録なし」と区別できない。
+//! 1. キーのテナントはサーバー側導出（[`crate::policy::PolicyContext::tenant_id`]）に限る
+//!    （[`JobKey::for_context`]。security.md P0・RLS-9）。他テナントのジョブは「記録なし」と区別できない。
 //! 2. 台帳エントリがある ⇔ `Completed` 記録がある（完了は同一 txn で両方を書く）。
-//! 3. [`PARTITIONED_JOB_ACTIVE_TABLE`] の索引がある ⇔ `Running` 記録がある
-//!    （同一 txn で追加・削除する。不整合は [`PartitionedJobError::Corrupted`] で
-//!    fail-closed）。索引は「カーソルを持つ記録（実行中＋中断）」の件数を
-//!    O(上限) で数えるために持つ（完了・取り消し済みの件数は無制限に増えるため、
-//!    主表の範囲走査では数えられない。ADR §15.3）。
-//! 4. 行変更・カーソル・件数・台帳・完了記録への縮小は呼び出し元の同一 write txn で
-//!    行い、commit は呼び出し元の 1 回（原子性・二重適用／取りこぼしの排除）。
+//! 3. [`PARTITIONED_JOB_ACTIVE_TABLE`] の索引がある ⇔ `Running` 記録がある（同一 txn で更新。
+//!    不整合は [`PartitionedJobError::Corrupted`] で fail-closed）。実行中＋中断の件数を
+//!    O(上限) で数えるための索引（ADR §15.3）。
+//! 4. 行変更・カーソル・件数・台帳・完了記録への縮小は呼び出し元の同一 write txn で行い、commit は 1 回。
 //! 5. 永続値のデコードは fail-closed（未知のバージョン・状態・長さは拒否）。
-//! 6. カーソルは行ストアの物理 rowid（[`RowId`]。Issue #2196・TABLE-23 (5)）。永続形式は
-//!    rowid の生値 8 バイト LE で従来の `id` 値と同一バイト（旧記録がそのまま読める。
-//!    golden: `persisted_job_record_bytes_are_golden`）。応答・エラー・EXPLAIN・SHOW には出さない。
-//!
-//! 2 つのテーブル名は `op_ledger` と同じくユーザーテーブルの一覧には現れない。
+//! 6. カーソルは行ストアの物理 rowid で、永続形式は生値 8 バイト LE。応答・エラー・EXPLAIN・SHOW には出さない。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use std::collections::HashMap;

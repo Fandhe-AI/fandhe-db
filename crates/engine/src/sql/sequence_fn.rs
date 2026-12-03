@@ -1,25 +1,23 @@
-//! SEQUENCE 関数 `setval`／`lastval` の実行本体（TABLE-24・ERR-6・Issue #1691。親: #1686。
-//! 設計記録: `docs/design/sequence-namespace-and-ledger.md` §10）。
+//! SEQUENCE 関数 `setval`／`lastval` の実行本体（TABLE-24・ERR-6。設計記録:
+//! `docs/design/sequence-namespace-and-ledger.md` §10）。
 //!
-//! 役割: `core.rs` の `ParsedSql::SequenceFunction` 腕（autocommit・明示／暗黙トランザクション・
-//! Describe）から呼ばれ、検証済みの [`ValidatedSequenceFunction`] を実行して 1 行 1 列の
-//! `bigint` 結果（[`QueryResult`]）を返す。永続状態の読み書きは `catalog::sequence`
-//! （`Storage::set_sequence_value`・`setval_in_txn`・`sequence_id_exists_in`）へ委譲し、
-//! セッションの `currval`／`lastval` 状態は [`crate::sql::sequence_scope`] が持つ。
+//! `core.rs` の `ParsedSql::SequenceFunction` 腕（autocommit・明示／暗黙トランザクション・Describe）から
+//! 呼ばれ、検証済みの [`ValidatedSequenceFunction`] を実行して 1 行 1 列の `bigint` 結果（[`QueryResult`]）
+//! を返す。永続状態は `catalog::sequence` へ委譲し、セッションの `currval`／`lastval` 状態は
+//! [`crate::sql::sequence_scope`] が持つ。
 //!
-//! テナント境界（P0）: `setval` が書くのは呼び出し元テナントの状態行だけで、他テナントの採番へ
-//! 影響しない（TABLE-24 (2)）。`lastval`・`currval` はテナント込みのキーで引く。エラー文言に
-//! 値・テナント・他テナントの存在情報を含めない。`setval` は DDL 権限ゲートをかけない
-//! （作用範囲が自テナントに閉じるため。判断は設計記録 §10）。
+//! テナント境界（P0）: `setval` が書くのは呼び出し元テナントの状態行だけで、他テナントの採番へ影響しない
+//! （TABLE-24 (2)）。`lastval`・`currval` はテナント込みのキーで引く。エラー文言に値・テナント・他テナントの
+//! 存在情報を含めない。`setval` は DDL 権限ゲートをかけない（作用範囲が自テナントに閉じるため。§10）。
 //!
-//! SEQUENCE 単位の権限（Issue #2235。`role-privilege-model.md` S1・S2・S4）: ACL で判定すべき主体
-//! （`schema_privilege::acl_checked_principal`。未束縛・所有者相当は免除）は、`setval` が UPDATE、
-//! `lastval` が USAGE か SELECT を要求する。名前の解決（不在 `42P01`）が先、権限（`42501`）が後、
-//! 値域（`22003`）はその後。拒否は副作用の前に返る。
+//! SEQUENCE 単位の権限（`role-privilege-model.md` S1・S2・S4）: ACL で判定すべき主体
+//! （`schema_privilege::acl_checked_principal`。未束縛・所有者相当は免除）は、`setval` が UPDATE、`lastval` が
+//! USAGE か SELECT を要求する。名前の解決（不在 `42P01`）が先、権限（`42501`）が後、値域（`22003`）はその後。
+//! 拒否は副作用の前に返る。
 //!
-//! 永続化の契約: autocommit は自前の書き込み txn で状態行を書き、commit 成功後にメモリ上の現在値を
-//! 反映する。トランザクション内は共有 write txn に書いて即時にメモリへ反映する（ROLLBACK しても
-//! メモリは戻らず、PostgreSQL の `setval` の非トランザクション性と同じ）。
+//! 永続化: autocommit は自前の書き込み txn で状態行を書き、commit 成功後にメモリ上の現在値を反映する。
+//! トランザクション内は共有 write txn に書いて即時にメモリへ反映する（ROLLBACK してもメモリは戻らず、
+//! PostgreSQL の `setval` の非トランザクション性と同じ）。
 
 use crate::catalog::sequence::{SetvalArgs, SetvalError};
 use crate::catalog::{CatalogError, ColumnType};

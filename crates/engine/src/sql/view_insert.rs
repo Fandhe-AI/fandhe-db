@@ -1,24 +1,23 @@
-//! ビューへの `INSERT` の基表への書き換え（TABLE-43・SQL-49・RLS-10。Issue #1671）。
+//! ビューへの `INSERT` の基表への書き換え（TABLE-43・SQL-49・RLS-10）。
 //!
-//! 責務境界: `INSERT INTO <view> (<公開名>, ...) VALUES ... [ON CONFLICT ...] [RETURNING ...]`
-//! の構造検証済みの形（[`ValidatedViewInsert`]）を、基表への [`ValidatedInsert`] へ名前の写像だけで
-//! 書き換える。SQL 文字列は組み立てず、書き換え後の束縛・実行・制約・RLS・台帳は既存の基表 INSERT
-//! 経路（`core.rs` の `execute_insert_form` 等）にそのまま乗る（第 2 の書き込み経路を作らない）。
-//! INSTEAD OF トリガ（TABLE-45・Issue #3193）を持つビューへの書き込みは本モジュールを通らずトリガへ振り分けられる
-//! （`core::view_instead_of`。自動更新可能でもトリガを優先する）。トリガの無いビューの挙動は変えない。
-//! 呼び出し元は `core.rs`: Parse 時は [`check_view_insert`]（判定だけ）、Execute／Describe 時は
-//! [`rewrite_view_insert`]（現在のカタログで書き換え）を呼ぶ。Parse 時の写像は持ち越さない。
+//! `INSERT INTO <view> (<公開名>, ...) VALUES ... [ON CONFLICT ...] [RETURNING ...]` の
+//! 構造検証済みの形（[`ValidatedViewInsert`]）を、基表への [`ValidatedInsert`] へ名前の写像だけで
+//! 書き換える。SQL 文字列は組み立てず、束縛・実行・制約・RLS・台帳は既存の基表 INSERT 経路
+//! （`core.rs` の `execute_insert_form` 等）に乗る（第 2 の書き込み経路を作らない）。
+//! INSTEAD OF トリガ（TABLE-45）を持つビューへの書き込みは本モジュールを通らずトリガへ
+//! 振り分けられる（`core::view_instead_of`）。呼び出し元は `core.rs`: Parse 時は
+//! [`check_view_insert`]（判定だけ）、Execute／Describe 時は [`rewrite_view_insert`]
+//! （現在のカタログで書き換え）。Parse 時の写像は持ち越さない。
+//! 判定は `sql::view_updatable`（自動更新可能性）と `sql::view::resolve_from`（連鎖の畳み込み・
+//! 公開列集合・列別名の対応）に乗る。
 //!
-//! 判定は第 2 の判定器を作らず `sql::view_updatable`（自動更新可能性）と `sql::view::resolve_from`
-//! （連鎖の畳み込み・公開列集合・列別名の対応）に乗る。
+//! 順序の不変条件（`sql::view_alias` と同じ）: 公開列集合の検査を**公開名に対して先に**行い、
+//! そのあとで物理名へ写す。公開されていない基表の列への書き込みは `42703`（ビューの列スコープ
+//! 契約）。別名で疑似列 `id` へ写る公開名はどの位置でも `0A000`（fail-closed）。
 //!
-//! 順序の不変条件（`sql::view_alias` と同じ）: ビューの公開列集合の検査を**公開名に対して先に**行い、
-//! そのあとで物理名へ写す。公開されていない基表の列への書き込みは `42703` で拒否する（ビューの
-//! 列スコープ契約）。別名で疑似列 `id` へ写る公開名は、どの位置でも `0A000`（fail-closed）。
-//!
-//! 変えないもの: ビューの `WHERE` 述語は `INSERT` に適用しない（ビュー条件の外の行も挿入される。
-//! 検査は `WITH CHECK OPTION`〔Issue #1673〕の担当）。ビューに現れない基表の列は、基表 `INSERT` で
-//! 列を省略したときと同じく基表の `DEFAULT`（無ければ NULL）になる。
+//! ビューの `WHERE` 述語は `INSERT` に適用しない（ビュー条件の外の行も挿入される。検査は
+//! `WITH CHECK OPTION`〔Issue #1673〕の担当）。ビューに現れない基表の列は、列省略時と同じく
+//! 基表の `DEFAULT`（無ければ NULL）になる。
 //!
 //! RLS-10 (b): 名前の写像だけで行の可視性には関与しない。挿入行の所有テナントは書き込み
 //! セッションの `PolicyContext` が決め、ビュー作成者の可視性は引き継がれない。

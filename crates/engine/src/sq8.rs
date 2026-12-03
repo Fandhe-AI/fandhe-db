@@ -1,46 +1,22 @@
-//! 次元ごと min/max による対称スカラー量子化（SQ8）の共有変換層
-//! （Issue #521・親 #520／Phase 4 親 #459。ポインタ: TASK-132・TASK-156・
-//! CORE-16）。qdrant `encoded_vectors_u8` と同型の対称量子化を、`f16.rs`
-//! （f16 常駐・Issue #514）と同じ「変換ロジックを 1 箇所へ集約し、
-//! 常駐表現へのエンコード層としてのみ使う」位置づけで実装する
-//! （`docs/design/simd-intrinsics-adoption.md` 決定 3・決定 5）。
+//! 次元ごと min/max による対称スカラー量子化（SQ8）の共有変換層（TASK-132・TASK-156・CORE-16）。
+//! `f16.rs` と同じく変換ロジックを 1 箇所へ集約し、常駐表現へのエンコード層としてのみ使う
+//! （`docs/design/simd-intrinsics-adoption.md` 決定 3・決定 5）。外部クレート（`half`／`simsimd` 等）は
+//! 依存最小方針（[dependency-policy](../../../.claude/rules/dependency-policy.md)）により不採用。
 //!
-//! `hnsw.rs::NodeVectors::I8`（HNSW 索引ノードの i8 常駐表現）が本モジュール
-//! の唯一の呼び出し元。索引凍結（`HnswIndex::freeze_from`）時に 1 回だけ
-//! [`fit_dim_params`]・[`encode_rows`] を呼び、探索時のスコア計算は
-//! [`dequantize`] による復号 dot（コード×スケールを f32 化してから
-//! クエリ f32 と内積する）で行う。次元別スケールをノード側にだけ持たせ、
-//! クエリ側は量子化せず f32 のまま比較するため、`f16::encode_rows` と同じ
-//! 「格納側だけを低精度化する」非対称な設計になる。索引ヒットの最終スコアは
-//! 常に `kernel::dot`（f32・アリーナ再計算）を経由するため
-//! （`docs/design/simd-intrinsics-adoption.md` 決定 5）、この近似は候補生成段
-//! にのみ影響する。整数 i8×i8 dot カーネル（VNNI／NEON dotprod）は本 Issue の
-//! 対象外（#522・#524・#525）。
+//! 唯一の呼び出し元は `hnsw.rs::NodeVectors::I8`。索引凍結（`HnswIndex::freeze_from`）時に 1 回だけ
+//! [`fit_dim_params`]・[`encode_rows`] を呼び、探索時は [`dequantize`] による復号 dot（コード×スケールを
+//! f32 化してクエリ f32 と内積）で候補を生成する。次元別スケールはノード側にだけ持たせ、クエリは
+//! 量子化しない。索引ヒットの最終スコアは常に `kernel::dot`（f32・アリーナ再計算）なので、
+//! 量子化の近似は候補生成段にのみ影響する。
 //!
-//! `half`／`simsimd` 等の外部クレートは依存最小方針
-//! （[dependency-policy](../../../.claude/rules/dependency-policy.md)）
-//! により不採用（自作の変換関数のみで完結する）。
+//! # 整数 i8×i8 dot
 //!
-//! # 整数 i8×i8 dot（Issue #522・親 #520・前提 #521。ポインタ: TASK-132・
-//! TASK-156・CORE-16）
-//!
-//! 上記の [`dot_i8_f32`]（クエリ非量子化の復号 dot）に加え、クエリ側も
-//! 量子化してから `isa::I8Kernel::dot_i8`（VNNI／i16 widen／NEON dotprod
-//! 〔Issue #525〕の整数カーネル）で計算する経路を [`prepare_query`] として
-//! 提供する。ノード側コード
-//! `code_d ∈ [-127, 127]`（本モジュール既存の対称量子化）はそのままに、
-//! クエリ側は「次元ごとスケールで一旦 code 空間へ写像した値
-//! （`q'_d = scale_d * q_d`）」に単一スケール `s_q = max_d|q'_d| / 127` で
-//! 対称量子化する二重量子化になる（候補生成スコアのみに影響し、索引ヒットの
-//! 最終スコアは常に `kernel::dot`〔f32・アリーナ再計算〕のまま——
-//! `docs/design/simd-intrinsics-adoption.md` 決定 5）。
-//!
-//! `isa::I8Kernel::dot_i8` が使う `vpdpbusd`（u8×s8→i32）系命令に合わせ、
-//! クエリ側コードを `u_d = (qq_d as i16 + 128) as u8 ∈ [1, 255]` へ符号なし
-//! シフトし、ノード側の `hnsw.rs::NodeVectors::I8`（`hnsw.rs::freeze_from`
-//! が凍結時に 1 回計算する [`row_sums`]）を使って
-//! `Σ qq_d*code_d == Σ u_d*code_d − 128*row_sum` で復元する
-//! （`docs/design/hnsw-sq8-resident.md`「Issue #522」節参照）。
+//! [`prepare_query`] は、クエリ側も量子化して `isa::I8Kernel::dot_i8`（VNNI／i16 widen／NEON dotprod）で
+//! 計算する経路を提供する。ノード側コード `code_d ∈ [-127, 127]` はそのままに、クエリ側は
+//! `q'_d = scale_d * q_d` を単一スケール `s_q = max_d|q'_d| / 127` で対称量子化する（二重量子化）。
+//! `vpdpbusd`（u8×s8→i32）に合わせてクエリ側コードを `u_d = (qq_d as i16 + 128) as u8 ∈ [1, 255]` へ
+//! シフトし、凍結時に 1 回計算する [`row_sums`] で `Σ qq_d*code_d == Σ u_d*code_d − 128*row_sum` と
+//! 復元する（`docs/design/hnsw-sq8-resident.md`「Issue #522」節）。
 
 /// 対称量子化のコード上限（`i8` の `-128` は使わない。qdrant
 /// `encoded_vectors_u8` と同じ `[-127, 127]` の対称範囲）。
@@ -87,8 +63,7 @@ pub(crate) enum Sq8Error {
     /// 出力バッファの確保に失敗した（`try_reserve_exact` が `Err`）。
     AllocationFailed,
     /// `index` 次元目のスケール（f64 で算出した `max(|min|, |max|) / CODE_MAX`
-    /// を f32 へ丸めた値）が境界を保持できなかった（PR #617 codex-review P1
-    /// 指摘）。次の 2 状態のいずれかを指す——(1) 次元の値が非零（`max_abs >
+    /// を f32 へ丸めた値）が境界を保持できなかった。次の 2 状態のいずれかを指す——(1) 次元の値が非零（`max_abs >
     /// 0.0`）にもかかわらずスケールが `0.0` へアンダーフローし、
     /// `quantize_scalar_f64` の `scale == 0.0` 早期リターンにより全コードが
     /// 消失する、(2) f64→f32 丸めで拡大したスケールを `CODE_MAX`（127）倍
@@ -115,7 +90,7 @@ pub(crate) enum Sq8Error {
 /// `value / scale` を round-half-away-from-zero で丸め、`[-127, 127]` へ
 /// クランプして `i8` へ変換する（qdrant `encoded_vectors_u8` と同じ規律。
 /// `packed_i8.rs::row_scale_f64` と同じく、丸めまでを f64 精度で行ってから
-/// 最後に narrow する——#598 codex P1 指摘の再発防止）。`scale == 0.0`
+/// 最後に narrow する）。`scale == 0.0`
 /// （定数 0 次元）は除算せず `0` を返す。
 pub(crate) fn quantize_scalar_f64(value: f64, scale: f64) -> i8 {
     if scale == 0.0 {
@@ -173,14 +148,13 @@ pub(crate) fn fit_dim_params(dim: usize, rows: &[f32]) -> Result<Sq8DimParams, S
         let scale = scale_f64 as f32;
         // 非零成分（max_abs > 0.0）なのにスケールが 0.0 へアンダーフローする
         // と、quantize_scalar_f64 の scale == 0.0 早期リターンで当該次元の
-        // 全コードが 0 に潰れ値が消失する（PR #617 codex-review P1 指摘）。
+        // 全コードが 0 に潰れ値が消失する。
         if max_abs > 0.0 && scale == 0.0 {
             return Err(Sq8Error::ScaleOutOfRange { index });
         }
         // f64→f32 丸めでスケールが真値より拡大され得るため、CODE_MAX（127）倍
         // した復号後の最大値を f64 精度で検算する。f32::MAX を超える場合、
-        // dequantize の f32 乗算（127.0f32 * scale）が Infinity へ丸まり得る
-        // （PR #617 codex-review P1 指摘）。
+        // dequantize の f32 乗算（127.0f32 * scale）が Infinity へ丸まり得る。
         let decoded_max = f64::from(scale) * CODE_MAX;
         if !decoded_max.is_finite() || decoded_max > f64::from(f32::MAX) {
             return Err(Sq8Error::ScaleOutOfRange { index });
@@ -551,9 +525,9 @@ mod tests {
     }
 
     /// 非零値のみを含む次元でも、真のスケール（f64）が f32 の最小正
-    /// subnormal を下回るほど極小だと f64→f32 丸めで 0.0 へ潰れる（PR #617
-    /// codex-review P1 指摘: `scale == 0.0` は `quantize_scalar_f64` の
-    /// 早期リターンにより当該次元の全コードを 0 にし値を消失させる）。
+    /// subnormal を下回るほど極小だと f64→f32 丸めで 0.0 へ潰れる
+    /// （`scale == 0.0` は `quantize_scalar_f64` の早期リターンにより当該次元の
+    /// 全コードを 0 にし値を消失させる）。
     /// `fit_dim_params` はこれを `Sq8Error::ScaleOutOfRange` として検出し
     /// 拒否しなければならない（呼び出し元 `hnsw.rs::freeze_from` は `F32`
     /// 常駐へ縮退する）。
@@ -572,8 +546,8 @@ mod tests {
 
     /// f64 で算出したスケールを f32 へ丸める際に真値より拡大され得るため、
     /// `CODE_MAX`（127）倍した復号後の最大値が `f32::MAX` を超えると
-    /// `dequantize` の f32 乗算が `Infinity` へ丸まり得る（PR #617
-    /// codex-review P1 指摘）。`fit_dim_params` はこの次元を
+    /// `dequantize` の f32 乗算が `Infinity` へ丸まり得る。
+    /// `fit_dim_params` はこの次元を
     /// `Sq8Error::ScaleOutOfRange` として拒否しなければならない。
     #[test]
     fn fit_dim_params_rejects_scale_that_overflows_on_decode() {

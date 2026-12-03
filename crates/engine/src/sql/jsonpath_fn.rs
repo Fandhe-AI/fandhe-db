@@ -1,24 +1,22 @@
-//! `jsonb_path_*` 関数（`jsonb_path_query_array`・`jsonb_path_query_first`・
-//! `jsonb_path_exists`・`jsonb_path_match`）の束縛と評価（TABLE-25 ポインタ・Issue #2185）。
+//! `jsonb_path_*` 関数（`jsonb_path_query_array`・`jsonb_path_query_first`・`jsonb_path_exists`・
+//! `jsonb_path_match`）の束縛と評価（TABLE-25 ポインタ）。
 //!
-//! 責務境界: `sql::udf_call` の `bind_call` が名前を [`is_jsonpath_fn_name`] で判定して
-//! [`bind_jsonpath_fn`] へ委譲し、式評価器（`eval_with_scalars`）が束縛結果
-//! （`BoundExpr::JsonPathFn`）を [`eval_jsonpath_fn`] で評価する。jsonpath の字句・構文解析
-//! と評価の意味論は `crate::json::jsonpath`（Issue #2183・#2184）が担い、本モジュールは
-//! 「SQL の引数規則・NULL 規則・エラー写像・結果の直列化上限」を足すだけの配線層である。
+//! `sql::udf_call` の `bind_call` が名前を [`is_jsonpath_fn_name`] で判定して [`bind_jsonpath_fn`] へ委譲し、
+//! 式評価器が束縛結果（`BoundExpr::JsonPathFn`）を [`eval_jsonpath_fn`] で評価する。jsonpath の字句・構文解析
+//! と意味論は `crate::json::jsonpath` が担い、本モジュールは SQL の引数規則・NULL 規則・エラー写像・
+//! 結果の直列化上限を足すだけの配線層である。
 //!
 //! 束縛時に確定するもの（評価時に再判定しない）:
-//! - **path**: 型なし文字列リテラルだけを受理し、束縛時に `parse_jsonpath` する（PostgreSQL も
-//!   unknown → jsonpath の変換は解析段で行うため、行が無い表でも構文エラーになる）。
-//!   `jsonpath` 型そのもの（CAST・列）は後続の担当で、リテラル以外は `42883`。
-//! - **silent**: 真偽リテラル・文字列・`NULL` の定数だけ（行ごとの評価は初版の対象外）。
-//! - **上限**: [`JsonPathLimitsScope`] が文の束縛区間に張る `EngineCore::jsonpath_limits` を
-//!   束縛時に読んで焼き込む。評価が並列ワーカーのスレッドで走っても束縛時の値を使う。
+//! - path: 型なし文字列リテラルだけを受理し、束縛時に `parse_jsonpath` する（行が無い表でも構文エラーになる）。
+//!   リテラル以外（`jsonpath` 型の CAST・列）は `42883`。
+//! - silent: 真偽リテラル・文字列・`NULL` の定数だけ（行ごとの評価は対象外）。
+//! - 上限: [`JsonPathLimitsScope`] が張る `EngineCore::jsonpath_limits` を束縛時に読んで焼き込む
+//!   （評価が並列ワーカーのスレッドで走っても束縛時の値を使う）。
 //!
-//! 安全側の設計: 結果は `serialize_jsonb_bounded` で長さ・深さ・要素数を検査する（超過は
-//! `54000`）。評価器のエラーは `SilentArg` で抑止できるものだけ評価器側が抑止し、`54000`・
-//! `42704`・`22023`・`0A000` は常に呼び出し元へ返る。エラー文は評価器が持つ固定の英語文で、
-//! 入力の断片を含めない。評価器は渡された値だけを読む純関数で、テナント情報に触れない。
+//! 安全側の設計: 結果は `serialize_jsonb_bounded` で長さ・深さ・要素数を検査する（超過は `54000`）。評価器の
+//! エラーは `SilentArg` で抑止できるものだけ抑止し、`54000`・`42704`・`22023`・`0A000` は常に呼び出し元へ返る。
+//! エラー文は評価器が持つ固定の英語文で入力の断片を含めない。評価器は渡された値だけを読む純関数で、
+//! テナント情報に触れない。
 
 use std::borrow::Cow;
 use std::cell::Cell;

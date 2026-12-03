@@ -23,8 +23,8 @@ use engine::search_engine;
 use engine::storage::{RowInput, Storage, Visibility};
 use engine::tenant::TenantWriteError;
 
-// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-// `crates/engine/src/test_util/temp_db.rs` へ一本化した。
+// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は
+// `crates/engine/src/test_util/temp_db.rs` に一本化している。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -186,7 +186,7 @@ fn ext1_brute_force_top_k_ranks_self_match_first() {
         })
         .collect();
     // テナント境界付きバッチ API 経由（生の `Storage::insert_rows_into_table` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         &storage,
@@ -425,7 +425,7 @@ fn ext2_scan_table_page_returns_only_own_table_rows() {
         })
         .collect();
     // テナント境界付きバッチ API 経由（生の `Storage::insert_rows_into_table` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         &storage,
@@ -648,7 +648,7 @@ fn ext2_insert_rows_into_table_discards_whole_transaction_on_mid_batch_failure()
     );
 }
 
-// --- scan_table_page ページング契約（TASK-146 レビュー指摘対応） ------------------
+// --- scan_table_page ページング契約（TASK-146） ------------------
 // `catalog.rs::scan_table_page` は `storage.rs::scan_page`（TASK-140/141）と同じ
 // カーソル・打ち切り契約を独自実装で再現している。`storage.rs` 側の同名テストと
 // 対になる形でテーブルスコープ版を検証する。
@@ -680,7 +680,7 @@ fn ext2_scan_table_page_resumes_via_after_cursor_across_pages() {
         })
         .collect();
     // テナント境界付きバッチ API 経由（生の `Storage::insert_rows_into_table` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         &storage,
@@ -759,7 +759,7 @@ fn ext2_scan_table_page_byte_budget_caps_page_and_resume_covers_all_rows_without
         })
         .collect();
     // テナント境界付きバッチ API 経由（生の `Storage::insert_rows_into_table` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         &storage,
@@ -882,7 +882,7 @@ fn ext2_scan_table_page_after_u64_max_returns_empty_page() {
 
 #[test]
 fn ext2_insert_rows_into_table_rejects_empty_batch_against_nonexistent_table() {
-    // codex レビュー指摘（PR #130・P1）対応の回帰テスト。`rows.is_empty()` の早期
+    // 回帰テスト。`rows.is_empty()` の早期
     // return をカタログ存在確認より先に置くと、存在しないテーブルへの空バッチ挿入が
     // `Ok(())` になり「テーブル不存在は fail-closed に `Err`」という契約を空バッチ
     // という入力値で迂回できてしまう。
@@ -908,7 +908,7 @@ fn ext2_insert_rows_into_table_rejects_empty_batch_against_nonexistent_table() {
 
 #[test]
 fn ext2_scan_table_page_rejects_limit_zero_against_nonexistent_table() {
-    // codex レビュー指摘（PR #130・P1／cursor Low）対応の回帰テスト。`limit == 0` の
+    // 回帰テスト。`limit == 0` の
     // 早期 return をカタログ存在確認より先に置くと、存在しないテーブルへの limit=0
     // 走査が空ページで成功してしまい、同じくテーブル不存在の fail-closed 契約を
     // 迂回できてしまう。

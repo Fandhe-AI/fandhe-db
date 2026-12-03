@@ -1,39 +1,22 @@
-//! SQL 表層の評価順序規則・`HINT ORDER(...)`（TASK-76・SQL-7 参照。
-//! `docs/spec/05-tasks.md` TASK-76・`docs/spec/04-behavior/sql-surface.md` SQL-7・
-//! `docs/spec/04-behavior/rls.md` RLS-5・RLS-7・RLS-8）。
+//! SQL 表層の評価順序規則・`HINT ORDER(...)`（TASK-76・SQL-7・RLS-5・RLS-7・RLS-8。
+//! `docs/spec/04-behavior/sql-surface.md`・`rls.md`）。
 //!
-//! 責務境界: [`allowlist`](crate::sql::allowlist) が構造検証で受理した `HINT ORDER(...)`
-//! （RLS・SCALAR・DISTANCE の順列）を、実行不能な状態を型で作れない
-//! [`EvaluationOrder`] へ変換する。[`exec`](crate::sql::exec) はこの値から
-//! [`ExecutionPlan`] を導出して実行順序を決める。
+//! [`allowlist`](crate::sql::allowlist) が構造検証で受理した `HINT ORDER(...)`
+//! （RLS・SCALAR・DISTANCE の順列）を、実行不能な状態を型で作れない [`EvaluationOrder`] へ
+//! 変換する。[`exec`](crate::sql::exec) はこの値から [`ExecutionPlan`] を導出して実行順序を決める。
 //!
-//! **P0（テナント境界）**: `HINT ORDER` は RLS を後段に置くことを許すが、
-//! 候補集合構築時の暗黙 RLS 事前フィルタ（`exec.rs` の
-//! `VectorArena::build_filtered_with_rows_in_txn` の `predicate`）は
-//! `HINT ORDER` の内容にかかわらず常に適用され続ける（本モジュールはこの事前
-//! フィルタの適用有無には関与しない）。`HINT ORDER` は RLS 段の実行位置の見かけ上の
-//! 記述に過ぎず、RLS の適用そのものを外す・弱める手段にはならない
-//! （security.md「fail-open にする変更は P0」）。
+//! **P0（テナント境界）**: `HINT ORDER` は RLS を後段に置くことを許すが、候補集合構築時の
+//! 暗黙 RLS 事前フィルタ（`exec.rs` の `VectorArena::build_filtered_with_rows_in_txn` の
+//! `predicate`）は `HINT ORDER` の内容にかかわらず常に適用される。`HINT ORDER` は RLS 段の
+//! 実行位置の記述に過ぎず、RLS の適用を外す・弱める手段にはならない（security.md）。
 //!
-//! 加えて、`exec.rs` は最終結果に対して [`crate::rls::RlsSafetyNet`]（TASK-136・
-//! RLS-5）を無条件に適用する。現状はこの事前フィルタと同じ `arena`
-//! （`ctx.is_visible` を通過済みの候補集合）由来のテナント・可視性ラベルで
-//! 再判定するため、今この経路単体では不可視行を追加で落とすことはない
-//! （事前フィルタが唯一の実効的な防御線）。それでも安全網を `Option` や条件分岐で
-//! 無効化できない構造にしておくのは、候補集合の構築元が将来広がった場合
-//! （例: 事前フィルタを経由しない別経路の追加）に、その時点の `exec.rs` 側の
-//! 変更漏れだけで RLS 違反が起こらないようにする構造的な歯止め
-//! （defense-in-depth）としてであり、「今の実行経路で 2 つの独立した検査が
-//! 効いている」という主張ではない。安全網の実装・witness 型（通過済み hits
-//! だけを持ち出せる型）は `rls.rs` 側の管轄（TASK-136 で `sql::plan` から
-//! 再配置）で、本モジュールはそれを分岐させる真偽値を [`ExecutionPlan`] に
-//! 持たせない設計だけを担う。
+//! `exec.rs` は最終結果に [`crate::rls::RlsSafetyNet`]（RLS-5）も無条件に適用する。現状は事前
+//! フィルタと同じ候補集合由来のラベルで再判定するため単体で追加の除去はしないが、候補集合の
+//! 構築元が広がった場合の多層防御として、無効化できない構造にしてある。安全網と witness 型は
+//! `rls.rs` の管轄で、本モジュールはそれを分岐させる真偽値を [`ExecutionPlan`] に持たせない。
 //!
-//! [`apply_rls_safety_net`] は TASK-136 で `crate::rls::RlsSafetyNet` へ実装を
-//! 再配置した後も、main へマージ済みの公開 `pub fn` との互換性のために
-//! `#[deprecated]` 付きで残す（PR #192 codex-review P1 対応）。呼び出し元
-//! （`sql::exec`）はすでに `RlsSafetyNet` を直接使っており、本関数はワーク
-//! スペース内では未参照。
+//! [`apply_rls_safety_net`] は互換性のため `#[deprecated]` 付きで残す。`sql::exec` は
+//! `RlsSafetyNet` を直接使っており、本関数はワークスペース内で未参照。
 
 /// `HINT ORDER(...)` が受理する評価段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,24 +121,18 @@ impl ExecutionPlan {
     }
 }
 
-/// RLS 実行時安全網（RLS-5）の旧 API（TASK-76）。TASK-136 で実装を
-/// [`crate::rls::RlsSafetyNet`] へ再配置した後も、main へマージ済みの公開 API
-/// との互換性のために残す（PR #192 codex-review P1 対応）。
+/// RLS 実行時安全網（RLS-5）の旧 API。[`crate::rls::RlsSafetyNet`] へ実装を再配置した後も、
+/// 公開 API の互換性のために `#[deprecated]` 付きで残す。
 ///
 /// `hits`（DISTANCE 段が返した `(id, score)` の順序付き列）から、
 /// `is_visible(tenant_id, visibility)` が `false` を返す行、および
 /// `tenant_id`/`visibility` を引けない行（データ不整合。fail-closed に除去）を除く。
-/// `hits` の相対順序は保つ（`filter` ベースで安定。要素の並べ替えは行わない）。
+/// `hits` の相対順序は保つ。
 ///
-/// `RlsSafetyNet::apply` へ内部委譲しない: `RlsSafetyNet` は判定ロジックを
-/// `PolicyContext::is_visible` に固定することで「呼び出し元が判定を差し替えて
-/// 検査を弱められない」契約を保証しており（`rls.rs` モジュールドキュメント参照）、
-/// 本関数の `is_visible: F` のような任意の述語注入を許す口を新設すると、その
-/// 契約自体を破ることになる（security.md P0「テナント境界の検査を外す/緩める
-/// 経路を作らない」）。互換性のためだけに `RlsSafetyNet` 側の設計を緩めるのは
-/// 本末転倒のため、本関数は旧実装をそのまま保持し、
-/// `sql::plan::tests::deprecated_wrapper_matches_rls_safety_net` で
-/// `RlsSafetyNet::apply` と同一入力に対し同一結果になることをテストで固定する。
+/// `RlsSafetyNet::apply` へは委譲しない。`RlsSafetyNet` は判定を `PolicyContext::is_visible` に
+/// 固定して「呼び出し元が判定を差し替えて検査を弱められない」契約を保証しており（`rls.rs`
+/// 参照）、任意の述語を注入できる口を新設するとその契約を破る（security.md P0）。
+/// 同一入力で同一結果になることは `deprecated_wrapper_matches_rls_safety_net` が固定する。
 #[deprecated(note = "use crate::rls::RlsSafetyNet instead")]
 pub fn apply_rls_safety_net<F>(
     hits: Vec<(u64, f64)>,
@@ -299,11 +276,10 @@ mod tests {
 
     // --- 旧 API 互換（apply_rls_safety_net）---------------------------------------
 
-    /// PR #192 codex-review P1 対応: `#[deprecated]` で復元した旧 API
-    /// `apply_rls_safety_net` が、現行実装 `crate::rls::RlsSafetyNet::apply` と
+    /// 復元した旧 API `apply_rls_safety_net` が、現行実装 `crate::rls::RlsSafetyNet::apply` と
     /// 同一入力に対し同一結果（生き残る id・順序・除去件数）を返すことを固定する。
-    /// テナント不一致による除去（fail-closed の可視性判定）と、ラベルを引けない
-    /// id の除去（`None` 分岐。データ不整合時の fail-closed）の両方を含める
+    /// テナント不一致による除去と、ラベルを引けない id の除去（`None` 分岐。データ不整合時の
+    /// fail-closed）の両方を含める。
     /// （どちらも通す自明なケースだけでは互換性の証明にならないため）。
     #[test]
     #[allow(deprecated)]

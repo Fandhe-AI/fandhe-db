@@ -1,26 +1,19 @@
 //! `UPDATE … FROM`／`DELETE … USING` の `RETURNING`（Issue #1756・SQL-53 のポインタ）の
 //! 束縛・投影・収集を担う。FROM／USING 側の列も参照できる点だけが従来の `RETURNING`
-//! （[`crate::sql::returning`]）との違いで、対象表の列は `returning::project_row` へ
-//! そのまま委譲する（第 2 の投影実装を作らない。「対象表の列だけを参照する場合は従来と
-//! 同じ列・行」を構造的に保証する）。
+//! （[`crate::sql::returning`]）との違いで、対象表の列は `returning::project_row` へ委譲する
+//! （第 2 の投影実装を作らず、対象表の列だけを参照する場合は従来と同じ列・行を保証する）。
 //!
-//! 責務境界: 名前解決は `sql::relation::BindingScope`（`relations[0]` = 対象表、
-//! `relations[1..]` = FROM／USING の宣言順）に委譲し、FROM／USING の構文束縛（#1754）・
-//! 結合実行と多重一致の一意化（#1755）の結果を受け取って `RETURNING` だけを担う。
-//! RLS（RLS-10 のポインタ）は呼び出し側の走査が書き込むセッションの `PolicyContext` で
-//! 各表を独立に評価することで担保し、ここでは対象行の再判定
-//! （[`joined_returning_collector`]）だけを行う。
-//!
-//! 結線（Issue #3204）: 構文段（`sql::allowlist` の `parse_dml_from_returning_clause`）→ 束縛
-//! （`sql::dml_from`）→ 計画（`sql::join::dml_plan` が source 側の参照列を走査へ載せ、
-//! [`BoundFromReturning::assign_source_cells`] でセル位置を確定）→ 実行（`core::dml_join_exec` が
-//! [`joined_returning_collector`] を組み立てる）の順に使われる。
-//!
-//! 式・別名の受理範囲（Issue #3251）: 任意の relation の列参照への `AS` 別名と、**対象表の列だけ**を
-//! 参照する式・組み込み関数・UDF を受理する。式は対象表側の投影として SELECT・基表 DML と同じ束縛
-//! （`parser::bind_returning_with_udfs`）・評価（[`returning::ReturningProjector`]）へ委譲し、第 2 の
-//! 式評価器を作らない。FROM／USING 側の列を式の中で参照する形は、結合中間行を評価器へ渡す基盤が無いため
-//! 構文段が `0A000` で拒否する（fail-closed。SET の式と同じ境界）。
+//! - 名前解決は `sql::relation::BindingScope`（`relations[0]` = 対象表、`relations[1..]` =
+//!   FROM／USING の宣言順）に委譲する。RLS（RLS-10 のポインタ）は呼び出し側の走査が書き込む
+//!   セッションの `PolicyContext` で各表を独立に評価して担保し、ここでは対象行の再判定
+//!   （[`joined_returning_collector`]）だけを行う。
+//! - 結線（Issue #3204）: 構文段（`parse_dml_from_returning_clause`）→ 束縛（`sql::dml_from`）→
+//!   計画（`sql::join::dml_plan` が [`BoundFromReturning::assign_source_cells`] でセル位置を確定）
+//!   → 実行（`core::dml_join_exec` が [`joined_returning_collector`] を組み立てる）。
+//! - 受理範囲（Issue #3251）: 任意の relation の列参照への `AS` 別名と、**対象表の列だけ**を参照する
+//!   式・組み込み関数・UDF。式は `parser::bind_returning_with_udfs`・[`returning::ReturningProjector`]
+//!   へ委譲する（第 2 の式評価器を作らない）。FROM／USING 側の列を式の中で参照する形は、結合中間行を
+//!   評価器へ渡す基盤が無いため構文段が `0A000` で拒否する（fail-closed。SET の式と同じ境界）。
 
 use crate::policy::PolicyContext;
 use crate::row_codec::Value;

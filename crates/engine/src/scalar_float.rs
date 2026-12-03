@@ -1,27 +1,20 @@
 //! `REAL`／`DOUBLE PRECISION` 列型（TABLE-13・TASK-196）の値表現に閉じた解析・整形・
 //! 順序規約を集約するモジュール。
 //!
-//! 責務境界: SQL 表層（`sql::allowlist`・`sql::parser`）がリテラルトークンを
-//! [`parse_real`]／[`parse_double`] で値へ束縛し、投影・wire 応答（`sql::exec`・
-//! wire-server）が [`format_real`]／[`format_double`] でテキスト表現へ戻す。
-//! `row_codec` の encode/decode は本モジュールの値表現（正規化済みの有限値）を
-//! 前提とし、非有限値・符号付きゼロの扱いは呼び出し元ではなくここで一元的に
-//! 決める（型を追加するたびに複数箇所で同じ判断を重複させない）。
+//! SQL 表層が [`parse_real`]／[`parse_double`] でリテラルを値へ束縛し、投影・wire 応答が
+//! [`format_real`]／[`format_double`] でテキスト表現へ戻す。`row_codec` は本モジュールの
+//! 値表現（正規化済みの有限値）を前提とし、非有限値・符号付きゼロの扱いはここで一元的に決める。
 //!
 //! - 非有限値（NaN・±∞）は受け付けない（fail-closed）。
 //! - `-0.0` は `+0.0` へ正規化する（符号付きゼロは保持しない）。
-//! - 比較・ソートは [`cmp_real`]／[`cmp_double`] が唯一の情報源（`total_cmp` を
-//!   基準にしつつ `-0.0 == +0.0` を保つ）。`NULL` の並び位置は呼び出し側の責務。
-//! - `DOUBLE PRECISION` のテキスト表現は PostgreSQL の float8 出力（最短往復桁・
-//!   指数は `1e+20` 形式。Issue #1343・WIRE-13 のポインタ。[`format_double`]）、
-//!   `REAL` は float4 出力（`1e+06` 形式。Issue #1173。[`format_real`]）に揃える。
-//!   `f32`／`f64` は互いを経由せず直接その型の `FromStr` で解析する（二重丸め防止）。
-//! - `COPY FROM` は [`format_real`] の出力（指数表記を含む）を再投入できる必要が
-//!   あるため、閉じた文法で指数表記を受理する [`parse_real_text`] を使う
-//!   （WIRE-17 の往復契約。SQL リテラルの [`parse_real`] も #1187 で指数表記を受理）。
-//!
-//! 指数表記リテラル（`1.5e3`）は Issue #1187 で受理する（PostgreSQL と整合）。
-//! 対象外（申し送り）: 文字列リテラルからの暗黙変換は後続 Issue の担当。
+//! - 比較・ソートは [`cmp_real`]／[`cmp_double`] が唯一の情報源（`total_cmp` 基準で
+//!   `-0.0 == +0.0` を保つ）。`NULL` の並び位置は呼び出し側の責務。
+//! - テキスト表現は PostgreSQL の float8（最短往復桁・`1e+20` 形式）／float4（`1e+06` 形式）
+//!   出力に揃える。`f32`／`f64` は互いを経由せず直接 `FromStr` で解析する（二重丸め防止）。
+//! - `COPY FROM` は [`format_real`] の出力（指数表記を含む）を再投入できる必要があるため、
+//!   閉じた文法で指数表記を受理する [`parse_real_text`] を使う（WIRE-17 の往復契約）。
+//!   SQL リテラルの [`parse_real`] も指数表記（`1.5e3`）を受理する。文字列リテラルからの
+//!   暗黙変換は対象外。
 
 use std::cmp::Ordering;
 

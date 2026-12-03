@@ -1,43 +1,22 @@
-//! 集合演算（`UNION`／`UNION ALL`／`INTERSECT`／`INTERSECT ALL`／`EXCEPT`／`EXCEPT ALL`）の束縛・実行本体
-//! （SQL-29 (c)・RLS-10 (b)・TASK-213）。
+//! 集合演算（`UNION`／`INTERSECT`／`EXCEPT` の各 `ALL` 付きを含む）の束縛・実行本体（SQL-29 (c)・RLS-10 (b)・TASK-213）。
 //!
-//! 責務境界: `sql::allowlist::validate_sql_tokens` が構造検証した
-//! [`crate::sql::allowlist::ValidatedSetOperation`]（構文木は
-//! [`crate::sql::allowlist::SetTree`]。葉は単一テーブルの広域取得
-//! [`crate::sql::allowlist::ValidatedScan`]（Issue #1191 で、括弧付き枝の枝内
-//! `ORDER BY`／`LIMIT`／`OFFSET` と、集計形の枝
-//! [`crate::sql::allowlist::ValidatedAggregate`] を追加。Issue #3270 で式射影の項目と、
-//! `FROM` なしの定数枝 [`crate::sql::allowlist::SetConstBranch`]〔`sql::const_select` の束縛・実行を
-//! 再利用。表を読まない〕を追加）に限定する——TASK-212（`JOIN`・複数
-//! テーブル実行計画基盤）を前提にしない設計判断。TASK-213 は TASK-212 に後続
-//! するが、本実装は各枝を独立した単一テーブル走査として扱うことで基盤の完成を
-//! 待たずに導入する）を受け取り、`core.rs::EngineCore` の SQL 実行経路
-//! （session-less `execute_sql`・セッション経由 `execute_validated_in_session`）
-//! から呼ばれる。
+//! `sql::allowlist::validate_sql_tokens` が構造検証した [`crate::sql::allowlist::ValidatedSetOperation`]
+//! （構文木は [`crate::sql::allowlist::SetTree`]）を受け取り、`core.rs::EngineCore` の実行経路から呼ばれる。
+//! 葉は単一テーブルの広域取得 [`crate::sql::allowlist::ValidatedScan`]（枝内 `ORDER BY`／`LIMIT`／`OFFSET`・
+//! 集計形 [`crate::sql::allowlist::ValidatedAggregate`]・式射影を含む）と、`FROM` なしの定数枝
+//! [`crate::sql::allowlist::SetConstBranch`]（`sql::const_select` を再利用。表を読まない）に限る。
+//! 各枝は既存の広域取得経路（[`crate::sql::scan::execute_scan_with_budget`]）をそのまま通すため、RLS 暗黙適用・
+//! fail-closed のエラー契約を継承する。各枝は呼び出しセッション自身の [`crate::policy::PolicyContext`] で
+//! 独立に評価され、他テナント行が中間結果・重複除去・`INTERSECT`／`EXCEPT` の判定・件数に現れない（RLS-10 (b)）。
+//! 文全体（全枝の走査・合成・行キー生成）で 1 つの累計バイト予算（[`SetOpBudget`]。上限は
+//! [`crate::arena::MAX_ARENA_TOTAL_BYTES`]）を共有する。枝ごとに同予算を使うと最大枝数（既定 16）分の
+//! 結果を同時に保持でき、SQL 入力だけで単一クエリの結果予算を超えるメモリを確保できる（DoS）ため。
 //!
-//! 各枝は既存の広域取得経路（[`crate::sql::scan::execute_scan_with_budget`]）を
-//! そのまま通す。これにより RLS 暗黙適用（RLS-7 相当）・fail-closed のエラー契約を
-//! 第 2 の実行器を作らずに継承する（各枝は呼び出しセッション自身の
-//! [`crate::policy::PolicyContext`] で独立に評価されるため、他テナント行が
-//! 中間結果・重複除去・`INTERSECT`／`EXCEPT` の判定・件数のいずれにも現れない。
-//! RLS-10 (b)）。
-//!
-//! 文全体（全枝の走査・合成・行キー生成）で 1 つの累計バイト予算
-//! （[`SetOpBudget`]。単一クエリの結果予算と同じ上限
-//! [`crate::arena::MAX_ARENA_TOTAL_BYTES`]）を共有する（PR #1105 レビュー指摘
-//! 対応: 各枝が独立に同予算を使い、最大枝数上限（実装既定値 16）分の結果を
-//! `eval_tree` が同時に保持し得ると、単一クエリの結果予算をはるかに超える
-//! 合計メモリを SQL 入力だけで確保できてしまう〔DoS〕ため）。
-//!
-//! 括弧なし末尾の `ORDER BY`（集合全体のソートキー。Issue #3266・#3267）は、本モジュールが出力列名・
-//! 序数を左端の枝の列へ解決し（[`resolve_order_keys`]）、キー型・照合を検査して比較計画にし
-//! （[`plan_set_order_by`]）、合成結果の確定後・`OFFSET`／`LIMIT` の直前に
-//! [`crate::sql::cell_sort::sort_rows`]（安定ソート）で並べ替える。比較できない型・非バイト列順の
-//! 照合は `0A000` で拒否する（未ソートの行や誤順の行を返さない fail-closed）。実行・Describe・
-//! `EXPLAIN`・`DECLARE CURSOR` はいずれも [`prepare`]／[`describe_columns`] を通る。
-//!
-//! スコープ外（Issue #929 の対象外事項。詳細は PR 本文参照）:
-//! - 明示トランザクション内での実行
+//! 括弧なし末尾の `ORDER BY`（Issue #3266・#3267）は、出力列名・序数を左端の枝の列へ解決し
+//! （[`resolve_order_keys`]）、キー型・照合を検査して比較計画にし（[`plan_set_order_by`]）、`OFFSET`／`LIMIT` の
+//! 直前に [`crate::sql::cell_sort::sort_rows`] で並べ替える。比較できない型・非バイト列順の照合は `0A000` で
+//! 拒否する（fail-closed）。実行・Describe・`EXPLAIN`・`DECLARE CURSOR` は [`prepare`]／[`describe_columns`] を通る。
+//! スコープ外: 明示トランザクション内での実行。
 
 use std::collections::{HashMap, HashSet};
 
@@ -95,7 +74,7 @@ impl KeyCounts {
 }
 
 /// 集合演算文全体（全枝の走査・合成・行キー生成）で共有する累計バイト予算
-/// （PR #1105 レビュー指摘対応）。各枝を独立に
+/// 各枝を独立に
 /// [`crate::sql::scan::execute_scan`] の既定予算（[`crate::arena::MAX_ARENA_TOTAL_BYTES`]）
 /// で評価すると、最大 16 枝分の結果を `eval_tree` が同時に保持できてしまい、
 /// 単一クエリの結果予算をはるかに超える合計メモリを SQL 入力だけで確保できる
@@ -334,9 +313,7 @@ pub(crate) fn merge_columns(left: &[ColumnMeta], right: &[ColumnMeta]) -> Vec<Co
 /// `DatatypeMismatch`（`42804`）、重複除去を伴う演算での `VECTOR` 列混在は
 /// `InvalidInput`（`22000`）で拒否する。[`validate_tree_types`]（実行前の事前
 /// 検証）・[`describe_tree`]（Describe 経路）で同じ関数を共有し、判定基準を
-/// 単一化する（PR #1105 レビュー指摘対応: 従来はこの判定ロジックを `eval_tree`
-/// と `describe_tree` の 2 箇所に重複実装しており、判定基準が乖離しうる構造
-/// だった）。
+/// 単一化する。
 pub(crate) fn check_branch_type_compatibility(
     op: SetOperator,
     l_columns: &[ColumnMeta],
@@ -588,10 +565,8 @@ fn len_prefixed_total_len(payload_len: usize) -> Result<usize, SqlSurfaceError> 
 }
 
 /// [`row_key`] が実際に生成するバイト列の長さを、`Vec<u8>` を確保せずに算出
-/// する（PR #1105 レビュー指摘対応: 従来は `row_key` が可変長セルを複製した
-/// `Vec<u8>` を確保した後で `SetOpBudget::charge` を呼んでいたため、予算上限
-/// 付近で同程度の大きさの行キーを、予算検証より前に確保できてしまっていた
-/// 〔security.md「長さフィールドは上限検証してからアロケーションに使う」〕。
+/// する（予算検証より前に行キーを確保させないため。security.md「長さフィールドは
+/// 上限検証してからアロケーションに使う」）。
 /// 呼び出し元は本関数の戻り値を `budget.charge` へ渡してから `row_key` を
 /// 呼ぶこと。`row_key` と同じ型タグ・長さ接頭辞規約に従う必要があるため、
 /// 両者は変更時に必ず同時に保守する（`tests::row_key_len_matches_row_key_
@@ -763,13 +738,10 @@ fn eval_const_branch(
 
 /// 集合演算木全体の列数・列型整合を、行走査（[`eval_tree`]・
 /// [`crate::sql::scan::execute_scan_with_budget`]）より前に確定させる
-/// （PR #1105 レビュー指摘対応: 従来は `eval_tree` が左右の枝を実際に走査して
-/// から `check_branch_type_compatibility` を呼んでいたため、型不一致の文でも
-/// 全行走査・結果確保が先行し、行数・バイト上限エラー（`54000`）が本来返す
-/// べき `DatatypeMismatch`〔`42804`〕より先に成立し得た。`describe_tree` と
-/// 同じ判定基準を、行を一切走査しない `bind_scan`〔`eval_branch` が実際の
-/// 走査で使うのと同じ束縛〕で走査前に確定させる。戻り値は上位の呼び出し元
-/// では使わず、検証のみを目的とする）。
+/// （型不一致の文で、全行走査・結果確保が先行して上限エラー（`54000`）が本来返すべき
+/// `DatatypeMismatch`〔`42804`〕より先に成立しないようにする。`describe_tree` と同じ判定基準を、
+/// 行を走査しない `bind_scan`〔`eval_branch` と同じ束縛〕で確定させる。戻り値は上位では使わず、
+/// 検証のみを目的とする）。
 fn validate_tree_types(
     schemas: &HashMap<String, TableSchema>,
     tree: &SetTree,
@@ -1038,8 +1010,7 @@ pub(crate) fn prepare(
     result_limits: &crate::result_limits::ResultLimits,
     leaves: Option<&mut Vec<BoundSetLeaf>>,
 ) -> Result<(Option<usize>, usize, Vec<OrderKeyPlan>), SqlSurfaceError> {
-    // PR #1105 レビュー指摘対応: 全体 `LIMIT` の範囲検証（`1..=設定値`）を全枝の走査・合成より
-    // 前に行う（[`describe_columns`] と同じ検証を共有し、Execute／Describe の受理・拒否を一致させる）。
+    // 全体 `LIMIT` の範囲検証（`1..=設定値`）を全枝の走査・合成より前に行う（[`describe_columns`] と同じ検証を共有し、Execute／Describe の受理・拒否を一致させる）。
     let validated_limit = match limit {
         Some(n) => Some(crate::sql::parser::validate_search_limit_with(
             n,
@@ -1048,8 +1019,7 @@ pub(crate) fn prepare(
         None => None,
     };
     let validated_offset = crate::sql::parser::validate_search_offset(offset)?;
-    // PR #1105 レビュー指摘対応: 列数・列型整合（`DatatypeMismatch`・`42804`）を全枝の走査・合成より
-    // 前に確定させる（[`validate_tree_types`] のドキュメンテーションコメント参照）。
+    // 列数・列型整合（`DatatypeMismatch`・`42804`）を全枝の走査・合成より前に確定させる（[`validate_tree_types`] のドキュメンテーションコメント参照）。
     let (columns, _) = validate_tree_types(schemas, tree, udfs, leaves)?;
     // Issue #3266・#3267: キーの解決（`42703`／`42702`／`42P10`）→ キー型・照合（`0A000`）。
     let plans = plan_set_order_by(schemas, tree, &columns, order_by)?;
@@ -1134,8 +1104,7 @@ pub(crate) fn aggregate_branch_explain_lines() -> Vec<String> {
 /// （左端の枝）に揃える。`budget` は文全体で共有する累計バイト予算
 /// （[`SetOpBudget`]）で、枝の評価・行キー生成のいずれでも消費する。列数・
 /// 列型整合の検証は本関数の呼び出し前に [`validate_tree_types`] が完結させて
-/// いるため、ここでは繰り返さない（PR #1105 レビュー指摘対応。二重実装を避け、
-/// 走査前検証の判定基準を単一化する）。
+/// いるため、ここでは繰り返さない。
 fn eval_tree(
     read_txn: &impl crate::storage::read_source::ReadSource,
     ctx: &PolicyContext,
@@ -1196,8 +1165,7 @@ fn eval_tree(
                         // Issue #1952: 協調的中断の確認点（UNION の重複除去の行ごと。commit 前の読み取り経路）。
                         crate::interrupt::check()?;
                         // 行キー生成も文全体で共有する累計バイト予算の対象
-                        // （PR #1105 レビュー指摘対応。`seen` への格納で複製される
-                        // 分の追加メモリを見逃さない）。長さを `row_key_len` で
+                        // （`seen` への格納で複製される分の追加メモリを見逃さない）。長さを `row_key_len` で
                         // 先に算出して予算を確認してから `row_key` で実際に
                         // `Vec<u8>` を確保する（予算超過時に確保前に拒否する。
                         // 逆順だと上限直前で確保してから拒否することになる）。
@@ -1444,9 +1412,8 @@ pub(crate) fn execute_with_budget_and_result_limits(
 /// Describe（拡張クエリプロトコル）向けに、検索本体を実行せず結果列メタデータ
 /// だけを導出する。`bind_scan_with_dummy_flags` で枝を束縛し、[`execute`] と
 /// 同じ型整合検証（§2.2）を行う（行走査は一切行わない）。`limit` は全体
-/// `LIMIT`（任意）で、[`execute`] と同じ範囲検証（`1..=MAX_SEARCH_K`）を行う
-/// （PR #1105 レビュー指摘対応: 従来は Describe が全体 `LIMIT` を一切検証せず、
-/// Execute では拒否される範囲外の値が Describe だけ受理されてしまっていた）。
+/// `LIMIT`（任意）で、[`execute`] と同じ範囲検証（`1..=MAX_SEARCH_K`）を行い、
+/// Execute と Describe の受理範囲を一致させる。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn describe_columns(
     schemas: &HashMap<String, TableSchema>,
@@ -1741,8 +1708,7 @@ mod tests {
         assert_eq!(result.rows.len(), 2);
     }
 
-    /// PR #1105 レビュー指摘の回帰: 行キー生成（`UNION` の重複除去）も共有予算の
-    /// 対象であること。2 枝分の行データ自体は収まるが、行キーの複製分を追加すると
+    /// 行キー生成（`UNION` の重複除去）も共有予算の対象であること。2 枝分の行データ自体は収まるが、行キーの複製分を追加すると
     /// 超える上限では `UNION`（重複除去あり）が `54000` になることを確認する
     /// （`UNION ALL` は行キーを生成しないため同じ上限でも成功するはずだが、本
     /// テストは行キー計上の有無に絞って確認するため `UNION` 側のみを検証する）。
@@ -2070,8 +2036,7 @@ mod tests {
         assert_ne!(key("10").0, key("1").0);
     }
 
-    /// PR #1105 レビュー指摘の回帰（set_op.rs:393・415・423）: [`row_key_len`]
-    /// が算出する長さは、[`row_key`] が実際に確保する `Vec<u8>` の長さと
+    /// [`row_key_len`] が算出する長さは、[`row_key`] が実際に確保する `Vec<u8>` の長さと
     /// 全 variant で一致すること（両者は変更時に必ず同時に保守する必要が
     /// あるため、この一致検証が乖離を検出する）。
     #[test]

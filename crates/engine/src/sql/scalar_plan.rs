@@ -1,29 +1,21 @@
-//! `sql::exec` の SCALAR 事前フィルタ述語が `sql::scalar_index::ScalarIndex`
-//! （Issue #473）を消費できる形状かどうかの**静的判定**（Issue #474。対応 ADR:
-//! `docs/design/scalar-secondary-index.md`「採用案（候補 B）の確定仕様」節）。
+//! `sql::exec` の SCALAR 事前フィルタ述語が `sql::scalar_index::ScalarIndex` を消費できる形状かどうかの
+//! **静的判定**（ADR `docs/design/scalar-secondary-index.md`「採用案（候補 B）の確定仕様」節）。
 //!
-//! `sql::hnsw_cache::classify_ann_plan`（Issue #411）と同型の純粋関数
-//! （[`classify_scalar_plan`]）として設計する: `sql::exec`（実行時の索引消費・
-//! 縮退判定）と `sql::explain`（`scalar_plan:` 行の静的表示）が同じ入力形状
-//! （[`ScalarShapeInput`]）から同じ分類を導出することで、両者の判定基準が
-//! 実装として発散しない単一情報源にする。
+//! `sql::hnsw_cache::classify_ann_plan` と同型の純粋関数（[`classify_scalar_plan`]）で、`sql::exec`
+//! （実行時の索引消費・縮退判定）と `sql::explain`（`scalar_plan:` 行の静的表示）が同じ入力形状
+//! （[`ScalarShapeInput`]）から同じ分類を導出する単一情報源とする。
 //!
-//! **索引対応述語の狭い定義**（ADR「索引対応述語の狭い定義」節）: `sql::exec`
-//! の SCALAR 段は `bound.metadata_filters`（`TEXT` 列の等価・前方一致。
-//! `declarative_filter::bind_all` が構築）と `bound.expr_filters`（`WHERE` の
-//! 式述語。`sql::udf_call::BoundExpr`）を宣言順に短絡評価する。索引が扱えるのは
-//! 前者すべてと、後者のうち **`id <op> <数値リテラル>`** および
-//! **`<数値列> <op> <数値リテラル>`**（数値列は `INTEGER`／`BIGINT`／`REAL`／
-//! `DOUBLE`。Issue #1359。`op` は `>`/`<`/`>=`/`<=`/`=`、左右いずれの位置でも
-//! 可。`BETWEEN` は 2 本の比較へ脱糖されるため交差になる）という狭い形だけである。
-//! `expr_filters` に 1 つでもこの形に一致しない要素（`Builtin`・`WasmCall`・
-//! `VectorRef` を含む式、ネストした演算等）があれば、それは評価時にエラーに
-//! なりうる残余述語であり、宣言順の短絡評価という既存の fail-closed 契約
-//! （`sql::exec::execute_statement_with_cache` の `on_visible_row` 参照）を
-//! 崩さないよう索引経路を一切使わない（[`ScalarPlan::PlainScan`] へ縮退）。
-//! `WHERE visible()`（[`crate::sql::parser::WherePredicate::PredicateCall`]）は
-//! `rls_predicate_present` フラグのみを立て `metadata_filters`/`expr_filters`
-//! を増やさないため、この判定には現れない（残余述語にはならない）。
+//! **索引対応述語の狭い定義**: SCALAR 段は `bound.metadata_filters`（`TEXT` 列の等価・前方一致。
+//! `declarative_filter::bind_all` が構築）と `bound.expr_filters`（`WHERE` の式述語。
+//! `sql::udf_call::BoundExpr`）を宣言順に短絡評価する。索引が扱えるのは前者すべてと、後者のうち
+//! **`id <op> <数値リテラル>`** および **`<数値列> <op> <数値リテラル>`**（数値列は `INTEGER`／`BIGINT`／
+//! `REAL`／`DOUBLE`。`op` は `>`/`<`/`>=`/`<=`/`=`、左右いずれの位置でも可。`BETWEEN` は 2 本の比較へ
+//! 脱糖されるため交差になる）という狭い形だけである。`expr_filters` に 1 つでもこの形に一致しない要素
+//! （`Builtin`・`WasmCall`・`VectorRef` を含む式、ネストした演算等）があれば、評価時にエラーになりうる
+//! 残余述語であり、宣言順の短絡評価という fail-closed 契約（`sql::exec::execute_statement_with_cache` の
+//! `on_visible_row` 参照）を崩さないよう索引経路を一切使わない（[`ScalarPlan::PlainScan`] へ縮退）。
+//! `WHERE visible()`（[`crate::sql::parser::WherePredicate::PredicateCall`]）は `rls_predicate_present`
+//! フラグのみを立て `metadata_filters`/`expr_filters` を増やさないため、この判定には現れない。
 
 use crate::declarative_filter::MetadataFilter;
 use crate::sql::expression_key_index::{ExprKeyLiteral, ExprMatchRef};

@@ -347,8 +347,7 @@ fn malformed_literals_are_rejected_as_invalid_input() {
     let (core, path) = new_core();
     let _guard = CleanupGuard(path);
     let alice = ctx_for("alice");
-    // Issue #1358: 指数表記 `'1e3'` は受理側へ契約改訂（拒否例から外した）。
-    // 桁の無い指数・指数後の小数などの不正形は引き続き 22P02。
+    // 指数表記 `'1e3'` は受理される。桁の無い指数・指数後の小数などの不正形は引き続き 22P02。
     for bad in ["'1e'", "'1e3.5'", "'abc'", "'1.2.3'", "' 1'", "'NaN'"] {
         let err = core
             .execute_sql_in_session(
@@ -834,13 +833,12 @@ fn negative_number_and_string_literal_bind_to_same_value() {
     assert_eq!(by_id.get(&2), Some(&Cell::Numeric(d(-150, 2))));
 }
 
-/// PR #1020 codex-review 指摘対応: 設計 doc（`docs/design/column-type-extension.md`
-/// 「#885 追記」節）が受理すると明記した数値リテラル文法
-/// `[+-]?(digits)?(\.digits?)?` のうち、字句解析器（`sql::sql::lexer`）が整数から
-/// しか開始できず・符号は `sql::allowlist::Parser::expect_literal` が `-` しか
-/// 連結しなかったため `+1.5`・`.5`・`5.`（および符号付きの同形）が SQL 経路では
-/// `42601`（構文エラー）で拒否されていた不整合を固定する（数値トークンとしての
-/// 受理。文字列リテラル形は元々 `numeric::parse_for_column` が直接受理していた）。
+/// 設計 doc（`docs/design/column-type-extension.md`「#885 追記」節）が受理すると
+/// 明記した数値リテラル文法 `[+-]?(digits)?(\.digits?)?` のうち、`+1.5`・`.5`・`5.`
+/// （および符号付きの同形）が SQL 経路でも数値トークンとして受理される（`42601`
+/// にならない）ことを固定する。字句解析（`sql::sql::lexer`）と符号の連結
+/// （`sql::allowlist::Parser::expect_literal`）が対象。文字列リテラル形は
+/// `numeric::parse_for_column` が直接受理する。
 #[test]
 fn numeric_literal_grammar_accepts_leading_trailing_dot_and_plus_sign() {
     let (core, path) = new_core();

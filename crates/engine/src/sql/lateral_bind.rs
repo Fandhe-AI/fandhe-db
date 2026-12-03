@@ -1,24 +1,21 @@
-//! LATERAL 派生表の本文が参照する「左側の relation の列」の束縛（SQL-62・Issue #3321。
-//! 設計記録 `docs/design/lateral-derived-table.md` の L3・L4。親 #3319）。
+//! LATERAL 派生表の本文が参照する「左側の relation の列」の束縛（SQL-62。設計記録
+//! `docs/design/lateral-derived-table.md` の L3・L4）。
 //!
-//! 責務境界: `sql::derived_table::resolve_level` が LATERAL の本文トークンを CTE 本文のパーサーへ
-//! 渡す**前**に [`bind_lateral_body`] を 1 回呼ぶ。本モジュールは次の 3 つだけを行う。
+//! `sql::derived_table::resolve_level` が LATERAL の本文トークンを CTE 本文のパーサーへ渡す**前**に
+//! [`bind_lateral_body`] を 1 回呼ぶ。本モジュールは次の 3 つだけを行う。
 //!
-//! 1. 本文の深さ 0 にある、左側 relation の列への参照（`d.lang` の修飾形と、内側に無く左側にだけ
-//!    ある非修飾名）を予約内部名（[`crate::sql::correlation::lateral_ref_placeholder`]）の `Ident` へ
-//!    置き換えて記録する。外側の値を SQL 文字列・トークン列・AST のリテラルへ連結しない（L3）。
-//! 2. 外側参照を置ける位置を最上位 `WHERE` に限る（L4）。それ以外の位置・入れ子サブクエリ内の
-//!    外側参照は固定文言の `0A000`。
-//! 3. 外側参照を含む `WHERE` の連言を本文から取り除く（既存の本文検証は内側だけで通す）。取り除いた
-//!    連言の内側の識別子は、ここで内側の列集合に対して存在を検査する（`42703`／`42P01`）。
+//! 1. 本文の深さ 0 にある左側 relation の列への参照（`d.lang` の修飾形と、内側に無く左側にだけある
+//!    非修飾名）を予約内部名（[`crate::sql::correlation::lateral_ref_placeholder`]）の `Ident` へ置き換えて
+//!    記録する。外側の値を SQL 文字列・トークン列・AST のリテラルへ連結しない（L3）。
+//! 2. 外側参照を置ける位置を最上位 `WHERE` に限る（L4）。それ以外の位置・入れ子サブクエリ内の外側参照は
+//!    固定文言の `0A000`。
+//! 3. 外側参照を含む `WHERE` の連言を本文から取り除く（既存の本文検証は内側だけで通す）。取り除いた連言の
+//!    内側の識別子は、内側の列集合に対して存在を検査する（`42703`／`42P01`）。
 //!
-//! 左側以外（LATERAL 自身・右側・後続の FROM 項目）の修飾子は左側の公開名に一致しないため
-//! 書き換えられず、後段の修飾列正規化（`qualified_column`）が `42P01` にする。束縛はカタログの構造
-//! （列集合）だけを見て行・テナントに依存しない（RLS-10 (b)）。エラー文は固定文言と利用者自身が
-//! 書いた名前だけを含み、予約内部名は出さない。走査は反復処理・添字は `get()`。
-//!
-//! 外側の行ごとの再評価（実行）は #3322 以降。本 Issue の束縛結果（[`LateralBinding`]）は
-//! `derived_table::build_statement` が「外側参照の有無」を判定して実行形を選ぶために使う。
+//! 左側以外（LATERAL 自身・右側・後続の FROM 項目）の修飾子は書き換えられず、後段の修飾列正規化
+//! （`qualified_column`）が `42P01` にする。束縛はカタログの構造（列集合）だけを見て行・テナントに依存しない
+//! （RLS-10 (b)）。エラー文は固定文言と利用者自身が書いた名前だけを含み、予約内部名は出さない。
+//! 束縛結果（[`LateralBinding`]）は `derived_table::build_statement` が実行形を選ぶために使う。
 
 use crate::sql::allowlist::{probe_from_table_ref, SqlSurfaceError};
 use crate::sql::correlation::{lateral_ref_placeholder, parse_lateral_ref_placeholder};

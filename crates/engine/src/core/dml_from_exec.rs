@@ -15,7 +15,7 @@
 //! 作らない。エラー文言には入力された名前と固定文言だけを含め、他テナントの情報を含めない。
 //!
 //! スキーマの読み取り元（Issue #3718）: 通常は確定済みスナップショット。DDL を積んだ明示 Tx の `UPDATE ... FROM` の
-//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。Describe・EXPLAIN・一時コア・`DELETE ... USING` は従来のまま）。
+//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。`UPDATE ... FROM`・`DELETE ... USING` の Describe は重ね見（Issue #3827・#3828）。EXPLAIN・一時コアは従来のまま）。
 //!
 //! 呼び出し元: `core.rs` の明示トランザクション腕・Describe 腕の `ParsedSql::UpdateFrom`／`DeleteUsing`。
 
@@ -117,12 +117,24 @@ fn dml_from_schemas_in(
     sources: &[DmlFromSource],
 ) -> Result<(TableSchema, Vec<TableSchema>), SqlSurfaceError> {
     let schemas = super::table_schemas_in(src, names)?;
+    assemble_dml_from_schemas(&schemas, target, others, sources)
+}
+
+/// 引き当て済みのスキーマ表（物理名 → スキーマ）から、対象表と FROM／USING 側の並びを組む。
+/// [`dml_from_schemas_in`] と Describe 用の重ね見の取得（[`EngineCore::dml_from_schemas_for_describe`]）が共有する。
+fn assemble_dml_from_schemas(
+    schemas: &std::collections::HashMap<String, TableSchema>,
+    target: &str,
+    others: &[crate::sql::relation::TableRef],
+    sources: &[DmlFromSource],
+) -> Result<(TableSchema, Vec<TableSchema>), SqlSurfaceError> {
     let internal = || SqlSurfaceError::Internal {
         detail: "internal error".to_string(),
     };
     // 自己結合（同じ表を別名で複数回参照）は取得を 1 回にまとめているため、複製して並べる。
     let target_schema = schemas.get(target).cloned().ok_or_else(internal)?;
-    let mut other_schemas = Vec::with_capacity(others.len());
+    let mut other_schemas =
+        Vec::with_capacity(others.len().min(crate::sql::relation::MAX_TABLE_REFS));
     for (i, r) in others.iter().enumerate() {
         other_schemas.push(
             schemas
@@ -150,6 +162,22 @@ impl EngineCore {
         Ok((read_txn, target_schema, other_schemas))
     }
 
+    /// Describe 専用のスキーマ取得（Issue #3827。SQL-80 のポインタ）。DDL 済みの明示 Tx では、重ね見を持つ表を
+    /// write txn 上のスキーマで置き換え（同じ Tx で DROP した表は `UndefinedTable`）、残りを確定済みカタログから引く。
+    /// 重ね見が無い区間（autocommit・DDL なしの Tx）は [`Self::dml_from_schemas`] と同じスキーマになる。
+    /// `plan_update_from_stmt_for_describe` から呼ばれ、Parse 時の基準列・Bind の再解決・Describe(S/P) が同じ読み取り源になる。
+    /// `plan_delete_using_stmt_for_describe` も同じ契約で使う（Issue #3828）。
+    fn dml_from_schemas_for_describe(
+        &self,
+        target: &str,
+        others: &[crate::sql::relation::TableRef],
+        sources: &[DmlFromSource],
+    ) -> Result<(TableSchema, Vec<TableSchema>), SqlSurfaceError> {
+        let names = dml_from_schema_names(target, others, sources);
+        let schemas = self.describe_schemas_overlaid(&names)?;
+        assemble_dml_from_schemas(&schemas, target, others, sources)
+    }
+
     /// `UPDATE ... FROM` を束縛し、結合 DML の実行入力へ変換する（Issue #3201）。
     /// SQL 経路の dispatch（Issue #3202）が実行器へ渡す入口で、スキーマだけを参照する純粋な変換のため
     /// 行・台帳・書き込みトランザクションには触れない。
@@ -170,8 +198,8 @@ impl EngineCore {
         udfs: &UdfRegistry,
         conjunct_dummy: &[bool],
     ) -> Result<JoinedDmlPlan, SqlSurfaceError> {
-        let (_read_txn, target, others) =
-            self.dml_from_schemas(stmt.target_table(), &stmt.from, &stmt.sources)?;
+        let (target, others) =
+            self.dml_from_schemas_for_describe(stmt.target_table(), &stmt.from, &stmt.sources)?;
         let refs: Vec<&TableSchema> = others.iter().collect();
         // Describe 用フラグの並びは「SET の代入ごと ++ WHERE の連言分ごと」（`joined_dml_dummy_flags`）。
         // 代入数に満たなければ全て検証側へ倒す。
@@ -201,8 +229,8 @@ impl EngineCore {
         udfs: &UdfRegistry,
         conjunct_dummy: &[bool],
     ) -> Result<JoinedDmlPlan, SqlSurfaceError> {
-        let (_read_txn, target, others) =
-            self.dml_from_schemas(stmt.target_table(), &stmt.using, &stmt.sources)?;
+        let (target, others) =
+            self.dml_from_schemas_for_describe(stmt.target_table(), &stmt.using, &stmt.sources)?;
         let refs: Vec<&TableSchema> = others.iter().collect();
         let bound = crate::sql::dml_from::bind_delete_using_with_udfs(stmt, &target, &refs, udfs)?;
         let (mut plan, source_dummy) = crate::sql::join::dml_plan::plan_delete_using_describe(

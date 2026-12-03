@@ -1,28 +1,22 @@
-//! BEFORE・AFTER ROW／STATEMENT トリガ付きの UPSERT（`INSERT ... ON CONFLICT`）の行書き込み
-//! （TABLE-45・Issue #3191。実行モデルの D4・D7・D8・D10）。
+//! BEFORE・AFTER ROW／STATEMENT トリガ付きの UPSERT（`INSERT ... ON CONFLICT`）の行書き込み（TABLE-45）。
 //!
 //! `tenant::upsert_typed_rows_impl` が、スキーマ取得・台帳照合・BEFORE STATEMENT・rowid の払い出しまでを
-//! 従来どおり済ませた後、INSERT または UPDATE のトリガがある表に限って、行を書くループだけをこの
-//! モジュールへ差し替える。トリガの無い表は従来の行ループのままでバイト不変。従来のループは行ストアの
-//! 可変ハンドルをループ全体で保持するため、BEFORE を「redb の表ハンドルを 1 つも開かずに」呼ぶ契約
-//! （実行モデルの D5）を満たせず、行ごとにハンドルを開いて閉じる別ループが要る。
+//! 済ませた後、INSERT または UPDATE のトリガがある表に限って行を書くループをこのモジュールへ差し替える
+//! （通常のループは行ストアの可変ハンドルを保持し、BEFORE を「redb の表ハンドルを 1 つも開かずに」呼ぶ契約 D5 を満たせない）。
 //!
 //! 行ごとの順序（PostgreSQL と同じ）:
 //! 1. BEFORE ROW INSERT を連鎖する（`NULL` 返却ならその行は終わり。衝突判定も AFTER も数えない）。
 //!    最終 NEW を検査・encode し、INSERT 側の利用者定義ポリシーを評価する
-//! 2. 衝突判定（所有 ∩ 可視の 3 状態。テナント境界は従来経路と同じ規則）。判定に使う鍵は BEFORE 適用後の NEW
-//! 3. 衝突なし: 挿入。`DO NOTHING` の衝突: 何もしない（AFTER も呼ばない）。`DO UPDATE` の衝突: 既存行ポリシーの
-//!    USING → `WHERE` → SET 適用（従来経路と共有する `apply_upsert_assignments`。`EXCLUDED` は BEFORE 適用後の
+//! 2. 衝突判定（所有 ∩ 可視の 3 状態。テナント境界は通常経路と同じ規則）。鍵は BEFORE 適用後の NEW
+//! 3. 衝突なし: 挿入。`DO NOTHING` の衝突: 何もしない（AFTER も呼ばない）。`DO UPDATE` の衝突: 既存行
+//!    ポリシーの USING → `WHERE` → SET 適用（`apply_upsert_assignments`。`EXCLUDED` は BEFORE 適用後の
 //!    NEW）→ BEFORE ROW UPDATE（OLD は既存行・NEW は SET 後。`NULL` ならその行は更新しない）→ 書き込み
 //!
-//! 全行の後に制約検査・FK 検査を行い、AFTER ROW を変更の順 × トリガ名のバイト順で発火し、AFTER STATEMENT
-//! を UPDATE → INSERT の順に発火する。AFTER の失敗は文全体の失敗で、呼び出し元の txn が commit されない
-//! ため行・トリガの書いた行・台帳・索引はいずれも残らない。台帳照合は呼び出し元が全トリガ呼び出しより前に
-//! 済ませる（再送ではトリガを 1 回も呼ばない。実行モデルの D10）。
-//!
-//! PostgreSQL との差分（fail-closed 側）: 同じ文の中で先に書いた行と衝突する場合、`DO UPDATE` は
-//! `22000`（PG は `21000`）、`DO NOTHING` の BEFORE による鍵の書き換え衝突は一意制約違反（`23505`）で
-//! 文全体を取り消す。呼び出し元は `tenant.rs` のみ。エラーは `TenantWriteError`（トリガ由来は `TriggerFailed`）。
+//! 全行の後に制約検査・FK 検査を行い、AFTER ROW を変更の順 × トリガ名のバイト順で、AFTER STATEMENT を
+//! UPDATE → INSERT の順に発火する。AFTER の失敗は文全体の失敗で、行・トリガの書いた行・台帳・索引は残らない。
+//! 台帳照合は呼び出し元が全トリガ呼び出しより前に済ませる（再送ではトリガを 1 回も呼ばない。D10）。
+//! PostgreSQL との差分（fail-closed 側）: 同じ文の中で先に書いた行と衝突する場合、`DO UPDATE` は `22000`
+//! （PG は `21000`）、`DO NOTHING` の BEFORE による鍵の書き換え衝突は `23505` で文全体を取り消す。
 
 use std::collections::HashSet;
 

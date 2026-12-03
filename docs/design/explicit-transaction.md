@@ -651,7 +651,7 @@ Search・Aggregate・Scan）は確定済みのまま出力が決まる。想定�
 | 表 | `CREATE TABLE`（列制約・PK・UNIQUE・FK・CHECK・暗黙 SEQUENCE を含む） | 自前。`create_table_in_txn`・`create_table_with_implicit_sequences_in_txn` あり | 積む | #3313 | 暗黙の採番状態は SEQUENCE の行に従う |
 | 表 | `DROP TABLE [CASCADE]` | 自前。`drop_tables_in_txn`・`drop_targets_with_dependents_in_txn` あり | 積む | #3313 | 依存の連鎖（VIEW・SEQUENCE・トリガ・ポリシー・ACL）も同じ write txn で処理する |
 | 表 | `ALTER TABLE`（列の追加・削除・型変更・既定値・NOT NULL・制約の追加と削除・RENAME・複数アクション） | 自前。一部に `_in_txn` あり、`alter_table_in_single_txn` あり | 積む | #3313 | 既存行の検証・書き換えは上限の中で行う（「上限」） |
-| 表 | `CREATE TABLE ... AS` | `ctas_exec` の本体（`create_table_as_body`）が呼び出し元の write txn を受け取り、autocommit の包みが取得と commit を担う（#3851）。write txn は 1 つで、名前の確定は write txn 上（V3）。早期の確定済み状態の確認は包みの最適化にだけ残す | 積む（Tx 内は引き続き `0A000`。受け皿 #3856・#3859・#3860・#3861） | #3313 | 確定済みカタログを読む列定義の導出・内側の問い合わせの検証を write txn へ付け替える（#3860） |
+| 表 | `CREATE TABLE ... AS` | `ctas_exec` の本体（`create_table_as_body`）が呼び出し元の write txn を受け取り、autocommit の包みが取得と commit を担う（#3851）。write txn は 1 つで、名前の確定は write txn 上（V3）。早期の確定済み状態の確認は包みの最適化にだけ残す | 積む。DDL を積む前の CTAS（`WITH DATA`・`WITH NO DATA`・`USING OPERATION_ID`・`IF NOT EXISTS`。作成先が public）を受理する（#3856・#3859）。DDL を積んだ後は #3860、SCHEMA 配下の作成先は #3861 で受理。残る受け皿は #3863（暗黙 Tx の wire 応答） | #3313 | 確定済みカタログを読む列定義の導出・内側の問い合わせの検証を write txn へ付け替える（#3860） |
 | 表 | 一時表の `CREATE TEMP TABLE`・`DROP TABLE` | 一時ストア＋`SessionTempCatalog`。現状は Tx 内で `0A000`（temp-table.md） | 積む | #3313 | 一時 write txn（`ensure_temp_txn`）と `session_at_begin` の復元で巻き戻す。永続表と一時表を混ぜた DROP は従来どおり `0A000` |
 | 索引 | `CREATE [UNIQUE] INDEX`（式・部分・GIN・HNSW の宣言）・`DROP INDEX` | 自前（`create_index_bound`・`drop_index`）。`_in_txn` 本体なし | 積む（本体を分離する） | #3313 | redb 内の索引カタログ世代を鍵にするキャッシュへ載せない（V4） |
 | 索引 | 一時表の索引 DDL | `temp_route` で `0A000` | 積む | #3313 | 一時側の write txn に積む |
@@ -2901,10 +2901,10 @@ PG17 は、再計画が要る形をいずれも Bind の段で失敗させる（
 | 形 | PG17 | 本実装 | 扱い |
 | -- | ---- | ------ | ---- |
 | 簡易クエリ: 同じ Tx で作った表を FROM に・`ADD COLUMN` した列を参照・`RETURNING` つき | 受理 | 同（結果・タグとも一致） | 一致 |
-| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | `0A000` | (a) #3827 |
-| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | `0A000`。Tx は `25P02` | (a) #3827 |
-| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | `0A000` | (a) #3827 |
-| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | `0A000` | (a) #3827 |
+| 拡張クエリ: DDL の後に Parse した文の Describe | 引数 OID `23,23` で成功 | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の後に Parse した文の Bind・Execute | `UPDATE 1`。行が書かれる | 同（#3827 で受理） | 一致（#3827） |
+| 拡張クエリ: DDL の前に Parse した文の Describe・Bind・Execute | 同上（受理） | 同（#3827 で受理。`RETURNING` つきで Parse 時に列を導けなかった文だけ、Bind の再解決が固定文言の `0A000`。下の #3827 の記録） | 一致（`RETURNING` の例外は (b) 厳しい側） |
+| 拡張クエリ: `RETURNING` つきの Bind・Execute | 受理（行を返す） | 同（#3827 で受理） | 一致（#3827） |
 | 対照: DDL の無い Tx の同じ拡張クエリ | 受理 | 同 | 一致 |
 
 ##### `bound_portal`: Bind 済み portal の Execute（`55006`・`34000` の再確認）
@@ -3322,8 +3322,8 @@ Tx・セッション・文の実行段へ持ち上げない（書き込みを挟
 - **同じコミットで閉じる 3 か所**:
   - 許可リストの `DeleteUsing` の腕。
   - `check_post_ddl_triggers` の `DeleteUsing`（DELETE のビット）: 対象表の DELETE トリガ、外部キーの CASCADE で波及する子表の DELETE トリガ、SET NULL・SET DEFAULT で波及する子表の UPDATE トリガがあれば、書き込みの前に固定文言の `0A000`（0 件でも拒否）。結合実行器でのトリガ発火は受理していない（受け皿は #3692）。
-  - 拡張クエリ: `simple_query_only_after_ddl_form` に `DeleteUsing` を足し、Describe と Execute・COPY の portal を固定文言の `0A000` に閉じる（受け皿は #3697）。
-- **残る拒否と受け皿**: トリガ（#3692）、拡張クエリ（#3697）、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded`（#3533・#3311）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3694）、`MERGE`（#3736）。
+  - 拡張クエリ: `simple_query_only_after_ddl_form` に `DeleteUsing` を足し、Describe と Execute・COPY の portal を固定文言の `0A000` に閉じた。拡張クエリは #3828 で受理し、本ゲートは `Merge` だけになった。
+- **残る拒否と受け皿**: トリガ（#3692）、拡張クエリは #3828 で受理、ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded`（#3533・#3311）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3694）、`MERGE`（#3736）。
 - **カタログ読み取り箇所**:
 
   | 関数・経路 | 読み取り元 | 根拠 |
@@ -3465,7 +3465,8 @@ ACL の照会が要る主体（`Principal::needs_acl_lookup` が真。束縛済�
 | `GRANT`・`REVOKE`（権限が変わらない・所有しない表） | `bound_principal` | 変わらない成功は印を巻き戻して成功、所有しない表は `42501` | 変わらない成功は到達しない（DDL 済みにならない） | 受理（基準と同じ） | - |
 | `ALTER DEFAULT PRIVILEGES`（他ロールへの付与） | `bound_principal` | 成功・`InTransaction`（`guarded`） | する | `0A000`（`after DDL`） | - |
 | `GRANT ra TO rb` 等のロールのメンバーシップ | `bound_principal` | `42501`・`Failed` | しない | - | 受理 |
-| `CREATE TABLE ... AS`・`REFRESH`/`DROP MATERIALIZED VIEW`・一時表の DDL | 許可リスト（ゲートより前） | 主体を問わず拒否・Tx は `Failed` | しない | - | 同じ結果（拒否は ACL の対象に固有でない） |
+| `CREATE TABLE ... AS`（#3856・#3859 で受理。DDL を積む前） | `ServerDdl` | 作成の段で `42501`（固定文言）・Tx は `Failed` | しない | 続く文は `25P02` | 受理（DDL を積める） |
+| `REFRESH`/`DROP MATERIALIZED VIEW`・一時表の DDL | 許可リスト（ゲートより前） | 主体を問わず拒否・Tx は `Failed` | しない | - | 同じ結果（拒否は ACL の対象に固有でない） |
 
 - **#3724 の実測表との関係**: #3724 は表の DDL だけを測り、「ACL の対象は作成の段で `42501`」とした。本節は種別を広げ、所有者なら通る種別（`DROP SCHEMA`・`ALTER SCHEMA ... RENAME TO`）・束縛ロールで通る権限の変更（`GRANT`・`REVOKE`・`ALTER DEFAULT PRIVILEGES`）は、ACL の対象でも DDL 済みの Tx に到達することを示した。設計記録の根拠は「到達できない」ではなく fail-closed に置く
 - **到達した後の拒否の重なり**: 到達する種別は、現状 `guarded`（受け皿 #3713）・`schema_changed`（受け皿 #3700）でも閉じている。所有者相当の対照も同じ文言で拒否される。#3713・#3700 の子がこれらの Tx を開いた後は、ACL の門（`check_extended_enforced_after_ddl`）だけが障壁になる。本節の意図的な拒否はその後も維持する前提とし、開く側の Issue が `sql3818_acl_subject_ddl_reachability.rs` の該当テストを更新する
@@ -3717,6 +3718,82 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - テスト: `sql3781_txn_drop_type.rs`（engine・wire-server。新設。比較対象の世界との一致・絶対値・再作成・依存列の `2BP01`・`search_path`・巻き戻し・3 テナント・未コミットの不可視・旧カタログを引かないこと・V4・残す拒否）、`catalog/drop_interrupt_tests.rs`（中断からの復帰）、`sql3772_body_catalog_reads.rs`（`DROP TYPE` を受理側へ移し、`removed` の代表は `RENAME TO` の `tracked: #3782` のみに）。
 - **対象外**: #3699（SCHEMA 配下）・#3714（同じ Tx の型を `ALTER COLUMN TYPE` に使う形）・#3784（同名の表・ビュー・SEQUENCE の再作成）・#3697・#3694・#3782・#3786・#3787。PG17 の実機照合は #3698。
 
+## #3827 の実装記録（DDL 済みの Tx の `UPDATE ... FROM` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: 受理の追加とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。許可リストの判定（`check_post_ddl_statement`）は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `UPDATE ... FROM` の Describe は、結果列を `dml_from_schemas_for_describe`（`core/dml_from_exec.rs`）から導く。重ね見を持つ表は write txn 上のスキーマ、それ以外は確定済みカタログから 1 つの read txn で引く（同じ Tx で DROP した表は `42P01`）。Parse 時の基準列・Bind の再解決・Describe(S)・Describe(P) が同じ読み取り源になる。実行本体は従来どおり共有 write txn（#3718）。`DELETE ... USING` の Describe（#3828）も同じ関数を再利用できる。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）から `UpdateFrom` だけを外した。`DeleteUsing`・`Merge` は残す（#3828・#3829）。
+- **DDL の前に Parse した文**: Bind の再解決（再 Parse と公告列の照合）を通れば受理する。基準列を Parse 時に導けなかった文（同じ Tx で足す列・作る表を指す）は、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`INSERT ... SELECT` と同じ扱い）。`RETURNING` つきで基準が無い文は、固定文言の `0A000`（再 Prepare を促す。fail-closed。PG17 は受理）。この差は意図的な厳しい側として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`・`guarded` の Tx（#3533・#3311・#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、ACL の照会が要る主体（#3713）。
+- **トリガ**（受け皿 #3692）: Describe(S)・Bind・Describe(P) は列を返し（トリガを判定しない。書き込み・越境は無い）、Execute は書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする。
+- **テナント**: 他テナントの表名は存在しない名前と同じ `42P01`・同じ文言で、行・列・文言に他テナントの名前が出ない（3 テナントの結合テストで固定）。
+- テスト: `sql3718_txn_update_from.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`UPDATE ... FROM` を受理側へ、残る 3 形は拒否）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3828（`DELETE ... USING` の拡張クエリ。実装済みで「#3828 の実装記録」）・#3829（`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694。
+
+## #3828 の実装記録（DDL 済みの Tx の `DELETE ... USING` の拡張クエリ。SQL-80 のポインタ。親 #3691）
+
+- **原則**: #3827 と同じ。受理の追加（Describe の重ね見化）とゲートの解除を同じコミットで行う（片方だけで fail-open にしない）。`check_post_ddl_statement` は Describe・Bind・Execute のすべてに残す。
+- **読み取り元の切り替え**: `plan_delete_using_stmt_for_describe`（`core/dml_from_exec.rs`）が、`dml_from_schemas_for_describe`（#3827 で導入。重ね見を持つ表は write txn 上のスキーマ、残りは確定済みカタログ）から対象表・USING 側のスキーマを引く。新しい関数・行の読み取り経路は足していない。Parse 時の基準列・Bind の再解決・Describe(S)・Describe(P) が同じ読み取り源になる。実行本体は従来どおり共有 write txn（#3735）。
+- **外したゲート**: `simple_query_only_after_ddl_form`（`core/txn_ddl.rs`）は `Merge` だけになった（`DeleteUsing` を外した。受け皿は #3829）。`describe_rejected_after_ddl_form` は `DeleteUsing` を残し、Describe でも `check_post_ddl_statement` を通す（ビュー・一時表・`removed`・`schema_changed`・`guarded` を閉じ続ける）。
+- **DDL の前に Parse した文**: #3827 と同じ。基準列を Parse 時に導けなかった文は、`RETURNING` 無しなら基準なしで再解決を通す（`core.rs` の基準なしの腕に `DeleteUsing` を足した）。`RETURNING` つきで基準が無い文は固定文言の `0A000`（再 Prepare を促す。fail-closed。PG17 は受理）。この差は意図的な厳しい側として残す。
+- **残る拒否**（固定文言の `0A000`）: ビュー source・一時表だけの形（#3691）、`removed`・`schema_changed`（#3533）、`guarded`（#3713）、Bind 済み portal の版の食い違い（#3822。意図的な差）、`EXPLAIN [ANALYZE] DELETE ... USING`（#3777・#3694）。
+- **トリガ**（受け皿 #3692）: 対象表のトリガと、`ON DELETE CASCADE`／`SET NULL` で波及する子表のトリガのどちらも、Describe(S)・Bind・Describe(P) は列を返し、Execute が書き込みの前に簡易クエリと同じ固定文言で拒否して Tx を `Failed` にする（`audit` は 0 件・行は不変）。
+- **テナント**: 他テナントの表・SCHEMA・行の有無で、拡張クエリの各段の結果・文言が変わらない（存在しない表・他テナントの SCHEMA 修飾名は `42P01` で同じ文言）。bob・carol の行は変わらない。3 テナントの結合テストで固定した。
+- テスト: `sql3735_txn_delete_using.rs`（拡張クエリの行列を簡易クエリ・オラクルと一致で固定、`$n`、トリガ、COMMIT・ROLLBACK・`ROLLBACK TO`、残る拒否の拡張クエリ版、3 テナント）、`sql3717_txn_describe_rejected_forms.rs`（engine・wire。`DELETE ... USING` を受理側へ。`MERGE`・データ変更 CTE は拒否のまま）、`sql3551_txn_extended_after_ddl.rs`。
+- PG17 実機の再照合: 未実施（docker 環境が前提の手動ツール。wire テストで同形を固定した）。
+- 変えていないもの: 依存・`unsafe`・公開 API・CI 構成。
+- **対象外**: #3829（`MERGE` の拡張クエリ）、#3691、#3692、#3533、#3694、#3777。
+
+## #3853 の実装記録（DROP INDEX の後の `ON CONFLICT (列)` の索引推論。SQL-49・SQL-80 のポインタ。親 #3729）
+
+### 推論の読み取り源（実測と棚卸し）
+
+- 推論の本体は parser の `resolve_conflict_target`・`resolve_conflict_target_columns`・`bind_conflict_clause`。いずれもカタログを自分では読まず、呼び出し元が渡した `TableSchema` の UNIQUE 制約と主キーだけで裁定役を決める。
+- 呼び出し元のスキーマの出所は次のとおりで、確定済みカタログを読む経路は無い。
+  - 共有 write txn: `execute_insert_form`・`execute_insert_returning_form`（`InsertSchemaLookup::take_schema` が重ね見を先に読み、無ければ `dml_table_schema`）、`execute_insert_select`、`bind_insert_select`（writer 経由）、`insert_explain_exec`（#3721）、`reject_index_derived_conflict_constraint`。
+  - 重ね見（write txn の文の開始時点の写し）: `InsertSchemaLookup::take_schema`・Describe の `describe_schema_overlaid`。
+  - Describe の `ParsedSql::Insert` は `RETURNING` を束縛するだけで、`ON CONFLICT` の推論は autocommit・DDL なしの Tx でもしない（既存の挙動。足さない）。
+- `drop_index_body` は式・部分索引ではない一意索引について write txn 上の UNIQUE 制約を外し、表の世代を進めて dirty に載せる。そのため同じ Tx の推論から消えた索引が見えなくなる。
+- 結論: 読み取り源の変更は不要（`src` は無変更）。簡易クエリは `DO NOTHING`・`DO UPDATE`・`RETURNING`・複数行・`INSERT ... SELECT` の全形で、DROP を確定させた DB の素の Tx と一致して `42P10`。
+
+### 固定した範囲（`sql3853_txn_on_conflict_after_drop_index`）
+
+- 残した主キー・UNIQUE 制約、同じ Tx で作った索引、同名・同列の取り直しは裁定役に残る。同じ Tx で作って消した索引は `42P10`。
+- `SAVEPOINT` 内の DROP は `ROLLBACK TO` で裁定役が戻る。`ROLLBACK` の後は裁定役あり、`COMMIT` の後は `42P10`。
+- 3 テナント（alice・bob・carol）: 他テナントの行・同名索引の有無で alice の応答が変わらず、bob・carol の行は更新されない。
+- `sql3549_txn_after_drop` の同名テストは `42P10` 1 つに絞り、`tracked: #3533` を外した。
+
+### PG17 との照合（`scripts/pg17_compare/txn_ddl/drop_index_on_conflict.scn`。postgres:17.11、main の 835a4be3）
+
+- 簡易クエリの全形は PG17 と一致（`42P10`、対照形は受理）。
+- 拡張クエリ: PG17 は Bind の段で `42P10` を返し、本実装は Execute の段で返す（Bind が `BIND_OK` を返す）。DROP の前後・autocommit（DROP を確定させた後）のいずれでも同じ差で、DDL に依らない既存の段の差。最終の SQLSTATE は一致する。Describe は両者とも列なし（`NODATA`）で一致する。本 Issue では対応しない（DDL に依らず、索引推論の判断にも影響しないため）。
+
+## #3852 の確認記録（DDL 済みの Tx の UPDATE・DELETE の WHERE のルーチン呼び出し。SQL-80 のポインタ。親 #3729）
+
+production コード・依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- **問い**: 親 #3729 の判断（UPDATE・DELETE の WHERE のルーチン呼び出しは、#3695 の `INSERT ... SELECT` と同じ手順が使えると確かめてから実装する。実装は #3857）の前提を確かめる。
+- **結論は (c)「DDL に依らない拒否」**: Issue が置いた前提（autocommit が WHERE で関数を呼べる）が成り立たない。autocommit でも `WHERE f(n) > 0` は `0A000`（`calling a LANGUAGE sql or plpgsql function is not supported in this context`）で拒否され、本体は起動しない。DDL なしの Tx・同じ DDL を確定させた世界の Tx・DDL 済みの Tx も同じ SQLSTATE・文言で拒否する（PL/pgSQL 関数・SQL 関数の両方、UPDATE・DELETE の両方で実測）。このため Issue の (a)（本体の読み取り源を共有 write txn へ向けられる）・(b)（確定済みの権限・ポリシーとの境界が崩れうる）のどちらにも当てはまらない。
+- **拒否する層**: 束縛器（`sql::udf_call` の束縛での `get_routine`）。`check_post_ddl_statement` は `removed`・`schema_changed` でない `ParsedSql::Update`・`ParsedSql::Delete` を通すので、DDL 後のゲートは関与しない。`plpgsql-subset.md` D5 の呼び出し位置の表（表を読む文の `WHERE` は `0A000`）と一致する。
+- **`INSERT ... SELECT` の内側**: `post_ddl_insert_select_inner_allowed` は `ConstSelect` を通し、本体の段（`const_select::run`）が autocommit と同じ文言で拒否する（#3695）。UPDATE・DELETE の WHERE はこの手順の対象外の位置で、同じ拒否に既にそろっている。
+
+| 呼び出し経路 | DDL なしの Tx の読み取り元 | DDL 済みの Tx でゲートが通すか | 本体に届くか | 備考 |
+| ---- | ---- | ---- | ---- | ---- |
+| 最上位の `SELECT f()`（`execute_const_select_routines` → `RoutineCallHost::invoke`） | 確定済みカタログ（`HostTxn::Session`） | 拒否する（`post_ddl_read_allowed` がルーチンを呼ぶ `ConstSelect` を拒否。#3854 の実装記録） | DDL なしの Tx では届く（DDL 済みでは届かない） | 本体の読み取り（`CorePlHost::relation_schema` の `storage.get_table_schema` 等）は確定済み |
+| `FROM f()`（`execute_function_scan` → `run_set_routine_active`） | 同上 | 拒否する（`post_ddl_read_allowed` が集合返却関数を拒否） | 同上 | 同上 |
+| `INSERT ... SELECT` の内側 | write txn（`insert_select_writer`） | 通す | 届かない（`const_select::run` が拒否） | #3695 |
+| UPDATE・DELETE の WHERE | 該当なし | 通す | 届かない（束縛器が拒否） | 4 世界で同一の拒否。本記録 |
+| トリガ本体からの呼び出し | write txn（`HostTxn::Trigger`） | 該当なし | 派生セッションの UDF 登録が空で `42883` | #3772 の記録 |
+| `DO` | 確定済みカタログ | #3854 の範囲 | 該当なし | #3729・#3854 |
+
+- **位置を広げる場合の見通し**: 本体を実際に起動する経路は `HostTxn::Session` で確定済みカタログ（`relation_schema`・`typed_relation_schema`・`resolve_type`・関数の解決と ACL の判定元）を読む。DDL 済みの Tx の UPDATE・DELETE の WHERE へ広げるなら (b) と同じ境界の問題が出る。#3719 のトリガ本体と同じ形の write txn の読み口と、関数・表の権限・ポリシーの判定元の確認が要る。呼び出し位置の拡大は autocommit を含む `plpgsql-subset.md` D5 の設計事項である。
+- **#3857 には着手しない**: #3857 の受入基準（オラクルと同じ結果で受理する）は、呼び出し位置を autocommit も含めて広げない限り満たせない。扱いはオーナー判断で、#3729 へ選択肢 (i) #3857 を「オラクルと同じ拒否にそろえ `intentional:` へ付け替える」へ改める、(ii) #3857 を閉じ DDL に依らない拒否として記録する、(iii) 呼び出し位置の拡大を D5 の別の設計 Issue として扱う、を報告する。
+- **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・autocommit の拒否直後と各世界の ROLLBACK 後の列値（n・m）が実行前と一致すること。Tx 内の途中変更は ROLLBACK で隠れるため検証していない・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
+- **PG17 との差**: PG17 は UPDATE・DELETE の WHERE で SQL・PL/pgSQL 関数を呼べる（どの世界でも受理）。本実装は D5 により `0A000` で、DDL に依らない差である。実機照合は未実測（PG17 の既定の挙動からの見込み）。
+- **対象外**: 既存の固定の注記の付け替えと #3857 の改訂・close は、オーナーの判断の後に行う。受け皿は #3729。
+
 ## #3851 の実装記録（CTAS の実行本体を共有 write txn 版と autocommit の包みに分ける。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
 
 - **目的**: 「1 文の DDL の中で write txn を 2 つ以上開く本体は Tx 内では受理しない」（D3）に反していた CTAS を、Tx の共有 write txn に積める形へ分ける前段。**Tx 内の CTAS は引き続き `0A000` で、受理しない**。
@@ -3729,6 +3806,58 @@ DDL を積んだ明示 Tx の `DO` と最上位のルーチン呼び出しは、
 - **write txn は 1 つ**: 旧実装は `TableAlreadyExists` の腕で write txn を捨てて台帳用の 2 本目を開いていた。本体は失敗した作成の txn を commit せず、`IF NOT EXISTS` ＋ `operation_id` の競合は同じ txn の中で扱う。
 - **autocommit の挙動は不変**: 判定順・SQLSTATE・台帳の照合順・commit 回数（経路ごとに最大 1 回）は変えない。期限・切断の確認点は呼び出し先（内側の問い合わせの評価・書き込み段）にあり、`interrupt::` の呼び出しは増減していない。
 - **既存の癖（変えない）**: SEQUENCE 名と衝突する `IF NOT EXISTS` ＋ `operation_id` の CTAS は `Internal`（retry）になる。名前の判定集合に SEQUENCE を含めないため。Tx 側で扱う場合は #3859 の判断に含める。
-- **本体の呼び出し前提**: `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、呼び出し元は writer 保持中で、同じ Tx で関係の DDL を積む前にだけ呼ぶこと（付け替えは #3860）。
+- **本体の呼び出し前提**: `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、呼び出し元は writer 保持中で、`after_ddl` が真のときは共有 write txn を読む（#3860）。
 - テスト: `core/ctas_exec.rs` の単体テスト（呼び出し元の破棄で表も台帳も残らない・commit で残る・write txn 上の名前の確定・`LedgerOnly`）。既存の CTAS・Tx 内の拒否を固定するテストは無変更。
-- **対象外**: Tx 内の CTAS の受理 #3856・`USING OPERATION_ID`／`IF NOT EXISTS`／`WITH NO DATA` の Tx 内 #3859・DDL 済みの Tx と確定済みカタログの読み取りの付け替え #3860・SCHEMA 配下 #3861・暗黙 Tx の wire 応答 #3863。
+- **対象外**: Tx 内の CTAS の受理 #3856・`USING OPERATION_ID`／`IF NOT EXISTS`／`WITH NO DATA` の Tx 内 #3859・DDL 済みの Tx と確定済みカタログの読み取りの付け替え #3860・SCHEMA 配下 #3861（受理済み）・暗黙 Tx の wire 応答 #3863。
+
+## #3856 の実装記録（DDL を積む前の Tx で `CREATE TABLE ... AS`（WITH DATA）を受理する。SQL-52・SQL-80・SQL-31・SQL-37・WIRE-16・TASK-349 のポインタ。親 #3729）
+
+- **入口**: `core/txn_ctas.rs` の `execute_ctas_in_txn_inner`。`execute_in_active_txn_inner` の DDL の腕から `execute_table_ddl_in_txn` を経由する（Tx の持続時間の期限の張り込みと `54000` への写像を通す）。本体は #3851 の `create_table_as_body` を共有 write txn で呼ぶだけで、第 2 の実装は作らない。内側の問い合わせの実カタログ検証と台帳必須モードの `23502` は `validate_ctas_query_for_write` に切り出し、autocommit の包みと共有した。
+- **判定順**: READ ONLY（`25006`。入口の前段）→ DDL 権限（`42501`）→ 作成先の検査 → 未対応の形の `0A000`（writer を取る前・カタログを読む前。文言に名前・存在を含めない）→ writer（`55P03`・`40001`）→ 名前の存在確認（`42P07`。write txn 上）→ 内側の問い合わせの検証・`23502` → `mark_ddl_started` → 本体 → `mark_ddl_done` → `mark_written`。権限の無い主体へ表の有無を返さない。名前の確認と内側の検証を writer の後に置くのは V3（確定は write txn 上）による。DDL を積む前に限るため、writer 取得後の確定済みカタログは write txn の起点と一致する。
+- **未対応の形（writer を取らない `0A000`）**: `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA`（#3859 で受理）、SCHEMA 配下の作成先（#3861 で受理）、DDL を積んだ後（#3860 で受理。権限・SCHEMA・名前が消える DDL の後だけ従来の `0A000`）。一時表の CTAS は構文段、PL/pgSQL・`DO` の中は `plpgsql_host`（D6）で拒否済み。一時表の CTAS は autocommit でも未対応で、Tx 固有の欠落ではない（`ctas-column-inference.md`）。
+- **`23502`**: 台帳必須モードで `operation_id` の無い `WITH DATA` は、writer の取得後・書き込みの前に拒否する。落とすと台帳なしで行が書かれる（fail-open）ため、Tx 側でも必ず通す。
+- **`mark_written`**: 行を書いた表として記録する（COMMIT 時の検査範囲の導出元。省くと fail-open）。CTAS の表には FK・トリガが無く、COMMIT 時の追加コストは無い。`note_ddl`・世代 bump は本体が行い、呼び漏れを `54000` にする既存の fail-closed は緩めていない。
+- **時刻（SQL-37）**: CTAS は入口の時刻の束縛対象外のため、Tx 入口で `ClockScope` に Tx 開始時刻を張る。内側の `now()` は同じ Tx の `SELECT now()`・`INSERT ... SELECT now()` と一致する。autocommit は変えない。
+- **期限・行ループ**: 確認点は内側の読み取り・変換・挿入の各行ループにあり、総確認数は行数に応じて増える。全確認点（先頭・中間・最終直前）で `57014` となり表も行も残らない（`sql80_txn_ctas.rs` の `deadline_fires_inside_the_row_loop_and_leaves_nothing`。プローブは `install_fire_after_checks_counting_immediate`）。確認点の追加は不要だった。
+- **テナント**: 内側の問い合わせは書き込むセッションの `PolicyContext` で既存の読み取り経路（RLS を暗黙に適用）を通る。alice・bob・carol の 3 テナントで、自分の行だけが入ること・同名 SCHEMA の `s.src` は自分のものだけを読むこと・COMMIT 前の表が他セッションに一度も作られていない名前と同じ結果になること・ROLLBACK 後に同名を別テナントが別内容で作っても Tx 内の内容が漏れないこと（V4。本体の読み取りは世代を鍵にするキャッシュを使わない）を固定した。
+- **差し替えた拒否固定**: CTAS を未対応の例にしていた 4 本（`sql31_transaction.rs`・`sql31_deferred_writer.rs`・`wire16_implicit_transaction.rs`・`wire16_multi_statement.rs`）は `DROP MATERIALIZED VIEW IF EXISTS ...`（Tx 内で DDL 権限ゲートより前に `0A000`。writer を取らない）へ差し替え、注記を `tracked: #3703` に付け替えた。固定の意味（writer を取らない・暗黙 Tx のロールバック）は保つ。`sql52_ctas_exec.rs` の Tx 内拒否は受理の固定へ、`sql3818` の `create_table_as` は ゲートの後の `42501` の一覧へ移した。
+- テスト: `sql_t40_up/sql80_txn_ctas.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・失敗・先行 DML の可視化・内側の形・3 テナント・判定順・READ ONLY・writer の競合・`23502`・時刻・世代の再利用・暗黙 Tx・期限、残す拒否の固定）。変更ログのオラクルを有効にして通過を確認した。
+- **対象外**: #3859・#3860・#3861・#3863 のほか、Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW`（差し替え先の拒否。#3703）。一時表の CTAS は open の受け皿が無く、`intentional:` で本書と `ctas-column-inference.md` に根拠を残した。
+
+### #3860 の実装記録（DDL を積んだ後の Tx の `CREATE TABLE ... AS`）
+
+- **読み取り源の付け替え**: `create_table_as_body` に `after_ddl` を足した。真のとき、出力列の導出（`ctas_output_column_defs` → `describe_parsed_in_session_src(.., writer: Some)`）と ENUM の解決（`EnumTypeSource::WriteTxn`）が共有 write txn を読む。偽（autocommit・DDL を積む前の Tx）は確定済みカタログのままで挙動を変えない。元から write txn を読んでいた箇所（matview の照合順序・名前の確定・投入の読み取り・書き込み段）は不変。
+- **重ね見**: 内側の問い合わせの検証（`validate_ctas_query_for_write`）は Tx の重ね見の区間で動く。DDL 済みで重ね見が張られていなければ固定文言の `0A000`（fail-closed）。
+- **形のゲート**: `check_post_ddl_ctas_inner` が `INSERT ... SELECT` の内側と判定（`post_ddl_insert_select_inner_allowed`）を共有する。違いは、ルーチンを呼ぶ `ConstSelect` を拒否する点だけ（CTAS の投入は本体段の拒否に頼れない経路で評価するため。DDL 済みの Tx でルーチンを呼ばない #3854 の決定に沿う意図的な拒否。`intentional:` 注記つきのテストで固定）。呼ぶ位置は検証の後（`42P01`・`42703` をオラクルと同じにする）・`mark_ddl_started` の前（`ROLLBACK TO` で戻せる）。
+- **許可リスト**: `check_post_ddl_statement` に CTAS の腕を足した（`removed`・`schema_changed`・一時表の経路は拒否。`guarded`・SCHEMA 配下の表の DROP は前段の分岐で従来の固定文言）。入口の多重防御は同じ条件を再確認する。
+- **`removed` の印**: 同じ Tx で DROP した名前への CTAS は `reuses_dropped_name` の結果を `mark_ddl_done` へ渡す（`CREATE TABLE` と同じ。後続の非 DDL 文は `0A000`）。
+- **V2**: DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。ACL の照会が要る主体が DDL 済みの Tx のこの入口へ届いたら `0A000`（構造上は到達しない防御）。
+- **V4**: 本体の読み取りは write txn（`snapshot()` が無い）と writer つき Describe だけで、世代キャッシュの lookup・insert を増やしていない。ROLLBACK 後の世代の再利用でも漏れないことをテストで確認した。
+- **V7（拡張クエリ）**: `check_extended_execute_after_ddl` の許可リストには足していない。DDL 済みの Tx の拡張クエリの CTAS は従来どおり固定文言の `0A000`（受け皿 #3697）。
+- テスト: `sql_t40_up/sql3860_txn_ctas_after_ddl.rs`（オラクルとの一致・消えた表と列の SQLSTATE・名前・残す拒否・ルーチンの拒否・COMMIT／ROLLBACK／`ROLLBACK TO`・3 テナント）。
+- **対象外**: #3861・#3863・#3769（ビュー経由の読み取り）・#3693・#3700・#3713・#3697・#3703。
+
+## #3861 の実装記録（Tx 内の CTAS で SCHEMA 配下を作成先にする形を受理する。SQL-52・SQL-80 のポインタ。親 #3729）
+
+- **受理する形**: 修飾名（`s.t`）と `search_path` で解決した未修飾名（内部キー `#<id>.<name>`）の作成先。同じ Tx で SCHEMA 配下に作った表を読む CTAS も通る。
+- **判定順**: DDL 権限（`42501`）→ 作成先の検査 → DDL 済みで閉じる形の `0A000` → writer → SCHEMA 配下なら write txn 上の再判定（生存 → USAGE → CREATE。`recheck_schema_creation_in_write_txn`。`CREATE TABLE` の腕と共有）→ 台帳の事前照合 → 名前の確認 → 内側の検証 → 印 → 本体。再判定を台帳・名前より前に置くのは、消えた・権限の無い SCHEMA について台帳や表の有無を返さないため（台帳必須モードの `23502` にもならない）。
+- **印**: `Created` のときだけ `schema_relations_created` を立てる（`ROLLBACK TO` で戻らない安全側の印）。`LedgerOnly`・`Nothing`・既存名の経路では立てない。落とすと拡張クエリの Bind の再解決が `public` の同名の表へ向く fail-open になる。
+- **SQL 経由で観測できない範囲**: 同じ Tx の `GRANT`・`REVOKE` は `guarded` の印で CTAS を先に閉じ、DDL 権限ゲートを通る主体は所有者相当で ACL を引かない。この反映は共通関数の単体テスト（`core/txn_ddl/schema_recheck_tests.rs`）で担保する（CTAS は同じ関数を呼ぶ）。別セッションの確定の反映は結合テストで固定する。
+- **テナント**: 他テナントだけにある SCHEMA と存在しない SCHEMA は同じ SQLSTATE・文言・遷移。内側の問い合わせは書き込むセッションの `PolicyContext` で読む。エラー文言に内部キーを出さない。
+- **残す拒否**: 同じ Tx の `CREATE SCHEMA` の直後は `CREATE TABLE` と同じ位置・同じ SQLSTATE で拒否（#3700）。SCHEMA 配下の表を作った後の拡張 Execute は固定文言の `0A000`（#3700）。権限系 DDL の後は #3713。一時表の CTAS は autocommit でも未対応（`intentional:`）。
+- **要件の解釈**: 許可リスト・名前解決器は緩めない。このため「同じ Tx で `CREATE SCHEMA` した SCHEMA への CTAS」は通さない（オーナー確認事項。受け皿 #3700）。
+- テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`、`sql80_txn_ctas.rs` の `schema_scoped_target_is_accepted`（旧拒否固定を置き換え）。
+- **対象外**: #3700・#3713・#3697・#3863。一時表の CTAS は autocommit でも未対応（`intentional:`）。
+
+## #3859 の実装記録（Tx 内の CTAS で `USING OPERATION_ID`・`IF NOT EXISTS`・`WITH NO DATA` を受理する。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
+
+- **判定順**（`core/txn_ctas.rs`）: DDL 権限（`42501`）→ 作成先の検査 → DDL 後の `0A000`（writer を取る前。SCHEMA 配下は #3861 で受理し、writer の後に write txn 上で再判定する）→ writer（`55P03`・`40001`）→ 台帳の事前照合（`operation_id` 指定時。同じ文の再送は `23505`、別の文は `22023`。`42P07` より前）→ write txn 上の名前の確認（既存なら `ctas_existing_target_in_txn`。`42P07`・no-op・台帳だけの記録）→ 内側の検証・`23502` → `mark_ddl_started` → 本体。writer を保持するため再照合は不要。
+- **効果ごとの Tx の印**: `Created`（`WITH NO DATA`・0 行を含む）は `mark_ddl_done`・`mark_written`。`LedgerOnly` は DDL の印を戻し、`mark_written` で `has_writes` だけを立てる（立てないと COMMIT が write txn を破棄して台帳が落ち、再送が二重作成になる fail-open）。`Nothing` は DDL の印を戻し何も記録しない。
+- **台帳の寿命**: 台帳は表の作成と同じ共有 write txn に積まれ、COMMIT でだけ残る。ROLLBACK・`ROLLBACK TO`・失敗では表と共に残らない。
+- **同じ Tx 内の再利用は `25000`**: `core.rs` の `parsed_operation_id` に CTAS を足し、`seen_operation_ids` に登録する（§4 の規則。表を問わず保守的）。同じ Tx で先に使った ID を CTAS・INSERT のどちらで再利用しても、台帳の照合や DDL 後のゲートより前に `25000`。`ROLLBACK TO` で戻した後は再利用できる。別の Tx・autocommit で確定済みの文の再送は `23505`／`22023`（autocommit と一致）。Issue 本文の「同じ Tx 内の再送も同様」は、この範囲で満たす（オーナー確認事項）。
+- **並行 DROP**: Tx 内では writer を保持するため対象が消えることはなく、共有本体の単体テスト（`vanished_target_with_operation_id_fails_closed_without_ledger`）で再試行可能なエラー（台帳を書かない）を担保する。
+- **所有者**: no-op の経路では所有者の guard を張らず、既存の関係の所有者は変わらない。
+- **SEQUENCE 名との衝突**: `IF NOT EXISTS` ＋ `operation_id` は本体の最後の防波堤で `Internal`（retry）のまま（autocommit と同じ。#3851 の記録の「既存の癖」）。
+- **テナント**: 台帳の鍵はテナント単位。alice・bob・carol で、他テナントの台帳・`operation_id` が結果に影響しないことを固定した。
+- テスト: `sql_t40_up/sql80_txn_ctas_ledger.rs`。旧い拒否固定（`tracked: #3859`）は削除した。変更ログのオラクルを有効にして通過を確認した。
+- **対象外**: DDL を積んだ後の CTAS #3860（受理済み）・SCHEMA 配下 #3861（受理済み）・暗黙 Tx の wire 応答 #3863・Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` #3703。一時表の CTAS は autocommit でも未対応（`intentional:`）。

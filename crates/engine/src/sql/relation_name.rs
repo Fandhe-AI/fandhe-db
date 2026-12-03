@@ -1,38 +1,23 @@
-//! `schema.table` 形のテーブル参照（`QualifiedIdent`）の名前解決（TABLE-27・Issue #1714。
-//! ADR `docs/design/schema-tenant-namespace.md` の D2・D4 のポインタ）。
+//! `schema.table` 形のテーブル参照の名前解決（ADR `docs/design/schema-tenant-namespace.md` D2・D4）。
 //!
-//! 責務境界: 字句解析（`sql::lexer`）が `a.b` を 1 トークンにした結果のうち、**テーブル参照の
-//! 位置**にあるものだけを、構文解析（`sql::allowlist::Parser`）へ渡す前に解決して
-//! `Token::Ident(<名前>)` へ置き換える。置き換え後のトークン列は未修飾の `<名前>` と完全に
-//! 同一になるため、DDL・DML・SELECT・FK・索引・ビュー本文（保存時は解決後の名前）が
-//! 修飾の有無で同じ経路を通る（暗黙 RLS・DDL 権限ゲート・一時表の振り分けも同じ）。
-//!
-//! 呼び出し元: `core::EngineCore` の `parse_tokens_in`・拡張クエリ Parse と、
-//! `sql::allowlist` の文字列入口（`validate_sql` 等）。列修飾（`t.col`）の位置は対象外で、
-//! 従来どおり `sql::qualified_column` が扱う。
+//! 字句解析が `a.b` を 1 トークンにした結果のうち**テーブル参照の位置**のものだけを、構文解析
+//! （`sql::allowlist::Parser`）へ渡す前に `Token::Ident(<名前>)` へ解決して置き換える。置換後は
+//! 未修飾の `<名前>` と同一のトークン列になり、修飾の有無で同じ経路を通る。列修飾（`t.col`）は
+//! 対象外（`sql::qualified_column`）。
 //!
 //! 解決規則（fail-closed）:
-//! - `public`（ASCII 大小無視）: 裸の名前へ（ADR D2）。`CREATE TEMP TABLE public.t` は `42P16`
-//! - `pg_catalog`／`information_schema`／`pg_temp`: `0A000`（ADR D4。`pg_temp` の結線は別 Issue）
-//! - それ以外: テナントが分からない入口では `3F000`。分かる入口（[`SchemaResolver`] を渡された
-//!   場合）は `(tenant, schema)` の 1 回の照会で、無ければ `3F000`（他テナントの SCHEMA も
-//!   同じ応答）、あれば内部キー `#<schema_id>.<name>`（ADR D2。[`RelationKey`]）の
-//!   `Token::Ident` へ置き換える（Issue #1717。表・ビュー・索引・SEQUENCE の名前位置）。
-//!   MATERIALIZED VIEW の名前位置も同じ（Issue #3287。作成・更新・削除・参照）。
-//!   `ALTER MATERIALIZED VIEW .. SET SCHEMA` だけは対象外（Issue #3287 の追記）。移動元の名前の修飾子は、
-//!   この解決器が解決する。修飾子を解決できなければ名前解決で拒否され、解決に成功して内部キーへ書き換えた後は
-//!   構文解析段で拒否される（いずれも fail-closed。実行腕の `0A000` ではない）。SQLSTATE は設計記録
-//!   `docs/design/schema-tenant-namespace.md` の Issue #3287 の追記「意図的な拒否」を参照
-//! - ENUM 型の名前（`CREATE TYPE <名>`・`DROP TYPE [IF EXISTS] <名>` の名前位置。Issue #3288）と、列型・キャスト・
-//!   `ALTER TABLE` の型名位置（`sql::type_name_position`。Issue #3289）も同じ規則（`public.` は裸の名前、
-//!   テナントの SCHEMA は内部キー）。関係位置（[`relation_positions`]）には足さない
+//! - `public`（ASCII 大小無視）: 裸の名前へ。`CREATE TEMP TABLE public.t` は `42P16`
+//! - `pg_catalog`／`information_schema`／`pg_temp`: `0A000`
+//! - それ以外: テナント不明の入口は `3F000`。[`SchemaResolver`] がある入口は `(tenant, schema)` を
+//!   照会し、無ければ `3F000`（他テナントの SCHEMA も同じ応答）、あれば内部キー
+//!   `#<schema_id>.<name>`（[`RelationKey`]）へ置き換える。対象は表・ビュー・MATERIALIZED VIEW・
+//!   索引・SEQUENCE・ENUM 型名・型名位置（`sql::type_name_position`）。`ALTER MATERIALIZED VIEW ..
+//!   SET SCHEMA` の移動元は、解決失敗は名前解決、成功後は構文解析段で拒否（`0A000` ではない）
 //!
-//! 内部キーを作れるのはこの解決器だけである（字句解析器は `#` を含む識別子を作らない。
-//! 保存済みビュー本文だけは `lexer::tokenize_stored_view_body` が引用形で受理する）。
-//!
-//! 解決エラーはその位置で返し、置き換え用の名前で解析を続けない（別オブジェクトへの誤解決を
-//! 構造的に防ぐ）。ただし選択リスト等に列修飾（`x.id`）が残る文は、従来の `42601` を保つため
-//! 解決エラーを保留して書き換えずに返す（`SELECT x.id FROM s.docs` の既存契約）。
+//! 内部キーを作れるのはこの解決器だけ（字句解析器は `#` 入り識別子を作らず、保存済みビュー本文
+//! だけ `lexer::tokenize_stored_view_body` が引用形で受理する）。解決エラーはその位置で返し、
+//! 置換名で解析を続けない。ただし選択リスト等に列修飾が残る文は `42601` を保つため、解決エラーを
+//! 保留して書き換えずに返す（`SELECT x.id FROM s.docs`）。
 
 use crate::catalog::namespace::{is_builtin_schema_name, RelationKey};
 use crate::sql::allowlist::SqlSurfaceError;

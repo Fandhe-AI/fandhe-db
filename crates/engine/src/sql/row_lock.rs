@@ -1,23 +1,20 @@
 //! `SELECT` の行ロック句（`FOR UPDATE`／`FOR NO KEY UPDATE`／`FOR SHARE`／`FOR KEY SHARE`、
-//! `OF <名前>[, ...]`、`NOWAIT`／`SKIP LOCKED`）の構文解釈と、解析結果を実行計画へ渡す表現
-//! （SQL-38 のポインタ。Issue #1957。設計記録は `docs/design/explicit-transaction.md`）。
+//! `OF <名前>[, ...]`、`NOWAIT`／`SKIP LOCKED`）の構文解釈と、実行計画へ渡す表現
+//! （SQL-38。設計記録は `docs/design/explicit-transaction.md`）。
 //!
-//! 役割分担:
-//!
-//! - 本モジュールは構文の解釈と、ほかの句との併用検査、複数句の待機方針の合成（[`RowLocking::writer_wait`]）
-//!   までを担う。ロックの取得（writer の取得・`NOWAIT`・保持期間）は `core::row_lock_exec`（#2230）、
-//!   `SKIP LOCKED` の実行（#2231）は同モジュールの担当、`LOCK TABLE` は #1958 の担当で、本モジュールは writer に触れない。
-//!   受理した形は `core::ParsedSql::LockingSelect` まで届き、待機方針（[`WriterWait`]）に従って実行段が
-//!   writer を取得する（ロックを取らずに素の SELECT として実行する fail-open を作らない）。
+//! - 構文の解釈と、ほかの句との併用検査、複数句の待機方針の合成（[`RowLocking::writer_wait`]）までを
+//!   担い、writer には触れない。ロックの取得（`NOWAIT`・保持期間・`SKIP LOCKED`）は
+//!   `core::row_lock_exec`、`LOCK TABLE` は #1958 の担当。受理した形は `core::ParsedSql::LockingSelect`
+//!   まで届き、待機方針（[`WriterWait`]）に従って実行段が writer を取得する（ロックを取らず素の SELECT
+//!   として実行する fail-open を作らない）。
 //! - 呼び出し元は `core::EngineCore::parse_tokens_in`（行数制限句の正規化の後・名前解決の前に
 //!   [`extract_row_locking`] を 1 回だけ呼び、検証済みの文を得た後に [`check_row_locking`] を呼ぶ）。
 //!   `fetch_clause::normalize_statement_tokens` の中には置かない（PL/pgSQL・ビュー本文・
 //!   `INSERT ... SELECT` の内側へ黙って効いてしまうため）。
 //!
-//! 認識の範囲（満たさなければトークンに触れず、既存の経路の `42601` に任せる）:
-//! 文頭が `SELECT` または `RECURSIVE` でない `WITH`、括弧の深さ 0 の `FOR`、直前がオペランド終端
-//! （`WHERE for = 2` のように `for` を列名に使う文を壊さない）、直後が強度語。括弧の内側（サブクエリ・
-//! CTE 本文）の行ロック句は認識しない。
+//! 認識の範囲（満たさなければトークンに触れず、既存の経路の `42601` に任せる）: 文頭が `SELECT` または
+//! `RECURSIVE` でない `WITH`、括弧の深さ 0 の `FOR`、直前がオペランド終端（`WHERE for = 2` のように
+//! `for` を列名に使う文を壊さない）、直後が強度語。括弧の内側（サブクエリ・CTE 本文）は認識しない。
 //!
 //! untrusted な入力を扱うため、添字アクセス・`unwrap`・`expect` を使わず `get` で走査する。確保量は
 //! 入力トークン数で上限が決まる。

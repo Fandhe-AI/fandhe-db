@@ -1,32 +1,23 @@
-//! 外側の行ごとに再評価する LATERAL 派生表の実行器（SQL-62・Issue #3322、親 #3319。設計記録
-//! `docs/design/lateral-derived-table.md` の L1・L2・L5・L7〜L15。ポインタ: SQL-60・SQL-61・RLS-10）。
+//! 外側の行ごとに再評価する LATERAL 派生表の実行器（SQL-62・RLS-10。設計記録
+//! `docs/design/lateral-derived-table.md` の L1・L2・L5・L7〜L15）。
+//! `sql::derived_table` が LATERAL を「基底（外側参照を含まない部分。合成 CTE の slot として 1 回だけ評価）」と
+//! 「後処理（投影・`ORDER BY`・`LIMIT`・`OFFSET`）」に分け、相関述語を [`crate::sql::allowlist::JoinLateral`] として
+//! 運ぶ。`execute_with_inputs` が基底の行から [`LateralRuntime`] を組み、`exec::run_joins_lateral` が段ごとに
+//! [`lateral_step`] を呼ぶ（相関述語は評価の前に束縛するため、束縛エラーは行数に依存しない）。
 //!
-//! 責務境界: `sql::derived_table` が左側の列を参照する LATERAL を「基底（外側参照を含まない部分。
-//! 合成 CTE の slot として 1 回だけ評価する）」と「後処理（投影・`ORDER BY`・`LIMIT`・`OFFSET`。
-//! `Derived` の層）」に分け、相関述語（外側参照を含む連言）を [`crate::sql::allowlist::JoinLateral`]
-//! として運ぶ。`sql::join` の `execute_with_inputs` が基底の行から [`LateralRuntime`] を組み
-//! （相関述語の束縛・層の計画。評価の前に必ず束縛するため、束縛エラーは行数に依存しない）、
-//! `exec::run_joins_lateral` が段ごとに [`lateral_step`] を呼ぶ。
+//! 外側タプル 1 件ごとの処理（第 2 の評価器・実行器は持たない）:
+//! 1. 基底の各行に相関述語をかける（`where_tree` の評価器。外側の値は合成スキーマの予約名の列へセルとして
+//!    渡し、SQL 文字列・トークン列・AST のリテラルへは連結しない。L3）。
+//! 2. 一致した行へ後処理の層（`view_buffered::apply_rows_layer`）と外側の文の側スキャンを適用し、結果を
+//!    arena へ追記して `sides[new_rel]` を置き換える。順序は「外側タプル順 → 後処理後の行順」（L13）。
+//! 3. 候補ペアごとに結合キー・ON 残余を `residual::eval_all` で評価する（ON は内側の `LIMIT`／`OFFSET` の後に効く）。
+//!    `LEFT JOIN LATERAL` は一致 0 件の外側タプルを `exec::materialize_step` で NULL 補完行として残す。外側だけを
+//!    参照する ON 残余（`on_acc`）は外側タプルごとに 1 回だけ評価する（RIGHT／FULL は束縛段が `42P10` で拒否）。
 //!
-//! 外側タプル 1 件ごとの処理は次の順で、第 2 の評価器・実行器は持たない。
-//! 1. 基底の各行に相関述語をかける（`where_tree` の評価器。外側の値は合成スキーマの予約名の列へ
-//!    セルとして渡し、SQL 文字列・トークン列・AST のリテラルへは連結しない。L3）。
-//! 2. 一致した行へ後処理の層（`view_buffered::apply_rows_layer`）を適用する。
-//! 3. 外側の文の側スキャン（その relation への投影とプッシュダウン述語）を適用する。
-//! 4. 結果を出力領域（arena）へ追記する。`sides[new_rel]` はこの arena に置き換わり、下流（残余・
-//!    並べ替え・集計・投影）は従来どおり `sides` を読む。順序は「外側タプル順 → 後処理後の行順」（L13）。
-//! 5. （Issue #3323）arena を据えたあと、候補ペアごとに結合キー・ON 残余（`on_new`・`on_mixed`）を
-//!    `residual::eval_all` で評価して一致を決める。ON は内側の `LIMIT`／`OFFSET` の後に効く。
-//!    `LEFT JOIN LATERAL` は後処理・側スキャン・ON をすべて適用した後に一致が 0 件の外側タプルを、
-//!    `exec::materialize_step`（ハッシュ結合・NLJ と共有）で NULL 補完行として残す。外側だけを参照する
-//!    ON 残余（`on_acc`）は外側タプルごとに 1 回だけ評価し、偽のタプルは再評価しない。RIGHT／FULL で
-//!    左側を参照する形は束縛段（`sql::derived_table`）が `42P10` で拒否するため、ここへは来ない。
-//!
-//! 上限（`54000`。可視行だけで判定し `LIMIT`／`OFFSET` の値に依存させない。L7〜L12）: 評価を始める前に
-//! 通過した外側タプル数を再評価予算と、「外側タプル数 × 基底の行数」の見積りを比較予算と照合し、見積り
-//! 全量を一括して消費する（バケット化は行わない。L10）。作業領域は確保前に共有バイト予算へ計上する。
-//! RLS（L15）: 基底は呼び出したセッションの `PolicyContext`・同じ `read_txn` で 1 回だけ評価済みの可視行で、
-//! 外側の値はポリシーの評価に入らない。エラー文に予約内部名・行・件数を含めない。
+//! 上限（`54000`。可視行だけで判定し `LIMIT`／`OFFSET` の値に依存させない。L7〜L12）: 評価前に、外側タプル数を
+//! 再評価予算と、「外側タプル数 × 基底の行数」の見積りを比較予算と照合して一括消費する（L10）。作業領域は確保前に
+//! 共有バイト予算へ計上する。RLS（L15）: 基底は呼び出したセッションの `PolicyContext`・同じ `read_txn` で 1 回だけ
+//! 評価済みの可視行で、外側の値はポリシーの評価に入らない。エラー文に予約内部名・行・件数を含めない。
 
 use std::collections::HashSet;
 

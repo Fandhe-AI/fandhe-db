@@ -1,18 +1,17 @@
-//! `ENUM` 列型（TABLE-14・TASK-198、Issue #890）の結合テスト。ポインタ:
+//! `ENUM` 列型（TABLE-14・TASK-198）の結合テスト。ポインタ:
 //! `docs/spec/05-tasks.md` TASK-198・`docs/spec/04-behavior/data-model.md`
 //! TABLE-14・TABLE-6・TABLE-7・`docs/spec/04-behavior/wire-protocol.md`
 //! WIRE-13・`docs/spec/04-behavior/nosql.md` NOSQL-17。
 //!
-//! `tests/bytea_column.rs`（Issue #886）と同じ流儀（`unique_db_path`／
+//! `tests/bytea_column.rs` と同じ流儀（`unique_db_path`／
 //! `CleanupGuard`、実 `Storage`＋`CpuScalarProvider`、`EngineCore::execute_sql`／
 //! `execute_sql_in_session` を production 経路として検証）。ENUM は名前付き型
 //! （`Storage::create_enum_type`）を経由するため、`bytea_column.rs` とは異なり
 //! テーブル作成前に型登録が必要になる。
 //!
 //! ファイル名は `boolean_column.rs`／`bytea_column.rs` と同じ命名規則
-//! （`<type>_column.rs`）に揃えた。TASK-198 の spec 側成果物名
-//! `composite_types.rs` は Issue #888（ARRAY）／#889（JSON）と共有される
-//! 名前であり、並行実装との衝突を避けるためあえて使わない。
+//! （`<type>_column.rs`）。`composite_types.rs` は ARRAY／JSON と共有される名前の
+//! ため使わない。
 
 use engine::catalog::{
     CatalogError, ColumnDef, ColumnType, EnumTypeDef, TableSchema, MAX_ENUM_LABELS,
@@ -650,7 +649,7 @@ fn row_codec_encode_row_rejects_out_of_vocabulary_enum_value_directly() {
     let schema = schema_with(storage_def);
 
     // SQL 表層の束縛（`bind_enum_literal`）を経由せず、`row_codec::encode_row`
-    // を直接呼んでも語彙外ラベルは拒否される（多層防御。Issue #890 D3）。
+    // を直接呼んでも語彙外ラベルは拒否される（多層防御。D3）。
     let err = encode_row(
         &schema,
         "alice",
@@ -678,9 +677,8 @@ fn row_codec_encode_row_rejects_out_of_vocabulary_enum_value_directly() {
     .expect("in-vocabulary label should encode successfully");
 }
 
-// --- row_codec の多層防御: decode 時の語彙外ラベル拒否（PR #1015 レビュー指摘・
-// codex-review P1。encode 時点で有効だったラベルでも、decode 時に渡すスキーマの
-// `EnumTypeDef` に含まれなければ拒否する。テーブル定義の型解決結果が decode 時点
+// --- row_codec の多層防御: decode 時の語彙外ラベル拒否（encode 時点で有効だった
+// ラベルでも、decode 時に渡すスキーマの `EnumTypeDef` に含まれなければ拒否する。テーブル定義の型解決結果が decode 時点
 // で変わりうる状況〔ここでは同一プロセス内で別インスタンスの `EnumTypeDef` を
 // 意図的に渡すことで模す〕でも、語彙外ラベルが `Value::Enum`／`ScalarRef::Enum`
 // として下流へ流出しないことを固定する） -------------------------------------
@@ -757,8 +755,8 @@ fn row_codec_scan_scalar_columns_masked_rejects_out_of_vocabulary_enum_label_eve
     let decode_schema = schema_with(decode_def);
 
     // ENUM 列（インデックス 2）をマスクで非要求にしても、構造検証（UTF-8・
-    // 語彙照合）は要求・非要求を問わず一律に行われる（Issue #350 の必要列限定
-    // デコードが安全性検証を弱めないことの固定。Text 列の UTF-8 検証と同じ方針）。
+    // 語彙照合）は要求・非要求を問わず一律に行われる（必要列限定デコードが
+    // 安全性検証を弱めないことの固定。Text 列の UTF-8 検証と同じ方針）。
     let mask = vec![false, false, false];
     let err = scan_scalar_columns_masked(&decode_schema, &buf, Some(&mask)).unwrap_err();
     assert!(

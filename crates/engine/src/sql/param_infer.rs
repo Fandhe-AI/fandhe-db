@@ -1,40 +1,23 @@
-//! 式内 `$n` の型推論（Issue #1546・SQL-45 期待欄 (6)・WIRE-12 のポインタ）。
+//! 式内 `$n` の型推論（SQL-45 期待欄 (6)・WIRE-12 のポインタ）。
 //!
-//! 責務境界: `sql::params` が切り出した式セグメント（`UPDATE ... SET` 右辺、
-//! `INSERT ... VALUES` 要素のうち `$n` 単独ではないもの）を構文木へ解析し、
-//! 各 `$n` の型を「演算の相手・組み込み関数の引数・`CASE`／`COALESCE`／`NULLIF` の
-//! 兄弟枝」から決める。呼び出し元は `core.rs::EngineCore::parse_sql_prepared`（Parse 段）で、
-//! 結果は `ParameterDescription` の OID と Bind 時の置換リテラル種別
-//! （`sql::params::ParamLiteralKind`）の決定に使われる。値の検証意味論には関与しない。
-//!
-//! 構文木の取得は既存の `sql::allowlist::Parser`
-//! （[`crate::sql::allowlist::parse_param_inference_expr`]）を再利用する（第 2 のパーサーを
-//! 作らない）。`$n` はパーサーに渡す前に、字句解析器が生成し得ない擬似識別子（`$` 始まり）へ
-//! 置き換える。通常の識別子と衝突しないため、`Expr` に専用 variant を足さずに済み、
-//! 実行・束縛・評価の経路へ `$n` 由来の構文木が入る余地もない。
-//!
+//! `sql::params` が切り出した式セグメント（`UPDATE ... SET` 右辺、`INSERT ... VALUES` 要素のうち `$n` 単独
+//! でないもの）を構文木へ解析し、各 `$n` の型を「演算の相手・組み込み関数の引数・`CASE`／`COALESCE`／`NULLIF`
+//! の兄弟枝」から決める。呼び出し元は `core.rs::EngineCore::parse_sql_prepared`（Parse 段）で、結果は
+//! `ParameterDescription` の OID と Bind 時の置換リテラル種別（`sql::params::ParamLiteralKind`）に使う。
+//! 構文木は既存の `sql::allowlist::Parser`（[`crate::sql::allowlist::parse_param_inference_expr`]）を再利用し、
+//! `$n` は字句解析器が生成し得ない擬似識別子（`$` 始まり）へ置き換えてから渡す（`$n` 由来の構文木が実行・束縛・
+//! 評価の経路へ入らない）。値の検証意味論には関与しない。
 //! ## 推論規則（部分集合。それ以外の形は `42P18` で fail-closed）
-//!
 //! - 右辺・要素の全体が括弧付きの `$n` 単独: 代入先の列の型。
-//! - `<A> op $n` / `$n op <A>`（`+ - * / = < > <= >=`）: 相手 `<A>` の型。列参照は列の型、
-//!   整数リテラルは `INTEGER`（i32 に収まらなければ `BIGINT`）、小数・指数リテラルは
-//!   `DOUBLE PRECISION`（PostgreSQL の numeric との既知の差分）。
-//! - 組み込み関数の引数: テキスト引数なら `TEXT`。数値引数（`abs($1)` 等）は `42P18`
-//!   （PostgreSQL の数値オーバーロードの曖昧さに倣う fail-closed）。登録 UDF など
-//!   組み込みでない関数の引数は型を引かず `Text` へ倒す（関数の存在を応答コードで
-//!   観測させない）。
-//! - `$n::T`／`CAST($n AS T)`: 変換先 `T` が `integer`・`text`・`varchar` のとき `T`
-//!   （smallint・bigint・real・double precision を含むそれ以外は不定。宣言型が無ければ `42P18`）。
-//! - `CASE` の THEN／ELSE・`COALESCE`・`NULLIF` の `$n`: 兄弟のうち型が決まるものの型。
-//!   どこからも決まらない（`$1 + $2`・`COALESCE($1, $2)`）場合は `42P18`。
+//! - `<A> op $n` / `$n op <A>`（`+ - * / = < > <= >=`）: 相手 `<A>` の型。列参照は列の型、整数リテラルは
+//!   `INTEGER`（i32 に収まらなければ `BIGINT`）、小数・指数リテラルは `DOUBLE PRECISION`（PostgreSQL の numeric と差がある）。
+//! - 組み込み関数の引数: テキスト引数なら `TEXT`。数値引数（`abs($1)` 等）は `42P18`。登録 UDF など組み込みで
+//!   ない関数の引数は `Text` へ倒す（関数の存在を応答コードで観測させない）。
+//! - `$n::T`／`CAST($n AS T)`: `T` が `integer`・`text`・`varchar` のとき `T`。それ以外は不定（宣言型が無ければ `42P18`）。
+//! - `CASE` の THEN／ELSE・`COALESCE`・`NULLIF` の `$n`: 兄弟のうち型が決まるものの型。どこからも決まらない場合は `42P18`。
 //!
-//! 代入先の列の型は式の内側へ押し下げない（PostgreSQL と同じく演算の相手から決める）。
-//! `42P18` にするかどうかは**構文の形だけ**で決め、表・列がスキーマに無い場合は
-//! 「未解決」として `Text` へ倒す（表・列の存在で Parse の応答コードが変わる経路を
-//! 作らない。未知の列は既存の束縛段のエラーで返る）。
-//!
-//! 再帰は `Parser` が課すノード予算・深さ上限で抑えられた木だけを走査するため、
-//! 本モジュール固有の深さ上限は持たない。
+//! 代入先の列の型は式の内側へ押し下げない。`42P18` にするかどうかは**構文の形だけ**で決め、表・列がスキーマに
+//! 無い場合は `Text` へ倒す（表・列の存在で Parse の応答コードが変わる経路を作らない）。
 
 use crate::catalog::ColumnType;
 use crate::sql::allowlist::{self, SqlSurfaceError};

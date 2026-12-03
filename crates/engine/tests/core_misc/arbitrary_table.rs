@@ -70,7 +70,7 @@ struct SeedRow {
     lang: &'static str,
 }
 
-// `<=>` はコサイン距離（Issue #1991）なので、問い合わせ [1,0] との角度が id の昇順に広がる向きで
+// `<=>` はコサイン距離なので、問い合わせ [1,0] との角度が id の昇順に広がる向きで
 // 構成する（大きさではなく向きで近さが決まる）。
 const SEED_ROWS: [SeedRow; 5] = [
     SeedRow {
@@ -107,9 +107,8 @@ fn seed_corpus(storage: &Storage, table: &str, tenant: &str) {
                 .expect("valid tenant");
         // TASK-94・RECOVER-3 の重複拒否（`23505`）はテーブル単位で `operation_id` を
         // 一意に要求するため、同一テーブル・同一テナントへの複数行 seed は行ごとに
-        // 別の `operation_id` を使う（PR #247 codex-review 指摘対応。1 つの
-        // `operation_id` を複数行の insert で使い回す既存の記述は TASK-93（keep-first
-        // のみ）時点のものでもはや成立しない）。
+        // 別の `operation_id` を使う（1 つの `operation_id` を複数行の insert で
+        // 使い回すことはできない）。
         engine::tenant::insert_typed_row(
             storage,
             table,
@@ -702,8 +701,8 @@ fn arbitrary_table_ledger_scope_is_per_table_and_per_tenant() {
 
     // tenant-b が同一テーブルへ同一 operation_id を使っても成功する（テナント単位
     // スコープが独立している）。行キー (tenant_id, id) もテナント単位で名前空間化
-    // されているため、insert の成否だけでは台帳のテナントスコープを検証できない
-    // （Bugbot 指摘対応）。tenant-b 視点で op-shared が未使用であることを事前に、
+    // されているため、insert の成否だけでは台帳のテナントスコープを検証できない。
+    // tenant-b 視点で op-shared が未使用であることを事前に、
     // 使用済みであることを事後に `operation_recorded` で直接確認する。
     assert_eq!(
         core.operation_recorded(&ctx_b, "kb_articles", &op("op-shared"))

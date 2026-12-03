@@ -1,39 +1,23 @@
-//! 明示トランザクション `BEGIN`/`COMMIT`/`ROLLBACK`（SQL-31・TASK-221）の構文
-//! 受理と、セッション単位の状態機械 [`SessionTransaction`] を提供する。
+//! 明示トランザクション `BEGIN`/`COMMIT`/`ROLLBACK`（SQL-31・TASK-221）の構文受理と、
+//! セッション単位の状態機械 [`SessionTransaction`]。詳細は `docs/design/explicit-transaction.md`。
 //!
-//! `wire-server` の簡易クエリ（`simple_query.rs`）・拡張クエリ
-//! （`extended_query.rs`）の両経路が、接続（セッション）ごとに 1 つの
-//! [`SessionTransaction`] を保持し、`core::EngineCore::execute_sql_in_txn`／
-//! `execute_parsed_in_txn` へ `&mut` で渡す。`Idle`（トランザクション外）の間は
-//! 既存の autocommit 経路（[`crate::core::EngineCore::execute_sql_in_session`]）と
-//! ビット同一に振る舞い、`Active` の間は `BEGIN` 時点の読み取りスナップショットと、
-//! 共有 `redb::WriteTransaction`（[`crate::storage::Storage::begin_explicit_write_txn`]。
-//! 取得済み／未取得を `Option` で表し、明示 Tx は最初の書き込み文〔`ensure_writer`〕、
-//! 暗黙 Tx は開始時に取得する）を保持して複数の書き込み文を 1 回の commit にまとめる。
+//! `wire-server` の両クエリ経路が接続ごとに 1 つの [`SessionTransaction`] を保持し、
+//! `core::EngineCore::execute_sql_in_txn`／`execute_parsed_in_txn` へ `&mut` で渡す。`Idle` の間は
+//! autocommit 経路（[`crate::core::EngineCore::execute_sql_in_session`]）とビット同一、`Active` の間は
+//! `BEGIN` 時点の読み取りスナップショットと共有 `redb::WriteTransaction`
+//! （[`crate::storage::Storage::begin_explicit_write_txn`]）を保持し、複数の書き込み文を 1 回の commit にまとめる。
 //!
-//! commit 成功境界（`RECOVER-5`・`RECOVER-6`）: point of no return は `COMMIT`
-//! 文が呼ぶ [`crate::recovery::commit_boundary::commit`] の 1 回のみ。台帳
-//! （`RECOVER-12`）は行書き込みと同一の共有 `write_txn` 内に記録されるため、
-//! `ROLLBACK`・接続断（`SessionTransaction` の drop）で行・台帳とも一括して
-//! 消える。
+//! commit 成功境界（`RECOVER-5`・`RECOVER-6`）: point of no return は `COMMIT` 文が呼ぶ
+//! [`crate::recovery::commit_boundary::commit`] の 1 回のみ。台帳（`RECOVER-12`）は共有 `write_txn`
+//! 内に記録され、`ROLLBACK`・接続断（drop）で行とともに消える。
 //!
-//! 暗黙トランザクション（Issue #1175・WIRE-16）: `BEGIN` を含まない複数文メッセージの
-//! うち書き込みが最後以外にある形は、wire 層が [`SessionTransaction::begin_implicit`] で
-//! メッセージ全体を 1 つのトランザクションにして原子的に実行する。起源（`TxnOrigin`）が
-//! `Implicit` の `Active` は明示トランザクションと同じ許可リストで文を実行するが、
-//! クライアントが `ROLLBACK` を発行できないため、エラー・上限超過では `Failed` ではなく
-//! `Idle` へ戻り、メッセージをまたがない。
+//! 暗黙トランザクション（Issue #1175・WIRE-16）: 書き込みが最後以外にある複数文メッセージは、wire 層が
+//! [`SessionTransaction::begin_implicit`] で全体を 1 つの Tx にして原子的に実行する。起源（`TxnOrigin`）が
+//! `Implicit` の `Active` は、`ROLLBACK` を発行できないためエラー・上限超過で `Failed` ではなく `Idle` へ戻る。
 //!
-//! 読み取り（Issue #1179・#2403。SQL-19・SQL-31）: 読み取り源は [`SessionTransaction::read_source`]
-//! が三分岐で選ぶ。writer 未取得の間は `BEGIN` 時点の確定済みスナップショットで読む（キャッシュ利用可）。
-//! writer 取得後で自トランザクションが未 commit の変更を持たない間は、文ごとの確定状態
-//! （permit 保持中は取得時点と一致。キャッシュ利用可）で読む。変更を
-//! 持つ間（[`SessionTransaction::dirty_tables`] が非空）は、共有書き込み
-//! トランザクションを読み取り源（`storage::read_source::ReadSource`）にして同じ
-//! 実行本体で読み、未 commit の変更を反映する（テーブル世代キーのキャッシュは使わない）。
-//! `USING PLAN` の検索 SELECT・`EXPLAIN`・ファイル形 `INSERT` も受け付ける（Issue #1353。
-//! カタログは確定済み、辞書と行の読みは共有書き込みトランザクションから。辞書はキャッシュしない）。
-//! 詳細は `docs/design/explicit-transaction.md` 参照。
+//! 読み取り源（Issue #1179・#2403）は [`SessionTransaction::read_source`] が選ぶ。未 commit の変更が
+//! 無い間は確定状態（キャッシュ利用可）、変更を持つ間（[`SessionTransaction::dirty_tables`] が非空）は
+//! 共有書き込みトランザクションから読む（世代キーのキャッシュは使わない）。
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -509,8 +493,7 @@ pub fn is_allowed_while_failed(sql: &str) -> bool {
 
 /// [`SessionTransaction`] の対外的な状態（WIRE-19。`wire-server::result_encoder::
 /// encode_ready_for_query` が `ReadyForQuery` の状態バイト `'I'`／`'T'`／`'E'`へ
-/// 写像する入口。PR #1041 レビュー指摘対応で `#943` の担当分を本 PR へ吸収し、
-/// 簡易・拡張クエリ両プロトコルへ結線済み）。
+/// 写像する入口。簡易・拡張クエリ両プロトコルへ結線済み）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionStatus {
     Idle,
@@ -895,7 +878,7 @@ pub struct SessionTransaction<'e> {
     /// `ActiveTxn` が捨てられても値自体は保持し続ける）。wire-server 拡張
     /// クエリの portal が、カーソル `FETCH` の中断保持分を後から再送出して
     /// よいか（同一トランザクション内のままか）を突き合わせるために使う
-    /// （PR #1049 レビュー指摘対応。[`Self::active_generation`] 参照）。
+    /// （[`Self::active_generation`] 参照）。
     generation: u64,
     /// `SessionTransaction::new` ごとに採番するプロセス内一意の識別子（[`TxnCatalogView`] に含める）。
     instance_id: u64,
@@ -955,8 +938,7 @@ impl<'e> SessionTransaction<'e> {
         matches!(self.state, TxnState::Active(_))
     }
 
-    /// `Active` の間だけ、現在のトランザクションの世代番号を返す（PR #1049
-    /// レビュー指摘対応）。wire-server 拡張クエリの portal が、カーソル
+    /// `Active` の間だけ、現在のトランザクションの世代番号を返す。wire-server 拡張クエリの portal が、カーソル
     /// `FETCH` の中断保持分（`PortalState::Suspended`）を束縛した時点の
     /// 世代と、再送出しようとしている時点の世代を突き合わせ、その間に
     /// `COMMIT`／`ROLLBACK`（→ `Idle`）や新しい `BEGIN` を挟んでいないかを
@@ -1195,7 +1177,7 @@ impl<'e> SessionTransaction<'e> {
                 // 壁時計の読み取り失敗（範囲外）は writer を開く前に fail-closed で返す
                 // （状態は `Idle` のまま）。
                 let txn_start_micros = crate::sql::time_fn::now_micros()?;
-                // 世代番号を先に判定してから `Active` へ遷移する（PR #1049 レビュー指摘対応。
+                // 世代番号を先に判定してから `Active` へ遷移する。
                 // オーバーフロー目前で頭打ちにし、万一到達しても既存の世代番号を使い回して
                 // 衝突させることはない。到達し得ない前提の防御的縮退のため専用の
                 // `wire_code` は設けず `Internal` として拒否する）。writer を取る前に判定して
@@ -1312,7 +1294,7 @@ impl<'e> SessionTransaction<'e> {
     /// のままにし、`ROLLBACK` のみを受理し続ける）。
     ///
     /// - 持続時間の上限を超えている場合は確定させず、abort して `Failed` へ遷移し
-    ///   `54000` を返す（文実行時の上限超過と同じ契約。PR #1041 レビュー指摘）。
+    ///   `54000` を返す（文実行時の上限超過と同じ契約）。
     /// - 書き込みがあれば、commit の**前**に `written_by_tenant`（このトランザクション
     ///   内で書き込んだ `(tenant, table)` の集合）の各要素について、文単位検査から
     ///   先送りしていた `INITIALLY DEFERRED` の `FOREIGN KEY` を検査する
@@ -1642,37 +1624,21 @@ impl<'e> SessionTransaction<'e> {
 
     /// `ROLLBACK TO [SAVEPOINT] name`（SQL-69・Issue #1942・#1943）。永続データ表の書き込みを
     /// redb の `restore_savepoint` で巻き戻す。対象より新しい savepoint は取り除き、対象自身は
-    /// 残す。writer・登録・読み取りスナップショットには触れず、writer は Tx の終了まで保持する
-    /// （SQL-69 (3) のポインタ）。
+    /// 残す。writer は Tx の終了まで保持する（SQL-69 (3)）。
     ///
-    /// fail-closed（いずれも Tx を `Failed` へ倒す）: 無い名前は `3B001`、差分を取れなかった
-    /// （`Unrestorable`。未知の型のテーブル・上限超過）savepoint は `0A000`、基底欠落・redb
-    /// エラー・再適用後の世代の不一致は `XX000`。取り消したつもりの書き込みが後続の `COMMIT`
-    /// で確定する fail-open を作らない。書き込み後の savepoint と一時表を使った Tx は、基底へ
-    /// 復元した後に `SAVEPOINT` 時に保存した差分を再適用して戻す（Issue #2879）。
-    ///
-    /// 不変条件: `restore_savepoint` は開いているテーブルのハンドルがあると panic する。本関数は
-    /// 文の境界（`core.rs` の `ParsedSql::Transaction` 分岐）でだけ呼ばれ、その時点でハンドルは
-    /// 1 つも開いていない（カーソルは行を確定して保持し、redb のハンドルを持ち越さない）。
-    ///
-    /// セッション状態は savepoint 作成時点の複製へ戻す。
-    ///
-    /// Tx 内の書き込み記録（`has_writes`・`written_tables`・`written_by_tenant`）は savepoint
-    /// 作成時点の複製へ戻す（Issue #1945）。これにより復元後の読み取りは確定スナップショット
-    /// （世代キーのキャッシュ・索引）へ戻り、全書き込みを巻き戻した Tx の `COMMIT` は空の
-    /// write txn を commit せず（グローバル世代を進めない）、遅延 FK の走査範囲も実際の書き込みに
-    /// 一致する。記録を縮める前に、redb 復元後の表世代が確定状態と一致すること（世代差分ゼロ）を
-    /// 突き合わせ、不一致は `XX000`（fail-closed）。
-    ///
-    /// `operation_id` の Tx 内登録は水位まで戻す（Issue #1944）。
-    ///
-    /// 変更ログ（表イベント・書いたキー・キー数/キー量/イベント数の上限超過）と commit 記録の足跡（表の要素・行の足跡・
-    /// DDL 印・`max_per_commit` の超過）は savepoint 時点の水位へ戻す（Issue #3622・#3709。取り消した DDL・書き込みが
-    /// COMMIT の記録・競合判定に残らず、取り消した文の分で COMMIT が `54000` にならない）。savepoint より前に超過
-    /// していた Tx、ロック汚染・公開表の満杯・足跡を取れない書き込みは戻さない（fail-closed）。
-    ///
-    /// 戻さないもの: 変更ログの `rolled_back`（上位集合）、採番状態（`SequenceAllocator`・`currval`。PostgreSQL と同じく非トランザクショナルで、
-    /// 全体 `ROLLBACK` と同じ扱い）。
+    /// - エラー（いずれも Tx を `Failed` へ倒す fail-closed。取り消した書き込みが後続の `COMMIT` で
+    ///   確定する fail-open を作らない）: 無い名前は `3B001`、差分を取れなかった（`Unrestorable`）
+    ///   savepoint は `0A000`、基底欠落・redb エラー・復元後の世代の不一致は `XX000`。
+    /// - 不変条件: `restore_savepoint` は開いているテーブルのハンドルがあると panic する。本関数は
+    ///   文の境界（`core.rs` の `ParsedSql::Transaction` 分岐）でだけ呼ばれ、その時点でハンドルは開いていない。
+    /// - 戻すもの: セッション状態と Tx 内の書き込み記録（`has_writes`・`written_tables`・
+    ///   `written_by_tenant`。Issue #1945）・`operation_id` の登録（#1944）・変更ログと commit 記録の
+    ///   足跡（#3622・#3709。取り消した分で `COMMIT` が `54000` にならない）。記録を縮める前に表世代が
+    ///   確定状態と一致すること（世代差分ゼロ）を突き合わせ、不一致は `XX000`。savepoint より前に
+    ///   上限を超過していた Tx、ロック汚染・公開表の満杯・足跡を取れない書き込みは戻さない。
+    ///   書き込み後の savepoint と一時表を使った Tx は、基底へ復元後に保存済みの差分を再適用する（#2879）。
+    /// - 戻さないもの: 変更ログの `rolled_back`、採番状態（`SequenceAllocator`・`currval`。PostgreSQL と
+    ///   同じく非トランザクショナル）。
     pub fn rollback_to_savepoint(
         &mut self,
         name: &str,
@@ -2663,7 +2629,7 @@ impl<'e> SessionTransaction<'e> {
     }
 
     /// `name` のカーソルが `Active` なトランザクション内に存在すれば、その
-    /// `DECLARE` インスタンス固有の識別子を返す（PR #1049 レビュー指摘対応。
+    /// `DECLARE` インスタンス固有の識別子を返す。
     /// `pub` — `wire-server::extended_query` が拡張クエリの portal 束縛検証
     /// から直接呼ぶ。`Idle`／`Failed`、またはカーソルが `CLOSE` 済み・
     /// 再 `DECLARE` された別インスタンスであれば `None`／不一致となり、
@@ -2770,8 +2736,7 @@ impl<'e> SessionTransaction<'e> {
     /// 持続時間の上限を過ぎた `Active` なトランザクションを `Failed` へ遷移させ、
     /// 共有書き込みトランザクションを abort してライタを解放する（遷移したら
     /// `true`）。wire 層が要求を受け取るたびに文の種類を問わず呼ぶ（Sync・Flush 等
-    /// SQL を伴わない要求だけを送り続けてライタを保持し続けることを防ぐ。PR #1041
-    /// レビュー指摘）。遷移後の最初の文／`COMMIT` には、文実行時の上限超過と同じ
+    /// SQL を伴わない要求だけを送り続けてライタを保持し続けることを防ぐ）。遷移後の最初の文／`COMMIT` には、文実行時の上限超過と同じ
     /// `54000` を返す（[`Self::take_failed_error`]）。
     pub fn release_if_expired(&mut self) -> bool {
         let expired = match &self.state {
@@ -2816,9 +2781,8 @@ impl<'e> SessionTransaction<'e> {
     /// （`Active` 以外は `None`。上限を過ぎていれば `Some(Duration::ZERO)`）。
     ///
     /// wire 層（`wire-server::handshake::post_auth_loop`）が、次の要求を待つ
-    /// 読み取りタイムアウトをこの残り時間で切り詰めるために使う（PR #1041
-    /// レビュー指摘: 無通信のまま上限を過ぎてもライタを占有し続けないよう、
-    /// 期限到達時点で [`Self::release_if_expired`] を呼べるようにする。writer 未取得の
+    /// 読み取りタイムアウトをこの残り時間で切り詰めるために使う（無通信のまま上限を過ぎても
+    /// ライタを占有し続けないよう、期限到達時点で [`Self::release_if_expired`] を呼べるようにする。writer 未取得の
     /// `Active` でも `BEGIN` 起点で効き、`BEGIN` 時点のスナップショットを保持し続けない。
     /// Issue #2409 のテストで固定）。
     /// `Failed` は [`Self::fail_unrecoverable`]／[`Self::release_if_expired`] の時点で共有
@@ -3431,7 +3395,7 @@ mod tests {
         assert!(next != v1 && next != v2 && next != v3 && next != v4);
     }
 
-    /// Issue #3551 レビュー指摘: 別の `SessionTransaction` が同数の DDL を積んでも版が一致しない
+    /// 別の `SessionTransaction` が同数の DDL を積んでも版が一致しない
     /// （`generation` は `new` ごとに 0 から始まるため、インスタンス識別子で区別する）。
     #[test]
     fn catalog_view_differs_across_session_transaction_instances() {
@@ -3695,7 +3659,7 @@ mod tests {
 
     /// `COMMIT` の commit 自体が失敗した場合は PostgreSQL と同じくロールバック
     /// 扱いとし、`BEGIN` 時点の `SessionState` を復元してから `Idle` へ戻る
-    /// （PR #1041 レビュー指摘）。全体世代カウンタを上限値にしておき、commit 直前の
+    /// 全体世代カウンタを上限値にしておき、commit 直前の
     /// 世代加算（`storage::prepare_generation_bump`）をオーバーフローで失敗させる。
     #[test]
     fn commit_failure_restores_session_state_at_begin_and_returns_to_idle() {

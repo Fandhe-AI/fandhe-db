@@ -31,7 +31,7 @@ use crate::sql::SqlOutcome;
 use crate::storage::Storage;
 use crate::tenant::WriteTarget;
 
-/// 本体が write txn に書いた内容。包みの commit 要否と、将来の Tx 側の DDL 印の判断に使う。
+/// 本体が write txn に書いた内容。包みの commit 要否と、Tx 側の DDL 印の判断に使う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CtasTxnEffect {
     /// 表を作った（DDL の記録と世代 bump 済み）。
@@ -49,14 +49,20 @@ impl EngineCore {
         session: &crate::sql::mode::SessionState,
         statement: &Statement,
         column_names: &[String],
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
+        // `writer` が `Some`（DDL を積んだ Tx）なら、列の導出は確定済みカタログではなく共有 write txn を読む
+        // （結線済みの形だけを受け付け、ほかは `0A000`。世代キャッシュには触れない）。
         let metas = self
-            .describe_parsed_in_session_impl(
+            .describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement(statement.clone()),
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &self.result_limits,
+                None,
+                None,
+                writer,
             )?
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
@@ -118,7 +124,26 @@ impl EngineCore {
                 self.ctas_existing_target_in_txn(&write_txn, ctx, stmt, true)?;
             return Self::finish_ctas_txn(write_txn, outcome, effect);
         }
-        // 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。
+        let query = self.validate_ctas_query_for_write(stmt)?;
+
+        // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
+        // ため、write txn 開始時点のスナップショットと一致する。
+        let write_txn = self.begin_ctas_write_txn()?;
+        let (outcome, effect) =
+            self.create_table_as_body(&write_txn, ctx, session, stmt, query, false)?;
+        Self::finish_ctas_txn(write_txn, outcome, effect)
+    }
+
+    /// 内側の問い合わせの実カタログでの検証と、台帳必須モードの `23502` 判定（書き込みゲートの取得前に行う）。
+    /// autocommit の包みと Tx 内の入口（`core/txn_ctas.rs`）が共有する（第 2 の実装を作らない）。
+    ///
+    /// 構文段は構造だけを検証したため、実カタログでの検証（`42P01` 等）はここで行う。台帳必須モードでは
+    /// `operation_id` 無しの行投入を書き込みの前に拒否する（`WITH NO DATA` は行を書かないため対象外。
+    /// 落とすと台帳なしで行が書かれる fail-open になる）。
+    pub(super) fn validate_ctas_query_for_write(
+        &self,
+        stmt: &ValidatedCreateTableAs,
+    ) -> Result<Statement, SqlSurfaceError> {
         let query = crate::sql::allowlist::validate_sql_tokens_with_subquery_ctx_limits(
             &stmt.query_tokens,
             &self.storage,
@@ -126,19 +151,12 @@ impl EngineCore {
             self.nesting_limits,
         )?;
         crate::sql::allowlist::require_row_query_statement(&query, "CREATE TABLE AS")?;
-        // 台帳必須モードでは `operation_id` 無しの行投入を書き込みの前に拒否する（`WITH NO DATA` は行を
-        // 書かないため対象外）。
         if stmt.with_data() {
             self.ledger_mode
-                .resolve(operation_id)
+                .resolve(stmt.operation_id())
                 .map_err(|_| SqlSurfaceError::MissingOperationId)?;
         }
-
-        // 書き込みゲートを取る。以降の読み取りは、このゲートを保持している間は他の writer が commit できない
-        // ため、write txn 開始時点のスナップショットと一致する。
-        let write_txn = self.begin_ctas_write_txn()?;
-        let (outcome, effect) = self.create_table_as_body(&write_txn, ctx, session, stmt, query)?;
-        Self::finish_ctas_txn(write_txn, outcome, effect)
+        Ok(query)
     }
 
     /// 何も書かずに終わる（`IF NOT EXISTS` の no-op）ときの結果。
@@ -175,11 +193,12 @@ impl EngineCore {
     }
 
     /// CTAS の実行本体（SQL-52・Issue #3851）。呼び出し元の `write_txn` 上で動き、begin も commit もしない。
-    /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、将来の明示 Tx 側は共有 write txn を渡す。
+    /// autocommit の包み [`Self::execute_create_table_as`] が commit を担い、Tx 側（`txn_ctas.rs`）は共有 write txn を渡す。
     ///
     /// 呼び出し前提: 書き込みゲートを保持した write txn で、`query` は実カタログで検証済み。
-    /// `ctas_output_column_defs`・`build_table_schema` は確定済みカタログを読むため、同じ Tx で関係の DDL を
-    /// 積む前にだけ呼ぶこと（付け替えは Tx 側の Issue の範囲）。
+    /// `after_ddl` が偽のとき `ctas_output_column_defs`・ENUM の解決は確定済みカタログを読む（autocommit と
+    /// DDL を積む前の Tx）。真（同じ Tx で DDL を積んだ後。Issue #3860）のときは共有 write txn を読み、
+    /// 呼び出し元は重ね見の区間で内側の形を検証済みであること。
     ///
     /// 順序: write txn 内の台帳再照合 → 列定義の導出と検査 → write txn 上の名前の確定（V3。既存なら
     /// [`Self::ctas_existing_target_in_txn`] へ）→ 表の作成 → （`WITH DATA`）評価・投入 → `note_ddl`・世代 bump
@@ -192,6 +211,7 @@ impl EngineCore {
         session: &mut SessionState,
         stmt: &ValidatedCreateTableAs,
         query: Statement,
+        after_ddl: bool,
     ) -> Result<(CreateTableAsOutcome, CtasTxnEffect), SqlSurfaceError> {
         let operation_id = stmt.operation_id();
         // ゲート待ちの間に同じ文が先に commit した場合（TOCTOU）も `42P07` ではなく `23505` にする。
@@ -206,7 +226,12 @@ impl EngineCore {
             )?;
         }
 
-        let columns = self.ctas_output_column_defs(session, &query, stmt.column_names())?;
+        let columns = self.ctas_output_column_defs(
+            session,
+            &query,
+            stmt.column_names(),
+            after_ddl.then_some(write_txn),
+        )?;
         let validated = crate::sql::ctas::ctas_validated_create_table(
             stmt.table_name().to_string(),
             stmt.if_not_exists(),
@@ -214,8 +239,14 @@ impl EngineCore {
             columns,
         );
         crate::sql::schema_dependency::check_create_table(&validated)?;
-        let schema = crate::sql::ddl::build_table_schema(
-            Some(&self.storage),
+        let enum_exists = crate::storage::read_source::TableExistenceCache::default();
+        let enum_source = if after_ddl {
+            crate::sql::ddl::EnumTypeSource::WriteTxn(write_txn, &enum_exists)
+        } else {
+            crate::sql::ddl::EnumTypeSource::Committed(&self.storage)
+        };
+        let schema = crate::sql::ddl::build_table_schema_with(
+            Some(enum_source),
             &validated,
             &self.schema_limits,
         )?;
@@ -294,7 +325,7 @@ impl EngineCore {
     /// `recheck_ledger` は write txn 内の台帳再照合の要否（本体からは照合済みのため偽）。並行 DROP で名前が
     /// 消えていれば fail-closed で再試行可能なエラーにする。`IF NOT EXISTS` ＋ `operation_id` で対象が表なら
     /// 台帳だけを記録し（`LedgerOnly`）、ビュー・索引は記録しない（台帳の寿命は表の DROP にのみ紐づくため）。
-    fn ctas_existing_target_in_txn(
+    pub(super) fn ctas_existing_target_in_txn(
         &self,
         write_txn: &redb::WriteTransaction,
         ctx: &PolicyContext,
@@ -513,7 +544,7 @@ mod tests {
     ) -> Result<Vec<ColumnDef>, SqlSurfaceError> {
         let stmt = crate::sql::allowlist::validate_sql(sql, &core.storage).expect("valid select");
         let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-        core.ctas_output_column_defs(&SessionState::default(), &stmt, &names)
+        core.ctas_output_column_defs(&SessionState::default(), &stmt, &names, None)
     }
 
     fn setup(core: &EngineCore) {
@@ -608,7 +639,7 @@ mod tests {
         )
         .expect("query");
         let mut session = SessionState::default();
-        core.create_table_as_body(txn, &ctx, &mut session, stmt, query)
+        core.create_table_as_body(txn, &ctx, &mut session, stmt, query, false)
     }
 
     /// 本体は begin も commit もしない（Issue #3851）。呼び出し元が破棄すれば表も台帳も残らない。
@@ -681,5 +712,30 @@ mod tests {
         let (out, effect) = run_body(&core, &txn, &stmt).expect("noop");
         assert!(out.skipped);
         assert_eq!(effect, CtasTxnEffect::LedgerOnly);
+    }
+
+    /// 対象が消えていれば（並行 DROP の再現）、`operation_id` 指定時は台帳を書かず再試行可能なエラーで fail-closed にする。
+    /// Tx 内では writer を保持するため結合テストでは再現できず、共有本体のここで担保する（Issue #3859）。
+    #[test]
+    fn vanished_target_with_operation_id_fails_closed_without_ledger() {
+        let (_g, core) = fixture("ctas-vanished");
+        ddl(&core, "CREATE TABLE src (a INTEGER)");
+        let stmt = ctas_stmt(
+            "CREATE TABLE IF NOT EXISTS gone AS SELECT a FROM src LIMIT 10 USING OPERATION_ID 'op-3'",
+        );
+        let ctx = PolicyContext::with_visibilities("t1", [Visibility::Public, Visibility::Private])
+            .expect("tenant");
+        let txn = core.storage.begin_write_txn().expect("txn");
+        let err = core
+            .ctas_existing_target_in_txn(&txn, &ctx, &stmt, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("retry"), "{err}");
+        drop(txn);
+        // 台帳は書かれておらず、同じ operation_id で通常の作成に成功する。
+        let mut session = SessionState::default();
+        let out = core
+            .execute_create_table_as(&ctx, &mut session, &stmt)
+            .expect("create");
+        assert!(!out.skipped);
     }
 }

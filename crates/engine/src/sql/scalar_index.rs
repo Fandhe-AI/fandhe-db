@@ -1,60 +1,23 @@
-//! `sql::exec` の SCALAR 段（`WHERE` の等価・前方一致・`id` 単純比較条件）が
-//! 全行走査（O(N)）の代わりに参照する、スカラー列二次索引の**構築・テーブル
-//! 世代整合キャッシュ・候補削減 API**（構築・キャッシュは Issue #473、候補削減
-//! への結線は Issue #474。対応 ADR: `docs/design/scalar-secondary-index.md`。
-//! 親 Issue #359・#472。ポインタ: `docs/spec/04-behavior/data-model.md`
-//! TABLE-12・`docs/spec/04-behavior/rls.md`）。
+//! `sql::exec` の SCALAR 段が全行走査の代わりに参照するスカラー列二次索引の構築・世代整合キャッシュ・候補削減 API（ADR `docs/design/scalar-secondary-index.md`）。
 //!
-//! **消費経路**: 本モジュールの照会 API（[`ScalarIndex::candidates_for`]・
-//! [`ScalarIndex::candidates_id_range`]・[`ScalarIndex::resolve_candidates`]）は
-//! `sql::exec::execute_statement_with_cache` の SCALAR 事前フィルタから、索引
-//! 対応述語（`sql::scalar_plan::classify_scalar_plan` が `PlainScan` 以外へ
-//! 分類した形状。TEXT 列の等価・前方一致・`id` の単純比較とその組合せ）を持つ
-//! クエリに限って消費される（詳細は `docs/design/scalar-index-prune.md` 参照）。
-//! 索引は候補スロットを「絞る」ことしかできず「通す」ことはできないため、
-//! 候補行にも `on_visible_row`（`matches_all`＋式述語）が引き続き適用される。
-//!
-//! **データモデル**（[`ScalarIndex`]）: 構築元は
-//! [`crate::sql::arena_cache::SqlArenaSnapshot`]（RLS 段適用済み・ctx 可視行の
-//! みを含むスナップショット）。索引のスロット番号は**このスナップショットの
-//! スロット**（`snapshot.arena().ids()[slot]`／`snapshot.metadata()[slot]` の
-//! 添字）であり、クエリごとに異なる SCALAR 段適用後アリーナのスロットではない
-//! （#474 はスナップショット経由でこの写像を扱う）。`TEXT` 列ごとに値の辞書
-//! （バイト列昇順）と、値ごとの一致スロット列（CSR: `offsets`/`slots`）・
-//! 等価直引き用 `HashMap` を持つ。加えて全行 `id` が [`crate::sql::udf_call::
-//! id_as_finite_scalar`] を満たす場合に限り、`id` 昇順の順序索引（`id_index`）を
-//! 保持する（1 件でも `id > 2^53` があれば `None`。fail-closed。#474 が全走査へ
-//! 縮退する契機になる）。`NULL` 値はいずれの索引にもエントリを作らない
-//! （`declarative_filter::MetadataFilter::matches` の NULL 常時不一致と同じ
-//! 判定になることが本モジュールの単体テストの不変条件）。**列単位の索引対象
-//! 除外**（Issue #632）: `TEXT` 列は平均値長（非 `NULL` 値の累積バイト量 ÷
-//! 件数）が [`MAX_SCALAR_INDEX_COLUMN_AVG_TEXT_LEN`] を超えた時点で、それ以降
-//! 一切複製・索引化されず `ColumnType::Vector` の列と同じ「未索引」
-//! （`columns[i] = None`）へ合流する。これは fail-closed（構築全体の失敗）
-//! ではなく列単位の fail-soft な縮退であり、[`ScalarIndex::candidates_for`]・
-//! [`ScalarIndex::column_groups`] は除外列に対して常に `None` を返し、
-//! 呼び出し元（`sql::exec`・`sql::aggregate`・`sql::group_by`）は既存の
-//! 「列が索引未対応」契約のまま plain scan へ縮退する（呼び出し側 3 箇所は
-//! 無変更）。長文自由記述列（例: crossdb fixture の `body`）を索引化すると
-//! 索引が肥大化しヒット後のクエリのアロケータ状態が悪化する実測
-//! （Issue #632 本文）を踏まえた対策で、短い分類値の列（例: `lang`/`topic`）は
-//! 従来どおり索引化される。
-//!
-//! **キャッシュ（[`ScalarIndexCache`]）**: キー・世代源泉・fail-closed 契約は
-//! [`crate::sql::arena_cache::SqlArenaCache`]（Issue #363）と同型
-//! （`(table, ctx)` 完全一致 × テーブル単位世代
-//! `catalog::table_generation_in_txn`）。ただし [`ScalarIndexCache::insert`] は
-//! **`SqlArenaCache::insert` とは意図的に非対称**で、`core.rs::PrefilterCache::
-//! insert`（Issue #280）と同じく世代不一致・ロック毒化・世代読み取り失敗を
-//! すべて `None` として扱い、キャッシュへ反映しないだけでなく呼び出し元へも
-//! 一切渡さない（本索引はまだ誰にも消費されない派生データであり、`SqlArenaCache`
-//! のように「このクエリの応答に限って stale でも使ってよい」対象が存在しない
-//! ため。挿入失敗時は呼び出し元が単に索引なしとして扱う）。
-//!
-//! **fail-closed の適用範囲**: RLS 可視行のみから構築するため候補は構造的に
-//! 可視集合の部分集合になる（TABLE-12・RLS 系ポインタ）。構築失敗・容量超過・
-//! `id` 桁あふれはいずれも「索引なし」への縮退であり、クエリの成否・結果には
-//! 影響しない（本モジュールは fail-soft な派生キャッシュ）。
+//! - **消費経路**: 照会 API（[`ScalarIndex::candidates_for`]・[`ScalarIndex::candidates_id_range`]・
+//!   [`ScalarIndex::resolve_candidates`]）は `sql::exec::execute_statement_with_cache` の SCALAR
+//!   事前フィルタが、索引対応述語（`sql::scalar_plan::classify_scalar_plan` が `PlainScan` 以外へ分類
+//!   した形状）を持つクエリに限って消費する。索引は候補スロットを「絞る」ことしかできないため、候補行
+//!   にも `on_visible_row` が引き続き適用される。
+//! - **データモデル**: 構築元は [`crate::sql::arena_cache::SqlArenaSnapshot`]（RLS 段適用済み・ctx
+//!   可視行のみ）で、スロット番号はこのスナップショットのもの。`TEXT` 列ごとに値の辞書・一致スロット列
+//!   （CSR）・等価直引き用 `HashMap` を持つ。全行 `id` が [`crate::sql::udf_call::id_as_finite_scalar`]
+//!   を満たす場合だけ `id` 昇順の順序索引（`id_index`）を持つ（`id > 2^53` が 1 件でもあれば `None`）。
+//!   `NULL` はどの索引にもエントリを作らない（`MetadataFilter::matches` の NULL 常時不一致と同じ判定）。
+//! - **列単位の索引対象除外**: `TEXT` 列は平均値長が [`MAX_SCALAR_INDEX_COLUMN_AVG_TEXT_LEN`] を超えた
+//!   時点で、以降は索引化されず未索引（`columns[i] = None`）になる。構築全体の失敗ではなく列単位の
+//!   fail-soft で、除外列への照会は常に `None` を返し、呼び出し側は plain scan へ縮退する。
+//! - **キャッシュ**（[`ScalarIndexCache`]）: キー・世代源泉・fail-closed 契約は `SqlArenaCache` と同型
+//!   （`(table, ctx)` 完全一致 × `catalog::table_generation_in_txn`）。ただし `insert` は世代不一致・
+//!   ロック毒化・世代読み取り失敗をすべて `None` とし、呼び出し元にも渡さない（索引なしとして扱う）。
+//! - **fail-closed**: RLS 可視行のみから構築するため候補は構造的に可視集合の部分集合になる。構築失敗・
+//!   容量超過・`id` 桁あふれは「索引なし」への縮退で、クエリの成否・結果に影響しない。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,29 +44,15 @@ use crate::storage::Storage;
 const DEFAULT_SCALAR_INDEX_FULL_SCAN_RATIO_NUMERATOR: u64 = 1;
 const DEFAULT_SCALAR_INDEX_FULL_SCAN_RATIO_DENOMINATOR: u64 = 2;
 
-/// [`ScalarIndex::build`] が `TEXT` 列を索引対象から除外する平均値長の閾値
-/// （バイト。本リポジトリの実装既定値・spec 非関与。Issue #632）。
+/// [`ScalarIndex::build`] が `TEXT` 列を索引対象から除外する平均値長の閾値（バイト。本リポジトリの
+/// 実装既定値・spec 非関与）。列ごとの平均値長（非 `NULL` 値の累積バイト量 ÷ 索引化を試みた非 `NULL`
+/// 値の件数。NULL の多い疎な列を不当に除外しない）がこの値を超えた時点で、その列を索引対象から外す。
+/// 累積平均のため、値の並び順によっては先頭の数行で閾値を超えて以降の全値が除外され得る。
 ///
-/// crossdb fixture（25,000 行・`lang`/`topic`/`body`）では、長文自由記述列
-/// `body` まで無条件に索引化すると索引が約 8MiB に達し、以降の hybrid
-/// クエリのアロケータ状態が悪化して p50 が約 10% 劣化することが実測で
-/// 判明した（`body` を索引対象から外した実験ビルドで回復を確認済み。
-/// WHERE を伴わないクエリでは差がない）。本定数は列ごとの平均値長
-/// （非 `NULL` 値の累積バイト量 ÷ 件数。行数ではなく実際に索引化を試みた
-/// 非 `NULL` 値の件数を分母にすることで、NULL の多い疎な列を不当に除外
-/// しない）がこの値を超えた時点でその列を索引対象から除外する。
-///
-/// `lang`/`topic`（短い分類値）と `body`（長文）を分離する閾値として #632
-/// では暫定 128 を採用したが、#633 の crossdb 前後比較実測で `body` 列の
-/// 全体平均が 126.3 バイトと判明し、128 では実質的にゲートが発火せず
-/// （RSS 実測が不変）対策が no-op になっていたことが確定した。これを受け
-/// オーナー判断（2026-09-08）で **64** へ引き下げる。判定基準（平均値長。
-/// 行単位の累積平均であり、値の並び順によっては先頭の数行時点で既に
-/// 累積平均が閾値を超えて以降の全値が除外され得る）自体は変更しない。
-/// 64 であれば `lang`（数バイト）/`topic`（十数バイト）は引き続き索引
-/// 対象に残り、crossdb `body` 相当（100 バイト超）は確実に除外される。
-/// crossdb fixture での RSS 低下・`hybrid_rrf` p50 回復の前後比較実測は
-/// 本変更（Issue #644）の対象外・後続 Issue の担当である。
+/// 長文自由記述列まで無条件に索引化すると索引が肥大化し、以降のクエリのアロケータ状態が悪化する
+/// （crossdb fixture〔25,000 行・`lang`/`topic`/`body`〕で索引約 8MiB・hybrid p50 約 10% 劣化を実測。
+/// `body` を外すと回復）。64 であれば `lang`（数バイト）/`topic`（十数バイト）は索引対象に残り、
+/// crossdb `body`（全体平均 126.3 バイト）相当は確実に除外される（128 では発火しない）。
 const MAX_SCALAR_INDEX_COLUMN_AVG_TEXT_LEN: usize = 64;
 
 /// [`ScalarIndexCache`] のエントリ数上限（`sql::arena_cache::SqlArenaCache`・
@@ -158,11 +107,9 @@ impl std::fmt::Display for ScalarIndexBuildError {
 
 impl std::error::Error for ScalarIndexBuildError {}
 
-/// `s` の複製を、失敗しうるアロケーションとして構築する（codex-review P1
-/// 対応・PR #569。`String::to_string`/`String::clone` はグローバルアロケータの
-/// infallible な成長経路を辿り、失敗時は [`ScalarIndexBuildError::AllocationFailed`]
-/// へ変換されずプロセスを異常終了させ得るため、`try_reserve_exact` で確保して
-/// から `push_str` する明示的に fallible な経路に置き換える）。
+/// `s` の複製を、失敗しうるアロケーションとして構築する。`String::to_string`/`String::clone` は
+/// infallible な成長経路を辿り、失敗時は [`ScalarIndexBuildError::AllocationFailed`] へ変換されず
+/// プロセスを異常終了させ得るため、`try_reserve_exact` で確保してから `push_str` する。
 fn try_owned_string(s: &str) -> Result<String, ScalarIndexBuildError> {
     let mut out = String::new();
     out.try_reserve_exact(s.len())
@@ -187,13 +134,11 @@ fn approx_string_entry_bytes(s: &str) -> usize {
     s.len().saturating_add(std::mem::size_of::<String>())
 }
 
-/// 構築中の索引が確保しようとしている概算バイト量が [`MAX_SCALAR_INDEX_BYTES`]
-/// を超えないことを、実際に文字列を複製する（`to_string`/`clone` で新規確保が
-/// 起こる）**前**に検証する（codex-review P1 対応・PR #569。全構築完了後の
-/// [`ScalarIndex::approx_heap_bytes`] 判定だけでは、長い異なる `TEXT` 値を多数
-/// 含むスナップショットに対して判定前に上限超過分のメモリを確保してしまう）。
-/// `running` は呼び出し元が管理する累計カウンタで、本関数が返す `Ok` を受けて
-/// 呼び出し元が `additional` 分だけ加算する契約とする。
+/// 構築中の索引が確保しようとしている概算バイト量が [`MAX_SCALAR_INDEX_BYTES`] を超えないことを、
+/// 実際に文字列を複製する（`to_string`/`clone` で新規確保が起こる）**前**に検証する（全構築完了後の
+/// [`ScalarIndex::approx_heap_bytes`] 判定だけでは、長い異なる `TEXT` 値を多数含むスナップショットで
+/// 判定前に上限超過分のメモリを確保してしまう）。`running` は呼び出し元が管理する累計カウンタで、
+/// 本関数が返す `Ok` を受けて呼び出し元が `additional` 分だけ加算する契約とする。
 pub(super) fn check_scalar_index_budget(
     running: usize,
     additional: usize,
@@ -204,12 +149,10 @@ pub(super) fn check_scalar_index_budget(
     Ok(())
 }
 
-/// [`check_scalar_index_budget`] の検査に、レーン A（Issue #1359）の保持量が
-/// 加わって失敗する場合に限り、レーン A 列を丸ごと解放して計上を差し戻したうえで
-/// 再検査する。レーン A は構築中ずっと配列を保持するため予算へ計上するが、
-/// `TEXT` 等の既存索引を巻き添えにしない（列単位 fail-soft。codex-review P1・
-/// P2 対応・PR #1391）。`typed_col_reservation_bytes` は列別の計上額で、
-/// 解放時に返還して 0 に戻す。
+/// [`check_scalar_index_budget`] の検査に、レーン A の保持量が加わって失敗する場合に限り、レーン A
+/// 列を丸ごと解放して計上を差し戻したうえで再検査する。レーン A は構築中ずっと配列を保持するため
+/// 予算へ計上するが、`TEXT` 等の既存索引を巻き添えにしない（列単位 fail-soft）。
+/// `typed_col_reservation_bytes` は列別の計上額で、解放時に返還して 0 に戻す。
 fn check_budget_shedding_lane_a(
     approx_bytes: &mut usize,
     additional: usize,
@@ -237,28 +180,21 @@ fn check_budget_shedding_lane_a(
     check_scalar_index_budget(*approx_bytes, additional)
 }
 
-/// `values`/`offsets`/`slots`/`equality`（[`TextColumnIndex`] の 4 配列）を
-/// 重複排除前の `pair_count` 件分だけ一括で `try_reserve_exact` する際に、
-/// **実際に確保される**構造体サイズ分のバイト量（codex-review P1 対応・
-/// PR #569 未解決分。`values: Vec<String>` 等の容量は `String`/`u32`/
-/// `(String, u32)` の構造体サイズ分だけ確保され、その中身（文字列バイト列）は
-/// 別途 [`approx_string_entry_bytes`] で行走査時に予算検証・計上済みだが、
-/// 高重複 TEXT 列では重複排除後の実要素数（[`TextColumnIndex::approx_heap_bytes`]
-/// が計上する対象）が `pair_count` を大幅に下回り、この**確保容量そのもの**が
-/// 予算計上から漏れて `MAX_SCALAR_INDEX_BYTES` を実質バイパスし得た。呼び出し元は
-/// 4 配列を確保する**前**に本関数の結果を [`check_scalar_index_budget`] で検証し、
-/// 通れば `running` へ加算する契約とする）。
+/// `values`/`offsets`/`slots`/`equality`（[`TextColumnIndex`] の 4 配列）を重複排除前の `pair_count`
+/// 件分だけ一括で `try_reserve_exact` する際に、**実際に確保される**構造体サイズ分のバイト量。
+/// 文字列バイト列は行走査時に [`approx_string_entry_bytes`] で別途計上済みだが、高重複 TEXT 列では
+/// 重複排除後の実要素数が `pair_count` を大幅に下回り、この**確保容量そのもの**が予算計上から漏れて
+/// `MAX_SCALAR_INDEX_BYTES` をバイパスし得る。呼び出し元は 4 配列を確保する**前**に本関数の結果を
+/// [`check_scalar_index_budget`] で検証し、通れば `running` へ加算する契約とする。
 fn text_column_reservation_bytes(pair_count: usize) -> usize {
     let values_bytes = pair_count.saturating_mul(std::mem::size_of::<String>());
     let offsets_bytes = pair_count
         .saturating_add(1)
         .saturating_mul(std::mem::size_of::<u32>());
     let slots_bytes = pair_count.saturating_mul(std::mem::size_of::<u32>());
-    // `equality: HashMap<String, u32>` は `pair_count` 件分の
-    // `try_reserve(pair_count)` を行うが、実際に確保されるバケット数は
-    // `pair_count` そのものではなく、hashbrown の負荷率・2 のべき乗丸めを
-    // 経た `hashmap_bucket_count(pair_count)` 件（[`hashmap_reservation_bytes`]
-    // 参照。codex-review P1 対応・PR #569 未解決分）。
+    // `equality: HashMap<String, u32>` は `pair_count` 件分の `try_reserve(pair_count)` を行うが、
+    // 実際に確保されるバケット数は hashbrown の負荷率・2 のべき乗丸めを経た
+    // `hashmap_bucket_count(pair_count)` 件（[`hashmap_reservation_bytes`] 参照）。
     let equality_bytes = hashmap_reservation_bytes(pair_count);
     values_bytes
         .saturating_add(offsets_bytes)
@@ -266,18 +202,13 @@ fn text_column_reservation_bytes(pair_count: usize) -> usize {
         .saturating_add(equality_bytes)
 }
 
-/// `std::collections::HashMap`（hashbrown 実装）が最低 `min_capacity` 件を
-/// 保持できるよう確保する**実バケット数**の見積り（codex-review P1 対応・
-/// PR #569。hashbrown v0.15.5 の `RawTableInner::fallible_with_capacity` /
-/// `capacity_to_buckets`〔`raw/mod.rs`〕と同じ規則を踏襲する: 最大負荷率
-/// 7/8 を満たすようバケット数を切り上げたうえで 2 のべき乗へ丸める
-/// （`min_capacity < 8` は 4 または 8 に固定）。`pair_count × エントリ
-/// サイズ` という単純計算では、この丸めによる追加確保
-/// （例: 100 万件 → 実バケット数 2^21 ≈ 210 万）が計上から漏れ、
-/// [`MAX_SCALAR_INDEX_BYTES`] の予算検査を実質バイパスし得た。
-/// hashbrown の内部実装はバージョン依存で将来変わり得るため、丸め則の
-/// 変化があっても過小評価側に倒れないよう本関数は意図的に保守的
-/// （実バケット数以上）に倒す。
+/// `std::collections::HashMap`（hashbrown 実装）が最低 `min_capacity` 件を保持できるよう確保する
+/// **実バケット数**の見積り。hashbrown の `capacity_to_buckets`（`raw/mod.rs`）と同じ規則で、最大
+/// 負荷率 7/8 を満たすようバケット数を切り上げて 2 のべき乗へ丸める（`min_capacity < 8` は 4 または
+/// 8 に固定）。`pair_count × エントリサイズ` の単純計算では、この丸めによる追加確保（例: 100 万件 →
+/// 実バケット数 2^21 ≈ 210 万）が漏れて [`MAX_SCALAR_INDEX_BYTES`] の予算検査をバイパスし得る。
+/// hashbrown の内部実装はバージョン依存のため、丸め則が変わっても過小評価側に倒れないよう
+/// 意図的に保守的（実バケット数以上）に倒す。
 fn hashmap_bucket_count(min_capacity: usize) -> usize {
     if min_capacity == 0 {
         return 0;
@@ -295,11 +226,9 @@ fn hashmap_bucket_count(min_capacity: usize) -> usize {
     adjusted.next_power_of_two()
 }
 
-/// 1 バケットあたりの hashbrown 制御バイト分を含む保守的な確保バイト量
-/// （codex-review P1 対応・PR #569）。hashbrown はバケット配列の直後に
-/// SIMD グループ幅（実行環境依存。最大でも数十バイト程度）分の制御バイト
-/// パディングを追加確保するため、その分を固定オーバーヘッドとして
-/// 加算し過小評価を避ける。
+/// 1 バケットあたりの hashbrown 制御バイト分を含む保守的な確保バイト量。hashbrown はバケット配列の
+/// 直後に SIMD グループ幅（実行環境依存。最大でも数十バイト程度）分の制御バイトパディングを
+/// 追加確保するため、固定オーバーヘッドとして加算し過小評価を避ける。
 const HASHBROWN_GROUP_PADDING_BYTES: usize = 32;
 
 /// `equality: HashMap<String, u32>` が最低 `min_capacity` 件を保持できる
@@ -318,26 +247,16 @@ fn hashmap_reservation_bytes(min_capacity: usize) -> usize {
         .saturating_add(HASHBROWN_GROUP_PADDING_BYTES)
 }
 
-/// 行走査中に `TEXT` 列ごとの作業領域 `acc: Vec<(String, u32)>`
-/// （[`ScalarIndex::build`]）が確保する**タプル全体**の容量分バイト量
-/// （codex-review P1 対応・PR #569 未解決分）。
+/// 行走査中に `TEXT` 列ごとの作業領域 `acc: Vec<(String, u32)>`（[`ScalarIndex::build`]）が
+/// 確保する**タプル全体**の容量分バイト量。
 ///
-/// 修正前は `acc` へ 1 件ずつ `try_reserve(1)` してから `push` しており、
-/// 予算計上も文字列本体長＋`String` 構造体サイズ（[`approx_string_entry_bytes`]）
-/// のみで、(1) タプルの `u32` 分・アラインメント詰め物と (2) `try_reserve` の
-/// 内部成長戦略（要求量ちょうどではなく現容量の倍増などで余剰確保され得る）の
-/// 双方が計上から漏れていた。64bit 環境で全行・全 `TEXT` 列が空文字列の場合、
-/// 文字列本体バイトは 0 で予算上「ほぼ無料」に見える一方、`acc` 自体の確保
-/// 容量（タプル構造体サイズ×要素数、かつ倍増成長の余剰込み）は無視できない
-/// 量に達し、既存の行数・列数・スナップショット容量上限内の入力でも
-/// [`MAX_SCALAR_INDEX_BYTES`] 判定より前に未検証の大容量確保が起こり得た。
-///
-/// 本関数は列ごとに `acc` の必要行数上限（1 行につき列あたり高々 1 値なので
-/// `row_count` が上限）を**確保前に一括**でバイト量へ変換し、
-/// [`check_scalar_index_budget`] で検証してから
-/// `Vec::try_reserve_exact(row_count)` する契約にすることで、成長戦略の余剰
-/// 確保そのものを起こさせない（倍増ではなく厳密量の 1 回確保に固定するため、
-/// 見積りバイト量と実確保バイト量が一致する）。
+/// 文字列本体長＋`String` 構造体サイズ（[`approx_string_entry_bytes`]）だけの計上では、タプルの
+/// `u32` 分・アラインメント詰め物と `try_reserve` の成長戦略による余剰確保が漏れる。全行・全 `TEXT`
+/// 列が空文字列の入力では本体バイトが 0 でも `acc` 自体の確保容量が無視できない量に達し、
+/// [`MAX_SCALAR_INDEX_BYTES`] 判定より前に未検証の大容量確保が起こり得る。本関数は `acc` の必要行数
+/// 上限（1 行につき列あたり高々 1 値なので `row_count`）を**確保前に一括**でバイト量へ変換する。
+/// 呼び出し元は [`check_scalar_index_budget`] で検証してから `Vec::try_reserve_exact(row_count)` する
+/// （厳密量の 1 回確保に固定するため、見積りと実確保が一致する）。
 fn per_column_accumulator_reservation_bytes(row_count: usize) -> usize {
     row_count.saturating_mul(std::mem::size_of::<(String, u32)>())
 }
@@ -672,14 +591,11 @@ impl TextColumnIndex {
 
     /// この列が保持する文字列実体・補助配列の概算ヒープバイト量。
     ///
-    /// `values`/`offsets`/`slots`/`equality` はいずれも構築時に
-    /// `try_reserve`/`try_reserve_exact` で重複排除前の `pair_count` 件分を
-    /// 一括確保するため、重複が多い列では実要素数（`len()`）が確保容量
-    /// （`capacity()`）を大きく下回る。`len()` だけを計上すると実際に確保
-    /// 済みのメモリを過小計上し、[`ScalarIndexCache`] の総量上限（1 GiB）に
-    /// よる追い出しが実メモリ量に対して働かなくなる（codex-review P1 対応・
-    /// PR #569 未解決分）。確保容量ベースで保守的に計上し、この値をキャッシュ
-    /// 登録・追い出し判定にも使う契約とする。
+    /// `values`/`offsets`/`slots`/`equality` はいずれも構築時に `try_reserve`/`try_reserve_exact` で
+    /// 重複排除前の `pair_count` 件分を一括確保するため、重複が多い列では `len()` が `capacity()` を
+    /// 大きく下回る。`len()` だけを計上すると実メモリを過小計上し、[`ScalarIndexCache`] の総量上限
+    /// （1 GiB）による追い出しが実メモリ量に対して働かなくなる。確保容量ベースで保守的に計上し、
+    /// この値をキャッシュ登録・追い出し判定にも使う契約とする。
     fn approx_heap_bytes(&self) -> usize {
         // `values: Vec<String>` は外側 Vec の確保容量（`String` 構造体サイズ
         // 分）に加え、各 `String` 自身の確保容量（中身のバイト列）も計上する。
@@ -704,16 +620,12 @@ impl TextColumnIndex {
             .slots
             .capacity()
             .saturating_mul(std::mem::size_of::<u32>());
-        // `HashMap` のキーは `values` と同じ文字列を複製保持する（`equality`
-        // が値 → 添字の直引き専用であり `values` への参照を持たないため）。
-        // 各キー文字列の確保容量（中身のバイト列）に加え、テーブル本体
-        // （エントリ配列＋制御バイト。使用・未使用バケット双方を含む）を
-        // [`hashmap_bucket_count`] で計上する。`HashMap::capacity()` は
-        // hashbrown の負荷率適用後の「保持可能要素数」であり**実バケット数
-        // ではない**ため（codex-review P1 対応・PR #569 未解決分）、これを
-        // `hashmap_bucket_count` へ逆算入力することで実バケット数を復元する
-        // （`capacity()` は `hashmap_bucket_count` と同じ丸め則で導出される
-        // ため、往復させても実バケット数と一致する）。
+        // `HashMap` のキーは `values` と同じ文字列を複製保持する（`equality` は値 → 添字の直引き専用で
+        // `values` への参照を持たないため）。各キー文字列の確保容量に加え、テーブル本体（エントリ配列＋
+        // 制御バイト。使用・未使用バケット双方を含む）を [`hashmap_bucket_count`] で計上する。
+        // `HashMap::capacity()` は負荷率適用後の「保持可能要素数」で実バケット数ではないため、
+        // これを `hashmap_bucket_count` へ逆算入力して実バケット数を復元する（同じ丸め則で導出される
+        // ため往復させても一致する）。
         let equality_inner_bytes: usize = self
             .equality
             .keys()
@@ -746,14 +658,10 @@ pub(crate) struct ScalarIndex {
     /// `id_as_finite_scalar` を満たす場合のみ `Some`（1 件でも `id > 2^53` が
     /// あれば `None`。モジュールドキュメント参照）。
     id_index: Option<Vec<(u64, u32)>>,
-    /// [`Self::build`] 完了時に 1 回だけ計算した概算ヒープバイト量
-    /// （[`Self::compute_approx_heap_bytes`] の結果）。索引は構築後不変
-    /// （`columns`/`id_index` を変更する API を持たない）ため、この値も
-    /// 索引の寿命を通じて不変。[`ScalarIndexCache::insert`] が
-    /// 書き込みロック保持中に既存索引すべてを毎回再走査してしまう問題
-    /// （codex-review P2 対応・PR #569）を解消するため、
-    /// [`Self::approx_heap_bytes`] はこのフィールドを返すだけの O(1) アクセサ
-    /// にする。
+    /// [`Self::build`] 完了時に 1 回だけ計算した概算ヒープバイト量（[`Self::compute_approx_heap_bytes`]
+    /// の結果）。索引は構築後不変のためこの値も不変で、[`Self::approx_heap_bytes`] はこのフィールドを
+    /// 返すだけの O(1) アクセサになる（[`ScalarIndexCache::insert`] が書き込みロック保持中に既存索引を
+    /// 再走査しない）。
     approx_bytes: usize,
     /// 式索引の式キー（INDEX-10、Issue #1648。`schema.columns` とは独立した並び）。作れなかった
     /// 式キーは含まれない（fail-soft。[`Self::attach_expression_keys`]）。消費者は
@@ -1320,34 +1228,24 @@ pub(crate) fn resolve_scalar_index_target_and_expression_keys_in_txn(
     }
 }
 
-/// `sql::explain` の `scalar_plan:`（[`crate::sql::scalar_plan::
-/// classify_scalar_plan`]）・`access_path:`（[`crate::sql::aggregate::
-/// classify_aggregate_access`]）の各静的判定を、実行時の索引構築対象選択
-/// （[`resolve_scalar_index_target_in_txn`]・[`ScalarIndex::build_targeted`]）と
-/// 同じ結果へ補正する純粋関数（Issue #1153・TASK-206・INDEX-7・SQL-27・
-/// NOSQL-16・NOSQL-10）。`classify_scalar_plan` 自体は述語の形だけを見る
-/// カタログ非依存の判定のままとし（`sql::exec` が引き続き使う単一情報源。
-/// モジュールドキュメント参照）、本関数だけがカタログ由来の [`target`] を
-/// 追加入力として受け取り「実行時は索引を使わない」ケースを `PlainScan` へ
-/// 縮退させる。
+/// `sql::explain` の `scalar_plan:`（[`crate::sql::scalar_plan::classify_scalar_plan`]）・
+/// `access_path:`（[`crate::sql::aggregate::classify_aggregate_access`]）の各静的判定を、実行時の
+/// 索引構築対象選択（[`resolve_scalar_index_target_in_txn`]・[`ScalarIndex::build_targeted`]）と
+/// 同じ結果へ補正する純粋関数（INDEX-7・SQL-27）。`classify_scalar_plan` 自体は述語の形だけを見る
+/// カタログ非依存の判定のまま（`sql::exec` が使う単一情報源）とし、本関数だけがカタログ由来の
+/// [`target`] を受け取り「実行時は索引を使わない」ケースを `PlainScan` へ縮退させる。
 ///
 /// - `plan == PlainScan`: 常に `PlainScan`（補正の必要なし）。
-/// - `target == Err(())`（カタログ読み取り失敗）: [`resolve_scalar_index_target_in_txn`]
-///   のドキュメントどおり「宣言なし→自動」へは倒さず、`sql::exec` が索引構築を
-///   断念し以降のクエリが plain scan へ縮退するのと同じ `PlainScan` を返す
-///   （fail-closed。`id` 述語のみの形〔`IndexIdRange`〕も含めて降格する—— 実行時は
-///   `ScalarIndex::build_targeted` 自体が呼ばれず `id_index` も含め一切構築
-///   されないため）。
-/// - `target == Ok(Auto)`: `plan` をそのまま返す（宣言なし・opt-in なしの
-///   従来挙動をビット単位で変えない。受け入れ条件 2）。
-/// - `target == Ok(Declared(cols))`: `metadata_filter_columns`（`plan` の元に
-///   なった `bound.metadata_filters` それぞれの列添字。解決できない添字は
-///   `None` で渡す）を `schema.columns` の列名へ変換し、1 件でも `cols` に
-///   含まれない・解決できない列があれば `PlainScan`。`id` 述語
-///   （`expr_filters` 由来。`metadata_filter_columns` には現れない）は
-///   `id_index` が宣言の有無によらず常に構築されるため降格の対象にしない
-///   （`IndexIdRange`・`IndexConjunction` に混ざっていても、`metadata_filters`
-///   側がすべて宣言列に含まれていれば据え置く）。
+/// - `target == Err(())`（カタログ読み取り失敗）: [`resolve_scalar_index_target_in_txn`] のとおり
+///   「宣言なし→自動」へは倒さず、`sql::exec` が索引構築を断念して plain scan へ縮退するのと同じ
+///   `PlainScan` を返す（fail-closed。`id` 述語のみの形〔`IndexIdRange`〕も、実行時は
+///   `build_targeted` 自体が呼ばれず `id_index` も構築されないため降格する）。
+/// - `target == Ok(Auto)`: `plan` をそのまま返す（宣言なし・opt-in なしは補正しない）。
+/// - `target == Ok(Declared(cols))`: `metadata_filter_columns`（`plan` の元になった
+///   `bound.metadata_filters` それぞれの列添字。解決できない添字は `None`）を列名へ変換し、
+///   1 件でも `cols` に含まれない・解決できない列があれば `PlainScan`。`id` 述語（`expr_filters`
+///   由来。`metadata_filter_columns` には現れない）は `id_index` が宣言の有無によらず常に構築される
+///   ため降格の対象にしない（`metadata_filters` 側がすべて宣言列に含まれていれば据え置く）。
 pub(crate) fn scalar_plan_under_target(
     plan: crate::sql::scalar_plan::ScalarPlan,
     metadata_filter_columns: impl IntoIterator<Item = Option<usize>>,
@@ -1434,27 +1332,19 @@ pub(crate) fn scalar_plan_under_target_with_reason(
 }
 
 impl ScalarIndex {
-    /// `schema`（対象テーブルのスキーマ）と `snapshot`（RLS 段適用済みスナップ
-    /// ショット）から索引を構築する。`snapshot` の各スロットを 1 回だけ走査し、
-    /// untrusted な行 metadata のデコード検証は [`scan_scalar_columns`] が
-    /// 一切弱めずに行う（`.claude/rules/coding-rust.md`「untrusted 入力の
-    /// 扱い」）。
+    /// `schema`（対象テーブルのスキーマ）と `snapshot`（RLS 段適用済みスナップショット）から索引を
+    /// 構築する。`snapshot` の各スロットを 1 回だけ走査し、untrusted な行 metadata のデコード検証は
+    /// [`scan_scalar_columns`] が一切弱めずに行う（`.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。
     ///
-    /// `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID` 列の順序索引（Issue #893。
-    /// レーン B——`declarative_filter::FilterOp::TypedCompare`。Issue #891・
-    /// TASK-199 で production 結線済み）は、[`Self::candidates_for`] が
-    /// `TypedCompare` 述語を直接照会できるため常に構築する。一方
-    /// `INTEGER`／`BIGINT`／`REAL`／`DOUBLE` 列（レーン A——`WHERE` の式述語
-    /// `<数値列> <op> <数値リテラル>`。Issue #1359 で接続）も構築する。
-    /// ただしレーン A は `TEXT`／`ENUM`／レーン B の予約後に後置で予約し、
-    /// 予算超過・確保失敗は列単位の fail-soft（その列だけ非索引化）にして、
-    /// 既存の `TEXT`／`ENUM` 索引を巻き添えで `TooLarge` にしない（#1032 の
-    /// codex-review P2 指摘への対策）。
+    /// `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID` 列の順序索引（レーン B。
+    /// `declarative_filter::FilterOp::TypedCompare`）は常に構築する。`INTEGER`／`BIGINT`／`REAL`／
+    /// `DOUBLE` 列（レーン A。`WHERE` の式述語 `<数値列> <op> <数値リテラル>`）は `TEXT`／`ENUM`／
+    /// レーン B の予約後に後置で予約し、予算超過・確保失敗は列単位の fail-soft（その列だけ非索引化）
+    /// にして、既存の `TEXT`／`ENUM` 索引を巻き添えで `TooLarge` にしない。
     ///
-    /// production 経路（`sql::exec`／`sql::aggregate`）は Issue #1065 以降
-    /// [`Self::build_targeted`]（`ScalarIndexTarget::Auto`／`Declared` を
-    /// 明示選択）を直接呼ぶため、本関数はテストの簡便な入口としてのみ残す
-    /// （`#[cfg(test)]`）。
+    /// production 経路（`sql::exec`／`sql::aggregate`）は [`Self::build_targeted`]
+    /// （`ScalarIndexTarget::Auto`／`Declared` を明示選択）を直接呼ぶため、本関数はテストの簡便な
+    /// 入口としてのみ残す（`#[cfg(test)]`）。
     #[cfg(test)]
     fn build(
         schema: &TableSchema,
@@ -1480,10 +1370,9 @@ impl ScalarIndex {
         let row_count = snapshot.arena().len();
         let column_count = schema.columns.len();
 
-        // 構築完了まで確保した（概算）文字列バイト量の累計。値の複製
-        // （`to_string`/`clone`）を行う**前**に [`check_scalar_index_budget`] で
-        // 検証してから加算する（codex-review P1 対応・PR #569。モジュール
-        // ドキュメント「fail-closed の適用範囲」参照）。
+        // 構築完了まで確保した（概算）文字列バイト量の累計。値の複製（`to_string`/`clone`）を行う
+        // **前**に [`check_scalar_index_budget`] で検証してから加算する（モジュールドキュメント
+        // 「fail-closed の適用範囲」参照）。
         let mut approx_bytes: usize = 0;
 
         // 列ごとに (value, slot) を蓄積する作業領域（`TEXT`／`ENUM` 列のみ
@@ -1565,13 +1454,10 @@ impl ScalarIndex {
                 | ColumnType::Varchar(_)
                 | ColumnType::Bpchar(_)
                 | ColumnType::Enum(_) => {
-                    // `acc` は 1 行につき列あたり高々 1 値しか追加されないため
-                    // `row_count` が確保上限になる。倍増などの成長戦略による
-                    // 余剰確保を避けるため、行走査を始める前に必要量ちょうどを
-                    // 一括で `try_reserve_exact` し、その容量分（タプル全体の
-                    // サイズ）を確保前にバイト予算へ計上する（codex-review P1
-                    // 対応・PR #569 未解決分。`per_column_accumulator_reservation_bytes`
-                    // 参照）。
+                    // `acc` は 1 行につき列あたり高々 1 値しか追加されないため `row_count` が確保
+                    // 上限になる。余剰確保を避けるため、行走査の前に必要量ちょうどを
+                    // `try_reserve_exact` し、その容量分（タプル全体のサイズ）を確保前にバイト予算へ
+                    // 計上する（`per_column_accumulator_reservation_bytes` 参照）。
                     let reservation_bytes = per_column_accumulator_reservation_bytes(row_count);
                     check_scalar_index_budget(approx_bytes, reservation_bytes)?;
                     approx_bytes = approx_bytes.saturating_add(reservation_bytes);
@@ -1728,16 +1614,12 @@ impl ScalarIndex {
             }
         }
 
-        // レーン A の後置予約（Issue #1359）。#1032 の codex P2 指摘（未接続の
-        // typed 索引が予算を食い既存の `TEXT` 索引まで `TooLarge` にする）への
-        // 対策として、(1) `TEXT`／`ENUM`／レーン B の予約後に行い、(2) 上限の
-        // 1/2 を超える・確保に失敗する列はその列だけ `None`（列単位 fail-soft。
-        // 構築全体は失敗させない）にする。確保した配列は行走査と `TEXT` 索引の
-        // 確定処理が終わるまで保持されるため、確保量は `approx_bytes` と列別の
-        // `typed_col_reservation_bytes` へ計上し（codex-review P1 対応・PR #1391）、
-        // 以降の予算検査が実メモリを見るようにする。計上によって後続の `TEXT`
-        // 予算検査が失敗する場合は、`check_budget_shedding_lane_a` がレーン A 列を
-        // 丸ごと解放して差し戻したうえで再検査する（既存索引を巻き添えにしない）。
+        // レーン A の後置予約。`TEXT`／`ENUM`／レーン B の予約後に行い、上限の 1/2 を超える・確保に
+        // 失敗する列はその列だけ `None`（列単位 fail-soft。未接続の typed 索引が予算を食って既存の
+        // `TEXT` 索引まで `TooLarge` にしないため）にする。確保した配列は行走査と `TEXT` 索引の
+        // 確定まで保持されるため、確保量を `approx_bytes` と列別の `typed_col_reservation_bytes` へ
+        // 計上する。後続の `TEXT` 予算検査が失敗する場合は、`check_budget_shedding_lane_a` がレーン A
+        // 列を丸ごと解放して差し戻したうえで再検査する。
         let mut lane_a_columns: Vec<usize> = Vec::new();
         for &(col_index, is_float) in &deferred_lane_a {
             let entry_size = if is_float {
@@ -1974,17 +1856,14 @@ impl ScalarIndex {
                 None => columns.push(None),
                 Some(mut pairs) => {
                     pairs.sort_unstable_by(cmp_value_then_slot); // sort-determinism: allow キーは (バイト列, スロット昇順) のタプルでスロットが全順序の明示的タイブレーク
-                                                                 // 重複排除後の値種類数は `pairs.len()`（行の重複値込みの総数）を
-                                                                 // 上回らないため、この上限で `values`/`offsets`/`equality` を
-                                                                 // 事前に一括確保し、高カーディナリティ列で値ごとに
-                                                                 // `try_reserve_exact(1)` を呼ぶ再確保コストを避ける
-                                                                 // （codex-review P2 対応・PR #569）。`slots` は値と無関係に
-                                                                 // 行数分（`pairs.len()`）で確定するため同様に一括確保する。
+                                                                 // 重複排除後の値種類数は `pairs.len()` を上回らないため、この上限で
+                                                                 // `values`/`offsets`/`equality` を事前に一括確保し、高カーディナリティ列で値ごとに
+                                                                 // `try_reserve_exact(1)` を呼ぶ再確保コストを避ける。`slots` は行数分（`pairs.len()`）で
+                                                                 // 確定するため同様に一括確保する。
                     let pair_count = pairs.len();
-                    // 上記 4 配列の確保容量（重複排除前の pair_count 件分）は
-                    // 実メモリとして確保されるため、確保前にバイト予算へ計上して
-                    // 検証する（codex-review P1 対応・PR #569 未解決分。
-                    // `text_column_reservation_bytes` 参照）。
+                    // 上記 4 配列の確保容量（重複排除前の pair_count 件分）は実メモリとして
+                    // 確保されるため、確保前にバイト予算へ計上して検証する
+                    // （`text_column_reservation_bytes` 参照）。
                     let reservation_bytes = text_column_reservation_bytes(pair_count);
                     check_budget_shedding_lane_a(
                         &mut approx_bytes,
@@ -2037,9 +1916,8 @@ impl ScalarIndex {
                         let value_index = u32::try_from(values.len())
                             .map_err(|_| ScalarIndexBuildError::SlotOverflow)?;
                         // `equality` は `values` と同じ文字列を複製保持する
-                        // （[`TextColumnIndex::approx_heap_bytes`] の
-                        // `equality_bytes` 計上と対応）ため、複製前に同じ予算
-                        // 検証を経る（codex-review P1 対応・PR #569）。
+                        // （[`TextColumnIndex::approx_heap_bytes`] の `equality_bytes` 計上と
+                        // 対応）ため、複製前に同じ予算検証を経る。
                         let additional = approx_string_entry_bytes(&value);
                         check_budget_shedding_lane_a(
                             &mut approx_bytes,
@@ -2409,19 +2287,12 @@ impl ScalarIndex {
         matches!(self.typed_columns.get(column_index), Some(Some(_)))
     }
 
-    /// `filter` の対象列が実際に索引化されている（宣言により対象外化されて
-    /// いない）かを、候補値を一切計算せず構造だけで判定する（`self.columns`／
-    /// `self.typed_columns` は `schema.columns` と同じ長さ・順序で、宣言に
-    /// より対象外にした列・索引未対応型の列はいずれも `None` になる契約。
-    /// codex-review P1 対応・PR #1158: 旧実装は [`Self::resolve_candidates`]
-    /// のループ内で `candidates_for`／`typed_compare_candidates` を呼んで
-    /// 初めて判定していたため、先に評価した宣言列の交差が空集合になると
-    /// 早期打ち切りで後続の宣言外列を一度も判定せず `CandidateResolution::
-    /// Use` を返してしまい、`EXPLAIN` の `scalar_plan_under_target`〔全列が
-    /// 宣言列に含まれるかを値に依存せず静的判定〕と矛盾していた。この
-    /// アクセサは値・交差結果に依存しないため、[`Self::resolve_candidates`]
-    /// が候補評価より前に全述語へ適用でき、`EXPLAIN` と同じ「宣言外列が
-    /// 1 つでもあれば索引経路を使わない」という静的判定に揃えられる）。
+    /// `filter` の対象列が実際に索引化されている（宣言により対象外化されていない）かを、候補値を
+    /// 一切計算せず構造だけで判定する（`self.columns`／`self.typed_columns` は `schema.columns` と
+    /// 同じ長さ・順序で、宣言により対象外にした列・索引未対応型の列はいずれも `None` になる契約）。
+    /// 値・交差結果に依存しないため、[`Self::resolve_candidates`] が候補評価より前に全述語へ適用でき、
+    /// `EXPLAIN` の `scalar_plan_under_target`（全列が宣言列に含まれるかを値に依存せず静的判定）と
+    /// 同じ「宣言外列が 1 つでもあれば索引経路を使わない」判定に揃えられる。
     fn filter_column_is_indexed(&self, filter: &MetadataFilter) -> bool {
         match filter.op() {
             FilterOp::TypedCompare { .. } | FilterOp::Between { .. } => self
@@ -2741,12 +2612,10 @@ impl ScalarIndex {
     /// （`id > 2^53` を含む行がある）の場合は `None`（呼び出し元が全走査へ
     /// 縮退する契機。モジュールドキュメント参照）。戻り値は昇順 `Vec<u32>`。
     ///
-    /// `id_index` は `id` 昇順（同一 `id` 内はスロット昇順）に整列済みのため、
-    /// 範囲の両端を [`slice::partition_point`]（二分探索）で求め、対象区間
-    /// だけを複製する（Issue #474。旧実装は全件の線形走査＋フィルタだった）。
-    /// 区間内は `id` 昇順だがスロット昇順とは限らない（異なる `id` 間で挿入
-    /// 順が保たれるだけ）ため、返す前に `sort_unstable` で候補列の共通契約
-    /// （スロット昇順）へ揃える。
+    /// `id_index` は `id` 昇順（同一 `id` 内はスロット昇順）に整列済みのため、範囲の両端を
+    /// [`slice::partition_point`]（二分探索）で求め、対象区間だけを複製する。区間内は `id` 昇順
+    /// だがスロット昇順とは限らない（異なる `id` 間で挿入順が保たれるだけ）ため、返す前に
+    /// `sort_unstable` で候補列の共通契約（スロット昇順）へ揃える。
     pub(crate) fn candidates_id_range(
         &self,
         lower: std::ops::Bound<u64>,
@@ -2939,34 +2808,22 @@ impl ScalarIndex {
         }
     }
 
-    /// `metadata_filters`（`TEXT` 列の等価・前方一致）と `id_preds`（`id` の
-    /// 単純比較。`sql::scalar_plan::classify_scalar_plan` が
-    /// `ScalarPlan::PlainScan` 以外へ分類した述語のみを渡す契約）から候補
-    /// スロット集合を導出する（Issue #474）。各述語の候補を個別に取得し
-    /// （`None` は「判定不能」＝列未索引または `id_index` が `None`）、複数
-    /// 述語は昇順ベクトルの交差（2 本指マージ）で結合する。交差はスロットを
-    /// 「絞る」ことしかできず「通す」ことはできないため、呼び出し元
-    /// （`sql::exec`）が候補行にも引き続き `on_visible_row`（`matches_all`＋
-    /// 式述語）を適用する契約と組み合わさって fail-closed が成立する（本
-    /// メソッド自体が正しさの唯一の防御ではない）。
+    /// `metadata_filters`（`TEXT` 列の等価・前方一致）と `id_preds`（`id` の単純比較。
+    /// `sql::scalar_plan::classify_scalar_plan` が `ScalarPlan::PlainScan` 以外へ分類した述語のみを
+    /// 渡す契約）から候補スロット集合を導出する。各述語の候補を個別に取得し（`None` は「判定不能」
+    /// ＝列未索引または `id_index` が `None`）、複数述語は昇順ベクトルの交差（2 本指マージ）で結合する。
+    /// 交差はスロットを「絞る」ことしかできないため、呼び出し元（`sql::exec`）が候補行にも引き続き
+    /// `on_visible_row`（`matches_all`＋式述語）を適用する契約と組み合わさって fail-closed が成立する
+    /// （本メソッド自体が正しさの唯一の防御ではない）。
     ///
-    /// `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID` 列の範囲述語（`FilterOp::
-    /// TypedCompare`。Issue #891・TASK-199 で production 結線済み）は
-    /// `metadata_filters` に混在したまま渡ってくる（`sql::parser::
-    /// bind_where_predicates` が `TEXT` 等価・前方一致と同じ
-    /// `Vec<MetadataFilter>` へ束縛するため）。[`Self::candidates_for`] が
-    /// 述語の種類（`Equals`／`StartsWith`／`TypedCompare`）ごとに参照する
-    /// 索引（`self.columns`／`self.typed_columns`）を内部で切り替えるため、
-    /// この関数側で型ごとに分岐する必要はない（Issue #893 production 接続）。
+    /// `DATE`／`TIMESTAMP`／`NUMERIC`／`UUID` 列の範囲述語（`FilterOp::TypedCompare`）も
+    /// `metadata_filters` に混在して渡される。[`Self::candidates_for`] が述語の種類ごとに参照する
+    /// 索引（`self.columns`／`self.typed_columns`）を切り替えるため、この関数で型ごとの分岐は要らない。
     ///
-    /// `metadata_filters` の列がすべて索引化されている（宣言により対象外化
-    /// されていない）ことを、候補評価に入る前に [`Self::filter_column_is_
-    /// indexed`] で静的に検査する（codex-review P1 対応・PR #1158）。`id`
-    /// 述語は `id_index` が宣言の有無によらず常に構築されるためこの検査の
-    /// 対象にしない。この事前検査により、`EXPLAIN` の `scalar_plan_under_
-    /// target`（`metadata_filters` の列がすべて宣言列に含まれるかを値に
-    /// 依存せず静的判定する）と実行時の経路選択が、述語の順序・値・交差が
-    /// 空集合になるタイミングによらず常に一致する。
+    /// `metadata_filters` の列がすべて索引化されている（宣言により対象外化されていない）ことを、
+    /// 候補評価に入る前に [`Self::filter_column_is_indexed`] で静的に検査する。`id` 述語は `id_index`
+    /// が常に構築されるため対象にしない。これにより `EXPLAIN` の `scalar_plan_under_target`
+    /// （値に依存しない静的判定）と実行時の経路選択が、述語の順序・値・交差が空になる時点によらず一致する。
     pub(crate) fn resolve_candidates(
         &self,
         metadata_filters: &[MetadataFilter],
@@ -2997,25 +2854,11 @@ impl ScalarIndex {
         {
             return CandidateResolution::FallbackNoIndex;
         }
-        // 述語ごとの候補列を全件 `Vec<Vec<u32>>` に集めてから交差する実装は、
-        // 交差前の累計保持量に上限が無かった（codex-review P1 指摘・PR #601）。
-        // 許可リスト上限の述語数（最大 256 件・`sql::allowlist` 参照）それぞれが
-        // 索引済み行の大半に一致する入力（同一 TEXT 値の等価条件を 256 個
-        // 並べる等）では、選択度切替（縮退判定）が交差**後**にしか働かないため、
-        // 交差前に 256 本の候補列（各最大 `row_count` 件）を同時保持し
-        // `MAX_ARENA_ROWS`（約 100 万行）規模ではコピーだけで約 1 GiB を
-        // 追加確保しうる。交差は「述語を追加するほど結果が単調非増加になる」
-        // （2 本指マージの結果は常に両オペランド以下の長さ）性質を持つため、
-        // 述語ごとの候補列を生成するたびにその場で累積へ交差し、次の述語へ
-        // 進む前に前の候補列を破棄する（保持するのは累積候補列と直近生成した
-        // 1 本のみ）。これにより述語数に依存せず、保持量は個々の候補列の
-        // 最大サイズ（`row_count` に比例）で頭打ちになる。
-        //
-        // 交差前に最小の候補列から処理する最適化（Issue #474 時点の実装）は
-        // 全列の長さを事前に知る必要があり本対応と両立しないため撤去した。
-        // 累積が空集合になった時点で以降の述語を評価せず打ち切る（交差は
-        // 単調非増加のため以降の交差結果も必ず空集合）ことで、代わりに早期
-        // 打ち切りによる実用上の性能劣化を抑える。
+        // 述語ごとの候補列は生成のたびにその場で累積へ交差し、前の候補列は次へ進む前に破棄する。
+        // 全件を `Vec<Vec<u32>>` に集めてから交差すると、許可リスト上限（256 件）の述語がそれぞれ
+        // 索引済み行の大半に一致する入力で最大 256 本（各最大 `row_count` 件）を同時保持し、
+        // `MAX_ARENA_ROWS` 規模ではコピーだけで約 1 GiB を追加確保しうる。保持量は累積と直近の 1 本で
+        // 頭打ちになる。累積が空になった時点で以降の述語を評価せず打ち切る（交差は単調非増加）。
         let mut accumulated: Option<Vec<u32>> = None;
         for filter in metadata_filters {
             if accumulated.as_deref().is_some_and(<[u32]>::is_empty) {
@@ -3096,12 +2939,9 @@ impl ScalarIndex {
         CandidateResolution::Use(intersected)
     }
 
-    /// 索引全体（`TEXT` 列の辞書・CSR・`equality`・`id_index`）の概算ヒープ
-    /// バイト量を実走査で計算する（`O(索引サイズ)`）。[`Self::build`] 完了時に
-    /// 1 回だけ呼び、結果を `approx_bytes` フィールドへ確定させる。索引は
-    /// 構築後不変のためこの計算はここでしか行わない
-    /// （[`Self::approx_heap_bytes`] のドキュメント参照。codex-review P2
-    /// 対応・PR #569）。
+    /// 索引全体（`TEXT` 列の辞書・CSR・`equality`・`id_index`）の概算ヒープバイト量を実走査で
+    /// 計算する（`O(索引サイズ)`）。[`Self::build`] 完了時に 1 回だけ呼び、結果を `approx_bytes`
+    /// へ確定させる（索引は構築後不変。[`Self::approx_heap_bytes`] 参照）。
     fn compute_approx_heap_bytes(&self) -> usize {
         let columns_bytes: usize = self
             .columns
@@ -3152,11 +2992,9 @@ impl ScalarIndex {
             .saturating_add(typed_columns_bytes)
     }
 
-    /// 概算ヒープバイト量（容量判定用）を返す O(1) アクセサ。
-    /// [`Self::build`] 完了時に確定した `approx_bytes` フィールドをそのまま
-    /// 返すだけで索引を再走査しない（[`ScalarIndexCache::insert`] が書き込み
-    /// ロック保持中に呼んでも既存索引の再走査コストを引き起こさない。
-    /// codex-review P2 対応・PR #569）。
+    /// 概算ヒープバイト量（容量判定用）を返す O(1) アクセサ。[`Self::build`] 完了時に確定した
+    /// `approx_bytes` をそのまま返すだけで索引を再走査しない（[`ScalarIndexCache::insert`] が
+    /// 書き込みロック保持中に呼んでも再走査コストを引き起こさない）。
     fn approx_heap_bytes(&self) -> usize {
         self.approx_bytes
     }
@@ -3222,13 +3060,11 @@ struct ScalarIndexCacheEntry {
     last_used: u64,
 }
 
-/// [`UnbuildableEntry`] が記録する失敗の起点（PR #603 codex-review P2 指摘
-/// 対応）。`(table, ctx)` あたり最新 1 件のみを保持する既存の上書き方式は
-/// 変えず、どちらの起点で「同一世代では再試行しても無駄」と判定したかを
-/// 区別して記録するためだけに使う（[`ScalarIndexCache::is_capture_known_
-/// unbuildable`] によるゲート判定自体は起点を問わず同一世代のヒットで
-/// ブロックする——採取済みでも構築側の予算超過等で不能なら、次に採取から
-/// やり直しても同じ結果になるため）。
+/// [`UnbuildableEntry`] が記録する失敗の起点。`(table, ctx)` あたり最新 1 件のみを保持する上書き
+/// 方式のまま、どちらの起点で「同一世代では再試行しても無駄」と判定したかを区別するためだけに
+/// 使う（[`ScalarIndexCache::is_capture_known_unbuildable`] のゲート判定は起点を問わず同一世代の
+/// ヒットでブロックする。採取済みでも構築側の予算超過等で不能なら、採取からやり直しても同じ
+/// 結果になるため）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnbuildableReason {
     /// `sql::aggregate::capture_scalar_index_snapshot` 自体が採取失敗
@@ -3241,21 +3077,15 @@ enum UnbuildableReason {
     Build,
 }
 
-/// Issue #475 codex-review P2 対応: `sql::aggregate::capture_scalar_index_snapshot`
-/// が「この `(table, ctx)`・世代では索引の piggyback 構築が採取失敗（容量超過・
-/// 復号不能・NULL 行混在等）で確定的に不可能だった」ことを記録するエントリ。
-/// `ScalarIndexCacheEntry`（構築成功した索引本体）とは別枠——同一世代内は
-/// [`ScalarIndexCache::is_capture_known_unbuildable`] がこの記録をヒットさせ、
-/// 集計・`GROUP BY` クエリのたびに同じ全走査・全量デコードの採取を繰り返す
-/// ことを避ける（構築成功索引のキャッシュとは独立に世代が進めば自然に無効化
-/// される。テーブル単位世代のみをキーにし、行内容・存在情報は保持しない）。
+/// `sql::aggregate::capture_scalar_index_snapshot` が「この `(table, ctx)`・世代では索引の
+/// piggyback 構築が採取失敗（容量超過・復号不能・NULL 行混在等）で確定的に不可能だった」ことを
+/// 記録するエントリ。`ScalarIndexCacheEntry`（構築成功した索引本体）とは別枠で、同一世代内は
+/// [`ScalarIndexCache::is_capture_known_unbuildable`] がこの記録をヒットさせ、同じ全走査・全量
+/// デコードの採取の繰り返しを避ける（世代が進めば自然に無効化される。テーブル単位世代のみを
+/// キーにし、行内容・存在情報は保持しない）。
 ///
-/// PR #603 codex-review P2 指摘対応: `reason`（[`UnbuildableReason`]）は、
-/// アリーナ採取自体の失敗（`Capture`）と、温かいスナップショットからの
-/// [`ScalarIndex::build`] 失敗（`Build`）を記録上区別する。以前は後者を
-/// このエントリへ一切記録しておらず、`SqlArenaCache` がヒットし続ける限り
-/// 同一世代の集計・`GROUP BY` クエリごとに毎回スナップショット全体の
-/// デコード・文字列複製をやり直してから全走査へ縮退していた。
+/// `reason`（[`UnbuildableReason`]）は、アリーナ採取自体の失敗（`Capture`）と、温かい
+/// スナップショットからの [`ScalarIndex::build`] 失敗（`Build`）を区別する。
 struct UnbuildableEntry {
     table: String,
     ctx: PolicyContext,
@@ -3324,8 +3154,7 @@ impl ScalarIndexCache {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         // 以下、ヒットで早期 `return` する 1 経路を除き `None` に到達する分岐
         // （ロック毒化・世代読み取り失敗・未登録・世代不一致のいずれも）で
-        // `self.misses` を明示的に加算する（codex-review P2 対応・PR #569。
-        // 以前は `stats()` 側の `fetch_add(0)` のみで実質常にゼロだった）。
+        // `self.misses` を明示的に加算する。
         let Ok(mut guard) = self.state.write() else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -3530,19 +3359,13 @@ impl ScalarIndexCache {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Issue #475 codex-review P2 対応: この `(table, ctx)` の現在のテーブル
-    /// 世代について、集計・`GROUP BY` の索引構築（`sql::aggregate::
-    /// capture_scalar_index_snapshot` による piggyback 採取、または温かい
-    /// `SqlArenaSnapshot` からの [`ScalarIndex::build`]。PR #603 codex-review
-    /// P2 指摘対応で後者も対象に含めた）が失敗済みと確定しているかを調べる。
-    /// ヒットした場合、呼び出し元は採取・構築のいずれも試みず即座に全走査
-    /// フォールバックへ委ねてよい（起点を区別せず判定する理由は
-    /// [`UnbuildableReason`] のドキュメント参照）。世代が進んだ古い記録は
-    /// 一致しないため自然にミスとして扱う（明示的な無効化は不要。世代不一致の
-    /// 記録は次の [`Self::mark_capture_unbuildable`]／[`Self::mark_build_
-    /// unbuildable`] 呼び出しで上書きされるまで残るが、`table` は非機微情報で
-    /// ありサイズは [`MAX_SCALAR_INDEX_CACHE_ENTRIES`] で有界のため安全性に
-    /// 影響しない）。
+    /// この `(table, ctx)` の現在のテーブル世代について、集計・`GROUP BY` の索引構築（
+    /// `sql::aggregate::capture_scalar_index_snapshot` による piggyback 採取、または温かい
+    /// `SqlArenaSnapshot` からの [`ScalarIndex::build`]）が失敗済みと確定しているかを調べる。
+    /// ヒットした場合、呼び出し元は採取・構築のいずれも試みず即座に全走査フォールバックへ委ねてよい
+    /// （起点を区別せず判定する理由は [`UnbuildableReason`] 参照）。世代が進んだ古い記録は一致
+    /// しないため自然にミスになる（残っても `table` は非機微情報でサイズは
+    /// [`MAX_SCALAR_INDEX_CACHE_ENTRIES`] で有界のため安全性に影響しない）。
     pub(crate) fn is_capture_known_unbuildable(
         &self,
         read_txn: &redb::ReadTransaction,
@@ -3562,22 +3385,17 @@ impl ScalarIndexCache {
             .any(|e| e.table == table && e.ctx == *ctx && e.generation == current_generation)
     }
 
-    /// Issue #475 codex-review P2 対応: `capture_scalar_index_snapshot` が
-    /// 採取失敗（`None`）を返した直後に呼び出し、[`Self::is_capture_known_
-    /// unbuildable`] が次回以降の同一世代呼び出しをこの採取試行自体をスキップ
-    /// させられるよう記録する（[`UnbuildableReason::Capture`]）。テーブル
-    /// 世代の読み取りに失敗した場合は記録せず終える（fail-closed。記録できな
-    /// くても呼び出し元の集計クエリ自体は全走査へフォールバック済みで正しさに
-    /// 影響しない）。
+    /// `capture_scalar_index_snapshot` が採取失敗（`None`）を返した直後に呼び出し、
+    /// [`Self::is_capture_known_unbuildable`] が次回以降の同一世代呼び出しで採取試行自体を
+    /// スキップできるよう記録する（[`UnbuildableReason::Capture`]）。テーブル世代の読み取りに
+    /// 失敗した場合は記録せず終える（fail-closed。記録できなくても集計クエリ自体は全走査へ
+    /// フォールバック済みで正しさに影響しない）。
     ///
-    /// PR #603 codex-review P2 指摘対応: 記録する世代は、実際に採取（全走査）
-    /// を試みた**その** `read_txn` のスナップショット世代
-    /// （`catalog::table_generation_in_txn`）でなければならない。以前は
-    /// `Storage::table_generation`（最新コミット世代）を使っていたため、採取中
-    /// に別トランザクションがコミットすると世代 `G` での採取失敗が `G+1` へ
-    /// 誤記録されることがあった（[`Self::is_capture_known_unbuildable`] は
-    /// `read_txn` のスナップショット世代と突き合わせるため、この不一致により
-    /// 実際には構築可能な `G+1` の採取が次の更新までスキップされてしまう）。
+    /// 記録する世代は、実際に採取（全走査）を試みた**その** `read_txn` のスナップショット世代
+    /// （`catalog::table_generation_in_txn`）でなければならない。最新コミット世代で記録すると、
+    /// 採取中の別トランザクションのコミットにより `G` での失敗が `G+1` へ誤記録され、構築可能な
+    /// `G+1` の採取が次の更新までスキップされる（[`Self::is_capture_known_unbuildable`] は
+    /// `read_txn` のスナップショット世代と突き合わせる）。
     pub(crate) fn mark_capture_unbuildable(
         &self,
         read_txn: &redb::ReadTransaction,
@@ -3587,17 +3405,12 @@ impl ScalarIndexCache {
         self.mark_unbuildable(read_txn, table, ctx, UnbuildableReason::Capture);
     }
 
-    /// PR #603 codex-review P2 指摘対応: `sql::aggregate::
-    /// ensure_scalar_index_snapshot` が、`SqlArenaCache` ヒットにより既に
-    /// 温かい `SqlArenaSnapshot` を持っている状態から [`ScalarIndex::build`]
-    /// を実行し、その構築自体が失敗した直後に呼び出す
-    /// （[`UnbuildableReason::Build`]）。この記録がないと、同一世代のうちは
-    /// `SqlArenaCache` がヒットし続ける限り集計・`GROUP BY` クエリのたびに
-    /// 同じ（確定的に失敗する）構築を繰り返し試み、スナップショット全体の
-    /// デコード・文字列複製コストを毎回払ってから全走査へ縮退していた。
-    /// [`Self::mark_capture_unbuildable`] と同じ fail-closed 方針（世代を
-    /// 読めない場合は記録しないだけで、呼び出し元の集計クエリ自体は失敗
-    /// しない）を踏襲する。
+    /// `sql::aggregate::ensure_scalar_index_snapshot` が、`SqlArenaCache` ヒットにより既に温かい
+    /// `SqlArenaSnapshot` から [`ScalarIndex::build`] を実行して失敗した直後に呼び出す
+    /// （[`UnbuildableReason::Build`]）。記録が無いと、同一世代のうちは集計・`GROUP BY` クエリの
+    /// たびに確定的に失敗する構築を繰り返し、デコード・文字列複製コストを毎回払ってから全走査へ
+    /// 縮退する。[`Self::mark_capture_unbuildable`] と同じ fail-closed 方針（世代を読めない場合は
+    /// 記録しないだけで、集計クエリ自体は失敗しない）。
     pub(crate) fn mark_build_unbuildable(
         &self,
         read_txn: &redb::ReadTransaction,
@@ -4068,9 +3881,8 @@ mod tests {
         );
     }
 
-    // ---------- 容量検証ヘルパーの単体テスト（codex-review P1 対応・PR #569:
-    // 「確保前に容量を検証する」契約を、1 GiB 規模のデータを実際に確保せず
-    // 直接固定する） ----------
+    // ---------- 容量検証ヘルパーの単体テスト（「確保前に容量を検証する」契約を、1 GiB 規模の
+    // データを実際に確保せず直接固定する） ----------
 
     #[test]
     fn check_scalar_index_budget_rejects_before_exceeding_limit() {
@@ -4093,10 +3905,8 @@ mod tests {
 
     #[test]
     fn text_column_reservation_bytes_scales_with_pair_count_regardless_of_dedup() {
-        // 重複排除前の pair_count のみに依存する（実際に何種類の値が
-        // 含まれるかは無関係）。高重複列でも確保容量分の予算計上を
-        // バイパスできないことを固定する（codex-review P1 対応・PR #569
-        // 未解決分）。
+        // 重複排除前の pair_count のみに依存する（実際に何種類の値が含まれるかは無関係）。
+        // 高重複列でも確保容量分の予算計上をバイパスできないことを固定する。
         // pair_count=0 でも offsets は 1 件（先頭の 0）分だけ確保される。
         assert_eq!(text_column_reservation_bytes(0), std::mem::size_of::<u32>());
         let per_entry = std::mem::size_of::<String>()
@@ -4126,9 +3936,8 @@ mod tests {
 
     #[test]
     fn hashmap_bucket_count_matches_hashbrown_rounding_for_known_capacities() {
-        // hashbrown の負荷率 7/8・2 のべき乗丸めの既知の境界値を固定する
-        // （codex-review P1 対応・PR #569）。100 万件は指摘で挙げられた
-        // 具体例（1,000,000 * 8 / 7 ≈ 1,142,857 → 次のべき乗 2^21）。
+        // hashbrown の負荷率 7/8・2 のべき乗丸めの既知の境界値を固定する。100 万件は
+        // 1,000,000 * 8 / 7 ≈ 1,142,857 → 次のべき乗 2^21。
         assert_eq!(hashmap_bucket_count(0), 0);
         assert_eq!(hashmap_bucket_count(1), 4);
         assert_eq!(hashmap_bucket_count(4), 8);
@@ -4139,9 +3948,8 @@ mod tests {
 
     #[test]
     fn hashmap_reservation_bytes_exceeds_naive_pair_count_times_entry_size() {
-        // 修正前の単純計算（pair_count × エントリサイズ）を常に上回ることを
-        // 固定する（codex-review P1 対応・PR #569。バケット数丸め・制御バイト
-        // 分が計上されない旧実装への回帰防止）。
+        // 単純計算（pair_count × エントリサイズ）を常に上回ること（バケット数丸め・制御バイト分が
+        // 計上されること）を固定する。
         let pair_count = 1_000_000usize;
         let naive = pair_count.saturating_mul(std::mem::size_of::<(String, u32)>());
         let actual = hashmap_reservation_bytes(pair_count);
@@ -4153,14 +3961,10 @@ mod tests {
 
     #[test]
     fn text_column_reservation_bytes_rejects_one_million_rows_all_empty_string_scenario() {
-        // codex-review P1 指摘（PR #569・threadId: PRRT_kwDOUAKASM6fu0DC）の
-        // 再現ケース: 64bit 環境で 100 万行・全 TEXT 列が空文字列の場合、
-        // 文字列本体バイトはほぼ 0 で「予算上ほぼ無料」に見えるが、
-        // `equality: HashMap<String, u32>` の実バケット確保（2^21 件、
-        // 制御バイト込み）だけで 1 列あたり優に前提の百バイト単位を超える。
-        // 旧実装（pair_count × size_of::<(String, u32)>() の単純計算）では
-        // この超過分が計上されず 1 GiB 予算をバイパスし得たため、
-        // 新しい見積りが hashbrown の丸めを踏まえて十分大きいことを固定する。
+        // 64bit 環境で 100 万行・全 TEXT 列が空文字列の場合、文字列本体バイトはほぼ 0 で「予算上
+        // ほぼ無料」に見えるが、`equality: HashMap<String, u32>` の実バケット確保（2^21 件、
+        // 制御バイト込み）だけで 1 列あたり優に前提の百バイト単位を超える。この超過分が計上されず
+        // 1 GiB 予算をバイパスし得ないよう、見積りが hashbrown の丸めを踏まえて十分大きいことを固定する。
         let pair_count = 1_000_000usize;
         let reservation_bytes = text_column_reservation_bytes(pair_count);
         // 2^21 バケット × (エントリサイズ + 制御バイト 1) 以上であること
@@ -4174,9 +3978,8 @@ mod tests {
 
     #[test]
     fn build_handles_empty_string_text_values_via_preallocated_accumulator() {
-        // codex-review P1 指摘（PR #569 未解決分）の是正後も、空文字列 `TEXT`
-        // 値を含む通常規模の入力で正しく構築できることを固定する
-        // （`acc` の事前一括確保が実データの push を壊していないことの確認）。
+        // 空文字列 `TEXT` 値を含む通常規模の入力で正しく構築できること
+        // （`acc` の事前一括確保が実データの push を壊していない）を固定する。
         let path = unique_db_path("scalar-index-empty-values");
         let _guard = CleanupGuard(path.clone());
         let storage = Storage::open(&path).expect("open storage");
@@ -4201,10 +4004,8 @@ mod tests {
 
     #[test]
     fn per_column_accumulator_reservation_bytes_scales_with_row_count() {
-        // acc: Vec<(String, u32)> の確保上限は列あたり高々 row_count 件
-        // （1 行につき列あたり高々 1 値）。タプル全体のサイズ（アラインメント
-        // 詰め物込み）で計上されることを固定する（codex-review P1 対応・
-        // PR #569 未解決分）。
+        // acc: Vec<(String, u32)> の確保上限は列あたり高々 row_count 件（1 行につき列あたり高々
+        // 1 値）。タプル全体のサイズ（アラインメント詰め物込み）で計上されることを固定する。
         assert_eq!(per_column_accumulator_reservation_bytes(0), 0);
         let row_count = 1_000;
         assert_eq!(
@@ -4215,9 +4016,8 @@ mod tests {
 
     #[test]
     fn per_column_accumulator_reservation_bytes_budget_rejects_before_row_scan() {
-        // 100 万行 × 全列空文字列のような「文字列本体はほぼ無料だが acc 自体の
-        // 確保容量が大きい」入力で、確保**前**の予算検証がバイパスされない
-        // ことを固定する（codex-review P1 指摘: scalar_index.rs:343）。
+        // 100 万行 × 全列空文字列のような「文字列本体はほぼ無料だが acc 自体の確保容量が大きい」
+        // 入力で、確保**前**の予算検証がバイパスされないことを固定する。
         let huge_row_count = MAX_SCALAR_INDEX_BYTES; // 明らかに上限を超える確保容量になる行数
         let reservation_bytes = per_column_accumulator_reservation_bytes(huge_row_count);
         assert!(reservation_bytes > MAX_SCALAR_INDEX_BYTES);
@@ -4229,11 +4029,9 @@ mod tests {
 
     #[test]
     fn text_column_index_approx_heap_bytes_counts_reserved_capacity_not_len() {
-        // codex-review P1 対応（PR #569）: `values`/`offsets`/`slots`/`equality`
-        // は重複排除前の pair_count 件分を一括確保するため、重複が多い列では
-        // `len()` が `capacity()` を大きく下回る。この回帰テストは `len()` を
-        // 使う実装（旧実装）だと小さく計上されるが `capacity()` ベースの実装
-        // では確保容量分がきちんと計上されることを固定する。
+        // `values`/`offsets`/`slots`/`equality` は重複排除前の pair_count 件分を一括確保するため、
+        // 重複が多い列では `len()` が `capacity()` を大きく下回る。`capacity()` ベースで確保容量分が
+        // 計上されること（`len()` ベースだと小さく計上される）を固定する。
         let pair_count = 1_000usize;
         let mut values: Vec<String> = Vec::with_capacity(pair_count);
         values.push("dup".to_string());
@@ -4253,7 +4051,7 @@ mod tests {
             column_collation: crate::collation::Collation::DEFAULT,
         };
 
-        // `len()` ベースで計上した場合の下限（旧実装相当）。
+        // `len()` ベースで計上した場合の下限。
         let len_based_lower_bound = "dup".len()
             + std::mem::size_of::<String>()
             + 2 * std::mem::size_of::<u32>()
@@ -4298,8 +4096,7 @@ mod tests {
         let (snapshot, schema) = snapshot_from(&storage, &ctx_a);
         let index = ScalarIndex::build(&schema, &snapshot).expect("build index");
 
-        // insert 前の初回 lookup は未登録によるミス（codex-review P2 対応・
-        // PR #569: `misses` が実際のミス経路で加算されることの回帰）。
+        // insert 前の初回 lookup は未登録によるミス（`misses` が実際のミス経路で加算されること）。
         let read_txn0 = storage.db().begin_read().expect("begin read");
         let before_insert = cache.lookup(&storage, &read_txn0, "docs", &ctx_a);
         assert!(before_insert.is_none());
@@ -4352,10 +4149,9 @@ mod tests {
         assert_eq!(cache.stats().entries, 0);
     }
 
-    // Issue #475 codex-review P2 対応（`sql::aggregate::capture_scalar_index_
-    // snapshot` の piggyback 採取失敗の記録・照会）: `mark_capture_unbuildable`
-    // で記録した世代は `is_capture_known_unbuildable` がヒットし、書き込みで
-    // 世代が進むと自動的にミスへ戻ることを固定する。
+    // `sql::aggregate::capture_scalar_index_snapshot` の piggyback 採取失敗の記録・照会:
+    // `mark_capture_unbuildable` で記録した世代は `is_capture_known_unbuildable` がヒットし、
+    // 書き込みで世代が進むと自動的にミスへ戻ることを固定する。
     #[test]
     fn capture_unbuildable_memo_hits_same_generation_and_misses_after_write() {
         let path = unique_db_path("scalar-index-cache-unbuildable");
@@ -4393,13 +4189,10 @@ mod tests {
         assert!(!cache.is_capture_known_unbuildable(&read_txn2, "docs", &ctx_a));
     }
 
-    // PR #603 codex-review P2 指摘対応: `mark_capture_unbuildable` は採取に
-    // 実際に使った `read_txn`（世代 G）のスナップショット世代で記録しなけれ
-    // ばならない。採取中（`read_txn` を開いた後、`mark_capture_unbuildable`
-    // を呼ぶまでの間）に別トランザクションがコミットして世代が G+1 へ進んで
-    // も、記録は G のまま——`Storage::table_generation`（最新コミット世代）を
-    // 使っていた旧実装ではここで G+1 が誤記録され、実際には構築可能な G+1 の
-    // 採取が次の更新まで誤ってスキップされていた。
+    // `mark_capture_unbuildable` は採取に実際に使った `read_txn`（世代 G）のスナップショット世代で
+    // 記録する。採取中に別トランザクションがコミットして世代が G+1 へ進んでも記録は G のまま
+    // （`Storage::table_generation`＝最新コミット世代で記録すると、構築可能な G+1 の採取が次の
+    // 更新まで誤ってスキップされる）。
     #[test]
     fn capture_unbuildable_memo_records_read_txn_generation_not_latest_commit() {
         let path = unique_db_path("scalar-index-cache-unbuildable-stale-txn");
@@ -4455,12 +4248,10 @@ mod tests {
         assert_eq!(cache.stats().entries, 1);
     }
 
-    /// codex-review P2 対応（PR #569）の固定テスト: `approx_heap_bytes()` は
-    /// [`ScalarIndex::build`] 完了時に確定した `approx_bytes` フィールドを
-    /// 返すだけの O(1) アクセサであり、実走査（`compute_approx_heap_bytes`）
-    /// と常に一致する。`insert` が書き込みロック保持中に既存索引すべてを
-    /// 再走査しなくなったことを、両者の値が同一であり続けることで間接的に
-    /// 固定する（`insert` が誤った値を積み上げていればここで乖離する）。
+    /// `approx_heap_bytes()` は [`ScalarIndex::build`] 完了時に確定した `approx_bytes` フィールドを
+    /// 返すだけの O(1) アクセサで、実走査（`compute_approx_heap_bytes`）と常に一致する。`insert` が
+    /// 書き込みロック保持中に既存索引すべてを再走査しないことを、両者の値が同一であり続けることで
+    /// 間接的に固定する（`insert` が誤った値を積み上げていればここで乖離する）。
     #[test]
     fn approx_heap_bytes_matches_build_time_computed_value_and_is_not_recomputed() {
         let path = unique_db_path("scalar-index-approx-bytes-cached");

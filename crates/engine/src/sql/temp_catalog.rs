@@ -1,33 +1,21 @@
 //! セッション単位の一時カタログと、一時表を永続表より先に解決する名前解決層
 //! （TABLE-44・Issue #1681。親 #1680 の TEMP TABLE 系列の土台）。
 //!
-//! # 責務境界
-//!
-//! - `SessionTempCatalog`: 接続（セッション）ごとの一時表のスキーマ台帳。
-//!   [`crate::sql::mode::SessionState`] が保持するため、他接続・他テナントへ漏れる経路は
-//!   構造上存在しない。永続化しない。行データは持たない（行は `temp_rows` の行ストアが持つ）。
-//! - `SessionRelationLookup`: 修飾なしの名前を「一時カタログ →
-//!   永続カタログ」の順に解決する。`sql::allowlist::TableLookup` を包むラッパーで、trait
-//!   自体は変更しない。呼び出し元は `core.rs` の `EngineCore::parse_tokens_in`。
-//! - `tokens_reference_temp`: トークン列が一時表の名前を参照しうるかの保守的な判定。
-//!   カタログを引かない文（DROP・ALTER・CREATE INDEX 等）や永続ビュー本文の再検証も覆う。
-//!
-//! # 振り分けと残る拒否（#1684）
+//! - `SessionTempCatalog`: 接続ごとの一時表のスキーマ台帳。[`crate::sql::mode::SessionState`] が
+//!   保持するため、他接続・他テナントへ漏れる経路は構造上存在しない。永続化しない。行データは
+//!   持たない（行は `temp_rows` の行ストアが持つ）。
+//! - `SessionRelationLookup`: 修飾なしの名前を「一時カタログ → 永続カタログ」の順に解決する。
+//!   `sql::allowlist::TableLookup` を包むラッパーで、trait 自体は変更しない。呼び出し元は
+//!   `core.rs` の `EngineCore::parse_tokens_in`。
+//! - `tokens_reference_temp`: トークン列が一時表の名前を参照しうるかの保守的な判定。カタログを
+//!   引かない文（DROP・ALTER・CREATE INDEX 等）や永続ビュー本文の再検証も覆う。
 //!
 //! 一時表だけを参照する文（`INSERT`／`UPDATE`／`DELETE`／`TRUNCATE`／読み取り系／索引 DDL）は
-//! 一時コア（`sql::temp_rows` のモジュールドキュメント）で実行する。一時表と永続の関係
-//! （表・ビュー）を 1 文で混ぜる文、および振り分け対象外の文種で一時表の名前が現れる文は
-//! `0A000` で拒否する（fail-closed。同名の**永続表**へ黙って作用しないため）。一時カタログが
-//! 空なら（一時表を作っていないセッション）何もせず、既存の挙動と同一である。
-//! 判定は `core/temp_route.rs` が行う。
-//!
-//! # 後続 Issue への申し送り
-//!
-//! 実体ストアと切断時の破棄は `temp_rows`（#1682）、`CREATE TEMP TABLE` と
-//! `ON COMMIT`（`SessionState::apply_temp_on_commit`）・一時表の `DROP` は #1683、
-//! 一時表への DML・索引・制約は #1684、テナント境界・crash 耐性の検査は #1685。
-//! 修飾名（`pg_temp.<名前>`）の結線は別 Issue へ申し送る（`search_path`〔TABLE-27・Issue #1715〕は実装済みで、
-//! 一時表は path に関わらず先頭で解決する）。
+//! 一時コア（`sql::temp_rows`）で実行する。一時表と永続の関係（表・ビュー）を 1 文で混ぜる文、
+//! および振り分け対象外の文種で一時表の名前が現れる文は `0A000` で拒否する（fail-closed。同名の
+//! **永続表**へ黙って作用しないため）。一時カタログが空のセッションでは何もしない。判定は
+//! `core/temp_route.rs`。`pg_temp.<名前>` の修飾名は未結線で、一時表は `search_path` に関わらず
+//! 先頭で解決する。
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

@@ -66,6 +66,7 @@ mod refresh_param_diag;
 mod row_lock_exec;
 mod schema_elements;
 // 明示・暗黙トランザクション内の表・索引の DDL（SQL-80・Issue #3313）。
+mod txn_ctas;
 mod txn_ddl;
 mod txn_ddl_objects;
 mod txn_matview_ddl;
@@ -3082,6 +3083,9 @@ fn parsed_operation_id(parsed: &ParsedSql) -> Option<&str> {
         // SQL-79・Issue #3357: 台帳結線済み。同一トランザクション内の再利用検査にも実値を渡す
         // （`READ ONLY` Tx・一時表ルーティング・PL/pgSQL 本体の各ゲートも operation_id 付きを拒否側に倒す）。
         ParsedSql::Merge(stmt) => stmt.operation_id().map(|id| id.as_str()),
+        // SQL-52・Issue #3859: CTAS は台帳に結線済み。同一トランザクション内の再利用検査（`25000`。表を問わず
+        // 保守的）に実値を渡し、他の書き込み系の `operation_id` との取り違えも塞ぐ。
+        ParsedSql::CreateTableAs(stmt) => stmt.operation_id().map(|id| id.as_str()),
         // Issue #2050: `EXPLAIN UPDATE|DELETE` は台帳に記録せず operation_id もトランザクションへ
         // 登録しない（登録すると同じ operation_id の本実行が誤って再利用扱いになる）。
         ParsedSql::ExplainDml(_) | ParsedSql::ExplainJson(_) => None,
@@ -7371,8 +7375,15 @@ impl EngineCore {
         let none_baseline: Option<Vec<crate::sql::exec::ColumnMeta>> = None;
         let old_columns = match stamp.columns.as_ref() {
             Some(c) => c,
+            // Issue #3827・#3828: `UPDATE ... FROM`・`DELETE ... USING` も同じ扱い。DDL の前に Parse した文は同じ Tx で作る表・足す列を解決できず基準が
+            // 無いことがあるが、`RETURNING` 無しなら結果列が変わり得ないので基準なしで通す（`RETURNING` つきは `0A000`）。
             None if insert_select_writer.is_some()
-                && matches!(reparsed.dummy_parsed, ParsedSql::InsertSelect(_))
+                && matches!(
+                    reparsed.dummy_parsed,
+                    ParsedSql::InsertSelect(_)
+                        | ParsedSql::UpdateFrom(_)
+                        | ParsedSql::DeleteUsing(_)
+                )
                 && (matches!(derived, Ok(None)) || (derived.is_err() && view_stale)) =>
             {
                 // 再検証エラー（`42704` 等）は基準の有無に依らず、下の `Err(e) if view_stale` で簡易クエリと同じ
@@ -12673,6 +12684,8 @@ impl EngineCore {
             // SQL-80・Issue #3555: `CREATE MATERIALIZED VIEW` も同じ入口（`core/txn_matview_ddl.rs`）。`REFRESH`・
             // `DROP MATERIALIZED VIEW` は未結線のため下の既定の腕（`0A000`）に残す。
             | ParsedSql::CreateMaterializedView(_)
+            // SQL-52・SQL-80・Issue #3856: DDL を積む前の `WITH DATA` の CTAS も同じ入口（`core/txn_ctas.rs`）。
+            | ParsedSql::CreateTableAs(_)
             | ParsedSql::CreateView(_)
             | ParsedSql::DropView(_)
             | ParsedSql::CreateSequence(_)

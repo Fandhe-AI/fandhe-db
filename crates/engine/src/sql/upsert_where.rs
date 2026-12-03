@@ -1,28 +1,21 @@
 //! `INSERT ... ON CONFLICT ... DO UPDATE SET ... WHERE <条件>` の条件の束縛と評価
 //! （SQL-49 (3)、Issue #1740。内容照合は (5)、書き込み失敗時の痕跡ゼロは RECOVER-11）。
 //!
-//! 責務境界:
-//! - 構文段（`sql::allowlist::Parser::parse_upsert_where_condition`）が、通常の `WHERE` と
-//!   同じ述語文法で条件を解析し、`EXCLUDED.<col>` を [`EXCLUDED_PREFIX`] 付きの列名へ
-//!   1 対 1 に書き換えた `Vec<WherePredicate>` を作る。
-//! - 本モジュールは、その述語列を**合成スキーマ**（[`synthetic_schema`]。衝突した既存行の
-//!   列 `0..n` と `EXCLUDED` 側の列 `n..2n`）に対して束縛し、禁止要素を fail-closed で
-//!   拒否し、行ごとに三値論理で評価する。束縛は既存の `sql::parser::bind_where_predicates`、
-//!   評価は `sql::view_buffered::where_matches_for_row`（外側 `WHERE` と同じ規則）に
-//!   委譲し、第 2 の述語束縛器・評価器は作らない。
-//! - 呼び出し元: `sql::parser::bind_upsert_form` が束縛時に [`CompiledUpsertWhere::compile`] で
-//!   検証し、`sql::exec::execute_upsert_inner` が実行時に文ごとに 1 回コンパイルして
-//!   `tenant::upsert_typed_rows_impl` の `DoUpdate` 腕へ評価クロージャとして渡す
-//!   （`tenant` は `sql` に依存しない）。
+//! - 構文段（`sql::allowlist::Parser::parse_upsert_where_condition`）が通常の `WHERE` と同じ
+//!   述語文法で条件を解析し、`EXCLUDED.<col>` を [`EXCLUDED_PREFIX`] 付きの列名へ書き換える。
+//! - 本モジュールはその述語列を**合成スキーマ**（[`synthetic_schema`]。衝突した既存行の列
+//!   `0..n` と `EXCLUDED` 側の列 `n..2n`）に束縛し、禁止要素を fail-closed で拒否し、行ごとに
+//!   三値論理で評価する。束縛は `sql::parser::bind_where_predicates`、評価は
+//!   `sql::view_buffered::where_matches_for_row` に委譲し、第 2 の束縛器・評価器は作らない。
+//! - 呼び出し元: `sql::parser::bind_upsert_form`（束縛時に [`CompiledUpsertWhere::compile`]）と
+//!   `sql::exec::execute_upsert_inner`（文ごとに 1 回コンパイルし、`tenant` の `DoUpdate` 腕へ
+//!   評価クロージャとして渡す。`tenant` は `sql` に依存しない）。
 //!
-//! 評価位置: 所有かつ可視と確定した衝突行だけが対象で、不可視の衝突は条件を評価する前に
-//! `42501` で文全体が拒否される（値依存のエラーが存在オラクルにならない）。条件が偽または
-//! NULL の行は更新せず、件数・`RETURNING` にも数えない。
-//!
-//! 拒否する要素（いずれも固定文言で、値・他テナント情報を含めない）:
-//! `visible()`（RLS 述語）・サブクエリ・組み込み以外の関数（UDF・WASM を書き込み経路で
-//! 実行しない）・`tenant_id`／`visibility`・`EXCLUDED.id`・VECTOR 列と `embedding`・
-//! 未知の `EXCLUDED.<col>`。
+//! 評価対象は所有かつ可視と確定した衝突行だけ。不可視の衝突は条件の評価前に `42501` で文全体を
+//! 拒否する（値依存のエラーが存在オラクルにならない）。条件が偽または NULL の行は更新せず、
+//! 件数・`RETURNING` にも数えない。拒否する要素は固定文言で、値・他テナント情報を含めない:
+//! `visible()`・サブクエリ・組み込み以外の関数・`tenant_id`／`visibility`・`EXCLUDED.id`・
+//! VECTOR 列と `embedding`・未知の `EXCLUDED.<col>`。
 
 use std::cell::RefCell;
 

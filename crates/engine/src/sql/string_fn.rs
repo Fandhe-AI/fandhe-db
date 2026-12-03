@@ -1,48 +1,23 @@
-//! 文字列スカラー関数群の純粋な実装（Issue #919、対象ビヘイビア: SQL-26
-//! （検討中）・ポインタ: `docs/spec/04-behavior/sql-surface.md` SQL-26・
-//! `docs/spec/05-tasks.md` TASK-210）。
+//! 文字列スカラー関数群の純粋な実装（Issue #919、対象ビヘイビア: SQL-26・ポインタ:
+//! `docs/spec/04-behavior/sql-surface.md` SQL-26・`docs/spec/05-tasks.md` TASK-210）。
 //!
-//! 責務境界: 本モジュールは行コンテキスト・`ExprValue`・エラー型
-//! （`SqlSurfaceError` 以外）に依存しない純粋関数のみを提供する。NULL 伝播・
-//! 関数解決・組み込み名の予約は `sql::udf_call`（[`crate::sql::udf_call::apply_builtin`]）
-//! が担う（本モジュールは非 NULL の `&str` 入力のみを受け取る）。
+//! 行コンテキスト・`ExprValue` に依存せず、非 NULL の `&str` だけを受け取る。NULL 伝播・関数解決・
+//! 組み込み名の予約は `sql::udf_call`（[`crate::sql::udf_call::apply_builtin`]）が担う。
+//! 位置・長さは **Unicode スカラー値（`char`）単位**（書記素クラスタ単位ではない）。`TEXT` 値は
+//! 永続化時点で UTF-8 検証済み（`crate::row_codec`）のため不正な UTF-8 は到達しない。
 //!
-//! # 文字単位（AC3）
+//! PostgreSQL との既知の差:
+//! - `lower`/`upper`/`initcap` は Rust 標準の Unicode 既定変換（ロケール非依存）。非 ASCII では
+//!   結果が変わりうる（`ß` → `SS` 等）。`trim` は半角空白 `' '` のみ除去する。
+//! - `left`/`right`/`lpad`/`rpad`/`split_part` の長さ・位置引数は `substr` と同じく `f64` で受けて
+//!   整数性を検査し、`i64` 範囲内の整数を受理する。非整数は `22000`（PostgreSQL は `42883`）。
+//! - `lpad`/`rpad` の結果長は [`MAX_RESULT_LEN`]（4 MiB）で `54000` に拒否する（PostgreSQL は約 1 GB）。
+//! - `ts_headline`（Issue #2125）は `regconfig` 付きの形と `tsquery` 型を持たず、検索語を索引と
+//!   同じトークナイザで任意語（OR）として解釈する。HTML エスケープはしない。不正・範囲外の値は
+//!   `22023`、出力長・断片数・仕事量の上限超過は切り詰めず `54000`（`docs/design/ts-headline-limits-cli.md`）。
+//! - TEXT 同士の比較はバイト順で、PostgreSQL の `"C"` 照合順に相当する。
 //!
-//! 位置・長さはすべて **Unicode スカラー値（Rust の `char`）単位**で扱う
-//! （書記素クラスタ単位ではない）。バイト単位を返す関数（`octet_length` 等）は
-//! 本 Issue のスコープ外。行ストアの `TEXT` 値は永続化時点で UTF-8 検証済み
-//! （`crate::row_codec`）のため、不正な UTF-8 はこの層には到達しない。
-//!
-//! # PostgreSQL との既知の差
-//!
-//! - `lower`/`upper` は Rust 標準ライブラリの Unicode 既定変換
-//!   （`str::to_lowercase`/`to_uppercase`）を使う。libc ロケール依存の
-//!   PostgreSQL とは `ß` → `SS` のように結果が変わる文字がありうる。
-//! - `trim` は半角空白 `' '` のみを除去する（PostgreSQL の `trim(both ' ' from s)`
-//!   既定と同じで、タブ・改行・全角空白は対象外）。
-//! - `initcap` は `char::is_alphanumeric` と Unicode 既定の大小文字変換（ロケール
-//!   非依存）を使う。PostgreSQL は lc_ctype 依存で、非 ASCII の変換（C ロケールで
-//!   は無変換、`ß`・titlecase 文字の扱い）が異なりうる。ASCII 入力では一致する。
-//! - `left`/`right` の `n` は `substr` と同じく `f64` Scalar で受け、`i64` 範囲内の
-//!   整数を受理する（PostgreSQL の int4 範囲外・非整数は関数解決エラー `42883`
-//!   だが、本実装では非整数は `22000`）。
-//! - `lpad`/`rpad`/`split_part` の長さ・位置引数は `substr` と同じく `f64` で受けて
-//!   整数性を検査する。非整数は `22000`（PostgreSQL は関数解決の `42883`）で、
-//!   int4 範囲外でも i64 範囲内なら受理する。
-//! - `lpad`/`rpad` の結果長は [`MAX_RESULT_LEN`]（4 MiB）で `54000` に拒否する
-//!   （PostgreSQL は約 1 GB で `54000`）。
-//! - `ts_headline(doc, query[, options])`（Issue #2125・SEARCH-14 ポインタ）は検索設定名を取る
-//!   3・4 引数形（`regconfig`）と `tsquery` 型を持たず、検索語は索引と同じトークナイザで任意語
-//!   （OR）として解釈する。HTML などのエスケープはしない（PostgreSQL と同じ。表示側の責務）。
-//!   整数として解釈できない値・範囲外の値は `22023`（PostgreSQL は `22P02`／`22003`）、
-//!   出力長・断片数・仕事量の上限超過は切り詰めず `54000`。詳細は
-//!   `docs/design/ts-headline-limits-cli.md`。
-//! - TEXT 同士の比較はバイト順（UTF-8 のコードポイント順）で、PostgreSQL の
-//!   `"C"` 照合順に相当する。
-//!
-//! untrusted な行データ・SQL リテラルを扱うため `unwrap`/`expect`/添字アクセス
-//! `[]` を使わない（`.claude/rules/coding-rust.md`）。
+//! untrusted な入力を扱うため `unwrap`/`expect`/添字アクセス `[]` を使わない（`.claude/rules/coding-rust.md`）。
 
 use crate::row_codec::MAX_TEXT_FIELD_LEN;
 use crate::sql::allowlist::SqlSurfaceError;
@@ -98,14 +73,9 @@ fn arg_as_i64(v: f64, what: &str) -> Result<i64, SqlSurfaceError> {
     // （Rust 1.45 以降の既定キャスト仕様）、事前に範囲を検査してから変換する
     // （黙った飽和変換で異なる値を同一視しないため）。
     //
-    // codex-review P1 指摘対応: `i64::MAX`（`2^63 - 1`）は `f64` の 53 bit 仮数部で
-    // 正確に表現できず、`i64::MAX as f64` は丸めにより `2^63` になる。そのため
-    // 旧実装の `v > (i64::MAX as f64)` は `v == 9223372036854775808.0`（`2^63`）を
-    // 上限超過として拒否できず、後続の `v as i64` が `i64::MAX` へ飽和して範囲外
-    // 引数を誤って受理していた（`22000` 拒否契約違反）。`i64::MIN`（`-2^63`）は
-    // 2 の冪で `f64` に正確に表現できるため、上限は `-(i64::MIN as f64)`
-    // （`2^63` を正確な値として算出）を使い、下限はそのまま `i64::MIN as f64` と
-    // 比較する（`sql::group_by::cmp_signed_to_literal` と同じ境界値の考え方）。
+    // `i64::MAX as f64` は丸めにより `2^63` になるため、`v > (i64::MAX as f64)` では
+    // `v == 2^63` を弾けず `v as i64` が飽和して範囲外を受理してしまう。上限は正確に表現できる
+    // `-(i64::MIN as f64)`（`2^63`）の排他的境界で比べる（`sql::group_by::cmp_signed_to_literal` と同じ）。
     if v < (i64::MIN as f64) || v >= -(i64::MIN as f64) {
         return Err(SqlSurfaceError::invalid_input(format!(
             "{what} is out of range"
@@ -123,18 +93,9 @@ pub(crate) fn substr(s: &str, start: f64, len: Option<f64>) -> Result<String, Sq
     let start_i = arg_as_i64(start, "substr start")?;
     // PostgreSQL の窓計算: 論理区間は [start, start+len) だが 1 始まりなので
     // 文字配列上のオフセットは (start-1) を基準にする。
-    // codex-review P1 指摘対応: `start`/`len` はそれぞれ `arg_as_i64` で
-    // 個別には `i64` の表現域内と検証済みでも、両者の和（窓の終端）は
-    // `i64` の範囲を超えうる（例: `start` が `i64::MAX` 近傍かつ `len` が
-    // 大きい値）。PostgreSQL の `substr` はこの場合も単に「文字列の範囲を
-    // 超えた窓」として空文字列・部分文字列を返すのが正しい契約であり、
-    // `22000` で拒否するのは誤り（有効な引数の組を拒否してしまう）。
-    // `i64` の和を計算する代わりに `i128`（`i64` の全表現域同士の和が
-    // 絶対にオーバーフローしない十分な余裕を持つ）で終端を求め、文字列の
-    // 文字数 `total`（`MAX_TEXT_FIELD_LEN` 由来で `i64` に収まる小さな値）に
-    // 飽和させてから `i64` へ戻す。これにより「各引数が個別に有効なら
-    // オーバーフローを理由に拒否しない」という契約を保ちつつ、後続の
-    // クランプ計算は常に `i64` の範囲内で行える。
+    // `start`/`len` が個別に `i64` 域内でも両者の和（窓の終端）は `i64` を超えうるが、
+    // PostgreSQL と同じく範囲外の窓として空文字列・部分文字列を返す契約なので拒否しない。
+    // 終端は `i128` で求めて `total`（`i64` に収まる文字数）へ飽和させてから `i64` へ戻す。
     let (from, to): (i64, i64) = match len {
         None => (start_i, total.saturating_add(1)),
         Some(len_raw) => {
@@ -581,18 +542,13 @@ mod tests {
         assert_eq!(err.wire_code(), "22011");
     }
 
-    /// codex-review P1 指摘の回帰テスト: `start`/`len` はそれぞれ `arg_as_i64`
-    /// の境界検査（`i64` 表現域内）を個別に満たしていても、両者の和（窓の
-    /// 終端）は `i64` の範囲を超えうる。修正前は `start_i.checked_add(len_i)`
-    /// が `None` を返して `22000` で拒否していたが、PostgreSQL の `substr` は
-    /// この場合も単に「文字列の範囲を超えた窓」として結果を返すべきであり、
-    /// 有効な引数の組を拒否するのは契約違反だった。
+    /// `start`/`len` が個別には `arg_as_i64` の境界検査を満たしても、両者の和（窓の終端）は
+    /// `i64` を超えうる。PostgreSQL の `substr` と同じく、この場合も「文字列の範囲を超えた窓」
+    /// として結果を返す。
     #[test]
     fn substr_start_near_i64_max_with_large_len_returns_empty_string_without_overflow_error() {
-        // `i64::MAX - 999`（個別には有効域内）+ `len = 5000` は `i64` の
-        // 加算では確実にオーバーフローする組み合わせ（修正前は `22000` で
-        // 拒否していた）。文字列 "hello" の範囲をはるかに超えるため、
-        // 正しい結果は空文字列。
+        // `i64::MAX - 999`（個別には有効域内）+ `len = 5000` は `i64` の加算では
+        // オーバーフローする組み合わせ。文字列 "hello" の範囲をはるかに超えるため空文字列。
         let start = (i64::MAX - 999) as f64;
         let result = substr("hello", start, Some(5000.0))
             .expect("start/len that individually fit i64 must not be rejected for overflow");

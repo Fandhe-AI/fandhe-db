@@ -1,35 +1,20 @@
-//! 行単位テナント境界の行ストア統合層（TASK-89・対象ビヘイビア: TABLE-9, TABLE-11。
-//! TASK-95・対象ビヘイビア: RECOVER-4 の書き込みガード API を追加）。
-//!
-//! ## `operation_id` 必須化ガードと公開 API の構造（TASK-92・対象ビヘイビア: RECOVER-1）
+//! 行単位テナント境界の行ストア統合層（TASK-89・TABLE-9, TABLE-11。TASK-95・RECOVER-4）。
 //!
 //! `pub fn` の [`insert_row`]・[`insert_rows`]・[`insert_typed_row`]・[`update_row`]・
-//! [`delete_row`] は `operation_id: &OperationId` を必須引数として要求する
-//! （codex-review P1 指摘・PR #217 対応。詳細は `recovery::required_op_id`
-//! モジュールドキュメント参照）。ガード検証を持たない `pub(crate)` の
-//! `*_unchecked` 版はクレート外へ公開しない。
+//! [`delete_row`] は `operation_id: &OperationId` を必須引数に取る（TASK-92・RECOVER-1。
+//! 詳細は `recovery::required_op_id`）。ガード検証を持たない `pub(crate)` の `*_unchecked`
+//! 版はクレート外へ公開しない。可視性判定はすべて `policy.rs::PolicyContext::is_visible`
+//! （CORE-2）へ委譲し、本モジュール独自のテナント比較は持たない（security.md P0）。
 //!
-//! `policy.rs::PolicyContext::is_visible` の単一照合パス（CORE-2）へすべての可視性
-//! 判定を委譲し、本モジュール独自のテナント比較は持たない（security.md P0）。
-//! 提供する API は大きく 2 系統:
-//!
-//! - 読み取り側（[`visible_rows`]・[`verify_hits`]）: 行ストア（`catalog.rs` のテーブル
-//!   スコープ行 API）を安全な上限内で走査し、可視行だけを列挙・検証する統合層。
-//!   呼び出し元は主に `tests/tenant_isolation.rs`（TABLE-11 の 200 試行 × 4 テナント
-//!   巡回検証）で、独立に期待集合を算出するための参照実装として使う。
+//! - 読み取り側（[`visible_rows`]・[`verify_hits`]）: 行ストアを安全な上限内で走査し、
+//!   可視行だけを列挙・検証する。主な呼び出し元は `tests/tenant_isolation.rs`
+//!   （期待集合を独立に算出する参照実装として使う）。
 //! - 書き込み側（[`insert_row`]・[`update_row`]・[`delete_row`]）: `PolicyContext::is_owner`
-//!   （書き込み認可の単一照合パス）による所有権判定を経由してのみ行ストアを変更する
-//!   ガード API（RECOVER-4）。`crate::core::EngineCore` の薄い委譲メソッドを経由して
-//!   wire 層が DML を行う唯一の入口として設計している。生の UPDATE/DELETE を
-//!   `Storage` の公開 API として新設しない（ガードを迂回できる経路を増やさない）。
+//!   による所有権判定を経由してのみ行ストアを変更するガード API（RECOVER-4）。
+//!   `EngineCore` の委譲メソッド経由で wire 層が DML を行う唯一の入口であり、生の
+//!   UPDATE/DELETE を `Storage` の公開 API として新設しない（ガードの迂回経路を増やさない）。
 //!
-//! ## 設計記録: テーブル単位の物理分離は本タスクのスコープ外
-//!
-//! テナント境界は本モジュールが提供する「行単位」の可視性フィルタ（`PolicyContext`
-//! 経由）を主軸として MVP を構成し、テナントごとにテーブルを動的構築する物理分離は
-//! 実装しない（対象ビヘイビア: TABLE-9。詳細は spec 側のポインタ参照）。将来
-//! テーブル単位分離を検討する場合は、本モジュールの可視性フィルタと独立した設計判断
-//! として扱うこと。
+//! 設計記録: テーブル単位の物理分離は実装せず、行単位の可視性フィルタを主軸とする（TABLE-9）。
 
 use crate::storage::change_log::{CaptureWriteTxn as _, CapturingTable};
 use redb::{ReadableDatabase, ReadableTable};
@@ -51,7 +36,7 @@ use crate::sql::parser::VolatileColumn;
 // （WHERE／SELECT）と同じ分類・同じ安全な文言のまま呼び出し元へ透過させるために
 // 保持する。`constraint.rs`（本モジュールと同じ crate root 層）が既に
 // `sql::check_constraint::CompiledChecks` を呼んでいるため、この依存で新たな
-// レイヤ違反は生じない（オーナー判断 2026-09-28・Issue #1075 ポインタ）。
+// レイヤ違反は生じない。
 use crate::sql::allowlist::SqlSurfaceError;
 use crate::storage::{
     decode_row_tenant_and_visibility, encode_row, Row, RowInput, Storage, StorageError,
@@ -70,9 +55,9 @@ pub(crate) const MAX_VISIBLE_ROWS: usize = 100_000;
 /// [`visible_rows`] が 1 回の呼び出しで走査してよい総行数（可視・不可視を問わない）の
 /// 上限。`MAX_VISIBLE_ROWS` は出力（確保量）を抑えるが、他テナントの不可視行を
 /// 大量に格納したテーブルでは出力がほぼ増えないまま `next` が尽きるまで全ページの
-/// デコード・`PolicyContext::is_visible` 評価が実行され、計算量 DoS 経路になる
-/// （codex-review 指摘・PR #153）。総走査行数にも明示的な上限を設け、超過時は
-/// 部分結果を返さず [`TenantError::TooManyRowsScanned`] で fail-closed に拒否する。
+/// デコード・`PolicyContext::is_visible` 評価が実行され、計算量 DoS 経路になる。
+/// 総走査行数にも明示的な上限を設け、超過時は部分結果を返さず
+/// [`TenantError::TooManyRowsScanned`] で fail-closed に拒否する。
 ///
 /// 本定数は**ハード上限 兼 既定値**。実効値は `EngineCore::scan_limits`
 /// （[`crate::scan_limits::ScanLimits`]。起動時 CLI `--max-scanned-rows`、Issue #1549）
@@ -100,7 +85,7 @@ pub enum TenantError {
     /// 総走査行数（可視・不可視を問わない）が [`MAX_SCANNED_ROWS`] を超えたため、
     /// 走査を打ち切って fail-closed に拒否した。大量の不可視行を持つテーブルに対する
     /// 計算量 DoS（出力は増えないまま全ページのデコード・ポリシー評価を強制される
-    /// 経路）を防ぐ（security.md テナント境界 P0。codex-review 指摘・PR #153）。
+    /// 経路）を防ぐ（security.md テナント境界 P0）。
     TooManyRowsScanned { max: usize },
     /// [`verify_hits`] に渡された id が、走査対象テーブルの可視行集合に含まれない
     /// （不可視行・捏造 id のいずれも区別せず本 variant に統一する。他テナントの
@@ -306,7 +291,7 @@ pub fn verify_hits(
 ) -> Result<(), TenantError> {
     let visible = visible_rows(storage, table, ctx)?;
     // 照合キーは行 `id` 単独ではなく完全な行キー `(tenant_id, id)`（対象ビヘイビア:
-    // TABLE-12・RLS-9。codex-review P1 指摘・PR #194）。`id` だけの集合で照合すると、
+    // TABLE-12・RLS-9）。`id` だけの集合で照合すると、
     // 「可視な行（例: 他テナントの `Public` 行）と同じ `id` を持つ不可視行（別テナントの
     // `Private` 行）」由来のヒットを見逃す——`id` は可視集合に存在してしまうため。
     // ヒット側のテナントは `SearchHit::tenant_id`（検索経路が行の帰属として付与した値）
@@ -330,14 +315,11 @@ pub fn verify_hits(
 /// 行 id・テーブル名を含めず、他テナントの存在情報を漏らさない（[`TenantError`] と同じ
 /// 契約。security.md P0）。
 ///
-/// `#[non_exhaustive]` は付与しない: 本 enum は既に公開済みであり、後付けで
-/// `#[non_exhaustive]` を付けると下流の網羅的 `match` がコンパイル不能になる
-/// （それ自体が破壊的変更のため、`#[non_exhaustive]` 化で互換性を装うのではなく
-/// 付けないままにする。`core.rs::CoreError` の PR #252 判断と同方針。Issue #282・
-/// `docs/design/error-enum-non-exhaustive-policy.md` 参照）。variant の追加は
-/// `non_exhaustive` 化の有無に関わらず既存の網羅的 `match` を壊す破壊的変更である
-/// ことに変わりはなく、PR 本文の Breaking changes 節と `BREAKING CHANGE:` フッタで
-/// 明示する。
+/// `#[non_exhaustive]` は付与しない: 公開済みの本 enum へ後付けすると下流の網羅的 `match` が
+/// コンパイル不能になる（それ自体が破壊的変更。`core.rs::CoreError` と同方針。Issue #282・
+/// `docs/design/error-enum-non-exhaustive-policy.md`）。variant の追加は `non_exhaustive` 化の有無に
+/// 関わらず既存の網羅的 `match` を壊す破壊的変更であり、PR 本文の Breaking changes 節と
+/// `BREAKING CHANGE:` フッタで明示する。
 pub enum TenantWriteError {
     /// 呼び出し元が入力した `RowInput::tenant_id` が `ctx` のテナントと不一致
     /// （クライアント自身の入力に起因するため存在情報を含まない）。他テナント名義の
@@ -365,7 +347,7 @@ pub enum TenantWriteError {
     Storage(StorageError),
     /// `operation_id` 台帳（`crate::recovery::ledger`）テーブルの読み書きで検出した
     /// 内部エラー（未知フォーマットバージョンの混入・redb バックエンド障害）。
-    /// `Storage(StorageError::Codec)` と型を分ける（Cursor Bugbot 指摘・PR #226）:
+    /// `Storage(StorageError::Codec)` と型を分ける:
     /// 台帳の破損はクライアントが送った行データとは無関係のサーバー内部事象であり、
     /// `sql::exec::execute_insert` の呼び出し元マッピングが `StorageError::Codec` を
     /// 「行データ不正（`22000`）」として丸めてしまうと、台帳破損を「送った行が不正」
@@ -393,7 +375,7 @@ pub enum TenantWriteError {
     /// （型不整合・実装バグ検出等、untrusted 入力起因ではない事象）。
     /// **write トランザクションが commit される前**にこの `Err` を返すことで
     /// `write_txn` を drop・abort させ、「削除は永続化されたのにエラー応答」
-    /// という commit 成功境界違反（codex-review P1 指摘・PR #991）を防ぐ。
+    /// という commit 成功境界違反を防ぐ。
     /// `XX000`（内部事象）へ写像する。
     ReturningProjectionFailed(String),
     /// UPSERT の `ON CONFLICT DO UPDATE` の衝突先が、`ctx` が所有するが可視ではない行
@@ -429,17 +411,15 @@ pub enum TenantWriteError {
     /// `row_codec::decode_scalar_columns` を呼ぶ箇所）。対象は今回のクライアント入力
     /// ではなく「既に永続化済みの行」であるため、失敗原因はストレージ破損・過去の
     /// エンコード不整合等のサーバー内部事象であり、クライアントが送った値の不正では
-    /// ない（codex-review P1・Bugbot 指摘・PR #991: 汎用の `Storage`/`Catalog(Invalid)`
-    /// を共用すると `map_insert_write_error` がクライアント入力エラー `22000` へ
-    /// 丸めてしまい、クライアントに誤った再試行判断を誘発する）。専用 variant として
-    /// 分離し `XX000`（内部事象）へ固定する。
+    /// ない（汎用の `Storage`/`Catalog(Invalid)` を共用すると `map_insert_write_error` が
+    /// クライアント入力エラー `22000` へ丸め、誤った再試行判断を誘発する）。専用 variant
+    /// として分離し `XX000`（内部事象）へ固定する。
     CapturedRowDecodeFailed(String),
     /// 述語つき `UPDATE`／`DELETE ... WHERE`（[`enumerate_dml_candidates`]）の
     /// 候補列挙が、対象テナントの物理キー領域（`(tenant, 0)` からの `range`
     /// 走査。テナント境界を跨いだ時点で打ち切り、他テナント領域には触れない）
     /// を走査した総行数（対象テナント所有行のみを計数。可視・不可視は問わない）
-    /// で [`MAX_SCANNED_ROWS`] を超えた（codex-review P1 指摘・PR #993 系・
-    /// Issue #871。一致行数の上限（[`PredicateDmlOutcome::LimitExceeded`]）とは
+    /// で [`MAX_SCANNED_ROWS`] を超えた（Issue #871。一致行数の上限（[`PredicateDmlOutcome::LimitExceeded`]）とは
     /// 独立: 一致しない述語では一致件数上限に到達しないまま対象テナント名前空間
     /// 内で任意規模の走査が繰り返せてしまう経路を塞ぐ。[`visible_rows`] の
     /// `TooManyRowsScanned` と同じ「部分結果を返さず fail-closed に拒否する」
@@ -490,14 +470,12 @@ pub enum TenantWriteError {
     /// `CHECK` 制約の述語評価自体が失敗した（0 除算・`BIGINT` の精度超過等、
     /// 値依存で発生しうる）。違反（[`TenantWriteError::CheckViolation`]）には
     /// 丸めず fail-closed に書き込みを拒否する。PostgreSQL と同様、CHECK 評価中の
-    /// エラーは制約違反ではなく式評価エラーとして扱う（オーナー判断
-    /// 2026-09-28・Issue #1075、ERR-6・SQL-26・TABLE-16 ポインタ）。以前は常に
-    /// `XX000`（内部事象）へ丸めていたが、`sql::check_constraint::CompiledChecks::
-    /// enforce` が式（`sql::expr_program::ExprProgram`。`WHERE`／`SELECT` と共有
-    /// する同一コンパイラ）を評価して得た [`SqlSurfaceError`] をそのまま保持し、
-    /// 通常の式評価と同じ `wire_code`（0 除算は `22012`、非有限値・`NUMERIC`
-    /// 関数の桁あふれは `22003` 等）で返す。カタログ改変・実装不整合による
-    /// 再束縛失敗（漂流）は本 variant ではなく引き続き
+    /// エラーは制約違反ではなく式評価エラーとして扱う（Issue #1075、ERR-6・SQL-26・
+    /// TABLE-16）。`sql::check_constraint::CompiledChecks::enforce` が式
+    /// （`sql::expr_program::ExprProgram`。`WHERE`／`SELECT` と共有する同一コンパイラ）を
+    /// 評価して得た [`SqlSurfaceError`] をそのまま保持し、通常の式評価と同じ `wire_code`
+    /// （0 除算は `22012`、非有限値・`NUMERIC` 関数の桁あふれは `22003` 等）で返す。
+    /// カタログ改変・実装不整合による再束縛失敗（漂流）は本 variant ではなく
     /// [`TenantWriteError::Catalog`]（`CorruptSchema`。`XX000`）が担う。
     CheckEvaluationFailed(SqlSurfaceError),
     /// 式索引（`CREATE INDEX ... ((<式>))`。INDEX-10、Issue #1649）の式を、書き込もうとした
@@ -649,9 +627,7 @@ impl<'a> WriteTarget<'a> {
     ///
     /// `f` が [`TxnEffect::NoOp`] を返した場合（空バッチ等、何も書き込まなかった
     /// 場合）、`Autocommit` は commit せず abort して閉じる。commit すると
-    /// グローバル世代が進み、世代で失効するキャッシュを無駄に捨ててしまうため
-    /// （main の `insert_rows_unchecked` が空バッチで commit 前に早期 return
-    /// していた挙動を保つ。PR #1041 レビュー指摘）。
+    /// グローバル世代が進み、世代で失効するキャッシュを無駄に捨ててしまうため。
     fn with_txn<T, Er: From<TenantWriteError>>(
         &self,
         f: impl FnOnce(&redb::WriteTransaction) -> Result<(T, TxnEffect), Er>,
@@ -1149,28 +1125,23 @@ impl From<LedgerRecordError> for TenantWriteError {
     }
 }
 
-/// 行ストア（`user_rows/{table_name}`）への一意挿入ヘルパ（TABLE-12・TASK-130・
-/// PR #194 の申し送り対応）。[`insert_row_unchecked`]・[`insert_rows_unchecked`]・
-/// [`insert_typed_row_unchecked`] が共有する唯一の実装。
+/// 行ストア（`user_rows/{table_name}`）への一意挿入ヘルパ（TABLE-12・TASK-130）。
+/// [`insert_row_unchecked`]・[`insert_rows_unchecked`]・[`insert_typed_row_unchecked`] が
+/// 共有する唯一の実装。
 ///
-/// 旧来は `get` で存在確認してから `insert` する 2 回の B-tree 探索だったが、
-/// `redb::Table::insert` が上書き前の旧値を `Option<AccessGuard>` として返す性質を
-/// 使い、`insert` 一回の走査結果だけで存在判定する（`get` を省略）。返る旧値は
-/// 中身を読まず即座に破棄する（存在の有無だけが関心事）。
+/// `redb::Table::insert` が上書き前の旧値を `Option<AccessGuard>` として返す性質を使い、
+/// `insert` 一回の走査結果だけで存在判定する（返る旧値は中身を読まず破棄する）。
 ///
 /// # 呼び出し元が守るべき前提（Err 時は commit しない）
 ///
 /// `Some` を返した時点で該当キーには **新しい値がすでに書き込まれている**（redb の
-/// `insert` は探索と書き込みを同一パスで行うため、後から取り消す API はない）。
-/// この上書きを外部から観測させないのは、本関数の `Err` を受け取った呼び出し元が
-/// 属する write トランザクションを **commit せずに drop（abort）する**という契約に
-/// よる（`redb::WriteTransaction` の drop 契約。[`insert_row_unchecked`] 等はいずれも
-/// 自身が `begin_write` した txn をこの関数の外側でだけ commit するため、この契約を
-/// 満たす）。将来の呼び出し元を追加する場合もこの前提を破らないこと。
+/// `insert` は探索と書き込みを同一パスで行い、後から取り消す API はない）。この上書きを
+/// 観測させないため、`Err` を受け取った呼び出し元は write トランザクションを **commit せずに
+/// drop（abort）する**こと（[`insert_row_unchecked`] 等は外側でだけ commit する）。
+/// 新たな呼び出し元もこの前提を破らないこと。
 ///
-/// キーは呼び出し元がサーバー側導出テナント（`ctx.tenant_id()`）で組み立てる
-/// （本関数はキー生成に関与しない）。他テナントの行キーへ触れる経路を持たないため、
-/// 他テナント行の有無で分岐する処理は本関数にも存在しない（RLS-9・fail-closed）。
+/// キーは呼び出し元がサーバー側導出テナント（`ctx.tenant_id()`）で組み立てる（本関数は
+/// キー生成に関与しない）。他テナント行の有無で分岐する処理は存在しない（RLS-9・fail-closed）。
 fn insert_unique_row(
     write_txn: &redb::WriteTransaction,
     table: &str,
@@ -1192,30 +1163,25 @@ fn insert_unique_row(
     Ok(())
 }
 
-/// `table` へ新規行を 1 件挿入する（TASK-95・対象ビヘイビア: RECOVER-4）。
+/// `table` へ新規行を 1 件挿入する（TASK-95・RECOVER-4）。
 ///
-/// `row.tenant_id` が `ctx` のテナントと不一致なら
-/// [`TenantWriteError::Forbidden`]（他テナント名義での新規行書き込み・テナント
-/// 付け替えの試行を遮断。判定は [`PolicyContext::is_owner`] の単一照合パス経由）。
+/// `row.tenant_id` が `ctx` のテナントと不一致なら [`TenantWriteError::Forbidden`]
+/// （他テナント名義での書き込み・テナント付け替えの試行を遮断。判定は
+/// [`PolicyContext::is_owner`] の単一照合パス経由）。
 ///
-/// 重複検出のスコープ（対象ビヘイビア: TABLE-12・RLS-9。codex-review P0 指摘・PR #194）:
-/// 行ストアの物理キーは `(tenant_id, id)` で名前空間化されており、既存行の照会は
-/// **サーバー側導出テナント（`ctx.tenant_id()`）の名前空間内だけ**を対象とする
-/// （クライアント自己申告の `row.tenant_id` はキー構築に用いない）。したがって
-/// 同一テナント内の重複のみ [`TenantWriteError::IdConflict`]（`23505`）となり、
-/// 他テナントが同じ `id` を保持していても本経路は通常どおり成功する。他テナント行の
-/// 有無で分岐する処理を一切持たないため、応答（成否・`wire_code`・文言）からも
-/// 実行経路の分岐からも他テナントの存在情報を観測できない（fail-closed）。
+/// 重複検出（TABLE-12・RLS-9）: 物理キーは `(tenant_id, id)` で名前空間化されており、
+/// 既存行の照会は**サーバー側導出テナント（`ctx.tenant_id()`）の名前空間内だけ**を対象とする
+/// （自己申告の `row.tenant_id` はキー構築に用いない）。同一テナント内の重複のみ
+/// [`TenantWriteError::IdConflict`]（`23505`）となり、他テナントが同じ `id` を保持していても
+/// 成功する。他テナント行の有無で分岐しないため、応答・実行経路から他テナントの存在情報を
+/// 観測できない（fail-closed）。
 ///
-/// スキーマ取得・次元検証・所有権判定・書き込みを単一の write トランザクション内で
-/// 行い、失敗時は commit せずトランザクションを破棄する（`redb::WriteTransaction` の
-/// drop 契約により abort。判定と書き込みの間に TOCTOU を作らない。redb は単一
-/// ライタで書き込みを直列化する）。
+/// スキーマ取得・次元検証・所有権判定・書き込みを単一の write トランザクション内で行い、
+/// 失敗時は commit せず破棄する（判定と書き込みの間に TOCTOU を作らない）。
 ///
-/// `operation_id` を必須引数として要求し、[`LedgerMode::Ledgered`] で内部ガードして
-/// から [`insert_row_unchecked`] へ委譲する（TASK-92・対象ビヘイビア: RECOVER-1・
-/// codex-review P1 指摘・PR #217）。本関数はモジュール冒頭ドキュメントの「公開 API」
-/// 層であり、`operation_id` を省略できる経路を型で塞ぐ。
+/// `operation_id` を必須とし、[`LedgerMode::Ledgered`] で内部ガードしてから
+/// [`insert_row_unchecked`] へ委譲する（TASK-92・RECOVER-1）。`operation_id` を省略できる
+/// 経路を型で塞ぐ公開 API 層である。
 pub fn insert_row(
     storage: &Storage,
     table: &str,
@@ -1269,9 +1235,8 @@ pub(crate) fn insert_row_unchecked(
         // 生の行挿入はトリガの発火に未対応（Issue #1723）。INSERT トリガのある表は `0A000`。
         guard_no_insert_triggers(write_txn, ctx.tenant_id(), table)?;
         schema.validate_row_embedding_dim(row.embedding.len())?;
-        // エンコードは 1 回のみ（Issue #397）: 以前は台帳ハッシュ計算用と redb 書き込み用で
-        // それぞれ `encode_row` していた二重実行を排除し、ここで計算した結果を
-        // `content_hash::for_insert_encoded` と `insert_unique_row` の双方で共有する。
+        // エンコードは 1 回のみ行い、結果を `content_hash::for_insert_encoded` と
+        // `insert_unique_row` の双方で共有する（Issue #397）。
         let encoded = encode_row(row)?;
         // 台帳照合用ハッシュ（TASK-101・RECOVER-10）はクライアント要求由来の内容
         // （id・行データ）のみから計算する（DB 状態に依存しない決定性の担保。
@@ -1321,32 +1286,23 @@ pub(crate) fn insert_row_unchecked(
 }
 
 /// `table` へ複数行をまとめて挿入する（[`insert_row`] のバッチ版。TASK-95・
-/// 対象ビヘイビア: RECOVER-4, TABLE-12, RLS-9）。
+/// RECOVER-4, TABLE-12, RLS-9）。
 ///
 /// 認可・重複検出の契約は [`insert_row`] と同一で、バッチ全体を単一の write
-/// トランザクションで処理する（1 件でも拒否されれば commit せず全体が未反映になる。
-/// `redb::WriteTransaction` の drop 契約）。
-///
-/// 存在確認は行ごとに `get` → `insert` の 2 回 B-tree 探索する旧実装ではなく、
-/// [`insert_unique_row`]（`insert` の戻り値で既存行の有無を判定）を使い 1 回に
-/// 削減している（TASK-130・PR #194 の申し送り対応）。
+/// トランザクションで処理する（1 件でも拒否されれば commit せず全体が未反映になる）。
 ///
 /// - `row.tenant_id` が `ctx` と不一致な行が 1 件でもあれば [`TenantWriteError::Forbidden`]
 ///   （ストレージへ触れる前に全件を検査する）
-/// - 物理キーは `(ctx.tenant_id(), id)`（TABLE-12）。既存行との衝突、および
-///   **同一バッチ内の id 重複**はいずれも [`TenantWriteError::IdConflict`]。後者を
-///   検出しないと、バッチ内の後勝ちで先行行が黙って上書きされ、[`insert_row`] が
-///   守っている「既存行を上書きしない」契約をバッチ経由で迂回できてしまう
-/// - 他テナントが同じ `id` を保持していても成功する（別キーのため。RLS-9）
+/// - 既存行との衝突、および**同一バッチ内の id 重複**はいずれも [`TenantWriteError::IdConflict`]。
+///   後者を検出しないと後勝ちで先行行が黙って上書きされ、[`insert_row`] の「既存行を上書きしない」
+///   契約をバッチ経由で迂回できてしまう
+/// - 他テナントが同じ `id` を保持していても成功する（物理キー `(ctx.tenant_id(), id)` が別。RLS-9）
 ///
-/// 空バッチはテーブル存在確認のみを行い、世代を進めずに成功する
-/// （`catalog.rs::Storage::insert_rows_into_table` と同じ扱い。無変更コミットで
-/// 既存インデックスを不要に失効させない）。
+/// 空バッチはテーブル存在確認のみを行い、世代を進めずに成功する（無変更コミットで既存
+/// インデックスを不要に失効させない。`catalog.rs::Storage::insert_rows_into_table` と同じ）。
 ///
-/// `operation_id` を必須引数として要求し、[`LedgerMode::Ledgered`] で内部ガードして
-/// から [`insert_rows_unchecked`] へ委譲する（[`insert_row`] と同じ設計。TASK-92・
-/// RECOVER-1・codex-review P1 指摘・PR #217。バッチ経路にガード付き公開入口が
-/// 存在しなかった点も本対応で塞ぐ）。
+/// `operation_id` を必須とし、[`LedgerMode::Ledgered`] で内部ガードしてから
+/// [`insert_rows_unchecked`] へ委譲する（[`insert_row`] と同じ設計。TASK-92・RECOVER-1）。
 pub fn insert_rows(
     storage: &Storage,
     table: &str,
@@ -2110,7 +2066,7 @@ fn check_volatile_len(
 ///
 /// `operation_id` を必須引数として要求し、[`LedgerMode::Ledgered`] で内部ガードして
 /// から [`insert_typed_row_unchecked`] へ委譲する（[`insert_row`] と同じ設計。
-/// TASK-92・RECOVER-1・codex-review P1 指摘・PR #217）。`crate::sql::exec::execute_insert`
+/// TASK-92・RECOVER-1）。`crate::sql::exec::execute_insert`
 /// は `sql::allowlist::validate_insert` が既にガード済みであることを前提に
 /// [`insert_typed_row_unchecked`] を直接呼ぶため、本関数を経由しない
 /// （`sql/exec.rs` のドキュメント参照）。
@@ -2151,26 +2107,20 @@ pub fn insert_typed_row(
 /// `crate::sql::exec::execute_insert_with_schema`（`allowlist::validate_insert` で
 /// ガード済み。`LedgerMode::resolve` の結果をそのまま渡す。TASK-93・RECOVER-2）。
 ///
-/// `expected_schema`（codex-review P1 指摘・PR #823）: 呼び出し元が値配列
-/// `values` を束縛した時点のスキーマ（`TableSchema`。`PartialEq`／`Eq` 実装
-/// 済みで列名・型・`nullable`・宣言順を丸ごと比較できる）。`Some` の場合、
-/// 本関数が `require_table_schema_write` で write トランザクション内に
-/// **改めて**取得したスキーマと不一致なら fail-closed に拒否する
-/// （`CatalogError::Invalid` → `sql::exec::map_insert_write_error` 経由で
-/// 既存の `22000` へ収束。新規 `wire_code` は追加しない）。
+/// `expected_schema`: 呼び出し元が値配列 `values` を束縛した時点のスキーマ
+/// （`TableSchema`。列名・型・`nullable`・宣言順を丸ごと比較できる）。`Some` の場合、
+/// write トランザクション内で `require_table_schema_write` により**改めて**取得した
+/// スキーマと不一致なら fail-closed に拒否する（`CatalogError::Invalid` →
+/// `sql::exec::map_insert_write_error` 経由で既存の `22000`。新規 `wire_code` は無い）。
 ///
-/// この検証が無いと、呼び出し元が読み取り専用トランザクションで束縛した
-/// `values`（列の**位置**で `schema.columns` に対応づけられる）と、本関数が
-/// 実際に書き込み時点で参照するスキーマとの間に競合（束縛後・書き込み前に
-/// 同名テーブルが `DROP`・再作成され `TEXT` 列の宣言順が入れ替わった等）が
-/// 生じても検出できず、`VECTOR` 列の位置・次元さえ一致していれば
-/// `validate_row_embedding_dim` を素通りしたうえで値が意図しない列へ保存され得る
-/// （`core::EngineCore::execute_bound_insert_in_session` が read トランザクション
-/// で束縛した後にトランザクションを閉じ、実書き込みは別の write トランザクション
-/// で行う構造のため発生しうる TOCTOU）。`values` 自体を使い回さない他の呼び出し元
-/// （テスト専用の [`insert_typed_row`] 等）は `None` を渡し既存動作のまま不変。
-// `expected_schema`（codex-review P1 指摘・PR #823）追加で 8 引数。既存の
-// `arena.rs`・`hnsw.rs` と同じ方針で許容する。
+/// 検証が無いと、読み取り専用トランザクションで束縛した `values`（列の**位置**で
+/// `schema.columns` に対応づけられる）と書き込み時点のスキーマの間の競合（束縛後・書き込み前の
+/// `DROP`・再作成で列の宣言順が入れ替わる等）を検出できず、`VECTOR` 列の位置・次元が
+/// 一致していれば `validate_row_embedding_dim` を素通りして値が意図しない列へ保存され得る
+/// （`core::EngineCore::execute_bound_insert_in_session` は束縛後に read トランザクションを
+/// 閉じ、別の write トランザクションで書くため TOCTOU が生じる）。`values` を使い回さない
+/// 呼び出し元（テスト専用の [`insert_typed_row`] 等）は `None` を渡す。
+// 引数が 8 個になるが、既存の `arena.rs`・`hnsw.rs` と同じ方針で許容する。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_typed_row_unchecked(
     target: WriteTarget<'_>,
@@ -2288,7 +2238,7 @@ fn insert_typed_row_impl(
         //
         // ハッシュ入力には `values`（`schema.columns.len()` 幅・位置インデックス
         // 基準の配列。`sql::parser::bind_insert` が構築）をそのまま渡さず、非
-        // VECTOR 列を列名付きペアへ変換してから渡す（cursor bugbot 指摘・PR #248。
+        // VECTOR 列を列名付きペアへ変換してから渡す（
         // `content_hash::push_named_scalar_columns` ドキュメント参照。位置基準の
         // ままだと `ALTER TABLE ADD COLUMN` を挟んだ再送で配列幅がずれ、内容一致の
         // 再送が `22023` に誤判定される）。
@@ -2821,12 +2771,9 @@ pub(crate) fn record_ledger_only_unchecked(
 }
 
 /// [`insert_typed_row_unchecked`] の複数行版（Issue #771・TASK-178・NOSQL-6）。
-/// NoSQL 表層（`wire-server::http::query::insert`）の `insert` op が 1 回の要求で
-/// `rows` 配列全体を 1 つの `operation_id` に対応づけて書き込むために必要とする
-/// （`crate::sql::exec::execute_insert`／`insert_typed_row_unchecked` は 1 呼び出し
-/// = 1 台帳エントリのため、複数行を同一 `operation_id` で逐次呼ぶと 2 行目以降が
-/// 誤って再送判定される。`insert_rows_unchecked` が生 `RowInput` 向けに持つのと
-/// 同型のバッチ経路を、型付き値列向けに提供する）。
+/// NoSQL 表層（`wire-server::http::query::insert`）の `insert` op が 1 回の要求の `rows`
+/// 配列全体を 1 つの `operation_id` に対応づけて書き込むための経路（1 呼び出し = 1 台帳
+/// エントリのため、複数行を同一 `operation_id` で逐次呼ぶと 2 行目以降が再送判定される）。
 ///
 /// ガードなし実体（`pub(crate)`。[`insert_typed_row_unchecked`] と同じ設計）。
 /// クレート外の唯一の呼び出し元は [`crate::sql::exec::execute_insert_batch`]
@@ -2834,16 +2781,12 @@ pub(crate) fn record_ledger_only_unchecked(
 ///
 /// 各行の `values` はスキーマ列順（`id` 疑似列を含まない）。バッチ内 `id` 重複は
 /// [`insert_rows_unchecked`] と同じく [`TenantWriteError::IdConflict`] で拒否する
-/// （行ストアへ触れる前に検出。同一テナント名前空間内のスコープであることも同じ）。
-/// 単一の write トランザクションで完結し、失敗時は部分書き込みが残らない
-/// （台帳追記は各行の書き込みより前に同一トランザクション内で行う。
+/// （行ストアへ触れる前に検出）。単一の write トランザクションで完結し、失敗時は
+/// 部分書き込みが残らない（台帳追記は各行の書き込みより前に同一トランザクション内で行う。
 /// `for_typed_insert_batch` のドキュメント参照）。
 ///
-/// `expected_schema`（codex-review P1 指摘・PR #823）は
-/// [`insert_typed_row_unchecked`] と同じ契約（`Some` なら束縛時スキーマと
+/// `expected_schema` は [`insert_typed_row_unchecked`] と同じ契約（`Some` なら束縛時と
 /// write トランザクション内で再取得したスキーマの不一致を `22000` で拒否）。
-/// 詳細・不一致時の TOCTOU シナリオは [`insert_typed_row_unchecked`] の
-/// ドキュメント参照。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_typed_rows_unchecked(
     target: WriteTarget<'_>,
@@ -3298,46 +3241,25 @@ pub(crate) struct UpsertOutcome {
     pub(crate) updated: u64,
 }
 
-/// `table` へ `INSERT ... ON CONFLICT (id) DO NOTHING | DO UPDATE SET ...`
-/// を実行する（SQL-20・TASK-193、Issue #872）。[`insert_typed_rows_unchecked`]
-/// の複数行版と同じ「1 write トランザクション・1 台帳エントリ」構造を持つが、
-/// 行ごとの衝突判定・分岐（新規挿入／`DO NOTHING`／`DO UPDATE` の read-merge-
-/// write）を追加で行う。
+/// `table` へ `INSERT ... ON CONFLICT (id) DO NOTHING | DO UPDATE SET ...` を実行する
+/// （SQL-20・TASK-193、Issue #872）。[`insert_typed_rows_unchecked`] と同じ「1 write トランザクション・
+/// 1 台帳エントリ」構造で、行ごとに衝突判定・分岐（新規挿入／`DO NOTHING`／`DO UPDATE`）を行う。
+/// 設計は `docs/design/sql-upsert.md`。
 ///
-/// ## 衝突判定スコープ（TABLE-12・RLS-9。`docs/design/sql-upsert.md`「衝突判定
-/// スコープ」節参照）
+/// - 衝突スコープ（TABLE-12・RLS-9）: **検出**は物理キー `(ctx.tenant_id(), id)`（UNIQUE 対象は
+///   事前走査）の所有、**書き込み対象**は「所有 ∩ 可視」（Issue #1254・RLS-10・RLS-11）。既存行が
+///   不可視（ヘッダ不整合を含む）なら、`DO NOTHING` はスキップ（件数・`project` 対象外）、
+///   `DO UPDATE` は [`TenantWriteError::ConflictTargetNotVisible`]（`42501`）で文全体を拒否して
+///   abort する。判定はヘッダのみで行い不可視行の本体は読まない（[`update_row_unchecked`]／
+///   [`delete_row_impl`] と同じ二重防御）。他テナントの同一 `id` は取得されず新規挿入として扱われる。
+/// - 判定順序: 台帳照合・追記（[`content_hash::for_typed_upsert`]・`ledger::record_in_txn`）を行ごとの
+///   衝突分岐より**前**に行う（TASK-101・RECOVER-10）。内容ハッシュは `rows`（挿入しようとした値）から
+///   決定的に計算し既存行に依存しないため、同一の `rows`／`action` の再送は**常に同一ハッシュ**になる。
+/// - 変更した行が 1 件もない場合（全行 `DO NOTHING` で衝突）はテーブル世代を進めない
+///   （台帳エントリは commit する）。
 ///
-/// 衝突の**検出**は物理キー `(ctx.tenant_id(), id)`（UNIQUE 対象は事前走査）の
-/// **所有**で行い、**書き込み対象**は「所有 ∩ 可視」とする（Issue #1254・RLS-10・
-/// RLS-11）。検出した既存行が不可視（ヘッダ不整合を含む）の場合、`DO NOTHING` は
-/// スキップ（件数・`project` 対象外）、`DO UPDATE` は
-/// [`TenantWriteError::ConflictTargetNotVisible`]（`42501`）で文全体を拒否して
-/// write トランザクションを abort する。判定はヘッダのみで行い不可視行の本体は読まない。
-/// [`update_row_unchecked`]／[`delete_row_impl`] と同じ二重防御
-/// （`decode_row_for_key` によるキー↔ヘッダ tenant 整合検査＋`ctx.is_owner`）を
-/// 使う（可視性判定はヘッダ専用デコード）。物理キーが既にテナント名前空間化されているため、他テナントの同一
-/// `id` は取得すらされず、常に「非衝突＝新規挿入」として扱われる（他テナント
-/// 行の存在で分岐するコードを一切持たない）。
-///
-/// ## 判定順序（`docs/design/sql-upsert.md`「判定順序」節参照）
-///
-/// 台帳照合・追記（[`content_hash::for_typed_upsert`]・`ledger::record_in_txn`）
-/// を行ごとの衝突分岐より**前**に行う（[`update_row_unchecked`]・
-/// [`delete_row_impl`] と同じ契約。TASK-101・RECOVER-10。commit 済み操作の
-/// 再送が行状態の変化に左右されず検出される）。台帳へ書き込む内容ハッシュは
-/// 「新規挿入しようとした値」（`rows` そのもの。既存行の内容には依存しない）
-/// から決定的に計算するため、本関数は**同一の `rows`／`action` の再送に対して
-/// 常に同一ハッシュを返す**（再送検知の前提条件。`content_hash` モジュール
-/// ドキュメントの「正規化の方針」参照）。
-///
-/// 本関数が変更を加えた行が 1 件もない場合（全行 `DO NOTHING` で衝突）は
-/// テーブル世代を進行させない（`DeleteRowOutcome::NotFound` と同じ設計。
-/// 内容が変わらないため世代整合キャッシュ〔`SqlArenaCache` 等〕は有効のまま
-/// でよい。台帳エントリ自体は変更ゼロでも commit する）。
-///
-/// `expected_schema` は [`insert_typed_rows_unchecked`] と同じ契約（`Some` なら
-/// 束縛時スキーマと write トランザクション内で再取得したスキーマの不一致を
-/// `22000` で拒否）。
+/// `expected_schema` は [`insert_typed_rows_unchecked`] と同じ契約（`Some` なら束縛時と write
+/// トランザクション内で再取得したスキーマの不一致を `22000` で拒否）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upsert_typed_rows_unchecked(
     write_target: WriteTarget<'_>,
@@ -3442,7 +3364,7 @@ fn apply_upsert_assignments(
         // 保証されている。したがって範囲外・型不一致はいずれも
         // 到達しないはずの内部不変条件違反であり、値を黙って
         // `Null` へ差し替えたり SET を無視したりせず fail-closed に
-        // 拒否する（cursor bugbot 指摘・PR #990。黙って無視すると
+        // 拒否する（黙って無視すると
         // `updated` カウント・テーブル世代だけが進み、実際には
         // 適用されなかった SET が適用されたかのような不整合が
         // 生じる）。
@@ -4533,7 +4455,7 @@ fn upsert_typed_rows_impl(
 ///
 /// `operation_id` を必須引数として要求し、[`LedgerMode::Ledgered`] で内部ガードして
 /// から [`update_row_unchecked`] へ委譲する（[`insert_row`] と同じ設計。TASK-92・
-/// RECOVER-1・codex-review P1 指摘・PR #217）。
+/// RECOVER-1）。
 pub fn update_row(
     storage: &Storage,
     table: &str,
@@ -4711,57 +4633,25 @@ pub(crate) fn update_row_unchecked(
 }
 
 /// SQL `UPDATE <table> SET <col> = <lit>[, ...] WHERE id = <n>`（SQL-17・TASK-191。
-/// 実行結線は Issue #865）専用の書き込み入口。[`update_row_unchecked`]（全行置換 API）
-/// と**同一の書き込みプリミティブ**（`validate_identifier`・
-/// `require_table_schema_write`・`content_hash`・`ledger::record_in_txn`・
-/// `user_rows_table_def`・`decode_row_for_key`・`encode_row`・
-/// `bump_table_generation_in_txn`・`recovery::commit_boundary::commit`）だけで
-/// 組み立てた**列指定の入口**であり、第 2 の書き込み経路ではない。
+/// Issue #865）専用の書き込み入口。[`update_row_unchecked`] と同一の書き込み
+/// プリミティブだけで組んだ列指定の入口で、第 2 の書き込み経路ではない。
 ///
-/// `assignments` は `sql::parser::BoundUpdate::assignments`（束縛時スキーマの列
-/// インデックス・宣言順を保持する部分更新表現）をそのまま受け取る。
-/// `update_row_unchecked` が要求する `RowInput`（全列を埋めた全行置換）とは異なり、
-/// SET で指定されなかった列は本関数が既存行から読み取って維持する
-/// （read-merge-write）。read（対象行の既存 `metadata`／`embedding`）→
-/// merge（SET 対象列だけを上書き）→ encode → write を**単一の write トランザクション
-/// 内**で行う設計は必須: 別 read トランザクションで先に読んでから
-/// `update_row_unchecked` へ渡す 2 段構成にすると、同一行への並行 UPDATE（列が
-/// 互いに素）で read スナップショットと write の間に他セッションの commit が挟まり
-/// lost update が起きる。
+/// SET で指定されない列は既存行から読んで維持する（read-merge-write）。read → merge →
+/// encode → write は**単一の write トランザクション内**で行う（別 read トランザクションとの
+/// 2 段構成は並行 UPDATE で lost update を起こす）。0 行更新（他テナントの行・未存在 id・
+/// RLS 可視集合外を区別しない。security.md P0）でも台帳記録・世代進行・commit は**必ず**行い、
+/// 応答・`wire_code`・台帳の有無から対象行の有無を観測させない。台帳の内容照合ハッシュ
+/// （`content_hash::for_update_columns`。TASK-101・RECOVER-10）はクライアント入力のみから計算する。
 ///
-/// 0 行更新（他テナントの行・未存在 id・RLS 可視集合外の行のいずれも区別しない。
-/// security.md P0）でも台帳記録・テーブル世代進行・commit は**必ず**行う
-/// （`truncate_tables_unchecked` と同じ非対称設計。`update_row_unchecked` の
-/// `NotFound` 早期 return とは意図的に異なる契約: 応答・`wire_code`・
-/// レイテンシ・台帳の有無のいずれからも「対象行の有無」を観測できないようにする
-/// ため）。台帳の内容照合ハッシュ（`content_hash::for_update_columns`。TASK-101・
-/// RECOVER-10）は DB の現在状態に依存しないクライアント入力のみから計算する
-/// ため、同一 `(id, assignments)` の送信は対象行の状態に関わらず同一ハッシュに
-/// なる。
+/// 前提: 既存 `metadata` は `row_codec::encode_scalar_columns` の正規レイアウト。旧フォーマットの
+/// raw metadata は `CatalogError::CorruptSchema`（`XX000`）で fail-closed に拒否する。
+/// 戻り値は更新行数（`0` または `1`）。
 ///
-/// 前提: 対象行の既存 `metadata` は `row_codec::encode_scalar_columns` が書いた
-/// 正規レイアウト（SQL 表層の `INSERT`・型付き挿入 API はすべてこの経路を通る）
-/// であることを要求する。旧フォーマットの raw metadata（全行置換版 `RowInput` を
-/// 直接構築する Rust API 経由。本モジュール外の非 SQL 呼び出し元専用）が書いた行を
-/// 対象にした場合は `decode_scalar_columns` が構造不整合を検出し、格納済みデータの
-/// 破損・実装不整合として `CatalogError::CorruptSchema`（`sql::exec::map_write_error`
-/// 経由で `XX000`）で fail-closed に拒否する（黙ってスカラー列を欠損させたり
-/// 誤ったオフセットで読まない。クライアント入力エラー `22000` に丸めない。
-/// codex-review P1 指摘・PR #989）。
-///
-/// 戻り値は更新行数（`0` または `1`）。呼び出し元は `sql::exec::execute_update`。
-/// SET 句の値をスキーマに対して検証する（列 index 境界・型一致・`VECTOR` 次元・
-/// `TEXT` 列単体長・`TEXT` 列の累計フレームサイズ）。[`update_row_columns_unchecked`]
-/// （単一行・id 指定形）・[`update_rows_where_unchecked`]（述語形。SQL-19・TASK-192・
-/// Issue #871）が共有する。
-///
-/// 呼び出し元は必ず**対象行の探索より前**（かつ台帳記録より前）にこの検証を行うこと。
-/// 対象行の存在・可視性を一切参照せずスキーマのみから判定できるため、対象の有無に
-/// 関わらず常に同一の拒否（またはいずれも合格）になる fail-closed 契約を保てる
-/// （`update_row_columns_unchecked` の同種コメント参照）。述語形でこの順序を守らない
-/// 場合、候補行が 0 件（＝一致行なし）だと検証が一切実行されないまま `UPDATE 0` の
-/// 成功として `operation_id` が消費されてしまう（codex-review P1 指摘・PR #993 系・
-/// Issue #871）。
+/// SET 句の値をスキーマに対して検証する（列 index 境界・型一致・`VECTOR` 次元・`TEXT` 列単体長・
+/// 累計フレームサイズ）。[`update_row_columns_unchecked`]・[`update_rows_where_unchecked`]
+/// （Issue #871）が共有する。対象行の探索より前（かつ台帳記録より前）に呼ぶこと: スキーマのみで
+/// 判定できるため対象の有無に関わらず同一の拒否になる（fail-closed）。述語形でこの順序を守らないと、
+/// 候補行 0 件のとき検証が走らず `UPDATE 0` の成功として `operation_id` が消費される。
 fn validate_set_assignments(
     schema: &crate::catalog::TableSchema,
     assignments: &[(usize, crate::row_codec::Value)],
@@ -4790,7 +4680,7 @@ fn validate_set_assignments(
                 // SET 値の TEXT 長上限検証（対象行の探索より前に行う）。
                 // `VARCHAR(n)`／`CHAR(n)` の文字数上限も codec と同じ判定で先に拒否し、
                 // 一致行 0 件の `UPDATE 0` 成功（`operation_id` 消費）に分岐させない
-                // （Issue #1563・codex-review P1 指摘）。
+                // （Issue #1563）。
                 // 束縛段（`sql::parser::bind_text_literal`）が正規化済みのため、ここは
                 // Rust API 直呼びに対する多層防御（`22001`。Issue #1564）。
                 // 切り詰め結果は破棄せず、正規化前の値が codec と同じ厳格判定を通ることまで
@@ -4881,13 +4771,11 @@ fn validate_set_assignments(
                 }
             }
             // REAL/DOUBLE の SET 値は固定長ペイロード（`SCALAR_REAL_ENTRY_LEN`／
-            // `SCALAR_DOUBLE_ENTRY_LEN`）だが、BOOLEAN と同様に累計へ加算し
-            // 対象行の探索より前に上限判定を完了させる（codex-review P0 指摘・
-            // PR #1007。累計へ計上しないと、TEXT 列と REAL/DOUBLE 列を多数
-            // 同時に SET した場合に事前検証は通過するが対象行が実在するときのみ
-            // `merge_encode_scalar_columns` が `MAX_SCALAR_PAYLOAD_LEN` 超過で
-            // 失敗し、未存在／他テナント所有では `UPDATE 0` の成功へ分岐して
-            // 対象行の存在情報が漏れる）。
+            // `SCALAR_DOUBLE_ENTRY_LEN`）だが、BOOLEAN と同様に累計へ加算し、対象行の探索より前に
+            // 上限判定を完了させる。計上しないと、TEXT 列と REAL/DOUBLE 列を多数同時に SET した場合に
+            // 事前検証は通るが、対象行が実在するときのみ `merge_encode_scalar_columns` が
+            // `MAX_SCALAR_PAYLOAD_LEN` 超過で失敗し、未存在／他テナント所有では `UPDATE 0` の成功へ
+            // 分岐して対象行の存在情報が漏れる。
             (crate::catalog::ColumnType::Real, crate::row_codec::Value::Real(v)) => {
                 if !v.is_finite() {
                     return Err(TenantWriteError::Catalog(CatalogError::Invalid(
@@ -5353,7 +5241,7 @@ fn validate_set_assignments(
                 }
             }
             // 明示的な SQL `NULL`（`bind_set_assignments`〔SQL-17・SQL-19〕が
-            // nullable 列向けに構築する。PR #1014 レビュー指摘対応・Issue #889。
+            // nullable 列向けに構築する。Issue #889。
             // `VECTOR` 列も nullable なら受理し、空 embedding として書き戻す
             // （Issue #2042・TABLE-26 (3)。NOT NULL は下で `23502`）。呼び出し元
             // （`bind_set_assignments`）は既に `column.nullable` を検査済みだが、
@@ -5448,47 +5336,23 @@ fn validate_set_assignments(
 
 /// 単一行 UPDATE（[`update_row_columns_unchecked`]）・述語つき UPDATE
 /// （[`update_rows_where_unchecked`]）が共有する read-merge-write 本体
-/// （Issue #996・SQL-19・TASK-192・RECOVER-11 ポインタ）。呼び出し元が
-/// 「所有・可視」と確定済みの既存行 `existing` を受け取り、
-/// [`validate_set_assignments`] 済みの `assignments` を適用した
-/// embedding・metadata（再エンコード済みバイト列）を組み立てて返す。
+/// （Issue #996・SQL-19・TASK-192・RECOVER-11）。「所有・可視」と確定済みの既存行 `existing` に
+/// [`validate_set_assignments`] 済みの `assignments` を適用した embedding・metadata
+/// （再エンコード済みバイト列）を返す。
 ///
-/// `existing.metadata` は今回の UPDATE 要求ではなく、過去に書き込まれ済みの
-/// 行データである。ここでのデコード失敗（[`crate::row_codec::scan_scalar_columns`]
-/// が返すエラー）はクライアント入力の不正ではなく、ストレージ側の破損・実装
-/// 不整合を示すため [`CatalogError::CorruptSchema`] へ丸める
-/// （`sql/exec.rs::map_write_error` の `_` 節経由で `XX000`／
-/// `SqlSurfaceError::Internal` へ写像され、detail はクライアントへ渡らない。
-/// `CatalogError::Invalid` へ丸めると `22000`「UPDATE の入力が不正」という
-/// 誤ったクライアントエラーになってしまう。codex-review P1 指摘・PR #989）。
-/// 一方、再エンコード自体の失敗（[`crate::row_codec::merge_encode_scalar_columns`]
-/// の累計上限超過等。クライアント入力である SET 値に起因し得る）は
-/// [`CatalogError::Invalid`] へ丸める。
+/// `existing.metadata` は過去に書き込まれた行データのため、デコード失敗（`scan_scalar_columns`）は
+/// クライアント入力の不正ではなくストレージ破損・実装不整合として [`CatalogError::CorruptSchema`] に
+/// 丸める（`sql/exec.rs::map_write_error` 経由で `XX000`。detail はクライアントへ渡らない。`Invalid` に
+/// 丸めると `22000` の誤ったクライアントエラーになる）。再エンコード自体の失敗
+/// （`merge_encode_scalar_columns` の累計上限超過等。SET 値に起因し得る）は [`CatalogError::Invalid`]。
 ///
-/// [`crate::row_codec::decode_scalar_columns`]（全 `TEXT`／`BYTEA` 列を複製）
-/// ではなく借用版 [`crate::row_codec::scan_scalar_columns`] を使う
-/// （codex-review P1 指摘・PR #989: 部分 UPDATE 1 回あたり「対象行の全列を
-/// 複製する decode バッファ」＋「同程度を確保する encode バッファ」という
-/// 2 重のピーク確保を避ける）。SET 対象でない列は
-/// [`crate::row_codec::merge_encode_scalar_columns`] が借用のまま直接
-/// 書き込むため、複製されるのは SET 句の値（クライアント入力）のみに抑え
-/// られる。
+/// 全列を複製する `decode_scalar_columns` ではなく借用版 `scan_scalar_columns` を使い、decode・encode の
+/// 2 重のピーク確保を避ける（複製されるのは SET 句の値のみ）。VECTOR 列の SET があった場合に限り次元検証する
+/// （`validate_embedding_dim` は VECTOR 列を持たないテーブルで常に `Err` を返すため。Issue #454）。
+/// SET 列の重複は上流の束縛で拒否済みだが、到達した場合は先勝ち（`overrides` の宣言順で最初の SET 値）。
 ///
-/// VECTOR 列の SET があった場合に限り次元検証する（`validate_embedding_dim`
-/// は VECTOR 列を持たないテーブルで常に `Err` を返すため、TEXT 列等のみの
-/// UPDATE では既存 embedding を無検証のまま維持し、VECTOR 列なしテーブルを
-/// 壊さない。Issue #454 の VECTOR 列なしテーブルと同じ前提）。
-///
-/// SET 列が重複指定された場合（[`validate_set_assignments`] より前段の
-/// 束縛（`sql::parser`／NoSQL JSON 束縛）で拒否済みのため、表層からは到達
-/// しない）は [`crate::row_codec::merge_encode_scalar_columns`] の仕様どおり
-/// 先勝ち（`overrides` の宣言順走査で最初に一致した SET 値を採用）になる。
-/// 旧・述語つき UPDATE 実装は独自ループで後勝ちだったが、本関数への統一
-/// （Issue #996）により単一行 UPDATE と同じ意味論に揃った。
-///
-/// `pub(crate)`: `crate::constraint`（`FOREIGN KEY` の参照アクション
-/// `CASCADE`／`SET NULL`／`SET DEFAULT` の適用〔Issue #1076〕）からも、子行の
-/// FK 列を書き換える read-merge-write の本体として呼ばれる。
+/// `pub(crate)`: `crate::constraint`（`FOREIGN KEY` の参照アクションによる子行の FK 列の書き換え。
+/// Issue #1076）からも呼ばれる。
 pub(crate) fn merge_row_for_update(
     schema: &crate::catalog::TableSchema,
     existing: crate::storage::Row,
@@ -5818,8 +5682,7 @@ fn update_row_columns_impl(
             // トランザクション内で再取得したスキーマと不一致がありうる場合に備え、
             // `get()` で境界外アクセスを構造的に防ぐ（`insert_typed_row_unchecked` の
             // `expected_schema` 比較と多層防御）。検証本体は [`validate_set_assignments`]
-            // （述語形 [`update_rows_where_unchecked`] と共有。codex-review P1 指摘・
-            // PR #993 系・Issue #871）。
+            // （述語形 [`update_rows_where_unchecked`] と共有。Issue #871）。
             validate_set_assignments(&schema, assignments)?;
             // 式項の束縛は列 index でスキーマに結び付く（上の `expected` 照合が前提）。
             // 式項の静的な型照合は束縛段（`sql::set_expr::bind_set_expr`）で完了済み。
@@ -5871,36 +5734,20 @@ fn update_row_columns_impl(
                 })?;
                 named_columns.push((*idx, column.name.as_str(), value));
             }
-            // 台帳の内容照合ハッシュ（`content_hash::for_update_columns`）へ渡す前に
-            // スキーマの列 index（宣言順）で安定ソートする（Issue #876 レビュー指摘。
-            // `named_columns` はここまで `assignments`（SET 句の宣言順）の順序で
-            // 構築されており、SQL 表層の `UPDATE ... SET col1=.., col2=..` はクライアント
-            // が書いた宣言順をそのまま保持する一方、NoSQL 表層（`wire-server::http::
-            // query::update::map_set_assignments`）は JSON `set` オブジェクトを
-            // `engine::json` の `BTreeMap` でパースするためキーが常にアルファベット順へ
-            // 正規化される。ハッシュが宣言順に依存したままだと、SQL 表層が非アルファ
-            // ベット順で書いた `UPDATE` と同一内容の NoSQL `update`（常にアルファベット
-            // 順）を同一 `operation_id` で再送した場合に、本来は同一内容の再送（`23505`・
-            // TASK-101・RECOVER-10 の契約）であるべきところが内容不一致（`22023`）へ
-            // 誤判定される。列の並び順は書き込み対象・SET 意味論に一切影響しない
-            // （`assignments` は index 基準で適用済み）ため、ハッシュ入力のみをスキーマ
-            // 列順へ正規化することで SQL・NoSQL 双方の入力順序に依存しない決定的な
-            // ハッシュにする（`for_typed_insert` がスキーマ列順を渡す既存契約と同じ
-            // 考え方）。
+            // 台帳の内容照合ハッシュ（`content_hash::for_update_columns`）へ渡す前に、スキーマの
+            // 列 index（宣言順）で安定ソートする（Issue #876）。SQL 表層は SET 句の宣言順を保つ一方、
+            // NoSQL 表層（`wire-server::http::query::update::map_set_assignments`）は JSON `set` を
+            // `BTreeMap` でパースするためキーが常にアルファベット順になる。ハッシュが宣言順に依存
+            // すると、同一内容の再送（`23505`・TASK-101・RECOVER-10）が内容不一致（`22023`）へ
+            // 誤判定される。列の並びは書き込み・SET 意味論に影響しない（`assignments` は index 基準で
+            // 適用済み）ため、ハッシュ入力だけをスキーマ列順へ正規化する（`for_typed_insert` と同じ）。
             //
-            // 互換性（PR #992 レビュー指摘）: この正規化の変更前は `named_columns` を
-            // 宣言順のままハッシュ計算へ渡していた（旧 `for_update_columns` 呼び出し
-            // 契約。SQL 表層のみが到達可能で NoSQL `update` は未接続だった）ため、
-            // 既に台帳へ記録済みのエントリは宣言順ハッシュを保持している場合がある。
-            // 正規化後のコードがそれをそのまま「内容不一致」（`22023`）へ倒すと、
-            // アップグレード前に記録済みの `operation_id` を同一 SQL で再送しただけの
-            // 正当な操作が誤って拒否されてしまう（AGENTS.md「公開 API・エラー契約の
-            // 互換性」）。宣言順のまま（ソート前）のビューを `legacy_hash` として
-            // 保持しておき、`ledger::record_in_txn_accepting` が正準ハッシュ
-            // （スキーマ列順）に加えてこの宣言順ハッシュとも照合することで、
-            // アップグレード前に記録されたエントリへの同一 SQL 再送も
-            // `Duplicate`（`23505`）と判定できるようにする。新規記録・以降の照合には
-            // 常に正準ハッシュ（スキーマ列順）のみを使う（keep-first 契約は変えない）。
+            // 互換性: 正規化前に台帳へ記録済みのエントリは宣言順ハッシュを保持し得る。これを
+            // 「内容不一致」（`22023`）へ倒すと同一 SQL の正当な再送が拒否される（AGENTS.md
+            // 「公開 API・エラー契約の互換性」）。宣言順（ソート前）のビューを `legacy_hash` として
+            // 保持し、`ledger::record_in_txn_accepting` が正準ハッシュ（スキーマ列順）に加えて
+            // これとも照合して `Duplicate`（`23505`）と判定する。新規記録・以降の照合には
+            // 正準ハッシュのみを使う（keep-first 契約は変えない）。
             let declared_order_columns: Vec<(&str, &crate::row_codec::Value)> = named_columns
                 .iter()
                 .map(|(_, name, value)| (*name, *value))
@@ -5910,17 +5757,11 @@ fn update_row_columns_impl(
                 .into_iter()
                 .map(|(_, name, value)| (name, value))
                 .collect();
-            // SET 値の形状検証（上記ループ内の次元・TEXT 長上限）は、対象行の存在・
-            // RLS 可視性を一切参照せずスキーマのみから判定できる。存在しない／
-            // 他テナント所有／不可視な行に対する UPDATE は本来 `rows_affected: 0` の
-            // 成功として区別なく扱う契約（RLS-9・RLS-10）だが、もし形状検証を
-            // 対象行 lookup の**後**（`Some(row) => { ... }` 分岐内）でのみ行うと、
-            // 同一の不正な SET 値でも「対象行が存在する場合は `22000` エラー」
-            // 「対象行が存在しない／不可視な場合は `UPDATE 0` 成功」という応答の
-            // 分岐が生じ、エラー有無そのものが行の存在を漏らす識別子となってしまう
-            // （codex-review／Cursor Bugbot 指摘・PR #989。security.md「テナント境界」）。
-            // 上記ループで対象行探索より前に検証を終えることで、対象の有無に関わらず
-            // 常に同一の拒否（またはいずれも合格）になる fail-closed 契約を保つ。
+            // SET 値の形状検証（上記ループ内の次元・TEXT 長上限）は、対象行の存在・RLS 可視性を
+            // 参照せずスキーマのみで判定できる。対象行 lookup の**後**でのみ行うと、同一の不正な
+            // SET 値でも「対象行あり: `22000`」「なし／不可視: `UPDATE 0` 成功」と分岐し、エラー
+            // 有無が行の存在を漏らす識別子になる（RLS-9・RLS-10。security.md「テナント境界」）。
+            // 探索より前に検証を終え、対象の有無に関わらず常に同一の拒否（または合格）にする。
 
             // 台帳照合（TASK-101・RECOVER-10）を所有権判定より**前**に行う
             // （`update_row_unchecked` と同じ順序契約。同ドキュメント参照）。単一列
@@ -6045,22 +5886,14 @@ fn update_row_columns_impl(
             // `AccessGuard` の借用はこのブロック内に閉じ込め、後続の可変借用
             // （`insert`）と衝突しないようにする（`update_row_unchecked` と同じ設計）。
             let key = row_key(ctx.tenant_id(), RowId::from_legacy_id(id));
-            // ヘッダのみを検証してから可視性を判定する（codex-review P0 再々指摘・
-            // PR #989・`crates/engine/src/tenant.rs:1696`）: フル本体デコード
-            // （`decode_row_for_key`。embedding・metadata を含む）を `is_visible`
-            // 判定より**前**に無条件実行すると、不可視な既存行の embedding・
-            // metadata が破損している場合のデコード失敗（`XX000`）が「不存在
-            // （`UPDATE 0`）」と区別できてしまい、可視性の狭いセッションへ
-            // 「不可視な行が存在し、かつ壊れている」ことを漏らす（security.md
-            // 「テナント境界（RLS 相当）の弱体化」）。`decode_row_tenant_and_
-            // visibility`（tenant_id・visibility の固定長フィールドのみを読む
-            // ヘッダ専用デコード。embedding dim・metadata 長には依存しないため
-            // 可視性判定そのものが内容依存にならない）で `is_owner && is_visible`
-            // を先に確定し、それを満たす行だけをフル本体デコードの対象にする。
-            // TABLE-12 の名前空間キー（`key = (ctx.tenant_id(), id)`）により
-            // ヘッダの `tenant_id` は常に `ctx.tenant_id()` と一致する（他テナント
-            // の行はこのキーでは物理的に取得できない）ため、他テナント行の混入は
-            // 構造的に起こらない。
+            // ヘッダのみを検証してから可視性を判定する: フル本体デコード（`decode_row_for_key`）を
+            // `is_visible` 判定より**前**に無条件実行すると、不可視な既存行の embedding・metadata
+            // 破損によるデコード失敗（`XX000`）が「不存在（`UPDATE 0`）」と区別でき、可視性の狭い
+            // セッションへ「不可視な行が存在し、かつ壊れている」ことが漏れる（security.md
+            // 「テナント境界（RLS 相当）の弱体化」）。固定長フィールドだけを読むヘッダ専用デコード
+            // `decode_row_tenant_and_visibility` で `is_owner && is_visible` を先に確定し、満たす行
+            // だけをフル本体デコードの対象にする。名前空間キー `(ctx.tenant_id(), id)`（TABLE-12）に
+            // よりヘッダの `tenant_id` は常に `ctx.tenant_id()` と一致し、他テナント行は混入しない。
             let visible_row: Option<Row> = match row_table.get(&key).map_err(CatalogError::from)? {
                 // データ変更 CTE（Issue #1877）で先の副文が書いた行は、文の開始時点には無かった／
                 // 別の状態だった行として扱い、後の副文の対象にしない（`statement_writes`）。
@@ -6096,26 +5929,18 @@ fn update_row_columns_impl(
                 None => None,
             };
 
-            // 判断 D 再改訂（codex-review P0 指摘・PR #989 再々指摘）: 内容依存の
-            // 処理（`scan_scalar_columns`・`merge_encode_scalar_columns`。
-            // `MAX_SCALAR_PAYLOAD_LEN` 超過判定・格納済みデータのデコード失敗を
-            // 含む）は `is_owner && is_visible`（実際に書き込む対象）を満たす
-            // 行に対してのみ実行する。`update_row_unchecked`・
-            // `delete_row_unchecked` と同じ「所有・可視でない対象は探索直後に
-            // 打ち切り、内容には一切触れない」設計に揃える。
+            // 判断 D: 内容依存の処理（`scan_scalar_columns`・`merge_encode_scalar_columns`。
+            // `MAX_SCALAR_PAYLOAD_LEN` 超過判定・格納済みデータのデコード失敗を含む）は
+            // `is_owner && is_visible`（実際に書き込む対象）を満たす行に対してのみ実行する
+            // （`update_row_unchecked`・`delete_row_unchecked` と同じく、所有・可視でない対象は
+            // 探索直後に打ち切り内容には触れない）。
             //
-            // 内容依存の超過判定を対象行の有無に関わらず静的に決定することは、
-            // `MAX_TEXT_FIELD_LEN` と `MAX_SCALAR_PAYLOAD_LEN` が同値である
-            // 現行の列長上限設計では 2 列以上の `TEXT` 列を持つ任意のスキーマで
-            // 事実上すべての部分更新を拒否する退化した契約になってしまうため
-            // 採用しない。代わりに、不可視・不存在のいずれも「内容に一切触れず
-            // `UPDATE 0`」で統一し、可視な既存行だけがマージ・再エンコード
-            // （超過判定・デコード失敗を含む）の対象になる契約とする。これにより
-            // 「可視な大きな既存行は `22000`、同じ SET 値を不可視な既存行へ送って
-            // も不存在と同じ `UPDATE 0`」となり、可視・不可視の応答差は解消される
-            // 一方、「不可視な既存行」と「不存在な行」はいずれも `UPDATE 0`・
-            // 内容無参照で完全に同一になる。詳細は
-            // `docs/design/update-single-row.md`「判断 D」参照。
+            // 超過判定を対象行の有無に関わらず静的に決めると、`MAX_TEXT_FIELD_LEN` と
+            // `MAX_SCALAR_PAYLOAD_LEN` が同値の現行設計では 2 列以上の `TEXT` 列を持つ任意の
+            // スキーマで部分更新が事実上すべて拒否されるため採用しない。不可視・不存在のいずれも
+            // 「内容に一切触れず `UPDATE 0`」で統一し、可視な既存行だけがマージ・再エンコードの対象に
+            // なる（可視な大きな既存行は `22000`、不可視な既存行は不存在と同じ `UPDATE 0`）。
+            // 詳細は `docs/design/update-single-row.md`「判断 D」。
             // `FOREIGN KEY` の `ON UPDATE` 参照アクション（Issue #1076）の連鎖起点。
             let mut pre_images = crate::constraint::UpdatedKeyPreImages::new();
             rows_affected = match visible_row {
@@ -6255,7 +6080,7 @@ fn update_row_columns_impl(
 ///
 /// `operation_id` を必須引数として要求し、[`LedgerMode::Ledgered`] で内部ガードして
 /// から [`delete_row_unchecked`] へ委譲する（[`insert_row`] と同じ設計。TASK-92・
-/// RECOVER-1・codex-review P1 指摘・PR #217）。
+/// RECOVER-1）。
 pub fn delete_row(
     storage: &Storage,
     table: &str,
@@ -6267,32 +6092,25 @@ pub fn delete_row(
     delete_row_unchecked(storage, table, ctx, id, ledger_write)
 }
 
-/// [`delete_row`] のガードなし実体（`pub(crate)`。[`insert_row_unchecked`] と同じ
-/// 設計）。呼び出し元は本モジュール内の [`delete_row`]・
-/// `crate::core::EngineCore::delete_row`（`self.ledger_mode` でガード済み）。
+/// [`delete_row`] のガードなし実体（`pub(crate)`。[`insert_row_unchecked`] と同じ設計）。
+/// 呼び出し元は本モジュール内の [`delete_row`]・`crate::core::EngineCore::delete_row`
+/// （`self.ledger_mode` でガード済み）。
 ///
-/// 対象行が不存在／他テナント所有（`NotFound`）の場合は台帳への tentative
-/// 追記を**破棄**する（[`DeleteNotFoundLedger::Discard`]。`write_txn` が
-/// commit されないため副作用は残らない）。この「不存在と他テナント所有を
-/// 区別しない」Rust API 契約は `recover4_cross_tenant_update_and_delete_are_
-/// uniformly_not_found`（`tests/row_id_tenant_scope.rs`）が固定するため変更
-/// しない——同テストは同一 `operation_id`（`"test-op"`）を 4 回（update ×2・
-/// delete ×2）使い回しており、NotFound 時に台帳を commit すると 2 回目以降が
-/// `DuplicateOperationId`／`OperationIdContentMismatch` へ変わってしまう。
-///
-/// SQL 表層 `DELETE FROM <table> WHERE id = <n> USING OPERATION_ID '<id>'`
-/// （SQL-18・TASK-191・#867）の唯一の到達経路は本関数ではなく
-/// [`delete_row_ledgered_unchecked`]（`NotFound` でも台帳を commit する版。
-/// codex-review P1 指摘・PR #983 対応。詳細は同関数のドキュメント参照）。
+/// 対象行が不存在／他テナント所有（`NotFound`）の場合は台帳への tentative 追記を**破棄**する
+/// （[`DeleteNotFoundLedger::Discard`]。`write_txn` が commit されないため副作用は残らない）。
+/// この「不存在と他テナント所有を区別しない」契約は
+/// `recover4_cross_tenant_update_and_delete_are_uniformly_not_found`（`tests/row_id_tenant_scope.rs`）が
+/// 固定する。同テストは同一 `operation_id` を使い回すため、NotFound 時に台帳を commit すると
+/// 2 回目以降が `DuplicateOperationId`／`OperationIdContentMismatch` に変わる。
+/// SQL 表層（SQL-18・TASK-191）の唯一の到達経路は [`delete_row_ledgered_unchecked`]（`NotFound`
+/// でも台帳を commit する版）。
 ///
 /// `ledger`（TASK-93・RECOVER-2、TASK-94・RECOVER-3、TASK-101・RECOVER-10）:
-/// [`update_row_unchecked`] と同じく、台帳照合・追記を所有権判定（`owns_existing`）
-/// より**前**に行う。DELETE は「対象行を消す」副作用が 1 回目の commit で完了する
-/// ため、同一 `operation_id` の 2 回目以降の再送は対象行が既に不存在
-/// （`owns_existing == false`）になっている。所有権判定を先に見て `NotFound` を
-/// 返すと、この正当な重複再送がハッシュ一致による再送検知（`DuplicateOperationId`・
-/// `23505`）ではなく `NotFound` として観測され、RECOVER-3 の「同一 `operation_id` の
-/// 2 回目以降は重複として拒否する」契約を壊す（codex-review P1 指摘・PR #247）。
+/// [`update_row_unchecked`] と同じく、台帳照合・追記を所有権判定（`owns_existing`）より**前**に行う。
+/// DELETE は 1 回目の commit で対象行を消すため、同一 `operation_id` の再送時には対象行が既に
+/// 不存在になっている。所有権判定を先に見て `NotFound` を返すと、正当な重複再送が
+/// `DuplicateOperationId`（`23505`）ではなく `NotFound` として観測され、RECOVER-3 の
+/// 「同一 `operation_id` の 2 回目以降は重複として拒否する」契約を壊す。
 pub(crate) fn delete_row_unchecked(
     storage: &Storage,
     table: &str,
@@ -6330,9 +6148,8 @@ pub(crate) enum DeleteRowOutcome {
 }
 
 /// [`delete_row_impl`] が `NotFound`（`owns_existing == false`）の場合に
-/// 台帳への tentative 追記をどう扱うかの選択（codex-review P1 指摘・PR #983。
-/// 元は [`delete_row_unchecked`] 1 本だったが、SQL 表層専用の
-/// [`delete_row_ledgered_unchecked`] を追加する際に分岐を抽出した）。
+/// 台帳への tentative 追記をどう扱うかの選択（[`delete_row_unchecked`] と SQL 表層専用の
+/// [`delete_row_ledgered_unchecked`] の分岐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeleteNotFoundLedger {
     /// 台帳追記を破棄する（`write_txn` を commit しない）。[`delete_row_unchecked`]
@@ -6345,7 +6162,7 @@ enum DeleteNotFoundLedger {
 
 /// [`delete_row_impl`] の対象選定スコープ（Issue #1253）。SQL 表層
 /// （[`delete_row_ledgered_unchecked`] 系）は id 指定 UPDATE と同じ「所有かつ
-/// 可視」、Rust の行 API（[`delete_row_unchecked`]）は従来どおり「所有」のみ
+/// 可視」、Rust の行 API（[`delete_row_unchecked`]）は「所有」のみ
 /// （`update_row` と同じ非対称。Rust API の契約は変えない）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeleteScope {
@@ -6394,7 +6211,7 @@ pub(crate) enum CapturedRowOrigin {
 /// 差し替える（空は列が NULL である既存契約）。デコード失敗は「既に永続化された
 /// 行、または今書いた行のデコード失敗」＝クライアント入力の不正ではなくサーバー
 /// 内部事象のため、専用 variant [`TenantWriteError::CapturedRowDecodeFailed`]
-/// （`XX000`）へ写像する（`22000` へ丸めない。codex-review P1・PR #991）。
+/// （`XX000`）へ写像する（`22000` へ丸めない）。
 ///
 /// 呼び出し元: [`delete_row_impl`]・[`delete_rows_where_impl`]・
 /// [`update_row_columns_capturing_unchecked`]・[`update_rows_where_impl`]・
@@ -6422,13 +6239,8 @@ pub(crate) fn captured_values_from_parts(
 }
 
 /// [`delete_row_unchecked`]・[`delete_row_ledgered_unchecked`] が共有する実体。
-/// `not_found_ledger` で `NotFound` 時の台帳追記の扱いのみを分岐する
-/// （それ以外の判定順序・二重防御はいずれのモードでも同一）。
-///
-/// `ledger`（TASK-93・RECOVER-2、TASK-94・RECOVER-3、TASK-101・RECOVER-10）:
-/// 台帳照合・追記を所有権判定（`owns_existing`）より**前**に行う（両モード共通。
-/// [`delete_row_unchecked`]・[`delete_row_ledgered_unchecked`] のドキュメント
-/// 参照）。
+/// `not_found_ledger` で `NotFound` 時の台帳追記の扱いのみを分岐する。台帳照合・追記は
+/// 所有権判定（`owns_existing`）より**前**に行う（両モード共通。TASK-93・TASK-94・TASK-101）。
 ///
 /// [`DeleteCapture::project`] の関数型（clippy::type_complexity 対応で型別名化）。
 pub(crate) type ReturningProjectFn<'a> =
@@ -6448,39 +6260,25 @@ struct DeleteCapture<'a> {
 
 /// [`delete_row_unchecked`]・[`delete_row_ledgered_unchecked`] が共有する実体。
 /// `not_found_ledger` で `NotFound` 時の台帳追記の扱いのみを分岐する
-/// （それ以外の判定順序・二重防御はいずれのモードでも同一）。
+/// （それ以外の判定順序・二重防御はいずれのモードでも同一）。台帳照合・追記は所有権判定
+/// （`owns_existing`）より**前**に行う（両モード共通。TASK-93・TASK-94・TASK-101）。
 ///
-/// `ledger`（TASK-93・RECOVER-2、TASK-94・RECOVER-3、TASK-101・RECOVER-10）:
-/// 台帳照合・追記を所有権判定（`owns_existing`）より**前**に行う（両モード共通。
-/// [`delete_row_unchecked`]・[`delete_row_ledgered_unchecked`] のドキュメント
-/// 参照）。
+/// `capture`（Issue #873・SQL-21。`RETURNING` 句）: `Some(DeleteCapture { schema, .. })` の場合のみ、
+/// `row_table.remove` の**直前**に対象行を完全デコードして [`CapturedRow`]（削除前の値）として返す。
+/// `schema` は [`insert_typed_row_unchecked`] の `expected_schema` と同じ TOCTOU 対策で、束縛時の
+/// スキーマと write トランザクション内で再取得したスキーマが不一致なら `CatalogError::Invalid`
+/// （`22000`）で拒否する。`None` では捕捉を一切行わない。
 ///
-/// `capture`（Issue #873・SQL-21。`RETURNING` 句）: `Some(DeleteCapture {
-/// schema, .. })` の場合のみ、`row_table.remove` の**直前**に対象行を完全
-/// デコードして [`CapturedRow`] として返す（削除前の値）。`schema` は
-/// [`insert_typed_row_unchecked`] の `expected_schema` と同じ TOCTOU 対策——
-/// 呼び出し元が束縛した時点のスキーマと、本関数が write トランザクション内で
-/// 改めて取得したスキーマが不一致なら `CatalogError::Invalid`（`22000`）で
-/// 拒否する。`None`（既存の 2 呼び出し元）では捕捉を一切行わずビット同一の
-/// 挙動を保つ。
-///
-/// `capture.project`（Issue #991・codex-review P1 指摘対応）: 実際に行を
-/// 捕捉できた場合（対象行を削除できた場合のみ）、**`bump_table_generation_in_txn`・
-/// `commit_boundary::commit` の呼び出しより前**に 1 回だけ呼ぶコールバック。
-/// `RETURNING` 行の投影（`sql::returning::project_row`。文字列・ベクトルの
-/// `try_reserve_exact` 失敗や結果容量超過で失敗しうる）を、行削除・台帳追記の
-/// **commit 成功境界の内側**で行わせるための注入点——`Err` を返すと本関数は
-/// その `Err`（[`TenantWriteError::ReturningProjectionFailed`]／
-/// [`TenantWriteError::ReturningProjectionTooLarge`] を想定）をそのまま伝播し、
-/// `write_txn` は commit されずに drop（abort）される。これにより「DELETE は
-/// 失敗応答なのに行は既に永続化されている」という commit 成功境界違反
-/// （RECOVER-5・RECOVER-6・TASK-96/97 の一貫性契約）を防ぐ——`sql::returning`
-/// 側（呼び出し元）が確定させた列メタデータ（`column_meta`）は redb I/O を
-/// 伴わない純粋計算のため書き込み**前**に呼べるが（[`crate::sql::exec::
-/// execute_delete_returning`] 参照）、行の値そのもの（`CapturedRow::values`）は
-/// この write トランザクション内でしか得られないため、投影自体を同じ
-/// トランザクション内・commit 前に実行する必要がある。`None`（既存呼び出し元）
-/// では一切呼ばずビット同一の挙動を保つ。
+/// `capture.project`（Issue #991）: 行を捕捉できた場合（削除できた場合のみ）、
+/// **`bump_table_generation_in_txn`・`commit_boundary::commit` より前**に 1 回だけ呼ぶコールバック。
+/// `RETURNING` 行の投影（`sql::returning::project_row`。容量確保失敗や結果容量超過で失敗しうる）を
+/// **commit 成功境界の内側**で行わせる注入点で、`Err`（[`TenantWriteError::ReturningProjectionFailed`]／
+/// [`TenantWriteError::ReturningProjectionTooLarge`] を想定）はそのまま伝播し、`write_txn` は commit
+/// されず drop（abort）される。「DELETE は失敗応答なのに行は永続化済み」という commit 成功境界違反
+/// （RECOVER-5・RECOVER-6・TASK-96/97）を防ぐ。行の値（`CapturedRow::values`）はこの write
+/// トランザクション内でしか得られないため、投影も同トランザクション内・commit 前に行う
+/// （列メタデータ `column_meta` は書き込み前に確定できる。[`crate::sql::exec::execute_delete_returning`]）。
+/// `None` なら呼ばない。
 #[allow(clippy::too_many_arguments)]
 fn delete_row_impl(
     target: WriteTarget<'_>,
@@ -6500,27 +6298,20 @@ fn delete_row_impl(
     validate_relation_key(table)?;
     target.with_txn(|write_txn| {
         let mut captured_row: Option<CapturedRow> = None;
-        // `ON DELETE` 参照アクション（Issue #1076 A14）の連鎖起点。削除された行が
-        // `FOREIGN KEY` の参照先キー（主キー・UNIQUE 構成列、または `id` 参照 FK の
-        // 疑似列 `id`）を持ちうる場合のみ、`remove` の直前に読み取った旧値を積む
-        // ——`collect_action_targets` の `Removed` 分岐がこれを使い、「今回削除で
-        // 実際に失われたキー」のみを CASCADE 対象へ限定する（`present_keys` を
-        // 全走査してその時点で親に無いキー全体を対象にすると、`INITIALLY DEFERRED`
-        // の `FOREIGN KEY` が同一トランザクション内で許す一時的な合法孤立行まで
-        // 誤って連鎖削除してしまう。codex-review 指摘）。
+        // `ON DELETE` 参照アクション（Issue #1076 A14）の連鎖起点。削除された行が `FOREIGN KEY` の
+        // 参照先キー（主キー・UNIQUE 構成列、または `id` 参照 FK の疑似列 `id`）を持ちうる場合のみ、
+        // `remove` の直前に読み取った旧値を積む。`collect_action_targets` の `Removed` 分岐がこれを
+        // 使い、「今回削除で実際に失われたキー」だけを CASCADE 対象へ限定する（`present_keys` を
+        // 全走査すると、`INITIALLY DEFERRED` の `FOREIGN KEY` が同一トランザクション内で許す一時的な
+        // 合法孤立行まで連鎖削除してしまう）。
         //
-        // 判定条件は「主キー・UNIQUE を宣言する」だけでは不十分（codex-review
-        // 指摘・PR #1138）: `id` 参照 FK（`REFERENCES parent` で参照先列を省略した
-        // 宣言。D2）は物理キー `id` を参照先にでき、これは親テーブルが主キー・
-        // UNIQUE を一切宣言していなくても成立する。この場合を見落とすと
-        // `needs_fk_removed_pre_image` が偽になり、上記の限定版を使えず全走査
-        // フォールバックへ落ちて、無関係な親行の DELETE が同一トランザクション内の
-        // 一時的な孤立行まで連鎖削除しうる。そのため「自テーブルに主キー・UNIQUE が
-        // ある」に加え、「他テーブルが自テーブルを `id` 参照 FK で参照している」も
-        // 条件に含める（`referencing_foreign_keys_in_txn` でカタログを走査し、
-        // `fk.references_parent_id()` を持つものが 1 件でもあれば真）。ON UPDATE 側の
-        // `pre_images.record` は `id` 参照 FK が ON UPDATE で発火しない（A7）ため
-        // この考慮が不要——判定条件が異なる。
+        // 判定条件は「主キー・UNIQUE を宣言する」だけでは足りない: `id` 参照 FK（参照先列を省略した
+        // 宣言。D2）は親が主キー・UNIQUE を宣言しなくても物理キー `id` を参照先にできる。見落とすと
+        // 全走査フォールバックへ落ち、無関係な親行の DELETE が一時的な孤立行まで連鎖削除しうる。
+        // そのため「自テーブルに主キー・UNIQUE がある」に加え、「他テーブルが自テーブルを `id` 参照 FK
+        // で参照している」（`referencing_foreign_keys_in_txn` の `fk.references_parent_id()`）も条件に
+        // 含める。ON UPDATE 側の `pre_images.record` は `id` 参照 FK が ON UPDATE で発火しない（A7）ため
+        // この考慮が不要で、判定条件が異なる。
         let needs_fk_removed_pre_image;
         let mut removed_pre_images = crate::constraint::UpdatedKeyPreImages::new();
         let (owns_existing, schema) = {
@@ -6683,23 +6474,15 @@ fn delete_row_impl(
                         );
                     }
                     if owns && (capture.is_some() || needs_fk_removed_pre_image) {
-                        // `remove` の直前・同一 `guard` 生存期間内にフルデコードする
-                        // （削除後では対象バイト列が失われるため）。物理行フォーマット
-                        // は `storage.rs::decode_row`（`ROW_FORMAT_VERSION`。tenant_id・
-                        // visibility・embedding・不透明な `metadata` バイト列を持つ）で
-                        // あり、`row_codec::decode_row`（別バージョン・別フォーマット。
-                        // 本モジュールの通常の書き込み経路では使われない）ではない。
-                        // `metadata` は `row_codec::decode_scalar_columns` で
-                        // `schema.columns` 順の `Value` 列へ変換する（`VECTOR` 列の位置は
-                        // 常に `Value::Null` を返す契約——`sql::scan` の同じ規約参照）
-                        // ため、`VECTOR` 列位置だけは `Row::embedding` を明示的に
-                        // 差し替える（`dim == 0`／embedding 空は列が NULL である
-                        // 既存契約のため差し替えない）。`StorageError`／`RowCodecError`
-                        // は「既に永続化された行のデコード失敗」＝クライアント入力の
-                        // 不正ではなくサーバー内部事象として扱う（codex-review P1・
-                        // Bugbot 指摘・PR #991: 汎用の `Storage`/`Catalog(Invalid)` を
-                        // 共用すると `map_insert_write_error` が `22000`（クライアント
-                        // 入力不正）へ丸めてしまうため、専用 variant
+                        // `remove` の直前・同一 `guard` 生存期間内にフルデコードする（削除後は対象
+                        // バイト列が失われるため）。物理行フォーマットは `storage.rs::decode_row`
+                        // （`ROW_FORMAT_VERSION`）であり、`row_codec::decode_row` ではない。`metadata` は
+                        // `row_codec::decode_scalar_columns` で `schema.columns` 順の `Value` 列へ変換し
+                        // （`VECTOR` 列位置は常に `Value::Null` を返す契約。`sql::scan` 参照）、`VECTOR`
+                        // 列位置だけ `Row::embedding` で差し替える（embedding 空は列が NULL の既存契約の
+                        // ため差し替えない）。`StorageError`／`RowCodecError` は「既に永続化された行の
+                        // デコード失敗」＝サーバー内部事象として扱う（汎用の `Storage`/`Catalog(Invalid)` を
+                        // 共用すると `map_insert_write_error` が `22000` へ丸めるため、専用 variant
                         // `CapturedRowDecodeFailed` で `XX000` に固定する）。
                         let row =
                             crate::storage::decode_row(RowId::from_legacy_id(id), guard.value())
@@ -6820,35 +6603,20 @@ fn delete_row_impl(
 
 /// SQL 表層 `DELETE FROM <table> WHERE id = <n> USING OPERATION_ID '<id>'`
 /// （SQL-18・TASK-191・#867）の唯一の到達経路 `crate::sql::exec::execute_delete`
-/// （`core.rs::EngineCore::execute_delete_sql`／`execute_sql_in_session` の
-/// `DELETE` 分岐から呼ばれる）専用のガードなし実体。
+/// （`EngineCore::execute_delete_sql`／`execute_sql_in_session` の `DELETE` 分岐）専用のガードなし実体。
 ///
-/// [`delete_row_unchecked`] との違いは `NotFound`（対象行が不存在／他テナント
-/// 所有。いずれも区別しない）の場合の台帳の扱いのみ: 本関数は `NotFound` でも
-/// 台帳への tentative 追記を同一トランザクションで **commit する**
-/// （[`truncate_tables_unchecked`] の「0 件でも必ず台帳記録」契約と同じ考え方。
-/// テーブル世代は進行させない——対象行が変化していないため既存のキャッシュ
-/// 失効契約はそのまま維持する）。
+/// [`delete_row_unchecked`] との違いは `NotFound`（不存在／他テナント所有。区別しない）の場合の
+/// 台帳の扱いのみ: 本関数は `NotFound` でも台帳への tentative 追記を同一トランザクションで
+/// **commit する**（[`truncate_tables_unchecked`] の「0 件でも必ず台帳記録」と同じ考え方。
+/// 対象行が変化していないためテーブル世代は進行させない）。これにより `NotFound` を `0` 行成功へ
+/// 写像した後でも、同一 `operation_id` の再送は台帳照合（TASK-101・RECOVER-10）で
+/// `DuplicateOperationId`（同一 `id`・`23505`）／`OperationIdContentMismatch`（異なる `id`・`22023`）へ
+/// 確定的に収束する。台帳を commit しないと、後から対象 `id` が INSERT された後の再送で実削除が
+/// 発生する再送安全性違反になる（`docs/design/sql-delete-single-row.md`「台帳記録（NotFound を含む）」節）。
+/// [`delete_row_unchecked`]（Rust API。`NotFound` は台帳を commit しない）の挙動は変えない。
 ///
-/// この commit により、`execute_delete` が `NotFound` を `0` 行成功へ写像した
-/// 後でも、同一 `operation_id` の再送は台帳照合（TASK-101・RECOVER-10）で
-/// `DuplicateOperationId`（同一 `id` への再送・`23505`）／
-/// `OperationIdContentMismatch`（異なる `id` への再送・`22023`）のいずれかへ
-/// 確定的に収束する。旧実装（[`delete_row_unchecked`] を流用し `NotFound` は
-/// 台帳を commit しない設計）では、0 行 DELETE の `operation_id` を台帳が一切
-/// 覚えていなかったため、後から対象 `id` が INSERT され、通信断等で同じ
-/// `operation_id` が再送されると、2 回目は実際に行が存在し実削除が発生して
-/// しまう再送安全性違反があった（codex-review P1 指摘・PR #983。
-/// `docs/design/sql-delete-single-row.md`「台帳記録（NotFound を含む。#983 で
-/// 修正）」節参照）。
-///
-/// [`delete_row_unchecked`]（Rust API・`recover4_*` テストが固定する既存契約。
-/// `NotFound` は台帳を commit しない）とは意図的に別関数とし、その呼び出し元
-/// （`delete_row`・`EngineCore::delete_row`）の挙動は変更しない。
-///
-/// 対象選定は「所有かつ可視」（RLS-10・SQL-21。Issue #1253）: 所有だが不可視の行は
-/// 不存在・他テナント所有と同じ `NotFound`（台帳は commit）になる。Rust の行 API
-/// は従来どおり所有のみで判定する。
+/// 対象選定は「所有かつ可視」（RLS-10・SQL-21。Issue #1253）: 所有だが不可視の行は不存在・
+/// 他テナント所有と同じ `NotFound`（台帳は commit）になる。Rust の行 API は所有のみで判定する。
 ///
 /// SQL 表層は [`delete_row_ledgered_with_triggers`]（Issue #1725）を使う。本関数はトリガ未結線の薄い
 /// 入口として、既存ドキュメントの参照名のために残す。
@@ -6951,33 +6719,19 @@ pub(crate) fn delete_row_ledgered_with_triggers_expecting(
 }
 
 /// SQL 表層 `TRUNCATE [TABLE] [ONLY] <table> [*] [, ...] USING OPERATION_ID '<id>'`（SQL-22、TASK-193。TABLE 省略・複数テーブルは SQL-48 (1)(4)、Issue #1643）
-/// の実体。テーブル定義（カタログ）は残したまま、セッションのテナントが所有する
-/// 全行（`Visibility` を問わない）を単一 write トランザクションで削除する
-/// （[`delete_row_unchecked`]・[`replace_typed_rows_by_text_key`] と並ぶ 3 つ目の
-/// 削除系プリミティブ）。唯一の到達経路は `sql::exec::execute_truncate`
-/// （`operation_id` 必須化ガードを適用済み）。
+/// の実体。テーブル定義は残し、セッションのテナントが所有する全行（`Visibility` を問わない）を
+/// 単一 write トランザクションで削除する。唯一の到達経路は `sql::exec::execute_truncate`。
 ///
-/// - 削除スコープは「RLS 可視集合（`is_visible`）」ではなく「テナント所有
-///   （`(tenant_id, id)` の物理キー名前空間。TABLE-12）」全体。`Public`／`Private`
-///   を問わず自テナント行はすべて削除対象になる（SQL-22 の要件。RLS-7 が既定で
-///   適用する可視性フィルタとは独立の削除スコープ判断であり、意図的に緩めていない）。
-/// - `row_table.retain_in` の述語（`bool` 返却・panic 不可）内で行ヘッダを
-///   デコードして所有権を再チェックしない。`retain_in` の範囲引数
-///   `(tenant_id, 0)..=(tenant_id, u64::MAX)`（`(tenant_id, &str)` 辞書順の
-///   キー名前空間分離。TABLE-12）自体が唯一の境界であり、フォールブルな
-///   デコード失敗を `retain_in` 内から `Err` として伝播する手段がないため
-///   （panic はトランザクション破損＝coding-rust.md 違反）、レンジそのものを
-///   境界とする設計が安全側かつ [`replace_typed_rows_by_text_key`] のテナント
-///   名前空間走査と同じ既存規約に整合する。
-/// - `MAX_SCANNED_ROWS`／`MAX_VISIBLE_ROWS` は適用しない（SQL-22 は TRUNCATE を
-///   1 文あたり影響行数上限〔SQL-19〕の対象外とする。`retain_in` は候補 id を
-///   `Vec` へ materialize しないため、DoS 上限が本来的に不要な操作でもある）。
-/// - 台帳記録を行削除より**先**に行う（[`delete_row_unchecked`] と同じ理由。
-///   再送時に `23505`／`22023` を正しく検出するため）。
-/// - 削除対象が 0 件でも、台帳記録が必ず発生する（write トランザクションが
-///   commit される）ため、常にテーブル世代を進める（`insert_rows` の空バッチ
-///   ショートカットとは意図的に非対称。0 件 TRUNCATE の再送冪等性を台帳側だけで
-///   保証し、コード分岐の非対称性によるバグを避ける）。
+/// - 削除スコープは RLS 可視集合ではなく「テナント所有（`(tenant_id, id)` の物理キー名前空間。
+///   TABLE-12）」全体。`Public`／`Private` を問わず自テナント行はすべて対象（SQL-22 の要件）。
+/// - `row_table.retain_in` の述語内で行ヘッダをデコードして所有権を再チェックしない。範囲引数
+///   `(tenant_id, 0)..=(tenant_id, u64::MAX)` 自体が唯一の境界であり、`retain_in` 内からフォールブルな
+///   デコード失敗を伝播する手段がなく、panic はトランザクション破損になる（coding-rust.md）ため。
+/// - `MAX_SCANNED_ROWS`／`MAX_VISIBLE_ROWS` は適用しない（SQL-22 は TRUNCATE を影響行数上限〔SQL-19〕の
+///   対象外とし、`retain_in` は候補 id を `Vec` へ materialize しない）。
+/// - 台帳記録を行削除より**先**に行う（[`delete_row_unchecked`] と同じ理由。再送時に
+///   `23505`／`22023` を正しく検出するため）。0 件でも台帳記録が発生する（commit される）ため、
+///   常にテーブル世代を進める（`insert_rows` の空バッチショートカットとは意図的に非対称）。
 ///
 /// 述語つき `UPDATE`／`DELETE ... WHERE`（SQL-19・TASK-192、Issue #871・対象
 /// ビヘイビア: RECOVER-11）の実行結果。呼び出し元（`sql::exec::
@@ -6992,8 +6746,7 @@ pub(crate) enum PredicateDmlOutcome {
     /// 一致行数が上限を超えた（`limit` が `Some` のときのみ発生し、`limit + 1`
     /// 件目で列挙を打ち切った時点の件数をそのまま運ぶ。呼び出し元が
     /// `check_dml_affected_rows_with_limit`（UPDATE／DELETE 共通の唯一の上限
-    /// 判定 API。Issue #997）へ渡す。`limit` が `None`〔既定。オーナー判断の
-    /// 改訂 2026-09-27〕の場合は本 variant に到達せず、`MAX_SCANNED_ROWS` の
+    /// 判定 API。Issue #997）へ渡す。`limit` が `None`〔既定〕の場合は本 variant に到達せず、`MAX_SCANNED_ROWS` の
     /// 総走査上限のみが効く）。write トランザクションは commit されず、行・
     /// 台帳エントリのいずれにも痕跡が残らない。
     LimitExceeded { count: usize },
@@ -7073,47 +6826,26 @@ pub(crate) struct DmlCandidate<'a> {
     pub metadata: &'a [u8],
 }
 
-/// [`delete_rows_where_unchecked`]／[`update_rows_where_unchecked`] が共有する
-/// 候補行列挙本体。対象スコープはテナント**所有かつ可視**（`is_owner &&
-/// is_visible`。RLS-10・SQL-21。SQL の id 指定 UPDATE／DELETE と同じ選定で、
-/// `RETURNING` の返却行数と影響行数を一致させる。Issue #1253・
-/// `docs/design/predicate-dml-exec.md` §4 参照）。不可視行は本体をデコード
-/// せず述語も評価しない。TRUNCATE・制約検査の母集合は所有行全体のまま別経路。
+/// [`delete_rows_where_unchecked`]／[`update_rows_where_unchecked`] が共有する候補行列挙本体。
+/// 対象スコープはテナント**所有かつ可視**（`is_owner && is_visible`。RLS-10・SQL-21。SQL の id 指定
+/// UPDATE／DELETE と同じ選定で、`RETURNING` の返却行数と影響行数を一致させる。Issue #1253・
+/// `docs/design/predicate-dml-exec.md` §4）。不可視行は本体をデコードせず述語も評価しない。
 ///
-/// 物理キーは `(tenant_id, id)`（TABLE-12）であり、redb のタプル `Key` 実装
-/// は第 1 要素（`tenant_id`）を主キーとして辞書順比較するため、同一テナント
-/// の行は物理キー空間上で連続領域を成す（`catalog.rs::scan_table_page` の
-/// カーソルが `(tenant_id, id)` 順で全テナントを跨いで前進できることと同じ
-/// 事実）。この性質を利用し、走査は `row_table.range` で対象テナントの
-/// 先頭 `(tenant, 0)` から開始し、キーのテナントが変わった時点（＝対象テナ
-/// ントの連続領域を抜けた時点）で打ち切る（他テナント領域には触れない。
-/// codex-review P0 指摘・Issue #871: 総走査上限のカウンタを `is_owner` 判定
-/// より前に加算していたため、同一物理テーブルに他テナントの行が大量に存在
-/// すると対象テナントの行が少なくても上限超過で拒否され、他テナントの行数
-/// を応答から推測できてしまっていた）。`ctx.is_owner` は物理走査を離れて
-/// 他テナント領域まで読み進めることがなくなった後も、`verify_row_key_tenant`
-/// が保証するキー↔ヘッダ整合の帰結として常に真になる不変条件を defense-in-
-/// depth として明示検査する（TABLE-12・security.md）。`predicate` が真を
-/// 返した行の `id` を `limit` が `Some` の場合のみ `limit + 1` 件に達するまで
-/// `Vec` へ蓄積する（早期終了。行データそのものは複製せず `id` のみを保持
-/// する）。`limit` が `None`（Issue #997・オーナー判断の改訂〔汎用 RDB 整合〕
-/// で一致行数上限を CLI 未指定＝無効にした既定状態）の場合はこの早期打ち切り
-/// を行わず、[`MAX_SCANNED_ROWS`] による総走査上限のみで頭打ちにする。
+/// 物理キーは `(tenant_id, id)`（TABLE-12）で、同一テナントの行は連続領域を成す。走査は
+/// `row_table.range` で `(tenant, 0)` から始め、キーのテナントが変わった時点で打ち切る（他テナント
+/// 領域には触れない）。総走査上限のカウンタを `is_owner` 判定より前に加算すると、他テナントの行が
+/// 大量にあるだけで上限超過で拒否され、他テナントの行数を応答から推測できてしまう（Issue #871）。
+/// `ctx.is_owner` は `verify_row_key_tenant` が保証するキー↔ヘッダ整合の帰結として常に真になる不変条件で、
+/// defense-in-depth として明示検査する（TABLE-12・security.md）。`predicate` が真を返した行の `id` だけを
+/// （行データは複製せず）保持し、`limit` が `Some` の場合のみ `limit + 1` 件で早期終了する。
+/// `None`（一致行数上限が無効な既定状態。Issue #997）では [`MAX_SCANNED_ROWS`] だけで頭打ちにする。
 ///
-/// 総走査行数上限（[`MAX_SCANNED_ROWS`]。対象テナント所有行のみを 1 行デコ
-/// ードするたびに加算する）は [`visible_rows`] と同じ計算量 DoS 対策
-/// （codex-review P1 指摘・Issue #871）で、`limit` の設定有無に関わらず常に
-/// 適用する。`limit`（一致行数上限。`Some` のときのみ）は述語に一致した行に
-/// しか効かないため、一致しない述語では上限に到達しないまま任意規模の走査を
-/// 繰り返せてしまう経路を、この独立した総走査上限で塞ぐ。走査が対象テナント
-/// の名前空間内に限定された結果、この上限は他テナントのデータ量に一切
-/// 依存しない（テナント境界越しの情報漏えいを構造的に排除）。超過時は
-/// [`TenantWriteError::TooManyRowsScanned`] で部分結果を返さず fail-closed に
-/// 拒否し、呼び出し元が `write_txn` を commit せず破棄することで副作用ゼロを
-/// 保つ。
-///
-/// `predicate` が `Err(e)` を返した場合はその時点で呼び出し元へ伝播する
-/// （呼び出し元が `write_txn` を破棄することで副作用ゼロを保つ）。
+/// 総走査行数上限（[`MAX_SCANNED_ROWS`]。対象テナント所有行を 1 行デコードするたびに加算）は
+/// [`visible_rows`] と同じ計算量 DoS 対策で、`limit` の有無に関わらず常に適用する（`limit` は述語に
+/// 一致した行にしか効かず、一致しない述語では任意規模の走査を繰り返せるため）。走査は対象テナントの
+/// 名前空間内に限られるので、この上限は他テナントのデータ量に依存しない。超過時は
+/// [`TenantWriteError::TooManyRowsScanned`] で部分結果を返さず fail-closed に拒否する。
+/// `predicate` の `Err(e)` もその時点で伝播し、呼び出し元は `write_txn` を破棄する。
 #[allow(clippy::too_many_arguments)]
 fn enumerate_dml_candidates<E>(
     table: &str,
@@ -7172,20 +6904,18 @@ fn enumerate_dml_candidates_with<E, T>(
         .unwrap_or_default();
     let mut policy_scratch: Vec<crate::sql::expr_program::StackValue> = Vec::new();
     // 総走査行数（対象テナント所有行のみを対象に加算する）。`visible_rows` の
-    // `MAX_SCANNED_ROWS` と同じ計算量 DoS 対策（codex-review P1 指摘・Issue #871）:
+    // `MAX_SCANNED_ROWS` と同じ計算量 DoS 対策（Issue #871）:
     // 一致行数の上限（`limit`）は述語に一致した行にしか効かないため、一致しない
     // 述語では上限に到達しないまま任意規模の走査を繰り返せてしまう。
     let mut scanned: usize = 0;
 
     let tenant = ctx.tenant_id();
     // 対象テナントの名前空間 `(tenant, 0)..=(tenant, u64::MAX)` に走査を閉じる
-    // （codex-review P0 指摘・Issue #871）。物理キーは `(tenant_id, id)` の
-    // 辞書順であり `u64::MIN == 0`／`u64::MAX` が対象テナントの id 空間の
-    // 両端を覆うため、この閉区間は対象テナント所有行のみを列挙し他テナント
-    // 領域のキー・値には一切触れない（`Bound::Unbounded` 終端だと対象テナント
-    // に行が 0 件の場合に限り最初の反復で辞書順で後続する別テナントの先頭
-    // エントリを取得してしまい、下記の break 前に他テナント領域を読んでいた）。
-    // `replace_rows_for_reingest`（2938 行目付近）と同型の閉区間。
+    // （Issue #871）。物理キーは `(tenant_id, id)` の辞書順であり `u64::MIN == 0`／`u64::MAX` が
+    // 対象テナントの id 空間の両端を覆うため、この閉区間は対象テナント所有行のみを列挙し他テナント
+    // 領域のキー・値には一切触れない（`Bound::Unbounded` 終端だと対象テナントに行が 0 件の場合に
+    // 限り、辞書順で後続する別テナントの先頭エントリを break 前に読んでしまう）。
+    // `replace_rows_for_reingest` と同型の閉区間。
     let range_start = std::ops::Bound::Included((tenant, 0u64));
     let range_end = std::ops::Bound::Included((tenant, u64::MAX));
     for entry in row_table
@@ -7869,9 +7599,8 @@ fn update_rows_where_impl<E>(
             // **前**に行うことで、一致行が 0 件の場合でも不正な SET 値（`MAX_TEXT_
             // FIELD_LEN` 超過・累計 payload 上限超過・`VECTOR` 次元不一致・列型不一致
             // 等）は必ず拒否され、台帳へ記録される前に `write_txn` を破棄できる
-            // （codex-review P1 指摘・PR #993 系・Issue #871: この検証が候補行の
-            // 適用ループ内にしか無いと、一致行 0 件のまま台帳記録・`UPDATE 0` 成功が
-            // 通ってしまい、同じ `operation_id` が正当な後続再送に使えなくなる）。
+            // （適用ループ内にしか検証が無いと、一致行 0 件のまま台帳記録・`UPDATE 0`
+            // 成功が通り、同じ `operation_id` を正当な後続再送に使えなくなる。Issue #871）。
             validate_set_assignments(&schema, assignments).map_err(dml_write_err)?;
             // 式項は束縛時スキーマの列 index に結び付く（Issue #1544）。静的な型照合は
             // 束縛段で完了済み。値依存の検証は候補行の適用段（所有・可視の行のみ）で行う。
@@ -8238,8 +7967,7 @@ fn apply_predicate_delete_in_txn<E>(
     mut should_stop: Option<&mut dyn FnMut() -> bool>,
 ) -> Result<usize, PredicateDmlError<E>> {
     // `ON DELETE` 参照アクション（Issue #1076 A14）の連鎖起点。`delete_row_impl`
-    // と同じ判定条件・同じ理由（`removed_pre_images` のドキュメント参照。
-    // `id` 参照 FK を考慮する PR #1138 の修正を含む）で `remove` の戻り値
+    // と同じ判定条件・同じ理由（`removed_pre_images` のドキュメント参照）で `remove` の戻り値
     // （削除前の物理行）から旧値を復元して積む。
     let needs_fk_removed_pre_image = schema.primary_key().is_some()
         || !schema.unique_constraints().is_empty()
@@ -8559,33 +8287,24 @@ fn apply_predicate_update_in_txn<E>(
 /// 複数表 `TRUNCATE`（SQL-22・SQL-48）の本体。`sql::exec::execute_truncate_in` から呼ばれ、
 /// 返り値は CASCADE で連鎖して加わった表名（通知用。RESTRICT では常に空）。
 ///
-/// `behavior`（SQL-48 (2)、Issue #1644）: パス 0 で行を消す前にカタログの FK 宣言だけから
-/// 対象集合を確定する。`Restrict` は指定外の表の FK が参照していれば（参照元の行の有無・
-/// 他テナントの行に関係なく）[`TenantWriteError::TruncateReferencedByForeignKey`]（`0A000`）で
-/// abort する。`Cascade` は参照元の表を推移的に加え、同じ write txn で自テナント行を削除する
-/// （参照アクションは発火しない）。台帳は明示表の正規化集合のハッシュを、連鎖した表を含む
-/// 最終集合の全表へ同じ `operation_id` で記録する。パス 2 の事後 FK 検査は多層防御として残す。
+/// `behavior`（SQL-48 (2)、Issue #1644）: 行を消す前に、カタログの FK 宣言だけから対象集合を確定する
+/// （参照元の行の有無・他テナントの行には依存しない）。`Restrict` は指定外の表の FK が参照していれば
+/// [`TenantWriteError::TruncateReferencedByForeignKey`]（`0A000`）で abort する。`Cascade` は参照元の表を
+/// 推移的に加え、同じ write txn で自テナント行を削除する（参照アクションは発火しない）。台帳は明示表の
+/// 正規化集合のハッシュを、最終集合の全表へ同じ `operation_id` で記録する。
 ///
-/// `restart_identity`（SQL-48 (3)、Issue #1645）: 真のとき、**連鎖後の最終集合**の表が所有する
-/// SEQUENCE（`catalog::sequence::SequenceOwner`。`DEFAULT nextval('s')` で参照されるだけの
-/// SEQUENCE は含めない）の**自テナントの**採番状態を、FK・台帳の検査を通過した後に START・
-/// `is_called = false` へ書き戻す（他テナントの状態行・メモリ上の現在値には触れない）。Autocommit は
-/// commit 成功後に writer permit を保持したまま `(tenant, seq_id)` のメモリ上の現在値を捨てる。
-/// 明示・暗黙トランザクション（`InTxn`）はメモリ上の現在値が ROLLBACK で戻らないため、所有 SEQUENCE が
-/// 1 つでもあれば行を消す前に `0A000` で拒否する（fail-closed。所有 SEQUENCE が無ければ従来どおり成功）。
-/// 一時表の DB には SEQUENCE の定義表が無く、列挙結果が空になるため何もしない。
+/// `restart_identity`（SQL-48 (3)、Issue #1645）: 真のとき、最終集合の表が所有する SEQUENCE
+/// （`DEFAULT nextval('s')` で参照されるだけのものは含めない）の**自テナントの**採番状態を、FK・台帳の
+/// 検査後に START・`is_called = false` へ戻す（他テナントの状態行には触れない）。`InTxn` は現在値が
+/// ROLLBACK で戻らないため、所有 SEQUENCE があれば行を消す前に `0A000` で拒否する（fail-closed）。
 ///
-/// TRUNCATE トリガ（TABLE-45・Issue #1726）: `triggers`（通過証）が `Some` の経路だけが、最終集合の表の
-/// TRUNCATE 文トリガを発火する（`None` の経路で該当があれば `0A000`）。順序は PostgreSQL と同じく、
-/// 事前照合・台帳の記録（全表）→ 全表の BEFORE TRUNCATE（最終集合の並び）→ 行の削除 → FK 検査 →
-/// 全表の AFTER TRUNCATE → SEQUENCE のリセット。DELETE トリガは発火しない。RESTART IDENTITY と
-/// TRUNCATE トリガの組み合わせは、トリガ内の採番とのずれを避けるため `0A000`。
+/// TRUNCATE トリガ（TABLE-45・Issue #1726）: `triggers`（通過証）が `Some` の経路だけが最終集合の表の
+/// TRUNCATE 文トリガを発火する（`None` で該当があれば `0A000`。RESTART IDENTITY との併用も `0A000`）。
+/// 順序は PostgreSQL と同じ: 台帳記録 → BEFORE → 行の削除 → FK 検査 → AFTER → SEQUENCE のリセット。
 ///
-/// 権限検査（#1968）: 構文段のゲートは利用者が書いた表だけを判定する。CASCADE で連鎖して空にする表
-/// （名前を書いていない表）は、ここで write txn 内の **連鎖後の最終集合** に対して `privilege_recheck`
-/// （束縛済みで運用者権限なしの主体だけ `Some`）で TRUNCATE 権限を判定する。台帳記録・行の削除より前に
-/// 止めるので、拒否時は何も書かれない。拒否は `SequenceEvaluationFailed` が透過する `42501` で返す
-/// （公開の `TenantWriteError` に variant を足さない）。
+/// 権限検査（#1968）: CASCADE で連鎖して空にする表（利用者が名前を書いていない表）は、write txn 内で
+/// 最終集合に対して `privilege_recheck`（運用者権限なしの主体だけ `Some`）で TRUNCATE 権限を判定する。
+/// 台帳記録・行の削除より前に止めるので、拒否時は何も書かれない（`SequenceEvaluationFailed` 透過の `42501`）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn truncate_tables_unchecked(
     target: WriteTarget<'_>,
@@ -8857,48 +8576,27 @@ pub struct ReplaceOutcome {
     pub first_id: Option<u64>,
 }
 
-/// テキスト列 `key_column` の値が `key_value` に一致するテナント内の既存行を
-/// すべて削除し、代わりに `rows` を新規挿入する（TASK-120・対象ビヘイビア:
-/// INDEX-1, INDEX-2。ファイル形 `INSERT` の同一パス再送時の置換セマンティクスの
-/// 決定を担う。ポインタ: `docs/design/resend-semantics.md`）。
+/// テキスト列 `key_column` の値が `key_value` に一致するテナント内の既存行をすべて削除し、代わりに
+/// `rows` を新規挿入する（TASK-120・INDEX-1, INDEX-2。ファイル形 `INSERT` の同一パス再送時の置換
+/// セマンティクス。`docs/design/resend-semantics.md`）。`crate::incremental::index_file` から、
+/// チャンク化・埋め込み計算を write トランザクションの外で終えた後にのみ呼ばれる。
 ///
-/// `crate::incremental::index_file` から、チャンク化・埋め込み計算をすべて終えた
-/// 後にのみ呼ばれる（write トランザクションの外で外部 I/O・CPU 計算を終えてから
-/// 単一の write トランザクションへ入る設計。coding-rust.md「不安全な設計 / DoS」:
-/// 単一ライタの長時間占有を避ける）。
+/// - 削除・採番・挿入・世代更新を単一の write トランザクション内で行う（途中失敗は drop で abort）
+/// - 走査範囲はテナント名前空間 `(ctx.tenant_id(), ..)` に限定する（TABLE-12・RLS-9。他テナントの
+///   同一 `key_value` 行は走査・削除の対象外）
+/// - 新規行の `id` は走査中に観測した同一テナント内の既存最大 `id` + 1 から連番採番する
+///   （[`insert_row`] の「既存行を上書きしない」契約と衝突しない。`checked_add` のオーバーフローは `Err`）
+/// - `rows` が空かつ削除対象も 0 件なら世代を進めずに成功する（[`insert_rows`] の空バッチと同じ）
+/// - 走査は `visible_rows` と同じ上限（[`MAX_SCANNED_ROWS`]・[`MAX_VISIBLE_ROWS`]）を適用し、超過時は
+///   副作用ゼロで `Err`。各行は `decode_row_metadata_borrowed` で `metadata` のみを借用取得する
+/// - PRIMARY KEY・UNIQUE 制約（TABLE-16・TASK-204）を持つテーブルも対象（Issue #1072）。旧チャンク行の
+///   削除は一意性検査（`enforce_row_constraints_in_txn`）より前に同一 txn 内で完了するため、旧チャンクは
+///   検査の母集合に含まれない。違反時は commit 前の `?` で txn ごと abort する
 ///
-/// - 削除・採番・挿入・世代更新をすべて単一の write トランザクション内で行う
-///   （途中失敗は `redb::WriteTransaction` の drop 契約により abort。副作用ゼロ）
-/// - 走査範囲はテナント名前空間 `(ctx.tenant_id(), ..)` に限定する（TABLE-12・RLS-9。
-///   他テナントの同一 `key_value` 行は走査対象にも削除対象にも含まれない）
-/// - 新規行の `id` は同一テナント名前空間内の既存最大 `id`（削除対象・対象外を問わず、
-///   走査中に観測した全行）+ 1 から連番で採番する（[`insert_row`] の「既存行を
-///   上書きしない」契約と衝突しない。`checked_add` でオーバーフローを `Err` に倒す）
-/// - `rows` が空かつ削除対象も 0 件なら世代を進めずに成功する（[`insert_rows`] の
-///   空バッチと同じ扱い。無変更コミットで既存インデックスを不要に失効させない）
-/// - テナント名前空間内の走査は `visible_rows` と同じ上限（[`MAX_SCANNED_ROWS`]・
-///   [`MAX_VISIBLE_ROWS`]）を適用し、超過時は副作用ゼロで `Err`。各行は
-///   `crate::storage::decode_row_metadata_borrowed` で `metadata`（スカラー列
-///   ペイロード）のみを借用取得し、比較に不要な embedding は確保しない
-///   （coding-rust.md「不安全な設計 / DoS」対応）
-/// - PRIMARY KEY・UNIQUE 制約（TABLE-16・TASK-204）を持つテーブルも対象とする
-///   （Issue #1072）。旧チャンク行の削除（上記）は一意性検査（下記の
-///   `crate::constraint::enforce_row_constraints_in_txn` 呼び出し）より前に同一
-///   write トランザクション内で完了しているため、旧チャンクは検査時の母集合に
-///   含まれない。違反時は commit 前の `?` でトランザクションごと abort し、台帳記録・
-///   削除・挿入のいずれも残らない（副作用ゼロ）。チャンク間で値が変わらない列
-///   のみで構成される UNIQUE は、複数チャンクに分割されるファイルを宣言どおり
-///   `23505` で拒否する（特別扱いはしない）
-///
-/// エラー契約は [`insert_row`]/[`delete_row`] と同一（`TenantWriteError`。他テナントの
-/// 存在情報を漏らさない fail-closed）。`key_column` がスキーマに存在しない・
-/// テーブルに VECTOR 列がない場合は [`TenantWriteError::Catalog`]（`CatalogError::Invalid`）。
-///
-/// 可視性: `operation_id` 必須化ガード（TASK-92・RECOVER-1）を自身では適用しない
-/// 内部結線用 API のため `pub(crate)` に閉じる（ガードは唯一の到達経路である
-/// `core::EngineCore::execute_insert_sql` が `sql::allowlist::validate_insert` 経由で
-/// 書き込み前に適用済み）。クレート外へ公開するとガードを迂回する書き込み入口に
-/// なる（codex-review P1 指摘・PR #221。security.md P0）。
+/// エラー契約は [`insert_row`]/[`delete_row`] と同一（他テナントの存在情報を漏らさない fail-closed）。
+/// `key_column` 不在・VECTOR 列なしは [`TenantWriteError::Catalog`]。可視性: `operation_id` 必須化ガード（TASK-92・RECOVER-1）を自身では適用しない内部結線用 API のため
+/// `pub(crate)`（ガードは唯一の到達経路 `core::EngineCore::execute_insert_sql` が書き込み前に適用済み）。
+/// クレート外へ公開するとガードを迂回する書き込み入口になる（security.md P0）。
 /// [`replace_typed_rows_by_text_key`] の入力一式（引数の取り違えを型で防ぎ、
 /// 引数個数を抑えるためのまとまり。`incremental::index_file` が構築する）。
 pub(crate) struct ReplaceByTextKey<'a> {
@@ -8910,8 +8608,7 @@ pub(crate) struct ReplaceByTextKey<'a> {
     pub rows: &'a [Vec<crate::row_codec::Value>],
     /// 内容照合ハッシュ（TASK-101・RECOVER-10）専用の raw クライアント要求。
     /// `rows`（チャンク化・埋め込み後の派生行データ）とは意図的に分離する
-    /// （codex-review P1 指摘・PR #248。`content_hash::for_replace_by_text_key`
-    /// ドキュメント参照）。
+    /// （`content_hash::for_replace_by_text_key` ドキュメント参照）。
     pub content_hash_path: &'a str,
     pub content_hash_body: &'a str,
     pub content_hash_template_values: &'a [crate::row_codec::Value],
@@ -8995,16 +8692,12 @@ pub(crate) fn replace_typed_rows_by_text_key(
             // `user_rows/{table}` を開く**前**に、このテーブルを参照先とする
             // FOREIGN KEY（列参照。`id` 参照は索引を使わない）の永続キー索引を、
             // テナント `ctx.tenant_id()` の現在（この文の削除・挿入より前）の状態
-            // から backfill・登録しておく（Issue #1071 レビュー指摘・cursor bugbot
-            // 指摘: この backfill が旧行の物理削除**後**に初めて走ると、削除された
-            // 旧行の旧キーが逆引き索引の pre-image に一度も現れず、直後の
-            // 参照先側検査〔`enforce_referencing_rows_in_txn`〕が「失われたキー
-            // なし」と誤判定し他の子行からの参照をすり抜ける。行ストアを開いた
-            // 後に呼ぶと `redb::TableError::TableAlreadyOpen`
-            // になる（`ensure_index_in_txn` も同じ行ストアを開くため。この関数の
-            // `mut row_table` は削除・挿入の完了までこのクロージャ内で生き続ける）。
-            // 削除対象が実際にあるかどうかはこの時点でまだ分からないが、
-            // 冪等（既に登録済みなら何もしない）なので無条件に呼んでよい。
+            // から backfill・登録しておく（Issue #1071）。backfill が旧行の物理削除**後**に
+            // 初めて走ると、削除された旧行の旧キーが逆引き索引の pre-image に現れず、直後の
+            // 参照先側検査〔`enforce_referencing_rows_in_txn`〕が「失われたキーなし」と
+            // 誤判定して他の子行からの参照をすり抜ける。行ストアを開いた後に呼ぶと
+            // `redb::TableError::TableAlreadyOpen` になる（`ensure_index_in_txn` も同じ
+            // 行ストアを開くため）。冪等なので削除対象の有無によらず無条件に呼んでよい。
             // `constraint::prepare_referenced_key_indexes_in_txn` ドキュメント参照。
             crate::constraint::prepare_referenced_key_indexes_in_txn(
                 write_txn,
@@ -9094,13 +8787,11 @@ pub(crate) fn replace_typed_rows_by_text_key(
             // のみ（TASK-101・RECOVER-10。削除対象集合・採番 id 等の DB 状態由来の値に加え、
             // チャンク化・埋め込み後の派生行データ（`rows`）も含めない。
             // `content_hash::for_replace_by_text_key` ドキュメント参照）。同一内容の再送は
-            // `23505`、内容不一致は `22023` へ写像される（呼び出し元の共通 `TenantWriteError`
-            // 契約に従う。行形 `INSERT` 経路と同じ扱い。TASK-94・RECOVER-3 の重複拒否契約を
-            // 包含する）。
+            // `23505`、内容不一致は `22023` へ写像される（行形 `INSERT` 経路と同じ扱い）。
             //
             // `content_hash_template_values`（`schema.columns.len()` 幅・位置インデックス
             // 基準の配列。`sql::parser::bind_file_insert` が構築）をそのまま渡さず、
-            // 列名付きペアへ変換してから渡す（cursor bugbot 指摘・PR #248。
+            // 列名付きペアへ変換してから渡す（
             // `content_hash::push_named_scalar_columns` ドキュメント参照。`insert_typed_row_unchecked`
             // と同じ理由: 位置基準のままだと `ALTER TABLE ADD COLUMN` を挟んだ再送で
             // 配列幅がずれ、内容一致の再送が `22023` に誤判定される）。
@@ -9137,8 +8828,7 @@ pub(crate) fn replace_typed_rows_by_text_key(
 
             // `ON DELETE` 参照アクション（Issue #1076 A14）の連鎖起点。`delete_row_impl`・
             // `delete_rows_where_unchecked` と同じ判定条件・同じ理由
-            // （`removed_pre_images` のドキュメント参照。`id` 参照 FK を考慮する
-            // PR #1138 の修正を含む）で `remove` の戻り値（削除前の物理行）から
+            // （`removed_pre_images` のドキュメント参照）で `remove` の戻り値（削除前の物理行）から
             // 旧値を復元して積む。`needs_fk_removed_pre_image`・`removed_pre_images`
             // は本クロージャの外で宣言し可変参照で捕捉する（`ReplaceOutcome` は
             // 他クレートも参照する公開構造体のため、フィールド追加で契約を広げない）。
@@ -9313,7 +9003,7 @@ pub(crate) fn replace_typed_rows_by_text_key(
 
 /// `table` に `op_id` が台帳記録済みかを照会する（TASK-93、対象ビヘイビア: RECOVER-2）。
 /// `crate::core::EngineCore::operation_recorded` からの薄い委譲先。`pub(crate)` に
-/// 限定する（codex-review P1 指摘・PR #226）: `EngineCore::operation_recorded` は
+/// 限定する: `EngineCore::operation_recorded` は
 /// `LedgerMode::CompareOnlyWithoutLedger`（台帳を持たない構成）で台帳へ一切触れず
 /// `LedgerLookup::NoLedger` を返す契約だが、本関数は `Storage` を直接受け取り
 /// `ledger_mode` の状態を知らないため、DB に過去（`Ledgered` 構成時）の記録が
@@ -9344,7 +9034,7 @@ pub(crate) fn operation_recorded(
 /// `ledger_mode` の `LedgerMode::CompareOnlyWithoutLedger`（台帳を持たない構成）判定は
 /// `EngineCore::last_operation_id` 側が担い、本関数はモード非依存の生の照会結果
 /// （[`ledger::LastOperationRaw`]。詳細は `recovery::ledger` モジュールドキュメント
-/// 参照。codex-review P1 指摘対応）のみを返す。この区別をクレート外から迂回できない
+/// 参照）のみを返す。この区別をクレート外から迂回できない
 /// よう `pub(crate)` に留める。
 ///
 /// 照会範囲は呼び出し元テナント（`ctx.tenant_id()`）の名前空間に閉じる（TABLE-12・
@@ -9498,16 +9188,11 @@ mod tests {
     }
 
     // 対象ビヘイビア: RECOVER-4（負方向・生 API の到達範囲確認）。
-    // `crate::catalog::Storage::insert_row_into_table` は codex-review P0 指摘
-    // （PR #194）を受けて `pub(crate)` 化し、クレート外（`tests/` 配下の結合テスト・
-    // wire-server 等）からは到達不能にした。さらに Issue #1078 で `#[cfg(test)]` 化し、
-    // 呼び出し元がクレート内ユニットテストのみであることをコンパイル構成でも保証した
-    // （テスト専用であり、production の移行ツール等からは参照しない）。クレート内
-    // ユニットテストとして「テナント境界チェックを経由しない書き込みは実際に行を
-    // 書き換える」ことを確認する。旧・結合テスト版
-    // （`tests/tenant_breach.rs::recover4_checker_detects_unguarded_mutation`）は
-    // `pub(crate)` 化に伴いクレート外から呼べなくなったため、このユニットテストへ
-    // 移設した。
+    // `crate::catalog::Storage::insert_row_into_table` は `pub(crate)`・`#[cfg(test)]`（Issue #1078）で、
+    // クレート外（`tests/` 配下の結合テスト・wire-server 等）からは到達不能であり、呼び出し元は
+    // クレート内ユニットテストのみ（production の移行ツール等からは参照しない）。ここで
+    // 「テナント境界チェックを経由しない書き込みは実際に行を書き換える」ことを確認する
+    // （`tests/tenant_breach.rs::recover4_checker_detects_unguarded_mutation` の移設先）。
     #[test]
     fn raw_insert_row_into_table_bypasses_tenant_guard() {
         let path = unique_db_path("raw-insert-bypass");
@@ -9820,11 +9505,10 @@ mod tests {
         ));
     }
 
-    // 対象ビヘイビア: TABLE-12・TASK-130。[`insert_unique_row`] 導入（`get` を省き
-    // `insert` の戻り値で衝突判定）により、衝突行より前に処理される行が実際に write
-    // txn 内へ書き込まれても、txn が commit されなければ何も永続化されないことを固定
-    // する（PR #194 の「既存行と衝突するバッチは IdConflict・既存行は不変」契約の
-    // 単体テスト版。バッチ末尾で衝突するケースを対象に、先行行が残らないことを確認）。
+    // 対象ビヘイビア: TABLE-12・TASK-130。[`insert_unique_row`]（`insert` の戻り値で衝突判定）は
+    // 衝突行より前の行を write txn 内へ書き込むが、txn が commit されなければ何も永続化されないことを
+    // 固定する（「既存行と衝突するバッチは IdConflict・既存行は不変」契約。バッチ末尾で衝突する
+    // ケースで先行行が残らないことを確認）。
     #[test]
     fn insert_rows_with_trailing_conflict_persists_nothing() {
         let path = unique_db_path("trailing-conflict");
@@ -9906,8 +9590,7 @@ mod tests {
         assert_eq!(row3.metadata, b"original".to_vec());
     }
 
-    // codex-review P1 再指摘（PR #266）「新設する場合は書き込み経路での更新漏れが
-    // ないことをテストで担保」対応: `bump_table_generation_in_txn` を呼ぶすべての
+    // `bump_table_generation_in_txn` を呼ぶすべての
     // テナント境界付き書き込み API（`insert_row`・`insert_rows`・`insert_typed_row`・
     // `update_row`・`delete_row`・`replace_typed_rows_by_text_key`）が対象テーブル
     // （`docs`）の世代を実際に進めること、かつ無関係な別テーブル（`sibling`）・
@@ -9985,7 +9668,7 @@ mod tests {
         // 空バッチは commit 自体を行わない既存契約（`insert_rows_unchecked` の
         // ドキュメントコメント参照）のとおり、世代を進めない。テーブル単位世代に
         // 加え、commit でのみ進むグローバル世代も進まないこと（空の write_txn を
-        // commit しない）を確認する（PR #1041 レビュー指摘）。
+        // commit しない）を確認する。
         let global_before = storage.current_generation().expect("global generation");
         insert_rows(&storage, "docs", &a, &[], &op("bump-insert-rows-empty"))
             .expect("insert_rows (empty)");
@@ -10188,16 +9871,12 @@ mod tests {
         assert_eq!(read_gen("sibling"), sibling_gen);
     }
 
-    // Cursor Bugbot Medium 指摘・PR #989（Issue #865）: `TEXT` 列への SET 値が
-    // ちょうど `row_codec::MAX_TEXT_FIELD_LEN`（4 MiB）の場合、列単体の長さ
-    // 検査は通過するが `row_codec::encode_scalar_columns` のフレーミング
-    // オーバーヘッド（presence(1)+長さ(4)）込みで
-    // `row_codec::MAX_SCALAR_PAYLOAD_LEN` を超える。この超過判定を対象行
-    // 探索より前の累計フレームサイズ検証（`update_row_columns_unchecked` 冒頭の
-    // ループ）で行うことで、対象行の存在有無に関わらず同一の拒否になることを
-    // 固定する（`sql_update_single_row.rs` の SQL 経由テストは `sql::lexer::
-    // MAX_INPUT_LEN`（1 MiB）により 4 MiB の SET リテラルを構成できないため、
-    // `update_row_columns_unchecked` を直接呼ぶ本テストでのみ再現できる）。
+    // `TEXT` 列への SET 値がちょうど `row_codec::MAX_TEXT_FIELD_LEN`（4 MiB）の場合、列単体の
+    // 長さ検査は通るが、`encode_scalar_columns` のフレーミングオーバーヘッド（presence(1)+長さ(4)）
+    // 込みで `MAX_SCALAR_PAYLOAD_LEN` を超える。この判定を対象行探索より前の累計フレームサイズ検証
+    // （`update_row_columns_unchecked` 冒頭のループ）で行い、対象行の有無に関わらず同一の拒否に
+    // なることを固定する（Issue #865。SQL 経由では `sql::lexer::MAX_INPUT_LEN`（1 MiB）により 4 MiB の
+    // SET リテラルを構成できないため、`update_row_columns_unchecked` を直接呼ぶ本テストでのみ再現できる）。
     #[test]
     fn update_row_columns_set_text_at_max_field_len_rejects_identically_regardless_of_row_existence(
     ) {
@@ -10284,22 +9963,14 @@ mod tests {
         );
     }
 
-    // codex-review P0 指摘（PR #1007・Issue #882）: `validate_set_assignments` は
-    // `TEXT`／`BOOLEAN` の SET 値を累計スカラーペイロード上限
-    // （`MAX_SCALAR_PAYLOAD_LEN`）へ加算する一方、`REAL`／`DOUBLE PRECISION` の
-    // 固定長エントリ（`SCALAR_REAL_ENTRY_LEN`／`SCALAR_DOUBLE_ENTRY_LEN`）を
-    // 加算していなかった。TEXT 単体では上限を跨がないが REAL/DOUBLE を加えると
-    // 跨ぐ長さの SET を構成すると、対象行が実在する場合のみ
-    // `merge_encode_scalar_columns` が実データ構築時に上限超過で失敗し、
-    // 未存在／他テナント所有の場合は対象行の探索前チェックを素通りしたまま
-    // `UPDATE 0` の成功へ分岐してしまう（対象行の存在情報が漏れる）。本テストは
-    // REAL/DOUBLE の固定長エントリも累計へ加算し、対象行の有無に関わらず
-    // 対象行探索より前の同一チェックで同一の拒否になることを固定する
-    // （上記 `update_row_columns_set_text_at_max_field_len_rejects_identically_
-    // regardless_of_row_existence` と同じ流儀。SQL 経由の統合テストでは
-    // `sql::lexer::MAX_INPUT_LEN`（1 MiB）により 4 MiB 級の SET リテラルを
-    // 構成できないため、本テストのように `update_row_columns_unchecked` を
-    // 直接呼ぶ必要がある）。
+    // `validate_set_assignments` は `TEXT`／`BOOLEAN` の SET 値に加え、`REAL`／`DOUBLE PRECISION` の
+    // 固定長エントリ（`SCALAR_REAL_ENTRY_LEN`／`SCALAR_DOUBLE_ENTRY_LEN`）も累計スカラーペイロード上限
+    // （`MAX_SCALAR_PAYLOAD_LEN`）へ加算する（Issue #882）。加算しないと、REAL/DOUBLE を加えると上限を
+    // 跨ぐ SET では、対象行が実在する場合のみ `merge_encode_scalar_columns` が失敗し、未存在／他テナント
+    // 所有では探索前チェックを素通りして `UPDATE 0` 成功となり対象行の存在情報が漏れる。本テストは
+    // 対象行の有無に関わらず探索より前の同一チェックで同一の拒否になることを固定する
+    // （`sql::lexer::MAX_INPUT_LEN`（1 MiB）により SQL 経由では 4 MiB 級の SET リテラルを作れないため、
+    // `update_row_columns_unchecked` を直接呼ぶ）。
     #[test]
     fn update_row_columns_set_real_and_double_are_counted_toward_the_scalar_payload_cap() {
         let path = unique_db_path("update-columns-real-double-payload-cap");
@@ -10393,13 +10064,11 @@ mod tests {
         );
     }
 
-    // codex-review P1 指摘（PR #993 系・Issue #871）: 述語つき `UPDATE ... WHERE`
-    // （[`update_rows_where_unchecked`]）の SET 値検証（[`validate_set_assignments`]。
-    // `update_row_columns_unchecked` と共有）が、一致行の適用ループ内にしか無いと、
-    // 一致行が 0 件のまま台帳へ記録され `UPDATE 0` の成功として `operation_id` が
-    // 消費されてしまう。候補列挙・台帳記録より**前**に検証することで、一致行の
-    // 有無に関わらず同一の拒否（不正な SET 値は台帳に一切痕跡を残さない）になる
-    // ことを固定する。
+    // 述語つき `UPDATE ... WHERE`（[`update_rows_where_unchecked`]）の SET 値検証
+    // （[`validate_set_assignments`]。`update_row_columns_unchecked` と共有）が一致行の適用ループ内にしか
+    // 無いと、一致行が 0 件のまま台帳へ記録され `UPDATE 0` の成功として `operation_id` が消費される。
+    // 候補列挙・台帳記録より**前**に検証することで、一致行の有無に関わらず同一の拒否になり、不正な
+    // SET 値は台帳に痕跡を残さないことを固定する（Issue #871）。
     #[test]
     fn update_rows_where_unchecked_rejects_oversized_set_value_even_with_zero_matching_candidates()
     {
@@ -10474,19 +10143,14 @@ mod tests {
         assert_eq!(outcome, PredicateDmlOutcome::Applied { rows_affected: 0 });
     }
 
-    // codex-review P1 指摘（PR #993 系・Issue #871）: 述語つき `UPDATE` の適用段
-    // （一致した既存行の `metadata` デコード）が失敗した場合、単一行版
+    // 述語つき `UPDATE` の適用段（一致した既存行の `metadata` デコード）が失敗した場合、単一行版
     // `update_row_columns_unchecked`（`sql_update_single_row.rs`
-    // `update_against_row_with_corrupt_stored_metadata_is_rejected_with_xx000`）と
-    // 同じく `CatalogError::CorruptSchema`（サーバー内部事象・`XX000`）へ分類し、
-    // `CatalogError::Invalid`（クライアント入力エラー・`22000`）に丸めないことを
-    // 固定する。`sql::exec::execute_predicate_update` が実際に注入する述語
-    // クロージャは候補判定時に必ず `row_codec::scan_scalar_columns` を実行するため
-    // 本番経路ではこの適用段の破損検出には到達しないが（適用段の
-    // `merge_row_for_update`〔Issue #996〕も内部で同じ `scan_scalar_columns` を
-    // 呼ぶため候補判定時点で先に失敗する）、既存行の
-    // metadata を参照しない述語（本テストの `match_all`）を注入する呼び出し元にも
-    // 同じ分類契約を保証する API 契約として固定する。
+    // `update_against_row_with_corrupt_stored_metadata_is_rejected_with_xx000`）と同じく
+    // `CatalogError::CorruptSchema`（サーバー内部事象・`XX000`）へ分類し、`CatalogError::Invalid`
+    // （クライアント入力エラー・`22000`）に丸めないことを固定する（Issue #871）。
+    // `execute_predicate_update` が注入する述語は候補判定時に必ず `scan_scalar_columns` を実行するため
+    // 本番経路では適用段の破損検出に到達しないが、既存行の metadata を参照しない述語（本テストの
+    // `match_all`）を注入する呼び出し元にも同じ分類契約を保証する API 契約として固定する。
     #[test]
     fn update_rows_where_unchecked_classifies_corrupt_stored_metadata_as_internal_error() {
         let path = unique_db_path("predicate-update-corrupt-metadata");
@@ -10548,21 +10212,14 @@ mod tests {
         }
     }
 
-    // codex-review P1 指摘（Issue #871）: `update_rows_where_unchecked` が
-    // 一致行ごとに `schema.validate_embedding_dim(embedding_value.len())` を
-    // `VECTOR` 列への SET 有無にかかわらず無条件で呼んでいたため、
-    // `validate_embedding_dim` が `VECTOR` 列を持たないスキーマで常に `Err` を
-    // 返す契約と衝突し、正当な `TEXT` 列のみの述語つき `UPDATE` が一致行を
-    // 持つだけで失敗していた。単一行版 `update_row_columns_unchecked` は
-    // `VECTOR` 列への SET があった場合のみ次元検証しており、本テストは述語形を
-    // 同じ契約に揃えたことを固定する。
+    // `update_rows_where_unchecked` は `VECTOR` 列への SET 有無にかかわらず一致行ごとに
+    // `schema.validate_embedding_dim` を呼んではならない（`VECTOR` 列を持たないスキーマでは常に
+    // `Err` になり、`TEXT` 列のみの述語つき `UPDATE` が一致行を持つだけで失敗するため。Issue #871）。
+    // 単一行版 `update_row_columns_unchecked` と同じく `VECTOR` 列への SET があった場合のみ
+    // 次元検証することを固定する。
     //
-    // Issue #995 で全 INSERT 系入口（`insert_row`/`insert_typed_row`/
-    // `insert_typed_row_unchecked`/`Storage::insert_row_into_table` 等）が
-    // `VECTOR` 列なしテーブルへの書き込みを受理するようになったため、現在は
-    // それらを経由してもよいが、本テストは `update_rows_where_unchecked`
-    // （適用対象の関数そのもの）の検証に的を絞るため、引き続き `redb` への
-    // 直接書き込みで種行を用意する。
+    // 種行は `update_rows_where_unchecked`（検証対象の関数そのもの）に的を絞るため、`redb` への
+    // 直接書き込みで用意する（Issue #995 以降は `VECTOR` 列なしテーブルへの INSERT 系入口も使える）。
     #[test]
     fn update_rows_where_unchecked_applies_text_assignments_on_table_without_vector_column() {
         let path = unique_db_path("predicate-update-no-vector-column");
@@ -10899,14 +10556,11 @@ mod tests {
         );
     }
 
-    // PR #992 レビュー指摘（Issue #876）: `named_columns` をハッシュ計算前に
-    // スキーマ列 index 順へ正規化する変更（表層をまたいだ再送の一貫性のため）
-    // により、正規化を導入する**前**に宣言順のままハッシュ計算されて台帳へ
-    // 記録されたエントリを同一 SQL で再送した場合に、内容不一致（`22023`）へ
-    // 誤判定されないことを固定する。`ledger::record_in_txn`（正規化前の呼び出し
-    // 契約と同じ、宣言順の列スライスをそのまま渡す形）で「アップグレード前に
-    // 記録されたエントリ」を直接構築し、`update_row_columns_unchecked` を
-    // 宣言順が非アルファベット順・非スキーマ列順の複数列 SET で呼び出す。
+    // `named_columns` をハッシュ計算前にスキーマ列 index 順へ正規化する前に、宣言順のままハッシュ計算
+    // されて台帳へ記録されたエントリを同一 SQL で再送しても、内容不一致（`22023`）へ誤判定されない
+    // ことを固定する（Issue #876）。`ledger::record_in_txn`（宣言順の列スライスをそのまま渡す形）で
+    // 「正規化前に記録されたエントリ」を直接構築し、`update_row_columns_unchecked` を宣言順が
+    // 非アルファベット順・非スキーマ列順の複数列 SET で呼び出す。
     #[test]
     fn update_row_columns_resend_matches_pre_normalization_declared_order_ledger_entry() {
         let path = unique_db_path("update-columns-legacy-hash-compat");
@@ -11174,17 +10828,13 @@ mod tests {
         );
     }
 
-    // codex-review P0 再指摘（PR #989・Issue #865。`crates/engine/src/tenant.rs:1750`
-    // 指摘）: SET 対象の TEXT 値単体は上限内でも、対象行に既に格納されている
-    // **未変更**の TEXT 列（`body`）と組み合わさって初めて `MAX_SCALAR_PAYLOAD_LEN`
-    // を超えるケースは、対象行の有無に関わらず判定できる冒頭ループの範囲外である。
-    // 判断 D 再改訂により、内容依存の処理（`scan_scalar_columns`・
-    // `merge_encode_scalar_columns`）は `is_owner && is_visible` を満たす行に
-    // 対してのみ実行する契約へ戻した（`update_row_unchecked` と同じ設計）。
-    // 本テストは、同一の実データ（同一 id・同一 SET 値・同一の既存 `body`）に
-    // 対し、対象行を見える `ctx`（`Private` 許可）では超過エラーになる一方、
-    // 見えない `ctx`（`Public` のみ許可）では内容に一切触れず `UPDATE 0`
-    // （不存在の id と同一の応答）になることを固定する
+    // SET 対象の TEXT 値単体は上限内でも、対象行に既に格納されている**未変更**の TEXT 列（`body`）と
+    // 組み合わさって初めて `MAX_SCALAR_PAYLOAD_LEN` を超えるケースは、対象行の有無に関わらず判定できる
+    // 冒頭ループの範囲外である（Issue #865）。内容依存の処理（`scan_scalar_columns`・
+    // `merge_encode_scalar_columns`）は `is_owner && is_visible` を満たす行にのみ実行する契約
+    // （`update_row_unchecked` と同じ設計）。本テストは、同一の実データ・SET 値に対し、対象行を見える
+    // `ctx`（`Private` 許可）では超過エラーになる一方、見えない `ctx`（`Public` のみ許可）では内容に
+    // 触れず `UPDATE 0`（不存在の id と同一の応答）になることを固定する
     // （`docs/design/update-single-row.md`「判断 D」参照）。
     #[test]
     fn update_row_columns_overflow_from_unchanged_column_is_rejected_only_when_visible_and_invisible_matches_not_found(
@@ -11288,23 +10938,16 @@ mod tests {
         );
     }
 
-    // codex-review P0 指摘（PR #1007・Issue #882・`crates/engine/src/tenant.rs:1695`
-    // 指摘）: nullable `REAL`／`DOUBLE PRECISION` 列の SET は、対象行が現在 `NULL`
-    // なら presence バイトのみ（1 byte）だが値ありへ更新すると固定長エントリ
-    // （REAL: 5 bytes・DOUBLE: 9 bytes）へ増える。`validate_set_assignments` は
-    // SET 句自身の値（更新後サイズ）は正しく累計するが、対象行に**既に格納
-    // されている未変更列**の payload までは考慮しない冒頭ループの範囲外であり、
-    // この増分は「未変更 TEXT 列と組み合わさって初めて上限を超える」ケース
-    // （`update_row_columns_overflow_from_unchanged_column_is_rejected_only_when_
-    // visible_and_invisible_matches_not_found`、判断 D 再改訂・
-    // `docs/design/update-single-row.md`）と同じ内容依存クラスに属する。本テストは
-    // その既存の受け入れ済み契約——`merge_encode_scalar_columns` を含む内容依存の
-    // 処理は `is_owner && is_visible` を満たす行にのみ実行し、それ以外
-    // （RLS 不可視・未存在・他テナント所有）は内容に一切触れず `UPDATE 0` と
-    // 区別できない——が REAL の NULL→値あり遷移でも成立することを固定する
-    // （単一行 UPDATE・述語 UPDATE の双方。述語 UPDATE の候補列挙スコープは
-    // 所有かつ可視（Issue #1253）の行のみ〔不可視行・他テナント行は
-    // 候補にならず内容に触れない〕のため、可視性差の検証は単一行 UPDATE 側で行う）。
+    // nullable `REAL`／`DOUBLE PRECISION` 列の SET は、対象行が現在 `NULL` なら presence バイトのみ
+    // （1 byte）だが、値ありへ更新すると固定長エントリ（REAL: 5 bytes・DOUBLE: 9 bytes）へ増える
+    // （Issue #882）。`validate_set_assignments` は対象行に**既に格納されている未変更列**の payload を
+    // 考慮しないため、この増分は「未変更 TEXT 列と組み合わさって初めて上限を超える」ケース
+    // （`update_row_columns_overflow_from_unchanged_column_is_rejected_only_when_visible_and_invisible_matches_not_found`。
+    // `docs/design/update-single-row.md`）と同じ内容依存クラスに属する。本テストは、内容依存の処理は
+    // `is_owner && is_visible` を満たす行にのみ実行し、それ以外（RLS 不可視・未存在・他テナント所有）は
+    // 内容に触れず `UPDATE 0` と区別できない契約が REAL の NULL→値あり遷移でも成立することを固定する
+    // （述語 UPDATE の候補列挙は所有かつ可視（Issue #1253）の行のみで内容に触れないため、可視性差の
+    // 検証は単一行 UPDATE 側で行う）。
     #[test]
     fn update_row_columns_nullable_real_null_to_value_transition_overflow_matches_visibility_parity(
     ) {
@@ -11521,17 +11164,13 @@ mod tests {
     }
 
     #[test]
-    // codex-review P0 指摘（PR #989・Issue #865。`crates/engine/src/tenant.rs:1696`
-    // 指摘）: フル本体デコード（`decode_row_for_key`。embedding・metadata を
-    // 含む）が `is_visible` 判定より前に無条件実行されると、不可視な既存行の
-    // 本体（embedding・metadata）が破損している場合のデコード失敗（`XX000`）が
-    // 「不存在（`UPDATE 0`）」と区別できてしまう。本テストは、行の物理データを
-    // 直接（`encode_row`・`insert_row_unchecked` を経由せず、末尾を切り詰めて
-    // `decode_row` が確実に失敗する形へ）破損させたうえで、その行を見えない
-    // `ctx`（`Public` のみ許可・行は `Private`）で `update_row_columns_unchecked`
-    // を呼び、エラーではなく不存在の id と区別できない `UPDATE 0` 成功になる
-    // ことを固定する（ヘッダ〔tenant_id・visibility〕自体は健全なまま保つため、
-    // 破損は本体デコード段のみで顕在化する）。
+    // フル本体デコード（`decode_row_for_key`。embedding・metadata を含む）が `is_visible` 判定より前に
+    // 無条件実行されると、不可視な既存行の本体破損によるデコード失敗（`XX000`）が「不存在
+    // （`UPDATE 0`）」と区別できてしまう（Issue #865）。本テストは、行の物理データを末尾切り詰めで
+    // 直接破損させたうえで、その行を見えない `ctx`（`Public` のみ許可・行は `Private`）で
+    // `update_row_columns_unchecked` を呼び、エラーではなく不存在の id と区別できない `UPDATE 0` 成功に
+    // なることを固定する（ヘッダ〔tenant_id・visibility〕は健全なまま保ち、破損は本体デコード段のみで
+    // 顕在化させる）。
     fn update_row_columns_corrupt_invisible_row_body_is_indistinguishable_from_not_found() {
         let path = unique_db_path("update-columns-corrupt-invisible-body");
         let _cleanup = CleanupGuard(path.clone());
@@ -11946,12 +11585,9 @@ mod tests {
         );
     }
 
-    /// `RETURNING` の投影コールバック（`delete_row_impl` の `project`。Issue #991・
-    /// codex-review P1 指摘対応）が `Err` を返した場合に、行削除・台帳追記の
-    /// **どちらも commit されない**（`write_txn` が abort される）ことを固定する。
-    /// 修正前は `project_row` を commit **後**に呼んでいたため、この `Err` は
-    /// 「DELETE は失敗応答なのに行は既に永続化されている」という commit
-    /// 成功境界違反を起こし得た。
+    /// `RETURNING` の投影コールバック（`delete_row_impl` の `project`。Issue #991）が `Err` を返した
+    /// 場合に、行削除・台帳追記の**どちらも commit されない**（`write_txn` が abort される）ことを
+    /// 固定する（「DELETE は失敗応答なのに行は既に永続化されている」という commit 成功境界違反の防止）。
     #[test]
     fn delete_row_impl_aborts_commit_when_project_callback_fails() {
         let path = unique_db_path("delete-project-abort");
@@ -12047,7 +11683,7 @@ mod tests {
         );
     }
 
-    // cursor bugbot 指摘（PR #990・Issue #872）の回帰テスト: `DO UPDATE SET` の
+    // 回帰テスト（Issue #872）: `DO UPDATE SET` の
     // 右辺が `VECTOR` 列に対して `Value::Vector` 以外へ解決した場合、
     // `upsert_typed_rows_unchecked` は既存 embedding を黙って維持したまま
     // `updated` カウント・テーブル世代だけを進めてはならない（fail-closed に
@@ -12852,7 +12488,7 @@ mod tests {
         assert_eq!(out, UpsertOutcome::default());
         assert_eq!(n, 0);
     }
-    /// Issue #1254 レビュー指摘: UNIQUE 対象の事前走査が不可視行の列データ破損で
+    /// Issue #1254: UNIQUE 対象の事前走査が不可視行の列データ破損で
     /// 可視性判定より先に失敗しないこと（不可視の破損行は衝突先候補から外す。
     /// 可視の破損行は従来どおり fail-closed）。
     #[test]
@@ -12918,7 +12554,7 @@ mod tests {
         assert!(matches!(visible, Err(TenantWriteError::Storage(_))));
     }
 
-    /// Issue #1254 レビュー指摘（P1）: 不可視の破損行と同じ UNIQUE キーの新規行を
+    /// Issue #1254: 不可視の破損行と同じ UNIQUE キーの新規行を
     /// UPSERT しても、後続の一意索引検査が破損を `XX000` で漏らさず、健全な不可視行
     /// との衝突と同じ応答（`DO NOTHING` はスキップ、`DO UPDATE` は
     /// `ConflictTargetNotVisible`）になること。

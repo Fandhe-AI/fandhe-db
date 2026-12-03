@@ -1,42 +1,23 @@
-//! 質問類型推定・ティアリング（TASK-115、対象ビヘイビア: PLAN-8。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-115）。
+//! 質問類型推定・ティアリング（TASK-115、対象ビヘイビア: PLAN-8。`docs/spec/05-tasks.md` TASK-115）。
 //!
-//! 責務境界: 自然言語の質問文と辞書的情報源（TASK-109・`dictionary.rs`）から、
-//! 質問の類型（[`QuestionClass`]）と対話ティア／高精度ティアのどちらへ振り分けるか
-//! （[`Tier`]）を決定的・純粋に判定する層を提供する。`storage`/`catalog`/`policy`
-//! へは一切結線しない（`dictionary.rs`・`query_planner.rs` と同じ流儀）。
+//! 自然言語の質問文と辞書的情報源（`dictionary.rs`）から、質問の類型（[`QuestionClass`]）と
+//! 対話ティア／高精度ティア（[`Tier`]）への振り分けを決定的・純粋に判定する。`storage`/`catalog`/`policy`
+//! へは結線しない。ティア別 [`crate::query_planner::LlmClient`] の注入・ルーティング統合は
+//! `core.rs::EngineCore::with_tiered_query_planner` / `plan_query` の管轄で、本モジュールは判定のみを持つ。
+//! 類型→ティア割り当て・判定基準・fail-safe の方向は実装既定値（`docs/design/query-tiering-criteria.md`）。
 //!
-//! ティア別 [`crate::query_planner::LlmClient`] の実際の注入・ルーティング統合は
-//! `core.rs::EngineCore::with_tiered_query_planner` / `core.rs::EngineCore::plan_query`
-//! の管轄とし、本モジュールは判定ロジックのみを持つ（`query_planner.rs`
-//! モジュールドキュメントが担う「プロンプト構築・LLM 呼び出し・応答パース」との
-//! 責務境界を保つ）。
+//! fail-safe の方向（security.md「不安全な設計」）: 判定が不確実・空入力・上限超過などの縮退時は
+//! [`QuestionClass::Intent`]（高精度ティア）へ倒す。誤って対話ティア（軽量）に倒して品質劣化するより、
+//! 高精度ティアでレイテンシを払う側を安全側とする。同じ理由で、抽象的な手掛かり語
+//! （[`TieringCriteria::abstraction_cues`]）と辞書シンボル名の両方に一致した質問は
+//! [`QuestionClass::Abstraction`] を優先する（[`classify`] の doc「優先順」参照。この優先順を逆に「戻す」修正はしないこと）。
 //!
-//! 類型→ティア割り当て・判定基準・fail-safe の方向は本リポの実装既定値である
-//! （[`tier_for_class`]・[`TieringCriteria`]・[`classify`] の各ドキュメンテーション
-//! コメント、または `docs/design/query-tiering-criteria.md` 参照）。
-//!
-//! fail-safe の方向（security.md「不安全な設計」対応）: 判定が不確実・空入力・
-//! 上限超過などの縮退時は [`QuestionClass::Intent`]（＝高精度ティア）へ倒す。
-//! 誤って対話ティア（軽量）に倒して品質劣化するより、高精度ティアでレイテンシを
-//! 払う側を安全側とする（「正解を含むデータ群を広く返す」設計思想と整合）。
-//! 同じ理由で、抽象的な手掛かり語（[`TieringCriteria::abstraction_cues`]）と
-//! 辞書シンボル名の両方に一致した質問は [`QuestionClass::Abstraction`]（＝高精度
-//! ティア）を優先する（[`classify`] ドキュメンテーションコメント「優先順」参照。
-//! Bugbot 指摘対応・PR #261。この優先順を逆に「戻す」修正はしないこと）。
-//!
-//! untrusted 入力対応: `question` は wire 経由の未検証入力であるため、添字アクセス・
-//! `unwrap`/`expect` を使わず、決定的・線形時間のトークナイズのみを行う
-//! （coding-rust.md「untrusted 入力の扱い」）。長さ・トークン数はいずれも上限
-//! （[`MAX_QUESTION_CHARS`]・[`MAX_TOKENS`]）で頭打ちにし、無制限確保を避ける。
-//! トークン数が [`MAX_TOKENS`] を超える入力は、判定材料を黙って切り捨てて誤分類する
-//! のではなく [`ClassificationSignal::Degenerate`] の fail-safe 側へ倒す（超過を検出
-//! できない切り捨てのまま `classify` へ渡さない）。トークンの前後に付く句読点
-//! （`?`・`,`・全角句読点等）は比較前に除去し、自然文中のシンボル名・パス様トークンの
-//! 認識を妨げないようにする。トークン内部の英語短縮形接尾辞（`'s`・`n't` 等）も
-//! 末尾から除去し基底語へ正規化する（[`strip_contraction_suffix`] 参照。Bugbot
-//! 指摘対応・PR #261。`what's` が手掛かり語 `what` と一致しないままシンボル一致へ
-//! フォールスルーし対話ティアへ誤ルーティングされる問題への対応）。
+//! untrusted 入力: `question` は wire 経由の未検証入力のため、添字アクセス・`unwrap`/`expect` を使わず、
+//! 決定的・線形時間のトークナイズのみを行う（coding-rust.md「untrusted 入力の扱い」）。長さ・トークン数は
+//! 上限（[`MAX_QUESTION_CHARS`]・[`MAX_TOKENS`]）で頭打ちにし、[`MAX_TOKENS`] 超過は黙って切り捨てず
+//! [`ClassificationSignal::Degenerate`] の fail-safe 側へ倒す。トークン前後の句読点（`?`・`,`・全角句読点等）は
+//! 比較前に除去し、トークン内部の英語短縮形接尾辞（`'s`・`n't` 等）も末尾から除去して基底語へ正規化する
+//! （[`strip_contraction_suffix`] 参照。`what's` が手掛かり語 `what` と一致せず対話ティアへ誤ルーティングされるのを防ぐ）。
 
 use std::collections::BTreeSet;
 
@@ -116,13 +97,11 @@ pub struct TieringCriteria {
     /// ドキュメント「untrusted 入力対応」参照）。公開フィールドで呼び出し元が
     /// 差し替え可能な契約のため、値そのものは大文字混じりでも構わない。
     /// `classify` 側が比較のたびに ASCII 小文字化してから照合する
-    /// （codex P2 指摘対応・PR #261。`"Explain"` のような未正規化の差し替え値も
-    /// 質問側の小文字化トークンと一致する）。
+    /// （`"Explain"` のような未正規化の差し替え値も質問側の小文字化トークンと一致する）。
     pub abstraction_cues: BTreeSet<String>,
     /// パス様トークンとみなす拡張子（先頭のドットなし。小文字比較。
     /// `abstraction_cues` と同じく `classify` 側で比較時に ASCII 小文字化する
-    /// ため `"RS"` のような大文字混じりの差し替え値も一致する。codex P2 指摘
-    /// 対応・PR #261）。
+    /// ため `"RS"` のような大文字混じりの差し替え値も一致する）。
     pub path_like_extensions: BTreeSet<String>,
 }
 
@@ -178,10 +157,10 @@ fn ascii_lower(s: &str) -> String {
 /// トークンの前後から除去する境界句読点。シンボル名・パスの内部で意味を持つ
 /// `_`・`-`・`/` は対象外とする。`.` は末尾側のみの対象とし（[`TRAILING_ONLY`]）、
 /// 先頭側では除去しない（`.gitignore` のような先頭ドット付きファイル名を
-/// `Dictionary::file_tree` 側の生パスと一致させるため。Bugbot 指摘対応）。バッククォート
+/// `Dictionary::file_tree` 側の生パスと一致させるため）。バッククォート
 /// （\`）も対象に含める（Markdown のコードスパン記法 \`symbol\` で囲んだシンボル名・
 /// パスを自然文中で名指しした場合に、除去せず残すと辞書側の生の値と一致しなくなる
-/// ため。Bugbot 指摘対応）。
+/// ため）。
 const TOKEN_BOUNDARY_PUNCTUATION: &[char] = &[
     '?', '!', ',', ';', ':', '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', '、', '。',
     '！', '？', '「', '」', '『', '』',
@@ -210,15 +189,11 @@ fn strip_boundary_punctuation(token: &str) -> &str {
 /// 影響しない）。
 const CONTRACTION_SUFFIXES: &[&str] = &["n't", "'re", "'ve", "'ll", "'s", "'d", "'m"];
 
-/// `strip_boundary_punctuation` 適用後・ASCII 小文字化後のトークン末尾から、
-/// 英語の短縮形接尾辞（`'s`・`n't` 等）を除去し基底語を返す（Cursor Bugbot 指摘
-/// 対応・PR #261）。`strip_boundary_punctuation` は先頭・末尾の境界句読点のみを
-/// 対象とし、`what's` のようにトークン内部にアポストロフィを持つ短縮形は対象外の
-/// ため除去されず、抽象手掛かり語（[`TieringCriteria::abstraction_cues`]）との
-/// 完全一致に失敗してシンボル一致へフォールスルーし、対話ティアへ誤ルーティング
-/// されうる問題への対応。除去後に空文字列になる場合（トークンが短縮形接尾辞
-/// そのものだった場合）は元のトークンをそのまま返し、判定材料を失わない
-/// （fail-safe の方向を変えない）。
+/// `strip_boundary_punctuation` 適用後・ASCII 小文字化後のトークン末尾から、英語の短縮形接尾辞
+/// （`'s`・`n't` 等）を除去し基底語を返す。`strip_boundary_punctuation` は先頭・末尾の境界句読点だけを
+/// 対象とするため、`what's` のように内部にアポストロフィを持つ短縮形は残り、抽象手掛かり語
+/// （[`TieringCriteria::abstraction_cues`]）と完全一致せず対話ティアへ誤ルーティングされうる。
+/// 除去後に空になる場合は元のトークンを返し、判定材料を失わない（fail-safe の方向を変えない）。
 fn strip_contraction_suffix(token: &str) -> &str {
     for suffix in CONTRACTION_SUFFIXES {
         if let Some(stripped) = token.strip_suffix(suffix) {
@@ -262,22 +237,16 @@ fn extension_of(token: &str) -> Option<&str> {
     }
 }
 
-/// [`Dictionary::file_tree`]・[`Dictionary::symbols`] を ASCII 小文字化した
-/// 照会専用の索引（codex-review P1 指摘対応・PR #261）。
+/// [`Dictionary::file_tree`]・[`Dictionary::symbols`] を ASCII 小文字化した照会専用の索引。
 ///
-/// 以前の `classify` は呼び出しのたびに `Dictionary::file_tree.paths`・
-/// `Dictionary::symbols`（辞書は各最大 20,000 件・パス最大 1,024 文字
-/// 〔`dictionary.rs::MAX_DICTIONARY_PATHS`・`MAX_DICTIONARY_SYMBOLS`・
-/// `MAX_PATH_LEN`〕）の全要素を小文字化して新しい `String`/`BTreeSet` へ複製して
-/// いたため、wire 経由の短い質問を並行送信するだけでリクエストごとに数十 MB 規模の
-/// 一時確保と全辞書走査が発生し、メモリ・CPU 枯渇経路になっていた
-/// （security.md「不安全な設計」対応）。
+/// `classify` が呼び出しのたびに辞書（各最大 20,000 件・パス最大 1,024 文字。
+/// `dictionary.rs::MAX_DICTIONARY_PATHS`・`MAX_DICTIONARY_SYMBOLS`・`MAX_PATH_LEN`）を小文字化して複製すると、
+/// wire 経由の短い質問の並行送信だけでリクエストごとに数十 MB の一時確保と全辞書走査が起き、
+/// メモリ・CPU 枯渇経路になる（security.md「不安全な設計」）。
 ///
-/// `core.rs::DictionaryCache` は `(table, ctx)` 単位の辞書スナップショット
-/// （`Arc<Dictionary>`）を世代整合の間キャッシュし続けるため、本構造体もその
-/// スナップショットの構築時（`DictionaryCache::insert`）に一度だけ構築し
-/// `Arc` で共有する。以降の `classify` 呼び出しは本構造体への借用のみで完結し、
-/// リクエストごとの複製・全量走査は発生しない。
+/// `core.rs::DictionaryCache` は `(table, ctx)` 単位の辞書スナップショット（`Arc<Dictionary>`）を
+/// 世代整合の間キャッシュするため、本構造体もその構築時（`DictionaryCache::insert`）に一度だけ構築して
+/// `Arc` で共有する。以降の `classify` は借用のみで完結し、リクエストごとの複製・全量走査は発生しない。
 #[derive(Debug, Clone, Default)]
 pub struct NormalizedDictionaryIndex {
     /// [`Dictionary::file_tree`] のパスを ASCII 小文字化した集合。
@@ -328,47 +297,34 @@ impl NormalizedDictionaryIndex {
     }
 }
 
-/// `question` と `index`（[`NormalizedDictionaryIndex`]。
-/// [`crate::core::EngineCore::dictionary_snapshot`] 経由でテナント境界済みの辞書
-/// スナップショットから 1 度だけ構築された正規化索引）から質問類型を判定する。
+/// `question` と `index`（[`crate::core::EngineCore::dictionary_snapshot`] 経由でテナント境界済みの辞書
+/// スナップショットから 1 度だけ構築した [`NormalizedDictionaryIndex`]）から質問類型を判定する。
 ///
-/// 呼び出し元は `core.rs::EngineCore::plan_query`（テナント別辞書スナップショット
-/// 経由。本関数自体はテナント境界の判断を持たず、渡された `index` をそのまま
-/// 使う純粋関数）。引数が生の [`Dictionary`] ではなく [`NormalizedDictionaryIndex`]
-/// である点が、リクエストごとの辞書全量複製が発生しないことの契約（型で保証。
-/// [`NormalizedDictionaryIndex`] ドキュメント「codex-review P1 指摘対応」参照）。
+/// 呼び出し元は `core.rs::EngineCore::plan_query`。本関数はテナント境界の判断を持たず、渡された `index` を
+/// そのまま使う純粋関数で、生の [`Dictionary`] でなく索引を取る型がリクエストごとの辞書全量複製を防ぐ。
 ///
-/// 優先順（本リポの実装既定。`docs/design/query-tiering-criteria.md` も参照）:
+/// 優先順（`docs/design/query-tiering-criteria.md` も参照）:
 /// 1. パス様トークン（[`Dictionary::file_tree`] のパスへの一致、または
 ///    `criteria.path_like_extensions` の拡張子を持つトークン）→ [`QuestionClass::Direct`]
 /// 2. `criteria.abstraction_cues` に一致する手掛かり語を含む → [`QuestionClass::Abstraction`]
 /// 3. トークンが辞書シンボル名（[`Dictionary::symbols`]）に完全一致 → [`QuestionClass::Direct`]
 /// 4. 上記以外 → [`QuestionClass::Intent`]
 ///
-/// パス一致より後段（手掛かり語より後）でシンボル一致を判定する理由（Bugbot 指摘
-/// 対応・PR #261）: Rust コーパスの辞書シンボル名には `new`・`main`・`read` のような
-/// 一般英語と衝突するありふれた識別子が大量に含まれる。シンボル完全一致を手掛かり語
-/// より優先すると、「概要を説明して」のような抽象的な質問が、たまたま本文中に
-/// 一致した識別子だけを理由に対話ティア（軽量）へ誤ってルーティングされ、
-/// fail-safe の方向（迷ったら高精度側）と逆になる。一方でパス様トークンは
-/// `.` + 既知拡張子、または辞書の生パスとの完全一致を要求するため、一般英語との
-/// 衝突が起きにくく、従来どおり手掛かり語より優先してよい。
+/// シンボル一致を手掛かり語より後段にする理由: Rust コーパスの辞書シンボル名には `new`・`main`・`read` の
+/// ような一般英語と衝突する識別子が大量に含まれ、先に判定すると「概要を説明して」のような抽象的な質問が
+/// 対話ティア（軽量）へ誤ってルーティングされ、fail-safe（迷ったら高精度側）と逆になる。パス様トークンは
+/// `.` + 既知拡張子か辞書の生パスとの完全一致を要求するため衝突しにくく、手掛かり語より優先してよい。
 ///
-/// 空入力・[`MAX_QUESTION_CHARS`] 超過・[`MAX_TOKENS`] 超過は縮退値として fail-safe 側
-/// （[`QuestionClass::Intent`]）へ倒す。
+/// 空入力・[`MAX_QUESTION_CHARS`] 超過・[`MAX_TOKENS`] 超過は縮退値として fail-safe 側（[`QuestionClass::Intent`]）へ倒す。
 pub fn classify(
     question: &str,
     index: &NormalizedDictionaryIndex,
     criteria: &TieringCriteria,
 ) -> Classification {
-    // untrusted 入力（wire 経由）に対する走査量の頭打ち契約: 上限超過検知は
-    // `MAX_QUESTION_CHARS + 1` 文字先読みで打ち切り、全体走査を避ける
-    // （codex-review 指摘対応。CPU DoS 経路を防ぐ）。空判定もこの有界走査へ
-    // 統合する: 先読み範囲内に非空白文字が 1 つも無ければ、上限超過であっても
-    // 非超過であっても縮退（空相当）とみなしてよい。上限超過の場合は後続の
-    // `too_long` 判定で既に縮退が確定するため、`is_whitespace` 判定を先読み
-    // 範囲に限定しても classify の結果は元の全体走査版と一致する
-    // （`str::trim` と同じ Unicode 空白判定 `char::is_whitespace` を使う）。
+    // untrusted 入力（wire 経由）の走査量の頭打ち: 上限超過検知は `MAX_QUESTION_CHARS + 1` 文字の先読みで
+    // 打ち切り、全体走査を避ける（CPU DoS 経路を防ぐ）。空判定もこの有界走査に統合する。先読み範囲内に
+    // 非空白文字が無ければ縮退とみなしてよい（上限超過なら後続の `too_long` で縮退が確定する）。
+    // 空白判定は `str::trim` と同じ `char::is_whitespace`。
     let mut bounded_len: usize = 0;
     let mut has_non_whitespace = false;
     for c in question.chars().take(MAX_QUESTION_CHARS + 1) {
@@ -391,15 +347,10 @@ pub fn classify(
         return fail_safe(ClassificationSignal::Degenerate);
     }
 
-    // パス様トークン（拡張子付き、または辞書の生パスとの完全一致）を最優先で
-    // 判定する。一般英語との衝突が起きにくく、手掛かり語より先に判定してよい
-    // （`classify` ドキュメンテーションコメント「優先順」参照）。`index` は辞書
-    // スナップショット構築時に 1 度だけ正規化済みのため、ここでは借用による
-    // 照会のみで完結する（[`NormalizedDictionaryIndex`] ドキュメント参照）。
-    // `criteria` は呼び出し元が差し替え可能な公開フィールドであり、値の大小文字は
-    // 保証されない。質問側トークンは `tokenize` で既に ASCII 小文字化済みのため、
-    // 基準値側も比較のたびに ASCII 小文字化してから照合する（codex P2 指摘対応・
-    // PR #261。`TieringCriteria` ドキュメンテーションコメント参照）。
+    // パス様トークン（拡張子付き、または辞書の生パスとの完全一致）を最優先で判定する（一般英語との衝突が
+    // 起きにくい。`classify` の doc「優先順」参照）。`index` は構築時に正規化済みで、ここでは借用による照会のみ。
+    // `criteria` は呼び出し元が差し替え可能で大小文字は保証されない。質問側トークンは `tokenize` で ASCII
+    // 小文字化済みのため、基準値側も比較のたびに ASCII 小文字化してから照合する。
     let normalized_path_extensions: BTreeSet<String> = criteria
         .path_like_extensions
         .iter()
@@ -415,18 +366,13 @@ pub fn classify(
         return make(QuestionClass::Direct, ClassificationSignal::PathMatch);
     }
 
-    // 手掛かり語一致は辞書シンボル一致より先に判定する（Bugbot 指摘対応・PR #261。
-    // `classify` ドキュメンテーションコメント「優先順」参照）。ASCII cue（英語
-    // 手掛かり語）はトークン完全一致のまま維持し、通常の英単語（"design" など）
-    // が他語の部分文字列として誤爆しないようにする。一方で日本語（非 ASCII）cue
-    // は日本語文に語間空白が無いため、空白区切りトークンとの完全一致がほぼ
-    // 成立しない（codex-review 指摘: PR #261）。非 ASCII cue のみ、正規化済み
-    // 質問文字列全体への部分一致（substring）で判定する。fail-safe の方向は
-    // 変えず、判定漏れ（見逃し）を減らす側の変更にとどめる。
+    // 手掛かり語一致は辞書シンボル一致より先に判定する（`classify` の doc「優先順」参照）。ASCII cue は
+    // トークン完全一致のまま維持し、通常の英単語（"design" など）が他語の部分文字列として誤爆しないようにする。
+    // 日本語（非 ASCII）cue は語間空白が無く空白区切りトークンとほぼ完全一致しないため、非 ASCII cue のみ
+    // 正規化済み質問文字列全体への部分一致で判定する（fail-safe の方向は変えず、見逃しを減らす側）。
     let normalized_question = ascii_lower(question);
     let has_abstraction_cue = criteria.abstraction_cues.iter().any(|cue| {
-        // 基準値側も比較のたびに ASCII 小文字化する（`normalized_path_extensions`
-        // と同じ理由。codex P2 指摘対応・PR #261）。
+        // 基準値側も比較のたびに ASCII 小文字化する（`normalized_path_extensions` と同じ理由）。
         let normalized_cue = ascii_lower(cue);
         if normalized_cue.is_ascii() {
             tokens.iter().any(|t| t == &normalized_cue)
@@ -441,12 +387,9 @@ pub fn classify(
         );
     }
 
-    // シンボル名（`BTreeSet<Symbol>` の決定的な反復順序。`dictionary.rs`
-    // モジュールドキュメント「決定性」参照）と ASCII 小文字化トークンを比較する。
-    // 手掛かり語一致より後段で判定する理由は `classify` ドキュメンテーション
-    // コメント「優先順」参照（Bugbot 指摘対応・PR #261）。`index.symbol_names` は
-    // 辞書スナップショット構築時に 1 度だけ正規化済み（[`NormalizedDictionaryIndex`]
-    // ドキュメント参照）。
+    // シンボル名（`BTreeSet<Symbol>` の決定的な反復順序。`dictionary.rs` の「決定性」参照）と ASCII 小文字化
+    // トークンを比較する。手掛かり語より後段で判定する理由は `classify` の doc「優先順」参照。
+    // `index.symbol_names` は辞書スナップショット構築時に 1 度だけ正規化済み。
     if tokens.iter().any(|t| index.symbol_names.contains(t)) {
         return make(QuestionClass::Direct, ClassificationSignal::SymbolMatch);
     }
@@ -547,10 +490,8 @@ mod tests {
         let dict = dictionary_with_symbol("parse_expansion", "src/query_planner.rs");
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
-        // 手掛かり語を含まない質問文で純粋なシンボル一致を検証する（手掛かり語が
-        // 混在する場合は Abstraction が優先される。下記
-        // `abstraction_cue_takes_priority_over_symbol_match` 参照。Bugbot 指摘
-        // 対応・PR #261）。
+        // 手掛かり語を含まない質問文で純粋なシンボル一致を検証する（手掛かり語が混在する場合は
+        // Abstraction が優先される。`abstraction_cue_takes_priority_over_symbol_match` 参照）。
         let result = classify("call parse_expansion now", &index, &criteria);
         assert_eq!(result.class, QuestionClass::Direct);
         assert_eq!(result.tier, Tier::Dialogue);
@@ -581,12 +522,10 @@ mod tests {
 
     #[test]
     fn abstraction_cue_takes_priority_over_symbol_match() {
-        // Bugbot 指摘（PR #261）: Rust コーパスの辞書には `new`・`main`・`read` の
-        // ような一般英語と衝突するありふれた識別子が大量に含まれるため、シンボル
-        // 完全一致を手掛かり語より優先すると、説明・意図の質問（抽象 cue を含む
-        // 文）が対話ティアへ誤ってルーティングされ fail-safe の方向と逆になる。
-        // 手掛かり語（"explain"／"how"）と辞書シンボル名（"new"）の両方に一致する
-        // 質問が Abstraction（＝高精度ティア）へ分類されることを確認する。
+        // Rust コーパスの辞書には `new`・`main`・`read` のような一般英語と衝突する識別子が大量に含まれる。
+        // シンボル完全一致を手掛かり語より優先すると、説明・意図の質問が対話ティアへ誤ってルーティングされ
+        // fail-safe と逆になる。手掛かり語（"explain"／"how"）と辞書シンボル名（"new"）の両方に一致する
+        // 質問が Abstraction（高精度ティア）へ分類されることを確認する。
         let dict = dictionary_with_symbol("new", "src/lib.rs");
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -598,10 +537,8 @@ mod tests {
 
     #[test]
     fn symbol_match_without_abstraction_cue_still_yields_direct() {
-        // 上記 `abstraction_cue_takes_priority_over_symbol_match` と対をなす
-        // 回帰テスト: 手掛かり語を含まない質問では、従来どおりシンボル完全一致が
-        // Direct（対話ティア）へ分類されることを固定する（優先順の変更が
-        // シンボル一致そのものを壊していないことの確認）。
+        // 上記 `abstraction_cue_takes_priority_over_symbol_match` と対をなす回帰テスト: 手掛かり語を含まない
+        // 質問ではシンボル完全一致が Direct（対話ティア）へ分類される（優先順がシンボル一致自体を壊さない）。
         let dict = dictionary_with_symbol("new", "src/lib.rs");
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -613,11 +550,8 @@ mod tests {
 
     #[test]
     fn japanese_abstraction_cue_without_token_boundary_yields_abstraction() {
-        // codex-review P1 指摘（PR #261）: 日本語の手掛かり語は語間空白なしの
-        // 通常の日本語文中では `tokenize` の空白区切りトークンと完全一致せず、
-        // Abstraction に分類されるべき質問が Intent（fail-safe 側）へ落ちて
-        // いた。日本語（非 ASCII）cue は正規化済み質問文字列への部分一致で
-        // 判定することを確認する回帰テスト。
+        // 日本語（非 ASCII）の手掛かり語は語間空白なしの文中で空白区切りトークンと完全一致しないため、
+        // 正規化済み質問文字列への部分一致で判定され Abstraction になることを確認する。
         let dict = empty_dictionary();
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -663,10 +597,8 @@ mod tests {
 
     #[test]
     fn over_limit_whitespace_only_input_fails_safe_to_intent() {
-        // 有界走査へ統合した空判定（`has_non_whitespace`）と上限超過判定
-        // （`too_long`）が独立に効くことを確認する回帰テスト（codex-review P1
-        // 指摘対応: 空白のみで MAX_QUESTION_CHARS を超える入力でも、先読み
-        // 範囲内に非空白が無いまま超過を検出でき、Degenerate へ倒れる）。
+        // 空判定（`has_non_whitespace`）と上限超過判定（`too_long`）が独立に効くことの確認。空白のみで
+        // MAX_QUESTION_CHARS を超える入力でも、先読み範囲内に非空白が無いまま超過を検出して Degenerate へ倒れる。
         let dict = empty_dictionary();
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -679,10 +611,8 @@ mod tests {
 
     #[test]
     fn token_count_over_limit_fails_safe_to_intent_even_with_leading_path_hint() {
-        // 先頭に `core.rs` のようなパス様トークンを置いても、MAX_TOKENS を超える
-        // 入力は黙って切り捨てて Direct/Dialogue に誤分類せず、Degenerate として
-        // fail-safe（Intent/HighPrecision）側へ倒れることを確認する
-        // （codex-review P1 指摘: TASK-115/PLAN-8）。
+        // 先頭に `core.rs` のようなパス様トークンを置いても、MAX_TOKENS を超える入力は黙って切り捨てて
+        // Direct/Dialogue に誤分類せず、Degenerate として fail-safe（Intent/HighPrecision）側へ倒れる。
         let dict = empty_dictionary();
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -734,9 +664,8 @@ mod tests {
 
     #[test]
     fn backtick_wrapped_symbol_matches_despite_code_span_markup() {
-        // Markdown のコードスパン記法 `symbol` で囲んだシンボル名がバッククォート
-        // ごと比較され辞書側の生の値と不一致にならないことを確認する
-        // （Bugbot 指摘: Backticks block symbol and path matches）。
+        // Markdown のコードスパン記法 `symbol` で囲んだシンボル名が、バッククォートごと比較されて
+        // 辞書側の生の値と不一致にならないことを確認する。
         let dict = dictionary_with_symbol("parse_expansion", "src/query_planner.rs");
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);
@@ -759,9 +688,8 @@ mod tests {
 
     #[test]
     fn leading_dot_path_matches_hidden_file_in_dictionary() {
-        // 先頭ドット付きファイル名（`.gitignore` 等）が trim で削られて
-        // `file_tree` 側の生パスと不一致になり Intent へ誤分類されないことを確認する
-        // （Bugbot 指摘: Leading dots break hidden-file matching）。
+        // 先頭ドット付きファイル名（`.gitignore` 等）が trim で削られて `file_tree` 側の生パスと
+        // 不一致になり Intent へ誤分類されないことを確認する。
         let mut dict = empty_dictionary();
         dict.file_tree.paths.insert(".gitignore".to_string());
         let criteria = TieringCriteria::default();
@@ -807,11 +735,8 @@ mod tests {
 
     #[test]
     fn mixed_case_abstraction_cue_in_criteria_still_matches_lowercase_question() {
-        // codex P2 指摘（PR #261）: `TieringCriteria` は公開フィールドで呼び出し元が
-        // 差し替え可能だが、質問側トークンのみ `ascii_lower` し基準値
-        // （`abstraction_cues`）を正規化しないまま比較すると、"Explain" のような
-        // 大文字混じりの差し替え値が小文字化済み質問トークンと一致しなくなる。
-        // 基準値も比較時に ASCII 小文字化することを確認する回帰テスト。
+        // `TieringCriteria` は公開フィールドで差し替え可能。"Explain" のような大文字混じりの基準値も
+        // 比較時に ASCII 小文字化され、小文字化済みの質問トークンと一致することを確認する。
         let dict = empty_dictionary();
         let index = NormalizedDictionaryIndex::build(&dict);
         let mut criteria = TieringCriteria::default();
@@ -824,9 +749,8 @@ mod tests {
 
     #[test]
     fn mixed_case_path_extension_in_criteria_still_matches_lowercase_token() {
-        // codex P2 指摘（PR #261）: `path_like_extensions` も同様に基準値側が
-        // 正規化されないと "RS" のような大文字混じりの差し替え値が、小文字化済み
-        // トークンの拡張子（"rs"）と一致しなくなる。
+        // `path_like_extensions` の基準値側も比較時に正規化され、"RS" のような大文字混じりの値が
+        // 小文字化済みトークンの拡張子（"rs"）と一致することを確認する。
         let dict = empty_dictionary();
         let index = NormalizedDictionaryIndex::build(&dict);
         let mut criteria = TieringCriteria::default();
@@ -840,11 +764,8 @@ mod tests {
 
     #[test]
     fn apostrophe_contraction_yields_abstraction_via_cue_stem() {
-        // Cursor Bugbot 指摘（PR #261）: 境界句読点除去は先頭・末尾のみを対象と
-        // するため、`what's` のような内部にアポストロフィを持つ短縮形は cue
-        // "what" と完全一致せず、シンボル一致へフォールスルーして誤って対話
-        // ティアへルーティングされうる。短縮形接尾辞（`'s` 等）を落として cue と
-        // 一致することを確認する。
+        // 内部にアポストロフィを持つ短縮形（`what's` 等）は境界句読点除去では落ちず cue "what" と
+        // 完全一致しない。短縮形接尾辞（`'s` 等）を落として cue と一致することを確認する。
         let dict = empty_dictionary();
         let criteria = TieringCriteria::default();
         let index = NormalizedDictionaryIndex::build(&dict);

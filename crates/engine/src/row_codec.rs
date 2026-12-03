@@ -38,8 +38,8 @@ const ROW_CODEC_FORMAT_VERSION: u8 = 1;
 const MAX_TENANT_ID_LEN: u8 = u8::MAX;
 
 /// `Text` 列 1 つあたりのバイト長上限。`storage.rs::MAX_METADATA_LEN` と同値方針
-/// （data-model.md 2026-08-22 追記・CORE-15 方針のポインタ準拠）。検証通過後の
-/// 長さのみをアロケーションに使う。
+/// （data-model.md・CORE-15 方針のポインタ準拠）。検証通過後の長さのみを
+/// アロケーションに使う。
 /// TASK-147（EXT-3）: `declarative_filter::DeclarativeFilter::bind` がメタデータ
 /// フィルタのリテラル長上限検査（`54000`）にこの値を再利用するため `pub(crate)`。
 pub(crate) const MAX_TEXT_FIELD_LEN: u32 = 4 * 1024 * 1024;
@@ -56,9 +56,9 @@ const _: () = assert!(
 /// [`encode_scalar_columns`] が複数 `TEXT` 列を連結して積む出力バッファ全体の
 /// 累計バイト上限。列ごとの上限 [`MAX_TEXT_FIELD_LEN`]（4 MiB）は列数分の
 /// 掛け算で数百 MiB〜GiB 規模まで届き得るため、それとは別に累計側でも
-/// 確保前に上限検証する（security.md「不安全な設計｜無制限リソース確保（DoS）」・
-/// codex-review 指摘・PR #989「小さい SET でも既存の大きな行に対し無制限確保が
-/// 可能」対応）。値は `storage::MAX_METADATA_LEN`（最終的にこの出力を格納する
+/// 確保前に上限検証する（security.md「不安全な設計｜無制限リソース確保（DoS）」。
+/// 小さい SET でも既存の大きな行に対して無制限確保になり得るため）。値は
+/// `storage::MAX_METADATA_LEN`（最終的にこの出力を格納する
 /// `RowInput::metadata` 側の上限）と同期させ、片方だけの変更を防ぐため下部の
 /// const assert でコンパイル時に強制する。
 pub(crate) const MAX_SCALAR_PAYLOAD_LEN: u32 = 4 * 1024 * 1024;
@@ -68,11 +68,10 @@ const _: () = assert!(
     "row_codec::MAX_SCALAR_PAYLOAD_LEN must stay in sync with storage::MAX_METADATA_LEN"
 );
 
-// `JSON`／`JSONB` 列（Issue #889）は TEXT と同じ presence(1) + `u32 LE` 長(4) +
-// 本体の枠を共有する。`json::MAX_JSON_FIELD_LEN` は「この列 1 個だけが対象行の
-// スカラーペイロードを占める場合、フレーミング込みでも `MAX_SCALAR_PAYLOAD_LEN`
-// に収まる」性質（PR #1014 レビュー指摘対応。`json.rs::MAX_JSON_FIELD_LEN` の
-// ドキュメント参照）を持たせる必要があり、`MAX_TEXT_FIELD_LEN` と同値にすると
+// `JSON`／`JSONB` 列は TEXT と同じ presence(1) + `u32 LE` 長(4) + 本体の枠を共有する。
+// `json::MAX_JSON_FIELD_LEN` は「この列 1 個だけが対象行のスカラーペイロードを占める場合、
+// フレーミング込みでも `MAX_SCALAR_PAYLOAD_LEN` に収まる」性質（`json.rs::MAX_JSON_FIELD_LEN`
+// のドキュメント参照）を持たせる必要があり、`MAX_TEXT_FIELD_LEN` と同値にすると
 // フレーミング分だけ超過してしまうため意図的に一致させない。片方だけの変更で
 // この性質が崩れるのを防ぐため、下記 2 条件をコンパイル時に強制する。
 const _: () = assert!(
@@ -1487,7 +1486,7 @@ impl<'a> ArrayRef<'a> {
     /// 複製予算を見積もる際、`count()`（要素数）だけでは TEXT 要素の実体
     /// バイト数（可変長）を捉えられないため、こちらを主に使う
     /// （`sql::exec::try_alloc_array_for_budget`／`sql::scan::try_alloc_array_for_budget`
-    /// 参照。Issue #888 レビュー指摘対応）。
+    /// 参照）。
     pub fn payload_bytes(&self) -> usize {
         self.bytes.len()
     }
@@ -3842,15 +3841,10 @@ pub fn decode_row(schema: &TableSchema, buf: &[u8]) -> Result<DecodedRow> {
                         })?
                         .to_string();
                     offset = text_end;
-                    // ENUM 列は decode 時に現行語彙（`ALTER TYPE ... ADD VALUE`
-                    // で単調増加する `EnumTypeDef::labels`）との照合を行う
-                    // （codex-review P1 指摘・Issue #890: 破損行〔手書き・
-                    // バグ由来〕が持つ語彙外ラベルを `Value::Enum` として
-                    // 通すと、投影・等価フィルタ・二次索引へ任意文字列が
-                    // 流出しうるため）。ラベルは削除されない契約のため、
-                    // 過去に正当だった値は将来にわたって有効であり続ける
-                    // （this 検査は「現行スキーマの語彙に含まれるか」であり
-                    // 「書込み時点で有効だったか」を後退させるものではない）。
+                    // ENUM 列は decode 時に現行語彙（`ALTER TYPE ... ADD VALUE` で単調増加する
+                    // `EnumTypeDef::labels`）と照合する。破損行（手書き・バグ由来）の語彙外ラベルを
+                    // `Value::Enum` として通すと、投影・等価フィルタ・二次索引へ任意文字列が流出
+                    // しうるため。ラベルは削除されない契約なので、過去に正当だった値は有効のまま。
                     if let ColumnType::Enum(def) = &column.ty {
                         if !def.contains(&text) {
                             return Err(RowCodecError::Invalid(format!(
@@ -4374,12 +4368,9 @@ pub fn encode_scalar_columns(schema: &TableSchema, values: &[Value]) -> Result<V
                 "scalar payload length {total_len} exceeds limit {MAX_SCALAR_PAYLOAD_LEN}"
             )));
         }
-        // `try_reserve_exact` の `additional` は `buf.len()` からの追加要素数であり
-        // `buf.capacity()` からの差分ではない（アロケータが要求量より多い容量を
-        // 返した場合、`capacity()` 基準の差分計算は必要量を過小に見積もり、
-        // 後続の `push`/`extend_from_slice` が意図した `Invalid` エラーではなく
-        // 暗黙の再確保（OOM 時は panic）経路へ落ちてしまう。Cursor Bugbot Low
-        // 指摘・PR #989）。`buf.len()` 基準で不足分のみを計算する。
+        // `try_reserve_exact` の `additional` は `buf.len()` からの追加要素数であり `capacity()`
+        // からの差分ではない（`capacity()` 基準だと必要量を過小に見積もり、後続の `push` が
+        // `Invalid` ではなく暗黙の再確保〔OOM 時は panic〕へ落ちる）。`buf.len()` 基準で計算する。
         if buf.capacity() < total_len as usize {
             let needed = (total_len as usize).saturating_sub(buf.len());
             buf.try_reserve_exact(needed).map_err(|_| {
@@ -5143,9 +5134,9 @@ fn validate_json_column_value(column: &crate::catalog::ColumnDef, text: &str) ->
 /// する。[`decode_scalar_columns`] のように SET 対象でない列を `Value::Text`
 /// （`String` への複製）へいったん変換してから [`encode_scalar_columns`] へ渡す
 /// 経路は、部分 UPDATE 1 回あたり「対象行の全 `TEXT` 列を複製する `decode` バッファ」
-/// と「同程度の出力を確保する `encode` バッファ」の 2 つのピーク確保を必要とする
-/// （codex-review P1 指摘・PR #989）。本関数は SET 対象でない列を `existing` の
-/// 借用 `&str` のまま直接 `buf` へ書き込むことで、複製されるのは SET 句の値
+/// と「同程度の出力を確保する `encode` バッファ」の 2 つのピーク確保を必要とする。
+/// 本関数は SET 対象でない列を `existing` の借用 `&str` のまま直接 `buf` へ書き込むことで、
+/// 複製されるのは SET 句の値
 /// （`overrides`。呼び出し元がクライアント入力からすでに所有している）のみに
 /// 抑え、`decode` 側のピーク確保を丸ごと避ける。累計上限検証・確保前 reserve の
 /// 規則は [`encode_scalar_columns`] と完全に同一（両者は将来の乖離を防ぐため
@@ -5818,13 +5809,11 @@ pub(crate) fn merge_encode_scalar_columns(
     Ok(buf)
 }
 
-/// [`encode_scalar_columns`] の構造検証のみを行う borrow 版パーサー（Issue #56
-/// レビュー指摘対応・codex P1: `sql::exec::execute_statement` の `on_visible_row` は
-/// RLS/SCALAR フィルタ列・投影に不要な列も含め毎行デコードするが、旧
-/// `decode_scalar_columns` は全 `Text` 列を無条件に `to_string()` で確保していたため、
-/// 最大長 `Text` 列を多数持つスキーマでは投影が不要とする列も含め 1 行分の巨大な
-/// 一時確保が発生し得た（`.claude/rules/security.md`「不安全な設計｜無制限リソース
-/// 確保（DoS）」）。本関数は presence タグ・宣言長（[`MAX_TEXT_FIELD_LEN`] 超過）・
+/// [`encode_scalar_columns`] の構造検証のみを行う borrow 版パーサー。
+/// `sql::exec::execute_statement` の `on_visible_row` は RLS/SCALAR フィルタ列・投影に不要な
+/// 列も含め毎行デコードするため、全 `Text` 列を無条件に確保すると最大長 `Text` 列を多数持つ
+/// スキーマで 1 行分の巨大な一時確保が起きる（`.claude/rules/security.md`「不安全な設計｜
+/// 無制限リソース確保（DoS）」）。本関数は presence タグ・宣言長（[`MAX_TEXT_FIELD_LEN`] 超過）・
 /// UTF-8 妥当性をすべて検証しつつ、`Text` 値は `buf` を借用した `&str` として返し、
 /// 一切ヒープ確保しない。戻り値は `schema.columns` と同じ長さ・順序を持ち、
 /// `VECTOR` 列・`NULL` 列の位置は常に `None`。エラー種別は [`decode_row`] と同じ規則
@@ -5842,12 +5831,11 @@ pub fn scan_scalar_columns<'a>(
     scan_scalar_columns_masked(schema, buf, None)
 }
 
-/// [`scan_scalar_columns`] の列限定版（Issue #350: 集計経路が実際に参照しない列の
-/// `&str` 生成コストを避けるための必要列限定デコード）。`mask` が `Some(m)` のとき
-/// `m[i] == false` の列も構造検証（presence タグ・宣言長上限 [`MAX_TEXT_FIELD_LEN`]・
-/// バッファ境界）に加え UTF-8 妥当性検証まで常に行い（codex-review P1 指摘・PR #369:
-/// 未参照列でも不正 UTF-8 を含む永続行を fail-closed で拒否する既存のエラー契約を
-/// 維持する必要があるため）、検証済みの `&str` の生成・保持のみを省略して常に `None`
+/// [`scan_scalar_columns`] の列限定版（集計経路が参照しない列の `&str` 生成コストを避ける
+/// 必要列限定デコード）。`mask` が `Some(m)` のとき `m[i] == false` の列も構造検証
+/// （presence タグ・宣言長上限 [`MAX_TEXT_FIELD_LEN`]・バッファ境界）に加え UTF-8 妥当性検証まで
+/// 常に行い（未参照列でも不正 UTF-8 を含む永続行を fail-closed で拒否する既存のエラー契約を
+/// 維持するため）、検証済みの `&str` の生成・保持のみを省略して常に `None`
 /// を積む（untrusted な行バッファに対する検証はマスク外の列でも一切弱めない。
 /// `.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。`mask` が `None`
 /// （[`scan_scalar_columns`] 経由）は従来どおり全列を `&str` 化する。
@@ -5874,12 +5862,10 @@ pub fn scan_scalar_columns_masked<'a>(
     Ok(values)
 }
 
-/// [`scan_scalar_columns_masked`] の検証専用版（codex-review P1 指摘対応・PR #369:
-/// `sql::aggregate::DecodeTier::Fast` は `scalar_mask` が全列 `false`
-/// （`COUNT(*)`・`SUM(id)` 等でどのスカラー列も参照しない）のときに使う tier だが、
-/// 従来は `scan_scalar_columns_masked` を呼び `Vec<Option<&str>>` を毎行確保しており、
-/// `docs/design/aggregate-decode-skip.md` が定める「`Fast` は結果 Vec 生成を省略する」
-/// という tier 契約に反していた）。presence タグ・宣言長上限
+/// [`scan_scalar_columns_masked`] の検証専用版。`sql::aggregate::DecodeTier::Fast` は
+/// `scalar_mask` が全列 `false`（`COUNT(*)`・`SUM(id)` 等でどのスカラー列も参照しない）のときの
+/// tier で、`docs/design/aggregate-decode-skip.md` の「`Fast` は結果 Vec 生成を省略する」契約の
+/// ため `Vec<Option<&str>>` を毎行確保しない。presence タグ・宣言長上限
 /// （[`MAX_TEXT_FIELD_LEN`]）・バッファ境界・UTF-8 妥当性の構造検証は
 /// [`scan_scalar_columns_masked`] と完全に同じ経路（[`scan_scalar_columns_validated`]）
 /// を通り一切弱めない（untrusted な行バッファへの fail-closed 契約を維持。
@@ -6604,16 +6590,11 @@ fn scan_scalar_columns_validated<'a>(
                         RowCodecError::Invalid("scalar payload truncated at text field".to_string())
                     })?;
                     offset = text_end;
-                    // UTF-8 妥当性検証は要求列・非要求列を問わず常に行う（codex-review
-                    // P1 指摘・PR #369: 未参照列でも不正 UTF-8 を含む永続行を fail-closed
-                    // で拒否する既存のエラー契約（`XX000`）を維持する必要があるため）。
-                    // マスクで要求されなかった列（`validate_scalar_columns` 経由は常に
-                    // 全列非要求）は、検証済みの `&str` を破棄して `None` を渡すことで
-                    // `&str` 生成・保持コストのみを省略する（Issue #350: 必要列限定
-                    // デコード）。ENUM 列は要求・非要求を問わず現行語彙との照合を行う
-                    // （codex-review P1 指摘・Issue #890。`decode_row` の検査と同一
-                    // 契約。破損行の語彙外ラベルが投影・等価フィルタ・二次索引へ
-                    // 流出するのを構造検証のみのマスク非要求経路でも防ぐ）。
+                    // UTF-8 妥当性検証は要求列・非要求列を問わず常に行う（未参照列でも不正 UTF-8 を
+                    // 含む永続行を fail-closed で拒否する既存のエラー契約〔`XX000`〕を維持するため）。
+                    // マスク非要求の列（`validate_scalar_columns` 経由は常に全列）は検証済みの `&str` を
+                    // 破棄して `None` を渡し、生成・保持コストのみを省く。ENUM 列も要求・非要求を問わず
+                    // 現行語彙と照合する（`decode_row` と同一契約。語彙外ラベルの流出を防ぐ）。
                     let text = std::str::from_utf8(text_bytes).map_err(|_| {
                         RowCodecError::Invalid("text field is not valid UTF-8".to_string())
                     })?;
@@ -7031,12 +7012,10 @@ pub fn scalar_refs_as_text<'a>(scanned: &[Option<ScalarRef<'a>>]) -> Vec<Option<
 /// 読み書きしないダミー値。呼び出し元は embedding を `storage.rs::Row::embedding` から
 /// 別途参照する）。構造検証は [`scan_scalar_columns`] に委譲し、本関数はその借用
 /// 結果を `try_reserve_exact` + `push_str` で `Value::Text` へ複製するだけの薄い
-/// ラッパー（Issue #56 レビュー指摘対応・codex P1: 全列を無条件に確保する経路は
-/// テスト・小規模スキーマ向けの汎用 API としてのみ残し、可視行を多数走査する
-/// `sql::exec.rs` の本番経路は [`scan_scalar_columns`] を直接使い不要な列を
-/// 確保しない設計へ切り替えた）。`Text` 列は [`decode_row`] と同じ規則（バッファ
-/// 末尾で打ち切られた nullable 列は `Value::Null`、non-nullable は `Err`。presence
-/// タグ不正・宣言長が残りバッファを超える場合は `Err`）でデコードする。
+/// ラッパー（全列を無条件に確保するため、テスト・小規模スキーマ向けの汎用 API 用。
+/// 可視行を多数走査する `sql::exec.rs` の本番経路は [`scan_scalar_columns`] を直接使う）。
+/// `Text` 列は [`decode_row`] と同じ規則（バッファ末尾で打ち切られた nullable 列は `Value::Null`、
+/// non-nullable は `Err`。presence タグ不正・宣言長が残りバッファを超える場合は `Err`）でデコードする。
 pub fn decode_scalar_columns(schema: &TableSchema, buf: &[u8]) -> Result<Vec<Value>> {
     let scanned = scan_scalar_columns(schema, buf)?;
     let mut values: Vec<Value> = Vec::new();
@@ -7453,9 +7432,8 @@ mod tests {
 
     /// 列ごとには [`MAX_TEXT_FIELD_LEN`] 以下でも、複数 `TEXT` 列の合計が
     /// [`MAX_SCALAR_PAYLOAD_LEN`] を超える場合は `encode_scalar_columns` が
-    /// 確保前に拒否する（codex-review 指摘・PR #989「小さい SET でも既存の
-    /// 大きな行に対し無制限確保が可能」対応。列数を増やして列単体の上限検査
-    /// だけでは検出できない累計超過を再現する）。
+    /// 確保前に拒否する（列数を増やして、列単体の上限検査だけでは検出できない累計超過を
+    /// 再現する）。
     #[test]
     fn encode_scalar_columns_rejects_cumulative_text_length_overflow() {
         // 各列は MAX_TEXT_FIELD_LEN の半分強に収め、2 列の合計が
@@ -7482,11 +7460,10 @@ mod tests {
     /// `JSON` 列 1 個だけが対象行のスカラーペイロードを占める場合、
     /// `json::MAX_JSON_FIELD_LEN`（フレーミング込みでちょうど
     /// `MAX_SCALAR_PAYLOAD_LEN` に収まるよう定義済み）ちょうどの本文が
-    /// `encode_scalar_columns` を成功させることを固定する（PR #1014 レビュー
-    /// 指摘対応。旧定義〔`MAX_TEXT_FIELD_LEN` と同値〕では、束縛層
-    /// （`sql::parser::bind_json_literal`）が受理したこの境界値の入力が、
-    /// presence(1) + 長さ(4) バイトのフレーミング分だけ `MAX_SCALAR_PAYLOAD_LEN`
-    /// を超過し、`encode_scalar_columns` 側で拒否され得た）。
+    /// `encode_scalar_columns` を成功させることを固定する（束縛層
+    /// （`sql::parser::bind_json_literal`）が受理した境界値の入力が、presence(1) + 長さ(4)
+    /// バイトのフレーミング分だけ `MAX_SCALAR_PAYLOAD_LEN` を超過して
+    /// `encode_scalar_columns` 側で拒否されないこと）。
     #[test]
     fn encode_scalar_columns_accepts_json_column_at_exact_field_length_limit() {
         let target = crate::json::MAX_JSON_FIELD_LEN;
@@ -7802,7 +7779,7 @@ mod tests {
         assert!(matches!(result, Err(RowCodecError::Invalid(_))));
     }
 
-    // --- scan_scalar_columns（Issue #56 レビュー指摘対応・codex P1） ----------------
+    // --- scan_scalar_columns ----------------------------------------------------
 
     #[test]
     fn scan_scalar_columns_borrows_text_without_copying() {
@@ -7912,9 +7889,8 @@ mod tests {
 
     #[test]
     fn scan_scalar_columns_masked_unwanted_column_with_invalid_utf8_is_rejected() {
-        // マスク対象外の列でも UTF-8 妥当性検証は省略しない（codex-review P1
-        // 指摘・PR #369: 不正な UTF-8 バイト列を含む永続行は、参照されない列
-        // 経由であっても従来どおり `Err`（`XX000`）で拒否する。省略するのは
+        // マスク対象外の列でも UTF-8 妥当性検証は省略しない（不正な UTF-8 バイト列を含む
+        // 永続行は、参照されない列経由でも `Err`（`XX000`）で拒否する。省略するのは
         // 検証済み値の `&str` 生成・保持のみ）。
         let schema = text_vector_schema();
         let mut buf = Vec::new();
@@ -7944,8 +7920,7 @@ mod tests {
         assert!(matches!(result, Err(RowCodecError::Invalid(_))));
     }
 
-    // --- validate_scalar_columns（Issue #350・PR #369 codex-review P1 対応:
-    // `DecodeTier::Fast` 用の検証専用・Vec 確保なし API） --------------------------
+    // --- validate_scalar_columns（`DecodeTier::Fast` 用の検証専用・Vec 確保なし API） ---
 
     #[test]
     fn validate_scalar_columns_accepts_structurally_valid_row() {
@@ -9075,13 +9050,11 @@ mod tests {
         );
     }
 
-    // --- DATE/TIMESTAMP encode 時の範囲検証（codex-review／Cursor Bugbot 指摘。
-    // decode 側（decode_row・scan_scalar_columns）は範囲外値を拒否するのに対し
-    // encode 側が検証していないと、公開 enum Value::Date/Timestamp を直接
-    // 構築する呼び出し元（SQL パーサーを経由しない Rust API 経路を含む）から
-    // 範囲外値を書き込み成功させてしまい、書き込んだ本人がその行を二度と
-    // 読めなくなる非対称な永続化バグになる。encode_row・encode_scalar_columns・
-    // merge_encode_scalar_columns の 3 箇所すべてで拒否されることを固定する） ---
+    // --- DATE/TIMESTAMP encode 時の範囲検証 ---
+    // decode 側は範囲外値を拒否するため、encode 側が検証しないと公開 enum
+    // Value::Date/Timestamp を直接構築する呼び出し元（Rust API 経路を含む）が範囲外値を
+    // 書き込めてしまい、その行を二度と読めなくなる。encode_row・encode_scalar_columns・
+    // merge_encode_scalar_columns の 3 箇所すべてで拒否されることを固定する。
 
     fn date_timestamp_schema() -> TableSchema {
         TableSchema::new(

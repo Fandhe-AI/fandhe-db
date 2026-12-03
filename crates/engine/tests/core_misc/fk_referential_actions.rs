@@ -469,8 +469,7 @@ fn on_update_set_null_via_predicate_and_upsert() {
 }
 
 // UNIQUE 対象（`ON CONFLICT (code)`）の UPSERT で、衝突する既存行の `id` が
-// VALUES 自身の `id` と異なる場合の回帰（PR #1138 codex/review・cursor bugbot
-// 指摘）。ON UPDATE pre-image は「実際に書き換わる既存行」の id で記録しなければ
+// VALUES 自身の `id` と異なる場合の回帰。ON UPDATE pre-image は「実際に書き換わる既存行」の id で記録しなければ
 // ならず、VALUES の id で記録すると連鎖側が誤った（存在しない）親行を読み直し
 // CASCADE が発火しない。
 #[test]
@@ -704,17 +703,15 @@ fn grandchild_no_action_rejects_the_whole_cascade_atomically() {
     assert_eq!(row_count(&core, &alice, "grandchildren"), 1);
 }
 
-/// Cursor Bugbot 指摘（永続キー索引・Issue #1071 との統合バグ）: `ON DELETE
-/// CASCADE`（`constraint::apply_referential_action`）が子行を物理削除する際、
-/// その子テーブル自身が持つ登録済み永続キー索引（孫段の列参照 FK が使う）を
-/// 同期しないと、削除済みの行の索引エントリが残留する。孫段は列参照 FK
-/// （`grandchildren.child_code REFERENCES children(code)`）で `NO ACTION`
-/// のため、この検査は登録済みなら索引照会（`verify_required_parent_keys` →
-/// `key_index::all_keys_exist_in_txn`）に切り替わる——`children`/`["code"]`
-/// 索引が未登録のまま（`grandchild_no_action_rejects_the_whole_cascade_atomically`
-/// と異なり）事前の子行挿入で**先に登録済みにしてから** `CASCADE` を発火させ、
-/// 残留エントリがあれば「参照先はまだ存在する」と誤判定して違反を見逃す
-/// （fail-open）ことを固定する。
+/// 永続キー索引の同期: `ON DELETE CASCADE`（`constraint::apply_referential_action`）
+/// が子行を物理削除する際、その子テーブル自身の登録済み永続キー索引（孫段の列参照
+/// FK が使う）を同期しないと、削除済みの行の索引エントリが残留する。孫段は
+/// `grandchildren.child_code REFERENCES children(code)` の `NO ACTION` で、登録済み
+/// なら索引照会（`verify_required_parent_keys` → `key_index::all_keys_exist_in_txn`）
+/// に切り替わる。`children`/`["code"]` 索引を事前の子行挿入で**先に登録済みにして**
+/// から `CASCADE` を発火させ（`grandchild_no_action_rejects_the_whole_cascade_atomically`
+/// は未登録のまま）、残留エントリで「参照先はまだ存在する」と誤判定して違反を
+/// 見逃す（fail-open）ことがないことを固定する。
 #[test]
 fn cascade_delete_syncs_key_index_so_a_stale_entry_does_not_mask_a_no_action_violation() {
     let (core, path) = new_core("fkact-cascade-index-sync");
@@ -879,24 +876,21 @@ fn truncate_cascade_empties_referencing_table_without_firing_set_null() {
     assert_eq!(row_count(&core, &alice, "children"), 0);
 }
 
-// --- 連鎖対象の限定（Issue #1076 codex-review 指摘対応） -----------------------
+// --- 連鎖対象の限定 -----------------------------------------------------------
 //
 // `collect_action_targets` の `Removed` 分岐は、`tenant.rs` の各削除経路
 // （`delete_row_impl`・`delete_rows_where_unchecked`・ファイル形 `INSERT` の
-// 旧チャンク行置換）が `remove` の戻り値から復元して渡す `pre_images` を使い、
-// 「その文で実際に削除された親キー」だけを連鎖対象にする（グローバルスキャン
-// ＝「現在の親に存在しないキーを持つ子行全体」ではない）。`DELETE`／`UPDATE`
-// は明示トランザクション内では未対応（`docs/design/explicit-transaction.md`）
-// で、かつ自動コミットの各文は `INITIALLY DEFERRED` でも文単位で検査される
-// （`autocommit_still_checks_deferred_foreign_key_per_statement`。
-// `table17_foreign_key.rs`）ため、現行の SQL 表層では「無関係な既存孤立行が
-// 誤って連鎖削除される」具体的な再現を単一の SQL 文だけでは組み立てられない。
-// 直接検証できる範囲（同一親テーブルを参照する複数 FK の適用順序）は下記の
-// テストで担保する。
+// 旧チャンク行置換）が渡す `pre_images` を使い、「その文で実際に削除された親
+// キー」だけを連鎖対象にする（「現在の親に存在しないキーを持つ子行全体」ではない）。
+// `DELETE`／`UPDATE` は明示トランザクション内では未対応
+// （`docs/design/explicit-transaction.md`）で、自動コミットの各文は文単位で検査
+// される（`table17_foreign_key.rs`）ため、「無関係な既存孤立行が誤って連鎖削除
+// される」再現は単一の SQL 文では組み立てられない。直接検証できる範囲（同一親
+// テーブルを参照する複数 FK の適用順序）は下記のテストで担保する。
 
 /// 同一子テーブルが同一親テーブルを複数の `FOREIGN KEY`（別列）で参照する
 /// 場合、親行の削除で発火する各 `ON DELETE SET NULL` はすべて適用されてから
-/// 検証される（Issue #1076 codex-review 指摘対応）。最初の 1 件を適用した
+/// 検証される。最初の 1 件を適用した
 /// 直後に子行の**全** FK を検証すると、まだ書き換えていない残りの FK が旧値
 /// （削除済みの親キー）のまま検査され `23503` に誤って失敗する。
 #[test]
@@ -941,8 +935,7 @@ fn multiple_foreign_keys_to_the_same_parent_all_apply_before_validation() {
     );
 }
 
-// --- `id` 参照 FK と親側の PRIMARY KEY／UNIQUE 併存（codex-review・Cursor
-// Bugbot 指摘対応） -----------------------------------------------------------
+// --- `id` 参照 FK と親側の PRIMARY KEY／UNIQUE 併存 ---------------------------
 //
 // 参照元列を省略した `REFERENCES parents`（`PRIMARY KEY` 未宣言）は疑似列 `id`
 // へ解決される（D2）。親テーブルが `id` 以外の列に `UNIQUE`／`PRIMARY KEY` を
@@ -950,8 +943,7 @@ fn multiple_foreign_keys_to_the_same_parent_all_apply_before_validation() {
 // 削除前の全列値（`removed_pre_images`）を積む。`id` 参照の `ON DELETE`
 // アクションはこの pre-image 付き経路（`collect_action_targets` の限定版）を
 // 通るため、`fk.parent_columns()`（疑似列 `id`）をライブスキーマの実列として
-// 検索すると内部エラーになっていた（修正前は `CASCADE`／`SET NULL` のいずれも
-// 適用前に失敗していた）。
+// 検索すると内部エラーになる（`CASCADE`／`SET NULL` とも適用前に失敗する）。
 
 #[test]
 fn on_delete_cascade_for_id_reference_with_unrelated_parent_unique_column_succeeds() {
@@ -1026,29 +1018,21 @@ fn on_delete_set_null_for_id_reference_with_unrelated_parent_unique_column_succe
     );
 }
 
-// --- `id` 参照 FK・親テーブルが主キー・UNIQUE を一切宣言しない場合の
-// 述語 DELETE（codex-review 指摘・PR #1138）------------------------------------
+// --- `id` 参照 FK・親テーブルが主キー・UNIQUE を一切宣言しない場合の述語 DELETE ---
 //
 // `id` 参照 FK（`REFERENCES parent`。D2）は親テーブルの物理キー `id` を参照先に
-// でき、これは親テーブルが主キー・UNIQUE を一切宣言していなくても成立する。
-// `tenant::delete_rows_where_unchecked`（述語 DELETE・SQL-19）の削除前
-// pre-image 記録要否をこの事実を含めずに（親テーブル自身の主キー・UNIQUE 宣言
-// の有無だけで）判定すると、`needs_fk_removed_pre_image` が偽になり
-// `collect_action_targets` の限定版（`Removed` 分岐）を使えなくなる（`tenant.rs`
-// の `needs_fk_removed_pre_image` 代入箇所のドキュメント参照）。本テストは複数
-// 親行を 1 文でまとめて削除する経路（`delete_rows_where_unchecked`）で、この
-// 判定が新しいカタログ走査を含めても壊れておらず、主キー・UNIQUE 未宣言の親
-// テーブルでも各親行の CASCADE が正しく自分の子行にだけ適用されることを固定
-// する。
+// でき、親テーブルが主キー・UNIQUE を宣言していなくても成立する。
+// `tenant::delete_rows_where_unchecked`（述語 DELETE・SQL-19）の削除前 pre-image
+// 記録要否を親テーブル自身の主キー・UNIQUE 宣言の有無だけで判定すると、
+// `needs_fk_removed_pre_image` が偽になり `collect_action_targets` の限定版
+// （`Removed` 分岐）を使えなくなる。本テストは複数親行を 1 文で削除する経路で、
+// 主キー・UNIQUE 未宣言の親でも各親行の CASCADE が自分の子行にだけ適用される
+// ことを固定する。
 //
-// 注意（708〜721 行目の既存コメントと同じ限界）: 限定版とフォールバック
-// （全走査）が実際に異なる結果を返すのは、削除対象と無関係な孤立行が
-// トランザクション内に既に存在する場合のみ（`INITIALLY DEFERRED` の一時的な
-// 合法孤立行 等）。`DELETE`／`UPDATE` は明示トランザクション内では未対応のため
-// 単一の SQL 文（本テストを含む）だけではその分岐を判別できない——修正前の
-// コードでも本テストは成功する。本テストは「新しい判定条件（カタログ走査）が
-// 既存の正しい CASCADE 適用を壊していない」ことの回帰であり、フォールバックへの
-// 意図しない分岐そのものを再現するものではない。
+// 限界: 限定版とフォールバック（全走査）が異なる結果を返すのは、削除対象と無関係
+// な孤立行がトランザクション内に既にある場合のみで、単一の SQL 文ではその分岐を
+// 判別できない。本テストは判定条件（カタログ走査）が正しい CASCADE 適用を壊して
+// いないことの回帰であり、フォールバックへの分岐そのものは再現しない。
 #[test]
 fn predicate_delete_cascades_correctly_for_id_reference_when_parent_has_no_key() {
     let (core, path) = new_core("fkact-id-ref-no-key-predicate-delete");
@@ -1090,18 +1074,15 @@ fn predicate_delete_cascades_correctly_for_id_reference_when_parent_has_no_key()
     );
 }
 
-// --- 同一子列に競合する複数の参照アクションが作用する場合の宣言順非依存性
-// （codex-review 指摘・PR #1138）--------------------------------------------------
+// --- 同一子列に競合する複数の参照アクションが作用する場合の宣言順非依存性 ------
 //
 // 子列 `x` が親の別々の `UNIQUE` 列（`code`・`alt_code`）をそれぞれ参照する
 // 2 つの `FOREIGN KEY`（一方 `ON DELETE SET NULL`・他方 `ON DELETE CASCADE`）を
-// 持つ場合、親行の `code` と `alt_code` が同じ値であれば、その親行の削除は
-// 両方の FK にとって「参照先が失われた」削除になる。修正前は各 FK の対象を
-// 現在の子行から順に収集・即適用していたため、宣言順で先に処理された
-// `SET NULL` が子列 `x` を `NULL` に書き換えると、後から処理される `CASCADE`
-// の走査ではその子行が対象から消え、削除されずに残っていた（宣言順で結果が
-// 変わる不具合）。本テストは `SET NULL`／`CASCADE` の宣言順を入れ替えた 2 つの
-// テーブル組で同じ最終状態（子行は削除される）になることを固定する。
+// 持つ場合、親行の `code` と `alt_code` が同じ値なら、その削除は両方の FK に
+// とって「参照先が失われた」削除になる。各 FK の対象を現在の子行から順に収集・
+// 即適用すると、先に処理された `SET NULL` が `x` を `NULL` にした時点で後続の
+// `CASCADE` の走査から子行が消え、宣言順で結果が変わる。本テストは宣言順を
+// 入れ替えた 2 つのテーブル組で同じ最終状態（子行は削除される）になることを固定する。
 fn create_competing_action_tables(core: &EngineCore, set_null_declared_first: bool) {
     let sys = ctx("sys");
     ok(
@@ -1165,15 +1146,14 @@ fn same_child_column_competing_actions_are_order_independent_of_declaration() {
     }
 }
 
-// --- 参照アクション後の CHECK 再検証は通常の書き込み経路と同じ SQLSTATE を
-// 返す（PR #1145・オーナー判断 2026-09-28・Issue #1075 との整合）------------------
+// --- 参照アクション後の CHECK 再検証は通常の書き込み経路と同じ SQLSTATE を返す ---
 //
 // `propagate_referential_actions` は書き換えた子行を
 // `constraint::enforce_row_constraints_in_txn`（`CHECK` → UNIQUE → FK 参照元側の
 // 順に検査する唯一の入口。TABLE-16・TASK-204）で再検証する。これは通常の
 // INSERT／UPDATE／UPSERT が使うのと**同一の**関数であり、`CHECK` 式評価中の
 // エラー（0 除算等）を `TenantWriteError::CheckEvaluationFailed`（`SqlSurfaceError`
-// を保持。PR #1145）として返す経路も共有する。本テストは `ON DELETE SET DEFAULT`
+// を保持）として返す経路も共有する。本テストは `ON DELETE SET DEFAULT`
 // が書き換えた列に依存する `CHECK` が評価エラー（0 除算）になる場合、参照
 // アクション経由でも `23514`（制約違反）や `XX000` ではなく、通常の式評価と
 // 同じ `22000`（`SqlSurfaceError::InvalidInput`）が返ることを固定する。
@@ -1222,19 +1202,16 @@ fn referential_action_check_evaluation_error_uses_same_sqlstate_as_normal_write_
     );
 }
 
-// --- `SET NULL`／`SET DEFAULT` が `ON DELETE CASCADE` より先に適用される場合の
-// 孫段連鎖（Cursor Bugbot 指摘・PR #1138）----------------------------------------
+// --- `SET NULL`／`SET DEFAULT` が `ON DELETE CASCADE` より先に適用される場合の孫段連鎖 ---
 //
 // 子列 `x` が親の別々の `UNIQUE` 列（`alt_code`・`code`）をそれぞれ参照する
 // 2 つの `FOREIGN KEY`（一方 `ON DELETE SET NULL`・他方 `ON DELETE CASCADE`）を
 // 持ち、`x` 自身が孫テーブルから参照される `UNIQUE` キーでもある場合。正準順
-// （子テーブル名・参照元列が同じため参照先列の辞書順でタイブレーク。
-// `"alt_code" < "code"`）で `SET NULL` が先に適用されると、修正前は後続の
-// `CASCADE` が「現在の行」（`x` が既に `NULL` になった後）を再読取りして
-// pre-image を作っていた。`NULL` は正しい参照先キーではないため、孫段の連鎖
-// 対象特定（`collect_action_targets` の `wanted_keys`）が本来の旧キー（`x` の
-// 削除前の値）を見失い、連鎖されず残った孫行が事後検証の `NO ACTION`
-// バックストップで `23503` になっていた。
+// （参照先列の辞書順。`"alt_code" < "code"`）で `SET NULL` が先に適用されても、
+// 後続の `CASCADE` が `x` が `NULL` になった後の行から pre-image を作ると、
+// 孫段の連鎖対象特定（`collect_action_targets` の `wanted_keys`）が本来の旧キー
+// を見失い、連鎖されず残った孫行が事後検証の `NO ACTION` で `23503` になる。
+// 旧キーで孫段へ連鎖することを固定する。
 #[test]
 fn set_null_applied_before_cascade_still_cascades_to_grandchildren() {
     let (core, path) = new_core("fkact-set-then-cascade-grandchild");
@@ -1293,10 +1270,10 @@ fn set_null_applied_before_cascade_still_cascades_to_grandchildren() {
 
 // `SET NULL`／`SET DEFAULT`／`ON UPDATE CASCADE`（read-merge-write で子行を
 // 書き換える経路。`constraint::apply_referential_action`）が、書き換えた
-// 子行の永続キー索引（Issue #1071）を同期しないまま孫段の `NO ACTION`
+// 子行の永続キー索引を同期しないまま孫段の `NO ACTION`
 // 事後検証（`enforce_referencing_rows_in_txn`）へ進むと、索引に旧キーが
 // 残留し「参照先はまだ存在する」と誤判定して本来 `23503` になるべき更新が
-// 素通りしてしまう（fail-open）懸念（PR #1146 codex-review 指摘）。
+// 素通りしてしまう（fail-open）懸念がある。
 // `propagate_referential_actions` は `ColumnsUpdated` な子行 id を
 // `pending_validation` へ蓄積し、全 FK 適用後に
 // `enforce_row_constraints_in_txn`（内部で `sync_rows_in_txn` を先頭に呼ぶ）
