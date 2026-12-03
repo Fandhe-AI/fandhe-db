@@ -85,6 +85,13 @@ fn prepare(s: &Storage) {
         .expect("uy");
 }
 
+/// 実行者 `tenant` の文脈で索引を作る（SQL 表層の `CREATE INDEX` と同じく実行者の文脈キーを渡す。#3865）。
+fn create_index_as(s: &Storage, def: &IndexDef, tenant: &str) {
+    s.create_index_bound(def, &[], None, None, Some(&key(tenant)))
+        .map_err(|_| ())
+        .expect("create index as executor");
+}
+
 fn fill(s: &Storage) {
     s.replace_materialized_view_entities(
         "mv",
@@ -336,12 +343,12 @@ fn drop_index_removes_only_that_index_from_every_context() {
         let entries = decode_entries(v).expect("decode");
         assert!(!entries.contains_key("ux"), "DROP 直後の状態に ux が無い");
     }
-    // 同名・同列で作り直すと、全文脈の走査が成功するので全文脈が有効になる（Issue #3862）。
-    // 古い状態を引き継いだのではなく、走査の結果として記録される。
-    s.create_index(&unique_index("ux", "mv", &["label"]))
-        .expect("recreate");
-    for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "ux", t), UniqueValidity::Valid);
+    // 同名・同列で作り直すと、実行者（alice）の文脈だけが有効になる（Issue #3865）。bob・carol は
+    // DROP で消えた古い状態を引き継がず、欠落のまま無効（#3858 の不変条件）。
+    create_index_as(&s, &unique_index("ux", "mv", &["label"]), "alice");
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Valid);
+    for t in ["bob", "carol"] {
+        assert_eq!(read(&s, "ux", t), UniqueValidity::Invalid, "{t}");
     }
     s.drop_index("ux").expect("drop ux");
     s.drop_index("uy").expect("drop uy");
@@ -360,11 +367,11 @@ fn drop_materialized_view_and_cascade_remove_all_state() {
     fill(&s);
     // 宣言が無い間の実体の書き込みは状態を作らない。
     assert!(raw(&s).is_empty());
-    // 索引を作ると、全文脈の走査が成功して全文脈が有効になる。
-    s.create_index(&unique_index("ux", "mv", &["label"]))
-        .expect("ux");
-    for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "ux", t), UniqueValidity::Valid);
+    // 索引を作ると、実行者（alice）の文脈だけが有効になる（Issue #3865）。
+    create_index_as(&s, &unique_index("ux", "mv", &["label"]), "alice");
+    assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Valid);
+    for t in ["bob", "carol"] {
+        assert_eq!(read(&s, "ux", t), UniqueValidity::Invalid, "{t}");
     }
     // 基表の DROP TABLE ... CASCADE による連鎖削除でも消える。
     s.drop_tables(&["base".to_string()], false, DropBehavior::Cascade)
@@ -477,22 +484,24 @@ fn only_eligible_declarations_are_recorded() {
 fn create_unique_index_prunes_stale_and_survives_corrupt_values() {
     let (_g, s) = setup("uv-prune");
     // 壊れた値・現在の宣言に無いエントリ・列リストが食い違うエントリがあっても、
-    // CREATE UNIQUE INDEX は論理エラーにならず、新しい索引だけが（既存の一致するものと共に）有効になる。
+    // CREATE UNIQUE INDEX は論理エラーにならず、実行者（alice）の文脈だけで新しい索引が（既存の一致する
+    // ものと共に）有効になる。他文脈（bob・carol）の値は壊れていても触れない（Issue #3865）。
     put_raw(&s, "alice", &[1, 255]);
     let mut entries = Entries::new();
     entries.insert("ghost".to_string(), vec!["label".to_string()]);
     entries.insert("ux".to_string(), vec!["n".to_string()]);
     put_raw(&s, "bob", &encode_entries(&entries).expect("enc"));
-    s.create_index(&unique_index("uz", "mv", &["label", "n"]))
-        .expect("uz");
-    for t in ["alice", "bob", "carol"] {
-        assert_eq!(read(&s, "uz", t), UniqueValidity::Valid, "{t}");
+    let bob_before = raw_of(&s, "bob");
+    create_index_as(&s, &unique_index("uz", "mv", &["label", "n"]), "alice");
+    assert_eq!(read(&s, "uz", "alice"), UniqueValidity::Valid);
+    for t in ["bob", "carol"] {
+        assert_eq!(read(&s, "uz", t), UniqueValidity::Invalid, "{t}");
     }
     assert_eq!(read(&s, "ux", "alice"), UniqueValidity::Invalid);
-    assert_eq!(read(&s, "ux", "bob"), UniqueValidity::Invalid);
-    let bob = decode_entries(&raw_of(&s, "bob").expect("bob")).expect("decode");
+    assert_eq!(raw_of(&s, "bob"), bob_before, "bob の値は触れられない");
+    let alice = decode_entries(&raw_of(&s, "alice").expect("alice")).expect("decode");
     assert_eq!(
-        bob.keys().map(String::as_str).collect::<Vec<_>>(),
+        alice.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["uz"]
     );
 }

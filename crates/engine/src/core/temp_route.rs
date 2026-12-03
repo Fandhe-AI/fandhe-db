@@ -1818,7 +1818,7 @@ impl EngineCore {
                     .storage
                     .relation_name_exists(stmt.name())
                     .map_err(|_| internal())?;
-                let outcome = crate::sql::ddl::execute_create_index(&core.storage, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(&core.storage, ctx, stmt)?;
                 // 確定後に容量上限を検査し、超過なら今回作った索引を戻して `54000`（DDL も上限を
                 // 迂回させない）。既存索引への no-op 成功では何も戻さない。
                 if !existed {

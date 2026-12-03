@@ -867,14 +867,16 @@ fn enforce_unique_rows(
     Ok(())
 }
 
-/// 既存の全文脈の実体のいずれかが、列位置 `set` の一意性に違反するか（`CREATE UNIQUE INDEX`
-/// 時の走査）。文脈ごとに独立して判定する（行表は文脈キー順に並ぶためキーが変わるたびに集合を
-/// リセットする）。文脈数・文脈ごとの行数は上限で頭打ちにし、超過は `CorruptSchema`。
-fn existing_entities_violate_unique_in_txn(
+/// 実行者の文脈（`key`）の実体が、列位置 `set` の一意性に違反するか（`CREATE UNIQUE INDEX` 時の走査）。
+/// 行表を実行者のキー範囲 `(key, 0)..=(key, u64::MAX)` だけで読み、他文脈の行・文脈数には触れない
+/// （他テナントの実体の内容・量・破損を実行者の成否・所要時間に出さない。#3865）。
+/// 行数は上限で頭打ちにし、超過・decode 失敗は `CorruptSchema`。
+fn executor_entity_violates_unique_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
     columns: &[ColumnDef],
     set: &[usize],
+    key: &ContextKey,
 ) -> Result<bool> {
     let schema = TableSchema::new(name.to_string(), columns.to_vec());
     let table_name = matview_rows_table_name(name);
@@ -885,24 +887,14 @@ fn existing_entities_violate_unique_in_txn(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let mut current: Option<Vec<u8>> = None;
-    let mut contexts = 0usize;
     let mut in_context = 0usize;
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    for entry in rows_table.iter()? {
+    let lo = (key.as_bytes(), 0u64);
+    let hi = (key.as_bytes(), u64::MAX);
+    for entry in rows_table.range::<(&[u8], u64)>(lo..=hi)? {
         // Issue #3314: 既存実体の走査中も文の期限・切断検出を確認する（commit 前の `Err`）。
         crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
-        let (k, v) = entry?;
-        let (ctx, _) = k.value();
-        if current.as_deref() != Some(ctx) {
-            contexts += 1;
-            if contexts > MAX_MATVIEW_CONTEXTS {
-                return Err(corrupt("too many materialized view entities"));
-            }
-            current = Some(ctx.to_vec());
-            in_context = 0;
-            seen.clear();
-        }
+        let (_, v) = entry?;
         in_context += 1;
         if in_context > MAX_RESULT_ROWS_HARD_CAP {
             return Err(corrupt("materialized view entity row count out of range"));
@@ -910,8 +902,8 @@ fn existing_entities_violate_unique_in_txn(
         let decoded = row_codec::decode_row(&schema, v.value())
             .map_err(|_| corrupt("materialized view entity row is corrupt"))?;
         match crate::constraint::unique_key_from_values(set, &decoded.values) {
-            Ok(Some(key)) => {
-                if !seen.insert(key) {
+            Ok(Some(k)) => {
+                if !seen.insert(k) {
                     return Ok(true);
                 }
             }
@@ -930,12 +922,17 @@ fn existing_entities_violate_unique_in_txn(
 /// （`IndexKindMismatch`。TABLE-42 (6)）→ 列の存在（matview に暗黙の `id` 列は無い。
 /// `ColumnNotFound`）→ スカラー索引化できる型（`IndexKindMismatch`）→ 照合の可否
 /// （`IndexCollationNotSupported`）→ UNIQUE の列型（`IndexKindMismatch`）→ 件数上限
-/// （`IndexLimitExceeded`）→ UNIQUE なら既存の全文脈の実体の重複走査（`UniqueConstraintViolation`）
-/// → 保存 → 走査した全文脈の有効性の記録（Issue #3862）。
+/// （`IndexLimitExceeded`）→ UNIQUE かつ `executor` ありなら実行者の文脈の実体だけの重複走査
+/// （`UniqueConstraintViolation`）→ 保存 → 実行者の文脈の有効性の記録（Issue #3862・#3865）。
+///
+/// `executor` は実行者の文脈キー。他文脈の実体は読まず、有効性も書かない（欠落は「無効」と読まれ、
+/// 次の実体化・REFRESH が判定する）。`None` は fail-closed で、走査も記録もせず宣言だけを保存する
+/// （全文脈が無効のまま。一意性は以後の実体化・REFRESH が強制する）。
 pub(crate) fn create_matview_index_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &IndexDef,
     encoded: &[u8],
+    executor: Option<&ContextKey>,
 ) -> Result<()> {
     let mv = load_def_in_txn(write_txn, &def.table)?
         .ok_or_else(|| CatalogError::ViewNotFound(def.table.clone()))?;
@@ -995,22 +992,25 @@ pub(crate) fn create_matview_index_in_txn(
             ));
         }
     }
-    if def.unique
-        && existing_entities_violate_unique_in_txn(write_txn, &def.table, &mv.columns, &positions)?
-    {
-        return Err(CatalogError::UniqueConstraintViolation);
+    if let (true, Some(key)) = (def.unique, executor) {
+        if executor_entity_violates_unique_in_txn(
+            write_txn,
+            &def.table,
+            &mv.columns,
+            &positions,
+            key,
+        )? {
+            return Err(CatalogError::UniqueConstraintViolation);
+        }
     }
     {
         let mut table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
         table.insert(def.name.as_str(), encoded)?;
     }
-    if def.unique {
-        // 全文脈の走査が成功した（違反なし）ので、実体メタを持つ全文脈でこの索引を有効にする
-        // （Issue #3862。#3865 が走査と記録を実行者の文脈に縮める）。
+    if let (true, Some(key)) = (def.unique, executor) {
+        // 実行者の文脈の走査が成功した（違反なし）ので、その文脈だけでこの索引を有効にする。
         let current = matview_unique_index_defs_in_txn(write_txn, &def.table)?;
-        unique_validity::mark_index_valid_for_materialized_contexts_in_txn(
-            write_txn, def, &current,
-        )?;
+        unique_validity::mark_index_valid_for_context_in_txn(write_txn, def, &current, key)?;
     }
     Ok(())
 }

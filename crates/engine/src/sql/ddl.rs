@@ -19,12 +19,14 @@
 //! 認証成功後に 1 回だけ付与する。テナント境界とは別軸の権限で（テーブル・カタログは
 //! 全テナント共有）、RLS の判定を変更しない。
 
+use crate::catalog::materialized::ContextKey;
 use crate::catalog::privilege::owner::OwnerGate;
 use crate::catalog::sequence::AlterSequenceError;
 use crate::catalog::{
     AlterApply, AlterCheckError, CascadedObject, CatalogError, ColumnDef, ColumnDefault,
     ColumnType, CreateIndexError, IndexDef, IndexKind, TableSchema, MAX_COLUMN_DEFAULT_LEN,
 };
+use crate::policy::PolicyContext;
 use crate::schema_limits::SchemaLimits;
 use crate::sql::allowlist::AlterSequenceAction;
 use crate::sql::allowlist::{
@@ -4377,6 +4379,7 @@ impl DropIndexOutcome {
 /// （`validate_create_index_tokens`）はカタログを一切照会していない。
 pub(crate) fn execute_create_index(
     storage: &Storage,
+    ctx: &PolicyContext,
     validated: &ValidatedCreateIndex,
 ) -> Result<CreateIndexOutcome, SqlSurfaceError> {
     let def = build_create_index_def(validated)?;
@@ -4390,6 +4393,7 @@ pub(crate) fn execute_create_index(
             validated.expression_keys(),
             validated.predicate(),
             validated.hnsw_family(),
+            Some(&ContextKey::from_context(ctx)),
         ),
         validated,
     )
@@ -4400,6 +4404,7 @@ pub(crate) fn execute_create_index(
 /// 索引の構築ループ（既存行の走査）の期限は、呼び出し元が張る文の期限（`crate::interrupt`）が担う。
 pub(crate) fn execute_create_index_in_txn(
     write_txn: &redb::WriteTransaction,
+    ctx: &PolicyContext,
     validated: &ValidatedCreateIndex,
 ) -> Result<CreateIndexOutcome, SqlSurfaceError> {
     let def = build_create_index_def(validated)?;
@@ -4410,6 +4415,7 @@ pub(crate) fn execute_create_index_in_txn(
             validated.expression_keys(),
             validated.predicate(),
             validated.hnsw_family(),
+            Some(&ContextKey::from_context(ctx)),
         ),
         validated,
     )
@@ -5938,7 +5944,8 @@ mod tests {
             hnsw_options: None,
             hnsw_family: None,
         };
-        execute_create_index(&storage, &index).expect("create index");
+        execute_create_index(&storage, &PolicyContext::new("t").expect("ctx"), &index)
+            .expect("create index");
         let snapshot = |storage: &Storage| {
             use redb::ReadableDatabase;
             let read = storage.db().begin_read().expect("read");
@@ -5951,7 +5958,8 @@ mod tests {
         execute_create_table(&storage, &validated, &SchemaLimits::default()).expect("noop table");
         validated.table_name = "i".to_string();
         execute_create_table(&storage, &validated, &SchemaLimits::default()).expect("noop name");
-        execute_create_index(&storage, &index).expect("noop index");
+        execute_create_index(&storage, &PolicyContext::new("t").expect("ctx"), &index)
+            .expect("noop index");
         assert_eq!(before, snapshot(&storage));
     }
 
