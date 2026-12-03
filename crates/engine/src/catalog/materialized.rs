@@ -21,6 +21,9 @@
 //! 別表の永続状態として持つ（[`unique_validity`]。Issue #3858）。メタの全削除・文脈単位の実体の書き込み・DROP INDEX が
 //! 同じ txn で消去し、状態が実体・宣言より長生きしない。欠落・破損はすべて無効と読む（fail-closed）。
 //!
+//! 実体化待ちの印: 他文脈の実体化ジョブの起点になる耐久的な記録を、別表の永続状態として持つ
+//! （[`materialization_marks`]。Issue #3939）。読み取り（[`read_materialized_view_in`]）は印を参照しない。
+//!
 //! テナント境界（P0）: 実体の読み取りは、渡された `&PolicyContext` から導いたキーに完全一致する実体だけを返す。
 //! 「全文脈を読む」API は作らない。キーには許可可視性の集合も含め、`Public` のみの文脈が `Private` 込みで評価された
 //! 実体を読む経路を塞ぐ。実体のない文脈は `Ok(None)` で、他テナントの有無・件数は観測できない。
@@ -44,6 +47,7 @@ use crate::storage::read_source::ReadSource;
 use crate::storage::Visibility;
 
 pub(crate) mod lineage;
+pub(crate) mod materialization_marks;
 pub(crate) mod unique_validity;
 
 use lineage::{MatviewLineage, FORMAT_V1, FORMAT_V2};
@@ -123,6 +127,17 @@ impl ContextKey {
 
     fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// 永続状態（実体化待ちの印の鍵）に保存したバイト列から、形式だけを検査して復元する。
+    /// 版・可視性フラグ（0〜3）・長さの上限を確かめ、バイト列を保持するだけで `PolicyContext` へは変換しない
+    /// （印の鍵から文脈を作る部品は作らない。Issue #3939）。
+    fn from_stored_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&version, rest) = bytes.split_first()?;
+        let (&flags, _tenant) = rest.split_first()?;
+        let max = 2usize.saturating_add(usize::from(crate::storage::MAX_TENANT_ID_LEN));
+        (version == CONTEXT_KEY_VERSION && flags <= 3 && bytes.len() <= max)
+            .then(|| Self(bytes.to_vec()))
     }
 }
 
