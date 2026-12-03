@@ -26,6 +26,7 @@ mod sql3776_txn_explain_cte;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql38_set_transaction;
+mod sql3982_txn_dropped_insert_select_triggers;
 mod sql69_savepoint_syntax;
 mod sql69_txn_aliases;
 mod sql70_raise_notice;

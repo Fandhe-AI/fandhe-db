@@ -2843,3 +2843,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 本番からの呼び出しは無い（実行器は #3941）。設計記録は `matview-materialization-boundary.md` の 3.4・3.8 の「実装の記録（Issue #3940）」。
 - 新設テストは `core/matview_job_tests.rs`（3 テナント・再確認 4 条件・版の比較・縮小・列の不一致・行数上限・中断の抑止・SCHEMA 配下・commit 記録の `40001`）と、`catalog/materialized` 配下の入れ替え・点読みの単体テスト。
 - 対象外: 実行器は #3941、起動時の再開は #3942、REFRESH の版の打ち直しは #3943、CREATE の結線は #3944・#3945、掃除は #3946〜#3950。
+
+## Issue #3982（`dropped` の Tx の `INSERT`・`INSERT ... SELECT` のトリガ発火の中断・世代キャッシュ・束縛ロール・wire の固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3982_cancel.rs`（文 5 形 × 簡易・拡張の確認点・poll・期限切れの全位置の掃引と基準の世界との一致）・`sql3982_roles.rs`（束縛ロールの行列・RLS・同じ Tx の `REVOKE`）・`sql3982_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`（`INSERT ... SELECT`・拡張クエリ・3 テナント）。設計記録は `explicit-transaction.md` の「#3982 の実装記録」。
+- 対象外: `check_post_ddl_triggers` の撤去は #3983、`EXPLAIN ANALYZE INSERT` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。

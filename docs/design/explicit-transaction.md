@@ -4102,3 +4102,30 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - テスト: `sql3981_merge_triggers.rs` を新設。`sql3736` の `tracked: #3692` の 3 件は、発火の比較 2 件（WHEN 句のイベント別・部分クエリの元）と、`RETURNING` 付きの拡張クエリの拒否の固定 1 件（`intentional:`）へ書き換えた。`sql3772` の起点へ `MERGE` の 3 形（UPDATE・DELETE・INSERT）を足した。
 - PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
 - **対象外**: `check_post_ddl_triggers` の関数・呼び出しの撤去と `reject_referential_child_triggers_interruptible` の撤去は #3983、`EXPLAIN ANALYZE MERGE` は #3694、ビュー対象・ビューの元・列挙外の部分クエリの元は #3691、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。`RETURNING` 付き・参照アクションの子表の文トリガの結線は DDL の有無によらない既存の意図的な拒否（上記の設計記録）。AFTER ROW の発火時期の PG17 との差は `sql-merge.md` §11 の「対応しない」。
+
+## #3982 の実装記録（`dropped` の Tx の `INSERT`・`INSERT ... SELECT` のトリガ発火の中断・世代キャッシュ・束縛ロール・wire の固定。SQL-80・TABLE-45 のポインタ。親 #3692）
+
+- **位置づけ**: #3770・#3771 の「対象外」（中断・世代キャッシュ・束縛ロール・wire の補強。受け皿 #3692）を消化する。テストと設計記録だけを足し、実装（`crates/engine/src`）は変えていない。
+- **棚卸し**（既存の固定と、本 Issue で足した差分）:
+  - 発火の行列・巻き戻し・失敗・子表 CASCADE・オラクル一致: `sql3770`・`sql3771`（3 種の DROP × BEFORE・AFTER × ROW・STATEMENT、`DO UPDATE`、NEW の書き換え、ROLLBACK・SAVEPOINT）が固定済み。重複を避け、発火の行列は足していない。
+  - 中断: `sql3772_tenants_rewind_cancel` の `dropped-insert` は `INSERT ... SELECT`・簡易クエリ・AFTER ROW・単一のトリガの組だけだった。`sql3982_cancel.rs` で文 5 形（`VALUES`・`SELECT`・各 `DO UPDATE`・`DO UPDATE` が子表の行トリガへ波及する形）× 簡易・拡張 × 全トリガ種別（BEFORE・AFTER × ROW・STATEMENT、NEW の書き換え、UPDATE の行トリガ）へ広げた。
+  - 世代キャッシュ（V4）: `sql3737_arena_cache_reuse`・`sql3977_cache_reuse` は UPDATE・DELETE・MERGE 起点だった。`sql3982_cache_reuse.rs` で `INSERT` 起点を固定した。
+  - 束縛ロール（V2）: `sql3737_sessions_and_roles`・`sql3977_roles` は UPDATE・DELETE・MERGE 起点だった。`sql3982_roles.rs` で `INSERT` 起点を固定した。
+  - wire: `sql3770` の wire テストは `INSERT ... VALUES`・簡易・alice と bob だけだった。`sql3982_txn_dropped_insert_select_triggers.rs` で `INSERT ... SELECT`（`DO UPDATE` を含む）・拡張クエリ・carol・公開表 `audit` の行の不可視を固定した。
+- **中断の実測**（`dropped` の Tx の較正値。確認点の総数 / poll の総数）:
+  - 簡易: `VALUES` 42 / 1、`SELECT` 61 / 1、`VALUES` の `DO UPDATE` 65 / 8、`SELECT` の `DO UPDATE` 69 / 8、子表へ波及する形 44 / 15。元が 1,100 行の `SELECT` は 1161 / 2（確認点は行ごとに増え、poll は行数に依らない）。
+  - 基準の世界（DROP を先に確定。DDL を積まない Tx）は同じ形で簡易 41・60・64・68・43、元が大きい形で 1160（poll は同じ）。DDL を積んだ Tx の確認点は簡易で 1、拡張で 5 多い（計画・世代の再照合の段）。poll の総数・受理時の結果は一致する。
+  - どの位置（確認点 0..総数、poll 1..総数、既に過ぎた期限）でも `57014`（確認点・期限は `statement timeout`、poll は `user request`）。部分適用（対象表・監査行・子表・親表・台帳）は残らず、`ROLLBACK TO` で復帰し、同じ operation id の再送が台帳の `23505` にならず通常どおり適用される。他テナント（bob・carol）の公開表の行・監査行は変わらない。
+  - **拡張クエリの差**: DDL を積んだ Tx の拡張クエリは、Parse の段（世代の再照合）の確認点・poll で止まると Tx が `InTransaction` のまま残る（何も適用されない。簡易クエリは常に `Failed`）。基準の世界は `Failed`。57014 の文言の種類は一致し、fail-closed のまま（部分適用なし）。差は `sql3982_cancel.rs` が件数（6 位置）で固定する。
+- **世代キャッシュの固定**: `INSERT` 4 形で、ROLLBACK・`ROLLBACK TO` + COMMIT の後に同じ世代を再利用する別の書き込みを COMMIT しても、取り消した行・並び・トリガが書いた行（`va`）が KNN の順位に出ない。同じ Tx で作った表のスキーマ・行は、別セッションが作った同名の表へ漏れず、Tx を一度も流さない世界と完全一致する。bob（別順位のベクトル）・carol（行なし）の順位は常に確定済みのまま。
+- **束縛ロールの実測**（簡易・拡張 × 基準・DROP を積んだ Tx。他テナントの有無で不変）:
+  - 運用者・所有者・初期ロールの全権限（DDL 権限の有無を問わず）: 受理。受理時の `s.t`・`audit` の読みは基準と一致。
+  - ACL の対象 `rb` に全権限を付与: 簡易は受理。拡張は DDL 済みの Tx で固定文言の `0A000`（#3744・#3818 の意図的な拒否。基準より広く通らない）。
+  - 権限不足（`s.t` の INSERT なし・元の SELECT なし・UPDATE なし・確定済みの `REVOKE`・付与なし）: DROP の有無によらず `42501`（固定文言。名前・件数を含まない）。簡易は `Failed`、拡張は Bind の段で止まり `InTransaction`。`s` の USAGE も無い主体の簡易クエリだけ関係名を含まない `permission denied`。トリガ本体の `audit` への INSERT の権限不足（invoker の権限）は実行で起きるため拡張も `Failed`、DROP を積んだ Tx の拡張は `0A000`。
+  - RLS（`s.t` に INSERT の `WITH CHECK` と SELECT のポリシー）: 通る行は受理、通らない行は基準と同じ `42501`（`new row violates row-level security policy`）。所有者相当も RLS を迂回しない。
+  - 同じ Tx の `REVOKE`: 公開表 `audit` への `REVOKE` の後の主体の文は guarded で固定文言の `0A000`（基準は `42501`）。`s` の中の表への `REVOKE` は、表の DDL の後は DDL の段で `0A000` になり Tx が `Failed`（主体の文へ届かない）。どちらも古い権限で通らない。ACL の対象は自分で DROP を積めない（`42501`）。
+- **変異確認**（コミットしない。確認後に `src` を原本へ戻した）: `SqlArenaCache::lookup` の世代の一致判定を常に真にすると、`sql3982_cache_reuse` の ROLLBACK・`ROLLBACK TO` の 2 件が落ちる。
+- **注記**: `0A000` を含む固定には `docs/design/rejection-pin-annotation.md` の D2 書式で `// intentional: docs/design/explicit-transaction.md`（束縛ロールの行列）・`// tracked: #3713`（同じ Tx の `REVOKE`）を付けた。
+- テスト: `sql_t40_up` 束ね先の `sql3982_cancel.rs`・`sql3982_cache_reuse.rs`・`sql3982_roles.rs`・`sql3982_common.rs`、`wire_proto` 束ね先の `sql3982_txn_dropped_insert_select_triggers.rs`。
+- PG17 実機の再照合: 未実施（手動ツール `scripts/pg17_compare/txn_ddl/`。親 #3692）。
+- **対象外**: `check_post_ddl_triggers` の関数・呼び出しの撤去は #3983、`EXPLAIN ANALYZE INSERT` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713、HNSW・スカラー索引のキャッシュは opt-in の core が要るため対象外（#3737・#3977 と同じ）。
