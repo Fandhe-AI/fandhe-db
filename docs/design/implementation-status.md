@@ -2551,8 +2551,6 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 
 - ステータス: Proposed（オーナーの承認は #3632 で行う。実装 Issue は承認後に起票）。
 - 内容: 現状の整理、同期応答と別の境界の分離、非観測の契約、旧実体の掃除、Tx 内の経路の棚卸し、受理を広げる順序、#3730 案 A との整合、未決事項、実装 Issue の分割案。
-- spec の確認: TABLE-42 を確認した。食い違いの可能性は 1 項目（実体化の時点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
-
 - spec の確認: TABLE-42 を確認した。食い違いの可能性は 2 項目（実体化の時点の項、更新待ちの文脈が旧実体を返す点と世代で実体を分ける点の項）で、spec リポ側の課題として設計記録の 9 節に項目名だけを挙げた。
 
 **Issue #3851（refactor(engine): CREATE TABLE ... AS の実行本体を共有 write txn 版と autocommit の包みに分ける。親 #3729。SQL-52・SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3851 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
