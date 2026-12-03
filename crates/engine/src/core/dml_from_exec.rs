@@ -15,7 +15,7 @@
 //! 作らない。エラー文言には入力された名前と固定文言だけを含め、他テナントの情報を含めない。
 //!
 //! スキーマの読み取り元（Issue #3718）: 通常は確定済みスナップショット。DDL を積んだ明示 Tx の `UPDATE ... FROM` の
-//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。`UPDATE ... FROM`・`DELETE ... USING` の Describe は重ね見（Issue #3827・#3828）。EXPLAIN・一時コアは従来のまま）。
+//! 実行だけは共有 write txn から読む（[`dml_from_schemas_in`]。`UPDATE ... FROM`・`DELETE ... USING` の Describe は重ね見（Issue #3827・#3828）。EXPLAIN は Issue #3777 で同じ write txn から計画する。一時コアは従来のまま）。
 //!
 //! 呼び出し元: `core.rs` の明示トランザクション腕・Describe 腕の `ParsedSql::UpdateFrom`／`DeleteUsing`。
 
@@ -262,7 +262,7 @@ impl EngineCore {
 
     /// [`Self::plan_update_from_stmt`] の、共有 write txn からスキーマを読む版（Issue #3718）。DDL を積んだ明示 Tx
     /// 専用で、同じ Tx で作った表・足した列を束縛できる。束縛・変換の中身は共通。
-    fn plan_update_from_stmt_in_writer(
+    pub(super) fn plan_update_from_stmt_in_writer(
         write_txn: &redb::WriteTransaction,
         stmt: &ValidatedUpdateFrom,
         udfs: &UdfRegistry,
@@ -284,7 +284,7 @@ impl EngineCore {
 
     /// [`Self::plan_delete_using_stmt`] の、共有 write txn からスキーマを読む版（Issue #3735）。DDL を積んだ明示 Tx
     /// 専用で、同じ Tx で作った表・足した列を束縛できる。束縛・変換の中身は共通。
-    fn plan_delete_using_stmt_in_writer(
+    pub(super) fn plan_delete_using_stmt_in_writer(
         write_txn: &redb::WriteTransaction,
         stmt: &ValidatedDeleteUsing,
         udfs: &UdfRegistry,

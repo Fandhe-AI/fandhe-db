@@ -97,14 +97,10 @@ impl EngineCore {
         schema_txn: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, SqlSurfaceError> {
         let udfs = session.udfs();
-        // 結合形・`MERGE` は独自の read txn（確定済みカタログ）を開くため、DDL を積んだ Tx では未結線
-        // （受け皿は #3533。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
-        if schema_txn.is_some()
-            && matches!(
-                explain,
-                ExplainDml::UpdateFrom(_) | ExplainDml::DeleteUsing(_) | ExplainDml::Merge(_)
-            )
-        {
+        // `MERGE` は独自の read txn（確定済みカタログ）を開くため、DDL を積んだ Tx では未結線
+        // （受け皿は #3778。入口の許可リストが先に拒否するが、多重防御として fail-closed にする）。
+        // 結合形は Issue #3777 で write txn から計画・束縛する。
+        if schema_txn.is_some() && matches!(explain, ExplainDml::Merge(_)) {
             return Err(SqlSurfaceError::transaction_feature_not_supported(
                 "this statement is not supported after DDL inside a transaction block yet",
             ));
@@ -146,6 +142,17 @@ impl EngineCore {
                 }
             }
             ExplainDml::UpdateFrom(stmt) => {
+                if let Some(w) = schema_txn {
+                    let plan = Self::plan_update_from_stmt_in_writer(w, stmt, udfs)?;
+                    return self.joined_explain_outcome(
+                        w,
+                        &plan,
+                        Some(stmt.assignments.len()),
+                        stmt.returning.is_some(),
+                        stmt.operation_id().is_some(),
+                        udfs,
+                    );
+                }
                 let (plan, read_txn) = self.plan_update_from_stmt_with_txn(stmt, udfs)?;
                 return self.joined_explain_outcome(
                     &read_txn,
@@ -158,6 +165,17 @@ impl EngineCore {
             }
             ExplainDml::Merge(stmt) => return self.merge_explain_outcome(session, stmt),
             ExplainDml::DeleteUsing(stmt) => {
+                if let Some(w) = schema_txn {
+                    let plan = Self::plan_delete_using_stmt_in_writer(w, stmt, udfs)?;
+                    return self.joined_explain_outcome(
+                        w,
+                        &plan,
+                        None,
+                        stmt.returning.is_some(),
+                        stmt.operation_id().is_some(),
+                        udfs,
+                    );
+                }
                 let (plan, read_txn) = self.plan_delete_using_stmt_with_txn(stmt, udfs)?;
                 return self.joined_explain_outcome(
                     &read_txn,
@@ -176,9 +194,9 @@ impl EngineCore {
     /// 結合形 DML の木を組む（Issue #3293）。実行時と同じ順序（束縛・変換 → 走査前の形検証・キー型クラス →
     /// source 走査の束縛）で検証するため、拒否の `wire_code` は実行と一致する。読むのはスキーマと GIN 宣言だけで、
     /// 行・台帳・writer・世代には触れない。`read_txn` は束縛に使ったスナップショット。
-    fn joined_explain_outcome(
+    fn joined_explain_outcome<R: crate::storage::read_source::ReadSource>(
         &self,
-        read_txn: &redb::ReadTransaction,
+        read_txn: &R,
         plan: &crate::sql::join::dml::JoinedDmlPlan,
         assignments: Option<usize>,
         has_returning: bool,
