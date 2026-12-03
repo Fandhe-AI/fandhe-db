@@ -1567,6 +1567,10 @@ fn delete_context_entity_in_txn(
 /// 評価・再確認と同じ write txn で呼び、commit・破棄は呼び出し元が担う。
 /// 旧レイアウトが「帰属待ちの状態」のとき（[`legacy_layout_pending_in`]）は、書かずに固定文言の `CorruptSchema`
 /// （他の全文脈の旧実体を読めなくしない）。世代 0・定義なしも `CorruptSchema`（書く前に判定する）。
+///
+/// 注意: `Err` を返した時点で、旧実体の削除が txn に残っていることがある（削除の後の検査・符号化・一意性の
+/// 失敗）。呼び出し元は `Err` では必ず txn を破棄する。REFRESH の他文脈のように
+/// [`is_context_local_failure`] を「飛ばしてよい」と扱って commit に進むと、旧実体の削除だけが確定する。
 pub(crate) fn replace_context_entity_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &MaterializedViewDef,

@@ -16,7 +16,10 @@ use crate::catalog::materialized::lineage::{store_lineage_in_txn, MatviewLineage
 use crate::catalog::materialized::materialization_marks::{
     read_mark_in, stamp_pending_mark_in_txn,
 };
-use crate::catalog::materialized::test_support::{current_rows_table, lineage_of, put_entity_raw};
+use crate::catalog::materialized::test_support::{
+    current_rows_table, lineage_of, put_entity_raw, revert_to_legacy_layout,
+    revert_to_pre_keyed_layout,
+};
 use crate::catalog::materialized::{ContextKey, MATERIALIZED_VIEWS_TABLE};
 use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::kernel::CpuScalarProvider;
@@ -61,7 +64,18 @@ fn seed(storage: &Storage, tenant: &str, id: u64, body: &str) {
 /// `injected` の文脈を実体化対象にした core（`None` は注入なし）。各テナントに private 行を 1 件ずつ置く。
 fn new_core_with(label: &str, injected: Option<&[&str]>) -> (EngineCore, CleanupGuard) {
     let path = unique_db_path(label);
-    let storage = Storage::open(&path).expect("open storage");
+    let storage = seeded_storage(&path);
+    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
+    let core = match injected {
+        Some(list) => core.with_materialization_contexts(list.iter().map(|t| ctx(t)).collect()),
+        None => core,
+    };
+    (core, CleanupGuard(path))
+}
+
+/// 基表 `docs`・`other` と、各テナントの private 行 1 件を持つ storage。
+fn seeded_storage(path: &std::path::Path) -> Storage {
+    let storage = Storage::open(path).expect("open storage");
     storage
         .create_table(&TableSchema::new(
             "docs",
@@ -83,12 +97,7 @@ fn new_core_with(label: &str, injected: Option<&[&str]>) -> (EngineCore, Cleanup
     seed(&storage, "alice", 1, "a1");
     seed(&storage, "bob", 2, "b1");
     seed(&storage, "carol", 3, "c1");
-    let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider));
-    let core = match injected {
-        Some(list) => core.with_materialization_contexts(list.iter().map(|t| ctx(t)).collect()),
-        None => core,
-    };
-    (core, CleanupGuard(path))
+    storage
 }
 
 fn new_core(label: &str) -> (EngineCore, CleanupGuard) {
@@ -221,13 +230,25 @@ fn prepared(label: &str) -> (EngineCore, CleanupGuard, MatviewLineage) {
 /// 前後でバイト一致（SELECT の結果だけで判定しない）。alice の印は消え、表世代が 1 進む。
 #[test]
 fn materializes_only_the_target_context_and_leaves_other_tenants_byte_identical() {
-    let (core, _g, lineage) = prepared("job-3t");
+    let (core, _g) = new_core("job-3t");
+    run_ok(&core, "alice", MV);
+    // UNIQUE 索引を宣言して全文脈を再実体化し、3 文脈とも一意性の有効性の記録を持たせる。
+    run_ok(&core, "alice", "CREATE UNIQUE INDEX mv_body ON mv (body)");
+    run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    seed(&core.storage, "alice", 10, "a2");
+    let lineage = lineage_of(&core.storage, "mv");
     for t in TENANTS {
         stamp(&core, "mv", t);
     }
     let before_bob = raw_state(&core, "mv", "bob");
     let before_carol = raw_state(&core, "mv", "carol");
-    assert!(!before_bob.0.is_empty() && !before_bob.1.is_empty() && !before_bob.2.is_empty());
+    for before in [&before_bob, &before_carol] {
+        assert!(
+            !before.0.is_empty() && !before.1.is_empty() && !before.2.is_empty(),
+            "meta, rows and marks must exist"
+        );
+        assert!(!before.3.is_empty(), "unique validity must exist");
+    }
     let before_sel = (select(&core, "bob"), select(&core, "carol"));
     let a_before = select(&core, "alice");
     assert!(!a_before.contains("a2"), "{a_before}");
@@ -250,6 +271,10 @@ fn materializes_only_the_target_context_and_leaves_other_tenants_byte_identical(
     assert!(!mark_exists(&core, "mv", lineage.generation, "alice"));
     assert!(mark_exists(&core, "mv", lineage.generation, "bob"));
     assert!(mark_exists(&core, "mv", lineage.generation, "carol"));
+    assert!(
+        !raw_state(&core, "mv", "alice").3.is_empty(),
+        "the replaced context records its own validity again"
+    );
     let gen_after = core.storage.table_generation("mv").expect("generation");
     assert_eq!(gen_after, gen_before + 1);
 }
@@ -324,8 +349,14 @@ fn not_populated_discards_and_removes_matching_mark() {
     run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv WITH NO DATA");
     let lineage = lineage_of(&core.storage, "mv");
     stamp(&core, "mv", "alice");
+    let gen_before = core.storage.table_generation("mv").expect("generation");
     let out = core.run_materialization_job(&job("mv", lineage, "alice"));
     assert_eq!(out, Ok(Outcome::Discarded(JobDiscard::NotPopulated)));
+    // 印を消す捨て方でも表世代は進めない。
+    assert_eq!(
+        core.storage.table_generation("mv").expect("generation"),
+        gen_before
+    );
     assert!(!mark_exists(&core, "mv", lineage.generation, "alice"));
     assert!(dump_pairs(&core, "matview_generation_entities", "alice").is_empty());
 }
@@ -400,8 +431,13 @@ fn newer_entity_version_is_not_overwritten() {
 fn absent_mark_is_discarded_without_writing() {
     let (core, _g, lineage) = prepared("job-nomark");
     let before = raw_state(&core, "mv", "alice");
+    let gen_before = core.storage.table_generation("mv").expect("generation");
     let out = core.run_materialization_job(&job("mv", lineage, "alice"));
     assert_eq!(out, Ok(Outcome::Discarded(JobDiscard::MarkAbsent)));
+    assert_eq!(
+        core.storage.table_generation("mv").expect("generation"),
+        gen_before
+    );
     assert_eq!(before, raw_state(&core, "mv", "alice"));
 }
 
@@ -544,10 +580,7 @@ fn job_commit_does_not_serialize_fail_other_tenants_transactions() {
         "bob",
         "INSERT INTO other (id, embedding, n) VALUES (1, '[1.0, 0.0]', 1) USING OPERATION_ID 'job-40001-bob'",
     );
-    assert!(
-        !matches!(r, Err(SqlSurfaceError::SerializationFailure)),
-        "{r:?}"
-    );
+    assert!(r.is_ok(), "{r:?}");
     step(&core, &mut bob_session, &mut bob_txn, "bob", "COMMIT").expect("bob commit");
 }
 
@@ -581,6 +614,126 @@ fn same_tenant_transaction_observation_is_pinned() {
     );
     assert!(
         matches!(r, Err(SqlSurfaceError::SerializationFailure)),
+        "{r:?}"
+    );
+}
+
+/// 旧レイアウトが帰属待ちの状態（定義は v2・実体は旧レイアウト・記録なし）: ジョブは書かずに
+/// `LegacyLayoutPending` で失敗にし、印と各文脈の旧実体の読み取りが残る。
+#[test]
+fn pending_legacy_layout_fails_without_writing() {
+    let (core, _g, lineage) = prepared("job-pending");
+    let rows: Vec<(PolicyContext, [Vec<Value>; 1])> =
+        [("alice", "a1"), ("bob", "b1"), ("carol", "c1")]
+            .iter()
+            .map(|(t, b)| (ctx(t), [vec![Value::Text((*b).to_string())]]))
+            .collect();
+    let entries: Vec<(&PolicyContext, &[Vec<Value>])> =
+        rows.iter().map(|(c, r)| (c, &r[..])).collect();
+    revert_to_pre_keyed_layout(&core.storage, "mv", &entries);
+    let lineage = MatviewLineage {
+        generation: lineage.generation,
+        version: lineage_of(&core.storage, "mv").version,
+    };
+    stamp(&core, "mv", "alice");
+    let before_meta = dump_pairs(&core, "matview_entities", "bob");
+    let before = select(&core, "bob");
+    assert!(before.contains("b1"), "{before}");
+    let out = core.run_materialization_job(&job("mv", lineage, "alice"));
+    assert_eq!(out, Err(JobFailure::LegacyLayoutPending));
+    assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
+    assert!(dump_pairs(&core, "matview_generation_entities", "alice").is_empty());
+    assert_eq!(before_meta, dump_pairs(&core, "matview_entities", "bob"));
+    assert_eq!(before, select(&core, "bob"));
+}
+
+/// 帰属済みの旧レイアウト（開き直しの移行後）: ジョブは対象文脈の旧メタ・旧行だけを消して世代つきの実体へ
+/// 入れ替え、他の文脈は旧レイアウトのまま自分の行を読める。
+#[test]
+fn attributed_legacy_layout_replaces_only_the_target_context() {
+    let path = unique_db_path("job-attributed");
+    let _g = CleanupGuard(path.clone());
+    {
+        let core = EngineCore::from_storage(seeded_storage(&path), Box::new(CpuScalarProvider))
+            .with_materialization_contexts(TENANTS.map(ctx).to_vec());
+        run_ok(&core, "alice", MV);
+        let rows: Vec<(PolicyContext, [Vec<Value>; 1])> =
+            [("alice", "a1"), ("bob", "b1"), ("carol", "c1")]
+                .iter()
+                .map(|(t, b)| (ctx(t), [vec![Value::Text((*b).to_string())]]))
+                .collect();
+        let entries: Vec<(&PolicyContext, &[Vec<Value>])> =
+            rows.iter().map(|(c, r)| (c, &r[..])).collect();
+        revert_to_legacy_layout(&core.storage, "mv", &entries);
+    }
+    let core = EngineCore::from_storage(
+        Storage::open(&path).expect("reopen"),
+        Box::new(CpuScalarProvider),
+    )
+    .with_materialization_contexts(TENANTS.map(ctx).to_vec());
+    seed(&core.storage, "alice", 10, "a2");
+    let lineage = lineage_of(&core.storage, "mv");
+    assert!(
+        lineage.generation != 0,
+        "the migration attributed a generation"
+    );
+    stamp(&core, "mv", "alice");
+    let before_bob = dump_pairs(&core, "matview_entities", "bob");
+    let before_carol = dump_pairs(&core, "matview_entities", "carol");
+    assert!(!before_bob.is_empty() && !before_carol.is_empty());
+    assert!(!dump_pairs(&core, "matview_entities", "alice").is_empty());
+
+    let out = core.run_materialization_job(&job("mv", lineage, "alice"));
+    assert_eq!(out, Ok(Outcome::Materialized));
+    assert!(dump_pairs(&core, "matview_entities", "alice").is_empty());
+    assert_eq!(before_bob, dump_pairs(&core, "matview_entities", "bob"));
+    assert_eq!(before_carol, dump_pairs(&core, "matview_entities", "carol"));
+    let a = select(&core, "alice");
+    assert!(a.contains("a1") && a.contains("a2"), "{a}");
+    let b = select(&core, "bob");
+    assert!(b.contains("b1") && !b.contains("a1"), "{b}");
+    let c = select(&core, "carol");
+    assert!(c.contains("c1") && !c.contains("a1"), "{c}");
+}
+
+/// 既知の限界の固定: Private を許さない（Public だけの）文脈の読み手は、自分の実体を書き換えるジョブの commit
+/// でも `40001` にならない。足跡が `(テナント, Private)` で、その読み手には不可視のため（偽陰性。内容・件数は
+/// 出ない。設計記録 3.4 の実装の記録）。
+#[test]
+fn public_only_reader_is_not_failed_by_its_own_context_job() {
+    let path = unique_db_path("job-public-only");
+    let _g = CleanupGuard(path.clone());
+    let public_only =
+        PolicyContext::with_visibilities("pubco", [Visibility::Public]).expect("valid tenant");
+    let core = EngineCore::from_storage(seeded_storage(&path), Box::new(CpuScalarProvider))
+        .with_materialization_contexts(vec![ctx("alice"), public_only.clone()]);
+    run_ok(&core, "alice", MV);
+    let lineage = lineage_of(&core.storage, "mv");
+    let txn_key = ContextKey::from_context(&public_only);
+    {
+        let txn = core.storage.begin_write_txn().expect("writer");
+        stamp_pending_mark_in_txn(&txn, "mv", lineage, &txn_key, &tz()).expect("stamp");
+        crate::recovery::commit_boundary::commit(txn).expect("commit");
+    }
+    let mut session = SessionState::default();
+    let mut txn = core.new_session_transaction();
+    core.execute_sql_in_txn(&public_only, &mut session, &mut txn, "BEGIN")
+        .expect("begin");
+    let _ = core.execute_sql_in_txn(&public_only, &mut session, &mut txn, "SELECT body FROM mv");
+    let out = core.run_materialization_job(&MaterializationJob {
+        name: "mv".to_string(),
+        lineage,
+        context: txn_key,
+    });
+    assert_eq!(out, Ok(Outcome::Materialized));
+    let r = core.execute_sql_in_txn(
+        &public_only,
+        &mut session,
+        &mut txn,
+        "INSERT INTO other (id, embedding, n) VALUES (1, '[1.0, 0.0]', 1) USING OPERATION_ID 'job-pubco'",
+    );
+    assert!(
+        !matches!(r, Err(SqlSurfaceError::SerializationFailure)),
         "{r:?}"
     );
 }
