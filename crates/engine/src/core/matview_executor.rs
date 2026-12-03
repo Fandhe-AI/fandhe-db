@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 /// 未展開の (名前, 世代) の項目の件数上限。
 pub(super) const MAX_PENDING_BATCHES: usize = 4096;
 /// 文脈ジョブ（再試行待ちを含む）の件数上限。展開 1 ページ（[`MAX_MARK_PAGE`]）が収まるときだけ展開する。
-const MAX_PENDING_JOBS: usize = 8192;
+pub(super) const MAX_PENDING_JOBS: usize = 8192;
 /// 再試行回数のハード上限（構成値の検証用）。
 const MAX_RETRIES_HARD: u32 = 100;
 /// バックオフの上限。
@@ -352,8 +352,12 @@ impl EngineCore {
 
     /// 期限の来た作業を 1 件取り出す。展開 → 失敗への移行 → ジョブの順（新しい版のジョブを先に作る）。
     fn take_due(st: &mut ExecutorState, now: Instant) -> Option<Work> {
-        if let Some(b) = st.batches.pop_front() {
-            return Some(Work::Batch(b));
+        // ジョブの容量に 1 ページぶんの余地が無い間は展開を選ばない（選んでも読めず戻すだけで、
+        // ジョブ・移行が取り出されず容量が空かないまま回り続けるため）。
+        if st.jobs.len() + MAX_MARK_PAGE <= MAX_PENDING_JOBS {
+            if let Some(b) = st.batches.pop_front() {
+                return Some(Work::Batch(b));
+            }
         }
         if let Some(i) = st.transitions.iter().position(|t| t.not_before <= now) {
             return st.transitions.remove(i).map(Work::Transition);
@@ -590,6 +594,33 @@ impl EngineCore {
     #[cfg(test)]
     pub(crate) fn materialization_log_for_test(&self) -> Vec<&'static str> {
         self.materialization_executor.lock().emitted.clone()
+    }
+
+    /// テスト専用: 存在しない matview 名の文脈ジョブ（`not_before` は `due` の真偽で過去・遠い未来）を `n` 件直接積む。
+    #[cfg(test)]
+    pub(crate) fn fill_materialization_jobs_for_test(
+        &self,
+        n: usize,
+        lineage: MatviewLineage,
+        context: &ContextKey,
+        due: bool,
+    ) {
+        let now = Instant::now();
+        let not_before = if due {
+            now
+        } else {
+            now + Duration::from_secs(3600)
+        };
+        let mut st = self.materialization_executor.lock();
+        for i in 0..n {
+            st.jobs.push_back(JobItem {
+                name: format!("fill{i}"),
+                lineage,
+                context: context.clone(),
+                attempts: 0,
+                not_before,
+            });
+        }
     }
 
     /// テスト専用: (未展開, 文脈ジョブ, 失敗への移行) の件数。

@@ -12,7 +12,7 @@
 use super::matview_executor::{
     MaterializationCycle, MaterializationJobLimits, TestInjection, LOG_CONTEXT_LIMIT,
     LOG_FAIL_MARK_FAILED, LOG_PANICKED, LOG_QUEUE_FULL, LOG_RETRIES_EXHAUSTED, LOG_SCAN_FAILED,
-    MAX_PENDING_BATCHES,
+    MAX_PENDING_BATCHES, MAX_PENDING_JOBS,
 };
 use super::matview_job::JobFailure;
 use super::matview_job_tests::{
@@ -363,6 +363,43 @@ fn coalescing_and_queue_bound() {
         .materialization_log_for_test()
         .contains(&LOG_QUEUE_FULL));
     // 溢れても印は耐久的に残る（落とした項目の回収は起動時の再開）。
+    assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
+}
+
+/// ジョブが容量の上限付近のとき、未展開の項目は読まれず後ろへ回り、ジョブが先に流れて容量が空き、その後に展開される。
+#[test]
+fn batch_waits_for_job_capacity_without_stalling() {
+    let (core, _g, lineage) = setup("exec-cap", limits(1));
+    let ctx = key("alice");
+    core.fill_materialization_jobs_for_test(MAX_PENDING_JOBS, lineage, &ctx, true);
+    core.enqueue_materialization("mv", lineage);
+    // 容量が無い間も、ジョブは取り出されて進む（未展開が毎回先に選ばれて止まらない）。
+    assert_eq!(
+        core.run_materialization_cycle(Duration::ZERO),
+        MaterializationCycle::Worked
+    );
+    let (batches, jobs, _) = core.materialization_queue_lens_for_test();
+    assert_eq!((batches, jobs), (1, MAX_PENDING_JOBS - 1));
+    // 流しきると未展開も展開され、実体の印が消える。
+    drain(&core);
+    assert_eq!(core.materialization_queue_lens_for_test().0, 0);
+    assert!(!mark_exists(&core, "mv", lineage.generation, "alice"));
+}
+
+/// 容量が無く、ジョブが再試行待ちで取り出せないときは、`Worked` を返さず `Deferred` で戻る（空回りしない）。
+#[test]
+fn batch_blocked_by_full_waiting_jobs_is_deferred() {
+    let (core, _g, lineage) = setup("exec-cap-wait", limits(1));
+    let ctx = key("alice");
+    core.fill_materialization_jobs_for_test(MAX_PENDING_JOBS, lineage, &ctx, false);
+    core.enqueue_materialization("mv", lineage);
+    for _ in 0..3 {
+        assert_eq!(
+            core.run_materialization_cycle(Duration::ZERO),
+            MaterializationCycle::Deferred
+        );
+    }
+    assert_eq!(core.materialization_queue_lens_for_test().0, 1);
     assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
 }
 
