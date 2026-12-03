@@ -2625,3 +2625,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
   - 3 テナントの境界（public の作成先は他テナントから行が見えない。同名の SCHEMA 配下は互いを妨げない。台帳はテナント単位。失敗応答はテナントによらず同一）
 - 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
 - 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。
+
+## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
+
+production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（ドキュメントとテストの注記のみ）。
+
+- 決定（2026-12-03・オーナー判断）: 受理には変えず意図的な拒否とする。`plpgsql-subset.md` D5 に、拒否する形・`0A000` と固定文言・理由・PG17 との差（PG17 は受理）・受理に変える場合は別 Issue でオーナー判断、を追記した。「既知の制限」の呼び出し位置の記述はこの決定を指す形に整えた。
+- 注記の付け替え: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_after_ddl_is_rejected`（`tracked: #3857`）と `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（`tracked: #3729`）を `intentional: docs/design/plpgsql-subset.md` へ。テスト本体・アサーションは不変。同じ拒否を `tracked:` で固定するほかのテストは無い。
+- `explicit-transaction.md` の「#3852 の確認記録」に決定を追記した。
