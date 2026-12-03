@@ -7201,6 +7201,8 @@ impl EngineCore {
     ///   解決し直す（同じ世代でも `CREATE TABLE` 等でカタログが変わりうるため）。結果が Parse 時と同じなら使い回す。
     /// - 再 Parse の結果、`$n` の型・結果列が変わる、または一時表の経路へ変わる場合は固定文言の `0A000`
     ///   （公告済みの `ParameterDescription`・`RowDescription` と食い違う文を黙って実行しない。fail-closed）。
+    ///   ただし同じ Tx の版の食い違い（`refresh_prepared_src_view`）に限り、`$n` の型の変化は Parse 時の型で再解析して
+    ///   成功すれば受理しうる（Issue #3823。結果列の変化は `0A000` のまま）。
     pub(crate) fn refresh_prepared_snap(
         &self,
         session: &crate::sql::mode::SessionState,
@@ -7305,7 +7307,7 @@ impl EngineCore {
             )?;
             return Ok(None);
         }
-        let reparsed = {
+        let mut reparsed = {
             let _session_tz_scope =
                 crate::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
             self.parse_sql_prepared_in_session_inner(
@@ -7327,21 +7329,25 @@ impl EngineCore {
             return Err(Self::refresh_incompatible());
         }
         if reparsed.param_types != prepared.param_types {
-            // Issue #3824: 版が食い違う（同じ Tx の DDL を挟んだ）ときだけ、拒否の SQLSTATE を PostgreSQL の再計画に
-            // 揃えて細かくする（消えた列は `42703`、型の食い違いは `42804`・`42883`）。受理は広げない。
-            if view_stale {
-                return Err(self.diagnose_param_type_change(
-                    session,
-                    prepared,
-                    &reparsed.param_types,
-                    &reparsed.param_unresolved,
-                    &stamp.source_sql,
-                    path_src,
-                    probe,
-                    Self::refresh_incompatible(),
-                ));
+            // Issue #3823・#3824: 版が食い違う（同じ Tx の DDL を挟んだ）ときだけ、Parse 時の型を宣言にした再解析が
+            // 成功しガードを通る形を受理する（PostgreSQL は Bind で引数の型を Parse 時のまま再計画する）。
+            // 拒否は SQLSTATE を再計画に揃える（消えた列は `42703`、型の食い違いは `42804`・`42883`）。
+            if !view_stale {
+                return Err(Self::refresh_incompatible());
             }
-            return Err(Self::refresh_incompatible());
+            match self.resolve_param_type_change(
+                session,
+                prepared,
+                &reparsed.param_types,
+                &reparsed.param_unresolved,
+                &stamp.source_sql,
+                path_src,
+                probe,
+                Self::refresh_incompatible(),
+            ) {
+                refresh_param_diag::ParamTypeChangeOutcome::Accept(re) => reparsed = *re,
+                refresh_param_diag::ParamTypeChangeOutcome::Reject(e) => return Err(e),
+            }
         }
         // Issue #3717（SQL-80 のポインタ）: DDL 済みの Tx の Describe が拒否する 4 形は、再 Parse した文の列を
         // 確定済みカタログから導く前に Execute と同じ `0A000` にする（束縛エラーに化けさせない）。
@@ -7403,7 +7409,6 @@ impl EngineCore {
             return Err(Self::refresh_incompatible());
         }
         // 再 Parse した文の刻印は、保存済みの公告列を引き継ぐ（以後の再解決も同じ公告と比較する）。
-        let mut reparsed = reparsed;
         if let Some(new_stamp) = reparsed.path_stamp.as_mut() {
             new_stamp.columns = Some(old_columns.clone());
         }
