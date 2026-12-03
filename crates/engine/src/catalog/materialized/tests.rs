@@ -1518,6 +1518,9 @@ fn replace_context_entity_swaps_one_context_and_leaves_others_untouched() {
         context_entity_version_in(&*txn, "mv", &ContextKey::from_context(&a)).expect("version"),
         Some(lineage_of(&s, "mv").version)
     );
+    // 1 文脈のジョブと同じく、実体を書く commit の前に足跡を積み、表世代を進める。
+    crate::storage::commit_log::note_row(&txn, "mv", "alice", Visibility::Private);
+    bump_table_generation_in_txn(&txn, "mv").expect("bump");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     let ea = s
         .read_materialized_view("mv", &a)

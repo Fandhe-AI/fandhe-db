@@ -114,6 +114,16 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
     ("core/matview_unique_validity_tests.rs", 333),
     ("core/matview_unique_validity_tests.rs", 343),
+    // Issue #3940: `core/matview_job.rs` の 1 文脈ジョブの「捨てる経路」の commit。書き込むのは matview の実体化待ちの
+    // 印の永続状態表（比較つき削除）だけで、`CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（実体を書く成功の
+    // commit は同じファイルの別の呼び出しで、直前に `bump_table_generation_in_txn` を呼ぶ）ため対象外。
+    ("core/matview_job.rs", 145),
+    // Issue #3940: `core/matview_job_tests.rs` のテスト fixture の commit 入口（印を立てる `stamp_at`・定義の世代と版を
+    // 差し替える `set_lineage`・Public だけの文脈の印の準備）。書き込むのは印の永続状態表・matview 定義表だけで、
+    // `CATALOG_TABLE`・`user_rows` には触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
+    ("core/matview_job_tests.rs", 134),
+    ("core/matview_job_tests.rs", 140),
+    ("core/matview_job_tests.rs", 716),
     // `Storage::drop_tables`（本体は `drop_tables_in_txn`）: 世代 bump は同一 write txn で先に呼ばれる
     // `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で行われ、本呼び出しはその結果
     // （`dropped > 0`）を単一 commit で確定させるだけ。`bump` が直前 60 行の外（別関数）へ移ったための許可。
