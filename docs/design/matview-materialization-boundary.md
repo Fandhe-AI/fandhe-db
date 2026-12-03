@@ -79,6 +79,16 @@
 - 印の鍵は世代だけで、値に版を持つ。`REFRESH ... WITH DATA` は他文脈の印をその場で新しい版へ打ち直す。このため、印の削除（消し込み・捨てる場合）は、印に記録された（世代・版）がジョブの（世代・版）と一致するときだけ行う比較つき削除にする。不一致なら印に触らず、実体も書かずにジョブを捨てる（新しい版の印を古い版のジョブが消さない）
 - ジョブは、実体を書く write txn の中で、対象文脈が現在の認証構成の注入集合に含まれることも再確認する。含まれなければ書かずに印を消して捨てる（認証構成から外れた文脈の実体を書き直さない）
 
+#### 実装の記録（Issue #3939）
+
+- 表と形式: `matview_materialization_marks`（`catalog/materialized/materialization_marks.rs`）。型は `(&str, &[u8]) -> &[u8]` で、変更ログ・バックアップ・レプリカ・整合検査の既存の型の組に乗る。鍵は（matview 名, `[世代 u64 BE][ContextKey のバイト列]`）で、世代は払い出されない 0 を鍵にしない。値 v1 は `[形式=1][状態: 1=待ち, 2=失敗][版 u64 LE][TimeZone の永続形]`。版 0・未知の形式・状態・途中切れ・余り・TimeZone の復号失敗はすべて decode 失敗（`CorruptSchema`）。
+- 再試行回数は印に持たず、実行器のメモリに持つ（#3941）。失敗したジョブの txn は巻き戻るので、永続化には失敗ごとに別の write txn が要り、単一ライタの占有と書き込み量が増えるため。再起動で回数が戻っても再起動は外部の有限の契機で、無限の再試行にならない。上限超過の事実だけを状態「失敗」として永続化する。起動時に「失敗」を再試行するかは #3942 が決める。
+- TimeZone は印の値に持つ（`SessionTimeZone` の永続形を `datetime.rs` に足した）。現状の評価は CREATE・REFRESH の文を実行したセッションの TimeZone なので、打ち直しで更新すれば「その版を作った文」の値のまま再起動後も再開できる。定義へ持たせると REFRESH のたびに共有の定義 blob を書き換え、`WITH HOLD` の指紋が変わり、他文脈の評価の設定を共有の定義へ載せることにもなる。
+- `populated` との関係: `populated` は定義の共有の門で、印より先に判定する（偽なら印を見ずに `55000`・破棄）。印は `populated` を書かず読まず、部品も検査しない。ジョブの再確認（#3940）が書く txn の中で検査する。現行の世代の印は `WITH DATA` の文が `populated = true` と同じ txn でしか立てない。整合検査は「`populated` が偽で現行の世代の印がある」を報告せず、破棄に任せる。
+- 部品: 立てる（定義の世代・版と一致するときだけ書く）・比較つき削除・失敗への移行（冪等。版と TimeZone を保つ）・上限つき列挙（（名前・世代）ごと。ページの上限 256）。どれも呼び出し元の write txn の中で動き、削除・失敗への移行・列挙は表を作らない。判断できないとき（decode 不能・版の不一致）は書かない。鍵の文脈キーから `PolicyContext` を作る部品は作らない。
+- 整合検査: `FindingKind` に 3 種を足した（`MaterializationMarkOrphan`・`MaterializationMarkUndecodable`・`MaterializationMarkAheadOfDefinition`。いずれも Error）。報告は固定の表名・種類・件数だけで、現行より古い世代の印は報告しない。
+- 本 Issue は部品を誰も呼ばない。結線は #3940〜#3945。
+
 ### 3.5 REFRESH との整合
 
 - 実行者の文脈の実体だけを同期で入れ替える
@@ -185,7 +195,7 @@
 | 初回の `55000` が続く期間・更新で旧実体が返る期間（他テナントの負荷でジョブが遅れる） | 読み手は自分の文脈の状態しか見えない。他テナントの量は直接は出ない。遅延の上限をジョブの上限で抑える |
 | 文脈数の上限（`54000` は注入集合の大きさに依存する） | 注入集合は認証構成から決まり、データの内容に依存しない |
 | DROP が同じ txn で消す ACL・所有者・索引宣言（全テナント分） | 件数は権限・宣言の数に比例し、実体の量には依存しない。実体の削除は掃除要求へ回す（5.2）。残る差は受容する案を推奨（未決） |
-| 定義の共有フラグ `populated` | 偽なら全文脈で `55000`（3.6・3.8）。これは定義の状態で、他テナントの実体量に依存しない。文脈ごとの状態との関係は実装 Issue で決める（11 節の 1） |
+| 定義の共有フラグ `populated` | 偽なら全文脈で `55000`（3.6・3.8）。これは定義の状態で、他テナントの実体量に依存しない。印との関係は 3.4 の実装の記録（Issue #3939）で決めた |
 | `WITH NO DATA` の後の掃除の滞留 | 読み取りは世代で決まり、掃除の進み具合に依存しない。実行者の文は掃除要求を 1 件書くだけ（3.8） |
 
 ## 5. 実体の掃除（外した文脈・削除済みの matview）
@@ -270,8 +280,8 @@
 | CREATE（包含しない構成） | `42501` | 同上 | 決定どおり |
 | REFRESH | `0A000` | `refresh_and_drop_are_not_accepted_inside_a_transaction` | 決定どおり |
 | DROP MATERIALIZED VIEW（単独） | `0A000` | 同上 | 決定どおり |
-| 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま） |
-| 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま） |
+| 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
+| 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
 | `DROP TABLE ... CASCADE`（public。同じ Tx で作った matview） | 受理（matview も消える） | 同上の drop base CASCADE の行 | **食い違い** |
 | `DROP TABLE ... CASCADE`（public。確定済み matview） | 受理（matview も消える） | `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview` | **食い違い** |
 | `DROP VIEW ... CASCADE`（matview を連鎖） | DROP 自身は受理。後続の読み取りは `0A000` | `cascade_removing_matview_stays_strict` | **食い違い** |
@@ -310,9 +320,20 @@ Issue #3703 の手順へ次の順で接続する。
 - 有効性は、各文脈の実体化ジョブ・REFRESH の時点で判定して記録する（#3858・#3862）
 - 判定できない文脈・初回待ちの文脈（旧実体が無い）は「一意でない」とみなし、`ON CONFLICT`・`REFRESH CONCURRENTLY` の適格から外す（#3864）
 - 更新待ち・更新失敗の文脈（旧実体がある）は、旧実体の時点で記録済みの有効性を保つ。入れ替えの txn で、新しい実体と有効性を一緒に更新する。旧実体の有効性が「一意」でも、待ちの間の `ON CONFLICT`・`REFRESH CONCURRENTLY` の適格は、旧実体を返す 3.6 の契約と食い違わない範囲で実装 Issue が決める（#3864）
-- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。実装済み。`executor_entity_violates_unique_in_txn`）
+- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。実装済み。`executor_entity_violates_unique_in_txn`）。3 テナントの越境は #3866 で固定した（下の「#3866 の整合の確認結果」）
 - 整合の要点: 有効性の判定を実体化と同じジョブ（同じ txn）の中で行う。実体と有効性が食い違う状態を作らない
 - 有効性の保持形式・消去の結線は #3858 で実装した（[create-view.md](create-view.md) の「一意性の有効性の状態（#3858）」）。世代の導入時は、状態のキーまたは値へ世代を含めるか、世代の更新と同じ txn で消す
+
+### #3866 の整合の確認結果
+
+`table_rls/table42_matview_unique_cross_tenant.rs` と security-auditor の監査で、案 A と本記録の契約との整合を確認した。
+
+1. 索引作成・適格判定は他文脈を読まない。実行者のキー範囲の走査・点 `get`・索引カタログの走査だけで、4 節の契約と整合する。
+2. 有効性の記録は実体の書き込みと同じ txn で行う。8 節の要点と整合する。
+3. 残る観測経路は 2.3・4・5 節と #3632 に帰属する。対象は REFRESH 本体の全文脈の評価、外した文脈の旧実体の消去（確認点を持たないため確認点の数は一致しても壁時計の時間は量に比例しうる）、DROP INDEX の状態の掃除（文脈数に比例）。
+4. 8 節の 4 点目（更新待ち・更新失敗の文脈の有効性）と、5.1 の世代の導入時の状態の世代化は、境界の実装 Issue に残る。受け皿は #3632。
+5. 6.1 の決定 (a) のもとで、Tx 内の UNIQUE 索引の 2 経路は実行者の文脈だけを走査することを、#3866 のテストで固定した。
+   同じ Tx で作った matview は実行者が全文脈を包含する構成に限られ、他テナントの実体と共存しない。
 
 ## 9. spec（TABLE-42）との整合
 

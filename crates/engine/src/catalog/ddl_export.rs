@@ -281,6 +281,7 @@ const NOT_SCHEMA_TABLES: &[&str] = &[
     "matview_generation_entities",
     "matview_generation_counter",
     "matview_unique_validity",
+    "matview_materialization_marks",
     "key_index_registry",
     "op_ledger",
     "last_op",

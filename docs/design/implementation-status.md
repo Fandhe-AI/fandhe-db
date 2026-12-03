@@ -2751,6 +2751,16 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
 - 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
 
+## Issue #3866（test(engine): matview の一意索引の 3 テナントの越境を固定しセキュリティ監査を通す。親 #3730。TABLE-42・RLS-10 (b) のポインタ）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。本番コードは変更しない（テストと設計記録のみ）。
+
+- 固定した内容: alice・bob・carol の 3 テナントで、(a) bob の文脈の重複・量によらず alice の `CREATE UNIQUE INDEX` の観測値（成否・SQLSTATE・文言・応答・確認点の数）が bob の実体が無い世界と一致（autocommit・明示 Tx）、(b) alice の文脈の重複は固定文言の `23505`、(c) carol・bob の `CONCURRENTLY` は各自の文脈の有効性だけで決まり無効は `55000`・plain REFRESH の後に通る、(d) 認証構成から外した文脈の旧実体が実行者に現れない、(e) 一意でない実体は適格にならず `ON CONFLICT` は 3 テナントとも `42809`、期限・切断の全位置の掃引、他文脈の行数の上限・文脈数の上限が実行者へ現れない。所要時間は確認点の数で比べ、壁時計は使わない。
+- テスト: `table_rls/table42_matview_unique_cross_tenant.rs`（既存の `table42_matview_index_drop.rs`・`core/matview_unique_validity_tests.rs` の固定は重複させない）。
+- 設計記録: `create-view.md`（索引・REFRESH CONCURRENTLY の方式・テスト）・`explicit-transaction.md`（VIEW の行）・`matview-materialization-boundary.md` の「#3866 の整合の確認結果」。#3850 の実行境界との整合を同節に記録した。
+- セキュリティ監査: テナント境界・漏えい・fail-closed・DoS・spec の転記の観点の確認結果は PR 本文に記録する。
+- 対象外: REFRESH 本体の全文脈の評価・旧実体の消去による所要時間と `57014` の出方（`refresh_body_still_evaluates_other_contexts_in_the_executors_statement` が現状を固定。`tracked: #3632`）、世代導入時の状態の世代化は #3632。
+
 ## Issue #3968（DDL 済みの Tx のデータ変更 CTE の副文のトリガ発火。簡易クエリ。SQL-63・SQL-80・TABLE-45 のポインタ。親 #3691）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -2759,3 +2769,13 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 許可リスト・`simple_query_only_after_ddl_form` は変えていない（`removed`・`schema_changed`・guarded・一時表は固定文言の `0A000` のまま）。
 - 新設テストは `sql3968_txn_dm_cte_triggers.rs`（engine）。設計記録は `explicit-transaction.md` の「#3968 の実装記録」。
 - 対象外: 拡張クエリは #3969、`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` の腕の撤去は #3692、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## Issue #3939（matview の実体化待ちの印の永続形式と比較つきの部品、整合検査への追加。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・`core_api.snapshot`・CI 構成の変更なし。公開 API は `FindingKind` に 3 種（`MaterializationMarkOrphan`・`MaterializationMarkUndecodable`・`MaterializationMarkAheadOfDefinition`）を足した（`#[non_exhaustive]`）。
+
+- 別表 `matview_materialization_marks`（`catalog/materialized/materialization_marks.rs`）を `NOT_SCHEMA_TABLES` に登録した。鍵は（名前, `[世代 BE][文脈キー]`）、値は版・状態・TimeZone。立てる・比較つき削除・失敗への移行・上限つき列挙の 4 部品を、呼び出し元の write txn の中で動く形で入れた（誰も呼ばない。結線は #3940〜#3945）。
+- 決定（設計記録 `matview-materialization-boundary.md` 3.4 の実装の記録）: 再試行回数は実行器のメモリ、TimeZone は印の値（`datetime.rs` に永続形を追加）、`populated` は印より先に判定する定義の共有の門。
+- 整合検査は孤児・decode 不能・先行世代の印を種類と件数だけで報告する。
+- 新設テストは `materialization_marks/tests.rs`（単体）と `core_misc/integrity_check.rs` の結合テスト。
+- 対象外: 全表を横断する列挙・起動時の再開は #3942、掃除待ちの世代の印を孤児として報告しない扱いは #3946、DROP の掃除要求は #3947、`WITH NO DATA` の世代の更新は #3948。

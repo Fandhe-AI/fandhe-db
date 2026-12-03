@@ -1446,3 +1446,68 @@ fn a_healthy_database_from_before_generations_has_no_findings() {
     let report = verify(&path);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
+
+/// 実体化待ちの印の鍵の文脈部（`[世代 BE][版 1][可視性 3][テナント]`）。
+fn mark_key(generation: u64, tenant: &str) -> Vec<u8> {
+    let mut k = generation.to_be_bytes().to_vec();
+    k.extend_from_slice(&[1, 3]);
+    k.extend_from_slice(tenant.as_bytes());
+    k
+}
+
+/// 正しい印の値（版 1・待ち・UTC）。
+fn mark_value() -> Vec<u8> {
+    let mut v = vec![1, 1];
+    v.extend_from_slice(&1u64.to_le_bytes());
+    v.extend_from_slice(&[2, b'U', b'T', b'C']);
+    v
+}
+
+#[test]
+fn materialization_marks_are_reported_by_kind_and_count_without_tenants() {
+    let (path, _g) = build_matview_db("integrity-matview-marks");
+    let secret = "mark-secret-tenant";
+    corrupt(&path, |w| {
+        let mut t = w
+            .open_table(TableDefinition::<(&str, &[u8]), &[u8]>::new(
+                "matview_materialization_marks",
+            ))
+            .expect("marks table");
+        let ok = mark_value();
+        // 定義の無い印（孤児）。
+        t.insert(
+            ("no_such_view", mark_key(1, secret).as_slice()),
+            ok.as_slice(),
+        )
+        .expect("orphan");
+        // 値が壊れている印。
+        t.insert(
+            ("parent_codes", mark_key(1, secret).as_slice()),
+            b"junk".as_slice(),
+        )
+        .expect("undecodable value");
+        // 世代が 0 の鍵。
+        t.insert(
+            ("parent_codes", mark_key(0, secret).as_slice()),
+            ok.as_slice(),
+        )
+        .expect("undecodable key");
+        // 定義の現行より新しい世代。
+        t.insert(
+            ("parent_codes", mark_key(u64::MAX / 2, secret).as_slice()),
+            ok.as_slice(),
+        )
+        .expect("ahead");
+    });
+    let report = verify(&path);
+    assert_eq!(report.total(FindingKind::MaterializationMarkOrphan), 1);
+    assert_eq!(report.total(FindingKind::MaterializationMarkUndecodable), 2);
+    assert_eq!(
+        report.total(FindingKind::MaterializationMarkAheadOfDefinition),
+        1
+    );
+    assert!(!report.is_consistent());
+    let text = format!("{:?}", report.findings);
+    assert!(!text.contains(secret));
+    assert!(!text.contains("parent_codes") && !text.contains("no_such_view"));
+}
