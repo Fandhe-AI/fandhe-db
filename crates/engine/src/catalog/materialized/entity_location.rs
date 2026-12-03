@@ -182,6 +182,50 @@ pub(super) fn record_legacy_attribution_in_txn(
     Ok(())
 }
 
+/// メタ表 `def` の (名前[, 世代]) の範囲に 1 件でもあるか（先頭 1 件の点検査。件数に依存しない）。表が無ければ偽。
+pub(super) fn meta_present_in<S: ReadSource>(
+    src: &S,
+    def: TableDefinition<(&str, &[u8]), &[u8]>,
+    name: &str,
+    generation: Option<u64>,
+) -> Result<bool> {
+    let table = match src.open_table(def) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let prefix = generation.map(u64::to_be_bytes);
+    let lower: &[u8] = match &prefix {
+        Some(p) => p.as_slice(),
+        None => &[],
+    };
+    let mut iter = table.range::<(&str, &[u8])>((name, lower)..)?;
+    let found = match iter.next() {
+        Some(entry) => {
+            let (key, _) = entry?;
+            let (n, ctx) = key.value();
+            n == name && ctx.starts_with(lower)
+        }
+        None => false,
+    };
+    Ok(found)
+}
+
+/// 定義の現行の世代 `generation` へ、旧レイアウトの実体を帰属させる必要があるか（#3938 の移行の判定）。
+/// 記録が無く、旧レイアウトのメタがあり、現行の世代の世代つきのメタが無いときだけ真。定義の版（v1・v2）には
+/// よらない（世代の導入後・世代つきの実体の導入前の版は、v2 の定義へ旧レイアウトへ実体を書いていた）。
+pub(super) fn legacy_pending_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    if generation == 0 || legacy_attributed_in(src, name, generation)? {
+        return Ok(false);
+    }
+    Ok(meta_present_in(src, LEGACY_ENTITY_META_TABLE, name, None)?
+        && !meta_present_in(src, GENERATION_ENTITY_META_TABLE, name, Some(generation))?)
+}
+
 /// 旧レイアウトのメタ値 v1（`[1][row_count u64 LE]`）の長さ。
 const LEGACY_META_LEN: usize = 9;
 

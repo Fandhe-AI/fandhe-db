@@ -2,7 +2,9 @@
 //! 旧形式の DB は `test_support::revert_to_legacy_layout` で作る。SQL 経路・3 テナントの検証は
 //! `core::matview_legacy_migration_tests`。
 use super::*;
-use crate::catalog::materialized::test_support::{lineage_of, revert_to_legacy_layout};
+use crate::catalog::materialized::test_support::{
+    lineage_of, revert_to_legacy_layout, revert_to_pre_keyed_layout,
+};
 use crate::catalog::materialized::{
     store_populated_in_txn, tenant_has_entity_in, MaterializedViewDef,
 };
@@ -165,6 +167,8 @@ fn an_orphan_legacy_layout_is_not_attributed_and_never_read() {
             )
             .expect("ins");
         }
+        // commit 記録（SQL-38）: 素の書き込みは DDL として記録する（変更ログ有効のオラクル試験で記録不能にならないため）。
+        crate::storage::commit_log::note_ddl(&txn, "ghost");
         crate::catalog::bump_table_generation_in_txn(&txn, "ghost").expect("bump");
         crate::recovery::commit_boundary::commit(txn).expect("commit");
     }
@@ -174,6 +178,8 @@ fn an_orphan_legacy_layout_is_not_attributed_and_never_read() {
     s.create_materialized_view(&def("ghost")).expect("create");
     let txn = s.begin_write_txn().expect("w");
     store_populated_in_txn(&txn, "ghost", true).expect("populated");
+    // commit 記録（SQL-38）: 素の書き込みは DDL として記録する（変更ログ有効のオラクル試験で記録不能にならないため）。
+    crate::storage::commit_log::note_ddl(&txn, "ghost");
     crate::catalog::bump_table_generation_in_txn(&txn, "ghost").expect("bump");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
     assert_eq!(
@@ -194,6 +200,8 @@ fn an_undecodable_definition_is_left_alone_without_blocking_the_others() {
             let mut t = txn.open_table(MATERIALIZED_VIEWS_TABLE).expect("defs");
             t.insert("bad", junk.as_slice()).expect("ins");
         }
+        // commit 記録（SQL-38）: 素の書き込みは DDL として記録する（変更ログ有効のオラクル試験で記録不能にならないため）。
+        crate::storage::commit_log::note_ddl(&txn, "bad");
         crate::catalog::bump_table_generation_in_txn(&txn, "bad").expect("bump");
         crate::recovery::commit_boundary::commit(txn).expect("commit");
     }
@@ -237,4 +245,74 @@ fn error_messages_do_not_carry_names_or_tenants() {
     for m in [INTERRUPTED_MESSAGE, CATALOG_MESSAGE] {
         assert!(!m.contains("mv") && !m.contains("alice"));
     }
+}
+
+/// main（世代の導入後・世代つきの実体の導入前）の形の DB: 定義は v2 のまま、実体は旧レイアウト。
+fn pre_keyed_matview(s: &Storage, name: &str) {
+    s.create_materialized_view(&def(name)).expect("create");
+    let a = [row("alice-row")];
+    let b = [row("bob-row")];
+    let c = [row("carol-row")];
+    let (ca, cb, cc) = (ctx("alice"), ctx("bob"), ctx("carol"));
+    s.replace_materialized_view_entities(
+        name,
+        &[
+            (ca.clone(), a.to_vec()),
+            (cb.clone(), b.to_vec()),
+            (cc.clone(), c.to_vec()),
+        ],
+        10,
+    )
+    .expect("replace");
+    revert_to_pre_keyed_layout(s, name, &[(&ca, &a[..]), (&cb, &b[..]), (&cc, &c[..])]);
+}
+
+#[test]
+fn a_versioned_definition_with_legacy_entities_is_attributed_to_its_current_generation() {
+    let (_g, s) = open("mig-unit-v2");
+    pre_keyed_matview(&s, "mv");
+    let before = raw_def(&s, "mv");
+    assert_eq!(before.first(), Some(&2));
+    let lin = lineage_of(&s, "mv");
+    for t in ["alice", "bob", "carol"] {
+        assert_eq!(s.read_materialized_view("mv", &ctx(t)).expect("read"), None);
+    }
+    assert_eq!(migrate_matview_generations(&s).expect("migrate"), 1);
+    // 定義は書き換えず（世代も払い出し直さない）、今の世代へ帰属させる。
+    assert_eq!(raw_def(&s, "mv"), before);
+    assert_eq!(attribution(&s, "mv"), Some(lin.generation));
+    for t in ["alice", "bob", "carol"] {
+        let got = s
+            .read_materialized_view("mv", &ctx(t))
+            .expect("read")
+            .expect("entity");
+        assert_eq!(got.rows, vec![row(&format!("{t}-row"))], "{t}");
+    }
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("dave")).expect("read"),
+        None
+    );
+    let rt = s.db().begin_read().expect("read");
+    assert!(tenant_has_entity_in(&rt, "mv", "bob").expect("has"));
+    drop(rt);
+    assert_eq!(migrate_matview_generations(&s).expect("again"), 0);
+}
+
+#[test]
+fn a_versioned_definition_with_generation_entities_or_without_entities_is_left_alone() {
+    let (_g, s) = open("mig-unit-v2-noop");
+    s.create_materialized_view(&def("empty")).expect("create");
+    s.create_materialized_view(&def("keyed")).expect("create");
+    s.replace_materialized_view_entities("keyed", &[(ctx("alice"), vec![row("x")])], 10)
+        .expect("replace");
+    let mut touched = false;
+    let n = migrate_matview_generations_with(&s, &mut |_, _| {
+        touched = true;
+        false
+    })
+    .expect("migrate");
+    assert_eq!(n, 0);
+    assert!(!touched);
+    assert_eq!(attribution(&s, "empty"), None);
+    assert_eq!(attribution(&s, "keyed"), None);
 }

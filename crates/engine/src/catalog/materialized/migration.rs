@@ -3,7 +3,9 @@
 //! 先行例: `catalog::legacy_id_migration`）。
 //!
 //! 役割: `Storage::open_with_durability`（と、変更ログを有効にする `enable_change_log`）から 1 度だけ呼ばれ、
-//! 世代を持たない旧形式（v1）の matview 定義を、新しい世代を払い出した v2 へ上げる。同じ txn で、旧レイアウトの
+//! 世代を持たない旧形式（v1）の matview 定義を、新しい世代を払い出した v2 へ上げる。世代つきの定義（v2）で
+//! 実体が旧レイアウトのままの DB（世代の導入後・世代つきの実体の導入前の版が作った DB）は、定義を書き換えず今の
+//! 世代へそのまま帰属させる。同じ txn で、旧レイアウトの
 //! 実体（`matview_entities` と `matview_rows/{名前}`）をその世代へ帰属させる記録
 //! （[`super::entity_location::LEGACY_ATTRIBUTION_TABLE`]）を 1 件書く。読み取りは記録と世代が一致する間だけ旧
 //! レイアウトを読む（[`super::entity_location::read_meta_in`]）。
@@ -82,7 +84,11 @@ pub(crate) fn migrate_matview_generations_with(
                 None => continue,
             }
         };
-        if bytes.first() != Some(&lineage::FORMAT_V1) {
+        // 世代つきの定義（v2）へ旧レイアウトで実体を書いていた版の DB も対象にする。判定は定義の版ではなく
+        // 「記録も世代つきの実体も無く、旧レイアウトの実体がある」こと。v2 は既に世代を持つので、払い出し直さず
+        // 今の世代へそのまま帰属させる（定義は書き換えない）。v1 は新しい世代を払い出して v2 へ上げる。
+        let first = bytes.first().copied();
+        if first != Some(lineage::FORMAT_V1) && first != Some(lineage::FORMAT_V2) {
             continue;
         }
         // 壊れた定義は移行せず残す（アクセス時に fail-closed で拒否される）。
@@ -91,14 +97,29 @@ pub(crate) fn migrate_matview_generations_with(
             Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
             Err(_) => continue,
         }
-        let generation =
-            lineage::stamp_matview_generation_in_txn(&txn).map_err(catalog_to_storage)?;
-        let upgraded = match lineage::attribute_v1_bytes(&bytes, generation) {
-            Ok(b) => b,
-            Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
-            Err(_) => continue,
+        let (generation, upgraded) = if first == Some(lineage::FORMAT_V1) {
+            let generation =
+                lineage::stamp_matview_generation_in_txn(&txn).map_err(catalog_to_storage)?;
+            match lineage::attribute_v1_bytes(&bytes, generation) {
+                Ok(b) => (generation, Some(b)),
+                Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
+                Err(_) => continue,
+            }
+        } else {
+            let generation = match lineage::lineage_of_bytes(&bytes) {
+                Ok(l) => l.generation,
+                Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
+                Err(_) => continue,
+            };
+            match entity_location::legacy_pending_in(&*txn, &name, generation) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
+                Err(_) => continue,
+            }
+            (generation, None)
         };
-        {
+        if let Some(upgraded) = upgraded {
             let mut table = txn
                 .open_table_logged(MATERIALIZED_VIEWS_TABLE)
                 .map_err(|e| catalog_to_storage(e.into()))?;
@@ -125,7 +146,7 @@ pub(crate) fn migrate_matview_generations_with(
     Ok(migrated)
 }
 
-/// 読み取り txn で、世代を持たない旧形式（v1）の定義の名前を集める（辞書順）。対象が無ければ空を返し、
+/// 読み取り txn で、移行の対象（v1 の定義、または旧レイアウトの実体が帰属待ちの v2 の定義）の名前を集める（辞書順）。対象が無ければ空を返し、
 /// write txn を開かない。件数は定義の上限で頭打ちにする（上限を超える分は未帰属のまま残り、読まれない）。
 fn candidates(storage: &Storage) -> Result<Vec<String>> {
     let read = storage.db().begin_read().map_err(StorageError::from)?;
@@ -137,7 +158,23 @@ fn candidates(storage: &Storage) -> Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in table.iter().map_err(|e| catalog_to_storage(e.into()))? {
         let (key, value) = entry.map_err(|e| catalog_to_storage(e.into()))?;
-        if value.value().first() == Some(&lineage::FORMAT_V1) {
+        let bytes = value.value();
+        let pending = match bytes.first().copied() {
+            Some(lineage::FORMAT_V1) => true,
+            // v2 は旧レイアウトの実体が帰属待ちのときだけ（定義 1 件につき点検査 3 回。実体の件数に依存しない）。
+            Some(lineage::FORMAT_V2) => match lineage::lineage_of_bytes(bytes) {
+                Ok(l) => {
+                    match entity_location::legacy_pending_in(&read, key.value(), l.generation) {
+                        Ok(p) => p,
+                        Err(CatalogError::Backend(err)) => return Err(StorageError::Backend(err)),
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        if pending {
             if names.len() >= MAX_MATERIALIZED_VIEWS {
                 break;
             }

@@ -13,7 +13,9 @@ use std::convert::Infallible;
 
 use super::EngineCore;
 use crate::catalog::ddl_export::{LogicalDumpItem, SchemaDdlScope, TableDataFormat};
-use crate::catalog::materialized::test_support::{lineage_of, revert_to_legacy_layout};
+use crate::catalog::materialized::test_support::{
+    lineage_of, revert_to_legacy_layout, revert_to_pre_keyed_layout,
+};
 use crate::catalog::{ColumnDef, ColumnType, TableSchema};
 use crate::kernel::CpuScalarProvider;
 use crate::policy::PolicyContext;
@@ -90,6 +92,15 @@ enum Base {
 
 /// 3 テナントが実体を持つ matview を作り、旧形式へ戻して閉じる。移行前の読み取り結果（各自の行）を返す。
 fn legacy_database(label: &str, base: Base) -> (std::path::PathBuf, CleanupGuard, [String; 3]) {
+    legacy_database_in(label, base, false)
+}
+
+/// `pre_keyed` が真なら main の形（定義は v2 のまま・実体は旧レイアウト）、偽なら定義も v1 の形。
+fn legacy_database_in(
+    label: &str,
+    base: Base,
+    pre_keyed: bool,
+) -> (std::path::PathBuf, CleanupGuard, [String; 3]) {
     let path = unique_db_path(label);
     let guard = CleanupGuard(path.clone());
     let storage = Storage::open(&path).expect("open storage");
@@ -132,7 +143,11 @@ fn legacy_database(label: &str, base: Base) -> (std::path::PathBuf, CleanupGuard
             .collect();
     let entries: Vec<(&PolicyContext, &[Vec<Value>])> =
         rows.iter().map(|(c, r)| (c, &r[..])).collect();
-    revert_to_legacy_layout(&core.storage, "mv", &entries);
+    if pre_keyed {
+        revert_to_pre_keyed_layout(&core.storage, "mv", &entries);
+    } else {
+        revert_to_legacy_layout(&core.storage, "mv", &entries);
+    }
     // 開いている間は未帰属（移行は open で走る）。
     assert!(read_all(&core).iter().all(|o| o.starts_with("err 55000")));
     drop(core);
@@ -237,4 +252,25 @@ fn the_logical_dump_emits_refresh_only_for_tenants_that_hold_an_entity() {
     }
     // 実体の無いテナントには出さない（他テナントの存在で変わらない）。
     assert!(!dump("dave").contains("REFRESH MATERIALIZED VIEW"));
+}
+
+#[test]
+fn reopening_a_database_with_versioned_definitions_and_legacy_entities_keeps_reads() {
+    let (path, _g, before) = legacy_database_in("mig-prekeyed", Base::Api, true);
+    assert!(before[0].contains("a1") && before[1].contains("b1") && before[2].contains("c1"));
+    let core = core_over(Storage::open(&path).expect("reopen"));
+    let after = read_all(&core);
+    assert_eq!(after, before);
+    let [a, b, c] = after;
+    assert!(!a.contains("b1") && !a.contains("c1"), "{a}");
+    assert!(!b.contains("a1") && !b.contains("c1"), "{b}");
+    assert!(!c.contains("a1") && !c.contains("b1"), "{c}");
+    assert!(tables(&core).contains(&"matview_rows/mv".to_string()));
+    // 再度開いても変わらない。REFRESH は世代つきのレイアウトへ移る。
+    drop(core);
+    let core = core_over(Storage::open(&path).expect("reopen again"));
+    assert_eq!(read_all(&core), before);
+    run_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
+    assert!(!tables(&core).contains(&"matview_rows/mv".to_string()));
+    assert_eq!(read_all(&core), before);
 }

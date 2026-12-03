@@ -97,6 +97,66 @@ pub(crate) fn remove_context_meta_raw(s: &Storage, name: &str, context: &PolicyC
     crate::recovery::commit_boundary::commit(txn).expect("commit");
 }
 
+/// `contexts` の実体を旧レイアウト（`matview_entities` の v1 値と `matview_rows/{名前}`）へ書く（定義は触らない）。
+fn put_legacy_entities(
+    txn: &redb::WriteTransaction,
+    name: &str,
+    schema: &TableSchema,
+    contexts: &[(&PolicyContext, &[Vec<Value>])],
+) {
+    let legacy_name = legacy_rows_table_name(name);
+    let rows_def: MatviewRowsDef = TableDefinition::new(&legacy_name);
+    let mut rows_table = txn.open_table(rows_def).expect("rows");
+    let mut meta = txn.open_table(LEGACY_ENTITY_META_TABLE).expect("meta");
+    for (context, rows) in contexts {
+        let key = ContextKey::from_context(context);
+        for (i, values) in rows.iter().enumerate() {
+            let encoded =
+                row_codec::encode_row(schema, context.tenant_id(), Visibility::Private, values)
+                    .expect("enc");
+            rows_table
+                .insert((key.as_bytes(), i as u64), encoded.as_slice())
+                .expect("ins");
+        }
+        meta.insert(
+            (name, key.as_bytes()),
+            entity_location::encode_legacy_meta(rows.len() as u64).as_slice(),
+        )
+        .expect("ins");
+    }
+}
+
+/// DB を世代の導入後・世代つきの実体の導入前の形（main の #3936 の形）へ戻す: 定義は v2 のまま（世代・版を持つ）、
+/// 現行の世代の実体（メタ・行表）を消し、`contexts` の実体を旧レイアウトへ書く。
+pub(crate) fn revert_to_pre_keyed_layout(
+    s: &Storage,
+    name: &str,
+    contexts: &[(&PolicyContext, &[Vec<Value>])],
+) {
+    let schema = schema_of(s, name);
+    let generation = lineage_of(s, name).generation;
+    let loc = EntityLocation::at(name, generation).expect("loc");
+    let txn = s.begin_write_txn().expect("w");
+    {
+        let mut meta = txn.open_table(GENERATION_ENTITY_META_TABLE).expect("meta");
+        let keys: Vec<Vec<u8>> = meta
+            .iter()
+            .expect("iter")
+            .map(|e| e.expect("entry").0.value().1.to_vec())
+            .collect();
+        for k in keys {
+            meta.remove((name, k.as_slice())).expect("remove");
+        }
+    }
+    let rows_name = loc.rows_table_name();
+    let rows_def: MatviewRowsDef = TableDefinition::new(&rows_name);
+    txn.delete_table(rows_def).expect("drop rows");
+    put_legacy_entities(&txn, name, &schema, contexts);
+    crate::storage::commit_log::note_ddl(&txn, name);
+    bump_table_generation_in_txn(&txn, name).expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
 /// DB を世代の導入前の形へ戻す: 定義を v1（世代 0・未帰属）へ書き換え、`contexts` の実体を旧レイアウト
 /// （`matview_entities` の v1 値と `matview_rows/{名前}`）へ書く。現行の世代の実体は消さない（物理的に残り、
 /// 読まれないことの確認に使える）。
@@ -113,32 +173,7 @@ pub(crate) fn revert_to_legacy_layout(
         let v1 = lineage::to_v1_layout_within_budget(&v2, usize::MAX).expect("v1");
         table.insert(name, v1.as_slice()).expect("ins");
     }
-    {
-        let legacy_name = legacy_rows_table_name(name);
-        let rows_def: MatviewRowsDef = TableDefinition::new(&legacy_name);
-        let mut rows_table = txn.open_table(rows_def).expect("rows");
-        let mut meta = txn.open_table(LEGACY_ENTITY_META_TABLE).expect("meta");
-        for (context, rows) in contexts {
-            let key = ContextKey::from_context(context);
-            for (i, values) in rows.iter().enumerate() {
-                let encoded = row_codec::encode_row(
-                    &schema,
-                    context.tenant_id(),
-                    Visibility::Private,
-                    values,
-                )
-                .expect("enc");
-                rows_table
-                    .insert((key.as_bytes(), i as u64), encoded.as_slice())
-                    .expect("ins");
-            }
-            meta.insert(
-                (name, key.as_bytes()),
-                entity_location::encode_legacy_meta(rows.len() as u64).as_slice(),
-            )
-            .expect("ins");
-        }
-    }
+    put_legacy_entities(&txn, name, &schema, contexts);
     crate::storage::commit_log::note_ddl(&txn, name);
     bump_table_generation_in_txn(&txn, name).expect("bump");
     crate::recovery::commit_boundary::commit(txn).expect("commit");
