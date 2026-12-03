@@ -107,6 +107,9 @@ mod read_set_tests;
 // ダンプの matview 列構成検査がスナップショットを読むこと（Issue #3097）。
 #[cfg(test)]
 mod matview_dump_snapshot_tests;
+// matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
+#[cfg(test)]
+mod matview_unique_validity_tests;
 // VIEW の事前検査が write txn も読み取り元にできること（SQL-80・Issue #3728）。
 #[cfg(test)]
 mod view_precheck_source_tests;

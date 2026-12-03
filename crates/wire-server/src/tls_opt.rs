@@ -1,34 +1,21 @@
-//! `wire-server` バイナリ（`main.rs`）が起動時に受け取る TLS opt-in CLI
-//! 引数（`--tls-cert`／`--tls-key`／`--tls-mode`／`--tls-scram-channel-
-//! binding`）の閉じた語彙パーサとサーバー証明書・鍵の読み込み手順
-//! （Issue #967・#970・親 #941・TASK-228。対象ビヘイビア WIRE-7, WIRE-9,
-//! WIRE-18, HTTP-9, HTTP-10）。
+//! `wire-server` バイナリ（`main.rs`）が起動時に受け取る TLS opt-in CLI 引数（`--tls-cert`／`--tls-key`／
+//! `--tls-mode`／`--tls-scram-channel-binding`）の閉じた語彙パーサと、サーバー証明書・鍵の読み込み手順
+//! （対象ビヘイビア WIRE-7, WIRE-9, WIRE-18, HTTP-9, HTTP-10）。
 //!
-//! `--durability`（[`crate::durability_opt`]）・`--search-engine`
-//! （[`crate::search_engine_opt`]）と同型の「プロセス起動時にのみ明示指定
-//! する注入点」であり、`crate::tls::server_handshake::TlsServerConfig`
-//! （Issue #965）へ untrusted な CLI 文字列・ファイルパスから到達する
-//! 唯一の入口を本モジュールに置く。
+//! `--durability`（[`crate::durability_opt`]）・`--search-engine`（[`crate::search_engine_opt`]）と同型の
+//! 「プロセス起動時にのみ明示指定する注入点」で、`crate::tls::server_handshake::TlsServerConfig` へ untrusted な
+//! CLI 文字列・ファイルパスから到達する唯一の入口。証明書・鍵ファイルのバイト列・長さは本モジュールの外
+//! （ログ・エラーメッセージ）へ一切出さない。
 //!
-//! `--tls-mode` は TLS ハンドシェイク成立後の平文接続ポリシーではなく、
-//! **`SSLRequest` を経ない平文 StartupMessage** を受理するか（`allow`）
-//! 拒否するか（`require`）を選ぶ（`crate::handshake::
-//! handle_connection_with_tls_mode` が参照する）。証明書・鍵ファイルの
-//! バイト列・長さは本モジュールの外（ログ・エラーメッセージ）へ一切出さない。
-//!
-//! `--tls-scram-channel-binding`（`enable`／`disable`。既定 `disable`）は
-//! SCRAM-SHA-256-PLUS（`p=tls-server-end-point`）を機構リストへ提示する
-//! か（`TlsServerConfig::with_scram_channel_binding`。Issue #970）を CLI
-//! から切り替える唯一の入口。`--tls-cert`／`--tls-key` を指定したときのみ
-//! 意味を持ち、単独指定は `--tls-mode` と同じ理由で組合せ不正として
-//! fail-closed 拒否する（`main::resolve_tls_options` 参照）。既定は
-//! `disable`。`enable` を選び、かつ葉証明書の署名アルゴリズムに RFC 5929
-//! が定義するハッシュが無い（Ed25519 など）場合は、libpq の
-//! `channel_binding=prefer`／`require` が接続失敗しうる（`docs/design/
-//! tls-channel-binding.md` の実測結果参照）ため、`main.rs` が
-//! [`check_scram_channel_binding`] で起動時に fail-closed 拒否する
-//! （Issue #1088）。RSA／ECDSA の CA が署名した葉証明書（Ed25519 鍵でも
-//! 署名 OID が RSA／ECDSA 系であればよい）を使う構成では `enable` を許可する。
+//! - `--tls-mode`: TLS 成立後のポリシーではなく、**`SSLRequest` を経ない平文 StartupMessage** を受理する（`allow`）
+//!   か拒否する（`require`）かを選ぶ（`crate::handshake::handle_connection_with_tls_mode` が参照する）
+//! - `--tls-scram-channel-binding`（`enable`／`disable`。既定 `disable`）: SCRAM-SHA-256-PLUS
+//!   （`p=tls-server-end-point`）を機構リストへ提示するか（`TlsServerConfig::with_scram_channel_binding`）。
+//!   `--tls-cert`／`--tls-key` の指定時のみ意味を持ち、単独指定は組合せ不正として fail-closed 拒否する
+//!   （`main::resolve_tls_options` 参照）。`enable` で葉証明書の署名アルゴリズムに RFC 5929 が定義する
+//!   ハッシュが無い（Ed25519 など）場合は libpq の `channel_binding=prefer`／`require` が接続失敗しうる
+//!   （`docs/design/tls-channel-binding.md`）ため、`main.rs` が [`check_scram_channel_binding`] で起動時に
+//!   fail-closed 拒否する。RSA／ECDSA の CA が署名した葉証明書（署名 OID が RSA／ECDSA 系）なら `enable` を許可する
 
 use std::path::Path;
 use std::sync::Arc;
@@ -238,11 +225,9 @@ pub fn check_scram_channel_binding(
 }
 
 /// `cert`（証明書チェーン PEM）・`key`（Ed25519 PKCS#8 秘密鍵 PEM）から
-/// [`TlsServerConfig`] を構築する（Issue #967）。`PLUS` 提示は既定 `false`
-/// （非提示）のまま構築する後方互換の薄いラッパーで、実体は
-/// [`load_server_config_with_options`] に委譲する（codex-review PR #1087
-/// P1 是正: 公開関数へ必須引数を追加すると既存呼び出し元を破壊するため、
-/// 2 引数のシグネチャ自体は変えない）。
+/// [`TlsServerConfig`] を構築する。`PLUS` 提示は既定 `false`（非提示）のまま構築する薄いラッパーで、
+/// 実体は [`load_server_config_with_options`] に委譲する（公開関数へ必須引数を足すと既存の呼び出し元を
+/// 壊すため、2 引数のシグネチャは変えない）。
 ///
 /// 手順（鍵を先に読むのは、葉証明書の公開鍵照合に公開鍵が要るため）:
 /// 1. `key` から Ed25519 seed を読み、署名鍵を導出する。
@@ -363,8 +348,7 @@ mod tests {
         // `TlsServerConfig`（`Ok` 側）は鍵・証明書を保持するため `Debug` を
         // 導出しない（内容を誤ってログへ出さないための設計判断）。
         // `expect_err` は `Ok` 側に `Debug` を要求するため使わず、`match` で
-        // 直接判定する。2 引数版の呼び出しが壊れないことも兼ねて確認する
-        // （codex-review PR #1087 P1 是正: 破壊的シグネチャ変更の回帰確認）。
+        // 直接判定する。2 引数版の呼び出しが壊れないことも兼ねて確認する。
         match load_server_config(
             Path::new("/nonexistent/cert.pem"),
             Path::new("/nonexistent/key.pem"),
