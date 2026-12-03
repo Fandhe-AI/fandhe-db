@@ -2877,4 +2877,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 
 - 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
 - 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
-- 対象外: `EXPLAIN MERGE` は #3778、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+- 対象外: `EXPLAIN MERGE` は #3778（受理済み）、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。
+
+## #3778 DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 許可リストで `EXPLAIN [ANALYZE] MERGE` を元が実表の形に限り受理し、`merge_explain_outcome` は共有 write txn から `bind_merge_stmt_in_writer` で束縛・計画する（木の組み立ては `ReadSource` 総称の共通関数）。VERBOSE・部分クエリの元・ビューは `0A000` のまま。
+- 新設テスト: `sql_t40_up/sql3778_txn_explain_merge.rs`。設計記録は `explicit-transaction.md` の「#3778 の実装記録」。
+- 対象外: 部分クエリの元・ビュー対象は #3691、VERBOSE は #3694、Describe は #3697、PG17 照合は #3698。キャンセル・世代キャッシュ・wire 層・トリガ発火の固定は未実施。

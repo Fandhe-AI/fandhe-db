@@ -3,7 +3,7 @@
 //!
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
-//! 事後の状態が一致することを固定する。残る拒否（ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は
+//! 事後の状態が一致することを固定する。残る拒否（ビュー・一時表・removed・SCHEMA・guarded）は
 //! 固定文言の `0A000` のままで、各テストに受け皿を `tracked:` で付ける。拡張クエリ（Parse・Describe(S)・Bind・
 //! Describe(P)・Execute）は Issue #3829 で受理し、同じオラクルと一致することを固定する（Describe は共有 write txn から束縛する）。
 //! 元が部分クエリの形は Issue #3972 で、内側が最上位の読み取りと同じ判定を通る形（実表・結合・集計・集合演算・定数式）に限り
@@ -774,7 +774,7 @@ fn triggers_for_events_in_when_clauses_match_the_committed_ddl_oracle() {
     }
 }
 
-// tracked: #3691, #3694, #3533, #3713, #3769, #3782
+// tracked: #3691, #3533, #3713, #3769, #3782
 // intentional: docs/design/explicit-transaction.md
 #[test]
 fn forms_that_stay_rejected_after_ddl() {
@@ -838,20 +838,6 @@ fn forms_that_stay_rejected_after_ddl() {
             Some(SCHEMA_MSG),
         ),
         ("guarded", &[], "CREATE ROLE rx", mg, Some(GUARDED_MSG)),
-        (
-            "explain",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
-        (
-            "explain-analyze",
-            &[],
-            ADD_EXTRA,
-            "EXPLAIN ANALYZE MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE",
-            None,
-        ),
         (
             "plpgsql-block",
             &[],

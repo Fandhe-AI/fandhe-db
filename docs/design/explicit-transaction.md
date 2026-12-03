@@ -4172,4 +4172,15 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **付け替えた注記・テスト**: `sql3550_txn_explain_copy`（受理の確認へ）、`sql3718`・`sql3735`（`explain`・`explain-analyze` の拒否行を新設ファイルへ移した）、`sql3775`（結合形 VERBOSE に `tracked: #3694`）。
 - **テスト**: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`（DDL 4 形 × UPDATE FROM・DELETE USING × 素・ANALYZE・JSON・RETURNING の両世界一致、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態と ROLLBACK、残る拒否の固定文言と他テナント行の有無での不変、未コミットの不可視、世代の再利用、SAVEPOINT 巻き戻しと積み直し、期限切れ `57014`）と `wire_proto/sql3777_txn_explain_joined_dml.rs`（psql 形・暗黙 Tx）。
 - **未実施**: 拡張クエリ（Describe・Bind・Execute）の専用テスト、文の途中のキャンセル、トリガ発火の EXPLAIN 側の固定、PG17 実機照合ハーネスへの行の追加。これらは本記録の時点で未検証。
-- **対象外**: `EXPLAIN MERGE` は #3778、結合形の VERBOSE は #3694、2 表以上・`ON` つきは #3534、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
+- **対象外**: `EXPLAIN MERGE` は #3778（受理済み。下の「#3778 の実装記録」）、結合形の VERBOSE は #3694、2 表以上・`ON` つきは #3534、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
+
+## #3778 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] MERGE`。SQL-80・SQL-79・SQL-75 のポインタ。親 #3694）
+
+- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` の `dml_ok` で、`ExplainDml::Merge` を元が `MergeSource::Table` の形に限り受理する。元が部分クエリの形は閉じたまま（#3691）。ビュー対象・ビュー元は構文の段で区別できないため、`bind_merge_stmt_in_writer` が固定文言の `0A000` で拒否する。`dml_verbose_ok` は変えず、`EXPLAIN (VERBOSE) MERGE` は拒否のまま（#3694）。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま。
+- **実行本体**: `merge_explain_outcome`（`core/merge_exec.rs`）に `schema_txn` を渡す。`Some` のときは `execute_merge_in_txn` と同じ `bind_merge_stmt_in_writer` で共有 write txn から束縛し、木の組み立ては `ReadSource` 総称の `merge_explain_tree_from` を両分岐が共有する（第 2 の変換を持たない）。元が部分クエリの形は writer 経路で固定文言の拒否（多重防御）。write txn の `snapshot()` は `None` なので世代キャッシュに載らない。`run_explain_dml` の `Merge` の早期拒否は撤去した。
+- **ANALYZE**: 配線の追加なし。計画段は上の経路、実行段は `execute_merge_in_txn` が本体と同じトリガ発火・台帳・`mark_written` を通す。
+- **拡張クエリ**: Describe は `QUERY PLAN` の単一列で変更なし。Execute は許可リストに従って DDL の後の Parse・Bind が受理され、DDL の前に Bind した portal は既存の版ゲートの固定文言（#3822）のまま。
+- **付け替えた注記・テスト**: `sql3736_txn_merge` の `explain`・`explain-analyze` の拒否行を新設ファイルの受理へ移し `tracked: #3694` の項を外した。`sql3777_txn_explain_joined_dml` の `merge` 行と `tracked: #3778` を外した。
+- **テスト**: `sql_t40_up/sql3778_txn_explain_merge.rs`（DDL 4 形 × MERGE 7 形 × 素・ANALYZE・JSON の両世界一致、木の行・`actual_rows` の絶対値、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態・COMMIT・ROLLBACK、SAVEPOINT への `ROLLBACK TO` と積み直し、残る拒否の固定文言、3 テナントの不変と未コミットの不可視）。
+- **未実施**: 文の途中のキャンセル・期限切れ（`57014`）、世代キャッシュの再利用、拡張クエリ・暗黙 Tx・psql 形の wire 層の専用テスト、トリガ発火の EXPLAIN ANALYZE と本体の一致の固定、autocommit の受理範囲の表、PG17 実機照合（#3698）。
+- **対象外**: 部分クエリの元・ビュー対象の MERGE は #3691、拡張クエリの Describe の読み取り元は #3697、PG17 照合は #3698、`EXPLAIN (VERBOSE) MERGE` は #3694、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。
