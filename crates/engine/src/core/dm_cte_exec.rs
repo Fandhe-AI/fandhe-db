@@ -82,7 +82,7 @@ impl EngineCore {
 
     /// 事前 3 段の表スキーマの読み取り源。`Some(w)`（DDL 済みの Tx）は共有 write txn から読み、同じ Tx で作った表・
     /// 足した列・変えた型を解決する。`None` は従来どおり確定済みカタログ（新しい read txn。DDL なしの Tx・
-    /// autocommit・Describe）。どちらも行識別方式のゲートとエラーの写像は同じ。世代キャッシュは経由しない（V4。Issue #3967）。
+    /// autocommit）。どちらも行識別方式のゲートとエラーの写像は同じ。世代キャッシュは経由しない（V4。Issue #3967・#3969 で Describe も `Some(w)` を渡す）。
     fn dm_cte_table_schema(
         &self,
         ddl_writer: Option<&redb::WriteTransaction>,
@@ -177,31 +177,50 @@ impl EngineCore {
 
     /// 拡張クエリの Describe 腕から呼ぶ。書き込みは一切実行せず、主クエリの結果列メタを返す。
     /// 副文を読む形は外側処理後の列メタ、実表等を読む形は読み取り文の列メタ（Execute と同じ入口）。
+    ///
+    /// `ddl_writer` は DDL 済みの明示 Tx の共有 write txn（Issue #3969。SQL-63・SQL-80 のポインタ）。`Some` なら、
+    /// Execute の事前 3 段と同じ読み取り元（write txn）から表スキーマを引き、同じ Tx で作った表・足した列を
+    /// 解決する。`None` は DDL を積んでいない Tx・autocommit 用で、確定済みカタログから導く。
+    /// どちらも書き込み・台帳の照合と記録・段 A・世代キャッシュへの登録は行わない（V4）。
+    /// 呼び出し元は `describe_parsed_in_session_src` の `DataModifyingCte` の腕（Describe 3 経路と Parse の刻印が
+    /// writer を渡して経由する）。
     pub(super) fn describe_data_modifying_cte(
         &self,
         session: &SessionState,
         stmt: &ValidatedDataModifyingCte,
         skip: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
+        ddl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<ColumnMeta>, SqlSurfaceError> {
         // Execute と同じ順序（外側の束縛 → 全副文の RETURNING の事前束縛）で検査し、
         // 参照されない副文の束縛エラーも Describe で報告する（Issue #3251）。
         if let DmMain::Read(read) = &stmt.main {
             let parsed = super::ParsedSql::Statement((**read).clone());
-            let columns = self
-                .describe_parsed_in_session_impl(session, &parsed, skip, &[], limits)?
-                .ok_or_else(|| SqlSurfaceError::Internal {
-                    detail: "internal error".to_string(),
-                })?;
-            self.prebind_substatement_returning(session, stmt, None)?;
-            return Ok(columns);
-        }
-        let plan = self
-            .plan_data_modifying_outer(session, stmt, limits, None)?
+            let columns = match ddl_writer {
+                Some(w) => self.describe_parsed_in_session_src(
+                    session,
+                    &parsed,
+                    skip,
+                    &[],
+                    limits,
+                    None,
+                    None,
+                    Some(w),
+                ),
+                None => self.describe_parsed_in_session_impl(session, &parsed, skip, &[], limits),
+            }?
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-        self.prebind_substatement_returning(session, stmt, None)?;
+            self.prebind_substatement_returning(session, stmt, ddl_writer)?;
+            return Ok(columns);
+        }
+        let plan = self
+            .plan_data_modifying_outer(session, stmt, limits, ddl_writer)?
+            .ok_or_else(|| SqlSurfaceError::Internal {
+                detail: "internal error".to_string(),
+            })?;
+        self.prebind_substatement_returning(session, stmt, ddl_writer)?;
         Ok(plan.columns().to_vec())
     }
 

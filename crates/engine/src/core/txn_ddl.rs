@@ -436,11 +436,11 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// 他の形は従来どおり（拒否を増やすだけで受理の範囲は広げない）。engine の `describe_parsed_in_txn_unscrubbed`・
 /// `describe_prepared_in_txn_observed`・`refresh_prepared_src_view` から呼ばれる。
 ///
-/// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
+/// 許可リストが受理する形はここも `Ok` を返し、列の導出は呼び出し側が行う。拒否側の判定（`removed`・`schema_changed`・
+/// `guarded` の Tx）だけをここで Execute と共有する。
 /// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
-/// `MERGE` は Issue #3829 で Describe を共有 write txn からの束縛（`describe_merge_writer`）へ置き換え、拡張クエリも受理する。
-/// データ変更 CTE は Issue #3967 で簡易クエリだけ受理し、拡張クエリは [`check_simple_query_only_after_ddl`] で拒否する
-/// （受け皿 #3691。拡張クエリを受理するときは、このゲートを writer 導出〔`insert_select_writer_target` と同じ型〕へ置き換えること）。
+/// `MERGE`（Issue #3829）・データ変更 CTE（Issue #3969）は Describe を共有 write txn からの束縛
+/// （`describe_merge_writer`・`describe_dm_cte_in_txn_writer`）へ置き換え、拡張クエリも受理する。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -458,10 +458,12 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。データ変更 CTE が該当する（Issue #3967。拡張クエリの受け皿は #3691。
-/// `DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829 で拡張クエリも受理）。
+/// （Issue #3718。SQL-80 のポインタ）。現在はこの形が無い（`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829、
+/// データ変更 CTE は Issue #3969 で拡張クエリも受理した）。将来、簡易クエリだけ受理する形を足すときの結線先として
+/// 関数と呼び出し（[`check_post_ddl_describe`]・[`check_prepared_portal_after_ddl`]）を残す。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    matches!(parsed.peel_session_route(), ParsedSql::DataModifyingCte(_))
+    let _ = parsed;
+    false
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -655,13 +657,13 @@ pub(super) fn check_post_ddl_statement(
                 && !temp_routed
                 && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
         }
-        // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE は簡易クエリに限り受理する。事前 3 段（外側の事前計画・
+        // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE を受理する（拡張クエリは Issue #3969）。事前 3 段（外側の事前計画・
         // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
         // （`dm_cte_exec`。`ddl_writer`）。主クエリが実表等を読む形（`DmMain::Read`）は最上位の読み取りと同じ
         // [`post_ddl_read_allowed`] に通す（ビューを読む形は解析の段の重ね見のゲートで `0A000`。受け皿は #3769）。
-        // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは
-        // [`simple_query_only_after_ddl_form`] で、副文の対象表・波及先のトリガは [`check_post_ddl_triggers`] で閉じる
-        // （受け皿は #3691）。`guarded`・`schema_changed` は上の分岐で閉じたまま。
+        // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは Issue #3969 で受理する
+        // （Describe は `describe_dm_cte_in_txn_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
+        // 副文の対象表・波及先のトリガは [`check_post_ddl_triggers`] で閉じる。`guarded`・`schema_changed` は上の分岐で閉じたまま。
         ParsedSql::DataModifyingCte(v) => {
             !removed
                 && !schema_changed
@@ -899,7 +901,7 @@ pub(super) fn check_post_ddl_triggers(
             vec![v.target_table().to_string()],
             super::merge_exec::merge_trigger_event_bits(v),
         ),
-        // Issue #3967: データ変更 CTE も同様（受け皿は #3691）。副文の対象表（重複なし）と、副文のイベントの和
+        // Issue #3967: データ変更 CTE も同様（受け皿は #3968）。副文の対象表（重複なし）と、副文のイベントの和
         // （保守的。INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE）で数える。参照アクションの子表の
         // 走査は下の UPDATE・DELETE の成分ごとの走査が担う。発火は検証していないため、この腕が無いと許可リストを
         // 開いた瞬間にトリガ付きの表が素通りする（P0）。

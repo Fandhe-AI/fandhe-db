@@ -1,14 +1,12 @@
-//! DDL を積んだ明示 Tx のデータ変更 CTE（`WITH d AS (INSERT|UPDATE|DELETE ...) SELECT ...`。簡易クエリのみ）の結合テスト
+//! DDL を積んだ明示 Tx のデータ変更 CTE（`WITH d AS (INSERT|UPDATE|DELETE ...) SELECT ...`。簡易クエリ。拡張クエリは `sql3969_txn_dm_cte_extended`）の結合テスト
 //! （Issue #3967。SQL-63・SQL-80 のポインタ。設計記録: `docs/design/explicit-transaction.md` の #3967 の実装記録）。
 //!
 //! 事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの
 //! 読み取りはすべて共有 write txn を読む。オラクルは「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、
-//! 結果・コマンドタグ・SQLSTATE・文言・事後の状態が一致することを固定する。残る拒否（拡張クエリ・トリガ・ビュー・
+//! 結果・コマンドタグ・SQLSTATE・文言・事後の状態が一致することを固定する。残る拒否（トリガ・ビュー・
 //! 一時表・removed・SCHEMA・guarded）は固定文言の `0A000` のままで、各テストに受け皿を注記で付ける。
 
-use std::sync::Arc;
-
-use engine::core::{EngineCore, PreparedSql};
+use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
 use engine::policy::PolicyContext;
 use engine::sql::allowlist::SqlSurfaceError;
@@ -729,7 +727,7 @@ fn trigger_run(i: usize, action: &str, trigger: &str, sql: &str) -> (String, usi
     (e, audit, parents, tts)
 }
 
-// tracked: #3691
+// tracked: #3968
 #[test]
 fn triggers_on_substatement_targets_reject_before_any_write() {
     let cascade = "ON DELETE CASCADE";
@@ -843,92 +841,6 @@ fn forms_that_stay_rejected_after_ddl() {
         assert_eq!(txn.status(), TransactionStatus::Failed, "{label}");
         run_ok(&core, "alice", &mut s, &mut txn, "ROLLBACK");
         assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 3, "{label}");
-    }
-}
-
-/// 準備済み文の Parse（拡張クエリの Parse）。
-fn parse<'a>(
-    core: &'a EngineCore,
-    session: &SessionState,
-    txn: &SessionTransaction<'a>,
-    sql: &str,
-) -> Result<Arc<PreparedSql>, SqlSurfaceError> {
-    core.parse_sql_prepared_with_declared_in_txn(session, txn, sql, &[])
-        .map(Arc::new)
-}
-
-// 拡張クエリ（Describe(S)・Bind・Describe(P)・Execute）は、DDL の前に Parse した文でも後に Parse した文でも固定文言の
-// `0A000`。列を公告せず、書き込みも台帳の記録も残さない。
-// tracked: #3691
-#[test]
-fn extended_query_stays_rejected_after_ddl() {
-    let sql = "WITH d AS (UPDATE t SET extra = 'x' WHERE id >= 1 AND id <= 1 RETURNING id, extra) SELECT id, extra FROM d LIMIT 10 USING OPERATION_ID 'ext-1'";
-    for parse_before_ddl in [false, true] {
-        let (core, _g) = new_core(&format!("sql3967-ext-{parse_before_ddl}"));
-        seed(&core);
-        let mut s = ddl_session();
-        assert!(s.bind_resolution_tenant("alice"));
-        let mut txn = core.new_session_transaction();
-        run_ok(&core, "alice", &mut s, &mut txn, "BEGIN");
-        let before = if parse_before_ddl {
-            parse(&core, &s, &txn, sql).ok()
-        } else {
-            None
-        };
-        run_ok(&core, "alice", &mut s, &mut txn, ADD_EXTRA);
-        let prepared = match before {
-            Some(p) => Ok(p),
-            None => parse(&core, &s, &txn, sql),
-        };
-        let mut codes: Vec<String> = Vec::new();
-        match prepared {
-            Err(e) => codes.push(format!("parse {}: {e}", e.wire_code())),
-            Ok(p) => {
-                match core.describe_prepared_in_txn(&s, &txn, &p) {
-                    Err(e) => codes.push(format!("describe {}: {e}", e.wire_code())),
-                    Ok(cols) => panic!("describe must not advertise columns: {cols:?}"),
-                }
-                let refreshed = core.refresh_prepared_in_txn(&s, &txn, &p);
-                match refreshed {
-                    Err(e) => codes.push(format!("refresh {}: {e}", e.wire_code())),
-                    Ok(r) => match core.bind_refreshed_in_txn(&s, &txn, &r, &[]) {
-                        Err(e) => codes.push(format!("bind {}: {e}", e.wire_code())),
-                        Ok(parsed) => {
-                            match core.describe_parsed_in_txn(&s, &txn, &parsed) {
-                                Err(e) => codes.push(format!("describe-p {}: {e}", e.wire_code())),
-                                Ok(cols) => panic!("describe(P) must not advertise: {cols:?}"),
-                            }
-                            match core.execute_prepared_in_txn(
-                                &ctx("alice"),
-                                &mut s,
-                                &mut txn,
-                                &r,
-                                &parsed,
-                            ) {
-                                Err(e) => codes.push(format!("execute {}: {e}", e.wire_code())),
-                                Ok(o) => panic!("extended execute must be rejected: {o:?}"),
-                            }
-                        }
-                    },
-                }
-            }
-        }
-        assert!(!codes.is_empty());
-        for c in &codes {
-            assert!(
-                c.contains(" 0A000: "),
-                "parse_before_ddl={parse_before_ddl}: {c}"
-            );
-        }
-        let _ = run(&core, "alice", &mut s, &mut txn, "ROLLBACK");
-        assert_eq!(count(&core, &mut s, "SELECT id FROM t"), 3);
-        // 台帳は残らない（同じ ID を別の文で使える）。
-        auto_ok(
-            &core,
-            "alice",
-            &mut s,
-            "INSERT INTO t (id, body) VALUES (50, 'z') USING OPERATION_ID 'ext-1'",
-        );
     }
 }
 
