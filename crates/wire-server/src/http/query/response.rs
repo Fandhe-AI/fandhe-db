@@ -1,67 +1,23 @@
-//! `QueryResult`（`search`／`scan`／`aggregate` 成功時。engine 側 SQL 表層の
-//! 結果セット形状。ポインタ: SQL-1〜4・SQL-13〜15）→ NoSQL 表層の JSON 応答本文
-//! `{"columns":[{"name":...,"type":...}],"rows":[[...],...],"row_count":n}`
-//! への写像（Issue #762。対象ビヘイビア TASK-181・NOSQL-11。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-181・`docs/spec/04-behavior/nosql-surface.md`
-//! NOSQL-11）。
+//! `QueryResult`（`search`／`scan`／`aggregate` 成功時。SQL-1〜4・SQL-13〜15）→ NoSQL 表層の JSON 応答本文
+//! `{"columns":[{"name":...,"type":...}],"rows":[[...],...],"row_count":n}` への写像
+//! （NOSQL-11。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! 責務境界: [`crate::http::error_body`] の成功系対応物であり、同じく
-//! 「本文 `String` を返すまで」に閉じる純関数を提供する。ステータス行・
-//! `Connection: close`・`Content-Type`／`Content-Length`・CRLF の組み立てや
-//! ソケット I/O は含まない（応答エンベロープは #746 の責務）。
+//! 責務境界: [`crate::http::error_body`] の成功系対応物で、本文 `String` を返すまでに閉じる純関数
+//! （ステータス行・ヘッダ・ソケット I/O は含まない）。`score`／`id` を独自に付加しない。
+//! `explain: true` 時の `{"explain":[...]}` 応答は独立の [`encode_explain`] が担う。
 //!
-//! `explain: true` 時の `{"explain":["<行>", ...]}` 応答は [`encode_explain`]
-//! が担う（TASK-186・NOSQL-10。Issue #765）。`encode`（`columns`／`rows`／
-//! `row_count`）とは独立の関数として分離し、`search`／`scan`／`aggregate` の
-//! 通常応答へ影響を与えない。
+//! `columns[].type` は SQL 表層 `RowDescription` と同一の対応表（[`crate::result_encoder::WireType`]）を共有する。
+//! `VECTOR` 列は wire と同じく `"text"` と公告しつつ値は native JSON 配列で返す（型名は wire 同一性、値表現は
+//! JSON のロスレス性を優先する意図的な非対称。値を文字列化する「修正」はしないこと）。`Computed` 列は
+//! `"text"` 固定で、wire 側が静的な結果型 OID を公告するのとは意図的に非対称（型名化は spec 判断が必要）。
 //!
-//! スコープ外（隣接 Issue と二重実装しない）:
-//! - `score` の送出有無・`columns` 指定に応じた投影の絞り込み（#763・#766。
-//!   本モジュールは `QueryResult.columns`／`rows[].cells` をそのまま写像し、
-//!   `ResultRow.score`／`id` を独自に付加しない）
-//! - 接続ハンドラからの呼び出し結線（#747／#758 以降）
-//!
-//! `columns[].type` の型名は SQL 表層の `RowDescription`
-//! （[`crate::result_encoder::encode_row_description`]）が公告する PostgreSQL
-//! 型名と**同一の対応表**（[`crate::result_encoder::WireType`]）を共有する
-//! （`Id`・`Scalar`）。`VECTOR` 列は wire 側と同じく `"text"` として公告される
-//! 一方、値そのものは wire の text フォーマットではなく native JSON（配列・数値・
-//! 真偽値）で返す——**型名は wire 側との同一性を、値表現は JSON としての
-//! ロスレス性をそれぞれ優先する意図的な非対称**であり、値表現を型名に合わせて
-//! 文字列化する「修正」はしないこと。
-//!
-//! `Computed`（集計・式項目）列は、wire 側 `RowDescription` が Issue #1173 で
-//! 静的な結果型の OID（`COUNT` → `int8` など）を公告するのに対し、本表層は
-//! NOSQL-11 の契約に従い `"text"` 固定のまま据え置く（wire 側との**意図的な非対称**。
-//! 計算列の型名化は NOSQL-11／NOSQL-17 の spec 判断が必要なため別途扱う）。
-//!
-//! 値表現（`Cell` → JSON）:
-//! - `Cell::Null` → `null`
-//! - `Cell::Integer(u64)` → JSON number（10進テキスト。`u64::MAX` まで桁落ち
-//!   なく表現できるが、2^53 を超える値を JS 系クライアントが `JSON.parse`
-//!   すると仮数部の精度により丸められうる。文字列化への変更は spec 側判断
-//!   に委ねる〔TASK-185〕。表現自体は RFC 8259 上有効な JSON number）
-//! - `Cell::Float(f64)` → JSON number。**非有限（NaN／±∞）は `null` へ丸め
-//!   ず `Err` で fail-closed**（`"NaN"`／`"Infinity"` は妥当な JSON number
-//!   ではないため）。engine は評価時に非有限を `22000` で拒否する契約だが、
-//!   本モジュールは多層防御として同じ制約を持つ
-//! - `Cell::Bool(bool)` → `true`／`false`（native JSON 真偽値）
-//! - `Cell::Date(i32)`／`Cell::Timestamp(i64)` → JSON string（ISO テキスト。
-//!   `engine::datetime::format_date`／`format_timestamp` へ委譲。TABLE-13・
-//!   TASK-197、Issue #884）
-//! - `Cell::Text(String)` → JSON string。[`crate::http::error_body::
-//!   escape_json_string_into`] を列名と共通で再利用する
-//! - `Cell::Vector(Vec<f32>)` → JSON array of number（要素は `f32::to_string()`。
-//!   `crate::result_encoder::cell_to_text` の `[1,2.5]` 表現と要素の数値表記が
-//!   一致する）。要素の非有限も同様に `Err`
-//! - `Cell::Bytes(Vec<u8>)` → JSON string（標準 base64・パディングあり。
-//!   `crate::http::query::base64_std::encode_base64_std`。wire 側の `\x` 16 進
-//!   テキスト表現とは異なる——値表現は表層ごとの規約〔B7〕であり、`BYTEA` に
-//!   限り型名の wire 側同一性より JSON との親和性を優先する。Issue #886）
-//!
-//! 出力不変条件: [`crate::http::error_body::encode`] と同じくキー順固定
-//! （`columns` → `rows` → `row_count`）・空白なし・0x20 未満のバイトを含まない
-//! （`Content-Length`〔#746〕算出対象を安定させる）。
+//! 値表現（`Cell` → JSON）: `Null` → `null`、`Bool` → `true`／`false`、`Text` → string（列名と共通の
+//! [`crate::http::error_body::escape_json_string_into`]）。
+//! - `Integer(u64)`: 10 進の JSON number。`u64::MAX` まで桁落ちなく出すが、2^53 超を JS 系 `JSON.parse` が読むと丸められうる（文字列化は spec 判断）。
+//! - `Float(f64)`・`Vector(Vec<f32>)`: JSON number／array。非有限（NaN／±∞）は妥当な JSON number でないため `null` へ丸めず `Err` で fail-closed。
+//! - `Date(i32)`／`Timestamp(i64)`: ISO テキストの string（`engine::datetime::format_date`／`format_timestamp`）。
+//! - `Bytes(Vec<u8>)`: 標準 base64（パディングあり。`base64_std::encode_base64_std`）の string。`BYTEA` は wire 側の `\x` 16 進より JSON との親和性を優先する。
+//! - 出力不変条件: キー順固定（`columns` → `rows` → `row_count`）・空白なし・0x20 未満のバイトを含まない。
 
 use std::fmt::Write as _;
 
@@ -910,9 +866,8 @@ mod tests {
 
     /// `INTEGER`／`BIGINT` 列（Issue #881・TABLE-13・TASK-196）が `RowDescription`
     /// の OID と JSON `columns[].type` の双方で `int4`（OID 23）／`int8`（OID 20）
-    /// として一致公告されることを固定する（Issue #903 レビュー指摘: 一律 `text`
-    /// （OID 25）へ写像すると psql・ドライバ・ORM・JSON クライアントが整数列を
-    /// 文字列として扱ってしまうため是正）。
+    /// として一致公告されることを固定する（一律 `text`（OID 25）へ写像すると
+    /// psql・ドライバ・ORM・JSON クライアントが整数列を文字列として扱うため）。
     #[test]
     fn integer_and_bigint_columns_announce_nosql_type_names() {
         let columns = vec![
@@ -1421,8 +1376,8 @@ mod tests {
     #[test]
     fn u64_max_integer_cell_has_no_precision_loss_in_decimal_text() {
         // `engine::json::JsonNumber::PosInt` は `u64::MAX` を無損失に表現できる
-        // ため（Issue #823 レビュー指摘対応）`parse_json` 経由の往復でも精度は
-        // 失われないが、本テストは `encode` が生成する 10 進テキスト自体が
+        // ため `parse_json` 経由の往復でも精度は失われないが、
+        // 本テストは `encode` が生成する 10 進テキスト自体が
         // `u64::MAX` と一致することを検証する（JSON パーサの実装詳細に
         // 依存しない、応答文字列そのものに対する直接検証）。
         let result = QueryResult {

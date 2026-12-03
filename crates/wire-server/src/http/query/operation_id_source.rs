@@ -1,17 +1,14 @@
 //! 書き込み op（`insert`／`update`／`delete`）の `operation_id` 供給元の解決
-//! （Issue #2064。親 #2062・TASK-253・ポインタ: `docs/spec/04-behavior/http-transport.md`
-//! HTTP-14 (1)(3)(4)）。
+//! （ポインタ: `docs/spec/04-behavior/http-transport.md` HTTP-14 (1)(3)(4)）。
 //!
 //! 呼び出し文脈: `gate::handle` が `Idempotency-Key` ヘッダを検証済みの
 //! [`OperationId`] として取り出し（`crate::http::idempotency_key`）、各 op の
-//! `execute` が本文の `operation_id` と合わせて本関数へ渡す。3 op に同一の取り出し
-//! ロジックが重複していたため、ここへ単一情報源として集約する。
+//! `execute` が本文の `operation_id` と合わせて本関数へ渡す。
 //!
 //! ## 規則
 //!
-//! - 本文の `operation_id` の欠落・`null`・空文字は「省略」（従来どおり。ヘッダの
-//!   空値が `42601` になるのとは意図的に非対称）。値があれば `OperationId::parse`
-//!   （エラーは従来どおり `23502`／`22000`）。
+//! - 本文の `operation_id` の欠落・`null`・空文字は「省略」（ヘッダの空値が `42601` になる
+//!   のとは意図的に非対称）。値があれば `OperationId::parse`（エラーは `23502`／`22000`）。
 //! - 本文のみ → 本文値、ヘッダのみ → ヘッダ値、どちらも無し → `None`
 //!   （要否判定は engine の `LedgerMode` が担う）。
 //! - 両方ある場合はバイト単位の完全一致（trim・大小文字の正規化なし）を必須とし、

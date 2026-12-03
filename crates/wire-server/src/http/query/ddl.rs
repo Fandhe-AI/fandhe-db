@@ -1,133 +1,23 @@
-//! `POST /v1/query` の `create_table`／`alter_table`／`drop_table` op を
-//! SQL 表層の DDL（SQL-23）と**同一の実行器**
-//! （`engine::core::EngineCore::execute_parsed_in_session`）へ、SQL テキストを
-//! 組み立てずトークン列として到達させるモジュール（Issue #910・NOSQL-13・
-//! TASK-207。ポインタ: `docs/spec/05-tasks.md` TASK-207・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-13・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-23）。
-//!
-//! ## 設計（第 2 の DDL 実行器・第 2 の権限判定を作らない）
-//!
-//! JSON の各フィールドを `engine::sql::lexer::Token` へ直接写像し、
-//! `engine::sql::allowlist::{validate_create_table_tokens_with_implicit_id,
-//! validate_alter_table_tokens, validate_drop_table_tokens}`（crate 外部公開。
-//! Issue #910 で pub 化）へそのまま渡す。これは `EngineCore::
-//! parse_sql_prepared`／`bind_prepared`（拡張クエリプロトコルの `$n` を実値の
-//! `Token::StringLiteral` へ置換したトークン列を「SQL テキストへ戻さず」
-//! パーサーへ渡す設計）と同じ前例に倣う——文字列連結ではなく構造化トークン列
-//! を渡すことで、SQL 表層が適用する構造検証（予約列名・列名重複・列数／
-//! 制約数上限・PRIMARY KEY／UNIQUE／FOREIGN KEY の finalize 処理等）を
-//! すべてそのまま享受し、複製しない。
-//!
-//! `validate_*_tokens` はいずれもカタログ照会を行わない契約（SQL 表層と
-//! 同じ）。DDL 実行権限ゲート（`engine::sql::ddl::require_ddl_permission`）・
-//! カタログ照会を含む実行本体は、[`execute_create_table`]・
-//! [`execute_alter_table`]・[`execute_drop_table`] が `ParsedSql` を包んで渡す
-//! `EngineCore::execute_parsed_in_session` 単独が担う。本モジュールに第 2 の
-//! 権限判定は存在しない。
-//!
-//! ## セッションへの DDL 実行権限の受け渡し
-//!
-//! `principal.ddl_allowed()`（`http::session::store::SessionStore` が
-//! セッション発行時に `UserStore::is_ddl_allowed` から確定させた値。
-//! `http::session::issue` モジュール doc 参照）が真のときのみ
-//! `SessionState::allow_ddl()` を呼ぶ。権限を持たない主体には、対象テーブル
-//! の有無にかかわらず常に `42501`（`require_ddl_permission` がカタログ照会
-//! より前に判定するため。`ParsedSql::CreateTable` 等のドキュメント参照）が
-//! 返る——存在オラクルにならない。
-//!
-//! ## `create_index`／`drop_index`（Issue #2108・NOSQL-19）
-//!
-//! `create_index` は `CREATE INDEX <name> ON <table> [USING <method>]
-//! (<col> [<opclass>], ...) [WITH (m = n, ef_construction = n)]`、`drop_index` は
-//! `DROP INDEX <name>` のトークン列へ写像し、`validate_create_index_tokens`／
-//! `validate_drop_index_tokens` と [`run_ddl`] を通す（op 形の設計は
-//! `docs/design/nosql-index-ddl-mapping.md`）。`method`／`opclass`／`with` のキーは
-//! 固定語彙の `match` だけで固定トークンへ写し、untrusted 文字列を `Token::Ident` へ
-//! 流用しない。method と opclass の組み合わせ・`WITH` の範囲検証は engine が担う。
-//!
-//! ## 列型の語彙（Issue #1409）
-//!
-//! `create_table.columns[*]` と `alter_table.add_column` は共通の
-//! [`column_type_tokens`] で型を写像し、SQL 表層と同じ型集合（全スカラー型・
-//! `numeric`・`vector`・ENUM・配列 `{"type":"array","element_type","max_len"}`）を
-//! 受け付ける。型名・`element_type` は固定語彙の `match` で固定トークンへ写し、
-//! 数値パラメータは検証済み整数の 10 進化のみ。配列の要素数上限・VECTOR 要素の
-//! 拒否・ENUM 型名の解決は engine が担い、wire 側に複製しない。
-//! 型と無関係なパラメータの混入は黙って無視せず `42601`（fail-closed）。
-//! SQL の型名エイリアス（`int4`・`int8`・`float4`・`float8` 等。Issue #1529・
-//! TABLE-29）は NoSQL の固定語彙に含めず `42601` で拒否する。`enum_type` の予約型
-//! 判定は engine の `sql::allowlist::is_column_type_keyword` と共有し、エイリアス語が
-//! ENUM 型名として黙って組み込み型へ解決されないようにする。
-//!
-//! ## `alter_table.drop_column`（Issue #1167）
-//!
-//! SQL 表層の `ALTER TABLE ... DROP COLUMN` と同じ入口（トークン列 →
-//! `validate_alter_table_tokens` → `run_ddl`）へ結線する。権限判定・依存検査・
-//! エラー写像は engine 側に一本化され、NoSQL 側に第 2 の判定を持たない。
-//! `ALTER COLUMN TYPE` 相当の op は未提供（別論点）。
-//!
-//! ## `create_table.constraints[].kind == "check"`（Issue #1199）
-//!
-//! `{"kind":"check","name":"<任意>","predicate":[<filter 葉形>, ...]}` を
-//! 表制約 `[CONSTRAINT <name>] CHECK (<葉> AND <葉> ...)` のトークン列へ写像し、
-//! SQL 表層の CHECK（TABLE-16・TASK-204）と同じ `validate_create_table_tokens`
-//! → `run_ddl` へ合流させる。意味検証（列型との整合・既定名の確定・件数上限）と
-//! 書き込み時の検査（違反は `23514`）は engine 側の単一の実装が担い、wire 側に
-//! 型検査・評価器を持たない。
-//!
-//! - `predicate` の各要素は `filter` と同じ語彙（`eq`／`ne`／`prefix`／`like`／範囲 6
-//!   語彙／`in`／`between`／`is_null`／`not_null`・`{"or":[..]}`・`{"not":{..}}`。
-//!   Issue #3246）。形・RLS 述語名・件数／深さ／葉の総数／`in` 要素数の上限は
-//!   `http::query::filter` の形検査段を共有し（第 2 の形パーサを持たない）、
-//!   [`check_node_tokens`] が SQL の `IN`／`BETWEEN`／`IS [NOT] NULL`／`OR`／`NOT`
-//!   のトークン列へ写す（`ne` は `NOT ( col = v )`）。
-//! - 列型との整合・TEXT の BETWEEN（`22000`）・数値列への文字列要素の IN（`22000`）・
-//!   vector 系列の IS NULL（`42601`）等の判定は engine に一本化し、wire で先回りしない
-//!   （SQLSTATE パリティ）。
-//! - CREATE TABLE 時点ではスキーマが無いため、値トークンの種類は JSON 値の型で
-//!   決める（`prefix` は `LIKE '<escaped>%'`、真偽値は `eq` のみ）。
-//! - 表制約としてのみ生成するため既定名は `<table>_check` 系となる（SQL の列制約
-//!   形の `<table>_<col>_check` とは既定名だけが異なる。意図した差分）。
-//! - `kind` と矛盾するフィールド（check への `columns`／`references`、unique／
-//!   foreign_key への `name`）は黙って無視せず `42601` で拒否する（fail-closed）。
-//!
-//! ## `create_table.constraints[].kind == "primary_key"` の `name`（Issue #1437）
-//!
-//! `{"kind":"primary_key","name":"<任意>","columns":[...]}` を
-//! `CONSTRAINT <name> PRIMARY KEY (...)` へ写し、SQL 表層（TABLE-22）と同じ
-//! カタログ表現（`ALTER TABLE ... DROP CONSTRAINT <name>` の対象）にする（NOSQL-13）。
-//! 名前は [`ident_token`] と engine の制約名検証の二段で検証し、重複宣言（`42P16`）・
-//! 名前衝突・名前付き単独 `(id)`（`42601`）の判定は engine に一本化して wire 側では
-//! 先回り判定しない（SQLSTATE パリティを自動的に保つため）。
-//!
-//! ## `alter_table.add_column` の NOT NULL／DEFAULT（Issue #1338・TABLE-16）
-//! - `not_null`（bool）・`default`（文字列・数値・真偽値）を SQL の列制約と同じ順序
-//!   （`NOT NULL` → `DEFAULT <lit>`）のトークン列へ写し、SQL 表層と同じ engine 経路へ
-//!   渡す。vector 列・DEFAULT なし NOT NULL・型不一致等の意味検証は engine に一本化し、
-//!   wire 側では先回り判定しない（SQLSTATE パリティを自動的に保つため）。
-//! - 真偽値は固定語彙の `true`／`false` 識別子へ写す（[`column_default_tokens`]）。
-//! - 制御文字を含む文字列 DEFAULT は create_table と同じく `42601` で拒否する
-//!   （SQL では受理される。意図した差分）。
-//!
-//! ## untrusted 入力の取り扱い
-//! - 識別子（テーブル名・列名・制約参照列・参照先テーブル・ENUM 型名）は
-//!   [`super::ident::check_identifier`]（長さ・文字種の事前フィルタ）を通した
-//!   うえで、`engine::sql::lexer::tokenize` の結果が単一の `Token::Ident`
-//!   （かつ原文と完全一致）であることを要求する（[`ident_token`]）。
-//!   `Token::Ident` を直接組み立てない——lexer がキーワード化する語
-//!   （`select`／`from` 等）を NoSQL だけで作れないようにするため。
-//! - 数値（`dim`／`precision`／`scale`）は `Validated::required_u32` で取得
-//!   した非負整数を 10 進テキストへ変換して `Token::Number` にする。
-//! - `DEFAULT` の数値は [`super::typed_json::number_literal_text`] を再利用
-//!   して正準テキスト化する（`parse_sql_prepared` の前例と同じ、独自の
-//!   float 変換を作らない）。
-//! - `references.on_delete`／`on_update`（Issue #1148・NOSQL-13）は
-//!   [`referential_action_tokens`] の固定語彙 `match` だけで扱い、JSON 文字列
-//!   値を `Token::Ident` へ直接流用しない。語彙外は
-//!   [`DdlError::InvalidRequest`] で拒否する。
-//! - エラー文言は固定英語文言のみとし、untrusted 値を echo しない
-//!   （`super::op::UnsupportedOp` と同じ方針）。
+//! `POST /v1/query` の DDL op（`create_table`／`alter_table`／`drop_table`／`create_index`／`drop_index`）を、
+//! SQL 表層の DDL（SQL-23）と同一の実行器（`EngineCore::execute_parsed_in_session`）へ、SQL テキストを
+//! 組み立てずトークン列として到達させる（ポインタ: `docs/spec/04-behavior/nosql-surface.md` NOSQL-13・NOSQL-19）。
+//! - 設計: JSON の各フィールドを `engine::sql::lexer::Token` へ写像し `validate_*_tokens` へ渡す。構造化トークン列を
+//!   渡すので SQL 表層の構造検証をそのまま使い、第 2 の DDL 実行器・権限判定を持たない。意味検証（型整合・既定名・
+//!   件数上限等）と SQLSTATE パリティは engine に一本化し、wire 側で先回り判定しない。
+//! - 権限: `principal.ddl_allowed()`（セッション発行時に確定）が真のときだけ `SessionState::allow_ddl()` を呼ぶ。
+//!   無権限は対象テーブルの有無にかかわらず `42501`（カタログ照会より前に判定するため存在オラクルにならない）。
+//! - untrusted 入力: 識別子は [`super::ident::check_identifier`] の後、`tokenize` の結果が原文と一致する単一の
+//!   `Token::Ident` であることを要求し、`Token::Ident` は直接組み立てない（[`ident_token`]。lexer がキーワード化する語を NoSQL だけで作れないようにする）。
+//!   型名・`element_type`・`method`／`opclass`／`with`・`on_delete`／`on_update`（[`referential_action_tokens`]）は固定語彙の
+//!   `match` だけで固定トークンへ写し、語彙外は [`DdlError::InvalidRequest`]。数値は検証済み整数の 10 進化、`DEFAULT` の数値は
+//!   [`super::typed_json::number_literal_text`] で正準化する。エラー文言は固定英語で untrusted 値を echo しない。
+//! - 列型（[`column_type_tokens`]）: `create_table.columns[*]`・`alter_table.add_column` 共通で SQL 表層と同じ型集合を受ける。
+//!   型と無関係なパラメータ・`kind` と矛盾するフィールドは黙って無視せず `42601`。SQL の型名エイリアス（`int4` 等）も `42601`（`enum_type` の予約型判定は engine の `is_column_type_keyword` と共有し、エイリアス語が ENUM 型名として組み込み型へ解決されないようにする）。
+//! - `alter_table`: `drop_column` は SQL の `DROP COLUMN` と同じ入口。`add_column` の `not_null`／`default` は
+//!   `NOT NULL` → `DEFAULT <lit>` の順（[`column_default_tokens`]。制御文字を含む文字列 DEFAULT は `42601`）。
+//! - `create_table.constraints[]`: `check` は `filter` と同じ語彙の `predicate` を [`check_node_tokens`] で `CHECK (...)` へ写す
+//!   （値トークンの種類は JSON 値の型で決め、既定名は `<table>_check` 系で SQL の列制約形と異なる）。`primary_key` の `name` は
+//!   `CONSTRAINT <name> PRIMARY KEY (...)` へ写し、[`ident_token`] と engine の制約名検証の二段で検証する。
 
 use engine::core::{EngineCore, ParsedSql};
 use engine::error_format::{ClassifiedError, ErrorClass};

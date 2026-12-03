@@ -1,32 +1,23 @@
 //! [`super::schema::OP_SCHEMAS`] から `POST /v1/query` の要求本文スキーマを
-//! OpenAPI 3.1 文書（[`engine::json::JsonValue`] 木）として機械的に生成する
-//! テスト支援（Issue #2104。親 #2103。NOSQL-20・TASK-253 ポインタ:
-//! `docs/spec/04-behavior/nosql-surface.md`・`docs/spec/05-tasks.md`）。
+//! OpenAPI 3.1 文書（[`engine::json::JsonValue`] 木）として機械的に生成するテスト支援
+//! （NOSQL-20。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）。
 //!
 //! 役割: op 別の要求スキーマの単一情報源は静的表 `OP_SCHEMAS` であり、本モジュールは
-//! それを読み取り専用で OpenAPI へ写像するだけで検証ロジックは持たない。後続の
-//! #2105 のゴールデン検査（`tests/http_nosql/nosql20_openapi_golden.rs`。置き場は
-//! `docs/openapi.json`）、および `examples/openapi_dump.rs` から呼ばれる（配信は `http::openapi_endpoint` が
-//! 埋め込んだゴールデンを返し、本モジュールの出力との一致を同ゴールデンの検査が固定する）。実行時のカタログ（表名・列名・
-//! テナントのデータ）は参照しないため、文書にテナント情報は含まれない。
+//! それを読み取り専用で OpenAPI へ写像するだけで検証ロジックは持たない。ゴールデン検査
+//! （`tests/http_nosql/nosql20_openapi_golden.rs`。置き場は `docs/openapi.json`）と
+//! `examples/openapi_dump.rs` から呼ばれる。配信は `http::openapi_endpoint` が埋め込んだ
+//! ゴールデンを返す。実行時のカタログ（表名・列名・テナントのデータ）は参照しない。
 //!
 //! 方針:
-//! - バージョンは `3.1.0`。Issue 本文は 3.0 の最小要件と書くが、親・後続・NOSQL-20 は
-//!   3.1 前提であり、最小要件（`openapi`・`info`・`paths`・各 operation の `responses`）は
-//!   3.0 と共通。3.1 なので `type` 配列・`const` を使い、`nullable` は使わない。
+//! - バージョンは `3.1.0`（`type` 配列・`const` を使い、`nullable` は使わない）。
 //! - 入れ子の `ObjectSchema` は `components/schemas` ＋ `$ref` にする（`engine::json` の
 //!   深さ上限 16 に往復パースが当たらないようにするため）。
 //! - 文字列エスケープは engine の `write_canonical` に委譲し、独自実装を持たない。
 //! - 別実体で同名の `ObjectSchema` は `$ref` が衝突するため [`OpenApiError`] で拒否する。
 //!
-//! 対象外: 応答スキーマ・他パス・securitySchemes・語彙の列挙値（#2103）、配信は #2244 で実装済み。
-//! `info.version` は `CARGO_PKG_VERSION` なので、クレート版を上げたらゴールデンの
-//! 再生成が要る（手順は `examples/openapi_dump.rs`）。
-//!
-//! 手元検証: `out="$(mktemp -d)"; cargo run -q -p fandhe-db-wire-server --example
-//! openapi_dump > "$out/openapi.json"` の後、`python3 -I -c 'import json,sys;
-//! d=json.load(open(sys.argv[1])); assert d["openapi"].startswith("3.")' "$out/openapi.json"`。
-//! 任意で外部の OpenAPI linter に通せる（リポの依存にはしない）。終わったら `rm -rf "$out"`。
+//! 対象外: 応答スキーマ・他パス・securitySchemes・語彙の列挙値。`info.version` は
+//! `CARGO_PKG_VERSION` なので、クレート版を上げたらゴールデンを再生成する
+//! （手順は `examples/openapi_dump.rs`）。
 
 use std::collections::BTreeMap;
 

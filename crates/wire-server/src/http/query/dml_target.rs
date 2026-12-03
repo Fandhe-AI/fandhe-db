@@ -1,86 +1,23 @@
-//! `update`／`delete` op（Issue #876・TASK-186・NOSQL-12）が共有する
-//! 「対象行の指定形」判定。両 op の `execute`（[`super::update`]・
-//! [`super::delete`]）はこのモジュールを経由して同一の判定（順序・エラー
-//! 分類）を共有し、`where`／`filter` の排他判定を二重実装しない。
+//! [`super::update`]・[`super::delete`] が共有する「対象行の指定形」判定（NOSQL-12）。排他判定を二重実装しない。
+//! `where`（単一行アドレス）・`filter`（述語形）はスキーマ上いずれも `Optional` で、[`bind_target_form`] が次の順で判定する。
+//! 1. 両方指定・双方欠落 → [`DmlTargetError::ExclusiveTargetRequired`]（`42601`。SQL 表層の `WHERE` 省略が構文エラーであることとのパリティ）。
+//! 2. `filter: []` → [`DmlTargetError::EmptyFilter`]（`42601`。engine を呼ばず副作用ゼロ）。
+//! 3. `filter` 非空 → [`TargetForm::Predicate`]（SQL-19 と同一の述語形実行本体へ委譲）。
+//! 4. `where` のみ → [`TargetForm::RowAddress`]。スキーマ非依存の検査（空・キー数上限・列名形状。`42601`）だけをここで行う。
 //!
-//! ## `where`／`filter` の排他契約
+//! `where` の表依存の解決は呼び出し元が行う。キー集合が `{"id"}` で表が疑似列 `id` を持てば単一行形（[`row_id_from_address`]）、
+//! PRIMARY KEY の列集合と完全一致なら PK 列ごとの等価述語（[`bind_primary_key_predicates`]）で述語形へ流す。それ以外
+//! （PK なし表・過不足・未知列・`null` 値）は固定文言の `42601` で、engine の書き込みへ到達しない（fail-closed）。
 //!
-//! [`super::schema::UPDATE_SCHEMA`]／[`super::schema::DELETE_SCHEMA`] は
-//! `where`（任意キーの単一行アドレス。`FieldType::AnyObject`）・
-//! `filter`（述語形。Issue #869・#870 が構造検証のみ実装済み）をいずれも
-//! `Optional` として宣言する（排他の意味検証・`where` のキー集合の検証は
-//! スキーマ側では行わない。TABLE-23・NOSQL-23 のポインタ。Issue #2201）。
-//! 本モジュールが以下の順で判定する:
+//! 期待値条件 `if`（NOSQL-18。`docs/design/conditional-update-existence-hiding.md`）は `filter` と同形で、対象行の指定に AND で加える
+//! （排他判定の対象外。`if` だけで `where`／`filter` が無ければ `42601`）。`if: []` は [`DmlTargetError::EmptyCondition`]（`42601`）。
+//! 合成順は `[対象行の述語] ++ [if の述語]` で SQL 表層と `content_hash` が一致する（[`bind_condition_predicates`]）。
+//! 不一致・不存在・他テナント・RLS 不可視は同一の `n=0` 応答で、`mode: "partitioned"` との併用は `42601`。
 //!
-//! 1. 両方指定 → [`DmlTargetError::ExclusiveTargetRequired`]（`42601`）。
-//! 2. 双方欠落 → 同じく `42601`（対象指定なし。SQL 表層の `WHERE` 句省略が
-//!    構文エラーであることとのパリティ）。
-//! 3. `filter` が空配列（`filter: []`） → [`DmlTargetError::EmptyFilter`]
-//!    （`42601`。SQL 表層の `WHERE` 句省略が構文エラーであることとの
-//!    パリティ。engine を一切呼ばず副作用ゼロで拒否する）。
-//! 4. `filter` が非空 → [`TargetForm::Predicate`]（述語形。TASK-186・
-//!    NOSQL-12、Issue #1062。SQL 表層 `UPDATE`／`DELETE ... WHERE <述語>
-//!    USING OPERATION_ID`（SQL-19・TASK-192）と同一の実行本体
-//!    〔`engine::core::EngineCore::execute_bound_predicate_update_in_session`／
-//!    `execute_bound_predicate_delete_in_session`〕へ委譲する。実行結線は
-//!    [`super::update`]・[`super::delete`] の担当）。
-//! 5. `where` のみ → [`TargetForm::RowAddress`]。スキーマに依存しない検査
-//!    （空オブジェクト・キー数上限・列名の識別子形状。いずれも `42601`）をここで
-//!    済ませる。表のスキーマに依存する解決は呼び出し元（[`super::update`]・
-//!    [`super::delete`]）が次の規則で行う。
-//!
-//! ## 期待値の条件 `if`（Issue #2098・NOSQL-18 ポインタ。ADR
-//! `docs/design/conditional-update-existence-hiding.md`）
-//!
-//! `if` は `filter` と同じ形の条件配列で、`where`／`filter` による対象行の指定に **AND で加える**
-//! 追加条件（楽観的並行制御）。上記の排他判定の対象外で、どちらとも併用できる（`if` だけで
-//! `where`／`filter` が無い場合は従来どおり `42601`）。判定・合成は次のとおり:
-//!
-//! - `if: []` → [`DmlTargetError::EmptyCondition`]（`42601`。`filter: []` と同じ判断。
-//!   engine を呼ばず副作用ゼロ）（[`bind_condition`]）
-//! - 合成順は `[対象行の述語] ++ [if の述語]`（宣言順・AND）。SQL 表層の
-//!   `WHERE <対象> AND <if>` と同一の AST になり、`content_hash` が表層間で一致する
-//!   （[`bind_condition_predicates`]・[`bind_id_address_with_condition`]）
-//! - 条件の不一致・不存在・他テナント・RLS で不可視はいずれも `n=0` の同一応答
-//!   （新しい `ErrorClass` は作らない。実行器が可視集合を先に絞ってから述語を評価する）
-//! - `mode: "partitioned"` との併用は `42601`（[`super::partitioned::check_condition`]）
-//!
-//! ## `where` の行アドレス解決規則（Issue #2201）
-//!
-//! - キー集合がちょうど `{"id"}` で表が疑似列 `id` を持つ（従来方式・移行済み）
-//!   → 従来の単一行形（[`row_id_from_address`]。実行は `execute_bound_update_in_session`
-//!   系）。採番方式の表では `id` は宣言した通常の列でしかないため述語形へ流す
-//! - それ以外で表に PRIMARY KEY があり、キー集合が PK の列集合と完全一致
-//!   → PK 列ごとの等価述語（[`bind_primary_key_predicates`]。`filter` の `eq` と同じ
-//!   束縛器を再利用し、SQL 表層の `WHERE a = .. AND b = ..` と同一の `WherePredicate`
-//!   になる）へ写像して述語形の実行入口へ流す
-//! - それ以外（PK なし表・キーの過不足・未知列・`null` 値）→ `42601`（固定文言）。
-//!   engine の書き込みへ到達しない（fail-closed）
-//!
-//! 単一行形の `where.id` は、本モジュール（[`row_id_from_address`]）が
-//! [`engine::json::JsonNumber::as_exact_u64`]（非負整数・`u64` 無損失）で
-//! あることを検証する。`wire_code` は SQL 表層の字句解析・束縛と
-//! パリティを取るため [`JsonNumber`] の variant で分岐する:
-//!
-//! - `JsonNumber::Float{..}`（小数点・指数部を含む。整数値に丸められる
-//!   小数を含む）→ [`DmlTargetError::InvalidWhereId`]（`22000`）。SQL 表層の
-//!   字句解析は `1.5` を単一の `Number` トークンとして読み `WHERE id = <n>`
-//!   の単一行形へ振り分けるが、`sql::parser::bind_update`／`bind_delete` の
-//!   `id_literal.parse::<u64>()` が失敗し `SqlSurfaceError::invalid_input`
-//!   （`22000`）になる（`sql/parser.rs::bind_update` 参照）
-//! - `JsonNumber::NegInt(_)`（`-` 始まりの整数リテラル。`-0` を含む）→
-//!   [`DmlTargetError::NegativeWhereId`]（`42601`）。SQL 表層の字句解析は
-//!   `-` を数値リテラルに含めず独立した `Punct('-')` として読むため、
-//!   `WHERE id = -1` は「`Ident("id")`・`Punct('=')`・`Token::Number`」の
-//!   単一行形パターンに一致せず述語形（`UpdateWhereForm::Predicates`）へ
-//!   振り分けられ、単一行 id 指定形専用エントリポイント
-//!   （`sql::allowlist::validate_update`／`validate_delete`）がこれを
-//!   `UnsupportedSyntax`（`42601`）で拒否する（`sql/allowlist.rs::
-//!   parse_update_where` 参照）
-//!
-//! [`super::insert::bind_row`] の `id` 疑似列判定（すべて `22000` に統一）
-//! とは意図的に異なる（`insert` の `id` は SQL 表層の字句解析を経由しない
-//! 疑似列であり本モジュールが対応する SQL パリティ対象ではないため）。
+//! `where.id` は [`row_id_from_address`] が [`engine::json::JsonNumber::as_exact_u64`] で検証し、SQL 表層とのパリティで [`JsonNumber`] の variant ごとに分岐する
+//! （[`super::insert::bind_row`] の `id` は字句解析を経由しない疑似列で、すべて `22000`）。
+//! - `Float{..}`（小数点・指数部を含む）→ [`DmlTargetError::InvalidWhereId`]（`22000`。SQL 側は `id_literal.parse::<u64>()` の失敗）。
+//! - `NegInt(_)`（`-0` を含む）→ [`DmlTargetError::NegativeWhereId`]（`42601`。SQL 側は `-` が独立トークンで述語形へ回り、単一行形専用入口が拒否する）。
 
 use std::collections::BTreeMap;
 

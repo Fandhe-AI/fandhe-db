@@ -1,94 +1,23 @@
-//! `POST /v1/query` の `update` op を SQL 表層の
-//! `UPDATE ... WHERE id = <n> USING OPERATION_ID`（SQL-17）・述語形
-//! `UPDATE ... WHERE <述語> USING OPERATION_ID`（SQL-19・TASK-192）と
-//! **同一の実行器**（`engine::sql::exec::execute_update_with_schema`・
-//! `execute_predicate_update`）へ、SQL テキストを組み立てずに束縛済み計画で
-//! 到達させるモジュール（Issue #876・#1062・TASK-186・対象ビヘイビア
-//! NOSQL-6・NOSQL-12。ポインタ: `docs/spec/05-tasks.md` TASK-178・TASK-186・
-//! TASK-192・`docs/spec/04-behavior/nosql-surface.md` NOSQL-6・NOSQL-12・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-17・SQL-19）。
+//! `POST /v1/query` の `update` op を SQL 表層の `UPDATE ... WHERE id = <n>`（SQL-17）・述語形（SQL-19）と**同一の実行器**へ、
+//! SQL テキストを組み立てず束縛済み計画で到達させるモジュール（NOSQL-6・NOSQL-12。ポインタ: `docs/spec/04-behavior/nosql-surface.md`）。
 //!
-//! 責務境界: [`super::schema::UPDATE_SCHEMA`] が形を検証済みの JSON
-//! オブジェクトから `table`／`set`／`where`（または `filter`）／
-//! `operation_id` を取り出し、[`map_set_assignments`]（純関数・engine 非依存。
-//! JSON `set` を `engine::sql::allowlist::InsertLiteral` 列へ写像する）と
-//! [`super::dml_target::bind_target_form`]（`where`／`filter` の排他判定。
-//! 単一行形は [`super::dml_target::TargetForm::RowAddress`]、述語形は
-//! [`super::dml_target::TargetForm::Predicate`]）で束縛したうえで、
-//! [`execute`] が単一行形は
-//! `engine::core::EngineCore::execute_bound_update_in_session`
-//! （[`super::insert`] と同型のセッション対応エントリ）、述語形は
-//! `execute_bound_predicate_update_in_session`（Issue #1062）へ委譲する。
-//! 単一行形は `engine::sql::parser::bind_update`、述語形は
-//! [`super::filter::bind_filter_where_predicates`]（`WHERE` 述語列を SQL 表層
-//! と同一の `WherePredicate` へ写像する。`content_hash` 一致のため必須）が
-//! SET 対象の禁止列（`id`／`tenant_id`／`visibility`）・重複列・未知列・
-//! 型不一致の検査を担い、いずれも第 2 の実行器は作らない。
-//!
-//! 分割実行修飾（`mode: "partitioned"`・`chunk`。Issue #1130・NOSQL-12・RECOVER-11）は
-//! `bind_target_form` の後で [`super::partitioned::parse_modifier`] が解析し、述語形
-//! （`filter`）のときだけ `EngineCore::execute_bound_partitioned_update_in_session` へ委譲する
-//! （SQL 表層の `... PARTITIONED` と同一の共通本体。`where` との併用は `42601`）。
-//! `VD001`／`VD002` は [`handle`] が 409 と `data` 付き本文へ写像する。
-//!
+//! 責務境界: [`super::schema::UPDATE_SCHEMA`] 検証済みの JSON を [`map_set_assignments`]（純関数）と
+//! [`super::dml_target::bind_target_form`]（`where`／`filter` の排他判定）で束縛し、[`execute`] が単一行形は
+//! `EngineCore::execute_bound_update_in_session`、述語形は `execute_bound_predicate_update_in_session` へ委譲する。
+//! SET 対象の禁止列（`id`／`tenant_id`／`visibility`）・重複列・未知列・型不一致の検査は `bind_update`／
+//! [`super::filter::bind_filter_where_predicates`] が担う。分割実行修飾（`mode: "partitioned"`・`chunk`）は
+//! [`super::partitioned::parse_modifier`] が解析し、述語形のときだけ共通本体へ委譲する（`where` との併用は `42601`）。
 //! テナントは `principal`（唯一の入口）からのみ導出する（`security.md` P0）。
 //!
-//! `set` の JSON → `InsertLiteral` 写像は **配列形のみ**を `VECTOR` 列の値と
-//! して受理する（`insert` op と同じ「文字列形のベクトルリテラルは受理しない」
-//! 非対称。`docs/design/nosql-update-delete-mapping.md` 参照）。`VECTOR` 列
-//! 要素の `f32` 変換は `engine::json::JsonNumber::as_f32`（`insert.rs::
-//! bind_row` と同一の単一丸め経路）を経由し、`NegInt(0)`（JSON `-0`）は
-//! 明示的に `"-0"` として直列化する——SQL・NoSQL を跨いだ同一 `operation_id`
-//! 再送時の `content_hash` 一致を保証するため
-//! （`insert.rs::bind_row` のドキュメント参照）。
-//!
-//! `set` の各キーは engine へ渡す前に [`super::ident::check_identifier`]
-//! （`42601`）を通す（`table` に対する既存の同判断・PR #823 と同じ理由。
-//! untrusted な列名が engine 側のエラー文言へ埋め込まれて `XX000` へ縮退する
-//! 経路を塞ぐ）。`set` が空オブジェクトの場合も `42601`（SQL 文法は SET 項目
-//! ≥ 1 を要求する）。
-//!
-//! `operation_id` の欠落・`null`・空文字はいずれも「省略」として扱い、wire 層では拒否しない。
-//! 省略の可否は engine の `LedgerMode`（単一の真実源）が判定し、既定（任意）では台帳に
-//! 記録しない通常の書き込みとして成功し（応答本文に `operation_id` キーを含めない）、
-//! `--require-operation-id`（必須）では `23502` になる（Issue #2203・RECOVER-1・NOSQL-6
-//! ポインタ）。 同一 `operation_id` への再送は台帳照合（TASK-101・
-//! RECOVER-10）により内容一致なら `23505`・不一致なら `22023` へ収束する
-//! （SQL 表層と同じ台帳キー空間 `(tenant, table, operation_id)` を共有する。
-//! `crates/engine/tests/sql_update_delete_session_public_api.rs` で固定）。
-//! 本モジュールの `set`（[`Validated::optional_object`] 由来の `BTreeMap`）は
-//! キーがアルファベット順へ正規化されるが、内容一致判定に使う
-//! `content_hash::for_update_columns` はスキーマ列順（`tenant::
-//! update_row_columns_unchecked` が呼び出し前に正規化する）で計算されるため、
-//! SQL 表層が非アルファベット順の宣言で書いた `UPDATE` と同一の
-//! `operation_id`・同一内容で本 op から再送しても列の記述順の違いだけで
-//! `22023` に誤判定されることはない（Issue #876 レビュー指摘の是正。
-//! `crates/wire-server/tests/nosql12_update_delete.rs::
-//! cross_surface_multi_column_set_declared_out_of_alphabetical_order_is_treated_as_duplicate`
-//! で固定）。
-//!
-//! [`execute`] は成功時 [`UpdateSuccess`] を返し、[`handle`] が
-//! [`encode_success_body`]（`{"updated":<n>[,"operation_id":"<escaped>"]}`（`operation_id` は指定時のみ）。
-//! キー順固定・空白なし）を経由して `gate.rs` の `Op::Update` アームへ
-//! ディスパッチ可能な応答バイト列へ写像する（`insert::encode_success_body`
-//! と同型）。他テナント所有 id・未存在 id はいずれも `updated:0`・`200`
-//! （RLS-9。`execute_update_with_schema` のドキュメント参照）。
-//!
-//! 期待値の条件 `if`（Issue #2098・NOSQL-18 ポインタ。ADR
-//! `docs/design/conditional-update-existence-hiding.md`）は `filter` と同じ形の条件配列で、
-//! 対象行の指定（`where` の PRIMARY KEY 形・従来の `id` 形、または `filter`）に AND で加える
-//! （[`super::dml_target::bind_condition`]・[`super::dml_target::bind_condition_predicates`]）。
-//! 述語形の実行入口へ `[対象の述語] ++ [if の述語]` を渡すだけで第 2 の実行器は作らない。
-//! 従来の `id` 形に `if` が付くときは、単一行の実行器が条件を持てないため述語形の入口へ
-//! `id = n` の述語として流す。不一致・不存在・他テナント・RLS で不可視はいずれも `updated:0` の
-//! 同一応答で、`mode: "partitioned"` との併用は `42601`（engine 呼び出し前に拒否）。
-//!
-//! `returning` キー（Issue #2090・#2091・NOSQL-22）は `gate.rs` 手順 5b が検査した投影を
-//! [`handle`] が受け取り、各形の engine の RETURNING 付き入口（SQL 表層 `UPDATE ... RETURNING`
-//! と同一の実行器）へ委譲する。成功本文の形は `encode_success_body_with_returning`。`filter` は `search` と同じ語彙（`or`・範囲比較・
-//! `in`・数値列を含む。Issue #1356）を `filter.rs` の `bind_filter_where_predicates` が
-//! SQL の述語形 `UPDATE` と同一の構文形へ写像する（`ARRAY`／`JSON`／`JSONB` 列の
-//! `eq`／`ne`／`in` も受理する。Issue #1410）。
+//! - `set`: `VECTOR` 列は配列形のみ受理する。`f32` は `JsonNumber::as_f32`（単一丸め）を経由し、`-0` は `"-0"` と
+//!   直列化して SQL・NoSQL 間の `content_hash` 一致を保つ。各キーは [`super::ident::check_identifier`] を通し、空オブジェクトも `42601`。
+//! - `operation_id`: 欠落・`null`・空文字は「省略」で wire 層は拒否しない。可否は engine の `LedgerMode` が判定する
+//!   （既定は台帳に記録せず成功、`--require-operation-id` では `23502`）。再送は SQL 表層と台帳キー空間を共有し、内容一致なら `23505`・不一致なら `22023`。
+//!   内容照合はスキーマ列順で計算されるため、`set` の記述順の違いで `22023` に誤判定されない。
+//! - 応答: [`handle`] が [`encode_success_body`]（`{"updated":<n>[,"operation_id":"<escaped>"]}`）へ写像する。他テナント所有 id・未存在 id は `updated:0`・`200`（RLS-9）。
+//! - `if`（NOSQL-18。ADR `docs/design/conditional-update-existence-hiding.md`）: `filter` と同形の条件配列を対象指定に AND で加え、述語形の入口へ
+//!   `[対象の述語] ++ [if の述語]` を渡す。不一致・不存在・他テナント・RLS 不可視は `updated:0` の同一応答で、`mode: "partitioned"` との併用は `42601`。
+//! - `returning`（NOSQL-22）: `gate.rs` 手順 5b が検査した投影を [`handle`] が engine の RETURNING 付き入口へ委譲する。
 
 use std::fmt::Write as _;
 
@@ -655,7 +584,7 @@ mod tests {
 
     #[test]
     fn map_set_assignments_maps_vector_array() {
-        // Issue #896 レビュー指摘（PR #1038）以降、`VECTOR` 列は
+        // `VECTOR` 列は
         // `InsertLiteral::Vector`（テキストリテラルの 64 KiB 上限を経由しない
         // 直接構築の `f32` 列）へ束縛される（`typed_json::vector_literal_values`
         // 参照）。
@@ -721,17 +650,12 @@ mod tests {
         ));
     }
 
-    // Issue #896 で JSON `null` は列型を問わず `InsertLiteral::Null` へ写像
-    // する契約へ一般化しかけたが、`TEXT`／`ENUM` 列については Issue #896
-    // 以前の `update` op が `nullable` 属性に関わらず `null` を一律拒否して
-    // いた契約を維持する（PR #1038 レビュー指摘。`typed_json::
-    // map_json_to_literal` が `TEXT`／`ENUM` 列の `null` を列型固有の
-    // `TypedJsonError` で拒否する。`docs/design/nosql-typed-json-binding.md`
-    // 「null の扱い」節参照）。`TEXT`／`ENUM` 以外の列（`bind_update` の
-    // nullable 判定へ委譲する設計自体）は不変で、非 nullable 列への
-    // `NULL` 拒否は引き続き `bind_update` の責務
-    // （`execute_rejects_null_for_non_nullable_column_via_engine` で
-    // end-to-end に固定する）。
+    // `TEXT`／`ENUM` 列は `nullable` 属性に関わらず `null` を一律拒否する
+    // （`typed_json::map_json_to_literal` が列型固有の `TypedJsonError` で拒否する。
+    // `docs/design/nosql-typed-json-binding.md`「null の扱い」節参照）。
+    // それ以外の列は `bind_update` の nullable 判定へ委譲し、非 nullable 列への
+    // `NULL` 拒否は `bind_update` の責務
+    // （`execute_rejects_null_for_non_nullable_column_via_engine` で end-to-end に固定する）。
     #[test]
     fn map_set_assignments_rejects_null_for_nullable_text_column() {
         let set = set_map(r#"{"lang":null}"#);
@@ -763,10 +687,9 @@ mod tests {
 
     #[test]
     fn map_set_assignments_rejects_vector_dimension_mismatch_via_bind_update() {
-        // Issue #896 レビュー指摘（PR #1038）以降、次元検証は
-        // `typed_json::vector_literal_values`（本関数が呼び出す JSON → `f32`
-        // 直接束縛）がアロケーション前に行うため、本関数自身が `22000` で
-        // 拒否する（`bind_update` 側での遅延検証ではなくなった）。
+        // 次元検証は `typed_json::vector_literal_values`（本関数が呼び出す
+        // JSON → `f32` 直接束縛）がアロケーション前に行うため、本関数自身が
+        // `22000` で拒否する（`bind_update` 側での遅延検証ではない）。
         let set = set_map(r#"{"embedding":[1,2]}"#);
         let err = map_set_assignments(&set, &schema()).expect_err("dimension mismatch rejected");
         assert!(matches!(
@@ -841,7 +764,7 @@ mod tests {
         assert_eq!(err.wire_code(), "22P02");
     }
 
-    // --- JSON／JSONB 列（Issue #889）の null 分岐（PR #1014 レビュー指摘対応） ---
+    // --- JSON／JSONB 列の null 分岐 ---
 
     fn json_schema() -> TableSchema {
         TableSchema::new(

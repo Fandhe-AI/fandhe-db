@@ -1,77 +1,60 @@
-//! `POST /v1/query`（`op: aggregate`）を SQL 表層の集計実行計画（TASK-166・
-//! SQL-13・TASK-167・SQL-14）へ**SQL テキストを経由せずに**写像し実行する
-//! モジュール（Issue #768・#769。対象ビヘイビア TASK-177・NOSQL-4・NOSQL-5。
-//! ポインタ: `docs/spec/05-tasks.md` TASK-177・
-//! `docs/spec/04-behavior/nosql-surface.md` NOSQL-4・NOSQL-5・
-//! `docs/spec/04-behavior/sql-surface.md` SQL-13・SQL-14）。
+//! `POST /v1/query`（`op: aggregate`）を SQL 表層の集計実行計画（SQL-13・SQL-14）へ
+//! **SQL テキストを経由せずに**写像し実行するモジュール（対象ビヘイビア TASK-177・
+//! NOSQL-4・NOSQL-5。ポインタ: `docs/spec/04-behavior/nosql-surface.md`・
+//! `docs/spec/04-behavior/sql-surface.md`）。
 //!
-//! 責務境界: JSON → SQL 文字列の組み立ては行わない（`.claude/rules/
-//! coding-rust.md`「SQL / プラン文字列の組み立てに未検証入力を連結しない」・
-//! spec「第 2 の実行器を作らない」方針）。`engine::sql::parser::
-//! BoundAggregateItem::bind`／`BoundAggregate::new`／`BoundAggregate::
-//! new_grouped`（Issue #768・#769・TASK-186・NOSQL-4・NOSQL-5 で公開）を
-//! 直接呼び、列名解決・型不整合判定（`resolve_aggregate_input`・
-//! `resolve_group_by_column`・`check_having_target_is_numeric`）を SQL テキスト
-//! 経由の `bind_aggregate` と完全に共有する。
+//! 責務境界: JSON → SQL 文字列の組み立ては行わない（`.claude/rules/coding-rust.md`
+//! 「SQL / プラン文字列の組み立てに未検証入力を連結しない」・「第 2 の実行器を作らない」）。
+//! `engine::sql::parser::BoundAggregateItem::bind`／`BoundAggregate::new`／`new_grouped`
+//! を直接呼び、列名解決・型不整合判定（`resolve_aggregate_input`・
+//! `resolve_group_by_column`・`check_having_target_is_numeric`）を SQL テキスト経由の
+//! `bind_aggregate` と共有する。`group_by`／`having` は SQL-14
+//! （`sql::group_by::execute_grouped_aggregate`）へ写像する。
 //!
-//! `explain: true` は Issue #948（NOSQL-16・SQL-27）で受理するよう拡大した。
-//! 通常 [`super::gate::handle`] が [`execute`] より前に [`explain`] へ
-//! 振り分けるため（`group_by`／`having` の有無を問わない）、[`execute`]
-//! 内の [`reject_explain`]（`42601`。[`AggregateError::
-//! ExplainNotSupported`]）はゲートを迂回して直接呼ばれた場合に備える多層
-//! 防御としてのみ残る（黙って無視して `explain` なしの通常実行へ
-//! fail-open に縮退させないため）。`group_by`／`having` は Issue #769 で
-//! SQL-14（`sql::group_by::execute_grouped_aggregate`）へ写像する。
+//! `explain: true`（NOSQL-16・SQL-27）は通常 [`super::gate::handle`] が [`execute`] より
+//! 前に [`explain`] へ振り分ける。[`execute`] 内の [`reject_explain`]（`42601`。
+//! [`AggregateError::ExplainNotSupported`]）はゲートを迂回して直接呼ばれた場合の多層防御で、
+//! 黙って無視して通常実行へ fail-open に縮退させないために残す。
 //!
-//! `table`／`aggregates[].column`／`group_by[]` 各要素／`having[].column`
-//! （`*` を除く）は [`super::ident::check_identifier`] で識別子形状を検査
-//! してから使う（SQL 表層の字句解析段階の拒否と同じ `42601` 分類。untrusted
-//! 文字列は echo しない）。`filter` 配列は [`super::filter::bind_filter`]
-//! （Issue #761・NOSQL-7）へ委譲する。
+//! `table`／`aggregates[].column`／`group_by[]` 各要素／`having[].column`（`*` を除く）は
+//! [`super::ident::check_identifier`] で識別子形状を検査してから使う（SQL 表層の字句解析
+//! 段階の拒否と同じ `42601`。untrusted 文字列は echo しない）。`filter` 配列は
+//! [`super::filter::bind_filter`]（NOSQL-7）へ委譲する。
 //!
-//! `group_by`／`having` の応答コード確定（Issue #769・複数列 `group_by` は
-//! Issue #949・NOSQL-16 (b)・SQL-25 (d) で拡張）:
-//! - グループ数上限（`engine::sql::group_by::MAX_GROUPS`）・グループキー
-//!   累計バイト・TEXT 集計状態累計バイトの各予算超過 → `54000`
-//!   （[`engine::sql::allowlist::SqlSurfaceError::payload_too_large`] 経由）
-//! - `having` 述語数上限超過 → `54000`
-//!   （[`engine::sql::allowlist::check_having_predicate_count`]）
-//! - `group_by` 列数が [`engine::sql::allowlist::MAX_GROUP_BY_COLUMNS`]
-//!   （8）を超過 → `54000`（[`allowlist::check_group_by_column_count`]。
-//!   `Vec` 確保より前に検査する）
-//! - `group_by` が空配列・非文字列要素・`having` のみ（`group_by` なし）・
-//!   語彙外 `op`／`fn`・非有限 `value`・識別子形状不正・`group_by` 内の
-//!   重複列名 → `42601`
-//! - `aggregates` が空リスト → `group_by`／`having` の有無・形状によらず
-//!   一律 `42601`（`having` の参照解決より必ず先に検査する。PR #824
-//!   codex-review 指摘。参照解決を先に走らせると `group_by` あり経路のみ
-//!   `22000`（未知の HAVING 参照）へ落ち、`group_by` なし経路（`42601`）
-//!   と非対称になる）
-//! - `group_by` 列が並べ替え不能な型（`VECTOR` 等）・未知列（Issue #1185 で `TEXT`
-//!   限定を外した）・`having` が `MIN`/`MAX(<TEXT 列>)` を
-//!   参照・参照先が `aggregates` に存在しない／曖昧（`(fn, column)` の重複照合。
-//!   出力名の参照解決ではないため `sort` の曖昧 `42702` とは別契約）→ `22000`
+//! `group_by`／`having` の応答コード（複数列 `group_by` は NOSQL-16 (b)・SQL-25 (d)）:
+//! - 予算超過 → `54000`: グループ数上限（`engine::sql::group_by::MAX_GROUPS`）・グループキー
+//!   累計バイト・TEXT 集計状態累計バイト
+//!   （[`engine::sql::allowlist::SqlSurfaceError::payload_too_large`] 経由）、`having` 述語数
+//!   （[`engine::sql::allowlist::check_having_predicate_count`]）、`group_by` 列数が
+//!   [`engine::sql::allowlist::MAX_GROUP_BY_COLUMNS`]（8）超
+//!   （[`allowlist::check_group_by_column_count`]。`Vec` 確保より前に検査する）
+//! - 形状不正 → `42601`: `group_by` が空配列・非文字列要素・重複列名、`having` のみ
+//!   （`group_by` なし）、語彙外 `op`／`fn`、非有限 `value`、識別子形状不正
+//! - `aggregates` が空リスト → `group_by`／`having` の有無・形状によらず一律 `42601`
+//!   （`having` の参照解決より先に検査する。後だと `group_by` あり経路のみ `22000`
+//!   に落ち、`group_by` なし経路と非対称になる）
+//! - `group_by` 列が並べ替え不能な型（`VECTOR` 等）・未知列、`having` が
+//!   `MIN`/`MAX(<TEXT 列>)` を参照、参照先が `aggregates` に存在しない／曖昧
+//!   （`(fn, column)` の重複照合。出力名の参照解決ではないため `sort` の曖昧 `42702` とは
+//!   別契約）→ `22000`
 //!
-//! `group_by` の単一文字列形・`sort`・`offset`（Issue #1198・NOSQL-15・
-//! NOSQL-16 (b)・SQL-25 (a)(b)）:
-//! - `group_by: "lang"` は `["lang"]` と完全に同じ経路（識別子形状検査 →
-//!   `new_grouped_by_columns`）で扱う。空文字列・識別子形状不正 → `42601`
-//! - `sort`（`{column, dir}` の非空配列。要素パースは [`super::scan`] と共有）は
-//!   engine の `BoundAggregate::with_group_order_by` へ委譲する。空配列・語彙外
-//!   `dir`・識別子形状不正 → `42601`、要素数上限（8）超過 → `54000`、出力列名に
-//!   存在しない `column` → `22000`、複数一致で曖昧な `column` → `42702`
-//!   （Issue #1270・SQL と同じ分類）
+//! `group_by` の単一文字列形・`sort`・`offset`（NOSQL-15・NOSQL-16 (b)・SQL-25 (a)(b)）:
+//! - `group_by: "lang"` は `["lang"]` と同じ経路で扱う。空文字列・識別子形状不正 → `42601`
+//! - `sort`（`{column, dir}` の非空配列。要素パースは [`super::scan`] と共有）は engine の
+//!   `BoundAggregate::with_group_order_by` へ委譲する。空配列・語彙外 `dir`・識別子形状不正
+//!   → `42601`、要素数上限（8）超過 → `54000`、出力列名に存在しない `column` → `22000`、
+//!   複数一致で曖昧な `column` → `42702`（SQL と同じ分類）
 //! - `offset` は形状（有限・非負整数・`u32` 以下）違反 → `42601`、`0..=MAX_SEARCH_K`
 //!   範囲外 → `22000`（`validate_search_offset`）。`with_group_offset` へ委譲する
 //! - `group_by` なしの `sort`／`offset`（`offset: 0` の明示を含む）→ `42601`
-//!   （[`AggregateError::GroupByShape`]。SQL 表層に単一行集計への
-//!   `ORDER BY`／`OFFSET` の受理形がなく、黙って無視すると fail-open になるため）
+//!   （[`AggregateError::GroupByShape`]。SQL 表層に単一行集計への `ORDER BY`／`OFFSET` の
+//!   受理形がなく、黙って無視すると fail-open になるため）
 //!
 //! RLS: `PolicyContext` は呼び出し元が渡す
-//! [`crate::http::session::middleware::SessionPrincipal::policy_context`]
-//! のみから導出する（本モジュールはヘッダ・JSON からテナントを読む経路を
-//! シグネチャ上持たない）。`EngineCore::execute_bound_aggregate_in_session`
-//! （Issue #728）が `ctx` から RLS を暗黙適用する既存契約をそのまま使う。
+//! [`crate::http::session::middleware::SessionPrincipal::policy_context`] のみから導出し、
+//! ヘッダ・JSON からテナントを読む経路をシグネチャ上持たない。
+//! `EngineCore::execute_bound_aggregate_in_session` が `ctx` から RLS を暗黙適用する
+//! 既存契約をそのまま使う。
 
 use engine::catalog::TableSchema;
 use engine::core::EngineCore;
@@ -414,15 +397,11 @@ pub fn bind(
     }
 
     // `aggregates` が空リストなら、`group_by`／`having` の有無によらず一律
-    // `42601` で拒否する。`BoundAggregate::new`（`group_by` なし経路）・
-    // `new_grouped`（`group_by` あり経路）はいずれも同じ検査を持つが、
-    // `group_by` あり経路では `having` を `item_specs`（この時点で空）へ
-    // 照合する `bind_having_item` がこの検査より先に走ってしまうと、
-    // `having` 側の「未知の HAVING 参照」（`22000`）が先に確定してしまい
-    // `group_by` なし経路（`42601`）と異なる `wire_code` を返す非対称が
-    // 生じる（codex-review 指摘。`crates/engine/src/sql/parser.rs` の
-    // `BoundAggregate::new_grouped` 冒頭の同検査を参照）。ここで先に検査
-    // することで両経路の `wire_code` を揃える。
+    // `42601` で拒否する。`BoundAggregate::new`／`new_grouped` も同じ検査を持つが、
+    // `group_by` あり経路では `having` を `item_specs`（この時点で空）へ照合する
+    // `bind_having_item` が先に走ると「未知の HAVING 参照」（`22000`）が先に確定し、
+    // `group_by` なし経路（`42601`）と `wire_code` が非対称になる。ここで先に検査して
+    // 両経路を揃える（`crates/engine/src/sql/parser.rs` の `new_grouped` 冒頭の同検査を参照）。
     if items.is_empty() {
         return Err(AggregateError::Engine(SqlSurfaceError::UnsupportedSyntax {
             detail: "aggregate SELECT list must have at least one item".to_string(),
@@ -1195,10 +1174,10 @@ mod tests {
 
     #[test]
     fn bind_rejects_empty_aggregates_with_42601_regardless_of_group_by_shape() {
-        // codex-review 指摘（PR #824）: `aggregates:[]` は `group_by`／`having`
-        // の有無によらず一律 `42601` であるべき。`group_by` あり・`having` が
-        // `aggregates` を参照する形（本来なら `item_specs` 未存在で `22000`
-        // になり得た形）でも `42601` が先に確定することを固定する。
+        // `aggregates:[]` は `group_by`／`having` の有無によらず一律 `42601`
+        // であるべき。`group_by` あり・`having` が `aggregates` を参照する形
+        // （本来なら `item_specs` 未存在で `22000` になり得た形）でも `42601` が
+        // 先に確定することを固定する。
         validated_aggregate!(
             v,
             r#"{"op":"aggregate","table":"docs",

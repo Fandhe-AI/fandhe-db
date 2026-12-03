@@ -1,26 +1,24 @@
-//! `Idempotency-Key` ヘッダの取り出しと検証（Issue #2063。親 #2062・TASK-253・
-//! ポインタ: `docs/spec/04-behavior/http-transport.md` HTTP-14 (2)）。
+//! `Idempotency-Key` ヘッダの取り出しと検証（TASK-253。ポインタ:
+//! `docs/spec/04-behavior/http-transport.md` HTTP-14 (2)）。
 //!
-//! 呼び出し文脈: `POST /v1/query` の書き込み op から、本文の `operation_id` と
-//! 並ぶ `operation_id` の供給元として `gate::handle`（手順 5）から呼ばれる
-//! （結線と本文との不一致拒否は Issue #2064。SQL／HTTP 間の相互再送は Issue #2065）。本モジュールは取り出しと
-//! 検証だけを担い、第 2 の検証器を作らず `engine` の `OperationId::parse`
-//! （SQL の `USING OPERATION_ID`・本文の `operation_id` と同一）へ委譲する。
+//! `POST /v1/query` の書き込み op で、本文の `operation_id` と並ぶ供給元として
+//! `gate::handle`（手順 5）から呼ばれる。取り出しと検証だけを担い、第 2 の検証器を
+//! 作らず `engine` の `OperationId::parse`（SQL の `USING OPERATION_ID`・本文の
+//! `operation_id` と同一）へ委譲する。
 //!
 //! ## エラー契約
 //!
 //! `OperationId::parse` の判定条件（空・256 バイト超・制御文字）だけを再利用し、
 //! エラーコードは再利用しない。`Err` は種別によらず一律 `42601`
 //! （[`ErrorClass::UnsupportedSqlSyntax`]）、重複ヘッダは `08P01`。SQL 表層向けの
-//! エラー文言や入力値はクライアントへ返さない。本文の空 `operation_id` は
-//! 「省略」扱いだが、ヘッダの空値は `42601` で拒否する（意図した非対称）。
+//! エラー文言や入力値はクライアントへ返さない。本文の空 `operation_id` は「省略」
+//! 扱いだが、ヘッダの空値は `42601` で拒否する（意図した非対称）。
 //!
 //! ## 08P01 との層の分担
 //!
-//! ヘッダ値は構文解析（`crate::http::headers`）の段階で可視 ASCII／HTAB 以外が
-//! `08P01` で拒否済みのため、本層まで届く制御文字は値内側の HTAB だけである
-//! （前後の HTAB／SP は OWS として除去される）。それ以外の制御バイトは従来どおり
-//! `08P01` であり、構文解析の検証は緩めない。
+//! ヘッダ値は構文解析（`crate::http::headers`）で可視 ASCII／HTAB 以外が `08P01` で
+//! 拒否済みのため、本層に届く制御文字は値内側の HTAB だけ（前後の HTAB／SP は OWS と
+//! して除去）。構文解析の検証は緩めない。
 //!
 //! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いない。
 
