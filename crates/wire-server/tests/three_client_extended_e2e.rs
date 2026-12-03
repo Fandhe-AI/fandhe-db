@@ -1,46 +1,23 @@
-//! Issue #1176（対象ビヘイビア: WIRE-11・WIRE-12・WIRE-13・WIRE-14、SQL-10、RLS-11、
-//! TASK-73・TASK-217・TASK-218）の層 B: 無改造の実クライアント 3 種（psql／Python
-//! `psycopg`／Node.js `pg`）から `wire-server` バイナリへ実接続し、**拡張クエリ
-//! プロトコル**（Parse／Describe／Bind／Execute）・**型復元**・**バイナリ結果受信**を
-//! 検証する統合テスト。
+//! Issue #1176（WIRE-11〜WIRE-14、SQL-10、RLS-11）の層 B: 無改造の実クライアント 3 種
+//! （psql／Python `psycopg`／Node.js `pg`）から `wire-server` へ実接続し、**拡張クエリ
+//! プロトコル**（Parse／Describe／Bind／Execute）・**型復元**・**バイナリ結果受信**を検証する。
+//! 簡易クエリのみの既存層 B に対し `$n` 束縛（WIRE-12）とバイナリ結果の型拡張（WIRE-14）を回収する。
+//! 各規則は層 A（`wire11_*.rs`・`wire12_*.rs`・`wire13_*.rs`・`wire14_*.rs`）が検証済みで、ここは
+//! 実クライアントでも観測できることの代表ケース確認に徹する（ADR: `docs/design/three-client-e2e-harness.md`）。
+//! 駆動: psql は stdin へ `<SQL> \bind '<p1>' ... \g`（`-c` はメタコマンドと混在不可）、psycopg／pg は
+//! `three_client/{psycopg_extended.py,pg_extended.js}`。
 //!
-//! 責務境界: 既存の層 B（`tests/three_client_e2e.rs`・`tests/extended_syntax_e2e.rs`）は
-//! 簡易クエリ経路のみを駆動する。`$n` 束縛（WIRE-12）とバイナリ結果の型拡張
-//! （WIRE-14）が wire へ入った後の申し送りを本ファイルが回収する。各規則そのものは
-//! 層 A（`tests/wire11_*.rs`・`wire12_param_binding.rs`・`wire13_type_oid.rs`・
-//! `wire14_*.rs`、常時 `make ci`）が確定オラクルとして検証済みで、本ファイルは同じ
-//! 挙動が無改造クライアント経由でも観測できることの代表ケース確認に徹する。
+//! - `$n` の受理位置は限定され C4（`hybrid_rrf` 関数引数）は持てないため、パラメータ 0 個の拡張
+//!   プロトコルで送る。関数引数への `$n` が `42601` で拒否されることを負のケースで固定する。
+//! - `id` 列は numeric（OID 1700）。numeric のバイナリ結果・パラメータの値一致は `numeric_items`
+//!   系が検証する（Issue #2445）。`typed_items` は numeric 以外の列の検証用。ドライバ差: psycopg は
+//!   text／binary とも `Decimal`、node pg は text が `string`・バイナリが `number`（double 精度）。
+//! - node pg のバイナリ受信は DataRow を UTF-8 文字列として読むため 0x80 以上のバイトで壊れる。
+//!   共通行（行 A）は全送信バイト `< 0x80` に限り [`node_binary_fixture_bytes_are_utf8_safe`] で
+//!   機械検証し、負数・高位バイトの行 B は psycopg のみで検証する。
+//! - psql はバイナリ結果受信を持たず `\gdesc` は `pg_catalog` 依存のため、型復元は正準テキストで確認する。
 //!
-//! クライアントごとの拡張プロトコル駆動方法:
-//! - psql: stdin へ `<SQL> \bind '<p1>' ... \g` を流す（`-c` はメタコマンドと混在不可）。
-//! - psycopg: `three_client/psycopg_extended.py`（`RawCursor`、パラメータ無しは
-//!   `prepare=True`）。
-//! - node pg: `three_client/pg_extended.js`（values 付き、パラメータ無しは
-//!   `queryMode: 'extended'`）。
-//!
-//! 設計上の注意（詳細は ADR `docs/design/three-client-e2e-harness.md`）:
-//! - `$n` の受理位置は限定されるため C4（`hybrid_rrf` 関数引数）は `$n` を持てず、
-//!   パラメータ 0 個の拡張プロトコルで送る。関数引数への `$n` は `42601` で拒否される
-//!   ことを負のケースとして固定する。
-//! - `id` 列は numeric（OID 1700）で、結果のバイナリ送出は Issue #2442、パラメータの
-//!   バイナリ受信は #2443 で対応済み。実クライアントでの numeric のバイナリ結果・
-//!   バイナリパラメータの値一致は Issue #2445（WIRE-14・WIRE-26・TABLE-13）として本ファイルの
-//!   `numeric_items` 系テストが検証する。`typed_items` は `id`・VECTOR を投影しない
-//!   非 numeric 列の検証用。
-//! - numeric のドライバ差: psycopg は text／binary とも `Decimal`（dscale 保持）。node pg は
-//!   text が `string`、既定のバイナリ parser が JS の `number`（精度は double 相当）になる。
-//!   node は値部の一致（数値・文字列表記）で比較し、型タグの差は別にアサートする。
-//!   node の UTF-8 往復制約は numeric では `weight >= 0` かつ桁群の下位バイト `< 0x80`。
-//! - node pg のバイナリ受信は DataRow を UTF-8 文字列として読むため、0x80 以上の
-//!   バイトを含む値は壊れる。3 クライアント共通行（行 A）は全送信バイトが `< 0x80` の
-//!   値に限定し、その制約を非 ignore テスト（[`node_binary_fixture_bytes_are_utf8_safe`]）
-//!   で機械検証する。負数・高位バイトの行 B は psycopg のみで検証する。
-//! - psql は結果のバイナリ受信モードを持たず、`\gdesc` は `pg_catalog` に依存するため、
-//!   型復元は PostgreSQL 正準テキスト表現の一致で確認する（OID の網羅は層 A）。
-//!
-//! ツール未検出・クライアントの想定外終了は `panic!` で失敗させ silent skip はしない。
-//! ローカル・Docker 開発コンテナには実クライアントが無いため `#[ignore]` とし
-//! `make e2e-three-client` から実行する（fixture ガードのみ常時実行）。
+//! ツール未検出・想定外終了は `panic!`。本体は `#[ignore]` で `make e2e-three-client` から実行する。
 
 #[path = "../../engine/src/test_util/temp_db.rs"]
 mod temp_db;

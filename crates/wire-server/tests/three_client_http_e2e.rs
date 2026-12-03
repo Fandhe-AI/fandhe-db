@@ -1,175 +1,23 @@
-//! NoSQL 表層（`--surface nosql`。HTTP/1.1 自作リスナー・`/v1/session`／
-//! `/v1/session/close`／`/v1/query`）の層 B 統合テスト（Issue #776・
-//! TASK-183・HTTP-13。ポインタ: `docs/spec/05-tasks.md` TASK-183・
-//! `docs/spec/04-behavior/http-transport.md` HTTP-13）。
+//! NoSQL 表層（`--surface nosql`。`/v1/session`・`/v1/session/close`・`/v1/query`）の層 B 統合テスト
+//! （Issue #776・HTTP-13。仕様: `docs/spec/04-behavior/http-transport.md`、層 A/B 分割方針:
+//! `docs/design/three-client-e2e-harness.md`）。NoSQL 表層自体の契約は層 A（`http4_*`・`http5_*`・`http8_*`・
+//! `nosql1_*`〜`nosql11_*`。常時 `make ci`）が担い、本ファイルは無改造の外部 HTTP クライアント（curl／
+//! Python `urllib.request`／Node.js `fetch`。スクリプトは `tests/three_client_http/`）が実バイナリへ接続して
+//! 動くことの外形確認で、`#[ignore]` とし `make e2e-three-client-http` から実行する。ツール未検出・非 0 終了・
+//! 応答形状の不一致は `panic!`（silent skip なし）。seed は `three_client_e2e.rs::seed_three_tenant_db` の複製。
 //!
-//! 責務境界: SQL 表層側の `tests/three_client_e2e.rs`（psql／psycopg／pg。
-//! `#[ignore]`・`make e2e-three-client`）が担う層 A/層 B 分割方針
-//! （`docs/design/three-client-e2e-harness.md`）を NoSQL 表層へ踏襲する。
-//! NoSQL 表層自体の契約（`op` 許可リスト・`vector`／`plan`／`mode`／`hybrid`
-//! 束縛・`operation_id` 必須化・precision fail-closed・RLS 暗黙適用等）の
-//! 回帰保護は既存の層 A（`http4_session_issue.rs`・`http5_query_bearer.rs`・
-//! `http8_session_close.rs`・`nosql1_*`〜`nosql11_*`。常時 `make ci`）が担う。
-//! 本ファイルはその上澄みとして、無改造の外部 HTTP クライアント
-//! （curl／Python 標準ライブラリ `urllib.request`／Node.js 組み込み
-//! `fetch`）が実バイナリへ接続して `session → search → close` を実行
-//! できることを外形的に確認する導入ハーネスであり、`#[ignore]` とし
-//! `make e2e-three-client-http` から明示的に実行する（`ci` には含めない）。
-//! 3 クライアントとも `run_session_search_close_scenario` を共有し、
-//! シナリオ内容（session 発行→トークン形状検証→search 3 行→close→
-//! 失効後再送の `401`／`28000`→stderr 非漏えい検証）はクライアント種別に
-//! 依存しない（Issue #777・TASK-183・HTTP-13）。urllib／fetch のクライアント
-//! スクリプト本体は `tests/three_client_http/{urllib_client.py,
-//! fetch_client.js}` に置き、SQL 表層側の `tests/three_client/
-//! {psycopg_client.py, pg_client.js}` と同じ配置・入出力規約
-//! （接続情報・要求本文はすべて環境変数経由・`PYTHON_BIN`／`NODE_BIN` で
-//! インタプリタを上書き可）を踏襲する。外部パッケージ（pip／npm）には
-//! 依存しない（`.claude/rules/dependency-policy.md`）。
-//!
-//! 起動・ポート取得は `common::SpawnedServer`（`http4_session_issue.rs` の
-//! `spawned_binary_accepts_valid_login_over_nosql_surface` と同型）を再利用
-//! する。seed（`docs` テーブル・3 テナント × Public 1 行）は
-//! `tests/three_client_e2e.rs::seed_three_tenant_db` と同一内容をこのファイル
-//! 専用に複製する（`extended_syntax_e2e.rs` の前例と同方針。private 関数の
-//! ため import できない）。
-//!
-//! ツール未検出（curl／python3／node が見つからない）・非 0 終了・応答形状の
-//! 不一致はいずれも `panic!` で失敗させ、silent skip はしない
-//! （`.claude/rules/coding-rust.md` の実行規約「テストの skip・ignore・
-//! アサーション弱体化で CI を通さない」の精神を、明示的に選択実行するこの
-//! 導線でも維持する）。
-//!
-//! 実行記録（Issue #778）: 各テストはシナリオ完走後に `[e2e-record]` 行を
-//! stderr へ出力する（`tests/three_client_e2e.rs` の先例と同型）。使用した
-//! クライアントバイナリの版（`HttpClient::version`）・各段の観測要点
-//! （HTTP ステータス・`row_count`・返却 id 集合等）のみを含み、トークン・
-//! ユーザー名・パスワード・テナント id は出力前に機械検証して含めない
-//! （`--nocapture` で表示しても安全）。PR 本文への記録様式・再実行手順は
-//! `docs/design/three-client-e2e-harness.md`「実行記録の様式と運用手順
-//! （Issue #778）」節を参照。
-//!
-//! ## SQL 経路パリティ（Issue #779）
-//!
-//! 上記のスモークシナリオとは独立に、同一クエリ意図を SQL 表層（実
-//! `wire-server`・無改造 `psql`）と NoSQL 表層（実 `wire-server --surface
-//! nosql`・無改造 HTTP クライアント）の双方へ投げ、**列名・型・行集合**が
-//! 一致することを固定する（`run_sql_nosql_parity_scenario`。curl／urllib／
-//! fetch の 3 テストが共有）。
-//!
-//! **起動方式（順次 2 プロセス）**: redb は単一ライターのため同一 DB
-//! ファイルを 2 プロセスで同時に開けない。よって
-//! 「seed 1 回 → SQL 表層起動（`--surface` なし）→ psql で全クエリ採取・
-//! 生 wire で型採取 → `stop_and_drain`（SIGKILL）→ 同じ DB ファイルで
-//! NoSQL 表層（`--surface nosql`）起動 → HTTP クライアントで全クエリ採取 →
-//! 比較」の順に実行する。`stop_and_drain` は SIGKILL のため、続く NoSQL
-//! 表層の起動時 stderr に非クリーン終了からの回復（open 時修復）を示す行が
-//! 出ることがあるが、本シナリオは読み取り専用のため無害であり欠陥ではない。
-//!
-//! **型の観測方法（psql では取得不能）**: 拡張クエリプロトコルは `0A000`
-//! で未対応（`\gdesc` が使えない）ため、列名・値は psql（`-A`・ヘッダ付き・
-//! `-F '|'`・`-P footer=off`）から取り、型は**同じ SQL 表層プロセスへの
-//! 生 simple query**（`RowDescription` の型 OID）から取る
-//! （`sql_column_types_via_raw_wire`。固定表 OID 1700→`numeric`／25→`text`
-//! 以外は fail-closed に `panic!`）。
-//!
-//! **正規化モデル（表現差と意味差の峻別）**: NoSQL 応答の JSON セルは
-//! `json_cell_to_pg_text` で psql のテキスト表現へ正規化してから比較する
-//! （`Cell::Integer`/`Cell::Float` は両表層とも Rust `Display` 経由で同じ
-//! 10 進テキストになる契約を利用。`VECTOR` 列は `[v1,v2,...]` 形式へ
-//! 正規化）。**表現差**（値表現は同じでも型名 `columns[].type` が実列と
-//! 式項目〔集計〕を区別せず一律 `"text"` で公告される点、`u64` が
-//! `2^53` を超える場合の JS 側丸め可能性）は正規化して通すが、**意味差**
-//! （行集合・件数・キー順・列名・型 OID 対応の不一致）は正規化やアサート
-//! 弱体化で吸収せず、テストを fail させて報告する（`json_cell_to_pg_text`
-//! は本 seed に現れない `Bool`／`Object` セルを防御的に `panic!` する）。
-//!
-//! **比較順序**: `search`（`ORDER BY` あり）・`aggregate`（`GROUP BY`
-//! 既定キー順は SQL テキスト経由と完全一致することを層 A が固定済み）は
-//! 順序付き比較、`scan`（SQL-15 は順序保証を持たない契約）は多重集合比較を
-//! 行う（`ParityCase::ordered`）。各ケースは固定オラクル（`expected_rows`）
-//! とも一致させ、両表層が同じ誤りを返すケースを排除する。
-//!
-//! **クエリ集合**: `nosql-api.md`「SQL ↔ NoSQL 対応表」に対応する
-//! search-1〜5・scan-1・agg-1〜4 の 10 ケース（`PARITY_CASES`）を、alice
-//! （tenant-a）・bob（tenant-b）・carol（tenant-c）の 3 テナントそれぞれで
-//! 実行する。wire 認証経路の `PolicyContext` は `Public` ＋ 自テナントの
-//! `Private` を許可可視性とする（RLS-11・TASK-195。read-your-writes）ため、
-//! alice は自身の Private 行（id=11）・bob は自身の Private 行（id=12）を
-//! 両表層の応答に一致して含む（`ParityCase::expected_rows_{alice,bob}` の
-//! テナント別固定オラクル）。3 テナントいずれも**他テナント**の Private
-//! 行 id が両表層のどの応答にも現れないことをあわせて検証する。
-//!
-//! ## DML パリティ（Issue #877）
-//!
-//! 上記 2 シナリオ（読み取り専用）とは異なり、`UPDATE`／`DELETE`（SQL-17・
-//! SQL-18・SQL-19。単一行 `id` 完全一致形のみ。述語形 `filter` は
-//! Issue #1062 で実行結線済みだが、複数プロセス・複数言語クライアントを
-//! 要する本ファイルへは拡張せず、層 A（`nosql12_update_delete.rs` の
-//! 述語形節）でパリティ・台帳照合・RLS-9 を固定する）が SQL 表層と NoSQL
-//! 表層で同一の実行結果（影響行数・
-//! エラー `wire_code`・操作後の状態）を返すことを `run_sql_nosql_dml_parity_scenario`
-//! で固定する（curl／urllib／fetch の 3 テストが共有）。エラー時の `message`
-//! はケースごとに束縛段階が表層間で異なりうるため比較対象に含めない
-//! （`DmlExpectation::Error`・`DmlOutcomeSummary` のコメントを参照）。
-//!
-//! **起動方式（複数 DB・順次プロセス）**: DML は状態を変えるうえ、0 行の
-//! `UPDATE`／`DELETE` も台帳に記録される（`docs/design/sql-delete-single-row.md`
-//! 「0 行成功への写像と台帳記録」節）。同一 `operation_id` を「他テナント
-//! 行向け」と「未存在 id 向け」の両方に同一 DB 内で使うと 2 回目が
-//! `23505`／`22023` になり応答比較にならないため、RLS-9 の応答同一性検証
-//! だけは他テナント行を含む DB（DB-F）と含まない DB（DB-M）を分けて用意
-//! する。それ以外のケース（成功・`operation_id` 必須化・台帳照合・複数列
-//! `SET` の宣言順）は、同一内容で複製した 2 つの DB（DB-S を SQL 表層で、
-//! DB-N を NoSQL 表層で）へ同じ手順を順に適用して比較する。
-//!
-//! **書き込み後の SIGKILL について**: `stop_and_drain` は SIGKILL だが、
-//! DML の応答を受信し終えてから呼ぶため無害である。durability は起動時
-//! 引数を渡さず既定（`immediate`）のままとし、commit 成功応答が返った
-//! 時点で永続化が保証される契約（`docs/spec/04-behavior/recovery.md`
-//! RECOVER-5 ポインタ）に依拠する。上記の 2 つの読み取り専用シナリオが
-//! 述べる「読み取り専用のため無害」という理由づけは本節には当てはまらず、
-//! 根拠を durability 契約に差し替える。
-//!
-//! **DML の採取方法（生 wire）**: SQL 側の `UPDATE`／`DELETE` は psql
-//! ではなく生 wire（`run_sql_dml`）で送る。psql は拡張クエリプロトコル
-//! 未対応で `CommandComplete` タグ・`ErrorResponse` の SQLSTATE／message を
-//! 安定に取り出せないため、このファイル既存の型採取ヘルパー
-//! （`sql_column_types_via_raw_wire`）と同じ方針を踏襲する。読み取り専用の
-//! 状態確認（操作後の最終状態）は引き続き psql（`run_psql_with_header`）で
-//! 行う。
-//!
-//! **台帳のプロセス・表層横断永続**: DB-S での SQL 実行後にプロセスを
-//! SIGKILL し、同じ DB ファイルで NoSQL 表層を起動して同一 `operation_id`
-//! を再送すると `23505`／`22023` になること（逆方向も同様）を確認し、台帳が
-//! プロセス再起動・表層切替をまたいで永続することの非 vacuous な証跡とする
-//! （層 A の `nosql12_update_delete.rs` は同一プロセス内の 2 core 比較に
-//! 留まるため、この永続性は本ファイルが固有に検証する）。
-//!
-//! **スコープ外**: 述語つき `UPDATE ... WHERE`／`DELETE ... WHERE`
-//! （NoSQL `filter` は Issue #1062 で実行結線済みだが、本ファイル特有の
-//! 複数プロセス・複数言語クライアント e2e への拡張はスコープ外。パリティ・
-//! 台帳照合・RLS-9 は層 A `nosql12_update_delete.rs` の述語形節が担う）・
-//! 複数行 `INSERT` は NoSQL 表層が公開していないためパリティが成立せず対象外
-//! （UPSERT は Issue #2087 で結線し、`DML_STEPS` の `up-*` が担う。`returning` は Issue #2091 で結線済みだが、
-//! 3 クライアント層 B への拡張は対象外。SQL とのバイト一致は層 A `nosql22_returning_exec.rs` が担う）。ヘッダを含む HTTP 応答全体のバイト同一性は
-//! 層 A（`nosql12_update_delete.rs::strip_date` 比較）の担当で、本ファイルは
-//! ステータス・本文までの一致に留める。
-//!
-//! ## パリティ総合検証（Issue #950）
-//!
-//! 上記 3 シナリオ（#779・#877）に加え、Phase 7（親 #944。#945〜#949・
-//! #1061〜#1063）の追加機能・insert・DDL 3 op を含む
-//! `wire_server::http::query::op::Op::ALL`（14 語彙。全 op が実行結線済み）全体へ層 B 到達性を
-//! 持たせる。範囲比較・`IN`・`OR`・`sort`・`offset`・複数列 `group_by`は
-//! `PARITY_CASES` への追加（`run_sql_nosql_parity_scenario` を再利用）、
-//! 拒否ケース（`sort`／`offset` on `search`/`aggregate`・語彙外 `op`・RLS
-//! 述語名 `filter`）は `REJECTION_CASES`、insert・DDL 3 op・述語形
-//! `delete` は `run_phase7_write_parity_scenario` がそれぞれ担う。
-//! `parity_matrix_covers_every_nosql_op`（`#[ignore]` なし・常時
-//! `make ci`）が `Op::ALL` 全体の層 B 網羅を機械的に固定する。詳細な
-//! スコープ縮小の判断（述語形 DML の RLS-9 応答同一性・3 テナント横断は
-//! 対象外にした理由等）は `docs/design/three-client-e2e-harness.md`
-//! 「パリティ総合検証（Issue #950）」節に記録する。
+//! - スモーク: session 発行→トークン形状→search 3 行→close→失効後再送 `401`／`28000`→stderr 非漏えい。
+//!   各テストは `[e2e-record]` 行（版・観測要点のみ。秘匿値は機械検証して含めない）を出す。
+//! - SQL 経路パリティ（Issue #779）: 同一クエリ意図を SQL 表層（無改造 `psql`）と NoSQL 表層へ投げ、列名・
+//!   型・行集合の一致を固定する。redb は単一ライターなので seed → SQL 表層 → `stop_and_drain`（SIGKILL）→
+//!   同 DB で NoSQL 表層の順に起動する。型は psql で取れないため生 simple query の `RowDescription` OID を使う。
+//!   JSON セルは psql のテキスト表現へ正規化し、表現差は通すが意味差（行集合・件数・キー順・列名・型 OID）は
+//!   fail させる。10 ケース（`PARITY_CASES`）を alice／bob／carol で実行し、他テナントの Private 行は現れない。
+//! - DML パリティ（Issue #877）: `UPDATE`／`DELETE`（単一行 `id` 完全一致形）の影響行数・`wire_code`・操作後の
+//!   状態の一致。0 行成功も台帳に残るため RLS-9 の応答同一性だけは DB を分ける。SQL 側は生 wire で採取する。
+//!   述語形 `filter`・複数行 `INSERT`・応答ヘッダのバイト同一性は層 A（`nosql12_update_delete.rs`）の担当。
+//! - パリティ総合検証（Issue #950）: `Op::ALL`（14 語彙）全体へ層 B 到達性を持たせる（`PARITY_CASES`・
+//!   `REJECTION_CASES`・`run_phase7_write_parity_scenario`）。`parity_matrix_covers_every_nosql_op` が網羅を固定する。
 
 #[path = "common/mod.rs"]
 mod common;
@@ -342,28 +190,23 @@ fn spawn_sql_server_with_ddl_allowed(
 
 /// SQL 経路パリティ（Issue #779）専用の一時 DB を用意する
 /// （`three_client_e2e.rs::seed_aggregate_three_tenant_db` と同一内容の複製。
-/// private 関数のため import できないため、`extended_syntax_e2e.rs` の前例と
-/// 同方針でこのファイル専用に複製する）。`docs` テーブルに 3 テナント各 1 件の
+/// private 関数のため import できない）。`docs` テーブルに 3 テナント各 1 件の
 /// Public 行（id=1/2/3）と、tenant-a・tenant-b それぞれの Private 行
-/// （id=11 lang="xx"／id=12 lang="ja"）を投入する。wire 認証経路が導出する
+/// （id=11 lang="xx"／id=12 lang="ja"）を投入する。wire 認証経路の
 /// `PolicyContext` は `Public` ＋ 自テナントの `Private` を許可可視性とする
-/// （RLS-11・TASK-195。read-your-writes）ため、tenant-a（alice）は id=11 を、
-/// tenant-b（bob）は id=12 を自身の接続で見る——SQL 経路・NoSQL 経路の
-/// いずれの応答でも一致することを `ParityCase::expected_rows_{alice,bob}`
-/// で検証する。**他テナント**の接続には両表層のどの応答にも現れないこと
-/// （tenant-c／carol はどちらも見えない）をパリティ検証の非漏えい証跡に
-/// 使う。
-/// `category`（`TEXT`）・`price`（`NUMERIC(10,2)`）は Issue #950（Phase 7
-/// パリティ総合検証）向けに追加した列——範囲比較（`gte`）・`IN`・`OR`・
-/// `sort`・`offset`・複数列 `group_by`（#945・#946・#947・#949）を NUMERIC
-/// 列・複数列で検証するための材料であり、既存 10 ケース（Issue #779）が
-/// 参照する列（`id`／`lang`／`embedding`）には影響しない（既存
-/// `expected_rows_*` は不変）。`price` は本ファイルのどのケースからも
-/// `columns`（投影）へは含めない——NoSQL `columns[].type` の期待値表
-/// （`run_sql_nosql_parity_scenario` 内 `expected_nosql_types`）が
-/// `id`／`embedding` 以外を一律 `"text"` とみなす簡易表のままのため、
-/// `NUMERIC` 列を投影すると型名の対称性チェックが誤って失敗する
-/// （`WHERE`／`filter` 条件としてのみ使う分には型名比較を経由しない）。
+/// （RLS-11・TASK-195）ため、alice は id=11 を、bob は id=12 を自身の接続で見る。
+/// 両表層の応答が一致することを `ParityCase::expected_rows_{alice,bob}` で、
+/// **他テナント**の Private 行が現れない（carol はどちらも見えない）ことを
+/// 非漏えい証跡として検証する。
+///
+/// `category`（`TEXT`）・`price`（`NUMERIC(10,2)`）は Issue #950 向けの列で、範囲比較
+/// （`gte`）・`IN`・`OR`・`sort`・`offset`・複数列 `group_by` を NUMERIC 列・複数列で
+/// 検証する材料。既存 10 ケース（Issue #779）が参照する列（`id`／`lang`／`embedding`）
+/// には影響しない。`price` はどのケースも `columns`（投影）へ含めない。NoSQL
+/// `columns[].type` の期待値表（`run_sql_nosql_parity_scenario` 内
+/// `expected_nosql_types`）が `id`／`embedding` 以外を一律 `"text"` とみなす簡易表の
+/// ため、`NUMERIC` 列を投影すると型名の対称性チェックが失敗する（`WHERE`／`filter`
+/// 条件としてのみ使う分には型名比較を経由しない）。
 fn seed_parity_db() -> (PathBuf, temp_db::CleanupGuard) {
     let path = temp_db::unique_db_path("three-client-http-e2e-parity-docs");
     let guard = temp_db::CleanupGuard(path.clone());
@@ -457,16 +300,13 @@ fn seed_parity_db() -> (PathBuf, temp_db::CleanupGuard) {
         &'static str,
         i128,
     );
-    // レビュー指摘（PR #1135・Codex P2・2 巡目）: `category` が "A"／"B" の
-    // 2 値のみだと `category IN ('A', 'B')` は可視行全件に一致し、`IN`
-    // フィルターを適用しない回帰でも固定オラクルに一致してしまい検証対象の
-    // 欠落を検知できない（`in-category` ケースの doc コメント参照）。
-    // alice 所有の Private 行（id=11）の `category` を集合外の値 `"Z"` に
-    // することで、`IN ('A', 'B')` は alice 視点で id=11 を除外しなければ
-    // ならなくなる（`in-category`／`sort-category-id`／
-    // `group-by-lang-category` の `expected_rows_alice` を本行の値に合わせて
-    // 更新済み）。bob・carol には id=11 が見えないため両者の期待値には影響
-    // しない。
+    // `category` が "A"／"B" の 2 値のみだと `category IN ('A', 'B')` は可視行
+    // 全件に一致し、`IN` を適用しない実装でも固定オラクルに一致してしまう
+    // （`in-category` ケース参照）。alice 所有の Private 行（id=11）の
+    // `category` を集合外の値 `"Z"` にして、`IN ('A', 'B')` が alice 視点で
+    // id=11 を除外せざるを得なくする（`in-category`／`sort-category-id`／
+    // `group-by-lang-category` の `expected_rows_alice` はこの値に対応）。
+    // bob・carol には id=11 が見えないため両者の期待値には影響しない。
     let private_rows: [PrivateRowSpec; 2] = [
         ("tenant-a", 11, [1.0, 0.0], "xx", "Z", 100),
         ("tenant-b", 12, [0.0, 1.0], "ja", "B", 800),
@@ -638,9 +478,9 @@ fn read_row_description_with_oids(stream: &mut TcpStream) -> Vec<(String, i32)> 
 }
 
 /// [`crate::result_encoder::WireType`] の公告と同一の固定表（Issue #779）。
-/// このモジュールドキュメントの「型の観測方法」節が述べるとおり、表に無い
-/// OID は fail-closed に `panic!` する（新しい型 OID の追加は本テストの
-/// 更新を要する変更として顕在化させる）。
+/// psql では型を取れないため、生 simple query の `RowDescription` の型 OID を
+/// この表で引く。表に無い OID は fail-closed に `panic!` する（新しい型 OID の
+/// 追加は本テストの更新を要する変更として顕在化させる）。
 fn pg_type_name_of_oid(oid: i32) -> &'static str {
     match oid {
         1700 => "numeric",
@@ -712,8 +552,8 @@ fn format_json_number(n: &JsonNumber) -> String {
     }
 }
 
-/// NoSQL 応答の 1 JSON セルを psql のテキスト表現へ正規化する（Issue #779。
-/// モジュールドキュメント「正規化モデル」節参照）。`VECTOR` 列・式項目の
+/// NoSQL 応答の 1 JSON セルを psql のテキスト表現へ正規化する（Issue #779）。
+/// `VECTOR` 列・式項目の
 /// 型名がいずれも `"text"` として公告される一方、値自体は native JSON で
 /// 届く表現差はここで吸収する（型名の非対称そのものは本関数の対象外で、
 /// `columns[].type` の比較で別途検査する）。本 seed に現れない
@@ -832,16 +672,15 @@ const PARITY_CASES: &[ParityCase] = &[
         expected_rows_bob: &[&["12"], &["1"], &["2"]],
         expected_rows_carol: &[&["1"], &["2"], &["3"]],
     },
-    // codex-review 指摘対応（PR #838）: search4 は語彙不一致の疎側項（どの
-    // seed body にも出現しない語）を使うため、密のみ結果（search1）と偶然
-    // 同一になり、`hybrid.text` を無視して密検索のみへ縮退する退行を本
-    // 比較ハーネスが検出できない。search5 は id=3 の body（"unrelated
-    // topic"）に実在する語 "unrelated" を疎側項に使い、密のみ順位
-    // （id=1,2,3。距離昇順）とは異なる順位（id=3 が繰り上がる）を要求する
-    // ことで、疎側チャネルが実際にランキングへ寄与していることを検出可能
-    // にする（`expected_rows_*` は `crates/engine/tests/default_preset.rs`
-    // と同じ `EngineCore::execute_sql_in_session` 直接呼び出しで実測して
-    // 手計算・固定した値であり、`docs/spec` には依存しない）。
+    // search4 は語彙不一致の疎側項（どの seed body にも出現しない語）を使うため
+    // 密のみ結果（search1）と同一になり、`hybrid.text` を無視して密検索のみへ
+    // 縮退する退行を検出できない。search5 は id=3 の body（"unrelated topic"）に
+    // 実在する語 "unrelated" を疎側項に使い、密のみ順位（id=1,2,3。距離昇順）と
+    // 異なる順位（id=3 が繰り上がる）を要求して、疎側チャネルが実際にランキングへ
+    // 寄与することを検出可能にする（`expected_rows_*` は
+    // `crates/engine/tests/default_preset.rs` と同じ
+    // `EngineCore::execute_sql_in_session` 直接呼び出しで実測して固定した値で、
+    // `docs/spec` には依存しない）。
     ParityCase {
         label: "search5",
         sql: "SELECT id FROM docs ORDER BY HYBRID(embedding, '[1.0,0.0]', body, 'unrelated') LIMIT 3",
@@ -921,23 +760,14 @@ const PARITY_CASES: &[ParityCase] = &[
         expected_rows_bob: &[&["2"], &["3"], &["12"]],
         expected_rows_carol: &[&["2"], &["3"]],
     },
-    // レビュー指摘（PR #1135・Cursor Bugbot・1 巡目）: `seed_parity_db` は
-    // category が "A"／"B" の 2 値のみのため、旧値 `IN ('A')`（要素 1 個）は
-    // `category = 'A'` と完全に同一の結果集合になり、IN を EQ にマップする
-    // 回帰や IN リストの先頭要素のみを見る実装でもオラクルに一致してしまい
-    // IN の複数要素セマンティクスを実際にはロックできていなかった。
-    // `IN ('A', 'B')` へ変更し、先頭要素のみを見る実装（'A' 一致のみ）では
-    // category='B' の行（id=2 と各テナント自身の private B 行）が欠落して
-    // オラクルに一致しなくなるようにした。
-    //
-    // レビュー指摘（PR #1135・Codex P2・2 巡目）: 1 巡目修正後も
-    // `seed_parity_db` の可視行が全て category "A"／"B" のいずれかだった
-    // ため、`IN ('A', 'B')` は alice/bob/carol いずれの視点でも可視行全件に
-    // 一致し、`IN` フィルターを一切適用しない回帰（全件返却）でもオラクルに
-    // 一致してしまっていた。alice 所有の Private 行（id=11）の `category` を
-    // 集合外の値 `"Z"` へ変更し（`seed_parity_db` 参照）、alice の期待行から
-    // id=11 を除外した。bob・carol には id=11 が見えないため両者の期待値は
-    // 不変。
+    // `IN` は複数要素（'A', 'B'）にする。要素 1 個の `IN ('A')` は `category = 'A'`
+    // と同一の結果集合になり、IN を EQ にマップする実装や先頭要素のみを見る実装
+    // でも一致してしまう。複数要素なら先頭要素のみの実装は category='B' の行
+    // （id=2 と各テナント自身の private B 行）が欠落して一致しない。
+    // また alice 所有の Private 行（id=11）の `category` を集合外の値 `"Z"`
+    // にして（`seed_parity_db` 参照）alice の期待行から id=11 を除外し、`IN` を
+    // 適用しない（全件返却の）実装も検出する。bob・carol には id=11 が見えない
+    // ため両者の期待値は不変。
     ParityCase {
         label: "in-category",
         sql: "SELECT id FROM docs WHERE category IN ('A', 'B') LIMIT 10",
@@ -947,16 +777,11 @@ const PARITY_CASES: &[ParityCase] = &[
         expected_rows_bob: &[&["1"], &["2"], &["3"], &["12"]],
         expected_rows_carol: &[&["1"], &["2"], &["3"]],
     },
-    // レビュー指摘（PR #1135・Cursor Bugbot）: 旧値（`lang = 'en'`）は
-    // `seed_parity_db` 上で `id=2`（`lang=en`・`price=7.25`）にしか一致せず、
-    // `price >= 7` 単独の一致集合（id=2,3／bob のみ+id=12）へ完全に包含
-    // されていた。そのため「最後の分岐だけを残す」誤った OR 実装
-    // （左辺を無視する等）でも `price >= 7` 単独と同じ結果になり、オラクル
-    // に一致してしまい OR パリティを実質検証できていなかった。`lang = 'ja'`
-    // （`id=1`: `price=3.50 < 7` で `price` 条件を満たさない・全テナント
-    // 可視）へ変更し、`price >= 7` 単独では含まれない行を OR の左辺だけが
-    // 追加することで、両辺を実際に評価する OR 実装でなければ一致しない
-    // オラクルにした。
+    // 左辺は `lang = 'ja'`（`id=1`: `price=3.50 < 7` で `price` 条件を満たさず、
+    // 全テナント可視）にする。`price >= 7` 単独の一致集合（id=2,3／bob のみ+id=12）
+    // に含まれない行を OR の左辺だけが追加するため、左辺を無視する等の誤った
+    // OR 実装では一致せず、両辺を実際に評価する実装でなければオラクルに一致しない
+    // （`lang = 'en'` は id=2 にしか一致せず `price >= 7` 単独に包含されてしまう）。
     ParityCase {
         label: "or-lang-or-price",
         sql: "SELECT id FROM docs WHERE (lang = 'ja' OR price >= '7.00') LIMIT 10",
@@ -972,7 +797,7 @@ const PARITY_CASES: &[ParityCase] = &[
         json_body: r#"{"op":"scan","table":"docs","limit":10,"columns":["id","category"],"sort":[{"column":"category","dir":"asc"},{"column":"id","dir":"asc"}]}"#,
         ordered: true,
         // id=11 の category は `"Z"`（`seed_parity_db`・`in-category` の
-        // レビュー指摘対応コメント参照）のため ASC 順で "B" の後に並ぶ。
+        // コメント参照）のため ASC 順で "B" の後に並ぶ。
         expected_rows_alice: &[&["1", "A"], &["3", "A"], &["2", "B"], &["11", "Z"]],
         expected_rows_bob: &[&["1", "A"], &["3", "A"], &["2", "B"], &["12", "B"]],
         expected_rows_carol: &[&["1", "A"], &["3", "A"], &["2", "B"]],
@@ -992,7 +817,7 @@ const PARITY_CASES: &[ParityCase] = &[
         json_body: r#"{"op":"aggregate","table":"docs","aggregates":[{"fn":"count","column":"*"}],"group_by":["lang","category"]}"#,
         ordered: false,
         // id=11 の category は `"Z"`（`seed_parity_db`・`in-category` の
-        // レビュー指摘対応コメント参照）。
+        // コメント参照）。
         expected_rows_alice: &[&["en", "B", "1"], &["ja", "A", "2"], &["xx", "Z", "1"]],
         expected_rows_bob: &[&["en", "B", "1"], &["ja", "A", "2"], &["ja", "B", "1"]],
         expected_rows_carol: &[&["en", "B", "1"], &["ja", "A", "2"]],
@@ -1568,8 +1393,10 @@ struct SqlObservation {
 /// 10 ケースを 3 テナント（alice／bob／carol）それぞれで SQL 表層（psql・
 /// 生 wire）と NoSQL 表層（`client`）の双方へ投げ、列名・型・行集合が
 /// 一致することを確認するシナリオ（Issue #779。curl／urllib／fetch の
-/// 3 テストが本関数へ委譲する）。モジュールドキュメント「SQL 経路
-/// パリティ」節の起動方式・正規化モデルに従う。
+/// 3 テストが本関数へ委譲する）。redb は単一ライターなので seed → SQL 表層 →
+/// `stop_and_drain`（SIGKILL）→ 同じ DB で NoSQL 表層の順に起動する（読み取り
+/// 専用のため SIGKILL は無害）。JSON セルは `json_cell_to_pg_text` で正規化し、
+/// 表現差は通すが意味差（行集合・件数・キー順・列名・型 OID）は fail させる。
 fn run_sql_nosql_parity_scenario(client: HttpClient) {
     let client_version = client.version();
     let psql_version = psql_version();
@@ -1989,7 +1816,7 @@ fn fetch_matches_psql_on_search_scan_aggregate() {
 }
 
 // ---------------------------------------------------------------------------
-// DML パリティ（Issue #877）。モジュールドキュメント「DML パリティ」節参照。
+// DML パリティ（Issue #877）。
 // ---------------------------------------------------------------------------
 
 /// `seed_parity_db` と同一内容（`docs` テーブル・3 テナント Public 各 1 件・
@@ -2270,13 +2097,12 @@ enum DmlExpectation {
     /// `CommandComplete` タグの数値部分・`{"updated"/"deleted":n}` の `n`。
     Affected(u64),
     /// SQLSTATE（`wire_code`）。message はケースごとに束縛段階が異なり
-    /// うるため比較対象に含めない（モジュールドキュメント「クエリ集合」節
-    /// の方針を踏襲）。
+    /// うるため比較対象に含めない。
     Error(&'static str),
 }
 
 /// SQL 表層（生 wire）・NoSQL 表層（`client`）が共有する 1 DML 操作の期待値
-/// （Issue #877。モジュールドキュメント「DML パリティ」節の表に対応）。
+/// （Issue #877）。
 /// `sql`／`json_body` はリテラル定数（クライアント応答由来の文字列を
 /// SQL／JSON へ連結しない）。
 struct DmlStep {
@@ -2510,7 +2336,7 @@ fn apply_sql_dml_step(port: u16, user: &str, password: &str, step: &DmlStep) -> 
 }
 
 /// `SqlDmlOutcome`／NoSQL 応答本文の双方を「影響行数」または「`wire_code`」
-/// へ正規化した比較用の値（Issue #877・codex-review 指摘。`message` は
+/// へ正規化した比較用の値（Issue #877。`message` は
 /// `DmlExpectation::Error` のコメントで既述のとおり束縛段階が表層間で
 /// 異なりうるため対象外のまま、`wire_code`／影響行数は両表層の実際の
 /// 応答同士を直接比較する）。
@@ -2534,8 +2360,7 @@ impl From<&SqlDmlOutcome> for DmlOutcomeSummary {
 /// `DML_STEPS`／`BOB_STEP` 1 件を NoSQL 表層（`client`）へ適用し、同じ
 /// `expect` との一致に加え、`sql_outcome`（同じステップを SQL 表層へ適用
 /// した実際の結果）と NoSQL 応答を `DmlOutcomeSummary` として直接比較する
-/// （codex-review 指摘・PR #994: 従来は両表層を固定 `expect` へ別々に
-/// 照合するのみで表層間の応答を直接突き合わせていなかった）。
+/// （表層間の応答を直接突き合わせる）。
 fn apply_nosql_dml_step(
     client: &HttpClient,
     port: u16,
@@ -2581,14 +2406,12 @@ fn apply_nosql_dml_step(
 /// 機密値（トークン・ユーザー名・パスワード・テナント id）を混ぜないことを
 /// 確認する共通アサーション。`[e2e-record]` 行だけでなく、4 回の
 /// `stop_and_drain`（`sql_seen`／`nosql_seen`／`db_s_nosql_seen`／
-/// `db_n_sql_seen`）が返す生 stderr にもそれぞれ適用する
-/// （codex-review 指摘・PR #994）。
+/// `db_n_sql_seen`）が返す生 stderr にもそれぞれ適用する。
 fn assert_dml_scenario_no_leak(source: &str, haystack: &str, tokens: &[&str]) {
     // 検査対象の生文字列（`haystack`）には実セッショントークン・実パスワード
     // が含まれ得るため、失敗時のパニックメッセージへは検査対象そのものを
     // 埋め込まない。`source`（呼び出し元が識別する非機密なラベル。例:
-    // "sql_seen"）だけを出力し、CI ログへ秘密値が再出力されるのを防ぐ
-    // （codex-review P0 指摘・PR #994）。
+    // "sql_seen"）だけを出力し、CI ログへ秘密値が再出力されるのを防ぐ。
     for secret in ["alice", "bob", "pw-alice", "pw-bob", "tenant-a", "tenant-b"] {
         assert!(
             !haystack.contains(secret),
@@ -2608,7 +2431,13 @@ fn assert_dml_scenario_no_leak(source: &str, haystack: &str, tokens: &[&str]) {
 /// NoSQL 表層（実 `wire-server --surface nosql`・`client`）で同一の実行
 /// 結果（影響行数・エラー `wire_code`・操作後の状態）を返すことを固定する
 /// シナリオ（Issue #877。curl／urllib／fetch の 3 テストが本関数へ委譲する）。
-/// モジュールドキュメント「DML パリティ」節の起動方式・スコープに従う。
+/// 0 行の `UPDATE`／`DELETE` も台帳に残り、同一 `operation_id` の再利用は
+/// `23505`／`22023` になるため、RLS-9 の応答同一性だけは他テナント行を含む DB
+/// （DB-F）と含まない DB（DB-M）を分ける。それ以外は同一内容の DB-S（SQL 表層）・
+/// DB-N（NoSQL 表層）へ同じ手順を順に適用する。SQL 側は psql が `CommandComplete`
+/// タグ・`ErrorResponse` を安定に取れないため生 wire で採取する。SIGKILL は応答受信後
+/// なので無害（commit 応答時点の永続化契約に依拠）。台帳がプロセス・表層切替を
+/// またいで永続することも固有に検証する。
 fn run_sql_nosql_dml_parity_scenario(client: HttpClient) {
     let client_version = client.version();
     let psql_version = psql_version();
@@ -2649,9 +2478,9 @@ fn run_sql_nosql_dml_parity_scenario(client: HttpClient) {
         !sql_seen.iter().any(|line| line.contains("surface nosql")),
         "SQL surface must not print the nosql surface banner: {sql_seen:?}"
     );
-    // codex-review 指摘（PR #994）: `[e2e-record]` だけでなく各 stop_and_drain
-    // が返す生 stderr にも機密値の非漏えい検査を適用する。この時点ではまだ
-    // セッショントークンを発行していないため tokens は空。
+    // `[e2e-record]` だけでなく各 stop_and_drain が返す生 stderr にも機密値の
+    // 非漏えい検査を適用する。この時点ではまだセッショントークンを発行して
+    // いないため tokens は空。
     assert_dml_scenario_no_leak("sql_seen", &sql_seen.join("\n"), &[]);
 
     // --- Phase 2: 同一内容で複製した DB-N を NoSQL 表層で駆動し、同じ手順を
@@ -2907,10 +2736,9 @@ fn run_sql_nosql_dml_parity_scenario(client: HttpClient) {
         "UPDATE docs SET lang = 'en' WHERE id = 999 USING OPERATION_ID 'dml-rls9-a'",
     );
     let db_m_sql_seen = db_m_sql.stop_and_drain(Instant::now() + Duration::from_secs(5));
-    // codex-review 指摘（PR #994）: Phase 4 の 4 サーバー（DB-F/DB-M/DB-F2/
-    // DB-M2）は従来 stderr を破棄しており非漏えい検査から漏れていた。
-    // DB-F／DB-M（SQL 表層）はセッショントークンを発行しないため、この
-    // 時点までに発行済みの NoSQL トークンのみを対象に検査する。
+    // Phase 4 の 4 サーバー（DB-F/DB-M/DB-F2/DB-M2）の stderr も非漏えい検査の
+    // 対象にする。DB-F／DB-M（SQL 表層）はセッショントークンを発行しないため、
+    // この時点までに発行済みの NoSQL トークンのみを対象に検査する。
     assert_dml_scenario_no_leak(
         "db_f_sql_seen",
         &db_f_sql_seen.join("\n"),
@@ -3076,44 +2904,26 @@ fn seed_empty_db_no_table(label: &str) -> (PathBuf, temp_db::CleanupGuard) {
 }
 
 /// SQL 表層（生 wire）・NoSQL 表層（`client`）へ同一の insert／DDL／述語形
-/// `DELETE` 手順を順に適用し、影響行数・`wire_code`・最終状態が一致する
-/// ことを固定する（Issue #950 §3.3〜§3.5。curl／urllib／fetch の 3 テストが
-/// 共有）。`widgets` テーブル自体は `docs` の RLS 検証 seed とは無関係の
-/// 独立テーブルであり、DDL がカタログ操作としてテナント非依存であることを
-/// 前提に alice（`--ddl-allowed-users`）1 テナントで手順を組む。bob は
-/// 非許可ユーザーとして `drop_table` の権限拒否（`42501`）のみ確認する
-/// （テナント境界そのものは `run_sql_nosql_parity_scenario`／
-/// `run_sql_nosql_dml_parity_scenario` が担う）。
-///
-/// **スコープ縮小（Issue #950 実装時点の判断）**: 計画（§3.4）が求める
-/// RLS-9 応答同一性（他テナント行向け／未存在 id 向けの同一 `operation_id`
-/// 応答一致）の述語形版、および 3 テナント × 述語形 DML の全組み合わせは
-/// 本関数では扱わない——単一行 `id` 完全一致形の RLS-9 は
-/// `run_sql_nosql_dml_parity_scenario` が既に固定しており、述語形の
-/// パリティ・RLS 非漏えいは層 A（`nosql12_update_delete.rs` 述語形節）が
-/// 固定済みのため、本ファイルでは表層横断の insert／DDL 到達性確認に
-/// 絞った（`docs/design/three-client-e2e-harness.md` Issue #950 節に記録）。
+/// `DELETE` 手順を順に適用し、影響行数・`wire_code`・最終状態の一致を固定する
+/// （Issue #950 §3.3〜§3.5。curl／urllib／fetch の 3 テストが共有）。`widgets` は
+/// `docs` の RLS 検証 seed と無関係の独立テーブルで、DDL がテナント非依存で
+/// あることを前提に alice（`--ddl-allowed-users`）1 テナントで手順を組む。bob は
+/// 非許可ユーザーとして `drop_table` の権限拒否（`42501`）だけ確認する。
+/// 述語形 DML の RLS-9 応答同一性は扱わない（単一行 `id` 完全一致形は
+/// `run_sql_nosql_dml_parity_scenario`、述語形は層 A `nosql12_update_delete.rs` が
+/// 固定済み。`docs/design/three-client-e2e-harness.md`）。
 ///
 /// [`run_phase7_write_parity_scenario`] が実際に送信する JSON 本文（宣言順。
 /// `create_table` → `drop_table`（bob 拒否）→ `insert` ×2 → `alter_table` →
-/// 述語形 `delete` → `scan` ×2）。`parity_matrix_covers_every_nosql_op` が
-/// この配列と `PARITY_CASES`／`DML_STEPS`／`BOB_STEP` の `json_body` から
-/// 実使用の `op` 値を収集して `Op::ALL` の**成功**パリティ網羅を固定する
-/// ため、関数内へ文字列リテラルを直書きせず本配列を参照させる（レビュー
-/// 指摘 Issue #950: ソース全文への `contains` 判定では実行対象のケース
-/// 定義から外れた文字列一致まで拾ってしまい網羅漏れを検知できないため、
-/// 実際に送信される値そのものを単一情報源にする）。`REJECTION_CASES` は
-/// この網羅集合に含めない（拒否ケースは成功パリティを検証しないため。
-/// PR #1135 レビュー指摘・[`parity_matrix_covers_every_nosql_op`] doc 参照）。
+/// 述語形 `delete` → `scan` ×2）。`parity_matrix_covers_every_nosql_op` が本配列と
+/// `PARITY_CASES`／`DML_STEPS`／`BOB_STEP` の `json_body` から実使用の `op` を収集して
+/// `Op::ALL` の**成功**パリティ網羅を固定するため、関数内へ文字列リテラルを直書きせず
+/// 本配列を参照させる（`REJECTION_CASES` は成功パリティを検証しないため含めない）。
 ///
-/// 各要素は `expect` で成功パリティ集計対象か否かを明示する（PR #1135・
-/// Codex P2 レビュー指摘）。`bob-drop-denied`（index 1）は bob による拒否
-/// （`42501`）にのみ使う body だが、同一 body で alice が後続で `drop_table`
-/// を成功させる呼び出し（`drop-table-success`）もあるため `Success` 扱いで
-/// 問題ない。`post-drop-scan`（index 7・`scan` limit 1）はテーブル削除後の
-/// `42P01` 拒否確認専用で成功呼び出しが存在しないため `RejectionOnly` とし、
-/// 網羅ガードの集計対象から除外する（`scan` 自体は index 6 の成功ケースで
-/// 別途網羅済み）。
+/// 各要素は `expect` で集計対象か否かを明示する。`bob-drop-denied`（index 1）は bob の
+/// 拒否（`42501`）用だが、alice が同一 body の `drop_table` を成功させる
+/// （`drop-table-success`）ため `Success`。`post-drop-scan`（index 7）は削除後の
+/// `42P01` 確認専用で成功呼び出しが無いため `RejectionOnly` とし集計から除外する。
 enum Phase7CaseExpectation {
     /// このシナリオ内で実際に成功応答（200・`ok:true` 等）を得る呼び出しが
     /// 存在する body。
@@ -3916,43 +3726,23 @@ fn op_name_from_json_body(json_body: &str) -> &str {
 }
 
 /// 全 [`Op`] 語彙が本ファイル（Issue #950）の層 B **成功**パリティケースの
-/// いずれかで最低 1 回使われていることを機械的に固定する（`#[ignore]` を
-/// 付けない・`make ci` で常時実行。`.claude/rules/coding-rust.md`「テストの
-/// skip・ignore・アサーション弱体化で CI を通さない」の精神を、層 B
-/// カバレッジの陳腐化検知としても適用する）。
+/// いずれかで最低 1 回使われていることを機械的に固定する（`#[ignore]` なし・
+/// `make ci` で常時。`.claude/rules/coding-rust.md`「テストの skip・ignore・
+/// アサーション弱体化で CI を通さない」の精神を、層 B カバレッジの陳腐化検知
+/// としても適用する）。
 ///
-/// レビュー指摘（Issue #950・PR #1135）: 旧実装は本ファイルのソーステキスト
-/// 全体（`include_str!`）に対して `"op":"<name>"` の文字列出現を
-/// `str::contains` で判定していた。この方式ではコメント・実行されない
-/// コード・別目的の箇所に同じリテラルが残っているだけで通ってしまい、
-/// 該当する層 B ケースが削除・無効化されても検知できない。本実装では
-/// ソース全文の grep をやめ、[`PARITY_CASES`]・[`DML_STEPS`]・[`BOB_STEP`]・
-/// [`PHASE7_WRITE_CASES`]——各シナリオ関数が実際に反復・送信する**成功系**
-/// ケース定義の値そのもの——から [`op_name_from_json_body`] で `op` 値を
-/// 収集し、その集合に対して `Op::ALL` の網羅を判定する。ケース定義の削除・
-/// 改変は収集元の値ごと消えるため、コメント等への残存では回避できない。
-///
-/// レビュー指摘（PR #1135・Codex P2・1 巡目）: [`REJECTION_CASES`] の `op` は
-/// この網羅集合へ加えない。拒否ケースは意図的に非成功応答（`wire_code`）
-/// のみを固定する層であり、SQL/NoSQL 両表層でのパリティ（成功応答・
-/// 影響行数・最終状態の一致）を検証していない。成功ケースと拒否ケースの
-/// `op` 集合を合算すると、将来 `Op::ALL` へ追加された新語彙が拒否ケースにしか
-/// 現れない場合でも本ガードが通過してしまい、パリティ未検証のまま
-/// 見かけ上の網羅を偽装しうる（fail-closed 原則に反する）。そのため
-/// 拒否ケースの `op` 収集はこのガードから独立させ、`Op::ALL` の成功パリティ
-/// 網羅判定には使わない。
-///
-/// レビュー指摘（PR #1135・Codex P2・2 巡目）: 1 巡目の修正後も
-/// [`DML_STEPS`] の `DmlExpectation::Error` ケース（例: `e-no-opid`・
-/// `e-undefined-table`）と [`PHASE7_WRITE_CASES`] の bob 拒否専用 body
-/// （`post-drop-scan`）を無条件に集計しており、成功パリティを検証しない
-/// ケースまで「網羅済み」扱いにしていた。本実装では `DML_STEPS` は
-/// `DmlExpectation::Affected(_)`（成功。RLS 等で 0 行になる場合を含む）
-/// のみ、`PHASE7_WRITE_CASES` は [`Phase7CaseExpectation::Success`] の
-/// みを収集対象にし、`DmlExpectation::Error`／
-/// [`Phase7CaseExpectation::RejectionOnly`] は除外する。
-/// 注: 実行未結線の op（`Op::execution_wired` が偽）は網羅対象から除外する。
-/// 現状は全 op が結線済み（`upsert` は Issue #2087 で結線し、`DML_STEPS` に成功ケースを持つ）。
+/// - 収集元: ソース全文の grep ではなく、各シナリオ関数が実際に反復・送信する
+///   成功系のケース定義（[`PARITY_CASES`]・[`DML_STEPS`]・[`BOB_STEP`]・
+///   [`PHASE7_WRITE_CASES`]）の値から [`op_name_from_json_body`] で `op` を集める。
+///   コメント等にリテラルが残っていても回避できない。
+/// - 除外: [`REJECTION_CASES`] は非成功応答（`wire_code`）だけを固定する層で成功
+///   パリティを検証しない。含めると新語彙が拒否ケースにしか現れなくても通り、
+///   fail-closed に反する。同じ理由で `DmlExpectation::Error`（例: `e-no-opid`・
+///   `e-undefined-table`）と [`Phase7CaseExpectation::RejectionOnly`]（bob 拒否専用 body の
+///   `post-drop-scan`）も除き、`DmlExpectation::Affected(_)`（RLS で 0 行の場合を含む）
+///   と [`Phase7CaseExpectation::Success`] だけを対象にする。
+/// - 実行未結線の op（`Op::execution_wired` が偽）は対象外。現状は全 op が結線済み
+///   （`upsert` は `DML_STEPS` に成功ケースを持つ）。
 #[test]
 fn parity_matrix_covers_every_nosql_op() {
     use std::collections::BTreeSet;
