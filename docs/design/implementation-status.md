@@ -2689,3 +2689,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - テスト: `materialized/lineage/tests.rs`（払い出し・溢れ・ROLLBACK・codec・固定位置・指紋）、`core/matview_lineage_tests.rs`（alice・bob・carol の非観測と非開示）
 - 設計記録: `matview-materialization-boundary.md` のステータスを承認済みへ更新し、5.1 に実装の記録を追記
 - 対象外: 実体のキーへの世代の組み込みと読み取りの限定は #3937、旧形式（世代 0）の移行は #3938、`REFRESH ... WITH DATA` での版の更新は #3943、`WITH NO DATA` での世代の更新と掃除要求は #3948。
+
+## Issue #3775（DDL 済みの Tx での `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `verbose_lines` が共有 write txn から `output:` の列を導出し、DDL 済みの Tx の VERBOSE を SELECT 系・述語形 `UPDATE`・`DELETE` で受理する。`USING PLAN` 検索・結合形 DML・ビュー・`removed` 等は固定文言の `0A000` のまま。
+- `sql3550`・`sql3551` の VERBOSE の拒否固定を受理へ更新し、`tracked: #3533`（該当行）を外した。新設テストは `sql3775_txn_explain_verbose.rs`。
+- 対象外: ビュー経由 #3769、具体化経路等 #3776、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は #3694。

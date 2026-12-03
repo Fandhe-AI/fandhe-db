@@ -1,29 +1,16 @@
-//! TLS 1.3 サーバー側ハンドシェイク状態機械（RFC 8446 §2・§4。TASK-228・
-//! WIRE-9・HTTP-10 ポインタ。Issue #965・親 #941。分解 14/20）。
+//! TLS 1.3 サーバー側ハンドシェイク状態機械（RFC 8446 §2・§4）。
 //!
 //! [`super::record`]（レコード層）・[`super::handshake`]（メッセージ層）・
 //! [`super::client_hello`]（`ClientHello` 受理判定）・[`super::x25519`]・
-//! [`super::key_schedule`]（鍵スケジュール）・[`super::record_protection`]
-//! （[`Sealer`](super::record_protection::Sealer)／[`Opener`]
-//! (super::record_protection::Opener)）・[`super::transcript`]・
-//! [`super::finished`]・[`super::certificate_verify`]・[`super::x509`]を
-//! つなぎ、ClientHello 受信から client Finished 検証までを進める。
-//! [`super::alert`] と組み合わせて fatal alert の送出・受信 alert の
-//! 分類（close_notify／user_canceled／その他）を担う。
+//! [`super::key_schedule`]・[`super::record_protection`]・
+//! [`super::transcript`]・[`super::finished`]・[`super::certificate_verify`]・
+//! [`super::x509`] をつなぎ、ClientHello 受信から client Finished 検証まで
+//! を進める。[`super::alert`] と組み合わせて fatal alert の送出と受信 alert
+//! の分類（close_notify／user_canceled／その他）を担う。
 //!
-//! **意図的なモジュール配置の逸脱**: 親 Issue の記述は「`tls/handshake.rs`
-//! の状態機械」だが、`handshake.rs`（Issue #953）は「鍵・状態を持たない
-//! 純粋な codec」であることをモジュール doc で確定済みのため、状態を
-//! 持つ本体は独立モジュールとして新設する（`docs/design/
-//! tls-server-handshake.md` に記録）。
-//!
-//! # 対象外
-//!
-//! - 3 クライアント接続テスト（#969）
-//!
-//! （CLI からの証明書・鍵読み込み〔#967〕・HTTPS 表層〔#968〕は本モジュール
-//! 新設当時は対象外だったが、その後の Issue で実装済み）
-//! - KeyUpdate・NewSessionTicket・0-RTT・クライアント証明書（親 #941 の方針）
+//! 状態を持つ本体は `handshake.rs`（鍵・状態を持たない純粋な codec）とは
+//! 独立したこのモジュールに置く（`docs/design/tls-server-handshake.md`）。
+//! 対象外: KeyUpdate・NewSessionTicket・0-RTT・クライアント証明書。
 //!
 //! 受信データ経路のため `unwrap`／`expect`／添字アクセスを用いず `get()`・
 //! `checked_*`・`Result` で処理する（`.claude/rules/coding-rust.md` P0）。
@@ -354,7 +341,7 @@ enum HandshakeState {
     Failed(ServerHandshakeError),
     /// `close_notify` を受けて正常終了した。
     Closed,
-    /// ハンドシェイク中に `user_canceled` を受けた（PR #1046 レビュー指摘）。
+    /// ハンドシェイク中に `user_canceled` を受けた。
     /// RFC 8446 §6.1 によりこの alert の後には `close_notify` が続き、
     /// closure alert 受信後に届いたデータは無視しなければならないため、
     /// ハンドシェイクはもう進めず、`close_notify` が届くまで後続レコードを
@@ -364,8 +351,7 @@ enum HandshakeState {
     Canceled {
         /// `user_canceled` 受信時点でダミー CCS の受理窓（ClientHello 受信後
         /// から client Finished 受信前まで）内にいたか。取り消し後もダミー
-        /// CCS の時期・値（ちょうど `[0x01]`）の検証は通常時と同じに保つ
-        /// （PR #1046 レビュー指摘）。
+        /// CCS の時期・値（ちょうど `[0x01]`）の検証は通常時と同じに保つ。
         ccs_window: bool,
     },
 }
@@ -462,10 +448,9 @@ impl<E: HandshakeEntropy> ServerHandshake<E> {
     /// take_pending_alert_output`]・[`Self::fail_on_record_error`] の
     /// 戻り値）を書き込む際に使うべき [`RecordKind`]。[`Self::record_kind`]
     /// （受信 [`Opener`] 側の epoch）とは独立した送信 [`Sealer`] 側の値で
-    /// あり、書き込み検証に受信側の値を流用しない（#965 レビュー指摘。
-    /// 本実装は `Sealer`／`Opener` が常に同時に鍵切替する構成のため現状は
-    /// 両者が同値になるが、将来非対称な鍵切替が入っても壊れないよう
-    /// 区別しておく）。
+    /// あり、書き込み検証に受信側の値を流用しない。現状は `Sealer`／`Opener`
+    /// が常に同時に鍵切替するため両者は同値だが、将来非対称な鍵切替が
+    /// 入っても壊れないよう区別しておく。
     fn write_record_kind(&self) -> RecordKind {
         self.sealer.record_kind()
     }
@@ -529,7 +514,7 @@ impl<E: HandshakeEntropy> ServerHandshake<E> {
         // 限り読み捨てる。RFC 8446 §5 は「最初の ClientHello を送信／受信
         // した後から相手の Finished を受信するまでの間に届いた値
         // `0x01` の平文 CCS は、件数の上限を設けず単純に読み捨てる」
-        // ことを要求する（#965 レビュー指摘。HelloRetryRequest を伴う
+        // ことを要求する（HelloRetryRequest を伴う
         // middlebox 互換モードのクライアントは、1 回目の ClientHello 前後
         // と 2 回目の ClientHello 後の計 2 回 CCS を送り得るため、受理数を
         // 1 回に制限すると 2 回目が `unexpected_message` になり正当な
@@ -583,10 +568,8 @@ impl<E: HandshakeEntropy> ServerHandshake<E> {
                 Ok(Step::ClosedByPeer(Vec::new()))
             }
             // `user_canceled` は終了通知ではなく、後続の `close_notify` を
-            // 待つ取り消し通知（RFC 8446 §6.1。PR #1046 レビュー指摘: 従来は
-            // この時点で `ClosedByPeer` を返し、後続の `close_notify` を
-            // 読まずに切断していた）。ハンドシェイクは中断して `Canceled`
-            // へ移り、`close_notify` を待つ。
+            // 待つ取り消し通知（RFC 8446 §6.1）。ハンドシェイクは中断して
+            // `Canceled` へ移り、`close_notify` を待つ。
             ReceivedAlert::UserCanceled => {
                 self.state = HandshakeState::Canceled {
                     ccs_window: self.in_ccs_window(),
@@ -601,10 +584,10 @@ impl<E: HandshakeEntropy> ServerHandshake<E> {
     /// 処理。RFC 8446 §6.1 は closure alert 受信後に届いたデータを無視する
     /// ことを要求するため、ハンドシェイクメッセージ・再度の
     /// `user_canceled` は解釈せずに読み捨て、`close_notify` で正常終了、
-    /// それ以外の alert は従来どおり fatal として扱う。レコード保護
+    /// それ以外の alert は fatal として扱う。レコード保護
     /// （復号）・alert の構造検証・ダミー CCS の時期と値の検証
     /// （`ccs_window` 内かつちょうど `[0x01]` のみ読み捨て、違反は
-    /// `unexpected_message`。PR #1046 レビュー指摘）は通常時と同じく
+    /// `unexpected_message`）は通常時と同じく
     /// fail-closed で行う。読み捨ては内容を保持しないためメモリは増えず、
     /// 待機時間は driver の絶対期限（[`DeadlineReader`]）で打ち切られる。
     fn step_after_user_canceled(
@@ -1029,27 +1012,24 @@ pub struct TlsSession {
     /// **送受信の両方向とも**拒否する。true にする経路: (1) 送信側で fatal
     /// alert を送出した後（[`Self::mark_poisoned`]）、(2) [`Self::open_record`]
     /// が fatal alert を受信した後、または復号・alert 解析に失敗した後
-    /// （#965 レビュー指摘: これらを poison にしないと破損した接続で
-    /// アプリケーションデータの送受信を続けられてしまう）。
+    /// （破損した接続でアプリケーションデータの送受信を続けさせない）。
     poisoned: bool,
     /// 自ら `close_notify` を送出した（送信方向の終了。RFC 8446 §6.1）。
     /// 以後の送信操作（`seal_application_data`・`close_notify`）だけを
-    /// 拒否し、受信側（相手のデータ・`close_notify`）は引き続き受け取れる
-    /// （PR #1046 レビュー指摘: 単一の `poisoned` で表していたため
-    /// 送信後に受信まで拒否していた）。
+    /// 拒否し、受信側（相手のデータ・`close_notify`）は引き続き受け取れる。
     sent_close_notify: bool,
     /// 相手の `close_notify` を受信した（受信方向の終了）。以後の
     /// `open_record` を拒否する。応答の `close_notify` 送出は許可し
     /// （RFC 8446 §6.1: 書き込み側を閉じる前に `close_notify` を送る）、
     /// アプリケーションデータの送信は fail-closed 側に倒して拒否する。
     received_close_notify: bool,
-    /// 相手の `user_canceled` を受信した（PR #1046 レビュー指摘）。
+    /// 相手の `user_canceled` を受信した。
     /// RFC 8446 §6.1 により closure alert 受信後に届いたアプリケーション
     /// データは無視しなければならないため、以後の `ApplicationData` は
     /// [`AppEvent::Ignored`] として内容を返さずに読み捨てる。後続の
     /// `close_notify` は通常どおり [`AppEvent::CloseNotify`] になる。
     received_user_canceled: bool,
-    /// [`Self::seal_fatal_alert`] を呼び済み（Issue #966）。多重呼び出しでも
+    /// [`Self::seal_fatal_alert`] を呼び済み。多重呼び出しでも
     /// 実際の alert 送出は高々 1 回に抑える（呼び出し元が誤って 2 回
     /// 呼んでも、2 回目以降は `Err(Poisoned)` になり追加の暗号操作を
     /// 行わない）。
@@ -1194,12 +1174,11 @@ impl TlsSession {
     /// `Err(ReceivedFatalAlert)`。
     ///
     /// 復号失敗・alert 解析失敗・fatal alert の受信はこの接続を両方向とも
-    /// 終端させ、以後の呼び出しはすべて `Err(Poisoned)` になる（#965
-    /// レビュー指摘: 破損した接続でアプリケーションデータの送受信を
-    /// 続けさせない）。`close_notify` の受信は受信方向だけを終端させる
-    /// （以後の `open_record` は `Err(Poisoned)`）。自ら `close_notify` を
-    /// 送出済みでも受信は続けられる（送信方向の終了は受信に影響しない。
-    /// PR #1046 レビュー指摘）。
+    /// 終端させ、以後の呼び出しはすべて `Err(Poisoned)` になる（破損した
+    /// 接続でアプリケーションデータの送受信を続けさせない）。`close_notify`
+    /// の受信は受信方向だけを終端させる（以後の `open_record` は
+    /// `Err(Poisoned)`）。自ら `close_notify` を送出済みでも受信は続けられる
+    /// （送信方向の終了は受信に影響しない）。
     pub fn open_record(&mut self, record: &Record) -> Result<AppEvent, TlsSessionError> {
         if self.poisoned || self.received_close_notify {
             return Err(TlsSessionError::Poisoned);
@@ -1249,10 +1228,9 @@ impl TlsSession {
     /// `close_notify` レコードを組み立てる。RFC 8446 §6.1 により、
     /// 送信後はこの接続でこれ以上データを送ってはならないため、組み立てに
     /// 成功したら以後の送信操作（`seal_application_data`／`close_notify`）
-    /// を拒否する（#965 レビュー指摘）。`close_notify` は送信方向の終了に
-    /// すぎないため、`open_record` による相手のデータ・`close_notify` の
-    /// 受信は引き続き許可する（PR #1046 レビュー指摘）。相手の
-    /// `close_notify` 受信後の応答としての送出も許可する。
+    /// を拒否する。`close_notify` は送信方向の終了にすぎないため、
+    /// `open_record` による相手のデータ・`close_notify` の受信は引き続き
+    /// 許可する。相手の `close_notify` 受信後の応答としての送出も許可する。
     pub fn close_notify(&mut self) -> Result<Vec<Record>, TlsSessionError> {
         if self.poisoned || self.sent_close_notify {
             return Err(TlsSessionError::Poisoned);
@@ -1272,7 +1250,7 @@ impl TlsSession {
     }
 
     /// ハンドシェイク完了後（接続の実運用中）に fatal alert を 1 個 seal する
-    /// （Issue #966。[`TlsStream`](super::stream::TlsStream) が復号失敗・
+    /// （[`TlsStream`](super::stream::TlsStream) が復号失敗・
     /// 不正な受信データを検出した際に呼ぶ）。RFC 8446 §5.2 は復号失敗を
     /// `bad_record_mac` で終了することを求めており、ハンドシェイク中の
     /// [`ServerHandshake::fail_on_record_error`] と対称な役割を持つ。
@@ -1292,9 +1270,8 @@ impl TlsSession {
     ) -> Result<Vec<Record>, TlsSessionError> {
         // RFC 8446 §6.1: `close_notify` を送出した後はこの接続でこれ以上
         // データを送ってはならない（`seal_application_data`／`close_notify`
-        // と同じ送信方向の終了契約。#966 レビュー指摘: `shutdown_write` で
-        // `close_notify` を送った直後に受信側の復号失敗が起きた場合でも
-        // fatal alert を送ってしまう経路があった）。
+        // と同じ送信方向の終了契約。`shutdown_write` 後の復号失敗でも
+        // fatal alert を送らない）。
         if self.fatal_alert_sent || self.sent_close_notify {
             return Err(TlsSessionError::Poisoned);
         }
@@ -1334,18 +1311,14 @@ impl HandshakeTransport for std::net::TcpStream {
 }
 
 /// [`perform_server_handshake_with`] がハンドシェイク全体の**絶対期限**を
-/// 強制するための `Read` ラッパー（#965 レビュー指摘）。
+/// 強制するための `Read` ラッパー。
 ///
-/// [`record::read_record`] は 1 レコードを読むだけでも `Read::read`／
-/// `read_exact` を複数回（可変長フィールドを含むため）呼び出す。ループの
-/// 外側で `set_read_timeout` を 1 回だけ設定する実装だと、この個々の
-/// `read` 呼び出し単位のタイムアウトしか働かず、相手が期限の直前まで
-/// 待ってから 1 バイトずつ送り続ければ、1 回の `read_record` 呼び出しが
-/// 何倍にも間延びし得る。本ラッパーは `read` を呼ぶたびに `deadline`
-/// までの残り時間を再計算して都度ソケットへ反映することで、
-/// 個々の低レベル `read` 呼び出しの粒度で絶対期限を強制する。期限切れ
-/// 後は OS を呼ばず即座に `TimedOut` を返す（`set_read_timeout` へ
-/// ゼロ Duration を渡すとプラットフォームによってはエラーになるため）。
+/// [`record::read_record`] は 1 レコードの読み取りに `read` を複数回呼ぶ。
+/// 期限を `read` ごとのタイムアウトだけで見ると、相手が期限直前に 1 バイト
+/// ずつ送り続ければハンドシェイク全体が間延びするため、`read` のたびに
+/// `deadline` までの残り時間を再計算してソケットへ反映する。期限切れ後は
+/// OS を呼ばず即座に `TimedOut` を返す（ゼロ Duration の
+/// `set_read_timeout` はプラットフォームによりエラーになるため）。
 pub(super) struct DeadlineReader<'a, S: HandshakeTransport> {
     pub(super) stream: &'a mut S,
     pub(super) deadline: Instant,
@@ -1366,18 +1339,12 @@ impl<S: HandshakeTransport> Read for DeadlineReader<'_, S> {
 }
 
 /// [`perform_server_handshake_with`] がハンドシェイク全体の**絶対期限**を
-/// 送信側にも強制する `Write` ラッパー（PR #1046 レビュー指摘）。
+/// 送信側にも強制する `Write` ラッパー。
 ///
-/// [`DeadlineReader`] は受信側の各 `read` 呼び出しで残り時間を都度
-/// ソケットへ反映するが、送信側（`write_all_records` が `Step::Continue`
-/// で ServerHello・証明書等を含む server flight を書き出す経路）には
-/// 対応する期限強制がなく、相手が受信を止めれば `write_all` が無期限に
-/// ブロックしハンドシェイク全体の絶対期限を超えて接続処理を占有し得た。
-/// 本ラッパーは `write` を呼ぶたびに `deadline` までの残り時間を
-/// 再計算して都度ソケットへ反映することで、`DeadlineReader` と対称な
-/// 絶対期限強制を送信側にも与える。期限切れ後は OS を呼ばず即座に
-/// `TimedOut` を返す（`DeadlineReader` と同じ理由でゼロ Duration は
-/// 渡さない）。
+/// 相手が受信を止めても server flight（ServerHello・証明書等）の `write_all`
+/// が無期限にブロックしないよう、[`DeadlineReader`] と対称に `write` のたびに
+/// `deadline` までの残り時間を再計算してソケットへ反映する。期限切れ後は
+/// OS を呼ばず即座に `TimedOut` を返す（ゼロ Duration は渡さない）。
 pub(super) struct DeadlineWriter<'a, S: HandshakeTransport> {
     pub(super) stream: &'a mut S,
     pub(super) deadline: Instant,
@@ -1448,10 +1415,7 @@ pub fn perform_server_handshake_with_timeout<S: HandshakeTransport>(
 /// テスト用: 乱数源・タイムアウトを両方注入する完全形。
 ///
 /// `timeout` は個々の読み取り呼び出しの上限ではなく、ハンドシェイク
-/// 開始からの**絶対期限**として扱う（[`DeadlineReader`] 参照。#965
-/// レビュー指摘: `set_read_timeout` をループの外側で 1 回だけ呼ぶ実装だと、
-/// 相手が期限ぎりぎりの間隔で少量ずつバイトを送り続けた場合に
-/// ハンドシェイク全体が `timeout` を大幅に超えて占有され得る）。
+/// 開始からの**絶対期限**として扱う（[`DeadlineReader`] 参照）。
 pub(crate) fn perform_server_handshake_with<S: HandshakeTransport, E: HandshakeEntropy>(
     stream: &mut S,
     config: Arc<TlsServerConfig>,
@@ -1489,29 +1453,13 @@ pub(crate) fn perform_server_handshake_with<S: HandshakeTransport, E: HandshakeE
                         let _ = stream.shutdown();
                         return Err(ServerHandshakeDriverError::Record(e));
                     }
-                    // DeadlineReader はハンドシェイク中の各読み取りで
-                    // 「絶対期限までの残り時間」を set_read_timeout へ設定する
-                    // （上記コメント参照）。ハンドシェイクが期限直前まで
-                    // かかった接続では、この短いタイムアウトが読み取り
-                    // タイムアウトとしてソケットへ残ったまま次のアプリ
-                    // ケーションデータ読み取りへ入ってしまい、意図
-                    // （`limits::READ_TIMEOUT`）より大幅に早くタイムアウト
-                    // する（#965 レビュー指摘）。ハンドシェイク成功時は
-                    // 呼び出し元へ返す直前に通常運用値へ明示的に戻す。
-                    //
-                    // 送信側も同様: `DeadlineWriter` が残り時間で設定した
-                    // 書き込みタイムアウトを、接続受理時に
-                    // `limits::apply_read_timeout` が読み書き双方へ設定する
-                    // 通常運用値（`limits::READ_TIMEOUT`）へ戻す。戻さないと
-                    // 以降のアプリケーションデータ送出がハンドシェイクの
-                    // 残り時間で早期にタイムアウトし得る。
-                    //
-                    // いずれかの復元に失敗した場合は、他の driver 失敗経路と
-                    // 同じく接続を shutdown してから `Err` を返す（PR #1046
-                    // レビュー指摘: 従来は `?` で返し、確立済みの
-                    // `TlsSession` を drop するだけで接続を開いたまま残して
-                    // いた）。タイムアウトを保証できない接続を呼び出し元へ
-                    // 渡さない fail-closed。
+                    // `DeadlineReader`／`DeadlineWriter` が残り時間で設定した
+                    // 読み書きのタイムアウトが残ったままだと、以降の
+                    // アプリケーションデータの送受信が `limits::READ_TIMEOUT`
+                    // より大幅に早くタイムアウトする。返す直前に通常運用値へ
+                    // 戻す。いずれかの復元に失敗したら、他の driver 失敗経路と
+                    // 同じく接続を shutdown してから `Err` を返す
+                    // （タイムアウトを保証できない接続を渡さない fail-closed）。
                     let restored = stream
                         .set_read_timeout(Some(crate::limits::READ_TIMEOUT))
                         .and_then(|()| stream.set_write_timeout(Some(crate::limits::READ_TIMEOUT)));
@@ -1662,13 +1610,11 @@ mod tests {
         );
     }
 
-    /// PR #1046 レビュー指摘の回帰: 相手が受信を止めた場合でも
-    /// `write_all_records`（server flight の送出）はハンドシェイク全体の
-    /// 絶対期限に束縛される。修正前は送信側に一切タイムアウトを設定
-    /// しておらず、相手が受信を止めると `write_all` が無期限にブロックし
-    /// 得た。このモックは「OS が `set_write_timeout` を尊重し、相手が
-    /// 読まないまま指定時間だけブロックしたのちタイムアウトを返す」という
-    /// 実ソケットの典型的挙動を再現する。
+    /// 相手が受信を止めた場合でも `write_all_records`（server flight の
+    /// 送出）はハンドシェイク全体の絶対期限に束縛される。このモックは
+    /// 「OS が `set_write_timeout` を尊重し、相手が読まないまま指定時間だけ
+    /// ブロックしたのちタイムアウトを返す」という実ソケットの典型的挙動を
+    /// 再現する。
     #[test]
     fn write_all_records_is_bounded_by_absolute_deadline_when_peer_stops_reading() {
         struct StalledPeer {
