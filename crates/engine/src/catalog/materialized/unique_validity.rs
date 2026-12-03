@@ -7,7 +7,7 @@
 //! [`mark_index_valid_for_context_in_txn`] で実行者の文脈だけの「有効」を書く（#3862・#3865）。`REFRESH ... CONCURRENTLY` の
 //! 適格判定（`concurrent_refresh_eligible_in_txn`。#3864）が実行者の文脈について [`read_unique_validity`] で読む。
 //!
-//! 保存形式: キーは実体メタ表と同じ (matview 名, [`ContextKey`] のバイト列)。値は v1 の
+//! 保存形式: キーは (matview 名, [`ContextKey`] のバイト列)（世代つきメタとは別表。関門は現行の世代のメタの存在。Issue #3937）。値は v1 の
 //! `[版 u8][件数 u32][各: 索引名 str, 列数 u32, 列名 str × 列数]`。載せるのは「有効」のエントリだけで、
 //! 無効は欠落で表す。
 //!
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use redb::{ReadableTable, TableDefinition};
 
 use super::{
-    corrupt, decode_index_def, push_count, push_str, ContextKey, Reader, MATVIEW_ENTITY_META_TABLE,
+    corrupt, decode_index_def, entity_location, push_count, push_str, ContextKey, Reader,
     MAX_COLUMN_COUNT, MAX_IDENTIFIER_LEN, MAX_MATVIEW_CONTEXTS, MAX_RELATION_KEY_LEN,
     MAX_UNIQUE_CONSTRAINTS,
 };
@@ -100,13 +100,20 @@ fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
     }
 }
 
-/// 同じ文脈の実体メタがあるか（点 `get` で存在だけを見る。decode はしない）。
+/// 同じ文脈の、現行の世代の実体メタ（帰属済みの旧レイアウトを含む。#3938）があるか（点 `get` で存在だけを見る。decode はしない）。
+/// 世代が進んだ後に新しい世代のメタが無い文脈・世代 0（未帰属）は無い扱い＝ Invalid（fail-closed。Issue #3937）。
 fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> Result<bool> {
-    match src.open_table(MATVIEW_ENTITY_META_TABLE) {
-        Ok(t) => Ok(t.get((name, key.as_bytes()))?.is_some()),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    // 定義の破損（`CorruptSchema`）は「確かめ済みでない」と読む（この関数の `Err` は I/O エラーだけ）。
+    let loc = match entity_location::resolve_in(src, name) {
+        Ok(entity_location::Resolved::At(loc, _)) => loc,
+        // 世代 0（移行前の v1）は旧レイアウトのメタで見る（読み取りと一致。Issue #3938）。
+        Ok(entity_location::Resolved::Unattributed) => {
+            return entity_location::unattributed_meta_exists_in(src, name, key);
+        }
+        Ok(_) | Err(CatalogError::CorruptSchema(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    entity_location::meta_exists_in(src, name, loc, key)
 }
 
 /// 宣言が「UNIQUE・スカラー・述語なし・式なし」か。

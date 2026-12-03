@@ -266,7 +266,8 @@ pub(crate) fn describe_columns(read: &ValidatedMaterializedViewRead) -> Vec<Colu
 /// スナップショットまたは同一トランザクション）から読む。
 ///
 /// - 定義が無い（並行 `DROP`）: `42P01`
-/// - 実体が無い（`WITH NO DATA`、または読み手の文脈が実体化対象外）: `55000`。どちらの理由かも、
+/// - 実体が無い（`WITH NO DATA`、読み手の文脈が実体化対象外、現行の世代に合う実体が無い、世代の導入前の実体のみ。
+///   Issue #3937）: `55000`。どの理由かも、
 ///   他文脈の実体の有無・件数も区別できない固定応答
 /// - 破損（件数不一致・ヘッダ不一致・decode 失敗）: 行を返さず固定文言の `XX000`
 pub(crate) fn execute_read<R: ReadSource>(

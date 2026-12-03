@@ -2721,6 +2721,19 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 新設テストは `sql3776_txn_explain_cte.rs`（engine）・`sql3776_txn_explain_cte.rs`（wire-server）。設計記録は `explicit-transaction.md` の「#3776 の実装記録」。
 - 対象外: VERBOSE と PG17 照合は #3694、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
 
+## Issue #3937（matview の実体のメタと行表のキーへ世代を組み込み、読み取りを現行の世代に限る。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。利用者から見える挙動は、世代の導入前の DB を開き直すまでの間を除いて変えない（開き直すと #3938 の移行が帰属させる）。
+
+- 追加: `catalog/materialized/entity_location.rs`。実体の置き場所を (名前, 世代, 文脈キー) で決める唯一のモジュール。メタは新しい表 `matview_generation_entities`（キーは (名前, `[世代 u64 BE][文脈キー]`)、値は v2 の `[2][版][件数]`）、行表は `matview_rows/{名前}/{世代}`。型の組は既存のままなので変更ログ・バックアップ・PITR・レプリケーションの一覧は変わらない。旧レイアウト（`matview_entities`・`matview_rows/{名前}`）は読まず・書かず、消す経路・整合検査・一意性の走査だけが触れる
+- 読み取り（#3937 単体の段階。世代 0 と旧レイアウトの最終の挙動は下の #3938 の節）: 現行の世代のキーだけを読む。`populated` が偽なら実体を見る前に全文脈で `55000`。世代が違う実体・世代 0 は物理的に残っていても読まない。メタ v2 の範囲外（長さ・形式・版・件数）は行を返さず `CorruptSchema`
+- 書き込み・削除: 実体を書く 2 経路が現行の世代・版のキーへ書く。世代 0 への書き込みは固定文言の `CorruptSchema`（`XX000`）。消す経路（`WITH NO DATA`・DROP・連鎖削除・`DROP SCHEMA ... CASCADE`）は現行の世代と旧レイアウトを同じ txn で消す
+- 周辺: 一意性の有効性の関門を現行の世代のメタにした。整合検査は世代の違う行表・非正規の世代を孤児として名前だけで報告する。論理ダンプの分類に新しいメタ表を加えた
+- テスト: `materialized/entity_location/tests.rs`・`materialized/tests.rs`・`core/matview_generation_read_tests.rs`（alice・bob・carol）・`core_misc/integrity_check.rs`。`55000` の固定テストに `intentional:` の注記を付けた
+- 設計記録: `matview-materialization-boundary.md` の 5.1 に実装の記録（キーの形の選択理由と #3938 への受け渡し）を追記
+- 注意: #3937 単体では世代の導入前の DB が読めない（`55000`・`REFRESH ... WITH DATA` は `XX000`）段階だった。#3938 と同じ PR で入れ、最終の挙動は読み取りが移行前でも旧レイアウトを読み取り専用で読める（書き込みは移行まで拒否）。下の #3938 の節を参照
+- 対象外: 旧レイアウトの実体の帰属（移行）は #3938、版の更新は #3943、世代の更新と一意性の有効性の状態表のキーの扱いは #3948、実体の削除の掃除要求への置き換えは #3947、掃除待ちの世代の孤児報告の扱いは #3946、定義・要求に属さない世代と旧レイアウトの起動時の回収は #3950、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る件は #3865。
+
 ## Issue #3970（DDL 済みの Tx での一時表だけの `UPDATE ... FROM`・`DELETE ... USING`。SQL-53・SQL-80 のポインタ。親 #3691）
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -2775,6 +2788,21 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 整合検査は孤児・decode 不能・先行世代の印を種類と件数だけで報告する。
 - 新設テストは `materialization_marks/tests.rs`（単体）と `core_misc/integrity_check.rs` の結合テスト。
 - 対象外: 全表を横断する列挙・起動時の再開は #3942、掃除待ちの世代の印を孤児として報告しない扱いは #3946、DROP の掃除要求は #3947、`WITH NO DATA` の世代の更新は #3948。
+
+## Issue #3938（世代の導入前の matview の実体を現行定義の世代へ帰属させる open 時の移行。TABLE-42 のポインタ。親 #3632）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。#3937 と同じ PR で入れる（#3937 だけでは既存 DB が読めなくなるため）。
+
+- 追加: `catalog/materialized/migration.rs`。`Storage::open_with_durability`（`legacy_id_migration` の直後。変更ログ有効の DB は `enable_change_log` の有効化の直後）が呼ぶ。v1 の定義ごとに 1 つの write txn で、先頭で v1 のままかを読み直し、新しい世代を払い出して v2 へ上げ、帰属の記録を 1 件書き、`note_ddl` と表単位の世代の bump を同じ txn で行って commit する。対象が無ければ write txn を開かない。
+- 対象の判定: v1 は常に対象。v2 の定義は、記録が無く・旧レイアウトのメタがあり・現行の世代の世代つきのメタが無いときだけ対象（世代の導入後・世代つきの実体の導入前の版が作った DB。世代は払い出し直さず今の世代へ帰属させ、定義は書き換えない）。
+- 書けない open: 変更ログ有効の DB は `open` で移行を書かない（LSN の欠落を作らない）。読み取り側は、記録が無くても帰属待ちの状態（旧レイアウトのメタあり・現行の世代の世代つきのメタなし）の旧レイアウトを読む（`legacy_readable_in`。書き込みを伴わない）。併存・孤児は読まない。世代 0（v1）の定義も旧レイアウトを読み取り専用で読める（書き込みは移行後に限り fail-closed のまま）。孤児の復活は、定義の挿入（`insert_def_in_txn`）が同名の旧レイアウトと記録を同じ txn で消して塞いだ（設計記録 5.2）。
+- 帰属の記録: 別表 `matview_legacy_attributions`（名前 → 世代。型は既存の `TableDefinition<&str, u64>`。`NOT_SCHEMA_TABLES` に登録）。読み取り（`read_materialized_view_in`・`tenant_has_entity_in`・一意性の有効性の関門）は、世代つきのメタが無く記録の世代が定義の世代と一致するときだけ、旧レイアウトのメタ・行表を読む。書き込みは常に世代つきのレイアウト。記録は旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消える。
+- 作業量は定義の件数に比例し、行・メタ・行表は書き直さない。定義の本体 bytes と `relation_revision` は変えず、指紋・portal の同一性も変わらない。
+- 失敗の扱い: decode できない定義は移行せず残す（`CorruptSchema`）。redb の I/O・txn のエラーは open を失敗させる。文言は固定で名前・テナント・値を含めない。定義の無い名前の旧レイアウト（孤児）は帰属させず、読み取りに現れない（回収は #3950）。
+- 整合検査: 世代 0 の定義の旧レイアウトは従来どおり帰属待ちで監査し、世代 1 以上の定義で記録と一致しない旧レイアウトの行表は孤児として名前だけで報告する。
+- テスト: `materialized/migration/tests.rs`（v1・v2 の帰属・冪等・孤児・壊れた定義・commit 前後の故障注入。変更ログ有効のオラクル試験で記録不能にならないよう、素の書き込みの fixture は `note_ddl` を呼ぶ）、`core/matview_legacy_migration_tests.rs`（alice・bob・carol の移行前後の読み取りの一致・REFRESH・DROP・論理ダンプの `REFRESH`・変更ログ有効の DB を有効化せず開いた読み取りと LSN の不変）。旧形式の DB は `test_support::revert_to_legacy_layout` で作る。
+- 設計記録: `matview-materialization-boundary.md` の 5.2 に実装の記録を追記。
+- 対象外: 旧レイアウトと孤児の起動時の回収は #3950、版の更新は #3943、世代の更新は #3948。
 
 ## Issue #3977（DDL 済みの Tx の `MERGE` の中断・束縛ロール・世代キャッシュの固定。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3691）
 

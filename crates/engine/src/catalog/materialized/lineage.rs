@@ -3,8 +3,10 @@
 //!
 //! 役割: 定義 blob（形式 v2）の固定位置に持つ 2 つの値を、払い出し・読み書き・旧形式の写像まで 1 モジュールに
 //! 閉じる。世代は実体の系列の識別子（専用の単調カウンタから払い出す）、版は世代の中の
-//! `REFRESH ... WITH DATA` の番号。本 Issue は値を持たせて払い出すだけで、実体のキーへの組み込み（#3937）・
-//! 旧形式の移行（#3938）・REFRESH での版の更新（#3943）・世代の更新（#3948）は後続が [`store_lineage_in_txn`] 等で結線する。
+//! `REFRESH ... WITH DATA` の番号。#3936 は値を持たせて払い出すだけだった。実体のキーへの組み込みと読み取りの限定（#3937）は
+//! [`super::entity_location`] が [`read_lineage_in`] で世代・版を引いて結線した。
+//! 旧形式の移行（#3938）は [`attribute_v1_bytes`] で結線した。REFRESH での版の更新（#3943）・世代の更新（#3948）は
+//! 後続が [`store_lineage_in_txn`] 等で結線する。
 //!
 //! 名前の注意: ここでいう世代は、表単位の `table_generation`（`bump_table_generation_in_txn`）や
 //! `relation_revision` の版とは別物（別のカウンタ・別の値）。区別のため型名は [`MatviewLineage`] とする。
@@ -15,7 +17,7 @@
 //! `WITH HOLD` カーソルの指紋を変えてしまう）。
 //!
 //! 旧形式（v1）の読み: 世代・版とも 0（未帰属の旧形式）。カウンタは 1 始まりなので 0 は払い出されない予約値で、
-//! #3938 の移行が 0 の定義へ現行定義の世代を帰属させる前提になる。v2 で世代または版が 0 の値は範囲外（`CorruptSchema`）。
+//! #3938 の移行（`super::migration`）が 0 の定義へ新しい世代を払い出して v2 へ上げる。v2 で世代または版が 0 の値は範囲外（`CorruptSchema`）。
 //!
 //! 指紋・同一性: `WITH HOLD` カーソルの指紋と portal の同一性は、世代・版の変化で変えない。
 //! [`to_v1_layout_within_budget`] が世代・版を除いた v1 レイアウトへ写し、`privilege.rs` の同一性の生成点
@@ -103,7 +105,6 @@ pub(super) fn decode_v2_fields(raw: &[u8]) -> Result<MatviewLineage> {
 }
 
 /// 格納 blob から世代・版を読む。v1 は 0・0（未帰属）。未知の形式・短い値・範囲外は `CorruptSchema`。
-#[cfg_attr(not(test), allow(dead_code))] // 結線は #3937・#3938 が行う
 pub(crate) fn lineage_of_bytes(bytes: &[u8]) -> Result<MatviewLineage> {
     match bytes.first().copied() {
         Some(FORMAT_V1) => Ok(MatviewLineage {
@@ -121,7 +122,6 @@ pub(crate) fn lineage_of_bytes(bytes: &[u8]) -> Result<MatviewLineage> {
 }
 
 /// `src` のスナップショットで matview `name` の世代・版を読む。定義が無ければ `None`。
-#[cfg_attr(not(test), allow(dead_code))] // 結線は #3937 が行う
 pub(crate) fn read_lineage_in<R: ReadSource>(
     src: &R,
     name: &str,
@@ -161,6 +161,33 @@ pub(crate) fn store_lineage_in_txn(
     fields.copy_from_slice(new_fields);
     table.insert(name, bytes.as_slice())?;
     Ok(())
+}
+
+/// 旧形式（v1）の定義 blob を、世代 `generation`・初期の版の v2 へ上げた blob を返す（#3938 の移行用）。
+/// 本体の bytes は 1 バイトも変えない（再符号化しない。指紋・同一性は [`to_v1_layout_within_budget`] が
+/// v1 へ写すので変わらない）。`populated` の値も保つ。v1 でない・短い・世代 0 は `CorruptSchema`/`Invalid`。
+pub(super) fn attribute_v1_bytes(bytes: &[u8], generation: u64) -> Result<Vec<u8>> {
+    if bytes.first() != Some(&FORMAT_V1) {
+        return Err(corrupt("unknown materialized view definition version"));
+    }
+    let populated = *bytes
+        .get(1)
+        .ok_or_else(|| corrupt("materialized view definition truncated"))?;
+    let body = bytes
+        .get(V1_HEADER_LEN..)
+        .ok_or_else(|| corrupt("materialized view definition truncated"))?;
+    let mut header = encode_v2_header(
+        populated != 0,
+        MatviewLineage {
+            generation,
+            version: INITIAL_VERSION,
+        },
+    )?;
+    if let Some(p) = header.get_mut(1) {
+        *p = populated;
+    }
+    header.extend_from_slice(body);
+    Ok(header)
 }
 
 fn over_budget() -> CatalogError {

@@ -481,7 +481,9 @@ fn check_storage_tables(read: &ReadTransaction, c: &mut Collector, report: &mut 
                 c.add(FindingKind::TableUnreadable, Some(family), 1)
             }
         }
-        if let Some(view) = name.strip_prefix("matview_rows/") {
+        if let Some(view) =
+            name.strip_prefix(catalog::materialized::entity_location::ROWS_TABLE_PREFIX)
+        {
             check_matview_rows(read, view, c, report);
         }
         if let Some(key) = name.strip_prefix("user_rows/") {
@@ -544,14 +546,16 @@ fn check_materialization_marks(read: &ReadTransaction, c: &mut Collector) {
     }
 }
 
-/// カタログを経ない行ストアの 1 つ、マテリアライズドビューの実体（`matview_rows/<名前>`）の行を検査する。
+/// カタログを経ない行ストアの 1 つ、マテリアライズドビューの実体（`matview_rows/<名前>[/<世代>]`）の行を検査する。
+/// `suffix` は `matview_rows/` の後ろ。報告の表名には名前部分だけを出し、世代の値は出さない（Issue #3937）。
 fn check_matview_rows(
     read: &ReadTransaction,
-    view: &str,
+    suffix: &str,
     c: &mut Collector,
     report: &mut IntegrityReport,
 ) {
-    match catalog::materialized::audit_matview_rows(read, view) {
+    let (view, _) = catalog::materialized::entity_location::split_rows_table_suffix(suffix);
+    match catalog::materialized::audit_matview_rows(read, suffix) {
         Ok(a) => {
             report.rows_scanned = report.rows_scanned.saturating_add(a.rows);
             if a.orphan {
