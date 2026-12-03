@@ -222,21 +222,24 @@ fn legacy_pending_by_state<S: ReadSource>(src: &S, name: &str, generation: u64) 
 }
 
 /// 定義の現行の世代 `generation` へ、旧レイアウトの実体を帰属させる必要があるか（#3938 の移行の判定）。
-/// 記録が無く、旧レイアウトのメタがあり、現行の世代の世代つきのメタが無いときだけ真。定義の版（v1・v2）には
-/// よらない（世代の導入後・世代つきの実体の導入前の版は、v2 の定義へ旧レイアウトへ実体を書いていた）。
+/// 帰属の記録が無く、旧レイアウトのメタがあり、現行の世代の世代つきのメタが無いときだけ真。別世代への記録が
+/// ある定義は、記録を上書きしないよう偽（世代が合わない実体は読まない契約。整合検査が孤児として報告する）。
+/// 定義の版（v1・v2）にはよらない（世代の導入後・世代つきの実体の導入前の版は、v2 の定義へ旧レイアウトへ
+/// 実体を書いていた）。
 pub(super) fn legacy_pending_in<S: ReadSource>(
     src: &S,
     name: &str,
     generation: u64,
 ) -> Result<bool> {
-    if generation == 0 || legacy_attributed_in(src, name, generation)? {
+    if generation == 0 || recorded_attribution_in(src, name)?.is_some() {
         return Ok(false);
     }
     legacy_pending_by_state(src, name, generation)
 }
 
-/// 旧レイアウトを今の世代の実体として読んでよいか。記録が一致するか、記録は無くても帰属待ちの状態
-/// （[`legacy_pending_by_state`]）のとき真。変更ログを有効にした既存 DB は `open` では移行を書かず
+/// 旧レイアウトを今の世代の実体として読んでよいか。記録が現行の世代と一致するとき真、別世代への記録が
+/// あるとき偽（世代が合わない実体は読まない）。記録が無いときだけ、帰属待ちの状態
+/// （[`legacy_pending_by_state`]）で決める。変更ログを有効にした既存 DB は `open` では移行を書かず
 /// （LSN を欠落させないため。`enable_change_log` が書く）、読み取りの `open` でも既存の実体を読めるようにする。
 /// 書き込みを伴わない点検だけで、世代つきの実体と旧レイアウトが併存する定義・定義の無い名前（孤児）は読まない。
 pub(super) fn legacy_readable_in<S: ReadSource>(
@@ -247,30 +250,25 @@ pub(super) fn legacy_readable_in<S: ReadSource>(
     if generation == 0 {
         return Ok(false);
     }
-    if legacy_attributed_in(src, name, generation)? {
-        return Ok(true);
+    match recorded_attribution_in(src, name)? {
+        Some(recorded) => Ok(recorded == generation),
+        None => legacy_pending_by_state(src, name, generation),
     }
-    legacy_pending_by_state(src, name, generation)
+}
+
+/// 帰属の記録（名前 → 記録された世代）を点 `get` で読む。表が無い・記録が無ければ `None`。
+fn recorded_attribution_in<S: ReadSource>(src: &S, name: &str) -> Result<Option<u64>> {
+    let table = match src.open_table(LEGACY_ATTRIBUTION_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let recorded = table.get(name)?.map(|g| g.value());
+    Ok(recorded)
 }
 
 /// 旧レイアウトのメタ値 v1（`[1][row_count u64 LE]`）の長さ。
 const LEGACY_META_LEN: usize = 9;
-
-/// matview `name` の旧レイアウトが世代 `generation` へ帰属しているか（記録の点 `get` 1 回。表が無ければ偽）。
-/// `generation` は定義の現行の世代。記録の世代と一致しなければ（再作成・世代の更新の後）旧レイアウトは読まない。
-pub(super) fn legacy_attributed_in<S: ReadSource>(
-    src: &S,
-    name: &str,
-    generation: u64,
-) -> Result<bool> {
-    let table = match src.open_table(LEGACY_ATTRIBUTION_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    let recorded = table.get(name)?.map(|g| g.value());
-    Ok(generation != 0 && recorded == Some(generation))
-}
 
 /// 旧レイアウトのメタ値 v1 を検証して件数を返す。長さ・形式番号・件数の上限の違反は `CorruptSchema`（固定文言）。
 pub(super) fn decode_legacy_meta(bytes: &[u8]) -> Result<u64> {

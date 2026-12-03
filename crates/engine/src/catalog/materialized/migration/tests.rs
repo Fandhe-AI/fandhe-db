@@ -427,3 +427,62 @@ fn a_version_one_definition_reads_legacy_entities_but_still_rejects_writes() {
         .expect("entity");
     assert_eq!(got.rows, vec![row("alice-row")]);
 }
+
+/// 帰属の記録を `generation` で書く（素の書き込みの fixture。CREATE・移行の経路を通らない前提）。
+fn write_attribution_raw(s: &Storage, name: &str, generation: u64) {
+    let txn = s.begin_write_txn().expect("w");
+    {
+        let mut t = txn
+            .open_table_logged(TableDefinition::<&str, u64>::new(
+                "matview_legacy_attributions",
+            ))
+            .expect("attributions");
+        t.insert(name, generation).expect("ins");
+    }
+    crate::storage::commit_log::note_ddl(&txn, name);
+    crate::catalog::bump_table_generation_in_txn(&txn, name).expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+}
+
+// intentional: docs/design/matview-materialization-boundary.md
+// 3.6 の表（世代が合わない実体は読まず、移行も記録を上書きしない）
+#[test]
+fn legacy_entities_attributed_to_another_generation_are_neither_read_nor_overwritten() {
+    let (_g, s) = open("mig-unit-other-generation");
+    pre_keyed_matview(&s, "mv");
+    let generation = lineage_of(&s, "mv").generation;
+    let other = generation + 7;
+    write_attribution_raw(&s, "mv", other);
+    // 定義の世代と合わない記録がある旧レイアウトは、どのテナントにも読まれない（alice の実体も）。
+    for t in ["alice", "bob", "carol", "dave"] {
+        assert_eq!(
+            s.read_materialized_view("mv", &ctx(t)).expect("read"),
+            None,
+            "{t}"
+        );
+    }
+    let rt = s.db().begin_read().expect("read");
+    assert!(!tenant_has_entity_in(&rt, "mv", "alice").expect("has"));
+    drop(rt);
+    // open 時の移行は記録を書き換えない（対象にならず write txn も開かない）。
+    let mut touched = false;
+    let n = migrate_matview_generations_with(&s, &mut |_, _| {
+        touched = true;
+        false
+    })
+    .expect("migrate");
+    assert_eq!(n, 0);
+    assert!(!touched);
+    assert_eq!(attribution(&s, "mv"), Some(other));
+    // 記録が定義の世代と一致すれば読める（既存の正常系）。
+    write_attribution_raw(&s, "mv", generation);
+    let got = s
+        .read_materialized_view("mv", &ctx("alice"))
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("alice-row")]);
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("dave")).expect("read"),
+        None
+    );
+}
