@@ -416,6 +416,25 @@ fn batch_blocked_by_full_waiting_jobs_is_deferred() {
     assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
 }
 
+/// 失敗への移行が容量いっぱいに残っている間は、展開でジョブを受け入れない（受け入れても、
+/// 再試行上限に達したときの移行要求を置く枠が無く、印が待ちのまま残るため）。
+#[test]
+fn batch_waits_when_transitions_fill_capacity() {
+    let (core, _g, lineage) = setup("exec-cap-trans", limits(1));
+    let ctx = key("alice");
+    core.fill_materialization_transitions_for_test(MAX_PENDING_JOBS, lineage, &ctx);
+    core.enqueue_materialization("mv", lineage);
+    for _ in 0..3 {
+        assert_eq!(
+            core.run_materialization_cycle(Duration::ZERO),
+            MaterializationCycle::Deferred
+        );
+    }
+    let (batches, jobs, transitions) = core.materialization_queue_lens_for_test();
+    assert_eq!((batches, jobs, transitions), (1, 0, MAX_PENDING_JOBS));
+    assert!(mark_exists(&core, "mv", lineage.generation, "alice"));
+}
+
 #[test]
 fn panic_in_one_job_is_contained() {
     let (core, _g, lineage) = setup("exec-panic", limits(1));

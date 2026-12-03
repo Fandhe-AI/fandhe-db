@@ -194,6 +194,12 @@ impl ExecutorState {
         crate::log_stderr!("engine: {msg}");
     }
 
+    /// 容量判定に使う保持件数（ジョブ + 失敗への移行）。移行は取り出したジョブの枠を引き継ぐので、
+    /// 展開をこの合計で絞れば、再試行上限に達したジョブの移行要求を上限で捨てずに済む。
+    fn load(&self) -> usize {
+        self.jobs.len() + self.transitions.len()
+    }
+
     fn is_empty(&self) -> bool {
         self.batches.is_empty() && self.jobs.is_empty() && self.transitions.is_empty()
     }
@@ -364,7 +370,7 @@ impl EngineCore {
     fn take_due(st: &mut ExecutorState, now: Instant) -> Option<Work> {
         // ジョブの容量に 1 ページぶんの余地が無い間は展開を選ばない（選んでも読めず戻すだけで、
         // ジョブ・移行が取り出されず容量が空かないまま回り続けるため）。
-        if st.jobs.len() + MAX_MARK_PAGE <= MAX_PENDING_JOBS {
+        if st.load() + MAX_MARK_PAGE <= MAX_PENDING_JOBS {
             if let Some(b) = st.batches.pop_front() {
                 return Some(Work::Batch(b));
             }
@@ -392,7 +398,7 @@ impl EngineCore {
         // ジョブの容量に 1 ページぶんの余地が無いときは、読まずに後ろへ回す（印は読まない・落とさない）。
         {
             let mut st = exec.lock();
-            if st.jobs.len() + MAX_MARK_PAGE > MAX_PENDING_JOBS {
+            if st.load() + MAX_MARK_PAGE > MAX_PENDING_JOBS {
                 st.batches.push_back(batch);
                 return;
             }
@@ -508,11 +514,7 @@ impl EngineCore {
         st.log(LOG_RETRIES_EXHAUSTED);
         // 旧レイアウトが帰属待ちの間は「失敗」へ移さず、印は待ちのまま残す（移行の後の再開が拾う）。
         if failure != JobFailure::LegacyLayoutPending {
-            if st.transitions.len() >= MAX_PENDING_JOBS {
-                // 追加にも上限を掛ける。落とした印は待ちのまま耐久的に残り、起動時の再開（#3942）が回収する。
-                st.log(LOG_QUEUE_FULL);
-                return;
-            }
+            // 取り出したジョブの枠を引き継ぐので上限では捨てない（展開が jobs + transitions で絞られる）。
             st.transitions.push_back(TransitionItem {
                 name: item.name,
                 lineage: item.lineage,
@@ -632,6 +634,26 @@ impl EngineCore {
                 lineage,
                 context: context.clone(),
                 attempts: 0,
+                not_before,
+            });
+        }
+    }
+
+    /// テスト専用: 取り出せない（遠い未来の）失敗への移行を `n` 件直接積む。
+    #[cfg(test)]
+    pub(crate) fn fill_materialization_transitions_for_test(
+        &self,
+        n: usize,
+        lineage: MatviewLineage,
+        context: &ContextKey,
+    ) {
+        let not_before = Instant::now() + Duration::from_secs(3600);
+        let mut st = self.materialization_executor.lock();
+        for i in 0..n {
+            st.transitions.push_back(TransitionItem {
+                name: format!("fill{i}"),
+                lineage,
+                context: context.clone(),
                 not_before,
             });
         }
