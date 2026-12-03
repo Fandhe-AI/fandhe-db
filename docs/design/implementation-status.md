@@ -2775,3 +2775,10 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 整合検査は孤児・decode 不能・先行世代の印を種類と件数だけで報告する。
 - 新設テストは `materialization_marks/tests.rs`（単体）と `core_misc/integrity_check.rs` の結合テスト。
 - 対象外: 全表を横断する列挙・起動時の再開は #3942、掃除待ちの世代の印を孤児として報告しない扱いは #3946、DROP の掃除要求は #3947、`WITH NO DATA` の世代の更新は #3948。
+
+## Issue #3977（DDL 済みの Tx の `MERGE` の中断・束縛ロール・世代キャッシュの固定。SQL-79・SQL-80・TABLE-45 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし（テストと設計記録のみ。実装は変えていない）。
+
+- 新設テストは `sql_t40_up` 束ね先の `sql3977_cancel.rs`（確認点・poll・期限切れの全位置の掃引）・`sql3977_roles.rs`（束縛ロールの行列・同じ Tx の `REVOKE`）・`sql3977_cache_reuse.rs`（ROLLBACK・`ROLLBACK TO` の後の世代の再利用と KNN）・`sql3977_common.rs`。いずれも 3 テナントの越境を含む。設計記録は `explicit-transaction.md` の「#3977 の実装記録」。
+- 対象外: ビューの元・ビュー対象は #3973・#3976、トリガは #3692、`EXPLAIN` は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
