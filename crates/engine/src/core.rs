@@ -113,6 +113,9 @@ mod matview_lineage_tests;
 // matview の実体のキーへの世代の組み込みと、読み取りの世代限定を 3 テナントで検証する（TABLE-42・Issue #3937）。
 #[cfg(test)]
 mod matview_generation_read_tests;
+// 世代の導入前の DB を開いたときの matview の実体の帰属を 3 テナントで検証する（TABLE-42・Issue #3938）。
+#[cfg(test)]
+mod matview_legacy_migration_tests;
 // matview の UNIQUE 索引の一意性の有効性の記録を SQL 経路で検証する（TABLE-42・Issue #3862）。
 #[cfg(test)]
 mod matview_unique_validity_tests;

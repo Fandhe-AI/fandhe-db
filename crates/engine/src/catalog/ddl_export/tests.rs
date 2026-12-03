@@ -131,6 +131,7 @@ fn storage_tables_are_classified_and_unknown_ones_fail_closed() {
         "matview_rows/m",
         "matview_rows/m/1",
         "matview_generation_entities",
+        "matview_legacy_attributions",
         "matview_unique_validity",
         "matview_materialization_marks",
         "op_ledger",

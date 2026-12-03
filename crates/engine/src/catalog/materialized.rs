@@ -51,6 +51,7 @@ use crate::storage::Visibility;
 pub(crate) mod entity_location;
 pub(crate) mod lineage;
 pub(crate) mod materialization_marks;
+pub(crate) mod migration;
 pub(crate) mod unique_validity;
 
 #[cfg(test)]
@@ -146,14 +147,9 @@ pub(crate) fn tenant_has_entity_in(
     let Resolved::At(loc, _) = resolve_in(read_txn, name)? else {
         return Ok(false);
     };
-    let meta = match read_txn.open_table(GENERATION_ENTITY_META_TABLE) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
     for flags in 0u8..=3 {
         let key = ContextKey::from_parts(tenant, flags);
-        if meta.get((name, loc.meta_key(&key).as_slice()))?.is_some() {
+        if entity_location::meta_exists_in(read_txn, name, loc, &key)? {
             return Ok(true);
         }
     }
@@ -208,6 +204,15 @@ pub(crate) fn audit_matview_rows(
             return Ok(audit);
         }
         RowsTableLayout::Generation(g) if g != lineage.generation => {
+            audit.orphan = true;
+            return Ok(audit);
+        }
+        // 旧レイアウトは、世代 0（帰属待ち）か、定義の世代へ帰属済み（#3938 の記録と一致）のときだけ監査する。
+        // どちらでもない（再作成・世代の更新の後に残った）旧レイアウトは孤児（回収は #3950）。
+        RowsTableLayout::Legacy
+            if lineage.generation != 0
+                && !entity_location::legacy_attributed_in(read_txn, name, lineage.generation)? =>
+        {
             audit.orphan = true;
             return Ok(audit);
         }
@@ -667,7 +672,9 @@ fn delete_all_meta_with(
         name,
         None,
         interruptible,
-    )
+    )?;
+    // 旧レイアウトの帰属の記録は、旧レイアウトのメタと同じ寿命（実体より長く残さない。Issue #3938）。
+    entity_location::remove_legacy_attribution_in_txn(write_txn, name)
 }
 
 /// メタ表 `def` の (名前[, 世代]) の範囲のエントリを消す。表が無ければ何もしない（作らない）。
@@ -1467,7 +1474,7 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
         (decode_materialized_view_def(name, guard.value())?, lineage)
     };
     // 未実体化（`populated` 偽）は、実体を見る前に全文脈で `Ok(None)`（`55000`）。世代が違う実体・
-    // 世代 0（未帰属。#3938 まで読めない）も、物理的に残っていても読まない（Issue #3937）。
+    // 世代 0（未帰属。移行〔#3938〕が見送った壊れた定義だけが残る）も、物理的に残っていても読まない（Issue #3937）。
     if !def.populated {
         return Ok(None);
     }
@@ -1475,21 +1482,14 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
         return Ok(None);
     };
     let key = ContextKey::from_context(ctx);
-    let row_count = {
-        let meta = match read_txn.open_table(GENERATION_ENTITY_META_TABLE) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let guard = meta.get((name, loc.meta_key(&key).as_slice()))?;
-        match guard {
-            Some(g) => entity_location::decode_meta_v2(g.value(), definition_version)?,
-            None => return Ok(None),
-        }
+    // 世代つきのメタを先に見て、無いときだけ帰属済みの旧レイアウト（#3938）を読む。行表名もメタの出所で決まる。
+    let Some((row_count, rows_table_name)) =
+        entity_location::read_meta_in(read_txn, name, loc, definition_version, &key)?
+    else {
+        return Ok(None);
     };
     let expected = row_count as usize;
     let schema = TableSchema::new(name.to_string(), def.columns.clone());
-    let rows_table_name = loc.rows_table_name();
     let rows_def: MatviewRowsDef = TableDefinition::new(&rows_table_name);
     let rows_table = match read_txn.open_table(rows_def) {
         Ok(t) => Some(t),

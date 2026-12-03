@@ -100,7 +100,7 @@ fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
     }
 }
 
-/// 同じ文脈の、現行の世代の実体メタがあるか（点 `get` で存在だけを見る。decode はしない）。
+/// 同じ文脈の、現行の世代の実体メタ（帰属済みの旧レイアウトを含む。#3938）があるか（点 `get` で存在だけを見る。decode はしない）。
 /// 世代が進んだ後に新しい世代のメタが無い文脈・世代 0（未帰属）は無い扱い＝ Invalid（fail-closed。Issue #3937）。
 fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> Result<bool> {
     // 定義の破損（`CorruptSchema`）は「確かめ済みでない」と読む（この関数の `Err` は I/O エラーだけ）。
@@ -109,11 +109,7 @@ fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> R
         Ok(_) | Err(CatalogError::CorruptSchema(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
-    match src.open_table(entity_location::GENERATION_ENTITY_META_TABLE) {
-        Ok(t) => Ok(t.get((name, loc.meta_key(key).as_slice()))?.is_some()),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    entity_location::meta_exists_in(src, name, loc, key)
 }
 
 /// 宣言が「UNIQUE・スカラー・述語なし・式なし」か。

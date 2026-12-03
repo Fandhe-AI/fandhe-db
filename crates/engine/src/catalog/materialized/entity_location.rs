@@ -10,8 +10,11 @@
 //!   値は v2 の `[2][版 u64 LE][row_count u64 LE]`。
 //! - 行表: `matview_rows/{名前}/{世代の 10 進の正規形}`。表内のキーは (ContextKey, 順序) のまま。
 //! - 旧レイアウト（世代の導入前）: [`LEGACY_ENTITY_META_TABLE`]（v1 値）と `matview_rows/{名前}`。物理的にはそのまま
-//!   残し、読まない・書かない。消す経路と整合検査・一意性の走査だけが触れる。#3938 の移行は定義ごとの帰属の
-//!   記録を足し、[`resolve_in`] の 1 か所で旧レイアウトを指せばよい（行・メタを書き直さない）。
+//!   残す。書かない。#3938 の移行（[`super::migration`]）が、旧形式の定義へ現行の世代を払い出すと同時に
+//!   帰属の記録（[`LEGACY_ATTRIBUTION_TABLE`]。名前 → 世代）を 1 件書く。読み取り側は、世代つきのメタが無く、
+//!   かつ記録の世代が定義の現行の世代と一致するときだけ、旧レイアウトのメタ・行表を読む（[`read_meta_in`]・
+//!   [`meta_exists_in`]）。行・メタは書き直さない。書き込みは常に世代つきのレイアウトへ行う。記録は
+//!   旧レイアウトのメタを消す点（`delete_all_meta_with`）で一緒に消え、実体より長く残らない。
 //!
 //! 型の組: メタ・行表とも既存の型の組（`(&str, &[u8]) -> &[u8]`・`(&[u8], u64) -> &[u8]`）なので、変更ログ・
 //! バックアップ・レプリケーション・整合検査の型の組の一覧（`storage/table_image.rs` の `SHAPES`）は変わらない。
@@ -19,6 +22,7 @@
 //! テナント境界（P0）: 読み取りは (名前, 現行の世代, 自分の文脈キー) の完全一致だけ。世代・版・件数を
 //! エラー文言へ出さない（固定の英語）。範囲走査は消去と一意性の走査・有効化だけが使い、値を外へ返さない。
 
+use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::{ReadableTable, TableDefinition};
 
 use super::lineage::{read_lineage_in, MatviewLineage};
@@ -31,9 +35,15 @@ use crate::storage::read_source::ReadSource;
 pub(super) const GENERATION_ENTITY_META_TABLE: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("matview_generation_entities");
 
-/// 世代の導入前のメタ表（旧レイアウト。v1 値 `[1][row_count u64 LE]`）。読まない・書かない。
+/// 世代の導入前のメタ表（旧レイアウト。v1 値 `[1][row_count u64 LE]`）。書かない。帰属の記録が定義の世代と
+/// 一致するときだけ読む。
 pub(super) const LEGACY_ENTITY_META_TABLE: TableDefinition<(&str, &[u8]), &[u8]> =
     TableDefinition::new("matview_entities");
+
+/// 旧レイアウトの帰属の記録（名前 → 帰属させた世代。値は定義の世代と一致するときだけ有効）。型は
+/// `matview_generation_counter` と同じ既存の型の組なので、型の組の一覧は変わらない。#3938 の移行だけが書く。
+pub(super) const LEGACY_ATTRIBUTION_TABLE: TableDefinition<&str, u64> =
+    TableDefinition::new("matview_legacy_attributions");
 
 /// 行表名の接頭辞（旧レイアウトも世代つきも共通）。
 pub(crate) const ROWS_TABLE_PREFIX: &str = "matview_rows/";
@@ -89,7 +99,8 @@ pub(super) fn legacy_rows_table_name(name: &str) -> String {
 pub(super) enum Resolved<'a> {
     /// 定義が無い。
     NoDefinition,
-    /// 世代 0（旧形式 v1 の定義。#3938 が帰属させるまで実体を読まず・書かない）。
+    /// 世代 0（旧形式 v1 の定義。open 時の移行〔#3938〕が帰属させるまで実体を読まず・書かない。移行は
+    /// 定義が壊れていて decode できない場合に見送るので、そのときだけ残る）。
     Unattributed,
     /// 現行の世代の置き場所と、定義の版。
     At(EntityLocation<'a>, u64),
@@ -118,7 +129,7 @@ pub(super) fn resolved_of(name: &str, lineage: MatviewLineage) -> Resolved<'_> {
     }
 }
 
-/// 書き込み用の解決。世代 0・定義なしは固定文言の `CorruptSchema`（#3938 が帰属させられない実体を書かない）。
+/// 書き込み用の解決。世代 0・定義なしは固定文言の `CorruptSchema`（帰属していない実体を書かない）。
 pub(super) fn resolve_for_write<'a, S: ReadSource>(
     src: &S,
     name: &'a str,
@@ -140,6 +151,136 @@ pub(super) fn current_generation_in<S: ReadSource>(src: &S, name: &str) -> Resul
         Resolved::At(loc, _) => loc.generation(),
         _ => 0,
     })
+}
+
+/// 旧レイアウトの帰属の記録を `name` ぶん消す（無ければ・表が無ければ何もしない。表は作らない）。
+pub(super) fn remove_legacy_attribution_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<()> {
+    let present = match ReadSource::open_table(write_txn, LEGACY_ATTRIBUTION_TABLE) {
+        Ok(t) => t.get(name)?.is_some(),
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if present {
+        let mut table = write_txn.open_table_logged(LEGACY_ATTRIBUTION_TABLE)?;
+        table.remove(name)?;
+    }
+    Ok(())
+}
+
+/// 旧レイアウトを世代 `generation` へ帰属させる記録を書く（#3938 の移行だけが、定義の v2 への書き換えと同じ
+/// write txn で呼ぶ）。
+pub(super) fn record_legacy_attribution_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    generation: u64,
+) -> Result<()> {
+    let mut table = write_txn.open_table_logged(LEGACY_ATTRIBUTION_TABLE)?;
+    table.insert(name, generation)?;
+    Ok(())
+}
+
+/// 旧レイアウトのメタ値 v1（`[1][row_count u64 LE]`）の長さ。
+const LEGACY_META_LEN: usize = 9;
+
+/// matview `name` の旧レイアウトが世代 `generation` へ帰属しているか（記録の点 `get` 1 回。表が無ければ偽）。
+/// `generation` は定義の現行の世代。記録の世代と一致しなければ（再作成・世代の更新の後）旧レイアウトは読まない。
+pub(super) fn legacy_attributed_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    generation: u64,
+) -> Result<bool> {
+    let table = match src.open_table(LEGACY_ATTRIBUTION_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let recorded = table.get(name)?.map(|g| g.value());
+    Ok(generation != 0 && recorded == Some(generation))
+}
+
+/// 旧レイアウトのメタ値 v1 を検証して件数を返す。長さ・形式番号・件数の上限の違反は `CorruptSchema`（固定文言）。
+pub(super) fn decode_legacy_meta(bytes: &[u8]) -> Result<u64> {
+    let bad = || corrupt("invalid materialized view entity metadata");
+    if bytes.len() != LEGACY_META_LEN || bytes.first() != Some(&1) {
+        return Err(bad());
+    }
+    let row_count = u64::from_le_bytes(
+        bytes
+            .get(1..LEGACY_META_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(bad)?,
+    );
+    if row_count > MAX_RESULT_ROWS_HARD_CAP as u64 {
+        return Err(corrupt("materialized view entity row count out of range"));
+    }
+    Ok(row_count)
+}
+
+/// 文脈 `key` の実体のメタを引き、(件数, 行表名) を返す。世代つきのメタを先に見て、無いときだけ、帰属済みの
+/// 旧レイアウトのメタ（`(名前, 文脈キー)` の点 `get`）を見る。どちらも無ければ `None`。メタ値の検証違反は
+/// `CorruptSchema`。他文脈のキーには触れない。
+pub(super) fn read_meta_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    loc: EntityLocation<'_>,
+    definition_version: u64,
+    key: &ContextKey,
+) -> Result<Option<(u64, String)>> {
+    match src.open_table(GENERATION_ENTITY_META_TABLE) {
+        Ok(t) => {
+            if let Some(g) = t.get((name, loc.meta_key(key).as_slice()))? {
+                let count = decode_meta_v2(g.value(), definition_version)?;
+                return Ok(Some((count, loc.rows_table_name())));
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !legacy_attributed_in(src, name, loc.generation())? {
+        return Ok(None);
+    }
+    let meta = match src.open_table(LEGACY_ENTITY_META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = meta.get((name, key.as_bytes()))?;
+    match found {
+        Some(g) => Ok(Some((
+            decode_legacy_meta(g.value())?,
+            legacy_rows_table_name(name),
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// 文脈 `key` の実体のメタがあるか（点 `get` で存在だけを見る。decode はしない）。[`read_meta_in`] と同じ順序。
+pub(super) fn meta_exists_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    loc: EntityLocation<'_>,
+    key: &ContextKey,
+) -> Result<bool> {
+    match src.open_table(GENERATION_ENTITY_META_TABLE) {
+        Ok(t) => {
+            if t.get((name, loc.meta_key(key).as_slice()))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !legacy_attributed_in(src, name, loc.generation())? {
+        return Ok(false);
+    }
+    match src.open_table(LEGACY_ENTITY_META_TABLE) {
+        Ok(t) => Ok(t.get((name, key.as_bytes()))?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// メタ値 v2 を組む。
