@@ -102,6 +102,7 @@ mod sql3774_txn_dropped_copy_to;
 mod sql3775_txn_explain_verbose;
 mod sql3776_txn_explain_cte;
 mod sql3777_txn_explain_joined_dml;
+mod sql3778_txn_explain_merge;
 mod sql3779_txn_after_sequence_ddl;
 mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
