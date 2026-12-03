@@ -4,7 +4,7 @@
 //!
 //! 受理（修飾名・`search_path` で解決した未修飾名・スカラ／配列・DEFAULT）、COMMIT・ROLLBACK・ROLLBACK TO の
 //! matrix、`search_path` の解決結果が autocommit と一致すること、スキーマ境界をまたぐ依存（D7）の `42501`、
-//! テナント境界、型の解決が確定済みカタログに残る `ALTER TABLE` の固定文言の拒否（fail-closed。受け皿は #3621・
+//! テナント境界、型の解決が確定済みカタログに残る `ALTER TABLE` の固定文言の拒否（fail-closed。受け皿は #3714・
 //! #3533）を固定する。`sql80_txn_schema_table.rs` と同じ流儀。
 use engine::core::EngineCore;
 use engine::kernel::CpuScalarProvider;
@@ -430,7 +430,7 @@ fn cross_schema_dependencies_match_autocommit() {
 /// SCHEMA 配下の型を作った後、public 表への ENUM 型の `ADD COLUMN` は型名を Tx 上で解決したうえで
 /// 「public の物は SCHEMA 配下の物に依存できない」規則により `42501` で拒否される（fail-closed。Issue #3621）。
 /// 整数型の `ADD COLUMN` は受理される。
-// tracked: #3621, #3533
+// tracked: #3714, #3533
 #[test]
 fn alter_table_with_enum_type_after_creating_a_schema_type_is_rejected() {
     let (core, _g) = new_core("sql3609-alter-gate");
@@ -479,7 +479,7 @@ fn alter_table_with_enum_type_after_creating_a_schema_type_is_rejected() {
 
 /// SCHEMA 配下の型を作った後でも、組み込み別名（`INT4`・`INT8`・`FLOAT4`・`FLOAT8`）の列型は ENUM 専用の
 /// `0A000` で拒否されず受理される。ENUM 型名（`mood`）の public 表への追加は `42501`（Issue #3609・#3621）。
-// tracked: #3621, #3533
+// tracked: #3714, #3533
 #[test]
 fn builtin_alias_column_types_are_not_rejected_after_creating_a_schema_type() {
     let (core, _g) = new_core("sql3609-alias-gate");

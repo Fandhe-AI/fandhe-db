@@ -3895,6 +3895,18 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - テスト: `sql_t40_up/sql80_txn_ctas_ledger.rs`。旧い拒否固定（`tracked: #3859`）は削除した。変更ログのオラクルを有効にして通過を確認した。
 - **対象外**: DDL を積んだ後の CTAS #3860（受理済み）・SCHEMA 配下 #3861（受理済み）・暗黙 Tx の wire 応答 #3863・Tx 内の `REFRESH`・`DROP MATERIALIZED VIEW` #3703。一時表の CTAS は autocommit でも未対応（`intentional:`）。
 
+## #3747 の実装記録（Tx 内の SCHEMA 配下の `ALTER TABLE`。SQL-80・TABLE-27 のポインタ。親 #3699）
+
+- **受理する形**: SCHEMA 配下の表（修飾名、または `search_path` で解決された未修飾名）への `ADD COLUMN`（SERIAL・IDENTITY・ENUM 型の列を除く）・`DROP COLUMN`・`SET`/`DROP NOT NULL`・`SET`/`DROP DEFAULT`、単独の `ADD UNIQUE`・`PRIMARY KEY`・`CHECK`・`FOREIGN KEY`、列単位のアクションだけの複数アクション。判定は `alter_table_in_txn_target` の `Some` を流用せず、SCHEMA キー専用の正の許可リスト（`schema_alter_shape_allowed`）で行う。
+- **判定順**: `require_ddl` → `check_alter_table`（同じ所属の検査）→ 行セキュリティの分岐 → 許可リスト（writer 取得前。固定文言の `0A000`。対象の有無で応答を変えない）→ `ensure_writer` → 対象表と依存先（外部キーの参照先・`nextval` の SEQUENCE）の SCHEMA の生存・USAGE の再判定（`recheck_schema_target_in_write_txn`。write txn 上）→ `mark_ddl_started` → 本体 → 印。
+- **所有者ゲート**: autocommit の `AlterTable` の腕と同じく持たない（DDL 権限だけを要求）。同じ Tx の `REVOKE` の後の `42501` は `schema_recheck_tests.rs` の単体テストが固定する。
+- **SCHEMA の不在**: 番兵 `UndefinedObject` を本体へ渡し、本体の `42P01` 等に任せる。不在の SCHEMA に属する関係が write txn に残っていれば内部エラー（fail-closed）。
+- **印**: 新しい印は無い。`schema_relations_created`（#3607）・`schema_relations_dropped`（#3746）は立てない。`IF [NOT] EXISTS` の no-op は印を戻す。許可リストが改名と採番列を除くため、`removes_name`・`auto_reused` は偽になる。
+- **カタログの読み取り箇所**: 対象表のスキーマは `get_table_schema_in_txn_impl`（write txn）、SCHEMA の生存は `ensure_key_schema_alive_in_txn`、USAGE は `schema_privileges_in_txn`（自テナントの行のみ）、本体は `Storage::alter_table_in_shared_txn` と各 `*_in_txn`、関係名の存在は `relation_name_exists_in_txn`。
+- **残る拒否と受け皿**: 改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION`・SERIAL/IDENTITY 列の追加は固定文言の `0A000`（#3699）。ENUM 型の列の追加は #3714。ALTER の直後の `CREATE TRIGGER` 等は従来の `0A000`（#3699）。改名後の参照は #3693、GRANT 直後の解決は #3700。
+- **テスト**: `sql_t40_up/sql3747_matrix.rs`（基準の autocommit との一致、巻き戻し、別セッションの `DROP SCHEMA`、3 テナント、`search_path`、残る拒否）。既存の固定は `sql80_txn_schema_table.rs`・`sql3737_fk_ddl_misc.rs`・`sql80_txn_add_column_serial.rs`・`sql80_txn_schema_enum.rs` を更新した。
+- **変異確認**: 再判定の呼び出しを外すと別セッションの `DROP SCHEMA` の試験が、許可リストを緩めると残る拒否の試験が落ちる設計（本実装では未実施）。
+
 ## #3823 の実装記録（`ALTER COLUMN TYPE` で `$n` の推論型が変わる文を Parse 時の型で再解析して受理する。SQL-80 のポインタ。親 #3697）
 
 PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画する（#3698・#3815 の実測）。同じ明示 Tx の `ALTER COLUMN TYPE` の前に Parse した文を、DDL の後に Bind・Describe(S) したとき、#3824 までは再 Parse の照合（`EngineCore::refresh_prepared_src_view` の `param_types` 食い違いの分岐）が型の変化を拒否していた。#3823 は、版が食い違う（同じ Tx の DDL・`ROLLBACK TO`・COMMIT・ROLLBACK で版が変わった）ときに限り、Parse 時の型を宣言にした再解析が成功すれば、その文で受理する。

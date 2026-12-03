@@ -172,6 +172,83 @@ fn drop_target_schema_keys(table_names: &[String]) -> Vec<(u64, &str)> {
     out
 }
 
+/// txn の `ALTER TABLE`（SCHEMA 配下）の SCHEMA 生存確認の失敗を SQLSTATE へ写す（Issue #3747）。
+///
+/// SCHEMA の不在（`TableNotFound`）だけを `UndefinedObject` の番兵にし、呼び出し元が不変条件を確かめたうえで本体へ
+/// 渡す（本体の解決が autocommit と同じ `42P01` 等を返す）。中断は `57014`、それ以外は
+/// [`crate::sql::ddl::map_drop_alter_column_error`] の契約のまま伝播する（fail-closed）。
+fn map_alter_table_schema_recheck_error(e: crate::catalog::CatalogError) -> SqlSurfaceError {
+    match e {
+        crate::catalog::CatalogError::TableNotFound(_) => SqlSurfaceError::UndefinedObject {
+            name: String::new(),
+        },
+        crate::catalog::CatalogError::Interrupted(reason) => {
+            SqlSurfaceError::QueryCanceled { reason }
+        }
+        other => crate::sql::ddl::map_drop_alter_column_error(other),
+    }
+}
+
+/// SCHEMA 配下の表への `ALTER TABLE` のうち Tx 内で受理する形か（Issue #3747。SQL-80・TABLE-27 のポインタ）。
+///
+/// 正の許可リストで、列単位のアクション（SERIAL・IDENTITY・ENUM 型の列の追加を除く）と単独の制約の追加だけを
+/// 受理する。改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・`DROP EXPRESSION` は偽（固定文言の `0A000`。
+/// 受け皿は #3699、ENUM 型の列は #3714）。`alter_table_in_txn_target` の `Some` を流用しない。
+fn schema_alter_shape_allowed(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> bool {
+    use crate::sql::allowlist::ValidatedAlterTable as A;
+    fn column_action(a: &A) -> bool {
+        match a {
+            A::AddColumn(c) => {
+                c.serial.is_none()
+                    && c.identity.is_none()
+                    && !sql_type_may_name_enum(&c.column_type)
+            }
+            A::DropColumn(_)
+            | A::AlterColumnSetNotNull(_)
+            | A::AlterColumnDropNotNull(_)
+            | A::AlterColumnSetDefault(_)
+            | A::AlterColumnDropDefault(_) => true,
+            _ => false,
+        }
+    }
+    match stmt {
+        A::Multiple(m) => m.actions.iter().all(column_action),
+        A::AddUnique(_) | A::AddPrimaryKey(_) | A::AddCheck(_) | A::AddForeignKey(_) => true,
+        other => column_action(other),
+    }
+}
+
+/// `ALTER TABLE` が参照する SCHEMA 配下の依存先（外部キーの参照先・`DEFAULT nextval` の SEQUENCE）のキーのうち、
+/// 異なる `schema_id` ごとの代表キー（記述順。Issue #3747）。
+fn alter_dependency_schema_keys(stmt: &crate::sql::allowlist::ValidatedAlterTable) -> Vec<String> {
+    use crate::sql::allowlist::{InsertLiteral, ValidatedAlterTable as A};
+    fn collect<'a>(a: &'a A, out: &mut Vec<&'a str>) {
+        let seq = |d: &'a Option<InsertLiteral>, out: &mut Vec<&'a str>| {
+            if let Some(InsertLiteral::SequenceCall { name, .. }) = d {
+                out.push(name.as_str());
+            }
+        };
+        match a {
+            A::Multiple(m) => m.actions.iter().for_each(|c| collect(c, out)),
+            A::AddColumn(c) => seq(&c.default, out),
+            A::AlterColumnSetDefault(c) => seq(&c.default, out),
+            A::AddForeignKey(c) => out.push(c.foreign_key.parent_table()),
+            _ => {}
+        }
+    }
+    let mut names: Vec<&str> = Vec::new();
+    collect(stmt, &mut names);
+    let owned: Vec<String> = names
+        .into_iter()
+        .filter(|n| is_schema_key(n))
+        .map(str::to_string)
+        .collect();
+    drop_target_schema_keys(&owned)
+        .into_iter()
+        .map(|(_, k)| k.to_string())
+        .collect()
+}
+
 /// DDL を積んだ Tx で受理する `EXPLAIN` の形か（Issue #3550。SQL-75・SQL-80 のポインタ。受け皿は #3533）。
 ///
 /// 「`EXPLAIN X` は X 自体が DDL 後に受理される場合に限って受理する」を原則に、実行本体が write txn を読み取り源に
@@ -1242,6 +1319,57 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Tx 内の SCHEMA 配下の `ALTER TABLE` の事前判定（Issue #3747。`AlterTable` の腕から、writer 取得後・DDL の印を
+    /// 立てる前に呼ばれる）。対象表と、外部キーの参照先・`nextval` の SEQUENCE の SCHEMA について、
+    /// [`Self::recheck_schema_target_in_write_txn`] で生存と USAGE を判定し直す（所有者ゲートは持たない）。
+    /// SCHEMA の不在は USAGE を判定せず本体へ渡し、不在の SCHEMA の関係が write txn に残っていれば内部エラーにする。
+    fn recheck_alter_table_schemas_in_write_txn(
+        &self,
+        ctx: &PolicyContext,
+        session: &SessionState,
+        write_txn: &redb::WriteTransaction,
+        table_key: &str,
+        stmt: &crate::sql::allowlist::ValidatedAlterTable,
+    ) -> Result<(), SqlSurfaceError> {
+        use crate::catalog::namespace::RelationKey;
+        let deps = alter_dependency_schema_keys(stmt);
+        let mut keys: Vec<&str> = vec![table_key];
+        keys.extend(deps.iter().map(String::as_str));
+        for key in keys.iter().copied() {
+            let Ok(RelationKey::InSchema { schema_id, .. }) = RelationKey::parse(key) else {
+                return Err(internal());
+            };
+            match self.recheck_schema_target_in_write_txn(
+                ctx,
+                session,
+                write_txn,
+                key,
+                SchemaTargetRecheck {
+                    require_create: false,
+                    missing: map_alter_table_schema_recheck_error,
+                },
+            ) {
+                Ok(()) => {}
+                Err(SqlSurfaceError::UndefinedObject { .. }) => {
+                    for n in keys.iter().copied() {
+                        let same = matches!(
+                            RelationKey::parse(n),
+                            Ok(RelationKey::InSchema { schema_id: id, .. }) if id == schema_id
+                        );
+                        if same
+                            && crate::catalog::relation_name_exists_in_txn(write_txn, n)
+                                .map_err(|_| internal())?
+                        {
+                            return Err(internal());
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// `CREATE TABLE` の ENUM 列の型が属する SCHEMA の USAGE を、Tx の共有 write txn 上で判定し直す
     /// （Issue #3609）。修飾名の解決（`schema_resolver_for`）は確定済みカタログの ACL を読むため、同じ Tx の
     /// `REVOKE USAGE` を見落とす。autocommit と同じ `42501` に揃える。ACL は自テナントの行だけを引く。
@@ -1426,7 +1554,10 @@ impl EngineCore {
                         "this ALTER TABLE action is not supported inside a transaction block yet",
                     ));
                 };
-                if is_schema_key(table_name) {
+                // Issue #3747: SCHEMA 配下の表は正の許可リストの形だけ受理する（writer を取る前に固定文言の `0A000`。
+                // 対象の有無で応答を変えない。受け皿は #3699・ENUM 型の列は #3714）。
+                let in_schema = is_schema_key(table_name);
+                if in_schema && !schema_alter_shape_allowed(stmt) {
                     return Err(schema_scoped_ddl_unsupported());
                 }
                 // Issue #3609: この Tx で SCHEMA 配下の ENUM 型を作った後は、`ADD COLUMN`・`ALTER COLUMN TYPE` の
@@ -1439,6 +1570,14 @@ impl EngineCore {
                     ));
                 }
                 txn.ensure_writer(ctx)?;
+                if in_schema {
+                    // Issue #3747: SCHEMA の生存・USAGE を write txn 上で判定し直す（同じ Tx の REVOKE・
+                    // 別セッションが確定した DROP SCHEMA を見落とさない）。DDL の印を立てる前に返る。
+                    let w = txn.write_txn().ok_or_else(internal)?;
+                    self.recheck_alter_table_schemas_in_write_txn(
+                        ctx, session, w, table_name, stmt,
+                    )?;
+                }
                 let snap = txn.mark_ddl_started();
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
                 let (outcome, evict, changed) = crate::sql::ddl::execute_alter_table_in_txn(

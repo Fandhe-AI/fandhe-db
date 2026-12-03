@@ -1023,9 +1023,14 @@ fn statements_naming_a_foreign_schema_look_missing_over_the_wire() {
             let r = &own[0];
             match name {
                 "alter" => {
-                    let (code, msg) = r.err.clone().expect("rejected inside a transaction");
-                    assert_eq!(code, "0A000", "{tag} (own)");
-                    assert!(msg.contains("DDL on relations inside a schema"), "{msg}");
+                    // Issue #3747: SCHEMA 配下の表への `ADD COLUMN` は Tx 内でも受理される。
+                    assert_eq!(r.err, None, "{tag} (own)");
+                    assert_eq!(
+                        r.tags.last().map(String::as_str),
+                        Some("ALTER TABLE"),
+                        "{tag} (own)"
+                    );
+                    assert_eq!(r.status, if explicit { b'T' } else { b'I' }, "{tag} (own)");
                 }
                 _ => {
                     assert_eq!(r.err, None, "{tag} (own)");
