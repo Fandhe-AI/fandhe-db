@@ -18013,7 +18013,7 @@ impl Storage {
                 "partial indexes can only be created through the SQL surface".to_string(),
             ));
         }
-        self.create_index_bound(def, &[], None, None)
+        self.create_index_bound(def, &[], None, None, None)
             .map_err(|e| match e {
                 CreateIndexError::Catalog(c) => c,
                 CreateIndexError::Sql(_) => {
@@ -18022,6 +18022,9 @@ impl Storage {
             })
     }
 
+    /// 公開 API の `create_index` は実行者の文脈を持たないため `executor = None` で呼ぶ。matview への UNIQUE 索引は
+    /// 宣言だけを保存し、どの文脈も「有効」にしない（fail-closed。一意性は以後の実体化・REFRESH が強制する）。
+    ///
     /// [`Storage::create_index`] の本体。式要素（`exprs[i] == Some`。その位置の `def.columns[i]` は
     /// 空文字列、`def.expressions` は全要素 `None`）を同一 write txn 内で束縛し、正規化テキストと
     /// 参照列を確定してから保存する（INDEX-10、Issue #1648）。`sql::ddl::execute_create_index` が
@@ -18031,16 +18034,20 @@ impl Storage {
     /// 判定順（同一 write txn 内）: 名前衝突 → 対象の種別 → テーブル存在 → 素の列の整合
     /// （[`validate_index_columns`]）→ 式ごとの束縛（未知列・型・決定性・結果型・往復一致）→
     /// 一意索引の展開 → 件数上限 → 保存 → 世代 bump。
+    ///
+    /// `executor` は実行者の文脈キー。matview への UNIQUE 索引の既存実体の走査と有効性の記録を、この文脈の
+    /// 行・状態だけに限る（他テナントの実体に成否・所要時間を依存させない。#3865）。`None` は走査も記録もしない。
     pub(crate) fn create_index_bound(
         &self,
         def: &IndexDef,
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
+        executor: Option<&materialized::ContextKey>,
     ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
         let write_txn = self.begin_write_txn().map_err(convert_storage_error)?;
-        Self::create_index_bound_body(&write_txn, def, exprs, predicate, hnsw_family)?;
+        Self::create_index_bound_body(&write_txn, def, exprs, predicate, hnsw_family, executor)?;
         // commit 記録（SQL-38・Issue #2404）: スキーマ・カタログを変える書き込みは DDL として記録する。
         crate::storage::commit_log::note_ddl(&write_txn, &def.table);
         bump_table_generation_in_txn(&write_txn, &def.table)?;
@@ -18062,9 +18069,10 @@ impl Storage {
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
+        executor: Option<&materialized::ContextKey>,
     ) -> std::result::Result<(), CreateIndexError> {
         Self::validate_create_index_input(def, exprs, predicate)?;
-        Self::create_index_bound_body(write_txn, def, exprs, predicate, hnsw_family)?;
+        Self::create_index_bound_body(write_txn, def, exprs, predicate, hnsw_family, executor)?;
         crate::storage::commit_log::note_ddl(write_txn, &def.table);
         bump_table_generation_in_txn(write_txn, &def.table)?;
         bump_index_catalog_generation_in_txn(write_txn)?;
@@ -18172,6 +18180,7 @@ impl Storage {
         exprs: &[Option<Expr>],
         predicate: Option<&[WherePredicate]>,
         hnsw_family: Option<HnswOpClassFamily>,
+        executor: Option<&materialized::ContextKey>,
     ) -> std::result::Result<(), CreateIndexError> {
         let has_exprs = exprs.iter().any(Option::is_some);
         namespace::ensure_key_schema_alive_in_txn(write_txn, &def.name)?;
@@ -18228,7 +18237,7 @@ impl Storage {
                     ));
                 }
                 let encoded = encode_index_def(def)?;
-                materialized::create_matview_index_in_txn(write_txn, def, &encoded)?;
+                materialized::create_matview_index_in_txn(write_txn, def, &encoded, executor)?;
                 // 世代の bump・commit 記録は呼び出し側（autocommit の `create_index_bound`・共有 txn の
                 // `create_index_in_shared_txn`）が通常経路と同じ順序で行う。
                 return Ok(());

@@ -4,7 +4,7 @@
 //! この UNIQUE 索引で一意性を確かめ済みか」の印を、別表 [`MATVIEW_UNIQUE_VALIDITY_TABLE`] に持つ。
 //! 親モジュール（`materialized.rs`）の実体の書き込み・全削除と、`catalog.rs` の `drop_index_body` が消去を結線し、
 //! 実体の書き込み（実体化・REFRESH・全置換）が [`set_context_unique_validity_in_txn`] で、`CREATE UNIQUE INDEX` が
-//! [`mark_index_valid_for_materialized_contexts_in_txn`] で「有効」を書く（#3862）。`REFRESH ... CONCURRENTLY` の
+//! [`mark_index_valid_for_context_in_txn`] で実行者の文脈だけの「有効」を書く（#3862・#3865）。`REFRESH ... CONCURRENTLY` の
 //! 適格判定（`concurrent_refresh_eligible_in_txn`。#3864）が実行者の文脈について [`read_unique_validity`] で読む。
 //!
 //! 保存形式: キーは (matview 名, [`ContextKey`] のバイト列)（世代つきメタとは別表。関門は現行の世代のメタの存在。Issue #3937）。値は v1 の
@@ -157,7 +157,7 @@ pub(crate) fn read_unique_validity<S: ReadSource>(
 /// 前提（索引宣言がある・適格・`table == name`・同じ文脈の実体メタがある）を満たさなければ
 /// `Err` で何も書かない。既存の値が壊れていれば空として扱い、新しいエントリだけを書く
 /// （他の索引は無効に倒れる）。commit・世代の bump は呼び出し元（#3862）が担う。
-#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3865 が結線する。それまではテストだけが呼ぶ
+#[cfg_attr(not(test), allow(dead_code))] // テスト専用の部品（本番の記録は `mark_index_valid_for_context_in_txn` と実体の書き込みが担う）
 pub(crate) fn mark_unique_valid_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -204,7 +204,7 @@ pub(crate) fn mark_unique_valid_in_txn(
 
 /// 自文脈の `index_name` を「無効」にする（エントリを外し、空になればキーごと消す）。表が無ければ何もしない。
 /// 既存の値が壊れていればキーごと消す（どちらにせよ無効）。
-#[cfg_attr(not(test), allow(dead_code))] // 本番の呼び出し元は #3865 が結線する。それまではテストだけが呼ぶ
+#[cfg_attr(not(test), allow(dead_code))] // テスト専用の部品（本番の記録は `mark_index_valid_for_context_in_txn` と実体の書き込みが担う）
 pub(crate) fn mark_unique_invalid_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
@@ -268,46 +268,22 @@ pub(crate) fn set_context_unique_validity_in_txn(
     }
 }
 
-/// `CREATE UNIQUE INDEX` の全文脈の走査が成功した後に、実体メタを持つ全文脈で `def` を有効にする。
+/// `CREATE UNIQUE INDEX` の実行者の文脈の走査が成功した後に、その文脈（`key`）だけで `def` を有効にする。
 /// `current` はその時点の強制対象の宣言（`def` を含む）。既存の値は decode できなければ空とみなし、
 /// `current` に無い名前・列リストが一致しないエントリは捨てる（件数は上限内に収まる）。
-/// 適格でない宣言では何もしない。文脈数は [`MAX_MATVIEW_CONTEXTS`] で頭打ち（超過は `CorruptSchema`）で、
-/// 値は外へ返さない。#3865 が対象の文脈を実行者の文脈へ縮める。
-pub(crate) fn mark_index_valid_for_materialized_contexts_in_txn(
+/// 適格でない宣言、または実行者の文脈の実体メタが無い（`WITH NO DATA`・注入集合の外・他文脈だけ実体化済み）
+/// ときは何も書かず成功にする。他文脈のキーには読みも書きもしない（欠落は「無効」。#3865）。
+pub(crate) fn mark_index_valid_for_context_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &IndexDef,
     current: &[IndexDef],
+    key: &ContextKey,
 ) -> Result<()> {
     if !is_eligible_declaration(def) {
         return Ok(());
     }
     let name = def.table.as_str();
-    // 現行の世代のメタを持つ文脈だけを対象にする（範囲は (名前, 世代) の接頭辞で閉じる。世代 0 は何もしない）。
-    let entity_location::Resolved::At(loc, _) = entity_location::resolve_in(write_txn, name)?
-    else {
-        return Ok(());
-    };
-    let contexts = {
-        let table = match ReadSource::open_table(
-            write_txn,
-            entity_location::GENERATION_ENTITY_META_TABLE,
-        ) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let raw = entity_location::collect_meta_keys(&table, name, Some(loc.generation()), || {
-            crate::interrupt::check_reason().map_err(CatalogError::Interrupted)
-        })?;
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(raw.len());
-        for r in &raw {
-            let ctx = entity_location::context_of_generation_key(r)
-                .ok_or_else(|| corrupt("invalid materialized view entity metadata"))?;
-            out.push(ctx.to_vec());
-        }
-        out
-    };
-    if contexts.is_empty() {
+    if !entity_meta_exists(write_txn, name, key)? {
         return Ok(());
     }
     let live: Entries = current
@@ -316,19 +292,16 @@ pub(crate) fn mark_index_valid_for_materialized_contexts_in_txn(
         .map(|d| (d.name.clone(), d.columns.clone()))
         .collect();
     let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
-    for ctx in &contexts {
-        crate::interrupt::check_reason().map_err(CatalogError::Interrupted)?;
-        let mut entries = match table.get((name, ctx.as_slice()))? {
-            Some(g) => decode_entries(g.value()).unwrap_or_default(),
-            None => Entries::new(),
-        };
-        entries.retain(|n, cols| live.get(n) == Some(&*cols));
-        entries.insert(def.name.clone(), def.columns.clone());
-        if entries.len() > MAX_UNIQUE_CONSTRAINTS {
-            return Err(corrupt("too many unique validity entries"));
-        }
-        table.insert((name, ctx.as_slice()), encode_entries(&entries)?.as_slice())?;
+    let mut entries = match table.get((name, key.as_bytes()))? {
+        Some(g) => decode_entries(g.value()).unwrap_or_default(),
+        None => Entries::new(),
+    };
+    entries.retain(|n, cols| live.get(n) == Some(&*cols));
+    entries.insert(def.name.clone(), def.columns.clone());
+    if entries.len() > MAX_UNIQUE_CONSTRAINTS {
+        return Err(corrupt("too many unique validity entries"));
     }
+    table.insert((name, key.as_bytes()), encode_entries(&entries)?.as_slice())?;
     Ok(())
 }
 

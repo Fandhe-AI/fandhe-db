@@ -2671,6 +2671,13 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `catalog/materialized/unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`・`table_rls/table42_create_materialized_view.rs`（matview への `ON CONFLICT` 4 形が `42809` のままであることの固定）。既存の CONCURRENTLY テストは無変更で通る
 - 対象外: `CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
 
+**Issue #3865（fix(engine): matview への CREATE UNIQUE INDEX の既存実体の走査を実行者の文脈だけに限る。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「索引（#1667）」）**: 依存・`unsafe`・公開 API（`Storage::create_index` のシグネチャ）・CI 構成は無変更。
+
+- 変更: `create_matview_index_in_txn` が実行者の `ContextKey` を受け取り、行表を実行者のキー範囲だけで走査し、有効性も実行者の文脈だけに記録する（`mark_index_valid_for_context_in_txn`）。他文脈の行・状態・文脈数には触れず、欠落を無効と読む。実行者の文脈が無い呼び出し（公開 API）は宣言だけを保存し全文脈が無効のまま。`execute_create_index`・`execute_create_index_in_txn` に `ctx` を足した
+- 挙動差: 他テナントに重複があっても実行者の `CREATE UNIQUE INDEX` は成功し、そのテナントは無効のまま（`CONCURRENTLY` は plain REFRESH まで `55000`）。実行者の文脈に重複があれば従来どおり `23505`。Tx 内の 2 経路は受理のまま（設計記録 6.1 は決定 (a)）
+- テスト: `table_rls/table42_matview_index_drop.rs`（他文脈の重複の非影響・実行者の違反の固定文言と他テナント非依存・作り直しの非継承）・`catalog/materialized/tests.rs`（他文脈の破損行・実行者なし）・`unique_validity/tests.rs`・`core/matview_unique_validity_tests.rs`（期待を実行者のみ有効へ更新）
+- 対象外: 3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+
 ## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
 
 production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（ドキュメントとテストの注記のみ）。
@@ -2726,3 +2733,20 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 設計記録: `matview-materialization-boundary.md` の 5.1 に実装の記録（キーの形の選択理由と #3938 への受け渡し）を追記
 - 注意: 世代の導入前の DB は #3938 まで読めない（`55000`・`REFRESH ... WITH DATA` は `XX000`）。#3938 と続けてマージする
 - 対象外: 旧レイアウトの実体の帰属（移行）は #3938、版の更新は #3943、世代の更新と一意性の有効性の状態表のキーの扱いは #3948、実体の削除の掃除要求への置き換えは #3947、掃除待ちの世代の孤児報告の扱いは #3946、定義・要求に属さない世代と旧レイアウトの起動時の回収は #3950、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る件は #3865。
+
+## Issue #3970（DDL 済みの Tx での一時表だけの `UPDATE ... FROM`・`DELETE ... USING`。SQL-53・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_statement` の `UpdateFrom`・`DeleteUsing` の腕から一時表の経路の拒否を外し、拡張クエリの版ゲート（`check_prepared_portal_after_ddl_inner`）に、この 2 形の一時表の経路だけを版の食い違いとみなさない除外を足した。一時コアは一時 DB だけを読むため永続カタログの DDL の影響を受けない。設計記録は `explicit-transaction.md` の「#3970 の実装記録」。
+- 新設テストは `sql_t40_up/sql3970_txn_temp_joined_dml.rs`。`sql3718`・`sql3735` の `temp-table-only` の拒否行は受理側へ移した（`tracked:` は view-source 等の残る行に合わせ維持）。
+- 対象外: 一時表の `MERGE`（autocommit でも振り分け対象外。対応しない）、`removed`・`schema_changed`・guarded は #3782・#3700・#3713、`EXPLAIN` 版は #3694・#3777、PG17 実機照合は #3533。
+
+## Issue #3967（DDL 済みの Tx のデータ変更 CTE。簡易クエリのみ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- DDL 済みの Tx のデータ変更 CTE を簡易クエリで受理する。事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）の表スキーマを共有 write txn から読み（`ddl_writer`）、DDL なしの Tx・autocommit・Describe は従来どおり確定済みカタログを読む。基準の世界（同じ DDL を autocommit で確定した世界）と結果・SQLSTATE・文言を一致させる。
+- 拡張クエリは `simple_query_only_after_ddl_form` で、副文の対象表・波及先のトリガは `check_post_ddl_triggers` で、固定文言の `0A000` のまま閉じる（許可リストと同じコミット）。
+- 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
+- 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。

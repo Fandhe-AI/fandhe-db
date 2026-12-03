@@ -7,7 +7,7 @@
 //!
 //! 検証する契約:
 //! 1. 索引の作成・削除は matview の読み取り結果を変えず、他テナントの行・件数は観測できない
-//! 2. UNIQUE 索引は文脈（テナント）ごとに判定する。重複時の 23505 は固定文言でカタログ不変
+//! 2. UNIQUE 索引は実行者の文脈だけを走査し、他文脈は無効のまま。重複時の 23505 は固定文言でカタログ不変
 //! 3. DROP は全文脈の実体と索引宣言を消し、同名の再作成で旧データが復活しない（Public のみの
 //!    文脈を含め `42P01`）。種別違いは `42809`（`IF EXISTS` でも）。権限は存在確認より先
 //! 4. RESTRICT は `2BP01`（副作用ゼロ）、CASCADE は表→ビュー→matview・matview→matview の
@@ -248,35 +248,105 @@ fn index_declaration_errors_follow_the_sql_contract() {
     }
 }
 
+/// 実行者（alice）の文脈だけを走査する（#3865）。bob の文脈の重複は alice の作成を拒否せず、bob は無効のまま。
 #[test]
-fn unique_index_is_checked_per_tenant_context_without_leaking() {
+fn unique_index_scan_is_limited_to_the_executors_context() {
     let (storage, _p, _g) = open_storage("t42i-unique");
     // bob の文脈（public 1 + 自分の private）だけに body の重複を作る。
     insert_row(&storage, "bob", 9, "en", "b2", Visibility::Private);
     let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
         .with_materialization_contexts(all_contexts());
     ok(&core, MV_BODY);
-    // alice・carol の文脈は一意だが、bob の文脈に重複があるため作成は拒否される。
-    let mut session = allowed_session();
-    let e = core
-        .execute_sql_in_session(
-            &ctx("alice"),
-            &mut session,
-            "CREATE UNIQUE INDEX ux_b ON mv_b (body)",
-        )
-        .expect_err("duplicate in bob's context");
-    assert_eq!(e.wire_code(), "23505");
-    let msg = format!("{e} {e:?}");
-    for leaked in ["bob", "b2", "alice", "carol"] {
-        assert!(!msg.contains(leaked), "error leaks {leaked}: {msg}");
+    let read_as = |t: &str| rows_of(&query(&core, t, READ_MV).unwrap());
+    let (bob_before, carol_before) = (read_as("bob"), read_as("carol"));
+    // alice の文脈は一意なので、bob の重複に関わらず作成できる。
+    ok(&core, "CREATE UNIQUE INDEX ux_b ON mv_b (body)");
+    // bob・carol は状態が無く 55000（固定文言）。alice は適格（plain REFRESH 不要）。
+    for t in ["bob", "carol"] {
+        let mut session = allowed_session();
+        // intentional: docs/design/create-view.md
+        let e = core
+            .execute_sql_in_session(
+                &ctx(t),
+                &mut session,
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_b",
+            )
+            .expect_err("not validated in this context");
+        assert_eq!(e.wire_code(), "55000", "{t}");
     }
-    // カタログは不変: 同名の通常索引をそのまま作れる（宣言が残っていない）。
-    ok(&core, "CREATE INDEX ux_b ON mv_b (body)");
-    // 一意なキー（lang+body の組）なら全文脈で成立する。
+    // 他文脈が無効の間も、その文脈の読み取り結果は変わらない。
+    assert_eq!(read_as("bob"), bob_before);
+    assert_eq!(read_as("carol"), carol_before);
+    ok(&core, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_b");
+    // 一意なキー（lang+body の組）の索引は実行者の文脈で成立する。
     ok(&core, "CREATE UNIQUE INDEX ux_lb ON mv_b (lang, body)");
-    // 文脈をまたいだ同値は重複ではない（a1/b1 の lang は共有しても組は文脈内で別）。
-    let alice = query(&core, "alice", READ_MV).unwrap();
-    assert_eq!(alice.rows.len(), 5);
+    assert_eq!(read_as("alice").len(), 5);
+}
+
+/// 実行者の文脈に重複があれば従来どおり 23505（固定文言・カタログ不変）。他テナントの重複の有無で
+/// 実行者の結果（成否・SQLSTATE・文言）は変わらない。
+#[test]
+fn unique_index_violation_in_executors_context_is_fixed_and_independent_of_others() {
+    let mut messages = Vec::new();
+    for other_has_dup in [false, true] {
+        let (storage, _p, _g) = open_storage(if other_has_dup {
+            "t42i-uniq-a1"
+        } else {
+            "t42i-uniq-a0"
+        });
+        // alice の文脈（public 3 + private 1）に body の重複を作る。
+        insert_row(&storage, "alice", 9, "en", "a1", Visibility::Private);
+        if other_has_dup {
+            insert_row(&storage, "bob", 10, "en", "b2", Visibility::Private);
+        }
+        let core = EngineCore::from_storage(storage, Box::new(CpuScalarProvider))
+            .with_materialization_contexts(all_contexts());
+        ok(&core, MV_BODY);
+        let mut session = allowed_session();
+        let e = core
+            .execute_sql_in_session(
+                &ctx("alice"),
+                &mut session,
+                "CREATE UNIQUE INDEX ux_b ON mv_b (body)",
+            )
+            .expect_err("duplicate in alice's context");
+        assert_eq!(e.wire_code(), "23505");
+        let msg = format!("{e} {e:?}");
+        for leaked in ["bob", "b2", "alice", "carol", "a1"] {
+            assert!(!msg.contains(leaked), "error leaks {leaked}: {msg}");
+        }
+        messages.push(msg);
+        // カタログは不変: 同名の通常索引をそのまま作れる（宣言が残っていない）。
+        ok(&core, "CREATE INDEX ux_b ON mv_b (body)");
+    }
+    assert_eq!(messages[0], messages[1]);
+}
+
+/// DROP INDEX の後に同名・同列で作り直すと、実行者の文脈だけが有効になり、他文脈は古い「有効」を引き継がない。
+#[test]
+fn recreated_unique_index_does_not_inherit_other_contexts_validity() {
+    let (core, _p, _g) = open_core("t42i-recreate");
+    ok(&core, MV_BODY);
+    ok(&core, "CREATE UNIQUE INDEX ux_b ON mv_b (body)");
+    // plain REFRESH で全文脈（注入集合）が有効になる。
+    ok(&core, "REFRESH MATERIALIZED VIEW mv_b");
+    let concurrently_as = |t: &str| {
+        let mut session = allowed_session();
+        core.execute_sql_in_session(
+            &ctx(t),
+            &mut session,
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_b",
+        )
+    };
+    assert!(concurrently_as("bob").is_ok());
+    ok(&core, "DROP INDEX ux_b");
+    ok(&core, "CREATE UNIQUE INDEX ux_b ON mv_b (body)");
+    for t in ["bob", "carol"] {
+        // intentional: docs/design/create-view.md
+        let e = concurrently_as(t).expect_err("validity must not be inherited");
+        assert_eq!(e.wire_code(), "55000", "{t}");
+    }
+    assert!(concurrently_as("alice").is_ok());
 }
 
 // --- DROP ---------------------------------------------------------------------------

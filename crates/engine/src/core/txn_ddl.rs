@@ -439,7 +439,8 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
 /// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
 /// `MERGE` は Issue #3829 で Describe を共有 write txn からの束縛（`describe_merge_writer`）へ置き換え、拡張クエリも受理する。
-/// 残る形（データ変更 CTE）を受理するときは、このゲートを writer 導出（`insert_select_writer_target` と同じ型）へ置き換えること。
+/// データ変更 CTE は Issue #3967 で簡易クエリだけ受理し、拡張クエリは [`check_simple_query_only_after_ddl`] で拒否する
+/// （受け皿 #3691。拡張クエリを受理するときは、このゲートを writer 導出〔`insert_select_writer_target` と同じ型〕へ置き換えること）。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -457,10 +458,10 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。現在この形は無い（`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829 で拡張クエリも受理）。
+/// （Issue #3718。SQL-80 のポインタ）。データ変更 CTE が該当する（Issue #3967。拡張クエリの受け皿は #3691。
+/// `DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829 で拡張クエリも受理）。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    let _ = parsed;
-    false
+    matches!(parsed.peel_session_route(), ParsedSql::DataModifyingCte(_))
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -518,8 +519,8 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3315: SCHEMA の DDL を積んだ後は、後続文の `search_path` の解決が確定済みカタログを読むため、
     // SCHEMA の DDL・`SET`/`SHOW` 以外を拒否する（暫定。受け皿は #3311）。
     let schema_changed = txn.ddl_schema_changed();
-    // Issue #3718: 一時表の経路（非永続の振り分け）の `UPDATE ... FROM` は一時コアで実行するため受理しない。
-    // 包みを外す前に判別する（外した後は永続表の文と区別できない）。
+    // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
+    // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
@@ -624,23 +625,24 @@ pub(super) fn check_post_ddl_statement(
         // （`EngineCore::dml_table_schema`）ため、同じ Tx で作った表・追加した列・索引を解決できる。
         // 世代キャッシュには触れない（V4）。名前が消える DDL の後（`removed`。受け皿は #3533）と、
         // データ変更 CTE・ビュー経由の更新（独自の read txn を開く経路。受け皿は #3533）は下の
-        // `_ => false` で拒否したまま。
+        // `_ => false` で拒否したまま（データ変更 CTE は Issue #3967 で下の腕が受理する）。
         ParsedSql::Update(_) | ParsedSql::Delete(_) | ParsedSql::Truncate(_) => {
             !removed && !schema_changed
         }
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
-        // 一時表の経路は拒否のまま（受け皿は #3691）。UPDATE トリガの発火は受理しておらず、書き込みの前に
+        // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
+        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は受理しておらず、書き込みの前に
         // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリも Issue #3827 で受理する（Describe は
         // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
-            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
         // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が
         // 書き込みの前に拒否する（受け皿は #3692）。
         ParsedSql::DeleteUsing(v) => {
-            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
@@ -652,6 +654,24 @@ pub(super) fn check_post_ddl_statement(
                 && !schema_changed
                 && !temp_routed
                 && matches!(v.source, crate::sql::allowlist::MergeSource::Table(_))
+        }
+        // Issue #3967（SQL-63・SQL-80 のポインタ）: データ変更 CTE は簡易クエリに限り受理する。事前 3 段（外側の事前計画・
+        // `RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）・副文・台帳・主クエリの読み取りとも共有 write txn を読む
+        // （`dm_cte_exec`。`ddl_writer`）。主クエリが実表等を読む形（`DmMain::Read`）は最上位の読み取りと同じ
+        // [`post_ddl_read_allowed`] に通す（ビューを読む形は解析の段の重ね見のゲートで `0A000`。受け皿は #3769）。
+        // `DmMain` は網羅的に match し、新しい形は黙って受理しない（fail-closed）。拡張クエリは
+        // [`simple_query_only_after_ddl_form`] で、副文の対象表・波及先のトリガは [`check_post_ddl_triggers`] で閉じる
+        // （受け皿は #3691）。`guarded`・`schema_changed` は上の分岐で閉じたまま。
+        ParsedSql::DataModifyingCte(v) => {
+            !removed
+                && !schema_changed
+                && !temp_routed
+                && match &v.main {
+                    crate::sql::allowlist::DmMain::Referenced { .. } => true,
+                    crate::sql::allowlist::DmMain::Read(read) => {
+                        post_ddl_read_allowed(session, read)
+                    }
+                }
         }
         // Issue #3550: `EXPLAIN` 系は、write txn を読み取り源に結線済みの形だけ受理する（`explain_allowed_after_ddl`）。
         // `USING PLAN` を伴う `EXPLAIN` は行を返さず計画と世代照合だけで完結するため受理に含める（`USING PLAN` を伴う
@@ -879,6 +899,22 @@ pub(super) fn check_post_ddl_triggers(
             vec![v.target_table().to_string()],
             super::merge_exec::merge_trigger_event_bits(v),
         ),
+        // Issue #3967: データ変更 CTE も同様（受け皿は #3691）。副文の対象表（重複なし）と、副文のイベントの和
+        // （保守的。INSERT・UPDATE・DELETE と `ON CONFLICT DO UPDATE` の UPDATE）で数える。参照アクションの子表の
+        // 走査は下の UPDATE・DELETE の成分ごとの走査が担う。発火は検証していないため、この腕が無いと許可リストを
+        // 開いた瞬間にトリガ付きの表が素通りする（P0）。
+        ParsedSql::DataModifyingCte(v) => {
+            let mut tables: Vec<String> = Vec::new();
+            for body in &v.dm_ctes {
+                if !tables.contains(&body.target_table) {
+                    tables.push(body.target_table.clone());
+                }
+            }
+            (
+                tables,
+                super::dm_cte_exec::data_modifying_cte_trigger_event_bits(v),
+            )
+        }
         _ => return Ok(()),
     };
     let write_txn = txn.write_txn().ok_or_else(internal)?;
@@ -1087,8 +1123,14 @@ fn check_prepared_portal_after_ddl_inner(
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
+    // Issue #3970: 一時表だけの `UPDATE ... FROM`・`DELETE ... USING` は一時コアが一時 DB だけを読むため、
+    // 版の食い違い（一時表の経路は版を刻まない）とはみなさない。許可リストの判定は Execute 本体にも残る。
     let stale = match prepared {
-        Some(p) => p.catalog_view != txn.catalog_view(),
+        Some(p) => {
+            p.catalog_view != txn.catalog_view()
+                && !(matches!(p.route, super::temp_route::PreparedRoute::Temp(_))
+                    && is_temp_joined_dml(parsed))
+        }
         None => txn.has_ddl(),
     };
     let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
@@ -1121,6 +1163,15 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
+}
+
+/// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（Issue #3970。版ゲートの除外対象）。
+fn is_temp_joined_dml(parsed: &ParsedSql) -> bool {
+    matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
+        && matches!(
+            parsed.peel_session_route(),
+            ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
+        )
 }
 
 /// `ALTER TABLE` が追加する SERIAL・IDENTITY 列の名前（単独・複数アクション。Issue #3741）。
@@ -1715,7 +1766,7 @@ impl EngineCore {
                     txn.mark_ddl_started();
                 }
                 let write_txn = txn.write_txn().ok_or_else(internal)?;
-                let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index_in_txn(write_txn, ctx, stmt)?;
                 // Issue #3720: 同じ Tx で `DROP VIEW` した名前を索引名として取り直す形は、ビューの ACL・ポリシー等が
                 // 確定済みカタログに名前で残るため厳格側（`removed`）に倒す。`DROP INDEX i` → `CREATE INDEX i` のような
                 // 確定済みカタログにビューが無い名前は対象外（受理のまま）。

@@ -4,7 +4,7 @@
 //! 束縛（スキーマの引き当て）・source の照合・走査・書き込みはすべて共有 write txn を読む。オラクルは
 //! 「同じ DDL を自動コミットで先に確定させた世界の、DDL なしの Tx」で、結果・コマンドタグ・SQLSTATE・文言・
 //! 事後の状態が一致することを固定する。拡張クエリ（Describe・Bind・Execute）も Issue #3828 で受理する（Describe は
-//! 重ね見で列を導く）。残る拒否（トリガ・ビュー・一時表・removed・SCHEMA・guarded・EXPLAIN）は固定文言の `0A000` の
+//! 重ね見で列を導く）。残る拒否（トリガ・ビュー・removed・SCHEMA・guarded・EXPLAIN）は固定文言の `0A000` の
 //! ままで、各テストに受け皿を `tracked:` で付ける。
 
 use std::sync::Arc;
@@ -614,13 +614,6 @@ fn forms_that_stay_rejected_after_ddl() {
             &[],
             ADD_EXTRA,
             "EXPLAIN ANALYZE DELETE FROM t USING u WHERE t.id = u.id",
-            None,
-        ),
-        (
-            "temp-table-only",
-            &["CREATE TEMP TABLE tmp1 (id BIGINT PRIMARY KEY, body TEXT)"],
-            ADD_EXTRA,
-            "DELETE FROM tmp1 USING tmp1 AS o WHERE tmp1.id = o.id",
             None,
         ),
         (

@@ -78,7 +78,7 @@ fn setup(core: &EngineCore, tenant: &str) {
     }
 }
 
-/// 4 形 × `RETURNING` あり・なし（データ変更 CTE は主クエリが結果列を決める）。
+/// 4 形 × `RETURNING` あり・なし（データ変更 CTE は主クエリが結果列を決める。簡易クエリは受理し、拡張クエリは拒否）。
 const FORMS: &[&str] = &[
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body",
     "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET body = u.body RETURNING t.id, t.body",
@@ -86,7 +86,7 @@ const FORMS: &[&str] = &[
     "UPDATE t SET body = u.body FROM u WHERE t.id = u.id RETURNING t.id",
     "DELETE FROM t USING u WHERE t.id = u.id",
     "DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id",
-    "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT id FROM d",
+    "WITH d AS (DELETE FROM t WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d",
     "WITH d AS (INSERT INTO t (id, body) VALUES (9, 'x') RETURNING id) SELECT id FROM d",
 ];
 
@@ -112,18 +112,24 @@ const DDLS: &[(&str, &str)] = &[
 
 type Coded = Result<(), (&'static str, String)>;
 
-/// 簡易クエリだけ受理する形（`UPDATE ... FROM`〔Issue #3718〕・`DELETE ... USING`〔Issue #3735〕・`MERGE`〔Issue #3736〕）か。
-/// データ変更 CTE は含まない。
+/// 簡易クエリだけでなく拡張クエリも受理する形（`UPDATE ... FROM`〔Issue #3718〕・`DELETE ... USING`〔Issue #3735〕・
+/// `MERGE`〔Issue #3736〕）か。データ変更 CTE は含まない（[`is_data_modifying_cte`]）。
 fn is_update_from(sql: &str) -> bool {
     (sql.starts_with("UPDATE ") && sql.contains(" FROM "))
         || (sql.starts_with("DELETE FROM ") && sql.contains(" USING ") && !sql.starts_with("WITH"))
         || sql.starts_with("MERGE INTO ")
 }
 
-/// 簡易クエリの Execute が受理される組か（Issue #3718）。`UPDATE ... FROM` は、SCHEMA の DDL（`SCHEMA_MSG`）と
-/// 名前が変わる DDL（`ALTER SEQUENCE ... RENAME TO`。`removed`）を除き受理する。
+/// データ変更 CTE（Issue #3967）。簡易クエリは受理し、拡張クエリは固定文言の `0A000`（受け皿は #3691）。
+fn is_data_modifying_cte(sql: &str) -> bool {
+    sql.starts_with("WITH ")
+}
+
+/// 簡易クエリの Execute が受理される組か（Issue #3718・#3967）。`UPDATE ... FROM` とデータ変更 CTE は、SCHEMA の DDL
+/// （`SCHEMA_MSG`）と名前が変わる DDL（`ALTER SEQUENCE ... RENAME TO`。`removed`）を除き受理する。
 fn simple_accepts(ddl: &str, sql: &str) -> bool {
-    is_update_from(sql) && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
+    (is_update_from(sql) || is_data_modifying_cte(sql))
+        && !(ddl.starts_with("CREATE SCHEMA") || ddl.starts_with("ALTER SEQUENCE"))
 }
 
 /// 拡張クエリも受理する形か（`UPDATE ... FROM` は Issue #3827、`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829。形ごとに 1 行で足す）。
@@ -272,8 +278,8 @@ fn describe_of_param_forms_is_accepted_after_ddl() {
 }
 
 /// 同じ Tx で足した列・作った表を参照する形（確定済みカタログでは引けない名前を含む）。
-/// (DDL, 文)。`UPDATE ... FROM`・`DELETE ... USING` は拡張クエリの全入口も受理し、`MERGE`・データ変更 CTE は全入口が `(0A000, GENERIC)` になる
-/// （Issue #3718。他の形は `(0A000, GENERIC)` で一致）。
+/// (DDL, 文)。`UPDATE ... FROM`・`DELETE ... USING`・`MERGE` は拡張クエリの全入口も受理し、データ変更 CTE は簡易クエリだけ受理して
+/// 拡張クエリの全入口が `(0A000, GENERIC)` になる（Issue #3718・#3967。他の形は `(0A000, GENERIC)` で一致）。
 const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     (
         "ALTER TABLE t ADD COLUMN extra TEXT",
@@ -289,7 +295,7 @@ const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     ),
     (
         "ALTER TABLE t ADD COLUMN extra TEXT",
-        "WITH d AS (UPDATE t SET extra = 'x' WHERE id = 1 RETURNING extra) SELECT extra FROM d",
+        "WITH d AS (UPDATE t SET extra = 'x' WHERE id >= 1 AND id <= 1 RETURNING extra) SELECT extra FROM d",
     ),
     (
         "CREATE TABLE n (id BIGINT PRIMARY KEY, body TEXT)",
@@ -317,7 +323,7 @@ const TX_LOCAL_FORMS: &[(&str, &str)] = &[
     ),
     (
         "CREATE TABLE n (id BIGINT PRIMARY KEY, body TEXT)",
-        "WITH d AS (DELETE FROM n WHERE id = 1 RETURNING id) SELECT id FROM d",
+        "WITH d AS (DELETE FROM n WHERE id >= 1 AND id <= 1 RETURNING id) SELECT id FROM d",
     ),
     (
         "CREATE TABLE n (id BIGINT PRIMARY KEY, body TEXT)",

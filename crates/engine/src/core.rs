@@ -11332,7 +11332,8 @@ impl EngineCore {
             // 権限を持たない主体には対象テーブル・索引の有無を問わず常に `42501`
             // のみを返す。`ctx` は取らない（索引宣言はテナントスコープの操作では
             // なく、索引の物理表現は既存の `(table, PolicyContext)` 可視
-            // スナップショット由来キャッシュのまま）。
+            // スナップショット由来キャッシュのまま）。`ctx` は matview の UNIQUE 索引の既存実体の走査と
+            // 有効性の記録を実行者の文脈だけに限るためにだけ使う（#3865）。
             ParsedSql::CreateIndex(stmt) => {
                 // Issue #2217: 権限の無いセッションにはカタログを引かず、従来どおりの `0A000`（構文段で
                 // 組み込み以外の関数に当たったときの拒否。権限検査より前）を返す。存在情報を出さない。
@@ -11360,7 +11361,7 @@ impl EngineCore {
                         pending,
                     ));
                 }
-                let outcome = crate::sql::ddl::execute_create_index(&self.storage, stmt)?;
+                let outcome = crate::sql::ddl::execute_create_index(&self.storage, ctx, stmt)?;
                 Ok(crate::sql::SqlOutcome::CreateIndex(outcome))
             }
             ParsedSql::DropIndex(stmt) => {
@@ -12177,7 +12178,7 @@ impl EngineCore {
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
         // Issue #3546: DDL 済みの Tx のうち、発火を検証していない形（UPDATE ... FROM・
-        // DELETE ... USING・MERGE）のトリガ発火は、書き込みの前に拒否する。
+        // DELETE ... USING・MERGE・データ変更 CTE）のトリガ発火は、書き込みの前に拒否する。
         txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
 
         // SQL-37（Issue #1586）: 読み取り文は文の開始時刻とトランザクション開始時刻を確定する
@@ -12696,7 +12697,7 @@ impl EngineCore {
                     detail: "internal error".to_string(),
                 })?;
                 let (outcome, written) =
-                    self.execute_data_modifying_cte(write_txn, ctx, session, stmt)?;
+                    self.execute_data_modifying_cte(write_txn, ctx, session, stmt, txn.has_ddl())?;
                 for table in &written {
                     txn.mark_written(ctx.tenant_id(), table);
                 }

@@ -106,11 +106,13 @@ mod sql3780_txn_drop_owned_sequence;
 mod sql3781_txn_drop_type;
 mod sql3818_acl_subject_ddl_reachability;
 mod sql3853_txn_on_conflict_after_drop_index;
+mod sql3970_txn_temp_joined_dml;
 
 mod sql3823_param_type_replan;
 mod sql3824_vanished_column;
 mod sql3860_txn_ctas_after_ddl;
 mod sql3861_txn_ctas_schema_target;
+mod sql3967_txn_data_modifying_cte;
 mod sql41_bool_literal_where;
 mod sql42_aggregate_arith_projection;
 mod sql42_aggregate_expr_tree_projection;

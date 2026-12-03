@@ -3,6 +3,7 @@
 //!
 //! 状態は `catalog::materialized::unique_validity`（#3858）が持つ。ここでは SQL の実体化・REFRESH・
 //! `CREATE UNIQUE INDEX` が、文脈ごとに有効・無効を記録することを固定する。
+//! - `CREATE UNIQUE INDEX` は実行者の文脈だけを走査・記録し、他文脈は無効のまま（#3865）
 //! - alice（一意）・bob（重複）・carol（行数の上限超過）は、それぞれ有効・無効・無効になる
 //! - 実行者以外の文脈の失敗は、実行者の応答に現れない（従来どおり隠す）
 //! - 実行者の文脈の違反は `23505` で、旧実体と旧状態が残る
@@ -114,11 +115,20 @@ fn validities(core: &EngineCore) -> [UniqueValidity; 3] {
     ["alice", "bob", "carol"].map(|t| validity_of(core, &def, &ctx(t)))
 }
 
-/// 作成・索引作成の時点では全文脈が一意で、全文脈が有効になる（`CREATE UNIQUE INDEX` の走査の成功）。
-fn prepared(label: &str) -> (EngineCore, CleanupGuard) {
+/// 作成・索引作成の直後の状態。`CREATE UNIQUE INDEX` は実行者（alice）の文脈だけを走査・記録するので、
+/// 有効になるのは alice だけで、bob・carol は欠落（無効）のまま（Issue #3865）。
+fn created(label: &str) -> (EngineCore, CleanupGuard) {
     let (core, g) = new_core(label, vec![ctx("alice"), ctx("bob"), ctx("carol")]);
     exec_ok(&core, "alice", MV);
     exec_ok(&core, "alice", INDEX);
+    assert_eq!(validities(&core), [Valid, Invalid, Invalid]);
+    (core, g)
+}
+
+/// [`created`] の後に plain `REFRESH` を 1 回行い、全文脈（注入集合）を有効にした状態。
+fn prepared(label: &str) -> (EngineCore, CleanupGuard) {
+    let (core, g) = created(label);
+    exec_ok(&core, "alice", "REFRESH MATERIALIZED VIEW mv");
     assert_eq!(validities(&core), [Valid, Valid, Valid]);
     (core, g)
 }
@@ -184,6 +194,53 @@ fn with_no_data_invalidates_all_and_with_data_revalidates_unique_contexts() {
     assert_eq!(validities(&core), [Valid, Invalid, Valid]);
 }
 
+/// 他テナントの文脈の重複は、autocommit・Tx 内（確定済みの matview）のどちらでも実行者の `CREATE UNIQUE INDEX` に
+/// 影響しない。実行者の文脈の重複は `23505`（固定文言）で、他テナントの重複の有無と応答が一致する（#3865）。
+#[test]
+fn create_unique_index_ignores_other_tenants_duplicates_in_autocommit_and_txn() {
+    let mut codes = Vec::new();
+    for (label, in_txn) in [("uv-sql-exec-auto", false), ("uv-sql-exec-txn", true)] {
+        for other_dup in [false, true] {
+            let (core, _g) = new_core(label, vec![ctx("alice"), ctx("bob"), ctx("carol")]);
+            if other_dup {
+                seed(&core.storage, "bob", 11, "b1");
+            }
+            exec_ok(&core, "alice", MV);
+            if in_txn {
+                let mut session = ddl_session();
+                let mut txn = core.new_session_transaction();
+                for sql in ["BEGIN", INDEX, "COMMIT"] {
+                    tx(&core, &mut session, &mut txn, sql);
+                }
+            } else {
+                exec_ok(&core, "alice", INDEX);
+            }
+            // 成功時は実行者だけが有効（他文脈は重複の有無によらず無効のまま）。
+            assert_eq!(validities(&core), [Valid, Invalid, Invalid], "{label}");
+        }
+        // 実行者（alice）の文脈の重複は、他テナントの有無によらず同じ応答。
+        for other_dup in [false, true] {
+            let (core, _g) = new_core(label, vec![ctx("alice"), ctx("bob"), ctx("carol")]);
+            seed(&core.storage, "alice", 12, "a1");
+            if other_dup {
+                seed(&core.storage, "bob", 11, "b1");
+            }
+            exec_ok(&core, "alice", MV);
+            let e = if in_txn {
+                let mut session = ddl_session();
+                let mut txn = core.new_session_transaction();
+                tx(&core, &mut session, &mut txn, "BEGIN");
+                core.execute_sql_in_txn(&ctx("alice"), &mut session, &mut txn, INDEX)
+                    .expect_err("duplicate in the executor's context")
+            } else {
+                exec(&core, "alice", INDEX).expect_err("duplicate in the executor's context")
+            };
+            codes.push((e.wire_code(), format!("{e} {e:?}")));
+        }
+    }
+    assert!(codes.iter().all(|c| c.0 == "23505" && *c == codes[0]));
+}
+
 /// alice の許可可視性違いの 2 文脈だけを注入した core（Tx 内の実体化は実行者が全文脈を包含する構成に限る）。
 fn alice_contexts(label: &str) -> (EngineCore, CleanupGuard) {
     new_core(
@@ -221,10 +278,14 @@ fn tx<'a>(
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
 }
 
-/// Tx 内の作成と索引は、COMMIT で全文脈が有効になり、ROLLBACK では記録が残らない。
+/// Tx 内の作成と索引は、COMMIT で実行者（alice）の文脈だけが有効になり（public のみの文脈は無効。#3865）、
+/// ROLLBACK では記録が残らない。
 #[test]
 fn txn_commit_records_and_rollback_leaves_nothing() {
-    for (end, expected) in [("COMMIT", [Valid, Valid]), ("ROLLBACK", [Invalid, Invalid])] {
+    for (end, expected) in [
+        ("COMMIT", [Valid, Invalid]),
+        ("ROLLBACK", [Invalid, Invalid]),
+    ] {
         let (core, _g) = alice_contexts("uv-sql-txn");
         let mut session = ddl_session();
         let mut txn = core.new_session_transaction();

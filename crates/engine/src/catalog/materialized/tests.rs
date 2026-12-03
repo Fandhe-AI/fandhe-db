@@ -947,11 +947,67 @@ fn unique_index_is_enforced_per_context() {
         10,
     )
     .expect("replace");
-    let err = s
-        .create_index(&scalar_index("ux2", "mv", &["label"]).with_unique(true))
-        .expect_err("duplicate in context a");
-    assert!(matches!(err, CatalogError::UniqueConstraintViolation));
+    let ux2 = scalar_index("ux2", "mv", &["label"]).with_unique(true);
+    let as_executor = |tenant: &str| {
+        s.create_index_bound(
+            &ux2,
+            &[],
+            None,
+            None,
+            Some(&ContextKey::from_context(&ctx(tenant))),
+        )
+    };
+    // 走査は実行者の文脈だけ（Issue #3865）。重複を持つ文脈 a の実行者は拒否される。
+    assert!(matches!(
+        as_executor("a"),
+        Err(crate::catalog::CreateIndexError::Catalog(
+            CatalogError::UniqueConstraintViolation
+        ))
+    ));
     assert!(s.list_indexes().expect("list").is_empty());
+    // 文脈 b の実行者は、他文脈 a の重複に影響されず作成できる。
+    assert!(as_executor("b").is_ok());
+    assert_eq!(s.list_indexes().expect("list").len(), 1);
+    s.drop_index("ux2").expect("drop");
+    // 実行者の文脈なし（公開 API）は走査も記録もせず宣言だけを保存する（fail-closed）。
+    s.create_index(&ux2).expect("declaration only");
+    assert_eq!(s.list_indexes().expect("list").len(), 1);
+}
+
+/// 実行者の文脈の走査は他文脈の破損した行・文脈数の上限に依存しない（Issue #3865）。
+#[test]
+fn unique_index_scan_ignores_other_contexts_corruption_and_count() {
+    let (_g, _path, s) = open("mv-unique-other-ctx");
+    s.create_materialized_view(&def("mv")).expect("mv");
+    s.replace_materialized_view_entities("mv", &[(ctx("a"), vec![row("k", 1), row("q", 2)])], 10)
+        .expect("fill");
+    // 他文脈（z）のキーへ decode できない行を直接書き込む。
+    let other = ContextKey::from_context(&ctx("z"));
+    let txn = s.begin_write_txn().expect("txn");
+    {
+        let rows_table_name = match entity_location::resolve_in(&*txn, "mv").expect("resolve") {
+            entity_location::Resolved::At(loc, _) => loc.rows_table_name(),
+            _ => panic!("current generation expected"),
+        };
+        let rows_def: MatviewRowsDef = TableDefinition::new(&rows_table_name);
+        let mut t = txn.open_table(rows_def).expect("rows");
+        t.insert((other.as_bytes(), 0u64), &[0xffu8, 0xff][..])
+            .expect("raw");
+    }
+    crate::storage::commit_log::note_ddl(&txn, "mv");
+    crate::catalog::bump_table_generation_in_txn(&txn, "mv").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    let ux = scalar_index("ux", "mv", &["label"]).with_unique(true);
+    let key_a = ContextKey::from_context(&ctx("a"));
+    s.create_index_bound(&ux, &[], None, None, Some(&key_a))
+        .map_err(|_| ())
+        .expect("other context's corrupt row must not affect the executor");
+    // 実行者の文脈に実体が無い（他文脈だけ）場合も、状態を書かず成功する。
+    s.drop_index("ux").expect("drop");
+    let key_none = ContextKey::from_context(&ctx("nobody"));
+    s.create_index_bound(&ux, &[], None, None, Some(&key_none))
+        .map_err(|_| ())
+        .expect("executor without entity");
 }
 
 #[test]
@@ -1290,10 +1346,20 @@ fn unique_index_creation_scans_the_legacy_layout_of_a_pre_generation_matview() {
     s.replace_materialized_view_entities("mv", &[(a.clone(), vec![row("k", 1)])], 10)
         .expect("replace");
     revert_to_legacy_layout(&s, "mv", &[(&a, &[row("k", 1), row("k", 2)])]);
+    let key_a = ContextKey::from_context(&a);
     let err = s
-        .create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
+        .create_index_bound(
+            &scalar_index("ux", "mv", &["label"]).with_unique(true),
+            &[],
+            None,
+            None,
+            Some(&key_a),
+        )
         .expect_err("duplicate in the legacy layout");
-    assert!(matches!(err, CatalogError::UniqueConstraintViolation));
+    assert!(matches!(
+        err,
+        crate::catalog::CreateIndexError::Catalog(CatalogError::UniqueConstraintViolation)
+    ));
     assert!(s.list_indexes().expect("list").is_empty());
 }
 
@@ -1391,8 +1457,17 @@ fn create_unique_index_marks_validity_only_for_contexts_with_current_generation_
         &b,
         &[row("y", 2)],
     );
-    s.create_index(&scalar_index("ux", "mv", &["label"]).with_unique(true))
-        .expect("index");
+    // 実行者の文脈ごとに作成を試す（現行の世代のメタを持たない b では有効にならない）。
+    let ux = scalar_index("ux", "mv", &["label"]).with_unique(true);
+    let key_b = ContextKey::from_context(&b);
+    s.create_index_bound(&ux, &[], None, None, Some(&key_b))
+        .map_err(|_| ())
+        .expect("index as b");
+    s.drop_index("ux").expect("drop");
+    let key_a = ContextKey::from_context(&a);
+    s.create_index_bound(&ux, &[], None, None, Some(&key_a))
+        .map_err(|_| ())
+        .expect("index as a");
     let declared = s
         .list_indexes()
         .expect("list")

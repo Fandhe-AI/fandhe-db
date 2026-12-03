@@ -99,17 +99,17 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("catalog.rs", 17908),
     // `Storage::create_or_replace_view_checked`（TABLE-41 (2)、Issue #1660。`create_or_replace_view` の本体）: `create_view` と同じく
     // `[VIEWS_TABLE]` のみを書く（上書き）。ビューは行ストア・世代を持たないためバンプ対象がない。
-    ("catalog.rs", 18682),
+    ("catalog.rs", 18691),
     // Issue #3858: `catalog/materialized/unique_validity/tests.rs` のテスト fixture の commit 入口。
     // 書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
-    ("catalog/materialized/unique_validity/tests.rs", 118),
-    ("catalog/materialized/unique_validity/tests.rs", 314),
+    ("catalog/materialized/unique_validity/tests.rs", 125),
+    ("catalog/materialized/unique_validity/tests.rs", 321),
     // Issue #3864: `core/matview_unique_validity_tests.rs` の状態操作ヘルパー（`drop_state`・`drop_all_state`）の
     // commit 入口。書き込むのは matview の UNIQUE 有効性の永続状態表だけで、`CATALOG_TABLE`・`user_rows` には
     // 触れず、世代も進めない（バンプ対象の表が構造的に存在しない）ため対象外。
-    ("core/matview_unique_validity_tests.rs", 272),
-    ("core/matview_unique_validity_tests.rs", 282),
+    ("core/matview_unique_validity_tests.rs", 333),
+    ("core/matview_unique_validity_tests.rs", 343),
     // `Storage::drop_tables`（本体は `drop_tables_in_txn`）: 世代 bump は同一 write txn で先に呼ばれる
     // `drop_tables_in_txn` 内（削除する各表と FK を外した参照元表）で行われ、本呼び出しはその結果
     // （`dropped > 0`）を単一 commit で確定させるだけ。`bump` が直前 60 行の外（別関数）へ移ったための許可。
