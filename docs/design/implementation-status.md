@@ -2673,3 +2673,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - アサーションは利用者から見える結果（SQLSTATE・読み取った行）に限り、実体の物理的な有無・掃除要求の有無には依存させない（#3947 の後も変えずに通る）。Tx 内の読み取りは DROP 後に Tx が制限されるため Tx の外で行う。
 - 実測は設計記録の表の想定（受理）と一致したため、表の応答は変えず根拠のテスト名だけを更新した（`matview-materialization-boundary.md` の 6 節・`explicit-transaction.md` の調査記録）。拒否の固定ではないため `tracked:`・`intentional:` の注記は付けていない。
 - 対象外: 連鎖削除を掃除要求の書き込みに置き換える件は #3947、境界の実装と Tx 内の受理の拡張は #3632・#3703。PG17 照合は未実施。
+
+## Issue #3775（DDL 済みの Tx での `EXPLAIN (VERBOSE)`。SQL-80・SQL-76 のポインタ。親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `verbose_lines` が共有 write txn から `output:` の列を導出し、DDL 済みの Tx の VERBOSE を SELECT 系・述語形 `UPDATE`・`DELETE` で受理する。`USING PLAN` 検索・結合形 DML・ビュー・`removed` 等は固定文言の `0A000` のまま。
+- `sql3550`・`sql3551` の VERBOSE の拒否固定を受理へ更新し、`tracked: #3533`（該当行）を外した。新設テストは `sql3775_txn_explain_verbose.rs`。
+- 対象外: ビュー経由 #3769、具体化経路等 #3776、`removed`・`schema_changed`・guarded は #3693・#3700・#3713、結合形 DML は #3694。

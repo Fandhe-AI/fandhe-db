@@ -11061,9 +11061,11 @@ impl EngineCore {
                 self.execute_validated_in_session(ctx, s, stmt)
             }),
             // Issue #2060: 中身を通常どおり計画し、根の段へ追加情報を足す（実行しない）。
-            ParsedSql::ExplainVerbose(inner) => self.run_explain_verbose(session, inner, |s, p| {
-                self.execute_parsed_statement(ctx, s, p)
-            }),
+            ParsedSql::ExplainVerbose(inner) => {
+                self.run_explain_verbose(session, inner, None, |s, p| {
+                    self.execute_parsed_statement(ctx, s, p)
+                })
+            }
             // Issue #2055: 内側の DML を通常の autocommit 経路で実際に実行する（commit・台帳記録を伴う）。
             ParsedSql::ExplainAnalyzeDml(ea) => {
                 self.run_explain_analyze_dml(session, ea, |s, p| {
@@ -12596,7 +12598,7 @@ impl EngineCore {
             // Issue #2060: 計画段は中身と同じ経路（書き込み・writer を要求しない）で作る。
             ParsedSql::ExplainVerbose(inner) => {
                 let ddl_writer = if txn.has_ddl() { txn.write_txn() } else { None };
-                self.run_explain_verbose(session, inner, |s, p| match p {
+                self.run_explain_verbose(session, inner, ddl_writer, |s, p| match p {
                     ParsedSql::ExplainDml(explain) => {
                         self.run_explain_dml(ctx, s, explain, ddl_writer)
                     }

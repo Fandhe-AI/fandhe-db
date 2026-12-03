@@ -29,13 +29,14 @@ impl EngineCore {
         &self,
         session: &mut SessionState,
         inner: &ParsedSql,
+        writer: Option<&redb::WriteTransaction>,
         run: impl FnOnce(&mut SessionState, &ParsedSql) -> Result<SqlOutcome, SqlSurfaceError>,
     ) -> Result<SqlOutcome, SqlSurfaceError> {
         let plan = match run(session, inner)? {
             SqlOutcome::Explain(plan) => plan,
             _ => return Err(internal()),
         };
-        let extra = self.verbose_lines(session, inner)?;
+        let extra = self.verbose_lines(session, inner, writer)?;
         Ok(SqlOutcome::Explain(insert_at_root(plan, extra)?))
     }
 
@@ -44,6 +45,7 @@ impl EngineCore {
         &self,
         session: &SessionState,
         inner: &ParsedSql,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<String>, SqlSurfaceError> {
         let mut lines = Vec::new();
         match inner {
@@ -56,14 +58,18 @@ impl EngineCore {
                 // 粗いセッションゲート（`coarse_temp_gate`）は再適用しない。中身の EXPLAIN は呼び出し元の
                 // 実行入口で検査・計画済みであり、ここで作った `probe` は振り分け情報（`SessionRouted`）を
                 // 持たないため、再適用すると無関係な一時表の存在や `search_path` だけで永続表への
-                // `EXPLAIN (VERBOSE)` が `0A000` になる。列の読み取り源は計画（`Statement::Explain` は
-                // 確定済みカタログを自前で引く）と同じ最新の確定済みカタログに揃える。
-                match self.describe_parsed_in_session_impl(
+                // `EXPLAIN (VERBOSE)` が `0A000` になる。列の読み取り源は呼び出し元の計画と同じ。
+                // `writer` が `Some`（DDL 済みの明示 Tx）なら共有 write txn から導出し、`None` なら確定済み
+                // カタログを引く（Describe の writer ゲートが未結線の形を固定文言の `0A000` で拒否する）。
+                match self.describe_parsed_in_session_src(
                     session,
                     &probe,
                     &crate::sql::parser::LiteralSkip::NONE,
                     &[],
                     &self.result_limits,
+                    None,
+                    None,
+                    writer,
                 ) {
                     Ok(Some(columns)) => {
                         let names: Vec<&str> = columns
@@ -87,6 +93,19 @@ impl EngineCore {
                 }
             }
             ParsedSql::ExplainDml(explain) => {
+                // 結合形・MERGE の列導出は write txn を読めない。入口のゲートで到達しないが多重防御で拒否する。
+                if writer.is_some()
+                    && matches!(
+                        explain,
+                        ExplainDml::UpdateFrom(_)
+                            | ExplainDml::DeleteUsing(_)
+                            | ExplainDml::Merge(_)
+                    )
+                {
+                    return Err(SqlSurfaceError::transaction_feature_not_supported(
+                        "this statement form is not supported after DDL inside a transaction block yet",
+                    ));
+                }
                 // 結合形（Issue #3293）の `output:` は Describe と同じ列（束縛済み RETURNING の列メタデータ）。
                 if let Some(joined_plan) = match explain {
                     ExplainDml::UpdateFrom(v) => {
@@ -129,7 +148,12 @@ impl EngineCore {
                     | ExplainDml::DeleteUsing(_)
                     | ExplainDml::Merge(_) => return Err(internal()),
                 };
-                let schema = self.load_table_schema_for_dml(table)?;
+                let schema = match writer {
+                    Some(w) => {
+                        self.dml_table_schema(&crate::tenant::WriteTarget::InTxn(w), table)?
+                    }
+                    None => self.load_table_schema_for_dml(table)?,
+                };
                 if let Some(projection) = crate::sql::parser::bind_returning_with_udfs(
                     returning,
                     &schema,

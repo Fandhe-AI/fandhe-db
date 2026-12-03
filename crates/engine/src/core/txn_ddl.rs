@@ -313,8 +313,17 @@ fn explain_allowed_after_ddl_inner(
         ParsedSql::ExplainInsert(t) => insert_ok(t, analyze),
         ParsedSql::ExplainDml(d) => dml_ok(d),
         ParsedSql::ExplainJson(inner) => explain_allowed_after_ddl_inner(session, inner, analyze),
-        // `EXPLAIN (VERBOSE)` は `output:` の列導出（Describe）が確定済みカタログを引くため未結線（#3533）。
-        ParsedSql::ExplainVerbose(_) => false,
+        // `EXPLAIN (VERBOSE)`: `output:` の列導出（`verbose_lines`）は共有 write txn を読む（#3775）。
+        // 受理は SELECT 系と述語形 UPDATE/DELETE のみ。`USING PLAN` 検索・結合系 DML は未結線のため
+        // 入口で固定文言の `0A000`（確定済みカタログの古い列を出さない fail-closed）。
+        ParsedSql::ExplainVerbose(inner) => match &**inner {
+            ParsedSql::Statement(Statement::Explain(t)) => {
+                target_ok(t)
+                    && !matches!(t, crate::sql::allowlist::ExplainTarget::Search(v) if v.using_plan().is_some())
+            }
+            ParsedSql::ExplainDml(d) => dml_ok(d),
+            _ => false,
+        },
         ParsedSql::ExplainAnalyze(ea) => explain_target_allowed(&ea.target, true),
         // 実行時は `execute_in_active_txn_inner` が内側の DML へ `check_post_ddl_statement`・`check_post_ddl_triggers` を
         // 再適用するため、トリガ付きの表は書き込みの前に `0A000` になる。

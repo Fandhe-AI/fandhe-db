@@ -357,23 +357,21 @@ fn explain_forms_are_accepted_after_ddl() {
     assert_eq!(read_rows(&core, "alice", "SELECT id FROM t"), Err("42P01"));
 }
 
-/// `EXPLAIN (VERBOSE)` は `output:` の列導出が確定済みカタログを引くため、DDL 済みの Tx では `0A000`（受け皿は #3533）。
-// tracked: #3533
+/// `EXPLAIN (VERBOSE)` は Issue #3775 で受理する。`output:` の列導出が共有 write txn を読むため、同じ Tx で
+/// 追加した列（`extra`）が出る。詳細は `sql3775_txn_explain_verbose.rs`。
 #[test]
-fn explain_verbose_after_ddl_is_rejected_with_0a000() {
+fn explain_verbose_after_ddl_is_accepted() {
     let (core, _guard) = new_core("sql3550-explain-verbose");
     let mut session = ddl_session();
     let mut txn = ddl_tx(&core, &mut session);
-    assert_eq!(
-        tx_code(
-            &core,
-            &mut session,
-            &mut txn,
-            "EXPLAIN (VERBOSE) SELECT id FROM t"
-        ),
-        "0A000"
-    );
-    assert_eq!(txn.status(), TransactionStatus::Failed);
+    let text = explain_text(tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "EXPLAIN (VERBOSE) SELECT id, extra FROM t",
+    ));
+    assert!(text.contains("output:") && text.contains("extra"), "{text}");
+    assert_eq!(txn.status(), TransactionStatus::InTransaction);
     tx_ok(&core, &mut session, &mut txn, "ROLLBACK");
 }
 
