@@ -324,9 +324,8 @@ fn on_conflict_do_update_targeting_a_unique_column_keeps_the_index_consistent() 
 /// 検査対象から外れるが、更新前に保持していた索引エントリ（旧キー）自体も
 /// 後片付けされなければならない（`check_and_update` が `written_keys`
 /// 〔新しい正引きキー集合〕の空チェックで早期 return すると、段 3 の
-/// 旧エントリ削除に到達せず stale な正引きエントリが残り続ける。Codex
-/// レビュー指摘・PR #1123）。stale なエントリが残っていると、後続の
-/// 別行 INSERT が旧キー値を使った時点で誤って `23505` を返す。
+/// 旧エントリ削除に到達せず stale な正引きエントリが残り続ける）。stale なエントリが残っていると、
+/// 後続の別行 INSERT が旧キー値を使った時点で誤って `23505` を返す。
 ///
 /// 本テストは行全体置換 UPDATE（[`RowInput`] 経由。`update_row_without_vector_column.rs`
 /// と同じ流儀）で一意キー列を NULL にする。SQL の `UPDATE ... SET <col> = NULL`
@@ -390,10 +389,9 @@ fn key_freed_by_updating_it_to_null_can_be_reused_by_a_later_committed_insert() 
 /// `user_uniq/{table}` を新規作成してはならない——「索引テーブルは初回の
 /// 一意キー検査（`ensure_tenant_index`）まで物理的に未作成」という契約
 /// （`unique_index.rs` モジュールドキュメント「索引テーブルの物理レイアウト」
-/// 参照）に反する空テーブルの永続化を防ぐ回帰（codex P2 指摘・PR #1123。
-/// `clear_tenant_in_txn` が `WriteTransaction::open_table` で存在確認して
-/// いたため、`open_table` 自体が存在しないテーブルを暗黙作成してしまって
-/// いた）。
+/// 参照）に反する空テーブルの永続化を防ぐ回帰。
+/// `open_table` 自体が存在しないテーブルを暗黙作成するため、`clear_tenant_in_txn` は
+/// `WriteTransaction::open_table` で存在確認してはならない。
 #[test]
 fn truncate_on_a_tenant_whose_index_was_never_built_does_not_create_the_index_table() {
     let (core, path) = new_core("uniq-index-truncate-never-built");
@@ -425,7 +423,7 @@ fn truncate_on_a_tenant_whose_index_was_never_built_does_not_create_the_index_ta
 /// 走査で検査するのみで、索引の実構築は次回書き込みまで遅延する。
 /// `add_unique_constraint_invalidates_index_and_lazily_rebuilds_on_next_write`
 /// と同じ状況）。この場合も `forget_rows_in_txn` が `user_uniq/{table}` を
-/// 新規作成してはならない（codex P2 指摘・PR #1123）。
+/// 新規作成してはならない。
 #[test]
 fn delete_on_a_tenant_whose_index_was_never_built_does_not_create_the_index_table() {
     let (core, path) = new_core("uniq-index-delete-never-built");

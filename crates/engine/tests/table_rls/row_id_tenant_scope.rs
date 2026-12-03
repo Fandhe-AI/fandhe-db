@@ -18,7 +18,7 @@ use engine::sql::exec::Cell;
 use engine::storage::{RowInput, Storage, Visibility};
 use engine::tenant::{self, TenantError, TenantWriteError};
 
-// 一時 DB パス払い出しは共通ヘルパへ委譲する（Issue #173・Bugbot Low 指摘・PR #194）。
+// 一時 DB パス払い出しは共通ヘルパへ委譲する（Issue #173）。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -366,11 +366,10 @@ fn table12_search_tolerates_the_same_id_held_by_two_tenants_as_public_rows() {
     assert!(hits.iter().all(|h| h.id == 1));
 }
 
-// (f) 対象ビヘイビア: TABLE-12 の読み取り経路への波及（Bugbot High 指摘・PR #194）。
+// (f) 対象ビヘイビア: TABLE-12 の読み取り経路への波及。
 // 同一 `id` の可視行が 2 テナント分あるとき、SQL 投影が「あるテナントの embedding と
-// 別テナントのスカラー列」を混ぜて返さないこと。`sql/exec.rs` が行の同定を行 `id` から
-// アリーナのスロット番号へ切り替えたことの回帰テスト（id ベースのままだと
-// embedding は先勝ち・スカラー列は後勝ちで解決され、両者が食い違う）。
+// 別テナントのスカラー列」を混ぜて返さないこと。`sql/exec.rs` は行の同定を `id` ではなく
+// アリーナのスロット番号で行う（id ベースだと embedding は先勝ち・スカラー列は後勝ちで食い違う）。
 #[test]
 fn table12_sql_projection_never_mixes_embedding_and_scalars_across_tenants() {
     let path = unique_db_path("sql-mix");
@@ -451,7 +450,7 @@ fn table12_sql_projection_never_mixes_embedding_and_scalars_across_tenants() {
     }
 }
 
-// (g) 対象ビヘイビア: TABLE-12（Bugbot Medium 指摘・PR #194）。ハイブリッド検索
+// (g) 対象ビヘイビア: TABLE-12。ハイブリッド検索
 // （疎コーパスを構築する経路）でも、同一 `id` の可視行が 2 テナント分あるときに
 // `SparseIndex::build` の `DuplicateDocId` で失敗せず、両行が独立に扱われること。
 #[test]
@@ -524,7 +523,7 @@ fn table12_hybrid_sql_tolerates_the_same_id_held_by_two_tenants() {
     assert!(bodies.contains(&"vector database tenant b".to_string()));
 }
 
-// (h) 対象ビヘイビア: RECOVER-4・TABLE-12（codex-review P0 指摘・PR #194）。
+// (h) 対象ビヘイビア: RECOVER-4・TABLE-12。
 // テナント境界付きバッチ API（`tenant::insert_rows`）の認可・重複契約。
 #[test]
 fn recover4_guarded_batch_insert_enforces_tenant_and_id_contracts() {
@@ -633,7 +632,7 @@ fn recover4_guarded_batch_insert_enforces_tenant_and_id_contracts() {
     );
 }
 
-// (i) 対象ビヘイビア: TABLE-12・RLS-9（codex-review P1 指摘・PR #194）。
+// (i) 対象ビヘイビア: TABLE-12・RLS-9。
 // `tenant::verify_hits` は `(tenant_id, id)` の完全な行キーで照合する。
 // 3 テナント構成にするのが要点で、「可視な行（tenant-b の `Public` 行 id=1）と
 // 同じ `id` を持つ不可視行（tenant-c の `Private` 行 id=1）」由来のヒットは、
@@ -694,7 +693,7 @@ fn rls9_verify_hits_detects_an_invisible_row_sharing_an_id_with_a_visible_row() 
     assert!(matches!(err, TenantError::HitOutsideVisibleSet));
 }
 
-// (j) 対象ビヘイビア: TABLE-12・RLS-9（codex-review P1 指摘・PR #194）。
+// (j) 対象ビヘイビア: TABLE-12・RLS-9。
 // 検索結果 `SearchHit` は `(tenant_id, id)` で行を一意に解決でき、他テナントの
 // `Public` 行のヒットが同 id の自テナント行へ解決されない。
 #[test]

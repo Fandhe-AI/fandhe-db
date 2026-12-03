@@ -407,9 +407,7 @@ fn upsert_do_update_rejects_conflicting_value() {
 }
 
 /// 複数行 UPSERT のバッチ内で、いずれも既存行と衝突しない「新規挿入」同士
-/// （`DO UPDATE` 分岐を経由しない）が UNIQUE 列で衝突するケース（codex-review
-/// 指摘・Issue #905 PR レビュー: 単一行版・`DO UPDATE` 版・INSERT バッチ内衝突版の
-/// 結合テストは既存だったが、この組み合わせが欠けていた）。
+/// （`DO UPDATE` 分岐を経由しない）が UNIQUE 列で衝突するケース。
 /// 単一の検査点 `constraint::enforce_unique_keys_in_txn` は、書き込んだ行
 /// （`written_ids`）同士のキー衝突を第 1 段で検出するため、新規挿入行同士の
 /// バッチ内重複もここで拒否される。

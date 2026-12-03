@@ -1,27 +1,19 @@
 //! `benches/harness/tier.rs`（TASK-116。対象ビヘイビア: `docs/spec/04-behavior/
 //! query-planning.md` PLAN-4, PLAN-6, PLAN-7）の回帰テスト。
 //!
-//! `tier_latency_bench.rs` は時間依存・常駐 Ollama 前提のためこのテストからは
-//! 実行しない（`tests/c1_bench_accept.rs`・`tests/bench_accept.rs` と同様、実測
-//! タイマー・env に依存しない時間非依存の契約のみを `#[path]` で取り込み
-//! `cargo test`（`make ci` 対象）で検証する）。
+//! `tier_latency_bench.rs` は時間依存・常駐 Ollama 前提のため実行せず、実測タイマー・env に依存しない
+//! 時間非依存の契約のみを `#[path]` で取り込み `cargo test`（`make ci` 対象）で検証する
+//! （`tests/c1_bench_accept.rs`・`tests/bench_accept.rs` と同様）。
 //!
-//! `harness/tier.rs` 自体に `#[cfg(test)] mod tests` を置かない理由:
-//! `harness/*.rs` は `#[path]` 経由で bench クレート（`tier_latency_bench.rs`。
-//! `--test` フラグなしでコンパイル）とテストクレート（本ファイル）の双方に
-//! 取り込まれる。bench コンパイル時は `#[test]` 項目が丸ごと除去されるため、
-//! 同じ場所に `#[cfg(test)] mod tests { use super::*; ... }` を置くと
-//! `use super::*;` が unused import になり `-D warnings` で失敗する
-//! （`harness/ab.rs::median_ratio` のドキュメンテーションコメント参照。既存の
-//! 確立パターン）。そのため `tier.rs` の単体テストは本ファイルへ集約する。
+//! `harness/tier.rs` 自体に `#[cfg(test)] mod tests` を置かない理由: `harness/*.rs` は `#[path]` 経由で
+//! bench クレート（`--test` なしでコンパイル）とテストクレートの双方に取り込まれ、bench コンパイル時は
+//! `#[test]` 項目が除去されるため `use super::*;` が unused import になり `-D warnings` で失敗する
+//! （`harness/ab.rs::median_ratio` のドキュメンテーションコメント参照）。単体テストは本ファイルへ集約する。
 //!
-//! 加えて、計測用質問（[`harness::tier::DIALOGUE_QUESTION`]／
-//! [`harness::tier::PRECISION_QUESTION`]）が production の
-//! `engine::tiering::classify` で意図どおり Dialogue／HighPrecision へ分類される
-//! ことを固定する（PLAN-4 の「ティアを適用して実行する」前提の層 A 相当。計画
-//! 「実装ステップ 4」参照）。LLM 呼び出し・実測タイマーを一切使わない決定的な
-//! 回帰であり、`tier_latency_bench.rs` の routing 実証（設計方針 3）が正しい
-//! 前提の上で動作していることを保証する。
+//! 加えて、計測用質問（[`harness::tier::DIALOGUE_QUESTION`]／[`harness::tier::PRECISION_QUESTION`]）が
+//! production の `engine::tiering::classify` で Dialogue／HighPrecision へ分類されることを固定する
+//! （PLAN-4 の「ティアを適用して実行する」前提の層 A 相当）。LLM 呼び出し・実測タイマーを使わない決定的な
+//! 回帰であり、`tier_latency_bench.rs` の routing 実証が正しい前提の上で動くことを保証する。
 
 #[allow(dead_code)]
 #[path = "../benches/harness/mod.rs"]
@@ -219,8 +211,7 @@ fn judge_reports_invalid_response_ok_within_cap() {
     assert!(judgment.all_passed());
 }
 
-/// `invalid_response_ok` は `all_passed()` の AND 条件に含める（PR #329
-/// codex-review P2 対応・Issue #316）。実測経路では `run_fallible` が計測時点で
+/// `invalid_response_ok` は `all_passed()` の AND 条件に含める。実測経路では `run_fallible` が計測時点で
 /// 上限超過を先に検知し `BenchError::ExcludedTrialsExceeded` として判定到達前に
 /// 打ち切るため `judge` に上限超過状態が渡ることは無いが、`TierSamples` を
 /// 直接構築して `judge` を単独で呼び出す経路（本テスト）でも判定 API 自体が
@@ -251,9 +242,8 @@ fn parse_max_invalid_response_trials_rejects_empty_non_integer_and_negative() {
     assert!(parse_max_invalid_response_trials("1.5", "VAR").is_err());
 }
 
-// codex-review P2 指摘（PR #329・Issue #316）: 巨大値を許すと `run_fallible` の
-// 除外率ガードが事実上無効化されるため、固定上限ちょうどは受理・超過は拒否する
-// ことを固定する。
+// 巨大値を許すと `run_fallible` の除外率ガードが事実上無効化されるため、
+// 固定上限ちょうどは受理・超過は拒否することを固定する。
 #[test]
 fn parse_max_invalid_response_trials_accepts_cap_and_rejects_above_cap() {
     assert_eq!(

@@ -2962,6 +2962,21 @@ SCHEMA 配下に作れない引用符つきの予約語の表名（`tracked: #35
 | 実装する | (1) `resolve_creation_name` が `QuotedNull` を作成名として受け、内部キー `#<id>.<name>` へ書き換える（`collides_with_syntax_word` との兼ね合いを確かめる）。(2) 未修飾名の解決（`relation_positions`・DML の表名の読み取り）が引用つきの `QuotedNull` を表名として受ける。(3) DDL 済みの Tx の重ね見で同じ名前が解決できることを確かめる。(4) 引用つきの修飾名 `s."x"` の字句解析は別件で、扱うなら #3729 で切り出し方を決める。(5) 統合テストの読み飛ばしを外し、名前ごとに検証する。見積りは字句・解決で 4〜6h、テスト 2〜3h（未検証の見積り） |
 | 意図的な拒否にする | 根拠の案: fail-closed の `0A000` で黙って public へ作らず、他テナント・他 SCHEMA の存在情報も漏らさない。予約語の表名は実運用で稀で、public へは作れる（節 D で実測）。決めた場合は固定文言を設計記録へ書き、既存テストの `tracked: #3533` を `intentional:` へ切り替える（別 PR） |
 
+#### 決定（#3729。2026-12-03 オーナー）: 意図的な拒否（fail-closed）
+
+上の選択肢のうち「意図的な拒否にする」を採る。実装しない。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| 拒否する形 | 字句解析で `QuotedNull` になる引用符つきの名前（`"null"`・`"current_date"`・`"current_timestamp"` など）を、`search_path` の先頭が SCHEMA のときに未修飾の表名として作る `CREATE TABLE "null"`（autocommit・Tx 内とも） |
+| 対象外（別の構文制約） | 引用つきの修飾名 `CREATE TABLE s."null"` は字句解析を通らず、`require_creation_target` に届く前に拒否される。この決定の `0A000` の対象ではない（上の「実装する」案の (4) と同じく別件） |
+| SQLSTATE・固定文言 | `0A000`: `creating relations inside a schema is not supported for this statement`（`core.rs` の `require_creation_target`） |
+| PG17 との差 | PG17 は受理する（#3855・PR #3890 で実測）。本実装が厳しい側の意図的な差 |
+| 意図的である理由 | (1) 予約語を引用符で表名にする形は実運用でまれで、`public` へは作れる（節 D）。(2) 拒否は fail-closed で、`public` へ黙って作らず、他テナント・他 SCHEMA の存在情報も漏らさない。(3) 受理するには字句解析（`QuotedNull`）と未修飾名の解決を変える必要があり、他の経路へ波及しうる |
+| 変更する場合 | 受理に変えるかは別 Issue でオーナーが判断する。その際は上の「実装する」案の (1)〜(5) を使い、テストの注記を外して名前ごとに検証する |
+
+`quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl`（`sql80_txn_table_ddl.rs`）の注記は、この決定に合わせて `intentional: docs/design/explicit-transaction.md` へ付け替えた。
+
 実測にない記述は書いていない。docker を使えなかった項目は無い。
 
 ### 新しく起票した受け皿
@@ -3810,6 +3825,7 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - **確認に使ったテスト**: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（4 世界の文言の一致・絶対値・autocommit の拒否直後と各世界の ROLLBACK 後の列値（n・m）が実行前と一致すること。Tx 内の途中変更は ROLLBACK で隠れるため検証していない・許可された呼び出し位置 `SELECT f(1)` の受理の対照。注記 `tracked: #3729`）。既存の `routine_call_in_update_or_delete_after_ddl_is_rejected`（注記 `tracked: #3533`）は変えない。
 - **PG17 との差**: PG17 は UPDATE・DELETE の WHERE で SQL・PL/pgSQL 関数を呼べる（どの世界でも受理）。本実装は D5 により `0A000` で、DDL に依らない差である。実機照合は未実測（PG17 の既定の挙動からの見込み）。
 - **対象外**: 既存の固定の注記の付け替えと #3857 の改訂・close は、オーナーの判断の後に行う。受け皿は #3729。
+- **決定（2026-12-03・オーナー判断。#3729）**: 選択肢 (ii) 相当で、受理には変えず意図的な拒否として記録する。#3857 で `plpgsql-subset.md` D5 に決定を追記し、上記 2 テストの注記を `intentional: docs/design/plpgsql-subset.md` へ付け替えた。上の「#3857 には着手しない」「対象外」は決定前の記述である。
 
 ## #3851 の実装記録（CTAS の実行本体を共有 write txn 版と autocommit の包みに分ける。SQL-52・SQL-80・TASK-349 のポインタ。親 #3729）
 

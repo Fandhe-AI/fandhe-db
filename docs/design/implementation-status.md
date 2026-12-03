@@ -2614,6 +2614,14 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`search_path`・別セッションの DROP・判定順・3 テナント・残す拒否）。
 - 対象外: #3700・#3713・#3697・#3863。
 
+### Issue #3729: 引用符つき予約語の SCHEMA 配下の表名の拒否を意図的な拒否として記録
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「決定（#3729。2026-12-03 オーナー）」（SQL-80 のポインタ）。
+
+- `QuotedNull` になる名前（`"null"`・`"current_date"` など）を SCHEMA 配下の表名にする `CREATE TABLE` の `0A000` を、実装せず意図的な拒否（fail-closed。PG17 は受理）として確定した。
+- `sql80_txn_table_ddl.rs` の `quoted_reserved_word_table_names_resolve_to_the_earlier_path_table_after_ddl` の注記を `tracked: #3729` から `intentional:` へ付け替えた（テスト本体は不変）。
+- 対象外: なし。
+
 ### Issue #3823: `ALTER COLUMN TYPE` で `$n` の推論型が変わる文を Parse 時の型で再解析して受理する
 
 依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3823 の実装記録」（SQL-80 のポインタ。親 #3697）。
@@ -2640,3 +2648,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 追加: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`。実体メタ表と同じ型の組で、変更ログ・バックアップ・レプリカ・整合検査の型の組の一覧は変更なし）。読み取りは二値で fail-closed（欠落・破損・不一致はすべて無効）
 - 消去の結線: `delete_all_meta_with`・`write_context_entity_in_txn`・`drop_index_body`。論理ダンプの分類（`NOT_SCHEMA_TABLES`）に追加
 - 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+
+## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
+
+production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（ドキュメントとテストの注記のみ）。
+
+- 決定（2026-12-03・オーナー判断）: 受理には変えず意図的な拒否とする。`plpgsql-subset.md` D5 に、拒否する形・`0A000` と固定文言・理由・PG17 との差（PG17 は受理）・受理に変える場合は別 Issue でオーナー判断、を追記した。「既知の制限」の呼び出し位置の記述はこの決定を指す形に整えた。
+- 注記の付け替え: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_after_ddl_is_rejected`（`tracked: #3857`）と `routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（`tracked: #3729`）を `intentional: docs/design/plpgsql-subset.md` へ。テスト本体・アサーションは不変。同じ拒否を `tracked:` で固定するほかのテストは無い。
+- `explicit-transaction.md` の「#3852 の確認記録」に決定を追記した。

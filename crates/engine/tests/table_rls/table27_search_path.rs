@@ -686,8 +686,8 @@ fn with_two_tables(label: &str) -> (EngineCore, CleanupGuard, SessionState) {
     (core, g, s)
 }
 
-/// `TRUNCATE` の表リストでカンマに続く `ONLY` の対象表も参照ゲートに掛かる（codex P1。
-/// 未修飾の永続表 `b` を `42P01` にせず削除してはならない）。拒否された文は表の内容を変えない。
+/// `TRUNCATE` の表リストでカンマに続く `ONLY` の対象表も参照ゲートに掛かる（未修飾の永続表 `b` を `42P01` にせず
+/// 削除してはならない）。拒否された文は表の内容を変えない。
 #[test]
 fn truncate_list_only_target_is_gated() {
     let (core, _g, mut s) = with_two_tables("sp-trunc-only");
@@ -938,7 +938,7 @@ fn unqualified_reads_resolve_into_the_path_schema() {
 }
 
 /// 明示 Tx の `BEGIN` 後に別セッションが SCHEMA を改名・DROP しても、SCHEMA の ID 解決も存在判定と
-/// 同じスナップショットで行い、public へ誤って落ちない（Issue #3195 レビュー指摘）。
+/// 同じスナップショットで行い、public へ誤って落ちない。
 #[test]
 fn snapshot_txn_resolves_path_schema_from_the_begin_snapshot() {
     for ddl in ["ALTER SCHEMA q1 RENAME TO q9", "DROP SCHEMA q1 CASCADE"] {
@@ -976,7 +976,7 @@ fn snapshot_txn_resolves_path_schema_from_the_begin_snapshot() {
 }
 
 /// 明示 Tx の `BEGIN` 後に別セッションが SCHEMA を改名・DROP しても、`COPY` の未修飾名は `BEGIN` 時点の
-/// スナップショットで解決する。public の同名表（1 行）へは決して落ちない（Issue #3195 レビュー指摘・#3196）。
+/// スナップショットで解決する。public の同名表（1 行）へは決して落ちない。
 #[test]
 fn copy_in_txn_resolves_path_schema_from_the_begin_snapshot() {
     for ddl in ["ALTER SCHEMA q1 RENAME TO q9", "DROP SCHEMA q1 CASCADE"] {
@@ -1959,7 +1959,7 @@ fn extended_copy_bind_without_tenant_rejects_with_0a000_when_path_resolution_is_
     assert_eq!(e.wire_code(), "0A000");
 }
 
-/// Issue #3197（PR #3389 レビュー指摘）: 明示 Tx 内の準備済み `COPY TO` の再 Parse は、名前解決と同じく
+/// 明示 Tx 内の準備済み `COPY TO` の再 Parse は、名前解決と同じく
 /// `BEGIN` 時点のスナップショットで宛先を検証する。BEGIN 後に別接続が宛先を DROP しても再 Parse は失敗しない。
 #[test]
 fn extended_copy_reparse_in_txn_validates_against_the_begin_snapshot() {

@@ -142,6 +142,13 @@
 | トリガ関数の呼び出し口（#2228 の内部 API） | 受理。発火位置は #1720／#1721 が不変条件を満たす位置に置く |
 | `WHERE`・`ON`・`GROUP BY`・`HAVING`・`ORDER BY`・窓・`CHECK`・`DEFAULT`・式索引・部分索引・ビュー本文・NoSQL 表層 | `0A000`（拡大は別 Issue） |
 
+- **UPDATE・DELETE の `WHERE` のルーチン呼び出しは意図的に拒否する**（Issue #3857・#3852 の確認。SQL-80 のポインタ。親 #3729。2026-12-03 のオーナー判断）:
+  - 拒否する形: `UPDATE`・`DELETE` の `WHERE` に、SQL 関数・PL/pgSQL 関数の呼び出しを含む文。autocommit・DDL なしの Tx・DDL 済みの Tx のどれでも、束縛器（`sql::udf_call`）が同じ `0A000` で拒否し、本体は起動しない
+  - 固定文言: `0A000: feature not supported: calling a LANGUAGE sql or plpgsql function is not supported in this context`
+  - 意図的である理由: 本体は確定済みカタログと確定済みの権限・ポリシーを読む経路で動くため、DDL 済みの Tx では旧定義を読ませる境界の問題が出る（fail-closed の安全弁）。呼び出し位置の初版範囲（上の表の `0A000` 行）を広げない方針で、DDL 済みの Tx にだけ固有の欠落ではない
+  - PostgreSQL 17 との差: PG17 は UPDATE・DELETE の `WHERE` でも関数を呼べて受理する。本実装は意図的に受理しない差である
+  - 受理に変える場合は別 Issue でオーナーが判断する（autocommit を含む D5 の設計事項。write txn の読み口と権限・ポリシーの判定元の確認が要る）
+  - 固定するテスト: `sql80_txn_table_ddl.rs` の `routine_call_in_update_or_delete_after_ddl_is_rejected`・`routine_call_in_update_or_delete_where_matches_the_rejection_without_ddl`（注記は `intentional: docs/design/plpgsql-subset.md`）。確認記録は `explicit-transaction.md` の「#3852 の確認記録」
 - 純粋な式評価器（`udf_call::eval`）へ PL/pgSQL 呼び出しが届いた場合（配線漏れ）は内部
   エラーで fail-closed に拒否する
 
@@ -276,7 +283,7 @@ Issue #2227 で受理した（末尾の「Issue #2227 追記」節）。
   `42883` にする比較が暗黙変換で通りうる。#2226 で PostgreSQL と照合し、差が出る形は
   `CAST(... AS <型>)` で包む（許可リストが CAST を受理する位置）か表に記録する
 - 計画キャッシュなし（実行のたびに再解析）。最適化は別 Issue
-- 呼び出し位置の初版範囲（D5 の表の `0A000` 行）。拡大は別 Issue で追跡する
+- 呼び出し位置の初版範囲（D5 の表の `0A000` 行）。拡大は別 Issue で追跡する。ただし UPDATE・DELETE の `WHERE` は拡大の対象にせず、意図的な拒否とする決定（D5「UPDATE・DELETE の `WHERE` のルーチン呼び出しは意図的に拒否する」）に従う
 - 追跡対象（起票は別途承認が必要）: 呼び出し位置の拡大、`SELECT` への `USING OPERATION_ID`、
   `FOR ... IN EXECUTE`
 

@@ -1,24 +1,18 @@
 //! RLS-11（TASK-195。read-your-writes）の engine API 結合テスト。
 //!
-//! Issue #973（PR #977）で wire-server の認証導出点（`auth.rs::
-//! session_policy_context`）が返す `PolicyContext` の許可可視性を「`Public`
-//! のみ」から「`Public` ＋ 自テナントの `Private`」へ切り替えた。本ファイルは
-//! その契約を engine API（wire を経由しない `EngineCore` 直接呼び出し）の
-//! 側から 3 テナント × {同一セッション, 同一テナント別セッション, 他テナント}
-//! の行列として固定する。
+//! wire-server の認証導出点（`auth.rs::session_policy_context`）が返す `PolicyContext` の許可可視性は
+//! 「`Public` ＋ 自テナントの `Private`」である（Issue #973）。本ファイルはその契約を、wire を
+//! 経由しない `EngineCore` 直接呼び出しで 3 テナント × {同一セッション, 同一テナント別セッション,
+//! 他テナント} の行列として固定する。
 //!
-//! `session_ctx` は wire-server の認証導出点が返す形（`PolicyContext::
-//! with_visibilities(tenant, [Public, Private])`）を模したテスト側ヘルパー
-//! であり、engine の既定（[`PolicyContext::new`]。`Public` のみ）ではない
-//! ことに注意する。両者の違いそのものも
-//! [`engine_default_policy_context_still_hides_own_private_rows`] で固定する
-//! （#973「engine 既定は無変更」の機械検証）。
+//! `session_ctx` はその形（`PolicyContext::with_visibilities(tenant, [Public, Private])`）を
+//! 模したテスト側ヘルパーであり、engine の既定（[`PolicyContext::new`]。`Public` のみ）ではない。
+//! 両者の違いは [`engine_default_policy_context_still_hides_own_private_rows`] で固定する。
 //!
-//! 世代整合キャッシュ（`SqlArenaCache`〔#363〕・`SparseIndexCache`
-//! 〔#357〕・`VisibleBitmapCache`〔#478〕・`ScalarIndexCache`〔#473〕）が
-//! `INSERT` 後の再読み取りでも正しく失効することを、5 種の読み取り形状
-//! （dense ORDER BY・hybrid ORDER BY・bare scan・COUNT(*)・WHERE 付き
-//! dense ORDER BY）でウォームしたうえで検証する。
+//! 世代整合キャッシュ（`SqlArenaCache`・`SparseIndexCache`・`VisibleBitmapCache`・
+//! `ScalarIndexCache`）が `INSERT` 後の再読み取りでも正しく失効することを、5 種の読み取り形状
+//! （dense ORDER BY・hybrid ORDER BY・bare scan・COUNT(*)・WHERE 付き dense ORDER BY）で
+//! ウォームしたうえで検証する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;

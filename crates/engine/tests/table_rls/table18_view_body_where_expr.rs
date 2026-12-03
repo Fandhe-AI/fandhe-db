@@ -860,7 +860,7 @@ fn rename_keeps_tenant_boundary_for_or_body() {
     }
 }
 /// 本文の `OR TRUE`（空の AND 枝）が保存時往復検証を通り、全行を返すビューとして作成できる
-/// （Issue #3238 のレビュー指摘。描画が `(n = 1 OR )` にならない）。
+/// （Issue #3238。描画が `(n = 1 OR )` にならない）。
 #[test]
 fn body_or_true_creates_and_returns_all_rows() {
     let (core, _g) = open_core("view-where-expr-or-true", false);

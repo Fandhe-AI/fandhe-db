@@ -1,25 +1,16 @@
-//! Issue #479: `sql::visible_cache::VisibleBitmapCache`（Issue #478）の
-//! 非漏えいを **対照 DB（オラクル）方式** で固定する。`tests/sql_visible_cache.rs`
-//! の `cache_key_never_leaks_across_tenants` は `COUNT(*)` の件数のみ・単一
-//! シナリオで非漏えいを確認しているが、本ファイルは
-//! `SUM`/`AVG`/`MIN`/`MAX(id)`（他テナントの 1 行が混入するだけで値が変わる
-//! 集計）・複数文脈の交互ホット状態・失効後・セッション経由（wire の入口）
-//! まで、「その文脈で不可視な行が物理的に存在しない DB」との結果一致を
-//! 機械検証する（`tests/sparse_cache_recall.rs` の統計縮約オラクルと同じ
-//! 流儀）。
+//! `sql::visible_cache::VisibleBitmapCache` の非漏えいを **対照 DB（オラクル）方式** で固定する（Issue #479）。
+//! `tests/sql_visible_cache.rs` の `cache_key_never_leaks_across_tenants` は `COUNT(*)` のみ・単一シナリオだが、
+//! 本ファイルは `SUM`/`AVG`/`MIN`/`MAX(id)`（他テナントの 1 行が混入するだけで値が変わる集計）・複数文脈の
+//! 交互ホット状態・失効後・セッション経由（wire の入口）まで、「その文脈で不可視な行が物理的に存在しない DB」
+//! との結果一致を機械検証する（`tests/sparse_cache_recall.rs` の統計縮約オラクルと同じ流儀）。
 //!
-//! 非 vacuous ガード: cold 呼び出しは新規 `EngineCore`（空キャッシュ）で
-//! `misses` が +1 することを、hot 呼び出しは同一 `EngineCore` の 2 回目で
-//! `hits` が +1 することをそれぞれ確認してから対照 DB と突き合わせる
-//! （ミス経路への空振りで非漏えいが「たまたま」通ってしまうのを防ぐ。
-//! `tests/sql_visible_cache.rs::id_aggregates_match_between_cold_and_hot_cache`
-//! の codex-review 指摘対応を踏襲）。
+//! 非 vacuous ガード: cold 呼び出しは新規 `EngineCore`（空キャッシュ）で `misses` が +1、hot 呼び出しは
+//! 同一 `EngineCore` の 2 回目で `hits` が +1 することを確認してから対照 DB と突き合わせる
+//! （ミス経路への空振りで非漏えいが「たまたま」通るのを防ぐ）。
 //!
-//! `AVG(id)` は `Accumulator::IdAvg`（`sql/aggregate.rs`）が `u64` の厳密な
-//! 総和を保持し、`finish()` で 1 回だけ `sum as f64 / count as f64` を計算する
-//! （途中を f64 で逐次加算しない）ため、可視 `id` を観測する順序に関わらず
-//! 得られる `f64` はビット一致する。対照 DB 側でも同じ可視 `id` 集合を観測する
-//! ため、本ファイルの比較は近似ではなく `assert_eq!` の完全一致で行う。
+//! `AVG(id)` は `Accumulator::IdAvg`（`sql/aggregate.rs`）が `u64` の厳密な総和を保持し、`finish()` で
+//! 1 回だけ `sum as f64 / count as f64` を計算する（途中を f64 で逐次加算しない）ため、可視 `id` の観測順に
+//! 関わらず `f64` はビット一致する。対照 DB 側も同じ可視 `id` 集合を観測するので、比較は `assert_eq!` の完全一致で行う。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
