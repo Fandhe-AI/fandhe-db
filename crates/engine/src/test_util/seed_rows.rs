@@ -1,20 +1,17 @@
-//! 結合テスト専用のシード投入ヘルパー（codex-review P0 指摘・PR #194 の後続整理）。
+//! 結合テスト専用のシード投入ヘルパー。
 //!
-//! 背景: `Storage::insert_rows_into_table`（テナント境界チェックを持たない生の
-//! バッチ書き込み）を `pub(crate)` 化したのに伴い、結合テストのシードは
-//! `engine::tenant::insert_rows`（`PolicyContext` 必須のガード付きバッチ API）へ
-//! 移行した。ガード付き API は 1 バッチ内のテナント混在を `Forbidden` で拒否するため、
-//! 複数テナントのコーパスを投入するテストはテナント単位に分割する必要がある。
-//! その分割処理が 4 本の結合テストへ同一のまま複製されていたため、本ファイルへ
-//! 一本化する（`temp_db.rs` と同じ整理方針。Issue #173・Bugbot Low 指摘）。
+//! `Storage::insert_rows_into_table`（テナント境界チェックを持たない生のバッチ書き込み）は
+//! `pub(crate)` のため、結合テストのシードは `engine::tenant::insert_rows`（`PolicyContext` 必須の
+//! ガード付きバッチ API）で行う。ガード付き API は 1 バッチ内のテナント混在を `Forbidden` で拒否する
+//! ので、複数テナントのコーパスを投入するテストはテナント単位に分割する必要がある。その分割処理を
+//! 結合テスト間で共有するため本ファイルに置く。
 //!
 //! 呼び出し文脈: 結合テスト（`tests/*.rs`）から
 //! `#[path = "../src/test_util/seed_rows.rs"] mod seed_rows;` で取り込む。この取り込み
 //! 方式では `crate::` がテストバイナリ自身を指すため、本ファイルは `crate::` を
 //! 一切参照せず、公開 API（`engine::…`）だけに依存する（`temp_db.rs` が `std` のみに
-//! 依存するのと同じ制約への対応）。そのため本ファイルは `lib.rs` の
-//! `#[cfg(test)] mod test_util` へは登録せず（クレート内から `engine::` は解決できない）、
-//! 結合テストからの `#[path]` 取り込み専用とする。
+//! 依存するのと同じ制約）。そのため `lib.rs` の `#[cfg(test)] mod test_util` へは登録せず
+//! （クレート内から `engine::` は解決できない）、結合テストからの `#[path]` 取り込み専用とする。
 #![allow(dead_code)]
 
 use engine::policy::PolicyContext;

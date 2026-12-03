@@ -133,8 +133,8 @@ const ALLOWLIST: &[(&str, u32)] = &[
     ("storage/change_log.rs", 1973), // Issue #3709（ROLLBACK TO の取り込み状態の復元。+113 行）で追随（旧: 1876）。 Issue #3639（候補の要素数の数え方を 1 か所へ。-7 行）で追随（旧: 1883）。 Issue #3639（符号化後の大きさでの表現選択・取り消した表名の上限・大きさ計算の共有。+137 行）で追随（旧: 1746）。 Issue #3639（取り消した表の判定を後段へ回す。+14 行）で追随（旧: 1732）。 Issue #3639（要素数の数え直し。+4 行）で追随（旧: 1728）。 Issue #3639（全行記録の代替判定の追加。+105 行）で追随（旧: 1623）。 Issue #3639（基底にも最終にも無いキーを除く読み取りの呼び出し。+6 行）で追随（旧: 1617）。 Issue #3622（表イベントの水位の関数追加。+14 行）で追随（旧: 1603）。 Issue #3132（promote の mod 宣言。+1 行）で追随（旧: 1602）。 Issue #3100 の mod 宣言追加で追随（旧: 1601）。 Issue #2176・Issue #2245 の mod 宣言追加で追随（旧: 1597）。Issue #3091 のテスト fixture 追加で追随（旧: 1582）
     ("storage/change_log.rs", 1981), // Issue #3709 で追随（旧: 1884）。 Issue #3639 で追随（旧: 1891）。 Issue #3639 で追随（旧: 1754）。 Issue #3639 で追随（旧: 1740）。 Issue #3639 で追随（旧: 1736）。 Issue #3639 で追随（旧: 1631）。 Issue #3639 で追随（旧: 1625）。 Issue #3622 で追随（旧: 1611）。 Issue #3132 で追随（旧: 1610）。 Issue #3100 で追随（旧: 1609）。 Issue #2176（+1）・Issue #2245 で追随（旧: 1605）。Issue #3091 で追随（旧: 1590）
     ("recovery/panic_hook.rs", 376),
-    ("txn.rs", 211),
-    ("txn.rs", 388),
+    ("txn.rs", 203),
+    ("txn.rs", 340),
     // `Storage::create_enum_type`（TABLE-14・TASK-198、Issue #890）: 新規
     // ENUM 型の登録は [`ENUM_TYPES_TABLE`]（`catalog.rs`）のみを書き、
     // `CATALOG_TABLE`／`user_rows/{table_name}` のいずれにも触れない。新規
@@ -565,7 +565,7 @@ const ALLOWLIST: &[(&str, u32)] = &[
     // 文（`sql/partitioned.rs::execute_cancel`）の 2 箇所。
     // Issue #1544（`Kind::Update` への `set_exprs` 追加）で行が移動したための追随（旧: 254）。
     // Issue #2072（実行時間上限の停止原因追加。+10／+14 行）の行追加で移動（旧: 304／340）。
-    ("tenant/partitioned_dml.rs", 325),
+    ("tenant/partitioned_dml.rs", 289),
     ("sql/partitioned.rs", 347),
     // `tenant::WriteTarget::with_txn`（SQL-31・TASK-221。`insert_row_unchecked`・
     // `insert_rows_unchecked`・`insert_typed_row_unchecked`・

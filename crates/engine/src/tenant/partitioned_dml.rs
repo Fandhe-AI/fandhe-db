@@ -1,59 +1,23 @@
-//! 述語形 `UPDATE`／`DELETE ... WHERE` の分割実行器（Issue #1128。ポインタ:
-//! ADR `docs/design/partitioned-dml.md` §4・§5・§6・§7・§8・§15.2、
-//! `docs/spec/04-behavior/recovery.md` RECOVER-11・RECOVER-12、RLS-9・RLS-10、
-//! TABLE-3、INDEX-4、ERR-1・ERR-2・ERR-4）。
+//! 述語形 `UPDATE`／`DELETE ... WHERE` の分割実行器（ADR `docs/design/partitioned-dml.md`、
+//! RECOVER-11・RECOVER-12、RLS-9・RLS-10、TABLE-3、INDEX-4、ERR-1・ERR-2・ERR-4）。
+//! キー順のカーソルで範囲を区切り、チャンクごとに writer gate を取り直して commit する非原子の実行器。
+//! 各チャンクは 1 トランザクションで、台帳照合（同じ `operation_id` の台帳エントリがあれば `22023`
+//! で停止）→ テナント所有かつ可視の閉区間の走査と述語再評価 → 適用・UNIQUE 索引・FK 即時検査
+//! （`apply_predicate_*_in_txn`）→ 影響 1 行以上ならテーブル世代の bump → ジョブ記録の保存と commit。
 //!
-//! 既存の 1 文 1 トランザクション実行（[`super::delete_rows_where_unchecked`]・
-//! [`super::update_rows_where_unchecked`]）とは別に、キー順のカーソルで対象範囲を
-//! 区切り、**チャンクごとに** writer gate を取り直して commit する非原子の実行器を
-//! 提供する。各チャンクは 1 トランザクションで次をすべて行う。
-//!
-//! 1. 台帳照合（走査の前。同じ `operation_id` の台帳エントリがあれば `22023` で停止）
-//! 2. テナント所有かつ可視の閉区間での走査と、その時点の行内容での述語再評価
-//! 3. 適用・UNIQUE 索引・FK 即時検査（原子経路と共有する適用段。`apply_predicate_*_in_txn`）
-//! 4. 影響 1 行以上ならテーブル世代の bump
-//! 5. ジョブ記録（カーソル・累計件数。[`crate::recovery::partitioned_job`]）の保存と commit
-//!
-//! # 呼び出し元・呼び出し先の文脈
-//!
-//! - 呼び出し元: `EngineCore`（`core.rs`）の述語形 `UPDATE`／`DELETE ... PARTITIONED`
-//!   実行 form（Issue #1129）。入口は autocommit 専用の `&Storage` を取り、
-//!   [`super::WriteTarget`] は取らない（明示トランザクション内での分割実行を型で不可能に
-//!   する。トランザクション内・複数文メッセージ内の指定は SQL 表層が `25001` で拒否）。
-//!   停止原因のエラーコード写像は `sql::partitioned::map_partitioned_failure`。
-//! - 呼び出し先: [`crate::storage::Storage::begin_partitioned_chunk_txn`]（通常の書き込みを
-//!   優先する writer gate 取得）、`recovery::partitioned_job`（登録簿・ジョブ記録）、
-//!   `recovery::ledger::lookup_in_write_txn`（台帳照合）。
-//!
-//! # 不変条件
-//!
-//! - 走査はテナントの閉区間 `(tenant, RowId::MIN)..=(tenant, RowId::MAX)`（物理 rowid の閉区間）に限り、キーのテナントが
-//!   変わったら打ち切る（他テナント領域のキー・値は読まない。RLS-9・RLS-10）。
-//! - 走査行数は自テナントの行だけで数える（他テナントの行数が応答に表れない）。
-//! - 1 チャンクの走査予算はハード上限以下で、ジョブ全体には課さない（`--max-scanned-rows` と非連動）。
-//! - writer 保持時間の上限（`max_writer_hold`）は**行境界での打ち切り判定**であり、
-//!   走査の各行の後と適用の各行の前にだけ時計を見る。上限を超えて保持し得るのは、
-//!   最後に判定を通過した 1 行の適用（UNIQUE 索引・FK 即時検査を含む）と、世代 bump・
-//!   ジョブ記録の保存・commit（いずれも行数に比例しない固定段）だけで、時計では中断
-//!   できない（redb の書き込みは途中で打ち切ると不整合になるため、段の途中では切らない）。
-//!   通常の書き込みの待ちは「上限 × 2 ＋ この非中断段の所要」で見積もる（ADR §15.2）。
-//! - チャンク間隔（`chunk_interval`。SQL-77、Issue #2071）の待機は、チャンクの commit（または
-//!   空振りチャンクの txn 破棄）の後・次チャンク開始前にだけ置く。最初のチャンクの前と最後の
-//!   チャンクの後では待たない。待機中は write txn と writer permit を保持せず（通常の書き込みが
-//!   取れる）、`max_writer_hold` の計測にも含まれない。一方で登録簿の登録（`JobGuard`）は保持し、
-//!   `SHOW` は `running` のまま・同時実行数の枠も占有する。待機は `CHUNK_INTERVAL_POLL_SLICE`
-//!   刻みで取り消しと文の期限を確認し（反映遅れは高々 1 刻み）、待機時間は文の期限の経過に含める。
-//!   新しい停止原因は設けず、既存の `CancelRequested`・`DeadlineExceeded` を再利用する。
-//! - 実行時間の上限（`max_run_time`。SQL-77 (3)、Issue #2072）は 1 回の実行にかかり（再送で 0 から
-//!   数え直す）、0（既定）なら時計も読まない。判定はチャンクの write txn 内の記録段の前で、
-//!   `経過 + chunk_interval >= 上限` なら**そのチャンクを commit したうえで**止める（実行中の
-//!   チャンクは打ち切らず、最初のチャンクは必ず実行する）。走査し尽くしたチャンクは上限より
-//!   完了を優先する。記録がなく変更 0 件でも再開用の `Running` を作る（唯一の例外）。止める際は
-//!   `chunk_interval` を待たない。取り消し・文の期限の確認は上限停止より先に評価される。
-//! - どの段で失敗しても write txn は commit せず drop（abort）する。停止原因と一緒に
-//!   返す `committed_total` は commit 済みのチャンクの累計だけを表す。
-//! - 失敗は fail-closed。ジョブ記録とメモリ上の状態の不一致は `XX000` 相当で止める。
-//! - メッセージにテナント・テーブル・`operation_id`・行内容を含めない。
+//! - 呼び出し元: `EngineCore` の述語形 `UPDATE`／`DELETE ... PARTITIONED`。入口は autocommit 専用の
+//!   `&Storage` を取り [`super::WriteTarget`] は取らない（明示 txn 内の分割実行を型で不可能にする）。
+//! - 走査はテナントの閉区間 `(tenant, RowId::MIN)..=(tenant, RowId::MAX)` に限り、キーのテナントが
+//!   変わったら打ち切る。行数も自テナントの行だけで数える（RLS-9・RLS-10）。走査予算は
+//!   1 チャンクごとのハード上限で、ジョブ全体には課さない。
+//! - `max_writer_hold` は行境界の打ち切り判定。超えて保持し得るのは、最後に通過した 1 行の適用と、
+//!   世代 bump・ジョブ記録・commit の固定段だけ（段の途中では切らない。ADR §15.2）。
+//! - `chunk_interval` の待機は commit 後・次チャンク前だけで、write txn と writer permit は保持しない
+//!   （登録簿の登録は保持）。取り消しと文の期限は `CHUNK_INTERVAL_POLL_SLICE` 刻みで確認する。
+//! - `max_run_time`（0 なら無効）: 記録段の前で `経過 + chunk_interval >= 上限` ならそのチャンクを
+//!   commit して止める（最初のチャンクは必ず実行。走査し尽くしたチャンクは完了を優先）。
+//! - 失敗は fail-closed。write txn は commit せず drop し、`committed_total` は commit 済みの累計だけ。
+//!   メッセージにテナント・テーブル・`operation_id`・行内容を含めない。
 
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};

@@ -1,30 +1,23 @@
-//! BEFORE・AFTER ROW UPDATE／DELETE トリガ付きの行書き込み（TABLE-45・Issue #1725）。
+//! BEFORE・AFTER ROW UPDATE／DELETE トリガ付きの行書き込み（TABLE-45）。
 //!
 //! `tenant.rs` の述語形・結合形・id 指定形の UPDATE／DELETE が、スキーマ取得・台帳照合・候補の列挙・
-//! 上限判定までを従来どおり済ませた後、**該当イベントのトリガがある表に限って**適用段をこのモジュールへ
-//! 差し替える。トリガの無い表は従来の適用段のままでバイト不変。従来の適用段は候補ループの間ずっと
-//! 行ストアの可変ハンドルを開いているため、BEFORE を「redb の表ハンドルを 1 つも開かずに」呼ぶ契約
-//! （実行モデルの D5）を満たせず、別の行ごとループへ差し替える形を採る。
+//! 上限判定を済ませた後、**該当イベントのトリガがある表に限って**適用段をこのモジュールへ差し替える
+//! （通常の適用段は候補ループ中ずっと行ストアの可変ハンドルを開き、BEFORE を「redb の表ハンドルを
+//! 1 つも開かずに」呼ぶ契約（実行モデルの D5）を満たせないため）。
 //!
 //! 行ごとの順序（PostgreSQL と同じ: BEFORE → 書き込み。制約検査は全行の後）:
 //! 1. 割り込み（`57014`）を確認し、行ストアを読んで OLD を得る（ハンドルを閉じる）
-//! 2. UPDATE は `SET` を適用した NEW の候補を作る。表ハンドルを開かずに BEFORE を名前のバイト順に連鎖し、
+//! 2. UPDATE は `SET` を適用した NEW の候補を作り、表ハンドルを開かずに BEFORE を名前のバイト順に連鎖する。
 //!    `NULL` 返却ならその行は書かない（影響行数にも AFTER にも数えない）。DELETE は `NULL` で削除をやめる
 //! 3. UPDATE は最終 NEW を検査・encode して書く（可視性・行キーは既存行のまま）。DELETE は行を消す
-//! 4. 全行の後に制約検査・FK（参照元側・参照先側）を 1 回ずつ行い、そのあと AFTER ROW を
-//!    変更の順 × トリガ名のバイト順で発火する（戻り値は無視。実行モデルの D3）
+//! 4. 全行の後に制約検査・FK（参照元側・参照先側）を 1 回ずつ行い、AFTER ROW を変更の順 × トリガ名の
+//!    バイト順で発火する（戻り値は無視。D3）。AFTER の失敗は文全体の失敗で、行・台帳・索引は残らない
 //!
-//! 参照アクションが書き換える子表の ROW トリガは、参照先側の FK 検査の段で子行ごとに発火する
-//! （Issue #3284。`constraint::referential_triggers`。子の AFTER は連鎖・事後検証の後、親の AFTER より先）。
-//!
-//! BEFORE が主キー・UNIQUE 列を書き換えうるため、BEFORE UPDATE トリガがある表では参照先側の FK 検査を
-//! 全列を更新済みとして行う（fail-closed）。AFTER の失敗は文全体の失敗で、呼び出し元の txn が commit
-//! されないため行・トリガの書いた行・台帳・索引はいずれも残らない。トリガが書いた表の遅延 FK は
-//! [`super::trigger_insert`] と同じ規則で扱う。エラーは `TenantWriteError`（トリガ由来は `TriggerFailed`）。
-//!
-//! `RETURNING`（Issue #3192）: 適用段は行ごとのループの中で、書いた最終 NEW（UPDATE）・削除前の値（DELETE）を
-//! 呼び出し元の投影コールバックへ commit 前に渡す（`NULL` 返却でスキップした行は渡さない）。結合形は
-//! `RETURNING` を渡さない（`0A000` のまま）。
+//! 参照アクションが書き換える子表の ROW トリガは、参照先側の FK 検査の段で子行ごとに発火し、子の AFTER は
+//! 親の AFTER より先（`constraint::referential_triggers`）。BEFORE UPDATE が主キー・UNIQUE 列を書き換え
+//! うるため、BEFORE UPDATE トリガがある表では参照先側の FK 検査を全列更新済みとして行う（fail-closed）。
+//! トリガが書いた表の遅延 FK は [`super::trigger_insert`] と同じ規則。`RETURNING` は書いた最終 NEW
+//! （UPDATE）・削除前の値（DELETE）を commit 前に投影へ渡す。エラーは `TenantWriteError`（トリガ由来は `TriggerFailed`）。
 
 use crate::storage::change_log::CaptureWriteTxn as _;
 use redb::ReadableTable;
