@@ -275,6 +275,7 @@ fn committed_dml_is_visible_after_commit_with_absolute_values() {
 
 /// `current_schema()`・`current_schemas()` は確定済みの古い答えを返さず固定文言の `0A000`（Tx は `Failed`）。
 /// 文言は名前・存在を含まない。
+// tracked: #3700
 #[test]
 fn current_schema_functions_are_rejected_with_the_fixed_text() {
     for sql in [
