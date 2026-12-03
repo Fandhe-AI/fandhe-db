@@ -129,6 +129,7 @@ fn storage_tables_are_classified_and_unknown_ones_fail_closed() {
         "key_index/t/i",
         "key_index_rev/t/i",
         "matview_rows/m",
+        "matview_unique_validity",
         "op_ledger",
         "restore_generation",
     ] {

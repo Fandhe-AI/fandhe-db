@@ -2643,6 +2643,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
 - 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。
 
+**Issue #3858（feat(engine): matview の UNIQUE 索引について文脈ごとの一意性の有効性を永続状態として保持する。親 #3730。TABLE-42 のポインタ。詳細は [create-view.md](create-view.md) の「一意性の有効性の状態（#3858）」）**: 依存・`unsafe`・公開 API・CI 構成は無変更。本番の挙動は不変（状態を書く本番経路は #3862、読む経路は #3864）。
+
+- 追加: 別表 `matview_unique_validity`（`catalog/materialized/unique_validity.rs`。実体メタ表と同じ型の組で、変更ログ・バックアップ・レプリカ・整合検査の型の組の一覧は変更なし）。読み取りは二値で fail-closed（欠落・破損・不一致はすべて無効）
+- 消去の結線: `delete_all_meta_with`・`write_context_entity_in_txn`・`drop_index_body`。論理ダンプの分類（`NOT_SCHEMA_TABLES`）に追加
+- 対象外: 本番で有効を記録する経路は #3862、適格判定での読み取りは #3864、`CREATE UNIQUE INDEX` の走査を実行者の文脈に限る変更は #3865、3 テナントの越境の通しの固定と監査は #3866、世代導入時の状態の世代化は #3632 の実装 Issue（未起票）。
+
 ## Issue #3857（UPDATE・DELETE の WHERE のルーチン呼び出しの拒否を意図的な拒否として記録する。SQL-80 のポインタ。親 #3729）
 
 production コード・依存・`unsafe`・公開 API・CI 構成の変更なし（ドキュメントとテストの注記のみ）。

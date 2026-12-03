@@ -18482,6 +18482,12 @@ impl Storage {
             return Err(CatalogError::IndexNotFound(name.to_string()));
         };
         delete_gin_index_table_in_txn(write_txn, &def)?;
+        // matview の索引に紐づく文脈ごとの一意性の有効性を、宣言の削除と同じ txn で全文脈から外す（Issue #3858）。
+        if materialized_view_exists_in_txn(write_txn, &def.table)? {
+            materialized::unique_validity::remove_index_unique_validity_in_txn(
+                write_txn, &def.table, &def.name,
+            )?;
+        }
         // matview の索引宣言（Issue #1667）は表の UNIQUE 制約を持たないので外す制約が無い。
         if def.unique && !materialized_view_exists_in_txn(write_txn, &def.table)? {
             if def.has_expressions() || def.has_predicate() {

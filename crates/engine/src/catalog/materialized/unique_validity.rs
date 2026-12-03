@@ -1,0 +1,332 @@
+//! matview の UNIQUE 索引について、文脈ごとの一意性の有効性を保持する永続状態（TABLE-42。Issue #3858）。
+//!
+//! 役割: 索引宣言（`INDEX_CATALOG_TABLE`。全文脈で共有）と実体（文脈ごと）の間にある「この文脈の実体は、
+//! この UNIQUE 索引で一意性を確かめ済みか」の印を、別表 [`MATVIEW_UNIQUE_VALIDITY_TABLE`] に持つ。
+//! 親モジュール（`materialized.rs`）の実体の書き込み・全削除と、`catalog.rs` の `drop_index_body` が消去を結線し、
+//! 将来の実体化・REFRESH・`CREATE UNIQUE INDEX`（#3862）が [`mark_unique_valid_in_txn`] で書き、
+//! `REFRESH ... CONCURRENTLY` の適格判定（#3864）が [`read_unique_validity`] で読む。本モジュールは部品だけで、
+//! 本番で「有効」を書く経路・読む経路はまだ無い（挙動は不変）。
+//!
+//! 保存形式: キーは実体メタ表と同じ (matview 名, [`ContextKey`] のバイト列)。値は v1 の
+//! `[版 u8][件数 u32][各: 索引名 str, 列数 u32, 列名 str × 列数]`。載せるのは「有効」のエントリだけで、
+//! 無効は欠落で表す。
+//!
+//! fail-closed（P0）: 読み取りは、表・エントリ・実体メタの欠落、decode 不能、宣言との列リスト不一致、
+//! 適格でない宣言のすべてを [`UniqueValidity::Invalid`] と読む。`Err` は redb の I/O エラーだけ。
+//! 書き込み・消去はすべて呼び出し元の write txn 内で行い、commit と世代の bump は呼び出し元が担う。
+//!
+//! テナント境界（P0）: 読み書きは渡された [`ContextKey`] への点 `get`／`insert`／`remove` だけで、
+//! 他文脈のキーに触れない。全文脈を走査するのは消去（DROP INDEX・DROP・実体の全削除）だけで、値を外へ返さない。
+//! エラー文言は固定の英語で、テナント・索引名・件数を含めない。
+
+use std::collections::BTreeMap;
+
+use redb::{ReadableTable, TableDefinition};
+
+use super::{
+    corrupt, decode_index_def, push_count, push_str, ContextKey, Reader, MATVIEW_ENTITY_META_TABLE,
+    MAX_COLUMN_COUNT, MAX_IDENTIFIER_LEN, MAX_MATVIEW_CONTEXTS, MAX_RELATION_KEY_LEN,
+    MAX_UNIQUE_CONSTRAINTS,
+};
+use crate::catalog::{CatalogError, IndexDef, IndexKind, Result, INDEX_CATALOG_TABLE};
+use crate::storage::change_log::CaptureWriteTxn as _;
+use crate::storage::read_source::ReadSource;
+
+/// 一意性の有効性の表。キーは (matview 名, [`ContextKey`] のバイト列)。値は [`encode_entries`] の blob。
+/// 型の組は実体メタ表と同じなので、変更ログ・バックアップ・レプリカ・整合検査の既存の型の組の一覧が
+/// そのまま通る（`storage/table_image.rs` の `SHAPES` は変えない）。
+const MATVIEW_UNIQUE_VALIDITY_TABLE: TableDefinition<(&str, &[u8]), &[u8]> =
+    TableDefinition::new("matview_unique_validity");
+
+/// 値の版。
+const VALIDITY_FORMAT_VERSION: u8 = 1;
+
+/// 文脈 × UNIQUE 索引の一意性の有効性（二値）。
+#[cfg_attr(not(test), allow(dead_code))] // 読み取り側は #3864 が結線する。それまではテストだけが使う
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UniqueValidity {
+    /// 完全に decode でき、宣言と一致し、実体メタもある。
+    Valid,
+    /// それ以外のすべて（fail-closed）。
+    Invalid,
+}
+
+/// 索引名 → 列リスト（有効なエントリ）。
+type Entries = BTreeMap<String, Vec<String>>;
+
+fn encode_entries(entries: &Entries) -> Result<Vec<u8>> {
+    let mut out = vec![VALIDITY_FORMAT_VERSION];
+    push_count(&mut out, entries.len())?;
+    for (index, columns) in entries {
+        push_str(&mut out, index)?;
+        push_count(&mut out, columns.len())?;
+        for column in columns {
+            push_str(&mut out, column)?;
+        }
+    }
+    Ok(out)
+}
+
+/// 値を decode する。件数・長さは確保の前に上限検査し、版違い・途中切れ・末尾の余り・不正な UTF-8 は `Err`。
+fn decode_entries(bytes: &[u8]) -> Result<Entries> {
+    let mut reader = Reader { bytes, offset: 0 };
+    if reader.u8()? != VALIDITY_FORMAT_VERSION {
+        return Err(corrupt("unknown unique validity version"));
+    }
+    let count = reader.count(MAX_UNIQUE_CONSTRAINTS)?;
+    let mut out = Entries::new();
+    for _ in 0..count {
+        let index = reader.string(MAX_RELATION_KEY_LEN)?;
+        let n = reader.count(MAX_COLUMN_COUNT)?;
+        let mut columns = Vec::with_capacity(n);
+        for _ in 0..n {
+            columns.push(reader.string(MAX_IDENTIFIER_LEN)?);
+        }
+        if out.insert(index, columns).is_some() {
+            return Err(corrupt("duplicate unique validity entry"));
+        }
+    }
+    if reader.offset != bytes.len() {
+        return Err(corrupt("trailing bytes in unique validity"));
+    }
+    Ok(out)
+}
+
+/// 状態の表があるかを、表を作らずに判定する。
+fn table_exists<S: ReadSource>(src: &S) -> Result<bool> {
+    match src.open_table(MATVIEW_UNIQUE_VALIDITY_TABLE) {
+        Ok(_) => Ok(true),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 同じ文脈の実体メタがあるか（点 `get` で存在だけを見る。decode はしない）。
+fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> Result<bool> {
+    match src.open_table(MATVIEW_ENTITY_META_TABLE) {
+        Ok(t) => Ok(t.get((name, key.as_bytes()))?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 宣言が「UNIQUE・スカラー・述語なし・式なし」か。
+fn is_eligible_declaration(def: &IndexDef) -> bool {
+    def.unique
+        && !def.has_predicate()
+        && !def.has_expressions()
+        && matches!(def.kind, IndexKind::Scalar)
+}
+
+/// `def`（matview `def.table` の索引宣言）が、`key` の文脈で一意性を確かめ済みかを返す。
+/// `Valid` は 3 条件がすべて成り立つときだけ: 宣言が適格、その文脈の実体メタがある、状態が完全に
+/// decode でき同名のエントリの列リストが宣言と完全一致する。それ以外は `Ok(Invalid)`。
+/// `Err` は redb の I/O エラーだけ。
+#[cfg_attr(not(test), allow(dead_code))] // #3864 が結線する。それまではテストだけが呼ぶ
+pub(crate) fn read_unique_validity<S: ReadSource>(
+    src: &S,
+    def: &IndexDef,
+    key: &ContextKey,
+) -> Result<UniqueValidity> {
+    if !is_eligible_declaration(def) || !entity_meta_exists(src, &def.table, key)? {
+        return Ok(UniqueValidity::Invalid);
+    }
+    let table = match src.open_table(MATVIEW_UNIQUE_VALIDITY_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(UniqueValidity::Invalid),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(guard) = table.get((def.table.as_str(), key.as_bytes()))? else {
+        return Ok(UniqueValidity::Invalid);
+    };
+    let Ok(entries) = decode_entries(guard.value()) else {
+        return Ok(UniqueValidity::Invalid);
+    };
+    Ok(match entries.get(&def.name) {
+        Some(columns) if *columns == def.columns => UniqueValidity::Valid,
+        _ => UniqueValidity::Invalid,
+    })
+}
+
+/// 自文脈の `index_name` を「有効」にする（upsert）。列リストは同じ txn の索引カタログから取る。
+/// 前提（索引宣言がある・適格・`table == name`・同じ文脈の実体メタがある）を満たさなければ
+/// `Err` で何も書かない。既存の値が壊れていれば空として扱い、新しいエントリだけを書く
+/// （他の索引は無効に倒れる）。commit・世代の bump は呼び出し元（#3862）が担う。
+#[cfg_attr(not(test), allow(dead_code))] // #3862 が結線する。それまではテストだけが呼ぶ
+pub(crate) fn mark_unique_valid_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    key: &ContextKey,
+    index_name: &str,
+) -> Result<()> {
+    let def = {
+        let catalog = match ReadSource::open_table(write_txn, INDEX_CATALOG_TABLE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                return Err(CatalogError::IndexNotFound(index_name.to_string()))
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let guard = catalog
+            .get(index_name)?
+            .ok_or_else(|| CatalogError::IndexNotFound(index_name.to_string()))?;
+        decode_index_def(index_name, guard.value())?
+    };
+    if def.table != name || !is_eligible_declaration(&def) {
+        return Err(CatalogError::Invalid(
+            "index is not eligible for unique validity".to_string(),
+        ));
+    }
+    if !entity_meta_exists(write_txn, name, key)? {
+        return Err(CatalogError::Invalid(
+            "materialized view entity does not exist".to_string(),
+        ));
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    let mut entries = match table.get((name, key.as_bytes()))? {
+        Some(g) => decode_entries(g.value()).unwrap_or_default(),
+        None => Entries::new(),
+    };
+    if !entries.contains_key(&def.name) && entries.len() >= MAX_UNIQUE_CONSTRAINTS {
+        return Err(CatalogError::ViewLimitExceeded(
+            "too many unique validity entries".to_string(),
+        ));
+    }
+    entries.insert(def.name, def.columns);
+    table.insert((name, key.as_bytes()), encode_entries(&entries)?.as_slice())?;
+    Ok(())
+}
+
+/// 自文脈の `index_name` を「無効」にする（エントリを外し、空になればキーごと消す）。表が無ければ何もしない。
+/// 既存の値が壊れていればキーごと消す（どちらにせよ無効）。
+#[cfg_attr(not(test), allow(dead_code))] // #3862・#3864 が結線する。それまではテストだけが呼ぶ
+pub(crate) fn mark_unique_invalid_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    key: &ContextKey,
+    index_name: &str,
+) -> Result<()> {
+    if !table_exists(write_txn)? {
+        return Ok(());
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    let existing = table
+        .get((name, key.as_bytes()))?
+        .map(|g| decode_entries(g.value()));
+    match existing {
+        None => {}
+        Some(Ok(mut entries)) => {
+            entries.remove(index_name);
+            if entries.is_empty() {
+                table.remove((name, key.as_bytes()))?;
+            } else {
+                table.insert((name, key.as_bytes()), encode_entries(&entries)?.as_slice())?;
+            }
+        }
+        Some(Err(_)) => {
+            table.remove((name, key.as_bytes()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 1 文脈の状態を消す（実体の書き換え・文脈の削除用）。表が無ければ何もしない（表を作らない）。
+pub(crate) fn remove_context_unique_validity_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    key: &ContextKey,
+) -> Result<()> {
+    if !table_exists(write_txn)? {
+        return Ok(());
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    table.remove((name, key.as_bytes()))?;
+    Ok(())
+}
+
+/// `name` の状態を全文脈ぶん集める（上限付き。超過は `CorruptSchema`）。値は呼び出し側が使うので複製する。
+fn collect_name_entries(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let table = match ReadSource::open_table(write_txn, MATVIEW_UNIQUE_VALIDITY_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for entry in table.range::<(&str, &[u8])>((name, &[][..])..)? {
+        if interruptible {
+            crate::interrupt::check_reason_at("matview_meta_validity_scan")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        let (key, value) = entry?;
+        let (n, ctx) = key.value();
+        if n != name {
+            break;
+        }
+        if out.len() >= MAX_MATVIEW_CONTEXTS {
+            return Err(corrupt("too many unique validity entries"));
+        }
+        out.push((ctx.to_vec(), value.value().to_vec()));
+    }
+    Ok(out)
+}
+
+/// DROP INDEX 用。matview `name` の全文脈の状態から `index_name` を外す。壊れた値はキーごと消す
+/// （無効のまま）。確認点は持たない（既存の DROP INDEX と同じ。走査は [`MAX_MATVIEW_CONTEXTS`] で頭打ち）。
+pub(crate) fn remove_index_unique_validity_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    index_name: &str,
+) -> Result<()> {
+    let found = collect_name_entries(write_txn, name, false)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    for (ctx, value) in &found {
+        match decode_entries(value) {
+            Ok(mut entries) => {
+                if entries.remove(index_name).is_none() {
+                    continue;
+                }
+                if entries.is_empty() {
+                    table.remove((name, ctx.as_slice()))?;
+                } else {
+                    table.insert((name, ctx.as_slice()), encode_entries(&entries)?.as_slice())?;
+                }
+            }
+            Err(_) => {
+                table.remove((name, ctx.as_slice()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DROP・実体の全削除用。`name` の範囲の状態をすべて消す（孤児も消える）。`interruptible` が真なら
+/// エントリごとの確認点（`matview_meta_validity_scan`・`matview_meta_validity_remove`）が期限・切断を確認する。
+pub(crate) fn remove_all_unique_validity_with(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+    interruptible: bool,
+) -> Result<()> {
+    let found = collect_name_entries(write_txn, name, interruptible)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut table = write_txn.open_table_logged(MATVIEW_UNIQUE_VALIDITY_TABLE)?;
+    for (ctx, _) in &found {
+        if interruptible {
+            crate::interrupt::check_reason_at("matview_meta_validity_remove")
+                .map_err(CatalogError::Interrupted)?;
+        }
+        table.remove((name, ctx.as_slice()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
