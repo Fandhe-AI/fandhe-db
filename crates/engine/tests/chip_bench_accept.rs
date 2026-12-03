@@ -199,7 +199,7 @@ fn parse_json_handles_nested_objects() {
 #[test]
 fn parse_json_preserves_non_ascii_utf8_in_unescaped_strings() {
     // 非エスケープ区間はバイト単位で `char` へ変換せず UTF-8 文字列スライスの
-    // まま保持する契約（codex-review 指摘。crates/engine/benches/harness/chip.rs）。
+    // まま保持する契約（crates/engine/benches/harness/chip.rs）。
     let text = r#"{"label":"日本語","mixed":"a日b語c"}"#;
     let value = parse_json(text).unwrap();
     assert_eq!(value.get("label").unwrap().as_str(), Some("日本語"));
@@ -283,7 +283,7 @@ fn aggregate_computes_median_for_even_length() {
 
 #[test]
 fn aggregate_reference_band_pct_is_none_when_min_is_zero() {
-    // codex-review 指摘（PR #560）: min が 0 の系列は分母ゼロで算出不能。
+    // min が 0 の系列は分母ゼロで算出不能。
     // ばらつきが実際に 0 な `Some(0.0)` と区別できるよう `None` を返す。
     let series = aggregate(&[0.0, 1.0]).unwrap();
     assert_eq!(series.min, 0.0);

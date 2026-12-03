@@ -1,21 +1,18 @@
 //! 単一 `Storage` 上で SQL テキスト経由の実行（`EngineCore::execute_sql_in_session`）と
 //! 束縛済み計画経由の実行（`EngineCore::execute_bound_scan_in_session`／
-//! `execute_bound_aggregate_in_session`。TASK-186・NOSQL-3・NOSQL-4・NOSQL-5。
-//! Issue #728）が混在しても結果が一致し、テナント境界（RLS-7・RLS-8）を
-//! 破らないことを固定する結合テスト（Issue #729）。
+//! `execute_bound_aggregate_in_session`。TASK-186・NOSQL-3・NOSQL-4・NOSQL-5）が
+//! 混在しても結果が一致し、テナント境界（RLS-7・RLS-8）を破らないことを固定する
+//! 結合テスト。
 //!
 //! `tests/core_bound_plan_entry.rs` は束縛済みエントリ単体の契約（RLS 暗黙適用・
-//! fail-closed・binder エラー伝播・テーブル不一致拒否）を固定する担当のままとし、
-//! 本ファイルは「SQL 経路と束縛済み経路の結果一致」に専念する
+//! fail-closed・binder エラー伝播・テーブル不一致拒否）を担当し、本ファイルは
+//! 「SQL 経路と束縛済み経路の結果一致」に専念する
 //! （`docs/design/bound-plan-session-entry.md`「テスト」節参照）。
 //!
-//! `crates/wire-server/tests/wire_scan.rs`・`wire_aggregate.rs` はいずれも本 Issue の
-//! production 変更対象外だが、束縛済みエントリが SQL 経路とキャッシュ配線
-//! （`VisibleBitmapCache`／`SqlArenaCache`／`ScalarIndexCache`）を共有するようになった
-//! ことが wire 経由の既存回帰を壊していないことは、本ファイルとは別に
+//! 束縛済みエントリは SQL 経路とキャッシュ配線（`VisibleBitmapCache`／
+//! `SqlArenaCache`／`ScalarIndexCache`）を共有する。wire 経由の回帰は
 //! `cargo test -p fandhe-db-wire-server --test wire_sql wire_scan::` と
-//! `cargo test -p fandhe-db-wire-server --test wire_sql wire_aggregate::`
-//! を実行して確認する（PR 本文に pass 件数を記録する）。
+//! `... wire_aggregate::` で別途確認する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -119,8 +116,8 @@ fn ctx_b_full() -> PolicyContext {
 /// 照合が欠落し可視性ラベルの集合一致だけで判定される退行が起きると、tenant-a
 /// からも tenant-b の Private 行（id 101..=103・lang="xx"）が見えてしまう
 /// （[`cross_tenant_interleaving_with_symmetric_visibility_never_leaks_private_rows`]。
-/// レビュー指摘: RLS-7・RLS-8 のテナント境界検証では両コンテキストの可視性権限を
-/// 揃え、可視性ラベルの一致だけで期待結果になってしまう構成を避ける）。
+/// RLS-7・RLS-8 のテナント境界検証では両コンテキストの可視性権限を揃え、可視性
+/// ラベルの一致だけで期待結果になってしまう構成を避ける）。
 fn ctx_a_full() -> PolicyContext {
     PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
         .expect("valid tenant-a full ctx")
@@ -322,7 +319,7 @@ fn aggregate_sql_and_bound_paths_match_for_multi_function_with_where() {
     assert_eq!(cells[0], Cell::Integer(5), "n");
     assert_eq!(cells[1], Cell::Integer(5), "c");
     assert_eq!(cells[2], Cell::Integer(15), "s");
-    // Issue #2270: 整数の AVG は numeric（15 / 5 = 3.0000000000000000）。
+    // 整数の AVG は numeric（15 / 5 = 3.0000000000000000）。
     assert_eq!(
         cells[3],
         Cell::Numeric(
@@ -494,7 +491,7 @@ fn cross_tenant_interleaving_never_leaks_private_rows_through_shared_caches() {
             // ガードだけでは scan 形状の非漏えい検査が一度も実行されない
             // （vacuous）。scan 形状は tenant-b の Private 行 id（101..=103）が
             // 混入していないことを直接検査することで、形状によらず非漏えいを
-            // 固定する（レビュー指摘）。
+            // 固定する。
             assert!(
                 !(101..=103).contains(&row.id),
                 "tenant-a {label} leaked tenant-b-only row id {}",
@@ -511,7 +508,7 @@ fn cross_tenant_interleaving_never_leaks_private_rows_through_shared_caches() {
         // tenant-b（`[Public, Private]` ctx）は tenant-a の Public 行（グローバル
         // 公開）に加え、自分の Private 行（`lang` = `"xx"`）も見えてよい。
         // 非空確認だけでは、tenant-a の結果（Public 5 行のみ）を誤って再利用
-        // しても成立してしまう（レビュー指摘）。scan・GROUP BY はそれぞれの
+        // しても成立してしまう。scan・GROUP BY はそれぞれの
         // 形状で「自分の Private データが実際に含まれる」ことを直接固定する。
         assert!(
             !result.rows.is_empty(),
@@ -590,7 +587,7 @@ fn cross_tenant_interleaving_never_leaks_private_rows_through_shared_caches() {
 /// [`cross_tenant_interleaving_never_leaks_private_rows_through_shared_caches`]
 /// は tenant-a が Public のみ・tenant-b が `[Public, Private]` という非対称な
 /// 権限構成のため、テナント ID の照合が欠落し可視性ラベルの集合一致だけで
-/// 判定される退行があっても検出できない（レビュー指摘）。本テストは両
+/// 判定される退行があっても検出できない。本テストは両
 /// コンテキストに `[Public, Private]` を許可し、tenant_id 照合が実際に効いて
 /// いることを確認する（RLS-7・RLS-8）。
 #[test]
@@ -768,7 +765,7 @@ fn bound_and_sql_paths_share_error_classification_for_same_invalid_input() {
     let core = open_engine_core(&path);
     let ctx_a = ctx_public("tenant-a");
 
-    // VECTOR 列への MIN 集計は `42883`（undefined_function。Issue #1349）で拒否される
+    // VECTOR 列への MIN 集計は `42883`（undefined_function）で拒否される
     // （`tests/sql_aggregate.rs` の既存契約と同一）。
     let sql_vector_min = "SELECT MIN(embedding) FROM docs";
     let mut session = SessionState::default();
@@ -787,8 +784,7 @@ fn bound_and_sql_paths_share_error_classification_for_same_invalid_input() {
         .expect_err("MIN(embedding) should be rejected on the bound path");
     // 両経路の `wire_code` が一致するだけでなく、その一致先が実際に契約どおりの
     // `42883`（undefined_function）であることを固定オラクルとして検査する。一致検査
-    // のみでは両経路が「同じ間違ったコード」で一致する vacuous pass を防げない
-    // （レビュー指摘）。
+    // のみでは両経路が「同じ間違ったコード」で一致する vacuous pass を防げない。
     assert_eq!(sql_err.wire_code(), "42883", "sql_err={sql_err:?}");
     assert_eq!(bound_err.wire_code(), "42883", "bound_err={bound_err:?}");
     assert_eq!(
@@ -828,7 +824,7 @@ fn bound_and_sql_paths_share_error_classification_for_same_invalid_input() {
     );
 }
 
-// --- T5: `BoundScan::with_order_by`（NoSQL `sort` 表層向け入口。Issue #946・
+// --- T5: `BoundScan::with_order_by`（NoSQL `sort` 表層向け入口。
 // NOSQL-15・SQL-25 (a)・TASK-224）が SQL テキスト経由の `ORDER BY` 束縛と
 // 等価な `BoundScan` を組み立てることの固定 ------------------------------------
 
@@ -852,7 +848,7 @@ fn bind_scan_via_sql_text(
 }
 
 /// `BoundScan::new` + [`BoundScan::with_order_by`]（NoSQL 表層の直接構築経路）
-/// で同じ `ORDER BY` を束縛する（Issue #946 で追加した builder のオラクル）。
+/// で同じ `ORDER BY` を束縛する（builder のオラクル）。
 fn bind_scan_via_with_order_by(
     schema: &TableSchema,
     keys: &[ScalarOrderKey],

@@ -3,42 +3,30 @@
 //! `docs/spec/04-behavior/recovery.md` RECOVER-9。関連: RECOVER-5（TASK-96・
 //! `tests/commit_boundary.rs`）・INDEX-1/2（TASK-120・`tests/incremental_index.rs`）。
 //!
-//! 本テストは TASK-120 の実索引経路（ファイル形 `INSERT` → チャンク化 → 注入型
-//! `Embedder` によるベクトル化 → 同一パス置換書き込み）と、その上の検索読み取り経路を
-//! 統合した状態で、書き込み失敗を 2 分岐に分けて注入し検証する:
+//! TASK-120 の実索引経路（ファイル形 `INSERT` → チャンク化 → 注入型 `Embedder` による
+//! ベクトル化 → 同一パス置換書き込み）と検索読み取り経路を統合した状態で、書き込み
+//! 失敗を 2 分岐に分けて注入する:
 //!
-//! - (1) commit 前失敗: write トランザクションが commit へ到達する前に失敗する経路
-//!   （`FailingEmbedder` による埋め込み失敗）。行データ・`operation_id` 台帳への
-//!   副作用ゼロであることを検証する。
-//! - (2) commit 成功後・索引反映途中の失敗: 本リポの検索索引は redb から導出される
-//!   遅延構築型（`VectorArena` はクエリ毎に再構築、`DictionaryCache` は世代番号不一致で
-//!   fail-closed に破棄・再構築。post-commit フックは存在しない — `core.rs` の
-//!   `DictionaryCache` ドキュメント参照）。そのため「索引反映」は「commit 後の次回
-//!   読み取り時の導出構造再構築」であり、(2) は次の 3 通りとして実現する:
-//!   (2-a) commit 成功後、導出索引が一度も観測される前にプロセスが中断する
-//!   （読み取りゼロで drop → 再オープン）。
-//!   (2-b) 反映（再構築）自体は成功した直後、その反映結果を使う最初の検索段が失敗する
-//!   （`FailFirstSearchProvider` で `VectorArena::build_filtered_with_rows_in_txn`
-//!   完了後の初回 `SearchProvider::search` のみ失敗させる。**再構築処理そのものの途中
-//!   失敗ではない** — `sql::exec::execute_statement_in_txn` はアリーナ構築を完了させて
-//!   から `SearchProvider::search` を呼ぶため、本 provider の注入点はアリーナ構築の
-//!   *後段* にあたる。codex-review P1 指摘。再構築処理そのものの途中失敗は、公開 API
-//!   経由では小さいデータセットで到達可能な注入点が無いため本ファイルでは扱わず、
-//!   `arena.rs` 内の
-//!   `build_filtered_with_limits_failure_mid_rebuild_leaves_committed_rows_intact_and_recovers`
-//!   （既存の境界値検証用 `#[cfg(test)]` シームを再利用し、可視行数が上限を超える
-//!   条件で再構築処理自体を `CapacityExceeded` で途中失敗させ、永続データの無傷・
-//!   再試行での完全一致を検証する）が別途カバーする）。
-//!   (2-c) 旧本文で反映済みのキャッシュ・導出索引がある状態から新本文へ差し替え、
-//!   読み取りゼロで中断 → 再オープンしても新本文のみが完全一致で現れる。
-//!   いずれも「成功応答を返した commit 済みデータ」が、再構築後の索引・SELECT で
-//!   欠落・重複なく完全一致することを検証する。
+//! - (1) commit 前失敗（`FailingEmbedder` による埋め込み失敗）: 行データ・
+//!   `operation_id` 台帳への副作用ゼロであることを検証する。
+//! - (2) commit 成功後・索引反映途中の失敗: 検索索引は redb から導出される遅延構築型
+//!   （`VectorArena` はクエリ毎に再構築、`DictionaryCache` は世代番号不一致で
+//!   fail-closed に破棄・再構築。post-commit フックは無い）ため、「索引反映」は
+//!   「commit 後の次回読み取り時の再構築」であり、次の 3 通りで実現する:
+//!   - (2-a) 導出索引が一度も観測される前にプロセスが中断（読み取りゼロで再オープン）。
+//!   - (2-b) アリーナ構築後の初回 `SearchProvider::search` のみ失敗
+//!     （`FailFirstSearchProvider`。再構築処理そのものの途中失敗ではない。それは
+//!     `arena.rs` 内の
+//!     `build_filtered_with_limits_failure_mid_rebuild_leaves_committed_rows_intact_and_recovers`
+//!     が別途カバーする）。
+//!   - (2-c) 反映済みの旧本文から新本文へ差し替え、読み取りゼロで中断・再オープンしても
+//!     新本文のみが完全一致で現れる。
 //!
-//! 注入点はすべて公開 API 経由で確保する（テスト専用 feature ゲート API は新設しない
-//! 方針・codex P0-2 再発防止。`tests/commit_boundary.rs` 冒頭コメント参照）:
-//! `EngineCore::with_embedder`（(1) の注入）・`EngineCore::from_storage` へ渡す
-//! `Box<dyn SearchProvider>`（(2-b) の、アリーナ構築完了後の検索段への注入）・
-//! drop ＋ `Storage::open` 再オープン（(2-a)・(2-c) のプロセス再起動相当）。
+//!   いずれも commit 済みデータが再構築後の索引・SELECT で欠落・重複なく一致する。
+//!
+//! 注入点はすべて公開 API 経由（`EngineCore::with_embedder`・`EngineCore::from_storage`
+//! へ渡す `Box<dyn SearchProvider>`・drop ＋ `Storage::open` による再起動相当）で確保し、
+//! テスト専用 feature ゲート API は新設しない（`tests/commit_boundary.rs` 冒頭参照）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -183,10 +171,9 @@ impl Embedder for FailingEmbedder {
 /// （索引反映の再構築処理そのもの）が完了した *後* の最初の検索段が失敗するケースの
 /// 注入用。`sql::exec::execute_statement_in_txn` は `VectorArena::
 /// build_filtered_with_rows_in_txn` を完了させてから本 provider の `search` を呼ぶため、
-/// ここでの注入点は再構築処理の途中ではない — 再構築処理そのものの途中失敗は
-/// `arena.rs` の
+/// 注入点は再構築処理の途中ではない — 途中失敗は `arena.rs` の
 /// `build_filtered_with_limits_failure_mid_rebuild_leaves_committed_rows_intact_and_recovers`
-/// が別途カバーする。codex-review P1 指摘）。`AtomicBool` は
+/// が別途カバーする）。`AtomicBool` は
 /// `SearchProvider: Send + Sync`（object-safe・`&self` メソッドのみ）の制約下で
 /// 呼び出し回数を数える唯一の内部可変性手段。
 ///
@@ -195,7 +182,7 @@ impl Embedder for FailingEmbedder {
 /// 丸め込む契約（`map_kernel_error` ドキュメント参照）のため、公開エラー型からは
 /// 注入した `KernelError::WorkerPanicked` に由来する失敗であることを判別できない。
 /// 代わりにこの共有フラグを独立オラクルとして使い、初回検索が実際にこの provider の
-/// 注入経路を通って失敗したことを検証する（codex-review Low 指摘対応）。
+/// 注入経路を通って失敗したことを検証する。
 struct FailFirstSearchProvider {
     failed_once: Arc<AtomicBool>,
     inner: CpuScalarProvider,
@@ -451,7 +438,7 @@ fn postcommit_interruption_then_restart_rebuilds_index_exactly() {
 /// ことを確認する（検索段の 1 回限りの失敗が持続的破損を残さない。再構築処理自体の
 /// 途中失敗は `arena.rs` の
 /// `build_filtered_with_limits_failure_mid_rebuild_leaves_committed_rows_intact_and_recovers`
-/// が別途カバーする。codex-review P1 指摘対応）。
+/// が別途カバーする）。
 #[test]
 fn postcommit_first_reflection_read_failure_recovers_on_retry_and_restart() {
     let path = unique_db_path("index-fail-postcommit-read-retry");
@@ -526,22 +513,17 @@ fn resend_replacement_in_process_reread_reflects_new_generation() {
         .with_embedder(Box::new(HashingEmbedder::new(DIM).expect("valid dim")))
         .with_incremental_config(config.clone());
 
-    // codex-review Medium 指摘対応: 末尾のマーカー否定アサーションが「辞書が常に空」
-    // という理由だけで自明に成立し、本文が実際に反映されているかを検知できていなかった
-    // （実験的に確認済み）。原因は 3 つ複合していたため、いずれも修正する:
-    // (a) ファイル形 INSERT は `incremental.rs` により行を `Visibility::Private` で
-    //     書き込むが、旧コードは `dictionary_snapshot` を `write_ctx()`
-    //     （`Visibility::Public` のみ）で呼んでいたため `tenant::visible_rows` が
-    //     常に 0 行しか見えず、テーブル走査自体が空だった（`read_ctx()` へ変更）。
-    // (b) `.txt` 拡張子だと `dictionary.rs::detect_source_kind` が
-    //     `SourceFileKind::Other` と判定し、用語索引抽出（`extract_markdown_terms`）
-    //     自体が走らない（`.md` へ変更）。
-    // (c) マーカーがハイフン区切りだと `dictionary.rs::tokenize_ascii_words` が
-    //     英字以外を区切り文字として扱うため `stale`/`marker`/`aaaa` に分割され、
-    //     デバッグ表現の単純な部分文字列一致では本文と無関係にほぼ常に不一致になる
-    //     （ハイフンなしの単一トークンへ変更）。
-    // 修正が効いていることを下の正コントロール（マーカーが実際に現れること）で
-    // 検証し、否定アサーションが自明に成立する経路ではないことを保証する。
+    // 末尾のマーカー否定アサーションが「辞書が常に空」という理由だけで自明に成立
+    // しないよう、次の 3 点を満たす:
+    // (a) ファイル形 INSERT は行を `Visibility::Private` で書き込むため、
+    //     `dictionary_snapshot` は `Public` のみの `write_ctx()` ではなく
+    //     `read_ctx()` で呼ぶ（でないと `tenant::visible_rows` が 0 行になる）。
+    // (b) `.txt` だと `dictionary.rs::detect_source_kind` が `SourceFileKind::Other`
+    //     と判定し用語索引抽出が走らないため、`.md` を使う。
+    // (c) マーカーはハイフンなしの単一トークンにする（`tokenize_ascii_words` が
+    //     英字以外で分割するため）。
+    // 下の正コントロール（マーカーが実際に現れること）で、否定アサーションが
+    // 自明に成立する経路でないことを保証する。
     let old_body = "old line one stalemarkeraaaa\nold line two\nold line three\nold line four";
     core.execute_insert_sql(
         &write_ctx(),
@@ -573,7 +555,7 @@ fn resend_replacement_in_process_reread_reflects_new_generation() {
     .expect("resend insert should succeed");
     let expected_new = expected_chunk_bodies("docs/replace.md", new_body, &config.chunking);
 
-    // codex-review Medium 指摘対応: drop_and_reopen 前に同一プロセス内での再読み取りを
+    // drop_and_reopen 前に同一プロセス内での再読み取りを
     // 挟み、「世代不一致による fail-closed 破棄」の in-process 経路
     // （`DictionaryCache` が世代 G の温めたキャッシュを世代 G+1 と不一致で破棄・
     // 再構築する経路）を再オープンとは独立に検証する。
@@ -613,15 +595,11 @@ fn resend_replacement_in_process_reread_reflects_new_generation() {
 /// チャンクが 1 件も残らず（重複なし）、新チャンクのみ完全一致（欠落なし）で
 /// 現れることを確認する。
 ///
-/// codex-review P1 指摘対応: 旧テストは commit 直後に `select_by_path` /
-/// `dictionary_snapshot`（in-process 再読み取り）を挟んでから `drop_and_reopen`
-/// していたため、世代 G+1 の導出索引・辞書キャッシュが drop 前に既に
-/// 再構築されており、「commit 直後・一切読み取らず中断」という (2-c) の契約が
-/// 実際には検証されていなかった。本テストは `execute_insert_sql` の直後に
-/// 一切の読み取りを挟まず `drop_and_reopen` を呼ぶことで、その経路を独立に
-/// 検証する。in-process 再読み取り側の検証は
-/// `resend_replacement_in_process_reread_reflects_new_generation`
-/// （本ファイル内・別テスト）が担う。
+/// `execute_insert_sql` の直後に一切の読み取りを挟まず `drop_and_reopen` を呼ぶ
+/// （in-process 再読み取りを挟むと世代 G+1 の導出索引・辞書キャッシュが drop 前に
+/// 再構築され、「commit 直後・一切読み取らず中断」という (2-c) の契約を検証できない）。
+/// in-process 再読み取り側の検証は
+/// `resend_replacement_in_process_reread_reflects_new_generation` が担う。
 #[test]
 fn resend_replacement_leaves_no_stale_or_duplicate_entries_after_restart() {
     let path = unique_db_path("index-fail-resend-restart");

@@ -10,15 +10,12 @@
 //! `for_single_query`／`for_batch`（GPU capability には常に `None` を渡す）のみを使う。
 //!
 //! `for_single_query`／`for_batch` は `isa` を引数に取らず、内部で
-//! [`engine::dispatch::detect_current_isa`] を呼んで固定する（codex-review P1 指摘
-//! 対応・PR #158: 旧版は `isa` を呼び出し元引数として受け取っており、本ファイルが
-//! `DetectedIsa::Avx512` 等の未検証 ISA を crate 外から直接指定できてしまっていた。
-//! これは CORE-12 の「未検証指定による経路上書きを構造的に排除する」契約と矛盾する
-//! ため、公開 API から `isa` 引数そのものを取り除いた。本ファイルはそのため
-//! テスト実行環境の実際の [`detect_current_isa`] 戻り値を期待値として使う）。
-//! GPU capability を crate 外から構築できないこと自体が CORE-12（未検証の GPU
-//! capability による経路上書きを防ぐ）の結合テストでもある。決定性・CORE-12
-//! （外部上書き機構の不存在）のソース検査も担う。
+//! [`engine::dispatch::detect_current_isa`] を呼んで固定する（CORE-12 の「未検証
+//! 指定による経路上書きを構造的に排除する」契約のため、`isa` を crate 外から指定
+//! させない。本ファイルはテスト実行環境の実際の [`detect_current_isa`] 戻り値を
+//! 期待値として使う）。GPU capability を crate 外から構築できないこと自体が
+//! CORE-12 の結合テストでもある。決定性・CORE-12（外部上書き機構の不存在）の
+//! ソース検査も担う。
 
 use engine::batch_search::{should_aggregate_into_batch, MAX_BATCH_DIM, MAX_BATCH_QUERIES};
 use engine::dispatch::{

@@ -1,31 +1,21 @@
-//! `sql::hnsw_cache::HnswIndexCache`（Issue #408・親 #402・前提 #404〜#407）の SQL
-//! 表層結合テスト。`EngineCore::execute_sql` 経由で `SearchEngineKind::Hnsw` opt-in
-//! エンジンを使い、以下を検証する（対象ビヘイビア CORE-9・CORE-10・TASK-132・
-//! ポインタのみ）:
+//! `sql::hnsw_cache::HnswIndexCache`（Issue #408）の SQL 表層結合テスト。
+//! `EngineCore::execute_sql` 経由で `SearchEngineKind::Hnsw` opt-in エンジンを使い、
+//! 以下を検証する（対象ビヘイビア CORE-9・CORE-10・TASK-132・ポインタのみ）:
 //!
-//! - R1: 構築 → 差分 brute-force（追加挿入） → 再構築（さらなる追加挿入） →
-//!   `update_row`/`delete_row` の各段で、既定エンジン（brute-force 対照）に対する
-//!   Recall@10 が本リポの回帰基準（0.9 目安）以上であること。統計カウンタ
-//!   （`builds`/`delta_searches`/`rebuilds`）で経路が実際に非 vacuous に動いたこと
-//!   を固定する。
+//! - R1: 構築 → 差分 brute-force → 再構築 → `update_row`/`delete_row` の各段で、
+//!   既定エンジン（brute-force 対照）に対する Recall@10 が回帰基準（0.9 目安）
+//!   以上であること。統計カウンタ（`builds`/`delta_searches`/`rebuilds`）で経路が
+//!   非 vacuous に動いたことも固定する。
 //! - R4: テナント境界（`(table, ctx)` 完全一致キー）。他テナントの private 行が
-//!   結果へ混入しない・エントリが ctx ごとに独立していること。
-//! - フィルタ付き（`WHERE`）DISTANCE クエリは `HnswIndexCache` の `FullVisible`
-//!   エントリを占有せず、既定エンジンと完全一致すること（適用条件の遵守）。
-//! - hybrid クエリの密側再取得ループ（`sql::hnsw_hybrid::HnswDenseProvider`。
-//!   Issue #410）は既定エンジン対照 Recall@10 が本リポの回帰基準（0.9 目安）
-//!   以上・可視外テナント非混入・実際に索引経路が非 vacuous に使われること
-//!   （`hybrid_dense_searches > 0`）を満たすこと。
-//! - `precision` モードのフィルタなし DISTANCE クエリは `HnswIndexCache` を経由
-//!   せず（Bugbot 指摘。TASK-162・SEARCH-9）、既定エンジンの確信度ゲート判定と
-//!   完全一致すること。
-//! - Rust API（`VectorCore::search`）は本キャッシュを経由しない（`sql` 表層専用の
-//!   段階化。既存 Issue #407 の契約を維持）。
-//! - Issue #515: HNSW 索引ノードの F16 常駐（Issue #514）opt-in でも上記の
-//!   Recall・非漏えい契約が同水準で成立すること（`f16_*` テストとして R4・
-//!   hybrid・Rust API・`Subset` 形状・`full_scan_ratio` ANN 側のそれぞれに
-//!   対応する版を追加）。加えて範囲外成分による自動縮退（D6）が SQL 表層
-//!   経由でも非漏えい・Recall を維持したまま fail-closed に働くこと。
+//!   結果へ混入せず、エントリが ctx ごとに独立していること。
+//! - フィルタ付き（`WHERE`）DISTANCE は `FullVisible` エントリを占有せず既定
+//!   エンジンと完全一致すること。
+//! - hybrid の密側再取得ループ（`sql::hnsw_hybrid::HnswDenseProvider`）は Recall@10・
+//!   可視外非混入を満たし、索引経路が使われること（`hybrid_dense_searches > 0`）。
+//! - `precision` モードのフィルタなし DISTANCE はキャッシュを経由せず（TASK-162・
+//!   SEARCH-9）、既定エンジンの確信度ゲート判定と完全一致すること。
+//! - F16／I8 常駐 opt-in でも上記の Recall・非漏えい契約が成立し（`f16_*`・`i8_*`）、
+//!   範囲外成分による自動縮退（D6）も fail-closed に働くこと。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::{EngineCore, VectorCore};
@@ -587,12 +577,8 @@ fn i8_r4_tenant_isolation_never_leaks_across_ctx() {
 /// 使うため。`filtered_distance_uses_subset_shape_and_matches_default_engine_recall`
 /// が `Subset` 経路自体の Recall を検証する）。hybrid クエリの契約は
 /// `hybrid_queries_use_hnsw_dense_provider_and_match_default_engine_recall`
-/// （Issue #410 で新設。以前は本テストが「hybrid も含め常にキャッシュを迂回する」
-/// ことを主張していたが、実際には hybrid の SQL を一切実行しておらずその主張は
-/// 検証されていなかった。Issue #410 で hybrid 密側再取得ループを `sql::
-/// hnsw_hybrid::HnswDenseProvider` 経由で結線したことにより、そもそも
-/// 「hybrid は迂回する」という主張自体が成り立たなくなったため、本テストの
-/// docstring・関数名から hybrid への言及を除いた）。
+/// （hybrid は密側再取得ループを `sql::hnsw_hybrid::HnswDenseProvider` 経由で
+/// 結線しているため、本テストの対象外）。
 #[test]
 fn filtered_distance_bypasses_full_visible_entries_and_matches_default_engine() {
     let dir = unique_db_path("hnsw-cache-bypass-hnsw");
@@ -675,9 +661,8 @@ fn filtered_distance_bypasses_full_visible_entries_and_matches_default_engine() 
 /// hybrid クエリ（`ORDER BY HYBRID(...)`）の密側再取得ループ（Issue #410。
 /// `sql::hnsw_hybrid::HnswDenseProvider`）が実際に非 vacuous に使われ、
 /// 既定エンジン対照 Recall@10 が本リポの回帰基準（0.9 目安）以上・可視外
-/// テナントの id が非混入であることを固定する（以前は hybrid が
-/// `HnswIndexCache` を一切経由しない設計だったが、本 Issue で密側のみ結線した。
-/// 疎索引側は Issue #357 の `SparseIndexCache` が別途担うため対象外）。
+/// テナントの id が非混入であることを固定する（疎索引側は `SparseIndexCache` が
+/// 別途担うため対象外）。
 /// クラスタ語彙をキーワードに埋め込み、密・疎の両チャネルが同じクラスタへ
 /// 一致するようクエリを組み立てる（`default_preset.rs::hybrid_corpus` と同じ
 /// 「密・疎ともに当たる文書を作る」設計方針。ANN の近似性を許容するため
@@ -958,16 +943,11 @@ fn hybrid_queries_use_subset_shape_and_match_default_engine_recall() {
     );
 }
 
-/// Rust API（`VectorCore::search`）は Issue #409 で HNSW 世代整合キャッシュへ結線
-/// された（`rls.rs::PrefilterSnapshot::search_with_hnsw`）。本テストの契約は
-/// Issue #407〜#408 時点の「常にキャッシュを迂回し既定エンジンと完全一致する」
-/// から、「既定エンジン対照 Recall@10 が本リポの回帰基準（0.9 目安）以上・
-/// 可視外テナントの id が混入しない・実際にキャッシュ経路が働いたこと
-/// （`hits >= 1`）」へ意図的に反転する（契約変更であり、アサーション弱体化では
-/// ない。旧テストは ANN 経路が一切使われないことを固定していたが、Issue #409
-/// はまさにその迂回を解消することが目的のため、ANN 特有の近似性を許容する
-/// Recall 基準へ揃える必要がある。詳細は `docs/design/hnsw-rls-cardinality-switch.md`
-/// 参照）。
+/// Rust API（`VectorCore::search`）は HNSW 世代整合キャッシュへ結線されている
+/// （`rls.rs::PrefilterSnapshot::search_with_hnsw`）。契約は、既定エンジン対照
+/// Recall@10 が回帰基準（0.9 目安）以上・可視外テナントの id が混入しない・
+/// キャッシュ経路が働いたこと（`hits >= 1`）。ANN は近似のため完全一致ではなく
+/// Recall 基準で判定する（詳細は `docs/design/hnsw-rls-cardinality-switch.md`）。
 /// [`rust_api_search_uses_hnsw_cache_and_matches_default_engine_recall`]／
 /// [`f16_rust_api_search_uses_hnsw_cache_and_matches_default_engine_recall`]
 /// が共有する本体（Issue #515）。
@@ -1970,8 +1950,7 @@ fn full_scan_ratio_plain_scan_side_matches_brute_force_and_never_leaks_across_te
     );
 }
 
-/// `precision` モードのフィルタなし DISTANCE クエリ（Bugbot High 指摘。TASK-162・
-/// SEARCH-9）: `HnswIndexCache` を経由せず、既定エンジン（brute-force）の確信度
+/// `precision` モードのフィルタなし DISTANCE クエリ（TASK-162・SEARCH-9）: `HnswIndexCache` を経由せず、既定エンジン（brute-force）の確信度
 /// ゲート判定と完全一致すること。索引済みノードの近似近傍を渡すと Top-2 マージン
 /// を誤って過大評価し、確信度不足時に空集合を返すべき応答が非空になり得るため。
 #[test]

@@ -5,8 +5,7 @@
 //! `commit_and_finish`/`PostCommitPanicGuard` へ直接アクセスできる同一クレート内の
 //! ユニットテスト側 —— `crates/engine/src/recovery/commit_boundary.rs` の
 //! `#[cfg(test)] mod tests` —— で検証済み。テスト専用の feature ゲート API を
-//! 新設しない方針〔codex P0-2 再発防止〕のため、本ファイルでは新しい迂回経路を
-//! 追加しない）。
+//! 新設しない方針のため、本ファイルでは新しい迂回経路を追加しない）。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;

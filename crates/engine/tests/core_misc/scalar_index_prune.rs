@@ -1,14 +1,13 @@
 //! `sql::scalar_index::ScalarIndex` を SCALAR 事前フィルタの候補削減へ結線する
-//! （Issue #474・前提 Issue #473）SQL 表層結合テスト。
+//! SQL 表層結合テスト。
 //!
-//! `tests/scalar_index_cache.rs`（Issue #473・構築とキャッシュのみ）と同じ流儀
-//! （`unique_db_path`／`CleanupGuard`、実 `Storage`＋`CpuScalarProvider`、
-//! `engine::tenant::insert_typed_row` による投入）で、`EngineCore::execute_sql`
-//! （`sql::exec::execute_statement_with_cache` の候補削減結線を必ず経由する
-//! production 経路）と `EngineCore::scalar_index_cache_stats()`（テナント ID・
-//! 値を含まないカウンタのみの観測用 API）を突き合わせる。
+//! `tests/scalar_index_cache.rs` と同じ流儀（`unique_db_path`／`CleanupGuard`、
+//! 実 `Storage`＋`CpuScalarProvider`、`engine::tenant::insert_typed_row` による投入）で、
+//! `EngineCore::execute_sql`（候補削減結線を必ず経由する production 経路）と
+//! `EngineCore::scalar_index_cache_stats()`（テナント ID・値を含まないカウンタのみの
+//! 観測用 API）を突き合わせる。
 //!
-//! 検証する契約（Issue #474 のスコープ）:
+//! 検証する契約:
 //! 1. 索引対応述語（等価・前方一致・`id` 単純比較・その組合せ）を持つクエリで、
 //!    初回（cold・全走査のみ。索引はこの回で構築される）と 2 回目以降
 //!    （hot・索引を候補削減に消費）の結果が完全一致し、2 回目以降は
@@ -22,12 +21,10 @@
 //! 5. RLS: 他テナントの private 行は索引経路でも一切露出しない
 //! 6. テーブル世代の進行後、索引は再構築され結果は一貫し続ける
 //!
-//! 加えて、列単位の索引対象除外（平均値長ゲート。Issue #632・
-//! `sql::scalar_index::MAX_SCALAR_INDEX_COLUMN_AVG_TEXT_LEN`）が SQL 表層の
-//! 述語評価に影響しないこと（除外列への述語は `FallbackNoIndex` として
-//! plain scan へ縮退しつつ、結果自体は常に全走査と一致し続けること）を
-//! 「除外される長文列（`body`）」を持つ専用スキーマ（`schema_with_body`）で
-//! 別途検証する（下部「列単位の索引対象除外」節参照）。
+//! 加えて、列単位の索引対象除外（平均値長ゲート。
+//! `sql::scalar_index::MAX_SCALAR_INDEX_COLUMN_AVG_TEXT_LEN`）が述語評価に影響
+//! しないこと（除外列への述語は `FallbackNoIndex` として plain scan へ縮退しつつ
+//! 結果は全走査と一致）を、長文列 `body` を持つ `schema_with_body` で別途検証する。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::EngineCore;
@@ -301,12 +298,10 @@ fn conjunction_of_metadata_and_id_predicates_cold_hot_equivalence() {
     assert_eq!(result_ids(&result), vec![6, 8, 10]);
 }
 
-/// `ScalarIndex::resolve_candidates` は述語ごとの候補列を全件集めてから交差
-/// する実装から、生成のたびにその場で累積へ交差する逐次方式へ変更した
-/// （codex-review P1 対応・PR #601。累計候補保持量に上限がなかった問題への
-/// 対応。モジュールドキュメント参照）。3 つ以上の索引対応述語（メタデータ 2 件
-/// ＋ `id` 範囲 1 件）を AND で束ねても、交差の評価順に関わらず正しい積集合に
-/// 一致することを固定する。
+/// `ScalarIndex::resolve_candidates` は、生成のたびにその場で累積へ交差する
+/// 逐次方式で候補を絞る（累計候補保持量に上限を置くため。モジュールドキュメント
+/// 参照）。3 つ以上の索引対応述語（メタデータ 2 件＋ `id` 範囲 1 件）を AND で
+/// 束ねても、交差の評価順に関わらず正しい積集合に一致することを固定する。
 #[test]
 fn conjunction_of_three_predicates_matches_all_oracle() {
     let path = unique_db_path("scalar-index-prune-conjunction-triple");
@@ -559,7 +554,7 @@ fn index_rebuilds_after_generation_bump_and_results_stay_consistent() {
     assert_cold_hot_equivalent(&core, "tenant-a", sql);
 }
 
-// --- 列単位の索引対象除外（平均値長ゲート。Issue #632） --------------------
+// --- 列単位の索引対象除外（平均値長ゲート） --------------------
 //
 // `sql::scalar_index::ScalarIndex::build` は平均値長が閾値（本リポジトリの
 // 実装既定値。`crates/engine/src/sql/scalar_index.rs::
@@ -567,8 +562,8 @@ fn index_rebuilds_after_generation_bump_and_results_stay_consistent() {
 // から除外する。除外は `candidates_for`/`column_groups` が `None` を返す
 // 既存の「列が索引未対応」契約へ合流するだけであり、`sql::exec` はこれを
 // `CandidateResolution::FallbackNoIndex` として plain scan へ縮退させる
-// （SELECT を先に流さなくても集計・GROUP BY 経路〔Issue #475〕から piggyback
-// で索引が構築される契約と同型で、除外判定自体は構築時に確定する）。
+// （SELECT を先に流さなくても集計・GROUP BY 経路から piggyback で索引が構築
+// される契約と同型で、除外判定自体は構築時に確定する）。
 
 /// `embedding`／`kind`（短い分類値）／`body`（除外対象になる長文自由記述）を
 /// 持つ専用スキーマ。既存 `schema()`／`insert_row` は非破壊のまま、本節専用に
@@ -610,7 +605,7 @@ fn insert_row_with_body(
     .expect("insert row");
 }
 
-/// 平均値長ゲート（Issue #632）で必ず除外される長さの `body` 値。閾値の
+/// 平均値長ゲートで必ず除外される長さの `body` 値。閾値の
 /// 具体値（本リポジトリの実装既定値）に依存しない安全マージンを取り、
 /// `id` ごとに一意な接頭辞（`body-{id}-`）を持たせて前方一致述語の
 /// テストでも `id` を一意に選別できるようにする。

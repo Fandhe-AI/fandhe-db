@@ -209,7 +209,7 @@ fn search_explain_reflects_scalar_declaration_target() {
     );
     assert_eq!(
         scalar_plan_line(&lang_eq),
-        // Issue #1066 PR #1155 との統合: 宣言で被覆された列への等価述語は
+        // 宣言で被覆された列への等価述語は
         // 使用索引名（`index=idx_lang`）も付く。
         "index_equality index=idx_lang",
         "declared column lang keeps its index-eligible token"
@@ -259,7 +259,7 @@ fn search_explain_reflects_scalar_declaration_target() {
     );
     assert_eq!(
         scalar_plan_line(&lang_and_id),
-        // Issue #1066 PR #1155 との統合: `id` 述語は `metadata_filters` に
+        // `id` 述語は `metadata_filters` に
         // 現れないため索引名注記の被覆判定対象外だが、`lang` 側の宣言列は
         // 被覆されるため `index=idx_lang` が付く。
         "index_conjunction index=idx_lang",
@@ -316,7 +316,7 @@ fn search_explain_matches_runtime_scalar_index_stats() {
             &mut session,
             &format!("EXPLAIN {lang_query}")
         )),
-        // Issue #1066 PR #1155 との統合: 被覆される宣言列への等価述語は
+        // 被覆される宣言列への等価述語は
         // 使用索引名（`index=idx_lang`）も付く。
         "index_equality index=idx_lang",
         "EXPLAIN must agree with the runtime index-scan path for lang"
@@ -343,16 +343,14 @@ fn search_explain_matches_runtime_scalar_index_stats() {
     );
 }
 
-/// codex-review P1 対応・PR #1158: 宣言列（`lang`）への述語が先に評価されて
-/// 候補が空集合になっても、`EXPLAIN` と実行時の経路選択が一致し続けること
-/// を固定する。旧実装は `ScalarIndex::resolve_candidates` の交差が空集合に
-/// なった時点で以降の述語（宣言外列 `topic`）を評価せず索引経路
-/// （`CandidateResolution::Use`）を返してしまい、`scalar_plan_under_target`
-/// の値に依存しない静的判定（宣言外列が 1 つでもあれば `plain_scan`）と
-/// 実行時の経路（`index_scans` を消費）が食い違っていた（結果の正しさ
-/// 自体は両経路とも「一致 0 件」で同じ）。`lang = 'zz'`（存在しない値。
-/// `lang` は宣言列で候補が確実に 0 件になる）と `topic = 'alpha'`（宣言外
-/// 列）の連言を、述語の順序を入れ替えた 2 パターンで固定する。
+/// 宣言列（`lang`）への述語が先に評価されて候補が空集合になっても、`EXPLAIN` と
+/// 実行時の経路選択が一致し続けることを固定する。`ScalarIndex::resolve_candidates`
+/// の交差が空集合になった時点で以降の述語（宣言外列 `topic`）を評価せず索引経路
+/// （`CandidateResolution::Use`）を返すと、`scalar_plan_under_target` の値に依存
+/// しない静的判定（宣言外列が 1 つでもあれば `plain_scan`）と実行時の経路
+/// （`index_scans` を消費）が食い違う（結果は両経路とも「一致 0 件」で同じ）。
+/// `lang = 'zz'`（宣言列で候補が確実に 0 件）と `topic = 'alpha'`（宣言外列）の
+/// 連言を、述語の順序を入れ替えた 2 パターンで固定する。
 #[test]
 fn search_explain_matches_runtime_when_declared_column_predicate_yields_empty_candidates() {
     let (core, _guard) = setup_hnsw_core();
@@ -465,7 +463,7 @@ fn aggregate_explain_reflects_scalar_declaration_target() {
         &mut session,
         "EXPLAIN SELECT COUNT(*) AS n FROM docs WHERE lang = 'ja'",
     );
-    // Issue #1066 PR #1155 との統合: `access_path: scalar_index_candidates`
+    // `access_path: scalar_index_candidates`
     // の集計 EXPLAIN で被覆される宣言列への等価述語は使用索引名も付く。
     assert_eq!(
         scalar_plan_line(&lang_count),

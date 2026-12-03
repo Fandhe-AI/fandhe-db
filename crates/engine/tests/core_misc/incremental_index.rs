@@ -288,7 +288,7 @@ fn resend_same_path_replaces_chunks_and_old_content_disappears() {
 
 #[test]
 fn empty_body_file_insert_is_rejected_and_does_not_wipe_existing_chunks() {
-    // Issue #68 レビュー指摘: 本文が空（または空白のみで `chunk_file` が
+    // 本文が空（または空白のみで `chunk_file` が
     // 0 チャンクを返す）ファイル形 INSERT を送ると、ガードなしでは既存チャンクを
     // 全削除したうえで挿入 0 件のまま世代だけ bump してコミットしてしまう
     // （実質的な索引破壊が「成功」応答になる）。fail-closed に拒否し、
@@ -442,8 +442,8 @@ fn embedder_failure_leaves_no_side_effects_and_returns_internal_error() {
 }
 
 /// `Embedder` 応答に非有限値（`NaN`/`±Inf`）が含まれる場合、書き込み前に
-/// fail-closed に拒否されることを固定する（codex-review P1 指摘・PR #221。
-/// SQL のベクトルリテラル経路と同じ防御をこの新経路にも適用する）。
+/// fail-closed に拒否されることを固定する（SQL のベクトルリテラル経路と
+/// 同じ防御をこの新経路にも適用する）。
 #[test]
 fn non_finite_embedding_values_are_rejected_before_write() {
     let path = unique_db_path("index-non-finite");
@@ -548,7 +548,7 @@ fn chunk_count_over_limit_is_rejected_with_no_side_effects() {
 
 /// サーバー側のチャンク化設定が不正（`lines_per_chunk == 0`）な場合、クライアント
 /// 入力起因の `54000`（payload too large）ではなくサーバー内部失敗 `XX000` を返す
-/// ことを固定する（Cursor Bugbot 指摘・PR #221。再試行・障害判定の誤導を防ぐ）。
+/// ことを固定する（再試行・障害判定の誤導を防ぐ）。
 #[test]
 fn invalid_chunking_config_is_reported_as_internal_error_not_payload_limit() {
     let path = unique_db_path("index-invalid-config");
@@ -602,7 +602,7 @@ fn invalid_chunking_config_is_reported_as_internal_error_not_payload_limit() {
 
 /// チャンク数と次元の積（埋め込み結果の総バイト数）に上限があり、個別上限内でも
 /// 積が上限を超える入力は埋め込み呼び出し前に拒否されることを固定する
-/// （codex-review P1 指摘・PR #221。OOM を誘発できる経路を塞ぐ）。
+/// （OOM を誘発できる経路を塞ぐ）。
 #[test]
 fn embedding_total_bytes_limit_rejects_chunk_count_times_dim_blowup() {
     const BIG_DIM: u32 = 65_536;
@@ -645,7 +645,7 @@ fn embedding_total_bytes_limit_rejects_chunk_count_times_dim_blowup() {
 }
 
 /// ベクトル分が上限内でも、チャンク数分だけ複製される Text 値（`lang` 等）の総量が
-/// 上限を超える入力は拒否されることを固定する（codex-review P1 指摘・PR #221）。
+/// 上限を超える入力は拒否されることを固定する。
 #[test]
 fn embedding_total_bytes_limit_counts_replicated_text_values() {
     let path = unique_db_path("index-total-bytes-text");
@@ -720,14 +720,12 @@ fn missing_embedder_is_rejected_fail_closed_with_no_side_effects() {
     assert_eq!(rows.rows.len(), 0);
 }
 
-// --- UNIQUE 制約つきテーブルへのファイル形 INSERT（TABLE-16・TASK-204、Issue #1072）---
+// --- UNIQUE 制約つきテーブルへのファイル形 INSERT（TABLE-16・TASK-204）---
 //
-// Issue #905（PR #1053）ではこの経路を早期ガードで一律拒否していたが、Issue #1072 で
-// 撤去した。ガードを外しても既存の一意性検査点（`constraint::enforce_row_constraints_in_txn`。
+// この経路に早期ガードはなく、既存の一意性検査点（`constraint::enforce_row_constraints_in_txn`。
 // `tenant::replace_typed_rows_by_text_key` ドキュメント参照）が同一 write トランザクション内
-// で必ず走るため、契約の変更は「一律 `22000` 拒否」から「置換成功、または宣言どおりの
-// `23505`」へ変わる。これはアサーションの弱体化ではなく、Issue #905 時点では未実装だった
-// 意味論（旧チャンクを母集合から除いた一意性検査）を実装した契約変更である。
+// で必ず走る。契約は「置換成功、または宣言どおりの `23505`」で、一意性検査は
+// 旧チャンクを母集合から除いて行う。
 
 fn new_core_with_unique_table(path: &std::path::Path, table_sql: &str) -> EngineCore {
     let storage = Storage::open(path).expect("open storage");

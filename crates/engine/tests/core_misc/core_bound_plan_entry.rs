@@ -1,13 +1,13 @@
 //! `EngineCore::execute_bound_scan_in_session`／`execute_bound_aggregate_in_session`
-//! （TASK-186・NOSQL-3・NOSQL-4・NOSQL-5。Issue #728）が、単一の `Storage` を
+//! （TASK-186・NOSQL-3・NOSQL-4・NOSQL-5）が、単一の `Storage` を
 //! `EngineCore` が所有したまま SQL テキストを経由せずに束縛済み scan／aggregate
 //! 計画を実行できること、RLS（`PolicyContext`）を暗黙適用すること、
 //! fail-closed に拒否すべき入力を拒否することを固定する結合テスト。
 //!
 //! `tests/sql_scan_public_api.rs`・`tests/sql_aggregate_public_api.rs` と異なり、
 //! ここでは `Storage` を `EngineCore::from_storage` へそのまま渡して単一
-//! `Storage` 構成を保つ（生 `redb::Database` の再オープンを使わない。本 Issue が
-//! 固定したいのはまさに「単一 `Storage` 構成での実行」であるため）。
+//! `Storage` 構成を保つ（生 `redb::Database` の再オープンを使わない。固定したいのは
+//! 「単一 `Storage` 構成での実行」であるため）。
 
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::core::{EngineCore, PlanSearchBinding};
@@ -233,7 +233,7 @@ fn scan_entry_rejects_bound_plan_for_another_table() {
     let session = SessionState::default();
 
     // `table = "docs"` を要求しつつ、closure は無関係なテーブル名で束縛済み
-    // 計画を返す（`BoundScan::new` の直接構築。TASK-186・NOSQL-3・Issue #726）。
+    // 計画を返す（`BoundScan::new` の直接構築。TASK-186・NOSQL-3）。
     let err = core
         .execute_bound_scan_in_session(&ctx_a, &session, TABLE, |_schema, _udfs| {
             Ok(BoundScan::new(
@@ -269,8 +269,7 @@ fn aggregate_entry_matches_sql_path_and_shares_visible_bitmap_cache() {
         .expect("execute_bound_aggregate_in_session should succeed")
     };
 
-    // 同じセッション経由の SQL 実行結果（`VisibleBitmapCache`・Issue #478 の
-    // 対象クエリ形）と `Cell` レベルで一致することを固定する。
+    // 同じセッション経由の SQL 実行結果（`VisibleBitmapCache` の対象クエリ形）と `Cell` レベルで一致することを固定する。
     let mut sql_session = SessionState::default();
     let sql_outcome = core
         .execute_sql_in_session(&ctx_a, &mut sql_session, "SELECT COUNT(*) FROM docs")
@@ -391,13 +390,11 @@ fn binder_receives_session_udf_registry() {
     );
 }
 
-/// TASK-186・NOSQL-4（Issue #768）: `execute_bound_aggregate_in_session` の
-/// binder closure が `BoundAggregate::new`（SQL テキスト非経由の直接構築）を
-/// 返す形で、SQL テキスト経由（`bind_aggregate`）と `Cell` レベルで完全一致し
-/// RLS（`ctx`）を暗黙適用することを固定する。`bound-plan-session-entry.md` が
-/// 「TASK-177 へ申し送り」としていた `BoundAggregate::new` の到達性が、本 Issue
-/// で初めて成立することの非 vacuous 証跡（`wire-server::http::query::aggregate`
-/// が呼ぶ経路そのものを in-process で再現する）。
+/// TASK-186・NOSQL-4: `execute_bound_aggregate_in_session` の binder closure が
+/// `BoundAggregate::new`（SQL テキスト非経由の直接構築）を返す形で、SQL テキスト
+/// 経由（`bind_aggregate`）と `Cell` レベルで完全一致し RLS（`ctx`）を暗黙適用
+/// することを固定する。`BoundAggregate::new` の到達性の非 vacuous 証跡
+/// （`wire-server::http::query::aggregate` が呼ぶ経路を in-process で再現する）。
 #[test]
 fn aggregate_entry_accepts_binder_built_without_sql_text() {
     let path = unique_db_path("bound-plan-aggregate-no-sql-text");
@@ -443,7 +440,7 @@ fn aggregate_entry_accepts_binder_built_without_sql_text() {
     assert_eq!(bound_result.rows[0].cells[0], Cell::Integer(5));
     assert_eq!(bound_result.rows[0].cells[1], Cell::Text("en".to_string()));
 }
-// --- search（TASK-186・NOSQL-2。Issue #764）: `execute_bound_search_in_session`
+// --- search（TASK-186・NOSQL-2）: `execute_bound_search_in_session`
 // （`vector` 指定）・`execute_bound_plan_search_in_session`（`plan` 指定）------
 
 /// `body` 列を持つスキーマ（`USING PLAN` の本文列規約に必要。`schema()` は
@@ -793,16 +790,12 @@ fn plan_entry_does_not_invoke_llm_when_binder_fails_pre_check() {
 }
 
 /// `pre_check`（binder）が返すエラーは、辞書必須列（`path`/`body`）を欠く
-/// テーブルに対しても辞書必須列検証（`22000`）より優先される（codex-review
-/// P1 指摘対応・PR #828。`run_using_plan_select` が辞書必須列検証を
-/// `pre_check` より先に行うと、辞書必須列を欠くテーブルに対して `pre_check`
-/// が返すべきエラー——ここでは `declarative_filter::check_filter_count` が
-/// フィルタ件数超過時に返す `54000`——より先に `22000` が確定してしまう
-/// 回帰。`crates/engine/tests/core_explain_plan_entry.rs::
-/// explain_entry_prioritizes_binder_plan_missing_error_over_dictionary_columns`
-/// と対になる検証で、`run_explain_plan`〔`EXPLAIN` 経路〕・
-/// `run_using_plan_select`〔通常検索経路〕の双方が同一の優先順位を保つ
-/// ことを固定する）。
+/// テーブルに対しても辞書必須列検証（`22000`）より優先される。
+/// `run_using_plan_select` が辞書必須列検証を先に行うと、`pre_check` が返す
+/// エラー（ここでは `declarative_filter::check_filter_count` のフィルタ件数
+/// 超過 `54000`）より先に `22000` が確定してしまう。
+/// `core_explain_plan_entry.rs::explain_entry_prioritizes_binder_plan_missing_error_over_dictionary_columns`
+/// と対で、`run_explain_plan`・`run_using_plan_select` が同一の優先順位を保つことを固定する。
 #[test]
 fn plan_entry_prioritizes_pre_check_error_over_dictionary_columns() {
     let path = unique_db_path("bound-plan-plan-pre-check-vs-dictionary");
@@ -892,9 +885,9 @@ fn plan_entry_fails_closed_without_query_planner_or_embedder() {
 /// `VECTOR` 列を持たないテーブルへの `plan` 指定検索は、LLM 展開・再埋め込み
 /// （高コスト I/O）を一切行わずに `22000` で拒否される（`sql::using_plan::
 /// pre_check_bindable` が SQL 表層 `USING PLAN` で保証する fail-closed 順序と
-/// 同一。codex-review 指摘対応・PR #827。`crate::sql::parser::vector_column`
+/// 同一）。`crate::sql::parser::vector_column`
 /// が pre_check クロージャ内で先に呼ばれることの非 vacuous な証跡として
-/// `CountingStubLlmClient` の呼び出し回数を 0 のまま固定する）。
+/// `CountingStubLlmClient` の呼び出し回数を 0 のまま固定する。
 #[test]
 fn plan_entry_rejects_table_without_vector_column_before_llm_call() {
     let path = unique_db_path("bound-plan-plan-no-vector-column");
