@@ -61,11 +61,10 @@ impl From<FrameError> for HandshakeError {
     }
 }
 
-/// [`write_error_response`] が [`crate::error_response::encode`]（ErrorResponse
-/// バイト列組み立ての唯一の実体。TASK-153・ERR-1・codex-review P1 指摘対応・
-/// PR #258）に委譲する際のエラー写像。フレーム長超過等のエンコード失敗は
-/// fail-closed に倒し `Protocol` 分類として扱う（本モジュールの `class`/`message`
-/// 引数は固定英語文言のみを渡す契約のため実運用では発生しない想定）。
+/// [`write_error_response`] が [`crate::error_response::encode`]（ErrorResponse バイト列組み立ての
+/// 唯一の実体。TASK-153・ERR-1）に委譲する際のエラー写像。フレーム長超過等のエンコード失敗は
+/// fail-closed に倒し `Protocol` 分類として扱う（本モジュールの `class`/`message` 引数は固定英語文言のみを
+/// 渡す契約のため実運用では発生しない想定）。
 impl From<crate::result_encoder::EncodeError> for HandshakeError {
     fn from(_: crate::result_encoder::EncodeError) -> Self {
         HandshakeError::Protocol("failed to encode error response")
@@ -327,14 +326,11 @@ pub(crate) fn write_ready_for_query_synced_io<S: WireStream>(
     stream.write_all(&ready_for_query_frames(session, txn))
 }
 
-/// `ReadyForQuery`（'Z'）を単独送出する（ハンドシェイク完了直後など、応答
-/// バッファ組み立てを経由しない経路向け）。バイトレイアウトの実体は
-/// `crate::result_encoder::encode_ready_for_query`（Issue #481）に一元化した
-/// ―― 以前は本関数がレイアウトを個別に持っており、`crate::response_buffer::
-/// ResponseBuffer` へ他フレームと同じ形で積める関数が無かった。`status` は
-/// 明示トランザクション（SQL-31・TASK-221・WIRE-19）の状態バイトへそのまま
-/// 写像する。呼び出し元に `SessionTransaction` が無い箇所（ハンドシェイク
-/// 直後）は `TransactionStatus::Idle` を渡す。
+/// `ReadyForQuery`（'Z'）を単独送出する（ハンドシェイク完了直後など、応答バッファ組み立てを
+/// 経由しない経路向け）。バイトレイアウトの実体は `crate::result_encoder::encode_ready_for_query`
+/// に一元化している（`crate::response_buffer::ResponseBuffer` へ他フレームと同じ形で積める）。
+/// `status` は明示トランザクション（SQL-31・TASK-221・WIRE-19）の状態バイトへそのまま写像する。
+/// 呼び出し元に `SessionTransaction` が無い箇所（ハンドシェイク直後）は `TransactionStatus::Idle` を渡す。
 fn write_ready_for_query<S: WireStream>(
     stream: &mut S,
     status: engine::sql::transaction::TransactionStatus,
@@ -359,13 +355,10 @@ pub(crate) fn write_error_response_io<S: WireStream>(
     write_error_response(stream, class, message).map_err(io::Error::from)
 }
 
-/// バイト列組み立ては [`crate::error_response::encode`] に委譲する（`ErrorClass`
-/// から severity・SQLSTATE を一元的に決定し、通常応答経路がこの横断写像を必ず
-/// 経由するようにする。TASK-153・ERR-1・codex-review P1 指摘対応・PR #258。
-/// 以前は `crate::result_encoder::encode_error_response`〔`&str` の SQLSTATE を
-/// そのまま受け取り severity は `ERROR` 固定〕を経由しており、`ErrorClass::
-/// ConnectionLimitExceeded` のような `FATAL` 契約の分類でも `ERROR` に丸められる
-/// 不整合があった）。
+/// バイト列組み立ては [`crate::error_response::encode`] に委譲する（`ErrorClass` から severity・SQLSTATE を
+/// 一元的に決定し、通常応答経路がこの横断写像を必ず経由するようにする。TASK-153・ERR-1。
+/// `&str` の SQLSTATE を受け取り severity を `ERROR` 固定にする経路では、`ErrorClass::ConnectionLimitExceeded`
+/// のような `FATAL` 契約の分類でも `ERROR` に丸められてしまう）。
 fn write_error_response<S: WireStream>(
     stream: &mut S,
     class: ErrorClass,
@@ -432,7 +425,7 @@ fn negotiate_startup(stream: &mut TcpStream) -> Result<StartupParams> {
 ///
 /// 終端（空キー）を読んだ時点で `params_body` を使い切っていること（終端後の
 /// 残余バイトがないこと）・`user` キーが複数回出現しないことを検証する
-/// （review 指摘: 残余バイトの無視・重複キーの後勝ち上書きは、フレーミングの
+/// （残余バイトの無視・重複キーの後勝ち上書きは、フレーミングの
 /// 曖昧さやテナント決定への不正な入力混入余地を生むため fail-closed で拒否する）。
 fn parse_startup_params(params_body: &[u8]) -> Result<StartupParams> {
     let mut pos = 0usize;
@@ -507,7 +500,7 @@ const MAX_ROW_SECURITY_SETTING_LEN: usize = 16;
 /// PasswordMessage（'p'）を読み、末尾 null を除いた生パスワードバイト列を返す。
 ///
 /// body は null 終端 C 文字列 1 個であること（末尾以外に NUL を含む不正フレームは
-/// 拒否する。review 指摘: `password\0suffix\0` のような多重 NUL フレームを
+/// 拒否する。`password\0suffix\0` のような多重 NUL フレームを
 /// Argon2id 照合へそのまま渡すと、フレーミングの曖昧さがパスワード照合の意味論に
 /// 混入するため fail-closed で拒否する）。
 fn read_password_message<S: WireStream>(stream: &mut S) -> Result<Vec<u8>> {
@@ -543,28 +536,24 @@ fn read_password_message<S: WireStream>(stream: &mut S) -> Result<Vec<u8>> {
     Ok(password.to_vec())
 }
 
-/// 認証成功後の最小メッセージループ。`engine` が `Some` の場合、簡易クエリ
-/// （'Q'）は UTF-8 検証後 [`crate::simple_query::execute_and_respond`] へ委譲し、
-/// engine の SQL 表層で実行した結果（または SQL エラー）を wire メッセージへ
-/// 整形して返す（TASK-73・WIRE-1）。`engine` が `None`（`handle_connection_bounded`
-/// 経由の後方互換パス）の場合は従来どおり未実装エラー（SQLSTATE `0A000`）を返す。
-/// いずれの経路も Terminate（'X'）で正常終了する。それ以外の型（拡張クエリ
-/// プロトコル等）は `protocol_dispatch` へ委譲し、fail-closed でエラー応答後に
-/// 接続を切断する（TASK-71・WIRE-8 で正式化済み）。
+/// 認証成功後の最小メッセージループ。`engine` が `Some` の場合、簡易クエリ（'Q'）は UTF-8 検証後
+/// [`crate::simple_query::execute_and_respond`] へ委譲し、engine の SQL 表層で実行した結果
+/// （または SQL エラー）を wire メッセージへ整形して返す（TASK-73・WIRE-1）。`engine` が `None`
+/// （`handle_connection_bounded` 経由）の場合は未実装エラー（SQLSTATE `0A000`）を返す。
+/// いずれの経路も Terminate（'X'）で正常終了する。それ以外の型（拡張クエリプロトコル等）は
+/// `protocol_dispatch` へ委譲し、fail-closed でエラー応答後に接続を切断する（TASK-71・WIRE-8）。
 ///
-/// `Q`・`X` いずれも構造検証を行う（review 指摘: 構造を検証せず読み捨てるだけでは
-/// フレーミングの曖昧さが残る）。`Q` は単一の NUL 終端文字列（空 body・終端 NUL
-/// なし・末尾以外の埋め込み NUL はいずれも拒否）に加え、本文が UTF-8 として
-/// 妥当であることを要求する（`simple_query`／engine の SQL 表層はいずれも `&str`
-/// のみを受け取る契約のため、境界はここで確定させる。不正 UTF-8 は `08P01` で
-/// fail-closed に拒否する）。`X` は length=4・body が厳密に空であることを要求し、
-/// 違反は protocol violation として fail-closed で扱う。
+/// `Q`・`X` いずれも構造検証を行う（構造を検証せず読み捨てるだけではフレーミングの曖昧さが残る）。
+/// `Q` は単一の NUL 終端文字列（空 body・終端 NUL なし・末尾以外の埋め込み NUL はいずれも拒否）に加え、
+/// 本文が UTF-8 として妥当であることを要求する（`simple_query`／engine の SQL 表層はいずれも `&str`
+/// のみを受け取る契約のため、境界はここで確定させる。不正 UTF-8 は `08P01` で fail-closed に拒否する）。
+/// `X` は length=4・body が厳密に空であることを要求し、違反は protocol violation として
+/// fail-closed で扱う。
 ///
-/// `ctx` は認証成功時に導出された `engine::policy::PolicyContext`（テナント境界・
-/// 可視性判定の唯一の入力経路）、`session` は接続単位の
-/// `engine::sql::mode::SessionState`（取得モード・宣言的 UDF レジストリ）で、
-/// いずれも本ループの全クエリを通じて 1 個の値を使い回す（`EngineCore` 自体は
-/// セッション状態を保持しない設計。`sql::mode` モジュールドキュメント参照）。
+/// `ctx` は認証成功時に導出された `engine::policy::PolicyContext`（テナント境界・可視性判定の
+/// 唯一の入力経路）、`session` は接続単位の `engine::sql::mode::SessionState`（取得モード・
+/// 宣言的 UDF レジストリ）で、いずれも本ループの全クエリを通じて 1 個の値を使い回す
+/// （`EngineCore` 自体はセッション状態を保持しない設計。`sql::mode` モジュールドキュメント参照）。
 fn post_auth_loop<'e, S: WireStream>(
     stream: &mut S,
     ctx: &engine::policy::PolicyContext,
@@ -590,12 +579,11 @@ fn post_auth_loop<'e, S: WireStream>(
                 None => return Ok(()),
             };
 
-        // SQL-31・TASK-221（PR #1041 レビュー指摘）: 明示トランザクションの持続時間
-        // 上限を、要求の種類（Sync・Flush 等 SQL を伴わない要求を含む）を問わず
-        // 受信のたびに検査する。期限を過ぎていれば共有書き込みトランザクションを
-        // abort してライタを解放し `Failed` へ遷移させる（最初の文／`COMMIT` には
-        // `54000` が返る）。無通信の間の期限到達は [`read_next_frame_header`] が
-        // 受信待ちを期限で打ち切って同じ遷移を行う。
+        // SQL-31・TASK-221: 明示トランザクションの持続時間上限を、要求の種類（Sync・Flush 等 SQL を
+        // 伴わない要求を含む）を問わず受信のたびに検査する。期限を過ぎていれば共有書き込み
+        // トランザクションを abort してライタを解放し `Failed` へ遷移させる（最初の文／`COMMIT` には
+        // `54000` が返る）。無通信の間の期限到達は [`read_next_frame_header`] が受信待ちを期限で
+        // 打ち切って同じ遷移を行う。
         if let Some(txn) = txn.as_mut() {
             txn.release_if_expired();
             // 拡張クエリプロトコルのエラー後（`ignore_till_sync`）は、ループ末尾の
@@ -613,13 +601,11 @@ fn post_auth_loop<'e, S: WireStream>(
             extended.purge_expired_portals(txn.active_generation());
         }
 
-        // SQL-31・TASK-221（PR #1041 レビュー指摘）: `Active` の間は、型バイトに
-        // 続く長さ・本文の受信全体にも持続時間上限（と接続の読み取りタイムアウト）
-        // までの期限を課す。本文を少しずつ送り続けて上限後もライタを保持させる
-        // 経路を塞ぐためで、期限を過ぎたら応答を送らずに接続を閉じ（I/O エラー）、
-        // `SessionTransaction` の drop でライタを解放する。読み取り 1 回あたりの
-        // 待機は短い読み取りタイムアウトで区切り、期限の確認を
-        // `framing::FrameDeadlineGuard` が行う。次の反復の
+        // SQL-31・TASK-221: `Active` の間は、型バイトに続く長さ・本文の受信全体にも持続時間上限
+        // （と接続の読み取りタイムアウト）までの期限を課す。本文を少しずつ送り続けて上限後もライタを
+        // 保持させる経路を塞ぐためで、期限を過ぎたら応答を送らずに接続を閉じ（I/O エラー）、
+        // `SessionTransaction` の drop でライタを解放する。読み取り 1 回あたりの待機は短い読み取り
+        // タイムアウトで区切り、期限の確認を `framing::FrameDeadlineGuard` が行う。次の反復の
         // [`read_next_frame_header`] が読み取りタイムアウトを戻す。
         let _frame_deadline = match txn.as_ref().and_then(|t| t.remaining_duration()) {
             Some(remaining) => {
@@ -636,25 +622,19 @@ fn post_auth_loop<'e, S: WireStream>(
             None => None,
         };
 
-        // WIRE-11 確定化（Issue #934）: 拡張クエリプロトコルのエラー後は
-        // Sync（'S'）まで後続メッセージを破棄する「同期回復」モードに入る
-        // （`extended_query` モジュールドキュメント「エラー後の同期回復」節）。
-        // 'S' はここでは処理せず下の通常分岐へフォールスルーさせてフラグを
-        // 解除する。'X' は通常の分岐（559 行目付近）と同じく length=4・body
-        // 厳密に空であることを検証してから終了する（PR #1013 レビュー指摘・
-        // codex P1: 検証を素通りする経路があると、長さフィールド欠落・不正長・
-        // 余剰 body を持つ malformed Terminate が「エラー後」という条件だけで
-        // 正規の Terminate として受理されてしまい、フレーミング検証契約が
-        // ignore_till_sync モードでだけ回避可能になる）。長さ検証自体が失敗
-        // した場合は通常の `X` 分岐と同じく `?` で fail-closed に伝播する。
-        // Issue #1761（WIRE-21 (3) ポインタ）: COPY 失敗後にクライアントが送り続ける
-        // CopyData（'d'）・CopyDone（'c'）・CopyFail（'f'）は応答なしで読み捨てて
-        // 接続を継続する（失敗の発生源が COPY か否かを問わず同期回復中は一律）。
+        // WIRE-11: 拡張クエリプロトコルのエラー後は Sync（'S'）まで後続メッセージを破棄する
+        // 「同期回復」モードに入る（`extended_query` モジュールドキュメント「エラー後の同期回復」節）。
+        // 'S' はここでは処理せず下の通常分岐へフォールスルーさせてフラグを解除する。'X' は通常の分岐と
+        // 同じく length=4・body 厳密に空であることを検証してから終了する（検証を素通りする経路があると、
+        // 長さフィールド欠落・不正長・余剰 body を持つ malformed Terminate が「エラー後」という条件だけで
+        // 正規の Terminate として受理され、フレーミング検証契約が ignore_till_sync モードでだけ回避可能になる）。
+        // 長さ検証自体が失敗した場合は通常の `X` 分岐と同じく `?` で fail-closed に伝播する。
+        // WIRE-21 (3): COPY 失敗後にクライアントが送り続ける CopyData（'d'）・CopyDone（'c'）・
+        // CopyFail（'f'）は、失敗の発生源が COPY か否かを問わず同期回復中は応答なしで読み捨てて接続を継続する。
         // 本文はアロケートせず `discard_body` で捨て、バイト・件数の二重予算
         // （`copy::enforce_discard_budget`）で有界化する。超過は `08P01` + 切断。
-        // 同期回復の外での 'd'/'c'/'f' は WIRE-8 の `0A000` + 切断のまま。
-        // FunctionCall・未知の型バイトは fail-closed に `reject_and_close`
-        // （既存の WIRE-8 契約のまま）。それ以外（'Q'/'P'/'D'/'B'/'E'/'C'/'H'）は
+        // 同期回復の外での 'd'/'c'/'f' は WIRE-8 の `0A000` + 切断。FunctionCall・未知の型バイトは
+        // fail-closed に `reject_and_close`（WIRE-8 契約）。それ以外（'Q'/'P'/'D'/'B'/'E'/'C'/'H'）は
         // 長さフィールドのみ検証して本文を読み捨て、応答を一切送らない。
         if extended.ignore_till_sync && type_byte != b'S' {
             if type_byte == b'X' {
@@ -762,12 +742,10 @@ fn post_auth_loop<'e, S: WireStream>(
                 let text = std::str::from_utf8(text)
                     .map_err(|_| HandshakeError::Protocol("query text is not valid UTF-8"))?;
 
-                // PostgreSQL は simple Query の処理を無名 statement／無名 portal
-                // への暗黙の Parse／Bind／Execute と同一視し、その処理時に両方を
-                // 破棄する。拡張クエリプロトコルで確立した無名 portal を残した
-                // まま simple Query を発行すると、後続の `Execute("")` が
-                // simple Query 実行前の古い portal を誤って再開してしまう
-                // （Cursor Bugbot Medium 指摘・PR #1013）。名前付き
+                // PostgreSQL は simple Query の処理を無名 statement／無名 portal への暗黙の
+                // Parse／Bind／Execute と同一視し、その処理時に両方を破棄する。拡張クエリプロトコルで
+                // 確立した無名 portal を残したまま simple Query を発行すると、後続の `Execute("")` が
+                // simple Query 実行前の古い portal を誤って再開してしまう。名前付き
                 // statement／portal は維持する（PostgreSQL と同じ挙動）。
                 extended.discard_unnamed_for_simple_query();
 
@@ -783,17 +761,12 @@ fn post_auth_loop<'e, S: WireStream>(
                         // Issue #1798: この Query（COPY のサブプロトコルを含む）の実行中だけ
                         // 切断検出の中断スコープを有効にする。
                         let _interrupt = crate::liveness::install(probe_sock.as_ref());
-                        // Issue #1175: `COPY`（WIRE-17）を含むすべての 'Q' 本文を
-                        // `execute_and_respond` へ委譲する。COPY の判定・状態検査・
-                        // サブプロトコルは文単位で `simple_query::run_copy_statement`
-                        // が担う（複数文メッセージの 2 文目以降の COPY を扱うため、
-                        // 従来のメッセージ全文の覗き見はここから移した）。
-                        // Issue #939 レビュー指摘（discussion_r4096720859）: COPY
-                        // サブプロトコル中に Terminate（'X'）を受信した場合は
-                        // `LoopSignal::Closed` が返る。ここで判定せず捨てると、
-                        // クライアントは切断済みのつもりで応答を待たなくなる一方
-                        // サーバー側は接続スロットを保持し続けてしまう
-                        // （`P`／`D` 分岐と同じ判定作法）。
+                        // `COPY`（WIRE-17）を含むすべての 'Q' 本文を `execute_and_respond` へ委譲する。
+                        // COPY の判定・状態検査・サブプロトコルは文単位で `simple_query::run_copy_statement`
+                        // が担う（複数文メッセージの 2 文目以降の COPY を扱うため）。COPY サブプロトコル中に
+                        // Terminate（'X'）を受信した場合は `LoopSignal::Closed` が返る。ここで判定せず捨てると、
+                        // クライアントは切断済みのつもりで応答を待たなくなる一方サーバー側は接続スロットを
+                        // 保持し続けてしまう（`P`／`D` 分岐と同じ判定作法）。
                         match crate::simple_query::execute_and_respond(
                             stream, engine, ctx, session, txn, text,
                         )? {
@@ -840,7 +813,7 @@ fn post_auth_loop<'e, S: WireStream>(
                     _ => {
                         // `other` 分岐（WIRE-8）と同じく、`0A000` を返す前に長さ
                         // フィールド自体を検証する（malformed frame を正規の
-                        // 未対応機能扱いにしない。レビュー指摘の回帰防止）。
+                        // 未対応機能扱いにしない）。
                         framing::validate_typed_message_length_prefix(
                             stream,
                             framing::MIN_TYPED_MESSAGE_LEN,
@@ -910,7 +883,7 @@ fn post_auth_loop<'e, S: WireStream>(
                     return Ok(());
                 }
             },
-            // SQL-31・TASK-221（Issue #942 codex-review 指摘対応）: `engine` が
+            // SQL-31・TASK-221: `engine` が
             // `Some` の間は `txn` も `Some`（`'Q'` 分岐と同じ不変条件。
             // `post_auth_loop` 呼び出し元で対で構築する）。拡張クエリプロトコル
             // 経由の Execute も簡易クエリと同一の `SessionTransaction` を共有し、
@@ -1032,7 +1005,7 @@ fn post_auth_loop<'e, S: WireStream>(
                 // `0A000`（未対応機能）を返すと、長さフィールド欠落・範囲外の
                 // malformed frame まで正規の未対応機能扱いにしてしまい、既存の
                 // framing/protocol error 契約（`54000`/`08P01`）を迂回してしまう
-                // ため（レビュー指摘の回帰防止）。本文自体は読まない
+                // ため。本文自体は読まない
                 // （`protocol_dispatch` 側が型バイトのみで分類し、ErrorResponse
                 // 送出後は有界 lingering close で未読データを読み捨てる。
                 // ポインタ: TASK-71・WIRE-8）。
@@ -1047,7 +1020,7 @@ fn post_auth_loop<'e, S: WireStream>(
             }
         }
 
-        // SQL-31・TASK-221（PR #1041 レビュー指摘）: 拡張クエリプロトコルの
+        // SQL-31・TASK-221: 拡張クエリプロトコルの
         // Parse／Bind／Describe／Execute 等でエラー応答を返した場合
         // （`ignore_till_sync` が立つ）、明示トランザクション中なら種類を問わず
         // `Failed` へ遷移させる（PostgreSQL と同じ）。`Active` のまま残すと後続の
@@ -1075,17 +1048,14 @@ pub(crate) const MIN_BOUNDED_READ_WAIT: Duration = Duration::from_millis(1);
 /// 期限を確認する。期限超過の検出遅れの上限でもある）。
 pub(crate) const FRAME_DEADLINE_POLL: Duration = Duration::from_millis(100);
 
-/// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221。PR #1041
-/// レビュー指摘）。
+/// [`post_auth_loop`] が次の要求の型バイトを待つ（SQL-31・TASK-221）。
 ///
-/// 明示トランザクションが `Active`（共有書き込みトランザクション＝単一ライタを
-/// 保持中）の間は、受信待ちの読み取りタイムアウトを「持続時間上限までの残り
-/// 時間」と接続の読み取りタイムアウト（`base_timeout`。WIRE-5）の小さい方へ
-/// 切り詰める。期限到達でタイムアウトした場合は
-/// `engine::sql::transaction::SessionTransaction::release_if_expired` で abort
-/// してライタを解放し（応答は送らない。受信のたびの検査と同じく、次の文／
-/// `COMMIT` に `54000` が返る）、接続は維持したまま受信待ちを続ける。これにより
-/// 無通信のクライアントが上限を超えてライタを占有し続けることはない。
+/// 明示トランザクションが `Active`（共有書き込みトランザクション＝単一ライタを保持中）の間は、
+/// 受信待ちの読み取りタイムアウトを「持続時間上限までの残り時間」と接続の読み取りタイムアウト
+/// （`base_timeout`。WIRE-5）の小さい方へ切り詰める。期限到達でタイムアウトした場合は
+/// `engine::sql::transaction::SessionTransaction::release_if_expired` で abort してライタを解放し
+/// （応答は送らない。次の文／`COMMIT` に `54000` が返る）、接続は維持したまま受信待ちを続ける。
+/// これにより無通信のクライアントが上限を超えてライタを占有し続けることはない。
 ///
 /// - `Failed` は既にライタを解放済みのため切り詰めの対象外（`Idle` と同じく
 ///   `base_timeout` のまま待つ。この経路はシステムコールを追加しない）。
@@ -1193,27 +1163,21 @@ fn respond_and_close<S: WireStream>(
 
 /// 1 接続ぶんのハンドシェイク・認証・最小クエリループ全体。
 /// `server::accept_loop_with_limiter` の接続受け付けスレッドから呼ばれる。
-/// 戻り値の `Err` はネットワーク I/O 異常（クライアント切断・読み取り
-/// タイムアウト等）を表し、呼び出し元はログのみでスレッドを終了してよい
-/// （他接続には影響させない）。
+/// 戻り値の `Err` はネットワーク I/O 異常（クライアント切断・読み取りタイムアウト等）を表し、
+/// 呼び出し元はログのみでスレッドを終了してよい（他接続には影響させない）。
 ///
-/// 読み取りタイムアウト（`limits::READ_TIMEOUT`）は呼び出し元の
-/// `server::accept_loop_with_limiter` が受理直後に一度だけソケットへ設定済み
-/// であり、本関数はそれを認証前後で変更しない（WIRE-5: 接続全体に同一の期限を
-/// 適用する）。例外は明示トランザクションが `Active` の間の要求待ちで、持続時間
-/// 上限の残り時間へ一時的に切り詰める（無通信の上限そのものは不変。
-/// [`read_next_frame_header`] 参照。SQL-31・TASK-221）。タイムアウト由来の `io::Error`（`TimedOut` / `WouldBlock`）は
-/// ここで捕捉して ErrorResponse を書くことはせず、そのまま `Err` として
+/// 読み取りタイムアウト（`limits::READ_TIMEOUT`）は呼び出し元が受理直後に一度だけソケットへ設定済みで、
+/// 本関数は認証前後で変更しない（WIRE-5: 接続全体に同一の期限を適用する）。例外は明示トランザクションが
+/// `Active` の間の要求待ちで、持続時間上限の残り時間へ一時的に切り詰める（無通信の上限そのものは不変。
+/// [`read_next_frame_header`] 参照。SQL-31・TASK-221）。タイムアウト由来の `io::Error`
+/// （`TimedOut` / `WouldBlock`）はここで捕捉して ErrorResponse を書くことはせず、そのまま `Err` として
 /// 呼び出し元へ返す（応答なしでクローズすることが WIRE-5 の契約）。
 ///
-/// 対応: TASK-69（WIRE-5）。旧 3 引数シグネチャ（`post_auth_idle_timeout` を
-/// 直接受け取る形）は [`handle_connection`]（deprecated 互換ラッパー）として
-/// 維持する（codex-review / Cursor Bugbot 再指摘: 別名ラッパーでは後方互換に
-/// ならず、旧名・旧シグネチャをそのまま残す必要がある）。
+/// 対応: TASK-69（WIRE-5）。旧 3 引数シグネチャ（`post_auth_idle_timeout` を直接受け取る形）は
+/// [`handle_connection`]（deprecated 互換ラッパー）として維持する。
 ///
-/// `engine` が `None` の場合、簡易クエリには従来どおり `0A000`（未実装）を返す
-/// （本関数の既存呼び出し元・既存テストの契約を変えない）。`Some` を渡す新規
-/// エントリポイントは [`handle_connection_with_engine`]（TASK-73・WIRE-1）。
+/// `engine` が `None` の場合、簡易クエリには `0A000`（未実装）を返す。`Some` を渡す新規エントリポイントは
+/// [`handle_connection_with_engine`]（TASK-73・WIRE-1）。
 pub fn handle_connection_bounded(stream: TcpStream, store: &UserStore) -> io::Result<()> {
     handle_connection_inner(stream, store, None)
 }
@@ -1485,7 +1449,7 @@ fn authenticate_scram<S: WireStream>(
         scram::ChannelBinding::TlsServerEndPoint => cb_end_point.clone().unwrap_or_default(),
     };
 
-    // P0 review 指摘（Issue #940 PR #1006）: モック検証子の生成コストが
+    // モック検証子の生成コストが
     // 既知/未知ユーザー間で非対称だと、`AuthenticationSASLContinue` 到着まで
     // の時間差でユーザー存在を列挙されうる（既知ユーザーは保存済み検証子の
     // `clone` のみ、未知ユーザーは `mock_verifier` が HMAC-SHA256 を 3 回
@@ -1913,19 +1877,12 @@ fn run_authenticated_session<S: WireStream>(
     let outcome = match authenticate(stream, store, engine, &username) {
         Ok(o) => o,
         Err(e) => {
-            // Cursor Bugbot 指摘（Issue #940 PR #1006）: `authenticate` の
-            // `HandshakeError::Protocol` は `respond_and_close` の
-            // `fallback_message` をそのまま ErrorResponse の M フィールドへ
-            // 使う（`Frame` エラーは `frame_err.client_message()` を優先する
-            // ため本分岐の対象外）。cleartext フローの
-            // `read_password_message` が返す `Protocol` エラー（不正な
-            // PasswordMessage）は本 Issue 以前 `"invalid password message"`
-            // だったが、cleartext/SCRAM 共通の `authenticate()` へ統合した際に
-            // 単一の `"invalid message frame"` へ潰れ既定 cleartext 経路の
-            // ErrorResponse がビット同一でなくなっていた。認証方式ごとに
-            // fallback を分けて既定 cleartext 経路の応答を復元する
-            // （SCRAM 経路は本 Issue で新設のため従来メッセージを持たず
-            // `"invalid message frame"` のまま）。
+            // `authenticate` の `HandshakeError::Protocol` は `respond_and_close` の `fallback_message` を
+            // そのまま ErrorResponse の M フィールドへ使う（`Frame` エラーは `frame_err.client_message()` を
+            // 優先するため本分岐の対象外）。cleartext フローの不正な PasswordMessage は
+            // `"invalid password message"` を返す契約のため、cleartext/SCRAM 共通の `authenticate()` でも
+            // 認証方式ごとに fallback を分けて既定 cleartext 経路の応答を保つ
+            // （SCRAM 経路は `"invalid message frame"`）。
             let fallback = match store.auth_method() {
                 AuthMethod::Cleartext => "invalid password message",
                 AuthMethod::ScramSha256 => "invalid message frame",
@@ -2223,18 +2180,13 @@ fn handle_tls_upgrade(
     result
 }
 
-/// 旧 `(stream, store, post_auth_idle_timeout)` 3 引数シグネチャとの後方互換
-/// ラッパー（**旧名・旧シグネチャをそのまま維持**。codex-review / Cursor
-/// Bugbot 再指摘: 別名のラッパーを追加するだけでは呼び出し元のコンパイルが
-/// 通らず後方互換にならないため、新実装は [`handle_connection_bounded`]
-/// という別名へ移し、この名前・シグネチャの方を互換層として残す）。
+/// 旧 `(stream, store, post_auth_idle_timeout)` 3 引数シグネチャの後方互換ラッパー
+/// （旧名・旧シグネチャを維持する。新実装は [`handle_connection_bounded`]）。
 ///
-/// TASK-69（WIRE-5）で読み取りタイムアウトは認証前後で切り替えない単一値方式
-/// （`server::accept_loop_with_limiter` が受理直後に一度だけ設定する）へ統一
-/// され、本体の実装はタイムアウトを受け取らない 2 引数シグネチャへ移行した。
-/// 本関数はすでに公開 API として利用側に届いている可能性のある旧シグネチャを
-/// 維持しつつ、内部では新実装（[`handle_connection_bounded`]）へ委譲する
-/// （`server::bind_loopback` と同じ後方互換方針）。
+/// 読み取りタイムアウトは認証前後で切り替えない単一値方式（`server::accept_loop_with_limiter` が
+/// 受理直後に一度だけ設定する。TASK-69・WIRE-5）で、本体の実装はタイムアウトを受け取らない。
+/// 本関数は公開 API として利用側に届いている可能性のある旧シグネチャを維持しつつ、内部では
+/// [`handle_connection_bounded`] へ委譲する（`server::bind_loopback` と同じ後方互換方針）。
 ///
 /// `post_auth_idle_timeout` は WIRE-5 の単一タイムアウト契約により**無視**する
 /// （認証前後で値を切り替える経路自体が存在しないため）。新規コードは
@@ -2322,7 +2274,7 @@ mod tests {
         assert!(parse_startup_params(&body).is_err());
     }
 
-    /// review 指摘の再現ケース: 終端（空キー）後に残余バイトがあれば拒否すること。
+    /// 終端（空キー）後に残余バイトがあれば拒否すること。
     #[test]
     fn parse_startup_params_rejects_trailing_data_after_terminator() {
         let mut body = Vec::new();
@@ -2332,7 +2284,7 @@ mod tests {
         assert!(parse_startup_params(&body).is_err());
     }
 
-    /// review 指摘の再現ケース: `user` キーが複数回出現する場合は後勝ちで上書きせず
+    /// `user` キーが複数回出現する場合は後勝ちで上書きせず
     /// 拒否すること（テナント決定の唯一の入力経路への曖昧な混入余地を作らない）。
     #[test]
     fn parse_startup_params_rejects_duplicate_user() {
@@ -2392,7 +2344,7 @@ mod tests {
         stream.write_all(&msg).expect("send message");
     }
 
-    /// review 指摘の再現ケース: 末尾以外に NUL を含む PasswordMessage
+    /// 末尾以外に NUL を含む PasswordMessage
     /// （`password\0suffix\0`）を fail-closed で拒否すること。
     #[test]
     fn read_password_message_rejects_embedded_nul() {
@@ -2433,7 +2385,7 @@ mod tests {
         engine::policy::PolicyContext::new("tenant-a").expect("valid tenant id")
     }
 
-    /// review 指摘の再現ケース: 簡易クエリ（'Q'）の body が空（終端 NUL すら
+    /// 簡易クエリ（'Q'）の body が空（終端 NUL すら
     /// 無い）場合は fail-closed で拒否すること。
     #[test]
     fn post_auth_loop_rejects_empty_query_body() {
@@ -2460,7 +2412,7 @@ mod tests {
         server.join().expect("server thread must not panic");
     }
 
-    /// review 指摘の再現ケース: 簡易クエリの body に末尾以外の埋め込み NUL が
+    /// 簡易クエリの body に末尾以外の埋め込み NUL が
     /// あれば fail-closed で拒否すること。
     #[test]
     fn post_auth_loop_rejects_query_with_embedded_nul() {
@@ -2487,7 +2439,7 @@ mod tests {
         server.join().expect("server thread must not panic");
     }
 
-    /// review 指摘の再現ケース: Terminate（'X'）は length=4（body 厳密に空）以外を
+    /// Terminate（'X'）は length=4（body 厳密に空）以外を
     /// fail-closed で拒否すること。
     #[test]
     fn post_auth_loop_rejects_terminate_with_nonempty_body() {
@@ -2659,13 +2611,10 @@ mod tests {
         server.join().expect("server thread must not panic");
     }
 
-    /// P1 review 再指摘（codex-review / Cursor Bugbot: 別名ラッパーでは
-    /// 後方互換にならない）の再現ケース: 旧名・旧 3 引数シグネチャの
-    /// [`handle_connection`]（deprecated）を呼んでも panic せず、新実装
-    /// （[`handle_connection_bounded`]）へ委譲されること。無効な
-    /// StartupMessage（負の長さ）を送り、応答なしで正常にクローズすることまで
-    /// 確認する（`post_auth_idle_timeout` は無視される契約のため、値そのものは
-    /// 検証しない）。
+    /// 旧名・旧 3 引数シグネチャの [`handle_connection`]（deprecated）を呼んでも panic せず、
+    /// 新実装（[`handle_connection_bounded`]）へ委譲されること。無効な StartupMessage（負の長さ）を
+    /// 送り、応答なしで正常にクローズすることまで確認する（`post_auth_idle_timeout` は無視される
+    /// 契約のため、値そのものは検証しない）。
     #[test]
     #[allow(deprecated)]
     fn handle_connection_compat_wrapper_delegates_without_panic() {

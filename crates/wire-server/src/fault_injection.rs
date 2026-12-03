@@ -1,33 +1,22 @@
-//! Issue #705: テスト専用の障害注入（feature `fault-injection` 有効時のみ
-//! コンパイルされる。`crates/wire-server/Cargo.toml` の `[features]` 参照）。
+//! テスト専用の障害注入（feature `fault-injection` 有効時のみコンパイルされる。
+//! `crates/wire-server/Cargo.toml` の `[features]` 参照）。
 //!
-//! 目的: commit 成功境界を跨いだ panic → 緊急応答の同期送出 → abort
-//! （TASK-97・RECOVER-6・`crate::simple_query` モジュールコメント）は、
-//! これまで engine のプロセス内テストと wire-server 層 A
-//! （`tests/wire_emergency_response.rs`。テストバイナリ自身が登録・commit・
-//! panic を再現する）でしか観測できず、`wire-server` バイナリを外部クライアント
-//! から commit 後 panic させる手段が無かった。本モジュールは `main.rs`
-//! （CLI 引数 `--fault-inject post-commit-panic`）と `simple_query.rs`
-//! （SQL wire 側の注入点）が共有する、untrusted な CLI 文字列から「自プロセスを
-//! 1 回だけ commit 後 panic させる」という単一の能力へ到達する唯一の入口を
-//! 提供する（Issue #656 の `search_engine_opt` と同型の設計）。
+//! 目的: commit 成功境界を跨いだ panic → 緊急応答の同期送出 → abort（TASK-97・RECOVER-6・
+//! `crate::simple_query` モジュールコメント）を、`wire-server` バイナリを外部クライアントから commit 後
+//! panic させて観測できるようにする。`main.rs`（CLI 引数 `--fault-inject post-commit-panic`）と
+//! `simple_query.rs`（SQL wire 側の注入点）が共有する、untrusted な CLI 文字列から「自プロセスを 1 回だけ
+//! commit 後 panic させる」という単一の能力へ到達する唯一の入口を提供する（`search_engine_opt` と同型の設計）。
 //!
-//! [`maybe_panic_after_http_insert_commit`]（Issue #829・codex-review P1
-//! 指摘対応）は同じ arm・take-once 消費（[`take_post_commit_panic_if`]）を
-//! HTTP 表層の `insert` op（`crate::http::query::insert::execute`）からも
-//! 呼べるようにした注入点。HTTP 側は RECOVER-6（緊急応答の同期送出）を
-//! まだ実装していないため（`docs/design/nosql-insert-mapping.md`「対象外」
-//! 節参照）、この経路で検証できるのは RECOVER-5（応答境界。
-//! `crate::http::conn::build_outcome` の `ResponseBoundaryGuard`）の
-//! 安全性側——commit 後 panic が通常の `500` へ縮退せずプロセス終了へ倒れる
-//! こと——のみである。
+//! [`maybe_panic_after_http_insert_commit`] は同じ arm・take-once 消費（[`take_post_commit_panic_if`]）を
+//! HTTP 表層の `insert` op（`crate::http::query::insert::execute`）からも呼べるようにした注入点。HTTP 側は
+//! RECOVER-6（緊急応答の同期送出）をまだ実装していないため（`docs/design/nosql-insert-mapping.md`「対象外」
+//! 節参照）、この経路で検証できるのは RECOVER-5（応答境界。`crate::http::conn::build_outcome` の
+//! `ResponseBoundaryGuard`）の安全性側——commit 後 panic が通常の `500` へ縮退せずプロセス終了へ倒れること——のみである。
 //!
-//! 安全性: default features に含めないため、既定ビルド・crates.io 公開の
-//! 既定構成にはシンボルもフラグも存在しない。feature を有効化しても露出する
-//! のは上記の能力のみで、テナント境界・RLS・認証・fail-closed 経路を迂回する
-//! API は一切露出しない（発火経路自体は production の RECOVER-5／RECOVER-6
-//! 経路そのもので、追加するのはトリガーだけ）。詳細な判断根拠は
-//! `docs/design/three-client-e2e-harness.md`「Issue #705」節参照。
+//! 安全性: default features に含めないため、既定ビルド・crates.io 公開の既定構成にはシンボルもフラグも存在しない。
+//! feature を有効化しても露出するのは上記の能力のみで、テナント境界・RLS・認証・fail-closed 経路を迂回する API は
+//! 一切露出しない（発火経路自体は production の RECOVER-5／RECOVER-6 経路そのもので、追加するのはトリガーだけ）。
+//! 判断根拠は `docs/design/three-client-e2e-harness.md` 参照。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -117,7 +106,7 @@ pub(crate) fn maybe_panic_after_commit(outcome: &Result<SqlOutcome, SqlSurfaceEr
 
 /// `crate::http::query::insert::execute` の commit 成功直後から呼ぶ
 /// （呼び出し位置の契約は同関数のコメント参照。`crate::http::conn::
-/// build_outcome` の `ResponseBoundaryGuard`（RECOVER-5 (3)。PR #829）が
+/// build_outcome` の `ResponseBoundaryGuard`（RECOVER-5 (3)）が
 /// 保護している区間の内側でだけ発火させる契約）。
 ///
 /// `crate::http::query::insert` は `SqlOutcome` を経由しない（NoSQL 表層は

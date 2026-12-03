@@ -1,124 +1,74 @@
-//! 拡張クエリプロトコルの Bind（'B'）・Execute（'E'）・Sync（'S'）・
-//! Close（'C'）・Flush（'H'）、および Parse（'P'）・Describe（'D'。statement・
-//! portal 両対象）を受理する（Issue #933・#934・TASK-71・WIRE-11）。
+//! 拡張クエリプロトコルの Bind（'B'）・Execute（'E'）・Sync（'S'）・Close（'C'）・Flush（'H'）、および
+//! Parse（'P'）・Describe（'D'。statement・portal 両対象）を受理する（TASK-71・WIRE-11）。
 //!
-//! `handshake::post_auth_loop` から、engine が接続済み（`Some`）の場合にのみ
-//! 呼ばれる（`engine: None` の場合は従来どおり `protocol_dispatch::
-//! reject_and_close` へ流す。本モジュールドキュメント末尾参照）。接続単位の
-//! [`ExtendedQueryState`]（`handshake` の接続ループが `SessionState` と並べて
-//! 所有し、接続終了で破棄——接続間・テナント間で共有しない）が Parse 済みの
-//! [`engine::core::ParsedSql`]（[`PreparedStatementStore`]）と portal
-//! （[`PortalStore`]）を保持する。
+//! `handshake::post_auth_loop` から、engine が接続済み（`Some`）の場合にのみ呼ばれる（`engine: None` の
+//! 場合は `protocol_dispatch::reject_and_close` へ流す。末尾参照）。接続単位の [`ExtendedQueryState`]
+//! （接続ループが `SessionState` と並べて所有し、接続終了で破棄。接続間・テナント間で共有しない）が
+//! Parse 済みの [`engine::core::ParsedSql`]（[`PreparedStatementStore`]）と portal（[`PortalStore`]）を保持する。
 //!
 //! # エラー後の同期回復（ignore-till-sync）
 //!
-//! Parse／Bind／Describe／Execute／Close／Flush の処理中に起きるエラーのうち、
-//! **`read_length_prefixed_body` 自体が成功した後**（＝メッセージの境界が
-//! 確定した後）に判明したもの——body の構造不正・SQL 検証エラー・実行エラー・
-//! 保持上限超過・未定義の statement／portal 等——はすべて回復可能として扱う。
-//! [`respond_error_and_await_sync`] が ErrorResponse を送出したうえで
-//! [`ExtendedQueryState::ignore_till_sync`] を立て、接続は維持したまま
-//! `handshake::post_auth_loop` が次に届く Sync（'S'）まで後続メッセージを
-//! 読み捨てる（'X' は通常どおり終了、FunctionCall・未知の型バイトは破棄対象に
-//! せず fail-closed に切断する。COPY 失敗後に届く CopyData／CopyDone／CopyFail は
-//! 有界予算つきで読み捨てて接続を継続する〔Issue #1761・WIRE-21 (3) ポインタ〕。
-//! 詳細は `post_auth_loop` 参照）。
-//! Sync 到達時にフラグを解除し、`ReadyForQuery` を返して同期を回復する。
-//! portal は、`Idle`／`Failed` ではすべて破棄し、明示トランザクション
-//! 〔`BEGIN`/`COMMIT`/`ROLLBACK`。SQL-31・TASK-221〕中（`InTransaction`）は
-//! 同じトランザクション世代で Bind した名前付き portal のみ Sync を越えて
-//! 保持する（WIRE-11・Issue #1174。PostgreSQL の「名前付き portal はトランザ
-//! クション終了まで生存」に対応）。無名 portal は常に破棄する。名前付き
-//! prepared statement は PostgreSQL と同様に保持する。
-//!
-//! 一方、`read_length_prefixed_body` 自体が失敗した場合（メッセージの境界を
-//! 確定できない・宣言長が上限を超える等）は [`respond_error_and_close`] が
-//! ErrorResponse 送出後に有界 lingering close で接続を終了する（回復不能。
-//! WIRE-4・WIRE-10 の既存契約のまま）。
+//! 処理中に、**`read_length_prefixed_body` 自体が成功した後**（＝メッセージの境界が確定した後）に判明した
+//! エラー（body の構造不正・SQL 検証エラー・実行エラー・保持上限超過・未定義の statement／portal 等）は
+//! すべて回復可能として扱う。[`respond_error_and_await_sync`] が ErrorResponse を送出して
+//! [`ExtendedQueryState::ignore_till_sync`] を立て、接続は維持したまま `handshake::post_auth_loop` が
+//! 次の Sync（'S'）まで後続メッセージを読み捨てる（'X' は通常どおり終了、FunctionCall・未知の型バイトは
+//! fail-closed に切断、COPY 失敗後の CopyData／CopyDone／CopyFail は有界予算つきで読み捨てる。WIRE-21 (3)。
+//! 詳細は `post_auth_loop`）。Sync 到達でフラグを解除し、`ReadyForQuery` を返して同期を回復する。
+//! portal は `Idle`／`Failed` ではすべて破棄し、明示トランザクション（`InTransaction`）中は同じトランザクション
+//! 世代で Bind した名前付き portal のみ Sync を越えて保持する（WIRE-11。PostgreSQL の「名前付き portal は
+//! トランザクション終了まで生存」に対応）。無名 portal は常に破棄し、名前付き prepared statement は保持する。
+//! 一方 `read_length_prefixed_body` 自体が失敗した場合（境界を確定できない・宣言長が上限超過）は
+//! [`respond_error_and_close`] が ErrorResponse 送出後に有界 lingering close で接続を終了する
+//! （回復不能。WIRE-4・WIRE-10）。
 //!
 //! # portal のライフサイクル
 //!
-//! Bind が portal を構築し（`ParsedSql` の Bind 時点のスナップショットを保持
-//! ——後から statement が再 Parse されても portal の実行対象は変わらない）、
-//! Execute が実行・行送出（`max_rows` による分割送出。[`PortalState::
-//! Suspended`]）・完了（[`PortalState::Done`]。副作用は再実行しない）を管理
-//! する。portal は Sync で破棄される（無名は常に、名前付きは `Idle`／
-//! `Failed` の場合）が、明示トランザクション中は同世代の名前付き portal が
-//! Sync を越えて残る（WIRE-11・Issue #1174）。Sync を越えた portal は
-//! `COMMIT`／`ROLLBACK`／abort／期限切れでトランザクションが終わった時点
-//! （次メッセージ処理の先頭。[`ExtendedQueryState::purge_expired_portals`]）
-//! で失効する。`Idle` 中に Bind し同一サイクルで `BEGIN` した portal は
-//! 保守側に倒して破棄する（PostgreSQL の暗黙ブロック昇格とは異なる）。
-//! 同一 Sync サイクル内の `COMMIT`／`ROLLBACK` 後の挙動は変えない。
-//! 名前付き prepared statement は Sync を越えて残る。Close(Statement) は
+//! Bind が portal を構築し（`ParsedSql` の Bind 時点のスナップショットを保持。後から statement が再 Parse
+//! されても実行対象は変わらない）、Execute が実行・行送出（`max_rows` による分割送出。[`PortalState::Suspended`]）・
+//! 完了（[`PortalState::Done`]。副作用は再実行しない）を管理する。Sync を越えた名前付き portal は
+//! `COMMIT`／`ROLLBACK`／abort／期限切れでトランザクションが終わった時点（次メッセージ処理の先頭。
+//! [`ExtendedQueryState::purge_expired_portals`]）で失効する。`Idle` 中に Bind し同一サイクルで `BEGIN` した
+//! portal は保守側に倒して破棄する（PostgreSQL の暗黙ブロック昇格とは異なる）。Close(Statement) は
 //! その statement から作られた portal もまとめて閉じる。
 //!
-//! カーソル `FETCH`（WIRE-15・TASK-218）から作った portal は、Sync 境界とは
-//! 別に、Bind で記録した [`CursorBinding`]（トランザクション世代・
-//! カーソル個体識別子）を最初の Execute（Issue #3575）と中断保持分の再開前に突き合わせる——`COMMIT`／`ROLLBACK`
-//! （→ 世代不一致）、`CLOSE`・同名での再 `DECLARE`（`CLOSE` は世代を変えないため、
-//! いずれもカーソル個体識別子の不一致）を、名前付き portal が Sync を跨がず生き残っている間に挟んでも
-//! 蓄積済みフレームを送出しない（PR #1049 レビュー指摘対応。詳細は
-//! `docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節
-//! 参照）。`Fetch` 以外の文から作った portal は対象外。
+//! カーソル `FETCH`（WIRE-15・TASK-218）から作った portal は、Bind で記録した [`CursorBinding`]
+//! （トランザクション世代・カーソル個体識別子）を最初の Execute と中断保持分の再開前に突き合わせる。
+//! `COMMIT`／`ROLLBACK`（世代不一致）や `CLOSE`・同名での再 `DECLARE`（個体識別子の不一致）を挟んだ場合は
+//! 蓄積済みフレームを送出しない（`docs/design/sql-cursor.md`「wire-server 拡張クエリの portal 束縛」節。
+//! `Fetch` 以外の文から作った portal は対象外）。
 //!
-//! 中断中の全 portal が保持するバイト数の合計（[`crate::limits::
-//! MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`]）は接続（セッション）全体の
-//! 上限として運用する（[`PortalStore::total_suspended_bytes_excluding`]。
-//! 名前付き portal は最大 [`MAX_PORTALS_PER_SESSION`] 個まで同時に中断され
-//! うるため、portal 単体への上限にすると接続全体では約
-//! `MAX_PORTALS_PER_SESSION` 倍相当まで保持できてしまう。PR #1013 レビュー
-//! 指摘・P0）。判定は `max_rows` で送出予定（`take`）に入らない行だけを
-//! 対象に、送出（`take` 分のエンコード・`ResponseBuffer` への送出）を始める
-//! 前に完了させる ―― 超過が判明した時点で 1 バイトも送らずに拒否し、1 回の
-//! Execute は「送出が丸ごと成功する」か「丸ごと失敗する」かのいずれかで
-//! ある契約を保つ。送出予定（`take`）分は結果セット全体を先にメモリへ
-//! エンコードして保持するのではなく、1 行ずつエンコード→送出バッファへ
-//! 積んで即座に送る（`max_rows<=0`／非常に大きい `max_rows` を外部 wire
-//! 入力から指定されても、送出予定分のメモリ使用量が結果セット規模に応じて
-//! 無制限に膨らまない。PR #1013 レビュー指摘・P0）。
+//! 中断中の全 portal が保持するバイト数の合計（[`crate::limits::MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`]）は
+//! 接続（セッション）全体の上限として運用する（[`PortalStore::total_suspended_bytes_excluding`]。名前付き portal は
+//! 最大 [`MAX_PORTALS_PER_SESSION`] 個まで同時に中断されうるため、portal 単体への上限では接続全体で約その倍まで
+//! 保持できてしまう）。判定は `max_rows` で送出予定（`take`）に入らない行だけを対象に、送出を始める前に完了させる
+//! （超過が判明した時点で 1 バイトも送らずに拒否し、1 回の Execute は「丸ごと成功」か「丸ごと失敗」のいずれか）。
+//! 送出予定分は結果セット全体を先にメモリへエンコードせず、1 行ずつエンコード→送出バッファへ積んで即座に送る
+//! （`max_rows<=0`／非常に大きい `max_rows` を指定されても、送出予定分のメモリ使用量が結果セット規模に応じて
+//! 膨らまない）。
 //!
-//! # SQLSTATE 写像（spec に専用コードが無い箇所は既存の閉じた 16 分類
-//! [`engine::error_format::ErrorClass`] へ倒す。詳細は各エラー variant の
-//! ドキュメント参照）
+//! # SQLSTATE 写像（専用コードが無い箇所は既存の閉じた 16 分類 [`engine::error_format::ErrorClass`] へ倒す）
 //!
-//! - 未定義ステートメント名／portal 名への参照・名前付きステートメント／
-//!   portal の重複作成・Bind のパラメータ数不一致・format code の個数不正
-//!   → `08P01`（`ProtocolViolation`）
-//! - Bind のパラメータ binary 値の長さ不正（Issue #1345・WIRE-14）
-//!   → `08P01`（`ProtocolViolation`）
-//! - Bind のパラメータ format code が binary（1）で対象スロットが復号非対応
-//!   （int4/int8/float4/float8/bool/bytea/uuid・numeric〔Issue #2443。`NUMERIC` 列・`id` スロット〕・
-//!   time/timestamptz・text 系以外。WIRE-12・#1171・
-//!   #1345）・結果 format code が非対応型の列を
-//!   binary 指定（WIRE-14・[`result_encoder::column_binary_support`]）・
-//!   Describe(Portal) 対象の受理不能・実行結果列の不整合（いずれも `0A000`
-//!   の「未対応機能」区分を fail-closed なガードとして流用）
-//!   → `0A000`（`FeatureNotSupported`）
-//! - 結果 format code の個数不正・値不正（0/1 以外） → `08P01`
-//!   （`ProtocolViolation`。[`result_encoder::BinaryFormatError`]）
-//! - `COPY` 文の Parse／Bind／Describe は受理する（Issue #1759・WIRE-21 (1)）。Execute は
-//!   [`handle_execute`] が横取りして `copy.rs` の CopyIn／CopyOut へ委譲する
-//!   （Issue #1760・WIRE-21 (2)）。`COPY` に `$n` を置くと Parse が `42P02`
-//!   （`UndefinedParameter`）で拒否する
-//! - 件数・名前長・保持バイト上限超過 →
-//!   `54000`（`PayloadTooLarge`。[`crate::limits`] の各定数）
-//! - body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト
-//!   不正）→ `08P01`
-//! - パラメータ型宣言の件数が上限（`MAX_PARAMS`）超過 → `54000`。プレースホルダ数
-//!   超過 → `08P01`（WIRE-12・#1171）
-//! - Parse で宣言された型 OID が本 DB の持たない型（`WireType::ALL` に無い。負値・配列型を
-//!   含む）→ `0A000`。ErrorResponse 後は ignore-till-sync で同期回復し接続は維持する
-//!   （WIRE-24 (1)・WIRE-11・Issue #2438。判定は宣言 OID だけで決まりカタログに依存しない）
-//! - Bind のパラメータ format code の値不正（0/1 以外）・値数不一致 → `08P01`
-//! - SQL 検証失敗・実行時エラー → `engine::sql::allowlist::SqlSurfaceError::
-//!   error_class()`（簡易クエリと同一の分類）
+//! - `08P01`（`ProtocolViolation`）: 未定義ステートメント名／portal 名への参照・名前付きステートメント／portal の
+//!   重複作成・Bind のパラメータ数不一致・format code の個数不正・値不正（0/1 以外）・パラメータ binary 値の
+//!   長さ不正（WIRE-14）・結果 format code の個数不正・値不正（[`result_encoder::BinaryFormatError`]）・
+//!   body の構造不正（NUL 終端欠落・余剰バイト・負の件数・非 UTF-8・種別バイト不正）・プレースホルダ数超過（WIRE-12）
+//! - `0A000`（`FeatureNotSupported`。「未対応機能」区分を fail-closed なガードとして流用）: Bind の binary
+//!   パラメータで対象スロットが復号非対応（int4/int8/float4/float8/bool/bytea/uuid・numeric〔`NUMERIC` 列・`id`
+//!   スロット〕・time/timestamptz・text 系以外。WIRE-12）・結果 format code が非対応型の列を binary 指定
+//!   （WIRE-14・[`result_encoder::column_binary_support`]）・Describe(Portal) 対象の受理不能・実行結果列の不整合・
+//!   Parse で宣言された型 OID が本 DB の持たない型（`WireType::ALL` に無い。負値・配列型を含む。判定は宣言 OID だけで
+//!   決まりカタログに依存しない。WIRE-24 (1)）。ErrorResponse 後は ignore-till-sync で同期回復し接続は維持する
+//! - `54000`（`PayloadTooLarge`）: 件数・名前長・保持バイト上限超過（[`crate::limits`] の各定数）・
+//!   パラメータ型宣言の件数が上限（`MAX_PARAMS`）超過
+//! - `42P02`（`UndefinedParameter`）: `COPY` に `$n` を置いた Parse。`COPY` 文の Parse／Bind／Describe は受理し、
+//!   Execute は [`handle_execute`] が横取りして `copy.rs` の CopyIn／CopyOut へ委譲する（WIRE-21 (1)(2)）
+//! - SQL 検証失敗・実行時エラー: `engine::sql::allowlist::SqlSurfaceError::error_class()`（簡易クエリと同一の分類）
 //!
 //! # `engine: None` の経路
 //!
-//! `handle_connection_bounded` 経由（後方互換パス）では、'P'／'D'／'B'／'E'／
-//! 'S'／'C'／'H' のいずれも従来どおり `protocol_dispatch::reject_and_close`
-//! （`0A000` + 切断）のまま（WIRE-8 の契約を維持）。
+//! `handle_connection_bounded` 経由（後方互換パス）では、'P'／'D'／'B'／'E'／'S'／'C'／'H' のいずれも
+//! `protocol_dispatch::reject_and_close`（`0A000` + 切断）へ流す（WIRE-8 の契約）。
 
 use std::borrow::Cow;
 use std::io;
@@ -428,11 +378,10 @@ struct ExecuteMessage {
 
 /// Execute（'E'）の body（portal 名 cstr・max_rows i32）を復号する。
 ///
-/// `max_rows` は untrusted なワイヤ入力であり、PostgreSQL プロトコルでは
-/// `0` のみが「無制限取得」を意味する（PR #1013 レビュー指摘・P0）。負値は
-/// `take = (max_rows as usize).min(total)` へそのまま渡すと `as usize` の
-/// キャストで巨大値化し「全行送出」と等価になってしまう`0` 専用の意味を
-/// 負値が僭称しないよう、ここで fail-closed に拒否して `08P01` へ写像する。
+/// `max_rows` は untrusted なワイヤ入力であり、PostgreSQL プロトコルでは `0` のみが「無制限取得」を意味する。
+/// 負値は `take = (max_rows as usize).min(total)` へそのまま渡すと `as usize` のキャストで巨大値化し
+/// 「全行送出」と等価になってしまうため、`0` 専用の意味を負値が僭称しないよう、ここで fail-closed に
+/// 拒否して `08P01` へ写像する。
 fn parse_execute_body(body: &[u8]) -> Result<ExecuteMessage, BodyError> {
     let mut pos = 0usize;
     let portal_name = read_cstring(body, &mut pos)?;
@@ -804,7 +753,7 @@ enum PortalBody {
 /// 保持対象は wire 表現ではなく [`engine::sql::exec::ResultRow`] 自体のため、
 /// 行本体・`Cell` 配列・文字列／ベクトル／バイト列のヒープ領域を合算する。NULL や短い値の
 /// 多い行では `Cell` 配列が wire 表現を大幅に上回るため、`frame_len` 単独では上限を超えて
-/// 保持できてしまう（Issue #1575 レビュー指摘）。配列セルも [`retained_array_bytes`] で
+/// 保持できてしまう。配列セルも [`retained_array_bytes`] で
 /// 要素配列と要素内ヒープの実保持量を合算する（wire 表現では代用しない）。
 /// `_frame_len` は呼び出し互換のため受け取るだけで会計には使わない。
 fn retained_row_bytes(row: &engine::sql::exec::ResultRow, _frame_len: usize) -> usize {
@@ -895,14 +844,11 @@ struct PortalRows {
     /// 行の見積りと合算する（中断 portal 数に比例して列メタが無計上で残らないようにする）。
     columns_bytes: usize,
     shape: crate::simple_query::TagShape,
-    /// この portal の実行が書き込み系文（`INSERT`/`UPDATE`/`DELETE`/
-    /// `TRUNCATE` 等の `RETURNING` 込み）を commit 済みかどうか（PR #1013
-    /// レビュー指摘・codex P1）。`true` の場合、この中断保持分の続きを送出する
-    /// 際のエンコード・IO 失敗は「commit は既に成功している後処理の失敗」で
-    /// あり、[`HandlerError::PostCommit`] として `state=may_be_committed`
-    /// detail 付きの ErrorResponse へ写像する（`RECOVER-5` (3)・ERR-5 の
-    /// 既存 detail 契約を、panic 経由の緊急応答だけでなく通常の Err 経路にも
-    /// 拡張適用する）。
+    /// この portal の実行が書き込み系文（`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` 等の `RETURNING` 込み）を
+    /// commit 済みかどうか。`true` の場合、この中断保持分の続きを送出する際のエンコード・IO 失敗は
+    /// 「commit は既に成功している後処理の失敗」であり、[`HandlerError::PostCommit`] として
+    /// `state=may_be_committed` detail 付きの ErrorResponse へ写像する（`RECOVER-5` (3)・ERR-5 の
+    /// detail 契約を、panic 経由の緊急応答だけでなく通常の Err 経路にも適用する）。
     committed: bool,
 }
 
@@ -922,21 +868,17 @@ enum PortalState {
     /// 呼び出し成功後の後処理（結果列整合検査・行エンコード・中断バイト
     /// 上限判定・応答フレーム送出）が失敗した場合のいずれも、以降の
     /// 再 Execute で `engine::execute_parsed_in_txn` を再実行して副作用を
-    /// 重複させることを防ぐ（PR #1013 レビュー指摘・P1・Cursor Bugbot
-    /// Medium「Failed Execute leaves portal runnable」。再 Execute は
-    /// `HandlerError::PortalFailed` で拒否し、実行し直すには新しい Bind で
-    /// portal を作り直す必要がある）。
+    /// 重複させることを防ぐ（再 Execute は `HandlerError::PortalFailed` で拒否し、実行し直すには
+    /// 新しい Bind で portal を作り直す必要がある）。
     Failed,
 }
 
-/// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、
-/// Bind で列を求めた時点で記録したトランザクション世代・カーソル個体識別子
-/// （Issue #3575。PR #1049 レビュー指摘: cursor Bugbot P1「終了したカーソルの FETCH portal から
-/// 行を送出できる」の是正を含む）。最初の Execute と中断保持分（[`PortalState::Suspended`]）の
-/// 再送出の前に
-/// [`engine::sql::transaction::SessionTransaction::active_generation`]／`cursor_id` と
-/// 突き合わせ、`COMMIT`／`ROLLBACK`（→ 世代不一致）や、`CLOSE`・同名での再 `DECLARE`
-/// （`CLOSE` は世代を変えないため、いずれも識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
+/// カーソル `FETCH`（[`engine::sql::cursor::CursorStatement::Fetch`]）の portal が、Bind で列を求めた時点で
+/// 記録したトランザクション世代・カーソル個体識別子（終了したカーソルの FETCH portal から行を送出させない
+/// ための束縛）。最初の Execute と中断保持分（[`PortalState::Suspended`]）の再送出の前に
+/// [`engine::sql::transaction::SessionTransaction::active_generation`]／`cursor_id` と突き合わせ、
+/// `COMMIT`／`ROLLBACK`（→ 世代不一致）や、`CLOSE`・同名での再 `DECLARE`（`CLOSE` は世代を変えないため、
+/// いずれも識別子不一致）を挟んでいないかを検証する。`Fetch` 以外の文から作られた portal は
 /// 常に `None`（この検証の対象外）。
 #[derive(Debug, Clone)]
 struct CursorBinding {
@@ -1121,9 +1063,8 @@ impl PortalStore {
     /// [`MAX_PORTALS_PER_SESSION`] 個まで同時に中断されうるため、
     /// [`crate::limits::MAX_SUSPENDED_PORTAL_BYTES_PER_SESSION`]
     /// をセッション全体（接続全体）で守るには 1 portal 単体の保持量ではなく
-    /// この合計値に対して上限を適用する必要がある（PR #1013 レビュー
-    /// 指摘・P0: portal 単体判定のままだと最大 64 個の portal を上限直下まで
-    /// 中断させ、接続全体では上限の約 64 倍相当を保持できてしまう）。
+    /// この合計値に対して上限を適用する必要がある（portal 単体判定のままだと最大 64 個の portal を
+    /// 上限直下まで中断させ、接続全体では上限の約 64 倍相当を保持できてしまう）。
     /// `exclude` は呼び出し元（今まさに実行結果をエンコードしている portal）
     /// を除くためで、その portal 自身の新規分は呼び出し元が別途加算する。
     fn total_suspended_bytes_excluding(&self, exclude: &str) -> usize {
@@ -1182,16 +1123,12 @@ impl ExtendedQueryState {
         }
     }
 
-    /// 簡易クエリ（`'Q'`）処理の直前に呼ぶ。PostgreSQL は simple Query の
-    /// 実行を無名 statement／無名 portal への暗黙の Parse／Bind／Execute と
-    /// 同一視し、その処理時に無名 statement・無名 portal を破棄する（Cursor
-    /// Bugbot Medium 指摘・PR #1013）。これを怠ると、拡張クエリプロトコルで
-    /// 確立した無名 portal を挟んで simple Query を発行した直後に
-    /// `Execute("")` を送るクライアントが、本来 `34000`
-    /// （`HandlerError::UnknownPortal`）になるべき再実行を、simple Query
-    /// 実行前の古い portal スナップショットに対して再開・再実行してしまう
-    /// （commit 済み書き込みの二重実行や既に消費済みの中断行の誤配信に
-    /// つながる）。名前付き statement／portal は PostgreSQL 同様に維持する。
+    /// 簡易クエリ（`'Q'`）処理の直前に呼ぶ。PostgreSQL は simple Query の実行を無名 statement／無名 portal への
+    /// 暗黙の Parse／Bind／Execute と同一視し、その処理時に無名 statement・無名 portal を破棄する。
+    /// これを怠ると、拡張クエリプロトコルで確立した無名 portal を挟んで simple Query を発行した直後に
+    /// `Execute("")` を送るクライアントが、本来 `34000`（`HandlerError::UnknownPortal`）になるべき再実行を、
+    /// simple Query 実行前の古い portal スナップショットに対して再開・再実行してしまう（commit 済み書き込みの
+    /// 二重実行や既に消費済みの中断行の誤配信につながる）。名前付き statement／portal は PostgreSQL 同様に維持する。
     pub(crate) fn discard_unnamed_for_simple_query(&mut self) {
         self.statements.remove("");
         self.portals.remove_anonymous();
@@ -1273,20 +1210,16 @@ enum HandlerError {
     Internal(String),
     /// 書き込み系文（`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` 等）の commit が
     /// 既に成功した後で発生したエラー（結果列整合検査・`DataRow` エンコード・
-    /// 中断バイト上限判定・応答フレーム送出のいずれか。PR #1013 レビュー
-    /// 指摘・codex P1）。分類・メッセージは内側の `HandlerError` をそのまま
+    /// 中断バイト上限判定・応答フレーム送出のいずれか）。分類・メッセージは内側の `HandlerError` をそのまま
     /// 使うが、応答には ERR-5・`RECOVER-5` (3) の `state=may_be_committed`
     /// detail（[`crate::error_response::MAY_BE_COMMITTED_DETAIL`]）を追加し、
     /// クライアントに「このエラー応答は書き込みの失敗を意味しない」ことを
     /// 伝える（`respond_error_and_await_sync`／`respond_error_and_close` 参照）。
     PostCommit(Box<HandlerError>),
-    /// 直前の Execute 試行が失敗し `PortalState::Failed`（終端状態）へ倒れた
-    /// portal への再 Execute（PR #1013 レビュー指摘・Cursor Bugbot Medium。
-    /// 「Failed Execute leaves portal runnable」の是正——実行を試みたが
-    /// 失敗した portal は Sync を越えても `Ready` へは戻らず、再実行するには
-    /// 新しい Bind で portal を作り直す必要がある。PostgreSQL の「エラー後は
-    /// トランザクションを中断し、次の有効な操作まで拒否する」契約に相当する
-    /// portal 単位版）。
+    /// 直前の Execute 試行が失敗し `PortalState::Failed`（終端状態）へ倒れた portal への再 Execute
+    /// （実行を試みたが失敗した portal は Sync を越えても `Ready` へは戻らず、再実行するには新しい Bind で
+    /// portal を作り直す必要がある。PostgreSQL の「エラー後はトランザクションを中断し、次の有効な操作まで
+    /// 拒否する」契約に相当する portal 単位版）。
     PortalFailed,
 }
 
@@ -1489,7 +1422,7 @@ fn respond_error_and_close<S: WireStream>(stream: &mut S, err: &HandlerError) ->
 /// 本関数を通る（COPY の失敗だけは `copy.rs` が ErrorResponse を書き済みのため
 /// `run_copy_portal` が旗だけを立てる。Issue #1761）。`handshake::post_auth_loop` は各メッセージの処理後（と次の
 /// メッセージの受信直後）に `ignore_till_sync` を見て、明示トランザクションが
-/// `Active` なら `Failed` へ遷移させる（SQL-31・TASK-221。PR #1041 レビュー指摘）。
+/// `Active` なら `Failed` へ遷移させる（SQL-31・TASK-221）。
 /// 各ハンドラは `SessionTransaction` を受け取らないため、この旗が唯一の受け渡し
 /// 経路になる。エラー応答を本関数・`run_copy_portal` 以外の方法で返す経路を追加してはならない
 /// （切断する経路は `respond_error_and_close`。切断で `SessionTransaction` が
@@ -1566,7 +1499,7 @@ pub(crate) fn handle_parse<S: WireStream>(
 /// 準備済みの `$n` なし文を、Describe でセッション対応の経路（一時カタログに照らした検証）に
 /// 通す必要があるか（TABLE-44・Issue #1684）。一時表を持つセッション、または一時表の経路で
 /// 準備した文が対象。カーソル文は列メタデータをトランザクションのカーソル集合から引くため
-/// 従来の経路のまま。
+/// 対象にしない。
 fn needs_session_revalidation(session: &SessionState, parsed: &ParsedSql) -> bool {
     !matches!(parsed.peel_session_route(), ParsedSql::Cursor(_))
         && (session.has_temp_tables()
@@ -1591,7 +1524,7 @@ fn handle_parse_body(
     // 明示トランザクションが `Failed` の間は、`ROLLBACK`・`ROLLBACK TO`（Issue #1947）と空文字列以外を、
     // パラメータ型 OID 指定の未対応（`0A000`）等の機能検証や parse より前に
     // `25P02` で拒否する（SQL-31・TASK-221。簡易クエリの
-    // `EngineCore::execute_sql_in_txn` と同じ判定順序。PR #1041 レビュー指摘）。
+    // `EngineCore::execute_sql_in_txn` と同じ判定順序）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed
         && !engine::sql::lexer::is_effectively_empty(&msg.query)
         && !engine::sql::transaction::is_allowed_while_failed(&msg.query)
@@ -1629,7 +1562,7 @@ fn handle_parse_body(
             }
         }
         // Parse 時の定数畳み込み（`AT LOCAL`・ゾーン無し `TIMESTAMPTZ '…'`）も接続の TimeZone で
-        // 行い、簡易クエリと挙動を揃える（Issue #1576 レビュー指摘）。
+        // 行い、簡易クエリと挙動を揃える。
         let prepared = {
             let _session_tz_scope =
                 engine::datetime::SessionTimeZoneScope::enter(session.time_zone().clone());
@@ -1984,8 +1917,7 @@ fn handle_bind_body(
     // 明示トランザクションが `Failed` の間は、`ROLLBACK` と空文字列以外の
     // ステートメントの Bind を `25P02` で拒否する（`Failed` になる前に Parse 済みの
     // ステートメントを含む。SQL-31・TASK-221）。format code の検証や未登録
-    // ステートメントの判定より先に行う（PR #1041 レビュー指摘:
-    // 機能・対象の検証が先行すると `Failed` 中でも `25P02` 以外が返る）。
+    // ステートメントの判定より先に行う（機能・対象の検証が先行すると `Failed` 中でも `25P02` 以外が返る）。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed {
         let is_exit_or_empty = match state.statements.get(&msg.statement_name) {
             Some(PreparedStatement::Empty) => true,
@@ -2098,7 +2030,7 @@ fn handle_bind_body(
                 Cow::Borrowed(msg.param_values.as_slice())
             };
             // 同一 `$n` の出現ごとに値が複製されるため、受信量ではなく変換後・展開後の
-            // 実保持量で portal の保持量上限を判定する（PR #1217 レビュー指摘）。
+            // 実保持量で portal の保持量上限を判定する。
             bound_bytes = prepared.expanded_bound_bytes(&decoded);
             // 定数式の畳み込み（`TIMESTAMPTZ '…'` のゾーン無し入力・`AT LOCAL`）は再 parse の中で
             // 行われるため、セッション TimeZone をその区間へ張る（Issue #1576）。
@@ -2232,14 +2164,10 @@ fn handle_bind_body(
 
 /// Execute（'E'）を処理する（`engine` が接続済みの場合のみ呼ばれる）。portal
 /// の状態（[`PortalState`]）に応じて実行・分割送出・再利用を行う
-/// （モジュールドキュメント「portal のライフサイクル」節参照）。`txn` は
-/// 接続単位の [`engine::sql::transaction::SessionTransaction`]（`handshake::
-/// post_auth_loop` が簡易クエリと共有して保持する同一の値。SQL-31・
-/// TASK-221・Issue #942 codex-review 指摘対応: 以前は本関数が
-/// `execute_parsed_in_session`（autocommit 専用）を呼んでいたため、拡張
-/// クエリプロトコル経由の `BEGIN` は `Idle` から進めず常に `0A000`
-/// （`transaction_feature_not_supported`）で拒否されていた。`execute_parsed_
-/// in_txn` へ切り替え、簡易クエリと同じ状態機械を共有する）。
+/// （モジュールドキュメント「portal のライフサイクル」節参照）。`txn` は接続単位の
+/// [`engine::sql::transaction::SessionTransaction`]（`handshake::post_auth_loop` が簡易クエリと共有して
+/// 保持する同一の値。SQL-31・TASK-221）。`execute_parsed_in_txn` を使い、簡易クエリと同じ状態機械を
+/// 共有する（拡張クエリ経由の `BEGIN` も受理する）。
 pub(crate) fn handle_execute<'e, S: WireStream>(
     stream: &mut S,
     engine: &'e EngineCore,
@@ -2248,14 +2176,11 @@ pub(crate) fn handle_execute<'e, S: WireStream>(
     txn: &mut engine::sql::transaction::SessionTransaction<'e>,
     state: &mut ExtendedQueryState,
 ) -> io::Result<LoopSignal> {
-    // commit 成功から本関数が応答を書き終えるまでの区間全体を覆う RAII ガード
-    // （RECOVER-5 (3)・`simple_query::execute_and_respond` と同じ保護区間の
-    // 取り方）。Execute は `engine::execute_parsed_in_txn` を通じて書き込み系
-    // 文（`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COMMIT` 等）の commit も
-    // 実行しうるため、簡易クエリと同様にこのガードが無いと commit 成功後
-    // panic した際の緊急応答（`recovery::panic_hook`・TASK-97・RECOVER-6）が
-    // 発火しない（PR #1013 レビュー指摘・cursor High: ResponseBoundaryGuard
-    // 欠落）。`must_use` のため名前付き束縛のまま関数末尾まで保持する。
+    // commit 成功から本関数が応答を書き終えるまでの区間全体を覆う RAII ガード（RECOVER-5 (3)・
+    // `simple_query::execute_and_respond` と同じ保護区間）。Execute は `engine::execute_parsed_in_txn` を通じて
+    // 書き込み系文（`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COMMIT` 等）の commit も実行しうるため、
+    // このガードが無いと commit 成功後 panic した際の緊急応答（`recovery::panic_hook`・TASK-97・RECOVER-6）が
+    // 発火しない。`must_use` のため名前付き束縛のまま関数末尾まで保持する。
     let _response_boundary = ResponseBoundaryGuard::new();
 
     let body = match framing::read_length_prefixed_body(
@@ -2447,15 +2372,12 @@ fn execute_portal<'e, S: WireStream>(
     // SQL-71・Issue #1954: Execute ごとに文単位のデッドラインを張る（Parse／Bind／Describe は対象外。
     // `max_rows` による portal 再開も Execute ごとに新しい期限）。ガードは関数末尾まで生存させる。
     let _deadline = crate::simple_query::install_statement_deadline(session);
-    // 明示トランザクションが `Failed`（エラーによる abort・持続時間上限による
-    // 解放後）の間は、`ROLLBACK`（未実行の `Ready`）と空文字列の portal 以外への
-    // Execute を、portal の存在確認や実行状態に依らず最初に `25P02`（期限切れの
-    // 未報告分があれば 1 回だけ `54000`）で拒否する（SQL-31・TASK-221。PR #1041
-    // レビュー指摘: 未登録 portal の判定や、実行を開始済みの portal
-    // 〔`Suspended`・`Done`〕の残り行送出・タグ再送が状態検査より先に行われると、
-    // abort 後の要求が成功に見え期限切れも報告されない）。PostgreSQL が
-    // トランザクション終了時に portal を破棄するのに合わせ、拒否した portal は
-    // 終端状態 `Failed` へ倒し、`ROLLBACK` 後も再開させない。
+    // 明示トランザクションが `Failed`（エラーによる abort・持続時間上限による解放後）の間は、`ROLLBACK`
+    // （未実行の `Ready`）と空文字列の portal 以外への Execute を、portal の存在確認や実行状態に依らず
+    // 最初に `25P02`（期限切れの未報告分があれば 1 回だけ `54000`）で拒否する（SQL-31・TASK-221。未登録 portal の
+    // 判定や、実行を開始済みの portal〔`Suspended`・`Done`〕の残り行送出・タグ再送が状態検査より先に行われると、
+    // abort 後の要求が成功に見え期限切れも報告されない）。PostgreSQL がトランザクション終了時に portal を
+    // 破棄するのに合わせ、拒否した portal は終端状態 `Failed` へ倒し、`ROLLBACK` 後も再開させない。
     if txn.status() == engine::sql::transaction::TransactionStatus::Failed
         && !portal_is_exempt_while_failed(state, portal_name)
     {
@@ -2579,30 +2501,17 @@ fn execute_portal<'e, S: WireStream>(
             }
         }
 
-        // `engine::sql::allowlist::Statement`（`ParsedSql::Statement`）は
-        // `SELECT`／`SET search_mode`／`CREATE FUNCTION`／`EXPLAIN` のみで、
-        // いずれも redb への書き込み commit を伴わない（`CREATE FUNCTION`・
-        // `SET` はセッションローカルな状態変更のみ）。`ParsedSql::Transaction`
-        // （SQL-31・TASK-221。`BEGIN`/`COMMIT`/`ROLLBACK`）は `COMMIT` のみが
-        // 実際に redb commit を伴い、`BEGIN`/`ROLLBACK` は伴わない。それ以外の
-        // `ParsedSql`（`Insert`/`Truncate`/`Delete`/`Update`）は、明示
-        // トランザクションが `Active`（`txn.is_active()`）でない限り
-        // `execute_parsed_in_txn` が `Ok` を返した時点で commit 成功が確定
-        // している（`RECOVER-5`「commit 成功境界」契約——`Err` を返す経路は
-        // commit 未到達のまま失敗する設計のため、`Ok` は必ず commit 成功を
-        // 意味する）。`Active` の間は書き込みが `write_txn` へ溜まるだけで
-        // `COMMIT` まで commit されない（`sql::transaction` モジュール
-        // ドキュメント参照）ため、この場合は false とする。判定は呼び出し前の
-        // `txn.is_active()`（`execute_parsed_in_txn` 自体が `Active`/`Idle`
-        // 間で状態遷移するため、呼び出し後の値を使うと `BEGIN`/`COMMIT`
-        // 自身の判定が壊れる）を使う。この判定は Execute 呼び出しをまたいで
-        // 使うため（`PortalRows::committed` 経由で中断保持継続時にも
-        // 引き継ぐ）、ここで一度だけ確定する（codex-review 指摘・Issue #942:
-        // 拡張クエリプロトコルを `execute_parsed_in_txn` へ接続した際に
-        // 追加した分岐。以前は `ParsedSql::Statement` 以外を一律 `true` と
-        // 判定していたが、当時は明示トランザクションが無かったため
-        // `Insert`/`Truncate`/`Delete`/`Update` は常に単独 commit で成立し
-        // 問題にならなかった）。
+        // 下の `is_write_statement`（commit 成功境界を越えうる文か）の判定根拠。`ParsedSql::Statement`
+        // （`SELECT`／`SET search_mode`／`CREATE FUNCTION`／`EXPLAIN`）はいずれも redb への書き込み commit を
+        // 伴わない。`ParsedSql::Transaction`（SQL-31・TASK-221）は `COMMIT` のみが commit を伴う。それ以外
+        // （`Insert`/`Truncate`/`Delete`/`Update`）は、明示トランザクションが `Active`（`txn.is_active()`）
+        // でない限り `execute_parsed_in_txn` が `Ok` を返した時点で commit 成功が確定している
+        // （`RECOVER-5`「commit 成功境界」契約。`Err` は commit 未到達のまま失敗する設計）。`Active` の間は
+        // 書き込みが `write_txn` へ溜まるだけで `COMMIT` まで commit されないため false とする。判定は
+        // 呼び出し前の `txn.is_active()` を使う（`execute_parsed_in_txn` 自体が `Active`/`Idle` 間で
+        // 状態遷移するため、呼び出し後の値では `BEGIN`/`COMMIT` 自身の判定が壊れる）。この判定は
+        // Execute 呼び出しをまたいで使う（`PortalRows::committed` 経由で中断保持継続時にも引き継ぐ）ため、
+        // ここで一度だけ確定する。
         // COPY の portal は CopyIn／CopyOut サブプロトコルが要る（stream を持たない engine では
         // 実行できない）ため、`execute_parsed_in_txn` へ渡さず呼び出し元へ委譲する
         // （Issue #1760）。先頭の `25P02` 検査・未登録／Empty／Done の処理は通過済みで、
@@ -2678,15 +2587,10 @@ fn execute_portal<'e, S: WireStream>(
             _ => !was_active_before_execution,
         };
 
-        // 実行を試みる時点で portal を `Failed`（終端状態）へ倒しておく
-        // （成功時のみ末尾で正しい状態へ上書きする）。`execute_parsed_in_txn`
-        // 自体がエラーを返す経路も含め、実行を試みた portal は Sync を越えても
-        // `Ready` に留まらず、再実行するには新しい Bind で portal を作り直す
-        // 必要がある——PostgreSQL の「エラー後はトランザクションを中断する」
-        // 契約に相当する portal 単位版（PR #1013 レビュー指摘・Cursor Bugbot
-        // Medium「Failed Execute leaves portal runnable」の是正。以前は
-        // `execute_parsed_in_session` 成功後にのみ `Failed` へ倒していたため、
-        // その呼び出し自体が失敗した場合は portal が `Ready` のまま残っていた）。
+        // 実行を試みる時点で portal を `Failed`（終端状態）へ倒しておく（成功時のみ末尾で正しい状態へ
+        // 上書きする）。`execute_parsed_in_txn` 自体がエラーを返す経路も含め、実行を試みた portal は
+        // Sync を越えても `Ready` に留まらず、再実行するには新しい Bind で portal を作り直す必要がある
+        // （PostgreSQL の「エラー後はトランザクションを中断する」契約に相当する portal 単位版）。
         {
             let portal = state
                 .portals
@@ -2732,14 +2636,11 @@ fn execute_portal<'e, S: WireStream>(
         }
         let outcome = outcome.map_err(HandlerError::Sql)?;
 
-        // ここに到達した時点で `is_write_statement` なら commit は既に成功
-        // している（上のコメント参照）。これ以降（結果列整合検査・行
-        // エンコード・中断バイト上限判定・応答フレーム送出）で発生する失敗は
-        // すべて「commit 成功後の後処理失敗」であり、`state=may_be_committed`
-        // detail 付きの `HandlerError::PostCommit` へ包んでクライアントへ
-        // 誤解を与えない（PR #1013 レビュー指摘・codex P1。ERR-5・
-        // `RECOVER-5` (3) の既存 detail 契約を、panic 経由の緊急応答だけで
-        // なく通常の Err 経路にも拡張適用する）。
+        // ここに到達した時点で `is_write_statement` なら commit は既に成功している（上のコメント参照）。
+        // これ以降（結果列整合検査・行エンコード・中断バイト上限判定・応答フレーム送出）で発生する失敗は
+        // すべて「commit 成功後の後処理失敗」であり、`state=may_be_committed` detail 付きの
+        // `HandlerError::PostCommit` へ包んでクライアントに誤解を与えない（ERR-5・`RECOVER-5` (3) の
+        // detail 契約を、panic 経由の緊急応答だけでなく通常の Err 経路にも適用する）。
         let commit_wrap = |e: HandlerError| -> HandlerError {
             if is_write_statement {
                 HandlerError::PostCommit(Box::new(e))
@@ -2748,18 +2649,13 @@ fn execute_portal<'e, S: WireStream>(
             }
         };
 
-        // PR #1049 レビュー指摘 codex P1 対応: カーソル `FETCH` はエンジン実行が
-        // 成功した時点（上の `execute_parsed_in_txn`）で取得位置を進める。以降の
-        // 応答生成（行エンコード・中断保持バイト上限・送出）が失敗した場合、
-        // 位置だけが進んで行がクライアントへ届かないまま次の `FETCH` が続きを
-        // 返すことがあってはならない。ここで明示トランザクションを直ちに
-        // `Failed` へ遷移させ（カーソルは `ActiveTxn` とともに破棄される）、
-        // 以降の `FETCH` は `25P02` になる——PostgreSQL の「エラーでトランザク
-        // ションを中断する」契約（SQL-31）と同じで、行を飛ばした状態から再開
-        // する経路を持たない。`handshake::post_auth_loop` もエラー応答後に同じ
-        // 遷移を行う（`respond_error_and_await_sync` 参照）が、その受け渡しに
-        // 依存せずこの失敗箇所で局所的に保証する。`fail` は `Active` 以外では
-        // 何もしない（冪等）。
+        // カーソル `FETCH` はエンジン実行が成功した時点（上の `execute_parsed_in_txn`）で取得位置を進める。
+        // 以降の応答生成（行エンコード・中断保持バイト上限・送出）が失敗した場合、位置だけが進んで行が
+        // クライアントへ届かないまま次の `FETCH` が続きを返してはならない。ここで明示トランザクションを
+        // 直ちに `Failed` へ遷移させ（カーソルは `ActiveTxn` とともに破棄される）、以降の `FETCH` は
+        // `25P02` になる（PostgreSQL の「エラーでトランザクションを中断する」契約・SQL-31）。
+        // `handshake::post_auth_loop` もエラー応答後に同じ遷移を行う（`respond_error_and_await_sync` 参照）が、
+        // その受け渡しに依存せずこの失敗箇所で局所的に保証する。`fail` は `Active` 以外では何もしない（冪等）。
         let is_cursor_fetch = matches!(
             parsed.peel_session_route(),
             ParsedSql::Cursor(engine::sql::cursor::CursorStatement::Fetch { .. })
@@ -2785,18 +2681,13 @@ fn execute_portal<'e, S: WireStream>(
                         (max_rows as usize).min(total)
                     };
 
-                    // まず中断保持へ回る行（`take` 以降）だけを対象に、1 行
-                    // エンコードするたびに合計バイト数をセッション全体
-                    // （他の全 portal の中断保持分を含む。PR #1013 レビュー
-                    // 指摘・P0: portal 単体判定だと名前付き portal 最大 64 個で
-                    // 接続全体では上限の約 64 倍相当を保持できてしまう）で
-                    // 判定し、超過が判明した時点で残りの行を一切エンコードせず
-                    // 即座に拒否する。この判定は `take` 分の送出を始める前に
-                    // 完了させる ―― 1 回の Execute は「`take` 行の送出（＋
-                    // 完了／中断マーカー）が丸ごと成功する」か「1 バイトも送らず
-                    // 失敗する」かのいずれかである契約を保つ（中断バイト上限
-                    // 超過を理由に、既に一部の行を送ってしまった後で
-                    // ErrorResponse を返す事態を避ける）。
+                    // まず中断保持へ回る行（`take` 以降）だけを対象に、1 行エンコードするたびに合計バイト数を
+                    // セッション全体（他の全 portal の中断保持分を含む。portal 単体判定だと名前付き portal
+                    // 最大 64 個で接続全体では上限の約 64 倍相当を保持できてしまう）で判定し、超過が判明した
+                    // 時点で残りの行を一切エンコードせず即座に拒否する。この判定は `take` 分の送出を始める前に
+                    // 完了させる ―― 1 回の Execute は「`take` 行の送出（＋完了／中断マーカー）が丸ごと成功する」か
+                    // 「1 バイトも送らず失敗する」かのいずれかである契約を保つ（既に一部の行を送った後で
+                    // 中断バイト上限超過の ErrorResponse を返す事態を避ける）。
                     let other_suspended_bytes =
                         state.portals.total_suspended_bytes_excluding(portal_name);
                     // 列メタの保持分は中断が確定する（`take` 以降に行がある）場合のみ加算する。
@@ -2841,14 +2732,11 @@ fn execute_portal<'e, S: WireStream>(
                         frames.push_back((row.clone(), retained));
                     }
 
-                    // 中断保持分の検査を通過した後で初めて `take` 分の送出へ移る。
-                    // `take` 分は 1 行ずつエンコード→`ResponseBuffer` へ積んで
-                    // その場で送出し、結果セット全体（`take` 分を含む）を先に
-                    // メモリへ確保しない（PR #1013 レビュー指摘・P0: `max_rows`
-                    // が非常に大きい／`max_rows<=0` の場合、`take` は `total` と
-                    // 一致し得るため、`take` 分もここで先にすべてエンコードして
-                    // 保持すると外部 wire 入力の結果セット規模で無制限にアロケー
-                    // ションが発生してしまう）。
+                    // 中断保持分の検査を通過した後で初めて `take` 分の送出へ移る。`take` 分は 1 行ずつ
+                    // エンコード→`ResponseBuffer` へ積んでその場で送出し、結果セット全体（`take` 分を含む）を
+                    // 先にメモリへ確保しない（`max_rows` が非常に大きい／`max_rows<=0` の場合 `take` は
+                    // `total` と一致し得るため、先にすべてエンコードすると外部 wire 入力の結果セット規模で
+                    // 無制限にアロケーションが発生してしまう）。
                     let mut buffer = crate::response_buffer::ResponseBuffer::with_capacity_hint(
                         MAX_RESPONSE_BUFFER_BYTES,
                         0,
@@ -2929,27 +2817,21 @@ fn execute_portal<'e, S: WireStream>(
         .get_mut(portal_name)
         .ok_or(HandlerError::UnknownPortal)?;
 
-    // 完了済み portal（`Done`）の再 Execute は保持済みの完了タグを再送する
-    // だけで行を一切送出しないため、カーソル束縛の検証より先に処理する
-    // （PR #1049 レビュー指摘 Cursor Bugbot Low 対応: `CLOSE`／`COMMIT`／
-    // `ROLLBACK` 後に完了済み `FETCH` portal を再 Execute すると `34000` を
-    // 返していた。`Done` の扱いを `FETCH` 以外の portal と揃える）。
+    // 完了済み portal（`Done`）の再 Execute は保持済みの完了タグを再送するだけで行を一切送出しないため、
+    // カーソル束縛の検証より先に処理する（`CLOSE`／`COMMIT`／`ROLLBACK` 後に完了済み `FETCH` portal を
+    // 再 Execute しても `34000` にせず、`Done` の扱いを `FETCH` 以外の portal と揃える）。
     if let PortalState::Done { tag } = &portal.state {
         let tag = tag.clone();
         return write_command_complete(stream, &tag).map(|()| PortalExecution::Responded);
     }
 
-    // カーソル `FETCH` 由来 portal の中断保持分（`PortalState::Suspended`）を
-    // 再送出する前に、Bind 時に記録した世代・カーソル個体識別子が現在も
-    // 有効かを検証する（PR #1049 レビュー指摘対応。cursor Bugbot P1「終了した
-    // カーソルの FETCH portal から行を送出できる」の是正）。`CLOSE`（同名の
-    // 再 `DECLARE` を含む）・`COMMIT`／`ROLLBACK`（→ 新しい世代／`Idle`）の
-    // いずれを挟んでいても不一致となり fail-closed に拒否する。検証対象は
-    // 保持行を送出し得る `Suspended` のみ（`Done` は直前で処理済み、`Failed`
-    // は下の分岐で `PortalFailed` になる）。`Fetch` 以外から作った portal は
-    // `cursor_binding` が常に `None` のため対象外（既存の挙動を変えない）。
-    // `Ready`（初回実行）はこの分岐に到達せず、上のブロックで Bind 時の束縛を照合する
-    // （Issue #3575）。
+    // カーソル `FETCH` 由来 portal の中断保持分（`PortalState::Suspended`）を再送出する前に、
+    // Bind 時に記録した世代・カーソル個体識別子が現在も有効かを検証する（終了したカーソルの
+    // FETCH portal から行を送出させない）。`CLOSE`（同名の再 `DECLARE` を含む）・`COMMIT`／`ROLLBACK`
+    // （→ 新しい世代／`Idle`）のいずれを挟んでいても不一致となり fail-closed に拒否する。
+    // 検証対象は保持行を送出し得る `Suspended` のみ（`Done` は直前で処理済み、`Failed` は下の分岐で
+    // `PortalFailed` になる）。`Fetch` 以外から作った portal は `cursor_binding` が常に `None` のため
+    // 対象外。`Ready`（初回実行）はこの分岐に到達せず、上のブロックで Bind 時の束縛を照合する。
     if let (PortalState::Suspended(_), Some(binding)) = (&portal.state, &portal.cursor_binding) {
         let still_valid = binding.is_still_valid(txn);
         if !still_valid {
@@ -2963,17 +2845,12 @@ fn execute_portal<'e, S: WireStream>(
     let finished_tag = {
         let rows = match &mut portal.state {
             PortalState::Suspended(rows) => rows,
-            // `Ready` はここに至る前に実行済みへ遷移し、`Done` は直前で
-            // 早期 return 済みのはず。`Failed` は実行を試みたが（実行自体・
-            // その後処理いずれかの理由で）失敗した終端状態で、再実行を許さず
-            // `HandlerError::PortalFailed` を返す（PR #1013 レビュー指摘・
-            // Cursor Bugbot Medium。この分岐は正常なクライアント操作
-            // （失敗した portal への再 Execute）として到達しうるため、
-            // 「内部エラー」ではなくクライアントに意味の伝わるエラーへ写像
-            // する）。内部状態機械の不変条件が将来の変更で崩れた場合に備え、
-            // それ以外の到達（到達しないはずの `Ready`/`Done`）はここでは
-            // panic ではなく fail-closed な内部エラーへ倒す（wire 入力経路で
-            // panic を避ける方針）。
+            // `Ready` はここに至る前に実行済みへ遷移し、`Done` は直前で早期 return 済みのはず。
+            // `Failed` は実行を試みたが失敗した終端状態で、再実行を許さず `HandlerError::PortalFailed`
+            // を返す（失敗した portal への再 Execute は正常なクライアント操作として到達しうるため、
+            // 「内部エラー」ではなくクライアントに意味の伝わるエラーへ写像する）。内部状態機械の
+            // 不変条件が将来崩れた場合に備え、それ以外（到達しないはずの `Ready`/`Done`）は panic ではなく
+            // fail-closed な内部エラーへ倒す（wire 入力経路で panic を避ける方針）。
             PortalState::Failed => return Err(HandlerError::PortalFailed),
             PortalState::Ready | PortalState::Done { .. } => {
                 return Err(internal_error(
@@ -3073,17 +2950,13 @@ fn execute_portal<'e, S: WireStream>(
 /// Sync（'S'）を処理する。body は厳密に空（length=4）以外を fail-closed で
 /// 拒否する（フレーム違反であり回復しない。`'X'` と同じ扱い）。
 /// [`ExtendedQueryState::ignore_till_sync`] を解除し、portal を破棄したうえで
-/// （明示トランザクション中は同世代の名前付き portal のみ保持。Issue #1174）
-/// `ReadyForQuery` を返す（モジュールドキュメント
-/// 「エラー後の同期回復」節・「portal のライフサイクル」節参照。portal の
-/// 寿命が明示トランザクション〔SQL-31・TASK-221〕の有無とは独立に Sync
-/// 境界とトランザクション世代で決まる契約は [`PortalStore::clear_all`]・
-/// [`PortalStore::retain_named_for_generation`] 参照。codex P1 指摘・
-/// PR #1013——名前付き prepared statement〔[`PreparedStatementStore`]〕は
-/// この対象外のまま Sync を越えて残る）。トランザクション状態機械
-/// （`SessionTransaction`）自体は本関数の対象外で、`handshake::
-/// post_auth_loop` が接続単位で保持したまま Sync を越えて生き続ける
-/// （SQL-31・TASK-221・Issue #942）。
+/// （明示トランザクション中は同世代の名前付き portal のみ保持）`ReadyForQuery` を返す
+/// （モジュールドキュメント「エラー後の同期回復」節・「portal のライフサイクル」節参照。
+/// portal の寿命が Sync 境界とトランザクション世代で決まる契約は [`PortalStore::clear_all`]・
+/// [`PortalStore::retain_named_for_generation`] 参照。名前付き prepared statement
+/// 〔[`PreparedStatementStore`]〕はこの対象外のまま Sync を越えて残る）。トランザクション状態機械
+/// （`SessionTransaction`）自体は本関数の対象外で、`handshake::post_auth_loop` が接続単位で
+/// 保持したまま Sync を越えて生き続ける（SQL-31・TASK-221）。
 pub(crate) fn handle_sync<S: WireStream>(
     stream: &mut S,
     state: &mut ExtendedQueryState,
@@ -3105,24 +2978,19 @@ pub(crate) fn handle_sync<S: WireStream>(
     state.ignore_till_sync_internal = false;
     state.ignored_copy_bytes = 0;
     state.ignored_copy_messages = 0;
-    // WIRE-11・SQL-31・TASK-221・Issue #1174: 明示トランザクション中
-    // （`InTransaction` かつ世代確定）は、同世代で Bind した名前付き portal のみ
-    // Sync を越えて保持する。それ以外（`Idle`／`Failed`・世代不明）は従来どおり
-    // 全 portal を破棄する（fail-closed）。
+    // WIRE-11・SQL-31・TASK-221: 明示トランザクション中（`InTransaction` かつ世代確定）は、
+    // 同世代で Bind した名前付き portal のみ Sync を越えて保持する。それ以外
+    // （`Idle`／`Failed`・世代不明）は全 portal を破棄する（fail-closed）。
     match (txn_status, active_generation) {
         (engine::sql::transaction::TransactionStatus::InTransaction, Some(generation)) => {
             state.portals.retain_named_for_generation(generation);
         }
         _ => state.portals.clear_all(),
     }
-    // `txn_status` は `handshake::post_auth_loop` が接続単位で保持する
-    // `SessionTransaction::status()` をそのまま渡す（WIRE-19・SQL-31・
-    // TASK-221・PR #1041 レビュー指摘 P1: 以前は明示トランザクションの状態を
-    // 無視して常に `Idle`（'I'）を送出しており、`BEGIN` 後もクライアントから
-    // トランザクションが終了したように見えていた）。
-    // `ready_frames` は呼び出し元（`handshake::post_auth_loop`）が
-    // `handshake::ready_for_query_frames` で組み立てた `[ParameterStatus(TimeZone)] ReadyForQuery`
-    // （TABLE-33・Issue #1575。`txn_status` と同じ `txn` の状態バイトを含む）。
+    // `txn_status` は `handshake::post_auth_loop` が接続単位で保持する `SessionTransaction::status()` を
+    // そのまま渡す（WIRE-19・SQL-31・TASK-221。BEGIN 後もトランザクションが終了したように
+    // 見せない）。`ready_frames` は呼び出し元が `handshake::ready_for_query_frames` で組み立てた
+    // `[ParameterStatus(TimeZone)] ReadyForQuery`（`txn_status` と同じ `txn` の状態バイトを含む）。
     stream.write_all(ready_frames)?;
     stream.flush()?;
     Ok(LoopSignal::Continue)
@@ -3265,7 +3133,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Issue #1967 レビュー指摘: 同じ文を多数の named portal へ Bind しても準備済み文は複製されず、
+    /// 同じ文を多数の named portal へ Bind しても準備済み文は複製されず、
     /// statement と全 portal が同一の `Arc` を共有する（算入外の複製で接続の保持量上限を迂回できない）。
     #[test]
     fn many_portals_share_one_prepared_statement() {
@@ -3311,7 +3179,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Issue #1967 レビュー指摘: 無名 statement の再 Parse で台帳から外れた旧文でも、portal が保持して
+    /// 無名 statement の再 Parse で台帳から外れた旧文でも、portal が保持して
     /// いる間は接続の保持量に算入され続け、上限を超える前に Parse が拒否される。portal を Close すれば
     /// 容量が戻り、再び Parse できる。
     #[test]
@@ -3382,7 +3250,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Issue #1967 レビュー指摘: 束縛済みセッションの portal が保持する relation 定義（同一性）のコピーは、
+    /// 束縛済みセッションの portal が保持する relation 定義（同一性）のコピーは、
     /// portal の保持量（`bound_bytes`）へ算入される（大きなビューを多数の named portal へ Bind して
     /// 接続単位の上限を超える保持を作れない）。
     #[test]
@@ -3463,7 +3331,7 @@ mod tests {
     }
 
     /// 中断 portal の保持量見積りは wire 表現（`frame_len`）より行本体・`Cell` 配列分だけ大きい
-    /// （NULL 多数の行で上限会計が過小にならない。Issue #1575 レビュー指摘）。
+    /// （NULL 多数の行で上限会計が過小にならない）。
     #[test]
     fn retained_row_bytes_counts_cells_and_heap_beyond_frame_len() {
         use engine::sql::exec::{Cell, ResultRow};
@@ -3674,7 +3542,7 @@ mod tests {
     fn parse_execute_body_rejects_negative_max_rows() {
         // untrusted wire 入力の負値 `max_rows` を `as usize` へキャストすると
         // 巨大値化し「無制限取得（0 専用の意味）」を僭称してしまうため、
-        // fail-closed に拒否することを固定する（PR #1013 レビュー指摘・P0）。
+        // fail-closed に拒否することを固定する。
         let mut body = Vec::new();
         body.extend_from_slice(b"portal1\0");
         body.extend_from_slice(&(-1i32).to_be_bytes());
@@ -3870,9 +3738,8 @@ mod tests {
     }
 
     /// 無名 statement が先に存在していても、名前付き statement は規定の
-    /// `MAX_PREPARED_STATEMENTS_PER_SESSION` 件をすべて保持できる（codex-review
-    /// ・Cursor Bugbot 指摘・Issue #933: 無名エントリを件数上限へ誤って算入する
-    /// 境界バグの回帰）。
+    /// `MAX_PREPARED_STATEMENTS_PER_SESSION` 件をすべて保持できる（無名エントリを件数上限へ
+    /// 誤って算入しない）。
     #[test]
     fn store_allows_full_named_quota_alongside_anonymous_statement() {
         let mut store = PreparedStatementStore::new();

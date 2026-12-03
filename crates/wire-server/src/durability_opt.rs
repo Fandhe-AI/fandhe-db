@@ -1,24 +1,18 @@
 //! `wire-server` バイナリ（`main.rs`）が起動時に受け取る `--durability`
-//! opt-in CLI 引数の閉じた語彙パーサ（Issue #850）。
+//! opt-in CLI 引数の閉じた語彙パーサ。
 //!
-//! `--search-engine`（Issue #656。同モジュール `search_engine_opt` 参照）と
-//! 同型の「プロセス起動時にのみ明示指定する注入点」であり、
-//! `engine::storage::WriteDurability`（Issue #849。書き込みトランザクション
-//! durability の構築時オプション。`engine::core::EngineCore::
-//! open_with_durability`／`engine::storage::Storage::open_with_durability`
-//! へ渡す）へ untrusted な CLI 文字列から到達する唯一の入口を本モジュールに
-//! 置く。
+//! `--search-engine`（`search_engine_opt` 参照）と同型の「プロセス起動時にのみ明示指定する
+//! 注入点」であり、`engine::storage::WriteDurability`（書き込みトランザクション durability の
+//! 構築時オプション。`EngineCore::open_with_durability`／`Storage::open_with_durability` へ渡す）へ
+//! untrusted な CLI 文字列から到達する唯一の入口を本モジュールに置く。
 //!
-//! `WriteDurability` は `#[non_exhaustive]` ではない（`engine::storage`
-//! モジュールドキュメント「値の追加は破壊的変更として扱う」参照）。将来
-//! variant が追加される場合は本モジュールの [`TOKENS`]・[`parse`]・
-//! [`token_for`] の `match` を明示的に更新する契約とする（黙って既存 2 値の
-//! ままにしない）。
+//! `WriteDurability` は `#[non_exhaustive]` ではない（`engine::storage` のモジュールドキュメント
+//! 「値の追加は破壊的変更として扱う」参照）。variant が追加される場合は [`TOKENS`]・[`parse`]・
+//! [`token_for`] の `match` を明示的に更新する契約とする（黙って既存 2 値のままにしない）。
 //!
-//! `WriteDurability::None` を選ぶと commit 成功応答は永続を保証しなくなる
-//! （損失ウィンドウの詳細は `docs/design/ingest-write-path.md`「Issue #849
-//! 追記」節参照）。本モジュールは値の受理・拒否のみを担い、非既定値を選んだ
-//! 場合の起動時警告出力は `main.rs::run_server` の責務とする。
+//! `WriteDurability::None` を選ぶと commit 成功応答は永続を保証しなくなる（損失ウィンドウは
+//! `docs/design/ingest-write-path.md` 参照）。本モジュールは値の受理・拒否のみを担い、非既定値を
+//! 選んだ場合の起動時警告出力は `main.rs::run_server` の責務とする。
 
 use engine::storage::WriteDurability;
 

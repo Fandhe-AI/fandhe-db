@@ -1,45 +1,23 @@
-//! `engine::error_format::ErrorClass` → PostgreSQL wire `ErrorResponse`（'E'）バイト列の
-//! 横断写像（TASK-153、対象ビヘイビア: ERR-1。ポインタ: `docs/spec/05-tasks.md` TASK-153・
-//! `docs/spec/04-behavior/error-format.md`）。
+//! `engine::error_format::ErrorClass` → PostgreSQL wire `ErrorResponse`（'E'）バイト列の横断写像
+//! （TASK-153・ERR-1。ポインタ: `docs/spec/05-tasks.md`・`docs/spec/04-behavior/error-format.md`）。
 //!
-//! 責務境界: engine 側の `ErrorClass`（`wire_code`・SSOT は `engine::error_format`）を
-//! 入力に取り、wire プロトコルの `ErrorResponse` フィールド構成（severity/SQLSTATE/
-//! message、および `RECOVER-5` (3) 該当時限定の detail）へ整形するのが本モジュールの
-//! 唯一の責務。ソケットへの書き込みは行わず、`Vec<u8>` を返す純関数のみで構成する
-//! （`crate::result_encoder` と同じ方針。呼び出し元が I/O を担う）。
+//! 責務: `ErrorClass`（`wire_code`・SSOT は `engine::error_format`）を `ErrorResponse` のフィールド構成
+//! （severity/SQLSTATE/message、`RECOVER-5` (3) 該当時のみ detail）へ整形する。ソケットへは書かず `Vec<u8>` を返す純関数のみ。
 //!
-//! [`encode`] は通常エラー応答（`S`/`C`/`M` の 3 フィールド）を組み立てる、
-//! **本 crate 内で `ErrorResponse` を送出する全経路が共有する唯一の実体**である
-//! （`handshake::write_error_response`・`simple_query::respond_error_and_ready`・
-//! `simple_query` の緊急応答チャネル（`build_emergency_response_bytes`）はいずれも
-//! `&str` の SQLSTATE を直接扱わず、engine 側の `SqlSurfaceError`／固定の
-//! `ErrorClass` 定数を本関数へ渡す。以前は通常応答が `crate::result_encoder::
-//! encode_error_response`〔`&str` 受け取り・severity `ERROR` 固定〕を独自に経由し、
-//! `ErrorClass` による severity 一元化・NUL 拒否が実際の送出経路に反映されない
-//! 横断写像の不整合があった。codex-review P1 指摘対応・PR #258）。
-//! `S`（severity）は `ErrorClass` ごとに [`severity_for`] が決定する（既定は
-//! `ERROR`、接続を閉じて終了する `ErrorClass::ConnectionLimitExceeded`〔`53300`〕
-//! のみ `limits.rs::reject_too_many_connections` の独自実装と同じ `FATAL`）。
-//! バイト列組み立ては [`crate::result_encoder::push_s_c_m_fields`] を直接使うことで
-//! severity を明示的に渡す（codex-review Low 指摘対応・PR #101 の「フィールド
-//! レイアウトの実体を共有する」方針は維持しつつ、severity の決定は呼び出し元＝
-//! 本モジュールに閉じる）。
+//! [`encode`] は通常エラー応答（`S`/`C`/`M` の 3 フィールド）を組み立てる、本 crate 内で `ErrorResponse` を送出する
+//! 全経路が共有する唯一の実体である（`handshake::write_error_response`・`simple_query::respond_error_and_ready`・
+//! `build_emergency_response_bytes` はいずれも `&str` の SQLSTATE を直接扱わず、`SqlSurfaceError`／固定の `ErrorClass`
+//! 定数を渡す）。`S` は [`severity_for`] が決める（既定 `ERROR`、接続を閉じる `ConnectionLimitExceeded`〔`53300`〕のみ
+//! `limits.rs::reject_too_many_connections` と同じ `FATAL`）。
 //!
-//! `D`（detail）フィールド（`RECOVER-5` (3)・commit 後 panic 時の `state=
-//! may_be_committed` 相当の情報）の wire 形式は ERR-5（2026-09-14 確定・
-//! `fandhe-db-spec#15`。ポインタ: TASK-153）により確定し、[`encode_with_detail`]
-//! で追加できるようになった。通常応答（[`encode`]）は従来どおり `S`/`C`/`M` の
-//! 3 フィールドのみで `D` を付けない契約を維持する。`crate::simple_query::
-//! build_emergency_response_bytes`（緊急応答チャネル）は本モジュールの
-//! [`MAY_BE_COMMITTED_DETAIL`] 定数と [`encode_with_detail`] を使って配線済み
-//! （TASK-97・RECOVER-6・ERR-5）。
+//! `D`（detail。commit 後 panic 時の `state=may_be_committed` 相当。wire 形式は ERR-5）は [`encode_with_detail`] で追加する。
+//! 通常応答（[`encode`]）は `D` を付けない。緊急応答チャネル（`crate::simple_query::build_emergency_response_bytes`）が
+//! [`MAY_BE_COMMITTED_DETAIL`] と併せて使う（TASK-97・RECOVER-6）。
 //!
-//! フレーム長は [`crate::result_encoder::frame_len`]（`checked` 方式）を再利用し、
-//! `as i32` によるオーバーフローを起こさない（`.claude/rules/coding-rust.md`
-//! 「untrusted 入力の扱い」）。メッセージへの NUL バイト混入はフィールド区切り
-//! （NUL 終端）を破壊しフレーム構造を壊すため、[`encode`] は NUL を含む `message`
-//! を fail-closed に拒否する（本モジュールの `message` 引数は固定英語文言のみを
-//! 渡す契約だが、防御的に検証する）。
+//! フレーム長は [`crate::result_encoder::frame_len`]（`checked` 方式）を再利用し、`as i32` によるオーバーフローを起こさない
+//! （`.claude/rules/coding-rust.md`「untrusted 入力の扱い」）。メッセージへの NUL バイト混入はフィールド区切り（NUL 終端）を
+//! 破壊しフレーム構造を壊すため、[`encode`] は NUL を含む `message` を fail-closed に拒否する（`message` は固定英語文言のみ
+//! を渡す契約だが、防御的に検証する）。
 
 use engine::error_format::{ClassifiedError, ErrorClass};
 
@@ -58,14 +36,10 @@ fn reject_embedded_nul(message: &str) -> Result<(), EncodeError> {
 /// `ErrorClass` ごとの `S`（severity）フィールド値を決定する。
 ///
 /// `ErrorClass::ConnectionLimitExceeded`（`53300`）は接続を閉じて終了する契約
-/// （`wire-server/src/limits.rs::reject_too_many_connections` の既存独自実装が
-/// `FATAL` 固定で送出している契約と同一）のため `FATAL` を返し、他の全分類は
-/// `ERROR` を返す。以前は本モジュールの [`encode`] が [`push_s_c_m_fields`] へ
-/// 委譲する `crate::result_encoder::encode_error_response` 経由で全分類一律
-/// `S`=`ERROR` に固定していたため、`limits.rs` の独自経路（`FATAL`）と本経路
-/// （`ERROR`）とで同じ `ErrorClass::ConnectionLimitExceeded` から異なる
-/// `ErrorResponse` が生成される横断写像の不整合があった（codex-review P1
-/// 指摘対応・PR #258）。
+/// （`wire-server/src/limits.rs::reject_too_many_connections` の独自実装が `FATAL` 固定で
+/// 送出している契約と同一）のため `FATAL` を返し、他の全分類は `ERROR` を返す。
+/// 同じ `ErrorClass` から経路によって異なる `ErrorResponse` が生成されないよう、
+/// severity の決定を本関数に集約する。
 const fn severity_for(class: ErrorClass) -> &'static str {
     match class {
         ErrorClass::ConnectionLimitExceeded => "FATAL",
@@ -93,9 +67,8 @@ fn wrap_frame_tagged(tag: u8, body: Vec<u8>) -> Result<Vec<u8>, EncodeError> {
 /// `ConnectionLimitExceeded` のみ `FATAL`）・`C`=`class.wire_code()`・
 /// `M`=`message` の 3 フィールドのみを含む（他テナント・存在情報は含めない契約。
 /// `.claude/rules/security.md` P0）。フィールド書き込みの実体は
-/// [`push_s_c_m_fields`] を共有する（`limits.rs` の独自実装〔`FATAL` 固定〕とは
-/// 別経路だが、`severity_for` により同じ `ErrorClass` から同じ severity を返す
-/// 契約を維持する。codex-review P1 指摘対応・PR #258）。
+/// [`push_s_c_m_fields`] を共有し、`limits.rs` の独自実装（`FATAL` 固定）とは別経路だが、
+/// `severity_for` により同じ `ErrorClass` から同じ severity を返す契約を維持する。
 pub fn encode(class: ErrorClass, message: &str) -> Result<Vec<u8>, EncodeError> {
     reject_embedded_nul(message)?;
     let mut body = Vec::new();
@@ -274,8 +247,7 @@ mod tests {
     /// ERR-1: `ErrorClass::ALL` 全件を [`encode`] し、`E` タグ・フレーム長・
     /// `S`=[`severity_for`]（`ConnectionLimitExceeded` のみ `FATAL`、他は
     /// `ERROR`）・`C`=各 `wire_code`・`M` 非空・終端 0 を機械的に検証する
-    /// （分類追加時も `ErrorClass::ALL` 経由で自動的に網羅が追随する。
-    /// codex-review P1 指摘対応・PR #258）。
+    /// （分類追加時も `ErrorClass::ALL` 経由で自動的に網羅が追随する）。
     #[test]
     fn encode_covers_all_error_classes_with_s_c_m_fields() {
         for class in ErrorClass::ALL {
@@ -334,7 +306,7 @@ mod tests {
         }
     }
 
-    /// codex-review P1 指摘（PR #258）の再発防止: `ErrorClass::
+    /// `ErrorClass::
     /// ConnectionLimitExceeded`（`53300`）は接続を閉じる契約のため、
     /// `wire-server/src/limits.rs::reject_too_many_connections` の独自実装
     /// （`FATAL` 固定）と同じく本経路（[`encode`]）でも `S`=`FATAL` を返す
