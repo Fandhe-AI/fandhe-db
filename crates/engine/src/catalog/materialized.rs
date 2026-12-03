@@ -719,6 +719,20 @@ pub(crate) fn unique_index_columns_for_matview_in_txn(
     write_txn: &redb::WriteTransaction,
     name: &str,
 ) -> Result<Vec<Vec<String>>> {
+    Ok(matview_unique_index_defs_in_txn(write_txn, name)?
+        .into_iter()
+        .map(|def| def.columns)
+        .collect())
+}
+
+/// matview `name` の強制対象の UNIQUE 索引宣言（UNIQUE・述語なし）を同一 write txn 内で返す。
+/// 一意性の検査と、有効性の記録（Issue #3862）が同じ 1 回の走査結果から導けるよう、列リストだけでなく
+/// 宣言そのものを返す。走査上限・decode 失敗・表未作成の扱いは
+/// [`unique_index_columns_for_matview_in_txn`] と同じ。
+fn matview_unique_index_defs_in_txn(
+    write_txn: &redb::WriteTransaction,
+    name: &str,
+) -> Result<Vec<IndexDef>> {
     let table = match ReadSource::open_table(write_txn, INDEX_CATALOG_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
@@ -733,7 +747,7 @@ pub(crate) fn unique_index_columns_for_matview_in_txn(
         let def = decode_index_def(key.value(), value.value())?;
         // 述語付き（部分索引）は強制の対象にしない（fail-closed。INDEX-11、Issue #1654）。
         if def.unique && def.table == name && !def.has_predicate() {
-            out.push(def.columns);
+            out.push(def);
         }
     }
     Ok(out)
@@ -756,15 +770,11 @@ pub(crate) fn has_concurrent_refresh_unique_index_in_txn(
 
 /// UNIQUE 索引宣言の列名を、matview の列位置の組へ解決する。宣言が列に解決できないのは
 /// カタログ破損（`CorruptSchema`）。
-fn unique_column_sets_in_txn(
-    write_txn: &redb::WriteTransaction,
-    name: &str,
-    columns: &[ColumnDef],
-) -> Result<Vec<Vec<usize>>> {
-    unique_index_columns_for_matview_in_txn(write_txn, name)?
-        .iter()
-        .map(|set| {
-            set.iter()
+fn unique_column_sets(defs: &[IndexDef], columns: &[ColumnDef]) -> Result<Vec<Vec<usize>>> {
+    defs.iter()
+        .map(|def| {
+            def.columns
+                .iter()
                 .map(|col| {
                     columns
                         .iter()
@@ -873,7 +883,7 @@ fn existing_entities_violate_unique_in_txn(
 /// `ColumnNotFound`）→ スカラー索引化できる型（`IndexKindMismatch`）→ 照合の可否
 /// （`IndexCollationNotSupported`）→ UNIQUE の列型（`IndexKindMismatch`）→ 件数上限
 /// （`IndexLimitExceeded`）→ UNIQUE なら既存の全文脈の実体の重複走査（`UniqueConstraintViolation`）
-/// → 保存。
+/// → 保存 → 走査した全文脈の有効性の記録（Issue #3862）。
 pub(crate) fn create_matview_index_in_txn(
     write_txn: &redb::WriteTransaction,
     def: &IndexDef,
@@ -942,8 +952,18 @@ pub(crate) fn create_matview_index_in_txn(
     {
         return Err(CatalogError::UniqueConstraintViolation);
     }
-    let mut table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
-    table.insert(def.name.as_str(), encoded)?;
+    {
+        let mut table = write_txn.open_table_logged(INDEX_CATALOG_TABLE)?;
+        table.insert(def.name.as_str(), encoded)?;
+    }
+    if def.unique {
+        // 全文脈の走査が成功した（違反なし）ので、実体メタを持つ全文脈でこの索引を有効にする
+        // （Issue #3862。#3865 が走査と記録を実行者の文脈に縮める）。
+        let current = matview_unique_index_defs_in_txn(write_txn, &def.table)?;
+        unique_validity::mark_index_valid_for_materialized_contexts_in_txn(
+            write_txn, def, &current,
+        )?;
+    }
     Ok(())
 }
 
@@ -991,11 +1011,17 @@ fn write_entities_in_txn(
     let schema = TableSchema::new(name.to_string(), columns.to_vec());
     // UNIQUE 索引宣言があれば、旧実体を消す前に文脈ごとの一意性を検査する（違反は呼び出し元が
     // txn ごと破棄するため旧実体が残る。1 行以下の文脈は重複しようがないので索引を読まない）。
-    if entities.iter().any(|(_, rows)| rows.len() >= 2) {
-        let sets = unique_column_sets_in_txn(write_txn, name, columns)?;
-        for (_, rows) in entities {
-            enforce_unique_rows(&sets, rows, false)?;
+    // 検査した宣言の集合から、記録する有効エントリも導く（Issue #3862。記録 ⊆ 検査済み）。
+    let mut validity: Option<Vec<u8>> = None;
+    if !entities.is_empty() {
+        let defs = matview_unique_index_defs_in_txn(write_txn, name)?;
+        let sets = unique_column_sets(&defs, columns)?;
+        if entities.iter().any(|(_, rows)| rows.len() >= 2) {
+            for (_, rows) in entities {
+                enforce_unique_rows(&sets, rows, false)?;
+            }
         }
+        validity = unique_validity::encode_eligible_entries(&defs)?;
     }
     delete_all_meta_in_txn(write_txn, name)?;
     delete_rows_table_in_txn(write_txn, name)?;
@@ -1017,6 +1043,13 @@ fn write_entities_in_txn(
         meta_table.insert(
             (name, key.as_bytes()),
             encode_meta(rows.len() as u64).as_slice(),
+        )?;
+        // 行・メタの書き込み後に失敗しうるのはストレージエラーだけ（論理エラーは上で確定済み）。
+        unique_validity::set_context_unique_validity_in_txn(
+            write_txn,
+            name,
+            key,
+            validity.as_deref(),
         )?;
     }
     Ok(())
@@ -1147,11 +1180,15 @@ pub(crate) fn write_context_entity_in_txn(
             "materialized view result exceeds row limit".to_string(),
         ));
     }
+    // UNIQUE 索引宣言を 1 回だけ読み、検査と有効性の記録（Issue #3862）の両方をこの結果から導く。
+    let defs = matview_unique_index_defs_in_txn(write_txn, &def.name)?;
+    let sets = unique_column_sets(&defs, &def.columns)?;
     if rows.len() >= 2 {
-        // UNIQUE 索引宣言があれば、この文脈の行だけで一意性を検査する（他文脈とは比較しない）。
-        let sets = unique_column_sets_in_txn(write_txn, &def.name, &def.columns)?;
+        // この文脈の行だけで一意性を検査する（他文脈とは比較しない）。
         enforce_unique_rows(&sets, rows, interruptible)?;
     }
+    // 書き込み後に論理エラーを返す余地を残さないよう、記録する値は書き込み前に符号化しておく。
+    let validity = unique_validity::encode_eligible_entries(&defs)?;
     // 符号化前提（テナント ID の非空・長さ上限）は行数に関係なく先に検査する。行ループ内だけで
     // 検査すると行 0 件の文脈で素通りし、行ありの文脈と成否が分かれる（空・非空の parity 崩れ）。
     if ctx.tenant_id().is_empty() || u8::try_from(ctx.tenant_id().len()).is_err() {
@@ -1181,8 +1218,6 @@ pub(crate) fn write_context_entity_in_txn(
     let table_name = matview_rows_table_name(&def.name);
     let rows_def: MatviewRowsDef = TableDefinition::new(&table_name);
     let mut rows_table = write_txn.open_table_logged(rows_def)?;
-    // 書き換えた文脈が古い「有効」を引き継がない多重防御（通常は呼び出し元がメタの全削除で既に消している）。
-    unique_validity::remove_context_unique_validity_in_txn(write_txn, &def.name, &key)?;
     let mut meta_table = write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE)?;
     for (i, encoded) in encoded_rows.iter().enumerate() {
         if interruptible {
@@ -1193,6 +1228,15 @@ pub(crate) fn write_context_entity_in_txn(
     meta_table.insert(
         (def.name.as_str(), key.as_bytes()),
         encode_meta(rows.len() as u64).as_slice(),
+    )?;
+    // この文脈の実体が、適格な UNIQUE 索引すべてを満たすと確かめた結果を記録する（無ければ古い状態を消す。
+    // 書き換えた文脈が古い「有効」を引き継がない多重防御を兼ねる）。ここから先はストレージエラーだけを返す
+    // （文脈ローカルの失敗に分類される論理エラーを書き込み後に返すと、隠した文脈に行が残るため）。
+    unique_validity::set_context_unique_validity_in_txn(
+        write_txn,
+        &def.name,
+        &key,
+        validity.as_deref(),
     )?;
     seen.push(key);
     Ok(())
