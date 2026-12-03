@@ -78,8 +78,7 @@ pub trait WireStream: Read + Write {
     /// TlsSession::tls_server_end_point`] へ委譲し、非対応の署名
     /// アルゴリズム・提示無効化設定の場合も `None` になる。
     ///
-    /// 既定実装は `None`（Issue #970 追加時点で下流の既存 `WireStream`
-    /// 実装を破壊しないための互換維持。codex-review PR #1087 P1 是正）。
+    /// 既定実装は `None`（既存の `WireStream` 実装を壊さないための互換維持）。
     /// `None` を返す実装は `auth::scram::authenticate_scram` の呼び出し元
     /// （`handshake.rs`）が SCRAM-SHA-256-PLUS を機構リストへ提示せず、
     /// クライアントが `gs2-cbind-flag` に `p=<cb-name>` を送っても
