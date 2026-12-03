@@ -359,8 +359,8 @@ fn foreign_key_to_a_public_table_is_the_same_denial_as_autocommit() {
 }
 
 /// P0: `search_path = s, public` で `public.t` が確定済みのとき、同じ Tx で `s.t` を作った後の未修飾名は
-/// `s.t` へ解決され、`public.t` は変わらない。変更系の DDL・GRANT は `0A000`（GRANT は `42501` の形もある。
-/// 同じ Tx で作った SCHEMA 配下の表への ALTER・GRANT は受け皿 #3699）。`DROP TABLE t` は Issue #3746 で受理し、
+/// `s.t` へ解決され、`public.t` は変わらない。`GRANT` は `0A000`（`42501` の形もある。受け皿 #3699）。
+/// `ALTER TABLE t ADD COLUMN` は Issue #3747 で受理し `s.t` だけに当たる。`DROP TABLE t` は Issue #3746 で受理し、
 /// `s.t` だけが消えて `public.t` は残る（後続文は閉じる。`sql3746_*` が固定する）。
 // tracked: #3699
 #[test]
@@ -372,10 +372,7 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "CREATE TABLE public.t (id BIGINT PRIMARY KEY, body TEXT)",
     );
     auto_ok(&core, "INSERT INTO public.t (id, body) VALUES (100, 'pub')");
-    for sql in [
-        "ALTER TABLE t ADD COLUMN extra TEXT",
-        "GRANT SELECT ON t TO PUBLIC",
-    ] {
+    for sql in ["GRANT SELECT ON t TO PUBLIC"] {
         let mut txn2 = core.new_session_transaction();
         let mut session2 = ddl_session();
         begin(&core, &mut session2, &mut txn2);
@@ -401,7 +398,18 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
         "SET search_path TO s, public",
     );
     tx_ok(&core, &mut session, &mut txn, CREATE_ST);
-    // Issue #3725: 索引 DDL は受理し、`s.t` に付いて `public.t` には付かない（`ALTER`・`GRANT` は拒否のまま。`DROP TABLE` は Issue #3746 で受理）。
+    // Issue #3747: 未修飾の ALTER は `s.t` にだけ列を足す（`public.t` は変わらない）。
+    tx_ok(
+        &core,
+        &mut session,
+        &mut txn,
+        "ALTER TABLE t ADD COLUMN extra TEXT",
+    );
+    assert_eq!(
+        tx_rows(&core, &mut session, &mut txn, "SELECT extra FROM s.t"),
+        0
+    );
+    // Issue #3725: 索引 DDL は受理し、`s.t` に付いて `public.t` には付かない（`GRANT` は拒否のまま。`DROP TABLE` は Issue #3746 で受理）。
     tx_ok(
         &core,
         &mut session,
@@ -434,6 +442,11 @@ fn later_statements_never_touch_the_public_table_of_the_same_name() {
     tx_ok(&core, &mut session, &mut txn, "COMMIT");
     assert_eq!(ids_of(&core, "public.t"), vec![100]);
     assert_eq!(ids_of(&core, "s.t"), vec![2]);
+    assert_eq!(
+        auto_code(&core, "alice", "SELECT extra FROM public.t"),
+        "42703"
+    );
+    auto_ok(&core, "SELECT extra FROM s.t");
     // public の表に索引の変化は無い（同名で作れる）が、`s.t` には付いている（同名は衝突する）。
     auto_ok(&core, "CREATE INDEX t_body_i ON public.t (body)");
     assert_eq!(

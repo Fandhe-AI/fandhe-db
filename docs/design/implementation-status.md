@@ -2625,3 +2625,11 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
   - 3 テナントの境界（public の作成先は他テナントから行が見えない。同名の SCHEMA 配下は互いを妨げない。台帳はテナント単位。失敗応答はテナントによらず同一）
 - 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
 - 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。
+
+### Issue #3747: Tx 内の SCHEMA 配下の `ALTER TABLE`
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。設計記録は `explicit-transaction.md` の「#3747 の実装記録」（SQL-80・TABLE-27 のポインタ）。
+
+- `core/txn_ddl.rs` の SCHEMA 配下への一律 `0A000` を、正の許可リスト → write txn での再判定 → 本体に置き換えた。改名・型変更・`DROP CONSTRAINT`・`SET SCHEMA`・SERIAL・IDENTITY・ENUM 型の列は従来どおり固定文言の `0A000`。
+- テスト: `sql_t40_up/sql3747_matrix.rs`、`schema_recheck_tests.rs`。
+- 対象外: 入口別（拡張クエリ・COPY・wire）の網羅、束縛ロール 4 主体、中断（`57014`）、キャッシュ再利用の固定、所有 SEQUENCE の DROP COLUMN の固定は #3699 配下の後続で扱う。

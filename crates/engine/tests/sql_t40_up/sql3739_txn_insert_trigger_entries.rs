@@ -1811,21 +1811,13 @@ fn statements_naming_a_foreign_schema_look_missing_in_every_entry() {
             assert_eq!(go(&present), go(&absent), "{name}: autocommit");
             assert_eq!(go(&present), missing, "{name}: autocommit absolute");
         }
-        // 陽性対照: alice 自身が持つ世界。INSERT・COPY は通って行が入り、ALTER は Tx 内なら既知の拒否・autocommit なら通る。
+        // 陽性対照: alice 自身が持つ世界。INSERT・COPY は通って行が入り、ALTER も（Issue #3747 で）通る。
         for explicit in [true, false] {
             let (own, _go) = world("own");
             let (r, status) = run(&own, stmt, is_copy, explicit);
-            if name == "alter" {
-                let (code, msg) = r.expect_err("schema DDL inside a transaction is rejected");
-                assert_eq!(code, "0A000", "{name} explicit={explicit} (own)");
-                assert!(
-                    msg.contains("DDL on relations inside a schema"),
-                    "{name}: {msg}"
-                );
-                assert_eq!(status.is_some(), explicit);
-            } else {
-                assert_eq!(r, Ok(()), "{name} explicit={explicit} (own)");
-            }
+            // Issue #3747: SCHEMA 配下の表への `ADD COLUMN` は Tx 内でも受理される。
+            let _ = status;
+            assert_eq!(r, Ok(()), "{name} explicit={explicit} (own)");
         }
     }
     // 陽性対照（autocommit の ALTER は通る）。
