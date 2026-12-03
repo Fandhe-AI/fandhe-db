@@ -1,33 +1,24 @@
-//! `ErrorClass` → JSON エラー本文（NoSQL 表層。Issue #745。対象ビヘイビア
-//! ERR-4・ERR-5。ポインタ: `docs/spec/05-tasks.md` TASK-180・
-//! `docs/spec/04-behavior/error-format.md` ERR-4・ERR-5）。
+//! `ErrorClass` → JSON エラー本文（NoSQL 表層。TASK-180。対象ビヘイビア
+//! ERR-4・ERR-5。ポインタ: `docs/spec/04-behavior/error-format.md`）。
 //!
-//! 責務境界: [`crate::error_response`]（SQL 表層。`ErrorClass` → wire
-//! `ErrorResponse` バイト列）の HTTP 版に相当し、同じ「分類済みの `ErrorClass`
-//! を受け取り応答表現へ整形するだけ」の純関数を提供する。ソケット I/O・
-//! ステータス行・ヘッダ（`Content-Type`／`Content-Length`）の組み立ては
-//! 呼び出し元（後続 Issue #746 の応答エンコーダ）の責務であり、本モジュールは
-//! 応答本文の `String` を返すところまでに閉じる。
+//! [`crate::error_response`]（SQL 表層）の HTTP 版で、分類済みの `ErrorClass` を
+//! 応答本文の `String` へ整形するだけの純関数を提供する。ソケット I/O・
+//! ステータス行・ヘッダの組み立ては呼び出し元（応答エンコーダ）の責務。
 //!
-//! `error_response.rs` の `encode`／`encode_with_detail` が `Result` を返すのは
-//! wire プロトコルのフィールド終端が NUL バイトに依存し、`message`/`detail` への
-//! NUL 混入がフレーム構造そのものを破壊しうるため（fail-closed に拒否する必要が
-//! ある）。JSON はそもそも任意の Unicode スカラー値（NUL を含む）を
-//! `"\u0000"` として表現できるため、本モジュールの [`encode`]／
-//! [`encode_may_be_committed`] は **infallible**（`String` を直接返す）。
+//! SQL 側の `encode` が `Result` を返すのは、フィールド終端が NUL に依存し
+//! `message`/`detail` への NUL 混入がフレームを壊しうるため。JSON は NUL を
+//! `"\u0000"` として表現できるので、[`encode`]／[`encode_may_be_committed`] は
+//! **infallible**（`String` を直接返す）。
 //!
-//! `data` オブジェクトを応答本文へ含めるのは緊急応答（`RECOVER-5` (3)。commit
-//! 後 panic 時に「commit は成功しているかもしれない」ことを伝える契約。ERR-5）
-//! に該当する場合のみであり、その判定自体は呼び出し元（#747 の接続ハンドラ）の
-//! 責務である——本モジュールは「該当する」と呼ばれたときに限り `data` を足す
-//! 専用 API（[`encode_may_be_committed`]）を通常 API（[`encode`]）から構造的に
-//! 分離することで、誤って通常応答へ `data` が混入する経路を作らない。
+//! `data` オブジェクトを含めるのは緊急応答（RECOVER-5 (3)。commit 後 panic で
+//! 「commit は成功しているかもしれない」ことを伝える。ERR-5）のみで、判定は
+//! 呼び出し元（接続ハンドラ）の責務。専用 API（[`encode_may_be_committed`]）を
+//! 通常 API（[`encode`]）から分離し、通常応答へ `data` が混入する経路を作らない。
 //!
 //! `message` の契約: 呼び出し元は固定の英語文言、または
 //! `engine::error_format::WireError` 由来（内部エラーは固定文言へ差し替え・
 //! 長さ上限あり）の値のみを渡すこと。他テナントのデータ・存在情報・内部詳細を
-//! `message` へ流し込まない（`.claude/rules/security.md` P0。`error_response.rs`
-//! の同名引数と同じ制約）。
+//! 流し込まない（`.claude/rules/security.md` P0。`error_response.rs` と同じ制約）。
 
 use std::fmt::Write as _;
 

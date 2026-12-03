@@ -1,44 +1,32 @@
-//! NoSQL 表層（`--surface nosql`）の accept ループ（Issue #735・#743・
-//! TASK-171／HTTP-1・HTTP-9）。
+//! NoSQL 表層（`--surface nosql`）の accept ループ（TASK-171／HTTP-1・HTTP-9）。
 //!
 //! `main.rs::run_server` が `--surface nosql` を選んだ場合に、SQL wire の
-//! [`crate::server::accept_loop_with_engine`] の代わりに呼ばれる。bind 自体は
-//! 両表層で [`crate::bind_guard::GuardedBindAddrs`] を共有するため（HTTP-9
-//! の bind ガード適用は `main.rs` 側のディスパッチ構造で担保する）、本モジュール
-//! の責務は「1 本だけ listen される」ことの受け皿にとどめる。
+//! [`crate::server::accept_loop_with_engine`] の代わりに呼ばれる。bind は両表層で
+//! [`crate::bind_guard::GuardedBindAddrs`] を共有する（HTTP-9 の bind ガード適用は
+//! `main.rs` 側のディスパッチ構造で担保する）。
 //!
-//! [`accept_loop_with_router`]（production 入口。Issue #752）は
+//! [`accept_loop_with_router`]（production 入口）は
 //! [`crate::server::accept_loop_inner`] と同構造（受理 → `read_timeout` 適用
-//! → ハンドラへ委譲／拒否 → `RejectWorkerLimiter` で有界化した使い捨て
-//! スレッドへ委譲）で、[`crate::limits::ConnectionLimiter`]（WIRE-6）・
+//! → ハンドラへ委譲／拒否 → `RejectWorkerLimiter` で有界化した使い捨てスレッドへ
+//! 委譲）で、[`crate::limits::ConnectionLimiter`]（WIRE-6）・
 //! [`crate::limits::READ_TIMEOUT`]（WIRE-5）を SQL wire と**共有**する
-//! （`main.rs::run_server` が `match surface` の前に 1 回だけ構築した同一
-//! インスタンスを渡す。プロセス内で 1 表層しか起動しないため「共有」は
-//! 「同じ構築箇所・同じ定数・同じ型」で満たされる）。要求の読み取り・
-//! パース・応答生成・panic の非伝播は接続ハンドラ本体
-//! （[`crate::http::conn::handle_connection_with`]。Issue #747）が担い、本モジュール
-//! はハンドラの選び方（`accept_loop_with_router` は production 用の
-//! [`crate::http::router::Router`] を使う。`accept_loop_with_limiter` は
-//! `PlaceholderRouter` 固定の後方互換 API）と、受理・タイムアウト適用・
-//! 拒否・スレッド分岐にとどめる。テスト（`conn.rs`・#749 の層 A 網羅
-//! テスト）は [`accept_loop_with_handler`] へ任意の [`crate::http::conn::
-//! RequestHandler`] 実装を注入できる。
+//! （`main.rs::run_server` が構築した同一インスタンスを渡す）。要求の読み取り・
+//! パース・応答生成・panic の非伝播は [`crate::http::conn::handle_connection_with`]
+//! が担い、本モジュールはハンドラの選択・受理・タイムアウト適用・拒否・スレッド分岐
+//! にとどまる（`accept_loop_with_limiter` は `PlaceholderRouter` 固定の後方互換 API。
+//! テストは [`accept_loop_with_handler`] へ任意の [`crate::http::conn::RequestHandler`]
+//! を注入できる）。
 //!
-//! 同時接続数上限超過時の 503 応答は
-//! [`crate::http::conn::reject_too_many_connections`] が担う。TLS 構成時は
-//! `--tls-mode` で分岐し、`require` は応答を書かずに閉じるが、`allow` は
-//! 先頭バイトを期限付きで判定して平文なら既存の 503 応答を維持する
-//! （[`crate::http::tls_transport::reject_or_close_over_limit`]。Issue
-//! #968・H4・codex-review 是正）。
-//!
-//! [`accept_loop_with_router_tls`]（Issue #968）は `main.rs::run_server` が
-//! nosql 選択時に `--tls-cert`／`--tls-key` を構成した場合の入口。接続 1 本
-//! ごとの TLS／平文判定・ハンドシェイクは
+//! 同時接続数上限超過時の 503 応答は [`crate::http::conn::reject_too_many_connections`]。
+//! TLS 構成時は `--tls-mode` で分岐し、`require` は応答を書かずに閉じ、`allow` は
+//! 先頭バイトを期限付きで判定して平文なら 503 応答を維持する
+//! （[`crate::http::tls_transport::reject_or_close_over_limit`]）。
+//! [`accept_loop_with_router_tls`] は `--tls-cert`／`--tls-key` 構成時の入口で、
+//! 接続ごとの TLS／平文判定・ハンドシェイクを
 //! [`crate::http::tls_transport::serve_connection`] へ委譲する。
 //!
-//! untrusted なバイト列は [`crate::http::conn`] 側でのみ扱う（本モジュールは
-//! 受理・タイムアウト適用・スレッド分岐のみで、ストリームの中身を読み書き
-//! しない）。
+//! untrusted なバイト列は [`crate::http::conn`] 側でのみ扱い、本モジュールは
+//! ストリームの中身を読み書きしない。
 
 use std::net::{Shutdown, TcpListener};
 use std::sync::Arc;
@@ -190,32 +178,23 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
                 limiter.active(),
                 limiter.max()
             );
-            // H4（Issue #968・`docs/design/tls-wire-connection.md`
-            // 「HTTPS 表層」節。codex-review 指摘・同 Issue で是正）:
-            // `--tls-mode require` は平文と TLS レコードのどちらでも要求を
-            // 解釈せず即座に閉じる（TLS ハンドシェイクをしていない接続へ
-            // 平文 503 を送ると `require` の意図（平文を一切送出しない）に
-            // 反するため）。`--tls-mode allow` は平文接続を受理するモード
-            // のため、上限超過時も平文なら既存の 503／`53300` 応答
-            // （[`conn::reject_too_many_connections`]）を維持する必要があり、
-            // これを `tls.is_some()` だけで無応答クローズすると `allow` 下の
-            // 平文クライアントに対するエラー契約の退行になる（AGENTS.md
-            // 「公開 API・エラー契約の互換性（P1）」）。`allow` では
-            // [`tls_transport::reject_or_close_over_limit`] が拒否ワーカー
-            // （`RejectWorkerLimiter` で有界化済み）の中で先頭バイトを
-            // 期限付きで判定し、平文なら既存の拒否応答をそのまま返す。
-            // TLS レコードと判定した場合も（codex-review 再指摘・同 Issue
-            // 是正）ハンドシェイクを完了したうえで同じ 503 応答を TLS 上で
-            // 返す（`RejectWorkerLimiter` の 1 枠＝1 スレッドの中で完結する
-            // ため、遅いクライアントでも `HANDSHAKE_READ_TIMEOUT` の絶対
-            // 期限がそのままこのワーカーの専有時間の上限になる）。TLS
-            // 未構成時は既存の 503／`53300` 経路とバイト単位で同一。
-            // `TlsMode` は `#[non_exhaustive]`（下流クレート向け）だが、本
-            // クレート内では通常どおり網羅性検査が効く。将来 variant を
-            // 追加する場合はここが確実にコンパイルエラーになり、`allow`
-            // 相当の受理側（平文へ応答を返す側）へ黙ってフォールバック
-            // しない（`tls_transport::serve_connection` の `FirstByte`
-            // 網羅と同じ fail-closed 方針）。
+            // H4（`docs/design/tls-wire-connection.md`「HTTPS 表層」節）:
+            // `--tls-mode require` は要求を解釈せず即座に閉じる（ハンドシェイク
+            // していない接続へ平文 503 を送ると、平文を一切送出しない `require` の
+            // 意図に反するため）。`--tls-mode allow` は平文接続を受理するモードで、
+            // 上限超過時も平文なら既存の 503／`53300` 応答
+            // （[`conn::reject_too_many_connections`]）を維持する（無応答クローズへ
+            // 倒すと `allow` 下の平文クライアントへのエラー契約が退行する）。
+            // `allow` では [`tls_transport::reject_or_close_over_limit`] が拒否ワーカー
+            // （`RejectWorkerLimiter` で有界化済み）の中で先頭バイトを期限付きで判定し、
+            // 平文なら既存の拒否応答を返す。TLS レコードと判定した場合も、ハンドシェイクを
+            // 完了したうえで同じ 503 応答を TLS 上で返す（1 枠＝1 スレッドの中で完結し、
+            // `HANDSHAKE_READ_TIMEOUT` の絶対期限がワーカーの専有時間の上限になる）。
+            // TLS 未構成時は既存の 503／`53300` 経路とバイト単位で同一。
+            // `TlsMode` は `#[non_exhaustive]` だが本クレート内では網羅性検査が効く。
+            // variant を追加するとここがコンパイルエラーになり、受理側（平文へ応答を
+            // 返す側）へ黙ってフォールバックしない（`tls_transport::serve_connection`
+            // の `FirstByte` 網羅と同じ fail-closed 方針）。
             match &tls {
                 Some((_, TlsMode::Require)) => {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -223,12 +202,10 @@ pub(crate) fn accept_loop_with_handler<H: RequestHandler + Send + Sync + 'static
                 }
                 Some((_, TlsMode::Allow)) | None => {}
             }
-            // ここに到達する時点で `tls` は `None` か `Some((_, TlsMode::
-            // Allow))` のいずれかのみ（`Require` は直前の分岐で `continue`
-            // 済み）。TLS 構成があれば `TlsServerConfig` を拒否ワーカー
-            // スレッドへ複製する（`reject_or_close_over_limit` が TLS
-            // レコード判定時にハンドシェイクを完了して 503 を返すために
-            // 必要。Issue #968 codex-review 再指摘の是正）。
+            // ここに到達する時点で `tls` は `None` か `Allow` のみ（`Require` は
+            // 直前の分岐で `continue` 済み）。TLS 構成があれば `TlsServerConfig` を
+            // 拒否ワーカーへ複製する（`reject_or_close_over_limit` が TLS レコード
+            // 判定時にハンドシェイクを完了して 503 を返すために必要）。
             let tls_config_for_reject = tls.as_ref().map(|(config, _)| Arc::clone(config));
             match reject_limiter.try_acquire() {
                 Some(reject_permit) => {
@@ -315,7 +292,7 @@ mod tests {
     /// `read(...).unwrap_or(0)` は、クライアント側の read が `WouldBlock`／
     /// `TimedOut` で終わった場合も `Ok(0)`（EOF）と同一視してしまい、
     /// 「サーバーの `read_timeout` 超過後に接続が閉じる」という検証対象の
-    /// 契約が破れていてもテストを通してしまう（codex-review 指摘）。
+    /// 契約が破れていてもテストを通してしまう。
     /// ここでは `Ok(0)` のみを合格とし、それ以外（`WouldBlock`／`TimedOut`
     /// を含む）はテスト失敗として明示する。
     fn assert_eof(stream: &mut TcpStream) {
