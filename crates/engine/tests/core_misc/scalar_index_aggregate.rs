@@ -1,14 +1,14 @@
 //! 集計・`GROUP BY` 経路（`sql::aggregate`・`sql::group_by`）を
 //! `sql::scalar_index::ScalarIndex` の候補削減・キー列挙経路へ結線する
-//! （Issue #475・親 #472・#359）SQL 表層結合テスト。
+//! SQL 表層結合テスト。
 //!
-//! `tests/scalar_index_prune.rs`（Issue #474・SELECT 経路の結線）と同じ流儀
+//! `tests/scalar_index_prune.rs`（SELECT 経路の結線）と同じ流儀
 //! （`unique_db_path`／`CleanupGuard`、実 `Storage`＋`CpuScalarProvider`、
 //! `engine::tenant::insert_typed_row` による投入、`EngineCore::execute_sql`
 //! による production 経路の起動）で、集計・`GROUP BY` 側の候補削減・キー列挙
 //! 経路を検証する。
 //!
-//! 検証する契約（Issue #475 のスコープ）:
+//! 検証する契約:
 //! 1. 索引対応述語のみの `WHERE` を持つ集計（`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`）の
 //!    cold（この集計クエリ自身の走査から piggyback で索引構築。SELECT を
 //!    先に流さなくても `aggregate_index_scans` が非 vacuous に増える）・hot
@@ -183,7 +183,7 @@ fn where_id_range_multi_aggregate_cold_hot_equivalence() {
         vec![
             Cell::Integer(5),
             Cell::Integer(40),
-            // Issue #2270: 整数の AVG は numeric（40 / 5 = 8.0000000000000000）。
+            // 整数の AVG は numeric（40 / 5 = 8.0000000000000000）。
             Cell::Numeric(
                 engine::numeric::Decimal::from_parts(80_000_000_000_000_000, 16).unwrap()
             ),
@@ -385,12 +385,9 @@ fn rls_private_rows_of_other_tenant_never_leak_via_index_path() {
 // --- 契約 5: VECTOR 列なしテーブルは従来経路のまま不変（SQL-13） -----------
 
 #[test]
-// Issue #995 以前は `TableSchema::validate_embedding_dim` 系のチェックにより
-// 本リポジトリの現行公開経路が `VECTOR` 列を持たないテーブルへの行挿入を
-// 受け付けず、空集合契約のみ検証していた。Issue #995 で INSERT 系の全入口が
-// `VECTOR` 列なしテーブルを受理するようになったため、空集合（`before`）に加え
-// 非空コーパス（`after_insert`）でもゲートが不使用のまま従来経路（plain
-// scan）で応答することを確認する。
+// INSERT 系の全入口は `VECTOR` 列なしテーブルを受理するため、空集合（`before`）に加え
+// 非空コーパス（`after_insert`）でもゲートが不使用のまま従来経路（plain scan）で
+// 応答することを確認する。
 fn table_without_vector_column_uses_plain_scan_and_is_unaffected() {
     let path = unique_db_path("scalar-index-aggregate-no-vector");
     let _guard = CleanupGuard(path.clone());
@@ -416,7 +413,7 @@ fn table_without_vector_column_uses_plain_scan_and_is_unaffected() {
         "a table without a VECTOR column must never use the scalar index aggregate path"
     );
 
-    // 非空コーパス（Issue #995）を投入しても plain scan のまま不変であること。
+    // 非空コーパスを投入しても plain scan のまま不変であること。
     let ctx =
         PolicyContext::with_visibilities("tenant-a", [Visibility::Public, Visibility::Private])
             .expect("valid tenant");
@@ -448,24 +445,19 @@ fn table_without_vector_column_uses_plain_scan_and_is_unaffected() {
     );
 }
 
-// --- codex-review P1（PR #603）: `WHERE` なしの `GROUP BY` 列挙形は
-// TEXT MIN/MAX を含む場合に使わない ---------------------------------------
+// --- `WHERE` なしの `GROUP BY` 列挙形は TEXT MIN/MAX を含む場合に使わない -----
 //
-// PR #603 で追加された `is_text_accumulator_budget_error` による捕捉・
-// フォールバック（`crates/engine/tests/sql_group_by.rs::
-// text_min_max_index_path_key_order_transient_overflow_falls_back_to_plain_scan`）
-// は「索引経路の処理順序でのみ超過を検出したケース」を救うが、その逆方向
-// （全走査〔物理行順〕なら容量超過で `54000` になるはずが、索引経路の
-// グループ単位の縮小により超過を一度も観測せず誤って成功してしまうケース）
-// までは救えない。列挙形は値ごとにグループをまとめて処理するため、この
-// テストの構成（各グループが「大きい値の行」と「小さい値の行」の 2 行から
-// 成る）では、あるグループの処理が完了するたびに `MIN`/`MAX` の一時的な
-// 累計バイト数が縮小され、全走査の物理行順ピーク（先頭グループの大きい値が
-// 積み上がって超過する）を索引経路の処理順序では決して再現できない。
-// 索引が使えるかどうかで `54000` の成否が変わってはならないため
-// （AGENTS.md「公開 API・エラー契約の互換性」）、TEXT MIN/MAX を含む
-// `WHERE` なしの `GROUP BY` は列挙形を最初から使わない
-// （`sql::group_by::has_text_min_max_aggregate`）。
+// `is_text_accumulator_budget_error` によるフォールバック
+// （`crates/engine/tests/sql_group_by.rs::
+// text_min_max_index_path_key_order_transient_overflow_falls_back_to_plain_scan`）は
+// 「索引経路の処理順序でのみ超過を検出したケース」を救うが、逆方向（全走査〔物理行順〕
+// なら容量超過で `54000` になるのに、索引経路のグループ単位の縮小で超過を観測せず
+// 成功するケース）は救えない。列挙形は値ごとにグループをまとめて処理するため、
+// 各グループが「大きい値」と「小さい値」の 2 行から成るこのテストの構成では、
+// グループ処理のたびに `MIN`/`MAX` の累計バイト数が縮小され、全走査の物理行順ピーク
+// を再現できない。索引の使用可否で `54000` の成否が変わってはならないため
+// （AGENTS.md「公開 API・エラー契約の互換性」）、TEXT MIN/MAX を含む `WHERE` なしの
+// `GROUP BY` は列挙形を使わない（`sql::group_by::has_text_min_max_aggregate`）。
 
 /// 6 グループ、各グループが 3 MiB の値を持つ行（`id`=0..5）と 1 バイトの値を
 /// 持つ行（`id`=6..11）から成る具体例を固定する。全走査（物理行順）は先頭
@@ -553,18 +545,16 @@ fn text_min_max_group_by_capacity_judgement_matches_full_scan() {
     );
 }
 
-/// Cursor Bugbot Medium 指摘（PR #603）の回帰: `WHERE` なしの `GROUP BY` が
+/// 回帰: `WHERE` なしの `GROUP BY` が
 /// TEXT `MIN`/`MAX` を含み列挙形を使わないと事前に確定している場合、
 /// `ensure_scalar_index_snapshot`（＝索引スナップショットの採取・
 /// `ScalarIndex::build`）自体を一切試みないことを固定する。
 ///
 /// 検証手段: `ScalarIndexCacheStats::builds` は `ScalarIndexCache::insert`
-/// （`ScalarIndex::build` 成功後に呼ばれる）でのみ増加する。cold cache（この
-/// クエリより前に索引を構築するクエリを一切流していない状態）でこのクエリを
-/// 実行し、`builds` が 0 のまま増加しないことを確認する。もし
-/// `ensure_scalar_index_snapshot` が呼ばれていれば（修正前のように）、
-/// cold cache では `capture_scalar_index_snapshot` による piggyback 採取 →
-/// `ScalarIndex::build` → `insert` が走り `builds` が増加するはずである。
+/// （`ScalarIndex::build` 成功後）でのみ増加する。cold cache（先に索引を構築する
+/// クエリを流していない状態）で実行し、`builds` が 0 のままであることを確認する。
+/// `ensure_scalar_index_snapshot` が呼ばれていれば、cold cache では piggyback
+/// 採取（`capture_scalar_index_snapshot`）→ `build` → `insert` が走り増加する。
 #[test]
 fn text_min_max_group_by_never_attempts_scalar_index_snapshot_on_cold_cache() {
     let path = unique_db_path("scalar-index-aggregate-text-minmax-no-snapshot");
@@ -618,13 +608,12 @@ fn text_min_max_group_by_never_attempts_scalar_index_snapshot_on_cold_cache() {
     );
 }
 
-// --- 平均値長ゲート（Issue #632）: 除外列の GROUP BY 列挙形は全走査へ縮退する ---
+// --- 平均値長ゲート: 除外列の GROUP BY 列挙形は全走査へ縮退する ---
 //
-// `ScalarIndex::column_groups`（GROUP BY 列挙形が使う API。Issue #475）は
-// 平均値長ゲートで除外された列に対して常に `None` を返す。これは
-// `observe_group_enumeration` の既存「列が索引未対応」分岐（`Ok(false)`。
-// 全走査フォールバック）へ合流するだけであり、`sql::group_by` 自体は無変更の
-// まま結果が全走査と一致し続けることを固定する。
+// `ScalarIndex::column_groups`（GROUP BY 列挙形が使う API）は平均値長ゲートで
+// 除外された列に対して常に `None` を返す。これは `observe_group_enumeration` の
+// 「列が索引未対応」分岐（`Ok(false)`。全走査フォールバック）へ合流するだけで、
+// 結果が全走査と一致し続けることを固定する。
 
 #[test]
 fn group_by_enumeration_falls_back_to_full_scan_when_column_excluded_by_avg_length_gate() {
@@ -633,7 +622,7 @@ fn group_by_enumeration_falls_back_to_full_scan_when_column_excluded_by_avg_leng
     let storage = Storage::open(&path).expect("open storage");
     storage.create_table(&schema()).expect("create table");
     let tenant_ctx = ctx("tenant-a");
-    // `lang` へ平均値長ゲート（Issue #632）で必ず除外される長さの値を入れる
+    // `lang` へ平均値長ゲートで必ず除外される長さの値を入れる
     // （閾値の具体値には依存しない安全マージンを取る）。各行が異なる値を
     // 持つため、GROUP BY 結果は「6 グループ・各 1 件」というシンプルな
     // オラクルで検証できる。
@@ -673,7 +662,7 @@ fn group_by_enumeration_falls_back_to_full_scan_when_column_excluded_by_avg_leng
     }
 }
 
-// --- Issue #660 系: `COUNT(*)` のみの索引信頼経路（件数直読み） ------------
+// --- `COUNT(*)` のみの索引信頼経路（件数直読み） ------------
 //
 // `sql::aggregate::count_star_only` の不変条件下で、索引の候補スロット列・
 // 値グループの長さをそのまま件数に使う経路（行デコード・述語再適用なし）を

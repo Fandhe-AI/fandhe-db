@@ -2,30 +2,23 @@
 //! ポインタ: `docs/spec/05-tasks.md` TASK-87・`docs/spec/04-behavior/data-model.md`
 //! TABLE-8）。
 //!
-//! `VectorArena::build`（`crates/engine/src/arena.rs`）は `pub` な公開エントリポイントで
-//! あり、後続の検索カーネル（TASK-133 以降）が呼び出す想定の API である。本ファイルは
-//! クレート外部（`tests/` ディレクトリ＝ライブラリ利用者と同じ視点）から
-//! `engine::arena::VectorArena` を実際に構築・参照できることを検証する（codex レビュー
-//! 指摘対応: 構築手段が `pub(crate)` かつ呼び出し元がテストのみだと、本番経路から
-//! 到達不能な dead code になる懸念があったため）。
+//! `VectorArena::build`（`crates/engine/src/arena.rs`）は公開エントリポイントであり、
+//! 本ファイルはクレート外部（ライブラリ利用者と同じ視点）から
+//! `engine::arena::VectorArena` を構築・参照できることを検証する。
 //!
 //! テーブルスコープ行 API（TASK-146・EXT-1/EXT-2）を使った基本構築・複数テーブル分離・
-//! 次元不一致拒否（挿入時）・空テーブル・対象テーブル不存在の 5 シナリオを、
-//! `crates/engine/src/arena.rs` 内の `#[cfg(test)]` ユニットテストから複製する。境界値検証
-//! （`check_capacity` の上限ちょうど・`try_reserve_exact` の OOM 変換）・`build` 自体が
-//! `Err(DimMismatch)` を返す分岐（手書きバイト列で検証済み次元一致を迂回する必要がある）・
-//! TOCTOU 回帰テストは `catalog::get_table_schema_in_txn` 等の `pub(crate)` ヘルパーに
-//! 依存するため、引き続き `src/arena.rs` 内のユニットテストの責務とする
-//! （クレート外からは呼べないため）。
+//! 次元不一致拒否（挿入時）・空テーブル・対象テーブル不存在の 5 シナリオを扱う。
+//! 境界値検証（`check_capacity`・`try_reserve_exact` の OOM 変換）・`build` 自体が
+//! `Err(DimMismatch)` を返す分岐・TOCTOU 回帰テストは `pub(crate)` ヘルパーに依存し
+//! クレート外から呼べないため、`src/arena.rs` 内のユニットテストの責務とする。
 
 use engine::arena::{ArenaError, VectorArena};
 use engine::catalog::{ColumnDef, ColumnType, TableSchema};
 use engine::policy::PolicyContext;
 use engine::storage::{RowInput, Storage, Visibility};
 
-// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は Issue #173 で
-// `crates/engine/src/test_util/temp_db.rs` へ一本化した（旧: 結合テストごとの複製。
-// `tests/power_loss.rs`・`tests/bench_accept.rs` と同じ `#[path]` 取り込み方式）。
+// 一時 DB パス払い出し（`unique_db_path` / `CleanupGuard`）は
+// `crates/engine/src/test_util/temp_db.rs` に一本化している（`#[path]` 取り込み方式）。
 use crate::temp_db;
 use temp_db::{unique_db_path, CleanupGuard};
 
@@ -78,7 +71,7 @@ fn table8_build_produces_arena_matching_inserted_rows() {
         })
         .collect();
     // テナント境界付きバッチ API 経由（生の `Storage::insert_rows_into_table` は
-    // codex-review P0 指摘・PR #194 対応で `pub(crate)` 化した）。
+    // `pub(crate)`）。
     let ctx = PolicyContext::new(TENANT_ID).expect("valid tenant");
     engine::tenant::insert_rows(
         &storage,
@@ -111,7 +104,7 @@ fn table8_build_produces_arena_matching_inserted_rows() {
     assert_eq!(arena.vector(10), None);
 }
 
-// 対象ビヘイビア: TABLE-8（codex P1 対応の核心シナリオ）。複数テーブルが共存する状態で、
+// 対象ビヘイビア: TABLE-8（核心シナリオ）。複数テーブルが共存する状態で、
 // 公開 API のみを使って構築したアリーナが対象テーブルの行だけを保持し、他テーブルの
 // 行（次元が一致する行を含む）が混入しないことを検証する。
 #[test]

@@ -106,9 +106,8 @@ fn check_degradation_within_limit_rejects_non_finite_or_negative_max_pct() {
 
 // ---------------------------------------------------------------------
 // degradation_pct / median_degradation_pct / check_degradation_pct_within_limit
-// （TASK-130・CORE-7・Issue #302: 複数試行＋中央値採用への再整合で追加した
-// ヘルパの単体検証。`batch_bench.rs::run_core7_gate` は時間依存のため本テストの
-// 対象外だが、判定ロジック自体は `make ci` から回帰検証する）。
+// （複数試行＋中央値採用のヘルパの単体検証。`batch_bench.rs::run_core7_gate` は
+// 時間依存のため本テストの対象外だが、判定ロジック自体は `make ci` から回帰検証する）。
 // ---------------------------------------------------------------------
 
 #[test]
@@ -140,8 +139,8 @@ fn degradation_pct_rejects_zero_baseline() {
 
 #[test]
 fn check_degradation_within_limit_is_consistent_with_degradation_pct() {
-    // `check_degradation_within_limit` は `degradation_pct` 経由へリファクタした
-    // （Issue #302）。両者の判定結果が食い違わないことを固定する。
+    // `check_degradation_within_limit` は `degradation_pct` 経由で判定する。
+    // 両者の判定結果が食い違わないことを固定する。
     let baseline = Duration::from_millis(100);
     let candidate = Duration::from_millis(109);
     let pct = degradation_pct(baseline, candidate).unwrap();
@@ -181,8 +180,8 @@ fn median_degradation_pct_rejects_non_finite_samples() {
 }
 
 // ---------------------------------------------------------------------
-// check_degradation_pct_within_limit（TASK-130・CORE-7・Issue #302。
-// `run_core7_gate` の試行間中央値判定ヘルパ）
+// check_degradation_pct_within_limit（CORE-7。`run_core7_gate` の試行間中央値
+// 判定ヘルパ）
 // ---------------------------------------------------------------------
 
 #[test]
@@ -217,7 +216,7 @@ fn check_degradation_pct_within_limit_rejects_non_finite_or_negative_max_pct() {
 }
 
 // ---------------------------------------------------------------------
-// 検出力検証（CORE-7・Issue #302 codex-review 指摘対応)。
+// 検出力検証（CORE-7）。
 //
 // `run_core7_gate`（`batch_bench.rs`）と同型の統計パイプライン（複数試行 →
 // 各試行で `degradation_pct(p95_from_samples(a), p95_from_samples(b))` →
@@ -290,9 +289,8 @@ fn synthetic_ab_trials(
 }
 
 /// 反復ペアの絶対差分（秒）の分布から p95 を取り対照側 p95 で正規化する、
-/// 撤回済みのペア化差分方式（`paired_p95_degradation_pct`、Issue #302
-/// codex-review 指摘により削除）を**このテストの中だけ**再現するヘルパ。
-/// 本番コードへは戻さない（削除した理由の実証専用）。
+/// ペア化差分方式（本番では採用しない）を**このテストの中だけ**再現するヘルパ。
+/// 同一分布でも p95 が構造的に正へ偏ることの実証専用で、本番コードへは戻さない。
 fn paired_delta_p95_pct_for_null_bias_check(a_samples: &[Duration], b_samples: &[Duration]) -> f64 {
     let mut deltas: Vec<f64> = a_samples
         .iter()
@@ -326,9 +324,9 @@ fn core7_gate_pipeline_fails_when_a_push_drain_regression_is_injected() {
         check_degradation_pct_within_limit(no_regression_pct, TEST_MAX_PCT).unwrap(),
         "no_regression_pct={no_regression_pct} should pass at TEST_MAX_PCT={TEST_MAX_PCT}"
     );
-    // 既知の push/drain 退行を注入すると確実に失敗する（codex-review 指摘の
-    // 検出力検証: A/B 双方が固定オーバーヘッドぶん一様にシフトするため
-    // `p95(b) - p95(a)` はその注入量へ収束し、ゲートは機能し続ける）。
+    // 既知の push/drain 退行を注入すると確実に失敗する（検出力の検証。A/B 双方が
+    // 固定オーバーヘッドぶん一様にシフトするため `p95(b) - p95(a)` は注入量へ
+    // 収束し、ゲートは機能し続ける）。
     assert!(
         !check_degradation_pct_within_limit(regression_pct, TEST_MAX_PCT).unwrap(),
         "regression_pct={regression_pct} should fail at TEST_MAX_PCT={TEST_MAX_PCT} \
@@ -338,19 +336,14 @@ fn core7_gate_pipeline_fails_when_a_push_drain_regression_is_injected() {
 
 #[test]
 fn core7_gate_pipeline_does_not_false_positive_under_identical_ab_distributions() {
-    // codex-review 指摘（Issue #302 PR #305）: 撤回済みのペア化差分方式
-    // （`paired_p95_degradation_pct`）は、A/B が完全に同一分布（独立ノイズの
-    // みで実退行なし）でも `delta_i = b_i - a_i` の分布が平均 0・分散非 0 と
-    // なり、その p95（0 を中心とする対称分布の上側裾）が構造的に正の値を
-    // 取り続けるため偽陽性を生む。旧実装の合成テストは注入ノイズ幅
-    // （`JITTER_NS`）を閾値未満に固定していただけで、この構造的バイアスを
-    // 検証できていなかった（指摘の核心）。
+    // ペア化差分方式は、A/B が同一分布（独立ノイズのみ・実退行なし）でも
+    // `delta_i = b_i - a_i` が平均 0・分散非 0 となり、その p95（対称分布の
+    // 上側裾）が構造的に正の値を取り続けるため偽陽性を生む。
     //
-    // 本テストはノイズ幅を意図的に大きく取り（ペア化差分方式なら閾値を
-    // 超えて誤 fail する規模）、(1) ペア化差分方式が実際に偽陽性を起こす
-    // ことを直接示し、(2) 契約どおり各経路の p95 を独立に比較する新方式
-    // （`synthetic_gate_median_pct`）は同じ合成サンプルで偽陽性を起こさない
-    // ことを固定する。
+    // ノイズ幅を意図的に大きく取り（ペア化差分方式なら閾値を超えて誤 fail する
+    // 規模）、(1) ペア化差分方式が実際に偽陽性を起こすことを直接示し、
+    // (2) 各経路の p95 を独立に比較する本番方式（`synthetic_gate_median_pct`）は
+    // 同じ合成サンプルで偽陽性を起こさないことを固定する。
     const TEST_MAX_PCT: f64 = 2.0;
     const TRIALS: u64 = 5;
     const ITERATIONS: usize = 50;
@@ -388,8 +381,7 @@ fn core7_gate_pipeline_does_not_false_positive_under_identical_ab_distributions(
              identical A/B distributions (no structural false-positive bias)"
         );
 
-        // 撤回済みのペア化差分方式: 同一分布でも偽陽性を起こしうることを
-        // 同じ合成サンプルで直接示す。
+        // ペア化差分方式: 同一分布でも偽陽性を起こしうることを同じ合成サンプルで示す。
         let paired_trial_pcts: Vec<f64> = trials
             .iter()
             .map(|(a, b)| paired_delta_p95_pct_for_null_bias_check(a, b))

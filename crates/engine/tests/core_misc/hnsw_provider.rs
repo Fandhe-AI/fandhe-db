@@ -1,4 +1,4 @@
-//! `hnsw::provider::HnswSearchProvider`（Issue #407）の外部公開 API のみを使った
+//! `hnsw::provider::HnswSearchProvider` の外部公開 API のみを使った
 //! 契約テスト。クレート内 `#[cfg(test)]`（`hnsw/provider.rs` 内）は内部関数を直接
 //! 使えるが、本ファイルは `crates/wire-server` 等の外部利用者と同じ到達性
 //! （`engine::hnsw::provider::HnswSearchProvider`・`engine::kernel::*`）でのみ検証する。

@@ -208,8 +208,7 @@ fn invalid_config_returns_err_without_panicking() {
     assert!(result.is_err());
 }
 
-// run_bounded_retain: 同時生存数の上限・解放コストの計測区間外化（Issue #362
-// codex-review 指摘・PR #378）。
+// run_bounded_retain: 同時生存数の上限・解放コストの計測区間外化。
 
 /// 構築・drop を計数するテスト用の値。`Drop::drop` で `alive` を減算する。
 struct DropCounter {

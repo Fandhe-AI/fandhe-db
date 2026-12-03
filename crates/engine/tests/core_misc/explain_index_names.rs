@@ -242,8 +242,7 @@ fn id_predicate_is_excluded_from_index_name_reporting() {
 /// HNSW `--hnsw-scope all`: `HnswScope::All` は `hnsw_targeted_in_txn` が
 /// 宣言の有無を見ず常に適格（`true`）とするため、宣言の追加・削除で実行経路
 /// は変わらない。索引名注記はその「実際に使われた索引」を示す契約と矛盾する
-/// ため、`All` では宣言の有無によらず `ann_plan:` に索引名を付けない
-/// （codex-review P1 指摘対応・Issue #1066 PR #1155）。
+/// ため、`All` では宣言の有無によらず `ann_plan:` に索引名を付けない。
 #[test]
 fn hnsw_scope_all_never_reports_index_name() {
     let (core, _guard) = hnsw_opt_in_core("explain-idx-names-hnsw-all", HnswScope::All);
@@ -314,12 +313,11 @@ fn hnsw_scope_declared_reports_and_clears_index_name() {
     assert_eq!(dropped, before, "drop index must restore the prior output");
 }
 
-/// codex-review P1 指摘対応（Issue #1066 PR #1155）: 述語列を複数の宣言が
-/// 重複して覆う場合、実行側 `declared_index_targets_in_txn` は宣言名を捨て
+/// 述語列を複数の宣言が重複して覆う場合、実行側 `declared_index_targets_in_txn` は宣言名を捨て
 /// 列の和集合から単一の `ScalarIndex` を構築するため、個別に使われる経路が
 /// 無い宣言まで `index=` に表示してはならない。貪欲法（被覆数が同数なら
 /// 名前の昇順）で選んだ被覆集合へ縮退する（グローバルな最小性は保証しない。
-/// `docs/design/explain-search-engine-exposure.md`「Issue #1066」節参照）。
+/// `docs/design/explain-search-engine-exposure.md` 参照）。
 #[test]
 fn scalar_overlapping_declarations_report_greedy_covering_index_name() {
     let (core, _guard) = hnsw_opt_in_core("explain-idx-names-scalar-overlap", HnswScope::All);
@@ -433,8 +431,7 @@ fn declarations_without_hnsw_opt_in_report_no_index_names() {
     );
 }
 
-/// codex-review P2 指摘対応（Issue #1066 PR #1155 4 巡目）: 索引名を最終的に
-/// 表示しない `EXPLAIN` 呼び出し（opt-in なし／`HnswScope::All` かつ述語なし）
+/// 索引名を最終的に表示しない `EXPLAIN` 呼び出し（opt-in なし／`HnswScope::All` かつ述語なし）
 /// では、宣言があってもカタログ全件走査（`catalog::explain_index_names_in_txn`）
 /// を `EngineCore::read_explain_index_names_in_txn` 経由で一切行わないことを
 /// `explain_index_name_scan_stats` で固定する。出力自体が従来どおり索引名なし
