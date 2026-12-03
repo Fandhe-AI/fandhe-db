@@ -323,6 +323,9 @@ fn concurrently_is_55000_when_refreshers_state_is_missing_until_a_plain_refresh(
 
 /// `WITH NO DATA` 後（未実体化・全文脈が無効）は、適格判定の `55000` より未実体化の `0A000` が先に返る
 /// （判定順は従来どおり）。
+///
+// intentional: docs/design/matview-materialization-boundary.md
+// 前提検査（未実体化の `0A000`）を適格判定より前に置く判定順は、設計記録の `CONCURRENTLY` の前提検査の節で固定。
 #[test]
 fn concurrently_keeps_the_earlier_unpopulated_gate_before_eligibility() {
     let (core, _g) = prepared("uv-sql-order");
