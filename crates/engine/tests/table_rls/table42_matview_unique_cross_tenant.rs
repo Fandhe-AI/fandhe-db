@@ -504,6 +504,12 @@ fn removed_context_old_entity_is_invisible_to_executors() {
     assert_eq!(auto(&core, "alice", INDEX), base_index);
     // intentional: docs/design/create-view.md
     assert_eq!(auto(&core, "carol", CONCURRENTLY), base_conc);
+    // carol の plain REFRESH の前（bob の旧実体がディスクに残っている間）: bob の読み取りは bob 自身の旧行だけで、
+    // 重複があっても CONCURRENTLY は適格にならない。旧実体を消すのは次の REFRESH。
+    // intentional: docs/design/create-view.md
+    assert_eq!(auto(&core, "bob", CONCURRENTLY).code(), Some("55000"));
+    let old = read(&core, "bob").expect("bob old entity still readable before clear");
+    assert!(old.iter().all(|r| r.contains("dup")), "{old:?}");
     auto_ok(&core, "carol", PLAIN);
     assert_eq!(auto(&core, "carol", CONCURRENTLY).result, base_conc_ok);
     // 外した文脈は、重複・多数行の旧実体があっても適格にならず、読み取りも読めない。
@@ -613,13 +619,15 @@ fn client_gone_at_every_poll_depends_only_on_the_executor_context() {
             auto_ok(&core, "alice", MV);
             let calls = Rc::new(Cell::new(0u32));
             let seen = Rc::clone(&calls);
-            let _scope = InterruptScope::install(Box::new(move || {
+            let scope = InterruptScope::install(Box::new(move || {
                 seen.set(seen.get() + 1);
                 (seen.get() > n).then_some(InterruptReason::ClientGone)
             }));
             let mut session = ddl_session();
             let r = core.execute_sql_in_session(&ctx("alice"), &mut session, INDEX);
             let code = r.err().map(|e| e.wire_code());
+            // 発火後は理由が latch されるため、痕跡の確認前に中断の設定を外す。
+            drop(scope);
             if code.is_some() {
                 auto_ok(&core, "alice", "CREATE INDEX ux_body ON mv (body)");
             }
