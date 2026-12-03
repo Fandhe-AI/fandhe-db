@@ -62,28 +62,20 @@ impl Storage {
         Ok(ReadSnapshot { txn })
     }
 
-    /// 書き込みトランザクションを開始する（TABLE-3。バッチ台帳を使わない素の複数行
-    /// コミット用）。
+    /// 書き込みトランザクションを開始する（TABLE-3。バッチ台帳を使わない素の複数行コミット用）。
     ///
-    /// `redb::Database::begin_write` の排他ロックにより他の書き込みトランザクションと
-    /// 直列化される（同時に開けるのは 1 本のみ。先行トランザクションが commit/abort
-    /// するまで本呼び出しはブロックする）。戻り値の [`WriteTxn`] は明示的に
-    /// [`WriteTxn::commit`] するまで変更を確定しない（[`WriteTxn`] のドキュメント
-    /// コメント参照）。
+    /// `redb::Database::begin_write` の排他ロックにより他の書き込みトランザクションと直列化される（同時に開ける
+    /// のは 1 本のみ。先行トランザクションが commit/abort するまで本呼び出しはブロックする）。戻り値の
+    /// [`WriteTxn`] は明示的に [`WriteTxn::commit`] するまで変更を確定しない。
     ///
-    /// [`ROWS_TABLE`] + [`crate::storage::BATCH_LOG_TABLE`] を同一トランザクションで
-    /// 扱う 2 テーブル横断コミット（TASK-90、対象ビヘイビア: TABLE-10）が必要な場合は
-    /// [`Storage::begin_batch_write`] を使うこと。[`WriteTxn`] にはバッチ台帳を操作する
-    /// API を持たせていない（PR #129 codex レビュー PRRT_kwDOUAKASM6bbyWf 対応。
-    /// [`BatchWriteTxn`] のドキュメントコメントの「型分離の理由」参照）。
-    /// 本メソッドが返す [`WriteTxn`] はバッチ台帳の不変条件の適用範囲外（Issue #133・
-    /// `docs/design/batch-ledger-scope.md` 参照）。
+    /// [`ROWS_TABLE`] + [`crate::storage::BATCH_LOG_TABLE`] を同一トランザクションで扱う 2 テーブル横断コミット
+    /// （TABLE-10）が必要な場合は [`Storage::begin_batch_write`] を使うこと。[`WriteTxn`] にはバッチ台帳を操作する
+    /// API を持たせておらず（[`BatchWriteTxn`] の doc「型分離の理由」参照）、バッチ台帳の不変条件の適用範囲外
+    /// （`docs/design/batch-ledger-scope.md` 参照）。
     ///
-    /// 設計メモ: この排他ロックはタイムアウトを持たず、呼び出し元が [`WriteTxn`] を
-    /// 保持し続ける限り他の書き込みを無期限にブロックする。本モジュール自体には
-    /// untrusted 入力からの到達経路はないが、後続の SQL surface（TASK-85〜）から
-    /// 呼び出す際は、無制限ブロック（DoS）を防ぐ上位側のタイムアウト・キャンセル
-    /// 制御を検討すること（[`Storage::begin_batch_write`] も同じ排他ロック契約）。
+    /// 注意: この排他ロックはタイムアウトを持たず、呼び出し元が [`WriteTxn`] を保持し続ける限り他の書き込みを
+    /// 無期限にブロックする。SQL surface など untrusted 入力から到達する経路で呼ぶ場合は、無制限ブロック（DoS）を
+    /// 防ぐ上位側のタイムアウト・キャンセル制御を検討すること（[`Storage::begin_batch_write`] も同じ排他ロック契約）。
     pub fn begin_write(&self) -> crate::storage::Result<WriteTxn> {
         let txn = self.begin_write_txn()?;
         Ok(WriteTxn {
@@ -218,55 +210,36 @@ impl WriteTxn {
     }
 }
 
-/// [`Storage::begin_batch_write`] が返す、バッチ台帳付き書き込みトランザクション
-/// ハンドル（TASK-90、対象ビヘイビア: TABLE-10。[`ROWS_TABLE`] +
-/// [`crate::storage::BATCH_LOG_TABLE`] を同一トランザクションで扱う）。
+/// [`Storage::begin_batch_write`] が返す、バッチ台帳付き書き込みトランザクションハンドル
+/// （TABLE-10。[`ROWS_TABLE`] + [`crate::storage::BATCH_LOG_TABLE`] を同一トランザクションで扱う）。
 ///
-/// # 型分離の理由（PR #129 codex レビュー PRRT_kwDOUAKASM6bbyWf 対応）
-///
-/// 当初は `WriteTxn` 1 型に `log_batch` を持たせ、「`log_batch` を 1 回以上呼んだ
-/// トランザクションのみ commit 時に未台帳行を検証する」というインスタンス単位の
-/// フラグで TABLE-3 用途と TABLE-10 用途を両立させていた。しかしこの設計では、
-/// 同一 DB に対して「台帳を使わない `put` だけの `WriteTxn` で commit」→「別
-/// トランザクションで台帳ありの `put` + `log_batch` を commit」という**トランザクション
-/// をまたいだ**操作の組み合わせにより、台帳を経由しない行を公開 API だけで作り込め、
-/// 「台帳の row_count 合計 == 行総数」という不変条件を破れてしまう
-/// （codex レビューが指摘した具体例）。そこで TABLE-3 用の `WriteTxn` からは
-/// `log_batch` を完全に撤去し、TABLE-10 用の `BatchWriteTxn` を独立した型として
-/// 分離した。
+/// # 型分離の理由
+/// TABLE-3 用の [`WriteTxn`] に `log_batch` を持たせると、台帳を使わない `put` だけの `WriteTxn` の commit と、別
+/// トランザクションでの台帳あり commit を組み合わせて、台帳を経由しない行を公開 API だけで作り込め、
+/// 「台帳の row_count 合計 == 行総数」の不変条件を破れる。そのため TABLE-10 用の型を独立に分離している。
 ///
 /// # 契約の適用範囲（重要・恒久契約）
+/// 型分離をもってしても、[`Storage::put`]・[`Storage::put_batch`]・[`WriteTxn::put`] は [`ROWS_TABLE`] へ直接
+/// 書き込めるため、上記の不変条件を DB 全体に対して型で強制することはできない。保証されるのは、**あるテーブルへの
+/// 書き込みを `BatchWriteTxn` だけで行った場合に限る**（[`crate::storage::BATCH_LOG_TABLE`] の doc 参照）。
+/// 他の書き込み経路との混在を避けるのは呼び出し元の責務で、本モジュールは意図的に検出・拒否しない
+/// （`docs/design/batch-ledger-scope.md`、`docs/spec/05-tasks.md` の TASK-90・TASK-93）。
 ///
-/// 型分離をもってしても、[`Storage::put`]・[`Storage::put_batch`]・
-/// [`WriteTxn::put`] は本モジュールとは独立に [`ROWS_TABLE`] へ直接書き込めるため、
-/// 「台帳の row_count 合計 == 行総数」という不変条件を DB 全体に対して型システムで
-/// 強制することはできない。この不変条件が保証されるのは、**あるテーブルへの書き込みを
-/// `BatchWriteTxn` だけで行った場合に限る**（[`crate::storage::BATCH_LOG_TABLE`] の
-/// ドキュメントコメント参照）。`BatchWriteTxn` と他の書き込み経路を同一 DB・同一
-/// テーブルに対して混在させないことは呼び出し元の責務であり、本モジュールは意図的に
-/// それを検出・拒否しない。
-///
-/// 適用範囲の検討経緯（Issue #133）は `docs/design/batch-ledger-scope.md` にポインタを、
-/// 判断の詳細は private spec 側 `docs/spec/05-tasks.md`（TASK-90・TASK-93）に記載する。
-///
-/// `BatchWriteTxn` 単体としては、以下をすべて満たしてはじめて `commit` が成功する:
-/// - 新規挿入した行はすべて [`BatchWriteTxn::log_batch`] で台帳へ記録済みであること
-///   （[`StorageError::UnloggedRows`]）
-/// - `log_batch` は 1 件以上の新規挿入を伴って呼ばれること（[`StorageError::EmptyBatch`]）
-/// - `batch_seq` は重複しないこと（[`StorageError::DuplicateBatchSeq`]）
+/// `commit` が成功する条件:
+/// - 新規挿入した行はすべて [`BatchWriteTxn::log_batch`] で台帳へ記録済み（[`StorageError::UnloggedRows`]）
+/// - `log_batch` は 1 件以上の新規挿入を伴って呼ばれる（[`StorageError::EmptyBatch`]）
+/// - `batch_seq` は重複しない（[`StorageError::DuplicateBatchSeq`]）
 /// - 同一 ID への 2 回目以降の `put`（upsert による上書き）は行数としてカウントしない
 pub struct BatchWriteTxn {
     txn: crate::storage::GatedWriteTxn,
-    /// 直近の [`BatchWriteTxn::log_batch`] 呼び出し以降（または `BatchWriteTxn`
-    /// 生成以降）に [`BatchWriteTxn::put`] で**新規挿入**した件数（既存 ID への
-    /// 上書きは含まない）。呼び出し元から任意の行数を申告させず自身が実書き込みを
-    /// 数えることで、「台帳の値 == そのバッチで `ROWS_TABLE` へ新規追加した行数」
-    /// という契約を保証する（PR #129 codex レビュー PRRT_kwDOUAKASM6bbQ7l・
-    /// PRRT_kwDOUAKASM6bbc_I 対応）。
+    /// 直近の [`BatchWriteTxn::log_batch`] 呼び出し以降（または `BatchWriteTxn` 生成以降）に
+    /// [`BatchWriteTxn::put`] で**新規挿入**した件数（既存 ID への上書きは含まない）。呼び出し元から
+    /// 任意の行数を申告させず自身が実書き込みを数えることで、「台帳の値 == そのバッチで `ROWS_TABLE` へ
+    /// 新規追加した行数」という契約を保証する。
     pending_row_count: u64,
     /// このハンドルを通じて redb のテーブル（[`ROWS_TABLE`]・[`BATCH_LOG_TABLE`]）に
-    /// 触れる操作（[`Self::put`]・[`Self::log_batch`]）を 1 回でも行ったか（Issue #175・
-    /// TASK-133 P2 対応）。`pending_row_count` は「直近の `log_batch` 以降の未台帳
+    /// 触れる操作（[`Self::put`]・[`Self::log_batch`]）を 1 回でも行ったか。
+    /// `pending_row_count` は「直近の `log_batch` 以降の未台帳
     /// 新規挿入数」であり `log_batch` 後は 0 に戻る・上書きを数えないため、これを
     /// 「一度も書き込んでいないか」の判定には使えない（`pending_row_count == 0` の
     /// commit を no-op と誤認すると、上書きのみのバッチや `log_batch` 済みバッチの
@@ -277,14 +250,11 @@ pub struct BatchWriteTxn {
 }
 
 impl BatchWriteTxn {
-    /// 単一行を書き込む（commit するまで確定しない。[`Storage::put`] と同じ
-    /// upsert セマンティクス・エンコーディング契約）。[`BatchWriteTxn::log_batch`] 向けの
-    /// 内部カウンタ（`pending_row_count`）は、`redb::Table::insert` の戻り値
-    /// （上書き前の旧値）を見て**新規挿入のときのみ**増やす。同一 ID への 2 回目以降の
-    /// `put`（上書き）はカウントしない。カウントしてしまうと同一 ID への複数回 put
-    /// だけで実在行数より多い値を台帳へ記録でき、「台帳の row_count 合計 == 行総数」
-    /// という TABLE-10 の契約を公開 API だけで破れてしまうため
-    /// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbc_I 対応）。
+    /// 単一行を書き込む（commit するまで確定しない。[`Storage::put`] と同じ upsert セマンティクス・
+    /// エンコーディング契約）。[`BatchWriteTxn::log_batch`] 向けの内部カウンタ（`pending_row_count`）は、
+    /// `redb::Table::insert` の戻り値（上書き前の旧値）を見て**新規挿入のときのみ**増やす。上書きまで数えると、
+    /// 同一 ID への複数回 put だけで実在行数より多い値を台帳へ記録でき、「台帳の row_count 合計 == 行総数」
+    /// という TABLE-10 の契約を公開 API だけで破れてしまうため。
     ///
     /// 物理キーは `(row.tenant_id, id)`（対象ビヘイビア: TABLE-12）。同一 `id` でも
     /// テナントが異なれば別キー＝新規挿入として数える（別テナントの行が「台帳の
@@ -320,35 +290,23 @@ impl BatchWriteTxn {
         Ok(())
     }
 
-    /// バッチ台帳（[`crate::storage::BATCH_LOG_TABLE`]）へ、直近の `log_batch` 以降に
-    /// 実際に [`BatchWriteTxn::put`] で**新規挿入**した行数（既存 ID への上書きは
-    /// 含まない）を 1 エントリとして書き込む（TASK-90、対象ビヘイビア: TABLE-10）。
-    /// 同一 ID への複数回 `put` は `pending_row_count` を増やさないため、
-    /// `log_batch(seq, 99)` のような過大申告だけでなく「同一 ID への put の
-    /// 繰り返し」でも実在行数を超える値を記録できない
-    /// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbc_I 対応）。[`BatchWriteTxn::put`] と
-    /// 同一の `redb::WriteTransaction`（`self.txn`）内で操作するため、
-    /// [`BatchWriteTxn::commit`]・[`BatchWriteTxn::abort`] のどちらを呼んでも
-    /// [`ROWS_TABLE`] への行書き込みと本エントリは常に運命を共にする（2 テーブル
-    /// 横断で原子的にコミット／破棄される）。
+    /// バッチ台帳（[`crate::storage::BATCH_LOG_TABLE`]）へ、直近の `log_batch` 以降に実際に
+    /// [`BatchWriteTxn::put`] で**新規挿入**した行数（既存 ID への上書きは含まない）を 1 エントリとして書き込む
+    /// （TABLE-10）。`row_count` を呼び出し元から受け取らないのは、`log_batch(seq, 0)` や過大申告のように
+    /// 実書き込み数と独立した値を公開 API だけで永続化できてしまい、台帳の契約を保証できないため。同一 ID への
+    /// `put` の繰り返しも `pending_row_count` を増やさない。成功後はカウンタを 0 にリセットし、次の `log_batch` は
+    /// その後の `put` 件数のみを記録する。
     ///
-    /// `row_count` を呼び出し元から受け取らないのは、任意の値を渡せると
-    /// `log_batch(seq, 0)` のみ・過大申告といった「実書き込み数と独立した値」を
-    /// 公開 API だけで永続化できてしまい、台帳の契約を保証できないため
-    /// （PR #129 codex レビュー PRRT_kwDOUAKASM6bbQ7l 対応）。呼び出し成功後は
-    /// カウンタを 0 にリセットし、次の `log_batch` は「その後の `put` 件数」のみを
-    /// 記録する。
+    /// [`BatchWriteTxn::put`] と同一の `redb::WriteTransaction` 内で操作するため、[`BatchWriteTxn::commit`]・
+    /// [`BatchWriteTxn::abort`] のどちらでも [`ROWS_TABLE`] への行書き込みと本エントリは運命を共にする
+    /// （2 テーブル横断で原子的にコミット／破棄される）。
     ///
-    /// 直近の `log_batch`（または `BatchWriteTxn` 生成）以降 1 件も新規挿入していない
-    /// 状態（`pending_row_count == 0`）で呼ぶと [`StorageError::EmptyBatch`] で
-    /// fail-closed に拒否する。ゼロ件エントリを許すと、クラッシュ検証ツールの検証
-    /// オラクル（台帳の各エントリ値 == 実際にコミットされたバッチサイズ）と食い違う
-    /// ため（PR #129 codex レビュー PRRT_kwDOUAKASM6bbnm7 対応）。
-    ///
-    /// 既存の `batch_seq` を渡すと [`StorageError::DuplicateBatchSeq`] で fail-closed に
-    /// 拒否する（`redb` の `insert` は無条件上書きのため、検出しないと呼び出し元の
-    /// 採番バグ・再試行ミスがバッチ台帳の不変条件（`batch_seq` ごとに 1 エントリ）を
-    /// 静かに破壊する。security.md「不安全な設計」対応）。
+    /// - `pending_row_count == 0`（直近の `log_batch` 以降 1 件も新規挿入していない）: [`StorageError::EmptyBatch`] で
+    ///   fail-closed に拒否する。ゼロ件エントリはクラッシュ検証ツールの検証オラクル（台帳の各エントリ値 ==
+    ///   実際にコミットされたバッチサイズ）と食い違う
+    /// - 既存の `batch_seq`: [`StorageError::DuplicateBatchSeq`] で fail-closed に拒否する（`redb` の `insert` は
+    ///   無条件上書きのため、検出しないと採番バグ・再試行ミスが `batch_seq` ごとに 1 エントリの不変条件を
+    ///   静かに破壊する。security.md「不安全な設計」）
     pub fn log_batch(&mut self, batch_seq: u64) -> crate::storage::Result<()> {
         if self.pending_row_count == 0 {
             return Err(StorageError::EmptyBatch);
@@ -367,20 +325,14 @@ impl BatchWriteTxn {
 
     /// トランザクションをコミットし、書き込みを確定する。
     ///
-    /// 直近の `log_batch` 以降に新規挿入したのに台帳へ記録していない行
-    /// （`pending_row_count != 0`）がないかを常に検証し、あれば
-    /// [`StorageError::UnloggedRows`] で fail-closed に拒否する。`BatchWriteTxn` は
-    /// TABLE-10 専用の型であり（[`WriteTxn`] と分離済み）、この検証を無条件に適用
-    /// してよい（PR #129 codex レビュー PRRT_kwDOUAKASM6bbnm4・PRRT_kwDOUAKASM6bbyWf
-    /// 対応）。
+    /// 直近の `log_batch` 以降に新規挿入したのに台帳へ記録していない行（`pending_row_count != 0`）があれば
+    /// [`StorageError::UnloggedRows`] で fail-closed に拒否する。`BatchWriteTxn` は TABLE-10 専用の型
+    /// （[`WriteTxn`] と分離済み）なので、この検証を無条件に適用してよい。
     ///
-    /// 世代カウンタの制御は `has_writes`（[`Self::put`]・[`Self::log_batch`] のいずれかを
-    /// 1 回でも呼んだか）で判断し、[`commit_write_txn_guarded`] に委譲する（Issue #175・
-    /// TASK-133 P2、TASK-96・RECOVER-5 対応）。`pending_row_count == 0` を
-    /// 「一度も書き込んでいない」判定に
-    /// **使わない**: `log_batch` 成功後や上書きのみのバッチでも 0 になり得るため、これを
-    /// 根拠にすると実際に書き込み済みのバッチを誤って no-op 扱いし、世代更新を見逃す
-    /// fail-open になる（`has_writes` を導入した理由そのもの）。
+    /// 世代カウンタの制御は `has_writes`（[`Self::put`]・[`Self::log_batch`] のいずれかを 1 回でも呼んだか）で
+    /// 判断し、[`commit_write_txn_guarded`] に委譲する（RECOVER-5）。`pending_row_count == 0` を「一度も書き込んで
+    /// いない」判定に**使わない**: `log_batch` 成功後や上書きのみのバッチでも 0 になり得るため、書き込み済みの
+    /// バッチを no-op 扱いして世代更新を見逃す fail-open になる。
     pub fn commit(self) -> crate::storage::Result<()> {
         if self.pending_row_count != 0 {
             return Err(StorageError::UnloggedRows(self.pending_row_count));

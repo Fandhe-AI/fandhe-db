@@ -1,43 +1,23 @@
-//! WASM UDF ランタイムの契約層（TASK-149、対象ビヘイビア: EXT-5, EXT-6。ポインタ:
-//! `docs/spec/05-tasks.md` TASK-149・`docs/spec/04-behavior/extensions.md`
-//! EXT-5, EXT-6・PoC: `docs/spec/03-poc/udf-mechanism/`）。
+//! WASM UDF ランタイムの契約層（EXT-5, EXT-6。`docs/spec/04-behavior/extensions.md`、PoC は `docs/spec/03-poc/udf-mechanism/`）。
 //!
-//! 責務境界: `sql::udf_call`（SQL-9 の束縛・評価層。TASK-79）が「組み込み関数／
-//! 宣言的 UDF」に続く第 3 の呼び出し先として WASM UDF を扱えるようにするための、
-//! wasmtime 型を一切露出しない契約（[`WasmUdfBackend`] trait・[`SandboxLimits`]・
-//! [`WasmUdfError`]）を定義する。`sql::udf_call::BoundExpr::WasmCall` は本モジュール
-//! の `Arc<dyn WasmUdfBackend>` のみを保持し、呼び出し（`eval`）のシグネチャは
-//! 変えない。
+//! `sql::udf_call`（SQL-9 の束縛・評価層）が「組み込み関数／宣言的 UDF」に続く第 3 の呼び出し先として WASM UDF を
+//! 扱えるよう、wasmtime 型を一切露出しない契約（[`WasmUdfBackend`] trait・[`SandboxLimits`]・[`WasmUdfError`]）を
+//! 定義する。`sql::udf_call::BoundExpr::WasmCall` は `Arc<dyn WasmUdfBackend>` のみを保持し、`eval` のシグネチャは変えない。
 //!
-//! ABI（「1 関数の縦切り」。PoC-11 参照）: 登録対象モジュールは export 関数
-//! `f(ptr: i32, len: i32, scalar: f32) -> f32` と export `memory` を持ち、import は
-//! 0 件（1 件でも登録拒否。ホスト能力を一切付与しない多重防御）。静的シグネチャは
-//! `(Vector, Scalar) -> Scalar` に固定する。
+//! ABI（PoC-11）: モジュールは export 関数 `f(ptr: i32, len: i32, scalar: f32) -> f32` と export `memory` を持ち、import は
+//! 0 件（1 件でも登録拒否。ホスト能力を一切付与しない多重防御）。静的シグネチャは `(Vector, Scalar) -> Scalar` に固定する。
 //!
-//! サンドボックス（EXT-6）: 無限ループは epoch interruption（[`SandboxLimits::deadline_ticks`]）、
-//! 過大メモリ確保は `StoreLimits`（[`SandboxLimits::memory_limit_bytes`]）、ホスト
-//! ファイルアクセスは import 全拒否＋ WASI 未リンクで防ぐ設計（`docs/design/wasmtime-adoption.md`
-//! 第 5 節）。wasmtime は Issue #1924 で承認済みの optional 依存として追加済みで、
-//! `wasm-udf` feature 有効時に限り、検証・コンパイルを行うバックエンド構築関数
-//! （[`compile_wasm_udf_backend`]。Issue #1925・EXT-9 ポインタ）を本ファイルが持つ。
-//! 構築関数は fuel（`consume_fuel(true)`・[`SandboxLimits::fuel`]）で命令数を、共有
-//! epoch ティッカー（`EPOCH_TICK_INTERVAL_MS` ごとに `Engine::increment_epoch`。
-//! [`SandboxLimits::deadline_ticks`]）で実行時間を制限し、無限ループは二重に停止する
-//! （Issue #1927・EXT-6／EXT-9 ポインタ）。上限はハード上限（`HARD_MAX_*`）で頭打ちに
-//! し、wire-server の `--wasm-max-*` は下げる方向にだけ効く（検証は `validate_wasm_*`）。
-//! 実行時の上限超過（燃料・時間・メモリ）は `54000` へ写像される。
-//! モジュールのバイト列からの登録は `SessionState::register_wasm_udf_from_module`
-//! （`sql::udf_call::define_wasm_function_from_module`。Issue #1926・EXT-9 ポインタ）が
-//! 担い、宣言シグネチャ（[`WasmUdfSignature`]）を ABI と照合してから
-//! [`compile_wasm_udf_backend`] を呼ぶ。登録は Rust の呼び出し元からのみ到達でき、
-//! SQL 文（`CREATE FUNCTION ... LANGUAGE wasm`）・wire からの登録経路は無い
-//! （`0A000`。永続化設計が未確定のため）。feature 無効の既定ビルドでは登録 API が
-//! 常に `0A000` を返し、モジュールを実行できる経路は存在しない（fail-closed）。
+//! サンドボックス（EXT-6）: [`compile_wasm_udf_backend`]（EXT-9。`wasm-udf` feature 有効時のみ）が検証・コンパイルし、
+//! 命令数は fuel（[`SandboxLimits::fuel`]）、実行時間は共有 epoch ティッカー（[`SandboxLimits::deadline_ticks`]）で制限して
+//! 無限ループを二重に止める。過大メモリは `StoreLimits`（[`SandboxLimits::memory_limit_bytes`]）、ホストファイルアクセスは
+//! import 全拒否＋ WASI 未リンクで防ぐ（`docs/design/wasmtime-adoption.md` 第 5 節）。上限は `HARD_MAX_*` で頭打ちで、
+//! wire-server の `--wasm-max-*` は下げる方向にだけ効く。上限超過は `54000` へ写像される。登録は
+//! `SessionState::register_wasm_udf_from_module` が宣言シグネチャ（[`WasmUdfSignature`]）を ABI と照合してから構築関数を呼び、
+//! Rust の呼び出し元からのみ到達できる（SQL 文・wire からの登録経路は無く `0A000`。feature 無効の既定ビルドでは登録 API が常に
+//! `0A000` を返し、モジュールを実行できる経路は存在しない。fail-closed）。
 //!
-//! fail-closed: 登録時・呼び出し時のあらゆる失敗は `Result` として伝播し
-//! （`unwrap`/`expect`/添字アクセス禁止。`.claude/rules/coding-rust.md`）、
-//! `Mutex` poison もエラー化する。エラー文言は固定の英語文言とし、モジュール内容・
-//! 行値・テナント情報を含めない（security.md「情報漏えい」対応）。
+//! fail-closed: 登録時・呼び出し時のあらゆる失敗は `Result` で伝播し（`unwrap`/`expect`/添字アクセス禁止）、`Mutex` poison もエラー化する。
+//! エラー文言は固定の英語文言とし、モジュール内容・行値・テナント情報を含めない（security.md「情報漏えい」）。
 
 use std::fmt;
 
@@ -168,7 +148,7 @@ pub fn validate_wasm_max_fuel(v: u64) -> Result<u64, WasmLimitOutOfRange> {
 /// 実行時トラップの種別（閉じた集合）。バックエンド実装はここに定義された種別
 /// 以外を返せない契約とすることで、`Display` が展開する文言を固定の英語文言に
 /// 限定し、モジュール内容・行値・テナント情報を含む任意文字列の露出経路を型で
-/// 塞ぐ（security.md「情報漏えい」対応。TASK-149 レビュー指摘対応）。
+/// 塞ぐ（security.md「情報漏えい」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrapKind {
     /// [`SandboxLimits::deadline_ticks`] を超過した（epoch interruption）。

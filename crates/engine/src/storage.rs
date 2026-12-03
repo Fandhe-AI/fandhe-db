@@ -138,32 +138,25 @@ pub(crate) fn map_rows_table_error(e: redb::TableError) -> StorageError {
     }
 }
 
-/// バッチ台帳テーブル（TASK-90、対象ビヘイビア: TABLE-10。ポインタ:
-/// `docs/spec/05-tasks.md` TASK-90・`docs/spec/04-behavior/data-model.md` TABLE-10）。
+/// バッチ台帳テーブル（TASK-90、TABLE-10。`docs/spec/04-behavior/data-model.md`）。
 /// キーはバッチ通番（`batch_seq`、0 起点で連番）、値はそのバッチで [`ROWS_TABLE`] へ
 /// 新規挿入した行数。[`ROWS_TABLE`] と同一の `redb::WriteTransaction` 内でのみ書き込む
 /// （`txn.rs` の [`crate::txn::BatchWriteTxn::log_batch`]）ことで、2 テーブル横断の
-/// トランザクション原子性（同時にコミットされる／同時に破棄される）を製品コード経路で
-/// 成立させる。[`crate::recovery::ledger::OP_LEDGER_TABLE`]（`operation_id` 台帳。
-/// TASK-93、対象ビヘイビア: RECOVER-2。行の書き込み/更新/削除と同一トランザクション
-/// 内で原子的に追記する）と同型のパターンであり、本テーブル自体はテスト専用の
-/// 使い捨てではない。
+/// トランザクション原子性（同時にコミットされる／同時に破棄される）を成立させる。
+/// [`crate::recovery::ledger::OP_LEDGER_TABLE`]（`operation_id` 台帳。RECOVER-2）と同型の
+/// パターンで、本テーブル自体はテスト専用の使い捨てではない。
 ///
-/// **契約の適用範囲（重要・恒久契約）**: 「台帳の row_count 合計 == [`ROWS_TABLE`] の
-/// 行総数」という不変条件は、[`crate::txn::BatchWriteTxn`] だけを使って [`ROWS_TABLE`] へ
-/// 書き込んだ場合にのみ [`crate::txn::BatchWriteTxn`] の公開 API（`DuplicateBatchSeq`・
-/// `EmptyBatch`・`UnloggedRows`・上書き非カウントの各チェック）によって保証される。
-/// [`Storage::put`]・[`Storage::put_batch`]・[`crate::txn::WriteTxn::put`]（バッチ台帳を
-/// 経由しない別経路）は台帳を一切更新せず [`ROWS_TABLE`] に直接書き込めるため、これらと
-/// [`crate::txn::BatchWriteTxn`] を同一 DB・同一テーブルに対して混在させると、上記の
-/// 不変条件は成立しなくなる。これは型システムでは検出できない呼び出し元の責務であり、
-/// 本モジュールは意図的にそれを強制しない（PR #129 codex レビュー PRRT_kwDOUAKASM6bbyWf
-/// 対応。「台帳合計 == 行総数」を保証する範囲を、実際に型で保証できる範囲まで明文化して
-/// 限定した）。TABLE-10 の不変条件が必要な呼び出し元は、対象テーブルへの書き込みを
-/// [`crate::txn::BatchWriteTxn`] に一本化すること。
+/// **契約の適用範囲（恒久契約）**: 「台帳の row_count 合計 == [`ROWS_TABLE`] の行総数」という
+/// 不変条件は、[`crate::txn::BatchWriteTxn`] だけを使って [`ROWS_TABLE`] へ書き込んだ場合にのみ
+/// その公開 API（`DuplicateBatchSeq`・`EmptyBatch`・`UnloggedRows`・上書き非カウントの各
+/// チェック）によって保証される。[`Storage::put`]・[`Storage::put_batch`]・
+/// [`crate::txn::WriteTxn::put`]（台帳を経由しない別経路）は台帳を更新せず [`ROWS_TABLE`] へ
+/// 直接書き込めるため、これらと [`crate::txn::BatchWriteTxn`] を同一 DB・同一テーブルに
+/// 混在させると不変条件は成立しない。これは型では検出できない呼び出し元の責務で、本モジュールは
+/// 意図的にそれを強制しない。TABLE-10 の不変条件が必要な呼び出し元は、対象テーブルへの
+/// 書き込みを [`crate::txn::BatchWriteTxn`] に一本化すること。
 ///
-/// 適用範囲の検討経緯（Issue #133）は `docs/design/batch-ledger-scope.md` にポインタを、
-/// 判断の詳細は private spec 側 `docs/spec/05-tasks.md`（TASK-90・TASK-93）に記載する。
+/// 適用範囲の検討は `docs/design/batch-ledger-scope.md` を参照。
 pub(crate) const BATCH_LOG_TABLE: TableDefinition<u64, u64> = TableDefinition::new("batch_log");
 
 /// ストレージ全体の書き込み世代カウンタ（TASK-133 P1・対象ビヘイビア: RLS-1〜4）。
@@ -237,8 +230,8 @@ pub(crate) const MAX_SCAN_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 確保（DoS）」対応）。バッチ台帳の 1 エントリは固定 16 バイト（`u64` キー + `u64` 値）の
 /// ため、この上限だけで確保量が頭打ちになる（[`MAX_SCAN_TOTAL_BYTES`] 相当のバイト上限は
 /// 不要）。超過時は [`StorageError::ScanLimitExceeded`] で fail-closed に拒否する
-/// （PR #193 codex レビュー PRRT_kwDOUAKASM6cCITT 対応: [`Storage::scan`] 用と variant を
-/// 分けない。理由は [`StorageError::ScanLimitExceeded`] のドキュメンテーションコメント参照）。
+/// （[`Storage::scan`] 用と variant を分けない。理由は [`StorageError::ScanLimitExceeded`] の
+/// ドキュメンテーションコメント参照）。
 /// 最大 `batch_seq` だけが必要な採番再開経路はこの上限に依存しない
 /// [`Storage::batch_log_max_seq`] を使う。
 const MAX_BATCH_LOG_ROWS: usize = 1_000_000;
@@ -307,29 +300,23 @@ pub enum StorageError {
     NotFound(u64),
     /// [`Storage::scan`] の対象行数・バイト量が上限（[`MAX_SCAN_TOTAL_ROWS`]・
     /// [`MAX_SCAN_TOTAL_BYTES`]）を超過、または [`Storage::scan_batch_log`] のエントリ数が
-    /// 上限（[`MAX_BATCH_LOG_ROWS`]）を超過したため fail-closed に拒否した（対象ビヘイビア:
-    /// PERSIST-4・TABLE-10）。
-    ///
-    /// この 2 経路は同一 variant を共有する（専用 variant を新設する案（PR #193 codex
-    /// レビュー PRRT_kwDOUAKASM6cCITT）・`#[non_exhaustive]` を付与する案（同
-    /// PRRT_kwDOUAKASM6cB6is）はいずれも公開 enum・既存の網羅的 match への破壊的変更に
-    /// あたるとして差し戻された）。
+    /// 上限（[`MAX_BATCH_LOG_ROWS`]）を超過したため fail-closed に拒否した（PERSIST-4・
+    /// TABLE-10）。この 2 経路は同一 variant を共有する（専用 variant の新設や
+    /// `#[non_exhaustive]` の付与は、公開 enum・既存の網羅的 match への破壊的変更になる）。
     ///
     /// **[`fmt::Display`] の互換性契約**: 本 variant の `Display` 文字列
     /// `"scan limit exceeded: use scan_page"` は既存利用者がログ・診断で参照しうる
-    /// 観測可能な契約であり、variant 追加・`non_exhaustive` 化と同様、末尾への追記も
-    /// 含めて告知なく変更しない（PR #193 codex レビュー再指摘対応: 補足文言の追記で
-    /// あっても既存の完全一致・厳密な前方一致の参照を壊し得るため、旧文字列と完全に
-    /// 同一のまま維持する）。
+    /// 観測可能な契約であり、末尾への追記も含めて告知なく変更しない（補足文言の追記でも
+    /// 既存の完全一致・厳密な前方一致の参照を壊し得る）。
     ///
     /// `scan_page` は [`Storage::scan`] 経路専用の代替 API であり、
     /// [`Storage::scan_batch_log`]（台帳。ページング API を持たない）には当てはまらない。
-    /// `Display` 文字列自体を経路ごとに変えず固定するため、経路別の正確な代替手段案内
+    /// `Display` 文字列は経路によらず固定するため、経路別の正確な代替手段案内
     /// （`scan` → [`Storage::scan_page`]・テーブルスコープ → `catalog.rs` の
     /// `scan_table_page`・台帳 → 上限緩和や運用対応）は、どの関数を呼んだかを把握している
-    /// 呼び出し元（= 内部コンテキスト）が本 variant を検出した際に `Display` をそのまま
-    /// 使わず別途組み立てる（`catalog.rs::convert_storage_error`・
-    /// `examples/crash_tool_cross_table.rs` の `scan_batch_log` 呼び出し箇所を参照）。
+    /// 呼び出し元が本 variant を検出した際に `Display` をそのまま使わず別途組み立てる
+    /// （`catalog.rs::convert_storage_error`・`examples/crash_tool_cross_table.rs` の
+    /// `scan_batch_log` 呼び出し箇所を参照）。
     ScanLimitExceeded,
     /// [`crate::txn::BatchWriteTxn::log_batch`] に既存の `batch_seq` を渡した。`redb` の
     /// `insert` は無条件上書きのため、検出せず通すとバッチ台帳の不変条件
@@ -337,8 +324,8 @@ pub enum StorageError {
     /// に拒否する（security.md「不安全な設計」対応。他テナント情報は含まない）。
     DuplicateBatchSeq(u64),
     /// [`crate::txn::BatchWriteTxn`] の内部カウンタ（直近の `log_batch` 以降に `put` した
-    /// 行数）が `u64` を溢れた。実運用では到達し得ない防御的分岐だが、undefined な
-    /// ラップアラウンドで台帳の行数契約を壊さないよう checked 演算で明示的に検出する
+    /// 行数）が `u64` を溢れた。実運用では到達し得ない防御的分岐だが、ラップアラウンドで
+    /// 台帳の行数契約を壊さないよう checked 演算で明示的に検出する
     /// （coding-rust.md「整数演算は checked_* / saturating_* を使う」対応）。
     PendingRowCountOverflow,
     /// [`crate::txn::BatchWriteTxn`] で新規挿入した行を、直近の `log_batch` 以降まだ台帳へ
@@ -385,11 +372,10 @@ impl fmt::Display for StorageError {
             StorageError::Backend(e) => write!(f, "storage backend error: {e}"),
             StorageError::Codec(msg) => write!(f, "row codec error: {msg}"),
             StorageError::NotFound(id) => write!(f, "row not found: id={id}"),
-            // 互換性契約として文字列全体を旧文字列と完全に同一のまま固定する（本 variant の
-            // ドキュメンテーションコメント「Display の互換性契約」参照。PR #193 codex
-            // レビュー再指摘対応: 末尾への補足追記であっても既存利用者の完全一致・前方一致
-            // 参照を壊し得るため行わない）。`scan_page` は `Storage::scan` 経路専用の代替 API
-            // であり `scan_batch_log`（台帳）経路には当てはまらないが、`Display` 文字列は
+            // 互換性契約として文字列全体を固定する（本 variant のドキュメンテーションコメント
+            // 「Display の互換性契約」参照。末尾への補足追記であっても既存利用者の完全一致・
+            // 前方一致参照を壊し得るため行わない）。`scan_page` は `Storage::scan` 経路専用の
+            // 代替 API であり `scan_batch_log`（台帳）経路には当てはまらないが、`Display` 文字列は
             // 経路によらず固定するため、経路別の正確な代替手段案内は呼び出し元
             // （`catalog.rs::convert_storage_error`・`examples/crash_tool_cross_table.rs`）が
             // `Display` を使わず別途組み立てる。
@@ -468,7 +454,7 @@ where
 pub type Result<T> = std::result::Result<T, StorageError>;
 
 /// `redb` の書き込みトランザクションと [`writer_gate::WriterPermit`] を同じ寿命で
-/// 束ねたハンドル（SQL-31・TASK-221。PR #1041 レビュー指摘）。
+/// 束ねたハンドル（SQL-31・TASK-221）。
 ///
 /// [`Storage::begin_write_txn`]（autocommit）・[`Storage::begin_explicit_write_txn`]
 /// （明示トランザクション）の双方が返す。`redb` のライタが生きている間は必ず
@@ -697,30 +683,25 @@ pub(crate) fn bump_generation_and_commit(write_txn: impl CommitTxn) -> Result<()
     Ok(())
 }
 
-/// `crate::txn::WriteTxn`/`BatchWriteTxn` の commit 経路を一本化する集約点
-/// （Issue #175・TASK-133 P2 対応）。`has_writes` は呼び出し元（`txn.rs`）が
-/// 自身のハンドルで redb のテーブルに触れる操作（`put`・`log_batch` 等）を
-/// 1 回でも行ったかを追跡した結果を渡す契約とする。
+/// `crate::txn::WriteTxn`/`BatchWriteTxn` の commit 経路を一本化する集約点（TASK-133）。
+/// `has_writes` は呼び出し元（`txn.rs`）が redb のテーブルに触れる操作（`put`・
+/// `log_batch` 等）を行ったかを追跡して渡す契約。
 ///
-/// - `has_writes == true`: [`bump_generation_and_commit`] に委譲し、従来どおり
-///   世代を進めてからコミットする。ただし本関数の唯一の呼び出し元
-///   [`crate::recovery::commit_boundary::commit_write_txn_guarded`] は
-///   `has_writes == false` の場合にのみ本関数へ委譲する契約のため、この分岐は
-///   現状の呼び出し経路網羅では到達しない（`has_writes == true` は
-///   [`commit_write_txn_guarded`] 側で commit 成功境界（RECOVER-5）を張った
-///   [`crate::recovery::commit_boundary::commit`] へ回される）。将来
-///   `has_writes == true` を直接この関数へ渡す呼び出し元を追加する場合は
-///   [`commit_write_txn_guarded`] 経由に倣うこと。
+/// - `has_writes == true`: [`bump_generation_and_commit`] に委譲し、世代を進めてから
+///   コミットする。ただし本関数の唯一の呼び出し元
+///   [`crate::recovery::commit_boundary::commit_write_txn_guarded`] は `has_writes == false`
+///   の場合にのみ本関数へ委譲するため、この分岐は現状の呼び出し経路では到達しない
+///   （`true` は commit 成功境界（RECOVER-5）を張った
+///   [`crate::recovery::commit_boundary::commit`] へ回される）。`true` を直接渡す呼び出し元を
+///   追加する場合は [`commit_write_txn_guarded`] 経由に倣うこと。
 /// - `has_writes == false`: 変更が何もないため durable write を発生させず、
-///   `write_txn.abort()` で閉じて世代を進めない（`crate::catalog` の空バッチ
-///   経路が commit せず drop（= abort）で閉じているのと同方針）。
+///   `write_txn.abort()` で閉じて世代を進めない（`crate::catalog` の空バッチ経路が
+///   commit せず drop（= abort）で閉じるのと同方針）。
 ///
-/// fail-closed の判断: `has_writes` の真偽は本関数ではなく呼び出し元の追跡に
-/// 依存する。呼び出し元がテーブルに触れたかどうかの判定に迷う場合は `true`
-/// （世代を進める）側に倒すことが `txn.rs` 側の契約であり、本関数はそれを
-/// 前提に「過剰失効はあっても見逃し（fail-open）はない」設計とする
-/// （見逃しは `crate::rls::PrefilterIndex` の RLS 相当の失効検出を素通りさせ、
-/// 他テナント行の混入・削除済み可視性の残存に直結するため P0）。
+/// fail-closed: `has_writes` の真偽は呼び出し元の追跡に依存する。テーブルに触れたか迷う場合は
+/// `true`（世代を進める）側に倒すのが `txn.rs` 側の契約で、本関数は「過剰失効はあっても
+/// 見逃し（fail-open）はない」ことを前提とする（見逃しは `crate::rls::PrefilterIndex` の
+/// RLS 相当の失効検出を素通りさせ、他テナント行の混入・削除済み可視性の残存に直結するため P0）。
 pub(crate) fn commit_write_txn(write_txn: impl CommitTxn, has_writes: bool) -> Result<()> {
     if has_writes {
         bump_generation_and_commit(write_txn)
@@ -1778,29 +1759,24 @@ impl Storage {
         Ok((out, cursor_for_next))
     }
 
-    /// [`BATCH_LOG_TABLE`] の全エントリを `batch_seq` 昇順で読み出す（対象ビヘイビア:
-    /// TABLE-10）。再起動後の検証専用の読み取り（採番再開には
-    /// [`Storage::batch_log_max_seq`] を使う。全件走査を要する検証オラクル
-    /// （`crash_tool_cross_table.rs` の `verify_inner` 等）向け）。
+    /// [`BATCH_LOG_TABLE`] の全エントリを `batch_seq` 昇順で読み出す（TABLE-10）。
+    /// 再起動後の検証専用の読み取り（採番再開には [`Storage::batch_log_max_seq`] を使う。
+    /// 全件走査を要する検証オラクル〔`crash_tool_cross_table.rs` の `verify_inner` 等〕向け）。
     ///
     /// エントリ数が [`MAX_BATCH_LOG_ROWS`] を超える場合は、[`Storage::scan`] と同様に
-    /// 部分的な結果を黙って切り詰めず [`StorageError::ScanLimitExceeded`] で
-    /// fail-closed に拒否する（security.md「不安全な設計｜無制限リソース確保（DoS）」
-    /// 対応。バッチ台帳はコミットごとに増え続けるため、大きな DB では無制限確保が
-    /// メモリ枯渇につながり得る）。
+    /// 部分的な結果を黙って切り詰めず [`StorageError::ScanLimitExceeded`] で fail-closed に
+    /// 拒否する（security.md「不安全な設計｜無制限リソース確保（DoS）」。バッチ台帳は
+    /// コミットごとに増え続けるため、無制限確保はメモリ枯渇につながり得る）。
     ///
-    /// **呼び出し元への注意（Issue #131）**: 台帳にはページング API が無いため、この
-    /// エラーをそのまま利用者へ露出する呼び出し元は `ScanLimitExceeded` の `Display`
-    /// （固定文言 `"scan limit exceeded: use scan_page"`。[`StorageError::ScanLimitExceeded`]
-    /// のドキュメンテーションコメント「Display の互換性契約」参照）をそのまま使わないこと。
-    /// `scan_page` は [`Storage::scan`] 専用の代替 API であり台帳には存在しない。また台帳
-    /// エントリ数を削減する compact/rotate 相当の API・運用手順も本クレートには存在しない
-    /// （通常の compaction は論理エントリ数を減らさず、rotation で台帳を捨てれば検証対象
-    /// そのものを失うため、いずれも実行可能な代替手段ではない: PR #193 codex レビュー
-    /// 再指摘対応）。呼び出し元は本 variant を検出した際、実行不能な手段を示唆せず
-    /// 「この呼び出し元では上限を超えた台帳を扱えない（検証不能）」という事実のみを
-    /// 明示すること（変換例: `examples/crash_tool_cross_table.rs` の `scan_batch_log`
-    /// 呼び出し箇所）。
+    /// **呼び出し元への注意**: 台帳にはページング API が無いため、このエラーを利用者へ露出する
+    /// 呼び出し元は `ScanLimitExceeded` の `Display`（固定文言
+    /// `"scan limit exceeded: use scan_page"`。[`StorageError::ScanLimitExceeded`] の
+    /// 「Display の互換性契約」参照）をそのまま使わないこと。`scan_page` は [`Storage::scan`]
+    /// 専用で台帳には存在せず、台帳エントリ数を削減する compact/rotate 相当の API・運用手順も
+    /// 無い（compaction は論理エントリ数を減らさず、rotation で台帳を捨てると検証対象そのものを
+    /// 失う）。本 variant を検出した呼び出し元は、実行不能な手段を示唆せず「この呼び出し元では
+    /// 上限を超えた台帳を扱えない（検証不能）」という事実のみを明示すること（変換例:
+    /// `examples/crash_tool_cross_table.rs` の `scan_batch_log` 呼び出し箇所）。
     pub fn scan_batch_log(&self) -> Result<Vec<(u64, u64)>> {
         let read_txn = self.db.begin_read()?;
         let table = match read_txn.open_table(BATCH_LOG_TABLE) {
@@ -2024,20 +2000,16 @@ pub(crate) fn encode_row_into(buf: &mut Vec<u8>, row: &RowInput<'_>) -> Result<(
 /// 呼び出し文脈: [`decode_row`]（フル デコード）・[`decode_row_tenant_and_visibility`]
 /// （ヘッダのみ）に加え、`sql/aggregate.rs`・`sql/group_by.rs` の走査ループ
 /// （TASK-166/167・SQL-13/14）が、ヘッダのみでの可視性判定と本体デコード
-/// （[`decode_row_body_into`]）を分離二段階で行うために直接呼ぶ（Issue #349。
-/// 従来は可視性判定用のヘッダデコードと `decode_row_for_key` 内部の
-/// フルデコード用ヘッダデコードが二重に走っていた）。ロジックを 1 箇所に
-/// 集約することで、検証条件（`tenant_len` 上限・UTF-8・空文字列拒否等）が
-/// 呼び出し元間で食い違わないようにする。
-/// 成功時は `(tenant_id, visibility, visibility バイトの直後のオフセット)` を返す。
-/// このオフセットは [`decode_row_body_into`] へそのまま渡せる（本体デコードの
-/// 再開位置）。
+/// （[`decode_row_body_into`]）を分離二段階で行うために直接呼ぶ。ロジックを 1 箇所に
+/// 集約することで、検証条件（`tenant_len` 上限・UTF-8・空文字列拒否等）が呼び出し元間で
+/// 食い違わないようにする。成功時は `(tenant_id, visibility, visibility バイトの直後の
+/// オフセット)` を返し、このオフセットは [`decode_row_body_into`] へそのまま渡せる
+/// （本体デコードの再開位置）。
 ///
-/// `tenant_id` は `buf` を借用した `&str`（所有化しない）。呼び出し元は `buf` の
-/// 生存期間中のみこの値を参照できる。ヘッダ比較（可視性判定）の経路を行ごとの
-/// ヒープアロケーションなしで処理するための設計（Issue #174。PR #151 の性能
-/// フォローアップ）。行を所有化して保持する必要がある場合（[`decode_row`] が
-/// `Row` を構築する場合）は、呼び出し元が明示的に `.to_string()` する。
+/// `tenant_id` は `buf` を借用した `&str`（所有化しない）で、`buf` の生存期間中のみ参照
+/// できる。ヘッダ比較（可視性判定）の経路を行ごとのヒープアロケーションなしで処理するための
+/// 設計。行を所有化して保持する場合（[`decode_row`] が `Row` を構築する場合）は、
+/// 呼び出し元が明示的に `.to_string()` する。
 pub(crate) fn decode_row_header(buf: &[u8]) -> Result<(&str, Visibility, usize)> {
     #[cfg(test)]
     decode_probe::record_header_decode();
@@ -2103,8 +2075,7 @@ pub(crate) fn decode_row_header(buf: &[u8]) -> Result<(&str, Visibility, usize)>
 /// `predicate`）に必要な最小限の情報だけを、embedding のデコード（次元検証を含む）を
 /// 経ずに安全に取得するために使う。これにより、不可視行（他テナント行）の embedding
 /// 部分が破損していても、その破損を検出する前に `predicate` で弾いてスキップできる
-/// （他テナントのデータ破損状態が対象テナントの検索可用性へ干渉しない設計にする。
-/// codex P0 対応・Issue #137）。
+/// （他テナントのデータ破損状態が対象テナントの検索可用性へ干渉しない設計にする）。
 ///
 /// ヘッダ部自体（バージョン・`tenant_len`・`tenant_id`・`visibility`）が破損していて
 /// 可視性を判定できない場合は、`decode_row_header` と同じ理由で `Err` を返す
@@ -2180,37 +2151,22 @@ pub(crate) mod decode_probe {
     }
 }
 
-/// 行バイト列から `metadata`（スカラー列ペイロード）だけを取り出す（[`decode_row`] と
-/// 同じヘッダ・embedding フィールド検証を経るが、embedding は `Vec<f32>` へ確保せず
-/// 長さ検証のみでオフセットを進める）。`metadata` は `buf` を借用した `&[u8]`。
-///
-/// 呼び出し文脈: `tenant.rs::replace_typed_rows_by_text_key` が、テナント名前空間内の
-/// 全行を走査してテキスト列（例: `path`）の一致判定を行う際に使う。当該経路は行ごとに
-/// embedding をヒープ確保する必要がないため、[`decode_row`] を使うと
-/// `MAX_SCANNED_ROWS` 級の走査で無視できない一時確保が発生し得る
-/// （coding-rust.md「不安全な設計 / DoS」対応。`decode_row_tenant_and_visibility` が
-/// 可視性判定のためにヘッダのみを借用で返す設計と同じ方針）。
 /// 行バイト列から embedding・metadata を取り出す（[`decode_row`] と同じヘッダ・
-/// 各フィールド検証を経るが、embedding は呼び出し元が渡した `out_embedding` へ
-/// `clear()` 後に書き込む——[`decode_row`] のように行ごとに新しい `Vec<f32>` を
-/// 確保しない。`out_embedding` の capacity は呼び出し元が複数行にわたって
-/// 使い回すことを想定する（同一次元のテーブルを走査する限り、2 行目以降は
+/// 各フィールド検証を経る）。embedding は呼び出し元が渡した `out_embedding` へ `clear()`
+/// 後に書き込み、[`decode_row`] のように行ごとに `Vec<f32>` を確保しない（`out_embedding` の
+/// capacity は複数行で使い回す想定で、同一次元のテーブルを走査する限り 2 行目以降は
 /// 再確保が発生しない）。`metadata` は [`decode_row_metadata_borrowed`] と同じく
 /// `buf` を借用した `&[u8]`。返り値は `(dim, metadata)`。
 ///
-/// 呼び出し文脈: `arena.rs::VectorArena::build_filtered_with_rows_and_limits_in_txn`
-/// が、可視行 1 件ごとに `decode_row` を呼んで `Vec<f32>` を確保・即座に
-/// `GrowableArenaBuffers::push_row`（単一の平坦バッファへ `extend_from_slice`）
-/// でコピーしてから破棄していた冗長な確保を避けるために使う（Issue #314・
-/// SQL-1・TASK-83 条件7: SQL 表層 C1 経路の固定コスト削減。行数に比例する
-/// ヒープ確保回数を削るのが目的で、RLS 判定順序（`predicate` 通過後にのみ
-/// embedding をデコードする契約）は変えない）。
+/// 呼び出し文脈: `arena.rs::VectorArena::build_filtered_with_rows_and_limits_in_txn` が、
+/// 可視行 1 件ごとの `decode_row`（`Vec<f32>` の確保と即時コピー・破棄）に代えて使う
+/// （SQL 表層 C1 経路の固定コスト削減。RLS 判定順序〔`predicate` 通過後にのみ embedding を
+/// デコードする契約〕は変えない）。
 ///
 /// ヘッダデコード（[`decode_row_header`]）を内部で行ってから本体デコード
-/// （[`decode_row_body_into`]）へ委譲する薄いラッパー。呼び出し元が可視性判定の
-/// ためにヘッダを別途デコード済みの場合（`sql/aggregate.rs`・`sql/group_by.rs`。
-/// Issue #349）は、このラッパーではなく [`decode_row_body_into`] を直接呼んで
-/// ヘッダの二重デコードを避けること。
+/// （[`decode_row_body_into`]）へ委譲する薄いラッパー。呼び出し元が可視性判定のために
+/// ヘッダを別途デコード済みの場合（`sql/aggregate.rs`・`sql/group_by.rs`）は、
+/// このラッパーではなく [`decode_row_body_into`] を直接呼んでヘッダの二重デコードを避けること。
 pub(crate) fn decode_row_embedding_and_metadata_into<'a>(
     buf: &'a [u8],
     out_embedding: &mut Vec<f32>,
@@ -2313,6 +2269,14 @@ pub(crate) fn decode_row_body_into<'a>(
     Ok((dim, metadata_bytes))
 }
 
+/// 行バイト列から `metadata`（スカラー列ペイロード）だけを取り出す（[`decode_row`] と
+/// 同じヘッダ・embedding フィールド検証を経るが、embedding は `Vec<f32>` へ確保せず
+/// 長さ検証のみでオフセットを進める）。`metadata` は `buf` を借用した `&[u8]`。
+///
+/// 呼び出し文脈: `tenant.rs::replace_typed_rows_by_text_key` が、テナント名前空間内の
+/// 全行を走査してテキスト列（例: `path`）の一致判定を行う際に使う。行ごとに embedding を
+/// ヒープ確保せずに済み、`MAX_SCANNED_ROWS` 級の走査での一時確保を避ける
+/// （coding-rust.md「不安全な設計 / DoS」対応）。
 pub(crate) fn decode_row_metadata_borrowed(buf: &[u8]) -> Result<&[u8]> {
     decode_row_dim_and_metadata_borrowed(buf).map(|(_dim, metadata)| metadata)
 }
@@ -3769,9 +3733,8 @@ mod tests {
         );
     }
 
-    // Issue #131 / PR #193 codex レビュー対応: `Display` の固定文言
-    // "scan limit exceeded: use scan_page" は既存利用者が完全一致・前方一致等で
-    // 参照しうる観測可能な互換性契約であり、告知なく削除・改変しない（末尾への
+    // `Display` の固定文言 "scan limit exceeded: use scan_page" は既存利用者が完全一致・
+    // 前方一致等で参照しうる観測可能な互換性契約であり、告知なく削除・改変しない（末尾への
     // 補足追記も含む。本 variant のドキュメンテーションコメント参照）。経路別の
     // 正確な代替手段案内は呼び出し元（`catalog.rs::convert_storage_error`・
     // `examples/crash_tool_cross_table.rs` 等）が `Display` を使わず別途生成する。
@@ -4247,7 +4210,7 @@ mod tests {
     /// autocommit の書き込みトランザクションが `redb` のライタを保持している間、
     /// 別セッションの明示トランザクション `BEGIN`・autocommit 書き込みはいずれも
     /// `redb::Database::begin_write` の中で無期限に待たず、ゲートの待機上限で
-    /// `WriteLockTimeout`（`55P03`）になる（PR #1041 レビュー指摘の回帰テスト）。
+    /// `WriteLockTimeout`（`55P03`）になる。
     #[test]
     fn writer_gate_is_held_for_the_whole_autocommit_write_txn_lifetime() {
         let path = unique_db_path("writer-gate-autocommit-lifetime");

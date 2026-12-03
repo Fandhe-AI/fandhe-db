@@ -1,27 +1,22 @@
-//! 分散系集計 `variance`／`var_pop`／`var_samp` の累積状態と確定処理
-//! （SQL-57・Issue #1803。ポインタ表記のみ。spec 本文は転記しない）。
+//! 分散系集計 `variance`／`var_pop`／`var_samp` と `stddev` 系（SQL-57）の累積状態と確定処理。
 //!
-//! 役割: `sql::aggregate::Accumulator` の分散 variant が保持する状態を提供する。
-//! 入力の型で 2 系統に分かれる。
+//! `sql::aggregate::Accumulator` の分散 variant が保持する状態を提供する。入力の型で 2 系統。
 //!
 //! - [`VarianceExact`]: `smallint`／`integer`／`bigint`／疑似列 `id`／`numeric(p,s)` 列。
 //!   件数・和・二乗和を正確に保持し、確定時に PostgreSQL 17 の `numeric_stddev_internal`
 //!   と同じ手順（分子 `N·Σx² − (Σx)²`、分母 `N·N` または `N·(N−1)`、除算 scale は
-//!   `select_div_scale`）で numeric を返す。中間値は `bigint` の二乗和でも `i128` を超えるため
+//!   `select_div_scale`）で numeric を返す。中間値は `i128` を超えうるため
 //!   [`crate::numeric::U256`] で持つ。
-//! - [`VarianceFloat`]: `real`／`double precision` 列と数値スカラー式。PostgreSQL の
-//!   `float8_accum` と同じ Youngs–Cramer 更新で数値的に安定に累積し、double を返す。
+//! - [`VarianceFloat`]: `real`／`double precision` 列と数値スカラー式。`float8_accum` と
+//!   同じ Youngs–Cramer 更新で累積し、double を返す。
 //!
-//! `stddev`／`stddev_pop`／`stddev_samp`（Issue #1804）は同じ状態を共有し、
-//! [`VarianceExact::finish_stddev_decimal`]／[`VarianceFloat::finish_stddev_f64`] が
-//! 分散の確定値（丸め済み）に平方根をかぶせる。numeric は PostgreSQL 17 と同じく
-//! 丸め済みの分散を同じ scale で平方根へ half-up 丸めする（`N·Σx²/den` の平方根を
-//! 直接取ると PG とずれる）。範囲超過は分散段階の判定をそのまま継承する。
+//! `stddev` 系は同じ状態を共有し、丸め済みの分散に平方根をかぶせる（numeric は同じ scale へ
+//! half-up 丸め。`N·Σx²/den` の平方根を直接取ると PG とずれる）。範囲超過は分散段階の判定を継承する。
 //!
-//! 契約: 行数 0 は `None`（SQL の NULL）。行数 1 は標本分散が `None`、母分散が 0。
-//! 範囲超過（累積のあふれ・numeric の 38 桁超過・結果 scale が 38 超）は `22003`
-//! （fail-closed。PostgreSQL の任意精度との差分は `docs/design/variance.md` に記録する）。
-//! 内部不変条件の違反は `XX000`。全演算は checked で、`unsafe` は使わない。
+//! 契約: 行数 0 は `None`（NULL）。行数 1 は標本分散が `None`、母分散が 0。範囲超過（累積の
+//! あふれ・numeric の 38 桁超過・結果 scale が 38 超）は `22003`（fail-closed。PostgreSQL の
+//! 任意精度との差分は `docs/design/variance.md`）。内部不変条件の違反は `XX000`。
+//! 全演算は checked で、`unsafe` は使わない。
 
 use crate::numeric::{
     div_round_wide, select_div_scale_wide, sqrt_round_decimal, Decimal, NumericError,
