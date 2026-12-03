@@ -14,6 +14,10 @@
 //! 書き込みプリミティブ（[`write_entities_in_txn`]・[`write_context_entity_in_txn`]）の 2 つ。重複時の
 //! `UniqueConstraintViolation` はテナント・値・件数を含まない固定文言。
 //!
+//! 一意性の有効性: 索引宣言は全文脈で共有するが実体は文脈ごとなので、「文脈 × UNIQUE 索引」ごとの有効／無効は
+//! 別表の永続状態として持つ（[`unique_validity`]。Issue #3858）。メタの全削除・文脈単位の実体の書き込み・DROP INDEX が
+//! 同じ txn で消去し、状態が実体・宣言より長生きしない。欠落・破損はすべて無効と読む（fail-closed）。
+//!
 //! テナント境界（P0）: 実体の読み取りは、渡された `&PolicyContext` から導いたキーに完全一致する実体だけを返す。
 //! 「全文脈を読む」API は作らない。キーには許可可視性の集合も含め、`Public` のみの文脈が `Private` 込みで評価された
 //! 実体を読む経路を塞ぐ。実体のない文脈は `Ok(None)` で、他テナントの有無・件数は観測できない。
@@ -35,6 +39,8 @@ use crate::result_limits::MAX_RESULT_ROWS_HARD_CAP;
 use crate::row_codec::{self, Value};
 use crate::storage::read_source::ReadSource;
 use crate::storage::Visibility;
+
+pub(crate) mod unique_validity;
 
 /// matview 定義を格納する専用カタログ表。キーは matview 名（表・ビュー・索引と名前空間を
 /// 共有する）、値は [`encode_materialized_view_def`] の blob。
@@ -560,6 +566,9 @@ fn delete_all_meta_with(
     name: &str,
     interruptible: bool,
 ) -> Result<()> {
+    // 文脈ごとの一意性の有効性は実体メタと同じ寿命（Issue #3858）。メタを消すこの 1 点で一括して消す
+    // （CREATE〔populated〕・REFRESH・WITH NO DATA・全置換・DROP・連鎖削除・DROP SCHEMA CASCADE が通る）。
+    unique_validity::remove_all_unique_validity_with(write_txn, name, interruptible)?;
     let mut table = match write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
@@ -1172,6 +1181,8 @@ pub(crate) fn write_context_entity_in_txn(
     let table_name = matview_rows_table_name(&def.name);
     let rows_def: MatviewRowsDef = TableDefinition::new(&table_name);
     let mut rows_table = write_txn.open_table_logged(rows_def)?;
+    // 書き換えた文脈が古い「有効」を引き継がない多重防御（通常は呼び出し元がメタの全削除で既に消している）。
+    unique_validity::remove_context_unique_validity_in_txn(write_txn, &def.name, &key)?;
     let mut meta_table = write_txn.open_table_logged(MATVIEW_ENTITY_META_TABLE)?;
     for (i, encoded) in encoded_rows.iter().enumerate() {
         if interruptible {
