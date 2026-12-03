@@ -30,8 +30,7 @@ fn schema_for(table_name: &str, dim: u32) -> engine::catalog::TableSchema {
 
 fn seed_row(storage: &Storage, table: &str, id: u64, tenant: &str, embedding: &[f32]) {
     // テナント境界付き書き込みガード（TASK-95・RECOVER-4）経由で投入する。生の
-    // `Storage::insert_row_into_table` は `pub(crate)` 化済みでクレート外から呼べない
-    // （codex-review P0 指摘対応）。
+    // `Storage::insert_row_into_table` は `pub(crate)` でクレート外から呼べない。
     let ctx = PolicyContext::new(tenant).expect("valid tenant");
     // TASK-101（RECOVER-10）: 台帳は (tenant, table, operation_id) 単位で内容ハッシュを
     // 持つため、同一テナント・同一テーブル内で内容の異なる複数行へ同一 operation_id を
@@ -251,12 +250,11 @@ fn hnsw_407_open_with_engine_records_kind() {
     assert_eq!(core.search_engine_kind(), Some(kind));
 }
 
-// Issue #407・PR #433 追記: 不正な HNSW パラメータ（`m=1`）は
-// `SearchEngineKind::Hnsw` へすら到達できず、唯一の検証入口である
-// `search_engine::hnsw_kind` の時点で fail-closed に拒否されることを固定する
-// （codex-review P1 指摘。`open_with_engine`／`from_storage_with_engine` は
-// 検証済みの `SearchEngineKind` しか受け取れないため、ここで拒否された `kind` を
-// 渡すコード自体がコンパイルできない）。
+// 不正な HNSW パラメータ（`m=1`）は `SearchEngineKind::Hnsw` へすら到達できず、
+// 唯一の検証入口である `search_engine::hnsw_kind` の時点で fail-closed に拒否される
+// ことを固定する（`open_with_engine`／`from_storage_with_engine` は検証済みの
+// `SearchEngineKind` しか受け取れないため、拒否された `kind` を渡すコードは
+// コンパイルできない）。
 #[test]
 fn hnsw_407_invalid_params_rejected_fail_closed() {
     let invalid = engine::hnsw::HnswParams::default().with_m(1);

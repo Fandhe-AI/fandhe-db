@@ -195,7 +195,7 @@ fn rollback_discards_all_statements_in_the_transaction() {
 }
 
 /// 構文・許可リスト検証で失敗した文も、明示トランザクション中なら `Failed` へ
-/// 遷移させる回帰テスト（PR #1041 レビュー指摘）。`Active` のまま残ると後続の
+/// 遷移させる。`Active` のまま残ると後続の
 /// `COMMIT` が先行する `INSERT` を永続化してしまう。
 #[test]
 fn parse_error_inside_transaction_fails_the_transaction_and_commit_is_rejected() {
@@ -296,7 +296,7 @@ fn nested_begin_fails_the_transaction() {
 }
 
 /// Failed 中の `COMMIT`（`25P02`）が BEGIN 時点の `SessionState` を失わせない
-/// 回帰テスト（Issue #942 レビュー指摘）。`BEGIN` 前にセッション状態を既定値
+/// ことを確認する。`BEGIN` 前にセッション状態を既定値
 /// から変えておき、Failed 遷移 → `COMMIT` 拒否 → `ROLLBACK` の後も BEGIN 時点の
 /// `search_mode` へ復元されることを固定する（既定値へ上書きされると `None` に
 /// なる）。トランザクション内で変えた値が巻き戻ることもあわせて確認する。
@@ -362,7 +362,7 @@ fn commit_while_failed_preserves_session_state_at_begin_for_rollback() {
 
 /// `Failed` 中は `ROLLBACK` 以外の文を parse より前に `25P02` で拒否する
 /// （構文エラー・字句エラーの文も `42601` ではなく `25P02`）。`ROLLBACK` は
-/// 受理して `Idle` へ戻る（PR #1041 レビュー指摘）。
+/// 受理して `Idle` へ戻る。
 #[test]
 fn statements_while_failed_are_rejected_before_parsing_except_rollback() {
     let (engine, path) = new_core();
@@ -495,7 +495,7 @@ fn statement_count_limit_fails_the_transaction() {
 }
 
 /// 明示トランザクション内の `COPY (...) TO STDOUT` も通常文と同じ文数上限に計上され、
-/// 超過時は `54000` で `Failed` へ遷移する（Issue #1179 レビュー指摘）。
+/// 超過時は `54000` で `Failed` へ遷移する。
 #[test]
 fn copy_to_counts_toward_statement_limit_and_fails_the_transaction() {
     let (engine, path) = new_core();
@@ -537,8 +537,7 @@ fn visible_row_count(engine: &EngineCore, caller: &PolicyContext) -> usize {
 }
 
 /// 持続時間の上限を過ぎてから `COMMIT` しても確定させず、`54000` で `Failed` へ
-/// 遷移させる（PR #1041 レビュー指摘。以前は後続の文でしか検査しておらず、期限後の
-/// `COMMIT` がそのまま書き込みを永続化していた）。
+/// 遷移させる（期限後の `COMMIT` が書き込みを永続化してはならない）。
 #[test]
 fn commit_after_max_duration_is_rejected_and_not_persisted() {
     let (engine, path) = new_core();
@@ -576,7 +575,7 @@ fn commit_after_max_duration_is_rejected_and_not_persisted() {
 
 /// 期限切れ後の次の要求（`release_if_expired`。wire 層が要求を受け取るたびに
 /// 呼ぶ）でライタが解放され、別セッションの書き込みが通ること。遷移後の最初の
-/// `COMMIT` には `54000` を 1 回だけ返し、以降は `25P02`（PR #1041 レビュー指摘）。
+/// `COMMIT` には `54000` を 1 回だけ返し、以降は `25P02`。
 #[test]
 fn release_if_expired_frees_the_writer_and_reports_the_limit_once() {
     let (engine, path) = new_core_with_short_write_lock_wait();
@@ -765,7 +764,7 @@ fn dropping_an_active_transaction_without_commit_leaves_no_trace() {
 }
 
 /// [`new_core`] と同一だが、`Storage::with_write_lock_wait` で `writer_gate`
-/// 待機上限を短く設定する（codex-review 指摘・Issue #942。`map_write_error`
+/// 待機上限を短く設定する（`map_write_error`
 /// 〔`sql/exec.rs`〕が `TenantWriteError::WriteLockTimeout` を `55P03` へ写像
 /// することを、実際に別セッションの自動コミット書き込みが待機タイムアウト
 /// する経路で固定するため）。
@@ -785,7 +784,7 @@ fn new_core_with_short_write_lock_wait() -> (EngineCore, std::path::PathBuf) {
 /// Issue #2400）が `writer_gate` を保持している間、別セッションの
 /// 自動コミット `INSERT` が待機タイムアウトすると `TenantWriteError::WriteLockTimeout`
 /// が SQL 表層で `55P03`（`SqlSurfaceError::LockNotAvailable`）へ写像されることを
-/// 固定する（codex-review 指摘・Issue #942）。`map_write_error`〔`sql/exec.rs`〕に
+/// 固定する。`map_write_error`〔`sql/exec.rs`〕に
 /// 専用アームが無いと `_` 節へ落ちて `XX000`（内部エラー）になり、クライアントが
 /// リトライ可能なロック競合と内部エラーを判別できなくなる。
 #[test]

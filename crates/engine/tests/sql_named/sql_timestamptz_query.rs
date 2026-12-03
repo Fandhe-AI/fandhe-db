@@ -1205,7 +1205,7 @@ fn const_tstz_assignment_targets_and_null_arguments() {
     assert_eq!(code(&core, &mut s, del), "22023");
 }
 
-/// レビュー指摘（PR #2481）: 値位置（INSERT VALUES／UPDATE SET）で単独の文字列リテラルの
+/// 値位置（INSERT VALUES／UPDATE SET）で単独の文字列リテラルの
 /// 直後に `AT TIME ZONE`／`AT LOCAL` が続く形も式として解析される。
 #[test]
 fn at_time_zone_after_lone_literal_in_value_positions() {
@@ -1240,7 +1240,7 @@ fn at_time_zone_after_lone_literal_in_value_positions() {
     assert_eq!(r[0][0], "2026-01-01 00:00:00");
 }
 
-/// レビュー指摘（PR #2481）: 定数式 DEFAULT が TIMESTAMPTZ を返しても CREATE TABLE／
+/// 定数式 DEFAULT が TIMESTAMPTZ を返しても CREATE TABLE／
 /// ALTER TABLE ADD COLUMN が受理され、UTC 表記へ正規化される。
 #[test]
 fn default_accepts_timestamptz_const_expr() {

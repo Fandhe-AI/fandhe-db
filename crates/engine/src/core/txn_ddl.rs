@@ -318,8 +318,8 @@ fn describe_rejected_after_ddl_form(parsed: &ParsedSql) -> bool {
 ///
 /// 申し送り（受け皿 #3691）: 許可リストが受理する形はここも `Ok` を返し、確定済みカタログからの導出へ戻る。
 /// `UPDATE ... FROM`（Issue #3827）・`DELETE ... USING`（Issue #3828）は Describe を重ね見での導出へ置き換え、拡張クエリも受理する。
-/// `MERGE` は [`check_simple_query_only_after_ddl`] で拒否したまま閉じる（受け皿 #3829）。残る形（データ変更 CTE）を受理するときは、このゲートを重ね見での導出
-/// （`insert_select_writer_target` と同じ型）へ置き換えること。
+/// `MERGE` は Issue #3829 で Describe を共有 write txn からの束縛（`describe_merge_writer`）へ置き換え、拡張クエリも受理する。
+/// 残る形（データ変更 CTE）を受理するときは、このゲートを writer 導出（`insert_select_writer_target` と同じ型）へ置き換えること。
 pub(super) fn check_post_ddl_describe(
     session: &SessionState,
     txn: &SessionTransaction<'_>,
@@ -337,11 +337,10 @@ pub(super) fn check_post_ddl_describe(
 }
 
 /// DDL 済みの Tx で、簡易クエリの実行だけを受理し、拡張クエリ（Describe・Bind・Execute）は拒否する形か
-/// （Issue #3718。SQL-80 のポインタ）。`MERGE`（Issue #3736）。実行本体は共有 write txn からスキーマを
-/// 読んで束縛するが、Describe・Bind は確定済みカタログから結果列を導くため、同じ Tx で作った表・足した列を
-/// 解決できない。受け皿は #3829。
+/// （Issue #3718。SQL-80 のポインタ）。現在この形は無い（`DELETE ... USING` は Issue #3828、`MERGE` は Issue #3829 で拡張クエリも受理）。
 fn simple_query_only_after_ddl_form(parsed: &ParsedSql) -> bool {
-    matches!(parsed.peel_session_route(), ParsedSql::Merge(_))
+    let _ = parsed;
+    false
 }
 
 /// 簡易クエリ専用の形（[`simple_query_only_after_ddl_form`]）を拡張クエリの入口で拒否する（Issue #3718）。
@@ -526,7 +525,8 @@ pub(super) fn check_post_ddl_statement(
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
         // `resolve_from`）が持つ多重防御。部分クエリの元・ビュー対象は固定文言の `0A000`（受け皿は #3691）。トリガは
-        // `check_post_ddl_triggers`、拡張クエリは `check_simple_query_only_after_ddl` が閉じる（受け皿は #3692・#3697）。
+        // `check_post_ddl_triggers` が閉じる（受け皿は #3692）。拡張クエリは Issue #3829 で受理する（Describe は
+        // `describe_merge_writer` が共有 write txn から列を導く。writer を返さない Tx はここで拒否済み）。
         ParsedSql::Merge(v) => {
             !removed
                 && !schema_changed
@@ -945,7 +945,7 @@ pub(super) fn check_extended_enforced_after_ddl(
 ///
 /// 拒否の文言は、一時表の経路の文の版の食い違い・Bind し直しを促す版の食い違い・元の判定の 3 種。
 ///
-/// 上の判定を通った portal にも、簡易クエリ専用の形（`MERGE`。[`check_simple_query_only_after_ddl`]。
+/// 上の判定を通った portal にも、簡易クエリ専用の形（[`check_simple_query_only_after_ddl`]。
 /// Issue #3718）の拒否を最後に適用する。
 pub(super) fn check_prepared_portal_after_ddl(
     session: &SessionState,

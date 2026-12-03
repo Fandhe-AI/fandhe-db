@@ -471,14 +471,14 @@ fn rollback_and_rollback_to_invalidate_statements_parsed_in_the_ddl_window() {
 }
 
 /// 簡易クエリと拡張クエリで、DDL 済みの Tx の各文の受理・拒否（`wire_code`）が期待値のとおりになる（2 列の期待値。
-/// 現状は全ての文で両列が同じ。`UPDATE ... FROM` は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリも受理した）。
+/// 現状は全ての文で両列が同じ。`UPDATE ... FROM` は Issue #3718 で簡易クエリを、Issue #3827 で拡張クエリも受理し、`MERGE` は Issue #3829 で拡張クエリも受理した）。
 #[test]
 // tracked: #3533
 fn extended_and_simple_paths_agree_after_ddl() {
     // (文, 簡易の期待, 拡張の期待)。`Ok(())` は受理、`Err(code)` は拒否の SQLSTATE。
     type Expect<'a> = Result<(), &'a str>;
     let same = |sql: &'static str, e: Expect<'static>| (sql, e, e);
-    let statements: [(&str, Expect, Expect); 14] = [
+    let statements: [(&str, Expect, Expect); 15] = [
         same(
             "INSERT INTO t (id, body) VALUES (5, 'e') USING OPERATION_ID 'op-diff-5'",
             Ok(()),
@@ -501,6 +501,11 @@ fn extended_and_simple_paths_agree_after_ddl() {
         ),
         same(
             "DELETE FROM t USING t AS o WHERE t.id = o.id AND o.id = 0",
+            Ok(()),
+        ),
+        // `MERGE`（実表どうし）は Issue #3829 で拡張クエリも受理する（簡易クエリと同じ）。対象・元は同じ表で足りる。
+        same(
+            "MERGE INTO t USING t AS o ON t.id = o.id WHEN MATCHED THEN UPDATE SET body = 'm'",
             Ok(()),
         ),
         same("SELECT id FROM no_such_table", Err("42P01")),
@@ -2142,7 +2147,7 @@ fn index_name_outcomes<'a>(
     (a, b)
 }
 
-/// codex P1（#3734）: `DROP INDEX i` の後に `i` を書き込み・EXPLAIN の対象にした文は、拡張クエリの Parse でも
+/// `DROP INDEX i` の後に `i` を書き込み・EXPLAIN の対象にした文は、拡張クエリの Parse でも
 /// 簡易クエリと同じ `42P01`（DROP を確定させた世界と一致）になる。確定済みの索引（DROP していない）・
 /// `ROLLBACK TO` で戻った索引・無関係な DDL だけを積んだ Tx は `42809` のまま。
 #[test]

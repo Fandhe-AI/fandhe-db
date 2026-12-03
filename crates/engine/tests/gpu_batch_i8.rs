@@ -1,15 +1,11 @@
-//! `gpu_batch::packed_i8::GpuI8BatchBackend` の結合テスト（Issue #542・親
-//! #541・Phase 5 親 #460）。
+//! `gpu_batch::packed_i8::GpuI8BatchBackend` の結合テスト。
 //!
-//! `tests/gpu_batch.rs` は GPU 有無いずれの環境でも意味のある回帰になるよう
-//! `eprintln!` による skip 分岐を許しているが、本ファイルはそれをそのまま
-//! 踏襲すると「GPU はあるが i8 パイプライン生成が naga に拒否された」
-//! ようなリグレッションを `InitFailed` → skip で隠してしまう
-//! （advisor レビュー指摘）。そこで既存の f16 常駐バックエンド
-//! （[`GpuBatchBackend`]）の `try_new` が成功する環境では「この環境に GPU は
-//! ある」と確定できるため、その場合は `GpuI8BatchBackend::try_new` の失敗を
-//! そのまま assert 失敗として扱う（vacuous pass を防ぐ）。f16 バックエンドも
-//! 失敗する環境（CI の GitHub ホステッド runner 等）でのみ本当に skip する。
+//! `tests/gpu_batch.rs` は `eprintln!` による skip 分岐を許すが、本ファイルで踏襲すると
+//! 「GPU はあるが i8 パイプライン生成が naga に拒否された」リグレッションを `InitFailed`
+//! → skip で隠してしまう。そこで f16 常駐バックエンド（[`GpuBatchBackend`]）の `try_new` が
+//! 成功する環境では GPU の存在が確定するため、`GpuI8BatchBackend::try_new` の失敗を
+//! そのまま assert 失敗として扱う（vacuous pass 防止）。f16 も失敗する環境
+//! （CI の GitHub ホステッド runner 等）でのみ skip する。
 
 use engine::batch_fallback::BatchBackend;
 use engine::batch_search::{BatchQuery, ResidentMatrix};
@@ -390,7 +386,7 @@ fn measure_i8_recall_vs_brute_force(
     // が同一コーパス・同一クエリ集合で oversample=1/4/8 の Recall を比較する
     // 前提であり、シードを oversample から独立させないと各 oversample で
     // 異なるクエリ集合を比較することになり単調性（非減少）契約を正しく
-    // 検証できない（codex-review 指摘・Cursor Bugbot 重複指摘）。
+    // 検証できない。
     let mut query_rng = RecallTestRng::new(0xF00D_F00D_0000_0001);
     let queries: Vec<Vec<f32>> = (0..query_count)
         .map(|_| (0..dim).map(|_| query_rng.next_unit()).collect())

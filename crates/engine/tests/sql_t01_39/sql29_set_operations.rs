@@ -43,8 +43,7 @@ fn int_schema(name: &str) -> TableSchema {
     )
 }
 
-/// 裸の BOOLEAN 列参照（`WHERE flag`）の境界判定回帰テスト専用のスキーマ
-/// （Cursor Bugbot 指摘対応。PR #1105）。
+/// 裸の BOOLEAN 列参照（`WHERE flag`）の境界判定テスト専用のスキーマ。
 fn flag_schema(name: &str) -> TableSchema {
     TableSchema::new(
         name,
@@ -256,14 +255,9 @@ fn intersect_binds_tighter_than_union() {
     storage.create_table(&schema("c")).expect("create c");
     let tenant_ctx = ctx("tenant-a");
     // a = {a}, b = {b}, c = {b}
-    // Cursor Bugbot 指摘対応（PR #1105）: 旧 fixture（a={x}・b={y}・c={x}）は
-    // 正しい優先順位（`A UNION (B INTERSECT C)` = {x}）と誤って `UNION`／
-    // `INTERSECT` を同一優先順位に平坦化した場合（`(A UNION B) INTERSECT C`
-    // = {x,y} ∩ {x} = {x}）のどちらでも同じ {x} になり、優先順位バグを検出
-    // できなかった。本 fixture は両者が異なる結果になる（`A UNION (B
-    // INTERSECT C)` = {a} ∪ ({b}∩{b}) = {a,b}、`(A UNION B) INTERSECT C`
-    // = {a,b} ∩ {b} = {b}）ため、`INTERSECT` を誤って `UNION` と同一優先順位
-    // に平坦化する回帰を検出できる。
+    // 正しい優先順位の結果（`A UNION (B INTERSECT C)` = {a} ∪ ({b}∩{b}) = {a,b}）と、
+    // `UNION`／`INTERSECT` を同一優先順位に平坦化した結果（`(A UNION B) INTERSECT C`
+    // = {a,b} ∩ {b} = {b}）が異なる fixture にして、平坦化の回帰を検出できるようにする。
     insert_row(&storage, "a", &tenant_ctx, 1, "a", Visibility::Public);
     insert_row(&storage, "b", &tenant_ctx, 2, "b", Visibility::Public);
     insert_row(&storage, "c", &tenant_ctx, 3, "b", Visibility::Public);
@@ -290,13 +284,9 @@ fn explicit_parens_change_result_vs_default_precedence() {
     storage.create_table(&schema("c")).expect("create c");
     let tenant_ctx = ctx("tenant-a");
     // a = {a}, b = {b}, c = {b}
-    // Cursor Bugbot 指摘対応（PR #1105）: 旧 fixture（a={x}・b={x,y}・c={x}）は
-    // デフォルト形（`A UNION (B INTERSECT C)` = {x}）と明示括弧形
-    // （`(A UNION B) INTERSECT C` = {x,y} ∩ {x} = {x}）が同じ {x} になり、
-    // 括弧を無視する・`INTERSECT` を `UNION` と同一優先順位に平坦化する
-    // パーサでも通ってしまっていた。本 fixture は両者が異なる結果になる
-    // （デフォルト = {a,b}、明示括弧 = {b}）ため、両方に別々の期待値を
-    // 固定できる。
+    // デフォルト形（`A UNION (B INTERSECT C)`）と明示括弧形（`(A UNION B) INTERSECT C`）が
+    // 異なる結果になる fixture（デフォルト = {a,b}、明示括弧 = {b}）にして、括弧の無視・
+    // `INTERSECT` と `UNION` の同一優先順位への平坦化を検出できるようにする。
     insert_row(&storage, "a", &tenant_ctx, 1, "a", Visibility::Public);
     insert_row(&storage, "b", &tenant_ctx, 2, "b", Visibility::Public);
     insert_row(&storage, "c", &tenant_ctx, 3, "b", Visibility::Public);
@@ -326,7 +316,7 @@ fn explicit_parens_change_result_vs_default_precedence() {
 
 /// 演算子の右枝が丸括弧で囲まれた形（`UNION (SELECT ...)`）が
 /// `set_operator_is_followed_by_branch` の `(` 先読み厳密化後も引き続き集合演算
-/// として検出・実行されること（Issue #929 最終レビュー指摘の回帰防止）。
+/// として検出・実行されること。
 #[test]
 fn union_with_parenthesized_right_branch_is_detected_and_executed() {
     let (storage, path) = seeded_two_tables();
@@ -673,14 +663,11 @@ fn paren_nesting_depth_exceeding_limit_is_rejected() {
     assert_eq!(err.wire_code(), "54000");
 }
 
-/// PR #1105 レビュー指摘の回帰（codex P1）: `looks_like_set_operation`
-/// （`starts_with_select_after_parens`）は演算子の右枝を包む括弧の個数に
-/// 上限を設けず走査する。従来は検出専用の小さい固定上限で打ち切っていたため、
-/// それを超える深さの括弧で右枝を包むと集合演算として検出されず
-/// （`parse_set_primary` の入れ子上限検査〔`54000`〕に到達する前に）無関係な
-/// `42601` へ落ちていた。ちょうど上限（4 段）は受理・上限+1（5 段）と
-/// 大幅超過（20 段）はいずれも走査後に到達する構文解析側の入れ子上限検査で
-/// `54000` になることを固定する。
+/// `looks_like_set_operation`（`starts_with_select_after_parens`）は演算子の右枝を包む
+/// 括弧の個数に上限を設けず走査する。深い括弧でも集合演算として検出され、
+/// `parse_set_primary` の入れ子上限検査（`54000`）に到達する（無関係な `42601` に
+/// ならない）。ちょうど上限（4 段）は受理、上限+1（5 段）と大幅超過（20 段）は
+/// いずれも `54000` になることを固定する。
 #[test]
 fn right_branch_paren_nesting_depth_exceeding_limit_is_rejected() {
     let (storage, path) = seeded_two_tables();
@@ -691,14 +678,12 @@ fn right_branch_paren_nesting_depth_exceeding_limit_is_rejected() {
     let at_limit = "SELECT lang FROM docs UNION ((((SELECT lang FROM other_docs))))";
     let _ = run(&core, "tenant-a", at_limit);
 
-    // 上限+1（5 段）は `54000`（従来はここで誤って `42601` になっていた）。
+    // 上限+1（5 段）は `54000`。
     let over_by_one = "SELECT lang FROM docs UNION (((((SELECT lang FROM other_docs)))))";
     let err = run_err(&core, "tenant-a", over_by_one);
     assert_eq!(err.wire_code(), "54000");
 
-    // 大幅超過（20 段）でも同じ `54000`（検出側の走査に上限が無いことの確認。
-    // 固定上限で打ち切っていた旧実装ではこの深さは検出漏れし `42601` に
-    // なっていた）。
+    // 大幅超過（20 段）でも同じ `54000`（検出側の走査に上限が無いことの確認）。
     let opens = "(".repeat(20);
     let closes = ")".repeat(20);
     let far_over_limit =
@@ -731,7 +716,7 @@ fn right_branch_paren_nesting_depth_exceeding_limit_is_rejected_by_describe_too(
     assert_eq!(describe_err.wire_code(), "54000");
 }
 
-/// PR #1105 レビュー指摘の回帰: 括弧走査の上限撤廃後も、UDF・組み込み関数の
+/// 括弧走査に上限が無くても、UDF・組み込み関数の
 /// 呼び出し形（`union(score)` 等）を集合演算と誤検出しない既存の保証は
 /// 変わらないこと（`starts_with_select_after_parens` は呼び出し括弧の先が
 /// `SELECT` に到達しない限り `false` のまま）。
@@ -765,8 +750,7 @@ fn udf_call_form_is_still_not_misdetected_as_set_operation_after_paren_scan_chan
     assert_eq!(result.rows.len(), 3);
 }
 
-// ---------- 誤検出防止（UDF・列名・テーブル名としての union/intersect/except。
-// Issue #929 最終レビュー指摘の回帰） ----------
+// ---------- 誤検出防止（UDF・列名・テーブル名としての union/intersect/except） ----------
 
 /// `union`/`intersect`/`except` という名前の宣言的 UDF を `SELECT` リストで
 /// 呼び出しても、集合演算の枝解析経路（`Computed` 投影項目を拒否する）へ誤って
@@ -1170,11 +1154,9 @@ fn describe_matches_execute_columns() {
     );
 }
 
-/// PR #1105 レビュー指摘の回帰: 全体 `LIMIT` の範囲外検証（`22000`）は Execute
-/// （`execute_sql_in_session`）と Describe（`describe_parsed_in_session`）の
-/// いずれでも同じ SQLSTATE で拒否する。従来は Describe が全体 `LIMIT` を
-/// 検証しておらず、Execute では拒否される範囲外の値が Describe だけ受理されて
-/// いた。
+/// 全体 `LIMIT` の範囲外検証（`22000`）は Execute（`execute_sql_in_session`）と
+/// Describe（`describe_parsed_in_session`）のいずれでも同じ SQLSTATE で拒否する
+/// （Describe だけが範囲外の値を受理することはない）。
 #[test]
 fn top_level_limit_out_of_range_is_rejected_by_execute_and_describe_alike() {
     let (storage, path) = seeded_two_tables();
@@ -1239,17 +1221,14 @@ fn repeated_calls_are_deterministic() {
     assert_eq!(langs(&first), langs(&second));
 }
 
-// ---------- 裸の BOOLEAN 列参照（`WHERE flag`）の境界判定
-// （Cursor Bugbot 指摘対応。PR #1105） ----------
+// ---------- 裸の BOOLEAN 列参照（`WHERE flag`）の境界判定 ----------
 //
 // `parse_set_branch` は枝の `WHERE` を通常の `parse_where` で解析するが、
 // 裸の BOOLEAN 列参照（`WHERE flag`）は直後のトークンが WHERE 句の境界
 // （`AND`・`ORDER`・`LIMIT`・文末・`)` 等）である場合に限り受理する
-// （`is_where_predicate_boundary_token`）。従来この境界集合に
-// `UNION`／`INTERSECT`／`EXCEPT` が含まれていなかったため、
-// `WHERE flag UNION SELECT ...` のような正当な集合演算文が式フォールバック
-// へ誤って落ち `42601` になっていた（`WHERE (flag) UNION ...` は括弧で
-// 囲むと `)` が既存の境界に該当するため通っていた）。
+// （`is_where_predicate_boundary_token`）。この境界集合に `UNION`／`INTERSECT`／
+// `EXCEPT` を含めることで、`WHERE flag UNION SELECT ...` のような正当な集合演算文が
+// 式フォールバックへ落ちて `42601` になるのを防ぐ。
 
 #[test]
 fn bare_bool_column_before_union_is_accepted_and_filters_correctly() {
@@ -1640,7 +1619,7 @@ fn aggregate_branch_with_incompatible_column_type_is_datatype_mismatch() {
     let (storage, path) = seeded_two_tables();
     let _guard = CleanupGuard(path);
     let core = new_core(storage);
-    // BIGINT（COUNT）と TEXT は列型不一致（`42804`）。以前は集計の枝そのものが `42601`。
+    // BIGINT（COUNT）と TEXT は列型不一致（`42804`）。
     let err = run_err(
         &core,
         "tenant-a",

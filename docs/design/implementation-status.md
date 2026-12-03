@@ -2526,7 +2526,7 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 **Issue #3827（feat(engine): DDL 済みの Tx で `UPDATE ... FROM` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3827 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 - 変更: `UPDATE ... FROM` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe`）、`simple_query_only_after_ddl_form` から `UpdateFrom` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す。
-- 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING` の拡張クエリは #3828 で受理、`MERGE` は #3829。
+- 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING` の拡張クエリは #3828、`MERGE` の拡張クエリは #3829 で受理。
 - テスト: sql3718・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
 
 **Issue #3828（feat(engine): DDL 済みの Tx で `DELETE ... USING` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3828 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
@@ -2534,6 +2534,12 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - 変更: `DELETE ... USING` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe` の再利用）、`simple_query_only_after_ddl_form` から `DeleteUsing` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す（`RETURNING` つきで基準が無い文は `0A000`。PG17 は受理。意図的な厳しい側の差）。
 - 残る拒否: ビュー source・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3713）、Bind 済み portal（#3822。意図的な差）。`MERGE` の拡張クエリは #3829。
 - テスト: sql3735・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
+
+**Issue #3829（feat(engine): DDL 済みの Tx で `MERGE` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3829 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 変更: `MERGE` の Describe・再解決・Parse 時の基準列を、Execute と同じ共有 write txn からの束縛（`describe_merge_writer`）へ切り替え、`simple_query_only_after_ddl_form` から `Merge` を外した（同じコミット）。writer を得られない永続 `MERGE` は確定済みカタログへ落とさず `0A000`。
+- 残る拒否: ビュー対象・ビュー元・部分クエリ元・一時表（#3691）、トリガの Execute（#3692）、`removed`・`schema_changed`・`guarded`（#3533・#3311・#3713）、Bind 済み portal（#3822。意図的な差）。`DELETE ... USING` の拡張クエリは #3828。
+- テスト: sql3736・sql3717（engine・wire）・sql3551。PG17 実機の再照合は未実施。
 
 ## Issue #3853: DROP INDEX の後の `ON CONFLICT (列)` の索引推論（SQL-49・SQL-80 のポインタ。親 #3729）
 
@@ -2607,3 +2613,15 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `core/txn_ctas.rs` の SCHEMA 配下の `0A000` を外し、writer の後に write txn 上の作成先の再判定（`CREATE TABLE` の腕と共有）を通す。`Created` のときだけ `schema_relations_created` の印を立てる。
 - テスト: `sql_t40_up/sql3861_txn_ctas_schema_target.rs`（COMMIT・ROLLBACK・`ROLLBACK TO`・`search_path`・別セッションの DROP・判定順・3 テナント・残す拒否）。
 - 対象外: #3700・#3713・#3697・#3863。
+
+### Issue #3863: 暗黙 Tx・複数文メッセージの `CREATE TABLE ... AS`（wire）
+
+依存・`unsafe`・公開 API・CI 構成・本番コードの変更なし（テストの追加のみ。WIRE-16・SQL-52・SQL-80・SQL-31 のポインタ）。
+
+- テスト: `wire_proto/wire16_implicit_txn_ctas.rs`。簡易クエリの 1 メッセージ（暗黙 Tx）で次を固定した。
+  - `INSERT; CREATE TABLE ... AS` の応答列は autocommit の CTAS と同形（`SELECT <n>`。`WITH NO DATA` は `CREATE TABLE AS`。`IF NOT EXISTS` の no-op は Notice の有無を含め一致）
+  - CTAS の後の文の失敗でメッセージ全体が戻り（行・表・台帳が残らない）、接続は `'I'` のまま。同じメッセージの再送が通る
+  - 確定後の再送は `23505`、別の文での `operation_id` の再利用は `22023`（autocommit の単文と一致）
+  - 3 テナントの境界（public の作成先は他テナントから行が見えない。同名の SCHEMA 配下は互いを妨げない。台帳はテナント単位。失敗応答はテナントによらず同一）
+- 字句とのずれ（オーナー確認事項）: public の表名はテナント間で共有のカタログのため、同名の作成が互いを妨げない観測は SCHEMA 配下で固定した。同じ Tx 内の `operation_id` の再利用は `25000`（#3859 の記録どおり）で、`23505`・`22023` は別メッセージで固定した。他テナントの未作成 SCHEMA の参照は `3F000`。
+- 対象外: 拡張クエリでの CTAS は #3697・#3700、暗黙 Tx で未対応の文は #3703。

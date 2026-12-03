@@ -261,11 +261,10 @@ fn apply_scoring_boosts_is_deterministic_across_repeated_runs() {
     assert_eq!(run1, run2);
 }
 
-/// DoS 回避（PR #260 codex-review・cursor[bot] 指摘対応）: `metadata.len() >
-/// MAX_BOOST_IDS` はブースト一致判定の線形走査（`boosts.len() * metadata.len()`）
-/// より前に拒否されること。走査を実行してから `BoostRule::new` の
-/// `MAX_BOOST_IDS` 検査で事後的に拒否されるのではなく、`apply_scoring_boosts`
-/// 自身が事前に `HybridError::TooManyBoostIds` を返す（アロケーション・走査前の
+/// DoS 回避: `metadata.len() > MAX_BOOST_IDS` はブースト一致判定の線形走査
+/// （`boosts.len() * metadata.len()`）より前に拒否されること。走査後に
+/// `BoostRule::new` の検査で拒否するのではなく、`apply_scoring_boosts` 自身が
+/// 事前に `HybridError::TooManyBoostIds` を返す（fail-closed）ことを固定する。
 /// 上限検証という fail-closed 方針を維持する）ことを固定する。
 #[test]
 fn apply_scoring_boosts_rejects_oversized_metadata_before_scanning() {

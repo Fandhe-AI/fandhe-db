@@ -159,9 +159,8 @@ fn generate_mask_visible_ratio_is_approximately_requested_percent() {
 
 // --- reference_band ---
 //
-// Issue #491 codex-review 指摘: 参照ノイズ帯は単一プロセス内の分布からではなく
-// 複数プロセス launch の代表値列（例: 交互起動した各プロセスの min_us）から
-// 算出する契約に変更した（`reference_band` のシグネチャも `&[f64]` へ変更）。
+// 参照ノイズ帯は単一プロセス内の分布からではなく、複数プロセス launch の代表値列
+// （例: 交互起動した各プロセスの min_us）から算出する契約（`reference_band` は `&[f64]`）。
 
 #[test]
 fn reference_band_computes_expected_percentage() {

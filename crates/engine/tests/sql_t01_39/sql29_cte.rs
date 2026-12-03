@@ -513,7 +513,7 @@ fn cte_main_query_still_rejects_subquery_forms() {
 }
 
 /// Issue #2048（SQL-75 (2) ポインタ）: インライン展開の CTE の集計主クエリは EXPLAIN を受理し、
-/// `cte` 段の下に畳み込み後の集計を示す（従来は 42601）。
+/// `cte` 段の下に畳み込み後の集計を示す。
 #[test]
 fn explain_of_inline_cte_aggregate_is_accepted() {
     let (core, _guard) = open_seeded();
