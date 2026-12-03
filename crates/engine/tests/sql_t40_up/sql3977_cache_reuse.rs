@@ -278,10 +278,24 @@ fn rolled_back_table_schema_never_reaches_a_recreated_table() {
             // Tx を持ったままの間の観測（先頭の 1〜2 要素）を除いた残りが基準と一致する。
             let skip = if others { 2 } else { 1 };
             assert_eq!(world[skip..], base[..], "ext={extended} others={others}");
+            // Tx を持ったままの間、別セッション・他テナントの `n` の KNN は未コミットの表が無い読み（表が無い失敗）と
+            // 一致し、未コミットの行・表が見えていない。基準との比較とは独立に固定する。
+            assert!(base[0].starts_with("probe failed"), "{}", base[0]);
+            for (i, seen) in world[..skip].iter().enumerate() {
+                assert_eq!(
+                    *seen, base[0],
+                    "in-tx leak i={i} ext={extended} others={others}"
+                );
+            }
         }
         let alice_only = case_c(true, extended, false);
         let with = case_c(true, extended, true);
         assert_eq!(alice_only[0], with[0]);
+        assert!(
+            alice_only[0].starts_with("probe failed"),
+            "{}",
+            alice_only[0]
+        );
         // 新しい定義の内容だけが出る（取り消した表の列 `extra`・行は出ない）。
         let tail = &with[with.len() - 5..];
         assert_eq!(tail[0], "7;8");
