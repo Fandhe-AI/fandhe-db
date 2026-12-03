@@ -2523,7 +2523,6 @@ SQL-80・TABLE-41・TABLE-43 のポインタ。`core/txn_ddl_objects.rs` の `Cr
 - `rewind_positions` の「Parse を DDL の窓で行い、`ROLLBACK` の後に Bind」の行は受け皿を #3697 へ移した（Bind 済み portal の形ではないため）。#3815 の段落の受け皿「Bind 済み portal #3822」は、#3822 で意図的な差として記録した。
 - 対応しない案: DDL の段で `55006` を返す案、`ROLLBACK TO` で portal を破棄して `34000` にする案（オーナー判断の事項）。
 
-
 **Issue #3827（feat(engine): DDL 済みの Tx で `UPDATE ... FROM` の拡張クエリ（Describe・Bind・Execute）を受理する。親 #3691。SQL-80 のポインタ。詳細は [explicit-transaction.md](explicit-transaction.md) の「#3827 の実装記録」）**: 依存・`unsafe`・公開 API・CI 構成の変更なし。
 
 - 変更: `UPDATE ... FROM` の Describe 用スキーマ取得を重ね見へ切り替え（`dml_from_schemas_for_describe`）、`simple_query_only_after_ddl_form` から `UpdateFrom` を外した（同じコミット）。DDL の前に Parse した `RETURNING` 無しの文は基準なしで再解決を通す。
