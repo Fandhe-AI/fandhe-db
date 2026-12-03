@@ -260,8 +260,8 @@
 | CREATE（包含しない構成） | `42501` | 同上 | 決定どおり |
 | REFRESH | `0A000` | `refresh_and_drop_are_not_accepted_inside_a_transaction` | 決定どおり |
 | DROP MATERIALIZED VIEW（単独） | `0A000` | 同上 | 決定どおり |
-| 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま） |
-| 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま） |
+| 確定済み matview への UNIQUE 索引 | 受理 | `unique_index_on_a_populated_matview_runs_inside_a_transaction` | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
+| 同じ Tx で作った matview への UNIQUE 索引 | 受理 | `ddl_after_create_matview_in_the_same_transaction_matches_the_documented_table` の unique index の行 | **食い違い**（訂正で現状のまま。#3865 で観測経路を解消・#3866 で固定） |
 | `DROP TABLE ... CASCADE`（public。同じ Tx で作った matview） | 受理（matview も消える） | 同上の drop base CASCADE の行 | **食い違い** |
 | `DROP TABLE ... CASCADE`（public。確定済み matview） | 受理（matview も消える） | `sql80_txn_matview_ddl.rs`（`table_rls/`）の `drop_base_table_cascade_in_a_transaction_removes_a_committed_matview` | **食い違い** |
 | `DROP VIEW ... CASCADE`（matview を連鎖） | DROP 自身は受理。後続の読み取りは `0A000` | `cascade_removing_matview_stays_strict` | **食い違い** |
@@ -300,9 +300,20 @@ Issue #3703 の手順へ次の順で接続する。
 - 有効性は、各文脈の実体化ジョブ・REFRESH の時点で判定して記録する（#3858・#3862）
 - 判定できない文脈・初回待ちの文脈（旧実体が無い）は「一意でない」とみなし、`ON CONFLICT`・`REFRESH CONCURRENTLY` の適格から外す（#3864）
 - 更新待ち・更新失敗の文脈（旧実体がある）は、旧実体の時点で記録済みの有効性を保つ。入れ替えの txn で、新しい実体と有効性を一緒に更新する。旧実体の有効性が「一意」でも、待ちの間の `ON CONFLICT`・`REFRESH CONCURRENTLY` の適格は、旧実体を返す 3.6 の契約と食い違わない範囲で実装 Issue が決める（#3864）
-- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。実装済み。`executor_entity_violates_unique_in_txn`）
+- `CREATE UNIQUE INDEX` は実行者の文脈だけを走査する（#3865。実装済み。`executor_entity_violates_unique_in_txn`）。3 テナントの越境は #3866 で固定した（下の「#3866 の整合の確認結果」）
 - 整合の要点: 有効性の判定を実体化と同じジョブ（同じ txn）の中で行う。実体と有効性が食い違う状態を作らない
 - 有効性の保持形式・消去の結線は #3858 で実装した（[create-view.md](create-view.md) の「一意性の有効性の状態（#3858）」）。世代の導入時は、状態のキーまたは値へ世代を含めるか、世代の更新と同じ txn で消す
+
+### #3866 の整合の確認結果
+
+`table_rls/table42_matview_unique_cross_tenant.rs` と security-auditor の監査で、案 A と本記録の契約との整合を確認した。
+
+1. 索引作成・適格判定は他文脈を読まない。実行者のキー範囲の走査・点 `get`・索引カタログの走査だけで、4 節の契約と整合する。
+2. 有効性の記録は実体の書き込みと同じ txn で行う。8 節の要点と整合する。
+3. 残る観測経路は 2.3・4・5 節と #3632 に帰属する。対象は REFRESH 本体の全文脈の評価、外した文脈の旧実体の消去（確認点を持たないため確認点の数は一致しても壁時計の時間は量に比例しうる）、DROP INDEX の状態の掃除（文脈数に比例）。
+4. 8 節の 4 点目（更新待ち・更新失敗の文脈の有効性）と、5.1 の世代の導入時の状態の世代化は、境界の実装 Issue に残る。受け皿は #3632。
+5. 6.1 の決定 (a) のもとで、Tx 内の UNIQUE 索引の 2 経路は実行者の文脈だけを走査することを、#3866 のテストで固定した。
+   同じ Tx で作った matview は実行者が全文脈を包含する構成に限られ、他テナントの実体と共存しない。
 
 ## 9. spec（TABLE-42）との整合
 
