@@ -2,6 +2,7 @@
 //! 旧形式の DB は `test_support::revert_to_legacy_layout` で作る。SQL 経路・3 テナントの検証は
 //! `core::matview_legacy_migration_tests`。
 use super::*;
+use crate::catalog::materialized::store_populated_in_txn;
 use crate::catalog::materialized::test_support::{
     lineage_of, put_entity_raw, revert_to_legacy_layout, revert_to_pre_keyed_layout,
 };
@@ -90,9 +91,18 @@ fn a_pre_generation_matview_is_attributed_and_every_tenant_reads_its_own_rows() 
         let rt = s.db().begin_read().expect("read");
         table_generation_in_txn(&rt, "mv").expect("gen")
     };
+    // 移行前も旧レイアウトを読み取り専用で読める（書き込みは移行後に限る）。
     for t in ["alice", "bob", "carol"] {
-        assert_eq!(s.read_materialized_view("mv", &ctx(t)).expect("read"), None);
+        let got = s
+            .read_materialized_view("mv", &ctx(t))
+            .expect("read")
+            .expect("entity");
+        assert_eq!(got.rows, vec![row(&format!("{t}-row"))], "{t}");
     }
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("dave")).expect("read"),
+        None
+    );
     assert_eq!(migrate_matview_generations(&s).expect("migrate"), 1);
     let lin = lineage_of(&s, "mv");
     assert!(lin.generation != 0 && lin.version == 1);
@@ -178,6 +188,29 @@ fn an_orphan_legacy_layout_is_not_attributed_and_never_read() {
         Err(CatalogError::ViewNotFound(_))
     ));
     let rt = s.db().begin_read().expect("read");
+    assert!(!tenant_has_entity_in(&rt, "ghost", "alice").expect("has"));
+    drop(rt);
+    // 同名の matview を後から作る（CREATE の経路）と、孤児の旧メタ・旧行表は同じ txn で消え、新しい定義の
+    // 実体として読まれない。前提: 孤児は上で素の書き込みで作った（CREATE の経路を通らない fixture）。
+    s.create_materialized_view(&def("ghost")).expect("create");
+    let txn = s.begin_write_txn().expect("w");
+    store_populated_in_txn(&txn, "ghost", true).expect("populated");
+    crate::storage::commit_log::note_ddl(&txn, "ghost");
+    crate::catalog::bump_table_generation_in_txn(&txn, "ghost").expect("bump");
+    crate::recovery::commit_boundary::commit(txn).expect("commit");
+    assert_eq!(
+        s.read_materialized_view("ghost", &ctx("alice"))
+            .expect("read"),
+        None
+    );
+    let rt = s.db().begin_read().expect("read");
+    assert!(!entity_location::meta_present_in(
+        &rt,
+        entity_location::LEGACY_ENTITY_META_TABLE,
+        "ghost",
+        None
+    )
+    .expect("probe"));
     assert!(!tenant_has_entity_in(&rt, "ghost", "alice").expect("has"));
 }
 
@@ -372,4 +405,25 @@ fn a_recreated_matview_does_not_revive_the_legacy_entities() {
         .expect("read")
         .expect("entity");
     assert_eq!(got.rows, vec![row("fresh")]);
+}
+
+#[test]
+fn a_version_one_definition_reads_legacy_entities_but_still_rejects_writes() {
+    let (_g, s) = open("mig-unit-v1-read");
+    legacy_matview(&s, "mv");
+    assert_eq!(lineage_of(&s, "mv").generation, 0);
+    let rt = s.db().begin_read().expect("read");
+    assert!(tenant_has_entity_in(&rt, "mv", "alice").expect("has"));
+    assert!(!tenant_has_entity_in(&rt, "mv", "dave").expect("has"));
+    drop(rt);
+    // 書き込みは移行後に限り、固定文言の `CorruptSchema` で拒否する（fail-closed のまま）。
+    let err = s
+        .replace_materialized_view_entities("mv", &[(ctx("alice"), vec![row("new")])], 10)
+        .expect_err("unattributed write");
+    assert!(matches!(err, CatalogError::CorruptSchema(_)));
+    let got = s
+        .read_materialized_view("mv", &ctx("alice"))
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("alice-row")]);
 }

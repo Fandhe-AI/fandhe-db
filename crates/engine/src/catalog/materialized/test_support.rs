@@ -174,7 +174,9 @@ pub(crate) fn revert_to_legacy_layout(
     let schema = schema_of(s, name);
     let txn = s.begin_write_txn().expect("w");
     {
-        let mut table = txn.open_table(MATERIALIZED_VIEWS_TABLE).expect("defs");
+        let mut table = txn
+            .open_table_logged(MATERIALIZED_VIEWS_TABLE)
+            .expect("defs");
         let v2 = table.get(name).expect("get").expect("def").value().to_vec();
         let v1 = lineage::to_v1_layout_within_budget(&v2, usize::MAX).expect("v1");
         table.insert(name, v1.as_slice()).expect("ins");

@@ -106,6 +106,10 @@ fn entity_meta_exists<S: ReadSource>(src: &S, name: &str, key: &ContextKey) -> R
     // 定義の破損（`CorruptSchema`）は「確かめ済みでない」と読む（この関数の `Err` は I/O エラーだけ）。
     let loc = match entity_location::resolve_in(src, name) {
         Ok(entity_location::Resolved::At(loc, _)) => loc,
+        // 世代 0（移行前の v1）は旧レイアウトのメタで見る（読み取りと一致。Issue #3938）。
+        Ok(entity_location::Resolved::Unattributed) => {
+            return entity_location::unattributed_meta_exists_in(src, name, key);
+        }
         Ok(_) | Err(CatalogError::CorruptSchema(_)) => return Ok(false),
         Err(e) => return Err(e),
     };

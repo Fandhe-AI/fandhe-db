@@ -153,10 +153,8 @@ fn legacy_database_in(
     } else {
         revert_to_legacy_layout(&core.storage, "mv", &entries);
     }
-    // 定義も v1 の形は、開いている間は未帰属（移行は open で走る）。main の形は帰属待ちの状態のまま読める。
-    if !pre_keyed {
-        assert!(read_all(&core).iter().all(|o| o.starts_with("err 55000")));
-    }
+    // どちらの形も、移行前から旧レイアウトを読み取り専用で読める。
+    assert_eq!(read_all(&core), before);
     drop(core);
     (path, guard, before)
 }
@@ -325,6 +323,11 @@ fn assert_readable_without_enabling_the_change_log(pre_keyed: bool, label: &str)
         .list_tables()
         .expect("list")
         .any(|t| t.name() == "matview_legacy_attributions"));
+}
+
+#[test]
+fn a_change_logged_database_opened_read_only_still_reads_version_one_definitions() {
+    assert_readable_without_enabling_the_change_log(false, "mig-cl-v1");
 }
 
 #[test]

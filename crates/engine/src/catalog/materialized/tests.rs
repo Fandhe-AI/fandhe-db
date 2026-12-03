@@ -1282,10 +1282,8 @@ fn entity_metadata_out_of_range_fails_closed_without_returning_rows() {
     );
 }
 
-// intentional: docs/design/matview-materialization-boundary.md
-// 3.6 の表（未実体化・世代不一致・populated 偽は固定文言の 55000）
 #[test]
-fn a_pre_generation_definition_is_unreadable_and_unwritable_but_clearable() {
+fn a_pre_generation_definition_is_read_only_readable_unwritable_and_clearable() {
     let (_g, _p, s) = open("mv-pre-generation");
     s.create_materialized_view(&def("mv")).expect("create");
     let a = ctx("a");
@@ -1293,10 +1291,19 @@ fn a_pre_generation_definition_is_unreadable_and_unwritable_but_clearable() {
         .expect("replace");
     revert_to_legacy_layout(&s, "mv", &[(&a, &[row("x", 1)])]);
     assert!(table_names(&s).iter().any(|n| n == "matview_rows/mv"));
-    // 読み取りは旧レイアウトを開かず `None`（55000）。論理ダンプの判定も実体なし。
-    assert_eq!(s.read_materialized_view("mv", &a).expect("read"), None);
+    // 読み取りは旧レイアウトを読み取り専用で読む（Issue #3938）。論理ダンプの判定も実体あり。実体の無い文脈は `None`。
+    let got = s
+        .read_materialized_view("mv", &a)
+        .expect("read")
+        .expect("entity");
+    assert_eq!(got.rows, vec![row("x", 1)]);
+    assert_eq!(
+        s.read_materialized_view("mv", &ctx("b")).expect("read"),
+        None
+    );
     let rt = s.db().begin_read().expect("read");
-    assert!(!tenant_has_entity_in(&rt, "mv", "a").expect("has"));
+    assert!(tenant_has_entity_in(&rt, "mv", "a").expect("has"));
+    assert!(!tenant_has_entity_in(&rt, "mv", "b").expect("has"));
     drop(rt);
     // 実体を書く経路は固定文言の `CorruptSchema` で拒否する（部分書き込みを残さない）。
     let err = s

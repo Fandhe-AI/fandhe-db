@@ -144,12 +144,18 @@ pub(crate) fn tenant_has_entity_in(
     name: &str,
     tenant: &str,
 ) -> Result<bool> {
-    let Resolved::At(loc, _) = resolve_in(read_txn, name)? else {
-        return Ok(false);
-    };
+    let resolved = resolve_in(read_txn, name)?;
     for flags in 0u8..=3 {
         let key = ContextKey::from_parts(tenant, flags);
-        if entity_location::meta_exists_in(read_txn, name, loc, &key)? {
+        let present = match resolved {
+            Resolved::At(loc, _) => entity_location::meta_exists_in(read_txn, name, loc, &key)?,
+            // 世代 0（移行前の v1）は旧レイアウトを読み取り専用で見る（Issue #3938）。
+            Resolved::Unattributed => {
+                entity_location::unattributed_meta_exists_in(read_txn, name, &key)?
+            }
+            Resolved::NoDefinition => false,
+        };
+        if present {
             return Ok(true);
         }
     }
@@ -794,6 +800,16 @@ pub(crate) fn load_materialized_view_bases_in_txn(
     Ok(out)
 }
 
+/// 行表 `def` が存在するか（表を作らない。型が合わない表は存在するとみなして消せるようにする）。
+fn rows_table_exists_in(write_txn: &redb::WriteTransaction, def: MatviewRowsDef) -> Result<bool> {
+    match ReadSource::open_table(write_txn, def) {
+        Ok(_) => Ok(true),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(redb::TableError::TableTypeMismatch { .. }) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// 定義 1 件の挿入（write txn 内）。判定順は名前の衝突（`TableAlreadyExists`）→ 参照先の存在
 /// （`TableNotFound`）→ 件数上限（`ViewLimitExceeded`）→ 世代の払い出し → v2 の符号化・保存。
 /// 払い出しは検査の後に置く（`IF NOT EXISTS` の skip・`42P07` で終わる文がカウンタ表を作らないため）。
@@ -828,6 +844,16 @@ fn insert_def_in_txn(write_txn: &redb::WriteTransaction, def: &MaterializedViewD
     let encoded = encode_materialized_view_def(def, lineage)?;
     table.insert(def.name.as_str(), encoded.as_slice())?;
     drop(table);
+    // 新しい定義は旧レイアウトを持たない。同名の旧レイアウト（定義の無いまま残った孤児）を同じ txn で消し、
+    // 読み取りのフォールバックが孤児を新しい定義の実体として読まないようにする（Issue #3938。正常な経路では
+    // DROP が同じ txn で消すので、あるのは破損時だけ。量は孤児の文脈数に比例し、走査は上限つき）。
+    delete_all_meta_with(write_txn, &def.name, 0, false)?;
+    let legacy_rows = legacy_rows_table_name(&def.name);
+    let legacy_rows_def: MatviewRowsDef = TableDefinition::new(&legacy_rows);
+    // 無いのが通常なので、存在を確かめてから消す（CREATE のたびに変更ログへ削除を積まない）。
+    if rows_table_exists_in(write_txn, legacy_rows_def)? {
+        write_txn.delete_table_logged(legacy_rows_def)?;
+    }
     // 定義の版（Issue #3581）。REFRESH は `store_populated_in_txn` で `populated` のバイトだけを変えるため進めない。
     super::relation_revision::stamp_relation_revision_in_txn(write_txn, def.name.as_str())?;
     // 新規作成（同名があれば上で拒否済み）した matview の所有者として、予約された作成者を同じ txn に書く
@@ -1474,18 +1500,22 @@ pub(crate) fn read_materialized_view_in<R: ReadSource>(
         (decode_materialized_view_def(name, guard.value())?, lineage)
     };
     // 未実体化（`populated` 偽）は、実体を見る前に全文脈で `Ok(None)`（`55000`）。世代が違う実体・
-    // 世代 0（未帰属。移行〔#3938〕が見送った壊れた定義だけが残る）も、物理的に残っていても読まない（Issue #3937）。
+    // 世代 0（未帰属の v1）は旧レイアウトだけを読み取り専用で読む（Issue #3938）。世代が違う実体は読まない（Issue #3937）。
     if !def.populated {
         return Ok(None);
     }
-    let Resolved::At(loc, definition_version) = resolved_of(name, resolved) else {
-        return Ok(None);
-    };
     let key = ContextKey::from_context(ctx);
+    let resolved = resolved_of(name, resolved);
     // 世代つきのメタを先に見て、無いときだけ帰属済みの旧レイアウト（#3938）を読む。行表名もメタの出所で決まる。
-    let Some((row_count, rows_table_name)) =
-        entity_location::read_meta_in(read_txn, name, loc, definition_version, &key)?
-    else {
+    let found = match resolved {
+        Resolved::At(loc, definition_version) => {
+            entity_location::read_meta_in(read_txn, name, loc, definition_version, &key)?
+        }
+        // 世代 0（移行前の v1）は旧レイアウトを読み取り専用で読む。書き込みは移行後に限る（Issue #3938）。
+        Resolved::Unattributed => entity_location::read_unattributed_meta_in(read_txn, name, &key)?,
+        Resolved::NoDefinition => None,
+    };
+    let Some((row_count, rows_table_name)) = found else {
         return Ok(None);
     };
     let expected = row_count as usize;

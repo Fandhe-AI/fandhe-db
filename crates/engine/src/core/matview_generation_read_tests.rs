@@ -3,8 +3,8 @@
 //!
 //! 固定すること:
 //! - 各文脈は自分の世代・文脈キーの実体だけを読み、他テナントの実体の有無・件数で応答が変わらない
-//! - 世代が違う実体・`populated` 偽の下の実体・世代の導入前の実体は、物理的に残っていても読まれず、
-//!   全テナントで同一の固定文言の `55000` になる
+//! - 世代が違う実体・`populated` 偽の下の実体は、物理的に残っていても読まれず、全テナントで同一の固定文言の
+//!   `55000` になる。世代の導入前（v1）の実体は旧レイアウトから読み取り専用で読める（Issue #3938）
 //! - 世代の導入前の DB への実体の書き込み（`REFRESH ... WITH DATA`）は固定文言の `XX000` で、テナント名・件数・世代を含まない。
 //!   `WITH NO DATA` と DROP は通り、旧レイアウトが消える
 //!
@@ -216,11 +216,10 @@ fn an_unpopulated_definition_hides_a_current_generation_entity_from_every_tenant
     assert_eq!(read_all(&core), clean);
 }
 
-// intentional: docs/design/matview-materialization-boundary.md
-// 3.6 の表（未実体化・世代不一致・populated 偽は固定文言の 55000）
 #[test]
-fn a_pre_generation_database_is_unreadable_with_one_fixed_response_for_every_tenant() {
-    // 旧実体を持つのが alice だけの場面と、全員の場面で、3 テナントの応答は同一（件数・有無に依存しない）。
+fn a_pre_generation_database_is_read_only_readable_and_hides_other_tenants_holdings() {
+    // 旧実体を持つのが alice だけの場面と、全員の場面で、各テナントの応答は自分の旧実体の有無だけで決まる
+    // （他テナントの有無・件数に依存しない）。持つ文脈は旧実体を読み、持たない文脈は固定文言の `55000`。
     let observe = |label: &str, holders: &[&str]| -> [String; 3] {
         let (core, _g) = new_core(label);
         run_ok(&core, "alice", MV);
@@ -233,15 +232,11 @@ fn a_pre_generation_database_is_unreadable_with_one_fixed_response_for_every_ten
     };
     let only_alice = observe("gen-legacy-one", &["alice"]);
     let everyone = observe("gen-legacy-all", &["alice", "bob", "carol"]);
-    assert!(
-        only_alice.iter().all(|o| o.starts_with("err 55000")),
-        "{only_alice:?}"
-    );
-    assert_eq!(only_alice, everyone);
-    assert!(
-        only_alice.iter().all(|o| o == &only_alice[0]),
-        "{only_alice:?}"
-    );
+    assert!(only_alice[0].starts_with("ok") && only_alice[0].contains("legacy"));
+    assert_eq!(only_alice[0], everyone[0]);
+    assert!(only_alice[1].starts_with("err 55000"), "{only_alice:?}");
+    assert_eq!(only_alice[1], only_alice[2]);
+    assert!(everyone.iter().all(|o| o == &everyone[0]), "{everyone:?}");
 }
 
 #[test]

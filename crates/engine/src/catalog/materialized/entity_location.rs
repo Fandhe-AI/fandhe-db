@@ -290,6 +290,43 @@ pub(super) fn decode_legacy_meta(bytes: &[u8]) -> Result<u64> {
     Ok(row_count)
 }
 
+/// 世代 0（旧形式 v1 の定義。移行前）の文脈 `key` の実体を、旧レイアウトから読み取り専用で引く（件数, 行表名）。
+/// v1 の定義は世代つきのレイアウトを持たず記録も無いので、旧レイアウトのメタ（`(名前, 文脈キー)` の点 `get`）
+/// だけを見る。変更ログ有効の DB を `enable_change_log` なしで開いた間も既存の実体を読めるようにする。書き込みは
+/// 移行後に限り、従来どおり拒否する。
+pub(super) fn read_unattributed_meta_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    key: &ContextKey,
+) -> Result<Option<(u64, String)>> {
+    let meta = match src.open_table(LEGACY_ENTITY_META_TABLE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let found = meta.get((name, key.as_bytes()))?;
+    match found {
+        Some(g) => Ok(Some((
+            decode_legacy_meta(g.value())?,
+            legacy_rows_table_name(name),
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// [`read_unattributed_meta_in`] の存在だけ版（点 `get`。decode はしない）。
+pub(super) fn unattributed_meta_exists_in<S: ReadSource>(
+    src: &S,
+    name: &str,
+    key: &ContextKey,
+) -> Result<bool> {
+    match src.open_table(LEGACY_ENTITY_META_TABLE) {
+        Ok(t) => Ok(t.get((name, key.as_bytes()))?.is_some()),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// 文脈 `key` の実体のメタを引き、(件数, 行表名) を返す。世代つきのメタを先に見て、無いときだけ、帰属済みの
 /// 旧レイアウトのメタ（`(名前, 文脈キー)` の点 `get`）を見る。どちらも無ければ `None`。メタ値の検証違反は
 /// `CorruptSchema`。他文脈のキーには触れない。
