@@ -716,9 +716,10 @@ fn committed_schema_table_survives_reopen() {
     assert_eq!(ids_of(&core, "s.t"), vec![1]);
 }
 
-/// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れない（名前解決が確定済みカタログで SCHEMA を引くため
-/// 未確定の SCHEMA は `3F000`。未確定の SCHEMA ID でキーを作る経路は無い。緩めるのは #3533）。
-// tracked: #3533
+/// 同じ Tx で `CREATE SCHEMA` した直後の SCHEMA 配下の表は作れない（SCHEMA 以外の DDL は SCHEMA の DDL の後は閉じたまま。
+/// Issue #3748 で修飾名の SCHEMA 解決が write txn を読むようになり、拒否は `3F000` から固定文言の `0A000` に変わった。
+/// 未確定の SCHEMA ID でキーを作る経路は無い。緩めるのは #3749）。
+// tracked: #3749
 #[test]
 fn create_table_right_after_create_schema_in_the_same_tx_is_rejected() {
     let (core, _g) = new_core("sql3607-new-schema");
@@ -733,6 +734,6 @@ fn create_table_right_after_create_schema_in_the_same_tx_is_rejected() {
             &mut txn,
             "CREATE TABLE s2.t (id BIGINT PRIMARY KEY)"
         ),
-        "3F000"
+        "0A000"
     );
 }

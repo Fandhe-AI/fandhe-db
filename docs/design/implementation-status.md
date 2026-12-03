@@ -2877,3 +2877,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 許可リストで `EXPLAIN [ANALYZE] MERGE` を元が実表の形に限り受理し、`merge_explain_outcome` は共有 write txn から `bind_merge_stmt_in_writer` で束縛・計画する（木の組み立ては `ReadSource` 総称の共通関数）。VERBOSE・部分クエリの元・ビューは `0A000` のまま。
 - 新設テスト: `sql_t40_up/sql3778_txn_explain_merge.rs`。設計記録は `explicit-transaction.md` の「#3778 の実装記録」。
 - 対象外: 部分クエリの元・ビュー対象は #3691、VERBOSE は #3694、Describe は #3697、PG17 照合は #3698。キャンセル・世代キャッシュ・wire 層・トリガ発火の固定は未実施。
+
+## #3748 CREATE SCHEMA だけを積んだ Tx の SELECT・DML・EXPLAIN・COPY の受理（親 #3700）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `schema_added` のみの Tx（`schema_reshaped`・`guarded`・`removed` を伴わない）に、列挙した形（SELECT・INSERT・UPDATE・DELETE・TRUNCATE・`INSERT ... SELECT`・EXPLAIN 系・COPY）を受理する許可ゲート `schema_added_allows` を入れた。`current_schema()` 系は固定文言の `0A000`。
+- 修飾名の SCHEMA 解決を write txn から行う（簡易クエリ・COPY は `schema_resolver_for_src`、拡張 Parse は `NonTableProbe::qualified_schema_writer`）。`check_post_ddl_copy`・`insert_select_writer` は `schema_reshaped` だけを除外する。
+- 新設テスト: `sql_t40_up/sql3748_*.rs`、`wire_proto/sql3748_txn_schema_added.rs`。設計記録は `explicit-transaction.md` の「#3748 の実装記録」（カタログの読み取り箇所の表を含む）。
+- 対象外: 結合 DML・データ変更 CTE・CTAS・`current_schema()` の write txn 配線・エラー文言の表示用逆引き（`s.t` が `t` と出る差）は #3700、SCHEMA 以外の DDL は #3749、要素つき作成は #3701、権限系 DDL は #3713。

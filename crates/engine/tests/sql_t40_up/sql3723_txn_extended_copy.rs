@@ -383,11 +383,12 @@ fn extended_copy_after_guarded_ddl_is_still_rejected() {
     assert_rejected("guarded", &[], &["CREATE ROLE rx"], COPY_T);
 }
 
-/// SCHEMA の DDL の後は拒否のまま。
+/// SCHEMA の削除・改名（`schema_reshaped`）の後は拒否のまま。空の SCHEMA を足しただけの Tx は Issue #3748 で受理に変わった
+/// （`sql3748_*` が固定する）。
 // tracked: #3700
 #[test]
 fn extended_copy_after_schema_ddl_is_still_rejected() {
-    assert_rejected("schema", &[], &["CREATE SCHEMA sx"], COPY_T);
+    assert_rejected("schema", &["CREATE SCHEMA sx"], &["DROP SCHEMA sx"], COPY_T);
 }
 
 /// SCHEMA 配下の関係を作った Tx は拒否のまま（簡易クエリの `COPY` の許可範囲より狭い。Bind が名前を再解決するため）。

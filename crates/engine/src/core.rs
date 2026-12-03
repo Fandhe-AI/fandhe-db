@@ -6378,6 +6378,52 @@ impl EngineCore {
         }
     }
 
+    /// 空の SCHEMA を足しただけの明示 Tx（`schema_added` のみ）で、修飾名 `schema.name` の SCHEMA 解決に使う共有
+    /// write txn を返す（Issue #3748。SQL-80・TABLE-27 のポインタ）。確定済みカタログは同じ Tx で足した SCHEMA を
+    /// 知らず、修飾名が `3F000` になって autocommit で先に作った世界と食い違うため。それ以外の Tx は `None`
+    /// （従来どおり確定済みカタログ。削除・改名・要素つき作成の Tx は許可ゲートが先に閉じる）。
+    /// 未修飾名の `search_path` 解決の読み取り源は変えない（受け皿は #3749。新しい SCHEMA は空で単一 writer のため結果が同じ）。
+    pub(crate) fn schema_added_writer<'t>(
+        txn: &'t crate::sql::transaction::SessionTransaction<'_>,
+    ) -> Result<Option<&'t redb::WriteTransaction>, crate::sql::allowlist::SqlSurfaceError> {
+        if txn.status() != crate::sql::transaction::TransactionStatus::InTransaction
+            || !txn.ddl_schema_added()
+            || txn.ddl_schema_reshaped()
+        {
+            return Ok(None);
+        }
+        match txn.read_source()? {
+            crate::sql::transaction::TxnReadSource::Writer(w) => Ok(Some(w)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::schema_resolver_for`] の、`writer` があればその共有 write txn から SCHEMA の ID と USAGE を引く版
+    /// （Issue #3748。[`Self::schema_added_writer`] が返す値を渡す）。自テナントのキーだけを引くため、他テナントの
+    /// 同名 SCHEMA へは解決されず、不在と同じ `None` になる（存在のオラクルにならない）。
+    pub(crate) fn schema_resolver_for_src<'a>(
+        &'a self,
+        ctx: &'a PolicyContext,
+        session: &'a crate::sql::mode::SessionState,
+        writer: Option<&'a redb::WriteTransaction>,
+    ) -> impl Fn(&str) -> Result<Option<u64>, crate::sql::allowlist::SqlSurfaceError> + 'a {
+        move |schema: &str| {
+            let Some(w) = writer else {
+                return self.schema_resolver_for(ctx, session)(schema);
+            };
+            let tenant = ctx.tenant_id();
+            let id = crate::catalog::namespace::schema_id_in_txn(w, tenant, schema)
+                .map_err(crate::catalog::table_lookup_error)?;
+            if let Some(id) = id {
+                crate::sql::schema_privilege::check_schema_usage(session, &|role| {
+                    crate::catalog::privilege::schema_privileges_in_txn(w, tenant, id, &[role])
+                        .map_err(crate::catalog::table_lookup_error)
+                })?;
+            }
+            Ok(id)
+        }
+    }
+
     /// 解決済みの SCHEMA `schema_id` への USAGE を検査する（解決器・Bind の再検査・`search_path` の probe が
     /// 共有する唯一の呼び出し点）。
     pub(crate) fn check_schema_usage_for(
@@ -7519,7 +7565,7 @@ impl EngineCore {
         if txn.has_ddl()
             && !txn.has_guarded_ddl()
             && !txn.ddl_removed()
-            && !txn.ddl_schema_changed()
+            && !txn.ddl_schema_reshaped()
         {
             txn.write_txn()
         } else {
@@ -9567,7 +9613,16 @@ impl EngineCore {
         // parse が同じ（解決済みの）トークン列を見るよう、最初に行う。
         // 明示 Tx の再 Parse（`read_snap` あり）は、`BEGIN` 時点のスナップショットで SCHEMA を解決する
         // （live の最新カタログで引くと、BEGIN 後の RENAME・DROP SCHEMA と食い違う。Issue #3197）。
-        let probe_src = path.as_ref().and_then(|p| p.path_src);
+        // Issue #3748: 空の SCHEMA を足しただけの Tx は、修飾名の SCHEMA 解決を共有 write txn から行う
+        // （未修飾名の `search_path` の読み取り源 `path_src` は変えない）。
+        let qualified_writer = path
+            .as_ref()
+            .and_then(|p| p.overlay_probe)
+            .and_then(|o| o.qualified_schema_writer());
+        let probe_src = match qualified_writer {
+            Some(w) => Some(PathSnap::Writer(w)),
+            None => path.as_ref().and_then(|p| p.path_src),
+        };
         // 修飾名の SCHEMA 解決（`Writer`）と、続く `search_path` の解決で、SCHEMAS 等の内部表の存在確認を 1 回に
         // 共有するこの Parse ローカルのキャッシュ（Issue #3706）。Parse の間に write txn への書き込みは無い。
         let table_existence = crate::storage::read_source::TableExistenceCache::default();
@@ -11929,7 +11984,8 @@ impl EngineCore {
                     crate::sql::lock_table::validate_lock_structure_unresolved(&tokens)?;
                     return Err(crate::sql::allowlist::SqlSurfaceError::NoActiveSqlTransaction);
                 }
-                let resolver = self.schema_resolver_for(ctx, session);
+                let resolver =
+                    self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
                 // 明示トランザクションの writer 取得前は、読み取り文の検証・ビュー展開を
                 // `BEGIN` 時点のスナップショットのカタログで行う（Issue #2403）。
                 // 共有 write txn に未 commit の変更がある間（DDL 後など）は、未修飾名の型・SCHEMA の存在判定も
@@ -20438,7 +20494,7 @@ impl EngineCore {
         if let Some(plan) = self.begin_copy_temp(ctx, session, Some(&mut *txn), sql)? {
             return Ok(plan);
         }
-        let resolver = self.schema_resolver_for(ctx, session);
+        let resolver = self.schema_resolver_for_src(ctx, session, Self::schema_added_writer(txn)?);
         // 未修飾名の解決は修飾名の解決より前（明示修飾 `public.t` を再解決しない。Issue #3196）。
         let copy_tokens = {
             let snap = if txn.status() == crate::sql::transaction::TransactionStatus::InTransaction
@@ -20466,6 +20522,8 @@ impl EngineCore {
                 },
             )?
         };
+        // write txn を借りる解決器をここで手放す（以降の `txn` の可変借用と重ねない。Issue #3748）。
+        drop(resolver);
         // `COPY FROM`（書き込み）の検証・schema lookup は読み取りではないので読み取り集合へ記録しない
         // （記録すると write-only の COPY が先行 read 扱いになり、BEGIN 後の可視 commit で `40001` に
         // なる。#2405。`LOCK TABLE` の存在確認・INSERT の writer 先取りと同じ扱い）。関数末尾まで有効。
