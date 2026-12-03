@@ -2951,13 +2951,6 @@ enum ExplainReadSource<'a> {
     Writer(&'a redb::WriteTransaction),
 }
 
-/// DDL を積んだ Tx で、結線していない形の `EXPLAIN` を拒否する固定文言の `0A000`（Issue #3550。受け皿は #3533）。
-fn explain_after_ddl_unsupported() -> crate::sql::allowlist::SqlSurfaceError {
-    crate::sql::allowlist::SqlSurfaceError::transaction_feature_not_supported(
-        "this statement is not supported after DDL inside a transaction block yet",
-    )
-}
-
 /// 再帰 CTE の計画入力（アンカー項の結果列・基底表のスキーマ・JOIN 上限。Issue #2976）。
 type RecursivePlanInputs = (
     Vec<crate::sql::exec::ColumnMeta>,
@@ -13912,6 +13905,7 @@ impl EngineCore {
         skip_vector_literal_validation: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<Vec<crate::sql::exec::ColumnMeta>, crate::sql::allowlist::SqlSurfaceError> {
         let (anchor_columns, schemas, join_limits) = self.recursive_cte_plan_inputs(
             session,
@@ -13919,6 +13913,7 @@ impl EngineCore {
             skip_vector_literal_validation,
             limits,
             snap,
+            writer,
         )?;
         crate::sql::recursive_eval::describe(
             validated,
@@ -13940,6 +13935,7 @@ impl EngineCore {
         skip_vector_literal_validation: &crate::sql::parser::LiteralSkip,
         limits: &crate::result_limits::ResultLimits,
         snap: Option<&redb::ReadTransaction>,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<RecursivePlanInputs, crate::sql::allowlist::SqlSurfaceError> {
         // 定数アンカーの `current_schema()` 系は、通常の定数 SELECT が張る検索パスのスコープ外で実行
         // されるため未対応（Execute の実行本体の前提）。Describe と Execute が同じ `0A000` になるよう
@@ -13955,20 +13951,22 @@ impl EngineCore {
         }
         let anchor_parsed = ParsedSql::Statement((*validated.anchor).clone());
         let anchor_columns = self
-            .describe_parsed_in_session_snap(
+            .describe_parsed_in_session_src(
                 session,
                 &anchor_parsed,
                 skip_vector_literal_validation,
                 &[],
                 limits,
                 snap,
+                None,
+                writer,
             )?
             .ok_or_else(|| crate::sql::allowlist::SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
         let mut table_names = Vec::new();
         recursive_cte_tables(validated, &mut table_names);
-        let schemas = self.describe_table_schemas(snap, None, &table_names)?;
+        let schemas = self.describe_table_schemas(snap, writer, &table_names)?;
         let join_limits = crate::sql::join::JoinLimits::from_settings(
             self.group_by_limits,
             self.join_limits,
@@ -14168,6 +14166,7 @@ impl EngineCore {
                 ) => true,
                 // Issue #3695: matview の葉（本文を導出しない）と、集計 SELECT に窓関数をかける経路（本文は集計文）。
                 // 評価後射影形ビュー・具体化 CTE・関数呼び出し FROM・再帰 CTE は従来どおり拒否（fail-closed）。
+                // Issue #3776: 具体化 CTE（本文が `Scan`・`Aggregate`・`RecursiveCte`）も write txn から導出する。
                 ParsedSql::Statement(Statement::BufferedView(v)) => matches!(
                     (v.origin, v.body.as_ref()),
                     (
@@ -14176,8 +14175,12 @@ impl EngineCore {
                     ) | (
                         crate::sql::allowlist::BufferedOrigin::GroupedWindow,
                         Statement::Aggregate(_)
+                    ) | (
+                        crate::sql::allowlist::BufferedOrigin::MaterializedCte,
+                        Statement::Scan(_) | Statement::Aggregate(_) | Statement::RecursiveCte(_)
                     )
                 ),
+                ParsedSql::Statement(Statement::RecursiveCte(_)) => true,
                 _ => false,
             };
             if !wired {
@@ -14776,6 +14779,7 @@ impl EngineCore {
                     skip_vector_literal_validation,
                     limits,
                     snap,
+                    writer,
                 )?;
                 Ok(Some(columns))
             }
@@ -14797,7 +14801,8 @@ impl EngineCore {
                 // Issue #3695: write txn から読む束縛では、窓関数の内側の集計文（`GroupedWindow`）も同じ write txn で
                 // 束縛する（同じ Tx で作った表・追加した列を見る）。matview の葉（`View`）は本文を導出しない。
                 let body_writer = match validated.origin {
-                    crate::sql::allowlist::BufferedOrigin::GroupedWindow => writer,
+                    crate::sql::allowlist::BufferedOrigin::GroupedWindow
+                    | crate::sql::allowlist::BufferedOrigin::MaterializedCte => writer,
                     _ => None,
                 };
                 let body_columns = self.describe_parsed_in_session_src(
@@ -16147,6 +16152,7 @@ impl EngineCore {
                     &crate::sql::parser::LiteralSkip::NONE,
                     &limits,
                     read_txn.snapshot(),
+                    None,
                 )?;
                 // 重複除去版（`UNION`）はアンカー候補へ結果行数上限を適用しない（捨てる重複は行数に
                 // 数えない契約。上限は重複除去後に `recursive_eval::execute` が判定する）。候補生成は
@@ -18453,9 +18459,9 @@ impl EngineCore {
         match src {
             ExplainReadSource::Committed => {
                 let read_txn = self.begin_read_txn()?;
-                self.run_cte_explain_in(validated, session, &read_txn)
+                self.run_cte_explain_in(validated, session, &read_txn, None)
             }
-            ExplainReadSource::Writer(w) => self.run_cte_explain_in(validated, session, w),
+            ExplainReadSource::Writer(w) => self.run_cte_explain_in(validated, session, w, Some(w)),
         }
     }
 
@@ -18465,6 +18471,7 @@ impl EngineCore {
         validated: &crate::sql::allowlist::ValidatedCteExplain,
         session: &crate::sql::mode::SessionState,
         read_txn: &R,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::CteExplainMain;
         use crate::sql::cte_explain::CteMainShape;
@@ -18507,13 +18514,14 @@ impl EngineCore {
                     shape,
                 )
             }
-            // 具体化経路・再帰 CTE（Issue #2976）。本文の結果列の導出が確定済みスナップショットを要するため、
-            // 確定済みスナップショット以外の読み取り源（DDL を積んだ Tx の write txn）では `0A000`（受け皿は #3533）。
+            // 具体化経路・再帰 CTE（Issue #2976）。DDL を積んだ Tx（Issue #3776）は共有 write txn から
+            // 本文の結果列・走査分類を導出する（確定済みスナップショットは開かない）。
             CteExplainMain::Buffered(view) => {
-                if read_txn.snapshot().is_none() {
-                    return Err(explain_after_ddl_unsupported());
-                }
-                return self.run_buffered_cte_explain(validated.source, view, session);
+                let src = match writer {
+                    Some(w) => ExplainReadSource::Writer(w),
+                    None => ExplainReadSource::Committed,
+                };
+                return self.run_buffered_cte_explain(validated.source, view, session, src);
             }
         };
         let node = crate::sql::cte_explain::cte_inline_tree(
@@ -18590,21 +18598,44 @@ impl EngineCore {
         source: crate::sql::allowlist::CteExplainSource,
         view: &crate::sql::allowlist::ValidatedBufferedView,
         session: &crate::sql::mode::SessionState,
+        src: ExplainReadSource<'_>,
+    ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
+        match src {
+            ExplainReadSource::Committed => {
+                let read_txn = self.begin_read_txn()?;
+                self.run_buffered_cte_explain_in(source, view, session, &read_txn, None)
+            }
+            ExplainReadSource::Writer(w) => {
+                self.run_buffered_cte_explain_in(source, view, session, w, Some(w))
+            }
+        }
+    }
+
+    /// [`Self::run_buffered_cte_explain`] の本体（読み取り源に対してジェネリック。Issue #3776）。
+    /// `writer` が `Some` のときは、結果列の導出を共有 write txn から行う（`read_txn` と同じ write txn）。
+    fn run_buffered_cte_explain_in<R: crate::storage::read_source::ReadSource>(
+        &self,
+        source: crate::sql::allowlist::CteExplainSource,
+        view: &crate::sql::allowlist::ValidatedBufferedView,
+        session: &crate::sql::mode::SessionState,
+        read_txn: &R,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::SqlOutcome, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::{SqlSurfaceError, Statement};
         use crate::sql::cte_explain as ce;
         let limits = self.explain_limits();
         Self::check_buffered_outer_limit(view, &limits)?;
-        let read_txn = self.begin_read_txn()?;
-        check_buffered_view_collations(&read_txn, view)?;
+        check_buffered_view_collations(read_txn, view)?;
         let body_columns = self
-            .describe_parsed_in_session_snap(
+            .describe_parsed_in_session_src(
                 session,
                 &ParsedSql::Statement((*view.body).clone()),
                 &crate::sql::parser::LiteralSkip::NONE,
                 &[],
                 &limits,
-                Some(&read_txn),
+                read_txn.snapshot(),
+                None,
+                writer,
             )?
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
@@ -18613,17 +18644,17 @@ impl EngineCore {
         let layer = plan.explain_layer_shape(view)?;
         let body = match &*view.body {
             Statement::Scan(v) => {
-                let (lines, shape) = self.scan_lines_and_shape(&read_txn, session, v)?;
+                let (lines, shape) = self.scan_lines_and_shape(read_txn, session, v)?;
                 let tree = ce::main_shape_tree(&shape, lines).map_err(Self::explain_tree_error)?;
                 ce::cte_materialized_node(source, tree).map_err(Self::explain_tree_error)?
             }
             Statement::Aggregate(v) => {
-                let (lines, shape) = self.aggregate_lines_and_shape(&read_txn, session, v)?;
+                let (lines, shape) = self.aggregate_lines_and_shape(read_txn, session, v)?;
                 let tree = ce::main_shape_tree(&shape, lines).map_err(Self::explain_tree_error)?;
                 ce::cte_materialized_node(source, tree).map_err(Self::explain_tree_error)?
             }
             Statement::RecursiveCte(v) => {
-                self.recursive_cte_explain_node(source, &read_txn, session, v, &limits)?
+                self.recursive_cte_explain_node(source, read_txn, writer, session, v, &limits)?
             }
             _ => {
                 return Err(SqlSurfaceError::unsupported(
@@ -18638,10 +18669,11 @@ impl EngineCore {
     /// 再帰 CTE の `cte` 節（`recursive_union` の下にアンカー項と再帰項）。計画は非 EXPLAIN の Describe と
     /// 同じ [`Self::recursive_cte_plan_inputs`]・`recursive_eval` の計画を通すので、アンカー・再帰項の
     /// 束縛と列整合のエラーは一致する。アンカー項は実行せず、各枝の走査分類だけを段にする。
-    fn recursive_cte_explain_node(
+    fn recursive_cte_explain_node<R: crate::storage::read_source::ReadSource>(
         &self,
         source: crate::sql::allowlist::CteExplainSource,
-        read_txn: &redb::ReadTransaction,
+        read_txn: &R,
+        writer: Option<&redb::WriteTransaction>,
         session: &crate::sql::mode::SessionState,
         v: &crate::sql::allowlist::ValidatedRecursiveCte,
         limits: &crate::result_limits::ResultLimits,
@@ -18651,7 +18683,8 @@ impl EngineCore {
             v,
             &crate::sql::parser::LiteralSkip::NONE,
             limits,
-            Some(read_txn),
+            read_txn.snapshot(),
+            writer,
         )?;
         let explained = crate::sql::recursive_eval::explain(
             v,
@@ -18677,11 +18710,11 @@ impl EngineCore {
     /// 入れ子の検証済み文（再帰 CTE のアンカー項）から段の木を返す。既存の各 `EXPLAIN` の行生成部を
     /// 呼ぶだけで、第 2 の分類実装を持たない。対応は `Scan`・`Aggregate`・CTE 入力を持たない `Join`・
     /// `SetOperation`・`FROM` なし定数式で、それ以外は固定文の `42601`（fail-closed）。
-    fn explain_node_for_statement(
+    fn explain_node_for_statement<R: crate::storage::read_source::ReadSource>(
         &self,
         stmt: &crate::sql::allowlist::Statement,
         session: &crate::sql::mode::SessionState,
-        read_txn: &redb::ReadTransaction,
+        read_txn: &R,
     ) -> Result<crate::sql::explain_tree::ExplainNode, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::{SqlSurfaceError, Statement};
         match stmt {
@@ -18710,7 +18743,7 @@ impl EngineCore {
             Statement::Join(v) if v.cte_inputs.is_none() => {
                 let names = crate::sql::join::collect_join_tables(v);
                 let schemas = table_schemas_in(read_txn, &names)?;
-                self.join_explain_node(read_txn, &schemas, v, session)
+                self.join_explain_node(read_txn, &schemas, v, session, None)
             }
             Statement::SetOperation(v)
                 if crate::sql::allowlist::set_tree_has_unrendered_explain_shape(&v.tree) =>
@@ -18922,16 +18955,12 @@ impl EngineCore {
         let node = match src {
             ExplainReadSource::Committed => {
                 let (read_txn, schemas) = self.read_txn_with_schemas(&names)?;
-                self.join_explain_node(&read_txn, &schemas, validated, session)?
+                self.join_explain_node(&read_txn, &schemas, validated, session, None)?
             }
             ExplainReadSource::Writer(w) => {
-                // CTE・派生表を入力にする JOIN は、本文の結果列の導出が確定済みスナップショットを要するため、
-                // DDL を積んだ Tx では `0A000`（受け皿は #3533）。
-                if validated.cte_inputs.is_some() {
-                    return Err(explain_after_ddl_unsupported());
-                }
+                // CTE・派生表を入力にする JOIN も、slot の結果列を共有 write txn から導出する（Issue #3776）。
                 let schemas = table_schemas_in(w, &names)?;
-                self.join_explain_node(w, &schemas, validated, session)?
+                self.join_explain_node(w, &schemas, validated, session, Some(w))?
             }
         };
         Ok(crate::sql::SqlOutcome::Explain(node.into_query_result()))
@@ -18949,6 +18978,7 @@ impl EngineCore {
         base_schemas: &std::collections::HashMap<String, crate::catalog::TableSchema>,
         validated: &crate::sql::allowlist::ValidatedJoin,
         session: &crate::sql::mode::SessionState,
+        writer: Option<&redb::WriteTransaction>,
     ) -> Result<crate::sql::explain_tree::ExplainNode, crate::sql::allowlist::SqlSurfaceError> {
         use crate::sql::allowlist::SqlSurfaceError;
         let limits = crate::sql::join::JoinLimits::from_settings(
@@ -18975,13 +19005,9 @@ impl EngineCore {
                     *k,
                     &crate::sql::parser::LiteralSkip::NONE,
                     &self.explain_limits(),
-                    // 確定済みスナップショット以外の読み取り源は fail-closed（呼び出し元が先に拒否する）。
-                    Some(
-                        read_txn
-                            .snapshot()
-                            .ok_or_else(explain_after_ddl_unsupported)?,
-                    ),
-                    None,
+                    // 読み取り源が write txn のときは `snapshot()` が `None` で、導出は `writer` から行う（V4）。
+                    read_txn.snapshot(),
+                    writer,
                 )?;
                 let (schema, id_columns) = crate::sql::join::cte_schema(rel.table(), &cols)?;
                 schemas.insert(rel.table().to_string(), schema);
