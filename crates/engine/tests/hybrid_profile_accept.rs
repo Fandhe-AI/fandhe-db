@@ -1,27 +1,15 @@
-//! `benches/harness/hybrid_profile.rs`（Issue #356。hybrid_rrf クエリの段別内訳
-//! プロファイル切り分け。親 Issue #355・SEARCH-1・SEARCH-3 関連ポインタ）の
-//! 回帰テスト。
+//! `benches/harness/hybrid_profile.rs`（hybrid_rrf クエリの段別内訳プロファイル）の回帰テスト。
 //!
-//! `hybrid_profile_bench.rs` は時間依存のためこのテストからは実行しない
-//! （`tests/hybrid_latency_accept.rs` と同様、実測タイマー・env・実ストレージに
-//! 依存しない時間非依存の契約のみを `#[path]` で取り込み `cargo test`
-//! 〔`make ci` 対象〕で検証する）。
+//! `hybrid_profile_bench.rs` は時間依存のためここでは実行せず、実測タイマー・env・実ストレージに
+//! 依存しない契約のみを `#[path]` で取り込み `cargo test`（`make ci` 対象）で検証する
+//! （`tests/hybrid_latency_accept.rs` と同様。`harness/hybrid_profile.rs` 自体に
+//! `#[cfg(test)] mod tests` を置かない理由も同ファイル冒頭コメントと同一）。
 //!
-//! `harness/hybrid_profile.rs` 自体に `#[cfg(test)] mod tests` を置かない理由は
-//! `tests/hybrid_latency_accept.rs` 冒頭コメントと同一（`harness/*.rs` は
-//! `#[path]` 経由で bench クレートと本テストクレートの双方に取り込まれ、bench
-//! コンパイル時は `#[test]` 項目が丸ごと除去されるため `use super::*;` が
-//! unused import になる）。
-//!
-//! Issue #387 PR #416 codex-review P2 指摘対応（2 巡目）: `harness::hybrid_profile`
-//! モジュール自体は既定 feature でもコンパイルされる（`benches/harness/mod.rs`
-//! 参照）。`engine::hybrid::sparse_refetch_observed`（非既定 feature
-//! `bench-internals` 限定）に依存する [`sparse_refetch_schedule`] とその import・
-//! 依存テストのみを同 feature の背後に個別に置き、コーパス生成・SQL 文組み立て・
-//! tokenize 複製・`refuse_under_github_actions` 等の時間非依存テストは
-//! `cargo test -p fandhe-db-engine`（feature 無指定）でも実行される（1 巡目の対応では
-//! ファイル全体を `#![cfg(...)]` で覆っていたため、これらの既存テストまで既定
-//! feature で 0 件になっていた）。
+//! `harness::hybrid_profile` は既定 feature でもコンパイルされる（`benches/harness/mod.rs`）。
+//! `engine::hybrid::sparse_refetch_observed`（非既定 feature `bench-internals` 限定）に依存する
+//! [`sparse_refetch_schedule`] とその import・依存テストのみを同 feature の背後に置き、
+//! コーパス生成・SQL 文組み立て・tokenize 複製・`refuse_under_github_actions` 等の時間非依存
+//! テストは `cargo test -p fandhe-db-engine`（feature 無指定）でも実行される。
 
 #[allow(dead_code)]
 #[path = "../benches/harness/mod.rs"]

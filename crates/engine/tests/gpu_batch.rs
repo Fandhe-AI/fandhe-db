@@ -517,7 +517,7 @@ fn multi_query_fixture(
 
 /// [`multi_query_fixture`] と同じだが、クエリ成分だけを
 /// `Xorshift32::next_f32_f16_round_trippable` で生成し、f16 へ厳密往復
-/// できる値に限定する（PR #591 レビュー P2 指摘対応）。行は対象外のまま
+/// できる値に限定する。行は対象外のまま
 /// （`gpu_batch.rs::select_dot_shader` の `query_has_precision_loss` ガード
 /// はクエリのみを母数にするため。`docs/design/gpu-batch-f16-arith.md` §3
 /// 参照）。`f16_arith_dot_shader` モジュールの成功経路テスト（既定選択で
@@ -711,25 +711,16 @@ fn gpu_backend_mixed_tenant_batch_has_no_cross_tenant_leak_when_gpu_available() 
     assert_eq!(hits0, hits2);
 }
 
-/// `plan_query_tile` の既定予算（`GPU_SCORE_BUFFER_BUDGET_BYTES` = 32MiB）は
-/// 通常のデバイス上では 1 タイル分の行がすべて 1 チャンクに収まってしまい
-/// （タイル幅 16・dim=131 なら約 49 万行まで無分割）、`gpu_backend_multi_tile_
-/// matches_cpu_oracle_when_gpu_available`（300 行）が検証できているのは
-/// クエリタイル分割だけで、行チャンク分割（複数チャンクにまたがるスコア
-/// 配置・`TopKSelector` への累積）は通っていなかった（Issue #532 codex-review
-/// P2 指摘対応）。`batch_search_with_row_budget_for_tests`（`bench-internals`
-/// feature 限定。`gpu_batch.rs::GpuBatchBackend` 実装参照）で意図的に小さい
-/// 予算を注入し、23 行を 4 行ずつのチャンク（6 チャンク目は端数の 3 行）へ
-/// 分割させたうえで、CPU オラクルと id 集合一致・スコア相対誤差 1e-3 以内で
-/// 一致することを確認する。この呼び出しは `force_full_readback: false`
-/// 相当（`batch_search_with_row_budget_for_tests` は既定経路のまま予算だけ
-/// を上書きする）だが、23 行程度では通常 Top-k パイプラインの `k_out` 予算
-/// でも 1 チャンクに収まってしまうため、あえて全量 readback 経路の端数
-/// チャンク分割を踏む唯一の手段として残す（`bench_search_with_row_budget_
-/// for_tests` は Top-k 経路には影響しない `budget_bytes` のみを注入する
-/// ため、既定で Top-k パイプラインが有効な環境では実際には Top-k 経路が
-/// 選ばれる可能性があるが、その場合でも CPU オラクルとの一致という
-/// アサーション自体は変わらず有効である）。
+/// `plan_query_tile` の既定予算（`GPU_SCORE_BUFFER_BUDGET_BYTES` = 32MiB）では通常 1 タイル分の
+/// 行が 1 チャンクに収まる（タイル幅 16・dim=131 なら約 49 万行まで無分割）ため、
+/// 行チャンク分割（複数チャンクにまたがるスコア配置・`TopKSelector` への累積）は
+/// クエリタイル分割のテスト（300 行）では通らない。
+/// `batch_search_with_row_budget_for_tests`（`bench-internals` feature 限定）で小さい予算を
+/// 注入し、23 行を 4 行ずつのチャンク（6 チャンク目は端数の 3 行）へ分割したうえで、
+/// CPU オラクルと id 集合一致・スコア相対誤差 1e-3 以内で一致することを確認する。
+/// 23 行程度では通常 Top-k パイプラインの `k_out` 予算でも 1 チャンクに収まるため、
+/// 全量 readback 経路の端数チャンク分割を踏む唯一の手段として残す（予算のみを上書きするので、
+/// Top-k 有効な環境では Top-k 経路が選ばれうるが、CPU オラクルとの一致という検証は変わらない）。
 #[cfg(feature = "bench-internals")]
 #[test]
 fn gpu_backend_fractional_row_chunk_matches_cpu_oracle_when_gpu_available() {
@@ -854,16 +845,12 @@ fn gpu_backend_partial_topk_fractional_row_chunk_matches_cpu_oracle_when_gpu_ava
         })
         .collect();
 
-    // 小さい budget_bytes を注入し、部分 Top-k 経路が使われる場合は
-    // 複数チャンクへ分割されることを狙う（Top-k パイプライン非対応環境
-    // では自動的に全量 readback 経路へ縮退するが、その場合も本テストの
-    // 「CPU オラクルと一致する」というアサーション自体は変わらず有効）。
-    // codex 指摘対応（PR #578）: width=5・k_out=6 のとき
-    // `plan_partial_topk_chunk_rows` の 1 ワークグループぶん出力バイト数は
-    // 240 バイトであり、旧 budget_bytes=512 では chunk_rows が row_count
-    // （40）を上回ってしまい全行が 1 チャンクに収まっていた（チャンク間
-    // マージ・端数処理を検証できていなかった）。budget_bytes=300 では
-    // chunk_rows=15 となり 40 行が 3 チャンクへ分割される。
+    // 小さい budget_bytes を注入し、部分 Top-k 経路が使われる場合は複数チャンクへ
+    // 分割されることを狙う（非対応環境では全量 readback 経路へ縮退するが、CPU オラクルと
+    // 一致するという検証は変わらず有効）。width=5・k_out=6 のとき
+    // `plan_partial_topk_chunk_rows` の 1 ワークグループぶん出力は 240 バイトで、
+    // budget_bytes=512 だと chunk_rows が row_count（40）以上になり 1 チャンクに収まる。
+    // budget_bytes=300 なら chunk_rows=15 で 40 行が 3 チャンクへ分割される。
     let tiny_budget_bytes = 300;
     let stats_before = backend.stats();
     let hits = backend
@@ -1206,7 +1193,7 @@ mod topk_readback_bit_identity {
         assert_eq!(default_hits.len(), 1);
         assert!(!default_hits[0].hits.is_empty());
 
-        // codex 指摘対応（PR #578）: 既定経路を 1 回呼んで空でないことを
+        // 既定経路を 1 回呼んで空でないことを
         // 確認するだけでは、f32 専用の内積処理を含む新パイプラインの選出・
         // スコアが誤っていても検出できない。強制全量 readback 経路
         // （`GpuF32ContrastBackend::batch_search_with_options_for_tests`）を
@@ -1467,8 +1454,7 @@ mod f16_arith_dot_shader {
         let row_count = 40;
         let dim = 128;
         // 全成分 200.0 の行 × 全成分 200.0 のクエリ:
-        // row_max_abs * query_max_abs * GPU_F16_ACC_BLOCK(1・PR #591 レビュー
-        // P1 指摘対応で 8 から変更) = 200*200*1 = 40000
+        // row_max_abs * query_max_abs * GPU_F16_ACC_BLOCK(1) = 200*200*1 = 40000
         // > F16_ARITH_PARTIAL_SUM_LIMIT(32768) のためガードが unpack へ倒す。
         let fx = Fixture {
             ids: (1..=row_count as u64).collect(),
@@ -1562,7 +1548,7 @@ mod f16_arith_dot_shader {
     /// 丸め」節の反例と同型）に、自動選択（`select_dot_shader`）が
     /// `has_precision_loss` ガードにより unpack 版へ縮退することを、
     /// オーバーフローガード（[`f16_arith_overflow_guard_falls_back_to_unpack`]）
-    /// とは独立に確認する（PR #591 レビュー P2 指摘対応: `multi_query_fixture`
+    /// とは独立に確認する（`multi_query_fixture`
     /// の乱数クエリは丸めを含みうるため成功経路テストからは分離し、丸めを
     /// 意図的に含む最小フィクスチャで縮退確認専用に使う）。強制
     /// `F16Arith` はガード不成立のため `Err` を返すこと（fail-closed）も

@@ -20,7 +20,7 @@ use engine::kernel::{CpuScalarProvider, SearchInput};
 use engine::sparse::SparseIndex;
 
 /// `build_corpus` の 5 件（密ランク 1〜5、`k_const=60.0`）で id=3 を対象に使う
-/// テストが使う加点量（codex-review P1 2 回目指摘の回帰対応）。
+/// テストが使う加点量。
 ///
 /// この合成コーパスは真の 1 位（id=1・密ランク 1）と対象ドキュメント（id=3・
 /// 密ランク 3）のスコア差が `1/61 - 1/63 ≈ 0.00052` しかなく、`hybrid.rs` の
