@@ -80,6 +80,20 @@ impl EngineCore {
             .unwrap_or(self.ledger_mode)
     }
 
+    /// 事前 3 段の表スキーマの読み取り源。`Some(w)`（DDL 済みの Tx）は共有 write txn から読み、同じ Tx で作った表・
+    /// 足した列・変えた型を解決する。`None` は従来どおり確定済みカタログ（新しい read txn。DDL なしの Tx・
+    /// autocommit・Describe）。どちらも行識別方式のゲートとエラーの写像は同じ。世代キャッシュは経由しない（V4。Issue #3967）。
+    fn dm_cte_table_schema(
+        &self,
+        ddl_writer: Option<&redb::WriteTransaction>,
+        table: &str,
+    ) -> Result<crate::catalog::TableSchema, SqlSurfaceError> {
+        match ddl_writer {
+            Some(w) => self.dml_table_schema(&WriteTarget::InTxn(w), table),
+            None => self.load_table_schema_for_dml(table),
+        }
+    }
+
     /// 外側処理の事前計画（Describe と Execute が共有）。参照される副文の対象表スキーマで
     /// `RETURNING` を束縛し、その結果列に対して主クエリの外側を束縛する。書き込みは行わない。
     /// 主クエリが副文を読まない形（[`DmMain::Read`]）では外側処理が無いため `None`。
@@ -88,6 +102,7 @@ impl EngineCore {
         session: &SessionState,
         stmt: &ValidatedDataModifyingCte,
         limits: &crate::result_limits::ResultLimits,
+        ddl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<Option<crate::sql::view_buffered::OuterPlan>, SqlSurfaceError> {
         let DmMain::Referenced {
             view_name,
@@ -107,7 +122,7 @@ impl EngineCore {
                 crate::sql::parser::validate_search_limit_with(rows.limit, limits)?;
             }
         }
-        let schema = self.load_table_schema_for_dml(&body.target_table)?;
+        let schema = self.dm_cte_table_schema(ddl_writer, &body.target_table)?;
         // 照合が運ばれずバイト列順で黙って比較される fail-open を作らない（TABLE-28・Issue #2190）。
         if outer.depends_on_order()
             && schema
@@ -144,12 +159,13 @@ impl EngineCore {
         &self,
         session: &SessionState,
         stmt: &ValidatedDataModifyingCte,
+        ddl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<(), SqlSurfaceError> {
         for body in &stmt.dm_ctes {
             if body.returning().is_none() {
                 continue;
             }
-            let schema = self.load_table_schema_for_dml(&body.target_table)?;
+            let schema = self.dm_cte_table_schema(ddl_writer, &body.target_table)?;
             crate::sql::parser::bind_returning_with_udfs(
                 body.returning(),
                 &schema,
@@ -177,15 +193,15 @@ impl EngineCore {
                 .ok_or_else(|| SqlSurfaceError::Internal {
                     detail: "internal error".to_string(),
                 })?;
-            self.prebind_substatement_returning(session, stmt)?;
+            self.prebind_substatement_returning(session, stmt, None)?;
             return Ok(columns);
         }
         let plan = self
-            .plan_data_modifying_outer(session, stmt, limits)?
+            .plan_data_modifying_outer(session, stmt, limits, None)?
             .ok_or_else(|| SqlSurfaceError::Internal {
                 detail: "internal error".to_string(),
             })?;
-        self.prebind_substatement_returning(session, stmt)?;
+        self.prebind_substatement_returning(session, stmt, None)?;
         Ok(plan.columns().to_vec())
     }
 
@@ -229,17 +245,18 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &SessionState,
         body: &DataModifyingCteBody,
+        ddl_writer: Option<&redb::WriteTransaction>,
     ) -> Result<PreResolved, SqlSurfaceError> {
         let target = WriteTarget::InTxn(write_txn);
         match &body.statement {
             DmlStatement::Update(form @ ValidatedUpdateForm::Predicate(_)) => {
-                let schema = self.load_table_schema_for_dml(&body.target_table)?;
+                let schema = self.dm_cte_table_schema(ddl_writer, &body.target_table)?;
                 Ok(PreResolved::Update(
                     self.resolve_predicate_update_subqueries(&target, ctx, session, form, &schema)?,
                 ))
             }
             DmlStatement::Delete(crate::sql::allowlist::DeleteStatement::Predicate(v)) => {
-                let schema = self.load_table_schema_for_dml(&body.target_table)?;
+                let schema = self.dm_cte_table_schema(ddl_writer, &body.target_table)?;
                 Ok(PreResolved::Delete(
                     self.resolve_predicate_delete_subqueries(&target, ctx, session, v, &schema)?,
                 ))
@@ -333,12 +350,16 @@ impl EngineCore {
         ctx: &PolicyContext,
         session: &mut SessionState,
         stmt: &ValidatedDataModifyingCte,
+        txn_has_ddl: bool,
     ) -> Result<(SqlOutcome, Vec<String>), SqlSurfaceError> {
         let limits = self.result_limits;
+        // DDL を積んだ Tx は事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）の
+        // 表スキーマも共有 write txn から読む（Issue #3967）。DDL なしの Tx・autocommit は従来どおり確定済みカタログ。
+        let ddl_writer = txn_has_ddl.then_some(write_txn);
         // 外側の束縛エラー（未知列・曖昧な列・`LIMIT` 範囲・照合）は何かを書く前に確定させる。
-        self.plan_data_modifying_outer(session, stmt, &limits)?;
+        self.plan_data_modifying_outer(session, stmt, &limits, ddl_writer)?;
         // 参照されない副文を含む全副文の `RETURNING` を書き込み・台帳照合より前に束縛する（Issue #3251）。
-        self.prebind_substatement_returning(session, stmt)?;
+        self.prebind_substatement_returning(session, stmt, ddl_writer)?;
         // 順序を保証できない形（参照アクションを持つ表に対する複数副文）は書き込み前に拒否する。
         self.reject_unordered_referential_actions(write_txn, stmt)?;
 
@@ -357,7 +378,9 @@ impl EngineCore {
             let _ledger_scope = SubstatementLedgerScope::enter(self.ledger_mode);
             stmt.dm_ctes
                 .iter()
-                .map(|body| self.pre_resolve_substatement(write_txn, ctx, session, body))
+                .map(|body| {
+                    self.pre_resolve_substatement(write_txn, ctx, session, body, ddl_writer)
+                })
                 .collect::<Result<_, _>>()?
         };
 
@@ -452,4 +475,25 @@ impl EngineCore {
         };
         Ok((SqlOutcome::Query(processed), written))
     }
+}
+
+/// データ変更 CTE の全副文のトリガのイベントのビット和（Issue #3967）。DDL 済みの Tx の事前拒否
+/// （`txn_ddl::check_post_ddl_triggers`）が、副文の対象表と参照アクションで波及する子表のトリガを数えるときに使う。
+/// 表ごとではなく副文の和で数える保守的な判定（拒否が増える側）。`INSERT ... ON CONFLICT DO UPDATE` は UPDATE も足す。
+pub(super) fn data_modifying_cte_trigger_event_bits(stmt: &ValidatedDataModifyingCte) -> u8 {
+    use crate::catalog::trigger::TriggerEvents;
+    use crate::sql::allowlist::OnConflictAction;
+    stmt.dm_ctes.iter().fold(0u8, |acc, body| {
+        acc | match &body.statement {
+            DmlStatement::Insert(v) => {
+                let upsert = matches!(
+                    v.on_conflict.as_ref().map(|c| &c.action),
+                    Some(OnConflictAction::DoUpdate { .. })
+                );
+                TriggerEvents::INSERT | if upsert { TriggerEvents::UPDATE } else { 0 }
+            }
+            DmlStatement::Update(_) => TriggerEvents::UPDATE,
+            DmlStatement::Delete(_) => TriggerEvents::DELETE,
+        }
+    })
 }

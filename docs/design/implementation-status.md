@@ -2721,3 +2721,12 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - `check_post_ddl_statement` の `UpdateFrom`・`DeleteUsing` の腕から一時表の経路の拒否を外し、拡張クエリの版ゲート（`check_prepared_portal_after_ddl_inner`）に、この 2 形の一時表の経路だけを版の食い違いとみなさない除外を足した。一時コアは一時 DB だけを読むため永続カタログの DDL の影響を受けない。設計記録は `explicit-transaction.md` の「#3970 の実装記録」。
 - 新設テストは `sql_t40_up/sql3970_txn_temp_joined_dml.rs`。`sql3718`・`sql3735` の `temp-table-only` の拒否行は受理側へ移した（`tracked:` は view-source 等の残る行に合わせ維持）。
 - 対象外: 一時表の `MERGE`（autocommit でも振り分け対象外。対応しない）、`removed`・`schema_changed`・guarded は #3782・#3700・#3713、`EXPLAIN` 版は #3694・#3777、PG17 実機照合は #3533。
+
+## Issue #3967（DDL 済みの Tx のデータ変更 CTE。簡易クエリのみ。SQL-63・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- DDL 済みの Tx のデータ変更 CTE を簡易クエリで受理する。事前 3 段（外側の事前計画・`RETURNING` の事前束縛・`WHERE` サブクエリの事前解決）の表スキーマを共有 write txn から読み（`ddl_writer`）、DDL なしの Tx・autocommit・Describe は従来どおり確定済みカタログを読む。基準の世界（同じ DDL を autocommit で確定した世界）と結果・SQLSTATE・文言を一致させる。
+- 拡張クエリは `simple_query_only_after_ddl_form` で、副文の対象表・波及先のトリガは `check_post_ddl_triggers` で、固定文言の `0A000` のまま閉じる（許可リストと同じコミット）。
+- 新設テストは `sql3967_txn_data_modifying_cte.rs`（engine）。`sql3717_txn_describe_rejected_forms.rs`（engine・wire-server）の簡易クエリの拒否固定を受理側へ更新した。設計記録は `explicit-transaction.md` の「#3967 の実装記録」。
+- 対象外: 拡張クエリ・トリガの発火の検証は #3691、ビューを読む主クエリは #3769、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。

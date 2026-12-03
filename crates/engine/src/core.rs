@@ -12174,7 +12174,7 @@ impl EngineCore {
         // （暫定の許可リスト。受け皿は #3311）。writer・台帳・採番・カタログへ触れる前に拒否する。
         txn_ddl::check_post_ddl_statement(session, txn, parsed)?;
         // Issue #3546: DDL 済みの Tx のうち、発火を検証していない形（UPDATE ... FROM・
-        // DELETE ... USING・MERGE）のトリガ発火は、書き込みの前に拒否する。
+        // DELETE ... USING・MERGE・データ変更 CTE）のトリガ発火は、書き込みの前に拒否する。
         txn_ddl::check_post_ddl_triggers(ctx.tenant_id(), txn, parsed)?;
 
         // SQL-37（Issue #1586）: 読み取り文は文の開始時刻とトランザクション開始時刻を確定する
@@ -12693,7 +12693,7 @@ impl EngineCore {
                     detail: "internal error".to_string(),
                 })?;
                 let (outcome, written) =
-                    self.execute_data_modifying_cte(write_txn, ctx, session, stmt)?;
+                    self.execute_data_modifying_cte(write_txn, ctx, session, stmt, txn.has_ddl())?;
                 for table in &written {
                     txn.mark_written(ctx.tenant_id(), table);
                 }
