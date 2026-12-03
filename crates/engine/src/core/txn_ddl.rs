@@ -518,8 +518,8 @@ pub(super) fn check_post_ddl_statement(
     // Issue #3315: SCHEMA の DDL を積んだ後は、後続文の `search_path` の解決が確定済みカタログを読むため、
     // SCHEMA の DDL・`SET`/`SHOW` 以外を拒否する（暫定。受け皿は #3311）。
     let schema_changed = txn.ddl_schema_changed();
-    // Issue #3718: 一時表の経路（非永続の振り分け）の `UPDATE ... FROM` は一時コアで実行するため受理しない。
-    // 包みを外す前に判別する（外した後は永続表の文と区別できない）。
+    // 一時表の経路（非永続の振り分け）は、`MERGE`・CTAS では受理しない（`UPDATE ... FROM`・`DELETE ... USING` の
+    // 一時表だけの形は Issue #3970 で受理）。包みを外す前に判別する（外した後は永続表の文と区別できない）。
     let temp_routed = matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent());
     // 一時カタログ・`search_path` の振り分けの包みは中身で判定する（包んだままだと許可対象の文も拒否される）。
     let parsed = parsed.peel_session_route();
@@ -630,17 +630,18 @@ pub(super) fn check_post_ddl_statement(
         }
         // Issue #3718: `UPDATE ... FROM` は、実表だけの形に限り簡易クエリで受理する。束縛（`execute_update_from_in_txn` が
         // 共有 write txn からスキーマを読む）・実行器（source の照合・走査・書き込み）とも write txn を読む。ビュー source・
-        // 一時表の経路は拒否のまま（受け皿は #3691）。UPDATE トリガの発火は受理しておらず、書き込みの前に
+        // 一時表だけの形（非永続の振り分け）は Issue #3970 で受理する（一時コアが一時 DB の上で束縛・実行し、永続カタログの
+        // DDL の影響を受けない。混在・`USING OPERATION_ID` は振り分けの段で拒否済み）。UPDATE トリガの発火は受理しておらず、書き込みの前に
         // `check_post_ddl_triggers` が拒否する（受け皿は #3692）。拡張クエリも Issue #3827 で受理する（Describe は
         // 重ね見で列を導く）。`guarded`・`schema_changed` の Tx は上の分岐で閉じたまま。
         ParsedSql::UpdateFrom(v) => {
-            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3735: `DELETE ... USING` も同じ条件（実表だけ）で受理する。拡張クエリも Issue #3828 で受理し、Describe は
         // 重ね見で列を導く。DELETE のトリガ・CASCADE／SET NULL で波及する子表のトリガは `check_post_ddl_triggers` が
         // 書き込みの前に拒否する（受け皿は #3692）。
         ParsedSql::DeleteUsing(v) => {
-            !removed && !schema_changed && !temp_routed && dml_sources_are_tables(&v.sources)
+            !removed && !schema_changed && dml_sources_are_tables(&v.sources)
         }
         // Issue #3736: `MERGE` は、元が `MergeSource::Table` の形に限り受理する。構文の段では実表とビューを区別できない
         // （単純形ビューも `Table`）ため、実表かどうかの最終判定は `bind_merge_stmt_in_writer`（共有 write txn の
@@ -1087,8 +1088,14 @@ fn check_prepared_portal_after_ddl_inner(
     prepared: Option<&super::PreparedSql>,
     parsed: &ParsedSql,
 ) -> Result<(), SqlSurfaceError> {
+    // Issue #3970: 一時表だけの `UPDATE ... FROM`・`DELETE ... USING` は一時コアが一時 DB だけを読むため、
+    // 版の食い違い（一時表の経路は版を刻まない）とはみなさない。許可リストの判定は Execute 本体にも残る。
     let stale = match prepared {
-        Some(p) => p.catalog_view != txn.catalog_view(),
+        Some(p) => {
+            p.catalog_view != txn.catalog_view()
+                && !(matches!(p.route, super::temp_route::PreparedRoute::Temp(_))
+                    && is_temp_joined_dml(parsed))
+        }
         None => txn.has_ddl(),
     };
     let enforced = check_extended_enforced_after_ddl(session, txn, parsed);
@@ -1121,6 +1128,15 @@ fn check_prepared_portal_after_ddl_inner(
             },
         ),
     }
+}
+
+/// 非永続の振り分けで包まれた `UPDATE ... FROM`・`DELETE ... USING` か（Issue #3970。版ゲートの除外対象）。
+fn is_temp_joined_dml(parsed: &ParsedSql) -> bool {
+    matches!(parsed, ParsedSql::SessionRouted(r) if !r.is_persistent())
+        && matches!(
+            parsed.peel_session_route(),
+            ParsedSql::UpdateFrom(_) | ParsedSql::DeleteUsing(_)
+        )
 }
 
 /// `ALTER TABLE` が追加する SERIAL・IDENTITY 列の名前（単独・複数アクション。Issue #3741）。

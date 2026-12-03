@@ -2713,3 +2713,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 共有の述語 `post_ddl_materialized_cte_allowed` で、DDL 済みの Tx の具体化 CTE・再帰 CTE の素の `SELECT`・`EXPLAIN`・`EXPLAIN ANALYZE` と、CTE／派生表を入力にする JOIN の `EXPLAIN [ANALYZE]` を受理する。結果列の導出・走査分類は共有 write txn から読む。ビュー・matview・`removed`・`schema_changed`・guarded と、これらの形の `EXPLAIN (VERBOSE)` は固定文言の `0A000` のまま。
 - 新設テストは `sql3776_txn_explain_cte.rs`（engine）・`sql3776_txn_explain_cte.rs`（wire-server）。設計記録は `explicit-transaction.md` の「#3776 の実装記録」。
 - 対象外: VERBOSE と PG17 照合は #3694、ビュー・matview は #3769、`removed`・`schema_changed`・guarded は #3693・#3700・#3713。
+
+## Issue #3970（DDL 済みの Tx での一時表だけの `UPDATE ... FROM`・`DELETE ... USING`。SQL-53・SQL-80 のポインタ。親 #3691）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- `check_post_ddl_statement` の `UpdateFrom`・`DeleteUsing` の腕から一時表の経路の拒否を外し、拡張クエリの版ゲート（`check_prepared_portal_after_ddl_inner`）に、この 2 形の一時表の経路だけを版の食い違いとみなさない除外を足した。一時コアは一時 DB だけを読むため永続カタログの DDL の影響を受けない。設計記録は `explicit-transaction.md` の「#3970 の実装記録」。
+- 新設テストは `sql_t40_up/sql3970_txn_temp_joined_dml.rs`。`sql3718`・`sql3735` の `temp-table-only` の拒否行は受理側へ移した（`tracked:` は view-source 等の残る行に合わせ維持）。
+- 対象外: 一時表の `MERGE`（autocommit でも振り分け対象外。対応しない）、`removed`・`schema_changed`・guarded は #3782・#3700・#3713、`EXPLAIN` 版は #3694・#3777、PG17 実機照合は #3533。
