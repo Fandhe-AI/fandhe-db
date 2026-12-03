@@ -4162,3 +4162,14 @@ PG17 は Bind で引数の型を Parse 時の OID に固定したまま再計画
 - **結合テストの不変**: 撤去の前後で `sql_t40_up` の `sql3718`・`sql3735`・`sql3736`・`sql3737`・`sql3770`・`sql3771`・`sql3772`・`sql80_txn_table_ddl` と、`sql3968`・`sql3979`〜`sql3982`、`wire_proto` の対応する束ねを流し、結果が変わらない。
 - **突合**: `scripts/check_issue_closeout.sh 3692` の結果は `implementation-status.md` の #3983 の節に記録する。
 - **対象外**: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## #3777 の実装記録（DDL 済みの Tx の `EXPLAIN [ANALYZE] UPDATE ... FROM`・`DELETE ... USING`。SQL-80・SQL-75・SQL-76・SQL-53 のポインタ。親 #3694）
+
+- **ゲート**: `core/txn_ddl.rs` の `explain_allowed_after_ddl_inner` を、素の `EXPLAIN`・`EXPLAIN ANALYZE` 用（`dml_ok`）と `EXPLAIN (VERBOSE)` 用（`dml_verbose_ok`）に分けた。前者は `ExplainDml` を網羅的に `match` し、結合形は本体と同じ条件（source がすべて実表。`removed`・`schema_changed`・guarded は手前の分岐で閉じたまま）で受理する。`Merge` は `false`（受け皿 #3778）。VERBOSE は `verbose_lines` が確定済みカタログを読むため述語形のみ（受け皿 #3694）。
+- **実行本体**: `run_explain_dml`（`core/explain_dml.rs`）の多重防御は `Merge` だけに狭めた。結合形は `schema_txn` が `Some` のとき `plan_update_from_stmt_in_writer`・`plan_delete_using_stmt_in_writer`（`pub(super)` に変更）で共有 write txn から計画し、`joined_explain_outcome` は `ReadSource` を受ける形へ一般化した。GIN 宣言も同じ write txn から読む。write txn は世代キャッシュに載らない（V4）。
+- **ANALYZE**: 配線の追加なし。計画段は上の経路、実行段は `execute_update_from_in_txn`・`execute_delete_using_in_txn` が `check_post_ddl_statement` を再適用し、トリガは本体が発火する。多表（fold）は autocommit と同じ `0A000`（#3534）。`actual_rows` は RETURNING の可視行数。
+- **拡張クエリ**: Describe は入力によらない `QUERY PLAN` の単一列で変更なし。Execute は DDL の後に Parse した portal が受理され、DDL の前に Parse した portal は既存の版ゲートの固定文言（#3822）のまま。
+- **付け替えた注記・テスト**: `sql3550_txn_explain_copy`（受理の確認へ）、`sql3718`・`sql3735`（`explain`・`explain-analyze` の拒否行を新設ファイルへ移した）、`sql3775`（結合形 VERBOSE に `tracked: #3694`）。
+- **テスト**: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`（DDL 4 形 × UPDATE FROM・DELETE USING × 素・ANALYZE・JSON・RETURNING の両世界一致、同じ Tx の表・列、`42P01`、書かない・台帳を消費しない、ANALYZE の事後状態と ROLLBACK、残る拒否の固定文言と他テナント行の有無での不変、未コミットの不可視、世代の再利用、SAVEPOINT 巻き戻しと積み直し、期限切れ `57014`）と `wire_proto/sql3777_txn_explain_joined_dml.rs`（psql 形・暗黙 Tx）。
+- **未実施**: 拡張クエリ（Describe・Bind・Execute）の専用テスト、文の途中のキャンセル、トリガ発火の EXPLAIN 側の固定、PG17 実機照合ハーネスへの行の追加。これらは本記録の時点で未検証。
+- **対象外**: `EXPLAIN MERGE` は #3778、結合形の VERBOSE は #3694、2 表以上・`ON` つきは #3534、ビュー・matview は #3769、`removed` は #3693・#3782、`schema_changed` は #3700、guarded は #3713。

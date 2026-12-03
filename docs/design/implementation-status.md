@@ -2861,3 +2861,11 @@ production コード・依存・`unsafe`・公開 API・CI 構成の変更なし
 - 古くなったコメントと結合テストの `//!` を現状へ直した。過去の設計記録には解消した旨を追記した。
 - 親 #3692 の突合（`scripts/check_issue_closeout.sh 3692`）の結果: 終了コード 1（検出あり）。UNTRACKED 28 件・CLOSED-ONLY 37 件・CYCLE 3 件（#3737 と #3738、#3770 と #3771、#3979 と #3980）、`note: issue #3983 is still open`（本 Issue のマージ前のため想定どおり）。検出は close 済みの子 Issue の PR 本文の対象外節にあり、本 Issue では書き換えない。UNTRACKED・CLOSED-ONLY は人が判断し、親 #3692 を close する前に確認する（親へのコメントはユーザー承認が要るため未投稿）。
 - 対象外: `EXPLAIN ANALYZE` の中断は #3694、`removed`・`schema_changed`・guarded は #3533・#3782・#3713。
+
+## #3777 DDL 済みの Tx の `EXPLAIN [ANALYZE] UPDATE ... FROM`・`DELETE ... USING`（親 #3694）
+
+依存・`unsafe`・公開 API・CI 構成の変更なし。
+
+- 許可リストを素の EXPLAIN・ANALYZE 用と VERBOSE 用に分け、結合形（実表 source のみ）を前者で受理した。`run_explain_dml` は結合形を共有 write txn から計画・束縛する（`Merge` の多重防御は残す）。
+- 新設テスト: `sql_t40_up/sql3777_txn_explain_joined_dml.rs`、`wire_proto/sql3777_txn_explain_joined_dml.rs`。設計記録は `explicit-transaction.md` の「#3777 の実装記録」。
+- 対象外: `EXPLAIN MERGE` は #3778、結合形 VERBOSE は #3694、多表は #3534。拡張クエリの専用テスト・文の途中のキャンセル・トリガ発火の固定・PG17 照合は未実施。

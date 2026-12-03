@@ -93,7 +93,7 @@ impl EngineCore {
                 }
             }
             ParsedSql::ExplainDml(explain) => {
-                // 結合形・MERGE の列導出は write txn を読めない。入口のゲートで到達しないが多重防御で拒否する。
+                // 結合形・MERGE の VERBOSE は列導出が write txn を読めない（#3694。素の EXPLAIN・ANALYZE は Issue #3777 で受理済み）。入口のゲートで到達しないが多重防御で拒否する。
                 if writer.is_some()
                     && matches!(
                         explain,
