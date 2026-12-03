@@ -1278,6 +1278,7 @@ fn three_tenants_do_not_cross_through_extended_merge() {
 
 // Issue #3829: 一時表を持つセッションでも、永続 MERGE（`RETURNING` 無し）は DDL の前に Parse した文の再解決を
 // 基準なしで通す（`SessionRouted` の永続側の包みを外して MERGE と判定する）。
+// tracked: #3691
 #[test]
 fn extended_merge_parsed_before_ddl_passes_in_session_with_temp_table() {
     let (core, _g) = new_core("sql3829-temp-session");
